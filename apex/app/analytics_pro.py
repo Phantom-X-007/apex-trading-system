@@ -190,39 +190,105 @@ def _to_return_series(returns: Any) -> pd.Series:
 
 
 def equity_to_returns(equity: Any) -> pd.Series:
-    """Pure helper: convert a positive equity curve into simple period returns.
+    """Pure helper: convert an equity curve into simple period returns without hiding wipeouts.
 
-    Non-finite and non-positive equity points are excluded before computing
-    ``pct_change()`` so no ``NaN`` or ``Inf`` values are emitted.
+    Non-finite equity observations are dropped first. Positive-to-positive transitions emit
+    standard simple returns ``cur / prev - 1``. Hitting ``<= 0`` from positive equity emits
+    a genuine ``-1.0`` (``-100%``) wipeout return rather than dropping the zero/negative
+    observation. Subsequent ``<= 0 -> > 0`` recapitalizations break return continuity
+    (never bridging positive equity across a wipeout as a continuous gain) and record
+    wipeout/recapitalization indices in ``Series.attrs``.
     """
     s = _to_return_series(equity)
-    s = s[s > 0.0]
     if len(s) < 2:
         return pd.Series(dtype="float64")
-    r = s.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
-    return r.astype("float64")
+
+    vals = s.to_numpy(dtype="float64")
+    idx = s.index
+    ret_vals: List[float] = []
+    ret_idx: List[Any] = []
+    wipeout_indices: List[Any] = []
+    recap_indices: List[Any] = []
+    wiped_seen = False
+
+    prev = float(vals[0])
+    for i in range(1, len(vals)):
+        cur = float(vals[i])
+        label = idx[i]
+        if prev > 0.0:
+            if cur > 0.0:
+                r = (cur / prev) - 1.0
+                if math.isfinite(r):
+                    ret_vals.append(0.0 if r == 0.0 else r)
+                    ret_idx.append(label)
+            else:
+                # Positive equity hit <= 0: record genuine -100% wipeout.
+                ret_vals.append(-1.0)
+                ret_idx.append(label)
+                wipeout_indices.append(label)
+                wiped_seen = True
+        else:
+            # Previously <= 0: do NOT bridge across zero/negative equity.
+            # If equity becomes positive again, re-anchor as a fresh recapitalization.
+            if cur > 0.0 and wiped_seen:
+                recap_indices.append(label)
+        prev = cur
+
+    if not ret_vals:
+        out = pd.Series(dtype="float64")
+    else:
+        out = pd.Series(ret_vals, index=pd.Index(ret_idx), dtype="float64")
+    if wipeout_indices:
+        out.attrs["wipeout_indices"] = wipeout_indices
+    if recap_indices:
+        out.attrs["recapitalization_indices"] = recap_indices
+    return out
 
 
 def _wealth_and_drawdown(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute cumulative wealth (starting from 1.0) and underwater drawdown in [-1.0, 0.0]."""
+    """Compute cumulative wealth (starting from 1.0) and underwater drawdown in [-1.0, 0.0].
+
+    Uses log-wealth accumulation for strictly positive wealth steps (``1 + r > 0``) with
+    a distinct absorbing wipeout flag when ``1 + r <= 0``, preventing float64 underflow
+    to false ``-1.0`` or overflow corruption on extreme positive-wealth sequences.
+    """
     n = len(arr)
     if n == 0:
         return np.empty(0, dtype="float64"), np.empty(0, dtype="float64")
-    factors = np.clip(1.0 + arr, 0.0, np.inf)
-    # Use log-space where strictly positive for overflow safety, falling back cleanly on 0.0.
     eq = np.empty(n, dtype="float64")
-    cur = 1.0
+    dd = np.empty(n, dtype="float64")
+    log_eq = 0.0
+    log_peak = 0.0
+    wiped = False
+    max_exp_arg = 709.78
     for i in range(n):
-        f = float(factors[i])
-        if cur <= 0.0 or f <= 0.0:
-            cur = 0.0
+        r = float(arr[i])
+        if wiped or r <= -1.0 or (1.0 + r) <= 0.0:
+            wiped = True
+            eq[i] = 0.0
+            dd[i] = -1.0
+            continue
+        step = math.log1p(r)
+        if math.isfinite(step):
+            log_eq += step
+        if log_eq > log_peak:
+            log_peak = log_eq
+        log_dd = log_eq - log_peak
+        if log_dd >= 0.0:
+            dd_val = 0.0
         else:
-            nxt = cur * f
-            cur = nxt if math.isfinite(nxt) else cur
-        eq[i] = cur
-    peak = np.maximum.accumulate(np.maximum(eq, 1.0))
-    dd = np.where(peak > 0.0, eq / peak - 1.0, -1.0)
-    dd = np.clip(dd, -1.0, 0.0)
+            dd_val = math.expm1(log_dd)
+            if dd_val < -1.0:
+                dd_val = -1.0
+            elif dd_val > 0.0:
+                dd_val = 0.0
+        dd[i] = dd_val
+        if log_eq >= max_exp_arg:
+            eq[i] = math.exp(max_exp_arg)
+        elif log_eq <= -max_exp_arg:
+            eq[i] = 0.0
+        else:
+            eq[i] = math.exp(log_eq)
     return eq, dd
 
 
@@ -242,19 +308,28 @@ def _compound_return(arr: np.ndarray) -> Optional[float]:
 
 
 def _align_pair(a: pd.Series, b: pd.Series) -> Tuple[np.ndarray, np.ndarray]:
-    """Align two cleaned return series on common dates (normalized to day) or positions."""
+    """Align two cleaned return series on exact timestamps (with daily fallback) or positions."""
     if a.empty or b.empty:
         return np.empty(0, dtype="float64"), np.empty(0, dtype="float64")
 
-    a_work, b_work = a, b
     if isinstance(a.index, pd.DatetimeIndex) and isinstance(b.index, pd.DatetimeIndex):
-        a_norm = a.copy()
-        b_norm = b.copy()
-        a_norm.index = a_norm.index.normalize()
-        b_norm.index = b_norm.index.normalize()
-        a_work = a_norm[~a_norm.index.duplicated(keep="last")]
-        b_work = b_norm[~b_norm.index.duplicated(keep="last")]
-        joined = pd.concat([a_work.rename("a"), b_work.rename("b")], axis=1, join="inner").dropna()
+        # Prefer exact timestamp alignment so intraday observations are never silently dropped.
+        a_exact = a[~a.index.duplicated(keep="last")]
+        b_exact = b[~b.index.duplicated(keep="last")]
+        joined = pd.concat([a_exact.rename("a"), b_exact.rename("b")], axis=1, join="inner").dropna()
+        a_dates = a_exact.index.normalize()
+        b_dates = b_exact.index.normalize()
+        # Fall back to calendar-date normalization ONLY when both series are distinct daily timestamps.
+        if (
+            not a_dates.has_duplicates
+            and not b_dates.has_duplicates
+            and (joined.empty or len(joined) < len(a_dates.intersection(b_dates)))
+        ):
+            a_norm = a_exact.copy()
+            b_norm = b_exact.copy()
+            a_norm.index = a_dates
+            b_norm.index = b_dates
+            joined = pd.concat([a_norm.rename("a"), b_norm.rename("b")], axis=1, join="inner").dropna()
     elif not isinstance(a.index, pd.DatetimeIndex) and not isinstance(b.index, pd.DatetimeIndex):
         # Positional / shared-key alignment
         if isinstance(a.index, pd.RangeIndex) and isinstance(b.index, pd.RangeIndex):

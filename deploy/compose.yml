@@ -65,6 +65,7 @@ services:
     volumes:
       - ../data:/app/data
       - ../state:/app/state
+      - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07 / H-03: tick cannot forge ARMED
       - ../logs:/app/logs
       - ../reports:/app/reports
     command: python scripts/hl_tick.py --loop

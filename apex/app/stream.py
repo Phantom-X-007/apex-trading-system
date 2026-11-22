@@ -491,6 +491,9 @@ def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], An
         h.send_header("Content-Type", "application/json; charset=utf-8")
         h.send_header("Content-Length", str(len(body)))
         h.send_header("Retry-After", "30")
+        h.send_header("X-Content-Type-Options", "nosniff")
+        h.send_header("X-Frame-Options", "DENY")
+        h.send_header("Referrer-Policy", "no-referrer")
         h.end_headers()
         if h.command != "HEAD":
             h.wfile.write(body)
@@ -506,6 +509,9 @@ def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], An
         h.send_header("Cache-Control", "no-store")
         h.send_header("X-Accel-Buffering", "no")
         h.send_header("X-Content-Type-Options", "nosniff")
+        h.send_header("X-Frame-Options", "DENY")
+        h.send_header("Referrer-Policy", "no-referrer")
+        h.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
         h.send_header("Connection", "close")
         h.end_headers()
         if h.command == "HEAD":
