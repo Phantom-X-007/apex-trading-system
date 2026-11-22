@@ -1,10 +1,10 @@
 # Flashloan, MEV & Cross-Venue Atomic Arbitrage Intelligence (2025–2026)
 
-**Author:** Flashloan, MEV & Cross-Venue Atomic Arbitrage Quant Researcher  
-**Target System:** APEX (`Phantom-X-007/apex-trading-system`) & Intafaced Exchange  
-**Date:** 2026-11-22 (UTC)  
-**Status:** Research & Architecture Proposal — **OFFLINE / SIMULATION ONLY** (lives in `docs/pending/`; not yet merged into `docs/HL_EDGE.md` or firm trial registry)  
-**Companion Simulator:** `apex/strategies/flashloan_arb.py` (pure Python + `numpy`, zero I/O, zero wallets/keys/signing)  
+**Author:** Flashloan, MEV & Cross-Venue Atomic Arbitrage Quant Researcher
+**Target System:** APEX (`Phantom-X-007/apex-trading-system`) & Intafaced Exchange
+**Date:** 2026-11-22 (UTC)
+**Status:** Research & Architecture Proposal — **OFFLINE / SIMULATION ONLY** (lives in `docs/pending/`; not yet merged into `docs/HL_EDGE.md` or firm trial registry)
+**Companion Simulator:** `apex/strategies/flashloan_arb.py` (pure Python + `numpy`, zero I/O, zero wallets/keys/signing)
 **Companion Verification Suite:** `tests/test_flashloan_arb.py`
 
 ---
@@ -115,7 +115,7 @@ Modern atomic execution defaults to **0.0 bp flash liquidity** whenever depth pe
 | **Aave V3** | Ethereum / EVM L2s | **5.0 bp** (`0.05%`) | `flashLoanSimple()` / `flashLoan()`, queried dynamically via `FLASHLOAN_PREMIUM_TOTAL()` (down from V2's 9.0 bp) | **Active (Fallback / Deep Long-Tail)** |
 | **dYdX Solo Margin** | Ethereum | *N/A (2 wei)* | Deprecated November 2021 (close-only; migrated to dYdX Chain) | **DEPRECATED — DO NOT USE** |
 
-**Mathematical Impact of 5 bp vs. 0 bp Flashloan Fee:**  
+**Mathematical Impact of 5 bp vs. 0 bp Flashloan Fee:**
 For a 2-pool constant-product arbitrage with pool fees $f_1, f_2$ and flashloan fee $\phi$, the zero-gas break-even spot spread is:
 $$s^{\min,0}_{\text{bp}} = 10{,}000 \cdot \left(\frac{1 + \phi}{(1 - f_1)(1 - f_2)} - 1\right).$$
 - On two **5 bp** pools: zero-fee providers break even at **10.01 bp**, whereas Aave V3 requires **15.01 bp** — a **+50% hurdle penalty** that locks Aave V3 out of competitive major-pair arbs.
@@ -126,15 +126,15 @@ $$s^{\min,0}_{\text{bp}} = 10{,}000 \cdot \left(\frac{1 + \phi}{(1 - f_1)(1 - f_
 
 Four structural market-microstructure shifts erased naive EVM DEX-DEX flashloan profitability:
 
-1. **PBS / MEV-Boost / BuilderNet Surplus Capture (90–99% Auction Tax):**  
+1. **PBS / MEV-Boost / BuilderNet Surplus Capture (90–99% Auction Tax):**
    Under MEV-Boost, searchers submit private bundles to competing block builders (Beaverbuild, Titan, BuilderNet TEEs) who auction block space to validators. In competitive atomic arbitrage where multiple searchers see the same post-tx state, Bertrand bidding drives the equilibrium builder tip fraction $\tau \to 0.90\text{–}0.99$. Searchers retain only **1–10%** of pre-tip surplus — barely covering RPC/node infrastructure and engineering overhead. While **BuilderNet** (Flashbots, Beaverbuild, Nethermind running TEEs) decentralizes block building and shares MEV refunds back to *orderflow originators*, it does **not** restore margins for generic public-mempool backrunners.
-2. **Exclusive Order Flow (EOF) & Intent Auctions:**  
+2. **Exclusive Order Flow (EOF) & Intent Auctions:**
    Large retail and institutional swaps route through CoW Swap, UniswapX, 1inch Fusion, and private RPCs (Flashbots Protect / MEV-Share), where solvers internalize arbitrage and refund backrun value directly to users before transactions ever appear in the public mempool.
-3. **Gas Latency & Revert Tax:**  
+3. **Gas Latency & Revert Tax:**
    Public mempool bots pay gas $G_{\text{rev}}$ on every reverted transaction when a faster searcher or private bundle lands first. Expected net profit per attempt is:
    $$\mathbb{E}[\Pi_{\text{net}}(\Delta x^*)] = (1 - p_{\text{rev}})(1 - \tau)\bigl(\Pi_{\text{gross}}(\Delta x^*) - G\bigr) - p_{\text{rev}} G_{\text{rev}}.$$
    Even a modest 30% revert rate on $10 revert gas destroys $3.00 per attempt; at $\tau = 0.90$, the gross pre-tip surplus $\Pi_{\text{gross}} - G$ must exceed **$42.86** just to earn $0.00 expected value!
-4. **Concentrated Liquidity & Rust `revm` Simulation Arms Race:**  
+4. **Concentrated Liquidity & Rust `revm` Simulation Arms Race:**
    Ethereum mainnet DEX volume is dominated by Uniswap V3/V4 concentrated liquidity, Curve NG, and custom hooks. Top searchers maintain local in-memory state caches (`revm` + `alloy` + `revmc`) executing thousands of multi-hop simulations per second. Any Python/JS RPC polling bot is structurally 100–1000x too slow.
 
 ---
