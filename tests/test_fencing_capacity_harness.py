@@ -21,10 +21,14 @@ from apex.desk.fencing_capacity_harness import (
     FencedExecutionBoundary,
     FencedOrderRequest,
     MarketLiquiditySpec,
+    SharedIntentJournal,
     assert_no_secrets,
     build_fencing_capacity_summary,
     canonical_market_liquidity,
     canonical_target_books,
+    canonicalize_symbol,
+    derive_cloid,
+    derive_logical_order_id,
     evaluate_book_capacity_acceptance,
     partition_drill_replay,
     to_strict_json,
@@ -585,3 +589,360 @@ def test_ast_pure_stdlib_zero_io_zero_network_zero_wallclock() -> None:
     assert fch.LIVE_ORDER_CAPABLE is False
     assert fch.FEE_SCHEDULE_VERIFIED is False
     assert fch.PAPER_SHADOW_ONLY is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 16 Adversarial Audit Regression Probes (Bugs #10 & #21)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_bug10_logical_order_dedupe_across_failover_and_uncertain_reconciliation() -> None:
+    """Audit Bug #10: Failover to standby at higher epoch MUST NOT re-accept the same logical order."""
+    t0 = 1_700_000_000_000
+    ttl = 30_000
+
+    # Verify cloid & logical_order_id are completely decoupled from runner_id & fencing_token.
+    req_primary = FencedOrderRequest(
+        "pc-primary",
+        1,
+        "BTC",
+        "BUY",
+        Decimal("15000.00"),
+        "OPEN",
+        cycle_tag="cycle-btc-failover",
+        book_id="stack_core",
+        leg_id="btc-long",
+    )
+    req_standby = FencedOrderRequest(
+        "tokyo-vps-standby",
+        2,
+        "BTC",
+        "BUY",
+        Decimal("15000.00"),
+        "OPEN",
+        cycle_tag="cycle-btc-failover",
+        book_id="stack_core",
+        leg_id="btc-long",
+    )
+    assert req_primary.logical_order_id == req_standby.logical_order_id
+    assert req_primary.cloid == req_standby.cloid
+    assert derive_cloid("pc-primary", 1, "BTC", "BUY", Decimal("15000.00"), "OPEN", "cycle-btc-failover") == (
+        derive_cloid("tokyo-vps-standby", 99, "btc-perp", "BUY", Decimal("15000.00"), "OPEN", "cycle-btc-failover")
+    )
+    assert derive_logical_order_id(
+        book_id="stack_core",
+        cycle_tag="cycle-btc-failover",
+        symbol="BTC",
+        side="BUY",
+        notional_usd=Decimal("15000.00"),
+        intent="OPEN",
+        leg_id="btc-long",
+    ) == req_primary.logical_order_id
+
+    # Probe 10a: Same boundary failover — Primary accepts BTC buy; Standby retries exact same logical buy -> REJECTED!
+    b = FencedExecutionBoundary()
+    b.grant_lease(leader_id="pc-primary", fencing_token=1, issued_at_ms=t0, lease_expiry_ms=t0 + ttl)
+    r_prim = b.submit_order(req_primary, now_ms=t0 + 2_000)
+    assert r_prim.accepted is True
+    assert r_prim.status == "ACCEPTED_PAPER_SHADOW"
+
+    # Failover to standby at higher fencing epoch (token=2).
+    b.grant_lease(
+        leader_id="tokyo-vps-standby",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl,
+        lease_expiry_ms=t0 + 2 * ttl,
+    )
+    r_standby_dup = b.submit_order(req_standby, now_ms=t0 + ttl + 1_000)
+    assert r_standby_dup.accepted is False
+    assert r_standby_dup.status == "REJECTED"
+    assert r_standby_dup.reason == "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER"
+
+    # Even if Standby fabricates a brand-new cloid and uses alias "btc-perp", logical_order_id STILL blocks it!
+    req_standby_new_cloid = FencedOrderRequest(
+        "tokyo-vps-standby",
+        2,
+        "btc-perp",
+        "BUY",
+        Decimal("15000.00"),
+        "OPEN",
+        cloid="0x" + "e" * 32,
+        cycle_tag="cycle-btc-failover",
+        book_id="stack_core",
+        leg_id="btc-long",
+    )
+    r_standby_alias = b.submit_order(req_standby_new_cloid, now_ms=t0 + ttl + 1_500)
+    assert r_standby_alias.accepted is False
+    assert r_standby_alias.reason == "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER"
+
+    # Probe 10b: Separate Standby boundary initialized from replicated SharedIntentJournal snapshot -> REJECTED!
+    replicated_snapshot = b.export_intent_journal()
+    standby_boundary = FencedExecutionBoundary(intent_journal=replicated_snapshot)
+    standby_boundary.grant_lease(
+        leader_id="tokyo-vps-standby",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl,
+        lease_expiry_ms=t0 + 2 * ttl,
+    )
+    r_rep_dup = standby_boundary.submit_order(req_standby, now_ms=t0 + ttl + 2_000)
+    assert r_rep_dup.accepted is False
+    assert r_rep_dup.reason == "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER"
+
+    # Probe 10c: Uncertain intent persisted in shared journal blocks Standby retry until explicit reconciliation!
+    shared_journal = SharedIntentJournal()
+    b_prim = FencedExecutionBoundary(intent_journal=shared_journal)
+    b_prim.grant_lease(leader_id="pc-primary", fencing_token=1, issued_at_ms=t0, lease_expiry_ms=t0 + ttl)
+
+    uncertain_eth_prim = FencedOrderRequest(
+        "pc-primary",
+        1,
+        "ETH",
+        "SELL",
+        Decimal("9000.00"),
+        "OPEN",
+        cycle_tag="cycle-eth-uncertain",
+        book_id="stack_core",
+    )
+    r_unc = b_prim.submit_order(uncertain_eth_prim, now_ms=t0 + 5_000, uncertain=True)
+    assert r_unc.accepted is True
+    assert r_unc.status == "UNCERTAIN_INTENT_RECORDED"
+    assert shared_journal.get(uncertain_eth_prim.logical_order_id).status == "UNCERTAIN"  # type: ignore[union-attr]
+
+    # Failover to Standby instance sharing the replicated journal.
+    b_stby = FencedExecutionBoundary(intent_journal=shared_journal)
+    b_stby.grant_lease(
+        leader_id="tokyo-vps-standby",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl,
+        lease_expiry_ms=t0 + 2 * ttl,
+    )
+    uncertain_eth_stby = FencedOrderRequest(
+        "tokyo-vps-standby",
+        2,
+        "ETH",
+        "SELL",
+        Decimal("9000.00"),
+        "OPEN",
+        cycle_tag="cycle-eth-uncertain",
+        book_id="stack_core",
+    )
+
+    # Retry BEFORE reconciliation -> deterministically blocked!
+    r_blocked_unc = b_stby.submit_order(uncertain_eth_stby, now_ms=t0 + ttl + 1_000)
+    assert r_blocked_unc.accepted is False
+    assert r_blocked_unc.reason == "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED"
+
+    # Stale primary cannot reconcile uncertain intent on standby's boundary!
+    r_stale_rec = b_stby.reconcile_uncertain_intent(
+        logical_order_id=uncertain_eth_prim.logical_order_id,  # type: ignore[arg-type]
+        runner_id="pc-primary",
+        fencing_token=1,
+        now_ms=t0 + ttl + 1_200,
+        outcome="CONFIRMED_ABSENT",
+        reconciliation_ref="rest-seq-10",
+    )
+    assert r_stale_rec.accepted is False
+    assert r_stale_rec.reason == "FENCING_TOKEN_STALE"
+
+    # Active fenced standby reconciles as CONFIRMED_ABSENT -> unlocks single retry!
+    r_rec_absent = b_stby.reconcile_uncertain_intent(
+        logical_order_id=uncertain_eth_prim.logical_order_id,  # type: ignore[arg-type]
+        runner_id="tokyo-vps-standby",
+        fencing_token=2,
+        now_ms=t0 + ttl + 1_500,
+        outcome="CONFIRMED_ABSENT",
+        reconciliation_ref="rest-seq-11",
+    )
+    assert r_rec_absent.accepted is True
+    assert r_rec_absent.status == "INTENT_RECONCILED_ABSENT"
+
+    r_retry_ok = b_stby.submit_order(uncertain_eth_stby, now_ms=t0 + ttl + 2_000)
+    assert r_retry_ok.accepted is True
+    assert r_retry_ok.status == "ACCEPTED_PAPER_SHADOW"
+
+    # Subsequent duplicate retry after acceptance is permanently blocked!
+    r_retry_dup = b_stby.submit_order(uncertain_eth_stby, now_ms=t0 + ttl + 2_500)
+    assert r_retry_dup.accepted is False
+    assert r_retry_dup.reason == "DUPLICATE_CLOID_REJECTED"
+
+    # Probe 10d: Uncertain intent reconciled as CONFIRMED_OPEN_OR_FILLED seals logical ID permanently!
+    uncertain_sol_stby = FencedOrderRequest(
+        "tokyo-vps-standby",
+        2,
+        "SOL",
+        "BUY",
+        Decimal("6000.00"),
+        "OPEN",
+        cycle_tag="cycle-sol-uncertain",
+        book_id="stack_core",
+    )
+    b_stby.record_uncertain_intent(uncertain_sol_stby, now_ms=t0 + ttl + 3_000)
+    r_rec_live = b_stby.reconcile_uncertain_intent(
+        logical_order_id=uncertain_sol_stby.logical_order_id,  # type: ignore[arg-type]
+        runner_id="tokyo-vps-standby",
+        fencing_token=2,
+        now_ms=t0 + ttl + 3_500,
+        outcome="CONFIRMED_OPEN_OR_FILLED",
+        reconciliation_ref="rest-seq-12",
+    )
+    assert r_rec_live.accepted is True
+    assert r_rec_live.status == "INTENT_RECONCILED_LIVE_OR_FILLED"
+    r_sol_sealed = b_stby.submit_order(uncertain_sol_stby, now_ms=t0 + ttl + 4_000)
+    assert r_sol_sealed.accepted is False
+    assert r_sol_sealed.reason == "DUPLICATE_CLOID_REJECTED"
+
+    # Constitutional live=True guard on new methods + full audit chain verification.
+    with pytest.raises(PermissionError):
+        b_stby.record_uncertain_intent(uncertain_sol_stby, now_ms=t0 + ttl + 4_100, live=True)
+    with pytest.raises(PermissionError):
+        b_stby.reconcile_uncertain_intent(
+            logical_order_id=uncertain_sol_stby.logical_order_id,  # type: ignore[arg-type]
+            runner_id="tokyo-vps-standby",
+            fencing_token=2,
+            now_ms=t0 + ttl + 4_100,
+            outcome="CONFIRMED_ABSENT",
+            reconciliation_ref="ref",
+            live=True,
+        )
+    assert b.verify_audit_chain() == (True, "AUDIT_CHAIN_VERIFIED")
+    assert b_stby.verify_audit_chain() == (True, "AUDIT_CHAIN_VERIFIED")
+    # Verify partition drill also proves cross-failover logical dedupe.
+    drill = partition_drill_replay()
+    assert drill.failover_duplicate_logical_order_rejected == 1
+    assert drill.rejection_reason_counts["DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER"] == 1
+
+
+def test_audit_bug21_market_spec_symbol_mismatch_and_canonicalization_collisions_rejected() -> None:
+    """Audit Bug #21: Reject MarketLiquiditySpec symbol mismatch & post-normalization collisions."""
+    eth_spec = MarketLiquiditySpec(
+        symbol="ETH",
+        depth_usd=Decimal("8500000"),
+        adv_usd=Decimal("1500000000"),
+        half_spread_bp=Decimal("0.50"),
+    )
+    btc_spec = MarketLiquiditySpec(
+        symbol="BTC",
+        depth_usd=Decimal("12000000"),
+        adv_usd=Decimal("2500000000"),
+        half_spread_bp=Decimal("0.40"),
+    )
+
+    # Probe 21a: Exact audit probe — ETH MarketLiquiditySpec keyed under "BTC" MUST be rejected!
+    with pytest.raises(ValueError, match="MARKET_SPEC_SYMBOL_MISMATCH"):
+        evaluate_book_capacity_acceptance(
+            "mismatched_btc_book",
+            {"BTC": Decimal("0.50")},
+            {"BTC": eth_spec},
+            aum_ladder=[Decimal("5000"), Decimal("50000")],
+        )
+
+    # Probe 21b: Dict spec with conflicting inner "symbol": "ETH" keyed under "BTC" -> REJECTED!
+    with pytest.raises(ValueError, match="MARKET_SPEC_SYMBOL_MISMATCH"):
+        evaluate_book_capacity_acceptance(
+            "mismatched_dict_book",
+            {"BTC": Decimal("0.50")},
+            {
+                "BTC": {
+                    "symbol": "ETH",
+                    "depth_usd": "8500000",
+                    "adv_usd": "1500000000",
+                    "half_spread_bp": "0.50",
+                }
+            },
+            aum_ladder=[Decimal("5000")],
+        )
+
+    # Probe 21c: Even an unreferenced mismatched entry in market_depth_and_adv fails closed!
+    with pytest.raises(ValueError, match="MARKET_SPEC_SYMBOL_MISMATCH"):
+        evaluate_book_capacity_acceptance(
+            "extra_mismatched_market",
+            {"BTC": Decimal("0.50")},
+            {"BTC": btc_spec, "SOL": eth_spec},
+            aum_ladder=[Decimal("5000")],
+        )
+
+    # Probe 21d: Post-normalization collisions in market_depth_and_adv -> REJECTED!
+    with pytest.raises(ValueError, match="SYMBOL_CANONICALIZATION_COLLISION"):
+        evaluate_book_capacity_acceptance(
+            "market_case_collision",
+            {"BTC": Decimal("0.50")},
+            {"BTC": btc_spec, "btc": btc_spec},
+            aum_ladder=[Decimal("5000")],
+        )
+    with pytest.raises(ValueError, match="SYMBOL_CANONICALIZATION_COLLISION"):
+        evaluate_book_capacity_acceptance(
+            "market_alias_collision",
+            {"BTC": Decimal("0.50")},
+            {
+                "BTC": btc_spec,
+                "BTC-PERP": MarketLiquiditySpec(
+                    "BTC-PERP", Decimal("12000000"), Decimal("2500000000"), Decimal("0.40")
+                ),
+            },
+            aum_ladder=[Decimal("5000")],
+        )
+
+    # Probe 21e: Post-normalization collisions in target_weights (even with 0 weight) -> REJECTED!
+    with pytest.raises(ValueError, match="SYMBOL_CANONICALIZATION_COLLISION"):
+        evaluate_book_capacity_acceptance(
+            "target_alias_collision",
+            {"BTC": Decimal("0.50"), "btc-perp": Decimal("0.10")},
+            {"BTC": btc_spec},
+            aum_ladder=[Decimal("5000")],
+        )
+    with pytest.raises(ValueError, match="SYMBOL_CANONICALIZATION_COLLISION"):
+        evaluate_book_capacity_acceptance(
+            "target_zero_collision",
+            {"BTC": Decimal("0.50"), "btc": Decimal("0")},
+            {"BTC": btc_spec},
+            aum_ladder=[Decimal("5000")],
+        )
+
+    # Probe 21f: Venue-supported canonicalization agrees cleanly when symbols represent same market!
+    assert canonicalize_symbol("btc-perp", venue="hyperliquid") == "BTC"
+    assert canonicalize_symbol("BTC/USDC:USDC", venue="hyperliquid") == "BTC"
+    assert canonicalize_symbol("BTCUSDT", venue="binance") == "BTC"
+    assert canonicalize_symbol("BTC-USDT-SWAP", venue="okx") == "BTC"
+    assert canonicalize_symbol("BTC-PERPETUAL", venue="deribit") == "BTC"
+    assert canonicalize_symbol("@107", venue="hyperliquid") == "@107"
+    assert canonicalize_symbol("XYZ:nvda-perp", venue="hyperliquid") == "xyz:NVDA"
+
+    rep_canon = evaluate_book_capacity_acceptance(
+        "canonicalized_btc_book",
+        {"btc-perp": Decimal("0.50")},
+        {
+            "BTC/USDC:USDC": MarketLiquiditySpec(
+                "BTC-PERP",
+                Decimal("12000000"),
+                Decimal("2500000000"),
+                Decimal("0.40"),
+            )
+        },
+        aum_ladder=[Decimal("5000"), Decimal("50000")],
+    )
+    assert rep_canon.max_accepted_aum_usd == Decimal("50000.00")
+    assert rep_canon.tiers[0].legs[0].symbol == "BTC"
+
+    # Binance collision & mismatch check:
+    bn_btc = MarketLiquiditySpec("BTCUSDT", Decimal("20000000"), Decimal("5000000000"), Decimal("0.30"), venue="binance")
+    bn_eth = MarketLiquiditySpec("ETHUSDT", Decimal("15000000"), Decimal("3000000000"), Decimal("0.40"), venue="binance")
+    with pytest.raises(ValueError, match="MARKET_SPEC_SYMBOL_MISMATCH"):
+        evaluate_book_capacity_acceptance(
+            "binance_mismatch",
+            {"BTCUSDT": Decimal("0.50")},
+            {"BTCUSDT": bn_eth},
+            aum_ladder=[Decimal("5000")],
+            venue="binance",
+        )
+    with pytest.raises(ValueError, match="SYMBOL_CANONICALIZATION_COLLISION"):
+        evaluate_book_capacity_acceptance(
+            "binance_collision",
+            {"BTCUSDT": Decimal("0.50")},
+            {"BTC": bn_btc, "BTCUSDT": bn_btc},
+            aum_ladder=[Decimal("5000")],
+            venue="binance",
+        )
+
+    # Probe 21g: Unsupported venue fails closed.
+    with pytest.raises(ValueError, match="UNSUPPORTED_VENUE"):
+        canonicalize_symbol("BTC", venue="unknown_venue")

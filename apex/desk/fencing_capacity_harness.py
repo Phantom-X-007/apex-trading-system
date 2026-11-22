@@ -226,6 +226,55 @@ VALID_SIDES: frozenset[str] = frozenset({"BUY", "SELL"})
 VALID_INTENTS: frozenset[str] = frozenset({"OPEN", "REDUCE", "FLATTEN", "EMERGENCY_FLATTEN"})
 REDUCTION_INTENTS: frozenset[str] = frozenset({"REDUCE", "FLATTEN", "EMERGENCY_FLATTEN"})
 
+SUPPORTED_VENUES: frozenset[str] = frozenset(
+    {
+        "hyperliquid",
+        "hyperliquid_builder_standard",
+        "binance",
+        "okx",
+        "bybit",
+        "deribit",
+    }
+)
+
+_DELIMITED_SYMBOL_SUFFIXES: Tuple[str, ...] = (
+    "-USDT-SWAP",
+    "-USDC-SWAP",
+    "-USD-SWAP",
+    "-USDT-PERP",
+    "-USDC-PERP",
+    "-USD-PERP",
+    "-PERPETUAL",
+    "-PERP",
+    "_PERPETUAL",
+    "_PERP",
+    "-USDT",
+    "-USDC",
+    "-USD",
+    "_USDT",
+    "_USDC",
+    "_USD",
+)
+
+_QUOTE_CURRENCIES: frozenset[str] = frozenset({"USD", "USDC", "USDT"})
+_CONCAT_QUOTE_VENUES: frozenset[str] = frozenset({"binance", "bybit"})
+_CONCAT_QUOTE_SUFFIXES: Tuple[str, ...] = ("USDT", "USDC")
+
+VALID_JOURNAL_STATUSES: frozenset[str] = frozenset(
+    {
+        "UNCERTAIN",
+        "ACCEPTED",
+        "RECONCILED_NOT_SENT",
+        "RECONCILED_FILLED_OR_OPEN",
+    }
+)
+VALID_RECONCILE_OUTCOMES: frozenset[str] = frozenset(
+    {
+        "CONFIRMED_ABSENT",
+        "CONFIRMED_OPEN_OR_FILLED",
+    }
+)
+
 NumericLike = Union[Decimal, int, float, str]
 
 
@@ -454,6 +503,125 @@ def _sha256_canonical(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _strip_perp_suffixes(upper_sym: str, *, venue: str) -> str:
+    s = upper_sym
+    for suffix in _DELIMITED_SYMBOL_SUFFIXES:
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+            break
+    if venue in _CONCAT_QUOTE_VENUES:
+        for suffix in _CONCAT_QUOTE_SUFFIXES:
+            if s.endswith(suffix) and len(s) > len(suffix):
+                s = s[: -len(suffix)]
+                break
+    return s
+
+
+def canonicalize_symbol(symbol: Any, *, venue: str = "hyperliquid") -> str:
+    """Apply strict venue-supported symbol canonicalization before identity checks.
+
+    - Preserves Hyperliquid spot index symbols (`@107`) and HIP-3 builder prefixes
+      (`xyz:NVDA` with lowercase builder namespace + uppercase base asset).
+    - Normalizes CCXT unified swaps (`BTC/USDC:USDC`, `BTC/USD:BTC`), delimited perp/swap
+      suffixes (`BTC-PERP`, `BTC-USDT-SWAP`, `BTC-PERPETUAL`), and Binance/Bybit
+      concatenated quote symbols (`BTCUSDT`, `BTCUSDC`) to canonical base identity.
+    - Fails closed (`ValueError`) on unsupported venues, malformed symbols, or whitespace.
+    """
+    norm_venue = _require_non_empty_str(venue, "venue").lower()
+    if norm_venue not in SUPPORTED_VENUES:
+        raise ValueError(
+            f"UNSUPPORTED_VENUE: {venue!r} not in supported venues {sorted(SUPPORTED_VENUES)}"
+        )
+    raw = _require_non_empty_str(symbol, "symbol")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError(f"INVALID_SYMBOL: internal whitespace forbidden in symbol {symbol!r}")
+
+    if raw.startswith("@"):
+        if norm_venue not in ("hyperliquid", "hyperliquid_builder_standard"):
+            raise ValueError(
+                f"INVALID_SYMBOL: spot index symbol {symbol!r} is only valid on Hyperliquid venues"
+            )
+        rest = raw[1:]
+        if not rest or any(ch in rest for ch in (":", "/", "-")):
+            raise ValueError(f"INVALID_SYMBOL: malformed spot index symbol {symbol!r}")
+        return "@" + rest.upper()
+
+    if ":" in raw and "/" not in raw:
+        if norm_venue not in ("hyperliquid", "hyperliquid_builder_standard"):
+            raise ValueError(
+                f"INVALID_SYMBOL: builder-prefixed symbol {symbol!r} is not supported on venue {norm_venue!r}"
+            )
+        prefix, asset = raw.split(":", 1)
+        if not prefix or not asset or ":" in asset:
+            raise ValueError(f"INVALID_SYMBOL: malformed builder symbol {symbol!r}")
+        base_canon = _strip_perp_suffixes(asset.upper(), venue=norm_venue)
+        if not base_canon:
+            raise ValueError(f"INVALID_SYMBOL: empty base asset in builder symbol {symbol!r}")
+        return f"{prefix.lower()}:{base_canon}"
+
+    upper = raw.upper()
+    if "/" in upper:
+        if ":" in upper:
+            pair, settle = upper.split(":", 1)
+            if not settle or ":" in settle or "/" in settle:
+                raise ValueError(f"INVALID_SYMBOL: malformed unified swap symbol {symbol!r}")
+        else:
+            pair, settle = upper, None
+        base, quote = pair.split("/", 1)
+        if not base or not quote or "/" in quote:
+            raise ValueError(f"INVALID_SYMBOL: malformed slash pair symbol {symbol!r}")
+        if quote in _QUOTE_CURRENCIES:
+            if settle is not None and settle not in _QUOTE_CURRENCIES and settle != base:
+                raise ValueError(
+                    f"INVALID_SYMBOL: unsupported settlement {settle!r} in symbol {symbol!r}"
+                )
+            upper = base
+        else:
+            if settle is not None:
+                raise ValueError(
+                    f"INVALID_SYMBOL: unsupported non-USD quoted swap symbol {symbol!r}"
+                )
+            return f"{base}/{quote}"
+
+    canon = _strip_perp_suffixes(upper, venue=norm_venue)
+    if not canon:
+        raise ValueError(f"INVALID_SYMBOL: symbol {symbol!r} canonicalized to empty string")
+    return canon
+
+
+def derive_logical_order_id(
+    *,
+    book_id: str,
+    cycle_tag: str,
+    symbol: str,
+    side: str,
+    notional_usd: Decimal,
+    intent: str,
+    leg_id: str = "",
+    venue: str = "hyperliquid",
+) -> str:
+    """Derive a leader- and epoch-independent logical order identity (`0x` + 32 hex).
+
+    Strictly decoupled from `runner_id` and `fencing_token` so leader failover
+    and fencing-epoch increments always resolve to the exact same logical order ID.
+    """
+    norm_book = _require_non_empty_str(book_id, "book_id")
+    norm_cycle = _require_non_empty_str(cycle_tag, "cycle_tag")
+    norm_sym = canonicalize_symbol(symbol, venue=venue)
+    norm_side = _require_non_empty_str(side, "side").upper()
+    if norm_side not in VALID_SIDES:
+        raise ValueError(f"side must be one of {sorted(VALID_SIDES)}, got {side!r}")
+    norm_intent = _require_non_empty_str(intent, "intent").upper()
+    if norm_intent not in VALID_INTENTS:
+        raise ValueError(f"intent must be one of {sorted(VALID_INTENTS)}, got {intent!r}")
+    if not isinstance(leg_id, str):
+        raise ValueError(f"leg_id must be str, got {type(leg_id).__name__}")
+    norm_leg = leg_id.strip()
+    dec_notional = _q(_to_decimal(notional_usd, "notional_usd"), _USD_Q)
+    material = f"{norm_book}|{norm_cycle}|{norm_leg}|{norm_sym}|{norm_side}|{dec_notional}|{norm_intent}"
+    return "0x" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
 def derive_cloid(
     runner_id: str,
     fencing_token: int,
@@ -462,10 +630,29 @@ def derive_cloid(
     notional_usd: Decimal,
     intent: str,
     cycle_tag: str,
+    *,
+    book_id: str = "default",
+    leg_id: str = "",
+    venue: str = "hyperliquid",
 ) -> str:
-    """Derive a deterministic 34-char Hyperliquid-style cloid (`0x` + 32 hex)."""
-    material = f"{cycle_tag}|{runner_id}|{fencing_token}|{symbol}|{side}|{_q(notional_usd, _USD_Q)}|{intent}"
-    return "0x" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+    """Derive a deterministic 34-char Hyperliquid-style cloid (`0x` + 32 hex).
+
+    Decoupled from `runner_id` and `fencing_token`: bound strictly to the stable
+    logical order identity so leader failover never mints a fresh cloid for an
+    identical logical order.
+    """
+    _require_non_empty_str(runner_id, "runner_id")
+    _require_int(fencing_token, "fencing_token")
+    return derive_logical_order_id(
+        book_id=book_id,
+        cycle_tag=cycle_tag,
+        symbol=symbol,
+        side=side,
+        notional_usd=notional_usd,
+        intent=intent,
+        leg_id=leg_id,
+        venue=venue,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -534,11 +721,18 @@ class FencedOrderRequest:
     is_reduction: bool = False
     cloid: Optional[str] = None
     cycle_tag: str = "paper-cycle"
+    book_id: str = "default"
+    leg_id: str = ""
+    logical_order_id: Optional[str] = None
+    venue: str = "hyperliquid"
 
     def __post_init__(self) -> None:
         norm_runner = _require_non_empty_str(self.runner_id, "runner_id")
         _require_int(self.fencing_token, "fencing_token")
-        norm_symbol = _require_non_empty_str(self.symbol, "symbol")
+        norm_venue = _require_non_empty_str(self.venue, "venue").lower()
+        if norm_venue not in SUPPORTED_VENUES:
+            raise ValueError(f"UNSUPPORTED_VENUE: {self.venue!r}")
+        norm_symbol = canonicalize_symbol(self.symbol, venue=norm_venue)
         norm_side = _require_non_empty_str(self.side, "side").upper()
         if norm_side not in VALID_SIDES:
             raise ValueError(f"side must be one of {sorted(VALID_SIDES)}, got {self.side!r}")
@@ -549,23 +743,34 @@ class FencedOrderRequest:
             raise ValueError(f"is_reduction must be bool, got {type(self.is_reduction).__name__}")
         dec_notional = _q(_to_decimal(self.notional_usd, "notional_usd"), _USD_Q)
         norm_cycle = _require_non_empty_str(self.cycle_tag, "cycle_tag")
+        norm_book = _require_non_empty_str(self.book_id, "book_id")
+        if not isinstance(self.leg_id, str):
+            raise ValueError(f"leg_id must be str, got {type(self.leg_id).__name__}")
+        norm_leg = self.leg_id.strip()
 
-        if self.cloid is not None:
-            norm_cloid = _require_non_empty_str(self.cloid, "cloid")
+        if self.logical_order_id is not None:
+            norm_logical_id = _require_non_empty_str(self.logical_order_id, "logical_order_id")
         else:
-            norm_cloid = derive_cloid(
-                runner_id=norm_runner,
-                fencing_token=self.fencing_token,
+            norm_logical_id = derive_logical_order_id(
+                book_id=norm_book,
+                cycle_tag=norm_cycle,
                 symbol=norm_symbol,
                 side=norm_side,
                 notional_usd=dec_notional,
                 intent=norm_intent,
-                cycle_tag=norm_cycle,
+                leg_id=norm_leg,
+                venue=norm_venue,
             )
+
+        if self.cloid is not None:
+            norm_cloid = _require_non_empty_str(self.cloid, "cloid")
+        else:
+            norm_cloid = norm_logical_id
 
         effective_reduction = self.is_reduction or (norm_intent in REDUCTION_INTENTS)
 
         object.__setattr__(self, "runner_id", norm_runner)
+        object.__setattr__(self, "venue", norm_venue)
         object.__setattr__(self, "symbol", norm_symbol)
         object.__setattr__(self, "side", norm_side)
         object.__setattr__(self, "notional_usd", dec_notional)
@@ -573,11 +778,18 @@ class FencedOrderRequest:
         object.__setattr__(self, "is_reduction", effective_reduction)
         object.__setattr__(self, "cloid", norm_cloid)
         object.__setattr__(self, "cycle_tag", norm_cycle)
+        object.__setattr__(self, "book_id", norm_book)
+        object.__setattr__(self, "leg_id", norm_leg)
+        object.__setattr__(self, "logical_order_id", norm_logical_id)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "runner_id": self.runner_id,
             "fencing_token": self.fencing_token,
+            "venue": self.venue,
+            "book_id": self.book_id,
+            "leg_id": self.leg_id,
+            "logical_order_id": self.logical_order_id,
             "symbol": self.symbol,
             "side": self.side,
             "notional_usd": _dec_to_json_float(self.notional_usd),
@@ -587,6 +799,149 @@ class FencedOrderRequest:
             "cloid": self.cloid,
             "cycle_tag": self.cycle_tag,
         }
+
+
+@dataclass(frozen=True)
+class LogicalIntentJournalEntry:
+    """Replicated intent journal entry keyed by leader-/epoch-independent logical_order_id."""
+
+    logical_order_id: str
+    cloid: str
+    book_id: str
+    cycle_tag: str
+    leg_id: str
+    symbol: str
+    side: str
+    notional_usd: Decimal
+    intent: str
+    is_reduction: bool
+    leader_id: str
+    fencing_token: int
+    status: str  # "UNCERTAIN" | "ACCEPTED" | "RECONCILED_NOT_SENT" | "RECONCILED_FILLED_OR_OPEN"
+    recorded_at_ms: int
+    updated_at_ms: int
+    attempt_count: int = 1
+    reconciliation_ref: Optional[str] = None
+    reason: str = ""
+    entry_sha256: str = GENESIS_RECEIPT_HASH
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.logical_order_id, "logical_order_id")
+        _require_non_empty_str(self.cloid, "cloid")
+        _require_non_empty_str(self.book_id, "book_id")
+        _require_non_empty_str(self.cycle_tag, "cycle_tag")
+        if not isinstance(self.leg_id, str):
+            raise ValueError("leg_id must be str")
+        _require_non_empty_str(self.symbol, "symbol")
+        _require_non_empty_str(self.side, "side")
+        dec_notional = _q(_to_decimal(self.notional_usd, "notional_usd"), _USD_Q)
+        object.__setattr__(self, "notional_usd", dec_notional)
+        _require_non_empty_str(self.intent, "intent")
+        if not isinstance(self.is_reduction, bool):
+            raise ValueError("is_reduction must be bool")
+        _require_non_empty_str(self.leader_id, "leader_id")
+        _require_int(self.fencing_token, "fencing_token", min_value=1)
+        if self.status not in VALID_JOURNAL_STATUSES:
+            raise ValueError(
+                f"status must be one of {sorted(VALID_JOURNAL_STATUSES)}, got {self.status!r}"
+            )
+        _require_int(self.recorded_at_ms, "recorded_at_ms", min_value=0)
+        _require_int(self.updated_at_ms, "updated_at_ms", min_value=0)
+        _require_int(self.attempt_count, "attempt_count", min_value=1)
+        if self.reconciliation_ref is not None:
+            _require_non_empty_str(self.reconciliation_ref, "reconciliation_ref")
+        digest = _sha256_canonical(self.body_for_hash())
+        if self.entry_sha256 == GENESIS_RECEIPT_HASH:
+            object.__setattr__(self, "entry_sha256", digest)
+        elif self.entry_sha256 != digest:
+            raise ValueError("LogicalIntentJournalEntry entry_sha256 integrity mismatch")
+
+    def body_for_hash(self) -> Dict[str, Any]:
+        return {
+            "logical_order_id": self.logical_order_id,
+            "cloid": self.cloid,
+            "book_id": self.book_id,
+            "cycle_tag": self.cycle_tag,
+            "leg_id": self.leg_id,
+            "symbol": self.symbol,
+            "side": self.side,
+            "notional_usd_exact": str(self.notional_usd),
+            "intent": self.intent,
+            "is_reduction": self.is_reduction,
+            "leader_id": self.leader_id,
+            "fencing_token": self.fencing_token,
+            "status": self.status,
+            "recorded_at_ms": self.recorded_at_ms,
+            "updated_at_ms": self.updated_at_ms,
+            "attempt_count": self.attempt_count,
+            "reconciliation_ref": self.reconciliation_ref,
+            "reason": self.reason,
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        out = self.body_for_hash()
+        out["notional_usd"] = _dec_to_json_float(self.notional_usd)
+        out["entry_sha256"] = self.entry_sha256
+        return out
+
+
+class SharedIntentJournal:
+    """Replicated logical order intent journal carried across primary -> standby failover.
+
+    Persists both ACCEPTED and UNCERTAIN logical order identities so a promoted standby
+    at a higher fencing epoch deterministically deduplicates accepted orders and blocks
+    unreconciled retries of uncertain orders.
+    """
+
+    def __init__(
+        self,
+        initial_entries: Optional[Sequence[LogicalIntentJournalEntry]] = None,
+    ) -> None:
+        self._entries: Dict[str, LogicalIntentJournalEntry] = {}
+        self._cloid_index: Dict[str, str] = {}
+        if initial_entries is not None:
+            for entry in initial_entries:
+                self.upsert(entry)
+
+    def upsert(self, entry: LogicalIntentJournalEntry) -> LogicalIntentJournalEntry:
+        if not isinstance(entry, LogicalIntentJournalEntry):
+            raise TypeError(
+                f"Expected LogicalIntentJournalEntry, got {type(entry).__name__}"
+            )
+        assert_no_secrets(entry)
+        expected_hash = _sha256_canonical(entry.body_for_hash())
+        if entry.entry_sha256 != expected_hash:
+            raise ValueError("Refused tampered LogicalIntentJournalEntry")
+        prev_owner = self._cloid_index.get(entry.cloid)
+        if prev_owner is not None and prev_owner != entry.logical_order_id:
+            raise ValueError(
+                f"cloid {entry.cloid!r} already bound to logical_order_id {prev_owner!r}"
+            )
+        self._entries[entry.logical_order_id] = entry
+        self._cloid_index[entry.cloid] = entry.logical_order_id
+        return entry
+
+    def get(self, logical_order_id: str) -> Optional[LogicalIntentJournalEntry]:
+        return self._entries.get(_require_non_empty_str(logical_order_id, "logical_order_id"))
+
+    def get_by_cloid(self, cloid: str) -> Optional[LogicalIntentJournalEntry]:
+        lid = self._cloid_index.get(_require_non_empty_str(cloid, "cloid"))
+        return self._entries.get(lid) if lid is not None else None
+
+    def entries(self) -> Tuple[LogicalIntentJournalEntry, ...]:
+        return tuple(self._entries[k] for k in sorted(self._entries.keys()))
+
+    def export_snapshot(self) -> Tuple[LogicalIntentJournalEntry, ...]:
+        return self.entries()
+
+    @classmethod
+    def from_snapshot(
+        cls, entries: Sequence[LogicalIntentJournalEntry]
+    ) -> "SharedIntentJournal":
+        return cls(initial_entries=entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 @dataclass(frozen=True)
@@ -616,6 +971,7 @@ class BoundaryAuditReceipt:
     live_order_capable: bool
     prev_receipt_sha256: str
     receipt_sha256: str
+    logical_order_id: str = ""
 
     def body_for_hash(self) -> Dict[str, Any]:
         return {
@@ -631,6 +987,7 @@ class BoundaryAuditReceipt:
             "now_ms": self.now_ms,
             "lease_expiry_ms": self.lease_expiry_ms,
             "cloid": self.cloid,
+            "logical_order_id": self.logical_order_id,
             "symbol": self.symbol,
             "side": self.side,
             "notional_usd_exact": str(self.notional_usd),
@@ -674,6 +1031,7 @@ class PartitionDrillReport:
     audit_chain_head_sha256: str
     rejection_reason_counts: Mapping[str, int]
     drill_passed: bool
+    failover_duplicate_logical_order_rejected: int = 0
     execution_mode: str = EXECUTION_MODE
     live_order_capable: bool = LIVE_ORDER_CAPABLE
     fee_schedule_verified: bool = FEE_SCHEDULE_VERIFIED
@@ -695,6 +1053,7 @@ class PartitionDrillReport:
             "standby_halt_blocked_opening": self.standby_halt_blocked_opening,
             "standby_emergency_flatten_accepted": self.standby_emergency_flatten_accepted,
             "duplicate_cloid_rejected": self.duplicate_cloid_rejected,
+            "failover_duplicate_logical_order_rejected": self.failover_duplicate_logical_order_rejected,
             "total_audit_receipts": self.total_audit_receipts,
             "audit_chain_valid": self.audit_chain_valid,
             "audit_chain_status": self.audit_chain_status,
@@ -714,7 +1073,9 @@ class FencedExecutionBoundary:
       - Monotonic `fencing_token` (never decreases or reuses retired epochs).
       - Unexpired lease (`lease_expiry_ms > now_ms` plus optional clock-skew dead-band).
       - Exact `runner_id == active_lease.leader_id` match.
-      - Idempotent `cloid` deduplication on accepted sends.
+      - Leader- and epoch-independent logical order identity (`logical_order_id`)
+        persisted in a replicated `SharedIntentJournal` across failover, rejecting
+        duplicate logical orders and blocking unreconciled retries of uncertain intents.
       - Unblockable emergency `HALT` / `FLATTEN` reductions exclusively for the
         currently fenced active leader.
       - Tamper-evident SHA-256 hash-chained audit receipts for every decision.
@@ -724,6 +1085,7 @@ class FencedExecutionBoundary:
         self,
         *,
         clock_skew_guard_ms: int = 0,
+        intent_journal: Optional[Union[SharedIntentJournal, Sequence[LogicalIntentJournalEntry]]] = None,
         live: bool = False,
     ) -> None:
         _guard_paper_only(live)
@@ -732,9 +1094,27 @@ class FencedExecutionBoundary:
         self._highest_fencing_token: int = 0
         self._last_observed_now_ms: int = 0
         self._halted: bool = False
-        self._accepted_cloids: Set[str] = set()
+        if intent_journal is None:
+            self._intent_journal: SharedIntentJournal = SharedIntentJournal()
+        elif isinstance(intent_journal, SharedIntentJournal):
+            self._intent_journal = intent_journal
+        else:
+            self._intent_journal = SharedIntentJournal(initial_entries=intent_journal)
+        self._accepted_cloids: Set[str] = {
+            e.cloid
+            for e in self._intent_journal.entries()
+            if e.status in ("ACCEPTED", "RECONCILED_FILLED_OR_OPEN")
+        }
         self._receipts: List[BoundaryAuditReceipt] = []
         self._head_hash: str = GENESIS_RECEIPT_HASH
+
+    @property
+    def intent_journal(self) -> SharedIntentJournal:
+        return self._intent_journal
+
+    def export_intent_journal(self) -> Tuple[LogicalIntentJournalEntry, ...]:
+        """Export an immutable tamper-evident snapshot of the shared logical intent journal."""
+        return self._intent_journal.export_snapshot()
 
     @property
     def execution_mode(self) -> str:
@@ -785,6 +1165,7 @@ class FencedExecutionBoundary:
         intent: str,
         is_reduction: bool,
         bypassed_halt_for_reduction: bool = False,
+        logical_order_id: str = "",
     ) -> BoundaryAuditReceipt:
         seq = len(self._receipts) + 1
         active_tok = self._highest_fencing_token
@@ -816,6 +1197,7 @@ class FencedExecutionBoundary:
             live_order_capable=LIVE_ORDER_CAPABLE,
             prev_receipt_sha256=self._head_hash,
             receipt_sha256=GENESIS_RECEIPT_HASH,
+            logical_order_id=logical_order_id,
         )
         digest = _sha256_canonical(draft.body_for_hash())
         finalized = BoundaryAuditReceipt(
@@ -842,6 +1224,7 @@ class FencedExecutionBoundary:
             live_order_capable=draft.live_order_capable,
             prev_receipt_sha256=draft.prev_receipt_sha256,
             receipt_sha256=digest,
+            logical_order_id=draft.logical_order_id,
         )
         self._receipts.append(finalized)
         self._head_hash = digest
@@ -1205,26 +1588,319 @@ class FencedExecutionBoundary:
             is_reduction=False,
         )
 
-    def submit_order(
+    def _check_intent_journal_dedupe(
+        self,
+        order: FencedOrderRequest,
+    ) -> Tuple[Optional[str], Optional[LogicalIntentJournalEntry]]:
+        """Check replicated logical intent journal & cloid index before allowing send."""
+        assert order.logical_order_id is not None and order.cloid is not None
+        existing = self._intent_journal.get(order.logical_order_id)
+        existing_by_cloid = self._intent_journal.get_by_cloid(order.cloid)
+
+        if existing is not None:
+            if existing.status == "UNCERTAIN":
+                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", existing
+            if existing.status in ("ACCEPTED", "RECONCILED_FILLED_OR_OPEN"):
+                if (
+                    existing.leader_id != order.runner_id
+                    or existing.fencing_token != order.fencing_token
+                ):
+                    return "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER", existing
+                if existing.cloid == order.cloid:
+                    return "DUPLICATE_CLOID_REJECTED", existing
+                return "DUPLICATE_LOGICAL_ORDER_REJECTED", existing
+            # existing.status == "RECONCILED_NOT_SENT" -> retry explicitly unlocked!
+            if (
+                existing_by_cloid is not None
+                and existing_by_cloid.logical_order_id != order.logical_order_id
+            ):
+                return "DUPLICATE_CLOID_REJECTED", existing_by_cloid
+            return None, existing
+
+        if existing_by_cloid is not None:
+            if existing_by_cloid.status == "UNCERTAIN":
+                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", existing_by_cloid
+            return "DUPLICATE_CLOID_REJECTED", existing_by_cloid
+
+        if order.cloid in self._accepted_cloids:
+            return "DUPLICATE_CLOID_REJECTED", None
+
+        return None, None
+
+    def record_uncertain_intent(
         self,
         order: FencedOrderRequest,
         *,
         now_ms: int,
+        reason: str = "GATEWAY_OUTCOME_UNCERTAIN",
         live: bool = False,
     ) -> BoundaryAuditReceipt:
-        """Evaluate an order request at the signing boundary and record an immutable receipt.
+        """Persist an in-flight/ambiguous logical intent into the shared journal.
 
-        Hard-rejects every stale-token, expired-lease, revoked-lease, clock-regressed,
-        runner-mismatched, or duplicate-cloid order. When HALT is active, blocks all
-        opening orders while keeping emergency reductions / flattens from the active
-        fenced leader strictly unblockable.
+        Blocks any retry (including by a promoted standby at a higher epoch) until
+        explicitly reconciled via `reconcile_uncertain_intent(...)`.
         """
         _guard_paper_only(live)
         if not isinstance(order, FencedOrderRequest):
             raise TypeError(f"order must be FencedOrderRequest, got {type(order).__name__}")
         assert_no_secrets(order)
         now = _require_int(now_ms, "now_ms", min_value=0)
-        assert order.cloid is not None
+        norm_reason = _require_non_empty_str(reason, "reason")
+        assert order.cloid is not None and order.logical_order_id is not None
+
+        valid, auth_reason = self._validate_leader_authority(
+            runner_id=order.runner_id,
+            fencing_token=order.fencing_token,
+            now_ms=now,
+        )
+        if not valid:
+            return self._append_receipt(
+                event_type="INTENT_UNCERTAIN",
+                accepted=False,
+                status="REJECTED",
+                reason=auth_reason,
+                runner_id=order.runner_id,
+                order_fencing_token=order.fencing_token,
+                now_ms=now,
+                cloid=order.cloid,
+                logical_order_id=order.logical_order_id,
+                symbol=order.symbol,
+                side=order.side,
+                notional_usd=order.notional_usd,
+                intent=order.intent,
+                is_reduction=order.is_reduction,
+            )
+
+        dedupe_reason, existing = self._check_intent_journal_dedupe(order)
+        if dedupe_reason is not None:
+            return self._append_receipt(
+                event_type="INTENT_UNCERTAIN",
+                accepted=False,
+                status="REJECTED",
+                reason=dedupe_reason,
+                runner_id=order.runner_id,
+                order_fencing_token=order.fencing_token,
+                now_ms=now,
+                cloid=order.cloid,
+                logical_order_id=order.logical_order_id,
+                symbol=order.symbol,
+                side=order.side,
+                notional_usd=order.notional_usd,
+                intent=order.intent,
+                is_reduction=order.is_reduction,
+            )
+
+        if self._halted and not order.is_reduction:
+            return self._append_receipt(
+                event_type="INTENT_UNCERTAIN",
+                accepted=False,
+                status="REJECTED",
+                reason="BOUNDARY_HALTED",
+                runner_id=order.runner_id,
+                order_fencing_token=order.fencing_token,
+                now_ms=now,
+                cloid=order.cloid,
+                logical_order_id=order.logical_order_id,
+                symbol=order.symbol,
+                side=order.side,
+                notional_usd=order.notional_usd,
+                intent=order.intent,
+                is_reduction=order.is_reduction,
+            )
+
+        self._last_observed_now_ms = max(self._last_observed_now_ms, now)
+        attempt_count = (existing.attempt_count + 1) if existing is not None else 1
+        recorded_at = existing.recorded_at_ms if existing is not None else now
+        entry = LogicalIntentJournalEntry(
+            logical_order_id=order.logical_order_id,
+            cloid=order.cloid,
+            book_id=order.book_id,
+            cycle_tag=order.cycle_tag,
+            leg_id=order.leg_id,
+            symbol=order.symbol,
+            side=order.side,
+            notional_usd=order.notional_usd,
+            intent=order.intent,
+            is_reduction=order.is_reduction,
+            leader_id=order.runner_id,
+            fencing_token=order.fencing_token,
+            status="UNCERTAIN",
+            recorded_at_ms=recorded_at,
+            updated_at_ms=now,
+            attempt_count=attempt_count,
+            reconciliation_ref=None,
+            reason=norm_reason,
+        )
+        self._intent_journal.upsert(entry)
+        bypassed_halt = self._halted and order.is_reduction
+        return self._append_receipt(
+            event_type="INTENT_UNCERTAIN",
+            accepted=True,
+            status="UNCERTAIN_INTENT_RECORDED",
+            reason=norm_reason,
+            runner_id=order.runner_id,
+            order_fencing_token=order.fencing_token,
+            now_ms=now,
+            cloid=order.cloid,
+            logical_order_id=order.logical_order_id,
+            symbol=order.symbol,
+            side=order.side,
+            notional_usd=order.notional_usd,
+            intent=order.intent,
+            is_reduction=order.is_reduction,
+            bypassed_halt_for_reduction=bypassed_halt,
+        )
+
+    def reconcile_uncertain_intent(
+        self,
+        *,
+        logical_order_id: str,
+        runner_id: str,
+        fencing_token: int,
+        now_ms: int,
+        outcome: str,
+        reconciliation_ref: str,
+        live: bool = False,
+    ) -> BoundaryAuditReceipt:
+        """Explicitly reconcile an UNCERTAIN logical intent from the active fenced leader.
+
+        `outcome="CONFIRMED_ABSENT"` proves the prior uncertain send never landed on the
+        exchange and unlocks a single retry. `outcome="CONFIRMED_OPEN_OR_FILLED"` seals
+        the logical order ID permanently against duplicate submission.
+        """
+        _guard_paper_only(live)
+        lid = _require_non_empty_str(logical_order_id, "logical_order_id")
+        norm_runner = _require_non_empty_str(runner_id, "runner_id")
+        tok = _require_int(fencing_token, "fencing_token")
+        now = _require_int(now_ms, "now_ms", min_value=0)
+        norm_outcome = _require_non_empty_str(outcome, "outcome").upper()
+        if norm_outcome not in VALID_RECONCILE_OUTCOMES:
+            raise ValueError(
+                f"outcome must be one of {sorted(VALID_RECONCILE_OUTCOMES)}, got {outcome!r}"
+            )
+        norm_ref = _require_non_empty_str(reconciliation_ref, "reconciliation_ref")
+
+        existing = self._intent_journal.get(lid)
+        if existing is None:
+            raise KeyError(f"Unknown logical_order_id {lid!r} in shared intent journal")
+
+        valid, auth_reason = self._validate_leader_authority(
+            runner_id=norm_runner,
+            fencing_token=tok,
+            now_ms=now,
+        )
+        if not valid:
+            return self._append_receipt(
+                event_type="INTENT_RECONCILE",
+                accepted=False,
+                status="REJECTED",
+                reason=auth_reason,
+                runner_id=norm_runner,
+                order_fencing_token=tok,
+                now_ms=now,
+                cloid=existing.cloid,
+                logical_order_id=lid,
+                symbol=existing.symbol,
+                side=existing.side,
+                notional_usd=existing.notional_usd,
+                intent=existing.intent,
+                is_reduction=existing.is_reduction,
+            )
+
+        if existing.status != "UNCERTAIN":
+            return self._append_receipt(
+                event_type="INTENT_RECONCILE",
+                accepted=False,
+                status="REJECTED",
+                reason="INTENT_NOT_UNCERTAIN",
+                runner_id=norm_runner,
+                order_fencing_token=tok,
+                now_ms=now,
+                cloid=existing.cloid,
+                logical_order_id=lid,
+                symbol=existing.symbol,
+                side=existing.side,
+                notional_usd=existing.notional_usd,
+                intent=existing.intent,
+                is_reduction=existing.is_reduction,
+            )
+
+        self._last_observed_now_ms = max(self._last_observed_now_ms, now)
+        if norm_outcome == "CONFIRMED_ABSENT":
+            next_journal_status = "RECONCILED_NOT_SENT"
+            receipt_status = "INTENT_RECONCILED_ABSENT"
+            receipt_reason = "UNCERTAIN_INTENT_CONFIRMED_ABSENT_RETRY_UNLOCKED"
+        else:
+            next_journal_status = "RECONCILED_FILLED_OR_OPEN"
+            receipt_status = "INTENT_RECONCILED_LIVE_OR_FILLED"
+            receipt_reason = "UNCERTAIN_INTENT_CONFIRMED_LIVE_OR_FILLED_SEALED"
+            self._accepted_cloids.add(existing.cloid)
+
+        updated_entry = LogicalIntentJournalEntry(
+            logical_order_id=existing.logical_order_id,
+            cloid=existing.cloid,
+            book_id=existing.book_id,
+            cycle_tag=existing.cycle_tag,
+            leg_id=existing.leg_id,
+            symbol=existing.symbol,
+            side=existing.side,
+            notional_usd=existing.notional_usd,
+            intent=existing.intent,
+            is_reduction=existing.is_reduction,
+            leader_id=existing.leader_id,
+            fencing_token=existing.fencing_token,
+            status=next_journal_status,
+            recorded_at_ms=existing.recorded_at_ms,
+            updated_at_ms=now,
+            attempt_count=existing.attempt_count,
+            reconciliation_ref=norm_ref,
+            reason=receipt_reason,
+        )
+        self._intent_journal.upsert(updated_entry)
+        return self._append_receipt(
+            event_type="INTENT_RECONCILE",
+            accepted=True,
+            status=receipt_status,
+            reason=receipt_reason,
+            runner_id=norm_runner,
+            order_fencing_token=tok,
+            now_ms=now,
+            cloid=existing.cloid,
+            logical_order_id=lid,
+            symbol=existing.symbol,
+            side=existing.side,
+            notional_usd=existing.notional_usd,
+            intent=existing.intent,
+            is_reduction=existing.is_reduction,
+        )
+
+    def submit_order(
+        self,
+        order: FencedOrderRequest,
+        *,
+        now_ms: int,
+        uncertain: bool = False,
+        live: bool = False,
+    ) -> BoundaryAuditReceipt:
+        """Evaluate an order request at the signing boundary and record an immutable receipt.
+
+        Hard-rejects every stale-token, expired-lease, revoked-lease, clock-regressed,
+        runner-mismatched, unreconciled-uncertain, duplicate-logical-order (including
+        across leader failover & higher epochs), or duplicate-cloid order. When HALT is
+        active, blocks all opening orders while keeping emergency reductions / flattens
+        from the active fenced leader strictly unblockable.
+        """
+        _guard_paper_only(live)
+        if not isinstance(uncertain, bool):
+            raise ValueError(f"uncertain must be bool, got {type(uncertain).__name__}")
+        if uncertain:
+            return self.record_uncertain_intent(order, now_ms=now_ms, live=live)
+
+        if not isinstance(order, FencedOrderRequest):
+            raise TypeError(f"order must be FencedOrderRequest, got {type(order).__name__}")
+        assert_no_secrets(order)
+        now = _require_int(now_ms, "now_ms", min_value=0)
+        assert order.cloid is not None and order.logical_order_id is not None
 
         valid, auth_reason = self._validate_leader_authority(
             runner_id=order.runner_id,
@@ -1241,6 +1917,7 @@ class FencedExecutionBoundary:
                 order_fencing_token=order.fencing_token,
                 now_ms=now,
                 cloid=order.cloid,
+                logical_order_id=order.logical_order_id,
                 symbol=order.symbol,
                 side=order.side,
                 notional_usd=order.notional_usd,
@@ -1248,16 +1925,18 @@ class FencedExecutionBoundary:
                 is_reduction=order.is_reduction,
             )
 
-        if order.cloid in self._accepted_cloids:
+        dedupe_reason, existing = self._check_intent_journal_dedupe(order)
+        if dedupe_reason is not None:
             return self._append_receipt(
                 event_type="ORDER_SUBMIT",
                 accepted=False,
                 status="REJECTED",
-                reason="DUPLICATE_CLOID_REJECTED",
+                reason=dedupe_reason,
                 runner_id=order.runner_id,
                 order_fencing_token=order.fencing_token,
                 now_ms=now,
                 cloid=order.cloid,
+                logical_order_id=order.logical_order_id,
                 symbol=order.symbol,
                 side=order.side,
                 notional_usd=order.notional_usd,
@@ -1275,6 +1954,7 @@ class FencedExecutionBoundary:
                 order_fencing_token=order.fencing_token,
                 now_ms=now,
                 cloid=order.cloid,
+                logical_order_id=order.logical_order_id,
                 symbol=order.symbol,
                 side=order.side,
                 notional_usd=order.notional_usd,
@@ -1282,15 +1962,39 @@ class FencedExecutionBoundary:
                 is_reduction=order.is_reduction,
             )
 
-        # Advance monotonic boundary clock and persist cloid only on accepted leader sends.
+        # Advance monotonic boundary clock and persist logical order + cloid into shared journal.
         self._last_observed_now_ms = max(self._last_observed_now_ms, now)
-        self._accepted_cloids.add(order.cloid)
+        attempt_count = (existing.attempt_count + 1) if existing is not None else 1
+        recorded_at = existing.recorded_at_ms if existing is not None else now
+        reconcile_ref = existing.reconciliation_ref if existing is not None else None
         bypassed_halt = self._halted and order.is_reduction
         accept_reason = (
             "EMERGENCY_REDUCTION_UNBLOCKABLE_UNDER_HALT"
             if bypassed_halt
             else "FENCING_PASSED_PAPER_SHADOW"
         )
+        journal_entry = LogicalIntentJournalEntry(
+            logical_order_id=order.logical_order_id,
+            cloid=order.cloid,
+            book_id=order.book_id,
+            cycle_tag=order.cycle_tag,
+            leg_id=order.leg_id,
+            symbol=order.symbol,
+            side=order.side,
+            notional_usd=order.notional_usd,
+            intent=order.intent,
+            is_reduction=order.is_reduction,
+            leader_id=order.runner_id,
+            fencing_token=order.fencing_token,
+            status="ACCEPTED",
+            recorded_at_ms=recorded_at,
+            updated_at_ms=now,
+            attempt_count=attempt_count,
+            reconciliation_ref=reconcile_ref,
+            reason=accept_reason,
+        )
+        self._intent_journal.upsert(journal_entry)
+        self._accepted_cloids.add(order.cloid)
         return self._append_receipt(
             event_type="ORDER_SUBMIT",
             accepted=True,
@@ -1300,6 +2004,7 @@ class FencedExecutionBoundary:
             order_fencing_token=order.fencing_token,
             now_ms=now,
             cloid=order.cloid,
+            logical_order_id=order.logical_order_id,
             symbol=order.symbol,
             side=order.side,
             notional_usd=order.notional_usd,
@@ -1455,6 +2160,18 @@ class FencedExecutionBoundary:
         if not dup_rec.accepted:
             rejection_counts[dup_rec.reason] = rejection_counts.get(dup_rec.reason, 0) + 1
 
+        # Cross-failover logical idempotency check: standby retrying primary's accepted
+        # BTC buy under a new leader + higher epoch MUST be deduplicated/rejected!
+        failover_retry = FencedOrderRequest(
+            s_id, 2, "BTC", "BUY", Decimal("12500.00"), "OPEN", cycle_tag="drill-pre-1"
+        )
+        failover_dup_rec = boundary.submit_order(failover_retry, now_ms=t_promote + 6_750)
+        failover_dup_rejected = 0 if failover_dup_rec.accepted else 1
+        if not failover_dup_rec.accepted:
+            rejection_counts[failover_dup_rec.reason] = (
+                rejection_counts.get(failover_dup_rec.reason, 0) + 1
+            )
+
         # Phase 5: Active fenced Standby triggers emergency HALT + unblockable FLATTEN.
         halt_rec = boundary.trigger_emergency_halt(
             runner_id=s_id,
@@ -1507,6 +2224,7 @@ class FencedExecutionBoundary:
             and stale_accepted == 0
             and standby_opening_accepted == 3
             and dup_rejected == 1
+            and failover_dup_rejected == 1
             and halt_rec.accepted
             and standby_halt_blocked_opening == 1
             and standby_flatten_accepted == 2
@@ -1534,6 +2252,7 @@ class FencedExecutionBoundary:
             audit_chain_head_sha256=head_hash,
             rejection_reason_counts=rejection_counts,
             drill_passed=drill_passed,
+            failover_duplicate_logical_order_rejected=failover_dup_rejected,
         )
 
 
@@ -1578,8 +2297,12 @@ class MarketLiquiditySpec:
     fee_schedule_verified: bool = FEE_SCHEDULE_VERIFIED
 
     def __post_init__(self) -> None:
-        norm_sym = _require_non_empty_str(self.symbol, "symbol")
-        norm_venue = _require_non_empty_str(self.venue, "venue")
+        norm_venue = _require_non_empty_str(self.venue, "venue").lower()
+        if norm_venue not in SUPPORTED_VENUES:
+            raise ValueError(
+                f"UNSUPPORTED_VENUE: {self.venue!r} not in supported venues {sorted(SUPPORTED_VENUES)}"
+            )
+        norm_sym = canonicalize_symbol(self.symbol, venue=norm_venue)
         norm_kind = _require_non_empty_str(self.market_kind, "market_kind").lower()
         if norm_kind not in ("perp", "spot", "builder_perp"):
             raise ValueError(f"Unsupported market_kind: {self.market_kind!r}")
@@ -1621,20 +2344,18 @@ class MarketLiquiditySpec:
         }
 
 
-def _coerce_market_spec(symbol: str, raw: Union[MarketLiquiditySpec, Mapping[str, Any]]) -> MarketLiquiditySpec:
+def _coerce_market_spec(
+    symbol: str,
+    raw: Union[MarketLiquiditySpec, Mapping[str, Any]],
+) -> MarketLiquiditySpec:
+    """Validate and canonicalize one market liquidity entry without ever relabelling symbols."""
     if isinstance(raw, MarketLiquiditySpec):
-        if raw.symbol != symbol:
-            return MarketLiquiditySpec(
-                symbol=symbol,
-                depth_usd=raw.depth_usd,
-                adv_usd=raw.adv_usd,
-                half_spread_bp=raw.half_spread_bp,
-                taker_fee_bp=raw.taker_fee_bp,
-                daily_vol=raw.daily_vol,
-                market_kind=raw.market_kind,
-                venue=raw.venue,
-                is_top_10=raw.is_top_10,
-                fee_schedule_verified=raw.fee_schedule_verified,
+        key_canon = canonicalize_symbol(symbol, venue=raw.venue)
+        spec_canon = canonicalize_symbol(raw.symbol, venue=raw.venue)
+        if spec_canon != key_canon:
+            raise ValueError(
+                f"MARKET_SPEC_SYMBOL_MISMATCH: mapping key {symbol!r} (canonical {key_canon!r}) "
+                f"disagrees with MarketLiquiditySpec.symbol {raw.symbol!r} (canonical {spec_canon!r})"
             )
         return raw
     if not isinstance(raw, Mapping):
@@ -1643,7 +2364,21 @@ def _coerce_market_spec(symbol: str, raw: Union[MarketLiquiditySpec, Mapping[str
     if "depth_usd" not in raw or "adv_usd" not in raw:
         raise ValueError(f"Market liquidity entry for {symbol!r} requires 'depth_usd' and 'adv_usd'")
 
-    inferred_kind = "spot" if symbol.startswith("@") else ("builder_perp" if ":" in symbol else "perp")
+    spec_venue = _require_non_empty_str(raw.get("venue", "hyperliquid"), f"{symbol}.venue").lower()
+    if spec_venue not in SUPPORTED_VENUES:
+        raise ValueError(
+            f"UNSUPPORTED_VENUE: {spec_venue!r} for {symbol!r} not in {sorted(SUPPORTED_VENUES)}"
+        )
+    key_canon = canonicalize_symbol(symbol, venue=spec_venue)
+    if "symbol" in raw and raw["symbol"] is not None:
+        inner_canon = canonicalize_symbol(raw["symbol"], venue=spec_venue)
+        if inner_canon != key_canon:
+            raise ValueError(
+                f"MARKET_SPEC_SYMBOL_MISMATCH: mapping key {symbol!r} (canonical {key_canon!r}) "
+                f"disagrees with spec['symbol'] {raw['symbol']!r} (canonical {inner_canon!r})"
+            )
+
+    inferred_kind = "spot" if key_canon.startswith("@") else ("builder_perp" if ":" in key_canon else "perp")
     market_kind = str(raw.get("market_kind", inferred_kind))
     default_fee = (
         DEFAULT_SPOT_TAKER_FEE_BP
@@ -1653,19 +2388,19 @@ def _coerce_market_spec(symbol: str, raw: Union[MarketLiquiditySpec, Mapping[str
     default_half_spread = Decimal("1.50") if market_kind == "spot" else Decimal("1.00")
     is_top_10 = raw.get("is_top_10", False)
     if not isinstance(is_top_10, bool):
-        raise ValueError(f"{symbol}.is_top_10 must be bool, got {type(is_top_10).__name__}")
+        raise ValueError(f"{key_canon}.is_top_10 must be bool, got {type(is_top_10).__name__}")
     fee_verified = raw.get("fee_schedule_verified", FEE_SCHEDULE_VERIFIED)
     if not isinstance(fee_verified, bool):
-        raise ValueError(f"{symbol}.fee_schedule_verified must be bool, got {type(fee_verified).__name__}")
+        raise ValueError(f"{key_canon}.fee_schedule_verified must be bool, got {type(fee_verified).__name__}")
     return MarketLiquiditySpec(
-        symbol=symbol,
+        symbol=key_canon,
         depth_usd=raw["depth_usd"],
         adv_usd=raw["adv_usd"],
         half_spread_bp=raw.get("half_spread_bp", default_half_spread),
         taker_fee_bp=raw.get("taker_fee_bp", default_fee),
         daily_vol=raw.get("daily_vol", DEFAULT_DAILY_VOL),
         market_kind=market_kind,
-        venue=str(raw.get("venue", "hyperliquid")),
+        venue=spec_venue,
         is_top_10=is_top_10,
         fee_schedule_verified=fee_verified,
     )
@@ -1872,15 +2607,23 @@ def evaluate_book_capacity_acceptance(
     crash_depth_divisor: NumericLike = DEFAULT_CRASH_DEPTH_DIVISOR,
     max_paired_cost_bp: Optional[NumericLike] = DEFAULT_MAX_PAIRED_COST_BP,
     min_order_usd: NumericLike = MIN_ORDER_USD,
+    venue: str = "hyperliquid",
     live: bool = False,
 ) -> BookCapacityReport:
     """Evaluate exact paired entry + emergency crash-flatten capacity across an AUM ladder.
 
     All notional, slippage, fee, depth-utilization, ADV-share, and AUM cutoffs use
-    exact `decimal.Decimal` (`ROUND_HALF_UP`) with zero mid fills.
+    exact `decimal.Decimal` (`ROUND_HALF_UP`) with zero mid fills. Enforces venue-aware
+    symbol canonicalization, strict agreement between target symbol, mapping key, and
+    `MarketLiquiditySpec.symbol`, and fail-closed rejection of post-normalization collisions.
     """
     _guard_paper_only(live)
     norm_book = _require_non_empty_str(book_name, "book_name")
+    norm_book_venue = _require_non_empty_str(venue, "venue").lower()
+    if norm_book_venue not in SUPPORTED_VENUES:
+        raise ValueError(
+            f"UNSUPPORTED_VENUE: {venue!r} not in supported venues {sorted(SUPPORTED_VENUES)}"
+        )
     if not isinstance(target_weights, Mapping) or not target_weights:
         raise ValueError("target_weights must be a non-empty mapping of symbol -> signed weight")
     if not isinstance(market_depth_and_adv, Mapping):
@@ -1915,30 +2658,56 @@ def evaluate_book_capacity_acceptance(
             )
         parsed_ladder.append(aum_dec)
 
-    # Parse active non-zero target weights deterministically.
-    active_weights: List[Tuple[str, Decimal]] = []
+    # 1. Validate & canonicalize EVERY entry in market_depth_and_adv first (fail closed on
+    #    key/spec symbol disagreement, post-normalization collisions, or bad numeric fields).
+    all_parsed_markets: Dict[str, MarketLiquiditySpec] = {}
+    market_raw_key_by_canon: Dict[str, str] = {}
+    for raw_key, raw_spec in sorted(market_depth_and_adv.items(), key=lambda kv: str(kv[0])):
+        raw_key_str = _require_non_empty_str(raw_key, "market symbol")
+        spec = _coerce_market_spec(raw_key_str, raw_spec)
+        canon_key = spec.symbol
+        if canon_key in all_parsed_markets:
+            raise ValueError(
+                f"SYMBOL_CANONICALIZATION_COLLISION: market_depth_and_adv keys "
+                f"{market_raw_key_by_canon[canon_key]!r} and {raw_key_str!r} both normalize to {canon_key!r}"
+            )
+        all_parsed_markets[canon_key] = spec
+        market_raw_key_by_canon[canon_key] = raw_key_str
+
+    # 2. Canonicalize ALL target_weights keys & reject any post-normalization collision
+    #    (even if one colliding entry has zero weight).
+    active_weights_map: Dict[str, Decimal] = {}
+    target_raw_key_by_canon: Dict[str, str] = {}
     for raw_sym, raw_w in sorted(target_weights.items(), key=lambda kv: str(kv[0])):
-        sym = _require_non_empty_str(raw_sym, "symbol")
-        w_dec = _to_decimal(raw_w, f"target_weights[{sym}]", allow_zero=True, allow_negative=True)
+        raw_sym_str = _require_non_empty_str(raw_sym, "symbol")
+        w_dec = _to_decimal(raw_w, f"target_weights[{raw_sym_str}]", allow_zero=True, allow_negative=True)
+        sym_canon = canonicalize_symbol(raw_sym_str, venue=norm_book_venue)
+        if sym_canon in target_raw_key_by_canon:
+            raise ValueError(
+                f"SYMBOL_CANONICALIZATION_COLLISION: target_weights keys "
+                f"{target_raw_key_by_canon[sym_canon]!r} and {raw_sym_str!r} both normalize to {sym_canon!r}"
+            )
+        target_raw_key_by_canon[sym_canon] = raw_sym_str
         if w_dec != 0:
-            active_weights.append((sym, w_dec))
+            active_weights_map[sym_canon] = w_dec
+
+    active_weights: List[Tuple[str, Decimal]] = sorted(active_weights_map.items(), key=lambda kv: kv[0])
     if not active_weights:
         raise ValueError("target_weights must contain at least one non-zero active leg")
 
-    # Parse & validate every referenced market liquidity spec (fail-closed on bad numbers).
+    # 3. Bind each canonicalized active target symbol strictly to its identically named market spec.
     parsed_markets: Dict[str, MarketLiquiditySpec] = {}
     missing_symbols: List[str] = []
     for sym, _ in active_weights:
-        if sym in market_depth_and_adv:
-            parsed_markets[sym] = _coerce_market_spec(sym, market_depth_and_adv[sym])
+        if sym in all_parsed_markets:
+            spec = all_parsed_markets[sym]
+            if spec.symbol != sym:
+                raise ValueError(
+                    f"MARKET_SPEC_SYMBOL_MISMATCH: target symbol {sym!r} != MarketLiquiditySpec.symbol {spec.symbol!r}"
+                )
+            parsed_markets[sym] = spec
         else:
             missing_symbols.append(sym)
-    # Also validate any additional entries provided in market_depth_and_adv so malformed
-    # NaN/Inf/bool entries never pass silently.
-    for raw_sym, raw_spec in market_depth_and_adv.items():
-        sym = _require_non_empty_str(raw_sym, "market symbol")
-        if sym not in parsed_markets:
-            _coerce_market_spec(sym, raw_spec)
 
     with localcontext() as ctx:
         ctx.prec = _DEC_PREC
@@ -2479,17 +3248,22 @@ __all__ = [
     "GENESIS_RECEIPT_HASH",
     "LIVE_ORDER_CAPABLE",
     "LegCapacityEvaluation",
+    "LogicalIntentJournalEntry",
     "MIN_ORDER_USD",
     "MarketLiquiditySpec",
     "PAPER_SHADOW_ONLY",
     "PROVENANCE_TIER",
     "PartitionDrillReport",
     "SCHEMA_VERSION",
+    "SUPPORTED_VENUES",
+    "SharedIntentJournal",
     "assert_no_secrets",
     "build_fencing_capacity_summary",
     "canonical_market_liquidity",
     "canonical_target_books",
+    "canonicalize_symbol",
     "derive_cloid",
+    "derive_logical_order_id",
     "evaluate_book_capacity_acceptance",
     "live_order_capable",
     "partition_drill_replay",

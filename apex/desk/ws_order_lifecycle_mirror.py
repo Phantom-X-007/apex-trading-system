@@ -213,6 +213,18 @@ class OverfillError(ValueError):
     """Raised when cumulative filled quantity exceeds submitted order quantity."""
 
 
+class QuantityConservationError(ValueError):
+    """Raised when an order transition violates sent == filled + open + cancelled."""
+
+
+class OrphanFallbackStatus(str, Enum):
+    PENDING = "PENDING"
+    AMBIGUOUS = "AMBIGUOUS"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    FAILED = "FAILED"
+
+
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
@@ -943,6 +955,33 @@ class WsOrderEvent:
 
 
 @dataclass(frozen=True)
+class RestFillRecord:
+    """Authoritative REST fill record used for omitted-order fill + position reconciliation."""
+
+    cloid: str
+    coin: str
+    fill_id: str
+    fill_qty: Decimal
+    fill_px: Decimal
+    is_maker: bool = True
+    fee_usd: Optional[Decimal] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "cloid", _require_non_empty_str("cloid", self.cloid))
+        object.__setattr__(self, "coin", _require_non_empty_str("coin", self.coin))
+        object.__setattr__(self, "fill_id", _require_non_empty_str("fill_id", self.fill_id))
+        object.__setattr__(self, "fill_qty", to_decimal("fill_qty", self.fill_qty))
+        object.__setattr__(self, "fill_px", to_decimal("fill_px", self.fill_px))
+        object.__setattr__(self, "is_maker", _require_bool("is_maker", self.is_maker))
+        if self.fee_usd is not None:
+            object.__setattr__(
+                self,
+                "fee_usd",
+                to_decimal("fee_usd", self.fee_usd, allow_zero=True, allow_negative=True),
+            )
+
+
+@dataclass(frozen=True)
 class RestOrderSnapshot:
     """Authoritative REST order snapshot used to recover from WS sequence gaps/disconnects."""
 
@@ -954,6 +993,8 @@ class RestOrderSnapshot:
     venue_order_id: Optional[str] = None
     fill_ids: Tuple[str, ...] = ()
     fees_paid_usd: Optional[Decimal] = None
+    open_qty: Optional[Decimal] = None
+    cancelled_qty: Optional[Decimal] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "cloid", _require_non_empty_str("cloid", self.cloid))
@@ -984,6 +1025,14 @@ class RestOrderSnapshot:
                 self,
                 "fees_paid_usd",
                 to_decimal("fees_paid_usd", self.fees_paid_usd, allow_zero=True, allow_negative=True),
+            )
+        if self.open_qty is not None:
+            object.__setattr__(self, "open_qty", to_decimal("open_qty", self.open_qty, allow_zero=True))
+        if self.cancelled_qty is not None:
+            object.__setattr__(
+                self,
+                "cancelled_qty",
+                to_decimal("cancelled_qty", self.cancelled_qty, allow_zero=True),
             )
 
 
@@ -1066,6 +1115,48 @@ class OrderLifecycleState:
         }
 
 
+@dataclass
+class OrphanFallbackState:
+    """Tracked lifecycle state of one emitted orphan fallback mitigation request."""
+
+    fallback_id: str
+    pair_id: str
+    venue: str
+    coin: str
+    side: OrderSide
+    requested_qty: Decimal
+    attempt_number: int
+    emitted_at_ms: int
+    status: OrphanFallbackStatus = OrphanFallbackStatus.PENDING
+    confirmed_filled_qty: Decimal = _DEC_ZERO
+    pending_qty: Decimal = _DEC_ZERO
+    failed_qty: Decimal = _DEC_ZERO
+    avg_fill_px: Optional[Decimal] = None
+    fill_ids: Tuple[str, ...] = ()
+    last_updated_ms: int = 0
+    reason: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "fallback_id": self.fallback_id,
+            "pair_id": self.pair_id,
+            "venue": self.venue,
+            "coin": self.coin,
+            "side": self.side.value,
+            "requested_qty": _dec_to_json_float(q_qty(self.requested_qty)),
+            "attempt_number": self.attempt_number,
+            "emitted_at_ms": self.emitted_at_ms,
+            "status": self.status.value,
+            "confirmed_filled_qty": _dec_to_json_float(q_qty(self.confirmed_filled_qty)),
+            "pending_qty": _dec_to_json_float(q_qty(self.pending_qty)),
+            "failed_qty": _dec_to_json_float(q_qty(self.failed_qty)),
+            "avg_fill_px": _dec_to_json_float(q_px(self.avg_fill_px)) if self.avg_fill_px is not None else None,
+            "fill_ids": list(self.fill_ids),
+            "last_updated_ms": self.last_updated_ms,
+            "reason": self.reason,
+        }
+
+
 @dataclass(frozen=True)
 class OrphanFallbackAction:
     """Mandatory risk-reducing taker fallback exit emitted on one-leg orphan exposure."""
@@ -1091,6 +1182,10 @@ class OrphanFallbackAction:
     detected_at_ms: int
     source_cloid: str
     failed_hedge_cloids: Tuple[str, ...]
+    fallback_id: str = ""
+    attempt_number: int = 1
+    escalation_level: str = "INITIAL"
+    prior_pending_fallback_ids: Tuple[str, ...] = ()
     execution_mode: str = EXECUTION_MODE
     live_order_capable: bool = LIVE_ORDER_CAPABLE
     fee_schedule_verified: bool = FEE_SCHEDULE_VERIFIED
@@ -1098,6 +1193,10 @@ class OrphanFallbackAction:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "action_type": self.action_type,
+            "fallback_id": self.fallback_id,
+            "attempt_number": self.attempt_number,
+            "escalation_level": self.escalation_level,
+            "prior_pending_fallback_ids": list(self.prior_pending_fallback_ids),
             "pair_id": self.pair_id,
             "venue": self.venue,
             "coin": self.coin,
@@ -1201,6 +1300,7 @@ class ReconcileResult:
     conflicts: Tuple[str, ...]
     orphan_actions: Tuple[OrphanFallbackAction, ...]
     chain_digest: str
+    unresolved_orders: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1215,6 +1315,7 @@ class ReconcileResult:
             "orders_updated": list(self.orders_updated),
             "foreign_orders": list(self.foreign_orders),
             "conflicts": list(self.conflicts),
+            "unresolved_orders": list(self.unresolved_orders),
             "orphan_actions": [a.to_dict() for a in self.orphan_actions],
             "chain_digest": self.chain_digest,
         }
@@ -1279,7 +1380,9 @@ class OrderLifecycleMirror:
         self._orders: Dict[str, OrderLifecycleState] = {}
         self._pair_limits: Dict[str, Decimal] = {}
         self._pair_orders: Dict[str, List[str]] = {}
-        self._pair_mitigated_usd: Dict[str, Decimal] = {}
+        self._orphan_fallback_states: Dict[str, OrphanFallbackState] = {}
+        self._pair_fallback_ids: Dict[str, List[str]] = {}
+        self._pair_fallback_attempts: Dict[str, int] = {}
         self._seen_fill_ids: Set[str] = set()
 
         self._orphan_actions: List[OrphanFallbackAction] = []
@@ -1382,7 +1485,8 @@ class OrderLifecycleMirror:
         )
         self._pair_limits[pid] = cap
         self._pair_orders.setdefault(pid, [])
-        self._pair_mitigated_usd.setdefault(pid, _DEC_ZERO)
+        self._pair_fallback_ids.setdefault(pid, [])
+        self._pair_fallback_attempts.setdefault(pid, 0)
 
     def check_feed_freshness(self, now_ms: int) -> FeedHealthState:
         """Fail-closed freshness check against last observed WS arrival time."""
@@ -1599,6 +1703,38 @@ class OrderLifecycleMirror:
         fee_bp = self.maker_fee_bp if is_maker else self.taker_fee_bp
         return q_usd(fill_qty * fill_px * (fee_bp / _DEC_BPS))
 
+    @staticmethod
+    def _verify_quantity_conservation(
+        sent_qty: Decimal,
+        filled_qty: Decimal,
+        open_qty: Decimal,
+        cancelled_qty: Decimal,
+    ) -> bool:
+        return (
+            filled_qty >= _DEC_ZERO
+            and open_qty >= _DEC_ZERO
+            and cancelled_qty >= _DEC_ZERO
+            and _normalize_zero(filled_qty + open_qty + cancelled_qty) == sent_qty
+        )
+
+    def _halt_on_conservation_violation(
+        self,
+        *,
+        kind: str,
+        payload: Dict[str, Any],
+        rollback_seq: Optional[int] = None,
+        rollback_arrival_ms: Optional[int] = None,
+        restore_arrival: bool = False,
+    ) -> None:
+        if rollback_seq is not None:
+            self._last_seq = rollback_seq
+        if restore_arrival:
+            self._last_event_arrival_ms = rollback_arrival_ms
+        self._feed_health = FeedHealthState.SEQUENCE_GAP_HALT
+        self._openings_allowed = False
+        self._reconcile_required = True
+        self._append_chain(kind, payload)
+
     def _apply_fill(
         self,
         order: OrderLifecycleState,
@@ -1609,26 +1745,165 @@ class OrderLifecycleMirror:
         is_maker: bool,
         fee_usd: Optional[Decimal],
         event_type: WsEventType,
-    ) -> bool:
-        """Apply one fill slice with strict idempotent deduplication and overfill guard.
+        rollback_seq: Optional[int] = None,
+        rollback_arrival_ms: Optional[int] = None,
+    ) -> Tuple[bool, str]:
+        """Apply one fill slice with strict idempotent deduplication, overfill guard,
+        and exact Decimal quantity conservation (sent == filled + open + cancelled).
 
-        Returns True if the fill was applied, False if deduplicated as replay.
+        Returns (applied, status_label). Validates ALL invariants BEFORE mutating order.
         """
         if fill_id in self._seen_fill_ids or fill_id in order.fill_ids:
             self._duplicate_fill_count += 1
-            return False
+            return False, "DUPLICATE_FILL_IGNORED"
+
+        if order.state == OrderState.POST_ONLY_REJECTED:
+            self._halt_on_conservation_violation(
+                kind="QUANTITY_CONSERVATION_HALT",
+                payload={
+                    "cloid": order.cloid,
+                    "reason": "FILL_ON_POST_ONLY_REJECTED",
+                    "fill_qty": _dec_to_canon_str(fill_qty),
+                },
+                rollback_seq=rollback_seq,
+                rollback_arrival_ms=rollback_arrival_ms,
+                restore_arrival=rollback_seq is not None,
+            )
+            raise QuantityConservationError(
+                f"Cannot apply fill ({fill_qty}) to POST_ONLY_REJECTED order {order.cloid}"
+            )
 
         new_filled = _normalize_zero(order.filled_qty + fill_qty)
         if new_filled > order.sent_qty:
-            self._feed_health = FeedHealthState.SEQUENCE_GAP_HALT
-            self._openings_allowed = False
-            self._reconcile_required = True
+            self._halt_on_conservation_violation(
+                kind="OVERFILL_HALT",
+                payload={
+                    "cloid": order.cloid,
+                    "sent_qty": _dec_to_canon_str(order.sent_qty),
+                    "current_filled_qty": _dec_to_canon_str(order.filled_qty),
+                    "fill_qty": _dec_to_canon_str(fill_qty),
+                },
+                rollback_seq=rollback_seq,
+                rollback_arrival_ms=rollback_arrival_ms,
+                restore_arrival=rollback_seq is not None,
+            )
             raise OverfillError(
                 f"Overfill detected for {order.cloid}: filled {new_filled} > sent {order.sent_qty}"
             )
 
+        was_cancel_pending = order.state == OrderState.CANCEL_PENDING_UNCERTAIN
+        was_terminal_cancelled = order.state in (
+            OrderState.CANCELLED,
+            OrderState.EXPIRED,
+            OrderState.RECONCILED_TERMINAL,
+        )
+
+        # Compute & validate post-transition quantities BEFORE mutating order state!
+        if was_terminal_cancelled:
+            if order.open_qty != _DEC_ZERO or fill_qty > order.cancelled_qty:
+                self._halt_on_conservation_violation(
+                    kind="QUANTITY_CONSERVATION_HALT",
+                    payload={
+                        "cloid": order.cloid,
+                        "reason": "LATE_FILL_EXCEEDS_CANCELLED_QTY",
+                        "fill_qty": _dec_to_canon_str(fill_qty),
+                        "cancelled_qty": _dec_to_canon_str(order.cancelled_qty),
+                        "open_qty": _dec_to_canon_str(order.open_qty),
+                    },
+                    rollback_seq=rollback_seq,
+                    rollback_arrival_ms=rollback_arrival_ms,
+                    restore_arrival=rollback_seq is not None,
+                )
+                raise OverfillError(
+                    f"Late fill ({fill_qty}) exceeds cancelled_qty ({order.cancelled_qty}) "
+                    f"for terminal order {order.cloid}"
+                )
+            new_open = _DEC_ZERO
+            new_cancelled = _normalize_zero(order.cancelled_qty - fill_qty)
+            new_exposure_uncertain = False
+            if new_cancelled == _DEC_ZERO and order.state == OrderState.CANCELLED:
+                new_state = OrderState.CANCEL_REJECTED_FILLED
+                resolved_cancel_race = True
+                status_label = "CANCEL_REJECTED_FILLED"
+            else:
+                new_state = order.state  # Preserve terminal status; never reopen open_qty!
+                resolved_cancel_race = False
+                status_label = "LATE_FILL_ON_TERMINAL_ORDER"
+        else:
+            if event_type == WsEventType.FILL and new_filled < order.sent_qty:
+                self._halt_on_conservation_violation(
+                    kind="QUANTITY_CONSERVATION_HALT",
+                    payload={
+                        "cloid": order.cloid,
+                        "reason": "TERMINAL_FILL_UNDERFILLED",
+                        "sent_qty": _dec_to_canon_str(order.sent_qty),
+                        "candidate_filled_qty": _dec_to_canon_str(new_filled),
+                    },
+                    rollback_seq=rollback_seq,
+                    rollback_arrival_ms=rollback_arrival_ms,
+                    restore_arrival=rollback_seq is not None,
+                )
+                raise QuantityConservationError(
+                    f"Terminal FILL for {order.cloid} leaves filled_qty ({new_filled}) "
+                    f"< sent_qty ({order.sent_qty}); use PARTIAL_FILL for partial executions."
+                )
+
+            fully_filled = new_filled == order.sent_qty
+            if fully_filled:
+                new_open = _DEC_ZERO
+                new_cancelled = _DEC_ZERO
+                new_exposure_uncertain = False
+                if was_cancel_pending:
+                    new_state = OrderState.CANCEL_REJECTED_FILLED
+                    resolved_cancel_race = True
+                    status_label = "CANCEL_REJECTED_FILLED"
+                else:
+                    new_state = OrderState.FILLED
+                    resolved_cancel_race = False
+                    status_label = event_type.value
+            else:
+                new_open = _normalize_zero(order.sent_qty - new_filled)
+                new_cancelled = _DEC_ZERO
+                resolved_cancel_race = False
+                status_label = event_type.value
+                if was_cancel_pending:
+                    new_state = OrderState.CANCEL_PENDING_UNCERTAIN
+                    new_exposure_uncertain = True
+                else:
+                    new_state = OrderState.PARTIALLY_FILLED
+                    new_exposure_uncertain = False
+
+        if not self._verify_quantity_conservation(
+            order.sent_qty, new_filled, new_open, new_cancelled
+        ):
+            self._halt_on_conservation_violation(
+                kind="QUANTITY_CONSERVATION_HALT",
+                payload={
+                    "cloid": order.cloid,
+                    "sent_qty": _dec_to_canon_str(order.sent_qty),
+                    "filled_qty": _dec_to_canon_str(new_filled),
+                    "open_qty": _dec_to_canon_str(new_open),
+                    "cancelled_qty": _dec_to_canon_str(new_cancelled),
+                },
+                rollback_seq=rollback_seq,
+                rollback_arrival_ms=rollback_arrival_ms,
+                restore_arrival=rollback_seq is not None,
+            )
+            raise QuantityConservationError(
+                f"Quantity conservation violated for {order.cloid}: "
+                f"filled({new_filled}) + open({new_open}) + cancelled({new_cancelled}) != sent({order.sent_qty})"
+            )
+
+        # Commit validated fill atomically.
         slice_notional = fill_qty * fill_px
         order.filled_qty = new_filled
+        order.open_qty = new_open
+        order.cancelled_qty = new_cancelled
+        order.state = new_state
+        order.exposure_uncertain = new_exposure_uncertain
+        if resolved_cancel_race:
+            order.cancel_race_resolved = True
+            self._cancel_race_resolved_count += 1
         order.filled_notional_usd = _normalize_zero(order.filled_notional_usd + slice_notional)
         order.avg_fill_px = order.filled_notional_usd / order.filled_qty
         fee_val = self._estimate_fill_fee(fill_qty, fill_px, is_maker) if fee_usd is None else fee_usd
@@ -1639,39 +1914,7 @@ class OrderLifecycleMirror:
             order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + fill_qty)
         order.fill_ids = order.fill_ids + (fill_id,)
         self._seen_fill_ids.add(fill_id)
-
-        was_cancel_pending = order.state == OrderState.CANCEL_PENDING_UNCERTAIN
-        fully_filled = order.filled_qty == order.sent_qty or event_type == WsEventType.FILL
-
-        if event_type == WsEventType.FILL and order.filled_qty < order.sent_qty:
-            # Explicit terminal FILL event with qty less than sent_qty implies remainder closed
-            # only if exact filled matches; fail closed on inconsistent terminal FILL qty.
-            self._feed_health = FeedHealthState.SEQUENCE_GAP_HALT
-            self._openings_allowed = False
-            self._reconcile_required = True
-            raise ValueError(
-                f"Terminal FILL for {order.cloid} leaves filled_qty ({order.filled_qty}) "
-                f"< sent_qty ({order.sent_qty}); use PARTIAL_FILL for partial executions."
-            )
-
-        if fully_filled:
-            order.open_qty = _DEC_ZERO
-            order.cancelled_qty = _DEC_ZERO
-            order.exposure_uncertain = False
-            if was_cancel_pending:
-                order.state = OrderState.CANCEL_REJECTED_FILLED
-                order.cancel_race_resolved = True
-                self._cancel_race_resolved_count += 1
-            else:
-                order.state = OrderState.FILLED
-        else:
-            order.open_qty = _normalize_zero(order.sent_qty - order.filled_qty)
-            if was_cancel_pending:
-                order.state = OrderState.CANCEL_PENDING_UNCERTAIN
-                order.exposure_uncertain = True
-            else:
-                order.state = OrderState.PARTIALLY_FILLED
-        return True
+        return True, status_label
 
     def ingest_event(self, frame: WsOrderEvent, now_ms: int) -> IngestResult:
         """Deterministically ingest one private WS order-lifecycle frame."""
@@ -1789,7 +2032,9 @@ class OrderLifecycleMirror:
                 ),
             )
 
-        # Sequence is contiguous -> advance sequence watermark and record arrival clock.
+        # Sequence is contiguous -> capture rollback point before advancing watermark.
+        prev_seq = self._last_seq
+        prev_arrival_ms = self._last_event_arrival_ms
         self._last_seq = frame.seq_num
         self._last_event_arrival_ms = frame.arrival_ts_ms
 
@@ -1827,11 +2072,6 @@ class OrderLifecycleMirror:
                 detail=f"Unregistered cloid {frame.cloid!r} observed on private WS feed.",
             )
 
-        if frame.venue_order_id is not None:
-            order.venue_order_id = frame.venue_order_id
-        order.last_event_ts_ms = frame.event_ts_ms
-        order.last_arrival_ts_ms = frame.arrival_ts_ms
-
         duplicate_ignored = False
         stale_cancel_ack = False
         status_label = frame.event_type.value
@@ -1840,8 +2080,10 @@ class OrderLifecycleMirror:
             if order.state == OrderState.INTENT_RECORDED:
                 order.state = OrderState.OPEN
                 order.open_qty = _normalize_zero(order.sent_qty - order.filled_qty)
+                order.cancelled_qty = _DEC_ZERO
             elif order.state == OrderState.CANCEL_PENDING_UNCERTAIN:
                 order.open_qty = _normalize_zero(order.sent_qty - order.filled_qty)
+                order.cancelled_qty = _DEC_ZERO
             else:
                 status_label = "ACK_IGNORED_LATE"
 
@@ -1853,7 +2095,7 @@ class OrderLifecycleMirror:
                 else f"{order.cloid}:seq{frame.seq_num}:{frame.event_ts_ms}"
             )
             is_maker = order.post_only if frame.is_maker is None else frame.is_maker
-            applied = self._apply_fill(
+            applied, fill_status = self._apply_fill(
                 order,
                 fill_qty=frame.fill_qty,
                 fill_px=frame.fill_px,
@@ -1861,12 +2103,12 @@ class OrderLifecycleMirror:
                 is_maker=is_maker,
                 fee_usd=frame.fee_usd,
                 event_type=frame.event_type,
+                rollback_seq=prev_seq,
+                rollback_arrival_ms=prev_arrival_ms,
             )
+            status_label = fill_status
             if not applied:
                 duplicate_ignored = True
-                status_label = "DUPLICATE_FILL_IGNORED"
-            elif order.state == OrderState.CANCEL_REJECTED_FILLED:
-                status_label = "CANCEL_REJECTED_FILLED"
 
         elif frame.event_type == WsEventType.CANCEL_ACK:
             if order.state in (OrderState.FILLED, OrderState.CANCEL_REJECTED_FILLED):
@@ -1883,9 +2125,24 @@ class OrderLifecycleMirror:
                 status_label = "CANCEL_ACK_NOOP_TERMINAL"
 
         elif frame.event_type == WsEventType.POST_ONLY_REJECT:
-            if order.filled_qty > _DEC_ZERO:
-                raise ValueError(
-                    f"Inconsistent POST_ONLY_REJECT for {order.cloid}: order already has filled_qty={order.filled_qty}"
+            if order.filled_qty > _DEC_ZERO or (
+                order.is_terminal and order.state != OrderState.POST_ONLY_REJECTED
+            ):
+                self._halt_on_conservation_violation(
+                    kind="QUANTITY_CONSERVATION_HALT",
+                    payload={
+                        "cloid": order.cloid,
+                        "reason": "INCONSISTENT_POST_ONLY_REJECT",
+                        "state": order.state.value,
+                        "filled_qty": _dec_to_canon_str(order.filled_qty),
+                    },
+                    rollback_seq=prev_seq,
+                    rollback_arrival_ms=prev_arrival_ms,
+                    restore_arrival=True,
+                )
+                raise QuantityConservationError(
+                    f"Inconsistent POST_ONLY_REJECT for {order.cloid}: state={order.state.value}, "
+                    f"filled_qty={order.filled_qty}"
                 )
             order.state = OrderState.POST_ONLY_REJECTED
             order.open_qty = _DEC_ZERO
@@ -1900,6 +2157,40 @@ class OrderLifecycleMirror:
                 order.cancelled_qty = _normalize_zero(order.sent_qty - order.filled_qty)
                 order.exposure_uncertain = False
                 order.reject_reason = frame.reason or "expired"
+
+        if not duplicate_ignored:
+            if order.state == OrderState.INTENT_RECORDED:
+                conservation_ok = (
+                    order.filled_qty == _DEC_ZERO
+                    and order.open_qty == _DEC_ZERO
+                    and order.cancelled_qty == _DEC_ZERO
+                )
+            else:
+                conservation_ok = self._verify_quantity_conservation(
+                    order.sent_qty, order.filled_qty, order.open_qty, order.cancelled_qty
+                )
+            if not conservation_ok:
+                self._halt_on_conservation_violation(
+                    kind="QUANTITY_CONSERVATION_HALT",
+                    payload={
+                        "cloid": order.cloid,
+                        "sent_qty": _dec_to_canon_str(order.sent_qty),
+                        "filled_qty": _dec_to_canon_str(order.filled_qty),
+                        "open_qty": _dec_to_canon_str(order.open_qty),
+                        "cancelled_qty": _dec_to_canon_str(order.cancelled_qty),
+                    },
+                    rollback_seq=prev_seq,
+                    rollback_arrival_ms=prev_arrival_ms,
+                    restore_arrival=True,
+                )
+                raise QuantityConservationError(
+                    f"Post-transition quantity conservation violated for {order.cloid}"
+                )
+
+        if frame.venue_order_id is not None:
+            order.venue_order_id = frame.venue_order_id
+        order.last_event_ts_ms = frame.event_ts_ms
+        order.last_arrival_ts_ms = frame.arrival_ts_ms
 
         # Check paired one-leg orphan exposure if this order belongs to a pair_id.
         emitted_orphans: List[OrphanFallbackAction] = []
@@ -1960,14 +2251,41 @@ class OrderLifecycleMirror:
         arrival_ts_ms: Optional[int] = None,
         book_by_coin: Optional[Mapping[str, BookQuote]] = None,
         acknowledge_foreign: bool = False,
+        terminal_order_snapshots: Optional[Sequence[RestOrderSnapshot]] = None,
+        reconciled_fills: Optional[Sequence[RestFillRecord]] = None,
+        reconciled_positions_by_coin: Optional[Mapping[str, Decimal]] = None,
     ) -> ReconcileResult:
-        """Reconcile mirror against an authoritative REST snapshot to recover from halts."""
+        """Reconcile mirror against an authoritative REST snapshot to recover from halts.
+
+        Fail-closed invariants:
+          1. Sequence cannot rewind (`snapshot_seq_num >= last_seq`).
+          2. Fresh authoritative REST timestamp (`snapshot_ts_ms`) is required and must
+             satisfy `0 <= now_ms - snapshot_ts_ms <= max_bbo_age_ms`.
+          3. Every REST order transition must satisfy exact Decimal quantity conservation
+             (`sent == filled + open + cancelled` with non-negative components).
+          4. Every tracked unresolved order (`INTENT_RECORDED`, `OPEN`, `PARTIALLY_FILLED`,
+             `CANCEL_PENDING_UNCERTAIN`) omitted from `order_snapshots` MUST be explicitly
+             accounted for via `terminal_order_snapshots` OR complete `reconciled_fills` +
+             `reconciled_positions_by_coin` evidence. Otherwise the halt persists atomically.
+        """
         snap_seq = _require_int("snapshot_seq_num", snapshot_seq_num, min_val=0)
         ts = _require_int("now_ms", now_ms, min_val=0)
         prev_seq = self._last_seq
 
+        if snap_seq < prev_seq:
+            raise ValueError(
+                f"Cannot rewind sequence during REST reconcile: snapshot_seq_num ({snap_seq}) < last_seq ({prev_seq})"
+            )
+
+        conflicts: List[str] = []
+        non_omission_conflicts: List[str] = []
+
         if snapshot_ts_ms is not None:
             sts = _require_int("snapshot_ts_ms", snapshot_ts_ms, min_val=0)
+            if sts > ts:
+                raise UnarrivedQuoteError(
+                    f"Causal violation: snapshot_ts_ms ({sts}) > now_ms ({ts})"
+                )
             if ts - sts > self.max_bbo_age_ms:
                 raise StaleQuoteError(
                     f"Stale REST snapshot: age {ts - sts}ms > max_bbo_age_ms ({self.max_bbo_age_ms}ms)"
@@ -1982,120 +2300,474 @@ class OrderLifecycleMirror:
                     raise UnarrivedQuoteError(
                         f"Causal violation: arrival_ts_ms ({ats}) > now_ms ({ts})"
                     )
-        elif arrival_ts_ms is not None:
-            ats = _require_int("arrival_ts_ms", arrival_ts_ms, min_val=0)
-            if ats > ts:
-                raise UnarrivedQuoteError(
-                    f"Causal violation: arrival_ts_ms ({ats}) > now_ms ({ts})"
+        else:
+            if arrival_ts_ms is not None:
+                ats = _require_int("arrival_ts_ms", arrival_ts_ms, min_val=0)
+                if ats > ts:
+                    raise UnarrivedQuoteError(
+                        f"Causal violation: arrival_ts_ms ({ats}) > now_ms ({ts})"
+                    )
+            msg = (
+                "REST_SNAPSHOT_FRESHNESS_UNVERIFIED: snapshot_ts_ms is required "
+                "to confirm authoritative REST snapshot freshness"
+            )
+            conflicts.append(msg)
+            non_omission_conflicts.append(msg)
+
+        # Normalize and validate optional authoritative position map upfront.
+        norm_rest_positions: Optional[Dict[str, Decimal]] = None
+        if reconciled_positions_by_coin is not None:
+            if not isinstance(reconciled_positions_by_coin, Mapping):
+                raise TypeError("reconciled_positions_by_coin must be a Mapping or None")
+            assert_no_secrets(reconciled_positions_by_coin)
+            norm_rest_positions = {}
+            for raw_coin, raw_pos in reconciled_positions_by_coin.items():
+                c = _require_non_empty_str("position coin", raw_coin)
+                norm_rest_positions[c] = to_decimal(
+                    f"reconciled_positions_by_coin[{c}]",
+                    raw_pos,
+                    allow_zero=True,
+                    allow_negative=True,
                 )
 
-        if snap_seq < prev_seq:
-            raise ValueError(
-                f"Cannot rewind sequence during REST reconcile: snapshot_seq_num ({snap_seq}) < last_seq ({prev_seq})"
-            )
-
-        updated: List[str] = []
-        foreign: List[str] = []
-        conflicts: List[str] = []
-
+        # Combine primary order_snapshots + optional terminal_order_snapshots with duplicate guard.
+        combined_snaps: List[Tuple[RestOrderSnapshot, bool]] = []
         for snap in order_snapshots:
             if not isinstance(snap, RestOrderSnapshot):
                 raise TypeError(f"Expected RestOrderSnapshot, got {type(snap).__name__}")
             assert_no_secrets(snap)
+            combined_snaps.append((snap, False))
+        if terminal_order_snapshots is not None:
+            for snap in terminal_order_snapshots:
+                if not isinstance(snap, RestOrderSnapshot):
+                    raise TypeError(f"Expected RestOrderSnapshot, got {type(snap).__name__}")
+                assert_no_secrets(snap)
+                combined_snaps.append((snap, True))
+
+        foreign: List[str] = []
+        seen_snap_cloids: Set[str] = set()
+        conflicted_cloids: Set[str] = set()
+        planned_updates: Dict[str, Dict[str, Any]] = {}
+
+        def _add_conflict(message: str, *, cloid: Optional[str] = None, is_omission: bool = False) -> None:
+            conflicts.append(message)
+            if not is_omission:
+                non_omission_conflicts.append(message)
+            if cloid is not None:
+                conflicted_cloids.add(cloid)
+
+        for snap, must_be_terminal in combined_snaps:
+            if snap.cloid in seen_snap_cloids:
+                _add_conflict(
+                    f"{snap.cloid}: DUPLICATE_REST_SNAPSHOT entry for cloid",
+                    cloid=snap.cloid,
+                )
+                continue
+            seen_snap_cloids.add(snap.cloid)
+
+            if must_be_terminal and snap.status not in TERMINAL_ORDER_STATES:
+                _add_conflict(
+                    f"{snap.cloid}: terminal_order_snapshots entry must have terminal status, got {snap.status.value}",
+                    cloid=snap.cloid,
+                )
+                continue
+
             order = self._orders.get(snap.cloid)
             if order is None:
                 foreign.append(snap.cloid)
                 continue
             if snap.coin != order.coin:
-                conflicts.append(
-                    f"{snap.cloid}: REST coin ({snap.coin}) != local coin ({order.coin})"
+                _add_conflict(
+                    f"{snap.cloid}: REST coin ({snap.coin}) != local coin ({order.coin})",
+                    cloid=snap.cloid,
                 )
                 continue
             if snap.filled_qty < order.filled_qty:
-                conflicts.append(
-                    f"{snap.cloid}: REST filled_qty ({snap.filled_qty}) < local filled_qty ({order.filled_qty})"
+                _add_conflict(
+                    f"{snap.cloid}: REST filled_qty ({snap.filled_qty}) < local filled_qty ({order.filled_qty})",
+                    cloid=snap.cloid,
                 )
                 continue
             if snap.filled_qty > order.sent_qty:
-                conflicts.append(
-                    f"{snap.cloid}: REST filled_qty ({snap.filled_qty}) > sent_qty ({order.sent_qty})"
+                _add_conflict(
+                    f"{snap.cloid}: REST filled_qty ({snap.filled_qty}) > sent_qty ({order.sent_qty})",
+                    cloid=snap.cloid,
                 )
                 continue
 
-            if snap.venue_order_id is not None:
-                order.venue_order_id = snap.venue_order_id
-
-            delta_qty = _normalize_zero(snap.filled_qty - order.filled_qty)
-            if delta_qty > _DEC_ZERO:
-                assert snap.avg_fill_px is not None
-                order.filled_qty = snap.filled_qty
-                order.avg_fill_px = snap.avg_fill_px
-                order.filled_notional_usd = _normalize_zero(snap.filled_qty * snap.avg_fill_px)
-                if snap.fees_paid_usd is not None:
-                    order.fees_paid_usd = snap.fees_paid_usd
-                else:
-                    order.fees_paid_usd = _normalize_zero(
-                        order.fees_paid_usd
-                        + self._estimate_fill_fee(delta_qty, snap.avg_fill_px, order.post_only)
+            # Validate authoritative status & exact quantity conservation BEFORE planning commit.
+            was_cancel_race = order.state in (
+                OrderState.CANCEL_PENDING_UNCERTAIN,
+                OrderState.CANCEL_REJECTED_FILLED,
+            )
+            increment_cancel_race = False
+            if snap.status in (OrderState.FILLED, OrderState.CANCEL_REJECTED_FILLED):
+                if snap.filled_qty != order.sent_qty:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST {snap.status.value} "
+                        f"reports filled_qty={snap.filled_qty} != sent_qty={order.sent_qty} "
+                        f"with open_qty=0, cancelled_qty=0",
+                        cloid=snap.cloid,
                     )
-                if order.post_only:
-                    order.maker_filled_qty = _normalize_zero(order.maker_filled_qty + delta_qty)
+                    continue
+                if snap.open_qty is not None and snap.open_qty != _DEC_ZERO:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST {snap.status.value} "
+                        f"must have open_qty=0, got {snap.open_qty}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                if snap.cancelled_qty is not None and snap.cancelled_qty != _DEC_ZERO:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST {snap.status.value} "
+                        f"must have cancelled_qty=0, got {snap.cancelled_qty}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                target_open = _DEC_ZERO
+                target_cancelled = _DEC_ZERO
+                if order.state == OrderState.CANCEL_PENDING_UNCERTAIN:
+                    target_state = OrderState.CANCEL_REJECTED_FILLED
+                    increment_cancel_race = True
+                elif was_cancel_race or order.state == OrderState.CANCELLED:
+                    target_state = OrderState.CANCEL_REJECTED_FILLED
+                    increment_cancel_race = order.state == OrderState.CANCELLED
                 else:
-                    order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + delta_qty)
-
-            for fid in snap.fill_ids:
-                if fid not in order.fill_ids:
-                    order.fill_ids = order.fill_ids + (fid,)
-                    self._seen_fill_ids.add(fid)
-
-            was_cancel_pending = order.state == OrderState.CANCEL_PENDING_UNCERTAIN
-            if snap.status == OrderState.FILLED or order.filled_qty == order.sent_qty:
-                order.open_qty = _DEC_ZERO
-                order.cancelled_qty = _DEC_ZERO
-                order.exposure_uncertain = False
-                if was_cancel_pending:
-                    order.state = OrderState.CANCEL_REJECTED_FILLED
-                    order.cancel_race_resolved = True
-                    self._cancel_race_resolved_count += 1
-                else:
-                    order.state = OrderState.FILLED
+                    target_state = snap.status
+            elif snap.status == OrderState.POST_ONLY_REJECTED:
+                if snap.filled_qty != _DEC_ZERO or order.filled_qty != _DEC_ZERO:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST POST_ONLY_REJECTED "
+                        f"cannot have filled_qty={snap.filled_qty}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                if order.is_terminal and order.state != OrderState.POST_ONLY_REJECTED:
+                    _add_conflict(
+                        f"{snap.cloid}: cannot transition terminal {order.state.value} to POST_ONLY_REJECTED",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                target_open = _DEC_ZERO
+                target_cancelled = order.sent_qty
+                if snap.open_qty is not None and snap.open_qty != _DEC_ZERO:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST POST_ONLY_REJECTED open_qty={snap.open_qty}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                if snap.cancelled_qty is not None and snap.cancelled_qty != target_cancelled:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST POST_ONLY_REJECTED "
+                        f"cancelled_qty={snap.cancelled_qty} != sent_qty={order.sent_qty}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                target_state = OrderState.POST_ONLY_REJECTED
             elif snap.status in (
                 OrderState.CANCELLED,
-                OrderState.POST_ONLY_REJECTED,
                 OrderState.EXPIRED,
                 OrderState.RECONCILED_TERMINAL,
             ):
-                order.state = snap.status
-                order.open_qty = _DEC_ZERO
-                order.cancelled_qty = _normalize_zero(order.sent_qty - order.filled_qty)
-                order.exposure_uncertain = False
+                if (
+                    order.state in (OrderState.FILLED, OrderState.CANCEL_REJECTED_FILLED)
+                    and snap.status != OrderState.RECONCILED_TERMINAL
+                ):
+                    _add_conflict(
+                        f"{snap.cloid}: cannot downgrade terminal {order.state.value} to {snap.status.value}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                target_open = _DEC_ZERO
+                target_cancelled = _normalize_zero(order.sent_qty - snap.filled_qty)
+                if snap.open_qty is not None and snap.open_qty != _DEC_ZERO:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — terminal REST {snap.status.value} "
+                        f"must have open_qty=0, got {snap.open_qty}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                if snap.cancelled_qty is not None and snap.cancelled_qty != target_cancelled:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST {snap.status.value} "
+                        f"cancelled_qty={snap.cancelled_qty} != sent-filled={target_cancelled}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                target_state = snap.status
             elif snap.status in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
-                order.state = (
-                    OrderState.PARTIALLY_FILLED if order.filled_qty > _DEC_ZERO else OrderState.OPEN
+                if order.is_terminal:
+                    _add_conflict(
+                        f"{snap.cloid}: cannot reopen terminal {order.state.value} order via REST {snap.status.value}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                if snap.filled_qty >= order.sent_qty:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST {snap.status.value} "
+                        f"has zero remaining open_qty (filled={snap.filled_qty}, sent={order.sent_qty})",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                if snap.status == OrderState.PARTIALLY_FILLED and snap.filled_qty == _DEC_ZERO:
+                    _add_conflict(
+                        f"{snap.cloid}: inconsistent REST PARTIALLY_FILLED with filled_qty=0",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                target_open = _normalize_zero(order.sent_qty - snap.filled_qty)
+                target_cancelled = _DEC_ZERO
+                if snap.open_qty is not None and snap.open_qty != target_open:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — REST {snap.status.value} "
+                        f"open_qty={snap.open_qty} != sent-filled={target_open}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                if snap.cancelled_qty is not None and snap.cancelled_qty != _DEC_ZERO:
+                    _add_conflict(
+                        f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — live REST {snap.status.value} "
+                        f"must have cancelled_qty=0, got {snap.cancelled_qty}",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                target_state = (
+                    OrderState.PARTIALLY_FILLED if snap.filled_qty > _DEC_ZERO else OrderState.OPEN
                 )
-                order.open_qty = _normalize_zero(order.sent_qty - order.filled_qty)
-                order.exposure_uncertain = False
-            updated.append(snap.cloid)
+            else:
+                _add_conflict(
+                    f"{snap.cloid}: non-authoritative REST status {snap.status.value} cannot reconcile order",
+                    cloid=snap.cloid,
+                )
+                continue
 
-        # Re-evaluate all tracked pairs for one-leg orphan exposure after reconciliation.
-        orphans: List[OrphanFallbackAction] = []
-        for pid in sorted(self._pair_orders.keys()):
-            act = self.evaluate_orphan_exposure(pid, ts, book_by_coin=book_by_coin)
-            if act is not None:
-                orphans.append(act)
+            if not self._verify_quantity_conservation(
+                order.sent_qty, snap.filled_qty, target_open, target_cancelled
+            ):
+                _add_conflict(
+                    f"{snap.cloid}: QUANTITY_CONSERVATION_VIOLATION — "
+                    f"filled({snap.filled_qty})+open({target_open})+cancelled({target_cancelled}) != sent({order.sent_qty})",
+                    cloid=snap.cloid,
+                )
+                continue
 
+            planned_updates[snap.cloid] = {
+                "kind": "snapshot",
+                "snap": snap,
+                "target_state": target_state,
+                "target_filled": snap.filled_qty,
+                "target_open": target_open,
+                "target_cancelled": target_cancelled,
+                "increment_cancel_race": increment_cancel_race,
+            }
+
+        # Validate optional reconciled_fills if provided.
+        fills_by_cloid: Dict[str, List[RestFillRecord]] = {}
+        if reconciled_fills is not None:
+            for frec in reconciled_fills:
+                if not isinstance(frec, RestFillRecord):
+                    raise TypeError(f"Expected RestFillRecord, got {type(frec).__name__}")
+                assert_no_secrets(frec)
+                order = self._orders.get(frec.cloid)
+                if order is None:
+                    if frec.cloid not in foreign:
+                        foreign.append(frec.cloid)
+                    continue
+                if frec.coin != order.coin:
+                    _add_conflict(
+                        f"{frec.cloid}: REST fill coin ({frec.coin}) != local coin ({order.coin})",
+                        cloid=frec.cloid,
+                    )
+                    continue
+                fills_by_cloid.setdefault(frec.cloid, []).append(frec)
+
+        # Account for EVERY tracked unresolved order omitted from REST open/terminal snapshots.
+        unresolved_orders: List[str] = []
+        omitted_resolved_by_coin: Dict[str, List[str]] = {}
+        has_fill_and_pos_evidence = (
+            reconciled_fills is not None and norm_rest_positions is not None
+        )
+
+        for cid in sorted(self._orders.keys()):
+            order = self._orders[cid]
+            if order.is_terminal:
+                continue
+            if cid in planned_updates:
+                continue
+            if cid in conflicted_cloids:
+                unresolved_orders.append(cid)
+                continue
+
+            if not has_fill_and_pos_evidence:
+                unresolved_orders.append(cid)
+                _add_conflict(
+                    f"{cid}: UNRESOLVED_OMITTED_ORDER (state={order.state.value}, coin={order.coin}) "
+                    "omitted from REST snapshot without confirmed terminal outcome or "
+                    "complete fill+position reconciliation evidence",
+                    cloid=cid,
+                    is_omission=True,
+                )
+                continue
+
+            assert norm_rest_positions is not None
+            if order.coin not in norm_rest_positions:
+                unresolved_orders.append(cid)
+                _add_conflict(
+                    f"{cid}: UNRESOLVED_OMITTED_ORDER (state={order.state.value}) "
+                    f"missing authoritative REST position for coin {order.coin}",
+                    cloid=cid,
+                    is_omission=True,
+                )
+                continue
+
+            # Stage omitted-order fill reconciliation (deduplicating fill_ids).
+            local_seen = set(self._seen_fill_ids) | set(order.fill_ids)
+            new_fills: List[RestFillRecord] = []
+            added_qty = _DEC_ZERO
+            for frec in fills_by_cloid.get(cid, ()):
+                if frec.fill_id in local_seen:
+                    continue
+                local_seen.add(frec.fill_id)
+                new_fills.append(frec)
+                added_qty = _normalize_zero(added_qty + frec.fill_qty)
+
+            candidate_filled = _normalize_zero(order.filled_qty + added_qty)
+            if candidate_filled > order.sent_qty:
+                unresolved_orders.append(cid)
+                _add_conflict(
+                    f"{cid}: REST reconciled_fills overfill ({candidate_filled} > sent {order.sent_qty})",
+                    cloid=cid,
+                )
+                continue
+
+            target_open = _DEC_ZERO
+            target_cancelled = _normalize_zero(order.sent_qty - candidate_filled)
+            inc_race = False
+            if candidate_filled == order.sent_qty:
+                if order.state == OrderState.CANCEL_PENDING_UNCERTAIN:
+                    target_state = OrderState.CANCEL_REJECTED_FILLED
+                    inc_race = True
+                else:
+                    target_state = OrderState.FILLED
+            else:
+                target_state = OrderState.RECONCILED_TERMINAL
+
+            planned_updates[cid] = {
+                "kind": "fill_position_evidence",
+                "new_fills": new_fills,
+                "target_state": target_state,
+                "target_filled": candidate_filled,
+                "target_open": target_open,
+                "target_cancelled": target_cancelled,
+                "increment_cancel_race": inc_race,
+            }
+            omitted_resolved_by_coin.setdefault(order.coin, []).append(cid)
+
+        # Cross-check authoritative REST net positions whenever provided.
+        if norm_rest_positions is not None:
+            planned_pos: Dict[str, Decimal] = {}
+            for cid, order in self._orders.items():
+                plan = planned_updates.get(cid)
+                fqty = plan["target_filled"] if plan is not None else order.filled_qty
+                if fqty > _DEC_ZERO:
+                    delta = side_sign(order.side) * fqty
+                    planned_pos[order.coin] = _normalize_zero(planned_pos.get(order.coin, _DEC_ZERO) + delta)
+            for fb in self._orphan_fallback_states.values():
+                if fb.confirmed_filled_qty > _DEC_ZERO:
+                    delta = side_sign(fb.side) * fb.confirmed_filled_qty
+                    planned_pos[fb.coin] = _normalize_zero(planned_pos.get(fb.coin, _DEC_ZERO) + delta)
+
+            for coin, rest_pos in sorted(norm_rest_positions.items()):
+                exp_pos = q_qty(planned_pos.get(coin, _DEC_ZERO))
+                act_pos = q_qty(rest_pos)
+                if exp_pos != act_pos:
+                    _add_conflict(
+                        f"POSITION_RECONCILIATION_MISMATCH({coin}): mirrored_qty={exp_pos} != rest_qty={act_pos}"
+                    )
+                    for ocid in omitted_resolved_by_coin.get(coin, ()):
+                        if ocid not in unresolved_orders:
+                            unresolved_orders.append(ocid)
+
+        unresolved_sorted = tuple(sorted(set(unresolved_orders)))
         has_unacked_foreign = bool(foreign) and not acknowledge_foreign
-        if conflicts or has_unacked_foreign:
-            self._feed_health = (
-                FeedHealthState.FOREIGN_ORDER_HALT
-                if has_unacked_foreign and not conflicts
-                else FeedHealthState.SEQUENCE_GAP_HALT
-            )
+        updated: List[str] = []
+        orphans: List[OrphanFallbackAction] = []
+
+        if conflicts or unresolved_sorted or has_unacked_foreign:
+            if has_unacked_foreign and not conflicts and not unresolved_sorted:
+                self._feed_health = FeedHealthState.FOREIGN_ORDER_HALT
+            elif self._feed_health == FeedHealthState.HEALTHY:
+                self._feed_health = FeedHealthState.SEQUENCE_GAP_HALT
             self._openings_allowed = False
             self._reconcile_required = True
             reconciled_ok = False
-            status_str = "RECONCILE_FAILED_HALT_MAINTAINED"
+            if unresolved_sorted and not non_omission_conflicts and not has_unacked_foreign:
+                status_str = "RECONCILE_INCOMPLETE_UNRESOLVED_ORDERS"
+            else:
+                status_str = "RECONCILE_FAILED_HALT_MAINTAINED"
         else:
+            # Phase 2: Atomic commit of all validated planned updates.
+            for cid in sorted(planned_updates.keys()):
+                plan = planned_updates[cid]
+                order = self._orders[cid]
+                if plan["kind"] == "snapshot":
+                    snap = plan["snap"]
+                    if snap.venue_order_id is not None:
+                        order.venue_order_id = snap.venue_order_id
+                    delta_qty = _normalize_zero(snap.filled_qty - order.filled_qty)
+                    if delta_qty > _DEC_ZERO:
+                        assert snap.avg_fill_px is not None
+                        order.filled_qty = snap.filled_qty
+                        order.avg_fill_px = snap.avg_fill_px
+                        order.filled_notional_usd = _normalize_zero(snap.filled_qty * snap.avg_fill_px)
+                        if snap.fees_paid_usd is not None:
+                            order.fees_paid_usd = snap.fees_paid_usd
+                        else:
+                            order.fees_paid_usd = _normalize_zero(
+                                order.fees_paid_usd
+                                + self._estimate_fill_fee(delta_qty, snap.avg_fill_px, order.post_only)
+                            )
+                        if order.post_only:
+                            order.maker_filled_qty = _normalize_zero(order.maker_filled_qty + delta_qty)
+                        else:
+                            order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + delta_qty)
+                    for fid in snap.fill_ids:
+                        if fid not in order.fill_ids:
+                            order.fill_ids = order.fill_ids + (fid,)
+                            self._seen_fill_ids.add(fid)
+                else:
+                    for frec in plan["new_fills"]:
+                        slice_notional = frec.fill_qty * frec.fill_px
+                        order.filled_qty = _normalize_zero(order.filled_qty + frec.fill_qty)
+                        order.filled_notional_usd = _normalize_zero(
+                            order.filled_notional_usd + slice_notional
+                        )
+                        order.avg_fill_px = order.filled_notional_usd / order.filled_qty
+                        fee_val = (
+                            self._estimate_fill_fee(frec.fill_qty, frec.fill_px, frec.is_maker)
+                            if frec.fee_usd is None
+                            else frec.fee_usd
+                        )
+                        order.fees_paid_usd = _normalize_zero(order.fees_paid_usd + fee_val)
+                        if frec.is_maker:
+                            order.maker_filled_qty = _normalize_zero(order.maker_filled_qty + frec.fill_qty)
+                        else:
+                            order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + frec.fill_qty)
+                        order.fill_ids = order.fill_ids + (frec.fill_id,)
+                        self._seen_fill_ids.add(frec.fill_id)
+
+                order.state = plan["target_state"]
+                order.open_qty = plan["target_open"]
+                order.cancelled_qty = plan["target_cancelled"]
+                order.exposure_uncertain = False
+                if plan["increment_cancel_race"]:
+                    order.cancel_race_resolved = True
+                    self._cancel_race_resolved_count += 1
+                assert self._verify_quantity_conservation(
+                    order.sent_qty, order.filled_qty, order.open_qty, order.cancelled_qty
+                )
+                updated.append(cid)
+
             self._last_seq = snap_seq
             self._last_event_arrival_ms = ts if arrival_ts_ms is None else arrival_ts_ms
             self._feed_health = FeedHealthState.HEALTHY
@@ -2104,6 +2776,12 @@ class OrderLifecycleMirror:
             self._reconcile_count += 1
             reconciled_ok = True
             status_str = "RECONCILED_HEALTHY"
+
+            # Re-evaluate all tracked pairs for one-leg orphan exposure after clean reconciliation.
+            for pid in sorted(self._pair_orders.keys()):
+                act = self.evaluate_orphan_exposure(pid, ts, book_by_coin=book_by_coin)
+                if act is not None:
+                    orphans.append(act)
 
         digest = self._append_chain(
             "REST_RECONCILE",
@@ -2114,6 +2792,7 @@ class OrderLifecycleMirror:
                 "updated_count": len(updated),
                 "foreign_orders": foreign,
                 "conflicts": conflicts,
+                "unresolved_orders": list(unresolved_sorted),
                 "orphan_count": len(orphans),
                 "now_ms": ts,
             },
@@ -2132,9 +2811,176 @@ class OrderLifecycleMirror:
             conflicts=tuple(conflicts),
             orphan_actions=tuple(orphans),
             chain_digest=digest,
+            unresolved_orders=unresolved_sorted,
         )
 
-    # -- One-Leg Orphan Exposure Detector -----------------------------------
+    # -- One-Leg Orphan Exposure Detector & Fallback Reconciliation ---------
+    @staticmethod
+    def _derive_orphan_fallback_id(
+        *,
+        venue: str,
+        pair_id: str,
+        coin: str,
+        side: OrderSide,
+        attempt_number: int,
+        detected_at_ms: int,
+        source_cloid: str,
+    ) -> str:
+        material = f"{venue}|{pair_id}|{coin}|{side.value}|{attempt_number}|{detected_at_ms}|{source_cloid}"
+        return "ofb-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
+
+    def get_orphan_fallback(self, fallback_id: str) -> Optional[OrphanFallbackState]:
+        return self._orphan_fallback_states.get(_require_non_empty_str("fallback_id", fallback_id))
+
+    def pending_orphan_fallbacks(self, pair_id: Optional[str] = None) -> Tuple[OrphanFallbackState, ...]:
+        """Return all pending/ambiguous/partially-filled unclosed orphan fallback requests."""
+        open_statuses = frozenset({
+            OrphanFallbackStatus.PENDING,
+            OrphanFallbackStatus.AMBIGUOUS,
+            OrphanFallbackStatus.PARTIALLY_FILLED,
+        })
+        if pair_id is not None:
+            pid = _require_non_empty_str("pair_id", pair_id)
+            ids = self._pair_fallback_ids.get(pid, [])
+            return tuple(
+                self._orphan_fallback_states[fid]
+                for fid in ids
+                if fid in self._orphan_fallback_states
+                and self._orphan_fallback_states[fid].status in open_statuses
+            )
+        return tuple(
+            fb for fb in self._orphan_fallback_states.values() if fb.status in open_statuses
+        )
+
+    def reconcile_orphan_fallback(
+        self,
+        fallback_id: str,
+        *,
+        status: Union[OrphanFallbackStatus, str],
+        confirmed_filled_qty: Decimal,
+        now_ms: int,
+        avg_fill_px: Optional[Decimal] = None,
+        fill_ids: Sequence[str] = (),
+        reason: str = "",
+    ) -> OrphanFallbackState:
+        """Reconcile an emitted/pending/ambiguous orphan fallback request by deterministic ID.
+
+        ONLY confirmed filled quantity credits orphan mitigation; exact quantity conservation
+        (requested == confirmed_filled + pending + failed) is strictly enforced.
+        """
+        fid = _require_non_empty_str("fallback_id", fallback_id)
+        ts = _require_int("now_ms", now_ms, min_val=0)
+        fb = self._orphan_fallback_states.get(fid)
+        if fb is None:
+            raise KeyError(f"Unknown orphan fallback_id {fid!r} in mirror")
+
+        if isinstance(status, OrphanFallbackStatus):
+            target_status = status
+        elif isinstance(status, str):
+            target_status = OrphanFallbackStatus(status.strip().upper())
+        else:
+            raise ValueError(f"status must be OrphanFallbackStatus, got {status!r}")
+
+        new_filled = to_decimal("confirmed_filled_qty", confirmed_filled_qty, allow_zero=True)
+        if new_filled < fb.confirmed_filled_qty:
+            raise ValueError(
+                f"Cannot rewind confirmed_filled_qty for {fid}: {new_filled} < {fb.confirmed_filled_qty}"
+            )
+        if new_filled > fb.requested_qty:
+            self._halt_on_conservation_violation(
+                kind="ORPHAN_FALLBACK_OVERFILL_HALT",
+                payload={
+                    "fallback_id": fid,
+                    "requested_qty": _dec_to_canon_str(fb.requested_qty),
+                    "confirmed_filled_qty": _dec_to_canon_str(new_filled),
+                },
+            )
+            raise OverfillError(
+                f"Orphan fallback {fid} overfill: confirmed {new_filled} > requested {fb.requested_qty}"
+            )
+
+        if new_filled > _DEC_ZERO and avg_fill_px is None and fb.avg_fill_px is None:
+            raise ValueError(f"Orphan fallback {fid} with confirmed_filled_qty > 0 requires avg_fill_px")
+        parsed_px = (
+            to_decimal("avg_fill_px", avg_fill_px)
+            if avg_fill_px is not None
+            else fb.avg_fill_px
+        )
+        parsed_fids = tuple(_require_non_empty_str("fill_id", x) for x in fill_ids)
+        if not isinstance(reason, str):
+            raise ValueError(f"reason must be str, got {type(reason).__name__}")
+
+        if target_status == OrphanFallbackStatus.FILLED:
+            if new_filled != fb.requested_qty:
+                self._halt_on_conservation_violation(
+                    kind="QUANTITY_CONSERVATION_HALT",
+                    payload={
+                        "fallback_id": fid,
+                        "reason": "ORPHAN_FALLBACK_FILLED_QTY_MISMATCH",
+                        "requested_qty": _dec_to_canon_str(fb.requested_qty),
+                        "confirmed_filled_qty": _dec_to_canon_str(new_filled),
+                    },
+                )
+                raise QuantityConservationError(
+                    f"Orphan fallback {fid} marked FILLED with confirmed_filled_qty ({new_filled}) "
+                    f"!= requested_qty ({fb.requested_qty})"
+                )
+            new_pending = _DEC_ZERO
+            new_failed = _DEC_ZERO
+        elif target_status == OrphanFallbackStatus.FAILED:
+            new_pending = _DEC_ZERO
+            new_failed = _normalize_zero(fb.requested_qty - new_filled)
+        elif target_status == OrphanFallbackStatus.PARTIALLY_FILLED:
+            if new_filled <= _DEC_ZERO or new_filled >= fb.requested_qty:
+                raise QuantityConservationError(
+                    f"Orphan fallback {fid} PARTIALLY_FILLED requires 0 < confirmed_filled_qty < requested_qty"
+                )
+            new_pending = _normalize_zero(fb.requested_qty - new_filled)
+            new_failed = _DEC_ZERO
+        else:
+            # PENDING / AMBIGUOUS
+            if new_filled == fb.requested_qty:
+                target_status = OrphanFallbackStatus.FILLED
+                new_pending = _DEC_ZERO
+                new_failed = _DEC_ZERO
+            else:
+                new_pending = _normalize_zero(fb.requested_qty - new_filled)
+                new_failed = _DEC_ZERO
+
+        assert self._verify_quantity_conservation(
+            fb.requested_qty, new_filled, new_pending, new_failed
+        )
+
+        fb.status = target_status
+        fb.confirmed_filled_qty = new_filled
+        fb.pending_qty = new_pending
+        fb.failed_qty = new_failed
+        fb.avg_fill_px = parsed_px
+        for cfid in parsed_fids:
+            if cfid not in fb.fill_ids:
+                fb.fill_ids = fb.fill_ids + (cfid,)
+                self._seen_fill_ids.add(cfid)
+        fb.last_updated_ms = ts
+        if reason:
+            fb.reason = reason
+
+        self._append_chain(
+            "ORPHAN_FALLBACK_RECONCILED",
+            {
+                "fallback_id": fid,
+                "pair_id": fb.pair_id,
+                "coin": fb.coin,
+                "side": fb.side.value,
+                "status": fb.status.value,
+                "requested_qty": _dec_to_canon_str(fb.requested_qty),
+                "confirmed_filled_qty": _dec_to_canon_str(fb.confirmed_filled_qty),
+                "pending_qty": _dec_to_canon_str(fb.pending_qty),
+                "failed_qty": _dec_to_canon_str(fb.failed_qty),
+                "now_ms": ts,
+            },
+        )
+        return fb
+
     def evaluate_orphan_exposure(
         self,
         pair_id: str,
@@ -2143,7 +2989,12 @@ class OrderLifecycleMirror:
         book_by_coin: Optional[Mapping[str, BookQuote]] = None,
         mark_px_by_coin: Optional[Mapping[str, Decimal]] = None,
     ) -> Optional[OrphanFallbackAction]:
-        """Detect one-leg orphan exposure on ``pair_id`` and emit mandatory taker fallback."""
+        """Detect one-leg orphan exposure on ``pair_id`` and emit mandatory taker fallback.
+
+        Never credits unconfirmed fallback emissions toward exposure reduction:
+        residual exposure is dynamically revalued from actual open leg quantities
+        minus ONLY confirmed filled fallback quantities at the current mark/book price.
+        """
         pid = _require_non_empty_str("pair_id", pair_id)
         ts = _require_int("now_ms", now_ms, min_val=0)
         cloids = self._pair_orders.get(pid, [])
@@ -2168,43 +3019,109 @@ class OrderLifecycleMirror:
         if not failed_legs and not all_terminal:
             return None
 
-        net_signed_usd = _DEC_ZERO
-        leg_signed_usd: List[Tuple[OrderLifecycleState, Decimal, Decimal]] = []
+        # Compute actual net open signed quantity per coin from legs + CONFIRMED fallback fills ONLY.
+        net_qty_by_coin: Dict[str, Decimal] = {}
+        ref_px_by_coin: Dict[str, Decimal] = {}
+        legs_by_coin: Dict[str, List[OrderLifecycleState]] = {}
+
         for leg in legs:
-            ref_px = self._resolve_valuation_px(leg, ts, book_by_coin, mark_px_by_coin)
-            signed_usd = side_sign(leg.side) * leg.filled_qty * ref_px
-            net_signed_usd += signed_usd
-            leg_signed_usd.append((leg, signed_usd, ref_px))
+            legs_by_coin.setdefault(leg.coin, []).append(leg)
+            if leg.coin not in ref_px_by_coin:
+                ref_px_by_coin[leg.coin] = self._resolve_valuation_px(
+                    leg, ts, book_by_coin, mark_px_by_coin
+                )
+            if leg.filled_qty > _DEC_ZERO:
+                signed_qty = side_sign(leg.side) * leg.filled_qty
+                net_qty_by_coin[leg.coin] = _normalize_zero(
+                    net_qty_by_coin.get(leg.coin, _DEC_ZERO) + signed_qty
+                )
 
-        # Subtract already-mitigated orphan exposure for this pair to prevent double-flattening.
-        already_mitigated = self._pair_mitigated_usd.get(pid, _DEC_ZERO)
-        residual_net_usd = _normalize_zero(net_signed_usd - already_mitigated)
+        # Credit ONLY confirmed_filled_qty from reconciled fallback requests (never pending emissions!).
+        pair_fb_ids = self._pair_fallback_ids.get(pid, [])
+        prior_unconfirmed_ids: List[str] = []
+        for fid in pair_fb_ids:
+            fb = self._orphan_fallback_states[fid]
+            if fb.confirmed_filled_qty > _DEC_ZERO:
+                signed_fb_qty = side_sign(fb.side) * fb.confirmed_filled_qty
+                net_qty_by_coin[fb.coin] = _normalize_zero(
+                    net_qty_by_coin.get(fb.coin, _DEC_ZERO) + signed_fb_qty
+                )
+            if fb.status in (
+                OrphanFallbackStatus.PENDING,
+                OrphanFallbackStatus.AMBIGUOUS,
+                OrphanFallbackStatus.PARTIALLY_FILLED,
+            ):
+                prior_unconfirmed_ids.append(fid)
+
+        # Dynamically revalue residual exposure at current mark/book prices.
+        residual_net_usd = _DEC_ZERO
+        coin_signed_usd: List[Tuple[str, Decimal, Decimal, Decimal]] = []
+        for coin in sorted(net_qty_by_coin.keys()):
+            net_q = net_qty_by_coin[coin]
+            if net_q == _DEC_ZERO:
+                continue
+            ref_px = ref_px_by_coin[coin]
+            susd = _normalize_zero(net_q * ref_px)
+            residual_net_usd = _normalize_zero(residual_net_usd + susd)
+            coin_signed_usd.append((coin, net_q, susd, ref_px))
+
         max_orphan = self._pair_limits.get(pid, self.default_max_orphan_usd)
-
         if abs(residual_net_usd) <= max_orphan:
             return None
 
-        # Choose the dominant leg matching the direction of net orphan exposure to flatten.
+        # Choose the dominant coin/leg matching the direction of residual naked exposure.
         orphan_sign = _DEC_ONE if residual_net_usd > _DEC_ZERO else -_DEC_ONE
-        same_dir_legs = [
-            (leg, susd, px)
-            for leg, susd, px in leg_signed_usd
-            if leg.filled_qty > _DEC_ZERO and susd * orphan_sign > _DEC_ZERO
+        same_dir_coins = [
+            (coin, net_q, susd, ref_px)
+            for coin, net_q, susd, ref_px in coin_signed_usd
+            if susd * orphan_sign > _DEC_ZERO
         ]
-        if not same_dir_legs:
+        if not same_dir_coins:
             return None
-        dominant_leg, _dom_usd, dom_ref_px = max(same_dir_legs, key=lambda x: abs(x[1]))
+        dom_coin, dom_net_qty, _dom_usd, dom_ref_px = max(same_dir_coins, key=lambda x: abs(x[2]))
+
+        coin_legs = [o for o in legs_by_coin.get(dom_coin, []) if o.filled_qty > _DEC_ZERO]
+        if not coin_legs:
+            coin_legs = legs_by_coin.get(dom_coin, [])
+        dominant_leg = max(coin_legs, key=lambda o: o.filled_qty)
 
         flatten_side = OrderSide.SELL if residual_net_usd > _DEC_ZERO else OrderSide.BUY
         raw_exit_qty = abs(residual_net_usd) / dom_ref_px
-        exit_qty = q_qty(min(dominant_leg.filled_qty, raw_exit_qty))
+        exit_qty = q_qty(min(abs(dom_net_qty), raw_exit_qty))
         if exit_qty <= _DEC_ZERO:
             return None
 
+        # Any prior PENDING fallback still unconfirmed when exposure remains live becomes AMBIGUOUS.
+        for pfid in prior_unconfirmed_ids:
+            pfb = self._orphan_fallback_states[pfid]
+            if pfb.status == OrphanFallbackStatus.PENDING:
+                pfb.status = OrphanFallbackStatus.AMBIGUOUS
+                pfb.last_updated_ms = ts
+                pfb.reason = pfb.reason or "unconfirmed_on_subsequent_exposure_evaluation"
+
+        attempt_num = self._pair_fallback_attempts.get(pid, 0) + 1
+        self._pair_fallback_attempts[pid] = attempt_num
+        if attempt_num == 1:
+            escalation_level = "INITIAL"
+        elif attempt_num == 2:
+            escalation_level = "ESCALATED_REEMIT"
+        else:
+            escalation_level = "ESCALATED_CRITICAL"
+
+        fallback_id = self._derive_orphan_fallback_id(
+            venue=self.venue,
+            pair_id=pid,
+            coin=dom_coin,
+            side=flatten_side,
+            attempt_number=attempt_num,
+            detected_at_ms=ts,
+            source_cloid=dominant_leg.cloid,
+        )
+
         # Realistic taker fallback crossing cost (NEVER mid fill!).
         fresh_book: Optional[BookQuote] = None
-        if book_by_coin is not None and dominant_leg.coin in book_by_coin:
-            candidate_book = book_by_coin[dominant_leg.coin]
+        if book_by_coin is not None and dom_coin in book_by_coin:
+            candidate_book = book_by_coin[dom_coin]
             ok_b, _ = check_book_quote(candidate_book, ts, max_bbo_age_ms=self.max_bbo_age_ms)
             if ok_b:
                 fresh_book = candidate_book
@@ -2243,16 +3160,24 @@ class OrderLifecycleMirror:
         exit_notional_mid = exit_qty * ref_mid
         total_cost_bp = q_bp((total_cost / exit_notional_mid) * _DEC_BPS)
 
-        trigger_reason = (
-            f"ONE_LEG_ORPHAN_EXPOSURE: |net_orphan_usd|={q_usd(abs(residual_net_usd))} > "
-            f"max_orphan_usd={q_usd(max_orphan)} after hedge leg failure "
-            f"({','.join(o.state.value for o in failed_legs) or 'TERMINAL_ASYMMETRY'})"
-        )
+        if prior_unconfirmed_ids:
+            trigger_reason = (
+                f"UNMITIGATED_EXPOSURE_ESCALATION (attempt={attempt_num}, "
+                f"prior_pending={','.join(prior_unconfirmed_ids)}): "
+                f"|net_orphan_usd|={q_usd(abs(residual_net_usd))} > "
+                f"max_orphan_usd={q_usd(max_orphan)}"
+            )
+        else:
+            trigger_reason = (
+                f"ONE_LEG_ORPHAN_EXPOSURE: |net_orphan_usd|={q_usd(abs(residual_net_usd))} > "
+                f"max_orphan_usd={q_usd(max_orphan)} after hedge leg failure "
+                f"({','.join(o.state.value for o in failed_legs) or 'TERMINAL_ASYMMETRY'})"
+            )
         action = OrphanFallbackAction(
             action_type="ORPHAN_FALLBACK_CROSS",
             pair_id=pid,
             venue=self.venue,
-            coin=dominant_leg.coin,
+            coin=dom_coin,
             side=flatten_side,
             reduce_only=True,
             orphan_qty=exit_qty,
@@ -2270,15 +3195,38 @@ class OrderLifecycleMirror:
             detected_at_ms=ts,
             source_cloid=dominant_leg.cloid,
             failed_hedge_cloids=tuple(o.cloid for o in failed_legs),
+            fallback_id=fallback_id,
+            attempt_number=attempt_num,
+            escalation_level=escalation_level,
+            prior_pending_fallback_ids=tuple(prior_unconfirmed_ids),
         )
         self._orphan_actions.append(action)
-        self._pair_mitigated_usd[pid] = _normalize_zero(already_mitigated + residual_net_usd)
+        self._orphan_fallback_states[fallback_id] = OrphanFallbackState(
+            fallback_id=fallback_id,
+            pair_id=pid,
+            venue=self.venue,
+            coin=dom_coin,
+            side=flatten_side,
+            requested_qty=exit_qty,
+            attempt_number=attempt_num,
+            emitted_at_ms=ts,
+            status=OrphanFallbackStatus.PENDING,
+            confirmed_filled_qty=_DEC_ZERO,
+            pending_qty=exit_qty,
+            failed_qty=_DEC_ZERO,
+            last_updated_ms=ts,
+        )
+        self._pair_fallback_ids.setdefault(pid, []).append(fallback_id)
 
         self._append_chain(
             "ORPHAN_FALLBACK_CROSS",
             {
+                "fallback_id": fallback_id,
+                "attempt_number": attempt_num,
+                "escalation_level": escalation_level,
+                "prior_pending_fallback_ids": prior_unconfirmed_ids,
                 "pair_id": pid,
-                "coin": dominant_leg.coin,
+                "coin": dom_coin,
                 "side": flatten_side.value,
                 "reduce_only": True,
                 "orphan_qty": _dec_to_canon_str(exit_qty),
@@ -2313,12 +3261,16 @@ class OrderLifecycleMirror:
         return self._orders.get(_require_non_empty_str("cloid", cloid))
 
     def position_qty_by_coin(self) -> Dict[str, Decimal]:
-        """Exact signed filled net position quantity by coin across all mirrored orders."""
+        """Exact signed filled net position quantity by coin across orders and confirmed fallbacks."""
         pos: Dict[str, Decimal] = {}
         for o in self._orders.values():
             if o.filled_qty > _DEC_ZERO:
                 delta = side_sign(o.side) * o.filled_qty
                 pos[o.coin] = _normalize_zero(pos.get(o.coin, _DEC_ZERO) + delta)
+        for fb in self._orphan_fallback_states.values():
+            if fb.confirmed_filled_qty > _DEC_ZERO:
+                delta = side_sign(fb.side) * fb.confirmed_filled_qty
+                pos[fb.coin] = _normalize_zero(pos.get(fb.coin, _DEC_ZERO) + delta)
         return {k: q_qty(v) for k, v in sorted(pos.items())}
 
     def snapshot(self) -> Dict[str, Any]:
@@ -2344,6 +3296,7 @@ class OrderLifecycleMirror:
             "duplicate_fill_count": self._duplicate_fill_count,
             "foreign_event_count": len(self._foreign_events),
             "orphan_fallback_count": len(self._orphan_actions),
+            "pending_orphan_fallback_count": len(self.pending_orphan_fallbacks()),
             "chain_length": self.chain_length,
             "chain_digest": self._chain_digest,
             "chain_valid": self.verify_event_chain(),
@@ -2352,6 +3305,10 @@ class OrderLifecycleMirror:
             },
             "orders": {k: self._orders[k].to_dict() for k in sorted(self._orders.keys())},
             "orphan_fallback_actions": [a.to_dict() for a in self._orphan_actions],
+            "orphan_fallback_states": {
+                k: self._orphan_fallback_states[k].to_dict()
+                for k in sorted(self._orphan_fallback_states.keys())
+            },
         }
 
 
@@ -3855,6 +4812,8 @@ __all__ = [
     "UnarrivedQuoteError",
     "DuplicateCloidError",
     "OverfillError",
+    "QuantityConservationError",
+    "OrphanFallbackStatus",
     "OrderSide",
     "WsEventType",
     "OrderState",
@@ -3865,8 +4824,10 @@ __all__ = [
     "BookQuote",
     "PreSendJournalRecord",
     "WsOrderEvent",
+    "RestFillRecord",
     "RestOrderSnapshot",
     "OrderLifecycleState",
+    "OrphanFallbackState",
     "OrphanFallbackAction",
     "OrderGateDecision",
     "IngestResult",
