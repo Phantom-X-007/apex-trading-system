@@ -409,22 +409,25 @@ def test_c293_sample_gate_fails_closed_below_56_days_or_30_cycles() -> None:
     assert res_short_days.sample_gate_passed is False
     assert res_short_days.verdict == VERDICT_INSUFFICIENT_SAMPLE
 
-    # Case 2: >= 56 tape days BUT < 30 decision cycles -> INSUFFICIENT_SAMPLE
+    # Case 2: >= 56 cohort tape days BUT < 30 decision cycles -> INSUFFICIENT_SAMPLE
     bars_full, tape_full, cfg_full = erc._build_default_c243_fixture(n_days=60, lookback_bars=24)
     orders_full = build_c293_frozen_order_list(bars_full, arm=ARM_C243, config=cfg_full)
-    # Keep only orders from the first 20 unique cycles while supplying full 60+ day tape
-    seen_cycles: list[str] = []
-    trimmed_orders: list[C293Order] = []
+    # Pick 20 unique cycles spread across the full 60-day span (including first & last) so
+    # cohort_coverage_days >= 56 while decision_cycles == 20 < 30.
+    all_cycles: list[str] = []
     for o in orders_full.orders:
-        if o.cycle_id not in seen_cycles:
-            if len(seen_cycles) >= 20:
-                continue
-            seen_cycles.append(o.cycle_id)
-        trimmed_orders.append(o)
+        if o.cycle_id not in all_cycles:
+            all_cycles.append(o.cycle_id)
+    assert len(all_cycles) >= 30
+    step_idxs = sorted({round(i * (len(all_cycles) - 1) / 19) for i in range(20)})
+    keep_cycles = {all_cycles[i] for i in step_idxs}
+    assert len(keep_cycles) == 20
+    trimmed_orders = [o for o in orders_full.orders if o.cycle_id in keep_cycles]
 
     res_few_cycles = evaluate_c293_execution_policies(
         trimmed_orders, tape_full, arm=ARM_C243, config=cfg_full, live=False
     )
+    assert res_few_cycles.cohort_coverage_days >= MIN_TAPE_DAYS
     assert res_few_cycles.distinct_tape_days >= MIN_TAPE_DAYS
     assert res_few_cycles.decision_cycles == 20
     assert res_few_cycles.sample_gate_passed is False
@@ -764,3 +767,533 @@ def test_c293_adverse_drift_abort_and_queue_selective_branches() -> None:
     assert qs_deep.passive_share == Decimal("0")
     assert qs_deep.hl_total_cost_bp == ioc_deep.hl_total_cost_bp
     assert fb_deep.timed_out is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 16 Adversarial Audit Regression Probes (#11, #12, #13, #14, #22, #23)
+# ---------------------------------------------------------------------------
+def test_audit_bug11_c46_and_c243_strict_causal_arrival_clock() -> None:
+    """Audit #11: orders at decision_ts_ms MUST NEVER depend on any bar arriving after decision_ts_ms."""
+    day0 = 1_760_000_000_000
+    day1 = day0 + MS_PER_DAY
+    day2 = day0 + 2 * MS_PER_DAY
+    day3 = day0 + 3 * MS_PER_DAY
+
+    # --- C46 exact probe: 2-bar funding window where older bar arrives day 3, newer bar arrives day 2 ---
+    cfg_c46 = C293Config(c46_mean_window_bars=2, c46_enter_gap_ann=Decimal("0.30"))
+    bar_older_late_a = C46SignalBar(
+        open_ts_ms=day0,
+        bar_duration_ms=MS_PER_DAY,
+        arrival_ts_ms=day3,       # arrives day 3 (48h after day1 close -> passes staleness)
+        decision_ts_ms=day3,
+        hl_funding_rates={"BTC": Decimal("0.00010")},
+        binance_funding_rates={"BTC": Decimal("0.00000")},
+        hl_mids={"BTC": Decimal("60000.00")},
+    )
+    bar_older_late_mutated = C46SignalBar(
+        open_ts_ms=day0,
+        bar_duration_ms=MS_PER_DAY,
+        arrival_ts_ms=day3,
+        decision_ts_ms=day3,
+        hl_funding_rates={"BTC": Decimal("-0.00050")},  # violently mutated day-3 arrival
+        binance_funding_rates={"BTC": Decimal("0.00000")},
+        hl_mids={"BTC": Decimal("60000.00")},
+    )
+    bar_newer_day2 = C46SignalBar(
+        open_ts_ms=day1,
+        bar_duration_ms=MS_PER_DAY,
+        arrival_ts_ms=day2,       # arrives day 2 BEFORE bar_older_late!
+        decision_ts_ms=day2,
+        hl_funding_rates={"BTC": Decimal("0.00010")},
+        binance_funding_rates={"BTC": Decimal("0.00000")},
+        hl_mids={"BTC": Decimal("60500.00")},
+    )
+
+    ol_base = build_c293_frozen_order_list([bar_older_late_a, bar_newer_day2], arm=ARM_C46, config=cfg_c46)
+    ol_mut = build_c293_frozen_order_list([bar_older_late_mutated, bar_newer_day2], arm=ARM_C46, config=cfg_c46)
+
+    # At day 2, ONLY 1 bar has arrived -> ZERO day-2 orders may be emitted!
+    day2_base = [o for o in ol_base.orders if o.decision_ts_ms <= day2]
+    day2_mut = [o for o in ol_mut.orders if o.decision_ts_ms <= day2]
+    assert day2_base == []
+    assert day2_mut == []
+    # Orders emitted in strictly monotonic decision_ts_ms order; day-3 order uses both arrived bars
+    assert all(o.decision_ts_ms == day3 for o in ol_base.orders)
+    assert len(ol_base.orders) == 1
+    assert ol_base.orders[0].side == -1  # short HL on day 3 after both bars actually arrived
+
+    # --- C243 delayed-arrival probe: mutating a bar arriving at T+2h must NOT affect orders <= T ---
+    cfg_c243 = C293Config(c243_lookback_bars=4, c243_k_sigma=Decimal("1.5"), c243_hold_bars=2)
+    h0 = 1_760_100_000_000
+    c243_base: list[C243SignalBar] = []
+    c243_mut: list[C243SignalBar] = []
+    btc = Decimal("60000")
+    eth = Decimal("3000")
+    for i in range(9):
+        open_t = h0 + i * MS_PER_HOUR
+        ev_t = open_t + MS_PER_HOUR
+        if i == 6:
+            # Older bar (event h+7) delayed to arrive AFTER bar 7 (event h+8)!
+            arr_t = h0 + 9 * MS_PER_HOUR
+            r_b, r_e = Decimal("0.0008"), Decimal("0.0008")
+        elif i == 7:
+            # Newer bar (event h+8) arrives on time at h+8 with a big BTC shock
+            arr_t = ev_t
+            r_b, r_e = Decimal("0.0250"), Decimal("0.0010")
+        elif i == 8:
+            arr_t = h0 + 10 * MS_PER_HOUR
+            r_b, r_e = Decimal("0.0005"), Decimal("0.0005")
+        else:
+            arr_t = ev_t
+            r_b = Decimal("0.0010") if i % 2 == 0 else Decimal("-0.0009")
+            r_e = r_b * Decimal("1.10")
+        btc = erc._q_px(btc * (Decimal("1") + r_b))
+        eth = erc._q_px(eth * (Decimal("1") + r_e))
+        c243_base.append(C243SignalBar(open_t, arr_t, btc, {"ETH": eth}, MS_PER_HOUR, arr_t))
+        if i == 6:
+            c243_mut.append(C243SignalBar(open_t, arr_t, btc * Decimal("3"), {"ETH": eth * Decimal("0.2")}, MS_PER_HOUR, arr_t))
+        else:
+            c243_mut.append(C243SignalBar(open_t, arr_t, btc, {"ETH": eth}, MS_PER_HOUR, arr_t))
+
+    cut_ts = h0 + 8 * MS_PER_HOUR
+    ol243_base = build_c293_frozen_order_list(c243_base, arm=ARM_C243, config=cfg_c243)
+    ol243_mut = build_c293_frozen_order_list(c243_mut, arm=ARM_C243, config=cfg_c243)
+    pref_base = [o.to_dict() for o in ol243_base.orders if o.decision_ts_ms <= cut_ts]
+    pref_mut = [o.to_dict() for o in ol243_mut.orders if o.decision_ts_ms <= cut_ts]
+    assert len(pref_base) >= 1  # shock at cut_ts fired using ONLY rows arrived <= cut_ts
+    assert pref_base == pref_mut
+    # All orders must be monotonically non-decreasing in decision_ts_ms
+    dec_times = [o.decision_ts_ms for o in ol243_base.orders]
+    assert dec_times == sorted(dec_times)
+
+
+def test_audit_bug12_c293_maker_rejects_prints_before_placement_or_reprice() -> None:
+    """Audit #12: trade print executed 1ms BEFORE quote placement (arriving 1ms AFTER) MUST NOT fill maker."""
+    t0 = 1_760_600_000_000
+    cfg = C293Config(passive_timeout_ms=60_000, requote_ms=20_000, reprice_drift_bp=Decimal("3.0"), abort_drift_bp=Decimal("50.0"))
+    order = C293Order(
+        order_id="ord_preplace_01",
+        arm=ARM_C243,
+        cycle_id="H00000200",
+        decision_ts_ms=t0,
+        coin="BTC",
+        side=1,  # resting BUY
+        notional_usd=Decimal("1000.00"),
+        reference_mid=Decimal("100.00"),
+        qty=Decimal("10.00000000"),
+    )
+    tape_pre_place = [
+        # Arrival BBO at t0 (wide spread so QUEUE_SELECTIVE posts inside at bid+tick=99.91 and FB at 99.90)
+        TapeQuoteEvent("BTC", t0 - 10, t0, Decimal("99.90"), Decimal("100.10"), Decimal("5"), Decimal("50")),
+        # Seller print executed 1 ms BEFORE placement (t0 - 1), arriving 1 ms AFTER placement (t0 + 1)!
+        TapeQuoteEvent(
+            "BTC",
+            t0 - 1,
+            t0 + 1,
+            Decimal("99.90"),
+            Decimal("100.10"),
+            Decimal("5"),
+            Decimal("50"),
+            trade_px=Decimal("99.80"),
+            trade_sz=Decimal("500"),
+            trade_aggressor="A",
+        ),
+        # Also test exact same-ms print (event_ts == t0, arriving t0 + 2): conservative strict > rejects it too
+        TapeQuoteEvent(
+            "BTC",
+            t0,
+            t0 + 2,
+            Decimal("99.90"),
+            Decimal("100.10"),
+            Decimal("5"),
+            Decimal("50"),
+            trade_px=Decimal("99.80"),
+            trade_sz=Decimal("500"),
+            trade_aggressor="A",
+        ),
+        # Fresh deadline quote at t0 + 55s with no qualifying post-placement prints
+        TapeQuoteEvent("BTC", t0 + 55_000, t0 + 55_000, Decimal("99.90"), Decimal("100.10"), Decimal("5"), Decimal("50")),
+    ]
+    res = evaluate_c293_execution_policies([order], tape_pre_place, arm=ARM_C243, config=cfg, live=False)
+    by_pol = {p.policy: p for p in res.priced_orders}
+
+    for pol in (POLICY_PASSIVE_BOUNDED_FALLBACK, POLICY_QUEUE_SELECTIVE_MAKER):
+        pr = by_pol[pol]
+        assert pr.passive_share == Decimal("0"), f"{pol} illegally filled on pre-placement trade!"
+        assert pr.full_passive is False
+        assert pr.timed_out is True
+
+    # Verify a trade print strictly AFTER placement (t0 + 1) DOES fill passively
+    tape_post_place = [
+        TapeQuoteEvent("BTC", t0 - 10, t0, Decimal("99.90"), Decimal("100.10"), Decimal("5"), Decimal("50")),
+        TapeQuoteEvent(
+            "BTC",
+            t0 + 1,
+            t0 + 2,
+            Decimal("99.90"),
+            Decimal("100.10"),
+            Decimal("5"),
+            Decimal("50"),
+            trade_px=Decimal("99.80"),
+            trade_sz=Decimal("500"),
+            trade_aggressor="A",
+        ),
+    ]
+    res_post = evaluate_c293_execution_policies([order], tape_post_place, arm=ARM_C243, config=cfg, live=False)
+    by_pol_post = {p.policy: p for p in res_post.priced_orders}
+    assert by_pol_post[POLICY_PASSIVE_BOUNDED_FALLBACK].full_passive is True
+    assert by_pol_post[POLICY_QUEUE_SELECTIVE_MAKER].full_passive is True
+
+    # Verify delayed print executed BEFORE a reprice cannot fill the newly repriced quote
+    tape_reprice = [
+        TapeQuoteEvent("BTC", t0 - 10, t0, Decimal("99.90"), Decimal("100.10"), Decimal("5"), Decimal("50")),
+        # At t0 + 20s, book moves up +5 bp -> triggers reprice to 99.95/99.96 at quote_effective_ts_ms = t0 + 20_000
+        TapeQuoteEvent("BTC", t0 + 19_900, t0 + 20_000, Decimal("99.95"), Decimal("100.15"), Decimal("5"), Decimal("50")),
+        # Print at 99.94 executed at t0 + 19_999 (BEFORE reprice!) arriving at t0 + 20_005 -> MUST NOT fill repriced quote!
+        TapeQuoteEvent(
+            "BTC",
+            t0 + 19_999,
+            t0 + 20_005,
+            Decimal("99.95"),
+            Decimal("100.15"),
+            Decimal("5"),
+            Decimal("50"),
+            trade_px=Decimal("99.94"),
+            trade_sz=Decimal("500"),
+            trade_aggressor="A",
+        ),
+        TapeQuoteEvent("BTC", t0 + 55_000, t0 + 55_000, Decimal("99.95"), Decimal("100.15"), Decimal("5"), Decimal("50")),
+    ]
+    res_rep = evaluate_c293_execution_policies([order], tape_reprice, arm=ARM_C243, config=cfg, live=False)
+    by_pol_rep = {p.policy: p for p in res_rep.priced_orders}
+    for pol in (POLICY_PASSIVE_BOUNDED_FALLBACK, POLICY_QUEUE_SELECTIVE_MAKER):
+        assert by_pol_rep[pol].reprices == 1
+        assert by_pol_rep[pol].passive_share == Decimal("0")
+        assert by_pol_rep[pol].timed_out is True
+
+
+def test_audit_bug13_c293_ioc_bounded_by_displayed_depth_no_synthetic_overflow() -> None:
+    """Audit #13: 100-unit buy against 1 displayed ask unit MUST NOT invent 99 synthetic units."""
+    t0 = 1_760_700_000_000
+    cfg = C293Config(passive_timeout_ms=10_000)
+    order_100 = C293Order(
+        order_id="ord_thin_ioc_01",
+        arm=ARM_C243,
+        cycle_id="H00000300",
+        decision_ts_ms=t0,
+        coin="SOL",
+        side=1,
+        notional_usd=Decimal("10000.00"),
+        reference_mid=Decimal("100.00"),
+        qty=Decimal("100.00000000"),
+    )
+
+    # Probe A: Explicit L2 book with ONLY 1 displayed ask unit at 100.10
+    tape_l2_thin = [
+        TapeQuoteEvent(
+            "SOL",
+            t0 - 100,
+            t0,
+            Decimal("99.90"),
+            Decimal("100.10"),
+            bid_sz=Decimal("1"),
+            ask_sz=Decimal("1"),
+            l2_asks=((Decimal("100.10"), Decimal("1")),),
+            l2_bids=((Decimal("99.90"), Decimal("1")),),
+        ),
+        TapeQuoteEvent(
+            "SOL",
+            t0 + 9_000,
+            t0 + 9_000,
+            Decimal("99.90"),
+            Decimal("100.10"),
+            bid_sz=Decimal("1"),
+            ask_sz=Decimal("1"),
+            l2_asks=((Decimal("100.10"), Decimal("1")),),
+            l2_bids=((Decimal("99.90"), Decimal("1")),),
+        ),
+    ]
+
+    # Direct helper check: exact (filled_qty, vwap_price, unfilled_qty)
+    parsed_ev, err = erc._validate_tape_event(tape_l2_thin[0], cfg)
+    assert err is None and parsed_ev is not None
+    fq, vwap, uq = erc._walk_l2_or_touch(1, Decimal("100"), parsed_ev, cfg.hl_taker_slip_bp)
+    assert fq == Decimal("1.00000000")
+    assert vwap == Decimal("100.10000000")
+    assert uq == Decimal("99.00000000")
+
+    res_l2 = evaluate_c293_execution_policies([order_100], tape_l2_thin, arm=ARM_C243, config=cfg, live=False)
+    ioc_l2 = {p.policy: p for p in res_l2.priced_orders}[POLICY_IMMEDIATE_IOC]
+    assert ioc_l2.filled_qty == Decimal("1.00000000")
+    assert ioc_l2.unfilled_qty == Decimal("99.00000000")
+    assert ioc_l2.fill_ratio == Decimal("0.01000000")
+    assert ioc_l2.avg_exec_px == Decimal("100.10000000")
+    assert ioc_l2.ioc_cancelled is True
+    assert ioc_l2.rejection_reason == "iocCancelRejected"
+    assert ioc_l2.unfilled_notional_usd == Decimal("9900.00000000")
+    assert res_l2.rejection_counts.get("ORDER_iocCancelRejected", 0) >= 1
+
+    # Policy metrics MUST preserve exact unfilled inventory & unhedged exposure
+    pm_ioc = res_l2.policies[POLICY_IMMEDIATE_IOC]
+    assert pm_ioc.total_filled_qty == Decimal("1.00000000")
+    assert pm_ioc.total_unfilled_qty == Decimal("99.00000000")
+    assert pm_ioc.total_unfilled_notional_usd == Decimal("9900.00000000")
+    assert pm_ioc.ioc_cancelled_orders == 1
+
+    # Probe B: BBO-only tape (no L2) with ask_sz=1 -> ALSO strictly bounded to 1 unit!
+    tape_bbo_thin = [
+        TapeQuoteEvent("SOL", t0 - 100, t0, Decimal("99.90"), Decimal("100.10"), bid_sz=Decimal("1"), ask_sz=Decimal("1")),
+    ]
+    res_bbo = evaluate_c293_execution_policies([order_100], tape_bbo_thin, arm=ARM_C243, config=cfg, live=False)
+    ioc_bbo = {p.policy: p for p in res_bbo.priced_orders}[POLICY_IMMEDIATE_IOC]
+    assert ioc_bbo.filled_qty == Decimal("1.00000000")
+    assert ioc_bbo.unfilled_qty == Decimal("99.00000000")
+    assert ioc_bbo.ioc_cancelled is True
+    assert ioc_bbo.rejection_reason == "iocCancelRejected"
+
+    # Probe C: Zero displayed depth -> full IOC cancel rejection (0 filled, 100 unfilled)
+    tape_zero = [
+        TapeQuoteEvent("SOL", t0 - 100, t0, Decimal("99.90"), Decimal("100.10"), bid_sz=Decimal("0"), ask_sz=Decimal("0")),
+    ]
+    res_zero = evaluate_c293_execution_policies([order_100], tape_zero, arm=ARM_C243, config=cfg, live=False)
+    ioc_zero = {p.policy: p for p in res_zero.priced_orders}[POLICY_IMMEDIATE_IOC]
+    assert ioc_zero.on_tape is False
+    assert ioc_zero.filled_qty == Decimal("0")
+    assert ioc_zero.unfilled_qty == Decimal("100.00000000")
+    assert ioc_zero.ioc_cancelled is True
+    assert ioc_zero.rejection_reason == "iocCancelRejected"
+    assert res_zero.policies[POLICY_IMMEDIATE_IOC].total_unfilled_qty == Decimal("100.00000000")
+
+
+def test_audit_bug14_c256_partial_exit_persisted_and_rejected_exits_stay_open() -> None:
+    """Audit #14: C256 persists partial passive exit slices, keeps rejected/zero-depth exits OPEN, and reconciles independently."""
+    base_ts = 1_760_800_000_000
+    dur = 5 * MS_PER_MINUTE
+    cfg = TwinExecutionConfig(
+        baseline_window=10,
+        baseline_min_bars=5,
+        enter_gap=Decimal("0.01"),
+        leave_gap=Decimal("0.0025"),
+        passive_timeout_bars=2,
+        passive_timeout_ms=10 * MS_PER_MINUTE,
+        queue_frac=Decimal("1.0"),
+        taker_slip_bp=Decimal("1.0"),
+        passive_leg_mode="LEG_A",
+    )
+
+    def _mk_bar(
+        i: int,
+        mid_a: Decimal,
+        mid_b: Decimal,
+        *,
+        buy_at_a: Decimal = Decimal("0"),
+        sell_at_a: Decimal = Decimal("0"),
+        sell_th_a: Decimal = Decimal("0"),
+        bid_sz_a: Decimal = Decimal("50"),
+        ask_sz_a: Decimal = Decimal("50"),
+        bid_sz_b: Decimal = Decimal("200"),
+        ask_sz_b: Decimal = Decimal("200"),
+        rej_a: bool = False,
+        rej_b: bool = False,
+    ) -> TwinQuoteBar:
+        ev = base_ts + (i + 1) * dur
+        return TwinQuoteBar(
+            pair_id="SKHX|SKHY",
+            open_ts_ms=base_ts + i * dur,
+            bar_duration_ms=dur,
+            arrival_ts_ms=ev + 100,
+            decision_ts_ms=ev + 100,
+            bid_a=mid_a - Decimal("0.10"),
+            ask_a=mid_a + Decimal("0.10"),
+            bid_b=mid_b - Decimal("0.02"),
+            ask_b=mid_b + Decimal("0.02"),
+            bid_sz_a=bid_sz_a,
+            ask_sz_a=ask_sz_a,
+            bid_sz_b=bid_sz_b,
+            ask_sz_b=ask_sz_b,
+            buy_vol_at_ask_a=buy_at_a,
+            sell_vol_at_bid_a=sell_at_a,
+            sell_vol_through_bid_a=sell_th_a,
+            growth_mode_a=True,
+            growth_mode_b=True,
+            leg_a_ioc_rejected=rej_a,
+            leg_b_ioc_rejected=rej_b,
+        )
+
+    # Probe A: Adding a 0.5-unit qualifying passive exit print before timeout MUST reduce inventory & improve PnL
+    def _build_exit_bars(partial_print_qty: Decimal) -> list[TwinQuoteBar]:
+        bs = [_mk_bar(i, Decimal("100.00"), Decimal("100.00")) for i in range(6)]
+        bs.append(_mk_bar(6, Decimal("102.00"), Decimal("100.00")))  # Signal: short A passively at ask=102.10
+        bs.append(_mk_bar(7, Decimal("102.00"), Decimal("100.00"), buy_at_a=Decimal("100")))  # Passive entry fills
+        bs.append(_mk_bar(8, Decimal("100.10"), Decimal("100.00")))  # Convergence -> passive BUY exit posted at bid=100.00
+        # Bar 9 (before timeout!): either 0 print OR 0.5-unit qualifying through-print at bid
+        bs.append(_mk_bar(9, Decimal("100.10"), Decimal("100.00"), sell_th_a=partial_print_qty))
+        # Bar 10 (timeout!): market moved slightly higher (ask=100.30) so passive 0.5 slice at 100.00 clearly differs!
+        bs.append(_mk_bar(10, Decimal("100.20"), Decimal("100.00")))
+        return bs
+
+    res_no_print = evaluate_twin_execution_challenger(
+        _build_exit_bars(Decimal("0")), policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER, config=cfg, live=False
+    )
+    res_half_print = evaluate_twin_execution_challenger(
+        _build_exit_bars(Decimal("0.5")), policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER, config=cfg, live=False
+    )
+
+    assert res_no_print.closed_trades == 1 and res_half_print.closed_trades == 1
+    # On bar 9 (immediately when 0.5 print occurs), open_qty_a MUST drop by exact 0.5 units!
+    assert res_half_print.bar_snapshots[9].action == "PASSIVE_EXIT_PARTIAL_FILL"
+    assert res_no_print.bar_snapshots[9].open_qty_a - res_half_print.bar_snapshots[9].open_qty_a == Decimal("0.50000000")
+    assert res_half_print.bar_snapshots[9].realized_net_pnl_usd != res_no_print.bar_snapshots[9].realized_net_pnl_usd
+    # Final exit price, fee, and net PnL MUST differ (0.5 filled passively at 100.00 vs swept at ~100.31)
+    assert res_half_print.trades[0].exit_px_a < res_no_print.trades[0].exit_px_a
+    assert res_half_print.total_fee_usd < res_no_print.total_fee_usd
+    assert res_half_print.total_net_pnl_usd > res_no_print.total_net_pnl_usd
+    assert res_half_print.reconciliation_diff_usd == Decimal("0")
+    assert res_no_print.reconciliation_diff_usd == Decimal("0")
+
+    # Probe B: Immediate exit with zero depth AND rejection flags on BOTH legs MUST stay OPEN!
+    rej_bars = [_mk_bar(i, Decimal("100.00"), Decimal("100.00")) for i in range(6)]
+    rej_bars.append(_mk_bar(6, Decimal("102.00"), Decimal("100.00")))  # Immediate entry fills cleanly
+    rej_bars.append(
+        _mk_bar(
+            7,
+            Decimal("100.10"),
+            Decimal("100.00"),
+            bid_sz_a=Decimal("0"),
+            ask_sz_a=Decimal("0"),
+            bid_sz_b=Decimal("0"),
+            ask_sz_b=Decimal("0"),
+            rej_a=True,
+            rej_b=True,
+        )
+    )
+    res_rej_exit = evaluate_twin_execution_challenger(
+        rej_bars, policy=POLICY_IMMEDIATE_TOUCH_CROSS, config=cfg, live=False
+    )
+    assert res_rej_exit.bar_snapshots[6].action == "IMMEDIATE_ENTER"
+    assert res_rej_exit.bar_snapshots[7].action == "IMMEDIATE_EXIT_REJECTED"
+    assert res_rej_exit.closed_trades == 0
+    assert res_rej_exit.open_positions_at_end == 1
+    assert res_rej_exit.bar_snapshots[7].open_qty_a == res_rej_exit.bar_snapshots[6].open_qty_a
+    assert res_rej_exit.bar_snapshots[7].open_qty_b == res_rej_exit.bar_snapshots[6].open_qty_b
+    assert res_rej_exit.rejection_counts.get("IMMEDIATE_EXIT_LIQUIDITY_REJECTED", 0) == 1
+    assert res_rej_exit.reconciliation_diff_usd == Decimal("0")
+
+
+def test_audit_bug22_c293_unrelated_tape_days_cannot_satisfy_sample_gate() -> None:
+    """Audit #22: 30 BTC cycles on 1 day + 55 days of unrelated symbol quotes MUST stay INSUFFICIENT_SAMPLE."""
+    day0 = 1_760_900_000_000
+    # Align day0 cleanly to a UTC midnight boundary so all 30 cycles stay inside 1 UTC day
+    day0 = (day0 // MS_PER_DAY) * MS_PER_DAY
+    cfg = C293Config(
+        passive_timeout_ms=60_000,
+        c243_historical_deficit_pct=Decimal("0.10"),
+        c243_annual_hl_turnover_x=Decimal("60.0"),
+        bootstrap_resamples=50,
+    )
+
+    btc_orders: list[C293Order] = []
+    btc_tape: list[TapeQuoteEvent] = []
+    # 30 distinct BTC decision cycles ALL on Day 0 (spacing 30 min -> 15h within 1 UTC day)
+    for k in range(30):
+        t_k = day0 + (k + 1) * 30 * MS_PER_MINUTE
+        btc_orders.append(
+            C293Order(
+                order_id=f"ord_btc_day0_{k:02d}",
+                arm=ARM_C243,
+                cycle_id=f"CYC_{k:03d}",
+                decision_ts_ms=t_k,
+                coin="BTC",
+                side=1,
+                notional_usd=Decimal("1000.00"),
+                reference_mid=Decimal("60000.00"),
+                qty=Decimal("0.01666667"),
+            )
+        )
+        btc_tape.append(
+            TapeQuoteEvent("BTC", t_k - 100, t_k, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5"))
+        )
+        btc_tape.append(
+            TapeQuoteEvent(
+                "BTC",
+                t_k + 5_000,
+                t_k + 5_000,
+                Decimal("59970"),
+                Decimal("60030"),
+                Decimal("5"),
+                Decimal("5"),
+                trade_px=Decimal("59970"),
+                trade_sz=Decimal("100"),
+                trade_aggressor="A",
+            )
+        )
+
+    res_1day = evaluate_c293_execution_policies(btc_orders, btc_tape, arm=ARM_C243, config=cfg, live=False)
+    assert res_1day.decision_cycles == 30
+    assert res_1day.cohort_coverage_days == 1
+    assert res_1day.raw_tape_days == 1
+    assert res_1day.sample_gate_passed is False
+    assert res_1day.verdict == VERDICT_INSUFFICIENT_SAMPLE
+
+    # Inject 55 days of quotes for an unrelated symbol ("DOGE") absent from all evaluated orders
+    unrelated_tape = list(btc_tape)
+    for d in range(1, 56):
+        ts = day0 + d * MS_PER_DAY + MS_PER_HOUR
+        unrelated_tape.append(
+            TapeQuoteEvent("DOGE", ts, ts, Decimal("0.10"), Decimal("0.11"), Decimal("10000"), Decimal("10000"))
+        )
+
+    res_padded = evaluate_c293_execution_policies(btc_orders, unrelated_tape, arm=ARM_C243, config=cfg, live=False)
+    assert res_padded.raw_tape_days == 56
+    assert res_padded.cohort_coverage_days == 1
+    assert res_padded.distinct_tape_days == 1
+    assert res_padded.sample_gate_passed is False
+    assert res_padded.verdict == VERDICT_INSUFFICIENT_SAMPLE
+
+
+def test_audit_bug23_bool_funding_interval_rejected_cleanly_in_c46() -> None:
+    """Audit #23: bool funding intervals (True/False) MUST reject cleanly as INVALID_FUNDING_INTERVAL."""
+    day0 = 1_760_000_000_000
+    bars = [
+        C46SignalBar(
+            open_ts_ms=day0,
+            bar_duration_ms=MS_PER_DAY,
+            arrival_ts_ms=day0 + MS_PER_DAY + 100,
+            decision_ts_ms=day0 + MS_PER_DAY + 100,
+            hl_funding_rates={"ETH": Decimal("0.0001")},
+            binance_funding_rates={"ETH": Decimal("0.0001")},
+            hl_mids={"ETH": Decimal("3000")},
+            hl_funding_interval_h=True,  # type: ignore[arg-type]
+            binance_funding_interval_h=8,
+        ),
+        C46SignalBar(
+            open_ts_ms=day0 + MS_PER_DAY,
+            bar_duration_ms=MS_PER_DAY,
+            arrival_ts_ms=day0 + 2 * MS_PER_DAY + 100,
+            decision_ts_ms=day0 + 2 * MS_PER_DAY + 100,
+            hl_funding_rates={"ETH": Decimal("0.0001")},
+            binance_funding_rates={"ETH": Decimal("0.0001")},
+            hl_mids={"ETH": Decimal("3000")},
+            hl_funding_interval_h=1,
+            binance_funding_interval_h=False,  # type: ignore[arg-type]
+        ),
+        C46SignalBar(
+            open_ts_ms=day0 + 2 * MS_PER_DAY,
+            bar_duration_ms=MS_PER_DAY,
+            arrival_ts_ms=day0 + 3 * MS_PER_DAY + 100,
+            decision_ts_ms=day0 + 3 * MS_PER_DAY + 100,
+            hl_funding_rates={"ETH": Decimal("0.0001")},
+            binance_funding_rates={"ETH": Decimal("0.0001")},
+            hl_mids={"ETH": Decimal("3000")},
+            hl_funding_interval_h=1.0,  # type: ignore[arg-type]
+            binance_funding_interval_h=8,
+        ),
+    ]
+    ol = build_c293_frozen_order_list(bars, arm=ARM_C46)
+    assert len(ol) == 0
+    assert ol.bars_rejected == 3
+    assert ol.rejection_counts.get("INVALID_FUNDING_INTERVAL") == 3
+    with pytest.raises(ValueError):
+        annualize_funding_rate(Decimal("0.0001"), True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        annualize_funding_rate(Decimal("0.0001"), 1.0)  # type: ignore[arg-type]

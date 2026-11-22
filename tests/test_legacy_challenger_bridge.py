@@ -733,3 +733,267 @@ class TestConstitutionalSafetyAndAstPurity:
                     assert node.func.id not in forbidden_calls, f"Forbidden builtin call {node.func.id}"
                 elif isinstance(node.func, ast.Attribute):
                     assert node.func.attr not in forbidden_attrs, f"Forbidden attribute call .{node.func.attr}()"
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 16 Adversarial Audit Regression Probes (#15, #16, #17)
+# ---------------------------------------------------------------------------
+class TestWave16AdversarialAuditProbes:
+    def _make_daily_pair(
+        self,
+        chal_id: str,
+        ctrl_id: str,
+        *,
+        n_days: int = 90,
+        declared_ctrl_id: str | None = None,
+    ) -> tuple[lcb.NormalizedForwardStream, lcb.NormalizedForwardStream, int]:
+        start = lcb.NOV2026_START_EPOCH_MS
+        rng = random.Random(151617)
+        chal_obs: List[lcb.ForwardObservation] = []
+        ctrl_obs: List[lcb.ForwardObservation] = []
+        for i in range(n_days):
+            b_open = start + i * lcb.DAY_MS
+            ev = b_open + lcb.DAY_MS
+            arr = ev + 10_000
+            common = rng.gauss(0.0, 0.006)
+            ctrl_r = -0.0003 + common
+            chal_r = 0.0030 + 0.4 * common + rng.gauss(0.0, 0.002)
+            chal_obs.append(
+                lcb.ForwardObservation(
+                    stream_id=chal_id,
+                    bar_open_ts_ms=b_open,
+                    event_ts_ms=ev,
+                    arrival_ts_ms=arr,
+                    gross_return=chal_r + 0.0002,
+                    cost_return=0.0002,
+                    net_return=chal_r,
+                    exposure=1.0,
+                    turnover=0.15,
+                    finalized=True,
+                )
+            )
+            ctrl_obs.append(
+                lcb.ForwardObservation(
+                    stream_id=ctrl_id,
+                    bar_open_ts_ms=b_open,
+                    event_ts_ms=ev,
+                    arrival_ts_ms=arr,
+                    gross_return=ctrl_r + 0.0001,
+                    cost_return=0.0001,
+                    net_return=ctrl_r,
+                    exposure=1.0,
+                    turnover=0.10,
+                    finalized=True,
+                )
+            )
+        decision_ts = start + n_days * lcb.DAY_MS + 60_000
+        norm_chal = lcb.normalize_legacy_forward_stream(
+            chal_id,
+            chal_obs,
+            decision_ts_ms=decision_ts,
+            matched_control_id=declared_ctrl_id,
+        )
+        norm_ctrl = lcb.normalize_legacy_forward_stream(
+            ctrl_id,
+            ctrl_obs,
+            decision_ts_ms=decision_ts,
+            matched_control_id=ctrl_id,
+        )
+        return norm_chal, norm_ctrl, decision_ts
+
+    def test_audit_bug15_control_mismatch_rejected_before_scoring(self) -> None:
+        """Audit #15: evaluating challenger against unrelated control MUST fail closed CONTROL_MISMATCH_REJECTED."""
+        # Probe 1: Custom challenger declaring 'registered-control' vs weaker 'unrelated-control'
+        chal_custom, ctrl_unrelated, dec_ts = self._make_daily_pair(
+            "custom_alpha_chal",
+            "unrelated-control",
+            declared_ctrl_id="registered-control",
+        )
+        res_mismatch = lcb.evaluate_legacy_challenger_vs_control(
+            chal_custom, ctrl_unrelated, decision_ts_ms=dec_ts
+        )
+        assert res_mismatch.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_mismatch.graduation_ready is False
+        assert res_mismatch.overlap_bars == 0
+        assert res_mismatch.expected_control_id == "registered-control"
+        assert res_mismatch.control_id == "unrelated-control"
+
+        # Verify the SAME challenger DOES evaluate cleanly when paired with its declared 'registered-control'
+        chal_ok, ctrl_ok, dec_ts_ok = self._make_daily_pair(
+            "custom_alpha_chal",
+            "registered-control",
+            declared_ctrl_id="registered-control",
+        )
+        res_ok = lcb.evaluate_legacy_challenger_vs_control(chal_ok, ctrl_ok, decision_ts_ms=dec_ts_ok)
+        assert res_ok.verdict == "GRADUATION_CANDIDATE_ADVISORY"
+        assert res_ok.graduation_ready is True
+
+        # Probe 2: Known canonical legacy sleeve ('whale_exit') vs unrelated control
+        chal_whale, ctrl_wrong, dec_ts_w = self._make_daily_pair("whale_exit", "unrelated-control")
+        res_whale_bad = lcb.evaluate_legacy_challenger_vs_control(
+            chal_whale, ctrl_wrong, decision_ts_ms=dec_ts_w
+        )
+        assert res_whale_bad.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_whale_bad.graduation_ready is False
+        assert res_whale_bad.expected_control_id == "c281_half_cut_control"
+
+        # Probe 3: Known canonical legacy sleeve with forged matched_control_id matching a weak stream
+        chal_forged, ctrl_forged, dec_ts_f = self._make_daily_pair(
+            "whale_exit", "weak-forged-control", declared_ctrl_id="weak-forged-control"
+        )
+        res_forged = lcb.evaluate_legacy_challenger_vs_control(
+            chal_forged, ctrl_forged, decision_ts_ms=dec_ts_f
+        )
+        assert res_forged.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_forged.graduation_ready is False
+        assert res_forged.expected_control_id == "c281_half_cut_control"
+
+        # Probe 4: Raw ForwardObservation sequence carrying unrelated stream_id cannot bypass control check
+        res_raw_seq = lcb.evaluate_legacy_challenger_vs_control(
+            chal_custom, list(ctrl_unrelated.observations), decision_ts_ms=dec_ts
+        )
+        assert res_raw_seq.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_raw_seq.graduation_ready is False
+
+    def test_audit_bug16_rejects_unclosed_bars_and_88d_stale_data_refreshed_on_receipt(self) -> None:
+        """Audit #16: unclosed/unfinalized bars rejected; 88d-old bar-close age fails closed even if arrived now."""
+        start = lcb.NOV2026_START_EPOCH_MS
+        open_ts = start
+        early_event_ts = open_ts + lcb.HOUR_MS  # open + 1h on a daily cadence!
+        dec_ts_early = early_event_ts + 1_000
+
+        # Probe 1a: open-labelled daily record with event_ts = open + 1h and NO 'finalized' field
+        rec_no_finalized = {
+            "bar_open_ts_ms": open_ts,
+            "event_ts_ms": early_event_ts,
+            "arrival_ts_ms": early_event_ts,
+            "net_return": 0.01,
+        }
+        st_unfin = lcb.normalize_legacy_forward_stream(
+            "bayes_band", [rec_no_finalized], decision_ts_ms=dec_ts_early
+        )
+        assert len(st_unfin.observations) == 0
+        assert len(st_unfin.rejected_records) == 1
+        assert st_unfin.rejected_records[0].reason_code == "PROVISIONAL_UNCLOSED_BAR"
+        assert st_unfin.is_stale is True
+
+        # Probe 1b: even WITH finalized=True, event_ts = open + 1h violates daily cadence close boundary!
+        rec_early_close = {
+            "bar_open_ts_ms": open_ts,
+            "event_ts_ms": early_event_ts,
+            "arrival_ts_ms": early_event_ts,
+            "net_return": 0.01,
+            "finalized": True,
+        }
+        st_early = lcb.normalize_legacy_forward_stream(
+            "bayes_band", [rec_early_close], decision_ts_ms=dec_ts_early
+        )
+        assert len(st_early.observations) == 0
+        assert len(st_early.rejected_records) == 1
+        assert st_early.rejected_records[0].reason_code == "PROVISIONAL_UNCLOSED_BAR"
+
+        # Probe 2: 88-day-old stream whose latest bar arrives AT decision_ts_ms (or 1s before)
+        streams, naive_weights, fresh_decision_ts = lcb.build_nov2026_clone_trap_fixture(n_days=30, seed=1616)
+        stale_decision_ts = fresh_decision_ts + 88 * lcb.DAY_MS
+        # Build fresh streams anchored at stale_decision_ts for healthy sleeves, and keep 'xyz_orb' 88 days old
+        # EXCEPT stamp xyz_orb's latest observation with arrival_ts_ms = stale_decision_ts - 1_000 (1 second ago!)
+        fresh_streams, _, _ = lcb.build_nov2026_clone_trap_fixture(
+            n_days=30, seed=1616, start_epoch_ms=lcb.NOV2026_START_EPOCH_MS + 88 * lcb.DAY_MS
+        )
+        old_xyz = list(streams["xyz_orb"])
+        last_old = old_xyz[-1]
+        old_xyz[-1] = lcb.ForwardObservation(
+            stream_id=last_old.stream_id,
+            bar_open_ts_ms=last_old.bar_open_ts_ms,
+            event_ts_ms=last_old.event_ts_ms,
+            arrival_ts_ms=stale_decision_ts - 1_000,  # arrived 1 second before decision_ts!
+            gross_return=last_old.gross_return,
+            cost_return=last_old.cost_return,
+            net_return=last_old.net_return,
+            exposure=last_old.exposure,
+            turnover=last_old.turnover,
+            clock_skew_ms=0,
+            finalized=True,
+        )
+        norm_old = lcb.normalize_legacy_forward_stream(
+            "xyz_orb", old_xyz, decision_ts_ms=stale_decision_ts
+        )
+        assert norm_old.is_stale is True
+        assert norm_old.freshness_status == "STALE_DATA_FAIL_CLOSED"
+        assert norm_old.data_age_h is not None and norm_old.data_age_h >= 88.0 * 24.0
+        assert norm_old.arrival_age_h is not None and norm_old.arrival_age_h < 0.01
+        d_old = norm_old.to_dict()
+        assert d_old["data_age_h"] >= 88.0 * 24.0
+        assert d_old["arrival_age_h"] < 0.01
+
+        # 88-day-old stream MUST NOT enter active C283 clustering even with 1s arrival age!
+        fresh_streams["xyz_orb"] = old_xyz
+        det = lcb.detect_clone_clusters_causal(
+            fresh_streams,
+            clone_corr_threshold=0.85,
+            min_obs=10,
+            decision_ts_ms=stale_decision_ts,
+            max_data_age_ms=lcb.MAX_DATA_AGE_MS,
+        )
+        assert "xyz_orb" in det.stale_sleeves
+        assert "xyz_orb" not in det.active_sleeve_ids
+
+        alloc = lcb.apply_clone_guard_bucket_caps(
+            naive_weights, det, max_cluster_weight=Decimal("0.20"), allocation_mode="canonical_winner"
+        )
+        assert alloc.guarded_weights["xyz_orb"] == Decimal("0.000000")
+
+        # Single-bar ingestion also rejects a >48h bar-close-age bar even if it arrived 1 second ago
+        base_fresh = lcb.normalize_legacy_forward_stream(
+            "xyz_orb", old_xyz[:-1], decision_ts_ms=stale_decision_ts, max_data_age_ms=None
+        )
+        after_ing, rej_stale = lcb.ingest_legacy_observation(
+            base_fresh, old_xyz[-1], decision_ts_ms=stale_decision_ts, max_data_age_ms=lcb.MAX_DATA_AGE_MS
+        )
+        assert rej_stale is not None
+        assert rej_stale.reason_code == "STALE_DATA_FAIL_CLOSED"
+        assert after_ing is base_fresh
+
+    def test_audit_bug17_overlapping_clusters_merged_and_capped_in_every_mode(self) -> None:
+        """Audit #17: overlapping clusters [a, b] and [b, c] with 20% each MUST NEVER exceed 20% cap."""
+        raw_w = {"a": Decimal("0.20"), "b": Decimal("0.20"), "c": Decimal("0.20")}
+        groups = [["a", "b"], ["b", "c"]]
+        cap = Decimal("0.20")
+
+        for mode in ("proportional", "equal_split", "canonical_winner"):
+            alloc = lcb.apply_clone_guard_bucket_caps(
+                raw_w,
+                groups,
+                max_cluster_weight=cap,
+                allocation_mode=mode,
+            )
+            w = alloc.guarded_weights
+            # Every supplied input group AND the merged component [a, b, c] MUST satisfy <= cap!
+            for grp in (["a", "b"], ["b", "c"], ["a", "b", "c"]):
+                grp_sum = sum((abs(w[m]) for m in grp), Decimal("0"))
+                assert grp_sum <= cap, f"{mode}: group {grp} sum {grp_sum} > {cap} (weights={w})"
+            assert sum((abs(w[m]) for m in ("a", "b", "c")), Decimal("0")) == Decimal("0.200000")
+
+        # Proportional specifically returns exact 3-way split (NOT 10%, 10%, 20%!)
+        alloc_prop = lcb.apply_clone_guard_bucket_caps(
+            raw_w, groups, max_cluster_weight=cap, allocation_mode="proportional"
+        )
+        assert alloc_prop.guarded_weights == {
+            "a": Decimal("0.066667"),
+            "b": Decimal("0.066667"),
+            "c": Decimal("0.066666"),
+        }
+
+        # Transitive 4-member chain with mixed signs: [a, b], [b, c], [c, d]
+        raw_chain = {
+            "a": Decimal("0.20"),
+            "b": Decimal("-0.20"),
+            "c": Decimal("0.20"),
+            "d": Decimal("-0.20"),
+        }
+        chain_groups = [["a", "b"], ["b", "c"], ["c", "d"]]
+        alloc_chain = lcb.apply_clone_guard_bucket_caps(
+            raw_chain, chain_groups, max_cluster_weight=cap, allocation_mode="proportional"
+        )
+        for grp in chain_groups + [["a", "b", "c", "d"]]:
+            assert sum((abs(alloc_chain.guarded_weights[m]) for m in grp), Decimal("0")) <= cap

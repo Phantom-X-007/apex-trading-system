@@ -368,6 +368,15 @@ def hl_tick_decimal(price: Decimal) -> Decimal:
     return Decimal("1").scaleb(p.adjusted() - 4)
 
 
+def _is_valid_funding_interval(interval_h: Any) -> bool:
+    """Strictly validate funding interval hours (rejecting bool and non-int before membership)."""
+    return (
+        not isinstance(interval_h, bool)
+        and isinstance(interval_h, int)
+        and interval_h in VALID_FUNDING_INTERVALS_H
+    )
+
+
 def annualize_funding_rate(rate: Decimal, interval_h: int) -> Decimal:
     """Normalize per-interval funding rate onto the 365-day annualized clock (§1.2).
 
@@ -375,9 +384,9 @@ def annualize_funding_rate(rate: Decimal, interval_h: int) -> Decimal:
     Sign convention (§1.1): positive rate means longs pay shorts.
     """
     r = _to_decimal(rate, "funding_rate")
-    if isinstance(interval_h, bool) or interval_h not in VALID_FUNDING_INTERVALS_H:
+    if not _is_valid_funding_interval(interval_h):
         raise ValueError(
-            f"interval_h must be one of {VALID_FUNDING_INTERVALS_H}, got {interval_h!r}"
+            f"interval_h must be an integer in {VALID_FUNDING_INTERVALS_H}, got {interval_h!r}"
         )
     periods_per_day = Decimal(24) / Decimal(interval_h)
     return r * periods_per_day * Decimal(365)
@@ -952,6 +961,85 @@ def _can_cross_taker(side: int, qty: Decimal, leg_data: Mapping[str, Any], enfor
     return True
 
 
+def _taker_fill_qty_twin(
+    side: int,
+    qty: Decimal,
+    leg_data: Mapping[str, Any],
+    enforce_depth: bool,
+) -> Decimal:
+    """Executable taker fill quantity strictly bounded by IOC rejection and displayed depth."""
+    if qty <= _ZERO or leg_data["ioc_rejected"]:
+        return _ZERO
+    if enforce_depth:
+        opp_sz = leg_data["ask_sz"] if side > 0 else leg_data["bid_sz"]
+        if opp_sz <= _ZERO:
+            return _ZERO
+        return _q_qty(min(qty, opp_sz))
+    return _q_qty(qty)
+
+
+def _make_twin_open_pos(
+    *,
+    pair_id: str,
+    sign: int,
+    passive_leg: str,
+    side_a: int,
+    side_b: int,
+    qty_a: Decimal,
+    qty_b: Decimal,
+    entry_px_a: Decimal,
+    entry_px_b: Decimal,
+    entry_signal_mid_a: Decimal,
+    entry_signal_mid_b: Decimal,
+    entry_signal_ts_ms: int,
+    entry_fill_ts_ms: int,
+    entry_fee_usd: Decimal,
+    entry_paired_cost_usd: Decimal,
+    entry_waiting_drift_usd: Decimal,
+    orphan_adverse_usd: Decimal,
+    funding_usd: Decimal,
+    entry_passive_notional: Decimal,
+    entry_total_notional: Decimal,
+    orphan_event: bool,
+) -> Dict[str, Any]:
+    return {
+        "pair_id": pair_id,
+        "sign": sign,
+        "passive_leg": passive_leg,
+        "side_a": side_a,
+        "side_b": side_b,
+        "orig_qty_a": qty_a,
+        "orig_qty_b": qty_b,
+        "qty_a": qty_a,
+        "qty_b": qty_b,
+        "entry_px_a": entry_px_a,
+        "entry_px_b": entry_px_b,
+        "entry_signal_mid_a": entry_signal_mid_a,
+        "entry_signal_mid_b": entry_signal_mid_b,
+        "entry_signal_ts_ms": entry_signal_ts_ms,
+        "entry_fill_ts_ms": entry_fill_ts_ms,
+        "entry_fee_usd": entry_fee_usd,
+        "entry_paired_cost_usd": entry_paired_cost_usd,
+        "entry_waiting_drift_usd": entry_waiting_drift_usd,
+        "orphan_adverse_usd": orphan_adverse_usd,
+        "funding_usd": funding_usd,
+        "entry_passive_notional": entry_passive_notional,
+        "entry_total_notional": entry_total_notional,
+        "orphan_event": orphan_event,
+        "realized_exit_qty_a": _ZERO,
+        "realized_exit_qty_b": _ZERO,
+        "realized_exit_notional_a": _ZERO,
+        "realized_exit_notional_b": _ZERO,
+        "realized_exit_mid_notional_a": _ZERO,
+        "realized_exit_mid_notional_b": _ZERO,
+        "realized_exit_fee_usd": _ZERO,
+        "realized_exit_exec_cost_usd": _ZERO,
+        "realized_exit_passive_notional": _ZERO,
+        "realized_slice_price_pnl_exact": _ZERO,
+        "exiting": False,
+    }
+
+
 def evaluate_twin_execution_challenger(
     quote_bars: Sequence[Union[TwinQuoteBar, Mapping[str, Any]]],
     *,
@@ -964,7 +1052,9 @@ def evaluate_twin_execution_challenger(
     Compares `IMMEDIATE_TOUCH_CROSS` vs `SELECTIVE_PASSIVE_CHALLENGER` on
     identical quote bars with exact Decimal (`ROUND_HALF_UP`) accounting,
     explicit paired-leg and orphan-leg adverse selection loss, zero bar-close
-    cancel lookahead, and exact fill-to-close MTM on newly filled inventory.
+    cancel lookahead, persistent partial exit slices, rejection/depth-bounded
+    exits, exact fill-to-close MTM on newly filled inventory, and non-circular
+    double-entry fill-ledger reconciliation.
     """
     _require_paper_shadow(live)
     if policy not in TWIN_POLICIES:
@@ -976,6 +1066,10 @@ def evaluate_twin_execution_challenger(
     snapshots: List[TwinBarSnapshot] = []
     trades: List[TwinTradeRecord] = []
 
+    # Independent double-entry execution & funding ledgers (non-circular reconciliation)
+    fill_ledger: List[Dict[str, Any]] = []
+    funding_ledger: List[Decimal] = []
+
     log_ratio_history: List[Decimal] = []
     prev_event_ts: Optional[int] = None
 
@@ -985,13 +1079,11 @@ def evaluate_twin_execution_challenger(
     pending_exit: Optional[Dict[str, Any]] = None
     orphan_state: Optional[Dict[str, Any]] = None
 
-    realized_net_pnl = _ZERO
+    realized_net_pnl_exact = _ZERO
     total_gross_mid = _ZERO
     total_paired_exec_cost = _ZERO
     total_waiting_drift = _ZERO
     total_orphan_adverse = _ZERO
-    total_fee = _ZERO
-    total_funding = _ZERO
     orphan_events_count = 0
     orphan_emergency_unwinds = 0
     passive_notional_sum = _ZERO
@@ -1006,22 +1098,150 @@ def evaluate_twin_execution_challenger(
     def _rec_reject(reason: str) -> None:
         rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
 
-    def _compute_open_mtm(c_mid_a: Optional[Decimal], c_mid_b: Optional[Decimal]) -> Decimal:
+    def _record_fill(
+        leg: str,
+        side: int,
+        qty: Decimal,
+        px: Decimal,
+        fee_usd: Decimal,
+        is_maker: bool,
+        ts_ms: int,
+    ) -> None:
+        nonlocal passive_notional_sum, total_traded_notional_sum
+        fill_ledger.append(
+            {
+                "leg": leg,
+                "side": side,
+                "qty": qty,
+                "px": px,
+                "fee_usd": fee_usd,
+                "is_maker": is_maker,
+                "ts_ms": ts_ms,
+            }
+        )
+        ntl = _q_usd(qty * px)
+        total_traded_notional_sum += ntl
+        if is_maker:
+            passive_notional_sum += ntl
+
+    def _apply_open_pos_exit_slice(
+        pos: Dict[str, Any],
+        leg: str,
+        exit_side: int,
+        qty: Decimal,
+        px: Decimal,
+        bar_mid: Decimal,
+        growth_mode: bool,
+        is_maker: bool,
+        ts_ms: int,
+    ) -> None:
+        nonlocal realized_net_pnl_exact
+        sfx = "a" if leg == "A" else "b"
+        fee_slice = _q_usd(qty * px * (_hip3_fee_bp(growth_mode, is_maker=is_maker) / _BP_DIV))
+        _record_fill(leg, exit_side, qty, px, fee_slice, is_maker, ts_ms)
+        slice_price_pnl = Decimal(pos[f"side_{sfx}"]) * qty * (px - pos[f"entry_px_{sfx}"])
+        pos[f"qty_{sfx}"] = _q_qty(max(pos[f"qty_{sfx}"] - qty, _ZERO))
+        pos[f"realized_exit_qty_{sfx}"] += qty
+        pos[f"realized_exit_notional_{sfx}"] += qty * px
+        pos[f"realized_exit_mid_notional_{sfx}"] += qty * bar_mid
+        pos["realized_exit_fee_usd"] += fee_slice
+        pos["realized_exit_exec_cost_usd"] += Decimal(exit_side) * qty * (px - bar_mid) + fee_slice
+        if is_maker:
+            pos["realized_exit_passive_notional"] += qty * px
+        pos["realized_slice_price_pnl_exact"] += slice_price_pnl
+        realized_net_pnl_exact += slice_price_pnl - fee_slice
+
+    def _finalize_closed_open_pos(pos: Dict[str, Any], ts_ms: int) -> None:
+        nonlocal realized_net_pnl_exact, total_gross_mid, total_paired_exec_cost
+        nonlocal total_waiting_drift, total_orphan_adverse, trade_seq
+
+        # Move entry fee & accrued funding from open MTM to realized PnL
+        realized_net_pnl_exact += pos["funding_usd"] - pos["entry_fee_usd"]
+
+        exit_px_a = (
+            _q_px(pos["realized_exit_notional_a"] / pos["orig_qty_a"])
+            if pos["orig_qty_a"] > _ZERO
+            else _ZERO
+        )
+        exit_px_b = (
+            _q_px(pos["realized_exit_notional_b"] / pos["orig_qty_b"])
+            if pos["orig_qty_b"] > _ZERO
+            else _ZERO
+        )
+        avg_exit_mid_a = (
+            pos["realized_exit_mid_notional_a"] / pos["orig_qty_a"]
+            if pos["orig_qty_a"] > _ZERO
+            else _ZERO
+        )
+        avg_exit_mid_b = (
+            pos["realized_exit_mid_notional_b"] / pos["orig_qty_b"]
+            if pos["orig_qty_b"] > _ZERO
+            else _ZERO
+        )
+        gross_mid = _q_usd(
+            Decimal(pos["side_a"]) * pos["orig_qty_a"] * (avg_exit_mid_a - pos["entry_signal_mid_a"])
+            + Decimal(pos["side_b"]) * pos["orig_qty_b"] * (avg_exit_mid_b - pos["entry_signal_mid_b"])
+        )
+        tot_fee = _q_usd(pos["entry_fee_usd"] + pos["realized_exit_fee_usd"])
+        paired_cost = _q_usd(pos["entry_paired_cost_usd"] + pos["realized_exit_exec_cost_usd"])
+        fund = _q_usd(pos["funding_usd"])
+        net = _q_usd(pos["realized_slice_price_pnl_exact"] - tot_fee + fund)
+
+        total_gross_mid = _q_usd(total_gross_mid + gross_mid)
+        total_paired_exec_cost = _q_usd(total_paired_exec_cost + paired_cost)
+        total_waiting_drift = _q_usd(total_waiting_drift + pos["entry_waiting_drift_usd"])
+        total_orphan_adverse = _q_usd(total_orphan_adverse + pos["orphan_adverse_usd"])
+
+        exit_tot_ntl = pos["realized_exit_notional_a"] + pos["realized_exit_notional_b"]
+        tot_tr_ntl = pos["entry_total_notional"] + exit_tot_ntl
+        pas_tr_ntl = pos["entry_passive_notional"] + pos["realized_exit_passive_notional"]
+
+        trade_seq += 1
+        trades.append(
+            TwinTradeRecord(
+                trade_id=f"{pos['pair_id']}-{policy}-{trade_seq:04d}",
+                pair_id=pos["pair_id"],
+                policy=policy,
+                sign=pos["sign"],
+                passive_leg=pos["passive_leg"],
+                entry_signal_ts_ms=pos["entry_signal_ts_ms"],
+                entry_fill_ts_ms=pos["entry_fill_ts_ms"],
+                exit_fill_ts_ms=ts_ms,
+                qty_a=pos["orig_qty_a"],
+                qty_b=pos["orig_qty_b"],
+                entry_px_a=pos["entry_px_a"],
+                entry_px_b=pos["entry_px_b"],
+                exit_px_a=exit_px_a,
+                exit_px_b=exit_px_b,
+                gross_mid_pnl_usd=gross_mid,
+                paired_exec_cost_usd=paired_cost,
+                waiting_drift_pnl_usd=pos["entry_waiting_drift_usd"],
+                orphan_adverse_selection_pnl_usd=pos["orphan_adverse_usd"],
+                fee_usd=tot_fee,
+                funding_usd=fund,
+                net_pnl_usd=net,
+                passive_share=_q_ratio(pas_tr_ntl / max(tot_tr_ntl, Decimal("1e-12"))),
+                orphan_event=bool(pos["orphan_event"]),
+                emergency_orphan_unwind=False,
+            )
+        )
+
+    def _compute_open_mtm_exact(c_mid_a: Optional[Decimal], c_mid_b: Optional[Decimal]) -> Decimal:
         mtm = _ZERO
         if open_pos is not None and c_mid_a is not None and c_mid_b is not None:
-            mtm += _q_usd(Decimal(open_pos["side_a"]) * open_pos["qty_a"] * (c_mid_a - open_pos["entry_px_a"]))
-            mtm += _q_usd(Decimal(open_pos["side_b"]) * open_pos["qty_b"] * (c_mid_b - open_pos["entry_px_b"]))
-            mtm += _q_usd(open_pos["funding_usd"] - open_pos["entry_fee_usd"])
+            mtm += Decimal(open_pos["side_a"]) * open_pos["qty_a"] * (c_mid_a - open_pos["entry_px_a"])
+            mtm += Decimal(open_pos["side_b"]) * open_pos["qty_b"] * (c_mid_b - open_pos["entry_px_b"])
+            mtm += open_pos["funding_usd"] - open_pos["entry_fee_usd"]
         if orphan_state is not None:
             c_leg1 = c_mid_a if orphan_state["leg1"] == "A" else c_mid_b
             if c_leg1 is not None:
-                mtm += _q_usd(
+                mtm += (
                     Decimal(orphan_state["side_1"])
                     * orphan_state["qty_1"]
                     * (c_leg1 - orphan_state["fill_px_1"])
                 )
-                mtm += _q_usd(orphan_state["funding_usd"] - orphan_state["fee_1"])
-        return _q_usd(mtm)
+                mtm += orphan_state["funding_usd"] - orphan_state["fee_1"]
+        return mtm
 
     for idx, bar in enumerate(bars):
         # Monotonicity check on open_ts_ms + bar_duration_ms (fail closed with ValueError)
@@ -1039,7 +1259,7 @@ def evaluate_twin_execution_challenger(
         if reject_reason is not None or parsed is None:
             bars_rejected += 1
             _rec_reject(reject_reason or "INVALID_BAR")
-            unrl = _compute_open_mtm(last_valid_mid_a, last_valid_mid_b)
+            unrl_exact = _compute_open_mtm_exact(last_valid_mid_a, last_valid_mid_b)
             # Represent open inventory honestly even on rejected bar
             oq_a = open_pos["qty_a"] if open_pos is not None else (
                 orphan_state["qty_1"] if (orphan_state is not None and orphan_state["leg1"] == "A") else _ZERO
@@ -1067,9 +1287,9 @@ def evaluate_twin_execution_challenger(
                     open_qty_b=_q_qty(oq_b),
                     orphan_active=orphan_state is not None,
                     fill_to_close_mtm_usd=_ZERO,
-                    unrealized_mtm_usd=unrl,
-                    realized_net_pnl_usd=_q_usd(realized_net_pnl),
-                    equity_usd=_q_usd(cfg.initial_equity_usd + realized_net_pnl + unrl),
+                    unrealized_mtm_usd=_q_usd(unrl_exact),
+                    realized_net_pnl_usd=_q_usd(realized_net_pnl_exact),
+                    equity_usd=_q_usd(cfg.initial_equity_usd + realized_net_pnl_exact + unrl_exact),
                 )
             )
             continue
@@ -1092,12 +1312,17 @@ def evaluate_twin_execution_challenger(
         if open_pos is not None:
             fund_a = _q_usd(-Decimal(open_pos["side_a"]) * open_pos["qty_a"] * mid_a * parsed["funding_rate_a"])
             fund_b = _q_usd(-Decimal(open_pos["side_b"]) * open_pos["qty_b"] * mid_b * parsed["funding_rate_b"])
-            open_pos["funding_usd"] = _q_usd(open_pos["funding_usd"] + fund_a + fund_b)
+            fund_delta = _q_usd(fund_a + fund_b)
+            if fund_delta != _ZERO:
+                funding_ledger.append(fund_delta)
+                open_pos["funding_usd"] = _q_usd(open_pos["funding_usd"] + fund_delta)
         if orphan_state is not None:
             f_rate = parsed["funding_rate_a"] if orphan_state["leg1"] == "A" else parsed["funding_rate_b"]
             m_leg1 = mid_a if orphan_state["leg1"] == "A" else mid_b
             f_orph = _q_usd(-Decimal(orphan_state["side_1"]) * orphan_state["qty_1"] * m_leg1 * f_rate)
-            orphan_state["funding_usd"] = _q_usd(orphan_state["funding_usd"] + f_orph)
+            if f_orph != _ZERO:
+                funding_ledger.append(f_orph)
+                orphan_state["funding_usd"] = _q_usd(orphan_state["funding_usd"] + f_orph)
 
         # 2. Causal baseline & gap computation (strictly bars <= idx)
         log_ratio = (mid_a / mid_b).ln()
@@ -1124,125 +1349,118 @@ def evaluate_twin_execution_challenger(
             leg1_data = _twin_leg_fields(parsed, leg1)
             orphan_state["bars_orphaned"] += 1
 
-            if _can_cross_taker(side_2, qty_2, leg2_data, cfg.enforce_depth):
+            if (not orphan_state["unwinding"]) and _can_cross_taker(side_2, qty_2, leg2_data, cfg.enforce_depth):
                 fb_px_2 = _executable_taker_px(side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
                 fee_2 = _q_usd(qty_2 * fb_px_2 * (_hip3_fee_bp(leg2_data["growth"], is_maker=False) / _BP_DIV))
+                _record_fill(leg2, side_2, qty_2, fb_px_2, fee_2, False, dec_ts)
                 # Explicit orphan-leg adverse selection PnL: side_2 * qty_2 * (ref_touch_at_leg1_fill - fb_px_2)
                 orphan_adv = _q_usd(Decimal(side_2) * qty_2 * (orphan_state["leg2_ref_touch"] - fb_px_2))
-                total_traded_notional_sum += _q_usd(qty_2 * fb_px_2)
                 # Fill-to-close MTM on newly filled Leg 2
                 fill_to_close_mtm = _q_usd(
                     fill_to_close_mtm + Decimal(side_2) * qty_2 * (leg2_data["close_mid"] - fb_px_2)
                 )
-                # Promote completed pair to open_pos
-                if leg1 == "A":
-                    open_pos = {
-                        "pair_id": parsed["pair_id"],
-                        "sign": orphan_state["sign"],
-                        "passive_leg": "A",
-                        "side_a": side_1,
-                        "side_b": side_2,
-                        "qty_a": qty_1,
-                        "qty_b": qty_2,
-                        "entry_px_a": orphan_state["fill_px_1"],
-                        "entry_px_b": fb_px_2,
-                        "entry_signal_mid_a": orphan_state["signal_mid_a"],
-                        "entry_signal_mid_b": orphan_state["signal_mid_b"],
-                        "entry_signal_ts_ms": orphan_state["signal_ts_ms"],
-                        "entry_fill_ts_ms": dec_ts,
-                        "entry_fee_usd": _q_usd(orphan_state["fee_1"] + fee_2),
-                        "entry_paired_cost_usd": _q_usd(
-                            orphan_state["leg1_exec_cost_usd"]
-                            + Decimal(side_2) * qty_2 * (orphan_state["leg2_ref_touch"] - orphan_state["leg2_ref_mid"])
-                            + orphan_state["fee_1"]
-                            + fee_2
-                        ),
-                        "entry_waiting_drift_usd": orphan_state["waiting_drift_usd"],
-                        "orphan_adverse_usd": orphan_adv,
-                        "funding_usd": orphan_state["funding_usd"],
-                        "entry_passive_notional": _q_usd(qty_1 * orphan_state["fill_px_1"]),
-                        "entry_total_notional": _q_usd(qty_1 * orphan_state["fill_px_1"] + qty_2 * fb_px_2),
-                        "orphan_event": True,
-                    }
-                else:
-                    open_pos = {
-                        "pair_id": parsed["pair_id"],
-                        "sign": orphan_state["sign"],
-                        "passive_leg": "B",
-                        "side_a": side_2,
-                        "side_b": side_1,
-                        "qty_a": qty_2,
-                        "qty_b": qty_1,
-                        "entry_px_a": fb_px_2,
-                        "entry_px_b": orphan_state["fill_px_1"],
-                        "entry_signal_mid_a": orphan_state["signal_mid_a"],
-                        "entry_signal_mid_b": orphan_state["signal_mid_b"],
-                        "entry_signal_ts_ms": orphan_state["signal_ts_ms"],
-                        "entry_fill_ts_ms": dec_ts,
-                        "entry_fee_usd": _q_usd(orphan_state["fee_1"] + fee_2),
-                        "entry_paired_cost_usd": _q_usd(
-                            orphan_state["leg1_exec_cost_usd"]
-                            + Decimal(side_2) * qty_2 * (orphan_state["leg2_ref_touch"] - orphan_state["leg2_ref_mid"])
-                            + orphan_state["fee_1"]
-                            + fee_2
-                        ),
-                        "entry_waiting_drift_usd": orphan_state["waiting_drift_usd"],
-                        "orphan_adverse_usd": orphan_adv,
-                        "funding_usd": orphan_state["funding_usd"],
-                        "entry_passive_notional": _q_usd(qty_1 * orphan_state["fill_px_1"]),
-                        "entry_total_notional": _q_usd(qty_1 * orphan_state["fill_px_1"] + qty_2 * fb_px_2),
-                        "orphan_event": True,
-                    }
-                orphan_state = None
-                action = "ORPHAN_LEG2_FALLBACK_FILLED"
-            elif orphan_state["bars_orphaned"] >= cfg.max_orphan_bars:
-                # Emergency risk-reducing unwind of orphan Leg 1 (reductions never blocked!)
-                unwind_px_1 = _executable_taker_px(-side_1, leg1_data["bid"], leg1_data["ask"], cfg.taker_slip_bp)
-                fee_unwind = _q_usd(qty_1 * unwind_px_1 * (_hip3_fee_bp(leg1_data["growth"], is_maker=False) / _BP_DIV))
-                price_pnl = _q_usd(Decimal(side_1) * qty_1 * (unwind_px_1 - orphan_state["fill_px_1"]))
-                tot_fee = _q_usd(orphan_state["fee_1"] + fee_unwind)
-                fund = orphan_state["funding_usd"]
-                net = _q_usd(price_pnl - tot_fee + fund)
-                total_traded_notional_sum += _q_usd(qty_1 * unwind_px_1)
-                realized_net_pnl = _q_usd(realized_net_pnl + net)
-                total_orphan_adverse = _q_usd(total_orphan_adverse + price_pnl)
-                total_fee = _q_usd(total_fee + tot_fee)
-                total_funding = _q_usd(total_funding + fund)
-                orphan_emergency_unwinds += 1
-                trade_seq += 1
-                trades.append(
-                    TwinTradeRecord(
-                        trade_id=f"{parsed['pair_id']}-{policy}-{trade_seq:04d}",
-                        pair_id=parsed["pair_id"],
-                        policy=policy,
-                        sign=orphan_state["sign"],
-                        passive_leg=leg1,
-                        entry_signal_ts_ms=orphan_state["signal_ts_ms"],
-                        entry_fill_ts_ms=orphan_state["leg1_fill_ts_ms"],
-                        exit_fill_ts_ms=dec_ts,
-                        qty_a=qty_1 if leg1 == "A" else _ZERO,
-                        qty_b=qty_1 if leg1 == "B" else _ZERO,
-                        entry_px_a=orphan_state["fill_px_1"] if leg1 == "A" else _ZERO,
-                        entry_px_b=orphan_state["fill_px_1"] if leg1 == "B" else _ZERO,
-                        exit_px_a=unwind_px_1 if leg1 == "A" else _ZERO,
-                        exit_px_b=unwind_px_1 if leg1 == "B" else _ZERO,
-                        gross_mid_pnl_usd=_ZERO,
-                        paired_exec_cost_usd=tot_fee,
-                        waiting_drift_pnl_usd=orphan_state["waiting_drift_usd"],
-                        orphan_adverse_selection_pnl_usd=price_pnl,
-                        fee_usd=tot_fee,
-                        funding_usd=fund,
-                        net_pnl_usd=net,
-                        passive_share=_q_ratio(
-                            (qty_1 * orphan_state["fill_px_1"])
-                            / max(qty_1 * orphan_state["fill_px_1"] + qty_1 * unwind_px_1, Decimal("1e-12"))
-                        ),
-                        orphan_event=True,
-                        emergency_orphan_unwind=True,
-                    )
+                entry_paired_cost = _q_usd(
+                    orphan_state["leg1_exec_cost_usd"]
+                    + Decimal(side_2) * qty_2 * (orphan_state["leg2_ref_touch"] - orphan_state["leg2_ref_mid"])
+                    + orphan_state["fee_1"]
+                    + fee_2
+                )
+                open_pos = _make_twin_open_pos(
+                    pair_id=parsed["pair_id"],
+                    sign=orphan_state["sign"],
+                    passive_leg=leg1,
+                    side_a=side_1 if leg1 == "A" else side_2,
+                    side_b=side_2 if leg1 == "A" else side_1,
+                    qty_a=qty_1 if leg1 == "A" else qty_2,
+                    qty_b=qty_2 if leg1 == "A" else qty_1,
+                    entry_px_a=orphan_state["fill_px_1"] if leg1 == "A" else fb_px_2,
+                    entry_px_b=fb_px_2 if leg1 == "A" else orphan_state["fill_px_1"],
+                    entry_signal_mid_a=orphan_state["signal_mid_a"],
+                    entry_signal_mid_b=orphan_state["signal_mid_b"],
+                    entry_signal_ts_ms=orphan_state["signal_ts_ms"],
+                    entry_fill_ts_ms=dec_ts,
+                    entry_fee_usd=_q_usd(orphan_state["fee_1"] + fee_2),
+                    entry_paired_cost_usd=entry_paired_cost,
+                    entry_waiting_drift_usd=orphan_state["waiting_drift_usd"],
+                    orphan_adverse_usd=orphan_adv,
+                    funding_usd=orphan_state["funding_usd"],
+                    entry_passive_notional=_q_usd(qty_1 * orphan_state["fill_px_1"]),
+                    entry_total_notional=_q_usd(qty_1 * orphan_state["fill_px_1"] + qty_2 * fb_px_2),
+                    orphan_event=True,
                 )
                 orphan_state = None
-                action = "ORPHAN_EMERGENCY_UNWIND"
+                action = "ORPHAN_LEG2_FALLBACK_FILLED"
+            elif orphan_state["unwinding"] or orphan_state["bars_orphaned"] >= cfg.max_orphan_bars:
+                # Emergency risk-reducing unwind of orphan Leg 1 (depth & rejection bounded!)
+                orphan_state["unwinding"] = True
+                unwind_q = _taker_fill_qty_twin(-side_1, orphan_state["qty_1"], leg1_data, cfg.enforce_depth)
+                if unwind_q > _ZERO:
+                    unwind_px_1 = _executable_taker_px(-side_1, leg1_data["bid"], leg1_data["ask"], cfg.taker_slip_bp)
+                    fee_unwind = _q_usd(
+                        unwind_q * unwind_px_1 * (_hip3_fee_bp(leg1_data["growth"], is_maker=False) / _BP_DIV)
+                    )
+                    _record_fill(leg1, -side_1, unwind_q, unwind_px_1, fee_unwind, False, dec_ts)
+                    slice_pnl = Decimal(side_1) * unwind_q * (unwind_px_1 - orphan_state["fill_px_1"])
+                    orphan_state["qty_1"] = _q_qty(max(orphan_state["qty_1"] - unwind_q, _ZERO))
+                    orphan_state["unwound_qty_1"] += unwind_q
+                    orphan_state["unwound_notional_1"] += unwind_q * unwind_px_1
+                    orphan_state["unwind_fee_1"] += fee_unwind
+                    orphan_state["unwind_price_pnl_exact"] += slice_pnl
+                    realized_net_pnl_exact += slice_pnl - fee_unwind
+
+                    if orphan_state["qty_1"] == _ZERO:
+                        realized_net_pnl_exact += orphan_state["funding_usd"] - orphan_state["fee_1"]
+                        orig_q1 = orphan_state["orig_qty_1"]
+                        avg_unwind_px = _q_px(orphan_state["unwound_notional_1"] / orig_q1)
+                        price_pnl = _q_usd(orphan_state["unwind_price_pnl_exact"])
+                        tot_fee = _q_usd(orphan_state["fee_1"] + orphan_state["unwind_fee_1"])
+                        fund = _q_usd(orphan_state["funding_usd"])
+                        net = _q_usd(orphan_state["unwind_price_pnl_exact"] - tot_fee + fund)
+                        total_orphan_adverse = _q_usd(total_orphan_adverse + price_pnl)
+                        orphan_emergency_unwinds += 1
+                        trade_seq += 1
+                        trades.append(
+                            TwinTradeRecord(
+                                trade_id=f"{parsed['pair_id']}-{policy}-{trade_seq:04d}",
+                                pair_id=parsed["pair_id"],
+                                policy=policy,
+                                sign=orphan_state["sign"],
+                                passive_leg=leg1,
+                                entry_signal_ts_ms=orphan_state["signal_ts_ms"],
+                                entry_fill_ts_ms=orphan_state["leg1_fill_ts_ms"],
+                                exit_fill_ts_ms=dec_ts,
+                                qty_a=orig_q1 if leg1 == "A" else _ZERO,
+                                qty_b=orig_q1 if leg1 == "B" else _ZERO,
+                                entry_px_a=orphan_state["fill_px_1"] if leg1 == "A" else _ZERO,
+                                entry_px_b=orphan_state["fill_px_1"] if leg1 == "B" else _ZERO,
+                                exit_px_a=avg_unwind_px if leg1 == "A" else _ZERO,
+                                exit_px_b=avg_unwind_px if leg1 == "B" else _ZERO,
+                                gross_mid_pnl_usd=_ZERO,
+                                paired_exec_cost_usd=tot_fee,
+                                waiting_drift_pnl_usd=orphan_state["waiting_drift_usd"],
+                                orphan_adverse_selection_pnl_usd=price_pnl,
+                                fee_usd=tot_fee,
+                                funding_usd=fund,
+                                net_pnl_usd=net,
+                                passive_share=_q_ratio(
+                                    (orig_q1 * orphan_state["fill_px_1"])
+                                    / max(
+                                        orig_q1 * orphan_state["fill_px_1"] + orphan_state["unwound_notional_1"],
+                                        Decimal("1e-12"),
+                                    )
+                                ),
+                                orphan_event=True,
+                                emergency_orphan_unwind=True,
+                            )
+                        )
+                        orphan_state = None
+                        action = "ORPHAN_EMERGENCY_UNWIND"
+                    else:
+                        _rec_reject("ORPHAN_UNWIND_PARTIAL_REJECTED")
+                        action = "ORPHAN_EMERGENCY_UNWIND_PARTIAL"
+                else:
+                    _rec_reject("ORPHAN_UNWIND_LIQUIDITY_REJECTED")
+                    action = "ORPHAN_UNWIND_REJECTED"
 
         # 4. Resolve pending PASSIVE ENTRY from a strictly earlier bar
         elif pending_entry is not None:
@@ -1268,8 +1486,7 @@ def evaluate_twin_execution_challenger(
                 fill_frac = filled_1 / pending_entry["target_qty_1"]
                 qty_2 = _q_qty(pending_entry["target_qty_2"] * fill_frac)
                 fee_1 = _q_usd(filled_1 * p_fill_1 * (_hip3_fee_bp(leg1_data["growth"], is_maker=True) / _BP_DIV))
-                passive_notional_sum += _q_usd(filled_1 * p_fill_1)
-                total_traded_notional_sum += _q_usd(filled_1 * p_fill_1)
+                _record_fill(leg1, side_1, filled_1, p_fill_1, fee_1, True, dec_ts)
                 fill_to_close_mtm = _q_usd(
                     fill_to_close_mtm + Decimal(side_1) * filled_1 * (leg1_data["close_mid"] - p_fill_1)
                 )
@@ -1284,60 +1501,35 @@ def evaluate_twin_execution_challenger(
                 if _can_cross_taker(side_2, qty_2, leg2_data, cfg.enforce_depth):
                     px_2 = leg2_ref_touch
                     fee_2 = _q_usd(qty_2 * px_2 * (_hip3_fee_bp(leg2_data["growth"], is_maker=False) / _BP_DIV))
-                    total_traded_notional_sum += _q_usd(qty_2 * px_2)
+                    _record_fill(leg2, side_2, qty_2, px_2, fee_2, False, dec_ts)
                     fill_to_close_mtm = _q_usd(
                         fill_to_close_mtm + Decimal(side_2) * qty_2 * (leg2_data["close_mid"] - px_2)
                     )
                     leg2_exec_cost = _q_usd(Decimal(side_2) * qty_2 * (px_2 - leg2_data["mid"]))
                     paired_cost = _q_usd(leg1_exec_cost + leg2_exec_cost + fee_1 + fee_2)
-                    if leg1 == "A":
-                        open_pos = {
-                            "pair_id": parsed["pair_id"],
-                            "sign": pending_entry["sign"],
-                            "passive_leg": "A",
-                            "side_a": side_1,
-                            "side_b": side_2,
-                            "qty_a": filled_1,
-                            "qty_b": qty_2,
-                            "entry_px_a": p_fill_1,
-                            "entry_px_b": px_2,
-                            "entry_signal_mid_a": pending_entry["signal_mid_a"],
-                            "entry_signal_mid_b": pending_entry["signal_mid_b"],
-                            "entry_signal_ts_ms": pending_entry["signal_ts_ms"],
-                            "entry_fill_ts_ms": dec_ts,
-                            "entry_fee_usd": _q_usd(fee_1 + fee_2),
-                            "entry_paired_cost_usd": paired_cost,
-                            "entry_waiting_drift_usd": waiting_drift,
-                            "orphan_adverse_usd": _ZERO,
-                            "funding_usd": _ZERO,
-                            "entry_passive_notional": _q_usd(filled_1 * p_fill_1),
-                            "entry_total_notional": _q_usd(filled_1 * p_fill_1 + qty_2 * px_2),
-                            "orphan_event": False,
-                        }
-                    else:
-                        open_pos = {
-                            "pair_id": parsed["pair_id"],
-                            "sign": pending_entry["sign"],
-                            "passive_leg": "B",
-                            "side_a": side_2,
-                            "side_b": side_1,
-                            "qty_a": qty_2,
-                            "qty_b": filled_1,
-                            "entry_px_a": px_2,
-                            "entry_px_b": p_fill_1,
-                            "entry_signal_mid_a": pending_entry["signal_mid_a"],
-                            "entry_signal_mid_b": pending_entry["signal_mid_b"],
-                            "entry_signal_ts_ms": pending_entry["signal_ts_ms"],
-                            "entry_fill_ts_ms": dec_ts,
-                            "entry_fee_usd": _q_usd(fee_1 + fee_2),
-                            "entry_paired_cost_usd": paired_cost,
-                            "entry_waiting_drift_usd": waiting_drift,
-                            "orphan_adverse_usd": _ZERO,
-                            "funding_usd": _ZERO,
-                            "entry_passive_notional": _q_usd(filled_1 * p_fill_1),
-                            "entry_total_notional": _q_usd(filled_1 * p_fill_1 + qty_2 * px_2),
-                            "orphan_event": False,
-                        }
+                    open_pos = _make_twin_open_pos(
+                        pair_id=parsed["pair_id"],
+                        sign=pending_entry["sign"],
+                        passive_leg=leg1,
+                        side_a=side_1 if leg1 == "A" else side_2,
+                        side_b=side_2 if leg1 == "A" else side_1,
+                        qty_a=filled_1 if leg1 == "A" else qty_2,
+                        qty_b=qty_2 if leg1 == "A" else filled_1,
+                        entry_px_a=p_fill_1 if leg1 == "A" else px_2,
+                        entry_px_b=px_2 if leg1 == "A" else p_fill_1,
+                        entry_signal_mid_a=pending_entry["signal_mid_a"],
+                        entry_signal_mid_b=pending_entry["signal_mid_b"],
+                        entry_signal_ts_ms=pending_entry["signal_ts_ms"],
+                        entry_fill_ts_ms=dec_ts,
+                        entry_fee_usd=_q_usd(fee_1 + fee_2),
+                        entry_paired_cost_usd=paired_cost,
+                        entry_waiting_drift_usd=waiting_drift,
+                        orphan_adverse_usd=_ZERO,
+                        funding_usd=_ZERO,
+                        entry_passive_notional=_q_usd(filled_1 * p_fill_1),
+                        entry_total_notional=_q_usd(filled_1 * p_fill_1 + qty_2 * px_2),
+                        orphan_event=False,
+                    )
                     pending_entry = None
                     action = "PASSIVE_LEG1_FILLED_LEG2_CROSSED"
                 else:
@@ -1351,6 +1543,7 @@ def evaluate_twin_execution_challenger(
                         "leg2": leg2,
                         "side_1": side_1,
                         "side_2": side_2,
+                        "orig_qty_1": filled_1,
                         "qty_1": filled_1,
                         "qty_2": qty_2,
                         "fill_px_1": p_fill_1,
@@ -1365,6 +1558,11 @@ def evaluate_twin_execution_challenger(
                         "signal_ts_ms": pending_entry["signal_ts_ms"],
                         "funding_usd": _ZERO,
                         "bars_orphaned": 0,
+                        "unwinding": False,
+                        "unwound_qty_1": _ZERO,
+                        "unwound_notional_1": _ZERO,
+                        "unwind_fee_1": _ZERO,
+                        "unwind_price_pnl_exact": _ZERO,
                     }
                     pending_entry = None
                     action = "ORPHAN_LEG1_FILLED_LEG2_MISSED"
@@ -1384,7 +1582,8 @@ def evaluate_twin_execution_challenger(
                             q1, q2 = pending_entry["target_qty_1"], pending_entry["target_qty_2"]
                             fee_1 = _q_usd(q1 * px_1 * (_hip3_fee_bp(leg1_data["growth"], False) / _BP_DIV))
                             fee_2 = _q_usd(q2 * px_2 * (_hip3_fee_bp(leg2_data["growth"], False) / _BP_DIV))
-                            total_traded_notional_sum += _q_usd(q1 * px_1 + q2 * px_2)
+                            _record_fill(leg1, side_1, q1, px_1, fee_1, False, dec_ts)
+                            _record_fill(leg2, side_2, q2, px_2, fee_2, False, dec_ts)
                             fill_to_close_mtm = _q_usd(
                                 Decimal(side_1) * q1 * (leg1_data["close_mid"] - px_1)
                                 + Decimal(side_2) * q2 * (leg2_data["close_mid"] - px_2)
@@ -1399,29 +1598,29 @@ def evaluate_twin_execution_challenger(
                                 + fee_1
                                 + fee_2
                             )
-                            open_pos = {
-                                "pair_id": parsed["pair_id"],
-                                "sign": pending_entry["sign"],
-                                "passive_leg": leg1,
-                                "side_a": side_1 if leg1 == "A" else side_2,
-                                "side_b": side_2 if leg1 == "A" else side_1,
-                                "qty_a": q1 if leg1 == "A" else q2,
-                                "qty_b": q2 if leg1 == "A" else q1,
-                                "entry_px_a": px_1 if leg1 == "A" else px_2,
-                                "entry_px_b": px_2 if leg1 == "A" else px_1,
-                                "entry_signal_mid_a": pending_entry["signal_mid_a"],
-                                "entry_signal_mid_b": pending_entry["signal_mid_b"],
-                                "entry_signal_ts_ms": pending_entry["signal_ts_ms"],
-                                "entry_fill_ts_ms": dec_ts,
-                                "entry_fee_usd": _q_usd(fee_1 + fee_2),
-                                "entry_paired_cost_usd": pcost,
-                                "entry_waiting_drift_usd": drift,
-                                "orphan_adverse_usd": _ZERO,
-                                "funding_usd": _ZERO,
-                                "entry_passive_notional": _ZERO,
-                                "entry_total_notional": _q_usd(q1 * px_1 + q2 * px_2),
-                                "orphan_event": False,
-                            }
+                            open_pos = _make_twin_open_pos(
+                                pair_id=parsed["pair_id"],
+                                sign=pending_entry["sign"],
+                                passive_leg=leg1,
+                                side_a=side_1 if leg1 == "A" else side_2,
+                                side_b=side_2 if leg1 == "A" else side_1,
+                                qty_a=q1 if leg1 == "A" else q2,
+                                qty_b=q2 if leg1 == "A" else q1,
+                                entry_px_a=px_1 if leg1 == "A" else px_2,
+                                entry_px_b=px_2 if leg1 == "A" else px_1,
+                                entry_signal_mid_a=pending_entry["signal_mid_a"],
+                                entry_signal_mid_b=pending_entry["signal_mid_b"],
+                                entry_signal_ts_ms=pending_entry["signal_ts_ms"],
+                                entry_fill_ts_ms=dec_ts,
+                                entry_fee_usd=_q_usd(fee_1 + fee_2),
+                                entry_paired_cost_usd=pcost,
+                                entry_waiting_drift_usd=drift,
+                                orphan_adverse_usd=_ZERO,
+                                funding_usd=_ZERO,
+                                entry_passive_notional=_ZERO,
+                                entry_total_notional=_q_usd(q1 * px_1 + q2 * px_2),
+                                orphan_event=False,
+                            )
                             action = "PASSIVE_ENTRY_TIMEOUT_FALLBACK_CROSS"
                         else:
                             action = "PASSIVE_ENTRY_TIMEOUT_CANCELLED"
@@ -1431,113 +1630,153 @@ def evaluate_twin_execution_challenger(
                 else:
                     action = "PASSIVE_ENTRY_RESTING"
 
-        # 5. Resolve pending PASSIVE EXIT (risk reduction ALWAYS completes at timeout!)
+        # 5. Resolve pending PASSIVE EXIT (persist every partial slice; keep rejected/zero-depth qty OPEN!)
         elif pending_exit is not None and open_pos is not None:
             leg1 = pending_exit["leg1"]
             leg2 = pending_exit["leg2"]
+            qty1_key = "qty_a" if leg1 == "A" else "qty_b"
+            qty2_key = "qty_b" if leg1 == "A" else "qty_a"
+            orig1_key = "orig_qty_a" if leg1 == "A" else "orig_qty_b"
+            orig2_key = "orig_qty_b" if leg1 == "A" else "orig_qty_a"
             exit_side_1 = pending_exit["exit_side_1"]
             exit_side_2 = pending_exit["exit_side_2"]
-            qty_1 = pending_exit["qty_1"]
-            qty_2 = pending_exit["qty_2"]
             leg1_data = _twin_leg_fields(parsed, leg1)
             leg2_data = _twin_leg_fields(parsed, leg2)
             pending_exit["bars_waited"] += 1
 
-            filled_1, new_q = _passive_bar_fill_qty(
-                exit_side_1,
-                pending_exit["p_lim"],
-                qty_1,
-                pending_exit["queue_ahead"],
-                leg1_data,
-            )
-            pending_exit["queue_ahead"] = new_q
+            filled_passive_1 = _ZERO
+            filled_any_this_bar = False
+
+            # Step 5a: Attempt passive fill on remaining Leg 1 while not yet in timeout sweep
+            if open_pos[qty1_key] > _ZERO and not pending_exit["timed_out"]:
+                filled_passive_1, new_q = _passive_bar_fill_qty(
+                    exit_side_1,
+                    pending_exit["p_lim"],
+                    open_pos[qty1_key],
+                    pending_exit["queue_ahead"],
+                    leg1_data,
+                )
+                pending_exit["queue_ahead"] = new_q
+
+                if filled_passive_1 > _ZERO:
+                    filled_any_this_bar = True
+                    _apply_open_pos_exit_slice(
+                        open_pos,
+                        leg1,
+                        exit_side_1,
+                        filled_passive_1,
+                        pending_exit["p_lim"],
+                        leg1_data["mid"],
+                        leg1_data["growth"],
+                        is_maker=True,
+                        ts_ms=dec_ts,
+                    )
+                    # Hedge-close matching proportion on Leg 2 immediately if executable
+                    if open_pos[qty2_key] > _ZERO:
+                        if open_pos[qty1_key] == _ZERO:
+                            q2_target = open_pos[qty2_key]
+                        else:
+                            q2_prop = _q_qty(open_pos[orig2_key] * (filled_passive_1 / open_pos[orig1_key]))
+                            q2_target = min(open_pos[qty2_key], q2_prop)
+                        fill_2 = _taker_fill_qty_twin(exit_side_2, q2_target, leg2_data, cfg.enforce_depth)
+                        if fill_2 > _ZERO:
+                            px_2 = _executable_taker_px(exit_side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
+                            _apply_open_pos_exit_slice(
+                                open_pos,
+                                leg2,
+                                exit_side_2,
+                                fill_2,
+                                px_2,
+                                leg2_data["mid"],
+                                leg2_data["growth"],
+                                is_maker=False,
+                                ts_ms=dec_ts,
+                            )
+                        if fill_2 < q2_target:
+                            _rec_reject("EXIT_LEG2_LIQUIDITY_REJECTED")
+
+            # Step 5b: If Leg 1 is already flat but Leg 2 still has open stub, sweep Leg 2 immediately
+            if open_pos[qty1_key] == _ZERO and open_pos[qty2_key] > _ZERO and not pending_exit["timed_out"]:
+                rem_2_stub = open_pos[qty2_key]
+                fill_2_stub = _taker_fill_qty_twin(exit_side_2, rem_2_stub, leg2_data, cfg.enforce_depth)
+                if fill_2_stub > _ZERO:
+                    filled_any_this_bar = True
+                    px_2_stub = _executable_taker_px(exit_side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
+                    _apply_open_pos_exit_slice(
+                        open_pos,
+                        leg2,
+                        exit_side_2,
+                        fill_2_stub,
+                        px_2_stub,
+                        leg2_data["mid"],
+                        leg2_data["growth"],
+                        is_maker=False,
+                        ts_ms=dec_ts,
+                    )
+                if fill_2_stub < rem_2_stub:
+                    _rec_reject("EXIT_LEG2_LIQUIDITY_REJECTED")
+
+            # Step 5c: Bounded timeout taker sweep of ONLY remaining open quantities (strictly bounded by depth/rejection)
             timed_out = (
-                pending_exit["bars_waited"] >= cfg.passive_timeout_bars
+                pending_exit["timed_out"]
+                or pending_exit["bars_waited"] >= cfg.passive_timeout_bars
                 or (dec_ts - pending_exit["signal_ts_ms"]) >= cfg.passive_timeout_ms
             )
+            if timed_out and (open_pos["qty_a"] > _ZERO or open_pos["qty_b"] > _ZERO):
+                pending_exit["timed_out"] = True
+                if open_pos[qty1_key] > _ZERO:
+                    rem_1 = open_pos[qty1_key]
+                    take_1 = _taker_fill_qty_twin(exit_side_1, rem_1, leg1_data, cfg.enforce_depth)
+                    if take_1 > _ZERO:
+                        filled_any_this_bar = True
+                        pending_exit["used_taker_fallback_leg1"] = True
+                        taker_px_1 = _executable_taker_px(exit_side_1, leg1_data["bid"], leg1_data["ask"], cfg.taker_slip_bp)
+                        _apply_open_pos_exit_slice(
+                            open_pos,
+                            leg1,
+                            exit_side_1,
+                            take_1,
+                            taker_px_1,
+                            leg1_data["mid"],
+                            leg1_data["growth"],
+                            is_maker=False,
+                            ts_ms=dec_ts,
+                        )
+                    if take_1 < rem_1:
+                        _rec_reject("EXIT_LEG1_LIQUIDITY_REJECTED")
+                if open_pos[qty2_key] > _ZERO:
+                    rem_2 = open_pos[qty2_key]
+                    take_2 = _taker_fill_qty_twin(exit_side_2, rem_2, leg2_data, cfg.enforce_depth)
+                    if take_2 > _ZERO:
+                        filled_any_this_bar = True
+                        taker_px_2 = _executable_taker_px(exit_side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
+                        _apply_open_pos_exit_slice(
+                            open_pos,
+                            leg2,
+                            exit_side_2,
+                            take_2,
+                            taker_px_2,
+                            leg2_data["mid"],
+                            leg2_data["growth"],
+                            is_maker=False,
+                            ts_ms=dec_ts,
+                        )
+                    if take_2 < rem_2:
+                        _rec_reject("EXIT_LEG2_LIQUIDITY_REJECTED")
 
-            if filled_1 >= qty_1 or timed_out:
-                # Close out complete position (passive filled portion at p_lim, unfilled at taker cross)
-                rem_1 = _q_qty(max(qty_1 - filled_1, _ZERO))
-                taker_px_1 = _executable_taker_px(exit_side_1, leg1_data["bid"], leg1_data["ask"], cfg.taker_slip_bp)
-                if rem_1 > _ZERO:
-                    avg_exit_1 = _q_px((filled_1 * pending_exit["p_lim"] + rem_1 * taker_px_1) / qty_1)
-                else:
-                    avg_exit_1 = pending_exit["p_lim"]
-                fee_1 = _q_usd(
-                    filled_1 * pending_exit["p_lim"] * (_hip3_fee_bp(leg1_data["growth"], True) / _BP_DIV)
-                    + rem_1 * taker_px_1 * (_hip3_fee_bp(leg1_data["growth"], False) / _BP_DIV)
-                )
-                px_2 = _executable_taker_px(exit_side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
-                fee_2 = _q_usd(qty_2 * px_2 * (_hip3_fee_bp(leg2_data["growth"], False) / _BP_DIV))
+            pending_exit["qty_1"] = open_pos[qty1_key]
+            pending_exit["qty_2"] = open_pos[qty2_key]
 
-                exit_px_a = avg_exit_1 if leg1 == "A" else px_2
-                exit_px_b = px_2 if leg1 == "A" else avg_exit_1
-                passive_notional_sum += _q_usd(filled_1 * pending_exit["p_lim"])
-                exit_tot_ntl = _q_usd(qty_1 * avg_exit_1 + qty_2 * px_2)
-                total_traded_notional_sum += exit_tot_ntl
-
-                # Exact Decimal realized trade accounting
-                price_pnl_a = _q_usd(Decimal(open_pos["side_a"]) * open_pos["qty_a"] * (exit_px_a - open_pos["entry_px_a"]))
-                price_pnl_b = _q_usd(Decimal(open_pos["side_b"]) * open_pos["qty_b"] * (exit_px_b - open_pos["entry_px_b"]))
-                price_pnl = _q_usd(price_pnl_a + price_pnl_b)
-                gross_mid = _q_usd(
-                    Decimal(open_pos["side_a"]) * open_pos["qty_a"] * (mid_a - open_pos["entry_signal_mid_a"])
-                    + Decimal(open_pos["side_b"]) * open_pos["qty_b"] * (mid_b - open_pos["entry_signal_mid_b"])
-                )
-                exit_fee = _q_usd(fee_1 + fee_2)
-                tot_fee = _q_usd(open_pos["entry_fee_usd"] + exit_fee)
-                exit_exec_cost = _q_usd(
-                    Decimal(exit_side_1) * qty_1 * (avg_exit_1 - leg1_data["mid"])
-                    + Decimal(exit_side_2) * qty_2 * (px_2 - leg2_data["mid"])
-                    + exit_fee
-                )
-                paired_cost = _q_usd(open_pos["entry_paired_cost_usd"] + exit_exec_cost)
-                fund = open_pos["funding_usd"]
-                net = _q_usd(price_pnl - tot_fee + fund)
-
-                realized_net_pnl = _q_usd(realized_net_pnl + net)
-                total_gross_mid = _q_usd(total_gross_mid + gross_mid)
-                total_paired_exec_cost = _q_usd(total_paired_exec_cost + paired_cost)
-                total_waiting_drift = _q_usd(total_waiting_drift + open_pos["entry_waiting_drift_usd"])
-                total_orphan_adverse = _q_usd(total_orphan_adverse + open_pos["orphan_adverse_usd"])
-                total_fee = _q_usd(total_fee + tot_fee)
-                total_funding = _q_usd(total_funding + fund)
-
-                tot_tr_ntl = open_pos["entry_total_notional"] + exit_tot_ntl
-                pas_tr_ntl = open_pos["entry_passive_notional"] + _q_usd(filled_1 * pending_exit["p_lim"])
-                trade_seq += 1
-                trades.append(
-                    TwinTradeRecord(
-                        trade_id=f"{parsed['pair_id']}-{policy}-{trade_seq:04d}",
-                        pair_id=parsed["pair_id"],
-                        policy=policy,
-                        sign=open_pos["sign"],
-                        passive_leg=open_pos["passive_leg"],
-                        entry_signal_ts_ms=open_pos["entry_signal_ts_ms"],
-                        entry_fill_ts_ms=open_pos["entry_fill_ts_ms"],
-                        exit_fill_ts_ms=dec_ts,
-                        qty_a=open_pos["qty_a"],
-                        qty_b=open_pos["qty_b"],
-                        entry_px_a=open_pos["entry_px_a"],
-                        entry_px_b=open_pos["entry_px_b"],
-                        exit_px_a=exit_px_a,
-                        exit_px_b=exit_px_b,
-                        gross_mid_pnl_usd=gross_mid,
-                        paired_exec_cost_usd=paired_cost,
-                        waiting_drift_pnl_usd=open_pos["entry_waiting_drift_usd"],
-                        orphan_adverse_selection_pnl_usd=open_pos["orphan_adverse_usd"],
-                        fee_usd=tot_fee,
-                        funding_usd=fund,
-                        net_pnl_usd=net,
-                        passive_share=_q_ratio(pas_tr_ntl / max(tot_tr_ntl, Decimal("1e-12"))),
-                        orphan_event=bool(open_pos["orphan_event"]),
-                        emergency_orphan_unwind=False,
-                    )
-                )
+            if open_pos["qty_a"] == _ZERO and open_pos["qty_b"] == _ZERO:
+                used_fallback = bool(pending_exit["used_taker_fallback_leg1"])
+                _finalize_closed_open_pos(open_pos, dec_ts)
                 open_pos = None
                 pending_exit = None
-                action = "PASSIVE_EXIT_FILLED" if rem_1 == _ZERO else "PASSIVE_EXIT_TIMEOUT_FALLBACK"
+                action = "PASSIVE_EXIT_TIMEOUT_FALLBACK" if used_fallback else "PASSIVE_EXIT_FILLED"
+            elif pending_exit["timed_out"]:
+                action = "PASSIVE_EXIT_TIMEOUT_PARTIAL" if filled_any_this_bar else "PASSIVE_EXIT_TIMEOUT_REJECTED"
+            elif filled_passive_1 > _ZERO or filled_any_this_bar:
+                action = "PASSIVE_EXIT_PARTIAL_FILL"
             else:
                 action = "PASSIVE_EXIT_RESTING"
 
@@ -1569,8 +1808,9 @@ def evaluate_twin_execution_challenger(
                                 px_b = _executable_taker_px(side_b, parsed["bid_b"], parsed["ask_b"], cfg.taker_slip_bp)
                                 fee_a = _q_usd(qty_a * px_a * (_hip3_fee_bp(parsed["growth_mode_a"], False) / _BP_DIV))
                                 fee_b = _q_usd(qty_b * px_b * (_hip3_fee_bp(parsed["growth_mode_b"], False) / _BP_DIV))
+                                _record_fill("A", side_a, qty_a, px_a, fee_a, False, dec_ts)
+                                _record_fill("B", side_b, qty_b, px_b, fee_b, False, dec_ts)
                                 entry_ntl = _q_usd(qty_a * px_a + qty_b * px_b)
-                                total_traded_notional_sum += entry_ntl
                                 fill_to_close_mtm = _q_usd(
                                     Decimal(side_a) * qty_a * (close_mid_a - px_a)
                                     + Decimal(side_b) * qty_b * (close_mid_b - px_b)
@@ -1581,29 +1821,29 @@ def evaluate_twin_execution_challenger(
                                     + fee_a
                                     + fee_b
                                 )
-                                open_pos = {
-                                    "pair_id": parsed["pair_id"],
-                                    "sign": sign,
-                                    "passive_leg": "NONE",
-                                    "side_a": side_a,
-                                    "side_b": side_b,
-                                    "qty_a": qty_a,
-                                    "qty_b": qty_b,
-                                    "entry_px_a": px_a,
-                                    "entry_px_b": px_b,
-                                    "entry_signal_mid_a": mid_a,
-                                    "entry_signal_mid_b": mid_b,
-                                    "entry_signal_ts_ms": dec_ts,
-                                    "entry_fill_ts_ms": dec_ts,
-                                    "entry_fee_usd": _q_usd(fee_a + fee_b),
-                                    "entry_paired_cost_usd": entry_cost,
-                                    "entry_waiting_drift_usd": _ZERO,
-                                    "orphan_adverse_usd": _ZERO,
-                                    "funding_usd": _ZERO,
-                                    "entry_passive_notional": _ZERO,
-                                    "entry_total_notional": entry_ntl,
-                                    "orphan_event": False,
-                                }
+                                open_pos = _make_twin_open_pos(
+                                    pair_id=parsed["pair_id"],
+                                    sign=sign,
+                                    passive_leg="NONE",
+                                    side_a=side_a,
+                                    side_b=side_b,
+                                    qty_a=qty_a,
+                                    qty_b=qty_b,
+                                    entry_px_a=px_a,
+                                    entry_px_b=px_b,
+                                    entry_signal_mid_a=mid_a,
+                                    entry_signal_mid_b=mid_b,
+                                    entry_signal_ts_ms=dec_ts,
+                                    entry_fill_ts_ms=dec_ts,
+                                    entry_fee_usd=_q_usd(fee_a + fee_b),
+                                    entry_paired_cost_usd=entry_cost,
+                                    entry_waiting_drift_usd=_ZERO,
+                                    orphan_adverse_usd=_ZERO,
+                                    funding_usd=_ZERO,
+                                    entry_passive_notional=_ZERO,
+                                    entry_total_notional=entry_ntl,
+                                    orphan_event=False,
+                                )
                                 action = "IMMEDIATE_ENTER"
                             else:
                                 _rec_reject("IMMEDIATE_ENTRY_LIQUIDITY_REJECTED")
@@ -1645,77 +1885,61 @@ def evaluate_twin_execution_challenger(
                             }
                             action = f"PASSIVE_ENTRY_POSTED_{leg1}"
             else:
-                # Check frozen exit rule (convergence or max hold duration)
+                # Check frozen exit rule (convergence, max hold duration, or continuing previously rejected/partial exit)
                 should_exit = (
-                    Decimal(open_pos["sign"]) * gap <= cfg.leave_gap
+                    bool(open_pos["exiting"])
+                    or Decimal(open_pos["sign"]) * gap <= cfg.leave_gap
                     or (dec_ts - open_pos["entry_fill_ts_ms"]) >= cfg.max_hold_ms
                 )
                 if should_exit:
+                    open_pos["exiting"] = True
                     exit_side_a = -open_pos["side_a"]
                     exit_side_b = -open_pos["side_b"]
                     if policy == POLICY_IMMEDIATE_TOUCH_CROSS:
-                        px_a = _executable_taker_px(exit_side_a, parsed["bid_a"], parsed["ask_a"], cfg.taker_slip_bp)
-                        px_b = _executable_taker_px(exit_side_b, parsed["bid_b"], parsed["ask_b"], cfg.taker_slip_bp)
-                        fee_a = _q_usd(open_pos["qty_a"] * px_a * (_hip3_fee_bp(parsed["growth_mode_a"], False) / _BP_DIV))
-                        fee_b = _q_usd(open_pos["qty_b"] * px_b * (_hip3_fee_bp(parsed["growth_mode_b"], False) / _BP_DIV))
-                        exit_ntl = _q_usd(open_pos["qty_a"] * px_a + open_pos["qty_b"] * px_b)
-                        total_traded_notional_sum += exit_ntl
+                        leg_a_data = _twin_leg_fields(parsed, "A")
+                        leg_b_data = _twin_leg_fields(parsed, "B")
+                        req_a = open_pos["qty_a"]
+                        req_b = open_pos["qty_b"]
+                        fill_a = _taker_fill_qty_twin(exit_side_a, req_a, leg_a_data, cfg.enforce_depth)
+                        fill_b = _taker_fill_qty_twin(exit_side_b, req_b, leg_b_data, cfg.enforce_depth)
 
-                        price_pnl = _q_usd(
-                            Decimal(open_pos["side_a"]) * open_pos["qty_a"] * (px_a - open_pos["entry_px_a"])
-                            + Decimal(open_pos["side_b"]) * open_pos["qty_b"] * (px_b - open_pos["entry_px_b"])
-                        )
-                        gross_mid = _q_usd(
-                            Decimal(open_pos["side_a"]) * open_pos["qty_a"] * (mid_a - open_pos["entry_signal_mid_a"])
-                            + Decimal(open_pos["side_b"]) * open_pos["qty_b"] * (mid_b - open_pos["entry_signal_mid_b"])
-                        )
-                        exit_fee = _q_usd(fee_a + fee_b)
-                        tot_fee = _q_usd(open_pos["entry_fee_usd"] + exit_fee)
-                        exit_cost = _q_usd(
-                            Decimal(exit_side_a) * open_pos["qty_a"] * (px_a - mid_a)
-                            + Decimal(exit_side_b) * open_pos["qty_b"] * (px_b - mid_b)
-                            + exit_fee
-                        )
-                        paired_cost = _q_usd(open_pos["entry_paired_cost_usd"] + exit_cost)
-                        fund = open_pos["funding_usd"]
-                        net = _q_usd(price_pnl - tot_fee + fund)
-
-                        realized_net_pnl = _q_usd(realized_net_pnl + net)
-                        total_gross_mid = _q_usd(total_gross_mid + gross_mid)
-                        total_paired_exec_cost = _q_usd(total_paired_exec_cost + paired_cost)
-                        total_fee = _q_usd(total_fee + tot_fee)
-                        total_funding = _q_usd(total_funding + fund)
-                        trade_seq += 1
-                        trades.append(
-                            TwinTradeRecord(
-                                trade_id=f"{parsed['pair_id']}-{policy}-{trade_seq:04d}",
-                                pair_id=parsed["pair_id"],
-                                policy=policy,
-                                sign=open_pos["sign"],
-                                passive_leg="NONE",
-                                entry_signal_ts_ms=open_pos["entry_signal_ts_ms"],
-                                entry_fill_ts_ms=open_pos["entry_fill_ts_ms"],
-                                exit_fill_ts_ms=dec_ts,
-                                qty_a=open_pos["qty_a"],
-                                qty_b=open_pos["qty_b"],
-                                entry_px_a=open_pos["entry_px_a"],
-                                entry_px_b=open_pos["entry_px_b"],
-                                exit_px_a=px_a,
-                                exit_px_b=px_b,
-                                gross_mid_pnl_usd=gross_mid,
-                                paired_exec_cost_usd=paired_cost,
-                                waiting_drift_pnl_usd=_ZERO,
-                                orphan_adverse_selection_pnl_usd=_ZERO,
-                                fee_usd=tot_fee,
-                                funding_usd=fund,
-                                net_pnl_usd=net,
-                                passive_share=_ZERO,
-                                orphan_event=False,
-                                emergency_orphan_unwind=False,
+                        if fill_a > _ZERO:
+                            px_a = _executable_taker_px(exit_side_a, parsed["bid_a"], parsed["ask_a"], cfg.taker_slip_bp)
+                            _apply_open_pos_exit_slice(
+                                open_pos,
+                                "A",
+                                exit_side_a,
+                                fill_a,
+                                px_a,
+                                mid_a,
+                                parsed["growth_mode_a"],
+                                is_maker=False,
+                                ts_ms=dec_ts,
                             )
-                        )
-                        open_pos = None
-                        action = "IMMEDIATE_EXIT"
+                        if fill_b > _ZERO:
+                            px_b = _executable_taker_px(exit_side_b, parsed["bid_b"], parsed["ask_b"], cfg.taker_slip_bp)
+                            _apply_open_pos_exit_slice(
+                                open_pos,
+                                "B",
+                                exit_side_b,
+                                fill_b,
+                                px_b,
+                                mid_b,
+                                parsed["growth_mode_b"],
+                                is_maker=False,
+                                ts_ms=dec_ts,
+                            )
+
+                        if open_pos["qty_a"] == _ZERO and open_pos["qty_b"] == _ZERO:
+                            _finalize_closed_open_pos(open_pos, dec_ts)
+                            open_pos = None
+                            action = "IMMEDIATE_EXIT"
+                        elif fill_a > _ZERO or fill_b > _ZERO:
+                            _rec_reject("IMMEDIATE_EXIT_PARTIAL_REJECTED")
+                            action = "IMMEDIATE_EXIT_PARTIAL"
+                        else:
+                            _rec_reject("IMMEDIATE_EXIT_LIQUIDITY_REJECTED")
+                            action = "IMMEDIATE_EXIT_REJECTED"
                     else:
                         leg1 = open_pos["passive_leg"] if open_pos["passive_leg"] in ("A", "B") else "A"
                         leg2 = "B" if leg1 == "A" else "A"
@@ -1737,11 +1961,13 @@ def evaluate_twin_execution_challenger(
                             "queue_ahead": _q_qty(cfg.queue_frac * touch_sz),
                             "signal_ts_ms": dec_ts,
                             "bars_waited": 0,
+                            "timed_out": False,
+                            "used_taker_fallback_leg1": False,
                         }
                         action = f"PASSIVE_EXIT_POSTED_{leg1}"
 
         # 7. Exact bar-close MTM & equity reconciliation
-        unrl_mtm = _compute_open_mtm(close_mid_a, close_mid_b)
+        unrl_exact = _compute_open_mtm_exact(close_mid_a, close_mid_b)
         oq_a = open_pos["qty_a"] if open_pos is not None else (
             orphan_state["qty_1"] if (orphan_state is not None and orphan_state["leg1"] == "A") else _ZERO
         )
@@ -1764,18 +1990,74 @@ def evaluate_twin_execution_challenger(
                 open_qty_b=_q_qty(oq_b),
                 orphan_active=orphan_state is not None,
                 fill_to_close_mtm_usd=_q_usd(fill_to_close_mtm),
-                unrealized_mtm_usd=unrl_mtm,
-                realized_net_pnl_usd=_q_usd(realized_net_pnl),
-                equity_usd=_q_usd(cfg.initial_equity_usd + realized_net_pnl + unrl_mtm),
+                unrealized_mtm_usd=_q_usd(unrl_exact),
+                realized_net_pnl_usd=_q_usd(realized_net_pnl_exact),
+                equity_usd=_q_usd(cfg.initial_equity_usd + realized_net_pnl_exact + unrl_exact),
             )
         )
 
-    ending_unrl = snapshots[-1].unrealized_mtm_usd if snapshots else _ZERO
-    # Exact Decimal reconciliation check across all realized trades
-    sum_trades_net = _q_usd(sum((t.net_pnl_usd for t in trades), _ZERO))
-    reconcil_diff = _q_usd(realized_net_pnl - sum_trades_net)
-    total_net = _q_usd(realized_net_pnl + ending_unrl)
+    # Independent double-entry reconciliation from raw fill_ledger + funding_ledger + ending MTM
+    ledger_signed_a = _ZERO
+    ledger_signed_b = _ZERO
+    ledger_cash_pnl = _ZERO
+    ledger_fee_total = _ZERO
+    for fl in fill_ledger:
+        signed_q = Decimal(fl["side"]) * fl["qty"]
+        if fl["leg"] == "A":
+            ledger_signed_a += signed_q
+        else:
+            ledger_signed_b += signed_q
+        ledger_cash_pnl += -signed_q * fl["px"] - fl["fee_usd"]
+        ledger_fee_total += fl["fee_usd"]
+    ledger_funding_total = sum(funding_ledger, _ZERO)
+    ledger_cash_pnl += ledger_funding_total
+
+    ledger_open_mtm = _ZERO
+    if ledger_signed_a != _ZERO and last_valid_mid_a is not None:
+        ledger_open_mtm += ledger_signed_a * last_valid_mid_a
+    if ledger_signed_b != _ZERO and last_valid_mid_b is not None:
+        ledger_open_mtm += ledger_signed_b * last_valid_mid_b
+    ledger_total_net_exact = ledger_cash_pnl + ledger_open_mtm
+
+    reported_signed_a = (
+        Decimal(open_pos["side_a"]) * open_pos["qty_a"]
+        if open_pos is not None
+        else (
+            Decimal(orphan_state["side_1"]) * orphan_state["qty_1"]
+            if (orphan_state is not None and orphan_state["leg1"] == "A")
+            else _ZERO
+        )
+    )
+    reported_signed_b = (
+        Decimal(open_pos["side_b"]) * open_pos["qty_b"]
+        if open_pos is not None
+        else (
+            Decimal(orphan_state["side_1"]) * orphan_state["qty_1"]
+            if (orphan_state is not None and orphan_state["leg1"] == "B")
+            else _ZERO
+        )
+    )
+    ending_unrl_exact = _compute_open_mtm_exact(last_valid_mid_a, last_valid_mid_b)
+    total_net_exact = realized_net_pnl_exact + ending_unrl_exact
+
+    inv_mismatch_usd = _ZERO
+    if reported_signed_a != ledger_signed_a:
+        ref_a = last_valid_mid_a if last_valid_mid_a is not None else _ONE
+        inv_mismatch_usd += abs(reported_signed_a - ledger_signed_a) * ref_a
+    if reported_signed_b != ledger_signed_b:
+        ref_b = last_valid_mid_b if last_valid_mid_b is not None else _ONE
+        inv_mismatch_usd += abs(reported_signed_b - ledger_signed_b) * ref_b
+
+    reconcil_diff = _q_usd(total_net_exact - ledger_total_net_exact)
+    if reconcil_diff == _ZERO and inv_mismatch_usd > _ZERO:
+        reconcil_diff = _q_usd(inv_mismatch_usd)
+
+    realized_net_pnl = _q_usd(realized_net_pnl_exact)
+    ending_unrl = _q_usd(ending_unrl_exact)
+    total_net = _q_usd(total_net_exact)
     ending_eq = _q_usd(cfg.initial_equity_usd + total_net)
+    total_fee = _q_usd(ledger_fee_total)
+    total_funding = _q_usd(ledger_funding_total)
     passive_share = (
         _q_ratio(passive_notional_sum / total_traded_notional_sum)
         if total_traded_notional_sum > _ZERO
@@ -1803,10 +2085,10 @@ def evaluate_twin_execution_challenger(
         total_paired_exec_cost_usd=_q_usd(total_paired_exec_cost),
         total_waiting_drift_pnl_usd=_q_usd(total_waiting_drift),
         total_orphan_adverse_selection_pnl_usd=_q_usd(total_orphan_adverse),
-        total_fee_usd=_q_usd(total_fee),
-        total_funding_usd=_q_usd(total_funding),
-        total_realized_net_pnl_usd=_q_usd(realized_net_pnl),
-        ending_unrealized_mtm_usd=_q_usd(ending_unrl),
+        total_fee_usd=total_fee,
+        total_funding_usd=total_funding,
+        total_realized_net_pnl_usd=realized_net_pnl,
+        ending_unrealized_mtm_usd=ending_unrl,
         total_net_pnl_usd=total_net,
         ending_equity_usd=ending_eq,
         passive_fill_share=passive_share,
@@ -2091,6 +2373,13 @@ class C293PricedOrder:
     timed_out: bool
     reprices: int
     wait_ms: int
+    requested_qty: Decimal = _ZERO
+    filled_qty: Decimal = _ZERO
+    unfilled_qty: Decimal = _ZERO
+    fill_ratio: Decimal = _ZERO
+    filled_notional_usd: Decimal = _ZERO
+    unfilled_notional_usd: Decimal = _ZERO
+    ioc_cancelled: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -2116,6 +2405,13 @@ class C293PricedOrder:
             "timed_out": self.timed_out,
             "reprices": self.reprices,
             "wait_ms": self.wait_ms,
+            "requested_qty": str(self.requested_qty),
+            "filled_qty": str(self.filled_qty),
+            "unfilled_qty": str(self.unfilled_qty),
+            "fill_ratio": str(self.fill_ratio),
+            "filled_notional_usd": str(self.filled_notional_usd),
+            "unfilled_notional_usd": str(self.unfilled_notional_usd),
+            "ioc_cancelled": self.ioc_cancelled,
         }
 
 
@@ -2143,6 +2439,12 @@ class C293PolicyMetrics:
     required_deficit_bp: Decimal
     historical_deficit_pct: Decimal
     deficit_covered: bool
+    total_requested_qty: Decimal = _ZERO
+    total_filled_qty: Decimal = _ZERO
+    total_unfilled_qty: Decimal = _ZERO
+    total_unfilled_notional_usd: Decimal = _ZERO
+    mean_fill_ratio: Decimal = _ZERO
+    ioc_cancelled_orders: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -2166,6 +2468,12 @@ class C293PolicyMetrics:
             "required_deficit_bp": str(self.required_deficit_bp),
             "historical_deficit_pct": str(self.historical_deficit_pct),
             "deficit_covered": self.deficit_covered,
+            "total_requested_qty": str(self.total_requested_qty),
+            "total_filled_qty": str(self.total_filled_qty),
+            "total_unfilled_qty": str(self.total_unfilled_qty),
+            "total_unfilled_notional_usd": str(self.total_unfilled_notional_usd),
+            "mean_fill_ratio": str(self.mean_fill_ratio),
+            "ioc_cancelled_orders": self.ioc_cancelled_orders,
         }
 
 
@@ -2199,6 +2507,8 @@ class C293EvaluationResult:
     policies: Dict[str, C293PolicyMetrics]
     priced_orders: Tuple[C293PricedOrder, ...]
     prefix_sha256: str
+    cohort_coverage_days: int = 0
+    raw_tape_days: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -2214,6 +2524,8 @@ class C293EvaluationResult:
             "rejected_orders": self.rejected_orders,
             "rejection_counts": dict(sorted(self.rejection_counts.items())),
             "distinct_tape_days": self.distinct_tape_days,
+            "cohort_coverage_days": self.cohort_coverage_days,
+            "raw_tape_days": self.raw_tape_days,
             "tape_span_days": str(self.tape_span_days),
             "decision_cycles": self.decision_cycles,
             "min_tape_days_required": self.min_tape_days_required,
@@ -2298,14 +2610,7 @@ def _build_c243_orders(
     orders: List[C293Order] = []
 
     prev_event_ts: Optional[int] = None
-    prev_btc: Optional[Decimal] = None
-    prev_alts: Dict[str, Decimal] = {}
-    btc_rets: List[Decimal] = []
-    alt_rets: Dict[str, List[Optional[Decimal]]] = {}
-
-    book: Dict[str, Decimal] = {}
-    expire_bar: Optional[int] = None
-    valid_step = 0
+    valid_rows: List[Dict[str, Any]] = []
     bars_rejected = 0
     order_seq = 0
     ann_factor = Decimal(8760).sqrt()
@@ -2329,7 +2634,11 @@ def _build_c243_orders(
         dec_ts, dec_err = _try_strict_int(dec_raw)
         skew_ms, sk_err = _try_strict_int(bar.clock_skew_ms)
 
-        if o_err or d_err or arr_err or dec_err or sk_err or o_ts is None or dur_ms is None or dur_ms <= 0 or arr_ts is None or dec_ts is None or skew_ms is None:
+        if (
+            o_err or d_err or arr_err or dec_err or sk_err
+            or o_ts is None or dur_ms is None or dur_ms <= 0
+            or arr_ts is None or dec_ts is None or skew_ms is None
+        ):
             bars_rejected += 1
             _rej("INVALID_TIMESTAMP")
             continue
@@ -2352,6 +2661,18 @@ def _build_c243_orders(
             _rej("CLOCK_SKEW_EXCEEDED")
             continue
 
+        # Defensively reject bool/non-int funding interval if attached to bar
+        bad_interval = False
+        for _attr in ("funding_interval_h", "hl_funding_interval_h", "binance_funding_interval_h"):
+            _ival = getattr(bar, _attr, None)
+            if _ival is not None and not _is_valid_funding_interval(_ival):
+                bad_interval = True
+                break
+        if bad_interval:
+            bars_rejected += 1
+            _rej("INVALID_FUNDING_INTERVAL")
+            continue
+
         btc_px, btc_err = _try_decimal(bar.btc_close)
         if btc_err or btc_px is None or btc_px <= _ZERO:
             bars_rejected += 1
@@ -2371,110 +2692,127 @@ def _build_c243_orders(
             _rej(bad_alt_reason or "EMPTY_ALT_CLOSES")
             continue
 
-        # Update causal returns
-        if prev_btc is not None:
-            r_btc = (btc_px - prev_btc) / prev_btc
-            btc_rets.append(r_btc)
-            all_coins = sorted(set(alt_rets.keys()) | set(parsed_alts.keys()))
-            for c in all_coins:
-                if c not in alt_rets:
-                    alt_rets[c] = [None] * (len(btc_rets) - 1)
-                if c in parsed_alts and c in prev_alts:
-                    alt_rets[c].append((parsed_alts[c] - prev_alts[c]) / prev_alts[c])
-                else:
-                    alt_rets[c].append(None)
+        valid_rows.append(
+            {
+                "orig_idx": idx,
+                "ev_ts": ev_ts,
+                "arr_ts": arr_ts,
+                "dec_ts": dec_ts,
+                "btc_px": btc_px,
+                "alts": parsed_alts,
+            }
+        )
 
+    # Strictly evaluate on a monotonic decision clock using ONLY rows with arrival_ts_ms <= decision_ts_ms
+    decision_times = sorted({r["dec_ts"] for r in valid_rows})
+    book: Dict[str, Decimal] = {}
+    expire_bar: Optional[int] = None
+    win = cfg.c243_lookback_bars
+
+    for step_idx, dec_ts in enumerate(decision_times):
+        avail = [r for r in valid_rows if r["arr_ts"] <= dec_ts]
+        avail.sort(key=lambda r: (r["ev_ts"], r["arr_ts"], r["orig_idx"]))
+        if len(avail) < 2:
+            continue
+
+        current_alts: Dict[str, Decimal] = avail[-1]["alts"]
+        new_book = dict(book)
+        if expire_bar is not None and step_idx >= expire_bar:
+            new_book = {}
+            expire_bar = None
+
+        if len(avail) >= win + 2:
+            tail = avail[-(win + 2) :]
+            btc_rets_win = [
+                (tail[j]["btc_px"] - tail[j - 1]["btc_px"]) / tail[j - 1]["btc_px"]
+                for j in range(1, len(tail))
+            ]
             # Strictly causal lag-1 statistics: sd_btc and beta use ONLY returns strictly BEFORE current bar
-            win = cfg.c243_lookback_bars
-            new_book = dict(book)
-            if expire_bar is not None and valid_step >= expire_bar:
-                new_book = {}
-                expire_bar = None
+            lag_btc = btc_rets_win[:-1]
+            r_btc = btc_rets_win[-1]
+            _, sd_btc = _decimal_mean_and_std(lag_btc)
+            if sd_btc > _ZERO and abs(r_btc) > cfg.c243_k_sigma * sd_btc:
+                live_entries: List[Tuple[str, Decimal, Decimal]] = []
+                for c in sorted(current_alts.keys()):
+                    c_rets_raw: List[Optional[Decimal]] = []
+                    for j in range(1, len(tail)):
+                        p_prev = tail[j - 1]["alts"].get(c)
+                        p_curr = tail[j]["alts"].get(c)
+                        if p_prev is not None and p_curr is not None:
+                            c_rets_raw.append((p_curr - p_prev) / p_prev)
+                        else:
+                            c_rets_raw.append(None)
+                    lag_alt_raw = c_rets_raw[:-1]
+                    cur_alt_window_raw = c_rets_raw[1:]
+                    if any(v is None for v in lag_alt_raw) or any(v is None for v in cur_alt_window_raw):
+                        continue
+                    lag_alt = [v for v in lag_alt_raw if v is not None]
+                    cur_alt_w = [v for v in cur_alt_window_raw if v is not None]
+                    cov, var_b = _decimal_cov_var(lag_alt, lag_btc)
+                    if var_b <= _ZERO:
+                        continue
+                    beta = cov / var_b
+                    _, alt_sd = _decimal_mean_and_std(cur_alt_w)
+                    ann_vol = alt_sd * ann_factor
+                    if ann_vol <= _ZERO:
+                        continue
+                    scale = min(cfg.c243_target_vol / ann_vol, cfg.c243_max_weight)
+                    r_c = cur_alt_w[-1]
+                    gap_c = beta * r_btc - r_c
+                    if gap_c != _ZERO:
+                        live_entries.append((c, gap_c, scale))
 
-            if len(btc_rets) >= win + 1:
-                lag_btc = btc_rets[-(win + 1):-1]
-                _, sd_btc = _decimal_mean_and_std(lag_btc)
-                if sd_btc > _ZERO and abs(r_btc) > cfg.c243_k_sigma * sd_btc:
-                    live_entries: List[Tuple[str, Decimal, Decimal]] = []
-                    for c in sorted(parsed_alts.keys()):
-                        c_series = alt_rets.get(c, [])
-                        if len(c_series) < win + 1:
-                            continue
-                        lag_alt_raw = c_series[-(win + 1):-1]
-                        cur_alt_window_raw = c_series[-win:]
-                        if any(v is None for v in lag_alt_raw) or any(v is None for v in cur_alt_window_raw):
-                            continue
-                        lag_alt = [v for v in lag_alt_raw if v is not None]
-                        cur_alt_w = [v for v in cur_alt_window_raw if v is not None]
-                        cov, var_b = _decimal_cov_var(lag_alt, lag_btc)
-                        if var_b <= _ZERO:
-                            continue
-                        beta = cov / var_b
-                        _, alt_sd = _decimal_mean_and_std(cur_alt_w)
-                        ann_vol = alt_sd * ann_factor
-                        if ann_vol <= _ZERO:
-                            continue
-                        scale = min(cfg.c243_target_vol / ann_vol, cfg.c243_max_weight)
-                        r_c = cur_alt_w[-1]
-                        gap_c = beta * r_btc - r_c
-                        if gap_c != _ZERO:
-                            live_entries.append((c, gap_c, scale))
+                if live_entries:
+                    n_live = Decimal(len(live_entries))
+                    new_book = {}
+                    for c, gap_c, scale in live_entries:
+                        sign_c = _ONE if gap_c > _ZERO else -_ONE
+                        new_book[c] = _q_ratio(sign_c * scale / n_live)
+                    expire_bar = step_idx + cfg.c243_hold_bars
+                else:
+                    new_book = {}
+                    expire_bar = None
 
-                    if live_entries:
-                        n_live = Decimal(len(live_entries))
-                        new_book = {}
-                        for c, gap_c, scale in live_entries:
-                            sign_c = _ONE if gap_c > _ZERO else -_ONE
-                            new_book[c] = _q_ratio(sign_c * scale / n_live)
-                        expire_bar = valid_step + cfg.c243_hold_bars
-                    else:
-                        new_book = {}
-                        expire_bar = None
-
-            cycle_id = _cycle_id_from_ts(dec_ts)
-            for c in sorted(set(book.keys()) | set(new_book.keys())):
-                prev_w = book.get(c, _ZERO)
-                next_w = new_book.get(c, _ZERO)
-                dw = next_w - prev_w
-                if dw == _ZERO or c not in parsed_alts:
-                    continue
-                notional = _q_usd(abs(dw) * cfg.equity_usd)
-                is_reduce = (prev_w != _ZERO) and (
-                    next_w == _ZERO or (prev_w * next_w > _ZERO and abs(next_w) < abs(prev_w))
+        cycle_id = _cycle_id_from_ts(dec_ts)
+        for c in sorted(set(book.keys()) | set(new_book.keys())):
+            prev_w = book.get(c, _ZERO)
+            next_w = new_book.get(c, _ZERO)
+            dw = next_w - prev_w
+            if dw == _ZERO or c not in current_alts:
+                continue
+            notional = _q_usd(abs(dw) * cfg.equity_usd)
+            is_reduce = (prev_w != _ZERO) and (
+                next_w == _ZERO or (prev_w * next_w > _ZERO and abs(next_w) < abs(prev_w))
+            )
+            if notional < MIN_ORDER_USD and not is_reduce:
+                continue
+            if notional <= _ZERO:
+                continue
+            side = 1 if dw > _ZERO else -1
+            ref_mid = _q_px(current_alts[c])
+            qty = _q_qty(notional / ref_mid)
+            if qty <= _ZERO:
+                continue
+            order_seq += 1
+            orders.append(
+                C293Order(
+                    order_id=_deterministic_order_id(ARM_C243, cycle_id, c, order_seq),
+                    arm=ARM_C243,
+                    cycle_id=cycle_id,
+                    decision_ts_ms=dec_ts,
+                    coin=c,
+                    side=side,
+                    notional_usd=notional,
+                    reference_mid=ref_mid,
+                    qty=qty,
+                    venue="hyperliquid",
+                    hl_only_cost_mutable=True,
+                    paired_fixed_taker_venue=None,
+                    paired_fixed_taker_cost_bp=_ZERO,
+                    is_reduce_only=is_reduce,
                 )
-                if notional < MIN_ORDER_USD and not is_reduce:
-                    continue
-                if notional <= _ZERO:
-                    continue
-                side = 1 if dw > _ZERO else -1
-                ref_mid = _q_px(parsed_alts[c])
-                qty = _q_qty(notional / ref_mid)
-                if qty <= _ZERO:
-                    continue
-                order_seq += 1
-                orders.append(
-                    C293Order(
-                        order_id=_deterministic_order_id(ARM_C243, cycle_id, c, order_seq),
-                        arm=ARM_C243,
-                        cycle_id=cycle_id,
-                        decision_ts_ms=dec_ts,
-                        coin=c,
-                        side=side,
-                        notional_usd=notional,
-                        reference_mid=ref_mid,
-                        qty=qty,
-                        venue="hyperliquid",
-                        hl_only_cost_mutable=True,
-                        paired_fixed_taker_venue=None,
-                        paired_fixed_taker_cost_bp=_ZERO,
-                        is_reduce_only=is_reduce,
-                    )
-                )
-            book = new_book
-
-        prev_btc = btc_px
-        prev_alts = parsed_alts
-        valid_step += 1
+            )
+        book = new_book
 
     digest = _sha256_canonical([o.to_dict() for o in orders])
     return C293OrderList(
@@ -2499,8 +2837,7 @@ def _build_c46_orders(
     orders: List[C293Order] = []
 
     prev_event_ts: Optional[int] = None
-    gap_history: Dict[str, List[Decimal]] = {}
-    open_sides: Dict[str, int] = {}  # coin -> HL side (+1 long HL / short BN, -1 short HL / long BN)
+    valid_rows: List[Dict[str, Any]] = []
     bars_rejected = 0
     order_seq = 0
 
@@ -2550,8 +2887,8 @@ def _build_c46_orders(
             _rej("CLOCK_SKEW_EXCEEDED")
             continue
         if (
-            bar.hl_funding_interval_h not in VALID_FUNDING_INTERVALS_H
-            or bar.binance_funding_interval_h not in VALID_FUNDING_INTERVALS_H
+            not _is_valid_funding_interval(bar.hl_funding_interval_h)
+            or not _is_valid_funding_interval(bar.binance_funding_interval_h)
         ):
             bars_rejected += 1
             _rej("INVALID_FUNDING_INTERVAL")
@@ -2580,15 +2917,37 @@ def _build_c46_orders(
             _rej(bad_coin_err or "EMPTY_C46_COINS")
             continue
 
-        # Update causal 3-day trailing mean gap per coin
+        valid_rows.append(
+            {
+                "orig_idx": idx,
+                "ev_ts": ev_ts,
+                "arr_ts": arr_ts,
+                "dec_ts": dec_ts,
+                "valid_coins": valid_coins,
+            }
+        )
+
+    # Strictly evaluate on a monotonic decision clock using ONLY rows with arrival_ts_ms <= decision_ts_ms
+    decision_times = sorted({r["dec_ts"] for r in valid_rows})
+    open_sides: Dict[str, int] = {}  # coin -> HL side (+1 long HL / short BN, -1 short HL / long BN)
+    win = cfg.c46_mean_window_bars
+
+    for dec_ts in decision_times:
+        avail = [r for r in valid_rows if r["arr_ts"] <= dec_ts]
+        avail.sort(key=lambda r: (r["ev_ts"], r["arr_ts"], r["orig_idx"]))
+        trigger_rows = [r for r in avail if r["dec_ts"] == dec_ts]
+        active_coins = sorted(set().union(*(r["valid_coins"].keys() for r in trigger_rows)))
+
         mean_gaps: Dict[str, Decimal] = {}
-        for c, (gap_ann, _) in valid_coins.items():
-            hist = gap_history.setdefault(c, [])
-            hist.append(gap_ann)
-            if len(hist) > cfg.c46_mean_window_bars:
-                hist.pop(0)
-            if len(hist) >= cfg.c46_mean_window_bars:
-                mean_gaps[c] = sum(hist, _ZERO) / Decimal(len(hist))
+        latest_mids: Dict[str, Decimal] = {}
+        for c in active_coins:
+            coin_rows = [r for r in avail if c in r["valid_coins"]]
+            if not coin_rows:
+                continue
+            latest_mids[c] = coin_rows[-1]["valid_coins"][c][1]
+            if len(coin_rows) >= win:
+                win_rows = coin_rows[-win:]
+                mean_gaps[c] = sum((r["valid_coins"][c][0] for r in win_rows), _ZERO) / Decimal(len(win_rows))
 
         new_sides: Dict[str, int] = dict(open_sides)
 
@@ -2624,9 +2983,9 @@ def _build_c46_orders(
         for c in sorted(set(open_sides.keys()) | set(new_sides.keys())):
             prev_s = open_sides.get(c, 0)
             next_s = new_sides.get(c, 0)
-            if prev_s == next_s or c not in valid_coins:
+            if prev_s == next_s or c not in latest_mids:
                 continue
-            ref_mid = _q_px(valid_coins[c][1])
+            ref_mid = _q_px(latest_mids[c])
             delta_s = next_s - prev_s
             side = 1 if delta_s > 0 else -1
             mult = Decimal(abs(delta_s))  # 1 for enter/exit, 2 for flip
@@ -2735,25 +3094,43 @@ def _walk_l2_or_touch(
     qty: Decimal,
     ev: Mapping[str, Any],
     taker_slip_bp: Decimal,
-) -> Decimal:
-    """Executable taker price: walks L2 levels if available, else opposing touch + slip."""
+) -> Tuple[Decimal, Decimal, Decimal]:
+    """Depth-bounded taker walk returning exact `(filled_qty, vwap_price, unfilled_qty)`.
+
+    Strictly bounded by displayed book depth (L2 levels when provided, else
+    displayed opposing touch size `ask_sz`/`bid_sz`). ZERO synthetic overflow
+    liquidity is ever invented beyond the recorded book.
+    """
+    if qty <= _ZERO:
+        return _ZERO, _ZERO, _ZERO
+
     levels: Tuple[Tuple[Decimal, Decimal], ...] = ev["l2_asks"] if side > 0 else ev["l2_bids"]
     if levels:
+        ordered = sorted(levels, key=lambda lv: lv[0], reverse=(side < 0))
         left = qty
+        filled = _ZERO
         cost = _ZERO
-        for px, sz in levels:
+        for px, sz in ordered:
+            if sz <= _ZERO:
+                continue
             take = min(left, sz)
+            filled += take
             cost += take * px
             left -= take
             if left <= _ZERO:
-                return _q_px(cost / qty)
-        # Depth exhausted: charge worst visible level + taker_slip_bp on overflow
-        worst_px = levels[-1][0]
-        slip = taker_slip_bp / _BP_DIV
-        overflow_px = worst_px * (_ONE + slip) if side > 0 else worst_px * (_ONE - slip)
-        cost += left * overflow_px
-        return _q_px(cost / qty)
-    return _executable_taker_px(side, ev["bid"], ev["ask"], taker_slip_bp)
+                break
+        filled_q = _q_qty(filled)
+        unfilled_q = _q_qty(max(qty - filled_q, _ZERO))
+        vwap_px = _q_px(cost / filled_q) if filled_q > _ZERO else _ZERO
+        return filled_q, vwap_px, unfilled_q
+
+    opp_sz: Decimal = ev["ask_sz"] if side > 0 else ev["bid_sz"]
+    filled_q = _q_qty(min(qty, max(opp_sz, _ZERO)))
+    unfilled_q = _q_qty(max(qty - filled_q, _ZERO))
+    if filled_q <= _ZERO:
+        return _ZERO, _ZERO, _q_qty(qty)
+    exec_px = _executable_taker_px(side, ev["bid"], ev["ask"], taker_slip_bp)
+    return filled_q, exec_px, unfilled_q
 
 
 def _is_opposing_aggressor(side: int, aggressor: str) -> bool:
@@ -2773,8 +3150,14 @@ def _price_single_c293_order(
 ) -> C293PricedOrder:
     """Strictly causal single-order execution simulation under one C293 policy."""
     fixed_ext_bp = _q_bp(order.paired_fixed_taker_cost_bp)
+    qty = order.qty
 
-    def _reject(reason: str) -> C293PricedOrder:
+    def _reject(
+        reason: str,
+        *,
+        ioc_cancelled: bool = False,
+        arrival_mid: Decimal = _ZERO,
+    ) -> C293PricedOrder:
         return C293PricedOrder(
             order_id=order.order_id,
             arm=order.arm,
@@ -2785,7 +3168,7 @@ def _price_single_c293_order(
             on_tape=False,
             rejection_reason=reason,
             notional_usd=order.notional_usd,
-            arrival_mid=_ZERO,
+            arrival_mid=_q_px(arrival_mid) if arrival_mid > _ZERO else _ZERO,
             avg_exec_px=_ZERO,
             hl_price_is_bp=_ZERO,
             hl_fee_bp=_ZERO,
@@ -2798,6 +3181,13 @@ def _price_single_c293_order(
             timed_out=False,
             reprices=0,
             wait_ms=0,
+            requested_qty=qty,
+            filled_qty=_ZERO,
+            unfilled_qty=qty,
+            fill_ratio=_ZERO,
+            filled_notional_usd=_ZERO,
+            unfilled_notional_usd=order.notional_usd,
+            ioc_cancelled=ioc_cancelled,
         )
 
     if order.notional_usd < MIN_ORDER_USD and not order.is_reduce_only:
@@ -2816,7 +3206,6 @@ def _price_single_c293_order(
 
     m0: Decimal = ev0["mid"]
     side = order.side
-    qty = order.qty
 
     def _finish(
         parts: Sequence[Tuple[Decimal, Decimal, Decimal]],
@@ -2825,16 +3214,26 @@ def _price_single_c293_order(
         timed_out: bool,
         reprices: int,
         last_fill_ts: int,
+        ioc_cancelled: bool,
     ) -> C293PricedOrder:
-        tot_q = sum((q for q, _, _ in parts), _ZERO)
-        if tot_q <= _ZERO:
-            return _reject("ZERO_FILL")
-        avg_px = _q_px(sum((q * p for q, p, _ in parts), _ZERO) / tot_q)
-        avg_fee = _q_bp(sum((q * f for q, _, f in parts), _ZERO) / tot_q)
+        filled_q = _q_qty(sum((q for q, _, _ in parts), _ZERO))
+        unfilled_q = _q_qty(max(qty - filled_q, _ZERO))
+        is_ioc_cancel = bool(ioc_cancelled or unfilled_q > _ZERO)
+        if filled_q <= _ZERO:
+            return _reject(
+                "iocCancelRejected" if is_ioc_cancel else "ZERO_FILL",
+                ioc_cancelled=is_ioc_cancel,
+                arrival_mid=m0,
+            )
+        avg_px = _q_px(sum((q * p for q, p, _ in parts), _ZERO) / filled_q)
+        avg_fee = _q_bp(sum((q * f for q, _, f in parts), _ZERO) / filled_q)
         price_is = _q_bp(Decimal(side) * ((avg_px - m0) / m0) * _BP_DIV)
         hl_tot = _q_bp(price_is + avg_fee)
         comb = _q_bp(hl_tot + fixed_ext_bp)
-        p_share = _q_ratio(passive_qty / tot_q)
+        p_share = _q_ratio(passive_qty / filled_q)
+        fill_ratio = _q_ratio(filled_q / qty) if qty > _ZERO else _ZERO
+        filled_ntl = _q_usd(order.notional_usd * (filled_q / qty)) if qty > _ZERO else _ZERO
+        unfilled_ntl = _q_usd(max(order.notional_usd - filled_ntl, _ZERO))
         return C293PricedOrder(
             order_id=order.order_id,
             arm=order.arm,
@@ -2843,7 +3242,7 @@ def _price_single_c293_order(
             side=side,
             policy=policy,
             on_tape=True,
-            rejection_reason=None,
+            rejection_reason="iocCancelRejected" if is_ioc_cancel else None,
             notional_usd=order.notional_usd,
             arrival_mid=_q_px(m0),
             avg_exec_px=avg_px,
@@ -2853,17 +3252,25 @@ def _price_single_c293_order(
             fixed_external_leg_cost_bp=fixed_ext_bp,
             combined_two_leg_cost_bp=comb,
             passive_share=p_share,
-            full_passive=(passive_qty >= tot_q),
+            full_passive=(unfilled_q == _ZERO and passive_qty >= qty),
             aborted_adverse_drift=aborted,
             timed_out=timed_out,
             reprices=reprices,
             wait_ms=max(0, last_fill_ts - t0),
+            requested_qty=qty,
+            filled_qty=filled_q,
+            unfilled_qty=unfilled_q,
+            fill_ratio=fill_ratio,
+            filled_notional_usd=filled_ntl,
+            unfilled_notional_usd=unfilled_ntl,
+            ioc_cancelled=is_ioc_cancel,
         )
 
-    # Policy 1: IMMEDIATE_IOC (control)
+    # Policy 1: IMMEDIATE_IOC (control, strictly bounded by displayed depth)
     if policy == POLICY_IMMEDIATE_IOC:
-        px = _walk_l2_or_touch(side, qty, ev0, cfg.hl_taker_slip_bp)
-        return _finish([(qty, px, cfg.hl_taker_fee_bp)], _ZERO, False, False, 0, t0)
+        filled_q, px, unfilled_q = _walk_l2_or_touch(side, qty, ev0, cfg.hl_taker_slip_bp)
+        ioc_parts = [(filled_q, px, cfg.hl_taker_fee_bp)] if filled_q > _ZERO else []
+        return _finish(ioc_parts, _ZERO, False, False, 0, t0, unfilled_q > _ZERO)
 
     # Policy 2 & 3 initial placement (strictly causal on ev0 ONLY)
     tick = hl_tick_decimal(m0)
@@ -2884,14 +3291,17 @@ def _price_single_c293_order(
             p_lim = _q_px(ev0["bid"] if side > 0 else ev0["ask"])
             queue_ahead = _q_qty(cfg.queue_frac * touch_sz)
         else:
-            # Queue-selective gate: deep queue on tight spread -> cross immediately
-            px = _walk_l2_or_touch(side, qty, ev0, cfg.hl_taker_slip_bp)
-            return _finish([(qty, px, cfg.hl_taker_fee_bp)], _ZERO, False, False, 0, t0)
+            # Queue-selective gate: deep queue on tight spread -> cross immediately (depth-bounded IOC)
+            filled_q, px, unfilled_q = _walk_l2_or_touch(side, qty, ev0, cfg.hl_taker_slip_bp)
+            ioc_parts = [(filled_q, px, cfg.hl_taker_fee_bp)] if filled_q > _ZERO else []
+            return _finish(ioc_parts, _ZERO, False, False, 0, t0, unfilled_q > _ZERO)
     else:
         # PASSIVE_BOUNDED_FALLBACK: post-only at touch, back of displayed queue
         p_lim = _q_px(ev0["bid"] if side > 0 else ev0["ask"])
         queue_ahead = _q_qty(cfg.queue_frac * touch_sz)
 
+    # Exchange-effective timestamp of active passive quote (strictly > for conservative queue priority)
+    quote_effective_ts_ms = t0
     deadline_ms = t0 + cfg.passive_timeout_ms
     next_requote_ms = t0 + cfg.requote_ms
     remaining = qty
@@ -2900,22 +3310,29 @@ def _price_single_c293_order(
     reprices = 0
     aborted = False
     timed_out = False
+    ioc_cancelled = False
     last_fill_ts = t0
     last_ev = ev0
 
-    # Iterate strictly causal tape events arriving in (t0, deadline_ms]
+    # Iterate strictly causal tape events observed in (t0, deadline_ms]
     end_pos = bisect.bisect_right(arrival_times, deadline_ms)
     for k in range(pos0 + 1, end_pos):
         ev = coin_events[k]
-        last_ev = ev
         ts = ev["arrival_ts_ms"]
+        if ev["event_ts_ms"] >= last_ev["event_ts_ms"]:
+            last_ev = ev
         if remaining <= _ZERO:
             break
 
-        # 1. Conservative fill matching on opposing trade print
+        # 1. Conservative fill matching on opposing trade print executed STRICTLY AFTER quote placement/reprice
         tr_px: Optional[Decimal] = ev["trade_px"]
         tr_sz: Decimal = ev["trade_sz"]
-        if tr_px is not None and tr_sz > _ZERO and _is_opposing_aggressor(side, ev["trade_aggressor"]):
+        if (
+            tr_px is not None
+            and tr_sz > _ZERO
+            and ev["event_ts_ms"] > quote_effective_ts_ms
+            and _is_opposing_aggressor(side, ev["trade_aggressor"])
+        ):
             # Buy resting at p_lim: opposing sells with tr_px <= p_lim can fill
             # Sell resting at p_lim: opposing buys with tr_px >= p_lim can fill
             if (side > 0 and tr_px < p_lim) or (side < 0 and tr_px > p_lim):
@@ -2943,15 +3360,18 @@ def _price_single_c293_order(
         if remaining <= _ZERO:
             break
 
-        # 2. Hard arrival-anchored adverse-drift abort (cuts short-gamma runaway tail)
-        mid_now: Decimal = ev["mid"]
+        # 2. Hard arrival-anchored adverse-drift abort (cuts short-gamma runaway tail, depth-bounded IOC)
+        mid_now: Decimal = last_ev["mid"]
         drift_from_arrival_bp = Decimal(side) * ((mid_now - m0) / m0) * _BP_DIV
         if drift_from_arrival_bp >= cfg.abort_drift_bp:
-            px_abort = _walk_l2_or_touch(side, remaining, ev, cfg.hl_taker_slip_bp)
-            parts.append((remaining, px_abort, cfg.hl_taker_fee_bp))
-            remaining = _ZERO
+            filled_q, px_abort, unfilled_q = _walk_l2_or_touch(side, remaining, last_ev, cfg.hl_taker_slip_bp)
+            if filled_q > _ZERO:
+                parts.append((filled_q, px_abort, cfg.hl_taker_fee_bp))
+                last_fill_ts = ts
+            remaining = unfilled_q
+            if unfilled_q > _ZERO:
+                ioc_cancelled = True
             aborted = True
-            last_fill_ts = ts
             break
 
         # 3. Bounded passive step-up on requote cadence
@@ -2960,37 +3380,46 @@ def _price_single_c293_order(
             drift_from_lim_bp = Decimal(side) * ((mid_now - p_lim) / p_lim) * _BP_DIV
             if drift_from_lim_bp > cfg.reprice_drift_bp:
                 tick_now = hl_tick_decimal(mid_now)
-                if policy == POLICY_QUEUE_SELECTIVE_MAKER and (ev["ask"] - ev["bid"]) > _TWO * tick_now:
-                    cand = _q_px(ev["bid"] + tick_now) if side > 0 else _q_px(ev["ask"] - tick_now)
-                    if (side > 0 and cand < ev["ask"]) or (side < 0 and cand > ev["bid"]):
+                if policy == POLICY_QUEUE_SELECTIVE_MAKER and (last_ev["ask"] - last_ev["bid"]) > _TWO * tick_now:
+                    cand = _q_px(last_ev["bid"] + tick_now) if side > 0 else _q_px(last_ev["ask"] - tick_now)
+                    if (side > 0 and cand < last_ev["ask"]) or (side < 0 and cand > last_ev["bid"]):
                         if cand != p_lim:
                             p_lim = cand
                             queue_ahead = _ZERO
                             reprices += 1
+                            quote_effective_ts_ms = ts
                     else:
-                        want = _q_px(ev["bid"] if side > 0 else ev["ask"])
+                        want = _q_px(last_ev["bid"] if side > 0 else last_ev["ask"])
                         if want != p_lim:
                             p_lim = want
-                            queue_ahead = _q_qty(cfg.queue_frac * (ev["bid_sz"] if side > 0 else ev["ask_sz"]))
+                            queue_ahead = _q_qty(cfg.queue_frac * (last_ev["bid_sz"] if side > 0 else last_ev["ask_sz"]))
                             reprices += 1
+                            quote_effective_ts_ms = ts
                 else:
-                    want = _q_px(ev["bid"] if side > 0 else ev["ask"])
+                    want = _q_px(last_ev["bid"] if side > 0 else last_ev["ask"])
                     if want != p_lim:
                         p_lim = want
-                        queue_ahead = _q_qty(cfg.queue_frac * (ev["bid_sz"] if side > 0 else ev["ask_sz"]))
+                        queue_ahead = _q_qty(cfg.queue_frac * (last_ev["bid_sz"] if side > 0 else last_ev["ask_sz"]))
                         reprices += 1
+                        quote_effective_ts_ms = ts
 
-    # 4. Bounded timeout mandatory taker fallback sweep
-    if remaining > _ZERO:
+    # 4. Bounded timeout mandatory taker fallback sweep (strictly depth-bounded IOC)
+    if remaining > _ZERO and not aborted:
         timed_out = True
         if deadline_ms - last_ev["event_ts_ms"] > cfg.max_bbo_age_ms:
-            return _reject("STALE_DEADLINE_QUOTE")
-        px_fb = _walk_l2_or_touch(side, remaining, last_ev, cfg.hl_taker_slip_bp)
-        parts.append((remaining, px_fb, cfg.hl_taker_fee_bp))
-        remaining = _ZERO
-        last_fill_ts = deadline_ms
+            if not parts:
+                return _reject("STALE_DEADLINE_QUOTE", arrival_mid=m0)
+            ioc_cancelled = True
+        else:
+            filled_q, px_fb, unfilled_q = _walk_l2_or_touch(side, remaining, last_ev, cfg.hl_taker_slip_bp)
+            if filled_q > _ZERO:
+                parts.append((filled_q, px_fb, cfg.hl_taker_fee_bp))
+                last_fill_ts = deadline_ms
+            remaining = unfilled_q
+            if unfilled_q > _ZERO:
+                ioc_cancelled = True
 
-    return _finish(parts, passive_filled, aborted, timed_out, reprices, last_fill_ts)
+    return _finish(parts, passive_filled, aborted, timed_out, reprices, last_fill_ts, ioc_cancelled)
 
 
 def _circular_block_bootstrap_p05(
@@ -3122,12 +3551,7 @@ def evaluate_c293_execution_policies(
         evs.sort(key=lambda e: (e["arrival_ts_ms"], e["event_ts_ms"]))
         per_coin_arrivals[coin_key] = [e["arrival_ts_ms"] for e in evs]
 
-    distinct_days_count = len(distinct_utc_days)
-    tape_span_days = (
-        _q_ratio(Decimal(max_tape_ts - min_tape_ts) / Decimal(MS_PER_DAY))
-        if (min_tape_ts is not None and max_tape_ts is not None and max_tape_ts >= min_tape_ts)
-        else _ZERO
-    )
+    raw_tape_days_count = len(distinct_utc_days)
 
     # Price every order across all 3 registered policies
     priced_by_order: Dict[str, Dict[str, C293PricedOrder]] = {}
@@ -3145,17 +3569,49 @@ def evaluate_c293_execution_policies(
             pr = _price_single_c293_order(order, evs, arrs, pol, cfg)
             per_pol[pol] = pr
             all_priced.append(pr)
-            if not pr.on_tape and pr.rejection_reason:
+            if pr.rejection_reason:
                 _rec_rej(f"ORDER_{pr.rejection_reason}")
         priced_by_order[order.order_id] = per_pol
 
     # Common-set filter: only orders cleanly priced across ALL 3 policies (maker_46_243.py:saving)
-    common_order_ids = [
-        o.order_id
+    common_orders = [
+        o
         for o in orders
         if all(priced_by_order[o.order_id][pol].on_tape for pol in C293_POLICIES)
     ]
+    common_order_ids = [o.order_id for o in common_orders]
     rejected_orders_count = len(orders) - len(common_order_ids)
+
+    # Cohort tape coverage strictly over the evaluated order universe and its decision/execution window
+    cohort_utc_days: set[int] = set()
+    min_cohort_ts: Optional[int] = None
+    max_cohort_ts: Optional[int] = None
+    if common_orders:
+        evaluated_coins = {o.coin for o in common_orders}
+        min_eval_ts = min(o.decision_ts_ms for o in common_orders)
+        max_eval_ts = max(o.decision_ts_ms for o in common_orders)
+        win_start = min_eval_ts - cfg.max_bbo_age_ms
+        win_end = max_eval_ts + cfg.passive_timeout_ms
+        min_eval_day = min_eval_ts // MS_PER_DAY
+        max_eval_day = win_end // MS_PER_DAY
+        for coin_key in evaluated_coins:
+            for ev in per_coin_events.get(coin_key, ()):
+                ev_t = ev["event_ts_ms"]
+                if win_start <= ev_t <= win_end:
+                    ev_day = ev_t // MS_PER_DAY
+                    if min_eval_day <= ev_day <= max_eval_day:
+                        cohort_utc_days.add(ev_day)
+                        if min_cohort_ts is None or ev_t < min_cohort_ts:
+                            min_cohort_ts = ev_t
+                        if max_cohort_ts is None or ev_t > max_cohort_ts:
+                            max_cohort_ts = ev_t
+
+    cohort_coverage_days_count = len(cohort_utc_days)
+    tape_span_days = (
+        _q_ratio(Decimal(max_cohort_ts - min_cohort_ts) / Decimal(MS_PER_DAY))
+        if (min_cohort_ts is not None and max_cohort_ts is not None and max_cohort_ts >= min_cohort_ts)
+        else _ZERO
+    )
 
     # Group common orders by decision cycle (ordered deterministically by earliest decision_ts_ms, then cycle_id)
     cycles_map: Dict[str, List[str]] = {}
@@ -3182,8 +3638,23 @@ def evaluate_c293_execution_policies(
     denom_ann = _PCT_PER_BP * ann_hl_turnover
     req_deficit_bp = _q_bp(hist_deficit_pct / denom_ann) if denom_ann > _ZERO else _ZERO
 
+    ioc_all_records = [priced_by_order[o.order_id][POLICY_IMMEDIATE_IOC] for o in orders]
+    ioc_total_unfilled_ntl = _q_usd(sum((r.unfilled_notional_usd for r in ioc_all_records), _ZERO))
+
     policy_metrics: Dict[str, C293PolicyMetrics] = {}
     for pol_idx, pol in enumerate(C293_POLICIES):
+        all_pol_records = [priced_by_order[o.order_id][pol] for o in orders]
+        tot_req_q = _q_qty(sum((r.requested_qty for r in all_pol_records), _ZERO))
+        tot_fill_q = _q_qty(sum((r.filled_qty for r in all_pol_records), _ZERO))
+        tot_unfill_q = _q_qty(sum((r.unfilled_qty for r in all_pol_records), _ZERO))
+        tot_unfill_ntl = _q_usd(sum((r.unfilled_notional_usd for r in all_pol_records), _ZERO))
+        ioc_cancels = sum(1 for r in all_pol_records if r.ioc_cancelled)
+        mean_fill_ratio = (
+            _q_ratio(sum((r.fill_ratio for r in all_pol_records), _ZERO) / Decimal(len(all_pol_records)))
+            if all_pol_records
+            else _ZERO
+        )
+
         pol_records = [priced_by_order[oid][pol] for oid in common_order_ids]
         n_ord = len(pol_records)
         if n_ord == 0:
@@ -3208,6 +3679,12 @@ def evaluate_c293_execution_policies(
                 required_deficit_bp=req_deficit_bp,
                 historical_deficit_pct=hist_deficit_pct,
                 deficit_covered=False,
+                total_requested_qty=tot_req_q,
+                total_filled_qty=tot_fill_q,
+                total_unfilled_qty=tot_unfill_q,
+                total_unfilled_notional_usd=tot_unfill_ntl,
+                mean_fill_ratio=mean_fill_ratio,
+                ioc_cancelled_orders=ioc_cancels,
             )
             continue
 
@@ -3219,7 +3696,7 @@ def evaluate_c293_execution_policies(
         fp_rate = _q_ratio(Decimal(sum(1 for r in pol_records if r.full_passive)) / n_ord_dec)
         ab_rate = _q_ratio(Decimal(sum(1 for r in pol_records if r.aborted_adverse_drift)) / n_ord_dec)
 
-        # Per-cycle dollar-weighted savings vs IMMEDIATE_IOC (ONLY HL leg moves; Binance saving == 0)
+        # Per-cycle executed-notional-weighted savings vs IMMEDIATE_IOC (ONLY HL leg moves; Binance saving == 0)
         cycle_savings: List[Decimal] = []
         binance_saving_diffs: List[Decimal] = []
         for cid in ordered_cycles:
@@ -3233,8 +3710,9 @@ def evaluate_c293_execution_policies(
                 diff_combined = ioc_rec.combined_two_leg_cost_bp - pol_rec.combined_two_leg_cost_bp
                 diff_bn = ioc_rec.fixed_external_leg_cost_bp - pol_rec.fixed_external_leg_cost_bp
                 binance_saving_diffs.append(diff_bn)
-                num += pol_rec.notional_usd * diff_combined
-                den += pol_rec.notional_usd
+                exec_weight = min(ioc_rec.filled_notional_usd, pol_rec.filled_notional_usd)
+                num += exec_weight * diff_combined
+                den += exec_weight
             if den > _ZERO:
                 cycle_savings.append(num / den)
 
@@ -3268,7 +3746,8 @@ def evaluate_c293_execution_policies(
         covered = (
             pol != POLICY_IMMEDIATE_IOC
             and n_cycles >= cfg.min_decision_cycles
-            and distinct_days_count >= cfg.min_tape_days
+            and cohort_coverage_days_count >= cfg.min_tape_days
+            and tot_unfill_ntl <= ioc_total_unfilled_ntl
             and ann_lb_pct >= hist_deficit_pct
             and lb_cons >= req_deficit_bp
             and beats_ctrl
@@ -3295,6 +3774,12 @@ def evaluate_c293_execution_policies(
             required_deficit_bp=req_deficit_bp,
             historical_deficit_pct=hist_deficit_pct,
             deficit_covered=covered,
+            total_requested_qty=tot_req_q,
+            total_filled_qty=tot_fill_q,
+            total_unfilled_qty=tot_unfill_q,
+            total_unfilled_notional_usd=tot_unfill_ntl,
+            mean_fill_ratio=mean_fill_ratio,
+            ioc_cancelled_orders=ioc_cancels,
         )
 
     # Choose judged challenger policy (pre-registered if specified, else highest conservative LB)
@@ -3309,13 +3794,17 @@ def evaluate_c293_execution_policies(
             else POLICY_PASSIVE_BOUNDED_FALLBACK
         )
 
-    sample_gate_passed = (distinct_days_count >= cfg.min_tape_days) and (n_cycles >= cfg.min_decision_cycles)
+    sample_gate_passed = (
+        (cohort_coverage_days_count >= cfg.min_tape_days)
+        and (n_cycles >= cfg.min_decision_cycles)
+    )
     judged_m = policy_metrics[judged_policy]
 
     if not sample_gate_passed:
         verdict = VERDICT_INSUFFICIENT_SAMPLE
         verdict_reason = (
-            f"FAIL_CLOSED sample gate: observed {distinct_days_count}/{cfg.min_tape_days} distinct tape days "
+            f"FAIL_CLOSED sample gate: observed {cohort_coverage_days_count}/{cfg.min_tape_days} "
+            f"cohort coverage days (raw_tape_days={raw_tape_days_count}) "
             f"and {n_cycles}/{cfg.min_decision_cycles} decision cycles."
         )
     elif judged_m.deficit_covered:
@@ -3323,7 +3812,7 @@ def evaluate_c293_execution_policies(
         verdict_reason = (
             f"{judged_policy} conservative lower-bound saving {judged_m.conservative_lower_bound_bp} bp "
             f"({judged_m.annual_saving_lower_bound_pct}%/yr) covers full {resolved_arm} deficit "
-            f"{hist_deficit_pct}%/yr ({req_deficit_bp} bp) over {distinct_days_count} days and {n_cycles} cycles "
+            f"{hist_deficit_pct}%/yr ({req_deficit_bp} bp) over {cohort_coverage_days_count} cohort days and {n_cycles} cycles "
             f"(OFFLINE_RESEARCH_CANDIDATE — authorizes forward paper book only, NEVER live capital)."
         )
     else:
@@ -3354,7 +3843,9 @@ def evaluate_c293_execution_policies(
         common_orders_priced=len(common_order_ids),
         rejected_orders=rejected_orders_count,
         rejection_counts=rejection_counts,
-        distinct_tape_days=distinct_days_count,
+        distinct_tape_days=cohort_coverage_days_count,
+        cohort_coverage_days=cohort_coverage_days_count,
+        raw_tape_days=raw_tape_days_count,
         tape_span_days=tape_span_days,
         decision_cycles=n_cycles,
         min_tape_days_required=cfg.min_tape_days,
@@ -3564,7 +4055,7 @@ def _build_default_c243_fixture(
         )
 
         # Populate matching causal tape around every bar's decision_ts_ms
-        for coin, px in (("ETH", eth), ("SOL", sol)):
+        for coin, px, touch_sz in (("ETH", eth, Decimal("20")), ("SOL", sol, Decimal("100"))):
             hs = _q_px(px * Decimal("0.0004"))  # 4 bp half-spread (8 bp full spread > 2 ticks)
             bid = _q_px(px - hs)
             ask = _q_px(px + hs)
@@ -3575,8 +4066,8 @@ def _build_default_c243_fixture(
                     arrival_ts_ms=arr_ts,
                     bid=bid,
                     ask=ask,
-                    bid_sz=Decimal("20"),
-                    ask_sz=Decimal("20"),
+                    bid_sz=touch_sz,
+                    ask_sz=touch_sz,
                 )
             )
             # Subsequent opposing prints within 60s with cycle-varying drift so BOTH
@@ -3592,8 +4083,8 @@ def _build_default_c243_fixture(
                     arrival_ts_ms=arr_ts + 20_000,
                     bid=_q_px(bid + drift_adj),
                     ask=_q_px(ask + drift_adj),
-                    bid_sz=Decimal("20"),
-                    ask_sz=Decimal("20"),
+                    bid_sz=touch_sz,
+                    ask_sz=touch_sz,
                     trade_px=trade_bid,
                     trade_sz=Decimal("500"),
                     trade_aggressor="A",
@@ -3606,8 +4097,8 @@ def _build_default_c243_fixture(
                     arrival_ts_ms=arr_ts + 40_000,
                     bid=_q_px(bid + drift_adj),
                     ask=_q_px(ask + drift_adj),
-                    bid_sz=Decimal("20"),
-                    ask_sz=Decimal("20"),
+                    bid_sz=touch_sz,
+                    ask_sz=touch_sz,
                     trade_px=trade_ask,
                     trade_sz=Decimal("500"),
                     trade_aggressor="B",
@@ -3620,8 +4111,8 @@ def _build_default_c243_fixture(
                     arrival_ts_ms=arr_ts + 290_000,
                     bid=_q_px(bid + drift_adj),
                     ask=_q_px(ask + drift_adj),
-                    bid_sz=Decimal("20"),
-                    ask_sz=Decimal("20"),
+                    bid_sz=touch_sz,
+                    ask_sz=touch_sz,
                 )
             )
 
@@ -4163,6 +4654,8 @@ def build_execution_revival_summary(
             "verdict": c243_eval.verdict,
             "verdict_reason": c243_eval.verdict_reason,
             "distinct_tape_days": c243_eval.distinct_tape_days,
+            "cohort_coverage_days": c243_eval.cohort_coverage_days,
+            "raw_tape_days": c243_eval.raw_tape_days,
             "decision_cycles": c243_eval.decision_cycles,
             "sample_gate_passed": c243_eval.sample_gate_passed,
             "judged_policy": c243_eval.judged_policy,
@@ -4177,6 +4670,8 @@ def build_execution_revival_summary(
             "verdict": c46_eval.verdict,
             "verdict_reason": c46_eval.verdict_reason,
             "distinct_tape_days": c46_eval.distinct_tape_days,
+            "cohort_coverage_days": c46_eval.cohort_coverage_days,
+            "raw_tape_days": c46_eval.raw_tape_days,
             "decision_cycles": c46_eval.decision_cycles,
             "sample_gate_passed": c46_eval.sample_gate_passed,
             "judged_policy": c46_eval.judged_policy,
