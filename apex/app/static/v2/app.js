@@ -152,7 +152,7 @@ function load(path, params) {
   INFLIGHT[k] = p;
   return p;
 }
-const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000, "/api/arsenal": 60000, "/api/options": 60000 };
+const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000, "/api/arsenal": 60000, "/api/options": 60000, "/api/venues/connectivity": 30000, "/api/predictions": 60000 };
 function ensure(path, params) {                           // ask the PC again when the answer is older than its age limit
   const k = keyOf(path, params), d = DATA[k];
   if (INFLIGHT[k] || document.hidden) return;
@@ -487,7 +487,7 @@ const SECTIONS = [
   { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal", group: "COMMAND" },
   { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", group: "EXECUTION", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
-  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["arsenal", "Prime stack and arsenal"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
+  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["arsenal", "Prime stack and arsenal"], ["predictions", "Predictions and performance"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
   { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits"], ["warroom", "War room"]] },
   { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", group: "PLATFORM", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
@@ -502,7 +502,7 @@ const SECONDARY_TABS = {
   trade: ["testnet", "models"],
   markets: ["memes", "outcomes"],
   strategies: ["runners", "forward", "papers", "statarb", "fund", "copy"],
-  treasury: ["portfolio", "venues"],
+  treasury: ["portfolio"],
   system: ["logs", "control", "docs", "guide"],
 };
 const tabsOf = (s) => (s.tabs || []).filter(([k]) => !(VIEWER && (OWNER_TABS[s.id] || []).includes(k)));
@@ -634,7 +634,7 @@ const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", 
 // ---------------------------------------------------------------- Home: how is the fund
 PAGES.home = {
   needs(R) {
-    const n = [["/api/overview"], ["/api/desk"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"], ["/api/cockpit"]];
+    const n = [["/api/overview"], ["/api/desk"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"], ["/api/cockpit"], ["/api/venues/connectivity"]];
     if (growthNeeded()) n.push(["/api/attention"]);
     if (!VIEWER) n.push(["/api/audit", { n: 40 }]);
     const tn = tnName();
@@ -700,10 +700,15 @@ function needsHtml() {
     : `<div class="muted">Nothing waits for you.</div>${src("Status check, flags and notices", om.at, om.cached)}`;
 }
 function venuesHtml() {
-  const dk = D("/api/desk"), mn = D("/api/mainnet"), a2 = D("/api/apex2"), rr = runnerRows();
+  const dk = D("/api/desk"), mn = D("/api/mainnet"), a2 = D("/api/apex2"), rr = runnerRows(), vc = D("/api/venues/connectivity");
+  const L = dk ? (dk.live || {}) : {};
+  if (vc && typeof window !== "undefined" && window.ApexVenueHub && typeof window.ApexVenueHub.renderCompactVenueGrid === "function") {
+    const deskState = dk ? { mainnet_armed: !!dk.mainnet_armed, live: { ok: L.ok, error: L.error } } : {};
+    return window.ApexVenueHub.renderCompactVenueGrid(vc, deskState) + src("4-Layer Venue Connectivity & Desk", M("/api/venues/connectivity").at || M("/api/desk").at, M("/api/venues/connectivity").cached);
+  }
   const tiles = [];
   if (dk) {
-    const e = dk.engine || {}, L = dk.live || {};
+    const e = dk.engine || {};
     tiles.push(`<div class="venue"><b>Hyperliquid testnet</b>${L.ok ? pill(`Trading · ${dk.testnet_runner || "?"}`, "ok") : pill("Not read", "bad")}<span class="small muted">${e.status ? `Last pass ${esc(e.status)} ${ago(tms(e.at))}` : esc(L.error || "")}</span></div>`);
     const rd = dk.mainnet_readiness;
     tiles.push(`<div class="venue"><b>Hyperliquid mainnet</b>${dk.mainnet_armed ? pill("Armed: real money", "bad") : pill(`Not armed${mn && mn.config && isNum(mn.config.cap_usd) ? " · " + usd(mn.config.cap_usd) + " cap" : ""}`, "warn")}<span class="small muted">${rd ? `${rd.green} of ${rd.total} go-live checks green` : ""}</span></div>`);
@@ -918,6 +923,7 @@ PAGES.strategies = {
   needs(R) {
     const n = [["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []);
     if (!R.tab || R.tab === "arsenal") n.push(["/api/arsenal"]);
+    if (R.tab === "predictions") n.push(["/api/predictions"]);
     if (R.tab === "studio") n.push(["/api/sim-studio"]);
     if (R.tab === "runners") { const nm = (R.rest || [])[0]; n.push(["/api/runners"], ["/api/overview"]); if (nm) n.push(["/api/runner", { name: nm }]); }
     if (R.tab === "forward") n.push(["/api/health"], ["/api/overview"]);
@@ -929,6 +935,7 @@ PAGES.strategies = {
   },
   render(R) {
     if (!R.tab || R.tab === "arsenal") return arsenalHtml();
+    if (R.tab === "predictions") return predictionsHtml();
     if (R.tab === "studio") return simStudioHtml();
     if (R.tab === "research") return researchHtml();
     if (R.tab === "stacks") return stacksHtml();
@@ -1202,7 +1209,7 @@ function clockProt(a2, a2m) {
 
 // ---------------------------------------------------------------- Treasury: where is the money
 PAGES.treasury = {
-  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"]] : (R.tab === "desk" || R.tab === "licensing") ? [["/api/apex2"], ["/api/mainnet"]]
+  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"], ["/api/venues/connectivity"]] : (R.tab === "desk" || R.tab === "licensing") ? [["/api/apex2"], ["/api/mainnet"]]
     : R.tab === "golive" ? [["/api/mainnet"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/portfolio"]]
     : [["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
@@ -1268,21 +1275,21 @@ function checklistHtml(a2) {
     ${src("Mainnet config, venue profiles and state files", m.at, m.cached)}`;
 }
 function venuesPage() {
-  const a2 = D("/api/apex2"), m = M("/api/apex2");
-  if (!a2) return `<div class="card">${failNote("/api/apex2", null, "the venue profiles")}</div>`;
+  const a2 = D("/api/apex2"), m = M("/api/apex2"), vc = D("/api/venues/connectivity");
+  if (!a2 && !vc) return `<div class="card">${failNote("/api/apex2", null, "the venue profiles")}</div>`;
   const unv = (v, field, html) => html + ((v.unverified || []).includes(field) ? `<span class="chip-unv" title="Not yet confirmed in the account: check before money moves">unverified</span>` : "");
   const carry = (v) => v.carry === "funding" ? (isNum(v.interval_h) ? `funding every ${v.interval_h} h` : "funding") : v.carry === "swap" ? `daily swap${isNum(v.triple_swap_weekday) ? `, triple on ${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][v.triple_swap_weekday]}` : ""}` : esc(v.carry || "none");
   const cost = (v) => isNum(v.commission_per_lot_side) ? `$${num(v.commission_per_lot_side, 2)} a lot a side` : `${num(v.taker_bp, 1)} / ${num(v.maker_bp, 1)} bp`;
-  return `<div class="row"><section class="card full"><h2>Venue profiles <span class="aside">${src("Venue profiles and market calendar", m.at, m.cached)}</span></h2>${tbl([
+  const hubBlock = vc ? `<div class="row"><section class="card full arsenal-shell-card"><div id="treasury-venue-hub" class="arsenal-host"></div></section></div>` : "";
+  return `${hubBlock}<div class="row"><section class="card full"><h2>Venue profiles <span class="aside">${src("Venue profiles and market calendar", m.at, m.cached)}</span></h2>${tbl([
     { h: "Venue", f: (v) => `<b>${esc(v.label)}</b><div class="small muted">${esc((v.kinds || []).join(", "))}</div>` },
     { h: "Carry is paid", f: (v) => unv(v, v.carry === "swap" ? "triple_swap_weekday" : "interval_h", carry(v)) },
     { h: "Trading cost", tip: "Taker / maker fee in basis points (1 bp = 0.01%), or commission per lot", f: (v) => unv(v, "taker_bp", cost(v)) },
     { h: "Open now", f: (v) => (v.now ? `${v.now.open ? pill("open", "ok") : pill("closed", "warn")} <span class="small muted">${esc(v.now.why || "")}</span>` : DASH) },
     { h: "Order path", tip: "live: APEX can send orders there; none: no account connected", f: (v) => pill(v.order_path, v.order_path === "live" ? "ok" : "") },
-    { h: "Notes", f: (v) => `<span class="small soft">${esc(v.notes || "")}</span>` }], a2.venues || [])}
+    { h: "Notes", f: (v) => `<span class="small soft">${esc(v.notes || "")}</span>` }], (a2 && a2.venues) || [])}
     <span class="small muted">Fields marked unverified are confirmed in each account before money moves.</span></section></div>
-    <div class="row"><section class="card">${checklistHtml(a2)}</section>
-    <section class="card"><h2>Connected now</h2>${(a2.venues || []).map((v) => line(esc(v.label), v.order_path === "live" ? pill("connected", "ok") : pill("not connected"))).join("")}</section></div>`;
+    <div class="row"><section class="card full">${a2 ? checklistHtml(a2) : failNote("/api/apex2", null, "the setup checklist")}</section></div>`;
 }
 
 // ---------------------------------------------------------------- System: is everything running
@@ -1679,7 +1686,7 @@ function mountCharts() {
   }
 }
 
-const WOW_CTRLS = { ticker: null, constellation: null, riskDial: null, regimeRibbon: null, waterfall: null, liqMagnet: null, admin: null, arsenal: null, options: null };
+const WOW_CTRLS = { ticker: null, constellation: null, riskDial: null, regimeRibbon: null, waterfall: null, liqMagnet: null, admin: null, arsenal: null, options: null, predictions: null, cockpitVenueHub: null, treasuryVenueHub: null };
 
 function workspaceBarHtml() {
   if (typeof window === "undefined" || !window.ApexWidgets || typeof window.ApexWidgets.renderWorkspaceBar !== "function") return "";
@@ -1713,9 +1720,10 @@ function cockpitHtml() {
   return `${wsBar ? `<div class="row"><section class="card full wow-ws-card">${wsBar}</section></div>` : ""}
     <div class="row">${briefCardHtml(false)}</div>
     <div class="row">
-      <section class="card full"><h2>Multi-Venue Constellation <span class="aside">${src("Venue network & funding topology", ckm.at, ckm.cached)}</span></h2>
-        <div class="cockpit-canvas-wrap"><canvas id="ck-constellation" class="cockpit-canvas" width="960" height="420" aria-label="Multi-venue constellation network"></canvas></div></section>
+      <section class="card full"><h2>Multi-Venue Constellation · 3-Tier Execution Topology <span class="aside"><span class="small muted">Click any venue card to inspect 4-layer connectivity below</span> ${src("Venue network & funding topology", ckm.at, ckm.cached)}</span></h2>
+        <div class="cockpit-canvas-wrap"><canvas id="ck-constellation" class="cockpit-canvas" width="980" height="490" aria-label="Multi-venue constellation 3-tier execution topology"></canvas></div></section>
     </div>
+    <div class="row"><section class="card full arsenal-shell-card"><div id="cockpit-venue-hub" class="arsenal-host"></div></section></div>
     <div class="row wow-two-col">
       <section class="card"><h2>Portfolio Risk Dial & Crisis Survival <span class="aside">${pill(moneyWord(), "info")}</span></h2>
         <div class="cockpit-canvas-wrap"><canvas id="ck-risk-dial" class="cockpit-canvas" width="680" height="310" aria-label="Portfolio risk gauge dial and stress survival"></canvas></div></section>
@@ -1741,6 +1749,12 @@ function optionsSurfaceHtml() {
   const op = D("/api/options");
   if (!op) return `<div class="card">${failNote("/api/options", null, "the live SVI options surface")}</div>`;
   return `<section class="card full arsenal-shell-card"><div id="options-surface-host" class="arsenal-host"></div></section>`;
+}
+
+function predictionsHtml() {
+  const pr = D("/api/predictions");
+  if (!pr) return `<div class="card">${failNote("/api/predictions", null, "the live predictions and performance hub")}</div>`;
+  return `<section class="card full arsenal-shell-card"><div id="predictions-host" class="arsenal-host"></div></section>`;
 }
 
 function warRoomHtml() {
@@ -1798,9 +1812,30 @@ function mountWowWidgets(R) {
     const ck = D("/api/cockpit");
     if (ck) {
       const cvConst = $("#ck-constellation", view);
+      const vhHost = $("#cockpit-venue-hub", view);
+      const vcData = ck.venue_connectivity || D("/api/venues/connectivity");
+      if (vhHost && vcData && window.ApexVenueHub && typeof window.ApexVenueHub.mountVenueHub === "function") {
+        if (WOW_CTRLS.cockpitVenueHub && WOW_CTRLS.cockpitVenueHub._el === vhHost) WOW_CTRLS.cockpitVenueHub.update(vcData);
+        else {
+          if (WOW_CTRLS.cockpitVenueHub && WOW_CTRLS.cockpitVenueHub.destroy) WOW_CTRLS.cockpitVenueHub.destroy();
+          WOW_CTRLS.cockpitVenueHub = window.ApexVenueHub.mountVenueHub(vhHost, vcData, { theme: UI.themeId });
+          if (WOW_CTRLS.cockpitVenueHub) WOW_CTRLS.cockpitVenueHub._el = vhHost;
+        }
+      }
       if (cvConst) {
         if (WOW_CTRLS.constellation && WOW_CTRLS.constellation._el === cvConst) WOW_CTRLS.constellation.update(ck.constellation);
-        else { if (WOW_CTRLS.constellation && WOW_CTRLS.constellation.destroy) WOW_CTRLS.constellation.destroy(); WOW_CTRLS.constellation = window.ApexCockpit.renderVenueConstellation(cvConst, ck.constellation, { theme: UI.themeId }); if (WOW_CTRLS.constellation) WOW_CTRLS.constellation._el = cvConst; }
+        else {
+          if (WOW_CTRLS.constellation && WOW_CTRLS.constellation.destroy) WOW_CTRLS.constellation.destroy();
+          WOW_CTRLS.constellation = window.ApexCockpit.renderVenueConstellation(cvConst, ck.constellation, {
+            theme: UI.themeId,
+            onSelect: (vid) => {
+              if (!WOW_CTRLS.cockpitVenueHub || !vid) return;
+              const match = vcData && Array.isArray(vcData.venues) && vcData.venues.find((x) => x.id === vid || x.constellation_id === vid);
+              WOW_CTRLS.cockpitVenueHub.selectVenue(match ? match.id : vid);
+            },
+          });
+          if (WOW_CTRLS.constellation) WOW_CTRLS.constellation._el = cvConst;
+        }
       }
       const cvDial = $("#ck-risk-dial", view);
       if (cvDial) {
@@ -1836,12 +1871,12 @@ function mountWowWidgets(R) {
     if (wr) {
       const cvWf = $("#wr-waterfall", view);
       if (cvWf) {
-        if (WOW_CTRLS.waterfall && WOW_CTRLS.waterfall._el === cvWf) WOW_CTRLS.waterfall.update(wr.pnl_waterfall);
+        if (WOW_CTRLS.waterfall && WOW_CTRLS.waterfall._el === cvWf && typeof WOW_CTRLS.waterfall.update === "function") WOW_CTRLS.waterfall.update(wr.pnl_waterfall);
         else { if (WOW_CTRLS.waterfall && WOW_CTRLS.waterfall.destroy) WOW_CTRLS.waterfall.destroy(); WOW_CTRLS.waterfall = window.ApexWarRoom.renderPnlWaterfall(cvWf, wr.pnl_waterfall, { theme: UI.themeId }); if (WOW_CTRLS.waterfall) WOW_CTRLS.waterfall._el = cvWf; }
       }
       const cvLiq = $("#wr-liq-magnet", view);
       if (cvLiq) {
-        if (WOW_CTRLS.liqMagnet && WOW_CTRLS.liqMagnet._el === cvLiq) WOW_CTRLS.liqMagnet.update(wr.liquidation_clusters);
+        if (WOW_CTRLS.liqMagnet && WOW_CTRLS.liqMagnet._el === cvLiq && typeof WOW_CTRLS.liqMagnet.update === "function") WOW_CTRLS.liqMagnet.update(wr.liquidation_clusters);
         else { if (WOW_CTRLS.liqMagnet && WOW_CTRLS.liqMagnet.destroy) WOW_CTRLS.liqMagnet.destroy(); WOW_CTRLS.liqMagnet = window.ApexWarRoom.renderLiquidationMagnetBar(cvLiq, wr.liquidation_clusters, { theme: UI.themeId, orientation: "vertical" }); if (WOW_CTRLS.liqMagnet) WOW_CTRLS.liqMagnet._el = cvLiq; }
       }
     }
@@ -1879,6 +1914,30 @@ function mountWowWidgets(R) {
         if (WOW_CTRLS.options && WOW_CTRLS.options.destroy) WOW_CTRLS.options.destroy();
         WOW_CTRLS.options = window.ApexArsenal.mountOptionsView(host, op, { theme: UI.themeId });
         if (WOW_CTRLS.options) WOW_CTRLS.options._el = host;
+      }
+    }
+  }
+  // 8. Live Predictions, On-Disk Forward Desk & Multi-Stack Equity/Correlation Telemetry (Strategies > Predictions and performance)
+  if (R && R.sec === "strategies" && R.tab === "predictions" && window.ApexPredictions && typeof window.ApexPredictions.mountPredictionsView === "function") {
+    const pr = D("/api/predictions"), host = $("#predictions-host", view);
+    if (pr && host) {
+      if (WOW_CTRLS.predictions && WOW_CTRLS.predictions._el === host) WOW_CTRLS.predictions.update(pr);
+      else {
+        if (WOW_CTRLS.predictions && WOW_CTRLS.predictions.destroy) WOW_CTRLS.predictions.destroy();
+        WOW_CTRLS.predictions = window.ApexPredictions.mountPredictionsView(host, pr, { theme: UI.themeId });
+        if (WOW_CTRLS.predictions) WOW_CTRLS.predictions._el = host;
+      }
+    }
+  }
+  // 9. Treasury > Venues and accounts — 4-Layer Multi-Venue Connectivity Command Center
+  if (R && R.sec === "treasury" && R.tab === "venues" && window.ApexVenueHub && typeof window.ApexVenueHub.mountVenueHub === "function") {
+    const vc = D("/api/venues/connectivity"), host = $("#treasury-venue-hub", view);
+    if (vc && host) {
+      if (WOW_CTRLS.treasuryVenueHub && WOW_CTRLS.treasuryVenueHub._el === host) WOW_CTRLS.treasuryVenueHub.update(vc);
+      else {
+        if (WOW_CTRLS.treasuryVenueHub && WOW_CTRLS.treasuryVenueHub.destroy) WOW_CTRLS.treasuryVenueHub.destroy();
+        WOW_CTRLS.treasuryVenueHub = window.ApexVenueHub.mountVenueHub(host, vc, { theme: UI.themeId });
+        if (WOW_CTRLS.treasuryVenueHub) WOW_CTRLS.treasuryVenueHub._el = host;
       }
     }
   }
@@ -3270,7 +3329,9 @@ function cmdItems() {
   }
   // Bloomberg-style quick institutional commands
   if (!VIEWER) out.push({ label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
-  out.push({ label: "APEX PRIME v3 SUPER-STACK & 35-ENGINE ARSENAL", hint: "PRIME · 10-pillar · 35 engines", go: "#/strategies/arsenal" });
+  out.push({ label: "APEX PRIME v3 SUPER-STACK & 75-ENGINE ARSENAL", hint: "PRIME · 10-pillar · 75 engines", go: "#/strategies/arsenal" });
+  out.push({ label: "LIVE PREDICTIONS, FORWARD DESK & EQUITY CURVES", hint: "PRED · 9 live feeds · 12x12 corr", go: "#/strategies/predictions" });
+  out.push({ label: "MULTI-VENUE CONSTELLATION & 4-LAYER CONNECTIVITY HUB", hint: "VENUES · 11 links · DATA/ADAPTER/AUTH/EXEC", go: "#/treasury/venues" });
   out.push({ label: "SVI OPTIONS VOL SURFACE & TAIL-CRASH INSURANCE", hint: "OPT · 30D/90D SVI · $0 principal", go: "#/markets/options" });
   out.push({ label: "PRO TERMINAL (Chart + Watchlist + Arb)", hint: "TERM · g p", go: "#/terminal" });
   out.push({ label: "VISUAL INTELLIGENCE COCKPIT (Constellation + Regime DNA)", hint: "COCKPIT · 5s brief", go: "#/home/cockpit" });

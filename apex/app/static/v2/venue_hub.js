@@ -1,0 +1,696 @@
+/* APEX Terminal — Live 4-Layer Multi-Venue Connectivity Hub (window.ApexVenueHub).
+   Obsidian-Glass institutional diagnostics across all 11 execution, data, options, macro & DeFi venues.
+   Strict invariants:
+     - 100% CSP 'self' compliant: ZERO external URLs, ZERO remote hosts, ZERO network calls,
+       ZERO inline scripts, ZERO inline DOM event handlers, ZERO dynamic code execution.
+     - Full HTML entity escaping via esc() on every interpolated string + strict hash route validation.
+     - WeakMap mount lifecycle registry for deterministic listener cleanup on remount or destroy().
+     - Zero horizontal overflow at 390px mobile and 1280px desktop; >= 44px touch targets; WCAG >= 4.5:1.
+     - Works identically in modern browsers and headless Node VM. */
+(function (root) {
+  "use strict";
+
+  const MOUNT_REGISTRY = new WeakMap();
+  const SAFE_HASH_ROUTE_RE = /^#\/[a-z0-9/_-]+$/i;
+
+  const FILTER_CHIPS = Object.freeze([
+    { id: "ALL", label: "All Venues" },
+    { id: "ACTIVE", label: "Active Core" },
+    { id: "CEX", label: "CEX Liquidity" },
+    { id: "OPTIONS_MACRO", label: "Options & Macro" },
+    { id: "DEFI_MEV", label: "DeFi & MEV" },
+  ]);
+
+  const PIPELINE_LAYERS = Object.freeze([
+    { key: "data_feed", short: "DATA", letter: "D", title: "Data Feed" },
+    { key: "adapter_engine", short: "ADAPTER", letter: "A", title: "Adapter Engine" },
+    { key: "auth_custody", short: "AUTH", letter: "K", title: "Auth & Custody" },
+    { key: "execution_path", short: "EXEC", letter: "E", title: "Execution Path" },
+  ]);
+
+  const LAYER_STYLE = Object.freeze({
+    LIVE: Object.freeze({ fg: "#d6fb3e", bg: "#1d2a0c", bar: "#d6fb3e", pill: "ok" }),
+    READY: Object.freeze({ fg: "#38e8d6", bg: "#0e2624", bar: "#38e8d6", pill: "info" }),
+    STAGED: Object.freeze({ fg: "#9cc3ff", bg: "#0f1a2a", bar: "#9cc3ff", pill: "info" }),
+    DEGRADED: Object.freeze({ fg: "#ffcf70", bg: "#2a2410", bar: "#ffcf70", pill: "warn" }),
+    OFFLINE: Object.freeze({ fg: "#8d9686", bg: "#1a1d19", bar: "#3a4036", pill: "" }),
+  });
+
+  const TONE_BEACON = Object.freeze({
+    ok: "#d6fb3e",
+    info: "#38e8d6",
+    warn: "#ffcf70",
+    muted: "#8d9686",
+  });
+
+  /* ------------------------------------------------------------------ pure safety & format helpers */
+  function esc(val) {
+    if (val === null || val === undefined) return "";
+    return String(val).replace(/[&<>"'`]/g, function (ch) {
+      if (ch === "&") return "&amp;";
+      if (ch === "<") return "&lt;";
+      if (ch === ">") return "&gt;";
+      if (ch === '"') return "&quot;";
+      if (ch === "'") return "&#39;";
+      return "&#96;";
+    });
+  }
+
+  function safeRoute(raw, fallback) {
+    const s = String(raw || "").trim();
+    if (SAFE_HASH_ROUTE_RE.test(s)) return s;
+    return fallback || "#/treasury/venues";
+  }
+
+  function toNum(v, fallback) {
+    if (typeof v === "boolean" || v === null || v === undefined || v === "") return fallback;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function fmtInt(v) {
+    const n = toNum(v, NaN);
+    if (!Number.isFinite(n)) return "0";
+    return Math.round(n).toLocaleString("en-US");
+  }
+
+  function fmtAge(sec) {
+    const n = toNum(sec, NaN);
+    if (!Number.isFinite(n) || n < 0) return "unrecorded";
+    if (n < 60) return Math.round(n) + "s ago";
+    if (n < 3600) return Math.round(n / 60) + "m ago";
+    return (n / 3600).toFixed(1) + "h ago";
+  }
+
+  function fmtFees(tel) {
+    if (!tel || typeof tel !== "object") return "Schedule pending";
+    const tk = toNum(tel.taker_bp, NaN);
+    const mk = toNum(tel.maker_bp, NaN);
+    if (Number.isFinite(tk) && Number.isFinite(mk)) {
+      return tk.toFixed(tk < 1 ? 2 : 1) + " / " + mk.toFixed(mk < 1 ? 2 : 1) + " bp";
+    }
+    return "Schedule pending";
+  }
+
+  function normLayerState(layer) {
+    const raw = layer && typeof layer === "object" ? String(layer.state || "OFFLINE").toUpperCase() : "OFFLINE";
+    return Object.prototype.hasOwnProperty.call(LAYER_STYLE, raw) ? raw : "OFFLINE";
+  }
+
+  function normTone(tone) {
+    const t = String(tone || "muted").toLowerCase();
+    return Object.prototype.hasOwnProperty.call(TONE_BEACON, t) ? t : "muted";
+  }
+
+  function pillClassForTone(tone) {
+    const t = normTone(tone);
+    if (t === "ok") return "ok";
+    if (t === "info") return "info";
+    if (t === "warn") return "warn";
+    return "";
+  }
+
+  function readDataAttr(target, attrName) {
+    let el = target;
+    let depth = 0;
+    while (el && depth < 10) {
+      if (typeof el.getAttribute === "function") {
+        const val = el.getAttribute(attrName);
+        if (val !== null && val !== undefined && val !== "") return val;
+      }
+      el = el.parentElement || el.parentNode || null;
+      depth++;
+    }
+    return "";
+  }
+
+  function matchesFilter(venue, filterId) {
+    const f = String(filterId || "ALL").toUpperCase();
+    if (f === "ALL") return true;
+    const tier = String((venue && venue.tier) || "").toUpperCase();
+    if (f === "ACTIVE") {
+      const dfState = normLayerState(venue && venue.pipeline && venue.pipeline.data_feed);
+      return tier === "ACTIVE" || Boolean(venue && venue.live_order_capable) || dfState === "LIVE";
+    }
+    return tier === f;
+  }
+
+  function filterVenues(venues, filterId) {
+    const list = Array.isArray(venues) ? venues.filter(function (v) { return v && typeof v === "object" && v.id; }) : [];
+    return list.filter(function (v) { return matchesFilter(v, filterId); });
+  }
+
+  /* ------------------------------------------------------------------ 1. Pipeline Architecture Banner */
+  function renderArchitectureBanner(summary, venues) {
+    const s = summary && typeof summary === "object" ? summary : {};
+    const totalV = toNum(s.total_venues, venues.length);
+    const liveFeeds = toNum(s.live_data_feeds, 0);
+    const verAdapters = toNum(s.verified_adapter_venues, 0);
+    const totalLoc = toNum(s.total_verified_loc, 0);
+    const liveExec = toNum(s.live_execution_venues, 0);
+    const armed = s.mainnet_armed === true;
+    const ccxtN = toNum(s.ccxt_indexed_count, 108);
+    const spreadsN = toNum(s.active_spread_routes, 0);
+
+    const svgBanner =
+      '<svg viewBox="0 0 880 68" role="img" aria-label="4-layer venue connectivity architecture: Data Feed, Adapter Engine, Auth and Custody, Execution Path" ' +
+      'style="width:100%;max-width:100%;height:auto;display:block;">' +
+        '<rect x="2" y="8" width="194" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
+        '<rect x="2" y="8" width="4" height="52" rx="2" fill="#d6fb3e"/>' +
+        '<text x="18" y="29" fill="#d6fb3e" font-size="10.5" font-weight="700" font-family="monospace">01 · DATA FEED</text>' +
+        '<text x="18" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(liveFeeds)) + ' live / ' + esc(fmtInt(totalV)) + ' venues</text>' +
+        '<path d="M202 34 L224 34 M218 28 L225 34 L218 40" fill="none" stroke="#38e8d6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<rect x="230" y="8" width="194" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
+        '<rect x="230" y="8" width="4" height="52" rx="2" fill="#38e8d6"/>' +
+        '<text x="246" y="29" fill="#38e8d6" font-size="10.5" font-weight="700" font-family="monospace">02 · ADAPTER ENGINE</text>' +
+        '<text x="246" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(verAdapters)) + '/' + esc(fmtInt(totalV)) + ' · ' + esc(fmtInt(totalLoc)) + ' LOC</text>' +
+        '<path d="M430 34 L452 34 M446 28 L453 34 L446 40" fill="none" stroke="#9cc3ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<rect x="458" y="8" width="194" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
+        '<rect x="458" y="8" width="4" height="52" rx="2" fill="#9cc3ff"/>' +
+        '<text x="474" y="29" fill="#9cc3ff" font-size="10.5" font-weight="700" font-family="monospace">03 · AUTH &amp; CUSTODY</text>' +
+        '<text x="474" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">Zero-Withdraw API Lock</text>' +
+        '<path d="M658 34 L680 34 M674 28 L681 34 L674 40" fill="none" stroke="#ffcf70" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<rect x="686" y="8" width="192" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
+        '<rect x="686" y="8" width="4" height="52" rx="2" fill="' + (armed ? "#ffcf70" : "#d6fb3e") + '"/>' +
+        '<text x="702" y="29" fill="' + (armed ? "#ffcf70" : "#d6fb3e") + '" font-size="10.5" font-weight="700" font-family="monospace">04 · EXECUTION PATH</text>' +
+        '<text x="702" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(liveExec)) + ' live · ' + (armed ? "Mainnet ARMED" : "Mainnet Disarmed") + '</text>' +
+      '</svg>';
+
+    const kpis = [
+      { lbl: "Venues Mapped", val: fmtInt(totalV), note: ccxtN + "+ CCXT indexed", tone: "ok" },
+      { lbl: "Live Data Feeds", val: fmtInt(liveFeeds) + " / " + fmtInt(totalV), note: spreadsN + " spread routes", tone: liveFeeds > 0 ? "ok" : "warn" },
+      { lbl: "Verified Adapters", val: fmtInt(verAdapters) + " / " + fmtInt(totalV), note: fmtInt(totalLoc) + " Python LOC", tone: "info" },
+      { lbl: "Live Exec Venues", val: fmtInt(liveExec), note: armed ? "Mainnet ARMED" : "Testnet only · Mainnet disarmed", tone: armed ? "warn" : "ok" },
+    ];
+
+    const kpiHtml = kpis.map(function (k) {
+      const col = TONE_BEACON[k.tone] || "#e4e9dc";
+      return (
+        '<div style="background:var(--raise,#111410);border:1px solid var(--line,#1f241d);border-radius:10px;padding:12px 14px;min-width:0;display:flex;flex-direction:column;gap:4px;">' +
+          '<span style="font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,#8d9686);font-weight:600;">' + esc(k.lbl) + '</span>' +
+          '<strong class="num" style="font-size:20px;line-height:1.15;color:' + col + ';font-family:var(--num,sans-serif);">' + esc(k.val) + '</strong>' +
+          '<span style="font-size:12px;color:var(--soft,#a3ad9b);overflow-wrap:anywhere;">' + esc(k.note) + '</span>' +
+        '</div>'
+      );
+    }).join("");
+
+    return (
+      '<section class="card vh-banner" data-vh="banner" style="background:var(--card,#0d0f0d);border:1px solid var(--line,#1f241d);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%;box-sizing:border-box;">' +
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
+            '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,#e4e9dc);">4-Layer Institutional Venue Connectivity Hub</h2>' +
+            '<span style="font-size:12.5px;color:var(--soft,#a3ad9b);">Read-only live diagnostics across data feeds, verified on-disk Python engines, custody guardrails, and order-path gates.</span>' +
+          '</div>' +
+          '<span class="pill ' + (armed ? "warn" : "ok") + '" style="font-size:11.5px;">' + (armed ? "MAINNET PILOT ARMED" : "READ-ONLY · MAINNET DISARMED") + '</span>' +
+        '</div>' +
+        '<div style="width:100%;overflow:hidden;">' + svgBanner + '</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:10px;width:100%;">' + kpiHtml + '</div>' +
+      '</section>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ 2. 4-Segment Pipeline Micro Bar */
+  function renderFourSegmentBar(pipeline) {
+    const p = pipeline && typeof pipeline === "object" ? pipeline : {};
+    return (
+      '<div class="vh-segbar" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;width:100%;">' +
+      PIPELINE_LAYERS.map(function (L) {
+        const layer = p[L.key] || {};
+        const st = normLayerState(layer);
+        const sty = LAYER_STYLE[st];
+        const tip = L.title + ": " + st + (layer.label ? " (" + layer.label + ")" : "");
+        return (
+          '<div title="' + esc(tip) + '" style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
+            '<div style="height:5px;border-radius:3px;background:' + sty.bar + ';opacity:' + (st === "OFFLINE" ? "0.55" : "0.95") + ';"></div>' +
+            '<span class="mono" style="font-size:10px;line-height:1.1;color:' + (st === "OFFLINE" ? "var(--muted,#8d9686)" : sty.fg) + ';white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
+              esc(L.short) +
+            '</span>' +
+          '</div>'
+        );
+      }).join("") +
+      '</div>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ 3. Venue Card */
+  function renderVenueCard(venue, isSelected) {
+    const tel = venue.telemetry && typeof venue.telemetry === "object" ? venue.telemetry : {};
+    const tone = normTone(venue.status_tone);
+    const beacon = TONE_BEACON[tone];
+    const coins = toNum(tel.coins, 0);
+    const freshTxt = tel.feed_fresh
+      ? (coins > 0 ? fmtInt(coins) + " coins · fresh" : "feed live")
+      : (coins > 0 ? fmtInt(coins) + " coins · stale" : "no live tape");
+    const feeUnverifiedChip = tel.fee_verified === false
+      ? '<span class="chip-unv" title="Base public fee tier not verified in account" style="font-size:10px;font-weight:700;color:#ffcf70;background:#2a2410;border:1px solid #5a4a1c;border-radius:4px;padding:1px 5px;margin-left:4px;white-space:nowrap;">UNVERIFIED</span>'
+      : '<span style="font-size:10px;font-weight:700;color:#d6fb3e;background:#1d2a0c;border:1px solid #394d18;border-radius:4px;padding:1px 5px;margin-left:4px;white-space:nowrap;">VERIFIED</span>';
+    const borderCol = isSelected ? "var(--acid,#d6fb3e)" : "var(--line,#1f241d)";
+    const bgCol = isSelected ? "var(--hover,#151915)" : "var(--raise,#111410)";
+    const shadow = isSelected ? "box-shadow:0 0 0 1px rgba(214,251,62,0.35),0 6px 20px rgba(0,0,0,0.35);" : "";
+
+    return (
+      '<article class="vh-card' + (isSelected ? " is-selected" : "") + '" ' +
+      'data-vh-select="' + esc(venue.id) + '" role="button" tabindex="0" aria-pressed="' + (isSelected ? "true" : "false") + '" ' +
+      'style="background:' + bgCol + ';border:1px solid ' + borderCol + ';border-left:3px solid ' + beacon + ';border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px;cursor:pointer;min-width:0;max-width:100%;box-sizing:border-box;min-height:44px;' + shadow + '">' +
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;min-width:0;">' +
+          '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto;">' +
+            '<span aria-hidden="true" style="width:9px;height:9px;border-radius:50%;background:' + beacon + ';box-shadow:0 0 8px ' + beacon + ';flex:none;"></span>' +
+            '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;">' +
+              '<strong style="font-size:14px;color:var(--text,#e4e9dc);overflow-wrap:anywhere;">' + esc(venue.label) + '</strong>' +
+              '<span style="font-size:12px;color:var(--soft,#a3ad9b);overflow-wrap:anywhere;">' + esc(venue.role || "") + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<span class="pill ' + pillClassForTone(tone) + '" style="font-size:10.5px;flex:none;">' + esc(venue.headline_status || "STAGED") + '</span>' +
+        '</div>' +
+        renderFourSegmentBar(venue.pipeline) +
+        '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;font-size:12px;color:var(--soft,#a3ad9b);border-top:1px solid var(--line2,#151915);padding-top:8px;">' +
+          '<div style="min-width:0;overflow-wrap:anywhere;"><span style="color:var(--muted,#8d9686);">Feed:</span> <strong style="color:var(--text2,#c9d1c0);font-weight:600;">' + esc(freshTxt) + '</strong></div>' +
+          '<div style="min-width:0;overflow-wrap:anywhere;"><span style="color:var(--muted,#8d9686);">Clock:</span> <span style="color:var(--text2,#c9d1c0);">' + esc(tel.carry_clock || "--") + '</span></div>' +
+          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:center;gap:2px;"><span style="color:var(--muted,#8d9686);">Fees:</span> <span class="mono" style="font-size:11.5px;color:var(--text2,#c9d1c0);">' + esc(fmtFees(tel)) + '</span>' + feeUnverifiedChip + '</div>' +
+          '<div style="min-width:0;overflow-wrap:anywhere;"><span style="color:var(--muted,#8d9686);">Adapter:</span> <span class="mono" style="font-size:11.5px;color:#38e8d6;">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC</span></div>' +
+        '</div>' +
+      '</article>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ 4. Deep Venue Inspector Panel */
+  function renderInspector(venue) {
+    if (!venue) {
+      return (
+        '<aside class="card vh-inspector" data-vh="inspector" style="background:var(--card,#0d0f0d);border:1px solid var(--line,#1f241d);border-radius:14px;padding:18px;min-width:0;max-width:100%;box-sizing:border-box;">' +
+          '<h3 style="margin:0 0 8px 0;font-size:15px;color:var(--text,#e4e9dc);">Venue Inspector</h3>' +
+          '<p style="margin:0;font-size:13px;color:var(--muted,#8d9686);">Select any venue card to inspect its 4-layer diagnostics, verified Python modules, active guardrails, and promotion gate.</p>' +
+        '</aside>'
+      );
+    }
+
+    const tel = venue.telemetry && typeof venue.telemetry === "object" ? venue.telemetry : {};
+    const pipe = venue.pipeline && typeof venue.pipeline === "object" ? venue.pipeline : {};
+    const mods = Array.isArray(venue.verified_modules) ? venue.verified_modules : [];
+    const guards = Array.isArray(venue.risk_guardrails) ? venue.risk_guardrails : [];
+    const classes = Array.isArray(venue.asset_classes) ? venue.asset_classes : [];
+    const unvFields = Array.isArray(tel.unverified_fields) ? tel.unverified_fields : [];
+    const tone = normTone(venue.status_tone);
+    const beacon = TONE_BEACON[tone];
+    const deepHref = safeRoute(venue.deep_link, "#/treasury/venues");
+
+    const layersHtml = PIPELINE_LAYERS.map(function (L) {
+      const layer = pipe[L.key] || {};
+      const st = normLayerState(layer);
+      const sty = LAYER_STYLE[st];
+      return (
+        '<div style="background:var(--raise,#111410);border:1px solid var(--line,#1f241d);border-left:3px solid ' + sty.bar + ';border-radius:9px;padding:10px 12px;display:flex;flex-direction:column;gap:4px;min-width:0;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<span class="mono" style="font-size:11px;font-weight:700;color:var(--text2,#c9d1c0);">' + esc(L.title.toUpperCase()) + '</span>' +
+            '<span class="pill ' + sty.pill + '" style="font-size:10.5px;color:' + sty.fg + ';background:' + sty.bg + ';">' + esc(st) + (layer.label ? " · " + esc(layer.label) : "") + '</span>' +
+          '</div>' +
+          '<div style="font-size:12.5px;color:var(--soft,#a3ad9b);overflow-wrap:anywhere;">' + esc(layer.detail || "No diagnostic note recorded.") + '</div>' +
+        '</div>'
+      );
+    }).join("");
+
+    const modsHtml = mods.length
+      ? mods.map(function (m) {
+          const ok = Boolean(m && m.exists);
+          return (
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line2,#151915);font-size:12px;flex-wrap:wrap;">' +
+              '<code style="color:var(--text2,#c9d1c0);overflow-wrap:anywhere;min-width:0;">' + esc(m && m.path) + '</code>' +
+              '<span style="display:inline-flex;align-items:center;gap:6px;flex:none;">' +
+                '<span class="mono" style="color:var(--soft,#a3ad9b);">' + esc(fmtInt(m && m.line_count)) + ' LOC</span>' +
+                '<span class="pill ' + (ok ? "ok" : "bad") + '" style="font-size:10px;">' + (ok ? "VERIFIED" : "MISSING") + '</span>' +
+              '</span>' +
+            '</div>'
+          );
+        }).join("")
+      : '<div style="font-size:12.5px;color:var(--muted,#8d9686);">No verified module entries listed.</div>';
+
+    const guardsHtml = guards.length
+      ? '<ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;font-size:12.5px;color:var(--soft,#a3ad9b);">' +
+          guards.map(function (g) { return '<li style="overflow-wrap:anywhere;">' + esc(g) + '</li>'; }).join("") +
+        '</ul>'
+      : '<div style="font-size:12.5px;color:var(--muted,#8d9686);">Standard read-only guardrails apply.</div>';
+
+    const latTxt = tel.latency_measured && Number.isFinite(toNum(tel.latency_ms, NaN))
+      ? toNum(tel.latency_ms, 0).toFixed(1) + " ms (measured)"
+      : "Unmeasured";
+    const skewTxt = Number.isFinite(toNum(tel.clock_skew_s, NaN))
+      ? (toNum(tel.clock_skew_s, 0) >= 0 ? "+" : "") + toNum(tel.clock_skew_s, 0).toFixed(2) + " s"
+      : "Not measured";
+    const capTxt = Number.isFinite(toNum(tel.cap_usd, NaN))
+      ? "$" + Math.round(toNum(tel.cap_usd, 0)).toLocaleString("en-US")
+      : "N/A";
+    const sessionTxt = (tel.market_open === true ? "OPEN" : tel.market_open === false ? "CLOSED" : "UNKNOWN") +
+      (tel.market_session_note ? " · " + tel.market_session_note : "");
+
+    return (
+      '<aside class="card vh-inspector" data-vh="inspector" data-vh-selected="' + esc(venue.id) + '" ' +
+      'style="background:var(--card,#0d0f0d);border:1px solid var(--edge,#272d24);border-top:3px solid ' + beacon + ';border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%;box-sizing:border-box;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">' +
+          '<div style="display:flex;flex-direction:column;gap:4px;min-width:0;">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<span aria-hidden="true" style="width:10px;height:10px;border-radius:50%;background:' + beacon + ';box-shadow:0 0 10px ' + beacon + ';"></span>' +
+              '<h3 style="margin:0;font-size:17px;font-weight:700;color:var(--text,#e4e9dc);">' + esc(venue.label) + '</h3>' +
+              '<span class="mono" style="font-size:11px;color:var(--muted,#8d9686);">' + esc(venue.short_label || venue.id) + '</span>' +
+            '</div>' +
+            '<span style="font-size:12.5px;color:var(--soft,#a3ad9b);">' + esc(venue.role || "") + '</span>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:2px;">' +
+              '<span class="pill ' + pillClassForTone(tone) + '" style="font-size:11px;">' + esc(venue.headline_status || "STAGED") + '</span>' +
+              '<span class="pill ' + (venue.live_order_capable ? "ok" : "warn") + '" style="font-size:11px;">' +
+                (venue.live_order_capable ? "LIVE ORDER CAPABLE" : "PAPER / SHADOW ONLY") +
+              '</span>' +
+              classes.map(function (c) {
+                return '<span class="pill" style="font-size:10.5px;">' + esc(String(c).toUpperCase()) + '</span>';
+              }).join("") +
+            '</div>' +
+          '</div>' +
+          '<a href="' + esc(deepHref) + '" style="display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border-radius:10px;border:1px solid var(--edge,#272d24);background:var(--raise,#111410);color:var(--acid,#d6fb3e);font-size:13px;font-weight:600;white-space:nowrap;text-decoration:none;">' +
+            'Open View &rarr;' +
+          '</a>' +
+        '</div>' +
+
+        '<div style="display:flex;flex-direction:column;gap:8px;">' +
+          '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,#8d9686);">4-Layer Connectivity Diagnostics</span>' +
+          layersHtml +
+        '</div>' +
+
+        '<div style="background:var(--raise,#111410);border:1px solid var(--line,#1f241d);border-radius:10px;padding:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:8px 12px;font-size:12px;">' +
+          '<div><div style="color:var(--muted,#8d9686);">Market Session</div><strong style="color:var(--text2,#c9d1c0);">' + esc(sessionTxt) + '</strong></div>' +
+          '<div><div style="color:var(--muted,#8d9686);">Feed Freshness</div><strong style="color:var(--text2,#c9d1c0);">' + esc(fmtInt(tel.coins)) + ' coins · ' + esc(fmtAge(tel.feed_age_s)) + '</strong></div>' +
+          '<div><div style="color:var(--muted,#8d9686);">Carry Clock</div><strong style="color:var(--text2,#c9d1c0);">' + esc(tel.carry_clock || "--") + '</strong></div>' +
+          '<div><div style="color:var(--muted,#8d9686);">Fees (Taker / Maker)</div><strong class="mono" style="color:var(--text2,#c9d1c0);">' + esc(fmtFees(tel)) + '</strong>' +
+            (tel.fee_verified === false
+              ? ' <span style="color:#ffcf70;font-weight:700;font-size:10.5px;">UNVERIFIED</span>'
+              : ' <span style="color:#d6fb3e;font-weight:700;font-size:10.5px;">VERIFIED</span>') +
+          '</div>' +
+          '<div><div style="color:var(--muted,#8d9686);">Latency</div><strong class="mono" style="color:var(--text2,#c9d1c0);">' + esc(latTxt) + '</strong></div>' +
+          '<div><div style="color:var(--muted,#8d9686);">Clock Skew / Stops / Cap</div><strong class="mono" style="color:var(--text2,#c9d1c0);">' + esc(skewTxt) + ' · ' + esc(fmtInt(tel.resting_stops)) + ' stops · ' + esc(capTxt) + '</strong></div>' +
+        '</div>' +
+
+        (unvFields.length
+          ? '<div style="font-size:12px;color:#ffcf70;background:#2a2410;border:1px solid #5a4a1c;border-radius:9px;padding:8px 12px;overflow-wrap:anywhere;">' +
+              '<strong>Unverified profile fields:</strong> ' + esc(unvFields.join(", ")) +
+            '</div>'
+          : "") +
+
+        '<div style="display:flex;flex-direction:column;gap:4px;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,#8d9686);">Verified Python Modules on Disk</span>' +
+            '<span class="mono" style="font-size:11.5px;color:#38e8d6;">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC total</span>' +
+          '</div>' +
+          modsHtml +
+        '</div>' +
+
+        '<div style="display:flex;flex-direction:column;gap:6px;">' +
+          '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,#8d9686);">Active Risk Guardrails</span>' +
+          guardsHtml +
+        '</div>' +
+
+        '<div style="background:#0f1a2a;border:1px solid #223b5e;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:4px;">' +
+          '<span style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#9cc3ff;">Next Promotion Step</span>' +
+          '<span style="font-size:13px;color:var(--text,#e4e9dc);overflow-wrap:anywhere;">' + esc(venue.next_promotion_step || "Confirm account controls before promotion.") + '</span>' +
+        '</div>' +
+      '</aside>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ 5. Full Hub HTML Renderer */
+  function renderVenueHub(payload, state) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const st = state && typeof state === "object" ? state : {};
+    const allVenues = Array.isArray(p.venues) ? p.venues.filter(function (v) { return v && typeof v === "object" && v.id; }) : [];
+    const activeFilter = String(st.filter || "ALL").toUpperCase();
+    const visibleVenues = filterVenues(allVenues, activeFilter);
+
+    let selectedVenue = null;
+    if (st.selectedId) {
+      selectedVenue = visibleVenues.find(function (v) { return v.id === st.selectedId; }) ||
+        allVenues.find(function (v) { return v.id === st.selectedId; }) ||
+        null;
+    }
+    if (!selectedVenue && visibleVenues.length) {
+      selectedVenue = visibleVenues[0];
+    }
+
+    const chipsHtml = FILTER_CHIPS.map(function (c) {
+      const count = filterVenues(allVenues, c.id).length;
+      const isOn = activeFilter === c.id;
+      return (
+        '<button type="button" data-vh-filter="' + esc(c.id) + '" aria-pressed="' + (isOn ? "true" : "false") + '" ' +
+        'class="' + (isOn ? "on" : "ghost") + '" ' +
+        'style="min-height:44px;padding:0 14px;border-radius:999px;font-size:13px;font-weight:600;cursor:pointer;' +
+        'background:' + (isOn ? "var(--acid,#d6fb3e)" : "var(--raise,#111410)") + ';' +
+        'color:' + (isOn ? "var(--bg,#060706)" : "var(--text2,#c9d1c0)") + ';' +
+        'border:1px solid ' + (isOn ? "var(--acid,#d6fb3e)" : "var(--edge,#272d24)") + ';">' +
+          esc(c.label) + ' <span class="num" style="opacity:0.8;margin-left:4px;">(' + esc(fmtInt(count)) + ')</span>' +
+        '</button>'
+      );
+    }).join("");
+
+    const cardsHtml = visibleVenues.length
+      ? visibleVenues.map(function (v) {
+          return renderVenueCard(v, Boolean(selectedVenue && selectedVenue.id === v.id));
+        }).join("")
+      : '<div style="padding:20px;border-radius:12px;border:1px dashed var(--edge,#272d24);color:var(--muted,#8d9686);font-size:13px;">No venues match the active filter.</div>';
+
+    return (
+      '<div class="vh-root" data-vh="root" style="display:flex;flex-direction:column;gap:16px;width:100%;max-width:100%;min-width:0;box-sizing:border-box;">' +
+        renderArchitectureBanner(p.summary, allVenues) +
+        '<div class="vh-filters chips" role="group" aria-label="Filter venues by tier" style="display:flex;flex-wrap:wrap;gap:8px;width:100%;">' +
+          chipsHtml +
+        '</div>' +
+        '<div class="vh-layout" style="display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;width:100%;max-width:100%;min-width:0;">' +
+          '<section aria-label="Connected venues" style="flex:1.55 1 460px;min-width:0;max-width:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:12px;box-sizing:border-box;">' +
+            cardsHtml +
+          '</section>' +
+          '<div style="flex:1 1 320px;min-width:0;max-width:100%;box-sizing:border-box;">' +
+            renderInspector(selectedVenue) +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ 6. Interactive Mount Controller */
+  function mountVenueHub(containerEl, payload, opts) {
+    if (!containerEl || typeof containerEl !== "object") {
+      throw new Error("mountVenueHub requires a container element");
+    }
+
+    const prevCtrl = MOUNT_REGISTRY.get(containerEl);
+    if (prevCtrl && typeof prevCtrl.destroy === "function") {
+      prevCtrl.destroy();
+    }
+
+    const o = opts && typeof opts === "object" ? opts : {};
+    const rawFilter = o.onFilter;
+    const rawSelect = o.onSelect;
+    const filterCb = typeof rawFilter === "function" ? rawFilter : null;
+    const selectCb = typeof rawSelect === "function" ? rawSelect : null;
+
+    let currentPayload = payload;
+    const initVenues = payload && Array.isArray(payload.venues) ? payload.venues : [];
+    const state = {
+      filter: String(o.filter || "ALL").toUpperCase(),
+      selectedId: o.selectedId
+        ? String(o.selectedId)
+        : (initVenues.length && initVenues[0] && initVenues[0].id ? String(initVenues[0].id) : ""),
+      theme: String(o.theme || "obsidian-acid"),
+    };
+
+    function rerender() {
+      containerEl.innerHTML = renderVenueHub(currentPayload, state);
+    }
+
+    function applySelect(vid) {
+      if (!vid) return;
+      state.selectedId = String(vid);
+      rerender();
+      if (selectCb) selectCb(state.selectedId);
+    }
+
+    function applyFilter(fid) {
+      if (!fid) return;
+      state.filter = String(fid).toUpperCase();
+      const vis = filterVenues(currentPayload && currentPayload.venues, state.filter);
+      if (vis.length && !vis.some(function (v) { return v.id === state.selectedId; })) {
+        state.selectedId = String(vis[0].id);
+      }
+      rerender();
+      if (filterCb) filterCb(state.filter);
+    }
+
+    function handleClick(ev) {
+      const target = ev && ev.target ? ev.target : null;
+      if (!target) return;
+      const filterVal = readDataAttr(target, "data-vh-filter");
+      if (filterVal) {
+        applyFilter(filterVal);
+        return;
+      }
+      const selectVal = readDataAttr(target, "data-vh-select");
+      if (selectVal) {
+        applySelect(selectVal);
+      }
+    }
+
+    function handleKeyDown(ev) {
+      if (!ev || (ev.key !== "Enter" && ev.key !== " ")) return;
+      const target = ev.target || null;
+      if (!target) return;
+      const selectVal = readDataAttr(target, "data-vh-select");
+      if (selectVal) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        applySelect(selectVal);
+      }
+    }
+
+    if (typeof containerEl.addEventListener === "function") {
+      containerEl.addEventListener("click", handleClick);
+      containerEl.addEventListener("keydown", handleKeyDown);
+    }
+
+    rerender();
+
+    const controller = {
+      selectVenue: function (id) {
+        applySelect(id);
+      },
+      update: function (nextPayload) {
+        currentPayload = nextPayload;
+        const vis = filterVenues(currentPayload && currentPayload.venues, state.filter);
+        if (vis.length && !vis.some(function (v) { return v.id === state.selectedId; })) {
+          state.selectedId = String(vis[0].id);
+        }
+        rerender();
+      },
+      setState: function (patch) {
+        if (patch && typeof patch === "object") {
+          if (patch.filter !== undefined) state.filter = String(patch.filter).toUpperCase();
+          if (patch.selectedId !== undefined) state.selectedId = String(patch.selectedId);
+          if (patch.theme !== undefined) state.theme = String(patch.theme);
+        }
+        rerender();
+      },
+      getState: function () {
+        return Object.assign({}, state);
+      },
+      destroy: function () {
+        if (typeof containerEl.removeEventListener === "function") {
+          containerEl.removeEventListener("click", handleClick);
+          containerEl.removeEventListener("keydown", handleKeyDown);
+        }
+        MOUNT_REGISTRY.delete(containerEl);
+      },
+    };
+
+    MOUNT_REGISTRY.set(containerEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 7. Compact Overview Grid */
+  function renderCompactVenueGrid(payload, liveDeskStatus) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const desk = liveDeskStatus && typeof liveDeskStatus === "object" ? liveDeskStatus : {};
+    const venues = Array.isArray(p.venues)
+      ? p.venues.filter(function (v) { return v && typeof v === "object" && v.id; })
+      : [];
+
+    if (!venues.length) {
+      return (
+        '<div class="vh-compact-empty" style="padding:14px;border-radius:10px;background:var(--raise,#111410);border:1px dashed var(--edge,#272d24);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<span style="font-size:13px;color:var(--soft,#a3ad9b);">Venue connectivity snapshot not loaded yet.</span>' +
+          '<a href="#/treasury/venues" style="color:var(--acid,#d6fb3e);font-size:13px;font-weight:600;min-height:44px;display:inline-flex;align-items:center;">Open Venue Hub &rarr;</a>' +
+        '</div>'
+      );
+    }
+
+    const cards = venues.map(function (v) {
+      const tel = v.telemetry && typeof v.telemetry === "object" ? v.telemetry : {};
+      const pipe = v.pipeline && typeof v.pipeline === "object" ? v.pipeline : {};
+      let statusLabel = v.headline_status || "STAGED";
+      let tone = normTone(v.status_tone);
+
+      if (v.id === "hyperliquid_mainnet" && desk.mainnet_armed === true) {
+        statusLabel = "ARMED · MAINNET PILOT";
+        tone = "warn";
+      } else if (v.id === "hyperliquid_testnet" && desk.live && desk.live.ok === false) {
+        statusLabel = "TESTNET DEGRADED";
+        tone = "warn";
+      }
+
+      const beacon = TONE_BEACON[tone];
+      const dotsHtml = PIPELINE_LAYERS.map(function (L) {
+        const layer = pipe[L.key] || {};
+        const st = normLayerState(layer);
+        const sty = LAYER_STYLE[st];
+        const tip = L.title + ": " + st;
+        return (
+          '<span title="' + esc(tip) + '" style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-family:var(--mono,monospace);color:' + (st === "OFFLINE" ? "var(--muted,#8d9686)" : sty.fg) + ';">' +
+            '<span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:' + sty.bar + ';display:inline-block;"></span>' +
+            esc(L.letter) +
+          '</span>'
+        );
+      }).join('<span aria-hidden="true" style="color:var(--edge,#272d24);font-size:10px;">·</span>');
+
+      const sessionLabel = tel.market_open === true ? "open" : (tel.market_open === false ? "closed" : "24/7");
+      const feedLabel = tel.feed_fresh
+        ? (toNum(tel.coins, 0) > 0 ? fmtInt(tel.coins) + " coins live" : "live feed")
+        : (toNum(tel.coins, 0) > 0 ? fmtInt(tel.coins) + " stale" : "no feed");
+
+      return (
+        '<a href="#/treasury/venues" class="vh-compact-card" ' +
+        'style="background:var(--raise,#111410);border:1px solid var(--line,#1f241d);border-left:3px solid ' + beacon + ';border-radius:10px;padding:11px 12px;display:flex;flex-direction:column;gap:6px;text-decoration:none;color:var(--text,#e4e9dc);min-width:0;max-width:100%;box-sizing:border-box;min-height:44px;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;min-width:0;">' +
+            '<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">' +
+              '<span aria-hidden="true" style="width:7px;height:7px;border-radius:50%;background:' + beacon + ';flex:none;"></span>' +
+              '<strong style="font-size:13px;color:var(--text,#e4e9dc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(v.label) + '</strong>' +
+            '</span>' +
+            '<span class="pill ' + pillClassForTone(tone) + '" style="font-size:10px;padding:2px 7px;flex:none;">' + esc(statusLabel) + '</span>' +
+          '</div>' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<span aria-label="Data Adapter Custody Execution layers" style="display:inline-flex;align-items:center;gap:4px;">' + dotsHtml + '</span>' +
+            '<span style="font-size:11.5px;color:var(--soft,#a3ad9b);">' + esc(feedLabel) + ' · ' + esc(sessionLabel) + '</span>' +
+          '</div>' +
+        '</a>'
+      );
+    }).join("");
+
+    return (
+      '<div class="vh-compact-wrap" style="display:flex;flex-direction:column;gap:10px;width:100%;max-width:100%;min-width:0;box-sizing:border-box;">' +
+        '<div class="vh-compact-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:10px;width:100%;">' +
+          cards +
+        '</div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--muted,#8d9686);">' +
+          '<span>D·A·K·E = Data · Adapter · Keys/Custody · Execution</span>' +
+          '<a href="#/treasury/venues" style="color:var(--acid,#d6fb3e);font-weight:600;min-height:44px;display:inline-flex;align-items:center;">Inspect all ' + esc(fmtInt(venues.length)) + ' venues &rarr;</a>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ UMD / Global Export */
+  const ApexVenueHub = Object.freeze({
+    version: "1.0.0",
+    FILTER_CHIPS: FILTER_CHIPS,
+    PIPELINE_LAYERS: PIPELINE_LAYERS,
+    esc: esc,
+    escapeHtml: esc,
+    filterVenues: filterVenues,
+    renderVenueHub: renderVenueHub,
+    mountVenueHub: mountVenueHub,
+    renderCompactVenueGrid: renderCompactVenueGrid,
+  });
+
+  if (typeof window !== "undefined" && window) {
+    window.ApexVenueHub = ApexVenueHub;
+  }
+  if (typeof globalThis !== "undefined" && globalThis) {
+    globalThis.ApexVenueHub = ApexVenueHub;
+  }
+  if (root && typeof root === "object") {
+    root.ApexVenueHub = ApexVenueHub;
+  }
+  if (typeof module !== "undefined" && module && module.exports) {
+    module.exports = ApexVenueHub;
+  }
+})(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this));

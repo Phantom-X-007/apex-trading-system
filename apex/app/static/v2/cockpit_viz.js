@@ -483,7 +483,95 @@
   }
 
   /* ================================================================== 1. VENUE CONSTELLATION */
-  function drawVenueConstellation(ctx, W, H, data, hover, T) {
+  const LEFT_TIER_IDS = {
+    binance: true,
+    bybit: true,
+    okx: true,
+    deribit: true,
+    icmarkets: true,
+  };
+  const RIGHT_TIER_IDS = {
+    hyperliquid: true,
+    intafaced: true,
+    hyperevm: true,
+    solana_jito: true,
+    ccxt_cluster: true,
+  };
+
+  function fitCanvasText(ctx, raw, maxPx) {
+    const clean = safeText(raw, 64);
+    if (!clean || maxPx <= 10) return "";
+    if (textWidth(ctx, clean) <= maxPx) return clean;
+    let out = clean;
+    while (out.length > 2 && textWidth(ctx, out + "…") > maxPx) {
+      out = out.slice(0, -1);
+    }
+    return out.length > 1 ? out + "…" : clean.slice(0, 1);
+  }
+
+  function layerStateColor(state, T) {
+    const s = String(state || "OFFLINE").toUpperCase();
+    if (s === "LIVE") return T.acid;
+    if (s === "READY") return T.cyan;
+    if (s === "STAGED") return T.info;
+    if (s === "DEGRADED") return T.warn;
+    return "#343b31";
+  }
+
+  function resolveNodeLayers(node, overlay) {
+    const srcPipe =
+      (overlay && overlay.pipeline && typeof overlay.pipeline === "object" ? overlay.pipeline : null) ||
+      (node && node.pipeline && typeof node.pipeline === "object" ? node.pipeline : null);
+    if (srcPipe) {
+      return [
+        { code: "D", label: "DATA", state: String((srcPipe.data_feed && srcPipe.data_feed.state) || "OFFLINE") },
+        { code: "A", label: "ADPT", state: String((srcPipe.adapter_engine && srcPipe.adapter_engine.state) || "OFFLINE") },
+        { code: "K", label: "AUTH", state: String((srcPipe.auth_custody && srcPipe.auth_custody.state) || "OFFLINE") },
+        { code: "E", label: "EXEC", state: String((srcPipe.execution_path && srcPipe.execution_path.state) || "OFFLINE") },
+      ];
+    }
+    const st = String((node && node.status) || "SHADOW").toUpperCase();
+    if (st === "LIVE") {
+      return [
+        { code: "D", label: "DATA", state: "LIVE" },
+        { code: "A", label: "ADPT", state: "LIVE" },
+        { code: "K", label: "AUTH", state: "LIVE" },
+        { code: "E", label: "EXEC", state: "LIVE" },
+      ];
+    }
+    if (st === "PAPER" || st === "TESTNET") {
+      return [
+        { code: "D", label: "DATA", state: "LIVE" },
+        { code: "A", label: "ADPT", state: "READY" },
+        { code: "K", label: "AUTH", state: "STAGED" },
+        { code: "E", label: "EXEC", state: "STAGED" },
+      ];
+    }
+    if (st === "SHADOW") {
+      return [
+        { code: "D", label: "DATA", state: "READY" },
+        { code: "A", label: "ADPT", state: "READY" },
+        { code: "K", label: "AUTH", state: "OFFLINE" },
+        { code: "E", label: "EXEC", state: "STAGED" },
+      ];
+    }
+    if (st === "SIM_READY" || st === "SIM") {
+      return [
+        { code: "D", label: "DATA", state: "STAGED" },
+        { code: "A", label: "ADPT", state: "READY" },
+        { code: "K", label: "AUTH", state: "STAGED" },
+        { code: "E", label: "EXEC", state: "STAGED" },
+      ];
+    }
+    return [
+      { code: "D", label: "DATA", state: "READY" },
+      { code: "A", label: "ADPT", state: "READY" },
+      { code: "K", label: "AUTH", state: "OFFLINE" },
+      { code: "E", label: "EXEC", state: "STAGED" },
+    ];
+  }
+
+  function drawVenueConstellation(ctx, W, H, data, hover, T, opts) {
     ctx.save();
     ctx.clearRect(0, 0, W, H);
 
@@ -495,195 +583,329 @@
       return { nodes: [], edges: [], hub: null };
     }
 
-    /* Deep obsidian radar backdrop */
+    const o = opts && typeof opts === "object" ? opts : {};
+    const overlayMap =
+      (data && data.constellation_overlay && typeof data.constellation_overlay === "object" ? data.constellation_overlay : null) ||
+      (o.overlay && typeof o.overlay === "object" ? o.overlay : {});
+
+    /* Deep obsidian execution topology backdrop */
     ctx.fillStyle = safeRadialFill(
       ctx,
       W * 0.5,
       H * 0.52,
-      12,
+      14,
       W * 0.5,
       H * 0.52,
       Math.max(W, H) * 0.72,
       [
-        [0, "#101610"],
-        [0.48, "#0a0d0a"],
+        [0, "#0f1510"],
+        [0.52, "#090c09"],
         [1, T.bg],
       ],
       T.bg
     );
     ctx.fillRect(0, 0, W, H);
 
-    /* Subtle tactical border & header */
+    /* Outer tactical border & subtle header rule */
     ctx.strokeStyle = T.line;
     ctx.lineWidth = 1;
     ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
 
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.font = "700 10.5px " + T.fontMono;
+    ctx.font = "700 10px " + T.fontMono;
     ctx.fillStyle = T.soft;
-    ctx.fillText("MULTI-VENUE CONSTELLATION · ARBITRAGE ROUTING", 16, 20);
+    const headerTitle = W >= 540
+      ? "MULTI-VENUE EXECUTION TOPOLOGY · 3-TIER ROUTING"
+      : "MULTI-VENUE TOPOLOGY";
+    ctx.fillText(headerTitle, 14, 18);
 
     const hubData = data.hub || rawNodes.find(function (n) { return n && n.is_hub; }) || rawNodes[0];
     const spokes = rawNodes.filter(function (n) { return n && n.id !== hubData.id && !n.is_hub; });
 
     /* Status count ribbon top-right */
-    if (W >= 480) {
-      const summary = data.summary || {};
-      const liveN = toNum(summary.live_count, spokes.filter(function (n) { return n.status === "LIVE"; }).length);
-      const paperN = toNum(summary.paper_count, spokes.filter(function (n) { return n.status === "PAPER"; }).length);
-      const shadowN = toNum(summary.shadow_count, spokes.filter(function (n) { return n.status === "SHADOW"; }).length);
+    const summary = data.summary || {};
+    const liveN = toNum(summary.live_count, spokes.filter(function (n) { return n.status === "LIVE"; }).length);
+    const paperN = toNum(summary.paper_count, spokes.filter(function (n) { return n.status === "PAPER"; }).length);
+    const shadowN = toNum(summary.shadow_count, spokes.filter(function (n) { return n.status === "SHADOW"; }).length);
+    if (W >= 420) {
       const badgeTxt = liveN + " LIVE · " + paperN + " PAPER · " + shadowN + " SHADOW";
       ctx.textAlign = "right";
-      ctx.font = "600 10px " + T.fontMono;
+      ctx.font = "600 9.5px " + T.fontMono;
       ctx.fillStyle = T.cyan;
-      ctx.fillText(badgeTxt, W - 16, 20);
+      ctx.fillText(badgeTxt, W - 14, 18);
     }
 
-    const cx = W * 0.5;
-    const cy = H * 0.54;
-    const rx = Math.max(96, Math.min(W * 0.37, 290));
-    const ry = Math.max(76, Math.min(H * 0.34, 178));
+    ctx.beginPath();
+    ctx.moveTo(12, 31);
+    ctx.lineTo(W - 12, 31);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
 
-    /* Concentric radar orbital rings & subtle axis ticks */
-    ctx.save();
-    for (let ring = 1; ring <= 3; ring++) {
-      const scale = ring / 3;
-      ctx.beginPath();
-      if (typeof ctx.ellipse === "function") {
-        ctx.ellipse(cx, cy, rx * scale, ry * scale, 0, 0, Math.PI * 2);
+    /* Partition spokes into Left (External Liquidity & Data) vs Right (Execution, MM & Atomic) */
+    const leftSpokes = [];
+    const rightSpokes = [];
+    for (let i = 0; i < spokes.length; i++) {
+      const sp = spokes[i];
+      const sid = String(sp.id || ("v_" + i));
+      const ov = overlayMap[sid] || null;
+      const explicitSide = String(sp.topology_side || (ov && ov.topology_side) || "").toLowerCase();
+      if (explicitSide === "left") {
+        leftSpokes.push(sp);
+      } else if (explicitSide === "right") {
+        rightSpokes.push(sp);
+      } else if (LEFT_TIER_IDS[sid]) {
+        leftSpokes.push(sp);
+      } else if (RIGHT_TIER_IDS[sid]) {
+        rightSpokes.push(sp);
+      } else if (leftSpokes.length <= rightSpokes.length) {
+        leftSpokes.push(sp);
       } else {
-        ctx.arc(cx, cy, Math.min(rx, ry) * scale, 0, Math.PI * 2);
+        rightSpokes.push(sp);
       }
-      ctx.strokeStyle = ring === 3 ? "rgba(56, 232, 214, 0.14)" : "rgba(255, 255, 255, 0.05)";
-      safeSetDash(ctx, ring === 2 ? [3, 5] : []);
-      ctx.lineWidth = 1;
-      ctx.stroke();
     }
+
+    /* Mathematical 3-column layout: zero text collision & zero clipping from 320px to 1400px */
+    const compactX = W < 520;
+    const padX = compactX ? 8 : 14;
+    const usableW = Math.max(244, W - padX * 2);
+    const centerW = clamp(Math.round(usableW * (compactX ? 0.295 : 0.23)), 90, 224);
+    const minGap = compactX ? 14 : clamp(Math.round(usableW * 0.075), 24, 96);
+    const rawCardW = Math.floor((usableW - centerW - minGap * 2) / 2);
+    const cardW = clamp(rawCardW, 82, 310);
+    const maxGap = 136;
+    const gap = clamp(Math.floor((usableW - centerW - cardW * 2) / 2), 12, maxGap);
+    const totalSpanW = cardW * 2 + centerW + gap * 2;
+    const leftX = Math.max(padX, Math.floor((W - totalSpanW) / 2));
+    const centerX = leftX + cardW + gap;
+    const rightX = centerX + centerW + gap;
+    const cx = centerX + centerW * 0.5;
+
+    /* Column tier headers */
+    const tierHeaderY = 43;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "700 " + (compactX ? "8px " : "9px ") + T.fontMono;
+    ctx.fillStyle = T.muted;
+    ctx.fillText(compactX ? "EXTERNAL FEEDS" : "EXTERNAL LIQUIDITY & DATA", leftX + cardW * 0.5, tierHeaderY);
+    ctx.fillStyle = T.cyan;
+    ctx.fillText(compactX ? "APEX SPINE" : "APEX EXECUTION SPINE", cx, tierHeaderY);
+    ctx.fillStyle = T.muted;
+    ctx.fillText(compactX ? "EXEC & ATOMIC" : "EXECUTION · MM · ATOMIC", rightX + cardW * 0.5, tierHeaderY);
+
+    /* Subtle conduit vertical guide rails */
+    const topY = 55;
+    const botY = H - 12;
+    const availH = Math.max(120, botY - topY);
+    ctx.save();
+    ctx.strokeStyle = "rgba(56, 232, 214, 0.06)";
+    ctx.lineWidth = 1;
+    safeSetDash(ctx, [3, 5]);
+    ctx.beginPath();
+    ctx.moveTo(leftX + cardW + gap * 0.5, topY + 6);
+    ctx.lineTo(leftX + cardW + gap * 0.5, botY - 6);
+    ctx.moveTo(centerX + centerW + gap * 0.5, topY + 6);
+    ctx.lineTo(centerX + centerW + gap * 0.5, botY - 6);
+    ctx.stroke();
     safeSetDash(ctx, []);
     ctx.restore();
 
-    /* Compute node screen coordinates */
+    /* Compute vertical card positions for Left and Right columns */
+    const maxRows = Math.max(1, leftSpokes.length, rightSpokes.length);
+    const rowGap = availH >= 300 ? 9 : 6;
+    const cardH = clamp(Math.floor((availH - rowGap * (maxRows - 1)) / maxRows), 34, 66);
+
     const positioned = [];
     const byId = {};
-    const hubRadius = clamp(Math.min(W, H) * 0.085, 30, 42);
+
+    /* Center Spine geometry: Top Bus + Core Card + Bottom Bus */
+    const busH = availH >= 280 ? 30 : 24;
+    const busGap = availH >= 280 ? 12 : 8;
+    const coreH = clamp(availH - (busH + busGap) * 2, 84, 170);
+    const spineTotalH = busH * 2 + busGap * 2 + coreH;
+    const spineTopY = topY + Math.floor((availH - spineTotalH) / 2);
+    const topBusRect = { x: centerX, y: spineTopY, w: centerW, h: busH };
+    const coreRect = { x: centerX, y: spineTopY + busH + busGap, w: centerW, h: coreH };
+    const botBusRect = { x: centerX, y: coreRect.y + coreRect.h + busGap, w: centerW, h: busH };
+
     const hubPos = {
       id: String(hubData.id || "apex_core"),
-      x: cx,
-      y: cy,
-      r: hubRadius,
+      x: coreRect.x + coreRect.w * 0.5,
+      y: coreRect.y + coreRect.h * 0.5,
+      r: Math.min(coreRect.w, coreRect.h) * 0.5,
+      rect: coreRect,
+      side: "center",
       node: hubData,
     };
     positioned.push(hubPos);
     byId[hubPos.id] = hubPos;
 
-    const nodeRadius = clamp(Math.min(W, H) * 0.048, 17, 24);
-    for (let i = 0; i < spokes.length; i++) {
-      const ang = -Math.PI / 2 + (i * Math.PI * 2) / Math.max(1, spokes.length);
-      const nx = cx + Math.cos(ang) * rx;
-      const ny = cy + Math.sin(ang) * ry;
-      const item = {
-        id: String(spokes[i].id || ("v_" + i)),
-        x: nx,
-        y: ny,
-        r: nodeRadius,
-        angle: ang,
-        node: spokes[i],
-      };
-      positioned.push(item);
-      byId[item.id] = item;
+    function layoutColumn(list, colX, side) {
+      const count = list.length;
+      if (!count) return;
+      const colH = count * cardH + (count - 1) * rowGap;
+      const startY = topY + Math.floor((availH - colH) / 2);
+      for (let i = 0; i < count; i++) {
+        const sp = list[i];
+        const sid = String(sp.id || (side + "_" + i));
+        const ry = startY + i * (cardH + rowGap);
+        const rect = { x: colX, y: ry, w: cardW, h: cardH };
+        const item = {
+          id: sid,
+          x: rect.x + rect.w * 0.5,
+          y: rect.y + rect.h * 0.5,
+          r: Math.min(rect.w, rect.h) * 0.5,
+          rect: rect,
+          side: side,
+          index: i,
+          count: count,
+          portX: side === "left" ? rect.x + rect.w : rect.x,
+          portY: rect.y + rect.h * 0.5,
+          node: sp,
+        };
+        positioned.push(item);
+        byId[item.id] = item;
+      }
     }
+
+    layoutColumn(leftSpokes, leftX, "left");
+    layoutColumn(rightSpokes, rightX, "right");
 
     const hoveredId = typeof hover === "string"
       ? hover
       : (hover && typeof hover === "object" && hover.id ? String(hover.id) : null);
+    const selState = o._selState && typeof o._selState === "object" ? o._selState : null;
+    const selectedId = (selState && selState.id) ? String(selState.id) : (o.selectedId ? String(o.selectedId) : null);
+    const focusId = hoveredId || selectedId || null;
 
-    /* Spokes from core hub to every orbital venue */
+    /* 1. Fiber-optic conduits connecting Left -> Core and Core -> Right */
     for (let i = 1; i < positioned.length; i++) {
       const p = positioned[i];
       const stCol = statusColor(p.node.status, T);
-      const isFocus = !hoveredId || hoveredId === p.id || hoveredId === hubPos.id;
+      const isFocus = !focusId || focusId === p.id || focusId === hubPos.id;
+      const frac = p.count > 1 ? (p.index / (p.count - 1)) : 0.5;
+      const corePortY = coreRect.y + 18 + frac * Math.max(12, coreRect.h - 36);
+      const sx = p.side === "left" ? p.portX : (coreRect.x + coreRect.w);
+      const sy = p.side === "left" ? p.portY : corePortY;
+      const ex = p.side === "left" ? coreRect.x : p.portX;
+      const ey = p.side === "left" ? corePortY : p.portY;
+      const midX = (sx + ex) * 0.5;
+      const midY = (sy + ey) * 0.5;
+
       ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(p.x, p.y);
-      ctx.strokeStyle = hexToRgba(stCol, isFocus ? 0.24 : 0.08);
-      ctx.lineWidth = isFocus ? 1.25 : 1;
       if (p.node.status === "SIM_READY" || p.node.status === "DISCOVERED") {
         safeSetDash(ctx, [4, 4]);
       }
+      /* Soft fiber glow */
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.quadraticCurveTo(midX, sy, midX, midY);
+      ctx.quadraticCurveTo(midX, ey, ex, ey);
+      ctx.strokeStyle = hexToRgba(stCol, isFocus ? 0.18 : 0.05);
+      ctx.lineWidth = isFocus ? 4.5 : 2;
+      ctx.stroke();
+
+      /* Crisp core strand */
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.quadraticCurveTo(midX, sy, midX, midY);
+      ctx.quadraticCurveTo(midX, ey, ex, ey);
+      ctx.strokeStyle = hexToRgba(stCol, isFocus ? 0.62 : 0.16);
+      ctx.lineWidth = isFocus ? 1.4 : 1;
       ctx.stroke();
       safeSetDash(ctx, []);
+
+      /* Port terminal dots */
+      ctx.beginPath();
+      ctx.arc(p.portX, p.portY, 2.6, 0, Math.PI * 2);
+      ctx.fillStyle = hexToRgba(stCol, isFocus ? 0.95 : 0.35);
+      ctx.fill();
       ctx.restore();
     }
 
-    /* Directed curved arbitrage flow beams */
+    /* 2. Directed arbitrage flow conduits & collision-free spread badges */
     const edgeLayouts = [];
+    const badgeSlots = [];
+    const maxBadges = W >= 560 ? 3 : 2;
     for (let i = 0; i < rawEdges.length; i++) {
       const e = rawEdges[i];
       if (!e) continue;
       const src = byId[String(e.source || "")];
       const dst = byId[String(e.target || "")];
-      if (!src || !dst || src.id === dst.id) continue;
+      if (!src || !dst || src.id === dst.id || src.side === "center" || dst.side === "center") continue;
 
       const spread = Math.max(0, toNum(e.spread_ann_pct, 0));
       const col = spreadColor(spread, T);
-      const mx = (src.x + dst.x) * 0.5;
-      const my = (src.y + dst.y) * 0.5;
-      /* Pull control point slightly toward the center core for sleek orbital arcs */
-      const cpx = mx + (cx - mx) * 0.42;
-      const cpy = my + (cy - my) * 0.42;
+      const isEdgeFocus = !focusId || focusId === src.id || focusId === dst.id || focusId === hubPos.id;
+      const lw = clamp(1.3 + spread / 10.0, 1.3, 3.0);
 
-      const isEdgeFocus = !hoveredId || hoveredId === src.id || hoveredId === dst.id;
-      const lw = clamp(1.3 + spread / 9.0, 1.3, 3.6);
+      /* Route cross-column edges gracefully through the spine; same-column edges bow in their gutter */
+      let cpx;
+      let cpy;
+      if (src.side !== dst.side) {
+        cpx = cx;
+        cpy = clamp((src.portY + dst.portY) * 0.5 + (i % 2 === 0 ? -12 : 12), topY + 12, botY - 12);
+      } else {
+        const bow = src.side === "left" ? Math.min(gap * 0.72, 34) : -Math.min(gap * 0.72, 34);
+        cpx = src.portX + bow;
+        cpy = (src.portY + dst.portY) * 0.5;
+      }
 
-      /* Outer soft glow stroke */
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(src.x, src.y);
-      ctx.quadraticCurveTo(cpx, cpy, dst.x, dst.y);
-      ctx.strokeStyle = hexToRgba(col, isEdgeFocus ? 0.22 : 0.05);
-      ctx.lineWidth = lw + 4;
+      ctx.moveTo(src.portX, src.portY);
+      ctx.quadraticCurveTo(cpx, cpy, dst.portX, dst.portY);
+      ctx.strokeStyle = hexToRgba(col, isEdgeFocus ? 0.22 : 0.04);
+      ctx.lineWidth = lw + 3.5;
       ctx.stroke();
 
-      /* Core beam stroke */
       ctx.beginPath();
-      ctx.moveTo(src.x, src.y);
-      ctx.quadraticCurveTo(cpx, cpy, dst.x, dst.y);
-      ctx.strokeStyle = hexToRgba(col, isEdgeFocus ? 0.88 : 0.16);
+      ctx.moveTo(src.portX, src.portY);
+      ctx.quadraticCurveTo(cpx, cpy, dst.portX, dst.portY);
+      ctx.strokeStyle = hexToRgba(col, isEdgeFocus ? 0.86 : 0.14);
       ctx.lineWidth = lw;
       ctx.stroke();
 
-      /* Directional arrowhead positioned at t = 0.72 along quadratic Bezier */
-      const t = 0.72;
+      /* Directional arrowhead near target port (t = 0.82) */
+      const t = 0.82;
       const omt = 1 - t;
-      const ax = omt * omt * src.x + 2 * omt * t * cpx + t * t * dst.x;
-      const ay = omt * omt * src.y + 2 * omt * t * cpy + t * t * dst.y;
-      const dx = 2 * omt * (cpx - src.x) + 2 * t * (dst.x - cpx);
-      const dy = 2 * omt * (cpy - src.y) + 2 * t * (dst.y - cpy);
+      const ax = omt * omt * src.portX + 2 * omt * t * cpx + t * t * dst.portX;
+      const ay = omt * omt * src.portY + 2 * omt * t * cpy + t * t * dst.portY;
+      const dx = 2 * omt * (cpx - src.portX) + 2 * t * (dst.portX - cpx);
+      const dy = 2 * omt * (cpy - src.portY) + 2 * t * (dst.portY - cpy);
       const heading = Math.atan2(dy, dx);
-      const headLen = 7.5;
+      const headLen = 6.5;
       ctx.beginPath();
       ctx.moveTo(ax, ay);
       ctx.lineTo(ax - headLen * Math.cos(heading - 0.45), ay - headLen * Math.sin(heading - 0.45));
       ctx.lineTo(ax - headLen * Math.cos(heading + 0.45), ay - headLen * Math.sin(heading + 0.45));
       ctx.closePath();
-      ctx.fillStyle = hexToRgba(col, isEdgeFocus ? 0.95 : 0.2);
+      ctx.fillStyle = hexToRgba(col, isEdgeFocus ? 0.95 : 0.18);
       ctx.fill();
 
-      /* Mid-curve spread micro-badge for top 3 or focused beams */
-      const bx = 0.25 * src.x + 0.5 * cpx + 0.25 * dst.x;
-      const by = 0.25 * src.y + 0.5 * cpy + 0.25 * dst.y;
-      if ((i < 3 || (hoveredId && isEdgeFocus)) && spread > 0) {
+      /* Place top spread pills cleanly inside the right/left conduit gutter without overlapping any card */
+      let bx = (src.side === "left" ? (leftX + cardW + gap * 0.5) : (centerX + centerW + gap * 0.5));
+      if (src.side !== dst.side) {
+        bx = i % 2 === 0 ? (leftX + cardW + gap * 0.5) : (centerX + centerW + gap * 0.5);
+      }
+      let by = clamp(0.25 * src.portY + 0.5 * cpy + 0.25 * dst.portY, topY + 14, botY - 14);
+      if ((badgeSlots.length < maxBadges || (focusId && isEdgeFocus && badgeSlots.length < 4)) && spread > 0 && gap >= 40) {
+        for (let k = 0; k < badgeSlots.length; k++) {
+          if (Math.abs(badgeSlots[k].x - bx) < 34 && Math.abs(badgeSlots[k].y - by) < 22) {
+            by = clamp(badgeSlots[k].y + 22, topY + 14, botY - 14);
+          }
+        }
+        badgeSlots.push({ x: bx, y: by });
         drawPill(
           ctx,
           bx,
           by,
           "+" + spread.toFixed(1) + "%",
           col,
-          "rgba(6, 7, 6, 0.88)",
-          hexToRgba(col, 0.55),
-          "700 9.5px " + T.fontMono
+          "rgba(6, 7, 6, 0.92)",
+          hexToRgba(col, 0.6),
+          "700 9px " + T.fontMono
         );
       }
       ctx.restore();
@@ -691,158 +913,273 @@
       edgeLayouts.push({ source: src.id, target: dst.id, bx: bx, by: by, edge: e });
     }
 
-    /* Draw glowing APEX / Intafaced Core Hub */
+    /* 3. Draw Center Spine Modules (Top Bus + Glowing APEX/INTAFACED CORE + Bottom Bus) */
     ctx.save();
+    /* Spine vertical trace between buses */
+    ctx.strokeStyle = hexToRgba(T.cyan, 0.35);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx, topBusRect.y + topBusRect.h);
+    ctx.lineTo(cx, coreRect.y);
+    ctx.moveTo(cx, coreRect.y + coreRect.h);
+    ctx.lineTo(cx, botBusRect.y);
+    ctx.stroke();
+
+    /* Top Bus Card: CAUSAL DATA & CLOCK SPINE */
+    roundRectPath(ctx, topBusRect.x, topBusRect.y, topBusRect.w, topBusRect.h, 8);
+    ctx.fillStyle = "rgba(15, 22, 20, 0.94)";
+    ctx.fill();
+    ctx.strokeStyle = hexToRgba(T.cyan, 0.42);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "700 " + (centerW >= 160 ? "8.5px " : "7.5px ") + T.fontMono;
+    ctx.fillStyle = T.cyan;
+    ctx.fillText(
+      fitCanvasText(ctx, centerW >= 168 ? "CAUSAL DATA & CLOCK SPINE" : "DATA & CLOCK", topBusRect.w - 8),
+      cx,
+      topBusRect.y + topBusRect.h * 0.5
+    );
+
+    /* Glowing Halo behind Core Card */
+    const haloR = Math.max(coreRect.w, coreRect.h) * 0.85;
     const hubHalo = safeRadialFill(
       ctx,
       cx,
-      cy,
-      hubRadius * 0.4,
+      hubPos.y,
+      10,
       cx,
-      cy,
-      hubRadius * 2.1,
+      hubPos.y,
+      haloR,
       [
-        [0, "rgba(214, 251, 62, 0.34)"],
-        [0.5, "rgba(56, 232, 214, 0.14)"],
+        [0, "rgba(214, 251, 62, 0.24)"],
+        [0.48, "rgba(56, 232, 214, 0.11)"],
         [1, "rgba(6, 7, 6, 0.0)"],
       ],
-      "rgba(214, 251, 62, 0.14)"
+      "rgba(214, 251, 62, 0.10)"
     );
     ctx.beginPath();
-    ctx.arc(cx, cy, hubRadius * 2.0, 0, Math.PI * 2);
+    ctx.arc(cx, hubPos.y, haloR, 0, Math.PI * 2);
     ctx.fillStyle = hubHalo;
     ctx.fill();
 
-    /* Core obsidian body */
-    ctx.beginPath();
-    ctx.arc(cx, cy, hubRadius, 0, Math.PI * 2);
-    ctx.fillStyle = T.card;
+    /* Center Glowing APEX / INTAFACED CORE Hardware Chassis */
+    const coreActive = focusId === hubPos.id;
+    roundRectPath(ctx, coreRect.x, coreRect.y, coreRect.w, coreRect.h, 12);
+    ctx.fillStyle = safeLinearFill(
+      ctx,
+      coreRect.x,
+      coreRect.y,
+      coreRect.x,
+      coreRect.y + coreRect.h,
+      [
+        [0, "#131913"],
+        [1, T.card],
+      ],
+      T.card
+    );
     ctx.fill();
-    ctx.strokeStyle = hoveredId === hubPos.id ? T.acid : T.cyan;
-    ctx.lineWidth = hoveredId === hubPos.id ? 2.5 : 1.8;
+    ctx.strokeStyle = coreActive ? T.acid : T.cyan;
+    ctx.lineWidth = coreActive ? 2.2 : 1.5;
     ctx.stroke();
 
-    /* Core aggregate margin arc */
-    const coreMargin = clamp(toNum(hubData.margin_util_pct, 0), 0, 100);
-    ctx.beginPath();
-    ctx.arc(cx, cy, hubRadius + 5, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * coreMargin) / 100);
-    ctx.strokeStyle = marginColor(coreMargin, T);
-    ctx.lineWidth = 3;
-    ctx.stroke();
+    /* Core Top Specular Accent Bar */
+    roundRectPath(ctx, coreRect.x + 14, coreRect.y + 4, Math.max(16, coreRect.w - 28), 2.5, 1.2);
+    ctx.fillStyle = T.acid;
+    ctx.fill();
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.font = "700 13px " + T.fontNum;
+    const coreMidY = coreRect.y + coreRect.h * 0.34;
+    ctx.font = "700 " + (centerW >= 130 ? "15px " : "12px ") + T.fontNum;
     ctx.fillStyle = T.acid;
-    ctx.fillText("APEX", cx, cy - 8);
-    ctx.font = "600 8.5px " + T.fontMono;
+    ctx.fillText("APEX", cx, coreMidY - 10);
+
+    ctx.font = "700 " + (centerW >= 130 ? "9.5px " : "8px ") + T.fontMono;
     ctx.fillStyle = T.text2;
-    ctx.fillText("INTAFACED", cx, cy + 5);
+    ctx.fillText("INTAFACED", cx, coreMidY + 6);
+
+    ctx.font = "700 " + (centerW >= 130 ? "9px " : "8px ") + T.fontMono;
     ctx.fillStyle = T.cyan;
-    ctx.fillText("CORE", cx, cy + 16);
+    ctx.fillText("CORE", cx, coreMidY + 19);
+
+    /* Core Aggregate Margin Bar */
+    const coreMargin = clamp(toNum(hubData.margin_util_pct, 0), 0, 100);
+    const barPad = centerW >= 130 ? 14 : 8;
+    const barW = Math.max(24, coreRect.w - barPad * 2);
+    const barX = coreRect.x + barPad;
+    const barY = coreRect.y + coreRect.h - (coreRect.h >= 125 ? 38 : 26);
+
+    ctx.font = "600 8.5px " + T.fontMono;
+    ctx.fillStyle = T.soft;
+    ctx.fillText(fitCanvasText(ctx, "MARGIN " + coreMargin.toFixed(1) + "%", barW), cx, barY - 8);
+
+    roundRectPath(ctx, barX, barY, barW, 5, 2.5);
+    ctx.fillStyle = T.line;
+    ctx.fill();
+    if (coreMargin > 0.5) {
+      roundRectPath(ctx, barX, barY, Math.max(4, (barW * coreMargin) / 100), 5, 2.5);
+      ctx.fillStyle = marginColor(coreMargin, T);
+      ctx.fill();
+    }
+
+    /* Core Status Counters */
+    if (coreRect.h >= 118) {
+      ctx.font = "600 8.5px " + T.fontMono;
+      ctx.fillStyle = T.muted;
+      const counterTxt = centerW >= 140
+        ? (liveN + " LIVE · " + paperN + " PPR · " + shadowN + " SHD")
+        : (spokes.length + " VENUES");
+      ctx.fillText(fitCanvasText(ctx, counterTxt, barW), cx, coreRect.y + coreRect.h - 14);
+    }
+
+    /* Bottom Bus Card: 24-SWITCH OMS & RISK SHIELD */
+    roundRectPath(ctx, botBusRect.x, botBusRect.y, botBusRect.w, botBusRect.h, 8);
+    ctx.fillStyle = "rgba(20, 22, 14, 0.94)";
+    ctx.fill();
+    ctx.strokeStyle = hexToRgba(T.acid, 0.36);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.font = "700 " + (centerW >= 160 ? "8.5px " : "7.5px ") + T.fontMono;
+    ctx.fillStyle = T.acid;
+    const botBusLabel = centerW >= 176
+      ? "24-SWITCH OMS & RISK SHIELD"
+      : (centerW >= 118 ? "24-SW OMS SHIELD" : "24-SW OMS");
+    ctx.fillText(
+      fitCanvasText(ctx, botBusLabel, botBusRect.w - 8),
+      cx,
+      botBusRect.y + botBusRect.h * 0.5
+    );
     ctx.restore();
 
-    /* Draw orbital venue nodes */
+    /* 4. Draw Obsidian-Glass Venue Hardware Cards (Left & Right Columns) */
     for (let i = 1; i < positioned.length; i++) {
       const p = positioned[i];
       const n = p.node;
+      const r = p.rect;
+      const ov = overlayMap[p.id] || null;
       const stCol = statusColor(n.status, T);
       const isHovered = hoveredId === p.id;
-      const dim = hoveredId && hoveredId !== p.id && hoveredId !== hubPos.id;
-      const util = clamp(toNum(n.margin_util_pct, 0), 0, 100);
+      const isSelected = selectedId === p.id;
+      const isActive = isHovered || isSelected;
+      const dim = focusId && focusId !== p.id && focusId !== hubPos.id;
       const lat = toNum(n.latency_ms, NaN);
       const fund = toNum(n.best_funding_ann_pct, NaN);
+      const layers = resolveNodeLayers(n, ov);
 
       ctx.save();
-      ctx.globalAlpha = dim ? 0.42 : 1.0;
+      ctx.globalAlpha = dim ? 0.45 : 1.0;
 
-      /* Subtle outer halo when live or hovered */
-      if (isHovered || n.status === "LIVE") {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.r + (isHovered ? 12 : 8), 0, Math.PI * 2);
-        ctx.fillStyle = hexToRgba(stCol, isHovered ? 0.22 : 0.10);
-        ctx.fill();
-      }
-
-      /* Margin-utilization circular track + arc */
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r + 4, 0, Math.PI * 2);
-      ctx.strokeStyle = T.line;
-      ctx.lineWidth = 2.5;
-      ctx.stroke();
-
-      if (util > 0) {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.r + 4, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * util) / 100);
-        ctx.strokeStyle = marginColor(util, T);
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-      }
-
-      /* Node circle */
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      ctx.fillStyle = T.raise;
+      /* Card chassis */
+      roundRectPath(ctx, r.x, r.y, r.w, r.h, 9);
+      ctx.fillStyle = isActive ? T.hover : T.raise;
       ctx.fill();
-      ctx.strokeStyle = isHovered ? T.acid : stCol;
-      ctx.lineWidth = isHovered ? 2.4 : 1.5;
+      ctx.strokeStyle = isActive ? T.acid : hexToRgba(stCol, 0.42);
+      ctx.lineWidth = isActive ? 1.8 : 1;
       ctx.stroke();
 
-      /* Short venue code inside node */
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 10.5px " + T.fontMono;
-      ctx.fillStyle = T.text;
-      ctx.fillText(safeText(n.short_label || String(n.label || "").slice(0, 4).toUpperCase(), 6), p.x, p.y - 2);
+      /* Glowing Left Status Bar inside card */
+      roundRectPath(ctx, r.x + 1.5, r.y + 5, 3.5, Math.max(8, r.h - 10), 2);
+      ctx.fillStyle = stCol;
+      ctx.fill();
 
-      /* Annualized funding micro-readout inside node */
-      if (isFiniteNum(fund)) {
-        ctx.font = "600 8.5px " + T.fontMono;
-        ctx.fillStyle = fund >= 0 ? T.acid : T.down;
-        ctx.fillText((fund >= 0 ? "+" : "") + fund.toFixed(0) + "%", p.x, p.y + 9);
+      const innerL = r.x + 10;
+      const innerR = r.x + r.w - 8;
+      const innerW = Math.max(40, innerR - innerL);
+      const showThreeRows = r.h >= 48;
+
+      /* Row 1: Venue Name + Status Badge */
+      const statusText = safeText(n.status || "SHADOW", 10);
+      ctx.font = "700 " + (cardW >= 150 ? "8.5px " : "7.5px ") + T.fontMono;
+      const stPillW = cardW >= 135 ? Math.min(innerW * 0.44, textWidth(ctx, statusText) + 10) : 0;
+      const titleMaxW = Math.max(24, innerW - (stPillW ? stPillW + 6 : 0));
+      const row1Y = r.y + (showThreeRows ? 13 : 11);
+
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.font = "700 " + (cardW >= 150 ? "11px " : "9.5px ") + T.fontSans;
+      ctx.fillStyle = isActive ? T.acid : T.text;
+      const nameStr = cardW >= 120 ? (n.label || p.id) : (n.short_label || n.label || p.id);
+      ctx.fillText(fitCanvasText(ctx, nameStr, titleMaxW), innerL, row1Y);
+
+      if (stPillW > 0) {
+        const px = innerR - stPillW;
+        const py = row1Y - 7;
+        roundRectPath(ctx, px, py, stPillW, 14, 7);
+        ctx.fillStyle = hexToRgba(stCol, 0.16);
+        ctx.fill();
+        ctx.strokeStyle = hexToRgba(stCol, 0.48);
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+        ctx.textAlign = "center";
+        ctx.font = "700 8px " + T.fontMono;
+        ctx.fillStyle = stCol;
+        ctx.fillText(fitCanvasText(ctx, statusText, stPillW - 4), px + stPillW * 0.5, row1Y + 0.5);
       }
 
-      /* Label & latency/status micro-pill placed radially outward to prevent overlap */
-      const cosA = Math.cos(p.angle);
-      const sinA = Math.sin(p.angle);
-      const labelOffY = sinA < -0.5 ? -(p.r + 22) : (p.r + 18);
-      const labelOffX = Math.abs(cosA) > 0.72 ? (cosA > 0 ? 12 : -12) : 0;
-      const lx = clamp(p.x + labelOffX, 58, W - 58);
-      const ly = clamp(p.y + labelOffY, 40, H - 24);
+      /* Row 2: Role / Funding APR (left) + Latency / Mode (right) */
+      if (showThreeRows) {
+        const row2Y = r.y + Math.round(r.h * 0.51);
+        const rightMeta = isFiniteNum(lat) ? (Math.round(lat) + "ms") : safeText(n.status || "", 8);
+        ctx.font = "600 8.5px " + T.fontMono;
+        const rightW = cardW >= 145 ? textWidth(ctx, rightMeta) + 6 : 0;
+        const leftMeta = isFiniteNum(fund)
+          ? ((fund >= 0 ? "+" : "") + fund.toFixed(1) + "% APR" + (cardW >= 220 && n.role ? " · " + n.role : ""))
+          : (n.role || "");
 
-      ctx.font = "600 11px " + T.fontSans;
-      ctx.fillStyle = isHovered ? T.acid : T.text;
-      ctx.fillText(safeText(n.label || p.id, 22), lx, ly);
+        ctx.textAlign = "left";
+        ctx.fillStyle = isFiniteNum(fund) ? (fund >= 0 ? T.text2 : T.down) : T.soft;
+        ctx.fillText(fitCanvasText(ctx, leftMeta, Math.max(20, innerW - rightW)), innerL, row2Y);
 
-      const metaPill = (isFiniteNum(lat) ? Math.round(lat) + "ms · " : "") + safeText(n.status || "SHADOW", 12);
-      drawPill(
-        ctx,
-        lx,
-        ly + 14,
-        metaPill,
-        stCol,
-        "rgba(13, 15, 13, 0.90)",
-        hexToRgba(stCol, 0.42),
-        "600 9px " + T.fontMono
-      );
+        if (rightW > 0) {
+          ctx.textAlign = "right";
+          ctx.fillStyle = T.muted;
+          ctx.fillText(rightMeta, innerR, row2Y);
+        }
+      }
+
+      /* Row 3: 4-Segment DATA·ADAPTER·AUTH·EXEC Micro Health Bar */
+      const segGap = 3;
+      const segW = Math.max(8, (innerW - segGap * 3) / 4);
+      const segY = r.y + r.h - (r.h >= 56 && cardW >= 165 ? 16 : 9);
+      const segH = 4;
+      for (let s = 0; s < 4; s++) {
+        const ly = layers[s];
+        const sx = innerL + s * (segW + segGap);
+        const sc = layerStateColor(ly.state, T);
+        roundRectPath(ctx, sx, segY, segW, segH, 2);
+        ctx.fillStyle = sc;
+        ctx.fill();
+        if (r.h >= 56 && cardW >= 165) {
+          ctx.textAlign = "center";
+          ctx.textBaseline = "top";
+          ctx.font = "600 7px " + T.fontMono;
+          ctx.fillStyle = ly.state === "OFFLINE" ? T.muted : T.soft;
+          ctx.fillText(cardW >= 205 ? ly.label : ly.code, sx + segW * 0.5, segY + 5);
+        }
+      }
 
       ctx.restore();
     }
 
-    /* Interactive Hover Tooltip Card */
+    /* 5. Clean Interactive Hover Tooltip Card (clamped in opposite side/center gutter without clipping) */
     if (hoveredId && byId[hoveredId]) {
       const target = byId[hoveredId];
       const n = target.node;
-      const tipW = Math.min(274, W - 24);
-      const tipH = 92;
-      let tx = target.x + target.r + 16;
-      if (tx + tipW > W - 10) tx = target.x - target.r - tipW - 16;
-      tx = clamp(tx, 12, W - tipW - 12);
-      const ty = clamp(target.y - tipH / 2, 34, H - tipH - 12);
+      const tipW = Math.min(266, W - 20);
+      const tipH = 88;
+      let tx = target.side === "left"
+        ? (target.rect.x + target.rect.w + 10)
+        : target.side === "right"
+          ? (target.rect.x - tipW - 10)
+          : (cx - tipW * 0.5);
+      tx = clamp(tx, 10, W - tipW - 10);
+      const ty = clamp(target.y - tipH * 0.5, 34, H - tipH - 10);
 
       ctx.save();
       roundRectPath(ctx, tx, ty, tipW, tipH, 10);
-      ctx.fillStyle = "rgba(11, 14, 11, 0.95)";
+      ctx.fillStyle = "rgba(10, 13, 10, 0.96)";
       ctx.fill();
       ctx.strokeStyle = statusColor(n.status, T);
       ctx.lineWidth = 1.2;
@@ -850,64 +1187,122 @@
 
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.font = "700 12px " + T.fontSans;
+      ctx.font = "700 11.5px " + T.fontSans;
       ctx.fillStyle = T.text;
-      ctx.fillText(safeText(n.label || n.id, 30), tx + 12, ty + 10);
+      ctx.fillText(fitCanvasText(ctx, n.label || n.id, tipW - 76), tx + 11, ty + 9);
 
       ctx.textAlign = "right";
-      ctx.font = "700 10px " + T.fontMono;
+      ctx.font = "700 9.5px " + T.fontMono;
       ctx.fillStyle = statusColor(n.status, T);
-      ctx.fillText(safeText(n.status || "ACTIVE", 12), tx + tipW - 12, ty + 12);
+      ctx.fillText(safeText(n.status || "ACTIVE", 12), tx + tipW - 11, ty + 11);
 
       ctx.textAlign = "left";
-      ctx.font = "500 10.5px " + T.fontMono;
+      ctx.font = "500 10px " + T.fontMono;
       ctx.fillStyle = T.text2;
       const statsLine =
-        "LAT " + fmtNum(toNum(n.latency_ms, NaN), 0) + "ms  ·  " +
-        "MGN " + fmtNum(toNum(n.margin_util_pct, NaN), 1) + "%  ·  " +
+        "LAT " + fmtNum(toNum(n.latency_ms, NaN), 0) + "ms · " +
+        "MGN " + fmtNum(toNum(n.margin_util_pct, NaN), 1) + "% · " +
         "FND " + fmtSignedPct(toNum(n.best_funding_ann_pct, NaN), 1);
-      ctx.fillText(statsLine, tx + 12, ty + 32);
+      ctx.fillText(fitCanvasText(ctx, statsLine, tipW - 22), tx + 11, ty + 29);
 
-      ctx.font = "400 10.5px " + T.fontSans;
+      ctx.font = "400 10px " + T.fontSans;
       ctx.fillStyle = T.soft;
       const desc = safeText(n.plain_english || n.role || "", 82);
-      const midSplit = desc.length > 42 ? desc.lastIndexOf(" ", 42) : -1;
+      const midSplit = desc.length > 40 ? desc.lastIndexOf(" ", 40) : -1;
       if (midSplit > 0) {
-        ctx.fillText(desc.slice(0, midSplit), tx + 12, ty + 52);
-        ctx.fillText(desc.slice(midSplit + 1), tx + 12, ty + 68);
+        ctx.fillText(fitCanvasText(ctx, desc.slice(0, midSplit), tipW - 22), tx + 11, ty + 48);
+        ctx.fillText(fitCanvasText(ctx, desc.slice(midSplit + 1), tipW - 22), tx + 11, ty + 64);
       } else {
-        ctx.fillText(desc, tx + 12, ty + 54);
+        ctx.fillText(fitCanvasText(ctx, desc, tipW - 22), tx + 11, ty + 50);
       }
       ctx.restore();
     }
 
     ctx.restore();
-    return { nodes: positioned, edges: edgeLayouts, hub: hubPos };
+    return {
+      nodes: positioned,
+      edges: edgeLayouts,
+      hub: hubPos,
+      buses: { top: topBusRect, bottom: botBusRect },
+    };
   }
 
   function hitVenueConstellation(layout, x, y) {
     if (!layout || !Array.isArray(layout.nodes)) return null;
     for (let i = layout.nodes.length - 1; i >= 0; i--) {
       const p = layout.nodes[i];
-      const dx = x - p.x;
-      const dy = y - p.y;
-      const hitR = p.r + 10;
-      if (dx * dx + dy * dy <= hitR * hitR) {
-        return { id: p.id, x: p.x, y: p.y };
+      if (!p) continue;
+      if (p.rect && isFiniteNum(p.rect.x) && isFiniteNum(p.rect.y)) {
+        const pad = 2;
+        if (
+          x >= p.rect.x - pad &&
+          x <= p.rect.x + p.rect.w + pad &&
+          y >= p.rect.y - pad &&
+          y <= p.rect.y + p.rect.h + pad
+        ) {
+          return { id: p.id, x: p.x, y: p.y, rect: p.rect };
+        }
+      } else {
+        const dx = x - p.x;
+        const dy = y - p.y;
+        const hitR = toNum(p.r, 18) + 10;
+        if (dx * dx + dy * dy <= hitR * hitR) {
+          return { id: p.id, x: p.x, y: p.y };
+        }
       }
     }
     return null;
   }
 
   function renderVenueConstellation(canvas, data, opts) {
-    const ctrl = createCanvasLifecycle(canvas, 760, 420, opts, drawVenueConstellation, hitVenueConstellation);
+    const o = opts && typeof opts === "object" ? opts : {};
+    const rawSelect = o.onSelect;
+    const selectCb = typeof rawSelect === "function" ? rawSelect : null;
+    const selState = { id: o.selectedId ? String(o.selectedId) : null };
+    const mergedOpts = Object.assign({}, o, { _selState: selState });
+
+    const ctrl = createCanvasLifecycle(canvas, 760, 420, mergedOpts, drawVenueConstellation, hitVenueConstellation);
     ctrl._setInitial(data);
+
+    function handleCanvasClick(ev) {
+      if (!ev || !canvas) return;
+      const st = ctrl.getState();
+      if (!st || !st.mounted) return;
+      let rect = { left: 0, top: 0 };
+      if (typeof canvas.getBoundingClientRect === "function") {
+        rect = canvas.getBoundingClientRect() || rect;
+      }
+      const x = toNum(ev.clientX, 0) - toNum(rect.left, 0);
+      const y = toNum(ev.clientY, 0) - toNum(rect.top, 0);
+      const hit = hitVenueConstellation(st.layout, x, y);
+      if (hit && hit.id) {
+        selState.id = String(hit.id);
+        ctrl.redraw();
+        if (selectCb) selectCb(selState.id, hit);
+      }
+    }
+
+    if (canvas && typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("click", handleCanvasClick);
+    }
+
     return {
       update: ctrl.update,
       setHover: ctrl.setHover,
+      setSelected: function (venueId) {
+        selState.id = venueId ? String(venueId) : null;
+        ctrl.redraw();
+      },
       redraw: ctrl.redraw,
-      getState: ctrl.getState,
-      destroy: ctrl.destroy,
+      getState: function () {
+        return Object.assign({}, ctrl.getState(), { selectedId: selState.id });
+      },
+      destroy: function () {
+        if (canvas && typeof canvas.removeEventListener === "function") {
+          canvas.removeEventListener("click", handleCanvasClick);
+        }
+        ctrl.destroy();
+      },
     };
   }
 

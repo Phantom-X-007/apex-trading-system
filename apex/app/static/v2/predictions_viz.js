@@ -1,0 +1,1418 @@
+/* APEX Live Predictions, Forward Performance & Multi-Stack Equity/Correlation Telemetry View
+   (window.ApexPredictions).
+
+   Strict security & architecture invariants:
+     - 100% CSP 'self' compliant: ZERO external URLs, ZERO CDNs, ZERO fetch or network calls,
+       ZERO inline script tags, ZERO inline DOM event handlers, ZERO eval or dynamic Function.
+     - Full HTML entity escaping via esc() on every interpolated string + strict hex color checks.
+     - WeakMap lifecycle cleanup on mountPredictionsView() so re-mounting never leaks listeners.
+     - Responsive zero-horizontal-overflow layout from 390px mobile to 1280px+ desktop,
+       >= 44px mobile touch targets, WCAG >= 4.5:1 text contrast on obsidian-acid theme.
+     - Honest provenance badges distinguishing LIVE FORWARD ON-DISK vs PAPER_SHADOW_ONLY vs
+       OFFLINE CAUSAL FORECAST with live_order_capable=false clearly indicated. */
+(function (root) {
+  "use strict";
+
+  const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+  const MOUNT_REGISTRY = new WeakMap();
+
+  const FILTER_CATEGORIES = Object.freeze([
+    { id: "ALL", label: "All Forecasts" },
+    { id: "LIVE_ON_DISK", label: "Live On-Disk" },
+    { id: "PRIME_V3_TILTS", label: "Prime v3 Tilts" },
+    { id: "OPTIONS_VOL", label: "Options & Vol" },
+    { id: "RISK_REGIME", label: "Risk Regime" },
+    { id: "ALPHA_SIGNALS", label: "Alpha Signals" },
+  ]);
+
+  const PROVENANCE_BADGES = Object.freeze({
+    "LIVE FORWARD ON-DISK": Object.freeze({ tone: "ok", short: "LIVE ON-DISK" }),
+    "PAPER SHADOW MODEL": Object.freeze({ tone: "info", short: "PAPER SHADOW" }),
+    "PAPER_SHADOW_ONLY": Object.freeze({ tone: "info", short: "PAPER SHADOW" }),
+    "OFFLINE CAUSAL FORECAST": Object.freeze({ tone: "warn", short: "OFFLINE CAUSAL" }),
+  });
+
+  const THEME_PRESETS = Object.freeze({
+    "obsidian-acid": Object.freeze({
+      id: "obsidian-acid",
+      bg: "#060706",
+      card: "#0d0f0d",
+      raise: "#111410",
+      hover: "#151915",
+      line: "#1f241d",
+      edge: "#272d24",
+      text: "#e4e9dc",
+      text2: "#c9d1c0",
+      soft: "#a3ad9b",
+      muted: "#8d9686",
+      acid: "#d6fb3e",
+      cyan: "#38e8d6",
+      up: "#d6fb3e",
+      down: "#ff8a94",
+      warn: "#ffcf70",
+      info: "#9cc3ff",
+      danger: "#ff4f5e",
+      halt: "#c08cff",
+      okBg: "#1d2a0c",
+      warnBg: "#2a2410",
+      badBg: "#2a1013",
+      infoBg: "#0f1a2a",
+      mutedBg: "#1a1d19",
+    }),
+    "bloomberg-amber": Object.freeze({
+      id: "bloomberg-amber",
+      bg: "#070708",
+      card: "#101114",
+      raise: "#16181d",
+      hover: "#1c1f26",
+      line: "#282b33",
+      edge: "#353944",
+      text: "#f3f0e8",
+      text2: "#d6d0c4",
+      soft: "#aea79a",
+      muted: "#8f8a80",
+      acid: "#ff9f1c",
+      cyan: "#38bdf8",
+      up: "#4ade80",
+      down: "#ff6b6b",
+      warn: "#ffd166",
+      info: "#60a5fa",
+      danger: "#ff4757",
+      halt: "#c084fc",
+      okBg: "#10281a",
+      warnBg: "#2e220c",
+      badBg: "#2f1116",
+      infoBg: "#102038",
+      mutedBg: "#1b1d22",
+    }),
+    "institutional-slate": Object.freeze({
+      id: "institutional-slate",
+      bg: "#0b1017",
+      card: "#121923",
+      raise: "#182230",
+      hover: "#1e2a3b",
+      line: "#263447",
+      edge: "#32445c",
+      text: "#edf2f7",
+      text2: "#cbd5e1",
+      soft: "#9fb0c4",
+      muted: "#8496ab",
+      acid: "#d4af37",
+      cyan: "#38bdf8",
+      up: "#34d399",
+      down: "#f87171",
+      warn: "#fbbf24",
+      info: "#7dd3fc",
+      danger: "#ef4444",
+      halt: "#a78bfa",
+      okBg: "#0e2920",
+      warnBg: "#2b220d",
+      badBg: "#2e1316",
+      infoBg: "#0f2336",
+      mutedBg: "#1b2430",
+    }),
+    "midnight-cyan": Object.freeze({
+      id: "midnight-cyan",
+      bg: "#050912",
+      card: "#0b1220",
+      raise: "#101a2e",
+      hover: "#15233d",
+      line: "#1d2e4c",
+      edge: "#263c63",
+      text: "#e6f1ff",
+      text2: "#c2d7f0",
+      soft: "#94b0d1",
+      muted: "#7e98b8",
+      acid: "#22d3ee",
+      cyan: "#2dd4bf",
+      up: "#2dd4bf",
+      down: "#fb7185",
+      warn: "#fcd34d",
+      info: "#38bdf8",
+      danger: "#f43f5e",
+      halt: "#c084fc",
+      okBg: "#0b2826",
+      warnBg: "#29220e",
+      badBg: "#2e101b",
+      infoBg: "#0b2238",
+      mutedBg: "#141f33",
+    }),
+  });
+
+  /* ------------------------------------------------------------------ Pure Security & Formatting Helpers */
+  function esc(val) {
+    if (val === null || val === undefined) return "";
+    return String(val).replace(/[&<>"'`]/g, function (ch) {
+      switch (ch) {
+        case "&": return "&amp;";
+        case "<": return "&lt;";
+        case ">": return "&gt;";
+        case '"': return "&quot;";
+        case "'": return "&#39;";
+        case "`": return "&#96;";
+        default: return ch;
+      }
+    });
+  }
+
+  function safeHex(val, fallback) {
+    if (typeof val === "string" && HEX_COLOR_RE.test(val.trim())) {
+      return val.trim();
+    }
+    return fallback;
+  }
+
+  function hexToRgba(hex, alpha) {
+    const clean = safeHex(hex, "#d6fb3e").slice(1);
+    let r = 214;
+    let g = 251;
+    let b = 62;
+    if (clean.length === 3) {
+      r = parseInt(clean[0] + clean[0], 16);
+      g = parseInt(clean[1] + clean[1], 16);
+      b = parseInt(clean[2] + clean[2], 16);
+    } else if (clean.length === 6) {
+      r = parseInt(clean.slice(0, 2), 16);
+      g = parseInt(clean.slice(2, 4), 16);
+      b = parseInt(clean.slice(4, 6), 16);
+    }
+    const a = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+    return "rgba(" + r + "," + g + "," + b + "," + a.toFixed(3) + ")";
+  }
+
+  function toNum(val, fallback) {
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") {
+      return fallback;
+    }
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return n === 0 ? 0 : n;
+  }
+
+  function clamp(val, lo, hi) {
+    return val < lo ? lo : (val > hi ? hi : val);
+  }
+
+  function resolveTheme(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const key = typeof o.theme === "string" && Object.prototype.hasOwnProperty.call(THEME_PRESETS, o.theme)
+      ? o.theme
+      : "obsidian-acid";
+    return THEME_PRESETS[key];
+  }
+
+  function fmtFixed(val, digits) {
+    const n = toNum(val, NaN);
+    if (!Number.isFinite(n)) return "--";
+    return n.toFixed(digits === undefined ? 2 : digits);
+  }
+
+  function fmtPctFromDec(val, digits, signed) {
+    const n = toNum(val, NaN);
+    if (!Number.isFinite(n)) return "--";
+    const pct = n * 100.0;
+    const d = digits === undefined ? 1 : digits;
+    const prefix = signed && pct > 0 ? "+" : "";
+    return prefix + pct.toFixed(d) + "%";
+  }
+
+  function fmtUsd(val) {
+    const n = toNum(val, NaN);
+    if (!Number.isFinite(n)) return "--";
+    const sign = n < 0 ? "-" : "";
+    return sign + "$" + Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function fmtShortTs(ts) {
+    if (!ts) return "--";
+    const s = String(ts).trim();
+    if (s.length >= 16 && (s[10] === "T" || s[10] === " ")) {
+      return s.slice(0, 16).replace("T", " ") + " UTC";
+    }
+    return s.slice(0, 24);
+  }
+
+  function stackColor(stackId, idx, T) {
+    const id = String(stackId || "").toLowerCase();
+    if (id === "apex_prime_v3") return "#d6fb3e";
+    if (id === "apex_all_weather_v2" || id === "apex_all_weather_superstack") return T.cyan;
+    if (id === "stack_combo") return T.info;
+    if (id === "stack_core") return T.warn;
+    if (id === "hl_core") return T.muted;
+    const palette = ["#d6fb3e", T.cyan, T.info, T.warn, T.halt, T.muted];
+    return palette[idx % palette.length];
+  }
+
+  function directionStyle(direction, T) {
+    const d = String(direction || "NEUTRAL").toUpperCase();
+    if (d === "LONG") return { fg: T.up, bg: T.okBg, border: T.up, cls: "pill ok" };
+    if (d === "SHORT") return { fg: T.down, bg: T.badBg, border: T.down, cls: "pill bad" };
+    if (d === "HEDGE") return { fg: T.cyan, bg: T.infoBg, border: T.cyan, cls: "pill info" };
+    if (d === "CAUTION") return { fg: T.warn, bg: T.warnBg, border: T.warn, cls: "pill warn" };
+    return { fg: T.soft, bg: T.mutedBg, border: T.edge, cls: "pill" };
+  }
+
+  function provenancePillHtml(prov, T) {
+    const p = String(prov || "OFFLINE CAUSAL FORECAST");
+    const meta = PROVENANCE_BADGES[p] || { tone: "warn", short: p };
+    const fg = meta.tone === "ok" ? T.up : (meta.tone === "info" ? T.info : T.warn);
+    const bg = meta.tone === "ok" ? T.okBg : (meta.tone === "info" ? T.infoBg : T.warnBg);
+    return (
+      '<span class="pill ' + esc(meta.tone) + '" ' +
+      'style="display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;' +
+      'letter-spacing:0.03em;white-space:nowrap;color:' + fg + ';background:' + bg + ';border:1px solid ' + hexToRgba(fg, 0.35) + ';">' +
+      esc(p) +
+      "</span>"
+    );
+  }
+
+  function statusTone(status, present, T) {
+    const s = String(status || "").toUpperCase();
+    if (!present || s === "NOT YET WRITTEN") {
+      return { fg: T.muted, bg: T.mutedBg, border: T.line, cls: "pill" };
+    }
+    if (s === "HALTED" || s === "FAILED") {
+      return { fg: T.down, bg: T.badBg, border: T.danger, cls: "pill bad" };
+    }
+    if (s === "WARN" || s === "IDLE" || s === "COLLECTING") {
+      return { fg: T.warn, bg: T.warnBg, border: T.warn, cls: "pill warn" };
+    }
+    if (s === "ENABLED" || s === "RUNNING" || s === "CANDIDATE" || s === "ACTIVE") {
+      return { fg: T.up, bg: T.okBg, border: T.up, cls: "pill ok" };
+    }
+    return { fg: T.info, bg: T.infoBg, border: T.info, cls: "pill info" };
+  }
+
+  /* ------------------------------------------------------------------ Pure Prediction Filtering */
+  function filterPredictions(predictions, state) {
+    const items = Array.isArray(predictions) ? predictions : [];
+    const st = state && typeof state === "object" ? state : {};
+    const cat = String(st.categoryFilter || "ALL").toUpperCase();
+    const q = String(st.search || "").trim().toLowerCase();
+
+    return items.filter(function (item) {
+      if (!item || typeof item !== "object") return false;
+      if (cat && cat !== "ALL") {
+        if (String(item.category || "").toUpperCase() !== cat) return false;
+      }
+      if (q) {
+        const hay = [
+          item.engine,
+          item.asset,
+          item.direction,
+          item.category,
+          item.expected_edge,
+          item.horizon,
+          item.rationale,
+          item.provenance,
+        ]
+          .map(function (x) { return String(x || ""); })
+          .join(" ")
+          .toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+  }
+
+  function normalizeState(payload, rawState) {
+    const s = rawState && typeof rawState === "object" ? rawState : {};
+    const stacks = payload && payload.stack_performance && Array.isArray(payload.stack_performance.stacks)
+      ? payload.stack_performance.stacks
+      : [];
+    const hidden = {};
+    if (s.hiddenStacks && typeof s.hiddenStacks === "object") {
+      Object.keys(s.hiddenStacks).forEach(function (k) {
+        if (s.hiddenStacks[k]) hidden[k] = true;
+      });
+    }
+    const expanded = {};
+    if (s.expandedEngines && typeof s.expandedEngines === "object") {
+      Object.keys(s.expandedEngines).forEach(function (k) {
+        if (s.expandedEngines[k]) expanded[k] = true;
+      });
+    }
+    const visibleStacks = stacks.filter(function (stk) {
+      return stk && stk.stack_id && !hidden[stk.stack_id];
+    });
+    return {
+      theme: String(s.theme || "obsidian-acid"),
+      categoryFilter: String(s.categoryFilter || "ALL").toUpperCase(),
+      search: String(s.search || ""),
+      hiddenStacks: hidden,
+      expandedEngines: expanded,
+      visibleStacks: visibleStacks,
+    };
+  }
+
+  /* ------------------------------------------------------------------ 1. Executive KPI & Provenance Header */
+  function renderHeaderAndKpis(payload, T) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const sum = p.summary && typeof p.summary === "object" ? p.summary : {};
+    const sp = p.stack_performance && typeof p.stack_performance === "object" ? p.stack_performance : {};
+    const cm = sp.correlation_matrix && typeof sp.correlation_matrix === "object" ? sp.correlation_matrix : {};
+
+    const feedsActive = Math.max(0, Math.round(toNum(sum.live_on_disk_feeds_active, 0)));
+    const feedsTotal = Math.max(1, Math.round(toNum(sum.live_on_disk_feeds_total, 9)));
+    const totalPreds = Math.max(0, Math.round(toNum(sum.total_predictions_count, 0)));
+    const livePreds = Math.max(0, Math.round(toNum(sum.live_predictions_count, 0)));
+    const modelPreds = Math.max(0, Math.round(toNum(sum.model_predictions_count, totalPreds - livePreds)));
+    const primeSharpe = toNum(sum.prime_v3_sharpe, NaN);
+    const primeRet = toNum(sum.prime_v3_return, NaN);
+    const primeDd = toNum(sum.prime_v3_max_dd, NaN);
+    const primeEnb = toNum(sum.prime_v3_enb, NaN);
+    const avgCorr = toNum(cm.avg_pairwise_corr, NaN);
+    const regime = String(sum.current_regime || "UNKNOWN");
+    const posture = String(sum.honest_posture || "LIVE FORWARD TELEMETRY + PAPER_SHADOW_ONLY MODELS");
+    const asOf = fmtShortTs(p.as_of_utc);
+
+    const kpiCards = [
+      {
+        label: "Live On-Disk Feeds",
+        value: feedsActive + " / " + feedsTotal,
+        sub: feedsActive > 0 ? "Real PC state under state/" : "Awaiting local state writes",
+        accent: feedsActive > 0 ? T.up : T.muted,
+      },
+      {
+        label: "Active Predictions",
+        value: String(totalPreds),
+        sub: livePreds + " live on-disk · " + modelPreds + " causal models",
+        accent: T.acid,
+      },
+      {
+        label: "Prime v3 Net Sharpe",
+        value: Number.isFinite(primeSharpe) ? primeSharpe.toFixed(2) : "--",
+        sub: "PAPER_SHADOW_ONLY · 12 sleeves",
+        accent: "#d6fb3e",
+      },
+      {
+        label: "Prime v3 Return / DD",
+        value: fmtPctFromDec(primeRet, 1, true),
+        sub: "Max DD " + (Number.isFinite(primeDd) ? (primeDd * 100.0).toFixed(2) + "%" : "--"),
+        accent: Number.isFinite(primeRet) && primeRet >= 0 ? T.up : T.down,
+      },
+      {
+        label: "Effective Bets (ENB)",
+        value: Number.isFinite(primeEnb) ? primeEnb.toFixed(2) : "--",
+        sub: "Avg pairwise corr " + (Number.isFinite(avgCorr) ? avgCorr.toFixed(3) : "--"),
+        accent: T.cyan,
+      },
+      {
+        label: "Causal Regime Posture",
+        value: regime.replace(/_/g, " "),
+        sub: "live_order_capable: false",
+        accent: regime.indexOf("STRESS") !== -1 || regime.indexOf("CONTAGION") !== -1 ? T.warn : T.info,
+      },
+    ];
+
+    const kpiHtml = kpiCards.map(function (k) {
+      return (
+        '<article class="card kpi" ' +
+        'style="padding:14px 16px;border-radius:12px;background:var(--raise,' + T.raise + ');' +
+        'border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:5px;min-width:0;">' +
+          '<div style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+            esc(k.label) +
+          "</div>" +
+          '<div class="num" style="font-size:21px;font-weight:700;line-height:1.15;color:' + safeHex(k.accent, T.text) + ';overflow-wrap:anywhere;">' +
+            esc(k.value) +
+          "</div>" +
+          '<div style="font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+            esc(k.sub) +
+          "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    return (
+      '<section data-pr="kpi-header" aria-label="Predictions Executive Summary" ' +
+      'style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');' +
+      'border:1px solid var(--edge,' + T.edge + ');display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%;">' +
+        '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px;">' +
+          '<div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 260px;">' +
+            '<div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:var(--acid,' + T.acid + ');">' +
+              "APEX FORWARD TELEMETRY &amp; MULTI-STACK ALPHA INTELLIGENCE" +
+            "</div>" +
+            '<h2 style="margin:0;font-size:20px;font-weight:700;color:var(--text,' + T.text + ');">' +
+              "Live Predictions, Forward Performance &amp; Sleeve Correlation" +
+            "</h2>" +
+            '<div style="font-size:12.5px;color:var(--soft,' + T.soft + ');">' +
+              esc(posture) + " · As of " + esc(asOf) +
+            "</div>" +
+          "</div>" +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+            provenancePillHtml("LIVE FORWARD ON-DISK", T) +
+            provenancePillHtml("PAPER_SHADOW_ONLY", T) +
+            provenancePillHtml("OFFLINE CAUSAL FORECAST", T) +
+          "</div>" +
+        "</header>" +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:10px;width:100%;">' +
+          kpiHtml +
+        "</div>" +
+      "</section>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ 2. Inline SVG Equity & Underwater Charts */
+  function renderEquityChartSvg(stacks, visibleMap, T) {
+    const W = 680;
+    const H = 260;
+    const padL = 56;
+    const padR = 22;
+    const padT = 22;
+    const padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const allStacks = Array.isArray(stacks) ? stacks : [];
+    const active = allStacks.filter(function (s) {
+      return s && s.stack_id && !visibleMap[s.stack_id] && Array.isArray(s.equity_curve) && s.equity_curve.length > 0;
+    });
+
+    if (active.length === 0) {
+      return (
+        '<svg data-pr-svg="equity" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Multi-Stack Normalized Equity Curve" ' +
+        'style="width:100%;max-width:100%;height:auto;display:block;background:' + T.bg + ';border-radius:10px;border:1px solid ' + T.line + ';">' +
+          '<text x="' + (W / 2) + '" y="' + (H / 2) + '" text-anchor="middle" fill="' + T.muted + '" font-size="13" font-family="sans-serif">' +
+            "Toggle one or more stacks above to display normalized NAV curves." +
+          "</text>" +
+        "</svg>"
+      );
+    }
+
+    let minNav = 100.0;
+    let maxNav = 100.0;
+    let maxIdx = 1;
+    let xLabels = [];
+
+    active.forEach(function (s) {
+      s.equity_curve.forEach(function (pt, idx) {
+        const nav = toNum(pt.nav, 100.0);
+        if (nav < minNav) minNav = nav;
+        if (nav > maxNav) maxNav = nav;
+        const xi = toNum(pt.i, idx);
+        if (xi > maxIdx) maxIdx = xi;
+      });
+      if (s.equity_curve.length > xLabels.length) {
+        xLabels = s.equity_curve;
+      }
+    });
+
+    const span = Math.max(2.0, maxNav - minNav);
+    const yMin = Math.floor((minNav - span * 0.12) * 10) / 10;
+    const yMax = Math.ceil((maxNav + span * 0.12) * 10) / 10;
+    const yRange = Math.max(1e-6, yMax - yMin);
+
+    function xOf(val) {
+      return padL + (clamp(val / Math.max(1, maxIdx), 0, 1) * plotW);
+    }
+    function yOf(nav) {
+      return padT + ((yMax - nav) / yRange) * plotH;
+    }
+
+    /* Horizontal grid & Y labels */
+    let gridHtml = "";
+    const yTicks = 4;
+    for (let k = 0; k <= yTicks; k++) {
+      const frac = k / yTicks;
+      const yVal = yMax - frac * yRange;
+      const yy = padT + frac * plotH;
+      gridHtml +=
+        '<line x1="' + padL + '" y1="' + yy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + yy.toFixed(1) + '" ' +
+        'stroke="' + T.line + '" stroke-width="1" stroke-dasharray="3 3"/>' +
+        '<text x="' + (padL - 8) + '" y="' + (yy + 4).toFixed(1) + '" text-anchor="end" fill="' + T.muted + '" ' +
+        'font-size="10.5" font-family="monospace">' + yVal.toFixed(1) + "</text>";
+    }
+
+    /* NAV 100.0 baseline */
+    if (100.0 >= yMin && 100.0 <= yMax) {
+      const y100 = yOf(100.0);
+      gridHtml +=
+        '<line x1="' + padL + '" y1="' + y100.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y100.toFixed(1) + '" ' +
+        'stroke="' + T.edge + '" stroke-width="1.2"/>';
+    }
+
+    /* X-axis date ticks (start, mid, end) */
+    let xAxisHtml = "";
+    if (xLabels.length > 0) {
+      const pick = [0, Math.floor((xLabels.length - 1) / 2), xLabels.length - 1];
+      const seen = {};
+      pick.forEach(function (pi) {
+        if (seen[pi]) return;
+        seen[pi] = true;
+        const pt = xLabels[pi];
+        const xx = xOf(toNum(pt.i, pi));
+        const anchor = pi === 0 ? "start" : (pi === xLabels.length - 1 ? "end" : "middle");
+        xAxisHtml +=
+          '<text x="' + xx.toFixed(1) + '" y="' + (H - 10) + '" text-anchor="' + anchor + '" fill="' + T.muted + '" ' +
+          'font-size="10" font-family="monospace">' + esc(pt.label || ("T" + pi)) + "</text>";
+      });
+    }
+
+    /* Draw non-Prime stacks first, then APEX Prime v3 on top so acid green shines cleanly */
+    const ordered = active.slice().sort(function (a, b) {
+      const pa = a.stack_id === "apex_prime_v3" ? 1 : 0;
+      const pb = b.stack_id === "apex_prime_v3" ? 1 : 0;
+      return pa - pb;
+    });
+
+    let seriesHtml = "";
+    ordered.forEach(function (s) {
+      const origIdx = allStacks.indexOf(s);
+      const isPrime = s.stack_id === "apex_prime_v3";
+      const col = safeHex(stackColor(s.stack_id, origIdx < 0 ? 0 : origIdx, T), T.acid);
+      const pts = s.equity_curve.map(function (pt, idx) {
+        const px = xOf(toNum(pt.i, idx));
+        const py = yOf(toNum(pt.nav, 100.0));
+        return px.toFixed(1) + "," + py.toFixed(1);
+      });
+      if (isPrime && pts.length >= 2) {
+        const firstX = xOf(toNum(s.equity_curve[0].i, 0)).toFixed(1);
+        const lastX = xOf(toNum(s.equity_curve[s.equity_curve.length - 1].i, s.equity_curve.length - 1)).toFixed(1);
+        const baseY = (padT + plotH).toFixed(1);
+        seriesHtml +=
+          '<polygon points="' + firstX + "," + baseY + " " + pts.join(" ") + " " + lastX + "," + baseY + '" ' +
+          'fill="' + hexToRgba("#d6fb3e", 0.09) + '"/>';
+      }
+      seriesHtml +=
+        '<polyline fill="none" stroke="' + col + '" stroke-width="' + (isPrime ? "2.6" : "1.7") + '" ' +
+        'stroke-linejoin="round" stroke-linecap="round" opacity="' + (isPrime ? "1" : "0.86") + '" ' +
+        'data-pr-series="' + esc(s.stack_id) + '" points="' + pts.join(" ") + '">' +
+          "<title>" + esc(s.display_name || s.stack_id) + " · End NAV " + fmtFixed(s.equity_curve[s.equity_curve.length - 1].nav, 2) + "</title>" +
+        "</polyline>";
+
+      const lastPt = s.equity_curve[s.equity_curve.length - 1];
+      const lx = xOf(toNum(lastPt.i, s.equity_curve.length - 1));
+      const ly = yOf(toNum(lastPt.nav, 100.0));
+      seriesHtml +=
+        '<circle cx="' + lx.toFixed(1) + '" cy="' + ly.toFixed(1) + '" r="' + (isPrime ? "3.8" : "2.6") + '" fill="' + col + '"/>';
+    });
+
+    return (
+      '<svg data-pr-svg="equity" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Multi-Stack Normalized Equity Curve" ' +
+      'style="width:100%;max-width:100%;height:auto;display:block;background:' + T.bg + ';border-radius:10px;border:1px solid ' + T.line + ';">' +
+        gridHtml +
+        seriesHtml +
+        xAxisHtml +
+        '<text x="' + padL + '" y="14" fill="' + T.soft + '" font-size="10.5" font-weight="700" font-family="sans-serif">' +
+          "NORMALIZED NAV (START = 100.0 · NET OF FRICTION)" +
+        "</text>" +
+      "</svg>"
+    );
+  }
+
+  function renderDrawdownChartSvg(stacks, visibleMap, T) {
+    const W = 680;
+    const H = 200;
+    const padL = 56;
+    const padR = 22;
+    const padT = 22;
+    const padB = 32;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const allStacks = Array.isArray(stacks) ? stacks : [];
+    const active = allStacks.filter(function (s) {
+      return s && s.stack_id && !visibleMap[s.stack_id] && Array.isArray(s.equity_curve) && s.equity_curve.length > 0;
+    });
+
+    if (active.length === 0) {
+      return (
+        '<svg data-pr-svg="drawdown" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Underwater Drawdown Chart" ' +
+        'style="width:100%;max-width:100%;height:auto;display:block;background:' + T.bg + ';border-radius:10px;border:1px solid ' + T.line + ';">' +
+          '<text x="' + (W / 2) + '" y="' + (H / 2) + '" text-anchor="middle" fill="' + T.muted + '" font-size="13" font-family="sans-serif">' +
+            "Toggle one or more stacks above to display underwater drawdowns." +
+          "</text>" +
+        "</svg>"
+      );
+    }
+
+    let minDd = -1.0;
+    let maxIdx = 1;
+    let xLabels = [];
+    active.forEach(function (s) {
+      s.equity_curve.forEach(function (pt, idx) {
+        const dd = -Math.abs(toNum(pt.dd_pct, 0.0));
+        if (dd < minDd) minDd = dd;
+        const xi = toNum(pt.i, idx);
+        if (xi > maxIdx) maxIdx = xi;
+      });
+      if (s.equity_curve.length > xLabels.length) {
+        xLabels = s.equity_curve;
+      }
+    });
+
+    const yMin = Math.floor(minDd * 1.15 * 10) / 10;
+    const yRange = Math.max(0.5, 0.0 - yMin);
+
+    function xOf(val) {
+      return padL + (clamp(val / Math.max(1, maxIdx), 0, 1) * plotW);
+    }
+    function yOf(dd) {
+      return padT + ((0.0 - dd) / yRange) * plotH;
+    }
+
+    let gridHtml = "";
+    const yTicks = 3;
+    for (let k = 0; k <= yTicks; k++) {
+      const frac = k / yTicks;
+      const yVal = 0.0 - frac * yRange;
+      const yy = padT + frac * plotH;
+      gridHtml +=
+        '<line x1="' + padL + '" y1="' + yy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + yy.toFixed(1) + '" ' +
+        'stroke="' + (k === 0 ? T.edge : T.line) + '" stroke-width="' + (k === 0 ? "1.2" : "1") + '"' +
+        (k === 0 ? "" : ' stroke-dasharray="3 3"') + "/>" +
+        '<text x="' + (padL - 8) + '" y="' + (yy + 4).toFixed(1) + '" text-anchor="end" fill="' + T.muted + '" ' +
+        'font-size="10.5" font-family="monospace">' + yVal.toFixed(1) + "%</text>";
+    }
+
+    let xAxisHtml = "";
+    if (xLabels.length > 0) {
+      const pick = [0, Math.floor((xLabels.length - 1) / 2), xLabels.length - 1];
+      const seen = {};
+      pick.forEach(function (pi) {
+        if (seen[pi]) return;
+        seen[pi] = true;
+        const pt = xLabels[pi];
+        const xx = xOf(toNum(pt.i, pi));
+        const anchor = pi === 0 ? "start" : (pi === xLabels.length - 1 ? "end" : "middle");
+        xAxisHtml +=
+          '<text x="' + xx.toFixed(1) + '" y="' + (H - 10) + '" text-anchor="' + anchor + '" fill="' + T.muted + '" ' +
+          'font-size="10" font-family="monospace">' + esc(pt.label || ("T" + pi)) + "</text>";
+      });
+    }
+
+    const ordered = active.slice().sort(function (a, b) {
+      const pa = a.stack_id === "apex_prime_v3" ? 1 : 0;
+      const pb = b.stack_id === "apex_prime_v3" ? 1 : 0;
+      return pa - pb;
+    });
+
+    let seriesHtml = "";
+    ordered.forEach(function (s) {
+      const origIdx = allStacks.indexOf(s);
+      const isPrime = s.stack_id === "apex_prime_v3";
+      const col = safeHex(stackColor(s.stack_id, origIdx < 0 ? 0 : origIdx, T), T.down);
+      const pts = s.equity_curve.map(function (pt, idx) {
+        const px = xOf(toNum(pt.i, idx));
+        const dd = -Math.abs(toNum(pt.dd_pct, 0.0));
+        const py = yOf(dd);
+        return px.toFixed(1) + "," + py.toFixed(1);
+      });
+      if (isPrime && pts.length >= 2) {
+        const firstX = xOf(toNum(s.equity_curve[0].i, 0)).toFixed(1);
+        const lastX = xOf(toNum(s.equity_curve[s.equity_curve.length - 1].i, s.equity_curve.length - 1)).toFixed(1);
+        const topY = padT.toFixed(1);
+        seriesHtml +=
+          '<polygon points="' + firstX + "," + topY + " " + pts.join(" ") + " " + lastX + "," + topY + '" ' +
+          'fill="' + hexToRgba(T.down, 0.14) + '"/>';
+      }
+      seriesHtml +=
+        '<polyline fill="none" stroke="' + col + '" stroke-width="' + (isPrime ? "2.4" : "1.5") + '" ' +
+        'stroke-linejoin="round" stroke-linecap="round" opacity="' + (isPrime ? "1" : "0.82") + '" ' +
+        'data-pr-dd-series="' + esc(s.stack_id) + '" points="' + pts.join(" ") + '">' +
+          "<title>" + esc(s.display_name || s.stack_id) + " · Max DD " + fmtPctFromDec(s.max_drawdown, 2, false) + "</title>" +
+        "</polyline>";
+    });
+
+    return (
+      '<svg data-pr-svg="drawdown" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Underwater Drawdown Chart" ' +
+      'style="width:100%;max-width:100%;height:auto;display:block;background:' + T.bg + ';border-radius:10px;border:1px solid ' + T.line + ';">' +
+        gridHtml +
+        seriesHtml +
+        xAxisHtml +
+        '<text x="' + padL + '" y="14" fill="' + T.soft + '" font-size="10.5" font-weight="700" font-family="sans-serif">' +
+          "UNDERWATER DRAWDOWN (% FROM PEAK)" +
+        "</text>" +
+      "</svg>"
+    );
+  }
+
+  function renderStackPerformanceSection(payload, st, T) {
+    const sp = payload && payload.stack_performance && typeof payload.stack_performance === "object"
+      ? payload.stack_performance
+      : {};
+    const stacks = Array.isArray(sp.stacks) ? sp.stacks : [];
+    const prSnap = sp.paper_runner_snapshot && typeof sp.paper_runner_snapshot === "object"
+      ? sp.paper_runner_snapshot
+      : null;
+
+    const chipsHtml = stacks.map(function (s, idx) {
+      const sid = String(s.stack_id || ("stack_" + idx));
+      const isOn = !st.hiddenStacks[sid];
+      const col = safeHex(stackColor(sid, idx, T), T.acid);
+      return (
+        '<button type="button" data-pr-stack="' + esc(sid) + '" aria-pressed="' + (isOn ? "true" : "false") + '" ' +
+        'style="display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:8px 14px;border-radius:999px;cursor:pointer;' +
+        'font-size:12.5px;font-weight:700;border:1px solid ' + (isOn ? col : T.edge) + ';' +
+        'background:' + (isOn ? hexToRgba(col, 0.14) : T.raise) + ';color:' + (isOn ? T.text : T.muted) + ';">' +
+          '<span aria-hidden="true" style="width:9px;height:9px;border-radius:50%;background:' + col + ';opacity:' + (isOn ? "1" : "0.35") + ';"></span>' +
+          "<span>" + esc(s.display_name || sid) + "</span>" +
+        "</button>"
+      );
+    }).join("");
+
+    const rowsHtml = stacks.map(function (s, idx) {
+      const sid = String(s.stack_id || "");
+      const isPrime = sid === "apex_prime_v3";
+      const col = safeHex(stackColor(sid, idx, T), T.acid);
+      const isOn = !st.hiddenStacks[sid];
+      return (
+        '<tr style="opacity:' + (isOn ? "1" : "0.48") + ';border-bottom:1px solid var(--line,' + T.line + ');">' +
+          '<td style="padding:10px 10px;font-weight:' + (isPrime ? "700" : "600") + ';color:' + (isPrime ? "#d6fb3e" : T.text) + ';white-space:nowrap;">' +
+            '<span aria-hidden="true" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:' + col + ';margin-right:7px;"></span>' +
+            esc(s.display_name || sid) +
+          "</td>" +
+          '<td class="n num" style="padding:10px 8px;text-align:right;font-family:var(--mono,monospace);">' + fmtFixed(s.net_sharpe, 2) + "</td>" +
+          '<td class="n num" style="padding:10px 8px;text-align:right;font-family:var(--mono,monospace);color:' + (toNum(s.annualized_return, 0) >= 0 ? T.up : T.down) + ';">' + fmtPctFromDec(s.annualized_return, 1, true) + "</td>" +
+          '<td class="n num" style="padding:10px 8px;text-align:right;font-family:var(--mono,monospace);color:' + T.down + ';">-' + fmtPctFromDec(Math.abs(toNum(s.max_drawdown, 0)), 2, false) + "</td>" +
+          '<td class="n num" style="padding:10px 8px;text-align:right;font-family:var(--mono,monospace);">' + fmtFixed(s.calmar, 2) + "</td>" +
+          '<td class="n num" style="padding:10px 8px;text-align:right;font-family:var(--mono,monospace);">' + fmtFixed(s.dsr, 3) + "</td>" +
+          '<td class="n num" style="padding:10px 8px;text-align:right;font-family:var(--mono,monospace);color:' + T.cyan + ';">' + fmtFixed(s.enb, 2) + "</td>" +
+          '<td class="n num" style="padding:10px 8px;text-align:right;font-family:var(--mono,monospace);">' + fmtPctFromDec(s.win_rate, 1, false) + "</td>" +
+          '<td style="padding:10px 8px;">' + provenancePillHtml(s.provenance || "PAPER_SHADOW_ONLY", T) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const paperRibbonHtml = prSnap && prSnap.available
+      ? (
+        '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;' +
+        'padding:10px 12px;border-radius:10px;background:var(--raise,' + T.raise + ');border:1px solid var(--line,' + T.line + ');font-size:12px;">' +
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
+            '<span style="font-weight:700;color:var(--info,' + T.info + ');">Multi-Sleeve Paper Shadow Runner</span>' +
+            '<span style="color:var(--soft,' + T.soft + ');">Status: ' + esc(prSnap.status || "READY") + "</span>" +
+            '<span class="mono" style="color:var(--text2,' + T.text2 + ');">Eq ' + esc(fmtUsd(prSnap.equity_usd)) + " · Ticks " + esc(String(prSnap.tick_count || 0)) + " · Sleeves " + esc(String(prSnap.sleeve_count || 15)) + "</span>" +
+          "</div>" +
+          '<span style="color:var(--muted,' + T.muted + ');font-family:var(--mono,monospace);">' +
+            "PAPER_SHADOW_ONLY · live_orders_sent=0 · Sentinel " + esc(prSnap.sentinel_level || "NOMINAL") +
+          "</span>" +
+        "</div>"
+      )
+      : "";
+
+    return (
+      '<section data-pr="charts" aria-label="Multi-Stack Equity and Drawdown Performance" ' +
+      'style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');' +
+      'border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%;">' +
+        '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div>' +
+            '<h3 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Multi-Stack Equity Curve &amp; Underwater Drawdown</h3>' +
+            '<div style="font-size:12px;color:var(--muted,' + T.muted + ');">APEX Prime v3 (acid green) vs Wave 9 All-Weather &amp; Core Baselines · Click chips to toggle stacks</div>' +
+          "</div>" +
+          provenancePillHtml("PAPER_SHADOW_ONLY", T) +
+        "</header>" +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;" role="group" aria-label="Toggle stack series">' +
+          chipsHtml +
+        "</div>" +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px;width:100%;">' +
+          '<div style="min-width:0;max-width:100%;overflow:hidden;">' + renderEquityChartSvg(stacks, st.hiddenStacks, T) + "</div>" +
+          '<div style="min-width:0;max-width:100%;overflow:hidden;">' + renderDrawdownChartSvg(stacks, st.hiddenStacks, T) + "</div>" +
+        "</div>" +
+        (stacks.length
+          ? (
+            '<div class="tw" style="overflow-x:auto;max-width:100%;border:1px solid var(--line,' + T.line + ');border-radius:10px;">' +
+              '<table style="width:100%;border-collapse:collapse;font-size:12.5px;">' +
+                '<thead><tr style="background:var(--raise,' + T.raise + ');border-bottom:1px solid var(--edge,' + T.edge + ');">' +
+                  '<th style="text-align:left;padding:9px 10px;color:var(--muted,' + T.muted + ');">Stack</th>' +
+                  '<th style="text-align:right;padding:9px 8px;color:var(--muted,' + T.muted + ');">Net Sharpe</th>' +
+                  '<th style="text-align:right;padding:9px 8px;color:var(--muted,' + T.muted + ');">Ann. Ret</th>' +
+                  '<th style="text-align:right;padding:9px 8px;color:var(--muted,' + T.muted + ');">Max DD</th>' +
+                  '<th style="text-align:right;padding:9px 8px;color:var(--muted,' + T.muted + ');">Calmar</th>' +
+                  '<th style="text-align:right;padding:9px 8px;color:var(--muted,' + T.muted + ');">DSR</th>' +
+                  '<th style="text-align:right;padding:9px 8px;color:var(--muted,' + T.muted + ');">ENB</th>' +
+                  '<th style="text-align:right;padding:9px 8px;color:var(--muted,' + T.muted + ');">Win Rate</th>' +
+                  '<th style="text-align:left;padding:9px 8px;color:var(--muted,' + T.muted + ');">Provenance</th>' +
+                "</tr></thead>" +
+                "<tbody>" + rowsHtml + "</tbody>" +
+              "</table>" +
+            "</div>"
+          )
+          : "") +
+        paperRibbonHtml +
+      "</section>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ 3. Live On-Disk Forward Desk Grid */
+  function formatMetricValue(v) {
+    if (v === null || v === undefined) return "--";
+    if (typeof v === "boolean") return v ? "YES" : "NO";
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) return "--";
+      return Math.abs(v) >= 1000 ? v.toLocaleString("en-US", { maximumFractionDigits: 2 }) : String(v);
+    }
+    if (typeof v === "object") {
+      const ks = Object.keys(v);
+      return ks.length ? ks.slice(0, 4).map(function (k) { return k + ":" + v[k]; }).join(", ") : "--";
+    }
+    return String(v);
+  }
+
+  function renderLiveForwardEnginesSection(payload, st, T) {
+    const engines = payload && Array.isArray(payload.live_forward_engines)
+      ? payload.live_forward_engines
+      : [];
+
+    const cardsHtml = engines.map(function (eng, idx) {
+      const e = eng && typeof eng === "object" ? eng : {};
+      const eid = String(e.id || ("engine_" + idx));
+      const present = Boolean(e.present);
+      const tone = statusTone(e.status, present, T);
+      const metrics = e.metrics && typeof e.metrics === "object" ? e.metrics : {};
+      const metricKeys = Object.keys(metrics).filter(function (k) {
+        return metrics[k] !== null && metrics[k] !== undefined && metrics[k] !== "";
+      }).slice(0, 4);
+      const recent = Array.isArray(e.recent_items) ? e.recent_items : [];
+      const expanded = Boolean(st.expandedEngines[eid]);
+
+      const metricsHtml = metricKeys.length
+        ? (
+          '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;">' +
+            metricKeys.map(function (mk) {
+              return (
+                '<div style="padding:6px 8px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid var(--line,' + T.line + ');min-width:0;">' +
+                  '<div style="font-size:10px;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted,' + T.muted + ');overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+                    esc(mk.replace(/_/g, " ")) +
+                  "</div>" +
+                  '<div class="mono" style="font-size:12px;font-weight:700;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
+                    esc(formatMetricValue(metrics[mk])) +
+                  "</div>" +
+                "</div>"
+              );
+            }).join("") +
+          "</div>"
+        )
+        : (
+          '<div style="padding:8px 10px;border-radius:8px;border:1px dashed var(--edge,' + T.edge + ');font-size:12px;color:var(--muted,' + T.muted + ');">' +
+            "No local state written yet on this host (never fabricated)." +
+          "</div>"
+        );
+
+      const recentPanelHtml = recent.length
+        ? (
+          '<div style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">' +
+            '<button type="button" data-pr-engine-toggle="' + esc(eid) + '" aria-expanded="' + (expanded ? "true" : "false") + '" ' +
+            'style="min-height:44px;padding:6px 12px;border-radius:8px;background:var(--bg,' + T.bg + ');color:var(--text2,' + T.text2 + ');' +
+            'border:1px solid var(--edge,' + T.edge + ');font-size:12px;font-weight:600;cursor:pointer;text-align:left;display:flex;justify-content:space-between;align-items:center;">' +
+              "<span>" + (expanded ? "Hide" : "Show") + " Recent Activity (" + recent.length + ")</span>" +
+              '<span aria-hidden="true">' + (expanded ? "-" : "+") + "</span>" +
+            "</button>" +
+            (expanded
+              ? (
+                '<div data-pr-engine-recent="' + esc(eid) + '" style="display:flex;flex-direction:column;gap:5px;max-height:220px;overflow-y:auto;">' +
+                  recent.slice(0, 6).map(function (it) {
+                    const ds = directionStyle(it.direction, T);
+                    return (
+                      '<div style="padding:7px 9px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid var(--line,' + T.line + ');font-size:11.5px;display:flex;flex-direction:column;gap:3px;">' +
+                        '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                          '<strong style="color:var(--text,' + T.text + ');">' + esc(it.asset || "ITEM") + "</strong>" +
+                          '<span style="padding:1px 7px;border-radius:999px;font-size:10px;font-weight:700;color:' + ds.fg + ';background:' + ds.bg + ';">' +
+                            esc(it.direction || "INFO") +
+                          "</span>" +
+                        "</div>" +
+                        '<div style="color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' + esc(it.detail || "") + "</div>" +
+                        (it.ts ? '<div class="mono" style="font-size:10px;color:var(--muted,' + T.muted + ');">' + esc(fmtShortTs(it.ts)) + "</div>" : "") +
+                      "</div>"
+                    );
+                  }).join("") +
+                "</div>"
+              )
+              : "") +
+          "</div>"
+        )
+        : "";
+
+      return (
+        '<article data-pr-engine-card="' + esc(eid) + '" data-pr-present="' + (present ? "true" : "false") + '" ' +
+        'style="padding:14px;border-radius:12px;background:var(--raise,' + T.raise + ');' +
+        'border:1px solid ' + (present ? hexToRgba(tone.fg, 0.35) : T.line) + ';display:flex;flex-direction:column;gap:9px;min-width:0;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">' +
+            '<div style="min-width:0;">' +
+              '<h4 style="margin:0;font-size:14px;font-weight:700;color:var(--text,' + T.text + ');">' + esc(e.label || eid) + "</h4>" +
+              '<div class="mono" style="font-size:10.5px;color:var(--muted,' + T.muted + ');">' + esc(e.as_of_utc ? fmtShortTs(e.as_of_utc) : "state/" + eid) + "</div>" +
+            "</div>" +
+            '<span class="' + tone.cls + '" style="padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;' +
+            'color:' + tone.fg + ';background:' + tone.bg + ';border:1px solid ' + hexToRgba(tone.fg, 0.35) + ';white-space:nowrap;">' +
+              esc(e.status || (present ? "ACTIVE" : "NOT YET WRITTEN")) +
+            "</span>" +
+          "</div>" +
+          '<p style="margin:0;font-size:12px;line-height:1.42;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+            esc(e.summary_line || "") +
+          "</p>" +
+          metricsHtml +
+          recentPanelHtml +
+        "</article>"
+      );
+    }).join("");
+
+    return (
+      '<section data-pr="engines" aria-label="Live On-Disk Forward Desk and AI Prediction Engines" ' +
+      'style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');' +
+      'border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%;">' +
+        '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div>' +
+            '<h3 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Live On-Disk Forward Desk &amp; AI Prediction Engines</h3>' +
+            '<div style="font-size:12px;color:var(--muted,' + T.muted + ');">Direct read-only parsers across all 9 local PC state/ forward modules (secret-scrubbed)</div>' +
+          "</div>" +
+          provenancePillHtml("LIVE FORWARD ON-DISK", T) +
+        "</header>" +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr));gap:12px;width:100%;">' +
+          cardsHtml +
+        "</div>" +
+      "</section>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ 4. Filterable Predictions Board */
+  function renderPredictionsBoardSection(payload, st, T) {
+    const allPreds = payload && Array.isArray(payload.alpha_predictions) ? payload.alpha_predictions : [];
+    const filtered = filterPredictions(allPreds, st);
+
+    const chipsHtml = FILTER_CATEGORIES.map(function (cat) {
+      const count = cat.id === "ALL"
+        ? allPreds.length
+        : allPreds.filter(function (x) { return String(x.category || "").toUpperCase() === cat.id; }).length;
+      const active = st.categoryFilter === cat.id;
+      return (
+        '<button type="button" data-pr-filter="' + esc(cat.id) + '" aria-pressed="' + (active ? "true" : "false") + '" ' +
+        'style="min-height:44px;padding:8px 14px;border-radius:999px;cursor:pointer;font-size:12.5px;font-weight:700;' +
+        'border:1px solid ' + (active ? T.acid : T.edge) + ';' +
+        'background:' + (active ? T.acid : T.raise) + ';color:' + (active ? T.bg : T.text2) + ';">' +
+          esc(cat.label) + ' <span class="mono" style="opacity:0.8;">(' + count + ")</span>" +
+        "</button>"
+      );
+    }).join("");
+
+    const cardsHtml = filtered.length
+      ? filtered.map(function (item, idx) {
+          const ds = directionStyle(item.direction, T);
+          const conv = clamp(toNum(item.conviction_pct, 0), 0, 100);
+          const score = toNum(item.signal_score, 0);
+          return (
+            '<article data-pr-pred-id="' + esc(item.id || ("pred_" + idx)) + '" data-pr-category="' + esc(item.category || "") + '" ' +
+            'style="padding:14px;border-radius:12px;background:var(--raise,' + T.raise + ');' +
+            'border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:9px;min-width:0;">' +
+              '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">' +
+                '<div style="min-width:0;">' +
+                  '<div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+                    esc(item.engine || "APEX Engine") + " · " + esc(item.horizon || "1D") +
+                  "</div>" +
+                  '<div style="font-size:15px;font-weight:700;color:var(--text,' + T.text + ');margin-top:2px;overflow-wrap:anywhere;">' +
+                    esc(item.asset || "PORTFOLIO") +
+                  "</div>" +
+                "</div>" +
+                '<span class="' + ds.cls + '" style="padding:3px 10px;border-radius:999px;font-size:11px;font-weight:800;' +
+                'color:' + ds.fg + ';background:' + ds.bg + ';border:1px solid ' + hexToRgba(ds.border, 0.45) + ';white-space:nowrap;">' +
+                  esc(String(item.direction || "NEUTRAL").toUpperCase()) +
+                "</span>" +
+              "</div>" +
+
+              /* Conviction Meter Bar */
+              '<div style="display:flex;flex-direction:column;gap:4px;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;">' +
+                  '<span style="color:var(--muted,' + T.muted + ');">Conviction · Score ' + esc(score.toFixed(3)) + "</span>" +
+                  '<strong class="mono" style="color:' + ds.fg + ';">' + conv.toFixed(1) + "%</strong>" +
+                "</div>" +
+                '<div role="progressbar" aria-valuenow="' + conv.toFixed(1) + '" aria-valuemin="0" aria-valuemax="100" ' +
+                'style="height:6px;border-radius:4px;background:var(--line,' + T.line + ');overflow:hidden;">' +
+                  '<div style="height:6px;width:' + conv.toFixed(1) + '%;background:' + ds.fg + ';border-radius:4px;"></div>' +
+                "</div>" +
+              "</div>" +
+
+              '<div style="padding:7px 9px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid var(--line,' + T.line + ');' +
+              'font-size:12px;font-weight:600;color:var(--text2,' + T.text2 + ');overflow-wrap:anywhere;">' +
+                '<span style="color:var(--muted,' + T.muted + ');font-weight:500;">Expected Edge: </span>' +
+                esc(item.expected_edge || "--") +
+              "</div>" +
+
+              '<p style="margin:0;font-size:12px;line-height:1.45;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+                esc(item.rationale || "") +
+              "</p>" +
+
+              '<div style="margin-top:auto;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line,' + T.line + ');">' +
+                provenancePillHtml(item.provenance || "OFFLINE CAUSAL FORECAST", T) +
+                '<span class="mono" style="font-size:10.5px;color:var(--muted,' + T.muted + ');">' + esc(fmtShortTs(item.as_of_utc)) + "</span>" +
+              "</div>" +
+            "</article>"
+          );
+        }).join("")
+      : (
+        '<div style="padding:18px;border-radius:10px;border:1px dashed var(--edge,' + T.edge + ');color:var(--muted,' + T.muted + ');font-size:13px;">' +
+          "No predictions match the active category filter and search query." +
+        "</div>"
+      );
+
+    return (
+      '<section data-pr="predictions" aria-label="Filterable Causal Predictions and Alpha Forecast Board" ' +
+      'style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');' +
+      'border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%;">' +
+        '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div>' +
+            '<h3 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Causal Predictions &amp; Alpha Forecast Board</h3>' +
+            '<div style="font-size:12px;color:var(--muted,' + T.muted + ');" data-pr-pred-count="1">' +
+              "Showing " + filtered.length + " of " + allPreds.length + " forecasts · Strictly advisory (live_order_capable=false)" +
+            "</div>" +
+          "</div>" +
+          '<input type="search" data-pr-search="1" value="' + esc(st.search) + '" ' +
+          'placeholder="Search asset, engine, rationale..." aria-label="Search predictions" ' +
+          'style="min-height:44px;min-width:0;width:100%;max-width:290px;padding:8px 12px;border-radius:10px;' +
+          'background:var(--raise,' + T.raise + ');color:var(--text,' + T.text + ');border:1px solid var(--edge,' + T.edge + ');font-size:13px;"/>' +
+        "</header>" +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;" role="group" aria-label="Filter prediction category">' +
+          chipsHtml +
+        "</div>" +
+        '<div data-pr-pred-grid="1" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px;width:100%;">' +
+          cardsHtml +
+        "</div>" +
+      "</section>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ 5. 12-Sleeve Pairwise Correlation Heatmap */
+  function corrCellColor(rho, isDiag, T) {
+    if (isDiag) return "#22291f";
+    const r = clamp(toNum(rho, 0), -1, 1);
+    if (r >= 0) {
+      /* 0 -> #121612, +1 -> warm amber/crimson */
+      const t = Math.pow(r, 0.85);
+      const R = Math.round(18 + t * (239 - 18));
+      const G = Math.round(22 + t * (88 - 22));
+      const B = Math.round(18 + t * (94 - 18));
+      return "rgb(" + R + "," + G + "," + B + ")";
+    }
+    /* 0 -> #121612, -1 -> cool institutional cyan/blue */
+    const t = Math.pow(-r, 0.85);
+    const R = Math.round(18 + t * (34 - 18));
+    const G = Math.round(22 + t * (190 - 22));
+    const B = Math.round(18 + t * (224 - 18));
+    return "rgb(" + R + "," + G + "," + B + ")";
+  }
+
+  function renderCorrelationMatrixSvg(corrObj, T) {
+    const cm = corrObj && typeof corrObj === "object" ? corrObj : {};
+    const labels = Array.isArray(cm.labels) ? cm.labels : (Array.isArray(cm.sleeve_ids) ? cm.sleeve_ids : []);
+    const matrix = Array.isArray(cm.matrix) ? cm.matrix : [];
+    const n = Math.min(labels.length, matrix.length);
+
+    if (n === 0) {
+      return (
+        '<svg data-pr-svg="corr" viewBox="0 0 640 160" role="img" aria-label="12-Sleeve Correlation Matrix" ' +
+        'style="width:100%;max-width:100%;height:auto;display:block;background:' + T.bg + ';border-radius:10px;border:1px solid ' + T.line + ';">' +
+          '<text x="320" y="84" text-anchor="middle" fill="' + T.muted + '" font-size="13" font-family="sans-serif">' +
+            "12-sleeve correlation matrix unavailable." +
+          "</text>" +
+        "</svg>"
+      );
+    }
+
+    const cell = 38;
+    const padL = 104;
+    const padT = 82;
+    const padR = 18;
+    const padB = 34;
+    const W = padL + n * cell + padR;
+    const H = padT + n * cell + padB;
+
+    let cellsHtml = "";
+    let labelsHtml = "";
+
+    for (let i = 0; i < n; i++) {
+      const row = Array.isArray(matrix[i]) ? matrix[i] : [];
+      const rowY = padT + i * cell;
+      const lbl = String(labels[i] || ("S" + (i + 1)));
+
+      /* Row label */
+      labelsHtml +=
+        '<text x="' + (padL - 8) + '" y="' + (rowY + cell / 2 + 4).toFixed(1) + '" text-anchor="end" ' +
+        'fill="' + T.text2 + '" font-size="10.5" font-weight="600" font-family="sans-serif">' +
+          esc(lbl) +
+        "</text>";
+
+      /* Column label rotated -40 deg */
+      const colX = padL + i * cell + cell / 2;
+      labelsHtml +=
+        '<text x="' + colX.toFixed(1) + '" y="' + (padT - 8) + '" text-anchor="start" ' +
+        'transform="rotate(-40 ' + colX.toFixed(1) + " " + (padT - 8) + ')" ' +
+        'fill="' + T.text2 + '" font-size="10.5" font-weight="600" font-family="sans-serif">' +
+          esc(lbl) +
+        "</text>";
+
+      for (let j = 0; j < n; j++) {
+        const val = i === j ? 1.0 : clamp(toNum(row[j], 0.0), -1.0, 1.0);
+        const cx = padL + j * cell;
+        const fill = corrCellColor(val, i === j, T);
+        const textCol = i === j ? T.acid : (Math.abs(val) > 0.55 ? "#060706" : T.text);
+        cellsHtml +=
+          '<rect x="' + cx + '" y="' + rowY + '" width="' + (cell - 2) + '" height="' + (cell - 2) + '" rx="4" ' +
+          'fill="' + fill + '" stroke="' + T.bg + '" stroke-width="1">' +
+            "<title>" + esc(lbl) + " vs " + esc(labels[j] || "") + ": " + val.toFixed(3) + "</title>" +
+          "</rect>" +
+          '<text x="' + (cx + (cell - 2) / 2).toFixed(1) + '" y="' + (rowY + (cell - 2) / 2 + 3.5).toFixed(1) + '" ' +
+          'text-anchor="middle" fill="' + textCol + '" font-size="9.5" font-weight="' + (i === j ? "700" : "600") + '" font-family="monospace">' +
+            (i === j ? "1.00" : val.toFixed(2)) +
+          "</text>";
+      }
+    }
+
+    /* Legend strip at bottom */
+    const legY = padT + n * cell + 14;
+    const legendHtml =
+      '<text x="' + padL + '" y="' + (legY + 9) + '" fill="' + T.cyan + '" font-size="10" font-family="monospace">-1.0 Inverse</text>' +
+      '<rect x="' + (padL + 84) + '" y="' + legY + '" width="22" height="10" rx="2" fill="rgb(34,190,224)"/>' +
+      '<rect x="' + (padL + 108) + '" y="' + legY + '" width="22" height="10" rx="2" fill="rgb(24,90,104)"/>' +
+      '<rect x="' + (padL + 132) + '" y="' + legY + '" width="22" height="10" rx="2" fill="rgb(18,22,18)" stroke="' + T.edge + '"/>' +
+      '<rect x="' + (padL + 156) + '" y="' + legY + '" width="22" height="10" rx="2" fill="rgb(138,56,58)"/>' +
+      '<rect x="' + (padL + 180) + '" y="' + legY + '" width="22" height="10" rx="2" fill="rgb(239,88,94)"/>' +
+      '<text x="' + (padL + 208) + '" y="' + (legY + 9) + '" fill="' + T.down + '" font-size="10" font-family="monospace">+1.0 Crowded</text>';
+
+    return (
+      '<svg data-pr-svg="corr" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="12-Sleeve Pairwise Correlation Matrix Heatmap" ' +
+      'style="width:100%;max-width:700px;height:auto;display:block;margin:0 auto;background:' + T.bg + ';border-radius:10px;border:1px solid ' + T.line + ';">' +
+        labelsHtml +
+        cellsHtml +
+        legendHtml +
+      "</svg>"
+    );
+  }
+
+  function renderCorrelationSection(payload, T) {
+    const sp = payload && payload.stack_performance && typeof payload.stack_performance === "object"
+      ? payload.stack_performance
+      : {};
+    const cm = sp.correlation_matrix && typeof sp.correlation_matrix === "object" ? sp.correlation_matrix : {};
+    const avgCorr = toNum(cm.avg_pairwise_corr, NaN);
+    const enb = toNum(cm.effective_bets_enb, NaN);
+    const avgEnb = toNum(cm.avg_enb, NaN);
+
+    return (
+      '<section data-pr="correlation" aria-label="12-Sleeve Pairwise Correlation Matrix" ' +
+      'style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');' +
+      'border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%;">' +
+        '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div>' +
+            '<h3 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">12-Sleeve Pairwise Correlation Matrix (APEX Prime v3)</h3>' +
+            '<div style="font-size:12px;color:var(--muted,' + T.muted + ');">Trailing shrunk causal covariance matrix across all 5 orthogonal risk buckets</div>' +
+          "</div>" +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+            '<span class="pill info" style="padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:700;color:' + T.cyan + ';background:' + T.infoBg + ';">' +
+              "ENB " + (Number.isFinite(enb) ? enb.toFixed(2) : "--") +
+              (Number.isFinite(avgEnb) ? " (avg " + avgEnb.toFixed(2) + ")" : "") +
+            "</span>" +
+            '<span class="pill ok" style="padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:700;color:' + T.up + ';background:' + T.okBg + ';">' +
+              "Avg Corr " + (Number.isFinite(avgCorr) ? avgCorr.toFixed(3) : "--") +
+            "</span>" +
+          "</div>" +
+        "</header>" +
+        '<div style="overflow-x:auto;max-width:100%;">' +
+          renderCorrelationMatrixSvg(cm, T) +
+        "</div>" +
+      "</section>"
+    );
+  }
+
+  /* ------------------------------------------------------------------ Public Render & Interactive Mount */
+  function renderPredictionsView(payload, state) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const st = normalizeState(p, state);
+    const T = resolveTheme(st);
+
+    return (
+      '<div class="pr-root" data-pr="root" data-pr-theme="' + esc(T.id) + '" ' +
+      'style="display:flex;flex-direction:column;gap:16px;width:100%;max-width:100%;box-sizing:border-box;' +
+      'color:var(--text,' + T.text + ');font-family:var(--sans,sans-serif);">' +
+        renderHeaderAndKpis(p, T) +
+        renderStackPerformanceSection(p, st, T) +
+        renderLiveForwardEnginesSection(p, st, T) +
+        renderPredictionsBoardSection(p, st, T) +
+        renderCorrelationSection(p, T) +
+      "</div>"
+    );
+  }
+
+  function _readAttr(node, attrName) {
+    if (!node || typeof node !== "object") return null;
+    if (typeof node.closest === "function") {
+      const hit = node.closest("[" + attrName + "]");
+      if (hit && typeof hit.getAttribute === "function") {
+        return hit.getAttribute(attrName);
+      }
+    }
+    if (typeof node.getAttribute === "function") {
+      return node.getAttribute(attrName);
+    }
+    if (node.attributes && Object.prototype.hasOwnProperty.call(node.attributes, attrName)) {
+      return node.attributes[attrName];
+    }
+    return null;
+  }
+
+  function mountPredictionsView(containerEl, payload, opts) {
+    if (!containerEl || typeof containerEl !== "object") {
+      throw new Error("mountPredictionsView requires a container element");
+    }
+
+    const prevCtrl = MOUNT_REGISTRY.get(containerEl);
+    if (prevCtrl && typeof prevCtrl.destroy === "function") {
+      prevCtrl.destroy();
+    }
+
+    let currentPayload = payload;
+    const o = opts && typeof opts === "object" ? opts : {};
+    const state = {
+      theme: String(o.theme || "obsidian-acid"),
+      categoryFilter: String(o.categoryFilter || "ALL").toUpperCase(),
+      search: String(o.search || ""),
+      hiddenStacks: Object.assign({}, o.hiddenStacks || {}),
+      expandedEngines: Object.assign({}, o.expandedEngines || {}),
+    };
+
+    function rerender(preserveSearchFocus) {
+      let caretPos = null;
+      if (
+        preserveSearchFocus &&
+        typeof document !== "undefined" &&
+        document &&
+        document.activeElement &&
+        typeof document.activeElement.getAttribute === "function" &&
+        document.activeElement.getAttribute("data-pr-search") === "1"
+      ) {
+        caretPos = document.activeElement.selectionStart;
+      }
+
+      containerEl.innerHTML = renderPredictionsView(currentPayload, state);
+
+      if (
+        preserveSearchFocus &&
+        caretPos !== null &&
+        typeof containerEl.querySelector === "function"
+      ) {
+        const inp = containerEl.querySelector('[data-pr-search="1"]');
+        if (inp && typeof inp.focus === "function") {
+          inp.focus();
+          if (typeof inp.setSelectionRange === "function") {
+            inp.setSelectionRange(caretPos, caretPos);
+          }
+        }
+      }
+    }
+
+    function onClick(ev) {
+      const target = ev && ev.target ? ev.target : null;
+      if (!target) return;
+
+      const filterVal = _readAttr(target, "data-pr-filter");
+      if (filterVal) {
+        state.categoryFilter = String(filterVal).toUpperCase();
+        rerender(false);
+        return;
+      }
+
+      const stackVal = _readAttr(target, "data-pr-stack");
+      if (stackVal) {
+        const sid = String(stackVal);
+        if (state.hiddenStacks[sid]) {
+          delete state.hiddenStacks[sid];
+        } else {
+          state.hiddenStacks[sid] = true;
+        }
+        rerender(false);
+        return;
+      }
+
+      const engVal = _readAttr(target, "data-pr-engine-toggle");
+      if (engVal) {
+        const eid = String(engVal);
+        state.expandedEngines[eid] = !state.expandedEngines[eid];
+        rerender(false);
+      }
+    }
+
+    function onInput(ev) {
+      const target = ev && ev.target ? ev.target : null;
+      if (!target) return;
+      const isSearch = _readAttr(target, "data-pr-search");
+      if (isSearch) {
+        state.search = String(target.value !== undefined ? target.value : "");
+        rerender(true);
+      }
+    }
+
+    if (typeof containerEl.addEventListener === "function") {
+      containerEl.addEventListener("click", onClick);
+      containerEl.addEventListener("input", onInput);
+    }
+
+    rerender(false);
+
+    const controller = {
+      getState: function () {
+        return {
+          theme: state.theme,
+          categoryFilter: state.categoryFilter,
+          search: state.search,
+          hiddenStacks: Object.assign({}, state.hiddenStacks),
+          expandedEngines: Object.assign({}, state.expandedEngines),
+        };
+      },
+      setState: function (patch) {
+        if (patch && typeof patch === "object") {
+          if (patch.theme !== undefined) state.theme = String(patch.theme);
+          if (patch.categoryFilter !== undefined) state.categoryFilter = String(patch.categoryFilter).toUpperCase();
+          if (patch.search !== undefined) state.search = String(patch.search);
+          if (patch.hiddenStacks && typeof patch.hiddenStacks === "object") {
+            state.hiddenStacks = Object.assign({}, patch.hiddenStacks);
+          }
+          if (patch.expandedEngines && typeof patch.expandedEngines === "object") {
+            state.expandedEngines = Object.assign({}, patch.expandedEngines);
+          }
+        }
+        rerender(false);
+      },
+      update: function (nextPayload) {
+        currentPayload = nextPayload;
+        rerender(false);
+      },
+      rerender: function () {
+        rerender(false);
+      },
+      destroy: function () {
+        if (typeof containerEl.removeEventListener === "function") {
+          containerEl.removeEventListener("click", onClick);
+          containerEl.removeEventListener("input", onInput);
+        }
+        MOUNT_REGISTRY.delete(containerEl);
+      },
+    };
+
+    MOUNT_REGISTRY.set(containerEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ Public Export (Browser + globalThis + CJS) */
+  const ApexPredictions = Object.freeze({
+    THEME_PRESETS: THEME_PRESETS,
+    FILTER_CATEGORIES: FILTER_CATEGORIES,
+    PROVENANCE_BADGES: PROVENANCE_BADGES,
+    esc: esc,
+    escapeHtml: esc,
+    filterPredictions: filterPredictions,
+    renderEquityChartSvg: renderEquityChartSvg,
+    renderDrawdownChartSvg: renderDrawdownChartSvg,
+    renderCorrelationMatrixSvg: renderCorrelationMatrixSvg,
+    renderPredictionsView: renderPredictionsView,
+    mountPredictionsView: mountPredictionsView,
+  });
+
+  if (typeof window !== "undefined" && window) {
+    window.ApexPredictions = ApexPredictions;
+  }
+  if (typeof globalThis !== "undefined" && globalThis) {
+    globalThis.ApexPredictions = ApexPredictions;
+  }
+  if (root && typeof root === "object") {
+    root.ApexPredictions = ApexPredictions;
+  }
+  if (typeof module !== "undefined" && module && module.exports) {
+    module.exports = ApexPredictions;
+  }
+})(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this));

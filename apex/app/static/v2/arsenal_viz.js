@@ -248,6 +248,680 @@
     return s.length > n ? s.slice(0, n) + "..." : s;
   }
 
+  function svgNum(val, digits) {
+    const n = toFinite(val, 0);
+    const d = digits === undefined ? 1 : digits;
+    const out = Number.isFinite(n) ? n : 0;
+    return out.toFixed(d);
+  }
+
+  function regimeTone(regime) {
+    const r = String(regime || "").toUpperCase();
+    if (r === "CALM_CARRY") return "ok";
+    if (r === "STRESS_LIQUIDATION") return "bad";
+    if (r === "TRENDING_MOMENTUM") return "info";
+    if (r === "CHOPPY_MEAN_REVERT") return "warn";
+    if (r === "ALL_REGIMES") return "halt";
+    return "muted";
+  }
+
+  function shortPillarLabel(pillar, idx) {
+    const pid = String((pillar && pillar.pillar_id) || "").toLowerCase();
+    const pname = String((pillar && pillar.name) || "").toLowerCase();
+    const map = {
+      causal_integrity: "Causal",
+      execution_cost_resilience: "Fee Stress",
+      aum_capacity_scaling: "AUM Cap",
+      tail_risk_drawdown: "Tail/CVaR",
+      crisis_shock_survival: "7 Crises",
+      factor_orthogonality_enb: "ENB Orth",
+      dsr_pbo_discipline: "DSR/PBO",
+      oms_kill_switch_safety: "OMS Guard",
+      data_freshness_fail_closed: "Fail-Closed",
+      cryptographic_auditability: "Crypto SHA",
+    };
+    if (Object.prototype.hasOwnProperty.call(map, pid)) return map[pid];
+    if (pname.indexOf("causal") !== -1) return "Causal";
+    if (pname.indexOf("fee") !== -1 || pname.indexOf("cost") !== -1) return "Fee Stress";
+    if (pname.indexOf("capacity") !== -1 || pname.indexOf("aum") !== -1) return "AUM Cap";
+    if (pname.indexOf("tail") !== -1 || pname.indexOf("drawdown") !== -1 || pname.indexOf("cvar") !== -1) return "Tail/DD";
+    if (pname.indexOf("crisis") !== -1) return "7 Crises";
+    if (pname.indexOf("orthog") !== -1 || pname.indexOf("enb") !== -1) return "ENB Orth";
+    if (pname.indexOf("dsr") !== -1 || pname.indexOf("pbo") !== -1 || pname.indexOf("deflation") !== -1) return "DSR/PBO";
+    if (pname.indexOf("oms") !== -1 || pname.indexOf("kill") !== -1 || pname.indexOf("governance") !== -1) return "Gov/OMS";
+    if (pname.indexOf("fresh") !== -1 || pname.indexOf("execution") !== -1) return "Exec Real";
+    if (pname.indexOf("return") !== -1 || pname.indexOf("sharpe") !== -1) return "Net Ret";
+    if (pname.indexOf("crypto") !== -1 || pname.indexOf("audit") !== -1) return "Audit SHA";
+    const raw = String((pillar && (pillar.name || pillar.pillar_id)) || ("P" + (idx + 1))).trim();
+    return raw.length > 10 ? raw.slice(0, 10) : raw;
+  }
+
+  /* ------------------------------------------------------------------ 1B. Pure CSP-Safe Inline SVG Quantitative Charts */
+  function renderPillarRadarSvg(selected, T) {
+    const sel = selected && typeof selected === "object" ? selected : {};
+    const pillars = Array.isArray(sel.pillar_scores) ? sel.pillar_scores : [];
+    const stackLabel = String(sel.display_name || STACK_LABELS[sel.strategy_id] || sel.strategy_id || "Selected Stack");
+    const cx = 170;
+    const cy = 142;
+    const maxR = 82;
+    const n = pillars.length;
+
+    let inner = "";
+    if (n >= 3) {
+      const rings = [25, 50, 75, 100];
+      for (let rIdx = 0; rIdx < rings.length; rIdx++) {
+        const rv = rings[rIdx];
+        const rad = (rv / 100.0) * maxR;
+        const pts = [];
+        for (let i = 0; i < n; i++) {
+          const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+          pts.push(svgNum(cx + rad * Math.cos(ang), 1) + "," + svgNum(cy + rad * Math.sin(ang), 1));
+        }
+        inner +=
+          '<polygon points="' + pts.join(" ") + '" fill="none" ' +
+          'stroke="' + (rv === 100 ? safeHex(T.edge, "#272d24") : safeHex(T.line, "#1f241d")) + '" ' +
+          'stroke-width="' + (rv === 100 ? "1.2" : "0.9") + '"' +
+          (rv < 100 ? ' stroke-dasharray="2 2"' : "") + " />";
+        inner +=
+          '<text x="' + svgNum(cx + 4, 1) + '" y="' + svgNum(cy - rad + 3, 1) + '" ' +
+          'fill="' + safeHex(T.muted, "#8d9686") + '" font-size="8.5" font-family="monospace">' +
+          String(rv) + "</text>";
+      }
+
+      const dataPts = [];
+      let spokesSvg = "";
+      let dotsSvg = "";
+      let labelsSvg = "";
+
+      for (let i = 0; i < n; i++) {
+        const pl = pillars[i] && typeof pillars[i] === "object" ? pillars[i] : {};
+        const sc = clamp(toFinite(pl.score, 0), 0, 100);
+        const ang = -Math.PI / 2 + (2 * Math.PI * i) / n;
+        const cosA = Math.cos(ang);
+        const sinA = Math.sin(ang);
+        const xEnd = cx + maxR * cosA;
+        const yEnd = cy + maxR * sinA;
+        spokesSvg +=
+          '<line x1="' + svgNum(cx, 1) + '" y1="' + svgNum(cy, 1) + '" ' +
+          'x2="' + svgNum(xEnd, 1) + '" y2="' + svgNum(yEnd, 1) + '" ' +
+          'stroke="' + safeHex(T.line, "#1f241d") + '" stroke-width="0.9" />';
+
+        const rVal = (sc / 100.0) * maxR;
+        const px = cx + rVal * cosA;
+        const py = cy + rVal * sinA;
+        dataPts.push(svgNum(px, 1) + "," + svgNum(py, 1));
+
+        const dotColor = sc >= 85 ? "#d6fb3e" : (sc >= 65 ? "#38e8d6" : "#ffcf70");
+        dotsSvg +=
+          '<circle cx="' + svgNum(px, 1) + '" cy="' + svgNum(py, 1) + '" r="3.1" ' +
+          'fill="' + dotColor + '" stroke="' + safeHex(T.bg, "#060706") + '" stroke-width="1.1" />';
+
+        const lblR = maxR + 18;
+        const lx = cx + lblR * cosA;
+        const ly = cy + lblR * sinA + (sinA > 0.35 ? 4 : (sinA < -0.35 ? -2 : 2));
+        const anchor = Math.abs(cosA) < 0.22 ? "middle" : (cosA > 0 ? "start" : "end");
+        const lbl = shortPillarLabel(pl, i);
+        labelsSvg +=
+          '<text x="' + svgNum(lx, 1) + '" y="' + svgNum(ly, 1) + '" text-anchor="' + anchor + '" ' +
+          'fill="' + safeHex(T.text2, "#c9d1c0") + '" font-size="9" font-family="sans-serif" font-weight="600">' +
+            esc(lbl) +
+            '<tspan dx="3" fill="' + dotColor + '" font-family="monospace" font-size="8.5">' + Math.round(sc) + "</tspan>" +
+          "</text>";
+      }
+
+      const polyStr = dataPts.join(" ");
+      inner +=
+        spokesSvg +
+        '<polygon points="' + polyStr + '" fill="#38e8d6" fill-opacity="0.14" stroke="#38e8d6" stroke-opacity="0.45" stroke-width="3.2" stroke-linejoin="round" />' +
+        '<polygon points="' + polyStr + '" fill="#d6fb3e" fill-opacity="0.14" stroke="#d6fb3e" stroke-width="1.9" stroke-linejoin="round" />' +
+        dotsSvg +
+        '<circle cx="' + svgNum(cx, 1) + '" cy="' + svgNum(cy, 1) + '" r="20" ' +
+        'fill="' + safeHex(T.card, "#0d0f0d") + '" fill-opacity="0.9" stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1" />' +
+        '<text x="' + svgNum(cx, 1) + '" y="' + svgNum(cy - 2, 1) + '" text-anchor="middle" fill="#d6fb3e" font-size="12" font-family="monospace" font-weight="700">' +
+          esc(sel.grade || "--") +
+        "</text>" +
+        '<text x="' + svgNum(cx, 1) + '" y="' + svgNum(cy + 11, 1) + '" text-anchor="middle" fill="' + safeHex(T.soft, "#a3ad9b") + '" font-size="8.5" font-family="monospace">' +
+          esc(fmtNum(sel.composite_score, 1)) +
+        "</text>" +
+        labelsSvg;
+    } else {
+      inner =
+        '<text x="170" y="140" text-anchor="middle" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="11" font-family="sans-serif">' +
+          "No 10-pillar certification scores available" +
+        "</text>";
+    }
+
+    return (
+      '<div class="ar-chart-card" style="min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;' +
+      'padding:12px 14px;border-radius:12px;background:var(--raise,' + T.raise + ');border:1px solid var(--line2,' + T.line2 + ');' +
+      'display:flex;flex-direction:column;gap:6px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+            "10-Pillar Institutional Radar" +
+          "</span>" +
+          '<span class="mono" style="font-size:11px;color:#38e8d6;">' + esc(stackLabel) + "</span>" +
+        "</div>" +
+        '<svg data-ar-svg="radar" viewBox="0 0 340 280" width="100%" role="img" aria-label="10-Pillar Institutional Benchmark Radar Chart" ' +
+        'style="display:block;width:100%;max-width:100%;height:auto;">' +
+          inner +
+        "</svg>" +
+      "</div>"
+    );
+  }
+
+  function renderCapacityCurveSvg(selected, T) {
+    const sel = selected && typeof selected === "object" ? selected : {};
+    const hl = sel.headline_metrics && typeof sel.headline_metrics === "object" ? sel.headline_metrics : {};
+    const rawCurve = Array.isArray(sel.capacity_curve) ? sel.capacity_curve : [];
+    const pts = rawCurve
+      .filter(function (pt) {
+        return pt && typeof pt === "object" && toFinite(pt.aum_usd, 0) > 0 && Number.isFinite(toFinite(pt.net_sharpe, NaN));
+      })
+      .map(function (pt) {
+        return {
+          aum: toFinite(pt.aum_usd, 100000),
+          logAum: Math.log10(toFinite(pt.aum_usd, 100000)),
+          sharpe: toFinite(pt.net_sharpe, 0),
+          viable: pt.above_target_sharpe === true || toFinite(pt.net_sharpe, 0) >= 1.0,
+        };
+      })
+      .sort(function (a, b) {
+        return a.aum - b.aum;
+      });
+
+    const W = 420;
+    const H = 260;
+    const padL = 46;
+    const padR = 24;
+    const padT = 30;
+    const padB = 44;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const breakevenAum = toFinite(hl.breakeven_aum_usd, NaN);
+    const stackLabel = String(sel.display_name || STACK_LABELS[sel.strategy_id] || sel.strategy_id || "Selected Stack");
+
+    let inner = "";
+    if (pts.length >= 2) {
+      const minLog = pts[0].logAum;
+      const maxLog = Math.max(pts[pts.length - 1].logAum, minLog + 0.5);
+      let minSr = 0;
+      let maxSr = 2.4;
+      for (let i = 0; i < pts.length; i++) {
+        if (pts[i].sharpe < minSr) minSr = pts[i].sharpe;
+        if (pts[i].sharpe > maxSr) maxSr = pts[i].sharpe;
+      }
+      const yMin = Math.min(0, Math.floor((minSr - 0.1) * 2) / 2);
+      const yMax = Math.max(2.2, Math.ceil((maxSr + 0.25) * 2) / 2);
+      const ySpan = Math.max(yMax - yMin, 1.0);
+
+      function mapX(logVal) {
+        return padL + ((clamp(logVal, minLog, maxLog) - minLog) / (maxLog - minLog)) * plotW;
+      }
+      function mapY(srVal) {
+        return padT + ((yMax - clamp(srVal, yMin, yMax)) / ySpan) * plotH;
+      }
+
+      // Horizontal gridlines & Y ticks
+      const ySteps = 4;
+      for (let s = 0; s <= ySteps; s++) {
+        const yv = yMin + (ySpan * s) / ySteps;
+        const yy = mapY(yv);
+        inner +=
+          '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(yy, 1) + '" ' +
+          'x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(yy, 1) + '" ' +
+          'stroke="' + safeHex(T.line, "#1f241d") + '" stroke-width="0.9" />';
+        inner +=
+          '<text x="' + svgNum(padL - 7, 1) + '" y="' + svgNum(yy + 3, 1) + '" text-anchor="end" ' +
+          'fill="' + safeHex(T.muted, "#8d9686") + '" font-size="9" font-family="monospace">' +
+          svgNum(yv, 1) + "</text>";
+      }
+
+      // Axes frame
+      inner +=
+        '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(padT, 1) + '" x2="' + svgNum(padL, 1) + '" y2="' + svgNum(H - padB, 1) + '" stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1" />' +
+        '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(H - padB, 1) + '" x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(H - padB, 1) + '" stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1" />';
+
+      // Sharpe = 1.0 Viability horizontal threshold line
+      const yViable = mapY(1.0);
+      inner +=
+        '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(yViable, 1) + '" ' +
+        'x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(yViable, 1) + '" ' +
+        'stroke="#ffcf70" stroke-width="1.3" stroke-dasharray="5 3" />' +
+        '<rect x="' + svgNum(W - padR - 98, 1) + '" y="' + svgNum(yViable - 15, 1) + '" width="96" height="13" rx="4" fill="#2a2410" stroke="#ffcf70" stroke-width="0.7" />' +
+        '<text x="' + svgNum(W - padR - 50, 1) + '" y="' + svgNum(yViable - 6, 1) + '" text-anchor="middle" fill="#ffcf70" font-size="8.5" font-family="monospace" font-weight="700">' +
+          "Sharpe = 1.0 Min" +
+        "</text>";
+
+      // Area polygon + polyline
+      const baseZeroY = mapY(Math.max(0, yMin));
+      const linePts = [];
+      for (let i = 0; i < pts.length; i++) {
+        linePts.push(svgNum(mapX(pts[i].logAum), 1) + "," + svgNum(mapY(pts[i].sharpe), 1));
+      }
+      const areaPts =
+        svgNum(mapX(pts[0].logAum), 1) + "," + svgNum(baseZeroY, 1) + " " +
+        linePts.join(" ") + " " +
+        svgNum(mapX(pts[pts.length - 1].logAum), 1) + "," + svgNum(baseZeroY, 1);
+
+      inner +=
+        '<polygon points="' + areaPts + '" fill="#d6fb3e" fill-opacity="0.12" />' +
+        '<polyline points="' + linePts.join(" ") + '" fill="none" stroke="#d6fb3e" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" />';
+
+      // Breakeven AUM highlight
+      if (Number.isFinite(breakevenAum) && breakevenAum > 0) {
+        const bx = mapX(Math.log10(breakevenAum));
+        const calloutX = clamp(bx, padL + 54, W - padR - 54);
+        inner +=
+          '<line x1="' + svgNum(bx, 1) + '" y1="' + svgNum(padT + 14, 1) + '" ' +
+          'x2="' + svgNum(bx, 1) + '" y2="' + svgNum(H - padB, 1) + '" ' +
+          'stroke="#38e8d6" stroke-width="1.3" stroke-dasharray="3 3" />' +
+          '<circle cx="' + svgNum(bx, 1) + '" cy="' + svgNum(yViable, 1) + '" r="4.4" fill="#38e8d6" stroke="' + safeHex(T.bg, "#060706") + '" stroke-width="1.4" />' +
+          '<rect x="' + svgNum(calloutX - 52, 1) + '" y="' + svgNum(padT - 4, 1) + '" width="104" height="16" rx="5" fill="#0b2826" stroke="#38e8d6" stroke-width="0.9" />' +
+          '<text x="' + svgNum(calloutX, 1) + '" y="' + svgNum(padT + 7, 1) + '" text-anchor="middle" fill="#38e8d6" font-size="8.5" font-family="monospace" font-weight="700">' +
+            "BE: " + esc(fmtUsdCompact(breakevenAum, false)) +
+          "</text>";
+      }
+
+      // Tier dots + X-axis AUM labels + Sharpe values
+      for (let i = 0; i < pts.length; i++) {
+        const px = mapX(pts[i].logAum);
+        const py = mapY(pts[i].sharpe);
+        const col = pts[i].viable ? "#d6fb3e" : "#ff8a94";
+        inner +=
+          '<circle cx="' + svgNum(px, 1) + '" cy="' + svgNum(py, 1) + '" r="3.8" ' +
+          'fill="' + col + '" stroke="' + safeHex(T.bg, "#060706") + '" stroke-width="1.2" />' +
+          '<text x="' + svgNum(px, 1) + '" y="' + svgNum(py - 8, 1) + '" text-anchor="middle" ' +
+          'fill="' + col + '" font-size="8.5" font-family="monospace" font-weight="700">' +
+            svgNum(pts[i].sharpe, 2) +
+          "</text>" +
+          '<text x="' + svgNum(px, 1) + '" y="' + svgNum(H - padB + 15, 1) + '" text-anchor="middle" ' +
+          'fill="' + safeHex(T.soft, "#a3ad9b") + '" font-size="8.5" font-family="monospace">' +
+            esc(fmtUsdCompact(pts[i].aum, false)) +
+          "</text>";
+      }
+
+      inner +=
+        '<text x="' + svgNum(padL + plotW / 2, 1) + '" y="' + svgNum(H - 8, 1) + '" text-anchor="middle" ' +
+        'fill="' + safeHex(T.muted, "#8d9686") + '" font-size="9" font-family="sans-serif">' +
+          "Almgren-Chriss Log-AUM Tier ($100k -&gt; $250M) · Net Sharpe" +
+        "</text>";
+    } else {
+      inner =
+        '<text x="210" y="130" text-anchor="middle" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="11" font-family="sans-serif">' +
+          "Insufficient AUM capacity curve tiers" +
+        "</text>";
+    }
+
+    return (
+      '<div class="ar-chart-card" style="min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;' +
+      'padding:12px 14px;border-radius:12px;background:var(--raise,' + T.raise + ');border:1px solid var(--line2,' + T.line2 + ');' +
+      'display:flex;flex-direction:column;gap:6px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+            "Almgren-Chriss AUM Capacity Decay" +
+          "</span>" +
+          '<span class="mono" style="font-size:11px;color:#d6fb3e;">' +
+            esc(stackLabel) + (Number.isFinite(breakevenAum) ? (" · BE " + esc(fmtUsdCompact(breakevenAum, false))) : "") +
+          "</span>" +
+        "</div>" +
+        '<svg data-ar-svg="capacity" viewBox="0 0 420 260" width="100%" role="img" aria-label="Almgren-Chriss AUM Capacity Decay Curve" ' +
+        'style="display:block;width:100%;max-width:100%;height:auto;">' +
+          inner +
+        "</svg>" +
+      "</div>"
+    );
+  }
+
+  function renderSviSmileSvg(payload, matFilter, T) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const grid = Array.isArray(p.surface_grid) ? p.surface_grid : [];
+    const staticArb = p.static_arbitrage && typeof p.static_arbitrage === "object" ? p.static_arbitrage : {};
+    const arbOk = staticArb.is_arbitrage_free !== false && staticArb.butterfly_ok !== false;
+
+    const slices = grid
+      .filter(function (sl) {
+        return sl && typeof sl === "object" && Array.isArray(sl.points) && sl.points.length >= 2;
+      })
+      .map(function (sl) {
+        const dLabel = Math.round(toFinite(sl.tte_days, 30)) + "D";
+        const pts = sl.points
+          .filter(function (pt) {
+            return pt && typeof pt === "object" && Number.isFinite(toFinite(pt.k, NaN)) && Number.isFinite(toFinite(pt.iv, NaN));
+          })
+          .map(function (pt) {
+            return { k: toFinite(pt.k, 0), ivPct: toFinite(pt.iv, 0) * 100.0 };
+          })
+          .sort(function (a, b) {
+            return a.k - b.k;
+          });
+        return { tteDays: toFinite(sl.tte_days, 30), label: dLabel, points: pts };
+      })
+      .filter(function (sl) {
+        return sl.points.length >= 2;
+      })
+      .sort(function (a, b) {
+        return a.tteDays - b.tteDays;
+      });
+
+    const W = 420;
+    const H = 240;
+    const padL = 48;
+    const padR = 20;
+    const padT = 32;
+    const padB = 38;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const colors = ["#d6fb3e", "#38e8d6", "#9cc3ff"];
+
+    let inner = "";
+    if (slices.length > 0) {
+      let minK = Infinity;
+      let maxK = -Infinity;
+      let minIv = Infinity;
+      let maxIv = -Infinity;
+      for (let i = 0; i < slices.length; i++) {
+        const pts = slices[i].points;
+        for (let j = 0; j < pts.length; j++) {
+          if (pts[j].k < minK) minK = pts[j].k;
+          if (pts[j].k > maxK) maxK = pts[j].k;
+          if (pts[j].ivPct < minIv) minIv = pts[j].ivPct;
+          if (pts[j].ivPct > maxIv) maxIv = pts[j].ivPct;
+        }
+      }
+      if (!Number.isFinite(minK) || maxK <= minK) {
+        minK = -0.4;
+        maxK = 0.4;
+      }
+      const ivPad = Math.max(4.0, (maxIv - minIv) * 0.18);
+      const yMin = Math.max(0, Math.floor((minIv - ivPad) / 5) * 5);
+      const yMax = Math.ceil((maxIv + ivPad) / 5) * 5;
+      const ySpan = Math.max(yMax - yMin, 10.0);
+
+      function mapX(kv) {
+        return padL + ((clamp(kv, minK, maxK) - minK) / (maxK - minK)) * plotW;
+      }
+      function mapY(ivv) {
+        return padT + ((yMax - clamp(ivv, yMin, yMax)) / ySpan) * plotH;
+      }
+
+      // Horizontal IV% gridlines
+      const yTicks = 4;
+      for (let t = 0; t <= yTicks; t++) {
+        const ivv = yMin + (ySpan * t) / yTicks;
+        const yy = mapY(ivv);
+        inner +=
+          '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(yy, 1) + '" x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(yy, 1) + '" stroke="' + safeHex(T.line, "#1f241d") + '" stroke-width="0.9" />' +
+          '<text x="' + svgNum(padL - 7, 1) + '" y="' + svgNum(yy + 3, 1) + '" text-anchor="end" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="8.5" font-family="monospace">' +
+            svgNum(ivv, 0) + "%" +
+          "</text>";
+      }
+
+      // Axes frame
+      inner +=
+        '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(padT, 1) + '" x2="' + svgNum(padL, 1) + '" y2="' + svgNum(H - padB, 1) + '" stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1" />' +
+        '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(H - padB, 1) + '" x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(H - padB, 1) + '" stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1" />';
+
+      // ATM k=0 vertical guide
+      if (minK <= 0 && maxK >= 0) {
+        const xAtm = mapX(0);
+        inner +=
+          '<line x1="' + svgNum(xAtm, 1) + '" y1="' + svgNum(padT, 1) + '" x2="' + svgNum(xAtm, 1) + '" y2="' + svgNum(H - padB, 1) + '" ' +
+          'stroke="' + safeHex(T.soft, "#a3ad9b") + '" stroke-width="1.1" stroke-dasharray="4 3" />' +
+          '<text x="' + svgNum(xAtm + 4, 1) + '" y="' + svgNum(padT + 11, 1) + '" fill="' + safeHex(T.soft, "#a3ad9b") + '" font-size="8.5" font-family="monospace">' +
+            "ATM k=0" +
+          "</text>";
+      }
+
+      // X ticks across log-moneyness k
+      const xTickVals = [minK, minK / 2, 0, maxK / 2, maxK];
+      for (let i = 0; i < xTickVals.length; i++) {
+        const kv = xTickVals[i];
+        const xx = mapX(kv);
+        inner +=
+          '<text x="' + svgNum(xx, 1) + '" y="' + svgNum(H - padB + 14, 1) + '" text-anchor="middle" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="8.5" font-family="monospace">' +
+            (kv > 0 ? "+" : "") + svgNum(kv, 2) +
+          "</text>";
+      }
+
+      // Plot each tenor slice (30D acid #d6fb3e, 90D cyan #38e8d6)
+      for (let s = 0; s < slices.length; s++) {
+        const sl = slices[s];
+        const col = colors[s % colors.length];
+        const dimmed = matFilter && matFilter !== "ALL" && matFilter !== sl.label;
+        const opacity = dimmed ? "0.26" : "1";
+        const polyPts = [];
+        for (let j = 0; j < sl.points.length; j++) {
+          polyPts.push(svgNum(mapX(sl.points[j].k), 1) + "," + svgNum(mapY(sl.points[j].ivPct), 1));
+        }
+        inner +=
+          '<polyline points="' + polyPts.join(" ") + '" fill="none" stroke="' + col + '" ' +
+          'stroke-width="' + (dimmed ? "1.4" : "2.3") + '" stroke-opacity="' + opacity + '"' +
+          (dimmed ? ' stroke-dasharray="3 3"' : "") + ' stroke-linejoin="round" stroke-linecap="round" />';
+        for (let j = 0; j < sl.points.length; j++) {
+          const isAtm = Math.abs(sl.points[j].k) < 1e-4;
+          inner +=
+            '<circle cx="' + svgNum(mapX(sl.points[j].k), 1) + '" cy="' + svgNum(mapY(sl.points[j].ivPct), 1) + '" ' +
+            'r="' + (isAtm ? "3.8" : "2.6") + '" fill="' + col + '" fill-opacity="' + opacity + '" ' +
+            'stroke="' + safeHex(T.bg, "#060706") + '" stroke-width="0.9" />';
+        }
+      }
+
+      // Legend (top-left)
+      let lx = padL;
+      for (let s = 0; s < slices.length && s < 3; s++) {
+        const col = colors[s % colors.length];
+        inner +=
+          '<rect x="' + svgNum(lx, 1) + '" y="9" width="10" height="4" rx="2" fill="' + col + '" />' +
+          '<text x="' + svgNum(lx + 14, 1) + '" y="14" fill="' + safeHex(T.text2, "#c9d1c0") + '" font-size="9.5" font-family="monospace" font-weight="700">' +
+            esc(slices[s].label) + " IV" +
+          "</text>";
+        lx += 70;
+      }
+
+      // Durrleman g(k)>=0 badge (top-right)
+      const badgeFill = arbOk ? "#1d2a0c" : "#2a1013";
+      const badgeStroke = arbOk ? "#d6fb3e" : "#ff8a94";
+      const badgeLabel = arbOk ? "g(k)&gt;=0 ARB-FREE" : "ARB VIOLATION";
+      inner +=
+        '<rect x="' + svgNum(W - padR - 108, 1) + '" y="4" width="108" height="17" rx="5" fill="' + badgeFill + '" stroke="' + badgeStroke + '" stroke-width="0.9" />' +
+        '<text x="' + svgNum(W - padR - 54, 1) + '" y="15.5" text-anchor="middle" fill="' + badgeStroke + '" font-size="8.5" font-family="monospace" font-weight="700">' +
+          badgeLabel +
+        "</text>" +
+        '<text x="' + svgNum(padL + plotW / 2, 1) + '" y="' + svgNum(H - 6, 1) + '" text-anchor="middle" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="9" font-family="sans-serif">' +
+          "Log-Moneyness k = ln(K / F) · Implied Volatility (%)" +
+        "</text>";
+    } else {
+      inner =
+        '<text x="210" y="120" text-anchor="middle" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="11" font-family="sans-serif">' +
+          "No SVI smile points available" +
+        "</text>";
+    }
+
+    return (
+      '<div class="ar-chart-card" style="min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;' +
+      'padding:12px 14px;border-radius:12px;background:var(--raise,' + T.raise + ');border:1px solid var(--line2,' + T.line2 + ');' +
+      'display:flex;flex-direction:column;gap:6px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+            "Gatheral SVI Volatility Smile (30D vs 90D)" +
+          "</span>" +
+          '<span class="mono" style="font-size:11px;color:#38e8d6;">' +
+            esc(p.underlying || "BTC") + " · Min g(k)=" + fmtNum(staticArb.min_g_value, 3) +
+          "</span>" +
+        "</div>" +
+        '<svg data-ar-svg="svi-smile" viewBox="0 0 420 240" width="100%" role="img" aria-label="Gatheral SVI Volatility Smile Chart" ' +
+        'style="display:block;width:100%;max-width:100%;height:auto;">' +
+          inner +
+        "</svg>" +
+      "</div>"
+    );
+  }
+
+  function renderCrashPayoffSvg(payload, T) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const hedge = p.tail_hedge_plan && typeof p.tail_hedge_plan === "object" ? p.tail_hedge_plan : {};
+    const rawCurve = Array.isArray(hedge.crash_payoff_curve) ? hedge.crash_payoff_curve : [];
+    const principalBorrowed = toFinite(hedge.principal_borrowed_usd, 0);
+
+    const pts = rawCurve
+      .filter(function (pt) {
+        return pt && typeof pt === "object" && Number.isFinite(toFinite(pt.spot_shock_pct, NaN));
+      })
+      .map(function (pt) {
+        return {
+          shock: toFinite(pt.spot_shock_pct, 0),
+          unhedged: Math.abs(toFinite(pt.unhedged_portfolio_loss_usd, 0)),
+          offset: toFinite(pt.protection_offset_usd, 0),
+          hedged: Math.abs(toFinite(pt.hedged_portfolio_loss_usd, 0)),
+          convexity: toFinite(pt.convexity_multiple, 0),
+        };
+      })
+      .sort(function (a, b) {
+        return b.shock - a.shock; // -10% -> -50% left to right
+      });
+
+    const W = 420;
+    const H = 240;
+    const padL = 56;
+    const padR = 20;
+    const padT = 32;
+    const padB = 38;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    let inner = "";
+    if (pts.length >= 2) {
+      let minY = 0;
+      let maxY = 1000;
+      for (let i = 0; i < pts.length; i++) {
+        if (pts[i].offset < minY) minY = pts[i].offset;
+        if (pts[i].unhedged > maxY) maxY = pts[i].unhedged;
+        if (pts[i].offset > maxY) maxY = pts[i].offset;
+        if (pts[i].hedged > maxY) maxY = pts[i].hedged;
+      }
+      const yMin = minY < 0 ? Math.floor((minY * 1.15) / 1000) * 1000 : 0;
+      const yMax = Math.ceil((maxY * 1.14) / 1000) * 1000;
+      const ySpan = Math.max(yMax - yMin, 1000);
+
+      function mapX(idx) {
+        return padL + (idx / (pts.length - 1)) * plotW;
+      }
+      function mapY(val) {
+        return padT + ((yMax - clamp(val, yMin, yMax)) / ySpan) * plotH;
+      }
+
+      // Gridlines & Y USD labels
+      const steps = 4;
+      for (let s = 0; s <= steps; s++) {
+        const yv = yMin + (ySpan * s) / steps;
+        const yy = mapY(yv);
+        inner +=
+          '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(yy, 1) + '" x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(yy, 1) + '" stroke="' + safeHex(T.line, "#1f241d") + '" stroke-width="0.9" />' +
+          '<text x="' + svgNum(padL - 7, 1) + '" y="' + svgNum(yy + 3, 1) + '" text-anchor="end" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="8.5" font-family="monospace">' +
+            esc(fmtUsdCompact(yv, false)) +
+          "</text>";
+      }
+
+      // Zero baseline when offset starts slightly negative
+      const yZero = mapY(0);
+      if (yMin < 0) {
+        inner +=
+          '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(yZero, 1) + '" x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(yZero, 1) + '" ' +
+          'stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1.1" stroke-dasharray="3 2" />';
+      }
+
+      // Axes frame
+      inner +=
+        '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(padT, 1) + '" x2="' + svgNum(padL, 1) + '" y2="' + svgNum(H - padB, 1) + '" stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1" />' +
+        '<line x1="' + svgNum(padL, 1) + '" y1="' + svgNum(H - padB, 1) + '" x2="' + svgNum(W - padR, 1) + '" y2="' + svgNum(H - padB, 1) + '" stroke="' + safeHex(T.edge, "#272d24") + '" stroke-width="1" />';
+
+      const unhedgedLine = [];
+      const offsetLine = [];
+      const hedgedLine = [];
+      for (let i = 0; i < pts.length; i++) {
+        const xx = svgNum(mapX(i), 1);
+        unhedgedLine.push(xx + "," + svgNum(mapY(pts[i].unhedged), 1));
+        offsetLine.push(xx + "," + svgNum(mapY(pts[i].offset), 1));
+        hedgedLine.push(xx + "," + svgNum(mapY(pts[i].hedged), 1));
+      }
+
+      const unhedgedArea =
+        svgNum(mapX(0), 1) + "," + svgNum(yZero, 1) + " " +
+        unhedgedLine.join(" ") + " " +
+        svgNum(mapX(pts.length - 1), 1) + "," + svgNum(yZero, 1);
+
+      const offsetArea =
+        svgNum(mapX(0), 1) + "," + svgNum(yZero, 1) + " " +
+        offsetLine.join(" ") + " " +
+        svgNum(mapX(pts.length - 1), 1) + "," + svgNum(yZero, 1);
+
+      inner +=
+        '<polygon points="' + unhedgedArea + '" fill="#ff8a94" fill-opacity="0.11" />' +
+        '<polygon points="' + offsetArea + '" fill="#d6fb3e" fill-opacity="0.14" />' +
+        '<polyline points="' + unhedgedLine.join(" ") + '" fill="none" stroke="#ff8a94" stroke-width="2.2" stroke-linejoin="round" />' +
+        '<polyline points="' + hedgedLine.join(" ") + '" fill="none" stroke="#38e8d6" stroke-width="1.5" stroke-dasharray="4 3" stroke-linejoin="round" />' +
+        '<polyline points="' + offsetLine.join(" ") + '" fill="none" stroke="#d6fb3e" stroke-width="2.4" stroke-linejoin="round" />';
+
+      for (let i = 0; i < pts.length; i++) {
+        const xx = mapX(i);
+        const yU = mapY(pts[i].unhedged);
+        const yO = mapY(pts[i].offset);
+        inner +=
+          '<circle cx="' + svgNum(xx, 1) + '" cy="' + svgNum(yU, 1) + '" r="3.2" fill="#ff8a94" stroke="' + safeHex(T.bg, "#060706") + '" stroke-width="1" />' +
+          '<circle cx="' + svgNum(xx, 1) + '" cy="' + svgNum(yO, 1) + '" r="3.6" fill="#d6fb3e" stroke="' + safeHex(T.bg, "#060706") + '" stroke-width="1.1" />' +
+          '<text x="' + svgNum(xx, 1) + '" y="' + svgNum(H - padB + 14, 1) + '" text-anchor="middle" fill="' + safeHex(T.down, "#ff8a94") + '" font-size="8.5" font-family="monospace" font-weight="700">' +
+            esc(fmtPct(pts[i].shock, 0, true)) +
+          "</text>";
+        if (pts[i].convexity >= 2.0) {
+          inner +=
+            '<text x="' + svgNum(xx, 1) + '" y="' + svgNum(yO + 13, 1) + '" text-anchor="middle" fill="#d6fb3e" font-size="8" font-family="monospace" font-weight="700">' +
+              svgNum(pts[i].convexity, 1) + "x" +
+            "</text>";
+        }
+      }
+
+      // Top legend + $0 principal badge
+      inner +=
+        '<rect x="' + svgNum(padL, 1) + '" y="9" width="9" height="4" rx="2" fill="#ff8a94" />' +
+        '<text x="' + svgNum(padL + 13, 1) + '" y="14" fill="' + safeHex(T.text2, "#c9d1c0") + '" font-size="8.5" font-family="monospace">Unhedged</text>' +
+        '<rect x="' + svgNum(padL + 68, 1) + '" y="9" width="9" height="4" rx="2" fill="#d6fb3e" />' +
+        '<text x="' + svgNum(padL + 81, 1) + '" y="14" fill="' + safeHex(T.text2, "#c9d1c0") + '" font-size="8.5" font-family="monospace">Put Offset</text>' +
+        '<rect x="' + svgNum(padL + 144, 1) + '" y="9" width="9" height="4" rx="2" fill="#38e8d6" />' +
+        '<text x="' + svgNum(padL + 157, 1) + '" y="14" fill="' + safeHex(T.text2, "#c9d1c0") + '" font-size="8.5" font-family="monospace">Hedged</text>' +
+        '<rect x="' + svgNum(W - padR - 92, 1) + '" y="4" width="92" height="17" rx="5" fill="#1d2a0c" stroke="#d6fb3e" stroke-width="0.9" />' +
+        '<text x="' + svgNum(W - padR - 46, 1) + '" y="15.5" text-anchor="middle" fill="#d6fb3e" font-size="8.5" font-family="monospace" font-weight="700">' +
+          (principalBorrowed <= 0 ? "$0 PRINCIPAL" : "CHECK PRINCIPAL") +
+        "</text>" +
+        '<text x="' + svgNum(padL + plotW / 2, 1) + '" y="' + svgNum(H - 6, 1) + '" text-anchor="middle" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="9" font-family="sans-serif">' +
+          "Spot Crash Shock (-10% to -50%) · Loss vs Funding-Financed OTM Put Offset ($)" +
+        "</text>";
+    } else {
+      inner =
+        '<text x="210" y="120" text-anchor="middle" fill="' + safeHex(T.muted, "#8d9686") + '" font-size="11" font-family="sans-serif">' +
+          "No crash payoff ladder available" +
+        "</text>";
+    }
+
+    return (
+      '<div class="ar-chart-card" style="min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;' +
+      'padding:12px 14px;border-radius:12px;background:var(--raise,' + T.raise + ');border:1px solid var(--line2,' + T.line2 + ');' +
+      'display:flex;flex-direction:column;gap:6px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+            "Convex Crash Insurance Payoff Curve" +
+          "</span>" +
+          '<span class="mono" style="font-size:11px;color:#d6fb3e;">' +
+            "Budget " + esc(fmtUsd(hedge.total_cost_usd, false)) + " · $0 Principal Borrowed" +
+          "</span>" +
+        "</div>" +
+        '<svg data-ar-svg="crash-payoff" viewBox="0 0 420 240" width="100%" role="img" aria-label="Convex Crash Insurance Payoff Chart" ' +
+        'style="display:block;width:100%;max-width:100%;height:auto;">' +
+          inner +
+        "</svg>" +
+      "</div>"
+    );
+  }
+
   function pill(label, tone, T, extraStyle) {
     let bg = "var(--muted-bg," + T.mutedBg + ")";
     let fg = "var(--soft," + T.soft + ")";
@@ -355,7 +1029,16 @@
         categoryLabel: "Proven Core Stack",
         wave: st.testnet ? "Testnet Live Copy" : "Core Stack",
         edge: String(st.description || "Combined proven strategy stack."),
+        mathModel: "w_stack,t = sum_s (budget_s * w_s,t) netted across " + String(st.part_count || 0) + " registered sleeves with hard gross/net caps.",
+        regimeAffinity: ["ALL_REGIMES"],
+        costModel: "Netted Hyperliquid execution: half-spread + 4.5 bp taker / 1.5 bp ALO maker + exact 1h funding accrual; recorded live in forward ledger.",
+        promotionGate: st.testnet
+          ? "Running on Hyperliquid testnet shadow ledger; live funded promotion requires owner go-live authorization and risk-cap sign-off."
+          : "Forward paper ledger verification against registered HL_EDGE acceptance bars and owner approval.",
         modulePath: "apex/live/stack_exec.py",
+        companionModule: null,
+        companionExistsOnDisk: false,
+        companionLineCount: 0,
         verifiedOnDisk: true,
         lineCount: null,
         diskLabel: String(st.part_count || 0) + " sleeves · " + String(st.fully_tested || 0) + " passed",
@@ -383,7 +1066,14 @@
         categoryLabel: "Proven Core · " + String(s.kind || "Strategy"),
         wave: String(s.where || "forward").toUpperCase(),
         edge: String(s.description || ""),
+        mathModel: "Registered HL_EDGE core signal evaluated strictly on closed UTC bars (bar_ts + bar_duration); forward-tracked without refitting.",
+        regimeAffinity: ["ALL_REGIMES"],
+        costModel: "No mid fills: executable bid/ask crossing + 4.5 bp HL taker fee + exact 1h funding accrual verified on forward ledger.",
+        promotionGate: "Registered in docs/HL_EDGE.md & apex/trials.py; requires sustained forward ledger evidence and explicit owner capital allocation.",
         modulePath: "apex/app/data.py · CATALOG",
+        companionModule: null,
+        companionExistsOnDisk: false,
+        companionLineCount: 0,
         verifiedOnDisk: true,
         lineCount: null,
         diskLabel: Array.isArray(s.stacks) && s.stacks.length ? ("In " + s.stacks.length + " stacks") : "Standalone forward",
@@ -402,6 +1092,9 @@
       const diskText = onDisk
         ? ("VERIFIED ON DISK (" + fmtInt(lc) + "L)")
         : (f.companion_exists_on_disk ? "STAGED (Companion on Disk)" : "PENDING MERGE");
+      const rawRegimes = Array.isArray(f.regime_affinity) && f.regime_affinity.length
+        ? f.regime_affinity.map(function (rg) { return String(rg || ""); }).filter(Boolean)
+        : ["ALL_REGIMES"];
       rows.push({
         id: String(f.engine_id || ("engine_" + i)),
         displayName: String(f.display_name || f.engine_id || "Engine"),
@@ -409,7 +1102,14 @@
         categoryLabel: String(f.category_label || f.category || "Frontier"),
         wave: String(f.wave || "Frontier"),
         edge: String(f.economic_edge || ""),
+        mathModel: String(f.math_model || "Formal mathematical specification defined in source module."),
+        regimeAffinity: rawRegimes,
+        costModel: String(f.cost_model || "Executable bid/ask crossing + venue fees + funding accrual; stressed 1x/1.5x/2x/3x."),
+        promotionGate: String(f.promotion_gate || "Pre-registration, DSR/PBO validation, forward paper shadow, and explicit owner approval."),
         modulePath: String(f.module_path || ""),
+        companionModule: typeof f.companion_module === "string" && f.companion_module ? f.companion_module : null,
+        companionExistsOnDisk: f.companion_exists_on_disk === true,
+        companionLineCount: toFinite(f.companion_line_count, 0),
         verifiedOnDisk: onDisk,
         lineCount: lc,
         diskLabel: diskText,
@@ -435,7 +1135,12 @@
         row.categoryLabel + " " +
         row.wave + " " +
         row.edge + " " +
+        (row.mathModel || "") + " " +
+        (row.costModel || "") + " " +
+        (row.promotionGate || "") + " " +
+        (Array.isArray(row.regimeAffinity) ? row.regimeAffinity.join(" ") : "") + " " +
         row.modulePath + " " +
+        (row.companionModule || "") + " " +
         row.honestStatus + " " +
         row.causalAudit
       ).toLowerCase();
@@ -895,6 +1600,11 @@
           "</div>" +
         "</div>" +
 
+        '<div class="ar-cert-charts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px;width:100%;max-width:100%;">' +
+          renderPillarRadarSvg(selected, T) +
+          renderCapacityCurveSvg(selected, T) +
+        "</div>" +
+
         (pillars.length
           ? '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:8px;width:100%;">' + pillarsHtml + "</div>"
           : "") +
@@ -945,12 +1655,118 @@
     );
   }
 
+  function renderEngineDossierPanel(row, T) {
+    if (!row || typeof row !== "object") return "";
+    const regimes = Array.isArray(row.regimeAffinity) && row.regimeAffinity.length ? row.regimeAffinity : ["ALL_REGIMES"];
+    const regimeChips = regimes
+      .map(function (rg) {
+        return pill(rg, regimeTone(rg), T, "font-size:10.5px;padding:2px 8px;");
+      })
+      .join(" ");
+
+    const locText = row.lineCount !== null && row.lineCount !== undefined && row.lineCount > 0
+      ? (fmtInt(row.lineCount) + " LOC verified")
+      : row.diskLabel;
+
+    const companionHtml = row.companionModule
+      ? (
+          '<div class="mono" style="font-size:11.5px;color:var(--text2,' + T.text2 + ');overflow-wrap:anywhere;">' +
+            esc(row.companionModule) +
+            (row.companionExistsOnDisk
+              ? (" " + pill(fmtInt(row.companionLineCount) + "L ON DISK", "ok", T, "font-size:9.5px;padding:1px 6px;margin-left:4px;"))
+              : (" " + pill("COMPANION STAGED", "warn", T, "font-size:9.5px;padding:1px 6px;margin-left:4px;"))) +
+          "</div>"
+        )
+      : '<div style="font-size:12px;color:var(--muted,' + T.muted + ');">Standalone primary institutional module</div>';
+
+    return (
+      '<div class="ar-dossier" data-ar-dossier="' + esc(row.id) + '" role="region" aria-label="Institutional Engine Dossier" ' +
+      'style="min-width:0;max-width:100%;box-sizing:border-box;padding:16px 18px;border-radius:14px;' +
+      'background:linear-gradient(180deg,var(--raise,' + T.raise + ') 0%,var(--bg,' + T.bg + ') 100%);' +
+      'border:1px solid var(--accent,' + T.accent + ');display:flex;flex-direction:column;gap:12px;">' +
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:10px;min-width:0;">' +
+          '<div style="display:flex;flex-direction:column;gap:5px;min-width:0;flex:1 1 240px;">' +
+            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
+              pill("ENGINE DOSSIER", "info", T, "font-size:10px;padding:2px 7px;") +
+              pill(row.wave, "muted", T, "font-size:10px;padding:2px 7px;") +
+              pill(row.categoryLabel, "muted", T, "font-size:10px;padding:2px 7px;") +
+              pill(row.honestStatus, statusTone(row.honestStatus), T, "font-size:10px;padding:2px 7px;") +
+              pill(row.causalAudit, "ok", T, "font-size:10px;padding:2px 7px;") +
+            "</div>" +
+            '<div style="font-size:17px;font-weight:750;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
+              esc(row.displayName) +
+            "</div>" +
+            '<div class="mono" style="font-size:11.5px;color:var(--muted,' + T.muted + ');overflow-wrap:anywhere;">' +
+              "Engine ID: " + esc(row.id) +
+            "</div>" +
+          "</div>" +
+          '<button type="button" data-ar-inspect-close="1" aria-label="Close engine dossier" ' +
+          'style="min-height:44px;min-width:44px;padding:6px 14px;border-radius:10px;cursor:pointer;font-size:12px;font-weight:700;' +
+          'border:1px solid var(--edge,' + T.edge + ');background:var(--card,' + T.card + ');color:var(--text,' + T.text + ');white-space:nowrap;">' +
+            "Close Dossier" +
+          "</button>" +
+        "</div>" +
+
+        '<div style="padding:11px 13px;border-radius:10px;background:var(--card,' + T.card + ');' +
+        'border:1px solid var(--line,' + T.line + ');border-left:3px solid #d6fb3e;display:flex;flex-direction:column;gap:4px;min-width:0;">' +
+          '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;color:#d6fb3e;">' +
+            "Mathematical Formulation" +
+          "</div>" +
+          '<div class="mono" data-ar-dossier-field="math_model" style="font-size:12px;line-height:1.45;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
+            esc(row.mathModel || "") +
+          "</div>" +
+        "</div>" +
+
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:10px;width:100%;max-width:100%;">' +
+          '<div style="padding:10px 12px;border-radius:10px;background:var(--card,' + T.card + ');border:1px solid var(--line2,' + T.line2 + ');display:flex;flex-direction:column;gap:5px;min-width:0;">' +
+            '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">Economic Edge</div>' +
+            '<div data-ar-dossier-field="edge" style="font-size:12.5px;line-height:1.45;color:var(--text2,' + T.text2 + ');overflow-wrap:anywhere;">' + esc(row.edge) + "</div>" +
+          "</div>" +
+
+          '<div style="padding:10px 12px;border-radius:10px;background:var(--card,' + T.card + ');border:1px solid var(--line2,' + T.line2 + ');display:flex;flex-direction:column;gap:6px;min-width:0;">' +
+            '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">Regime Affinity</div>' +
+            '<div data-ar-dossier-field="regime_affinity" style="display:flex;flex-wrap:wrap;gap:6px;">' + regimeChips + "</div>" +
+          "</div>" +
+
+          '<div style="padding:10px 12px;border-radius:10px;background:var(--card,' + T.card + ');border:1px solid var(--line2,' + T.line2 + ');display:flex;flex-direction:column;gap:5px;min-width:0;">' +
+            '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">Cost &amp; Friction Model (No Mid Fills)</div>' +
+            '<div data-ar-dossier-field="cost_model" style="font-size:12px;line-height:1.45;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' + esc(row.costModel || "") + "</div>" +
+          "</div>" +
+
+          '<div style="padding:10px 12px;border-radius:10px;background:var(--card,' + T.card + ');border:1px solid var(--line2,' + T.line2 + ');display:flex;flex-direction:column;gap:5px;min-width:0;">' +
+            '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">Verified Module Path &amp; Companion</div>' +
+            '<div class="mono" style="font-size:11.5px;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
+              esc(row.modulePath) + " " + pill(locText, row.verifiedOnDisk ? "ok" : "warn", T, "font-size:9.5px;padding:1px 6px;margin-left:4px;") +
+            "</div>" +
+            '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--muted,' + T.muted + ');margin-top:3px;">Companion Module</div>' +
+            companionHtml +
+          "</div>" +
+        "</div>" +
+
+        '<div style="padding:10px 12px;border-radius:10px;background:var(--warn-bg,' + T.warnBg + ');border:1px solid var(--warn,' + T.warn + ');' +
+        'display:flex;flex-direction:column;gap:4px;min-width:0;">' +
+          '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--warn,' + T.warn + ');">' +
+            "Live Capital Promotion Gate" +
+          "</div>" +
+          '<div data-ar-dossier-field="promotion_gate" style="font-size:12px;line-height:1.45;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
+            esc(row.promotionGate || "") +
+          "</div>" +
+        "</div>" +
+      "</div>"
+    );
+  }
+
   function renderFullArsenalSection(payload, state, T) {
     const allRows = buildUnifiedArsenalRows(payload);
     const counts = { ALL: allRows.length };
+    let inspectedRow = null;
+    const inspectTarget = state.inspectedEngineId ? String(state.inspectedEngineId) : "";
     for (let i = 0; i < allRows.length; i++) {
       const c = allRows[i].category;
       counts[c] = (counts[c] || 0) + 1;
+      if (inspectTarget && allRows[i].id === inspectTarget) {
+        inspectedRow = allRows[i];
+      }
     }
 
     const filtered = filterArsenalRows(allRows, state.category, state.search);
@@ -971,11 +1787,16 @@
       );
     }).join("");
 
+    const dossierHtml = inspectedRow ? renderEngineDossierPanel(inspectedRow, T) : "";
+
     const rowsHtml = filtered.length
       ? filtered
           .map(function (r) {
+            const isInspected = inspectedRow !== null && inspectedRow.id === r.id;
+            const rowBg = isInspected ? ("var(--ok-bg," + T.okBg + ")") : "transparent";
             return (
-              '<tr data-ar-engine-row="' + esc(r.id) + '" data-ar-row-cat="' + esc(r.category) + '">' +
+              '<tr data-ar-engine-row="' + esc(r.id) + '" data-ar-row-cat="' + esc(r.category) + '" data-ar-inspect="' + esc(r.id) + '" ' +
+              'style="cursor:pointer;background:' + rowBg + ';">' +
                 '<td style="padding:10px 10px;border-bottom:1px solid var(--line2,' + T.line2 + ');min-width:170px;">' +
                   '<div style="font-weight:700;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' + esc(r.displayName) + "</div>" +
                   '<div class="mono" style="font-size:11px;color:var(--muted,' + T.muted + ');margin-top:2px;">' +
@@ -991,11 +1812,20 @@
                     pill(r.diskLabel, r.verifiedOnDisk ? "ok" : "warn", T, "font-size:10px;padding:2px 7px;") +
                   "</div>" +
                 "</td>" +
-                '<td style="padding:10px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');min-width:160px;">' +
-                  '<div style="margin-bottom:4px;">' +
-                    pill(r.honestStatus, statusTone(r.honestStatus), T, "font-size:10px;padding:2px 7px;") +
+                '<td style="padding:10px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');min-width:165px;">' +
+                  '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+                    '<div style="display:flex;flex-direction:column;gap:4px;">' +
+                      "<div>" + pill(r.honestStatus, statusTone(r.honestStatus), T, "font-size:10px;padding:2px 7px;") + "</div>" +
+                      '<div class="mono" style="font-size:11px;color:var(--muted,' + T.muted + ');">' + esc(r.causalAudit) + "</div>" +
+                    "</div>" +
+                    '<button type="button" data-ar-inspect="' + esc(r.id) + '" aria-pressed="' + (isInspected ? "true" : "false") + '" ' +
+                    'style="min-height:36px;padding:4px 10px;border-radius:8px;cursor:pointer;font-size:11.5px;font-weight:700;' +
+                    'border:1px solid ' + (isInspected ? ("var(--accent," + T.accent + ")") : ("var(--edge," + T.edge + ")")) + ";" +
+                    'background:' + (isInspected ? ("var(--accent," + T.accent + ")") : ("var(--raise," + T.raise + ")")) + ";" +
+                    'color:' + (isInspected ? ("var(--bg," + T.bg + ")") : ("var(--text2," + T.text2 + ")")) + ';white-space:nowrap;">' +
+                      (isInspected ? "Inspecting" : "Inspect") +
+                    "</button>" +
                   "</div>" +
-                  '<div class="mono" style="font-size:11px;color:var(--muted,' + T.muted + ');">' + esc(r.causalAudit) + "</div>" +
                 "</td>" +
               "</tr>"
             );
@@ -1021,16 +1851,18 @@
               "Section C — Complete Old + New Strategy &amp; Institutional Engine Arsenal" +
             "</h2>" +
             '<div style="font-size:12.5px;color:var(--muted,' + T.muted + ');">' +
-              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-12 institutional engines." +
+              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-12 institutional engines · Click any row to open its Mathematical Dossier." +
             "</div>" +
           "</div>" +
           '<input type="search" data-ar-search="1" value="' + esc(state.search || "") + '" ' +
-          'placeholder="Search strategies, modules, edges..." aria-label="Search strategy arsenal" ' +
+          'placeholder="Search strategies, math models, modules..." aria-label="Search strategy arsenal" ' +
           'style="min-height:38px;width:280px;max-width:100%;box-sizing:border-box;padding:0 12px;border-radius:10px;' +
           'border:1px solid var(--edge,' + T.edge + ');background:var(--raise,' + T.raise + ');color:var(--text,' + T.text + ');font-size:13px;" />' +
         "</div>" +
 
         '<div class="ar-cat-chips" style="display:flex;flex-wrap:wrap;gap:7px;width:100%;">' + chipsHtml + "</div>" +
+
+        dossierHtml +
 
         '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
           '<table style="width:100%;border-collapse:collapse;font-size:13px;">' +
@@ -1038,7 +1870,7 @@
               '<th style="text-align:left;padding:8px 10px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');font-size:11.5px;">Strategy / Engine</th>' +
               '<th style="text-align:left;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');font-size:11.5px;">Plain-English Economic Edge</th>' +
               '<th style="text-align:left;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');font-size:11.5px;">Module Path &amp; Disk Proof</th>' +
-              '<th style="text-align:left;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');font-size:11.5px;">Honest Deployment Status</th>' +
+              '<th style="text-align:left;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');font-size:11.5px;">Honest Status &amp; Dossier</th>' +
             "</tr></thead>" +
             "<tbody>" + rowsHtml + "</tbody>" +
           "</table>" +
@@ -1057,6 +1889,7 @@
       category: String(st.category || "ALL").toUpperCase(),
       search: String(st.search || ""),
       selectedStackId: st.selectedStackId ? String(st.selectedStackId) : "",
+      inspectedEngineId: st.inspectedEngineId ? String(st.inspectedEngineId) : "",
     };
 
     return (
@@ -1088,6 +1921,7 @@
       category: String(o.category || "ALL").toUpperCase(),
       search: String(o.search || ""),
       selectedStackId: o.selectedStackId ? String(o.selectedStackId) : "",
+      inspectedEngineId: o.inspectedEngineId ? String(o.inspectedEngineId) : "",
     };
 
     function rerender(preserveSearchFocus) {
@@ -1120,6 +1954,13 @@
       const target = ev && ev.target ? ev.target : null;
       if (!target) return;
 
+      const closeDossier = readAttr(target, "data-ar-inspect-close");
+      if (closeDossier) {
+        state.inspectedEngineId = "";
+        rerender(false);
+        return;
+      }
+
       const stackId = readAttr(target, "data-ar-stack");
       if (stackId) {
         state.selectedStackId = String(stackId);
@@ -1138,6 +1979,13 @@
       if (clearBtn) {
         state.category = "ALL";
         state.search = "";
+        rerender(false);
+        return;
+      }
+
+      const inspectId = readAttr(target, "data-ar-inspect");
+      if (inspectId) {
+        state.inspectedEngineId = String(inspectId);
         rerender(false);
       }
     }
@@ -1168,6 +2016,7 @@
           if (patch.category !== undefined) state.category = String(patch.category).toUpperCase();
           if (patch.search !== undefined) state.search = String(patch.search);
           if (patch.selectedStackId !== undefined) state.selectedStackId = String(patch.selectedStackId);
+          if (patch.inspectedEngineId !== undefined) state.inspectedEngineId = String(patch.inspectedEngineId);
         }
         rerender(false);
       },
@@ -1447,6 +2296,7 @@
             '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">SVI Term Structure &amp; Strike Smile Grid (30D &amp; 90D)</h2>' +
             '<div style="display:flex;flex-wrap:wrap;gap:6px;">' + matChipsHtml + "</div>" +
           "</div>" +
+          renderSviSmileSvg(p, matFilter, T) +
           '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:10px;">' + termCardsHtml + "</div>" +
           '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
             '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
@@ -1478,6 +2328,8 @@
             "</div>" +
             pill("$0 PRINCIPAL BORROWED · ASK+FEE PRICED", "ok", T) +
           "</div>" +
+
+          renderCrashPayoffSvg(p, T) +
 
           '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
             '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
@@ -1586,6 +2438,11 @@
     escapeHtml: esc,
     buildUnifiedArsenalRows: buildUnifiedArsenalRows,
     filterArsenalRows: filterArsenalRows,
+    renderPillarRadarSvg: renderPillarRadarSvg,
+    renderCapacityCurveSvg: renderCapacityCurveSvg,
+    renderSviSmileSvg: renderSviSmileSvg,
+    renderCrashPayoffSvg: renderCrashPayoffSvg,
+    renderEngineDossierPanel: renderEngineDossierPanel,
     renderArsenalView: renderArsenalView,
     mountArsenalView: mountArsenalView,
     renderOptionsView: renderOptionsView,

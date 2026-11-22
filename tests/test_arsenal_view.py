@@ -53,18 +53,24 @@ HOSTILE_XSS_STRINGS: Tuple[str, ...] = (
 
 
 class _StrictDomAuditParser(HTMLParser):
-    """Collect every HTML tag and attribute to prove zero unescaped XSS injection."""
+    """Collect every HTML tag, attributes, and <svg> elements to prove zero unescaped XSS injection."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.tags: List[str] = []
         self.attrs: List[Tuple[str, str, str | None]] = []
+        self.svg_tags: List[Dict[str, str | None]] = []
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
         t = tag.lower()
         self.tags.append(t)
+        attr_map: Dict[str, str | None] = {}
         for k, v in attrs:
-            self.attrs.append((t, k.lower(), v))
+            kl = k.lower()
+            self.attrs.append((t, kl, v))
+            attr_map[kl] = v
+        if t == "svg":
+            self.svg_tags.append(attr_map)
 
 
 def _run_node(script: str, tmp_path: Path, payload: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -423,37 +429,97 @@ def test_build_arsenal_payload_rfc8259_disk_counts_and_honest_provenance():
     for expected_stack in ("stack_combo", "stack_core", "stack_all", "paper"):
         assert expected_stack in stack_ids, f"Missing proven core stack: {expected_stack}"
 
-    # Frontier catalog accuracy: every exists_on_disk & line_count matches actual disk
+    # Frontier catalog accuracy: >=55 verified engines, pending_merge_count == 0, rich dossier metadata
     catalog = reparsed["frontier_catalog"]
-    assert len(catalog) == len(AD.FRONTIER_ENGINE_SPECS) == 35
-    cats = {}
+    assert len(catalog) == len(AD.FRONTIER_ENGINE_SPECS) == 75
+    assert len(catalog) >= 55
+
+    seen_ids: set[str] = set()
+    covered_modules: set[str] = set()
+    cats: Dict[str, int] = {}
     actual_on_disk = 0
+    valid_regimes = set(AD.VALID_REGIME_AFFINITIES)
+
     for item in catalog:
+        eid = item["engine_id"]
+        assert eid not in seen_ids, f"Duplicate engine_id: {eid}"
+        seen_ids.add(eid)
         cats[item["category"]] = cats.get(item["category"], 0) + 1
         real_path = ROOT / item["module_path"]
-        assert item["exists_on_disk"] is real_path.is_file(), f"Disk mismatch for {item['engine_id']}: {item['module_path']}"
-        if real_path.is_file():
-            actual_on_disk += 1
-            assert item["line_count"] > 0
-        else:
-            assert item["line_count"] == 0
+        assert item["exists_on_disk"] is True, f"Module missing on disk for {eid}: {item['module_path']}"
+        assert real_path.is_file(), f"Disk mismatch for {eid}: {item['module_path']}"
+        actual_on_disk += 1
+        assert item["line_count"] > 0
+        covered_modules.add(Path(item["module_path"]).stem)
+
+        if "companion_module" in item:
+            comp_path = ROOT / item["companion_module"]
+            assert item["companion_exists_on_disk"] is True, f"Companion missing for {eid}: {item['companion_module']}"
+            assert comp_path.is_file()
+            assert item["companion_line_count"] > 0
+            covered_modules.add(Path(item["companion_module"]).stem)
+
+        # Deep institutional dossier fields (never empty)
+        assert isinstance(item.get("math_model"), str) and len(item["math_model"].strip()) >= 12, f"Empty math_model on {eid}"
+        assert isinstance(item.get("cost_model"), str) and len(item["cost_model"].strip()) >= 12, f"Empty cost_model on {eid}"
+        assert isinstance(item.get("promotion_gate"), str) and len(item["promotion_gate"].strip()) >= 12, f"Empty promotion_gate on {eid}"
+        regimes = item.get("regime_affinity")
+        assert isinstance(regimes, list) and len(regimes) >= 1, f"Empty regime_affinity on {eid}"
+        assert all(r in valid_regimes for r in regimes), f"Invalid regime_affinity {regimes} on {eid}"
+
         # Honest posture invariant: NEVER claim unregistered frontier engines are trading live
         assert item["live_order_capable"] is False
         assert "LIVE REAL MONEY" not in item["honest_status"].upper()
 
+    # Verify all required Wave 1-12 institutional modules on disk are cataloged
+    required_module_stems = (
+        "gamma_scalp_funding_arb",
+        "clmm_active_lp_engine",
+        "cross_chain_bridge_arb",
+        "crypto_factor_model",
+        "defi_liquidation_keeper",
+        "intent_rfq_solver",
+        "l1_qp_optimizer",
+        "lead_lag_micro_alpha",
+        "macro_cross_asset_alpha",
+        "meta_labeling_filter",
+        "orthogonal_factors",
+        "peg_and_yield_arb",
+        "portfolio_blender",
+        "prediction_market_arb",
+        "regime_overlays",
+        "rough_vol_variance_arb",
+        "synthetic_parity_arb",
+        "twap_metaorder",
+        "vol_tail_overlay",
+        "whale_vault_flow_alpha",
+        "xyz_clientele_tug",
+        "shadow_drift_forensics",
+        "fund_admin_accounting",
+        "margin_yield_optimizer",
+        "multi_sleeve_paper_runner",
+        "strategy_stack_orchestrator",
+        "ai_model_bridge",
+        "carry_maker_bounded",
+        "funding_dispersion_carry",
+        "low_turnover_blend",
+    )
+    missing_required = [m for m in required_module_stems if m not in covered_modules]
+    assert missing_required == [], f"Uncataloged required engines: {missing_required}"
+
     assert cats == {
-        "CORE_SYNERGY": 4,
-        "ALPHA_ARB": 11,
-        "DEFI_MARKET_STRUCTURE": 6,
-        "PORTFOLIO_OPTIMIZATION": 4,
-        "RISK_SURVEILLANCE_INFRA": 10,
+        "CORE_SYNERGY": 8,
+        "ALPHA_ARB": 27,
+        "DEFI_MARKET_STRUCTURE": 9,
+        "PORTFOLIO_OPTIMIZATION": 11,
+        "RISK_SURVEILLANCE_INFRA": 20,
     }
-    assert actual_on_disk >= 29  # 29+ frontier modules already present on disk in HEAD
+    assert actual_on_disk == 75
 
     summary = reparsed["summary"]
-    assert summary["total_engines"] == 35
-    assert summary["verified_on_disk"] == actual_on_disk
-    assert summary["pending_merge_count"] == 35 - actual_on_disk
+    assert summary["total_engines"] == 75
+    assert summary["verified_on_disk"] == 75
+    assert summary["pending_merge_count"] == 0
     assert summary["frontier_alpha_count"] + summary["infra_guardrails_count"] == summary["total_engines"]
     assert summary["proven_core_count"] == len(core["strategies"])
     assert summary["proven_stacks_count"] == len(core["stacks"])
@@ -762,6 +828,20 @@ const emptySearchHtml = container.innerHTML;
 dispatch("click", { "data-ar-clear": "1" });
 const afterClearState = ctrl.getState();
 
+// Click-to-inspect Engine Dossier open (frontier engine with companion module)
+dispatch("click", { "data-ar-inspect": "flashloan_master_engine" });
+const afterInspectHtml = container.innerHTML;
+const afterInspectState = ctrl.getState();
+
+// Switch inspected engine to a Proven Core strategy
+dispatch("click", { "data-ar-inspect": "weekend_fade" });
+const afterInspectCoreHtml = container.innerHTML;
+
+// Close Engine Dossier
+dispatch("click", { "data-ar-inspect-close": "1" });
+const afterInspectCloseHtml = container.innerHTML;
+const afterInspectCloseState = ctrl.getState();
+
 ctrl.destroy();
 const remainingClick = (listeners.click || []).length;
 const remainingInput = (listeners.input || []).length;
@@ -775,6 +855,11 @@ process.stdout.write(JSON.stringify({
   afterSearchHtml,
   emptySearchHtml,
   afterClearState,
+  afterInspectHtml,
+  afterInspectState,
+  afterInspectCoreHtml,
+  afterInspectCloseHtml,
+  afterInspectCloseState,
   remainingClick,
   remainingInput,
 }));
@@ -796,16 +881,24 @@ process.stdout.write(JSON.stringify({
     assert 'data-ar-bucket="CORE_CARRY"' in html
     assert 'data-ar-sleeve="sleeve_12"' in html
 
-    # Section B: 10-pillar cert, Grade A+, SHA-256, AUM capacity & 1x/1.5x/2x/3x fee stress
+    # Section B: 10-pillar cert, Grade A+, SHA-256, AUM capacity & 1x/1.5x/2x/3x fee stress + 2 inline SVGs
     assert 'data-ar-selected-stack="apex_prime_v3"' in html
     assert "A+" in html
     assert "$100k" in html and "$250M" in html
     assert "1.5x" in html and "3.0x" in html
+    assert '<svg data-ar-svg="radar" viewBox="0 0 340 280"' in html
+    assert '<svg data-ar-svg="capacity" viewBox="0 0 420 260"' in html
+    assert "Sharpe = 1.0 Min" in html
+    assert "BE: $95.0M" in html
+    assert "NaN" not in html and "Infinity" not in html
 
-    # After switching stack selector to hl_core
+    # After switching stack selector to hl_core (both SVGs react!)
     assert out["afterStackState"]["selectedStackId"] == "hl_core"
     assert 'data-ar-selected-stack="hl_core"' in out["afterStackHtml"]
     assert "B+" in out["afterStackHtml"]
+    assert '<svg data-ar-svg="radar" viewBox="0 0 340 280"' in out["afterStackHtml"]
+    assert '<svg data-ar-svg="capacity" viewBox="0 0 420 260"' in out["afterStackHtml"]
+    assert "BE: $24.0M" in out["afterStackHtml"]
 
     # Category filters & search in Section C
     assert 'data-ar-engine-row="weekend_fade"' in out["afterProvenHtml"]
@@ -820,6 +913,24 @@ process.stdout.write(JSON.stringify({
     assert 'data-ar-clear="1"' in out["emptySearchHtml"]
     assert out["afterClearState"]["category"] == "ALL"
     assert out["afterClearState"]["search"] == ""
+
+    # Click-to-inspect Engine Dossier panel & close flow
+    assert out["afterInspectState"]["inspectedEngineId"] == "flashloan_master_engine"
+    dossier_html = out["afterInspectHtml"]
+    assert 'data-ar-dossier="flashloan_master_engine"' in dossier_html
+    assert 'data-ar-inspect-close="1"' in dossier_html
+    assert 'data-ar-dossier-field="math_model"' in dossier_html
+    assert 'data-ar-dossier-field="edge"' in dossier_html
+    assert 'data-ar-dossier-field="regime_affinity"' in dossier_html
+    assert 'data-ar-dossier-field="cost_model"' in dossier_html
+    assert 'data-ar-dossier-field="promotion_gate"' in dossier_html
+    assert "Flashloan 6-Vector Master Engine" in dossier_html
+    assert "apex/strategies/flashloan_arb.py" in dossier_html
+    assert "STRESS_LIQUIDATION" in dossier_html
+
+    assert 'data-ar-dossier="weekend_fade"' in out["afterInspectCoreHtml"]
+    assert out["afterInspectCloseState"]["inspectedEngineId"] == ""
+    assert "data-ar-dossier=" not in out["afterInspectCloseHtml"]
 
     # Responsive overflow-safe layout tokens (1280px desktop & 390px mobile)
     assert "overflow-x:auto" in html
@@ -915,6 +1026,13 @@ process.stdout.write(JSON.stringify({ fallbackHtml, fullHtml, mat90Html, stateAf
     assert "$0 Principal" in full
     assert "SHORT_RR25" in full
     assert "30D" in full and "90D" in full
+    assert '<svg data-ar-svg="svi-smile" viewBox="0 0 420 240"' in full
+    assert '<svg data-ar-svg="crash-payoff" viewBox="0 0 420 240"' in full
+    assert "#d6fb3e" in full and "#38e8d6" in full and "#ff8a94" in full
+    assert "ATM k=0" in full
+    assert "g(k)&gt;=0 ARB-FREE" in full or "g(k)>=0 ARB-FREE" in full
+    assert "$0 PRINCIPAL" in full
+    assert "NaN" not in full and "Infinity" not in full
     for shock in ("-10%", "-20%", "-30%", "-40%", "-50%"):
         assert f'data-ar-crash-shock="{shock}"' in full
 
@@ -925,13 +1043,23 @@ process.stdout.write(JSON.stringify({ fallbackHtml, fullHtml, mat90Html, stateAf
 
 
 def test_node_vm_xss_escaping_htmlparser_dom_audit(tmp_path):
-    """Inject hostile XSS strings across Arsenal & Options payloads and verify zero DOM escape."""
+    """Inject hostile XSS strings across Arsenal, Dossier, SVG labels & Options and verify zero DOM escape."""
     arsenal_payload = AD.build_arsenal_payload(root=ROOT, as_of_utc="2026-11-22T00:00:00Z")
+    arsenal_payload["benchmark_cert"] = {"available": True, "source": "apex.fund.benchmark_certifier", **_sample_wave11_benchmark_payload()}
+    arsenal_payload["benchmark_cert"]["stacks"][0]["display_name"] = HOSTILE_XSS_STRINGS[0]
+    arsenal_payload["benchmark_cert"]["stacks"][0]["pillar_scores"][0]["name"] = HOSTILE_XSS_STRINGS[5]
+
     arsenal_payload["honest_banner"] = HOSTILE_XSS_STRINGS[0] + " " + HOSTILE_XSS_STRINGS[1]
-    arsenal_payload["frontier_catalog"][0]["display_name"] = HOSTILE_XSS_STRINGS[2]
-    arsenal_payload["frontier_catalog"][0]["economic_edge"] = HOSTILE_XSS_STRINGS[3]
-    arsenal_payload["frontier_catalog"][0]["module_path"] = HOSTILE_XSS_STRINGS[4]
-    arsenal_payload["frontier_catalog"][0]["honest_status"] = HOSTILE_XSS_STRINGS[5]
+    eng0 = arsenal_payload["frontier_catalog"][0]
+    eng0_id = eng0["engine_id"]
+    eng0["display_name"] = HOSTILE_XSS_STRINGS[2]
+    eng0["economic_edge"] = HOSTILE_XSS_STRINGS[3]
+    eng0["math_model"] = HOSTILE_XSS_STRINGS[0] + " " + HOSTILE_XSS_STRINGS[2]
+    eng0["cost_model"] = HOSTILE_XSS_STRINGS[3] + " " + HOSTILE_XSS_STRINGS[5]
+    eng0["promotion_gate"] = HOSTILE_XSS_STRINGS[1] + " " + HOSTILE_XSS_STRINGS[4]
+    eng0["regime_affinity"] = [HOSTILE_XSS_STRINGS[0], "CALM_CARRY"]
+    eng0["module_path"] = HOSTILE_XSS_STRINGS[4]
+    eng0["honest_status"] = HOSTILE_XSS_STRINGS[5]
 
     opt_payload = _sample_wave12_options_payload()
     opt_payload["honest_banner"] = HOSTILE_XSS_STRINGS[0]
@@ -948,13 +1076,18 @@ sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(code, sandbox, { filename: "arsenal_viz.js" });
-const arsenalHtml = sandbox.ApexArsenal.renderArsenalView(data.arsenal, {});
+const arsenalHtml = sandbox.ApexArsenal.renderArsenalView(data.arsenal, { inspectedEngineId: data.inspectId });
 const arsenalSearchHtml = sandbox.ApexArsenal.renderArsenalView(data.arsenal, { search: "<script>alert(9)</script>" });
 const optionsHtml = sandbox.ApexArsenal.renderOptionsView(data.options, {});
 process.stdout.write(JSON.stringify({ arsenalHtml, arsenalSearchHtml, optionsHtml }));
 """
-    out = _run_node(vm_script, tmp_path, payload={"arsenal": arsenal_payload, "options": opt_payload})
+    out = _run_node(
+        vm_script,
+        tmp_path,
+        payload={"arsenal": arsenal_payload, "options": opt_payload, "inspectId": eng0_id},
+    )
 
+    allowed_svg_ids = {"radar", "capacity", "svi-smile", "crash-payoff"}
     for label, rendered in (
         ("arsenal", out["arsenalHtml"]),
         ("arsenal_search", out["arsenalSearchHtml"]),
@@ -964,14 +1097,18 @@ process.stdout.write(JSON.stringify({ arsenalHtml, arsenalSearchHtml, optionsHtm
         parser.feed(rendered)
         assert "script" not in parser.tags, f"Unescaped <script> tag in {label} DOM!"
         assert "img" not in parser.tags, f"Unescaped <img> tag in {label} DOM!"
-        assert "svg" not in parser.tags, f"Unescaped <svg> tag in {label} DOM!"
+        for svg_attrs in parser.svg_tags:
+            assert svg_attrs.get("data-ar-svg") in allowed_svg_ids, f"Unescaped rogue <svg> tag in {label}: {svg_attrs}"
+            assert "onload" not in svg_attrs, f"onload handler on <svg> in {label}"
         for tag, attr, val in parser.attrs:
             assert not attr.startswith("on"), f"Inline handler {attr} on <{tag}> in {label}"
             if val is not None:
                 assert "javascript:" not in val.lower(), f"javascript: URI in {attr} on <{tag}> in {label}"
 
+    assert f'data-ar-dossier="{eng0_id}"' in out["arsenalHtml"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out["arsenalHtml"]
     assert "&lt;img src=x onerror=alert(&#39;xss&#39;)&gt;" in out["arsenalHtml"]
+    assert "&lt;/section&gt;&lt;svg onload=alert(4)&gt;" in out["arsenalHtml"]
     assert "&lt;script&gt;alert(9)&lt;/script&gt;" in out["arsenalSearchHtml"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out["optionsHtml"]
 

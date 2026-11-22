@@ -94,12 +94,22 @@ CATEGORY_LABELS: Mapping[str, str] = {
     "RISK_SURVEILLANCE_INFRA": "Risk, Surveillance & Infra",
 }
 
-# Authoritative Wave 1-12 institutional engine catalog.
+VALID_REGIME_AFFINITIES: Tuple[str, ...] = (
+    "CALM_CARRY",
+    "STRESS_LIQUIDATION",
+    "TRENDING_MOMENTUM",
+    "CHOPPY_MEAN_REVERT",
+    "ALL_REGIMES",
+)
+
+# Authoritative Wave 1-12 institutional engine catalog (75 verified modules on disk).
 # Every entry carries its canonical module_path (verified live on disk),
 # optional companion_module (when an earlier wave built a predecessor module),
-# plain-English economic edge, causal audit status, and honest deployment posture.
+# plain-English economic edge, institutional dossier metadata (math_model,
+# regime_affinity, cost_model, promotion_gate), causal audit status, and honest
+# deployment posture.
 FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
-    # --- 1. CORE_SYNERGY (4 causal upgrades to proven core sleeves) ---
+    # --- 1. CORE_SYNERGY (8 causal upgrades & core carry/execution sleeves) ---
     {
         "engine_id": "hl_core_v2_turbo",
         "display_name": "HL Core v2 Turbo Carry",
@@ -109,6 +119,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Causal drawdown-adaptive volatility-targeted Binance-ranked funding carry "
             "paired with the HYPE basis hedge and turnover hysteresis bands."
+        ),
+        "math_model": (
+            "w_i,t = clip(z_rank(F_bin,t-1) * (sigma_tgt / sigma_hat_t) * g_dd(DD_t), -w_max, w_max); "
+            "trade only if |w_i,t - w_i,t-1| > delta_hyst; beta-hedged vs HYPE/BTC."
+        ),
+        "regime_affinity": ["CALM_CARRY"],
+        "cost_model": (
+            "No mid fills: half-spread crossing + 4.5 bp HL taker (1.5 bp ALO maker) + "
+            "exact 1h HL / 8h Binance normalized funding accrual; stressed 1x/1.5x/2x/3x."
+        ),
+        "promotion_gate": (
+            "Pre-register upgrade diff in docs/HL_EDGE.md + apex/trials.py, DSR>=0.95 (N=320), "
+            "PBO<0.30, 8+ weeks forward paper shadow beating hl_core net of 2x costs, owner approval."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -124,6 +147,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Builder-market weekend overshoot fade gated by a causal meta-filter for "
             "macro news shocks, weekend spread blowouts, and liquidity depth."
         ),
+        "math_model": (
+            "s_i,t = -sign(r_wknd,i,t) * I(|z_wknd,i,t| > theta) * P_meta(y=1 | X_t-1); "
+            "size scaled by fractional Kelly f* = 0.25 * (2*P_meta - 1) capped by L2 depth."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Builder-perp executable bid/ask crossing + weekend spread widening multiplier (1.5x-3x) + "
+            "4.5 bp taker fee + 1h funding accrual; zero mid-price assumptions."
+        ),
+        "promotion_gate": (
+            "Causal purged OOS validation, meta-filter lookahead shuffling pass, DSR>=0.95 (N=320), "
+            "6+ weekend live paper shadow cycles vs baseline weekend_fade, owner sign-off."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -137,6 +173,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Multi-horizon 4h volatility-targeted Bayesian trend upgraded with regime-aware "
             "sizing, no-trade hysteresis bands, and slippage-conscious execution pacing."
+        ),
+        "math_model": (
+            "mu_post,t = (tau_0*mu_0 + n*r_bar_t) / (tau_0 + n); "
+            "w_t = clip(tanh(mu_post,t / sigma_4h,t) * (sigma_tgt / sigma_4h,t), -1, 1) with deadband delta."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM"],
+        "cost_model": (
+            "4h closed-bar fill at next-bar executable ask/bid + 4.5 bp HL taker + "
+            "square-root impact eta*sigma*sqrt(Q/ADV) + 1h funding drag; 1x-3x stress."
+        ),
+        "promotion_gate": (
+            "Holdout SR > baseline bayes_band at 2x costs, 7/7 crisis replay pass, "
+            "DSR>=0.95 (N=320), 8+ weeks forward paper shadow, owner registration approval."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -152,20 +201,156 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Token-unlock cliff-overhang short hedged sector- and beta-neutral against "
             "liquid majors so bull-market beta rallies do not overwhelm idiosyncratic supply decay."
         ),
+        "math_model": (
+            "w_short,i = -clip(DeltaSupply_i / CircFloat_i, 0, w_cap); "
+            "w_hedge = -sum_i(beta_i,BTC * w_short,i) on BTC/ETH/sector basket; sum(beta*w) = 0."
+        ),
+        "regime_affinity": ["CALM_CARRY", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Crosses bid on short entry / ask on cover + 4.5 bp taker + negative-funding squeeze "
+            "penalty + 1h funding accrual on both short and hedge legs; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Causal unlock-schedule timestamp audit (zero backfilled cliffs), DSR>=0.95 (N=320), "
+            "net-of-squeeze positive OOS Sharpe across bull & bear windows, owner sign-off."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
     },
-    # --- 2. ALPHA_ARB (11 frontier alpha & arbitrage engines) ---
+    {
+        "engine_id": "carry_maker_bounded",
+        "display_name": "Bounded Passive ALO Carry Execution",
+        "category": "CORE_SYNERGY",
+        "wave": "Wave 3",
+        "module_path": "apex/strategies/carry_maker_bounded.py",
+        "companion_module": "apex/strategies/carry_maker24.py",
+        "economic_edge": (
+            "HL_EDGE 149 (Cluster 318): 24h post-only ALO passive rebalance engine with a hard "
+            "adverse-drift abort cap that harvests maker fee savings without adverse-selection tail bleed."
+        ),
+        "math_model": (
+            "Post ALO limit at best_quote +/- tick; abort to IOC taker immediately if "
+            "adverse_drift_bp(t) > D_max (hard bound) or elapsed_h >= 24h; E[cost] = p_fill*c_maker + (1-p_fill)*(c_taker + drift)."
+        ),
+        "regime_affinity": ["CALM_CARRY", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Real Hyperliquid L2 tape fill-probability model: 1.5 bp ALO maker fee on passive fills, "
+            "4.5 bp taker + half-spread + realized adverse drift on aborts; zero optimistic queue assumptions."
+        ),
+        "promotion_gate": (
+            "Live HL testnet ALO fill-rate & adverse-drift telemetry reconciliation vs tape model "
+            "over >=4 weekly rebalance cycles + owner execution-mode switch."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "funding_dispersion_carry",
+        "display_name": "Funding Dispersion Regime-Scaled Carry",
+        "category": "CORE_SYNERGY",
+        "wave": "Wave 3",
+        "module_path": "apex/strategies/funding_dispersion_carry.py",
+        "economic_edge": (
+            "HL_EDGE 150 (Cluster 319): Scales live-observable lagged funding carry exposure by "
+            "cross-sectional funding dispersion so capital concentrates when carry spread is wide and retreats when compressed."
+        ),
+        "math_model": (
+            "disp_t = IQR(F_7d,t-1); scale_t = clip((disp_t - disp_lo) / (disp_hi - disp_lo), s_min, 1.0); "
+            "w_i,t = scale_t * w_carry,i,t-1 with strict 1-day lag shift(1)."
+        ),
+        "regime_affinity": ["CALM_CARRY"],
+        "cost_model": (
+            "1-day-lagged close execution crossing half-spread + 4.5 bp HL taker + 1h funding settlement "
+            "+ turnover penalty under 1x/1.5x/2x/3x fee stress."
+        ),
+        "promotion_gate": (
+            "HL_EDGE 150 holdout gate pass at 2x costs, lookahead prefix invariance proof, "
+            "8+ weeks live forward paper shadow confirming lower drawdown than unscaled carry."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "low_turnover_blend",
+        "display_name": "Low-Turnover Carry + Slow Vol-Trend Blend",
+        "category": "CORE_SYNERGY",
+        "wave": "Wave 3",
+        "module_path": "apex/strategies/low_turnover_blend.py",
+        "economic_edge": (
+            "HL_EDGE 151 (Cluster 320): Nets lagged funding carry against slow vol-managed trend/breakout "
+            "at the central book to cut rebalance turnover, lift 2x-cost Sharpe, and cap max drawdown below 15%."
+        ),
+        "math_model": (
+            "w_net,t = (1 - lam_ema)*w_net,t-1 + lam_ema*(alpha_c*w_carry,t + alpha_m*w_trend,t); "
+            "vol-targeted to sigma_ann = 12% with deadband |dw| < tau_net."
+        ),
+        "regime_affinity": ["CALM_CARRY", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Central-book netted execution: pays 4.5 bp taker + half-spread ONLY on post-netting "
+            "delta weights |w_net,t - w_net,t-1| + 1h funding accrual; verified at 2x-3x costs."
+        ),
+        "promotion_gate": (
+            "HL_EDGE 151 holdout SR>=0.75 at 2x costs, max DD <15%, DSR>=0.95 (N=320), "
+            "12+ weeks forward paper shadow reconciliation, owner capital sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "funding_persistence",
+        "display_name": "Funding Information Ratio (FIR) Carry",
+        "category": "CORE_SYNERGY",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/funding_persistence.py",
+        "economic_edge": (
+            "Strategy 1: Selects persistent positive-carry shorts and negative-carry longs ranked by "
+            "rolling Funding Information Ratio (mean/std) with strict BTC beta neutrality."
+        ),
+        "math_model": (
+            "FIR_i,t = mean(F_i,t-L..t-1) / (std(F_i,t-L..t-1) + eps); "
+            "w_i,t = -rank_z(FIR_i,t) orthogonalized to rolling 30d BTC beta vector."
+        ),
+        "regime_affinity": ["CALM_CARRY"],
+        "cost_model": (
+            "Closed-bar daily UTC execution: half-spread + 4.5 bp HL taker + 1h funding payments "
+            "+ weekly rebalance turnover drag; zero mid fills."
+        ),
+        "promotion_gate": (
+            "Cluster registration in apex/trials.py, purged walk-forward OOS pass at 2x costs, "
+            "DSR>=0.95 (N=320), 8+ weeks live paper shadow before live promotion."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    # --- 2. ALPHA_ARB (27 frontier alpha, volatility, micro & arbitrage engines) ---
     {
         "engine_id": "flashloan_master_engine",
         "display_name": "Flashloan 6-Vector Master Engine",
         "category": "ALPHA_ARB",
         "wave": "Wave 9",
         "module_path": "apex/strategies/flashloan_master_engine.py",
+        "companion_module": "apex/strategies/flashloan_arb.py",
         "economic_edge": (
             "6-vector atomic flashloan & 0-bp flash-accounting simulator across DEX triangular "
             "arb, CEX-DEX dislocations, liquidation OEV, and collateral swaps with gas/MEV modeling."
+        ),
+        "math_model": (
+            "pi_net = V_out(q; AMM_path) - q*(1 + f_flash) - gas_usd - bribe_MEV; "
+            "optimal q* solved via concave Brent/Newton over CPMM x*y=k & CLMM tick liquidity; execute iff pi_net > pi_min."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "0-9 bp flashloan fee (Uniswap v4/Balancer 0 bp, Aave v3 5 bp) + pool swap fees (1-30 bp) + "
+            "exact AMM price impact + L1/L2 priority gas + builder MEV tip + revert-cost floor; fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Smart-contract formal audit + flashloan_safety_verifier 100% pass + mainnet-fork "
+            "simulation replay + private RPC bundle submission test + explicit owner capital gate."
         ),
         "causal_audit": "OFFLINE_SIM_VERIFIED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -182,6 +367,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Dated-futures vs perpetual term-structure contango/backwardation roll-yield and "
             "cash-and-carry calendar spread alpha with full hourly funding accrual realism."
         ),
+        "math_model": (
+            "b_ann(T) = (365 / T_days) * ln(F_T / S_t); roll_slope = b_ann(T_far) - b_ann(T_near); "
+            "net_carry = b_ann(T) - F_perp,ann - borrow_rate; enter iff |z_slope| > z_entry and net_carry > c_rt."
+        ),
+        "regime_affinity": ["CALM_CARRY", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Dual-leg executable bid/ask crossing on dated future + spot/perp + taker fees "
+            "(2-5 bp/leg, fee_schedule_verified=False for Deribit/OKX) + funding accrual + roll cost; 1x-3x stress."
+        ),
+        "promotion_gate": (
+            "Verify Deribit/OKX/Binance fee schedules live, lookahead shuffling proof, DSR>=0.95 (N=320), "
+            "PBO<0.30, 8+ weeks forward paper shadow across quarterly expiry rolls, owner approval."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -196,6 +394,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Captures forced-deleveraging overshoot exhaustion after open-interest flushes "
             "and funding resets, strictly gated by causal book-refill confirmation."
+        ),
+        "math_model": (
+            "trigger_t = I(DeltaOI_t / OI_t-1 < -theta_OI) * I(z_liq,t > z_min) * I(dBookDepth_t > 0); "
+            "side = -sign(r_cascade,t); time-stop T_hold and ATR stop-loss enforced strictly causally."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Elevated stress-regime half-spread (3x normal) + 4.5 bp taker fee + L2 sweep slippage "
+            "+ adverse-selection latency penalty (250ms arrival lag); zero mid fills."
+        ),
+        "promotion_gate": (
+            "7/7 historical crisis replay survival (2020-03..2025-10), lookahead shuffling pass, "
+            "DSR>=0.95 (N=320), live shadow capture across >=5 real OI flush events, owner approval."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -212,6 +423,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Liquid staking/restaking (LST/LRT) and stablecoin peg-dislocation mean-reversion "
             "explicitly pricing unstake queue duration, borrow cost, and depeg tail risk."
         ),
+        "math_model": (
+            "disc_t = 1 - P_mkt,t / NAV_redemp,t; annualized_net = (disc_t * 365 / T_queue) + y_stake - r_borrow - c_hedge; "
+            "size bounded by solvency_score_t and max depeg CVaR."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "DEX AMM slippage (Curve StableSwap / Uniswap v3) + L1/L2 gas + ETH perp short hedge "
+            "spread/funding + unstake queue carry drag + slashing reserve haircut."
+        ),
+        "promotion_gate": (
+            "Counterparty & protocol reserve attestation integration, lookahead invariance pass, "
+            "DSR>=0.95 (N=320), 6+ weeks shadow tracking real stETH/eETH/USDC pegs, owner sign-off."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -226,6 +450,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Arbitrage-free Gatheral SVI volatility surface, 25-delta skew/butterfly arbitrage, "
             "and funding-financed (<=25% budget, $0 principal) OTM put tail-crash insurance."
+        ),
+        "math_model": (
+            "w(k) = a + b*(rho*(k-m) + sqrt((k-m)^2 + sigma^2)); enforce Durrleman g(k)>=0 & dw/dT>=0; "
+            "tail budget B <= 0.25 * max(0, FundingSurplus), principal_borrowed = $0."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "No mid fills: OTM puts priced at executable ask + half-spread + Deribit/OKX fee cap "
+            "(fee_schedule_verified=False) + delta-hedge perp taker cost; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Live Deribit/OKX options fee schedule verification, live order-book quote replay, "
+            "zero static-arb violation audit, 8+ weeks shadow funding-financed put tracking, owner approval."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -242,6 +479,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Stoikov Markov microprice, multi-level Order-Flow Imbalance (OFI), causal Kyle's "
             "lambda, and VPIN adverse-selection skew for passive maker spread capture."
         ),
+        "math_model": (
+            "P_micro = P_mid + g_Markov(I_1, s); OFI_k = sum_l w_l*(dV_bid,l - dV_ask,l); "
+            "quote_skew = alpha*OFI_z - gamma*q*sigma^2*(T-t) widened by VPIN toxicity."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "FIFO L2 queue-position fill simulator + venue maker rebate/fee + adverse-selection "
+            "markout (1s-30s post-fill drift) + cancel/replace latency (50-250ms)."
+        ),
+        "promotion_gate": (
+            "Recorded L2 tick-level replay with conservative FIFO queue priority, positive net markout "
+            "after maker/taker fees on testnet shadow, kill-switch latency verification, owner approval."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -255,6 +505,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Optimal no-trade-band delta-hedging gamma scalp harvesting realized vs implied "
             "volatility curvature while offsetting theta drag with perp funding carry."
+        ),
+        "math_model": (
+            "Delta_band = (3 * c_tx * S * Gamma^2 / (2 * lambda_risk))^(1/3); "
+            "PnL = 0.5*Gamma*(dS^2 - sigma_IV^2*S^2*dt) + Funding_perp - c_tx*|dDelta|*S."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Option ask/bid entry crossing + perp hedge half-spread + 4.5 bp HL / Deribit taker fees "
+            "(fee_schedule_verified=False) + hourly funding accrual; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Live options venue fee verification, lookahead invariance pass, DSR>=0.95 (N=320), "
+            "8+ weeks forward paper shadow confirming RV-IV edge > hedge slippage, owner approval."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -270,6 +533,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Causal rough-volatility Hurst exponent tracker and Carr-Madan model-free "
             "variance-swap replication harvesting vol-of-vol and variance risk premia."
         ),
+        "math_model": (
+            "E[|log(sigma_{t+dt}/sigma_t)|^q] ~ dt^(q*H) (H ~ 0.10-0.15); "
+            "K_var = (2/T) * integral(Q(K)/K^2 dK); trade VRP = K_var - E_t[RV^2(H_t)]."
+        ),
+        "regime_affinity": ["CALM_CARRY", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Discrete strike-strip bid/ask crossing (Carr-Madan weights 1/K^2) + options taker fees "
+            "(fee_schedule_verified=False) + dynamic delta-hedge turnover; zero mid fills."
+        ),
+        "promotion_gate": (
+            "Real options-strip orderbook replay across strike truncations, lookahead test pass, "
+            "DSR>=0.95 (N=320), 8+ weeks forward shadow tracking live Deribit chains, owner approval."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -283,6 +559,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Asynchronous Hayashi-Yoshida covariance price-discovery lead-lag signal gated by "
             "explicit colocation latency thresholds and taker spread/fee breakeven."
+        ),
+        "math_model": (
+            "HY(ell) = sum_{i,j} dX_i * dY_j * I((t_{i-1},t_i] cap (s_{j-1}-ell, s_j-ell] != empty); "
+            "trade lagging venue iff E[r_lag | r_lead, tau_rtt] > spread_lag + 2*fee_taker."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Measured end-to-end RTT latency decay curve (10ms-250ms) + lagging-venue taker fee "
+            "(4.5-5.0 bp) + L2 book-sweep slippage + partial-fill reject rate; fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Colocated RTT telemetry benchmark proving live latency < breakeven threshold, "
+            "lookahead invariance pass, live testnet paper shadow net of taker fees, owner approval."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -298,6 +587,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Systematic 6-factor crypto cross-sectional model (carry, momentum, basis, size, "
             "volatility, liquidity) with rolling causal Fama-MacBeth risk-premia attribution."
         ),
+        "math_model": (
+            "r_i,t+1 = alpha_t + sum_{k=1..6} beta_i,k,t * lambda_k,t+1 + eps_i,t+1; "
+            "w_t = argmax w'E[r_t] - (gamma/2)w'Sigma_LW w - c_1*||w - w_{t-1}||_1 s.t. sum(w)=0."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Cross-sectional rebalance crosses half-spread + 4.5 bp taker + per-asset Almgren-Chriss "
+            "liquidity impact + 1h funding accrual; stressed 1x/1.5x/2x/3x."
+        ),
+        "promotion_gate": (
+            "Survivorship-bias-free universe check (incl. delisted perps), DSR>=0.95 (N=320), "
+            "CSCV PBO<0.30, 12+ weeks forward paper shadow, owner registration approval."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -312,11 +614,457 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Tracks persistent informed Hyperliquid vault and whale net-positioning imbalance "
             "with strict event-to-receipt arrival-latency gating."
         ),
+        "math_model": (
+            "F_whale,i,t = sum_{v in TopK(t-1)} score_v,t-1 * dPos_{v,i}(recv_ts <= t); "
+            "signal = clip(z_score(F_whale,i,t) * decay(t - recv_ts), -1, 1); zero pre-receipt visibility."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "CALM_CARRY"],
+        "cost_model": (
+            "Strict event_ts + arrival_latency_ms execution clock + half-spread + 4.5 bp HL taker "
+            "+ crowding decay haircut + 1h funding accrual; zero mid fills."
+        ),
+        "promotion_gate": (
+            "Recorded Hyperliquid vault stream timestamp audit (recv_ts monotonicity), lookahead "
+            "shuffling pass, DSR>=0.95 (N=320), 8+ weeks live paper shadow, owner sign-off."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
     },
-    # --- 3. DEFI_MARKET_STRUCTURE (6 engines) ---
+    {
+        "engine_id": "macro_cross_asset_alpha",
+        "display_name": "Macro Cross-Asset & HIP-3 Session Spillover",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 7",
+        "module_path": "apex/strategies/macro_cross_asset_alpha.py",
+        "economic_edge": (
+            "Edge #6: Harvests TradFi-to-crypto NY/London session spillover across HIP-3 stock/gold/FX "
+            "perps and macro breadth rotation (DXY, SPX, BTC dominance) strictly on closed bars."
+        ),
+        "math_model": (
+            "s_spill,t = beta_macro,t-1 * r_TradFi,session(t) + w_breadth * z(AdvDec_crypto,t); "
+            "vol-scaled w_t = clip(s_spill,t / sigma_t, -w_max, w_max) with holiday calendar guard."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "ALL_REGIMES"],
+        "cost_model": (
+            "HIP-3 builder-perp spread/fee schedule (fee_schedule_verified=False) + 4.5 bp crypto perp "
+            "taker + session-open liquidity impact + 1h funding; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Strict UTC/NYSE calendar alignment audit, lookahead shuffling proof, DSR>=0.95 (N=320), "
+            "PBO<0.30, 8+ weeks live forward shadow on HIP-3 + HL perps, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "stat_arb_pca",
+        "display_name": "Rolling PCA Eigenportfolio Stat-Arb",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 6",
+        "module_path": "apex/strategies/stat_arb_pca.py",
+        "economic_edge": (
+            "Cross-sectional statistical arbitrage extracting Ornstein-Uhlenbeck mean-reverting "
+            "residuals orthogonal to rolling causal K-factor PCA eigenportfolios."
+        ),
+        "math_model": (
+            "R_t = F_t * B_t' + E_t (causal K-PCA on t-W..t-1); fit OU dX_i = kappa_i*(mu_i - X_i)dt + sigma_i dW; "
+            "s_i,t = -(X_i,t - mu_i)/sigma_eq,i gated by half-life HL_i in [HL_min, HL_max]."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Market-neutral pair/basket entry at bid/ask + 4.5 bp taker/leg + short-term turnover "
+            "slippage + 1h funding differential; stressed 1x/1.5x/2x/3x."
+        ),
+        "promotion_gate": (
+            "Causal rolling SVD prefix-invariance proof, survivorship-clean perp panel, DSR>=0.95 (N=320), "
+            "positive net Sharpe at 2x costs, 8+ weeks forward paper shadow, owner sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "cross_venue_arb",
+        "display_name": "Cross-Venue Funding & L2 Basis Arb",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 5",
+        "module_path": "apex/strategies/cross_venue_arb.py",
+        "economic_edge": (
+            "Normalizes heterogeneous venue funding clocks (HL 1h vs Binance/OKX/Bybit 4h/8h) "
+            "to capture cross-exchange perpetual funding dispersion and L2 basis spreads."
+        ),
+        "math_model": (
+            "F_ann,v = F_interval,v * (8760 / H_v); edge = (F_ann,short - F_ann,long)*dt + (basis_entry - basis_exit); "
+            "enter iff edge_bp > spread_A + spread_B + fees_AB + margin_transfer_buffer."
+        ),
+        "regime_affinity": ["CALM_CARRY", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Dual-venue L2 depth walk (bid on short venue, ask on long venue) + venue-specific taker fees "
+            "(fee_schedule_verified=False for non-HL) + rebalance transfer latency + funding-clock alignment."
+        ),
+        "promotion_gate": (
+            "Live multi-venue fee & margin-transfer audit, leg-risk partial-fill unwind test, "
+            "SentJournal idempotency check, 8+ weeks shadow tracking real cross-venue books, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "event_structural_alpha",
+        "display_name": "Event & Funding-Clock Structural Flow Alpha",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 6",
+        "module_path": "apex/strategies/event_structural_alpha.py",
+        "economic_edge": (
+            "Captures recurring mechanical crypto structural flows around 8h funding-settlement "
+            "clocks (00/08/16 UTC), CME futures gaps, and listing/rebalance liquidity windows."
+        ),
+        "math_model": (
+            "s_clock,t = f(F_pred,t-1, tau_to_8h_settle) + f_CME(gap_mon_open) + f_struct(OI_imbalance); "
+            "strictly closed-bar lagged execution at bar_ts + bar_duration."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "Executable bid/ask spread during pre-settlement widening + 4.5 bp taker + actual funding "
+            "cashflow paid/received at settlement timestamp; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Lookahead shuffling proof, DSR>=0.95 (N=320), PBO<0.30, 8+ weeks live forward paper "
+            "shadow across >=150 funding-clock settlement cycles, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "vol_dispersion_rv",
+        "display_name": "Funding-Implied Variance & Dispersion RV",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 6",
+        "module_path": "apex/strategies/vol_dispersion_rv.py",
+        "economic_edge": (
+            "Trades cross-asset implied vs realized correlation dispersion between BTC/ETH index "
+            "volatility and single-name altcoin volatility using funding-implied variance proxies."
+        ),
+        "math_model": (
+            "rho_imp = (sigma_idx^2 - sum w_i^2 sigma_i^2) / sum_{i!=j} w_i w_j sigma_i sigma_j; "
+            "dispersion_edge = rho_imp - rho_realized(t-W..t-1); vega-neutral long alt vol / short index vol."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Multi-leg bid/ask crossing across index + alt sleeves + 4.5 bp perp / options taker fees "
+            "(fee_schedule_verified=False) + correlation breakdown tail buffer; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "7/7 crisis correlation-spike stress test (rho->1), lookahead invariance pass, "
+            "DSR>=0.95 (N=320), 8+ weeks live paper shadow, owner sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "orthogonal_factors",
+        "display_name": "Orthogonal Residual-Momentum & Low-Vol",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/orthogonal_factors.py",
+        "economic_edge": (
+            "Strategy 6: Rescues near-miss cross-sectional momentum and low-vol sleeves by "
+            "stripping rolling BTC/ETH factor beta so idiosyncratic trends survive altcoin rotations."
+        ),
+        "math_model": (
+            "eps_i,t = r_i,t - beta_i,BTC,t-1*r_BTC,t - beta_i,ETH,t-1*r_ETH,t; "
+            "score_i,t = 0.5*z(cum_eps_i / sigma_eps,i) - 0.5*z(sigma_eps,i); dollar & beta neutral."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "CALM_CARRY"],
+        "cost_model": (
+            "Closed-bar daily rebalance crossing half-spread + 4.5 bp HL taker + 1h funding accrual "
+            "+ deadband turnover damper; verified at 1x/2x/3x costs."
+        ),
+        "promotion_gate": (
+            "Register in docs/HL_EDGE.md + apex/trials.py, holdout SR>=0.60 at 2x costs, "
+            "DSR>=0.95 (N=320), 8+ weeks forward paper shadow, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "spot_perp_basis",
+        "display_name": "Unclamped Cross-Sectional Perp-Spot Basis",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/spot_perp_basis.py",
+        "economic_edge": (
+            "HL_EDGE 146 (Cluster 315): Cross-sectional unclamped perpetual-vs-spot basis residual "
+            "capturing rich/cheap perp dislocations beyond clamped funding-rate bands."
+        ),
+        "math_model": (
+            "b_i,t = ln(P_perp,i,t / P_spot,i,t); b_resid,i,t = b_i,t - median_j(b_j,t); "
+            "w_i,t = -rank_z(EMA(b_resid,i,t-1)) scaled to unit gross exposure."
+        ),
+        "regime_affinity": ["CALM_CARRY", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Daily UTC close execution on delisting-inclusive perp universe: half-spread + 4.5 bp taker "
+            "+ 1h funding accrual; stressed 1x/1.5x/2x/3x."
+        ),
+        "promotion_gate": (
+            "HL_EDGE 146 holdout verification on survivorship-clean panel, lookahead shuffling proof, "
+            "8+ weeks forward shadow confirming basis convergence net of costs, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "xyz_clientele_tug",
+        "display_name": "HIP-3 Stock Perp Clientele Tug-of-War",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/xyz_clientele_tug.py",
+        "economic_edge": (
+            "HL_EDGE 147 (Cluster 316): Lou-Polk-Skouras intraday-vs-overnight clientele spread on "
+            "HIP-3 xyz: stock perps fading retail overnight hype against persistent institutional intraday flow."
+        ),
+        "math_model": (
+            "r_on,i,t = ln(O_i,t / C_i,t-1); r_id,i,t = ln(C_i,t / O_i,t); "
+            "tug_i,t = EMA_L(r_id,i - r_on,i); rank-neutral cross-sectional weights w_i,t = z_rank(tug_i,t-1)."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "HIP-3 xyz: builder-perp bid/ask crossing (wider overnight spread) + builder taker fee "
+            "(fee_schedule_verified=False) + 1h funding accrual; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Verify live HIP-3 xyz: fee/liquidity schedule, >=6 months forward shadow on recorded "
+            "xyz: books, DSR>=0.95 (N=320), owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "twap_metaorder",
+        "display_name": "Hyperliquid Declared-TWAP Metaorder Flow",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/twap_metaorder.py",
+        "economic_edge": (
+            "Strategy 3: Exploits Hyperliquid's public on-chain TWAP order declarations to measure "
+            "temporary price-impact build during active slices and capture post-completion reversion."
+        ),
+        "math_model": (
+            "I_temp(t) = Y * sigma_t * sqrt(Q_rem(t) / V_bar); ride/fade split at t_complete: "
+            "s_post = -sign(Q_twap) * I(t >= t_complete + lag_ms) * I(Q_twap / ADV > theta_Q)."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "ALL_REGIMES"],
+        "cost_model": (
+            "Strict on-chain declaration recv_ts lag + executable bid/ask crossing + 4.5 bp HL taker "
+            "(or 1.5 bp ALO maker) + toxic-continuation stop-loss; zero mid fills."
+        ),
+        "promotion_gate": (
+            "Recorded Hyperliquid twap_lifecycle forward audit (>=100 completed declarations), "
+            "lookahead invariance proof, positive net-of-cost OOS Sharpe, owner sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "index_rebalance_xyz",
+        "display_name": "S&P 500 / Nasdaq-100 HIP-3 Rebalance Flow",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/index_rebalance_xyz.py",
+        "economic_edge": (
+            "Strategy 4: Positions ahead of forced passive ETF/index inclusion & exclusion flows "
+            "between official announcement and effective close using HIP-3 xyz: stock perps."
+        ),
+        "math_model": (
+            "s_i,t = sign(DeltaIndexWeight_i) * clip(EstPassiveDemand_i / ADV_i, 0, cap) * "
+            "I(t_announce + lag <= t < t_effective); flattened before effective close MOC."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "HIP-3 xyz: stock perp bid/ask crossing + builder fee (fee_schedule_verified=False) + "
+            "multi-day 1h funding hold cost + gap risk buffer."
+        ),
+        "promotion_gate": (
+            "Verified timestamped S&P/Nasdaq announcement feed, >=4 quarterly rebalance forward "
+            "shadow cycles on live xyz: orderbooks, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "peg_and_yield_arb",
+        "display_name": "Stablecoin Peg, Pendle Strip & Unstake Arb",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 6",
+        "module_path": "apex/strategies/peg_and_yield_arb.py",
+        "economic_edge": (
+            "Multi-venue stablecoin depeg mean-reversion, Pendle PT/YT implied-yield strip mispricing, "
+            "and LST unstake-queue arbitrage with explicit reserve-backing kill switches."
+        ),
+        "math_model": (
+            "y_PT = (1 / P_PT)^(365/T) - 1; edge = y_PT - y_underlying_ref - borrow_cost; "
+            "stablecoin_w = clip((1 - P_stab) / sigma_peg, 0, w_max) * I(reserve_ratio >= 0.995)."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "CALM_CARRY"],
+        "cost_model": (
+            "AMM swap fee + Curve/Pendle curve slippage + L1/L2 gas + borrow APR + bridge/unstake "
+            "lockup opportunity cost; fail-closed on missing reserve attestation."
+        ),
+        "promotion_gate": (
+            "Live reserve-attestation oracle wiring (fail-closed), 2023-03 USDC depeg replay pass, "
+            "DSR>=0.95 (N=320), 8+ weeks forward paper shadow, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "carry_maker24",
+        "display_name": "24h Post-Only ALO Carry Execution Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/carry_maker24.py",
+        "economic_edge": (
+            "Strategy 2 (Execution Alpha): Converts weekly carry taker rebalances into 24-hour "
+            "post-only ALO maker queues to cut ~5-7%/yr turnover drag."
+        ),
+        "math_model": (
+            "Schedule slice_h = Q_rem / (24 - h) as post-only ALO at touch; residual at h=24 "
+            "sweeps IOC taker; savings_bp = f_fill*(c_taker - c_maker + half_spread) - drift_cost."
+        ),
+        "regime_affinity": ["CALM_CARRY", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "1.5 bp HL ALO maker fee on filled slices + 4.5 bp taker + half-spread + 24h adverse "
+            "price drift on unfilled residual; evaluated on recorded HL L2 tape."
+        ),
+        "promotion_gate": (
+            "Superseded for tail-drift protection by carry_maker_bounded; requires testnet fill "
+            "telemetry validation and owner execution-engine selection."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "asia_breakout_alpha",
+        "display_name": "Asia-Session Range Breakout Alpha",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 1",
+        "module_path": "apex/alpha/asia_breakout.py",
+        "economic_edge": (
+            "Captures directional breakouts of thin Asian-session overnight ranges when London "
+            "and New York institutional liquidity arrives, capped at one trade per day."
+        ),
+        "math_model": (
+            "R_asia = [L_asia, H_asia]; enter LONG if close_t > H_asia + k*ATR, SHORT if close_t < L_asia - k*ATR "
+            "during London/NY open window; max 1 entry/day."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Next-bar open bid/ask crossing + venue taker/CFD spread + swap/funding overnight carry; "
+            "low frequency (<=1 trade/day) minimizes cost drag."
+        ),
+        "promotion_gate": (
+            "Cross-asset OOS walk-forward pass at 2x spread, DSR>=0.95 (N=320), "
+            "8+ weeks live paper shadow on target venue, owner sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "trend_vt_alpha",
+        "display_name": "Multi-Horizon Vol-Targeted Time-Series Momentum",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 1",
+        "module_path": "apex/alpha/trend_vt.py",
+        "economic_edge": (
+            "Higher-timeframe (H1-D1) volatility-targeted time-series momentum blending fast, "
+            "medium, and slow normalized returns to harvest persistent CTA/macro autocorrelation."
+        ),
+        "math_model": (
+            "s_t = sum_{h in {fast,mid,slow}} w_h * (r_{t-h..t} / (sigma_t * sqrt(h))); "
+            "pos_t = sign(s_t) * clip(sigma_tgt / sigma_t, 0, lev_max) on closed H1-D1 bars."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Closed-bar fill at next open crossing half-spread + 4.5 bp taker + funding/carry; "
+            "slow horizon turnover (<15x/yr) tested through 3x cost stress."
+        ),
+        "promotion_gate": (
+            "Purged walk-forward OOS pass, 7/7 crisis replay, DSR>=0.95 (N=320), "
+            "8+ weeks forward paper shadow, owner registration approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "frama_regime_alpha",
+        "display_name": "Adaptive FRAMA + Fisher Regime Switcher",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 1",
+        "module_path": "apex/alpha/frama_regime.py",
+        "economic_edge": (
+            "Fractal Adaptive Moving Average (FRAMA-16) trend follower when ADX(14) confirms "
+            "trend regime, switching to Fisher-transform extreme mean-reversion in ranging markets."
+        ),
+        "math_model": (
+            "D_t = (ln(N1 + N2) - ln(N3)) / ln(2); alpha_t = exp(-4.6*(D_t - 1)); "
+            "ADX_14 > theta => cross(P, FRAMA_16); else => fade Fisher(P) extremes on discrete crosses."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Discrete cross-only event triggers (eliminates per-bar churn) crossing half-spread + "
+            "venue taker fee + slippage; stressed 1x/2x/3x."
+        ),
+        "promotion_gate": (
+            "Lookahead shuffling proof, purged OOS validation net of 2x spread/fees, "
+            "DSR>=0.95 (N=320), 8+ weeks live paper shadow, owner sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "fast_hull_smc_alpha",
+        "display_name": "Causal Hull(55)-Donchian & SMC Confluence",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 1",
+        "module_path": "apex/alpha/fast_hull.py",
+        "companion_module": "apex/alpha/smc.py",
+        "economic_edge": (
+            "Fresh-reversal Hull(55) + Donchian(20) breakout engine paired with strictly causal "
+            "Smart-Money Concepts (order-block / FVG / daily bias) confluence filtering."
+        ),
+        "math_model": (
+            "LONG iff dHMA_55 > 0 and Donchian_20 > 0 and all_{k=4..9}(dHMA_{t-k}<0 or Don_{t-k}<0) "
+            "and RSI_14 <= 65; gated by causal SMC structure confirmation."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Evaluated strictly on closed bar t, executed at next-bar open bid/ask + venue taker fee "
+            "+ spread; fails closed on high-spread/illiquid sessions."
+        ),
+        "promotion_gate": (
+            "Strict H1+ timeframe cost-survival proof (M5 spread-kill avoided), lookahead audit, "
+            "DSR>=0.95 (N=320), 8+ weeks live paper shadow, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    # --- 3. DEFI_MARKET_STRUCTURE (9 DeFi, MEV, L2 & market-making engines) ---
     {
         "engine_id": "prediction_dutch_book",
         "display_name": "Prediction Market Dutch-Book Arb",
@@ -326,6 +1074,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Multi-outcome prediction-market probability-sum Dutch-book and cross-venue "
             "equivalence arbitrage bounded by resolution rules, fees, and book depth."
+        ),
+        "math_model": (
+            "edge_DB = 1 - sum_{i=1..K} Ask_i(q) - fee_settle - fee_tx; "
+            "size q* = min_i(Depth_i) subject to resolution_equivalence_score == 1.0 and edge_DB > min_roi."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Executable L2 ask depth across all K legs + Polymarket/Kalshi trading & settlement fees "
+            "(fee_schedule_verified=False) + capital lockup carry to resolution date + gas."
+        ),
+        "promotion_gate": (
+            "Legal/resolution-rule equivalence audit, live Polymarket/Kalshi fee verification, "
+            "partial-leg unwind simulator test, 6+ weeks shadow tracking, owner sign-off."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -341,6 +1102,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Delta-hedged Concentrated Liquidity (CLMM) range-width optimizer balancing "
             "LP fee accrual against Loss-Versus-Rebalancing (LVR) and gas costs."
         ),
+        "math_model": (
+            "LVR_dt = 0.5 * |Gamma_LP(P)| * sigma^2 * P^2 * dt; "
+            "choose tick width [P_a, P_b] maximizing E[Fee_pool(P in range) - LVR - gas_rebal - hedge_cost]."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "Uniswap v3 / Aerodrome mint-burn gas + swap slippage on range recenter + perp delta-hedge "
+            "spread & 4.5 bp taker + funding accrual; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Fork-replay across volatile & calm pool regimes proving Fee > LVR + hedge + gas, "
+            "lookahead test pass, 8+ weeks shadow LP tracking, owner approval."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -354,6 +1128,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Dutch-auction intent solver and cross-chain fast-fill RFQ quoter pricing gas, "
             "inventory risk, and adverse-selection buffers before bidding."
+        ),
+        "math_model": (
+            "bid_px = P_hedge(q) +/- (c_gas/q + c_bridge + z_tox*sigma*sqrt(tau_settle) + margin_min); "
+            "submit CoW/UniswapX/Across fill iff Dutch-auction price clears bid_px."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "On-chain fill gas + CEX/DEX hedge bid/ask sweep + cross-chain rebalance toll + "
+            "settlement-window adverse-selection markout + failed-auction revert budget."
+        ),
+        "promotion_gate": (
+            "Solver bond/slashing contract audit, deterministic auction replay proving positive net "
+            "markout after reverts, testnet dry-run on CoW/UniswapX, owner approval."
         ),
         "causal_audit": "OFFLINE_SIM_VERIFIED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -369,6 +1156,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Pre-positioned inventory + flashloan cross-L2 price arbitrage across 6 chains "
             "incorporating finality delay, bridge tolls, and inventory rebalance cost."
         ),
+        "math_model": (
+            "pi_ab(q) = P_B_bid(q) - P_A_ask(q) - gas_A - gas_B - bridge_toll(q) - r_inv*q*tau_finality; "
+            "execute across {ETH, ARB, OP, BASE, POL, SOL} iff pi_ab(q*) > floor_usd."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Exact CPMM/CLMM depth impact on both chains + L1/L2 gas + Stargate/Across/CCTP bridge "
+            "fee (fee_schedule_verified=False) + finality reorg/drift haircut."
+        ),
+        "promotion_gate": (
+            "Bridge solvency & finality risk sign-off, 6-chain quote-latency shadow test, "
+            "rebalance inventory cap enforcement audit, owner capital authorization."
+        ),
         "causal_audit": "OFFLINE_SIM_VERIFIED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
@@ -382,6 +1182,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Conversion, reversal, box-spread, and finite-depth L2 synthetic triangular "
             "parity arbitrage priced strictly on executable bid/ask depth."
+        ),
+        "math_model": (
+            "C_bid - P_ask - DF*(F_ask - K) > fees_conv (conversion); "
+            "Box(K1,K2) = (C1-P1) - (C2-P2) vs DF*(K2 - K1); solved across L2 depth slices."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Strict executable bid/ask crossing on every option & forward leg + Deribit/OKX fees "
+            "(fee_schedule_verified=False) + margin funding rate + leg-risk buffer."
+        ),
+        "promotion_gate": (
+            "Live options/perp fee schedule verification, simultaneous multi-leg execution & partial-fill "
+            "hedge test on testnet, 6+ weeks shadow telemetry, owner approval."
         ),
         "causal_audit": "OFFLINE_SIM_VERIFIED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -398,11 +1211,105 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Institutional multi-asset Avellaneda-Stoikov house market-making quoting brain "
             "with inventory skew, toxic-flow widening, and hard kill-switch limits."
         ),
+        "math_model": (
+            "r_res = S - q*gamma*sigma^2*tau; delta_bid + delta_ask = gamma*sigma^2*tau + (2/gamma)*ln(1 + gamma/k); "
+            "toxicity mult m_tox >= 1 widens quotes on Hawkes/VPIN spikes."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "Maker fee/rebate tier + cross-venue inventory-hedge taker cost + adverse-selection "
+            "markout + hard per-symbol & portfolio inventory/drawdown kill switches."
+        ),
+        "promotion_gate": (
+            "Intafaced exchange sandbox integration soak test, reconciliation & kill-switch drill, "
+            "zero-dropped-partial-fill OMS audit, formal partner SLA & owner go-live sign-off."
+        ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
     },
-    # --- 4. PORTFOLIO_OPTIMIZATION (4 engines) ---
+    {
+        "engine_id": "defi_liquidation_keeper",
+        "display_name": "DeFi Liquidation Keeper & OEV Engine",
+        "category": "DEFI_MARKET_STRUCTURE",
+        "wave": "Wave 7",
+        "module_path": "apex/strategies/defi_liquidation_keeper.py",
+        "economic_edge": (
+            "Deterministic Aave/Compound/Morpho health-factor liquidation keeper with zero-capital "
+            "flashloan execution and Oracle Extractable Value (OEV) auction bidding."
+        ),
+        "math_model": (
+            "HF_u = sum(Coll_i * LT_i) / Debt_u < 1.0; "
+            "pi_liq = q_repay * (bonus_liq - slip_DEX(q) - f_flash) - gas_usd - OEV_bid; execute iff pi_liq > pi_min."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Flashloan fee (0-5 bp) + DEX collateral liquidation slippage + priority gas + "
+            "OEV builder auction share (50%-90% competitive bid) + bad-debt guard."
+        ),
+        "promotion_gate": (
+            "Mainnet-fork liquidation replay across 2022/2024 crash blocks, contract security audit, "
+            "private Flashbots/OEV relay test, explicit owner deployment authorization."
+        ),
+        "causal_audit": "OFFLINE_SIM_VERIFIED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "hyperevm_arb",
+        "display_name": "HyperEVM <-> HyperCore Cross-Domain Arb",
+        "category": "DEFI_MARKET_STRUCTURE",
+        "wave": "Wave 6",
+        "module_path": "apex/strategies/hyperevm_arb.py",
+        "economic_edge": (
+            "Exploits spot/perp price dislocations between HyperEVM AMMs and HyperCore central "
+            "limit orderbook across dual-block (fast/slow) inclusion latency."
+        ),
+        "math_model": (
+            "pi_HEVM = P_HCore_bid(q) - P_EVM_amm(q) - gas_HYPE - fee_HCore - drift(tau_block); "
+            "optimal q* bounded by HyperCore L2 depth and HyperEVM pool reserves."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "HyperEVM AMM swap fee + HYPE gas + HyperCore L2 sweep + 4.5 bp taker fee + "
+            "cross-domain spot-bridge settlement latency drift; fee_schedule_verified=False for AMMs."
+        ),
+        "promotion_gate": (
+            "HyperEVM testnet dual-block latency & precompile audit, inventory rebalance safety test, "
+            "6+ weeks shadow quote-capture log, owner go-live approval."
+        ),
+        "causal_audit": "OFFLINE_SIM_VERIFIED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "solana_atomic_arb",
+        "display_name": "Solana Jito Atomic Bundle & DEX/Perp Arb",
+        "category": "DEFI_MARKET_STRUCTURE",
+        "wave": "Wave 6",
+        "module_path": "apex/strategies/solana_atomic_arb.py",
+        "economic_edge": (
+            "Deterministic Solana CPMM/CLMM multi-hop arbitrage and Jito atomic bundle tip "
+            "optimizer modeling Raydium/Orca/Meteora ticks and Drift/CEX perp hedges."
+        ),
+        "math_model": (
+            "max_q [Out_path(q; CPMM/CLMM_ticks) - q] - cu_fee - jito_tip(p_land); "
+            "atomic bundle guarantees zero partial-leg execution risk on-chain."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "DEX pool fees (1-25 bp) + active-tick CLMM slippage + Solana priority CU fee + "
+            "dynamic Jito auction tip + CEX hedge taker fee if cross-venue; fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Solana devnet/fork bundle-landing & compute-unit audit, Jito tip competitiveness study, "
+            "private key HSM isolation review, owner approval."
+        ),
+        "causal_audit": "OFFLINE_SIM_VERIFIED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    # --- 4. PORTFOLIO_OPTIMIZATION (11 allocators, optimizers, blenders & overlays) ---
     {
         "engine_id": "apex_prime_superstack",
         "display_name": "APEX Prime v3 Super-Stack",
@@ -412,6 +1319,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "12-sleeve / 5-risk-bucket flagship super-stack optimizing causal Effective Number "
             "of Bets (ENB), 35% bucket cap, 4-regime throttle, and GP partial rebalancing."
+        ),
+        "math_model": (
+            "ENB = exp(-sum p_k ln p_k) on eigen-risk shares; w_t = (1-eta)*w_{t-1} + eta*w_aim(Sigma_LW, alpha_t) "
+            "s.t. w_bucket <= 0.35, w_sleeve <= 0.15, gross <= g_regime(t)."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Per-sleeve round-trip costs (4-16 bp) netted at central book + GP turnover dampening + "
+            "Almgren-Chriss AUM impact ($100k-$250M) + 1x/1.5x/2x/3x fee stress."
+        ),
+        "promotion_gate": (
+            "10-Pillar Certifier Grade A, 7/7 crisis survival, DSR>=0.95 (N=320), PBO<0.25, "
+            "12+ weeks forward multi-sleeve paper shadow with zero drift breach, owner approval."
         ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
@@ -427,6 +1347,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Multi-horizon quadratic-programming aim-portfolio controller trading smoothly "
             "toward target weights to slash turnover and market-impact drag."
         ),
+        "math_model": (
+            "dx_t = (Lambda^-1 * A_xx) * (aim_t - x_{t-1}); "
+            "min_x E[sum_t rho^t (x_t' alpha_t - 0.5*gamma*x_t' Sigma x_t - 0.5*dx_t' Lambda dx_t)]."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Quadratic temporary impact matrix Lambda_ii = k_imp * sigma_i / ADV_i + linear spread/fee "
+            "L1 friction; prevents churn during high-volatility spikes."
+        ),
+        "promotion_gate": (
+            "Convex optimality & constraint-violation unit proofs (Wave 3 hardened), shadow turnover "
+            "reduction >=20% vs naive daily rebalance, owner integration sign-off."
+        ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
@@ -440,6 +1373,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Multi-objective Pareto-frontier allocator balancing net Sharpe, CVaR-99, "
             "turnover, and Effective Number of Bets across orthogonal strategy sleeves."
+        ),
+        "math_model": (
+            "Pareto-opt w in Simplex: max(NetSharpe(w), ENB(w)), min(CVaR_99(w), Turnover(w)) "
+            "via non-dominated sorting + crowding distance with hard bucket & min-gross caps."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Incorporates per-sleeve linear + impact cost drag directly inside the Pareto fitness "
+            "objectives; fail-closed on NaN/infeasible cap constraints."
+        ),
+        "promotion_gate": (
+            "Deterministic seeded Pareto convergence audit, OOS walk-forward stability check "
+            "(no overfit corner solutions), committee review & owner allocation sign-off."
         ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
@@ -455,11 +1401,213 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Purged online meta-labeling and fractional-Kelly bet-sizing overlay filtering "
             "low-conviction primary entries without leaking future barrier outcomes."
         ),
+        "math_model": (
+            "y_i in {0,1} from triple barrier {+u*sigma, -d*sigma, T_vert} released strictly at t_exit; "
+            "bet_size = clip(2*Phi(z(p_hat)) - 1, 0, 1) trained with purge + embargo."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Barrier labels computed net of round-trip spread + taker fee so meta-model learns "
+            "net-profitable precision; rejects trades with E[net_edge] <= 0."
+        ),
+        "promotion_gate": (
+            "Strict t_exit release-time causality proof (zero future barrier leakage), purged CV "
+            "Brier/AUC improvement over unfiltered sleeve, 8+ weeks shadow, owner approval."
+        ),
         "causal_audit": "LOOKAHEAD_TESTED",
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
     },
-    # --- 5. RISK_SURVEILLANCE_INFRA (10 institutional guardrails) ---
+    {
+        "engine_id": "l1_qp_optimizer",
+        "display_name": "L1-Penalized Ledoit-Wolf QP Optimizer",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/l1_qp_optimizer.py",
+        "economic_edge": (
+            "HL_EDGE 148 (Cluster 317): Boyd/Garleanu-Pedersen L1-turnover-penalized QP with "
+            "Ledoit-Wolf shrinkage covariance that nets carry and unlock alphas in one convex solve."
+        ),
+        "math_model": (
+            "max_w alpha_t' w - (gamma/2)*w' Sigma_LW w - c_tx * ||w - w_{t-1}||_1 "
+            "s.t. ||w||_1 <= L_max, |w_i| <= w_cap, |sum(w)| <= net_cap."
+        ),
+        "regime_affinity": ["CALM_CARRY", "ALL_REGIMES"],
+        "cost_model": (
+            "Explicit L1 transaction-cost penalty c_tx calibrated to 4.5 bp HL taker + half-spread "
+            "(~10.5 bp/side); naturally creates no-trade regions when alpha < cost."
+        ),
+        "promotion_gate": (
+            "HL_EDGE 148 holdout pass beating naive equal-weight blend at 2x costs, "
+            "lookahead invariance proof, 8+ weeks forward shadow, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "portfolio_blender",
+        "display_name": "Cross-Sleeve Risk-Parity Portfolio Blender",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/portfolio_blender.py",
+        "economic_edge": (
+            "Combines uncorrelated alpha sleeves via causal inverse-volatility & correlation-penalized "
+            "weights with central-book execution netting and Bailey-Lopez de Prado DSR validation."
+        ),
+        "math_model": (
+            "w_k,t = (1 / sigma_k,t) / (1 + sum_{j!=k} max(0, rho_kj,t)); normalized to sum=1; "
+            "DSR = Phi((SR - SR_0(N)) * sqrt(T-1) / sqrt(1 - skew*SR + (kurt-1)/4*SR^2))."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Central-book cross-sleeve netting saves opposing flow turnover; charges full spread + "
+            "taker fees on residual net trades under 1x/2x/3x stress."
+        ),
+        "promotion_gate": (
+            "Verified DSR>=0.95 (N=320), CSCV PBO<0.30, positive cross-sleeve netting savings "
+            "in forward paper ledger vs standalone sleeves, owner sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "regime_meta_allocator",
+        "display_name": "4-State Causal Regime Meta-Allocator",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 6",
+        "module_path": "apex/strategies/regime_meta_allocator.py",
+        "economic_edge": (
+            "Classifies market state causally across CALM_CARRY, TRENDING_MOMENTUM, CHOPPY_MEAN_REVERT, "
+            "and STRESS_LIQUIDATION to tilt sleeve budgets and gross leverage dynamically."
+        ),
+        "math_model": (
+            "R_t = classify_causal(RV_t, FundingZ_t, AbsRatio_t, LiqStress_t); "
+            "w_t = gross_scale(R_t) * softmax(U_sleeve(R_t) / temp) with hysteresis dwell min_bars."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Regime-transition smoothing dampens switch whipsaw; charges executable spread + "
+            "taker fees + stress-regime liquidity multiplier during de-grossing."
+        ),
+        "promotion_gate": (
+            "7/7 crisis replay drawdown reduction vs static weights, lookahead shuffling proof, "
+            "12+ weeks forward multi-sleeve shadow tracking, owner sign-off."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "regime_overlays",
+        "display_name": "Causal Absorption-Ratio & Risk Overlays",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/regime_overlays.py",
+        "economic_edge": (
+            "Zero-extra-turnover risk overlays rescued from retired standalone signals, led by "
+            "Kritzman Absorption Ratio systemic-fragility scaling and vol-of-vol throttling."
+        ),
+        "math_model": (
+            "AR_t = sum_{k=1..K} lambda_k(Sigma_t) / tr(Sigma_t); "
+            "delta_AR = (AR_fast - AR_slow) / sigma_AR; gross_mult = clip(1 - k_th * max(0, delta_AR - z_0), g_min, 1)."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Zero standalone rebalance legs: only scales down target risk at scheduled sleeve "
+            "rebalances (or crisis breach), avoiding extra standalone round-trip spread drag."
+        ),
+        "promotion_gate": (
+            "Lookahead invariance test, verified CVaR-99 / max-DD reduction without degrading "
+            "2x-cost net Sharpe across registered sleeves, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "vol_tail_overlay",
+        "display_name": "VRP-Funded Carry Tail-Hedge Overlay",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 2",
+        "module_path": "apex/strategies/vol_tail_overlay.py",
+        "economic_edge": (
+            "Strategy 5: Allocates a capped fraction of carry/VRP surplus into convex downside "
+            "protection to shield the carry book against 2022-style crashes and funding flips."
+        ),
+        "math_model": (
+            "hedge_budget_t = clip(alpha_vrp * max(0, Surplus_t), 0, B_max); "
+            "payoff_crash = max(0, K_put - S_crash)*N_put - hedge_budget_t; $0 principal erosion."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "CALM_CARRY"],
+        "cost_model": (
+            "Executable OTM option ask + wide wing spread + Deribit/OKX fees (fee_schedule_verified=False) "
+            "+ rolling theta bleed strictly capped by realized carry surplus."
+        ),
+        "promotion_gate": (
+            "Verify option venue fee schedules, 7/7 crisis replay showing tail DD compression "
+            "with <=15% calm-regime Sharpe drag, 8+ weeks shadow, owner approval."
+        ),
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "margin_yield_optimizer",
+        "display_name": "Cross-Margin Collateral & T-Bill Yield Optimizer",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 7",
+        "module_path": "apex/desk/margin_yield_optimizer.py",
+        "economic_edge": (
+            "Frontier Edge #9: Optimizes idle cross-margin collateral across USDC, tokenized T-bills "
+            "(BUIDL/USDY), sUSDe, and 1x delta-hedged wstETH/WBTC under strict venue haircuts."
+        ),
+        "math_model": (
+            "max_c sum_j c_j*(y_j - c_hedge,j) s.t. sum_j c_j*(1 - h_j) >= MarginReq*(1 + buf_liq), "
+            "c_USDC >= c_min_liquid, single-issuer cap <= w_iss, delta_crypto == 0."
+        ),
+        "regime_affinity": ["CALM_CARRY", "ALL_REGIMES"],
+        "cost_model": (
+            "Mint/redeem fee + DEX/OTC conversion spread + 1x perp short hedge funding/spread + "
+            "venue collateral haircut buffer + depeg liquidity-haircut reserve."
+        ),
+        "promotion_gate": (
+            "Issuer custody & redemption-SLA legal review, counterparty_credit_monitor fail-closed "
+            "wiring, 2023-03/2025-10 margin-call stress pass, explicit owner treasury approval."
+        ),
+        "causal_audit": "WAVE3_HARDENED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "strategy_stack_orchestrator",
+        "display_name": "Unified 15-Sleeve Stack Orchestrator & Netter",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 8",
+        "module_path": "apex/fund/strategy_stack_orchestrator.py",
+        "economic_edge": (
+            "Unifies 15 APEX alpha/arbitrage sleeves under a fail-closed lifecycle state machine, "
+            "Central-Book cross-sleeve netter, post-netting risk governor, and execution ticket emitter."
+        ),
+        "math_model": (
+            "Q_net,a = sum_s w_s * q_{s,a}; NettingEfficiency = 1 - sum|Q_net,a| / sum|w_s*q_{s,a}|; "
+            "post-netting governor enforces Gross<=G_max, Net<=N_max, SingleAsset<=A_max."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Eliminates internal cross-sleeve crossing costs via central-book netting; external "
+            "residual tickets carry full venue bid/ask + fee + impact accounting."
+        ),
+        "promotion_gate": (
+            "Fail-closed state-machine & kill-switch soak test, idempotent ticket replay audit, "
+            "multi-sleeve paper runner 8+ weeks shadow parity, owner go-live approval."
+        ),
+        "causal_audit": "WAVE3_HARDENED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    # --- 5. RISK_SURVEILLANCE_INFRA (20 institutional guardrails, OMS, accounting & audit) ---
     {
         "engine_id": "benchmark_certifier",
         "display_name": "10-Pillar Institutional Benchmark Certifier",
@@ -469,6 +1617,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "10-pillar institutional grading engine computing Almgren-Chriss AUM capacity "
             "($100k-$250M), 1x-3x fee stress, DSR/PBO, crisis survival, and SHA-256 certificates."
+        ),
+        "math_model": (
+            "Score = sum_{p=1..10} w_p * S_p; Impact_bp(AUM) = Y * sigma * sqrt(DailyNotional / ADV); "
+            "CertHash = SHA256(canonical_RFC8259_JSON(report)) with hard-fail veto pillars."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Audit engine: enforces 1.0x/1.5x/2.0x/3.0x execution cost ladders and Almgren-Chriss "
+            "square-root capacity decay across $100k to $250M AUM tiers."
+        ),
+        "promotion_gate": (
+            "Read-only certification infrastructure (zero order authority); mandatory pre-promotion "
+            "gatekeeper requiring Grade>=A- and zero hard-fail pillars before live capital."
         ),
         "causal_audit": "CAUSAL_INVARIANCE_TESTED",
         "deployment_posture": "STAGED",
@@ -484,6 +1645,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Multivariate exponential Hawkes branching-ratio monitor detecting flash-crash "
             "order-flow self-excitation to trigger pre-emptive de-risking."
         ),
+        "math_model": (
+            "lambda_i(t) = mu_i + sum_j sum_{t_k < t} alpha_ij * exp(-beta_ij*(t - t_k)); "
+            "spectral radius n_branch = rho(A / B); trigger contagion alert when n_branch >= 0.85."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Protective risk overlay: reduces adverse-selection fills and crash drawdowns by "
+            "widening MM quotes or halting aggressive entries before cascade peak."
+        ),
+        "promotion_gate": (
+            "7/7 crash-tick replay false-positive/lead-time calibration, fail-closed stale-feed "
+            "check, integration with Risk Officer halt bus, owner sign-off."
+        ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
@@ -497,6 +1671,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Pre-flight adversarial route verifier auditing sandwich/MEV exposure, pool "
             "reserve manipulation, revert costs, and net-profit floor invariants."
+        ),
+        "math_model": (
+            "Verify forall attacker front-run q_adv <= Q_max: pi_post_sandwich(q_our, q_adv) > 0, "
+            "slippage <= max_slip_bp, oracle_dev <= max_dev, and gas_revert_EV < EV_floor."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Models adversarial sandwich extraction, gas-spike tail risk, and failed-tx revert "
+            "costs; rejects any atomic route failing worst-case profit invariance."
+        ),
+        "promotion_gate": (
+            "Mandatory fail-closed pre-flight verifier gating every atomic/flashloan execution; "
+            "requires 100% adversarial test suite pass + smart-contract verification."
         ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
@@ -512,6 +1699,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Decomposes live-vs-shadow slippage, timing lag, and fill-rate drift while running "
             "an online CUSUM alpha-decay circuit breaker."
         ),
+        "math_model": (
+            "DeltaPnL = Drift_slippage + Drift_timing + Drift_fillrate + Drift_fee; "
+            "S_t = max(0, S_{t-1} + (mu_0 - r_t) - k_cusum); trip HALT when S_t > h_thresh."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Measures realized implementation shortfall vs simulated cost model in bp per trade; "
+            "flags hidden fee changes, queue degradation, or toxic-fill drift."
+        ),
+        "promotion_gate": (
+            "Continuous reconciliation wiring to live_ledger + shadow books, verified CUSUM "
+            "alert-to-throttle latency, owner alert-threshold sign-off."
+        ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
@@ -525,6 +1725,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Real-time exchange abuse detector flagging layering, spoofing, wash trading, "
             "and toxic latency sniping with immutable evidence digests."
+        ),
+        "math_model": (
+            "Score_spoof = f(CancelToFill_ratio, OrderLifetime_ms, OppositeFill_imbalance); "
+            "Score_wash = I(SelfMatch | CircularGraph); emit SHA-256 tamper-evident alert bundles."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (passive surveillance): protects house MM and execution books from "
+            "toxic snipers and enforces MAR/CFTC-style compliance auditability."
+        ),
+        "promotion_gate": (
+            "False-positive calibration on recorded L2/trade feeds, immutable audit log retention "
+            "verification, compliance & Intafaced partner sign-off."
         ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
@@ -540,6 +1753,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Cryptographic Maxwell Merkle-Sum Tree proof-of-solvency, proof-of-reserves, "
             "and privacy-preserving client NAV verification."
         ),
+        "math_model": (
+            "Node(L, R) = (bal_L + bal_R, H(bal_L || bal_R || h_L || h_R)) with non-negative leaf "
+            "range invariant bal_i >= 0; Solvency holds iff Assets_attested >= RootSum_liabilities."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero execution friction: exact Decimal liability/reserve arithmetic with canonicalized "
+            "duplicate-source rejection (fail-closed on missing/stale attestations)."
+        ),
+        "promotion_gate": (
+            "Independent cryptographic proof verification test (zero negative-balance forgery), "
+            "external auditor schema sign-off, scheduled attestation cadence."
+        ),
         "causal_audit": "CRYPTO_VERIFIED",
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
@@ -553,6 +1779,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Fencing-token lease coordinator preventing dual-active split-brain execution "
             "across regions with canary release gates."
+        ),
+        "math_model": (
+            "Monotonic fencing epoch e_new > e_prev; worker executes iff lease_valid(now) and "
+            "epoch == current_fencing_epoch; stale lease forces immediate safe-halt."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Prevents catastrophic double-execution and unhedged split-brain exposure during "
+            "region/network partitions; atomic tmp+fsync+os.replace lease persistence."
+        ),
+        "promotion_gate": (
+            "Chaos partition & clock-skew failover drill proving zero dual-active order windows, "
+            "canary rollback test, owner operations readiness approval."
         ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
@@ -568,6 +1807,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "Continuous venue solvency, withdrawal-queue stress, insurance-fund health, and "
             "stablecoin reserve depeg early-warning risk monitor."
         ),
+        "math_model": (
+            "Health_v = min_k(S_k) across reserve_ratio, withdraw_latency_z, ins_fund_drawdown, "
+            "and peg_dev; fail-closed UNKNOWN_STATE -> cap_v = 0 (never synthesizes 1.0/PRIME)."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Avoids FTX/SVB-style principal loss; accounts for emergency exit spread + withdrawal "
+            "fees when computing venue evacuation priority."
+        ),
+        "promotion_gate": (
+            "Fail-closed missing-attestation unit verification, live venue status feed wiring, "
+            "automated Risk Officer cap-reduction drill, owner sign-off."
+        ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
@@ -581,6 +1833,19 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "economic_edge": (
             "Universal exchange venue metadata catalog, unified MultiVenueAdapter spine, "
             "offline simulator, and read-only cross-venue reconciliation."
+        ),
+        "math_model": (
+            "Canonical VenueSpec(tick, lot, funding_clock_h, fee_tier, fee_schedule_verified); "
+            "deterministic symbol/precision normalization + offline L2 fill simulation."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Enforces exact tick/lot rounding and marks all non-live-verified exchange fee tables "
+            "fee_schedule_verified=False so no research backtest assumes stale fees."
+        ),
+        "promotion_gate": (
+            "Per-venue fee/precision live verification against exchange /meta endpoints, "
+            "idempotency matrix test, read-only reconciliation soak before live OMS routing."
         ),
         "causal_audit": "WAVE3_HARDENED",
         "deployment_posture": "STAGED",
@@ -596,9 +1861,293 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
             "403-locked multi-tenant commercial licensing registry, exact Decimal MRR/ARR "
             "accounting, seat-cap enforcement, and SHA-256 tamper-evident audit chain."
         ),
+        "math_model": (
+            "Exact decimal.Decimal(ROUND_HALF_UP) MRR/ARR; hash_n = SHA256(prev_hash || canonical_entry); "
+            "16-hex salted token fingerprints; HTTP 403 fail-closed RBAC for all non-owners."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (commercial governance plane): atomic tmp+fsync+os.replace journal "
+            "persistence with pre-append head alignment and rollback on I/O failure."
+        ),
+        "promotion_gate": (
+            "7/7 apex.security_audit PASS (0 violations), vertical & horizontal RBAC 403 test suite, "
+            "zero-secret-leakage recursive check, owner-only deployment."
+        ),
         "causal_audit": "SECURITY_AUDITED",
         "deployment_posture": "OWNER_ONLY",
         "honest_status": "OWNER_ONLY · CONTROL PLANE",
+    },
+    {
+        "engine_id": "stress_engine",
+        "display_name": "7-Crisis Portfolio Stress, VaR & CVaR Engine",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 5",
+        "module_path": "apex/risk/stress_engine.py",
+        "economic_edge": (
+            "Institutional portfolio risk engine computing Historical/Cornish-Fisher/Monte-Carlo "
+            "VaR & CVaR-99, correlation-breakdown shocks, and all 7 historical crypto crisis replays."
+        ),
+        "math_model": (
+            "CVaR_alpha = E[L | L >= VaR_alpha]; Cornish-Fisher z_cf = z + (z^2-1)S/6 + (z^3-3z)K/24 - (2z^3-5z)S^2/36; "
+            "replays 2020-03..2025-10 with stressed Sigma_crisis."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Incorporates crisis spread blowouts (3x-5x normal), funding-rate inversions, and "
+            "forced liquidation haircut multipliers during deleveraging replays."
+        ),
+        "promotion_gate": (
+            "Deterministic crisis-replay parity audit, zero-NaN JSON export check, wired into "
+            "pre-trade CIO risk budget & 10-Pillar Certifier."
+        ),
+        "causal_audit": "CAUSAL_INVARIANCE_TESTED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "tca_and_algos",
+        "display_name": "Execution TCA & Almgren-Chriss Algo Simulator",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 6",
+        "module_path": "apex/execution/tca_and_algos.py",
+        "economic_edge": (
+            "Offline Transaction Cost Analysis (Implementation Shortfall, arrival/VWAP slippage) "
+            "and deterministic TWAP, VWAP, POV, and Almgren-Chriss optimal execution scheduler."
+        ),
+        "math_model": (
+            "IS = (P_exec - P_arrival)*side; AC trajectory x_k = X * sinh(kappa*(T-t_k))/sinh(kappa*T) "
+            "balancing temporary impact eta*v_k^2 against timing variance lambda*sigma^2*x_k^2."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Full permanent + temporary square-root market impact, half-spread crossing, venue "
+            "maker/taker fee schedule, tick/lot rounding, and partial-fill residual risk."
+        ),
+        "promotion_gate": (
+            "Calibrate impact coefficients (Y, eta) against recorded live/testnet fill TCA logs, "
+            "pass offline algo determinism tests, owner execution sign-off."
+        ),
+        "causal_audit": "CAUSAL_INVARIANCE_TESTED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "fund_admin_accounting",
+        "display_name": "HWM Multi-LP Share-Class NAV & Tax-Lot Engine",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 8",
+        "module_path": "apex/fund/fund_admin_accounting.py",
+        "economic_edge": (
+            "Floating-point-free Decimal institutional fund administration handling multi-LP "
+            "share-class NAV, High-Water-Mark performance fees, and FIFO/LIFO/SpecID crypto tax lots."
+        ),
+        "math_model": (
+            "NAV_s = Equity_s / Shares_s (exact Decimal ROUND_HALF_UP); "
+            "PerfFee = r_perf * max(0, NAV_t - HWM_t) * Shares; realized PnL conserved across every lot."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Exact fee/commission basis-adjustment accounting in Decimal; zero floating-point "
+            "penny drift across subscriptions, redemptions, and crystallizations."
+        ),
+        "promotion_gate": (
+            "Accounting conservation invariant suite (Assets = Liabilities + LP Equity to 1e-8), "
+            "external fund-admin reconciliation sign-off before external LP onboarding."
+        ),
+        "causal_audit": "WAVE3_HARDENED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "multi_sleeve_paper_runner",
+        "display_name": "Multi-Sleeve Paper Shadow Runner & Telemetry",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 9",
+        "module_path": "apex/fund/multi_sleeve_paper_runner.py",
+        "economic_edge": (
+            "Live-ready read-only paper shadow harness connecting the 15-sleeve orchestrator, "
+            "4-state regime allocator, Intafaced MM telemetry, and PnL waterfall attribution."
+        ),
+        "math_model": (
+            "Per-bar shadow cycle: observe(t) -> allocate(t) -> net_book(t) -> fill_no_mid(t) -> "
+            "PnL_waterfall = Alpha + Funding + Basis - Spread - Fee - Impact."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Strict no-mid-fill shadow fills with half-spread, taker fees, 1h funding accrual, "
+            "and zero live order routing (LIVE_ORDER_CAPABLE = False)."
+        ),
+        "promotion_gate": (
+            "8-12 weeks uninterrupted forward paper shadow telemetry matching offline backtest "
+            "within CUSUM drift bounds before any sleeve qualifies for live promotion."
+        ),
+        "causal_audit": "WAVE3_HARDENED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "ai_model_bridge",
+        "display_name": "ToS-Compliant Multi-Model AI Quant Council",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 9",
+        "module_path": "apex/desk/ai_model_bridge.py",
+        "economic_edge": (
+            "100% ToS-compliant blind-critique debate bus and deterministic Quant Council consensus "
+            "engine coordinating independent AI audits with zero order or kill-switch authority."
+        ),
+        "math_model": (
+            "Consensus = weighted_median(audit_scores) with mandatory adversarial dissent logging; "
+            "hard RBAC firewall blocks any write to ARMED/HALT/FLATTEN or HARD_CAP_USD."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (strictly advisory offline/official-API bus): enforces ToS §3.7 "
+            "prohibition on consumer OAuth proxying and zero subprocess/network side effects."
+        ),
+        "promotion_gate": (
+            "Strictly advisory forever (NEVER live order capable); verified by security_audit "
+            "compliance checks and deterministic debate consensus regression suite."
+        ),
+        "causal_audit": "SECURITY_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "treasury_router",
+        "display_name": "Multi-Chain Watch-Only Treasury Router",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 8",
+        "module_path": "apex/desk/treasury_router.py",
+        "economic_edge": (
+            "Watch-only multi-chain wallet aggregator (EVM/Solana/BTC) and deterministic "
+            "cross-venue collateral rebalance planner preventing isolated-margin liquidations."
+        ),
+        "math_model": (
+            "min_T sum_{i->j} cost_ij(T_ij) s.t. MarginRatio_v(after) >= MR_target,v forall venues v, "
+            "and transfer_notional <= daily_whitelist_cap; generates advisory plans only."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Models exact network withdrawal fees, bridge tolls, finality transfer windows, "
+            "and zero-key watch-only visibility (never holds private signing keys)."
+        ),
+        "promotion_gate": (
+            "Address-redaction & zero-key security audit, multi-venue margin-ratio reconciliation "
+            "accuracy check, human-in-the-loop approval for every real transfer."
+        ),
+        "causal_audit": "WAVE3_HARDENED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "cex_adapters",
+        "display_name": "Multi-Venue CEX OMS & SentJournal Spine",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 5",
+        "module_path": "apex/desk/cex_adapters.py",
+        "companion_module": "apex/desk/venue_spine.py",
+        "economic_edge": (
+            "Closes cross-venue OMS idempotency gaps (Binance/OKX open-only clOrdId, Deribit none) "
+            "via pre-send SentJournal intent persistence and fail-closed unknown-fill reconciliation."
+        ),
+        "math_model": (
+            "State machine: INTENT_PERSISTED -> SENT -> {FILLED|PARTIAL|CANCELLED|UNKNOWN_RECON}; "
+            "never resends an IOC after timeout without explicit order-status reconciliation."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Eliminates duplicate-fill and ghost-position losses; enforces venue-native tick/lot "
+            "quantization, cloid length bounds, and per-order notional ceilings."
+        ),
+        "promotion_gate": (
+            "Deterministic fake-transport timeout/OrderNotFound/partial-fill test suite pass, "
+            "testnet round-trip reconciliation soak, explicit owner venue enablement."
+        ),
+        "causal_audit": "WAVE3_HARDENED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "ddq_packager",
+        "display_name": "AIMA Institutional DDQ & Data-Room Packager",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 9",
+        "module_path": "apex/app/ddq_packager.py",
+        "economic_edge": (
+            "Generates AIMA-aligned institutional Due-Diligence Questionnaires and SHA-256 "
+            "verified investor data-room bundles with zero secret or raw-wallet exposure."
+        ),
+        "math_model": (
+            "Manifest_SHA256 = H(sorted(file_path || H(bytes))); strict RFC-8259 JSON + "
+            "recursive secret/EVM-address scrubbing across every exported section."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (investor-relations export layer): read-only verification of "
+            "live track record, risk limits, and audit artifacts."
+        ),
+        "promotion_gate": (
+            "Zero-secret-leakage recursive audit, honest performance-provenance disclosure review, "
+            "owner approval before external LP distribution."
+        ),
+        "causal_audit": "SECURITY_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "client_sdk",
+        "display_name": "Read-Only Institutional Client SDK & Packager",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 9",
+        "module_path": "apex/app/client_sdk.py",
+        "economic_edge": (
+            "Zero-dependency strictly read-only Python SDK and commercial white-label tenant "
+            "packager exposing telemetry, L2 depth, and certified reports under strict RBAC."
+        ),
+        "math_model": (
+            "Pure stdlib HTTP GET/read-only contract; enforces viewer/licensee scope isolation "
+            "and 16-hex salted token fingerprinting (zero write/trade endpoints exposed)."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (read-only tenant interface): bounded rate limits and strict "
+            "multi-tenant data separation."
+        ),
+        "promotion_gate": (
+            "RBAC 403 boundary verification (zero owner endpoint reachability), security_audit "
+            "7/7 PASS, commercial license provisioning via admin_control_plane."
+        ),
+        "causal_audit": "SECURITY_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "live_hash_ledger",
+        "display_name": "Tamper-Evident Hash-Chained Live/Testnet Ledger",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 4",
+        "module_path": "apex/fund/live_ledger.py",
+        "economic_edge": (
+            "Append-only SHA-256 hash-chained ledger of exchange-reported equity, fills, funding "
+            "settlements, and transfers with offline chain-integrity verification."
+        ),
+        "math_model": (
+            "entry_hash_n = SHA256(prev_hash_{n-1} || canonical_JSON(ts, equity, fills, funding, transfers)); "
+            "any post-hoc edit or dropped record breaks the chain deterministically."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost: records exact exchange-reported commissions, realized slippage, "
+            "and funding cashflows for auditable investor track-record verification."
+        ),
+        "promotion_gate": (
+            "Pre-append head-alignment & atomic write verification, offline ledger_verify "
+            "re-computation match against Hyperliquid fills/funding history."
+        ),
+        "causal_audit": "CRYPTO_VERIFIED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
     },
 )
 
@@ -835,6 +2384,10 @@ def _build_frontier_catalog(root_path: Path) -> List[Dict[str, Any]]:
             "exists_on_disk": exists,
             "line_count": lines,
             "economic_edge": spec["economic_edge"],
+            "math_model": spec["math_model"],
+            "regime_affinity": list(spec["regime_affinity"]),
+            "cost_model": spec["cost_model"],
+            "promotion_gate": spec["promotion_gate"],
             "causal_audit": spec["causal_audit"],
             "deployment_posture": spec["deployment_posture"],
             "honest_status": spec["honest_status"],
@@ -1306,6 +2859,7 @@ __all__ = [
     "LIVE_ORDER_CAPABLE",
     "SCHEMA_VERSION_ARSENAL",
     "SCHEMA_VERSION_OPTIONS",
+    "VALID_REGIME_AFFINITIES",
     "WAVE3_AUDIT_CLOSED",
     "build_arsenal_payload",
     "build_options_surface_payload",
