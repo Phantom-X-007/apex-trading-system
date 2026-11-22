@@ -810,4 +810,3 @@ process.stdout.write(JSON.stringify({
     assert out["animated"]["draws"] >= 3
     assert out["reduced"]["frames"] == 0
     assert out["reduced"]["draws"] == 1
-
