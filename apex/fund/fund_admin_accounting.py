@@ -35,13 +35,14 @@ Design & safety boundaries
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import io
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 DecimalLike = Union[Decimal, int, str, float]
 DateLike = Union[date, datetime, str]
@@ -503,6 +504,7 @@ class FundAdminLedger:
         self._total_crystallized_mgmt_fees: Decimal = _ZERO
         self._total_crystallized_perf_fees: Decimal = _ZERO
         self.events: List[Dict[str, Any]] = []
+        self._replay_log: List[Tuple[date, str, Dict[str, Any]]] = []
 
     # ---- Exact Decimal read-only properties ----
     @property
@@ -547,6 +549,122 @@ class FundAdminLedger:
         return (self.total_lp_net_capital + self.total_accrued_fees) - self._gross_fund_nav
 
     # ---- Internal helpers ----
+    def _snapshot_state(self) -> Dict[str, Any]:
+        """Capture lightweight in-place rollback snapshot for atomic ledger mutations (W2-25)."""
+        inv_snaps: Dict[str, Tuple[Any, ...]] = {}
+        for lp_id, acct in self.investors.items():
+            series_snaps = [
+                (
+                    s,
+                    s.shares,
+                    s.gross_capital,
+                    s.hwm_per_share,
+                    s.period_start_nav_per_share,
+                    s.period_start_date,
+                    s.last_mgmt_accrual_date,
+                    s.accrued_mgmt_fee,
+                    s.accrued_perf_fee,
+                    s.crystallized_mgmt_fees,
+                    s.crystallized_perf_fees,
+                    s.closed,
+                    s.close_date,
+                )
+                for s in acct.series
+            ]
+            inv_snaps[lp_id] = (
+                acct,
+                acct.name,
+                acct.total_subscribed_usd,
+                acct.total_redeemed_usd,
+                acct.total_crystallized_mgmt_fees_usd,
+                acct.total_crystallized_perf_fees_usd,
+                series_snaps,
+            )
+        return {
+            "investors": inv_snaps,
+            "series_seq": self._series_seq,
+            "last_event_date": self._last_event_date,
+            "gross_fund_nav": self._gross_fund_nav,
+            "total_subscriptions_usd": self._total_subscriptions_usd,
+            "total_redemptions_usd": self._total_redemptions_usd,
+            "total_crystallized_mgmt_fees": self._total_crystallized_mgmt_fees,
+            "total_crystallized_perf_fees": self._total_crystallized_perf_fees,
+            "events_len": len(self.events),
+            "replay_len": len(self._replay_log),
+        }
+
+    def _restore_state(self, snap: Mapping[str, Any]) -> None:
+        """Restore ledger state in-place after an aborted mutation so zero side effects leak."""
+        saved_inv: Mapping[str, Tuple[Any, ...]] = snap["investors"]
+        for lp_id in list(self.investors.keys()):
+            if lp_id not in saved_inv:
+                del self.investors[lp_id]
+        for lp_id, entry in saved_inv.items():
+            (
+                acct,
+                name,
+                tot_sub,
+                tot_red,
+                tot_cm,
+                tot_cp,
+                series_snaps,
+            ) = entry
+            self.investors[lp_id] = acct
+            acct.name = name
+            acct.total_subscribed_usd = tot_sub
+            acct.total_redeemed_usd = tot_red
+            acct.total_crystallized_mgmt_fees_usd = tot_cm
+            acct.total_crystallized_perf_fees_usd = tot_cp
+            restored_series: List[ShareSeries] = []
+            for (
+                s,
+                shares,
+                gross_capital,
+                hwm_ps,
+                period_start_nav_ps,
+                period_start_date,
+                last_mgmt_accrual_date,
+                accrued_mgmt_fee,
+                accrued_perf_fee,
+                cryst_mgmt,
+                cryst_perf,
+                closed,
+                close_date,
+            ) in series_snaps:
+                s.shares = shares
+                s.gross_capital = gross_capital
+                s.hwm_per_share = hwm_ps
+                s.period_start_nav_per_share = period_start_nav_ps
+                s.period_start_date = period_start_date
+                s.last_mgmt_accrual_date = last_mgmt_accrual_date
+                s.accrued_mgmt_fee = accrued_mgmt_fee
+                s.accrued_perf_fee = accrued_perf_fee
+                s.crystallized_mgmt_fees = cryst_mgmt
+                s.crystallized_perf_fees = cryst_perf
+                s.closed = closed
+                s.close_date = close_date
+                restored_series.append(s)
+            acct.series[:] = restored_series
+
+        self._series_seq = snap["series_seq"]
+        self._last_event_date = snap["last_event_date"]
+        self._gross_fund_nav = snap["gross_fund_nav"]
+        self._total_subscriptions_usd = snap["total_subscriptions_usd"]
+        self._total_redemptions_usd = snap["total_redemptions_usd"]
+        self._total_crystallized_mgmt_fees = snap["total_crystallized_mgmt_fees"]
+        self._total_crystallized_perf_fees = snap["total_crystallized_perf_fees"]
+        del self.events[snap["events_len"]:]
+        del self._replay_log[snap["replay_len"]:]
+
+    @contextmanager
+    def _atomic_transaction(self) -> Iterator[None]:
+        snap = self._snapshot_state()
+        try:
+            yield
+        except BaseException:
+            self._restore_state(snap)
+            raise
+
     def _check_monotonic_date(self, d: date) -> None:
         if self._last_event_date is not None and d < self._last_event_date:
             raise ValueError(
@@ -613,107 +731,123 @@ class FundAdminLedger:
         name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Record a cash subscription by `lp_id`, minting a new par share series."""
-        clean_lp = _normalize_id(lp_id, "lp_id")
-        amt = _to_decimal(amount_usd, "amount_usd")
-        sub_date = _parse_date(date, "date")
-        self._check_monotonic_date(sub_date)
+        with self._atomic_transaction():
+            clean_lp = _normalize_id(lp_id, "lp_id")
+            amt = _to_decimal(amount_usd, "amount_usd")
+            sub_date = _parse_date(date, "date")
+            self._check_monotonic_date(sub_date)
 
-        if amt <= _ZERO:
-            raise ValueError(f"subscription amount_usd must be > 0, got {amt}")
-        if amt < self.terms.min_subscription_usd:
-            raise ValueError(
-                f"subscription {amt} is below minimum {self.terms.min_subscription_usd} "
-                f"for {self.terms.class_name}"
+            if amt <= _ZERO:
+                raise ValueError(f"subscription amount_usd must be > 0, got {amt}")
+            if amt < self.terms.min_subscription_usd:
+                raise ValueError(
+                    f"subscription {amt} is below minimum {self.terms.min_subscription_usd} "
+                    f"for {self.terms.class_name}"
+                )
+
+            acct = self.investors.get(clean_lp)
+            if acct is None:
+                acct = InvestorAccount(lp_id=clean_lp, name=name or clean_lp)
+                self.investors[clean_lp] = acct
+            elif name is not None and name.strip():
+                acct.name = name.strip()
+
+            self._series_seq += 1
+            series_id = f"S-{sub_date.strftime('%Y%m%d')}-{self._series_seq:04d}"
+            par = self.terms.initial_nav_per_share
+            amt = _q_internal(amt)
+            with localcontext() as ctx:
+                ctx.prec = _WORK_PREC
+                ctx.rounding = ROUND_HALF_EVEN
+                shares = _q_internal(amt / par)
+
+            series = ShareSeries(
+                series_id=series_id,
+                lp_id=clean_lp,
+                issue_date=sub_date,
+                shares=shares,
+                original_subscription_usd=amt,
+                gross_capital=amt,
+                hwm_per_share=par,
+                period_start_nav_per_share=par,
+                period_start_date=sub_date,
+                last_mgmt_accrual_date=sub_date,
             )
+            acct.series.append(series)
+            acct.total_subscribed_usd += amt
+            self._total_subscriptions_usd += amt
+            self._last_event_date = sub_date
+            self._recompute_gross_nav()
 
-        acct = self.investors.get(clean_lp)
-        if acct is None:
-            acct = InvestorAccount(lp_id=clean_lp, name=name or clean_lp)
-            self.investors[clean_lp] = acct
-        elif name is not None and name.strip():
-            acct.name = name.strip()
-
-        self._series_seq += 1
-        series_id = f"S-{sub_date.strftime('%Y%m%d')}-{self._series_seq:04d}"
-        par = self.terms.initial_nav_per_share
-        amt = _q_internal(amt)
-        with localcontext() as ctx:
-            ctx.prec = _WORK_PREC
-            ctx.rounding = ROUND_HALF_EVEN
-            shares = _q_internal(amt / par)
-
-        series = ShareSeries(
-            series_id=series_id,
-            lp_id=clean_lp,
-            issue_date=sub_date,
-            shares=shares,
-            original_subscription_usd=amt,
-            gross_capital=amt,
-            hwm_per_share=par,
-            period_start_nav_per_share=par,
-            period_start_date=sub_date,
-            last_mgmt_accrual_date=sub_date,
-        )
-        acct.series.append(series)
-        acct.total_subscribed_usd += amt
-        self._total_subscriptions_usd += amt
-        self._last_event_date = sub_date
-        self._recompute_gross_nav()
-
-        event: Dict[str, Any] = {
-            "event": "subscribe",
-            "date": sub_date.isoformat(),
-            "lp_id": clean_lp,
-            "series_id": series_id,
-            "amount_usd": _fmt_dec(amt, min_dp=2, max_dp=8),
-            "shares_issued": _fmt_dec(shares, min_dp=2, max_dp=8),
-            "issue_nav_per_share": _fmt_dec(par, min_dp=2, max_dp=8),
-            "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
-            "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
-        }
-        self.events.append(event)
-        return dict(event)
+            event: Dict[str, Any] = {
+                "event": "subscribe",
+                "date": sub_date.isoformat(),
+                "lp_id": clean_lp,
+                "series_id": series_id,
+                "amount_usd": _fmt_dec(amt, min_dp=2, max_dp=8),
+                "shares_issued": _fmt_dec(shares, min_dp=2, max_dp=8),
+                "issue_nav_per_share": _fmt_dec(par, min_dp=2, max_dp=8),
+                "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
+                "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
+            }
+            self.events.append(event)
+            self._replay_log.append(
+                (
+                    sub_date,
+                    "subscribe",
+                    {"lp_id": clean_lp, "amount_usd": amt, "date": sub_date, "name": name},
+                )
+            )
+            return dict(event)
 
     def apply_gross_return(self, gross_return_pct: DecimalLike, date: DateLike) -> Dict[str, Any]:
-        """Apply a fractional gross portfolio return (e.g. `0.10` for +10%) to all active series."""
-        ret = _to_decimal(gross_return_pct, "gross_return_pct")
-        ret_date = _parse_date(date, "date")
-        self._check_monotonic_date(ret_date)
+        """Apply a fractional gross portfolio return (e.g. `0.10` for +10%) to all active series
+        and atomically re-mark fee accruals as of `date` (W2-26)."""
+        with self._atomic_transaction():
+            ret = _to_decimal(gross_return_pct, "gross_return_pct")
+            ret_date = _parse_date(date, "date")
+            self._check_monotonic_date(ret_date)
 
-        if ret < -_ONE:
-            raise ValueError(f"gross_return_pct cannot be less than -1 (-100%), got {ret}")
+            if ret < -_ONE:
+                raise ValueError(f"gross_return_pct cannot be less than -1 (-100%), got {ret}")
 
-        gross_before = self._gross_fund_nav
-        multiplier = _ONE + ret
+            gross_before = self._gross_fund_nav
+            multiplier = _ONE + ret
 
-        with localcontext() as ctx:
-            ctx.prec = _WORK_PREC
-            ctx.rounding = ROUND_HALF_EVEN
-            for acct in self.investors.values():
-                for s in acct.active_series:
-                    s.gross_capital = _q_internal(s.gross_capital * multiplier)
-                    # Limited-liability clamping so net capital never drops below 0
-                    if s.accrued_mgmt_fee > s.gross_capital:
-                        s.accrued_mgmt_fee = s.gross_capital
-                    rem = max(_ZERO, s.gross_capital - s.accrued_mgmt_fee)
-                    if s.accrued_perf_fee > rem:
-                        s.accrued_perf_fee = rem
+            with localcontext() as ctx:
+                ctx.prec = _WORK_PREC
+                ctx.rounding = ROUND_HALF_EVEN
+                for acct in self.investors.values():
+                    for s in acct.active_series:
+                        s.gross_capital = _q_internal(s.gross_capital * multiplier)
+                        # Limited-liability clamping so net capital never drops below 0
+                        if s.accrued_mgmt_fee > s.gross_capital:
+                            s.accrued_mgmt_fee = s.gross_capital
+                        # Re-mark management & performance fee accruals as of valuation date (W2-26)
+                        self._accrue_series_to_date(s, ret_date)
 
-        self._last_event_date = ret_date
-        self._recompute_gross_nav()
-        gross_pnl = self._gross_fund_nav - gross_before
+            self._last_event_date = ret_date
+            self._recompute_gross_nav()
+            gross_pnl = self._gross_fund_nav - gross_before
 
-        event: Dict[str, Any] = {
-            "event": "gross_return",
-            "date": ret_date.isoformat(),
-            "gross_return_pct": _fmt_dec(ret, min_dp=4, max_dp=8),
-            "gross_nav_before_usd": _fmt_dec(gross_before, min_dp=2, max_dp=8),
-            "gross_pnl_usd": _fmt_dec(gross_pnl, min_dp=2, max_dp=8),
-            "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
-            "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
-        }
-        self.events.append(event)
-        return dict(event)
+            event: Dict[str, Any] = {
+                "event": "gross_return",
+                "date": ret_date.isoformat(),
+                "gross_return_pct": _fmt_dec(ret, min_dp=4, max_dp=8),
+                "gross_nav_before_usd": _fmt_dec(gross_before, min_dp=2, max_dp=8),
+                "gross_pnl_usd": _fmt_dec(gross_pnl, min_dp=2, max_dp=8),
+                "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
+                "accrued_mgmt_fees_usd": _fmt_dec(self.total_accrued_mgmt_fees, min_dp=2, max_dp=8),
+                "accrued_perf_fees_usd": _fmt_dec(self.total_accrued_perf_fees, min_dp=2, max_dp=8),
+                "total_accrued_fees_usd": _fmt_dec(self.total_accrued_fees, min_dp=2, max_dp=8),
+                "total_lp_net_capital_usd": _fmt_dec(self.total_lp_net_capital, min_dp=2, max_dp=8),
+                "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
+            }
+            self.events.append(event)
+            self._replay_log.append(
+                (ret_date, "apply_gross_return", {"gross_return_pct": ret, "date": ret_date})
+            )
+            return dict(event)
 
     def accrue_and_crystallize_fees(
         self,
@@ -721,74 +855,78 @@ class FundAdminLedger:
         crystallize: bool = False,
     ) -> Dict[str, Any]:
         """Accrue management & HWM/hurdle performance fees through `date`, optionally crystallizing."""
-        if not isinstance(crystallize, bool):
-            raise TypeError(f"crystallize must be bool, got {type(crystallize).__name__}")
-        val_date = _parse_date(date, "date")
-        self._check_monotonic_date(val_date)
+        with self._atomic_transaction():
+            if not isinstance(crystallize, bool):
+                raise TypeError(f"crystallize must be bool, got {type(crystallize).__name__}")
+            val_date = _parse_date(date, "date")
+            self._check_monotonic_date(val_date)
 
-        total_mgmt_delta = _ZERO
-        cryst_mgmt_total = _ZERO
-        cryst_perf_total = _ZERO
+            total_mgmt_delta = _ZERO
+            cryst_mgmt_total = _ZERO
+            cryst_perf_total = _ZERO
 
-        with localcontext() as ctx:
-            ctx.prec = _WORK_PREC
-            ctx.rounding = ROUND_HALF_EVEN
+            with localcontext() as ctx:
+                ctx.prec = _WORK_PREC
+                ctx.rounding = ROUND_HALF_EVEN
 
-            for acct in self.investors.values():
-                for s in acct.active_series:
-                    mgmt_delta, _ = self._accrue_series_to_date(s, val_date)
-                    total_mgmt_delta += mgmt_delta
+                for acct in self.investors.values():
+                    for s in acct.active_series:
+                        mgmt_delta, _ = self._accrue_series_to_date(s, val_date)
+                        total_mgmt_delta += mgmt_delta
 
-                    if crystallize:
-                        cm = s.accrued_mgmt_fee
-                        cp = s.accrued_perf_fee
-                        total_cryst = cm + cp
+                        if crystallize:
+                            cm = s.accrued_mgmt_fee
+                            cp = s.accrued_perf_fee
+                            total_cryst = cm + cp
 
-                        post_net = s.gross_capital - total_cryst
-                        post_nav_ps = post_net / s.shares if s.shares > _ZERO else _ZERO
+                            post_net = s.gross_capital - total_cryst
+                            post_nav_ps = post_net / s.shares if s.shares > _ZERO else _ZERO
 
-                        # Transfer crystallized fees out of active trading equity to GP payable
-                        s.gross_capital = post_net
-                        s.crystallized_mgmt_fees += cm
-                        s.crystallized_perf_fees += cp
-                        s.accrued_mgmt_fee = _ZERO
-                        s.accrued_perf_fee = _ZERO
+                            # Transfer crystallized fees out of active trading equity to GP payable
+                            s.gross_capital = post_net
+                            s.crystallized_mgmt_fees += cm
+                            s.crystallized_perf_fees += cp
+                            s.accrued_mgmt_fee = _ZERO
+                            s.accrued_perf_fee = _ZERO
 
-                        acct.total_crystallized_mgmt_fees_usd += cm
-                        acct.total_crystallized_perf_fees_usd += cp
-                        cryst_mgmt_total += cm
-                        cryst_perf_total += cp
+                            acct.total_crystallized_mgmt_fees_usd += cm
+                            acct.total_crystallized_perf_fees_usd += cp
+                            cryst_mgmt_total += cm
+                            cryst_perf_total += cp
 
-                        # HWM ratchets strictly upward; never resets down on a drawdown close
-                        if post_nav_ps > s.hwm_per_share:
-                            s.hwm_per_share = post_nav_ps
+                            # HWM ratchets strictly upward; never resets down on a drawdown close
+                            if post_nav_ps > s.hwm_per_share:
+                                s.hwm_per_share = post_nav_ps
 
-                        # Start new performance/hurdle period from post-crystallization net NAV
-                        s.period_start_nav_per_share = post_nav_ps
-                        s.period_start_date = val_date
+                            # Start new performance/hurdle period from post-crystallization net NAV
+                            s.period_start_nav_per_share = post_nav_ps
+                            s.period_start_date = val_date
 
-        self._total_crystallized_mgmt_fees += cryst_mgmt_total
-        self._total_crystallized_perf_fees += cryst_perf_total
-        self._last_event_date = val_date
-        self._recompute_gross_nav()
+            self._total_crystallized_mgmt_fees += cryst_mgmt_total
+            self._total_crystallized_perf_fees += cryst_perf_total
+            self._last_event_date = val_date
+            self._recompute_gross_nav()
 
-        event: Dict[str, Any] = {
-            "event": "crystallize_fees" if crystallize else "accrue_fees",
-            "date": val_date.isoformat(),
-            "crystallized": crystallize,
-            "mgmt_fee_accrued_delta_usd": _fmt_dec(total_mgmt_delta, min_dp=2, max_dp=8),
-            "accrued_mgmt_fees_usd": _fmt_dec(self.total_accrued_mgmt_fees, min_dp=2, max_dp=8),
-            "accrued_perf_fees_usd": _fmt_dec(self.total_accrued_perf_fees, min_dp=2, max_dp=8),
-            "total_accrued_fees_usd": _fmt_dec(self.total_accrued_fees, min_dp=2, max_dp=8),
-            "crystallized_mgmt_fees_event_usd": _fmt_dec(cryst_mgmt_total, min_dp=2, max_dp=8),
-            "crystallized_perf_fees_event_usd": _fmt_dec(cryst_perf_total, min_dp=2, max_dp=8),
-            "crystallized_fees_event_usd": _fmt_dec(cryst_mgmt_total + cryst_perf_total, min_dp=2, max_dp=8),
-            "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
-            "total_lp_net_capital_usd": _fmt_dec(self.total_lp_net_capital, min_dp=2, max_dp=8),
-            "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
-        }
-        self.events.append(event)
-        return dict(event)
+            event: Dict[str, Any] = {
+                "event": "crystallize_fees" if crystallize else "accrue_fees",
+                "date": val_date.isoformat(),
+                "crystallized": crystallize,
+                "mgmt_fee_accrued_delta_usd": _fmt_dec(total_mgmt_delta, min_dp=2, max_dp=8),
+                "accrued_mgmt_fees_usd": _fmt_dec(self.total_accrued_mgmt_fees, min_dp=2, max_dp=8),
+                "accrued_perf_fees_usd": _fmt_dec(self.total_accrued_perf_fees, min_dp=2, max_dp=8),
+                "total_accrued_fees_usd": _fmt_dec(self.total_accrued_fees, min_dp=2, max_dp=8),
+                "crystallized_mgmt_fees_event_usd": _fmt_dec(cryst_mgmt_total, min_dp=2, max_dp=8),
+                "crystallized_perf_fees_event_usd": _fmt_dec(cryst_perf_total, min_dp=2, max_dp=8),
+                "crystallized_fees_event_usd": _fmt_dec(cryst_mgmt_total + cryst_perf_total, min_dp=2, max_dp=8),
+                "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
+                "total_lp_net_capital_usd": _fmt_dec(self.total_lp_net_capital, min_dp=2, max_dp=8),
+                "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
+            }
+            self.events.append(event)
+            self._replay_log.append(
+                (val_date, "accrue_and_crystallize_fees", {"date": val_date, "crystallize": crystallize})
+            )
+            return dict(event)
 
     def redeem(
         self,
@@ -796,166 +934,197 @@ class FundAdminLedger:
         amount_usd_or_full: Union[DecimalLike, str, None],
         date: DateLike,
     ) -> Dict[str, Any]:
-        """Redeem net USD amount (or `"FULL"` / `None`) for `lp_id`, crystallizing pro-rata fees."""
-        clean_lp = _normalize_id(lp_id, "lp_id")
-        if clean_lp not in self.investors:
-            raise ValueError(f"unknown investor lp_id: {clean_lp!r}")
+        """Redeem net USD amount (or `"FULL"` / `None`) for `lp_id`, crystallizing pro-rata fees.
 
-        red_date = _parse_date(date, "date")
-        self._check_monotonic_date(red_date)
+        Strictly atomic (W2-25): any validation or insufficient-capital failure leaves zero
+        mutations on series fee accruals, accrual dates, ledger dates, or event history.
+        """
+        with self._atomic_transaction():
+            clean_lp = _normalize_id(lp_id, "lp_id")
+            if clean_lp not in self.investors:
+                raise ValueError(f"unknown investor lp_id: {clean_lp!r}")
 
-        acct = self.investors[clean_lp]
-        active = acct.active_series
-        if not active:
-            raise ValueError(f"investor {clean_lp!r} has no active shares to redeem")
+            red_date = _parse_date(date, "date")
+            self._check_monotonic_date(red_date)
 
-        # Determine redemption mode before mutating fees so invalid args never mutate state
-        is_full = False
-        requested_usd: Optional[Decimal] = None
-        if amount_usd_or_full is None:
-            is_full = True
-        elif isinstance(amount_usd_or_full, str) and amount_usd_or_full.strip().lower() in _FULL_REDEEM_TOKENS:
-            is_full = True
-        else:
-            requested_usd = _to_decimal(amount_usd_or_full, "amount_usd_or_full")
-            if requested_usd <= _ZERO:
-                raise ValueError(f"redemption amount must be > 0 or 'FULL', got {requested_usd}")
+            acct = self.investors[clean_lp]
+            active = acct.active_series
+            if not active:
+                raise ValueError(f"investor {clean_lp!r} has no active shares to redeem")
 
-        # Accrue fees on the redeeming LP's active series through red_date
-        for s in active:
-            self._accrue_series_to_date(s, red_date)
-
-        available_net = acct.net_capital
-        if available_net <= _ZERO:
-            raise ValueError(f"investor {clean_lp!r} has zero net capital available to redeem")
-
-        if is_full:
-            target_net = available_net
-        else:
-            assert requested_usd is not None
-            if requested_usd > available_net + _FULL_REDEEM_EPS:
-                raise ValueError(
-                    f"requested redemption {requested_usd} exceeds investor {clean_lp!r} "
-                    f"available net capital {available_net}"
-                )
-            if abs(requested_usd - available_net) <= _FULL_REDEEM_EPS:
+            is_full = False
+            requested_usd: Optional[Decimal] = None
+            if amount_usd_or_full is None:
                 is_full = True
+            elif isinstance(amount_usd_or_full, str) and amount_usd_or_full.strip().lower() in _FULL_REDEEM_TOKENS:
+                is_full = True
+            else:
+                requested_usd = _to_decimal(amount_usd_or_full, "amount_usd_or_full")
+                if requested_usd <= _ZERO:
+                    raise ValueError(f"redemption amount must be > 0 or 'FULL', got {requested_usd}")
+
+            # Accrue fees on the redeeming LP's active series through red_date (rolled back on any error)
+            for s in active:
+                self._accrue_series_to_date(s, red_date)
+
+            available_net = acct.net_capital
+            if available_net <= _ZERO:
+                raise ValueError(f"investor {clean_lp!r} has zero net capital available to redeem")
+
+            if is_full:
                 target_net = available_net
             else:
-                target_net = requested_usd
+                assert requested_usd is not None
+                if requested_usd > available_net + _FULL_REDEEM_EPS:
+                    raise ValueError(
+                        f"requested redemption {requested_usd} exceeds investor {clean_lp!r} "
+                        f"available net capital {available_net}"
+                    )
+                if abs(requested_usd - available_net) <= _FULL_REDEEM_EPS:
+                    is_full = True
+                    target_net = available_net
+                else:
+                    target_net = requested_usd
 
-        remaining_net = target_net
-        payout_total = _ZERO
-        cryst_mgmt_total = _ZERO
-        cryst_perf_total = _ZERO
-        shares_cancelled_total = _ZERO
-        series_slices: List[Dict[str, Any]] = []
+            remaining_net = target_net
+            payout_total = _ZERO
+            cryst_mgmt_total = _ZERO
+            cryst_perf_total = _ZERO
+            shares_cancelled_total = _ZERO
+            series_slices: List[Dict[str, Any]] = []
 
-        with localcontext() as ctx:
-            ctx.prec = _WORK_PREC
-            ctx.rounding = ROUND_HALF_EVEN
+            with localcontext() as ctx:
+                ctx.prec = _WORK_PREC
+                ctx.rounding = ROUND_HALF_EVEN
 
-            for s in active:
-                if remaining_net <= _ZERO:
-                    break
-                s_net = s.net_capital
-                if s_net <= _ZERO:
-                    if is_full:
+                for s in active:
+                    if remaining_net <= _ZERO:
+                        break
+                    s_net = s.net_capital
+                    if s_net <= _ZERO:
+                        if is_full:
+                            cm = s.accrued_mgmt_fee
+                            cp = s.accrued_perf_fee
+                            shares_cancelled_total += s.shares
+                            s.crystallized_mgmt_fees += cm
+                            s.crystallized_perf_fees += cp
+                            cryst_mgmt_total += cm
+                            cryst_perf_total += cp
+                            s.shares = _ZERO
+                            s.gross_capital = _ZERO
+                            s.accrued_mgmt_fee = _ZERO
+                            s.accrued_perf_fee = _ZERO
+                            s.closed = True
+                            s.close_date = red_date
+                        continue
+
+                    if is_full or remaining_net >= s_net - _FULL_REDEEM_EPS:
+                        # Full exit of series s
+                        take_net = s_net
+                        take_shares = s.shares
                         cm = s.accrued_mgmt_fee
                         cp = s.accrued_perf_fee
-                        shares_cancelled_total += s.shares
-                        s.crystallized_mgmt_fees += cm
-                        s.crystallized_perf_fees += cp
-                        cryst_mgmt_total += cm
-                        cryst_perf_total += cp
+                        take_gross = s.gross_capital
+
                         s.shares = _ZERO
                         s.gross_capital = _ZERO
                         s.accrued_mgmt_fee = _ZERO
                         s.accrued_perf_fee = _ZERO
+                        s.crystallized_mgmt_fees += cm
+                        s.crystallized_perf_fees += cp
                         s.closed = True
                         s.close_date = red_date
-                    continue
+                        remaining_net = max(_ZERO, remaining_net - take_net)
+                    else:
+                        # Partial pro-rata exit of series s (preserves per-share NAV & HWM identically)
+                        take_net = _q_internal(remaining_net)
+                        frac = take_net / s_net
+                        take_shares = _q_internal(s.shares * frac)
+                        cm = _q_internal(s.accrued_mgmt_fee * frac)
+                        cp = _q_internal(s.accrued_perf_fee * frac)
+                        take_gross = take_net + cm + cp
 
-                if is_full or remaining_net >= s_net - _FULL_REDEEM_EPS:
-                    # Full exit of series s
-                    take_net = s_net
-                    take_shares = s.shares
-                    cm = s.accrued_mgmt_fee
-                    cp = s.accrued_perf_fee
-                    take_gross = s.gross_capital
+                        s.shares -= take_shares
+                        s.gross_capital -= take_gross
+                        s.accrued_mgmt_fee -= cm
+                        s.accrued_perf_fee -= cp
+                        s.crystallized_mgmt_fees += cm
+                        s.crystallized_perf_fees += cp
+                        remaining_net = _ZERO
 
-                    s.shares = _ZERO
-                    s.gross_capital = _ZERO
-                    s.accrued_mgmt_fee = _ZERO
-                    s.accrued_perf_fee = _ZERO
-                    s.crystallized_mgmt_fees += cm
-                    s.crystallized_perf_fees += cp
-                    s.closed = True
-                    s.close_date = red_date
-                    remaining_net = max(_ZERO, remaining_net - take_net)
-                else:
-                    # Partial pro-rata exit of series s (preserves per-share NAV & HWM identically)
-                    take_net = _q_internal(remaining_net)
-                    frac = take_net / s_net
-                    take_shares = _q_internal(s.shares * frac)
-                    cm = _q_internal(s.accrued_mgmt_fee * frac)
-                    cp = _q_internal(s.accrued_perf_fee * frac)
-                    take_gross = take_net + cm + cp
+                    payout_total += take_net
+                    cryst_mgmt_total += cm
+                    cryst_perf_total += cp
+                    shares_cancelled_total += take_shares
+                    series_slices.append(
+                        {
+                            "series_id": s.series_id,
+                            "net_payout_usd": _fmt_dec(take_net, min_dp=2, max_dp=8),
+                            "gross_capital_exited_usd": _fmt_dec(take_gross, min_dp=2, max_dp=8),
+                            "shares_redeemed": _fmt_dec(take_shares, min_dp=2, max_dp=8),
+                            "crystallized_mgmt_fee_usd": _fmt_dec(cm, min_dp=2, max_dp=8),
+                            "crystallized_perf_fee_usd": _fmt_dec(cp, min_dp=2, max_dp=8),
+                            "series_closed": s.closed,
+                        }
+                    )
 
-                    s.shares -= take_shares
-                    s.gross_capital -= take_gross
-                    s.accrued_mgmt_fee -= cm
-                    s.accrued_perf_fee -= cp
-                    s.crystallized_mgmt_fees += cm
-                    s.crystallized_perf_fees += cp
-                    remaining_net = _ZERO
+            acct.total_redeemed_usd += payout_total
+            acct.total_crystallized_mgmt_fees_usd += cryst_mgmt_total
+            acct.total_crystallized_perf_fees_usd += cryst_perf_total
+            self._total_redemptions_usd += payout_total
+            self._total_crystallized_mgmt_fees += cryst_mgmt_total
+            self._total_crystallized_perf_fees += cryst_perf_total
+            self._last_event_date = red_date
+            self._recompute_gross_nav()
 
-                payout_total += take_net
-                cryst_mgmt_total += cm
-                cryst_perf_total += cp
-                shares_cancelled_total += take_shares
-                series_slices.append(
+            event: Dict[str, Any] = {
+                "event": "redeem",
+                "date": red_date.isoformat(),
+                "lp_id": clean_lp,
+                "full_redemption": is_full,
+                "net_payout_usd": _fmt_dec(payout_total, min_dp=2, max_dp=8),
+                "crystallized_mgmt_fee_usd": _fmt_dec(cryst_mgmt_total, min_dp=2, max_dp=8),
+                "crystallized_perf_fee_usd": _fmt_dec(cryst_perf_total, min_dp=2, max_dp=8),
+                "total_crystallized_fee_usd": _fmt_dec(cryst_mgmt_total + cryst_perf_total, min_dp=2, max_dp=8),
+                "shares_redeemed": _fmt_dec(shares_cancelled_total, min_dp=2, max_dp=8),
+                "remaining_lp_net_capital_usd": _fmt_dec(acct.net_capital, min_dp=2, max_dp=8),
+                "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
+                "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
+                "series_slices": series_slices,
+            }
+            self.events.append(event)
+            self._replay_log.append(
+                (
+                    red_date,
+                    "redeem",
                     {
-                        "series_id": s.series_id,
-                        "net_payout_usd": _fmt_dec(take_net, min_dp=2, max_dp=8),
-                        "gross_capital_exited_usd": _fmt_dec(take_gross, min_dp=2, max_dp=8),
-                        "shares_redeemed": _fmt_dec(take_shares, min_dp=2, max_dp=8),
-                        "crystallized_mgmt_fee_usd": _fmt_dec(cm, min_dp=2, max_dp=8),
-                        "crystallized_perf_fee_usd": _fmt_dec(cp, min_dp=2, max_dp=8),
-                        "series_closed": s.closed,
-                    }
+                        "lp_id": clean_lp,
+                        "amount_usd_or_full": "FULL" if is_full else target_net,
+                        "date": red_date,
+                    },
                 )
-
-        acct.total_redeemed_usd += payout_total
-        acct.total_crystallized_mgmt_fees_usd += cryst_mgmt_total
-        acct.total_crystallized_perf_fees_usd += cryst_perf_total
-        self._total_redemptions_usd += payout_total
-        self._total_crystallized_mgmt_fees += cryst_mgmt_total
-        self._total_crystallized_perf_fees += cryst_perf_total
-        self._last_event_date = red_date
-        self._recompute_gross_nav()
-
-        event: Dict[str, Any] = {
-            "event": "redeem",
-            "date": red_date.isoformat(),
-            "lp_id": clean_lp,
-            "full_redemption": is_full,
-            "net_payout_usd": _fmt_dec(payout_total, min_dp=2, max_dp=8),
-            "crystallized_mgmt_fee_usd": _fmt_dec(cryst_mgmt_total, min_dp=2, max_dp=8),
-            "crystallized_perf_fee_usd": _fmt_dec(cryst_perf_total, min_dp=2, max_dp=8),
-            "total_crystallized_fee_usd": _fmt_dec(cryst_mgmt_total + cryst_perf_total, min_dp=2, max_dp=8),
-            "shares_redeemed": _fmt_dec(shares_cancelled_total, min_dp=2, max_dp=8),
-            "remaining_lp_net_capital_usd": _fmt_dec(acct.net_capital, min_dp=2, max_dp=8),
-            "gross_fund_nav_usd": _fmt_dec(self._gross_fund_nav, min_dp=2, max_dp=8),
-            "conservation_diff_usd": _fmt_dec(self.conservation_diff, min_dp=2, max_dp=8),
-            "series_slices": series_slices,
-        }
-        self.events.append(event)
-        return dict(event)
+            )
+            return dict(event)
 
     def lp_statements(self, *, as_of: Optional[DateLike] = None) -> Dict[str, Any]:
-        """Return a read-only, strictly JSON-safe institutional LP capital statement package."""
+        """Return a read-only, strictly JSON-safe institutional LP capital statement package.
+
+        When `as_of` precedes `last_event_date`, causally replays the recorded event log up
+        to `as_of` on a fresh instance so future subscriptions/events never leak (W2-27).
+        """
         eval_date = _parse_date(as_of, "as_of") if as_of is not None else self._last_event_date
+        if eval_date is not None and self._last_event_date is not None and eval_date < self._last_event_date:
+            if not self._replay_log:
+                raise ValueError(
+                    f"cannot compute historical lp_statements as of {eval_date.isoformat()} "
+                    f"(precedes last ledger date {self._last_event_date.isoformat()}) "
+                    f"without replayable event history"
+                )
+            replay = FundAdminLedger(terms=self.terms, fund_name=self.fund_name)
+            for ev_date, op, kwargs in self._replay_log:
+                if ev_date <= eval_date:
+                    getattr(replay, op)(**kwargs)
+            return replay.lp_statements(as_of=eval_date)
         total_net = self.total_lp_net_capital
         total_acc_mgmt = self.total_accrued_mgmt_fees
         total_acc_perf = self.total_accrued_perf_fees

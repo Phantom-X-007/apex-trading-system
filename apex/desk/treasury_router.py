@@ -22,6 +22,7 @@ Specification: `docs/pending/MULTI_CHAIN_TREASURY_ROUTER_SPEC.md`.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import math
@@ -1144,6 +1145,110 @@ def _coerce_venue(item: Union[VenueBalance, Mapping[str, Any]], idx: int) -> Ven
     raise TypeError(f"venue_balances[{idx}] must be VenueBalance or Mapping")
 
 
+def _parse_utc_timestamp(value: Optional[str]) -> Optional[datetime]:
+    """Deterministically parse an ISO-8601 UTC timestamp string (zero wall-clock calls)."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _canonical_wallet_key(chain: str, address: str) -> Tuple[str, str]:
+    """Return canonical deduplication key `(canonical_chain, canonical_address)`."""
+    raw_chain = str(chain or "").strip()
+    try:
+        c = normalize_chain(raw_chain)
+        family = SUPPORTED_CHAINS[c]["family"]
+    except ValueError:
+        c = raw_chain.lower()
+        family = "evm" if str(address or "").strip().lower().startswith("0x") else "other"
+
+    addr = str(address or "").strip()
+    if family == "evm":
+        addr = addr.lower()
+    elif family == "bitcoin" and addr.lower().startswith("bc1"):
+        addr = addr.lower()
+    return (c, addr)
+
+
+def _candidate_wins_snapshot(
+    prev_ts: Optional[datetime],
+    cand_ts: Optional[datetime],
+) -> bool:
+    """Return True if candidate snapshot should replace existing snapshot for same canonical wallet.
+
+    Rules:
+    - Newer parsed UTC timestamp wins.
+    - Timestamped snapshot beats untimestamped snapshot.
+    - Ties (same timestamp or both missing) keep the latest observation.
+    """
+    if cand_ts is not None and prev_ts is not None:
+        return cand_ts >= prev_ts
+    if cand_ts is not None and prev_ts is None:
+        return True
+    if cand_ts is None and prev_ts is not None:
+        return False
+    return True
+
+
+def _deduplicate_wallet_snapshots(
+    wallet_objs: Sequence[WalletSnapshot],
+) -> Tuple[List[WalletSnapshot], List[Dict[str, Any]]]:
+    """Deduplicate WalletSnapshot observations by canonical `(chain, address)`."""
+    # Map canonical key -> (first_pos, winning_wallet, winning_ts, total_obs, dropped_as_of_list)
+    slots: Dict[Tuple[str, str], Tuple[int, WalletSnapshot, Optional[datetime], int, List[Optional[str]]]] = {}
+    for idx, w in enumerate(wallet_objs):
+        key = _canonical_wallet_key(w.chain, w.address)
+        cand_ts = _parse_utc_timestamp(w.as_of_utc)
+        existing = slots.get(key)
+        if existing is None:
+            slots[key] = (idx, w, cand_ts, 1, [])
+            continue
+        first_pos, prev_w, prev_ts, count, dropped_ts = existing
+        if _candidate_wins_snapshot(prev_ts, cand_ts):
+            dropped_ts.append(prev_w.as_of_utc)
+            slots[key] = (first_pos, w, cand_ts, count + 1, dropped_ts)
+        else:
+            dropped_ts.append(w.as_of_utc)
+            slots[key] = (first_pos, prev_w, prev_ts, count + 1, dropped_ts)
+
+    ordered = sorted(slots.values(), key=lambda item: item[0])
+    deduped = [item[1] for item in ordered]
+    audit_notes: List[Dict[str, Any]] = []
+    for _pos, kept, _ts, count, dropped_ts in ordered:
+        if count > 1:
+            canonical_label = f"{kept.chain}:{kept.address}"
+            audit_notes.append(
+                {
+                    "code": "DUPLICATE_WALLET_SNAPSHOT",
+                    "severity": "warning",
+                    "chain": kept.chain,
+                    "address": kept.address,
+                    "canonical_key": canonical_label,
+                    "observations": count,
+                    "dropped_count": count - 1,
+                    "kept_wallet_id": kept.wallet_id,
+                    "kept_as_of_utc": kept.as_of_utc,
+                    "dropped_as_of_utc": list(dropped_ts),
+                    "message": (
+                        f"{canonical_label}: {count} duplicate wallet snapshots observed; "
+                        f"kept authoritative snapshot (wallet_id={kept.wallet_id}, "
+                        f"as_of_utc={kept.as_of_utc or 'unspecified'}) and dropped {count - 1} duplicate(s)"
+                    ),
+                }
+            )
+    audit_notes.sort(key=lambda n: n["canonical_key"])
+    return deduped, audit_notes
+
+
 # ---------------------------------------------------------------------------
 # Treasury Aggregation
 # ---------------------------------------------------------------------------
@@ -1217,10 +1322,24 @@ def aggregate_treasury(
                 raise ValueError(f"Haircut collateral factor for {sym!r} must be in [0.0, 1.0], got {hf}")
             eff_haircuts[key] = hf
 
-    wallet_objs = [_coerce_wallet(w, i) for i, w in enumerate(wallets)]
+    raw_wallet_objs = [_coerce_wallet(w, i) for i, w in enumerate(wallets)]
+    wallet_objs, audit_notes = _deduplicate_wallet_snapshots(raw_wallet_objs)
     venue_objs = [_coerce_venue(v, i) for i, v in enumerate(venue_balances)]
 
     alerts: List[Dict[str, Any]] = []
+    for note in audit_notes:
+        alerts.append(
+            _make_alert(
+                "warning",
+                "DUPLICATE_WALLET_SNAPSHOT",
+                "wallet",
+                note["canonical_key"],
+                "duplicate_snapshot_count",
+                float(note["observations"]),
+                1.0,
+                note["message"],
+            )
+        )
     unpriced_seen: Set[str] = set()
     illiquid_seen: Set[str] = set()
 
@@ -1593,6 +1712,8 @@ def aggregate_treasury(
         "venues": dict(sorted(venue_records.items())),
         "haircuts_used": {k: float(v) for k, v in sorted(eff_haircuts.items())},
         "prices_usd": {k: float(v) for k, v in sorted(norm_prices.items())},
+        "audit_notes": audit_notes,
+        "warnings": [note["message"] for note in audit_notes],
         "alerts": alerts,
         "alert_counts": {
             "critical": crit_count,
@@ -1929,13 +2050,67 @@ def plan_collateral_rebalance(
     pre_total_nav_cents = _to_cents(float(treasury_snapshot.get("total_nav_usd", 0.0)))
     pre_total_eff_cents = _to_cents(float(treasury_snapshot.get("total_effective_collateral_usd", 0.0)))
 
+    # Propagate upstream duplicate-snapshot warnings if present
+    for upstream_warn in treasury_snapshot.get("warnings", ()):
+        if isinstance(upstream_warn, str) and upstream_warn and upstream_warn not in warnings:
+            warnings.append(upstream_warn)
+
+    # Defensively deduplicate raw wallet dicts by canonical (chain, address) so hand-crafted
+    # snapshots cannot double-count withdrawal budgets or break equity conservation (W2-24).
+    wallet_slots: Dict[Tuple[str, str], Tuple[int, Mapping[str, Any], Optional[datetime], int]] = {}
+    dropped_nav_cents = 0
+    dropped_eff_cents = 0
+    for idx, w in enumerate(wallets_raw):
+        w_chain = str(w.get("chain", "")).strip()
+        w_addr = str(w.get("address", "")).strip()
+        if w_chain and w_addr:
+            canon_key = _canonical_wallet_key(w_chain, w_addr)
+        else:
+            fallback_id = str(w.get("wallet_id", f"wallet:{idx}")).strip() or f"wallet:{idx}"
+            canon_key = ("", fallback_id)
+        cand_ts = _parse_utc_timestamp(w.get("as_of_utc"))
+        existing = wallet_slots.get(canon_key)
+        if existing is None:
+            wallet_slots[canon_key] = (idx, w, cand_ts, 1)
+        else:
+            first_pos, prev_w, prev_ts, count = existing
+            if _candidate_wins_snapshot(prev_ts, cand_ts):
+                dropped_nav_cents += _to_cents(float(prev_w.get("nav_usd", 0.0)))
+                dropped_eff_cents += _to_cents(float(prev_w.get("effective_collateral_usd", 0.0)))
+                wallet_slots[canon_key] = (first_pos, w, cand_ts, count + 1)
+            else:
+                dropped_nav_cents += _to_cents(float(w.get("nav_usd", 0.0)))
+                dropped_eff_cents += _to_cents(float(w.get("effective_collateral_usd", 0.0)))
+                wallet_slots[canon_key] = (first_pos, prev_w, prev_ts, count + 1)
+
+    deduped_wallet_entries: List[Tuple[str, Mapping[str, Any]]] = []
+    for _pos, w_rec, _ts, count in sorted(wallet_slots.values(), key=lambda item: item[0]):
+        w_chain = str(w_rec.get("chain", "")).strip()
+        w_addr = str(w_rec.get("address", "")).strip()
+        if w_chain and w_addr:
+            c_chain, c_addr = _canonical_wallet_key(w_chain, w_addr)
+            w_ledger_key = f"{c_chain}:{c_addr}"
+        else:
+            w_ledger_key = str(w_rec.get("wallet_id", f"wallet:{_pos}"))
+        if count > 1:
+            warn_msg = (
+                f"{w_ledger_key}: {count} duplicate wallet rows detected in planner snapshot; "
+                f"kept authoritative observation and dropped {count - 1} duplicate(s)"
+            )
+            if warn_msg not in warnings:
+                warnings.append(warn_msg)
+        deduped_wallet_entries.append((w_ledger_key, w_rec))
+
+    if dropped_nav_cents != 0 or dropped_eff_cents != 0:
+        pre_total_nav_cents = max(0, pre_total_nav_cents - dropped_nav_cents)
+        pre_total_eff_cents = max(0, pre_total_eff_cents - dropped_eff_cents)
+
     # Mutable per-account ledger state for independent post-rebalance conservation accounting
     wallet_nav_cents: Dict[str, int] = {}
     wallet_eff_cents: Dict[str, int] = {}
-    for idx, w in enumerate(wallets_raw):
-        wid = str(w.get("wallet_id", f"{w.get('chain', '')}:{w.get('address', '')}:{idx}"))
-        wallet_nav_cents[wid] = _to_cents(float(w.get("nav_usd", 0.0)))
-        wallet_eff_cents[wid] = _to_cents(float(w.get("effective_collateral_usd", 0.0)))
+    for w_ledger_key, w in deduped_wallet_entries:
+        wallet_nav_cents[w_ledger_key] = _to_cents(float(w.get("nav_usd", 0.0)))
+        wallet_eff_cents[w_ledger_key] = _to_cents(float(w.get("effective_collateral_usd", 0.0)))
 
     venue_nav_cents: Dict[str, int] = {}
     venue_eff_cents: Dict[str, int] = {}
@@ -1952,7 +2127,7 @@ def plan_collateral_rebalance(
 
     # Build mutable surplus source pools
     sources: List[Dict[str, Any]] = []
-    for idx, w in enumerate(wallets_raw):
+    for idx, (w_ledger_key, w) in enumerate(deduped_wallet_entries):
         chain = str(w["chain"]).strip().lower()
         wid = str(w.get("wallet_id", f"{chain}:{w.get('address', '')}:{idx}"))
         free_usd_map = w.get("free_balances_usd", {})
@@ -1971,7 +2146,7 @@ def plan_collateral_rebalance(
                 "avail_by_asset_cents": avail_by_asset,
                 "surplus_cap_cents": sum(avail_by_asset.values()),
                 "venue_key": None,
-                "wallet_key": wid,
+                "wallet_key": w_ledger_key,
             })
 
     for v_key, vrec in sorted(venues_raw.items()):
