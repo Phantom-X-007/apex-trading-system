@@ -112,6 +112,7 @@ def test_ten_tick_calm_stress_flatten_replay_conservation(tmp_path: Path) -> Non
             btc_return_history=stress_hist if is_stress else calm_hist,
             halt_active=False,
             flatten_active=is_flatten,
+            market_data_ts_utc=_iso_hour(i),
         )
         results.append(res)
 
@@ -191,6 +192,7 @@ def test_realistic_non_mid_fills_fees_spread_and_l2_partial_fill(tmp_path: Path)
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.20}},  # 0.30 budget -> +/- 0.06 capped to +/- 0.05 ($5k)
         spread_bp_by_coin={"BTC": 0.0, "ETH": 10.0},  # 0.0 must be floored to min_spread_bp=1.0!
+        market_data_ts_utc=_iso_hour(0),
     )
     assert len(r0.fills) == 2
     fills_by_sym = {f["symbol"]: f for f in r0.fills}
@@ -229,6 +231,7 @@ def test_realistic_non_mid_fills_fees_spread_and_l2_partial_fill(tmp_path: Path)
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.20}},
         books=books,
+        market_data_ts_utc=_iso_hour(0),
     )
     assert len(r_l2.fills) == 1
     f_btc = r_l2.fills[0]
@@ -251,6 +254,7 @@ def test_realistic_non_mid_fills_fees_spread_and_l2_partial_fill(tmp_path: Path)
         mids={"BTC": 100_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.20}},
         spread_bp_by_coin={"BTC": 250.0},  # 125 bp half-spread > 100 bp opening cap
+        market_data_ts_utc=_iso_hour(0),
     )
     assert r_blk.fills == ()
     assert r_blk.rejected_tickets[0]["reason"] == "price_band_exceeded"
@@ -269,6 +273,7 @@ def test_exact_hyperliquid_funding_accrual_sign(tmp_path: Path) -> None:
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.20}},
         funding_1h={"BTC": 0.001, "ETH": 0.001},
+        market_data_ts_utc=_iso_hour(0),
     )
     assert r0.funding_carry_usd == 0.0
     q_btc = r0.positions_qty["BTC"]
@@ -281,6 +286,7 @@ def test_exact_hyperliquid_funding_accrual_sign(tmp_path: Path) -> None:
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.20}},
         funding_1h={"BTC": 0.001, "ETH": 0.0},
+        market_data_ts_utc=_iso_hour(1),
     )
     expected_long_pay = -q_btc * 100_000.0 * 0.001 * 1.0
     assert expected_long_pay < 0.0
@@ -294,6 +300,7 @@ def test_exact_hyperliquid_funding_accrual_sign(tmp_path: Path) -> None:
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.20}},
         funding_1h={"BTC": 0.0, "ETH": 0.002},
+        market_data_ts_utc=_iso_hour(2),
     )
     expected_short_recv = -q_eth_2 * 2_000.0 * 0.002 * 1.0
     assert expected_short_recv > 0.0
@@ -307,6 +314,7 @@ def test_exact_hyperliquid_funding_accrual_sign(tmp_path: Path) -> None:
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.20}},
         funding_1h={"BTC": -0.0005, "ETH": 0.0},
+        market_data_ts_utc=_iso_hour(4),
     )
     expected_long_recv_2h = -q_btc_3 * 100_000.0 * (-0.0005) * 2.0
     assert expected_long_recv_2h > 0.0
@@ -332,6 +340,7 @@ def test_central_book_netting_internalized_volume_and_fee_savings(tmp_path: Path
             "xs_ml_momentum": {"BTC": -0.80},
         },
         btc_return_history=_calm_btc_history(60),
+        market_data_ts_utc=_iso_hour(0),
     )
     assert r.internalized_usd > 50_000.0
     assert r.netting_efficiency_pct > 80.0
@@ -358,6 +367,7 @@ def test_halt_blocks_openings_allows_reductions_and_stale_auto_halt(tmp_path: Pa
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.15, "ETH": -0.15}},
         halt_active=True,
+        market_data_ts_utc=_iso_hour(0),
     )
     assert r0.halt_active is True
     assert r0.fills == ()
@@ -368,6 +378,7 @@ def test_halt_blocks_openings_allows_reductions_and_stale_auto_halt(tmp_path: Pa
         ts_utc=_iso_hour(1),
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.15}},  # 0.30 * 0.15 = 0.045
+        market_data_ts_utc=_iso_hour(1),
     )
     assert "BTC" in r1.positions_qty
     q_btc_open = r1.positions_qty["BTC"]
@@ -380,6 +391,7 @@ def test_halt_blocks_openings_allows_reductions_and_stale_auto_halt(tmp_path: Pa
         mids={"BTC": 100_000.0, "ETH": 2_000.0},
         sleeve_signals={"core_carry": {"BTC": 0.05, "ETH": -0.15}},  # BTC -> 0.015 (reduce), ETH -> -0.045 (open)
         halt_active=True,
+        market_data_ts_utc=_iso_hour(2),
     )
     assert r2.halt_active is True
     assert "ETH" not in r2.positions_qty  # opening blocked
@@ -413,6 +425,7 @@ def test_flatten_zeroes_all_positions_and_preserves_telescoping_pnl(tmp_path: Pa
         ts_utc=_iso_hour(0),
         mids={"BTC": 50_000.0, "ETH": 2_500.0},
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.15}},
+        market_data_ts_utc=_iso_hour(0),
     )
     assert set(r0.positions_qty.keys()) == {"BTC", "ETH"}
     f0 = {f["symbol"]: f for f in r0.fills}
@@ -424,6 +437,7 @@ def test_flatten_zeroes_all_positions_and_preserves_telescoping_pnl(tmp_path: Pa
         sleeve_signals={"core_carry": {"BTC": 0.20, "ETH": -0.15}},
         funding_1h={"BTC": 0.0002, "ETH": 0.0001},
         flatten_active=True,
+        market_data_ts_utc=_iso_hour(1),
     )
     assert r1.flatten_active is True
     assert r1.positions_qty == {}
@@ -518,13 +532,16 @@ def test_atomic_state_reload_across_runner_restarts_and_bak_recovery(tmp_path: P
 
     ref_runner = MultiSleevePaperRunner(dir_continuous, config=cfg)
     ref_results = [
-        ref_runner.run_tick(_iso_hour(i), mids_seq[i], sigs, funding_1h=fund)
+        ref_runner.run_tick(_iso_hour(i), mids_seq[i], sigs, funding_1h=fund, market_data_ts_utc=_iso_hour(i))
         for i in range(5)
     ]
 
     # Run ticks 0..2, restart runner from disk, then run ticks 3..4
     r_part1 = MultiSleevePaperRunner(dir_restart, config=cfg)
-    res_part1 = [r_part1.run_tick(_iso_hour(i), mids_seq[i], sigs, funding_1h=fund) for i in range(3)]
+    res_part1 = [
+        r_part1.run_tick(_iso_hour(i), mids_seq[i], sigs, funding_1h=fund, market_data_ts_utc=_iso_hour(i))
+        for i in range(3)
+    ]
     assert (dir_restart / STATE_FILENAME).exists()
     assert (dir_restart / f"{STATE_FILENAME}.bak").exists()
     assert (dir_restart / JOURNAL_FILENAME).exists()
@@ -535,7 +552,10 @@ def test_atomic_state_reload_across_runner_restarts_and_bak_recovery(tmp_path: P
     assert r_part2.equity_usd == r_part1.equity_usd
     assert r_part2.positions_qty == r_part1.positions_qty
 
-    res_part2 = [r_part2.run_tick(_iso_hour(i), mids_seq[i], sigs, funding_1h=fund) for i in range(3, 5)]
+    res_part2 = [
+        r_part2.run_tick(_iso_hour(i), mids_seq[i], sigs, funding_1h=fund, market_data_ts_utc=_iso_hour(i))
+        for i in range(3, 5)
+    ]
     combined = res_part1 + res_part2
 
     for got, exp in zip(combined, ref_results):
@@ -574,6 +594,7 @@ def test_sha256_journal_chain_verification_and_tamper_detection(tmp_path: Path) 
                 mids={"BTC": 90_000.0 + i * 250.0},
                 sleeve_signals=sigs,
                 funding_1h={"BTC": 0.0001},
+                market_data_ts_utc=_iso_hour(i),
             )
         )
 
@@ -628,7 +649,7 @@ def test_strict_json_safety_and_causal_input_validation(tmp_path: Path) -> None:
         runner.run_tick(_iso_hour(0), {"BTC": -100.0}, {"core_carry": {"BTC": 0.1}})
 
     # Valid tick 0
-    r0 = runner.run_tick(_iso_hour(1), {"BTC": 95_000.0}, {"core_carry": {"BTC": 0.1}})
+    r0 = runner.run_tick(_iso_hour(1), {"BTC": 95_000.0}, {"core_carry": {"BTC": 0.1}}, market_data_ts_utc=_iso_hour(1))
     # Strict JSON round-trip on result, journal lines, state file, and terminal_snapshot
     for obj in (r0.to_dict(), runner.verify_journal_chain(), runner.terminal_snapshot()):
         encoded = json.dumps(obj, allow_nan=False)
@@ -665,6 +686,7 @@ def test_drawdown_hard_stop_triggers_automatic_flatten_and_future_causality(tmp_
         ts_utc=_iso_hour(0),
         mids={"BTC": 100_000.0},
         sleeve_signals={"core_carry": {"BTC": 1.60}},  # 0.30 * 1.60 = 0.48 weight ($48k long)
+        market_data_ts_utc=_iso_hour(0),
     )
     assert r0.positions_qty["BTC"] > 0.0
 
@@ -673,6 +695,7 @@ def test_drawdown_hard_stop_triggers_automatic_flatten_and_future_causality(tmp_
         ts_utc=_iso_hour(1),
         mids={"BTC": 75_000.0},
         sleeve_signals={"core_carry": {"BTC": 1.60}},
+        market_data_ts_utc=_iso_hour(1),
     )
     assert r1.drawdown_pct >= 0.10
     assert r1.flatten_active is True
@@ -689,11 +712,11 @@ def test_drawdown_hard_stop_triggers_automatic_flatten_and_future_causality(tmp_
     ]
     r_a = MultiSleevePaperRunner(tmp_path / "causal_a")
     r_b = MultiSleevePaperRunner(tmp_path / "causal_b")
-    res_a = [r_a.run_tick(_iso_hour(i), prefix_mids[i], sigs) for i in range(3)]
-    res_b = [r_b.run_tick(_iso_hour(i), prefix_mids[i], sigs) for i in range(3)]
+    res_a = [r_a.run_tick(_iso_hour(i), prefix_mids[i], sigs, market_data_ts_utc=_iso_hour(i)) for i in range(3)]
+    res_b = [r_b.run_tick(_iso_hour(i), prefix_mids[i], sigs, market_data_ts_utc=_iso_hour(i)) for i in range(3)]
     # Divergent futures
-    r_a.run_tick(_iso_hour(3), {"BTC": 120_000.0, "ETH": 4_500.0}, sigs)
-    r_b.run_tick(_iso_hour(3), {"BTC": 50_000.0, "ETH": 1_200.0}, sigs)
+    r_a.run_tick(_iso_hour(3), {"BTC": 120_000.0, "ETH": 4_500.0}, sigs, market_data_ts_utc=_iso_hour(3))
+    r_b.run_tick(_iso_hour(3), {"BTC": 50_000.0, "ETH": 1_200.0}, sigs, market_data_ts_utc=_iso_hour(3))
 
     for a, b in zip(res_a, res_b):
         assert a.to_dict() == b.to_dict()

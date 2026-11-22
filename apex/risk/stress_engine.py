@@ -1763,27 +1763,84 @@ def allocate_fractional_kelly(
     max_venue_gross_cap_out: Optional[Union[float, Dict[str, float]]] = None
 
     if venue_map is not None and len(venue_map) > 0:
+        unmapped_assets: List[str] = []
+        norm_mvg: Optional[Dict[str, float]] = None
+        if max_venue_gross is not None and isinstance(max_venue_gross, Mapping):
+            if len(max_venue_gross) == 0:
+                raise ValueError("max_venue_gross mapping must be non-empty")
+            norm_mvg = {}
+            for k, v_raw in max_venue_gross.items():
+                vk = str(k).strip().lower()
+                if not vk:
+                    raise ValueError("max_venue_gross venue key must be non-empty")
+                vcap = _ensure_finite_float(v_raw, f"max_venue_gross[{k!r}]")
+                if vcap < 0.0:
+                    raise ValueError(f"max_venue_gross[{k!r}] must be >= 0, got {vcap}")
+                norm_mvg[vk] = vcap
+
+        unmapped_bucket = (
+            "default"
+            if (norm_mvg is not None and "default" in norm_mvg and "__default__" not in norm_mvg)
+            else "__default__"
+        )
         for i, name in enumerate(names):
-            v = str(venue_map.get(name, "default")).strip().lower()
+            raw_v = venue_map.get(name)
+            if raw_v is None or not str(raw_v).strip():
+                unmapped_assets.append(name)
+                v = unmapped_bucket
+            else:
+                v = str(raw_v).strip().lower()
             venue_to_indices.setdefault(v, []).append(i)
+
         if max_venue_gross is not None:
-            if isinstance(max_venue_gross, Mapping):
-                norm_mvg: Dict[str, float] = {}
-                for k, v_raw in max_venue_gross.items():
-                    vk = str(k).strip().lower()
-                    vcap = _ensure_finite_float(v_raw, f"max_venue_gross[{k!r}]")
-                    if vcap < 0.0:
-                        raise ValueError(f"max_venue_gross[{k!r}] must be >= 0, got {vcap}")
-                    norm_mvg[vk] = vcap
+            if norm_mvg is not None:
                 max_venue_gross_cap_out = norm_mvg
+                explicit_default_cap: Optional[float] = None
+                if "default" in norm_mvg:
+                    explicit_default_cap = norm_mvg["default"]
+                elif "__default__" in norm_mvg:
+                    explicit_default_cap = norm_mvg["__default__"]
+                conservative_fallback_cap = min(norm_mvg.values())
+
+                if unmapped_assets and explicit_default_cap is None:
+                    venue_cap_default_bucket_used = True
+                    venue_notes.append(
+                        f"venue_map omitted {len(unmapped_assets)} asset(s) ({', '.join(unmapped_assets)}) "
+                        f"while max_venue_gross mapping lacked an explicit default cap; applied conservative "
+                        f"tightest venue cap ({conservative_fallback_cap:g}) to '{unmapped_bucket}' bucket."
+                    )
+
                 for v, idxs in sorted(venue_to_indices.items()):
-                    vcap = norm_mvg.get(v, g_cap)
+                    if v in norm_mvg:
+                        vcap = norm_mvg[v]
+                    elif explicit_default_cap is not None:
+                        vcap = explicit_default_cap
+                        if v == unmapped_bucket and unmapped_assets:
+                            venue_cap_default_bucket_used = True
+                            venue_notes.append(
+                                f"venue_map omitted {len(unmapped_assets)} asset(s) ({', '.join(unmapped_assets)}); "
+                                f"applied explicit default venue cap ({vcap:g}) to '{unmapped_bucket}' bucket."
+                            )
+                    else:
+                        vcap = conservative_fallback_cap
+                        venue_cap_default_bucket_used = True
+                        if v != unmapped_bucket:
+                            venue_notes.append(
+                                f"venue '{v}' was absent from max_venue_gross mapping; applied conservative "
+                                f"tightest venue cap ({vcap:g})."
+                            )
                     venue_slices.append((np.asarray(idxs, dtype=int), vcap))
             else:
                 vcap = _ensure_finite_float(max_venue_gross, "max_venue_gross")
                 if vcap < 0.0:
                     raise ValueError(f"max_venue_gross must be >= 0, got {vcap}")
                 max_venue_gross_cap_out = vcap
+                if unmapped_assets:
+                    venue_cap_default_bucket_used = True
+                    venue_notes.append(
+                        f"venue_map omitted {len(unmapped_assets)} asset(s) ({', '.join(unmapped_assets)}); "
+                        f"applied scalar max_venue_gross ({vcap:g}) to '{unmapped_bucket}' bucket."
+                    )
                 for v, idxs in sorted(venue_to_indices.items()):
                     venue_slices.append((np.asarray(idxs, dtype=int), vcap))
     elif max_venue_gross is not None:

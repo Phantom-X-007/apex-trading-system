@@ -1720,11 +1720,15 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
 
         if full_fill:
             status = "filled"
+        elif prior_fill > 0 or rec.get("status") == "partially_filled_unknown":
+            status = "partially_filled_unknown"
+            if direct_absence:
+                detail = "conflicting_order_not_found_with_partial_fill"
         elif direct_absence:
             status = "not_found"
             detail = "authoritative_order_lookup_not_found"
         else:
-            status = "partially_filled_unknown" if prior_fill > 0 else "unknown"
+            status = "unknown"
         if vid:
             self._cloid_venue_id[cid] = vid
         return vs.OrderLookup(cid, status, prior_fill, prior_avg, vid, detail, trade_fills=known_trades or None)
