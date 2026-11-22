@@ -546,11 +546,13 @@ def test_temp_parquet_hl_loader_and_backfill(tmp_path: Path) -> None:
         df_d1.to_parquet(d1_dir / f"{coin}.parquet")
 
         # Hourly funding_recent parquet for a subset of coins (matching real PC 83/521 partial coverage)
+        # Per GROUND_TRUTH.md §2, hourly funding stamped T covers (T-1h, T], so day D's 24 settlements
+        # occur at D 01:00 .. (D+1) 00:00 UTC.
         if coin in ("BTC", "ETH", "SOL", "HYPE"):
             hr_ts: List[pd.Timestamp] = []
             hr_rates: List[float] = []
             for d_ts, r in zip(day_idx, rows):
-                for h in range(24):
+                for h in range(1, 25):
                     hr_ts.append(d_ts + pd.Timedelta(hours=h))
                     hr_rates.append(r["funding_rate"] / 24.0)
             pd.DataFrame({"rate": hr_rates}, index=pd.DatetimeIndex(hr_ts)).to_parquet(
@@ -827,3 +829,629 @@ def test_parquet_inf_funding_and_backwards_snapshot_fail_closed(tmp_path: Path) 
     older_snap = lpmr.load_real_hl_market_snapshot(root=root, as_of_utc="2026-05-06T00:00:00Z")
     with pytest.raises(ValueError, match="non-monotonic"):
         lpmr.run_marathon_backfill(state_dir=sdir, backfill_days=5, snapshot=older_snap, live=False)
+
+
+# ---------------------------------------------------------------------------
+# 7. ADVERSARIAL AUDIT REGRESSION TESTS (#7, #8, #9, #10, #21, #22)
+# ---------------------------------------------------------------------------
+
+
+def test_finding7_forming_daily_bar_rejected_parquet_and_prebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #7: Forming daily bars (`bar_open + 1 day > as_of_utc`) MUST NEVER be checkpointed
+    on EITHER parquet OR prebuilt snapshots, and stale bars (> 48h) fail closed in tick mode."""
+    # --- A. Parquet path (explicit as_of_utc AND omitted default UTC boundary) ---
+    root = tmp_path / "f7_parquet"
+    d1_dir = root / "data" / "hl" / "d1"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+
+    days = pd.date_range("2026-06-01", periods=10, freq="D")  # 2026-06-01 .. 2026-06-10
+    pd.DataFrame(
+        {
+            "o": [100.0 + i for i in range(10)],
+            "h": [102.0 + i for i in range(10)],
+            "l": [99.0 + i for i in range(10)],
+            "c": [101.0 + i for i in range(10)],
+            "v": [5e5] * 10,
+        },
+        index=days,
+    ).to_parquet(d1_dir / "BTC.parquet")
+
+    # At 2026-06-10 12:00 UTC, bar 2026-06-10 closes at 2026-06-11 00:00 UTC -> STILL FORMING!
+    sdir_pq = tmp_path / "f7_pq_state"
+    res_midday = lpmr.run_marathon_tick(
+        root=root,
+        state_dir=sdir_pq,
+        as_of_utc="2026-06-10T12:00:00Z",
+        live=False,
+    )
+    assert res_midday["status"] == "OK"
+    assert res_midday["ticks_processed"] == 1
+    assert res_midday["last_bar_date"] == "2026-06-09"  # forming 2026-06-10 was NOT checkpointed!
+
+    # Once 2026-06-10 closes at 2026-06-11 00:00 UTC, it MUST process cleanly (not skipped as dup)
+    res_closed = lpmr.run_marathon_tick(
+        root=root,
+        state_dir=sdir_pq,
+        as_of_utc="2026-06-11T00:00:00Z",
+        live=False,
+    )
+    assert res_closed["status"] == "OK"
+    assert res_closed["ticks_processed"] == 1
+    assert res_closed["last_bar_date"] == "2026-06-10"
+
+    # Default omitted as_of_utc uses explicit UTC boundary -> still-forming "today" bar is dropped
+    monkeypatch.setattr(lpmr, "_utc_now", lambda: datetime(2026, 6, 10, 15, 0, tzinfo=timezone.utc))
+    sdir_default = tmp_path / "f7_pq_default"
+    res_default = lpmr.run_marathon_tick(root=root, state_dir=sdir_default, live=False)
+    assert res_default["status"] == "OK"
+    assert res_default["last_bar_date"] == "2026-06-09"
+    monkeypatch.undo()
+
+    # Freshness (> 48h) fails closed on parquet tick without mutating checkpoint
+    res_stale_pq = lpmr.run_marathon_tick(
+        root=root,
+        state_dir=sdir_pq,
+        as_of_utc="2026-06-15T12:00:00Z",  # 108h after 2026-06-10 close
+        enforce_freshness=True,
+        live=False,
+    )
+    assert res_stale_pq["status"] == "STALE_MARKET_DATA_FAIL_CLOSED"
+    assert res_stale_pq["ticks_processed"] == 0
+    assert res_stale_pq["last_bar_date"] == "2026-06-10"
+
+    # --- B. Prebuilt HLMarketSnapshot path ---
+    prebuilt = lpmr.HLMarketSnapshot(
+        dates=("2026-06-09", "2026-06-10"),
+        coins=("BTC",),
+        ohlcv={
+            "BTC": {
+                "2026-06-09": {"o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0, "v": 1e6},
+                "2026-06-10": {"o": 101.0, "h": 105.0, "l": 100.0, "c": 104.0, "v": 1e6},
+            }
+        },
+        funding_sum={"BTC": {"2026-06-09": 0.0001, "2026-06-10": 0.0002}},
+        funding_hourly_mean={"BTC": {"2026-06-09": 0.0001 / 24.0, "2026-06-10": 0.0002 / 24.0}},
+        premium={"BTC": {"2026-06-09": 0.0001, "2026-06-10": 0.0002}},
+        available=True,
+        data_source="synthetic_prebuilt",
+    )
+
+    # load_real_hl_market_snapshot(synthetic_bars=prebuilt) MUST apply closed-bar filter
+    filtered = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars=prebuilt, as_of_utc="2026-06-10T12:00:00Z"
+    )
+    assert filtered.dates == ("2026-06-09",)
+
+    # Direct process_bar on forming bar index MUST raise ValueError and leave state untouched
+    sdir_pre = tmp_path / "f7_prebuilt_state"
+    runner = lpmr.LivePaperMarathonRunner(state_dir=sdir_pre, live=False)
+    with pytest.raises(ValueError, match="forming daily bar"):
+        runner.process_bar(prebuilt, bar_idx=1, as_of_utc="2026-06-10T12:00:00Z", live=False)
+    assert runner.tick_count == 0
+    assert runner.last_bar_date is None
+
+    # run_marathon_tick with explicit bar_idx targeting forming bar rejects with ValueError
+    with pytest.raises(ValueError, match="forming daily bar"):
+        lpmr.run_marathon_tick(
+            state_dir=sdir_pre,
+            snapshot=prebuilt,
+            bar_idx=1,
+            as_of_utc="2026-06-10T12:00:00Z",
+            live=False,
+        )
+    assert runner.tick_count == 0
+
+    # run_marathon_tick on prebuilt snapshot with ONLY a forming bar fails closed (0 ticks)
+    forming_only = lpmr.HLMarketSnapshot(
+        dates=("2026-06-10",),
+        coins=("BTC",),
+        ohlcv={"BTC": {"2026-06-10": {"o": 101.0, "h": 105.0, "l": 100.0, "c": 104.0, "v": 1e6}}},
+        funding_sum={"BTC": {}},
+        funding_hourly_mean={"BTC": {}},
+        premium={"BTC": {}},
+        available=True,
+        data_source="synthetic_prebuilt",
+    )
+    res_forming_only = lpmr.run_marathon_tick(
+        state_dir=sdir_pre,
+        snapshot=forming_only,
+        as_of_utc="2026-06-10T12:00:00Z",
+        live=False,
+    )
+    assert res_forming_only["status"] == "NO_MARKET_DATA_FAIL_CLOSED"
+    assert res_forming_only["ticks_processed"] == 0
+
+    # Prebuilt snapshot freshness check (> 48h) fails closed
+    res_stale_pre = lpmr.run_marathon_tick(
+        state_dir=sdir_pre,
+        snapshot=prebuilt,
+        as_of_utc="2026-06-15T12:00:00Z",
+        enforce_freshness=True,
+        live=False,
+    )
+    assert res_stale_pre["status"] == "STALE_MARKET_DATA_FAIL_CLOSED"
+    assert res_stale_pre["ticks_processed"] == 0
+    with pytest.raises(ValueError, match="stale daily bar"):
+        runner.process_bar(
+            prebuilt,
+            bar_idx=1,
+            as_of_utc="2026-06-15T12:00:00Z",
+            enforce_freshness=True,
+            live=False,
+        )
+
+
+def test_finding8_top40_exit_books_real_loss_funding_and_liquidates(tmp_path: Path) -> None:
+    """Finding #8: When a held coin falls to rank #41 (exits Top-40 active entry universe) and
+    drops $100 -> $50, runner MUST mark MTM (-$50/unit), accrue funding, set target=0, and
+    liquidate/reduce the exited position rather than stranding it at $0 PnL."""
+    dates = [
+        (datetime(2026, 6, 1, tzinfo=timezone.utc) + timedelta(days=i)).strftime("%Y-%m-%d")
+        for i in range(8)
+    ]
+    bars: Dict[str, List[Dict[str, Any]]] = {}
+
+    # 40 liquid coins ranked #1 .. #40 by trailing ADV ($50M .. $110M/day)
+    for i in range(1, 41):
+        coin = f"TOP{i:02d}"
+        adv_usd = 50_000_000.0 + i * 1_500_000.0
+        px = 100.0 + i
+        bars[coin] = [
+            {
+                "date": d,
+                "o": px,
+                "h": px * 1.01,
+                "l": px * 0.99,
+                "c": px,
+                "v": adv_usd / px,
+                "funding_rate": 0.0002,
+                "premium": 0.0001,
+            }
+            for d in dates
+        ]
+
+    # Coin #41 ("DROP41"): lower trailing ADV ($10M/day < all 40 TOP coins -> strictly rank #41!)
+    # On bar 7 (final day), price crashes $100 -> $50 and funding is +0.005 (long pays 0.5%)
+    bars["DROP41"] = []
+    for idx_d, d in enumerate(dates):
+        if idx_d < 7:
+            c_px = 100.0
+            f_rate = 0.0001
+        else:
+            c_px = 50.0
+            f_rate = 0.005
+        bars["DROP41"].append(
+            {
+                "date": d,
+                "o": 100.0,
+                "h": 101.0,
+                "l": c_px,
+                "c": c_px,
+                "v": 10_000_000.0 / c_px,  # $10M ADV => 5% cap = $500k >> $5k holding => full exit
+                "funding_rate": f_rate,
+                "premium": 0.0,
+            }
+        )
+
+    snap = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars=bars,
+        as_of_utc="2026-06-15T00:00:00Z",
+    )
+
+    # Confirm DROP41 is genuinely excluded from the Top-40 active entry universe on bar 7
+    sig = lpmr.compute_causal_marathon_signals(snap, bar_idx=7)
+    assert len(sig["active_coins"]) == 40
+    assert "DROP41" not in sig["active_coins"]
+    assert "DROP41" in sig["all_bar_coins"]
+
+    # Seed a single-tier runner holding 100 units of DROP41 marked at $100 on bar 6
+    tier = lpmr.DEFAULT_MARATHON_TIERS_BY_ID["prime_35v_prop"]
+    runner = lpmr.LivePaperMarathonRunner(state_dir=tmp_path / "f8_state", tiers=(tier,), live=False)
+    book = runner._books[tier.tier_id]
+    book.positions_qty = {"DROP41": Decimal("100")}
+    book.last_prices = {"DROP41": Decimal("100.00000000")}
+
+    rec = runner.process_bar(snap, bar_idx=7, as_of_utc="2026-06-15T00:00:00Z", live=False)
+    t_res = rec["tiers"][tier.tier_id]
+
+    # 1. Real -$50/unit * 100 = -$5,000.00 price loss MUST be booked
+    assert Decimal(str(t_res["price_alpha_usd"])) == Decimal("-5000.0")
+    # 2. Real funding -(100 * $50 * 0.005) = -$25.00 MUST be accrued
+    assert Decimal(str(t_res["funding_carry_usd"])) == Decimal("-25.0")
+    # 3. Target weight for exited coin is 0.0 and risk-reducing exit MUST liquidate it to 0
+    assert "DROP41" not in t_res["target_weights"]
+    assert "DROP41" not in t_res["positions_qty"]
+    drop_fills = [f for f in t_res["fills"] if f["coin"] == "DROP41"]
+    assert len(drop_fills) == 1
+    assert drop_fills[0]["side"] == "sell"
+    assert drop_fills[0]["delta_qty"] == pytest.approx(-100.0)
+    assert drop_fills[0]["exec_px"] < 50.0  # no mid fills
+    assert abs(t_res["equity_conservation_residual_usd"]) <= 1e-8
+
+
+def test_finding9_live_overlay_preserves_archived_hours_and_midnight_boundary(tmp_path: Path) -> None:
+    """Finding #9: Live funding/premium overlays MUST merge & dedup raw timestamps BEFORE daily
+    aggregation (so a 1h live file never wipes a 24h archived day), AND midnight 00:00 UTC
+    funding settles the day that just ended (`(ts - 1ns).floor('D')`, GROUND_TRUTH.md §2)."""
+    root = tmp_path / "f9_root"
+    d1_dir = root / "data" / "hl" / "d1"
+    fund_arch_dir = root / "data" / "hl" / "funding_recent"
+    fund_live_dir = root / "data" / "hl" / "live" / "funding"
+    prem_arch_dir = root / "data" / "hl" / "premium_m"
+    prem_live_dir = root / "data" / "hl" / "live" / "premium"
+    for d in (d1_dir, fund_arch_dir, fund_live_dir, prem_arch_dir, prem_live_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    days = pd.date_range("2026-06-09", periods=3, freq="D")  # 06-09, 06-10, 06-11
+    pd.DataFrame(
+        {
+            "o": [100.0, 101.0, 102.0],
+            "h": [102.0, 103.0, 104.0],
+            "l": [99.0, 100.0, 101.0],
+            "c": [101.0, 102.0, 103.0],
+            "v": [1e6, 1e6, 1e6],
+        },
+        index=days,
+    ).to_parquet(d1_dir / "BTC.parquet")
+
+    # Archive funding:
+    # - 2026-06-10 00:00:00 UTC = 0.007  (settles 2026-06-09 23:00 -> 00:00 => belongs to 2026-06-09!)
+    # - 2026-06-10 01:00 .. 2026-06-11 00:00 (24 hours) = 0.001 each => sum 0.024 for 2026-06-10!
+    d10 = pd.Timestamp("2026-06-10")
+    arch_ts = [d10] + [d10 + pd.Timedelta(hours=h) for h in range(1, 25)]
+    arch_rates = [0.007] + [0.001] * 24
+    pd.DataFrame({"rate": arch_rates}, index=pd.DatetimeIndex(arch_ts)).to_parquet(
+        fund_arch_dir / "BTC.parquet"
+    )
+
+    # Live funding overlay: ONLY 1 hour on 2026-06-10 12:00 UTC = 0.001
+    pd.DataFrame(
+        {"rate": [0.001]},
+        index=pd.DatetimeIndex([d10 + pd.Timedelta(hours=12)]),
+    ).to_parquet(fund_live_dir / "BTC.parquet")
+
+    # Archive premium: 4 prints on 2026-06-10 all equal to 0.001
+    arch_prem_ts = [d10 + pd.Timedelta(hours=h) for h in (0, 6, 12, 18)]
+    pd.DataFrame({"p": [0.001, 0.001, 0.001, 0.001]}, index=pd.DatetimeIndex(arch_prem_ts)).to_parquet(
+        prem_arch_dir / "BTC.parquet"
+    )
+    # Live premium overlay: ONLY 1 updated print at 2026-06-10 12:00 = 0.005
+    # Merged mean across 4 timestamps = (0.001 + 0.001 + 0.005 + 0.001) / 4 = 0.002 (NOT 0.005!)
+    pd.DataFrame(
+        {"p": [0.005]},
+        index=pd.DatetimeIndex([d10 + pd.Timedelta(hours=12)]),
+    ).to_parquet(prem_live_dir / "BTC.parquet")
+
+    snap = lpmr.load_real_hl_market_snapshot(root=root, as_of_utc="2026-06-12T00:00:00Z")
+    assert snap.available is True
+    # All 24 hours preserved (never dropped from 0.024 to 0.001!)
+    assert snap.funding_sum["BTC"]["2026-06-10"] == pytest.approx(0.024, abs=1e-12)
+    # Midnight 2026-06-10 00:00 UTC (0.007) assigned strictly to 2026-06-09!
+    assert snap.funding_sum["BTC"]["2026-06-09"] == pytest.approx(0.007, abs=1e-12)
+    # Live premium overlay merged raw timestamps before daily mean (0.002, never replaced with 0.005)
+    assert snap.premium["BTC"]["2026-06-10"] == pytest.approx(0.002, abs=1e-12)
+
+    # Verify live wins on exact duplicate timestamp correction (12:00 updated 0.001 -> 0.002 => sum 0.025)
+    # Also mix microsecond-unit timestamp index to confirm resolution-independent dedup & (ts - 1ns)
+    live_idx_us = pd.DatetimeIndex([d10 + pd.Timedelta(hours=12)]).as_unit("us")
+    pd.DataFrame({"rate": [0.002]}, index=live_idx_us).to_parquet(fund_live_dir / "BTC.parquet")
+    snap_corr = lpmr.load_real_hl_market_snapshot(root=root, as_of_utc="2026-06-12T00:00:00Z")
+    assert snap_corr.funding_sum["BTC"]["2026-06-10"] == pytest.approx(0.025, abs=1e-12)
+
+
+def test_finding10_journal_first_commit_summary_failure_and_checkpoint_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #10: Journal is the single authoritative commit record:
+      (a) fsync failure after bytes hit journal truncates back cleanly; neither journal nor checkpoint advances;
+      (b) summary write failure MUST NOT roll back committed in-memory state, journal, or checkpoint;
+      (c) crash between journal commit and checkpoint write reconciles checkpoint cleanly on reload."""
+    market = _make_synthetic_market(n_days=16, seed=910)
+    snap = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars=market, as_of_utc="2026-06-01T00:00:00Z"
+    )
+    sdir = tmp_path / "f10_state"
+    runner = lpmr.LivePaperMarathonRunner(state_dir=sdir, live=False)
+    for i in range(8):
+        runner.process_bar(snap, bar_idx=i, as_of_utc="2026-06-01T00:00:00Z", live=False)
+
+    # --- (a) Inject os.fsync failure AFTER bytes have been written to marathon_journal.jsonl ---
+    pre_ticks = runner.tick_count
+    pre_hash = runner.last_journal_hash
+    pre_journal_size = (sdir / lpmr.JOURNAL_FILENAME).stat().st_size
+    real_fsync = lpmr.os.fsync
+    fsync_failed_once = {"hit": False}
+
+    def _fail_first_journal_fsync(fd: int) -> None:
+        if not fsync_failed_once["hit"]:
+            fsync_failed_once["hit"] = True
+            raise OSError("simulated fsync crash after journal bytes written")
+        real_fsync(fd)
+
+    monkeypatch.setattr(lpmr.os, "fsync", _fail_first_journal_fsync)
+    with pytest.raises(OSError, match="simulated fsync crash"):
+        runner.process_bar(snap, bar_idx=8, as_of_utc="2026-06-01T00:00:00Z", live=False)
+    monkeypatch.undo()
+
+    assert runner.tick_count == pre_ticks
+    assert runner.last_journal_hash == pre_hash
+    assert (sdir / lpmr.JOURNAL_FILENAME).stat().st_size == pre_journal_size
+    chain_a = lpmr.verify_marathon_journal(sdir)
+    assert chain_a["valid"] is True
+    assert chain_a["entries"] == pre_ticks
+    assert chain_a["state_head_matches"] is True
+
+    # --- (b) Inject failure on marathon_summary.json write: committed state MUST stay intact! ---
+    real_write_durable = lpmr.fsutil.write_durable
+
+    def _fail_summary_write(path: Any, data: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).name == lpmr.SUMMARY_FILENAME:
+            raise OSError("simulated summary write failure")
+        return real_write_durable(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(lpmr.fsutil, "write_durable", _fail_summary_write)
+    with pytest.raises(OSError, match="simulated summary write failure"):
+        runner.process_bar(snap, bar_idx=8, as_of_utc="2026-06-01T00:00:00Z", live=False)
+    monkeypatch.undo()
+
+    # In-memory state, journal, and checkpoint MUST all reflect the committed tick!
+    assert runner.tick_count == pre_ticks + 1
+    assert runner.last_bar_date == snap.dates[8]
+    assert runner.last_journal_hash != pre_hash
+    chain_b = lpmr.verify_marathon_journal(sdir)
+    assert chain_b["valid"] is True
+    assert chain_b["entries"] == pre_ticks + 1
+    assert chain_b["state_head_matches"] is True
+    assert chain_b["head_hash"] == runner.last_journal_hash
+
+    # load_marathon_summary regenerates fresh summary even though marathon_summary.json lagged
+    regen_summary = lpmr.load_marathon_summary(sdir)
+    assert regen_summary["tick_count"] == pre_ticks + 1
+    assert regen_summary["last_bar_date"] == snap.dates[8]
+
+    # Next tick succeeds seamlessly on the same runner
+    rec_next = runner.process_bar(snap, bar_idx=9, as_of_utc="2026-06-01T00:00:00Z", live=False)
+    assert rec_next["seq"] == pre_ticks + 2
+
+    # --- (c) Inject failure on marathon_state.json AFTER journal commit -> reload reconciles! ---
+    def _fail_state_write(path: Any, data: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).name == lpmr.STATE_FILENAME:
+            raise OSError("simulated crash before checkpoint write")
+        return real_write_durable(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(lpmr.fsutil, "write_durable", _fail_state_write)
+    with pytest.raises(OSError, match="simulated crash before checkpoint write"):
+        runner.process_bar(snap, bar_idx=10, as_of_utc="2026-06-01T00:00:00Z", live=False)
+    monkeypatch.undo()
+
+    expected_nav_35v = runner._books["prime_35v_prop"].nav_usd
+    expected_hash = runner.last_journal_hash
+    # Before reload, state checkpoint lagged behind authoritative journal tail
+    pre_reload_chain = lpmr.verify_marathon_journal(sdir)
+    assert pre_reload_chain["entries"] == pre_ticks + 3
+    assert pre_reload_chain["state_head_matches"] is False
+
+    # Reloading reconciles marathon_state.json automatically from the authoritative journal!
+    reloaded = lpmr.LivePaperMarathonRunner(state_dir=sdir, live=False)
+    assert reloaded.tick_count == pre_ticks + 3
+    assert reloaded.last_journal_hash == expected_hash
+    assert reloaded._books["prime_35v_prop"].nav_usd == expected_nav_35v
+    post_reload_chain = lpmr.verify_marathon_journal(sdir)
+    assert post_reload_chain["valid"] is True
+    assert post_reload_chain["state_head_matches"] is True
+
+
+def test_finding21_symlink_and_reparse_point_traversal_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #21: `_assert_contained_regular_path` MUST reject symlinks, Windows NTFS reparse
+    points/junctions, outside containment traversal, and `state/mainnet` on EVERY child artifact,
+    backup, parquet, and hl_shadow metadata path."""
+    base = tmp_path / "contained_base"
+    base.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("do not touch", encoding="utf-8")
+
+    # 1. Path traversal outside base_dir refused
+    with pytest.raises(PermissionError):
+        lpmr._assert_contained_regular_path(base, base / ".." / "outside_secret.txt")
+    with pytest.raises(PermissionError):
+        lpmr._assert_contained_regular_path(base, outside)
+    with pytest.raises(PermissionError):
+        lpmr._assert_contained_regular_path(base, base / "state" / "mainnet" / "bad.json")
+
+    # 2. Simulated NTFS reparse point on child journal file refused by runner & verifier
+    sdir = tmp_path / "f21_state"
+    sdir.mkdir()
+    jpath = sdir / lpmr.JOURNAL_FILENAME
+    jpath.write_text("", encoding="utf-8")
+
+    real_lstat = lpmr.os.lstat
+    reparse_flag = getattr(lpmr.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    class _FakeReparseStat:
+        def __init__(self, real_st: Any) -> None:
+            self.st_mode = real_st.st_mode
+            self.st_file_attributes = getattr(real_st, "st_file_attributes", 0) | reparse_flag
+
+    def _lstat_reparse_journal(path: Any, *args: Any, **kwargs: Any) -> Any:
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path).name == lpmr.JOURNAL_FILENAME:
+            return _FakeReparseStat(st)
+        return st
+
+    monkeypatch.setattr(lpmr.os, "lstat", _lstat_reparse_journal)
+    with pytest.raises(PermissionError, match="symlink|reparse"):
+        lpmr.verify_marathon_journal(sdir)
+    with pytest.raises(PermissionError, match="symlink|reparse"):
+        lpmr.LivePaperMarathonRunner(state_dir=sdir, live=False)
+    monkeypatch.undo()
+
+    # 3. Simulated symlink on .bak file refused on state reload / summary load
+    bak_path = sdir / (lpmr.STATE_FILENAME + lpmr.fsutil.BAK)
+    bak_path.write_text("{}", encoding="utf-8")
+    real_is_symlink = Path.is_symlink
+
+    def _fake_bak_symlink(self_p: Path) -> bool:
+        if self_p.name == bak_path.name:
+            return True
+        return real_is_symlink(self_p)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_bak_symlink)
+    with pytest.raises(PermissionError, match="symlink|reparse"):
+        lpmr.LivePaperMarathonRunner(state_dir=sdir, live=False)
+    monkeypatch.undo()
+
+    # 4. Parquet & hl_shadow metadata symlink/reparse traversal refused
+    pq_root = tmp_path / "f21_pq_root"
+    d1_dir = pq_root / "data" / "hl" / "d1"
+    shadow_dir = pq_root / "state" / "fund" / "hl_shadow"
+    d1_dir.mkdir(parents=True)
+    shadow_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {"o": [100.0], "h": [101.0], "l": [99.0], "c": [100.5], "v": [1e6]},
+        index=pd.date_range("2026-06-01", periods=1, freq="D"),
+    ).to_parquet(d1_dir / "BTC.parquet")
+    (shadow_dir / "hl_core_targets.json").write_text('{"as_of":"2026-06-01"}', encoding="utf-8")
+
+    def _fake_parquet_symlink(self_p: Path) -> bool:
+        if self_p.name == "BTC.parquet":
+            return True
+        return real_is_symlink(self_p)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_parquet_symlink)
+    with pytest.raises(PermissionError, match="symlink|reparse"):
+        lpmr.load_real_hl_market_snapshot(root=pq_root, as_of_utc="2026-06-10T00:00:00Z")
+    monkeypatch.undo()
+
+    def _fake_shadow_symlink(self_p: Path) -> bool:
+        if self_p.name == "hl_core_targets.json":
+            return True
+        return real_is_symlink(self_p)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_shadow_symlink)
+    with pytest.raises(PermissionError, match="symlink|reparse"):
+        lpmr.load_real_hl_market_snapshot(root=pq_root, as_of_utc="2026-06-10T00:00:00Z")
+    monkeypatch.undo()
+
+    # 5. Real OS directory junction (Windows) or symlink (POSIX) pointing outside root refused
+    ext_dir = tmp_path / "external_dir"
+    ext_dir.mkdir()
+    pd.DataFrame(
+        {"o": [100.0], "h": [101.0], "l": [99.0], "c": [100.5], "v": [1e6]},
+        index=pd.date_range("2026-06-01", periods=1, freq="D"),
+    ).to_parquet(ext_dir / "BTC.parquet")
+
+    j_root = tmp_path / "f21_junction_root"
+    (j_root / "data" / "hl").mkdir(parents=True)
+    link_d1 = j_root / "data" / "hl" / "d1"
+    created_real_link = False
+    if lpmr.os.name == "nt":
+        try:
+            import _winapi  # noqa: PLC0415
+
+            _winapi.CreateJunction(str(ext_dir), str(link_d1))
+            created_real_link = True
+        except (ImportError, OSError, AttributeError):
+            created_real_link = False
+    else:
+        try:
+            link_d1.symlink_to(ext_dir, target_is_directory=True)
+            created_real_link = True
+        except OSError:
+            created_real_link = False
+
+    if created_real_link:
+        with pytest.raises(PermissionError):
+            lpmr.load_real_hl_market_snapshot(root=j_root, as_of_utc="2026-06-10T00:00:00Z")
+        try:
+            link_d1.rmdir()
+        except OSError:
+            link_d1.unlink(missing_ok=True)
+
+
+def test_finding22_adv_participation_cap_partial_fills_and_carry_forward(tmp_path: Path) -> None:
+    """Finding #22: Oversized order against thin ADV MUST partially fill up to
+    `max_participation_rate * ADV`, record `partial_fills_count` and `unfilled_notional_usd`,
+    and carry the remaining unfilled delta cleanly into subsequent bars."""
+    cfg = lpmr.MarathonExecutionConfig(max_participation_rate=0.05, live=False)
+    assert cfg.to_dict()["max_participation_rate"] == pytest.approx(0.05)
+
+    tier = lpmr.MarathonTierSpec(
+        tier_id="thin_adv_tier",
+        label="Thin ADV Participation Cap Tier",
+        initial_equity_usd=Decimal("200000.00"),
+        target_vol_ann=0.35,
+        min_vol_ann=0.35,
+        max_vol_ann=0.35,
+        max_gross=2.0,
+        per_coin_cap=0.10,  # 10% of $200k = $20,000 target notional
+        dd_brake_start=-0.15,
+        dd_halt=-0.28,
+    )
+    runner = lpmr.LivePaperMarathonRunner(
+        state_dir=tmp_path / "f22_state",
+        tiers=(tier,),
+        exec_config=cfg,
+        live=False,
+    )
+    book = runner._books[tier.tier_id]
+
+    # THIN trades at $100 with $100,000 ADV -> 5% participation cap = $5,000 (50 units/bar)
+    # Target weight 0.07 * $200,000 = $14,000 (140 units) -> requires 3 bars: 50 + 50 + ~40 units!
+    snap = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars={
+            "THIN": [
+                {"date": "2026-06-01", "o": 100, "h": 100, "l": 100, "c": 100, "v": 1000.0},
+                {"date": "2026-06-02", "o": 100, "h": 100, "l": 100, "c": 100, "v": 1000.0},
+                {"date": "2026-06-03", "o": 100, "h": 100, "l": 100, "c": 100, "v": 1000.0},
+            ]
+        },
+        as_of_utc="2026-06-10T00:00:00Z",
+    )
+    # unit_vol_weights["THIN"] * target_vol_ann(0.35) = 0.07 -> $14,000 target notional
+    dummy_signals = {
+        "active_coins": ("THIN",),
+        "all_bar_coins": ("THIN",),
+        "large_cap_coins": (),
+        "coin_vols_daily": {"THIN": 0.02},
+        "all_coin_vols_daily": {"THIN": 0.02},
+        "coin_adv_usd": {"THIN": 100_000.0},
+        "all_coin_adv_usd": {"THIN": 100_000.0},
+        "unit_vol_weights": {"THIN": 0.20},  # 0.20 * 0.35 = 0.07 target weight
+        "regime_signals": {"mkt_vol_short_ann": 0.35},
+        "pre_net_gross": 0.07,
+        "post_net_gross": 0.07,
+        "netting_efficiency_pct": 0.0,
+    }
+
+    # Bar 1: capped at 50 units ($5,000), leaving 90 units ($9,000) unfilled
+    r1 = runner._step_single_tier(book, snap, "2026-06-01", dummy_signals)
+    assert r1["partial_fills_count"] == 1
+    assert r1["unfilled_notional_usd"] == pytest.approx(9000.0, rel=1e-4)
+    assert r1["fills"][0]["partial_fill"] is True
+    assert r1["fills"][0]["delta_qty"] == pytest.approx(50.0, abs=1e-6)
+    assert r1["fills"][0]["requested_delta_qty"] == pytest.approx(140.0, abs=1e-6)
+    assert r1["positions_qty"]["THIN"] == pytest.approx(50.0, abs=1e-6)
+    assert abs(r1["equity_conservation_residual_usd"]) <= 1e-8
+
+    # Bar 2: carries remainder forward, fills next 50 units -> cumulative 100 units
+    r2 = runner._step_single_tier(book, snap, "2026-06-02", dummy_signals)
+    assert r2["partial_fills_count"] == 1
+    assert r2["unfilled_notional_usd"] > 3900.0
+    assert r2["fills"][0]["partial_fill"] is True
+    assert r2["fills"][0]["delta_qty"] == pytest.approx(50.0, abs=1e-6)
+    assert r2["positions_qty"]["THIN"] == pytest.approx(100.0, abs=1e-6)
+    assert abs(r2["equity_conservation_residual_usd"]) <= 1e-8
+
+    # Bar 3: remaining delta (~39.9 units <= 50 cap) fills completely with 0 partial fills!
+    r3 = runner._step_single_tier(book, snap, "2026-06-03", dummy_signals)
+    assert r3["partial_fills_count"] == 0
+    assert r3["unfilled_notional_usd"] == 0.0
+    assert r3["fills"][0]["partial_fill"] is False
+    assert r3["positions_qty"]["THIN"] > 139.0
+    assert abs(r3["equity_conservation_residual_usd"]) <= 1e-8
+    assert book.partial_fills_count == 2
+    assert book.cum_unfilled_notional_usd > Decimal("12000")

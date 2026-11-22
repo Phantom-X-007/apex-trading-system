@@ -25,24 +25,37 @@ FORMAL MATHEMATICAL SPECIFICATION (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §
 2. Time & Causality Conventions (`docs/GROUND_TRUTH.md` §2)
    - All timestamps are UTC. Daily candles in `data/hl/d1/<COIN>.parquet` are
      open-labelled (`00:00 UTC`); bar `D` closes at `D + 1 day`.
-   - When an explicit `as_of_utc` boundary is provided to the loader, any still-
-     forming bar with `bar_open + 1 day > as_of_utc` is dropped.
-   - Hourly funding rates (`data/hl/funding_recent/<COIN>.parquet`, column `rate`)
-     are grouped by UTC day `floor('D')` (`GROUND_TRUTH.md` §2):
+   - Mandatory closed-bar rule on BOTH parquet and prebuilt/synthetic snapshots:
+     any still-forming bar with `bar_open + 1 day > as_of_utc` is dropped or
+     rejected (never checkpointed); when `as_of_utc` is omitted in live/tick/CLI
+     mode, it defaults to the current UTC boundary and enforces `<= 48h`
+     freshness (`MAX_DATA_AGE_H = 48.0`, `GROUND_TRUTH.md` §2).
+   - Hourly funding rates (`data/hl/funding_recent/<COIN>.parquet` merged with
+     `data/hl/live/funding/<COIN>.parquet`, column `rate`) are concatenated at
+     raw timestamp granularity and deduplicated (`keep='last'` on exact
+     timestamps via stable sort) BEFORE daily aggregation, so partial live
+     files never wipe archived hours. Each hourly settlement stamped `T` covers
+     the 1h interval just ended `(T - 1h, T]` (`GROUND_TRUTH.md` §2), assigned
+     to UTC day `(T - 1ns).floor('D')` so `00:00:00 UTC` belongs to the day
+     just completed:
        * Realized settlement sum: `F_{t, i} = sum_{h in day t} rate_{h, i}`
        * Annualized signal rate:  `f_ann_{t, i} = mean_{h in day t}(rate_{h, i}) * 24 * 365`
-   - Minute perp premium (`data/hl/premium_m/<COIN>.parquet`, column `p`) is
-     aggregated per UTC day `floor('D')` as the arithmetic mean of finite prints
-     within day `t`.
+   - Minute perp premium (`data/hl/premium_m/<COIN>.parquet` merged with
+     `data/hl/live/premium/<COIN>.parquet`, column `p`) is likewise merged and
+     deduplicated at raw timestamp granularity (`keep='last'`) BEFORE taking
+     the daily arithmetic mean of finite prints per UTC day `floor('D')`.
    - Strict causal step at bar index `t`:
-       * Existing positions `q_{t-1, i}` earn bar `t` price MTM and bar `t`
-         funding settlement (`-q_{t-1, i} * C_{t, i} * F_{t, i}`: long pays
-         positive rate, short receives positive rate).
+       * Existing positions `q_{t-1, i}` are marked to market and accrue funding
+         across the UNION of `held_coins | active_entry_coins` (`-q_{t-1, i} *
+         C_{t, i} * F_{t, i}`: long pays positive rate, short receives positive
+         rate). Any held coin that exits the Top-40 entry universe gets target
+         weight `0.0` while its risk-reducing exit remains 100% eligible.
        * All alpha signals, volatility/ADV estimates, large-cap rankings, regime
          features, and target weights `w_{t, i}` are computed EXCLUSIVELY from
          bars `0 .. t` (NEVER reading any index `> t`).
        * Rebalancing executes at close of bar `t` with realistic non-mid adverse
-         fills; resulting positions `q_{t, i}` are carried into bar `t + 1`.
+         fills capped by `max_participation_rate * ADV` (carrying any unfilled
+         remainder cleanly into bar `t + 1`).
 
 3. Five Orthogonal Causal Alpha Sleeves (Unit-Gross Normalized)
    For every active coin `i` at bar `t` with causal trailing daily vol `sigma_{t, i}`
@@ -92,15 +105,21 @@ FORMAL MATHEMATICAL SPECIFICATION (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §
      holds with `|residual| == 0` on every tick and cumulatively.
 
 6. Durable Persistence & Tamper-Evident SHA-256 Hash Chain
-   - Atomic `fsutil.write_durable` checkpoint (`marathon_state.json` + `.bak`),
-     summary (`marathon_summary.json` + `.bak`), and fsync'd append-only journal
-     (`marathon_journal.jsonl`) with pre-append head alignment and full rollback
-     on I/O error.
+   - Exclusive OS file lock (`.marathon.lock`) + contained-regular-path guard
+     rejecting symlinks, NTFS reparse points, and `state/mainnet` traversal on
+     every artifact and parquet path.
+   - Append-only fsync'd SHA-256 hash-chained journal (`marathon_journal.jsonl`)
+     is the single authoritative commit record (written FIRST with exact byte
+     truncation rollback on failure); checkpoint (`marathon_state.json`) is
+     written atomically AFTER journal commit and reconciled against the journal
+     tail on restart; summary (`marathon_summary.json`) is written LAST as a
+     regenerable projection whose failure never rolls back committed state.
 ================================================================================
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
@@ -109,7 +128,8 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+import stat
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from apex import fsutil
 
@@ -129,6 +149,10 @@ DEFAULT_MARATHON_STATE_DIR: Path = Path("state") / "paper" / "live_marathon"
 STATE_FILENAME: str = "marathon_state.json"
 JOURNAL_FILENAME: str = "marathon_journal.jsonl"
 SUMMARY_FILENAME: str = "marathon_summary.json"
+LOCK_FILENAME: str = ".marathon.lock"
+
+MAX_DATA_AGE_H: float = 48.0
+DEFAULT_MAX_PARTICIPATION_RATE: float = 0.05
 
 DAYS_PER_YEAR: float = 365.0
 SQRT_DAYS_PER_YEAR: float = math.sqrt(DAYS_PER_YEAR)
@@ -196,31 +220,226 @@ def _has_state_mainnet_segment(parts: Sequence[str]) -> bool:
     return False
 
 
+def _is_symlink_or_reparse(path: Path) -> bool:
+    """Return True if `path` is a symlink or Windows NTFS reparse point (junction/symlink)."""
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(st, "st_file_attributes", 0) & reparse_attr:
+        return True
+    return False
+
+
+def _assert_not_state_mainnet(path: Path, raw_label: Optional[str] = None) -> None:
+    resolved = path.expanduser().resolve(strict=False)
+    mainnet_root = (_REPO_ROOT / "state" / "mainnet").resolve(strict=False)
+    raw_parts = Path(raw_label).parts if raw_label is not None else path.parts
+    lexical_parts = Path(os.path.normpath(raw_label if raw_label is not None else str(path))).parts
+    if (
+        _has_state_mainnet_segment(raw_parts)
+        or _has_state_mainnet_segment(lexical_parts)
+        or _has_state_mainnet_segment(resolved.parts)
+        or resolved == mainnet_root
+        or mainnet_root in resolved.parents
+    ):
+        raise PermissionError(
+            f"fail-closed: LivePaperMarathonRunner strictly refuses path under state/mainnet "
+            f"(got {raw_label or str(path)!r} -> {str(resolved)!r})"
+        )
+
+
 def validate_marathon_state_dir(state_dir: Union[str, Path]) -> Path:
-    """Canonicalize `state_dir` and strictly refuse any path under `state/mainnet`."""
+    """Canonicalize `state_dir` and strictly refuse symlinks/reparse points or `state/mainnet`."""
     if state_dir is None or isinstance(state_dir, bool):
         raise ValueError("state_dir must be a valid non-empty filesystem path")
     raw_str = str(state_dir).strip()
     if not raw_str:
         raise ValueError("state_dir must not be empty")
 
-    raw_path = Path(raw_str)
-    lexical_norm = Path(os.path.normpath(raw_str))
-    resolved = raw_path.expanduser().resolve(strict=False)
-    mainnet_root = (_REPO_ROOT / "state" / "mainnet").resolve(strict=False)
-
-    if (
-        _has_state_mainnet_segment(raw_path.parts)
-        or _has_state_mainnet_segment(lexical_norm.parts)
-        or _has_state_mainnet_segment(resolved.parts)
-        or resolved == mainnet_root
-        or mainnet_root in resolved.parents
-    ):
+    raw_path = Path(raw_str).expanduser()
+    _assert_not_state_mainnet(raw_path, raw_label=raw_str)
+    if _is_symlink_or_reparse(raw_path):
         raise PermissionError(
-            f"fail-closed: LivePaperMarathonRunner strictly refuses state_dir under state/mainnet "
-            f"(got {raw_str!r} -> {str(resolved)!r})"
+            f"fail-closed: LivePaperMarathonRunner refuses symlink/reparse state_dir ({raw_str!r})"
         )
+    resolved = raw_path.resolve(strict=False)
+    _assert_not_state_mainnet(resolved, raw_label=raw_str)
     return resolved
+
+
+def _assert_contained_regular_path(
+    base_dir: Union[str, Path],
+    target_path: Union[str, Path],
+    *,
+    allow_missing: bool = True,
+    allow_dir: bool = False,
+) -> Path:
+    """Verify `target_path` is strictly contained in `base_dir`, not a symlink/reparse point,
+    not under `state/mainnet`, and (when present) a regular file (or directory if `allow_dir=True`).
+    """
+    if base_dir is None or isinstance(base_dir, bool):
+        raise ValueError("base_dir must be a valid filesystem path")
+    if target_path is None or isinstance(target_path, bool):
+        raise ValueError("target_path must be a valid filesystem path")
+
+    base_raw = Path(base_dir).expanduser()
+    if _is_symlink_or_reparse(base_raw):
+        raise PermissionError(
+            f"fail-closed: base directory is a symlink/reparse point ({str(base_raw)!r})"
+        )
+    base_resolved = base_raw.resolve(strict=False)
+    _assert_not_state_mainnet(base_resolved)
+
+    target_raw = Path(target_path).expanduser()
+    raw_target_str = str(target_path)
+    _assert_not_state_mainnet(target_raw, raw_label=raw_target_str)
+    if not target_raw.is_absolute():
+        target_cand = base_raw / target_raw
+    else:
+        target_cand = target_raw
+
+    # Check target itself immediately (catches symlinks, dangling symlinks, and NTFS junctions)
+    if _is_symlink_or_reparse(target_cand):
+        raise PermissionError(
+            f"fail-closed: symlink or reparse point refused at {str(target_cand)!r}"
+        )
+
+    # Check every ancestor between base_dir and target_cand for intermediate symlinks/junctions
+    for root_anchor in (base_raw, base_resolved):
+        try:
+            rel_parts = target_cand.relative_to(root_anchor).parts
+        except ValueError:
+            rel_parts = ()
+        if rel_parts:
+            cur = root_anchor
+            for part in rel_parts:
+                if part == "..":
+                    raise PermissionError(
+                        f"fail-closed: path traversal '..' refused in {raw_target_str!r}"
+                    )
+                cur = cur / part
+                if _is_symlink_or_reparse(cur):
+                    raise PermissionError(
+                        f"fail-closed: symlink or reparse point ancestor refused at {str(cur)!r}"
+                    )
+
+    resolved_target = target_cand.resolve(strict=False)
+    _assert_not_state_mainnet(resolved_target, raw_label=raw_target_str)
+
+    try:
+        rel_resolved = resolved_target.relative_to(base_resolved)
+    except ValueError as exc:
+        raise PermissionError(
+            f"fail-closed: path {raw_target_str!r} resolves outside {str(base_resolved)!r} "
+            f"(resolved={str(resolved_target)!r})"
+        ) from exc
+
+    if not allow_dir and (resolved_target == base_resolved or not rel_resolved.parts):
+        raise PermissionError(
+            f"fail-closed: expected child file strictly inside {str(base_resolved)!r} "
+            f"(got {raw_target_str!r})"
+        )
+
+    try:
+        st = os.lstat(target_cand)
+    except FileNotFoundError:
+        if not allow_missing:
+            raise
+        return resolved_target
+
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"fail-closed: symlink refused at {str(target_cand)!r}")
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if getattr(st, "st_file_attributes", 0) & reparse_attr:
+        raise PermissionError(f"fail-closed: reparse point refused at {str(target_cand)!r}")
+    if allow_dir:
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise PermissionError(
+                f"fail-closed: non-regular filesystem entry refused at {str(target_cand)!r}"
+            )
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(
+                f"fail-closed: expected regular file at {str(target_cand)!r}"
+            )
+    return resolved_target
+
+
+@contextlib.contextmanager
+def _marathon_state_lock(state_dir: Path) -> Iterator[None]:
+    """Acquire an exclusive OS file lock inside `state_dir` before mutating persistence."""
+    resolved_dir = validate_marathon_state_dir(state_dir)
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved_dir / LOCK_FILENAME
+    _assert_contained_regular_path(resolved_dir, lock_path, allow_missing=True)
+    with open(lock_path, "a+b") as lock_fh:
+        if lock_fh.tell() == 0:
+            lock_fh.write(b"0")
+            lock_fh.flush()
+        lock_fh.seek(0)
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                lock_fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt  # noqa: PLC0415
+
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl  # noqa: PLC0415
+
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def _utc_now() -> datetime:
+    """Explicit UTC wall-clock helper (used ONLY in I/O and tick entrypoints, never pure math)."""
+    return datetime.now(timezone.utc)
+
+
+def _read_strict_json_with_bak(base_dir: Path, path: Path) -> Dict[str, Any]:
+    """Read a strict RFC-8259 JSON object from `path` (falling back to `.bak`), verifying containment."""
+    _assert_contained_regular_path(base_dir, path, allow_missing=False)
+    bak_path = path.with_name(path.name + fsutil.BAK)
+    _assert_contained_regular_path(base_dir, bak_path, allow_missing=True)
+
+    main_err: Optional[Exception] = None
+    try:
+        raw = path.read_bytes()
+        doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_const)
+        if not isinstance(doc, dict):
+            raise ValueError(f"expected JSON object in {path}")
+        return doc
+    except (OSError, ValueError, TypeError) as exc:
+        main_err = exc
+
+    if bak_path.exists():
+        _assert_contained_regular_path(base_dir, bak_path, allow_missing=False)
+        raw_bak = bak_path.read_bytes()
+        doc_bak = json.loads(raw_bak.decode("utf-8"), parse_constant=_reject_non_finite_const)
+        if not isinstance(doc_bak, dict):
+            raise ValueError(f"expected JSON object in {bak_path}")
+        return doc_bak
+
+    raise ValueError(f"corrupt or unreadable JSON file at {path}: {main_err}") from main_err
 
 
 def _is_forbidden_secret_path(path: Path) -> bool:
@@ -555,10 +774,11 @@ class MarathonExecutionConfig:
     maker_share: float = 0.0  # 0.0 => 100% taker (4.5 bp), matching testnet observation
     fee_schedule_verified: bool = FEE_SCHEDULE_VERIFIED
 
-    # Almgren-Chriss temporary size impact
+    # Almgren-Chriss temporary size impact & single-bar ADV participation cap
     ac_impact_coeff: float = 0.15
     adv_floor_usd: float = 250_000.0
     max_impact_bp: float = 80.0
+    max_participation_rate: float = DEFAULT_MAX_PARTICIPATION_RATE
     cost_multiplier: float = 1.0
 
     # Order / venue rules (GROUND_TRUTH.md §1.1, §4)
@@ -605,6 +825,11 @@ class MarathonExecutionConfig:
                 raise ValueError(f"{fname} must be finite and >= 0, got {val!r}")
         if not (0.0 <= float(self.maker_share) <= 1.0):
             raise ValueError(f"maker_share must be in [0, 1], got {self.maker_share!r}")
+        mpr = float(self.max_participation_rate)
+        if not math.isfinite(mpr) or not (0.0 < mpr <= 1.0):
+            raise ValueError(
+                f"max_participation_rate must be finite and in (0, 1], got {self.max_participation_rate!r}"
+            )
         if not (0.0 < float(self.maintenance_margin_rate) < 0.5):
             raise ValueError("maintenance_margin_rate must be in (0, 0.5)")
         if not (0.0 < float(self.max_margin_utilization) <= 1.0):
@@ -641,6 +866,7 @@ class MarathonExecutionConfig:
                 "max_impact_bp": self.max_impact_bp,
                 "max_margin_utilization": self.max_margin_utilization,
                 "max_open_slippage_bp": self.max_open_slippage_bp,
+                "max_participation_rate": self.max_participation_rate,
                 "min_margin_buffer": self.min_margin_buffer,
                 "min_order_usd": self.min_order_usd,
                 "min_warmup_bars": int(self.min_warmup_bars),
@@ -708,6 +934,135 @@ def _validate_ohlcv_bar(raw: Mapping[str, Any], coin: str, date_str: str) -> Opt
     return {"o": o, "h": h, "l": l, "c": c, "v": v}
 
 
+def _bar_close_utc(date_str: str) -> datetime:
+    """UTC close boundary (`bar_open + 1 day`) for an open-labelled daily UTC bar."""
+    d_norm = _parse_utc_date_str(date_str, "bar_date")
+    return datetime.strptime(d_norm, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)
+
+
+def _check_bar_closed_and_fresh(
+    bar_date: str,
+    as_of_dt: datetime,
+    *,
+    enforce_freshness: bool = False,
+    max_data_age_h: float = MAX_DATA_AGE_H,
+) -> float:
+    """Validate that `bar_date` is closed (`bar_open + 1d <= as_of_dt`) and optionally fresh.
+
+    Returns `data_age_h = (as_of_dt - bar_close).total_seconds() / 3600.0`.
+    Raises `ValueError` on forming bar (`bar_close > as_of_dt`) or stale bar (`age > max_data_age_h`).
+    """
+    bar_close = _bar_close_utc(bar_date)
+    if bar_close > as_of_dt:
+        raise ValueError(
+            f"fail-closed: cannot checkpoint forming daily bar {bar_date!r} "
+            f"(bar_close={bar_close.isoformat()} > as_of_utc={as_of_dt.isoformat()})"
+        )
+    data_age_h = (as_of_dt - bar_close).total_seconds() / 3600.0
+    if enforce_freshness:
+        if not math.isfinite(max_data_age_h) or max_data_age_h <= 0.0:
+            raise ValueError(f"max_data_age_h must be finite and > 0, got {max_data_age_h!r}")
+        if data_age_h > float(max_data_age_h):
+            raise ValueError(
+                f"fail-closed: stale daily bar {bar_date!r} "
+                f"(data_age_h={data_age_h:.2f} > max_data_age_h={float(max_data_age_h):.2f})"
+            )
+    return data_age_h
+
+
+def _filter_snapshot_as_of(
+    snapshot: HLMarketSnapshot,
+    as_of_dt: datetime,
+    coins: Optional[Sequence[str]] = None,
+    max_bars: Optional[int] = None,
+) -> HLMarketSnapshot:
+    """Enforce mandatory closed-bar (`bar_open + 1d <= as_of_dt`) filter on ANY HLMarketSnapshot."""
+    if max_bars is not None and (isinstance(max_bars, bool) or int(max_bars) <= 0):
+        raise ValueError(f"max_bars must be a positive int, got {max_bars!r}")
+    if not snapshot.available or snapshot.n_bars == 0:
+        return snapshot
+
+    warnings: List[str] = list(snapshot.warnings)
+    coin_filter = {str(c).strip().upper() for c in coins if str(c).strip()} if coins is not None else None
+
+    closed_dates: List[str] = []
+    dropped_forming: List[str] = []
+    for raw_d in snapshot.dates:
+        d_str = _parse_utc_date_str(raw_d, "snapshot.date")
+        if _bar_close_utc(d_str) <= as_of_dt:
+            closed_dates.append(d_str)
+        else:
+            dropped_forming.append(d_str)
+
+    if dropped_forming:
+        warnings.append(
+            f"closed_bar_guard: dropped {len(dropped_forming)} forming bar(s) > as_of_utc "
+            f"{as_of_dt.isoformat()}: {dropped_forming}"
+        )
+
+    sorted_dates = sorted(set(closed_dates))
+    if max_bars is not None:
+        sorted_dates = sorted_dates[-int(max_bars) :]
+    keep_dates = set(sorted_dates)
+
+    ohlcv: Dict[str, Dict[str, Dict[str, float]]] = {}
+    funding_sum: Dict[str, Dict[str, float]] = {}
+    funding_hourly_mean: Dict[str, Dict[str, float]] = {}
+    premium: Dict[str, Dict[str, float]] = {}
+
+    for coin in sorted(snapshot.coins):
+        c_up = str(coin).strip().upper()
+        if coin_filter is not None and c_up not in coin_filter:
+            continue
+        c_bars_raw = snapshot.ohlcv.get(coin) or {}
+        c_bars = {d: dict(v) for d, v in c_bars_raw.items() if d in keep_dates}
+        if not c_bars:
+            continue
+        ohlcv[c_up] = c_bars
+        funding_sum[c_up] = {
+            d: float(v) for d, v in (snapshot.funding_sum.get(coin) or {}).items() if d in keep_dates
+        }
+        funding_hourly_mean[c_up] = {
+            d: float(v)
+            for d, v in (snapshot.funding_hourly_mean.get(coin) or {}).items()
+            if d in keep_dates
+        }
+        premium[c_up] = {
+            d: float(v) for d, v in (snapshot.premium.get(coin) or {}).items() if d in keep_dates
+        }
+
+    # Recompute exact date union present across remaining coins
+    present_dates = sorted({d for c_bars in ohlcv.values() for d in c_bars.keys()})
+    sorted_coins = tuple(sorted(ohlcv.keys()))
+    if not present_dates or not sorted_coins:
+        return HLMarketSnapshot(
+            dates=(),
+            coins=(),
+            ohlcv={},
+            funding_sum={},
+            funding_hourly_mean={},
+            premium={},
+            available=False,
+            data_source=snapshot.data_source,
+            reason="no_valid_closed_bars",
+            hl_shadow_meta=dict(snapshot.hl_shadow_meta),
+            warnings=tuple(warnings),
+        )
+    return HLMarketSnapshot(
+        dates=tuple(present_dates),
+        coins=sorted_coins,
+        ohlcv=ohlcv,
+        funding_sum=funding_sum,
+        funding_hourly_mean=funding_hourly_mean,
+        premium=premium,
+        available=True,
+        data_source=snapshot.data_source,
+        reason=snapshot.reason,
+        hl_shadow_meta=dict(snapshot.hl_shadow_meta),
+        warnings=tuple(warnings),
+    )
+
+
 def _parse_synthetic_bars_snapshot(
     synthetic_bars: Union[HLMarketSnapshot, Mapping[str, Any]],
     coins: Optional[Sequence[str]] = None,
@@ -715,8 +1070,14 @@ def _parse_synthetic_bars_snapshot(
     as_of_dt: Optional[datetime] = None,
 ) -> HLMarketSnapshot:
     """Build an `HLMarketSnapshot` from pure-Python dict fixtures (zero disk I/O, zero pandas)."""
+    effective_as_of = as_of_dt if as_of_dt is not None else _utc_now()
     if isinstance(synthetic_bars, HLMarketSnapshot):
-        return synthetic_bars
+        return _filter_snapshot_as_of(
+            snapshot=synthetic_bars,
+            as_of_dt=effective_as_of,
+            coins=coins,
+            max_bars=max_bars,
+        )
     if not isinstance(synthetic_bars, Mapping):
         raise TypeError(f"synthetic_bars must be Mapping or HLMarketSnapshot, got {type(synthetic_bars).__name__}")
 
@@ -768,10 +1129,9 @@ def _parse_synthetic_bars_snapshot(
             except ValueError:
                 warnings.append(f"synthetic:{coin}: dropped row with invalid date {raw_date!r}")
                 continue
-            if as_of_dt is not None:
-                bar_close = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)
-                if bar_close > as_of_dt:
-                    continue
+            if _bar_close_utc(d_str) > effective_as_of:
+                warnings.append(f"synthetic:{coin}:{d_str}: dropped forming bar > as_of_utc")
+                continue
             bar = _validate_ohlcv_bar(row, coin, d_str)
             if bar is None:
                 warnings.append(f"synthetic:{coin}:{d_str}: dropped invalid/non-finite OHLCV")
@@ -808,10 +1168,8 @@ def _parse_synthetic_bars_snapshot(
                 except (ValueError, TypeError):
                     continue
                 if math.isfinite(f_val):
-                    if as_of_dt is not None:
-                        bar_close = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)
-                        if bar_close > as_of_dt:
-                            continue
+                    if _bar_close_utc(d_str) > effective_as_of:
+                        continue
                     clamped = max(-_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_val))
                     coin_f_sum[d_str] = clamped
                     coin_f_mean[d_str] = clamped / 24.0
@@ -824,10 +1182,8 @@ def _parse_synthetic_bars_snapshot(
                 except (ValueError, TypeError):
                     continue
                 if math.isfinite(p_val):
-                    if as_of_dt is not None:
-                        bar_close = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)
-                        if bar_close > as_of_dt:
-                            continue
+                    if _bar_close_utc(d_str) > effective_as_of:
+                        continue
                     coin_prem[d_str] = p_val
 
         if coin_bars:
@@ -884,12 +1240,18 @@ def _parse_synthetic_bars_snapshot(
 def _read_hl_shadow_metadata_readonly(root: Path) -> Dict[str, Any]:
     """Optional read-only inspection of `state/fund/hl_shadow/*targets*.json` (never required)."""
     shadow_dir = root / "state" / "fund" / "hl_shadow"
-    if not shadow_dir.is_dir() or shadow_dir.is_symlink():
+    if _is_symlink_or_reparse(shadow_dir):
+        _assert_contained_regular_path(root, shadow_dir, allow_missing=True, allow_dir=True)
+    if not shadow_dir.exists():
+        return {"present": False, "files": {}}
+    _assert_contained_regular_path(root, shadow_dir, allow_missing=False, allow_dir=True)
+    if not shadow_dir.is_dir():
         return {"present": False, "files": {}}
     files_info: Dict[str, Any] = {}
     for p in sorted(shadow_dir.glob("*targets*.json")):
-        if not p.is_file() or p.is_symlink() or _is_forbidden_secret_path(p):
+        if _is_forbidden_secret_path(p):
             continue
+        _assert_contained_regular_path(root, p, allow_missing=False, allow_dir=False)
         try:
             raw = p.read_text(encoding="utf-8")
             doc = json.loads(raw, parse_constant=_reject_non_finite_const)
@@ -919,16 +1281,16 @@ def load_real_hl_market_snapshot(
     """Strictly read-only loader for real PC `data/hl` parquets with pure-dict fallback.
 
     Reads (strictly read-only, lazy pandas/pyarrow):
-      - `data/hl/d1/<COIN>.parquet`: DatetimeIndex + columns `['o', 'h', 'l', 'c', 'v']`
-      - `data/hl/funding_recent/<COIN>.parquet`: DatetimeIndex + column `['rate']`
-      - `data/hl/premium_m/<COIN>.parquet`: DatetimeIndex + column `['p']`
+      - `data/hl/d1/<COIN>.parquet` (+ `data/hl/live/d1/<COIN>.parquet`): DatetimeIndex + `['o','h','l','c','v']`
+      - `data/hl/funding_recent/<COIN>.parquet` (+ `data/hl/live/funding/<COIN>.parquet`): raw hourly `['rate']`
+      - `data/hl/premium_m/<COIN>.parquet` (+ `data/hl/live/premium/<COIN>.parquet`): raw minute `['p']`
       - Optional `state/fund/hl_shadow/*targets*.json` (read-only metadata if present)
 
     Never mutates disk, never performs network calls, and never opens secrets or
-    `state/mainnet`. Returns `HLMarketSnapshot(available=False, ...)` cleanly
-    when `data/hl/d1` is missing or empty (fail-closed).
+    `state/mainnet`. Always enforces the closed-bar rule (`bar_open + 1 day <= as_of_utc`,
+    defaulting `as_of_utc` to current UTC when omitted) and refuses symlinks/reparse points.
     """
-    as_of_dt = _parse_utc_datetime(as_of_utc, "as_of_utc") if as_of_utc is not None else None
+    as_of_dt = _parse_utc_datetime(as_of_utc, "as_of_utc") if as_of_utc is not None else _utc_now()
 
     if synthetic_bars is not None:
         return _parse_synthetic_bars_snapshot(
@@ -943,9 +1305,11 @@ def load_real_hl_market_snapshot(
     if max_coins is not None and (isinstance(max_coins, bool) or int(max_coins) <= 0):
         raise ValueError(f"max_coins must be a positive int, got {max_coins!r}")
 
-    root_path = Path(root).expanduser().resolve(strict=False)
-    if _has_state_mainnet_segment(root_path.parts):
-        raise PermissionError(f"fail-closed: refusing to read under state/mainnet ({root_path})")
+    root_raw = Path(root).expanduser()
+    if _is_symlink_or_reparse(root_raw):
+        raise PermissionError(f"fail-closed: refusing symlink/reparse root ({root_raw})")
+    root_path = root_raw.resolve(strict=False)
+    _assert_not_state_mainnet(root_path, raw_label=str(root))
 
     hl_dir = root_path / "data" / "hl"
     d1_dir = hl_dir / "d1"
@@ -955,10 +1319,17 @@ def load_real_hl_market_snapshot(
     premium_dir = hl_dir / "premium_m"
     live_premium_dir = hl_dir / "live" / "premium"
 
+    if hl_dir.exists() or _is_symlink_or_reparse(hl_dir):
+        _assert_contained_regular_path(root_path, hl_dir, allow_missing=False, allow_dir=True)
+
     hl_shadow_meta = _read_hl_shadow_metadata_readonly(root_path) if include_hl_shadow else {}
 
-    has_d1 = d1_dir.is_dir() and not d1_dir.is_symlink()
-    has_live_d1 = live_d1_dir.is_dir() and not live_d1_dir.is_symlink()
+    for cand_dir in (d1_dir, live_d1_dir):
+        if cand_dir.exists() or _is_symlink_or_reparse(cand_dir):
+            _assert_contained_regular_path(root_path, cand_dir, allow_missing=False, allow_dir=True)
+
+    has_d1 = d1_dir.is_dir()
+    has_live_d1 = live_d1_dir.is_dir()
     if not has_d1 and not has_live_d1:
         return HLMarketSnapshot(
             dates=(),
@@ -975,20 +1346,25 @@ def load_real_hl_market_snapshot(
         )
 
     # Collect per-coin source paths from both archived `data/hl/d1` and live `data/hl/live/d1`
+    wanted_filter = (
+        {str(c).strip().upper() for c in coins if str(c).strip()}
+        if coins is not None
+        else None
+    )
     coin_sources: Dict[str, List[Path]] = {}
     for src_dir in (d1_dir, live_d1_dir):
-        if not src_dir.is_dir() or src_dir.is_symlink():
+        if not src_dir.is_dir():
             continue
         for p in sorted(src_dir.glob("*.parquet")):
-            if p.is_file() and not p.is_symlink() and not _is_forbidden_secret_path(p):
-                c_key = p.stem.upper()
-                coin_sources.setdefault(c_key, []).append(p)
+            c_key = p.stem.upper()
+            if wanted_filter is not None and c_key not in wanted_filter:
+                continue
+            if _is_forbidden_secret_path(p):
+                continue
+            _assert_contained_regular_path(root_path, p, allow_missing=False, allow_dir=False)
+            coin_sources.setdefault(c_key, []).append(p)
 
     coin_keys = sorted(coin_sources.keys())
-    if coins is not None:
-        wanted = {str(c).strip().upper() for c in coins if str(c).strip()}
-        coin_keys = [c for c in coin_keys if c in wanted]
-
     if max_coins is not None:
         coin_keys = coin_keys[: int(max_coins)]
 
@@ -1027,7 +1403,17 @@ def load_real_hl_market_snapshot(
 
     def _to_utc_index(idx: Any) -> Any:
         dt_idx = pd.to_datetime(idx, utc=True, errors="coerce")
+        if hasattr(dt_idx, "as_unit"):
+            try:
+                dt_idx = dt_idx.as_unit("ns")
+            except (ValueError, TypeError):
+                pass
         return dt_idx
+
+    # Validate optional funding/premium directories up front if they exist or are symlinks
+    for opt_dir in (funding_dir, live_funding_dir, premium_dir, live_premium_dir):
+        if opt_dir.exists() or _is_symlink_or_reparse(opt_dir):
+            _assert_contained_regular_path(root_path, opt_dir, allow_missing=False, allow_dir=True)
 
     ohlcv: Dict[str, Dict[str, Dict[str, float]]] = {}
     funding_sum: Dict[str, Dict[str, float]] = {}
@@ -1036,7 +1422,7 @@ def load_real_hl_market_snapshot(
     all_dates: set[str] = set()
     warnings: List[str] = []
 
-    as_of_pd = pd.Timestamp(as_of_dt) if as_of_dt is not None else None
+    as_of_pd = pd.Timestamp(as_of_dt)
 
     for coin in coin_keys:
         src_paths = coin_sources[coin]
@@ -1044,6 +1430,7 @@ def load_real_hl_market_snapshot(
         coin_bars: Dict[str, Dict[str, float]] = {}
         prev_close: Optional[float] = None
         for p_d1 in src_paths:
+            _assert_contained_regular_path(root_path, p_d1, allow_missing=False, allow_dir=False)
             try:
                 df = pd.read_parquet(p_d1)
             except Exception as exc:
@@ -1059,12 +1446,11 @@ def load_real_hl_market_snapshot(
             valid_ts_mask = ~dt_idx.isna()
             df = df.loc[valid_ts_mask].copy()
             df.index = dt_idx[valid_ts_mask]
-            df = df.sort_index()
+            df = df.sort_index(kind="mergesort")
             df = df[~df.index.duplicated(keep="last")]
 
-            # Closed-bar rule (GROUND_TRUTH.md §2): daily bar labelled D closes at D + 1 day.
-            if as_of_pd is not None:
-                df = df.loc[(df.index + pd.Timedelta(days=1)) <= as_of_pd]
+            # Mandatory closed-bar rule (GROUND_TRUTH.md §2): daily bar labelled D closes at D + 1 day.
+            df = df.loc[(df.index + pd.Timedelta(days=1)) <= as_of_pd]
             if df.empty:
                 continue
 
@@ -1088,79 +1474,123 @@ def load_real_hl_market_snapshot(
             continue
         ohlcv[coin] = coin_bars
 
-        # Load matching funding_recent/<COIN>.parquet AND live/funding/<COIN>.parquet (live overlays archive)
+        # Merge raw timestamped observations from archive (`funding_recent`) + live (`live/funding`)
+        # BEFORE daily aggregation (keep="last" on exact timestamps via stable sort) so partial
+        # live files NEVER wipe archived hours, and assign settlements to the interval just ended
+        # (`(ts - 1ns).floor("D")` so midnight 00:00 UTC belongs to the day just completed,
+        # per `docs/GROUND_TRUTH.md` §2).
         coin_f_sum: Dict[str, float] = {}
         coin_f_mean: Dict[str, float] = {}
+        raw_funding_parts: List[Any] = []
         for f_dir in (funding_dir, live_funding_dir):
-            if not f_dir.is_dir() or f_dir.is_symlink():
+            if not f_dir.is_dir():
                 continue
             p_fund = f_dir / f"{stem_hint}.parquet"
-            if not p_fund.is_file():
+            if not (p_fund.exists() or _is_symlink_or_reparse(p_fund)):
                 p_fund = f_dir / f"{coin}.parquet"
-            if p_fund.is_file() and not p_fund.is_symlink() and not _is_forbidden_secret_path(p_fund):
-                try:
-                    fdf = pd.read_parquet(p_fund)
-                    if fdf is not None and not fdf.empty and "rate" in fdf.columns:
-                        f_idx = _to_utc_index(fdf.index)
-                        f_mask = ~f_idx.isna()
-                        fdf = fdf.loc[f_mask].copy()
-                        fdf.index = f_idx[f_mask]
-                        fdf = fdf.sort_index()
-                        fdf = fdf[~fdf.index.duplicated(keep="last")]
-                        if as_of_pd is not None:
-                            fdf = fdf.loc[fdf.index <= as_of_pd]
-                        rates = pd.to_numeric(fdf["rate"], errors="coerce")
-                        rates = rates.replace([float("inf"), float("-inf")], float("nan")).dropna()
-                        if not rates.empty:
-                            rates = rates.clip(lower=-_HL_MAX_HOURLY_FUNDING_ABS, upper=_HL_MAX_HOURLY_FUNDING_ABS)
-                            day_keys = rates.index.floor("D")
-                            grouped_sum = rates.groupby(day_keys).sum()
-                            grouped_mean = rates.groupby(day_keys).mean()
-                            for ts_day, f_sum_val in grouped_sum.items():
-                                d_str = ts_day.strftime("%Y-%m-%d")
-                                f_sum_f = float(f_sum_val)
-                                f_mean_f = float(grouped_mean.loc[ts_day])
-                                if math.isfinite(f_sum_f) and math.isfinite(f_mean_f):
-                                    coin_f_sum[d_str] = max(
-                                        -_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_sum_f)
-                                    )
-                                    coin_f_mean[d_str] = f_mean_f
-                except Exception as exc:
-                    warnings.append(f"funding:{coin}: read error ({exc})")
+            if not (p_fund.exists() or _is_symlink_or_reparse(p_fund)):
+                continue
+            if _is_forbidden_secret_path(p_fund):
+                continue
+            _assert_contained_regular_path(root_path, p_fund, allow_missing=False, allow_dir=False)
+            try:
+                fdf = pd.read_parquet(p_fund)
+                if fdf is not None and not fdf.empty and "rate" in fdf.columns:
+                    f_idx = _to_utc_index(fdf.index)
+                    f_mask = ~f_idx.isna()
+                    fdf = fdf.loc[f_mask].copy()
+                    fdf.index = f_idx[f_mask]
+                    fdf = fdf.sort_index(kind="mergesort")
+                    fdf = fdf[~fdf.index.duplicated(keep="last")]
+                    fdf = fdf.loc[fdf.index <= as_of_pd]
+                    rates = pd.to_numeric(fdf["rate"], errors="coerce")
+                    rates = rates.replace([float("inf"), float("-inf")], float("nan")).dropna()
+                    if not rates.empty:
+                        rates = rates.clip(
+                            lower=-_HL_MAX_HOURLY_FUNDING_ABS,
+                            upper=_HL_MAX_HOURLY_FUNDING_ABS,
+                        )
+                        raw_funding_parts.append(rates)
+            except Exception as exc:
+                warnings.append(f"funding:{coin}: read error ({exc})")
+
+        if raw_funding_parts:
+            merged_rates = (
+                raw_funding_parts[0]
+                if len(raw_funding_parts) == 1
+                else pd.concat(raw_funding_parts)
+            )
+            # Stable sort preserves archive-before-live order on equal timestamps so live wins
+            merged_rates = merged_rates.sort_index(kind="mergesort")
+            merged_rates = merged_rates[~merged_rates.index.duplicated(keep="last")]
+            if not merged_rates.empty:
+                day_keys = (merged_rates.index - pd.Timedelta(nanoseconds=1)).floor("D")
+                grouped_sum = merged_rates.groupby(day_keys).sum()
+                grouped_mean = merged_rates.groupby(day_keys).mean()
+                for ts_day, f_sum_val in grouped_sum.items():
+                    if (ts_day + pd.Timedelta(days=1)) > as_of_pd:
+                        continue
+                    d_str = ts_day.strftime("%Y-%m-%d")
+                    f_sum_f = float(f_sum_val)
+                    f_mean_f = float(grouped_mean.loc[ts_day])
+                    if math.isfinite(f_sum_f) and math.isfinite(f_mean_f):
+                        coin_f_sum[d_str] = max(
+                            -_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_sum_f)
+                        )
+                        coin_f_mean[d_str] = f_mean_f
 
         funding_sum[coin] = coin_f_sum
         funding_hourly_mean[coin] = coin_f_mean
 
-        # Load matching premium_m/<COIN>.parquet AND live/premium/<COIN>.parquet
+        # Merge raw timestamped observations from archive (`premium_m`) + live (`live/premium`)
+        # BEFORE daily aggregation (keep="last" on exact timestamps via stable sort).
         coin_prem: Dict[str, float] = {}
+        raw_prem_parts: List[Any] = []
         for pr_dir in (premium_dir, live_premium_dir):
-            if not pr_dir.is_dir() or pr_dir.is_symlink():
+            if not pr_dir.is_dir():
                 continue
             p_prem = pr_dir / f"{stem_hint}.parquet"
-            if not p_prem.is_file():
+            if not (p_prem.exists() or _is_symlink_or_reparse(p_prem)):
                 p_prem = pr_dir / f"{coin}.parquet"
-            if p_prem.is_file() and not p_prem.is_symlink() and not _is_forbidden_secret_path(p_prem):
-                try:
-                    pdf = pd.read_parquet(p_prem)
-                    if pdf is not None and not pdf.empty and "p" in pdf.columns:
-                        pr_idx = _to_utc_index(pdf.index)
-                        pr_mask = ~pr_idx.isna()
-                        pdf = pdf.loc[pr_mask].copy()
-                        pdf.index = pr_idx[pr_mask]
-                        pdf = pdf.sort_index()
-                        if as_of_pd is not None:
-                            pdf = pdf.loc[pdf.index <= as_of_pd]
-                        p_series = pd.to_numeric(pdf["p"], errors="coerce")
-                        p_series = p_series.replace([float("inf"), float("-inf")], float("nan")).dropna()
-                        if not p_series.empty:
-                            day_keys = p_series.index.floor("D")
-                            grouped_prem = p_series.groupby(day_keys).mean()
-                            for ts_day, p_val in grouped_prem.items():
-                                pf = float(p_val)
-                                if math.isfinite(pf):
-                                    coin_prem[ts_day.strftime("%Y-%m-%d")] = pf
-                except Exception as exc:
-                    warnings.append(f"premium:{coin}: read error ({exc})")
+            if not (p_prem.exists() or _is_symlink_or_reparse(p_prem)):
+                continue
+            if _is_forbidden_secret_path(p_prem):
+                continue
+            _assert_contained_regular_path(root_path, p_prem, allow_missing=False, allow_dir=False)
+            try:
+                pdf = pd.read_parquet(p_prem)
+                if pdf is not None and not pdf.empty and "p" in pdf.columns:
+                    pr_idx = _to_utc_index(pdf.index)
+                    pr_mask = ~pr_idx.isna()
+                    pdf = pdf.loc[pr_mask].copy()
+                    pdf.index = pr_idx[pr_mask]
+                    pdf = pdf.sort_index(kind="mergesort")
+                    pdf = pdf[~pdf.index.duplicated(keep="last")]
+                    pdf = pdf.loc[pdf.index <= as_of_pd]
+                    p_series = pd.to_numeric(pdf["p"], errors="coerce")
+                    p_series = p_series.replace([float("inf"), float("-inf")], float("nan")).dropna()
+                    if not p_series.empty:
+                        raw_prem_parts.append(p_series)
+            except Exception as exc:
+                warnings.append(f"premium:{coin}: read error ({exc})")
+
+        if raw_prem_parts:
+            merged_prem = (
+                raw_prem_parts[0]
+                if len(raw_prem_parts) == 1
+                else pd.concat(raw_prem_parts)
+            )
+            merged_prem = merged_prem.sort_index(kind="mergesort")
+            merged_prem = merged_prem[~merged_prem.index.duplicated(keep="last")]
+            if not merged_prem.empty:
+                day_keys = merged_prem.index.floor("D")
+                grouped_prem = merged_prem.groupby(day_keys).mean()
+                for ts_day, p_val in grouped_prem.items():
+                    if (ts_day + pd.Timedelta(days=1)) > as_of_pd:
+                        continue
+                    pf = float(p_val)
+                    if math.isfinite(pf):
+                        coin_prem[ts_day.strftime("%Y-%m-%d")] = pf
 
         premium[coin] = coin_prem
 
@@ -1330,7 +1760,11 @@ def compute_causal_marathon_signals(
         adv_slice = dollar_vols[-cfg.vol_window_bars :]
         coin_adv_usd[coin] = (sum(adv_slice) / len(adv_slice)) if adv_slice else 0.0
 
-    # Strictly causal liquid top-40 universe filter when > 40 coins are present (avoids micro-cap/delisted noise)
+    # Preserve all coins with a valid bar on bar_date so held positions that exit the Top-40
+    # entry universe are STILL marked to market, accrue funding, and liquidate cleanly (Finding #8).
+    all_bar_coins: List[str] = list(active_coins)
+
+    # Strictly causal liquid top-40 entry universe filter when > 40 coins are present
     ranked_by_adv = sorted(active_coins, key=lambda c: (-coin_adv_usd[c], c))
     if len(active_coins) > 40:
         liquid_top = [c for c in ranked_by_adv if coin_adv_usd[c] > 0.0][:40]
@@ -1643,6 +2077,9 @@ def compute_causal_marathon_signals(
 
     return {
         "active_coins": tuple(active_coins),
+        "all_bar_coins": tuple(all_bar_coins),
+        "all_coin_adv_usd": {c: float(coin_adv_usd[c]) for c in all_bar_coins},
+        "all_coin_vols_daily": {c: float(coin_vols_daily[c]) for c in all_bar_coins},
         "bar_date": bar_date,
         "bar_idx": int(bar_idx),
         "coin_adv_usd": {c: float(coin_adv_usd[c]) for c in active_coins},
@@ -1920,7 +2357,9 @@ class _TierBookState:
     cum_net_pnl_usd: Decimal = _ZERO
     cum_traded_notional_usd: Decimal = _ZERO
     cum_internalized_usd: Decimal = _ZERO
+    cum_unfilled_notional_usd: Decimal = _ZERO
     fills_count: int = 0
+    partial_fills_count: int = 0
     rejected_orders_count: int = 0
     risk_clips_count: int = 0
     daily_returns: List[float] = field(default_factory=list)
@@ -1949,7 +2388,9 @@ class _TierBookState:
             cum_net_pnl_usd=self.cum_net_pnl_usd,
             cum_traded_notional_usd=self.cum_traded_notional_usd,
             cum_internalized_usd=self.cum_internalized_usd,
+            cum_unfilled_notional_usd=self.cum_unfilled_notional_usd,
             fills_count=self.fills_count,
+            partial_fills_count=self.partial_fills_count,
             rejected_orders_count=self.rejected_orders_count,
             risk_clips_count=self.risk_clips_count,
             daily_returns=list(self.daily_returns),
@@ -1961,7 +2402,8 @@ class _TierBookState:
             last_net_exposure=self.last_net_exposure,
         )
 
-    def to_state_dict(self) -> Dict[str, Any]:
+    def to_journal_snapshot_dict(self) -> Dict[str, Any]:
+        """O(1) exact Decimal post-bar state snapshot stored in the authoritative journal."""
         return _sanitize_json(
             {
                 "active_regime": self.active_regime,
@@ -1973,27 +2415,33 @@ class _TierBookState:
                 "cum_price_alpha_usd_dec": _dec_str(self.cum_price_alpha_usd),
                 "cum_slippage_usd_dec": _dec_str(self.cum_slippage_usd),
                 "cum_traded_notional_usd_dec": _dec_str(self.cum_traded_notional_usd),
-                "daily_returns": [float(r) for r in self.daily_returns],
+                "cum_unfilled_notional_usd_dec": _dec_str(self.cum_unfilled_notional_usd),
                 "dd_halted": bool(self.dd_halted),
                 "effective_target_vol_ann": float(self.effective_target_vol_ann),
                 "fills_count": int(self.fills_count),
-                "gross_history": [float(g) for g in self.gross_history],
                 "halt_reason": self.halt_reason,
                 "last_gross_leverage": float(self.last_gross_leverage),
                 "last_net_exposure": float(self.last_net_exposure),
                 "last_prices_dec": {c: _dec_str(p) for c, p in sorted(self.last_prices.items())},
                 "max_drawdown": float(self.max_drawdown),
                 "nav_usd_dec": _dec_str(self.nav_usd),
-                "netting_eff_history": [float(x) for x in self.netting_eff_history],
+                "partial_fills_count": int(self.partial_fills_count),
                 "peak_nav_usd_dec": _dec_str(self.peak_nav_usd),
                 "positions_qty_dec": {
                     c: _dec_qty_str(q) for c, q in sorted(self.positions_qty.items()) if q != _ZERO
                 },
                 "rejected_orders_count": int(self.rejected_orders_count),
                 "risk_clips_count": int(self.risk_clips_count),
-                "spec": self.spec.to_dict(),
             }
         )
+
+    def to_state_dict(self) -> Dict[str, Any]:
+        snap = self.to_journal_snapshot_dict()
+        snap["daily_returns"] = [float(r) for r in self.daily_returns]
+        snap["gross_history"] = [float(g) for g in self.gross_history]
+        snap["netting_eff_history"] = [float(x) for x in self.netting_eff_history]
+        snap["spec"] = self.spec.to_dict()
+        return _sanitize_json(snap)
 
     @classmethod
     def from_state_dict(cls, spec: MarathonTierSpec, doc: Mapping[str, Any]) -> "_TierBookState":
@@ -2030,7 +2478,11 @@ class _TierBookState:
             cum_internalized_usd=_q_usd(
                 _to_decimal(doc.get("cum_internalized_usd_dec", "0"), "cum_internalized")
             ),
+            cum_unfilled_notional_usd=_q_usd(
+                _to_decimal(doc.get("cum_unfilled_notional_usd_dec", "0"), "cum_unfilled_notional")
+            ),
             fills_count=int(doc.get("fills_count", 0)),
+            partial_fills_count=int(doc.get("partial_fills_count", 0)),
             rejected_orders_count=int(doc.get("rejected_orders_count", 0)),
             risk_clips_count=int(doc.get("risk_clips_count", 0)),
             daily_returns=[_clean_float(r) for r in (doc.get("daily_returns") or ())],
@@ -2113,6 +2565,7 @@ def _compute_tier_metrics(book: _TierBookState) -> Dict[str, Any]:
             "cum_price_alpha_usd": _dec_float(book.cum_price_alpha_usd, 6),
             "cum_slippage_usd": _dec_float(book.cum_slippage_usd, 6),
             "cum_traded_notional_usd": _dec_float(book.cum_traded_notional_usd, 4),
+            "cum_unfilled_notional_usd": _dec_float(book.cum_unfilled_notional_usd, 4),
             "current_drawdown_pct": round(cur_dd * 100.0, 4),
             "current_gross_leverage": round(book.last_gross_leverage, 4),
             "current_nav_usd": _dec_float(cur_nav, 6),
@@ -2128,6 +2581,7 @@ def _compute_tier_metrics(book: _TierBookState) -> Dict[str, Any]:
             "label": book.spec.label,
             "max_drawdown_pct": round(book.max_drawdown * 100.0, 4),
             "open_positions_count": len(book.positions_qty),
+            "partial_fills_count": int(book.partial_fills_count),
             "peak_nav_usd": _dec_float(book.peak_nav_usd, 6),
             "realized_vol_ann_pct": round(realized_vol_ann_pct, 4),
             "rejected_orders_count": int(book.rejected_orders_count),
@@ -2146,57 +2600,45 @@ def _compute_tier_metrics(book: _TierBookState) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def verify_marathon_journal(
-    state_dir: Union[str, Path] = DEFAULT_MARATHON_STATE_DIR,
-) -> Dict[str, Any]:
-    """Verify SHA-256 hash chain, sequence contiguity, strict JSON, and paper-only contract."""
-    resolved_dir = validate_marathon_state_dir(state_dir)
+def _verify_journal_chain_only(
+    resolved_dir: Path,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Verify ONLY the append-only SHA-256 hash-chained journal file (no state cross-check)."""
     journal_path = resolved_dir / JOURNAL_FILENAME
-    state_path = resolved_dir / STATE_FILENAME
+    _assert_contained_regular_path(resolved_dir, journal_path, allow_missing=True)
 
     errors: List[str] = []
     entries = 0
     expected_prev = GENESIS_HASH
     head_hash = GENESIS_HASH
+    records: List[Dict[str, Any]] = []
 
     if not journal_path.exists():
-        state_matches = True
-        if state_path.exists():
-            try:
-                st = fsutil.read_json_safe(state_path, strict=True, notify=lambda _m: None)
-                if int(st.get("tick_count", 0)) != 0 or st.get("last_journal_hash") != GENESIS_HASH:
-                    state_matches = False
-                    errors.append(
-                        f"journal missing at {journal_path} while state reports tick_count={st.get('tick_count')}"
-                    )
-            except Exception as exc:
-                state_matches = False
-                errors.append(f"failed to read state file while checking missing journal: {exc}")
-        return _sanitize_json(
+        return (
             {
                 "entries": 0,
                 "errors": errors,
                 "genesis_hash": GENESIS_HASH,
                 "head_hash": GENESIS_HASH,
                 "journal_path": str(journal_path),
-                "state_head_matches": state_matches,
-                "valid": len(errors) == 0,
-            }
+                "valid": True,
+            },
+            records,
         )
 
     try:
         raw_lines = journal_path.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
-        return _sanitize_json(
+        return (
             {
                 "entries": 0,
                 "errors": [f"failed to read journal file: {exc}"],
                 "genesis_hash": GENESIS_HASH,
                 "head_hash": GENESIS_HASH,
                 "journal_path": str(journal_path),
-                "state_head_matches": False,
                 "valid": False,
-            }
+            },
+            records,
         )
 
     for line_no, raw_line in enumerate(raw_lines, start=1):
@@ -2251,20 +2693,88 @@ def verify_marathon_journal(
 
         expected_prev = recorded_hash
         head_hash = recorded_hash
+        records.append(rec)
+
+    return (
+        {
+            "entries": entries,
+            "errors": errors,
+            "genesis_hash": GENESIS_HASH,
+            "head_hash": head_hash,
+            "journal_path": str(journal_path),
+            "valid": len(errors) == 0,
+        },
+        records,
+    )
+
+
+def verify_marathon_journal(
+    state_dir: Union[str, Path] = DEFAULT_MARATHON_STATE_DIR,
+) -> Dict[str, Any]:
+    """Verify SHA-256 hash chain, sequence contiguity, strict JSON, and paper-only contract."""
+    resolved_dir = validate_marathon_state_dir(state_dir)
+    journal_path = resolved_dir / JOURNAL_FILENAME
+    state_path = resolved_dir / STATE_FILENAME
+    state_bak = state_path.with_name(state_path.name + fsutil.BAK)
+
+    _assert_contained_regular_path(resolved_dir, journal_path, allow_missing=True)
+    _assert_contained_regular_path(resolved_dir, state_path, allow_missing=True)
+    _assert_contained_regular_path(resolved_dir, state_bak, allow_missing=True)
+
+    chain_info, _records = _verify_journal_chain_only(resolved_dir)
+    errors: List[str] = list(chain_info["errors"])
+    entries = int(chain_info["entries"])
+    head_hash = str(chain_info["head_hash"])
 
     state_head_matches = True
+    if not journal_path.exists():
+        if state_path.exists():
+            try:
+                st = _read_strict_json_with_bak(resolved_dir, state_path)
+                if int(st.get("tick_count", 0)) != 0 or st.get("last_journal_hash") != GENESIS_HASH:
+                    state_matches = False
+                    errors.append(
+                        f"journal missing at {journal_path} while state reports tick_count={st.get('tick_count')}"
+                    )
+                else:
+                    state_matches = True
+            except PermissionError:
+                raise
+            except Exception as exc:
+                state_matches = False
+                errors.append(f"failed to read state file while checking missing journal: {exc}")
+            state_head_matches = state_matches
+        return _sanitize_json(
+            {
+                "entries": 0,
+                "errors": errors,
+                "genesis_hash": GENESIS_HASH,
+                "head_hash": GENESIS_HASH,
+                "journal_path": str(journal_path),
+                "state_head_matches": state_head_matches,
+                "valid": len(errors) == 0,
+            }
+        )
+
     if state_path.exists():
         try:
-            st = fsutil.read_json_safe(state_path, strict=True, notify=lambda _m: None)
+            st = _read_strict_json_with_bak(resolved_dir, state_path)
             if st.get("last_journal_hash") != head_hash or int(st.get("tick_count", -1)) != entries:
                 state_head_matches = False
                 errors.append(
                     f"state/journal head mismatch: state(ticks={st.get('tick_count')}, "
                     f"hash={st.get('last_journal_hash')}) vs journal(ticks={entries}, hash={head_hash})"
                 )
+        except PermissionError:
+            raise
         except Exception as exc:
             state_head_matches = False
             errors.append(f"failed to cross-check state file: {exc}")
+    elif entries > 0:
+        state_head_matches = False
+        errors.append(
+            f"state checkpoint missing at {state_path} while journal has {entries} committed entries"
+        )
 
     return _sanitize_json(
         {
@@ -2299,6 +2809,7 @@ class LivePaperMarathonRunner:
         self.state_path: Path = self.state_dir / STATE_FILENAME
         self.journal_path: Path = self.state_dir / JOURNAL_FILENAME
         self.summary_path: Path = self.state_dir / SUMMARY_FILENAME
+        self._assert_child_artifact_paths()
 
         self.exec_config: MarathonExecutionConfig = exec_config or MarathonExecutionConfig(live=False)
         if not tiers:
@@ -2325,8 +2836,21 @@ class LivePaperMarathonRunner:
             for t in self.tiers
         }
 
-        if self.state_path.exists():
+        if self.state_path.exists() or self.journal_path.exists():
             self._load_existing_state()
+
+    def _assert_child_artifact_paths(self) -> None:
+        """Verify all child persistence artifacts & backups are contained regular paths."""
+        validate_marathon_state_dir(self.state_dir)
+        for p in (
+            self.journal_path,
+            self.state_path,
+            self.state_path.with_name(self.state_path.name + fsutil.BAK),
+            self.summary_path,
+            self.summary_path.with_name(self.summary_path.name + fsutil.BAK),
+            self.state_dir / LOCK_FILENAME,
+        ):
+            _assert_contained_regular_path(self.state_dir, p, allow_missing=True)
 
     @property
     def tick_count(self) -> int:
@@ -2340,40 +2864,161 @@ class LivePaperMarathonRunner:
     def last_journal_hash(self) -> str:
         return self._last_journal_hash
 
-    def _load_existing_state(self) -> None:
-        """Load persisted checkpoint and fail closed on any corruption or chain tamper."""
-        doc = fsutil.read_json_safe(self.state_path, strict=True, notify=lambda _m: None)
-        if not isinstance(doc, Mapping):
-            raise ValueError(f"corrupt state file at {self.state_path}: expected JSON object")
-        if doc.get("execution_mode") != EXECUTION_MODE:
-            raise PermissionError(
-                f"fail-closed: persisted state execution_mode={doc.get('execution_mode')!r} != {EXECUTION_MODE!r}"
-            )
-        if doc.get("live_order_capable") is not False:
-            raise PermissionError("fail-closed: persisted state live_order_capable must be False")
-        if doc.get("live_orders_sent") != 0:
-            raise PermissionError("fail-closed: persisted state live_orders_sent must be 0")
+    def _reconcile_from_journal_records(self, records: Sequence[Mapping[str, Any]]) -> None:
+        """Rebuild exact in-memory runner state from validated authoritative journal records."""
+        if not records:
+            return
+        last_rec = records[-1]
+        self._tick_count = int(last_rec["seq"])
+        self._last_bar_date = str(last_rec["bar_date"])
+        self._last_journal_hash = str(last_rec["entry_hash"])
+        self._data_source = str(last_rec.get("data_source", "unknown"))
+        self._universe_coins_count = int(last_rec.get("universe_active_coins", 0))
+        self._hl_shadow_meta = {}
 
-        chain = verify_marathon_journal(self.state_dir)
-        if not chain["valid"]:
-            raise RuntimeError(
-                f"fail-closed: journal integrity failure on reload at {self.state_dir}: {chain['errors']}"
-            )
+        tiers_last = last_rec.get("tiers")
+        if not isinstance(tiers_last, Mapping):
+            raise RuntimeError("fail-closed: authoritative journal tail missing 'tiers' mapping")
 
-        self._tick_count = int(doc["tick_count"])
-        self._last_bar_date = doc.get("last_bar_date")
-        self._last_journal_hash = str(doc["last_journal_hash"])
-        self._data_source = str(doc.get("data_source", "unknown"))
-        self._universe_coins_count = int(doc.get("universe_coins_count", 0))
-        self._hl_shadow_meta = dict(doc.get("hl_shadow_meta") or {})
-
-        books_doc = doc.get("books")
-        if not isinstance(books_doc, Mapping):
-            raise ValueError("corrupt state file: missing 'books' mapping")
         for spec in self.tiers:
-            if spec.tier_id not in books_doc:
-                raise ValueError(f"corrupt state file: missing tier {spec.tier_id!r}")
-            self._books[spec.tier_id] = _TierBookState.from_state_dict(spec, books_doc[spec.tier_id])
+            tid = spec.tier_id
+            if tid not in tiers_last or not isinstance(tiers_last[tid], Mapping):
+                raise RuntimeError(
+                    f"fail-closed: authoritative journal tail missing tier {tid!r}"
+                )
+            t_last = tiers_last[tid]
+            book_snap = t_last.get("book_state_dec")
+            if not isinstance(book_snap, Mapping):
+                raise RuntimeError(
+                    f"fail-closed: authoritative journal entry seq={self._tick_count} "
+                    f"for tier {tid!r} missing 'book_state_dec' required for checkpoint reconciliation"
+                )
+            daily_returns: List[float] = []
+            gross_history: List[float] = []
+            netting_eff_history: List[float] = []
+            for rec in records:
+                t_rec = (rec.get("tiers") or {}).get(tid)
+                if not isinstance(t_rec, Mapping):
+                    raise RuntimeError(
+                        f"fail-closed: authoritative journal entry seq={rec.get('seq')} missing tier {tid!r}"
+                    )
+                daily_returns.append(
+                    _clean_float(t_rec.get("day_return_exact", t_rec.get("day_return", 0.0)))
+                )
+                gross_history.append(
+                    _clean_float(t_rec.get("gross_leverage_exact", t_rec.get("gross_leverage", 0.0)))
+                )
+                netting_map = rec.get("netting") or {}
+                netting_eff_history.append(
+                    _clean_float(
+                        netting_map.get(
+                            "netting_efficiency_pct_exact",
+                            netting_map.get("netting_efficiency_pct", 0.0),
+                        )
+                    )
+                )
+            merged_doc = dict(book_snap)
+            merged_doc["daily_returns"] = daily_returns
+            merged_doc["gross_history"] = gross_history
+            merged_doc["netting_eff_history"] = netting_eff_history
+            self._books[tid] = _TierBookState.from_state_dict(spec, merged_doc)
+
+    def _load_existing_state(self) -> None:
+        """Load checkpoint reconciled against the authoritative journal; fail closed on tamper."""
+        self._assert_child_artifact_paths()
+        chain_only, parsed_records = _verify_journal_chain_only(self.state_dir)
+        if not chain_only["valid"]:
+            raise RuntimeError(
+                f"fail-closed: journal integrity failure on reload at {self.state_dir}: {chain_only['errors']}"
+            )
+
+        journal_entries = int(chain_only["entries"])
+        journal_head = str(chain_only["head_hash"])
+
+        doc: Optional[Dict[str, Any]] = None
+        if self.state_path.exists():
+            doc = _read_strict_json_with_bak(self.state_dir, self.state_path)
+            if not isinstance(doc, Mapping):
+                raise ValueError(f"corrupt state file at {self.state_path}: expected JSON object")
+            if doc.get("execution_mode") != EXECUTION_MODE:
+                raise PermissionError(
+                    f"fail-closed: persisted state execution_mode={doc.get('execution_mode')!r} != {EXECUTION_MODE!r}"
+                )
+            if doc.get("live_order_capable") is not False:
+                raise PermissionError("fail-closed: persisted state live_order_capable must be False")
+            if doc.get("live_orders_sent") != 0:
+                raise PermissionError("fail-closed: persisted state live_orders_sent must be 0")
+
+        if journal_entries == 0:
+            if doc is None:
+                return
+            if int(doc.get("tick_count", 0)) != 0 or doc.get("last_journal_hash") != GENESIS_HASH:
+                raise RuntimeError(
+                    f"fail-closed: journal integrity failure on reload at {self.state_dir}: "
+                    f"journal missing while state reports tick_count={doc.get('tick_count')}"
+                )
+            self._tick_count = 0
+            self._last_bar_date = doc.get("last_bar_date")
+            self._last_journal_hash = GENESIS_HASH
+            return
+
+        # Authoritative journal has >= 1 committed entries.
+        # Fast path: checkpoint matches authoritative journal head exactly.
+        if (
+            doc is not None
+            and int(doc.get("tick_count", -1)) == journal_entries
+            and str(doc.get("last_journal_hash", "")) == journal_head
+        ):
+            self._tick_count = int(doc["tick_count"])
+            self._last_bar_date = doc.get("last_bar_date")
+            self._last_journal_hash = str(doc["last_journal_hash"])
+            self._data_source = str(doc.get("data_source", "unknown"))
+            self._universe_coins_count = int(doc.get("universe_coins_count", 0))
+            self._hl_shadow_meta = dict(doc.get("hl_shadow_meta") or {})
+
+            books_doc = doc.get("books")
+            if not isinstance(books_doc, Mapping):
+                raise ValueError("corrupt state file: missing 'books' mapping")
+            for spec in self.tiers:
+                if spec.tier_id not in books_doc:
+                    raise ValueError(f"corrupt state file: missing tier {spec.tier_id!r}")
+                self._books[spec.tier_id] = _TierBookState.from_state_dict(spec, books_doc[spec.tier_id])
+            return
+
+        # Reconcile path: checkpoint is missing or a verified prefix of the authoritative journal
+        # (e.g., crash after journal commit before checkpoint rename completed).
+        is_verified_prefix = False
+        if doc is None:
+            is_verified_prefix = True
+        else:
+            st_ticks = int(doc.get("tick_count", -1))
+            st_hash = str(doc.get("last_journal_hash", ""))
+            if st_ticks == 0 and st_hash == GENESIS_HASH:
+                is_verified_prefix = True
+            elif 0 < st_ticks < journal_entries and parsed_records[st_ticks - 1]["entry_hash"] == st_hash:
+                is_verified_prefix = True
+
+        if not is_verified_prefix:
+            raise RuntimeError(
+                f"fail-closed: journal integrity failure on reload at {self.state_dir}: "
+                f"checkpoint diverged from authoritative journal "
+                f"(state ticks={doc.get('tick_count') if doc else None}, "
+                f"hash={doc.get('last_journal_hash') if doc else None}; "
+                f"journal entries={journal_entries}, head={journal_head})"
+            )
+
+        with _marathon_state_lock(self.state_dir):
+            self._reconcile_from_journal_records(parsed_records)
+            if doc is not None:
+                if int(doc.get("universe_coins_count", 0)) > self._universe_coins_count:
+                    self._universe_coins_count = int(doc.get("universe_coins_count", 0))
+                if isinstance(doc.get("hl_shadow_meta"), Mapping):
+                    self._hl_shadow_meta = dict(doc["hl_shadow_meta"])
+            self._write_checkpoint_durable()
+            try:
+                self._write_summary_projection()
+            except OSError:
+                pass
 
     def _snapshot_memory(self) -> Dict[str, Any]:
         return {
@@ -2396,6 +3041,7 @@ class LivePaperMarathonRunner:
         self._books = dict(snap["books"])
 
     def _assert_journal_aligned_for_append(self) -> None:
+        self._assert_child_artifact_paths()
         if not self.journal_path.exists():
             if self._tick_count != 0 or self._last_journal_hash != GENESIS_HASH:
                 raise RuntimeError(
@@ -2403,16 +3049,17 @@ class LivePaperMarathonRunner:
                     f"reports tick_count={self._tick_count}"
                 )
             return
-        chain = verify_marathon_journal(self.state_dir)
+        chain_only, _records = _verify_journal_chain_only(self.state_dir)
         if (
-            not chain["valid"]
-            or chain["entries"] != self._tick_count
-            or chain["head_hash"] != self._last_journal_hash
+            not chain_only["valid"]
+            or chain_only["entries"] != self._tick_count
+            or chain_only["head_hash"] != self._last_journal_hash
         ):
             raise RuntimeError(
                 f"fail-closed: journal/state head mismatch before append "
                 f"(state ticks={self._tick_count}, hash={self._last_journal_hash}; "
-                f"journal entries={chain['entries']}, head={chain['head_hash']}, errors={chain['errors']})"
+                f"journal entries={chain_only['entries']}, head={chain_only['head_hash']}, "
+                f"errors={chain_only['errors']})"
             )
 
     def _serialize_state_dict(self) -> Dict[str, Any]:
@@ -2466,34 +3113,20 @@ class LivePaperMarathonRunner:
             }
         )
 
-    def _persist_checkpoint_journal_summary(self, journal_record: Mapping[str, Any]) -> None:
-        """Atomically persist state checkpoint, append fsync'd journal line, and save summary.
+    def _append_journal_atomic(self, journal_record: Mapping[str, Any]) -> None:
+        """Authoritative commit step 1: append + flush + fsync journal FIRST.
 
-        Rolls back state/summary on any I/O failure so checkpoint never advances ahead of journal.
+        On any write/flush/fsync failure, truncates the journal back to its exact
+        pre-append byte offset (or removes a newly created file) before re-raising.
         """
-        validate_marathon_state_dir(self.state_dir)
+        self._assert_child_artifact_paths()
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        _assert_contained_regular_path(self.state_dir, self.journal_path, allow_missing=True)
 
-        state_bytes = json.dumps(
-            self._serialize_state_dict(),
-            sort_keys=True,
-            indent=2,
-            allow_nan=False,
-        ).encode("utf-8")
         line_bytes = _canonical_json_bytes(journal_record) + b"\n"
+        pre_exists = self.journal_path.exists()
+        pre_size = self.journal_path.stat().st_size if pre_exists else 0
 
-        state_bak = self.state_path.with_name(self.state_path.name + fsutil.BAK)
-        prior_state = self.state_path.read_bytes() if self.state_path.exists() else None
-        prior_state_bak = state_bak.read_bytes() if state_bak.exists() else None
-
-        summary_bak = self.summary_path.with_name(self.summary_path.name + fsutil.BAK)
-        prior_summary = self.summary_path.read_bytes() if self.summary_path.exists() else None
-        prior_summary_bak = summary_bak.read_bytes() if summary_bak.exists() else None
-
-        # 1. Write durable checkpoint state first
-        fsutil.write_durable(self.state_path, state_bytes, backup=True)
-
-        # 2. Append fsync'd journal entry; roll back checkpoint on any error
         try:
             with open(self.journal_path, "ab") as fh:
                 fh.write(line_bytes)
@@ -2501,45 +3134,75 @@ class LivePaperMarathonRunner:
                 os.fsync(fh.fileno())
         except BaseException:
             try:
-                if prior_state is not None:
-                    fsutil.write_durable(self.state_path, prior_state, backup=False)
-                    if prior_state_bak is not None:
-                        fsutil.write_durable(state_bak, prior_state_bak, backup=False)
-                else:
-                    for p in (self.state_path, state_bak):
-                        if p.exists():
-                            p.unlink()
+                if pre_exists:
+                    with open(self.journal_path, "r+b") as tfh:
+                        tfh.truncate(pre_size)
+                        tfh.flush()
+                        os.fsync(tfh.fileno())
+                elif self.journal_path.exists():
+                    self.journal_path.unlink()
             except OSError:
                 pass
             raise
 
-        # 3. Write durable terminal-ready summary (head already verified pre-append + just signed)
-        try:
-            post_chain = {
-                "entries": int(self._tick_count),
-                "errors": [],
-                "genesis_hash": GENESIS_HASH,
-                "head_hash": self._last_journal_hash,
-                "journal_path": str(self.journal_path),
-                "state_head_matches": True,
-                "valid": True,
-            }
-            summary_bytes = json.dumps(
-                self.build_summary(status="OK", chain_override=post_chain),
+    def _write_checkpoint_durable(self, pre_serialized_state_bytes: Optional[bytes] = None) -> None:
+        """Commit step 2: write `marathon_state.json` atomically AFTER journal commit."""
+        self._assert_child_artifact_paths()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        state_bak = self.state_path.with_name(self.state_path.name + fsutil.BAK)
+        _assert_contained_regular_path(self.state_dir, self.state_path, allow_missing=True)
+        _assert_contained_regular_path(self.state_dir, state_bak, allow_missing=True)
+
+        state_bytes = (
+            pre_serialized_state_bytes
+            if pre_serialized_state_bytes is not None
+            else json.dumps(
+                self._serialize_state_dict(),
                 sort_keys=True,
                 indent=2,
                 allow_nan=False,
             ).encode("utf-8")
-            fsutil.write_durable(self.summary_path, summary_bytes, backup=True)
-        except BaseException:
-            try:
-                if prior_summary is not None:
-                    fsutil.write_durable(self.summary_path, prior_summary, backup=False)
-                    if prior_summary_bak is not None:
-                        fsutil.write_durable(summary_bak, prior_summary_bak, backup=False)
-            except OSError:
-                pass
-            raise
+        )
+        fsutil.write_durable(self.state_path, state_bytes, backup=True)
+
+    def _write_summary_projection(self) -> None:
+        """Commit step 3: write `marathon_summary.json` LAST as a regenerable projection.
+
+        A failure here MUST NOT roll back already-committed journal, checkpoint, or in-memory state.
+        """
+        self._assert_child_artifact_paths()
+        summary_bak = self.summary_path.with_name(self.summary_path.name + fsutil.BAK)
+        _assert_contained_regular_path(self.state_dir, self.summary_path, allow_missing=True)
+        _assert_contained_regular_path(self.state_dir, summary_bak, allow_missing=True)
+
+        post_chain = {
+            "entries": int(self._tick_count),
+            "errors": [],
+            "genesis_hash": GENESIS_HASH,
+            "head_hash": self._last_journal_hash,
+            "journal_path": str(self.journal_path),
+            "state_head_matches": True,
+            "valid": True,
+        }
+        summary_bytes = json.dumps(
+            self.build_summary(status="OK", chain_override=post_chain),
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
+        ).encode("utf-8")
+        fsutil.write_durable(self.summary_path, summary_bytes, backup=True)
+
+    def _persist_checkpoint_journal_summary(self, journal_record: Mapping[str, Any]) -> None:
+        """Persist journal FIRST (authoritative commit), checkpoint SECOND, summary LAST."""
+        state_bytes = json.dumps(
+            self._serialize_state_dict(),
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
+        ).encode("utf-8")
+        self._append_journal_atomic(journal_record)
+        self._write_checkpoint_durable(pre_serialized_state_bytes=state_bytes)
+        self._write_summary_projection()
 
     def _step_single_tier(
         self,
@@ -2552,15 +3215,19 @@ class LivePaperMarathonRunner:
         cfg = self.exec_config
         start_nav = book.nav_usd
         large_cap_set = set(signals["large_cap_coins"])
-        coin_vols = signals["coin_vols_daily"]
-        coin_adv = signals["coin_adv_usd"]
+        coin_vols = signals.get("all_coin_vols_daily") or signals["coin_vols_daily"]
+        coin_adv = signals.get("all_coin_adv_usd") or signals["coin_adv_usd"]
         active_coins_set = set(signals["active_coins"])
+        held_coins_set = {c for c, q in book.positions_qty.items() if q != _ZERO}
 
-        # Collect exact Decimal closing prices for all active coins on bar_date
+        # Collect exact Decimal closing prices across the UNION of `held_coins | active_entry_coins`
+        # so positions that exited the Top-40 entry universe are ALWAYS marked to market,
+        # accrue funding, and remain eligible for risk-reducing liquidation (Finding #8).
         prices_dec: Dict[str, Decimal] = {}
-        for coin in signals["active_coins"]:
-            bar = snapshot.ohlcv[coin][bar_date]
-            prices_dec[coin] = _q_usd(_to_decimal(bar["c"], f"{coin}.{bar_date}.c"))
+        for coin in sorted(active_coins_set | held_coins_set):
+            bar = snapshot.ohlcv.get(coin, {}).get(bar_date)
+            if bar is not None:
+                prices_dec[coin] = _q_usd(_to_decimal(bar["c"], f"{coin}.{bar_date}.c"))
 
         # 1. Mark-to-market price alpha + funding carry on prior held positions q_{t-1}
         price_alpha = _ZERO
@@ -2620,31 +3287,42 @@ class LivePaperMarathonRunner:
             if tier_alloc["dd_halted"] and not book.halt_reason:
                 book.halt_reason = "DD_HARD_HALT"
 
-        target_weights: Dict[str, float] = dict(tier_alloc["target_weights"])
+        # Restrict non-zero targets strictly to the active entry universe; exited held coins get 0.0
+        target_weights: Dict[str, float] = {
+            c: float(w)
+            for c, w in sorted(tier_alloc["target_weights"].items())
+            if c in active_coins_set
+        }
         risk_clips: List[Dict[str, Any]] = list(tier_alloc["risk_clips"])
 
-        # 3. Execute realistic non-mid fills (half-spread + Almgren-Chriss impact + HL 4.5bp taker fee)
+        # 3. Execute realistic non-mid fills (half-spread + Almgren-Chriss impact + HL 4.5bp taker fee
+        #    + ADV participation cap carrying unfilled delta cleanly into the next bar)
         fills: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
         fees_usd = _ZERO
         slippage_usd = _ZERO
         traded_notional = _ZERO
+        unfilled_notional_usd = _ZERO
+        partial_fills_count = 0
         working_pos = dict(book.positions_qty)
         eff_fee_bp_dec = _to_decimal(cfg.effective_fee_bp, "effective_fee_bp")
         min_order_dec = _to_decimal(cfg.min_order_usd, "min_order_usd")
+        max_part_dec = _to_decimal(cfg.max_participation_rate, "max_participation_rate")
 
         trade_coins = sorted(set(working_pos.keys()) | set(target_weights.keys()))
         for coin in trade_coins:
             cur_qty = working_pos.get(coin, _ZERO)
-            tgt_w = float(target_weights.get(coin, 0.0))
+            in_entry_universe = coin in active_coins_set
+            tgt_w = float(target_weights.get(coin, 0.0)) if in_entry_universe else 0.0
 
-            if coin not in active_coins_set or coin not in prices_dec:
+            # Never block risk-reducing exits on universe membership; only require a valid quote bar
+            if coin not in prices_dec:
                 if abs(tgt_w) > 0.0 or cur_qty != _ZERO:
                     rejected.append({"coin": coin, "reason": "missing_price_bar"})
                 continue
 
             mid_px = prices_dec[coin]
-            if pre_trade_nav <= _ZERO:
+            if pre_trade_nav <= _ZERO or not in_entry_universe:
                 tgt_qty = _ZERO
             else:
                 tgt_notional = _q_usd(pre_trade_nav * _to_decimal(tgt_w, f"{coin}.tgt_w"))
@@ -2671,7 +3349,61 @@ class LivePaperMarathonRunner:
                 )
                 continue
 
-            side = "buy" if delta_qty > _ZERO else "sell"
+            # Causal trailing ADV for participation budget (never inflated by adv_floor_usd!)
+            raw_adv_val = coin_adv.get(coin)
+            if raw_adv_val is None:
+                bar_now = snapshot.ohlcv.get(coin, {}).get(bar_date)
+                raw_adv_usd = float(bar_now["c"] * bar_now["v"]) if bar_now is not None else 0.0
+            else:
+                raw_adv_usd = float(raw_adv_val)
+            if not math.isfinite(raw_adv_usd) or raw_adv_usd < 0.0:
+                raw_adv_usd = 0.0
+
+            # Cap executable single-bar notional by ADV participation budget (Finding #22);
+            # exempt tiny dust risk-reduction closes (<= min_order_usd) so dust never strands.
+            cap_notional_dec = _q_usd(_to_decimal(raw_adv_usd, f"{coin}.adv_usd") * max_part_dec)
+            is_dust_reduction = (is_full_close or is_reduction) and mark_notional <= min_order_dec
+
+            if is_dust_reduction or mark_notional <= cap_notional_dec:
+                exec_delta_qty = delta_qty
+                unfilled_qty = _ZERO
+                unfilled_notional = _ZERO
+                is_partial = False
+            else:
+                if cap_notional_dec <= _ZERO:
+                    unfilled_notional_usd = _q_usd(unfilled_notional_usd + mark_notional)
+                    rejected.append(
+                        {
+                            "coin": coin,
+                            "mark_notional_usd": _dec_float(mark_notional, 4),
+                            "participation_cap_usd": 0.0,
+                            "reason": "zero_adv_no_liquidity",
+                        }
+                    )
+                    continue
+                max_fill_qty = _q_qty(cap_notional_dec / mid_px)
+                max_fill_notional = _q_usd(max_fill_qty * mid_px)
+                if max_fill_qty <= _ZERO or (
+                    (not is_full_close) and (not is_reduction) and max_fill_notional < min_order_dec
+                ):
+                    unfilled_notional_usd = _q_usd(unfilled_notional_usd + mark_notional)
+                    rejected.append(
+                        {
+                            "coin": coin,
+                            "mark_notional_usd": _dec_float(mark_notional, 4),
+                            "participation_cap_usd": _dec_float(cap_notional_dec, 4),
+                            "reason": "below_min_order_after_participation_cap",
+                        }
+                    )
+                    continue
+                sign = _ONE if delta_qty > _ZERO else -_ONE
+                exec_delta_qty = _q_qty(sign * min(abs(delta_qty), max_fill_qty))
+                unfilled_qty = _q_qty(delta_qty - exec_delta_qty)
+                unfilled_notional = _q_usd(abs(unfilled_qty) * mid_px)
+                is_partial = unfilled_qty != _ZERO
+
+            exec_mark_notional = _q_usd(abs(exec_delta_qty) * mid_px)
+            side = "buy" if exec_delta_qty > _ZERO else "sell"
 
             # Half-spread (2 bp large caps, 6 bp alts) * cost_multiplier
             base_half_spread_bp = (
@@ -2679,13 +3411,13 @@ class LivePaperMarathonRunner:
             )
             half_spread_bp = base_half_spread_bp * cfg.cost_multiplier
 
-            # Almgren-Chriss temporary impact using strictly causal sigma_t and ADV_t
+            # Almgren-Chriss temporary impact using strictly causal sigma_t, ADV_t, and executed notional
             sig_d = float(coin_vols.get(coin, 0.03))
-            adv_u = max(float(coin_adv.get(coin, 0.0)), cfg.adv_floor_usd)
+            adv_u = max(raw_adv_usd, cfg.adv_floor_usd)
             raw_impact_bp = (
                 cfg.ac_impact_coeff
                 * sig_d
-                * math.sqrt(max(0.0, float(mark_notional)) / adv_u)
+                * math.sqrt(max(0.0, float(exec_mark_notional)) / adv_u)
                 * 10000.0
                 * cfg.cost_multiplier
             )
@@ -2708,15 +3440,18 @@ class LivePaperMarathonRunner:
             exec_px = _round_exec_px_away_from_mid(mid_px, raw_exec_px, side)
 
             # Exact Decimal slippage cost (always <= 0) and fee cost (always <= 0)
-            fill_slip = _q_usd(-(delta_qty * (exec_px - mid_px)))
-            exec_notional = _q_usd(abs(delta_qty) * exec_px)
+            fill_slip = _q_usd(-(exec_delta_qty * (exec_px - mid_px)))
+            exec_notional = _q_usd(abs(exec_delta_qty) * exec_px)
             fill_fee = _q_usd(-(exec_notional * eff_fee_bp_dec / _TEN_THOUSAND))
 
             slippage_usd = _q_usd(slippage_usd + fill_slip)
             fees_usd = _q_usd(fees_usd + fill_fee)
             traded_notional = _q_usd(traded_notional + exec_notional)
+            if is_partial:
+                partial_fills_count += 1
+                unfilled_notional_usd = _q_usd(unfilled_notional_usd + unfilled_notional)
 
-            new_qty = _q_qty(cur_qty + delta_qty)
+            new_qty = _q_qty(cur_qty + exec_delta_qty)
             if new_qty == _ZERO:
                 working_pos.pop(coin, None)
             else:
@@ -2725,15 +3460,20 @@ class LivePaperMarathonRunner:
             fills.append(
                 {
                     "coin": coin,
-                    "delta_qty": _dec_float(delta_qty, 8),
+                    "delta_qty": _dec_float(exec_delta_qty, 8),
                     "exec_px": _dec_float(exec_px, 8),
                     "fee_usd": _dec_float(fill_fee, 6),
                     "half_spread_bp": round(half_spread_bp, 4),
                     "impact_bp": round(impact_bp, 4),
                     "mid_px": _dec_float(mid_px, 8),
                     "notional_usd": _dec_float(exec_notional, 4),
+                    "partial_fill": bool(is_partial),
+                    "participation_cap_usd": _dec_float(cap_notional_dec, 4),
+                    "requested_delta_qty": _dec_float(delta_qty, 8),
                     "side": side,
                     "slippage_usd": _dec_float(fill_slip, 6),
+                    "unfilled_notional_usd": _dec_float(unfilled_notional, 4),
+                    "unfilled_qty": _dec_float(unfilled_qty, 8),
                 }
             )
 
@@ -2800,7 +3540,9 @@ class LivePaperMarathonRunner:
         book.cum_net_pnl_usd = _q_usd(book.cum_net_pnl_usd + net_pnl)
         book.cum_traded_notional_usd = _q_usd(book.cum_traded_notional_usd + traded_notional)
         book.cum_internalized_usd = _q_usd(book.cum_internalized_usd + internalized_usd)
+        book.cum_unfilled_notional_usd = _q_usd(book.cum_unfilled_notional_usd + unfilled_notional_usd)
         book.fills_count += len(fills)
+        book.partial_fills_count += int(partial_fills_count)
         book.rejected_orders_count += len(rejected)
         book.risk_clips_count += len(risk_clips)
         book.daily_returns.append(day_ret)
@@ -2814,8 +3556,10 @@ class LivePaperMarathonRunner:
         return _sanitize_json(
             {
                 "active_regime": book.active_regime,
+                "book_state_dec": book.to_journal_snapshot_dict(),
                 "cash_usd": _dec_float(end_nav, 6),
                 "day_return": round(day_ret, 8),
+                "day_return_exact": float(day_ret),
                 "dd_halted": bool(book.dd_halted),
                 "drawdown": round(dd_final, 8),
                 "effective_target_vol_ann": round(book.effective_target_vol_ann, 6),
@@ -2827,9 +3571,11 @@ class LivePaperMarathonRunner:
                 "fills_count": len(fills),
                 "funding_carry_usd": _dec_float(funding_carry, 6),
                 "gross_leverage": round(post_gross_lev, 6),
+                "gross_leverage_exact": float(post_gross_lev),
                 "internalized_usd": _dec_float(internalized_usd, 4),
                 "net_exposure": round(post_net_exp, 6),
                 "net_pnl_usd": _dec_float(net_pnl, 6),
+                "partial_fills_count": int(partial_fills_count),
                 "peak_nav_usd": _dec_float(peak_final, 6),
                 "positions_qty": {c: _dec_float(q, 8) for c, q in sorted(working_pos.items())},
                 "positions_weight": post_weights,
@@ -2841,6 +3587,7 @@ class LivePaperMarathonRunner:
                 "target_weights": target_weights,
                 "tier_id": book.spec.tier_id,
                 "traded_notional_usd": _dec_float(traded_notional, 4),
+                "unfilled_notional_usd": _dec_float(unfilled_notional_usd, 4),
             }
         )
 
@@ -2850,8 +3597,11 @@ class LivePaperMarathonRunner:
         bar_idx: int,
         skip_if_processed: bool = True,
         live: bool = False,
+        as_of_utc: Optional[Union[str, datetime]] = None,
+        enforce_freshness: bool = False,
+        max_data_age_h: float = MAX_DATA_AGE_H,
     ) -> Dict[str, Any]:
-        """Process one UTC daily bar across all 4 parallel `$200k` books durably."""
+        """Process one closed UTC daily bar across all 4 parallel `$200k` books durably."""
         _refuse_live(live, context="LivePaperMarathonRunner.process_bar")
         if not snapshot.available or snapshot.n_bars == 0:
             raise ValueError("fail-closed: cannot process bar on unavailable/empty market snapshot")
@@ -2859,6 +3609,18 @@ class LivePaperMarathonRunner:
             raise IndexError(f"bar_idx={bar_idx} out of range [0, {snapshot.n_bars - 1}]")
 
         bar_date = _parse_utc_date_str(snapshot.dates[bar_idx], "bar_date")
+        effective_as_of = (
+            _parse_utc_datetime(as_of_utc, "as_of_utc") if as_of_utc is not None else _utc_now()
+        )
+
+        # Mandatory closed-bar check (bar_open + 1d <= as_of_utc) & optional 48h freshness check
+        # MUST run BEFORE duplicate skip or any persistence mutation (Finding #7).
+        _check_bar_closed_and_fresh(
+            bar_date=bar_date,
+            as_of_dt=effective_as_of,
+            enforce_freshness=enforce_freshness,
+            max_data_age_h=max_data_age_h,
+        )
 
         # Strict monotonic timestamp check (fail-closed on out-of-order / past dates)
         if self._last_bar_date is not None:
@@ -2880,64 +3642,84 @@ class LivePaperMarathonRunner:
                     )
                 raise ValueError(f"duplicate bar_date {bar_date!r} already processed")
 
-        self._assert_journal_aligned_for_append()
-        mem_snap = self._snapshot_memory()
-        try:
-            signals = compute_causal_marathon_signals(
-                snapshot=snapshot,
-                bar_idx=bar_idx,
-                exec_config=self.exec_config,
-            )
-
-            tier_results: Dict[str, Any] = {}
-            for tid in self._tier_order:
-                tier_results[tid] = self._step_single_tier(
-                    book=self._books[tid],
+        with _marathon_state_lock(self.state_dir):
+            self._assert_journal_aligned_for_append()
+            mem_snap = self._snapshot_memory()
+            journal_committed = False
+            try:
+                signals = compute_causal_marathon_signals(
                     snapshot=snapshot,
-                    bar_date=bar_date,
-                    signals=signals,
+                    bar_idx=bar_idx,
+                    exec_config=self.exec_config,
                 )
 
-            next_seq = self._tick_count + 1
-            prev_hash = self._last_journal_hash
+                tier_results: Dict[str, Any] = {}
+                for tid in self._tier_order:
+                    tier_results[tid] = self._step_single_tier(
+                        book=self._books[tid],
+                        snapshot=snapshot,
+                        bar_date=bar_date,
+                        signals=signals,
+                    )
 
-            unsigned_record: Dict[str, Any] = {
-                "bar_date": bar_date,
-                "candidate_status": CANDIDATE_STATUS,
-                "data_source": snapshot.data_source,
-                "execution_mode": EXECUTION_MODE,
-                "live_order_capable": False,
-                "live_orders_sent": 0,
-                "netting": {
-                    "netting_efficiency_pct": round(float(signals["netting_efficiency_pct"]), 4),
-                    "portfolio_vol_ann": round(float(signals["portfolio_vol_ann"]), 6),
-                    "post_net_gross": round(float(signals["post_net_gross"]), 6),
-                    "pre_net_gross": round(float(signals["pre_net_gross"]), 6),
-                },
-                "prev_hash": prev_hash,
-                "regime_signals": signals["regime_signals"],
-                "schema_version": SCHEMA_VERSION,
-                "seq": next_seq,
-                "sleeve_weights": signals["sleeve_weights"],
-                "tiers": tier_results,
-                "universe_active_coins": len(signals["active_coins"]),
-            }
-            entry_hash = hashlib.sha256(_canonical_json_bytes(unsigned_record)).hexdigest()
-            signed_record = dict(unsigned_record)
-            signed_record["entry_hash"] = entry_hash
+                next_seq = self._tick_count + 1
+                prev_hash = self._last_journal_hash
 
-            self._tick_count = next_seq
-            self._last_bar_date = bar_date
-            self._last_journal_hash = entry_hash
-            self._data_source = snapshot.data_source
-            self._universe_coins_count = snapshot.n_coins
-            self._hl_shadow_meta = dict(snapshot.hl_shadow_meta)
+                unsigned_record: Dict[str, Any] = {
+                    "bar_date": bar_date,
+                    "candidate_status": CANDIDATE_STATUS,
+                    "data_source": snapshot.data_source,
+                    "execution_mode": EXECUTION_MODE,
+                    "live_order_capable": False,
+                    "live_orders_sent": 0,
+                    "netting": {
+                        "netting_efficiency_pct": round(float(signals["netting_efficiency_pct"]), 4),
+                        "netting_efficiency_pct_exact": float(signals["netting_efficiency_pct"]),
+                        "portfolio_vol_ann": round(float(signals["portfolio_vol_ann"]), 6),
+                        "post_net_gross": round(float(signals["post_net_gross"]), 6),
+                        "pre_net_gross": round(float(signals["pre_net_gross"]), 6),
+                    },
+                    "prev_hash": prev_hash,
+                    "regime_signals": signals["regime_signals"],
+                    "schema_version": SCHEMA_VERSION,
+                    "seq": next_seq,
+                    "sleeve_weights": signals["sleeve_weights"],
+                    "tiers": tier_results,
+                    "universe_active_coins": len(signals["active_coins"]),
+                }
+                entry_hash = hashlib.sha256(_canonical_json_bytes(unsigned_record)).hexdigest()
+                signed_record = dict(unsigned_record)
+                signed_record["entry_hash"] = entry_hash
 
-            self._persist_checkpoint_journal_summary(signed_record)
-            return _sanitize_json(signed_record)
-        except BaseException:
-            self._restore_memory(mem_snap)
-            raise
+                self._tick_count = next_seq
+                self._last_bar_date = bar_date
+                self._last_journal_hash = entry_hash
+                self._data_source = snapshot.data_source
+                self._universe_coins_count = snapshot.n_coins
+                self._hl_shadow_meta = dict(snapshot.hl_shadow_meta)
+
+                # Pre-serialize checkpoint bytes before touching disk so JSON errors never commit
+                state_bytes = json.dumps(
+                    self._serialize_state_dict(),
+                    sort_keys=True,
+                    indent=2,
+                    allow_nan=False,
+                ).encode("utf-8")
+
+                # 1. Authoritative commit: append + flush + fsync journal FIRST
+                self._append_journal_atomic(signed_record)
+                journal_committed = True
+
+                # 2. Write durable checkpoint AFTER authoritative journal commit
+                self._write_checkpoint_durable(pre_serialized_state_bytes=state_bytes)
+
+                # 3. Write regenerable summary projection LAST (never rolls back committed state)
+                self._write_summary_projection()
+                return _sanitize_json(signed_record)
+            except BaseException:
+                if not journal_committed:
+                    self._restore_memory(mem_snap)
+                raise
 
     def verify_journal(self) -> Dict[str, Any]:
         return verify_marathon_journal(self.state_dir)
@@ -2958,6 +3740,8 @@ def run_marathon_backfill(
     tiers: Sequence[MarathonTierSpec] = DEFAULT_MARATHON_TIERS,
     exec_config: Optional[MarathonExecutionConfig] = None,
     as_of_utc: Optional[Union[str, datetime]] = None,
+    enforce_freshness: bool = False,
+    max_data_age_h: float = MAX_DATA_AGE_H,
     live: bool = False,
 ) -> Dict[str, Any]:
     """Run causal multi-day paper marathon backfill across all 4 `$200k` tiers."""
@@ -2967,17 +3751,20 @@ def run_marathon_backfill(
     if backfill_days is not None and (isinstance(backfill_days, bool) or int(backfill_days) <= 0):
         raise ValueError(f"backfill_days must be None or positive int, got {backfill_days!r}")
 
-    snap = (
-        snapshot
-        if snapshot is not None
-        else load_real_hl_market_snapshot(
+    effective_as_of = (
+        _parse_utc_datetime(as_of_utc, "as_of_utc") if as_of_utc is not None else _utc_now()
+    )
+
+    if snapshot is not None:
+        snap = _filter_snapshot_as_of(snapshot, as_of_dt=effective_as_of, coins=coins)
+    else:
+        snap = load_real_hl_market_snapshot(
             root=root,
             coins=coins,
             max_bars=None,
-            as_of_utc=as_of_utc,
+            as_of_utc=effective_as_of,
             synthetic_bars=synthetic_bars,
         )
-    )
 
     runner = LivePaperMarathonRunner(
         state_dir=resolved_dir,
@@ -2994,6 +3781,18 @@ def run_marathon_backfill(
         summary["tick_results"] = []
         return _sanitize_json(summary)
 
+    if enforce_freshness:
+        latest_age_h = (effective_as_of - _bar_close_utc(snap.dates[-1])).total_seconds() / 3600.0
+        if latest_age_h > float(max_data_age_h):
+            summary = runner.build_summary(status="STALE_MARKET_DATA_FAIL_CLOSED")
+            summary["data_reason"] = "stale_market_data"
+            summary["data_age_h"] = round(latest_age_h, 4)
+            summary["max_data_age_h"] = float(max_data_age_h)
+            summary["warnings"] = list(snap.warnings)
+            summary["ticks_processed"] = 0
+            summary["tick_results"] = []
+            return _sanitize_json(summary)
+
     if runner.last_bar_date is not None and snap.dates[-1] < runner.last_bar_date:
         raise ValueError(
             f"fail-closed: non-monotonic backfill snapshot latest date {snap.dates[-1]!r} "
@@ -3006,7 +3805,14 @@ def run_marathon_backfill(
         bar_date = snap.dates[idx]
         if runner.last_bar_date is not None and bar_date <= runner.last_bar_date:
             continue
-        rec = runner.process_bar(snap, bar_idx=idx, skip_if_processed=True, live=False)
+        rec = runner.process_bar(
+            snap,
+            bar_idx=idx,
+            skip_if_processed=True,
+            live=False,
+            as_of_utc=effective_as_of,
+            enforce_freshness=False,
+        )
         if not rec.get("skipped_duplicate"):
             processed_records.append(rec)
 
@@ -3027,23 +3833,44 @@ def run_marathon_tick(
     tiers: Sequence[MarathonTierSpec] = DEFAULT_MARATHON_TIERS,
     exec_config: Optional[MarathonExecutionConfig] = None,
     as_of_utc: Optional[Union[str, datetime]] = None,
+    enforce_freshness: Optional[bool] = None,
+    max_data_age_h: float = MAX_DATA_AGE_H,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Execute one causal paper marathon tick (defaults to the latest closed bar)."""
+    """Execute one causal paper marathon tick (strictly closed bar + optional 48h freshness check)."""
     _refuse_live(live, context="run_marathon_tick")
     resolved_dir = validate_marathon_state_dir(state_dir)
 
-    snap = (
-        snapshot
-        if snapshot is not None
-        else load_real_hl_market_snapshot(
+    effective_as_of = (
+        _parse_utc_datetime(as_of_utc, "as_of_utc") if as_of_utc is not None else _utc_now()
+    )
+    eff_freshness = (
+        bool(enforce_freshness)
+        if enforce_freshness is not None
+        else (as_of_utc is not None or (snapshot is None and synthetic_bars is None))
+    )
+
+    requested_bar_date: Optional[str] = None
+    if snapshot is not None:
+        if bar_idx is not None and snapshot.available and snapshot.n_bars > 0:
+            if int(bar_idx) < 0 or int(bar_idx) >= snapshot.n_bars:
+                raise IndexError(f"bar_idx={bar_idx} out of range [0, {snapshot.n_bars - 1}]")
+            requested_bar_date = _parse_utc_date_str(snapshot.dates[int(bar_idx)], "bar_date")
+            # Reject explicit targeting of a forming bar immediately instead of shifting index
+            _check_bar_closed_and_fresh(
+                bar_date=requested_bar_date,
+                as_of_dt=effective_as_of,
+                enforce_freshness=False,
+            )
+        snap = _filter_snapshot_as_of(snapshot, as_of_dt=effective_as_of, coins=coins)
+    else:
+        snap = load_real_hl_market_snapshot(
             root=root,
             coins=coins,
             max_bars=None,
-            as_of_utc=as_of_utc,
+            as_of_utc=effective_as_of,
             synthetic_bars=synthetic_bars,
         )
-    )
 
     runner = LivePaperMarathonRunner(
         state_dir=resolved_dir,
@@ -3060,8 +3887,35 @@ def run_marathon_tick(
         summary["ticks_processed"] = 0
         return _sanitize_json(summary)
 
-    target_idx = (snap.n_bars - 1) if bar_idx is None else int(bar_idx)
-    rec = runner.process_bar(snap, bar_idx=target_idx, skip_if_processed=True, live=False)
+    if requested_bar_date is not None:
+        target_idx = snap.dates.index(requested_bar_date)
+    else:
+        target_idx = (snap.n_bars - 1) if bar_idx is None else int(bar_idx)
+
+    if target_idx < 0 or target_idx >= snap.n_bars:
+        raise IndexError(f"bar_idx={target_idx} out of range [0, {snap.n_bars - 1}]")
+
+    target_bar_date = snap.dates[target_idx]
+    data_age_h = (effective_as_of - _bar_close_utc(target_bar_date)).total_seconds() / 3600.0
+    if eff_freshness and data_age_h > float(max_data_age_h):
+        summary = runner.build_summary(status="STALE_MARKET_DATA_FAIL_CLOSED")
+        summary["data_reason"] = "stale_market_data"
+        summary["data_age_h"] = round(data_age_h, 4)
+        summary["max_data_age_h"] = float(max_data_age_h)
+        summary["warnings"] = list(snap.warnings)
+        summary["tick_result"] = None
+        summary["ticks_processed"] = 0
+        return _sanitize_json(summary)
+
+    rec = runner.process_bar(
+        snap,
+        bar_idx=target_idx,
+        skip_if_processed=True,
+        live=False,
+        as_of_utc=effective_as_of,
+        enforce_freshness=eff_freshness,
+        max_data_age_h=max_data_age_h,
+    )
     summary = runner.build_summary(status="OK")
     summary["tick_result"] = rec
     summary["ticks_processed"] = 0 if rec.get("skipped_duplicate") else 1
@@ -3075,20 +3929,36 @@ def load_marathon_summary(
     """Load terminal-ready summary from `state_dir` with live journal integrity verification."""
     resolved_dir = validate_marathon_state_dir(state_dir)
     summary_path = resolved_dir / SUMMARY_FILENAME
+    summary_bak = summary_path.with_name(summary_path.name + fsutil.BAK)
     state_path = resolved_dir / STATE_FILENAME
+    journal_path = resolved_dir / JOURNAL_FILENAME
+
+    _assert_contained_regular_path(resolved_dir, summary_path, allow_missing=True)
+    _assert_contained_regular_path(resolved_dir, summary_bak, allow_missing=True)
+    _assert_contained_regular_path(resolved_dir, state_path, allow_missing=True)
+    _assert_contained_regular_path(resolved_dir, journal_path, allow_missing=True)
 
     chain = verify_marathon_journal(resolved_dir)
+    chain_only, _records = _verify_journal_chain_only(resolved_dir)
 
     if summary_path.exists():
-        doc = fsutil.read_json_safe(summary_path, strict=True, notify=lambda _m: None)
-        if not isinstance(doc, dict):
-            raise ValueError(f"corrupt summary file at {summary_path}")
-        if doc.get("execution_mode") != EXECUTION_MODE or doc.get("live_order_capable") is not False:
-            raise PermissionError("fail-closed: summary violates PAPER_SHADOW_ONLY contract")
-        doc["chain_integrity"] = chain
-        return _sanitize_json(doc)
+        try:
+            doc = _read_strict_json_with_bak(resolved_dir, summary_path)
+            if not isinstance(doc, dict):
+                raise ValueError(f"corrupt summary file at {summary_path}")
+            if doc.get("execution_mode") != EXECUTION_MODE or doc.get("live_order_capable") is not False:
+                raise PermissionError("fail-closed: summary violates PAPER_SHADOW_ONLY contract")
+            # If summary lags behind a valid authoritative journal, regenerate from reconciled runner
+            if not (chain_only["valid"] and int(doc.get("tick_count", -1)) != int(chain_only["entries"])):
+                doc["chain_integrity"] = chain
+                return _sanitize_json(doc)
+        except PermissionError:
+            raise
+        except Exception:
+            if not (state_path.exists() or journal_path.exists()):
+                raise
 
-    if state_path.exists():
+    if state_path.exists() or journal_path.exists():
         runner = LivePaperMarathonRunner(state_dir=resolved_dir, live=False)
         return runner.build_summary(status="OK")
 
@@ -3199,6 +4069,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional comma-separated subset of coins (e.g., BTC,ETH,SOL,HYPE).",
     )
+    parser.add_argument(
+        "--as-of-utc",
+        type=str,
+        default=None,
+        help="Optional explicit UTC cutoff timestamp (ISO-8601); defaults to current UTC.",
+    )
     parser.add_argument("--verify", action="store_true", help="Verify SHA-256 hash-chained journal integrity.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit strict JSON summary to stdout.")
     parser.add_argument(
@@ -3223,6 +4099,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state_dir=args.state_dir,
             backfill_days=args.backfill_days,
             coins=coin_list,
+            as_of_utc=args.as_of_utc,
             live=False,
         )
         # Drop bulky per-tick list from CLI JSON printout while preserving full summary
@@ -3232,6 +4109,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             root=args.root,
             state_dir=args.state_dir,
             coins=coin_list,
+            as_of_utc=args.as_of_utc,
+            enforce_freshness=True,
             live=False,
         )
         summary_out = {k: v for k, v in summary.items() if k != "tick_result"}
@@ -3267,6 +4146,7 @@ __all__ = [
     "DEFAULT_MARATHON_STATE_DIR",
     "DEFAULT_MARATHON_TIERS",
     "DEFAULT_MARATHON_TIERS_BY_ID",
+    "DEFAULT_MAX_PARTICIPATION_RATE",
     "DEFAULT_SLEEVE_BUDGETS",
     "EXECUTION_MODE",
     "FEE_SCHEDULE_VERIFIED",
@@ -3274,13 +4154,16 @@ __all__ = [
     "HLMarketSnapshot",
     "JOURNAL_FILENAME",
     "LIVE_ORDER_CAPABLE",
+    "LOCK_FILENAME",
     "LivePaperMarathonRunner",
+    "MAX_DATA_AGE_H",
     "MarathonExecutionConfig",
     "MarathonTierSpec",
     "SCHEMA_VERSION",
     "SLEEVE_NAMES",
     "STATE_FILENAME",
     "SUMMARY_FILENAME",
+    "_assert_contained_regular_path",
     "compute_causal_marathon_signals",
     "compute_tier_target_weights",
     "format_marathon_summary_table",
