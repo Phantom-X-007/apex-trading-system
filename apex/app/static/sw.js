@@ -11,9 +11,9 @@
      waits up to PAGE_WAIT_UPDATED_MS for the PC instead of PAGE_WAIT_MS;
    - when the kept copy was served and the PC's page then arrives and differs, every open page is told (app.js reloads once for it);
    - /static/app.js and app.css asked for without ?v= come from the PC first: only a versioned address is known never to change.
-   Never kept (2026-11-18 review): /reports/ pages, always the PC's (offline: the "can't reach the PC" page). The home-screen app
-   opens /?t=<token> (the manifest's start_url), so that page is kept like any other: it is what opens offline. A 401 or 403 from the
-   PC (a link that was revoked) deletes whatever was kept for that address, so the phone stops showing it. */
+   Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
+   <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
+   that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
 const SHELL = "apex-shell-v12";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
@@ -21,6 +21,7 @@ const UPDATE_WINDOW_MS = 10 * 60 * 1000;
 let updatedAt = 0;                       // when this worker took over or saw the PC serve a changed page
 
 const bodyOf = async (r) => { try { return r && typeof r.clone === "function" ? await r.clone().text() : null; } catch (e) { return null; } };
+const hasAuthTokenMeta = (html) => typeof html === "string" && /<meta\b[^>]*\bname\s*=\s*["']?apex-token["']?/i.test(html);
 const offline = () => new Response("<!doctype html><meta name=color-scheme content=dark><body style='background:#060706;color:#e8ecdf;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0'>APEX can't reach the PC right now. Check the PC is on and try again.", { headers: { "Content-Type": "text/html; charset=utf-8" } });
 
 self.addEventListener("install", () => self.skipWaiting());
@@ -30,8 +31,8 @@ self.addEventListener("activate", (e) => e.waitUntil((async () => {
   await self.clients.claim();
 })()));
 
-async function forget(req) {                                       // the PC refused this address: no kept copy of it may be shown again
-  try { const cache = await caches.open(SHELL); await cache.delete(req, { ignoreSearch: false, ignoreVary: true }); } catch (e) { }
+async function forget(req) {                                       // the PC refused this address: no kept copy (or ?t= variant) may be shown again
+  try { const cache = await caches.open(SHELL); await cache.delete(req, { ignoreSearch: true, ignoreVary: true }); } catch (e) { }
 }
 
 async function tellPages(id) {
@@ -47,18 +48,23 @@ self.addEventListener("fetch", (e) => {
     e.respondWith(fetch(req).then(async (res) => { if (res.status === 401 || res.status === 403) await forget(req); return res; }).catch(() => offline()));
     return;
   }
-  if (req.mode === "navigate") {                                   // the page: from the PC first, the kept copy only when the PC is out of reach
+  if (req.mode === "navigate") {                                   // the page: from the PC first; tokenized or authenticated HTML is never cached
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
-      const kept = await cache.match(req, { ignoreVary: true });
+      const hasTokenParam = url.searchParams.has("t");
+      const kept = hasTokenParam ? null : await cache.match(req, { ignoreVary: true });
       const keptBody = kept ? bodyOf(kept) : Promise.resolve(null);
       let changed = null;
       const fresh = fetch(req).then(async (res) => {
         if (res.status === 401 || res.status === 403) await forget(req);
         else if (res.ok && !res.redirected && res.type === "basic") {
           const [was, now] = await Promise.all([keptBody, bodyOf(res)]);
-          if (was !== null && now !== null && was !== now) { updatedAt = Date.now(); changed = String(now.length) + ":" + updatedAt; }
-          await cache.put(req, res.clone());
+          if (hasTokenParam || now === null || hasAuthTokenMeta(now)) {
+            await forget(req);
+          } else {
+            if (was !== null && now !== null && was !== now) { updatedAt = Date.now(); changed = String(now.length) + ":" + updatedAt; }
+            await cache.put(req, res.clone());
+          }
         }
         return res;
       }).catch(() => null);

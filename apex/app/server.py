@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import html
 import json
+import math
 import mimetypes
 import os
 import re
@@ -43,8 +45,20 @@ TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
 VERSION = "1.0.0"
-OWNER_ONLY = ("/api/log", "/api/audit", "/api/account/raw", "/api/latency")   # raw logs, the control audit trail, the exchange's raw answer and
-                                                                                # a probe that sends requests to the exchange: not for view-only links
+OWNER_ONLY = (
+    "/api/log",
+    "/api/logs",
+    "/api/audit",
+    "/api/account/raw",
+    "/api/latency",
+    "/api/docs",
+    "/api/doc",
+    "/api/services",
+)   # raw logs, log/doc listings, host service diagnostics, the control audit trail, the exchange's raw answer and
+    # a probe that sends requests to the exchange: not for view-only links
+MAX_CONCURRENT_REQUESTS = 64
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_PURE_NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 # What a view-only (team) link is not shown of an account the desk reads: the exchange's raw answer, every closed position at original
 # entries (the accounting export's), the deposits and withdrawals, and the exchange's full value history (2026-11-18 review: the desk
 # handed a team link what /api/account/raw refuses it).
@@ -76,6 +90,29 @@ def _mask_root_paths(o, roots):
     return o
 
 
+def _drop_key(o, key: str):
+    if isinstance(o, dict):
+        return {k: _drop_key(v, key) for k, v in o.items() if k != key}
+    if isinstance(o, (list, tuple)):
+        return [_drop_key(v, key) for v in o]
+    return o
+
+
+def _csv_safe_cell(val):
+    """Neutralize spreadsheet formula injection (L-06) while keeping pure finite numbers numeric."""
+    if not isinstance(val, str) or not val:
+        return val
+    if val[0] not in _CSV_FORMULA_PREFIXES:
+        return val
+    if _CSV_PURE_NUM.match(val):
+        try:
+            if math.isfinite(float(val)):
+                return val
+        except ValueError:
+            pass
+    return "'" + val
+
+
 def for_viewer(path: str, obj):
     """The answer a view-only link gets: the owner's, less what only the owner sees. Never changes obj (it can be a cached value)."""
     roots = tuple(dict.fromkeys([str(D.ROOT), str(D.ROOT).replace("\\", "/"), str(D.ROOT).replace("/", "\\")]))
@@ -93,8 +130,13 @@ def for_viewer(path: str, obj):
                     a["flows"] = {kk: v for kk, v in a["flows"].items() if kk != "events"}
                 out[k] = a
         out = mask_addresses(out)
-    elif path in ("/api/mainnet", "/api/testnet", "/api/testnet/live"):
-        out = mask_addresses(out)
+    elif path == "/api/testnet":                               # H-02: drop raw operational logs for view-only links
+        for k in ("keepalive", "loop_log"):
+            out.pop(k, None)
+    elif path == "/api/runner":                                # H-02: drop order ticket logs for view-only links
+        out.pop("tickets", None)
+    elif path == "/api/portfolio":                             # H-02: drop nested exchange value history for view-only links
+        out = _drop_key(out, "history")
     elif path == "/api/apex2":                                 # 2026-11-20 security review: the treasury ledger is the owner's, and
         out.pop("ledger", None)                                # exchange error text in the stops record can carry an address
     out = mask_addresses(out)                                  # every viewer answer: no full address, whatever the route
@@ -150,6 +192,35 @@ def warm_once() -> bool:
 _ACTIVE_SERVERS: list = []
 
 
+def _write_token_file(path: Path, tok: str) -> None:
+    """Write a secret token atomically with owner-only (0o600) permissions before placing it at path (M-07)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
+            f.write(tok)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def token() -> str:
     D.APP.mkdir(parents=True, exist_ok=True)
     try:
@@ -159,7 +230,7 @@ def token() -> str:
     except OSError:
         pass
     t = secrets.token_urlsafe(32)
-    TOKEN_FILE.write_text(t, encoding="utf-8")
+    _write_token_file(TOKEN_FILE, t)
     return t
 
 
@@ -167,9 +238,7 @@ def rotate_owner_token() -> dict:
     """Audit A10: replace state/app/token atomically and update active servers in memory so old phone links stop at once."""
     D.APP.mkdir(parents=True, exist_ok=True)
     new_tok = secrets.token_urlsafe(32)
-    tmp = TOKEN_FILE.with_suffix(".tmp")
-    tmp.write_text(new_tok, encoding="utf-8")
-    os.replace(tmp, TOKEN_FILE)
+    _write_token_file(TOKEN_FILE, new_tok)
     for srv in list(_ACTIVE_SERVERS):
         srv.token = new_tok
     return {"rotated": True, "at": D.iso_now(), "note": "owner link replaced: all previous owner sessions and Home Screen links are revoked; reopen APEX Control Center.bat on this PC for the new QR"}
@@ -276,12 +345,42 @@ class App(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = sys.platform != "win32"      # on Windows it would let a second server bind the same port
 
-    def __init__(self, addr, tok: str):
+    def __init__(self, addr, tok: str, max_concurrent: int = MAX_CONCURRENT_REQUESTS):
         super().__init__(addr, Handler)
         self.token = tok
         self.routes = routes()
         self.port = self.server_address[1]
+        self._req_sem = threading.BoundedSemaphore(max_concurrent)
         _ACTIVE_SERVERS.append(self)
+
+    def process_request(self, request, client_address):
+        if not self._req_sem.acquire(blocking=False):
+            try:
+                request.settimeout(2)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Content-Length: 11\r\n"
+                    b"Retry-After: 2\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"server busy"
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._req_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._req_sem.release()
 
     def server_close(self):
         try:
@@ -294,6 +393,7 @@ class App(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     server: App
     server_version = "APEX-CC/" + VERSION
+    timeout = 15
 
     # ------------------------------------------------------------------ plumbing
     def log_message(self, fmt, *args):
@@ -312,7 +412,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
+        )
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -445,12 +548,14 @@ class Handler(BaseHTTPRequestHandler):
             if rows:
                 w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
                 w.writeheader()
-                w.writerows(rows)
+                w.writerows({k: _csv_safe_cell(v) for k, v in row.items()} for row in rows)
             name = f"apex-{account}-{kind}-{time.strftime('%Y-%m-%d')}.csv"
             return self._send(200, buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", {"Content-Disposition": f'attachment; filename="{name}"'})
         if url.path == "/reports/dashboard.html":
             if not authed:
                 return self._send(401, b"unauthorized", "text/plain")
+            if role != "owner":
+                return self._send(403, b"view-only link", "text/plain")
             p = D.ROOT / "reports" / "dashboard.html"
             return self._send(200, p.read_bytes(), "text/html; charset=utf-8") if p.exists() else self._send(404, b"run 'Rebuild static dashboard' first", "text/plain")
         if url.path == "/track_record.html":                 # the investor pack (apex.fund.track_record): this one file of state/app, nothing else there
@@ -565,14 +670,20 @@ class Handler(BaseHTTPRequestHandler):
     def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False):
         name = R.viewer_name(tok) if role == "viewer" else "owner"
         folder, prefix = (STATIC / "v2", "/v2/") if v2 else (STATIC, "/static/")
-        html = ((folder / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
-                .replace("{{ROLE}}", role).replace("{{WHO}}", (name or "team").replace("<", "").replace('"', "")))
+        page = (
+            (folder / "index.html")
+            .read_text(encoding="utf-8")
+            .replace("{{TOKEN}}", html.escape(tok, quote=True))
+            .replace("{{VERSION}}", html.escape(VERSION, quote=True))
+            .replace("{{ROLE}}", html.escape(role, quote=True))
+            .replace("{{WHO}}", html.escape(name or "team", quote=True))
+        )
         for asset in ("app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css"):   # a new version reaches every browser and phone at once
             try:
-                html = html.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
+                page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
             except OSError:
                 pass
-        return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", extra)
+        return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8", extra)
 
 
 LOCKED = """<!doctype html><meta charset=utf-8><title>APEX Control Center</title>
