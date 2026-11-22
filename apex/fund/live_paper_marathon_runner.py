@@ -949,12 +949,17 @@ def load_real_hl_market_snapshot(
 
     hl_dir = root_path / "data" / "hl"
     d1_dir = hl_dir / "d1"
+    live_d1_dir = hl_dir / "live" / "d1"
     funding_dir = hl_dir / "funding_recent"
+    live_funding_dir = hl_dir / "live" / "funding"
     premium_dir = hl_dir / "premium_m"
+    live_premium_dir = hl_dir / "live" / "premium"
 
     hl_shadow_meta = _read_hl_shadow_metadata_readonly(root_path) if include_hl_shadow else {}
 
-    if not d1_dir.is_dir() or d1_dir.is_symlink():
+    has_d1 = d1_dir.is_dir() and not d1_dir.is_symlink()
+    has_live_d1 = live_d1_dir.is_dir() and not live_d1_dir.is_symlink()
+    if not has_d1 and not has_live_d1:
         return HLMarketSnapshot(
             dates=(),
             coins=(),
@@ -969,19 +974,25 @@ def load_real_hl_market_snapshot(
             warnings=(f"no d1 directory at {d1_dir}",),
         )
 
-    parquet_files = [
-        p
-        for p in sorted(d1_dir.glob("*.parquet"))
-        if p.is_file() and not p.is_symlink() and not _is_forbidden_secret_path(p)
-    ]
+    # Collect per-coin source paths from both archived `data/hl/d1` and live `data/hl/live/d1`
+    coin_sources: Dict[str, List[Path]] = {}
+    for src_dir in (d1_dir, live_d1_dir):
+        if not src_dir.is_dir() or src_dir.is_symlink():
+            continue
+        for p in sorted(src_dir.glob("*.parquet")):
+            if p.is_file() and not p.is_symlink() and not _is_forbidden_secret_path(p):
+                c_key = p.stem.upper()
+                coin_sources.setdefault(c_key, []).append(p)
+
+    coin_keys = sorted(coin_sources.keys())
     if coins is not None:
         wanted = {str(c).strip().upper() for c in coins if str(c).strip()}
-        parquet_files = [p for p in parquet_files if p.stem.upper() in wanted]
+        coin_keys = [c for c in coin_keys if c in wanted]
 
     if max_coins is not None:
-        parquet_files = parquet_files[: int(max_coins)]
+        coin_keys = coin_keys[: int(max_coins)]
 
-    if not parquet_files:
+    if not coin_keys:
         return HLMarketSnapshot(
             dates=(),
             coins=(),
@@ -1027,116 +1038,129 @@ def load_real_hl_market_snapshot(
 
     as_of_pd = pd.Timestamp(as_of_dt) if as_of_dt is not None else None
 
-    for p_d1 in parquet_files:
-        coin = p_d1.stem.upper()
-        try:
-            df = pd.read_parquet(p_d1)
-        except Exception as exc:
-            warnings.append(f"d1:{coin}: read error ({exc})")
-            continue
-
-        required_cols = {"o", "h", "l", "c", "v"}
-        if df is None or df.empty or not required_cols.issubset(set(df.columns)):
-            warnings.append(f"d1:{coin}: missing required columns {sorted(required_cols)}")
-            continue
-
-        dt_idx = _to_utc_index(df.index)
-        valid_ts_mask = ~dt_idx.isna()
-        df = df.loc[valid_ts_mask].copy()
-        df.index = dt_idx[valid_ts_mask]
-        df = df.sort_index()
-        df = df[~df.index.duplicated(keep="last")]
-
-        # Closed-bar rule (GROUND_TRUTH.md §2): daily bar labelled D closes at D + 1 day.
-        if as_of_pd is not None:
-            df = df.loc[(df.index + pd.Timedelta(days=1)) <= as_of_pd]
-        if df.empty:
-            continue
-
+    for coin in coin_keys:
+        src_paths = coin_sources[coin]
+        stem_hint = src_paths[0].stem
         coin_bars: Dict[str, Dict[str, float]] = {}
-        for ts, row in df[["o", "h", "l", "c", "v"]].iterrows():
-            d_str = ts.strftime("%Y-%m-%d")
-            bar = _validate_ohlcv_bar(
-                {"o": row["o"], "h": row["h"], "l": row["l"], "c": row["c"], "v": row["v"]},
-                coin,
-                d_str,
-            )
-            if bar is not None:
-                coin_bars[d_str] = bar
-                all_dates.add(d_str)
+        prev_close: Optional[float] = None
+        for p_d1 in src_paths:
+            try:
+                df = pd.read_parquet(p_d1)
+            except Exception as exc:
+                warnings.append(f"d1:{coin}: read error ({exc})")
+                continue
+
+            min_cols = {"h", "l", "c", "v"}
+            if df is None or df.empty or not min_cols.issubset(set(df.columns)):
+                warnings.append(f"d1:{coin}: missing required columns {sorted(min_cols)}")
+                continue
+
+            dt_idx = _to_utc_index(df.index)
+            valid_ts_mask = ~dt_idx.isna()
+            df = df.loc[valid_ts_mask].copy()
+            df.index = dt_idx[valid_ts_mask]
+            df = df.sort_index()
+            df = df[~df.index.duplicated(keep="last")]
+
+            # Closed-bar rule (GROUND_TRUTH.md §2): daily bar labelled D closes at D + 1 day.
+            if as_of_pd is not None:
+                df = df.loc[(df.index + pd.Timedelta(days=1)) <= as_of_pd]
+            if df.empty:
+                continue
+
+            has_open = "o" in df.columns
+            cols = ["o", "h", "l", "c", "v"] if has_open else ["h", "l", "c", "v"]
+            for ts, row in df[cols].iterrows():
+                d_str = ts.strftime("%Y-%m-%d")
+                c_raw = row["c"]
+                o_raw = row["o"] if has_open else (prev_close if prev_close is not None else c_raw)
+                bar = _validate_ohlcv_bar(
+                    {"o": o_raw, "h": row["h"], "l": row["l"], "c": c_raw, "v": row["v"]},
+                    coin,
+                    d_str,
+                )
+                if bar is not None:
+                    coin_bars[d_str] = bar
+                    prev_close = bar["c"]
+                    all_dates.add(d_str)
 
         if not coin_bars:
             continue
         ohlcv[coin] = coin_bars
 
-        # Load matching funding_recent/<COIN>.parquet if present
+        # Load matching funding_recent/<COIN>.parquet AND live/funding/<COIN>.parquet (live overlays archive)
         coin_f_sum: Dict[str, float] = {}
         coin_f_mean: Dict[str, float] = {}
-        p_fund = funding_dir / f"{p_d1.stem}.parquet"
-        if not p_fund.is_file():
-            p_fund = funding_dir / f"{coin}.parquet"
-        if p_fund.is_file() and not p_fund.is_symlink() and not _is_forbidden_secret_path(p_fund):
-            try:
-                fdf = pd.read_parquet(p_fund)
-                if fdf is not None and not fdf.empty and "rate" in fdf.columns:
-                    f_idx = _to_utc_index(fdf.index)
-                    f_mask = ~f_idx.isna()
-                    fdf = fdf.loc[f_mask].copy()
-                    fdf.index = f_idx[f_mask]
-                    fdf = fdf.sort_index()
-                    fdf = fdf[~fdf.index.duplicated(keep="last")]
-                    if as_of_pd is not None:
-                        fdf = fdf.loc[fdf.index <= as_of_pd]
-                    rates = pd.to_numeric(fdf["rate"], errors="coerce")
-                    rates = rates.replace([float("inf"), float("-inf")], float("nan")).dropna()
-                    if not rates.empty:
-                        # Clip individual hourly rates to Hyperliquid's +/-4%/h venue cap
-                        rates = rates.clip(lower=-_HL_MAX_HOURLY_FUNDING_ABS, upper=_HL_MAX_HOURLY_FUNDING_ABS)
-                        day_keys = rates.index.floor("D")
-                        grouped_sum = rates.groupby(day_keys).sum()
-                        grouped_mean = rates.groupby(day_keys).mean()
-                        for ts_day, f_sum_val in grouped_sum.items():
-                            d_str = ts_day.strftime("%Y-%m-%d")
-                            f_sum_f = float(f_sum_val)
-                            f_mean_f = float(grouped_mean.loc[ts_day])
-                            if math.isfinite(f_sum_f) and math.isfinite(f_mean_f):
-                                coin_f_sum[d_str] = max(
-                                    -_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_sum_f)
-                                )
-                                coin_f_mean[d_str] = f_mean_f
-            except Exception as exc:
-                warnings.append(f"funding_recent:{coin}: read error ({exc})")
+        for f_dir in (funding_dir, live_funding_dir):
+            if not f_dir.is_dir() or f_dir.is_symlink():
+                continue
+            p_fund = f_dir / f"{stem_hint}.parquet"
+            if not p_fund.is_file():
+                p_fund = f_dir / f"{coin}.parquet"
+            if p_fund.is_file() and not p_fund.is_symlink() and not _is_forbidden_secret_path(p_fund):
+                try:
+                    fdf = pd.read_parquet(p_fund)
+                    if fdf is not None and not fdf.empty and "rate" in fdf.columns:
+                        f_idx = _to_utc_index(fdf.index)
+                        f_mask = ~f_idx.isna()
+                        fdf = fdf.loc[f_mask].copy()
+                        fdf.index = f_idx[f_mask]
+                        fdf = fdf.sort_index()
+                        fdf = fdf[~fdf.index.duplicated(keep="last")]
+                        if as_of_pd is not None:
+                            fdf = fdf.loc[fdf.index <= as_of_pd]
+                        rates = pd.to_numeric(fdf["rate"], errors="coerce")
+                        rates = rates.replace([float("inf"), float("-inf")], float("nan")).dropna()
+                        if not rates.empty:
+                            rates = rates.clip(lower=-_HL_MAX_HOURLY_FUNDING_ABS, upper=_HL_MAX_HOURLY_FUNDING_ABS)
+                            day_keys = rates.index.floor("D")
+                            grouped_sum = rates.groupby(day_keys).sum()
+                            grouped_mean = rates.groupby(day_keys).mean()
+                            for ts_day, f_sum_val in grouped_sum.items():
+                                d_str = ts_day.strftime("%Y-%m-%d")
+                                f_sum_f = float(f_sum_val)
+                                f_mean_f = float(grouped_mean.loc[ts_day])
+                                if math.isfinite(f_sum_f) and math.isfinite(f_mean_f):
+                                    coin_f_sum[d_str] = max(
+                                        -_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_sum_f)
+                                    )
+                                    coin_f_mean[d_str] = f_mean_f
+                except Exception as exc:
+                    warnings.append(f"funding:{coin}: read error ({exc})")
 
         funding_sum[coin] = coin_f_sum
         funding_hourly_mean[coin] = coin_f_mean
 
-        # Load matching premium_m/<COIN>.parquet if present
+        # Load matching premium_m/<COIN>.parquet AND live/premium/<COIN>.parquet
         coin_prem: Dict[str, float] = {}
-        p_prem = premium_dir / f"{p_d1.stem}.parquet"
-        if not p_prem.is_file():
-            p_prem = premium_dir / f"{coin}.parquet"
-        if p_prem.is_file() and not p_prem.is_symlink() and not _is_forbidden_secret_path(p_prem):
-            try:
-                pdf = pd.read_parquet(p_prem)
-                if pdf is not None and not pdf.empty and "p" in pdf.columns:
-                    pr_idx = _to_utc_index(pdf.index)
-                    pr_mask = ~pr_idx.isna()
-                    pdf = pdf.loc[pr_mask].copy()
-                    pdf.index = pr_idx[pr_mask]
-                    pdf = pdf.sort_index()
-                    if as_of_pd is not None:
-                        pdf = pdf.loc[pdf.index <= as_of_pd]
-                    p_series = pd.to_numeric(pdf["p"], errors="coerce")
-                    p_series = p_series.replace([float("inf"), float("-inf")], float("nan")).dropna()
-                    if not p_series.empty:
-                        day_keys = p_series.index.floor("D")
-                        grouped_prem = p_series.groupby(day_keys).mean()
-                        for ts_day, p_val in grouped_prem.items():
-                            pf = float(p_val)
-                            if math.isfinite(pf):
-                                coin_prem[ts_day.strftime("%Y-%m-%d")] = pf
-            except Exception as exc:
-                warnings.append(f"premium_m:{coin}: read error ({exc})")
+        for pr_dir in (premium_dir, live_premium_dir):
+            if not pr_dir.is_dir() or pr_dir.is_symlink():
+                continue
+            p_prem = pr_dir / f"{stem_hint}.parquet"
+            if not p_prem.is_file():
+                p_prem = pr_dir / f"{coin}.parquet"
+            if p_prem.is_file() and not p_prem.is_symlink() and not _is_forbidden_secret_path(p_prem):
+                try:
+                    pdf = pd.read_parquet(p_prem)
+                    if pdf is not None and not pdf.empty and "p" in pdf.columns:
+                        pr_idx = _to_utc_index(pdf.index)
+                        pr_mask = ~pr_idx.isna()
+                        pdf = pdf.loc[pr_mask].copy()
+                        pdf.index = pr_idx[pr_mask]
+                        pdf = pdf.sort_index()
+                        if as_of_pd is not None:
+                            pdf = pdf.loc[pdf.index <= as_of_pd]
+                        p_series = pd.to_numeric(pdf["p"], errors="coerce")
+                        p_series = p_series.replace([float("inf"), float("-inf")], float("nan")).dropna()
+                        if not p_series.empty:
+                            day_keys = p_series.index.floor("D")
+                            grouped_prem = p_series.groupby(day_keys).mean()
+                            for ts_day, p_val in grouped_prem.items():
+                                pf = float(p_val)
+                                if math.isfinite(pf):
+                                    coin_prem[ts_day.strftime("%Y-%m-%d")] = pf
+                except Exception as exc:
+                    warnings.append(f"premium:{coin}: read error ({exc})")
 
         premium[coin] = coin_prem
 
@@ -1306,8 +1330,13 @@ def compute_causal_marathon_signals(
         adv_slice = dollar_vols[-cfg.vol_window_bars :]
         coin_adv_usd[coin] = (sum(adv_slice) / len(adv_slice)) if adv_slice else 0.0
 
-    # Strictly causal top-10 large-cap classification by trailing 20d USD ADV (GROUND_TRUTH §1.1)
+    # Strictly causal liquid top-40 universe filter when > 40 coins are present (avoids micro-cap/delisted noise)
     ranked_by_adv = sorted(active_coins, key=lambda c: (-coin_adv_usd[c], c))
+    if len(active_coins) > 40:
+        liquid_top = [c for c in ranked_by_adv if coin_adv_usd[c] > 0.0][:40]
+        if len(liquid_top) >= 10:
+            active_coins = sorted(liquid_top)
+            ranked_by_adv = sorted(active_coins, key=lambda c: (-coin_adv_usd[c], c))
     positive_adv = [c for c in ranked_by_adv if coin_adv_usd[c] > 0.0]
     if len(positive_adv) >= 10:
         large_cap_coins = sorted(positive_adv[:10])
@@ -1598,7 +1627,15 @@ def compute_causal_marathon_signals(
             shrunk_var = (1.0 - lam) * sample_var + lam * diag_var
         else:
             shrunk_var = diag_var
-        portfolio_vol_ann = max(0.05, math.sqrt(max(0.0, shrunk_var)) * SQRT_DAYS_PER_YEAR)
+        shrunk_vol_ann = math.sqrt(max(0.0, shrunk_var)) * SQRT_DAYS_PER_YEAR
+        # Correlated crypto floor prevents accidental 3x over-leverage when cross-coin correlation spikes
+        gross_w = max(post_net_gross, 1e-9)
+        w_avg_coin_vol_ann = (
+            sum(abs(w_val) * coin_vols_daily[c] * SQRT_DAYS_PER_YEAR for c, w_val in netted_weights.items())
+            / gross_w
+        )
+        corr_floor_ann = 0.35 * gross_w * w_avg_coin_vol_ann
+        portfolio_vol_ann = max(0.08, shrunk_vol_ann, corr_floor_ann)
         unit_vol_weights = {
             c: float(w_val / portfolio_vol_ann)
             for c, w_val in sorted(netted_weights.items())
