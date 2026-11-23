@@ -321,7 +321,7 @@ def assert_paper_shadow_only(
 
 
 def _is_finite_real(val: Any) -> bool:
-    if isinstance(val, bool) or val is None:
+    if isinstance(val, bool) or val is None or type(val).__name__ in ("bool", "bool_"):
         return False
     if isinstance(val, Decimal):
         return val.is_finite()
@@ -3844,24 +3844,33 @@ def load_builder_panel_from_disk(
                     fidx = pd.to_datetime(fdf.index)
                     if fidx.tz is not None:
                         fidx = fidx.tz_convert("UTC").tz_localize(None)
-                    parsed_rates: List[float] = []
-                    for raw_v in fdf["rate"].tolist():
-                        if raw_v is None or isinstance(raw_v, bool) or type(raw_v).__name__ == "bool_":
-                            parsed_rates.append(float("nan"))
-                            continue
-                        try:
-                            fv = float(raw_v)
-                        except (TypeError, ValueError):
-                            parsed_rates.append(float("nan"))
-                            continue
-                        parsed_rates.append(fv if math.isfinite(fv) else float("nan"))
+                    if pd.api.types.is_bool_dtype(fdf["rate"].dtype):
+                        parsed_rates = [float("nan")] * len(fdf)
+                    else:
+                        parsed_rates = []
+                        for raw_v in fdf["rate"].tolist():
+                            if raw_v is None or isinstance(raw_v, bool) or type(raw_v).__name__ in ("bool", "bool_"):
+                                parsed_rates.append(float("nan"))
+                                continue
+                            try:
+                                fv = float(raw_v)
+                            except (TypeError, ValueError):
+                                parsed_rates.append(float("nan"))
+                                continue
+                            parsed_rates.append(fv if math.isfinite(fv) else float("nan"))
                     fs = pd.Series(parsed_rates, index=fidx, dtype=float)
-                    fs = fs[~fs.index.duplicated(keep="last")]
                     if cutoff_ts is not None:
                         fs = fs[fs.index <= cutoff_ts]
-                    fund_frames[canon] = fs.groupby(fs.index.floor("D")).apply(
+                    # Record ANY UTC day that contained a corrupt/bool/non-finite funding row BEFORE
+                    # timestamp deduplication so an invalid row followed by a valid duplicate NEVER passes!
+                    invalid_days = set(fs.index[fs.isna()].floor("D"))
+                    fs = fs[~fs.index.duplicated(keep="last")]
+                    daily_f = fs.groupby(fs.index.floor("D")).apply(
                         lambda s: float("nan") if s.isna().any() else float(s.sum())
                     )
+                    if invalid_days:
+                        daily_f.loc[daily_f.index.isin(invalid_days)] = float("nan")
+                    fund_frames[canon] = daily_f
 
             uinfo = universe_meta.get(canon, {})
             growth_on = (uinfo.get("growthMode") == "enabled") if uinfo else (dex in ("xyz", "io"))

@@ -1322,3 +1322,37 @@ def test_r2_b3_unknown_funding_blocks_new_entries_without_blocking_reductions(
         )
         sim_bool = simulate_builder_markets_engine(p_bool, cfg)
         assert sim_bool["central_book_netting"]["total_trades"] == 0
+
+        # Duplicate-timestamp corrupt row (`NaN` then valid `0.0001` at the EXACT same timestamp) MUST fail closed!
+        dup_idx = idx_b.append(pd.DatetimeIndex([idx_b[17]]))
+        dup_rates = [0.0001] * 25
+        dup_rates[17] = float("nan")
+        dup_rates.append(0.0001)  # later valid row at exact duplicate timestamp idx_b[17]
+        pd.DataFrame({"rate": dup_rates}, index=dup_idx).to_parquet(
+            broot / "data" / "hl" / "xyz" / "funding" / "xyz_GOLD.parquet"
+        )
+        p_dup = load_builder_panel_from_disk(broot, min_bars=1, clock_skew_s=0.0)
+        assert p_dup.bars["xyz:GOLD"][17].funding_rate_daily is None, (
+            "Invalid funding row followed by valid duplicate timestamp MUST stay None!"
+        )
+        sim_dup = simulate_builder_markets_engine(p_dup, cfg)
+        assert sim_dup["central_book_netting"]["total_trades"] == 0
+
+        # NumPy 2.x `np.bool_(False)` on direct bar MUST ALSO be treated as unknown funding!
+        np = pytest.importorskip("numpy")
+        bars_npb = [
+            BuilderBar(**{**b.__dict__, "funding_rate_daily": np.bool_(False)})  # type: ignore[arg-type]
+            for b in bars_g
+        ]
+        p_npb = BuilderMarketPanel(
+            dates=dates,
+            assets=("xyz:GOLD",),
+            meta=meta,
+            bars={"xyz:GOLD": tuple(bars_npb)},
+            twin_pairs=(),
+            clock_skew_s=0.0,
+            data_age_hours=0.0,
+            data_age_ms=0,
+        )
+        sim_npb = simulate_builder_markets_engine(p_npb, cfg)
+        assert sim_npb["central_book_netting"]["total_trades"] == 0
