@@ -55,6 +55,45 @@ PILOT_MAX_DAY = 0.03
 PILOT_MARGIN_MAX = 0.80
 
 DATA_FRESHNESS_MAX_AGE_H = 24.0
+CLOCK_SKEW_FUTURE_TOLERANCE_S = 300.0
+_MARKET_DATA_EXTS = frozenset({".parquet", ".csv", ".jsonl"})
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{8,}")
+_REQUIRED_READINESS_KEYS = frozenset({
+    "limits",
+    "address",
+    "agent",
+    "launcher",
+    "clock",
+    "testnet",
+    "approved",
+    "dry_run",
+    "halt",
+    "host",
+    "armed",
+})
+
+
+def _reject_nonfinite_json(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {val}")
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
 
 OWNER_SIGNOFF_PLAIN_ENGLISH = (
     "Explicit owner sign-off required before enabling live mainnet orders or raising HARD_CAP_USD"
@@ -721,7 +760,24 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
     fills_legacy = ledger_dir / "FILLS_ON"
     ledger_code_ok = (root / "apex" / "fund" / "ledger.py").is_file() and (root / "apex" / "fund" / "ledger_verify.py").is_file()
 
-    fills_on = fills_json.is_file() or fills_legacy.is_file()
+    fills_json_present = fills_json.is_file()
+    fills_corrupt = False
+    fills_valid = False
+    if fills_json_present:
+        f_txt = _safe_read_text(fills_json, root, max_bytes=5_000_000)
+        if f_txt is None:
+            fills_corrupt = True
+        else:
+            try:
+                f_obj = json.loads(f_txt, parse_constant=_reject_nonfinite_json)
+            except ValueError:
+                fills_corrupt = True
+            else:
+                if isinstance(f_obj, dict) and isinstance(f_obj.get("sources"), dict) and len(f_obj["sources"]) > 0:
+                    fills_valid = True
+                else:
+                    fills_corrupt = True
+    fills_on = fills_valid or (fills_legacy.is_file() and not fills_corrupt)
 
     if not ledger_file.is_file():
         return GateCheck(
@@ -735,7 +791,8 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
             ),
             evidence={
                 "ledger_exists": False,
-                "fills_json_present": fills_json.is_file(),
+                "fills_json_present": fills_json_present,
+                "fills_corrupt": fills_corrupt,
                 "fills_on": fills_on,
                 "registered_books": [],
                 "pilot_core_registered": False,
@@ -775,7 +832,7 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
         cur_hash = hashlib.sha256(raw_line.encode("utf-8")).hexdigest()
         last_hash_prefix = cur_hash[:12]
         try:
-            row = json.loads(raw_line)
+            row = json.loads(raw_line, parse_constant=_reject_nonfinite_json)
         except ValueError:
             malformed_lines += 1
             prev_hash = cur_hash
@@ -785,14 +842,28 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
             prev_hash = cur_hash
             continue
 
-        # Validate hash-chain link when `prev` is recorded on lines after genesis (line_count > 1)
-        if line_count > 1 and isinstance(row.get("prev"), str) and row["prev"] and prev_hash is not None:
-            if row["prev"] != prev_hash:
-                broken_chain_links += 1
+        # Strict timestamp validation: if present, t/ts/at MUST be a non-empty string (never bool/numeric)
+        raw_ts = None
+        for tk in ("t", "ts", "at"):
+            if tk in row:
+                raw_ts = row[tk]
+                break
+        if raw_ts is not None:
+            if not isinstance(raw_ts, str) or not raw_ts.strip():
+                malformed_lines += 1
+            else:
+                last_ts = raw_ts.strip()
 
-        ts = row.get("t") or row.get("ts") or row.get("at")
-        if ts:
-            last_ts = str(ts)
+        # Strict hash-chain enforcement on EVERY line after genesis (missing/empty/invalid prev -> broken link!)
+        if line_count > 1:
+            row_prev = row.get("prev")
+            if (
+                not isinstance(row_prev, str)
+                or not _HEX64_RE.match(row_prev)
+                or prev_hash is None
+                or row_prev != prev_hash
+            ):
+                broken_chain_links += 1
 
         # Detect books from genesis `registry.books`
         reg = row.get("registry")
@@ -824,7 +895,7 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
 
         prev_hash = cur_hash
 
-    pilot_registered = "pilot_core" in books or any("pilot" in b for b in books)
+    pilot_registered = "pilot_core" in books
 
     evidence = {
         "ledger_exists": True,
@@ -837,12 +908,13 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
         "books_from_registry": seen_via_registry_books,
         "books_from_add_books": seen_via_add_books,
         "pilot_core_registered": pilot_registered,
-        "fills_json_present": fills_json.is_file(),
+        "fills_json_present": fills_json_present,
+        "fills_corrupt": fills_corrupt,
         "fills_on": fills_on,
         "ledger_code_present": ledger_code_ok,
     }
 
-    if malformed_lines > 0 or broken_chain_links > 0 or line_count == 0:
+    if malformed_lines > 0 or broken_chain_links > 0 or line_count == 0 or fills_corrupt:
         return GateCheck(
             id="ledger_integrity",
             category="Evidence & Accounting",
@@ -850,7 +922,7 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
             status="BLOCK",
             plain_english=(
                 f"Ledger integrity failure: {line_count} lines, {malformed_lines} malformed, "
-                f"{broken_chain_links} broken hash-chain links."
+                f"{broken_chain_links} broken hash-chain links, fills_corrupt={fills_corrupt}."
             ),
             evidence=evidence,
             remediation="Run `python -m apex.fund.ledger_verify state/ledger` and restore from a verified backup if corrupted.",
@@ -1562,6 +1634,7 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
         )
 
     file_count = 0
+    ignored_non_data_files = 0
     skipped_secret_paths = 0
     latest_mtime: Optional[float] = None
     latest_rel: Optional[str] = None
@@ -1575,7 +1648,12 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
         try:
             if not p.is_file():
                 continue
+            if p.suffix.lower() not in _MARKET_DATA_EXTS:
+                ignored_non_data_files += 1
+                continue
             st = p.stat()
+            if st.st_size <= 0:
+                continue
         except OSError:
             continue
         file_count += 1
@@ -1592,43 +1670,47 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
             category="Market Data",
             title="Recorder & Market Data Freshness (Non-Secret Metadata)",
             status="BLOCK",
-            plain_english="data/hl exists but holds zero non-secret market-data files.",
+            plain_english="data/hl holds zero non-empty market-data files (.parquet/.csv/.jsonl).",
             evidence={
                 "mode": "empty_data",
                 "data_hl_exists": True,
                 "file_count": 0,
+                "ignored_non_data_files": ignored_non_data_files,
                 "skipped_secret_paths": skipped_secret_paths,
             },
-            remediation="Populate data/hl or start apex.hl_recorder before T-24h parity checks.",
+            remediation="Populate data/hl market-data files or start apex.hl_recorder before T-24h parity checks.",
             blocking=True,
         )
 
-    age_h = max(0.0, (now_utc.timestamp() - latest_mtime) / 3600.0)
+    raw_age_s = now_utc.timestamp() - latest_mtime
+    future_mtime = raw_age_s < -CLOCK_SKEW_FUTURE_TOLERANCE_S
+    age_h = raw_age_s / 3600.0
     latest_iso = datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat(timespec="seconds")
-    fresh = age_h <= DATA_FRESHNESS_MAX_AGE_H
-    hard_stale = age_h > (DATA_FRESHNESS_MAX_AGE_H * 2.0)
+    fresh = (not future_mtime) and (age_h <= DATA_FRESHNESS_MAX_AGE_H)
 
     evidence = {
-        "mode": "live_fresh" if fresh else "stale_data",
+        "mode": "future_mtime_invalid" if future_mtime else ("live_fresh" if fresh else "stale_data"),
         "data_hl_exists": True,
         "file_count": file_count,
+        "ignored_non_data_files": ignored_non_data_files,
         "subdirs": dict(sorted(subdirs.items())),
         "latest_file": latest_rel,
         "latest_mtime_utc": latest_iso,
-        "latest_age_h": round(age_h, 2),
+        "latest_age_h": round(max(0.0, age_h), 2) if not future_mtime else round(age_h, 2),
         "max_age_h": DATA_FRESHNESS_MAX_AGE_H,
+        "future_mtime_detected": future_mtime,
         "skipped_secret_paths": skipped_secret_paths,
     }
 
-    if hard_stale:
+    if future_mtime:
         return GateCheck(
             id="recorder_and_data_freshness",
             category="Market Data",
             title="Recorder & Market Data Freshness (Non-Secret Metadata)",
             status="BLOCK",
-            plain_english=f"Latest non-secret data/hl file is {age_h:.1f}h old (exceeds 48h fail-closed cutoff).",
+            plain_english=f"Latest data/hl market file has a future mtime ({latest_iso}) — clock skew or invalid data.",
             evidence=evidence,
-            remediation="Check `apex.hl_recorder` and `scripts/fund_tick.py` liveness via `python -m apex.ops_audit`.",
+            remediation="Verify host UTC clock sync and regenerate market-data files under data/hl.",
             blocking=True,
         )
     if not fresh:
@@ -1636,11 +1718,14 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
             id="recorder_and_data_freshness",
             category="Market Data",
             title="Recorder & Market Data Freshness (Non-Secret Metadata)",
-            status="WARN",
-            plain_english=f"Latest non-secret data/hl file is {age_h:.1f}h old (threshold {DATA_FRESHNESS_MAX_AGE_H:.0f}h).",
+            status="BLOCK",
+            plain_english=(
+                f"Latest non-secret data/hl market file is {age_h:.1f}h old "
+                f"(exceeds {DATA_FRESHNESS_MAX_AGE_H:.0f}h fail-closed freshness limit)."
+            ),
             evidence=evidence,
             remediation="Check `apex.hl_recorder` and `scripts/fund_tick.py` liveness via `python -m apex.ops_audit`.",
-            blocking=False,
+            blocking=True,
         )
 
     return GateCheck(
@@ -1648,7 +1733,7 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
         category="Market Data",
         title="Recorder & Market Data Freshness (Non-Secret Metadata)",
         status="PASS",
-        plain_english=f"Market data fresh: {file_count} non-secret file(s) in data/hl, newest updated {age_h:.2f}h ago.",
+        plain_english=f"Market data fresh: {file_count} market-data file(s) in data/hl, newest updated {max(0.0, age_h):.2f}h ago.",
         evidence=evidence,
         remediation="",
         blocking=False,
@@ -1656,14 +1741,20 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
 
 
 # ------------------------------------------------------------------------------------------------ Gate 10: owner_signoff_gate
-def _gate_10_owner_signoff(root: Path) -> GateCheck:
+def _gate_10_owner_signoff(root: Path, now_utc: Optional[datetime] = None) -> GateCheck:
     """Host mainnet readiness + permanent human-in-the-loop governance gate: NEVER returns PASS.
 
-    Reads non-secret ``state/mainnet/readiness.json`` (only safe boolean/label fields, never
-    addresses or secrets). Blocks whenever ``readiness.json`` is missing, malformed, or carries
-    any failing non-``armed`` pre-flight check. Even when every technical readiness check is green,
+    Reads ``state/mainnet/readiness.json`` strictly redacting all hex addresses before parsing
+    and ignoring ``account`` completely. Fail-closes as ``BLOCK`` on missing, malformed, non-finite,
+    stale/future ``ran``, incomplete checklist, malformed item entries, contradictory ``ready``
+    state, or any failing non-``armed`` check. Even when every technical check is green and fresh,
     returns ``WARN`` so automated software can NEVER clear live trading without owner sign-off.
     """
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+
     readiness_path = root / "state" / "mainnet" / "readiness.json"
     raw = _safe_read_text(readiness_path, root)
     base_evidence: Dict[str, Any] = {
@@ -1679,93 +1770,121 @@ def _gate_10_owner_signoff(root: Path) -> GateCheck:
             "Explicitly arm in APEX Terminal with typed phrase `ARM MAINNET $<cap>`",
         ],
     }
-    if raw is None:
+
+    def _block(msg: str, rem: str = "Re-run `python -m apex.live.mainnet --check` on the trading host.") -> GateCheck:
         return GateCheck(
             id="owner_signoff_gate",
             category="Human Governance",
             title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
             status="BLOCK",
-            plain_english="state/mainnet/readiness.json absent — mainnet pre-flight has not been run on this host.",
+            plain_english=msg,
             evidence=base_evidence,
-            remediation="Run `python -m apex.live.mainnet --check` on the trading host to generate state/mainnet/readiness.json.",
-            blocking=True,
-        )
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        base_evidence["readiness_json_present"] = True
-        base_evidence["parse_error"] = True
-        return GateCheck(
-            id="owner_signoff_gate",
-            category="Human Governance",
-            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
-            status="BLOCK",
-            plain_english="state/mainnet/readiness.json is malformed JSON — fail-closed.",
-            evidence=base_evidence,
-            remediation="Re-run `python -m apex.live.mainnet --check` to regenerate valid readiness.json.",
-            blocking=True,
-        )
-    if not isinstance(parsed, dict):
-        base_evidence["readiness_json_present"] = True
-        base_evidence["parse_error"] = True
-        return GateCheck(
-            id="owner_signoff_gate",
-            category="Human Governance",
-            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
-            status="BLOCK",
-            plain_english="state/mainnet/readiness.json has invalid structure — fail-closed.",
-            evidence=base_evidence,
-            remediation="Re-run `python -m apex.live.mainnet --check` to regenerate valid readiness.json.",
+            remediation=rem,
             blocking=True,
         )
 
+    if raw is None:
+        return _block(
+            "state/mainnet/readiness.json absent — mainnet pre-flight has not been run on this host.",
+            "Run `python -m apex.live.mainnet --check` on the trading host to generate state/mainnet/readiness.json.",
+        )
+
+    # Redact any raw 0x hex addresses BEFORE parsing so addresses never enter memory or JSON output
+    sanitized_raw = _HEX_ADDR_RE.sub("0xMASKED", raw)
+    base_evidence["readiness_json_present"] = True
+
+    try:
+        parsed = json.loads(sanitized_raw, parse_constant=_reject_nonfinite_json)
+    except ValueError:
+        base_evidence["parse_error"] = True
+        return _block("state/mainnet/readiness.json is malformed or non-finite JSON — fail-closed.")
+    if not isinstance(parsed, dict):
+        base_evidence["parse_error"] = True
+        return _block("state/mainnet/readiness.json has invalid structure — fail-closed.")
+
+    # Never inspect or retain `account` (wallet/agent addresses)
+    parsed.pop("account", None)
+
+    # Strict validation of `ran` timestamp (valid ISO UTC, not future, <= DATA_FRESHNESS_MAX_AGE_H)
+    ran_raw = parsed.get("ran")
+    ran_dt = _parse_iso_utc(ran_raw)
+    if ran_dt is None:
+        base_evidence["invalid_ran"] = True
+        return _block("state/mainnet/readiness.json has missing or invalid `ran` timestamp — fail-closed.")
+    ran_age_s = (now - ran_dt).total_seconds()
+    base_evidence["readiness_ran"] = ran_dt.isoformat(timespec="seconds")
+    base_evidence["readiness_age_h"] = round(ran_age_s / 3600.0, 2)
+    if ran_age_s < -CLOCK_SKEW_FUTURE_TOLERANCE_S:
+        base_evidence["future_ran"] = True
+        return _block("state/mainnet/readiness.json has a future `ran` timestamp — fail-closed.")
+    if (ran_age_s / 3600.0) > DATA_FRESHNESS_MAX_AGE_H:
+        base_evidence["stale_ran"] = True
+        return _block(
+            f"state/mainnet/readiness.json is stale ({ran_age_s / 3600.0:.1f}h old > {DATA_FRESHNESS_MAX_AGE_H:.0f}h limit) — fail-closed."
+        )
+
+    # Strict validation of `ready` boolean
+    ready_val = parsed.get("ready")
+    if not isinstance(ready_val, bool):
+        base_evidence["invalid_ready"] = True
+        return _block("state/mainnet/readiness.json has non-boolean `ready` field — fail-closed.")
+    base_evidence["readiness_ready"] = ready_val
+
+    # Strict validation of `items` checklist (every element must be valid; all 11 required keys present)
     items = parsed.get("items")
     if not isinstance(items, list) or not items:
-        base_evidence["readiness_json_present"] = True
-        return GateCheck(
-            id="owner_signoff_gate",
-            category="Human Governance",
-            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
-            status="BLOCK",
-            plain_english="state/mainnet/readiness.json contains no checklist items — fail-closed.",
-            evidence=base_evidence,
-            remediation="Re-run `python -m apex.live.mainnet --check` on the trading host.",
-            blocking=True,
-        )
+        return _block("state/mainnet/readiness.json contains no checklist items — fail-closed.")
 
-    # Extract strictly non-secret key/ok/label summaries (never reading `account` or any address/secret)
     red_items: List[str] = []
     safe_items: List[Dict[str, Any]] = []
+    seen_keys: Dict[str, bool] = {}
+    malformed_items = 0
     for it in items:
         if not isinstance(it, dict):
+            malformed_items += 1
             continue
-        k = str(it.get("key") or "").strip()
-        ok = bool(it.get("ok") is True)
-        lbl = str(it.get("label") or k)[:80]
-        if k:
-            safe_items.append({"key": k, "ok": ok, "label": lbl})
-            if k != "armed" and not ok:
-                red_items.append(k)
+        k_raw = it.get("key")
+        ok_raw = it.get("ok")
+        if not isinstance(k_raw, str) or not k_raw.strip() or not isinstance(ok_raw, bool):
+            malformed_items += 1
+            continue
+        k = k_raw.strip()
+        if k in seen_keys:
+            malformed_items += 1
+            continue
+        seen_keys[k] = ok_raw
+        lbl_raw = it.get("label") if isinstance(it.get("label"), str) else k
+        lbl = _HEX_ADDR_RE.sub("0xMASKED", lbl_raw)[:80]
+        safe_items.append({"key": k, "ok": ok_raw, "label": lbl})
+        if k != "armed" and not ok_raw:
+            red_items.append(k)
 
-    base_evidence["readiness_json_present"] = True
-    base_evidence["readiness_ran"] = str(parsed.get("ran") or "")[:40]
-    base_evidence["readiness_ready"] = bool(parsed.get("ready") is True)
     base_evidence["red_items"] = red_items
     base_evidence["items_summary"] = safe_items
+    base_evidence["malformed_items"] = malformed_items
+
+    if malformed_items > 0:
+        return _block(f"state/mainnet/readiness.json contains {malformed_items} malformed/duplicate checklist item(s) — fail-closed.")
+
+    missing_required = sorted(_REQUIRED_READINESS_KEYS - set(seen_keys.keys()))
+    if missing_required:
+        base_evidence["missing_required_keys"] = missing_required
+        return _block(
+            f"state/mainnet/readiness.json is missing required pre-flight key(s): {', '.join(missing_required)} — fail-closed."
+        )
+
+    all_required_ok = all(seen_keys[k] for k in _REQUIRED_READINESS_KEYS)
+    if ready_val is True and not all_required_ok:
+        base_evidence["contradictory_ready"] = True
+        return _block("state/mainnet/readiness.json claims ready=true while required checklist item(s) are false — fail-closed.")
+    if ready_val is False and all_required_ok:
+        base_evidence["contradictory_ready"] = True
+        return _block("state/mainnet/readiness.json claims ready=false while all checklist items are true — fail-closed.")
 
     if red_items:
-        return GateCheck(
-            id="owner_signoff_gate",
-            category="Human Governance",
-            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
-            status="BLOCK",
-            plain_english=(
-                f"state/mainnet/readiness.json reports {len(red_items)} failing pre-flight item(s): "
-                f"{', '.join(red_items)}."
-            ),
-            evidence=base_evidence,
-            remediation=f"Resolve red items in state/mainnet/readiness.json ({', '.join(red_items)}) before owner sign-off.",
-            blocking=True,
+        return _block(
+            f"state/mainnet/readiness.json reports {len(red_items)} failing pre-flight item(s): {', '.join(red_items)}.",
+            f"Resolve red items in state/mainnet/readiness.json ({', '.join(red_items)}) before owner sign-off.",
         )
 
     return GateCheck(
@@ -1848,7 +1967,10 @@ def summarize_gates(
         "root_name": Path(root).resolve().name,
         "verdict": verdict,
         "readiness_score_pct": readiness_score_pct,
-        "score_formula": "PASS=100%, WARN=50%, BLOCK=0% across all 10 gates; capped at 95.0% pending human owner sign-off",
+        "score_formula": (
+            "PASS=100%, WARN=50%, BLOCK=0% across all 10 gates; capped at 95.0% pending human "
+            "owner sign-off and capped at 45.0% whenever any BLOCK gate is active"
+        ),
         "owner_signoff_required": True,
         "read_only": True,
         "network_calls": 0,
@@ -1882,7 +2004,7 @@ def run_go_live_readiness(root: Union[Path, str] = Path("."), now_utc: Optional[
         _gate_7_terminal_and_ops_ui(base),
         _gate_8_disaster_recovery(base),
         _gate_9_recorder_and_data_freshness(base, now),
-        _gate_10_owner_signoff(base),
+        _gate_10_owner_signoff(base, now),
     ]
     return summarize_gates(gates, root=base, now_utc=now)
 

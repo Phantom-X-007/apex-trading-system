@@ -44,7 +44,7 @@ def test_constitutional_locks_trial_lockstep_and_pure_stdlib() -> None:
             assert node.module.split(".")[0] in stdlib_names, f"Non-stdlib top-level import-from: {node.module}"
 
 
-def test_state_mainnet_write_guard_blocks_posix_and_windows_paths() -> None:
+def test_state_mainnet_write_guard_blocks_posix_and_windows_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for bad in (
         Path("state/mainnet/specialist.json"),
         Path("state\\mainnet\\specialist.json"),
@@ -52,6 +52,13 @@ def test_state_mainnet_write_guard_blocks_posix_and_windows_paths() -> None:
     ):
         with pytest.raises(PermissionError):
             msm.write_summary_atomic({"ok": True}, bad)
+
+    # Even bare relative filename inside a state/mainnet CWD MUST be blocked after resolve()!
+    sim_mn = tmp_path / "state" / "mainnet"
+    sim_mn.mkdir(parents=True)
+    monkeypatch.chdir(sim_mn)
+    with pytest.raises(PermissionError):
+        msm.write_summary_atomic({"ok": True}, Path("readiness.json"))
 
 
 def test_three_way_causal_ab_specialist_beats_uniform_and_conserves_decimal_nav() -> None:
@@ -97,12 +104,18 @@ def test_mandatory_lookahead_shuffling_proof_and_null_control() -> None:
 
 def test_cost_stress_seven_crises_var_cvar_and_hard_caps() -> None:
     panel = msm.build_specialist_fixture_panel(n_days=360, seed=20261123)
-    sim = msm.simulate_specialist_matrix(panel)
-    m = sim["metrics"]
-    assert m["var_95"] <= m["cvar_95"] + 1e-12
-    assert m["var_99"] <= m["cvar_99"] + 1e-12
-    assert m["var_95"] <= m["var_99"] + 1e-12
-    assert sim["portfolio_telemetry"]["max_gross_leverage"] <= 2.0 + 1e-6
+    cfg = msm.SpecialistMatrixConfig(max_single_market_weight=0.15, max_cluster_weight=0.35, max_gross_leverage=2.0)
+    for mode in msm.ALL_ROUTING_MODES:
+        sim = msm.simulate_specialist_matrix(panel, msm.replace(cfg, routing_mode=mode))
+        m = sim["metrics"]
+        assert m["var_95"] <= m["cvar_95"] + 1e-12
+        assert m["var_99"] <= m["cvar_99"] + 1e-12
+        assert m["var_95"] <= m["var_99"] + 1e-12
+        pt = sim["portfolio_telemetry"]
+        assert pt["max_gross_leverage"] <= 2.0 + 1e-6
+        assert pt["max_single_sleeve_weight"] <= 0.15 + 1e-6
+        assert pt["max_cluster_weight_observed"] <= 0.35 + 1e-6
+        assert pt["max_combined_instrument_weight"] <= 0.15 + 1e-6
 
     cs = msm.run_cost_stress_ladder(panel)
     assert len(cs["ladder"]) == 4
@@ -113,25 +126,37 @@ def test_cost_stress_seven_crises_var_cvar_and_hard_caps() -> None:
     assert cr["crises_tested"] == 7
     assert cr["all_survived"] is True
 
+    # Identical streams in CSCV PBO MUST NOT break ties by mode name to yield 0.0 -> exact 0.50!
+    same_stream = [0.002 * ((i % 5) - 2) + 0.001 for i in range(96)]
+    pbo_tied = msm.compute_cscv_pbo_modes({"A": same_stream, "B": same_stream, "C": same_stream})
+    assert pbo_tied["pbo"] == 0.5
+
 
 def test_freshness_gate_excludes_stale_markets_and_disk_live_overlay(tmp_path: Path) -> None:
     pd = pytest.importorskip("pandas")
 
-    # 1. Verify freshness gate excludes stale markets fail-closed
+    # 1. Verify end-of-sample freshness gate rejects stale, NaN, negative, and bool ages from live targets
+    #    WITHOUT retroactively altering historical backtest prefix decisions!
     panel = msm.build_specialist_fixture_panel(n_days=240, seed=11)
+    base_sim = msm.simulate_specialist_matrix(panel, msm.SpecialistMatrixConfig(enforce_freshness_gate=True, max_data_age_hours=48.0))
+    bad_age_map = {"BTC": 200.0, "ETH": float("nan"), "DOGE": -1.0, "WIF": True}
     stale_markets = tuple(
-        msm.replace(m, data_age_hours=200.0 if m.market_id == "BTC" else 1.0)
+        msm.replace(m, data_age_hours=bad_age_map.get(m.market_id, 1.0))  # type: ignore[arg-type]
         for m in panel.markets
     )
     sim_fresh = msm.simulate_specialist_matrix(
         msm.replace(panel, markets=stale_markets),
         msm.SpecialistMatrixConfig(enforce_freshness_gate=True, max_data_age_hours=48.0),
     )
-    roster_ids = {r["entity_id"] for r in sim_fresh["market_roster"]}
-    assert "BTC" not in roster_ids
-    assert "ETH/BTC" not in roster_ids  # Pair with stale leg MUST also be excluded!
+    # Historical prefix MUST stay 100% invariant to end-of-sample data_age_hours changes!
+    assert sim_fresh["prefix_sha256"] == base_sim["prefix_sha256"]
+    live_fresh = set(sim_fresh["live_deployment_freshness"]["fresh_live_entities"])
+    for bad_id in ("BTC", "ETH", "DOGE", "WIF", "ETH/BTC"):
+        assert bad_id not in live_fresh
+        assert bad_id not in sim_fresh["live_deployment_freshness"]["live_target_weights"]
 
     # 2. Verify live overlay loader merges data/hl/d1 + data/hl/live/d1 + data/hl/live/funding + data/etf_live
+    #    AND strictly drops future/unclosed bars & late-arriving observations!
     d1_dir = tmp_path / "data" / "hl" / "d1"
     live_d1 = tmp_path / "data" / "hl" / "live" / "d1"
     live_f = tmp_path / "data" / "hl" / "live" / "funding"
@@ -164,6 +189,11 @@ def test_freshness_gate_excludes_stale_markets_and_disk_live_overlay(tmp_path: P
          "close": [250.5 + i * 0.2 for i in range(190)],
          "volume": [100_000.0] * 190}
     ).to_csv(etf_live / "GLD_D1.csv", index=False)
+
+    # Cutoff at 2025-07-01 12:30 UTC MUST drop 2025-07-01 (unclosed) and all >= 2025-07-02 bars!
+    cutoff_epoch = pd.Timestamp("2025-07-01 12:30:00", tz="UTC").timestamp()
+    cut_panel = msm.load_fresh_multi_asset_panel_from_disk(tmp_path, start_date="2025-01-01", now_epoch=cutoff_epoch)
+    assert max(cut_panel.dates) <= "2025-06-30"
 
     disk_panel = msm.load_fresh_multi_asset_panel_from_disk(tmp_path, start_date="2025-01-01")
     assert disk_panel.provenance == "DISK_REAL_DATA_LIVE_OVERLAY"

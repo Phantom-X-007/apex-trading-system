@@ -152,7 +152,7 @@ def _seed_minimal_passing_repo(
         (mn_dir / "readiness.json").write_text(
             json.dumps(
                 {
-                    "ran": "2026-11-23T06:00:00Z",
+                    "ran": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "ready": False,
                     "cap_usd": 5000.0,
                     "items": [
@@ -212,23 +212,27 @@ def test_empty_checkout_with_code_only_blocks_honestly_and_caps_score(tmp_path):
 
 
 def test_readiness_json_red_items_block_owner_signoff_gate(tmp_path):
-    """Any failing non-armed item in state/mainnet/readiness.json MUST BLOCK go-live readiness."""
+    """Any failing non-armed item, stale/NaN ran, incomplete checklist, malformed item, or leaked
+    wallet address in state/mainnet/readiness.json MUST BLOCK / sanitize fail-closed."""
     _seed_minimal_passing_repo(tmp_path, with_ledger=True, with_fresh_data=True, with_readiness=False)
     mn_dir = tmp_path / "state" / "mainnet"
     mn_dir.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    full_items = [
+        {"key": "limits", "ok": True, "label": "Limits set"},
+        {"key": "address", "ok": False, "label": "Account address 0x111122223333444455556666777788889999AAAA"},
+        {"key": "agent", "ok": True, "label": "API wallet entered"},
+        {"key": "launcher", "ok": True, "label": "Key launcher in place"},
+        {"key": "clock", "ok": True, "label": "Clock synced"},
+        {"key": "testnet", "ok": True, "label": "Testnet healthy"},
+        {"key": "approved", "ok": True, "label": "Owner-approved shares"},
+        {"key": "dry_run", "ok": False, "label": "Dry run stale"},
+        {"key": "halt", "ok": True, "label": "No HALT or FLATTEN"},
+        {"key": "host", "ok": True, "label": "Unique host id"},
+        {"key": "armed", "ok": False, "label": "Armed by the owner"},
+    ]
     (mn_dir / "readiness.json").write_text(
-        json.dumps(
-            {
-                "ran": "2026-11-23T06:08:41Z",
-                "ready": False,
-                "items": [
-                    {"key": "limits", "ok": True, "label": "Limits set"},
-                    {"key": "address", "ok": False, "label": "Account address entered"},
-                    {"key": "dry_run", "ok": False, "label": "Dry run stale"},
-                    {"key": "armed", "ok": False, "label": "Armed by the owner"},
-                ],
-            }
-        ),
+        json.dumps({"ran": now_iso, "ready": False, "account": {"agents": ["0xABCD1234567890ABCDEF1234567890ABCDEF1234"]}, "items": full_items}),
         encoding="utf-8",
     )
     rep = GL.run_go_live_readiness(tmp_path)
@@ -237,6 +241,35 @@ def test_readiness_json_red_items_block_owner_signoff_gate(tmp_path):
     assert set(g10["evidence"]["red_items"]) == {"address", "dry_run"}
     assert rep["verdict"] == GL.VERDICT_BLOCKED
     assert rep["readiness_score_pct"] <= 45.0
+    assert "45.0%" in rep["score_formula"]
+    raw_out = json.dumps(rep)
+    assert "0x111122223333444455556666777788889999AAAA" not in raw_out
+    assert "0xABCD1234567890ABCDEF1234567890ABCDEF1234" not in raw_out
+
+    # Stale year-2000 timestamp + incomplete checklist MUST BLOCK
+    (mn_dir / "readiness.json").write_text(
+        json.dumps({"ran": "2000-01-01T00:00:00Z", "ready": False, "items": [{"key": "armed", "ok": False}]}),
+        encoding="utf-8",
+    )
+    rep_stale = GL.run_go_live_readiness(tmp_path)
+    assert next(g for g in rep_stale["gates"] if g["id"] == "owner_signoff_gate")["status"] == "BLOCK"
+    assert rep_stale["verdict"] == GL.VERDICT_BLOCKED
+
+    # Malformed items=[null, {}] MUST BLOCK
+    (mn_dir / "readiness.json").write_text(
+        json.dumps({"ran": now_iso, "ready": False, "items": [None, {}]}),
+        encoding="utf-8",
+    )
+    rep_mal = GL.run_go_live_readiness(tmp_path)
+    assert next(g for g in rep_mal["gates"] if g["id"] == "owner_signoff_gate")["status"] == "BLOCK"
+
+    # Non-finite ran=NaN MUST BLOCK
+    (mn_dir / "readiness.json").write_text(
+        '{"ran": NaN, "ready": false, "items": [{"key": "armed", "ok": false}]}',
+        encoding="utf-8",
+    )
+    rep_nan = GL.run_go_live_readiness(tmp_path)
+    assert next(g for g in rep_nan["gates"] if g["id"] == "owner_signoff_gate")["status"] == "BLOCK"
 
 
 def test_repo_root_passes_code_gates_and_never_auto_passes_owner_signoff():
@@ -476,20 +509,46 @@ def test_zero_secret_file_reads_with_poison_sentinels(tmp_path, monkeypatch):
         assert canary not in rendered_md
 
 
-def test_stale_recorder_data_reports_warn(tmp_path):
+def test_stale_and_invalid_recorder_data_blocks_and_corrupt_ledger_blocks(tmp_path):
     _seed_minimal_passing_repo(tmp_path, with_ledger=True, with_fresh_data=True)
-    warn_now = datetime.now(timezone.utc) + timedelta(hours=30)
-    rep = GL.run_go_live_readiness(tmp_path, now_utc=warn_now)
+    # 1) 25h-old market data exceeds 24h limit -> MUST BLOCK
+    stale_now = datetime.now(timezone.utc) + timedelta(hours=25)
+    rep = GL.run_go_live_readiness(tmp_path, now_utc=stale_now)
     g9 = next(g for g in rep["gates"] if g["id"] == "recorder_and_data_freshness")
-    assert g9["status"] == "WARN"
+    assert g9["status"] == "BLOCK"
     assert g9["evidence"]["mode"] == "stale_data"
-    assert g9["evidence"]["latest_age_h"] >= 29.0
+    assert g9["evidence"]["latest_age_h"] >= 24.5
+    assert rep["verdict"] == GL.VERDICT_BLOCKED
 
-    block_now = datetime.now(timezone.utc) + timedelta(hours=72)
-    rep_b = GL.run_go_live_readiness(tmp_path, now_utc=block_now)
-    g9_b = next(g for g in rep_b["gates"] if g["id"] == "recorder_and_data_freshness")
-    assert g9_b["status"] == "BLOCK"
-    assert rep_b["verdict"] == GL.VERDICT_BLOCKED
+    # 2) Future-dated mtime (>5m ahead) -> MUST BLOCK
+    past_now = datetime.now(timezone.utc) - timedelta(hours=1)
+    rep_fut = GL.run_go_live_readiness(tmp_path, now_utc=past_now)
+    g9_f = next(g for g in rep_fut["gates"] if g["id"] == "recorder_and_data_freshness")
+    assert g9_f["status"] == "BLOCK"
+    assert g9_f["evidence"]["future_mtime_detected"] is True
+
+    # 3) Non-market notes.txt alone under data/hl -> MUST BLOCK (not PASS!)
+    (tmp_path / "data" / "hl" / "d1" / "BTC.parquet").unlink()
+    (tmp_path / "data" / "hl" / "notes.txt").write_text("not market data", encoding="utf-8")
+    rep_txt = GL.run_go_live_readiness(tmp_path)
+    g9_txt = next(g for g in rep_txt["gates"] if g["id"] == "recorder_and_data_freshness")
+    assert g9_txt["status"] == "BLOCK"
+    assert g9_txt["evidence"]["file_count"] == 0
+
+    # 4) Corrupt ledger (not_a_pilot, t=true, NaN, missing prev) MUST BLOCK even if fills.json exists
+    ledger_p = tmp_path / "state" / "ledger" / "ledger.jsonl"
+    ledger_p.write_text(
+        '{"seq": 0, "t": true, "kind": "genesis", "registry": {"books": {"not_a_pilot": {}}}}\n'
+        '{"seq": 1, "t": "2026-11-22T00:00:00Z", "val": NaN}\n'
+        '{"seq": 2, "t": "2026-11-22T01:00:00Z", "kind": "tick"}\n',
+        encoding="utf-8",
+    )
+    rep_corrupt = GL.run_go_live_readiness(tmp_path)
+    g3 = next(g for g in rep_corrupt["gates"] if g["id"] == "ledger_integrity")
+    assert g3["status"] == "BLOCK"
+    assert g3["evidence"]["pilot_core_registered"] is False
+    assert g3["evidence"]["malformed_lines"] >= 2
+    assert g3["evidence"]["broken_chain_links"] >= 1
 
 
 def test_cli_json_and_exit_codes(tmp_path, capsys):

@@ -202,12 +202,50 @@ def _assert_not_live(live: bool) -> None:
         )
 
 
-def _assert_safe_output_path(path: Path) -> None:
-    norm = posixpath.normpath(str(path).replace("\\", "/")).lower()
-    parts = [p for p in norm.split("/") if p]
-    for i in range(len(parts) - 1):
-        if parts[i] == "state" and parts[i + 1] == "mainnet":
-            raise PermissionError(f"Refused write inside protected state/mainnet path: {path}")
+def _assert_safe_output_path(path: Path) -> Path:
+    raw_p = Path(path)
+    resolved_p = raw_p.resolve()
+    for candidate in (raw_p, resolved_p):
+        norm = posixpath.normpath(str(candidate).replace("\\", "/")).lower()
+        parts = [p for p in norm.split("/") if p]
+        for i in range(len(parts) - 1):
+            if parts[i] == "state" and parts[i + 1] == "mainnet":
+                raise PermissionError(f"Refused write inside protected state/mainnet path: {path}")
+    return resolved_p
+
+
+def _is_valid_fresh_age(val: Any, max_age_hours: float) -> bool:
+    if not _is_finite_real(val):
+        return False
+    fv = float(val)
+    return 0.0 <= fv <= float(max_age_hours)
+
+
+def _parse_bar_date_epoch(ds: str) -> Optional[float]:
+    s = (ds or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _is_tradfi_weekend_reopen(venue_profile: str, prev_date: str, cur_date: str, gap_bars: int) -> bool:
+    if venue_profile != "etf_macro_proxy" or gap_bars <= 1 or gap_bars > 4:
+        return False
+    try:
+        d_prev = date.fromisoformat(prev_date[:10])
+        d_cur = date.fromisoformat(cur_date[:10])
+    except ValueError:
+        return False
+    delta = (d_cur - d_prev).days
+    if delta <= 1 or delta > 4:
+        return False
+    return any((d_prev + timedelta(days=k)).weekday() >= 5 for k in range(1, delta))
 
 
 def _is_finite_real(val: Any) -> bool:
@@ -643,6 +681,8 @@ def simulate_single_market_template_causal(
     trail_stop_px: Optional[float] = None
     breakout_dir: int = 0
     prev_valid_close: Optional[float] = None
+    prev_valid_t: Optional[int] = None
+    prev_valid_date: Optional[str] = None
 
     close_hist: List[float] = []
     ret_hist: List[float] = []
@@ -661,15 +701,30 @@ def simulate_single_market_template_causal(
         c_px = float(b.close) if (b.close is not None and _is_finite_real(b.close) and float(b.close) > 0.0) else None
         h_px = float(b.high) if (b.high is not None and _is_finite_real(b.high) and float(b.high) > 0.0) else c_px
         l_px = float(b.low) if (b.low is not None and _is_finite_real(b.low) and float(b.low) > 0.0) else c_px
-        f_rate = float(b.funding_rate) if _is_finite_real(b.funding_rate) else 0.0
+        fund_valid = (not market.has_funding) or (b.funding_rate is not None and _is_finite_real(b.funding_rate))
+        f_rate = float(b.funding_rate) if (market.has_funding and fund_valid) else 0.0
 
-        # 1. Realize PnL on held weight from bar t-1 -> bar t
+        # 1. Realize PnL on held weight from bar t-1 -> bar t (distinguishing true 1-bar returns vs data gaps!)
+        is_consec = (prev_valid_t is not None and (t - prev_valid_t) == 1)
+        is_wknd_reopen = (
+            prev_valid_t is not None
+            and (t - prev_valid_t) > 1
+            and _is_tradfi_weekend_reopen(market.venue_profile, prev_valid_date or "", b.date, t - prev_valid_t)
+        )
         if t > 0 and c_px is not None and prev_valid_close is not None:
             raw_r = (c_px / prev_valid_close) - 1.0
             if not math.isfinite(raw_r) or abs(raw_r) > 5.0:
                 raw_r = 0.0
-            ret_hist.append(raw_r)
-            pnl_r = held_w * raw_r - (held_w * f_rate if market.has_funding else 0.0)
+            if is_consec:
+                ret_hist.append(raw_r)
+                pnl_r = held_w * raw_r - (held_w * f_rate if (market.has_funding and fund_valid) else 0.0)
+            elif is_wknd_reopen:
+                # Scheduled TradFi weekend close: realize honest session gap PnL without distorting 1-bar vol history
+                pnl_r = held_w * raw_r
+            else:
+                # Data-missing gap reopen: carry through with 0.0 unattributed gap PnL and zero vol pollution
+                raw_r = 0.0
+                pnl_r = 0.0
         else:
             raw_r = 0.0
             pnl_r = 0.0 if c_px is not None else None
@@ -686,12 +741,12 @@ def simulate_single_market_template_causal(
 
             tr = (
                 max(h_px - l_px, abs(h_px - prev_valid_close), abs(l_px - prev_valid_close))
-                if (prev_valid_close is not None and h_px is not None and l_px is not None)
+                if (is_consec and prev_valid_close is not None and h_px is not None and l_px is not None)
                 else ((h_px - l_px) if (h_px is not None and l_px is not None) else 0.02 * c_px)
             )
             atr_val = tr if atr_val is None else (0.10 * tr + 0.90 * atr_val)
 
-            if market.has_funding:
+            if market.has_funding and fund_valid:
                 ema_fund = f_rate if fund_obs == 0 else (a_fund * f_rate + (1.0 - a_fund) * ema_fund)
                 fund_obs += 1
 
@@ -758,7 +813,10 @@ def simulate_single_market_template_causal(
                 hurdle_ann = template.p("hurdle_ann", 0.10)
                 t_guard = template.p("trend_guard", 0.0) > 0.5
                 ann_fund = ema_fund * periods_per_year
-                if fund_obs >= 5 and abs(ann_fund) >= hurdle_ann:
+                if not fund_valid:
+                    # Unknown/missing funding fails closed: never open or increase carry exposure
+                    tgt_w = 0.0
+                elif fund_obs >= 5 and abs(ann_fund) >= hurdle_ann:
                     # Positive funding -> longs pay shorts -> SHORT collects positive funding!
                     sig_dir = -1.0 if ann_fund > 0.0 else 1.0
                     if t_guard and ema_fast is not None and ema_slow is not None:
@@ -811,6 +869,8 @@ def simulate_single_market_template_causal(
                 held_w = 0.0
                 trades += 1
             prev_valid_close = c_px
+            prev_valid_t = t
+            prev_valid_date = b.date
 
         if pnl_r is not None:
             out_rets[t] = pnl_r - trade_cost
@@ -819,23 +879,18 @@ def simulate_single_market_template_causal(
     return tuple(out_rets), tuple(out_weights), trades
 
 
-def simulate_pair_template_causal(
+def _simulate_pair_template_causal_full(
     leg_a: MarketSeries,
     leg_b: MarketSeries,
     template: StrategyParamTemplate,
     *,
     cost_mult: float = 1.0,
     periods_per_year: float = DAYS_PER_YEAR,
-) -> Tuple[Tuple[Optional[float], ...], Tuple[float, ...], int]:
-    """Strictly causal relative-value pair strategy with rolling OLS beta hedge ratio.
-
-    Gross exposure is normalized so ``|w_a| + |w_b| == |spread_weight|``, both legs pay
-    their exact venue crossing costs (no mid fills!), and pair trades ONLY execute on
-    bars where BOTH legs have valid finite prices.
-    """
+) -> Tuple[Tuple[Optional[float], ...], Tuple[float, ...], Tuple[Tuple[float, float], ...], int]:
+    """Strictly causal relative-value pair strategy returning returns, gross weights, leg weights, trades."""
     n = min(len(leg_a.bars), len(leg_b.bars))
     if template.requires_funding and not (leg_a.has_funding and leg_b.has_funding):
-        return (None,) * n, (0.0,) * n, 0
+        return (None,) * n, (0.0,) * n, ((0.0, 0.0),) * n, 0
 
     ow_a = _oneway_cost_frac(leg_a.venue_profile, cost_mult)
     ow_b = _oneway_cost_frac(leg_b.venue_profile, cost_mult)
@@ -854,6 +909,7 @@ def simulate_pair_template_causal(
 
     out_rets: List[Optional[float]] = [None] * n
     out_weights: List[float] = [0.0] * n
+    out_leg_weights: List[Tuple[float, float]] = [(0.0, 0.0)] * n
     trades = 0
 
     ra_hist: List[float] = []
@@ -868,6 +924,8 @@ def simulate_pair_template_causal(
 
     prev_a: Optional[float] = None
     prev_b: Optional[float] = None
+    prev_valid_t: Optional[int] = None
+    prev_valid_date: Optional[str] = None
     held_wa = 0.0
     held_wb = 0.0
     cur_beta = 1.0
@@ -877,55 +935,72 @@ def simulate_pair_template_causal(
         bb = leg_b.bars[t]
         ca = float(ba.close) if (ba.close is not None and _is_finite_real(ba.close) and float(ba.close) > 0.0) else None
         cb = float(bb.close) if (bb.close is not None and _is_finite_real(bb.close) and float(bb.close) > 0.0) else None
-        fa = float(ba.funding_rate) if (leg_a.has_funding and _is_finite_real(ba.funding_rate)) else 0.0
-        fb = float(bb.funding_rate) if (leg_b.has_funding and _is_finite_real(bb.funding_rate)) else 0.0
+        fa_valid = (not leg_a.has_funding) or (ba.funding_rate is not None and _is_finite_real(ba.funding_rate))
+        fb_valid = (not leg_b.has_funding) or (bb.funding_rate is not None and _is_finite_real(bb.funding_rate))
+        fa = float(ba.funding_rate) if (leg_a.has_funding and fa_valid) else 0.0
+        fb = float(bb.funding_rate) if (leg_b.has_funding and fb_valid) else 0.0
 
         both_ok = (ca is not None) and (cb is not None)
         pnl_r: Optional[float] = None
+        is_consec = (prev_valid_t is not None and (t - prev_valid_t) == 1)
+        is_wknd_reopen = (
+            prev_valid_t is not None
+            and (t - prev_valid_t) > 1
+            and _is_tradfi_weekend_reopen(leg_a.venue_profile, prev_valid_date or "", ba.date, t - prev_valid_t)
+            and _is_tradfi_weekend_reopen(leg_b.venue_profile, prev_valid_date or "", bb.date, t - prev_valid_t)
+        )
 
         if t > 0 and both_ok and prev_a is not None and prev_b is not None:
             ra = (ca / prev_a) - 1.0
             rb = (cb / prev_b) - 1.0
             if not (math.isfinite(ra) and math.isfinite(rb)) or abs(ra) > 5.0 or abs(rb) > 5.0:
                 ra, rb = 0.0, 0.0
-            ra_hist.append(ra)
-            rb_hist.append(rb)
-            pnl_r = held_wa * ra + held_wb * rb - (held_wa * fa + held_wb * fb)
+            if is_consec:
+                ra_hist.append(ra)
+                rb_hist.append(rb)
+                f_cost = (held_wa * fa if (leg_a.has_funding and fa_valid) else 0.0) + (
+                    held_wb * fb if (leg_b.has_funding and fb_valid) else 0.0
+                )
+                pnl_r = held_wa * ra + held_wb * rb - f_cost
 
-            # Causal rolling OLS beta from strictly past aligned returns (<= t)
-            if len(ra_hist) >= beta_lb:
-                xa = ra_hist[-beta_lb:]
-                xb = rb_hist[-beta_lb:]
-                ma, _ = _mean_std(xa)
-                mb, sb = _mean_std(xb)
-                if sb > 1e-8:
-                    cov = math.fsum((u - ma) * (v - mb) for u, v in zip(xa, xb)) / (beta_lb - 1)
-                    cur_beta = _clamp(cov / (sb * sb), 0.25, 2.50)
+                # Causal rolling OLS beta from strictly past aligned 1-bar returns (<= t)
+                if len(ra_hist) >= beta_lb:
+                    xa = ra_hist[-beta_lb:]
+                    xb = rb_hist[-beta_lb:]
+                    ma, _ = _mean_std(xa)
+                    mb, sb = _mean_std(xb)
+                    if sb > 1e-8:
+                        cov = math.fsum((u - ma) * (v - mb) for u, v in zip(xa, xb)) / (beta_lb - 1)
+                        cur_beta = _clamp(cov / (sb * sb), 0.25, 2.50)
 
-            sp_r = ra - cur_beta * rb
-            spread_ret_hist.append(sp_r)
-            spread_level += sp_r
-            spread_lvl_hist.append(spread_level)
-            if ema_sp_f is None:
-                ema_sp_f = spread_level
-                ema_sp_s = spread_level
+                sp_r = ra - cur_beta * rb
+                spread_ret_hist.append(sp_r)
+                spread_level += sp_r
+                spread_lvl_hist.append(spread_level)
+                if ema_sp_f is None:
+                    ema_sp_f = spread_level
+                    ema_sp_s = spread_level
+                else:
+                    ema_sp_f = a_fast * spread_level + (1.0 - a_fast) * ema_sp_f
+                    ema_sp_s = a_slow * spread_level + (1.0 - a_slow) * (ema_sp_s if ema_sp_s is not None else spread_level)
+
+                if leg_a.has_funding and leg_b.has_funding and fa_valid and fb_valid:
+                    f_diff = fa - cur_beta * fb
+                    ema_fund_diff = f_diff if fund_obs == 0 else (a_fund * f_diff + (1.0 - a_fund) * ema_fund_diff)
+                    fund_obs += 1
+            elif is_wknd_reopen:
+                pnl_r = held_wa * ra + held_wb * rb
             else:
-                ema_sp_f = a_fast * spread_level + (1.0 - a_fast) * ema_sp_f
-                ema_sp_s = a_slow * spread_level + (1.0 - a_slow) * (ema_sp_s if ema_sp_s is not None else spread_level)
-
-            if leg_a.has_funding and leg_b.has_funding:
-                # Net funding paid by (+1 leg A, -beta leg B) spread
-                f_diff = fa - cur_beta * fb
-                ema_fund_diff = f_diff if fund_obs == 0 else (a_fund * f_diff + (1.0 - a_fund) * ema_fund_diff)
-                fund_obs += 1
+                # Data-missing gap: zero unattributed gap PnL & zero beta/vol history distortion
+                pnl_r = 0.0
         elif both_ok:
             pnl_r = 0.0
 
         # Compute causal pair signal
         tgt_sp = 0.0
         if not both_ok:
-            # Missing leg -> hold unchanged (cannot trade closed leg)
             out_weights[t] = abs(held_wa) + abs(held_wb)
+            out_leg_weights[t] = (held_wa, held_wb)
             continue
 
         if len(spread_ret_hist) >= max(25, z_lb):
@@ -942,7 +1017,6 @@ def simulate_pair_template_causal(
                     if z_ent <= abs(z_sp) <= 4.5:
                         tgt_sp = (-1.0 if z_sp > 0.0 else 1.0) * vol_sz
                 else:
-                    # Exit when spread reverts inside z_exit or breaks stop > 4.5s against us
                     if (cur_dir > 0 and z_sp >= -z_ext) or (cur_dir < 0 and z_sp <= z_ext) or abs(z_sp) > 4.5:
                         tgt_sp = 0.0
                     else:
@@ -957,11 +1031,11 @@ def simulate_pair_template_causal(
             elif arch == "PAIR_FUNDING_ARB":
                 hurdle_ann = template.p("hurdle_ann", 0.06)
                 ann_fd = ema_fund_diff * periods_per_year
-                if fund_obs >= 5 and abs(ann_fd) >= hurdle_ann:
-                    # If ann_fd > 0, leg A pays more funding than leg B -> SHORT A / LONG B collects!
+                if not (fa_valid and fb_valid):
+                    tgt_sp = 0.0
+                elif fund_obs >= 5 and abs(ann_fd) >= hurdle_ann:
                     tgt_sp = (-1.0 if ann_fd > 0.0 else 1.0) * _clamp(abs(ann_fd) / 0.25, 0.35, 1.0) * vol_sz
 
-        # Normalize legs so |tgt_wa| + |tgt_wb| == |tgt_sp|
         denom_leg = 1.0 + abs(cur_beta)
         tgt_wa = tgt_sp / denom_leg
         tgt_wb = -tgt_sp * cur_beta / denom_leg
@@ -977,11 +1051,29 @@ def simulate_pair_template_causal(
 
         prev_a = ca
         prev_b = cb
+        prev_valid_t = t
+        prev_valid_date = ba.date
         if pnl_r is not None:
             out_rets[t] = pnl_r - trade_cost
         out_weights[t] = abs(held_wa) + abs(held_wb)
+        out_leg_weights[t] = (held_wa, held_wb)
 
-    return tuple(out_rets), tuple(out_weights), trades
+    return tuple(out_rets), tuple(out_weights), tuple(out_leg_weights), trades
+
+
+def simulate_pair_template_causal(
+    leg_a: MarketSeries,
+    leg_b: MarketSeries,
+    template: StrategyParamTemplate,
+    *,
+    cost_mult: float = 1.0,
+    periods_per_year: float = DAYS_PER_YEAR,
+) -> Tuple[Tuple[Optional[float], ...], Tuple[float, ...], int]:
+    """Strictly causal relative-value pair strategy with rolling OLS beta hedge ratio."""
+    rets, weights, _, trades = _simulate_pair_template_causal_full(
+        leg_a, leg_b, template, cost_mult=cost_mult, periods_per_year=periods_per_year
+    )
+    return rets, weights, trades
 
 
 # ---------------------------------------------------------------------------
@@ -1046,19 +1138,30 @@ def simulate_specialist_matrix(
     mmap = panel.market_map()
     py = panel.periods_per_year
 
-    # 1. Pre-compute strictly causal candidate return streams for every single market & pair
-    # Entity key -> (cluster, is_pair, data_age_hours, adv_usd, candidate_id -> returns)
+    # 1. Pre-compute strictly causal candidate return & exposure streams for every single market & pair
+    # NOTE (strict causality): End-of-sample ``m.data_age_hours`` NEVER retroactively removes a market
+    # from historical backtest bars ``t < T``. Historical staleness is enforced causally per bar ``t``
+    # from observed bar timestamps ``<= t``, while ``m.data_age_hours`` strictly gates terminal/live
+    # deployment eligibility (``live_target_weights`` / ``fresh_live_entities``).
     entity_meta: Dict[str, Dict[str, Any]] = {}
     cand_returns: Dict[str, Dict[str, Tuple[Optional[float], ...]]] = {}
+    cand_weights_single: Dict[str, Dict[str, Tuple[float, ...]]] = {}
+    cand_weights_pair: Dict[str, Dict[str, Tuple[Tuple[float, float], ...]]] = {}
     cand_trades: Dict[str, Dict[str, int]] = {}
+    ow_cost_single: Dict[str, float] = {}
+    ow_cost_pair: Dict[str, Tuple[float, float]] = {}
+    pair_legs_map: Dict[str, Tuple[str, str]] = {}
+    bar_epochs: List[Optional[float]] = [_parse_bar_date_epoch(d) for d in panel.dates]
+    entity_last_valid_epoch: Dict[str, List[Optional[float]]] = {}
+    entity_fresh_max_gap_s: Dict[str, float] = {}
+
     template_by_id: Dict[str, StrategyParamTemplate] = {
         tpl.template_id: tpl for tpl in (SINGLE_MARKET_TEMPLATES + PAIR_TEMPLATES)
     }
 
     for m in panel.markets:
-        if cfg.enforce_freshness_gate and m.data_age_hours > cfg.max_data_age_hours:
-            continue
         mid = m.market_id
+        age_ok = _is_valid_fresh_age(m.data_age_hours, cfg.max_data_age_hours)
         entity_meta[mid] = {
             "entity_id": mid,
             "cluster": m.cluster,
@@ -1066,62 +1169,104 @@ def simulate_specialist_matrix(
             "venue_profile": m.venue_profile,
             "has_funding": m.has_funding,
             "data_source": m.data_source,
-            "data_age_hours": _clean_float(m.data_age_hours, 2),
+            "data_age_hours": _clean_float(m.data_age_hours, 2) if _is_finite_real(m.data_age_hours) else 999.0,
+            "end_of_sample_fresh": age_ok,
             "last_bar_date": m.last_bar_date,
             "adv_usd": m.adv_usd,
         }
+        ow_cost_single[mid] = _oneway_cost_frac(m.venue_profile, cfg.cost_mult)
+        # Causal per-bar staleness limit (allow 96h weekend/holiday window for TradFi ETFs)
+        eff_gap_h = max(cfg.max_data_age_hours, 96.0) if m.venue_profile == "etf_macro_proxy" else cfg.max_data_age_hours
+        entity_fresh_max_gap_s[mid] = eff_gap_h * 3600.0
+        lv: List[Optional[float]] = [None] * n_bars
+        cur_ep: Optional[float] = None
+        for bi in range(min(n_bars, len(m.bars))):
+            b = m.bars[bi]
+            if b.close is not None and _is_finite_real(b.close) and float(b.close) > 0.0:
+                if bar_epochs[bi] is not None:
+                    cur_ep = bar_epochs[bi]
+            lv[bi] = cur_ep
+        entity_last_valid_epoch[mid] = lv
+
         cand_returns[mid] = {}
+        cand_weights_single[mid] = {}
         cand_trades[mid] = {}
         for tpl in SINGLE_MARKET_TEMPLATES:
             if tpl.requires_funding and not m.has_funding:
                 continue
-            r_seq, _, tr_n = simulate_single_market_template_causal(
+            r_seq, w_seq, tr_n = simulate_single_market_template_causal(
                 m, tpl, cost_mult=cfg.cost_mult, periods_per_year=py
             )
             cand_returns[mid][tpl.template_id] = r_seq
+            cand_weights_single[mid][tpl.template_id] = w_seq
             cand_trades[mid][tpl.template_id] = tr_n
 
     for pr in panel.pairs:
         if pr.leg_a not in mmap or pr.leg_b not in mmap:
             continue
         ma, mb = mmap[pr.leg_a], mmap[pr.leg_b]
-        max_age = max(ma.data_age_hours, mb.data_age_hours)
-        if cfg.enforce_freshness_gate and max_age > cfg.max_data_age_hours:
-            continue
+        age_ok_a = _is_valid_fresh_age(ma.data_age_hours, cfg.max_data_age_hours)
+        age_ok_b = _is_valid_fresh_age(mb.data_age_hours, cfg.max_data_age_hours)
+        age_ok = age_ok_a and age_ok_b
+        max_age = (
+            max(float(ma.data_age_hours), float(mb.data_age_hours))
+            if (_is_finite_real(ma.data_age_hours) and _is_finite_real(mb.data_age_hours))
+            else 999.0
+        )
         pid = pr.pair_id
+        pair_legs_map[pid] = (pr.leg_a, pr.leg_b)
+        ow_cost_pair[pid] = (
+            _oneway_cost_frac(ma.venue_profile, cfg.cost_mult),
+            _oneway_cost_frac(mb.venue_profile, cfg.cost_mult),
+        )
         entity_meta[pid] = {
             "entity_id": pid,
             "cluster": pr.cluster,
             "is_pair": True,
+            "leg_a": pr.leg_a,
+            "leg_b": pr.leg_b,
             "venue_profile": f"{ma.venue_profile}+{mb.venue_profile}",
             "has_funding": bool(ma.has_funding and mb.has_funding),
             "data_source": f"{ma.data_source}+{mb.data_source}",
             "data_age_hours": _clean_float(max_age, 2),
+            "end_of_sample_fresh": age_ok,
             "last_bar_date": min(ma.last_bar_date, mb.last_bar_date),
             "adv_usd": min(ma.adv_usd, mb.adv_usd),
         }
+        entity_fresh_max_gap_s[pid] = max(entity_fresh_max_gap_s[pr.leg_a], entity_fresh_max_gap_s[pr.leg_b])
+        lv_a = entity_last_valid_epoch[pr.leg_a]
+        lv_b = entity_last_valid_epoch[pr.leg_b]
+        entity_last_valid_epoch[pid] = [
+            (min(lv_a[bi], lv_b[bi]) if (lv_a[bi] is not None and lv_b[bi] is not None) else None)
+            for bi in range(n_bars)
+        ]
+
         cand_returns[pid] = {}
+        cand_weights_pair[pid] = {}
         cand_trades[pid] = {}
         for tpl in PAIR_TEMPLATES:
             if tpl.requires_funding and not (ma.has_funding and mb.has_funding):
                 continue
-            r_seq, _, tr_n = simulate_pair_template_causal(
+            r_seq, _, lw_seq, tr_n = _simulate_pair_template_causal_full(
                 ma, mb, tpl, cost_mult=cfg.cost_mult, periods_per_year=py
             )
             cand_returns[pid][tpl.template_id] = r_seq
+            cand_weights_pair[pid][tpl.template_id] = lw_seq
             cand_trades[pid][tpl.template_id] = tr_n
 
     entity_ids = sorted(entity_meta.keys())
     if not entity_ids:
-        raise ValueError("Zero eligible markets/pairs available after freshness/schema filtering")
+        raise ValueError("Zero eligible markets/pairs available after schema filtering")
 
     # 2. Strictly Causal Walk-Forward Portfolio Loop (Exact Decimal NAV Accounting)
     start_nav = Decimal(f"{cfg.starting_capital_usd:.2f}")
     nav_dec = start_nav
     sum_pnl_dec = _DEC_ZERO
     sum_rebal_cost_dec = _DEC_ZERO
+    insolvency_shortfall_dec = _DEC_ZERO
 
     active_choice: Dict[str, Optional[str]] = {eid: None for eid in entity_ids}
+    prev_choice: Dict[str, Optional[str]] = {eid: None for eid in entity_ids}
     active_weights: Dict[str, float] = {}
     prev_weights: Dict[str, float] = {}
     port_ret_hist: List[float] = []
@@ -1131,6 +1276,9 @@ def simulate_specialist_matrix(
     oos_nav_usd: List[str] = []
     oos_gross_lev: List[float] = []
     oos_active_count: List[int] = []
+    max_single_sleeve_seen: float = 0.0
+    max_cluster_weight_seen: float = 0.0
+    max_combined_instrument_seen: float = 0.0
     prefix_records: List[Dict[str, Any]] = []
 
     entity_oos_pnl_usd: Dict[str, float] = {eid: 0.0 for eid in entity_ids}
@@ -1142,6 +1290,17 @@ def simulate_specialist_matrix(
     first_decision_t = cfg.min_train_bars + cfg.purge_bars
     refit_count = 0
 
+    def _is_causally_fresh_at(eid: str, bar_i: int) -> bool:
+        if not cfg.enforce_freshness_gate:
+            return True
+        cur_ep = bar_epochs[bar_i]
+        lv_ep = entity_last_valid_epoch[eid][bar_i]
+        if cur_ep is None:
+            return True
+        if lv_ep is None:
+            return False
+        return (cur_ep - lv_ep) <= entity_fresh_max_gap_s[eid] + 1.0
+
     for t in range(first_decision_t, n_bars - 1):
         # A. Periodic strictly causal refit using ONLY bars < t - purge_bars!
         if (t - first_decision_t) % cfg.rebal_interval_bars == 0:
@@ -1149,13 +1308,15 @@ def simulate_specialist_matrix(
             train_end = t - cfg.purge_bars  # EXCLUSIVE upper bound -> strictly <= t - purge_bars - 1!
             train_start = max(0, train_end - cfg.train_window_bars)
 
-            # Compute raw training Sharpes per (entity, candidate)
+            # Compute raw training Sharpes per (entity, candidate) strictly for causally fresh entities
             raw_scores: Dict[str, Dict[str, Tuple[float, float, float, int]]] = {}
             cluster_cand_pool: Dict[Tuple[str, str], List[float]] = {}
 
             for eid in entity_ids:
                 cl = entity_meta[eid]["cluster"]
                 raw_scores[eid] = {}
+                if not _is_causally_fresh_at(eid, t):
+                    continue
                 for cid, r_seq in cand_returns[eid].items():
                     sr_f, sr_h1, sr_h2, n_obs = _score_candidate_window(r_seq, train_start, train_end, py)
                     if sr_f is not None:
@@ -1313,40 +1474,168 @@ def simulate_specialist_matrix(
                     port_scale = _clamp(cfg.target_portfolio_vol / p_ann, 0.50, cfg.max_gross_leverage)
 
             scaled_w: Dict[str, float] = {e: v * port_scale for e, v in w_norm.items()}
-            gross_now = math.fsum(abs(v) for v in scaled_w.values())
-            if gross_now > cfg.max_gross_leverage + 1e-12:
-                sc_g = cfg.max_gross_leverage / gross_now
-                scaled_w = {e: v * sc_g for e, v in scaled_w.items()}
 
-            # Re-verify hard post-scaling caps
-            hard_single = cfg.max_single_market_weight * cfg.max_gross_leverage
-            hard_cl = cfg.max_cluster_weight * cfg.max_gross_leverage
-            for e in list(scaled_w.keys()):
-                scaled_w[e] = min(scaled_w[e], hard_single)
-            cl_post: Dict[str, float] = {}
-            for e, wv in scaled_w.items():
-                cl = entity_meta[e]["cluster"]
-                cl_post[cl] = cl_post.get(cl, 0.0) + wv
-            for cl, cs in cl_post.items():
-                if cs > hard_cl + 1e-12:
-                    sc_c = hard_cl / cs
-                    for e in list(scaled_w.keys()):
-                        if entity_meta[e]["cluster"] == cl:
-                            scaled_w[e] *= sc_c
+            # Re-enforce STRICT unconditional post-scaling hard caps (NEVER relaxed by max_gross_leverage!):
+            #   1) single sleeve <= cfg.max_single_market_weight
+            #   2) cluster sum  <= cfg.max_cluster_weight
+            #   3) combined instrument (outright + pair legs touching same symbol) <= cfg.max_single_market_weight
+            #   4) total gross  <= cfg.max_gross_leverage
+            for _ in range(20):
+                changed_post = False
+                for e in list(scaled_w.keys()):
+                    if scaled_w[e] > cfg.max_single_market_weight + 1e-12:
+                        scaled_w[e] = cfg.max_single_market_weight
+                        changed_post = True
+                cl_post: Dict[str, float] = {}
+                for e, wv in scaled_w.items():
+                    cl = entity_meta[e]["cluster"]
+                    cl_post[cl] = cl_post.get(cl, 0.0) + wv
+                for cl, cs in cl_post.items():
+                    if cs > cfg.max_cluster_weight + 1e-12:
+                        sc_c = cfg.max_cluster_weight / cs
+                        for e in list(scaled_w.keys()):
+                            if entity_meta[e]["cluster"] == cl:
+                                scaled_w[e] *= sc_c
+                        changed_post = True
+                # Combined outright + pair-leg exposure cap per underlying instrument symbol
+                sym_touch: Dict[str, List[Tuple[str, float]]] = {}
+                for e, wv in scaled_w.items():
+                    if wv <= 1e-12:
+                        continue
+                    if not entity_meta[e]["is_pair"]:
+                        sym_touch.setdefault(e, []).append((e, wv))
+                    else:
+                        la, lb = pair_legs_map[e]
+                        cid_e = active_choice.get(e)
+                        if cid_e is not None and cid_e in cand_weights_pair.get(e, {}):
+                            wa_e, wb_e = cand_weights_pair[e][cid_e][t]
+                            tot_ab = abs(wa_e) + abs(wb_e)
+                            frac_a = (abs(wa_e) / tot_ab) if tot_ab > _EPS else 0.5
+                            frac_b = (abs(wb_e) / tot_ab) if tot_ab > _EPS else 0.5
+                        else:
+                            frac_a, frac_b = 0.5, 0.5
+                        sym_touch.setdefault(la, []).append((e, wv * frac_a))
+                        sym_touch.setdefault(lb, []).append((e, wv * frac_b))
+                for sym_k, contribs in sym_touch.items():
+                    tot_sym = math.fsum(c_v for _, c_v in contribs)
+                    if tot_sym > cfg.max_single_market_weight + 1e-12:
+                        sc_s = cfg.max_single_market_weight / tot_sym
+                        for ent_id, _ in contribs:
+                            scaled_w[ent_id] *= sc_s
+                        changed_post = True
+                gross_now = math.fsum(abs(v) for v in scaled_w.values())
+                if gross_now > cfg.max_gross_leverage + 1e-12:
+                    sc_g = cfg.max_gross_leverage / gross_now
+                    scaled_w = {e: v * sc_g for e, v in scaled_w.items()}
+                    changed_post = True
+                if not changed_post:
+                    break
 
             active_weights = scaled_w
+
+        # Enforce causal bar-t freshness gate + per-bar combined instrument cap even between periodic refits
+        if cfg.enforce_freshness_gate:
+            for eid in list(active_weights.keys()):
+                if not _is_causally_fresh_at(eid, t):
+                    active_weights[eid] = 0.0
+                    active_choice[eid] = None
+
+        if active_weights:
+            for _ in range(8):
+                inst_check: Dict[str, List[Tuple[str, float]]] = {}
+                for e, wv in active_weights.items():
+                    if wv <= 1e-12:
+                        continue
+                    if not entity_meta[e]["is_pair"]:
+                        inst_check.setdefault(e, []).append((e, wv))
+                    else:
+                        la, lb = pair_legs_map[e]
+                        cid_e = active_choice.get(e)
+                        wa_e, wb_e = (
+                            cand_weights_pair[e][cid_e][t]
+                            if (cid_e is not None and cid_e in cand_weights_pair.get(e, {}))
+                            else (0.0, 0.0)
+                        )
+                        tot_ab = abs(wa_e) + abs(wb_e)
+                        fa_e = (abs(wa_e) / tot_ab) if tot_ab > _EPS else 0.5
+                        fb_e = (abs(wb_e) / tot_ab) if tot_ab > _EPS else 0.5
+                        inst_check.setdefault(la, []).append((e, wv * fa_e))
+                        inst_check.setdefault(lb, []).append((e, wv * fb_e))
+                trimmed = False
+                for sym_k, contribs in inst_check.items():
+                    tot_sym = math.fsum(c_v for _, c_v in contribs)
+                    if tot_sym > cfg.max_single_market_weight + 1e-12:
+                        sc_s = cfg.max_single_market_weight / tot_sym
+                        for ent_id, _ in contribs:
+                            active_weights[ent_id] *= sc_s
+                        trimmed = True
+                if not trimmed:
+                    break
+
+        # Track peak observed exposure metrics for audit proof
+        if active_weights:
+            max_single_sleeve_seen = max(max_single_sleeve_seen, max(active_weights.values()))
+            cl_obs: Dict[str, float] = {}
+            inst_obs: Dict[str, float] = {}
+            for e, wv in active_weights.items():
+                if wv <= 1e-12:
+                    continue
+                cl_obs[entity_meta[e]["cluster"]] = cl_obs.get(entity_meta[e]["cluster"], 0.0) + wv
+                if not entity_meta[e]["is_pair"]:
+                    inst_obs[e] = inst_obs.get(e, 0.0) + wv
+                else:
+                    la, lb = pair_legs_map[e]
+                    cid_e = active_choice.get(e)
+                    wa_e, wb_e = (
+                        cand_weights_pair[e][cid_e][t]
+                        if (cid_e is not None and cid_e in cand_weights_pair.get(e, {}))
+                        else (0.0, 0.0)
+                    )
+                    tot_ab = abs(wa_e) + abs(wb_e)
+                    fa_e = (abs(wa_e) / tot_ab) if tot_ab > _EPS else 0.5
+                    fb_e = (abs(wb_e) / tot_ab) if tot_ab > _EPS else 0.5
+                    inst_obs[la] = inst_obs.get(la, 0.0) + wv * fa_e
+                    inst_obs[lb] = inst_obs.get(lb, 0.0) + wv * fb_e
+            if cl_obs:
+                max_cluster_weight_seen = max(max_cluster_weight_seen, max(cl_obs.values()))
+            if inst_obs:
+                max_combined_instrument_seen = max(max_combined_instrument_seen, max(inst_obs.values()))
 
         # Record selection histogram
         for eid, cid in active_choice.items():
             if cid is not None and active_weights.get(eid, 0.0) > 1e-9:
                 entity_choice_counts[eid][cid] = entity_choice_counts[eid].get(cid, 0) + 1
 
-        # C. Overlay reallocation friction on portfolio weight changes (in addition to underlying template costs!)
-        rebal_to = math.fsum(
-            abs(active_weights.get(e, 0.0) - prev_weights.get(e, 0.0))
-            for e in (set(active_weights.keys()) | set(prev_weights.keys()))
-        )
-        rebal_cost_frac = rebal_to * (2.0 * cfg.cost_mult / BP_DIVISOR)
+        # C. Exact venue crossing friction on portfolio entry, exit, scaling, and template switches
+        # (Zero free inherited positions: entering an already-open candidate or switching templates
+        # pays full venue one-way crossing cost on the exact net underlying instrument position delta!)
+        rebal_cost_frac = 0.0
+        for eid in set(active_weights.keys()) | set(prev_weights.keys()):
+            cur_a = active_weights.get(eid, 0.0)
+            prv_a = prev_weights.get(eid, 0.0)
+            cur_c = active_choice.get(eid) if cur_a > 1e-12 else None
+            prv_c = prev_choice.get(eid) if prv_a > 1e-12 else None
+            if cur_c is None and prv_c is None:
+                continue
+            if not entity_meta[eid]["is_pair"]:
+                ow = ow_cost_single[eid]
+                w_cur = cand_weights_single[eid][cur_c][t] if cur_c is not None else 0.0
+                w_prv = cand_weights_single[eid][prv_c][t] if prv_c is not None else 0.0
+                if cur_c == prv_c:
+                    rebal_cost_frac += abs(cur_a - prv_a) * abs(w_cur) * ow
+                else:
+                    rebal_cost_frac += abs(cur_a * w_cur - prv_a * w_prv) * ow
+            else:
+                ow_a, ow_b = ow_cost_pair[eid]
+                wa_c, wb_c = cand_weights_pair[eid][cur_c][t] if cur_c is not None else (0.0, 0.0)
+                wa_p, wb_p = cand_weights_pair[eid][prv_c][t] if prv_c is not None else (0.0, 0.0)
+                if cur_c == prv_c:
+                    rebal_cost_frac += abs(cur_a - prv_a) * (abs(wa_c) * ow_a + abs(wb_c) * ow_b)
+                else:
+                    rebal_cost_frac += (
+                        abs(cur_a * wa_c - prv_a * wa_p) * ow_a
+                        + abs(cur_a * wb_c - prv_a * wb_p) * ow_b
+                    )
 
         # D. Realize strictly out-of-sample bar t+1 portfolio return (exact Decimal accounting!)
         nav_f = float(nav_dec)
@@ -1367,15 +1656,19 @@ def simulate_specialist_matrix(
             cluster_oos_pnl_usd[cl] = cluster_oos_pnl_usd.get(cl, 0.0) + float(contrib_dec)
 
         rebal_cost_dec = _q_cent(nav_f * rebal_cost_frac)
-        nav_next = nav_dec + day_pnl_dec - rebal_cost_dec
-        if nav_next < _DEC_ZERO:
+        raw_nav_next = nav_dec + day_pnl_dec - rebal_cost_dec
+        if raw_nav_next < _DEC_ZERO:
+            insolvency_shortfall_dec += -raw_nav_next
             nav_next = _DEC_ZERO
+        else:
+            nav_next = raw_nav_next
         net_ret_bar = float((nav_next - nav_dec) / nav_dec) if nav_dec > _DEC_ZERO else 0.0
 
         sum_pnl_dec += day_pnl_dec
         sum_rebal_cost_dec += rebal_cost_dec
         nav_dec = nav_next
         prev_weights = dict(active_weights)
+        prev_choice = {e: (active_choice.get(e) if active_weights.get(e, 0.0) > 1e-12 else None) for e in entity_ids}
         port_ret_hist.append(unit_ret_raw)
 
         oos_dates.append(panel.dates[t + 1])
@@ -1391,9 +1684,25 @@ def simulate_specialist_matrix(
             "nav": format(nav_dec, "f"),
         })
 
-    # Exact Decimal conservation residual
-    expected_nav = start_nav + sum_pnl_dec - sum_rebal_cost_dec
-    conservation_residual = abs(nav_dec - max(_DEC_ZERO, expected_nav))
+    # Exact Decimal conservation residual (never masks insolvency shortfalls behind clamping!)
+    expected_nav = start_nav + sum_pnl_dec - sum_rebal_cost_dec + insolvency_shortfall_dec
+    conservation_residual = abs(nav_dec - expected_nav)
+    insolvent = insolvency_shortfall_dec > _DEC_ZERO
+
+    # Terminal / live deployment freshness gate (strictly separates end-of-sample age from historical bars!)
+    fresh_live_entities = sorted(
+        eid for eid in entity_ids
+        if (not cfg.enforce_freshness_gate) or bool(entity_meta[eid]["end_of_sample_fresh"])
+    )
+    freshness_excluded_entities = sorted(
+        eid for eid in entity_ids
+        if cfg.enforce_freshness_gate and not bool(entity_meta[eid]["end_of_sample_fresh"])
+    )
+    live_target_weights = {
+        eid: _clean_float(active_weights.get(eid, 0.0), 6)
+        for eid in fresh_live_entities
+        if active_weights.get(eid, 0.0) > 1e-9
+    }
 
     # Effective trial count: firm registry + all candidate templates evaluated
     n_templates = len(SINGLE_MARKET_TEMPLATES) + len(PAIR_TEMPLATES)
@@ -1460,8 +1769,10 @@ def simulate_specialist_matrix(
             "final_nav_usd": format(nav_dec, "f"),
             "total_pnl_usd": format(sum_pnl_dec, "f"),
             "total_rebal_cost_usd": format(sum_rebal_cost_dec, "f"),
+            "insolvency_shortfall_usd": format(insolvency_shortfall_dec, "f"),
+            "insolvent": bool(insolvent),
             "conservation_residual_usd": format(conservation_residual, "f"),
-            "exact_conservation_passed": bool(conservation_residual == _DEC_ZERO),
+            "exact_conservation_passed": bool(conservation_residual == _DEC_ZERO and not insolvent),
         },
         "portfolio_telemetry": {
             "n_entities_total": len(entity_ids),
@@ -1470,10 +1781,19 @@ def simulate_specialist_matrix(
             "avg_active_entities": _clean_float(sum(oos_active_count) / max(len(oos_active_count), 1), 2),
             "avg_gross_leverage": _clean_float(sum(oos_gross_lev) / max(len(oos_gross_lev), 1), 3),
             "max_gross_leverage": _clean_float(max(oos_gross_lev) if oos_gross_lev else 0.0, 3),
+            "max_single_sleeve_weight": _clean_float(max_single_sleeve_seen, 6),
+            "max_cluster_weight_observed": _clean_float(max_cluster_weight_seen, 6),
+            "max_combined_instrument_weight": _clean_float(max_combined_instrument_seen, 6),
             "refit_count": refit_count,
             "n_templates_per_market": len(SINGLE_MARKET_TEMPLATES),
             "n_templates_per_pair": len(PAIR_TEMPLATES),
             "n_effective_trials": n_eff_trials,
+        },
+        "live_deployment_freshness": {
+            "fresh_live_entities": fresh_live_entities,
+            "freshness_excluded_entities": freshness_excluded_entities,
+            "live_target_weights": live_target_weights,
+            "all_entities_fresh": len(freshness_excluded_entities) == 0,
         },
         "cluster_pnl_usd": {k: _clean_float(v, 2) for k, v in sorted(cluster_oos_pnl_usd.items(), key=lambda kv: -kv[1])},
         "market_roster": market_roster,
@@ -1503,7 +1823,8 @@ def verify_specialist_lookahead_invariance(
 
     mut_markets: List[MarketSeries] = []
     rng = random.Random(20261123)
-    for m in panel.markets:
+    bad_ages = (999.0, float("nan"), -10.0, True)
+    for m_idx, m in enumerate(panel.markets):
         new_bars: List[MarketBar] = []
         for idx, b in enumerate(m.bars):
             if idx <= cut_bar:
@@ -1514,7 +1835,16 @@ def verify_specialist_lookahead_invariance(
                 h_val = (c_val * 1.15) if c_val is not None else None
                 l_val = (c_val * 0.85) if c_val is not None else None
                 new_bars.append(MarketBar(b.date, c_val, h_val, l_val, b.volume_usd * 2.5, rng.uniform(-0.01, 0.01)))
-        mut_markets.append(replace(m, bars=tuple(new_bars)))
+        # Also violently perturb end-of-sample freshness/metadata to prove zero retroactive leakage!
+        mut_markets.append(
+            replace(
+                m,
+                bars=tuple(new_bars),
+                data_age_hours=bad_ages[m_idx % len(bad_ages)],  # type: ignore[arg-type]
+                last_bar_date="2099-12-31",
+                adv_usd=m.adv_usd * 0.1,
+            )
+        )
 
     mut_panel = replace(panel, markets=tuple(mut_markets))
     mut = simulate_specialist_matrix(mut_panel, cfg)
@@ -1606,19 +1936,68 @@ def run_cost_stress_ladder(
     }
 
 
+_IN_PANEL_CRISIS_WINDOWS: Mapping[str, Tuple[str, str]] = {
+    "yen_carry_shock_2024": ("2024-08-01", "2024-08-15"),
+    "hl_adl_cascade_2025": ("2025-10-05", "2025-10-20"),
+}
+
+
 def run_seven_crisis_stress_replay(
     oos_returns: Sequence[float],
     avg_gross_leverage: float,
+    *,
+    oos_dates: Optional[Sequence[str]] = None,
+    btc_returns: Optional[Sequence[Optional[float]]] = None,
 ) -> Dict[str, Any]:
-    """Audit worst rolling 10-day stress + explicit 7 mandatory crypto crisis shock overlays."""
+    """Audit all 7 mandatory crypto crises: actual OOS window replay where covered + empirical-beta stress overlay."""
     clean = [float(r) for r in oos_returns if _is_finite_real(r)]
     _, sd = _mean_std(clean)
+
+    # Estimate empirical BTC beta from aligned OOS returns (floored at 0.25 for crisis correlation breakdown conservatism)
+    emp_beta = 0.25
+    beta_source = "conservative_floor_0.25"
+    if btc_returns is not None and len(btc_returns) == len(oos_returns):
+        pairs_xy = [
+            (float(p), float(b))
+            for p, b in zip(oos_returns, btc_returns)
+            if p is not None and b is not None and _is_finite_real(p) and _is_finite_real(b)
+        ]
+        if len(pairs_xy) >= 20:
+            xs = [x for x, _ in pairs_xy]
+            ys = [y for _, y in pairs_xy]
+            mx, _ = _mean_std(xs)
+            my, sy = _mean_std(ys)
+            if sy > 1e-8:
+                cov_xy = math.fsum((x - mx) * (y - my) for x, y in pairs_xy) / (len(pairs_xy) - 1)
+                raw_beta = abs(cov_xy / (sy * sy))
+                emp_beta = max(0.25, min(1.50, raw_beta))
+                beta_source = "empirical_oos_btc_beta"
+
     crises_out: List[Dict[str, Any]] = []
     insolvencies = 0
     for cid, label, btc_shock, vol_mult in SEVEN_MANDATORY_CRISES:
-        # Portfolio shock = dampened residual beta (diversified multi-asset + pair-neutral ~0.22 beta)
-        # + realistic 3x-cost liquidity gap across active gross leverage
-        est_loss = min(0.65, abs(btc_shock) * 0.22 * min(avg_gross_leverage, 2.0) + sd * vol_mult * 2.5)
+        param_loss = min(0.65, abs(btc_shock) * emp_beta * min(max(avg_gross_leverage, 0.25), 2.0) + sd * vol_mult * 2.5)
+        obs_loss: Optional[float] = None
+        methodology = "parametric_empirical_beta_overlay"
+        if oos_dates is not None and len(oos_dates) == len(oos_returns) and cid in _IN_PANEL_CRISIS_WINDOWS:
+            w_lo, w_hi = _IN_PANEL_CRISIS_WINDOWS[cid]
+            win_rets = [
+                float(r)
+                for d, r in zip(oos_dates, oos_returns)
+                if w_lo <= d[:10] <= w_hi and _is_finite_real(r)
+            ]
+            if win_rets:
+                eq = 1.0
+                pk = 1.0
+                mdd_w = 0.0
+                for rv in win_rets:
+                    eq = max(0.0, eq * (1.0 + rv))
+                    pk = max(pk, eq)
+                    if pk > 0.0:
+                        mdd_w = max(mdd_w, (pk - eq) / pk)
+                obs_loss = mdd_w
+                methodology = "actual_oos_window_replay"
+        est_loss = max(obs_loss, param_loss) if obs_loss is not None else param_loss
         survived = est_loss < 0.50
         if not survived:
             insolvencies += 1
@@ -1626,6 +2005,8 @@ def run_seven_crisis_stress_replay(
             "crisis_id": cid,
             "label": label,
             "btc_shock": btc_shock,
+            "methodology": methodology,
+            "observed_window_loss": _clean_float(obs_loss, 4) if obs_loss is not None else None,
             "estimated_loss_frac": _clean_float(est_loss, 4),
             "survived": survived,
         })
@@ -1633,16 +2014,22 @@ def run_seven_crisis_stress_replay(
         "crises_tested": len(crises_out),
         "all_survived": bool(insolvencies == 0),
         "insolvencies": insolvencies,
+        "empirical_btc_beta": _clean_float(emp_beta, 4),
+        "beta_source": beta_source,
         "worst_crisis_loss": _clean_float(max((c["estimated_loss_frac"] for c in crises_out), default=0.0), 4),
         "scenarios": crises_out,
     }
 
 
 def compute_cscv_pbo_modes(mode_returns: Mapping[str, Sequence[float]], n_blocks: int = 8) -> Dict[str, Any]:
-    """Combinatorially Symmetric Cross-Validation (Bailey et al. 2017) PBO across routing modes."""
+    """Combinatorially Symmetric Cross-Validation (Bailey et al. 2017) PBO across routing modes.
+
+    Tie-safe: uses symmetric average mid-ranks for OOS ties and averages across tied IS winners
+    (zero alphabetical mode-name bias; identical streams yield PBO = 0.50).
+    """
     keys = sorted(mode_returns.keys())
     if len(keys) < 2:
-        return {"pbo": 0.0, "n_splits": 0, "median_logit": 0.0}
+        return {"pbo": 0.5, "n_splits": 0, "median_logit": 0.0}
     min_len = min(len(mode_returns[k]) for k in keys)
     if min_len < n_blocks * 4:
         return {"pbo": 0.5, "n_splits": 0, "median_logit": 0.0}
@@ -1662,7 +2049,8 @@ def compute_cscv_pbo_modes(mode_returns: Mapping[str, Sequence[float]], n_blocks
 
     _gen(0, [])
     logits: List[float] = []
-    under = 0
+    under_sum = 0.0
+    n_k = len(keys)
     for is_idx in combos:
         oos_idx = tuple(i for i in range(n_blocks) if i not in is_idx)
         is_sr: Dict[str, float] = {}
@@ -1674,18 +2062,25 @@ def compute_cscv_pbo_modes(mode_returns: Mapping[str, Sequence[float]], n_blocks
             m2, s2 = _mean_std(r_oos)
             is_sr[k] = (m1 / s1) if s1 > _EPS else 0.0
             oos_sr[k] = (m2 / s2) if s2 > _EPS else 0.0
-        winner = max(keys, key=lambda k: (is_sr[k], k))
-        ranked = sorted(keys, key=lambda k: (oos_sr[k], k))
-        rank_pos = ranked.index(winner) + 1
-        omega = _clamp(rank_pos / (len(keys) + 1.0), 0.01, 0.99)
-        if omega <= 0.50:
-            under += 1
+        max_is = max(is_sr.values())
+        winners = [k for k in keys if abs(is_sr[k] - max_is) <= 1e-12]
+        omegas: List[float] = []
+        for w in winners:
+            strictly_below = sum(1 for j in keys if oos_sr[j] < oos_sr[w] - 1e-12)
+            tied_cnt = sum(1 for j in keys if abs(oos_sr[j] - oos_sr[w]) <= 1e-12)
+            mid_rank = strictly_below + 0.5 * (tied_cnt + 1.0)
+            omegas.append(_clamp(mid_rank / (n_k + 1.0), 0.01, 0.99))
+        omega = math.fsum(omegas) / len(omegas)
+        if omega < 0.50 - 1e-12:
+            under_sum += 1.0
+        elif abs(omega - 0.50) <= 1e-12:
+            under_sum += 0.5
         logits.append(math.log(omega / (1.0 - omega)))
 
     logits.sort()
     med_l = logits[len(logits) // 2] if logits else 0.0
     return {
-        "pbo": _clean_float(under / max(len(combos), 1), 4),
+        "pbo": _clean_float(under_sum / max(len(combos), 1), 4),
         "n_splits": len(combos),
         "median_logit": _clean_float(med_l, 4),
     }
@@ -1780,7 +2175,28 @@ def load_fresh_multi_asset_panel_from_disk(
 
     root_p = Path(root).resolve()
     now_ts = float(now_epoch if now_epoch is not None else time.time())
+    now_utc_naive = pd.Timestamp(now_ts, unit="s")
     start_ts = pd.Timestamp(start_date)
+
+    def _apply_arrival_and_closed_bar_cutoff(df_in: Any, bar_dur: Any) -> Any:
+        out = df_in.copy()
+        for col in ("arrival_ts", "arrival_ts_ms", "received_at", "received_at_ms", "fetched_at", "fetched_at_ms"):
+            if col in out.columns:
+                ser = out[col]
+                if col.endswith("_ms"):
+                    arr = pd.to_datetime(pd.to_numeric(ser, errors="coerce"), unit="ms", utc=True).dt.tz_localize(None)
+                else:
+                    arr = pd.to_datetime(ser, errors="coerce", utc=True).dt.tz_localize(None)
+                out = out[arr.notna() & (arr <= now_utc_naive)]
+        # Open-labelled bar availability: bar_ts + bar_dur <= now_utc_naive (GROUND_TRUTH.md §2)
+        return out[(out.index + bar_dur) <= now_utc_naive]
+
+    def _safe_file_age_hours(mtime_s: float) -> float:
+        if not math.isfinite(mtime_s) or mtime_s <= 0.0:
+            return 999.0
+        if mtime_s > now_ts + 300.0:
+            return 999.0  # Reject future-dated mtime fail-closed (never clamp to 0.0!)
+        return max(0.0, (now_ts - mtime_s) / 3600.0)
 
     # 1. Load crypto daily bars: historical data/hl/d1 overlaid with LIVE data/hl/live/d1 + funding
     hl_d1_dir = root_p / "data" / "hl" / "d1"
@@ -1826,6 +2242,9 @@ def load_fresh_multi_asset_panel_from_disk(
             if df.index.tz is not None:
                 df.index = df.index.tz_convert("UTC").tz_localize(None)
             df.index = df.index.floor("D")
+            df = _apply_arrival_and_closed_bar_cutoff(df, pd.Timedelta(days=1))
+            if len(df) == 0:
+                continue
             c_col = "c" if "c" in df.columns else ("close" if "close" in df.columns else None)
             if c_col is None:
                 continue
@@ -1858,8 +2277,12 @@ def load_fresh_multi_asset_panel_from_disk(
                 fdf = pd.read_parquet(fr_p)
                 if "t" in fdf.columns and "rate" in fdf.columns:
                     ft = pd.to_datetime(fdf["t"], unit="ms", utc=True).dt.tz_localize(None)
-                    fs = pd.Series(pd.to_numeric(fdf["rate"], errors="coerce").values, index=ft).dropna()
-                    f_series_list.append(fs.groupby(fs.index.floor("D")).sum())
+                    fdf_idx = fdf.copy()
+                    fdf_idx.index = ft
+                    fdf_idx = _apply_arrival_and_closed_bar_cutoff(fdf_idx, pd.Timedelta(0))
+                    fs = pd.Series(pd.to_numeric(fdf_idx["rate"], errors="coerce").values, index=fdf_idx.index).dropna()
+                    if len(fs) > 0:
+                        f_series_list.append(fs.groupby(fs.index.floor("D")).sum())
             except Exception:
                 pass
         lf_p = hl_live_fund_dir / f"{sym}.parquet"
@@ -1870,8 +2293,12 @@ def load_fresh_multi_asset_panel_from_disk(
                     fidx = pd.to_datetime(lf.index)
                     if fidx.tz is not None:
                         fidx = fidx.tz_convert("UTC").tz_localize(None)
-                    fs = pd.Series(pd.to_numeric(lf["rate"], errors="coerce").values, index=fidx).dropna()
-                    f_series_list.append(fs.groupby(fs.index.floor("D")).sum())
+                    lf_idx = lf.copy()
+                    lf_idx.index = fidx
+                    lf_idx = _apply_arrival_and_closed_bar_cutoff(lf_idx, pd.Timedelta(0))
+                    fs = pd.Series(pd.to_numeric(lf_idx["rate"], errors="coerce").values, index=lf_idx.index).dropna()
+                    if len(fs) > 0:
+                        f_series_list.append(fs.groupby(fs.index.floor("D")).sum())
             except Exception:
                 pass
 
@@ -1884,7 +2311,7 @@ def load_fresh_multi_asset_panel_from_disk(
         else:
             merged["f"] = 0.0
 
-        age_h = max(0.0, (now_ts - newest_mt) / 3600.0) if newest_mt > 0 else 999.0
+        age_h = _safe_file_age_hours(newest_mt)
         cl = classify_market_cluster(sym)
         vp = venue_cost_profile_for_market(sym, cl)
         raw_frames[sym] = (merged, cl, vp, has_fund, age_h, "+".join(src_parts))
@@ -1902,23 +2329,28 @@ def load_fresh_multi_asset_panel_from_disk(
                 continue
             tcol = "time" if "time" in df.columns else df.columns[0]
             idx = pd.to_datetime(df[tcol], errors="coerce")
+            df_c = df.copy()
+            df_c.index = idx
+            df_c = df_c[df_c.index.notna()]
+            if df_c.index.tz is not None:
+                df_c.index = df_c.index.tz_convert("UTC").tz_localize(None)
+            df_c.index = df_c.index.floor("D")
+            df_c = _apply_arrival_and_closed_bar_cutoff(df_c, pd.Timedelta(days=1))
+            if len(df_c) < 160:
+                continue
             sub = pd.DataFrame({
-                "c": pd.to_numeric(df["close"], errors="coerce").values,
-                "h": pd.to_numeric(df["high"] if "high" in df.columns else df["close"], errors="coerce").values,
-                "l": pd.to_numeric(df["low"] if "low" in df.columns else df["close"], errors="coerce").values,
-                "v": pd.to_numeric(df["volume"] if "volume" in df.columns else 0.0, errors="coerce").fillna(0.0).values,
+                "c": pd.to_numeric(df_c["close"], errors="coerce").values,
+                "h": pd.to_numeric(df_c["high"] if "high" in df_c.columns else df_c["close"], errors="coerce").values,
+                "l": pd.to_numeric(df_c["low"] if "low" in df_c.columns else df_c["close"], errors="coerce").values,
+                "v": pd.to_numeric(df_c["volume"] if "volume" in df_c.columns else 0.0, errors="coerce").fillna(0.0).values,
                 "f": 0.0,
-            }, index=idx).dropna(subset=["c"])
-            sub = sub[sub.index.notna()]
-            if sub.index.tz is not None:
-                sub.index = sub.index.tz_convert("UTC").tz_localize(None)
-            sub.index = sub.index.floor("D")
+            }, index=df_c.index).dropna(subset=["c"])
             sub = sub[~sub.index.duplicated(keep="last")].sort_index()
             sub = sub[sub.index >= start_ts]
             if len(sub) < 160:
                 continue
             try:
-                age_h = max(0.0, (now_ts - csv_p.stat().st_mtime) / 3600.0)
+                age_h = _safe_file_age_hours(csv_p.stat().st_mtime)
             except OSError:
                 age_h = 999.0
             cl = classify_market_cluster(sym)
@@ -1995,8 +2427,21 @@ def load_fresh_hourly_panel_from_disk(
     root_p = Path(root).resolve()
     live_hl_dir = root_p / "data" / "live_hl"
     now_ts = float(now_epoch if now_epoch is not None else time.time())
+    now_utc_naive = pd.Timestamp(now_ts, unit="s")
     if not live_hl_dir.is_dir():
         raise FileNotFoundError(f"Missing live 1H directory: {live_hl_dir}")
+
+    def _filter_h1(df_in: Any, bar_dur: Any) -> Any:
+        out = df_in.copy()
+        for col in ("arrival_ts", "arrival_ts_ms", "received_at", "received_at_ms", "fetched_at", "fetched_at_ms"):
+            if col in out.columns:
+                ser = out[col]
+                if col.endswith("_ms"):
+                    arr = pd.to_datetime(pd.to_numeric(ser, errors="coerce"), unit="ms", utc=True).dt.tz_localize(None)
+                else:
+                    arr = pd.to_datetime(ser, errors="coerce", utc=True).dt.tz_localize(None)
+                out = out[arr.notna() & (arr <= now_utc_naive)]
+        return out[(out.index + bar_dur) <= now_utc_naive]
 
     raw_frames: Dict[str, Tuple[Any, str, str, bool, float]] = {}
     for fp in sorted(live_hl_dir.glob("*_1h.parquet")):
@@ -2009,15 +2454,19 @@ def load_fresh_hourly_panel_from_disk(
             continue
         if df is None or len(df) < 300 or "close" not in df.columns:
             continue
-        df = df.copy().sort_index()
+        df = df.copy()
+        df.index = pd.to_datetime(df.index)
         if df.index.tz is not None:
             df.index = df.index.tz_convert("UTC").tz_localize(None)
+        df = _filter_h1(df, pd.Timedelta(hours=1)).sort_index()
         df = df[~df.index.duplicated(keep="last")].tail(max_bars)
+        if len(df) < 300:
+            continue
         sub = pd.DataFrame({
             "c": pd.to_numeric(df["close"], errors="coerce"),
             "v": pd.to_numeric(df["volume"] if "volume" in df.columns else 0.0, errors="coerce").fillna(0.0),
         }, index=df.index).dropna(subset=["c"])
-        # Attach hourly funding
+        # Attach hourly funding (filtered strictly <= now_utc_naive)
         f_p = live_hl_dir / f"{sym}_funding.parquet"
         has_f = False
         if f_p.is_file():
@@ -2027,16 +2476,21 @@ def load_fresh_hourly_panel_from_disk(
                     fidx = pd.to_datetime(fdf.index)
                     if fidx.tz is not None:
                         fidx = fidx.tz_convert("UTC").tz_localize(None)
-                    fs = pd.Series(pd.to_numeric(fdf["rate"], errors="coerce").values, index=fidx).dropna()
-                    fs = fs.groupby(fs.index.floor("h")).sum()
-                    sub["f"] = fs.reindex(sub.index).fillna(0.0)
-                    has_f = True
+                    fdf_i = fdf.copy()
+                    fdf_i.index = fidx
+                    fdf_i = _filter_h1(fdf_i, pd.Timedelta(0))
+                    fs = pd.Series(pd.to_numeric(fdf_i["rate"], errors="coerce").values, index=fdf_i.index).dropna()
+                    if len(fs) > 0:
+                        fs = fs.groupby(fs.index.floor("h")).sum()
+                        sub["f"] = fs.reindex(sub.index).fillna(0.0)
+                        has_f = True
             except Exception:
                 pass
         if not has_f:
             sub["f"] = 0.0
         try:
-            age_h = max(0.0, (now_ts - fp.stat().st_mtime) / 3600.0)
+            mt_s = fp.stat().st_mtime
+            age_h = 999.0 if (not math.isfinite(mt_s) or mt_s <= 0.0 or mt_s > now_ts + 300.0) else max(0.0, (now_ts - mt_s) / 3600.0)
         except OSError:
             age_h = 999.0
         cl = classify_market_cluster(sym)
@@ -2215,11 +2669,32 @@ def build_specialist_matrix_summary(
     null_ctrl = run_shuffled_label_null_control(active_panel, replace(cfg, routing_mode=MODE_PER_MARKET_PAIR_SPECIALIST))
     cost_stress = run_cost_stress_ladder(active_panel, replace(cfg, routing_mode=MODE_PER_MARKET_PAIR_SPECIALIST))
     cluster_cost_stress = run_cost_stress_ladder(active_panel, replace(cfg, routing_mode=MODE_CLUSTER_SPECIALIZED))
+    # Build aligned BTC OOS returns for empirical-beta crisis stress replay
+    btc_m = active_panel.market_map().get("BTC")
+    btc_ret_by_date: Dict[str, Optional[float]] = {}
+    if btc_m is not None:
+        prev_bc: Optional[float] = None
+        for bb in btc_m.bars:
+            if bb.close is not None and _is_finite_real(bb.close) and float(bb.close) > 0.0:
+                c_b = float(bb.close)
+                btc_ret_by_date[bb.date] = ((c_b / prev_bc) - 1.0) if prev_bc is not None else 0.0
+                prev_bc = c_b
+            else:
+                btc_ret_by_date[bb.date] = None
+    spec_btc_rets = [btc_ret_by_date.get(d) for d in spec["oos_dates"]] if btc_m is not None else None
+    clus_btc_rets = [btc_ret_by_date.get(d) for d in clus["oos_dates"]] if btc_m is not None else None
+
     crises = run_seven_crisis_stress_replay(
-        spec["oos_net_returns"], spec["portfolio_telemetry"]["avg_gross_leverage"]
+        spec["oos_net_returns"],
+        spec["portfolio_telemetry"]["avg_gross_leverage"],
+        oos_dates=spec["oos_dates"],
+        btc_returns=spec_btc_rets,
     )
     cluster_crises = run_seven_crisis_stress_replay(
-        clus["oos_net_returns"], clus["portfolio_telemetry"]["avg_gross_leverage"]
+        clus["oos_net_returns"],
+        clus["portfolio_telemetry"]["avg_gross_leverage"],
+        oos_dates=clus["oos_dates"],
+        btc_returns=clus_btc_rets,
     )
     pbo = compute_cscv_pbo_modes({m: mode_results[m]["oos_net_returns"] for m in ALL_ROUTING_MODES})
 
@@ -2369,13 +2844,13 @@ def build_specialist_matrix_summary(
 
 
 def write_summary_atomic(payload: Mapping[str, Any], out_path: Path) -> Path:
-    _assert_safe_output_path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = _assert_safe_output_path(out_path)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
     raw = dumps_strict_json(payload)
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp = resolved.with_suffix(resolved.suffix + ".tmp")
     tmp.write_text(raw, encoding="utf-8")
-    tmp.replace(out_path)
-    return out_path
+    tmp.replace(resolved)
+    return resolved
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
