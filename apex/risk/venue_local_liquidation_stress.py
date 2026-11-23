@@ -697,6 +697,148 @@ def compute_tiered_margin_requirement(
 # 4. Verified Hyperliquid ADL Queue Index (Exact Decimal, apex/adl.py)
 # ---------------------------------------------------------------------------
 
+def _decimal_to_exact_rational(d: Decimal) -> Tuple[int, int]:
+    """Convert a finite Decimal to an exact reduced integer rational ``(num, den > 0)``."""
+    t = d.as_tuple()
+    if not isinstance(t.exponent, int):
+        raise ValueError(f"Non-finite Decimal cannot be converted to exact rational: {d!r}")
+    mag = 0
+    for digit in t.digits:
+        mag = mag * 10 + digit
+    if t.sign:
+        mag = -mag
+    if t.exponent >= 0:
+        num = mag * (10 ** t.exponent)
+        den = 1
+    else:
+        num = mag
+        den = 10 ** (-t.exponent)
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _rat_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    num = a[0] * b[0]
+    den = a[1] * b[1]
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _rat_div(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    if b[0] <= 0:
+        raise ValueError(f"Exact rational divisor must be strictly positive, got {b!r}")
+    num = a[0] * b[1]
+    den = a[1] * b[0]
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _rat_ge(a: Tuple[int, int], b: Tuple[int, int]) -> bool:
+    """Exact cross-multiplied comparison ``a >= b`` with ``a[1] > 0, b[1] > 0``."""
+    return a[0] * b[1] >= b[0] * a[1]
+
+
+def _rat_gt(a: Tuple[int, int], b: Tuple[int, int]) -> bool:
+    """Exact cross-multiplied comparison ``a > b`` with ``a[1] > 0, b[1] > 0``."""
+    return a[0] * b[1] > b[0] * a[1]
+
+
+def _compute_adl_queue_index_exact(
+    mark_price: DecimalLike,
+    entry_price: DecimalLike,
+    notional_usd: DecimalLike,
+    account_value_usd: DecimalLike,
+    unrealized_pnl_usd: DecimalLike,
+    side: str,
+    *,
+    adl_watch: DecimalLike = ADL_WATCH,
+    adl_high: DecimalLike = ADL_HIGH,
+    live: bool = False,
+) -> Tuple[Dict[str, Any], Tuple[int, int]]:
+    """Compute ADL queue telemetry AND exact reduced integer rational ``(num, den)``."""
+    _reject_live_execution(live)
+    mark_d = _require_positive(mark_price, "mark_price")
+    entry_d = _require_positive(entry_price, "entry_price")
+    notional_d = _require_non_negative(notional_usd, "notional_usd")
+    acct_d = _to_decimal(account_value_usd, "account_value_usd")
+    upnl_d = _to_decimal(unrealized_pnl_usd, "unrealized_pnl_usd")
+    watch_d = _require_positive(adl_watch, "adl_watch")
+    high_d = _require_positive(adl_high, "adl_high")
+    if high_d < watch_d:
+        raise ValueError(f"adl_high ({high_d}) must be >= adl_watch ({watch_d})")
+
+    side_norm = str(side).strip().lower()
+    if side_norm not in ("long", "short"):
+        raise ValueError(f"side must be 'long' or 'short', got {side!r}")
+
+    watch_rat = _decimal_to_exact_rational(watch_d)
+    high_rat = _decimal_to_exact_rational(high_d)
+
+    with localcontext() as ctx:
+        ctx.prec = _WORK_PREC
+        ctx.rounding = ROUND_HALF_UP
+
+        if upnl_d <= _ZERO or acct_d <= _ZERO or notional_d <= _ZERO:
+            gain_d = _ZERO
+            size_ratio_d = _ZERO
+            index_d = _ZERO
+            index_rat: Tuple[int, int] = (0, 1)
+        else:
+            mark_rat = _decimal_to_exact_rational(mark_d)
+            entry_rat = _decimal_to_exact_rational(entry_d)
+            notional_rat = _decimal_to_exact_rational(notional_d)
+            acct_rat = _decimal_to_exact_rational(acct_d)
+
+            if side_norm == "long":
+                if mark_d > entry_d:
+                    gain_rat = _rat_div(mark_rat, entry_rat)
+                    gain_d = mark_d / entry_d
+                else:
+                    gain_rat = (1, 1)
+                    gain_d = _ONE
+            else:
+                if entry_d > mark_d:
+                    gain_rat = _rat_div(entry_rat, mark_rat)
+                    gain_d = entry_d / mark_d
+                else:
+                    gain_rat = (1, 1)
+                    gain_d = _ONE
+            size_ratio_rat = _rat_div(notional_rat, acct_rat)
+            size_ratio_d = notional_d / acct_d
+            index_rat = _rat_mul(gain_rat, size_ratio_rat)
+            index_d = Decimal(index_rat[0]) / Decimal(index_rat[1])
+
+        gain_q = _q_ratio(gain_d)
+        size_ratio_q = _q_ratio(size_ratio_d)
+        index_q = _q_ratio(index_d)
+
+        # Exact rational cross-multiplication against adl_high and adl_watch
+        # (never compare rounded Decimal quotients against thresholds!).
+        if _rat_ge(index_rat, high_rat):
+            band = "HIGH"
+        elif _rat_ge(index_rat, watch_rat):
+            band = "WATCH"
+        else:
+            band = "LOW"
+
+    info = {
+        "side": side_norm,
+        "price_gain_factor": _f_safe(gain_q),
+        "price_gain_factor_exact": str(gain_q),
+        "size_vs_account": _f_safe(size_ratio_q),
+        "size_vs_account_exact": str(size_ratio_q),
+        "adl_index": _f_safe(index_q),
+        "adl_index_exact": str(index_q),
+        "adl_index_unrounded_exact": str(index_d),
+        "adl_index_rational_exact": f"{index_rat[0]}/{index_rat[1]}",
+        "adl_band": band,
+        "adl_watch_threshold": _f_safe(watch_d),
+        "adl_high_threshold": _f_safe(high_d),
+        "adl_formula_verified": ADL_FORMULA_VERIFIED,
+    }
+    return info, index_rat
+
+
 def compute_adl_queue_index(
     mark_price: DecimalLike,
     entry_price: DecimalLike,
@@ -714,64 +856,21 @@ def compute_adl_queue_index(
     Formula:
         adl_index = price_gain_factor * (notional_position / account_value)  if uPnL > 0 else 0
     where ``price_gain_factor = mark / entry`` for profitable longs and ``entry / mark``
-    for profitable shorts (symmetric gain ratio >= 1.0).
+    for profitable shorts (symmetric gain ratio >= 1.0). Band thresholds are compared using
+    exact integer rational cross-multiplication; only display telemetry is rounded.
     """
-    _reject_live_execution(live)
-    mark_d = _require_positive(mark_price, "mark_price")
-    entry_d = _require_positive(entry_price, "entry_price")
-    notional_d = _require_non_negative(notional_usd, "notional_usd")
-    acct_d = _to_decimal(account_value_usd, "account_value_usd")
-    upnl_d = _to_decimal(unrealized_pnl_usd, "unrealized_pnl_usd")
-    watch_d = _require_positive(adl_watch, "adl_watch")
-    high_d = _require_positive(adl_high, "adl_high")
-    if high_d < watch_d:
-        raise ValueError(f"adl_high ({high_d}) must be >= adl_watch ({watch_d})")
-
-    side_norm = str(side).strip().lower()
-    if side_norm not in ("long", "short"):
-        raise ValueError(f"side must be 'long' or 'short', got {side!r}")
-
-    with localcontext() as ctx:
-        ctx.prec = _WORK_PREC
-        ctx.rounding = ROUND_HALF_UP
-
-        if upnl_d <= _ZERO or acct_d <= _ZERO or notional_d <= _ZERO:
-            gain_d = _ZERO
-            size_ratio_d = _ZERO
-            index_d = _ZERO
-        else:
-            if side_norm == "long":
-                gain_d = (mark_d / entry_d) if mark_d > entry_d else _ONE
-            else:
-                gain_d = (entry_d / mark_d) if entry_d > mark_d else _ONE
-            size_ratio_d = notional_d / acct_d
-            index_d = gain_d * size_ratio_d
-
-        gain_q = _q_ratio(gain_d)
-        size_ratio_q = _q_ratio(size_ratio_d)
-        index_q = _q_ratio(index_d)
-
-        if index_d >= high_d:
-            band = "HIGH"
-        elif index_d >= watch_d:
-            band = "WATCH"
-        else:
-            band = "LOW"
-
-    return {
-        "side": side_norm,
-        "price_gain_factor": _f_safe(gain_q),
-        "price_gain_factor_exact": str(gain_q),
-        "size_vs_account": _f_safe(size_ratio_q),
-        "size_vs_account_exact": str(size_ratio_q),
-        "adl_index": _f_safe(index_q),
-        "adl_index_exact": str(index_q),
-        "adl_index_unrounded_exact": str(index_d),
-        "adl_band": band,
-        "adl_watch_threshold": _f_safe(watch_d),
-        "adl_high_threshold": _f_safe(high_d),
-        "adl_formula_verified": ADL_FORMULA_VERIFIED,
-    }
+    info, _rat = _compute_adl_queue_index_exact(
+        mark_price=mark_price,
+        entry_price=entry_price,
+        notional_usd=notional_usd,
+        account_value_usd=account_value_usd,
+        unrealized_pnl_usd=unrealized_pnl_usd,
+        side=side,
+        adl_watch=adl_watch,
+        adl_high=adl_high,
+        live=live,
+    )
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -1176,9 +1275,10 @@ def evaluate_venue_local_liquidation_step(
             forced_liq_loss_usd = _q_usd(notional_mark_usd * (exit_cost_bp / _BP_DIVISOR)) if liquidated else Decimal("0.00")
             equity_post_liq_usd = equity_pre_liq_usd - forced_liq_loss_usd
 
-            # Hyperliquid verified ADL sorting index (apex/adl.py)
+            # Hyperliquid verified ADL sorting index (apex/adl.py) with exact rational comparison
+            high_rat = _decimal_to_exact_rational(high_d)
             if side in ("long", "short") and not liquidated:
-                adl_info = compute_adl_queue_index(
+                adl_info, adl_index_rat = _compute_adl_queue_index_exact(
                     mark_price=mark_px,
                     entry_price=st.entry_price,
                     notional_usd=notional_mark_usd,
@@ -1196,14 +1296,16 @@ def evaluate_venue_local_liquidation_step(
             else:
                 adl_index_d = Decimal("0.0000")
                 adl_index_raw_d = _ZERO
+                adl_index_rat = (0, 1)
                 adl_band = "LOW"
                 adl_gain_d = Decimal("0.0000")
                 adl_size_ratio_d = Decimal("0.0000")
 
             adl_active_flag = st.adl_eligible if sh.adl_queue_active is None else sh.adl_queue_active
-            # Decide forced ADL clipping strictly from exact unrounded score & band (never rounded telemetry)
+            # Decide forced ADL clipping strictly via exact integer cross-multiplication
+            # (never compare rounded Decimal quotients against thresholds!).
             adl_triggered = bool(
-                adl_active_flag and not liquidated and adl_band == "HIGH" and adl_index_raw_d >= high_d
+                adl_active_flag and not liquidated and adl_band == "HIGH" and _rat_ge(adl_index_rat, high_rat)
             )
             adl_clipped_notional_usd = (
                 _q_usd(notional_mark_usd * sh.adl_clip_fraction) if adl_triggered else Decimal("0.00")
@@ -1250,6 +1352,7 @@ def evaluate_venue_local_liquidation_step(
                 "adl_active_flag": adl_active_flag,
                 "adl_index": adl_index_d,
                 "adl_index_raw": adl_index_raw_d,
+                "adl_index_rat": adl_index_rat,
                 "adl_band": adl_band,
                 "adl_gain": adl_gain_d,
                 "adl_size_ratio": adl_size_ratio_d,
@@ -1334,7 +1437,7 @@ def evaluate_venue_local_liquidation_step(
         naked_residual_signed_delta = Decimal("0.00")
         adl_induced_naked_notional = Decimal("0.00")
         max_adl_index = Decimal("0.0000")
-        max_adl_index_raw = _ZERO
+        max_adl_index_rat: Tuple[int, int] = (0, 1)
         max_adl_band = "LOW"
         liquidated_venues: List[str] = []
         secondary_liq_venues: List[str] = []
@@ -1367,10 +1470,13 @@ def evaluate_venue_local_liquidation_step(
                     if post_cont_mark_px <= _ZERO:
                         post_cont_mark_px = Decimal("0.01")
 
+                # Revalue the FULL surviving venue position at the continuation mark for BOTH
+                # the venue-local maintenance margin check AND final secondary liquidation
+                # settlement (zero cross-venue margin netting; forced exit cost charged once).
                 surv_abs = abs(rec["remaining_signed_usd"])
                 notional_post_cont = _q_usd(surv_abs * (post_cont_mark_px / rec["mark_px"]))
                 continuation_loss_usd = _q_usd(
-                    stranded_notional * (abs(rec["mark_px"] - post_cont_mark_px) / rec["mark_px"])
+                    surv_abs * (abs(rec["mark_px"] - post_cont_mark_px) / rec["mark_px"])
                 )
                 margin_post_cont = compute_tiered_margin_requirement_decimal(v, notional_post_cont)
                 eq_after_cont = rec["equity_post_liq_usd"] - continuation_loss_usd
@@ -1386,8 +1492,8 @@ def evaluate_venue_local_liquidation_step(
                 if secondary_liq:
                     # Settle secondary forced liquidation completely:
                     # 1. Price close at post-continuation mark + full adverse exit cost (no mid fills).
-                    # 2. Record continuation mark loss in adl_unhedged_loss and full forced-liquidation
-                    #    close cost ONCE in forced_liq_loss_v (no double-charging of rehedge_exit_bp).
+                    # 2. Record FULL surviving-position continuation mark loss in adl_unhedged_loss
+                    #    and full forced-liquidation close cost ONCE in forced_liq_loss_v.
                     # 3. Zero remaining exposure BEFORE aggregating portfolio equity & naked residual delta.
                     sec_exit_px = post_cont_mark_px * (_ONE - sign_d * (rec["exit_cost_bp"] / _BP_DIVISOR))
                     if sec_exit_px <= _ZERO:
@@ -1436,8 +1542,8 @@ def evaluate_venue_local_liquidation_step(
                 adl_triggered_venues.append(v)
             if stranded_notional > _ZERO:
                 stranded_venues.append(v)
-            if rec["adl_index_raw"] > max_adl_index_raw:
-                max_adl_index_raw = rec["adl_index_raw"]
+            if _rat_gt(rec["adl_index_rat"], max_adl_index_rat):
+                max_adl_index_rat = rec["adl_index_rat"]
                 max_adl_index = rec["adl_index"]
                 max_adl_band = rec["adl_band"]
 

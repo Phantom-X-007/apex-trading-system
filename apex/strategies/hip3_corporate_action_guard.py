@@ -938,22 +938,24 @@ def _economic_slot_key(ev: CorporateActionEvent) -> Tuple[str, str, int]:
 
 def _dedupe_and_audit_visible_group(
     raw_events: Sequence[CorporateActionEvent],
-) -> Tuple[List[CorporateActionEvent], bool, Dict[str, frozenset[str]], frozenset[str]]:
+) -> Tuple[List[CorporateActionEvent], bool, Dict[Tuple[str, str, int], frozenset[str]], frozenset[Tuple[str, str, int]]]:
     """Deterministically collapse economically identical visible actions across vendor IDs
-    and detect conflicting visible revisions (same vendor ID OR same economic slot).
+    and detect conflicting visible revisions (same vendor ID OR same economic slot) across
+    all relevant visible events (primary + incoming migrations).
     """
     key_fn = lambda e: (
         e.effective_ts_ms,
         _ACTION_PRIORITY.get(e.action_type, 99),
         e.effective_arrival_ts_ms,
         e.announced_ts_ms,
+        e.ticker,
         e.event_id,
     )
     ordered = sorted(raw_events, key=key_fn)
 
     by_event_id: Dict[str, Tuple[CorporateActionEvent, Tuple[Any, ...]]] = {}
     by_slot: Dict[Tuple[str, str, int], Tuple[CorporateActionEvent, Tuple[Any, ...]]] = {}
-    aliases: Dict[str, set[str]] = {}
+    aliases_by_slot: Dict[Tuple[str, str, int], set[str]] = {}
     conflicting_slots: set[Tuple[str, str, int]] = set()
     conflicting_event_ids: set[str] = set()
     has_conflict = False
@@ -973,26 +975,24 @@ def _dedupe_and_audit_visible_group(
             by_event_id[ev.event_id] = (ev, sig)
 
         if slot in by_slot:
-            canon_ev, canon_sig = by_slot[slot]
-            if canon_sig == sig:
-                aliases[canon_ev.event_id].add(ev.event_id)
-            else:
+            _canon_ev, canon_sig = by_slot[slot]
+            aliases_by_slot[slot].add(ev.event_id)
+            if canon_sig != sig:
                 has_conflict = True
                 conflicting_slots.add(slot)
-                aliases[canon_ev.event_id].add(ev.event_id)
         else:
             by_slot[slot] = (ev, sig)
-            aliases[ev.event_id] = {ev.event_id}
+            aliases_by_slot[slot] = {ev.event_id}
 
     deduped = [canon_ev for canon_ev, _sig in by_slot.values()]
-    conflicting_canonical_ids: set[str] = set()
+    quarantined_slots: set[Tuple[str, str, int]] = set()
     for canon_ev in deduped:
         slot = _economic_slot_key(canon_ev)
-        if slot in conflicting_slots or bool(aliases[canon_ev.event_id] & conflicting_event_ids):
-            conflicting_canonical_ids.add(canon_ev.event_id)
+        if slot in conflicting_slots or bool(aliases_by_slot[slot] & conflicting_event_ids):
+            quarantined_slots.add(slot)
 
-    frozen_aliases = {k: frozenset(v) for k, v in aliases.items()}
-    return deduped, has_conflict, frozen_aliases, frozenset(conflicting_canonical_ids)
+    frozen_aliases = {slot: frozenset(ids) for slot, ids in aliases_by_slot.items()}
+    return deduped, has_conflict, frozen_aliases, frozenset(quarantined_slots)
 
 
 def _filter_and_dedupe_visible_events(
@@ -1012,14 +1012,14 @@ def _filter_and_dedupe_visible_events(
       1. Unannounced (`announced_ts_ms > decision_ts_ms`) or unarrived
          (`arrival_ts_ms > decision_ts_ms`) events are discarded FIRST so future
          revisions sharing a vendor `event_id` can NEVER alter earlier prefixes.
-      2. Economically identical visible events across distinct vendor IDs collapse
+      2. Conflicting visible `event_id`s are audited across the UNION of primary
+         ticker events AND incoming symbol-migration events BEFORE splitting into
+         primary vs incoming groups, so cross-group ID collisions halt fail-closed
+         and quarantine conflicting adjustments.
+      3. Economically identical visible events across distinct vendor IDs collapse
          to one canonical event (eliminating dual-vendor double adjustment).
-      3. Conflicting visible revisions (same vendor ID or same economic slot) flag
-         `has_conflict=True` and isolate conflicting slots so ambiguous ratios are
-         never multiplied into the adjustment factor.
     """
-    visible_primary_raw: List[CorporateActionEvent] = []
-    visible_incoming_raw: List[CorporateActionEvent] = []
+    visible_relevant_raw: List[CorporateActionEvent] = []
 
     for ev in events:
         if not isinstance(ev, CorporateActionEvent):
@@ -1038,23 +1038,35 @@ def _filter_and_dedupe_visible_events(
         if ev.ratio_num <= _DEC_ZERO or ev.ratio_den <= _DEC_ZERO:
             raise ValueError(f"non-positive ratio in event {ev.event_id}")
 
-        if ev.ticker == canon_ticker:
-            visible_primary_raw.append(ev)
-        elif ev.action_type == "SYMBOL_MIGRATION" and ev.new_ticker == canon_ticker:
-            visible_incoming_raw.append(ev)
+        if ev.ticker == canon_ticker or (ev.action_type == "SYMBOL_MIGRATION" and ev.new_ticker == canon_ticker):
+            visible_relevant_raw.append(ev)
 
-    primary, primary_conflict, primary_aliases, primary_conflicting_ids = (
-        _dedupe_and_audit_visible_group(visible_primary_raw)
+    deduped_all, has_conflict, aliases_by_slot, quarantined_slots = (
+        _dedupe_and_audit_visible_group(visible_relevant_raw)
     )
-    incoming, incoming_conflict, _incoming_aliases, _incoming_conflicting_ids = (
-        _dedupe_and_audit_visible_group(visible_incoming_raw)
-    )
+    primary: List[CorporateActionEvent] = []
+    incoming: List[CorporateActionEvent] = []
+    primary_aliases: Dict[str, frozenset[str]] = {}
+    primary_conflicting_ids: set[str] = set()
+
+    for ev in deduped_all:
+        slot = _economic_slot_key(ev)
+        if ev.ticker == canon_ticker:
+            primary.append(ev)
+            slot_aliases = aliases_by_slot.get(slot, frozenset((ev.event_id,)))
+            existing = primary_aliases.get(ev.event_id, frozenset())
+            primary_aliases[ev.event_id] = existing | slot_aliases
+            if slot in quarantined_slots:
+                primary_conflicting_ids.add(ev.event_id)
+        else:
+            incoming.append(ev)
+
     return (
         primary,
         incoming,
-        (primary_conflict or incoming_conflict),
+        has_conflict,
         primary_aliases,
-        primary_conflicting_ids,
+        frozenset(primary_conflicting_ids),
     )
 
 
@@ -1709,16 +1721,25 @@ def adjust_hip3_series_causal(
 
     # Process series strictly on a monotonic availability clock (arrival_ts_ms non-decreasing)
     # so unarrived earlier bars are NEVER peeked by bars that arrived sooner, and emitted
-    # decisions are strictly monotonic in availability time.
+    # decisions are strictly monotonic in availability time. Malformed-clock rows NEVER
+    # advance the running availability clock.
+    def _bar_has_valid_clock(bar_obj: Any) -> bool:
+        if not isinstance(bar_obj, Hip3Bar):
+            return False
+        if not (_is_valid_int_ts(bar_obj.open_ts_ms) and _is_valid_int_ts(bar_obj.bar_duration_ms)):
+            return False
+        if bar_obj.arrival_ts_ms is not None and not _is_valid_int_ts(bar_obj.arrival_ts_ms):
+            return False
+        arr = bar_obj.effective_arrival_ts_ms
+        return _is_valid_int_ts(arr) and arr >= bar_obj.close_ts_ms
+
     keyed_bars: List[Tuple[int, int, int, int, Hip3Bar]] = []
     running_clock = 0
     for orig_idx, b in enumerate(arrived_bars):
-        arr_ts = b.effective_arrival_ts_ms if isinstance(b, Hip3Bar) else -1
-        if arr_ts > 0:
+        if _bar_has_valid_clock(b):
+            arr_ts = b.effective_arrival_ts_ms
             running_clock = max(running_clock, arr_ts)
-            b_open = int(b.open_ts_ms) if _is_valid_int_ts(b.open_ts_ms) else -1
-            b_close = b.close_ts_ms
-            keyed_bars.append((arr_ts, b_open, b_close, orig_idx, b))
+            keyed_bars.append((arr_ts, int(b.open_ts_ms), b.close_ts_ms, orig_idx, b))
         else:
             keyed_bars.append((running_clock, -1, -1, orig_idx, b))
     keyed_bars.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
@@ -1732,24 +1753,42 @@ def adjust_hip3_series_causal(
     monotonic_clock_ms: Optional[int] = None
 
     for _sort_ts, _open_k, _close_k, _orig_idx, b in keyed_bars:
-        raw_arr_ts = b.effective_arrival_ts_ms if isinstance(b, Hip3Bar) else -1
-        # Use bar's own causal arrival clock so historical bars never peek at
-        # announcements or bars arriving later; keep eval_ts strictly monotonic.
-        if raw_arr_ts > 0:
-            eval_ts = raw_arr_ts
-        elif monotonic_clock_ms is not None:
-            eval_ts = monotonic_clock_ms
-        elif decision_ts_ms is not None:
-            eval_ts = decision_ts_ms
-        else:
-            eval_ts = -1
+        if not _bar_has_valid_clock(b):
+            # Reject malformed-clock rows fail-closed WITHOUT advancing monotonic_clock_ms
+            # and WITHOUT substituting as-of decision_ts_ms (which would let subsequent
+            # valid historical bars peek at announcements arriving later!).
+            bad_dec_ts = monotonic_clock_ms if monotonic_clock_ms is not None else -1
+            if isinstance(clock_skew_ms, bool) or not isinstance(clock_skew_ms, int):
+                bad_status = "FAIL_CLOSED_CLOCK_SKEW"
+                bad_reasons: Tuple[str, ...] = ("INVALID_CLOCK_SKEW_MS",)
+            elif abs(clock_skew_ms) > config.max_clock_skew_ms:
+                bad_status = "FAIL_CLOSED_CLOCK_SKEW"
+                bad_reasons = ("CLOCK_SKEW_EXCEEDED",)
+            else:
+                bar_err, bar_reasons = _validate_bar(b)
+                bad_status = bar_err or "FAIL_CLOSED_CLOCK_INVERSION"
+                bad_reasons = bar_reasons or ("INVALID_BAR_CLOCK",)
+            dec = _fail_closed_decision(
+                ticker=canon_ticker,
+                decision_ts_ms=bad_dec_ts,
+                bar=b if isinstance(b, Hip3Bar) else None,
+                status=bad_status,
+                reason_codes=bad_reasons,
+                adj_num=curr_num,
+                adj_den=curr_den,
+                applied_event_ids=applied_ids,
+            )
+            decisions.append(dec)
+            continue
 
+        # Valid-clock bar: evaluate strictly at its own causal arrival_ts_ms (capped by
+        # explicit decision_ts_ms and kept non-decreasing against prior valid bars).
+        eval_ts = b.effective_arrival_ts_ms
         if decision_ts_ms is not None and eval_ts > decision_ts_ms:
             eval_ts = decision_ts_ms
-        if monotonic_clock_ms is not None and eval_ts > 0 and eval_ts < monotonic_clock_ms:
+        if monotonic_clock_ms is not None and eval_ts < monotonic_clock_ms:
             eval_ts = monotonic_clock_ms
-        if eval_ts > 0:
-            monotonic_clock_ms = eval_ts
+        monotonic_clock_ms = eval_ts
 
         dec = evaluate_hip3_corporate_action_guard(
             ticker=canon_ticker,

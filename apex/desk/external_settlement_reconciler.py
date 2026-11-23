@@ -103,8 +103,10 @@ Formal Mathematical Specification & Invariants (`docs/GROUND_TRUTH.md` §0, §1,
       BOTH `spot_usdc` AND `perp_account_value` are REQUIRED (missing either
       triggers `MISSING_UNIFIED_ACCOUNT_EVIDENCE` fail-closed halt), equity
       equals `spot_usdc` (NEVER `spot_usdc + perp_account_value`), and
-      `spot_usdc + $1.00 >= perp_account_value` (checked independently against
-      any supplied component so mismatches are never suppressed).
+      `spot_usdc + equity_tol_usd >= perp_account_value` (strictly
+      `spot_usdc >= perp_account_value` when `equity_tol_usd = 0`; checked
+      independently against any supplied component so mismatches are never
+      suppressed).
     - Roster & non-empty snapshot completeness: empty reconciliation runs with
       zero balance snapshots on either/both sides, or omission of any declared
       `expected_venues` / `expected_accounts` (or active fill/funding/transfer
@@ -1708,36 +1710,95 @@ def reconcile_fills_and_fees(
         )
         status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
-    # Pass 2: cloid/client_id aggregation strictly ONLY when internal trade_id is absent/blank.
-    unmatched_internal_by_cloid: Dict[Tuple[str, str], List[int]] = {}
+    # Detect ambiguous multi-(symbol, side) reuse under one (venue, cloid) before Pass 2 aggregation.
+    cloid_symbol_sides: Dict[Tuple[str, str], Set[Tuple[str, str]]] = {}
+    cloid_notional_by_key: Dict[Tuple[str, str], Decimal] = {}
+    for inf in dedup_internal:
+        if inf.cloid is not None:
+            ck = (inf.venue, inf.cloid)
+            cloid_symbol_sides.setdefault(ck, set()).add((inf.symbol, inf.side))
+            cloid_notional_by_key[ck] = _dec_add(cloid_notional_by_key.get(ck, _ZERO), inf.notional_usd)
+    for k in sorted(dedup_venue_by_tid):
+        vf = dedup_venue_by_tid[k]
+        if vf.cloid is not None:
+            ck = (vf.venue, vf.cloid)
+            cloid_symbol_sides.setdefault(ck, set()).add((vf.symbol, vf.side))
+            cloid_notional_by_key[ck] = _dec_add(cloid_notional_by_key.get(ck, _ZERO), vf.notional_usd)
+
+    ambiguous_cloids: Set[Tuple[str, str]] = set()
+    for ck in sorted(cloid_symbol_sides):
+        sym_sides = sorted(cloid_symbol_sides[ck])
+        if len(sym_sides) > 1:
+            ambiguous_cloids.add(ck)
+            fill_identity_conflicts += 1
+            venue_name, cloid_val = ck
+            syms = sorted({s for s, _ in sym_sides})
+            sides = sorted({sd for _, sd in sym_sides})
+            breaks.append(
+                ReconciliationBreak(
+                    code="FILL_IDENTITY_CONFLICT",
+                    severity="HALT",
+                    category="fills",
+                    venue=venue_name,
+                    symbol=syms[0],
+                    entity_id=f"{venue_name}:{cloid_val}",
+                    message=(
+                        f"Fill identity conflict on {venue_name}:{cloid_val}: shared cloid/client_id "
+                        f"spans multiple (symbol, side) pairs {sym_sides}; cross-symbol/side aggregation refused"
+                    ),
+                    discrepancy_usd=cloid_notional_by_key.get(ck, _ZERO),
+                    details={
+                        "conflict_type": "ambiguous_symbol_or_side_on_cloid",
+                        "cloid": cloid_val,
+                        "symbols": syms,
+                        "sides": sides,
+                        "symbol_sides": [[s, sd] for s, sd in sym_sides],
+                    },
+                )
+            )
+            status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+
+    # Pass 2: cloid/client_id aggregation strictly ONLY when internal trade_id is absent/blank,
+    # keyed strictly by (venue, cloid, symbol, side) so qty & dollar drift are NEVER netted
+    # across distinct symbols or sides sharing one cloid.
+    unmatched_internal_by_cloid: Dict[Tuple[str, str, str, str], List[int]] = {}
     for idx, inf in enumerate(dedup_internal):
         if idx in matched_internal_indices:
             continue
         if inf.trade_id is None and inf.cloid is not None:
             ck = (inf.venue, inf.cloid)
             if ck not in conflicting_cloids:
-                unmatched_internal_by_cloid.setdefault(ck, []).append(idx)
+                ck4 = (inf.venue, inf.cloid, inf.symbol, inf.side)
+                unmatched_internal_by_cloid.setdefault(ck4, []).append(idx)
 
-    unmatched_venue_by_cloid: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+    unmatched_venue_by_cloid: Dict[Tuple[str, str, str, str], List[Tuple[str, str]]] = {}
     for k, vf in dedup_venue_by_tid.items():
         if k in matched_venue_tids:
             continue
         if vf.cloid is not None:
             ck = (vf.venue, vf.cloid)
             if ck not in conflicting_cloids:
-                unmatched_venue_by_cloid.setdefault(ck, []).append(k)
+                ck4 = (vf.venue, vf.cloid, vf.symbol, vf.side)
+                unmatched_venue_by_cloid.setdefault(ck4, []).append(k)
 
-    for ck in sorted(set(unmatched_internal_by_cloid) & set(unmatched_venue_by_cloid)):
-        int_idxs = unmatched_internal_by_cloid[ck]
-        ven_keys = sorted(unmatched_venue_by_cloid[ck])
+    for ck4 in sorted(set(unmatched_internal_by_cloid) & set(unmatched_venue_by_cloid)):
+        venue_name, cloid_val, sym_val, side_val = ck4
+        ck = (venue_name, cloid_val)
+        int_idxs = unmatched_internal_by_cloid[ck4]
+        ven_keys = sorted(unmatched_venue_by_cloid[ck4])
         for idx in int_idxs:
             matched_internal_indices.add(idx)
         for vk in ven_keys:
             matched_venue_tids.add(vk)
+        match_key = (
+            f"{venue_name}:{cloid_val}:{sym_val}:{side_val}"
+            if ck in ambiguous_cloids
+            else f"{venue_name}:{cloid_val}"
+        )
         match_groups.append(
             (
                 "cloid",
-                f"{ck[0]}:{ck[1]}",
+                match_key,
                 [dedup_internal[i] for i in int_idxs],
                 [dedup_venue_by_tid[vk] for vk in ven_keys],
             )
@@ -1778,7 +1839,11 @@ def reconcile_fills_and_fees(
         int_sides = sorted({f.side for f in int_group})
         ven_sides = sorted({f.side for f in ven_group})
         primary_sym = ven_symbols[0]
-        group_identity_conflict = False
+        group_identity_conflict = bool(
+            match_by == "cloid"
+            and ven_group[0].cloid is not None
+            and (venue, ven_group[0].cloid) in ambiguous_cloids
+        )
 
         # Strict identity check: when matched by trade_id and both sides provide cloid/client_id, they MUST agree.
         if match_by == "trade_id":
@@ -1810,7 +1875,7 @@ def reconcile_fills_and_fees(
                 )
                 status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
-        if int_symbols != ven_symbols:
+        if len(int_symbols) != 1 or len(ven_symbols) != 1 or int_symbols != ven_symbols:
             breaks.append(
                 ReconciliationBreak(
                     code="FILL_SYMBOL_MISMATCH",
@@ -1825,7 +1890,7 @@ def reconcile_fills_and_fees(
             )
             status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
-        if int_sides != ven_sides:
+        if len(int_sides) != 1 or len(ven_sides) != 1 or int_sides != ven_sides:
             breaks.append(
                 ReconciliationBreak(
                     code="FILL_SIDE_MISMATCH",
@@ -3400,12 +3465,12 @@ def reconcile_transfers_and_outage(
             spot_below_perp = (
                 snap.spot_usdc is not None
                 and snap.perp_account_value is not None
-                and _dec_add(snap.spot_usdc, Decimal("1.00")) < snap.perp_account_value
+                and _dec_add(snap.spot_usdc, eq_tol) < snap.perp_account_value
             )
             equity_below_perp = (
                 snap.spot_usdc is None
                 and snap.perp_account_value is not None
-                and _dec_add(snap.equity_usd, Decimal("1.00")) < snap.perp_account_value
+                and _dec_add(snap.equity_usd, eq_tol) < snap.perp_account_value
             )
             if equity_not_spot or spot_below_perp or equity_below_perp:
                 if snap.spot_usdc is not None:

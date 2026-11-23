@@ -793,3 +793,83 @@ def test_regression_finding1_debt_state_p1_remains_alive_is_strictly_truthful() 
     assert bo_ok.p1_remains_alive is True
     assert bo_ok.p1_remaining_weight_headroom == 300.0
     assert gov_ok.request_permit("hyperliquid", PriorityTier.P1_CANCEL_RECON, 2, t + 3).allowed is True
+
+
+def test_regression_b2_1_p2_never_consumes_p1_headroom_or_liveness() -> None:
+    """Audit B2 #1: P2 traffic MUST NEVER consume P1's dedicated headroom or flip p1_remains_alive.
+
+    Repro: capacity=100 (P0 floor=35, P1 floor=25, lower slice=40, envelope=200), P0=60, P1=10:
+      - With 0 P2 usage: 2-unit P1 succeeds and p1_remains_alive is True.
+      - Admitting 40 units of P2 first (in either P2->P1->P0 or P2->P0->P1 order):
+        2-unit P1 MUST STILL succeed, p1_remains_alive MUST remain True (using the exact same
+        admission formula), total active weight stays <= effective_envelope (200), and P0's
+        dedicated emergency budget (135 = 35 + 100) stays fully intact!
+    """
+    prof = VenueRateProfile(
+        venue="audit100",
+        label="Audit 100",
+        window_ms=60_000,
+        capacity_weight=Decimal("100"),
+        address_action_budget=Decimal("100"),
+        p0_reserve_frac=Decimal("0.35"),
+        p1_reserve_frac=Decimal("0.25"),
+        p0_emergency_overdraft_frac=Decimal("1.00"),
+    )
+    t = 1_700_000_200_000
+
+    # Baseline: 0 P2 usage, P0=60, P1=10 -> 2-unit P1 succeeds, p1_remains_alive is True
+    gov_clean = PriorityRateLimitGovernor(profiles={"audit100": prof})
+    assert gov_clean.request_permit("audit100", PriorityTier.P0_KILL_REDUCE, 60, t).allowed is True
+    assert gov_clean.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 10, t + 1).allowed is True
+    # Attempting to admit P2 after P0=60, P1=10 is rejected (0 lower-tier headroom)
+    assert gov_clean.request_permit("audit100", PriorityTier.P2_OPEN_REBALANCE, 1, t + 2).allowed is False
+    snap_clean = gov_clean.venue_snapshot("audit100", t + 3)
+    assert snap_clean["p1_remains_alive"] is True
+    assert gov_clean.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 2, t + 4).allowed is True
+
+    # Order A: Admit full P2=40 FIRST, then P1=10, then P0=60 -> 2-unit P1 STILL succeeds!
+    gov_order_a = PriorityRateLimitGovernor(profiles={"audit100": prof})
+    assert gov_order_a.request_permit("audit100", PriorityTier.P2_OPEN_REBALANCE, 40, t).allowed is True
+    assert gov_order_a.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 10, t + 1).allowed is True
+    assert gov_order_a.request_permit("audit100", PriorityTier.P0_KILL_REDUCE, 60, t + 2).allowed is True
+
+    snap_a = gov_order_a.venue_snapshot("audit100", t + 3)
+    assert snap_a["p1_remaining_weight_headroom"] == 15.0
+    assert snap_a["p1_remains_alive"] is True
+    assert snap_a["active_weight"] == 110.0
+    assert snap_a["active_weight"] <= snap_a["effective_weight_envelope"]
+
+    bo_a = gov_order_a.record_429("audit100", t + 4)
+    assert bo_a.p1_remains_alive is True
+    assert bo_a.p1_remaining_weight_headroom == 15.0
+
+    d_p1_a = gov_order_a.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 2, t + 5)
+    assert d_p1_a.allowed is True
+    assert d_p1_a.status == PermitStatus.GRANTED
+    assert d_p1_a.p1_remaining_weight_headroom == 13.0
+    assert gov_order_a.venue_snapshot("audit100", t + 6)["p1_remains_alive"] is True
+
+    # Order B: Admit P2=40 FIRST, then P0=60, then P1=10 -> 2-unit P1 STILL succeeds!
+    gov_order_b = PriorityRateLimitGovernor(profiles={"audit100": prof})
+    assert gov_order_b.request_permit("audit100", PriorityTier.P2_OPEN_REBALANCE, 40, t).allowed is True
+    assert gov_order_b.request_permit("audit100", PriorityTier.P0_KILL_REDUCE, 60, t + 1).allowed is True
+    assert gov_order_b.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 10, t + 2).allowed is True
+
+    snap_b = gov_order_b.venue_snapshot("audit100", t + 3)
+    assert snap_b["p1_remains_alive"] is True
+    assert snap_b["p1_remaining_weight_headroom"] == 15.0
+
+    d_p1_b = gov_order_b.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 2, t + 4)
+    assert d_p1_b.allowed is True
+    assert d_p1_b.status == PermitStatus.GRANTED
+
+    # Exhausting P1's remaining 13 floor units (total P1=25) STILL leaves P0's full 135 budget
+    # intact and enforces active_weight <= effective_weight_envelope (200) strictly!
+    assert gov_order_b.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 13, t + 5).allowed is True
+    assert gov_order_b.venue_snapshot("audit100", t + 6)["p1_remains_alive"] is False
+    assert gov_order_b.request_permit("audit100", PriorityTier.P1_CANCEL_RECON, 1, t + 7).allowed is False
+    assert gov_order_b.request_permit("audit100", PriorityTier.P0_KILL_REDUCE, 75, t + 8).allowed is True
+    snap_end = gov_order_b.venue_snapshot("audit100", t + 9)
+    assert snap_end["active_weight"] == 200.0
+    assert snap_end["active_weight"] <= snap_end["effective_weight_envelope"]
+    assert gov_order_b.request_permit("audit100", PriorityTier.P0_KILL_REDUCE, 1, t + 10).allowed is False

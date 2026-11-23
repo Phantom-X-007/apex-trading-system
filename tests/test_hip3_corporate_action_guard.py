@@ -1141,3 +1141,141 @@ def test_regression_finding4_unarrived_prev_bar_causality_and_monotonic_availabi
     assert res_cut.dropped_future_bars == 1
     assert len(res_cut.bars) == 2
     assert res_cut.prefix_sha256 == res_100.prefix_hash(1)
+
+
+def test_regression_b2_3_cross_group_conflicting_event_id_halts_and_blocks_split() -> None:
+    """Audit B2 #3: A visible NVDA split and a visible migration INTO NVDA sharing the exact
+    same event_id MUST be audited across the union of primary + incoming events BEFORE
+    grouping, halting fail-closed (CONFLICTING_CORPORATE_ACTION_HALT), blocking openings,
+    preserving reduction_allowed=True, and NEVER applying the 2x split adjustment.
+    """
+    b0 = _bar("xyz:NVDA", 0, 200.0)
+    b1 = _bar("xyz:NVDA", 1, 200.0)
+    b2 = _bar("xyz:NVDA", 2, 100.0)  # Split effective Day 2 00:00
+
+    nvda_split = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("2"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        effective_ts_ms=BASE_TS_MS + 2 * DAY_MS,
+        event_id="shared_cross_group_event_id",
+    )
+    incoming_mig = CorporateActionEvent(
+        ticker="xyz:OLDNVDA",
+        action_type="SYMBOL_MIGRATION",
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        effective_ts_ms=BASE_TS_MS + 10 * DAY_MS,  # Outside Day 2 blackout window!
+        new_ticker="xyz:NVDA",
+        event_id="shared_cross_group_event_id",
+    )
+
+    # Check BOTH event orderings in single-bar guard & causal series
+    for ev_list in ([nvda_split, incoming_mig], [incoming_mig, nvda_split]):
+        dec = evaluate_hip3_corporate_action_guard(
+            "xyz:NVDA", b2, b1, ev_list, b2.effective_arrival_ts_ms
+        )
+        assert dec.status == "CORP_ACTION_HALT"
+        assert dec.opening_allowed is False
+        assert dec.reduction_allowed is True
+        assert dec.weight_cap == 0.0
+        assert dec.halted is True
+        assert dec.adj_factor == Decimal("1")
+        assert "CONFLICTING_CORPORATE_ACTION_HALT" in dec.reason_codes
+
+        series = adjust_hip3_series_causal([b0, b1, b2], ev_list)
+        assert series.bars[2].status == "CORP_ACTION_HALT"
+        assert series.bars[2].opening_allowed is False
+        assert series.bars[2].reduction_allowed is True
+        assert series.bars[2].adj_factor == Decimal("1")
+        assert series.final_adj_factor == Decimal("1")
+        assert "CONFLICTING_CORPORATE_ACTION_HALT" in series.bars[2].reason_codes
+
+
+def test_regression_b2_4_malformed_clock_row_does_not_advance_availability_clock() -> None:
+    """Audit B2 #4: Prepending a bar with a malformed arrival timestamp alongside
+    decision_ts_ms = valid_arrival + 12h MUST NOT advance the running availability clock
+    to as_of_ts_ms; the valid historical bar MUST be evaluated strictly at its own
+    valid arrival_ts_ms and remain OK (blind to announcements arriving 6h later).
+    """
+    valid_bar = _bar("xyz:NVDA", 0, 100.0, arrival_lag_ms=500)
+    valid_arrival = valid_bar.effective_arrival_ts_ms
+    as_of_ts_ms = valid_arrival + 12 * HOUR_MS
+
+    # Announcement arrives 6h AFTER valid_bar (effective 12h after valid_bar -> inside 24h
+    # pre-blackout window if leaked, completely invisible at valid_arrival!).
+    future_announcement = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="DELISTING",
+        announced_ts_ms=valid_arrival + 6 * HOUR_MS,
+        arrival_ts_ms=valid_arrival + 6 * HOUR_MS,
+        effective_ts_ms=valid_arrival + 12 * HOUR_MS,
+        event_id="future_delisting_6h_later",
+    )
+
+    malformed_variants = [
+        # Negative arrival_ts_ms
+        Hip3Bar(
+            ticker="xyz:NVDA",
+            open_ts_ms=BASE_TS_MS,
+            bar_duration_ms=DAY_MS,
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=100.0,
+            volume=1_000.0,
+            arrival_ts_ms=-1,
+        ),
+        # Zero arrival_ts_ms
+        Hip3Bar(
+            ticker="xyz:NVDA",
+            open_ts_ms=BASE_TS_MS,
+            bar_duration_ms=DAY_MS,
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=100.0,
+            volume=1_000.0,
+            arrival_ts_ms=0,
+        ),
+        # Inverted arrival before bar close
+        Hip3Bar(
+            ticker="xyz:NVDA",
+            open_ts_ms=BASE_TS_MS,
+            bar_duration_ms=DAY_MS,
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=100.0,
+            volume=1_000.0,
+            arrival_ts_ms=BASE_TS_MS + 1_000,
+        ),
+    ]
+
+    clean_res = adjust_hip3_series_causal(
+        [valid_bar], [future_announcement], decision_ts_ms=as_of_ts_ms
+    )
+    assert len(clean_res.bars) == 1
+    assert clean_res.bars[0].status == "OK"
+    assert clean_res.bars[0].decision_ts_ms == valid_arrival
+    assert clean_res.bars[0].opening_allowed is True
+
+    for bad_bar in malformed_variants:
+        res = adjust_hip3_series_causal(
+            [bad_bar, valid_bar], [future_announcement], decision_ts_ms=as_of_ts_ms
+        )
+        assert len(res.bars) == 2
+        # Malformed row fails closed without advancing availability clock
+        assert res.bars[0].status == "FAIL_CLOSED_CLOCK_INVERSION"
+        assert res.bars[0].opening_allowed is False
+        assert res.bars[0].reduction_allowed is True
+        # Valid historical bar evaluates strictly at its own valid_arrival and stays OK!
+        assert res.bars[1].status == "OK"
+        assert res.bars[1].decision_ts_ms == valid_arrival
+        assert res.bars[1].opening_allowed is True
+        assert res.bars[1].blackout_active is False
+        assert res.bars[1].halted is False
+        assert res.bars[1].upcoming_announced_event_ids == ()
+        assert res.bars[1].active_blackout_event_ids == ()
+        assert res.bars[1].to_dict() == clean_res.bars[0].to_dict()

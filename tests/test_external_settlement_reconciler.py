@@ -1602,3 +1602,150 @@ def test_finding_20_missing_unified_account_evidence_fails_closed_and_checks_equ
     assert "MISSING_UNIFIED_ACCOUNT_EVIDENCE" in miss_spot_codes
     assert "UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH" in miss_spot_codes
 
+
+def test_regression_b2_19_shared_cloid_conflicting_symbols_and_sides_never_aggregate_clean():
+    """Audit B2 #19: Shared cloid with internal (BTC 1, ETH 2) vs venue (BTC 2, ETH 1) @ $100
+    (matching aggregate qty=3 and notional=$300) MUST NOT aggregate cleanly across symbols/sides;
+    must emit FILL_IDENTITY_CONFLICT and per-(symbol, side) qty/notional breaks and HALT.
+    """
+    shared_cloid = "cid-shared-multi-sym-001"
+    int_fills = [
+        InternalFill(
+            venue="hyperliquid",
+            symbol="BTC",
+            side="buy",
+            qty=Decimal("1.00000000"),
+            price=Decimal("100.00"),
+            ts_ms=T_ANCHOR_MS - 10_000,
+            cloid=shared_cloid,
+            trade_id=None,
+            modeled_fee_bp=Decimal("1.50"),
+            liquidity="maker",
+        ),
+        InternalFill(
+            venue="hyperliquid",
+            symbol="ETH",
+            side="buy",
+            qty=Decimal("2.00000000"),
+            price=Decimal("100.00"),
+            ts_ms=T_ANCHOR_MS - 9_000,
+            cloid=shared_cloid,
+            trade_id=None,
+            modeled_fee_bp=Decimal("1.50"),
+            liquidity="maker",
+        ),
+    ]
+    ven_fills = [
+        VenueFill(
+            venue="hyperliquid",
+            symbol="BTC",
+            side="buy",
+            qty=Decimal("2.00000000"),
+            price=Decimal("100.00"),
+            ts_ms=T_ANCHOR_MS - 10_000,
+            cloid=shared_cloid,
+            trade_id="hl-tr-btc-1",
+            realized_fee_bp=Decimal("1.50"),
+            liquidity="maker",
+        ),
+        VenueFill(
+            venue="hyperliquid",
+            symbol="ETH",
+            side="buy",
+            qty=Decimal("1.00000000"),
+            price=Decimal("100.00"),
+            ts_ms=T_ANCHOR_MS - 9_000,
+            cloid=shared_cloid,
+            trade_id="hl-tr-eth-1",
+            realized_fee_bp=Decimal("1.50"),
+            liquidity="maker",
+        ),
+    ]
+
+    res = reconcile_fills_and_fees(int_fills, ven_fills)
+    assert res["status"] == STATUS_RECON_BREAK_HALT
+    assert res["status"] != STATUS_CLEAN
+    assert res["openings_allowed"] is False
+    assert res["reductions_allowed"] is True
+    codes = {b["code"] for b in res["breaks"]}
+    assert "FILL_IDENTITY_CONFLICT" in codes
+    assert "FILL_QTY_MISMATCH" in codes
+    assert res["counts"]["fill_identity_conflicts"] == 1
+    assert res["totals"]["fill_qty_abs_discrepancy"] == "2.00000000"
+    assert res["totals"]["fill_notional_discrepancy_usd"] == "200.00"
+
+    # Also verify conflicting sides under one cloid (BTC buy 1 + sell 2 vs buy 2 + sell 1)
+    side_cloid = "cid-shared-multi-side-001"
+    res_side = reconcile_fills_and_fees(
+        [
+            InternalFill("hyperliquid", "BTC", "buy", Decimal("1"), Decimal("100"), T_ANCHOR_MS - 5_000, cloid=side_cloid, modeled_fee_bp=Decimal("1.50")),
+            InternalFill("hyperliquid", "BTC", "sell", Decimal("2"), Decimal("100"), T_ANCHOR_MS - 4_000, cloid=side_cloid, modeled_fee_bp=Decimal("1.50")),
+        ],
+        [
+            VenueFill("hyperliquid", "BTC", "buy", Decimal("2"), Decimal("100"), T_ANCHOR_MS - 5_000, cloid=side_cloid, trade_id="hl-s-1", realized_fee_bp=Decimal("1.50")),
+            VenueFill("hyperliquid", "BTC", "sell", Decimal("1"), Decimal("100"), T_ANCHOR_MS - 4_000, cloid=side_cloid, trade_id="hl-s-2", realized_fee_bp=Decimal("1.50")),
+        ],
+    )
+    assert res_side["status"] == STATUS_RECON_BREAK_HALT
+    assert res_side["openings_allowed"] is False
+    assert res_side["reductions_allowed"] is True
+    side_codes = {b["code"] for b in res_side["breaks"]}
+    assert "FILL_IDENTITY_CONFLICT" in side_codes
+    assert "FILL_QTY_MISMATCH" in side_codes
+    assert res_side["totals"]["fill_qty_abs_discrepancy"] == "2.00000000"
+
+
+def test_regression_b2_20_unified_account_spot_below_perp_strict_without_hidden_dollar_slack():
+    """Audit B2 #20: Unified account with equity=100, spot_usdc=100, perp_account_value=100.50,
+    and equity_tol_usd=0 MUST flag UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH and HALT (no hidden $1 slack).
+    """
+    snap = VenueBalanceSnapshot(
+        venue="hyperliquid",
+        equity_usd=Decimal("100.00"),
+        positions={},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+        account_mode="unifiedAccount",
+        spot_usdc=Decimal("100.00"),
+        perp_account_value=Decimal("100.50"),
+    )
+
+    res = reconcile_transfers_and_outage(
+        [], [], [snap], [snap], now_ms=T_NOW_MS, equity_tol_usd=Decimal("0")
+    )
+    assert res["status"] == STATUS_RECON_BREAK_HALT
+    assert res["status"] != STATUS_CLEAN
+    assert res["openings_allowed"] is False
+    assert res["reductions_allowed"] is True
+    inv_breaks = [b for b in res["breaks"] if b["code"] == "UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH"]
+    assert len(inv_breaks) == 2
+    assert all(b["details"]["spot_below_perp"] is True for b in inv_breaks)
+    assert all(b["discrepancy_usd"] == "0.50" for b in inv_breaks)
+
+    # Full settlement reconciliation end-to-end check with equity_tol_usd=0
+    cert = run_full_settlement_reconciliation(
+        [], [], [], [], [], [], [snap], [snap],
+        now_ms=T_NOW_MS,
+        equity_tol_usd=Decimal("0"),
+        expected_venues=["hyperliquid"],
+    )
+    assert cert["status"] == STATUS_RECON_BREAK_HALT
+    assert cert["openings_allowed"] is False
+    assert cert["reductions_allowed"] is True
+    assert "UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH" in cert["break_codes"]
+
+    # Boundary control: exact parity spot_usdc == perp_account_value == equity_usd passes at tol=0
+    ok_snap = VenueBalanceSnapshot(
+        venue="hyperliquid",
+        equity_usd=Decimal("100.50"),
+        positions={},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+        account_mode="unifiedAccount",
+        spot_usdc=Decimal("100.50"),
+        perp_account_value=Decimal("100.50"),
+    )
+    res_ok = reconcile_transfers_and_outage(
+        [], [], [ok_snap], [ok_snap], now_ms=T_NOW_MS, equity_tol_usd=Decimal("0")
+    )
+    assert res_ok["status"] == STATUS_CLEAN
+    assert res_ok["openings_allowed"] is True
+

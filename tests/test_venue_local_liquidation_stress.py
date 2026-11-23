@@ -795,3 +795,174 @@ def test_regression_finding18_watch_boundary_unrounded_adl_never_clips():
     assert Decimal(res["naked_residual_delta_usd_exact"]) == Decimal("0.00")
     assert res["max_adl_band"] == "WATCH"
     assert res["conservation_check"]["exact"] is True
+
+
+def test_regression_b2_2_secondary_liquidation_revalues_full_surviving_position():
+    """Audit B2 #2: A 50% ADL clip strands half of a $10,600 short; a further +5% mark rise
+    liquidates the ENTIRE $10,600 short and MUST book the full $530.00 continuation loss
+    (equity -$289.55, NOT -$24.55) with forced exit cost charged once and exact $0.00 conservation.
+    """
+    venue_states = {
+        "hyperliquid": {
+            "venue": "hyperliquid",
+            "side": "long",
+            "collateral_usd": Decimal("2800.00"),   # +6% => eq=$3,400, N=$10,600, ADL=3.3047 >= 3.0
+            "signed_notional_usd": Decimal("10000.00"),
+            "entry_price": Decimal("100000.00"),
+            "adl_eligible": True,
+        },
+        "binance": {
+            "venue": "binance",
+            "side": "short",
+            "collateral_usd": Decimal("900.00"),    # +6% => eq=$300 > MM=$106 (survives primary), then +5% on FULL $10,600 => -$530 -> secondary liq!
+            "signed_notional_usd": Decimal("-10000.00"),
+            "entry_price": Decimal("100000.00"),
+            "adl_eligible": False,
+        },
+    }
+    shocks = {
+        "hyperliquid": {
+            "global_price_shock_pct": Decimal("0.06"),
+            "mark_basis_divergence_bp": Decimal("0"),
+            "index_basis_divergence_bp": Decimal("0"),
+            "slippage_multiplier": Decimal("5.0"),
+            "adl_queue_active": True,
+            "adl_clip_fraction": Decimal("0.5"),     # 50% ADL clip strands $5,300 of Binance's $10,600 short
+            "post_adl_adverse_move_bp": Decimal("500"),  # +5% continuation mark rise
+        },
+        "binance": {
+            "global_price_shock_pct": Decimal("0.06"),
+            "mark_basis_divergence_bp": Decimal("0"),
+            "index_basis_divergence_bp": Decimal("0"),
+            "slippage_multiplier": Decimal("5.0"),
+            "adl_queue_active": False,
+        },
+    }
+
+    res = evaluate_venue_local_liquidation_step(venue_states, shocks)
+    hl = res["venues"]["hyperliquid"]
+    bn = res["venues"]["binance"]
+
+    assert hl["adl_triggered"] is True
+    assert Decimal(hl["adl_clipped_notional_usd_exact"]) == Decimal("5300.00")
+    assert Decimal(bn["stranded_by_adl_notional_usd_exact"]) == Decimal("5300.00")
+
+    # Full surviving $10,600 short is liquidated at +5% continuation mark:
+    # Full continuation loss = $10,600 * 5% = $530.00 (NOT $265.00!)
+    # Forced exit cost (53.5 bp on $11,130 post-continuation notional) = $59.55 (charged ONCE)
+    # Equity = $900 - $600 (primary) - $530 (full continuation) - $59.55 (exit) = -$289.55
+    assert bn["liquidated"] is False
+    assert bn["secondary_liquidation_after_adl"] is True
+    assert Decimal(bn["remaining_signed_notional_usd_exact"]) == Decimal("0.00")
+    assert Decimal(bn["adl_unhedged_loss_usd_exact"]) == Decimal("530.00")
+    assert Decimal(bn["forced_liquidation_loss_usd_exact"]) == Decimal("59.55")
+    assert Decimal(bn["equity_after_usd_exact"]) == Decimal("-289.55")
+    assert bn["conservation_residual_usd_exact"] == "0.00"
+    assert res["conservation_check"]["exact"] is True
+    assert res["conservation_check"]["portfolio_residual_usd_exact"] == "0.00"
+    assert res["book_survived"] is False
+
+    # Maintenance-margin check must also use FULL surviving $10,600 revaluation:
+    # With $1,050 collateral (eq_pre_liq=$450), stranded-only -$265 would leave $185 > MM=$111.30
+    # (falsely surviving!), whereas full surviving -$530 leaves -$80 <= MM -> secondary liquidation!
+    venue_states_mm = {
+        "hyperliquid": dict(venue_states["hyperliquid"]),
+        "binance": {**venue_states["binance"], "collateral_usd": Decimal("1050.00")},
+    }
+    res_mm = evaluate_venue_local_liquidation_step(venue_states_mm, shocks)
+    bn_mm = res_mm["venues"]["binance"]
+    assert bn_mm["secondary_liquidation_after_adl"] is True
+    assert Decimal(bn_mm["adl_unhedged_loss_usd_exact"]) == Decimal("530.00")
+    assert Decimal(bn_mm["forced_liquidation_loss_usd_exact"]) == Decimal("59.55")
+    assert Decimal(bn_mm["equity_after_usd_exact"]) == Decimal("-139.55")
+    assert res_mm["conservation_check"]["exact"] is True
+
+
+def test_regression_b2_18_exact_rational_adl_threshold_comparison():
+    """Audit B2 #18: $2,802 collateral, $10,000 long, +6% shock has exact ADL fraction
+    11236 / 3402 = 5618 / 1701 = 3.302763080540858318636096413874..., which is STRICTLY
+    less than adl_high = Decimal("3.302763080540858318636096414").
+    Exact rational cross-multiplication MUST classify as WATCH and MUST NOT trigger ADL clip.
+    """
+    boundary_high = Decimal("3.302763080540858318636096414")
+
+    # Direct compute_adl_queue_index check
+    adl_direct = compute_adl_queue_index(
+        mark_price=Decimal("106000.00"),
+        entry_price=Decimal("100000.00"),
+        notional_usd=Decimal("10600.00"),
+        account_value_usd=Decimal("3402.00"),
+        unrealized_pnl_usd=Decimal("600.00"),
+        side="long",
+        adl_high=boundary_high,
+    )
+    assert adl_direct["adl_index_rational_exact"] == "5618/1701"
+    assert adl_direct["adl_band"] == "WATCH"
+
+    # Also verify exact cross-multiplication on adl_watch boundary
+    adl_watch_edge = compute_adl_queue_index(
+        mark_price=Decimal("106000.00"),
+        entry_price=Decimal("100000.00"),
+        notional_usd=Decimal("10600.00"),
+        account_value_usd=Decimal("3402.00"),
+        unrealized_pnl_usd=Decimal("600.00"),
+        side="long",
+        adl_watch=boundary_high,
+        adl_high=Decimal("4.0"),
+    )
+    assert adl_watch_edge["adl_band"] == "LOW"
+
+    # Full multi-venue stress step check: strictly NOT clipped!
+    venue_states = {
+        "hyperliquid": {
+            "venue": "hyperliquid",
+            "side": "long",
+            "collateral_usd": Decimal("2802.00"),
+            "signed_notional_usd": Decimal("10000.00"),
+            "entry_price": Decimal("100000.00"),
+            "adl_eligible": True,
+        },
+        "binance": {
+            "venue": "binance",
+            "side": "short",
+            "collateral_usd": Decimal("5000.00"),
+            "signed_notional_usd": Decimal("-10000.00"),
+            "entry_price": Decimal("100000.00"),
+            "adl_eligible": False,
+        },
+    }
+    shocks = {
+        "hyperliquid": {
+            "global_price_shock_pct": Decimal("0.06"),
+            "adl_queue_active": True,
+            "adl_clip_fraction": Decimal("1.0"),
+            "post_adl_adverse_move_bp": Decimal("500"),
+        },
+        "binance": {
+            "global_price_shock_pct": Decimal("0.06"),
+            "adl_queue_active": False,
+        },
+    }
+
+    res = evaluate_venue_local_liquidation_step(
+        venue_states,
+        shocks,
+        adl_high=boundary_high,
+    )
+    hl = res["venues"]["hyperliquid"]
+    assert hl["adl_band"] == "WATCH"
+    assert hl["adl_triggered"] is False
+    assert res["any_adl_triggered"] is False
+    assert res["adl_triggered_venues"] == []
+    assert Decimal(hl["adl_clipped_notional_usd_exact"]) == Decimal("0.00")
+    assert Decimal(hl["remaining_signed_notional_usd_exact"]) == Decimal("10600.00")
+    assert res["conservation_check"]["exact"] is True
+
+    # Sanity control: threshold strictly BELOW 5618/1701 MUST trigger HIGH & clip
+    res_below = evaluate_venue_local_liquidation_step(
+        venue_states,
+        shocks,
+        adl_high=Decimal("3.302763080540858318636096413"),
+    )
+    assert res_below["venues"]["hyperliquid"]["adl_band"] == "HIGH"
+    assert res_below["venues"]["hyperliquid"]["adl_triggered"] is True

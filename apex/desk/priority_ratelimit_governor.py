@@ -84,15 +84,19 @@ on the address/action lane $A_v$, applied atomically so partial lane debits neve
      prevent read-only poller privilege spoofing.
 
 2. `P1_CANCEL_RECON` (order cancels, open-order/fill reconciliation, margin health reads):
-   - Hard reserved floor $R_1 \\ge 25\\%$ of total venue budget (inside normal capacity $C_v$).
+   - Hard reserved floor $R_1 \\ge 25\\%$ of total venue budget, protected strictly
+     independently of lower-tier `P2`/`P3` usage so lower-tier traffic can NEVER starve
+     `P1`'s reserved floor even when `P0` consumes above $R_0$ inside the envelope.
    - Exempt from `429` backoff cooldown and `crash_mode=True`; actual liveness
-     (`p1_remains_alive`) is evaluated truthfully against whether a real `P1` cancel/recon
-     request can currently be admitted (returning `False` when `P0` overdraft debt or
+     (`p1_remains_alive`) is evaluated truthfully via the exact same lane admission
+     formula as real `P1` requests (returning `False` when `P0` overdraft debt or
      exhausted headroom blocks `P1`).
-   - Admitted whenever $C_v - (U(t) + w) \\ge P_0^{\\text{rem}}(t)$, guaranteeing `P1` can
-     NEVER encroach on `P0`'s unused $35\\%$ floor while retaining guaranteed access to
-     its own full $25\\%$ floor even if `P2+P3` exhausted the entire $40\\%$ shared slice
-     and `P0` simultaneously used its full $35\\%$ floor.
+   - Admitted whenever $w \\le \\max(\\text{normal},\\; \\text{dedicated})$, where
+     $\\text{normal} = \\max(0, C_v - U(t) - P_0^{\\text{rem}}(t))$ and
+     $\\text{dedicated} = \\max(0, \\min(R_1 - U_1(t), C_v - U_0(t) - U_1(t) - P_0^{\\text{rem}}(t), E_v - U(t)))$,
+     guaranteeing `P1` never encroaches on `P0`'s unused $35\\%$ floor or exceeds $E_v$,
+     halts when `P0+P1` exhausts normal capacity $C_v$, and ALWAYS retains its full
+     reserved $25\\%$ floor independently of `P2`/`P3` traffic.
 
 3. `P2_OPEN_REBALANCE` (new risk-increasing openings & non-urgent rebalances):
    - Blocked immediately if `crash_mode=True` or `P2` is in `429` cooldown/degraded state.
@@ -1178,7 +1182,20 @@ class PriorityRateLimitGovernor:
             min(effective_envelope - active_total, p0_budget_cap - active_p0),
         )
         p0_unused_floor = max(_ZERO, p0_floor - active_p0)
-        p1_remaining = max(_ZERO, capacity - active_total - p0_unused_floor)
+        # Normal capacity headroom (borrowing unused shared slice when lower tiers are idle)
+        # PLUS P1's dedicated non-preemptible floor independent of lower-tier (P2/P3) usage,
+        # while strictly protecting P0's unused floor, blocking P1 when P0+P1 exhausts capacity,
+        # and enforcing active_total <= effective_envelope.
+        p1_normal_remaining = max(_ZERO, capacity - active_total - p0_unused_floor)
+        p1_dedicated_remaining = max(
+            _ZERO,
+            min(
+                p1_floor - active_p1,
+                capacity - active_p0 - active_p1 - p0_unused_floor,
+                effective_envelope - active_total,
+            ),
+        )
+        p1_remaining = max(p1_normal_remaining, p1_dedicated_remaining)
         lower_remaining = max(
             _ZERO,
             min(lower_tier_budget - active_lower, capacity - active_total - protected_floor),
