@@ -297,3 +297,87 @@ def test_codex_audit_regressions_purge_margin_put_45bar_and_ledger_precheck(tmp_
     lp.write_text(json.dumps(bad_obj) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="FAIL_CLOSED_CORRUPTED_LEDGER"):
         gm.persist_grand_main_artifacts(tmp_path, base_study, subdir="state/paper/precheck_test")
+
+
+def test_codex_round2_regressions_staggered_clones_directional_puts_and_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Targeted regressions closing Codex Round-2 HIGH #3, HIGH #4, and MEDIUM #1."""
+    from datetime import date, timedelta
+    import random
+
+    # 1. HIGH #3: Staggered missing marks (i % 11 == j + 1) across 3 clone sleeves MUST NOT bypass cluster cap!
+    n = 150
+    d0 = date(2025, 1, 1)
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n))
+    rng = random.Random(12345)
+    base_rets = [round(0.002 + rng.gauss(0.0, 0.008), 6) for _ in range(n)]
+    btc_r = tuple(round(rng.gauss(0.0005, 0.02), 6) for _ in range(n))
+    staggered = []
+    for j in range(3):
+        arr = [None if (i % 11 == j + 1) else base_rets[i] for i in range(n)]
+        staggered.append(
+            gm.GrandSleeveSeries(
+                sleeve_id=f"clone_stag_{j}",
+                label=f"Staggered Clone {j}",
+                engine_id="test_clone",
+                wave_cohort="LIVE_CORE",
+                pillar=f"PILLAR_{j}",
+                hl_only_eligible=True,
+                daily_returns=tuple(arr),
+            )
+        )
+    p_stag = gm.GrandMarketPanel(dates=dates, sleeves=tuple(staggered), btc_returns=btc_r, source_label="deterministic_grand_fixture")
+    cfg_stag = gm.GrandMainStackConfig(
+        profile="MAX_PROP_50V",
+        venue_mode=gm.VENUE_MODE_HL_ONLY,
+        use_vol_parity=False,
+        rebal_cadence_days=1,
+        warmup_days=30,
+    )
+    sim_stag = gm.simulate_grand_main_stack(p_stag, cfg_stag)
+    vspec = gm.VENUE_SPECS[gm.VENUE_MODE_HL_ONLY]
+    prof = gm.GRAND_PROFILES["MAX_PROP_50V"]
+    mpg = float(vspec["margin_rate_per_gross"]) * float(vspec["margin_offset_mult"])
+    max_g = min(float(prof["max_gross_leverage"]), float(vspec["max_margin_util"]) / mpg)
+    hard_cluster_cap = cfg_stag.max_cluster_weight * max_g
+    for rec in sim_stag["_prefix_records"]:
+        tot = sum(rec["w"].values())
+        assert tot <= hard_cluster_cap + 1e-5, f"Staggered clone cluster breach on {rec['d']}: {tot:.6f} > {hard_cluster_cap:.6f}"
+
+    # 2. HIGH #4: Alternating directional returns tagged is_carry_funding_sleeve=True WITHOUT daily_funding_returns
+    # MUST accrue $0.00 funding surplus and $0.00 put spend!
+    dir_rets = tuple(0.006 if (i % 2 == 0) else 0.014 for i in range(n))
+    dir_sl = gm.GrandSleeveSeries(
+        sleeve_id="directional_mislabeled_carry",
+        label="Directional Mislabeled Carry",
+        engine_id="test_dir",
+        wave_cohort="LIVE_CORE",
+        pillar="LIVE_CORE_EARLY_NOV",
+        hl_only_eligible=True,
+        daily_returns=dir_rets,
+        is_carry_funding_sleeve=True,
+        daily_funding_returns=None,
+    )
+    p_dir = gm.GrandMarketPanel(dates=dates, sleeves=(dir_sl,), btc_returns=btc_r, source_label="deterministic_grand_fixture")
+    sim_dir = gm.simulate_grand_main_stack(p_dir, gm.GrandMainStackConfig(use_svi_put_hedge=True, warmup_days=30))
+    assert sim_dir["svi_put_discipline"]["reconciled_funding_surplus_usd"] == "0.00"
+    assert sim_dir["svi_put_discipline"]["put_spend_usd"] == "0.00"
+
+    # 3. MEDIUM #1: Persistent ledger write failure MUST still roll back summary_path cleanly!
+    panel_rb = gm.build_grand_fixture_panel(n_days=140, seed=55)
+    study1 = gm.run_complete_grand_main_study(panel_rb, run_lookahead_proof=False, include_full_system_omnibus=False)
+    p1 = gm.persist_grand_main_artifacts(tmp_path, study1, subdir="state/paper/rb_test")
+    orig_summary_txt = Path(p1["summary_path"]).read_text(encoding="utf-8")
+
+    study2 = dict(study1)
+    study2["summary_sha256"] = "0" * 64
+    real_atomic = gm._atomic_write_text
+
+    def _fail_ledger(path: Path, text: str) -> None:
+        if path.name.endswith(".jsonl"):
+            raise OSError("injected_persistent_ledger_error")
+        real_atomic(path, text)
+
+    monkeypatch.setattr(gm, "_atomic_write_text", _fail_ledger)
+    with pytest.raises(OSError, match="injected_persistent_ledger_error"):
+        gm.persist_grand_main_artifacts(tmp_path, study2, subdir="state/paper/rb_test")
+    assert Path(p1["summary_path"]).read_text(encoding="utf-8") == orig_summary_txt

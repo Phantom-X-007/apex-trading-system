@@ -468,6 +468,7 @@ class GrandSleeveSeries:
     base_risk_weight: float = 1.0
     all_exchanges_eligible: bool = True
     is_carry_funding_sleeve: bool = False
+    daily_funding_returns: Optional[Tuple[Optional[float], ...]] = None
     est_daily_turnover_cost_bp: float = 2.5
     venue_split: Optional[Tuple[Tuple[str, float], ...]] = None
     notes: str = ""
@@ -505,6 +506,8 @@ class GrandMarketPanel:
             seen.add(sl.sleeve_id)
             if len(sl.daily_returns) != n:
                 raise ValueError(f"Sleeve {sl.sleeve_id} length {len(sl.daily_returns)} != {n}")
+            if sl.daily_funding_returns is not None and len(sl.daily_funding_returns) != n:
+                raise ValueError(f"Sleeve {sl.sleeve_id} funding length {len(sl.daily_funding_returns)} != {n}")
 
 
 @dataclass(frozen=True)
@@ -664,6 +667,24 @@ def _pair_corr(hi: Sequence[float], hj: Sequence[float]) -> float:
     if rho < -0.99:
         return -0.99
     return rho
+
+
+def _pair_corr_aligned(hi: Sequence[Optional[float]], hj: Sequence[Optional[float]]) -> float:
+    """Strictly same-date pairwise Pearson correlation across overlapping finite non-None bars."""
+    m = len(hi) if len(hi) < len(hj) else len(hj)
+    if m < 15:
+        return 0.0
+    off_i = len(hi) - m
+    off_j = len(hj) - m
+    xs: List[float] = []
+    ys: List[float] = []
+    for k in range(m):
+        xi = hi[off_i + k]
+        yj = hj[off_j + k]
+        if xi is not None and yj is not None:
+            xs.append(xi)
+            ys.append(yj)
+    return _pair_corr(xs, ys)
 
 
 def _norm_cdf(x: float) -> float:
@@ -933,7 +954,7 @@ def compute_return_stats(returns: Sequence[float], btc_returns: Optional[Sequenc
 
 def _apply_c283_and_pillar_caps(
     raw_weights: Dict[str, float],
-    sleeve_hist: Mapping[str, Sequence[float]],
+    sleeve_hist: Mapping[str, Sequence[Optional[float]]],
     pillar_of: Mapping[str, str],
     corr_threshold: float,
     max_single: float,
@@ -953,7 +974,7 @@ def _apply_c283_and_pillar_caps(
                 kj = active[j]
                 rho = precomputed_corr.get((ki, kj))
                 if rho is None:
-                    rho = _pair_corr(list(sleeve_hist.get(ki, ()))[-90:], list(sleeve_hist.get(kj, ()))[-90:])
+                    rho = _pair_corr_aligned(list(sleeve_hist.get(ki, ()))[-90:], list(sleeve_hist.get(kj, ()))[-90:])
                 corr[(ki, kj)] = rho
                 corr[(kj, ki)] = rho
     else:
@@ -964,7 +985,7 @@ def _apply_c283_and_pillar_caps(
                 kj = active[j]
                 hj90 = list(sleeve_hist.get(kj, ()))[-90:]
                 hj30 = list(sleeve_hist.get(kj, ()))[-30:]
-                rho = max(_pair_corr(hi90, hj90), _pair_corr(hi30, hj30))
+                rho = max(_pair_corr_aligned(hi90, hj90), _pair_corr_aligned(hi30, hj30))
                 corr[(ki, kj)] = rho
                 corr[(kj, ki)] = rho
 
@@ -1226,6 +1247,7 @@ def simulate_grand_main_stack(
     # Strictly causal state (bars <= t ONLY)
     bandit_log_w: Dict[str, float] = {sid: 0.0 for sid in sleeve_ids}
     sleeve_raw_hist: Dict[str, List[float]] = {sid: [] for sid in sleeve_ids}
+    sleeve_aligned_hist: Dict[str, List[Optional[float]]] = {sid: [] for sid in sleeve_ids}
     sleeve_missing_streak: Dict[str, int] = {sid: 999 for sid in sleeve_ids}
     sleeve_pnl_dec: Dict[str, Decimal] = {sid: ZERO for sid in sleeve_ids}
     sleeve_weight_sum: Dict[str, float] = {sid: 0.0 for sid in sleeve_ids}
@@ -1281,6 +1303,7 @@ def simulate_grand_main_stack(
             btc_ret_hist.append(br)
         for sl in eligible_sleeves:
             rv = _safe_r(sl.daily_returns[idx])
+            sleeve_aligned_hist[sl.sleeve_id].append(rv)
             if rv is not None:
                 sleeve_raw_hist[sl.sleeve_id].append(rv)
                 sleeve_missing_streak[sl.sleeve_id] = 0
@@ -1293,6 +1316,7 @@ def simulate_grand_main_stack(
             btc_ret_hist.append(br_t)
         for sl in eligible_sleeves:
             rv_t = _safe_r(sl.daily_returns[t])
+            sleeve_aligned_hist[sl.sleeve_id].append(rv_t)
             if rv_t is not None:
                 sleeve_raw_hist[sl.sleeve_id].append(rv_t)
                 sleeve_missing_streak[sl.sleeve_id] = 0
@@ -1406,7 +1430,7 @@ def simulate_grand_main_stack(
             if cfg.use_c283_clone_guard:
                 w_alloc, corr_now, _ = _apply_c283_and_pillar_caps(
                     raw_w,
-                    sleeve_raw_hist,
+                    sleeve_aligned_hist,
                     pillar_of,
                     cfg.clone_corr_threshold,
                     cfg.max_single_sleeve_weight,
@@ -1444,7 +1468,7 @@ def simulate_grand_main_stack(
             elif cfg.use_c283_clone_guard:
                 w_alloc, corr_now, _ = _apply_c283_and_pillar_caps(
                     raw_bw,
-                    sleeve_raw_hist,
+                    sleeve_aligned_hist,
                     pillar_of,
                     cfg.clone_corr_threshold,
                     cfg.max_single_sleeve_weight,
@@ -1554,13 +1578,13 @@ def simulate_grand_main_stack(
                     return x
 
                 for i_k, ki in enumerate(fs_keys):
-                    hi90 = sleeve_raw_hist.get(ki, [])[-90:]
-                    hi30 = sleeve_raw_hist.get(ki, [])[-30:]
+                    hi90 = sleeve_aligned_hist.get(ki, [])[-90:]
+                    hi30 = sleeve_aligned_hist.get(ki, [])[-30:]
                     for j_k in range(i_k + 1, len(fs_keys)):
                         kj = fs_keys[j_k]
-                        hj90 = sleeve_raw_hist.get(kj, [])[-90:]
-                        hj30 = sleeve_raw_hist.get(kj, [])[-30:]
-                        rho_eff = max(_pair_corr(hi90, hj90), _pair_corr(hi30, hj30))
+                        hj90 = sleeve_aligned_hist.get(kj, [])[-90:]
+                        hj30 = sleeve_aligned_hist.get(kj, [])[-30:]
+                        rho_eff = max(_pair_corr_aligned(hi90, hj90), _pair_corr_aligned(hi30, hj30))
                         if rho_eff >= cfg.clone_corr_threshold:
                             ri, rj = _find_fs(ki), _find_fs(kj)
                             if ri != rj:
@@ -1693,8 +1717,12 @@ def simulate_grand_main_stack(
             sleeve_pnl_dec[sid] += sl_pnl_d
             pillar_pnl_dec[sl.pillar] = pillar_pnl_dec.get(sl.pillar, ZERO) + sl_pnl_d
             cohort_pnl_dec[sl.wave_cohort] = cohort_pnl_dec.get(sl.wave_cohort, ZERO) + sl_pnl_d
-            if sl.is_carry_funding_sleeve:
-                day_carry_surplus_d += sl_pnl_d
+            # HIGH #4: Put budget accrues STRICTLY from separated realized perp funding cashflow ONLY
+            # (NEVER directional price P&L, basis, maker rebate, VRP, or T-Bill yield!)
+            if sl.is_carry_funding_sleeve and sl.daily_funding_returns is not None:
+                f_next = _safe_r(sl.daily_funding_returns[t + 1])
+                if f_next is not None:
+                    day_carry_surplus_d += _dec_cents(nav_f * sw * f_next)
             if actual_gross > 1e-9:
                 unit_day_ret += (sw / actual_gross) * r_next
 
@@ -2000,9 +2028,13 @@ def verify_grand_lookahead_invariance(
     mut_sleeves: List[GrandSleeveSeries] = []
     for sl in panel.sleeves:
         lst = list(sl.daily_returns)
+        flst = list(sl.daily_funding_returns) if sl.daily_funding_returns is not None else None
         for oi, si in zip(fut, perm):
             v = sl.daily_returns[si]
             lst[oi] = (v * rng.uniform(-3.0, 3.0)) if v is not None else None
+            if flst is not None and sl.daily_funding_returns is not None:
+                fv = sl.daily_funding_returns[si]
+                flst[oi] = (fv * rng.uniform(-2.0, 2.0)) if fv is not None else None
         mut_sleeves.append(
             GrandSleeveSeries(
                 sleeve_id=sl.sleeve_id,
@@ -2017,6 +2049,7 @@ def verify_grand_lookahead_invariance(
                 base_risk_weight=sl.base_risk_weight,
                 all_exchanges_eligible=sl.all_exchanges_eligible,
                 is_carry_funding_sleeve=sl.is_carry_funding_sleeve,
+                daily_funding_returns=tuple(flst) if flst is not None else None,
                 est_daily_turnover_cost_bp=sl.est_daily_turnover_cost_bp,
                 venue_split=sl.venue_split,
                 notes=sl.notes,
@@ -2072,6 +2105,7 @@ def verify_grand_lookahead_invariance(
                     base_risk_weight=sl.base_risk_weight,
                     all_exchanges_eligible=sl.all_exchanges_eligible,
                     is_carry_funding_sleeve=sl.is_carry_funding_sleeve,
+                    daily_funding_returns=None,
                     est_daily_turnover_cost_bp=sl.est_daily_turnover_cost_bp,
                     venue_split=sl.venue_split,
                     notes=sl.notes,
@@ -2638,6 +2672,7 @@ def run_complete_grand_main_study(
                     base_risk_weight=sl.base_risk_weight,
                     all_exchanges_eligible=sl.all_exchanges_eligible,
                     is_carry_funding_sleeve=sl.is_carry_funding_sleeve,
+                    daily_funding_returns=tuple(sl.daily_funding_returns[i] for i in keep_idx) if sl.daily_funding_returns is not None else None,
                     est_daily_turnover_cost_bp=sl.est_daily_turnover_cost_bp,
                     venue_split=sl.venue_split,
                     notes=sl.notes,
@@ -2852,14 +2887,21 @@ def persist_grand_main_artifacts(
         if not ver["valid"]:
             raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
     except Exception:
-        if had_ledger:
-            _atomic_write_text(ledger_path, prev_ledger_text)
-        elif ledger_path.exists():
-            ledger_path.unlink()
-        if had_summary and prev_summary_text is not None:
-            _atomic_write_text(summary_path, prev_summary_text)
-        elif summary_path.exists():
-            summary_path.unlink()
+        # Always restore snapshot independently FIRST so a failing ledger write never leaves uncommitted snapshot!
+        try:
+            if had_summary and prev_summary_text is not None:
+                _atomic_write_text(summary_path, prev_summary_text)
+            elif summary_path.exists():
+                summary_path.unlink()
+        except Exception:
+            pass
+        try:
+            if had_ledger:
+                _atomic_write_text(ledger_path, prev_ledger_text)
+            elif ledger_path.exists():
+                ledger_path.unlink()
+        except Exception:
+            pass
         raise
 
     return {
@@ -2936,6 +2978,12 @@ def build_grand_fixture_panel(n_days: int = 360, seed: int = 20261123) -> GrandM
     sleeves: List[GrandSleeveSeries] = []
     for sid, lbl, eng, coh, pil, hl_ok, mu, sd, beta, adv, is_c in specs:
         rs = tuple(round(mu + beta * btc_rets[i] + rng.gauss(0.0, sd), 6) for i in range(n_days))
+        # Explicit separated perp funding cashflow series ONLY for true perp-funding fixture sleeves
+        f_ser = (
+            tuple(round(max(-0.002, min(0.003, 0.55 * mu + rng.gauss(0.0, 0.0004))), 6) for _ in range(n_days))
+            if is_c
+            else None
+        )
         sleeves.append(
             GrandSleeveSeries(
                 sleeve_id=sid,
@@ -2947,6 +2995,8 @@ def build_grand_fixture_panel(n_days: int = 360, seed: int = 20261123) -> GrandM
                 daily_returns=rs,
                 capacity_adv_usd=adv,
                 is_carry_funding_sleeve=is_c,
+                daily_funding_returns=f_ser,
+                est_daily_turnover_cost_bp=(1.5 if is_c else 2.5),
             )
         )
     return GrandMarketPanel(
@@ -3128,41 +3178,33 @@ def _load_live_core_early_nov_sleeves(
         except Exception as exc:
             warnings.append(f"core_bayes_band_trend: {exc}")
 
-        # 3. Core HL Carry (Binance-ranked lagged cross-sectional funding carry on liquid HL universe)
+        # 3. Core HL Carry (strictly real HL funding PnL — ZERO Binance funding fallback!)
         try:
-            u_dir = root_p / "data" / "universe"
-            bn_f: Dict[str, pd.Series] = {}
-            for coin in P_hl.columns:
-                up = u_dir / f"{coin}USDT.parquet"
-                if up.exists():
-                    udf = pd.read_parquet(up, columns=["funding"])
-                    udf.index = pd.to_datetime(udf.index).tz_localize(None).normalize()
-                    udf = udf[~udf.index.duplicated(keep="last")]
-                    bn_f[coin] = pd.to_numeric(udf["funding"], errors="coerce")
-            if len(bn_f) >= 8:
-                BF = pd.DataFrame(bn_f).reindex(P_hl.index).sort_index()
-                f7 = BF.rolling(7, min_periods=5).mean()
+            if F_hl.notna().any().sum() >= 4:
+                f7 = F_hl.rolling(7, min_periods=5).mean()
                 rk = f7.rank(axis=1, pct=True)
                 # Short top-quintile expensive positive funding, long bottom-quintile negative/low funding
-                raw_c = pd.DataFrame(0.0, index=P_hl.index, columns=BF.columns)
+                raw_c = pd.DataFrame(0.0, index=P_hl.index, columns=F_hl.columns)
                 raw_c = raw_c.mask(rk >= 0.75, -1.0).mask(rk <= 0.25, 1.0)
                 denom = raw_c.abs().sum(axis=1).replace(0.0, np.nan)
                 W_c = raw_c.div(denom, axis=0).fillna(0.0)
                 held_c = W_c.shift(1).fillna(0.0)
                 turn_c = W_c.diff().abs().fillna(W_c.abs())
-                F_use = F_hl.reindex_like(W_c).combine_first(BF)
-                valid_f = F_use.notna()
+                valid_f = F_hl.notna()
                 held_c_ok = held_c.where(valid_f, 0.0)
-                net_c = (held_c_ok * R_hl[W_c.columns].fillna(0.0)).sum(axis=1) - (held_c_ok * F_use.fillna(0.0)).sum(axis=1) - (turn_c * 7.5e-4).sum(axis=1)
+                fund_pnl_c = (-held_c_ok * F_hl.fillna(0.0)).sum(axis=1)
+                net_c = (held_c_ok * R_hl[W_c.columns].fillna(0.0)).sum(axis=1) + fund_pnl_c - (turn_c * 7.5e-4).sum(axis=1)
                 net_c = net_c.loc[d0:d1].dropna()
+                fund_c = fund_pnl_c.reindex(net_c.index).fillna(0.0)
                 results.append((
                     "core_hl_carry_binance_ranked",
-                    "Live Core: HL Carry (Binance-Ranked Funding)",
+                    "Live Core: HL Pure Funding Carry",
                     "hl_core_carry_trend",
                     True,
                     [ts.strftime("%Y-%m-%d") for ts in net_c.index],
                     [float(x) for x in net_c.to_numpy()],
                     True,
+                    [float(x) for x in fund_c.to_numpy()],
                 ))
         except Exception as exc:
             warnings.append(f"core_hl_carry_binance_ranked: {exc}")
@@ -3280,11 +3322,12 @@ def load_grand_main_real_panel_from_disk(
     """Invoke ALL real on-disk PC engines across Waves 1-18 and align onto one causal daily panel."""
     import importlib
     import time
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     import pandas as pd
 
     root_p = Path(root).resolve()
-    date_end = end_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # Default end_date = latest CLOSED UTC daily bar (yesterday UTC), never an unclosed intraday bar!
+    date_end = end_date or (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
     idx_all = pd.date_range(start=pd.Timestamp(start_date), end=pd.Timestamp(date_end), freq="D")
     dates = tuple(ts.strftime("%Y-%m-%d") for ts in idx_all)
     date_to_pos = {d: i for i, d in enumerate(dates)}
@@ -3372,12 +3415,24 @@ def load_grand_main_real_panel_from_disk(
         max_sc: float = 3.0,
         all_ex_ok: bool = True,
         is_carry: bool = False,
+        f_seq: Optional[Sequence[float]] = None,
+        turnover_bp: Optional[float] = None,
     ) -> bool:
         if sid in seen_ids:
             return False
         aligned = _align_map(d_seq, r_seq)
+        aligned_f = _align_map(d_seq, f_seq) if f_seq is not None else None
         if any(x is not None for x in aligned):
             seen_ids.add(sid)
+            if turnover_bp is None:
+                if is_carry or pillar == "MT5_MACRO_FX_GOLD":
+                    eff_bp = 1.5
+                elif pillar in ("MICRO_L2_MM_FLOW", "SPOT_BASIS_DELIST_NOTICES"):
+                    eff_bp = 4.5
+                else:
+                    eff_bp = 3.0
+            else:
+                eff_bp = float(turnover_bp)
             sleeves.append(
                 GrandSleeveSeries(
                     sleeve_id=sid,
@@ -3390,7 +3445,9 @@ def load_grand_main_real_panel_from_disk(
                     capacity_adv_usd=adv,
                     max_sleeve_vol_scale=max_sc,
                     all_exchanges_eligible=all_ex_ok,
-                    is_carry_funding_sleeve=is_carry,
+                    is_carry_funding_sleeve=(bool(is_carry) and aligned_f is not None),
+                    daily_funding_returns=aligned_f,
+                    est_daily_turnover_cost_bp=eff_bp,
                 )
             )
             return True
@@ -3401,13 +3458,16 @@ def load_grand_main_real_panel_from_disk(
     # ------------------------------------------------------------------
     core_rows, core_warns = _load_live_core_early_nov_sleeves(root_p, dates)
     load_warnings.extend(core_warns)
-    for sid, lbl, eng, hl_ok, d_seq, r_seq, is_c in core_rows:
-        if _add(sid, lbl, eng, "LIVE_CORE", "LIVE_CORE_EARLY_NOV", hl_ok, d_seq, r_seq, adv=240_000_000.0, max_sc=2.8, is_carry=is_c):
+    for row in core_rows:
+        sid, lbl, eng, hl_ok, d_seq, r_seq, is_c = row[:7]
+        f_seq = row[7] if len(row) > 7 else None
+        t_bp = 4.5 if "asia_breakout" in sid else (1.5 if is_c else 2.2)
+        if _add(sid, lbl, eng, "LIVE_CORE", "LIVE_CORE_EARLY_NOV", hl_ok, d_seq, r_seq, adv=240_000_000.0, max_sc=2.8, is_carry=is_c, f_seq=f_seq, turnover_bp=t_bp):
             if eng not in engines_loaded:
                 engines_loaded.append(eng)
 
     # ------------------------------------------------------------------
-    # 2. WAVE 2 & WAVE 3 REGISTERED ALPHA ENGINES (C311, C312, C316, C319, C320)
+    # 2. WAVE 2 & WAVE 3 REGISTERED ALPHA ENGINES (Binance-universe backed -> all_ex_ok=True, hl_ok=False!)
     # ------------------------------------------------------------------
     try:
         from apex.strategies import run_alpha_wave3 as W3
@@ -3415,20 +3475,23 @@ def load_grand_main_real_panel_from_disk(
 
         u = W3.load_binance_universe(root_p / "data")
         P, V, F = u["P"], u["V"], u["F"]
-        for sid, lbl, eng, is_c, fn in (
-            ("w2_c312_orthogonal_factors", "Wave 2 C312: Orthogonal Residual Mom + Low-Vol", "orthogonal_factors_c312", False, lambda: OF.backtest_orthogonal(P, V, F, OF.OrthogonalConfig())),
-            ("w3_c320_low_turnover_blend", "Wave 3 C320: Low-Turnover Slow Carry + 60/120d Trend", "low_turnover_blend_c320", True, lambda: LTB.backtest(P, V, F, LTB.LowTurnoverBlendConfig())),
-            ("w3_c319_funding_dispersion_carry", "Wave 3 C319: Regime-Scaled Funding Dispersion Carry", "funding_dispersion_carry_c319", True, lambda: FDC.backtest(P, V, F, FDC.DispersionCarryConfig())),
+        for sid, lbl, eng, is_c, t_bp, fn in (
+            ("w2_c312_orthogonal_factors", "Wave 2 C312: Orthogonal Residual Mom + Low-Vol", "orthogonal_factors_c312", False, 3.0, lambda: OF.backtest_orthogonal(P, V, F, OF.OrthogonalConfig())),
+            ("w3_c320_low_turnover_blend", "Wave 3 C320: Low-Turnover Slow Carry + 60/120d Trend", "low_turnover_blend_c320", True, 1.5, lambda: LTB.backtest(P, V, F, LTB.LowTurnoverBlendConfig())),
+            ("w3_c319_funding_dispersion_carry", "Wave 3 C319: Regime-Scaled Funding Dispersion Carry", "funding_dispersion_carry_c319", True, 2.0, lambda: FDC.backtest(P, V, F, FDC.DispersionCarryConfig())),
         ):
             try:
                 res = fn()
                 df_res = res[1] if isinstance(res, tuple) else res
                 net_s = df_res["net"].dropna()
+                f_col = df_res["fund"].reindex(net_s.index).fillna(0.0) if (is_c and "fund" in df_res.columns) else None
                 if _add(
-                    sid, lbl, eng, "WAVE2_3", "WAVE2_3_REGISTERED_ALPHA", True,
+                    sid, lbl, eng, "WAVE2_3", "WAVE2_3_REGISTERED_ALPHA", False,
                     [ts.strftime("%Y-%m-%d") for ts in net_s.index],
                     [float(x) for x in net_s.to_numpy()],
-                    adv=380_000_000.0, max_sc=3.0, is_carry=is_c,
+                    adv=380_000_000.0, max_sc=3.0, is_carry=(f_col is not None),
+                    f_seq=([float(x) for x in f_col.to_numpy()] if f_col is not None else None),
+                    turnover_bp=t_bp,
                 ):
                     engines_loaded.append(eng)
             except Exception as exc:
@@ -3443,36 +3506,41 @@ def load_grand_main_real_panel_from_disk(
             ret_fp = P.pct_change(fill_method=None).fillna(0.0)
             import numpy as np
             sbp = np.where(large_fp.to_numpy(), FP.SLIP_LARGE_BP, FP.SLIP_SMALL_BP) + FP.PERP_TAKER_BP
-            net_fp = ((held_fp * ret_fp).sum(axis=1) + (-held_fp * F.fillna(0.0)).sum(axis=1) - (turn_fp * sbp * 1e-4).sum(axis=1)).dropna()
+            fund_fp = (-held_fp * F.fillna(0.0)).sum(axis=1)
+            net_fp = ((held_fp * ret_fp).sum(axis=1) + fund_fp - (turn_fp * sbp * 1e-4).sum(axis=1)).dropna()
+            fund_fp_al = fund_fp.reindex(net_fp.index).fillna(0.0)
             if _add(
                 "w2_c311_funding_persistence_fir", "Wave 2 C311: FIR Beta-Neutral Carry",
-                "funding_persistence_c311", "WAVE2_3", "WAVE2_3_REGISTERED_ALPHA", True,
+                "funding_persistence_c311", "WAVE2_3", "WAVE2_3_REGISTERED_ALPHA", False,
                 [ts.strftime("%Y-%m-%d") for ts in net_fp.index],
                 [float(x) for x in net_fp.to_numpy()],
                 adv=300_000_000.0, max_sc=2.5, is_carry=True,
+                f_seq=[float(x) for x in fund_fp_al.to_numpy()],
+                turnover_bp=2.5,
             ):
                 engines_loaded.append("funding_persistence_c311")
         except Exception as exc:
             load_warnings.append(f"w2_c311_funding_persistence_fir: {type(exc).__name__}: {exc}")
 
-        # 2b. Wave 2 C315 Spot-Perp Basis Residual (468 overlapping spot+perp coins)
+        # 2b. Wave 2 C315 Spot-Perp Basis Residual (468 overlapping spot+perp coins; Binance-backed)
         try:
             from apex.strategies import run_alpha_wave2 as W2, spot_perp_basis as SPB
             sp = W2.load_binance_spot_perp(root_p / "data")
             r_spb = SPB.backtest(sp["P_perp"], sp["P_spot"], sp["V_perp"], sp["F_perp"], SPB.BasisResidConfig())
-            net_spb = (r_spb[1] if isinstance(r_spb, tuple) else r_spb)["net"].dropna()
+            df_spb = r_spb[1] if isinstance(r_spb, tuple) else r_spb
+            net_spb = df_spb["net"].dropna()
             if _add(
                 "w2_c315_spot_perp_basis", "Wave 2 C315: Spot-Perp Basis Residual (468 Coins)",
                 "spot_perp_basis_c315", "WAVE2_3", "WAVE2_3_REGISTERED_ALPHA", False,
                 [ts.strftime("%Y-%m-%d") for ts in net_spb.index],
                 [float(x) for x in net_spb.to_numpy()],
-                adv=400_000_000.0, max_sc=3.0, is_carry=True,
+                adv=400_000_000.0, max_sc=3.0, is_carry=False, turnover_bp=3.5,
             ):
                 engines_loaded.append("spot_perp_basis_c315")
         except Exception as exc:
             load_warnings.append(f"w2_c315_spot_perp_basis: {type(exc).__name__}: {exc}")
 
-        # 2c. Wave 6-7 Quant Alpha Engines (legacy_upgrade_synergies x3, vol_dispersion_rv, crypto_factor_model, macro_cross_asset_alpha)
+        # 2c. Wave 6-7 Quant Alpha Engines (Binance-universe backed -> hl_ok=False! Pre-start_date causal Top-40 ONLY!)
         try:
             from apex.strategies import (
                 legacy_upgrade_synergies as LUS,
@@ -3482,71 +3550,72 @@ def load_grand_main_real_panel_from_disk(
                 vol_tail_overlay as VTO,
                 run_alpha_wave2 as W2,
             )
-            # Strictly CAUSAL Top-40 selection using ONLY pre-start_date historical volume (ZERO future volume lookahead!)
+            # HIGH #1: Strictly pre-start_date causal Top-40 selection — NEVER read >= start_date volume!
             pre_cutoff = pd.Timestamp(start_date) - pd.Timedelta(days=1)
             v_pre = V.loc[:pre_cutoff]
-            if len(v_pre) < 20:
-                v_pre = V.iloc[: min(60, len(V))]
-            top40 = v_pre.median().dropna().nlargest(40).index.tolist()
-            if "BTCUSDT" not in top40 and "BTCUSDT" in P.columns:
-                top40 = ["BTCUSDT"] + top40[:39]
-            ren = {c: (c[:-4] if c.endswith("USDT") else c) for c in top40}
-            w6_warmup_start = (pd.Timestamp(start_date) - pd.Timedelta(days=210)).strftime("%Y-%m-%d")
-            P40 = P[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
-            V40 = V[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
-            F40 = F[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
-            R40 = P40.pct_change(fill_method=None)
+            top40 = v_pre.median().dropna().nlargest(40).index.tolist() if not v_pre.empty else []
+            if not top40:
+                load_warnings.append("wave6_7_quant: skipped (no pre-start_date causal volume rows)")
+            else:
+                if "BTCUSDT" not in top40 and "BTCUSDT" in P.columns:
+                    top40 = ["BTCUSDT"] + top40[:39]
+                ren = {c: (c[:-4] if c.endswith("USDT") else c) for c in top40}
+                w6_warmup_start = (pd.Timestamp(start_date) - pd.Timedelta(days=210)).strftime("%Y-%m-%d")
+                P40 = P[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
+                V40 = V[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
+                F40 = F[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
+                R40 = P40.pct_change(fill_method=None)
 
-            for sid, lbl, eng, hl_ok, is_c, ser in (
-                ("w6_hl_core_v2_turbo", "Wave 6: HL Core v2 Turbo Carry", "legacy_upgrade_synergies_w6", True, True, LUS.evaluate_carry_v2_upgrade_causal(P40, F40).upgraded_returns.dropna()),
-                ("w6_bayes_trend_v2_smart", "Wave 6: Bayes Trend v2 Smart Router", "legacy_upgrade_synergies_w6", True, False, LUS.evaluate_trend_v2_causal(P40.iloc[:, :12], F40.iloc[:, :12], F40.iloc[:, :12] * 0.5).upgraded_returns.dropna()),
-                ("w6_vol_dispersion_rv", "Wave 6: Cross-Sectional Vol Dispersion RV", "vol_dispersion_rv_w6", True, False, VDR.backtest_dispersion_sleeve(R40, F40, VDR.dispersion_allocation_weights(R40, F40))["net_pnl"].dropna()),
-            ):
-                if _add(sid, lbl, eng, "WAVE6_7", "WAVE6_7_QUANT_ALPHA", hl_ok, [ts.strftime("%Y-%m-%d") for ts in ser.index], [float(x) for x in ser.to_numpy()], adv=280_000_000.0, max_sc=3.2, is_carry=is_c):
-                    if eng not in engines_loaded:
-                        engines_loaded.append(eng)
+                for sid, lbl, eng, t_bp, ser in (
+                    ("w6_hl_core_v2_turbo", "Wave 6: HL Core v2 Turbo Carry", "legacy_upgrade_synergies_w6", 2.0, LUS.evaluate_carry_v2_upgrade_causal(P40, F40).upgraded_returns.dropna()),
+                    ("w6_bayes_trend_v2_smart", "Wave 6: Bayes Trend v2 Smart Router", "legacy_upgrade_synergies_w6", 2.5, LUS.evaluate_trend_v2_causal(P40.iloc[:, :12], F40.iloc[:, :12], F40.iloc[:, :12] * 0.5).upgraded_returns.dropna()),
+                    ("w6_vol_dispersion_rv", "Wave 6: Cross-Sectional Vol Dispersion RV", "vol_dispersion_rv_w6", 3.0, VDR.backtest_dispersion_sleeve(R40, F40, VDR.dispersion_allocation_weights(R40, F40))["net_pnl"].dropna()),
+                ):
+                    if _add(sid, lbl, eng, "WAVE6_7", "WAVE6_7_QUANT_ALPHA", False, [ts.strftime("%Y-%m-%d") for ts in ser.index], [float(x) for x in ser.to_numpy()], adv=280_000_000.0, max_sc=3.2, is_carry=False, turnover_bp=t_bp):
+                        if eng not in engines_loaded:
+                            engines_loaded.append(eng)
 
-            uu = W2.load_universe_and_unlocks(root_p / "data")
-            U_dil = uu["unlock_dil"]
-            comm_u = uu["P"].columns.intersection(U_dil.columns)
-            su2 = LUS.evaluate_unlock_v2_causal(uu["P"][comm_u].loc["2023-06-01":], U_dil[comm_u].loc["2023-06-01":], uu["F"][comm_u].loc["2023-06-01":]).upgraded_returns.dropna()
-            if _add("w6_unlock_v2_beta_neutral", "Wave 6: Unlock v2 Beta-Neutral Short (329 Unlocks)", "legacy_upgrade_synergies_w6", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", True, [ts.strftime("%Y-%m-%d") for ts in su2.index], [float(x) for x in su2.to_numpy()], adv=180_000_000.0, max_sc=3.2, is_carry=False):
-                if "legacy_upgrade_synergies_w6" not in engines_loaded:
-                    engines_loaded.append("legacy_upgrade_synergies_w6")
+                uu = W2.load_universe_and_unlocks(root_p / "data")
+                U_dil = uu["unlock_dil"]
+                comm_u = uu["P"].columns.intersection(U_dil.columns)
+                su2 = LUS.evaluate_unlock_v2_causal(uu["P"][comm_u].loc[w6_warmup_start:date_end], U_dil[comm_u].loc[w6_warmup_start:date_end], uu["F"][comm_u].loc[w6_warmup_start:date_end]).upgraded_returns.dropna()
+                if _add("w6_unlock_v2_beta_neutral", "Wave 6: Unlock v2 Beta-Neutral Short (329 Unlocks)", "legacy_upgrade_synergies_w6", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", False, [ts.strftime("%Y-%m-%d") for ts in su2.index], [float(x) for x in su2.to_numpy()], adv=180_000_000.0, max_sc=3.2, is_carry=False, turnover_bp=2.5):
+                    if "legacy_upgrade_synergies_w6" not in engines_loaded:
+                        engines_loaded.append("legacy_upgrade_synergies_w6")
 
-            facs = CFM.compute_crypto_factors_causal(P40, V40, F40)
-            w_cfm = CFM.generate_multifactor_weights_causal(facs)
-            net_cfm = ((w_cfm.shift(1).fillna(0.0) * R40.fillna(0.0)).sum(axis=1) - (w_cfm.shift(1).fillna(0.0) * F40.fillna(0.0)).sum(axis=1) - (w_cfm.diff().abs().fillna(w_cfm.abs()) * 8.5e-4).sum(axis=1)).dropna()
-            if _add("w7_crypto_6factor_fama_macbeth", "Wave 7: Fama-MacBeth 6-Factor Crypto Model", "crypto_factor_model_w7", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", True, [ts.strftime("%Y-%m-%d") for ts in net_cfm.index], [float(x) for x in net_cfm.to_numpy()], adv=280_000_000.0, max_sc=2.5, is_carry=False):
-                engines_loaded.append("crypto_factor_model_w7")
+                facs = CFM.compute_crypto_factors_causal(P40, V40, F40)
+                w_cfm = CFM.generate_multifactor_weights_causal(facs)
+                net_cfm = ((w_cfm.shift(1).fillna(0.0) * R40.fillna(0.0)).sum(axis=1) - (w_cfm.shift(1).fillna(0.0) * F40.fillna(0.0)).sum(axis=1) - (w_cfm.diff().abs().fillna(w_cfm.abs()) * 8.5e-4).sum(axis=1)).dropna()
+                if _add("w7_crypto_6factor_fama_macbeth", "Wave 7: Fama-MacBeth 6-Factor Crypto Model", "crypto_factor_model_w7", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", False, [ts.strftime("%Y-%m-%d") for ts in net_cfm.index], [float(x) for x in net_cfm.to_numpy()], adv=280_000_000.0, max_sc=2.5, is_carry=False, turnover_bp=3.5):
+                    engines_loaded.append("crypto_factor_model_w7")
 
-            etfs = {}
-            for sym, coln in (("SPY", "xyz:SP500"), ("GLD", "xyz:GOLD"), ("QQQ", "xyz:QQQ"), ("TLT", "xyz:TLT"), ("UUP", "xyz:DXY")):
-                ep = root_p / "data" / "etf" / f"{sym}_D1.csv"
-                if ep.exists():
-                    edf = pd.read_csv(ep)
-                    tc = "time" if "time" in edf.columns else edf.columns[0]
-                    edf[tc] = pd.to_datetime(edf[tc]).dt.tz_localize(None).dt.normalize()
-                    edf = edf.drop_duplicates(subset=[tc], keep="last").set_index(tc).sort_index()
-                    etfs[coln] = pd.to_numeric(edf["close"], errors="coerce")
-            if {"xyz:SP500", "xyz:GOLD"}.issubset(etfs.keys()):
-                macro_df = pd.DataFrame(etfs).reindex(P40.index).ffill(limit=3)
-                s_mca = MCA.simulate_macro_cross_asset(P40.iloc[:, :15], macro_df, F40.iloc[:, :15])["timeseries"]["net_pnl"].dropna()
-                if _add("w7_macro_cross_asset_alpha", "Wave 7: Macro Cross-Asset Regime & Spillover", "macro_cross_asset_alpha_w7", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", True, [ts.strftime("%Y-%m-%d") for ts in s_mca.index], [float(x) for x in s_mca.to_numpy()], adv=400_000_000.0, max_sc=3.0, is_carry=False):
-                    engines_loaded.append("macro_cross_asset_alpha_w7")
+                etfs = {}
+                for sym, coln in (("SPY", "xyz:SP500"), ("GLD", "xyz:GOLD"), ("QQQ", "xyz:QQQ"), ("TLT", "xyz:TLT"), ("UUP", "xyz:DXY")):
+                    ep = root_p / "data" / "etf" / f"{sym}_D1.csv"
+                    if ep.exists():
+                        edf = pd.read_csv(ep)
+                        tc = "time" if "time" in edf.columns else edf.columns[0]
+                        edf[tc] = pd.to_datetime(edf[tc]).dt.tz_localize(None).dt.normalize()
+                        edf = edf.drop_duplicates(subset=[tc], keep="last").set_index(tc).sort_index()
+                        etfs[coln] = pd.to_numeric(edf["close"], errors="coerce")
+                if {"xyz:SP500", "xyz:GOLD"}.issubset(etfs.keys()):
+                    macro_df = pd.DataFrame(etfs).reindex(P40.index).ffill(limit=3)
+                    s_mca = MCA.simulate_macro_cross_asset(P40.iloc[:, :15], macro_df, F40.iloc[:, :15])["timeseries"]["net_pnl"].dropna()
+                    if _add("w7_macro_cross_asset_alpha", "Wave 7: Macro Cross-Asset Regime & Spillover", "macro_cross_asset_alpha_w7", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", False, [ts.strftime("%Y-%m-%d") for ts in s_mca.index], [float(x) for x in s_mca.to_numpy()], adv=400_000_000.0, max_sc=3.0, is_carry=False, turnover_bp=2.2):
+                        engines_loaded.append("macro_cross_asset_alpha_w7")
 
-            try:
-                from apex.strategies import stat_arb_pca as SAP
-                pca_res = SAP.simulate_stat_arb(
-                    P40,
-                    F40,
-                    SAP.StatArbPCAConfig(dt_hours=24.0, lookback=60, min_half_life_h=12.0, max_half_life_h=360.0),
-                )
-                pca_net = pca_res.equity_curve.pct_change().dropna()
-                if _add("w6_stat_arb_pca", "Wave 6: Rolling PCA Stat-Arb (Top-40 Perps)", "stat_arb_pca_w6", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", True, [ts.strftime("%Y-%m-%d") for ts in pca_net.index], [float(x) for x in pca_net.to_numpy()], adv=260_000_000.0, max_sc=2.5, is_carry=False):
-                    engines_loaded.append("stat_arb_pca_w6")
-            except Exception as exc_pca:
-                load_warnings.append(f"w6_stat_arb_pca: {type(exc_pca).__name__}: {exc_pca}")
+                try:
+                    from apex.strategies import stat_arb_pca as SAP
+                    pca_res = SAP.simulate_stat_arb(
+                        P40,
+                        F40,
+                        SAP.StatArbPCAConfig(dt_hours=24.0, lookback=60, min_half_life_h=12.0, max_half_life_h=360.0),
+                    )
+                    pca_net = pca_res.equity_curve.pct_change().dropna()
+                    if _add("w6_stat_arb_pca", "Wave 6: Rolling PCA Stat-Arb (Top-40 Perps)", "stat_arb_pca_w6", "WAVE6_7", "WAVE6_7_QUANT_ALPHA", False, [ts.strftime("%Y-%m-%d") for ts in pca_net.index], [float(x) for x in pca_net.to_numpy()], adv=260_000_000.0, max_sc=2.5, is_carry=False, turnover_bp=4.0):
+                        engines_loaded.append("stat_arb_pca_w6")
+                except Exception as exc_pca:
+                    load_warnings.append(f"w6_stat_arb_pca: {type(exc_pca).__name__}: {exc_pca}")
         except Exception as exc:
             load_warnings.append(f"wave6_7_quant: {type(exc).__name__}: {exc}")
 
@@ -3650,7 +3719,7 @@ def load_grand_main_real_panel_from_disk(
             pil = vert_to_pillar.get(osl.vertical, "OPTIONS_VRP_DEFI_OUTCOMES")
             if osl.engine_id == "l2_depth_maker_mm_super_engine":
                 pil = "MICRO_L2_MM_FLOW"
-            is_c = any(k in osl.sleeve_id.lower() for k in ("basis", "carry", "rebate", "vrp", "stable", "yield"))
+            # Wave 17 sleeve series are composite net returns without separated perp funding leg -> is_carry=False
             d_list = [o_panel.dates[i] for i, v in enumerate(osl.daily_returns) if v is not None]
             r_list = [float(v) for v in osl.daily_returns if v is not None]
             _add(
@@ -3665,7 +3734,7 @@ def load_grand_main_real_panel_from_disk(
                 adv=osl.capacity_adv_usd,
                 max_sc=min(3.5, max(2.2, osl.max_sleeve_vol_scale * 1.2)),
                 all_ex_ok=osl.all_exchanges_eligible,
-                is_carry=is_c,
+                is_carry=False,
             )
         for eng in o_panel.engines_loaded:
             if eng != "unified_real_tape_stack" and eng not in engines_loaded:
@@ -3700,7 +3769,8 @@ def load_grand_main_real_panel_from_disk(
                         [float(x) for x in sub_rets],
                         adv=90_000_000.0,
                         max_sc=3.0,
-                        is_carry=("carry" in sub_id or "funding" in sub_id),
+                        is_carry=False,
+                        turnover_bp=3.5,
                     )
             if "builder_markets_super_engine" not in engines_loaded:
                 engines_loaded.append("builder_markets_super_engine")

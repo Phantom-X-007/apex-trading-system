@@ -242,9 +242,8 @@ def check_live_data_freshness(
                     reasons.append(f"{key}:unparseable_market_rows")
                 continue
             bar_skew_s = bar_ts - now_val
-            # Daily close open-label bar can be up to 24h ahead of intraday clock if labelled today's date
-            allowed_bar_skew_s = 86_400.0 + max_future_skew_s if newest_path.suffix.lower() in (".parquet", ".csv") else max_future_skew_s
-            if bar_skew_s > allowed_bar_skew_s:
+            # Strict closed-bar availability (GROUND_TRUTH.md §2): NO future/unclosed bar grace!
+            if bar_skew_s > max_future_skew_s:
                 checks[key] = {
                     "path": rel,
                     "required": is_req,
@@ -254,7 +253,7 @@ def check_live_data_freshness(
                     "bar_age_hours": 999.0,
                     "future_skew_s": round(bar_skew_s, 2),
                     "sample_file": newest_path.name,
-                    "reason": "future_bar_timestamp_skew",
+                    "reason": "future_or_unclosed_bar_timestamp",
                 }
                 if is_req:
                     reasons.append(f"{key}:future_bar_skew_{bar_skew_s:.1f}s")
@@ -370,12 +369,33 @@ def run_grand_main_forward_tick(
 
     use_panel = panel if panel is not None else gm.load_grand_main_real_panel_from_disk(root_p)
 
-    # Verify the actual panel's latest market bar date is fresh (not stale or future-skewed!)
+    # HIGH #5: Strictly refuse modeled EXTERNAL_INFRA_MODEL panels in the live forward shadow bridge!
+    if use_panel.source_label == "offline_full_system_omnibus_infra_model" or any(
+        sl.wave_cohort == "EXTERNAL_INFRA_MODEL" or sl.sleeve_id.startswith("ext_")
+        for sl in use_panel.sleeves
+    ):
+        raise ValueError(
+            "FAIL_CLOSED_PROVENANCE_MIXING: grand_main_live_shadow refuses modeled EXTERNAL_INFRA_MODEL sleeves."
+        )
+
+    # HIGH #2: Verify actual latest OBSERVED non-None closed market bar (NOT padded all-None tail or unclosed today bar!)
     if enforce_freshness:
-        last_bar_ts = _parse_iso_or_epoch_ts(use_panel.dates[-1]) if use_panel.dates else None
+        last_obs_idx: Optional[int] = None
+        for idx_b in range(len(use_panel.dates) - 1, -1, -1):
+            btc_v = use_panel.btc_returns[idx_b]
+            btc_ok = (btc_v is not None and not isinstance(btc_v, bool) and math.isfinite(float(btc_v)))
+            sl_ok = any(
+                (sl.daily_returns[idx_b] is not None and not isinstance(sl.daily_returns[idx_b], bool) and math.isfinite(float(sl.daily_returns[idx_b])))
+                for sl in use_panel.sleeves
+            )
+            if btc_ok and sl_ok:
+                last_obs_idx = idx_b
+                break
+        last_obs_date = use_panel.dates[last_obs_idx] if last_obs_idx is not None else None
+        last_bar_ts = _parse_iso_or_epoch_ts(last_obs_date) if last_obs_date is not None else None
         panel_bar_age_h = ((now_val - last_bar_ts) / 3600.0) if last_bar_ts is not None else 999.0
         panel_future_skew_s = (last_bar_ts - now_val) if last_bar_ts is not None else 999_999.0
-        if last_bar_ts is None or panel_bar_age_h > MAX_DATA_AGE_HOURS or panel_future_skew_s > (86_400.0 + MAX_FUTURE_SKEW_SECONDS):
+        if last_bar_ts is None or panel_bar_age_h > MAX_DATA_AGE_HOURS or panel_future_skew_s > MAX_FUTURE_SKEW_SECONDS:
             return {
                 "schema_version": SCHEMA_VERSION,
                 "engine_id": ENGINE_ID,
@@ -388,8 +408,9 @@ def run_grand_main_forward_tick(
                 "as_of_utc": as_of_utc,
                 "freshness": {
                     **fresh,
-                    "panel_last_bar_date": use_panel.dates[-1] if use_panel.dates else None,
+                    "panel_last_observed_bar_date": last_obs_date,
                     "panel_bar_age_hours": round(max(0.0, panel_bar_age_h), 2),
+                    "panel_future_skew_s": round(panel_future_skew_s, 2),
                     "panel_fresh": False,
                 },
                 "hl_only_target_weights": {},
@@ -524,14 +545,21 @@ def run_grand_main_forward_tick(
                 raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
             record["ledger_verification"] = ver
         except Exception:
-            if had_ledger:
-                _atomic_write_text(ledger_path, prev_ledger_text)
-            elif ledger_path.exists():
-                ledger_path.unlink()
-            if had_latest and prev_latest_text is not None:
-                _atomic_write_text(latest_path, prev_latest_text)
-            elif latest_path.exists():
-                latest_path.unlink()
+            # Always restore snapshot independently FIRST so a failing ledger write never leaves uncommitted snapshot!
+            try:
+                if had_latest and prev_latest_text is not None:
+                    _atomic_write_text(latest_path, prev_latest_text)
+                elif latest_path.exists():
+                    latest_path.unlink()
+            except Exception:
+                pass
+            try:
+                if had_ledger:
+                    _atomic_write_text(ledger_path, prev_ledger_text)
+                elif ledger_path.exists():
+                    ledger_path.unlink()
+            except Exception:
+                pass
             raise
 
     return record

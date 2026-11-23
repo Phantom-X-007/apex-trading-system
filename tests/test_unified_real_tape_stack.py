@@ -249,3 +249,13 @@ def test_codex_audit_hard_caps_pbo_ties_fixture_provenance_and_insolvency(
     assert sim["real_historical_market_data"] is False
     assert sim["decimal_nav_accounting"]["exact_conservation_passed"] is True
     assert sim["decimal_nav_accounting"]["conservation_residual_usd"] == "0.00"
+
+    # 4. Post-insolvency bars MUST NOT crash and MUST keep pillar_unit_net_returns aligned with daily_dates
+    sim_ins = urts.simulate_unified_real_tape_stack(
+        fixture_panel,
+        urts.UnifiedStackConfig(max_coins=24, starting_capital_usd=Decimal("0.001")),
+    )
+    n_d = len(sim_ins["daily_dates"])
+    for p_id in urts.PILLAR_IDS:
+        assert len(sim_ins["pillar_unit_net_returns"][p_id]) == n_d
+    assert sim_ins["decimal_nav_accounting"]["exact_conservation_passed"] is True

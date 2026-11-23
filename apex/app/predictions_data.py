@@ -897,7 +897,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA"),
         "live_order_capable": False,
         "fee_schedule_verified": False,
-        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
+        "real_historical_market_data": (doc.get("real_historical_market_data") is True),
         "state_path": rel,
         "engines_loaded": list(doc.get("engines_loaded") or []),
         "total_sleeves_loaded": int(doc.get("total_sleeves_loaded") or 0),
@@ -952,7 +952,7 @@ def _load_specialist_matrix_snapshot(root: Path) -> Dict[str, Any]:
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
-        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
+        "real_historical_market_data": (doc.get("real_historical_market_data") is True),
         "state_path": rel,
         "n_markets": int(doc.get("n_markets") or 0),
         "n_pairs": int(doc.get("n_pairs") or 0),
@@ -975,6 +975,7 @@ def _build_wave19_grand_predictions(grand_snap: Mapping[str, Any], as_of_utc: st
     tel = grand_snap.get("flagship_telemetry") if isinstance(grand_snap.get("flagship_telemetry"), Mapping) else {}
     as_of_d = str(dr.get("end") or as_of_utc)
     regime = str(tel.get("latest_regime") or "UNKNOWN")
+    is_real_pc = grand_snap.get("real_historical_market_data") is True
     out: List[Dict[str, Any]] = []
     for sl in sleeves[:6]:
         if not isinstance(sl, Mapping):
@@ -996,7 +997,7 @@ def _build_wave19_grand_predictions(grand_snap: Mapping[str, Any], as_of_utc: st
             "conviction_pct": conv,
             "signal_score": round(_clamp(sr / 3.0, -1.0, 1.0), 4),
             "expected_edge": f"SR {sr:.2f} · CAGR {cagr:+.1f}% · PnL ${pnl:+,.0f} (wt {wt * 100:.1f}%)",
-            "horizon": f"{int(sl.get('active_bars') or 0)}d Real PC",
+            "horizon": f"{int(sl.get('active_bars') or 0)}d {'Real PC' if is_real_pc else 'Offline Preview'}",
             "rationale": (
                 f"Wave 19 Grand All-Waves Combined Main Stack constituent ({sl.get('pillar', '')}, regime {regime}). "
                 f"PAPER_SHADOW_ONLY · live_order_capable=False."
@@ -1075,7 +1076,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_OMNI_REAL_DATA"),
         "live_order_capable": False,
         "fee_schedule_verified": False,
-        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
+        "real_historical_market_data": (doc.get("real_historical_market_data") is True),
         "state_path": rel,
         "engines_loaded": list(doc.get("engines_loaded") or []),
         "total_sleeves_loaded": int(doc.get("total_sleeves_loaded") or 0),
@@ -1126,7 +1127,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
-        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
+        "real_historical_market_data": (doc.get("real_historical_market_data") is True),
         "state_path": rel,
         "date_range": dict(doc.get("date_range") or {}),
         "universe_summary": dict(doc.get("universe_summary") or {}),
