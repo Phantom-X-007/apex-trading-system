@@ -132,3 +132,13 @@ STEPPED_REENTRY_MARGIN = 0.95
 # crashed -99.86 % on 2026-11-20). On: filters pairs via apex.risk_guardrails.filter_canonical_spot_pairs before extending spot-perp data.
 CANONICAL_SPOT_ONLY = False
 SPOT_MAX_BASIS_ABS = 0.05
+
+# ---------------------------------------------------------------------------------------------------- a flatten past a failed side read
+# mainnet.account_read made five info reads and raised on any one, and one_pass then held before any close: an HTTP 500 on extraAgents
+# alone, or on the builder dex alone, left the owner's FLATTEN unsent and a 20 % fall untripped (review, 2026-11-23). On: the main
+# clearinghouseState and userAbstraction are still required, and so is the spot read in a unified account (its equity is the spot USDC).
+# The approved-agents list, the builder dex and, outside a unified account, the spot read may fail: the account is read without them,
+# what was not read is named, and the pass holds (limits only, nothing opens) while a FLATTEN or a trip closes what the main dex holds.
+# With the builder dex unread its positions are not seen: they are closed at the next pass that reads them (FLATTEN and a trip both stay),
+# the owner is told, and the exchange stops are neither cancelled nor synced until the account is read in full.
+PARTIAL_ACCOUNT_READ = False
