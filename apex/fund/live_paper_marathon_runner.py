@@ -128,6 +128,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import stat
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -241,11 +242,16 @@ def _is_symlink_or_reparse(path: Path) -> bool:
 def _assert_not_state_mainnet(path: Path, raw_label: Optional[str] = None) -> None:
     resolved = path.expanduser().resolve(strict=False)
     mainnet_root = (_REPO_ROOT / "state" / "mainnet").resolve(strict=False)
-    raw_parts = Path(raw_label).parts if raw_label is not None else path.parts
-    lexical_parts = Path(os.path.normpath(raw_label if raw_label is not None else str(path))).parts
+    raw_text = raw_label if raw_label is not None else str(path)
+    raw_posix = raw_text.replace("\\", "/")
+    raw_parts = tuple(seg for seg in raw_posix.split("/") if seg)
+    lexical_parts = tuple(
+        seg for seg in posixpath.normpath(raw_posix).split("/") if seg and seg != "."
+    )
     if (
         _has_state_mainnet_segment(raw_parts)
         or _has_state_mainnet_segment(lexical_parts)
+        or _has_state_mainnet_segment(Path(raw_text).parts)
         or _has_state_mainnet_segment(resolved.parts)
         or resolved == mainnet_root
         or mainnet_root in resolved.parents
