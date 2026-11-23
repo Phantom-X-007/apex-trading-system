@@ -844,3 +844,77 @@ def test_audit_h7_unrelated_market_bar_cannot_mark_open_contract() -> None:
         assert sim_80["contract_notional_series"] == sim_250["contract_notional_series"]
         assert sim_80["final_equity_usd"] == sim_250["final_equity_usd"]
         json.dumps(sim_80, allow_nan=False)
+
+
+def test_audit_a2_h7_explicit_maturity_ts_derives_dtm_and_rejects_conflicting_dtm() -> None:
+    """Audit A2 Finding H7: When `maturity_ts_ms` is explicitly bound on the contract/bar:
+      1. `days_to_maturity` MUST be derived strictly from `(maturity_ts_ms - event_ts_ms) / 86_400_000.0`;
+      2. A bar keeping the same `maturity_ts_ms` while supplying a conflicting `days_to_maturity=90.0`
+         (`|bar.days_to_maturity - derived_dtm| > 0.25` days) MUST be rejected (`rejected_observations >= 1`)
+         with open contract PV, notional, gross/net returns, and equity completely untouched!"""
+    base_ts = 1_735_689_600_000
+    hour_ms = 3_600_000
+    fixed_maturity_ts_ms = base_ts + 30 * 86_400_000
+    implied_path = [0.35, 0.34, 0.33, 0.32, 0.31, 0.30, 0.31, 0.32, 0.33, 0.34]
+    warmup_bars = 25
+
+    bound_bars: list[ifsa.ImpliedFundingBar] = []
+    for i in range(warmup_bars + len(implied_path)):
+        ev_ts = base_ts + i * hour_ms
+        derived_dtm = (fixed_maturity_ts_ms - ev_ts) / 86_400_000.0
+        r_imp = 0.11 if i < warmup_bars else implied_path[i - warmup_bars]
+        bound_bars.append(
+            ifsa.ImpliedFundingBar(
+                event_ts_ms=ev_ts,
+                arrival_ts_ms=ev_ts + 100,
+                protocol="boros",
+                market_id="BOROS-ETH-30D",
+                instrument="BOROS_FUNDING_SWAP",
+                implied_apr=r_imp,
+                realized_funding_1h=0.11 / ifsa.HOURS_PER_YEAR,
+                days_to_maturity=derived_dtm,
+                maturity_ts_ms=fixed_maturity_ts_ms,
+                amm_half_spread_bp=7.0,
+                amm_fee_bp=5.0,
+                amm_impact_bp=3.5,
+                perp_fee_bp=4.5,
+                perp_slippage_bp=2.0,
+                gas_usd=3.0,
+            )
+        )
+
+    bad_idx = 29  # Holding open Receive-Fixed contract opened at bar 25
+    # Keep maturity_ts_ms FIXED while spoofing days_to_maturity=90.0 -> MUST reject, PV untouched!
+    spoofed_bars = list(bound_bars)
+    spoofed_bars[bad_idx] = ifsa.ImpliedFundingBar(
+        **{**bound_bars[bad_idx].to_dict(), "days_to_maturity": 90.0}
+    )
+
+    sigs_spoof = ifsa.score_implied_funding_arb_causal(spoofed_bars)
+    assert sigs_spoof[bad_idx].action == "REJECT_CONTRACT_MISMATCH"
+    assert sigs_spoof[bad_idx].guard_triggered is True
+    assert sigs_spoof[bad_idx].target_weight == 0.0
+
+    sim_spoof = ifsa.simulate_implied_funding_arb(spoofed_bars, starting_capital_usd=200_000.0)
+    assert sim_spoof["rejected_observations"] == 1
+    assert sim_spoof["contract_mismatch_rejections"] == 1
+    assert sim_spoof["gross_returns"][bad_idx] == 0.0
+    assert sim_spoof["net_returns"][bad_idx] == 0.0
+    assert sim_spoof["swap_pv_series"][bad_idx] == sim_spoof["swap_pv_series"][bad_idx - 1]
+    assert sim_spoof["contract_notional_series"][bad_idx] == sim_spoof["contract_notional_series"][bad_idx - 1]
+    assert sim_spoof["equity_curve"][bad_idx] == sim_spoof["equity_curve"][bad_idx - 1]
+    json.dumps(sim_spoof, allow_nan=False)
+
+    # Small within-tolerance drift (+0.10d <= 0.25d): accepted, AND pricing/PV MUST derive dtm
+    # strictly from (maturity_ts_ms - event_ts_ms) / 86_400_000.0 (bit-for-bit identical to clean)!
+    drifted_bars = list(bound_bars)
+    drifted_bars[bad_idx] = ifsa.ImpliedFundingBar(
+        **{**bound_bars[bad_idx].to_dict(), "days_to_maturity": bound_bars[bad_idx].days_to_maturity + 0.10}
+    )
+    sim_clean = ifsa.simulate_implied_funding_arb(bound_bars, starting_capital_usd=200_000.0)
+    sim_drift = ifsa.simulate_implied_funding_arb(drifted_bars, starting_capital_usd=200_000.0)
+    sigs_clean = ifsa.score_implied_funding_arb_causal(bound_bars)
+    sigs_drift = ifsa.score_implied_funding_arb_causal(drifted_bars)
+    assert sigs_drift[bad_idx].days_to_maturity == sigs_clean[bad_idx].days_to_maturity
+    assert sim_drift["swap_pv_series"][bad_idx] == sim_clean["swap_pv_series"][bad_idx]
+    assert sim_drift["final_equity_usd"] == sim_clean["final_equity_usd"]

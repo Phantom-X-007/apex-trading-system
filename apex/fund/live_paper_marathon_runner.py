@@ -1016,7 +1016,13 @@ def _filter_snapshot_as_of(
     funding_hourly_mean: Dict[str, Dict[str, float]] = {}
     premium: Dict[str, Dict[str, float]] = {}
 
-    for coin in sorted(set(snapshot.coins) | set(snapshot.funding_sum.keys())):
+    all_coin_keys = sorted(
+        set(snapshot.coins)
+        | set(snapshot.ohlcv.keys())
+        | set(snapshot.funding_sum.keys())
+        | set(snapshot.funding_hourly_mean.keys())
+    )
+    for coin in all_coin_keys:
         c_up = str(coin).strip().upper()
         if coin_filter is not None and c_up not in coin_filter:
             continue
@@ -1031,7 +1037,7 @@ def _filter_snapshot_as_of(
             if d in keep_dates
         }
         if not c_bars:
-            if c_f_sum:
+            if c_f_sum or c_f_mean:
                 funding_sum[c_up] = c_f_sum
                 funding_hourly_mean[c_up] = c_f_mean
             continue
@@ -1042,8 +1048,19 @@ def _filter_snapshot_as_of(
             d: float(v) for d, v in (snapshot.premium.get(coin) or {}).items() if d in keep_dates
         }
 
-    # Recompute exact date union present across remaining coins
+    # Recompute exact date union present across remaining coins and trim funding maps
+    # to the retained dates without ever dropping funding-only coins (Finding M1).
     present_dates = sorted({d for c_bars in ohlcv.values() for d in c_bars.keys()})
+    present_set = set(present_dates)
+    for c_key in list(set(funding_sum.keys()) | set(funding_hourly_mean.keys())):
+        f_s = {d: v for d, v in funding_sum.get(c_key, {}).items() if d in present_set}
+        f_m = {d: v for d, v in funding_hourly_mean.get(c_key, {}).items() if d in present_set}
+        if f_s or f_m or c_key in ohlcv:
+            funding_sum[c_key] = f_s
+            funding_hourly_mean[c_key] = f_m
+        else:
+            funding_sum.pop(c_key, None)
+            funding_hourly_mean.pop(c_key, None)
     sorted_coins = tuple(sorted(ohlcv.keys()))
     if not present_dates or not sorted_coins:
         return HLMarketSnapshot(
@@ -1241,14 +1258,21 @@ def _parse_synthetic_bars_snapshot(
         keep_set = set(sorted_dates)
         for c in list(ohlcv.keys()):
             ohlcv[c] = {d: v for d, v in ohlcv[c].items() if d in keep_set}
-            funding_sum[c] = {d: v for d, v in funding_sum[c].items() if d in keep_set}
-            funding_hourly_mean[c] = {d: v for d, v in funding_hourly_mean[c].items() if d in keep_set}
-            premium[c] = {d: v for d, v in premium[c].items() if d in keep_set}
+            premium[c] = {d: v for d, v in premium.get(c, {}).items() if d in keep_set}
             if not ohlcv[c]:
                 ohlcv.pop(c, None)
+                premium.pop(c, None)
+        # Finding M1: Preserve funding_sum & funding_hourly_mean for ALL retained dates
+        # independently of whether a coin has an OHLCV candle on those dates.
+        for c in list(set(funding_sum.keys()) | set(funding_hourly_mean.keys())):
+            f_s = {d: v for d, v in funding_sum.get(c, {}).items() if d in keep_set}
+            f_m = {d: v for d, v in funding_hourly_mean.get(c, {}).items() if d in keep_set}
+            if f_s or f_m or c in ohlcv:
+                funding_sum[c] = f_s
+                funding_hourly_mean[c] = f_m
+            else:
                 funding_sum.pop(c, None)
                 funding_hourly_mean.pop(c, None)
-                premium.pop(c, None)
 
     sorted_coins = tuple(sorted(ohlcv.keys()))
     if not sorted_dates or not sorted_coins:
@@ -1511,9 +1535,8 @@ def load_real_hl_market_snapshot(
                     prev_close = bar["c"]
                     all_dates.add(d_str)
 
-        if not coin_bars:
-            continue
-        ohlcv[coin] = coin_bars
+        if coin_bars:
+            ohlcv[coin] = coin_bars
 
         # Merge raw timestamped observations from archive (`funding_recent`) + live (`live/funding`)
         # BEFORE daily aggregation (keep="last" on exact timestamps via stable sort) so partial
@@ -1580,8 +1603,11 @@ def load_real_hl_market_snapshot(
                         )
                         coin_f_mean[d_str] = f_mean_f
 
-        funding_sum[coin] = coin_f_sum
-        funding_hourly_mean[coin] = coin_f_mean
+        if coin_bars or coin_f_sum or coin_f_mean:
+            funding_sum[coin] = coin_f_sum
+            funding_hourly_mean[coin] = coin_f_mean
+        if not coin_bars:
+            continue
 
         # Merge raw timestamped observations from archive (`premium_m`) + live (`live/premium`)
         # BEFORE daily aggregation (keep="last" on exact timestamps via stable sort).
@@ -1641,14 +1667,21 @@ def load_real_hl_market_snapshot(
         keep_set = set(sorted_dates)
         for c in list(ohlcv.keys()):
             ohlcv[c] = {d: v for d, v in ohlcv[c].items() if d in keep_set}
-            funding_sum[c] = {d: v for d, v in funding_sum[c].items() if d in keep_set}
-            funding_hourly_mean[c] = {d: v for d, v in funding_hourly_mean[c].items() if d in keep_set}
-            premium[c] = {d: v for d, v in premium[c].items() if d in keep_set}
+            premium[c] = {d: v for d, v in premium.get(c, {}).items() if d in keep_set}
             if not ohlcv[c]:
                 ohlcv.pop(c, None)
+                premium.pop(c, None)
+        # Finding M1: Preserve funding_sum & funding_hourly_mean for ALL retained dates
+        # independently of whether a coin still has an OHLCV candle on those dates.
+        for c in list(set(funding_sum.keys()) | set(funding_hourly_mean.keys())):
+            f_s = {d: v for d, v in funding_sum.get(c, {}).items() if d in keep_set}
+            f_m = {d: v for d, v in funding_hourly_mean.get(c, {}).items() if d in keep_set}
+            if f_s or f_m or c in ohlcv:
+                funding_sum[c] = f_s
+                funding_hourly_mean[c] = f_m
+            else:
                 funding_sum.pop(c, None)
                 funding_hourly_mean.pop(c, None)
-                premium.pop(c, None)
 
     sorted_coins = tuple(sorted(ohlcv.keys()))
     if not sorted_dates or not sorted_coins:

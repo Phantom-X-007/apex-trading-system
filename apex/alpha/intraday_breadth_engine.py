@@ -115,6 +115,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_FLOOR
 import hashlib
 import itertools
 import json
@@ -276,13 +277,15 @@ def round_to_tick(price: float, tick_size: float, side: str) -> float:
 
 
 def round_to_lot(qty: float, lot_size: float) -> float:
-    """Floor base quantity to venue lot step (never round up past risk limit)."""
+    """Floor base quantity to venue lot step using exact Decimal arithmetic (idempotent, never rounds up)."""
     if not _is_finite_number(qty) or qty < 0.0:
         raise ValueError(f"qty must be finite >= 0, got {qty!r}")
     if not _is_finite_number(lot_size) or lot_size <= 0.0:
         raise ValueError(f"lot_size must be finite > 0, got {lot_size!r}")
-    steps = math.floor((float(qty) / float(lot_size)) + 1e-12)
-    return max(0.0, round(steps * float(lot_size), 10))
+    q_dec = Decimal(str(float(qty)))
+    l_dec = Decimal(str(float(lot_size)))
+    steps = (q_dec / l_dec).to_integral_value(rounding=ROUND_FLOOR)
+    return max(0.0, round(float(steps * l_dec), 10))
 
 
 def annualize_funding_rate(rate_per_interval: float, interval_h: int) -> float:
@@ -714,6 +717,8 @@ def _validate_bar_causal(
         return False, "REJECT_NON_FINITE_PRICE", open_ts, close_ts
     if float(bar.ask_px) <= float(bar.bid_px):
         return False, "REJECT_CROSSED_BOOK", open_ts, close_ts
+    if float(bar.low_px) > float(bar.high_px):
+        return False, "REJECT_INVALID_OHLC", open_ts, close_ts
     if float(bar.high_px) < max(float(bar.open_px), float(bar.close_px)) - 1e-12:
         return False, "REJECT_INVALID_OHLC", open_ts, close_ts
     if float(bar.low_px) > min(float(bar.open_px), float(bar.close_px)) + 1e-12:
@@ -1760,6 +1765,8 @@ def simulate_intraday_breadth_engine(
     exec_w = 0.0
     held_qty = 0.0
     pending_reduce_only = False
+    pending_reduction_target_w: Optional[float] = None
+    pending_reduction_sig_idx: Optional[int] = None
     prev_valid_close: Optional[float] = None
     prev_seen_open_ts: Optional[int] = None
     prev_close_valid_open_ts: Optional[int] = None
@@ -1856,13 +1863,50 @@ def simulate_intraday_breadth_engine(
 
         # Decide opening desired weight strictly from prior arrived causal state
         if open_halted_sticky or dd_halted:
-            desired_w = 0.0
+            signal_desired_w = 0.0
         elif latest_arrived_sig is None:
-            desired_w = prev_w
+            signal_desired_w = prev_w
         elif latest_arrived_sig.halted:
-            desired_w = 0.0
+            signal_desired_w = 0.0
         else:
-            desired_w = float(latest_arrived_sig.target_weight)
+            signal_desired_w = float(latest_arrived_sig.target_weight)
+
+        # Finding H5: Explicit non-overridable pending reduction target.
+        # Once a close or risk reduction is pending (e.g., deferred due to zero depth,
+        # sub-$10 partial depth, invalid quote, or invalid/duplicate timestamp), a newer
+        # opening long/short signal CANNOT overwrite or loosen it until the pending
+        # reduction executes. Only a strictly tighter same-side reduction toward 0.0 may
+        # further tighten the pending target.
+        active_sig_idx = latest_arrived_sig_idx
+        if abs(prev_w) <= 1e-12:
+            pending_reduction_target_w = None
+            pending_reduction_sig_idx = None
+            pending_reduce_only = False
+            desired_w = signal_desired_w
+        elif pending_reduction_target_w is not None:
+            if (
+                abs(signal_desired_w) < abs(pending_reduction_target_w) - 1e-12
+                and (signal_desired_w * prev_w >= 0.0)
+            ):
+                pending_reduction_target_w = 0.0 if abs(signal_desired_w) < 1e-12 else signal_desired_w
+                pending_reduction_sig_idx = latest_arrived_sig_idx
+            desired_w = (
+                0.0
+                if abs(pending_reduction_target_w) < 1e-12
+                else math.copysign(min(abs(prev_w), abs(pending_reduction_target_w)), prev_w)
+            )
+            pending_reduce_only = True
+            if pending_reduction_sig_idx is not None:
+                active_sig_idx = pending_reduction_sig_idx
+        else:
+            desired_w = signal_desired_w
+
+        is_full_close_req = abs(desired_w) < 1e-12 and abs(prev_w) > 1e-12
+        is_reduction_req = (
+            abs(prev_w) > 1e-12
+            and abs(desired_w) < abs(prev_w) - 1e-12
+            and (desired_w * prev_w >= 0.0)
+        )
 
         if open_ts_valid and open_px_valid:
             o_px = float(bar.open_px)
@@ -1871,8 +1915,6 @@ def simulate_intraday_breadth_engine(
 
             # Execute rebalance at bar `t` OPEN from `prev_w` -> `desired_w` (NO MID FILLS!)
             delta_w = desired_w - prev_w
-            is_full_close_req = abs(desired_w) < 1e-12 and abs(prev_w) > 0.0
-            is_reduction_req = abs(desired_w) < abs(prev_w) and (desired_w * prev_w >= 0.0)
             skip_dust_topup = (
                 not is_full_close_req
                 and not is_reduction_req
@@ -1881,131 +1923,160 @@ def simulate_intraday_breadth_engine(
             )
             if abs(delta_w) > 1e-9 and not skip_dust_topup:
                 is_reduction = is_reduction_req
+                is_full_close = is_full_close_req
                 side = "buy" if delta_w > 0.0 else "sell"
 
                 # Construct open-of-bar executable bid/ask strictly from opening quotes
                 # OR prior-bar already-arrived half-spread (NEVER bar `t`'s closing BBO!)
-                if (
-                    bar.open_bid_px is not None
-                    and bar.open_ask_px is not None
-                    and _is_finite_number(bar.open_bid_px)
-                    and _is_finite_number(bar.open_ask_px)
-                    and float(bar.open_ask_px) > float(bar.open_bid_px) > 0.0
-                ):
-                    o_bid = float(bar.open_bid_px)
-                    o_ask = float(bar.open_ask_px)
+                open_quote_valid = True
+                if bar.open_bid_px is not None or bar.open_ask_px is not None:
+                    if (
+                        bar.open_bid_px is not None
+                        and bar.open_ask_px is not None
+                        and _is_finite_number(bar.open_bid_px)
+                        and _is_finite_number(bar.open_ask_px)
+                        and float(bar.open_ask_px) > float(bar.open_bid_px) > 0.0
+                    ):
+                        o_bid = float(bar.open_bid_px)
+                        o_ask = float(bar.open_ask_px)
+                    else:
+                        open_quote_valid = False
+                        o_bid = 0.0
+                        o_ask = 0.0
                 else:
                     eff_hs_frac = prior_hs_frac if (prior_hs_frac is not None and prior_hs_frac > 0.0) else 1.5e-4
                     o_bid = o_px * (1.0 - eff_hs_frac)
                     o_ask = o_px * (1.0 + eff_hs_frac)
-
-                exec_px = round_to_tick(o_ask if side == "buy" else o_bid, config.tick_size, side)
+                    open_quote_valid = o_ask > o_bid > 0.0
 
                 # Opening liquidity depth strictly from opening depth OR prior-bar
                 # already-arrived depth (NEVER bar `t`'s closing depth!)
                 if side == "buy":
-                    if (
-                        bar.open_ask_depth_usd is not None
-                        and _is_finite_number(bar.open_ask_depth_usd)
-                        and float(bar.open_ask_depth_usd) >= 0.0
-                    ):
-                        avail_depth = float(bar.open_ask_depth_usd)
+                    if bar.open_ask_depth_usd is not None:
+                        avail_depth = (
+                            float(bar.open_ask_depth_usd)
+                            if _is_finite_number(bar.open_ask_depth_usd) and float(bar.open_ask_depth_usd) >= 0.0
+                            else 0.0
+                        )
                     elif prior_ask_depth is not None and prior_ask_depth >= 0.0:
                         avail_depth = prior_ask_depth
                     else:
                         avail_depth = 0.0
                 else:
-                    if (
-                        bar.open_bid_depth_usd is not None
-                        and _is_finite_number(bar.open_bid_depth_usd)
-                        and float(bar.open_bid_depth_usd) >= 0.0
-                    ):
-                        avail_depth = float(bar.open_bid_depth_usd)
+                    if bar.open_bid_depth_usd is not None:
+                        avail_depth = (
+                            float(bar.open_bid_depth_usd)
+                            if _is_finite_number(bar.open_bid_depth_usd) and float(bar.open_bid_depth_usd) >= 0.0
+                            else 0.0
+                        )
                     elif prior_bid_depth is not None and prior_bid_depth >= 0.0:
                         avail_depth = prior_bid_depth
                     else:
                         avail_depth = 0.0
 
-                # Finding H5: Keep reduce-only intent active (NEVER blocked by risk gates or
-                # deadbands), BUT enforce real executable opening depth & lot constraints on
-                # ALL actual fills including reductions and full closes! When depth is $0,
-                # fill 0 on this bar and carry the unfilled position forward.
+                # Finding H5: Route ALL orders (opens, additions, reductions, AND full closes)
+                # through the EXACT SAME valid-quote, depth-participation, lot-rounding, and
+                # $10 minimum-notional checks. Keep pending reduce-only intent locked until
+                # executed — never phantom-fill when quote/depth/min-notional fails.
                 req_usd = abs(delta_w) * max(equity, 1.0)
                 max_fill_usd = config.max_depth_participation * max(avail_depth, 0.0)
-                is_full_close = is_full_close_req
                 new_held_qty = held_qty
+                exec_px = round_to_tick(o_ask if side == "buy" else o_bid, config.tick_size, side) if open_quote_valid else 0.0
 
-                if avail_depth <= 0.0 or max_fill_usd <= 0.0:
+                if (not open_quote_valid) or exec_px <= 0.0 or avail_depth <= 0.0 or max_fill_usd <= 0.0:
                     rejected_orders += 1
                     actual_delta = 0.0
                     if is_reduction or is_full_close:
-                        pending_reduce_only = True
-                elif is_full_close and abs(held_qty) > 1e-12:
-                    close_notional_usd = abs(held_qty) * exec_px
-                    depth_limited = close_notional_usd > max_fill_usd or req_usd > max_fill_usd
-                    if depth_limited:
-                        partial_fills += 1
-                        qty = min(
-                            abs(held_qty),
-                            round_to_lot(max_fill_usd / max(exec_px, 1e-9), config.lot_size),
-                        )
-                    else:
-                        qty = round_to_lot(abs(held_qty), config.lot_size)
-                    fill_rounded_usd = qty * exec_px
-
-                    if qty <= 0.0:
-                        rejected_orders += 1
-                        actual_delta = 0.0
-                        pending_reduce_only = True
-                    elif (not depth_limited) and qty >= abs(held_qty) - 1e-12:
-                        # Unconstrained full close of all held venue lots within executable depth
-                        actual_delta = delta_w
-                        new_held_qty = 0.0
-                        pending_reduce_only = False
-                    else:
-                        # Depth-limited partial reduction: fill strictly rounded qty, carry remainder
-                        close_frac = min(1.0, qty / max(abs(held_qty), 1e-12))
-                        actual_delta = delta_w * close_frac
-                        new_held_qty = held_qty + math.copysign(qty, delta_w)
+                        pending_reduction_target_w = 0.0 if is_full_close else desired_w
+                        if pending_reduction_sig_idx is None:
+                            pending_reduction_sig_idx = active_sig_idx
                         pending_reduce_only = True
                 else:
-                    depth_limited = req_usd > max_fill_usd
-                    if depth_limited:
-                        fill_usd = max_fill_usd
-                        partial_fills += 1
+                    if is_full_close and abs(held_qty) > 1e-12:
+                        req_notional_usd = abs(held_qty) * exec_px
+                        depth_limited = (req_notional_usd > max_fill_usd) or (req_usd > max_fill_usd)
+                        if depth_limited:
+                            qty = min(
+                                abs(held_qty),
+                                round_to_lot(max_fill_usd / max(exec_px, 1e-9), config.lot_size),
+                            )
+                        else:
+                            qty = round_to_lot(abs(held_qty), config.lot_size)
                     else:
-                        fill_usd = req_usd
+                        depth_limited = req_usd > max_fill_usd
+                        fill_usd = max_fill_usd if depth_limited else req_usd
+                        qty = round_to_lot(fill_usd / max(exec_px, 1e-9), config.lot_size)
+                        if is_reduction and abs(held_qty) > 1e-12:
+                            qty = min(abs(held_qty), qty)
 
-                    qty = round_to_lot(fill_usd / max(exec_px, 1e-9), config.lot_size)
                     fill_rounded_usd = qty * exec_px
+                    sub_min_notional = fill_rounded_usd < config.min_order_usd and (
+                        depth_limited or max_fill_usd < config.min_order_usd or not is_full_close
+                    )
 
-                    if qty <= 0.0 or (
-                        fill_rounded_usd < config.min_order_usd
-                        and not (is_full_close and not depth_limited)
-                    ):
+                    if qty <= 0.0 or sub_min_notional:
                         rejected_orders += 1
                         actual_delta = 0.0
-                        if is_reduction or is_full_close:
+                        if is_full_close or (is_reduction and (depth_limited or req_usd >= config.min_order_usd)):
+                            pending_reduction_target_w = 0.0 if is_full_close else desired_w
+                            if pending_reduction_sig_idx is None:
+                                pending_reduction_sig_idx = active_sig_idx
                             pending_reduce_only = True
                     else:
-                        actual_delta = math.copysign(
-                            min(abs(delta_w), fill_rounded_usd / max(equity, 1.0)),
-                            delta_w,
-                        )
-                        new_held_qty = held_qty + math.copysign(qty, delta_w)
-                        if is_reduction or is_full_close:
-                            pending_reduce_only = bool(depth_limited or abs(prev_w + actual_delta - desired_w) > 1e-9)
+                        if depth_limited:
+                            partial_fills += 1
+                        if is_full_close and abs(held_qty) > 1e-12:
+                            if (not depth_limited) and qty >= abs(held_qty) - 1e-12:
+                                actual_delta = delta_w
+                                new_held_qty = 0.0
+                                pending_reduction_target_w = None
+                                pending_reduction_sig_idx = None
+                                pending_reduce_only = False
+                            else:
+                                close_frac = min(1.0, qty / max(abs(held_qty), 1e-12))
+                                actual_delta = delta_w * close_frac
+                                new_held_qty = held_qty + math.copysign(qty, delta_w)
+                                if abs(new_held_qty) <= 1e-12 or abs(prev_w + actual_delta) < 1e-12:
+                                    actual_delta = -prev_w
+                                    new_held_qty = 0.0
+                                    pending_reduction_target_w = None
+                                    pending_reduction_sig_idx = None
+                                    pending_reduce_only = False
+                                else:
+                                    pending_reduction_target_w = 0.0
+                                    if pending_reduction_sig_idx is None:
+                                        pending_reduction_sig_idx = active_sig_idx
+                                    pending_reduce_only = True
                         else:
-                            pending_reduce_only = False
+                            actual_delta = math.copysign(
+                                min(abs(delta_w), fill_rounded_usd / max(equity, 1.0)),
+                                delta_w,
+                            )
+                            new_held_qty = held_qty + math.copysign(qty, delta_w)
+                            if is_reduction or is_full_close:
+                                post_w_est = prev_w + actual_delta
+                                if (not depth_limited) or abs(post_w_est) < 1e-12:
+                                    pending_reduction_target_w = None
+                                    pending_reduction_sig_idx = None
+                                    pending_reduce_only = False
+                                else:
+                                    pending_reduction_target_w = 0.0 if is_full_close else desired_w
+                                    if pending_reduction_sig_idx is None:
+                                        pending_reduction_sig_idx = active_sig_idx
+                                    pending_reduce_only = True
+                            else:
+                                pending_reduction_target_w = None
+                                pending_reduction_sig_idx = None
+                                pending_reduce_only = False
 
                 if abs(actual_delta) > 1e-12:
                     hs_bp = ((o_ask - o_bid) / (o_ask + o_bid)) * 1e4
                     if (
-                        latest_arrived_sig_idx is not None
-                        and _is_valid_ts_ms(bars[latest_arrived_sig_idx].arrival_ts_ms)
-                        and _is_valid_ts_ms(bars[latest_arrived_sig_idx].bar_open_ts_ms)
+                        active_sig_idx is not None
+                        and _is_valid_ts_ms(bars[active_sig_idx].arrival_ts_ms)
+                        and _is_valid_ts_ms(bars[active_sig_idx].bar_open_ts_ms)
                     ):
-                        src_bar = bars[latest_arrived_sig_idx]
+                        src_bar = bars[active_sig_idx]
                         prev_arr_lat_ms = max(
                             0,
                             int(src_bar.arrival_ts_ms) - (int(src_bar.bar_open_ts_ms) + int(src_bar.bar_duration_ms)),
@@ -2020,26 +2091,28 @@ def simulate_intraday_breadth_engine(
                     bar_slip = turn * (slip_bp * 1e-4) * eff_cost_mult
 
                     exec_w = prev_w + actual_delta
-                    held_qty = new_held_qty
+                    held_qty = round(new_held_qty, 10)
                     if abs(exec_w) < 1e-12:
                         exec_w = 0.0
                         held_qty = 0.0
+                        pending_reduction_target_w = None
+                        pending_reduction_sig_idx = None
                         pending_reduce_only = False
                     total_turnover += turn
                     total_trades += 1
                     bar_open_exec_px = exec_px
                     bar_open_exec_delta = actual_delta
-                    bar_open_sig_idx = latest_arrived_sig_idx
+                    bar_open_sig_idx = active_sig_idx
         else:
-            # Invalid/non-monotonic opening timestamp or corrupt open_px: fail-closed flatten
-            if open_halted_sticky and abs(prev_w) > 1e-12:
-                bar_slip = abs(prev_w) * 0.0025 * eff_cost_mult
-                total_turnover += abs(prev_w)
-                total_trades += 1
-                exec_w = 0.0
-                held_qty = 0.0
-                pending_reduce_only = False
-                bar_open_exec_delta = -prev_w
+            # Finding H5(a): Invalid/duplicate opening timestamp or corrupt open_px ->
+            # ZERO execution! Preserve open position (no phantom close with missing
+            # execution price) and lock pending reduce-only close for the next valid bar.
+            if is_reduction_req or is_full_close_req or (open_halted_sticky and abs(prev_w) > 1e-12):
+                rejected_orders += 1
+                pending_reduction_target_w = 0.0 if (is_full_close_req or open_halted_sticky) else desired_w
+                if pending_reduction_sig_idx is None:
+                    pending_reduction_sig_idx = active_sig_idx
+                pending_reduce_only = True
 
         # -------------------------------------------------------------------
         # Phase 2: BAR `t` CLOSE — mark-to-market, funding & enqueue bar `t`
@@ -2134,21 +2207,26 @@ def simulate_intraday_breadth_engine(
             sig_ts_candidates.append(int(sig_raw_arr_ts))
 
         eff_sig_t = sig_t
-        if precomputed_signals is not None and not close_ok:
+        if not close_ok:
             if close_reason == "UNKNOWN_TIMESTAMP_HALT":
                 open_halted_sticky = True
                 eff_sig_t = replace(
                     sig_t,
                     raw_combined_score=0.0,
+                    expected_edge_bp=0.0,
                     proposed_weight=0.0,
                     target_weight=0.0,
                     halted=True,
                     status="UNKNOWN_TIMESTAMP_HALT",
                 )
-            elif close_reason in ("REJECT_UNCLOSED_BAR", "REJECT_UNARRIVED_DATA", "REJECT_STALE_BAR"):
+            else:
+                # Finding H4: ANY source-bar validation rejection (non-finite OHLC/volume/
+                # funding, low > high, crossed book, unclosed/unarrived/stale bar, etc.) MUST
+                # suppress cached/precomputed targets completely while keeping the arrival gate intact!
                 eff_sig_t = replace(
                     sig_t,
                     raw_combined_score=0.0,
+                    expected_edge_bp=0.0,
                     proposed_weight=0.0,
                     target_weight=0.0,
                     halted=bool(sig_t.halted),
@@ -2265,6 +2343,9 @@ def simulate_intraday_breadth_engine(
         "partial_fills": int(partial_fills),
         "rejected_orders": int(rejected_orders),
         "pending_reduce_only": bool(pending_reduce_only),
+        "pending_reduction_target_w": (
+            None if pending_reduction_target_w is None else _clean_float(pending_reduction_target_w, 6)
+        ),
         "starting_capital_usd": _clean_float(starting_capital_usd, 2),
         "final_equity_usd": _clean_float(equity, 2),
         "cost_breakdown": cb_rounded,

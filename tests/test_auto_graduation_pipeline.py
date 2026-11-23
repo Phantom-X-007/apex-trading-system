@@ -470,7 +470,8 @@ def test_all_stage_promotion_gates_and_staged_ramp_clamping() -> None:
             forward_days=35,
             owner_signed_approval=True,
             owner_approved_cap_usd=Decimal("100000.00"),
-        )
+        ),
+        as_of_utc=DEFAULT_AS_OF_UTC,
     )
     assert ev_clamp_ramp.next_stage == GraduationStage.LIVE_ALLOCATED
     assert ev_clamp_ramp.decision == GraduationDecision.PROMOTE
@@ -485,7 +486,8 @@ def test_all_stage_promotion_gates_and_staged_ramp_clamping() -> None:
             forward_days=200,
             owner_signed_approval=True,
             owner_approved_cap_usd=Decimal("12345.675"),
-        )
+        ),
+        as_of_utc=DEFAULT_AS_OF_UTC,
     )
     assert ev_clamp_owner.next_stage == GraduationStage.LIVE_ALLOCATED
     assert ev_clamp_owner.recommended_usd_cap == Decimal("12345.68")
@@ -692,6 +694,7 @@ def test_exact_decimal_budget_conservation_under_overshoot_rounding() -> None:
         recs,
         total_capital_usd=Decimal("200.00"),
         max_single_sleeve_weight=Decimal("1.00"),
+        as_of_utc=DEFAULT_AS_OF_UTC,
     )
     assert board.budget_conserved is True
     assert board.scaling_applied is True
@@ -874,7 +877,11 @@ def test_adversarial_edge_cases_and_sleeve_cap_enforcement() -> None:
         owner_signed_approval=True,
         owner_approved_cap_usd=Decimal("205000.00"),
     )
-    board = run_graduation_board([big_live], total_capital_usd=Decimal("200000.00"))
+    board = run_graduation_board(
+        [big_live],
+        total_capital_usd=Decimal("200000.00"),
+        as_of_utc=DEFAULT_AS_OF_UTC,
+    )
     assert board.allocations_usd["big_live"] == Decimal("40000.00")
     assert board.weights["big_live"] == 0.2
     assert board.unallocated_reserve_usd == Decimal("160000.00")
@@ -1326,3 +1333,87 @@ def test_audit_m4_empty_or_blank_account_binding_fails_closed() -> None:
     assert ev_canon.next_stage == GraduationStage.LIVE_ALLOCATED
     assert ev_canon.decision == GraduationDecision.PROMOTE
     assert ev_canon.live_capital_usd == Decimal("5000.00")
+
+
+# ---------------------------------------------------------------------------
+# 10. Audit A2 Clearance Regression Test — Finding H1 (Omitted as_of_utc)
+# ---------------------------------------------------------------------------
+def test_audit_a2_h1_omitted_as_of_utc_fails_closed_on_single_and_board() -> None:
+    """Audit A2 Finding H1: Omitting `as_of_utc` (`None`) MUST fail closed for all
+    live-capital eligibility (denying LIVE_ALLOCATED / $5,000 and returning
+    `REVIEW_TIMESTAMP_REQUIRED` / $0.00) on BOTH `evaluate_strategy_graduation`
+    AND `run_graduation_board` (and custom-record `build_graduation_pipeline_summary`),
+    NEVER falling back to historical `decision_ts_ms` or a hardcoded fixed date."""
+    staged_approved = _perfect_record(
+        strategy_id="a2_h1_staged_approved",
+        current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
+        forward_days=42,
+        testnet_days=28,
+        owner_signed_approval=True,
+        owner_approved_cap_usd=Decimal("5000.00"),
+    )
+    live_approved = _perfect_record(
+        strategy_id="a2_h1_live_approved",
+        current_stage=GraduationStage.LIVE_ALLOCATED,
+        forward_days=90,
+        testnet_days=28,
+        owner_signed_approval=True,
+        owner_approved_cap_usd=Decimal("25000.00"),
+    )
+
+    # 1. Single-record entry point with omitted as_of_utc -> FAIL CLOSED ($0.00)
+    for rec in (staged_approved, live_approved):
+        ev = evaluate_strategy_graduation(rec)
+        assert ev.next_stage != GraduationStage.LIVE_ALLOCATED
+        assert ev.next_stage == GraduationStage.STAGED_MAINNET_CANDIDATE
+        assert ev.decision == GraduationDecision.HOLD
+        assert ev.live_capital_usd == Decimal("0.00")
+        assert ev.recommended_usd_cap == Decimal("0.00")
+        assert ev.recommended_weight_cap == 0.0
+        assert ev.owner_signed_approval is False
+        assert "REVIEW_TIMESTAMP_REQUIRED" in ev.blocking_gates
+        json.dumps(ev.to_dict(), allow_nan=False)
+
+    # 2. Board/portfolio entry point with omitted as_of_utc -> FAIL CLOSED ($0.00)
+    board_no_ts = run_graduation_board(
+        [staged_approved, live_approved],
+        total_capital_usd=Decimal("200000.00"),
+    )
+    assert board_no_ts.as_of_utc is None
+    assert board_no_ts.total_allocated_usd == Decimal("0.00")
+    assert board_no_ts.unallocated_reserve_usd == Decimal("200000.00")
+    assert board_no_ts.budget_conserved is True
+    assert board_no_ts.live_allocated_ids == ()
+    assert board_no_ts.allocations_usd["a2_h1_staged_approved"] == Decimal("0.00")
+    assert board_no_ts.allocations_usd["a2_h1_live_approved"] == Decimal("0.00")
+    for ev in board_no_ts.evaluations:
+        assert ev.next_stage == GraduationStage.STAGED_MAINNET_CANDIDATE
+        assert ev.live_capital_usd == Decimal("0.00")
+        assert "REVIEW_TIMESTAMP_REQUIRED" in ev.blocking_gates
+    json.dumps(board_no_ts.to_dict(), allow_nan=False)
+
+    # 3. Custom-records summary with omitted as_of_utc MUST also fail closed ($0.00)
+    summary_no_ts = build_graduation_pipeline_summary(
+        total_capital_usd=200_000.0,
+        records=[staged_approved, live_approved],
+    )
+    assert summary_no_ts["as_of_utc"] is None
+    assert Decimal(summary_no_ts["capital_summary"]["total_allocated_usd"]) == Decimal("0.00")
+    assert summary_no_ts["live_allocated_ids"] == []
+    json.dumps(summary_no_ts, allow_nan=False)
+
+    # 4. Control: passing an explicit fresh as_of_utc cleanly awards exact caps on BOTH
+    ev_with_ts = evaluate_strategy_graduation(staged_approved, as_of_utc=DEFAULT_AS_OF_UTC)
+    assert ev_with_ts.next_stage == GraduationStage.LIVE_ALLOCATED
+    assert ev_with_ts.decision == GraduationDecision.PROMOTE
+    assert ev_with_ts.live_capital_usd == Decimal("5000.00")
+
+    board_with_ts = run_graduation_board(
+        [staged_approved, live_approved],
+        total_capital_usd=Decimal("200000.00"),
+        as_of_utc=DEFAULT_AS_OF_UTC,
+    )
+    assert board_with_ts.as_of_utc == DEFAULT_AS_OF_UTC
+    assert board_with_ts.allocations_usd["a2_h1_staged_approved"] == Decimal("5000.00")
+    assert board_with_ts.allocations_usd["a2_h1_live_approved"] == Decimal("25000.00")
+    assert board_with_ts.total_allocated_usd == Decimal("30000.00")

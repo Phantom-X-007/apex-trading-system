@@ -1544,3 +1544,123 @@ def test_regression_finding_m1_missing_daily_candle_still_books_funding_or_flags
     summary_b = reloaded_b.build_summary()
     assert summary_b["tiers"][tier.tier_id]["nav_provisional"] is True
     assert summary_b["tiers"][tier.tier_id]["unresolved_funding_settlements_count"] == 1
+
+
+def test_audit_a2_m1_max_bars_trim_preserves_funding_for_held_coin_without_retained_candle(
+    tmp_path: Path,
+) -> None:
+    """Audit A2 Finding M1: Trimming snapshots via `max_bars=1` MUST preserve
+    `funding_sum` and `funding_hourly_mean` on retained dates even when a held coin
+    has only a prior-day (June 4) candle and NO candle on the retained date (June 5),
+    while BTC has a June 5 candle — ensuring `-$50.00` funding still settles accurately
+    across synthetic dict, `_filter_snapshot_as_of`, AND real parquet disk loaders."""
+    tier = lpmr.DEFAULT_MARATHON_TIERS_BY_ID["prime_35v_prop"]
+
+    def _assert_funding_settles(snap: lpmr.HLMarketSnapshot, label: str) -> None:
+        assert snap.available is True, label
+        assert snap.dates == ("2026-06-05",), label
+        assert "BTC" in snap.ohlcv and "2026-06-05" in snap.ohlcv["BTC"], label
+        assert "GAPCOIN" not in snap.ohlcv, label
+        assert "GAPCOIN" in snap.funding_sum, label
+        assert snap.funding_sum["GAPCOIN"]["2026-06-05"] == pytest.approx(0.005, rel=1e-9), label
+        assert snap.funding_hourly_mean["GAPCOIN"]["2026-06-05"] == pytest.approx(0.005 / 24.0, rel=1e-9), label
+
+        runner = lpmr.LivePaperMarathonRunner(state_dir=tmp_path / f"state_{label}", tiers=(tier,), live=False)
+        book = runner._books[tier.tier_id]
+        book.positions_qty = {"GAPCOIN": Decimal("100")}
+        book.last_prices = {"GAPCOIN": Decimal("100.00000000")}
+
+        rec = runner.process_bar(snap, bar_idx=0, as_of_utc="2026-06-10T00:00:00Z", live=False)
+        t_rec = rec["tiers"][tier.tier_id]
+        assert Decimal(str(t_rec["funding_carry_usd"])) == Decimal("-50.0"), label
+        assert Decimal(t_rec["end_nav_usd_dec"]) == Decimal("199950.00000000"), label
+        assert abs(t_rec["equity_conservation_residual_usd"]) <= 1e-8, label
+        assert t_rec["nav_provisional"] is True, label
+
+    # 1. Synthetic dict loader with max_bars=1
+    snap_dict = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars={
+            "bars": {
+                "BTC": [
+                    {"date": "2026-06-04", "o": 84000, "h": 85000, "l": 83000, "c": 84500, "v": 1e5},
+                    {"date": "2026-06-05", "o": 84500, "h": 86000, "l": 84000, "c": 85000, "v": 1e5},
+                ],
+                "GAPCOIN": [
+                    {"date": "2026-06-04", "o": 100, "h": 101, "l": 99, "c": 100, "v": 1e4},
+                ],
+            },
+            "funding": {
+                "BTC": {"2026-06-04": 0.0, "2026-06-05": 0.0},
+                "GAPCOIN": {"2026-06-04": 0.0, "2026-06-05": 0.005},
+            },
+        },
+        max_bars=1,
+        as_of_utc="2026-06-10T00:00:00Z",
+    )
+    _assert_funding_settles(snap_dict, "synthetic_dict_max_bars_1")
+
+    # 2. Prebuilt HLMarketSnapshot trimmed via _filter_snapshot_as_of(..., max_bars=1)
+    full_snap = lpmr.HLMarketSnapshot(
+        dates=("2026-06-04", "2026-06-05"),
+        coins=("BTC", "GAPCOIN"),
+        ohlcv={
+            "BTC": {
+                "2026-06-04": {"o": 84000.0, "h": 85000.0, "l": 83000.0, "c": 84500.0, "v": 1e5},
+                "2026-06-05": {"o": 84500.0, "h": 86000.0, "l": 84000.0, "c": 85000.0, "v": 1e5},
+            },
+            "GAPCOIN": {
+                "2026-06-04": {"o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "v": 1e4},
+            },
+        },
+        funding_sum={
+            "BTC": {"2026-06-04": 0.0, "2026-06-05": 0.0},
+            "GAPCOIN": {"2026-06-04": 0.0, "2026-06-05": 0.005},
+        },
+        funding_hourly_mean={
+            "BTC": {"2026-06-04": 0.0, "2026-06-05": 0.0},
+            "GAPCOIN": {"2026-06-04": 0.0, "2026-06-05": 0.005 / 24.0},
+        },
+        premium={"BTC": {}, "GAPCOIN": {}},
+        available=True,
+        data_source="synthetic_prebuilt",
+    )
+    snap_filtered = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars=full_snap,
+        max_bars=1,
+        as_of_utc="2026-06-10T00:00:00Z",
+    )
+    _assert_funding_settles(snap_filtered, "filter_snapshot_max_bars_1")
+
+    # 3. Real parquet on-disk loader with max_bars=1 (exercises load_real_hl_market_snapshot:1643 directly!)
+    pd = pytest.importorskip("pandas")
+    pq_root = tmp_path / "parquet_m1_root"
+    d1_dir = pq_root / "data" / "hl" / "d1"
+    fund_dir = pq_root / "data" / "hl" / "funding_recent"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+    fund_dir.mkdir(parents=True, exist_ok=True)
+
+    pd.DataFrame(
+        {
+            "o": [84000.0, 84500.0],
+            "h": [85000.0, 86000.0],
+            "l": [83000.0, 84000.0],
+            "c": [84500.0, 85000.0],
+            "v": [1e5, 1e5],
+        },
+        index=pd.DatetimeIndex(["2026-06-04T00:00:00Z", "2026-06-05T00:00:00Z"]),
+    ).to_parquet(d1_dir / "BTC.parquet")
+    pd.DataFrame(
+        {"o": [100.0], "h": [101.0], "l": [99.0], "c": [100.0], "v": [1e4]},
+        index=pd.DatetimeIndex(["2026-06-04T00:00:00Z"]),
+    ).to_parquet(d1_dir / "GAPCOIN.parquet")
+    # 24 hourly settlements across 2026-06-05 summing to +0.005 (+0.5%)
+    june5_hours = pd.date_range("2026-06-05T01:00:00Z", periods=24, freq="1h")
+    pd.DataFrame({"rate": [0.005 / 24.0] * 24}, index=june5_hours).to_parquet(fund_dir / "GAPCOIN.parquet")
+
+    snap_parquet = lpmr.load_real_hl_market_snapshot(
+        root=pq_root,
+        max_bars=1,
+        as_of_utc="2026-06-10T00:00:00Z",
+        include_hl_shadow=False,
+    )
+    _assert_funding_settles(snap_parquet, "parquet_loader_max_bars_1")

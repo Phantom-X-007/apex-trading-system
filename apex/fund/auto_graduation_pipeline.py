@@ -802,7 +802,7 @@ class GraduationEvaluation:
 class GraduationBoardResult:
     """Fleet-wide graduation & exact Decimal capital allocation board result."""
 
-    as_of_utc: str
+    as_of_utc: Optional[str]
     total_capital_usd: Decimal
     total_allocated_usd: Decimal
     unallocated_reserve_usd: Decimal
@@ -1531,6 +1531,7 @@ def _validate_owner_approval(
     if exp_dt is None:
         human_blocks.append("owner_approval_expires_at_invalid")
     elif as_of_dt is None:
+        human_blocks.append("REVIEW_TIMESTAMP_REQUIRED")
         human_blocks.append("owner_approval_as_of_utc_required")
     elif exp_dt <= as_of_dt:
         human_blocks.append("owner_approval_expired")
@@ -1627,8 +1628,10 @@ def evaluate_strategy_graduation(
         if as_of_param_dt is not None:
             review_ts_ms = _utc_dt_to_epoch_ms(as_of_param_dt)
 
-    decision_dt = _epoch_ms_to_utc_dt(record.decision_ts_ms)
-    effective_as_of_dt: Optional[datetime] = as_of_param_dt if as_of_param_dt is not None else decision_dt
+    # H1 fail-closed: NEVER fall back to historical `record.decision_ts_ms` when
+    # `as_of_utc` is omitted; live-capital eligibility strictly requires an explicit
+    # review timestamp (`as_of_utc`) to verify both evidence freshness and non-expiry.
+    effective_as_of_dt: Optional[datetime] = as_of_param_dt
 
     corrupt_reasons, record_cap_usd, record_cap_specified = _validate_record_telemetry(record)
     safe_dd_limit = (
@@ -1899,7 +1902,16 @@ def evaluate_strategy_graduation(
             prereq_blocks.append("forward_days_lt_28")
 
         human_blocks = list(owner_human_blocks)
-        if owner_approved and owner_cap_usd > _ZERO:
+        other_human_blocks = [
+            b for b in human_blocks
+            if b not in ("REVIEW_TIMESTAMP_REQUIRED", "owner_approval_as_of_utc_required")
+        ]
+        if as_of_param_dt is None:
+            if not other_human_blocks:
+                prereq_blocks.append("REVIEW_TIMESTAMP_REQUIRED")
+            elif "REVIEW_TIMESTAMP_REQUIRED" not in human_blocks:
+                human_blocks.append("REVIEW_TIMESTAMP_REQUIRED")
+        if owner_approved and owner_cap_usd > _ZERO and as_of_param_dt is not None:
             passed.extend(owner_passed_gates)
 
         if prereq_blocks:
@@ -1907,7 +1919,7 @@ def evaluate_strategy_graduation(
             decision = GraduationDecision.HOLD
             blocking.extend(prereq_blocks)
             blocking.extend(human_blocks)
-        elif human_blocks or not owner_approved or owner_cap_usd <= _ZERO:
+        elif human_blocks or not owner_approved or owner_cap_usd <= _ZERO or as_of_param_dt is None:
             next_stage = GraduationStage.STAGED_MAINNET_CANDIDATE
             decision = GraduationDecision.AWAITING_OWNER_SIGNOFF
             blocking.extend(human_blocks)
@@ -1961,7 +1973,16 @@ def evaluate_strategy_graduation(
             prereq_blocks.append("forward_days_lt_28")
 
         human_blocks = list(owner_human_blocks)
-        if owner_approved and owner_cap_usd > _ZERO:
+        other_human_blocks = [
+            b for b in human_blocks
+            if b not in ("REVIEW_TIMESTAMP_REQUIRED", "owner_approval_as_of_utc_required")
+        ]
+        if as_of_param_dt is None:
+            if not other_human_blocks:
+                prereq_blocks.append("REVIEW_TIMESTAMP_REQUIRED")
+            elif "REVIEW_TIMESTAMP_REQUIRED" not in human_blocks:
+                human_blocks.append("REVIEW_TIMESTAMP_REQUIRED")
+        if owner_approved and owner_cap_usd > _ZERO and as_of_param_dt is not None:
             passed.extend(owner_passed_gates)
 
         if prereq_blocks:
@@ -1969,7 +1990,7 @@ def evaluate_strategy_graduation(
             decision = GraduationDecision.HOLD
             blocking.extend(prereq_blocks)
             blocking.extend(human_blocks)
-        elif human_blocks or not owner_approved or owner_cap_usd <= _ZERO:
+        elif human_blocks or not owner_approved or owner_cap_usd <= _ZERO or as_of_param_dt is None:
             next_stage = GraduationStage.STAGED_MAINNET_CANDIDATE
             decision = GraduationDecision.AWAITING_OWNER_SIGNOFF
             blocking.extend(human_blocks)
@@ -1989,6 +2010,9 @@ def evaluate_strategy_graduation(
                 )
             else:
                 recommended_weight_cap = min(float(record.target_weight), float(max_sleeve_w))
+
+    blocking = list(dict.fromkeys(blocking))
+    passed = list(dict.fromkeys(passed))
 
     # Hard constitutional assertion: non-LIVE_ALLOCATED NEVER holds real-money capital
     if next_stage != GraduationStage.LIVE_ALLOCATED:
@@ -2113,7 +2137,7 @@ def run_graduation_board(
     total_capital_usd: DecimalLike = DEFAULT_TOTAL_CAPITAL_USD,
     *,
     max_single_sleeve_weight: DecimalLike = DEFAULT_MAX_SINGLE_SLEEVE_WEIGHT,
-    as_of_utc: str = "2026-11-22T00:00:00Z",
+    as_of_utc: Optional[str] = None,
     cusum_slack: float = DEFAULT_CUSUM_SLACK,
     cusum_threshold: float = DEFAULT_CUSUM_THRESHOLD,
     live: bool = False,
@@ -2123,12 +2147,15 @@ def run_graduation_board(
     Guarantees:
       - `live=True` raises `PermissionError`.
       - Rejects duplicate `strategy_id` entries.
+      - Omitting `as_of_utc` (`None`) NEVER falls back to a hardcoded fixed date;
+        every live-capital eligibility check fails closed (`REVIEW_TIMESTAMP_REQUIRED`
+        and `$0.00` allocation).
       - Zero real-money allocation to any unapproved, quarantined, or non-live engine.
       - Exact cent-level conservation:
         `total_allocated_usd + unallocated_reserve_usd == total_capital_usd`.
     """
     assert_paper_shadow_only(live=live)
-    clean_ts = _validate_utc_iso(as_of_utc, "as_of_utc")
+    clean_ts: Optional[str] = _validate_utc_iso(as_of_utc, "as_of_utc") if as_of_utc is not None else None
     total_cap = _parse_usd_decimal(total_capital_usd, "total_capital_usd", allow_zero=True)
     max_sleeve_w = _parse_weight_decimal(max_single_sleeve_weight, "max_single_sleeve_weight")
 
@@ -2750,7 +2777,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
 def build_graduation_pipeline_summary(
     total_capital_usd: DecimalLike = 200_000.0,
     *,
-    as_of_utc: str = "2026-11-22T00:00:00Z",
+    as_of_utc: Optional[str] = None,
     max_single_sleeve_weight: DecimalLike = DEFAULT_MAX_SINGLE_SLEEVE_WEIGHT,
     records: Optional[Sequence[StrategyGraduationRecord]] = None,
     live: bool = False,
@@ -2760,14 +2787,24 @@ def build_graduation_pipeline_summary(
     Evaluates the representative multi-pillar APEX fleet (or supplied `records`)
     across all 7 lifecycle stages, verifies exact `Decimal` capital conservation
     and human-gate enforcement, and seals the payload with a 64-hex SHA-256 digest.
+
+    When caller supplies custom `records` and omits `as_of_utc`, NO hardcoded date
+    is substituted — live-capital eligibility fails closed (`REVIEW_TIMESTAMP_REQUIRED`
+    / `$0.00`). Only the built-in offline representative preview fixture (`records=None`)
+    anchors to `DEFAULT_AS_OF_UTC` when `as_of_utc` is omitted.
     """
     assert_paper_shadow_only(live=live)
-    fleet = tuple(records) if records is not None else build_representative_fleet()
+    if records is None:
+        fleet = build_representative_fleet()
+        effective_as_of: Optional[str] = DEFAULT_AS_OF_UTC if as_of_utc is None else as_of_utc
+    else:
+        fleet = tuple(records)
+        effective_as_of = as_of_utc
     board = run_graduation_board(
         fleet,
         total_capital_usd=total_capital_usd,
         max_single_sleeve_weight=max_single_sleeve_weight,
-        as_of_utc=as_of_utc,
+        as_of_utc=effective_as_of,
         live=False,
     )
 

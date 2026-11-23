@@ -408,7 +408,13 @@ def test_nan_inf_crossed_book_unclosed_and_non_monotonic_timestamp_fail_closed()
     # All returns & equity remain finite and strict RFC-8259 JSON serializable
     encoded = dumps_strict_json(sim)
     assert "NaN" not in encoded and "Infinity" not in encoded
-    assert sim["executed_weights"][55] == 0.0
+    # Finding H5(a): duplicate timestamp on bar 55 MUST produce zero execution (no phantom close
+    # with missing execution price), and bar 56 (first valid monotonic bar) flattens cleanly to 0.0!
+    assert sim["open_exec_deltas"][55] == 0.0
+    assert sim["open_exec_prices"][55] is None
+    assert sim["executed_weights"][55] == sim["executed_weights"][54]
+    assert sim["executed_weights"][56] == 0.0
+    assert all(w == 0.0 for w in sim["executed_weights"][56:])
 
 
 # ---------------------------------------------------------------------------
@@ -852,3 +858,170 @@ def test_regression_finding_h5_full_close_respects_zero_and_partial_opening_dept
     assert sim["open_exec_deltas"][28] < 0.0
     assert sim["executed_weights"][28] == 0.0
     assert sim["pending_reduce_only"] is False
+
+
+# ---------------------------------------------------------------------------
+# 10. Standalone Audit A2 Clearance Regression Tests (Findings H4 & H5)
+# ---------------------------------------------------------------------------
+def test_audit_a2_h4_cached_timely_signals_suppressed_when_source_bar_invalid() -> None:
+    """Audit A2 Finding H4: When cached/precomputed signals are passed into simulation,
+    full source-bar validation (`high_px`, `low_px`, `open_px`, `close_px`, `volume_usd`,
+    `low <= high`, etc.) MUST run FIRST — rejecting bar 24 with `high_px = NaN` (or
+    inverted `low > high` / non-finite volume) MUST suppress the cached target completely
+    (zero fill at bar 25) while keeping the arrival gate intact."""
+    cfg = IntradayBreadthConfig(edge_to_cost_ratio=1.1, min_rebalance_delta=0.05)
+    timely_bars = _make_timely_impulse_bars(n_warmup=24, tail_bars=5)
+    cached_timely_signals = combine_intraday_signals_causal(timely_bars, cfg)
+
+    # Confirm baseline timely feed fills long at bar 25
+    sim_ok = simulate_intraday_breadth_engine(
+        timely_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=cached_timely_signals
+    )
+    assert sim_ok["open_exec_deltas"][25] > 0.20
+    assert sim_ok["executed_weights"][25] > 0.20
+
+    # Corrupt actual source bar 24 in multiple ways while passing the cached timely signals
+    b24 = timely_bars[24]
+    corrupt_overrides = [
+        {"high_px": float("nan")},
+        {"low_px": b24.high_px + 10.0},
+        {"volume_usd": float("nan")},
+        {"bid_px": b24.ask_px + 5.0},
+    ]
+    for overrides in corrupt_overrides:
+        bad_bars = list(timely_bars)
+        bad_bars[24] = IntradayBar(**{**b24.__dict__, **overrides})
+
+        sim_cached = simulate_intraday_breadth_engine(
+            bad_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=cached_timely_signals
+        )
+        sim_recomp = simulate_intraday_breadth_engine(
+            bad_bars, cfg=cfg, starting_capital_usd=200_000.0
+        )
+        for res in (sim_cached, sim_recomp):
+            assert res["open_exec_deltas"][25] == 0.0
+            assert res["executed_weights"][25] == 0.0
+            assert res["open_exec_prices"][25] is None
+            dumps_strict_json(res)
+
+    # Arrival gate stays intact alongside source-bar validation: delayed valid bar 24 defers to bar 26
+    delayed_bars = list(timely_bars)
+    delayed_bars[24] = IntradayBar(**{**b24.__dict__, "arrival_ts_ms": timely_bars[25].bar_open_ts_ms + 500})
+    delayed_bars[25] = IntradayBar(
+        **{**timely_bars[25].__dict__, "arrival_ts_ms": timely_bars[26].bar_open_ts_ms + 500}
+    )
+    sim_del = simulate_intraday_breadth_engine(
+        delayed_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=cached_timely_signals
+    )
+    assert sim_del["open_exec_deltas"][25] == 0.0
+    assert sim_del["open_exec_deltas"][26] > 0.20
+
+
+def test_audit_a2_h5_duplicate_ts_sub_min_notional_and_non_overridable_pending_close() -> None:
+    """Audit A2 Finding H5 — all 3 sub-cases:
+      (a) Duplicate/invalid timestamp while holding a position -> ZERO execution on that bar
+          (position preserved, no phantom close with missing execution price), then closes
+          cleanly through the standard execution path on the next valid bar;
+      (b) $20 bid depth at 25% participation = $5 < $10 min notional -> ZERO partial fill
+          (rejected as sub-min-notional, position carried forward);
+      (c) Zero-depth close CANNOT be overwritten/superseded by a subsequent opening long OR
+          short signal until the pending close actually executes."""
+    cfg = IntradayBreadthConfig(
+        edge_to_cost_ratio=1.1,
+        min_rebalance_delta=0.05,
+        max_depth_participation=0.25,
+        min_order_usd=10.0,
+    )
+    base_bars = _make_timely_impulse_bars(n_warmup=24, tail_bars=5)
+    base_sigs = list(combine_intraday_signals_causal(base_bars, cfg))
+
+    # --- Sub-case (a): Duplicate timestamp on bar 26 while holding open long from bar 25 ---
+    dup_bars = list(base_bars)
+    dup_bars[26] = IntradayBar(**{**dup_bars[26].__dict__, "bar_open_ts_ms": dup_bars[25].bar_open_ts_ms})
+    sim_dup = simulate_intraday_breadth_engine(dup_bars, cfg=cfg, starting_capital_usd=200_000.0)
+    entry_w_dup = sim_dup["executed_weights"][25]
+    assert entry_w_dup > 0.20
+    # Bar 26 duplicate timestamp: ZERO execution, position preserved, NO missing-price close!
+    assert sim_dup["open_exec_deltas"][26] == 0.0
+    assert sim_dup["open_exec_prices"][26] is None
+    assert sim_dup["executed_weights"][26] == pytest.approx(entry_w_dup, abs=1e-6)
+    assert sim_dup["rejected_orders"] >= 1
+    # Bar 27 valid monotonic timestamp + ample depth: pending sticky halt flatten executes at real quote!
+    assert sim_dup["open_exec_deltas"][27] == pytest.approx(-entry_w_dup, abs=1e-6)
+    assert sim_dup["open_exec_prices"][27] is not None and sim_dup["open_exec_prices"][27] > 0.0
+    assert sim_dup["executed_weights"][27] == 0.0
+    assert sim_dup["pending_reduce_only"] is False
+
+    # --- Sub-case (b): $20 bid depth * 25% participation = $5 < $10 min notional -> ZERO partial fill ---
+    sigs_close = list(base_sigs)
+    for idx in (25, 26, 27, 28):
+        sigs_close[idx] = ibe.CombinedIntradaySignal(
+            **{**sigs_close[idx].__dict__, "target_weight": 0.0, "proposed_weight": 0.0, "status": "TIME_EXIT_FLAT"}
+        )
+    sub_min_bars = list(base_bars)
+    sub_min_bars[26] = IntradayBar(**{**sub_min_bars[26].__dict__, "open_bid_depth_usd": 20.0})
+    sub_min_bars[27] = IntradayBar(**{**sub_min_bars[27].__dict__, "open_bid_depth_usd": 400_000.0})
+    sim_sub = simulate_intraday_breadth_engine(
+        sub_min_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=sigs_close
+    )
+    entry_w_sub = sim_sub["executed_weights"][25]
+    assert entry_w_sub > 0.20
+    # Bar 26 ($5 max fill < $10 min notional): REJECTED with strictly ZERO fill and ZERO partial_fills!
+    assert sim_sub["open_exec_deltas"][26] == 0.0
+    assert sim_sub["open_exec_prices"][26] is None
+    assert sim_sub["executed_weights"][26] == pytest.approx(entry_w_sub, abs=1e-6)
+    assert sim_sub["partial_fills"] == 0
+    assert sim_sub["rejected_orders"] >= 1
+    # Bar 27 ($400k bid depth): pending close finishes cleanly to 0.0!
+    assert sim_sub["open_exec_deltas"][27] == pytest.approx(-entry_w_sub, abs=1e-6)
+    assert sim_sub["executed_weights"][27] == 0.0
+    assert sim_sub["pending_reduce_only"] is False
+
+    # --- Sub-case (c): Zero-depth close CANNOT be overwritten by newer long (+0.35) OR short (-0.25) signal ---
+    for new_open_w in (0.35, -0.25):
+        sigs_override = list(base_sigs)
+        # Bar 25 requests full close (target=0.0) arriving at bar 26 open (where bid depth == $0)
+        sigs_override[25] = ibe.CombinedIntradaySignal(
+            **{**sigs_override[25].__dict__, "target_weight": 0.0, "proposed_weight": 0.0, "status": "TIME_EXIT_FLAT"}
+        )
+        # Bar 26 emits a brand-new opening signal BEFORE the pending close executed!
+        sigs_override[26] = ibe.CombinedIntradaySignal(
+            **{
+                **sigs_override[26].__dict__,
+                "target_weight": new_open_w,
+                "proposed_weight": new_open_w,
+                "status": "REBALANCE_EXECUTED",
+            }
+        )
+        sigs_override[27] = ibe.CombinedIntradaySignal(
+            **{
+                **sigs_override[27].__dict__,
+                "target_weight": new_open_w,
+                "proposed_weight": new_open_w,
+                "status": "REBALANCE_EXECUTED",
+            }
+        )
+
+        override_bars = list(base_bars)
+        override_bars[26] = IntradayBar(**{**override_bars[26].__dict__, "open_bid_depth_usd": 0.0})
+        override_bars[27] = IntradayBar(
+            **{**override_bars[27].__dict__, "open_bid_depth_usd": 400_000.0, "open_ask_depth_usd": 400_000.0}
+        )
+        override_bars[28] = IntradayBar(
+            **{**override_bars[28].__dict__, "open_bid_depth_usd": 400_000.0, "open_ask_depth_usd": 400_000.0}
+        )
+
+        sim_ov = simulate_intraday_breadth_engine(
+            override_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=sigs_override
+        )
+        entry_w_ov = sim_ov["executed_weights"][25]
+        assert entry_w_ov > 0.20
+        # Bar 26 ($0 bid depth): zero fill, position carried forward
+        assert sim_ov["open_exec_deltas"][26] == 0.0
+        assert sim_ov["executed_weights"][26] == pytest.approx(entry_w_ov, abs=1e-6)
+        # Bar 27: MUST execute the pending reduce-only close to 0.0 (NOT overwritten by +0.35 or -0.25!)
+        assert sim_ov["open_exec_deltas"][27] == pytest.approx(-entry_w_ov, abs=1e-6)
+        assert sim_ov["executed_weights"][27] == 0.0
+        # Only AFTER bar 27 completes the pending close can bar 28 open the new position!
+        assert sim_ov["executed_weights"][28] == pytest.approx(new_open_w, abs=1e-4)
+        assert sim_ov["pending_reduce_only"] is False

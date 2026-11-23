@@ -950,6 +950,43 @@ def allocate_protocol_capped_weights(
 # 5. Canonical Contract Identity & Strictly Causal Signal Scoring Engine
 # ---------------------------------------------------------------------------
 _MATURITY_DERIVED_TOLERANCE_MS: int = 60_000
+_MATURITY_DTM_CONFLICT_TOL_DAYS: float = 0.25
+
+
+def _resolve_effective_dtm_days(
+    bar: ImpliedFundingBar,
+    cid: Optional["_ContractIdentity"] = None,
+) -> Tuple[Optional[float], Optional[str]]:
+    """Derive effective `days_to_maturity` strictly from explicit `maturity_ts_ms` when bound.
+
+    Finding H7: Whenever an explicit `maturity_ts_ms` is bound on the bar/contract,
+    derive `days_to_maturity` strictly from `(maturity_ts_ms - event_ts_ms) / 86_400_000.0`
+    and fail-closed reject (`REJECT_CONTRACT_MISMATCH`) any bar whose supplied
+    `days_to_maturity` materially conflicts with the bound expiry (`> 0.25` days)
+    or where `maturity_ts_ms <= event_ts_ms`.
+    """
+    if not _is_finite_real(bar.days_to_maturity) or float(bar.days_to_maturity) <= 0.0:
+        return (None, "REJECT_INVALID")
+
+    bound_mat_ts: Optional[int] = None
+    if bar.maturity_ts_ms is not None:
+        if isinstance(bar.maturity_ts_ms, bool) or not isinstance(bar.maturity_ts_ms, int) or bar.maturity_ts_ms <= 0:
+            return (None, "REJECT_INVALID_TIMESTAMP")
+        bound_mat_ts = int(bar.maturity_ts_ms)
+    elif cid is not None and cid.maturity_explicit:
+        bound_mat_ts = int(cid.maturity_ts_ms)
+
+    if bound_mat_ts is not None:
+        if isinstance(bar.event_ts_ms, bool) or not isinstance(bar.event_ts_ms, int) or bar.event_ts_ms <= 0:
+            return (None, "REJECT_INVALID_TIMESTAMP")
+        derived_dtm = (float(bound_mat_ts) - float(bar.event_ts_ms)) / 86_400_000.0
+        if not math.isfinite(derived_dtm) or derived_dtm <= 0.0:
+            return (None, "REJECT_CONTRACT_MISMATCH")
+        if abs(float(bar.days_to_maturity) - derived_dtm) > _MATURITY_DTM_CONFLICT_TOL_DAYS:
+            return (None, "REJECT_CONTRACT_MISMATCH")
+        return (derived_dtm, None)
+
+    return (float(bar.days_to_maturity), None)
 
 
 def _market_series_base(market_id_norm: str) -> str:
@@ -1061,6 +1098,7 @@ def _check_contract_alignment(
     active_market_id: Optional[str],
     open_contract_id: Optional[_ContractIdentity],
     prev_dtm: Optional[float],
+    effective_dtm: Optional[float] = None,
 ) -> Tuple[Optional[str], bool]:
     """Validate single-market series & open-contract identity alignment.
 
@@ -1072,10 +1110,11 @@ def _check_contract_alignment(
     if active_series_family is not None and cid.series_family() != active_series_family:
         return ("REJECT_MARKET_MISMATCH", False)
 
+    cur_dtm = float(effective_dtm) if effective_dtm is not None else float(bar.days_to_maturity)
     is_forward_roll = (
         prev_dtm is not None
         and prev_dtm <= 1.0 + 1.0e-6
-        and float(bar.days_to_maturity) > prev_dtm + 1.0
+        and cur_dtm > prev_dtm + 1.0
     )
 
     if open_contract_id is not None:
@@ -1172,8 +1211,12 @@ def _validate_bar_causal(
         return "REJECT_INVALID_TELEMETRY"
     if bar.protocol_health_score is not None and not _is_finite_real(bar.protocol_health_score):
         return "REJECT_INVALID_TELEMETRY"
-    if _extract_contract_identity(bar) is None:
+    cid = _extract_contract_identity(bar)
+    if cid is None:
         return "REJECT_INVALID"
+    _eff_dtm, dtm_err = _resolve_effective_dtm_days(bar, cid)
+    if dtm_err is not None:
+        return dtm_err
     return None
 
 
@@ -1266,6 +1309,10 @@ def score_implied_funding_arb_causal(
             continue
 
         cid = cid_pre
+        eff_dtm, dtm_err = _resolve_effective_dtm_days(bar, cid)
+        if dtm_err is not None or eff_dtm is None:
+            signals.append(_flat_signal(bar, dec_ts, dtm_err or "REJECT_CONTRACT_MISMATCH", guard_triggered=True))
+            continue
         align_err, is_valid_roll = _check_contract_alignment(
             cid,
             bar,
@@ -1273,6 +1320,7 @@ def score_implied_funding_arb_causal(
             active_market_id=active_market_id,
             open_contract_id=open_contract_id,
             prev_dtm=prev_dtm,
+            effective_dtm=eff_dtm,
         )
         if align_err is not None:
             # H7 fail-closed: foreign market / mismatched contract identity MUST NOT update
@@ -1291,7 +1339,7 @@ def score_implied_funding_arb_causal(
             prev_weight = 0.0
             prev_entry_implied_apr = None
             open_contract_id = None
-        prev_dtm = float(bar.days_to_maturity)
+        prev_dtm = eff_dtm
 
         # Valid closed-bar observation -> update causal clock, settlement dedupe & funding state strictly at <= t
         c_skey = cid.settlement_key()
@@ -1304,7 +1352,7 @@ def score_implied_funding_arb_causal(
         fc = forecaster.evaluate(
             oi_zscore=float(bar.oi_zscore),
             basis_ann=float(bar.basis_ann),
-            horizon_days=float(bar.days_to_maturity),
+            horizon_days=eff_dtm,
             funding_interval_hours=float(bar.funding_interval_hours),
             mean_reversion_halflife_days=config.mean_reversion_halflife_days,
             structural_anchor_apr=config.structural_anchor_apr,
@@ -1335,7 +1383,7 @@ def score_implied_funding_arb_causal(
                     implied_apr=float(bar.implied_apr),
                     forecast_apr=float(fc["forecast_apr"]),
                     uncertainty_apr=float(fc["uncertainty_apr"]),
-                    days_to_maturity=float(bar.days_to_maturity),
+                    days_to_maturity=eff_dtm,
                     guard_triggered=True,
                     regime=str(fc["regime"]),
                 )
@@ -1347,7 +1395,7 @@ def score_implied_funding_arb_causal(
             continue
 
         # 2. Mandatory maturity-roll buffer (strictly flat inside final 24h settlement cliff)
-        hours_to_mat = float(bar.days_to_maturity) * 24.0
+        hours_to_mat = eff_dtm * 24.0
         if hours_to_mat <= config.maturity_roll_buffer_hours:
             signals.append(
                 _flat_signal(
@@ -1357,7 +1405,7 @@ def score_implied_funding_arb_causal(
                     implied_apr=float(bar.implied_apr),
                     forecast_apr=float(fc["forecast_apr"]),
                     uncertainty_apr=float(fc["uncertainty_apr"]),
-                    days_to_maturity=float(bar.days_to_maturity),
+                    days_to_maturity=eff_dtm,
                     maturity_cliff_blocked=True,
                     regime=str(fc["regime"]),
                 )
@@ -1378,7 +1426,7 @@ def score_implied_funding_arb_causal(
                     implied_apr=float(bar.implied_apr),
                     forecast_apr=float(fc["forecast_apr"]),
                     uncertainty_apr=float(fc["uncertainty_apr"]),
-                    days_to_maturity=float(bar.days_to_maturity),
+                    days_to_maturity=eff_dtm,
                     regime=str(fc["regime"]),
                 )
             )
@@ -1400,7 +1448,7 @@ def score_implied_funding_arb_causal(
 
         pricing_recv = price_pt_yt_and_swap(
             implied_apr=float(bar.implied_apr),
-            days_to_maturity=float(bar.days_to_maturity),
+            days_to_maturity=eff_dtm,
             notional_usd=100_000.0,
             entry_fixed_apr=float(bar.implied_apr),
             receive_fixed=True,
@@ -1538,7 +1586,7 @@ def score_implied_funding_arb_causal(
                 yt_price=_clean_float(float(pricing_recv["yt_price"]), 8),
                 yt_theta_daily=_clean_float(float(pricing_recv["yt_theta_daily"]), 8),
                 dv01_per_100k_usd=_clean_float(float(pricing_recv["dv01_usd"]), 6),
-                days_to_maturity=_clean_float(float(bar.days_to_maturity), 6),
+                days_to_maturity=_clean_float(eff_dtm, 6),
                 hours_to_maturity=_clean_float(hours_to_mat, 4),
                 maturity_cliff_blocked=False,
                 guard_triggered=False,
@@ -1893,6 +1941,7 @@ def simulate_implied_funding_arb(
     last_valid_dv01 = 0.0
     active_trade_cum_pnl = 0.0
     last_valid_bar: Optional[ImpliedFundingBar] = None
+    last_valid_eff_dtm: Optional[float] = None
     last_signal_target_w = 0.0
 
     gross_returns: List[float] = []
@@ -1937,26 +1986,31 @@ def simulate_implied_funding_arb(
         # MUST NOT touch MTM, carry, PV, or booked contract principal.
         cid = _extract_contract_identity(bar)
         sim_reject_reason: Optional[str] = sig.action if sig.action.startswith("REJECT_") else None
+        eff_dtm_sim: Optional[float] = None
         is_valid_roll = False
         if sim_reject_reason is None:
             if cid is None:
                 sim_reject_reason = "REJECT_INVALID"
             else:
-                prev_dtm_sim = float(last_valid_bar.days_to_maturity) if last_valid_bar is not None else None
-                align_err_sim, is_valid_roll = _check_contract_alignment(
-                    cid,
-                    bar,
-                    active_series_family=active_series_family,
-                    active_market_id=active_market_id,
-                    open_contract_id=open_contract_id if held_notional > 1.0e-9 else None,
-                    prev_dtm=prev_dtm_sim,
-                )
-                if align_err_sim is not None:
-                    sim_reject_reason = align_err_sim
+                eff_dtm_sim, dtm_err_sim = _resolve_effective_dtm_days(bar, cid)
+                if dtm_err_sim is not None or eff_dtm_sim is None:
+                    sim_reject_reason = dtm_err_sim or "REJECT_CONTRACT_MISMATCH"
                 else:
-                    s_key_sim = cid.settlement_key()
-                    if bar.event_ts_ms in seen_settlements_by_contract.get(s_key_sim, ()):
-                        sim_reject_reason = "REJECT_DUPLICATE_TS"
+                    align_err_sim, is_valid_roll = _check_contract_alignment(
+                        cid,
+                        bar,
+                        active_series_family=active_series_family,
+                        active_market_id=active_market_id,
+                        open_contract_id=open_contract_id if held_notional > 1.0e-9 else None,
+                        prev_dtm=last_valid_eff_dtm,
+                        effective_dtm=eff_dtm_sim,
+                    )
+                    if align_err_sim is not None:
+                        sim_reject_reason = align_err_sim
+                    else:
+                        s_key_sim = cid.settlement_key()
+                        if bar.event_ts_ms in seen_settlements_by_contract.get(s_key_sim, ()):
+                            sim_reject_reason = "REJECT_DUPLICATE_TS"
 
         if sim_reject_reason is not None:
             rejected_observations += 1
@@ -1975,7 +2029,7 @@ def simulate_implied_funding_arb(
             equity_curve.append(_quantize_usd(equity))
             continue
 
-        assert cid is not None
+        assert cid is not None and eff_dtm_sim is not None
         if active_series_family is None:
             active_series_family = cid.series_family()
         if active_market_id is None or is_valid_roll:
@@ -2000,7 +2054,7 @@ def simulate_implied_funding_arb(
         ):
             dt_years = float(bar.bar_hours) / HOURS_PER_YEAR
             r_real_ann = annualize_funding_rate(float(bar.realized_funding_1h), float(bar.funding_interval_hours))
-            tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
+            tau_now = eff_dtm_sim / DAYS_PER_YEAR
 
             # Detect legitimate post-expiry maturity roll strictly when open contract expired in calendar time
             is_expired_roll = is_valid_roll and (int(bar.event_ts_ms) >= open_contract_id.maturity_ts_ms)
@@ -2215,7 +2269,7 @@ def simulate_implied_funding_arb(
                                     / max(new_notional_abs, 1.0e-9)
                                 )
                                 sign_pos = 1.0 if new_notional_signed > 0.0 else -1.0
-                                tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
+                                tau_now = eff_dtm_sim / DAYS_PER_YEAR
                                 prev_pv = sign_pos * new_notional_abs * (entry_fixed_apr - float(bar.implied_apr)) * tau_now
                             else:
                                 # Partial reduction scales remaining PV strictly by booked principal ratio
@@ -2223,7 +2277,7 @@ def simulate_implied_funding_arb(
                                 prev_pv *= scale_rem
                             contract_notional = new_notional_signed
                             held_notional = new_notional_abs
-                            tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
+                            tau_now = eff_dtm_sim / DAYS_PER_YEAR
                             current_pv = prev_pv
                             current_dv01 = held_notional * tau_now * 1.0e-4
                             last_valid_dv01 = current_dv01
@@ -2232,6 +2286,7 @@ def simulate_implied_funding_arb(
                         total_trades += 1
 
         last_valid_bar = bar
+        last_valid_eff_dtm = eff_dtm_sim
         last_signal_target_w = desired_w
 
         bar_net_usd = bar_gross_usd - bar_cost_usd

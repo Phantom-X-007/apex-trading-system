@@ -2607,6 +2607,7 @@ def make_synthetic_oracle_mark_series(
       - Adversarial Stale-Oracle Freeze traps (`oracle_age_s > 45 s`) and
         Cross-Spot Dispersion manipulation spikes (`> 80 bp`) to prove fail-closed veto.
     """
+    funding_interval_h = _resolve_canonical_funding_interval_h(venue)
     rng = _DeterministicStream(seed)
     bars: List[OracleMarkBar] = []
     base_ts_ms = 1_735_689_600_000  # 2025-01-01T00:00:00Z
@@ -2776,8 +2777,8 @@ def make_synthetic_oracle_mark_series(
                 oracle_px=round(oracle_px, 4),
                 spot_venues_px=spot_venues,
                 oracle_age_s=round(oracle_age_s, 3),
-                funding_rate=round(funding_1h, 8),
-                funding_interval_h=1,
+                funding_rate=round(funding_1h * float(funding_interval_h), 8),
+                funding_interval_h=funding_interval_h,
                 liquidation_vol_usd=round(liq_vol, 2),
                 total_vol_usd=round(tot_vol, 2),
                 available_depth_usd=round(depth_usd, 2),

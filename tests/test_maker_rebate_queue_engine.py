@@ -491,6 +491,8 @@ def test_fifo_queue_fills_no_mid_fills_and_realistic_adverse_selection():
         bid_queue_ahead_usd=60_000.0,
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=3_000.0,
+        intrabar_low_px=2_990.0,
+        intrabar_high_px=3_010.0,
         venue="hyperliquid_vip",
     )
     assert fill_flat.bid_filled and fill_flat.ask_filled
@@ -517,6 +519,7 @@ def test_fifo_queue_fills_no_mid_fills_and_realistic_adverse_selection():
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=2_970.0,
         intrabar_low_px=2_965.0,
+        intrabar_high_px=3_002.0,
         venue="hyperliquid_vip",
     )
     fill_calm_bid = simulate_queue_fill_step(
@@ -526,6 +529,8 @@ def test_fifo_queue_fills_no_mid_fills_and_realistic_adverse_selection():
         bid_queue_ahead_usd=60_000.0,
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=3_000.0,
+        intrabar_low_px=2_990.0,
+        intrabar_high_px=3_002.0,
         venue="hyperliquid_vip",
     )
     assert fill_adverse.adverse_selection_markout_bp > fill_calm_bid.adverse_selection_markout_bp
@@ -539,6 +544,8 @@ def test_fifo_queue_fills_no_mid_fills_and_realistic_adverse_selection():
         bid_queue_ahead_usd=60_000.0,
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=3_000.0,
+        intrabar_low_px=2_990.0,
+        intrabar_high_px=3_010.0,
         latency_ms=5.0,
     )
     slow = simulate_queue_fill_step(
@@ -548,6 +555,8 @@ def test_fifo_queue_fills_no_mid_fills_and_realistic_adverse_selection():
         bid_queue_ahead_usd=60_000.0,
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=3_000.0,
+        intrabar_low_px=2_990.0,
+        intrabar_high_px=3_010.0,
         latency_ms=120.0,
     )
     assert fast.cancel_before_sweep_prob > slow.cancel_before_sweep_prob
@@ -874,6 +883,8 @@ def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fi
         bid_queue_ahead_usd=60_000.0,
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=2_550.0,
+        intrabar_low_px=2_550.0,
+        intrabar_high_px=3_002.0,
         cfg=uncancelled_cfg,
         latency_ms=35.0,
     )
@@ -884,6 +895,8 @@ def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fi
         bid_queue_ahead_usd=60_000.0,
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=2_550.0,
+        intrabar_low_px=2_550.0,
+        intrabar_high_px=3_002.0,
         cfg=cfg,
         latency_ms=35.0,
         cancel_send_ms=1_000,
@@ -896,6 +909,8 @@ def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fi
         bid_queue_ahead_usd=60_000.0,
         ask_queue_ahead_usd=60_000.0,
         post_fill_mid_px=2_550.0,
+        intrabar_low_px=2_550.0,
+        intrabar_high_px=3_002.0,
         cfg=cfg,
         latency_ms=35.0,
         cancel_send_ms=1_000,
@@ -1180,3 +1195,92 @@ def test_regression_finding_h3_unreached_quote_fills_zero_and_partial_overlap_bo
             intrabar_low_px=3_005.0,
             intrabar_high_px=2_995.0,
         )
+
+
+def test_audit_a2_h3_omitted_intrabar_range_fails_closed_with_zero_fifo_fill():
+    """Audit A2 Finding H3: Omitting `intrabar_low_px` for a resting bid OR omitting
+    `intrabar_high_px` for a resting ask MUST fail closed and book strictly $0.00 FIFO fill
+    (never assuming price reached the resting quote without explicit trade-range evidence)."""
+    from dataclasses import replace as dc_replace
+
+    bids, asks = _sample_book(mid=3_000.0, half_spread=1.2, tick=0.01)
+    base_quote = compute_post_only_quotes_causal(
+        bids,
+        asks,
+        inventory_usd=0.0,
+        max_inventory_usd=60_000.0,
+        quote_size_usd=20_000.0,
+        vpin=0.22,
+        hawkes_intensity=0.18,
+        venue="hyperliquid_vip",
+        tick_size=0.01,
+    )
+    quote = dc_replace(base_quote, quote_bid_px=2_998.59)
+    assert quote.bid_active and quote.ask_active
+    assert quote.quote_bid_px == pytest.approx(2_998.59)
+
+    # 1. Exact Audit A2 H3 repro: bid=2998.59, $500k aggressive sell vol, intrabar_low_px=None -> $0.00 fill!
+    no_low = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=500_000.0,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        post_fill_mid_px=3_000.0,
+        intrabar_low_px=None,
+        intrabar_high_px=3_010.0,
+        venue="hyperliquid_vip",
+    )
+    assert no_low.bid_filled is False
+    assert no_low.bid_fill_px is None
+    assert no_low.bid_fill_qty == 0.0
+    assert no_low.bid_fill_usd == 0.0
+    assert no_low.bid_fill_prob == 0.0
+    assert no_low.total_fill_usd == 0.0
+
+    # 2. Symmetric ask case: $500k aggressive buy vol, intrabar_high_px=None -> $0.00 fill!
+    no_high = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=500_000.0,
+        agg_sell_vol_usd=0.0,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        post_fill_mid_px=3_000.0,
+        intrabar_low_px=2_990.0,
+        intrabar_high_px=None,
+        venue="hyperliquid_vip",
+    )
+    assert no_high.ask_filled is False
+    assert no_high.ask_fill_px is None
+    assert no_high.ask_fill_qty == 0.0
+    assert no_high.ask_fill_usd == 0.0
+    assert no_high.ask_fill_prob == 0.0
+    assert no_high.total_fill_usd == 0.0
+
+    # 3. Both omitted on two-sided aggressive flow -> strictly $0.00 total fill!
+    neither = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=500_000.0,
+        agg_sell_vol_usd=500_000.0,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        post_fill_mid_px=3_000.0,
+        venue="hyperliquid_vip",
+    )
+    assert neither.bid_filled is False and neither.ask_filled is False
+    assert neither.total_fill_usd == 0.0
+
+    # 4. Partial range isolation: only intrabar_high_px supplied -> ask fills, bid strictly $0.00
+    only_high = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=500_000.0,
+        agg_sell_vol_usd=500_000.0,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        post_fill_mid_px=3_005.0,
+        intrabar_low_px=None,
+        intrabar_high_px=3_015.0,
+        venue="hyperliquid_vip",
+    )
+    assert only_high.bid_filled is False and only_high.bid_fill_usd == 0.0
+    assert only_high.ask_filled is True and only_high.ask_fill_usd > 0.0

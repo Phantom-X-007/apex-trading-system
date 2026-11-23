@@ -2156,10 +2156,14 @@ def simulate_queue_fill_step(
     Never fills at mid and never grants fantasy 100% passive fills:
       - Passive fills occur strictly at `quote.quote_bid_px` / `quote.quote_ask_px`.
       - Strict price-reach qualification BEFORE FIFO queue depletion:
-          * Resting BUY/bid at `quote_px` can ONLY fill if `intrabar_low_px <= quote_px`
-            (if `intrabar_low_px > quote_px`, price-qualified flow is strictly `0.0`).
-          * Resting SELL/ask at `quote_px` can ONLY fill if `intrabar_high_px >= quote_px`
-            (if `intrabar_high_px < quote_px`, price-qualified flow is strictly `0.0`).
+          * Resting BUY/bid at `quote_px` can ONLY fill if `intrabar_low_px` is
+            explicitly supplied AND `intrabar_low_px <= quote_px` (omitting
+            `intrabar_low_px` or `intrabar_low_px > quote_px` fails closed with
+            price-qualified flow strictly `0.0`).
+          * Resting SELL/ask at `quote_px` can ONLY fill if `intrabar_high_px` is
+            explicitly supplied AND `intrabar_high_px >= quote_px` (omitting
+            `intrabar_high_px` or `intrabar_high_px < quote_px` fails closed with
+            price-qualified flow strictly `0.0`).
           * When the traded range partially overlaps or crosses `quote_px`, price-qualified
             aggressive flow is conservatively bounded by the tick-inclusive fraction of
             the traded price range reaching at or through `quote_px` rather than assuming
@@ -2304,10 +2308,11 @@ def simulate_queue_fill_step(
             eff_q_ahead = queue_ahead * (1.0 + 0.45 * max(0.0, distance_behind_bp))
 
         # Strict price-reach qualification BEFORE FIFO queue depletion (Finding H3):
-        # Resting bid can ONLY fill when trade_low <= quote_px; resting ask can ONLY fill
-        # when trade_high >= quote_px. When the bar's trade range partially overlaps
-        # `quote_px`, bound price-qualified flow conservatively by the tick-inclusive
-        # fraction of the trade range reaching at or through `quote_px`.
+        # Resting bid can ONLY fill when trade_low is explicitly supplied and
+        # trade_low <= quote_px; resting ask can ONLY fill when trade_high is
+        # explicitly supplied and trade_high >= quote_px. Omitting trade-range
+        # evidence (`intrabar_low_px=None` for bid, `intrabar_high_px=None` for ask)
+        # MUST fail closed (`price_qual_frac = 0.0`, strictly $0.00 FIFO fill).
         tick_span = max(float(quote.tick_size), _EPS)
         if is_bid:
             if lo_px is not None:
@@ -2322,7 +2327,7 @@ def simulate_queue_fill_step(
                         total_span = max(0.0, ref_hi - lo_px) + tick_span
                         price_qual_frac = min(1.0, overlap_span / max(total_span, _EPS))
             else:
-                price_qual_frac = 1.0
+                price_qual_frac = 0.0
         else:
             if hi_px is not None:
                 if hi_px < quote_px:
@@ -2336,7 +2341,7 @@ def simulate_queue_fill_step(
                         total_span = max(0.0, hi_px - ref_lo) + tick_span
                         price_qual_frac = min(1.0, overlap_span / max(total_span, _EPS))
             else:
-                price_qual_frac = 1.0
+                price_qual_frac = 0.0
 
         qualified_agg_vol = agg_vol * price_qual_frac
 

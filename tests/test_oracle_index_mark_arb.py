@@ -992,3 +992,40 @@ def test_regression_finding_m3_rejects_bool_funding_interval_and_resolves_canoni
     unknown_explicit = dict(base_mapping, venue="unknown_dex_xyz", funding_interval_h=8)
     coerced_unk = oma._coerce_bar(unknown_explicit)
     assert coerced_unk.funding_interval_h == 8
+
+
+def test_audit_a2_m3_synthetic_series_resolves_canonical_funding_interval_and_scales_rate() -> None:
+    """Audit A2 Finding M3: `make_synthetic_oracle_mark_series(..., venue=...)` MUST resolve
+    `funding_interval_h = _resolve_canonical_funding_interval_h(venue)` (`8` for Binance/OKX/Bybit,
+    `1` for Hyperliquid) and convert the generated hourly funding rate to a per-settlement rate
+    (`hourly_rate * interval_h`) before constructing each bar."""
+    bars_bin = make_synthetic_oracle_mark_series(n_bars=96, venue="binance", seed=20261122)
+    bars_hl = make_synthetic_oracle_mark_series(n_bars=96, venue="hyperliquid", seed=20261122)
+
+    assert len(bars_bin) == 96
+    assert len(bars_hl) == 96
+    for b_bin, b_hl in zip(bars_bin, bars_hl):
+        assert b_bin.venue == "binance"
+        assert b_bin.funding_interval_h == 8
+        assert b_hl.venue == "hyperliquid"
+        assert b_hl.funding_interval_h == 1
+        # Per-settlement 8h rate == 8 * 1h rate, so annualized & per-bar funding rates match!
+        assert b_bin.funding_rate == pytest.approx(b_hl.funding_rate * 8.0, abs=1e-7)
+        assert annualize_funding_rate(b_bin.funding_rate, b_bin.funding_interval_h) == pytest.approx(
+            annualize_funding_rate(b_hl.funding_rate, b_hl.funding_interval_h),
+            abs=1e-3,
+        )
+        assert funding_rate_per_bar(
+            b_bin.funding_rate, b_bin.funding_interval_h, b_bin.bar_hours
+        ) == pytest.approx(
+            funding_rate_per_bar(b_hl.funding_rate, b_hl.funding_interval_h, b_hl.bar_hours),
+            abs=1e-7,
+        )
+
+    # Also verify OKX/Bybit resolve 8h canonical clock and unknown venue fails closed
+    for v_8h in ("okx", "bybit"):
+        v_bars = make_synthetic_oracle_mark_series(n_bars=24, venue=v_8h, seed=7)
+        assert all(b.funding_interval_h == 8 for b in v_bars)
+
+    with pytest.raises(ValueError, match="unknown venue"):
+        make_synthetic_oracle_mark_series(n_bars=24, venue="unknown_dex_xyz")
