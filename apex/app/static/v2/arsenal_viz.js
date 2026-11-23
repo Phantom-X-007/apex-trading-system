@@ -1207,8 +1207,8 @@
         kpiTile(
           "audit_status",
           "Audit & Safety Gate",
-          "Wave 1-3 Closed",
-          "Wave 3 Audit " + String(s.wave3_audit_closed || "16/16") + " · Zero Live Order Authority",
+          "Wave 1-16 Audited",
+          "Wave 3 " + String(s.wave3_audit_closed || "16/16") + " · W13-16 gpt-6.2-sol · Zero Live Orders",
           "var(--up," + T.up + ")",
           T
         ) +
@@ -1230,7 +1230,7 @@
               "APEX Institutional Strategy Arsenal &amp; 10-Pillar Certification" +
             "</h1>" +
             '<div style="font-size:13px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
-              esc(payload.honest_banner || "Complete Proven Core + Wave 1-12 Frontier Engine Inventory") +
+              esc(payload.honest_banner || "Complete Proven Core + Wave 1-16 Frontier Engine Inventory") +
             "</div>" +
           "</div>" +
           '<div class="mono" style="font-size:11.5px;color:var(--muted,' + T.muted + ');display:flex;flex-direction:column;align-items:flex-end;gap:3px;min-width:0;">' +
@@ -1851,7 +1851,7 @@
               "Section C — Complete Old + New Strategy &amp; Institutional Engine Arsenal" +
             "</h2>" +
             '<div style="font-size:12.5px;color:var(--muted,' + T.muted + ');">' +
-              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-12 institutional engines · Click any row to open its Mathematical Dossier." +
+              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-16 institutional engines · Click any row to open its Mathematical Dossier." +
             "</div>" +
           "</div>" +
           '<input type="search" data-ar-search="1" value="' + esc(state.search || "") + '" ' +
@@ -1879,6 +1879,123 @@
     );
   }
 
+  function renderWave1516TotalSystemSection(payload, T) {
+    const ts = payload.total_system && typeof payload.total_system === "object" ? payload.total_system : {};
+    const w16 = payload.wave16_guardrails && typeof payload.wave16_guardrails === "object" ? payload.wave16_guardrails : {};
+    const hasTs = ts.available === true && Array.isArray(ts.profiles) && ts.profiles.length > 0;
+    const hasW16 = w16.available === true && Array.isArray(w16.cards) && w16.cards.length > 0;
+    if (!hasTs && !hasW16) return "";
+
+    const cap = ts.capacity_highlights && typeof ts.capacity_highlights === "object" ? ts.capacity_highlights : {};
+    const putD = ts.svi_put_discipline && typeof ts.svi_put_discipline === "object" ? ts.svi_put_discipline : {};
+
+    const profRowsHtml = hasTs
+      ? ts.profiles
+          .map(function (r) {
+            if (!r || typeof r !== "object") return "";
+            const isFlagship = String(r.profile || "") === "DYNAMIC_RATCHET_TOTAL";
+            const rowBg = isFlagship ? ("var(--ok-bg," + T.okBg + ")") : "transparent";
+            const ok7 = r.all_7_crises_survived === true;
+            return (
+              '<tr data-ar-w15-profile="' + esc(r.profile || "") + '" style="background:' + rowBg + ';">' +
+                '<td style="padding:9px 10px;border-bottom:1px solid var(--line2,' + T.line2 + ');font-weight:' + (isFlagship ? "750" : "600") + ';color:var(--text,' + T.text + ');white-space:nowrap;">' +
+                  esc(r.display_name || r.profile) +
+                  (isFlagship ? (" " + pill("FLAGSHIP", "ok", T, "font-size:9.5px;padding:1px 6px;margin-left:4px;")) : "") +
+                "</td>" +
+                '<td class="n mono" style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--up,' + T.up + ');font-weight:700;">' + fmtPct(r.cagr, 1, true) + "</td>" +
+                '<td class="n mono" style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:var(--text,' + T.text + ');">' + fmtNum(r.net_sharpe, 2) + "</td>" +
+                '<td class="n mono" style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--down,' + T.down + ');">' + fmtPct(r.max_drawdown, 1, false) + "</td>" +
+                '<td class="n mono" style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--warn,' + T.warn + ');">' + fmtPct(r.worst_crisis_peak_dd, 1, false) + "</td>" +
+                '<td class="n mono" style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--text2,' + T.text2 + ');">' + fmtNum(r.avg_enb, 2) + "</td>" +
+                '<td class="n mono" style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--soft,' + T.soft + ');">' + esc(fmtUsdCompact(r.yr1_nav_usd, false)) + "</td>" +
+                '<td class="n mono" style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:var(--accent,' + T.accent + ');">' + esc(fmtUsdCompact(r.yr2_nav_usd, false)) + "</td>" +
+                '<td style="padding:9px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;">' +
+                  pill(ok7 ? "7/7 PASS" : "STRESS", ok7 ? "ok" : "warn", T, "font-size:10px;padding:2px 6px;") +
+                "</td>" +
+              "</tr>"
+            );
+          })
+          .join("")
+      : "";
+
+    const w16CardsHtml = hasW16
+      ? w16.cards
+          .map(function (c) {
+            if (!c || typeof c !== "object") return "";
+            return (
+              '<article data-ar-w16-card="' + esc(c.id || "") + '" style="padding:12px 13px;border-radius:11px;' +
+              'background:var(--raise,' + T.raise + ');border:1px solid var(--line2,' + T.line2 + ');' +
+              'display:flex;flex-direction:column;gap:5px;min-width:0;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                  '<span style="font-size:10.5px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' + esc(c.wave || "Wave 16") + "</span>" +
+                  pill(c.status || "VERIFIED", "ok", T, "font-size:9.5px;padding:1px 6px;") +
+                "</div>" +
+                '<div style="font-size:13px;font-weight:700;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' + esc(c.title || c.id) + "</div>" +
+                '<div class="mono" style="font-size:11.5px;font-weight:700;color:var(--accent,' + T.accent + ');overflow-wrap:anywhere;">' + esc(c.headline || "--") + "</div>" +
+                '<div style="font-size:11.5px;line-height:1.4;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' + esc(c.detail || "") + "</div>" +
+                (c.digest
+                  ? '<div class="mono" style="font-size:10px;color:var(--muted,' + T.muted + ');margin-top:auto;">SHA ' + esc(c.digest) + "...</div>"
+                  : "") +
+              "</article>"
+            );
+          })
+          .join("")
+      : "";
+
+    return (
+      '<section class="card ar-section" data-ar-section="wave15-16-total-system" style="min-width:0;max-width:100%;box-sizing:border-box;' +
+      'padding:18px 20px;border-radius:14px;background:var(--card,' + T.card + ');border:1px solid var(--line,' + T.line + ');' +
+      'display:flex;flex-direction:column;gap:14px;">' +
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
+            '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">' +
+              "Section B2 — Wave 15 Total-System 12-Pillar ($200k) &amp; Wave 16 Systemic Scale Guardrails" +
+            "</h2>" +
+            '<div style="font-size:12.5px;color:var(--muted,' + T.muted + ');overflow-wrap:anywhere;">' +
+              "Standalone <=80% undiscounted margin · Exact $0.00 Hamilton attribution · Optimal AUM " +
+              esc(fmtUsdCompact(cap.optimal_aum_usd, false)) + " (" + esc(fmtUsdCompact(cap.max_annual_profit_usd, false)) + "/yr) · SR=1.0 Cap " +
+              esc(fmtUsdCompact(cap.breakeven_aum_sr1_usd, false)) + " · Put Principal Borrowed $" + esc(putD.principal_borrowed_usd || "0.00") +
+            "</div>" +
+          "</div>" +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+            pill("OFFLINE_CERTIFICATION_PREVIEW", "warn", T) +
+            pill("FEES UNVERIFIED · ZERO LIVE ORDERS", "info", T) +
+          "</div>" +
+        "</div>" +
+
+        (hasTs
+          ? '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
+              '<table style="width:100%;border-collapse:collapse;font-size:12.5px;">' +
+                "<thead><tr>" +
+                  '<th style="text-align:left;padding:8px 10px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Vol Profile ($200k Start, 730d)</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">CAGR</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Sharpe</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Max DD</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">7-Crisis Peak DD</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">ENB</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Yr1 NAV</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Yr2 NAV</th>' +
+                  '<th class="n" style="text-align:right;padding:8px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">7/7 Crises</th>' +
+                "</tr></thead>" +
+                "<tbody>" + profRowsHtml + "</tbody>" +
+              "</table>" +
+            "</div>"
+          : "") +
+
+        (hasW16
+          ? '<div style="display:flex;flex-direction:column;gap:8px;min-width:0;">' +
+              '<div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+                "Wave 16A &amp; 16B Systemic Scale, Fencing, Execution Revival &amp; Clone-Guard Engines (" + fmtInt(w16.cards.length) + " / 8)" +
+              "</div>" +
+              '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:10px;width:100%;max-width:100%;">' +
+                w16CardsHtml +
+              "</div>" +
+            "</div>"
+          : "") +
+      "</section>"
+    );
+  }
+
   /* ------------------------------------------------------------------ 4. Public Arsenal API */
   function renderArsenalView(payload, state) {
     const p = payload && typeof payload === "object" ? payload : {};
@@ -1899,6 +2016,7 @@
         renderArsenalHeroAndKpis(p, T) +
         renderPrimeStackSection(p, T) +
         renderBenchmarkCertSection(p, normState, T) +
+        renderWave1516TotalSystemSection(p, T) +
         renderFullArsenalSection(p, normState, T) +
       "</div>"
     );

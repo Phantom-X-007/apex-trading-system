@@ -50,15 +50,15 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP External") -> str
 
 
 def test_sprint14_version_assets_and_sw_v14(server):
-    assert S.VERSION == "16.1.0"
+    assert S.VERSION == "17.0.0"
     assert "/api/admin/control-plane" in S.OWNER_ONLY
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "16.1.0"
+    assert code == 200 and json.loads(body)["version"] == "17.0.0"
 
     code, html_bytes, h = _req(server, "/", headers=CK)
     assert code == 200 and h["Content-Type"].startswith("text/html")
     html = html_bytes.decode("utf-8")
-    assert "v16.1.0" in html
+    assert "v17.0.0" in html
     assert re.search(r'src="/v2/admin_console\.js\?v=\d+"', html)
 
     sc, raw, hdrs = _req(server, "/v2/admin_console.js?v=1")
@@ -66,7 +66,7 @@ def test_sprint14_version_assets_and_sw_v14(server):
     assert "immutable" in hdrs["Cache-Control"] and b"ApexAdminConsole" in raw
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v16-1";' in sw
+    assert 'const SHELL = "apex-shell-v17";' in sw
     assert "admin_console" in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 

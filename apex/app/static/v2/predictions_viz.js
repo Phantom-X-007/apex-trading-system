@@ -790,6 +790,85 @@
       )
       : "";
 
+    const pmSnap = (sp.paper_marathon && typeof sp.paper_marathon === "object")
+      ? sp.paper_marathon
+      : ((payload && payload.paper_marathon && typeof payload.paper_marathon === "object") ? payload.paper_marathon : null);
+
+    let marathonHtml = "";
+    if (pmSnap) {
+      const pmPresent = pmSnap.present === true;
+      const pmTiers = Array.isArray(pmSnap.tiers) ? pmSnap.tiers : [];
+      const pmRows = pmTiers.map(function (t) {
+        if (!t || typeof t !== "object") return "";
+        const isRatchet = String(t.tier_id || "") === "prime_dynamic_ratchet";
+        const retP = toNum(t.total_return_pct, NaN);
+        const cagrP = toNum(t.cagr_pct, NaN);
+        const ddP = toNum(t.max_drawdown_pct, NaN);
+        return (
+          '<tr data-pr-marathon-tier="' + esc(t.tier_id || "") + '" style="border-bottom:1px solid var(--line,' + T.line + ');background:' + (isRatchet ? T.okBg : "transparent") + ';">' +
+            '<td class="mono" style="padding:8px 10px;font-weight:' + (isRatchet ? "750" : "600") + ';color:' + (isRatchet ? "#d6fb3e" : T.text) + ';white-space:nowrap;">' + esc(t.tier_id || "--") + "</td>" +
+            '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);font-weight:700;">' + esc(fmtUsd(t.current_nav_usd)) + "</td>" +
+            '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);color:' + (retP >= 0 ? T.up : T.down) + ';">' + (Number.isFinite(retP) ? ((retP > 0 ? "+" : "") + retP.toFixed(2) + "%") : "--") + "</td>" +
+            '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);color:' + (cagrP >= 0 ? T.up : T.down) + ';">' + (Number.isFinite(cagrP) ? ((cagrP > 0 ? "+" : "") + cagrP.toFixed(1) + "%") : "--") + "</td>" +
+            '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);">' + fmtFixed(t.sharpe, 2) + "</td>" +
+            '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);color:' + T.down + ';">' + (Number.isFinite(ddP) ? (ddP.toFixed(2) + "%") : "--") + "</td>" +
+            '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);">' + fmtFixed(t.realized_vol_ann_pct, 1) + "%</td>" +
+            '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);">' + fmtFixed(t.current_gross_leverage, 2) + "x</td>" +
+            '<td class="mono" style="padding:8px 8px;font-size:11px;color:' + T.soft + ';white-space:nowrap;">' + esc(t.active_regime || "--") + "</td>" +
+          "</tr>"
+        );
+      }).join("");
+
+      marathonHtml =
+        '<div data-pr="paper-marathon" data-pr-marathon-present="' + (pmPresent ? "true" : "false") + '" ' +
+        'style="display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-radius:12px;' +
+        'background:var(--raise,' + T.raise + ');border:1px solid var(--edge,' + T.edge + ');min-width:0;max-width:100%;">' +
+          '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;">' +
+              '<div style="font-size:13px;font-weight:750;color:var(--text,' + T.text + ');">' +
+                "Live Real-Data $200k 4-Tier Multi-Vol Paper Marathon (Wave 13)" +
+              "</div>" +
+              '<div class="mono" style="font-size:11px;color:var(--muted,' + T.muted + ');overflow-wrap:anywhere;">' +
+                (pmPresent
+                  ? ("Last Bar " + esc(pmSnap.last_bar_date || "--") + " · Ticks " + esc(String(pmSnap.tick_count || 0)) +
+                     " · Coins " + esc(String(pmSnap.universe_coins_count || 0)) +
+                     " · Chain " + (pmSnap.chain_valid ? "VALID" : "CHECK") +
+                     (pmSnap.chain_head_short ? (" (" + esc(pmSnap.chain_head_short) + "...)") : "") +
+                     " · live_orders_sent=0")
+                  : ("Path " + esc(pmSnap.state_path || "state/paper/live_marathon/marathon_summary.json") + " · NOT YET WRITTEN on this host (never fabricated)")) +
+              "</div>" +
+            "</div>" +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+              provenancePillHtml(pmPresent ? "LIVE FORWARD ON-DISK" : "PAPER_SHADOW_ONLY", T) +
+              '<span class="pill" style="padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;color:' +
+              (pmPresent ? T.up : T.muted) + ';background:' + (pmPresent ? T.okBg : T.mutedBg) + ';white-space:nowrap;">' +
+                esc(pmSnap.status || (pmPresent ? "ACTIVE" : "NOT YET WRITTEN")) +
+              "</span>" +
+            "</div>" +
+          "</div>" +
+          (pmPresent && pmTiers.length
+            ? '<div class="tw" style="overflow-x:auto;max-width:100%;border:1px solid var(--line,' + T.line + ');border-radius:10px;">' +
+                '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
+                  '<thead><tr style="background:var(--bg,' + T.bg + ');border-bottom:1px solid var(--edge,' + T.edge + ');">' +
+                    '<th style="text-align:left;padding:8px 10px;color:var(--muted,' + T.muted + ');">Tier ($200k)</th>' +
+                    '<th style="text-align:right;padding:8px 8px;color:var(--muted,' + T.muted + ');">NAV ($)</th>' +
+                    '<th style="text-align:right;padding:8px 8px;color:var(--muted,' + T.muted + ');">Ret %</th>' +
+                    '<th style="text-align:right;padding:8px 8px;color:var(--muted,' + T.muted + ');">CAGR %</th>' +
+                    '<th style="text-align:right;padding:8px 8px;color:var(--muted,' + T.muted + ');">Sharpe</th>' +
+                    '<th style="text-align:right;padding:8px 8px;color:var(--muted,' + T.muted + ');">Max DD</th>' +
+                    '<th style="text-align:right;padding:8px 8px;color:var(--muted,' + T.muted + ');">Real. Vol</th>' +
+                    '<th style="text-align:right;padding:8px 8px;color:var(--muted,' + T.muted + ');">Gross</th>' +
+                    '<th style="text-align:left;padding:8px 8px;color:var(--muted,' + T.muted + ');">Regime</th>' +
+                  "</tr></thead>" +
+                  "<tbody>" + pmRows + "</tbody>" +
+                "</table>" +
+              "</div>"
+            : '<div style="padding:9px 11px;border-radius:8px;border:1px dashed var(--edge,' + T.edge + ');font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+                "No real-data paper marathon summary written on disk yet. Run <code class=\"mono\">python -m apex.fund.live_paper_marathon_runner --backfill-days 90</code> to initialize the SHA-256 hash-chained $200k 4-tier paper ledger." +
+              "</div>") +
+        "</div>";
+    }
+
     return (
       '<section data-pr="charts" aria-label="Multi-Stack Equity and Drawdown Performance" ' +
       'style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');' +
@@ -829,6 +908,7 @@
           )
           : "") +
         paperRibbonHtml +
+        marathonHtml +
       "</section>"
     );
   }

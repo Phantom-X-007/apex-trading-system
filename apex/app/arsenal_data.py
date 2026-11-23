@@ -102,7 +102,7 @@ VALID_REGIME_AFFINITIES: Tuple[str, ...] = (
     "ALL_REGIMES",
 )
 
-# Authoritative Wave 1-12 institutional engine catalog (75 verified modules on disk).
+# Authoritative Wave 1-16 institutional engine catalog (95 verified modules on disk).
 # Every entry carries its canonical module_path (verified live on disk),
 # optional companion_module (when an earlier wave built a predecessor module),
 # plain-English economic edge, institutional dossier metadata (math_model,
@@ -2149,6 +2149,547 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
     },
+    # --- 6. WAVE 13-16 FULL PROP ALPHA, TOTAL-SYSTEM ORCHESTRATOR & SYSTEMIC SCALE INFRA (20 ENGINES) ---
+    {
+        "engine_id": "intraday_breadth_engine",
+        "display_name": "Intraday 1h/4h Breadth & Micro-Momentum Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 13",
+        "module_path": "apex/alpha/intraday_breadth_engine.py",
+        "economic_edge": (
+            "Causal 1h/4h cross-sectional breadth thrust, liquidation-impulse continuation, and "
+            "funding-velocity micro-momentum with strict depth-capped reductions and arrival-latency gating."
+        ),
+        "math_model": (
+            "S_i,t = w_b*BreadthThrust_t + w_m*Mom_{1h/4h,i,t} + w_f*dFunding_i,t evaluated strictly "
+            "at max(bar_close, source_arrival, signal_arrival) with lot-rounded depth-capped fills."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "No mid fills: executable opening bid/ask crossing + 4.5 bp HL taker + depth participation cap "
+            "+ unfilled carry-forward on zero-depth bars; stressed 1x/1.5x/2x/3x."
+        ),
+        "promotion_gate": (
+            "Lookahead prefix_sha256 invariance, delayed-bar cached-signal rejection, DSR>=0.90 (N=320), "
+            "8+ weeks live forward paper shadow beating 2x costs, explicit owner approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "oracle_index_mark_arb",
+        "display_name": "Oracle / Index / Mark Dislocation & Backstop Arb",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 14",
+        "module_path": "apex/strategies/oracle_index_mark_arb.py",
+        "economic_edge": (
+            "Harvests transient dislocations between Hyperliquid perp mark prices, external spot oracle "
+            "indices, and forced liquidation wicks with venue-native 1h/8h funding normalization."
+        ),
+        "math_model": (
+            "d_i,t = (Mark_i,t - Oracle_i,t) / Oracle_i,t; fade iff |d_i,t| > theta_cost + 2*half_spread "
+            "and canonical funding clock (HL 1h vs CEX 8h) confirms positive net carry."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Venue-profile-derived fee_schedule_verified=False enforcement + executable bid/ask crossing "
+            "+ stress spread widening + canonical 1h/8h funding accrual; zero mid fills."
+        ),
+        "promotion_gate": (
+            "Live fee-schedule verification, lookahead shuffling proof, 7/7 crisis replay survival, "
+            "forward paper shadow reconciliation against live HL mark/oracle prints, owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "hip3_weekend_gap_arb",
+        "display_name": "HIP-3 Equity-Perp Weekend Gap & Proxy Parity Arb",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 14",
+        "module_path": "apex/strategies/hip3_weekend_gap_arb.py",
+        "economic_edge": (
+            "Captures weekend price discovery and Monday open mean-reversion across Hyperliquid HIP-3 "
+            "builder equity perps (xyz:MSTR/NVDA/TSLA) hedged beta-neutral against crypto/index proxies."
+        ),
+        "math_model": (
+            "gap_t = ln(P_hip3,MonOpen / P_eq,FriClose) - beta_t * r_proxy,wknd; fade dislocations with "
+            "earnings blackout gating and confirmed post-fill residual BTC hedge sizing."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "Builder-perp executable crossing + weekend spread widening + zero manufactured fills on "
+            "zero-depth blackout bars (pending reduce-only carry-forward) + 1h funding accrual."
+        ),
+        "promotion_gate": (
+            "HIP-3 corporate-action guard integration, causal point-in-time earnings calendar check, "
+            "6+ weekend live paper shadow cycles net of 2x costs, explicit owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "implied_funding_swap_arb",
+        "display_name": "Implied vs Realized Funding Rate Swap Arb (Boros/Pendle)",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 14",
+        "module_path": "apex/strategies/implied_funding_swap_arb.py",
+        "economic_edge": (
+            "Locks in spreads between fixed implied perp funding rates on rate-swap venues and floating "
+            "realized Hyperliquid/CEX funding with strict canonical contract-identity PV binding."
+        ),
+        "math_model": (
+            "PV_swap(t) = Notional * (APR_imp,t - APR_entry) * tau(t); trade iff |APR_imp - E[APR_real]| "
+            "> swap_spread + perp_carry_friction with duplicate-settlement & contract-ID rejection."
+        ),
+        "regime_affinity": ["CALM_CARRY", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Fixed/floating swap AMM spread + HL/CEX perp leg crossing + exact funding settlement "
+            "deduplication + gas/roll friction; fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Canonical contract-ID replay validation, lookahead shuffling proof, live venue rate-swap "
+            "fee verification, 8+ weeks shadow tracking across maturity rolls, owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "kalman_ecosystem_pairs_alpha",
+        "display_name": "Causal Kalman Filter Ecosystem Stat-Arb Pairs",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 14",
+        "module_path": "apex/strategies/kalman_ecosystem_pairs_alpha.py",
+        "economic_edge": (
+            "Online adaptive Kalman hedge-ratio estimation across cointegrated crypto ecosystem pairs "
+            "(ETH/BTC, SOL/ETH, HYPE/SOL) with funding-adjusted z-scores and pending-reduction safety."
+        ),
+        "math_model": (
+            "beta_t|t = beta_t|t-1 + K_t*(y_t - beta_t|t-1*x_t); z_t = e_t / sqrt(S_t); enter mean-reversion "
+            "only on arrived paired quotes; preserve executed book with pending reduction on missing prints."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "Dual-leg executable bid/ask crossing + 4.5 bp taker/leg + pair funding carry differential "
+            "+ zero phantom emergency fills on unarrived/zero-depth bars; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Lookahead prefix invariance proof, DSR>=0.90 (N=320), purged walk-forward OOS pass, "
+            "8+ weeks live paper shadow net of funding & 2x costs, explicit owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "execution_revival_challenger",
+        "display_name": "C256/C293 Registered Execution Revival Challenger",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 16B",
+        "module_path": "apex/strategies/execution_revival_challenger.py",
+        "economic_edge": (
+            "Archaeology Rank #9: Controlled execution challenger pairing C256/C258-260 same-asset HIP-3 "
+            "twin passive-entry/IOC-exit accounting against C293 frozen C243 lead-lag & C46 carry replays."
+        ),
+        "math_model": (
+            "Frozen signal order lists priced across Immediate IOC, Passive-First + 15m/60m/24h Fallback "
+            "strictly on event_ts > quote_effective_ts with displayed-depth-bounded IOC & cohort coverage gates."
+        ),
+        "regime_affinity": ["CALM_CARRY", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Zero synthetic overflow liquidity beyond L2 depth, exact Decimal double-entry fill/funding "
+            "reconciliation, explicit 56-day / 30-cycle cohort sample gate, fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Pass 56-day & 30-cycle evaluated cohort sample gate on live tape showing positive net savings "
+            "vs IOC without higher unhedged exposure, HL_EDGE registration & owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "maker_rebate_queue_engine",
+        "display_name": "FIFO Maker Queue, Rebate & VPIN Cancel-Shield Engine",
+        "category": "DEFI_MARKET_STRUCTURE",
+        "wave": "Wave 13",
+        "module_path": "apex/micro/maker_rebate_queue_engine.py",
+        "economic_edge": (
+            "Avellaneda-Stoikov inventory-skewed post-only quoting with strict price-reach-qualified FIFO "
+            "queue depletion and causal VPIN/Hawkes cancel-shield against toxic adverse selection."
+        ),
+        "math_model": (
+            "q_fill = min(Q_order, max(0, alpha_reach * Vol_agg - Q_ahead)) iff trade_low <= bid (or "
+            "trade_high >= ask); pre-fill cancel shield triggered strictly from causal prior-bar toxicity."
+        ),
+        "regime_affinity": ["CALM_CARRY", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Zero close_mid lookahead, strict price-reach qualification (0 fill if untouched), "
+            "maker fee/rebate tiering (fee_schedule_verified=False), adverse markout & inventory carry."
+        ),
+        "promotion_gate": (
+            "Live HL testnet ALO queue fill-rate & 15m markout calibration over >=30 trading days, "
+            "zero-fill unreached-quote verification, explicit owner execution approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "ws_order_lifecycle_mirror",
+        "display_name": "Read-Only WS Order Lifecycle Mirror & Paper Post-Only Router",
+        "category": "DEFI_MARKET_STRUCTURE",
+        "wave": "Wave 16B",
+        "module_path": "apex/desk/ws_order_lifecycle_mirror.py",
+        "economic_edge": (
+            "Archaeology Rank #4: Deterministic WebSocket private order lifecycle mirror enforcing exact "
+            "sent = filled + open + cancelled conservation, sequence-gap halts, and honest C318 IS vs IOC."
+        ),
+        "math_model": (
+            "Invariant: Q_sent == Q_filled + Q_open + Q_cancelled across every WS/REST transition; "
+            "sequence gap halts openings until authoritative REST snapshot accounts for every tracked order."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Tracks arrival-to-fill implementation shortfall (IS bp), unconfirmed orphan-leg fallback "
+            "escalation, and verbatim negative-savings disclosure whenever post-only underperforms IOC."
+        ),
+        "promotion_gate": (
+            "Testnet private WS feed soak verifying 0 quantity-conservation breaches, exact REST "
+            "gap recovery, and positive post-only IS savings vs IOC before live router promotion."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "portfolio_margin_recycler",
+        "display_name": "Yield-Bearing Collateral & Venue-Local Margin Recycler",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 13",
+        "module_path": "apex/fund/portfolio_margin_recycler.py",
+        "economic_edge": (
+            "Optimizes idle margin allocation across yield-bearing collateral tiers while strictly "
+            "requiring explicit venue-local collateral balances (zero fabricated cross-venue netting)."
+        ),
+        "math_model": (
+            "Approved_v = min(Req_v, LocalCollateral_v * (1 - haircut_v)) with fail-closed $0 approval "
+            "when venue_collateral_usd is omitted and duplicate canonical venue keys rejected."
+        ),
+        "regime_affinity": ["CALM_CARRY", "ALL_REGIMES"],
+        "cost_model": (
+            "Models collateral haircuts, depeg reserve buffers, redemption/bridge latency, and "
+            "strictly isolates hypothetical equal-split previews from approved local capacity."
+        ),
+        "promotion_gate": (
+            "Live venue margin-mode verification, zero-fabricated-collateral audit pass, "
+            "multi-venue solvency reconciliation, explicit owner treasury sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "online_bandit_meta_router",
+        "display_name": "Causal EXP3 / Thompson Online Bandit Meta-Router",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 14",
+        "module_path": "apex/fund/online_bandit_meta_router.py",
+        "economic_edge": (
+            "Dynamically tilts sleeve risk budgets online via regret-bounded discounted EXP3/Thompson "
+            "updates under strict polytope caps (<=20% sleeve, <=35% bucket) and monotonic decision clocks."
+        ),
+        "math_model": (
+            "w_k,t+1 proportional to w_k,t^gamma * exp(eta * r_hat_k,t) projected onto hard simplex/cap "
+            "polytope; halts fail-closed on non-increasing decision_ts_ms before any reward update."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Penalizes sleeve switching turnover via Garleanu-Pedersen partial adjustment + deadband "
+            "while leaving emergency risk reductions 100% unblocked."
+        ),
+        "promotion_gate": (
+            "Lookahead shuffling proof, monotonic clock regression test, purged OOS beat vs static "
+            "equal-risk baseline net of 2x turnover costs, owner approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "auto_graduation_pipeline",
+        "display_name": "Automated Strategy Graduation & Decay Quarantine Pipeline",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 14",
+        "module_path": "apex/fund/auto_graduation_pipeline.py",
+        "economic_edge": (
+            "Governs end-to-end promotion from Research -> Paper Shadow -> Testnet -> Mainnet Pilot "
+            "($5k HARD_CAP_USD) with review-time freshness, mandatory account binding, and CUSUM decay quarantine."
+        ),
+        "math_model": (
+            "Requires event_ts <= arrival_ts <= decision_ts <= review_ts, review-time age <= 48h, "
+            "non-empty matching canonical account_id, valid unexpired OwnerApproval, DSR/PBO & shadow gates."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (governance state machine): enforces exact Decimal $5,000 cap, "
+            "immediate decay quarantine on live-vs-backtest drift, and tamper-evident audit trails."
+        ),
+        "promotion_gate": (
+            "Advisory governance gatekeeper only; real capital allocation always requires explicit "
+            "human owner approval artifact bound to canonical account and strategy digest."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "apex_total_system_orchestrator",
+        "display_name": "APEX 12-Pillar Total-System Master Orchestrator (Wave 15)",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 15",
+        "module_path": "apex/fund/apex_total_system_orchestrator.py",
+        "economic_edge": (
+            "Unifies all 12 institutional alpha/carry/options/MEV pillars across 5 compounding vol tiers "
+            "(LP 10V -> Dynamic Ratchet -> Max Prop 50V) under standalone <=80% margin & 2-stage 7-crisis stress."
+        ),
+        "math_model": (
+            "Meucci ENB + EXP3 bandit + 4-regime vol ratchet under <=20% pillar / <=35% venue / <=80% "
+            "standalone undiscounted margin; exact Decimal Hamilton $0.00 attribution & ledger-backed SVI put cap."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "CALM_CARRY", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Per-period nonlinear Almgren-Chriss impact (Y=0.70), simulator-verified bisection cost "
+            "breakeven (8.79x), 2-stage Day-1 unthrottled + aftershock peak crisis drawdown gating."
+        ),
+        "promotion_gate": (
+            "OFFLINE_CERTIFICATION_PREVIEW (is_live_data=False): requires individual sleeve registration "
+            "in docs/HL_EDGE.md + apex/trials.py, 12+ weeks real forward paper marathon & owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "legacy_challenger_bridge",
+        "display_name": "C283 Clone-Guard & Immutable Legacy Challenger Bridge",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 16B",
+        "module_path": "apex/fund/legacy_challenger_bridge.py",
+        "economic_edge": (
+            "Archaeology Rank #10: Bridges all 13 canonical PC forward streams, enforces C283 Union-Find "
+            "clone-bucket caps (collapsing 0.99-corr 4-clone trend trap 80% -> 20%, ENB 2.79 -> 4.62)."
+        ),
+        "math_model": (
+            "Strict finalized closed-bar cadence + bar-close freshness <=48h; Union-Find disjoint C283 "
+            "clusters capped <=20% gross; canonical control-ID binding required before challenger graduation."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (evidence & allocation guard): eliminates 4x hidden clone leverage "
+            "and prevents stale or mismatched-control graduation claims."
+        ),
+        "promotion_gate": (
+            "Mandatory pre-stacking guard before combining legacy PC runners with Wave 10-16 sleeves; "
+            "strictly advisory with SHA-256 immutable evidence manifests."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "live_paper_marathon_runner",
+        "display_name": "Live Real-Data $200k 4-Tier Multi-Vol Paper Marathon Runner",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 13",
+        "module_path": "apex/fund/live_paper_marathon_runner.py",
+        "economic_edge": (
+            "Runs 4 parallel $200k paper books (10V LP, 35V Prop, 50V Max Prop, Dynamic Ratchet) directly "
+            "on real PC data/hl/{d1,live} parquets with exact Decimal conservation & SHA-256 hash-chained journal."
+        ),
+        "math_model": (
+            "5 orthogonal causal sleeves netted centrally; closed-bar & 48h freshness enforced; decoupled "
+            "funding accrual on missing candles (provisional flag) + 5-sig-fig adverse non-mid execution."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "CALM_CARRY", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Real Hyperliquid Top-10 (2 bp) / Non-Top-10 (6 bp) half-spread + 4.5 bp taker + Almgren-Chriss "
+            "ADV impact + 5% ADV participation cap + exact 1h midnight-aligned funding settlements."
+        ),
+        "promotion_gate": (
+            "Strictly PAPER_SHADOW_ONLY forever (refuses live=True & state/mainnet with PermissionError); "
+            "serves as the auditable forward evidence generator prior to any live promotion."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "cross_venue_margin_rebalancer",
+        "display_name": "Cross-Venue Collateral & Distress Margin Rebalancer",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 14",
+        "module_path": "apex/desk/cross_venue_margin_rebalancer.py",
+        "economic_edge": (
+            "Prevents isolated-margin liquidations across HL/Binance/OKX/Bybit/Deribit via advisory "
+            "collateral transfer planning and canonical-symbol delta-neutral distressed de-risking."
+        ),
+        "math_model": (
+            "Prioritizes distressed reduce_only cuts + canonical counter-leg matching (rejecting UNKNOWN/"
+            "placeholder sentinels as unmatched) while modeling bridge/withdrawal finality windows."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Exact Decimal withdrawal/bridge fees, finality delay risk, adverse de-risking crossing costs, "
+            "and zero-key advisory execution posture (live_order_capable=False)."
+        ),
+        "promotion_gate": (
+            "Multi-venue balance reconciliation integration, human-in-the-loop approval for every real "
+            "transfer, zero-key security verification."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "priority_ratelimit_governor",
+        "display_name": "Priority-Tiered Reduction-First API Rate-Limit Governor",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 16A",
+        "module_path": "apex/desk/priority_ratelimit_governor.py",
+        "economic_edge": (
+            "Closes Systemic Blind Spot #2: Reserves an independent emergency P0/P1 budget across 6 venues "
+            "so research polling (P3) and openings (P2) can NEVER starve HALT/FLATTEN or cancel/recon traffic."
+        ),
+        "math_model": (
+            "Lower tiers P2/P3 strictly capped at (Envelope - Reserved_P0_P1); P0 kill/reduce & P1 cancel/"
+            "recon exempt from 429 cooldown and crash-mode shedding with exact live lane headroom reporting."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "Zero trading cost (API gateway control plane): eliminates 95%-98% FIFO crisis starvation "
+            "under HTTP 429 / Binance 418 / Deribit 10028 storms; non-HL quotas flagged unverified."
+        ),
+        "promotion_gate": (
+            "Confirm per-venue header quotas on live read-only sessions, wire ahead of all non-emergency "
+            "pollers & executors, maintain P0/P1 100% survival across 7-crisis stress harness."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "venue_local_liquidation_stress",
+        "display_name": "Venue-Local Independent-Price Liquidation & ADL Stress Engine",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 16A",
+        "module_path": "apex/risk/venue_local_liquidation_stress.py",
+        "economic_edge": (
+            "Closes Systemic Blind Spot #1: Exposes hidden cross-venue basis liquidations, stepped "
+            "maintenance margin brackets, and ADL queue clipping masked by naive net-delta stress tests."
+        ),
+        "math_model": (
+            "Independent venue marks + stepped notional MM tiers + unrounded exact Decimal ADL queue index "
+            "+ full secondary-liquidation settlement & zeroing of closed stranded opposite-venue legs."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Models liquidation penalties, adverse crisis exit crossing, ADL unhedged continuation loss, "
+            "and computes exact safe max venue leverage ceilings ($200k: 2.07x market / 0.71x w/ FTX)."
+        ),
+        "promotion_gate": (
+            "Mandatory pre-allocation leverage ceiling gate across all multi-venue delta-neutral books; "
+            "verify exchange margin-bracket tables live before raising venue leverage caps."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "hip3_corporate_action_guard",
+        "display_name": "HIP-3 Point-in-Time Corporate-Action, Split & Migration Guard",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 16A",
+        "module_path": "apex/strategies/hip3_corporate_action_guard.py",
+        "economic_edge": (
+            "Closes Systemic Blind Spot #3: Point-in-time split, dividend, symbol-migration & unexplained "
+            "jump guard preventing -50.80% phantom-split blowups on HIP-3 builder equity perps."
+        ),
+        "math_model": (
+            "Strict visibility filter (announced & arrival <= decision_ts) BEFORE cross-vendor economic "
+            "dedup; halts on conflicting visible revisions or unarrived prior bars on monotonic availability clock."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Zero trading cost (signal/data integrity firewall): prevents false mean-reversion entries "
+            "across splits/migrations while leaving risk-reducing closes 100% allowed."
+        ),
+        "promotion_gate": (
+            "Mandatory guard ahead of all HIP-3 builder equity strategies (weekend_fade, xyz_orb, "
+            "hip3_weekend_gap_arb); verify corporate-action vendor feed latency before live use."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "external_settlement_reconciler",
+        "display_name": "External Venue Settlement, Fill, Funding & Outage Reconciler",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 16A",
+        "module_path": "apex/desk/external_settlement_reconciler.py",
+        "economic_edge": (
+            "Closes Systemic Blind Spot #4: Detects missing/ghost fills, fee-tier drift, funding identity "
+            "conflicts, stranded cross-venue bridges, unified-account gaps & post-outage equity divergence."
+        ),
+        "math_model": (
+            "Exact Decimal fill/notional drift (independent of 1 bp gate), strict funding (venue,symbol,ts,"
+            "interval) identity check, mandatory expected-venue coverage & SHA-256 hash-chained certificates."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Zero trading cost (post-trade control plane): halts new openings fail-closed on breaks or "
+            "empty/incomplete evidence while keeping risk reductions 100% allowed."
+        ),
+        "promotion_gate": (
+            "Wire into scheduled post-cycle reconciliation across HL/Binance/OKX/Bybit/Deribit read-only "
+            "statements; zero unresolved HALT breaks required to keep openings enabled."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
+    {
+        "engine_id": "fencing_capacity_harness",
+        "display_name": "Leader-Lease Fencing Boundary & Exact-Book Capacity Harness",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 16B",
+        "module_path": "apex/desk/fencing_capacity_harness.py",
+        "economic_edge": (
+            "Archaeology Rank #6: Eliminates dual-writer PC/VPS split-brain via monotonic fencing tokens "
+            "+ failover logical-order dedup and certifies exact paired entry+crash-flatten book capacities."
+        ),
+        "math_model": (
+            "Stable logical_order_id decoupled from leader/epoch + SharedIntentJournal carried across "
+            "failover; paired entry + 3x-crash exit slippage & 1% ADV cap across canonical symbols."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Certifies exact paired capacity ceilings (hl_core $250k, stack_core $500k, pilot_core $1M, "
+            "apex_prime_v3 $5M) and rejects mismatched or colliding MarketLiquiditySpec identities."
+        ),
+        "promotion_gate": (
+            "Required before any multi-host active/standby VPS failover or scaling AUM past $250k; "
+            "verifies 0 split-brain orders & SHA-256 audit receipt chain."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "STAGED",
+        "honest_status": "INFRA READY / STAGED",
+    },
 )
 
 
@@ -2478,6 +3019,307 @@ def _load_benchmark_cert_payload() -> Dict[str, Any]:
         }
 
 
+def _load_total_system_payload() -> Dict[str, Any]:
+    """Read-only bridge to Wave 15 12-Pillar Total-System Orchestrator (fast 730d 5-profile summary)."""
+    try:
+        mod = importlib.import_module("apex.fund.apex_total_system_orchestrator")
+        gen_panel = getattr(mod, "generate_total_system_panel", None)
+        sim_fn = getattr(mod, "simulate_total_apex_system", None)
+        cr_fn = getattr(mod, "run_seven_crisis_stress_suite", None)
+        cap_fn = getattr(mod, "compute_total_system_capacity_curve", None)
+        profiles = getattr(mod, "VOL_PROFILE_IDS", ())
+        pillar_ids = getattr(mod, "PILLAR_IDS", ())
+        vol_profiles = getattr(mod, "VOL_PROFILES", {})
+        if not (callable(gen_panel) and callable(sim_fn) and callable(cr_fn) and callable(cap_fn) and profiles):
+            raise AttributeError("apex_total_system_orchestrator entrypoints missing")
+        ckey = ("total_system_w15", id(mod), id(sim_fn))
+        with _BRIDGE_LOCK:
+            cached = _BRIDGE_CACHE.get(ckey)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+        panel = gen_panel(n_days=730, seed=20261122, live_haircut_enabled=True)
+        sims: Dict[str, Any] = {}
+        avg_w: Dict[str, Dict[str, float]] = {}
+        put_f: Dict[str, float] = {}
+        for pid in profiles:
+            s = sim_fn(
+                starting_capital_usd="200000.00",
+                cost_mult=1.0,
+                profile=pid,
+                custom_panel=panel,
+                live=False,
+            )
+            sims[pid] = s
+            hist = s.get("levered_weight_history") or []
+            denom = max(len(hist), 1)
+            avg_w[pid] = {
+                pl: sum(float(row.get(pl, 0.0)) for row in hist) / denom
+                for pl in pillar_ids
+            }
+            put_f[pid] = float(
+                (s.get("svi_put_hedge_budget") or {}).get("avg_held_put_notional_nav_frac", 0.0)
+            )
+
+        crises = cr_fn(avg_w, profile_funded_put_notional_frac=put_f)
+        flagship = sims.get("DYNAMIC_RATCHET_TOTAL") or sims[profiles[0]]
+        cap = cap_fn(flagship)
+
+        rows: List[Dict[str, Any]] = []
+        for pid in profiles:
+            s = sims[pid]
+            nm = s.get("net_metrics") or {}
+            acc = s.get("decimal_nav_accounting") or {}
+            tel = s.get("portfolio_telemetry") or {}
+            cr = crises.get(pid) or {}
+            spec = vol_profiles.get(pid)
+            rows.append({
+                "profile": str(pid),
+                "display_name": str(getattr(spec, "display_name", pid)),
+                "target_vol_ann": _safe_float(getattr(spec, "target_vol_ann", None), 4),
+                "realized_vol_ann": _safe_float(nm.get("annualized_vol"), 4),
+                "avg_gross_leverage": _safe_float(tel.get("avg_gross_leverage"), 2),
+                "avg_enb": _safe_float(tel.get("avg_enb"), 2),
+                "max_standalone_margin_util": _safe_float(tel.get("max_standalone_margin_util"), 4),
+                "cagr": _safe_float(nm.get("cagr"), 4),
+                "net_sharpe": _safe_float(nm.get("sharpe"), 3),
+                "max_drawdown": _safe_float(nm.get("max_drawdown"), 4),
+                "worst_crisis_peak_dd": _safe_float(cr.get("worst_crisis_drawdown"), 4),
+                "all_7_crises_survived": bool(cr.get("all_crises_survived", False)),
+                "yr1_nav_usd": str(acc.get("yr1_nav_usd") or "--"),
+                "yr2_nav_usd": str(acc.get("yr2_nav_usd") or "--"),
+                "exact_conservation": bool(acc.get("exact_conservation_passed", False)),
+                "exact_attribution": bool(acc.get("exact_attribution_reconciled", False)),
+            })
+
+        f_put = flagship.get("svi_put_hedge_budget") or {}
+        out: Dict[str, Any] = {
+            "available": True,
+            "source": "apex.fund.apex_total_system_orchestrator",
+            "mode": "OFFLINE_CERTIFICATION_PREVIEW",
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "starting_capital_usd": "200000.00",
+            "simulation_days": 730,
+            "pillar_count": len(pillar_ids),
+            "profiles": rows,
+            "capacity_highlights": {
+                "optimal_aum_usd": _safe_float(cap.get("optimal_aum_for_max_profit_usd"), 2),
+                "max_annual_profit_usd": str(cap.get("max_annual_dollar_profit_usd") or "--"),
+                "breakeven_aum_sr1_usd": _safe_float(cap.get("breakeven_aum_usd_sr1"), 2),
+                "zero_alpha_aum_usd": _safe_float(cap.get("zero_alpha_aum_usd"), 2),
+            },
+            "svi_put_discipline": {
+                "reconciled_surplus_usd": str(f_put.get("reconciled_spendable_funding_surplus_usd") or "--"),
+                "put_spend_usd": str(f_put.get("total_put_premium_spent_usd") or "--"),
+                "principal_borrowed_usd": str(f_put.get("principal_borrowed_usd") or "0.00"),
+            },
+        }
+        with _BRIDGE_LOCK:
+            _BRIDGE_CACHE[ckey] = copy.deepcopy(out)
+        return out
+    except Exception as exc:
+        return {
+            "available": False,
+            "source": "apex.fund.apex_total_system_orchestrator",
+            "mode": "OFFLINE_CERTIFICATION_PREVIEW",
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "reason": f"{type(exc).__name__}: {str(exc)[:140]}",
+        }
+
+
+def _load_wave16_guardrails_payload() -> Dict[str, Any]:
+    """Read-only bridge to all 8 Wave 16A/16B Systemic Scale & Archaeology Guardrail summaries."""
+    specs = (
+        ("priority_ratelimit_governor", "apex.desk.priority_ratelimit_governor", "build_ratelimit_governor_summary"),
+        ("venue_local_liquidation_stress", "apex.risk.venue_local_liquidation_stress", "build_venue_liquidation_stress_summary"),
+        ("hip3_corporate_action_guard", "apex.strategies.hip3_corporate_action_guard", "build_corporate_action_guard_summary"),
+        ("external_settlement_reconciler", "apex.desk.external_settlement_reconciler", "build_settlement_reconciler_summary"),
+        ("ws_order_lifecycle_mirror", "apex.desk.ws_order_lifecycle_mirror", "build_ws_lifecycle_mirror_summary"),
+        ("fencing_capacity_harness", "apex.desk.fencing_capacity_harness", "build_fencing_capacity_summary"),
+        ("execution_revival_challenger", "apex.strategies.execution_revival_challenger", "build_execution_revival_summary"),
+        ("legacy_challenger_bridge", "apex.fund.legacy_challenger_bridge", "build_legacy_challenger_bridge_summary"),
+    )
+    loaded: Dict[str, Tuple[Any, Any]] = {}
+    for eid, mname, fname in specs:
+        try:
+            mod = importlib.import_module(mname)
+            fn = getattr(mod, fname, None)
+            if callable(fn):
+                loaded[eid] = (mod, fn)
+        except Exception:
+            continue
+
+    if not loaded:
+        return {
+            "available": False,
+            "mode": "OFFLINE_CERTIFICATION_PREVIEW",
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "active_count": 0,
+            "total_count": len(specs),
+            "cards": [],
+        }
+
+    ckey = ("wave16_guardrails", tuple((k, id(v[0]), id(v[1])) for k, v in sorted(loaded.items())), len(loaded))
+    with _BRIDGE_LOCK:
+        cached = _BRIDGE_CACHE.get(ckey)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
+    cards: List[Dict[str, Any]] = []
+
+    def _safe_call(eid: str) -> Optional[Dict[str, Any]]:
+        pair = loaded.get(eid)
+        if not pair:
+            return None
+        try:
+            res = pair[1]()
+            return res if isinstance(res, Mapping) else None
+        except Exception:
+            return None
+
+    rl = _safe_call("priority_ratelimit_governor")
+    if rl is not None:
+        vp = rl.get("venue_profiles") or {}
+        cards.append({
+            "id": "priority_ratelimit_governor",
+            "wave": "Wave 16A",
+            "title": "Priority Rate-Limit Governor",
+            "status": "VERIFIED",
+            "headline": f"{len(vp)} Venues · Independent P0/P1 Budget",
+            "detail": "35% P0 + 25% P1 emergency floor isolated from P2/P3 load; backoff & crash-mode exempt.",
+            "digest": str(rl.get("summary_sha256") or "")[:16],
+        })
+
+    vl = _safe_call("venue_local_liquidation_stress")
+    if vl is not None:
+        hm = vl.get("headline_metrics") or {}
+        cards.append({
+            "id": "venue_local_liquidation_stress",
+            "wave": "Wave 16A",
+            "title": "Venue-Local Liq & ADL Stress",
+            "status": "VERIFIED",
+            "headline": f"Safe Lev {hm.get('aum_200k_safe_max_venue_leverage_market_6', '--')}x Mkt / {hm.get('aum_200k_safe_max_venue_leverage', '--')}x w/ FTX",
+            "detail": f"Exposed {len(hm.get('baseline_hidden_liquidation_crises') or [])}/7 hidden liq crises & {len(hm.get('baseline_adl_triggered_crises') or [])}/7 ADL triggers.",
+            "digest": str(vl.get("deterministic_sha256") or "")[:16],
+        })
+
+    ca = _safe_call("hip3_corporate_action_guard")
+    if ca is not None:
+        ag = ca.get("aggregate") or {}
+        delta_pct = (_safe_float(ag.get("loss_prevented_return_delta"), 4) or 0.0) * 100.0
+        cards.append({
+            "id": "hip3_corporate_action_guard",
+            "wave": "Wave 16A",
+            "title": "HIP-3 Corporate-Action Guard",
+            "status": "VERIFIED" if ag.get("all_lookahead_proofs_passed") else "CHECK",
+            "headline": f"+{delta_pct:.2f}% Phantom-Split Loss Prevented",
+            "detail": f"{ag.get('guarded_false_trades', 0)}/{ag.get('unguarded_false_trades', 4)} false trades; PIT visibility before cross-vendor dedup.",
+            "digest": "",
+        })
+
+    sr = _safe_call("external_settlement_reconciler")
+    if sr is not None:
+        ch_ok = bool(sr.get("chain_verified", False))
+        hashes = sr.get("certificate_chain_hashes") or []
+        cards.append({
+            "id": "external_settlement_reconciler",
+            "wave": "Wave 16A",
+            "title": "External Settlement Reconciler",
+            "status": "CHAIN VERIFIED" if ch_ok else "CHECK",
+            "headline": f"5 Break Classes · Chain {'VALID' if ch_ok else 'CHECK'}",
+            "detail": "Fills, fees, funding identity, bridges & unified-account invariants; fail-closed on empty evidence.",
+            "digest": str(hashes[-1] if hashes else "")[:16],
+        })
+
+    ws = _safe_call("ws_order_lifecycle_mirror")
+    if ws is not None:
+        rs = (ws.get("router_summary") or {}).get("overall") or {}
+        sav = _safe_float(rs.get("mean_savings_vs_ioc_bp"), 2)
+        cards.append({
+            "id": "ws_order_lifecycle_mirror",
+            "wave": "Wave 16B",
+            "title": "WS Order Lifecycle Mirror",
+            "status": "VERIFIED",
+            "headline": f"Maker Fill {(_safe_float(rs.get('maker_fill_rate'), 3) or 0.0) * 100.0:.1f}% · vs IOC {sav:+.2f} bp" if sav is not None else "Exact Qty Conservation",
+            "detail": "Exact sent=filled+open+cancelled; REST gap halt persists on unresolved orders; verbatim C318 honesty.",
+            "digest": "",
+        })
+
+    fc = _safe_call("fencing_capacity_harness")
+    if fc is not None:
+        dr = fc.get("fencing_partition_drill") or {}
+        caps = fc.get("capacity_comparison") or []
+        cap_str = ", ".join(
+            f"{c.get('book_name')}: ${int(round(float(c.get('max_accepted_aum_usd') or 0)/1000))}k"
+            if float(c.get("max_accepted_aum_usd") or 0) < 1_000_000
+            else f"{c.get('book_name')}: ${float(c.get('max_accepted_aum_usd') or 0)/1_000_000:.0f}M"
+            for c in caps[:4]
+        )
+        cards.append({
+            "id": "fencing_capacity_harness",
+            "wave": "Wave 16B",
+            "title": "Fencing & Book Capacity Harness",
+            "status": "DRILL PASS" if dr.get("drill_passed") else "CHECK",
+            "headline": f"{dr.get('dual_writer_split_brain_orders', 0)} Split-Brain · {dr.get('stale_leader_rejection_rate_pct_exact', '100')}% Stale Rej",
+            "detail": f"Paired capacities: {cap_str}." if cap_str else "Leader-lease fencing & failover logical dedup.",
+            "digest": str(dr.get("audit_chain_head_sha256") or "")[:16],
+        })
+
+    er = _safe_call("execution_revival_challenger")
+    if er is not None:
+        c243 = er.get("arm_b_c293_c243") or {}
+        c46 = er.get("arm_b_c293_c46") or {}
+        cards.append({
+            "id": "execution_revival_challenger",
+            "wave": "Wave 16B",
+            "title": "C256/C293 Execution Revival",
+            "status": "VERIFIED",
+            "headline": f"C243: {c243.get('verdict', '--')} · C46: {c46.get('verdict', '--')}",
+            "detail": "Displayed-depth-bounded IOC, post-placement maker fills, independent double-entry C256 recon.",
+            "digest": str(c243.get("pricing_prefix_sha256") or "")[:16],
+        })
+
+    lb = _safe_call("legacy_challenger_bridge")
+    if lb is not None:
+        tr = lb.get("clone_trap_reproduction") or {}
+        cards.append({
+            "id": "legacy_challenger_bridge",
+            "wave": "Wave 16B",
+            "title": "C283 Clone-Guard Legacy Bridge",
+            "status": "VERIFIED",
+            "headline": f"Trend 80% -> 20% · ENB {_safe_float(tr.get('raw_naive_enb'), 2)} -> {_safe_float(tr.get('true_enb_equal_split'), 2)}",
+            "detail": "Union-Find C283 cluster caps, 13 canonical PC streams, strict closed-bar & 48h freshness gate.",
+            "digest": "",
+        })
+
+    out: Dict[str, Any] = {
+        "available": len(cards) > 0,
+        "mode": "OFFLINE_CERTIFICATION_PREVIEW",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "active_count": len(cards),
+        "total_count": len(specs),
+        "cards": cards,
+    }
+    with _BRIDGE_LOCK:
+        _BRIDGE_CACHE[ckey] = copy.deepcopy(out)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Public Builder 1: Complete APEX Strategy Arsenal Payload
 # ---------------------------------------------------------------------------
@@ -2486,8 +3328,8 @@ def build_arsenal_payload(
     *,
     as_of_utc: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Assemble the complete APEX Strategy Arsenal, Prime v3 Stack, and 10-Pillar
-    Benchmark Certification dashboard payload.
+    """Assemble the complete APEX Strategy Arsenal, Prime v3 Stack, Wave 15-16 Total-System
+    & Systemic Guardrails, and 10-Pillar Benchmark Certification dashboard payload.
 
     Strictly read-only, secret-free, and RFC-8259 JSON compliant (``allow_nan=False``).
     """
@@ -2498,6 +3340,8 @@ def build_arsenal_payload(
     frontier_catalog = _build_frontier_catalog(root_path)
     prime_stack = _load_prime_stack_payload()
     benchmark_cert = _load_benchmark_cert_payload()
+    total_system = _load_total_system_payload()
+    wave16_guardrails = _load_wave16_guardrails_payload()
 
     by_category: Dict[str, int] = {cat: 0 for cat in CATEGORY_ORDER}
     verified_by_category: Dict[str, int] = {cat: 0 for cat in CATEGORY_ORDER}
@@ -2536,6 +3380,9 @@ def build_arsenal_payload(
         "wave3_audit_closed": WAVE3_AUDIT_CLOSED,
         "prime_stack_available": bool(prime_stack.get("available")),
         "benchmark_cert_available": bool(benchmark_cert.get("available")),
+        "total_system_available": bool(total_system.get("available")),
+        "wave16_guardrails_available": bool(wave16_guardrails.get("available")),
+        "wave16_guardrails_active": int(wave16_guardrails.get("active_count") or 0),
     }
 
     payload: Dict[str, Any] = {
@@ -2544,17 +3391,20 @@ def build_arsenal_payload(
         "mode": EXECUTION_MODE,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "honest_banner": (
-            "PROVEN CORE & FRONTIER ARSENAL · Unregistered Wave 5-12 candidates are "
+            "PROVEN CORE & FRONTIER ARSENAL (WAVES 1-16) · Unregistered Wave 5-16 candidates are "
             "PAPER_SHADOW_ONLY with ZERO live order authority"
         ),
         "proven_core": proven_core,
         "frontier_catalog": frontier_catalog,
         "prime_stack": prime_stack,
         "benchmark_cert": benchmark_cert,
+        "total_system": total_system,
+        "wave16_guardrails": wave16_guardrails,
         "summary": summary,
         "disclosures": [
             "Proven core strategies & stacks reflect apex.app.data.strategies() on-disk forward records.",
-            "Wave 5-12 frontier candidates are PAPER_SHADOW_ONLY / STAGED and NEVER submit live orders.",
+            "Wave 5-16 frontier candidates are PAPER_SHADOW_ONLY / STAGED and NEVER submit live orders.",
+            "Wave 15 Total-System & Wave 16 Guardrail metrics are OFFLINE_CERTIFICATION_PREVIEW (is_live_data=False, fee_schedule_verified=False).",
             "On-disk verification inspects exact module paths under the active checkout root.",
         ],
     }

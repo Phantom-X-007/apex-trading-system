@@ -19,8 +19,10 @@ APEX enforces strict causal, statistical, and operational gates ([docs/GROUND_TR
 | **Systematic Paper & Forward Twins** | **LIVE** (`stack_core`, `full_stack_b`, `pilot_twin`, `netted_pilot_twin`, `carry_sameday`, `carry_glide_late`) | `apex/fund/hl_shadow.py`, `apex/fund/paper_ideas.py`, `apex/fund/netted_pilot_twin.py` |
 | **Hyperliquid Testnet Execution Copy** | **LIVE** (real IOC/ALO order routing, 5-min limit watch, exchange stops, reconciliation) | `apex/live/stack_testnet.py`, `apex/live/fast_watch.py`, `apex/live/exch_stops.py` |
 | **Hyperliquid Mainnet Pilot** | **BUILT & DISARMED** (`$5,000` hard cap, `2x` gross, `5%` coin cap, `10%` DD / `3%` day stops, 24 audit switches wired) | `apex/live/mainnet.py`, `apex/live/oms_switches.py`, `apex/evidence_sizing.py` |
-| **APEX Terminal (Unified PC + Mobile PWA)** | **LIVE** (unified single panel at `/`, TradingView Canvas charting, multi-pane terminal, Tailscale HTTPS, role-scoped links) | `apex/app/server.py`, `apex/app/apex2_data.py`, `apex/app/brand.py`, `apex/app/static/v2/` |
-| **Multi-Venue OMS Spine & Profiles** | **BUILT (ADAPTER-READY)** (idempotent `SentJournal`, cross-venue risk book, funding annualisation, venue calendars) | `apex/desk/venue_spine.py`, `apex/venue_profiles.py`, `apex/venue_calendar.py` |
+| **APEX Terminal `v17.0.0` (Unified PC + Mobile PWA)** | **LIVE** (obsidian-glass single panel at `/`, 3-Tier Multi-Venue Constellation, 4-Layer Connectivity Hub, Live Predictions & `$200k` 4-Tier Paper Marathon, 95-Engine Arsenal with Wave 15–16 Guardrails, SVI Options, Owner Super-Admin Control Plane, iPhone Dynamic Island safe-area & `apex-shell-v17` PWA) | `apex/app/server.py`, `apex/app/arsenal_data.py`, `apex/app/predictions_data.py`, `apex/app/venue_connectivity.py`, `apex/app/admin_control_plane.py`, `apex/app/static/v2/` |
+| **95-Engine Institutional Prop Arsenal (Waves 1–16)** | **BUILT · `PAPER_SHADOW_ONLY`** (`LIVE_ORDER_CAPABLE = False`, `FEE_SCHEDULE_VERIFIED = False`, pure-stdlib causal math, 10-pillar certification, Gatheral SVI tail-put hedge, Wave 15 12-pillar `$200k` total-system orchestrator, Wave 16A/16B rate-limit/liq-stress/corp-action/reconciler/WS-mirror/fencing/C256-C293-C283 guardrails — audited `0 CRITICAL · 0 HIGH`) | `apex/alpha/`, `apex/strategies/`, `apex/fund/`, `apex/micro/`, `apex/options/`, `apex/risk/`, `apex/desk/` |
+| **`$200k` 4-Tier Real-Data Paper Marathon** | **BUILT · `PAPER_SHADOW_ONLY`** (causal daily replay over local `data/hl/{d1,live}` parquets across 4 vol tiers with SHA-256 hash-chained journal into `state/paper/live_marathon/`) | `apex/fund/live_paper_marathon_runner.py` |
+| **Multi-Venue OMS Spine & Profiles** | **BUILT (ADAPTER-READY)** (idempotent `SentJournal`, cross-venue risk book, funding annualisation, venue calendars, leader-lease fencing & WS lifecycle mirror) | `apex/desk/venue_spine.py`, `apex/desk/fencing_capacity_harness.py`, `apex/desk/ws_order_lifecycle_mirror.py`, `apex/venue_profiles.py`, `apex/venue_calendar.py` |
 | **Intafaced Exchange MM Engine** | **CORE BUILT / ADAPTER STAGED** (quoting, inventory, toxicity & stop layers ready; connects via separate-repo venue adapter) | `apex/flow_mm.py`, `apex/micro/mm.py`, `apex/adl.py`, `docs/DIRECTION.md` |
 | **Tokyo Low-Latency Server & Commercial Licensing** | **PACKAGED / STAGED** (Docker Compose stack, pinned wheels, white-label `brand.py`, LP tear sheet) | `deploy/`, `apex/app/brand.py`, `scripts/verify_image_pins.py` |
 
@@ -78,24 +80,26 @@ Day-to-day operational runbook: **[docs/RUNBOOK.md](docs/RUNBOOK.md)**
 | `APEX Mainnet.bat` | Real-money mainnet loop — runs **only** when explicitly armed by the owner; never auto-started |
 | `deploy\pc_handover.bat` | Cleanly hands off execution from local PC to Tokyo server so no account ever has two writers |
 
-### Operator Preflight & Verification CLIs (Read-Only)
+### Operator Preflight & Verification CLIs (Read-Only / Paper-Only)
 ```bash
 python scripts/owner_preflight.py          # Ledger clock, paper twins, data/hl snapshot, 24 safety switches
+python -m apex.security_audit --root .     # 7/7 static zero-trust security, CSP, RBAC & strategy purity audit
 python -m apex.evidence_sizing             # One-screen Evidence-to-Size Governor & capital caps
 python -m apex.fund.ledger board           # Verified forward ledger scoreboard
 python apex/fund/ledger_verify.py state/ledger --online   # Standalone cryptographic + exchange audit
+python -m apex.fund.live_paper_marathon_runner --root . --backfill-days 90 --verify  # 4-tier $200k paper marathon (PAPER_SHADOW_ONLY)
 ```
 
 ---
 
 ## Repository Layout
 
-- `apex/`: Core trading, research, risk, OMS, and terminal packages:
-  - `apex/app/`: Unified APEX Terminal server (`server.py`), data layer (`apex2_data.py`, `data.py`, `trading.py`), white-label config (`brand.py`), kill-path verification (`kill_status.py`), SSE stream (`stream.py`), and zero-CDN frontend (`static/v2/`).
+- `apex/`: Core trading, research, risk, OMS, and terminal packages (**95 verified institutional engines on disk across Waves 1–16**):
+  - `apex/app/`: Unified APEX Terminal `v17.0.0` server (`server.py`), data layer (`apex2_data.py`, `arsenal_data.py`, `predictions_data.py`, `venue_connectivity.py`, `admin_control_plane.py`, `data.py`, `trading.py`), white-label config (`brand.py`), kill-path verification (`kill_status.py`), SSE stream (`stream.py`), and zero-CDN frontend (`static/v2/`).
   - `apex/live/`: Execution loops (`mainnet.py`, `stack_testnet.py`, `stack_exec.py`, `hl_core_exec.py`), protective stops (`exch_stops.py`), order gate (`order_gate.py`), reconciliation (`reconcile.py`), and 24 safety switches (`oms_switches.py`).
-  - `apex/desk/`: Order execution (`execution.py`), multi-venue OMS spine (`venue_spine.py`), and risk controls (`risk.py`).
-  - `apex/fund/`: Forward scoring (`hl_shadow.py`, `estate_shadow.py`, `paper_ideas.py`, `pilot_twin.py`, `netted_pilot_twin.py`) and tamper-evident ledgers (`ledger.py`, `ledger_verify.py`, `live_ledger.py`).
-  - `apex/strategies/`: Causal research strategies, overlays, portfolio blender, and holdout guards.
+  - `apex/desk/`: Order execution (`execution.py`), multi-venue OMS spine (`venue_spine.py`), CEX/Intafaced adapters (`cex_adapters.py`, `intafaced_adapter.py`), priority rate-limit governor (`priority_ratelimit_governor.py`), cross-venue margin rebalancer (`cross_venue_margin_rebalancer.py`), external settlement reconciler (`external_settlement_reconciler.py`), WS lifecycle mirror (`ws_order_lifecycle_mirror.py`), leader-lease fencing harness (`fencing_capacity_harness.py`), and risk controls (`risk.py`).
+  - `apex/fund/`: Forward scoring (`hl_shadow.py`, `estate_shadow.py`, `paper_ideas.py`, `pilot_twin.py`, `netted_pilot_twin.py`), tamper-evident ledgers (`ledger.py`, `ledger_verify.py`, `live_ledger.py`), 10-pillar certifier (`benchmark_certifier.py`), APEX Prime v3 super-stack (`apex_prime_superstack.py`), Wave 15 12-pillar total-system orchestrator (`apex_total_system_orchestrator.py`), `$200k` 4-tier paper marathon (`live_paper_marathon_runner.py`), portfolio margin recycler, online bandit router, auto-graduation pipeline, and C283 legacy challenger bridge (`legacy_challenger_bridge.py`).
+  - `apex/alpha/`, `apex/micro/`, `apex/options/`, `apex/risk/`, `apex/strategies/`: Causal alpha engines (`intraday_breadth_engine.py`, `basis_term_structure_alpha.py`, `liquidation_cascade_rebound.py`, `lst_peg_yield_arb.py`), maker rebate queue engine, Gatheral SVI vol surface & funding-financed tail-put hedge (`vol_surface_tail_hedge.py`), venue-local liquidation & ADL stress (`venue_local_liquidation_stress.py`), HIP-3 corporate action guard & weekend gap arb, oracle index-mark arb, implied funding swap arb, Kalman ecosystem pairs, and C256/C293 execution revival challenger (`execution_revival_challenger.py`).
 - `scripts/`: Hourly ticks (`fund_tick.py`, `paper_tick.py`, `hl_tick.py`), keepalive, preflight (`owner_preflight.py`), and read-only snapshot packager (`package_hl_snapshot.py`).
 - `deploy/`: Production Docker Compose deployment for Tokyo server ([deploy/README.md](deploy/README.md)).
 - `docs/`: [GROUND_TRUTH.md](docs/GROUND_TRUTH.md), [SYSTEM.md](docs/SYSTEM.md), [HL_EDGE.md](docs/HL_EDGE.md), [DIRECTION.md](docs/DIRECTION.md), [RUNBOOK.md](docs/RUNBOOK.md), [AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md).
@@ -107,7 +111,8 @@ python apex/fund/ledger_verify.py state/ledger --online   # Standalone cryptogra
 
 ```bash
 python -m pip install -r requirements.lock       # Exact verified dependencies (optional: pip install .[research])
-python -m pytest -q -p no:cacheprovider          # Full offline test suite (4,200+ tests)
+python -m pytest -q -p no:cacheprovider          # Full offline test suite (6,500+ tests)
+python -m apex.security_audit --root .           # Static security, RBAC, CSP & strategy purity check (7/7 PASS)
 python scripts/verify_image_pins.py              # Verify production Docker dependency pins
 python scripts/make_lock.py --write              # Regenerate lockfile after dependency updates
 ```
