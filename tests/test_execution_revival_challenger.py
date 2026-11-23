@@ -1643,3 +1643,58 @@ def test_audit_b3_bug22_post_execution_quotes_cannot_inflate_sample_gate() -> No
     assert res.distinct_tape_days == 30
     assert res.sample_gate_passed is False
     assert res.verdict == VERDICT_INSUFFICIENT_SAMPLE
+
+
+def test_audit_b4_bug22_per_policy_coverage_prevents_borrowing_later_policy_tape_days() -> None:
+    """Audit B4 #22: Registered QUEUE_SELECTIVE_MAKER finishing before midnight MUST NOT borrow PASSIVE_BOUNDED_FALLBACK's post-midnight tape days."""
+    cfg = C293Config(
+        passive_timeout_ms=60_000,
+        max_bbo_age_ms=30_000,
+        registered_policy=POLICY_QUEUE_SELECTIVE_MAKER,
+    )
+    day0 = 1_735_689_600_000
+    orders: list[C293Order] = []
+    tape: list[TapeQuoteEvent] = []
+
+    # Wide spread (> 2 ticks): QUEUE_SELECTIVE_MAKER posts 1 tick inside spread (59971, zero queue) and fills at t+1s
+    # BEFORE midnight on trade at 59971, while PASSIVE_BOUNDED_FALLBACK rests at 59970 and only finishes AFTER midnight!
+    for k in range(30):
+        day_start = day0 + (2 * k) * MS_PER_DAY
+        midnight = day_start + MS_PER_DAY
+        t_k = midnight - 2_000
+        orders.append(
+            C293Order(
+                order_id=f"ord_split_{k:02d}",
+                arm=ARM_C243,
+                cycle_id=f"CYC_SPLIT_{k:02d}",
+                decision_ts_ms=t_k,
+                coin="BTC",
+                side=1,
+                notional_usd=Decimal("1000.00"),
+                reference_mid=Decimal("60000.00"),
+                qty=Decimal("0.01666667"),
+            )
+        )
+        tape.append(TapeQuoteEvent("BTC", t_k - 100, t_k, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5")))
+        # Trade at 59971 fills QUEUE_SELECTIVE_MAKER (resting at 59971) BEFORE midnight, NOT PASSIVE_BOUNDED_FALLBACK (59970)!
+        tape.append(
+            TapeQuoteEvent(
+                "BTC", t_k + 1_000, t_k + 1_000, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5"),
+                trade_px=Decimal("59971"), trade_sz=Decimal("10"), trade_aggressor="A",
+            )
+        )
+        # Trade AFTER midnight fills PASSIVE_BOUNDED_FALLBACK at 59960 (giving fallback 60 days!)
+        tape.append(
+            TapeQuoteEvent(
+                "BTC", midnight + 1_000, midnight + 1_000, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5"),
+                trade_px=Decimal("59960"), trade_sz=Decimal("10"), trade_aggressor="A",
+            )
+        )
+
+    res = evaluate_c293_execution_policies(orders, tape, arm=ARM_C243, config=cfg, live=False)
+    assert res.judged_policy == POLICY_QUEUE_SELECTIVE_MAKER
+    assert res.raw_tape_days == 60
+    assert res.cohort_coverage_days == 30
+    assert res.distinct_tape_days == 30
+    assert res.sample_gate_passed is False
+    assert res.verdict == VERDICT_INSUFFICIENT_SAMPLE

@@ -1762,17 +1762,18 @@ def _merge_rejected_records(
     prior: Tuple[RejectedObservation, ...],
     current: Tuple[RejectedObservation, ...],
 ) -> Tuple[RejectedObservation, ...]:
-    """Preserve prior recorded rejections (especially STREAM_IDENTITY_MISMATCH) on re-normalization."""
+    """Preserve prior recorded rejections (including unhashable raw fields) on re-normalization."""
     if not prior:
         return current
     if not current:
         return prior
-    merged: List[RejectedObservation] = list(prior)
-    seen = set(prior)
-    for item in current:
-        if item not in seen:
+    merged: List[RejectedObservation] = []
+    for item in prior:
+        if item not in merged:
             merged.append(item)
-            seen.add(item)
+    for item in current:
+        if item not in merged:
+            merged.append(item)
     return tuple(merged)
 
 

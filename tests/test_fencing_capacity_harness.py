@@ -1220,3 +1220,49 @@ def test_audit_b3_bug21_non_usd_slash_pair_rejects_repeated_suffixes() -> None:
             canonicalize_symbol(bad_pair, venue="hyperliquid")
     assert canonicalize_symbol("ETH/BTC", venue="hyperliquid") == "ETH/BTC"
     assert canonicalize_symbol(canonicalize_symbol("ETH/BTC", venue="hyperliquid"), venue="hyperliquid") == "ETH/BTC"
+
+
+def test_audit_b4_bug10_quarantined_legacy_entry_never_blocks_unrelated_authorized_reduction() -> None:
+    """Audit B4 #10: An imported ACCEPTED entry for BTC-PERP-PERP MUST NOT block a standby's unrelated ETH FLATTEN."""
+    t0 = 1_763_000_000_000
+    ttl = 10_000
+    ambig_entry = LogicalIntentJournalEntry(
+        logical_order_id="0x" + "5" * 32,
+        cloid="0x" + "4" * 32,
+        book_id="stack_core",
+        cycle_tag="cycle-legacy-btc",
+        leg_id="",
+        symbol="BTC-PERP-PERP",
+        side="BUY",
+        notional_usd=Decimal("5000.00"),
+        intent="OPEN",
+        is_reduction=False,
+        leader_id="primary-old",
+        fencing_token=1,
+        status="ACCEPTED",
+        recorded_at_ms=t0,
+        updated_at_ms=t0 + 100,
+        reason="LEGACY_ACCEPTED",
+    )
+    boundary = FencedExecutionBoundary(intent_journal=[ambig_entry], live=False)
+    boundary.grant_lease(
+        leader_id="standby-live",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl + 100,
+        lease_expiry_ms=t0 + 2 * ttl + 100,
+    )
+    # Non-reduction opening remains quarantined fail-closed
+    res_open = boundary.submit_order(
+        FencedOrderRequest("standby-live", 2, "ETH", "BUY", Decimal("2500.00"), "OPEN", cycle_tag="c-open"),
+        now_ms=t0 + ttl + 200,
+    )
+    assert res_open.accepted is False
+    assert res_open.reason == "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED"
+
+    # Unrelated authorized ETH FLATTEN (risk reduction) MUST succeed!
+    res_flatten = boundary.submit_order(
+        FencedOrderRequest("standby-live", 2, "ETH", "SELL", Decimal("3000.00"), "FLATTEN", cycle_tag="c-flat"),
+        now_ms=t0 + ttl + 250,
+    )
+    assert res_flatten.accepted is True
+    assert res_flatten.status == "ACCEPTED_PAPER_SHADOW"

@@ -1019,6 +1019,7 @@ def test_audit_b3_bug2_excessive_long_exit_slippage_rejected_and_clamped_loss_co
         venue_states, shocks_ok, adl_watch=Decimal("0.005"), adl_high=Decimal("0.01")
     )
     b_out = res_ok["venues"]["binance"]
-    assert b_out["crisis_exit_price"] > 0.0
-    assert Decimal(b_out["forced_liquidation_loss_usd_exact"]) >= Decimal("0.00")
+    assert b_out["crisis_exit_price"] == pytest.approx(1710.0, abs=1e-6)
+    # Price slippage ($450.00 on $9,000) + Binance taker & liquidation fees ($40.50 = 45 bp) = $490.50!
+    assert Decimal(b_out["forced_liquidation_loss_usd_exact"]) == Decimal("490.50")
     assert b_out["conservation_residual_usd_exact"] == "0.00"

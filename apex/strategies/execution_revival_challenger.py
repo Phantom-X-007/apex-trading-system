@@ -3645,11 +3645,12 @@ def evaluate_c293_execution_policies(
     common_order_ids = [o.order_id for o in common_orders]
     rejected_orders_count = len(orders) - len(common_order_ids)
 
-    # Fix #22: Cohort tape coverage strictly over the UNION of actual per-order pricing windows
-    # `[order_start_ts, order_end_ts]` per evaluated coin (ignoring intervening quote-only days!).
-    cohort_utc_days: set[int] = set()
-    min_cohort_ts: Optional[int] = None
-    max_cohort_ts: Optional[int] = None
+    # Fix #22: Compute cohort tape coverage STRICTLY PER POLICY over the UNION of that
+    # policy's own actual per-order pricing windows `[t0 - max_bbo_age_ms, pricing_end_ts_ms]`
+    # so no policy can ever borrow later tape days from another policy!
+    policy_cohort_utc_days: Dict[str, set[int]] = {pol: set() for pol in C293_POLICIES}
+    policy_min_cohort_ts: Dict[str, Optional[int]] = {pol: None for pol in C293_POLICIES}
+    policy_max_cohort_ts: Dict[str, Optional[int]] = {pol: None for pol in C293_POLICIES}
     if common_orders:
         for ord_item in common_orders:
             evs_c = per_coin_events.get(ord_item.coin, ())
@@ -3658,33 +3659,30 @@ def evaluate_c293_execution_policies(
                 continue
             t0 = ord_item.decision_ts_ms
             win_lo = t0 - cfg.max_bbo_age_ms
-            actual_end_ts = max(
-                priced_by_order[ord_item.order_id][pol].pricing_end_ts_ms
-                for pol in C293_POLICIES
-            )
-            win_hi = min(t0 + cfg.passive_timeout_ms, max(t0, actual_end_ts))
             pos0 = bisect.bisect_right(arrs_c, t0) - 1
-            end_pos = bisect.bisect_right(arrs_c, win_hi)
             start_idx = max(0, pos0)
-            for k in range(start_idx, end_pos):
-                ev = evs_c[k]
-                ev_t = ev["event_ts_ms"]
-                arr_t = ev["arrival_ts_ms"]
-                if win_lo <= ev_t <= win_hi and arr_t <= win_hi:
-                    # Pre-arrival fresh quotes within max_bbo_age_ms attribute to the order's UTC day
-                    covered_ts = t0 if ev_t < t0 else ev_t
-                    cohort_utc_days.add(covered_ts // MS_PER_DAY)
-                    if min_cohort_ts is None or ev_t < min_cohort_ts:
-                        min_cohort_ts = ev_t
-                    if max_cohort_ts is None or ev_t > max_cohort_ts:
-                        max_cohort_ts = ev_t
+            for pol in C293_POLICIES:
+                pol_end_ts = priced_by_order[ord_item.order_id][pol].pricing_end_ts_ms
+                win_hi = min(t0 + cfg.passive_timeout_ms, max(t0, pol_end_ts))
+                end_pos = bisect.bisect_right(arrs_c, win_hi)
+                days_set = policy_cohort_utc_days[pol]
+                for k in range(start_idx, end_pos):
+                    ev = evs_c[k]
+                    ev_t = ev["event_ts_ms"]
+                    arr_t = ev["arrival_ts_ms"]
+                    if win_lo <= ev_t <= win_hi and arr_t <= win_hi:
+                        covered_ts = t0 if ev_t < t0 else ev_t
+                        days_set.add(covered_ts // MS_PER_DAY)
+                        cur_min = policy_min_cohort_ts[pol]
+                        cur_max = policy_max_cohort_ts[pol]
+                        if cur_min is None or ev_t < cur_min:
+                            policy_min_cohort_ts[pol] = ev_t
+                        if cur_max is None or ev_t > cur_max:
+                            policy_max_cohort_ts[pol] = ev_t
 
-    cohort_coverage_days_count = len(cohort_utc_days)
-    tape_span_days = (
-        _q_ratio(Decimal(max_cohort_ts - min_cohort_ts) / Decimal(MS_PER_DAY))
-        if (min_cohort_ts is not None and max_cohort_ts is not None and max_cohort_ts >= min_cohort_ts)
-        else _ZERO
-    )
+    policy_cohort_days_count: Dict[str, int] = {
+        pol: len(policy_cohort_utc_days[pol]) for pol in C293_POLICIES
+    }
 
     # Group common orders by decision cycle (ordered deterministically by earliest decision_ts_ms, then cycle_id)
     cycles_map: Dict[str, List[str]] = {}
@@ -3816,10 +3814,11 @@ def evaluate_c293_execution_policies(
         ann_mean_pct = _q_bp(mean_sav * denom_ann)
         ann_lb_pct = _q_bp(lb_cons * denom_ann)
         beats_ctrl = True if ctrl_bp is None else (mean_sav > ctrl_bp)
+        pol_cov_days = policy_cohort_days_count[pol]
         covered = (
             pol != POLICY_IMMEDIATE_IOC
             and n_cycles >= cfg.min_decision_cycles
-            and cohort_coverage_days_count >= cfg.min_tape_days
+            and pol_cov_days >= cfg.min_tape_days
             and tot_unfill_ntl <= ioc_total_unfilled_ntl
             and ann_lb_pct >= hist_deficit_pct
             and lb_cons >= req_deficit_bp
@@ -3866,6 +3865,15 @@ def evaluate_c293_execution_policies(
             if p_qs.conservative_lower_bound_bp > p_fb.conservative_lower_bound_bp
             else POLICY_PASSIVE_BOUNDED_FALLBACK
         )
+
+    cohort_coverage_days_count = policy_cohort_days_count[judged_policy]
+    judged_min_ts = policy_min_cohort_ts[judged_policy]
+    judged_max_ts = policy_max_cohort_ts[judged_policy]
+    tape_span_days = (
+        _q_ratio(Decimal(judged_max_ts - judged_min_ts) / Decimal(MS_PER_DAY))
+        if (judged_min_ts is not None and judged_max_ts is not None and judged_max_ts >= judged_min_ts)
+        else _ZERO
+    )
 
     sample_gate_passed = (
         (cohort_coverage_days_count >= cfg.min_tape_days)

@@ -1163,3 +1163,27 @@ class TestWave16AdversarialAuditProbes:
         assert res_t1.verdict == "CONTROL_MISMATCH_REJECTED"
         assert res_t1.graduation_ready is False
         assert "STREAM_IDENTITY_MISMATCH" in res_t1.advisory_note
+
+    def test_audit_b4_bug15_unhashable_raw_rejected_field_merges_cleanly_on_reevaluation(self) -> None:
+        """Audit B4 #15: Merging rejections containing unhashable raw fields (e.g. event_ts_ms=[]) MUST NOT raise TypeError."""
+        chal, ctrl, dec_ts = self._make_daily_pair("whale_exit", "c281_half_cut_control", n_days=10)
+        bad_records = [
+            ctrl.observations[0],
+            {
+                "stream_id": "foreign_stream",
+                "bar_open_ts_ms": ctrl.observations[0].bar_open_ts_ms + lcb.DAY_MS,
+                "event_ts_ms": [],  # Unhashable list!
+                "arrival_ts_ms": ctrl.observations[0].arrival_ts_ms + lcb.DAY_MS,
+                "net_return": 0.001,
+                "finalized": True,
+            },
+        ]
+        norm = lcb.normalize_legacy_forward_stream(
+            "c281_half_cut_control", bad_records, decision_ts_ms=dec_ts
+        )
+        assert any(r.reason_code == "STREAM_IDENTITY_MISMATCH" for r in norm.rejected_records)
+        # Re-evaluate 1ms earlier than valid observation arrival so valid row is now UNARRIVED_DATA_REJECTED too!
+        earlier_ts = ctrl.observations[0].arrival_ts_ms - 1
+        res = lcb.evaluate_legacy_challenger_vs_control(chal, norm, decision_ts_ms=earlier_ts)
+        assert res.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res.graduation_ready is False

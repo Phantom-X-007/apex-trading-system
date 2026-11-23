@@ -1394,7 +1394,7 @@ class OrderLifecycleMirror:
         self._seen_fill_ids: Set[str] = set()
         self._confirmed_fill_attribution: Dict[str, str] = {}
         self._confirmed_fill_details: Dict[
-            str, Tuple[str, str, Decimal, Decimal, Optional[Decimal], bool]
+            str, Tuple[str, str, Decimal, Decimal, Optional[Decimal], Optional[bool]]
         ] = {}
 
         self._orphan_actions: List[OrphanFallbackAction] = []
@@ -2500,11 +2500,12 @@ class OrderLifecycleMirror:
                         and p_fee is not None
                         and q_usd(frec.fee_usd) != q_usd(p_fee)
                     )
+                    maker_conflict = p_maker is not None and p_maker != frec.is_maker
                     if (
                         p_coin != frec.coin
                         or p_qty != frec.fill_qty
-                        or p_px != frec.fill_px
-                        or p_maker != frec.is_maker
+                        or q_px(p_px) != q_px(frec.fill_px)
+                        or maker_conflict
                         or fee_conflict
                     ):
                         _add_conflict(
@@ -2800,7 +2801,9 @@ class OrderLifecycleMirror:
                         )
                         continue
             else:
-                new_snap_fids = [fid for fid in snap.fill_ids if fid not in already_seen_for_order]
+                new_snap_fids = list(
+                    dict.fromkeys(fid for fid in snap.fill_ids if fid not in already_seen_for_order)
+                )
                 if delta_qty > _DEC_ZERO and not new_snap_fids:
                     _add_conflict(
                         f"{snap.cloid}: REST_FILL_EVIDENCE_MISSING — REST filled_qty increase "
@@ -2808,6 +2811,33 @@ class OrderLifecycleMirror:
                         cloid=snap.cloid,
                     )
                     continue
+                if delta_qty > _DEC_ZERO and len(new_snap_fids) > 1:
+                    _add_conflict(
+                        f"{snap.cloid}: REST_FILL_EVIDENCE_AMBIGUOUS — multiple new fill_ids "
+                        f"{new_snap_fids!r} for delta ({delta_qty}) require itemized reconciled_fills",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                single_snap_detail: Optional[Tuple[str, Decimal, Decimal, Optional[Decimal]]] = None
+                if delta_qty > _DEC_ZERO and len(new_snap_fids) == 1:
+                    assert snap.avg_fill_px is not None
+                    delta_notional = _normalize_zero(
+                        (snap.filled_qty * snap.avg_fill_px) - order.filled_notional_usd
+                    )
+                    if delta_notional <= _DEC_ZERO:
+                        _add_conflict(
+                            f"{snap.cloid}: REST_FILL_NOTIONAL_MISMATCH — implied delta notional "
+                            f"({delta_notional}) must be > 0 for delta ({delta_qty})",
+                            cloid=snap.cloid,
+                        )
+                        continue
+                    implied_px = delta_notional / delta_qty
+                    implied_fee = (
+                        _normalize_zero(snap.fees_paid_usd - order.fees_paid_usd)
+                        if snap.fees_paid_usd is not None
+                        else self._estimate_fill_fee(delta_qty, implied_px, order.post_only)
+                    )
+                    single_snap_detail = (new_snap_fids[0], delta_qty, implied_px, implied_fee)
 
             planned_updates[snap.cloid] = {
                 "kind": "snapshot",
@@ -2819,6 +2849,7 @@ class OrderLifecycleMirror:
                 "increment_cancel_race": increment_cancel_race,
                 "commit_fill_ids": tuple(dict.fromkeys(commit_fill_ids)),
                 "new_fills": snap_new_fills,
+                "single_snap_fill_detail": single_snap_detail if reconciled_fills is None else None,
             }
 
         # Account for EVERY tracked unresolved order omitted from REST open/terminal snapshots.
@@ -3038,6 +3069,17 @@ class OrderLifecycleMirror:
                             else:
                                 order.taker_filled_qty = _normalize_zero(
                                     order.taker_filled_qty + delta_qty
+                                )
+                            single_detail = plan.get("single_snap_fill_detail")
+                            if single_detail is not None:
+                                s_fid, s_qty, s_px, s_fee = single_detail
+                                self._confirmed_fill_details[s_fid] = (
+                                    owner_key,
+                                    order.coin,
+                                    s_qty,
+                                    s_px,
+                                    s_fee,
+                                    None,
                                 )
                     for fid in plan["commit_fill_ids"]:
                         if fid not in order.fill_ids:

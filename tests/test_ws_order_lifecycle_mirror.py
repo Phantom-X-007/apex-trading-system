@@ -2643,3 +2643,79 @@ def test_audit_b3_bug9_fallback_requires_new_unique_fill_ids_for_positive_delta(
             now_ms=t0 + 35,
         )
     assert mirror.get_orphan_fallback(fb2.fallback_id).confirmed_filled_qty == Decimal("0")  # type: ignore[union-attr]
+
+
+def test_audit_b4_bug8_single_id_snapshot_persists_fill_details_and_multi_id_requires_itemized_fills() -> None:
+    """Audit B4 #8: Single-ID REST snapshot persists fill details so later conflicting RestFillRecord fails; multi-ID requires reconciled_fills."""
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid1 = encode_deterministic_cloid("hyperliquid", "b4-bug8-1", "ETH", "single-id")
+    cid2 = encode_deterministic_cloid("hyperliquid", "b4-bug8-2", "ETH", "multi-id")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid", cloid=cid1, coin="ETH", side=OrderSide.BUY,
+            qty=Decimal("2"), limit_px=Decimal("3000"), reduce_only=False, post_only=True, sent_ts_ms=t0,
+        )
+    )
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid", cloid=cid2, coin="ETH", side=OrderSide.BUY,
+            qty=Decimal("2"), limit_px=Decimal("3000"), reduce_only=False, post_only=True, sent_ts_ms=t0,
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid", seq_num=3, event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 10, arrival_ts_ms=t0 + 12, cloid=cid1,
+        ),
+        now_ms=t0 + 12,
+    )
+    # Multi-ID delta without itemized reconciled_fills MUST fail closed (ambiguous attribution)!
+    rec_ambig = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=3,
+        order_snapshots=[
+            RestOrderSnapshot(cloid=cid1, coin="ETH", status=OrderState.CANCELLED, filled_qty=Decimal("1"), avg_fill_px=Decimal("3000"), fees_paid_usd=Decimal("1"), fill_ids=("f-single-1",)),
+            RestOrderSnapshot(cloid=cid2, coin="ETH", status=OrderState.CANCELLED, filled_qty=Decimal("2"), avg_fill_px=Decimal("3000"), fill_ids=("f-m1", "f-m2")),
+        ],
+        now_ms=t0 + 25,
+        snapshot_ts_ms=t0 + 20,
+        arrival_ts_ms=t0 + 22,
+    )
+    assert rec_ambig.reconciled is False
+    assert any("REST_FILL_EVIDENCE_AMBIGUOUS" in c for c in rec_ambig.conflicts)
+
+    # Single-ID snapshot reconciles and persists (qty=1, px=3000, fee=1) for "f-single-1"
+    rec_ok = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=3,
+        order_snapshots=[
+            RestOrderSnapshot(cloid=cid1, coin="ETH", status=OrderState.CANCELLED, filled_qty=Decimal("1"), avg_fill_px=Decimal("3000"), fees_paid_usd=Decimal("1"), fill_ids=("f-single-1",)),
+            RestOrderSnapshot(cloid=cid2, coin="ETH", status=OrderState.OPEN, filled_qty=Decimal("0")),
+        ],
+        now_ms=t0 + 30,
+        snapshot_ts_ms=t0 + 25,
+        arrival_ts_ms=t0 + 28,
+    )
+    assert rec_ok.reconciled is True
+
+    # Trigger another halt and submit conflicting RestFillRecord for "f-single-1" (qty=2, px=3100, fee=9) -> MUST FAIL CLOSED!
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid", seq_num=6, event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 40, arrival_ts_ms=t0 + 42, cloid=cid2,
+        ),
+        now_ms=t0 + 42,
+    )
+    rec_conflict = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=6,
+        order_snapshots=[
+            RestOrderSnapshot(cloid=cid2, coin="ETH", status=OrderState.CANCELLED, filled_qty=Decimal("0")),
+        ],
+        reconciled_fills=[
+            RestFillRecord(cloid=cid1, coin="ETH", fill_id="f-single-1", fill_qty=Decimal("2"), fill_px=Decimal("3100"), fee_usd=Decimal("9")),
+        ],
+        now_ms=t0 + 50,
+        snapshot_ts_ms=t0 + 45,
+        arrival_ts_ms=t0 + 48,
+    )
+    assert rec_conflict.reconciled is False
+    assert any("REST_FILL_CONFLICTING_EVIDENCE" in c for c in rec_conflict.conflicts)

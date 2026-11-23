@@ -1252,16 +1252,16 @@ def evaluate_venue_local_liquidation_step(
                 and (equity_pre_liq_usd <= margin_post.maintenance_margin_usd or equity_pre_liq_usd <= _ZERO)
             )
 
-            # Adverse crisis exit cost (strictly non-mid: half-spread + taker + impact + liq fee)
+            # Adverse crisis exit cost (strictly non-mid: executable exit slippage + venue taker/liq fees)
             if sh.explicit_exit_slippage_bp is not None:
                 exit_price_slip_bp = sh.explicit_exit_slippage_bp
-                exit_fee_bp = _ZERO
-                exit_cost_bp = sh.explicit_exit_slippage_bp
-                if exit_cost_bp <= _ZERO and notional_mark_usd > _ZERO:
+                if exit_price_slip_bp <= _ZERO and notional_mark_usd > _ZERO:
                     raise ValueError(
                         f"{st.venue}: exit_slippage_bp must be > 0 when enforce_no_mid_fill=True (no mid fills)"
                     )
-                rehedge_exit_bp = sh.explicit_exit_slippage_bp
+                exit_fee_bp = prof.taker_bp + prof.liquidation_fee_bp
+                rehedge_exit_bp = exit_price_slip_bp + prof.taker_bp
+                exit_cost_bp = rehedge_exit_bp + prof.liquidation_fee_bp
             else:
                 exit_price_slip_bp = (
                     prof.base_half_spread_bp

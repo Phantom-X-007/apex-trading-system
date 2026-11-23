@@ -1756,7 +1756,20 @@ class FencedExecutionBoundary:
 
         quarantined = self._intent_journal.unresolved_quarantined_entries()
         if quarantined:
-            return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", quarantined[0], canonical_lid
+            if not order.is_reduction:
+                return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", quarantined[0], canonical_lid
+            # Risk reductions (FLATTEN / REDUCE) are NEVER blocked by unrelated quarantined entries;
+            # block ONLY if a quarantined entry potentially matches this reduction intent.
+            for q_entry in quarantined:
+                if q_entry.cloid == order.cloid or (
+                    q_entry.book_id == order.book_id
+                    and q_entry.cycle_tag == order.cycle_tag
+                    and q_entry.leg_id == order.leg_id
+                    and q_entry.side == order.side
+                    and q_entry.notional_usd == order.notional_usd
+                    and q_entry.intent == order.intent
+                ):
+                    return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", q_entry, canonical_lid
 
         existing_by_cloid = self._intent_journal.get_by_cloid(order.cloid)
 
