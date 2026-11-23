@@ -1914,10 +1914,64 @@ def _project_unit_weights_polytope(
     return w, ""
 
 
+def _resolve_margin_proof_pair_field(
+    proof: Mapping[str, Any],
+    primary_key: str,
+    alias_key: str,
+    *,
+    required: bool,
+) -> Tuple[Any, bool]:
+    """Resolve a canonical margin-proof field and optional alias, rejecting any conflict."""
+    has_primary = primary_key in proof and proof[primary_key] is not None
+    has_alias = alias_key in proof and proof[alias_key] is not None
+    if has_primary and has_alias:
+        p_val = proof[primary_key]
+        a_val = proof[alias_key]
+        if isinstance(p_val, bool) or isinstance(a_val, bool):
+            return None, False
+        if _is_finite_number(p_val) and _is_finite_number(a_val):
+            if abs(float(p_val) - float(a_val)) > 1e-12:
+                return None, False
+        elif p_val != a_val:
+            return None, False
+        return p_val, True
+    if has_primary:
+        return proof[primary_key], True
+    if has_alias:
+        return proof[alias_key], True
+    if required:
+        return None, False
+    return None, True
+
+
 def compute_margin_offset_proof_digest(proof: Mapping[str, Any]) -> str:
-    """Compute canonical 64-hex SHA-256 attestation digest for a venue-local paired margin offset proof."""
+    """Compute canonical 64-hex SHA-256 attestation digest binding EVERY validated proof field."""
+    schema_val = proof.get("schema", MARGIN_OFFSET_PROOF_SCHEMA)
+    if not isinstance(schema_val, str) or schema_val != MARGIN_OFFSET_PROOF_SCHEMA:
+        raise ValueError(f"unsupported margin offset proof schema: {schema_val!r}")
+    as_of_raw, as_of_ok = _resolve_margin_proof_pair_field(
+        proof, "proof_as_of_ts_ms", "as_of_ts_ms", required=True
+    )
+    if not as_of_ok or not _is_valid_ts_ms(as_of_raw):
+        raise ValueError(f"invalid or conflicting proof_as_of_ts_ms: {as_of_raw!r}")
+    exp_raw, exp_ok = _resolve_margin_proof_pair_field(
+        proof, "proof_expires_ts_ms", "expires_ts_ms", required=False
+    )
+    if not exp_ok or (exp_raw is not None and not _is_valid_ts_ms(exp_raw)):
+        raise ValueError(f"invalid or conflicting proof_expires_ts_ms: {exp_raw!r}")
+    matched_raw, matched_ok = _resolve_margin_proof_pair_field(
+        proof, "verified_matched_notional_frac", "matched_offset_fraction", required=True
+    )
+    if not matched_ok or not _is_finite_number(matched_raw):
+        raise ValueError(f"invalid or conflicting verified_matched_notional_frac: {matched_raw!r}")
+    fin_raw = proof.get("verified_financing_offset_fraction", 0.0)
+    if fin_raw is None:
+        fin_raw = 0.0
+    if not _is_finite_number(fin_raw):
+        raise ValueError(f"invalid verified_financing_offset_fraction: {fin_raw!r}")
+
     canonical = dumps_strict_json({
-        "schema": MARGIN_OFFSET_PROOF_SCHEMA,
+        "schema": schema_val,
         "proof_id": str(proof["proof_id"]).strip(),
         "account_id": str(proof["account_id"]).strip(),
         "venue": str(proof["venue"]).strip(),
@@ -1925,12 +1979,12 @@ def compute_margin_offset_proof_digest(proof: Mapping[str, Any]) -> str:
         "short_pillar_id": str(proof["short_pillar_id"]).strip(),
         "long_position_id": str(proof["long_position_id"]).strip(),
         "short_position_id": str(proof["short_position_id"]).strip(),
-        "verified_matched_notional_frac": _clean_float(float(proof["verified_matched_notional_frac"]), 6),
-        "verified_financing_offset_fraction": _clean_float(
-            float(proof.get("verified_financing_offset_fraction", 0.0)), 6
-        ),
-        "proof_as_of_ts_ms": int(proof["proof_as_of_ts_ms"]),
+        "verified_matched_notional_frac": _clean_float(float(matched_raw), 6),
+        "verified_financing_offset_fraction": _clean_float(float(fin_raw), 6),
+        "proof_as_of_ts_ms": int(as_of_raw),
+        "proof_expires_ts_ms": None if exp_raw is None else int(exp_raw),
         "venue_margin_engine_verified": bool(proof["venue_margin_engine_verified"]),
+        "verified": bool(proof.get("verified", False)),
     })
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -1946,11 +2000,12 @@ def build_verified_venue_margin_offset_proof(
     short_position_id: str,
     verified_matched_notional_frac: float,
     proof_as_of_ts_ms: int,
+    proof_expires_ts_ms: Optional[int] = None,
     verified_financing_offset_fraction: float = 0.0,
     venue_margin_engine_verified: bool = True,
     verified: bool = True,
 ) -> Dict[str, Any]:
-    """Construct a position-, account-, venue-, timestamp-, and digest-bound margin offset proof."""
+    """Construct a position-, account-, venue-, timestamp-, expiry-, and digest-bound margin offset proof."""
     if not isinstance(proof_id, str) or not proof_id.strip():
         raise ValueError("proof_id must be a non-empty string")
     if not isinstance(account_id, str) or not account_id.strip():
@@ -1975,6 +2030,9 @@ def build_verified_venue_margin_offset_proof(
         raise ValueError("verified_financing_offset_fraction must be in [0.0, 0.50]")
     if not _is_valid_ts_ms(proof_as_of_ts_ms):
         raise ValueError("proof_as_of_ts_ms must be a valid non-negative integer timestamp")
+    if proof_expires_ts_ms is not None:
+        if not _is_valid_ts_ms(proof_expires_ts_ms) or proof_expires_ts_ms < proof_as_of_ts_ms:
+            raise ValueError("proof_expires_ts_ms must be a valid integer timestamp >= proof_as_of_ts_ms")
 
     proof: Dict[str, Any] = {
         "schema": MARGIN_OFFSET_PROOF_SCHEMA,
@@ -1988,6 +2046,7 @@ def build_verified_venue_margin_offset_proof(
         "verified_matched_notional_frac": _clean_float(float(verified_matched_notional_frac), 6),
         "verified_financing_offset_fraction": _clean_float(float(verified_financing_offset_fraction), 6),
         "proof_as_of_ts_ms": int(proof_as_of_ts_ms),
+        "proof_expires_ts_ms": None if proof_expires_ts_ms is None else int(proof_expires_ts_ms),
         "venue_margin_engine_verified": bool(venue_margin_engine_verified),
         "verified": bool(verified),
     }
@@ -2014,9 +2073,12 @@ def _validate_margin_offset_proof_bundle(
         active on `venue` with non-zero portfolio weight, distinct non-empty position IDs
         (`long_position_id`, `short_position_id`), `verified_matched_notional_frac` strictly
         bounded by `min(unit_w[long], unit_w[short])` (and remaining unpledged paired weight),
-        `proof_as_of_ts_ms <= decision_ts_ms` within `max_proof_age_ms`, explicit
-        `verified is True` AND `venue_margin_engine_verified is True`, AND valid 64-hex
-        `attestation_sha256` matching `compute_margin_offset_proof_digest(proof)`.
+        `proof_as_of_ts_ms <= decision_ts_ms` within `max_proof_age_ms`, digest-bound expiry
+        `proof_expires_ts_ms` (`expires_ts_ms`), explicit `verified is True` AND
+        `venue_margin_engine_verified is True`, AND valid 64-hex `attestation_sha256`
+        matching `compute_margin_offset_proof_digest(proof)`.
+      - Rejects duplicate pledging of any `(account_id, venue, position_id)` lot across
+        distinct `proof_id`s and any over-pledge of remaining unmatched pillar exposure.
       - Whenever ANY supplied proof fails ANY binding or exceeds actual held paired exposure,
         returns `([], rejection_reasons)` so callers fall back fail-closed to the standalone
         undiscounted margin ceiling (`max_margin_util`).
@@ -2043,13 +2105,16 @@ def _validate_margin_offset_proof_bundle(
     if not _is_valid_ts_ms(decision_ts_ms):
         return [], ["missing_or_invalid_decision_ts_ms_for_margin_proof"]
 
-    deduped: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+    deduped_by_proof_id: Dict[str, Dict[str, Any]] = {}
     reasons: List[str] = []
 
     for map_key, proof in raw_items:
         tag = map_key or "proof"
         if not isinstance(proof, Mapping):
             reasons.append(f"{tag}:non_mapping_proof")
+            continue
+        if "schema" in proof and proof["schema"] != MARGIN_OFFSET_PROOF_SCHEMA:
+            reasons.append(f"{tag}:invalid_proof_schema")
             continue
         if proof.get("verified") is not True:
             reasons.append(f"{tag}:verified_flag_not_true")
@@ -2109,9 +2174,13 @@ def _validate_margin_offset_proof_bundle(
         ):
             reasons.append(f"{tag}:missing_or_duplicate_paired_position_ids")
             continue
+        long_pos_clean = long_pos.strip()
+        short_pos_clean = short_pos.strip()
 
-        proof_ts = proof.get("proof_as_of_ts_ms")
-        if not _is_valid_ts_ms(proof_ts):
+        proof_ts, as_of_ok = _resolve_margin_proof_pair_field(
+            proof, "proof_as_of_ts_ms", "as_of_ts_ms", required=True
+        )
+        if not as_of_ok or not _is_valid_ts_ms(proof_ts):
             reasons.append(f"{tag}:missing_or_invalid_proof_as_of_ts_ms")
             continue
         if proof_ts > decision_ts_ms:
@@ -2120,14 +2189,22 @@ def _validate_margin_offset_proof_bundle(
         if (decision_ts_ms - proof_ts) > max_proof_age_ms:
             reasons.append(f"{tag}:stale_proof_exceeds_max_age_ms:{decision_ts_ms - proof_ts}>{max_proof_age_ms}")
             continue
-        if proof.get("proof_expires_ts_ms") is not None:
-            exp_ts = proof.get("proof_expires_ts_ms")
-            if not _is_valid_ts_ms(exp_ts) or decision_ts_ms > exp_ts:
+
+        exp_ts, exp_ok = _resolve_margin_proof_pair_field(
+            proof, "proof_expires_ts_ms", "expires_ts_ms", required=False
+        )
+        if not exp_ok:
+            reasons.append(f"{tag}:conflicting_proof_expires_ts_ms")
+            continue
+        if exp_ts is not None:
+            if not _is_valid_ts_ms(exp_ts) or exp_ts < proof_ts or decision_ts_ms > exp_ts:
                 reasons.append(f"{tag}:expired_margin_offset_proof")
                 continue
 
-        raw_matched = proof.get("verified_matched_notional_frac")
-        if not _is_finite_number(raw_matched) or not (0.0 < float(raw_matched) <= 0.50):
+        raw_matched, matched_ok = _resolve_margin_proof_pair_field(
+            proof, "verified_matched_notional_frac", "matched_offset_fraction", required=True
+        )
+        if not matched_ok or not _is_finite_number(raw_matched) or not (0.0 < float(raw_matched) <= 0.50):
             reasons.append(f"{tag}:invalid_or_missing_verified_matched_notional_frac")
             continue
         matched_frac = float(raw_matched)
@@ -2163,23 +2240,29 @@ def _validate_margin_offset_proof_bundle(
             )
             continue
 
-        p_lo, p_hi = sorted((long_pid, short_pid))
-        dedup_key = (proof_id.strip(), account_id.strip(), venue_clean, p_lo, p_hi)
-        if dedup_key in deduped:
-            prev_rec = deduped[dedup_key]
+        proof_id_clean = proof_id.strip()
+        account_id_clean = account_id.strip()
+        if proof_id_clean in deduped_by_proof_id:
+            prev_rec = deduped_by_proof_id[proof_id_clean]
             if (
                 prev_rec["attestation_sha256"] != attestation
                 or abs(prev_rec["matched_frac"] - matched_frac) > 1e-12
+                or prev_rec["account_id"] != account_id_clean
+                or prev_rec["venue"] != venue_clean
+                or prev_rec["long_position_id"] != long_pos_clean
+                or prev_rec["short_position_id"] != short_pos_clean
             ):
                 reasons.append(f"{tag}:conflicting_duplicate_proof_binding")
                 continue
         else:
-            deduped[dedup_key] = {
-                "proof_id": proof_id.strip(),
-                "account_id": account_id.strip(),
+            deduped_by_proof_id[proof_id_clean] = {
+                "proof_id": proof_id_clean,
+                "account_id": account_id_clean,
                 "venue": venue_clean,
                 "long_idx": idx_long,
                 "short_idx": idx_short,
+                "long_position_id": long_pos_clean,
+                "short_position_id": short_pos_clean,
                 "matched_frac": matched_frac,
                 "fin_off": fin_off,
                 "attestation_sha256": attestation,
@@ -2188,11 +2271,28 @@ def _validate_margin_offset_proof_bundle(
     if reasons:
         return [], reasons
 
-    # Verify non-overlapping paired capacity across all deduplicated proofs (zero double-pledging)
+    # Verify strict lot-level uniqueness across (account_id, venue, position_id) AND
+    # non-overlapping paired pillar capacity across all distinct proof_ids (zero double-pledging!)
+    seen_position_lots: Dict[Tuple[str, str, str], str] = {}
     rem_w = [float(x) for x in unit_w]
     accepted: List[Dict[str, Any]] = []
-    for dk in sorted(deduped.keys()):
-        rec = deduped[dk]
+    for pid_key in sorted(deduped_by_proof_id.keys()):
+        rec = deduped_by_proof_id[pid_key]
+        long_lot_key = (rec["account_id"], rec["venue"], rec["long_position_id"])
+        short_lot_key = (rec["account_id"], rec["venue"], rec["short_position_id"])
+        if long_lot_key in seen_position_lots:
+            return [], [
+                f"{rec['proof_id']}:duplicate_position_lot_pledge:"
+                f"{rec['venue']}:{rec['account_id']}:{rec['long_position_id']}"
+            ]
+        if short_lot_key in seen_position_lots:
+            return [], [
+                f"{rec['proof_id']}:duplicate_position_lot_pledge:"
+                f"{rec['venue']}:{rec['account_id']}:{rec['short_position_id']}"
+            ]
+        seen_position_lots[long_lot_key] = rec["proof_id"]
+        seen_position_lots[short_lot_key] = rec["proof_id"]
+
         li = rec["long_idx"]
         si = rec["short_idx"]
         mf = rec["matched_frac"]
@@ -2811,6 +2911,7 @@ def generate_total_system_panel(
     pillar_gross_returns: Dict[str, List[float]] = {pid: [] for pid in PILLAR_IDS}
     pillar_net_pre_rebal: Dict[str, List[float]] = {pid: [] for pid in PILLAR_IDS}
     pillar_vols: Dict[str, List[float]] = {pid: [] for pid in PILLAR_IDS}
+    settled_funding_cashflows: Dict[str, List[float]] = {pid: [] for pid in PILLAR_IDS}
     context_bars: List[TotalSystemContextBar] = []
 
     ewma_var = [(sp.ann_vol_ref / math.sqrt(DAYS_PER_YEAR)) ** 2 for sp in PILLAR_CATALOG]
@@ -2863,6 +2964,7 @@ def generate_total_system_panel(
         close_ts = ev_ts + DAY_MS
         arrival_ts = close_ts + 400       # Explicit arrival latency AFTER daily bar close
         decision_ts = close_ts + 1_000    # Explicit decision clock >= arrival_ts
+        funding_surplus_r = round(funding_surplus, 7)
         context_bars.append(
             TotalSystemContextBar(
                 event_ts_ms=ev_ts,
@@ -2872,7 +2974,7 @@ def generate_total_system_panel(
                 realized_vol_ann=round(rv_ann, 4),
                 hawkes_score=round(hawkes, 4),
                 vpin_score=round(vpin, 4),
-                funding_surplus_rate=round(funding_surplus, 7),
+                funding_surplus_rate=funding_surplus_r,
                 crisis_shock_intensity=round(shock_int, 4),
                 bar_open_ts_ms=ev_ts,
                 bar_close_ts_ms=close_ts,
@@ -2927,10 +3029,23 @@ def generate_total_system_panel(
                 vol_scale = math.sqrt(sp.fill_efficiency)
                 post_haircut = adj_edge + sd_daily * vol_scale * corr_shocks[i]
             else:
+                edge_mult = 1.0
                 post_haircut = raw_gross
 
+            post_haircut_r = round(post_haircut, 8)
             pillar_gross_returns[sp.pillar_id].append(round(raw_gross, 8))
-            pillar_net_pre_rebal[sp.pillar_id].append(round(post_haircut, 8))
+            pillar_net_pre_rebal[sp.pillar_id].append(post_haircut_r)
+
+            # Separately booked causal settled funding cash-flow component strictly embedded
+            # in and bounded by funding-capable pillars' booked bar returns (separated from price PnL).
+            if sp.generates_funding_surplus:
+                booked_funding_cf = round(
+                    max(0.0, min(funding_surplus_r * edge_mult, post_haircut_r)),
+                    8,
+                )
+            else:
+                booked_funding_cf = 0.0
+            settled_funding_cashflows[sp.pillar_id].append(booked_funding_cf)
 
             # Update causal EWMA variance for t + 1
             ewma_var[i] = ewma_lam * ewma_var[i] + (1.0 - ewma_lam) * (post_haircut * post_haircut)
@@ -2942,6 +3057,7 @@ def generate_total_system_panel(
         "pillar_gross_returns": pillar_gross_returns,
         "pillar_returns": pillar_net_pre_rebal,
         "pillar_vols": pillar_vols,
+        "settled_funding_cashflows": settled_funding_cashflows,
         "context_bars": context_bars,
     }
 
@@ -3250,6 +3366,7 @@ def _run_total_system_replay(
         raise ValueError("panel['pillar_vols'] must contain all 12 PILLAR_IDS")
 
     panel_decision_ts = panel.get("decision_timestamps_ms")
+    panel_settled_funding_cf = panel.get("settled_funding_cashflows")
     n = len(PILLAR_IDS)
     zero_w: Dict[str, float] = {pid: 0.0 for pid in PILLAR_IDS}
 
@@ -3284,6 +3401,7 @@ def _run_total_system_replay(
     total_put_spend_dec = _DEC_ZERO
     total_put_payoff_dec = _DEC_ZERO
     total_raw_funding_indicator_dec = _DEC_ZERO
+    total_settled_funding_cf_dec = _DEC_ZERO
     total_reconciled_pos_funding_dec = _DEC_ZERO
     total_purchased_put_notional_dec = _DEC_ZERO
     total_liq_clip_dec = _DEC_ZERO
@@ -3392,6 +3510,33 @@ def _run_total_system_replay(
                         fail_reason = f"invalid_pillar_vol:{pid}:{raw_v!r}"
                         break
 
+            # Pre-bar validation of separately booked settled_funding_cashflows (if supplied)
+            if fail_reason is None and panel_settled_funding_cf is not None:
+                if isinstance(panel_settled_funding_cf, Mapping):
+                    for pid in PILLAR_IDS:
+                        if pid not in panel_settled_funding_cf:
+                            continue
+                        cf_seq = panel_settled_funding_cf[pid]
+                        if not isinstance(cf_seq, Sequence) or isinstance(cf_seq, (str, bytes)):
+                            fail_reason = f"invalid_settled_funding_cashflows_series:{pid}"
+                            break
+                        if t >= len(cf_seq):
+                            fail_reason = f"missing_settled_funding_cashflow:{pid}"
+                            break
+                        raw_cf = cf_seq[t]
+                        if not _is_finite_number(raw_cf):
+                            fail_reason = f"invalid_settled_funding_cashflow:{pid}:{raw_cf!r}"
+                            break
+                elif isinstance(panel_settled_funding_cf, Sequence) and not isinstance(
+                    panel_settled_funding_cf, (str, bytes)
+                ):
+                    if t >= len(panel_settled_funding_cf):
+                        fail_reason = "missing_settled_funding_cashflow"
+                    elif not _is_finite_number(panel_settled_funding_cf[t]):
+                        fail_reason = f"invalid_settled_funding_cashflow:{panel_settled_funding_cf[t]!r}"
+                else:
+                    fail_reason = f"invalid_settled_funding_cashflows_container:{type(panel_settled_funding_cf).__name__}"
+
         if fail_reason is not None:
             # Exclude violated bar from NAV settlement AND allocator/bandit history:
             # emit flat halt TARGET (target_weights = 0) while PRESERVING actual_held_weights
@@ -3438,6 +3583,23 @@ def _run_total_system_replay(
         # Safe coercion ONLY after full pre-bar validation succeeded
         row_t = [float(p_returns[pid][t]) for pid in PILLAR_IDS]
         vol_t = [float(p_vols[pid][t]) for pid in PILLAR_IDS]
+        if panel_settled_funding_cf is None:
+            settled_cf_t = [0.0] * n
+        elif isinstance(panel_settled_funding_cf, Mapping):
+            settled_cf_t = [
+                (
+                    float(panel_settled_funding_cf[sp.pillar_id][t])
+                    if (sp.generates_funding_surplus and sp.pillar_id in panel_settled_funding_cf)
+                    else 0.0
+                )
+                for sp in PILLAR_CATALOG
+            ]
+        else:
+            scalar_cf_t = float(panel_settled_funding_cf[t])
+            settled_cf_t = [
+                scalar_cf_t if sp.generates_funding_surplus else 0.0
+                for sp in PILLAR_CATALOG
+            ]
         btc_ret_t = float(ctx.btc_ret)
         hawkes_t = float(ctx.hawkes_score)
         vpin_t = float(ctx.vpin_score)
@@ -3470,11 +3632,15 @@ def _run_total_system_replay(
         financing_usd = _DEC_ZERO
         put_payoff_usd = _DEC_ZERO
         bar_raw_funding_indicator_usd = _DEC_ZERO
+        bar_settled_funding_cf_usd = _DEC_ZERO
+        bar_per_pillar_backed_funding_usd = _DEC_ZERO
 
         if has_held_book and nav_dec > _DEC_ZERO:
             prev_gross = math.fsum(abs(actual_held_weights[pid]) for pid in PILLAR_IDS)
             signed_funding_rate = 0.0
+            signed_settled_funding_cf_rate = 0.0
             contrib_returns: List[float] = [0.0] * n
+            pillar_ic_rets: List[float] = [0.0] * n
             for i, sp in enumerate(PILLAR_CATALOG):
                 w_held = actual_held_weights[sp.pillar_id]
                 if abs(w_held) <= _EPS:
@@ -3486,10 +3652,12 @@ def _run_total_system_replay(
                 oneway_bp_i = sp.oneway_cost_bp
                 churn_factor = 0.35 if sp.pillar_type == "non_alpha_infra" else 0.55
                 pillar_ic_ret = abs(w_held) * daily_turn_i * churn_factor * (oneway_bp_i * 1e-4) * c_mult
+                pillar_ic_rets[i] = pillar_ic_ret
                 bar_internal_cost_ret += pillar_ic_ret
 
                 if sp.generates_funding_surplus:
                     signed_funding_rate += abs(w_held) * funding_rate_t
+                    signed_settled_funding_cf_rate += abs(w_held) * settled_cf_t[i]
                     bar_funding_pillars_internal_cost_ret += pillar_ic_ret
 
             bar_gross_ret = math.fsum(contrib_returns)
@@ -3497,11 +3665,34 @@ def _run_total_system_replay(
 
             # Exact Hamilton cent allocation so published pillar gross PnL sums to total gross PnL ($0.00 residual)
             bar_pillar_usd_map = _allocate_exact_cents_hamilton(nav_dec, contrib_returns, gross_pnl_usd)
-            for sp in PILLAR_CATALOG:
+            per_pillar_backed_cf_sum = _DEC_ZERO
+            for i, sp in enumerate(PILLAR_CATALOG):
                 c_usd = bar_pillar_usd_map[sp.pillar_id]
                 pillar_pnl_contrib_dec[sp.pillar_id] += c_usd
                 if sp.generates_funding_surplus:
                     funding_pillars_gross_pnl_usd += c_usd
+                    w_held = abs(actual_held_weights[sp.pillar_id])
+                    if w_held > _EPS:
+                        cf_i = settled_cf_t[i]
+                        if cf_i > 0.0:
+                            p_cf_usd = _to_decimal_cents(
+                                nav_dec * _to_decimal_exact(w_held * cf_i),
+                                rounding=ROUND_DOWN,
+                            )
+                            p_ic_usd = _to_decimal_cents(
+                                nav_dec * _to_decimal_exact(pillar_ic_rets[i]),
+                                rounding=ROUND_HALF_UP,
+                            )
+                            p_booked_net_usd = max(_DEC_ZERO, c_usd - p_ic_usd)
+                            per_pillar_backed_cf_sum += min(p_cf_usd, p_booked_net_usd)
+                        elif cf_i < 0.0:
+                            p_cf_out_usd = _to_decimal_cents(
+                                nav_dec * _to_decimal_exact(w_held * cf_i),
+                                rounding=ROUND_HALF_UP,
+                            )
+                            per_pillar_backed_cf_sum += p_cf_out_usd
+
+            bar_per_pillar_backed_funding_usd = max(_DEC_ZERO, per_pillar_backed_cf_sum)
 
             # Undiscounted excess leverage financing above 1.0x NAV (strictly bound verified offsets only!)
             verified_fin_offset = _compute_verified_financing_offset(
@@ -3512,28 +3703,20 @@ def _run_total_system_replay(
             excess_lev = max(0.0, prev_gross - 1.0 - verified_fin_offset)
             bar_financing_ret = excess_lev * (prof.financing_spread_ann / DAYS_PER_YEAR)
 
-            # Raw positive funding indicator (reconciled against actual ledger-booked PnL in Step 4!)
+            # Raw positive funding indicator AND separately booked signed settled funding cashflows
+            # (both strictly reconciled against actual ledger-booked funding cashflows in Step 4!)
             if signed_funding_rate > 0.0:
                 bar_raw_funding_indicator_usd = _to_decimal_cents(
                     nav_dec * _to_decimal_exact(signed_funding_rate),
                     rounding=ROUND_DOWN,
                 )
                 total_raw_funding_indicator_dec += bar_raw_funding_indicator_usd
-
-            # Crash payoff strictly from previously purchased, paid-for put contracts!
-            if held_put_notional_usd > _DEC_ZERO and btc_ret_t <= PUT_EXERCISE_CRASH_THRESHOLD:
-                drop = abs(btc_ret_t)
-                intrinsic = max(0.0, drop - float(_DEC_PUT_OTM_FRAC))
-                convex_vega = 0.25 * max(0.0, min(drop, 0.20) - 0.05)
-                unit_payoff = min(0.90, intrinsic + convex_vega)
-                put_payoff_usd = _to_decimal_cents(
-                    held_put_notional_usd * _to_decimal_exact(unit_payoff),
-                    rounding=ROUND_HALF_UP,
+            if signed_settled_funding_cf_rate > 0.0:
+                bar_settled_funding_cf_usd = _to_decimal_cents(
+                    nav_dec * _to_decimal_exact(signed_settled_funding_cf_rate),
+                    rounding=ROUND_DOWN,
                 )
-                # Exercised contracts are retired upon monetization (zero double-counting)
-                active_put_tranches.clear()
-            else:
-                put_payoff_usd = _DEC_ZERO
+                total_settled_funding_cf_dec += bar_settled_funding_cf_usd
 
             internal_cost_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_internal_cost_ret), rounding=ROUND_HALF_UP)
             funding_pillars_internal_cost_usd = _to_decimal_cents(
@@ -3541,6 +3724,28 @@ def _run_total_system_replay(
                 rounding=ROUND_HALF_UP,
             )
             financing_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_financing_ret), rounding=ROUND_HALF_UP)
+
+        # Crash payoff strictly from previously purchased, paid-for put contracts —
+        # evaluated INDEPENDENTLY of `has_held_book` (`held_gross > 0`) so unexpired
+        # held puts settle honestly even after a queued halt-flatten or DD hard-stop!
+        if (
+            (not liquidated)
+            and nav_dec > _DEC_ZERO
+            and held_put_notional_usd > _DEC_ZERO
+            and btc_ret_t <= PUT_EXERCISE_CRASH_THRESHOLD
+        ):
+            drop = abs(btc_ret_t)
+            intrinsic = max(0.0, drop - float(_DEC_PUT_OTM_FRAC))
+            convex_vega = 0.25 * max(0.0, min(drop, 0.20) - 0.05)
+            unit_payoff = min(0.90, intrinsic + convex_vega)
+            put_payoff_usd = _to_decimal_cents(
+                held_put_notional_usd * _to_decimal_exact(unit_payoff),
+                rounding=ROUND_HALF_UP,
+            )
+            # Exercised contracts are retired upon monetization (zero double-counting)
+            active_put_tranches.clear()
+        else:
+            put_payoff_usd = _DEC_ZERO
 
         # ------------------------------------------------------------------
         # 2. Mark NAV, update peak NAV, compute current drawdown & marked
@@ -3700,12 +3905,13 @@ def _run_total_system_replay(
                 cur_sa_util = 0.0
                 bar_turn, bar_naive_turn, rebal_cost_usd = _calc_rebal(cur_lev)
 
-            # Reconcile spendable positive funding surplus strictly against actual positive
-            # realized NAV cash flows booked into the ledger on THIS bar (counted at most once!):
-            #   - backed by funding-generating pillars' realized net PnL booked to NAV
-            #   - backed by total portfolio realized pre-put net PnL booked to NAV
-            # Guarantees $0.00 spendable surplus when pillar returns are 0.0 and $0.00 principal borrow!
-            if bar_raw_funding_indicator_usd > _DEC_ZERO:
+            # Reconcile spendable positive funding surplus strictly against separately booked
+            # causal `settled_funding_cashflows` AND actual ledger-booked PnL on THIS bar:
+            #   - requires explicit positive booked `settled_funding_cashflows` (price-only PnL = $0.00!)
+            #   - bounded per-pillar by each funding pillar's booked net PnL (no cross-pillar smuggling)
+            #   - bounded by context funding_surplus_rate indicator, funding-pillar aggregate net PnL,
+            #     and total portfolio pre-put net PnL ($0.00 principal borrow!)
+            if bar_raw_funding_indicator_usd > _DEC_ZERO and bar_settled_funding_cf_usd > _DEC_ZERO:
                 bar_funding_pillar_net_usd = max(
                     _DEC_ZERO,
                     funding_pillars_gross_pnl_usd - funding_pillars_internal_cost_usd,
@@ -3715,6 +3921,8 @@ def _run_total_system_replay(
                     gross_pnl_usd - internal_cost_usd - rebal_cost_usd - financing_usd,
                 )
                 bar_reconciled_funding_surplus_usd = min(
+                    bar_settled_funding_cf_usd,
+                    bar_per_pillar_backed_funding_usd,
                     bar_raw_funding_indicator_usd,
                     bar_funding_pillar_net_usd,
                     bar_portfolio_pre_put_net_usd,
@@ -3757,6 +3965,7 @@ def _run_total_system_replay(
             net_pnl_usd = -nav_dec
             liq_clip_usd = net_pnl_usd - raw_net_pnl_usd
             liquidated = True
+            active_put_tranches.clear()
             cur_lev = dict(zero_w)
             cur_unit = dict(zero_w)
             cur_gross = 0.0
@@ -3904,10 +4113,12 @@ def _run_total_system_replay(
             "enabled": bool(prof.use_svi_put_boost),
             "strictly_prior_funded_contract_backed": True,
             "ledger_reconciled_funding_only": True,
+            "settled_funding_cashflow_required": True,
             "put_tenor_days": PUT_TENOR_DAYS,
             "put_premium_rate_of_notional": _clean_float(float(_DEC_PUT_PREMIUM_RATE), 4),
             "put_strike_otm_frac": _clean_float(float(_DEC_PUT_OTM_FRAC), 4),
             "raw_funding_indicator_usd": f"{total_raw_funding_indicator_dec:.2f}",
+            "settled_funding_cashflow_usd": f"{total_settled_funding_cf_dec:.2f}",
             "reconciled_spendable_funding_surplus_usd": f"{total_reconciled_pos_funding_dec:.2f}",
             "unbacked_funding_indicator_excluded_usd": f"{unbacked_funding_excluded_dec:.2f}",
             "total_positive_funding_surplus_usd": f"{total_reconciled_pos_funding_dec:.2f}",
@@ -4292,6 +4503,7 @@ def run_seven_crisis_stress_suite(
 
         for sc in SEVEN_CRISIS_SCENARIOS:
             nav_0 = 1.0
+            peak_nav = nav_0
             # Stage 1: Day-1 primary shock on ACTUAL entering book (zero pre-shock de-risking!)
             day1_book_pnl, day1_convex = _eval_shock(w_map, sc, shock_scale=1.0)
 
@@ -4307,7 +4519,12 @@ def run_seven_crisis_stress_suite(
 
             day1_pnl = day1_book_pnl + day1_put_payoff
             nav_stage1 = max(0.0, nav_0 + day1_pnl)
-            day1_dd = min(1.0, max(0.0, nav_0 - nav_stage1))
+            peak_nav = max(peak_nav, nav_stage1)
+            day1_dd = (
+                min(1.0, max(0.0, (peak_nav - nav_stage1) / peak_nav))
+                if peak_nav > _EPS
+                else 1.0
+            )
             liquidated_stage1 = bool(day1_dd >= liquidation_threshold or nav_stage1 <= _EPS)
 
             # Stage 2: Post-trigger de-risking ONLY AFTER Day-1 shock is observable,
@@ -4320,6 +4537,8 @@ def run_seven_crisis_stress_suite(
 
             liquidated_stage1_exit = False
             liquidated_stage2 = False
+            stage1_post_exit_dd = day1_dd
+            stage2_dd = day1_dd
             if liquidated_stage1:
                 exit_slippage = 0.0
                 nav_stage1_post_exit = nav_stage1
@@ -4342,7 +4561,12 @@ def run_seven_crisis_stress_suite(
                     exit_slippage += dw_exit * (sp.oneway_cost_bp * 1e-4) * 3.0
 
                 nav_stage1_post_exit = max(0.0, nav_stage1 - exit_slippage)
-                stage1_post_exit_dd = min(1.0, max(0.0, nav_0 - nav_stage1_post_exit))
+                peak_nav = max(peak_nav, nav_stage1_post_exit)
+                stage1_post_exit_dd = (
+                    min(1.0, max(0.0, (peak_nav - nav_stage1_post_exit) / peak_nav))
+                    if peak_nav > _EPS
+                    else 1.0
+                )
                 liquidated_stage1_exit = bool(
                     stage1_post_exit_dd >= liquidation_threshold or nav_stage1_post_exit <= _EPS
                 )
@@ -4350,16 +4574,21 @@ def run_seven_crisis_stress_suite(
                     stage2_aftershock_pnl = 0.0
                     stage2_convex = 0.0
                     nav_stage2 = nav_stage1_post_exit
+                    stage2_dd = stage1_post_exit_dd
                 else:
                     stage2_aftershock_pnl, stage2_convex = _eval_shock(w_day2, sc, shock_scale=0.20)
                     nav_stage2 = max(0.0, nav_stage1_post_exit + stage2_aftershock_pnl)
-                    stage2_dd = min(1.0, max(0.0, nav_0 - nav_stage2))
+                    peak_nav = max(peak_nav, nav_stage2)
+                    stage2_dd = (
+                        min(1.0, max(0.0, (peak_nav - nav_stage2) / peak_nav))
+                        if peak_nav > _EPS
+                        else 1.0
+                    )
                     liquidated_stage2 = bool(
                         stage2_dd >= liquidation_threshold or nav_stage2 <= _EPS
                     )
 
-            min_stage_nav = min(nav_stage1, nav_stage1_post_exit, nav_stage2)
-            peak_crisis_drawdown = min(1.0, max(0.0, nav_0 - min_stage_nav))
+            peak_crisis_drawdown = min(1.0, max(0.0, day1_dd, stage1_post_exit_dd, stage2_dd))
             ending_crisis_pnl = nav_stage2 - nav_0
             ending_crisis_loss = min(1.0, max(0.0, -ending_crisis_pnl))
             any_stage_liquidated = bool(liquidated_stage1 or liquidated_stage1_exit or liquidated_stage2)
@@ -4384,11 +4613,14 @@ def run_seven_crisis_stress_suite(
                 "post_trigger_throttle": _clean_float(post_trigger_throttle, 4),
                 "funded_put_notional_nav_frac": _clean_float(held_put_frac, 6),
                 "nav_0": 1.0,
+                "peak_stage_nav": _clean_float(peak_nav, 6),
                 "nav_stage1": _clean_float(nav_stage1, 6),
                 "nav_stage1_post_exit": _clean_float(nav_stage1_post_exit, 6),
                 "nav_stage2": _clean_float(nav_stage2, 6),
                 "day1_shock_pnl_pct": _clean_float(day1_pnl, 6),
                 "day1_drawdown_pct": _clean_float(day1_dd, 6),
+                "stage1_post_exit_drawdown_pct": _clean_float(stage1_post_exit_dd, 6),
+                "stage2_drawdown_pct": _clean_float(stage2_dd, 6),
                 "day1_funded_put_payoff_pct": _clean_float(day1_put_payoff, 6),
                 "stage2_exit_slippage_pct": _clean_float(exit_slippage, 6),
                 "stage2_aftershock_pnl_pct": _clean_float(stage2_aftershock_pnl, 6),
@@ -4491,6 +4723,7 @@ def run_purged_walk_forward_oos(
     raw_hc = panel.get("live_haircut_enabled", None)
     eff_hc: Union[bool, str] = raw_hc if isinstance(raw_hc, bool) else "unknown"
     panel_dec_ts = panel.get("decision_timestamps_ms")
+    panel_settled_cf = panel.get("settled_funding_cashflows")
 
     stitched_net: List[float] = []
     stitched_gross: List[float] = []
@@ -4504,6 +4737,14 @@ def run_purged_walk_forward_oos(
             "pillar_vols": {pid: list(panel["pillar_vols"][pid][lo : hi_inclusive + 1]) for pid in PILLAR_IDS},
             "context_bars": list(ctx_bars[lo : hi_inclusive + 1]),
         }
+        if isinstance(panel_settled_cf, Mapping):
+            sub["settled_funding_cashflows"] = {
+                pid: list(seq[lo : hi_inclusive + 1])
+                for pid, seq in panel_settled_cf.items()
+                if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes))
+            }
+        elif isinstance(panel_settled_cf, Sequence) and not isinstance(panel_settled_cf, (str, bytes)):
+            sub["settled_funding_cashflows"] = list(panel_settled_cf[lo : hi_inclusive + 1])
         if isinstance(panel_dec_ts, Sequence) and not isinstance(panel_dec_ts, (str, bytes)):
             sub["decision_timestamps_ms"] = list(panel_dec_ts[lo : hi_inclusive + 1])
         return sub
@@ -4641,7 +4882,7 @@ def run_total_system_lookahead_proof(
             )
         )
 
-    mut_panel = {
+    mut_panel: Dict[str, Any] = {
         "n_days": t_len,
         "seed": base_panel.get("seed", seed),
         "live_haircut_enabled": base_panel.get("live_haircut_enabled", "unknown"),
@@ -4649,6 +4890,24 @@ def run_total_system_lookahead_proof(
         "pillar_vols": mut_vols,
         "context_bars": mut_ctx,
     }
+    base_settled_cf = base_panel.get("settled_funding_cashflows")
+    if isinstance(base_settled_cf, Mapping):
+        mut_settled_cf: Dict[str, List[float]] = {}
+        for pid in PILLAR_IDS:
+            if pid in base_settled_cf:
+                orig_cf = list(base_settled_cf[pid])
+                sp = PILLAR_BY_ID[pid]
+                mut_tail_cf = [
+                    (round(rng.uniform(-0.002, 0.002), 8) if sp.generates_funding_surplus else 0.0)
+                    for _ in range(t_len - cut - 1)
+                ]
+                mut_settled_cf[pid] = orig_cf[: cut + 1] + mut_tail_cf
+        mut_panel["settled_funding_cashflows"] = mut_settled_cf
+    elif isinstance(base_settled_cf, Sequence) and not isinstance(base_settled_cf, (str, bytes)):
+        orig_cf = list(base_settled_cf)
+        mut_panel["settled_funding_cashflows"] = orig_cf[: cut + 1] + [
+            round(rng.uniform(-0.002, 0.002), 8) for _ in range(t_len - cut - 1)
+        ]
     mut_sim = simulate_total_apex_system(
         starting_capital_usd=starting_capital_usd,
         cost_mult=1.0,
@@ -4715,6 +4974,7 @@ def run_total_system_lookahead_proof(
             "live_haircut_enabled": base_panel.get("live_haircut_enabled", "unknown"),
             "pillar_returns": null_returns,
             "pillar_vols": base_panel["pillar_vols"],
+            "settled_funding_cashflows": {pid: [0.0] * t_len for pid in PILLAR_IDS},
             "context_bars": null_ctx,
         }
         null_sim = simulate_total_apex_system(

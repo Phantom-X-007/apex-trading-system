@@ -485,7 +485,7 @@ def test_strict_rfc8259_json_and_deterministic_replay(master_summary: dict) -> N
 # 7. Standalone Regression Tests for ALL 15 Adversarial Audit Findings
 # ---------------------------------------------------------------------------
 def _clone_panel(panel: dict) -> dict:
-    return {
+    cloned = {
         "n_days": panel["n_days"],
         "seed": panel["seed"],
         "live_haircut_enabled": panel["live_haircut_enabled"],
@@ -494,6 +494,15 @@ def _clone_panel(panel: dict) -> dict:
         "pillar_vols": {pid: list(panel["pillar_vols"][pid]) for pid in atso.PILLAR_IDS},
         "context_bars": list(panel["context_bars"]),
     }
+    if "settled_funding_cashflows" in panel:
+        cf = panel["settled_funding_cashflows"]
+        if isinstance(cf, dict):
+            cloned["settled_funding_cashflows"] = {pid: list(seq) for pid, seq in cf.items()}
+        elif isinstance(cf, (list, tuple)):
+            cloned["settled_funding_cashflows"] = list(cf)
+        else:
+            cloned["settled_funding_cashflows"] = cf
+    return cloned
 
 
 def test_finding01_clock_stamping_and_violations_excluded_from_nav_and_bandit() -> None:
@@ -558,6 +567,10 @@ def test_finding01_clock_stamping_and_violations_excluded_from_nav_and_bandit() 
         "live_haircut_enabled": True,
         "pillar_returns": {pid: panel["pillar_returns"][pid][:bad_idx] + panel["pillar_returns"][pid][bad_idx + 1 :] for pid in atso.PILLAR_IDS},
         "pillar_vols": {pid: panel["pillar_vols"][pid][:bad_idx] + panel["pillar_vols"][pid][bad_idx + 1 :] for pid in atso.PILLAR_IDS},
+        "settled_funding_cashflows": {
+            pid: panel["settled_funding_cashflows"][pid][:bad_idx] + panel["settled_funding_cashflows"][pid][bad_idx + 1 :]
+            for pid in atso.PILLAR_IDS
+        },
         "context_bars": panel["context_bars"][:bad_idx] + panel["context_bars"][bad_idx + 1 :],
     }
     sim_without = atso.simulate_total_apex_system(
@@ -1594,3 +1607,301 @@ def test_audit_a_m5_exact_published_pillar_subtotal_reconciliation_to_zero_cents
         assert acc["attribution_residual_usd"] == "0.00", profile_id
         assert acc["exact_attribution_reconciled"] is True, profile_id
         assert acc["exact_conservation_passed"] is True, profile_id
+
+
+# ---------------------------------------------------------------------------
+# 9. Standalone Regression Tests for Audit A2 Edge Cases H12–H15
+# ---------------------------------------------------------------------------
+def test_audit_a2_h12_unexpired_funded_puts_settle_after_queued_flatten() -> None:
+    """Audit A2 H12: unexpired funded SVI puts settle on bar 33 -30% BTC crash even after bar 32 flatten."""
+    panel = atso.generate_total_system_panel(n_days=35, seed=303)
+    p_crash = _clone_panel(panel)
+
+    # Ensure bars 0..32 do not prematurely exercise puts, delay bar 31 past decision_ts_ms so bar 32
+    # executes the queued halt-flatten (zeroing held pillar gross), then hit bar 33 with -30% BTC crash.
+    for t in range(33):
+        b = p_crash["context_bars"][t]
+        p_crash["context_bars"][t] = replace(b, btc_ret=max(b.btc_ret, -0.04))
+    bar31 = p_crash["context_bars"][31]
+    p_crash["context_bars"][31] = replace(bar31, arrival_ts_ms=bar31.decision_ts_ms + 500)
+    bar33 = p_crash["context_bars"][33]
+    p_crash["context_bars"][33] = replace(bar33, btc_ret=-0.30, crisis_shock_intensity=1.0)
+
+    # Control panel: identical except bar 33 has btc_ret = 0.0 (no crash exercise)
+    p_ctrl = _clone_panel(p_crash)
+    p_ctrl["context_bars"][33] = replace(bar33, btc_ret=0.0, crisis_shock_intensity=0.0)
+
+    sim_crash = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        custom_panel=p_crash,
+    )
+    sim_ctrl = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        custom_panel=p_ctrl,
+    )
+
+    # Bar 31 excluded -> bar 32 executes queued flatten leaving zero held pillar gross entering bar 33
+    assert 31 in sim_crash["excluded_bar_indices"]
+    assert sim_crash["pending_halt_flatten_history"][31] is True
+    assert 32 in sim_crash["halt_flatten_executed_bar_indices"]
+    assert sim_crash["actual_held_gross_history"][32] == 0.0
+    assert sim_crash["pending_halt_flatten_history"][32] is False
+    assert sim_crash["gross_returns"][33] == 0.0
+
+    # Unexpired puts funded prior to bar 32 MUST settle on bar 33's -30% BTC crash despite held_gross == 0!
+    pb_crash = sim_crash["svi_put_hedge_budget"]
+    acc_crash = sim_crash["decimal_nav_accounting"]
+    assert Decimal(pb_crash["total_put_spend_usd"]) > Decimal("0.00")
+    assert Decimal(pb_crash["total_purchased_put_notional_usd"]) > Decimal("0.00")
+    assert Decimal(pb_crash["total_put_payoff_usd"]) > Decimal("0.00")
+    assert acc_crash["total_put_payoff_usd"] == pb_crash["total_put_payoff_usd"]
+    assert sim_ctrl["svi_put_hedge_budget"]["total_put_payoff_usd"] == "0.00"
+    assert Decimal(sim_crash["nav_history_usd"][33]) > Decimal(sim_ctrl["nav_history_usd"][33])
+    assert acc_crash["exact_conservation_passed"] is True
+    assert acc_crash["exact_attribution_reconciled"] is True
+    assert acc_crash["conservation_residual_usd"] == "0.00"
+    assert acc_crash["attribution_residual_usd"] == "0.00"
+    assert acc_crash["pillar_subtotal_residual_usd"] == "0.00"
+
+
+def test_audit_a2_h13_margin_proof_position_lot_dedup_and_expiry_digest_binding() -> None:
+    """Audit A2 H13: (a) duplicate position lot across distinct proof_ids cannot double-count relief;
+    (b) mutating expires_ts_ms (1500 -> 2500) without re-signing invalidates digest and grants zero relief.
+    """
+    panel = atso.generate_total_system_panel(n_days=40, seed=303)
+    ctx_last = panel["context_bars"][-1]
+
+    alloc_base = atso.allocate_total_system_causal(
+        panel["pillar_returns"],
+        panel["pillar_vols"],
+        atso.REGIME_CALM_CARRY,
+        0.15,
+        0.15,
+        0.0,
+        profile="MAX_PROP_50V",
+        bar_open_ts_ms=ctx_last.bar_open_ts_ms,
+        bar_close_ts_ms=ctx_last.bar_close_ts_ms,
+        arrival_ts_ms=ctx_last.arrival_ts_ms,
+        decision_ts_ms=ctx_last.decision_ts_ms,
+        require_clock=True,
+        max_margin_util=0.10,
+    )
+    w_long = alloc_base["normalized_weights"]["intafaced_house_mm"]
+    w_short = alloc_base["normalized_weights"]["kalman_ecosystem_pairs"]
+    unit_w = [alloc_base["normalized_weights"][pid] for pid in atso.PILLAR_IDS]
+    small_matched = round(min(w_long, w_short) * 0.35, 6)
+    assert small_matched > 0.0 and 2.0 * small_matched < min(w_long, w_short)
+
+    # (a) Two proofs with DIFFERENT proof_ids targeting the SAME (account_id, venue, position_id) lot
+    p1 = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-lot-proof-A",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-777",
+        short_position_id="pos-kalman-short-888",
+        verified_matched_notional_frac=small_matched,
+        proof_as_of_ts_ms=ctx_last.decision_ts_ms - 1_000,
+        proof_expires_ts_ms=ctx_last.decision_ts_ms + 60_000,
+    )
+    p2 = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-lot-proof-B",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-777",
+        short_position_id="pos-kalman-short-888",
+        verified_matched_notional_frac=small_matched,
+        proof_as_of_ts_ms=ctx_last.decision_ts_ms - 1_000,
+        proof_expires_ts_ms=ctx_last.decision_ts_ms + 60_000,
+    )
+    # Single valid proof lowers effective margin rate once
+    eff_one, standalone_mr, applied_one, reasons_one = atso._compute_margin_rates(
+        unit_w, [p1], decision_ts_ms=ctx_last.decision_ts_ms
+    )
+    assert applied_one is True
+    assert reasons_one == []
+    assert eff_one < standalone_mr
+
+    # Submitting BOTH proof_ids for the exact same underlying position lot MUST NOT lower margin twice!
+    eff_two, standalone_two, applied_two, reasons_two = atso._compute_margin_rates(
+        unit_w, [p1, p2], decision_ts_ms=ctx_last.decision_ts_ms
+    )
+    assert applied_two is False
+    assert eff_two == standalone_two
+    assert eff_two > eff_one
+    assert any("duplicate_position_lot_pledge" in r for r in reasons_two)
+
+    # Also verify partial position overlap (same long_position_id, different short_position_id) fails closed
+    p3_overlap = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-lot-proof-C",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-777",
+        short_position_id="pos-kalman-short-999",
+        verified_matched_notional_frac=small_matched,
+        proof_as_of_ts_ms=ctx_last.decision_ts_ms - 1_000,
+        proof_expires_ts_ms=ctx_last.decision_ts_ms + 60_000,
+    )
+    eff_ov, standalone_ov, applied_ov, reasons_ov = atso._compute_margin_rates(
+        unit_w, [p1, p3_overlap], decision_ts_ms=ctx_last.decision_ts_ms
+    )
+    assert applied_ov is False
+    assert eff_ov == standalone_ov
+    assert any("duplicate_position_lot_pledge" in r for r in reasons_ov)
+
+    # Allocator end-to-end rejects duplicate-lot proofs and stays within standalone 10% cap
+    alloc_dup = atso.allocate_total_system_causal(
+        panel["pillar_returns"],
+        panel["pillar_vols"],
+        atso.REGIME_CALM_CARRY,
+        0.15,
+        0.15,
+        0.0,
+        profile="MAX_PROP_50V",
+        bar_open_ts_ms=ctx_last.bar_open_ts_ms,
+        bar_close_ts_ms=ctx_last.bar_close_ts_ms,
+        arrival_ts_ms=ctx_last.arrival_ts_ms,
+        decision_ts_ms=ctx_last.decision_ts_ms,
+        require_clock=True,
+        max_margin_util=0.10,
+        verified_venue_margin_offsets=[p1, p2],
+    )
+    assert alloc_dup["verified_margin_offset_applied"] is False
+    assert alloc_dup["margin_efficiency_gain"] == 0.0
+    assert alloc_dup["standalone_margin_util"] <= 0.10 + 1e-6
+
+    # (b) Mutating expiry (1500 -> 2500) without re-signing MUST invalidate digest and grant zero relief!
+    p_exp_1500 = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-expiry-bound-001",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-101",
+        short_position_id="pos-kalman-short-102",
+        verified_matched_notional_frac=small_matched,
+        proof_as_of_ts_ms=1_000,
+        proof_expires_ts_ms=1_500,
+    )
+    # Before expiry (decision=1400): accepted
+    eff_pre, sa_pre, applied_pre, reasons_pre = atso._compute_margin_rates(
+        unit_w, [p_exp_1500], decision_ts_ms=1_400
+    )
+    assert applied_pre is True and eff_pre < sa_pre and reasons_pre == []
+
+    # After expiry (decision=2000): rejected as expired
+    eff_expired, sa_expired, applied_expired, reasons_expired = atso._compute_margin_rates(
+        unit_w, [p_exp_1500], decision_ts_ms=2_000
+    )
+    assert applied_expired is False and eff_expired == sa_expired
+    assert any("expired_margin_offset_proof" in r for r in reasons_expired)
+
+    # Mutate proof_expires_ts_ms 1500 -> 2500 without re-signing: digest MUST change & validation MUST fail!
+    p_mut_canonical = dict(p_exp_1500, proof_expires_ts_ms=2_500)
+    assert atso.compute_margin_offset_proof_digest(p_mut_canonical) != p_exp_1500["attestation_sha256"]
+    eff_mut, sa_mut, applied_mut, reasons_mut = atso._compute_margin_rates(
+        unit_w, [p_mut_canonical], decision_ts_ms=2_000
+    )
+    assert applied_mut is False and eff_mut == sa_mut
+    assert any("attestation_sha256_mismatch" in r for r in reasons_mut)
+
+    # Also test alias key expires_ts_ms (1500 -> 2500) without re-signing!
+    p_alias_1500 = {k: v for k, v in p_exp_1500.items() if k not in ("proof_expires_ts_ms", "attestation_sha256")}
+    p_alias_1500["expires_ts_ms"] = 1_500
+    p_alias_1500["attestation_sha256"] = atso.compute_margin_offset_proof_digest(p_alias_1500)
+    p_alias_2500 = dict(p_alias_1500, expires_ts_ms=2_500)
+    assert atso.compute_margin_offset_proof_digest(p_alias_2500) != p_alias_1500["attestation_sha256"]
+    eff_al, sa_al, applied_al, reasons_al = atso._compute_margin_rates(
+        unit_w, [p_alias_2500], decision_ts_ms=2_000
+    )
+    assert applied_al is False and eff_al == sa_al
+    assert any("attestation_sha256_mismatch" in r for r in reasons_al)
+
+
+def test_audit_a2_h14_price_only_pnl_without_settled_funding_cashflows_cannot_fund_puts() -> None:
+    """Audit A2 H14: +0.5% price PnL on funding-capable pillars with settled_funding_cashflows=0.0
+    (or omitted) and funding_surplus_rate=0.01 MUST yield $0.00 spendable funding surplus & $0.00 put spend.
+    """
+    panel = atso.generate_total_system_panel(n_days=35, seed=303)
+    assert "settled_funding_cashflows" in panel
+
+    # Case A: explicit settled_funding_cashflows = 0.0 (dict form) + +0.5% price PnL + 1% funding indicator
+    p_price_only = _clone_panel(panel)
+    for t in range(len(p_price_only["context_bars"])):
+        p_price_only["context_bars"][t] = replace(p_price_only["context_bars"][t], funding_surplus_rate=0.01)
+        for pid in atso.PILLAR_IDS:
+            sp = atso.PILLAR_BY_ID[pid]
+            if sp.generates_funding_surplus:
+                p_price_only["pillar_returns"][pid][t] = 0.005
+            p_price_only["settled_funding_cashflows"][pid][t] = 0.0
+
+    # Case B: explicit settled_funding_cashflows = [0.0] * 35 (sequence form)
+    p_seq_zero = _clone_panel(p_price_only)
+    p_seq_zero["settled_funding_cashflows"] = [0.0] * len(p_seq_zero["context_bars"])
+
+    # Case C: settled_funding_cashflows omitted completely from custom panel
+    p_omitted = {k: v for k, v in p_price_only.items() if k != "settled_funding_cashflows"}
+
+    for label, custom_p in (
+        ("zero_dict_cf", p_price_only),
+        ("zero_seq_cf", p_seq_zero),
+        ("omitted_cf", p_omitted),
+    ):
+        sim = atso.simulate_total_apex_system(
+            starting_capital_usd=200_000.0,
+            profile="DYNAMIC_RATCHET_TOTAL",
+            custom_panel=custom_p,
+        )
+        acc = sim["decimal_nav_accounting"]
+        pb = sim["svi_put_hedge_budget"]
+
+        assert Decimal(acc["total_gross_pnl_usd"]) > Decimal("0.00"), label
+        assert Decimal(pb["raw_funding_indicator_usd"]) > Decimal("0.00"), label
+        assert pb["settled_funding_cashflow_required"] is True, label
+        assert pb["settled_funding_cashflow_usd"] == "0.00", label
+        assert pb["reconciled_spendable_funding_surplus_usd"] == "0.00", label
+        assert pb["total_positive_funding_surplus_usd"] == "0.00", label
+        assert pb["total_put_spend_usd"] == "0.00", label
+        assert pb["total_purchased_put_notional_usd"] == "0.00", label
+        assert acc["total_put_spend_usd"] == "0.00", label
+        assert pb["principal_borrowed_usd"] == "0.00", label
+        assert acc["conservation_residual_usd"] == "0.00", label
+        assert acc["exact_conservation_passed"] is True, label
+        assert acc["pillar_subtotal_residual_usd"] == "0.00", label
+        assert acc["attribution_residual_usd"] == "0.00", label
+        assert acc["exact_attribution_reconciled"] is True, label
+
+
+def test_audit_a2_h15_crisis_drawdown_tracks_running_peak_nav_across_stages() -> None:
+    """Audit A2 H15: Black Thursday 30.0x HL core carry + 12.65 funded puts under DYNAMIC_RATCHET_TOTAL
+    rises to ~1.1858 in Stage 1 then drops to ~0.8176 in Stage 2 -> peak-to-trough DD ~31.05% >= 25% -> FAIL!
+    """
+    book_30x_hl = {pid: (30.0 if pid == "hl_core_perp_carry_trend" else 0.0) for pid in atso.PILLAR_IDS}
+    suite = atso.run_seven_crisis_stress_suite(
+        {"DYNAMIC_RATCHET_TOTAL": book_30x_hl},
+        profile_funded_put_notional_frac={"DYNAMIC_RATCHET_TOTAL": 12.65},
+    )
+    dyn = suite["DYNAMIC_RATCHET_TOTAL"]
+    bt = next(s for s in dyn["scenarios"] if s["scenario_id"] == "black_thursday_2020")
+
+    assert math.isclose(bt["nav_stage1"], 1.185849, abs_tol=1e-3)
+    assert math.isclose(bt["peak_stage_nav"], bt["nav_stage1"], abs_tol=1e-6)
+    assert bt["day1_drawdown_pct"] == 0.0
+    assert math.isclose(bt["nav_stage2"], 0.817639, abs_tol=1e-3)
+    # Ending loss vs starting NAV 1.0 is only ~18.24%, but true peak-to-trough DD is ~31.05% >= 25%!
+    assert bt["ending_crisis_loss"] < 0.25
+    expected_dd = (bt["nav_stage1"] - bt["nav_stage2"]) / bt["nav_stage1"]
+    assert math.isclose(bt["peak_crisis_drawdown"], expected_dd, abs_tol=1e-4)
+    assert math.isclose(bt["peak_crisis_drawdown"], 0.310503, abs_tol=1e-3)
+    assert bt["stress_drawdown_pct"] == bt["peak_crisis_drawdown"]
+    assert bt["peak_crisis_drawdown"] >= 0.25
+    assert bt["within_institutional_25pct"] is False
+    assert dyn["all_within_25pct_dd"] is False
+    assert bt["survived_no_liquidation"] is True
