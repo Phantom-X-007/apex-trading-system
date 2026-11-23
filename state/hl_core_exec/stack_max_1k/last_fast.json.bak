@@ -1,12 +1,12 @@
 {
- "ran": "2026-11-22T06:00:20.001041",
+ "ran": "2026-11-23T02:00:20.000654",
  "runner": "stack_max_1k",
  "testnet": false,
  "status": "ok",
  "reasons": [],
  "moves": [],
- "equity": 9897.36,
- "drawdown": 0.027,
- "day_loss": 0.0012,
- "margin_use": 0.822
+ "equity": 9947.93,
+ "drawdown": 0.022,
+ "day_loss": 0.0,
+ "margin_use": 0.809
 }

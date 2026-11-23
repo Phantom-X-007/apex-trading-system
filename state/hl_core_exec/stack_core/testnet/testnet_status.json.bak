@@ -1,66 +1,63 @@
 {
- "ran": "2026-11-22T05:22:35.986599",
+ "ran": "2026-11-23T01:20:00.002686",
  "status": "ok",
  "cycle": "traded",
  "spot": "paper shadow",
  "gear": 1.0,
  "timing": {
-  "open_s": 20.3,
-  "run_s": 13.9,
-  "orders": 13,
-  "first_order_s": 24.8,
-  "per_order_s": 0.55,
-  "exchange": "built",
-  "stops_s": 6.7
+  "open_s": 6.5,
+  "run_s": 29.7,
+  "orders": 20,
+  "first_order_s": 13.5,
+  "per_order_s": 0.56,
+  "exchange": "reused",
+  "stops_s": 10.0
  },
- "readmit_kept": [
-  "CHIP",
-  "USELESS"
- ],
  "testnet_funding": {
   "moved_now": [],
-  "held_out": [
-   "NEAR",
-   "XMR"
-  ]
- },
- "part_filled": {
-  "CHIP": 1,
-  "USELESS": 1
+  "held_out": []
  },
  "exch_stops": {
   "on": true,
-  "ran": "2026-11-22T05:22:35",
-  "resting": 9,
-  "placed": 3,
+  "ran": "2026-11-23T01:20:00",
+  "resting": 13,
+  "placed": 7,
   "kept": 6,
   "cancelled": 1
  },
  "account": {
-  "equity": 188617.206836,
-  "at": "2026-11-22T05:22:35.986599",
+  "equity": 190066.076632,
+  "at": "2026-11-23T01:20:00.002686",
   "gear": 1.0,
   "pos": {
+   "SOL": -16.85,
+   "ETH": -0.6436,
    "AVAX": 1630.41,
    "kPEPE": 4330011.0,
    "ARB": 93967.2,
-   "WLD": 66486.0,
-   "INJ": 2929.6,
+   "WLD": 63660.8,
+   "AAVE": -7.47,
+   "SUI": -1113.5,
+   "INJ": 2681.5,
    "ADA": 73789.0,
+   "XLM": -7861.0,
    "TRUMP": 16777.5,
-   "CHIP": 219663.0,
-   "USELESS": -84266.0
+   "DOGE": -18182.0
   },
   "marks": {
-   "AVAX": 6.4908,
-   "kPEPE": 0.003319,
-   "ARB": 0.11117,
-   "WLD": 0.22382,
-   "INJ": 5.90095,
-   "ADA": 0.14129,
-   "TRUMP": 0.8848,
-   "CHIP": 0.025346,
-   "USELESS": 0.079229
+   "SOL": 70.5745,
+   "ETH": 1712.95,
+   "AVAX": 6.6235,
+   "kPEPE": 0.003358,
+   "ARB": 0.11353,
+   "WLD": 0.23366,
+   "AAVE": 96.6135,
+   "SUI": 0.64921,
+   "INJ": 6.17645,
+   "ADA": 0.142995,
+   "XLM": 0.126675,
+   "TRUMP": 0.8785,
+   "DOGE": 0.054851
   }
  },
  "testnet_markets": [
@@ -224,12 +221,18 @@
   "kSHIB"
  ],
  "real_legs": [
+  "AAVE",
   "ADA",
   "ARB",
   "AVAX",
+  "DOGE",
+  "ETH",
   "INJ",
+  "SOL",
+  "SUI",
   "TRUMP",
   "WLD",
+  "XLM",
   "kPEPE"
  ],
  "shadow_legs": [
@@ -245,12 +248,15 @@
   "GRASS",
   "HYPE",
   "JUP",
+  "LINK",
+  "LTC",
   "NEAR",
   "PAXG",
   "PONS",
   "STRK",
   "TIA",
   "TRX",
+  "UNI",
   "USELESS",
   "WLFI",
   "XMR",
@@ -259,5 +265,5 @@
   "ZEC"
  ],
  "marks": "journal",
- "last_ok": "2026-11-22T05:22:35.986599"
+ "last_ok": "2026-11-23T01:20:00.002686"
 }

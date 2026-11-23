@@ -1,10 +1,14 @@
 {
  "on": true,
- "ran": "2026-11-22T05:22:35",
+ "ran": "2026-11-23T01:20:00",
  "placed": [
-  "CHIP",
+  "AAVE",
+  "DOGE",
+  "ETH",
   "INJ",
-  "USELESS"
+  "SOL",
+  "SUI",
+  "XLM"
  ],
  "kept": [
   "ADA",
@@ -20,6 +24,13 @@
  "failed": {},
  "notes": [],
  "resting": {
+  "AAVE": {
+   "coin": "AAVE",
+   "cloid": "0x566d67f02f8213428f5bf7fc1a9c2476",
+   "side": 1,
+   "qty": 7.47,
+   "trigger": 115.82
+  },
   "ADA": {
    "coin": "ADA",
    "cloid": "0x566d67f02f821342a6841c8144c20a51",
@@ -29,10 +40,10 @@
   },
   "ARB": {
    "coin": "ARB",
-   "cloid": "0x566d67f02f8213423611cedf99a819a3",
+   "cloid": "0x566d67f02f821342232fbac0d395ff2d",
    "side": -1,
    "qty": 93967.2,
-   "trigger": 0.08962
+   "trigger": 0.09418
   },
   "AVAX": {
    "coin": "AVAX",
@@ -41,19 +52,40 @@
    "qty": 1630.41,
    "trigger": 5.2693
   },
-  "CHIP": {
-   "coin": "CHIP",
-   "cloid": "0x566d67f02f8213428111ba0113a00a09",
-   "side": -1,
-   "qty": 219663.0,
-   "trigger": 0.020381
+  "DOGE": {
+   "coin": "DOGE",
+   "cloid": "0x566d67f02f82134293bdb2fd87081543",
+   "side": 1,
+   "qty": 18182.0,
+   "trigger": 0.065578
+  },
+  "ETH": {
+   "coin": "ETH",
+   "cloid": "0x566d67f02f821342fab79d55b49766c8",
+   "side": 1,
+   "qty": 0.6436,
+   "trigger": 2064.1
   },
   "INJ": {
    "coin": "INJ",
-   "cloid": "0x566d67f02f82134261169958f0d9b5c6",
+   "cloid": "0x566d67f02f8213427e52dc9d9e272ac5",
    "side": -1,
-   "qty": 2929.6,
-   "trigger": 4.7785
+   "qty": 2681.5,
+   "trigger": 4.988
+  },
+  "SOL": {
+   "coin": "SOL",
+   "cloid": "0x566d67f02f821342bad15c16018b9863",
+   "side": 1,
+   "qty": 16.85,
+   "trigger": 84.179
+  },
+  "SUI": {
+   "coin": "SUI",
+   "cloid": "0x566d67f02f82134210077fd052e57838",
+   "side": 1,
+   "qty": 1113.5,
+   "trigger": 0.77953
   },
   "TRUMP": {
    "coin": "TRUMP",
@@ -62,19 +94,19 @@
    "qty": 16777.5,
    "trigger": 0.71482
   },
-  "USELESS": {
-   "coin": "USELESS",
-   "cloid": "0x566d67f02f821342a2515322d3f1504f",
-   "side": 1,
-   "qty": 84266.0,
-   "trigger": 0.095162
-  },
   "WLD": {
    "coin": "WLD",
-   "cloid": "0x566d67f02f8213424f4245e5482efbd8",
+   "cloid": "0x566d67f02f821342dd2c64559e408d0f",
    "side": -1,
-   "qty": 66486.0,
-   "trigger": 0.18188
+   "qty": 63660.8,
+   "trigger": 0.18794
+  },
+  "XLM": {
+   "coin": "XLM",
+   "cloid": "0x566d67f02f82134237b358f9c38a3c38",
+   "side": 1,
+   "qty": 7861.0,
+   "trigger": 0.15197
   },
   "kPEPE": {
    "coin": "kPEPE",

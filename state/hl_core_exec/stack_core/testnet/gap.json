@@ -2,80 +2,80 @@
  "runner": "stack_core",
  "status": "ok",
  "from": "2026-11-20 05:52:40.221583",
- "to": "2026-11-21 10:20:00.016304",
- "hours": 28.5,
+ "to": "2026-11-23 01:06:45.826842",
+ "hours": 67.2,
  "opening_cycles_skipped": 0,
- "testnet_return": 0.017913575304748575,
+ "testnet_return": -0.015604890621449319,
  "transfers_left_out": 0,
  "testnet_equity_from": 194296.78,
- "paper_return_journal": 0.032271999999999856,
+ "paper_return_journal": 0.0007610000000000117,
  "paper_journal_from": "2026-11-20 06:34:18.710792",
- "paper_journal_to": "2026-11-21 01:50:23.132230",
+ "paper_journal_to": "2026-11-22 05:35:16.877306",
  "paper_equity_from": 10000.0,
- "paper_price_gain_modelled": 0.014871103588165718,
- "paper_return_modelled": 0.013501971588112137,
+ "paper_price_gain_modelled": -0.012462297743239235,
+ "paper_return_modelled": -0.011740840933291228,
  "paper_parts": {
-  "price": 0.014871103588165718,
-  "costs": -0.003230118224473963,
-  "funding": 0.0018609862244203831
+  "price": -0.012462297743239235,
+  "costs": -0.003821578253188477,
+  "funding": 0.004543035063136485
  },
- "gap_to_paper": 0.004411603716636438,
- "gap_to_paper_prices": 0.003042471716582857,
+ "gap_to_paper": -0.003864049688158091,
+ "gap_to_paper_prices": -0.003142592878210084,
  "parts": {
-  "testnet_prices": 0.007488218981292446,
-  "tracking": 0.13996303682720196,
+  "testnet_prices": 0.008868701159123693,
+  "tracking": 0.07489392501147178,
   "funding_testnet": null,
-  "funding_tracking": -0.0011744956368313672,
-  "fees": -0.0009325915437198699,
-  "slippage": -0.010393131286066606,
-  "paper_costs": -0.0007934744247952556,
-  "rest": -0.12974595920044488
+  "funding_tracking": -0.003185648754449643,
+  "fees": -0.0010918386964518915,
+  "slippage": -0.01211545466682463,
+  "paper_costs": -0.0008788737432066148,
+  "rest": -0.07035485999782079
  },
- "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 139 of 483 rows match the positions in the fill logs, so it is not this copy's account",
- "funding_testnet_at_mainnet_rates": 0.00027681073375889696,
+ "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 267 of 882 rows match the positions in the fill logs, so it is not this copy's account",
+ "funding_testnet_at_mainnet_rates": 0.0005620783541102365,
  "prices": {
-  "cycles_with_marks": 25,
-  "edge_prices_filled": 0,
+  "cycles_with_marks": 31,
+  "edge_prices_filled": 6,
   "fills_without_entry_price": 0,
   "testnet_edges": "recorded marks"
  },
  "unrated": [],
  "execution": {
-  "filled_orders": 171,
+  "filled_orders": 196,
   "minimum_rejections": 0,
   "no_book_rejections": 1,
-  "minimum_skips": 44
+  "minimum_skips": 59
  },
  "real_legs": 25,
- "shadow_legs": 61,
- "fill_notional": 415247.5236169998,
+ "shadow_legs": 62,
+ "fill_notional": 484005.28122499975,
  "unpriced": [],
  "testnet_price_worst": {
-  "USELESS": -0.00039,
-  "CHIP": -0.00034,
-  "XLM": -0.0,
-  "AAVE": -0.0,
+  "WLFI": -3e-05,
+  "XLM": -3e-05,
   "SPX": -0.0,
-  "DOT": 0.0
+  "AERO": 0.0,
+  "DOT": 0.0,
+  "ASTER": 0.0
  },
  "testnet_price_best": {
-  "BNB": 0.00056,
-  "TRUMP": 0.0006,
-  "NEAR": 0.00072,
-  "BTC": 0.00283
+  "BNB": 0.00064,
+  "NEAR": 0.0008,
+  "XMR": 0.00116,
+  "BTC": 0.00279
  },
  "tracking_worst": {
-  "BTC": -0.01647,
-  "BNB": -0.00792,
-  "GRASS": -0.00217,
-  "USELESS": -0.00197,
-  "XPL": -0.00057,
-  "PONS": -0.00057
+  "BTC": -0.01382,
+  "BNB": -0.00609,
+  "USELESS": -0.00152,
+  "GRASS": -0.00117,
+  "STRK": -0.00061,
+  "PONS": -0.00055
  },
  "tracking_best": {
-  "AVAX": 0.00804,
-  "ARB": 0.00814,
-  "ADA": 0.00826,
-  "spot:HYPE": 0.1143
+  "JUP": 0.00454,
+  "ADA": 0.00535,
+  "XMR": 0.00971,
+  "spot:HYPE": 0.04749
  }
 }

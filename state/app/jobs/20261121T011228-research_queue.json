@@ -1,1 +1,1 @@
-{"job": "research_queue", "status": "running", "pid": 35788, "started": "2026-11-21T01:12:28Z", "log": "state/app/jobs/20261121T011228-research_queue.log"}
+{"job": "research_queue", "status": "done", "pid": 35788, "started": "2026-11-21T01:12:28Z", "log": "state/app/jobs/20261121T011228-research_queue.log", "code": null, "ended": "ended or superseded (process not running)"}

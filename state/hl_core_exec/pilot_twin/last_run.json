@@ -1,0 +1,37 @@
+{
+ "ran": "2026-11-23T01:20:56.091812",
+ "status": "traded",
+ "trigger": "sleeves",
+ "hedge_gap": 0.02964,
+ "failed": 0,
+ "margin_use": null,
+ "isolated_cash": 0.0,
+ "delisted_legs": [],
+ "idle_cash": 1.0,
+ "usdc_rates": {
+  "supply": 0.0259508991,
+  "borrow": 0.05
+ },
+ "fade_legs": 0,
+ "margin_fit": {
+  "fade": 1.0,
+  "extra": 1.0,
+  "carry": 1.0
+ },
+ "net_cap": {
+  "crypto": 0.654,
+  "xyz": 1.0
+ },
+ "funding_stopped": [],
+ "funding_paid": -1.3,
+ "notes": [
+  "weekend of 2026-11-22: entry missed, so no fade this weekend",
+  "carry at 3.0x, throttled to 2.97x by the drawdown",
+  "net direction capped: crypto at 65%"
+ ],
+ "last_traded": null,
+ "extra_applied": {},
+ "exits_due": {},
+ "margin_trigger": 0.9,
+ "margin_use_coinlev": null
+}

@@ -1,17 +1,80 @@
 {
- "ran": "2026-11-21T13:18:04",
+ "ran": "2026-11-23T01:20:56",
  "books": {
   "pilot_twin": {
-   "status": "waiting",
-   "first_day": "2026-11-22"
+   "book": "pilot_twin",
+   "switched_on": "2026-11-21T05:50:54",
+   "first_day": "2026-11-22",
+   "read_on": "2027-01-17",
+   "decide_on": null,
+   "days": 0,
+   "calendar_days": 1,
+   "coverage": 0.0,
+   "total": 0.0,
+   "max_dd": 0.0,
+   "trips": 0,
+   "sharpe": 0.0,
+   "verdict": "RECORDING",
+   "status": "traded",
+   "released": null,
+   "gross": 1.6018,
+   "net": -0.0568,
+   "legs_at_cap": 26,
+   "legs": 41
+  },
+  "netted_pilot_twin": {
+   "book": "netted_pilot_twin",
+   "switched_on": "2026-11-22T05:51:47",
+   "first_day": "2026-11-23",
+   "read_on": "2027-01-18",
+   "decide_on": null,
+   "days": 0,
+   "calendar_days": 0,
+   "coverage": 0.0,
+   "total": 0.0,
+   "max_dd": 0.0,
+   "trips": 0,
+   "sharpe": 0.0,
+   "verdict": "RECORDING",
+   "status": "traded",
+   "released": null,
+   "targets": "stack_b_targets.json",
+   "gross": 2.0018,
+   "net": 0.1836,
+   "legs_at_cap": 0,
+   "legs": 66
   },
   "carry_sameday": {
-   "status": "waiting",
-   "first_day": "2026-11-22"
+   "book": "carry_sameday",
+   "switched_on": "2026-11-21T05:50:54",
+   "first_day": "2026-11-22",
+   "read_on": "2027-05-23",
+   "decide_on": "2027-11-21",
+   "recorded_days": 0,
+   "needs_days": 7,
+   "coins_last_day": 0,
+   "verdict": "COLLECTING",
+   "why": "0 of 7 days of Binance predictions recorded"
   },
   "carry_glide_late": {
-   "status": "waiting",
-   "first_day": "2026-11-22"
+   "book": "carry_glide_late",
+   "switched_on": "2026-11-21T05:50:54",
+   "first_day": "2026-11-22",
+   "read_on": "2027-05-23",
+   "decide_on": "2027-11-21",
+   "days": 0,
+   "sharpe": 0.0,
+   "total": 0.0,
+   "sharpe_monday": 0.0,
+   "sharpe_seven": 0.0,
+   "paired_bp_day": null,
+   "paired_nw_t": 0.0,
+   "weekly_t": 0.0,
+   "verdict": "COLLECTING",
+   "read_due": false,
+   "gross_now": 0.2219,
+   "longs": 30,
+   "shorts": 24
   }
  }
 }

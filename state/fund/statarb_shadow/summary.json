@@ -1,99 +1,85 @@
 {
- "ran": "2026-11-22T02:27:40",
+ "ran": "2026-11-23T01:16:14",
  "start": "2026-11-16",
  "capital": 0,
  "rules": "docs/HL_EDGE.md section 72",
  "books": {
   "xa_pairs": {
-   "weeks": 0,
+   "weeks": 1,
    "verdict_weeks": 12,
-   "total_return": -0.03758,
-   "max_dd": 0.04713,
+   "total_return": -0.03809,
+   "max_dd": 0.04763,
    "worst_day": -0.02621,
-   "sharpe": -10.0,
-   "days": 5,
+   "sharpe": -9.22,
+   "days": 6,
    "verdict": "COLLECTING"
   },
   "xa_pairs_gated": {
-   "weeks": 0,
+   "weeks": 1,
    "verdict_weeks": 12,
-   "total_return": -0.00165,
-   "max_dd": 0.01246,
+   "total_return": -0.0027,
+   "max_dd": 0.01282,
    "worst_day": -0.00857,
-   "sharpe": -0.87,
-   "days": 5,
+   "sharpe": -1.35,
+   "days": 6,
    "verdict": "COLLECTING"
   },
   "twin_gated": {
-   "weeks": 0,
+   "weeks": 1,
    "verdict_weeks": 12,
-   "total_return": 0.00242,
+   "total_return": 0.00443,
    "max_dd": 0.00027,
    "worst_day": -0.00027,
-   "sharpe": 9.61,
-   "days": 5,
+   "sharpe": 13.28,
+   "days": 6,
    "verdict": "COLLECTING"
   },
   "lever_gated": {
-   "weeks": 0,
+   "weeks": 1,
    "verdict_weeks": 12,
-   "total_return": -0.0009,
-   "max_dd": 0.00094,
-   "worst_day": -0.00094,
-   "sharpe": -7.37,
-   "days": 5,
+   "total_return": -0.00268,
+   "max_dd": 0.00272,
+   "worst_day": -0.00178,
+   "sharpe": -11.0,
+   "days": 6,
    "verdict": "COLLECTING"
   },
   "twin_tape": {
-   "weeks": 0,
+   "weeks": 1,
    "verdict_weeks": 12,
    "total_return": 0.00508,
    "max_dd": 0.0,
    "worst_day": 0.0,
-   "sharpe": 15.77,
-   "days": 5,
+   "sharpe": 13.75,
+   "days": 6,
    "verdict": "COLLECTING",
    "trades": 3
   },
   "twin_maker": {
-   "weeks": 0,
+   "weeks": 1,
    "verdict_weeks": 12,
    "total_return": 0.00507,
    "max_dd": 0.0,
    "worst_day": 0.0,
-   "sharpe": 16.98,
-   "days": 5,
+   "sharpe": 14.66,
+   "days": 6,
    "verdict": "COLLECTING",
    "trades": 3
   },
   "twin_tight": {
-   "weeks": 0,
+   "weeks": 1,
    "verdict_weeks": 12,
    "total_return": 0.0039,
    "max_dd": 0.0,
    "worst_day": 0.0,
-   "sharpe": 14.22,
-   "days": 5,
+   "sharpe": 12.54,
+   "days": 6,
    "verdict": "COLLECTING",
-   "trades": 6
+   "trades": 7
   }
  },
  "holding": {
   "xa_pairs": [
-   {
-    "spread": "nvda_amd",
-    "since": "2026-11-16 12:00:00",
-    "side": "long a, short b",
-    "z_at_entry": -2.06,
-    "beta": 0.2
-   },
-   {
-    "spread": "eur_jpy",
-    "since": "2026-11-16 16:00:00",
-    "side": "long a, short b",
-    "z_at_entry": -2.38,
-    "beta": 0.2
-   },
    {
     "spread": "sp500_xyz100",
     "since": "2026-11-17 16:00:00",
@@ -114,6 +100,20 @@
     "side": "long a, short b",
     "z_at_entry": -2.39,
     "beta": 1.043
+   },
+   {
+    "spread": "mu_sndk",
+    "since": "2026-11-21 12:00:00",
+    "side": "short a, long b",
+    "z_at_entry": 2.26,
+    "beta": 0.2
+   },
+   {
+    "spread": "nvda_amd",
+    "since": "2026-11-21 16:00:00",
+    "side": "long a, short b",
+    "z_at_entry": -2.1,
+    "beta": 0.394
    }
   ],
   "xa_pairs_gated": [
@@ -151,6 +151,12 @@
     "since": "2026-11-20 00:40:00",
     "side": "long a, short b",
     "gap_at_entry": -1.01
+   },
+   {
+    "spread": "KR200/EWY",
+    "since": "2026-11-22 06:30:00",
+    "side": "long a, short b",
+    "gap_at_entry": -1.04
    }
   ],
   "twin_maker": [
@@ -165,15 +171,15 @@
     "since": "2026-11-20 01:30:00",
     "side": "long a, short b",
     "gap_at_entry": -1.01
+   },
+   {
+    "spread": "KR200/EWY",
+    "since": "2026-11-22 07:30:00",
+    "side": "long a, short b",
+    "gap_at_entry": -1.05
    }
   ],
   "twin_tight": [
-   {
-    "spread": "KR200/EWY",
-    "since": "2026-11-16 02:35:00",
-    "side": "long a, short b",
-    "gap_at_entry": -0.5
-   },
    {
     "spread": "SKHX/SKHY",
     "since": "2026-11-19 04:30:00",
@@ -185,10 +191,16 @@
     "since": "2026-11-20 01:25:00",
     "side": "long a, short b",
     "gap_at_entry": -1.0
+   },
+   {
+    "spread": "KR200/EWY",
+    "since": "2026-11-22 06:25:00",
+    "side": "long a, short b",
+    "gap_at_entry": -0.96
    }
   ]
  },
- "bars_complete_until": "2026-11-21",
+ "bars_complete_until": "2026-11-22",
  "now": [
   {
    "spread": "gold_silver",
@@ -199,11 +211,11 @@
    "b": [
     "xyz:SILVER"
    ],
-   "z": -0.977,
-   "beta": 0.481,
-   "resid_bp": -118.6,
-   "round_trip_bp": 27.8,
-   "carry_7d_bp": -5.92,
+   "z": -0.518,
+   "beta": 0.51,
+   "resid_bp": -60.7,
+   "round_trip_bp": 28.0,
+   "carry_7d_bp": -4.33,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -218,11 +230,11 @@
    "b": [
     "xyz:PALLADIUM"
    ],
-   "z": -0.943,
-   "beta": 1.081,
-   "resid_bp": -122.7,
-   "round_trip_bp": 37.0,
-   "carry_7d_bp": -5.09,
+   "z": -0.8,
+   "beta": 1.112,
+   "resid_bp": -106.0,
+   "round_trip_bp": 37.6,
+   "carry_7d_bp": 0.25,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -237,11 +249,11 @@
    "b": [
     "xyz:BRENTOIL"
    ],
-   "z": -0.989,
-   "beta": 0.92,
-   "resid_bp": -62.3,
+   "z": -0.937,
+   "beta": 0.924,
+   "resid_bp": -59.0,
    "round_trip_bp": 7.3,
-   "carry_7d_bp": 2.48,
+   "carry_7d_bp": 3.45,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -256,11 +268,11 @@
    "b": [
     "xyz:GOLD"
    ],
-   "z": -0.172,
-   "beta": 1.181,
-   "resid_bp": -37.0,
-   "round_trip_bp": 46.1,
-   "carry_7d_bp": -0.01,
+   "z": -0.248,
+   "beta": 1.176,
+   "resid_bp": -51.4,
+   "round_trip_bp": 46.0,
+   "carry_7d_bp": -1.07,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -275,14 +287,14 @@
    "b": [
     "xyz:XYZ100"
    ],
-   "z": -3.007,
-   "beta": 0.552,
-   "resid_bp": -191.8,
-   "round_trip_bp": 5.9,
-   "carry_7d_bp": -6.26,
+   "z": -1.796,
+   "beta": 0.607,
+   "resid_bp": -128.0,
+   "round_trip_bp": 6.1,
+   "carry_7d_bp": -5.87,
    "liquid": true,
-   "signal": "long a, short b",
-   "plain_would_enter": true,
+   "signal": "none",
+   "plain_would_enter": false,
    "gated_would_enter": false
   },
   {
@@ -300,11 +312,11 @@
     "xyz:META",
     "xyz:TSLA"
    ],
-   "z": 1.081,
-   "beta": 1.124,
-   "resid_bp": 140.9,
-   "round_trip_bp": 13.5,
-   "carry_7d_bp": 3.5,
+   "z": 0.486,
+   "beta": 1.096,
+   "resid_bp": 63.7,
+   "round_trip_bp": 13.3,
+   "carry_7d_bp": 2.05,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -319,11 +331,11 @@
    "b": [
     "xyz:GBP"
    ],
-   "z": 1.032,
-   "beta": 0.994,
-   "resid_bp": 20.2,
-   "round_trip_bp": 35.5,
-   "carry_7d_bp": 18.72,
+   "z": 2.936,
+   "beta": 0.91,
+   "resid_bp": 64.6,
+   "round_trip_bp": 34.0,
+   "carry_7d_bp": 30.59,
    "liquid": false,
    "signal": "none",
    "plain_would_enter": false,
@@ -338,11 +350,11 @@
    "b": [
     "xyz:JPY"
    ],
-   "z": -1.667,
+   "z": -1.497,
    "beta": 0.2,
-   "resid_bp": -144.6,
+   "resid_bp": -133.5,
    "round_trip_bp": 21.4,
-   "carry_7d_bp": -19.99,
+   "carry_7d_bp": -19.9,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -357,14 +369,14 @@
    "b": [
     "xyz:AMD"
    ],
-   "z": -2.466,
-   "beta": 0.244,
-   "resid_bp": -3256.8,
-   "round_trip_bp": 5.7,
-   "carry_7d_bp": -25.87,
+   "z": -1.932,
+   "beta": 0.488,
+   "resid_bp": -2738.5,
+   "round_trip_bp": 7.6,
+   "carry_7d_bp": -22.36,
    "liquid": true,
-   "signal": "long a, short b",
-   "plain_would_enter": true,
+   "signal": "none",
+   "plain_would_enter": false,
    "gated_would_enter": false
   },
   {
@@ -376,11 +388,11 @@
    "b": [
     "xyz:SNDK"
    ],
-   "z": 2.488,
+   "z": 2.175,
    "beta": 0.2,
-   "resid_bp": 2164.9,
+   "resid_bp": 2094.2,
    "round_trip_bp": 4.6,
-   "carry_7d_bp": 24.66,
+   "carry_7d_bp": 23.08,
    "liquid": true,
    "signal": "short a, long b",
    "plain_would_enter": true,
@@ -395,11 +407,11 @@
    "b": [
     "xyz:MSFT"
    ],
-   "z": 0.386,
+   "z": 0.613,
    "beta": 0.2,
-   "resid_bp": 73.7,
+   "resid_bp": 117.3,
    "round_trip_bp": 9.4,
-   "carry_7d_bp": 0.93,
+   "carry_7d_bp": 1.21,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -414,11 +426,11 @@
    "b": [
     "xyz:META"
    ],
-   "z": 0.904,
-   "beta": 1.223,
-   "resid_bp": 362.3,
-   "round_trip_bp": 17.3,
-   "carry_7d_bp": 0.17,
+   "z": 0.603,
+   "beta": 1.075,
+   "resid_bp": 238.5,
+   "round_trip_bp": 16.2,
+   "carry_7d_bp": 3.26,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -433,11 +445,11 @@
    "b": [
     "xyz:HOOD"
    ],
-   "z": 0.465,
-   "beta": 1.229,
-   "resid_bp": 125.7,
-   "round_trip_bp": 39.7,
-   "carry_7d_bp": -9.94,
+   "z": 0.688,
+   "beta": 1.214,
+   "resid_bp": 187.2,
+   "round_trip_bp": 39.4,
+   "carry_7d_bp": 4.48,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -452,11 +464,11 @@
    "b": [
     "xyz:COIN"
    ],
-   "z": -1.899,
-   "beta": 1.164,
-   "resid_bp": -877.4,
-   "round_trip_bp": 54.7,
-   "carry_7d_bp": 15.18,
+   "z": -1.478,
+   "beta": 1.254,
+   "resid_bp": -685.0,
+   "round_trip_bp": 56.3,
+   "carry_7d_bp": 12.34,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
@@ -471,18 +483,18 @@
    "b": [
     "xyz:NVDA"
    ],
-   "z": -1.574,
-   "beta": 0.364,
-   "resid_bp": -599.3,
-   "round_trip_bp": 19.2,
-   "carry_7d_bp": -6.1,
+   "z": -1.131,
+   "beta": 0.404,
+   "resid_bp": -446.1,
+   "round_trip_bp": 19.3,
+   "carry_7d_bp": -5.3,
    "liquid": true,
    "signal": "none",
    "plain_would_enter": false,
    "gated_would_enter": false
   }
  ],
- "bar": "2026-11-20 20:00:00",
+ "bar": "2026-11-22 00:00:00",
  "backtest": {
   "xa_pairs": {
    "dev_sharpe": -1.9927144349167025,

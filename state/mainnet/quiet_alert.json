@@ -1,11 +1,16 @@
 {
- "checked": "2026-11-22T06:07:54",
+ "checked": "2026-11-23T02:07:56",
  "host": "loop",
  "status": "off",
  "episode": null,
  "tried": null,
  "error": null,
+ "awake_since": "2026-11-23T00:47:09",
+ "loops": {},
+ "tick_deadman": {},
  "deadman": {
-  "status": "off"
+  "status": "scheduled",
+  "sent": "2026-11-23T02:04:55",
+  "delivers": "2026-11-23T02:39:55"
  }
 }

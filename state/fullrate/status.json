@@ -1,13 +1,13 @@
 {
- "updated": "2026-11-22T06:07:42Z",
- "started": "2026-11-20T01:37:38Z",
- "pid": 13568,
+ "updated": "2026-11-23T02:07:41Z",
+ "started": "2026-11-23T00:47:10Z",
+ "pid": 4400,
  "state": "recording",
- "rows": 15401043,
+ "rows": 1245450,
  "lost_rows": 0,
- "today_bytes": 10919800,
+ "today_bytes": 19767599,
  "daily_cap_bytes": 3000000000,
- "free_gb": 95.3,
+ "free_gb": 103.7,
  "retention_days": 10,
  "markets": {
   "BTC": "btcusdt",
@@ -78,27 +78,36 @@
  "feeds": {
   "hl/ws": {
    "connected": true,
-   "rows": 15399900,
+   "rows": 1245445,
    "bad_messages": 0,
-   "reconnects": 1886,
-   "seconds_since_message": 0.0,
-   "last_error": "OSError: [WinError 1232] The network location cannot be reached. For information about network troubleshooting, see Windows Help"
+   "reconnects": 19,
+   "seconds_since_message": 0.1,
+   "last_error": "ConnectionError: no data for 30 seconds",
+   "lag_ms_p50": 523,
+   "lag_ms_max": 59981104,
+   "lag_over_1s": 10482
   },
   "binance/public": {
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 2881,
+   "reconnects": 74,
    "seconds_since_message": null,
-   "last_error": "TimeoutError: timed out during opening handshake"
+   "last_error": "TimeoutError: timed out during opening handshake",
+   "lag_ms_p50": null,
+   "lag_ms_max": null,
+   "lag_over_1s": 0
   },
   "binance/market": {
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 2882,
+   "reconnects": 74,
    "seconds_since_message": null,
-   "last_error": "TimeoutError: timed out during opening handshake"
+   "last_error": "TimeoutError: timed out during opening handshake",
+   "lag_ms_p50": null,
+   "lag_ms_max": null,
+   "lag_over_1s": 0
   }
  }
 }

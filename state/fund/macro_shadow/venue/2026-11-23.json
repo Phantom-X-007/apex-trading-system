@@ -1,0 +1,123 @@
+{
+ "taken": "2026-11-23T01:03:00",
+ "source": "live",
+ "markets": {
+  "SPY": {
+   "coin": "xyz:SP500",
+   "growth": true,
+   "half_spread_bp": 0.28254573709093467,
+   "funding_ann": 0.046688911125,
+   "funding_n": 24,
+   "volume_usd": 226559302.33830044,
+   "oi_usd": 471195228.712
+  },
+  "QQQ": {
+   "coin": "xyz:XYZ100",
+   "growth": true,
+   "half_spread_bp": 0.19389238972370335,
+   "funding_ann": 0.0512393433125,
+   "funding_n": 24,
+   "volume_usd": 367545632.4143006,
+   "oi_usd": 396159512.634
+  },
+  "EWJ": {
+   "coin": "xyz:EWJ",
+   "growth": true,
+   "half_spread_bp": 7.560689069569706,
+   "funding_ann": 0.10269890481249999,
+   "funding_n": 24,
+   "volume_usd": 169426.690871,
+   "oi_usd": 1082000.598336
+  },
+  "TLT": {
+   "coin": "xyz:TLT",
+   "growth": true,
+   "half_spread_bp": 5.53909094829977,
+   "funding_ann": 0.2150273871458333,
+   "funding_n": 24,
+   "volume_usd": 331281.8426000001,
+   "oi_usd": 7834604.6899999995
+  },
+  "GLD": {
+   "coin": "xyz:GOLD",
+   "growth": false,
+   "half_spread_bp": 0.13911108019804383,
+   "funding_ann": 0.06956216233333334,
+   "funding_n": 24,
+   "volume_usd": 46052747.44759004,
+   "oi_usd": 269869709.44136
+  },
+  "SLV": {
+   "coin": "xyz:SILVER",
+   "growth": true,
+   "half_spread_bp": 1.0396238451906537,
+   "funding_ann": 0.0671049215,
+   "funding_n": 24,
+   "volume_usd": 60404973.73625002,
+   "oi_usd": 141557929.18259996
+  },
+  "CPER": {
+   "coin": "xyz:COPPER",
+   "growth": true,
+   "half_spread_bp": 0.6218905472638103,
+   "funding_ann": 0.1655976514791667,
+   "funding_n": 24,
+   "volume_usd": 1404121.137456,
+   "oi_usd": 7133796.290376001
+  },
+  "USO": {
+   "coin": "xyz:CL",
+   "growth": true,
+   "half_spread_bp": 0.7814942169422546,
+   "funding_ann": -0.14862428460416668,
+   "funding_n": 24,
+   "volume_usd": 40183882.591675974,
+   "oi_usd": 140466977.42403606
+  },
+  "UNG": {
+   "coin": "xyz:NATGAS",
+   "growth": true,
+   "half_spread_bp": 0.4283838872380438,
+   "funding_ann": 1.8347191835,
+   "funding_n": 24,
+   "volume_usd": 4195980.368100001,
+   "oi_usd": 17304509.61876
+  },
+  "FXE": {
+   "coin": "xyz:EUR",
+   "growth": true,
+   "half_spread_bp": 0.9103322712789166,
+   "funding_ann": 0.060170129854166664,
+   "funding_n": 24,
+   "volume_usd": 931105.8781600001,
+   "oi_usd": 32033468.7894
+  },
+  "FXY": {
+   "coin": "xyz:JPY",
+   "growth": true,
+   "half_spread_bp": 0.9194823188589287,
+   "funding_ann": -0.0683118168125,
+   "funding_n": 24,
+   "volume_usd": 2024561.3949,
+   "oi_usd": 33091962.217600003
+  },
+  "BTCUSDT": {
+   "coin": "BTC",
+   "growth": false,
+   "half_spread_bp": 0.08203378151122633,
+   "funding_ann": 0.07779546429166667,
+   "funding_n": 24,
+   "volume_usd": 3659505741.6799273,
+   "oi_usd": 2343131770.335726
+  },
+  "ETHUSDT": {
+   "coin": "ETH",
+   "growth": false,
+   "half_spread_bp": 0.2920304879833438,
+   "funding_ann": 0.04431883989583333,
+   "funding_n": 24,
+   "volume_usd": 559948582.74185,
+   "oi_usd": 1057557438.8828398
+  }
+ }
+}

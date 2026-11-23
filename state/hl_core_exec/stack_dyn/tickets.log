@@ -760,3 +760,17 @@
   ORDER 38/40 PASS: BUY 45.2232 UNI at about 4.58655, $207.42 (2.1% of equity), market IOC, opens a long toward +0.0211
   ORDER 39/40 PASS: SELL 2086.19 WLFI at about 0.043668, $91.10 (0.9% of equity), market IOC, adds to a short toward -0.0537
   ORDER 40/40 PASS: BUY 16056.6 kPEPE at about 0.003328, $53.44 (0.5% of equity), market IOC, adds to a long toward +0.0194
+2026-11-22T06:08:29.042238 state\hl_core_exec\stack_dyn hlcore-2026-11-21-2026112206 paper: 0 order(s), equity $9,828.30, day loss +0.09% (new risk stops at 4.00%), 40 sent today before this
+2026-11-22T07:08:44.251306 state\hl_core_exec\stack_dyn hlcore-2026-11-21-2026112207 paper: 1 order(s), equity $9,834.33, day loss +0.03% (new risk stops at 4.00%), 40 sent today before this
+  ORDER 1/1 PASS: BUY 0.579136 HYPE at about 60.0085, $34.75 (0.4% of equity), market IOC, reduce-only, cuts a short
+2026-11-22T09:08:29.998063 state\hl_core_exec\stack_dyn hlcore-2026-11-21-2026112209 paper: 3 order(s), equity $9,834.34, day loss +0.03% (new risk stops at 4.00%), 41 sent today before this
+  ORDER 1/3 PASS: SELL 0.151307 BCH at about 196.59, $29.75 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/3 PASS: BUY 2.85289 HYPE at about 61.0775, $174.25 (1.8% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/3 PASS: BUY 2381.48 MON at about 0.013124, $31.25 (0.3% of equity), market IOC, reduce-only, cuts a short
+2026-11-22T12:08:29.848670 state\hl_core_exec\stack_dyn hlcore-2026-11-21-2026112212 paper: 2 order(s), equity $9,894.66, day loss -0.58% (new risk stops at 4.00%), 44 sent today before this
+  ORDER 1/2 PASS: BUY 3.26493 HYPE at about 62.729, $204.81 (2.1% of equity), market IOC, reduce-only, cuts a short
+  ORDER 2/2 PASS: BUY 946.843 STRK at about 0.03138, $29.71 (0.3% of equity), market IOC, reduce-only, cuts a short
+2026-11-23T01:08:47.869869 state\hl_core_exec\stack_dyn hlcore-2026-11-21-2026112301 paper: 3 order(s), equity $9,877.02, day loss +0.00% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/3 PASS: BUY 0.0779346 XMR at about 493.525, $38.46 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 2/3 PASS: BUY 5.70577 AVAX at about 6.6265, $37.81 (0.4% of equity), market IOC, adds to a long toward +0.0611
+  ORDER 3/3 PASS: SELL 42.7001 xyz:EUR at about 1.09855, $46.91 (0.5% of equity), market IOC, adds to a short toward -0.0658

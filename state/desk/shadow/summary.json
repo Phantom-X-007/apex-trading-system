@@ -1,55 +1,55 @@
 {
-  "as_of": "2026-11-22 01:20:34.545550",
+  "as_of": "2026-11-23 01:01:54.900793",
   "start": "2026-11-04 00:00:00",
-  "last_bar": "2026-11-22 01:00:00",
+  "last_bar": "2026-11-23 00:45:00",
   "strategies": {
     "liquidity_sweep": {
-      "trades": 206,
-      "mean_r": -0.2259,
-      "t": -2.63,
-      "win": 0.369,
+      "trades": 216,
+      "mean_r": -0.2113,
+      "t": -2.51,
+      "win": 0.375,
       "verdict": "COLLECTING"
     },
     "trend_continuation": {
-      "trades": 175,
-      "mean_r": -0.1971,
-      "t": -2.09,
-      "win": 0.406,
+      "trades": 187,
+      "mean_r": -0.2698,
+      "t": -2.98,
+      "win": 0.38,
       "verdict": "COLLECTING"
     },
     "momentum": {
-      "trades": 187,
-      "mean_r": 0.1077,
-      "t": 1.17,
-      "win": 0.471,
+      "trades": 196,
+      "mean_r": 0.0919,
+      "t": 1.02,
+      "win": 0.464,
       "verdict": "COLLECTING"
     },
     "mean_reversion": {
-      "trades": 29,
-      "mean_r": 0.014,
-      "t": 0.05,
-      "win": 0.379,
+      "trades": 30,
+      "mean_r": -0.0222,
+      "t": -0.08,
+      "win": 0.367,
       "verdict": "COLLECTING"
     },
     "scalping": {
-      "trades": 506,
-      "mean_r": -0.1616,
-      "t": -3.58,
-      "win": 0.506,
+      "trades": 535,
+      "mean_r": -0.1773,
+      "t": -4.04,
+      "win": 0.497,
       "verdict": "COLLECTING"
     },
     "sr_fibo": {
-      "trades": 454,
-      "mean_r": -0.1711,
+      "trades": 485,
+      "mean_r": -0.166,
       "t": -2.54,
       "win": 0.421,
       "verdict": "COLLECTING"
     },
     "breakout_rr125": {
-      "trades": 231,
-      "mean_r": -0.3032,
-      "t": -4.14,
-      "win": 0.381,
+      "trades": 245,
+      "mean_r": -0.3015,
+      "t": -4.25,
+      "win": 0.384,
       "verdict": "COLLECTING"
     }
   }

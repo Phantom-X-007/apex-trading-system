@@ -1,1 +1,1 @@
-{"job": "tests_all", "status": "running", "pid": 32672, "started": "2026-11-21T01:50:58Z", "log": "state/app/jobs/20261121T015058-tests_all.log"}
+{"job": "tests_all", "status": "done", "pid": 32672, "started": "2026-11-21T01:50:58Z", "log": "state/app/jobs/20261121T015058-tests_all.log", "code": null, "ended": "ended or superseded (process not running)"}

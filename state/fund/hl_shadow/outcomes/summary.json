@@ -1,30 +1,30 @@
 {
- "ran": "2026-11-22T06:02:27",
- "books": 240,
+ "ran": "2026-11-23T01:57:17",
+ "books": 252,
  "outcome_fair": {
-  "settled": 112,
-  "open": 6,
-  "mean_per_contract": -0.0091,
-  "t": -0.23,
-  "win_rate": 0.652,
-  "mean_cost": 0.661,
-  "usd_at_100": -581.06,
+  "settled": 116,
+  "open": 8,
+  "mean_per_contract": -0.0013,
+  "t": -0.03,
+  "win_rate": 0.664,
+  "mean_cost": 0.665,
+  "usd_at_100": -469.42,
   "verdict": "COLLECTING"
  },
  "question_arb": {
-  "days": 16,
-  "gaps": 291,
-  "usd_a_day": 3.43,
+  "days": 17,
+  "gaps": 304,
+  "usd_a_day": 3.27,
   "median_edge": 0.0002,
-  "median_size": 48.9,
+  "median_size": 49.07,
   "verdict": "COLLECTING"
  },
  "maker": {
-  "trades": 3187187,
-  "outcomes": 1081,
-  "usd": 101706531.84,
+  "trades": 3220961,
+  "outcomes": 1111,
+  "usd": 103420900.53,
   "maker_gain_per_usd": 0.0007,
-  "t": -1.35,
+  "t": -1.38,
   "by_class": {
    "other": {
     "trades": 1132,
@@ -33,16 +33,16 @@
     "maker_gain_per_usd": 0.0785
    },
    "price": {
-    "trades": 116816,
-    "outcomes": 812,
-    "usd": 3556905.14,
-    "maker_gain_per_usd": -0.0403
+    "trades": 117196,
+    "outcomes": 836,
+    "usd": 3569831.85,
+    "maker_gain_per_usd": -0.04
    },
    "sports": {
-    "trades": 3044217,
-    "outcomes": 235,
-    "usd": 97423543.17,
-    "maker_gain_per_usd": 0.0008
+    "trades": 3077611,
+    "outcomes": 241,
+    "usd": 99124985.15,
+    "maker_gain_per_usd": 0.0007
    },
    "touch": {
     "trades": 25022,

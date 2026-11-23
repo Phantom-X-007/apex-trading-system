@@ -150,3 +150,73 @@
 {"c": "0x160f96c4f196f76b8aa87f7106633676", "t": 1795324986522, "ev": "close", "outcome": "fill", "via": "answer"}
 {"c": "0x6680ad53038256929f5e8ae25374ec25", "t": 1795324986837, "ev": "open", "coin": "USELESS", "side": -1, "qty": 117554.0, "pass": "2026-11-22T05:22:35.986599"}
 {"c": "0x6680ad53038256929f5e8ae25374ec25", "t": 1795324987754, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0xae39c85aae05c72664ca5a0f7eac0cf8", "t": 1795328413596, "ev": "open", "coin": "INJ", "side": -1, "qty": 100.3, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0xae39c85aae05c72664ca5a0f7eac0cf8", "t": 1795328414420, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0xa41892de62a731654d327f3c47daa9ae", "t": 1795328414710, "ev": "open", "coin": "AAVE", "side": -1, "qty": 7.68, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0xa41892de62a731654d327f3c47daa9ae", "t": 1795328415551, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x54338d90d4da8755f66d7a74712c3681", "t": 1795328415837, "ev": "open", "coin": "ADA", "side": 1, "qty": 85617.0, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x54338d90d4da8755f66d7a74712c3681", "t": 1795328416723, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x1eb12a84c5675e68510a3e176a42685e", "t": 1795328416981, "ev": "open", "coin": "ARB", "side": 1, "qty": 67835.1, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x1eb12a84c5675e68510a3e176a42685e", "t": 1795328417848, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0xab6ede73a6d7cbef09ccc012d77829fa", "t": 1795328418011, "ev": "open", "coin": "AVAX", "side": 1, "qty": 1511.08, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0xab6ede73a6d7cbef09ccc012d77829fa", "t": 1795328418829, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x11499970fc161c59cbf90f344a00fa8b", "t": 1795328419045, "ev": "open", "coin": "DOGE", "side": -1, "qty": 18726.0, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x11499970fc161c59cbf90f344a00fa8b", "t": 1795328419893, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0xe1afb013b39b35811cfe1649983f3b84", "t": 1795328420189, "ev": "open", "coin": "ETH", "side": -1, "qty": 0.6756, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0xe1afb013b39b35811cfe1649983f3b84", "t": 1795328421030, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x058f2c00d86de6f41c86c405e040931a", "t": 1795328421360, "ev": "open", "coin": "SOL", "side": -1, "qty": 17.58, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x058f2c00d86de6f41c86c405e040931a", "t": 1795328422210, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x7d126987400ef4d7a006e1601dfdec48", "t": 1795328422491, "ev": "open", "coin": "SUI", "side": -1, "qty": 1150.8, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x7d126987400ef4d7a006e1601dfdec48", "t": 1795328423326, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x2d89d3317a719f6f47f38e5c18c80a1c", "t": 1795328423615, "ev": "open", "coin": "XLM", "side": -1, "qty": 7970.0, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x2d89d3317a719f6f47f38e5c18c80a1c", "t": 1795328424547, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x7d5e9bfe870a0aba2708af3bbfc3d3b8", "t": 1795328438866, "ev": "open", "coin": "CHIP", "side": -1, "qty": 219663.0, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x7d5e9bfe870a0aba2708af3bbfc3d3b8", "t": 1795328439694, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x0d367238c8f8db7a59a34a6d4754af45", "t": 1795328440248, "ev": "open", "coin": "USELESS", "side": 1, "qty": 84266.0, "pass": "2026-11-22T06:20:00.064305"}
+{"c": "0x0d367238c8f8db7a59a34a6d4754af45", "t": 1795328441086, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x36b2bfcfcebe8ad1de66f4de6a436274", "t": 1795332013548, "ev": "open", "coin": "ADA", "side": 1, "qty": 85011.0, "pass": "2026-11-22T07:20:00.013408"}
+{"c": "0x36b2bfcfcebe8ad1de66f4de6a436274", "t": 1795332014418, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x50cad197104ae24a90b69883f22ad3a7", "t": 1795332014573, "ev": "open", "coin": "ARB", "side": 1, "qty": 68658.4, "pass": "2026-11-22T07:20:00.013408"}
+{"c": "0x50cad197104ae24a90b69883f22ad3a7", "t": 1795332015430, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x1c945c818222b28a8496e974d3160af3", "t": 1795332015622, "ev": "open", "coin": "AVAX", "side": 1, "qty": 1498.03, "pass": "2026-11-22T07:20:00.013408"}
+{"c": "0x1c945c818222b28a8496e974d3160af3", "t": 1795332016508, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x31f20c69a8cb24fde7f05523eea6965c", "t": 1795396030347, "ev": "open", "coin": "AAVE", "side": 1, "qty": 7.68, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x31f20c69a8cb24fde7f05523eea6965c", "t": 1795396031156, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x015a613afd63ba105a63eedc5aa61d16", "t": 1795396031420, "ev": "open", "coin": "DOGE", "side": 1, "qty": 18726.0, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x015a613afd63ba105a63eedc5aa61d16", "t": 1795396032227, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x46ad216cffc00d752b6bd883c8d1c637", "t": 1795396032739, "ev": "open", "coin": "ETH", "side": 1, "qty": 0.6756, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x46ad216cffc00d752b6bd883c8d1c637", "t": 1795396033606, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0xc44e4f7eb69380a616c477445599477b", "t": 1795396033942, "ev": "open", "coin": "SOL", "side": 1, "qty": 17.58, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0xc44e4f7eb69380a616c477445599477b", "t": 1795396034887, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x5e74ed9b550bb8361a338dce82786004", "t": 1795396035345, "ev": "open", "coin": "SUI", "side": 1, "qty": 1150.8, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x5e74ed9b550bb8361a338dce82786004", "t": 1795396036265, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x3da7def5e301daa423ec15d82e66617e", "t": 1795396036549, "ev": "open", "coin": "WLD", "side": -1, "qty": 2825.2, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x3da7def5e301daa423ec15d82e66617e", "t": 1795396037385, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x62acb5a62562cdffd7bce42e5b3f4fde", "t": 1795396037682, "ev": "open", "coin": "XLM", "side": 1, "qty": 7970.0, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x62acb5a62562cdffd7bce42e5b3f4fde", "t": 1795396038516, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x8bac4efe8dacaeec4c04e29cf668e575", "t": 1795396038853, "ev": "open", "coin": "ADA", "side": 1, "qty": 87325.0, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x8bac4efe8dacaeec4c04e29cf668e575", "t": 1795396039791, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x138a2e629b27f818bd1542664f1fdca6", "t": 1795396039974, "ev": "open", "coin": "ARB", "side": 1, "qty": 67486.1, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0x138a2e629b27f818bd1542664f1fdca6", "t": 1795396040812, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0xd97493d3e6af5963c7fc4b8fd3686774", "t": 1795396040974, "ev": "open", "coin": "AVAX", "side": 1, "qty": 1522.78, "pass": "2026-11-23T01:06:45.826842"}
+{"c": "0xd97493d3e6af5963c7fc4b8fd3686774", "t": 1795396041842, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0xcff6836be6ce0596a2d3af63143ec027", "t": 1795396813718, "ev": "open", "coin": "INJ", "side": -1, "qty": 147.8, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0xcff6836be6ce0596a2d3af63143ec027", "t": 1795396814525, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x91f3de7598cc3c1922f37637aa915d35", "t": 1795396814831, "ev": "open", "coin": "AAVE", "side": -1, "qty": 7.47, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0x91f3de7598cc3c1922f37637aa915d35", "t": 1795396815640, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x8bac4efe8dacaeec4c04e29cf668e575", "t": 1795396815921, "ev": "open", "coin": "ADA", "side": 1, "qty": 81457.0, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0x8bac4efe8dacaeec4c04e29cf668e575", "t": 1795396816828, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x138a2e629b27f818bd1542664f1fdca6", "t": 1795396816967, "ev": "open", "coin": "ARB", "side": 1, "qty": 62392.5, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0x138a2e629b27f818bd1542664f1fdca6", "t": 1795396817846, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0xd97493d3e6af5963c7fc4b8fd3686774", "t": 1795396818011, "ev": "open", "coin": "AVAX", "side": 1, "qty": 1410.91, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0xd97493d3e6af5963c7fc4b8fd3686774", "t": 1795396818876, "ev": "close", "outcome": "reject", "via": "answer", "detail": "ExchangeError: hyperliquid {\"status\":\"ok\",\"response\":{\"type\":\"order\",\"data\":{\"statuses\":[{\"error\":\"Order would exceed maximum position "}
+{"c": "0x0c94355e8585070151f8845fc6891a5d", "t": 1795396819096, "ev": "open", "coin": "DOGE", "side": -1, "qty": 18182.0, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0x0c94355e8585070151f8845fc6891a5d", "t": 1795396819946, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0xac3a5955638bc259822fe7659fec22bf", "t": 1795396820227, "ev": "open", "coin": "ETH", "side": -1, "qty": 0.6436, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0xac3a5955638bc259822fe7659fec22bf", "t": 1795396821026, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x33dcd7e0e730f8c7a97bf0d276fa2141", "t": 1795396821354, "ev": "open", "coin": "SOL", "side": -1, "qty": 16.85, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0x33dcd7e0e730f8c7a97bf0d276fa2141", "t": 1795396822174, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0x355df004e20b7a120060cf3f7ded897e", "t": 1795396822489, "ev": "open", "coin": "SUI", "side": -1, "qty": 1113.5, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0x355df004e20b7a120060cf3f7ded897e", "t": 1795396823339, "ev": "close", "outcome": "fill", "via": "answer"}
+{"c": "0xdb43f2f5386db66bade7d4a2a10a0ddb", "t": 1795396823746, "ev": "open", "coin": "XLM", "side": -1, "qty": 7861.0, "pass": "2026-11-23T01:20:00.002686"}
+{"c": "0xdb43f2f5386db66bade7d4a2a10a0ddb", "t": 1795396824574, "ev": "close", "outcome": "fill", "via": "answer"}

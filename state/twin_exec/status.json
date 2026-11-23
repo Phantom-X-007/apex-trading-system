@@ -1,18 +1,18 @@
 {
- "ran": "2026-11-22T06:08:57",
+ "ran": "2026-11-23T02:08:33",
  "rule": "twin_tight",
  "venue": "paper-twin",
  "paper": true,
  "connected": true,
  "halt": false,
- "equity": 9954.637699641393,
+ "equity": 9950.707578007728,
  "baseline_at": {
-  "xyz:SKHX|xyz:SKHY": "2026-11-21 00:00:00",
-  "xyz:KR200|xyz:EWY": "2026-11-21 00:00:00",
-  "xyz:JP225|xyz:EWJ": "2026-11-21 00:00:00"
+  "xyz:SKHX|xyz:SKHY": "2026-11-22 04:00:00",
+  "xyz:KR200|xyz:EWY": "2026-11-22 04:00:00",
+  "xyz:JP225|xyz:EWJ": "2026-11-22 04:00:00"
  },
- "day": "2026-11-22",
- "day_pnl": 5.297385668098286,
+ "day": "2026-11-23",
+ "day_pnl": -85.8936797866445,
  "loss_stop_usd": 300.0,
  "stopped": false,
  "limits": {
@@ -27,7 +27,7 @@
   "failed_pairs": 0,
   "legged_exits": 1,
   "loss_stops": 0,
-  "reconnects": 2332,
+  "reconnects": 2537,
   "bad_messages": 0
  },
  "failed_today": 0,
@@ -67,96 +67,96 @@
  "closing": [],
  "quotes": {
   "xyz:EWJ": {
-   "bid": 84.448,
-   "ask": 84.535,
-   "age_ms": 3034,
-   "lag_ms": 326
+   "bid": 85.631,
+   "ask": 85.711,
+   "age_ms": 3752,
+   "lag_ms": 289
   },
   "xyz:EWY": {
-   "bid": 125.87,
-   "ask": 125.89,
-   "age_ms": 5101,
-   "lag_ms": 334
+   "bid": 126.88,
+   "ask": 126.91,
+   "age_ms": 158,
+   "lag_ms": 356
   },
   "xyz:JP225": {
-   "bid": 55185.0,
-   "ask": 55196.0,
-   "age_ms": 5101,
-   "lag_ms": 334
+   "bid": 56004.0,
+   "ask": 56033.0,
+   "age_ms": 270,
+   "lag_ms": 314
   },
   "xyz:KR200": {
-   "bid": 714.81,
-   "ask": 715.9,
-   "age_ms": 5101,
-   "lag_ms": 334
+   "bid": 723.13,
+   "ask": 724.19,
+   "age_ms": 517,
+   "lag_ms": 328
   },
   "xyz:SKHX": {
-   "bid": 763.17,
-   "ask": 763.19,
-   "age_ms": 1012,
-   "lag_ms": 271
+   "bid": 796.59,
+   "ask": 796.62,
+   "age_ms": 0,
+   "lag_ms": 313
   },
   "xyz:SKHY": {
-   "bid": 107.29,
-   "ask": 107.3,
-   "age_ms": 5101,
-   "lag_ms": 334
+   "bid": 111.24,
+   "ask": 111.25,
+   "age_ms": 158,
+   "lag_ms": 356
   }
  },
  "last_decision": {
-  "xyz:KR200|xyz:EWY": {
-   "slot": 1795327500000,
-   "now": 1795327500417,
-   "pair": "xyz:KR200|xyz:EWY",
+  "xyz:SKHX|xyz:SKHY": {
+   "slot": 1795399500000,
+   "now": 1795399500227,
+   "pair": "xyz:SKHX|xyz:SKHY",
    "held": true,
-   "gap": -0.009682139005685375,
+   "gap": 0.03694880225836483,
    "a": [
-    714.31,
-    715.51,
-    1999
+    800.18,
+    800.28,
+    0
    ],
    "b": [
-    125.74,
-    125.77,
-    1999
+    111.65,
+    111.67,
+    938
    ],
    "want": "hold",
    "action": "hold"
   },
-  "xyz:SKHX|xyz:SKHY": {
-   "slot": 1795327500000,
-   "now": 1795327500417,
-   "pair": "xyz:SKHX|xyz:SKHY",
+  "xyz:KR200|xyz:EWY": {
+   "slot": 1795399500000,
+   "now": 1795399501348,
+   "pair": "xyz:KR200|xyz:EWY",
    "held": true,
-   "gap": 0.03039556318560921,
+   "gap": -0.005774639405244475,
    "a": [
-    761.68,
-    761.74,
+    726.59,
+    727.89,
     0
    ],
    "b": [
-    107.08,
-    107.09,
-    1999
+    127.42,
+    127.43,
+    199
    ],
    "want": "hold",
    "action": "hold"
   },
   "xyz:JP225|xyz:EWJ": {
-   "slot": 1795327500000,
-   "now": 1795327500417,
+   "slot": 1795399500000,
+   "now": 1795399507113,
    "pair": "xyz:JP225|xyz:EWJ",
    "held": true,
-   "gap": -0.01937874895521574,
+   "gap": -0.01752107274610548,
    "a": [
-    55185.0,
-    55196.0,
-    1999
+    56090.0,
+    56119.0,
+    502
    ],
    "b": [
-    84.448,
-    84.496,
-    1999
+    85.682,
+    85.758,
+    0
    ],
    "want": "hold",
    "action": "hold"

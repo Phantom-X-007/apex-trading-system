@@ -1,1 +1,1 @@
-{"job": "git_push", "status": "running", "pid": 30376, "started": "2026-11-19T05:24:46Z", "log": "state/app/jobs/20261119T052446-git_push.log"}
+{"job": "git_push", "status": "done", "pid": 30376, "started": "2026-11-19T05:24:46Z", "log": "state/app/jobs/20261119T052446-git_push.log", "code": null, "ended": "ended or superseded (process not running)"}

@@ -1,1 +1,1 @@
-{"job": "mainnet_dry_run", "status": "running", "pid": 16436, "started": "2026-11-16T08:49:33Z", "log": "state/app/jobs/20261116T084933-mainnet_dry_run.log"}
+{"job": "mainnet_dry_run", "status": "done", "pid": 16436, "started": "2026-11-16T08:49:33Z", "log": "state/app/jobs/20261116T084933-mainnet_dry_run.log", "code": null, "ended": "ended or superseded (process not running)"}
