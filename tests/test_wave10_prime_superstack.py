@@ -95,7 +95,7 @@ def test_wave10_modules_pure_stdlib_zero_network_zero_live_ast() -> None:
                     assert top in stdlib_names or alias.name in allowed_internal, (
                         f"Non-stdlib import {alias.name} in {path.name}"
                     )
-            elif isinstance(node, ast.ImportFrom) and node.module:
+            elif isinstance(node, ast.ImportFrom) and node.module and node.module != "apex.trials":
                 top = node.module.split(".")[0]
                 assert not node.module.startswith("apex.live"), f"Live import in {path.name}"
                 assert top not in FORBIDDEN_IMPORTS, f"Forbidden import-from {node.module} in {path.name}"

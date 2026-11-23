@@ -140,6 +140,7 @@ import math
 import random
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # 0. Constitutional Safety, Honesty & Institutional Benchmark Constants
@@ -163,7 +164,7 @@ BP_PER_UNIT: float = 10_000.0
 EULER_GAMMA: float = 0.5772156649015329
 
 # Firm statistical discipline constants (GROUND_TRUTH.md §5; Wave 10-12 standard)
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 
 # Hyperliquid structural base floor: 0.00125 %/h = 0.0000125/h = 10.95%/yr

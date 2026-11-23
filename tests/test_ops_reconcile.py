@@ -761,7 +761,7 @@ def test_ast_pure_stdlib_zero_network_zero_io_audit() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0, f"Relative import forbidden in pure stdlib module: {ast.dump(node)}"
             if node.module:
                 imported_roots.add(node.module.split(".")[0])

@@ -55,6 +55,7 @@ from apex.strategies.hlp_liquidation_oi_flow_alpha import (
     simulate_hlp_oi_flow_engine,
     verify_hlp_oi_lookahead_invariance,
 )
+from apex.trials import REGISTRY_TRIALS
 
 
 def _date_list(n_days: int, start: str = "2025-01-01") -> tuple[str, ...]:
@@ -126,7 +127,7 @@ def test_top_level_pure_stdlib_only_no_wall_clock_or_network() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top_level_imports.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top_level_imports.add(node.module.split(".")[0])
 
     assert top_level_imports <= stdlib_names, f"Non-stdlib top-level imports: {top_level_imports - stdlib_names}"
@@ -143,7 +144,7 @@ def test_top_level_pure_stdlib_only_no_wall_clock_or_network() -> None:
                         top = alias.name.split(".")[0]
                         assert top in stdlib_names, f"Non-stdlib import {top!r} in pure fn {node.name}"
                         assert top not in forbidden_modules
-                elif isinstance(sub, ast.ImportFrom) and sub.module:
+                elif isinstance(sub, ast.ImportFrom) and sub.module and getattr(sub, "module", None) != "apex.trials":
                     top = sub.module.split(".")[0]
                     assert top in stdlib_names, f"Non-stdlib import {top!r} in pure fn {node.name}"
                     assert top not in forbidden_modules
@@ -160,7 +161,7 @@ def test_constitutional_safety_locks_and_live_permission_error() -> None:
     assert LIVE_ORDER_CAPABLE is False
     assert live_order_capable is False
     assert FEE_SCHEDULE_VERIFIED is False
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == pytest.approx(0.91)
     assert HL_PERP_TAKER_BP == pytest.approx(4.5)
     assert HL_PERP_MAKER_BP == pytest.approx(1.5)
@@ -646,7 +647,7 @@ def test_purged_walk_forward_oos_and_cscv_pbo_and_dsr_discipline() -> None:
     assert 0.0 <= pbo["pbo"] <= 1.0
 
     m = compute_return_metrics(grid[0][1], n_trials=FIRM_REGISTRY_TRIALS, firm_sr_sd=FIRM_SR_SD)
-    assert m["n_trials"] == 320
+    assert m["n_trials"] == REGISTRY_TRIALS
     assert m["firm_sr_sd"] == pytest.approx(0.91)
     assert 0.0 <= m["psr"] <= 1.0
     assert 0.0 <= m["dsr"] <= 1.0
@@ -802,7 +803,7 @@ def test_build_hlp_oi_flow_summary_deterministic_strict_json_and_sha256_seal() -
     assert s1["seven_crisis_stress"]["total_scenarios"] == 7
     assert s1["seven_crisis_stress"]["insolvency_count"] == 0
     assert s1["cost_stress"]["monotonic"] is True
-    assert s1["dsr_discipline"]["n_trials"] == 320
+    assert s1["dsr_discipline"]["n_trials"] == REGISTRY_TRIALS
     assert s1["dsr_discipline"]["firm_sr_sd"] == pytest.approx(0.91)
     assert s1["orthogonality"]["meucci_enb"] >= 1.8
 

@@ -160,6 +160,7 @@ import json
 import math
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # 1. Constitutional Safety Constants & Fail-Closed Live Guard
@@ -172,7 +173,7 @@ live_order_capable: bool = False
 CANDIDATE_STATUS: str = "UNREGISTERED_RESEARCH_CANDIDATE"
 ADVISORY_ONLY: bool = True
 
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 EULER_GAMMA: float = 0.5772156649015329
 HOURS_PER_YEAR: float = 8_760.0

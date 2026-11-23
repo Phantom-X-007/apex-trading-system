@@ -41,6 +41,7 @@ from apex.strategies.kalman_ecosystem_pairs_alpha import (
     run_seven_crisis_stress_suite,
     simulate_kalman_pairs_portfolio,
 )
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +72,7 @@ def test_pure_stdlib_only_no_external_or_io_imports() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             imported.add(node.module.split(".")[0])
 
     assert imported <= stdlib_names, f"Non-stdlib import(s) detected: {imported - stdlib_names}"
@@ -83,7 +84,7 @@ def test_constitutional_paper_shadow_locks_and_live_permission_error() -> None:
     assert LIVE_ORDER_CAPABLE is False
     assert live_order_capable is False
     assert FEE_SCHEDULE_VERIFIED is False
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == pytest.approx(0.91)
     assert HL_PERP_TAKER_BP == pytest.approx(4.5)
 
@@ -718,7 +719,7 @@ def test_build_kalman_pairs_summary_full_institutional_suite() -> None:
 
     # DSR (N=320, FIRM_SR_SD=0.91) & CSCV PBO
     dsr_d = summary["dsr_discipline"]
-    assert dsr_d["n_trials"] == 320
+    assert dsr_d["n_trials"] == REGISTRY_TRIALS
     assert dsr_d["firm_sr_sd"] == pytest.approx(0.91)
     assert 0.0 <= dsr_d["psr"] <= 1.0
     assert 0.0 <= dsr_d["dsr"] <= 1.0

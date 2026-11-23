@@ -43,6 +43,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Ground-truth venue, risk & research constants (docs/GROUND_TRUTH.md §1, §4, §5)
@@ -54,7 +55,7 @@ HL_SLIP_LARGE_BP: float = 2.0
 HL_SLIP_ALT_BP: float = 6.0
 HL_DELIST_PENALTY_BP: float = 100.0
 
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD_ANN: float = 0.91
 EULER_GAMMA: float = 0.5772156649015329
 DAYS_PER_YEAR: float = 365.0

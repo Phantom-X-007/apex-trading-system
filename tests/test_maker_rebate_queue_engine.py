@@ -71,6 +71,7 @@ from apex.micro.maker_rebate_queue_engine import (
     run_maker_rebate_backtest,
     simulate_queue_fill_step,
 )
+from apex.trials import REGISTRY_TRIALS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "apex" / "micro" / "maker_rebate_queue_engine.py"
@@ -118,7 +119,7 @@ def test_module_is_strictly_pure_stdlib_with_zero_io_or_signing():
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             imported.add(node.module.split(".")[0])
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
@@ -135,7 +136,7 @@ def test_constitutional_constants_and_live_permission_error():
     assert LIVE_ORDER_CAPABLE is False
     assert live_order_capable is False
     assert CANDIDATE_STATUS == "UNREGISTERED_RESEARCH_CANDIDATE"
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == pytest.approx(0.91)
 
     require_paper_shadow_mode(live=False)
@@ -749,7 +750,7 @@ def test_full_maker_rebate_summary_benchmark_and_strict_json():
     assert wf["mean_oos_sharpe"] > 0.0
 
     dsr = summary["dsr_discipline"]
-    assert dsr["n_trials"] == 320.0
+    assert dsr["n_trials"] == REGISTRY_TRIALS
     assert dsr["firm_sr_sd"] == pytest.approx(0.91)
     assert 0.0 <= dsr["dsr"] <= 1.0
     assert 0.0 <= dsr["psr"] <= 1.0

@@ -53,6 +53,7 @@ from apex.strategies.onchain_defi_vrp_events_engine import (
     strict_json_dumps,
     verify_onchain_vrp_lookahead_invariance,
 )
+from apex.trials import REGISTRY_TRIALS
 
 
 @pytest.fixture(scope="module")
@@ -111,7 +112,7 @@ def test_pure_stdlib_top_level_and_lazy_pandas_isolation() -> None:
                 top = alias.name.split(".")[0]
                 assert top in stdlib_names, f"Non-stdlib top-level import: {alias.name}"
                 assert top != "pandas"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top = node.module.split(".")[0]
             assert top in stdlib_names, f"Non-stdlib top-level from-import: {node.module}"
             assert top != "pandas"
@@ -127,7 +128,7 @@ def test_pure_stdlib_top_level_and_lazy_pandas_isolation() -> None:
                         assert top not in forbidden_anywhere
                         if top == "pandas":
                             pandas_import_parents.append(node.name)
-                elif isinstance(sub, ast.ImportFrom) and sub.module:
+                elif isinstance(sub, ast.ImportFrom) and sub.module and getattr(sub, "module", None) != "apex.trials":
                     top = sub.module.split(".")[0]
                     assert top not in forbidden_anywhere
                     if top == "pandas":
@@ -374,7 +375,7 @@ def test_cscv_pbo_and_dsr_at_firm_registry_trials(
 
     dsr_firm = compute_psr_dsr(baseline_sim["daily_net_returns"], n_trials=FIRM_REGISTRY_TRIALS, firm_sr_sd=FIRM_SR_SD)
     dsr_low_n = compute_psr_dsr(baseline_sim["daily_net_returns"], n_trials=10, firm_sr_sd=FIRM_SR_SD)
-    assert dsr_firm["n_trials"] == 320
+    assert dsr_firm["n_trials"] == REGISTRY_TRIALS
     assert dsr_firm["firm_sr_sd"] == 0.91
     assert 0.0 <= dsr_firm["dsr"] <= dsr_firm["psr"] <= 1.0
     assert dsr_firm["dsr"] <= dsr_low_n["dsr"]

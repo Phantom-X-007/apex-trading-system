@@ -386,7 +386,7 @@ def test_arsenal_data_ast_purity_pure_stdlib_only():
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_roots.add(alias.name.split(".", 1)[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module != "apex.trials":
             imported_roots.add(node.module.split(".", 1)[0])
 
     non_stdlib = sorted(m for m in imported_roots if m not in stdlib_names)

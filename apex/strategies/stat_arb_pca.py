@@ -64,6 +64,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from apex.trials import REGISTRY_TRIALS
 
 # Hyperliquid base-tier perp fee schedule and APEX risk/research defaults
 # (docs/GROUND_TRUTH.md §1.1, §4, §5).
@@ -71,7 +72,7 @@ HL_PERP_TAKER_BP: float = 4.5
 HL_PERP_MAKER_BP: float = 1.5
 DEFAULT_HALF_SPREAD_BP: float = 2.0
 DEFAULT_DELIST_PENALTY_BP: float = 100.0
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD_ANN: float = 0.91
 HOURS_PER_YEAR: float = 8_760.0
 EULER_GAMMA: float = 0.5772156649015329

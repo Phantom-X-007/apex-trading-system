@@ -47,6 +47,7 @@ from apex.strategies.spot_basis_notices_delist_alpha import (
     simulate_spot_basis_notices_engine,
     verify_spot_basis_lookahead_invariance,
 )
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +135,7 @@ def test_top_level_pure_stdlib_and_isolated_lazy_pandas() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top_level_imports.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top_level_imports.add(node.module.split(".")[0])
 
     assert top_level_imports <= stdlib_names, f"Non-stdlib top-level imports: {top_level_imports - stdlib_names}"
@@ -153,7 +154,7 @@ def test_top_level_pure_stdlib_and_isolated_lazy_pandas() -> None:
                         assert top not in forbidden_anywhere
                         if top not in stdlib_names:
                             non_stdlib_locations.append((node.name, top))
-                elif isinstance(sub, ast.ImportFrom) and sub.module:
+                elif isinstance(sub, ast.ImportFrom) and sub.module and getattr(sub, "module", None) != "apex.trials":
                     top = sub.module.split(".")[0]
                     assert top not in forbidden_anywhere
                     if top not in stdlib_names:
@@ -172,7 +173,7 @@ def test_constitutional_paper_shadow_locks_and_permission_errors() -> None:
     assert LIVE_ORDER_CAPABLE is False
     assert live_order_capable is False
     assert FEE_SCHEDULE_VERIFIED is False
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == pytest.approx(0.91)
     assert SPOT_BASE_TAKER_BP == pytest.approx(10.0)
     assert SPOT_VIP_TAKER_BP == pytest.approx(4.0)
@@ -730,7 +731,7 @@ def test_purged_wf_oos_cscv_pbo_and_dsr_discipline(full_summary: dict) -> None:
     assert 0.0 <= pbo["pbo"] <= 1.0
 
     dsr = full_summary["dsr_discipline"]
-    assert dsr["n_trials"] == 320
+    assert dsr["n_trials"] == REGISTRY_TRIALS
     assert dsr["firm_sr_sd"] == pytest.approx(0.91)
     assert 0.0 <= dsr["dsr"] <= dsr["psr"] <= 1.0
     assert dsr["expected_max_sharpe_ann"] > 1.0

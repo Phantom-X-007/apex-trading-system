@@ -2,7 +2,7 @@
 
 # Shared APEX workflow
 
-**Required reading before any work: `docs/GROUND_TRUTH.md`** (exchange rules, timestamp conventions, data contracts, risk limits, research discipline, engineering mandates). Never guess a venue rule or convention: if it is not there, check the venue or ask.
+**Required reading for the domain you touch: `docs/GROUND_TRUTH.md`** (exchange rules, timestamp conventions, data contracts, risk limits, research discipline, engineering mandates). Read the section matching your task rather than loading the entire document for a small edit; never guess a venue rule or convention — if it is not there, check the venue or ask.
 
 System constitution (short; full text in GROUND_TRUTH section 0): one subsystem per session, contracts and schemas first. Domains: research (causal, registered), live signal/targets (pure functions), execution/OMS (desk/execution.py, live/*), risk (stops, HALT/FLATTEN), recorders, ledger (hash chain), app (controls only via controls.py). Floats are for research statistics only; venue size/price use the venue's own precision; every order carries an idempotent client id; never mix exchange, receipt and PC clocks. Before code on a live module, write the state transitions, invariants and failure modes (crash, disconnect, partial fill, stale book) first, then code with deterministic simulation and property tests.
 

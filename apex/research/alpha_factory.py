@@ -53,10 +53,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-try:
-    from apex.trials import REGISTRY_TRIALS as _REGISTRY_TRIALS
-except Exception:  # pragma: no cover - standalone file-load fallback
-    _REGISTRY_TRIALS = 320
+from apex.trials import REGISTRY_TRIALS as _REGISTRY_TRIALS
 
 # Read-only firm constants from docs/GROUND_TRUTH.md §5 (NEVER mutated by this module).
 REGISTRY_TRIALS: int = int(_REGISTRY_TRIALS)

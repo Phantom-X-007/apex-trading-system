@@ -45,7 +45,7 @@ def test_cockpit_data_uses_python_stdlib_only():
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 assert top in allowed, f"non-stdlib import in cockpit_data.py: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0 and node.module is not None
             top = node.module.split(".")[0]
             assert top in allowed, f"non-stdlib from-import in cockpit_data.py: {node.module}"

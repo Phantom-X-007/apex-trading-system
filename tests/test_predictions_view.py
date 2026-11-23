@@ -79,7 +79,7 @@ def test_predictions_data_ast_stdlib_only():
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0, f"Relative import forbidden: level={node.level}"
             assert node.module, "Empty import module"
             imported.add(node.module.split(".")[0])

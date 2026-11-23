@@ -139,7 +139,7 @@ def test_ast_pure_stdlib_zero_io_zero_network_zero_wallclock() -> None:
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 imported_top.add(top)
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0, "unexpected relative import in pure stdlib engine"
             assert node.module is not None
             top = node.module.split(".")[0]

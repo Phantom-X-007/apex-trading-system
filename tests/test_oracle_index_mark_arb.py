@@ -61,6 +61,7 @@ from apex.strategies.oracle_index_mark_arb import (
     score_mark_oracle_dislocation_causal,
     simulate_oracle_mark_arb,
 )
+from apex.trials import REGISTRY_TRIALS
 
 MODULE_PATH = (
     Path(__file__).resolve().parents[1] / "apex" / "strategies" / "oracle_index_mark_arb.py"
@@ -155,7 +156,7 @@ def test_ast_pure_stdlib_zero_io_zero_network_and_safety_constants() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             imported_roots.add(node.module.split(".")[0])
 
     unexpected = imported_roots - ALLOWED_STDLIB_MODULES
@@ -176,7 +177,7 @@ def test_ast_pure_stdlib_zero_io_zero_network_and_safety_constants() -> None:
     assert live_order_capable is False
     assert CANDIDATE_STATUS == "UNREGISTERED_RESEARCH_CANDIDATE"
     assert ADVISORY_ONLY is True
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == 0.91
     assert oma.VENUE_PROFILES["hyperliquid"]["fee_schedule_verified"] is False
 
@@ -606,7 +607,7 @@ def test_build_oracle_mark_arb_summary_full_institutional_benchmark() -> None:
     # 3. Baseline performance & DSR (N=320, FIRM_SR_SD=0.91)
     net = summary["baseline"]["net_metrics"]
     exec_stats = summary["baseline"]["execution_stats"]
-    assert net["n_trials"] == 320
+    assert net["n_trials"] == REGISTRY_TRIALS
     assert net["firm_sr_sd"] == 0.91
     assert net["sharpe"] > 1.0
     assert net["cumulative_return"] > 0.0
