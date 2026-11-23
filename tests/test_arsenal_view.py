@@ -429,10 +429,10 @@ def test_build_arsenal_payload_rfc8259_disk_counts_and_honest_provenance():
     for expected_stack in ("stack_combo", "stack_core", "stack_all", "paper"):
         assert expected_stack in stack_ids, f"Missing proven core stack: {expected_stack}"
 
-    # Frontier catalog accuracy: 95 verified engines (Waves 1-16), pending_merge_count == 0, rich dossier metadata
+    # Frontier catalog accuracy: 107 verified engines (Waves 1-17), pending_merge_count == 0, rich dossier metadata
     catalog = reparsed["frontier_catalog"]
-    assert len(catalog) == len(AD.FRONTIER_ENGINE_SPECS) == 95
-    assert len(catalog) >= 95
+    assert len(catalog) == len(AD.FRONTIER_ENGINE_SPECS) == 107
+    assert len(catalog) >= 107
 
     seen_ids: set[str] = set()
     covered_modules: set[str] = set()
@@ -509,16 +509,16 @@ def test_build_arsenal_payload_rfc8259_disk_counts_and_honest_provenance():
 
     assert cats == {
         "CORE_SYNERGY": 8,
-        "ALPHA_ARB": 33,
+        "ALPHA_ARB": 43,
         "DEFI_MARKET_STRUCTURE": 11,
-        "PORTFOLIO_OPTIMIZATION": 16,
+        "PORTFOLIO_OPTIMIZATION": 18,
         "RISK_SURVEILLANCE_INFRA": 27,
     }
-    assert actual_on_disk == 95
+    assert actual_on_disk == 107
 
     summary = reparsed["summary"]
-    assert summary["total_engines"] == 95
-    assert summary["verified_on_disk"] == 95
+    assert summary["total_engines"] == 107
+    assert summary["verified_on_disk"] == 107
     assert summary["pending_merge_count"] == 0
     assert summary["frontier_alpha_count"] + summary["infra_guardrails_count"] == summary["total_engines"]
     assert summary["proven_core_count"] == len(core["strategies"])

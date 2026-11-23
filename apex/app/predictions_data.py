@@ -823,6 +823,174 @@ def _format_paper_runner_snap(snap: Mapping[str, Any], *, state_on_disk: bool) -
     }
 
 
+def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
+    """Read-only parser for ``state/paper/omni_market_stack/omni_stack_summary.json`` (never fabricates)."""
+    rel = "state/paper/omni_market_stack/omni_stack_summary.json"
+    empty: Dict[str, Any] = {
+        "present": False,
+        "status": "NOT YET WRITTEN",
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": PROVENANCE_STACK_SHADOW,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "state_path": rel,
+        "engines_loaded": [],
+        "total_sleeves_loaded": 0,
+        "date_range": {},
+        "flagship_metrics": {},
+        "flagship_telemetry": {},
+        "flagship_accounting": {},
+        "verticals": {},
+        "sleeves": [],
+        "equity_curve_tail": [],
+        "bandit_vs_static_ab": {},
+        "cost_stress_ladder": [],
+        "statistical_validation": {},
+        "aum_capacity_by_venue_mode": {},
+        "multi_venue_omni_matrix": [],
+        "summary_sha256": "",
+    }
+    p = root / "state" / "paper" / "omni_market_stack" / "omni_stack_summary.json"
+    doc = _safe_read_json(p, root)
+    if doc is None:
+        return empty
+    if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
+        return {**empty, "present": True, "status": "SAFETY_CONTRACT_MISMATCH"}
+    flag = doc.get("flagship_omni_stack") if isinstance(doc.get("flagship_omni_stack"), Mapping) else {}
+    raw_sleeves = flag.get("sleeves") if isinstance(flag.get("sleeves"), Mapping) else {}
+    sleeves_list: List[Dict[str, Any]] = []
+    for sid, sdata in raw_sleeves.items():
+        if not isinstance(sdata, Mapping):
+            continue
+        sleeves_list.append({
+            "sleeve_id": scrub_text(sid, max_len=64),
+            "label": scrub_text(sdata.get("label") or sid, max_len=96),
+            "engine_id": scrub_text(sdata.get("engine_id") or "", max_len=64),
+            "vertical": scrub_text(sdata.get("vertical") or "", max_len=36),
+            "hl_only_eligible": bool(sdata.get("hl_only_eligible", False)),
+            "avg_weight": _round_clean(sdata.get("avg_weight"), 4, 0.0),
+            "standalone_sharpe": _round_clean(sdata.get("standalone_sharpe"), 3, 0.0),
+            "standalone_cagr": _round_clean(sdata.get("standalone_cagr"), 4, 0.0),
+            "standalone_max_dd": _round_clean(sdata.get("standalone_max_dd"), 4, 0.0),
+            "active_bars": int(_finite_float(sdata.get("active_bars"), 0) or 0),
+            "pnl_contribution_usd": _round_clean(sdata.get("pnl_contribution_usd"), 2, 0.0),
+        })
+    sleeves_list.sort(key=lambda r: (r["pnl_contribution_usd"], r["standalone_sharpe"]), reverse=True)
+    eq_raw = flag.get("equity_curve_tail") if isinstance(flag.get("equity_curve_tail"), list) else []
+    eq_tail = [
+        {"date": scrub_text(pt.get("date") or "", max_len=16), "nav_usd": _round_clean(pt.get("nav_usd"), 2, 0.0)}
+        for pt in eq_raw[-120:]
+        if isinstance(pt, Mapping)
+    ]
+    return {
+        "present": True,
+        "status": "ACTIVE",
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_OMNI_REAL_DATA"),
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "state_path": rel,
+        "engines_loaded": list(doc.get("engines_loaded") or []),
+        "total_sleeves_loaded": int(doc.get("total_sleeves_loaded") or 0),
+        "date_range": dict(doc.get("date_range") or {}),
+        "flagship_metrics": dict(flag.get("metrics") or {}),
+        "flagship_telemetry": dict(flag.get("portfolio_telemetry") or {}),
+        "flagship_accounting": dict(flag.get("decimal_nav_accounting") or {}),
+        "verticals": dict(flag.get("verticals") or {}),
+        "sleeves": sleeves_list,
+        "equity_curve_tail": eq_tail,
+        "bandit_vs_static_ab": dict(doc.get("bandit_vs_static_ab") or {}),
+        "cost_stress_ladder": list(doc.get("cost_stress_ladder") or []),
+        "statistical_validation": dict(doc.get("statistical_validation") or {}),
+        "aum_capacity_by_venue_mode": dict(doc.get("aum_capacity_by_venue_mode") or {}),
+        "multi_venue_omni_matrix": list(doc.get("multi_venue_omni_matrix") or []),
+        "summary_sha256": str(doc.get("summary_sha256") or "")[:16],
+    }
+
+
+def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
+    """Read-only parser for ``state/paper/unified_real_stack/unified_stack_summary.json``."""
+    rel = "state/paper/unified_real_stack/unified_stack_summary.json"
+    empty: Dict[str, Any] = {
+        "present": False,
+        "status": "NOT YET WRITTEN",
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": PROVENANCE_STACK_SHADOW,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "state_path": rel,
+        "date_range": {},
+        "universe_summary": {},
+        "multi_venue_matrix": [],
+        "aum_capacity_by_venue_mode": {},
+        "summary_sha256": "",
+    }
+    p = root / "state" / "paper" / "unified_real_stack" / "unified_stack_summary.json"
+    doc = _safe_read_json(p, root)
+    if doc is None:
+        return empty
+    if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
+        return {**empty, "present": True, "status": "SAFETY_CONTRACT_MISMATCH"}
+    return {
+        "present": True,
+        "status": "ACTIVE",
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": PROVENANCE_STACK_SHADOW,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "state_path": rel,
+        "date_range": dict(doc.get("date_range") or {}),
+        "universe_summary": dict(doc.get("universe_summary") or {}),
+        "multi_venue_matrix": list(doc.get("multi_venue_matrix") or []),
+        "aum_capacity_by_venue_mode": dict(doc.get("aum_capacity_by_venue_mode") or {}),
+        "summary_sha256": str(doc.get("summary_sha256") or "")[:16],
+    }
+
+
+def _build_wave17_omni_predictions(omni_snap: Mapping[str, Any], as_of_utc: str) -> List[Dict[str, Any]]:
+    """Build honest PAPER_SHADOW_ONLY allocation signals from persisted Wave 17 Omni-Market sleeves."""
+    if not omni_snap.get("present"):
+        return []
+    sleeves = omni_snap.get("sleeves")
+    if not isinstance(sleeves, list):
+        return []
+    dr = omni_snap.get("date_range") if isinstance(omni_snap.get("date_range"), Mapping) else {}
+    tel = omni_snap.get("flagship_telemetry") if isinstance(omni_snap.get("flagship_telemetry"), Mapping) else {}
+    as_of_d = str(dr.get("end") or as_of_utc)
+    regime = str(tel.get("latest_regime") or "UNKNOWN")
+    out: List[Dict[str, Any]] = []
+    for sl in sleeves[:8]:
+        if not isinstance(sl, Mapping):
+            continue
+        wt = _finite_float(sl.get("avg_weight"), 0.0) or 0.0
+        pnl = _finite_float(sl.get("pnl_contribution_usd"), 0.0) or 0.0
+        sr = _finite_float(sl.get("standalone_sharpe"), 0.0) or 0.0
+        cagr = (_finite_float(sl.get("standalone_cagr"), 0.0) or 0.0) * 100.0
+        if wt <= 0.001 and abs(pnl) < 1.0:
+            continue
+        direction = "LONG" if (sr > 0.25 and pnl > 0.0) else ("CAUTION" if sr < 0.0 else "HEDGE")
+        conv = round(_clamp(50.0 + sr * 14.0, 20.0, 96.0), 1)
+        out.append({
+            "id": f"w17-omni-{sl.get('sleeve_id', 'sleeve')}",
+            "engine": f"Wave 17 · {sl.get('vertical', 'OMNI')}",
+            "category": "ALPHA_SIGNALS",
+            "asset": str(sl.get("label") or sl.get("sleeve_id") or "OMNI"),
+            "direction": direction,
+            "conviction_pct": conv,
+            "signal_score": round(_clamp(sr / 3.0, -1.0, 1.0), 4),
+            "expected_edge": f"SR {sr:.2f} · CAGR {cagr:+.1f}% · PnL ${pnl:+,.0f} (wt {wt * 100:.1f}%)",
+            "horizon": f"{int(sl.get('active_bars') or 0)}d Real PC",
+            "rationale": (
+                f"Persisted Wave 17 Omni-Market real-PC shadow sleeve ({sl.get('engine_id', '')}, regime {regime}). "
+                f"PAPER_SHADOW_ONLY · live_order_capable=False."
+            ),
+            "as_of_utc": as_of_d,
+            "provenance": PROVENANCE_STACK_SHADOW,
+            "live_order_capable": False,
+        })
+    return out
+
+
 def _load_paper_marathon_snapshot(root: Path) -> Dict[str, Any]:
     """Read-only parser for ``state/paper/live_marathon/marathon_summary.json`` (never fabricates absent data)."""
     default_order = ["prime_10v_lp", "prime_35v_prop", "prime_50v_maxprop", "prime_dynamic_ratchet"]
@@ -2323,6 +2491,8 @@ def build_predictions_and_performance_payload(
 
     paper_runner_snap = _load_paper_runner_snapshot(base_root)
     paper_marathon_snap = _load_paper_marathon_snapshot(base_root)
+    omni_market_snap = _load_omni_market_snapshot(base_root)
+    unified_real_snap = _load_unified_real_stack_snapshot(base_root)
 
     stacks = list(prime_bundle.get("stacks") or ())
     corr_matrix = dict(prime_bundle.get("correlation_matrix") or {"available": False})
@@ -2334,17 +2504,19 @@ def build_predictions_and_performance_payload(
         "correlation_matrix": corr_matrix,
         "paper_runner_snapshot": paper_runner_snap,
         "paper_marathon": paper_marathon_snap,
+        "omni_market_stack": omni_market_snap,
+        "unified_real_stack": unified_real_snap,
         "regime_summary": regime_summary,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "disclosures": [
             "PAPER_SHADOW_ONLY: all multi-stack curves and correlations are strictly offline shadow research (live_order_capable=False).",
             "DSR is deflated across firm-wide REGISTRY_TRIALS=320 and FIRM_SR_SD=0.91 (docs/GROUND_TRUTH.md §5).",
-            "On-disk forward engines & the $200k Paper Marathon reflect real local files under state/ only; absent feeds display NOT YET WRITTEN.",
+            "On-disk forward engines, $200k Paper Marathon, Wave 17 Unified Top-150 & Wave 17 Omni-Market Superstack reflect real local files under state/ only; absent feeds display NOT YET WRITTEN.",
         ],
     }
 
-    # 3. Unified Filterable Alpha Predictions (Live On-Disk first, then Wave 10-12 Causal Models)
+    # 3. Unified Filterable Alpha Predictions (Live On-Disk first, then Wave 10-12 & Wave 17 Shadow Readouts)
     alpha_predictions: List[Dict[str, Any]] = []
     alpha_predictions.extend(llm_preds)
     alpha_predictions.extend(desk_preds)
@@ -2355,6 +2527,7 @@ def build_predictions_and_performance_payload(
     alpha_predictions.extend(_build_vol_surface_predictions(now_iso))
     alpha_predictions.extend(_build_risk_regime_predictions(prime_bundle, now_iso))
     alpha_predictions.extend(_build_wave10_alpha_predictions(now_iso))
+    alpha_predictions.extend(_build_wave17_omni_predictions(omni_market_snap, now_iso))
 
     # Enforce strict contract invariants on every prediction item
     normalized_preds: List[Dict[str, Any]] = []
@@ -2410,6 +2583,10 @@ def build_predictions_and_performance_payload(
         "provenance_breakdown": prov_counts,
         "paper_marathon_present": bool(paper_marathon_snap.get("present", False)),
         "paper_marathon_ticks": int(paper_marathon_snap.get("tick_count", 0) or 0),
+        "omni_market_stack_present": bool(omni_market_snap.get("present", False)),
+        "unified_real_stack_present": bool(unified_real_snap.get("present", False)),
+        "omni_flagship_sharpe": _round_clean((omni_market_snap.get("flagship_metrics") or {}).get("sharpe"), 2) if omni_market_snap.get("present") else None,
+        "omni_flagship_cagr": _round_clean((omni_market_snap.get("flagship_metrics") or {}).get("cagr"), 4) if omni_market_snap.get("present") else None,
     }
 
     payload: Dict[str, Any] = {
@@ -2420,6 +2597,8 @@ def build_predictions_and_performance_payload(
         "summary": summary,
         "stack_performance": stack_performance,
         "paper_marathon": paper_marathon_snap,
+        "omni_market_stack": omni_market_snap,
+        "unified_real_stack": unified_real_snap,
         "live_forward_engines": live_forward_engines,
         "alpha_predictions": normalized_preds,
     }

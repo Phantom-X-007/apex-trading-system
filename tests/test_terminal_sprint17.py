@@ -50,19 +50,19 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Institutional v17
 
 
 def test_sprint17_version_sw_and_95_engine_arsenal(server, root, monkeypatch):
-    assert S.VERSION == "17.0.0"
+    assert S.VERSION == "17.1.0"
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "17.0.0"
+    assert code == 200 and json.loads(body)["version"] == "17.1.0"
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v17";' in sw
+    assert 'const SHELL = "apex-shell-v17-1";' in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 
-    ar = AD.build_arsenal_payload(root=REPO_ROOT, as_of_utc="2026-11-22T00:00:00Z")
+    ar = AD.build_arsenal_payload(root=REPO_ROOT, as_of_utc="2026-11-23T00:00:00Z")
     json.dumps(ar, allow_nan=False)
     assert ar["live_order_capable"] is False
-    assert ar["summary"]["total_engines"] == 95
-    assert ar["summary"]["verified_on_disk"] == 95
+    assert ar["summary"]["total_engines"] == 107
+    assert ar["summary"]["verified_on_disk"] == 107
     assert ar["summary"]["pending_merge_count"] == 0
     assert ar["summary"]["total_system_available"] is True
     assert ar["summary"]["wave16_guardrails_available"] is True
@@ -211,13 +211,85 @@ process.stdout.write(JSON.stringify({ arHtml, prHtml }));
     out = json.loads(r.stdout)
 
     assert 'data-ar-section="wave15-16-total-system"' in out["arHtml"]
+    assert 'data-ar-section="wave17-omni-market"' in out["arHtml"]
     assert 'data-ar-w15-profile="DYNAMIC_RATCHET_TOTAL"' in out["arHtml"]
     assert 'data-ar-w16-card="fencing_capacity_harness"' in out["arHtml"]
     assert 'data-ar-w16-card="legacy_challenger_bridge"' in out["arHtml"]
     assert 'data-ar-engine-row="execution_revival_challenger"' in out["arHtml"]
+    assert 'data-ar-engine-row="omni_market_unified_stack"' in out["arHtml"]
     assert 'data-pr="paper-marathon"' in out["prHtml"]
     assert 'data-pr-marathon-present="false"' in out["prHtml"]
+    assert 'data-pr="omni-market-stack"' in out["prHtml"]
+    assert 'data-pr-omni-present="false"' in out["prHtml"]
     assert "NOT YET WRITTEN" in out["prHtml"]
+
+    # Also verify populated Wave 17 Omni-Market on-disk state renders real-PC panels cleanly!
+    om_dir = tmp_path / "state" / "paper" / "omni_market_stack"
+    om_dir.mkdir(parents=True, exist_ok=True)
+    sample_omni = {
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "real_historical_market_data": True,
+        "schema_version": "APEX_OMNI_MARKET_UNIFIED_STACK_V1",
+        "provenance_tier": "PAPER_SHADOW_ONLY_OMNI_REAL_DATA",
+        "engines_loaded": ["unified_real_tape_stack", "spot_basis_notices_delist_alpha"],
+        "total_sleeves_loaded": 35,
+        "date_range": {"start": "2024-03-02", "end": "2026-11-23", "sim_days": 997},
+        "summary_sha256": "cd" * 32,
+        "bandit_vs_static_ab": {"cagr_delta_pct_pts": 38.52, "sharpe_delta": 3.5352, "max_dd_delta_pct_pts": -42.17},
+        "statistical_validation": {
+            "cscv_pbo": {"pbo": 0.0, "n_splits": 70.0},
+            "lookahead_invariance": {"passed": True, "mismatches": 0, "prefix_bars_checked": 645},
+            "purged_walk_forward_oos": {"n_oos_bars": 775, "oos_cagr_pct": 16.94, "oos_sharpe": 1.5517, "oos_max_drawdown_pct": 10.99},
+        },
+        "multi_venue_omni_matrix": [
+            {
+                "venue_mode": "ALL_EXCHANGES_OMNI_SEPARATE_MARGIN",
+                "profile": "DYNAMIC_RATCHET",
+                "cagr_pct": 17.51,
+                "sharpe": 1.6472,
+                "max_drawdown_pct": 10.27,
+                "avg_enb": 7.1,
+                "avg_gross_leverage": 4.07,
+                "ending_nav_usd": "310784.23",
+            }
+        ],
+        "flagship_omni_stack": {
+            "metrics": {"cagr": 0.1751, "sharpe": 1.6472, "max_drawdown": 0.1027, "btc_beta": -0.0234},
+            "portfolio_telemetry": {"avg_enb": 7.1, "latest_regime": "TREND_EXPANSION"},
+            "decimal_nav_accounting": {"ending_nav_usd": "310784.23", "net_pnl_usd": "110784.23", "conservation_residual_usd": "0.00"},
+            "verticals": {"SPOT_BASIS_EVENTS": {"avg_weight": 0.0687, "pnl_contribution_usd": "93955.70", "sleeve_count": 3}},
+            "sleeves": {
+                "spot_basis_notices_combined": {
+                    "label": "Spot-Perp Basis & Exchange Notices",
+                    "engine_id": "spot_basis_notices_delist_alpha",
+                    "vertical": "SPOT_BASIS_EVENTS",
+                    "avg_weight": 0.0687,
+                    "standalone_sharpe": 2.651,
+                    "standalone_cagr": 0.6661,
+                    "standalone_max_dd": 0.1709,
+                    "active_bars": 974,
+                    "pnl_contribution_usd": "93955.70",
+                }
+            },
+            "equity_curve_tail": [{"date": "2026-11-22", "nav_usd": "310784.68"}, {"date": "2026-11-23", "nav_usd": "310784.23"}],
+        },
+    }
+    (om_dir / "omni_stack_summary.json").write_text(json.dumps(sample_omni), encoding="utf-8")
+    ar_om = AD.build_arsenal_payload(root=tmp_path, as_of_utc="2026-11-23T00:00:00Z")
+    pr_om = PD.build_predictions_and_performance_payload(root=tmp_path, as_of_utc="2026-11-23T00:00:00Z")
+    assert ar_om["summary"]["omni_market_stack_available"] is True
+    assert pr_om["summary"]["omni_market_stack_present"] is True
+    fx2_path = tmp_path / "s17_fx2.json"
+    fx2_path.write_text(json.dumps({"ar": ar_om, "pr": pr_om}, allow_nan=False), encoding="utf-8")
+    r2 = subprocess.run([node, str(s_path), str(V2), str(fx2_path)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r2.returncode == 0, r2.stderr
+    out2 = json.loads(r2.stdout)
+    assert 'data-ar-omni-available="true"' in out2["arHtml"]
+    assert 'data-ar-w17-row="ALL_EXCHANGES_OMNI_SEPARATE_MARGIN_DYNAMIC_RATCHET"' in out2["arHtml"]
+    assert 'data-pr-omni-present="true"' in out2["prHtml"]
+    assert 'data-pr-svg="omni-equity"' in out2["prHtml"]
 
 
 def test_sprint17_all_js_syntax_and_security_audit_pass():

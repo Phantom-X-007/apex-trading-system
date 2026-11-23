@@ -1115,6 +1115,7 @@
         diskLabel: diskText,
         causalAudit: String(f.causal_audit || "UNVERIFIED"),
         honestStatus: String(f.honest_status || f.deployment_posture || "PAPER_SHADOW_ONLY"),
+        realPcPerf: f.real_pc_perf && typeof f.real_pc_perf === "object" ? f.real_pc_perf : null,
         isProvenCore: false,
       });
     }
@@ -1743,6 +1744,22 @@
           "</div>" +
         "</div>" +
 
+        (row.realPcPerf
+          ? '<div style="padding:10px 12px;border-radius:10px;background:var(--ok-bg,' + T.okBg + ');border:1px solid var(--up,' + T.up + ');' +
+            'display:flex;flex-direction:column;gap:4px;min-width:0;">' +
+              '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--up,' + T.up + ');">' +
+                "Real-PC On-Disk Shadow Performance (Wave 17 Omni-Market)" +
+              "</div>" +
+              '<div class="mono" style="font-size:12px;line-height:1.45;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
+                "Best Sleeve SR " + fmtNum(row.realPcPerf.best_sharpe, 2) +
+                " · Best CAGR " + fmtPct(row.realPcPerf.best_cagr, 1, true) +
+                " · Real-PC PnL " + esc(fmtUsd(row.realPcPerf.total_pnl_usd, true)) +
+                " · Avg Wt " + fmtPct(row.realPcPerf.total_avg_weight, 1, false) +
+                " · " + fmtInt(row.realPcPerf.active_bars) + " bars (" + fmtInt(row.realPcPerf.sleeves_count) + " sleeves · " + esc(row.realPcPerf.vertical || "") + ")" +
+              "</div>" +
+            "</div>"
+          : "") +
+
         '<div style="padding:10px 12px;border-radius:10px;background:var(--warn-bg,' + T.warnBg + ');border:1px solid var(--warn,' + T.warn + ');' +
         'display:flex;flex-direction:column;gap:4px;min-width:0;">' +
           '<div style="font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--warn,' + T.warn + ');">' +
@@ -1817,6 +1834,12 @@
                     '<div style="display:flex;flex-direction:column;gap:4px;">' +
                       "<div>" + pill(r.honestStatus, statusTone(r.honestStatus), T, "font-size:10px;padding:2px 7px;") + "</div>" +
                       '<div class="mono" style="font-size:11px;color:var(--muted,' + T.muted + ');">' + esc(r.causalAudit) + "</div>" +
+                      (r.realPcPerf
+                        ? '<div class="mono" style="font-size:10.5px;font-weight:700;color:' +
+                          (toFinite(r.realPcPerf.total_pnl_usd, 0) > 0 ? ("var(--up," + T.up + ")") : (toFinite(r.realPcPerf.total_pnl_usd, 0) < 0 ? ("var(--down," + T.down + ")") : ("var(--muted," + T.muted + ")"))) + ';">' +
+                            "Real PC: SR " + fmtNum(r.realPcPerf.best_sharpe, 2) + " · " + esc(fmtUsdCompact(r.realPcPerf.total_pnl_usd, true)) +
+                          "</div>"
+                        : "") +
                     "</div>" +
                     '<button type="button" data-ar-inspect="' + esc(r.id) + '" aria-pressed="' + (isInspected ? "true" : "false") + '" ' +
                     'style="min-height:36px;padding:4px 10px;border-radius:8px;cursor:pointer;font-size:11.5px;font-weight:700;' +
@@ -1851,7 +1874,7 @@
               "Section C — Complete Old + New Strategy &amp; Institutional Engine Arsenal" +
             "</h2>" +
             '<div style="font-size:12.5px;color:var(--muted,' + T.muted + ');">' +
-              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-16 institutional engines · Click any row to open its Mathematical Dossier." +
+              "Showing " + fmtInt(filtered.length) + " of " + fmtInt(allRows.length) + " total strategies, stacks, and Wave 1-17 institutional engines · Click any row to open its Mathematical Dossier." +
             "</div>" +
           "</div>" +
           '<input type="search" data-ar-search="1" value="' + esc(state.search || "") + '" ' +
@@ -1996,6 +2019,241 @@
     );
   }
 
+  function renderWave17OmniMarketSection(payload, T) {
+    const om = payload.omni_market_stack && typeof payload.omni_market_stack === "object" ? payload.omni_market_stack : {};
+    const uni = payload.unified_real_stack && typeof payload.unified_real_stack === "object" ? payload.unified_real_stack : {};
+    const avail = om.available === true;
+
+    if (!avail) {
+      return (
+        '<section class="card ar-section" data-ar-section="wave17-omni-market" data-ar-omni-available="false" ' +
+        'style="min-width:0;max-width:100%;box-sizing:border-box;padding:18px 20px;border-radius:14px;' +
+        'background:var(--card,' + T.card + ');border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:12px;">' +
+          '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Section B3 — Wave 17 Grand Omni-Market All-Venues Real-PC Performance</h2>' +
+            pill(om.status || "NOT YET WRITTEN", "warn", T) +
+          "</div>" +
+          '<div style="padding:12px 14px;border-radius:10px;border:1px dashed var(--edge,' + T.edge + ');background:var(--raise,' + T.raise + ');font-size:12.5px;color:var(--soft,' + T.soft + ');">' +
+            "No on-disk Omni-Market summary found at <code class=\"mono\">" + esc(om.state_path || "state/paper/omni_market_stack/omni_stack_summary.json") +
+            "</code> (never fabricated). Run <code class=\"mono\">python -m apex.fund.omni_market_unified_stack --run --verify</code> to populate real-PC multi-venue performance." +
+          "</div>" +
+        "</section>"
+      );
+    }
+
+    const fm = om.flagship_metrics && typeof om.flagship_metrics === "object" ? om.flagship_metrics : {};
+    const ft = om.flagship_telemetry && typeof om.flagship_telemetry === "object" ? om.flagship_telemetry : {};
+    const fa = om.flagship_accounting && typeof om.flagship_accounting === "object" ? om.flagship_accounting : {};
+    const dr = om.date_range && typeof om.date_range === "object" ? om.date_range : {};
+    const ab = om.bandit_vs_static_ab && typeof om.bandit_vs_static_ab === "object" ? om.bandit_vs_static_ab : {};
+    const sv = om.statistical_validation && typeof om.statistical_validation === "object" ? om.statistical_validation : {};
+    const wf = sv.purged_walk_forward_oos && typeof sv.purged_walk_forward_oos === "object" ? sv.purged_walk_forward_oos : {};
+    const pbo = sv.cscv_pbo && typeof sv.cscv_pbo === "object" ? sv.cscv_pbo : {};
+    const la = sv.lookahead_invariance && typeof sv.lookahead_invariance === "object" ? sv.lookahead_invariance : {};
+    const verts = om.verticals && typeof om.verticals === "object" ? om.verticals : {};
+    const matrix = Array.isArray(om.multi_venue_omni_matrix) ? om.multi_venue_omni_matrix : [];
+    const sleeves = Array.isArray(om.sleeves) ? om.sleeves : [];
+
+    const kpisHtml =
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));gap:10px;width:100%;">' +
+        kpiTile(
+          "w17_flagship",
+          "Omni Separate Margin (Flagship)",
+          fmtPct(fm.cagr, 2, true) + " · SR " + fmtNum(fm.sharpe, 2),
+          "End " + fmtUsd(fa.ending_nav_usd, false) + " · DD -" + fmtPct(fm.max_drawdown, 2, false) + " · ENB " + fmtNum(ft.avg_enb, 2),
+          "var(--up," + T.up + ")",
+          T,
+          "data-ar-w17-kpi"
+        ) +
+        kpiTile(
+          "w17_ab_lift",
+          "Causal Bandit+C283 A/B Lift",
+          "+" + fmtNum(ab.sharpe_delta, 2) + " SR",
+          "+" + fmtNum(ab.cagr_delta_pct_pts, 1) + " pp CAGR vs Static EW · BTC Beta " + fmtNum(fm.btc_beta, 3),
+          "var(--accent," + T.accent + ")",
+          T,
+          "data-ar-w17-kpi"
+        ) +
+        kpiTile(
+          "w17_oos",
+          "Purged Walk-Forward OOS",
+          "+" + fmtNum(wf.oos_cagr_pct, 2) + "% · SR " + fmtNum(wf.oos_sharpe, 2),
+          fmtInt(wf.n_oos_bars) + " OOS days · 4 isolated folds · DD -" + fmtNum(wf.oos_max_drawdown_pct, 2) + "%",
+          "var(--info," + T.info + ")",
+          T,
+          "data-ar-w17-kpi"
+        ) +
+        kpiTile(
+          "w17_proofs",
+          "Causality, PBO & Conservation",
+          (la.passed === true ? "LOOKAHEAD PASS" : "CHECK") + " · PBO " + fmtNum(pbo.pbo, 2),
+          fmtInt(la.mismatches) + " mismatches · Decimal residual $" + esc(fa.conservation_residual_usd || "0.00"),
+          la.passed === true ? ("var(--up," + T.up + ")") : ("var(--warn," + T.warn + ")"),
+          T,
+          "data-ar-w17-kpi"
+        ) +
+      "</div>";
+
+    const vertOrder = ["SPOT_BASIS_EVENTS", "OPTIONS_DEFI_MM_PRED", "MT5_MACRO_FX", "MEME_UNLOCKS", "CRYPTO_PERPS", "HIP3_BUILDER"];
+    const vertCardsHtml = vertOrder.map(function (vk) {
+      const v = verts[vk];
+      if (!v || typeof v !== "object") return "";
+      const pnl = toFinite(v.pnl_contribution_usd, 0);
+      const wtPct = clamp(toFinite(v.avg_weight, 0) * 100.0, 0, 100);
+      const col = pnl > 0 ? ("var(--up," + T.up + ")") : (pnl < 0 ? ("var(--down," + T.down + ")") : ("var(--muted," + T.muted + ")"));
+      return (
+        '<div data-ar-w17-vertical="' + esc(vk) + '" style="padding:10px 12px;border-radius:10px;background:var(--raise,' + T.raise + ');' +
+        'border:1px solid var(--line2,' + T.line2 + ');display:flex;flex-direction:column;gap:5px;min-width:0;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px;">' +
+            '<span style="font-size:11px;font-weight:700;color:var(--text,' + T.text + ');">' + esc(vk.replace(/_/g, " ")) + "</span>" +
+            '<span class="mono" style="font-size:12px;font-weight:750;color:' + col + ';">' + esc(fmtUsd(pnl, true)) + "</span>" +
+          "</div>" +
+          '<div style="height:5px;border-radius:999px;background:var(--line,' + T.line + ');overflow:hidden;">' +
+            '<div style="height:100%;width:' + wtPct.toFixed(1) + '%;background:' + col + ';"></div>' +
+          "</div>" +
+          '<div class="mono" style="font-size:10px;color:var(--muted,' + T.muted + ');display:flex;justify-content:space-between;">' +
+            "<span>Avg Wt " + wtPct.toFixed(1) + "%</span>" +
+            "<span>" + fmtInt(v.sleeve_count) + " sleeves</span>" +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+
+    const shortVenue = function (vm) {
+      const s = String(vm || "");
+      if (s === "HYPERLIQUID_ONLY") return "Hyperliquid Only";
+      if (s === "ALL_EXCHANGES_OMNI_SEPARATE_MARGIN") return "All Exchanges (Sep. Margin)";
+      if (s === "ALL_EXCHANGES_OMNI_PRIME_CUSTODY") return "All Exchanges (Prime Custody)";
+      return s;
+    };
+
+    const matrixRowsHtml = matrix.map(function (r) {
+      if (!r || typeof r !== "object") return "";
+      const isFlag = String(r.venue_mode) === "ALL_EXCHANGES_OMNI_SEPARATE_MARGIN" && String(r.profile) === "DYNAMIC_RATCHET";
+      const cagr = toFinite(r.cagr_pct, NaN);
+      const sr = toFinite(r.sharpe, NaN);
+      return (
+        '<tr data-ar-w17-row="' + esc((r.venue_mode || "") + "_" + (r.profile || "")) + '" style="background:' + (isFlag ? ("var(--ok-bg," + T.okBg + ")") : "transparent") + ';">' +
+          '<td style="padding:7px 9px;border-bottom:1px solid var(--line2,' + T.line2 + ');font-weight:' + (isFlag ? "750" : "600") + ';color:var(--text,' + T.text + ');white-space:nowrap;">' +
+            esc(shortVenue(r.venue_mode)) + (isFlag ? (" " + pill("FLAGSHIP", "ok", T, "font-size:9px;padding:1px 5px;margin-left:4px;")) : "") +
+          "</td>" +
+          '<td class="mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');color:var(--text2,' + T.text2 + ');white-space:nowrap;">' + esc(r.profile || "--") + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:' + (cagr >= 0 ? ("var(--up," + T.up + ")") : ("var(--down," + T.down + ")")) + ';">' + (Number.isFinite(cagr) ? ((cagr > 0 ? "+" : "") + cagr.toFixed(2) + "%") : "--") + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:' + (sr >= 1.0 ? ("var(--accent," + T.accent + ")") : ("var(--text," + T.text + ")")) + ';">' + fmtNum(sr, 2) + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--down,' + T.down + ');">-' + fmtNum(r.max_drawdown_pct, 2) + "%</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--info,' + T.info + ');">' + fmtNum(r.avg_enb, 2) + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--soft,' + T.soft + ');">' + fmtNum(r.avg_gross_leverage, 2) + "x</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:var(--text,' + T.text + ');">' + esc(fmtUsd(r.ending_nav_usd, false)) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const topSleeves = sleeves.filter(function (sl) {
+      return sl && (Math.abs(toFinite(sl.pnl_contribution_usd, 0)) >= 1.0 || toFinite(sl.avg_weight, 0) > 0.0005);
+    }).slice(0, 14);
+    const sleeveRowsHtml = topSleeves.map(function (sl) {
+      const pnl = toFinite(sl.pnl_contribution_usd, 0);
+      const sr = toFinite(sl.standalone_sharpe, 0);
+      return (
+        "<tr>" +
+          '<td style="padding:7px 9px;border-bottom:1px solid var(--line2,' + T.line2 + ');color:var(--text,' + T.text + ');font-weight:600;">' + esc(sl.label || sl.sleeve_id) + "</td>" +
+          '<td class="mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');font-size:11px;color:var(--muted,' + T.muted + ');">' + esc(sl.vertical || "") + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--soft,' + T.soft + ');">' + fmtInt(sl.active_bars) + "d</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--text2,' + T.text2 + ');">' + fmtPct(sl.avg_weight, 1, false) + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:' + (sr >= 1.0 ? ("var(--up," + T.up + ")") : (sr < 0 ? ("var(--down," + T.down + ")") : ("var(--text," + T.text + ")"))) + ';">' + fmtNum(sr, 2) + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--text2,' + T.text2 + ');">' + fmtPct(sl.standalone_cagr, 1, true) + "</td>" +
+          '<td class="n mono" style="padding:7px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:' + (pnl >= 0 ? ("var(--up," + T.up + ")") : ("var(--down," + T.down + ")")) + ';">' + esc(fmtUsd(pnl, true)) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const uniRibbonHtml = uni.available === true
+      ? (
+        '<div style="padding:10px 12px;border-radius:10px;background:var(--raise,' + T.raise + ');border:1px solid var(--line2,' + T.line2 + ');' +
+        'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">' +
+          '<span style="font-weight:700;color:var(--info,' + T.info + ');">Wave 17 Unified Top-150 Crypto Real-Tape Stack (On-Disk)</span>' +
+          '<span class="mono" style="color:var(--soft,' + T.soft + ');">' +
+            "SHA " + esc(uni.summary_sha256 || "--") + " · " + fmtInt((uni.multi_venue_matrix || []).length) + " venue/vol tiers · PAPER_SHADOW_ONLY" +
+          "</span>" +
+        "</div>"
+      )
+      : "";
+
+    return (
+      '<section class="card ar-section" data-ar-section="wave17-omni-market" data-ar-omni-available="true" ' +
+      'style="min-width:0;max-width:100%;box-sizing:border-box;padding:18px 20px;border-radius:14px;' +
+      'background:var(--card,' + T.card + ');border:1px solid var(--edge,' + T.edge + ');display:flex;flex-direction:column;gap:14px;">' +
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
+            '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">' +
+              "Section B3 — Wave 17 Grand Omni-Market All-Venues Real-PC Performance (" + fmtInt((om.engines_loaded || []).length) + " Engines · " + fmtInt(om.total_sleeves_loaded) + " Sleeves)" +
+            "</h2>" +
+            '<div class="mono" style="font-size:12px;color:var(--muted,' + T.muted + ');overflow-wrap:anywhere;">' +
+              "Real PC Parquets " + esc(dr.start || "--") + " .. " + esc(dr.end || "--") + " (" + fmtInt(dr.sim_days) + " real days) · SHA " + esc(om.summary_sha256 || "--") + " · live_orders_sent=0" +
+            "</div>" +
+          "</div>" +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+            pill("REAL PC ON-DISK · PAPER_SHADOW_ONLY", "ok", T) +
+            pill("FEES UNVERIFIED · ZERO LIVE ORDERS", "warn", T) +
+          "</div>" +
+        "</div>" +
+        kpisHtml +
+        '<div style="display:flex;flex-direction:column;gap:8px;min-width:0;">' +
+          '<div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+            "6 Global Market Verticals Attribution ($200k Flagship Separate Margin)" +
+          "</div>" +
+          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:9px;width:100%;">' +
+            vertCardsHtml +
+          "</div>" +
+        "</div>" +
+        (matrix.length
+          ? '<div style="display:flex;flex-direction:column;gap:8px;min-width:0;">' +
+              '<div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+                "Multi-Venue Comparison Matrix: Hyperliquid-Only vs All-Exchanges Separate Margin vs Prime Custody ($200k Start)" +
+              "</div>" +
+              '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
+                '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
+                  "<thead><tr>" +
+                    '<th style="text-align:left;padding:7px 9px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Venue Mode</th>' +
+                    '<th style="text-align:left;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Vol Profile</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">CAGR</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Sharpe</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Max DD</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">ENB</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Avg Lev</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Ending NAV</th>' +
+                  "</tr></thead>" +
+                  "<tbody>" + matrixRowsHtml + "</tbody>" +
+                "</table>" +
+              "</div>" +
+            "</div>"
+          : "") +
+        (topSleeves.length
+          ? '<div style="display:flex;flex-direction:column;gap:8px;min-width:0;">' +
+              '<div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' +
+                "Top Real-PC Wave 17 Specialist Sleeves (" + fmtInt(topSleeves.length) + " Active Shown of " + fmtInt(sleeves.length) + ")" +
+              "</div>" +
+              '<div class="tw ar-tw" style="width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;">' +
+                '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
+                  "<thead><tr>" +
+                    '<th style="text-align:left;padding:7px 9px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Specialist Sleeve</th>' +
+                    '<th style="text-align:left;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Vertical</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Real Bars</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Avg Wt</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Solo SR</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Solo CAGR</th>' +
+                    '<th class="n" style="text-align:right;padding:7px 8px;border-bottom:1px solid var(--line,' + T.line + ');color:var(--muted,' + T.muted + ');">Portfolio PnL</th>' +
+                  "</tr></thead>" +
+                  "<tbody>" + sleeveRowsHtml + "</tbody>" +
+                "</table>" +
+              "</div>" +
+            "</div>"
+          : "") +
+        uniRibbonHtml +
+      "</section>"
+    );
+  }
+
   /* ------------------------------------------------------------------ 4. Public Arsenal API */
   function renderArsenalView(payload, state) {
     const p = payload && typeof payload === "object" ? payload : {};
@@ -2017,6 +2275,7 @@
         renderPrimeStackSection(p, T) +
         renderBenchmarkCertSection(p, normState, T) +
         renderWave1516TotalSystemSection(p, T) +
+        renderWave17OmniMarketSection(p, T) +
         renderFullArsenalSection(p, normState, T) +
       "</div>"
     );

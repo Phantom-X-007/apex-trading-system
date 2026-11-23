@@ -102,7 +102,7 @@ VALID_REGIME_AFFINITIES: Tuple[str, ...] = (
     "ALL_REGIMES",
 )
 
-# Authoritative Wave 1-16 institutional engine catalog (95 verified modules on disk).
+# Authoritative Wave 1-17 institutional engine catalog (107 verified modules on disk).
 # Every entry carries its canonical module_path (verified live on disk),
 # optional companion_module (when an earlier wave built a predecessor module),
 # plain-English economic edge, institutional dossier metadata (math_model,
@@ -2690,6 +2690,331 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "deployment_posture": "STAGED",
         "honest_status": "INFRA READY / STAGED",
     },
+    # --- WAVE 17: OMNI-MARKET REAL-TAPE SPECIALIST ENGINES & MASTER SUPERSTACKS (12 modules) ---
+    {
+        "engine_id": "mt5_macro_fx_commodities_engine",
+        "display_name": "IC Markets MT5 Multi-Asset Macro/FX/Metals/Energy/Indices Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/mt5_macro_fx_commodities_engine.py",
+        "economic_edge": (
+            "Trades 28 real non-crypto macro instruments (FX, XAUUSD/Silver, WTI/NatGas, Rates, SPX/NDX/DAX) "
+            "via 4 orthogonal sleeves (TS Trend, Macro Carry, Risk Parity, Crisis Safe-Haven) across 2007-2026."
+        ),
+        "math_model": (
+            "Multi-horizon causal trend + G10/commodity carry + inverse-vol risk parity + flight-to-safety "
+            "bonds/gold/USD-JPY hedge; exact Decimal NAV conservation & point-in-time non-ffill trade gates."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "STRESS_LIQUIDATION", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "IC Markets Raw Spread bid/ask + $7/lot commission + triple-Wednesday overnight swap accrual; "
+            "fee_schedule_verified=False; stressed 1x/1.5x/2x/3x."
+        ),
+        "promotion_gate": (
+            "Verify IC Markets Raw MT5 live spread & triple-Wednesday swap table, 8+ weeks MT5 demo shadow, "
+            "DSR>=0.90 (N=320), owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "meme_listing_unlock_alpha",
+        "display_name": "Meme Velocity, New-Listing Decay & Cliff Token-Unlock Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/meme_listing_unlock_alpha.py",
+        "economic_edge": (
+            "Combines 3 high-dispersion crypto structural sleeves: meme basket carry/trend/fade, "
+            "beta-hedged cliff token-unlock shorts, and post-hype new-listing lifecycle decay."
+        ),
+        "math_model": (
+            "Strict point-in-time contract normalization (1000x/1e6x guard) + post-observation unlock "
+            "visibility gate + inverse-liquidity slippage (2-30 bp) + BTC-beta hedged short legs."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "Venue-matched HL 1h / Binance 8h funding + inverse-liquidity bid/ask crossing (2-30 bp) "
+            "+ 4.5-5.0 bp taker + negative-funding short-squeeze buffer; fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Verified timestamped unlock calendar feed (zero backfilled cliffs), lookahead prefix proof, "
+            "8+ weeks forward shadow across >=20 listings/unlocks, owner approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "prediction_outcome_super_engine",
+        "display_name": "Omni-Venue Prediction & Outcome Markets Engine (HL/Poly/Kalshi)",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/prediction_outcome_super_engine.py",
+        "economic_edge": (
+            "Trades real Hyperliquid Outcomes digital fair-value dislocations alongside Polymarket/Kalshi "
+            "multi-outcome Dutch-book mint-and-sell, cross-venue parity, and passive binary spread MM."
+        ),
+        "math_model": (
+            "Garman-Kohlhagen digital option fair probability P_fair = N(d2) vs executable CLOB ask/bid; "
+            "strict quote freshness & authoritative expiry-fixing gates (zero fabricated asks/settlements)."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "CALM_CARRY"],
+        "cost_model": (
+            "Executable binary CLOB bid/ask crossing + venue taker/winner fees (HL/Polymarket/Kalshi, "
+            "fee_schedule_verified=False) + fractional Kelly sizing + capital lockup carry."
+        ),
+        "promotion_gate": (
+            "Authoritative oracle resolution feed integration, >=100 settled forward shadow contracts "
+            "across HL Outcomes & Polymarket/Kalshi, owner approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "builder_markets_super_engine",
+        "display_name": "HIP-3 Builder Markets 4-Sleeve Consolidator (xyz:/io:/para:)",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/builder_markets_super_engine.py",
+        "economic_edge": (
+            "Consolidates HIP-3 equity/commodity/FX perps across 4 sleeves (Weekend-Gap Convergence, "
+            "Twin-Asset Parity, RTH Momentum/ORB, Clientele-Tug Fade) with Wave 16A corporate-action guards."
+        ),
+        "math_model": (
+            "Causal trailing liquidity tiers + NYSE/HIP-3 calendar alignment + Wave 16A split guard "
+            "+ central-book netting keeping rejected closes explicitly pending (never erasing holdings)."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "HIP-3 builder-perp bid/ask crossing + 4.5-9.0 bp fee stress + 1h funding accrual; "
+            "unknown depth/funding fails closed; fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Live HIP-3 builder fee/depth verification, corporate-action vendor feed audit, "
+            "8+ weekend forward paper cycles confirming weekend-gap convergence net of costs."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "hlp_liquidation_oi_flow_alpha",
+        "display_name": "Hyperliquid HLP Vault, OI Crowding & Liquidation Cascade Alpha",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/hlp_liquidation_oi_flow_alpha.py",
+        "economic_edge": (
+            "Extracts real Hyperliquid HLP vault counter-retail positioning, open-interest crowding flush "
+            "fade, and post-liquidation cascade rebounds with point-in-time universe & strict depth gates."
+        ),
+        "math_model": (
+            "Lagged HLP net notional/ADV z-score + causal OI/funding crowding index + 4-gate liquidation "
+            "exhaustion rebound; strict finite timestamp validation & purged/embargoed walk-forward."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "CHOPPY_MEAN_REVERT"],
+        "cost_model": (
+            "No-mid-fill HL crossing (2-6 bp slip + 4.5 bp taker) + observable depth cap (zero synthetic "
+            "$50k depth fallback) + 1h HL funding; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Turnover reduction / maker-execution tuning to clear 2x cost hurdle net positive on real PC "
+            "tape, lookahead prefix proof, 8+ weeks live shadow, owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "spot_basis_notices_delist_alpha",
+        "display_name": "Spot-vs-Perp Cash-and-Carry Basis & Exchange Notice/Delist Alpha",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/spot_basis_notices_delist_alpha.py",
+        "economic_edge": (
+            "Pairs 93+ real overlapping Binance spot+perp cash-and-carry books with 202+ real exchange "
+            "delisting/listing/leverage-tier notices (real PC 669d run: +2.65 to +2.81 net Sharpe, ~0 BTC beta)."
+        ),
+        "math_model": (
+            "Delta-neutral long spot / short perp when basis+funding clears 2-leg cost + borrow hurdle; "
+            "strict arrival_ts <= decision_ts gate + explicit unhedged thin-leg residual tracking."
+        ),
+        "regime_affinity": ["CALM_CARRY", "ALL_REGIMES"],
+        "cost_model": (
+            "2-leg executable spot+perp bid/ask crossing + spot/perp taker fees + borrow/funding accrual "
+            "+ zero-volume fill rejection; fee_schedule_verified=False; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Live Binance Spot+USD-M fee & Portfolio Margin verification, real-time exchange notice "
+            "ingestion latency audit, 8+ weeks live paper shadow, owner capital approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "onchain_defi_vrp_events_engine",
+        "display_name": "Options BVOL VRP, On-Chain DeFi TVL/Stablecoin & Macro Events Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/onchain_defi_vrp_events_engine.py",
+        "economic_edge": (
+            "Harvests real BTC/ETH BVOL variance risk premia with consistent BS-marked OTM wings alongside "
+            "DeFiLlama TVL/stablecoin flows, CFTC COT/FOMC/Fear&Greed macro calendars, and LST arb (gated on live quotes)."
+        ),
+        "math_model": (
+            "VRP = (IV_BVOL/100)^2 - E_t[RV^2] with consistent wing strike/MTM valuation; bounded-age "
+            "TVL/stablecoin publication lags; fail-closed 0 weight on absent LST quotes."
+        ),
+        "regime_affinity": ["CALM_CARRY", "ALL_REGIMES"],
+        "cost_model": (
+            "Deribit/OKX options bid/ask crossing + wing premium drag + perp delta-hedge costs; "
+            "fee_schedule_verified=False; exact Decimal $0.00 conservation."
+        ),
+        "promotion_gate": (
+            "Live Deribit options chain & fee verification, real-time DeFiLlama/COT timestamped feeds, "
+            "8+ weeks shadow VRP tracking, owner approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "l2_depth_maker_mm_super_engine",
+        "display_name": "L2 Depth Imbalance, Maker-Rebate Queue & Intafaced House MM Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/l2_depth_maker_mm_super_engine.py",
+        "economic_edge": (
+            "Combines 555 real L2 depth snapshots and observed HL BBO spreads across 3 sleeves: L2 depth "
+            "imbalance, post-only maker-rebate queue harvest, and Avellaneda-Stoikov Intafaced House MM."
+        ),
+        "math_model": (
+            "Causal-only BBO spread calibration (zero backward broadcast) + side-specific [low, high] "
+            "touch verification capped <=100% posted size + AS inventory skew & adverse-selection markout."
+        ),
+        "regime_affinity": ["CHOPPY_MEAN_REVERT", "CALM_CARRY"],
+        "cost_model": (
+            "Observed causal half-spread + maker rebate / taker unwind fees + VPIN toxicity widening; "
+            "0.50x realism haircut applied in Omni stack pending tick-level L2 queue replay."
+        ),
+        "promotion_gate": (
+            "Full tick-by-tick FIFO L2 queue replay on recorded HL/Intafaced streams, live fee/rebate "
+            "tier verification, 4+ weeks testnet shadow markout audit, owner approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "shock_seasonality_whale_twap_engine",
+        "display_name": "Shock-Cross Resilience, Seasonality Clock, TWAP & Whale Flow Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/shock_seasonality_whale_twap_engine.py",
+        "economic_edge": (
+            "Unifies 4 microstructure & event sleeves: C244 BTC-shock cross-sectional resilience continuation, "
+            "holiday/TOM/funding-clock seasonality, TWAP meta-order lifecycle, and smart-money whale/HLP flow."
+        ),
+        "math_model": (
+            "Dollar-neutral <=5% coin cap central book with point-in-time liquidity selection, zero pre-listing "
+            "backfill, source-faithful venue tags, and reduction-safe deadband (never suppressing throttles)."
+        ),
+        "regime_affinity": ["STRESS_LIQUIDATION", "ALL_REGIMES"],
+        "cost_model": (
+            "No-mid-fill venue-faithful taker (4.5 bp HL / 5.0 bp Binance) + top-10/alt slippage + "
+            "midnight UTC crowding surcharge check + 1h/8h funding; stressed 1x-3x."
+        ),
+        "promotion_gate": (
+            "Sub-sleeve turnover pruning & real-tape positive net Sharpe at 2x costs, lookahead prefix "
+            "proof, 8+ weeks forward paper shadow, owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "founder_chassis_gold_stable_arb_engine",
+        "display_name": "Founder Chassis (SuperATR Gold / Robot / Bayes), Stable Peg & Roll Engine",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 17",
+        "module_path": "apex/strategies/founder_chassis_gold_stable_arb_engine.py",
+        "economic_edge": (
+            "Productionizes the founder's SuperATR/Refined Gold (comparing MT5 2bp XAUUSD vs HL 10bp PAXG) "
+            "and Robot Breakout/Bayes Band chassis alongside stablecoin depeg-guarded yield and futures roll."
+        ),
+        "math_model": (
+            "Strict instrument-identity return continuity (zero PAXG-to-GLD cross-instrument jumps) + "
+            "hard <0.96 USDC depeg breaker + 25% deadband + exact Decimal NAV conservation."
+        ),
+        "regime_affinity": ["TRENDING_MOMENTUM", "CALM_CARRY", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Explicit venue-mode comparison (IC Markets 2 bp RT XAUUSD vs HL 10 bp RT PAXG) with honest "
+            "proxy-tape tagging, crypto 6.5-10.5 bp one-way, stable 7 bp RT; fee_schedule_verified=False."
+        ),
+        "promotion_gate": (
+            "Live IC Markets MT5 XAUUSD & HL PAXG fee verification, 8+ weeks forward paper shadow "
+            "confirming SuperATR Gold & Robot Breakout edge net of live spreads, owner approval."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "unified_real_tape_stack",
+        "display_name": "Expanded Top-150 Crypto Real-Tape Multi-Pillar & Multi-Exchange Stack",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 17",
+        "module_path": "apex/fund/unified_real_tape_stack.py",
+        "economic_edge": (
+            "Expands crypto perps from Top-20 to Top-150 across 9 real-tape pillars with Wave 14 Bandit, "
+            "Wave 16B C283 hard-cap Clone-Guard, central-book netting, and real HL-vs-Binance mark-basis risk."
+        ),
+        "math_model": (
+            "Strictly causal point-in-time liquidity ranking + reduction-safe 25% central-book deadband + "
+            "prior-bar pure-funding crash puts + standalone per-venue margin + isolated purged WF & midrank PBO."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "CALM_CARRY", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Real Top-10/Mid/Tail bid/ask crossing + HL/multi-CEX fees + real observed HL mark-vs-oracle "
+            "basis P&L + exact Decimal conservation including terminal insolvency reconciliation."
+        ),
+        "promotion_gate": (
+            "PAPER_SHADOW_ONLY real-tape master stack: requires live multi-CEX API & fee verification, "
+            "12+ weeks forward paper marathon, and explicit owner authorization."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "omni_market_unified_stack",
+        "display_name": "APEX Grand Omni-Market All-Venues Real-Tape Master Superstack (Wave 17)",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 17",
+        "module_path": "apex/fund/omni_market_unified_stack.py",
+        "economic_edge": (
+            "Unifies ALL 11 Wave 17 real-data engines across ALL 6 global market verticals (Crypto Top-150, "
+            "Spot-Perp Basis/Notices, IC Markets MT5 Macro/Gold, HIP-3 Builders, Meme/Unlocks, Options/DeFi/MM/Predictions)."
+        ),
+        "math_model": (
+            "Causal Vol-Parity + Wave 14 Bandit + positive-Sharpe quarantine + Wave 16B C283 hard polytope "
+            "caps + standalone per-venue <=80% margin + weekend carry-through + isolated purged WF & SHA-256 ledger."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "CALM_CARRY", "TRENDING_MOMENTUM", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "All underlying sleeve crossing/funding/swap/borrow costs preserved + multi-venue overlay "
+            "rebalance friction + causal 0.70x drift live haircut + Almgren-Chriss capacity ladder."
+        ),
+        "promotion_gate": (
+            "PAPER_SHADOW_ONLY omni-market master benchmark (live_order_capable=False): never authorizes "
+            "live capital; each constituent venue/sleeve requires individual live verification & owner gate."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
 )
 
 
@@ -3320,6 +3645,181 @@ def _load_wave16_guardrails_payload() -> Dict[str, Any]:
     return out
 
 
+def _load_omni_market_payload(root_path: Path) -> Dict[str, Any]:
+    """Read-only loader for Wave 17 Grand Omni-Market Superstack summary on disk (never fabricates)."""
+    rel_path = "state/paper/omni_market_stack/omni_stack_summary.json"
+    summary_p = root_path / "state" / "paper" / "omni_market_stack" / "omni_stack_summary.json"
+    empty: Dict[str, Any] = {
+        "available": False,
+        "status": "NOT YET WRITTEN",
+        "state_path": rel_path,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "sleeves": [],
+        "engine_perf_by_id": {},
+        "equity_curve_tail": [],
+        "aum_capacity_by_venue_mode": {},
+    }
+    if not summary_p.is_file() or summary_p.is_symlink():
+        return empty
+    try:
+        raw = json.loads(summary_p.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            return empty
+        if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
+            return {**empty, "available": False, "status": "SAFETY_CONTRACT_MISMATCH"}
+        flag = raw.get("flagship_omni_stack") if isinstance(raw.get("flagship_omni_stack"), Mapping) else {}
+        raw_sleeves = flag.get("sleeves") if isinstance(flag.get("sleeves"), Mapping) else {}
+
+        sleeves_list: List[Dict[str, Any]] = []
+        eng_agg: Dict[str, Dict[str, Any]] = {}
+        for sid, sdata in raw_sleeves.items():
+            if not isinstance(sdata, Mapping):
+                continue
+            pnl_f = _safe_float(sdata.get("pnl_contribution_usd"), 2) or 0.0
+            sr_f = _safe_float(sdata.get("standalone_sharpe"), 3) or 0.0
+            cagr_f = _safe_float(sdata.get("standalone_cagr"), 4) or 0.0
+            dd_f = _safe_float(sdata.get("standalone_max_dd"), 4) or 0.0
+            wt_f = _safe_float(sdata.get("avg_weight"), 4) or 0.0
+            bars_i = int(sdata.get("active_bars") or 0)
+            eid = str(sdata.get("engine_id") or "")
+            vert = str(sdata.get("vertical") or "")
+            sleeves_list.append({
+                "sleeve_id": str(sid),
+                "label": str(sdata.get("label") or sid),
+                "engine_id": eid,
+                "vertical": vert,
+                "hl_only_eligible": bool(sdata.get("hl_only_eligible", False)),
+                "avg_weight": wt_f,
+                "standalone_sharpe": sr_f,
+                "standalone_cagr": cagr_f,
+                "standalone_max_dd": dd_f,
+                "active_bars": bars_i,
+                "pnl_contribution_usd": pnl_f,
+            })
+            if eid:
+                cur = eng_agg.setdefault(eid, {
+                    "engine_id": eid,
+                    "vertical": vert,
+                    "sleeves_count": 0,
+                    "active_bars": 0,
+                    "total_avg_weight": 0.0,
+                    "total_pnl_usd": 0.0,
+                    "best_sharpe": None,
+                    "best_cagr": None,
+                    "best_sleeve_label": "",
+                })
+                cur["sleeves_count"] += 1
+                cur["active_bars"] = max(cur["active_bars"], bars_i)
+                cur["total_avg_weight"] = round(cur["total_avg_weight"] + wt_f, 4)
+                cur["total_pnl_usd"] = round(cur["total_pnl_usd"] + pnl_f, 2)
+                if cur["best_sharpe"] is None or sr_f > cur["best_sharpe"]:
+                    cur["best_sharpe"] = sr_f
+                    cur["best_cagr"] = cagr_f
+                    cur["best_sleeve_label"] = str(sdata.get("label") or sid)
+
+        sleeves_list.sort(key=lambda r: (r["pnl_contribution_usd"], r["standalone_sharpe"]), reverse=True)
+
+        # Also add omni_market_unified_stack master entry into engine_perf_by_id
+        fm = dict(flag.get("metrics") or {})
+        fa = dict(flag.get("decimal_nav_accounting") or {})
+        dr = dict(raw.get("date_range") or {})
+        eng_agg["omni_market_unified_stack"] = {
+            "engine_id": "omni_market_unified_stack",
+            "vertical": "ALL_6_GLOBAL_VERTICALS",
+            "sleeves_count": int(raw.get("total_sleeves_loaded") or len(sleeves_list)),
+            "active_bars": int(dr.get("sim_days") or 0),
+            "total_avg_weight": 1.0,
+            "total_pnl_usd": _safe_float(fa.get("net_pnl_usd"), 2) or 0.0,
+            "best_sharpe": _safe_float(fm.get("sharpe"), 3) or 0.0,
+            "best_cagr": _safe_float(fm.get("cagr"), 4) or 0.0,
+            "best_sleeve_label": "Flagship Dynamic Ratchet (Separate Margin)",
+        }
+
+        eq_tail_raw = flag.get("equity_curve_tail") if isinstance(flag.get("equity_curve_tail"), list) else []
+        eq_tail = [
+            {"date": str(pt.get("date") or ""), "nav_usd": _safe_float(pt.get("nav_usd"), 2) or 0.0}
+            for pt in eq_tail_raw[-120:]
+            if isinstance(pt, Mapping)
+        ]
+
+        return {
+            "available": True,
+            "status": "ON_DISK_VERIFIED",
+            "state_path": rel_path,
+            "schema_version": str(raw.get("schema_version") or ""),
+            "execution_mode": EXECUTION_MODE,
+            "provenance_tier": str(raw.get("provenance_tier") or "PAPER_SHADOW_ONLY_OMNI_REAL_DATA"),
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "real_historical_market_data": bool(raw.get("real_historical_market_data", False)),
+            "engines_loaded": list(raw.get("engines_loaded") or []),
+            "total_sleeves_loaded": int(raw.get("total_sleeves_loaded") or 0),
+            "date_range": dr,
+            "flagship_metrics": fm,
+            "flagship_telemetry": dict(flag.get("portfolio_telemetry") or {}),
+            "flagship_accounting": fa,
+            "verticals": dict(flag.get("verticals") or {}),
+            "sleeves": sleeves_list,
+            "engine_perf_by_id": eng_agg,
+            "equity_curve_tail": eq_tail,
+            "aum_capacity_by_venue_mode": dict(raw.get("aum_capacity_by_venue_mode") or {}),
+            "bandit_vs_static_ab": dict(raw.get("bandit_vs_static_ab") or {}),
+            "multi_venue_omni_matrix": list(raw.get("multi_venue_omni_matrix") or []),
+            "cost_stress_ladder": list(raw.get("cost_stress_ladder") or []),
+            "statistical_validation": dict(raw.get("statistical_validation") or {}),
+            "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
+        }
+    except Exception:
+        return empty
+
+
+def _load_unified_real_stack_payload(root_path: Path) -> Dict[str, Any]:
+    """Read-only loader for Wave 17 Unified Top-150 Crypto Real-Tape Stack on disk."""
+    rel_path = "state/paper/unified_real_stack/unified_stack_summary.json"
+    summary_p = root_path / "state" / "paper" / "unified_real_stack" / "unified_stack_summary.json"
+    empty: Dict[str, Any] = {
+        "available": False,
+        "status": "NOT YET WRITTEN",
+        "state_path": rel_path,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+    }
+    if not summary_p.is_file() or summary_p.is_symlink():
+        return empty
+    try:
+        raw = json.loads(summary_p.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            return empty
+        if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
+            return {**empty, "available": False, "status": "SAFETY_CONTRACT_MISMATCH"}
+        return {
+            "available": True,
+            "status": "ON_DISK_VERIFIED",
+            "state_path": rel_path,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "date_range": dict(raw.get("date_range") or {}),
+            "universe_summary": dict(raw.get("universe_summary") or {}),
+            "multi_venue_matrix": list(raw.get("multi_venue_matrix") or []),
+            "aum_capacity_by_venue_mode": dict(raw.get("aum_capacity_by_venue_mode") or {}),
+            "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
+        }
+    except Exception:
+        return empty
+
+
 # ---------------------------------------------------------------------------
 # Public Builder 1: Complete APEX Strategy Arsenal Payload
 # ---------------------------------------------------------------------------
@@ -3328,8 +3828,8 @@ def build_arsenal_payload(
     *,
     as_of_utc: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Assemble the complete APEX Strategy Arsenal, Prime v3 Stack, Wave 15-16 Total-System
-    & Systemic Guardrails, and 10-Pillar Benchmark Certification dashboard payload.
+    """Assemble the complete APEX Strategy Arsenal, Prime v3 Stack, Wave 15-17 Total-System,
+    Omni-Market Superstack & Systemic Guardrails, and 10-Pillar Benchmark Certification payload.
 
     Strictly read-only, secret-free, and RFC-8259 JSON compliant (``allow_nan=False``).
     """
@@ -3342,6 +3842,15 @@ def build_arsenal_payload(
     benchmark_cert = _load_benchmark_cert_payload()
     total_system = _load_total_system_payload()
     wave16_guardrails = _load_wave16_guardrails_payload()
+    omni_market_stack = _load_omni_market_payload(root_path)
+    unified_real_stack = _load_unified_real_stack_payload(root_path)
+
+    # Attach real on-disk PC shadow performance onto matching Wave 17 frontier_catalog rows
+    eng_perf_map = omni_market_stack.get("engine_perf_by_id") if isinstance(omni_market_stack.get("engine_perf_by_id"), Mapping) else {}
+    for item in frontier_catalog:
+        eid = str(item.get("engine_id") or "")
+        if eid in eng_perf_map:
+            item["real_pc_perf"] = dict(eng_perf_map[eid])
 
     by_category: Dict[str, int] = {cat: 0 for cat in CATEGORY_ORDER}
     verified_by_category: Dict[str, int] = {cat: 0 for cat in CATEGORY_ORDER}
@@ -3383,6 +3892,8 @@ def build_arsenal_payload(
         "total_system_available": bool(total_system.get("available")),
         "wave16_guardrails_available": bool(wave16_guardrails.get("available")),
         "wave16_guardrails_active": int(wave16_guardrails.get("active_count") or 0),
+        "omni_market_stack_available": bool(omni_market_stack.get("available")),
+        "unified_real_stack_available": bool(unified_real_stack.get("available")),
     }
 
     payload: Dict[str, Any] = {
@@ -3391,7 +3902,7 @@ def build_arsenal_payload(
         "mode": EXECUTION_MODE,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "honest_banner": (
-            "PROVEN CORE & FRONTIER ARSENAL (WAVES 1-16) · Unregistered Wave 5-16 candidates are "
+            "PROVEN CORE & FRONTIER ARSENAL (WAVES 1-17) · Unregistered Wave 5-17 candidates are "
             "PAPER_SHADOW_ONLY with ZERO live order authority"
         ),
         "proven_core": proven_core,
@@ -3400,11 +3911,13 @@ def build_arsenal_payload(
         "benchmark_cert": benchmark_cert,
         "total_system": total_system,
         "wave16_guardrails": wave16_guardrails,
+        "omni_market_stack": omni_market_stack,
+        "unified_real_stack": unified_real_stack,
         "summary": summary,
         "disclosures": [
             "Proven core strategies & stacks reflect apex.app.data.strategies() on-disk forward records.",
-            "Wave 5-16 frontier candidates are PAPER_SHADOW_ONLY / STAGED and NEVER submit live orders.",
-            "Wave 15 Total-System & Wave 16 Guardrail metrics are OFFLINE_CERTIFICATION_PREVIEW (is_live_data=False, fee_schedule_verified=False).",
+            "Wave 5-17 frontier candidates are PAPER_SHADOW_ONLY / STAGED and NEVER submit live orders.",
+            "Wave 15 Total-System, Wave 16 Guardrails & Wave 17 Omni-Market Superstack metrics are PAPER_SHADOW_ONLY (is_live_data=False, fee_schedule_verified=False).",
             "On-disk verification inspects exact module paths under the active checkout root.",
         ],
     }
