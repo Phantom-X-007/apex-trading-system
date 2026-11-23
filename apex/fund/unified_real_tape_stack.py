@@ -1270,6 +1270,8 @@ def simulate_unified_real_tape_stack(
     prev_pillar_coin_weights: Dict[str, Dict[str, float]] = {p: {} for p in PILLAR_IDS}
     prev_pillar_xvenue_weights: Dict[str, float] = {}
     prev_pillar_hip3_weights: Dict[str, float] = {}
+    prev_unit_pillar_weights: Dict[str, Dict[str, float]] = {p: {} for p in PILLAR_IDS}
+    pillar_unit_net_return_hist: Dict[str, List[float]] = {p: [] for p in PILLAR_IDS}
 
     # Daily histories
     daily_net_returns: List[float] = []
@@ -2051,8 +2053,15 @@ def simulate_unified_real_tape_stack(
         # 7. Realized Per-Pillar Returns & Causal Bandit Update (after t+1)
         # ------------------------------------------------------------------
         for p in PILLAR_IDS:
+            p_unit_cost = 0.0
+            prev_uw = prev_unit_pillar_weights[p]
             if p == "cross_venue_hl_bn_funding":
                 pr = 0.0
+                for c in set(xvenue_targets.keys()) | set(prev_uw.keys()):
+                    dw = abs(xvenue_targets.get(c, 0.0) - prev_uw.get(c, 0.0))
+                    if dw > 1e-9:
+                        p_unit_cost += 2.0 * dw * (_slippage_and_fee_bp_for_rank(ranks.get(c, 40), vspec, cfg.cost_mult) / 10_000.0)
+                prev_unit_pillar_weights[p] = dict(xvenue_targets)
                 for c, w in xvenue_targets.items():
                     hf1 = _safe_float(panel.hl_funding[c][t + 1]) if c in panel.hl_funding else None
                     bf1 = _safe_float(panel.bn_funding[c][t + 1]) if c in panel.bn_funding else None
@@ -2062,6 +2071,11 @@ def simulate_unified_real_tape_stack(
                 p_gross_d = xvenue_pnl_d
             elif p == "hip3_tradfi_gap_real":
                 pr = 0.0
+                for hc in set(hip3_targets.keys()) | set(prev_uw.keys()):
+                    dw = abs(hip3_targets.get(hc, 0.0) - prev_uw.get(hc, 0.0))
+                    if dw > 1e-9:
+                        p_unit_cost += dw * (_slippage_and_fee_bp_for_rank(25, vspec, cfg.cost_mult) / 10_000.0)
+                prev_unit_pillar_weights[p] = dict(hip3_targets)
                 for hc, w in hip3_targets.items():
                     p0 = _safe_float(panel.hip3_close[hc][t])
                     p1 = _safe_float(panel.hip3_close[hc][t + 1])
@@ -2072,13 +2086,20 @@ def simulate_unified_real_tape_stack(
                 p_gross_d = hip3_pnl_d
             else:
                 pr = 0.0
-                for c, w in pillar_coin_targets[p].items():
+                tgt_p = pillar_coin_targets[p]
+                for c in set(tgt_p.keys()) | set(prev_uw.keys()):
+                    dw = abs(tgt_p.get(c, 0.0) - prev_uw.get(c, 0.0))
+                    if dw > 1e-9:
+                        p_unit_cost += dw * (_slippage_and_fee_bp_for_rank(ranks.get(c, 80), vspec, cfg.cost_mult) / 10_000.0)
+                prev_unit_pillar_weights[p] = dict(tgt_p)
+                for c, w in tgt_p.items():
                     r_c = coin_ret_next.get(c, 0.0)
                     f_c = coin_fund_next.get(c, 0.0)
                     pr += w * r_c - w * f_c
                 p_gross_d = _dec_cents(prev_nav_f * gross_scale * p_weights[p] * pr)
 
             pillar_return_hist[p].append(pr)
+            pillar_unit_net_return_hist[p].append(pr - p_unit_cost)
             pillar_gross_pnl_dec[p] += p_gross_d
 
             # Update causal Hedge/EXP3 log-weight using strictly realized day t+1 return
@@ -2248,6 +2269,7 @@ def simulate_unified_real_tape_stack(
             "principal_borrowed_usd": "0.00",
         },
         "pillars": pillar_summary,
+        "pillar_unit_net_returns": {p: [round(x, 8) for x in pillar_unit_net_return_hist[p]] for p in PILLAR_IDS},
         "daily_dates": daily_dates,
         "daily_net_returns": [round(x, 8) for x in daily_net_returns],
         "daily_nav_usd": daily_nav_usd,

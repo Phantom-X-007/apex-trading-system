@@ -3329,7 +3329,7 @@ function cmdItems() {
   }
   // Bloomberg-style quick institutional commands
   if (!VIEWER) out.push({ label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
-  out.push({ label: "APEX OMNI SUPER-STACK & 107-ENGINE ARSENAL", hint: "OMNI · 10-pillar · 107 engines · W17", go: "#/strategies/arsenal" });
+  out.push({ label: "APEX GRAND SUPER-STACK & 110-ENGINE ARSENAL", hint: "GRAND · 10-pillar · 110 engines · W19", go: "#/strategies/arsenal" });
   out.push({ label: "LIVE PREDICTIONS, FORWARD DESK & EQUITY CURVES", hint: "PRED · 9 live feeds · 12x12 corr", go: "#/strategies/predictions" });
   out.push({ label: "MULTI-VENUE CONSTELLATION & 4-LAYER CONNECTIVITY HUB", hint: "VENUES · 11 links · DATA/ADAPTER/AUTH/EXEC", go: "#/treasury/venues" });
   out.push({ label: "SVI OPTIONS VOL SURFACE & TAIL-CRASH INSURANCE", hint: "OPT · 30D/90D SVI · $0 principal", go: "#/markets/options" });

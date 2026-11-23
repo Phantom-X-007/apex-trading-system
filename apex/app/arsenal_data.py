@@ -102,7 +102,7 @@ VALID_REGIME_AFFINITIES: Tuple[str, ...] = (
     "ALL_REGIMES",
 )
 
-# Authoritative Wave 1-17 institutional engine catalog (107 verified modules on disk).
+# Authoritative Wave 1-19 institutional engine catalog (110 verified modules on disk).
 # Every entry carries its canonical module_path (verified live on disk),
 # optional companion_module (when an earlier wave built a predecessor module),
 # plain-English economic edge, institutional dossier metadata (math_model,
@@ -3015,6 +3015,83 @@ FRONTIER_ENGINE_SPECS: Tuple[Dict[str, Any], ...] = (
         "deployment_posture": "PAPER_SHADOW_ONLY",
         "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
     },
+    {
+        "engine_id": "market_regime_specialist_matrix",
+        "display_name": "Causal Per-Market, Cluster & Pair Specialist Matrix (Wave 18)",
+        "category": "ALPHA_ARB",
+        "wave": "Wave 18",
+        "module_path": "apex/fund/market_regime_specialist_matrix.py",
+        "economic_edge": (
+            "Causally matches each asset cluster and relative-value pair to its structurally strongest "
+            "strategy template across real D1/1H tapes (highlighting Crypto Memes Extreme Carry & Precious Metals Slow Trend)."
+        ),
+        "math_model": (
+            "Closed-bar + arrival-latency guarded per-market/cluster/pair templates with exact venue entry/exit/switch "
+            "crossing costs, exact Fraction-verified <=15% instrument cap, 7-crisis stress, and tie-safe CSCV PBO."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "CALM_CARRY", "TRENDING_MOMENTUM"],
+        "cost_model": (
+            "Full venue crossing fees + funding accrual (missing funding preserved as None) + switch costs + "
+            "1x/1.5x/2x/3x cost ladder."
+        ),
+        "promotion_gate": (
+            "PAPER_SHADOW_ONLY diagnostic & cluster specialist selector (live_order_capable=False); "
+            "audited to 0 CRITICAL / 0 HIGH by independent Codex adversarial review."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "apex_grand_combined_main_stack",
+        "display_name": "APEX Grand All-Waves Combined Main Super-Stack (Wave 19)",
+        "category": "PORTFOLIO_OPTIMIZATION",
+        "wave": "Wave 19",
+        "module_path": "apex/fund/apex_grand_combined_main_stack.py",
+        "economic_edge": (
+            "Unifies ALL real-data-runnable APEX engines across Waves 1-19 (Live Early-Nov Core, Registered Wave 2-3, "
+            "Disaggregated Net-of-Cost Top-150 Crypto, Wave 17 11-Engine Omni, Wave 18 Structural Specialists, "
+            "Wave 12 Funding-Financed SVI Crash Puts, and Wave 13 Base Collateral Yield) under one causal main stack."
+        ),
+        "math_model": (
+            "Causal 15% unit-vol normalization + Hedge/EXP3 Bandit + positive-Sharpe quarantine + C283 ULP-safe "
+            "Fraction-verified polytope caps + standalone per-venue <=80% margin + asymmetric turnover discipline + "
+            "<=25% funding-surplus SVI puts ($0 borrowed) + exact $0.00 Decimal NAV conservation."
+        ),
+        "regime_affinity": ["ALL_REGIMES", "CALM_CARRY", "TRENDING_MOMENTUM", "STRESS_LIQUIDATION"],
+        "cost_model": (
+            "Every disaggregated sleeve pays full executable crossing/slippage/funding/basis costs + overlay rebalance "
+            "friction + 5bp monthly venue collateral transfer cost + 0.70x live haircut + Almgren-Chriss capacity."
+        ),
+        "promotion_gate": (
+            "PAPER_SHADOW_ONLY master benchmark & 3-way A/B stack proof (live_order_capable=False); "
+            "never authorizes live capital without formal docs/HL_EDGE.md registration & owner sign-off."
+        ),
+        "causal_audit": "ADVERSARIAL_AUDITED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "RESEARCH CANDIDATE · PAPER_SHADOW_ONLY",
+    },
+    {
+        "engine_id": "grand_main_live_shadow",
+        "display_name": "Grand Combined Main Stack Off-By-Default Live Forward Shadow Bridge (Wave 19)",
+        "category": "RISK_SURVEILLANCE_INFRA",
+        "wave": "Wave 19",
+        "module_path": "apex/fund/grand_main_live_shadow.py",
+        "economic_edge": (
+            "Bridges the Wave 19 Grand Combined Main Stack onto real-time on-disk forward paper tracking "
+            "(strictly OFF by default until owner creates state/paper/grand_main_stack/ENABLED)."
+        ),
+        "math_model": (
+            "Fail-closed <=48h data freshness & <=5s future-skew gate -> emits deterministic Hyperliquid-only and "
+            "All-Exchanges target weights into a SHA-256 hash-chained forward shadow ledger."
+        ),
+        "regime_affinity": ["ALL_REGIMES"],
+        "cost_model": "Zero live orders (PAPER_SHADOW_ONLY, live_order_capable=False); strict state/mainnet write refusal.",
+        "promotion_gate": "Owner creates state/paper/grand_main_stack/ENABLED to begin live forward paper collection.",
+        "causal_audit": "LOOKAHEAD_TESTED",
+        "deployment_posture": "PAPER_SHADOW_ONLY",
+        "honest_status": "INFRA READY / STAGED (OFF BY DEFAULT)",
+    },
 )
 
 
@@ -3820,6 +3897,73 @@ def _load_unified_real_stack_payload(root_path: Path) -> Dict[str, Any]:
         return empty
 
 
+def _load_grand_main_stack_payload(root_path: Path) -> Dict[str, Any]:
+    """Read-only loader for Wave 19 Grand All-Waves Combined Main Stack persisted summary on disk."""
+    rel_path = "state/paper/grand_main_stack/grand_main_summary.json"
+    summary_p = root_path / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json"
+    empty: Dict[str, Any] = {
+        "available": False,
+        "status": "NOT YET WRITTEN",
+        "state_path": rel_path,
+        "execution_mode": EXECUTION_MODE,
+        "provenance_tier": "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA",
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "real_historical_market_data": False,
+        "engines_loaded": [],
+        "total_sleeves_loaded": 0,
+        "date_range": {},
+        "flagship_metrics": {},
+        "flagship_telemetry": {},
+        "flagship_accounting": {},
+        "three_way_stacking_ab_proof": {},
+        "multi_venue_grand_matrix": [],
+        "statistical_validation": {},
+        "full_system_omnibus_model": {},
+        "summary_sha256": "",
+    }
+    if not summary_p.is_file():
+        return empty
+    try:
+        raw = json.loads(summary_p.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            return empty
+        if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
+            return {**empty, "status": "SAFETY_CONTRACT_MISMATCH"}
+        flag = raw.get("flagship_grand_stack") if isinstance(raw.get("flagship_grand_stack"), Mapping) else {}
+        return {
+            "available": True,
+            "status": "ON_DISK_VERIFIED",
+            "state_path": rel_path,
+            "schema_version": str(raw.get("schema_version") or ""),
+            "execution_mode": EXECUTION_MODE,
+            "provenance_tier": str(raw.get("provenance_tier") or "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA"),
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "real_historical_market_data": bool(raw.get("real_historical_market_data", False)),
+            "engines_loaded": list(raw.get("engines_loaded") or []),
+            "total_sleeves_loaded": int(raw.get("total_sleeves_loaded") or 0),
+            "date_range": dict(raw.get("date_range") or {}),
+            "flagship_metrics": dict(flag.get("metrics") or {}),
+            "flagship_telemetry": dict(flag.get("portfolio_telemetry") or {}),
+            "flagship_accounting": dict(flag.get("decimal_nav_accounting") or {}),
+            "svi_put_discipline": dict(flag.get("svi_put_discipline") or {}),
+            "pillars": dict(flag.get("pillars") or {}),
+            "three_way_stacking_ab_proof": dict(raw.get("three_way_stacking_ab_proof") or {}),
+            "multi_venue_grand_matrix": list(raw.get("multi_venue_grand_matrix") or []),
+            "seven_crisis_stress": dict(raw.get("seven_crisis_stress") or {}),
+            "statistical_validation": dict(raw.get("statistical_validation") or {}),
+            "full_system_omnibus_model": dict(raw.get("full_system_omnibus_model") or {}),
+            "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
+        }
+    except Exception:
+        return empty
+
+
 # ---------------------------------------------------------------------------
 # Public Builder 1: Complete APEX Strategy Arsenal Payload
 # ---------------------------------------------------------------------------
@@ -3828,8 +3972,8 @@ def build_arsenal_payload(
     *,
     as_of_utc: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Assemble the complete APEX Strategy Arsenal, Prime v3 Stack, Wave 15-17 Total-System,
-    Omni-Market Superstack & Systemic Guardrails, and 10-Pillar Benchmark Certification payload.
+    """Assemble the complete APEX Strategy Arsenal, Prime v3 Stack, Wave 15-19 Total-System,
+    Omni-Market & Grand All-Waves Combined Main Superstack, and 10-Pillar Benchmark Certification payload.
 
     Strictly read-only, secret-free, and RFC-8259 JSON compliant (``allow_nan=False``).
     """
@@ -3844,9 +3988,25 @@ def build_arsenal_payload(
     wave16_guardrails = _load_wave16_guardrails_payload()
     omni_market_stack = _load_omni_market_payload(root_path)
     unified_real_stack = _load_unified_real_stack_payload(root_path)
+    grand_main_stack = _load_grand_main_stack_payload(root_path)
 
-    # Attach real on-disk PC shadow performance onto matching Wave 17 frontier_catalog rows
-    eng_perf_map = omni_market_stack.get("engine_perf_by_id") if isinstance(omni_market_stack.get("engine_perf_by_id"), Mapping) else {}
+    # Attach real on-disk PC shadow performance onto matching frontier_catalog rows
+    eng_perf_map = dict(omni_market_stack.get("engine_perf_by_id") or {}) if isinstance(omni_market_stack.get("engine_perf_by_id"), Mapping) else {}
+    if grand_main_stack.get("available"):
+        gfm = grand_main_stack.get("flagship_metrics") or {}
+        gfa = grand_main_stack.get("flagship_accounting") or {}
+        gdr = grand_main_stack.get("date_range") or {}
+        eng_perf_map["apex_grand_combined_main_stack"] = {
+            "engine_id": "apex_grand_combined_main_stack",
+            "vertical": "ALL_WAVES_1_TO_19_COMBINED",
+            "sleeves_count": int(grand_main_stack.get("total_sleeves_loaded") or 0),
+            "active_bars": int(gdr.get("sim_days") or 0),
+            "total_avg_weight": 1.0,
+            "total_pnl_usd": _safe_float(gfa.get("net_pnl_usd"), 2) or 0.0,
+            "best_sharpe": _safe_float(gfm.get("sharpe"), 3) or 0.0,
+            "best_cagr": _safe_float(gfm.get("cagr"), 4) or 0.0,
+            "best_sleeve_label": "Wave 19 Grand All-Waves Dynamic Ratchet (Separate Margin)",
+        }
     for item in frontier_catalog:
         eid = str(item.get("engine_id") or "")
         if eid in eng_perf_map:
@@ -3894,6 +4054,7 @@ def build_arsenal_payload(
         "wave16_guardrails_active": int(wave16_guardrails.get("active_count") or 0),
         "omni_market_stack_available": bool(omni_market_stack.get("available")),
         "unified_real_stack_available": bool(unified_real_stack.get("available")),
+        "grand_main_stack_available": bool(grand_main_stack.get("available")),
     }
 
     payload: Dict[str, Any] = {
@@ -3902,7 +4063,7 @@ def build_arsenal_payload(
         "mode": EXECUTION_MODE,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "honest_banner": (
-            "PROVEN CORE & FRONTIER ARSENAL (WAVES 1-17) · Unregistered Wave 5-17 candidates are "
+            "PROVEN CORE & FRONTIER ARSENAL (WAVES 1-19) · Unregistered Wave 5-19 candidates are "
             "PAPER_SHADOW_ONLY with ZERO live order authority"
         ),
         "proven_core": proven_core,
@@ -3913,11 +4074,12 @@ def build_arsenal_payload(
         "wave16_guardrails": wave16_guardrails,
         "omni_market_stack": omni_market_stack,
         "unified_real_stack": unified_real_stack,
+        "grand_main_stack": grand_main_stack,
         "summary": summary,
         "disclosures": [
             "Proven core strategies & stacks reflect apex.app.data.strategies() on-disk forward records.",
-            "Wave 5-17 frontier candidates are PAPER_SHADOW_ONLY / STAGED and NEVER submit live orders.",
-            "Wave 15 Total-System, Wave 16 Guardrails & Wave 17 Omni-Market Superstack metrics are PAPER_SHADOW_ONLY (is_live_data=False, fee_schedule_verified=False).",
+            "Wave 5-19 frontier candidates are PAPER_SHADOW_ONLY / STAGED and NEVER submit live orders.",
+            "Wave 15 Total-System, Wave 16 Guardrails, Wave 17 Omni-Market, Wave 18 Specialist & Wave 19 Grand Combined Main Stack metrics are PAPER_SHADOW_ONLY (is_live_data=False, fee_schedule_verified=False).",
             "On-disk verification inspects exact module paths under the active checkout root.",
         ],
     }

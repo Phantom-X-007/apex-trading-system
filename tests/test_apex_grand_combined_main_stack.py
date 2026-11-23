@@ -1,0 +1,216 @@
+"""Comprehensive institutional test suite for Wave 19 Grand All-Waves Combined Main Stack."""
+from __future__ import annotations
+
+import ast
+from decimal import Decimal
+from fractions import Fraction
+import json
+from pathlib import Path
+
+import pytest
+
+from apex.fund import apex_grand_combined_main_stack as gm
+from apex.trials import REGISTRY_TRIALS
+
+
+def test_constitutional_safety_and_ast_stdlib_purity() -> None:
+    assert gm.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
+    assert gm.LIVE_ORDER_CAPABLE is False
+    assert gm.FEE_SCHEDULE_VERIFIED is False
+    assert gm.ADVISORY_ONLY is True
+    assert gm.FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
+
+    src = Path(gm.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    forbidden = {"numpy", "pandas", "scipy", "requests", "ccxt", "httpx", "aiohttp"}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            assert top not in forbidden
+            if top == "apex":
+                assert node.module == "apex.trials"
+
+    panel = gm.build_grand_fixture_panel(n_days=140, seed=7)
+    with pytest.raises(PermissionError):
+        gm.simulate_grand_main_stack(panel, live=True)
+    with pytest.raises(PermissionError):
+        gm.run_complete_grand_main_study(panel, live=True)
+
+
+def test_mainnet_write_guard_and_ledger_tamper_detection(tmp_path: Path) -> None:
+    panel = gm.build_grand_fixture_panel(n_days=150, seed=11)
+    summary = gm.run_complete_grand_main_study(panel, run_lookahead_proof=False)
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED_MAINNET_GUARD"):
+        gm.persist_grand_main_artifacts(tmp_path, summary, subdir="state/mainnet/bad")
+    with pytest.raises(ValueError, match="FAIL_CLOSED_MAINNET_GUARD"):
+        gm.persist_grand_main_artifacts(tmp_path, summary, subdir="state/paper/../mainnet")
+
+    p1 = gm.persist_grand_main_artifacts(tmp_path, summary, subdir="state/paper/grand_test")
+    assert p1["ledger_verified"] is True
+    assert p1["ledger_entries"] == 1
+    p2 = gm.persist_grand_main_artifacts(tmp_path, summary, subdir="state/paper/grand_test")
+    assert p2["ledger_verified"] is True
+    assert p2["ledger_entries"] == 2
+
+    # Strict RFC-8259 JSON check on persisted summary
+    raw_txt = Path(p2["summary_path"]).read_text(encoding="utf-8")
+    parsed = json.loads(raw_txt)
+    assert parsed["live_order_capable"] is False
+    assert parsed["execution_mode"] == "PAPER_SHADOW_ONLY"
+
+    # Tampering ledger entry MUST break hash chain
+    lp = Path(p2["ledger_path"])
+    lines = lp.read_text(encoding="utf-8").splitlines()
+    obj0 = json.loads(lines[0])
+    obj0["ending_nav_usd"] = "999999999.00"
+    lines[0] = json.dumps(obj0)
+    lp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ver = gm.verify_grand_main_ledger(lp)
+    assert ver["valid"] is False
+    assert ver["error"] == "hash_mismatch"
+
+
+def test_exact_fraction_caps_svi_put_discipline_and_decimal_conservation() -> None:
+    panel = gm.build_grand_fixture_panel(n_days=260, seed=29)
+    cfg = gm.GrandMainStackConfig(
+        profile="DYNAMIC_RATCHET",
+        venue_mode=gm.VENUE_MODE_SEPARATE,
+        starting_capital_usd=Decimal("200000.00"),
+        use_svi_put_hedge=True,
+    )
+    sim = gm.simulate_grand_main_stack(panel, cfg)
+    acc = sim["decimal_nav_accounting"]
+    assert acc["exact_conservation_passed"] is True
+    assert acc["conservation_residual_usd"] == "0.00"
+
+    put = sim["svi_put_discipline"]
+    assert put["enabled"] is True
+    assert put["principal_borrowed_usd"] == "0.00"
+    assert put["within_25pct_surplus_cap"] is True
+    assert put["surplus_utilization_ratio"] <= 0.25 + 1e-9
+
+    # Exact rational Fraction cap verification across EVERY bar
+    vspec = gm.VENUE_SPECS[cfg.venue_mode]
+    prof = gm.GRAND_PROFILES[cfg.profile]
+    margin_per_gross = float(vspec["margin_rate_per_gross"]) * float(vspec["margin_offset_mult"])
+    max_allowed_gross = min(float(prof["max_gross_leverage"]), float(vspec["max_margin_util"]) / margin_per_gross)
+    cap_sleeve = Fraction(str(cfg.max_single_sleeve_weight)) * Fraction(str(max_allowed_gross))
+    cap_pillar = Fraction(str(cfg.max_pillar_weight)) * Fraction(str(max_allowed_gross))
+    pillar_of = {sl.sleeve_id: sl.pillar for sl in panel.sleeves}
+
+    for rec in sim["_prefix_records"]:
+        w_map = rec["w"]
+        tot_w = Fraction(0)
+        pil_sums: dict[str, Fraction] = {}
+        for sid, val in w_map.items():
+            fv = Fraction(str(val))
+            assert fv <= cap_sleeve + Fraction(1, 10**6), f"Sleeve cap breach on {rec['d']} {sid}: {float(fv)} > {float(cap_sleeve)}"
+            tot_w += fv
+            p = pillar_of[sid]
+            pil_sums[p] = pil_sums.get(p, Fraction(0)) + fv
+        assert tot_w <= Fraction(str(max_allowed_gross)) + Fraction(1, 10**5)
+        for p, ps in pil_sums.items():
+            assert ps <= cap_pillar + Fraction(1, 10**5), f"Pillar cap breach on {rec['d']} {p}: {float(ps)} > {float(cap_pillar)}"
+
+    assert sim["portfolio_telemetry"]["max_standalone_venue_margin_util"] <= 0.80 + 1e-9
+
+
+def test_lookahead_invariance_three_way_ab_crises_and_pbo() -> None:
+    panel = gm.build_grand_fixture_panel(n_days=280, seed=42)
+    la = gm.verify_grand_lookahead_invariance(panel, cutoff_idx=180, seed=101)
+    assert la["passed"] is True
+    assert la["mismatches"] == 0
+    assert la["base_prefix_sha256_16"] == la["mutated_prefix_sha256_16"]
+
+    study = gm.run_complete_grand_main_study(panel, run_lookahead_proof=True)
+    assert study["statistical_validation"]["lookahead_invariance"]["passed"] is True
+    assert study["seven_crisis_stress"]["all_seven_covered"] is True
+    assert study["seven_crisis_stress"]["crises_covered"] == 7
+    assert "live_core_and_w2_3_only" in study["three_way_stacking_ab_proof"]
+    assert "wave17_omni_only" in study["three_way_stacking_ab_proof"]
+    assert "grand_all_waves_combined" in study["three_way_stacking_ab_proof"]
+    assert len(study["multi_venue_grand_matrix"]) == 15
+    assert study["engine_coverage_catalog"]["total_engine_families_accounted"] == len(gm.ALL_WAVES_ENGINE_CATALOG)
+    assert study["engine_coverage_catalog"]["requires_external_live_feed_or_chain"] >= 8
+
+    # Tie-safe PBO on identical streams must be 0.50 (never falsely 0.0)
+    ident = [0.001 * ((i % 7) - 3) for i in range(160)]
+    pbo_tie = gm.compute_cscv_pbo({"a": ident, "b": list(ident)}, n_blocks=8)
+    assert pbo_tie["pbo"] == 0.5
+    assert pbo_tie["non_identifiable_ties"] is True
+
+
+def test_insolvency_explicit_writeoff_and_conservation() -> None:
+    from datetime import date, timedelta
+
+    n = 90
+    d0 = date(2025, 1, 1)
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n))
+    rets = [0.002] * n
+    rets[72] = -0.98  # Severe shock triggering insolvency on leveraged sleeve
+    sl = gm.GrandSleeveSeries(
+        sleeve_id="crash_test_sleeve",
+        label="Crash Test Sleeve",
+        engine_id="test_eng",
+        wave_cohort="LIVE_CORE",
+        pillar="LIVE_CORE_EARLY_NOV",
+        hl_only_eligible=True,
+        daily_returns=tuple(rets),
+    )
+    panel = gm.GrandMarketPanel(
+        dates=dates,
+        sleeves=(sl,),
+        btc_returns=tuple([0.001] * n),
+        source_label="deterministic_grand_fixture",
+    )
+    sim = gm.simulate_grand_main_stack(
+        panel,
+        gm.GrandMainStackConfig(
+            profile="MAX_PROP_50V",
+            venue_mode=gm.VENUE_MODE_HL_ONLY,
+            use_c283_clone_guard=False,
+            use_svi_put_hedge=False,
+            warmup_days=25,
+        ),
+    )
+    acc = sim["decimal_nav_accounting"]
+    assert acc["exact_conservation_passed"] is True
+    assert acc["conservation_residual_usd"] == "0.00"
+    if sim["portfolio_telemetry"]["insolvent"]:
+        assert acc["ending_nav_usd"] == "0.00"
+        assert Decimal(acc["insolvency_writeoff_usd"]) >= Decimal("0.00")
+
+
+def test_full_system_omnibus_model_strict_provenance_and_causality() -> None:
+    panel = gm.build_grand_fixture_panel(n_days=240, seed=77)
+    omni_panel = gm.build_full_system_omnibus_panel(panel, seed=20261123)
+    assert len(omni_panel.sleeves) == len(panel.sleeves) + len(gm.EXTERNAL_INFRA_OMNIBUS_SPECS)
+
+    # Bit-for-bit prefix invariance must hold even across ALL real + external omnibus sleeves!
+    la_omni = gm.verify_grand_lookahead_invariance(omni_panel, cutoff_idx=150, seed=99)
+    assert la_omni["passed"] is True
+    assert la_omni["mismatches"] == 0
+
+    study = gm.run_complete_grand_main_study(panel, run_lookahead_proof=False, include_full_system_omnibus=True)
+    # View 1 (Real-PC) must NEVER include any ext_* external-infra sleeve
+    assert not any(sid.startswith("ext_") for sid in study["flagship_grand_stack"]["sleeves"])
+
+    # View 2 (Full-System Omnibus Model) must carry strict offline-model provenance & exact conservation
+    omni = study["full_system_omnibus_model"]
+    assert omni["provenance_tier"] == "OFFLINE_FULL_SYSTEM_INFRA_MODEL"
+    assert omni["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert omni["live_order_capable"] is False
+    assert omni["is_live_data"] is False
+    assert omni["live_claims"] is False
+    assert omni["real_historical_market_data"] is False
+    assert omni["external_infra_sleeves_count"] == len(gm.EXTERNAL_INFRA_OMNIBUS_SPECS)
+    assert omni["total_sleeves"] == len(panel.sleeves) + len(gm.EXTERNAL_INFRA_OMNIBUS_SPECS)
+    assert omni["flagship_separate_margin"]["exact_conservation_passed"] is True
+    assert omni["flagship_separate_margin"]["conservation_residual_usd"] == "0.00"
+    assert omni["flagship_separate_margin"]["svi_put_within_25pct_cap"] is True
+    assert omni["flagship_separate_margin"]["svi_put_principal_borrowed_usd"] == "0.00"
+    assert len(omni["external_engines_roadmap"]) == len(gm.EXTERNAL_INFRA_OMNIBUS_SPECS)
