@@ -132,3 +132,16 @@ STEPPED_REENTRY_MARGIN = 0.95
 # crashed -99.86 % on 2026-11-20). On: filters pairs via apex.risk_guardrails.filter_canonical_spot_pairs before extending spot-perp data.
 CANONICAL_SPOT_ONLY = False
 SPOT_MAX_BASIS_ABS = 0.05
+
+# ---------------------------------------------------------------------------------------------------- the day stop across a PC outage
+# hl_core_exec.check_halt took the first reading of a new UTC day as that day's start, so what was lost while the PC was off was never
+# judged: $5,000 on the last pass of 22 Nov and $4,700 on the first of 23 Nov (6 % in 12.5 h) did not trip the 3 % day stop. The PC is off
+# about 13:00-01:30 UTC most nights (ledger gaps of 10.9-16.5 h on five of six nights, 17-23 Nov; review, 2026-11-23). On: each reading is
+# kept (risk.json "last", "last_at", the runner's own clock), and when the day rolls over with that reading less than DAY_GAP_MAX_H old the
+# loss since it is also judged against the day limit ("day loss 6.0% across a 12.5 h gap"); the new day still starts at its first reading.
+# A loss spread over less than a day is a day's loss; one over 24 h or more is not pinned to a day and is left to the drawdown stop.
+# Across midnight with the PC on, the last reading is minutes old, so a normal day change adds nothing. A transfer after the last reading
+# moves it (risk_guardrails.adjust_risk_for_transfers, with TRANSFER_ADJUST). Every runner whose limits go through hl_core_exec.cycle and
+# watch: the mainnet pilot (10 % / 3 %), the testnet copies and the paper stack runners (their own day limits).
+DAY_STOP_ACROSS_GAP = False
+DAY_GAP_MAX_H = 24.0

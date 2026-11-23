@@ -237,6 +237,8 @@ def adjust_risk_for_transfers(
     seen_hashes = set(out.get("transfer_hashes") or [])
     net_all = 0.0
     net_today = 0.0
+    net_since_last = 0.0                     # oms_switches.DAY_STOP_ACROSS_GAP: transfers after the last reading move it ("last")
+    last_at_ms = _iso_utc_ms(out.get("last_at")) if "last" in out else None
     newest_ms = int(last_transfer_ms)
     for ev in sorted((x for x in transfers if isinstance(x, Mapping)), key=lambda x: int(_finite(x.get("time")) or 0)):
         t = int(_finite(ev.get("time")) or 0)
@@ -250,6 +252,8 @@ def adjust_risk_for_transfers(
         net_all += amt
         if t >= day_start_ms:
             net_today += amt
+        if last_at_ms is not None and t > last_at_ms:
+            net_since_last += amt
         if t > newest_ms:
             newest_ms = t
     if net_all != 0.0:
@@ -260,8 +264,23 @@ def adjust_risk_for_transfers(
         ds = _finite(out.get("day_start"))
         if ds is not None:
             out["day_start"] = max(0.0, ds + net_today)
+    if net_since_last != 0.0:
+        last = _finite(out.get("last"))
+        if last is not None:
+            out["last"] = max(0.0, last + net_since_last)
     out["transfer_hashes"] = sorted(seen_hashes)[-200:]
     return out, net_all, newest_ms
+
+
+def _iso_utc_ms(s: Any) -> Optional[int]:
+    """A naive-UTC (or zoned) ISO time as epoch ms; None when it does not read as one."""
+    from datetime import datetime, timezone
+    try:
+        t = datetime.fromisoformat(str(s))
+    except (TypeError, ValueError):
+        return None
+    t = t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t
+    return int(t.timestamp() * 1000)
 
 
 # ------------------------------------------------------------------------------------------------ E17 + V03 + L3: Watermark foreign-fill audit

@@ -1829,6 +1829,8 @@ def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp) -> float:
                 new_st["peak"] = min(float(new_st["peak"]), cap)
             if new_st.get("day_start") is not None:
                 new_st["day_start"] = min(float(new_st["day_start"]), cap)
+            if new_st.get("last") is not None:   # oms_switches.DAY_STOP_ACROSS_GAP: the book's last reading, capped as it was read
+                new_st["last"] = min(float(new_st["last"]), cap)
         delta_real = 0.0
         if isinstance(st.get("real"), dict):
             new_real, delta_real, newest_real_ms = adjust_risk_for_transfers(
