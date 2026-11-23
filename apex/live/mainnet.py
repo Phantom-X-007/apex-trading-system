@@ -531,7 +531,21 @@ def liq_near(liq: Dict[str, dict], warn: float = LIQ_WARN) -> List[str]:
 
 
 def account_read(address: str, post: Callable = requests.post) -> dict:
-    """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents."""
+    """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents.
+    With oms_switches.PARTIAL_ACCOUNT_READ on, a failed side read (the agents, the builder dex, the spot outside a unified account) is
+    named in "unread" instead of raised; the reads the equity rests on still raise."""
+    from . import oms_switches as sw
+    partial = sw.PARTIAL_ACCOUNT_READ
+    unread: List[str] = []
+
+    def side(name: str, body: dict, default):
+        if not partial:
+            return info(body, post)
+        try:
+            return info(body, post)
+        except Exception:                            # requests and JSON raise many types: named, and the pass holds on it
+            unread.append(name)
+            return default
     st = info({"type": "clearinghouseState", "user": address}, post)
     ms = st.get("marginSummary") if isinstance(st, dict) else None
     if not isinstance(ms, dict) or ms.get("accountValue") in (None, ""):
@@ -546,7 +560,10 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
             pos[p["position"]["coin"]] = q
             _liq_of(p["position"], liq)
     mode = str(info({"type": "userAbstraction", "user": address}, post)).strip('"')
-    spot = info({"type": "spotClearinghouseState", "user": address}, post)
+    if partial and mode != UNIFIED:                  # outside a unified account the spot wallet is not in the equity: reported only
+        spot = side("spot", {"type": "spotClearinghouseState", "user": address}, None)
+    else:
+        spot = info({"type": "spotClearinghouseState", "user": address}, post)
     usdc = sum(float(b.get("total") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")
     if mode == UNIFIED:
         # Hyperliquid's unified account keeps the dollars in the spot wallet; the perp accountValue is only the margin posted from them
@@ -557,7 +574,7 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
             raise RuntimeError(f"unified account: spot USDC {usdc:.2f} below the perp value {equity:.2f}; not reading an equity from it")
         equity = usdc
     # Positions on the builder dex are read whatever the mode, so one that is there is never invisible to the book or to the flat-start check.
-    bx = info({"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, post) or {}
+    bx = side("builder_dex", {"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, {}) or {}
     for p in bx.get("assetPositions") or []:
         q = float((p.get("position") or {}).get("szi") or 0.0)
         if q:
@@ -569,7 +586,7 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         used = max(used, hold)
     if equity <= 0 and pos:                          # nothing of value behind positions held: a wrong reading, not an empty account
         raise RuntimeError(f"equity {equity:.2f} read while {len(pos)} positions are held: not reading an equity from it")
-    agents = info({"type": "extraAgents", "user": address}, post) or []
+    agents = side("agents", {"type": "extraAgents", "user": address}, []) or []
     until = {}
     for a in agents:
         try:
@@ -577,8 +594,13 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
                 until[str(a.get("address", "")).lower()] = int(a["validUntil"])
         except (TypeError, ValueError):
             pass
-    return {"equity": equity, "margin_used": used, "positions": pos, "liq": liq, "mode": mode, "spot_usdc": usdc,
-            "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
+    out = {"equity": equity, "margin_used": used, "positions": pos, "liq": liq, "mode": mode, "spot_usdc": usdc,
+           "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
+    if partial:
+        if "spot" in unread:
+            out["spot_usdc"] = None                  # not read is not $0
+        out["unread"] = unread
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ readiness
@@ -600,6 +622,7 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "agent": {"who": "owner", "todo": "On app.hyperliquid.xyz, open API and create an API wallet, then paste its address (not your main account's) into Go live and press Save."},
     "launcher": {"who": "owner", "todo": "Copy run.ps1.template to state/mainnet/run.ps1 on this PC and paste the API wallet's private key where it says; the key never goes into the app."},
     "account": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer this check, and it reads the account again at the next hourly check. If it stays red, check the address you entered."},
+    "account_partial": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer part of the account read. The limits and a FLATTEN still act; nothing new opens until it reads in full at a later check."},
     "mode": {"who": "owner", "todo": "On app.hyperliquid.xyz, set the account to the standard mode or to a unified account; portfolio margin is not supported."},
     "agent_approved": {"who": "owner", "todo": "On app.hyperliquid.xyz, open API and approve the API wallet entered here for this account; it can trade but can never withdraw."},
     "funds": {"who": "owner", "todo": "Send between ${min} and ${cap} in USDC to the mainnet account."},
@@ -706,6 +729,9 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
             items.append(_item("account", False, "Mainnet account readable", f"{type(e).__name__}: {str(e)[:120]}"))
     if acct is not None:
         items.append(_item("account", True, "Mainnet account readable", f"equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions"))
+        if acct.get("unread"):                       # oms_switches.PARTIAL_ACCOUNT_READ: soft, so the loop holds (limits only) and never disarms
+            items.append(_item("account_partial", False, "Mainnet account read in full", "not read: " + ", ".join(acct["unread"])
+                               + ("; positions on the builder dex are not seen" if "builder_dex" in acct["unread"] else ""), soft=True))
         nb = len(builder_markets(acct["mode"], cfg))
         items.append(_item("mode", acct["mode"] in MODES_OK, "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")
                            + (f"; {nb} builder markets (commodities, indices) on" if nb else "; builder markets off after a failed order: see state/mainnet/BUILDER_OFF" if BUILDER_OFF.exists()
@@ -768,7 +794,7 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     items.append(_item("exch_stops", True, "Stops resting on the exchange", stops_line(cfg)))      # for information: always green, never blocks arming or a pass
     for i in items:                                  # who acts when it is red, and what to do: wording for the owner, saved with the check
         i.update(ready_who(i["key"], cfg))
-    if save and acct is not None:
+    if save and acct is not None and not acct.get("unread"):     # a partial read is no picture to reconcile against
         try:                                         # REPORT ONLY (reconcile.py, 2026-11-20): state/mainnet/reconcile.json. No item, and not
             from . import reconcile                  # whether this is ready, depends on it; hl_status shows it and alerts once an episode
             reconcile.mainnet_readiness(cfg["address"], post, acct["positions"])
@@ -1308,6 +1334,7 @@ class MainnetVenue(Venue):
 
     def real_account(self) -> Tuple[float, Dict[str, float], float]:
         a = account_read(self.address, self._post)
+        self.unread = list(a.get("unread") or [])    # oms_switches.PARTIAL_ACCOUNT_READ; always [] with it off
         try:                                         # the liquidation watch's picture, read by the owner notices and the app; never fails the read
             _save(LIQ_FILE, {"at": pd.Timestamp.now(tz="UTC").isoformat(), "liq": a.get("liq") or {}, "near": liq_near(a.get("liq") or {})})
         except Exception:
@@ -1593,6 +1620,14 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     _tell_once("foreign_stops", str(fs["detail"]) if fs else "", f"APEX mainnet: {fs['detail']}." if fs else "")    # they block arming, not the armed loop
     if any(i["key"] == "account" for i in soft):     # the exchange did not answer: nothing can be read or sent; try again next pass
         return {"status": "held", "reason": "the mainnet account could not be read; trying again in a few minutes"}
+    from . import oms_switches as sw
+    unread = list((r.get("account") or {}).get("unread") or [])     # oms_switches.PARTIAL_ACCOUNT_READ; always [] with it off
+    if sw.PARTIAL_ACCOUNT_READ:
+        _tell_once("partial_read", ",".join(unread), f"APEX mainnet: Hyperliquid did not answer part of the account read ({', '.join(unread)}). "
+                   "The pass ran on the main account: the limits and a FLATTEN act, nothing new opens until it reads in full."
+                   + (" Positions on the builder dex (xyz) could not be seen: a FLATTEN or a trip closes them at the next pass that reads "
+                      "them, and the stops resting on the exchange are left as they are meanwhile. Check app.hyperliquid.xyz."
+                      if "builder_dex" in unread else ""))
     if key_guard_on():                               # audit V03: money above the cap is reachable by the API key; told once, nothing else changes
         wc = next((i for i in r["items"] if i.get("key") == "within_cap"), None)
         _tell_once("over_cap", "over" if wc is not None and not wc["ok"] else "",
@@ -1621,7 +1656,6 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         venue.pass_id = now.isoformat(timespec="seconds")  # in each order's in-flight record (inflight.py); a record only
     except AttributeError:
         pass
-    from . import oms_switches as sw
     BOOK.mkdir(parents=True, exist_ok=True)
     foreign, foreign_ok = _foreign_fills_checked(venue, now)     # another machine's orders on this account: HALT before this pass sends anything
     tripped = risk_tripped()
@@ -1641,7 +1675,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     halted, flat = HALT.exists(), FLATTEN.exists()
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
     t_open = time.monotonic()
-    if closing and not switch_on("flatten_keeps_stops", cfg):     # everything is about to be closed: the stops come off first, under HALT too
+    if closing and not switch_on("flatten_keeps_stops", cfg) and "builder_dex" not in unread:     # the stops come off first, under HALT too
         _exch_stops(venue, cfg, now, flatten=True)
     # With flatten_keeps_stops on (audit E03, 2026-11-21) they are not cancelled first. Reduce-only, they cannot add to what the closes
     # take off, and the sync after the run (it runs whenever the book is being closed) cancels the stop of every position the pass closed
@@ -2177,6 +2211,8 @@ def _exch_stops(venue, cfg: dict, now: pd.Timestamp, flatten: bool = False) -> d
             out = xs.cancel_all(venue, guard=_stops_guard(venue.ex), state=STATE, now=now, why="flatten")
         else:
             eq, pos, _ = venue.real_account()        # after the pass's orders, not before
+            if "builder_dex" in (getattr(venue, "unread", None) or []):      # oms_switches.PARTIAL_ACCOUNT_READ: what is unseen keeps its stops
+                return {"on": on, "held": "the builder dex could not be read: the stops on the exchange are left as they rest"}
             book = min(eq, float(getattr(venue, "cap", eq) or eq))      # stops by weight (off unless set) size each leg's loss on the pilot's book
             out = xs.sync(venue, pos, venue.mids(), cfg, guard=_stops_guard(venue.ex), state=STATE, now=now, equity=book)
     except Exception as e:                           # the account read and ccxt raise many types

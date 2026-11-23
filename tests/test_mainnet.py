@@ -847,7 +847,7 @@ def test_every_readiness_item_says_who_acts_and_what_to_do():
     arm = items["armed"]
     assert arm["who"] == "owner" and M.arm_phrase() in arm["todo"] and "never arms itself" in arm["todo"]
     assert not M.ARMED.exists()                                          # wording only: nothing armed by building it
-    assert {k for k, v in M.READY_WHO.items() if v["who"] == "system"} == {"account", "testnet", "exch_stops", "open_orders", "liquidation"}
+    assert {k for k, v in M.READY_WHO.items() if v["who"] == "system"} == {"account", "account_partial", "testnet", "exch_stops", "open_orders", "liquidation"}
     M.set_config({"cap_usd": 2500})
     assert "$2,500" in M.ready_who("funds")["todo"] and "ARM MAINNET $2,500" in M.ready_who("armed")["todo"]
     assert M.ready_who("no_such_check") == {}
