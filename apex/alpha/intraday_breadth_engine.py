@@ -122,6 +122,7 @@ import json
 import math
 import random
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety Constants
@@ -134,7 +135,7 @@ ADVISORY_ONLY: bool = True
 FEE_SCHEDULE_VERIFIED: bool = False  # docs/GROUND_TRUTH.md §1.1-1.2
 
 # Firm-wide statistical skepticism constants (docs/GROUND_TRUTH.md §5; read-only mirror)
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 EULER_GAMMA: float = 0.5772156649015329
 DAYS_PER_YEAR: float = 365.0

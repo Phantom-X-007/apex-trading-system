@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +129,7 @@ ARCHETYPE_REGIME_TILTS: Dict[str, Dict[str, float]] = {
     },
 }
 
-DEFAULT_FIRM_TRIALS = 320   # apex/trials.py:REGISTRY_TRIALS (read-only mirror)
+DEFAULT_FIRM_TRIALS = REGISTRY_TRIALS   # apex/trials.py:REGISTRY_TRIALS (read-only mirror)
 DEFAULT_FIRM_SR_SD = 0.91   # docs/GROUND_TRUTH.md section 5
 
 

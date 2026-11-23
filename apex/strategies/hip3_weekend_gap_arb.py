@@ -141,6 +141,7 @@ import json
 import math
 import random
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety, Mode & Registry Constants
@@ -156,7 +157,7 @@ FEE_SCHEDULE_VERIFIED: bool = False
 ENGINE_ID: str = "hip3_weekend_gap_arb"
 ENGINE_VERSION: str = "WAVE14_ENGINE2_V1"
 
-FIRM_REGISTRY_TRIALS: int = 320  # Read-only mirror of APEX registry count
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS  # Read-only mirror of APEX registry count
 FIRM_SR_SD: float = 0.91         # docs/GROUND_TRUTH.md §5
 EULER_GAMMA: float = 0.5772156649015329
 DAYS_PER_YEAR: float = 365.0

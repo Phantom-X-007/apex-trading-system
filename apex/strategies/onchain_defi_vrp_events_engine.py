@@ -170,6 +170,7 @@ from pathlib import Path
 import random
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # 0. Constitutional Safety, Venue & Institutional Benchmark Constants
@@ -203,7 +204,7 @@ _DEC_ZERO = Decimal("0")
 _DEC_CENT = Decimal("0.01")
 
 # Firm research registry discipline (GROUND_TRUTH.md §5; benchmark_certifier.py)
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 
 # Conservative unverified base-tier venue fee schedules (GROUND_TRUTH.md §1.1-1.2)

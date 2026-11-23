@@ -167,6 +167,7 @@ from pathlib import Path
 import random
 import statistics
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # 0. Constitutional Safety, Venue & Statistical Discipline Constants
@@ -218,7 +219,7 @@ MAX_CLOCK_SKEW_MS: int = 5_000
 MAX_DAILY_STALENESS_MS: int = 48 * MS_PER_HOUR
 
 # Firm-wide statistical skepticism constants (docs/GROUND_TRUTH.md §5; apex/trials.py)
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 EULER_GAMMA: float = 0.5772156649015329
 DAYS_PER_YEAR: float = 365.0

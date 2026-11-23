@@ -100,6 +100,7 @@ import tempfile
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from apex.strategies.kalman_ecosystem_pairs_alpha import KalmanPairFilter
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Constitutional Constants & Safety Posture
@@ -112,7 +113,7 @@ PROVENANCE_TIER: str = "PAPER_SHADOW_ONLY_REAL_DATA"
 LIVE_ORDER_CAPABLE: bool = False
 FEE_SCHEDULE_VERIFIED: bool = False
 
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 ANNUALIZATION_DAYS: float = 365.0
 SQRT_365: float = math.sqrt(ANNUALIZATION_DAYS)

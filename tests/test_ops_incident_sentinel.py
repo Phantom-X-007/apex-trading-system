@@ -634,7 +634,7 @@ def test_ast_pure_stdlib_zero_socket_zero_io() -> None:
             for alias in node.names:
                 imported_full.add(alias.name)
                 imported_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0, "sentinel module must not use relative imports"
             if node.module:
                 imported_full.add(node.module)

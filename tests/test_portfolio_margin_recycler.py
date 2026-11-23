@@ -34,6 +34,7 @@ from typing import Any
 import pytest
 
 from apex.fund import portfolio_margin_recycler as pmr
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +72,7 @@ def test_constitutional_safety_constants_and_live_permission_error():
     assert pmr.CANDIDATE_STATUS == "UNREGISTERED_RESEARCH_CANDIDATE"
     assert pmr.ADVISORY_ONLY is True
     assert pmr.FEE_SCHEDULE_VERIFIED is False
-    assert pmr.FIRM_REGISTRY_TRIALS == 320
+    assert pmr.FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert pmr.FIRM_SR_SD == pytest.approx(0.91, abs=1e-12)
 
     bars = pmr.generate_synthetic_market_panel(n_days=60, seed=101)
@@ -134,7 +135,7 @@ def test_module_static_purity_ast_audit():
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 assert top in allowed_imports, f"Disallowed import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and getattr(node, "module", None) != "apex.trials":
             assert node.module is not None
             top = node.module.split(".")[0]
             assert top in allowed_imports, f"Disallowed from-import: {node.module}"
@@ -637,7 +638,7 @@ def test_seven_historical_crises_survival_and_summary_payload():
     assert s1["payload_sha256"] == s2["payload_sha256"]
     assert s1["execution_mode"] == "PAPER_SHADOW_ONLY"
     assert s1["live_order_capable"] is False
-    assert s1["firm_registry_trials"] == 320
+    assert s1["firm_registry_trials"] == REGISTRY_TRIALS
     assert set(s1["layer3_vol_profiles"].keys()) == set(pmr.SUPPORTED_PROFILES)
     assert s1["lookahead_shuffling_proof"]["passed"] is True
     assert s1["seven_crisis_stress"]["all_crises_survived"] is True

@@ -6,6 +6,8 @@ name: tests
 on:
   pull_request:
     branches: [feat/agent-desk]
+  push:
+    branches: [feat/agent-desk]
   workflow_dispatch:
 
 permissions:

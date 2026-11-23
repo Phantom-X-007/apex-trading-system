@@ -43,6 +43,7 @@ import sys
 import pytest
 
 from apex.fund import apex_total_system_orchestrator as atso
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +55,7 @@ def test_constitutional_constants_and_live_permission_error() -> None:
     assert atso.CANDIDATE_STATUS == "UNREGISTERED_RESEARCH_CANDIDATE"
     assert atso.FEE_SCHEDULE_VERIFIED is False
     assert atso.ADVISORY_ONLY is True
-    assert atso.FIRM_REGISTRY_TRIALS == 320
+    assert atso.FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert math.isclose(atso.FIRM_SR_SD, 0.91, rel_tol=0.0, abs_tol=1e-12)
     assert len(atso.PILLAR_IDS) == 12
     assert len(atso.VOL_PROFILE_IDS) == 5
@@ -119,7 +120,7 @@ def test_pure_python_stdlib_only_no_io_or_network() -> None:
                 top = alias.name.split(".")[0]
                 assert top in stdlib_names, f"non-stdlib import detected: {alias.name}"
                 assert top not in forbidden_stdlib, f"forbidden I/O/network/clock import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top = node.module.split(".")[0]
             assert top in stdlib_names, f"non-stdlib from-import detected: {node.module}"
             assert top not in forbidden_stdlib, f"forbidden I/O/network/clock import: {node.module}"

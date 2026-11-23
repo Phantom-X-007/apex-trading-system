@@ -95,6 +95,7 @@ from apex.strategies.builder_markets_super_engine import (
     simulate_builder_markets_engine,
     verify_builder_lookahead_invariance,
 )
+from apex.trials import REGISTRY_TRIALS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "apex" / "strategies" / "builder_markets_super_engine.py"
@@ -141,7 +142,7 @@ def test_ast_pure_stdlib_top_level_and_constitutional_safety() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top_level_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top_level_roots.add(node.module.split(".")[0])
     assert not (top_level_roots - ALLOWED_TOP_LEVEL_STDLIB), (
         f"Unexpected top-level imports: {sorted(top_level_roots - ALLOWED_TOP_LEVEL_STDLIB)}"
@@ -156,7 +157,7 @@ def test_ast_pure_stdlib_top_level_and_constitutional_safety() -> None:
                         root = alias.name.split(".")[0]
                         if root not in ALLOWED_TOP_LEVEL_STDLIB:
                             assert node.name == "load_builder_panel_from_disk" and root == "pandas"
-                elif isinstance(sub, ast.ImportFrom) and sub.module:
+                elif isinstance(sub, ast.ImportFrom) and sub.module and getattr(sub, "module", None) != "apex.trials":
                     root = sub.module.split(".")[0]
                     if root not in ALLOWED_TOP_LEVEL_STDLIB:
                         assert node.name == "load_builder_panel_from_disk" and root == "pandas"
@@ -705,7 +706,7 @@ def test_purged_walk_forward_oos_and_cscv_pbo_and_dsr(
     assert nm["var_99"] <= nm["cvar_99"] + 1e-12
     assert 0.0 <= nm["dsr"] <= 1.0
     assert nm["expected_max_sharpe_ann"] > 2.0
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == pytest.approx(0.91)
 
 

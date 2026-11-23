@@ -149,6 +149,7 @@ from pathlib import Path
 import random
 import statistics
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety, Provenance & Governance Constants
@@ -205,7 +206,7 @@ HL_OUTCOME_TAKER_BP: float = 4.5
 HL_OUTCOME_MAKER_BP: float = 1.5
 
 # Quantitative Certification & Time Constants
-FIRM_REGISTRY_TRIALS: int = 320                 # Read-only mirror of apex/trials.py REGISTRY_TRIALS
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS                 # Read-only mirror of apex/trials.py REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91                        # docs/GROUND_TRUTH.md §5
 EULER_GAMMA: float = 0.5772156649015329
 DAYS_PER_YEAR: float = 365.0

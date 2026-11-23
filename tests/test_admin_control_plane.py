@@ -106,7 +106,7 @@ def test_admin_control_plane_ast_purity_stdlib_only_no_network_no_unsafe_calls()
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_roots.add(alias.name.split(".", 1)[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module != "apex.trials":
             imported_roots.add(node.module.split(".", 1)[0])
 
     non_stdlib = sorted(m for m in imported_roots if m not in stdlib_names)

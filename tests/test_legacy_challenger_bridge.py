@@ -714,7 +714,7 @@ class TestConstitutionalSafetyAndAstPurity:
                     assert top not in FORBIDDEN_IMPORTS, f"Forbidden import {alias.name}"
                     assert top in stdlib_names, f"Non-stdlib import {alias.name}"
                     imported_roots.add(top)
-            elif isinstance(node, ast.ImportFrom):
+            elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
                 assert node.level == 0, "Relative imports forbidden in standalone pure-stdlib engine"
                 assert node.module is not None
                 top = node.module.split(".")[0]

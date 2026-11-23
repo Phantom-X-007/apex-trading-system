@@ -145,6 +145,7 @@ import random
 import re
 import statistics
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # 0. Constitutional Safety, Venue & Research Constants
@@ -179,7 +180,7 @@ VALID_EVENT_TYPES: Tuple[str, ...] = (
 )
 
 # Firm-wide statistical discipline constants (docs/GROUND_TRUTH.md §5)
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 EULER_GAMMA: float = 0.5772156649015329
 DAYS_PER_YEAR: float = 365.0

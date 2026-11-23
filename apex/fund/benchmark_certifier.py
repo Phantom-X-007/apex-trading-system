@@ -36,6 +36,7 @@ import json
 import math
 import statistics
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # --------------------------------------------------------------------------- Constants
 EXECUTION_MODE_GUARD: str = "PAPER_SHADOW_ONLY"
@@ -44,7 +45,7 @@ CERTIFICATION_DOMAIN_TAG: str = "APEX_WAVE11_BENCHMARK_CERT_V1"
 PREVIEW_MODE_TAG: str = "OFFLINE_CERTIFICATION_PREVIEW"
 
 ANNUALIZATION_PERIODS_CRYPTO: int = 365
-DEFAULT_FIRM_TRIALS: int = 320  # Matches apex/trials.py REGISTRY_TRIALS without external import
+DEFAULT_FIRM_TRIALS: int = REGISTRY_TRIALS  # Matches apex/trials.py REGISTRY_TRIALS without external import
 DEFAULT_FIRM_SR_SD: float = 0.91  # Matches apex/hl_edge.py FIRM_SR_SD (GROUND_TRUTH.md §5)
 EULER_GAMMA: float = 0.5772156649015329
 

@@ -34,10 +34,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import numpy as np
 from scipy import stats
 
-try:
-    from apex.trials import REGISTRY_TRIALS as _REGISTRY_TRIALS
-except Exception:  # pragma: no cover - standalone import fallback
-    _REGISTRY_TRIALS = 320
+from apex.trials import REGISTRY_TRIALS as _REGISTRY_TRIALS
 
 # Read-only firm constants aligned with docs/GROUND_TRUTH.md §5 and apex/hl_edge.py.
 REGISTRY_TRIALS: int = int(_REGISTRY_TRIALS)

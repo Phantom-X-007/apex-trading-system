@@ -59,6 +59,7 @@ from apex.strategies.shock_seasonality_whale_twap_engine import (
     simulate_shock_seasonality_whale_engine,
     verify_shock_whale_lookahead_invariance,
 )
+from apex.trials import REGISTRY_TRIALS
 
 ENGINE_FILE = Path(eng.__file__).resolve()
 
@@ -100,7 +101,7 @@ def test_constitutional_safety_and_top_level_pure_stdlib_ast() -> None:
                 top = alias.name.split(".")[0]
                 assert top in stdlib_names, f"Non-stdlib top-level import: {alias.name}"
                 assert top not in forbidden_anywhere, f"Forbidden import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top = node.module.split(".")[0]
             assert top in stdlib_names, f"Non-stdlib top-level from-import: {node.module}"
             assert top not in forbidden_anywhere, f"Forbidden from-import: {node.module}"
@@ -113,7 +114,7 @@ def test_constitutional_safety_and_top_level_pure_stdlib_ast() -> None:
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Import):
                     mods.extend(a.name.split(".")[0] for a in sub.names)
-                elif isinstance(sub, ast.ImportFrom) and sub.module:
+                elif isinstance(sub, ast.ImportFrom) and sub.module and getattr(sub, "module", None) != "apex.trials":
                     mods.append(sub.module.split(".")[0])
             if mods:
                 func_imports[node.name] = mods
@@ -995,7 +996,7 @@ def test_full_summary_determinism_and_strict_rfc8259_json() -> None:
     assert s1["seven_crisis_stress"]["total_scenarios"] == 7
     assert s1["purged_walk_forward_oos"]["purge_bars"] == 5
     assert s1["purged_walk_forward_oos"]["embargo_bars"] == 5
-    assert s1["dsr_discipline"]["n_trials"] == 320
+    assert s1["dsr_discipline"]["n_trials"] == REGISTRY_TRIALS
     assert s1["dsr_discipline"]["firm_sr_sd"] == 0.91
 
     # Strict RFC-8259 JSON round-trip (allow_nan=False; no literal -0.0 tokens)

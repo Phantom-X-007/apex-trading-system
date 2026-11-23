@@ -145,6 +145,7 @@ import math
 import random
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety, Provenance & Venue Constants
@@ -161,7 +162,7 @@ ENGINE_ID: str = "mt5_macro_fx_commodities_engine"
 ENGINE_VERSION: str = "WAVE17_ENGINE1_V1"
 VENUE_ID: str = "icmarkets_mt5_raw_spread"
 
-FIRM_REGISTRY_TRIALS: int = 320  # Mirror of APEX firm registry count (GROUND_TRUTH §5)
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS  # Mirror of APEX firm registry count (GROUND_TRUTH §5)
 FIRM_SR_SD: float = 0.91         # Cross-trial Sharpe SD (GROUND_TRUTH §5)
 EULER_GAMMA: float = 0.5772156649015329
 

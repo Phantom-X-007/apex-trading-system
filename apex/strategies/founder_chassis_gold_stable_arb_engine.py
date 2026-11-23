@@ -159,6 +159,7 @@ from pathlib import Path
 import random
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # 0. Constitutional Safety, Honesty & Institutional Benchmark Constants
@@ -181,7 +182,7 @@ MS_PER_HOUR: int = 3_600_000
 MS_PER_DAY: int = 86_400_000
 
 # Firm-wide statistical skepticism constants (docs/GROUND_TRUTH.md §5)
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 EULER_GAMMA: float = 0.5772156649015329
 

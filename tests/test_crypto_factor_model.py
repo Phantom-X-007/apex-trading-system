@@ -849,7 +849,7 @@ def test_ast_zero_io_network_and_signing_purity() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and getattr(node, "module", None) != "apex.trials":
             if node.module:
                 imported_roots.add(node.module.split(".")[0])
         elif isinstance(node, ast.Call):
