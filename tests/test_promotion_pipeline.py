@@ -38,6 +38,7 @@ from apex.validation.promotion_pipeline import (
     render_scorecard_markdown,
     run_lookahead_shuffling_gate,
 )
+from apex.trials import REGISTRY_TRIALS
 
 
 # --------------------------------------------------------------------------- helpers / synthetic fixtures
@@ -477,7 +478,7 @@ class TestVerdictStateMachineAndScorecard:
         assert gov["auto_registered"] is False
         assert gov["live_promotion_authorized"] is False
         assert gov["registry_trials_reference"] == REGISTRY_TRIALS
-        assert gov["n_trials_evaluated"] == 320
+        assert gov["n_trials_evaluated"] == REGISTRY_TRIALS
 
         # JSON serialization must be strictly valid without NaN/Inf
         serialized = json.dumps(scorecard, allow_nan=False)

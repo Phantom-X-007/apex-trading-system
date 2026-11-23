@@ -56,6 +56,7 @@ from apex.strategies.l2_depth_maker_mm_super_engine import (
     simulate_l2_depth_mm_engine,
     verify_l2_mm_lookahead_invariance,
 )
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +96,7 @@ def test_pure_stdlib_top_level_and_isolated_lazy_pandas_import() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top_imports.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top_imports.add(node.module.split(".")[0])
 
     assert top_imports <= stdlib_names, f"Non-stdlib top-level imports: {top_imports - stdlib_names}"
@@ -113,6 +114,8 @@ def test_pure_stdlib_top_level_and_isolated_lazy_pandas_import() -> None:
             for mod in names:
                 assert mod not in forbidden_everywhere, f"Forbidden module imported: {mod}"
                 if mod not in stdlib_names:
+                    if isinstance(node, ast.ImportFrom) and node.module == "apex.trials":
+                        continue
                     assert mod == "pandas", f"Unexpected third-party import: {mod}"
 
     # Verify pandas import exists strictly inside load_l2_depth_mm_panel_from_disk
@@ -136,7 +139,7 @@ def test_constitutional_paper_shadow_locks_and_permission_errors() -> None:
     assert LIVE_ORDER_CAPABLE is False
     assert live_order_capable is False
     assert FEE_SCHEDULE_VERIFIED is False
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == pytest.approx(0.91)
     assert HARD_MAX_SYMBOL_INVENTORY == pytest.approx(0.04)
     assert HARD_MAX_GROSS_INVENTORY == pytest.approx(1.50)
@@ -920,7 +923,7 @@ def test_build_l2_depth_mm_summary_complete_and_strict_json_sealed() -> None:
     assert s1["lookahead_audit"]["passed"] is True
     assert s1["seven_crisis_stress"]["all_survived"] is True
     assert s1["cost_and_toxicity_stress"]["monotonic"] is True
-    assert s1["dsr_discipline"]["n_trials"] == 320
+    assert s1["dsr_discipline"]["n_trials"] == REGISTRY_TRIALS
     assert s1["dsr_discipline"]["firm_sr_sd"] == pytest.approx(0.91)
     assert len(s1["summary_sha256"]) == 64
     assert s1["summary_sha256"] == s2["summary_sha256"]

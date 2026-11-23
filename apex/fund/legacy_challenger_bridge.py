@@ -175,6 +175,7 @@ import json
 import math
 import random
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety & Domain Constants
@@ -205,7 +206,7 @@ HOUR_MS: int = 3_600_000
 MAX_DATA_AGE_MS: int = 48 * HOUR_MS          # 48h per docs/GROUND_TRUTH.md §2
 MAX_CLOCK_SKEW_MS: int = 5_000               # 5s per AGENTS.md §1 Pillar 9 & §4
 ANNUALIZATION_DAYS: float = 365.0
-FIRM_REGISTRY_TRIALS: int = 320              # read-only mirror of apex/trials.py
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS              # read-only mirror of apex/trials.py
 FIRM_SR_SD: float = 0.91                     # docs/GROUND_TRUTH.md §5
 C283_RETURN_TOLERANCE: float = 0.10          # HL_EDGE §112: shadow >= fixed - 0.10*|fixed|
 

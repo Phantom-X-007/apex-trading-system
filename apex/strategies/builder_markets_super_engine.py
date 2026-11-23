@@ -142,6 +142,7 @@ import math
 from pathlib import Path
 import random
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # 0. Constitutional Safety, Mode & Benchmark Constants
@@ -199,7 +200,7 @@ COMMON_SPLIT_RATIOS: Tuple[Tuple[int, int], ...] = (
 )
 
 # Statistical Skepticism & Institutional Certification Constants
-FIRM_REGISTRY_TRIALS: int = 320
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91
 EULER_GAMMA: float = 0.5772156649015329
 DAYS_PER_YEAR: float = 365.0

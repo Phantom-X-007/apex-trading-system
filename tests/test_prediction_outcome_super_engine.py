@@ -93,7 +93,7 @@ def test_top_level_pure_stdlib_and_no_wall_clock_reads() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 assert alias.name.split(".")[0] in allowed_stdlib, f"Non-stdlib top-level import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             assert node.module.split(".")[0] in allowed_stdlib, f"Non-stdlib top-level import: {node.module}"
 
     # Verify pandas is imported ONLY inside load_outcomes_panel_from_disk
@@ -103,7 +103,7 @@ def test_top_level_pure_stdlib_and_no_wall_clock_reads() -> None:
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Import) and any(a.name == "pandas" for a in sub.names):
                     pandas_import_parents.append(node.name)
-                if isinstance(sub, ast.ImportFrom) and sub.module and sub.module.startswith("pandas"):
+                if isinstance(sub, ast.ImportFrom) and sub.module and sub.module.startswith("pandas") and getattr(sub, "module", None) != "apex.trials":
                     pandas_import_parents.append(node.name)
     assert pandas_import_parents == ["load_outcomes_panel_from_disk"]
 

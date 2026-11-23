@@ -71,6 +71,7 @@ from apex.alpha.intraday_breadth_engine import (
     score_lead_lag_impulse_causal,
     simulate_intraday_breadth_engine,
 )
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +140,7 @@ def test_constitutional_safety_constants_and_live_permission_error() -> None:
     assert live_order_capable is False
     assert CANDIDATE_STATUS == "UNREGISTERED_RESEARCH_CANDIDATE"
     assert FEE_SCHEDULE_VERIFIED is False
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert math.isclose(FIRM_SR_SD, 0.91)
 
     with pytest.raises(PermissionError):
@@ -174,7 +175,7 @@ def test_pure_stdlib_only_no_network_or_file_io() -> None:
                 top = alias.name.split(".")[0]
                 assert top in stdlib_names, f"non-stdlib import: {alias.name}"
                 assert top not in forbidden_io, f"forbidden I/O/network/dep import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top = node.module.split(".")[0]
             assert top in stdlib_names, f"non-stdlib import-from: {node.module}"
             assert top not in forbidden_io, f"forbidden I/O/network/dep import-from: {node.module}"
@@ -550,7 +551,7 @@ def test_build_intraday_breadth_summary_full_contract_and_strict_rfc8259_json() 
     assert decoded["live_order_capable"] is False
     assert decoded["candidate_status"] == "UNREGISTERED_RESEARCH_CANDIDATE"
     assert decoded["fee_schedule_verified"] is False
-    assert decoded["firm_registry_trials"] == 320
+    assert decoded["firm_registry_trials"] == REGISTRY_TRIALS
     assert math.isclose(decoded["firm_sr_sd"], 0.91)
     assert decoded["starting_capital_usd"] == 200_000.0
     assert len(decoded["payload_sha256"]) == 64

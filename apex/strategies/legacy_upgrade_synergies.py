@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +53,7 @@ PILOT_MAX_GROSS: float = 2.0
 PILOT_MAX_NET: float = 0.25
 PILOT_MAX_DD: float = 0.10
 
-FIRM_REGISTRY_TRIALS: int = 320  # read-only mirror of apex/trials.py:REGISTRY_TRIALS
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS  # read-only mirror of apex/trials.py:REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91         # docs/GROUND_TRUTH.md §5
 EULER_GAMMA: float = 0.5772156649015329
 _EPS: float = 1e-12

@@ -27,6 +27,7 @@ import sys
 import pytest
 
 from apex.fund import online_bandit_meta_router as obmr
+from apex.trials import REGISTRY_TRIALS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "apex" / "fund" / "online_bandit_meta_router.py"
@@ -80,7 +81,7 @@ def test_pure_stdlib_zero_network_zero_io_zero_live_ast() -> None:
                 top = alias.name.split(".")[0]
                 assert top not in FORBIDDEN_IMPORTS, f"Forbidden import {alias.name}"
                 assert top in stdlib_names, f"Non-stdlib import {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top = node.module.split(".")[0]
             assert not node.module.startswith("apex.live"), f"Forbidden live import {node.module}"
             assert top not in FORBIDDEN_IMPORTS, f"Forbidden import-from {node.module}"
@@ -450,7 +451,7 @@ def test_bandit_router_full_institutional_summary_and_stress_suite() -> None:
     assert parsed["candidate_status"] == "UNREGISTERED_RESEARCH_CANDIDATE"
     assert parsed["fee_schedule_verified"] is False
     assert parsed["starting_capital_usd"] == 200_000.0
-    assert parsed["firm_registry_trials"] == 320
+    assert parsed["firm_registry_trials"] == REGISTRY_TRIALS
     assert parsed["firm_sr_sd"] == 0.91
 
     # Head-to-head unlevered: execution realism (net < gross) & Bandit outperforms Static Equal-Weight

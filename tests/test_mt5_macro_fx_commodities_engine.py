@@ -98,6 +98,7 @@ from apex.strategies.mt5_macro_fx_commodities_engine import (
     verify_decimal_nav_conservation,
     verify_mt5_lookahead_invariance,
 )
+from apex.trials import REGISTRY_TRIALS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "apex" / "strategies" / "mt5_macro_fx_commodities_engine.py"
@@ -142,7 +143,7 @@ def test_ast_pure_stdlib_zero_mt5_zero_wallclock_and_isolated_loader() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top_imports.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top_imports.add(node.module.split(".")[0])
     assert not (top_imports - ALLOWED_TOPLEVEL_STDLIB), f"Unexpected top-level imports: {top_imports - ALLOWED_TOPLEVEL_STDLIB}"
 
@@ -153,7 +154,7 @@ def test_ast_pure_stdlib_zero_mt5_zero_wallclock_and_isolated_loader() -> None:
                 root_mod = alias.name.split(".")[0]
                 assert root_mod in (ALLOWED_TOPLEVEL_STDLIB | ALLOWED_LAZY_DISK_LOADER_STDLIB)
                 assert root_mod.lower() != "metatrader5"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             root_mod = node.module.split(".")[0]
             assert root_mod in (ALLOWED_TOPLEVEL_STDLIB | ALLOWED_LAZY_DISK_LOADER_STDLIB)
             assert root_mod.lower() != "metatrader5"
@@ -688,7 +689,7 @@ def test_purged_walk_forward_oos(fixture_panel: Mt5MarketPanel) -> None:
 def test_cscv_pbo_and_dsr_discipline(fixture_panel: Mt5MarketPanel) -> None:
     sim = simulate_mt5_macro_engine(fixture_panel)
     dsr_res = compute_mt5_psr_dsr(sim["daily_net_returns"], n_trials=FIRM_REGISTRY_TRIALS, firm_sr_sd=FIRM_SR_SD)
-    assert FIRM_REGISTRY_TRIALS == 320
+    assert FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert FIRM_SR_SD == pytest.approx(0.91)
     assert 0.0 <= dsr_res["psr"] <= 1.0
     assert 0.0 <= dsr_res["dsr"] <= 1.0

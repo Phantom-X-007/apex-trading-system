@@ -152,6 +152,7 @@ import json
 import math
 import random
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from apex.trials import REGISTRY_TRIALS
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety & Domain Constants
@@ -168,7 +169,7 @@ PROVENANCE_PAPER_SHADOW: str = "PAPER_SHADOW_ONLY"
 PROVENANCE_TESTNET_DEMO: str = "TESTNET_DEMO"
 PROVENANCE_LIVE_FORWARD_ON_DISK: str = "LIVE_FORWARD_ON_DISK"
 
-FIRM_REGISTRY_TRIALS: int = 320  # read-only mirror of apex/trials.py
+FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS  # read-only mirror of apex/trials.py
 FIRM_SR_SD: float = 0.91         # docs/GROUND_TRUTH.md §5
 DAYS_PER_YEAR: float = 365.0
 

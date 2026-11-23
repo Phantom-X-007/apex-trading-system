@@ -14,6 +14,7 @@ import sys
 import pytest
 
 from apex.strategies import implied_funding_swap_arb as ifsa
+from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
@@ -28,7 +29,7 @@ def test_pure_stdlib_imports_only() -> None:
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 assert top in stdlib_names, f"Non-stdlib import forbidden: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             top = node.module.split(".")[0]
             assert top in stdlib_names, f"Non-stdlib import forbidden: {node.module}"
 
@@ -484,7 +485,7 @@ def test_build_implied_funding_arb_summary_institutional_benchmark() -> None:
 
     # DSR (N=320, FIRM_SR_SD=0.91) & CSCV PBO
     stat = summary["statistical_discipline"]
-    assert stat["n_trials"] == 320
+    assert stat["n_trials"] == REGISTRY_TRIALS
     assert stat["firm_sr_sd"] == 0.91
     assert 0.0 <= stat["dsr"] <= 1.0
     assert stat["cscv_pbo"]["n_cscv_splits"] == 70

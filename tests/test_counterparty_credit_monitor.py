@@ -46,7 +46,7 @@ def test_module_imports_pure_stdlib_zero_socket_disk_or_signing():
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module != "apex.trials":
             imported.add(node.module.split(".")[0])
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "open":

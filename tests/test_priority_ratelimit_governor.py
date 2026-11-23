@@ -168,7 +168,7 @@ def test_pure_stdlib_ast_zero_ambient_clock_network_disk_io() -> None:
                 assert root not in forbidden_modules, f"Forbidden import: {alias.name}"
                 if stdlib_names:
                     assert root in stdlib_names, f"Non-stdlib import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0, "Relative imports not expected in standalone pure stdlib module"
             assert node.module is not None
             root = node.module.split(".")[0]

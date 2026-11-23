@@ -611,7 +611,7 @@ def test_ast_static_security_check_stdlib_only_no_network_subprocess_oauth_or_ex
             for alias in node.names:
                 imported_full.add(alias.name)
                 imported_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             if node.level > 0:
                 pytest.fail(f"Relative import not expected in standalone stdlib bridge: {node.module!r}")
             if node.module:

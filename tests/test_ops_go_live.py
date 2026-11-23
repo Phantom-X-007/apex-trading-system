@@ -29,7 +29,13 @@ from apex import ops_go_live as GL
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _seed_minimal_passing_repo(root: Path, *, with_ledger: bool = True, with_fresh_data: bool = True) -> None:
+def _seed_minimal_passing_repo(
+    root: Path,
+    *,
+    with_ledger: bool = True,
+    with_fresh_data: bool = True,
+    with_readiness: bool = True,
+) -> None:
     """Populate a clean temp directory with minimal valid non-secret APEX files so all 9 technical gates pass."""
     files = {
         ".gitignore": "/state/\n.env\n.env.*\n*.key\n*.pem\n",
@@ -140,6 +146,33 @@ def _seed_minimal_passing_repo(root: Path, *, with_ledger: bool = True, with_fre
         d1.mkdir(parents=True, exist_ok=True)
         (d1 / "BTC.parquet").write_bytes(b"PAR1mock")
 
+    if with_readiness:
+        mn_dir = root / "state" / "mainnet"
+        mn_dir.mkdir(parents=True, exist_ok=True)
+        (mn_dir / "readiness.json").write_text(
+            json.dumps(
+                {
+                    "ran": "2026-11-23T06:00:00Z",
+                    "ready": False,
+                    "cap_usd": 5000.0,
+                    "items": [
+                        {"key": "limits", "ok": True, "label": "Limits set"},
+                        {"key": "address", "ok": True, "label": "Account address entered"},
+                        {"key": "agent", "ok": True, "label": "API wallet entered"},
+                        {"key": "launcher", "ok": True, "label": "Key launcher in place"},
+                        {"key": "clock", "ok": True, "label": "Clock synced"},
+                        {"key": "testnet", "ok": True, "label": "Testnet healthy"},
+                        {"key": "approved", "ok": True, "label": "Owner-approved shares"},
+                        {"key": "dry_run", "ok": True, "label": "Dry run fresh"},
+                        {"key": "halt", "ok": True, "label": "No HALT or FLATTEN"},
+                        {"key": "host", "ok": True, "label": "Unique host id"},
+                        {"key": "armed", "ok": False, "label": "Armed by the owner"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
 
 def test_clean_temp_dir_zero_crashes_and_all_10_gates_present(tmp_path):
     report = GL.run_go_live_readiness(tmp_path)
@@ -153,11 +186,11 @@ def test_clean_temp_dir_zero_crashes_and_all_10_gates_present(tmp_path):
         assert isinstance(g["blocking"], bool)
 
     signoff = next(g for g in gates if g["id"] == "owner_signoff_gate")
-    assert signoff["status"] == "WARN"
-    assert signoff["plain_english"] == GL.OWNER_SIGNOFF_PLAIN_ENGLISH
+    # Empty checkout lacks state/mainnet/readiness.json -> MUST BLOCK (never inflate score!)
+    assert signoff["status"] == "BLOCK"
     assert report["owner_signoff_required"] is True
-    assert report["verdict"] == GL.VERDICT_BLOCKED  # empty dir lacks core OMS/risk/recovery files
-    assert 0.0 <= report["readiness_score_pct"] <= 95.0
+    assert report["verdict"] == GL.VERDICT_BLOCKED
+    assert 0.0 <= report["readiness_score_pct"] <= 45.0
 
     # Strict JSON serializability
     encoded = json.dumps(report)
@@ -165,13 +198,53 @@ def test_clean_temp_dir_zero_crashes_and_all_10_gates_present(tmp_path):
     assert decoded["gate_counts"]["total"] == 10
 
 
+def test_empty_checkout_with_code_only_blocks_honestly_and_caps_score(tmp_path):
+    """Regression: a clean git checkout with NO ledger, NO data/hl, and NO readiness.json
+    MUST return verdict='BLOCKED' with >= 3 blocking gates and score <= 45.0% (never 85%!)."""
+    _seed_minimal_passing_repo(tmp_path, with_ledger=False, with_fresh_data=False, with_readiness=False)
+    rep = GL.run_go_live_readiness(tmp_path)
+    by_id = {g["id"]: g for g in rep["gates"]}
+    assert by_id["ledger_integrity"]["status"] == "BLOCK"
+    assert by_id["recorder_and_data_freshness"]["status"] == "BLOCK"
+    assert by_id["owner_signoff_gate"]["status"] == "BLOCK"
+    assert rep["verdict"] == GL.VERDICT_BLOCKED
+    assert rep["readiness_score_pct"] <= 45.0
+
+
+def test_readiness_json_red_items_block_owner_signoff_gate(tmp_path):
+    """Any failing non-armed item in state/mainnet/readiness.json MUST BLOCK go-live readiness."""
+    _seed_minimal_passing_repo(tmp_path, with_ledger=True, with_fresh_data=True, with_readiness=False)
+    mn_dir = tmp_path / "state" / "mainnet"
+    mn_dir.mkdir(parents=True, exist_ok=True)
+    (mn_dir / "readiness.json").write_text(
+        json.dumps(
+            {
+                "ran": "2026-11-23T06:08:41Z",
+                "ready": False,
+                "items": [
+                    {"key": "limits", "ok": True, "label": "Limits set"},
+                    {"key": "address", "ok": False, "label": "Account address entered"},
+                    {"key": "dry_run", "ok": False, "label": "Dry run stale"},
+                    {"key": "armed", "ok": False, "label": "Armed by the owner"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = GL.run_go_live_readiness(tmp_path)
+    g10 = next(g for g in rep["gates"] if g["id"] == "owner_signoff_gate")
+    assert g10["status"] == "BLOCK"
+    assert set(g10["evidence"]["red_items"]) == {"address", "dry_run"}
+    assert rep["verdict"] == GL.VERDICT_BLOCKED
+    assert rep["readiness_score_pct"] <= 45.0
+
+
 def test_repo_root_passes_code_gates_and_never_auto_passes_owner_signoff():
     report = GL.run_go_live_readiness(REPO_ROOT)
     by_id = {g["id"]: g for g in report["gates"]}
 
     assert len(by_id) == 10
-    assert report["blockers"] == []
-    assert report["verdict"] in (GL.VERDICT_ATTENTION, GL.VERDICT_READY)
+    assert report["verdict"] in (GL.VERDICT_BLOCKED, GL.VERDICT_ATTENTION, GL.VERDICT_READY)
     if (REPO_ROOT / "apex" / "security_audit.py").is_file():
         assert by_id["security_posture"]["status"] in ("PASS", "WARN")
     else:
@@ -186,7 +259,7 @@ def test_repo_root_passes_code_gates_and_never_auto_passes_owner_signoff():
     ):
         assert by_id[code_gate]["status"] == "PASS", f"{code_gate} unexpectedly {by_id[code_gate]}"
 
-    assert by_id["owner_signoff_gate"]["status"] == "WARN"
+    assert by_id["owner_signoff_gate"]["status"] in ("WARN", "BLOCK")
     assert report["owner_signoff_required"] is True
     assert report["readiness_score_pct"] <= 95.0
 
@@ -405,12 +478,18 @@ def test_zero_secret_file_reads_with_poison_sentinels(tmp_path, monkeypatch):
 
 def test_stale_recorder_data_reports_warn(tmp_path):
     _seed_minimal_passing_repo(tmp_path, with_ledger=True, with_fresh_data=True)
-    future_now = datetime.now(timezone.utc) + timedelta(hours=72)
-    rep = GL.run_go_live_readiness(tmp_path, now_utc=future_now)
+    warn_now = datetime.now(timezone.utc) + timedelta(hours=30)
+    rep = GL.run_go_live_readiness(tmp_path, now_utc=warn_now)
     g9 = next(g for g in rep["gates"] if g["id"] == "recorder_and_data_freshness")
     assert g9["status"] == "WARN"
     assert g9["evidence"]["mode"] == "stale_data"
-    assert g9["evidence"]["latest_age_h"] >= 70.0
+    assert g9["evidence"]["latest_age_h"] >= 29.0
+
+    block_now = datetime.now(timezone.utc) + timedelta(hours=72)
+    rep_b = GL.run_go_live_readiness(tmp_path, now_utc=block_now)
+    g9_b = next(g for g in rep_b["gates"] if g["id"] == "recorder_and_data_freshness")
+    assert g9_b["status"] == "BLOCK"
+    assert rep_b["verdict"] == GL.VERDICT_BLOCKED
 
 
 def test_cli_json_and_exit_codes(tmp_path, capsys):
@@ -448,7 +527,7 @@ def test_cli_json_and_exit_codes(tmp_path, capsys):
         timeout=20,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode in (0, 2), proc.stderr
     sub_report = json.loads(proc.stdout)
     assert len(sub_report["gates"]) == 10
     assert sub_report["owner_signoff_required"] is True

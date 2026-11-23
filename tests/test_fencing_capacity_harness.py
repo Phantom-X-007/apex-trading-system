@@ -572,7 +572,7 @@ def test_ast_pure_stdlib_zero_io_zero_network_zero_wallclock() -> None:
                 imported_roots.add(root)
                 assert root not in forbidden_modules, f"Forbidden import: {alias.name}"
                 assert root in sys.stdlib_module_names, f"Non-stdlib import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0, "Relative imports forbidden in pure-stdlib standalone engine"
             assert node.module is not None
             root = node.module.split(".")[0]

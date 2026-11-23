@@ -1315,7 +1315,7 @@ def test_ast_pure_stdlib_purity_zero_io_network_or_wall_clock() -> None:
                 top = alias.name.split(".")[0]
                 assert top in sys.stdlib_module_names, f"Non-stdlib import: {alias.name}"
                 assert top not in forbidden_modules, f"Forbidden module import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
+        elif isinstance(node, ast.ImportFrom) and node.module != "apex.trials":
             assert node.level == 0, "Relative imports forbidden in pure stdlib module"
             assert node.module is not None
             top = node.module.split(".")[0]

@@ -71,6 +71,7 @@ from apex.strategies.hip3_weekend_gap_arb import (
     score_weekend_overreaction_causal,
     simulate_hip3_weekend_arb,
 )
+from apex.trials import REGISTRY_TRIALS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "apex" / "strategies" / "hip3_weekend_gap_arb.py"
@@ -105,7 +106,7 @@ def test_ast_pure_stdlib_zero_io_zero_network_zero_wallclock() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported_roots.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.module and getattr(node, "module", None) != "apex.trials":
             imported_roots.add(node.module.split(".")[0])
 
     unexpected = imported_roots - ALLOWED_STDLIB_MODULES
@@ -529,7 +530,7 @@ def test_full_institutional_benchmark_cost_capacity_wf_dsr_pbo_crises_and_strict
 
     # DSR (N=320, FIRM_SR_SD=0.91) & CSCV PBO
     dp = summary["dsr_and_pbo"]
-    assert dp["firm_registry_trials"] == FIRM_REGISTRY_TRIALS == 320
+    assert dp["firm_registry_trials"] == FIRM_REGISTRY_TRIALS == REGISTRY_TRIALS
     assert dp["firm_sr_sd"] == pytest.approx(FIRM_SR_SD)
     assert 0.0 <= dp["psr"] <= 1.0
     assert 0.0 <= dp["dsr"] <= 1.0

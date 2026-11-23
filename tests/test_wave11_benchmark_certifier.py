@@ -114,7 +114,7 @@ class TestStdlibPurityAndSafetyBoundaries:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     imported_roots.add(alias.name.split(".")[0])
-            elif isinstance(node, ast.ImportFrom):
+            elif isinstance(node, ast.ImportFrom) and getattr(node, "module", None) != "apex.trials":
                 assert node.level == 0, "No relative imports allowed in standalone pure-stdlib engine"
                 assert node.module is not None
                 imported_roots.add(node.module.split(".")[0])

@@ -728,10 +728,10 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
             id="ledger_integrity",
             category="Evidence & Accounting",
             title="Tamper-Evident Ledger, Fills Chaining & Pilot Registration",
-            status="WARN",
+            status="BLOCK",
             plain_english=(
-                "state/ledger/ledger.jsonl not present (clean CI checkout or uninitialized ledger); "
-                "pilot_core registration and fills.json chaining cannot be confirmed here."
+                "state/ledger/ledger.jsonl absent — no verified forward track record, "
+                "pilot_core registration, or fills.json chaining present on this host."
             ),
             evidence={
                 "ledger_exists": False,
@@ -742,7 +742,7 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
                 "ledger_code_present": ledger_code_ok,
             },
             remediation="On the primary host, run `python -m apex.fund.ledger register-pilot` and `python -m apex.fund.ledger fills-on`.",
-            blocking=False,
+            blocking=True,
         )
 
     txt = _safe_read_text(ledger_file, root, max_bytes=20_000_000)
@@ -1554,11 +1554,11 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
             id="recorder_and_data_freshness",
             category="Market Data",
             title="Recorder & Market Data Freshness (Non-Secret Metadata)",
-            status="WARN",
-            plain_english="data/hl directory absent (empty-checkout CI mode); market data freshness not verifiable here.",
-            evidence={"mode": "empty_checkout_ci", "data_hl_exists": False, "file_count": 0},
+            status="BLOCK",
+            plain_english="data/hl directory absent — no live market data present on this host.",
+            evidence={"mode": "missing_data", "data_hl_exists": False, "file_count": 0},
             remediation="On the live trading host, verify `apex.hl_recorder` is running and `data/hl` updates continuously.",
-            blocking=False,
+            blocking=True,
         )
 
     file_count = 0
@@ -1591,21 +1591,22 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
             id="recorder_and_data_freshness",
             category="Market Data",
             title="Recorder & Market Data Freshness (Non-Secret Metadata)",
-            status="WARN",
-            plain_english="data/hl exists but holds zero non-secret market-data files (empty-checkout CI mode).",
+            status="BLOCK",
+            plain_english="data/hl exists but holds zero non-secret market-data files.",
             evidence={
-                "mode": "empty_checkout_ci",
+                "mode": "empty_data",
                 "data_hl_exists": True,
                 "file_count": 0,
                 "skipped_secret_paths": skipped_secret_paths,
             },
             remediation="Populate data/hl or start apex.hl_recorder before T-24h parity checks.",
-            blocking=False,
+            blocking=True,
         )
 
     age_h = max(0.0, (now_utc.timestamp() - latest_mtime) / 3600.0)
     latest_iso = datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat(timespec="seconds")
     fresh = age_h <= DATA_FRESHNESS_MAX_AGE_H
+    hard_stale = age_h > (DATA_FRESHNESS_MAX_AGE_H * 2.0)
 
     evidence = {
         "mode": "live_fresh" if fresh else "stale_data",
@@ -1619,6 +1620,17 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
         "skipped_secret_paths": skipped_secret_paths,
     }
 
+    if hard_stale:
+        return GateCheck(
+            id="recorder_and_data_freshness",
+            category="Market Data",
+            title="Recorder & Market Data Freshness (Non-Secret Metadata)",
+            status="BLOCK",
+            plain_english=f"Latest non-secret data/hl file is {age_h:.1f}h old (exceeds 48h fail-closed cutoff).",
+            evidence=evidence,
+            remediation="Check `apex.hl_recorder` and `scripts/fund_tick.py` liveness via `python -m apex.ops_audit`.",
+            blocking=True,
+        )
     if not fresh:
         return GateCheck(
             id="recorder_and_data_freshness",
@@ -1645,24 +1657,124 @@ def _gate_9_recorder_and_data_freshness(root: Path, now_utc: datetime) -> GateCh
 
 # ------------------------------------------------------------------------------------------------ Gate 10: owner_signoff_gate
 def _gate_10_owner_signoff(root: Path) -> GateCheck:
-    """Permanent human-in-the-loop governance gate: NEVER returns PASS."""
-    del root  # Intentionally invariant regardless of local files
+    """Host mainnet readiness + permanent human-in-the-loop governance gate: NEVER returns PASS.
+
+    Reads non-secret ``state/mainnet/readiness.json`` (only safe boolean/label fields, never
+    addresses or secrets). Blocks whenever ``readiness.json`` is missing, malformed, or carries
+    any failing non-``armed`` pre-flight check. Even when every technical readiness check is green,
+    returns ``WARN`` so automated software can NEVER clear live trading without owner sign-off.
+    """
+    readiness_path = root / "state" / "mainnet" / "readiness.json"
+    raw = _safe_read_text(readiness_path, root)
+    base_evidence: Dict[str, Any] = {
+        "auto_arm_allowed": False,
+        "human_signoff_required": True,
+        "readiness_json_present": False,
+        "readiness_ready": False,
+        "red_items": [],
+        "required_actions": [
+            "Review docs/GO_LIVE_READINESS_PLAYBOOK.md (T-72h through T-0h)",
+            "Confirm legal/entity clearance & trade-only API wallet on Hyperliquid",
+            "Run `python -m apex.live.mainnet --check` and `--dry-run` on target host",
+            "Explicitly arm in APEX Terminal with typed phrase `ARM MAINNET $<cap>`",
+        ],
+    }
+    if raw is None:
+        return GateCheck(
+            id="owner_signoff_gate",
+            category="Human Governance",
+            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
+            status="BLOCK",
+            plain_english="state/mainnet/readiness.json absent — mainnet pre-flight has not been run on this host.",
+            evidence=base_evidence,
+            remediation="Run `python -m apex.live.mainnet --check` on the trading host to generate state/mainnet/readiness.json.",
+            blocking=True,
+        )
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        base_evidence["readiness_json_present"] = True
+        base_evidence["parse_error"] = True
+        return GateCheck(
+            id="owner_signoff_gate",
+            category="Human Governance",
+            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
+            status="BLOCK",
+            plain_english="state/mainnet/readiness.json is malformed JSON — fail-closed.",
+            evidence=base_evidence,
+            remediation="Re-run `python -m apex.live.mainnet --check` to regenerate valid readiness.json.",
+            blocking=True,
+        )
+    if not isinstance(parsed, dict):
+        base_evidence["readiness_json_present"] = True
+        base_evidence["parse_error"] = True
+        return GateCheck(
+            id="owner_signoff_gate",
+            category="Human Governance",
+            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
+            status="BLOCK",
+            plain_english="state/mainnet/readiness.json has invalid structure — fail-closed.",
+            evidence=base_evidence,
+            remediation="Re-run `python -m apex.live.mainnet --check` to regenerate valid readiness.json.",
+            blocking=True,
+        )
+
+    items = parsed.get("items")
+    if not isinstance(items, list) or not items:
+        base_evidence["readiness_json_present"] = True
+        return GateCheck(
+            id="owner_signoff_gate",
+            category="Human Governance",
+            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
+            status="BLOCK",
+            plain_english="state/mainnet/readiness.json contains no checklist items — fail-closed.",
+            evidence=base_evidence,
+            remediation="Re-run `python -m apex.live.mainnet --check` on the trading host.",
+            blocking=True,
+        )
+
+    # Extract strictly non-secret key/ok/label summaries (never reading `account` or any address/secret)
+    red_items: List[str] = []
+    safe_items: List[Dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        k = str(it.get("key") or "").strip()
+        ok = bool(it.get("ok") is True)
+        lbl = str(it.get("label") or k)[:80]
+        if k:
+            safe_items.append({"key": k, "ok": ok, "label": lbl})
+            if k != "armed" and not ok:
+                red_items.append(k)
+
+    base_evidence["readiness_json_present"] = True
+    base_evidence["readiness_ran"] = str(parsed.get("ran") or "")[:40]
+    base_evidence["readiness_ready"] = bool(parsed.get("ready") is True)
+    base_evidence["red_items"] = red_items
+    base_evidence["items_summary"] = safe_items
+
+    if red_items:
+        return GateCheck(
+            id="owner_signoff_gate",
+            category="Human Governance",
+            title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
+            status="BLOCK",
+            plain_english=(
+                f"state/mainnet/readiness.json reports {len(red_items)} failing pre-flight item(s): "
+                f"{', '.join(red_items)}."
+            ),
+            evidence=base_evidence,
+            remediation=f"Resolve red items in state/mainnet/readiness.json ({', '.join(red_items)}) before owner sign-off.",
+            blocking=True,
+        )
+
     return GateCheck(
         id="owner_signoff_gate",
         category="Human Governance",
-        title="Explicit Owner Go-Live Sign-Off Gate",
+        title="Mainnet Readiness Pre-Flight & Explicit Owner Sign-Off Gate",
         status="WARN",
         plain_english=OWNER_SIGNOFF_PLAIN_ENGLISH,
-        evidence={
-            "auto_arm_allowed": False,
-            "human_signoff_required": True,
-            "required_actions": [
-                "Review docs/GO_LIVE_READINESS_PLAYBOOK.md (T-72h through T-0h)",
-                "Confirm legal/entity clearance & trade-only API wallet on Hyperliquid",
-                "Run `python -m apex.live.mainnet --check` and `--dry-run` on target host",
-                "Explicitly arm in APEX Terminal with typed phrase `ARM MAINNET $<cap>`",
-            ],
-        },
+        evidence=base_evidence,
         remediation="Owner must review all 9 technical gates and explicitly authorize arming in APEX Terminal.",
         blocking=False,
     )
@@ -1722,8 +1834,13 @@ def summarize_gates(
         raw_score = 100.0 * sum(1.0 if g.status == "PASS" else 0.5 if g.status == "WARN" else 0.0 for g in gate_list) / len(gate_list)
     else:
         raw_score = 0.0
-    # Automated readiness score is strictly capped at 95.0% while human owner sign-off is required.
-    readiness_score_pct = round(min(95.0, raw_score), 1)
+    # Automated readiness score is strictly capped at 95.0% while human owner sign-off is required,
+    # and strictly capped at 45.0% whenever any BLOCK gate is active so a blocked/empty host never
+    # displays a misleading high percentage on the launch board or investor DDQ pack.
+    if blockers:
+        readiness_score_pct = round(min(45.0, raw_score), 1)
+    else:
+        readiness_score_pct = round(min(95.0, raw_score), 1)
 
     return {
         "schema_version": SCHEMA_VERSION,
