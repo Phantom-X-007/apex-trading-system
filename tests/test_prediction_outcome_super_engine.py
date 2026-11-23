@@ -448,6 +448,7 @@ def test_no_mid_fill_and_depth_cap_on_digital_entry() -> None:
                 bvol_iv={"BTC": 0.60},
                 digital_quotes=quotes,
                 settlements={"DEPTH_CAP_TEST": 1.0} if t == 13 else {},
+                settlement_arrival_ts_ms={"DEPTH_CAP_TEST": dec_ms} if t == 13 else {},
             )
         )
     panel = poe.PredictionOutcomePanel(days=tuple(days))
@@ -811,6 +812,7 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
         rows = [
             {
                 "ts": pd.Timestamp(f"{d_str} 23:59:50"),
+                "arrival_ts": pd.Timestamp(f"{d_str} 23:59:52"),
                 "outcome": 5001,
                 "name": "template:binaryPrice",
                 "bid": 0.34 if d_off == 0 else (0.95 if d_off == 3 else 0.62),
@@ -831,11 +833,12 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
             rows[0]["ask"] = 0.48
         pd.DataFrame(rows).to_parquet(outcomes_dir / f"{d_str}.parquet")
 
-    # Optional HL questions parquet: complete recorded bid-only multi-leg book with explicit expiry
+    # Optional HL questions parquet: complete recorded bid-only multi-leg book with explicit expiry & receipt
     pd.DataFrame(
         [
             {
                 "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:52"),
                 "question": "Who wins weekly volume crown?",
                 "n": 3,
                 "expiry": pd.Timestamp("2026-11-18 20:00:00"),
@@ -1130,6 +1133,7 @@ def test_w17a_dutch_book_bid_only_independent_validation_and_disk_fail_closed(tm
         [
             {
                 "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:52"),
                 "outcome": 8001,
                 "name": "template:binaryPrice",
                 "bid": 0.48,
@@ -1149,6 +1153,7 @@ def test_w17a_dutch_book_bid_only_independent_validation_and_disk_fail_closed(tm
         [
             {
                 "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:52"),
                 "question": "Legacy summary-only question",
                 "n": 3,
                 "sum_bids": 1.08,
@@ -1162,11 +1167,12 @@ def test_w17a_dutch_book_bid_only_independent_validation_and_disk_fail_closed(tm
     assert loaded_legacy.days[0].dutch_book_questions == ()
     assert loaded_legacy.metadata["skipped_incomplete_dutch_questions"] == 1
 
-    # Complete recorded bid-only multi-leg book with explicit expiry -> loads & trades MINT_SELL_ALL!
+    # Complete recorded bid-only multi-leg book with explicit expiry & receipt -> loads & trades MINT_SELL_ALL!
     pd.DataFrame(
         [
             {
                 "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:52"),
                 "question": "Complete 3-leg bid-only question",
                 "n": 3,
                 "expiry": pd.Timestamp("2026-11-18 20:00:00"),
@@ -1523,3 +1529,131 @@ def test_r2_p3_named_leg_join_uses_min_expiry_and_rejects_any_expired_leg(tmp_pa
     assert sim["sleeve_attribution"][poe.SLEEVE_DUTCH_BOOK]["trade_count"] == 0
     assert sim["rejections"]["expired_contract"] >= 1
     assert sim["nav_conservation_residual_usd"] == 0.0
+
+
+def test_final_audit_p1_p2_empty_receipt_map_quoteless_standalone_and_missing_quote_receipts(tmp_path: Path) -> None:
+    """P1 & P2 Final-Audit Regressions:
+    - P1a: Simulator MUST NOT settle an open binary position when `settlement_arrival_ts_ms` is empty.
+    - P1b: Standalone `resolutions.parquet` with ZERO quote files MUST still emit resolution days (never DISK_EMPTY).
+    - P2: Quote/question parquets lacking explicit receipt columns (`arrival_ts_ms`/`arrival_ts`) MUST fail closed
+      (0 trades, and zero spot price leakage into `spot_prices`/vol history).
+    """
+    # P1a: Open position with settlements populated but settlement_arrival_ts_ms EMPTY -> MUST NOT settle!
+    start_ms = 1_770_000_000_000
+    days = []
+    for t in range(15):
+        b_open = start_ms + t * poe.MS_PER_DAY
+        b_close = b_open + poe.MS_PER_DAY
+        dec_ms = b_close + 1000
+        quotes = ()
+        if t == 10:
+            fair_p = poe.price_european_digital_bs(100_000.0, 97_500.0, 3.0 / 365.0, 0.60)["fair_prob"]
+            quotes = (
+                poe.OutcomeQuoteBar(
+                    ts_ms=dec_ms - 100,
+                    outcome_id="NO_RCPT_SETTLE",
+                    name="template:binaryPrice",
+                    venue=poe.VENUE_HL_OUTCOMES,
+                    bid=round(fair_p - 0.14, 4),
+                    ask=round(fair_p - 0.10, 4),
+                    bid_usd=1_000.0,
+                    ask_usd=1_000.0,
+                    perp="BTC",
+                    strike_k=97_500.0,
+                    expiry_ts_ms=dec_ms + 3 * poe.MS_PER_DAY,
+                    px=100_000.0,
+                ),
+            )
+        days.append(
+            poe.PredictionDayBar(
+                date_str=poe._date_str_from_ms(b_open),
+                bar_open_ts_ms=b_open,
+                bar_close_ts_ms=b_close,
+                arrival_ts_ms=b_close + 200,
+                decision_ts_ms=dec_ms,
+                spot_prices={"BTC": 100_000.0},
+                bvol_iv={"BTC": 0.60},
+                digital_quotes=quotes,
+                settlements={"NO_RCPT_SETTLE": 1.0} if t == 13 else {},
+                settlement_arrival_ts_ms={},  # Empty receipt map!
+            )
+        )
+    sim_empty_rcpt = poe.simulate_prediction_outcome_engine(
+        poe.PredictionOutcomePanel(days=tuple(days)),
+        poe.PredictionOutcomeConfig(initial_capital_usd=200_000.0, digital_bvol_blend=1.0),
+    )
+    assert sim_empty_rcpt["contract_audit"]["total_entered"] == 1
+    assert sim_empty_rcpt["contract_audit"]["settled"] == 0, "Position MUST NOT settle with empty receipt map"
+    assert sim_empty_rcpt["contract_audit"]["open"] == 1
+
+    # P1b: Standalone resolutions.parquet with ZERO quote parquet files -> MUST load resolution day!
+    res_only_root = tmp_path / "p1b_res_only"
+    res_dir = res_only_root / "data" / "hl" / "outcomes"
+    res_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "outcome": 9901,
+                "settlement": 1.0,
+                "resolution_ts": pd.Timestamp("2026-11-12 20:05:00"),
+                "resolution_arrival_ts": pd.Timestamp("2026-11-14 08:00:00"),
+                "expiry": pd.Timestamp("2026-11-12 20:00:00"),
+            }
+        ]
+    ).to_parquet(res_dir / "resolutions.parquet")
+    panel_res_only = poe.load_outcomes_panel_from_disk(res_only_root)
+    assert panel_res_only.provenance == "DISK_PARQUET_REAL"
+    assert len(panel_res_only.days) == 1
+    assert panel_res_only.days[0].date_str == "2026-11-14"
+    assert panel_res_only.days[0].settlements == {"9901": 1.0}
+
+    # P2: Quote & question parquets WITHOUT explicit receipt columns (`arrival_ts_ms`/`arrival_ts`) MUST fail closed!
+    no_rcpt_root = tmp_path / "p2_no_quote_rcpt"
+    out_dir = no_rcpt_root / "data" / "hl" / "outcomes"
+    q_dir = out_dir / "questions"
+    bvol_dir = no_rcpt_root / "data" / "binance_bvol"
+    q_dir.mkdir(parents=True)
+    bvol_dir.mkdir(parents=True)
+    pd.DataFrame({"iv": [60.0, 60.0, 60.0]}, index=pd.date_range("2026-11-09", periods=3, freq="D")).to_parquet(
+        bvol_dir / "BTC.parquet"
+    )
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "outcome": 9951,
+                "name": "template:binaryPrice",
+                "bid": 0.30,
+                "ask": 0.34,
+                "bid_usd": 5_000.0,
+                "ask_usd": 5_000.0,
+                "perp": "BTC",
+                "K": 94_000.0,
+                "expiry": pd.Timestamp("2026-11-15 20:00:00"),
+                "px": 95_000.0,
+            }
+        ]
+    ).to_parquet(out_dir / "2026-11-11.parquet")
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "question": "No receipt multi-leg question",
+                "n": 2,
+                "expiry": pd.Timestamp("2026-11-18 20:00:00"),
+                "leg_outcome_ids": ["9961", "9962"],
+                "leg_bids": [0.56, 0.52],
+                "leg_bid_usds": [3_000.0, 3_000.0],
+            }
+        ]
+    ).to_parquet(q_dir / "2026-11-11.parquet")
+
+    panel_no_q_rcpt = poe.load_outcomes_panel_from_disk(no_rcpt_root)
+    assert len(panel_no_q_rcpt.days) == 1
+    assert panel_no_q_rcpt.days[0].spot_prices == {}, "Receipt-less quotes MUST NOT leak spot prices into vol history"
+    assert panel_no_q_rcpt.days[0].dutch_book_questions == ()
+    sim_no_q_rcpt = poe.simulate_prediction_outcome_engine(
+        panel_no_q_rcpt, poe.PredictionOutcomeConfig(venue_mode=poe.VENUE_MODE_HL_ONLY, digital_bvol_blend=1.0)
+    )
+    assert sim_no_q_rcpt["contract_audit"]["total_entered"] == 0
+    assert sim_no_q_rcpt["sleeve_attribution"][poe.SLEEVE_DUTCH_BOOK]["trade_count"] == 0

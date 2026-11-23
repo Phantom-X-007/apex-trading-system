@@ -322,3 +322,43 @@ def test_codex_reaudit_h10_h11_h12_h13_h14_regressions() -> None:
     )
     # First decision bar (t=20 -> 21 obs starting with -0.002 -> negative mean) & even obs (mean == 0.0) are BOTH 0.0!
     assert sim_z20["portfolio_telemetry"]["max_gross_leverage"] == 0.0
+
+    # H11 Final-Audit Regression: STATIC routing (`use_bandit_router=False`) + `use_c283_clone_guard=True`
+    # MUST ALSO obey post-scaling clone-cluster cap `<= 0.28 * 4.8 = 1.344` from bar 1!
+    sim_clones_static = om.simulate_omni_market_stack(
+        panel_clones,
+        om.OmniStackConfig(
+            profile="DYNAMIC_RATCHET",
+            venue_mode=om.VENUE_MODE_OMNI_PRIME,
+            warmup_days=25,
+            use_bandit_router=False,
+            use_c283_clone_guard=True,
+            max_cluster_weight=0.28,
+        ),
+    )
+    assert sim_clones_static["portfolio_telemetry"]["max_gross_leverage"] <= 0.28 * 4.8 + 1e-6
+
+    # H14 Final-Audit Regression: BOTH static routing (`use_bandit_router=False`) AND positive `cold_floor_weight > 0`
+    # MUST still enforce strict zero allocation (`0.0`) on zero-Sharpe sleeves when `enforce_positive_sharpe_gate=True`!
+    sim_zero_static = om.simulate_omni_market_stack(
+        panel_zero,
+        om.OmniStackConfig(
+            profile="DYNAMIC_RATCHET",
+            warmup_days=90,
+            use_bandit_router=False,
+            cold_sharpe_cutoff=0.0,
+        ),
+    )
+    assert sim_zero_static["portfolio_telemetry"]["max_gross_leverage"] == 0.0
+
+    sim_zero_floor = om.simulate_omni_market_stack(
+        panel_zero,
+        om.OmniStackConfig(
+            profile="DYNAMIC_RATCHET",
+            warmup_days=90,
+            use_bandit_router=True,
+            cold_sharpe_cutoff=0.0,
+            cold_floor_weight=0.10,
+        ),
+    )
+    assert sim_zero_floor["portfolio_telemetry"]["max_gross_leverage"] == 0.0

@@ -1058,3 +1058,43 @@ def test_config_validation_rejects_invalid_inputs() -> None:
         simulate_shock_seasonality_whale_engine(panel, signal_lag=-1)
     with pytest.raises(ValueError):
         simulate_shock_seasonality_whale_engine(panel, cost_mult=-1.0)
+
+
+def test_h6_standalone_sleeve_zero_volume_sign_flip_caps_at_flat() -> None:
+    """H6 Final-Audit Regression: Standalone sleeve stream MUST NOT open an opposite-side position
+    through a zero-volume bar; sign flips cap strictly at 0.0 flat."""
+    from apex.strategies.shock_seasonality_whale_twap_engine import (
+        _simulate_single_weight_stream,
+        CoinBar,
+        ShockWhalePanel,
+        ShockSeasonalityWhaleConfig,
+    )
+
+    # 3 bars: bar 0 enters +0.10 LONG (tradable vol > 0), bar 1 targets -0.10 SHORT on ZERO volume!
+    # Standalone sleeve MUST cap trade at 0.0 flat (closing long is allowed, opening short on 0 vol is forbidden!),
+    # so bar 2 (where price jumps +100%) MUST have 0.0 PnL instead of -10% short loss!
+    t0 = 1_750_000_000_000
+    day = 86_400_000
+    bars_a = (
+        CoinBar("2025-06-15", t0, t0 + day, t0 + day + 50, 100.0, 101.0, 99.0, 100.0, 1_000_000.0, venue="hyperliquid"),
+        CoinBar("2025-06-16", t0 + day, t0 + 2 * day, t0 + 2 * day + 50, 100.0, 100.0, 100.0, 100.0, 0.0, venue="hyperliquid"),
+        CoinBar("2025-06-17", t0 + 2 * day, t0 + 3 * day, t0 + 3 * day + 50, 200.0, 200.0, 200.0, 200.0, 1_000_000.0, venue="hyperliquid"),
+    )
+    panel = ShockWhalePanel(
+        dates=("2025-06-15", "2025-06-16", "2025-06-17"),
+        open_ts_ms=(t0, t0 + day, t0 + 2 * day),
+        event_ts_ms=(t0 + day, t0 + 2 * day, t0 + 3 * day),
+        arrival_ts_ms=(t0 + day + 50, t0 + 2 * day + 50, t0 + 3 * day + 50),
+        coins=("AAA",),
+        bar_duration_hours=24.0,
+        bars_by_coin={"AAA": bars_a},
+        venue_by_coin={"AAA": "hyperliquid"},
+    )
+    cfg = ShockSeasonalityWhaleConfig()
+    targets = ({"AAA": 0.10}, {"AAA": -0.10}, {"AAA": 0.0})
+    top10_mask = ({"AAA": True}, {"AAA": True}, {"AAA": True})
+    res = _simulate_single_weight_stream(panel, targets, top10_mask, cfg, cost_mult=1.0, signal_lag=0)
+    # Bar 2 MUST have 0.0 return (position capped at 0.0 flat on zero-volume bar 1, NEVER flipped to -0.10!)
+    assert res["net_returns"][2] == pytest.approx(0.0, abs=1e-12), (
+        f"Zero-volume standalone sign flip leaked into bar 2: {res['net_returns']}"
+    )

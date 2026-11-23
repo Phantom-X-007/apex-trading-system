@@ -1079,10 +1079,11 @@ def test_r2_b1_causal_asset_selection_invariant_to_future_min_bars_and_causal_wa
     d1_dir.mkdir(parents=True)
     fund_dir.mkdir(parents=True)
 
+    # Both start on 2026-08-01 (earliest-listed tie broken by canonical symbol):
     # xyz:ZZZ has 25 bars (2026-08-01..2026-08-25);
-    # xyz:AAA has ONLY 19 bars before 2026-08-26 (2026-08-07..2026-08-25).
+    # xyz:AAA has ONLY 19 bars before 2026-08-20 (2026-08-01..2026-08-19).
     idx_zzz = pd.date_range("2026-08-01", periods=25, freq="D")
-    idx_aaa_19 = pd.date_range("2026-08-07", periods=19, freq="D")
+    idx_aaa_19 = pd.date_range("2026-08-01", periods=19, freq="D")
 
     def _write_series(name: str, idx: pd.DatetimeIndex) -> None:
         px = [100.0 + 0.5 * i for i in range(len(idx))]
@@ -1112,8 +1113,8 @@ def test_r2_b1_causal_asset_selection_invariant_to_future_min_bars_and_causal_wa
     g_before = run_corporate_action_split_guard(p_before)
     assert all(g_before.opening_blocked_mask["xyz:AAA"])
 
-    # Now add ONE future row (2026-08-26 -> bar #20) to xyz_AAA!
-    idx_aaa_20 = pd.date_range("2026-08-07", periods=20, freq="D")
+    # Now add ONE future row (2026-08-20 -> bar #20) to xyz_AAA!
+    idx_aaa_20 = pd.date_range("2026-08-01", periods=20, freq="D")
     _write_series("xyz_AAA", idx_aaa_20)
 
     p_after = load_builder_panel_from_disk(
@@ -1125,6 +1126,31 @@ def test_r2_b1_causal_asset_selection_invariant_to_future_min_bars_and_causal_wa
     # All 19 prefix bars remain opening-blocked; ONLY bar #20 (index 19) unblocks causally!
     assert all(g_after.opening_blocked_mask["xyz:AAA"][:19])
     assert g_after.opening_blocked_mask["xyz:AAA"][19] is False
+
+    # B1 Final-Audit Regression: adding a future-only alphabetically-earlier symbol (xyz:000 starting 2026-09-10)
+    # MUST NEVER displace an earlier-listed market (xyz:GOLD starting 2026-07-01) under max_assets=1!
+    fut_root = tmp_path / "b1_future_only"
+    (fut_root / "data" / "hl" / "xyz" / "d1").mkdir(parents=True)
+    (fut_root / "data" / "hl" / "xyz" / "funding").mkdir(parents=True)
+    idx_gold = pd.date_range("2026-07-01", periods=25, freq="D")
+    pd.DataFrame(
+        {"o": [2600.0] * 25, "h": [2610.0] * 25, "l": [2590.0] * 25, "c": [2600.0] * 25, "v": [1e6] * 25, "available_depth_usd": [2e5] * 25},
+        index=idx_gold,
+    ).to_parquet(fut_root / "data" / "hl" / "xyz" / "d1" / "xyz_GOLD.parquet")
+    pd.DataFrame({"rate": [0.0001] * 25}, index=idx_gold).to_parquet(fut_root / "data" / "hl" / "xyz" / "funding" / "xyz_GOLD.parquet")
+
+    p_gold_only = load_builder_panel_from_disk(fut_root, min_bars=1, max_assets=1, clock_skew_s=0.0)
+    assert p_gold_only.assets == ("xyz:GOLD",)
+
+    idx_fut_aaa = pd.date_range("2026-09-10", periods=3, freq="D")
+    pd.DataFrame(
+        {"o": [10.0] * 3, "h": [11.0] * 3, "l": [9.0] * 3, "c": [10.0] * 3, "v": [1e6] * 3, "available_depth_usd": [2e5] * 3},
+        index=idx_fut_aaa,
+    ).to_parquet(fut_root / "data" / "hl" / "xyz" / "d1" / "xyz_AAA.parquet")
+    pd.DataFrame({"rate": [0.0001] * 3}, index=idx_fut_aaa).to_parquet(fut_root / "data" / "hl" / "xyz" / "funding" / "xyz_AAA.parquet")
+
+    p_gold_with_future = load_builder_panel_from_disk(fut_root, min_bars=1, max_assets=1, clock_skew_s=0.0)
+    assert p_gold_with_future.assets == ("xyz:GOLD",), "Future-only xyz:AAA MUST NOT displace earlier-listed xyz:GOLD!"
 
 
 def test_r2_b2_disk_loader_preserves_recorded_arrival_ts_ms_and_rejects_late_receipt(tmp_path: Path) -> None:
@@ -1254,3 +1280,22 @@ def test_r2_b3_unknown_funding_blocks_new_entries_without_blocking_reductions(
     assert sim_red["executed_weights_history"][17]["xyz:GOLD"] > 0.0, "Entry on valid funding bar 17 should execute"
     assert sim_red["executed_weights_history"][18]["xyz:GOLD"] == 0.0, "Reduction/close on unknown-funding bar 18 MUST NOT be blocked"
     assert sim_red["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+    # 3. B3 Final-Audit Regression: NaN, Inf, and bool False funding on bar 18 MUST ALSO never block risk reduction!
+    for bad_fund in (float("nan"), float("inf"), False):
+        bars_bad = list(bars_g)
+        bars_bad[18] = BuilderBar(**{**bars_g[18].__dict__, "funding_rate_daily": bad_fund})  # type: ignore[arg-type]
+        panel_bad = BuilderMarketPanel(
+            dates=dates,
+            assets=("xyz:GOLD",),
+            meta=meta,
+            bars={"xyz:GOLD": tuple(bars_bad)},
+            twin_pairs=(),
+            clock_skew_s=0.0,
+            data_age_hours=0.0,
+            data_age_ms=0,
+        )
+        sim_bad = simulate_builder_markets_engine(panel_bad, cfg)
+        assert sim_bad["executed_weights_history"][17]["xyz:GOLD"] > 0.0
+        assert sim_bad["executed_weights_history"][18]["xyz:GOLD"] == 0.0, f"Reduction blocked on funding={bad_fund!r}"
+        assert sim_bad["nav_accounting"]["nav_conservation_residual_usd"] == 0.0

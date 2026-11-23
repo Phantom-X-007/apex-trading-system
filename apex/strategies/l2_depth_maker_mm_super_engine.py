@@ -3727,12 +3727,10 @@ def load_l2_depth_mm_panel_from_disk(
             )
             for fp in files:
                 candidate_entries.append((dir_day, fp))
-                if len(candidate_entries) >= max_tape_files:
-                    break
-            if len(candidate_entries) >= max_tape_files:
-                break
 
-        for dir_day, fp in candidate_entries[:max_tape_files]:
+        # Process ALL in-window BBO files (never letting an extra/replayed exchange-hour file
+        # displace another eligible file on the same or prior day under an arbitrary file-count cutoff!).
+        for dir_day, fp in candidate_entries:
             try:
                 bdf = pd.read_parquet(fp) if fp.suffix == ".parquet" else pd.read_csv(fp)
                 if not {"coin", "bid", "ask"}.issubset(bdf.columns):

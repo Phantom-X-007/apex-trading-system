@@ -406,6 +406,7 @@ class OmniStackConfig:
     bandit_eta: float = 1.85
     cold_sharpe_cutoff: float = 0.0
     cold_floor_weight: float = 0.0
+    enforce_positive_sharpe_gate: bool = True
     rebal_deadband: float = 0.12
     max_closed_carry_days: int = 4
     live_haircut_mult: float = 1.0
@@ -998,15 +999,32 @@ def simulate_omni_market_stack(
         daily_active_sleeves.append(len(active_ids))
 
         # 3. Causal Wave 14 Bandit + Strict Positive-Edge Quarantine + Wave 16B C283 Hard Polytope Caps
-        if not active_ids:
+        # Use ONE canonical correlation history (`sleeve_raw_hist`, populated from bar 0!) across
+        # BOTH allocator AND post-scaling clone-cluster clamp for both bandit & static routing!
+        corr_hist_active = sleeve_raw_hist
+
+        # Strictly causal positive-edge gate active from first eligibility bar (>=15) on BOTH bandit
+        # and static routing whenever enforce_positive_sharpe_gate=True (rejects SR <= cold_sharpe_cutoff -> 0.0!).
+        edge_ok_ids: List[str] = []
+        sr90_by_sid: Dict[str, float] = {}
+        for sid in active_ids:
+            h90 = sleeve_raw_hist[sid][-90:]
+            m90, s90 = _mean_std(h90)
+            sr90 = (m90 / s90 * SQRT_365) if s90 > 1e-12 else 0.0
+            sr90_by_sid[sid] = sr90
+            if cfg.enforce_positive_sharpe_gate and len(h90) >= 15 and sr90 <= cfg.cold_sharpe_cutoff + 1e-12:
+                continue  # Strictly zero allocation on zero/negative trailing edge!
+            edge_ok_ids.append(sid)
+
+        if not edge_ok_ids:
             w_alloc: Dict[str, float] = {}
             corr_now: Dict[Tuple[str, str], float] = {}
         elif not cfg.use_bandit_router:
-            raw_w = {sid: 1.0 / len(active_ids) for sid in active_ids}
+            raw_w = {sid: 1.0 / len(edge_ok_ids) for sid in edge_ok_ids}
             if cfg.use_c283_clone_guard:
                 w_alloc, corr_now, _ = _apply_c283_and_vertical_caps(
                     raw_w,
-                    sleeve_vnorm_hist if any(sleeve_vnorm_hist.values()) else sleeve_raw_hist,
+                    corr_hist_active,
                     vertical_of,
                     cfg.clone_corr_threshold,
                     cfg.max_single_sleeve_weight,
@@ -1017,8 +1035,8 @@ def simulate_omni_market_stack(
                 w_alloc, corr_now = raw_w, {}
         else:
             raw_bw: Dict[str, float] = {}
-            max_lw = max(bandit_log_w[sid] for sid in active_ids)
-            for sid in active_ids:
+            max_lw = max(bandit_log_w[sid] for sid in edge_ok_ids)
+            for sid in edge_ok_ids:
                 sl = sleeve_map[sid]
                 bw = math.exp(max(-10.0, min(10.0, bandit_log_w[sid] - max_lw))) * sl.base_risk_weight
                 if regime in ("CRISIS_CONTAGION", "HIGH_VOL_STRESS"):
@@ -1029,14 +1047,10 @@ def simulate_omni_market_stack(
                 elif regime == "CALM_CARRY":
                     if sl.vertical in ("SPOT_BASIS_EVENTS", "OPTIONS_DEFI_MM_PRED", "HIP3_BUILDER"):
                         bw *= 1.15
-                # Strictly causal positive-edge gate active from first eligibility bar (>=15);
-                # rejects SR <= cold_sharpe_cutoff (including exact SR == 0.0!)
-                h90 = sleeve_raw_hist[sid][-90:]
-                if len(h90) >= 15:
-                    m90, s90 = _mean_std(h90)
-                    sr90 = (m90 / s90 * SQRT_365) if s90 > 1e-12 else 0.0
+                sr90 = sr90_by_sid.get(sid, 0.0)
+                if len(sleeve_raw_hist[sid]) >= 15:
                     if sr90 <= cfg.cold_sharpe_cutoff + 1e-12:
-                        bw = cfg.cold_floor_weight
+                        bw = 0.0 if cfg.enforce_positive_sharpe_gate else cfg.cold_floor_weight
                     else:
                         bw *= max(0.20, min(3.0, 0.35 + sr90))
                 if bw > 1e-12:
@@ -1047,7 +1061,7 @@ def simulate_omni_market_stack(
             elif cfg.use_c283_clone_guard:
                 w_alloc, corr_now, _ = _apply_c283_and_vertical_caps(
                     raw_bw,
-                    sleeve_raw_hist,
+                    corr_hist_active,
                     vertical_of,
                     cfg.clone_corr_threshold,
                     cfg.max_single_sleeve_weight,
@@ -1136,10 +1150,10 @@ def simulate_omni_market_stack(
                     return x
 
                 for i_k, ki in enumerate(fs_keys):
-                    hi = sleeve_raw_hist.get(ki, [])[-90:]
+                    hi = corr_hist_active.get(ki, [])[-90:]
                     for j_k in range(i_k + 1, len(fs_keys)):
                         kj = fs_keys[j_k]
-                        hj = sleeve_raw_hist.get(kj, [])[-90:]
+                        hj = corr_hist_active.get(kj, [])[-90:]
                         m_len = min(len(hi), len(hj))
                         if m_len < 20:
                             continue
@@ -1150,7 +1164,9 @@ def simulate_omni_market_stack(
                             continue
                         cov = sum((a - m1) * (b - m2) for a, b in zip(xi, xj)) / (m_len - 1)
                         rho = max(-0.99, min(0.99, cov / (s1 * s2)))
-                        if rho >= cfg.clone_corr_threshold:
+                        # Also union if already linked by corr_now from allocator!
+                        rho_eff = max(rho, corr_now.get((ki, kj), -1.0))
+                        if rho_eff >= cfg.clone_corr_threshold:
                             ri, rj = _find_fs(ki), _find_fs(kj)
                             if ri != rj:
                                 if ri < rj:
@@ -1615,6 +1631,7 @@ def run_complete_omni_market_study(
             use_bandit_router=False,
             use_c283_clone_guard=False,
             use_vol_parity=False,
+            enforce_positive_sharpe_gate=False,
         ),
     )
     flagship_sim = simulate_omni_market_stack(
@@ -2358,12 +2375,13 @@ def load_omni_real_panel_from_disk(
             g_audit = s10_mt5.get("gold_execution_audit") or {}
             g_prov = str(g_audit.get("gold_tape_provenance") or "")
             g_is_proxy = bool(g_audit.get("gold_tape_is_proxy", True))
+            g_sym = str(g_audit.get("gold_data_source_symbol") or "UNKNOWN")
             if not g_is_proxy and g_prov == "MT5_XAUUSD_NATIVE":
                 mt5_gold_label = "Founder SuperATR Refined Gold (IC Markets MT5 XAUUSD 2bp)"
             elif g_prov == "MIXED_PROXY_THEN_XAUUSD":
-                mt5_gold_label = "Founder SuperATR Gold (PAXG Proxy -> MT5 XAUUSD 2bp)"
+                mt5_gold_label = f"Founder SuperATR Gold ({g_sym} -> MT5 XAUUSD 2bp)"
             else:
-                mt5_gold_label = "Founder SuperATR Gold (PAXG Proxy · MT5 2bp Fee Model)"
+                mt5_gold_label = f"Founder SuperATR Gold ({g_sym} Proxy · MT5 2bp Fee Model)"
             if _add_sleeve(
                 "founder_superatr_gold_mt5_2bp",
                 mt5_gold_label,
@@ -2378,19 +2396,28 @@ def load_omni_real_panel_from_disk(
             ):
                 added10 = True
         if "founder_superatr_refined_gold" in subs10_hl:
-            if _add_sleeve(
-                "founder_superatr_gold_hl_10bp",
-                "Founder SuperATR Refined Gold (HL PAXG 10bp)",
-                "founder_chassis_gold_stable_arb_engine",
-                "HIP3_BUILDER",
-                True,
-                d10,
-                subs10_hl["founder_superatr_refined_gold"],
-                adv=120_000_000.0,
-                max_sc=2.0,
-                all_ex_ok=False,  # Upgraded to MT5 2bp Gold in All-Exchanges mode
-            ):
-                added10 = True
+            hl_audit = s10_hl.get("gold_execution_audit") or {}
+            hl_sym = str(hl_audit.get("gold_data_source_symbol") or "")
+            hl_is_proxy = bool(hl_audit.get("gold_tape_is_proxy", True))
+            if hl_sym and hl_sym != "NONE":
+                hl_gold_label = (
+                    f"Founder SuperATR Refined Gold (HL {hl_sym} 10bp)"
+                    if not hl_is_proxy
+                    else f"Founder SuperATR Gold ({hl_sym} Proxy · HL 10bp Model)"
+                )
+                if _add_sleeve(
+                    "founder_superatr_gold_hl_10bp",
+                    hl_gold_label,
+                    "founder_chassis_gold_stable_arb_engine",
+                    "HIP3_BUILDER",
+                    True,
+                    d10,
+                    subs10_hl["founder_superatr_refined_gold"],
+                    adv=120_000_000.0,
+                    max_sc=2.0,
+                    all_ex_ok=False,  # Upgraded to MT5 2bp Gold in All-Exchanges mode
+                ):
+                    added10 = True
         for k, dr in subs10_hl.items():
             if k == "founder_superatr_refined_gold":
                 continue

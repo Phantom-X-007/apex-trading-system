@@ -4378,16 +4378,22 @@ def load_founder_chassis_panel_from_disk(
             },
         )
 
-    # Select ONE consistent primary HL gold instrument for the entire panel:
-    # NEVER silently stitch PAXG and GLD prices into one continuous return series!
+    # Select ONE consistent native HL gold instrument (`PAXG` ONLY — NEVER silently feed TradFi
+    # ETF `GLD` into `hl_perp_10bp` as a Hyperliquid crypto perp!). Keep `GLD` available strictly
+    # as an explicitly tagged fallback proxy for MT5 mode when both `XAUUSD` and `PAXG` are absent.
     if "PAXG" in series_by_sym:
         hl_gold_source_sym: Optional[str] = "PAXG"
-    elif "GLD" in series_by_sym:
-        hl_gold_source_sym = "GLD"
     else:
         hl_gold_source_sym = None
 
-    mt5_gold_source_sym: Optional[str] = "XAUUSD" if mt5_xauusd_series else hl_gold_source_sym
+    if mt5_xauusd_series:
+        mt5_gold_source_sym: Optional[str] = "XAUUSD"
+    elif "PAXG" in series_by_sym:
+        mt5_gold_source_sym = "PAXG"
+    elif "GLD" in series_by_sym:
+        mt5_gold_source_sym = "GLD"
+    else:
+        mt5_gold_source_sym = None
     hl_gold_is_proxy = hl_gold_source_sym != "PAXG"
     mt5_gold_is_proxy = not bool(mt5_xauusd_series)
 
@@ -4447,6 +4453,9 @@ def load_founder_chassis_panel_from_disk(
                 slippage_bp=0.0,
                 is_top10=True,
             )
+        elif mt5_gold_source_sym == "GLD" and "GLD" in day_assets:
+            # Explicit proxy-tagged GLD fallback for MT5 when both XAUUSD and PAXG are absent
+            mt5_gold_b = day_assets["GLD"]
 
         bars.append(
             FounderChassisDayBar(

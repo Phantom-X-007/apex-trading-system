@@ -930,3 +930,54 @@ def test_build_l2_depth_mm_summary_complete_and_strict_json_sealed() -> None:
     parsed = json.loads(serialized)
     assert parsed["summary_sha256"] == s1["summary_sha256"]
     assert "NaN" not in serialized and "Infinity" not in serialized
+
+
+def test_h3_bbo_file_selection_never_displaces_eligible_file_under_extra_post_midnight_files(tmp_path: Path) -> None:
+    """H3 Final-Audit Regression: Adding >= 7 BBO files (incl. post-midnight replay into an earlier exchange-hour file)
+    MUST NEVER displace an eligible earlier file via an arbitrary file-count cutoff."""
+    pd = pytest.importorskip("pandas")
+
+    depth_dir = tmp_path / "data" / "depth"
+    d1_dir = tmp_path / "data" / "hl" / "d1"
+    bbo_day_dir = tmp_path / "data" / "hl" / "tape" / "bbo" / "2026-11-12"
+    depth_dir.mkdir(parents=True)
+    d1_dir.mkdir(parents=True)
+    bbo_day_dir.mkdir(parents=True)
+
+    idx = pd.date_range("2026-11-10", periods=5, freq="D")
+    pd.DataFrame(
+        {"depth1": [500_000.0] * 5, "depth5": [2_000_000.0] * 5, "skew5": [0.1] * 5},
+        index=idx,
+    ).to_parquet(depth_dir / "BTCUSDT.parquet")
+    pd.DataFrame(
+        {"o": [100.0] * 5, "h": [101.0] * 5, "l": [99.0] * 5, "c": [100.0] * 5, "v": [1_000_000.0] * 5},
+        index=idx,
+    ).to_parquet(d1_dir / "BTC.parquet")
+
+    # Day 2026-11-12: 6 earlier-hour files with 10 bp spread + 1 late file (23.parquet) with 40 bp spread!
+    for h_i in range(6):
+        ts_h = pd.Timestamp(f"2026-11-12T{10 + h_i:02d}:00:00Z")
+        pd.DataFrame(
+            [{"ts": ts_h, "arrival_ts": ts_h + pd.Timedelta(seconds=1), "coin": "BTC", "bid": 99.95, "ask": 100.05}]
+        ).to_parquet(bbo_day_dir / f"{10 + h_i:02d}.parquet")
+    ts_23 = pd.Timestamp("2026-11-12T23:00:00Z")
+    pd.DataFrame(
+        [{"ts": ts_23, "arrival_ts": ts_23 + pd.Timedelta(seconds=1), "coin": "BTC", "bid": 99.80, "ask": 100.20}]
+    ).to_parquet(bbo_day_dir / "23.parquet")
+
+    p_before = load_l2_depth_mm_panel_from_disk(tmp_path, min_overlap_days=3)
+    sp_before = p_before.series["BTC"].spread_bp[2]
+
+    # Now add a post-midnight replay row (arrival_ts on 2026-11-13!) inside a brand-new 09.parquet file
+    # (sorts lexicographically earlier and adds an 8th file under default max_tape_files=6 -> MUST NOT displace 23.parquet!)
+    ts_09 = pd.Timestamp("2026-11-12T09:00:00Z")
+    rx_next = pd.Timestamp("2026-11-13T00:05:00Z")
+    pd.DataFrame(
+        [{"ts": ts_09, "arrival_ts": rx_next, "coin": "BTC", "bid": 99.99, "ask": 100.01}]
+    ).to_parquet(bbo_day_dir / "09.parquet")
+
+    p_after = load_l2_depth_mm_panel_from_disk(tmp_path, min_overlap_days=3)
+    sp_after = p_after.series["BTC"].spread_bp[2]
+    assert sp_after == pytest.approx(sp_before, abs=1e-9), (
+        f"Post-midnight replay in 8th BBO file displaced eligible file: {sp_before} -> {sp_after}"
+    )

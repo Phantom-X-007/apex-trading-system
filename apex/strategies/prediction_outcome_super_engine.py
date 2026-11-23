@@ -2354,22 +2354,17 @@ def simulate_prediction_outcome_engine(
                 yes_pay: Optional[float] = None
                 if raw_settle is not None and _is_finite_number(raw_settle):
                     res_arr = day.settlement_arrival_ts_ms.get(pos.contract_key)
-                    if res_arr is not None:
-                        if (
-                            isinstance(res_arr, bool)
-                            or not isinstance(res_arr, int)
-                            or res_arr > day.decision_ts_ms
-                            or res_arr < pos.expiry_ts_ms
-                        ):
-                            _bump_rej("unknown_timestamp")
-                            yes_pay = None
-                        else:
-                            yes_pay = 1.0 if float(raw_settle) >= 0.5 else 0.0
-                    elif day.arrival_ts_ms <= day.decision_ts_ms:
-                        yes_pay = 1.0 if float(raw_settle) >= 0.5 else 0.0
-                    else:
+                    if (
+                        res_arr is None
+                        or isinstance(res_arr, bool)
+                        or not isinstance(res_arr, int)
+                        or res_arr > day.decision_ts_ms
+                        or res_arr < pos.expiry_ts_ms
+                    ):
                         _bump_rej("unknown_timestamp")
                         yes_pay = None
+                    else:
+                        yes_pay = 1.0 if float(raw_settle) >= 0.5 else 0.0
 
                 if yes_pay is not None:
                     payoff_unit = yes_pay if pos.side == "YES" else (1.0 - yes_pay)
@@ -3593,23 +3588,17 @@ def load_outcomes_panel_from_disk(
             norm_iv = (iv_val / 100.0) if iv_val > 3.0 else iv_val
             bvol_by_avail_date.setdefault(avail_date, {})[coin] = round(norm_iv, 6)
 
-    # 2. Load Hyperliquid Outcomes snapshots (`data/hl/outcomes/*.parquet`)
+    # 2. Load Hyperliquid Outcomes snapshots (`data/hl/outcomes/*.parquet`) & check dedicated resolution files
     outcome_files = (
-        sorted(p for p in outcomes_dir.glob("*.parquet") if p.is_file())
+        sorted(p for p in outcomes_dir.glob("*.parquet") if p.is_file() and p.name != "resolutions.parquet")
         if outcomes_dir.is_dir()
         else []
     )
-    if not outcome_files:
-        return PredictionOutcomePanel(
-            days=(),
-            provenance="DISK_EMPTY_NO_DATA",
-            venue_mode_hint=venue_mode_hint,
-            metadata={
-                "root": str(root_path.as_posix()),
-                "outcomes_files": 0,
-                "bvol_files": len(bvol_files),
-            },
-        )
+    res_files_pre: List[Path] = []
+    if (outcomes_dir / "resolutions.parquet").is_file():
+        res_files_pre.append(outcomes_dir / "resolutions.parquet")
+    if (outcomes_dir / "resolutions").is_dir():
+        res_files_pre.extend(sorted(p for p in (outcomes_dir / "resolutions").glob("*.parquet") if p.is_file()))
 
     frames: List[Any] = []
     required_cols = {"ts", "outcome", "name", "bid", "ask", "bid_usd", "ask_usd", "perp", "K", "expiry", "px"}
@@ -3622,7 +3611,7 @@ def load_outcomes_panel_from_disk(
             continue
         frames.append(df)
 
-    if not frames:
+    if not frames and not res_files_pre:
         return PredictionOutcomePanel(
             days=(),
             provenance="DISK_EMPTY_NO_DATA",
@@ -3635,11 +3624,14 @@ def load_outcomes_panel_from_disk(
             },
         )
 
-    all_df = pd.concat(frames, ignore_index=True)
-    all_df["ts"] = pd.to_datetime(all_df["ts"], errors="coerce")
-    all_df["expiry"] = pd.to_datetime(all_df["expiry"], errors="coerce")
-    all_df = all_df.dropna(subset=["ts"]).sort_values("ts", kind="stable")
-    all_df["utc_date"] = all_df["ts"].dt.strftime("%Y-%m-%d")
+    if frames:
+        all_df = pd.concat(frames, ignore_index=True)
+        all_df["ts"] = pd.to_datetime(all_df["ts"], errors="coerce")
+        all_df["expiry"] = pd.to_datetime(all_df["expiry"], errors="coerce")
+        all_df = all_df.dropna(subset=["ts"]).sort_values("ts", kind="stable")
+        all_df["utc_date"] = all_df["ts"].dt.strftime("%Y-%m-%d")
+    else:
+        all_df = pd.DataFrame(columns=list(sorted(required_cols)) + ["utc_date"])
 
     def _ts_to_utc_ms(ts_val: Any) -> Optional[int]:
         if ts_val is None or pd.isna(ts_val):
@@ -3684,7 +3676,8 @@ def load_outcomes_panel_from_disk(
             return None
         if has_arr_ts_col:
             return _ts_col_to_utc_ms(row_obj, "arrival_ts")
-        return fallback_ts_ms
+        # Fail closed when NO explicit receipt/arrival timestamp column exists (NEVER substitute event_ts!)
+        return None
 
     def _parse_leg_seq(val: Any) -> Optional[List[Any]]:
         if val is None:

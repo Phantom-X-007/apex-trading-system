@@ -1055,3 +1055,55 @@ def test_config_validation_rejects_invalid_caps_and_bands() -> None:
         FounderChassisConfig(futures_entry_hurdle_ann=0.01, futures_exit_hurdle_ann=0.04)
     with pytest.raises(ValueError):
         FounderChassisConfig(gold_venue_mode="zero_commission_magic")
+
+
+def test_h7_gld_only_disk_never_feeds_hl_perp_10bp_and_tags_mt5_proxy_honestly(tmp_path: Path) -> None:
+    """H7 Final-Audit Regression: A disk containing ONLY TradFi GLD_D1.csv (no PAXG, no XAUUSD)
+    MUST NEVER assign GLD to `gold_bar` / `hl_perp_10bp` (which must fail closed with 0 HL trades and
+    `NONE` source symbol), while MT5 mode uses GLD strictly tagged as `GLD` proxy."""
+    (tmp_path / "data" / "etf").mkdir(parents=True)
+    start_dt = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    gld_rows = ["date,open,high,low,close,volume"]
+    g_px = 240.0
+    for d in range(60):
+        day_dt = start_dt + timedelta(days=d)
+        nxt = g_px * (1.001 if d < 20 else 1.010)
+        gld_rows.append(
+            f"{day_dt.strftime('%Y-%m-%d')},{g_px:.2f},{nxt*1.005:.2f},{g_px*0.995:.2f},{nxt:.2f},120000"
+        )
+        g_px = nxt
+    (tmp_path / "data" / "etf" / "GLD_D1.csv").write_text("\n".join(gld_rows), encoding="utf-8")
+
+    panel = load_founder_chassis_panel_from_disk(tmp_path, strict=True)
+    assert panel.source_manifest["hl_gold_source_symbol"] is None
+    assert all(b.gold_bar is None for b in panel.bars), "TradFi GLD MUST NEVER populate HL crypto `gold_bar`"
+    assert panel.source_manifest["mt5_gold_source_symbol"] == "GLD"
+    assert panel.source_manifest["mt5_gold_tape_is_proxy"] is True
+
+    sim_hl = simulate_founder_chassis_engine(
+        panel,
+        FounderChassisConfig(
+            gold_venue_mode="hl_perp_10bp",
+            gold_sleeve_weight=1.0,
+            trend_sleeve_weight=0.0,
+            stable_sleeve_weight=0.0,
+            futures_sleeve_weight=0.0,
+        ),
+        include_gold_venue_comparison=False,
+    )
+    assert sim_hl["gold_execution_audit"]["gold_data_source_symbol"] is None
+    assert all(r == 0.0 for r in sim_hl["daily_gross_returns"]), "HL gold mode MUST stay flat when only GLD exists"
+
+    sim_mt5 = simulate_founder_chassis_engine(
+        panel,
+        FounderChassisConfig(
+            gold_venue_mode="mt5_raw_2bp",
+            gold_sleeve_weight=1.0,
+            trend_sleeve_weight=0.0,
+            stable_sleeve_weight=0.0,
+            futures_sleeve_weight=0.0,
+        ),
+        include_gold_venue_comparison=False,
+    )
+    assert sim_mt5["gold_execution_audit"]["gold_data_source_symbol"] == "GLD"
+    assert sim_mt5["gold_execution_audit"]["gold_tape_is_proxy"] is True

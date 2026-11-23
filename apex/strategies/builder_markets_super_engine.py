@@ -932,8 +932,8 @@ def _is_bar_valid(
         return False, "CROSSED_HIGH_LOW"
     if not _is_finite_real(bar.volume_usd) or float(bar.volume_usd) < 0.0:
         return False, "INVALID_VOLUME_USD"
-    if bar.funding_rate_daily is not None and not _is_finite_real(bar.funding_rate_daily):
-        return False, "INVALID_FUNDING_RATE"
+    # Note: non-finite/bool/missing `funding_rate_daily` is handled as unknown_funding in
+    # `opening_blocked_mask` (blocking NEW entries/increases while NEVER blocking risk reductions/closes!)
     if bar.available_depth_usd is not None and (
         not _is_finite_real(bar.available_depth_usd) or float(bar.available_depth_usd) < 0.0
     ):
@@ -2220,7 +2220,7 @@ def simulate_builder_markets_engine(
             hn = held_notional[a]
             bar = panel.bars[a][t]
             is_valid_t = bool(guard.bar_valid_mask[a][t]) if a in guard.bar_valid_mask else True
-            if bar.is_listed and bar.funding_rate_daily is None:
+            if bar.is_listed and (bar.funding_rate_daily is None or not _is_finite_real(bar.funding_rate_daily)):
                 missing_funding_bars += 1
             if bar.is_listed and bar.available_depth_usd is None:
                 missing_depth_bars += 1
@@ -3933,10 +3933,16 @@ def load_builder_panel_from_disk(
     if not frames:
         raise ValueError(f"No valid builder parquet series with >= 1 bar found under {root_path}")
 
-    # Deterministic market selection strictly by canonical asset symbol (ZERO peeking at future volumes or lengths!)
-    selected_assets = sorted(frames.keys())
+    # Strictly causal earliest-listing market ordering: earliest first-bar date FIRST,
+    # breaking ties by canonical symbol name so adding a future-only symbol NEVER displaces
+    # an earlier-listed market under max_assets!
+    selected_assets = sorted(
+        frames.keys(),
+        key=lambda sym: (frames[sym].index.min(), sym),
+    )
     if max_assets is not None and len(selected_assets) > max_assets:
         selected_assets = selected_assets[: max(0, int(max_assets))]
+    selected_assets = sorted(selected_assets)
     if not selected_assets:
         raise ValueError("max_assets selected zero markets")
 

@@ -2073,15 +2073,30 @@ def _simulate_single_weight_stream(
         bar_turn = 0.0
         for c in coins:
             tw = float(target.get(c, 0.0))
-            dw = tw - held[c]
+            hw = held[c]
+            dw = tw - hw
             if abs(dw) > _EPS:
                 b = panel.bars_by_coin[c][t]
-                fee_bp = _venue_taker_bp(b.venue, cfg)
-                slip_bp = cfg.slip_top10_bp if top10_mask_by_bar[t].get(c, False) else cfg.slip_non_top10_bp
-                side_bp = (fee_bp + slip_bp + max(b.half_spread_bp, 0.0) + crowd_bp) * cost_mult
-                cost_ret += abs(dw) * (side_bp / BP_DIVISOR)
-                bar_turn += abs(dw)
-                held[c] = tw
+                has_depth = _bar_is_valid(b) and math.isfinite(b.qvol_usd) and b.qvol_usd > 0.0
+                if not has_depth:
+                    # Zero-volume / zero-depth guard matching central book: NEVER open or flip through
+                    # zero depth; allow pure reductions toward zero and cap sign flips strictly at 0.0 flat!
+                    if hw * tw < 0.0:
+                        tw_exec = 0.0
+                    elif abs(tw) < abs(hw) and hw * tw >= 0.0:
+                        tw_exec = tw
+                    else:
+                        tw_exec = hw
+                else:
+                    tw_exec = tw
+                dw_exec = tw_exec - hw
+                if abs(dw_exec) > _EPS:
+                    fee_bp = _venue_taker_bp(b.venue, cfg)
+                    slip_bp = cfg.slip_top10_bp if top10_mask_by_bar[t].get(c, False) else cfg.slip_non_top10_bp
+                    side_bp = (fee_bp + slip_bp + max(b.half_spread_bp, 0.0) + crowd_bp) * cost_mult
+                    cost_ret += abs(dw_exec) * (side_bp / BP_DIVISOR)
+                    bar_turn += abs(dw_exec)
+                    held[c] = tw_exec
 
         total_turn += bar_turn
         cur_gross = math.fsum(abs(v) for v in held.values())
