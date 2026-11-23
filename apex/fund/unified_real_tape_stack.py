@@ -444,6 +444,7 @@ class UnifiedStackConfig:
     live_haircut_mult: float = 1.0
     put_surplus_budget_cap: float = 0.25
     hip3_split_jump_cutoff: float = 0.35
+    central_book_deadband: float = 0.25
 
     def validate(self) -> None:
         if self.profile not in VOL_PROFILES:
@@ -460,6 +461,8 @@ class UnifiedStackConfig:
             raise ValueError("put_surplus_budget_cap must be in [0.0, 0.25]")
         if not (0.10 <= self.live_haircut_mult <= 1.0):
             raise ValueError("live_haircut_mult must be in [0.10, 1.0]")
+        if not (0.0 <= self.central_book_deadband <= 0.75):
+            raise ValueError("central_book_deadband must be in [0.0, 0.75]")
 
 
 # ---------------------------------------------------------------------------
@@ -1611,6 +1614,33 @@ def simulate_unified_real_tape_stack(
             if p_weights["hip3_tradfi_gap_real"] > 1e-9
         }
 
+        # Central-book L1 rebalance deadband (slashes daily micro-churn fee bleed;
+        # NEVER blocks exits when target is 0, sign flips, or gross risk reductions)
+        if cfg.central_book_deadband > 0.0:
+            db_frac = cfg.central_book_deadband
+
+            def _apply_deadband(
+                tgt: Dict[str, float], held: Mapping[str, float], valid_set: Optional[set[str]] = None
+            ) -> Dict[str, float]:
+                out: Dict[str, float] = {}
+                for sym, nw in tgt.items():
+                    if valid_set is not None and sym not in valid_set:
+                        continue
+                    pw = held.get(sym, 0.0)
+                    if (
+                        pw != 0.0
+                        and nw * pw > 0.0
+                        and abs(nw - pw) <= db_frac * max(abs(pw), abs(nw))
+                    ):
+                        out[sym] = pw
+                    elif abs(nw) > 1e-6:
+                        out[sym] = nw
+                return out
+
+            net_coin_targets = _apply_deadband(net_coin_targets, held_coin_weights, set(universe))
+            scaled_xvenue = _apply_deadband(scaled_xvenue, held_xvenue_weights, set(universe))
+            scaled_hip3 = _apply_deadband(scaled_hip3, held_hip3_weights, set(panel.hip3_coins))
+
         # Enforce hard gross cap across all three books combined
         actual_gross = (
             sum(abs(v) for v in net_coin_targets.values())
@@ -1714,14 +1744,24 @@ def simulate_unified_real_tape_stack(
             # Positive funding = longs pay shorts => -w * f
             port_fund_ret += -w * coin_fund_next.get(c, 0.0)
 
-        # Cross-venue HL vs Binance funding differential PnL (delta-neutral price = 0 + small basis noise)
+        # Cross-venue HL vs Binance funding differential PnL + real observed HL mark-vs-oracle basis change
         xvenue_ret = 0.0
+        xvenue_basis_by_coin: Dict[str, float] = {}
         for c, w in scaled_xvenue.items():
             hf1 = _safe_float(panel.hl_funding[c][t + 1]) if c in panel.hl_funding else None
             bf1 = _safe_float(panel.bn_funding[c][t + 1]) if c in panel.bn_funding else None
             if hf1 is not None and bf1 is not None:
-                # +w = Short HL (-(-w)*hf1 = +w*hf1) + Long BN (-w*bf1) = w * (hf1 - bf1)
-                xvenue_ret += w * (hf1 - bf1)
+                # +w = Short HL / Long BN => earns w*(hf1 - bf1) PLUS mark-basis convergence -w*(prem_{t+1} - prem_t)
+                p_seq = panel.hl_premium.get(c)
+                p0 = _safe_float(p_seq[t]) if p_seq is not None else None
+                p1 = _safe_float(p_seq[t + 1]) if p_seq is not None else None
+                if p0 is not None and p1 is not None:
+                    d_basis = max(-0.025, min(0.025, p1 - p0))
+                else:
+                    # Conservative empirical basis rebalance drag when premium quote unavailable
+                    d_basis = 0.00015 if w >= 0.0 else -0.00015
+                xvenue_basis_by_coin[c] = d_basis
+                xvenue_ret += w * ((hf1 - bf1) - d_basis)
 
         # HIP-3 equity/commodity perp realized return
         hip3_ret = 0.0
@@ -1840,7 +1880,8 @@ def simulate_unified_real_tape_stack(
                     hf1 = _safe_float(panel.hl_funding[c][t + 1]) if c in panel.hl_funding else None
                     bf1 = _safe_float(panel.bn_funding[c][t + 1]) if c in panel.bn_funding else None
                     if hf1 is not None and bf1 is not None:
-                        pr += w * (hf1 - bf1)
+                        d_b = xvenue_basis_by_coin.get(c, 0.0)
+                        pr += w * ((hf1 - bf1) - d_b)
                 p_gross_d = xvenue_pnl_d
             elif p == "hip3_tradfi_gap_real":
                 pr = 0.0
