@@ -381,3 +381,89 @@ def test_codex_round2_regressions_staggered_clones_directional_puts_and_rollback
     with pytest.raises(OSError, match="injected_persistent_ledger_error"):
         gm.persist_grand_main_artifacts(tmp_path, study2, subdir="state/paper/rb_test")
     assert Path(p1["summary_path"]).read_text(encoding="utf-8") == orig_summary_txt
+
+
+def test_codex_round3_regressions_deficit_put_budget_and_concurrent_writes(tmp_path: Path) -> None:
+    """Targeted regressions closing Codex Round-3 HIGH #4 (funding deficit put budget) & HIGH #5 (concurrent writers)."""
+    from datetime import date, timedelta
+    import threading
+
+    # 1. HIGH #4: Missing BTC mark delays put buy through a funding deficit -> MUST spend $0.00 when mark returns!
+    n = 95
+    d0 = date(2025, 1, 1)
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n))
+    rets = [0.004 if (i % 2 == 0) else 0.008 for i in range(n)]
+    # Positive funding builds reserve during bars 25..45, then a massive funding deficit on bar 46 wipes out surplus (stays negative!)
+    fund = [0.003 if i < 46 else (-0.25 if i == 46 else 0.0) for i in range(n)]
+    sl = gm.GrandSleeveSeries(
+        sleeve_id="deficit_funding_sleeve",
+        label="Deficit Funding Sleeve",
+        engine_id="test_def",
+        wave_cohort="LIVE_CORE",
+        pillar="LIVE_CORE_EARLY_NOV",
+        hl_only_eligible=True,
+        daily_returns=tuple(rets),
+        is_carry_funding_sleeve=True,
+        daily_funding_returns=tuple(fund),
+    )
+    # 1a. Missing BTC across bars 0..54 + funding crash at bar 46 -> strictly $0.00 spent when mark returns at bar 55!
+    btc_c_delay = [None if i < 55 else 60_000.0 for i in range(n)]
+    p_def_delay = gm.GrandMarketPanel(
+        dates=dates,
+        sleeves=(sl,),
+        btc_returns=tuple([0.001] * n),
+        btc_close=tuple(btc_c_delay),
+        source_label="deterministic_grand_fixture",
+    )
+    sim_delay = gm.simulate_grand_main_stack(
+        p_def_delay,
+        gm.GrandMainStackConfig(use_svi_put_hedge=True, use_c283_clone_guard=False, warmup_days=25),
+    )
+    assert Decimal(sim_delay["svi_put_discipline"]["cumulative_net_funding_usd"]) < Decimal("0.00")
+    assert Decimal(sim_delay["svi_put_discipline"]["reconciled_funding_surplus_usd"]) > Decimal("0.00")
+    assert sim_delay["svi_put_discipline"]["put_spend_usd"] == "0.00"
+    assert sim_delay["svi_put_discipline"]["within_25pct_surplus_cap"] is True
+
+    # 1b. Same-day BTC return ON bar 46 when massive funding crash occurs on bar 46 -> STILL $0.00 spent!
+    btc_c_same = [None if i < 46 else 60_000.0 for i in range(n)]
+    p_def_same = gm.GrandMarketPanel(
+        dates=dates,
+        sleeves=(sl,),
+        btc_returns=tuple([0.001] * n),
+        btc_close=tuple(btc_c_same),
+        source_label="deterministic_grand_fixture",
+    )
+    sim_same = gm.simulate_grand_main_stack(
+        p_def_same,
+        gm.GrandMainStackConfig(use_svi_put_hedge=True, use_c283_clone_guard=False, warmup_days=25),
+    )
+    assert Decimal(sim_same["svi_put_discipline"]["cumulative_net_funding_usd"]) < Decimal("0.00")
+    assert sim_same["svi_put_discipline"]["put_spend_usd"] == "0.00"
+    assert sim_same["svi_put_discipline"]["within_25pct_surplus_cap"] is True
+
+    # 2. HIGH #5: Concurrent persist_grand_main_artifacts calls MUST serialize and keep snapshot == ledger head!
+    panel_c = gm.build_grand_fixture_panel(n_days=140, seed=61)
+    base_s = gm.run_complete_grand_main_study(panel_c, run_lookahead_proof=False, include_full_system_omnibus=False)
+    errs: list[Exception] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            s_copy = dict(base_s)
+            s_copy["summary_sha256"] = f"{idx:064x}"
+            gm.persist_grand_main_artifacts(tmp_path, s_copy, subdir="state/paper/conc_test")
+        except Exception as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errs
+    out_dir = tmp_path / "state" / "paper" / "conc_test"
+    ver = gm.verify_grand_main_ledger(out_dir / "grand_main_ledger.jsonl")
+    assert ver["valid"] is True
+    assert ver["entries"] == 6
+    last_entry = json.loads((out_dir / "grand_main_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    snap_doc = json.loads((out_dir / "grand_main_summary.json").read_text(encoding="utf-8"))
+    assert snap_doc["summary_sha256"] == last_entry["summary_sha256"]

@@ -114,8 +114,69 @@ import os
 from pathlib import Path
 import random
 import tempfile
+import threading
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from apex.trials import REGISTRY_TRIALS
+
+_PERSIST_LOCK_GUARD = threading.Lock()
+_PERSIST_DIR_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_dir_lock(out_dir: Path) -> threading.Lock:
+    key = str(out_dir.resolve()).lower()
+    with _PERSIST_LOCK_GUARD:
+        lk = _PERSIST_DIR_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _PERSIST_DIR_LOCKS[key] = lk
+        return lk
+
+
+class _DirectoryWriteGuard:
+    """Thread + cross-process exclusive critical-section lock for snapshot+ledger atomicity."""
+
+    def __init__(self, out_dir: Path, timeout_s: float = 15.0) -> None:
+        self._out_dir = out_dir.resolve()
+        self._tlock = _get_dir_lock(self._out_dir)
+        self._lockfile = self._out_dir / ".apex_write.lock"
+        self._timeout_s = timeout_s
+        self._fd: Optional[int] = None
+
+    def __enter__(self) -> "_DirectoryWriteGuard":
+        self._tlock.acquire()
+        try:
+            self._out_dir.mkdir(parents=True, exist_ok=True)
+            deadline = time.monotonic() + self._timeout_s
+            while True:
+                try:
+                    self._fd = os.open(str(self._lockfile), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(self._fd, f"{os.getpid()}\n".encode("ascii"))
+                    break
+                except FileExistsError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"FAIL_CLOSED_LOCK_TIMEOUT: could not acquire {self._lockfile}")
+                    time.sleep(0.01)
+            return self
+        except Exception:
+            self._tlock.release()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            if self._fd is not None:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+                self._fd = None
+            try:
+                if self._lockfile.exists():
+                    self._lockfile.unlink()
+            except OSError:
+                pass
+        finally:
+            self._tlock.release()
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety & Governance Constants
@@ -1269,6 +1330,7 @@ def simulate_grand_main_stack(
     carry_yield_hwm_dec = ZERO
     reconciled_funding_surplus_dec = ZERO
     pending_put_budget_dec = ZERO
+    ever_exceeded_live_funding_cap = False
     active_puts: List[Tuple[int, int, Decimal, float]] = []  # (entry_idx, exp_idx, notional_d, ref_btc)
     unresolved_mark_bars = 0
     insolvent = False
@@ -1762,19 +1824,34 @@ def simulate_grand_main_stack(
                     next_puts.append((entry_idx, exp_idx, notional_d, ref_btc))
             active_puts = next_puts
 
-            # Step B: Buy new 30d 10% OTM puts priced via causal Gatheral SVI + Black-76 strictly from perp funding surplus!
-            if pending_put_budget_dec >= Decimal("25.00") and btc_p1 is not None and btc_p1 > 0.0:
+            # Step B: Buy new 30d 10% OTM puts priced via causal Gatheral SVI + Black-76 strictly from
+            # LIVE net-positive cumulative perp funding surplus (NEVER spending reserved budget during a funding deficit,
+            # including a same-day funding loss on bar t+1!).
+            effective_live_funding = min(cum_carry_yield_net_dec, cum_carry_yield_net_dec + day_carry_surplus_d)
+            live_net_funding_pos = effective_live_funding if effective_live_funding > ZERO else ZERO
+            max_allowed_lifetime_put_spend = (
+                live_net_funding_pos * Decimal(str(cfg.put_surplus_budget_cap))
+            ).quantize(CENT, rounding=ROUND_DOWN)
+            spendable_now = max_allowed_lifetime_put_spend - sum_put_spend_dec
+            if spendable_now < ZERO:
+                spendable_now = ZERO
+            avail_put_spend = pending_put_budget_dec if pending_put_budget_dec <= spendable_now else spendable_now
+            if avail_put_spend >= Decimal("25.00") and btc_p1 is not None and btc_p1 > 0.0:
                 prem_rate, svi_diag = _svi_black76_otm_put_premium_rate(btc_rv, otm_frac=0.10, tenor_days=30)
                 last_svi_calib = svi_diag
-                put_spend_d = pending_put_budget_dec
-                pending_put_budget_dec = ZERO
+                put_spend_d = avail_put_spend
+                if sum_put_spend_dec + put_spend_d > max_allowed_lifetime_put_spend:
+                    ever_exceeded_live_funding_cap = True
+                pending_put_budget_dec = max(ZERO, pending_put_budget_dec - put_spend_d)
                 notional_d = (put_spend_d / Decimal(str(round(prem_rate, 6)))).quantize(CENT, rounding=ROUND_DOWN)
                 active_puts.append((t + 1, t + 31, notional_d, btc_p1))
 
             # Step C: Accrue strictly <= cap (ROUND_DOWN) of TRUE NET cumulative PERP FUNDING/CARRY surplus
             # ABOVE HIGH-WATER MARK ONLY (NEVER mixing T-Bill idle yield or directional alpha; $0 principal borrowed!)
             cum_carry_yield_net_dec += day_carry_surplus_d
-            if cum_carry_yield_net_dec > carry_yield_hwm_dec:
+            if cum_carry_yield_net_dec <= ZERO:
+                pending_put_budget_dec = ZERO
+            elif cum_carry_yield_net_dec > carry_yield_hwm_dec:
                 new_hwm_surplus = cum_carry_yield_net_dec - carry_yield_hwm_dec
                 carry_yield_hwm_dec = cum_carry_yield_net_dec
                 reconciled_funding_surplus_dec += new_hwm_surplus
@@ -1904,10 +1981,16 @@ def simulate_grand_main_stack(
         for cid in sorted(set(sl.wave_cohort for sl in eligible_sleeves))
     }
 
+    net_funding_pos_final = cum_carry_yield_net_dec if cum_carry_yield_net_dec > ZERO else ZERO
     surplus_util = (
         float(sum_put_spend_dec) / float(reconciled_funding_surplus_dec)
         if reconciled_funding_surplus_dec > ZERO
         else 0.0
+    )
+    within_put_cap = (not ever_exceeded_live_funding_cap) and (
+        (sum_put_spend_dec == ZERO)
+        if net_funding_pos_final <= ZERO and reconciled_funding_surplus_dec <= ZERO
+        else (surplus_util <= cfg.put_surplus_budget_cap + 1e-9)
     )
     prefix_sha16 = hashlib.sha256(dumps_strict_json(prefix_records).encode("utf-8")).hexdigest()[:16]
 
@@ -1981,10 +2064,11 @@ def simulate_grand_main_stack(
             "surplus_source": "PERP_FUNDING_CARRY_HWM_ONLY_EXCL_TBILL_YIELD",
             "last_svi_calibration": dict(last_svi_calib),
             "reconciled_funding_surplus_usd": format(reconciled_funding_surplus_dec, "f"),
+            "cumulative_net_funding_usd": format(cum_carry_yield_net_dec, "f"),
             "put_spend_usd": format(sum_put_spend_dec, "f"),
             "put_payoff_usd": format(sum_put_payoff_dec, "f"),
             "surplus_utilization_ratio": round(surplus_util, 6),
-            "within_25pct_surplus_cap": surplus_util <= cfg.put_surplus_budget_cap + 1e-9,
+            "within_25pct_surplus_cap": within_put_cap,
             "principal_borrowed_usd": "0.00",
         },
         "pillars": pillar_summary,
@@ -2848,61 +2932,62 @@ def persist_grand_main_artifacts(
     summary_path = out_dir / "grand_main_summary.json"
     ledger_path = out_dir / "grand_main_ledger.jsonl"
 
-    prev_hash = "0" * 64
-    seq = 0
-    had_ledger = ledger_path.exists()
-    prev_ledger_text = ""
-    if had_ledger:
-        pre_ver = verify_grand_main_ledger(ledger_path)
-        if not pre_ver["valid"]:
-            raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing grand ledger invalid ({pre_ver['error']})")
-        prev_ledger_text = ledger_path.read_text(encoding="utf-8")
-        seq = int(pre_ver["entries"])
-        prev_hash = str(pre_ver["head_sha256"])
+    with _DirectoryWriteGuard(out_dir):
+        prev_hash = "0" * 64
+        seq = 0
+        had_ledger = ledger_path.exists()
+        prev_ledger_text = ""
+        if had_ledger:
+            pre_ver = verify_grand_main_ledger(ledger_path)
+            if not pre_ver["valid"]:
+                raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing grand ledger invalid ({pre_ver['error']})")
+            prev_ledger_text = ledger_path.read_text(encoding="utf-8")
+            seq = int(pre_ver["entries"])
+            prev_hash = str(pre_ver["head_sha256"])
 
-    flag = summary.get("flagship_grand_stack") or {}
-    body = {
-        "seq": seq,
-        "prev_sha256": prev_hash,
-        "schema_version": SCHEMA_VERSION,
-        "execution_mode": EXECUTION_MODE,
-        "live_order_capable": LIVE_ORDER_CAPABLE,
-        "date_range": summary.get("date_range"),
-        "ending_nav_usd": (flag.get("decimal_nav_accounting") or {}).get("ending_nav_usd"),
-        "cagr": (flag.get("metrics") or {}).get("cagr"),
-        "sharpe": (flag.get("metrics") or {}).get("sharpe"),
-        "max_drawdown": (flag.get("metrics") or {}).get("max_drawdown"),
-        "summary_sha256": summary.get("summary_sha256"),
-    }
-    sha = hashlib.sha256(dumps_strict_json(body).encode("utf-8")).hexdigest()
-    entry = dict(body)
-    entry["entry_sha256"] = sha
+        flag = summary.get("flagship_grand_stack") or {}
+        body = {
+            "seq": seq,
+            "prev_sha256": prev_hash,
+            "schema_version": SCHEMA_VERSION,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "date_range": summary.get("date_range"),
+            "ending_nav_usd": (flag.get("decimal_nav_accounting") or {}).get("ending_nav_usd"),
+            "cagr": (flag.get("metrics") or {}).get("cagr"),
+            "sharpe": (flag.get("metrics") or {}).get("sharpe"),
+            "max_drawdown": (flag.get("metrics") or {}).get("max_drawdown"),
+            "summary_sha256": summary.get("summary_sha256"),
+        }
+        sha = hashlib.sha256(dumps_strict_json(body).encode("utf-8")).hexdigest()
+        entry = dict(body)
+        entry["entry_sha256"] = sha
 
-    had_summary = summary_path.exists()
-    prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
-    try:
-        _atomic_write_text(summary_path, dumps_strict_json(summary, indent=2) + "\n")
-        _atomic_write_text(ledger_path, prev_ledger_text + dumps_strict_json(entry) + "\n")
-        ver = verify_grand_main_ledger(ledger_path)
-        if not ver["valid"]:
-            raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
-    except Exception:
-        # Always restore snapshot independently FIRST so a failing ledger write never leaves uncommitted snapshot!
+        had_summary = summary_path.exists()
+        prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
         try:
-            if had_summary and prev_summary_text is not None:
-                _atomic_write_text(summary_path, prev_summary_text)
-            elif summary_path.exists():
-                summary_path.unlink()
+            _atomic_write_text(summary_path, dumps_strict_json(summary, indent=2) + "\n")
+            _atomic_write_text(ledger_path, prev_ledger_text + dumps_strict_json(entry) + "\n")
+            ver = verify_grand_main_ledger(ledger_path)
+            if not ver["valid"]:
+                raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
         except Exception:
-            pass
-        try:
-            if had_ledger:
-                _atomic_write_text(ledger_path, prev_ledger_text)
-            elif ledger_path.exists():
-                ledger_path.unlink()
-        except Exception:
-            pass
-        raise
+            # Always restore snapshot independently FIRST so a failing ledger write never leaves uncommitted snapshot!
+            try:
+                if had_summary and prev_summary_text is not None:
+                    _atomic_write_text(summary_path, prev_summary_text)
+                elif summary_path.exists():
+                    summary_path.unlink()
+            except Exception:
+                pass
+            try:
+                if had_ledger:
+                    _atomic_write_text(ledger_path, prev_ledger_text)
+                elif ledger_path.exists():
+                    ledger_path.unlink()
+            except Exception:
+                pass
+            raise
 
     return {
         "summary_path": str(summary_path),
@@ -3785,7 +3870,7 @@ def load_grand_main_real_panel_from_disk(
         w18_panel = w18.load_fresh_multi_asset_panel_from_disk(root_p, start_date=start_date)
         tpl_by_id = {tpl.template_id: tpl for tpl in w18.SINGLE_MARKET_TEMPLATES}
         for sid, lbl, cluster_name, tpl_name, pil, hl_ok, is_c in (
-            ("w18_meme_extreme_carry", "Wave 18 Specialist: Crypto Memes Extreme Carry", "CRYPTO_MEMES_HIGHBETA", "CARRY_EXTREME_5_25PCT", "MEME_UNLOCKS_SPECIALISTS", True, True),
+            ("w18_meme_extreme_carry", "Wave 18 Specialist: Crypto Memes Extreme Carry", "CRYPTO_MEMES_HIGHBETA", "CARRY_EXTREME_5_25PCT", "MEME_UNLOCKS_SPECIALISTS", False, False),
             ("w18_gold_slow_trend", "Wave 18 Specialist: Precious Metals Slow Trend 40/120", "PRECIOUS_METALS_GOLD", "TSMOM_SLOW_40_120", "MT5_MACRO_FX_GOLD", False, False),
         ):
             tpl_obj = tpl_by_id.get(tpl_name)
