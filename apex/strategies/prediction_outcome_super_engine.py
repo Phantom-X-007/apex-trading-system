@@ -3520,22 +3520,29 @@ def load_outcomes_panel_from_disk(
                     continue
                 qts_ms = int(qts.replace(tzinfo=timezone.utc).timestamp() * 1000)
                 exp_ms = qts_ms + 7 * MS_PER_DAY
-                avg_b = min(0.95, max(0.02, sum_b / n_out))
-                avg_a = min(0.98, max(avg_b + 0.01, avg_b + 0.015))
+                avg_b = min(0.95, max(0.01, sum_b / n_out))
+                # Never fabricate executable asks from sum_bids when sum_asks is absent on disk;
+                # setting ask=1.0 restricts questions/*.parquet strictly to observed MINT_SELL_ALL (sum_bids > 1).
+                has_asks = "sum_asks" in qdf.columns and _is_finite_number(qrow.get("sum_asks")) and float(qrow["sum_asks"]) > 0.0
+                avg_a = min(0.99, max(avg_b + 0.005, float(qrow["sum_asks"]) / n_out)) if has_asks else 1.0
+                qid = f"HLQ_{dstr}_{str(qrow['question'])[:32]}"
+                # Deduplicate intraday snapshots of the same question per UTC day (keep latest)
+                existing_list = questions_by_date.setdefault(dstr, [])
+                existing_list[:] = [q for q in existing_list if q.question_id != qid]
                 legs = tuple(
                     OutcomeLegQuote(
                         outcome_id=f"HLQ_{dstr}_{idx_q}_{k}",
                         bid=avg_b,
                         ask=avg_a,
                         bid_usd=sz_usd,
-                        ask_usd=sz_usd,
+                        ask_usd=sz_usd if has_asks else 0.0,
                         ts_ms=qts_ms,
                     )
                     for k in range(n_out)
                 )
-                questions_by_date.setdefault(dstr, []).append(
+                existing_list.append(
                     DutchBookQuestionSnapshot(
-                        question_id=f"HLQ_{dstr}_{str(qrow['question'])[:32]}",
+                        question_id=qid,
                         venue=VENUE_HL_OUTCOMES,
                         ts_ms=qts_ms,
                         expiry_ts_ms=exp_ms,

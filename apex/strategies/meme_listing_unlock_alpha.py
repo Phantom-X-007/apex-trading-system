@@ -3205,6 +3205,36 @@ def load_meme_event_panel_from_disk(
         if sym not in close_map:
             close_map[sym], high_map[sym], low_map[sym], qvol_map[sym] = c_s, h_s, l_s, q_s
             return
+        # Guard against 1000x / 1M contract-multiplier stitching (e.g. kDOGS/kNEIRO vs DOGS/NEIRO)
+        old_c = close_map[sym]
+        common = old_c.index.intersection(c_s.index)
+        scale_factor = 1.0
+        ratio: Optional[float] = None
+        if len(common) >= 1:
+            ratios = (c_s.reindex(common) / old_c.reindex(common).replace(0.0, float("nan"))).dropna()
+            ratios = ratios[ratios > 0.0]
+            if len(ratios) >= 1:
+                ratio = float(ratios.median())
+        elif len(old_c) >= 1 and len(c_s) >= 1:
+            # Check nearest boundary price continuity across disjoint spans
+            old_last = float(old_c.iloc[-1])
+            new_first = float(c_s.iloc[0])
+            if old_last > 0.0 and new_first > 0.0:
+                ratio = new_first / old_last
+        if ratio is not None and (ratio > 5.0 or ratio < 0.2):
+            # Snap exact 1000x / 1e6x contract multipliers; otherwise reject incompatible stitch
+            snapped = None
+            for mult in (1000.0, 1_000_000.0, 1e-3, 1e-6):
+                if 0.5 <= (ratio / mult) <= 2.0:
+                    snapped = mult
+                    break
+            if snapped is None:
+                return
+            scale_factor = 1.0 / snapped
+        if scale_factor != 1.0:
+            c_s = c_s * scale_factor
+            h_s = h_s * scale_factor
+            l_s = l_s * scale_factor
         if prefer_new:
             close_map[sym] = c_s.combine_first(close_map[sym])
             high_map[sym] = h_s.combine_first(high_map[sym])
