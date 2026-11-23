@@ -1117,3 +1117,29 @@ Worktree: `C:\Users\User\apex-work-lead`, branch `lead/hardening-20261121` off `
   - `python -m apex.security_audit --root .`: **`7/7 PASS, 0 violations`** (`scanned=970`, `strategy_purity=53`).
 - **Safety Posture (Unchanged):**
   - Mainnet remains **DISARMED** (`state/mainnet/ARMED` absent), `HARD_CAP_USD = $5,000`, `0/24` live OMS switches enabled, `docs/HL_EDGE.md` / `apex/trials.py` / `tests/test_evidence_laneD.py` untouched, zero live orders submitted, zero trading runners restarted. All 20 Wave 13–16 engines remain strictly `PAPER_SHADOW_ONLY` (`LIVE_ORDER_CAPABLE = False`, `FEE_SCHEDULE_VERIFIED = False`).
+
+## 2026-11-23 (Lead Dev / Antigravity): Wave 17 Grand Omni-Market Expansion (`12` New Audited Engines -> `107/107`), Cross-Provider `codex` Sign-Off (`0 CRITICAL · 0 HIGH`) & APEX Terminal `v17.1.0`
+
+- **12 New Institutional Wave 17 Modules (`t3/wave17-omni-market-superstack`, `df398ab9` — ALL `PAPER_SHADOW_ONLY`, `LIVE_ORDER_CAPABLE = False`, `FEE_SCHEDULE_VERIFIED = False`):**
+  - **10 Global-Market Specialist Engines (`apex/strategies/`):**
+    1. `mt5_macro_fx_commodities_engine.py` — IC Markets MT5 Raw Macro FX, Gold (`XAUUSD`), Indices & Commodities (`23/23` pytest).
+    2. `meme_listing_unlock_alpha.py` — Token Unlocks, New Listings & Meme Momentum (`29/29` pytest).
+    3. `prediction_outcome_super_engine.py` — Hyperliquid Outcomes, Polymarket & Kalshi Digital Pricing + Dutch-Book Parity (`29/29` pytest).
+    4. `builder_markets_super_engine.py` — HIP-3 Builder Perps (`xyz:`/`io:`/`para:`) & Binance TradFi Twin Parity + Weekend Gap (`29/29` pytest).
+    5. `hlp_liquidation_oi_flow_alpha.py` — HLP Vault Positioning, Liquidation Cascades & OI Flow (`26/26` pytest).
+    6. `spot_basis_notices_delist_alpha.py` — Spot-Perp Carry Basis, Exchange Notices & Delisting Squeeze (`25/25` pytest).
+    7. `onchain_defi_vrp_events_engine.py` — On-Chain DeFi TVL/Stablecoin Flows, LST Pegs & Vintage VRP Tail Options (`29/29` pytest).
+    8. `l2_depth_maker_mm_super_engine.py` — L2 Orderbook Imbalance, Maker Rebate Queue & Intafaced House MM (`27/27` pytest).
+    9. `shock_seasonality_whale_twap_engine.py` — Cross-Sectional Shock Resilience, Holiday/Seasonality Clock, TWAP Lifecycle & Whale/Vault Flow (`25/25` pytest).
+    10. `founder_chassis_gold_stable_arb_engine.py` — Founder SuperATR Refined Gold (`XAUUSD` MT5 2bp vs `PAXG` HL 10bp), Multi-Asset Trend, Stablecoin Peg/sUSDe Yield & Calendar Futures (`28/28` pytest).
+  - **2 Master Real-PC Multi-Venue Benchmark Stacks (`apex/fund/`):**
+    11. `unified_real_tape_stack.py` — Unified Top-150 Crypto + HIP-3 Real-Tape Stack (`12/12` pytest; real PC `1,026` days `2024-02-01..2026-11-22`, `$200k` Separate Margin `LP_10V` `+5.94%` CAGR / SR `0.70`, Prime `MAX_PROP_50V` `+13.47%` CAGR / `$285.3k`, Ledger `VALID=True`).
+    12. `omni_market_unified_stack.py` — Grand All-Markets Omni Super-Stack unifying all 11 real engines / 35 sleeves across 6 global verticals (`10/10` pytest; real PC `997` days `2024-03-02..2026-11-23`, Lookahead `PASS` `0/645` mismatches, `$0.00` Decimal conservation, Static Equal-Weight `-15.20%` CAGR / SR `-1.53` -> Causal Bandit+C283+VolParity Flagship Separate Margin `+17.57%` CAGR / SR `+2.03` / DD `-7.78%` / `$311.2k`, Prime `MAX_PROP_50V` `+26.04%` CAGR / SR `+1.85` / `$376.4k`, `4/4` Cost Stress positive `1.0x..3.0x` with `2.0x` SR `+1.07`, `4/4` Purged WF OOS folds positive `+16.83%` CAGR / SR `+1.87`, CSCV `PBO = 0.0571`, Null Control SR `-0.1221`, Ledger `VALID=True`, `0` live orders).
+- **Cross-Provider `codex / gpt-6.2-sol (high)` Adversarial Sign-Off (`0 CRITICAL · 0 HIGH` at `df398ab9`):**
+  - Completed full multi-round independent adversarial audits (Groups A & B Round 1 -> Round 2 -> Final Sign-Off -> 9-item -> 4-item -> B3 closure) verifying **`0 CRITICAL · 0 HIGH`** across all 12 Wave 17 modules (including strict receipt-timestamp gating, earliest-listed market ordering, `np.bool_` & pre-dedup invalid funding fail-closed handling, zero-depth sign-flip clamping, `GLD` vs `PAXG` vs `XAUUSD` provenance isolation, and aligned 15-bar C283 clone clustering across bandit & static routing).
+- **APEX Terminal `v17.1.0` Full Wave 17 Real-PC Performance Integration (`79de207a`):**
+  - Expanded `apex/app/arsenal_data.py` & `arsenal_viz.js` to **`107/107` verified institutional engines on disk**, adding Section B3 (**Wave 17 Grand Omni-Market All-Venues Real-PC Performance** with 6 global verticals, 15-row multi-venue matrix, top specialist sleeves, Unified Top-150 ribbon, per-row `Real PC` badges, and clickable Engine Dossier performance cards).
+  - Enhanced `apex/app/predictions_data.py` & `predictions_viz.js` with inline CSP-safe SVG Flagship Equity Curve (`data-pr-svg="omni-equity"`), 6 vertical cards, multi-venue matrix, honest `PAPER_SHADOW_ONLY` sleeve predictions, and honest `NOT YET WRITTEN` empty states.
+  - Bumped `VERSION = "17.1.0"`, `SHELL = "apex-shell-v17-1"`, verified `test_arsenal_view.py` (`11/11`), `test_predictions_view.py` (`7/7`), `test_terminal_sprint17.py` (`4/4` incl. `node --check` on all 14 JS + `sw.js` & Node VM render checks), and `python -X specialize=0 -m apex.security_audit --root .` (**`7/7 PASS, 0 violations`** across `982` files & `63` strategy modules).
+- **Safety & Operational Posture (Unchanged):**
+  - Mainnet remains **DISARMED** (`state/mainnet/ARMED` absent), `HARD_CAP_USD = $5,000`, `0/24` live OMS switches enabled, `docs/HL_EDGE.md` / `apex/trials.py` / `tests/test_evidence_laneD.py` untouched, zero live orders sent, zero trading runners or web servers (`PID 696`) restarted without explicit owner authorization.
