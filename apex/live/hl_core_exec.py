@@ -175,31 +175,58 @@ def perp_targets(t: dict, spot_held_frac: float) -> Dict[str, float]:
     return out
 
 
-def check_halt(equity: float, st: dict, day: str, max_dd: Optional[float] = None, max_day: Optional[float] = None) -> Optional[str]:
-    """Updates peak and day start in st. The reason to flatten, if any. Once tripped it stays tripped until cleared by hand. Another book may set its own limits."""
+def check_halt(equity: float, st: dict, day: str, max_dd: Optional[float] = None, max_day: Optional[float] = None,
+               at: Optional[pd.Timestamp] = None) -> Optional[str]:
+    """Updates peak and day start in st. The reason to flatten, if any. Once tripped it stays tripped until cleared by hand. Another book may set its own limits.
+    at: when this reading was taken (the runner's clock), for oms_switches.DAY_STOP_ACROSS_GAP; None leaves the rule as it was."""
+    from . import oms_switches as sw
     max_dd, max_day = MAX_DD if max_dd is None else max_dd, MAX_DAY_LOSS if max_day is None else max_day
     if st.get("tripped"):
         return st["tripped"]
+    gap = _gap_loss(equity, st, day, at) if sw.DAY_STOP_ACROSS_GAP and at is not None else None
+    if sw.DAY_STOP_ACROSS_GAP and at is not None:
+        st["last"], st["last_at"] = equity, pd.Timestamp(at).isoformat()
     st["peak"] = max(float(st.get("peak", equity)), equity)
     if st.get("day") != day:
         st["day"], st["day_start"] = day, equity
     dd = 1 - equity / st["peak"]
     day_loss = 1 - equity / float(st["day_start"])
     why = f"drawdown {dd:.1%}" if dd >= max_dd else (f"day loss {day_loss:.1%}" if day_loss >= max_day else None)
+    if not why and gap is not None and gap[0] >= max_day:
+        why = f"day loss {gap[0]:.1%} across a {gap[1]:.1f} h gap"
     if why:
         st["tripped"] = why
     return why
+
+
+def _gap_loss(equity: float, st: dict, day: str, at) -> Optional[Tuple[float, float]]:
+    """oms_switches.DAY_STOP_ACROSS_GAP: on the first reading of a new UTC day, the loss since the last reading and the hours since it, when
+    that reading is less than DAY_GAP_MAX_H old. None otherwise: the same day, no reading kept, an unreadable one, or a clock that went back."""
+    from . import oms_switches as sw
+    if not sw.TRANSFER_ADJUST:                       # without it a withdrawal during the gap reads as a loss (review, 2026-11-23)
+        return None
+    if st.get("day") in (None, day):
+        return None
+    try:
+        last = float(st["last"])
+        hours = (pd.Timestamp(at) - pd.Timestamp(st["last_at"])) / pd.Timedelta(hours=1)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(last) and last > 0 and 0 <= hours < sw.DAY_GAP_MAX_H):
+        return None
+    return 1 - equity / last, hours
 
 
 def _equity(venue: Venue, spot, px: float) -> float:
     return venue.account()[0] + spot.net_value(px)
 
 
-def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Callable = time.sleep, max_dd: Optional[float] = None, max_day: Optional[float] = None) -> Optional[str]:
+def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Callable = time.sleep, max_dd: Optional[float] = None, max_day: Optional[float] = None,
+                   at: Optional[pd.Timestamp] = None) -> Optional[str]:
     """check_halt, with a fresh read before a new trip. A real loss is still there 20 seconds later, a bad print usually is not."""
     from . import oms_switches as sw
     trial = dict(st)
-    why = check_halt(_equity(venue, spot, px), trial, day, max_dd, max_day)
+    why = check_halt(_equity(venue, spot, px), trial, day, max_dd, max_day, at)
     if why and not st.get("tripped"):
         pause(CONFIRM_S)
         getattr(venue, "refresh", lambda: None)()           # a paper venue keeps its prices for the cycle: the second look must be a new read
@@ -210,10 +237,10 @@ def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Cal
             else:
                 st.update(trial)
                 return why
-        why = check_halt(_equity(venue, spot, again), st, day, max_dd, max_day)
-        return _mark_trip(venue, st, why or _account_halt(venue, st, day, pause, max_dd, max_day))
+        why = check_halt(_equity(venue, spot, again), st, day, max_dd, max_day, at)
+        return _mark_trip(venue, st, why or _account_halt(venue, st, day, pause, max_dd, max_day, at))
     st.update(trial)
-    return _mark_trip(venue, st, why or _account_halt(venue, st, day, pause, max_dd, max_day))
+    return _mark_trip(venue, st, why or _account_halt(venue, st, day, pause, max_dd, max_day, at))
 
 
 def _mark_trip(venue: Venue, st: dict, why: Optional[str]) -> Optional[str]:
@@ -224,7 +251,8 @@ def _mark_trip(venue: Venue, st: dict, why: Optional[str]) -> Optional[str]:
     return why
 
 
-def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Optional[float], max_day: Optional[float]) -> Optional[str]:
+def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Optional[float], max_day: Optional[float],
+                  at: Optional[pd.Timestamp] = None) -> Optional[str]:
     """The same limits on the account's own value, for a venue that states one apart from its book (the testnet copy, limit_equity):
     its book adds the paper shadow's P&L since that book began (+$781 at the 2026-11-18 reset), so a loss on the account itself could sit
     inside the whole book's figure. Its own peak and day start are kept in st["real"]; a trip, confirmed on a second read like the book's,
@@ -246,7 +274,7 @@ def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Opt
     if sub.get("after_trip"):                               # the owner cleared a trip: the account's peak and day start begin again here
         sub = {}
     trial = dict(sub)
-    why = check_halt(eq, trial, day, max_dd, max_day)
+    why = check_halt(eq, trial, day, max_dd, max_day, at)
     if why:
         pause(CONFIRM_S)
         getattr(venue, "refresh", lambda: None)()
@@ -254,7 +282,7 @@ def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Opt
         if again is None:                                   # no second reading: the first stands, as flat is the safe side
             sub = trial
         else:
-            why = check_halt(again, sub, day, max_dd, max_day)
+            why = check_halt(again, sub, day, max_dd, max_day, at)
     else:
         sub = trial
     sub.pop("tripped", None)
@@ -414,7 +442,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
                 return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
             perp_eq_peek, _ = venue.account()
             trial_st = dict(st_peek)
-            if not check_halt(perp_eq_peek + spot.net_value(0.0), trial_st, str(now.date()), max_dd=max_dd, max_day=max_day):
+            if not check_halt(perp_eq_peek + spot.net_value(0.0), trial_st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now):
                 return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
         px_val = 0.0
     else:
@@ -423,7 +451,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     equity = perp_equity + (spot.net_value(px_val) if px_val > 0 or spot.holding() == 0 else 0.0)
     st = _load(state / "risk.json")
     was_tripped = bool(st.get("tripped"))
-    why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day)
+    why = confirmed_halt(venue, spot, px_val, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
     _save(state / "risk.json", st)
     if why and not was_tripped:
         # OMS review 2026-11-20 (H1): a new trip is confirmed on a second read CONFIRM_S later, after venue.refresh(), but the flatten was
@@ -579,7 +607,7 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp, max_dd: Optional[f
         if spot.holding() > 0:
             why = st.get("tripped")
         else:
-            why = confirmed_halt(venue, spot, 0.0, st, str(now.date()), max_dd=max_dd, max_day=max_day)
+            why = confirmed_halt(venue, spot, 0.0, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
             _save(state / "risk.json", st)
         if (why or flat_flag) and (pos or spot.holding() > 0):
             return why or "operator flatten", 0.0
@@ -588,7 +616,7 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp, max_dd: Optional[f
     st = _load(state / "risk.json")
     if not st and not pos and not spot.holding():
         return None, px                                     # nothing held and never run: the schedule decides
-    why = confirmed_halt(venue, spot, px, st, str(now.date()), max_dd=max_dd, max_day=max_day)
+    why = confirmed_halt(venue, spot, px, st, str(now.date()), max_dd=max_dd, max_day=max_day, at=now)
     _save(state / "risk.json", st)
     if (why or (state / "FLATTEN").exists()) and (pos or spot.holding() > 0):
         return why or "operator flatten", px

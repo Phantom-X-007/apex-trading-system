@@ -114,6 +114,21 @@ FLATTEN_WITHOUT_HYPE = False
 # (and mainnet.risk_tripped) treat a tripped risk.json.bak as tripped even when risk.json itself reads untripped.
 BAK_TRIP_STICKY = False
 
+# ---------------------------------------------------------------------------------------------------- the day stop across a PC outage
+# hl_core_exec.check_halt took the first reading of a new UTC day as that day's start, so what was lost while the PC was off was never
+# judged: $5,000 on the last pass of 22 Nov and $4,700 on the first of 23 Nov (6 % in 12.5 h) did not trip the 3 % day stop. The PC is off
+# about 13:00-01:30 UTC most nights (ledger gaps of 10.9-16.5 h on five of six nights, 17-23 Nov; review, 2026-11-23). On: each reading is
+# kept (risk.json "last", "last_at", the runner's own clock), and when the day rolls over with that reading less than DAY_GAP_MAX_H old the
+# loss since it is also judged against the day limit ("day loss 6.0% across a 12.5 h gap"); the new day still starts at its first reading.
+# A loss spread over less than a day is a day's loss; one over 24 h or more is not pinned to a day and is left to the drawdown stop.
+# Across midnight with the PC on, the last reading is minutes old, so a normal day change adds nothing. A transfer after the last reading
+# moves it (risk_guardrails.adjust_risk_for_transfers, with TRANSFER_ADJUST). Every runner whose limits go through hl_core_exec.cycle and
+# watch: the mainnet pilot (10 % / 3 %), the testnet copies and the paper stack runners (their own day limits).
+# It acts only with TRANSFER_ADJUST on as well: without it a withdrawal made while the PC was off reads as a loss across the gap and trips
+# the book (review of #122, 2026-11-23).
+DAY_STOP_ACROSS_GAP = False
+DAY_GAP_MAX_H = 24.0
+
 # ---------------------------------------------------------------------------------------------------- B6: carry net dollar & alt caps
 # stack_exec.net_caps capped only added sleeves and fade, leaving carry net exposure uncapped (-0.56 at 5x). On: applies
 # apex.risk_guardrails.enforce_carry_net_caps to carry weights in stack_exec.run before fit_margin.
