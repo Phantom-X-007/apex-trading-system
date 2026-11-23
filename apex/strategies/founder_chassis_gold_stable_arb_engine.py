@@ -566,7 +566,8 @@ class FounderChassisDayBar:
     arrival_ts_ms: Optional[int] = None                 # Defaults to open_ts_ms + bar_duration_ms + 500
     decision_ts_ms: Optional[int] = None                # Defaults to arrival_ts_ms
     clock_skew_ms: int = 0
-    gold_bar: Optional[AssetBar] = None                 # Primary Gold bar (PAXGUSDT / GLD / XAUUSD)
+    gold_bar: Optional[AssetBar] = None                 # Primary HL/crypto Gold bar (PAXGUSDT, or single-source proxy)
+    mt5_gold_bar: Optional[AssetBar] = None             # Dedicated MT5 XAUUSD bar when loaded from disk
     assets: Mapping[str, AssetBar] = field(default_factory=dict)
     stablecoins: Mapping[str, StablecoinSnapshot] = field(default_factory=dict)
     tbill_apy: float = 0.048                            # Tokenized T-bill reserve yield
@@ -1345,9 +1346,44 @@ class _GoldSuperAtrRefinedState:
         self.last_atr: float = 0.0
         self.stop_exits_count: int = 0
         self.flip_exits_count: int = 0
+        self.current_symbol: Optional[str] = None
+        self.instrument_switches_count: int = 0
+
+    def reset_for_instrument_switch(self, new_symbol: Optional[str] = None) -> None:
+        """Fail-closed indicator/position reset when gold_bar changes instrument identity.
+
+        Prevents cross-instrument price returns, ATR/EMA discontinuities, or carried stops
+        across mismatched instruments (e.g. GLD -> PAXG or PAXG -> XAUUSD).
+        """
+        cfg = self.cfg
+        self.opens.clear()
+        self.highs.clear()
+        self.lows.clear()
+        self.closes.clear()
+        self.vols.clear()
+        self.trs.clear()
+        self.a_atrs.clear()
+        self.strength_ratios.clear()
+        self.rg_aligns.clear()
+        self.rets.clear()
+        self.wilder_atr = _CausalEma(alpha=1.0 / float(max(cfg.superatr_atr_len, 1)))
+        self.rg_ef = _CausalEma(span=max(2, cfg.refined_gold_period))
+        self.rg_es = _CausalEma(span=max(4, 2 * cfg.refined_gold_period))
+        self.trend_ema = _CausalEma(span=40)
+        self.prev_rg_raw = 0
+        self.held_side = 0
+        self.stop_px = None
+        self.sticky_weight = 0.0
+        self.last_atr = 0.0
+        self.instrument_switches_count += 1
+        self.current_symbol = new_symbol
 
     def step_signal(self, bar: AssetBar) -> Dict[str, Any]:
         """Update strictly causal Gold indicators using bar t and emit target weight for bar t+1."""
+        if self.current_symbol is not None and bar.symbol != self.current_symbol:
+            self.reset_for_instrument_switch(new_symbol=bar.symbol)
+        elif self.current_symbol is None:
+            self.current_symbol = bar.symbol
         c = bar.close
         h = bar.high
         lo = bar.low
@@ -2013,6 +2049,59 @@ def _gold_oneway_bp_for_mode(mode: str) -> float:
     return HL_GOLD_PERP_RT_BP / 2.0
 
 
+def _resolve_gold_tape_for_mode(
+    panel: FounderChassisPanel,
+    mode: str,
+) -> Tuple[bool, Optional[str], bool]:
+    """Resolve ``(use_mt5_field, gold_data_source_symbol, gold_tape_is_proxy)`` for a gold venue mode.
+
+    - ``mt5_raw_2bp`` uses dedicated ``bar.mt5_gold_bar`` (real MT5 ``XAUUSD``) whenever present;
+      otherwise falls back to ``bar.gold_bar`` and explicitly tags ``gold_tape_is_proxy = True``
+      whenever the source symbol is not ``XAUUSD``.
+    - ``hl_perp_10bp`` (and ``zero_commission_ref``) uses ``bar.gold_bar`` (native ``PAXG``);
+      whenever ``gold_bar`` comes from a non-PAXG proxy (e.g. ``GLD`` or ``XAUUSD``), explicitly
+      tags ``gold_tape_is_proxy = True``.
+    """
+    manifest = panel.source_manifest or {}
+    manifest_mt5_sym = manifest.get("mt5_gold_source_symbol")
+    manifest_hl_sym = manifest.get("hl_gold_source_symbol")
+
+    mt5_first_sym: Optional[str] = None
+    hl_first_sym: Optional[str] = None
+    for b in panel.bars:
+        if mt5_first_sym is None and _is_valid_asset_bar(b.mt5_gold_bar):
+            assert b.mt5_gold_bar is not None
+            mt5_first_sym = b.mt5_gold_bar.symbol
+        if hl_first_sym is None and _is_valid_asset_bar(b.gold_bar):
+            assert b.gold_bar is not None
+            hl_first_sym = b.gold_bar.symbol
+        if mt5_first_sym is not None and hl_first_sym is not None:
+            break
+
+    if mode == "mt5_raw_2bp":
+        if manifest_mt5_sym == "XAUUSD" or mt5_first_sym is not None:
+            src = mt5_first_sym or str(manifest_mt5_sym)
+            return True, src, (src.upper() != "XAUUSD")
+        if hl_first_sym is not None:
+            return False, hl_first_sym, (hl_first_sym.upper() != "XAUUSD")
+        if manifest_hl_sym is not None:
+            src = str(manifest_hl_sym)
+            return False, src, (src.upper() != "XAUUSD")
+        return False, None, True
+
+    # hl_perp_10bp or zero_commission_ref
+    if hl_first_sym is not None:
+        is_native_hl = hl_first_sym.upper() in ("PAXG", "PAXGUSDT")
+        return False, hl_first_sym, (not is_native_hl)
+    if manifest_hl_sym is not None:
+        src = str(manifest_hl_sym)
+        is_native_hl = src.upper() in ("PAXG", "PAXGUSDT")
+        return False, src, (not is_native_hl)
+    if mt5_first_sym is not None:
+        return True, mt5_first_sym, True
+    return False, None, True
+
+
 def _simulate_gold_venue_comparison(
     panel: FounderChassisPanel,
     cfg: FounderChassisConfig,
@@ -2030,10 +2119,13 @@ def _simulate_gold_venue_comparison(
         g_state = _GoldSuperAtrRefinedState(cfg)
         oneway_bp = _gold_oneway_bp_for_mode(mode_key)
         eff_oneway_frac = (cfg.cost_mult * oneway_bp) / BP_DIVISOR
+        use_mt5_field, resolved_src_sym, tape_is_proxy = _resolve_gold_tape_for_mode(panel, mode_key)
 
         held_w = 0.0
         pending_target_w = 0.0
         prev_close = 0.0
+        prev_symbol: Optional[str] = None
+        seen_symbols: List[str] = []
         nav = cap0
         daily_rets: List[float] = []
         tot_cost_usd = _DEC_ZERO.quantize(_DEC_CENT)
@@ -2046,16 +2138,56 @@ def _simulate_gold_venue_comparison(
         for bar in panel.bars:
             ok_ts, _ = _validate_day_bar(bar, prev_open_ts, cfg)
             prev_open_ts = bar.open_ts_ms
-            gb = bar.gold_bar
-            if not ok_ts or not _is_valid_asset_bar(gb):
+            gb = bar.mt5_gold_bar if use_mt5_field else bar.gold_bar
+            if not ok_ts:
                 daily_rets.append(0.0)
                 pending_target_w = 0.0
                 continue
-            assert gb is not None
+            if gb is None:
+                # Venue closed (e.g. MT5 weekend closure): no cross-instrument fallback, no return
+                daily_rets.append(0.0)
+                continue
+            if not _is_valid_asset_bar(gb):
+                daily_rets.append(0.0)
+                pending_target_w = 0.0
+                continue
             nav_f = float(nav)
+            if not seen_symbols or seen_symbols[-1] != gb.symbol:
+                seen_symbols.append(gb.symbol)
 
-            # 1. Overnight gap on held_w from prev_close -> open
-            gap_ret = ((gb.open / prev_close) - 1.0) if prev_close > _EPS else 0.0
+            # Fail-closed cross-instrument guard: NEVER compute (next.open / prev.close - 1) across symbols!
+            instrument_switched = (prev_symbol is not None) and (gb.symbol != prev_symbol)
+            if instrument_switched:
+                pnl_gap = 0.0
+                pnl_intra = 0.0
+                carry_frac = 0.0
+                cost_frac = 0.0
+                if abs(held_w) > 1e-12:
+                    exit_turn = abs(held_w)
+                    cost_frac = exit_turn * eff_oneway_frac
+                    tot_turnover += exit_turn
+                    trades += 1
+                    held_w = 0.0
+                pending_target_w = 0.0
+                prev_close = 0.0
+                g_state.reset_for_instrument_switch(new_symbol=gb.symbol)
+
+                d_gross = _dec_cents(0.0)
+                d_carry = _dec_cents(0.0)
+                d_cost = _dec_cents(nav_f * cost_frac)
+                d_net = d_gross + d_carry - d_cost
+                nav = nav + d_net
+                tot_cost_usd += d_cost
+                daily_rets.append(float(d_net) / nav_f if nav_f > _EPS else 0.0)
+
+                sig_info = g_state.step_signal(gb)
+                pending_target_w = _clamp(sig_info["target_sleeve_weight"], -cfg.gold_max_leverage, cfg.gold_max_leverage)
+                prev_close = gb.close
+                prev_symbol = gb.symbol
+                continue
+
+            # 1. Overnight gap on held_w from prev_close -> open (same instrument verified!)
+            gap_ret = ((gb.open / prev_close) - 1.0) if (prev_close > _EPS and prev_symbol == gb.symbol) else 0.0
             pnl_gap = held_w * gap_ret
 
             # 2. Execute rebalance from held_w -> pending_target_w at bar open (no-mid crossing)
@@ -2100,12 +2232,19 @@ def _simulate_gold_venue_comparison(
             sig_info = g_state.step_signal(gb)
             pending_target_w = _clamp(sig_info["target_sleeve_weight"], -cfg.gold_max_leverage, cfg.gold_max_leverage)
             prev_close = gb.close
+            prev_symbol = gb.symbol
 
         metrics = compute_return_metrics(daily_rets, periods_per_year=DAYS_PER_YEAR)
+        src_sym_out = seen_symbols[0] if len(set(seen_symbols)) == 1 else (
+            ",".join(dict.fromkeys(seen_symbols)) if seen_symbols else resolved_src_sym
+        )
         out[label] = {
             "round_trip_bp": _clean_float(2.0 * oneway_bp * cfg.cost_mult, 4),
             "executable_realistic": mode_key != "zero_commission_ref",
             "fee_schedule_verified": False,
+            "gold_data_source_symbol": src_sym_out,
+            "gold_tape_is_proxy": bool(tape_is_proxy),
+            "instrument_switches_count": int(g_state.instrument_switches_count),
             "trades": trades,
             "stop_exits": g_state.stop_exits_count,
             "flip_exits": g_state.flip_exits_count,
@@ -2131,6 +2270,11 @@ def _simulate_gold_venue_comparison(
         ),
         "cost_ratio_hl_to_mt5_bp": _clean_float(HL_GOLD_PERP_RT_BP / MT5_GOLD_RT_BP, 4),
         "no_zero_commission_fantasy": True,
+        "mt5_gold_data_source_symbol": mt5_m["gold_data_source_symbol"],
+        "hl_gold_data_source_symbol": hl_m["gold_data_source_symbol"],
+        "mt5_gold_tape_is_proxy": bool(mt5_m["gold_tape_is_proxy"]),
+        "hl_gold_tape_is_proxy": bool(hl_m["gold_tape_is_proxy"]),
+        "shared_proxy_tape_used": bool(mt5_m["gold_tape_is_proxy"] or hl_m["gold_tape_is_proxy"]),
     }
     return out
 
@@ -2184,11 +2328,16 @@ def simulate_founder_chassis_engine(
 
     gold_oneway_bp = _gold_oneway_bp_for_mode(cfg.gold_venue_mode)
     use_mt5_gold_swap = cfg.gold_venue_mode == "mt5_raw_2bp"
+    use_mt5_gold_field, resolved_gold_src_sym, gold_tape_is_proxy = _resolve_gold_tape_for_mode(
+        panel, cfg.gold_venue_mode
+    )
 
     # Held portfolio-level weights per sleeve (already scaled by sleeve capital budget)
     held_gold_w: float = 0.0
     pending_gold_w: float = 0.0
     prev_gold_close: float = 0.0
+    prev_gold_symbol: Optional[str] = None
+    observed_gold_symbols: List[str] = []
 
     held_trend_w: Dict[str, float] = {}
     pending_trend_w: Dict[str, float] = {}
@@ -2288,55 +2437,91 @@ def simulate_founder_chassis_engine(
         # ------------------------------------------------------------------
         # SLEEVE 1: Founder SuperATR + Refined Gold (Gold PAXG / GLD / XAUUSD)
         # ------------------------------------------------------------------
-        gb = bar.gold_bar
+        gb = bar.mt5_gold_bar if use_mt5_gold_field else bar.gold_bar
         s1 = "founder_superatr_refined_gold"
         if _is_valid_asset_bar(gb):
             assert gb is not None
+            if not observed_gold_symbols or observed_gold_symbols[-1] != gb.symbol:
+                observed_gold_symbols.append(gb.symbol)
             g_oneway_frac = (cfg.cost_mult * gold_oneway_bp) / BP_DIVISOR
-            gap_ret = ((gb.open / prev_gold_close) - 1.0) if prev_gold_close > _EPS else 0.0
-            s1_gap_pnl = held_gold_w * gap_ret
 
-            delta_g = pending_gold_w - held_gold_w
-            turn_g = abs(delta_g)
-            if turn_g > 1e-6 and (turn_g * nav_f >= float(MIN_ORDER_USD) or pending_gold_w == 0.0):
-                held_gold_w = pending_gold_w
-                sleeve_turnover[s1] += turn_g
-                sleeve_trades[s1] += 1
-                day_sleeve_cost_frac[s1] += turn_g * g_oneway_frac
-                sleeve_trades_day.setdefault(gb.symbol, []).append((s1, delta_g, g_oneway_frac))
+            # Fail-closed instrument-switch guard: NEVER compute (next.open / prev.close - 1)
+            # when gb.symbol != prev_gold_symbol — book 0.0 return, flatten held position, and reset!
+            if prev_gold_symbol is not None and gb.symbol != prev_gold_symbol:
+                if abs(held_gold_w) > 1e-12:
+                    exit_turn = abs(held_gold_w)
+                    sleeve_turnover[s1] += exit_turn
+                    sleeve_trades[s1] += 1
+                    day_sleeve_cost_frac[s1] += exit_turn * g_oneway_frac
+                    sleeve_trades_day.setdefault(prev_gold_symbol, []).append((s1, -held_gold_w, g_oneway_frac))
+                    held_gold_w = 0.0
+                pending_gold_w = 0.0
+                prev_gold_close = 0.0
+                gold_state.reset_for_instrument_switch(new_symbol=gb.symbol)
+                day_sleeve_gross_frac[s1] = 0.0
+                day_sleeve_carry_frac[s1] = 0.0
 
-            stop_hit, stop_px = gold_state.check_stop_hit_at_bar(gb, held_gold_w)
-            if stop_hit and stop_px is not None:
-                intra_ret = (stop_px / gb.open) - 1.0
-                s1_intra_pnl = held_gold_w * intra_ret
-                exit_t = abs(held_gold_w)
-                sleeve_turnover[s1] += exit_t
-                sleeve_trades[s1] += 1
-                day_sleeve_cost_frac[s1] += exit_t * g_oneway_frac
-                # Protective intrabar stop executes immediately as external fill (not netted with open trades)
-                unnetted_gross_turnover += exit_t
-                netted_gross_turnover += exit_t
-                held_gold_w = 0.0
-                s1_carry = 0.0
+                # Seed causal indicator state on the new instrument (warmup starts fresh)
+                sig1 = gold_state.step_signal(gb)
+                next_g = _clamp(
+                    cfg.gold_sleeve_weight * sig1["target_sleeve_weight"],
+                    -min(cfg.max_single_sleeve_gross, cfg.max_single_asset_weight),
+                    min(cfg.max_single_sleeve_gross, cfg.max_single_asset_weight),
+                )
+                pending_gold_w = next_g
+                prev_gold_close = gb.close
+                prev_gold_symbol = gb.symbol
             else:
-                intra_ret = (gb.close / gb.open) - 1.0
-                s1_intra_pnl = held_gold_w * intra_ret
-                c_rate = gb.mt5_swap_day if use_mt5_gold_swap else gb.funding_rate_day
-                s1_carry = -held_gold_w * c_rate
+                gap_ret = (
+                    ((gb.open / prev_gold_close) - 1.0)
+                    if (prev_gold_close > _EPS and prev_gold_symbol == gb.symbol)
+                    else 0.0
+                )
+                s1_gap_pnl = held_gold_w * gap_ret
 
-            day_sleeve_gross_frac[s1] = s1_gap_pnl + s1_intra_pnl
-            day_sleeve_carry_frac[s1] = s1_carry
+                delta_g = pending_gold_w - held_gold_w
+                turn_g = abs(delta_g)
+                if turn_g > 1e-6 and (turn_g * nav_f >= float(MIN_ORDER_USD) or pending_gold_w == 0.0):
+                    held_gold_w = pending_gold_w
+                    sleeve_turnover[s1] += turn_g
+                    sleeve_trades[s1] += 1
+                    day_sleeve_cost_frac[s1] += turn_g * g_oneway_frac
+                    sleeve_trades_day.setdefault(gb.symbol, []).append((s1, delta_g, g_oneway_frac))
 
-            # Causal close signal for t+1
-            sig1 = gold_state.step_signal(gb)
-            next_g = _clamp(
-                cfg.gold_sleeve_weight * sig1["target_sleeve_weight"],
-                -min(cfg.max_single_sleeve_gross, cfg.max_single_asset_weight),
-                min(cfg.max_single_sleeve_gross, cfg.max_single_asset_weight),
-            )
-            pending_gold_w = next_g
-            prev_gold_close = gb.close
-        else:
+                stop_hit, stop_px = gold_state.check_stop_hit_at_bar(gb, held_gold_w)
+                if stop_hit and stop_px is not None:
+                    intra_ret = (stop_px / gb.open) - 1.0
+                    s1_intra_pnl = held_gold_w * intra_ret
+                    exit_t = abs(held_gold_w)
+                    sleeve_turnover[s1] += exit_t
+                    sleeve_trades[s1] += 1
+                    day_sleeve_cost_frac[s1] += exit_t * g_oneway_frac
+                    # Protective intrabar stop executes immediately as external fill (not netted with open trades)
+                    unnetted_gross_turnover += exit_t
+                    netted_gross_turnover += exit_t
+                    held_gold_w = 0.0
+                    s1_carry = 0.0
+                else:
+                    intra_ret = (gb.close / gb.open) - 1.0
+                    s1_intra_pnl = held_gold_w * intra_ret
+                    c_rate = gb.mt5_swap_day if use_mt5_gold_swap else gb.funding_rate_day
+                    s1_carry = -held_gold_w * c_rate
+
+                day_sleeve_gross_frac[s1] = s1_gap_pnl + s1_intra_pnl
+                day_sleeve_carry_frac[s1] = s1_carry
+
+                # Causal close signal for t+1
+                sig1 = gold_state.step_signal(gb)
+                next_g = _clamp(
+                    cfg.gold_sleeve_weight * sig1["target_sleeve_weight"],
+                    -min(cfg.max_single_sleeve_gross, cfg.max_single_asset_weight),
+                    min(cfg.max_single_sleeve_gross, cfg.max_single_asset_weight),
+                )
+                pending_gold_w = next_g
+                prev_gold_close = gb.close
+                prev_gold_symbol = gb.symbol
+        elif gb is not None:
+            # Corrupt/non-finite gold bar -> fail closed
             pending_gold_w = 0.0
 
         # ------------------------------------------------------------------
@@ -2764,6 +2949,13 @@ def simulate_founder_chassis_engine(
         },
         "gold_execution_audit": {
             "active_venue_mode": cfg.gold_venue_mode,
+            "gold_data_source_symbol": (
+                observed_gold_symbols[0]
+                if len(set(observed_gold_symbols)) == 1
+                else (",".join(dict.fromkeys(observed_gold_symbols)) if observed_gold_symbols else resolved_gold_src_sym)
+            ),
+            "gold_tape_is_proxy": bool(gold_tape_is_proxy),
+            "instrument_switches_count": int(gold_state.instrument_switches_count),
             "stop_atr_mult": _clean_float(cfg.superatr_stop_atr_mult, 4),
             "stop_exits_count": int(gold_state.stop_exits_count),
             "flip_exits_count": int(gold_state.flip_exits_count),
@@ -2835,6 +3027,19 @@ def verify_founder_chassis_lookahead_invariance(
                 funding_rate_day=rng.uniform(-0.004, 0.004),
             )
 
+        mut_mt5_gold: Optional[AssetBar] = None
+        if src.mt5_gold_bar is not None:
+            mgb = src.mt5_gold_bar
+            mut_mt5_gold = replace(
+                mgb,
+                open=max(1.0, mgb.open * px_mult),
+                high=max(1.0, mgb.high * px_mult * 1.03),
+                low=max(0.5, mgb.low * px_mult * 0.97),
+                close=max(1.0, mgb.close * px_mult),
+                volume=mgb.volume * rng.uniform(0.1, 8.0),
+                mt5_swap_day=rng.uniform(-0.002, 0.002),
+            )
+
         mut_assets: Dict[str, AssetBar] = {}
         for sym, ab in src.assets.items():
             am = rng.uniform(0.25, 4.0)
@@ -2880,6 +3085,7 @@ def verify_founder_chassis_lookahead_invariance(
                 decision_ts_ms=orig.decision_ts_ms,
                 clock_skew_ms=orig.clock_skew_ms,
                 gold_bar=mut_gold,
+                mt5_gold_bar=mut_mt5_gold,
                 assets=mut_assets,
                 stablecoins=mut_stables,
                 tbill_apy=rng.uniform(0.01, 0.09),
@@ -3871,6 +4077,81 @@ def _read_ohlcv_csv_daily(path: Path) -> Dict[str, Tuple[float, float, float, fl
     return out
 
 
+def _read_ohlcv_parquet_daily(path: Path) -> Dict[str, Tuple[float, float, float, float, float]]:
+    """Lazy pandas parquet reader aggregating intraday/daily OHLCV rows to closed UTC daily bars."""
+    try:
+        import pandas as pd  # Lazy optional import strictly inside isolated disk loader
+    except ImportError:
+        return {}
+
+    df = pd.read_parquet(path)
+    if df.empty:
+        return {}
+
+    col_map = {str(c).strip().lower(): c for c in df.columns}
+    o_col = col_map.get("open") or col_map.get("o")
+    h_col = col_map.get("high") or col_map.get("h")
+    l_col = col_map.get("low") or col_map.get("l")
+    c_col = col_map.get("close") or col_map.get("c")
+    if not (o_col and h_col and l_col and c_col):
+        return {}
+    v_col = next(
+        (col_map[k] for k in ("qvol", "volume", "tick_volume", "real_volume", "vol", "v") if k in col_map),
+        None,
+    )
+    t_col = next(
+        (col_map[k] for k in ("time", "timestamp", "open_time", "date", "datetime", "t") if k in col_map),
+        None,
+    )
+
+    if t_col is not None:
+        raw_ts = df[t_col].tolist()
+    else:
+        raw_ts = list(df.index)
+
+    rows_with_ts: List[Tuple[str, float, float, float, float, float]] = []
+    for ts_raw, o_v, h_v, l_v, c_v, vol_v in zip(
+        raw_ts,
+        df[o_col].tolist(),
+        df[h_col].tolist(),
+        df[l_col].tolist(),
+        df[c_col].tolist(),
+        df[v_col].tolist() if v_col is not None else [0.0] * len(df),
+    ):
+        day = _parse_utc_day_str(ts_raw)
+        if day is None:
+            continue
+        try:
+            o = float(o_v)
+            h = float(h_v)
+            lo = float(l_v)
+            c = float(c_v)
+            v = float(vol_v) if vol_v is not None else 0.0
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(x) for x in (o, h, lo, c, v)) or o <= 0.0 or c <= 0.0:
+            continue
+        if h < lo:
+            continue
+        rows_with_ts.append((day, o, h, lo, c, max(v, 0.0)))
+
+    daily: Dict[str, List[Tuple[float, float, float, float, float]]] = {}
+    for day, o, h, lo, c, v in rows_with_ts:
+        daily.setdefault(day, []).append((o, h, lo, c, v))
+
+    out: Dict[str, Tuple[float, float, float, float, float]] = {}
+    for day in sorted(daily.keys()):
+        grp = daily[day]
+        out[day] = (
+            grp[0][0],
+            max(r[1] for r in grp),
+            min(r[2] for r in grp),
+            grp[-1][3],
+            math.fsum(r[4] for r in grp),
+        )
+    return out
+
+
 def _read_funding_file_daily(path: Path) -> Dict[str, float]:
     """Read funding settlements (.csv or lazy .parquet) and sum by UTC day."""
     out: Dict[str, float] = {}
@@ -3923,15 +4204,17 @@ def load_founder_chassis_panel_from_disk(
     """Isolated on-disk market-data loader (strictly separated from pure signal/sim code).
 
     Reads real local datasets under ``root`` when available:
-      - ``data/PAXGUSDT_H1.csv`` (Gold perp/spot hourly -> closed UTC daily bars)
+      - ``data/PAXGUSDT_H1.csv`` (Gold perp/spot hourly -> closed UTC daily bars for ``hl_perp_10bp``)
+      - ``data/mt5_live/XAUUSD.parquet`` or ``data/mt5/XAUUSD.parquet`` (real MT5 Gold for ``mt5_raw_2bp``)
       - ``data/etf_live/BTCUSDT_H1.csv``
       - ``data/etf_live/ETHUSDT_H1.csv``
       - ``data/etf/GLD_D1.csv``
       - ``data/universe_ohlcv/*`` (Top-60 liquid crypto perps, .parquet via lazy pandas or .csv)
       - ``data/funding_raw/*`` (daily summed perp funding settlements)
 
-    Honest empty-state mandate: NEVER fabricates synthetic data when real files are absent.
-    Reports exact ``loaded_sources`` and ``missing_sources`` in ``panel.source_manifest``.
+    Honest empty-state mandate: NEVER fabricates synthetic data when real files are absent,
+    NEVER silently stitches PAXG and GLD prices into one continuous return series, and
+    explicitly tags ``gold_tape_is_proxy`` and ``gold_data_source_symbol`` in ``panel.source_manifest``.
     """
     base = Path(root).resolve()
     named_targets = (
@@ -3940,12 +4223,17 @@ def load_founder_chassis_panel_from_disk(
         ("ETH", "crypto", base / "data" / "etf_live" / "ETHUSDT_H1.csv"),
         ("GLD", "gold", base / "data" / "etf" / "GLD_D1.csv"),
     )
+    mt5_xauusd_candidates = (
+        base / "data" / "mt5_live" / "XAUUSD.parquet",
+        base / "data" / "mt5" / "XAUUSD.parquet",
+    )
     universe_dir = base / "data" / "universe_ohlcv"
     funding_dir = base / "data" / "funding_raw"
 
     loaded_sources: List[str] = []
     missing_sources: List[str] = []
     series_by_sym: Dict[str, Tuple[str, Dict[str, Tuple[float, float, float, float, float]]]] = {}
+    mt5_xauusd_series: Dict[str, Tuple[float, float, float, float, float]] = {}
 
     for sym, aclass, fpath in named_targets:
         if fpath.is_file():
@@ -3957,6 +4245,21 @@ def load_founder_chassis_panel_from_disk(
                 missing_sources.append(f"{fpath.relative_to(base).as_posix()} (empty)")
         else:
             missing_sources.append(fpath.relative_to(base).as_posix())
+
+    # Real MT5 XAUUSD tape loaded strictly separately for mt5_raw_2bp (never stitched with PAXG/GLD)
+    mt5_loaded_path: Optional[str] = None
+    for xau_path in mt5_xauusd_candidates:
+        if xau_path.is_file():
+            parsed_xau = _read_ohlcv_parquet_daily(xau_path)
+            if parsed_xau:
+                mt5_xauusd_series = parsed_xau
+                mt5_loaded_path = xau_path.relative_to(base).as_posix()
+                loaded_sources.append(mt5_loaded_path)
+                break
+            missing_sources.append(f"{xau_path.relative_to(base).as_posix()} (empty)")
+    if mt5_loaded_path is None:
+        missing_sources.append("data/mt5_live/XAUUSD.parquet")
+        missing_sources.append("data/mt5/XAUUSD.parquet")
 
     # Optional Top-N liquid crypto universe from data/universe_ohlcv
     if universe_dir.is_dir():
@@ -4011,7 +4314,9 @@ def load_founder_chassis_panel_from_disk(
     else:
         missing_sources.append("data/funding_raw")
 
-    all_dates = sorted({d for _, sdict in series_by_sym.values() for d in sdict.keys()})
+    all_dates = sorted(
+        {d for _, sdict in series_by_sym.values() for d in sdict.keys()} | set(mt5_xauusd_series.keys())
+    )
     if not all_dates:
         if strict:
             raise FileNotFoundError(
@@ -4029,6 +4334,19 @@ def load_founder_chassis_panel_from_disk(
                 "n_days": 0,
             },
         )
+
+    # Select ONE consistent primary HL gold instrument for the entire panel:
+    # NEVER silently stitch PAXG and GLD prices into one continuous return series!
+    if "PAXG" in series_by_sym:
+        hl_gold_source_sym: Optional[str] = "PAXG"
+    elif "GLD" in series_by_sym:
+        hl_gold_source_sym = "GLD"
+    else:
+        hl_gold_source_sym = None
+
+    mt5_gold_source_sym: Optional[str] = "XAUUSD" if mt5_xauusd_series else hl_gold_source_sym
+    hl_gold_is_proxy = hl_gold_source_sym != "PAXG"
+    mt5_gold_is_proxy = not bool(mt5_xauusd_series)
 
     bars: List[FounderChassisDayBar] = []
     for day in all_dates:
@@ -4063,8 +4381,29 @@ def load_founder_chassis_panel_from_disk(
                 is_top10=is_top10,
             )
             day_assets[sym] = abar
-            if sym == "PAXG" or (sym == "GLD" and gold_b is None):
+            if hl_gold_source_sym is not None and sym == hl_gold_source_sym:
                 gold_b = abar
+
+        mt5_gold_b: Optional[AssetBar] = None
+        xau_ohlcv = mt5_xauusd_series.get(day)
+        if xau_ohlcv is not None:
+            xo, xh, xlo, xc, xv = xau_ohlcv
+            mt5_gold_b = AssetBar(
+                symbol="XAUUSD",
+                asset_class="gold",
+                open=xo,
+                high=xh,
+                low=xlo,
+                close=xc,
+                volume=xv,
+                funding_rate_day=0.0,
+                funding_interval_h=24,
+                mt5_swap_day=0.00006,
+                half_spread_bp=0.5,
+                oneway_fee_bp=MT5_GOLD_RT_BP / 2.0,
+                slippage_bp=0.0,
+                is_top10=True,
+            )
 
         bars.append(
             FounderChassisDayBar(
@@ -4075,6 +4414,7 @@ def load_founder_chassis_panel_from_disk(
                 decision_ts_ms=arr_ts_ms,
                 clock_skew_ms=0,
                 gold_bar=gold_b,
+                mt5_gold_bar=mt5_gold_b,
                 assets=day_assets,
                 stablecoins={},
                 tbill_apy=0.0,
@@ -4085,6 +4425,7 @@ def load_founder_chassis_panel_from_disk(
             )
         )
 
+    symbols_loaded = sorted(set(series_by_sym.keys()) | ({"XAUUSD"} if mt5_xauusd_series else set()))
     return FounderChassisPanel(
         bars=tuple(bars),
         provenance="DISK_REAL_DATA",
@@ -4094,8 +4435,14 @@ def load_founder_chassis_panel_from_disk(
             "root": base.as_posix(),
             "loaded_sources": loaded_sources,
             "missing_sources": missing_sources,
-            "symbols_loaded": sorted(series_by_sym.keys()),
+            "symbols_loaded": symbols_loaded,
             "funding_symbols_loaded": sorted(funding_by_sym.keys()),
+            "hl_gold_source_symbol": hl_gold_source_sym,
+            "mt5_gold_source_symbol": mt5_gold_source_sym,
+            "gold_data_source_symbol": hl_gold_source_sym or mt5_gold_source_sym,
+            "hl_gold_tape_is_proxy": bool(hl_gold_is_proxy),
+            "mt5_gold_tape_is_proxy": bool(mt5_gold_is_proxy),
+            "gold_tape_is_proxy": bool(hl_gold_is_proxy or mt5_gold_is_proxy),
             "n_days": len(bars),
             "date_range": [all_dates[0], all_dates[-1]],
         },

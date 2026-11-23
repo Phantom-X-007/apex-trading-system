@@ -213,6 +213,7 @@ HOURS_PER_YEAR: float = 8_760.0
 MS_PER_HOUR: int = 3_600_000
 MS_PER_DAY: int = 86_400_000
 MAX_BAR_STALENESS_MS: int = 172_800_000         # 48h daily target freshness limit (GROUND_TRUTH.md §2)
+DEFAULT_MAX_QUOTE_AGE_MS: int = 30_000          # 30s BBO quote staleness limit (AGENTS.md MAX_BBO_AGE_MS)
 BP_DENOM: float = 10_000.0
 DEFAULT_INITIAL_CAPITAL_USD: float = 200_000.0
 
@@ -725,20 +726,33 @@ class OutcomeQuoteBar:
     expiry_cluster: Optional[str] = None
     arrival_ts_ms: Optional[int] = None
 
+    @property
+    def event_ts_ms(self) -> int:
+        return self.ts_ms
+
     def resolved_cluster(self) -> str:
         return self.expiry_cluster or _cluster_from_expiry_ms(self.expiry_ts_ms)
 
 
 @dataclass(frozen=True)
 class OutcomeLegQuote:
-    """One mutually exclusive leg inside a Dutch-Book multi-outcome question."""
+    """One mutually exclusive leg inside a Dutch-Book multi-outcome question.
+
+    Bid and ask sides are optional independently so bid-only recorded books can be
+    honestly represented (`ask=None, ask_usd=None`) without fabricating `ask=1.0`.
+    """
 
     outcome_id: str
-    bid: float
-    ask: float
-    bid_usd: float
-    ask_usd: float
+    bid: Optional[float]
+    ask: Optional[float]
+    bid_usd: Optional[float]
+    ask_usd: Optional[float]
     ts_ms: int
+    arrival_ts_ms: Optional[int] = None
+
+    @property
+    def event_ts_ms(self) -> int:
+        return self.ts_ms
 
 
 @dataclass(frozen=True)
@@ -748,12 +762,21 @@ class DutchBookQuestionSnapshot:
     question_id: str
     venue: str
     ts_ms: int
-    expiry_ts_ms: int
+    expiry_ts_ms: Optional[int]
     outcomes: Tuple[OutcomeLegQuote, ...]
     expiry_cluster: Optional[str] = None
+    arrival_ts_ms: Optional[int] = None
+
+    @property
+    def event_ts_ms(self) -> int:
+        return self.ts_ms
 
     def resolved_cluster(self) -> str:
-        return self.expiry_cluster or _cluster_from_expiry_ms(self.expiry_ts_ms)
+        if self.expiry_cluster:
+            return self.expiry_cluster
+        if self.expiry_ts_ms is None:
+            return "UNKNOWN_EXPIRY"
+        return _cluster_from_expiry_ms(self.expiry_ts_ms)
 
 
 @dataclass(frozen=True)
@@ -780,6 +803,8 @@ class CrossVenueBinaryPair:
     no_ask_b: Optional[float] = None
     no_ask_usd_b: Optional[float] = None
     expiry_cluster: Optional[str] = None
+    arrival_ts_a_ms: Optional[int] = None
+    arrival_ts_b_ms: Optional[int] = None
 
     def resolved_cluster(self) -> str:
         return self.expiry_cluster or _cluster_from_expiry_ms(self.expiry_ts_ms)
@@ -804,6 +829,11 @@ class PassiveMMQuoteSnapshot:
     strike_k: Optional[float] = None
     px: Optional[float] = None
     expiry_cluster: Optional[str] = None
+    arrival_ts_ms: Optional[int] = None
+
+    @property
+    def event_ts_ms(self) -> int:
+        return self.ts_ms
 
     def resolved_cluster(self) -> str:
         return self.expiry_cluster or _cluster_from_expiry_ms(self.expiry_ts_ms)
@@ -825,6 +855,7 @@ class PredictionDayBar:
     cross_venue_pairs: Tuple[CrossVenueBinaryPair, ...] = ()
     mm_quotes: Tuple[PassiveMMQuoteSnapshot, ...] = ()
     settlements: Mapping[str, float] = field(default_factory=dict)
+    settlement_arrival_ts_ms: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -901,6 +932,7 @@ class PredictionOutcomeConfig:
 
     # Clock & Data Freshness
     max_bar_staleness_ms: int = MAX_BAR_STALENESS_MS
+    max_quote_age_ms: int = DEFAULT_MAX_QUOTE_AGE_MS
 
     def __post_init__(self) -> None:
         assert_paper_shadow_only(live=False, execution_mode=self.execution_mode)
@@ -976,6 +1008,9 @@ class PredictionOutcomeConfig:
                 f"Constitutional cap: mm_max_inventory_frac={mm_inv} must be <= "
                 f"{HARD_MAX_MM_INVENTORY_FRAC} (2.0%)"
             )
+        q_age = _require_int(self.max_quote_age_ms, "max_quote_age_ms")
+        if q_age < 0:
+            raise ValueError(f"max_quote_age_ms must be >= 0, got {q_age!r}")
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_safe(
@@ -1025,6 +1060,7 @@ class PredictionOutcomeConfig:
                 "mm_vol_spike_halt_ratio": self.mm_vol_spike_halt_ratio,
                 "mm_max_fill_participation": self.mm_max_fill_participation,
                 "max_bar_staleness_ms": self.max_bar_staleness_ms,
+                "max_quote_age_ms": self.max_quote_age_ms,
             }
         )
 
@@ -1072,6 +1108,31 @@ def compute_binary_kelly_fraction(
 # ---------------------------------------------------------------------------
 # 5. Pure Sleeve Evaluation Primitives (Strictly Causal, No-Mid-Fill)
 # ---------------------------------------------------------------------------
+def _check_quote_freshness(
+    event_ts_ms: Any,
+    arrival_ts_ms: Optional[Any],
+    decision_ts_ms: int,
+    max_quote_age_ms: int,
+) -> Tuple[bool, str]:
+    """Fail-closed causal & staleness check for any binary quote used in fills OR NAV marking.
+
+    Enforces:
+      - ``event_ts_ms <= decision_ts_ms``
+      - ``event_ts_ms <= arrival_ts_ms <= decision_ts_ms``
+      - ``(decision_ts_ms - event_ts_ms) <= max_quote_age_ms``
+    """
+    if isinstance(event_ts_ms, bool) or not isinstance(event_ts_ms, int):
+        return False, "unknown_timestamp"
+    eff_arrival = event_ts_ms if arrival_ts_ms is None else arrival_ts_ms
+    if isinstance(eff_arrival, bool) or not isinstance(eff_arrival, int):
+        return False, "unknown_timestamp"
+    if eff_arrival < event_ts_ms or event_ts_ms > decision_ts_ms or eff_arrival > decision_ts_ms:
+        return False, "unknown_timestamp"
+    if (decision_ts_ms - event_ts_ms) > max_quote_age_ms:
+        return False, "stale_quote"
+    return True, "ok"
+
+
 def _valid_binary_quote(bid: Any, ask: Any, bid_usd: Any, ask_usd: Any) -> Tuple[bool, str]:
     if not (
         _is_finite_number(bid)
@@ -1161,35 +1222,75 @@ def evaluate_dutch_book_question(
 ) -> Dict[str, Any]:
     """Evaluate a multi-outcome mutually exclusive question for executable Dutch-Book arb.
 
-    Checks BOTH:
-      1. ``BUY_ALL_BUNDLE``: ``sum(ask_i) < 1 - fees - slip - haircut``
-      2. ``MINT_SELL_ALL`` : ``sum(bid_i) > 1 + fees + slip + haircut``
-    Gated by finite depth across all legs, timestamp skew ``<= dutch_max_skew_ms``,
-    and annualized ROE ``>= dutch_min_ann_roe`` (10%) over capital lockup days.
+    Checks BOTH sides independently (allowing bid-only multi-leg books to trade
+    ``MINT_SELL_ALL`` without fabricating synthetic asks):
+      1. ``BUY_ALL_BUNDLE``: ``sum(ask_i) < 1 - fees - slip - haircut`` (requires valid asks on all legs)
+      2. ``MINT_SELL_ALL`` : ``sum(bid_i) > 1 + fees + slip + haircut`` (requires valid bids on all legs)
+    Gated by real explicit expiry, causal quote freshness (``<= max_quote_age_ms``),
+    timestamp skew ``<= dutch_max_skew_ms``, finite depth across all legs, and
+    annualized ROE ``>= dutch_min_ann_roe`` (10%) over capital lockup days.
     """
     venue = _normalize_venue(question.venue)
     if config.venue_mode == VENUE_MODE_HL_ONLY and venue != VENUE_HL_OUTCOMES:
         return {"executable": False, "reject_reason": "hl_only_venue_veto"}
     if len(question.outcomes) < 2:
         return {"executable": False, "reject_reason": "invalid_market_data"}
+    if question.expiry_ts_ms is None or isinstance(question.expiry_ts_ms, bool) or not isinstance(question.expiry_ts_ms, int):
+        return {"executable": False, "reject_reason": "missing_expiry"}
     if question.expiry_ts_ms <= decision_ts_ms:
         return {"executable": False, "reject_reason": "expired_contract"}
 
-    ts_list = [leg.ts_ms for leg in question.outcomes]
-    if any(t > decision_ts_ms for t in ts_list):
-        return {"executable": False, "reject_reason": "unknown_timestamp"}
+    ok_qts, err_qts = _check_quote_freshness(
+        question.ts_ms, question.arrival_ts_ms, decision_ts_ms, config.max_quote_age_ms
+    )
+    if not ok_qts:
+        return {"executable": False, "reject_reason": err_qts}
+
+    ts_list: List[int] = []
+    for leg in question.outcomes:
+        ok_lts, err_lts = _check_quote_freshness(
+            leg.ts_ms, leg.arrival_ts_ms, decision_ts_ms, config.max_quote_age_ms
+        )
+        if not ok_lts:
+            return {"executable": False, "reject_reason": err_lts}
+        ts_list.append(leg.ts_ms)
     skew_ms = max(ts_list) - min(ts_list)
     if skew_ms > config.dutch_max_skew_ms:
         return {"executable": False, "reject_reason": "quote_skew_exceeded", "skew_ms": skew_ms}
 
     seen_ids: set[str] = set()
+    all_asks_valid = True
+    all_bids_valid = True
     for leg in question.outcomes:
         if leg.outcome_id in seen_ids:
             return {"executable": False, "reject_reason": "invalid_market_data"}
         seen_ids.add(leg.outcome_id)
-        ok, err = _valid_binary_quote(leg.bid, leg.ask, leg.bid_usd, leg.ask_usd)
-        if not ok:
-            return {"executable": False, "reject_reason": err}
+
+        bid_present = leg.bid is not None
+        ask_present = leg.ask is not None
+        if bid_present and ask_present and _is_finite_number(leg.bid) and _is_finite_number(leg.ask):
+            if float(leg.bid) >= float(leg.ask) - _EPS:
+                return {"executable": False, "reject_reason": "crossed_book"}
+
+        leg_bid_ok = (
+            _is_finite_number(leg.bid)
+            and _is_finite_number(leg.bid_usd)
+            and 0.0 < float(leg.bid) < 1.0
+            and float(leg.bid_usd) > 0.0
+        )
+        leg_ask_ok = (
+            _is_finite_number(leg.ask)
+            and _is_finite_number(leg.ask_usd)
+            and 0.0 < float(leg.ask) < 1.0
+            and float(leg.ask_usd) > 0.0
+        )
+        if not leg_bid_ok:
+            all_bids_valid = False
+        if not leg_ask_ok:
+            all_asks_valid = False
+
+    if not all_asks_valid and not all_bids_valid:
+        return {"executable": False, "reject_reason": "invalid_market_data"}
 
     lockup_days = max(1.0 / 24.0, (question.expiry_ts_ms - decision_ts_ms) / float(MS_PER_DAY))
     haircut_per = (config.dutch_haircut_bp / BP_DENOM) * config.cost_mult
@@ -1197,106 +1298,112 @@ def evaluate_dutch_book_question(
     best_cand: Optional[Dict[str, Any]] = None
     saw_below_roe = False
 
-    # Direction 1: BUY_ALL_BUNDLE (cross ask on every leg)
-    buy_contracts_caps = [leg.ask_usd / leg.ask for leg in question.outcomes]
-    max_q_buy = min(buy_contracts_caps)
-    min_touch_buy_usd = min(leg.ask_usd for leg in question.outcomes)
-    sum_asks = math.fsum(leg.ask for leg in question.outcomes)
+    # Direction 1: BUY_ALL_BUNDLE (cross ask on every leg — evaluated independently when all asks valid)
+    if all_asks_valid:
+        ask_prices = tuple(float(leg.ask) for leg in question.outcomes)  # type: ignore[arg-type]
+        ask_depths = tuple(float(leg.ask_usd) for leg in question.outcomes)  # type: ignore[arg-type]
+        buy_contracts_caps = [au / a for a, au in zip(ask_prices, ask_depths)]
+        max_q_buy = min(buy_contracts_caps)
+        min_touch_buy_usd = min(ask_depths)
+        sum_asks = math.fsum(ask_prices)
 
-    if max_q_buy > _EPS and sum_asks < 1.0 - haircut_per:
-        # Evaluate per-unit economics at representative bundle size (capped by depth & notional)
-        q_probe = min(max_q_buy, config.max_contract_notional_usd / max(sum_asks, 0.05))
-        fee_total = sum(
-            (compute_venue_fee_usd(venue, leg.ask, q_probe, config) for leg in question.outcomes),
-            _DEC_ZERO,
-        )
-        slip_total = sum(
-            (
-                compute_execution_slippage_usd(venue, leg.ask * q_probe, leg.ask_usd, config)
-                for leg in question.outcomes
-            ),
-            _DEC_ZERO,
-        )
-        unit_fee = float(fee_total) / max(q_probe, _EPS)
-        unit_slip = float(slip_total) / max(q_probe, _EPS)
-        unit_cost = sum_asks + unit_fee + unit_slip
-        net_edge_per = 1.0 - unit_cost - haircut_per
-        if net_edge_per > _EPS:
-            simple_roe = net_edge_per / max(unit_cost, _EPS)
-            ann_roe = simple_roe * (DAYS_PER_YEAR / lockup_days)
-            if ann_roe >= config.dutch_min_ann_roe - _EPS:
-                best_cand = {
-                    "executable": True,
-                    "direction": "BUY_ALL_BUNDLE",
-                    "venue": venue,
-                    "sum_price": _clean_float(sum_asks, 6),
-                    "unit_principal": _clean_float(sum_asks, 6),
-                    "unit_payout": 1.0,
-                    "unit_fee": _clean_float(unit_fee, 6),
-                    "unit_slip": _clean_float(unit_slip, 6),
-                    "haircut_per": _clean_float(haircut_per, 6),
-                    "net_edge_per": _clean_float(net_edge_per, 6),
-                    "ann_roe": _clean_float(ann_roe, 6),
-                    "lockup_days": _clean_float(lockup_days, 4),
-                    "max_contracts_depth": _clean_float(max_q_buy, 4),
-                    "min_leg_depth_usd": _clean_float(min_touch_buy_usd, 2),
-                    "leg_prices": tuple(leg.ask for leg in question.outcomes),
-                    "leg_depths_usd": tuple(leg.ask_usd for leg in question.outcomes),
-                    "reject_reason": None,
-                }
-            else:
-                saw_below_roe = True
+        if max_q_buy > _EPS and sum_asks < 1.0 - haircut_per:
+            # Evaluate per-unit economics at representative bundle size (capped by depth & notional)
+            q_probe = min(max_q_buy, config.max_contract_notional_usd / max(sum_asks, 0.05))
+            fee_total = sum(
+                (compute_venue_fee_usd(venue, a, q_probe, config) for a in ask_prices),
+                _DEC_ZERO,
+            )
+            slip_total = sum(
+                (
+                    compute_execution_slippage_usd(venue, a * q_probe, au, config)
+                    for a, au in zip(ask_prices, ask_depths)
+                ),
+                _DEC_ZERO,
+            )
+            unit_fee = float(fee_total) / max(q_probe, _EPS)
+            unit_slip = float(slip_total) / max(q_probe, _EPS)
+            unit_cost = sum_asks + unit_fee + unit_slip
+            net_edge_per = 1.0 - unit_cost - haircut_per
+            if net_edge_per > _EPS:
+                simple_roe = net_edge_per / max(unit_cost, _EPS)
+                ann_roe = simple_roe * (DAYS_PER_YEAR / lockup_days)
+                if ann_roe >= config.dutch_min_ann_roe - _EPS:
+                    best_cand = {
+                        "executable": True,
+                        "direction": "BUY_ALL_BUNDLE",
+                        "venue": venue,
+                        "sum_price": _clean_float(sum_asks, 6),
+                        "unit_principal": _clean_float(sum_asks, 6),
+                        "unit_payout": 1.0,
+                        "unit_fee": _clean_float(unit_fee, 6),
+                        "unit_slip": _clean_float(unit_slip, 6),
+                        "haircut_per": _clean_float(haircut_per, 6),
+                        "net_edge_per": _clean_float(net_edge_per, 6),
+                        "ann_roe": _clean_float(ann_roe, 6),
+                        "lockup_days": _clean_float(lockup_days, 4),
+                        "max_contracts_depth": _clean_float(max_q_buy, 4),
+                        "min_leg_depth_usd": _clean_float(min_touch_buy_usd, 2),
+                        "leg_prices": ask_prices,
+                        "leg_depths_usd": ask_depths,
+                        "reject_reason": None,
+                    }
+                else:
+                    saw_below_roe = True
 
-    # Direction 2: MINT_SELL_ALL (mint $1 complete set, sell every leg at executable bid)
-    sell_contracts_caps = [leg.bid_usd / leg.bid for leg in question.outcomes]
-    max_q_sell = min(sell_contracts_caps)
-    min_touch_sell_usd = min(leg.bid_usd for leg in question.outcomes)
-    sum_bids = math.fsum(leg.bid for leg in question.outcomes)
+    # Direction 2: MINT_SELL_ALL (mint $1 complete set, sell every leg at executable bid — independent of asks!)
+    if all_bids_valid:
+        bid_prices = tuple(float(leg.bid) for leg in question.outcomes)  # type: ignore[arg-type]
+        bid_depths = tuple(float(leg.bid_usd) for leg in question.outcomes)  # type: ignore[arg-type]
+        sell_contracts_caps = [bu / b for b, bu in zip(bid_prices, bid_depths)]
+        max_q_sell = min(sell_contracts_caps)
+        min_touch_sell_usd = min(bid_depths)
+        sum_bids = math.fsum(bid_prices)
 
-    if max_q_sell > _EPS and sum_bids > 1.0 + haircut_per:
-        q_probe = min(max_q_sell, config.max_contract_notional_usd)
-        fee_total = sum(
-            (compute_venue_fee_usd(venue, leg.bid, q_probe, config) for leg in question.outcomes),
-            _DEC_ZERO,
-        )
-        slip_total = sum(
-            (
-                compute_execution_slippage_usd(venue, leg.bid * q_probe, leg.bid_usd, config)
-                for leg in question.outcomes
-            ),
-            _DEC_ZERO,
-        )
-        unit_fee = float(fee_total) / max(q_probe, _EPS)
-        unit_slip = float(slip_total) / max(q_probe, _EPS)
-        unit_capital = 1.0 + unit_fee + unit_slip
-        net_edge_per = sum_bids - unit_capital - haircut_per
-        if net_edge_per > _EPS:
-            simple_roe = net_edge_per / max(unit_capital, _EPS)
-            ann_roe = simple_roe * (DAYS_PER_YEAR / lockup_days)
-            if ann_roe >= config.dutch_min_ann_roe - _EPS:
-                cand2 = {
-                    "executable": True,
-                    "direction": "MINT_SELL_ALL",
-                    "venue": venue,
-                    "sum_price": _clean_float(sum_bids, 6),
-                    "unit_principal": 1.0,
-                    "unit_payout": _clean_float(sum_bids, 6),
-                    "unit_fee": _clean_float(unit_fee, 6),
-                    "unit_slip": _clean_float(unit_slip, 6),
-                    "haircut_per": _clean_float(haircut_per, 6),
-                    "net_edge_per": _clean_float(net_edge_per, 6),
-                    "ann_roe": _clean_float(ann_roe, 6),
-                    "lockup_days": _clean_float(lockup_days, 4),
-                    "max_contracts_depth": _clean_float(max_q_sell, 4),
-                    "min_leg_depth_usd": _clean_float(min_touch_sell_usd, 2),
-                    "leg_prices": tuple(leg.bid for leg in question.outcomes),
-                    "leg_depths_usd": tuple(leg.bid_usd for leg in question.outcomes),
-                    "reject_reason": None,
-                }
-                if best_cand is None or cand2["net_edge_per"] > best_cand["net_edge_per"]:
-                    best_cand = cand2
-            else:
-                saw_below_roe = True
+        if max_q_sell > _EPS and sum_bids > 1.0 + haircut_per:
+            q_probe = min(max_q_sell, config.max_contract_notional_usd)
+            fee_total = sum(
+                (compute_venue_fee_usd(venue, b, q_probe, config) for b in bid_prices),
+                _DEC_ZERO,
+            )
+            slip_total = sum(
+                (
+                    compute_execution_slippage_usd(venue, b * q_probe, bu, config)
+                    for b, bu in zip(bid_prices, bid_depths)
+                ),
+                _DEC_ZERO,
+            )
+            unit_fee = float(fee_total) / max(q_probe, _EPS)
+            unit_slip = float(slip_total) / max(q_probe, _EPS)
+            unit_capital = 1.0 + unit_fee + unit_slip
+            net_edge_per = sum_bids - unit_capital - haircut_per
+            if net_edge_per > _EPS:
+                simple_roe = net_edge_per / max(unit_capital, _EPS)
+                ann_roe = simple_roe * (DAYS_PER_YEAR / lockup_days)
+                if ann_roe >= config.dutch_min_ann_roe - _EPS:
+                    cand2 = {
+                        "executable": True,
+                        "direction": "MINT_SELL_ALL",
+                        "venue": venue,
+                        "sum_price": _clean_float(sum_bids, 6),
+                        "unit_principal": 1.0,
+                        "unit_payout": _clean_float(sum_bids, 6),
+                        "unit_fee": _clean_float(unit_fee, 6),
+                        "unit_slip": _clean_float(unit_slip, 6),
+                        "haircut_per": _clean_float(haircut_per, 6),
+                        "net_edge_per": _clean_float(net_edge_per, 6),
+                        "ann_roe": _clean_float(ann_roe, 6),
+                        "lockup_days": _clean_float(lockup_days, 4),
+                        "max_contracts_depth": _clean_float(max_q_sell, 4),
+                        "min_leg_depth_usd": _clean_float(min_touch_sell_usd, 2),
+                        "leg_prices": bid_prices,
+                        "leg_depths_usd": bid_depths,
+                        "reject_reason": None,
+                    }
+                    if best_cand is None or cand2["net_edge_per"] > best_cand["net_edge_per"]:
+                        best_cand = cand2
+                else:
+                    saw_below_roe = True
 
     if best_cand is not None:
         return best_cand
@@ -1330,14 +1437,25 @@ def evaluate_cross_venue_binary_pair(
     if pair.expiry_ts_ms <= decision_ts_ms:
         return {"executable": False, "reject_reason": "expired_contract"}
 
-    # Strict causality & quote-skew freshness guard (<= 2000 ms)
-    if pair.ts_a_ms > decision_ts_ms or pair.ts_b_ms > decision_ts_ms:
-        return {"executable": False, "reject_reason": "unknown_timestamp"}
+    # Strict causality, inter-venue quote-skew guard (<= 2000 ms), and quote freshness guard
+    eff_cross_age_ms = min(config.cross_max_quote_age_ms, config.max_quote_age_ms)
+    for ev_ts, arr_ts in ((pair.ts_a_ms, pair.arrival_ts_a_ms), (pair.ts_b_ms, pair.arrival_ts_b_ms)):
+        if isinstance(ev_ts, bool) or not isinstance(ev_ts, int):
+            return {"executable": False, "reject_reason": "unknown_timestamp"}
+        eff_arr = ev_ts if arr_ts is None else arr_ts
+        if (
+            isinstance(eff_arr, bool)
+            or not isinstance(eff_arr, int)
+            or eff_arr < ev_ts
+            or ev_ts > decision_ts_ms
+            or eff_arr > decision_ts_ms
+        ):
+            return {"executable": False, "reject_reason": "unknown_timestamp"}
     skew_ms = abs(pair.ts_a_ms - pair.ts_b_ms)
     if skew_ms > config.cross_max_quote_skew_ms:
         return {"executable": False, "reject_reason": "quote_skew_exceeded", "skew_ms": skew_ms}
     max_age_ms = max(decision_ts_ms - pair.ts_a_ms, decision_ts_ms - pair.ts_b_ms)
-    if max_age_ms > config.cross_max_quote_age_ms:
+    if max_age_ms > eff_cross_age_ms:
         return {"executable": False, "reject_reason": "stale_quote", "max_age_ms": max_age_ms}
 
     ok_a, err_a = _valid_binary_quote(
@@ -1464,8 +1582,11 @@ def compute_passive_mm_quotes(
     ok, err = _valid_binary_quote(quote.bid, quote.ask, quote.bid_usd, quote.ask_usd)
     if not ok:
         return {"active": False, "reject_reason": err}
-    if quote.ts_ms > decision_ts_ms:
-        return {"active": False, "reject_reason": "unknown_timestamp"}
+    ok_ts, err_ts = _check_quote_freshness(
+        quote.ts_ms, quote.arrival_ts_ms, decision_ts_ms, config.max_quote_age_ms
+    )
+    if not ok_ts:
+        return {"active": False, "reject_reason": err_ts}
 
     tte_h = (quote.expiry_ts_ms - decision_ts_ms) / float(MS_PER_HOUR)
     if tte_h < config.mm_min_tte_h - _EPS:
@@ -2022,6 +2143,8 @@ def simulate_prediction_outcome_engine(
         "cash_cap": 0,
         "min_order_usd": 0,
         "hl_only_venue_veto": 0,
+        "missing_expiry": 0,
+        "expired_contract": 0,
     }
 
     def _bump_rej(reason: Optional[str]) -> None:
@@ -2180,11 +2303,25 @@ def simulate_prediction_outcome_engine(
         if clock_ok:
             prev_bar_open_ts_ms = day.bar_open_ts_ms
 
-        # Build lookup maps for today's quotes (strictly <= decision_ts_ms)
-        digital_by_id: Dict[str, OutcomeQuoteBar] = {q.outcome_id: q for q in day.digital_quotes}
+        # Build lookup maps for today's causal, non-stale quotes ONLY (strictly <= decision_ts_ms
+        # and age <= max_quote_age_ms; NEVER allow future or stale quotes to mark NAV!).
+        digital_by_id: Dict[str, OutcomeQuoteBar] = {}
+        invalid_mtm_reason_by_id: Dict[str, str] = {}
+        for q in day.digital_quotes:
+            ok_qts, err_qts = _check_quote_freshness(
+                q.ts_ms, q.arrival_ts_ms, day.decision_ts_ms, cfg.max_quote_age_ms
+            )
+            if not ok_qts:
+                invalid_mtm_reason_by_id[q.outcome_id] = err_qts
+                continue
+            prev_q = digital_by_id.get(q.outcome_id)
+            if prev_q is None or q.ts_ms >= prev_q.ts_ms:
+                digital_by_id[q.outcome_id] = q
         mm_by_id: Dict[str, PassiveMMQuoteSnapshot] = {q.contract_id: q for q in day.mm_quotes}
 
         # 2. Settle matured contracts FIRST (risk-reducing settlements are NEVER blocked!)
+        #    NEVER infer binary cash settlements from later quotes or future daily spot snapshots:
+        #    require explicit authoritative resolution with resolution_arrival_ts_ms <= decision_ts_ms.
         matured_ids = [
             pid
             for pid, pos in sorted(open_positions.items())
@@ -2196,32 +2333,43 @@ def simulate_prediction_outcome_engine(
             payoff_unit: Optional[float] = None
 
             if pos.guaranteed_payout_usd is not None:
+                res_arr = day.settlement_arrival_ts_ms.get(pos.contract_key)
+                if res_arr is not None:
+                    if isinstance(res_arr, bool) or not isinstance(res_arr, int) or res_arr > day.decision_ts_ms:
+                        _bump_rej("unknown_timestamp")
+                        continue
                 # Dutch-Book or Cross-Venue parity settlement (minus any explicit dispute haircut)
                 haircut_mult = max(0.0, 1.0 - pos.dispute_haircut_frac)
                 payout_usd = _q_usd(float(pos.guaranteed_payout_usd) * haircut_mult)
                 payoff_unit = float(payout_usd) / max(pos.contracts, _EPS)
             else:
                 raw_settle = day.settlements.get(pos.contract_key)
+                yes_pay: Optional[float] = None
                 if raw_settle is not None and _is_finite_number(raw_settle):
-                    yes_pay = 1.0 if float(raw_settle) >= 0.5 else 0.0
-                elif pos.perp is not None and pos.strike_k is not None:
-                    sp = day.spot_prices.get(pos.perp.upper())
-                    if sp is not None and _is_finite_number(sp) and float(sp) > 0.0:
-                        if pos.direction == "above":
-                            yes_pay = 1.0 if float(sp) >= pos.strike_k else 0.0
+                    res_arr = day.settlement_arrival_ts_ms.get(pos.contract_key)
+                    if res_arr is not None:
+                        if (
+                            isinstance(res_arr, bool)
+                            or not isinstance(res_arr, int)
+                            or res_arr > day.decision_ts_ms
+                            or res_arr < pos.expiry_ts_ms
+                        ):
+                            _bump_rej("unknown_timestamp")
+                            yes_pay = None
                         else:
-                            yes_pay = 1.0 if float(sp) <= pos.strike_k else 0.0
+                            yes_pay = 1.0 if float(raw_settle) >= 0.5 else 0.0
+                    elif day.arrival_ts_ms <= day.decision_ts_ms:
+                        yes_pay = 1.0 if float(raw_settle) >= 0.5 else 0.0
                     else:
+                        _bump_rej("unknown_timestamp")
                         yes_pay = None
-                else:
-                    yes_pay = None
 
                 if yes_pay is not None:
                     payoff_unit = yes_pay if pos.side == "YES" else (1.0 - yes_pay)
                     payout_usd = _q_usd(pos.contracts * payoff_unit)
 
             if payout_usd is None:
-                # Cannot determine settlement yet; wait for next valid day
+                # Keep unresolved position open until genuine authoritative resolution arrives!
                 continue
 
             del open_positions[pid]
@@ -2285,8 +2433,11 @@ def simulate_prediction_outcome_engine(
                     continue
                 if q.outcome_id in entered_contract_keys:
                     continue
-                if q.ts_ms > day.decision_ts_ms:
-                    _bump_rej("unknown_timestamp")
+                ok_ts, err_ts = _check_quote_freshness(
+                    q.ts_ms, q.arrival_ts_ms, day.decision_ts_ms, cfg.max_quote_age_ms
+                )
+                if not ok_ts:
+                    _bump_rej(err_ts)
                     continue
                 ok_q, err_q = _valid_binary_quote(q.bid, q.ask, q.bid_usd, q.ask_usd)
                 if not ok_q:
@@ -2807,7 +2958,7 @@ def simulate_prediction_outcome_engine(
                             if cash_usd < min_free_cash_usd:
                                 min_free_cash_usd = cash_usd
 
-        # 4. Mark all remaining open positions conservatively to today's executable quotes
+        # 4. Mark all remaining open positions conservatively to today's valid, causal, non-stale quotes
         for pos in open_positions.values():
             if pos.guaranteed_payout_usd is not None:
                 # Locked Dutch-Book / Cross-Venue parity bundles stay marked conservatively at principal
@@ -2816,6 +2967,12 @@ def simulate_prediction_outcome_engine(
             else:
                 q_today = digital_by_id.get(pos.contract_key)
                 if q_today is not None:
+                    ok_ts, err_ts = _check_quote_freshness(
+                        q_today.ts_ms, q_today.arrival_ts_ms, day.decision_ts_ms, cfg.max_quote_age_ms
+                    )
+                    if not ok_ts:
+                        _bump_rej(err_ts)
+                        continue
                     ok_m, _ = _valid_binary_quote(
                         q_today.bid, q_today.ask, q_today.bid_usd, q_today.ask_usd
                     )
@@ -2823,6 +2980,8 @@ def simulate_prediction_outcome_engine(
                         # Executable exit price: bid if long YES, (1 - ask) if long NO
                         exit_px = q_today.bid if pos.side == "YES" else (1.0 - q_today.ask)
                         pos.mtm_usd = _q_usd(pos.contracts * exit_px)
+                elif pos.contract_key in invalid_mtm_reason_by_id:
+                    _bump_rej(invalid_mtm_reason_by_id[pos.contract_key])
 
         # 5. Update strictly causal historical memory AFTER all day t decisions are complete
         for sym, sp in day.spot_prices.items():
@@ -3078,8 +3237,9 @@ def build_prediction_fixture_panel(
         btc_px.append(max(10_000.0, btc_px[-1] * math.exp(b_ret)))
         eth_px.append(max(500.0, eth_px[-1] * math.exp(e_ret)))
 
-    # Track scheduled settlements by maturity day index
+    # Track scheduled settlements & authoritative resolution arrival timestamps by maturity day index
     settlements_by_day: Dict[int, Dict[str, float]] = {i: {} for i in range(total_steps)}
+    settlement_arrivals_by_day: Dict[int, Dict[str, int]] = {i: {} for i in range(total_steps)}
     active_digital_specs: List[Dict[str, Any]] = []
 
     day_bars: List[PredictionDayBar] = []
@@ -3192,9 +3352,10 @@ def build_prediction_fixture_panel(
                     "expiry_ts_ms": exp_ts_ms,
                 }
             )
-            # True terminal settlement recorded strictly on expiry day `exp_day`
+            # True terminal settlement recorded strictly on expiry day `exp_day` with explicit arrival ts
             terminal_s = btc_px[exp_day] if sym == "BTC" else eth_px[exp_day]
             settlements_by_day[exp_day][oid] = 1.0 if terminal_s >= strike_k else 0.0
+            settlement_arrivals_by_day[exp_day][oid] = exp_ts_ms
 
         # --- Sleeve 2: Multi-Outcome Dutch-Book Question Snapshots ---
         dutch_questions: List[DutchBookQuestionSnapshot] = []
@@ -3366,6 +3527,7 @@ def build_prediction_fixture_panel(
                 cross_venue_pairs=tuple(cross_pairs),
                 mm_quotes=tuple(mm_quotes),
                 settlements=dict(settlements_by_day.get(t, {})),
+                settlement_arrival_ts_ms=dict(settlement_arrivals_by_day.get(t, {})),
             )
         )
 
@@ -3471,34 +3633,131 @@ def load_outcomes_panel_from_disk(
     all_df = all_df.dropna(subset=["ts"]).sort_values("ts", kind="stable")
     all_df["utc_date"] = all_df["ts"].dt.strftime("%Y-%m-%d")
 
-    # Infer settled outcomes strictly from last recorded mid >= 0.90 or <= 0.10 (matching hl_outcomes.py)
-    latest_ts_overall = all_df["ts"].max()
-    last_by_outcome = all_df.groupby("outcome").tail(1)
-    inferred_settlements_by_date: Dict[str, Dict[str, float]] = {}
-    for _, row in last_by_outcome.iterrows():
-        if row["ts"] >= latest_ts_overall:
-            continue
-        b_v, a_v = row.get("bid"), row.get("ask")
-        if not (_is_finite_number(b_v) and _is_finite_number(a_v)):
-            continue
-        mid = 0.5 * (float(b_v) + float(a_v))
-        if mid >= 0.90:
-            pay = 1.0
-        elif mid <= 0.10:
-            pay = 0.0
+    def _ts_to_utc_ms(ts_val: Any) -> Optional[int]:
+        if ts_val is None or pd.isna(ts_val):
+            return None
+        pts = pd.Timestamp(ts_val)
+        if pts.tzinfo is not None:
+            pts = pts.tz_convert("UTC")
         else:
+            pts = pts.tz_localize("UTC")
+        return int(pts.timestamp() * 1000)
+
+    def _parse_leg_seq(val: Any) -> Optional[List[Any]]:
+        if val is None:
+            return None
+        if isinstance(val, (list, tuple)):
+            return list(val)
+        if isinstance(val, str):
+            raw = val.strip()
+            if not raw:
+                return None
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                return None
+            return parsed if isinstance(parsed, list) else None
+        if hasattr(val, "tolist") and callable(val.tolist):
+            res = val.tolist()
+            return res if isinstance(res, list) else None
+        return None
+
+    # Authoritative binary settlements ONLY — NEVER infer settlements retroactively from
+    # later quotes (mid >= 0.90 / <= 0.10) or future daily spot snapshots!
+    # Unresolved positions stay OPEN until genuine resolution evidence arrives with
+    # resolution_arrival_ts_ms <= decision_ts_ms.
+    settlements_by_date: Dict[str, Dict[str, float]] = {}
+    settlement_arrivals_by_date: Dict[str, Dict[str, int]] = {}
+
+    def _record_authoritative_resolution(
+        oid: str,
+        payoff_raw: Any,
+        res_arr_ms: Optional[int],
+        exp_ms: Optional[int] = None,
+    ) -> None:
+        if not _is_finite_number(payoff_raw) or res_arr_ms is None:
+            return
+        if exp_ms is not None and res_arr_ms < exp_ms:
+            return
+        pay = 1.0 if float(payoff_raw) >= 0.5 else 0.0
+        # Map resolution onto the UTC bar day whose decision_ts_ms >= res_arr_ms
+        # (bar d closes at (d+1) 00:00:00 UTC and decides at +1000 ms, so any arrival
+        # inside UTC day d is known at day d's decision_ts_ms).
+        arr_dt = datetime.fromtimestamp(res_arr_ms / 1000.0, tz=timezone.utc)
+        dstr_res = arr_dt.strftime("%Y-%m-%d")
+        settlements_by_date.setdefault(dstr_res, {})[str(oid)] = pay
+        settlement_arrivals_by_date.setdefault(dstr_res, {})[str(oid)] = int(res_arr_ms)
+
+    # 2a. Explicit authoritative resolution columns embedded in outcomes/*.parquet (if present)
+    settle_col = next(
+        (c for c in ("settlement", "resolution_payoff", "resolved_payoff", "payoff") if c in all_df.columns),
+        None,
+    )
+    res_ts_col = next(
+        (c for c in ("resolution_arrival_ts", "resolution_ts", "resolved_ts") if c in all_df.columns),
+        None,
+    )
+    if settle_col is not None:
+        for _, row in all_df.iterrows():
+            s_val = row.get(settle_col)
+            if not _is_finite_number(s_val):
+                continue
+            exp_ms_row = _ts_to_utc_ms(row.get("expiry"))
+            res_ms = _ts_to_utc_ms(row.get(res_ts_col)) if res_ts_col is not None else _ts_to_utc_ms(row.get("ts"))
+            _record_authoritative_resolution(str(row["outcome"]), s_val, res_ms, exp_ms_row)
+
+    # 2b. Optional dedicated authoritative resolution files (`data/hl/outcomes/resolutions/*.parquet`
+    #     or `data/hl/outcomes/resolutions.parquet`)
+    res_files: List[Path] = []
+    res_single = outcomes_dir / "resolutions.parquet"
+    if res_single.is_file():
+        res_files.append(res_single)
+    res_dir = outcomes_dir / "resolutions"
+    if res_dir.is_dir():
+        res_files.extend(sorted(p for p in res_dir.glob("*.parquet") if p.is_file()))
+    for rf in res_files:
+        try:
+            rdf = pd.read_parquet(rf)
+        except Exception:
             continue
-        # Record settlement strictly on the day AFTER last seen / expiry day
-        exp_ts = row.get("expiry")
-        settle_day = (
-            pd.Timestamp(exp_ts).strftime("%Y-%m-%d")
-            if exp_ts is not None and not pd.isna(exp_ts)
-            else (pd.Timestamp(row["ts"]).normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        if rdf.empty or "outcome" not in rdf.columns:
+            continue
+        r_pay_col = next(
+            (c for c in ("settlement", "payoff", "resolution_payoff", "resolved_payoff") if c in rdf.columns),
+            None,
         )
-        inferred_settlements_by_date.setdefault(settle_day, {})[str(row["outcome"])] = pay
+        r_ts_col = next(
+            (c for c in ("resolution_arrival_ts", "resolution_ts", "arrival_ts", "ts") if c in rdf.columns),
+            None,
+        )
+        if r_pay_col is None or r_ts_col is None:
+            continue
+        for _, rrow in rdf.iterrows():
+            res_ms = _ts_to_utc_ms(rrow.get(r_ts_col))
+            exp_ms_r = _ts_to_utc_ms(rrow.get("expiry")) if "expiry" in rdf.columns else None
+            _record_authoritative_resolution(str(rrow["outcome"]), rrow.get(r_pay_col), res_ms, exp_ms_r)
+
+    # Index recorded outcome book rows by outcome_id for genuine multi-leg join (no fabrication!)
+    books_by_outcome: Dict[str, List[Tuple[int, Optional[float], Optional[float], Optional[float], Optional[float], Optional[int]]]] = {}
+    for _, brow in all_df.iterrows():
+        b_ts_ms = _ts_to_utc_ms(brow.get("ts"))
+        if b_ts_ms is None:
+            continue
+        b_bid = float(brow["bid"]) if _is_finite_number(brow.get("bid")) else None
+        b_ask = float(brow["ask"]) if _is_finite_number(brow.get("ask")) else None
+        b_bid_u = float(brow["bid_usd"]) if _is_finite_number(brow.get("bid_usd")) else None
+        b_ask_u = float(brow["ask_usd"]) if _is_finite_number(brow.get("ask_usd")) else None
+        b_exp_ms = _ts_to_utc_ms(brow.get("expiry"))
+        books_by_outcome.setdefault(str(brow["outcome"]), []).append(
+            (b_ts_ms, b_bid, b_ask, b_bid_u, b_ask_u, b_exp_ms)
+        )
 
     # Optional Dutch-Book question snapshots (`data/hl/outcomes/questions/*.parquet`)
+    # NEVER fabricate `ask=1.0`, synthetic equal per-leg prices (`sum_bids / n`), or fake 7-day expiries!
+    # Fail closed on summary-only rows lacking real per-leg quotes or real expiry, while validly loading
+    # complete recorded multi-leg bid (or two-sided) books for `MINT_SELL_ALL` / `BUY_ALL_BUNDLE`.
     questions_by_date: Dict[str, List[DutchBookQuestionSnapshot]] = {}
+    skipped_incomplete_dutch_questions = 0
     q_dir = outcomes_dir / "questions"
     if q_dir.is_dir():
         for qf in sorted(q_dir.glob("*.parquet")):
@@ -3506,47 +3765,191 @@ def load_outcomes_panel_from_disk(
                 qdf = pd.read_parquet(qf)
             except Exception:
                 continue
-            if qdf.empty or not {"ts", "question", "n", "sum_bids", "size_usd"}.issubset(set(qdf.columns)):
+            if qdf.empty or not {"ts", "question"}.issubset(set(qdf.columns)):
                 continue
             qdf["ts"] = pd.to_datetime(qdf["ts"], errors="coerce")
             qdf = qdf.dropna(subset=["ts"]).sort_values("ts", kind="stable")
             for idx_q, qrow in qdf.iterrows():
-                qts = pd.Timestamp(qrow["ts"])
-                dstr = qts.strftime("%Y-%m-%d")
-                n_out = int(qrow["n"]) if _is_finite_number(qrow["n"]) else 0
-                sum_b = float(qrow["sum_bids"]) if _is_finite_number(qrow["sum_bids"]) else 0.0
-                sz_usd = float(qrow["size_usd"]) if _is_finite_number(qrow["size_usd"]) else 0.0
-                if n_out < 2 or sum_b <= 0.0 or sz_usd <= 0.0:
+                qts_ms = _ts_to_utc_ms(qrow.get("ts"))
+                if qts_ms is None:
+                    skipped_incomplete_dutch_questions += 1
                     continue
-                qts_ms = int(qts.replace(tzinfo=timezone.utc).timestamp() * 1000)
-                exp_ms = qts_ms + 7 * MS_PER_DAY
-                avg_b = min(0.95, max(0.01, sum_b / n_out))
-                # Never fabricate executable asks from sum_bids when sum_asks is absent on disk;
-                # setting ask=1.0 restricts questions/*.parquet strictly to observed MINT_SELL_ALL (sum_bids > 1).
-                has_asks = "sum_asks" in qdf.columns and _is_finite_number(qrow.get("sum_asks")) and float(qrow["sum_asks"]) > 0.0
-                avg_a = min(0.99, max(avg_b + 0.005, float(qrow["sum_asks"]) / n_out)) if has_asks else 1.0
+                q_arr_ms = (
+                    int(qrow["arrival_ts_ms"])
+                    if "arrival_ts_ms" in qdf.columns and _is_finite_number(qrow.get("arrival_ts_ms"))
+                    else (_ts_to_utc_ms(qrow.get("arrival_ts")) if "arrival_ts" in qdf.columns else qts_ms)
+                )
+                dstr = datetime.fromtimestamp(qts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+
+                # Real expiry ONLY — NEVER invent `+ 7 * MS_PER_DAY`!
+                exp_ms: Optional[int] = None
+                if "expiry_ts_ms" in qdf.columns and _is_finite_number(qrow.get("expiry_ts_ms")):
+                    exp_ms = int(qrow["expiry_ts_ms"])
+                elif "expiry" in qdf.columns:
+                    exp_ms = _ts_to_utc_ms(qrow.get("expiry"))
+
+                expected_n: Optional[int] = (
+                    int(qrow["n"]) if "n" in qdf.columns and _is_finite_number(qrow.get("n")) else None
+                )
+                legs_built: List[OutcomeLegQuote] = []
+
+                # Path 1: Explicit structured per-leg dicts (`legs` / `outcomes`)
+                raw_legs = None
+                for col_l in ("legs", "outcomes"):
+                    if col_l in qdf.columns:
+                        raw_legs = _parse_leg_seq(qrow.get(col_l))
+                        if raw_legs is not None:
+                            break
+                if raw_legs is not None:
+                    valid_struct = True
+                    for k_leg, item in enumerate(raw_legs):
+                        if not isinstance(item, Mapping):
+                            valid_struct = False
+                            break
+                        oid_l = str(item.get("outcome_id", f"HLQ_{dstr}_{idx_q}_{k_leg}"))
+                        b_l = float(item["bid"]) if _is_finite_number(item.get("bid")) else None
+                        a_l = float(item["ask"]) if _is_finite_number(item.get("ask")) else None
+                        bu_l = float(item["bid_usd"]) if _is_finite_number(item.get("bid_usd")) else None
+                        au_l = float(item["ask_usd"]) if _is_finite_number(item.get("ask_usd")) else None
+                        lts_l = int(item["ts_ms"]) if _is_finite_number(item.get("ts_ms")) else qts_ms
+                        larr_l = int(item["arrival_ts_ms"]) if _is_finite_number(item.get("arrival_ts_ms")) else q_arr_ms
+                        legs_built.append(
+                            OutcomeLegQuote(
+                                outcome_id=oid_l,
+                                bid=b_l,
+                                ask=a_l,
+                                bid_usd=bu_l,
+                                ask_usd=au_l,
+                                ts_ms=lts_l,
+                                arrival_ts_ms=larr_l,
+                            )
+                        )
+                    if not valid_struct:
+                        legs_built = []
+
+                # Path 2: Parallel recorded per-leg arrays (`leg_bids`/`bids` + `leg_bid_usds`/`bid_usds`)
+                if not legs_built:
+                    bids_seq = None
+                    for cb in ("leg_bids", "bids"):
+                        if cb in qdf.columns:
+                            bids_seq = _parse_leg_seq(qrow.get(cb))
+                            if bids_seq is not None:
+                                break
+                    bid_usds_seq = None
+                    for cbu in ("leg_bid_usds", "bid_usds"):
+                        if cbu in qdf.columns:
+                            bid_usds_seq = _parse_leg_seq(qrow.get(cbu))
+                            if bid_usds_seq is not None:
+                                break
+                    asks_seq = None
+                    for ca in ("leg_asks", "asks"):
+                        if ca in qdf.columns:
+                            asks_seq = _parse_leg_seq(qrow.get(ca))
+                            if asks_seq is not None:
+                                break
+                    ask_usds_seq = None
+                    for cau in ("leg_ask_usds", "ask_usds"):
+                        if cau in qdf.columns:
+                            ask_usds_seq = _parse_leg_seq(qrow.get(cau))
+                            if ask_usds_seq is not None:
+                                break
+                    ids_seq = None
+                    for ci in ("leg_outcome_ids", "outcome_ids", "named_outcomes"):
+                        if ci in qdf.columns:
+                            ids_seq = _parse_leg_seq(qrow.get(ci))
+                            if ids_seq is not None:
+                                break
+                    if bids_seq is not None and bid_usds_seq is not None and len(bids_seq) == len(bid_usds_seq) and len(bids_seq) >= 2:
+                        for k_leg in range(len(bids_seq)):
+                            oid_l = (
+                                str(ids_seq[k_leg])
+                                if ids_seq is not None and k_leg < len(ids_seq)
+                                else f"HLQ_{dstr}_{idx_q}_{k_leg}"
+                            )
+                            b_l = float(bids_seq[k_leg]) if _is_finite_number(bids_seq[k_leg]) else None
+                            bu_l = float(bid_usds_seq[k_leg]) if _is_finite_number(bid_usds_seq[k_leg]) else None
+                            a_l = (
+                                float(asks_seq[k_leg])
+                                if asks_seq is not None and k_leg < len(asks_seq) and _is_finite_number(asks_seq[k_leg])
+                                else None
+                            )
+                            au_l = (
+                                float(ask_usds_seq[k_leg])
+                                if ask_usds_seq is not None and k_leg < len(ask_usds_seq) and _is_finite_number(ask_usds_seq[k_leg])
+                                else None
+                            )
+                            legs_built.append(
+                                OutcomeLegQuote(
+                                    outcome_id=oid_l,
+                                    bid=b_l,
+                                    ask=a_l,
+                                    bid_usd=bu_l,
+                                    ask_usd=au_l,
+                                    ts_ms=qts_ms,
+                                    arrival_ts_ms=q_arr_ms,
+                                )
+                            )
+
+                # Path 3: Named outcome IDs joined against actual recorded per-leg books in outcomes/*.parquet
+                if not legs_built:
+                    named_ids = None
+                    for ci in ("named_outcomes", "outcome_ids", "leg_outcome_ids"):
+                        if ci in qdf.columns:
+                            named_ids = _parse_leg_seq(qrow.get(ci))
+                            if named_ids is not None:
+                                break
+                    if named_ids is not None and len(named_ids) >= 2:
+                        matched_legs: List[OutcomeLegQuote] = []
+                        leg_expiries: List[int] = []
+                        complete_join = True
+                        for raw_oid in named_ids:
+                            oid_s = str(raw_oid)
+                            hist_rows = books_by_outcome.get(oid_s, ())
+                            best_row = None
+                            for row_tup in hist_rows:
+                                if row_tup[0] <= qts_ms and (qts_ms - row_tup[0]) <= HARD_MAX_QUOTE_SKEW_MS:
+                                    best_row = row_tup
+                            if best_row is None:
+                                complete_join = False
+                                break
+                            b_ts_ms, b_bid, b_ask, b_bid_u, b_ask_u, b_exp_ms = best_row
+                            if b_exp_ms is not None:
+                                leg_expiries.append(b_exp_ms)
+                            matched_legs.append(
+                                OutcomeLegQuote(
+                                    outcome_id=oid_s,
+                                    bid=b_bid,
+                                    ask=b_ask,
+                                    bid_usd=b_bid_u,
+                                    ask_usd=b_ask_u,
+                                    ts_ms=b_ts_ms,
+                                    arrival_ts_ms=b_ts_ms,
+                                )
+                            )
+                        if complete_join:
+                            legs_built = matched_legs
+                            if exp_ms is None and len(leg_expiries) == len(matched_legs):
+                                exp_ms = max(leg_expiries)
+
+                # Fail closed whenever real expiry or complete real per-leg quotes are missing!
+                if exp_ms is None or len(legs_built) < 2:
+                    skipped_incomplete_dutch_questions += 1
+                    continue
+                if expected_n is not None and expected_n >= 2 and len(legs_built) != expected_n:
+                    skipped_incomplete_dutch_questions += 1
+                    continue
+
                 qid = f"HLQ_{dstr}_{str(qrow['question'])[:32]}"
-                # Deduplicate intraday snapshots of the same question per UTC day (keep latest)
                 existing_list = questions_by_date.setdefault(dstr, [])
                 existing_list[:] = [q for q in existing_list if q.question_id != qid]
-                legs = tuple(
-                    OutcomeLegQuote(
-                        outcome_id=f"HLQ_{dstr}_{idx_q}_{k}",
-                        bid=avg_b,
-                        ask=avg_a,
-                        bid_usd=sz_usd,
-                        ask_usd=sz_usd if has_asks else 0.0,
-                        ts_ms=qts_ms,
-                    )
-                    for k in range(n_out)
-                )
                 existing_list.append(
                     DutchBookQuestionSnapshot(
                         question_id=qid,
                         venue=VENUE_HL_OUTCOMES,
                         ts_ms=qts_ms,
                         expiry_ts_ms=exp_ms,
-                        outcomes=legs,
+                        outcomes=tuple(legs_built),
+                        arrival_ts_ms=q_arr_ms,
                     )
                 )
 
@@ -3562,13 +3965,19 @@ def load_outcomes_panel_from_disk(
         if str(dstr) in bvol_by_avail_date:
             last_known_bvol.update(bvol_by_avail_date[str(dstr)])
 
-        # Take latest snapshot per outcome on that UTC day (strictly <= bar_close_ms)
+        # Take latest snapshot per outcome on that UTC day, preserving TRUE un-clamped timestamps!
         latest_day = grp.groupby("outcome").tail(1)
         spot_map: Dict[str, float] = {}
         dig_quotes: List[OutcomeQuoteBar] = []
         for _, row in latest_day.iterrows():
-            ts_val = pd.Timestamp(row["ts"])
-            ts_ms = min(decision_ms, int(ts_val.replace(tzinfo=timezone.utc).timestamp() * 1000))
+            ts_ms = _ts_to_utc_ms(row.get("ts"))
+            if ts_ms is None:
+                continue
+            q_arr_ms = (
+                int(row["arrival_ts_ms"])
+                if "arrival_ts_ms" in all_df.columns and _is_finite_number(row.get("arrival_ts_ms"))
+                else (_ts_to_utc_ms(row.get("arrival_ts")) if "arrival_ts" in all_df.columns else ts_ms)
+            )
             perp_raw = row.get("perp")
             perp_str = None if pd.isna(perp_raw) or not str(perp_raw).strip() else str(perp_raw).strip().upper()
             px_raw = row.get("px")
@@ -3577,10 +3986,9 @@ def load_outcomes_panel_from_disk(
                 spot_map[perp_str] = px_val
             k_raw = row.get("K")
             k_val = float(k_raw) if _is_finite_number(k_raw) and float(k_raw) > 0.0 else None
-            exp_raw = row.get("expiry")
-            if exp_raw is None or pd.isna(exp_raw):
+            exp_ms = _ts_to_utc_ms(row.get("expiry"))
+            if exp_ms is None:
                 continue
-            exp_ms = int(pd.Timestamp(exp_raw).replace(tzinfo=timezone.utc).timestamp() * 1000)
             bid_raw, ask_raw = row.get("bid"), row.get("ask")
             bid_usd_raw, ask_usd_raw = row.get("bid_usd"), row.get("ask_usd")
             if not (
@@ -3605,6 +4013,7 @@ def load_outcomes_panel_from_disk(
                     expiry_ts_ms=exp_ms,
                     px=px_val,
                     direction="above",
+                    arrival_ts_ms=q_arr_ms,
                 )
             )
 
@@ -3621,7 +4030,8 @@ def load_outcomes_panel_from_disk(
                 dutch_book_questions=tuple(questions_by_date.get(str(dstr), ())),
                 cross_venue_pairs=(),
                 mm_quotes=(),
-                settlements=dict(inferred_settlements_by_date.get(str(dstr), {})),
+                settlements=dict(settlements_by_date.get(str(dstr), {})),
+                settlement_arrival_ts_ms=dict(settlement_arrivals_by_date.get(str(dstr), {})),
             )
         )
 
@@ -3634,6 +4044,7 @@ def load_outcomes_panel_from_disk(
             "outcomes_files": len(outcome_files),
             "bvol_files": len(bvol_files),
             "n_days_loaded": len(day_bars),
+            "skipped_incomplete_dutch_questions": int(skipped_incomplete_dutch_questions),
         },
     )
 
@@ -3748,6 +4159,7 @@ def verify_prediction_lookahead_invariance(
                 cross_venue_pairs=orig_slot.cross_venue_pairs,
                 mm_quotes=mut_mm,
                 settlements=mut_settle,
+                settlement_arrival_ts_ms=orig_slot.settlement_arrival_ts_ms,
             )
         )
 
@@ -3797,7 +4209,8 @@ def verify_prediction_lookahead_invariance(
     # Use antithetic pairs (u, 1 - u) for unbiased variance-reduced Bernoulli(market_mid) draws
     n_pairs = max(5, (int(n_null_shuffles) + 1) // 2)
     n_shuf = 2 * n_pairs
-    if len(all_settle_slots) >= 4:
+    min_required_obs = 4
+    if len(all_settle_slots) >= min_required_obs:
         for pair_i in range(n_pairs):
             sh_rng = random.Random(seed + 10_000 + pair_i)
             uniforms = [sh_rng.random() for _ in all_settle_slots]
@@ -3820,45 +4233,68 @@ def verify_prediction_lookahead_invariance(
                 dig_attr = shuf_sim["sleeve_attribution"][SLEEVE_DIGITAL]
                 null_pnls.append(float(dig_attr["total_net_pnl_usd"]))
                 null_sharpes.append(float(dig_attr["sharpe"]))
-    else:
-        null_pnls = [0.0]
-        null_sharpes = [0.0]
 
     # Exact equal-contract random-side 50/50 YES/NO control (y_yes cancels identically in expectation:
     # E[PnL] = -0.5 * Q * (ask - bid) - fee - slippage < 0 for every contract!)
     ctrl_rng = random.Random(seed + 77_777)
     random_side_pnls: List[float] = []
     settled_digital = [r for r in base_sim["settled_contracts"] if r["sleeve"] == SLEEVE_DIGITAL]
-    for _ in range(max(20, n_pairs * 4)):
-        flips = [ctrl_rng.random() < 0.5 for _ in settled_digital]
-        for invert in (False, True):
-            tot_ctrl = 0.0
-            for rec, pick_yes in zip(settled_digital, flips):
-                q_ref = entry_quotes_by_oid.get(rec["contract_key"])
-                if q_ref is None:
-                    continue
-                y_yes = rec["settlement_payoff_unit"] if rec["side"] == "YES" else (1.0 - rec["settlement_payoff_unit"])
-                use_yes = (not pick_yes) if invert else pick_yes
-                ctrl_px = q_ref.ask if use_yes else (1.0 - q_ref.bid)
-                ctrl_pay = y_yes if use_yes else (1.0 - y_yes)
-                q_cnt = float(rec["contracts"])
-                tot_ctrl += q_cnt * (ctrl_pay - ctrl_px) - rec["fee_usd"] - rec["slippage_usd"]
-            random_side_pnls.append(tot_ctrl)
-    mean_random_side_pnl = math.fsum(random_side_pnls) / max(len(random_side_pnls), 1)
+    if len(settled_digital) >= min_required_obs:
+        for _ in range(max(20, n_pairs * 4)):
+            flips = [ctrl_rng.random() < 0.5 for _ in settled_digital]
+            for invert in (False, True):
+                tot_ctrl = 0.0
+                for rec, pick_yes in zip(settled_digital, flips):
+                    q_ref = entry_quotes_by_oid.get(rec["contract_key"])
+                    if q_ref is None:
+                        continue
+                    y_yes = rec["settlement_payoff_unit"] if rec["side"] == "YES" else (1.0 - rec["settlement_payoff_unit"])
+                    use_yes = (not pick_yes) if invert else pick_yes
+                    ctrl_px = q_ref.ask if use_yes else (1.0 - q_ref.bid)
+                    ctrl_pay = y_yes if use_yes else (1.0 - y_yes)
+                    q_cnt = float(rec["contracts"])
+                    tot_ctrl += q_cnt * (ctrl_pay - ctrl_px) - rec["fee_usd"] - rec["slippage_usd"]
+                random_side_pnls.append(tot_ctrl)
 
     base_dig = base_sim["sleeve_attribution"][SLEEVE_DIGITAL]
-    mean_null_pnl = math.fsum(null_pnls) / len(null_pnls)
-    mean_null_sharpe = math.fsum(null_sharpes) / len(null_sharpes)
     prefix_passed = (base_prefix_sha == mut_prefix_sha) and (mismatches == 0)
-    # Null control passes when zero-alpha null loses spread/fees (<= 0) OR collapses sharply vs baseline
-    null_control_passed = bool(
-        (mean_null_pnl <= 0.0 or mean_null_pnl < 0.25 * float(base_dig["total_net_pnl_usd"]))
-        and (mean_random_side_pnl <= 0.0 or mean_random_side_pnl < 0.25 * float(base_dig["total_net_pnl_usd"]))
+
+    sufficient_evidence = bool(
+        len(all_settle_slots) >= min_required_obs
+        and int(base_dig["trade_count"]) >= min_required_obs
+        and len(settled_digital) >= min_required_obs
+        and len(null_pnls) > 0
+        and len(random_side_pnls) > 0
     )
+
+    if not sufficient_evidence:
+        mean_null_pnl = 0.0
+        mean_null_sharpe = 0.0
+        mean_random_side_pnl = 0.0
+        null_control_passed = False
+        overall_passed = False
+        status = "INSUFFICIENT_EVIDENCE"
+    else:
+        mean_null_pnl = math.fsum(null_pnls) / len(null_pnls)
+        mean_null_sharpe = math.fsum(null_sharpes) / len(null_sharpes)
+        mean_random_side_pnl = math.fsum(random_side_pnls) / len(random_side_pnls)
+        # Null control passes when zero-alpha null loses spread/fees (<= 0) OR collapses sharply vs baseline
+        null_control_passed = bool(
+            (mean_null_pnl <= 0.0 or mean_null_pnl < 0.25 * float(base_dig["total_net_pnl_usd"]))
+            and (mean_random_side_pnl <= 0.0 or mean_random_side_pnl < 0.25 * float(base_dig["total_net_pnl_usd"]))
+        )
+        overall_passed = bool(prefix_passed and null_control_passed)
+        if overall_passed:
+            status = "PASS"
+        elif not prefix_passed:
+            status = "LOOKAHEAD_FAIL"
+        else:
+            status = "NULL_CONTROL_FAIL"
 
     return to_json_safe(
         {
-            "passed": bool(prefix_passed and null_control_passed),
+            "passed": bool(overall_passed),
+            "status": status,
             "prefix_invariance_passed": bool(prefix_passed),
             "cutoff_idx": int(cut),
             "checked_prefix_days": int(cut + 1),
@@ -3868,6 +4304,9 @@ def verify_prediction_lookahead_invariance(
             "prefix_sha256_16": base_prefix_sha,
             "null_control_passed": bool(null_control_passed),
             "n_null_shuffles": int(n_shuf),
+            "eligible_settlement_slots": int(len(all_settle_slots)),
+            "executed_digital_trades": int(base_dig["trade_count"]),
+            "settled_digital_trades": int(len(settled_digital)),
             "baseline_digital_pnl_usd": base_dig["total_net_pnl_usd"],
             "baseline_digital_sharpe": base_dig["sharpe"],
             "null_digital_mean_pnl_usd": _clean_float(mean_null_pnl, 2),
@@ -4313,12 +4752,11 @@ def run_prediction_seven_crisis_stress(
     survival_dd_limit: float = 0.15,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Replay all 7 canonical crypto crises INCLUDING oracle-dispute & liquidity-freeze shocks.
+    """Run synthetic prescribed-exposure 7-crisis stress tests (NOT verified historical replay).
 
-    Compares unguarded full-Kelly / concentrated binary exposure against the engine's
-    constitutional guards (`<= 2%` contract Kelly cap, `<= 15%` expiry-cluster cap,
-    `>= 6h` gamma-cliff veto, causal vol-spike MM halt, `50 bp` resolution haircut,
-    and zero principal leverage).
+    Explicitly tagged `is_synthetic_stress=True`, `historical_replay_verified=False`,
+    and `stress_methodology="SYNTHETIC_PRESCRIBED_EXPOSURE_STRESS"`. Compares unguarded
+    full-Kelly / concentrated binary exposure against the engine's constitutional guards.
     """
     assert_paper_shadow_only(live=live)
     cfg = config or PredictionOutcomeConfig()
@@ -4392,6 +4830,8 @@ def run_prediction_seven_crisis_stress(
                 "scenario_id": sc.scenario_id,
                 "crisis_date": sc.crisis_date,
                 "label": sc.label,
+                "is_synthetic_stress": True,
+                "historical_replay_verified": False,
                 "vol_spike_ratio": _clean_float(sc.vol_spike_ratio, 3),
                 "mm_vol_spike_halted": mm_vol_halted,
                 "oracle_dispute_haircut": _clean_float(sc.oracle_dispute_haircut, 4),
@@ -4404,6 +4844,9 @@ def run_prediction_seven_crisis_stress(
 
     return to_json_safe(
         {
+            "is_synthetic_stress": True,
+            "historical_replay_verified": False,
+            "stress_methodology": "SYNTHETIC_PRESCRIBED_EXPOSURE_STRESS",
             "venue_mode": cfg.venue_mode,
             "survival_dd_limit": _clean_float(survival_dd_limit, 4),
             "total_scenarios": len(rows),

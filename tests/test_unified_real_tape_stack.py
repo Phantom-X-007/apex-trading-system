@@ -142,7 +142,9 @@ def test_c283_clone_guard_and_meucci_enb_bounds() -> None:
     )
     assert n_merged == 1
     assert w["xsec_funding_carry"] + w["bayes_trend_expanded"] <= 0.55 + 1e-6
-    assert abs(sum(w.values()) - 1.0) < 1e-9
+    assert max(w.values()) <= 0.35 + 1e-9
+    # Infeasible 0.10 excess above hard cluster (0.55) + single (0.35) caps stays strictly idle!
+    assert sum(w.values()) == pytest.approx(0.90, abs=1e-6)
     enb = urts.compute_meucci_enb(w, corr)
     assert enb >= 1.5
 
@@ -224,3 +226,26 @@ def test_complete_study_and_tamper_evident_ledger_persistence(
     v = urts.verify_unified_stack_ledger(lp)
     assert v["valid"] is False
     assert v["error"] == "chain_break"
+
+
+def test_codex_audit_hard_caps_pbo_ties_fixture_provenance_and_insolvency(
+    fixture_panel: urts.RealMarketPanel,
+) -> None:
+    # 1. Hard concentration caps never silently relax when breadth is 1
+    w, _, _ = urts._apply_c283_clone_guard_causal(
+        {"xsec_funding_carry": 1.0}, {}, corr_threshold=0.70, max_single=0.24, max_cluster=0.38
+    )
+    assert w["xsec_funding_carry"] <= 0.24 + 1e-9
+    assert sum(w.values()) <= 0.24 + 1e-9
+
+    # 2. PBO exact-tie handling is order-invariant (0.50 neutral, NOT 1.0!)
+    s = [0.002 * ((i % 5) - 2) for i in range(64)]
+    pbo_tie = urts.compute_cscv_pbo({"a": s, "b": list(s)}, n_blocks=8)
+    assert pbo_tie["pbo"] == pytest.approx(0.5, abs=1e-4)
+    assert pbo_tie["non_identifiable_ties"] is True
+
+    # 3. Fixture provenance honestly sets real_historical_market_data=False
+    sim = urts.simulate_unified_real_tape_stack(fixture_panel, urts.UnifiedStackConfig(max_coins=24))
+    assert sim["real_historical_market_data"] is False
+    assert sim["decimal_nav_accounting"]["exact_conservation_passed"] is True
+    assert sim["decimal_nav_accounting"]["conservation_residual_usd"] == "0.00"

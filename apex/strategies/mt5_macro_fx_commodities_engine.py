@@ -1052,6 +1052,8 @@ class Mt5DailyBar:
     close: float
     volume: float = 0.0
     decision_ts_utc: Optional[str] = None  # Optional explicit UTC timestamp for intraday/weekend tests
+    observed_bar_date: Optional[str] = None  # Original observation date preserved on forward-filled bars
+    is_ffilled: bool = False                 # True when carried forward for valuation ONLY (never tradable)
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_safe({
@@ -1062,6 +1064,8 @@ class Mt5DailyBar:
             "close": self.close,
             "volume": self.volume,
             "decision_ts_utc": self.decision_ts_utc,
+            "observed_bar_date": self.observed_bar_date or self.bar_date,
+            "is_ffilled": bool(self.is_ffilled),
         })
 
 
@@ -1892,11 +1896,14 @@ def load_mt5_panel_from_disk(
                     low=l_clean,
                     close=c_val,
                     volume=v_val,
+                    observed_bar_date=d_str,
+                    is_ffilled=False,
                 )
         return rows_out
 
     per_sym_map: Dict[str, Dict[str, Mt5DailyBar]] = {}
     loaded_files: List[str] = []
+    unanchored_proxy_rejections = 0
 
     for sym in target_syms:
         base_path = etf_dir / f"{sym}_D1.csv"
@@ -1910,23 +1917,47 @@ def load_mt5_panel_from_disk(
 
         merged: Dict[str, Mt5DailyBar] = {}
         if base_rows and live_rows:
-            merged.update(base_rows)
-            shared_dates = sorted(set(base_rows.keys()) & set(live_rows.keys()))
-            last_base_date = max(base_rows.keys())
-            splice_k = 1.0
-            if shared_dates:
-                anchor = shared_dates[-1]
-                splice_k = base_rows[anchor].close / live_rows[anchor].close
-            for d_str, b in sorted(live_rows.items()):
-                if d_str > last_base_date:
-                    merged[d_str] = Mt5DailyBar(
-                        bar_date=b.bar_date,
-                        open=b.open * splice_k,
-                        high=b.high * splice_k,
-                        low=b.low * splice_k,
-                        close=b.close * splice_k,
-                        volume=b.volume,
-                    )
+            # Strictly causal point-in-time per-date selection (NEVER rewrite or delete
+            # prior proxy bars because a future base row or future overlap appeared later).
+            all_sym_dates = sorted(set(base_rows.keys()) | set(live_rows.keys()))
+            last_overlap_k: Optional[float] = None
+            last_base_close: Optional[float] = None
+            for d_str in all_sym_dates:
+                in_base = d_str in base_rows
+                in_live = d_str in live_rows
+                if in_base:
+                    b_base = base_rows[d_str]
+                    merged[d_str] = b_base
+                    last_base_close = b_base.close
+                    if in_live:
+                        b_live = live_rows[d_str]
+                        k_cand = b_base.close / b_live.close
+                        if _is_valid_price(k_cand):
+                            last_overlap_k = k_cand
+                elif in_live:
+                    b_live = live_rows[d_str]
+                    if last_overlap_k is not None:
+                        merged[d_str] = Mt5DailyBar(
+                            bar_date=b_live.bar_date,
+                            open=b_live.open * last_overlap_k,
+                            high=b_live.high * last_overlap_k,
+                            low=b_live.low * last_overlap_k,
+                            close=b_live.close * last_overlap_k,
+                            volume=b_live.volume,
+                            decision_ts_utc=b_live.decision_ts_utc,
+                            observed_bar_date=b_live.observed_bar_date or b_live.bar_date,
+                            is_ffilled=b_live.is_ffilled,
+                        )
+                    elif last_base_close is not None:
+                        # No verified overlap ratio at/before d_str: permit exact 1:1 unit
+                        # equivalence ONLY when abs(proxy/base - 1) <= 0.25; fail-closed otherwise.
+                        if abs((b_live.close / last_base_close) - 1.0) <= 0.25:
+                            merged[d_str] = b_live
+                        else:
+                            unanchored_proxy_rejections += 1
+                    else:
+                        # Strictly prior to any observed base row -> causal proxy bar
+                        merged[d_str] = b_live
         elif live_rows:
             merged = live_rows
         elif base_rows:
@@ -1944,6 +1975,7 @@ def load_mt5_panel_from_disk(
     loaded_syms = tuple(sym for sym in target_syms if sym in per_sym_map)
 
     aligned: Dict[str, Tuple[Optional[Mt5DailyBar], ...]] = {}
+    ffilled_bar_count = 0
     for sym in loaded_syms:
         smap = per_sym_map[sym]
         seq: List[Optional[Mt5DailyBar]] = []
@@ -1957,6 +1989,7 @@ def load_mt5_panel_from_disk(
                 stale_count = 0
             elif last_bar is not None and stale_count < max_ffill_days:
                 stale_count += 1
+                ffilled_bar_count += 1
                 seq.append(
                     Mt5DailyBar(
                         bar_date=d_str,
@@ -1965,6 +1998,8 @@ def load_mt5_panel_from_disk(
                         low=last_bar.close,
                         close=last_bar.close,
                         volume=0.0,
+                        observed_bar_date=last_bar.observed_bar_date or last_bar.bar_date,
+                        is_ffilled=True,
                     )
                 )
             else:
@@ -1983,6 +2018,8 @@ def load_mt5_panel_from_disk(
             "n_symbols": len(loaded_syms),
             "start_date": all_dates[0],
             "end_date": all_dates[-1],
+            "unanchored_proxy_rejections": int(unanchored_proxy_rejections),
+            "ffilled_bar_count": int(ffilled_bar_count),
         },
     )
 
@@ -2009,6 +2046,8 @@ def _apply_deadband(
     valid_flags: Mapping[str, bool],
     deadband: float,
     symbols: Sequence[str],
+    *,
+    force_reduce_syms: Optional[set[str]] = None,
 ) -> Tuple[Dict[str, float], int, int]:
     """Apply relative rebalance deadband without ever blocking fail-closed risk reduction."""
     out: Dict[str, float] = {}
@@ -2023,7 +2062,16 @@ def _apply_deadband(
             continue
         tgt = float(target_w.get(s, 0.0))
         prv = float(prev_w.get(s, 0.0))
-        if abs(prv) > 1e-6 and (tgt * prv > 0.0) and abs(tgt - prv) <= deadband * abs(prv):
+        if (
+            force_reduce_syms
+            and s in force_reduce_syms
+            and abs(prv) > 1e-6
+            and (abs(tgt) < abs(prv) - 1e-9 or tgt * prv <= 0.0)
+        ):
+            # Pending reduction queued across a non-tradable bar must never be swallowed by deadband
+            out[s] = tgt
+            rebalances += 1
+        elif abs(prv) > 1e-6 and (tgt * prv > 0.0) and abs(tgt - prv) <= deadband * abs(prv):
             out[s] = prv
             holds += 1
         elif abs(prv) <= 1e-6 and abs(tgt) <= 1e-6:
@@ -2057,6 +2105,7 @@ def _compute_sleeve_signals_at_bar(
     valid_now: Mapping[str, bool],
     prev_sleeve_w: Mapping[str, Dict[str, float]],
     cfg: Mt5MacroConfig,
+    force_reduce_syms: Optional[set[str]] = None,
 ) -> Tuple[Dict[str, Dict[str, float]], Dict[str, int], float]:
     """Compute strictly causal target weights at bar `t` for all 4 MT5/Macro sleeves.
 
@@ -2137,7 +2186,12 @@ def _compute_sleeve_signals_at_bar(
             )
 
     w_trend, tr_holds, tr_rebs = _apply_deadband(
-        raw_trend, prev_sleeve_w[SLEEVE_TS_TREND], valid_now, cfg.trend_rebalance_deadband, symbols
+        raw_trend,
+        prev_sleeve_w[SLEEVE_TS_TREND],
+        valid_now,
+        cfg.trend_rebalance_deadband,
+        symbols,
+        force_reduce_syms=force_reduce_syms,
     )
 
     # -----------------------------------------------------------------------
@@ -2172,7 +2226,12 @@ def _compute_sleeve_signals_at_bar(
             )
 
     w_carry, _, _ = _apply_deadband(
-        raw_carry, prev_sleeve_w[SLEEVE_CARRY_MACRO], valid_now, cfg.carry_rebalance_deadband, symbols
+        raw_carry,
+        prev_sleeve_w[SLEEVE_CARRY_MACRO],
+        valid_now,
+        cfg.carry_rebalance_deadband,
+        symbols,
+        force_reduce_syms=force_reduce_syms,
     )
 
     # -----------------------------------------------------------------------
@@ -2235,7 +2294,12 @@ def _compute_sleeve_signals_at_bar(
                 )
 
     w_rp, _, _ = _apply_deadband(
-        raw_rp, prev_sleeve_w[SLEEVE_RISK_PARITY], valid_now, cfg.risk_parity_rebalance_deadband, symbols
+        raw_rp,
+        prev_sleeve_w[SLEEVE_RISK_PARITY],
+        valid_now,
+        cfg.risk_parity_rebalance_deadband,
+        symbols,
+        force_reduce_syms=force_reduce_syms,
     )
 
     # -----------------------------------------------------------------------
@@ -2291,7 +2355,12 @@ def _compute_sleeve_signals_at_bar(
             )
 
     w_haven, _, _ = _apply_deadband(
-        raw_haven, prev_sleeve_w[SLEEVE_CRISIS_SAFE_HAVEN], valid_now, cfg.crisis_rebalance_deadband, symbols
+        raw_haven,
+        prev_sleeve_w[SLEEVE_CRISIS_SAFE_HAVEN],
+        valid_now,
+        cfg.crisis_rebalance_deadband,
+        symbols,
+        force_reduce_syms=force_reduce_syms,
     )
 
     sleeve_out = {
@@ -2388,6 +2457,9 @@ def simulate_mt5_macro_engine(
     total_turnover = 0.0
     total_trades = 0
     invalid_price_fail_closed_count = 0
+    ffill_zero_vol_exec_blocks = 0
+    ffill_pending_reductions = 0
+    pending_reduction_syms: set[str] = set()
     weekend_entry_blocks = 0
     weekend_gap_rebalances = 0
     weekend_gap_slip_extra_dec = _DEC_ZERO
@@ -2413,7 +2485,11 @@ def simulate_mt5_macro_engine(
         nav_start_f = float(nav_dec)
 
         # 1. Inspect bar `t` validity & compute simple returns for held book `(t-1, t]`
+        #    Separate valuation validity (`valid_now`) from execution tradability (`exec_valid`):
+        #    forward-filled (`is_ffilled=True`) or zero-volume (`volume <= 0.0`) bars are strictly
+        #    for valuation ONLY and NEVER allow opening, increasing, or executing trades.
         valid_now: Dict[str, bool] = {}
+        exec_valid: Dict[str, bool] = {}
         simple_ret_t: Dict[str, float] = {s: 0.0 for s in symbols}
         bar_decision_ts: Optional[str] = None
 
@@ -2421,6 +2497,7 @@ def simulate_mt5_macro_engine(
             bar = panel.bars[s][t]
             if bar is None:
                 valid_now[s] = False
+                exec_valid[s] = False
                 continue
             if bar.decision_ts_utc is not None and bar_decision_ts is None:
                 bar_decision_ts = bar.decision_ts_utc
@@ -2433,17 +2510,22 @@ def simulate_mt5_macro_engine(
                 and bar.volume >= 0.0
             ):
                 valid_now[s] = False
+                exec_valid[s] = False
                 invalid_price_fail_closed_count += 1
                 continue
             valid_now[s] = True
+            is_tradable = (not bool(bar.is_ffilled)) and (float(bar.volume) > 0.0)
+            exec_valid[s] = is_tradable
             c_now = float(bar.close)
             c_prev = prev_valid_close[s]
             if c_prev is not None and c_prev > 0.0:
                 sr = (c_now / c_prev) - 1.0
-                lr = math.log(c_now / c_prev)
                 simple_ret_t[s] = sr
-                log_rets_hist[s].append(lr)
-            closes_hist[s].append(c_now)
+                # Only genuine observed bars append to rolling signal/vol history
+                if not bool(bar.is_ffilled):
+                    log_rets_hist[s].append(math.log(c_now / c_prev))
+            if not bool(bar.is_ffilled):
+                closes_hist[s].append(c_now)
             prev_valid_close[s] = c_now
 
         # 2. Realize held-book price P&L & overnight swap carry (with triple-Wednesday swap)
@@ -2497,6 +2579,7 @@ def simulate_mt5_macro_engine(
             valid_now=valid_now,
             prev_sleeve_w=prev_sleeve_w,
             cfg=cfg,
+            force_reduce_syms=pending_reduction_syms,
         )
         trend_deadband_holds += db_counts["trend_holds"]
         trend_deadband_rebalances += db_counts["trend_rebalances"]
@@ -2525,23 +2608,52 @@ def simulate_mt5_macro_engine(
         executed_w: Dict[str, float] = {s: 0.0 for s in symbols}
 
         if mtm_margin.stop_out_triggered or mtm_nav_dec <= _DEC_ZERO:
-            # Mandatory IC Markets MT5 STOP-OUT (<= 50% margin level): force-liquidate to flat!
+            # Mandatory IC Markets MT5 STOP-OUT (<= 50% margin level): force-liquidate tradable positions to flat!
             stop_out_events += 1
             forced_liq_notional_dec += _q_usd(
-                sum(abs(held_w[s]) for s in symbols) * float(max(_DEC_ZERO, nav_dec))
+                sum(abs(held_w[s]) for s in symbols if exec_valid[s] or not valid_now[s])
+                * float(max(_DEC_ZERO, nav_dec))
             )
             for s in symbols:
-                executed_w[s] = 0.0
-                gap_mult_per_sym[s] = cfg.weekend_gap_slippage_mult if is_gap_transition else 1.50
+                if valid_now[s] and not exec_valid[s]:
+                    # Non-tradable forward-filled / zero-volume bar: hold position pending observed bar
+                    executed_w[s] = held_w[s]
+                    if abs(held_w[s]) > 1e-9:
+                        pending_reduction_syms.add(s)
+                        ffill_pending_reductions += 1
+                        ffill_zero_vol_exec_blocks += 1
+                else:
+                    executed_w[s] = 0.0
+                    pending_reduction_syms.discard(s)
+                    gap_mult_per_sym[s] = cfg.weekend_gap_slippage_mult if is_gap_transition else 1.50
         else:
             if mtm_margin.margin_call_triggered:
                 margin_call_events += 1
 
-            # Check weekend guard per symbol
+            # Check weekend guard & valuation-only bar guard per symbol
             had_weekend_gap_trade = False
             for s in symbols:
                 prop_s = proposed_w[s]
                 curr_s = held_w[s]
+
+                if not valid_now[s]:
+                    # Missing / corrupted bar fails closed to 0.0
+                    executed_w[s] = 0.0
+                    pending_reduction_syms.discard(s)
+                    continue
+
+                if not exec_valid[s]:
+                    # Valuation-only bar (`is_ffilled=True` or `volume == 0.0`):
+                    # NEVER open, increase, or execute phantom fills; keep reductions pending
+                    # until a valid observed execution bar arrives!
+                    executed_w[s] = curr_s
+                    if abs(prop_s - curr_s) > 1e-9:
+                        ffill_zero_vol_exec_blocks += 1
+                        if abs(curr_s) > 1e-9 and (abs(prop_s) < abs(curr_s) - 1e-9 or prop_s * curr_s <= 0.0):
+                            pending_reduction_syms.add(s)
+                            ffill_pending_reductions += 1
+                    continue
+
                 # Margin call blocks any risk-increasing order (reductions still allowed)
                 if mtm_margin.margin_call_triggered:
                     same_side = (prop_s == 0.0) or (curr_s != 0.0 and prop_s * curr_s > 0.0)
@@ -2561,20 +2673,33 @@ def simulate_mt5_macro_engine(
                 if wgd.reason == "WEEKEND_ENTRY_FREEZE":
                     weekend_entry_blocks += 1
                 executed_w[s] = wgd.effective_weight
+                pending_reduction_syms.discard(s)
                 gap_mult_per_sym[s] = wgd.gap_slippage_mult
                 if is_gap_transition and abs(executed_w[s] - curr_s) > 1e-9:
                     had_weekend_gap_trade = True
             if had_weekend_gap_trade:
                 weekend_gap_rebalances += 1
 
-            # Pre-trade margin ceiling enforcement (never increases margin beyond max_margin_utilization)
+            # Pre-trade margin ceiling enforcement (only scales tradable symbols; never trades ffilled bars)
             if cfg.enforce_pretrade_margin_cap and float(mtm_nav_dec) > 0.0:
-                req_margin_frac = math.fsum(
-                    abs(executed_w[s]) * margin_sched.margin_rate_for(s) for s in symbols
+                fixed_margin_frac = math.fsum(
+                    abs(executed_w[s]) * margin_sched.margin_rate_for(s)
+                    for s in symbols
+                    if valid_now[s] and not exec_valid[s]
                 )
-                if req_margin_frac > cfg.max_margin_utilization and req_margin_frac > _EPS:
-                    m_scale = cfg.max_margin_utilization / req_margin_frac
-                    executed_w = {s: v * m_scale for s, v in executed_w.items()}
+                tradable_margin_frac = math.fsum(
+                    abs(executed_w[s]) * margin_sched.margin_rate_for(s)
+                    for s in symbols
+                    if exec_valid[s]
+                )
+                req_margin_frac = fixed_margin_frac + tradable_margin_frac
+                if req_margin_frac > cfg.max_margin_utilization and tradable_margin_frac > _EPS:
+                    avail_margin_frac = max(0.0, cfg.max_margin_utilization - fixed_margin_frac)
+                    m_scale = avail_margin_frac / tradable_margin_frac
+                    executed_w = {
+                        s: (v * m_scale if exec_valid[s] else v)
+                        for s, v in executed_w.items()
+                    }
                     gross_scale *= m_scale
 
         # 5. Compute No-Mid-Fill Execution Costs (Spread + Commission + Gap-Scaled Slippage)
@@ -2642,9 +2767,14 @@ def simulate_mt5_macro_engine(
         # 6. Per-sleeve causal attribution (standalone sleeve return net of its own friction)
         for sl in ALL_SLEEVES:
             sl_held = held_sleeve_w[sl]
-            sl_new = {s: sleeve_w_t[sl][s] * gross_scale for s in symbols} if not mtm_margin.stop_out_triggered else {
-                s: 0.0 for s in symbols
-            }
+            sl_new: Dict[str, float] = {}
+            for s in symbols:
+                if valid_now[s] and not exec_valid[s]:
+                    sl_new[s] = sl_held[s]
+                elif mtm_margin.stop_out_triggered or mtm_nav_dec <= _DEC_ZERO or not valid_now[s]:
+                    sl_new[s] = 0.0
+                else:
+                    sl_new[s] = sleeve_w_t[sl][s] * gross_scale
             sl_gross_r = 0.0
             sl_swap_r = 0.0
             sl_cost_r = 0.0
@@ -2674,7 +2804,13 @@ def simulate_mt5_macro_engine(
 
         # Advance held portfolio & sleeve states
         held_w = executed_w
-        prev_sleeve_w = {sl: dict(sleeve_w_t[sl]) for sl in ALL_SLEEVES}
+        prev_sleeve_w = {
+            sl: {
+                s: (held_sleeve_w[sl][s] if (valid_now[s] and not exec_valid[s]) else sleeve_w_t[sl][s])
+                for s in symbols
+            }
+            for sl in ALL_SLEEVES
+        }
 
     # Exact Decimal Conservation Verification
     total_cost_dec = cum_spread_cost_dec + cum_comm_cost_dec + cum_slip_cost_dec
@@ -2796,6 +2932,8 @@ def simulate_mt5_macro_engine(
             "annual_turnover": _clean_float(annual_turnover, 4),
             "max_gross_leverage_observed": _clean_float(max_gross_observed, 4),
             "invalid_price_fail_closed_count": int(invalid_price_fail_closed_count),
+            "ffill_zero_vol_exec_blocks": int(ffill_zero_vol_exec_blocks),
+            "ffill_pending_reductions": int(ffill_pending_reductions),
             "commission_rt_bp_reference": IC_MARKETS_RAW_COMMISSION_RT_BP,
             "commission_usd_per_lot_rt": IC_MARKETS_RAW_COMMISSION_USD_PER_LOT_RT,
         },
@@ -3483,12 +3621,11 @@ def run_mt5_seven_crisis_stress(
     survival_dd_limit: float = 0.25,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Replay all 7 canonical historical crises (`2020-03` .. `2025-10`) against the MT5 4-sleeve book.
+    """Run synthetic prescribed-exposure 7-crisis stress scenarios (`2020-03` .. `2025-10`).
 
-    Evaluates:
-      - Unhedged leveraged risk-on baseline vs full 4-sleeve MT5 engine (with
-        `mt5_crisis_safe_haven` GLD/TLT/UUP/SHY offset, trend crisis convexity,
-        weekend gap guard, and margin-call protection).
+    Explicitly tagged `is_synthetic_stress=True`, `historical_replay_verified=False`,
+    and `stress_methodology="SYNTHETIC_PRESCRIBED_EXPOSURE_STRESS"` (NOT a historical
+    bar-by-bar trade replay).
     """
     assert_paper_shadow_only(live=live)
     cfg = config or Mt5MacroConfig()
@@ -3568,6 +3705,8 @@ def run_mt5_seven_crisis_stress(
             "crisis_date": sc.crisis_date,
             "scenario_id": sc.scenario_id,
             "label": sc.label,
+            "is_synthetic_stress": True,
+            "historical_replay_verified": False,
             "unguarded_drawdown": _clean_float(unguarded_dd, 6),
             "guarded_drawdown": _clean_float(guarded_dd, 6),
             "net_crisis_return": _clean_float(net_crisis_ret, 6),
@@ -3578,6 +3717,9 @@ def run_mt5_seven_crisis_stress(
         })
 
     return to_json_safe({
+        "is_synthetic_stress": True,
+        "historical_replay_verified": False,
+        "stress_methodology": "SYNTHETIC_PRESCRIBED_EXPOSURE_STRESS",
         "survival_dd_limit": _clean_float(survival_dd_limit, 4),
         "survived_count": int(survived_count),
         "insolvency_count": int(insolvency_count),

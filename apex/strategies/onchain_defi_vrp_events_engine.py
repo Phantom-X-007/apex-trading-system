@@ -66,20 +66,28 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
       ``W_pct = 90`` closed bars (min ``20`` bars).
     - Mandatory Pause Gate (flat ``w = 0``):
           R_t < 1.05   OR   sigma_imp,t > Q_90(t)
-    - Daily delta-hedged short-straddle / short-variance payoff with mandatory
-      ``3.0 sigma`` OTM wing cap (``sigma_1d = sigma_imp,t / sqrt(365)``):
-          r_eff^2 = min(r_{t+1}^2, (k_cap * sigma_1d)^2),   k_cap = 3.0
-          kappa_t = phi(0) / (sigma_imp,t * sqrt(T_roll))
-          gross_vrp_{t+1} = kappa_t * (sigma_1d^2 - r_eff^2)
-      where ``phi(0) = 1 / sqrt(2*pi)`` and ``T_roll = 14 / 365`` yr.
-    - Explicit daily OTM wing protection premium (BSM ``±k_cap`` strangle priced
-      with conservative ``1.35x`` crypto wing skew multiplier, amortized over
-      ``T_roll``), Deribit ``5.0 bp`` fee (``FEE_SCHEDULE_VERIFIED = False``),
-      vega slippage on notional changes, and daily delta-hedge rebalancing drag
-      are deducted every active day. Zero mid fills.
+    - Exact horizon-consistent Black-76 iron butterfly (short ``T_roll`` ATM
+      straddle + long ``T_roll`` OTM protective wings struck at the exact same
+      roll horizon ``tau_0 = roll_days / 365``):
+          log_m = k_cap * sigma_imp,t * sqrt(tau_0),   k_cap = 3.0
+          K_put = exp(-log_m),   K_call = exp(+log_m)
+      On day ``t + 1`` (spot ``S_1 = exp(r_{t+1})``, remaining maturity
+      ``tau_1 = max(0, (roll_days - 1) / 365)``), BOTH the short ATM straddle
+      and the actual purchased OTM protective wings at ``(K_put, K_call)`` are
+      marked-to-market via exact Black-76 (settling at exact intrinsic payoff
+      when ``tau_1 == 0``), delta-hedged at entry, with crypto wing skew
+      ``sigma_w = 1.35 * sigma_imp`` and explicit 8% OTM wing bid-ask spread,
+      Deribit ``5.0 bp`` fee (``FEE_SCHEDULE_VERIFIED = False``), vega slippage
+      on notional changes, and daily delta-hedge rebalancing drag deducted
+      every active day. Zero mid fills and zero mismatched 1-day cap credit.
 
 (2) ``defi_tvl_stablecoin_flow`` — Global Stablecoin Supply Impulse + Dollar-
     Neutral DeFi Protocol TVL/Price Divergence:
+    - End-of-day DeFiLlama snapshots (``data/llama/stable.parquet`` and
+      ``data/llama/tvl/<SYM>.parquet``) carry an explicit ``+1`` day
+      publication arrival lag (``llama_arrival_lag_days >= 1``) and strictly
+      bounded forward-fill (``max_staleness_days <= 2``; beyond that emit
+      ``None`` so stale or missing series fail closed to ``0.0`` weight).
     - Global stablecoin supply ``S_t`` (``data/llama/stable.parquet``):
           g_14(t) = ln(S_t / S_{t-14}),   g_30(t) = ln(S_t / S_{t-30})
           imp_t   = 0.60 * g_14(t) + 0.40 * g_30(t)
@@ -114,11 +122,15 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
 
 (4) ``onchain_yield_atomic_arb_sleeve`` — Capacity-Capped LST Peg/Yield &
     Cross-Domain Atomic Arb:
-    - LST peg/unstake carry: captures secondary-market LST discount ``d_t`` plus
-      staking APR ``y_t`` + short-perp funding ``f_t``, deducting DEX/perp
-      execution costs, gas, and unstaking-queue capital lockup cost
-      ``r_coc * D_u / 365``, with hard solvency veto on extreme depegs
-      (``> 800 bp``) or extreme exit queues (``> 30d``).
+    - LST peg/unstake carry: requires genuine observed LST quotes on disk
+      (``lst_quote_observed == True`` with non-null finite discount, staking
+      APR, unstake queue days, and positive pool depth — NEVER synthesized when
+      absent; emits ``0.0`` weight fail-closed whenever real quotes are absent).
+      Captures secondary-market LST discount ``d_t`` plus staking APR ``y_t`` +
+      short-perp funding ``f_t``, deducting DEX/perp execution costs, gas, and
+      unstaking-queue capital lockup cost ``r_coc * D_u / 365``, with hard
+      solvency veto on extreme depegs (``> 800 bp``) or extreme exit queues
+      (``> 30d``).
     - Cross-domain atomic arb: captures executable DEX/HyperEVM spread only when
       net edge strictly exceeds gas + bridge-latency risk + square-root depth
       impact.
@@ -450,9 +462,9 @@ class OnChainVrpDailyBar:
     eth_bvol_iv: float  # annualized decimal IV
     btc_funding_daily: float = 0.0
     eth_funding_daily: float = 0.0
-    stablecoin_supply_usd: float = 0.0
+    stablecoin_supply_usd: Optional[float] = None
     defi_prices: Mapping[str, float] = field(default_factory=dict)
-    defi_tvl_usd: Mapping[str, float] = field(default_factory=dict)
+    defi_tvl_usd: Mapping[str, Optional[float]] = field(default_factory=dict)
     defi_funding_daily: Mapping[str, float] = field(default_factory=dict)
     cot_positioning: Mapping[str, float] = field(default_factory=dict)
     is_fomc_day: bool = False
@@ -462,13 +474,14 @@ class OnChainVrpDailyBar:
     btc_hashrate: float = 0.0
     hack_usd_today: float = 0.0
     hack_symbols_today: Tuple[str, ...] = ()
-    lst_peg_discount_bp: float = 0.0
-    lst_staking_apr: float = 0.034
-    lst_unstake_days: float = 5.0
+    lst_peg_discount_bp: Optional[float] = None
+    lst_staking_apr: Optional[float] = None
+    lst_unstake_days: Optional[float] = None
+    lst_quote_observed: bool = False
     atomic_arb_edge_bp: float = 0.0
-    gas_cost_usd: float = 4.0
-    bridge_latency_hours: float = 0.5
-    onchain_pool_depth_usd: float = 2_000_000.0
+    gas_cost_usd: Optional[float] = None
+    bridge_latency_hours: Optional[float] = None
+    onchain_pool_depth_usd: Optional[float] = None
     data_stale_or_corrupt: bool = False
 
     def __post_init__(self) -> None:
@@ -479,6 +492,8 @@ class OnChainVrpDailyBar:
             raise ValueError(f"arrival_ts_ms ({arr}) cannot precede event_ts_ms ({ev})")
         if not isinstance(self.is_fomc_day, bool):
             raise ValueError("is_fomc_day must be bool")
+        if not isinstance(self.lst_quote_observed, bool):
+            raise ValueError("lst_quote_observed must be bool")
         if not isinstance(self.data_stale_or_corrupt, bool):
             raise ValueError("data_stale_or_corrupt must be bool")
         if self.days_to_next_fomc is not None:
@@ -713,6 +728,151 @@ def _causal_zscore(values: Sequence[float], current: float, *, min_obs: int = 15
     return _clamp((current - mean_v) / std_v, -5.0, 5.0)
 
 
+def _bs76_call_price_delta(spot: float, strike: float, tau: float, vol: float) -> Tuple[float, float]:
+    """Exact Black-76 call price and delta (r = 0), settling to intrinsic at ``tau <= 0``."""
+    if tau <= 1.0e-12:
+        return (max(0.0, spot - strike), 1.0 if spot > strike else 0.0)
+    vol_sqrt_t = max(vol * math.sqrt(tau), 1.0e-9)
+    d1 = (math.log(max(spot, 1.0e-12) / max(strike, 1.0e-12)) + 0.5 * vol * vol * tau) / vol_sqrt_t
+    d2 = d1 - vol_sqrt_t
+    nd1 = _norm_cdf(d1)
+    return (max(0.0, spot * nd1 - strike * _norm_cdf(d2)), nd1)
+
+
+def _bs76_put_price_delta(spot: float, strike: float, tau: float, vol: float) -> Tuple[float, float]:
+    """Exact Black-76 put price and delta (r = 0), settling to intrinsic at ``tau <= 0``."""
+    if tau <= 1.0e-12:
+        return (max(0.0, strike - spot), -1.0 if spot < strike else 0.0)
+    vol_sqrt_t = max(vol * math.sqrt(tau), 1.0e-9)
+    d1 = (math.log(max(spot, 1.0e-12) / max(strike, 1.0e-12)) + 0.5 * vol * vol * tau) / vol_sqrt_t
+    d2 = d1 - vol_sqrt_t
+    nd1 = _norm_cdf(d1)
+    return (max(0.0, strike * _norm_cdf(-d2) - spot * _norm_cdf(-d1)), nd1 - 1.0)
+
+
+def bsm_iron_butterfly_day_mtm(
+    iv_entry: float,
+    log_return: float,
+    *,
+    iv_mark: Optional[float] = None,
+    wing_cap_sigma: float = 3.0,
+    wing_skew_mult: float = 1.35,
+    roll_days: int = 14,
+) -> Dict[str, Any]:
+    """Exact 1-day Black-76 mark-to-market of a ``roll_days`` rolling iron butterfly ladder.
+
+    Models an equal-weighted steady-state ``roll_days`` maturity ladder (tranches
+    ``d = 1 .. roll_days``, where ``1 / roll_days`` expires daily and rolls into a fresh
+    ``roll_days`` maturity) with strict strike-and-maturity consistency:
+      - Purchased OTM protective wing strikes sit at the exact roll-horizon distance:
+            tau_full = roll_days / 365
+            log_m = wing_cap_sigma * iv_entry * sqrt(tau_full)
+            k_put = exp(-log_m),   k_call = exp(+log_m)
+      - Every tranche ``d`` is delta-hedged at ``S_0 = 1``, marked on day ``t + 1`` at
+        ``S_1 = exp(log_return)`` and remaining maturity ``(d - 1) / 365`` via exact
+        Black-76 (tranche ``d = 1`` settles at exact expiration intrinsic payoff!).
+      - Exact telescoping identities guaranteed:
+            wing_theta_cost == wing_entry_px / roll_days  (zero Day-14 overcharging!)
+            wing_mtm_payoff - wing_theta_cost == wing_total_mtm_pnl
+      - When ``roll_days == 1``, reduces identically to 1-day options struck at
+        ``wing_cap_sigma * sigma_1d`` settling at exact expiration intrinsic payoff.
+    """
+    iv0 = max(_require_positive(iv_entry, "iv_entry"), 0.05)
+    iv1 = iv0 if iv_mark is None else max(_require_positive(iv_mark, "iv_mark"), 0.05)
+    log_r = _require_finite(log_return, "log_return")
+    k_sig = _require_positive(wing_cap_sigma, "wing_cap_sigma")
+    skew_m = _require_positive(wing_skew_mult, "wing_skew_mult")
+    r_days = _require_int(roll_days, "roll_days", min_val=1)
+
+    tau_full = float(r_days) / DAYS_PER_YEAR
+    sqrt_t_full = math.sqrt(tau_full)
+
+    log_m = k_sig * iv0 * sqrt_t_full
+    k_put = math.exp(-log_m)
+    k_call = math.exp(log_m)
+    spot_1 = math.exp(log_r)
+    d_spot = spot_1 - 1.0
+
+    vol_w0 = iv0 * skew_m
+    vol_w1 = iv1 * skew_m
+
+    strad_pnl_sum = 0.0
+    wing_theta_sum = 0.0
+    wing_payoff_sum = 0.0
+    wing_total_mtm_sum = 0.0
+    strad_entry_full = 0.0
+    strad_mark_full = 0.0
+    wing_entry_full = 0.0
+    wing_mark_full = 0.0
+
+    for d in range(1, r_days + 1):
+        t0 = float(d) / DAYS_PER_YEAR
+        t1 = max(0.0, float(d - 1) / DAYS_PER_YEAR)
+
+        # Short ATM straddle tranche (K = 1.0, maturity t0 -> t1)
+        sc0, d_sc0 = _bs76_call_price_delta(1.0, 1.0, t0, iv0)
+        sp0, d_sp0 = _bs76_put_price_delta(1.0, 1.0, t0, iv0)
+        s0_d = sc0 + sp0
+        ds0_d = d_sc0 + d_sp0
+
+        sc1, _ = _bs76_call_price_delta(spot_1, 1.0, t1, iv1)
+        sp1, _ = _bs76_put_price_delta(spot_1, 1.0, t1, iv1)
+        s1_d = sc1 + sp1
+        strad_pnl_sum += (s0_d - s1_d) + ds0_d * d_spot
+
+        # Long OTM protective wing tranche at purchased strikes (k_put, k_call), maturity t0 -> t1
+        wc0, d_wc0 = _bs76_call_price_delta(1.0, k_call, t0, vol_w0)
+        wp0, d_wp0 = _bs76_put_price_delta(1.0, k_put, t0, vol_w0)
+        w0_d = wc0 + wp0
+        dw0_d = d_wc0 + d_wp0
+
+        wc1, _ = _bs76_call_price_delta(spot_1, k_call, t1, vol_w1)
+        wp1, _ = _bs76_put_price_delta(spot_1, k_put, t1, vol_w1)
+        w1_d = wc1 + wp1
+
+        wc_dec, _ = _bs76_call_price_delta(1.0, k_call, t1, vol_w0)
+        wp_dec, _ = _bs76_put_price_delta(1.0, k_put, t1, vol_w0)
+        w_dec_d = wc_dec + wp_dec
+
+        wing_theta_sum += max(0.0, w0_d - w_dec_d)
+        wing_payoff_sum += (w1_d - w_dec_d) - dw0_d * d_spot
+        wing_total_mtm_sum += (w1_d - w0_d) - dw0_d * d_spot
+
+        if d == r_days:
+            strad_entry_full = s0_d
+            strad_mark_full = s1_d
+            wing_entry_full = w0_d
+            wing_mark_full = w1_d
+
+    inv_d = 1.0 / float(r_days)
+    straddle_pnl = strad_pnl_sum * inv_d
+    wing_theta_cost = wing_theta_sum * inv_d
+    wing_spread_cost = (0.08 * wing_entry_full) * inv_d
+    wing_mtm_payoff = wing_payoff_sum * inv_d
+    wing_total_mtm_pnl = wing_total_mtm_sum * inv_d
+    wing_strike_breached = (spot_1 <= k_put) or (spot_1 >= k_call)
+
+    return {
+        "tau_entry": tau_full,
+        "tau_mark": max(0.0, float(r_days - 1) / DAYS_PER_YEAR),
+        "log_moneyness": log_m,
+        "k_put": k_put,
+        "k_call": k_call,
+        "spot_mark": spot_1,
+        "wing_strike_breached": bool(wing_strike_breached),
+        "straddle_entry_px": strad_entry_full,
+        "straddle_mark_px": strad_mark_full,
+        "straddle_pnl": straddle_pnl,
+        "wing_entry_px": wing_entry_full,
+        "wing_mark_px": wing_mark_full,
+        "wing_theta_cost": wing_theta_cost,
+        "wing_spread_cost": wing_spread_cost,
+        "wing_mtm_payoff": wing_mtm_payoff,
+        "wing_total_mtm_pnl": wing_total_mtm_pnl,
+        "net_iron_butterfly_pnl": straddle_pnl + wing_total_mtm_pnl,
+    }
+
+
 def bsm_otm_wing_daily_premium_frac(
     iv_ann: float,
     *,
@@ -720,40 +880,22 @@ def bsm_otm_wing_daily_premium_frac(
     wing_skew_mult: float = 1.35,
     roll_days: int = 14,
 ) -> float:
-    """Daily amortized cost (as fraction of underlying notional) of mandatory ±k_cap OTM wings.
+    """Daily BSM carrying cost (1-day theta decay + amortized 8% spread) of ±k_cap OTM wings.
 
     Prices symmetric OTM call and put strikes at true ``k_cap``-sigma distance
     ``K = S * exp(±k_cap * iv_ann * sqrt(tau))`` over roll horizon ``tau = roll_days / 365``,
-    evaluated with crypto wing skew volatility ``sigma_wing = wing_skew_mult * iv_ann`` plus
-    an 8% bid-ask spread crossing markup, amortized daily over ``roll_days``.
+    evaluated with crypto wing skew volatility ``sigma_wing = wing_skew_mult * iv_ann``.
+    Matches ``bsm_iron_butterfly_day_mtm`` identically in strike, maturity, and theta decay.
     """
-    iv = max(_require_positive(iv_ann, "iv_ann"), 0.05)
-    k_sig = _require_positive(wing_cap_sigma, "wing_cap_sigma")
-    skew_m = _require_positive(wing_skew_mult, "wing_skew_mult")
-    r_days = max(1, int(roll_days))
-
-    tau = float(r_days) / DAYS_PER_YEAR
-    sqrt_t = math.sqrt(tau)
-    vol_w = iv * skew_m
-    vol_sqrt_t = max(vol_w * sqrt_t, 1.0e-6)
-
-    # True k_cap-sigma OTM log-moneyness for the roll horizon tau (consistent time scaling)
-    log_m = k_sig * iv * sqrt_t
-    k_put = math.exp(-log_m)
-    k_call = math.exp(log_m)
-
-    # Black-76 normalized (F = 1, r = 0):
-    d1_call = (-log_m + 0.5 * vol_w * vol_w * tau) / vol_sqrt_t
-    d2_call = d1_call - vol_sqrt_t
-    call_px = max(0.0, _norm_cdf(d1_call) - k_call * _norm_cdf(d2_call))
-
-    d1_put = (log_m + 0.5 * vol_w * vol_w * tau) / vol_sqrt_t
-    d2_put = d1_put - vol_sqrt_t
-    put_px = max(0.0, k_put * _norm_cdf(-d2_put) - _norm_cdf(-d1_put))
-
-    # Include 8% OTM wing bid-ask crossing spread and amortize across roll_days
-    wing_strangle_px = (call_px + put_px) * 1.08
-    return wing_strangle_px / float(r_days)
+    mtm0 = bsm_iron_butterfly_day_mtm(
+        iv_ann,
+        0.0,
+        iv_mark=iv_ann,
+        wing_cap_sigma=wing_cap_sigma,
+        wing_skew_mult=wing_skew_mult,
+        roll_days=roll_days,
+    )
+    return float(mtm0["wing_theta_cost"] + mtm0["wing_spread_cost"])
 
 
 def project_dollar_neutral_box(
@@ -840,19 +982,25 @@ def _bar_is_valid_causal(bar: OnChainVrpDailyBar, cfg: OnChainVrpEventsConfig) -
     for nm, val in (
         ("btc_funding_daily", bar.btc_funding_daily),
         ("eth_funding_daily", bar.eth_funding_daily),
-        ("stablecoin_supply_usd", bar.stablecoin_supply_usd),
         ("fear_greed", bar.fear_greed),
         ("btc_hashrate", bar.btc_hashrate),
         ("hack_usd_today", bar.hack_usd_today),
+        ("atomic_arb_edge_bp", bar.atomic_arb_edge_bp),
+    ):
+        if not _is_finite_number(val):
+            return False, f"NON_FINITE_{nm.upper()}"
+    # Optional sleeve-specific telemetry: None is valid (sleeve fails closed to 0.0),
+    # while non-None NaN/Inf/bool fails closed on the bar.
+    for nm, val in (
+        ("stablecoin_supply_usd", bar.stablecoin_supply_usd),
         ("lst_peg_discount_bp", bar.lst_peg_discount_bp),
         ("lst_staking_apr", bar.lst_staking_apr),
         ("lst_unstake_days", bar.lst_unstake_days),
-        ("atomic_arb_edge_bp", bar.atomic_arb_edge_bp),
         ("gas_cost_usd", bar.gas_cost_usd),
         ("bridge_latency_hours", bar.bridge_latency_hours),
         ("onchain_pool_depth_usd", bar.onchain_pool_depth_usd),
     ):
-        if not _is_finite_number(val):
+        if val is not None and not _is_finite_number(val):
             return False, f"NON_FINITE_{nm.upper()}"
     return True, None
 
@@ -909,7 +1057,7 @@ def simulate_onchain_vrp_events_engine(
     eth_log_rets: List[float] = []
     btc_iv_hist: List[float] = []
     eth_iv_hist: List[float] = []
-    stable_hist: List[float] = []
+    stable_hist: List[Optional[float]] = []
     defi_px_hist: Dict[str, List[Optional[float]]] = {sym: [] for sym in defi_univ}
     defi_tvl_hist: Dict[str, List[Optional[float]]] = {sym: [] for sym in defi_univ}
     cot_comp_hist: List[float] = []
@@ -933,7 +1081,7 @@ def simulate_onchain_vrp_events_engine(
     held_events: Dict[str, float] = {"BTC": 0.0, "ETH": 0.0, "DEFI_HEDGE": 0.0}
     held_onchain_lst: float = 0.0
     held_onchain_atomic: float = 0.0
-    held_lst_prev_disc_bp: float = 0.0
+    held_lst_prev_disc_bp: Optional[float] = None
 
     # Exact Decimal NAV & Sleeve Attribution Accumulators
     nav_0_dec: Decimal = _dec_cents(cap0_f, "starting_capital_usd")
@@ -1005,40 +1153,42 @@ def simulate_onchain_vrp_events_engine(
         bar_vrp_fee_f = 0.0
         bar_vrp_slip_f = 0.0
 
-        # (1) Realize Sleeve 1: BVOL VRP w/ Mandatory 3.0-sigma OTM Wing Cap
+        # (1) Realize Sleeve 1: Horizon-Consistent Black-76 Iron Butterfly
+        #     (Short `vrp_roll_days` ATM Straddle + Long `vrp_roll_days` OTM Wings at purchased strikes)
         if t > 0 and bar_ok:
-            sqrt_roll = math.sqrt(float(cfg.vrp_roll_days) / DAYS_PER_YEAR)
-            for sym, log_r in (("BTC", btc_log_r), ("ETH", eth_log_r)):
+            for sym, log_r, bar_iv_now in (
+                ("BTC", btc_log_r, float(bar.btc_bvol_iv)),
+                ("ETH", eth_log_r, float(bar.eth_bvol_iv)),
+            ):
                 w_v = held_vrp[sym]
                 if w_v <= _EPS:
                     continue
                 iv_entry = max(held_vrp_iv[sym], 0.10)
-                sigma_1d = iv_entry / SQRT_DAYS_PER_YEAR
-                cap_move = cfg.vrp_wing_cap_sigma * sigma_1d
-                if abs(log_r) > cap_move:
-                    wing_cap_activations += 1
-                    r_eff_sq = cap_move * cap_move
-                else:
-                    r_eff_sq = log_r * log_r
-
-                # Exact BSM delta-hedged short-straddle daily theta - gamma payoff
-                kappa = _INV_SQRT_2PI / (iv_entry * sqrt_roll)
-                raw_vrp_pnl = kappa * (sigma_1d * sigma_1d - r_eff_sq)
-                s_gross_f[SLEEVE_VRP] += w_v * raw_vrp_pnl
-
-                # Daily OTM wing protection premium (always deducted while short variance!)
-                wing_prem_frac = bsm_otm_wing_daily_premium_frac(
+                iv_mark = max(bar_iv_now, 0.10)
+                mtm = bsm_iron_butterfly_day_mtm(
                     iv_entry,
+                    log_r,
+                    iv_mark=iv_mark,
                     wing_cap_sigma=cfg.vrp_wing_cap_sigma,
                     wing_skew_mult=cfg.vrp_wing_skew_mult,
                     roll_days=cfg.vrp_roll_days,
                 )
+                if mtm["wing_strike_breached"]:
+                    wing_cap_activations += 1
+
+                # Exact Black-76 MTM decomposition (ZERO double counting):
+                #   gross = straddle_pnl + wing_mtm_payoff
+                #   wing_cost = wing_theta_cost + wing_spread_cost * c_mult
+                #   gross - wing_cost (at 1x) == straddle_pnl + wing_total_mtm_pnl - wing_spread_cost
+                s_gross_f[SLEEVE_VRP] += w_v * (mtm["straddle_pnl"] + mtm["wing_mtm_payoff"])
+                wing_day_cost = mtm["wing_theta_cost"] + mtm["wing_spread_cost"] * c_mult
+
                 # Daily dynamic delta-hedge rebalance slippage proportional to realized move
                 dh_slip = w_v * abs(log_r) * (cfg.vrp_delta_hedge_slip_bp / BP_PER_UNIT) * c_mult
                 # Roll amortization of Deribit 5.0 bp option fee (1/roll_days per day on steady book)
                 roll_fee = w_v * (cfg.vrp_deribit_fee_bp / BP_PER_UNIT) * (1.0 / float(cfg.vrp_roll_days)) * c_mult
 
-                bar_vrp_wing_prem_f += w_v * wing_prem_frac * c_mult
+                bar_vrp_wing_prem_f += w_v * wing_day_cost
                 bar_vrp_fee_f += roll_fee
                 bar_vrp_slip_f += dh_slip
 
@@ -1086,35 +1236,54 @@ def simulate_onchain_vrp_events_engine(
         # (4) Realize Sleeve 4: Capacity-Capped On-Chain LST Peg/Yield & Atomic Arb
         if t > 0 and bar_ok:
             if held_onchain_lst > _EPS:
-                # Staking carry + short ETH perp funding carry + full peg mean-reversion MTM
-                staking_daily = float(bar.lst_staking_apr) / DAYS_PER_YEAR
                 # Short ETH perp hedge receives +eth_funding_daily when positive
                 perp_fund_carry = float(bar.eth_funding_daily)
-                # Full mark-to-market LST peg change (discount widening is a genuine MTM loss!)
-                disc_change_bp = held_lst_prev_disc_bp - float(bar.lst_peg_discount_bp)
-                peg_mtm = _clamp(disc_change_bp / BP_PER_UNIT, -0.08, 0.08)
-                # Lockup / unstaking queue capital financing drag
-                queue_drag = (
-                    cfg.lst_cost_of_capital_apr
-                    * min(float(bar.lst_unstake_days), cfg.lst_max_unstake_days)
-                    / (DAYS_PER_YEAR * max(float(bar.lst_unstake_days), 1.0))
-                ) * 0.30
-                s_gross_f[SLEEVE_ONCHAIN_ARB] += held_onchain_lst * (staking_daily + peg_mtm)
                 s_fund_f[SLEEVE_ONCHAIN_ARB] += held_onchain_lst * perp_fund_carry
-                s_cost_f[SLEEVE_ONCHAIN_ARB] += held_onchain_lst * queue_drag * c_mult
+                if (
+                    bar.lst_quote_observed
+                    and _is_finite_number(bar.lst_peg_discount_bp)
+                    and _is_finite_number(bar.lst_staking_apr)
+                    and _is_finite_number(bar.lst_unstake_days)
+                ):
+                    # Staking carry + full peg mean-reversion MTM
+                    staking_daily = float(bar.lst_staking_apr) / DAYS_PER_YEAR  # type: ignore[arg-type]
+                    # Full mark-to-market LST peg change (discount widening is a genuine MTM loss!)
+                    prev_disc = (
+                        held_lst_prev_disc_bp
+                        if held_lst_prev_disc_bp is not None
+                        else float(bar.lst_peg_discount_bp)  # type: ignore[arg-type]
+                    )
+                    disc_change_bp = prev_disc - float(bar.lst_peg_discount_bp)  # type: ignore[arg-type]
+                    peg_mtm = _clamp(disc_change_bp / BP_PER_UNIT, -0.08, 0.08)
+                    # Lockup / unstaking queue capital financing drag
+                    u_days = float(bar.lst_unstake_days)  # type: ignore[arg-type]
+                    queue_drag = (
+                        cfg.lst_cost_of_capital_apr
+                        * min(u_days, cfg.lst_max_unstake_days)
+                        / (DAYS_PER_YEAR * max(u_days, 1.0))
+                    ) * 0.30
+                    s_gross_f[SLEEVE_ONCHAIN_ARB] += held_onchain_lst * (staking_daily + peg_mtm)
+                    s_cost_f[SLEEVE_ONCHAIN_ARB] += held_onchain_lst * queue_drag * c_mult
 
-            if held_onchain_atomic > _EPS:
+            if (
+                held_onchain_atomic > _EPS
+                and _is_finite_number(bar.onchain_pool_depth_usd)
+                and float(bar.onchain_pool_depth_usd) > 0.0  # type: ignore[arg-type]
+                and _is_finite_number(bar.gas_cost_usd)
+                and _is_finite_number(bar.bridge_latency_hours)
+            ):
                 # Realize daily cross-domain atomic arb capture net of explicit gas, bridge latency & impact
                 edge_bp = max(0.0, float(bar.atomic_arb_edge_bp))
                 notional_active = held_onchain_atomic * active_aum_f
-                depth_usd = max(float(bar.onchain_pool_depth_usd), 10_000.0)
+                depth_usd = max(float(bar.onchain_pool_depth_usd), 10_000.0)  # type: ignore[arg-type]
                 n_chunks = max(1.0, notional_active / cfg.atomic_trade_chunk_usd)
-                gas_bp = ((n_chunks * float(bar.gas_cost_usd)) / max(notional_active, 1.0)) * BP_PER_UNIT
-                bridge_bp = (float(bar.bridge_latency_hours) / 24.0) * cfg.atomic_bridge_risk_bp_per_day
+                gas_bp = ((n_chunks * float(bar.gas_cost_usd)) / max(notional_active, 1.0)) * BP_PER_UNIT  # type: ignore[arg-type]
+                bridge_h = float(bar.bridge_latency_hours)  # type: ignore[arg-type]
+                bridge_bp = (bridge_h / 24.0) * cfg.atomic_bridge_risk_bp_per_day
                 impact_bp = cfg.atomic_impact_bp * math.sqrt(min(notional_active / depth_usd, 4.0))
                 # Bridge inventory basis/adverse-selection exposure during cross-domain settlement
-                bridge_inv_pnl = -0.055 * abs(eth_ret) * (float(bar.bridge_latency_hours) / 0.5) * 0.25 + (
-                    0.025 * eth_ret * (float(bar.bridge_latency_hours) / 1.0)
+                bridge_inv_pnl = -0.055 * abs(eth_ret) * (bridge_h / 0.5) * 0.25 + (
+                    0.025 * eth_ret * (bridge_h / 1.0)
                 )
                 # Realized capture rate (conservative 55% hit-rate against competing MEV searchers)
                 gross_capture = held_onchain_atomic * (0.55 * (edge_bp / BP_PER_UNIT) + bridge_inv_pnl)
@@ -1130,7 +1299,12 @@ def simulate_onchain_vrp_events_engine(
                 eth_log_rets.append(eth_log_r)
             btc_iv_hist.append(float(bar.btc_bvol_iv))
             eth_iv_hist.append(float(bar.eth_bvol_iv))
-            stable_hist.append(float(bar.stablecoin_supply_usd))
+            st_clean = (
+                float(bar.stablecoin_supply_usd)
+                if (_is_finite_number(bar.stablecoin_supply_usd) and float(bar.stablecoin_supply_usd) > 0.0)  # type: ignore[arg-type]
+                else None
+            )
+            stable_hist.append(st_clean)
             hashrate_hist.append(float(bar.btc_hashrate))
 
             for sym in defi_univ:
@@ -1204,12 +1378,22 @@ def simulate_onchain_vrp_events_engine(
                 target_vrp["ETH"] *= sc
 
             # --- Sleeve 2: Global Stablecoin Flow + Dollar-Neutral DeFi TVL/Price Divergence ---
-            flow_scale = 0.85
+            # Fail closed (0.0 weight) whenever stablecoin supply is absent/stale (None).
+            stable_fresh = False
+            flow_scale = 0.0
             if len(stable_hist) > cfg.stable_long_window:
                 s_now = stable_hist[-1]
                 s_14 = stable_hist[-1 - cfg.stable_short_window]
                 s_30 = stable_hist[-1 - cfg.stable_long_window]
-                if s_now > 0.0 and s_14 > 0.0 and s_30 > 0.0:
+                if (
+                    s_now is not None
+                    and s_14 is not None
+                    and s_30 is not None
+                    and s_now > 0.0
+                    and s_14 > 0.0
+                    and s_30 > 0.0
+                ):
+                    stable_fresh = True
                     imp_now = 0.60 * math.log(s_now / s_14) + 0.40 * math.log(s_now / s_30)
                     # Build causal history of stablecoin impulses over trailing window
                     imp_window: List[float] = []
@@ -1218,36 +1402,44 @@ def simulate_onchain_vrp_events_engine(
                         sk = stable_hist[k]
                         sk14 = stable_hist[k - cfg.stable_short_window]
                         sk30 = stable_hist[k - cfg.stable_long_window]
-                        if sk > 0.0 and sk14 > 0.0 and sk30 > 0.0:
+                        if (
+                            sk is not None
+                            and sk14 is not None
+                            and sk30 is not None
+                            and sk > 0.0
+                            and sk14 > 0.0
+                            and sk30 > 0.0
+                        ):
                             imp_window.append(0.60 * math.log(sk / sk14) + 0.40 * math.log(sk / sk30))
                     z_st = _causal_zscore(imp_window, imp_now, min_obs=15)
                     # Expanding stablecoin supply increases DeFi fundamental convergence conviction
                     flow_scale = _clamp(0.85 + 0.18 * math.tanh(z_st), 0.40, 1.15)
 
             raw_defi_div: Dict[str, float] = {}
-            for sym in defi_univ:
-                px_h = defi_px_hist[sym]
-                tvl_h = defi_tvl_hist[sym]
-                if len(px_h) > cfg.defi_long_window and len(tvl_h) > cfg.defi_long_window:
-                    p0 = px_h[-1]
-                    p14 = px_h[-1 - cfg.defi_short_window]
-                    p30 = px_h[-1 - cfg.defi_long_window]
-                    v0 = tvl_h[-1]
-                    v14 = tvl_h[-1 - cfg.defi_short_window]
-                    v30 = tvl_h[-1 - cfg.defi_long_window]
-                    if all(x is not None and x > 0.0 for x in (p0, p14, p30, v0, v14, v30)):
-                        tvl_g14 = _clamp(math.log(v0 / v14), -1.2, 1.2)
-                        px_g14 = _clamp(math.log(p0 / p14), -1.2, 1.2)
-                        tvl_g30 = _clamp(math.log(v0 / v30), -1.5, 1.5)
-                        px_g30 = _clamp(math.log(p0 / p30), -1.5, 1.5)
-                        # Fundamental value divergence: log((TVL_t/TVL_{t-L}) / (P_t/P_{t-L}))
-                        div_score = 0.55 * (tvl_g14 - px_g14) + 0.45 * (tvl_g30 - px_g30)
-                        prev_sm = defi_smoothed_scores[sym]
-                        sm = cfg.defi_ema_alpha * div_score + (1.0 - cfg.defi_ema_alpha) * prev_sm
-                        defi_smoothed_scores[sym] = sm
-                        raw_defi_div[sym] = sm
+            if stable_fresh:
+                for sym in defi_univ:
+                    px_h = defi_px_hist[sym]
+                    tvl_h = defi_tvl_hist[sym]
+                    if len(px_h) > cfg.defi_long_window and len(tvl_h) > cfg.defi_long_window:
+                        p0 = px_h[-1]
+                        p14 = px_h[-1 - cfg.defi_short_window]
+                        p30 = px_h[-1 - cfg.defi_long_window]
+                        v0 = tvl_h[-1]
+                        v14 = tvl_h[-1 - cfg.defi_short_window]
+                        v30 = tvl_h[-1 - cfg.defi_long_window]
+                        if all(x is not None and x > 0.0 for x in (p0, p14, p30, v0, v14, v30)):
+                            tvl_g14 = _clamp(math.log(v0 / v14), -1.2, 1.2)
+                            px_g14 = _clamp(math.log(p0 / p14), -1.2, 1.2)
+                            tvl_g30 = _clamp(math.log(v0 / v30), -1.5, 1.5)
+                            px_g30 = _clamp(math.log(p0 / p30), -1.5, 1.5)
+                            # Fundamental value divergence: log((TVL_t/TVL_{t-L}) / (P_t/P_{t-L}))
+                            div_score = 0.55 * (tvl_g14 - px_g14) + 0.45 * (tvl_g30 - px_g30)
+                            prev_sm = defi_smoothed_scores[sym]
+                            sm = cfg.defi_ema_alpha * div_score + (1.0 - cfg.defi_ema_alpha) * prev_sm
+                            defi_smoothed_scores[sym] = sm
+                            raw_defi_div[sym] = sm
 
-            if len(raw_defi_div) >= cfg.defi_min_active_protocols:
+            if stable_fresh and len(raw_defi_div) >= cfg.defi_min_active_protocols:
                 d_vals = list(raw_defi_div.values())
                 d_mean = math.fsum(d_vals) / len(d_vals)
                 d_var = math.fsum((x - d_mean) ** 2 for x in d_vals) / max(1, len(d_vals) - 1)
@@ -1354,36 +1546,58 @@ def simulate_onchain_vrp_events_engine(
             target_events["DEFI_HEDGE"] = w_dh
 
             # --- Sleeve 4: Capacity-Capped On-Chain LST Peg/Yield + Cross-Domain Atomic Arb ---
-            lst_disc_bp = float(bar.lst_peg_discount_bp)
-            lst_days = float(bar.lst_unstake_days)
-            lst_veto = (lst_disc_bp > cfg.lst_max_depeg_veto_bp) or (lst_days > cfg.lst_max_unstake_days) or (lst_days <= 0.0)
-            if lst_veto:
-                lst_veto_days += 1
+            # Fail closed to 0.0 weight whenever real observed LST quotes are absent!
+            lst_quotes_ready = (
+                bar.lst_quote_observed
+                and _is_finite_number(bar.lst_peg_discount_bp)
+                and _is_finite_number(bar.lst_staking_apr)
+                and _is_finite_number(bar.lst_unstake_days)
+                and _is_finite_number(bar.onchain_pool_depth_usd)
+                and float(bar.onchain_pool_depth_usd) > 0.0  # type: ignore[arg-type]
+            )
+            if not lst_quotes_ready:
                 target_onchain_lst = 0.0
             else:
-                disc_dec = max(0.0, lst_disc_bp) / BP_PER_UNIT
-                entry_cost_dec = (cfg.lst_dex_swap_fee_bp + cfg.hl_perp_taker_bp + cfg.hl_slip_top10_bp) / BP_PER_UNIT * c_mult
-                t_unstake = max(lst_days, 1.0) / DAYS_PER_YEAR
-                f_eth_ann = float(bar.eth_funding_daily) * DAYS_PER_YEAR
-                # Conservative annualized net ROE (divided by 1.20 collateral lockup)
-                net_lst_roe = (
-                    (max(0.0, disc_dec - entry_cost_dec) / t_unstake)
-                    + float(bar.lst_staking_apr)
-                    + f_eth_ann
-                    - cfg.lst_cost_of_capital_apr * 0.25
-                ) / 1.20
-                if net_lst_roe >= cfg.lst_min_net_roe_apr:
-                    conv = _clamp((net_lst_roe - cfg.lst_min_net_roe_apr) / 0.08, 0.25, 1.0)
-                    target_onchain_lst = 0.55 * cfg.onchain_arb_sleeve_budget * conv * onchain_cap_scale
+                lst_disc_bp = float(bar.lst_peg_discount_bp)  # type: ignore[arg-type]
+                lst_days = float(bar.lst_unstake_days)  # type: ignore[arg-type]
+                lst_veto = (lst_disc_bp > cfg.lst_max_depeg_veto_bp) or (lst_days > cfg.lst_max_unstake_days) or (lst_days <= 0.0)
+                if lst_veto:
+                    lst_veto_days += 1
+                    target_onchain_lst = 0.0
+                else:
+                    disc_dec = max(0.0, lst_disc_bp) / BP_PER_UNIT
+                    entry_cost_dec = (cfg.lst_dex_swap_fee_bp + cfg.hl_perp_taker_bp + cfg.hl_slip_top10_bp) / BP_PER_UNIT * c_mult
+                    t_unstake = max(lst_days, 1.0) / DAYS_PER_YEAR
+                    f_eth_ann = float(bar.eth_funding_daily) * DAYS_PER_YEAR
+                    # Conservative annualized net ROE (divided by 1.20 collateral lockup)
+                    net_lst_roe = (
+                        (max(0.0, disc_dec - entry_cost_dec) / t_unstake)
+                        + float(bar.lst_staking_apr)  # type: ignore[arg-type]
+                        + f_eth_ann
+                        - cfg.lst_cost_of_capital_apr * 0.25
+                    ) / 1.20
+                    if net_lst_roe >= cfg.lst_min_net_roe_apr:
+                        conv = _clamp((net_lst_roe - cfg.lst_min_net_roe_apr) / 0.08, 0.25, 1.0)
+                        target_onchain_lst = 0.55 * cfg.onchain_arb_sleeve_budget * conv * onchain_cap_scale
 
             # Leg 4B: Cross-domain atomic arb gated strictly net of gas + bridge latency + depth impact
             raw_edge_bp = max(0.0, float(bar.atomic_arb_edge_bp))
             cand_notional = 0.45 * cfg.onchain_arb_sleeve_budget * onchain_cap_scale * active_aum_f
-            if cand_notional > 100.0 and raw_edge_bp > 0.0:
-                depth_usd = max(float(bar.onchain_pool_depth_usd), 10_000.0)
+            atomic_telemetry_ready = (
+                cand_notional > 100.0
+                and raw_edge_bp > 0.0
+                and _is_finite_number(bar.onchain_pool_depth_usd)
+                and float(bar.onchain_pool_depth_usd) > 0.0  # type: ignore[arg-type]
+                and _is_finite_number(bar.gas_cost_usd)
+                and float(bar.gas_cost_usd) >= 0.0  # type: ignore[arg-type]
+                and _is_finite_number(bar.bridge_latency_hours)
+                and float(bar.bridge_latency_hours) >= 0.0  # type: ignore[arg-type]
+            )
+            if atomic_telemetry_ready:
+                depth_usd = max(float(bar.onchain_pool_depth_usd), 10_000.0)  # type: ignore[arg-type]
                 n_chunks = max(1.0, cand_notional / cfg.atomic_trade_chunk_usd)
-                est_gas_bp = ((n_chunks * float(bar.gas_cost_usd)) / cand_notional) * BP_PER_UNIT
-                est_bridge_bp = (float(bar.bridge_latency_hours) / 24.0) * cfg.atomic_bridge_risk_bp_per_day
+                est_gas_bp = ((n_chunks * float(bar.gas_cost_usd)) / cand_notional) * BP_PER_UNIT  # type: ignore[arg-type]
+                est_bridge_bp = (float(bar.bridge_latency_hours) / 24.0) * cfg.atomic_bridge_risk_bp_per_day  # type: ignore[arg-type]
                 est_impact_bp = cfg.atomic_impact_bp * math.sqrt(min(cand_notional / depth_usd, 4.0))
                 net_edge_bp = raw_edge_bp - (est_gas_bp + est_bridge_bp + est_impact_bp) * c_mult
                 if net_edge_bp >= cfg.atomic_min_net_edge_bp:
@@ -1531,7 +1745,10 @@ def simulate_onchain_vrp_events_engine(
         held_vrp = new_vrp
         if bar_ok:
             held_vrp_iv = {"BTC": float(bar.btc_bvol_iv), "ETH": float(bar.eth_bvol_iv)}
-            held_lst_prev_disc_bp = float(bar.lst_peg_discount_bp)
+            if bar.lst_quote_observed and _is_finite_number(bar.lst_peg_discount_bp):
+                held_lst_prev_disc_bp = float(bar.lst_peg_discount_bp)  # type: ignore[arg-type]
+            else:
+                held_lst_prev_disc_bp = None
         held_defi = new_defi
         held_events = new_events
         held_onchain_lst = new_lst
@@ -2031,14 +2248,15 @@ def verify_onchain_vrp_lookahead_invariance(
             sym: round(max(0.05, float(val) * rng.uniform(0.30, 3.50)), 4)
             for sym, val in orig.defi_prices.items()
         }
-        mut_defi_tvl = {
-            sym: round(max(10_000.0, float(val) * rng.uniform(0.15, 4.50)), 2)
+        mut_defi_tvl: Dict[str, Optional[float]] = {
+            sym: (round(max(10_000.0, float(val) * rng.uniform(0.15, 4.50)), 2) if _is_finite_number(val) else None)
             for sym, val in orig.defi_tvl_usd.items()
         }
         mut_cot = {
             c: round(rng.uniform(-0.95, 0.95), 4)
             for c in COT_MACRO_COLUMNS
         }
+        base_stable = float(shuf.stablecoin_supply_usd) if _is_finite_number(shuf.stablecoin_supply_usd) else 150_000_000_000.0
         mutated_tail.append(
             OnChainVrpDailyBar(
                 date_utc=orig.date_utc,
@@ -2050,7 +2268,7 @@ def verify_onchain_vrp_lookahead_invariance(
                 eth_bvol_iv=round(rng.uniform(0.22, 2.15), 4),
                 btc_funding_daily=round(rng.uniform(-0.004, 0.004), 6),
                 eth_funding_daily=round(rng.uniform(-0.004, 0.004), 6),
-                stablecoin_supply_usd=round(max(1.0e9, shuf.stablecoin_supply_usd * rng.uniform(0.4, 2.5)), 2),
+                stablecoin_supply_usd=round(max(1.0e9, base_stable * rng.uniform(0.4, 2.5)), 2),
                 defi_prices=mut_defi_px,
                 defi_tvl_usd=mut_defi_tvl,
                 defi_funding_daily={sym: round(rng.uniform(-0.003, 0.003), 6) for sym in orig.defi_prices},
@@ -2065,6 +2283,7 @@ def verify_onchain_vrp_lookahead_invariance(
                 lst_peg_discount_bp=round(rng.uniform(0.0, 950.0), 2),
                 lst_staking_apr=round(rng.uniform(0.01, 0.12), 5),
                 lst_unstake_days=round(rng.uniform(1.0, 35.0), 2),
+                lst_quote_observed=True,
                 atomic_arb_edge_bp=round(rng.uniform(0.0, 65.0), 2),
                 gas_cost_usd=round(rng.uniform(1.0, 80.0), 2),
                 bridge_latency_hours=round(rng.uniform(0.1, 12.0), 2),
@@ -2297,10 +2516,9 @@ def evaluate_seven_crypto_crises(
     starting_capital_usd: float = 1_000_000.0,
     insolvency_loss_threshold: float = 0.50,
 ) -> Dict[str, Any]:
-    """Replay all 7 canonical crypto crises proving mandatory OTM wing caps prevent short-vol blowup."""
+    """Replay all 7 canonical crypto crises with horizon-consistent Black-76 OTM wing valuation."""
     cfg = _resolve_config(config)
     cap = _require_positive(starting_capital_usd, "starting_capital_usd")
-    sqrt_roll = math.sqrt(float(cfg.vrp_roll_days) / DAYS_PER_YEAR)
 
     scenarios: List[Dict[str, Any]] = []
     insolvency_count_capped = 0
@@ -2308,23 +2526,43 @@ def evaluate_seven_crypto_crises(
 
     for sc in SEVEN_CRYPTO_CRISES:
         iv = sc.pre_crisis_iv_ann
-        sigma_1d = iv / SQRT_DAYS_PER_YEAR
-        cap_move = cfg.vrp_wing_cap_sigma * sigma_1d
-        kappa = _INV_SQRT_2PI / (iv * sqrt_roll)
 
         # Log moves on shock day (BTC & ETH)
         r_btc = math.log(max(0.05, 1.0 + sc.btc_single_day_shock))
         r_eth = math.log(max(0.05, 1.0 + sc.eth_single_day_shock))
 
+        # Exact Black-76 1-day MTM of the actual `vrp_roll_days` short ATM straddle + long OTM wings
+        # at consistent purchased wing strike K = exp(±wing_cap_sigma * iv * sqrt(roll_days/365))
+        btc_mtm = bsm_iron_butterfly_day_mtm(
+            iv,
+            r_btc,
+            iv_mark=iv,
+            wing_cap_sigma=cfg.vrp_wing_cap_sigma,
+            wing_skew_mult=cfg.vrp_wing_skew_mult,
+            roll_days=cfg.vrp_roll_days,
+        )
+        eth_mtm = bsm_iron_butterfly_day_mtm(
+            iv,
+            r_eth,
+            iv_mark=iv,
+            wing_cap_sigma=cfg.vrp_wing_cap_sigma,
+            wing_skew_mult=cfg.vrp_wing_skew_mult,
+            roll_days=cfg.vrp_roll_days,
+        )
+
         # Capped vs Uncapped Sleeve 1 VRP impact at full sleeve budget (half BTC, half ETH)
         w_leg = 0.5 * cfg.vrp_sleeve_budget
-        uncapped_vrp_pnl = w_leg * kappa * ((sigma_1d ** 2 - r_btc ** 2) + (sigma_1d ** 2 - r_eth ** 2))
-        r_btc_cap = min(abs(r_btc), cap_move)
-        r_eth_cap = min(abs(r_eth), cap_move)
-        capped_vrp_pnl = w_leg * kappa * ((sigma_1d ** 2 - r_btc_cap ** 2) + (sigma_1d ** 2 - r_eth_cap ** 2))
-        wing_cap_triggered = (abs(r_btc) > cap_move) or (abs(r_eth) > cap_move)
+        uncapped_vrp_pnl = w_leg * (btc_mtm["straddle_pnl"] + eth_mtm["straddle_pnl"])
+        capped_vrp_pnl = w_leg * (
+            (btc_mtm["net_iron_butterfly_pnl"] - btc_mtm["wing_spread_cost"])
+            + (eth_mtm["net_iron_butterfly_pnl"] - eth_mtm["wing_spread_cost"])
+        )
+        wing_cap_triggered = bool(btc_mtm["wing_strike_breached"] or eth_mtm["wing_strike_breached"])
 
         # Uncapped standalone short-vol notional (1.0x naked short variance benchmark)
+        sigma_1d = iv / SQRT_DAYS_PER_YEAR
+        sqrt_roll = math.sqrt(float(cfg.vrp_roll_days) / DAYS_PER_YEAR)
+        kappa = _INV_SQRT_2PI / (iv * sqrt_roll)
         naked_1x_uncapped_loss = -min(0.0, 0.5 * kappa * ((sigma_1d ** 2 - r_btc ** 2) + (sigma_1d ** 2 - r_eth ** 2)))
 
         # Remaining 3 sleeves under crisis stress:
@@ -2356,6 +2594,7 @@ def evaluate_seven_crypto_crises(
                 "label": sc.label,
                 "btc_single_day_shock": sc.btc_single_day_shock,
                 "eth_single_day_shock": sc.eth_single_day_shock,
+                "wing_k_put": _clean_float(btc_mtm["k_put"], 6),
                 "wing_cap_triggered": bool(wing_cap_triggered),
                 "vrp_capped_pnl_pct": _clean_float(capped_vrp_pnl, 6),
                 "vrp_uncapped_pnl_pct": _clean_float(uncapped_vrp_pnl, 6),
@@ -2682,8 +2921,9 @@ def build_onchain_vrp_fixture_panel(
 
     # Pre-announced FOMC schedule (~every 45 days)
     fomc_day_indices = set(range(28, n_d + 45, 45))
-    # Inject 3 real crash shock days to exercise 3.0-sigma OTM wing caps
-    crash_days = {135: -0.145, 255: -0.165, 340: -0.135}
+    # Inject 2 genuine Black-Swan tail crashes (days 135 & 340, outside miner-recovery window)
+    # breaching the actual 14-day 3.0-sigma OTM put strike + 1 sub-strike -16.5% correction (day 255)
+    crash_days = {135: -0.34, 255: -0.165, 340: -0.34}
     # Inject 2 material DeFi hack events ($35M and $60M)
     hack_days = {160: (35_000_000.0, ("CRV", "SUSHI")), 295: (60_000_000.0, ("GMX", "AAVE"))}
     # Inject 1 extreme LST depeg veto window (> 800 bp)
@@ -2869,6 +3109,7 @@ def build_onchain_vrp_fixture_panel(
                 lst_peg_discount_bp=round(lst_disc_bp, 2),
                 lst_staking_apr=0.036,
                 lst_unstake_days=4.5,
+                lst_quote_observed=True,
                 atomic_arb_edge_bp=round(atomic_edge, 2),
                 gas_cost_usd=round(max(1.2, 3.5 + rng.gauss(0.0, 0.8)), 2),
                 bridge_latency_hours=0.5,
@@ -2897,6 +3138,8 @@ def load_onchain_vrp_events_panel_from_disk(
     end_date: Optional[str] = None,
     protocols: Optional[Sequence[str]] = None,
     cot_arrival_lag_days: int = 3,
+    llama_arrival_lag_days: int = 1,
+    max_staleness_days: int = 2,
 ) -> OnChainVrpEventsPanel:
     """Isolated on-disk parquet loader matching exact APEX repository data schemas.
 
@@ -2906,18 +3149,32 @@ def load_onchain_vrp_events_panel_from_disk(
     Real on-disk schemas supported:
       - ``data/binance_bvol/{BTC,ETH}.parquet``: column ``iv`` in percentage points
         (divided by ``100.0`` -> annualized decimal IV).
-      - ``data/llama/stable.parquet``: column ``supply`` (global stablecoin USD supply).
-      - ``data/llama/tvl/<SYM>.parquet``: column ``tvl`` (USD; falls back ``MKR -> SKY``).
+      - ``data/llama/stable.parquet``: column ``supply`` (global stablecoin USD supply),
+        shifted by ``+llama_arrival_lag_days`` (default +1d publication lag) and
+        forward-filled strictly within ``max_staleness_days`` (``<= 2`` days; ``None`` beyond).
+      - ``data/llama/tvl/<SYM>.parquet``: column ``tvl`` (USD; falls back ``MKR -> SKY``),
+        shifted by ``+llama_arrival_lag_days`` (default +1d publication lag) and
+        forward-filled strictly within ``max_staleness_days`` (``<= 2`` days; ``None`` beyond).
       - ``data/events/cot.parquet``: columns ``SPY, QQQ, EWJ, TLT, GLD, SLV, CPER``
         shifted forward by ``cot_arrival_lag_days`` (default +3d CFTC Tue->Fri lag).
       - ``data/events/fomc.parquet``: DatetimeIndex of FOMC meetings, column ``decision``.
       - ``data/events/fear_greed.parquet``: column ``value``.
       - ``data/events/hashrate.parquet``: column ``value``.
       - ``data/events/hacks.parquet``: columns ``date, symbol, usd, name`` (unsorted).
+      - Optional ``data/onchain/lst_quotes.parquet``: real observed LST quotes
+        (``lst_peg_discount_bp``, ``lst_staking_apr``, ``lst_unstake_days``,
+        ``onchain_pool_depth_usd``). NEVER synthesized when absent: missing files
+        emit ``lst_quote_observed=False`` and ``None`` fields so Sleeve 4 fails closed.
       - Daily prices from ``data/hl/d1/<SYM>.parquet`` (column ``c``) with fallback
         to ``data/universe/<SYM>USDT.parquet`` (columns ``close``, ``funding``).
     """
     import pandas as pd  # Lazy import isolated strictly inside disk loader
+
+    cot_lag = _require_int(cot_arrival_lag_days, "cot_arrival_lag_days", min_val=0)
+    llama_lag = _require_int(llama_arrival_lag_days, "llama_arrival_lag_days", min_val=1)
+    stale_cap = _require_int(max_staleness_days, "max_staleness_days", min_val=0)
+    if stale_cap > 2:
+        raise ValueError(f"max_staleness_days must be <= 2 for fail-closed DeFi telemetry, got {stale_cap}")
 
     root_path = Path(root)
     data_dir = root_path / "data"
@@ -2934,6 +3191,29 @@ def load_onchain_vrp_events_panel_from_disk(
         s.index = idx.normalize()
         s = s[~s.index.duplicated(keep="last")].sort_index()
         return s
+
+    def _align_bounded_lagged_series(
+        s: Any,
+        target_idx: Any,
+        *,
+        lag_days: int,
+        staleness_days: int,
+        require_positive: bool = True,
+    ) -> Any:
+        clean = pd.to_numeric(s, errors="coerce")
+        valid_mask = clean.notna() & clean.map(lambda x: math.isfinite(float(x)))
+        if require_positive:
+            valid_mask = valid_mask & (clean > 0.0)
+        clean = clean[valid_mask].copy()
+        if clean.empty:
+            return pd.Series(float("nan"), index=target_idx, dtype=float)
+        clean.index = clean.index + pd.Timedelta(days=lag_days)
+        clean = clean[~clean.index.duplicated(keep="last")].sort_index()
+        return clean.reindex(
+            target_idx,
+            method="ffill",
+            tolerance=pd.Timedelta(days=staleness_days),
+        )
 
     def _read_price_and_funding(sym: str) -> Tuple[Any, Any]:
         hl_p = data_dir / "hl" / "d1" / f"{sym}.parquet"
@@ -2977,14 +3257,20 @@ def load_onchain_vrp_events_panel_from_disk(
     if len(common_idx) < 2:
         raise ValueError(f"Insufficient aligned daily dates ({len(common_idx)}) across BVOL and BTC/ETH prices")
 
-    # 3. Stablecoin global supply (forward-filled causally)
+    # 3. Stablecoin global supply (+llama_lag publication lag, bounded forward-fill <= max_staleness_days)
     stable_p = data_dir / "llama" / "stable.parquet"
     if stable_p.is_file():
-        stable_s = _norm_dt_series(pd.read_parquet(stable_p), "supply").reindex(common_idx, method="ffill").fillna(0.0)
+        stable_s = _align_bounded_lagged_series(
+            _norm_dt_series(pd.read_parquet(stable_p), "supply"),
+            common_idx,
+            lag_days=llama_lag,
+            staleness_days=stale_cap,
+            require_positive=True,
+        )
     else:
-        stable_s = pd.Series(0.0, index=common_idx)
+        stable_s = pd.Series(float("nan"), index=common_idx, dtype=float)
 
-    # 4. DeFi Protocol TVLs & Prices
+    # 4. DeFi Protocol TVLs & Prices (+llama_lag publication lag, bounded forward-fill <= max_staleness_days)
     proto_list = tuple(sorted({str(p).upper() for p in (protocols or DEFI_TVL_UNIVERSE)}))
     defi_px_map: Dict[str, Any] = {}
     defi_tvl_map: Dict[str, Any] = {}
@@ -3007,10 +3293,35 @@ def load_onchain_vrp_events_panel_from_disk(
         if tvl_p.is_file():
             t_df = pd.read_parquet(tvl_p)
             t_col = "tvl" if "tvl" in t_df.columns else t_df.columns[0]
-            defi_tvl_map[sym] = _norm_dt_series(t_df, t_col).reindex(common_idx, method="ffill")
+            defi_tvl_map[sym] = _align_bounded_lagged_series(
+                _norm_dt_series(t_df, t_col),
+                common_idx,
+                lag_days=llama_lag,
+                staleness_days=stale_cap,
+                require_positive=True,
+            )
             loaded_tvl.append(sym)
         else:
             missing_tvl.append(sym)
+
+    # 4b. Optional real observed LST quote archive (NEVER synthesized when absent!)
+    lst_quotes_p = data_dir / "onchain" / "lst_quotes.parquet"
+    lst_aligned: Dict[str, Any] = {}
+    lst_quotes_loaded = False
+    if lst_quotes_p.is_file():
+        lq_df = pd.read_parquet(lst_quotes_p)
+        req_lst_cols = ("lst_peg_discount_bp", "lst_staking_apr", "lst_unstake_days", "onchain_pool_depth_usd")
+        if all(col in lq_df.columns for col in req_lst_cols):
+            for col in ("lst_peg_discount_bp", "lst_staking_apr", "lst_unstake_days", "onchain_pool_depth_usd", "gas_cost_usd", "bridge_latency_hours"):
+                if col in lq_df.columns:
+                    lst_aligned[col] = _align_bounded_lagged_series(
+                        _norm_dt_series(lq_df, col),
+                        common_idx,
+                        lag_days=0,
+                        staleness_days=stale_cap,
+                        require_positive=(col in ("lst_unstake_days", "onchain_pool_depth_usd")),
+                    )
+            lst_quotes_loaded = True
 
     # 5. Events: COT (shifted by arrival lag!), FOMC, Fear & Greed, Hashrate, Hacks
     cot_p = data_dir / "events" / "cot.parquet"
@@ -3022,7 +3333,7 @@ def load_onchain_vrp_events_panel_from_disk(
             c_idx = c_idx.tz_convert("UTC").tz_localize(None)
         # Apply causal CFTC publication arrival lag (+3d Tue->Fri release)
         raw_cot = raw_cot.copy()
-        raw_cot.index = c_idx.normalize() + pd.Timedelta(days=int(max(0, cot_arrival_lag_days)))
+        raw_cot.index = c_idx.normalize() + pd.Timedelta(days=cot_lag)
         raw_cot = raw_cot[~raw_cot.index.duplicated(keep="last")].sort_index()
         cot_cols = [c for c in COT_MACRO_COLUMNS if c in raw_cot.columns]
         if cot_cols:
@@ -3112,7 +3423,7 @@ def load_onchain_vrp_events_panel_from_disk(
                 days_since_last = int(-delta_d)
 
         d_px: Dict[str, float] = {}
-        d_tvl: Dict[str, float] = {}
+        d_tvl: Dict[str, Optional[float]] = {}
         d_fund: Dict[str, float] = {}
         for sym in proto_list:
             if sym in defi_px_map:
@@ -3121,8 +3432,9 @@ def load_onchain_vrp_events_panel_from_disk(
                     d_px[sym] = float(v)
             if sym in defi_tvl_map:
                 v = defi_tvl_map[sym].loc[ts]
-                if _is_finite_number(v) and float(v) > 0.0:
-                    d_tvl[sym] = float(v)
+                d_tvl[sym] = float(v) if (_is_finite_number(v) and float(v) > 0.0) else None
+            else:
+                d_tvl[sym] = None
             if sym in defi_fund_map:
                 v = defi_fund_map[sym].loc[ts]
                 if _is_finite_number(v):
@@ -3138,6 +3450,40 @@ def load_onchain_vrp_events_panel_from_disk(
         hack_usd, hack_syms = hacks_by_date.get(d_str, (0.0, ()))
         b_f = float(btc_fund_al.loc[ts])
         e_f = float(eth_fund_al.loc[ts])
+        st_raw = stable_s.loc[ts]
+        st_val: Optional[float] = float(st_raw) if (_is_finite_number(st_raw) and float(st_raw) > 0.0) else None
+
+        # Real observed LST telemetry ONLY when on-disk LST quote file exists and is fresh;
+        # NEVER synthesize baseline constants when absent.
+        lst_disc: Optional[float] = None
+        lst_apr: Optional[float] = None
+        lst_u_days: Optional[float] = None
+        pool_depth: Optional[float] = None
+        gas_usd: Optional[float] = None
+        bridge_h: Optional[float] = None
+        lst_obs = False
+        if lst_quotes_loaded:
+            d_v = lst_aligned["lst_peg_discount_bp"].loc[ts]
+            a_v = lst_aligned["lst_staking_apr"].loc[ts]
+            u_v = lst_aligned["lst_unstake_days"].loc[ts]
+            p_v = lst_aligned["onchain_pool_depth_usd"].loc[ts]
+            if (
+                _is_finite_number(d_v)
+                and _is_finite_number(a_v)
+                and _is_finite_number(u_v)
+                and float(u_v) > 0.0
+                and _is_finite_number(p_v)
+                and float(p_v) > 0.0
+            ):
+                lst_disc = float(d_v)
+                lst_apr = float(a_v)
+                lst_u_days = float(u_v)
+                pool_depth = float(p_v)
+                lst_obs = True
+                if "gas_cost_usd" in lst_aligned and _is_finite_number(lst_aligned["gas_cost_usd"].loc[ts]):
+                    gas_usd = float(lst_aligned["gas_cost_usd"].loc[ts])
+                if "bridge_latency_hours" in lst_aligned and _is_finite_number(lst_aligned["bridge_latency_hours"].loc[ts]):
+                    bridge_h = float(lst_aligned["bridge_latency_hours"].loc[ts])
 
         bars.append(
             OnChainVrpDailyBar(
@@ -3150,7 +3496,7 @@ def load_onchain_vrp_events_panel_from_disk(
                 eth_bvol_iv=e_iv if _is_finite_number(e_iv) and e_iv > 0.0 else 0.0,
                 btc_funding_daily=b_f if _is_finite_number(b_f) else 0.0,
                 eth_funding_daily=e_f if _is_finite_number(e_f) else 0.0,
-                stablecoin_supply_usd=float(stable_s.loc[ts]) if _is_finite_number(stable_s.loc[ts]) else 0.0,
+                stablecoin_supply_usd=st_val,
                 defi_prices=d_px,
                 defi_tvl_usd=d_tvl,
                 defi_funding_daily=d_fund,
@@ -3162,14 +3508,14 @@ def load_onchain_vrp_events_panel_from_disk(
                 btc_hashrate=float(hash_s.loc[ts]) if _is_finite_number(hash_s.loc[ts]) else 0.0,
                 hack_usd_today=float(hack_usd),
                 hack_symbols_today=hack_syms,
-                # Conservative baseline on-chain LST telemetry when live DEX quote archive absent
-                lst_peg_discount_bp=12.0,
-                lst_staking_apr=0.032,
-                lst_unstake_days=5.0,
+                lst_peg_discount_bp=lst_disc,
+                lst_staking_apr=lst_apr,
+                lst_unstake_days=lst_u_days,
+                lst_quote_observed=lst_obs,
                 atomic_arb_edge_bp=0.0,
-                gas_cost_usd=4.0,
-                bridge_latency_hours=0.5,
-                onchain_pool_depth_usd=2_000_000.0,
+                gas_cost_usd=gas_usd,
+                bridge_latency_hours=bridge_h,
+                onchain_pool_depth_usd=pool_depth,
                 data_stale_or_corrupt=corrupt,
             )
         )
@@ -3185,7 +3531,10 @@ def load_onchain_vrp_events_panel_from_disk(
             "n_bars": len(bars),
             "loaded_tvl_protocols": loaded_tvl,
             "missing_tvl_protocols": missing_tvl,
-            "cot_arrival_lag_days": int(cot_arrival_lag_days),
+            "cot_arrival_lag_days": int(cot_lag),
+            "llama_arrival_lag_days": int(llama_lag),
+            "max_staleness_days": int(stale_cap),
+            "lst_quotes_loaded": bool(lst_quotes_loaded),
             "fomc_meetings_loaded": len(fomc_dates_sorted),
             "hack_days_loaded": len(hacks_by_date),
             "is_live_data": False,

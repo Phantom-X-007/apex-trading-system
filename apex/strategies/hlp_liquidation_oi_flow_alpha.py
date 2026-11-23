@@ -515,14 +515,20 @@ class DailyCoinBar:
     hlp_daily_ntl_abs: float = 0.0
     daily_notional_liquidated: float = 0.0
     open_interest_usd: float = 0.0
-    daily_funding_rate: float = 0.0
+    daily_funding_rate: Optional[float] = 0.0
     open: Optional[float] = None
     high: Optional[float] = None
     low: Optional[float] = None
     half_spread_bp: Optional[float] = None
     available_depth_usd: Optional[float] = None
+    funding_unknown: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
+        fund_unk = bool(
+            self.funding_unknown
+            or self.daily_funding_rate is None
+            or not _is_finite_number(self.daily_funding_rate)
+        )
         return {
             "date": self.date,
             "event_ts_ms": int(self.event_ts_ms),
@@ -534,7 +540,8 @@ class DailyCoinBar:
             "hlp_daily_ntl_abs": _clean_float(self.hlp_daily_ntl_abs, 2),
             "daily_notional_liquidated": _clean_float(self.daily_notional_liquidated, 2),
             "open_interest_usd": _clean_float(self.open_interest_usd, 2),
-            "daily_funding_rate": _clean_float(self.daily_funding_rate, 8),
+            "daily_funding_rate": None if fund_unk else _clean_float(float(self.daily_funding_rate), 8),  # type: ignore[arg-type]
+            "funding_unknown": fund_unk,
             "open": None if self.open is None else _clean_float(self.open, 8),
             "high": None if self.high is None else _clean_float(self.high, 8),
             "low": None if self.low is None else _clean_float(self.low, 8),
@@ -590,6 +597,7 @@ class HlpOiFlowConfig:
     # Causal rolling lookback & liquidity universe
     lookback_days: int = 30
     min_periods: int = 15
+    min_history_days: Optional[int] = None
     min_adv_usd: float = 1_000_000.0
     max_staleness_ms: int = MAX_STALENESS_MS_DEFAULT
 
@@ -655,6 +663,13 @@ class HlpOiFlowConfig:
             raise ValueError("lookback_days must be an int >= 5")
         if self.min_periods < 3 or self.min_periods > self.lookback_days:
             raise ValueError("min_periods must satisfy 3 <= min_periods <= lookback_days")
+        if self.min_history_days is not None:
+            if (
+                isinstance(self.min_history_days, bool)
+                or not isinstance(self.min_history_days, int)
+                or self.min_history_days < 1
+            ):
+                raise ValueError(f"min_history_days must be an int >= 1 or None, got {self.min_history_days!r}")
         _require_non_negative(self.min_adv_usd, "min_adv_usd")
         _require_positive(self.hlp_z_threshold, "hlp_z_threshold")
         _require_positive(self.liq_adv_threshold, "liq_adv_threshold")
@@ -719,6 +734,32 @@ def _is_valid_bar(bar: Optional[DailyCoinBar], decision_ts_ms: int, max_stalenes
     if bar is None:
         return (False, "MISSING_BAR")
     if (
+        isinstance(decision_ts_ms, bool)
+        or not isinstance(decision_ts_ms, int)
+        or decision_ts_ms <= 0
+        or isinstance(bar.event_ts_ms, bool)
+        or not isinstance(bar.event_ts_ms, int)
+        or bar.event_ts_ms <= 0
+        or isinstance(bar.arrival_ts_ms, bool)
+        or not isinstance(bar.arrival_ts_ms, int)
+        or bar.arrival_ts_ms <= 0
+    ):
+        return (False, "INVALID_TIMESTAMP")
+    if bar.event_ts_ms + MS_PER_DAY > decision_ts_ms:
+        return (False, "INVALID_TIMESTAMP")
+    if bar.arrival_ts_ms < bar.event_ts_ms or bar.arrival_ts_ms < bar.event_ts_ms + MS_PER_DAY:
+        return (False, "INVALID_TIMESTAMP")
+    if bar.arrival_ts_ms > decision_ts_ms:
+        return (False, "UNARRIVED_DATA")
+    if (decision_ts_ms - bar.event_ts_ms) > max_staleness_ms:
+        return (False, "STALE_DATA")
+    if (
+        bar.funding_unknown
+        or bar.daily_funding_rate is None
+        or not _is_finite_number(bar.daily_funding_rate)
+    ):
+        return (False, "FUNDING_UNKNOWN")
+    if (
         not _is_finite_number(bar.close)
         or bar.close <= 0.0
         or not _is_finite_number(bar.volume_usd)
@@ -730,7 +771,6 @@ def _is_valid_bar(bar: Optional[DailyCoinBar], decision_ts_ms: int, max_stalenes
         or bar.daily_notional_liquidated < 0.0
         or not _is_finite_number(bar.open_interest_usd)
         or bar.open_interest_usd < 0.0
-        or not _is_finite_number(bar.daily_funding_rate)
     ):
         return (False, "NON_FINITE_OR_NEGATIVE")
     if bar.half_spread_bp is not None and (not _is_finite_number(bar.half_spread_bp) or bar.half_spread_bp < 0.0):
@@ -739,14 +779,6 @@ def _is_valid_bar(bar: Optional[DailyCoinBar], decision_ts_ms: int, max_stalenes
         not _is_finite_number(bar.available_depth_usd) or bar.available_depth_usd < 0.0
     ):
         return (False, "INVALID_DEPTH")
-    if isinstance(bar.event_ts_ms, bool) or isinstance(bar.arrival_ts_ms, bool):
-        return (False, "INVALID_TIMESTAMP")
-    if bar.arrival_ts_ms < bar.event_ts_ms:
-        return (False, "CAUSAL_ARRIVAL_BEFORE_EVENT")
-    if bar.arrival_ts_ms > decision_ts_ms:
-        return (False, "UNARRIVED_DATA")
-    if (decision_ts_ms - bar.event_ts_ms) > max_staleness_ms:
-        return (False, "STALE_DATA")
     return (True, "OK")
 
 
@@ -900,8 +932,16 @@ def generate_hlp_oi_signals_causal(
     n_days = panel.n_days
     win = cfg.lookback_days
     min_p = cfg.min_periods
+    meta_mhd = panel.metadata.get("min_history_days") if isinstance(panel.metadata, Mapping) else None
+    if cfg.min_history_days is not None:
+        eff_min_history_days = int(cfg.min_history_days)
+    elif isinstance(meta_mhd, int) and not isinstance(meta_mhd, bool) and meta_mhd >= 1:
+        eff_min_history_days = int(meta_mhd)
+    else:
+        eff_min_history_days = int(min_p)
 
     # Per-coin strictly causal rolling state (stores bars <= t-1 during step t evaluation)
+    arrived_valid_bars: Dict[str, int] = {c: 0 for c in coins}
     close_hist: Dict[str, Deque[float]] = {c: deque(maxlen=max(win + 2, 5)) for c in coins}
     log_ret_hist: Dict[str, Deque[float]] = {c: deque(maxlen=win) for c in coins}
     vol_usd_hist: Dict[str, Deque[float]] = {c: deque(maxlen=win) for c in coins}
@@ -919,7 +959,10 @@ def generate_hlp_oi_signals_causal(
     top10_hist: List[Dict[str, bool]] = []
 
     diag: Dict[str, Any] = {
+        "effective_min_history_days": int(eff_min_history_days),
         "invalid_bars": 0,
+        "invalid_timestamp_bars": 0,
+        "funding_unknown_bars": 0,
         "stale_bars": 0,
         "unarrived_bars": 0,
         "hlp_triggers": 0,
@@ -956,6 +999,12 @@ def generate_hlp_oi_signals_causal(
                     diag["stale_bars"] += 1
                 elif reason == "UNARRIVED_DATA":
                     diag["unarrived_bars"] += 1
+                elif reason == "INVALID_TIMESTAMP":
+                    diag["invalid_bars"] += 1
+                    diag["invalid_timestamp_bars"] += 1
+                elif reason == "FUNDING_UNKNOWN":
+                    diag["invalid_bars"] += 1
+                    diag["funding_unknown_bars"] += 1
                 elif reason != "MISSING_BAR":
                     diag["invalid_bars"] += 1
                 # Cancel active decay holds for invalid/missing coins fail-closed
@@ -966,7 +1015,9 @@ def generate_hlp_oi_signals_causal(
 
             assert b is not None
             valid_bars[c] = b
-            if len(vol_usd_hist[c]) >= min_p:
+            # Strictly point-in-time history gate: count ONLY arrived closed bars <= t
+            arrived_le_t = arrived_valid_bars[c] + 1
+            if arrived_le_t >= eff_min_history_days and len(vol_usd_hist[c]) >= min_p:
                 adv_c = math.fsum(vol_usd_hist[c]) / len(vol_usd_hist[c])
                 adv_prev[c] = adv_c
                 _, sd_lr = _mean_std_sample(list(log_ret_hist[c]))
@@ -1199,6 +1250,7 @@ def generate_hlp_oi_signals_causal(
 
         # 5. STRICTLY AFTER emitting bar `t` signals, append bar `t` into rolling history for `t + 1`
         for c, b in valid_bars.items():
+            arrived_valid_bars[c] += 1
             prev_cs = close_hist[c]
             if len(prev_cs) >= 1 and prev_cs[-1] > 0.0:
                 lr = math.log(b.close / prev_cs[-1])
@@ -1207,7 +1259,8 @@ def generate_hlp_oi_signals_causal(
             close_hist[c].append(b.close)
             vol_usd_hist[c].append(b.volume_usd)
             hlp_ntl_hist[c].append(b.hlp_daily_ntl)
-            funding_hist[c].append(b.daily_funding_rate)
+            assert b.daily_funding_rate is not None
+            funding_hist[c].append(float(b.daily_funding_rate))
             # Only append OI/ADV when trailing ADV is defined (or fallback to current volume)
             adv_for_hist = adv_prev.get(c)
             if adv_for_hist is None and len(vol_usd_hist[c]) > 0:
@@ -1793,11 +1846,13 @@ def _simulate_single_weight_stream(
                 else (cfg.half_spread_top10_bp if is_top10 else cfg.half_spread_non_top10_bp)
             )
             slip_bp = cfg.slip_top10_bp if is_top10 else cfg.slip_non_top10_bp
-            depth_usd = (
-                float(b.available_depth_usd)
-                if b.available_depth_usd is not None
-                else max(b.volume_usd * 0.02, 50_000.0)
-            )
+            # Fail-closed executable depth: NEVER fabricate a synthetic $50,000 floor!
+            if b.available_depth_usd is not None:
+                depth_usd = float(b.available_depth_usd)
+            elif b.volume_usd > 0.0:
+                depth_usd = float(b.volume_usd) * 0.02
+            else:
+                depth_usd = 0.0
 
             if depth_usd <= 0.0:
                 rejected_orders += 1
@@ -2469,30 +2524,66 @@ def run_hlp_oi_purged_wf_oos(
     purge_bars: int = 5,
     embargo_bars: int = 5,
 ) -> Dict[str, Any]:
-    """Expanding-window Purged Walk-Forward OOS with explicit purge & embargo gaps."""
+    """Expanding-window Purged Walk-Forward OOS with explicit purge & embargo gaps.
+
+    Each fold ``f`` scores on ``[test_start_f, test_end_f)`` and embargoes the
+    subsequent ``[test_end_f, test_end_f + embargo_bars)`` bars. The next fold's
+    scoring/training window starts strictly after ``prev_test_end + embargo_bars``
+    (with an additional ``purge_bars`` separation before ``next_test_start``),
+    and NO embargoed bar from any prior fold ever enters training or scoring.
+    """
     if not grid_returns:
         raise ValueError("grid_returns must be non-empty")
-    t_len = len(grid_returns[0][1])
-    first_test = max(40, int(t_len * min_train_frac))
-    rem = t_len - first_test
-    if rem < n_folds * 10:
-        raise ValueError("Not enough bars for purged walk-forward OOS")
+    if isinstance(n_folds, bool) or not isinstance(n_folds, int) or n_folds < 1:
+        raise ValueError(f"n_folds must be an int >= 1, got {n_folds!r}")
+    if isinstance(purge_bars, bool) or not isinstance(purge_bars, int) or purge_bars < 0:
+        raise ValueError(f"purge_bars must be an int >= 0, got {purge_bars!r}")
+    if isinstance(embargo_bars, bool) or not isinstance(embargo_bars, int) or embargo_bars < 0:
+        raise ValueError(f"embargo_bars must be an int >= 0, got {embargo_bars!r}")
 
-    fold_edges = [first_test + (k * rem) // n_folds for k in range(n_folds + 1)]
+    t_len = len(grid_returns[0][1])
+    if any(len(seq) != t_len for _, seq in grid_returns):
+        raise ValueError("All grid_returns series must have equal length")
+
+    first_test = max(40, int(t_len * min_train_frac))
+    if first_test - purge_bars < 15:
+        raise ValueError("Not enough initial training bars before purge gap")
+    rem = t_len - first_test
+    # Separate consecutive folds by embargo_bars + purge_bars (strictly > prev_test_end + embargo_bars when purge_bars >= 1)
+    inter_fold_gap = embargo_bars + purge_bars
+    usable_test_bars = rem - max(0, n_folds - 1) * inter_fold_gap
+    if usable_test_bars < n_folds * 5:
+        raise ValueError("Not enough bars for purged walk-forward OOS with requested purge/embargo gaps")
+
+    base_fold_len = usable_test_bars // n_folds
+    extra_bars = usable_test_bars % n_folds
+
     folds_out: List[Dict[str, Any]] = []
     combined_oos: List[float] = []
+    prior_embargo_ranges: List[Tuple[int, int]] = []
 
+    cursor = first_test
     for f_idx in range(n_folds):
-        test_start = fold_edges[f_idx]
-        test_end = fold_edges[f_idx + 1]
-        train_end = max(15, test_start - purge_bars)
+        fold_len = base_fold_len + (1 if f_idx < extra_bars else 0)
+        test_start = cursor
+        test_end = test_start + fold_len
+        raw_train_end = max(15, test_start - purge_bars)
         embargo_end = min(t_len, test_end + embargo_bars)
+
+        # Exclude every prior fold's embargoed bars [e_lo, e_hi) from training!
+        train_indices = [
+            idx
+            for idx in range(raw_train_end)
+            if not any(e_lo <= idx < e_hi for e_lo, e_hi in prior_embargo_ranges)
+        ]
+        eff_train_end = (train_indices[-1] + 1) if train_indices else 0
 
         best_label = grid_returns[0][0]
         best_is_sr = -1e9
         best_idx = 0
         for c_idx, (label, seq) in enumerate(grid_returns):
-            st = compute_return_metrics(seq[:train_end])
+            train_seq = [seq[i] for i in train_indices]
+            st = compute_return_metrics(train_seq)
             if st["sharpe"] > best_is_sr:
                 best_is_sr = st["sharpe"]
                 best_label = label
@@ -2504,9 +2595,12 @@ def run_hlp_oi_purged_wf_oos(
         folds_out.append(
             {
                 "fold": int(f_idx + 1),
-                "train_range": [0, int(train_end)],
+                "train_range": [0, int(eff_train_end)],
+                "train_bar_count": len(train_indices),
+                "excluded_embargo_ranges": [[int(lo), int(hi)] for lo, hi in prior_embargo_ranges],
                 "purge_bars": int(purge_bars),
                 "embargo_bars": int(embargo_bars),
+                "embargo_range": [int(test_end), int(embargo_end)],
                 "embargo_until": int(embargo_end),
                 "test_range": [int(test_start), int(test_end)],
                 "selected_config": best_label,
@@ -2516,6 +2610,9 @@ def run_hlp_oi_purged_wf_oos(
                 "oos_max_drawdown": oos_stats["max_drawdown"],
             }
         )
+        if embargo_bars > 0:
+            prior_embargo_ranges.append((int(test_end), int(embargo_end)))
+        cursor = test_end + inter_fold_gap
 
     agg_oos = compute_return_metrics(combined_oos)
     pos_folds = sum(1 for f in folds_out if f["oos_sharpe"] > 0.0)
@@ -2539,7 +2636,12 @@ def run_hlp_oi_seven_crisis_stress(
     seed: int = 20261123,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Replay all 7 canonical crypto crises through the causal HLP/Liq/OI engine."""
+    """Run synthetic parametric 7-crisis stress scenarios through the causal HLP/Liq/OI engine.
+
+    Explicitly tagged ``is_synthetic_stress=True`` and ``historical_replay_verified=False``
+    because crisis shocks are parametrically superimposed on synthetic fixture panels rather
+    than replayed from historical Hyperliquid tick/bar tape.
+    """
     assert_paper_shadow_only(live=live)
     cfg = _resolve_config(config)
     results: List[Dict[str, Any]] = []
@@ -2586,7 +2688,11 @@ def run_hlp_oi_seven_crisis_stress(
             day_out: Dict[str, DailyCoinBar] = {}
             for c, b in base_panel.bars[t].items():
                 base_hs = b.half_spread_bp if b.half_spread_bp is not None else 2.5
-                base_depth = b.available_depth_usd if b.available_depth_usd is not None else max(b.volume_usd * 0.02, 50_000.0)
+                base_depth = (
+                    b.available_depth_usd
+                    if b.available_depth_usd is not None
+                    else (b.volume_usd * 0.02 if b.volume_usd > 0.0 else 0.0)
+                )
                 extra_liq = (b.volume_usd * 0.06) if (in_shock and c in knife_set) else 0.0
                 day_out[c] = DailyCoinBar(
                     date=b.date,
@@ -2602,7 +2708,7 @@ def run_hlp_oi_seven_crisis_stress(
                     ),
                     daily_notional_liquidated=b.daily_notional_liquidated * liq_mult + extra_liq,
                     open_interest_usd=b.open_interest_usd * (0.65 if in_shock else 0.85 if in_after else 1.0),
-                    daily_funding_rate=b.daily_funding_rate + f_shift_daily,
+                    daily_funding_rate=(0.0 if b.daily_funding_rate is None else float(b.daily_funding_rate)) + f_shift_daily,
                     half_spread_bp=base_hs * sp_mult,
                     available_depth_usd=base_depth * depth_mult,
                 )
@@ -2612,7 +2718,7 @@ def run_hlp_oi_seven_crisis_stress(
             dates=base_panel.dates,
             coins=base_panel.coins,
             bars=tuple(stressed_bars),
-            source=f"CRISIS_REPLAY_{sc['name']}",
+            source=f"SYNTHETIC_CRISIS_STRESS_{sc['name']}",
             provenance_tier="OFFLINE_CERTIFICATION_PREVIEW",
         )
         sim = simulate_hlp_oi_flow_engine(
@@ -2648,6 +2754,8 @@ def run_hlp_oi_seven_crisis_stress(
                 "crisis_id": sc["id"],
                 "scenario": sc["name"],
                 "label": sc["label"],
+                "is_synthetic_stress": True,
+                "historical_replay_verified": False,
                 "crisis_return": _clean_float(c_ret, 6),
                 "crisis_max_drawdown": _clean_float(c_dd, 6),
                 "falling_knife_damped_events": int(sim["signal_diagnostics"]["falling_knife_damped_events"]),
@@ -2658,6 +2766,9 @@ def run_hlp_oi_seven_crisis_stress(
         )
 
     return {
+        "is_synthetic_stress": True,
+        "historical_replay_verified": False,
+        "stress_methodology": "SYNTHETIC_CRISIS_SHOCK_SIMULATION",
         "total_scenarios": len(results),
         "survived_count": int(survived_count),
         "insolvency_count": int(insolvency_count),
@@ -2912,6 +3023,12 @@ def load_hlp_oi_panel_from_disk(
     if missing:
         raise FileNotFoundError(f"Missing required Hyperliquid stats parquet file(s): {missing}")
 
+    if isinstance(min_history_days, bool) or not isinstance(min_history_days, int) or min_history_days < 1:
+        raise ValueError(f"min_history_days must be an int >= 1, got {min_history_days!r}")
+
+    start_cut = start_date[:10] if start_date is not None else None
+    end_cut = end_date[:10] if end_date is not None else None
+
     def _read_stat_table(path: Path, value_cols: Sequence[str]) -> Dict[str, Any]:
         df = pd.read_parquet(path)
         for req_c in ("time", "coin", *value_cols):
@@ -2921,10 +3038,17 @@ def load_hlp_oi_panel_from_disk(
         ts = pd.to_datetime(df["time"], utc=True, errors="coerce").dt.tz_localize(None).dt.floor("D")
         df["date_str"] = ts.dt.strftime("%Y-%m-%d")
         df["coin"] = df["coin"].astype(str)
-        df = df[df["date_str"].notna() & (~df["coin"].str.contains("@|/"))]
+        mask = df["date_str"].notna() & (~df["coin"].str.contains("@|/"))
+        if start_cut is not None:
+            mask = mask & (df["date_str"] >= start_cut)
+        if end_cut is not None:
+            mask = mask & (df["date_str"] <= end_cut)
+        df = df[mask]
         out: Dict[str, Any] = {}
         for vc in value_cols:
-            piv = df.pivot_table(index="date_str", columns="coin", values=vc, aggfunc="last").sort_index()
+            # Preserve NaN/Inf cells verbatim (never silently drop NaN rows when pivoting)
+            sub_vc = df[["date_str", "coin", vc]].drop_duplicates(subset=["date_str", "coin"], keep="last")
+            piv = sub_vc.pivot(index="date_str", columns="coin", values=vc).sort_index()
             out[vc] = piv
         return out
 
@@ -2989,8 +3113,13 @@ def load_hlp_oi_panel_from_disk(
                 index=idx_dt.strftime("%Y-%m-%d"),
             )
             sub = sub[sub.index.notna()]
+            if start_cut is not None:
+                sub = sub[sub.index >= start_cut]
+            if end_cut is not None:
+                sub = sub[sub.index <= end_cut]
             sub = sub[~sub.index.duplicated(keep="last")]
-            frames.append(sub)
+            if len(sub) > 0:
+                frames.append(sub)
         if not frames:
             continue
         merged = frames[0]
@@ -3014,21 +3143,26 @@ def load_hlp_oi_panel_from_disk(
 
     # Align strictly to dates covered by both candles and HLP/OI stats
     all_dates = sorted(set(close_df.index) & set(hlp_ntl_piv.index) & set(oi_piv.index))
-    if start_date is not None:
-        all_dates = [d for d in all_dates if d >= start_date[:10]]
-    if end_date is not None:
-        all_dates = [d for d in all_dates if d <= end_date[:10]]
+    if start_cut is not None:
+        all_dates = [d for d in all_dates if d >= start_cut]
+    if end_cut is not None:
+        all_dates = [d for d in all_dates if d <= end_cut]
     if not all_dates:
         raise ValueError("No overlapping UTC dates between Hyperliquid d1 candles and stats parquets")
 
-    # Keep coins with sufficient valid history
+    # NEVER filter coins by full-window row count (lookahead bias!):
+    # load every candidate coin with >= 1 valid close observation in window,
+    # and enforce `min_history_days` strictly point-in-time at bar `t` inside the causal engine!
     valid_coins = [
         c
         for c in sorted(close_df.columns)
-        if int(close_df.loc[all_dates, c].notna().sum()) >= int(min_history_days)
+        if any(
+            (not pd.isna(v)) and math.isfinite(float(v)) and float(v) > 0.0
+            for v in close_df.loc[all_dates, c].tolist()
+        )
     ]
     if not valid_coins:
-        valid_coins = sorted(close_df.columns)
+        raise ValueError("No candidate coins with >= 1 valid close price in requested date window")
 
     close_df = close_df.reindex(index=all_dates, columns=valid_coins)
     open_df = open_df.reindex(index=all_dates, columns=valid_coins)
@@ -3069,18 +3203,30 @@ def load_hlp_oi_panel_from_disk(
                 vol_usd = 0.0
 
             ntl_raw = hlp_ntl_df.at[d_str, c]
-            ntl_val = 0.0 if (pd.isna(ntl_raw) or not math.isfinite(float(ntl_raw))) else float(ntl_raw)
+            ntl_val = 0.0 if pd.isna(ntl_raw) else float(ntl_raw)
             abs_raw = hlp_abs_df.at[d_str, c]
-            abs_val = abs(ntl_val) if (pd.isna(abs_raw) or not math.isfinite(float(abs_raw))) else max(abs(ntl_val), float(abs_raw))
+            if pd.isna(abs_raw):
+                abs_val = abs(ntl_val) if math.isfinite(ntl_val) else float("nan")
+            else:
+                abs_f = float(abs_raw)
+                abs_val = max(abs(ntl_val), abs_f) if (math.isfinite(ntl_val) and math.isfinite(abs_f)) else abs_f
 
+            # Absent liquidation row legitimately represents 0.0 liquidated; preserve Inf/negative for validation!
             liq_raw = liq_df.at[d_str, c]
-            liq_val = 0.0 if (pd.isna(liq_raw) or not math.isfinite(float(liq_raw)) or float(liq_raw) < 0.0) else float(liq_raw)
+            liq_val = 0.0 if pd.isna(liq_raw) else float(liq_raw)
 
             oi_raw = oi_df.at[d_str, c]
-            oi_val = 0.0 if (pd.isna(oi_raw) or not math.isfinite(float(oi_raw)) or float(oi_raw) < 0.0) else float(oi_raw)
+            oi_val = 0.0 if pd.isna(oi_raw) else float(oi_raw)
 
+            # NEVER coerce NaN / +/-Inf / missing funding prints to 0.0 before validation!
             fr_raw = fr_df.at[d_str, c]
-            fr_val = 0.0 if (pd.isna(fr_raw) or not math.isfinite(float(fr_raw))) else float(fr_raw)
+            if pd.isna(fr_raw):
+                fr_val: Optional[float] = None
+                funding_unknown = True
+            else:
+                fr_f = float(fr_raw)
+                fr_val = fr_f
+                funding_unknown = not math.isfinite(fr_f)
 
             o_raw = open_df.at[d_str, c]
             h_raw = high_df.at[d_str, c]
@@ -3098,6 +3244,7 @@ def load_hlp_oi_panel_from_disk(
                 daily_notional_liquidated=liq_val,
                 open_interest_usd=oi_val,
                 daily_funding_rate=fr_val,
+                funding_unknown=funding_unknown,
                 open=None if (pd.isna(o_raw) or not math.isfinite(float(o_raw))) else float(o_raw),
                 high=None if (pd.isna(h_raw) or not math.isfinite(float(h_raw))) else float(h_raw),
                 low=None if (pd.isna(l_raw) or not math.isfinite(float(l_raw))) else float(l_raw),
@@ -3116,6 +3263,7 @@ def load_hlp_oi_panel_from_disk(
             "date_end": all_dates[-1],
             "n_days": len(all_dates),
             "n_coins": len(valid_coins),
+            "min_history_days": int(min_history_days),
             "funding_divided_by_365": True,
         },
     )

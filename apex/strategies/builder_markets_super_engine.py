@@ -592,6 +592,7 @@ class BuilderBar:
 
     Intentionally permits dirty/NaN/Inf/split values on construction so pure
     guards and simulators can prove fail-closed quarantine without crashing.
+    Missing funding and depth default strictly to ``None`` (never fabricated).
     """
 
     date: str
@@ -603,7 +604,7 @@ class BuilderBar:
     low: float
     close: float
     volume_usd: float
-    funding_rate_daily: float = 0.00015  # ~5.48%/yr (GROUND_TRUTH.md §1.1 xyz baseline)
+    funding_rate_daily: Optional[float] = None
     rth_open: Optional[float] = None
     rth_close: Optional[float] = None
     rth_or_high: Optional[float] = None
@@ -611,7 +612,7 @@ class BuilderBar:
     offhours_return: Optional[float] = None
     is_weekend: bool = False
     is_rth_session: bool = True
-    available_depth_usd: float = 250_000.0
+    available_depth_usd: Optional[float] = None
     is_listed: bool = True
 
 
@@ -626,8 +627,10 @@ class BuilderMarketPanel:
     twin_pairs: Tuple[Tuple[str, str], ...]
     data_source: str = "OFFLINE_FIXTURE"
     is_live_data: bool = False
-    clock_skew_s: float = 0.0
-    data_age_hours: float = 1.0
+    clock_skew_s: Optional[float] = None
+    data_age_hours: Optional[float] = None
+    data_age_ms: Optional[int] = None
+    as_of_ts_ms: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not self.dates or not self.assets:
@@ -776,6 +779,7 @@ class BuilderMarketsConfig:
     # Freshness / Clock Fail-Closed Limits (GROUND_TRUTH.md §2)
     max_data_age_hours: float = 48.0
     max_clock_skew_s: float = 5.0
+    decision_delay_ms: int = 0
 
     def __post_init__(self) -> None:
         assert_paper_shadow_only(
@@ -811,6 +815,13 @@ class BuilderMarketsConfig:
         _require_positive(self.split_jump_threshold, "split_jump_threshold")
         _require_positive(self.max_data_age_hours, "max_data_age_hours")
         _require_non_negative(self.max_clock_skew_s, "max_clock_skew_s")
+        if (
+            isinstance(self.decision_delay_ms, bool)
+            or not isinstance(self.decision_delay_ms, int)
+            or self.decision_delay_ms < 0
+            or self.decision_delay_ms >= DAY_MS
+        ):
+            raise ValueError(f"decision_delay_ms must be an int in [0, {DAY_MS}), got {self.decision_delay_ms!r}")
 
     def replace(self, **overrides: Any) -> "BuilderMarketsConfig":
         """Create a validated copy with specified field overrides."""
@@ -872,8 +883,12 @@ def _match_split_ratio(price_ratio: float, tol: float) -> Optional[str]:
     return best_label
 
 
-def _is_bar_valid(bar: BuilderBar, prev_open_ts_ms: Optional[int]) -> Tuple[bool, str]:
-    """Validate finite OHLCV, positive prices, and strict timestamp monotonicity."""
+def _is_bar_valid(
+    bar: BuilderBar,
+    prev_open_ts_ms: Optional[int],
+    decision_ts_ms: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Validate finite OHLCV, positive prices, strict timestamp monotonicity & causal arrival."""
     if (
         isinstance(bar.open_ts_ms, bool)
         or isinstance(bar.close_ts_ms, bool)
@@ -887,6 +902,15 @@ def _is_bar_valid(bar: BuilderBar, prev_open_ts_ms: Optional[int]) -> Tuple[bool
         return False, "NON_POSITIVE_OR_INVERTED_BAR_WINDOW"
     if bar.arrival_ts_ms < bar.close_ts_ms:
         return False, "ARRIVAL_BEFORE_BAR_CLOSE"
+    eff_decision_ts_ms = bar.close_ts_ms if decision_ts_ms is None else decision_ts_ms
+    if (
+        isinstance(eff_decision_ts_ms, bool)
+        or not isinstance(eff_decision_ts_ms, int)
+        or eff_decision_ts_ms <= 0
+    ):
+        return False, "INVALID_DECISION_TIMESTAMP"
+    if bar.close_ts_ms > eff_decision_ts_ms or bar.arrival_ts_ms > eff_decision_ts_ms:
+        return False, "UNARRIVED_DATA"
     if prev_open_ts_ms is not None and bar.open_ts_ms <= prev_open_ts_ms:
         return False, "NON_MONOTONIC_TIMESTAMP"
     for field_name, val in (
@@ -901,8 +925,12 @@ def _is_bar_valid(bar: BuilderBar, prev_open_ts_ms: Optional[int]) -> Tuple[bool
         return False, "CROSSED_HIGH_LOW"
     if not _is_finite_real(bar.volume_usd) or float(bar.volume_usd) < 0.0:
         return False, "INVALID_VOLUME_USD"
-    if not _is_finite_real(bar.funding_rate_daily):
+    if bar.funding_rate_daily is not None and not _is_finite_real(bar.funding_rate_daily):
         return False, "INVALID_FUNDING_RATE"
+    if bar.available_depth_usd is not None and (
+        not _is_finite_real(bar.available_depth_usd) or float(bar.available_depth_usd) < 0.0
+    ):
+        return False, "INVALID_DEPTH_USD"
     return True, "OK"
 
 
@@ -923,6 +951,7 @@ class SplitGuardResult:
     quarantined_mask: Mapping[str, Tuple[bool, ...]]
     opening_blocked_mask: Mapping[str, Tuple[bool, ...]]
     quarantined_records: Tuple[QuarantinedBarRecord, ...]
+    bar_valid_mask: Mapping[str, Tuple[bool, ...]] = field(default_factory=dict)
 
 
 def run_corporate_action_split_guard(
@@ -934,7 +963,8 @@ def run_corporate_action_split_guard(
     """Detect & quarantine unadjusted stock-split / reverse-split jumps strictly causally.
 
     For each date index `t = 0 .. T-1` using ONLY data available at `<= t`:
-      1. Validates bar OHLCV & timestamp monotonicity; invalid bars fail closed.
+      1. Validates bar OHLCV, causal arrival (`arrival_ts_ms <= decision_ts_ms`),
+         and timestamp monotonicity; invalid or unarrived bars fail closed.
       2. Detects unadjusted corporate-action discontinuities:
            - `|r_raw| > split_jump_threshold` (default 35%), OR
            - price ratio matches a canonical forward/reverse split ratio within
@@ -963,6 +993,7 @@ def run_corporate_action_split_guard(
     raw_ret: Dict[str, List[float]] = {a: [0.0] * n_days for a in assets}
     q_mask: Dict[str, List[bool]] = {a: [False] * n_days for a in assets}
     blk_mask: Dict[str, List[bool]] = {a: [False] * n_days for a in assets}
+    valid_mask: Dict[str, List[bool]] = {a: [False] * n_days for a in assets}
 
     prev_raw_close: Dict[str, Optional[float]] = {a: None for a in assets}
     prev_open_ms: Dict[str, Optional[int]] = {a: None for a in assets}
@@ -971,6 +1002,7 @@ def run_corporate_action_split_guard(
     records: List[QuarantinedBarRecord] = []
 
     for t in range(n_days):
+        decision_ts_ms = _date_to_utc_ms(panel.dates[t]) + DAY_MS + cfg.decision_delay_ms
         # Pass A (strictly contemporaneous at bar `t`): validate & collect raw returns
         day_valid: Dict[str, bool] = {}
         day_valid_reason: Dict[str, str] = {}
@@ -985,9 +1017,10 @@ def run_corporate_action_split_guard(
                 day_raw_ret[a] = None
                 day_px_ratio[a] = None
                 continue
-            ok, reason = _is_bar_valid(bar, prev_open_ms[a])
+            ok, reason = _is_bar_valid(bar, prev_open_ms[a], decision_ts_ms=decision_ts_ms)
             day_valid[a] = ok
             day_valid_reason[a] = reason
+            valid_mask[a][t] = ok
             if ok and prev_raw_close[a] is not None and prev_raw_close[a] > 0.0:
                 ratio = float(bar.close) / float(prev_raw_close[a])
                 r_raw = ratio - 1.0
@@ -1133,6 +1166,7 @@ def run_corporate_action_split_guard(
         quarantined_mask={a: tuple(q_mask[a]) for a in assets},
         opening_blocked_mask={a: tuple(blk_mask[a]) for a in assets},
         quarantined_records=tuple(records),
+        bar_valid_mask={a: tuple(valid_mask[a]) for a in assets},
     )
 
 
@@ -1180,33 +1214,65 @@ def _compute_causal_liquidity_state(
     cfg: BuilderMarketsConfig,
     t: int,
 ) -> Dict[str, Dict[str, float]]:
-    """Compute strictly causal trailing 30d median USD volume rank, tiered slippage, and half-spread."""
+    """Compute strictly causal trailing 30d median USD volume rank, tiered slippage, and half-spread.
+
+    NEVER falls back to static or full-sample `meta.base_adv_usd`. When an asset
+    has zero valid arrived trailing volume observations `<= t`, it fails closed
+    with `med_usd_vol = 0.0` and conservative non-top10 Tier 3 friction.
+    """
+    decision_ts_ms = _date_to_utc_ms(panel.dates[t]) + DAY_MS + cfg.decision_delay_ms
     med_vols: Dict[str, float] = {}
+    has_trailing_vol: Dict[str, bool] = {}
     start_idx = max(0, t - 29)
     for a in panel.assets:
-        vols = [
-            float(panel.bars[a][k].volume_usd)
-            for k in range(start_idx, t + 1)
-            if _is_finite_real(panel.bars[a][k].volume_usd) and float(panel.bars[a][k].volume_usd) > 0.0
-        ]
-        med_vols[a] = _median(vols) if vols else float(panel.meta[a].base_adv_usd)
+        vols: List[float] = []
+        for k in range(start_idx, t + 1):
+            bk = panel.bars[a][k]
+            if not bk.is_listed:
+                continue
+            if (
+                isinstance(bk.arrival_ts_ms, bool)
+                or isinstance(bk.close_ts_ms, bool)
+                or not isinstance(bk.arrival_ts_ms, int)
+                or not isinstance(bk.close_ts_ms, int)
+                or bk.arrival_ts_ms < bk.close_ts_ms
+                or bk.arrival_ts_ms > decision_ts_ms
+                or bk.close_ts_ms > decision_ts_ms
+            ):
+                continue
+            if _is_finite_real(bk.volume_usd) and float(bk.volume_usd) > 0.0:
+                vols.append(float(bk.volume_usd))
+        has_trailing_vol[a] = bool(vols)
+        med_vols[a] = _median(vols) if vols else 0.0
 
-    # Deterministic descending rank (tie-break alphabetically by symbol)
-    ordered = sorted(panel.assets, key=lambda sym: (-med_vols[sym], sym))
+    # Rank ONLY assets with causal trailing volume (descending ADV, alphabetical tie-break);
+    # assets with empty trailing history receive conservative non-top10 Tier 3 rank.
+    observed_assets = [a for a in panel.assets if has_trailing_vol[a]]
+    ordered = sorted(observed_assets, key=lambda sym: (-med_vols[sym], sym))
     rank_map = {sym: idx + 1 for idx, sym in enumerate(ordered)}
+    fallback_rank = max(31, len(panel.assets) + 1)
 
     out: Dict[str, Dict[str, float]] = {}
     for a in panel.assets:
-        rk = rank_map[a]
-        if rk <= 10:
-            base_slip = cfg.slip_tier1_bp
-            base_hs = cfg.half_spread_tier1_bp
-        elif rk <= 30:
-            base_slip = cfg.slip_tier2_bp
-            base_hs = cfg.half_spread_tier2_bp
+        if has_trailing_vol[a]:
+            rk = rank_map[a]
+            if rk <= 10:
+                base_slip = cfg.slip_tier1_bp
+                base_hs = cfg.half_spread_tier1_bp
+                tier = 1.0
+            elif rk <= 30:
+                base_slip = cfg.slip_tier2_bp
+                base_hs = cfg.half_spread_tier2_bp
+                tier = 2.0
+            else:
+                base_slip = cfg.slip_tier3_bp
+                base_hs = cfg.half_spread_tier3_bp
+                tier = 3.0
         else:
+            rk = fallback_rank
             base_slip = cfg.slip_tier3_bp
             base_hs = cfg.half_spread_tier3_bp
+            tier = 3.0
 
         bar = panel.bars[a][t]
         is_off_hours = bool(bar.is_weekend or (not bar.is_rth_session))
@@ -1217,6 +1283,8 @@ def _compute_causal_liquidity_state(
 
         out[a] = {
             "rank": float(rk),
+            "liquidity_tier": tier,
+            "has_trailing_vol": 1.0 if has_trailing_vol[a] else 0.0,
             "med_usd_vol": med_vols[a],
             "fee_bp": fee_bp,
             "base_slip_bp": base_slip,
@@ -2045,12 +2113,25 @@ def simulate_builder_markets_engine(
     n_days = len(panel.dates)
 
     # Freshness & clock skew fail-closed guard (GROUND_TRUTH.md §2)
-    data_fresh_ok = (
-        _is_finite_real(panel.data_age_hours)
-        and float(panel.data_age_hours) <= cfg.max_data_age_hours
-        and _is_finite_real(panel.clock_skew_s)
-        and abs(float(panel.clock_skew_s)) <= cfg.max_clock_skew_s
+    eff_age_ms: Optional[int] = None
+    eff_age_h: Optional[float] = None
+    if panel.data_age_ms is not None and _is_finite_real(panel.data_age_ms):
+        eff_age_ms = int(round(float(panel.data_age_ms)))
+        eff_age_h = eff_age_ms / 3_600_000.0
+    elif panel.data_age_hours is not None and _is_finite_real(panel.data_age_hours):
+        eff_age_h = float(panel.data_age_hours)
+        eff_age_ms = int(round(eff_age_h * 3_600_000.0))
+
+    data_age_ok = (eff_age_h is not None) and (0.0 <= eff_age_h <= cfg.max_data_age_hours)
+    eff_clock_skew_s: Optional[float] = (
+        float(panel.clock_skew_s)
+        if (panel.clock_skew_s is not None and _is_finite_real(panel.clock_skew_s))
+        else None
     )
+    clock_skew_ok = (eff_clock_skew_s is not None) and (abs(eff_clock_skew_s) <= cfg.max_clock_skew_s)
+    data_fresh_ok = bool(data_age_ok and clock_skew_ok)
+    data_age_status = "UNKNOWN" if eff_age_h is None else ("OK" if data_age_ok else "STALE")
+    clock_skew_status = "UNKNOWN" if eff_clock_skew_s is None else ("OK" if clock_skew_ok else "EXCEEDED")
 
     # 1. Wave 16A Corporate-Action Split Guard
     guard = run_corporate_action_split_guard(panel, cfg, live=False)
@@ -2069,6 +2150,8 @@ def simulate_builder_markets_engine(
 
     held_w: Dict[str, float] = {a: 0.0 for a in assets}
     held_notional: Dict[str, float] = {a: 0.0 for a in assets}
+    pending_closes: Dict[str, float] = {}
+    pending_close_events: List[Dict[str, Any]] = []
     prev_sleeve_w: Dict[str, Dict[str, float]] = {
         s: {a: 0.0 for a in assets} for s in SLEEVE_NAMES
     }
@@ -2086,6 +2169,8 @@ def simulate_builder_markets_engine(
     total_unnetted_cost_usd = 0.0
     total_trades = 0
     partial_fill_count = 0
+    missing_funding_bars = 0
+    missing_depth_bars = 0
     rejection_counts: Dict[str, int] = {
         "minNotionalRejected": 0,
         "marketOrderNoLiquidityRejected": 0,
@@ -2115,13 +2200,22 @@ def simulate_builder_markets_engine(
         for a in assets:
             hn = held_notional[a]
             bar = panel.bars[a][t]
+            is_valid_t = bool(guard.bar_valid_mask[a][t]) if a in guard.bar_valid_mask else True
+            if bar.is_listed and bar.funding_rate_daily is None:
+                missing_funding_bars += 1
+            if bar.is_listed and bar.available_depth_usd is None:
+                missing_depth_bars += 1
             if guard.quarantined_mask[a][t] and abs(hn) > 0.0:
                 phantom_pnl_prevented_usd += abs(hn * guard.raw_returns[a][t])
             if abs(hn) > 0.0:
-                # Quarantined bar clean_return is strictly 0.0!
+                # Quarantined / unarrived bar clean_return is strictly 0.0!
                 bar_price_pnl_raw += hn * guard.clean_returns[a][t]
                 # Positive funding = LONG pays (`-hn * rate`), SHORT receives
-                f_rate = float(bar.funding_rate_daily) if _is_finite_real(bar.funding_rate_daily) else 0.0
+                f_rate = (
+                    float(bar.funding_rate_daily)
+                    if (is_valid_t and bar.funding_rate_daily is not None and _is_finite_real(bar.funding_rate_daily))
+                    else 0.0
+                )
                 bar_fund_pnl_raw -= hn * f_rate
 
         # Track standalone per-sleeve daily returns (held at t-1 -> return & funding at t)
@@ -2133,7 +2227,12 @@ def simulate_builder_markets_engine(
                 if abs(sw_prev) > 0.0:
                     s_price += sw_prev * guard.clean_returns[a][t]
                     bar = panel.bars[a][t]
-                    f_rate = float(bar.funding_rate_daily) if _is_finite_real(bar.funding_rate_daily) else 0.0
+                    is_valid_t = bool(guard.bar_valid_mask[a][t]) if a in guard.bar_valid_mask else True
+                    f_rate = (
+                        float(bar.funding_rate_daily)
+                        if (is_valid_t and bar.funding_rate_daily is not None and _is_finite_real(bar.funding_rate_daily))
+                        else 0.0
+                    )
                     s_fund -= sw_prev * f_rate
             # Compute standalone unnetted sleeve turnover & cost at bar `t`
             s_turn = 0.0
@@ -2166,6 +2265,20 @@ def simulate_builder_markets_engine(
         desired_w = _project_central_book_caps(
             combined_raw, held_w, panel, cfg, guard, t, is_weekend=is_wknd
         )
+
+        # Carry forward any pending closes/reductions from prior rejected/partial close bars
+        for a in assets:
+            if a not in pending_closes:
+                continue
+            pend_w = pending_closes[a]
+            cur_hw = held_w[a]
+            if abs(cur_hw) <= abs(pend_w) + 1e-12 and (abs(pend_w) <= 1e-12 or cur_hw * pend_w >= 0.0):
+                pending_closes.pop(a, None)
+                continue
+            if abs(pend_w) <= 1e-12:
+                desired_w[a] = 0.0
+            elif desired_w[a] * cur_hw < 0.0 or abs(desired_w[a]) > abs(pend_w) + 1e-12:
+                desired_w[a] = pend_w
 
         # --- C. No-Mid-Fill Execution with Tick Rounding, $10 Min, Depth & Impact ---
         mtm_equity = max(nav_start_f + bar_price_pnl_raw + bar_fund_pnl_raw, 1.0)
@@ -2205,11 +2318,22 @@ def simulate_builder_markets_engine(
                 continue
 
             bar = panel.bars[a][t]
-            px_mid = float(bar.close) if (_is_finite_real(bar.close) and float(bar.close) > 0.0) else 0.0
-            if px_mid <= 0.0:
+            is_valid_t = bool(guard.bar_valid_mask[a][t]) if a in guard.bar_valid_mask else True
+            px_mid = float(bar.close) if (is_valid_t and _is_finite_real(bar.close) and float(bar.close) > 0.0) else 0.0
+            if (not is_valid_t) or px_mid <= 0.0:
+                # Fail-closed: NEVER erase or zero out an existing holding on rejected close!
                 rejection_counts["iocCancelRejected"] += 1
-                if is_full_close:
-                    new_exec_w[a] = 0.0
+                if is_reduction or is_full_close:
+                    clean_tgt = 0.0 if is_full_close else tgt_w
+                    pending_closes[a] = clean_tgt
+                    pending_close_events.append({
+                        "date": d_str,
+                        "bar_idx": int(t),
+                        "asset": a,
+                        "held_weight": _clean_float(cur_w, 6),
+                        "target_weight": _clean_float(clean_tgt, 6),
+                        "reason": "INVALID_OR_UNARRIVED_QUOTE",
+                    })
                 continue
 
             # Hard pre-execution headroom check against live executed partner/gross weights
@@ -2229,26 +2353,52 @@ def simulate_builder_markets_engine(
 
             avail_depth = (
                 float(bar.available_depth_usd)
-                if (_is_finite_real(bar.available_depth_usd) and float(bar.available_depth_usd) > 0.0)
+                if (
+                    bar.available_depth_usd is not None
+                    and _is_finite_real(bar.available_depth_usd)
+                    and float(bar.available_depth_usd) > 0.0
+                )
                 else 0.0
             )
+            is_depth_capped = False
             if avail_depth <= 0.0:
                 rejection_counts["marketOrderNoLiquidityRejected"] += 1
-                if not is_reduction:
-                    continue
-                fill_frac = 0.0
+                if is_reduction or is_full_close:
+                    clean_tgt = 0.0 if is_full_close else tgt_w
+                    pending_closes[a] = clean_tgt
+                    pending_close_events.append({
+                        "date": d_str,
+                        "bar_idx": int(t),
+                        "asset": a,
+                        "held_weight": _clean_float(cur_w, 6),
+                        "target_weight": _clean_float(clean_tgt, 6),
+                        "reason": "UNKNOWN_OR_ZERO_DEPTH",
+                    })
+                continue
             else:
                 req_usd = abs(dw) * mtm_equity
                 max_depth_usd = avail_depth if (is_reduction or is_full_close) else (cfg.max_depth_participation * avail_depth)
                 if req_usd > max_depth_usd:
                     fill_usd = max_depth_usd
                     partial_fill_count += 1
+                    is_depth_capped = True
                 else:
                     fill_usd = req_usd
 
                 # $10 minimum notional (never blocks full reduce-only close!)
                 if fill_usd < cfg.min_order_usd and not (is_full_close and fill_usd >= req_usd - 1e-9):
                     rejection_counts["minNotionalRejected"] += 1
+                    if is_reduction or is_full_close:
+                        clean_tgt = 0.0 if is_full_close else tgt_w
+                        pending_closes[a] = clean_tgt
+                        pending_close_events.append({
+                            "date": d_str,
+                            "bar_idx": int(t),
+                            "asset": a,
+                            "held_weight": _clean_float(cur_w, 6),
+                            "target_weight": _clean_float(clean_tgt, 6),
+                            "reason": "MIN_NOTIONAL_PARTIAL_REDUCTION_PENDING",
+                        })
                     continue
                 fill_frac = min(1.0, fill_usd / max(req_usd, _EPS))
 
@@ -2287,6 +2437,24 @@ def simulate_builder_markets_engine(
             new_exec_w[a] = 0.0 if abs(new_w) < 1e-12 else new_w
             total_netted_turnover += abs(actual_dw)
             total_trades += 1
+
+            if (is_reduction or is_full_close) and is_depth_capped:
+                clean_tgt = 0.0 if is_full_close else tgt_w
+                pending_closes[a] = clean_tgt
+                pending_close_events.append({
+                    "date": d_str,
+                    "bar_idx": int(t),
+                    "asset": a,
+                    "held_weight": _clean_float(new_exec_w[a], 6),
+                    "target_weight": _clean_float(clean_tgt, 6),
+                    "reason": "PARTIAL_DEPTH_REDUCTION_PENDING",
+                })
+            elif a in pending_closes:
+                pend_t = pending_closes[a]
+                if abs(new_exec_w[a]) <= abs(pend_t) + 1e-12 and (
+                    abs(pend_t) <= 1e-12 or new_exec_w[a] * pend_t >= 0.0
+                ):
+                    pending_closes.pop(a, None)
 
         # --- D. Exact Decimal (`ROUND_HALF_UP`) NAV Ledger Update ---
         d_price = _dec_cents(bar_price_pnl_raw)
@@ -2394,6 +2562,16 @@ def simulate_builder_markets_engine(
         "data_source": panel.data_source,
         "is_live_data": bool(panel.is_live_data),
         "data_freshness_ok": bool(data_fresh_ok),
+        "data_age_ms": eff_age_ms,
+        "data_age_hours": None if eff_age_h is None else _clean_float(eff_age_h, 6),
+        "data_age_status": data_age_status,
+        "clock_skew_s": None if eff_clock_skew_s is None else _clean_float(eff_clock_skew_s, 6),
+        "clock_skew_status": clock_skew_status,
+        "missing_funding_bars": int(missing_funding_bars),
+        "missing_depth_bars": int(missing_depth_bars),
+        "pending_closes": {a: _clean_float(w, 6) for a, w in sorted(pending_closes.items())},
+        "pending_close_count": len(pending_close_events),
+        "pending_close_events": pending_close_events,
         "fee_mode": cfg.fee_mode,
         "cost_mult": _clean_float(cfg.cost_mult, 4),
         "n_days": int(n_days),
@@ -2606,8 +2784,19 @@ def run_builder_capacity_scaling(
     ann_turn = float(base_sim["central_book_netting"]["annual_netted_turnover"])
     daily_turn = ann_turn / DAYS_PER_YEAR
     # Conservative builder effective ADV (aggregate top builder daily liquidity across active book)
-    eff_adv_usd = math.fsum(float(panel.meta[a].base_adv_usd) for a in panel.assets) * 0.45
-    eff_adv_usd = max(eff_adv_usd, 1_000_000.0)
+    meta_adv_sum = math.fsum(float(panel.meta[a].base_adv_usd) for a in panel.assets)
+    if meta_adv_sum <= 0.0:
+        obs_advs: List[float] = []
+        for a in panel.assets:
+            vols = [
+                float(b.volume_usd)
+                for b in panel.bars[a]
+                if b.is_listed and _is_finite_real(b.volume_usd) and float(b.volume_usd) > 0.0
+            ]
+            if vols:
+                obs_advs.append(_median(vols))
+        meta_adv_sum = math.fsum(obs_advs)
+    eff_adv_usd = max(meta_adv_sum * 0.45, 1_000_000.0)
     avg_daily_vol = 0.022
 
     def _scaled_metrics(aum_usd: float) -> Tuple[float, float, float, float]:
@@ -2745,7 +2934,11 @@ def verify_builder_lookahead_invariance(
                     offhours_return=rng.uniform(-0.05, 0.05),
                     is_weekend=slot.is_weekend,
                     is_rth_session=slot.is_rth_session,
-                    available_depth_usd=max(5_000.0, float(shuf_b.available_depth_usd) * rng.uniform(0.3, 2.5)),
+                    available_depth_usd=(
+                        None
+                        if shuf_b.available_depth_usd is None
+                        else max(5_000.0, float(shuf_b.available_depth_usd) * rng.uniform(0.3, 2.5))
+                    ),
                 )
             )
         mutated_bars[a] = tuple(prefix + new_tail)
@@ -2760,6 +2953,8 @@ def verify_builder_lookahead_invariance(
         is_live_data=panel.is_live_data,
         clock_skew_s=panel.clock_skew_s,
         data_age_hours=panel.data_age_hours,
+        data_age_ms=panel.data_age_ms,
+        as_of_ts_ms=panel.as_of_ts_ms,
     )
 
     base_guard = run_corporate_action_split_guard(panel, cfg, live=False)
@@ -2959,7 +3154,12 @@ def run_builder_seven_crisis_stress(
     survival_dd_limit: float = 0.22,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Replay all 7 mandatory crypto/TradFi crises including off-hours equity gap & liquidity dry-up."""
+    """Run parametric synthetic 7-crisis stress scenarios (off-hours equity gap & liquidity dry-up).
+
+    Explicitly tagged ``is_synthetic_stress=True`` and ``historical_replay_verified=False``
+    because crisis drawdowns are computed from parametric stress shocks rather than
+    historical exchange tape replay.
+    """
     assert_paper_shadow_only(live=live)
     cfg = config or BuilderMarketsConfig()
 
@@ -3014,6 +3214,8 @@ def run_builder_seven_crisis_stress(
             "crisis_date": sc.crisis_date,
             "scenario_id": sc.scenario_id,
             "label": sc.label,
+            "is_synthetic_stress": True,
+            "historical_replay_verified": False,
             "weekend_liquidity_mult": _clean_float(sc.weekend_liquidity_mult, 2),
             "unguarded_drawdown": _clean_float(unguarded_dd, 6),
             "guarded_drawdown": _clean_float(guarded_dd, 6),
@@ -3021,6 +3223,9 @@ def run_builder_seven_crisis_stress(
         })
 
     return to_json_safe({
+        "is_synthetic_stress": True,
+        "historical_replay_verified": False,
+        "stress_methodology": "PARAMETRIC_SYNTHETIC_CRISIS_SHOCK",
         "survival_dd_limit": _clean_float(survival_dd_limit, 4),
         "survived_count": int(survived_count),
         "total_scenarios": len(rows),
@@ -3046,6 +3251,8 @@ def _slice_panel(panel: BuilderMarketPanel, end_exclusive: int) -> BuilderMarket
         is_live_data=panel.is_live_data,
         clock_skew_s=panel.clock_skew_s,
         data_age_hours=panel.data_age_hours,
+        data_age_ms=panel.data_age_ms,
+        as_of_ts_ms=panel.as_of_ts_ms,
     )
 
 
@@ -3304,7 +3511,7 @@ def build_builder_fixture_panel(
         is_wknd = wd in (5, 6)
         open_ms = _date_to_utc_ms(d_str)
         close_ms = open_ms + DAY_MS
-        arrival_ms = close_ms + 350
+        arrival_ms = close_ms
 
         # Common daily macro factors
         f_eq = rng.gauss(0.0002, 0.010)
@@ -3494,6 +3701,7 @@ def build_builder_fixture_panel(
         is_live_data=False,
         clock_skew_s=0.0,
         data_age_hours=1.0,
+        data_age_ms=3_600_000,
     )
 
 
@@ -3503,6 +3711,7 @@ def load_builder_panel_from_disk(
     as_of_utc: Optional[str] = None,
     min_bars: int = 20,
     max_assets: Optional[int] = None,
+    clock_skew_s: Optional[float] = None,
 ) -> BuilderMarketPanel:
     """Isolated I/O loader for real on-disk `data/hl/xyz/d1/*.parquet` & `data/binance_tradfi/*.parquet`.
 
@@ -3510,6 +3719,15 @@ def load_builder_panel_from_disk(
     signal/simulation code stays 100% pure Python stdlib.
     Enforces closed-bar-only filtering (`bar_open + 1 day <= as_of_utc`) when
     `as_of_utc` is supplied and deduplicates repeated timestamps (`keep='last'`).
+
+    Causality & telemetry honesty guarantees:
+      - NEVER ranks or filters markets by full-sample median ADV (`max_assets`
+        sorts strictly by canonical asset symbol; `base_adv_usd` stays `0.0`).
+      - NEVER manufactures synthetic `0.00015` funding, `$25,000` depth, `1h`
+        data age, or `0.0` clock skew when source files are absent; preserves
+        `None` so downstream simulation fails closed honestly.
+      - Computes actual `data_age_ms` / `data_age_hours` strictly from observed
+        timestamps when `as_of_utc` is provided.
     """
     import pandas as pd  # Strictly isolated lazy import inside disk loader
 
@@ -3525,9 +3743,11 @@ def load_builder_panel_from_disk(
         )
 
     cutoff_ts: Optional[Any] = None
+    as_of_ts_ms: Optional[int] = None
     if as_of_utc is not None:
         ts_val = pd.Timestamp(as_of_utc)
         cutoff_ts = ts_val.tz_convert("UTC").tz_localize(None) if ts_val.tzinfo is not None else ts_val
+        as_of_ts_ms = int(round(cutoff_ts.tz_localize("UTC").timestamp() * 1000.0))
 
     # Parse optional universe.json for growthMode / isolated-only / maxLeverage metadata
     universe_meta: Dict[str, Dict[str, Any]] = {}
@@ -3594,8 +3814,6 @@ def load_builder_panel_from_disk(
                 or canon in ISOLATED_ONLY_DEFAULTS
             )
             max_lev = float(uinfo.get("maxLeverage", 3.0 if iso_on else 5.0))
-            usd_series = (df["v"].astype(float) * df["c"].astype(float)).dropna()
-            med_adv = float(usd_series.median()) if len(usd_series) else 1_000_000.0
             meta_map[canon] = BuilderAssetMeta(
                 symbol=canon,
                 dex=dex,
@@ -3604,7 +3822,7 @@ def load_builder_panel_from_disk(
                 growth_mode=bool(growth_on),
                 isolated_only=iso_on,
                 max_leverage=max(1.0, max_lev),
-                base_adv_usd=max(10_000.0, med_adv),
+                base_adv_usd=0.0,
             )
 
     # 2. Load Binance TradFi hourly candles -> causal closed UTC daily OHLCV
@@ -3631,14 +3849,13 @@ def load_builder_panel_from_disk(
                 "h": grp["close"].max().astype(float),
                 "l": grp["close"].min().astype(float),
                 "c": grp["close"].last().astype(float),
-                "v_usd": grp[qvol_col].sum().astype(float) if qvol_col else pd.Series(5_000_000.0, index=grp["close"].first().index),
+                "v_usd": grp[qvol_col].sum().astype(float) if qvol_col else pd.Series(0.0, index=grp["close"].first().index),
             })
             if cutoff_ts is not None:
                 daily_df = daily_df[daily_df.index + pd.Timedelta(days=1) <= cutoff_ts]
             if len(daily_df) < min_bars:
                 continue
             frames[canon] = daily_df
-            med_adv = float(daily_df["v_usd"].median()) if len(daily_df) else 5_000_000.0
             meta_map[canon] = BuilderAssetMeta(
                 symbol=canon,
                 dex="binance_tradfi",
@@ -3647,21 +3864,18 @@ def load_builder_panel_from_disk(
                 growth_mode=False,
                 isolated_only=False,
                 max_leverage=10.0,
-                base_adv_usd=max(50_000.0, med_adv),
+                base_adv_usd=0.0,
             )
 
     if not frames:
         raise ValueError(f"No valid builder parquet series with >= {min_bars} bars found under {root_path}")
 
-    # Optional asset cap (always prioritizing canonical twin & core builder names)
+    # Deterministic market selection strictly by canonical asset symbol (ZERO peeking at future volumes!)
     selected_assets = sorted(frames.keys())
     if max_assets is not None and len(selected_assets) > max_assets:
-        priority = {s for pair in CANONICAL_TWIN_PAIRS for s in pair}
-        selected_assets = sorted(
-            selected_assets,
-            key=lambda s: (0 if s in priority else 1, -meta_map[s].base_adv_usd, s),
-        )[:max_assets]
-        selected_assets.sort()
+        selected_assets = selected_assets[: max(0, int(max_assets))]
+    if not selected_assets:
+        raise ValueError("max_assets selected zero markets")
 
     # Build aligned sorted calendar index across selected assets
     all_dates_set = set()
@@ -3674,11 +3888,11 @@ def load_builder_panel_from_disk(
         df = frames[a]
         f_ser = fund_frames.get(a)
         df_by_day = {ts.strftime("%Y-%m-%d"): row for ts, row in df.iterrows()}
-        f_by_day = (
-            {ts.strftime("%Y-%m-%d"): float(val) for ts, val in f_ser.dropna().items()}
-            if f_ser is not None
-            else {}
-        )
+        f_by_day: Dict[str, float] = {}
+        if f_ser is not None:
+            for ts, val in f_ser.items():
+                if not pd.isna(val):
+                    f_by_day[ts.strftime("%Y-%m-%d")] = float(val)
         seq: List[BuilderBar] = []
         last_px: Optional[float] = None
         for d_str in dates:
@@ -3693,15 +3907,21 @@ def load_builder_panel_from_disk(
                 l_px = float(row["l"])
                 c_px = float(row["c"])
                 v_usd = float(row["v_usd"]) if "v_usd" in row else max(0.0, float(row["v"]) * c_px)
-                f_rate = f_by_day.get(d_str, 0.00015)
+                # Preserve None when funding file/date is absent (NEVER fabricate 0.00015!)
+                f_rate: Optional[float] = f_by_day.get(d_str, None)
                 last_px = c_px if math.isfinite(c_px) and c_px > 0.0 else last_px
-                depth_usd = max(25_000.0, (0.04 if is_wknd else 0.10) * max(v_usd, 100_000.0))
+                # Preserve None when book depth source is absent (NEVER fabricate $25,000!)
+                depth_usd: Optional[float] = None
+                for d_col in ("available_depth_usd", "depth_usd"):
+                    if d_col in row and not pd.isna(row[d_col]):
+                        depth_usd = float(row[d_col])
+                        break
                 seq.append(
                     BuilderBar(
                         date=d_str,
                         open_ts_ms=open_ms,
                         close_ts_ms=close_ms,
-                        arrival_ts_ms=close_ms + 500,
+                        arrival_ts_ms=close_ms,
                         open=o_px,
                         high=h_px,
                         low=l_px,
@@ -3715,7 +3935,7 @@ def load_builder_panel_from_disk(
                 )
             else:
                 # Missing bar before listing (`last_px is None`) -> mark `is_listed=False`;
-                # mid-history gap after listing carries last close with 0 depth (fail-closed)
+                # mid-history gap after listing carries last close with unknown/None depth (fail-closed)
                 is_listed_now = last_px is not None
                 fill_px = last_px if last_px is not None else 0.0
                 seq.append(
@@ -3723,16 +3943,16 @@ def load_builder_panel_from_disk(
                         date=d_str,
                         open_ts_ms=open_ms,
                         close_ts_ms=close_ms,
-                        arrival_ts_ms=close_ms + 500,
+                        arrival_ts_ms=close_ms,
                         open=fill_px,
                         high=fill_px,
                         low=fill_px,
                         close=fill_px,
                         volume_usd=0.0,
-                        funding_rate_daily=0.0,
+                        funding_rate_daily=None,
                         is_weekend=is_wknd,
                         is_rth_session=not is_wknd,
-                        available_depth_usd=0.0,
+                        available_depth_usd=None,
                         is_listed=is_listed_now,
                     )
                 )
@@ -3758,6 +3978,15 @@ def load_builder_panel_from_disk(
                             active_twins.append((other, xyz_sym))
                             seen_pairs.add(key)
 
+    # Compute actual data_age_ms strictly from observed timestamps when as_of_utc is supplied;
+    # otherwise preserve None (UNKNOWN) rather than manufacturing synthetic 1h age or 0s clock skew.
+    obs_data_age_ms: Optional[int] = None
+    obs_data_age_hours: Optional[float] = None
+    if as_of_ts_ms is not None and dates:
+        latest_obs_close_ms = _date_to_utc_ms(dates[-1]) + DAY_MS
+        obs_data_age_ms = int(as_of_ts_ms - latest_obs_close_ms)
+        obs_data_age_hours = float(obs_data_age_ms) / 3_600_000.0
+
     return BuilderMarketPanel(
         dates=dates,
         assets=tuple(selected_assets),
@@ -3766,8 +3995,10 @@ def load_builder_panel_from_disk(
         twin_pairs=tuple(active_twins),
         data_source=f"DISK_PARQUET:{root_path.name}",
         is_live_data=False,
-        clock_skew_s=0.0,
-        data_age_hours=1.0,
+        clock_skew_s=clock_skew_s,
+        data_age_hours=obs_data_age_hours,
+        data_age_ms=obs_data_age_ms,
+        as_of_ts_ms=as_of_ts_ms,
     )
 
 

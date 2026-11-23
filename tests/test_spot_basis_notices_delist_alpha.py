@@ -66,6 +66,8 @@ def _make_custom_panel(
     notices: tuple[ExchangeNoticeEvent, ...] = (),
     data_age_hours: float = 1.0,
     clock_skew_s: float = 0.0,
+    data_arrival_lag_ms: int = 0,
+    bar_arrival_ts_ms: tuple[int, ...] | None = None,
 ) -> SpotBasisNoticesPanel:
     start = datetime(2025, 3, 1, tzinfo=timezone.utc)
     dates = tuple((start + timedelta(days=t)).strftime("%Y-%m-%d") for t in range(n_days))
@@ -95,8 +97,10 @@ def _make_custom_panel(
         spot_half_spread_bp=_fill(spot_hs, 2.5),
         notices=notices,
         btc_symbol="BTCUSDT",
+        data_arrival_lag_ms=data_arrival_lag_ms,
         data_age_hours=data_age_hours,
         clock_skew_s=clock_skew_s,
+        bar_arrival_ts_ms=bar_arrival_ts_ms,
     )
 
 
@@ -980,3 +984,241 @@ def test_math_primitives_edge_cases() -> None:
         effective_adv_usd=25_000_000.0,
     )
     assert len(cap["tiers"]) == len(DEFAULT_AUM_TIERS_USD)
+
+
+# ---------------------------------------------------------------------------
+# 11. Adversarial Audit W17-B Regressions: Strict Arrival Gate, Zero-Liquidity
+#     Rejection & Authentic Unmatched-Leg Volume-Capped Fills
+# ---------------------------------------------------------------------------
+def test_strict_causal_arrival_gate_zero_tolerance_and_no_unarrived_fills() -> None:
+    n_days = 35
+    base_kwargs = dict(
+        n_days=n_days,
+        coins=("BTCUSDT", "CARRYUSDT"),
+        perp_close={"BTCUSDT": [100.0] * n_days, "CARRYUSDT": [100.80] * n_days},
+        spot_close={"BTCUSDT": [100.0] * n_days, "CARRYUSDT": [100.00] * n_days},
+        daily_funding={"BTCUSDT": [0.0] * n_days, "CARRYUSDT": [0.0025] * n_days},
+    )
+    cfg = SpotBasisNoticesConfig(
+        enable_delisting_event=False,
+        enable_listing_leverage_event=False,
+        carry_cost_hurdle_mult=1.2,
+    )
+
+    # Sanity: on-time bars (data_arrival_lag_ms=0) actively trade
+    panel_ontime = _make_custom_panel(**base_kwargs, data_arrival_lag_ms=0)
+    targets_ontime = sbnd._generate_causal_sleeve_targets(panel_ontime, cfg)
+    sim_ontime = simulate_spot_basis_notices_engine(panel_ontime, cfg, starting_capital_usd=100_000.0)
+    assert sim_ontime["diagnostics"]["total_trades"] > 0
+    assert sim_ontime["diagnostics"]["arrival_gate_blocked_bars"] == 0
+
+    # Even +1 ms or +30_000 ms (previously bypassed by +60_000 ms tolerance!) MUST fail closed
+    for lag_ms in (1, 30_000, 60_000):
+        panel_late = _make_custom_panel(**base_kwargs, data_arrival_lag_ms=lag_ms)
+        tgts_late = sbnd._generate_causal_sleeve_targets(panel_late, cfg)
+        assert tgts_late["diagnostics"]["arrival_gate_blocked_bars"] == n_days
+        assert all(d == {} for d in tgts_late["s1_spot"])
+        assert all(d == {} for d in tgts_late["s1_perp"])
+
+        sim_late = simulate_spot_basis_notices_engine(panel_late, cfg, starting_capital_usd=100_000.0)
+        assert sim_late["diagnostics"]["total_trades"] == 0
+        assert sim_late["diagnostics"]["exec_arrival_gate_skips"] == n_days
+        assert sim_late["nav_accounting"]["net_pnl_usd_str"] == "0.00"
+        assert sim_late["nav_accounting"]["conservation_residual_usd_str"] == "0.00"
+
+        # Even if precomputed non-empty targets are supplied, unarrived bars CANNOT drive a fill
+        sim_precomp = simulate_spot_basis_notices_engine(
+            panel_late,
+            cfg,
+            starting_capital_usd=100_000.0,
+            _precomputed_targets=targets_ontime,
+        )
+        assert sim_precomp["diagnostics"]["total_trades"] == 0
+        assert sim_precomp["diagnostics"]["exec_arrival_gate_skips"] == n_days
+
+    # Single delayed bar via bar_arrival_ts_ms: bar 10 arrives +5s late -> blocked at bar 10 only
+    arr_ts = list(panel_ontime.bar_close_ts_ms)
+    arr_ts[10] = panel_ontime.bar_close_ts_ms[10] + 5_000
+    panel_one_late = _make_custom_panel(**base_kwargs, bar_arrival_ts_ms=tuple(arr_ts))
+    tgts_one = sbnd._generate_causal_sleeve_targets(panel_one_late, cfg)
+    assert tgts_one["diagnostics"]["arrival_gate_blocked_bars"] == 1
+    assert tgts_one["s1_spot"][10] == {}
+    assert tgts_one["s1_perp"][10] == {}
+
+    # Arrival preceding bar close violates causality and raises ValueError
+    bad_arr = list(panel_ontime.bar_close_ts_ms)
+    bad_arr[5] = panel_ontime.bar_close_ts_ms[5] - 1
+    with pytest.raises(ValueError, match="bar_arrival_ts_ms"):
+        _make_custom_panel(**base_kwargs, bar_arrival_ts_ms=tuple(bad_arr))
+
+
+def test_zero_missing_or_nonfinite_quote_volume_rejects_openings_and_allows_reductions() -> None:
+    nav = 100_000.0
+    for bad_qvol in (0.0, None, float("nan"), float("-inf"), float("inf"), -500.0):
+        # 1) New opening ($1,000 = 0.01 weight) MUST be rejected on non-executable liquidity
+        held_open, tr_open, pf_open, _ = sbnd._apply_order_execution_realism(
+            prev_held={},
+            target={"ETHUSDT": 0.01},
+            nav_usd=nav,
+            qvol_map={"ETHUSDT": (bad_qvol,)},
+            px_map={"ETHUSDT": (3_000.0,)},
+            t_exec=0,
+            min_order_usd=10.0,
+            max_daily_pov=0.05,
+        )
+        assert held_open == {}
+        assert tr_open == {}
+        assert pf_open == 0
+
+        # 2) Risk increase (0.02 -> 0.05) MUST be rejected on non-executable liquidity
+        held_inc, tr_inc, _, _ = sbnd._apply_order_execution_realism(
+            prev_held={"ETHUSDT": 0.02},
+            target={"ETHUSDT": 0.05},
+            nav_usd=nav,
+            qvol_map={"ETHUSDT": (bad_qvol,)},
+            px_map={"ETHUSDT": (3_000.0,)},
+            t_exec=0,
+            min_order_usd=10.0,
+            max_daily_pov=0.05,
+        )
+        assert held_inc == {"ETHUSDT": pytest.approx(0.02)}
+        assert tr_inc == {}
+
+        # 3) Sign flip (0.02 -> -0.03) MUST NOT open opposite leg; permits ONLY risk-reducing close to 0
+        held_flip, tr_flip, _, _ = sbnd._apply_order_execution_realism(
+            prev_held={"ETHUSDT": 0.02},
+            target={"ETHUSDT": -0.03},
+            nav_usd=nav,
+            qvol_map={"ETHUSDT": (bad_qvol,)},
+            px_map={"ETHUSDT": (3_000.0,)},
+            t_exec=0,
+            min_order_usd=10.0,
+            max_daily_pov=0.05,
+        )
+        assert held_flip == {}
+        assert tr_flip["ETHUSDT"] == pytest.approx(-0.02)
+
+        # 4) Pure risk-reducing close (0.02 -> 0.0) REMAINS permitted
+        held_close, tr_close, _, _ = sbnd._apply_order_execution_realism(
+            prev_held={"ETHUSDT": 0.02},
+            target={},
+            nav_usd=nav,
+            qvol_map={"ETHUSDT": (bad_qvol,)},
+            px_map={"ETHUSDT": (3_000.0,)},
+            t_exec=0,
+            min_order_usd=10.0,
+            max_daily_pov=0.05,
+        )
+        assert held_close == {}
+        assert tr_close["ETHUSDT"] == pytest.approx(-0.02)
+
+    # 5) Thin positive quote volume ($20,000 @ 5% POV = $1,000 open cap, $3,000 urgent close cap)
+    held_thin_open, tr_thin_open, pf_thin_open, _ = sbnd._apply_order_execution_realism(
+        prev_held={},
+        target={"ETHUSDT": 0.05},
+        nav_usd=nav,
+        qvol_map={"ETHUSDT": (20_000.0,)},
+        px_map={"ETHUSDT": (3_000.0,)},
+        t_exec=0,
+        min_order_usd=10.0,
+        max_daily_pov=0.05,
+    )
+    assert pf_thin_open == 1
+    assert held_thin_open["ETHUSDT"] == pytest.approx(0.01)
+    assert tr_thin_open["ETHUSDT"] == pytest.approx(0.01)
+
+    held_thin_close, tr_thin_close, pf_thin_close, _ = sbnd._apply_order_execution_realism(
+        prev_held={"ETHUSDT": 0.05},
+        target={},
+        nav_usd=nav,
+        qvol_map={"ETHUSDT": (20_000.0,)},
+        px_map={"ETHUSDT": (3_000.0,)},
+        t_exec=0,
+        min_order_usd=10.0,
+        max_daily_pov=0.05,
+    )
+    assert pf_thin_close == 1
+    assert tr_thin_close["ETHUSDT"] == pytest.approx(-0.03)
+    assert held_thin_close["ETHUSDT"] == pytest.approx(0.02)
+
+
+def test_pair_execution_preserves_thin_leg_fill_and_carries_unhedged_residual() -> None:
+    n_days = 12
+    # Construct a controlled panel where spot is thin on day 2 (opening) and day 5 (exiting),
+    # while perp is deep. Precomputed targets request +0.05 spot / -0.05 perp on days 2..4, then 0 on day 5+.
+    spot_px = [100.0] * n_days
+    perp_px = [100.0] * n_days
+    # Day 3 rally (+10% on BOTH spot & perp) exposes any carried unhedged residual to directional PnL!
+    for k in range(3, n_days):
+        spot_px[k] = 110.0
+        perp_px[k] = 110.0
+
+    # Day 2 spot_qvol = $20,000 @ 5% POV -> max spot open = $1,000 = +0.01 weight (while perp opens -0.05!)
+    # Day 5 spot_qvol = $5,000 @ 3x*5% POV -> max spot close = $750 (~0.0075 weight), while perp closes full 0.0!
+    spot_qv = [20_000_000.0] * n_days
+    spot_qv[2] = 20_000.0
+    spot_qv[5] = 5_000.0
+
+    panel = _make_custom_panel(
+        n_days=n_days,
+        coins=("BTCUSDT", "THINUSDT"),
+        perp_close={"BTCUSDT": [50_000.0] * n_days, "THINUSDT": perp_px},
+        spot_close={"BTCUSDT": [50_000.0] * n_days, "THINUSDT": spot_px},
+        perp_qvol={"BTCUSDT": [1e9] * n_days, "THINUSDT": [20_000_000.0] * n_days},
+        spot_qvol={"BTCUSDT": [1e9] * n_days, "THINUSDT": spot_qv},
+        daily_funding={"BTCUSDT": [0.0] * n_days, "THINUSDT": [0.0] * n_days},
+    )
+    cfg = SpotBasisNoticesConfig(
+        enable_delisting_event=False,
+        enable_listing_leverage_event=False,
+        max_daily_pov=0.05,
+    )
+    pre_targets = {
+        "s1_spot": [({"THINUSDT": 0.05} if 2 <= t <= 4 else {}) for t in range(n_days)],
+        "s1_perp": [({"THINUSDT": -0.05} if 2 <= t <= 4 else {}) for t in range(n_days)],
+        "s2_perp": [{} for _ in range(n_days)],
+        "s3_perp": [{} for _ in range(n_days)],
+        "daily_top10": [frozenset({"BTCUSDT"}) for _ in range(n_days)],
+        "freshness_ok": True,
+        "diagnostics": {
+            "scale_rejected_coin_days": 0,
+            "carry_cost_gated_decisions": 0,
+            "delist_squeeze_stops": 0,
+            "arrival_gate_blocked_bars": 0,
+            "delist_events_triggered": 0,
+            "listing_events_triggered": 0,
+            "leverage_events_triggered": 0,
+            "avg_eligible_overlap_coins": 2.0,
+            "max_eligible_overlap_coins": 2,
+            "visible_notices_by_type": {},
+        },
+    }
+
+    sim = simulate_spot_basis_notices_engine(
+        panel,
+        cfg,
+        starting_capital_usd=100_000.0,
+        _precomputed_targets=pre_targets,
+    )
+    trace = sim["_prefix_trace"]
+
+    # Day 2: spot leg MUST stay strictly volume-capped at +0.01 ($1,000 <= 5% of $20,000),
+    # while perp fills full -0.05 (NOT overwritten to match spot!)
+    assert trace[2]["s1"]["THINUSDT"] == pytest.approx(0.01, abs=1e-6)
+    assert trace[2]["s1p"]["THINUSDT"] == pytest.approx(-0.05, abs=1e-6)
+
+    # Day 3: +10% move on net -0.04 unhedged short residual MUST realize genuine directional loss (~-0.4%)!
+    assert sim["daily_net_returns"][3] < -0.003
+
+    # Day 5 exit: perp closes completely to 0.0, while thin spot ($5,000 qvol @ 15% urgent POV = $750)
+    # MUST NOT be overwritten to 0.0 — residual spot exposure is carried explicitly into day 6!
+    assert "THINUSDT" not in trace[5]["s1p"]
+    assert trace[5]["s1"]["THINUSDT"] > 0.03
+    assert trace[5]["s1"]["THINUSDT"] < 0.05
+
+    # Explicit residual diagnostics & exact $0.00 Decimal NAV conservation
+    assert sim["diagnostics"]["max_carry_delta_imbalance"] > 0.035
+    assert sim["diagnostics"]["unhedged_carry_bar_coins"] >= 2
+    assert sim["diagnostics"]["partial_fills"] >= 2
+    assert sim["nav_accounting"]["conservation_residual_usd_str"] == "0.00"
+    assert sim["nav_accounting"]["sleeve_conservation_residual_usd_str"] == "0.00"

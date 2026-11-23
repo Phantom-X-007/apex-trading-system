@@ -335,9 +335,12 @@ def dumps_strict_json(obj: Any, *, indent: Optional[int] = None, sort_keys: bool
 
 def _atomic_write_text(path: Path, text: str) -> None:
     _assert_not_state_mainnet(path)
+    if path.is_symlink():
+        raise ValueError(f"FAIL_CLOSED_SYMLINK_GUARD: refusing write to symlink target: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
+    bak_tmp_path: Optional[Path] = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
@@ -345,17 +348,26 @@ def _atomic_write_text(path: Path, text: str) -> None:
             os.fsync(fh.fileno())
         if path.exists():
             bak = path.with_suffix(path.suffix + ".bak")
-            try:
-                bak.write_bytes(path.read_bytes())
-            except OSError:
-                pass
+            _assert_not_state_mainnet(bak)
+            if bak.is_symlink():
+                raise ValueError(f"FAIL_CLOSED_SYMLINK_GUARD: refusing backup write to symlink: {bak}")
+            prev_bytes = path.read_bytes()
+            bfd, btmp_name = tempfile.mkstemp(prefix=f".{bak.name}.", suffix=".tmp", dir=str(path.parent))
+            bak_tmp_path = Path(btmp_name)
+            with os.fdopen(bfd, "wb") as bfh:
+                bfh.write(prev_bytes)
+                bfh.flush()
+                os.fsync(bfh.fileno())
+            os.replace(str(bak_tmp_path), str(bak))
+            bak_tmp_path = None
         os.replace(str(tmp_path), str(path))
     finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        for leftover in (tmp_path, bak_tmp_path):
+            if leftover is not None and leftover.exists():
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -622,7 +634,8 @@ def _apply_c283_clone_guard_causal(
     for k in active:
         clusters.setdefault(find(k), []).append(k)
 
-    # Normalize & iteratively enforce single-pillar and cluster caps
+    # Normalize & iteratively enforce HARD single-pillar and cluster caps
+    # (NEVER silently relax caps when breadth is insufficient — leave infeasible capital idle!)
     w = {k: max(0.0, float(raw_weights.get(k, 0.0))) for k in active}
     s = sum(w.values())
     if s <= 1e-15:
@@ -630,12 +643,12 @@ def _apply_c283_clone_guard_causal(
     else:
         w = {k: v / s for k, v in w.items()}
 
-    eff_single = max(max_single, 1.0 / max(1, len(active)) + 1e-6)
-    eff_cluster = max(max_cluster, 1.0 / max(1, len(clusters)) + 1e-6)
+    eff_single = float(max_single)
+    eff_cluster = float(max_cluster)
 
-    for _ in range(12):
+    for _ in range(16):
         changed = False
-        # Cap individual pillars
+        # Cap individual pillars strictly at max_single
         excess = 0.0
         free_keys: List[str] = []
         for k in active:
@@ -643,18 +656,15 @@ def _apply_c283_clone_guard_causal(
                 excess += w[k] - eff_single
                 w[k] = eff_single
                 changed = True
-            else:
+            elif w[k] < eff_single - 1e-12:
                 free_keys.append(k)
         if excess > 1e-12 and free_keys:
             fsum = sum(w[k] for k in free_keys)
-            if fsum > 1e-12:
-                for k in free_keys:
-                    w[k] += excess * (w[k] / fsum)
-            else:
-                for k in free_keys:
-                    w[k] += excess / len(free_keys)
+            for k in free_keys:
+                add = excess * (w[k] / fsum) if fsum > 1e-12 else (excess / len(free_keys))
+                w[k] = min(eff_single, w[k] + add)
 
-        # Cap clone clusters
+        # Cap clone clusters strictly at max_cluster
         cl_excess = 0.0
         free_clusters: List[List[str]] = []
         for members in clusters.values():
@@ -665,25 +675,34 @@ def _apply_c283_clone_guard_causal(
                 for k in members:
                     w[k] *= scale
                 changed = True
-            else:
+            elif csum < eff_cluster - 1e-12:
                 free_clusters.append(members)
         if cl_excess > 1e-12 and free_clusters:
-            fmembers = [k for grp in free_clusters for k in grp]
+            fmembers = [k for grp in free_clusters for k in grp if w[k] < eff_single - 1e-12]
             fsum = sum(w[k] for k in fmembers)
-            if fsum > 1e-12:
-                for k in fmembers:
-                    w[k] += cl_excess * (w[k] / fsum)
-            else:
-                for k in fmembers:
-                    w[k] += cl_excess / len(fmembers)
+            for k in fmembers:
+                add = cl_excess * (w[k] / fsum) if fsum > 1e-12 else (cl_excess / len(fmembers))
+                w[k] = min(eff_single, w[k] + add)
         if not changed:
             break
 
+    # Final hard clamp pass (guarantees w[k] <= max_single, cluster <= max_cluster, sum(w) <= 1.0)
+    for k in active:
+        w[k] = min(eff_single, max(0.0, w[k]))
+    for members in clusters.values():
+        csum = sum(w[k] for k in members)
+        if csum > eff_cluster + 1e-12:
+            sc = eff_cluster / csum
+            for k in members:
+                w[k] *= sc
     total = sum(w.values())
-    out = {k: 0.0 for k in PILLAR_IDS}
-    if total > 1e-12:
+    if total > 1.0 + 1e-12:
         for k in active:
-            out[k] = w[k] / total
+            w[k] /= total
+
+    out = {k: 0.0 for k in PILLAR_IDS}
+    for k in active:
+        out[k] = w[k]
     n_merged = sum(1 for grp in clusters.values() if len(grp) > 1)
     return out, corr, n_merged
 
@@ -877,7 +896,8 @@ def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks:
 
     _gen(0, [])
     logits: List[float] = []
-    overfit_count = 0
+    overfit_weight = 0.0
+    tied_splits = 0
     for is_idx in combos:
         is_set = set(is_idx)
         oos_idx = [i for i in range(n_blocks) if i not in is_set]
@@ -890,19 +910,32 @@ def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks:
             m2, s2 = _mean_std(oos_r)
             is_sr[k] = (m1 / s1) if s1 > 1e-12 else 0.0
             oos_sr[k] = (m2 / s2) if s2 > 1e-12 else 0.0
-        best_k = max(keys, key=lambda k: is_sr[k])
-        ranked = sorted(keys, key=lambda k: oos_sr[k])
-        rank_pos = ranked.index(best_k) + 1
-        w_bar = rank_pos / (len(keys) + 1.0)
-        if w_bar <= 0.5:
-            overfit_count += 1
-        logits.append(math.log(w_bar / max(1e-9, 1.0 - w_bar)))
+        max_is = max(is_sr.values())
+        best_tied = [k for k in keys if abs(is_sr[k] - max_is) <= 1e-12]
+        if len(best_tied) > 1:
+            tied_splits += 1
+        # Average midrank across all IS-tied winners & OOS exact ties (order-invariant!)
+        w_bars: List[float] = []
+        for bk in best_tied:
+            v_oos = oos_sr[bk]
+            lt = sum(1 for k in keys if oos_sr[k] < v_oos - 1e-12)
+            eq = sum(1 for k in keys if abs(oos_sr[k] - v_oos) <= 1e-12)
+            midrank = lt + 0.5 * (eq + 1.0)
+            w_bars.append(midrank / (len(keys) + 1.0))
+        w_bar = sum(w_bars) / len(w_bars)
+        if w_bar < 0.5 - 1e-12:
+            overfit_weight += 1.0
+        elif abs(w_bar - 0.5) <= 1e-12:
+            overfit_weight += 0.5
+        logits.append(math.log(max(1e-9, w_bar) / max(1e-9, 1.0 - w_bar)))
 
-    pbo = overfit_count / len(combos) if combos else 0.5
+    pbo = overfit_weight / len(combos) if combos else 0.5
     return {
         "pbo": round(pbo, 4),
         "n_splits": float(len(combos)),
         "median_logit": round(_median(logits), 4),
+        "tied_is_splits": float(tied_splits),
+        "non_identifiable_ties": bool(combos and tied_splits == len(combos)),
     }
 
 
@@ -1187,12 +1220,16 @@ def simulate_unified_real_tape_stack(
     sum_financing_dec = ZERO
     sum_put_spend_dec = ZERO
     sum_put_payoff_dec = ZERO
+    sum_insolvency_writeoff_dec = ZERO
     reconciled_funding_surplus_dec = ZERO
+    pending_put_budget_dec = ZERO  # Strictly reconciled PRIOR pure-funding surplus (bars <= t)
     hip3_split_guards_triggered = 0
+    unresolved_mark_days = 0
+    insolvent = False
 
-    # Active crash-put contracts funded strictly from <=25% realized funding surplus
-    # Each entry: (expiry_idx, notional_usd_dec, entry_btc_price)
-    active_puts: List[Tuple[int, Decimal, float]] = []
+    # Active crash-put contracts funded strictly from <=25% PRIOR reconciled pure funding surplus
+    # Each entry: (entry_idx, expiry_idx, notional_usd_dec, entry_btc_price)
+    active_puts: List[Tuple[int, int, Decimal, float]] = []
 
     held_coin_weights: Dict[str, float] = {}
     held_hip3_weights: Dict[str, float] = {}
@@ -1614,8 +1651,8 @@ def simulate_unified_real_tape_stack(
             if p_weights["hip3_tradfi_gap_real"] > 1e-9
         }
 
-        # Central-book L1 rebalance deadband (slashes daily micro-churn fee bleed;
-        # NEVER blocks exits when target is 0, sign flips, or gross risk reductions)
+        # Central-book L1 rebalance deadband (damps same-side risk INCREASES only;
+        # NEVER suppresses exits, sign flips, or requested same-side risk REDUCTIONS!)
         if cfg.central_book_deadband > 0.0:
             db_frac = cfg.central_book_deadband
 
@@ -1627,10 +1664,12 @@ def simulate_unified_real_tape_stack(
                     if valid_set is not None and sym not in valid_set:
                         continue
                     pw = held.get(sym, 0.0)
+                    # Only damp small same-side risk INCREASES; ALWAYS execute reductions & exits immediately!
                     if (
                         pw != 0.0
                         and nw * pw > 0.0
-                        and abs(nw - pw) <= db_frac * max(abs(pw), abs(nw))
+                        and abs(nw) > abs(pw)
+                        and (abs(nw) - abs(pw)) <= db_frac * abs(pw)
                     ):
                         out[sym] = pw
                     elif abs(nw) > 1e-6:
@@ -1641,12 +1680,34 @@ def simulate_unified_real_tape_stack(
             scaled_xvenue = _apply_deadband(scaled_xvenue, held_xvenue_weights, set(universe))
             scaled_hip3 = _apply_deadband(scaled_hip3, held_hip3_weights, set(panel.hip3_coins))
 
-        # Enforce hard gross cap across all three books combined
-        actual_gross = (
-            sum(abs(v) for v in net_coin_targets.values())
-            + 2.0 * sum(abs(v) for v in scaled_xvenue.values())  # 2 legs: long venue A + short venue B
-            + sum(abs(v) for v in scaled_hip3.values())
-        )
+        # Enforce hard gross cap AND standalone per-venue margin caps (ZERO cross-venue netting in Separate mode!)
+        coin_gross = sum(abs(v) for v in net_coin_targets.values())
+        xv_single_leg = sum(abs(v) for v in scaled_xvenue.values())
+        hip3_gross = sum(abs(v) for v in scaled_hip3.values())
+        if cfg.venue_mode == VENUE_MODE_ALL_SEPARATE:
+            # Independent collateral sleeve per venue (HL 40%, Primary CEXs 45%, HIP-3 15%) — NO cross-venue netting
+            hl_sleeve_gross = 0.40 * coin_gross + xv_single_leg
+            cex_sleeve_gross = 0.60 * coin_gross + xv_single_leg
+            venue_cap_hl = 0.45 * margin_cap_gross
+            venue_cap_cex = 0.55 * margin_cap_gross
+            venue_cap_hip3 = 0.25 * margin_cap_gross
+            if hip3_gross > venue_cap_hip3 and hip3_gross > 1e-12:
+                sc_h = venue_cap_hip3 / hip3_gross
+                scaled_hip3 = {c: v * sc_h for c, v in scaled_hip3.items()}
+                hip3_gross = venue_cap_hip3
+            max_venue_ratio = max(
+                hl_sleeve_gross / max(1e-9, venue_cap_hl),
+                cex_sleeve_gross / max(1e-9, venue_cap_cex),
+                1.0,
+            )
+            if max_venue_ratio > 1.0:
+                sc_v = 1.0 / max_venue_ratio
+                net_coin_targets = {c: v * sc_v for c, v in net_coin_targets.items()}
+                scaled_xvenue = {c: v * sc_v for c, v in scaled_xvenue.items()}
+                coin_gross *= sc_v
+                xv_single_leg *= sc_v
+
+        actual_gross = coin_gross + 2.0 * xv_single_leg + hip3_gross
         if actual_gross > max_allowed_gross and actual_gross > 1e-12:
             shrink = max_allowed_gross / actual_gross
             net_coin_targets = {c: v * shrink for c, v in net_coin_targets.items()}
@@ -1721,20 +1782,43 @@ def simulate_unified_real_tape_stack(
         # ------------------------------------------------------------------
         # 6. Realize Day t+1 Market Returns, Funding, Yield & Crash Puts
         # ------------------------------------------------------------------
+        if insolvent:
+            daily_net_returns.append(0.0)
+            daily_dates.append(panel.dates[t + 1])
+            daily_nav_usd.append(format(nav_dec, "f"))
+            port_ret_hist.append(0.0)
+            held_coin_weights = {}
+            held_xvenue_weights = {}
+            held_hip3_weights = {}
+            prefix_records.append({
+                "d": panel.dates[t],
+                "u": len(universe),
+                "reg": "INSOLVENT",
+                "g": 0.0,
+                "pw": {p: 0.0 for p in PILLAR_IDS},
+                "nav": format(nav_dec, "f"),
+            })
+            continue
+
         coin_ret_next: Dict[str, float] = {}
         coin_fund_next: Dict[str, float] = {}
+        day_unresolved_mark = False
         for c in set(net_coin_targets.keys()) | set(scaled_xvenue.keys()):
             c0 = _safe_float(panel.close[c][t])
             c1 = _safe_float(panel.close[c][t + 1])
             if c0 is not None and c1 is not None and c0 > 0.0 and c1 > 0.0:
                 coin_ret_next[c] = max(-0.95, min(3.0, (c1 - c0) / c0))
             else:
+                if abs(net_coin_targets.get(c, 0.0)) > 1e-6 or abs(scaled_xvenue.get(c, 0.0)) > 1e-6:
+                    day_unresolved_mark = True
                 coin_ret_next[c] = 0.0
             f_seq = panel.hl_funding.get(c) if hl_only else panel.bn_funding.get(c)
             fv = _safe_float(f_seq[t + 1]) if f_seq is not None else None
             if fv is None and panel.hl_funding.get(c) is not None:
                 fv = _safe_float(panel.hl_funding[c][t + 1])
             coin_fund_next[c] = fv if fv is not None else 0.0
+        if day_unresolved_mark:
+            unresolved_mark_days += 1
 
         # Portfolio price + funding return on day t+1
         port_price_ret = 0.0
@@ -1746,21 +1830,22 @@ def simulate_unified_real_tape_stack(
 
         # Cross-venue HL vs Binance funding differential PnL + real observed HL mark-vs-oracle basis change
         xvenue_ret = 0.0
+        xvenue_pure_funding_ret = 0.0
         xvenue_basis_by_coin: Dict[str, float] = {}
         for c, w in scaled_xvenue.items():
             hf1 = _safe_float(panel.hl_funding[c][t + 1]) if c in panel.hl_funding else None
             bf1 = _safe_float(panel.bn_funding[c][t + 1]) if c in panel.bn_funding else None
             if hf1 is not None and bf1 is not None:
-                # +w = Short HL / Long BN => earns w*(hf1 - bf1) PLUS mark-basis convergence -w*(prem_{t+1} - prem_t)
+                # +w = Short HL / Long BN => pure funding w*(hf1 - bf1) PLUS mark-basis -w*(prem_{t+1} - prem_t)
                 p_seq = panel.hl_premium.get(c)
                 p0 = _safe_float(p_seq[t]) if p_seq is not None else None
                 p1 = _safe_float(p_seq[t + 1]) if p_seq is not None else None
                 if p0 is not None and p1 is not None:
                     d_basis = max(-0.025, min(0.025, p1 - p0))
                 else:
-                    # Conservative empirical basis rebalance drag when premium quote unavailable
                     d_basis = 0.00015 if w >= 0.0 else -0.00015
                 xvenue_basis_by_coin[c] = d_basis
+                xvenue_pure_funding_ret += w * (hf1 - bf1)
                 xvenue_ret += w * ((hf1 - bf1) - d_basis)
 
         # HIP-3 equity/commodity perp realized return
@@ -1773,16 +1858,14 @@ def simulate_unified_real_tape_stack(
                 if abs(r_h) <= cfg.hip3_split_jump_cutoff:
                     hip3_ret += w * r_h
 
-        # Optional live-execution haircut (applied only when explicitly requested < 1.0)
+        # Causal live-execution haircut (drains 1-mult of causal positive drift + extra friction, NEVER asymmetric truncation!)
         if cfg.live_haircut_mult < 1.0:
-            if port_price_ret > 0.0:
-                port_price_ret *= cfg.live_haircut_mult
-            if port_fund_ret > 0.0:
-                port_fund_ret *= cfg.live_haircut_mult
-            if xvenue_ret > 0.0:
-                xvenue_ret *= cfg.live_haircut_mult
-            if hip3_ret > 0.0:
-                hip3_ret *= cfg.live_haircut_mult
+            hc_loss = 1.0 - cfg.live_haircut_mult
+            netted_cost_frac = netted_cost_frac * (1.0 + 1.5 * hc_loss)
+            if len(port_ret_hist) >= 15:
+                mu_u, _ = _mean_std(port_ret_hist[-60:])
+                if mu_u > 0.0:
+                    port_price_ret -= hc_loss * mu_u * actual_gross
 
         # Unencumbered idle collateral yield (strictly on idle cash = max(0, 1 - margin_util))
         idle_frac = max(0.0, 1.0 - margin_util)
@@ -1795,47 +1878,51 @@ def simulate_unified_real_tape_stack(
         price_pnl_d = _dec_cents(nav_f * port_price_ret)
         fund_pnl_d = _dec_cents(nav_f * port_fund_ret)
         xvenue_pnl_d = _dec_cents(nav_f * xvenue_ret)
+        xvenue_pure_fund_d = _dec_cents(nav_f * xvenue_pure_funding_ret)
         hip3_pnl_d = _dec_cents(nav_f * hip3_ret)
         yield_pnl_d = _dec_cents(nav_f * yield_ret)
         exec_cost_d = _dec_cents(nav_f * netted_cost_frac)
         unnetted_cost_d = _dec_cents(nav_f * max(netted_cost_frac, unnetted_cost_frac))
         financing_d = _dec_cents(nav_f * financing_ret)
 
-        # Funding-financed SVI crash put overlay: <=25% of realized positive funding surplus, $0.00 principal borrowed
-        day_pos_funding_d = max(ZERO, fund_pnl_d + xvenue_pnl_d)
+        # Funding-financed SVI crash put overlay (STRICTLY CAUSAL):
+        # Step 1: Settle ONLY puts entered BEFORE day t (entry_idx < t) at day t+1 close
         put_spend_d = ZERO
         put_payoff_d = ZERO
         btc_p0 = _safe_float(btc_close[t])
         btc_p1 = _safe_float(btc_close[t + 1])
 
-        if day_pos_funding_d > ZERO and btc_p0 is not None and btc_p0 > 0.0:
-            reconciled_funding_surplus_dec += day_pos_funding_d
-            # Spend strictly <= 25% of realized funding surplus (ROUND_DOWN -> never exceeds cap!)
-            budget_d = (day_pos_funding_d * Decimal(str(cfg.put_surplus_budget_cap))).quantize(
-                CENT, rounding=ROUND_DOWN
-            )
-            if budget_d >= Decimal("1.00"):
-                put_spend_d = budget_d
-                # 30d 10%-OTM put premium ~4.5% of notional => notional = budget / 0.045
-                notional_d = (budget_d / Decimal("0.045")).quantize(CENT, rounding=ROUND_DOWN)
-                active_puts.append((t + 30, notional_d, btc_p0))
-
-        # Settle expired / deep-ITM puts at day t+1 close
-        next_puts: List[Tuple[int, Decimal, float]] = []
-        for exp_idx, notional_d, ref_btc in active_puts:
-            if btc_p1 is not None and ref_btc > 0.0:
+        next_puts: List[Tuple[int, int, Decimal, float]] = []
+        for entry_idx, exp_idx, notional_d, ref_btc in active_puts:
+            if btc_p1 is not None and ref_btc > 0.0 and entry_idx < t + 1:
                 strike = 0.90 * ref_btc
                 if t + 1 >= exp_idx or btc_p1 <= 0.80 * ref_btc:
                     if btc_p1 < strike:
                         payoff_frac = (strike - btc_p1) / ref_btc
                         put_payoff_d += _dec_cents(float(notional_d) * payoff_frac)
                 else:
-                    next_puts.append((exp_idx, notional_d, ref_btc))
+                    next_puts.append((entry_idx, exp_idx, notional_d, ref_btc))
             elif t + 1 < exp_idx:
-                next_puts.append((exp_idx, notional_d, ref_btc))
+                next_puts.append((entry_idx, exp_idx, notional_d, ref_btc))
         active_puts = next_puts
 
-        # Exact Decimal NAV update (exact conservation to $0.00!)
+        # Step 2: Purchase new puts strictly from PRIOR reconciled pure-funding surplus (<= t)
+        # Struck at btc_p1 (first executable close AFTER day t+1 settlement) so it NEVER pays on day t+1!
+        if pending_put_budget_dec >= Decimal("1.00") and btc_p1 is not None and btc_p1 > 0.0:
+            put_spend_d = pending_put_budget_dec
+            pending_put_budget_dec = ZERO
+            notional_d = (put_spend_d / Decimal("0.045")).quantize(CENT, rounding=ROUND_DOWN)
+            active_puts.append((t + 1, t + 31, notional_d, btc_p1))
+
+        # Step 3: Accrue strictly PURE funding surplus from day t+1 (EXCLUDING basis P&L!) for future puts
+        day_pos_pure_funding_d = max(ZERO, fund_pnl_d + xvenue_pure_fund_d)
+        if day_pos_pure_funding_d > ZERO:
+            reconciled_funding_surplus_dec += day_pos_pure_funding_d
+            pending_put_budget_dec += (
+                day_pos_pure_funding_d * Decimal(str(cfg.put_surplus_budget_cap))
+            ).quantize(CENT, rounding=ROUND_DOWN)
+
+        # Exact Decimal NAV update with terminal insolvency reconciliation (ALWAYS $0.00 residual!)
         net_day_pnl_d = (
             price_pnl_d
             + fund_pnl_d
@@ -1848,11 +1935,18 @@ def simulate_unified_real_tape_stack(
             - put_spend_d
         )
         prev_nav_f = float(nav_dec)
-        nav_dec = max(CENT, nav_dec + net_day_pnl_d)
-        if nav_dec > peak_nav_dec:
-            peak_nav_dec = nav_dec
-
-        day_net_ret = float(net_day_pnl_d) / prev_nav_f if prev_nav_f > 0.0 else 0.0
+        raw_next_nav_d = nav_dec + net_day_pnl_d
+        if raw_next_nav_d <= ZERO:
+            # Terminal insolvency: explicitly reconcile write-off & flatten forever
+            sum_insolvency_writeoff_dec += -raw_next_nav_d
+            nav_dec = ZERO
+            insolvent = True
+            day_net_ret = -1.0 if prev_nav_f > 0.0 else 0.0
+        else:
+            nav_dec = raw_next_nav_d
+            if nav_dec > peak_nav_dec:
+                peak_nav_dec = nav_dec
+            day_net_ret = float(net_day_pnl_d) / prev_nav_f if prev_nav_f > 0.0 else 0.0
         daily_net_returns.append(day_net_ret)
         daily_dates.append(panel.dates[t + 1])
         daily_nav_usd.append(format(nav_dec, "f"))
@@ -1931,7 +2025,7 @@ def simulate_unified_real_tape_stack(
             "nav": format(nav_dec, "f"),
         })
 
-    # Exact conservation check (must be $0.00!)
+    # Exact conservation check (must be $0.00, including any explicit insolvency write-off!)
     reconstructed_nav_dec = (
         _dec_cents(cfg.starting_capital_usd)
         + sum_price_pnl_dec
@@ -1940,6 +2034,7 @@ def simulate_unified_real_tape_stack(
         + sum_hip3_pnl_dec
         + sum_yield_pnl_dec
         + sum_put_payoff_dec
+        + sum_insolvency_writeoff_dec
         - sum_exec_cost_dec
         - sum_financing_dec
         - sum_put_spend_dec
@@ -1997,7 +2092,7 @@ def simulate_unified_real_tape_stack(
         "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
         "is_live_data": False,
         "live_claims": False,
-        "real_historical_market_data": True,
+        "real_historical_market_data": (panel.source_label not in ("deterministic_offline_fixture", "mutated_future_proof_panel")),
         "source_label": panel.source_label,
         "profile": cfg.profile,
         "profile_name": prof["display_name"],
@@ -2028,6 +2123,9 @@ def simulate_unified_real_tape_stack(
             "avg_daily_unnetted_turnover": round(avg_unnet_to, 4),
             "central_book_turnover_reduction_pct": round(turnover_red_pct, 2),
             "hip3_split_guards_triggered": hip3_split_guards_triggered,
+            "unresolved_mark_days": unresolved_mark_days,
+            "has_unresolved_marks": unresolved_mark_days > 0,
+            "insolvent": insolvent,
             "latest_regime": daily_regimes[-1] if daily_regimes else "UNKNOWN",
         },
         "decimal_nav_accounting": {
@@ -2047,6 +2145,7 @@ def simulate_unified_real_tape_stack(
             "central_book_netting_savings_usd": format(netting_fee_savings_dec, "f"),
             "financing_cost_usd": format(sum_financing_dec, "f"),
             "put_spend_usd": format(sum_put_spend_dec, "f"),
+            "insolvency_writeoff_usd": format(sum_insolvency_writeoff_dec, "f"),
             "conservation_residual_usd": format(conservation_residual_dec, "f"),
             "exact_conservation_passed": conservation_residual_dec == ZERO,
         },
@@ -2155,6 +2254,29 @@ def verify_lookahead_invariance(
     }
 
 
+def _slice_real_panel(panel: RealMarketPanel, start_i: int, end_i: int) -> RealMarketPanel:
+    """Slice ``RealMarketPanel`` strictly to ``[start_i:end_i]`` for isolated fold evaluation."""
+    return RealMarketPanel(
+        dates=panel.dates[start_i:end_i],
+        coins=panel.coins,
+        close={c: seq[start_i:end_i] for c, seq in panel.close.items()},
+        qvol={c: seq[start_i:end_i] for c, seq in panel.qvol.items()},
+        bn_funding={c: seq[start_i:end_i] for c, seq in panel.bn_funding.items()},
+        hl_funding={c: seq[start_i:end_i] for c, seq in panel.hl_funding.items()},
+        hl_premium={c: seq[start_i:end_i] for c, seq in panel.hl_premium.items()},
+        session_ret_us={c: seq[start_i:end_i] for c, seq in panel.session_ret_us.items()},
+        session_up_frac={c: seq[start_i:end_i] for c, seq in panel.session_up_frac.items()},
+        session_skew={c: seq[start_i:end_i] for c, seq in panel.session_skew.items()},
+        ml_score={c: seq[start_i:end_i] for c, seq in panel.ml_score.items()},
+        hip3_coins=panel.hip3_coins,
+        hip3_close={c: seq[start_i:end_i] for c, seq in panel.hip3_close.items()},
+        btc_bvol=panel.btc_bvol[start_i:end_i],
+        eth_bvol=panel.eth_bvol[start_i:end_i],
+        hl_listed_coins=panel.hl_listed_coins,
+        source_label=panel.source_label,
+    )
+
+
 def run_purged_walk_forward_oos(
     panel: RealMarketPanel,
     config: UnifiedStackConfig,
@@ -2162,37 +2284,50 @@ def run_purged_walk_forward_oos(
     purge_bars: int = 5,
     embargo_bars: int = 5,
 ) -> Dict[str, Any]:
-    """Evaluate strictly out-of-sample purged walk-forward folds on ``panel``."""
-    sim = simulate_unified_real_tape_stack(panel, config)
-    rets = sim["daily_net_returns"]
-    n = len(rets)
-    if n < 80:
+    """Evaluate strictly isolated purged walk-forward OOS folds (fresh bandit per fold, zero purge leakage)."""
+    n_total = len(panel.dates)
+    warmup = max(config.min_history_bars, 30)
+    usable = n_total - warmup - 1
+    if usable < 60:
         return {"available": False, "n_oos_bars": 0, "folds": []}
-    fold_size = n // (n_splits + 1)
+    fold_size = usable // (n_splits + 1)
     oos_all: List[float] = []
     folds: List[Dict[str, Any]] = []
+    prev_embargo_end = warmup
     for k in range(n_splits):
-        test_start = (k + 1) * fold_size + purge_bars
-        test_end = min(n, (k + 2) * fold_size - embargo_bars) if k < n_splits - 1 else n
-        if test_end - test_start < 10:
+        raw_start = warmup + (k + 1) * fold_size + purge_bars
+        test_start = max(raw_start, prev_embargo_end)
+        test_end = min(n_total, warmup + (k + 2) * fold_size) if k < n_splits - 1 else n_total
+        if test_end - test_start < 12:
             continue
-        seg = rets[test_start:test_end]
+        # Run strictly isolated simulation starting from test_start - warmup (zero purge-window bandit leakage!)
+        slice_start = max(0, test_start - warmup)
+        sub_panel = _slice_real_panel(panel, slice_start, test_end)
+        sub_sim = simulate_unified_real_tape_stack(sub_panel, config)
+        offset = max(0, len(sub_sim["daily_net_returns"]) - (test_end - test_start))
+        seg = sub_sim["daily_net_returns"][offset:]
+        seg_dates = sub_sim["daily_dates"][offset:]
+        if len(seg) < 10:
+            continue
         oos_all.extend(seg)
         st = compute_return_stats(seg)
         folds.append({
             "fold": k + 1,
-            "start_date": sim["daily_dates"][test_start],
-            "end_date": sim["daily_dates"][test_end - 1],
+            "start_date": seg_dates[0],
+            "end_date": seg_dates[-1],
             "bars": len(seg),
+            "isolated_fresh_bandit": True,
             "sharpe": st["sharpe"],
             "cagr": st["cagr"],
             "max_drawdown": st["max_drawdown"],
         })
+        prev_embargo_end = test_end + embargo_bars
     agg = compute_return_stats(oos_all)
     return {
         "available": len(oos_all) >= 20,
         "purge_bars": purge_bars,
         "embargo_bars": embargo_bars,
+        "isolated_folds": True,
         "n_oos_bars": len(oos_all),
         "oos_sharpe": agg["sharpe"],
         "oos_cagr": agg["cagr"],
@@ -2487,7 +2622,7 @@ def run_complete_real_tape_study(
         "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
         "is_live_data": False,
         "live_claims": False,
-        "real_historical_market_data": True,
+        "real_historical_market_data": (panel.source_label not in ("deterministic_offline_fixture", "mutated_future_proof_panel")),
         "source_label": panel.source_label,
         "date_range": flagship_clean["date_range"],
         "panel_stats": {
@@ -2782,18 +2917,18 @@ def load_real_market_panel_from_disk(
     close_series: Dict[str, Any] = {}
     qvol_series: Dict[str, Any] = {}
 
-    # Pre-rank universe_ohlcv files by size (proxy for multi-year history) & always keep canonical pair coins
+    # Deterministic symbol ordering (ZERO file-size / full-file history lookahead!)
     must_keep = {c for pair in CANONICAL_ECOSYSTEM_PAIRS for c in pair} | {"BTC", "ETH", "SOL", "HYPE"}
     u_dir = base / "universe_ohlcv"
     u_files = sorted(u_dir.glob("*USDT.parquet")) if u_dir.exists() else []
-    scored_files: List[Tuple[int, int, Path, str]] = []
+    scored_files: List[Tuple[int, str, Path, str]] = []
     for f in u_files:
         coin = _norm_coin_symbol(f.stem)
         if not coin or coin.endswith("DOM"):
             continue
         priority = 1 if coin in must_keep else (2 if coin in hl_listed else 3)
-        scored_files.append((priority, -f.stat().st_size, f, coin))
-    scored_files.sort(key=lambda x: (x[0], x[1], x[3]))
+        scored_files.append((priority, coin, f, coin))
+    scored_files.sort(key=lambda x: (x[0], x[1]))
 
     for _, _, f, coin in scored_files[:candidate_pool_limit]:
         try:
@@ -2805,7 +2940,7 @@ def load_real_market_panel_from_disk(
             s_q = pd.Series(pd.to_numeric(df["qvol"], errors="coerce").to_numpy(), index=idx)
             s_c = s_c[~s_c.index.duplicated(keep="last")].dropna()
             s_q = s_q[~s_q.index.duplicated(keep="last")].dropna()
-            if len(s_c) >= 35:
+            if len(s_c) >= 1:
                 close_series[coin] = s_c
                 qvol_series[coin] = s_q
         except Exception:

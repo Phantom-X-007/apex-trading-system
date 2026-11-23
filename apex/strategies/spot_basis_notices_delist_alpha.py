@@ -57,17 +57,24 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
        decision_ts_ms[t] = bar_close_ts_ms[t]
      Data arrival latency is explicit (``arrival_ts_ms >= bar_close_ts_ms``
      for market bars; ``arrival_ts_ms >= announcement_ts_ms`` for notices).
+     A market bar ``t`` is usable at ``decision_ts_ms[t]`` IF AND ONLY IF
+     ``arrival_ts_ms[t] <= decision_ts_ms[t]`` (zero post-decision tolerance;
+     unarrived bars fail closed and cannot drive a fill at ``decision_ts_ms[t]``).
    - A notice ``e`` is causally visible at bar ``t`` IF AND ONLY IF:
        e.announcement_ts_ms <= decision_ts_ms[t]
        AND e.arrival_ts_ms  <= decision_ts_ms[t]
      Notice fields (including any scheduled effective/delist date parsed from
      the notice title) are NEVER inspected prior to visibility.
-   - Strictly lagged execution:
-       Target weights ``w[t]`` decided at day ``t`` close (using ONLY bars
-       ``<= t`` and notices visible at ``decision_ts_ms[t]``) execute at bar
-       ``t`` close (or bar ``t + signal_lag`` under delayed-execution stress)
-       and become ``held[t + 1]``, earning bar ``t + 1`` spot/perp returns,
-       daily funding settlement, and borrow carry.
+   - Strictly lagged execution & liquidity realism:
+       Target weights ``w[t]`` decided at day ``t`` close (using ONLY arrived
+       bars ``<= t`` and notices visible at ``decision_ts_ms[t]``) execute at
+       bar ``t`` close (or bar ``t + signal_lag`` under delayed-execution
+       stress) and become ``held[t + 1]``, earning bar ``t + 1`` spot/perp
+       returns, daily funding settlement, and borrow carry. NEW openings and
+       risk increases are strictly rejected whenever quote volume / executable
+       liquidity is missing, non-finite, or ``<= 0``; risk-reducing closes
+       remain permitted and volume-capped legs preserve their actual executable
+       fill while carrying any residual unhedged exposure forward explicitly.
    - Fail-closed guards:
        Non-monotonic timestamps, stale bars (``> 48h``), clock skew (``> 5s``),
        non-finite (``NaN``/``Inf``) or non-positive prices, or negative spreads
@@ -478,6 +485,7 @@ class SpotBasisNoticesPanel:
     data_age_hours: float = 1.0
     provenance_tag: str = "OFFLINE_FIXTURE_PANEL"
     metadata: Mapping[str, Any] = None  # type: ignore[assignment]
+    bar_arrival_ts_ms: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
         n_days = len(self.dates)
@@ -493,6 +501,16 @@ class SpotBasisNoticesPanel:
         if not self.coins:
             raise ValueError("Panel must contain at least one coin")
         _require_int(self.data_arrival_lag_ms, "data_arrival_lag_ms", minimum=0)
+        if self.bar_arrival_ts_ms is not None:
+            if len(self.bar_arrival_ts_ms) != n_days:
+                raise ValueError("bar_arrival_ts_ms must match len(dates)")
+            for i in range(n_days):
+                arr_i = _require_int(self.bar_arrival_ts_ms[i], f"bar_arrival_ts_ms[{i}]", minimum=1)
+                if arr_i < self.bar_close_ts_ms[i]:
+                    raise ValueError(
+                        f"bar_arrival_ts_ms[{i}] ({arr_i}) cannot precede bar_close_ts_ms[{i}] "
+                        f"({self.bar_close_ts_ms[i]})"
+                    )
         _require_finite(self.clock_skew_s, "clock_skew_s")
         _require_non_negative(self.data_age_hours, "data_age_hours")
         for mapping_name, mp in (
@@ -511,6 +529,12 @@ class SpotBasisNoticesPanel:
                     raise ValueError(f"{mapping_name}[{c!r}] length {len(mp[c])} != {n_days}")
         if self.metadata is None:
             object.__setattr__(self, "metadata", {})
+
+    def bar_arrival_ts(self, t: int) -> int:
+        """Return causal arrival timestamp (ms) for bar ``t``."""
+        if self.bar_arrival_ts_ms is not None:
+            return self.bar_arrival_ts_ms[t]
+        return self.bar_close_ts_ms[t] + self.data_arrival_lag_ms
 
 
 @dataclass(frozen=True)
@@ -1390,6 +1414,7 @@ def _generate_causal_sleeve_targets(
     scale_rejected_coin_days = 0
     carry_cost_gated_cnt = 0
     delist_squeeze_stops = 0
+    arrival_gate_blocked_bars = 0
     delist_events_triggered: set[str] = set()
     listing_events_triggered: set[str] = set()
     leverage_events_triggered: set[str] = set()
@@ -1402,7 +1427,19 @@ def _generate_causal_sleeve_targets(
 
     for t in range(n_days):
         decision_ts = panel.bar_close_ts_ms[t]
-        data_avail_ts = decision_ts + panel.data_arrival_lag_ms
+        data_avail_ts = panel.bar_arrival_ts(t)
+
+        # Strict causal arrival gate (arrival_ts_ms <= decision_ts_ms, ZERO post-decision tolerance):
+        # Unarrived bars or failed freshness/clock fail closed BEFORE touching rolling state or targets.
+        if not freshness_ok or data_avail_ts > decision_ts:
+            if data_avail_ts > decision_ts:
+                arrival_gate_blocked_bars += 1
+            daily_top10_sets.append(daily_top10_sets[-1] if daily_top10_sets else frozenset())
+            s1_spot_targets.append({})
+            s1_perp_targets.append({})
+            s2_perp_targets.append({})
+            s3_perp_targets.append({})
+            continue
 
         # Update causal per-coin rolling histories with bar `t` ONLY
         btc_ret_t = 0.0
@@ -1500,14 +1537,6 @@ def _generate_causal_sleeve_targets(
             key=lambda sym: (-med_pqvol[sym], sym),
         )
         carry_rank_map = {sym: idx + 1 for idx, sym in enumerate(carry_ranked)}
-
-        # If freshness/clock failed or data has not yet arrived, emit fail-closed 0.0 weights
-        if not freshness_ok or data_avail_ts > decision_ts + 60_000:
-            s1_spot_targets.append({})
-            s1_perp_targets.append({})
-            s2_perp_targets.append({})
-            s3_perp_targets.append({})
-            continue
 
         # Collect strictly causal visible notices at `decision_ts`
         visible_notices: List[ExchangeNoticeEvent] = []
@@ -1849,6 +1878,7 @@ def _generate_causal_sleeve_targets(
             "scale_rejected_coin_days": int(scale_rejected_coin_days),
             "carry_cost_gated_decisions": int(carry_cost_gated_cnt),
             "delist_squeeze_stops": int(delist_squeeze_stops),
+            "arrival_gate_blocked_bars": int(arrival_gate_blocked_bars),
             "delist_events_triggered": int(len(delist_events_triggered)),
             "listing_events_triggered": int(len(listing_events_triggered)),
             "leverage_events_triggered": int(len(leverage_events_triggered)),
@@ -1873,7 +1903,8 @@ def _apply_order_execution_realism(
     min_order_usd: float,
     max_daily_pov: float,
 ) -> Tuple[Dict[str, float], Dict[str, float], int, int]:
-    """Apply $10 minimum notional (never blocking reductions!) and POV partial-fill caps.
+    """Apply $10 minimum notional (never blocking reductions!), zero-liquidity opening
+    rejection, and POV partial-fill caps.
 
     Returns ``(new_held, traded_delta, partial_fills, min_order_skips)``.
     """
@@ -1901,15 +1932,31 @@ def _apply_order_execution_realism(
                 new_held[c] = w0
             continue
 
-        # If target market has no valid price at exec bar, hold or force-exit later
-        if c in px_map and not _valid_px(px_map[c][t_exec]) and not is_reduction:
+        # If target market has no valid price at exec bar, reject new openings / risk increases
+        px_val = px_map[c][t_exec] if c in px_map else None
+        if not _valid_px(px_val) and not is_reduction:
             if abs(w0) > 1e-12:
                 new_held[c] = w0
             continue
 
-        # Participation cap (partial fills on thin books; reductions still prioritize exit)
+        # Executable liquidity gate & participation cap:
+        # Reject NEW openings / risk increases whenever quote volume is missing, non-finite, or <= 0.
+        # Risk-reducing closes remain permitted (or carry explicit POV-capped residual).
         q_val = qvol_map[c][t_exec] if c in qvol_map else None
-        if _valid_nonneg(q_val) and float(q_val) > 0.0 and nav_usd > _EPS:  # type: ignore[arg-type]
+        has_exec_qvol = _valid_nonneg(q_val) and float(q_val) > 0.0  # type: ignore[arg-type]
+        if not has_exec_qvol:
+            if not is_reduction:
+                if w0 * wt < 0.0:
+                    # Sign flip on zero liquidity: permit ONLY the risk-reducing close to 0.0,
+                    # rejecting the new opposite-side opening.
+                    wt = 0.0
+                    dw = -w0
+                    is_reduction = True
+                else:
+                    if abs(w0) > 1e-12:
+                        new_held[c] = w0
+                    continue
+        elif nav_usd > _EPS:
             max_dw_notional = max_daily_pov * float(q_val)  # type: ignore[arg-type]
             if is_reduction:
                 # Allow up to 3x POV on urgent risk reductions
@@ -1919,6 +1966,11 @@ def _apply_order_execution_realism(
                 dw *= fill_frac
                 wt = w0 + dw
                 partial_fills += 1
+                if not is_reduction and abs(dw) * nav_usd < min_order_usd:
+                    min_order_skips += 1
+                    if abs(w0) > 1e-12:
+                        new_held[c] = w0
+                    continue
 
         if abs(wt) > 1e-12:
             new_held[c] = wt
@@ -2007,6 +2059,8 @@ def simulate_spot_basis_notices_engine(
     max_observed_event_weight = 0.0
     max_observed_gross = 0.0
     max_carry_delta_imbalance = 0.0
+    unhedged_carry_bar_coins = 0
+    exec_arrival_gate_skips = 0
 
     # Prefix hash material (strictly causal bar-by-bar ledger)
     prefix_trace: List[Dict[str, Any]] = []
@@ -2037,38 +2091,46 @@ def simulate_spot_basis_notices_engine(
         s_exec_ret = {s: 0.0 for s in SLEEVE_IDS}
         day_delist_pen_ret = 0.0
 
-        # Sleeve 1 realized PnL (spot leg + perp leg = pure basis + funding - short-spot borrow)
+        # Sleeve 1 realized PnL (spot leg + perp leg = basis + any carried residual unhedged leg)
         s1_coins = sorted(set(held_s1_spot.keys()) | set(held_s1_perp.keys()))
-        s1_force_remove: List[str] = []
+        s1_force_remove: List[Tuple[str, bool, bool]] = []
         for c in s1_coins:
             ws = held_s1_spot.get(c, 0.0)
             wp = held_s1_perp.get(c, 0.0)
+            has_s = abs(ws) > 1e-12
+            has_p = abs(wp) > 1e-12
             if t > 0:
                 sp0, sp1 = panel.spot_close[c][t - 1], panel.spot_close[c][t]
                 pp0, pp1 = panel.perp_close[c][t - 1], panel.perp_close[c][t]
-                if _valid_px(sp0) and _valid_px(sp1) and _valid_px(pp0) and _valid_px(pp1):
-                    rs = (float(sp1) - float(sp0)) / float(sp0)  # type: ignore[arg-type]
-                    rp = (float(pp1) - float(pp0)) / float(pp0)  # type: ignore[arg-type]
-                    # Pure basis PnL + any crisis basis blowout shock (widens discount against long-spot/short-perp)
-                    s_price_ret["spot_perp_cash_and_carry"] += ws * rs + wp * rp + ws * basis_shock_t
-                    fr = panel.daily_funding[c][t]
-                    if _valid_finite(fr):
-                        s_fund_ret["spot_perp_cash_and_carry"] += -wp * float(fr)  # type: ignore[arg-type]
-                    if ws < 0.0:
-                        b_ann = cfg.short_spot_borrow_ann_large if c in top10 else cfg.short_spot_borrow_ann_alt
-                        s_borrow_ret["spot_perp_cash_and_carry"] += (-ws) * (b_ann * bmult / DAYS_PER_YEAR)
+                spot_ok = (not has_s) or (_valid_px(sp0) and _valid_px(sp1))
+                perp_ok = (not has_p) or (_valid_px(pp0) and _valid_px(pp1))
+                if spot_ok and perp_ok:
+                    if has_s:
+                        rs = (float(sp1) - float(sp0)) / float(sp0)  # type: ignore[arg-type]
+                        s_price_ret["spot_perp_cash_and_carry"] += ws * rs + ws * basis_shock_t
+                        if ws < 0.0:
+                            b_ann = cfg.short_spot_borrow_ann_large if c in top10 else cfg.short_spot_borrow_ann_alt
+                            s_borrow_ret["spot_perp_cash_and_carry"] += (-ws) * (b_ann * bmult / DAYS_PER_YEAR)
+                    if has_p:
+                        rp = (float(pp1) - float(pp0)) / float(pp0)  # type: ignore[arg-type]
+                        s_price_ret["spot_perp_cash_and_carry"] += wp * rp
+                        fr = panel.daily_funding[c][t]
+                        if _valid_finite(fr):
+                            s_fund_ret["spot_perp_cash_and_carry"] += -wp * float(fr)  # type: ignore[arg-type]
                     if squeeze_bp_t > 0.0:
                         s_exec_ret["spot_perp_cash_and_carry"] += (abs(ws) + abs(wp)) * (squeeze_bp_t / BP_DIVISOR)
                 else:
-                    # One leg disappeared/halted -> force-close with delist penalty
+                    # Active leg disappeared/halted -> force-close active legs with delist penalty
                     pen = (abs(ws) + abs(wp)) * (cfg.delist_penalty_bp * cmult / BP_DIVISOR)
                     s_exec_ret["spot_perp_cash_and_carry"] += pen
                     day_delist_pen_ret += pen
                     total_delist_force_closes += 1
-                    s1_force_remove.append(c)
-        for c in s1_force_remove:
-            held_s1_spot.pop(c, None)
-            held_s1_perp.pop(c, None)
+                    s1_force_remove.append((c, has_s, has_p))
+        for c, rm_s, rm_p in s1_force_remove:
+            if rm_s:
+                held_s1_spot.pop(c, None)
+            if rm_p:
+                held_s1_perp.pop(c, None)
 
         # Sleeve 2 realized PnL (delisting shorts + BTC beta hedge)
         s2_force_remove: List[str] = []
@@ -2136,9 +2198,11 @@ def simulate_spot_basis_notices_engine(
         if tot_g > max_observed_gross:
             max_observed_gross = tot_g
 
-        # Track delta-neutrality of cash-and-carry sleeve
+        # Track delta-neutrality / explicit residual unhedged exposure of cash-and-carry sleeve
         for c in set(held_s1_spot.keys()) | set(held_s1_perp.keys()):
             imb = abs(held_s1_spot.get(c, 0.0) + held_s1_perp.get(c, 0.0))
+            if imb > 1e-12:
+                unhedged_carry_bar_coins += 1
             if imb > max_carry_delta_imbalance:
                 max_carry_delta_imbalance = imb
 
@@ -2146,89 +2210,87 @@ def simulate_spot_basis_notices_engine(
         # 2. Execute end-of-day `t` rebalance toward target[t - lag]
         #    (becomes held[t + 1]; crossing fees & spread charged at bar `t` close)
         # ------------------------------------------------------------------
+        bar_arrived_t = panel.bar_arrival_ts(t) <= panel.bar_close_ts_ms[t]
         src_idx = t - lag
-        if src_idx >= 0 and nav_prev_f > 0.0:
-            tgt_s1_s = targets["s1_spot"][src_idx]
-            tgt_s1_p = targets["s1_perp"][src_idx]
-            tgt_s2_p = targets["s2_perp"][src_idx]
-            tgt_s3_p = targets["s3_perp"][src_idx]
+        if not bar_arrived_t or not targets["freshness_ok"]:
+            # Fail closed: unarrived or stale bar CANNOT drive a fill at decision_ts_ms[t].
+            if not bar_arrived_t:
+                exec_arrival_gate_skips += 1
+            new_s1_s, tr_s1_s, pf1s, sk1s = dict(held_s1_spot), {}, 0, 0
+            new_s1_p, tr_s1_p, pf1p, sk1p = dict(held_s1_perp), {}, 0, 0
+            new_s2_p, tr_s2_p, pf2, sk2 = dict(held_s2_perp), {}, 0, 0
+            new_s3_p, tr_s3_p, pf3, sk3 = dict(held_s3_perp), {}, 0, 0
         else:
-            tgt_s1_s, tgt_s1_p, tgt_s2_p, tgt_s3_p = {}, {}, {}, {}
+            if src_idx >= 0 and nav_prev_f > 0.0:
+                tgt_s1_s = targets["s1_spot"][src_idx]
+                tgt_s1_p = targets["s1_perp"][src_idx]
+                tgt_s2_p = targets["s2_perp"][src_idx]
+                tgt_s3_p = targets["s3_perp"][src_idx]
+            else:
+                tgt_s1_s, tgt_s1_p, tgt_s2_p, tgt_s3_p = {}, {}, {}, {}
 
-        # Track per-event cap compliance on Sleeves 2 & 3 (excluding BTC hedge leg)
-        for c, v in tgt_s3_p.items():
-            if c != btc and abs(v) > max_observed_event_weight:
-                max_observed_event_weight = abs(v)
+            # Track per-event cap compliance on Sleeves 2 & 3 (excluding BTC hedge leg)
+            for c, v in tgt_s3_p.items():
+                if c != btc and abs(v) > max_observed_event_weight:
+                    max_observed_event_weight = abs(v)
 
-        # Pair-matched execution for Sleeve 1 (maintain delta neutrality even under partial fills!)
-        new_s1_s, tr_s1_s, pf1s, sk1s = _apply_order_execution_realism(
-            held_s1_spot,
-            tgt_s1_s,
-            nav_usd=nav_prev_f,
-            qvol_map=panel.spot_qvol,
-            px_map=panel.spot_close,
-            t_exec=t,
-            min_order_usd=cfg.min_order_usd,
-            max_daily_pov=cfg.max_daily_pov,
-        )
-        new_s1_p, tr_s1_p, pf1p, sk1p = _apply_order_execution_realism(
-            held_s1_perp,
-            tgt_s1_p,
-            nav_usd=nav_prev_f,
-            qvol_map=panel.perp_qvol,
-            px_map=panel.perp_close,
-            t_exec=t,
-            min_order_usd=cfg.min_order_usd,
-            max_daily_pov=cfg.max_daily_pov,
-        )
-        # Enforce strict delta-neutral pair synchronization after partial fills
-        for c in set(new_s1_s.keys()) | set(new_s1_p.keys()):
-            ws_n = new_s1_s.get(c, 0.0)
-            wp_n = new_s1_p.get(c, 0.0)
-            if abs(ws_n + wp_n) > 1e-12:
-                m_mag = min(abs(ws_n), abs(wp_n))
-                if m_mag <= 1e-12:
-                    new_s1_s.pop(c, None)
-                    new_s1_p.pop(c, None)
-                else:
-                    sgn = 1.0 if ws_n > 0.0 else -1.0
-                    new_s1_s[c] = sgn * m_mag
-                    new_s1_p[c] = -sgn * m_mag
-                tr_s1_s[c] = new_s1_s.get(c, 0.0) - held_s1_spot.get(c, 0.0)
-                tr_s1_p[c] = new_s1_p.get(c, 0.0) - held_s1_perp.get(c, 0.0)
+            # Independent executable fills per leg for Sleeve 1:
+            # NEVER overwrite a thin leg's actual volume-capped fill to fabricate matched books!
+            # Preserve each leg's actual executable fill and carry any residual unhedged exposure forward.
+            new_s1_s, tr_s1_s, pf1s, sk1s = _apply_order_execution_realism(
+                held_s1_spot,
+                tgt_s1_s,
+                nav_usd=nav_prev_f,
+                qvol_map=panel.spot_qvol,
+                px_map=panel.spot_close,
+                t_exec=t,
+                min_order_usd=cfg.min_order_usd,
+                max_daily_pov=cfg.max_daily_pov,
+            )
+            new_s1_p, tr_s1_p, pf1p, sk1p = _apply_order_execution_realism(
+                held_s1_perp,
+                tgt_s1_p,
+                nav_usd=nav_prev_f,
+                qvol_map=panel.perp_qvol,
+                px_map=panel.perp_close,
+                t_exec=t,
+                min_order_usd=cfg.min_order_usd,
+                max_daily_pov=cfg.max_daily_pov,
+            )
 
-        new_s2_p, tr_s2_p, pf2, sk2 = _apply_order_execution_realism(
-            held_s2_perp,
-            tgt_s2_p,
-            nav_usd=nav_prev_f,
-            qvol_map=panel.perp_qvol,
-            px_map=panel.perp_close,
-            t_exec=t,
-            min_order_usd=cfg.min_order_usd,
-            max_daily_pov=cfg.max_daily_pov,
-        )
-        new_s3_p, tr_s3_p, pf3, sk3 = _apply_order_execution_realism(
-            held_s3_perp,
-            tgt_s3_p,
-            nav_usd=nav_prev_f,
-            qvol_map=panel.perp_qvol,
-            px_map=panel.perp_close,
-            t_exec=t,
-            min_order_usd=cfg.min_order_usd,
-            max_daily_pov=cfg.max_daily_pov,
-        )
+            new_s2_p, tr_s2_p, pf2, sk2 = _apply_order_execution_realism(
+                held_s2_perp,
+                tgt_s2_p,
+                nav_usd=nav_prev_f,
+                qvol_map=panel.perp_qvol,
+                px_map=panel.perp_close,
+                t_exec=t,
+                min_order_usd=cfg.min_order_usd,
+                max_daily_pov=cfg.max_daily_pov,
+            )
+            new_s3_p, tr_s3_p, pf3, sk3 = _apply_order_execution_realism(
+                held_s3_perp,
+                tgt_s3_p,
+                nav_usd=nav_prev_f,
+                qvol_map=panel.perp_qvol,
+                px_map=panel.perp_close,
+                t_exec=t,
+                min_order_usd=cfg.min_order_usd,
+                max_daily_pov=cfg.max_daily_pov,
+            )
 
         total_partial_fills += pf1s + pf1p + pf2 + pf3
         total_min_order_skips += sk1s + sk1p + sk2 + sk3
 
         # Explicit crossing execution costs (NO mid fills!)
         day_turn = 0.0
+        s1_traded_coins: set[str] = set()
         for c, dw in tr_s1_s.items():
             mag = abs(dw)
             if mag <= 1e-12:
                 continue
             day_turn += mag
-            sleeve_trade_counts["spot_perp_cash_and_carry"] += 1
+            s1_traded_coins.add(c)
             hs = panel.spot_half_spread_bp[c][t]
             hs_v = float(hs) if _valid_nonneg(hs) else 3.0  # type: ignore[arg-type]
             slip = cfg.slip_large_bp if c in top10 else cfg.slip_small_bp
@@ -2239,10 +2301,12 @@ def simulate_spot_basis_notices_engine(
             if mag <= 1e-12:
                 continue
             day_turn += mag
+            s1_traded_coins.add(c)
             hs = panel.perp_half_spread_bp[c][t]
             hs_v = float(hs) if _valid_nonneg(hs) else 2.5  # type: ignore[arg-type]
             slip = cfg.slip_large_bp if c in top10 else cfg.slip_small_bp
             s_exec_ret["spot_perp_cash_and_carry"] += mag * ((perp_fee_bp + hs_v + slip) * cmult / BP_DIVISOR)
+        sleeve_trade_counts["spot_perp_cash_and_carry"] += len(s1_traded_coins)
 
         for c, dw in tr_s2_p.items():
             mag = abs(dw)
@@ -2276,6 +2340,10 @@ def simulate_spot_basis_notices_engine(
         held_s1_perp = new_s1_p
         held_s2_perp = new_s2_p
         held_s3_perp = new_s3_p
+        for c in set(held_s1_spot.keys()) | set(held_s1_perp.keys()):
+            imb_post = abs(held_s1_spot.get(c, 0.0) + held_s1_perp.get(c, 0.0))
+            if imb_post > max_carry_delta_imbalance:
+                max_carry_delta_imbalance = imb_post
 
         # ------------------------------------------------------------------
         # 3. Exact Decimal NAV Accounting (Exact $0.00 conservation residual!)
@@ -2331,6 +2399,7 @@ def simulate_spot_basis_notices_engine(
             {
                 "d": panel.dates[t],
                 "s1": {k: _clean_float(v, 6) for k, v in sorted(held_s1_spot.items())},
+                "s1p": {k: _clean_float(v, 6) for k, v in sorted(held_s1_perp.items())},
                 "s2": {k: _clean_float(v, 6) for k, v in sorted(held_s2_perp.items())},
                 "s3": {k: _clean_float(v, 6) for k, v in sorted(held_s3_perp.items())},
                 "r": _clean_float(day_net_r, 8),
@@ -2459,11 +2528,13 @@ def simulate_spot_basis_notices_engine(
         "diagnostics": {
             **targets["diagnostics"],
             "freshness_ok": bool(targets["freshness_ok"]),
+            "exec_arrival_gate_skips": int(exec_arrival_gate_skips),
             "partial_fills": int(total_partial_fills),
             "min_order_skips": int(total_min_order_skips),
             "delist_force_closes": int(total_delist_force_closes),
             "max_observed_event_weight": _clean_float(max_observed_event_weight, 6),
             "max_carry_delta_imbalance": _clean_float(max_carry_delta_imbalance, 10),
+            "unhedged_carry_bar_coins": int(unhedged_carry_bar_coins),
             "total_trades": int(sum(sleeve_trade_counts.values())),
             "spot_fee_bp_applied": _clean_float(spot_fee_bp, 2),
             "perp_fee_bp_applied": _clean_float(perp_fee_bp, 2),
@@ -2598,6 +2669,7 @@ def verify_spot_basis_lookahead_invariance(
         data_age_hours=panel.data_age_hours,
         provenance_tag=panel.provenance_tag,
         metadata=panel.metadata,
+        bar_arrival_ts_ms=panel.bar_arrival_ts_ms,
     )
 
     mut_sim = simulate_spot_basis_notices_engine(
@@ -2612,7 +2684,7 @@ def verify_spot_basis_lookahead_invariance(
     for i in range(cut + 1):
         bp = base_prefix[i]
         mp = mut_prefix[i]
-        if bp["s1"] != mp["s1"] or bp["s2"] != mp["s2"] or bp["s3"] != mp["s3"]:
+        if bp["s1"] != mp["s1"] or bp["s1p"] != mp["s1p"] or bp["s2"] != mp["s2"] or bp["s3"] != mp["s3"]:
             weight_mismatches += 1
         if bp["r"] != mp["r"]:
             return_mismatches += 1

@@ -830,6 +830,189 @@ def test_isolated_disk_loader_honest_empty_state_and_csv_loading(tmp_path: Path)
     assert sim_disk["nav_accounting"]["conservation_verified"] is True
 
 
+def test_gold_cross_instrument_switch_fails_closed_zero_return_and_flattens() -> None:
+    """Prove Sleeve 1 NEVER books a cross-instrument (next.open / prev.close - 1) return
+    when gold_bar switches instrument identity (e.g. GLD ~$240 -> PAXG ~$2,800), instead
+    booking 0.0 return, flattening held position, and resetting indicator state fail-closed.
+    """
+    start_dt = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    bars = []
+    gld_px = 240.0
+    paxg_px = 2_800.0
+    for t in range(65):
+        dt = start_dt + timedelta(days=t)
+        open_ts = int(dt.timestamp() * 1000)
+        if t < 45:
+            # Strong trending GLD rally so Sleeve 1 enters and holds a real long position before switch
+            o = gld_px
+            c = gld_px * (1.001 if t < 20 else 1.012)
+            hi = c * 1.004
+            lo = o * 0.998
+            vol = 100_000.0 if t < 20 else 400_000.0
+            gld_px = c
+            gb = AssetBar("GLD", "gold", o, hi, lo, c, vol, funding_rate_day=0.0, half_spread_bp=0.5, oneway_fee_bp=4.5, slippage_bp=0.0)
+        else:
+            # Abrupt instrument switch to PAXG at ~10x higher price scale!
+            o = paxg_px
+            c = paxg_px * 1.002
+            hi = c * 1.004
+            lo = o * 0.998
+            vol = 300_000.0
+            paxg_px = c
+            gb = AssetBar("PAXG", "gold", o, hi, lo, c, vol, funding_rate_day=0.0001, half_spread_bp=0.5, oneway_fee_bp=4.5, slippage_bp=0.0)
+        bars.append(
+            FounderChassisDayBar(
+                date=dt.strftime("%Y-%m-%d"),
+                open_ts_ms=open_ts,
+                gold_bar=gb,
+                assets={gb.symbol: gb},
+            )
+        )
+
+    panel = FounderChassisPanel(bars=tuple(bars))
+    cfg = FounderChassisConfig(
+        gold_sleeve_weight=1.0,
+        trend_sleeve_weight=0.0,
+        stable_sleeve_weight=0.0,
+        futures_sleeve_weight=0.0,
+    )
+    sim = simulate_founder_chassis_engine(panel, cfg, include_gold_venue_comparison=True)
+
+    # Must have held a real position before bar 45 (so a buggy cross-instrument gap would have been ~+500%)
+    assert abs(sim["daily_gross_returns"][44]) > 1e-4
+    # On bar 45 (GLD -> PAXG switch): MUST book 0.0 gross return (zero cross-instrument jump!) and flatten!
+    assert sim["daily_gross_returns"][45] == 0.0
+    assert sim["daily_net_returns"][45] <= 0.0
+    assert abs(sim["daily_net_returns"][45]) < 0.01  # only conservative exit crossing cost
+    # Immediately after switch bar (bar 46), position is flat during fresh PAXG warmup
+    assert sim["daily_gross_returns"][46] == 0.0
+    assert sim["gold_execution_audit"]["instrument_switches_count"] == 1
+    assert sim["nav_accounting"]["conservation_verified"] is True
+
+    # Venue comparison must ALSO fail closed across the switch with zero phantom return spike
+    comp = sim["gold_venue_comparison"]
+    assert comp["hl_crypto_perp_10bp_rt"]["instrument_switches_count"] == 1
+    assert comp["mt5_raw_2bp_rt"]["instrument_switches_count"] == 1
+    assert comp["hl_crypto_perp_10bp_rt"]["cumulative_return"] < 1.0  # NOT +900% cross-instrument artifact!
+
+
+def test_disk_loader_separates_mt5_xauusd_vs_hl_paxg_no_gld_stitching_and_proxy_tags(tmp_path: Path) -> None:
+    pd = pytest.importorskip("pandas")
+
+    (tmp_path / "data" / "etf").mkdir(parents=True)
+    start_dt = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    # 1. Staggered GLD (days 0..59, ~$250) + PAXG (days 15..59, ~$2650), NO XAUUSD yet
+    gld_rows = ["date,open,high,low,close,volume"]
+    paxg_rows = ["time,open,high,low,close,volume"]
+    for d in range(60):
+        day_dt = start_dt + timedelta(days=d)
+        gld_px = 250.0 + d * 0.6
+        gld_rows.append(
+            f"{day_dt.strftime('%Y-%m-%d')},{gld_px:.2f},{gld_px+1.5:.2f},{gld_px-1.0:.2f},{gld_px+0.5:.2f},60000"
+        )
+        if d >= 15:
+            p_px = 2650.0 + (d - 15) * (1.0 if d < 35 else 18.0)
+            for h in (0, 12):
+                ts_s = (day_dt + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S")
+                paxg_rows.append(f"{ts_s},{p_px:.2f},{p_px+8:.2f},{p_px-5:.2f},{p_px+4:.2f},200000")
+
+    (tmp_path / "data" / "etf" / "GLD_D1.csv").write_text("\n".join(gld_rows), encoding="utf-8")
+    (tmp_path / "data" / "PAXGUSDT_H1.csv").write_text("\n".join(paxg_rows), encoding="utf-8")
+
+    panel_proxy = load_founder_chassis_panel_from_disk(tmp_path, strict=True)
+    assert len(panel_proxy) == 60
+    # NEVER stitch GLD into gold_bar on pre-PAXG days 0..14!
+    assert all(panel_proxy.bars[i].gold_bar is None for i in range(15))
+    assert all(panel_proxy.bars[i].gold_bar is not None and panel_proxy.bars[i].gold_bar.symbol == "PAXG" for i in range(15, 60))
+    assert all(panel_proxy.bars[i].mt5_gold_bar is None for i in range(60))
+    assert panel_proxy.source_manifest["hl_gold_source_symbol"] == "PAXG"
+    assert panel_proxy.source_manifest["hl_gold_tape_is_proxy"] is False
+    assert panel_proxy.source_manifest["mt5_gold_tape_is_proxy"] is True
+    assert panel_proxy.source_manifest["gold_tape_is_proxy"] is True
+
+    # Venue comparison explicitly flags mt5_raw_2bp_rt as proxy when XAUUSD is absent
+    sim_proxy = simulate_founder_chassis_engine(panel_proxy, include_gold_venue_comparison=True)
+    comp_p = sim_proxy["gold_venue_comparison"]
+    assert comp_p["hl_crypto_perp_10bp_rt"]["gold_data_source_symbol"] == "PAXG"
+    assert comp_p["hl_crypto_perp_10bp_rt"]["gold_tape_is_proxy"] is False
+    assert comp_p["mt5_raw_2bp_rt"]["gold_data_source_symbol"] == "PAXG"
+    assert comp_p["mt5_raw_2bp_rt"]["gold_tape_is_proxy"] is True
+    assert comp_p["mt5_vs_hl_comparison"]["shared_proxy_tape_used"] is True
+
+    # Direct simulation in mt5_raw_2bp mode also explicitly tags proxy provenance
+    sim_mt5_proxy = simulate_founder_chassis_engine(
+        panel_proxy, FounderChassisConfig(gold_venue_mode="mt5_raw_2bp"), include_gold_venue_comparison=False
+    )
+    assert sim_mt5_proxy["gold_execution_audit"]["gold_tape_is_proxy"] is True
+    assert sim_mt5_proxy["gold_execution_audit"]["gold_data_source_symbol"] == "PAXG"
+
+    # 2. Now add real MT5 XAUUSD parquet (data/mt5_live/XAUUSD.parquet) with its own distinct Mon-Fri price path!
+    mt5_live_dir = tmp_path / "data" / "mt5_live"
+    mt5_live_dir.mkdir(parents=True)
+    xau_dates = []
+    xau_o, xau_h, xau_l, xau_c, xau_v = [], [], [], [], []
+    x_px = 2700.0
+    for d in range(60):
+        day_dt = start_dt + timedelta(days=d)
+        if day_dt.weekday() >= 5:
+            continue  # MT5 XAUUSD closed on weekends!
+        # Distinct downtrend/oscillation trajectory vs PAXG's rally
+        nxt = x_px * (1.003 if d < 25 else 0.990)
+        xau_dates.append(day_dt)
+        xau_o.append(x_px)
+        xau_h.append(max(x_px, nxt) * 1.004)
+        xau_l.append(min(x_px, nxt) * 0.996)
+        xau_c.append(nxt)
+        xau_v.append(150_000.0 if d < 25 else 500_000.0)
+        x_px = nxt
+    pd.DataFrame(
+        {"open": xau_o, "high": xau_h, "low": xau_l, "close": xau_c, "volume": xau_v},
+        index=pd.DatetimeIndex(xau_dates),
+    ).to_parquet(mt5_live_dir / "XAUUSD.parquet")
+
+    panel_real = load_founder_chassis_panel_from_disk(tmp_path, strict=True)
+    assert "data/mt5_live/XAUUSD.parquet" in panel_real.source_manifest["loaded_sources"]
+    assert panel_real.source_manifest["mt5_gold_source_symbol"] == "XAUUSD"
+    assert panel_real.source_manifest["mt5_gold_tape_is_proxy"] is False
+    assert panel_real.source_manifest["hl_gold_tape_is_proxy"] is False
+    assert panel_real.source_manifest["gold_tape_is_proxy"] is False
+
+    # MT5 mode uses real XAUUSD tape (non-proxy) and HL mode uses PAXG tape (non-proxy)!
+    sim_real_hl = simulate_founder_chassis_engine(
+        panel_real, FounderChassisConfig(gold_venue_mode="hl_perp_10bp"), include_gold_venue_comparison=True
+    )
+    sim_real_mt5 = simulate_founder_chassis_engine(
+        panel_real, FounderChassisConfig(gold_venue_mode="mt5_raw_2bp"), include_gold_venue_comparison=False
+    )
+    assert sim_real_hl["gold_execution_audit"]["gold_data_source_symbol"] == "PAXG"
+    assert sim_real_hl["gold_execution_audit"]["gold_tape_is_proxy"] is False
+    assert sim_real_mt5["gold_execution_audit"]["gold_data_source_symbol"] == "XAUUSD"
+    assert sim_real_mt5["gold_execution_audit"]["gold_tape_is_proxy"] is False
+    assert sim_real_mt5["gold_execution_audit"]["instrument_switches_count"] == 0
+
+    comp_r = sim_real_hl["gold_venue_comparison"]
+    assert comp_r["mt5_raw_2bp_rt"]["gold_data_source_symbol"] == "XAUUSD"
+    assert comp_r["mt5_raw_2bp_rt"]["gold_tape_is_proxy"] is False
+    assert comp_r["hl_crypto_perp_10bp_rt"]["gold_data_source_symbol"] == "PAXG"
+    assert comp_r["hl_crypto_perp_10bp_rt"]["gold_tape_is_proxy"] is False
+    assert comp_r["mt5_vs_hl_comparison"]["shared_proxy_tape_used"] is False
+    # Distinct underlying tapes must NOT produce identical gross price PnL!
+    assert comp_r["mt5_raw_2bp_rt"]["gross_price_pnl_usd"] != comp_r["hl_crypto_perp_10bp_rt"]["gross_price_pnl_usd"]
+
+    # 3. Also verify fallback path data/mt5/XAUUSD.parquet when data/mt5_live/XAUUSD.parquet is absent
+    (mt5_live_dir / "XAUUSD.parquet").unlink()
+    mt5_alt_dir = tmp_path / "data" / "mt5"
+    mt5_alt_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {"open": xau_o, "high": xau_h, "low": xau_l, "close": xau_c, "volume": xau_v},
+        index=pd.DatetimeIndex(xau_dates),
+    ).to_parquet(mt5_alt_dir / "XAUUSD.parquet")
+    panel_alt = load_founder_chassis_panel_from_disk(tmp_path, strict=True)
+    assert "data/mt5/XAUUSD.parquet" in panel_alt.source_manifest["loaded_sources"]
+    assert panel_alt.source_manifest["mt5_gold_tape_is_proxy"] is False
+
+
 # ---------------------------------------------------------------------------
 # 11. End-to-End Institutional Summary & Strict RFC-8259 JSON Serialization
 # ---------------------------------------------------------------------------

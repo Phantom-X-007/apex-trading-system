@@ -823,6 +823,50 @@ def _format_paper_runner_snap(snap: Mapping[str, Any], *, state_on_disk: bool) -
     }
 
 
+def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
+    """Read-only parser for ``state/paper/omni_market_stack/omni_stack_summary.json`` (never fabricates)."""
+    rel = "state/paper/omni_market_stack/omni_stack_summary.json"
+    empty: Dict[str, Any] = {
+        "present": False,
+        "status": "NOT YET WRITTEN",
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": PROVENANCE_STACK_SHADOW,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "state_path": rel,
+        "engines_loaded": [],
+        "total_sleeves_loaded": 0,
+        "date_range": {},
+        "flagship_metrics": {},
+        "flagship_accounting": {},
+        "verticals": {},
+        "multi_venue_omni_matrix": [],
+    }
+    p = root / "state" / "paper" / "omni_market_stack" / "omni_stack_summary.json"
+    doc = _safe_read_json(p, root)
+    if doc is None:
+        return empty
+    if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
+        return {**empty, "present": True, "status": "SAFETY_CONTRACT_MISMATCH"}
+    flag = doc.get("flagship_omni_stack") if isinstance(doc.get("flagship_omni_stack"), Mapping) else {}
+    return {
+        "present": True,
+        "status": "ACTIVE",
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_OMNI_REAL_DATA"),
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "state_path": rel,
+        "engines_loaded": list(doc.get("engines_loaded") or []),
+        "total_sleeves_loaded": int(doc.get("total_sleeves_loaded") or 0),
+        "date_range": dict(doc.get("date_range") or {}),
+        "flagship_metrics": dict(flag.get("metrics") or {}),
+        "flagship_accounting": dict(flag.get("decimal_nav_accounting") or {}),
+        "verticals": dict(flag.get("verticals") or {}),
+        "multi_venue_omni_matrix": list(doc.get("multi_venue_omni_matrix") or []),
+    }
+
+
 def _load_paper_marathon_snapshot(root: Path) -> Dict[str, Any]:
     """Read-only parser for ``state/paper/live_marathon/marathon_summary.json`` (never fabricates absent data)."""
     default_order = ["prime_10v_lp", "prime_35v_prop", "prime_50v_maxprop", "prime_dynamic_ratchet"]
@@ -2323,6 +2367,7 @@ def build_predictions_and_performance_payload(
 
     paper_runner_snap = _load_paper_runner_snapshot(base_root)
     paper_marathon_snap = _load_paper_marathon_snapshot(base_root)
+    omni_market_snap = _load_omni_market_snapshot(base_root)
 
     stacks = list(prime_bundle.get("stacks") or ())
     corr_matrix = dict(prime_bundle.get("correlation_matrix") or {"available": False})
@@ -2334,13 +2379,14 @@ def build_predictions_and_performance_payload(
         "correlation_matrix": corr_matrix,
         "paper_runner_snapshot": paper_runner_snap,
         "paper_marathon": paper_marathon_snap,
+        "omni_market_stack": omni_market_snap,
         "regime_summary": regime_summary,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "disclosures": [
             "PAPER_SHADOW_ONLY: all multi-stack curves and correlations are strictly offline shadow research (live_order_capable=False).",
             "DSR is deflated across firm-wide REGISTRY_TRIALS=320 and FIRM_SR_SD=0.91 (docs/GROUND_TRUTH.md §5).",
-            "On-disk forward engines & the $200k Paper Marathon reflect real local files under state/ only; absent feeds display NOT YET WRITTEN.",
+            "On-disk forward engines, $200k Paper Marathon & Wave 17 Omni-Market Superstack reflect real local files under state/ only; absent feeds display NOT YET WRITTEN.",
         ],
     }
 
@@ -2410,6 +2456,7 @@ def build_predictions_and_performance_payload(
         "provenance_breakdown": prov_counts,
         "paper_marathon_present": bool(paper_marathon_snap.get("present", False)),
         "paper_marathon_ticks": int(paper_marathon_snap.get("tick_count", 0) or 0),
+        "omni_market_stack_present": bool(omni_market_snap.get("present", False)),
     }
 
     payload: Dict[str, Any] = {
@@ -2420,6 +2467,7 @@ def build_predictions_and_performance_payload(
         "summary": summary,
         "stack_performance": stack_performance,
         "paper_marathon": paper_marathon_snap,
+        "omni_market_stack": omni_market_snap,
         "live_forward_engines": live_forward_engines,
         "alpha_predictions": normalized_preds,
     }

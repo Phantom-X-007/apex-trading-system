@@ -1673,6 +1673,11 @@ def simulate_l2_depth_mm_engine(
     inv_liq_notional_usd = 0.0
     max_obs_sym_inv = 0.0
     max_obs_gross_inv = 0.0
+    s3_max_side_fill_frac = 0.0
+    s3_bid_touches = 0
+    s3_ask_touches = 0
+    s3_both_touches = 0
+    s3_no_touch_bars = 0
     active_depth1_totals: List[float] = []
 
     for t in range(n_bars):
@@ -1926,33 +1931,81 @@ def simulate_l2_depth_mm_engine(
                 if quote_side_usd < cfg.min_order_usd:
                     continue
 
-                # Skewed arrival asymmetry:
+                # Side-specific price-touch evidence from [bar.low, bar.high]:
+                # - Resting bid fills ONLY if bar.low <= as_quote.bid_px
+                # - Resting ask fills ONLY if bar.high >= as_quote.ask_px
+                # - Each side's filled quantity is strictly capped at <= 1.00 * quote_side_usd (NEVER > 100%)
+                # - Matched round-trip spread capture applies ONLY on min(buy_usd, sell_usd) when BOTH sides touched
+                # - Unmatched single-side fill creates explicit directional inventory marked to bar close
+                ser_s3 = panel.series[sym]
+                bar_hi_s3 = float(ser_s3.high_px[t])
+                bar_lo_s3 = float(ser_s3.low_px[t])
+                bar_cl_s3 = float(ser_s3.close_px[t])
+
+                bid_px = as_quote.bid_px
+                ask_px = as_quote.ask_px
+                bid_touched = (bid_px is not None) and (bid_px > 0.0) and (bar_lo_s3 <= bid_px)
+                ask_touched = (ask_px is not None) and (ask_px > 0.0) and (bar_hi_s3 >= ask_px)
+
+                if bid_touched and ask_touched:
+                    s3_both_touches += 1
+                    s3_bid_touches += 1
+                    s3_ask_touches += 1
+                elif bid_touched:
+                    s3_bid_touches += 1
+                elif ask_touched:
+                    s3_ask_touches += 1
+                else:
+                    s3_no_touch_bars += 1
+                    continue
+
+                # Skewed arrival asymmetry conditioned on verified price touch:
                 # - Positive inventory -> reservation price < mid -> ask tighter -> sell fills exceed buy fills (mean reversion!)
                 # - Negative market return -> sellers hit our bid -> buy fills exceed sell fills (adverse selection!)
                 # - During extreme informed sweeps (|ret_z| > 2.5), resting side absorbs heavy one-sided toxic flow.
                 u_q = _clip(q_prev / cfg.s3_max_symbol_inventory, -1.0, 1.0)
                 ret_z = _clip(bar_ret[sym] / sig_safe, -8.0, 8.0)
                 skew_pull = 0.45 * u_q
-                sweep_intensity = 0.28 * math.tanh(0.60 * ret_z) + 0.14 * max(0.0, abs(ret_z) - 2.0) * (1.0 if ret_z >= 0.0 else -1.0)
+                sweep_intensity = 0.22 * math.tanh(0.60 * ret_z) + 0.14 * max(0.0, abs(ret_z) - 2.0) * (1.0 if ret_z >= 0.0 else -1.0)
                 flow_push = _clip(sweep_intensity, -0.82, 0.82)
 
-                # Buy fill fraction vs sell fill fraction
-                buy_fill_frac = _clip(p_fill * (1.0 - skew_pull - flow_push), 0.02, 1.35)
-                sell_fill_frac = _clip(p_fill * (1.0 + skew_pull + flow_push), 0.02, 1.35)
+                # Strictly cap each side's filled fraction in [0.0, 1.00] (never > 100% of quoted size!)
+                buy_fill_frac = _clip(p_fill * (1.0 - skew_pull - flow_push), 0.0, 1.0) if bid_touched else 0.0
+                sell_fill_frac = _clip(p_fill * (1.0 + skew_pull + flow_push), 0.0, 1.0) if ask_touched else 0.0
+                if buy_fill_frac > s3_max_side_fill_frac:
+                    s3_max_side_fill_frac = buy_fill_frac
+                if sell_fill_frac > s3_max_side_fill_frac:
+                    s3_max_side_fill_frac = sell_fill_frac
 
                 buy_usd = quote_side_usd * buy_fill_frac
                 sell_usd = quote_side_usd * sell_fill_frac
-                matched_usd = min(buy_usd, sell_usd)
+                matched_usd = min(buy_usd, sell_usd) if (bid_touched and ask_touched) else 0.0
                 unbalanced_usd = abs(buy_usd - sell_usd)
                 total_mm_usd = buy_usd + sell_usd
 
-                if total_mm_usd > 0.0:
-                    total_trades += 1
-                    s3_turnover_sum += (total_mm_usd / max(nav_prev_f, 1.0))
+                if total_mm_usd <= 0.0:
+                    continue
 
-                # Capture full spread on matched round-trip volume + half-spread on unbalanced leg
-                eff_hs_bp = max(cfg.s3_min_half_spread_bp, min(as_quote.half_spread_bp, 0.78 * bar_spread_bp[sym]))
-                b_s3_gross_spread += (2.0 * matched_usd + 0.5 * unbalanced_usd) * (eff_hs_bp / BP_DIVISOR)
+                total_trades += 1
+                s3_turnover_sum += (total_mm_usd / max(nav_prev_f, 1.0))
+
+                # Matched round-trip spread capture ONLY on min(buy_usd, sell_usd) when BOTH sides touched,
+                # strictly price-consistent with the resting quotes (bid_px, ask_px) and capped at market realism
+                if matched_usd > 0.0 and bid_px is not None and ask_px is not None and as_quote.mid_px > _EPS:
+                    quoted_rt_frac = max(0.0, (ask_px - bid_px) / as_quote.mid_px)
+                    b_s3_gross_spread += matched_usd * quoted_rt_frac
+
+                # Unmatched directional fill (single-sided touch OR residual imbalance) creates explicit
+                # directional inventory marked from its touched quote price to bar close!
+                if buy_usd > sell_usd and bid_px is not None and bid_px > _EPS:
+                    unmatched_buy_usd = buy_usd - sell_usd
+                    mtm_ret_buy = _clip((bar_cl_s3 / bid_px) - 1.0, -0.95, 5.0)
+                    b_s3_inv_mtm_pnl += unmatched_buy_usd * mtm_ret_buy
+                elif sell_usd > buy_usd and ask_px is not None and ask_px > _EPS:
+                    unmatched_sell_usd = sell_usd - buy_usd
+                    mtm_ret_sell = _clip((bar_cl_s3 / ask_px) - 1.0, -0.95, 5.0)
+                    b_s3_inv_mtm_pnl += -unmatched_sell_usd * mtm_ret_sell
+
                 b_s3_maker_fee += total_mm_usd * (cfg.s3_house_maker_fee_bp * cfg.cost_mult / BP_DIVISOR)
 
                 # Convex adverse-selection markout on unbalanced inventory fill into a moving/cascading market
@@ -2499,6 +2552,11 @@ def simulate_l2_depth_mm_engine(
             "inventory_liquidation_notional_usd": _clean_float(inv_liq_notional_usd, 2),
             "max_observed_symbol_inventory": _clean_float(max_obs_sym_inv, 6),
             "max_observed_gross_inventory": _clean_float(max_obs_gross_inv, 6),
+            "s3_max_side_fill_frac": _clean_float(s3_max_side_fill_frac, 6),
+            "s3_bid_touches": int(s3_bid_touches),
+            "s3_ask_touches": int(s3_ask_touches),
+            "s3_both_touches": int(s3_both_touches),
+            "s3_no_touch_bars": int(s3_no_touch_bars),
             "median_active_l2_depth1_usd": _clean_float(median_book_depth1_usd, 2),
         },
         "meucci_enb": meucci_enb,
@@ -3415,42 +3473,7 @@ def load_l2_depth_mm_panel_from_disk(
                 return s[: -len(suf)]
         return s
 
-    # 1. Optional real observed BBO spread summary from data/hl/tape/bbo
-    tape_spread_map: Dict[str, float] = {}
-    tape_files_read = 0
-    if tape_bbo_dir.is_dir() and max_tape_files > 0:
-        day_dirs = sorted(p for p in tape_bbo_dir.iterdir() if p.is_dir())
-        candidate_files: List[Path] = []
-        for dd in reversed(day_dirs):
-            files = sorted(
-                (f for f in dd.iterdir() if f.is_file() and (f.suffix == ".parquet" or f.name.endswith(".csv.gz") or f.suffix == ".csv")),
-                reverse=True,
-            )
-            candidate_files.extend(files)
-            if len(candidate_files) >= max_tape_files:
-                break
-        bbo_frames = []
-        for fp in candidate_files[:max_tape_files]:
-            try:
-                bdf = pd.read_parquet(fp) if fp.suffix == ".parquet" else pd.read_csv(fp)
-                if {"coin", "bid", "ask"}.issubset(bdf.columns):
-                    bdf = bdf[["coin", "bid", "ask"]].dropna()
-                    bdf = bdf[(bdf["bid"] > 0) & (bdf["ask"] > bdf["bid"])]
-                    if len(bdf) > 0:
-                        bbo_frames.append(bdf)
-                        tape_files_read += 1
-            except Exception:
-                continue
-        if bbo_frames:
-            all_bbo = pd.concat(bbo_frames, ignore_index=True)
-            mid = 0.5 * (all_bbo["bid"] + all_bbo["ask"])
-            all_bbo["spread_bp"] = (all_bbo["ask"] - all_bbo["bid"]) / mid * BP_DIVISOR
-            meds = all_bbo.groupby("coin")["spread_bp"].median()
-            for coin_k, sp_val in meds.items():
-                if _is_finite_real(sp_val) and float(sp_val) > 0.0:
-                    tape_spread_map[str(coin_k).upper()] = float(sp_val)
-
-    # 2. Discover depth, universe_ohlcv, and hl/d1 files
+    # 1. Discover depth, universe_ohlcv, and hl/d1 files
     depth_files = sorted(depth_dir.glob("*.parquet"))
     ohlcv_map: Dict[str, Path] = {}
     if ohlcv_dir.is_dir():
@@ -3465,7 +3488,7 @@ def load_l2_depth_mm_panel_from_disk(
     if not depth_files:
         raise FileNotFoundError(f"No parquet files found in {depth_dir.as_posix()}")
 
-    # 3. Parse depth + OHLCV pairs and collect overlapping date universe
+    # 2. Parse depth + OHLCV pairs and collect overlapping date universe
     parsed_records: List[Tuple[str, float, Any, Any, bool, str]] = []
     schema_variants: set[str] = set()
 
@@ -3586,8 +3609,116 @@ def load_l2_depth_mm_panel_from_disk(
     dates_tuple = tuple(ts.strftime("%Y-%m-%d") for ts in cal_idx)
     ts_ms_tuple = tuple(int(ts.value // 1_000_000) for ts in cal_idx)
     lag_days = max(0, int(depth_arrival_lag_days))
+    last_bar_date = cal_idx[-1]
+
+    # 3. Strictly causal per-date observed BBO spread summary from data/hl/tape/bbo
+    # NEVER broadcast future BBO medians backwards in time:
+    # - Scan day directories & files in ascending chronological order (so adding future files
+    #   never evicts earlier observations).
+    # - Parse exact UTC observed date per row/file (never backdating earlier than directory date).
+    # - Apply observed BBO spreads ONLY to bars with bar_date >= bbo_observed_date via a
+    #   strictly causal expanding median; bars prior to first observed BBO date use the
+    #   conservative uncalibrated default spread.
+    tape_daily_samples: Dict[str, Dict[Any, List[float]]] = {}
+    tape_files_read = 0
+
+    def _parse_dir_utc_day(name: str) -> Any:
+        ts_d = pd.to_datetime(name, format="%Y-%m-%d", utc=True, errors="coerce")
+        if pd.isna(ts_d):
+            return None
+        return ts_d.tz_localize(None).normalize()
+
+    def _parse_bbo_row_dates(df_bbo: Any, dir_day: Any) -> Any:
+        ts_col = None
+        for cand in ("time", "timestamp", "ts_ms", "ts", "date", "datetime"):
+            if cand in df_bbo.columns:
+                ts_col = cand
+                break
+        if ts_col is None:
+            if dir_day is None:
+                return None
+            return pd.Series(dir_day, index=df_bbo.index)
+        s_col = df_bbo[ts_col]
+        if pd.api.types.is_numeric_dtype(s_col):
+            num_s = pd.to_numeric(s_col, errors="coerce")
+            med = float(num_s.dropna().abs().median() or 0.0)
+            unit = "us" if med >= 1e14 else ("ms" if med >= 1e11 else "s")
+            dt_s = pd.to_datetime(num_s, unit=unit, utc=True, errors="coerce")
+        else:
+            dt_s = pd.to_datetime(s_col, utc=True, errors="coerce")
+        dt_naive = dt_s.dt.tz_convert("UTC").dt.tz_localize(None).dt.normalize()
+        if dir_day is not None:
+            dt_naive = dt_naive.fillna(dir_day)
+            # Never backdate an observation earlier than its dated directory partition
+            dt_naive = dt_naive.where(dt_naive >= dir_day, dir_day)
+        return dt_naive
+
+    if tape_bbo_dir.is_dir() and max_tape_files > 0:
+        day_dirs = sorted(p for p in tape_bbo_dir.iterdir() if p.is_dir())
+        candidate_entries: List[Tuple[Any, Path]] = []
+        for dd in day_dirs:
+            dir_day = _parse_dir_utc_day(dd.name)
+            # Skip future BBO day directories strictly beyond the panel's final bar date
+            if dir_day is not None and dir_day > last_bar_date:
+                continue
+            files = sorted(
+                f
+                for f in dd.iterdir()
+                if f.is_file()
+                and (f.suffix == ".parquet" or f.name.endswith(".csv.gz") or f.suffix == ".csv")
+            )
+            for fp in files:
+                candidate_entries.append((dir_day, fp))
+                if len(candidate_entries) >= max_tape_files:
+                    break
+            if len(candidate_entries) >= max_tape_files:
+                break
+
+        for dir_day, fp in candidate_entries[:max_tape_files]:
+            try:
+                bdf = pd.read_parquet(fp) if fp.suffix == ".parquet" else pd.read_csv(fp)
+                if not {"coin", "bid", "ask"}.issubset(bdf.columns):
+                    continue
+                obs_dates_s = _parse_bbo_row_dates(bdf, dir_day)
+                if obs_dates_s is None:
+                    continue
+                work = pd.DataFrame(
+                    {
+                        "coin": bdf["coin"],
+                        "bid": pd.to_numeric(bdf["bid"], errors="coerce"),
+                        "ask": pd.to_numeric(bdf["ask"], errors="coerce"),
+                        "obs_date": obs_dates_s,
+                    }
+                ).dropna()
+                work = work[(work["bid"] > 0.0) & (work["ask"] > work["bid"]) & (work["obs_date"] <= last_bar_date)]
+                if len(work) == 0:
+                    continue
+                mid = 0.5 * (work["bid"] + work["ask"])
+                work["spread_bp"] = (work["ask"] - work["bid"]) / mid * BP_DIVISOR
+                tape_files_read += 1
+                for (coin_k, odate), grp in work.groupby(["coin", "obs_date"]):
+                    coin_u = str(coin_k).upper()
+                    vals = [float(v) for v in grp["spread_bp"].tolist() if _is_finite_real(v) and float(v) > 0.0]
+                    if vals:
+                        tape_daily_samples.setdefault(coin_u, {}).setdefault(odate, []).extend(vals)
+            except Exception:
+                continue
+
+    # Collapse per-(coin, obs_date) samples into deterministic daily observed medians sorted by obs_date
+    tape_daily_medians: Dict[str, List[Tuple[Any, float]]] = {}
+    for coin_u, by_day in tape_daily_samples.items():
+        pts: List[Tuple[Any, float]] = []
+        for odate in sorted(by_day.keys()):
+            med_v = _median_finite(by_day[odate], 0.0)
+            if med_v > 0.0:
+                pts.append((odate, med_v))
+        if pts:
+            tape_daily_medians[coin_u] = pts
 
     series_map: Dict[str, SymbolDepthSeries] = {}
+    causal_last_spreads: Dict[str, float] = {}
+    causal_bars_calibrated = 0
+
     for sym, _, px_df, depth_norm, is_hl, _ in selected:
         px_al = px_df.reindex(cal_idx)
 
@@ -3603,14 +3734,31 @@ def load_l2_depth_mm_panel_from_disk(
         age_series = (cal_idx.to_series() - obs_dates).dt.days
         dep_ff = dep_reidx.ffill(limit=max_depth_stale_days)
 
-        # Observed tape spread anchor (or conservative depth-tier default when tape absent)
-        obs_tape_sp = tape_spread_map.get(sym)
-        base_sp = obs_tape_sp if (obs_tape_sp is not None and obs_tape_sp > 0.0) else (2.5 if is_hl else 4.5)
+        # Strictly causal expanding BBO spread calibration:
+        # bars with bar_date < first_obs_date use conservative uncalibrated default_sp;
+        # bars with bar_date >= obs_date use expanding median of observed BBO spreads <= bar_date.
+        default_sp = 2.5 if is_hl else 4.5
+        sym_bbo_pts = tape_daily_medians.get(sym, [])
+        bbo_ptr = 0
+        seen_bbo_meds: List[float] = []
+        last_causal_obs_sp: Optional[float] = None
 
         o_l, h_l, l_l, c_l, q_l = [], [], [], [], []
         b1_l, a1_l, b5_l, a5_l, sp_l, fd_l, age_l = [], [], [], [], [], [], []
 
         for i in range(len(cal_idx)):
+            bar_dt = cal_idx[i]
+            while bbo_ptr < len(sym_bbo_pts) and sym_bbo_pts[bbo_ptr][0] <= bar_dt:
+                seen_bbo_meds.append(sym_bbo_pts[bbo_ptr][1])
+                bbo_ptr += 1
+
+            if seen_bbo_meds:
+                base_sp_i = _median_finite(seen_bbo_meds, default_sp)
+                last_causal_obs_sp = base_sp_i
+                causal_bars_calibrated += 1
+            else:
+                base_sp_i = default_sp
+
             o_v = float(px_al["open"].iat[i]) if pd.notna(px_al["open"].iat[i]) else math.nan
             h_v = float(px_al["high"].iat[i]) if pd.notna(px_al["high"].iat[i]) else math.nan
             l_v = float(px_al["low"].iat[i]) if pd.notna(px_al["low"].iat[i]) else math.nan
@@ -3623,10 +3771,10 @@ def load_l2_depth_mm_panel_from_disk(
             age_raw = age_series.iat[i]
             age_v = int(age_raw) if pd.notna(age_raw) else None
 
-            # Dynamic causal spread scaled from observed tape/default anchor and bar range
+            # Dynamic causal spread scaled from causal observed BBO / default anchor and bar range
             if math.isfinite(h_v) and math.isfinite(l_v) and math.isfinite(c_v) and c_v > 0.0:
                 hl_range = max(0.0, (h_v - l_v) / c_v)
-                sp_v = max(0.35, base_sp * (0.75 + 12.0 * hl_range))
+                sp_v = max(0.35, base_sp_i * (0.75 + 12.0 * hl_range))
             else:
                 sp_v = math.nan
 
@@ -3643,6 +3791,9 @@ def load_l2_depth_mm_panel_from_disk(
             fd_l.append(0.0003)  # HL 10.95%/yr floor daily equivalent when funding parquet not attached
             age_l.append(age_v)
 
+        if last_causal_obs_sp is not None:
+            causal_last_spreads[sym] = last_causal_obs_sp
+
         series_map[sym] = SymbolDepthSeries(
             symbol=sym,
             open_px=tuple(o_l),
@@ -3658,10 +3809,10 @@ def load_l2_depth_mm_panel_from_disk(
             funding_daily=tuple(fd_l),
             depth_age_days=tuple(age_l),
             is_hl_listed=is_hl,
-            observed_tape_spread_bp=obs_tape_sp,
+            observed_tape_spread_bp=last_causal_obs_sp,
         )
 
-    med_tape_sp = _median_finite(list(tape_spread_map.values()), 0.0) if tape_spread_map else None
+    med_tape_sp = _median_finite(list(causal_last_spreads.values()), 0.0) if causal_last_spreads else None
     return L2DepthMMPanel(
         dates=dates_tuple,
         timestamps_ms=ts_ms_tuple,
@@ -3675,7 +3826,9 @@ def load_l2_depth_mm_panel_from_disk(
             "ohlcv_files_found": len(ohlcv_map),
             "hl_d1_files_found": len(hl_d1_map),
             "tape_bbo_files_read": int(tape_files_read),
-            "tape_bbo_coins_found": len(tape_spread_map),
+            "tape_bbo_coins_found": len(causal_last_spreads),
+            "tape_bbo_causal_bars_calibrated": int(causal_bars_calibrated),
+            "tape_bbo_calibration_mode": "CAUSAL_EXPANDING_MEDIAN_BAR_GE_OBS_DATE",
             "tape_bbo_median_spread_bp": None if med_tape_sp is None else _clean_float(med_tape_sp, 4),
             "depth_arrival_lag_days": int(lag_days),
             "max_depth_stale_days": int(max_depth_stale_days),

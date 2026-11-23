@@ -344,6 +344,9 @@ def test_split_guard_handles_unannounced_jump_systemic_crash_and_nan_bars() -> N
         meta=clean.meta,
         bars={a: tuple(bars_mut[a]) for a in clean.assets},
         twin_pairs=clean.twin_pairs,
+        clock_skew_s=clean.clock_skew_s,
+        data_age_hours=clean.data_age_hours,
+        data_age_ms=clean.data_age_ms,
     )
     g = run_corporate_action_split_guard(dirty_panel)
     reasons = {(r.asset, r.bar_idx): r.reason_code for r in g.quarantined_records}
@@ -371,6 +374,9 @@ def test_split_guard_handles_unannounced_jump_systemic_crash_and_nan_bars() -> N
         meta=clean.meta,
         bars={a: tuple(sys_bars[a]) for a in clean.assets},
         twin_pairs=clean.twin_pairs,
+        clock_skew_s=clean.clock_skew_s,
+        data_age_hours=clean.data_age_hours,
+        data_age_ms=clean.data_age_ms,
     )
     g_sys = run_corporate_action_split_guard(sys_panel)
     assert not any(r.bar_idx == 30 for r in g_sys.quarantined_records)
@@ -419,6 +425,9 @@ def test_reductions_never_blocked_by_emergency_funding_or_cooldown() -> None:
         meta=panel.meta,
         bars={a: tuple(bars_mut[a]) for a in panel.assets},
         twin_pairs=panel.twin_pairs,
+        clock_skew_s=panel.clock_skew_s,
+        data_age_hours=panel.data_age_hours,
+        data_age_ms=panel.data_age_ms,
     )
     sim = simulate_builder_markets_engine(stressed)
     # On bar 45, no asset paying +5% funding may INCREASE its long weight
@@ -543,11 +552,11 @@ def test_positive_funding_sign_convention_long_pays_short_receives() -> None:
         # Pump SILVER +4% on Sunday i=17 so Sleeve 1 goes SHORT SILVER at Sunday close; keep flat Monday
         px_g = 2600.0 if i < 17 else 2496.0
         px_s = 30.0 if i < 17 else 31.2
-        bars_g.append(BuilderBar(ds, om, om + DAY_MS, om + DAY_MS + 100, px_g, px_g, px_g, px_g, 20_000_000.0, 0.010, is_weekend=(wd in (5, 6)), is_rth_session=(wd < 5)))
-        bars_s.append(BuilderBar(ds, om, om + DAY_MS, om + DAY_MS + 100, px_s, px_s, px_s, px_s, 20_000_000.0, 0.010, is_weekend=(wd in (5, 6)), is_rth_session=(wd < 5)))
+        bars_g.append(BuilderBar(ds, om, om + DAY_MS, om + DAY_MS, px_g, px_g, px_g, px_g, 20_000_000.0, 0.010, is_weekend=(wd in (5, 6)), is_rth_session=(wd < 5), available_depth_usd=250_000.0))
+        bars_s.append(BuilderBar(ds, om, om + DAY_MS, om + DAY_MS, px_s, px_s, px_s, px_s, 20_000_000.0, 0.010, is_weekend=(wd in (5, 6)), is_rth_session=(wd < 5), available_depth_usd=250_000.0))
 
-    panel_long = BuilderMarketPanel(dates, ("xyz:GOLD",), {"xyz:GOLD": meta["xyz:GOLD"]}, {"xyz:GOLD": tuple(bars_g)}, ())
-    panel_short = BuilderMarketPanel(dates, ("xyz:SILVER",), {"xyz:SILVER": meta["xyz:SILVER"]}, {"xyz:SILVER": tuple(bars_s)}, ())
+    panel_long = BuilderMarketPanel(dates, ("xyz:GOLD",), {"xyz:GOLD": meta["xyz:GOLD"]}, {"xyz:GOLD": tuple(bars_g)}, (), clock_skew_s=0.0, data_age_hours=0.0, data_age_ms=0)
+    panel_short = BuilderMarketPanel(dates, ("xyz:SILVER",), {"xyz:SILVER": meta["xyz:SILVER"]}, {"xyz:SILVER": tuple(bars_s)}, (), clock_skew_s=0.0, data_age_hours=0.0, data_age_ms=0)
     cfg = BuilderMarketsConfig(
         enable_weekend_gap=True,
         enable_twin_parity=False,
@@ -568,6 +577,7 @@ def test_fail_closed_stale_data_and_clock_skew(fixture_panel: BuilderMarketPanel
         meta=fixture_panel.meta,
         bars=fixture_panel.bars,
         twin_pairs=fixture_panel.twin_pairs,
+        clock_skew_s=0.0,
         data_age_hours=72.0,  # > 48h GROUND_TRUTH.md §2 limit
     )
     sim_stale = simulate_builder_markets_engine(stale_panel)
@@ -582,6 +592,7 @@ def test_fail_closed_stale_data_and_clock_skew(fixture_panel: BuilderMarketPanel
         bars=fixture_panel.bars,
         twin_pairs=fixture_panel.twin_pairs,
         clock_skew_s=12.5,  # > 5.0s clock skew limit
+        data_age_hours=1.0,
     )
     sim_skew = simulate_builder_markets_engine(skew_panel)
     assert sim_skew["data_freshness_ok"] is False
@@ -792,3 +803,266 @@ def test_master_summary_strict_rfc8259_json_and_deterministic_sha256(
     assert "NaN" not in raw_json
     assert "Infinity" not in raw_json
     assert re.search(r"-0\.0(?:[,}\]\s]|$)", raw_json) is None
+
+
+# ---------------------------------------------------------------------------
+# 13. Codex Adversarial Audit W17-A Regression Tests
+# ---------------------------------------------------------------------------
+def test_regression_no_future_volume_market_selection_or_adv_fallback(tmp_path: Path) -> None:
+    from apex.strategies.builder_markets_super_engine import _compute_causal_liquidity_state
+
+    pd = pytest.importorskip("pandas")
+    d1_dir = tmp_path / "data" / "hl" / "xyz" / "d1"
+    d1_dir.mkdir(parents=True)
+
+    idx_d = pd.date_range("2026-08-01", periods=45, freq="D")
+    # xyz_DDD and xyz_EEE have huge future volume ONLY on days 35..44;
+    # loader max_assets=3 MUST sort deterministically by canonical symbol (never future ADV!).
+    for fname, spike_late in (
+        ("xyz_AAA.parquet", False),
+        ("xyz_BBB.parquet", False),
+        ("xyz_CCC.parquet", False),
+        ("xyz_DDD.parquet", True),
+        ("xyz_EEE.parquet", True),
+    ):
+        vols = [100.0 if (not spike_late or i < 35) else 50_000_000.0 for i in range(len(idx_d))]
+        df = pd.DataFrame(
+            {"o": [100.0] * len(idx_d), "h": [101.0] * len(idx_d), "l": [99.0] * len(idx_d), "c": [100.0] * len(idx_d), "v": vols},
+            index=idx_d,
+        )
+        df.to_parquet(d1_dir / fname)
+
+    p_early = load_builder_panel_from_disk(tmp_path, as_of_utc="2026-09-01T00:00:00Z", min_bars=20, max_assets=3)
+    p_full = load_builder_panel_from_disk(tmp_path, as_of_utc="2026-09-16T00:00:00Z", min_bars=20, max_assets=3)
+    assert p_early.assets == ("xyz:AAA", "xyz:BBB", "xyz:CCC")
+    assert p_full.assets == ("xyz:AAA", "xyz:BBB", "xyz:CCC")
+    for a in p_full.assets:
+        assert p_full.meta[a].base_adv_usd == 0.0
+
+    # Rolling liquidity helper MUST NOT fall back to meta.base_adv_usd when trailing history is empty,
+    # and MUST assign conservative non-top10 Tier 3 friction even when total assets <= 10!
+    d0 = date(2026, 1, 1)
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(10))
+    meta_4 = {
+        "xyz:AAA": BuilderAssetMeta("xyz:AAA", "xyz", "AAA", "equity", True, False, 5.0, 500_000_000.0),
+        "xyz:BBB": BuilderAssetMeta("xyz:BBB", "xyz", "BBB", "equity", True, False, 5.0, 10_000_000.0),
+        "xyz:CCC": BuilderAssetMeta("xyz:CCC", "xyz", "CCC", "equity", True, False, 5.0, 8_000_000.0),
+        "xyz:DDD": BuilderAssetMeta("xyz:DDD", "xyz", "DDD", "equity", True, False, 5.0, 6_000_000.0),
+    }
+    bars_4: Dict[str, List[BuilderBar]] = {a: [] for a in meta_4}
+    for i, ds in enumerate(dates):
+        d_cur = date.fromisoformat(ds)
+        om = _utc_ms(d_cur)
+        wd = d_cur.weekday()
+        for a in meta_4:
+            # xyz:AAA has 0 volume for i <= 5, and huge $900M volume ONLY in future i >= 6
+            vol = 900_000_000.0 if (a == "xyz:AAA" and i >= 6) else (0.0 if a == "xyz:AAA" else 10_000_000.0)
+            bars_4[a].append(
+                BuilderBar(
+                    ds, om, om + DAY_MS, om + DAY_MS, 100.0, 101.0, 99.0, 100.0, vol,
+                    funding_rate_daily=0.0, is_weekend=(wd in (5, 6)), is_rth_session=(wd < 5),
+                    available_depth_usd=100_000.0,
+                )
+            )
+    p4 = BuilderMarketPanel(
+        dates=dates,
+        assets=tuple(sorted(meta_4.keys())),
+        meta=meta_4,
+        bars={a: tuple(bars_4[a]) for a in meta_4},
+        twin_pairs=(),
+        clock_skew_s=0.0,
+        data_age_hours=0.0,
+        data_age_ms=0,
+    )
+    liq_t5 = _compute_causal_liquidity_state(p4, BuilderMarketsConfig(), t=5)
+    assert liq_t5["xyz:AAA"]["med_usd_vol"] == 0.0
+    assert liq_t5["xyz:AAA"]["has_trailing_vol"] == 0.0
+    assert liq_t5["xyz:AAA"]["liquidity_tier"] == 3.0
+    assert liq_t5["xyz:AAA"]["rank"] > 30.0
+    assert liq_t5["xyz:AAA"]["base_slip_bp"] == pytest.approx(SLIP_TIER3_BP)
+    assert liq_t5["xyz:AAA"]["base_hs_bp"] == pytest.approx(6.0)
+
+
+def test_regression_unarrived_bar_rejected_and_rejected_close_preserves_holding() -> None:
+    d0 = date(2026, 1, 1)
+    n_days = 30
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n_days))
+    meta = {
+        "xyz:GOLD": BuilderAssetMeta("xyz:GOLD", "xyz", "GOLD", "commodity", True, False, 10.0, 20_000_000.0),
+    }
+
+    def _build_gold_panel(
+        *,
+        mon_close: float = 2496.0,
+        mon_depth: float | None = 250_000.0,
+        mon_arrival_offset_ms: int = 0,
+        tue_close: float = 2620.8,  # +5% rally on Tuesday to verify real MTM exposure when stuck!
+    ) -> BuilderMarketPanel:
+        bars_g: List[BuilderBar] = []
+        for i, ds in enumerate(dates):
+            d_cur = date.fromisoformat(ds)
+            wd = d_cur.weekday()
+            om = _utc_ms(d_cur)
+            # Sunday i=17 drops -4% -> Sleeve 1 enters LONG GOLD at bar 17 close;
+            # Monday i=18 wants FULL CLOSE -> target_w == 0.0
+            if i < 17:
+                px = 2600.0
+                depth = 250_000.0
+                arr_off = 0
+            elif i == 17:
+                px = 2496.0
+                depth = 250_000.0
+                arr_off = 0
+            elif i == 18:
+                px = mon_close
+                depth = mon_depth
+                arr_off = mon_arrival_offset_ms
+            else:
+                px = tue_close
+                depth = 250_000.0
+                arr_off = 0
+            bars_g.append(
+                BuilderBar(
+                    ds, om, om + DAY_MS, om + DAY_MS + arr_off,
+                    px, px, px, px, 20_000_000.0, 0.0,
+                    is_weekend=(wd in (5, 6)), is_rth_session=(wd < 5),
+                    available_depth_usd=depth,
+                )
+            )
+        return BuilderMarketPanel(
+            dates=dates,
+            assets=("xyz:GOLD",),
+            meta=meta,
+            bars={"xyz:GOLD": tuple(bars_g)},
+            twin_pairs=(),
+            clock_skew_s=0.0,
+            data_age_hours=0.0,
+            data_age_ms=0,
+        )
+
+    cfg = BuilderMarketsConfig(
+        enable_weekend_gap=True,
+        enable_twin_parity=False,
+        enable_rth_momentum=False,
+        enable_clientele_tug=False,
+    )
+
+    # 1. Unarrived bar (arrival_ts_ms = close_ts_ms + 1 > decision_ts_ms) MUST fail closed!
+    p_unarr = _build_gold_panel(mon_arrival_offset_ms=1)
+    g_unarr = run_corporate_action_split_guard(p_unarr, cfg)
+    assert g_unarr.bar_valid_mask["xyz:GOLD"][18] is False
+    assert g_unarr.quarantined_mask["xyz:GOLD"][18] is True
+    assert g_unarr.clean_returns["xyz:GOLD"][18] == 0.0
+    assert any(r.bar_idx == 18 and r.reason_code == "UNARRIVED_DATA" for r in g_unarr.quarantined_records)
+    sim_unarr = simulate_builder_markets_engine(p_unarr, cfg)
+    w17_u = sim_unarr["executed_weights_history"][17]["xyz:GOLD"]
+    w18_u = sim_unarr["executed_weights_history"][18]["xyz:GOLD"]
+    w19_u = sim_unarr["executed_weights_history"][19]["xyz:GOLD"]
+    assert w17_u > 0.0
+    assert w18_u == pytest.approx(w17_u), "Close on unarrived bar MUST NOT execute or erase holding"
+    assert w19_u == 0.0, "Pending close MUST execute once valid arrived quote returns on bar 19"
+    assert sim_unarr["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+    # 2. Rejected close on NaN price MUST NOT erase holding & MUST preserve $0.00 NAV residual
+    p_nan = _build_gold_panel(mon_close=float("nan"))
+    sim_nan = simulate_builder_markets_engine(p_nan, cfg)
+    w17_n = sim_nan["executed_weights_history"][17]["xyz:GOLD"]
+    w18_n = sim_nan["executed_weights_history"][18]["xyz:GOLD"]
+    w19_n = sim_nan["executed_weights_history"][19]["xyz:GOLD"]
+    assert w17_n > 0.0
+    assert w18_n == pytest.approx(w17_n), "Rejected NaN close MUST keep held exposure intact"
+    assert w19_n == 0.0
+    assert sim_nan["builder_risk_caps"]["rejection_counts"]["iocCancelRejected"] >= 1
+    assert sim_nan["pending_close_count"] >= 1
+    assert sim_nan["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+    # 3. Rejected close on zero depth MUST keep holding intact & earn real MTM over bar 19 before closing
+    p_zdepth = _build_gold_panel(mon_depth=0.0)
+    sim_zd = simulate_builder_markets_engine(p_zdepth, cfg)
+    w17_z = sim_zd["executed_weights_history"][17]["xyz:GOLD"]
+    w18_z = sim_zd["executed_weights_history"][18]["xyz:GOLD"]
+    w19_z = sim_zd["executed_weights_history"][19]["xyz:GOLD"]
+    assert w17_z > 0.0
+    assert w18_z == pytest.approx(w17_z), "Zero-depth rejected close MUST NOT erase holding"
+    assert w19_z == 0.0
+    assert sim_zd["builder_risk_caps"]["rejection_counts"]["marketOrderNoLiquidityRejected"] >= 1
+    assert sim_zd["nav_accounting"]["total_price_pnl_usd"] > 0.0, "Stuck long must realize Tuesday +5% MTM"
+    assert sim_zd["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+    # 4. Partial-depth close MUST decrement held strictly by executed fill quantity only
+    # Initial capital $200k * 6% max_asset_weight = $12,000 position -> $4,800 depth fills 40%
+    p_part = _build_gold_panel(mon_depth=4_800.0)
+    sim_part = simulate_builder_markets_engine(p_part, cfg)
+    w17_p = sim_part["executed_weights_history"][17]["xyz:GOLD"]
+    w18_p = sim_part["executed_weights_history"][18]["xyz:GOLD"]
+    w19_p = sim_part["executed_weights_history"][19]["xyz:GOLD"]
+    assert 0.0 < w18_p < w17_p
+    assert w18_p == pytest.approx(w17_p * 0.60, rel=0.05)
+    assert w19_p == 0.0
+    assert sim_part["builder_risk_caps"]["partial_fill_count"] >= 1
+    assert sim_part["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+
+def test_regression_disk_snapshot_preserves_unknown_inputs_and_computes_data_age_ms(tmp_path: Path) -> None:
+    pd = pytest.importorskip("pandas")
+    d1_dir = tmp_path / "data" / "hl" / "xyz" / "d1"
+    tf_dir = tmp_path / "data" / "binance_tradfi"
+    d1_dir.mkdir(parents=True)
+    tf_dir.mkdir(parents=True)
+
+    # Write candle files WITHOUT funding directory, WITHOUT depth columns, and TradFi WITHOUT qvol
+    idx_d = pd.date_range("2026-08-01", periods=40, freq="D")  # last bar 2026-09-09 -> close 2026-09-10T00:00:00Z
+    px = [2600.0 * (1.0 + 0.04 * math.sin(i * 0.7)) for i in range(len(idx_d))]
+    pd.DataFrame(
+        {"o": px, "h": [p * 1.01 for p in px], "l": [p * 0.99 for p in px], "c": px, "v": [10_000.0] * len(idx_d)},
+        index=idx_d,
+    ).to_parquet(d1_dir / "xyz_GOLD.parquet")
+
+    idx_h = pd.date_range("2026-08-01", periods=40 * 24, freq="h")
+    pd.DataFrame({"close": [2601.0] * len(idx_h)}, index=idx_h).to_parquet(tf_dir / "XAUUSDT.parquet")
+
+    # 1. Without as_of_utc: data_age_ms, data_age_hours, clock_skew_s, funding, depth MUST all stay None!
+    p_no_asof = load_builder_panel_from_disk(tmp_path, min_bars=20)
+    assert p_no_asof.data_age_ms is None
+    assert p_no_asof.data_age_hours is None
+    assert p_no_asof.clock_skew_s is None
+    for a in p_no_asof.assets:
+        for b in p_no_asof.bars[a]:
+            assert b.funding_rate_daily is None, "Must NEVER manufacture 0.00015 funding when funding file is missing"
+            assert b.available_depth_usd is None, "Must NEVER manufacture $25,000 depth when book depth is missing"
+    assert all(b.volume_usd == 0.0 for b in p_no_asof.bars["tradfi_GOLD"]), "Must NEVER manufacture $5M volume without qvol"
+
+    sim_no_asof = simulate_builder_markets_engine(p_no_asof)
+    assert sim_no_asof["data_freshness_ok"] is False
+    assert sim_no_asof["data_age_status"] == "UNKNOWN"
+    assert sim_no_asof["clock_skew_status"] == "UNKNOWN"
+    assert sim_no_asof["central_book_netting"]["total_trades"] == 0
+    assert sim_no_asof["missing_funding_bars"] > 0
+    assert sim_no_asof["missing_depth_bars"] > 0
+
+    # 2. With as_of_utc 12h after last closed bar (2026-09-10T12:00:00Z): exact observed data_age_ms == 12h
+    p_asof = load_builder_panel_from_disk(tmp_path, as_of_utc="2026-09-10T12:00:00Z", min_bars=20)
+    assert p_asof.dates[-1] == "2026-09-09"
+    assert p_asof.data_age_ms == 12 * 3_600_000
+    assert p_asof.data_age_hours == pytest.approx(12.0)
+    assert p_asof.clock_skew_s is None  # Still NEVER manufactured as 0.0!
+
+    # 3. Even when freshness & clock skew are explicitly healthy, missing/None depth MUST fail closed on new openings!
+    p_fresh_no_depth = load_builder_panel_from_disk(
+        tmp_path, as_of_utc="2026-09-10T12:00:00Z", min_bars=20, clock_skew_s=0.0
+    )
+    sim_fnd = simulate_builder_markets_engine(p_fresh_no_depth)
+    assert sim_fnd["data_freshness_ok"] is True
+    assert sim_fnd["data_age_ms"] == 12 * 3_600_000
+    assert sim_fnd["central_book_netting"]["total_trades"] == 0
+    assert sim_fnd["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+
+def test_regression_seven_crisis_stress_explicit_synthetic_tags() -> None:
+    crises = run_builder_seven_crisis_stress()
+    assert crises["is_synthetic_stress"] is True
+    assert crises["historical_replay_verified"] is False
+    assert len(crises["scenarios"]) == 7
+    for sc in crises["scenarios"]:
+        assert sc["is_synthetic_stress"] is True
+        assert sc["historical_replay_verified"] is False

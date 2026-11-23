@@ -128,3 +128,75 @@ def test_complete_omni_study_and_tamper_evident_ledger(
     v = om.verify_omni_stack_ledger(lp)
     assert v["valid"] is False
     assert v["error"] == "chain_break"
+
+
+def test_codex_audit_hard_caps_pbo_ties_weekend_carry_and_insolvency_conservation() -> None:
+    # 1. Hard concentration caps never silently relax on 1 sleeve
+    w, _, _ = om._apply_c283_and_vertical_caps(
+        {"only_one": 1.0},
+        {},
+        {"only_one": "CRYPTO_PERPS"},
+        corr_threshold=0.65,
+        max_single=0.16,
+        max_cluster=0.28,
+        max_vertical=0.42,
+    )
+    assert w["only_one"] <= 0.16 + 1e-9
+
+    # 2. PBO exact ties yield neutral 0.50 & non_identifiable_ties=True
+    s = [0.003 * ((i % 7) - 3) for i in range(64)]
+    pbo_t = om.compute_cscv_pbo({"x": s, "y": list(s)}, n_blocks=8)
+    assert pbo_t["pbo"] == pytest.approx(0.5, abs=1e-4)
+    assert pbo_t["non_identifiable_ties"] is True
+
+    # 3. Weekend closed-exchange carry-through does NOT liquidate & rebuy MT5 every Sat/Sun
+    from datetime import date, timedelta
+    d0 = date(2025, 1, 1)
+    n = 120
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n))
+    # MT5 sleeve has None on Sat/Sun (weekday >= 5) and steady positive return on weekdays
+    mt5_r = tuple(None if (d0 + timedelta(days=i)).weekday() >= 5 else 0.0015 for i in range(n))
+    btc_r = tuple(0.001 if i % 2 == 0 else -0.0005 for i in range(n))
+    panel_wk = om.OmniMarketPanel(
+        dates=dates,
+        sleeves=(
+            om.OmniSleeveSeries("mt5_carry", "MT5", "mt5", "MT5_MACRO_FX", False, mt5_r, max_sleeve_vol_scale=2.0),
+        ),
+        btc_returns=btc_r,
+        source_label="deterministic_omni_fixture",
+    )
+    sim_wk = om.simulate_omni_market_stack(
+        panel_wk,
+        om.OmniStackConfig(profile="LP_10V", warmup_days=25, use_bandit_router=False, use_c283_clone_guard=False),
+    )
+    assert sim_wk["real_historical_market_data"] is False
+    assert sim_wk["portfolio_telemetry"]["avg_daily_rebal_turnover"] < 0.05
+    assert sim_wk["decimal_nav_accounting"]["exact_conservation_passed"] is True
+
+    # 4. Terminal insolvency reconciles exact $0.00 conservation residual (no unbooked cent floor!)
+    crash_r = tuple(
+        (0.002 if i % 2 == 0 else -0.001) if i < 40 else (-0.95 if i == 40 else 0.001)
+        for i in range(80)
+    )
+    panel_ruin = om.OmniMarketPanel(
+        dates=dates[:80],
+        sleeves=(
+            om.OmniSleeveSeries("crash_s", "Crash", "test", "CRYPTO_PERPS", True, crash_r, max_sleeve_vol_scale=3.0),
+        ),
+        btc_returns=btc_r[:80],
+        source_label="deterministic_omni_fixture",
+    )
+    sim_ruin = om.simulate_omni_market_stack(
+        panel_ruin,
+        om.OmniStackConfig(
+            profile="MAX_PROP_50V",
+            venue_mode=om.VENUE_MODE_OMNI_PRIME,
+            warmup_days=25,
+            use_bandit_router=False,
+            use_c283_clone_guard=False,
+        ),
+    )
+    assert sim_ruin["portfolio_telemetry"]["insolvent"] is True
+    assert sim_ruin["decimal_nav_accounting"]["ending_nav_usd"] == "0.00"
+    assert sim_ruin["decimal_nav_accounting"]["conservation_residual_usd"] == "0.00"
+    assert sim_ruin["decimal_nav_accounting"]["exact_conservation_passed"] is True

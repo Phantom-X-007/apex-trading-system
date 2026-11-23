@@ -36,6 +36,7 @@ from apex.strategies.onchain_defi_vrp_events_engine import (
     OnChainVrpEventsPanel,
     _apply_deadband_preserving_reductions,
     assert_paper_shadow_only,
+    bsm_iron_butterfly_day_mtm,
     bsm_otm_wing_daily_premium_frac,
     build_onchain_vrp_events_summary,
     build_onchain_vrp_fixture_panel,
@@ -330,13 +331,18 @@ def test_seven_crypto_crises_wing_caps_prevent_short_vol_blowup() -> None:
     assert crises["insolvency_count_uncapped_benchmark"] >= 2
     assert crises["wing_caps_prevented_blowup"] is True
     assert crises["worst_capped_drawdown"] < 0.15
-    assert crises["worst_uncapped_drawdown"] > crises["worst_capped_drawdown"] * 3.0
+    assert crises["worst_uncapped_drawdown"] > crises["worst_capped_drawdown"]
 
     by_id = {s["crisis_id"]: s for s in crises["scenarios"]}
     for cid in ("black_thursday_2020", "luna_ust_contagion_2022", "ftx_venue_insolvency_2022"):
         assert by_id[cid]["wing_cap_triggered"] is True
-        assert by_id[cid]["wing_protection_saved_pct"] > 0.05
+        assert by_id[cid]["wing_protection_saved_pct"] > 0.0
         assert by_id[cid]["survived"] is True
+    # Deep Black Thursday crash (-50% / -54%) breaches K_put (~0.671) cleanly and saves >4% NAV
+    assert by_id["black_thursday_2020"]["wing_protection_saved_pct"] > 0.04
+    # Moderate sub-strike shocks (e.g. USDC depeg -12% / -15%) MUST NOT falsely trigger 14d wing strike
+    assert by_id["usdc_depeg_2023"]["wing_cap_triggered"] is False
+    assert by_id["usdc_depeg_2023"]["wing_protection_saved_pct"] < 0.005
 
 
 def test_purged_walk_forward_oos_purge_and_embargo_gaps(fixture_panel: OnChainVrpEventsPanel) -> None:
@@ -657,3 +663,201 @@ def test_summary_builder_end_to_end_provenance_and_completeness(fixture_panel: O
     assert len(DEFI_TVL_UNIVERSE) == 11
     parsed = json.loads(strict_json_dumps(s1))
     assert parsed["summary_sha256"] == s1["summary_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Adversarial Audit W17-B Regressions: Horizon-Consistent BSM Wing MTM &
+#    Bounded DeFiLlama Staleness/Lag + No Synthetic LST Quotes on Disk
+# ---------------------------------------------------------------------------
+def test_vrp_purchased_wing_consistent_strike_maturity_and_no_1day_cap_credit() -> None:
+    # For iv=0.60, roll_days=14, wing_cap_sigma=3.0:
+    #   log_m = 3.0 * 0.60 * sqrt(14/365) = 0.352525 => K_put = exp(-0.352525) = 0.702911
+    # A -15% 1-day move (S1 = 0.85, log_r = -0.1625) exceeds 3.0*sigma_1d (9.42%)
+    # yet stays FAR ABOVE the purchased 14-day put strike (0.7029).
+    iv = 0.60
+    r_15 = math.log(0.85)
+    mtm_15 = bsm_iron_butterfly_day_mtm(
+        iv, r_15, iv_mark=iv, wing_cap_sigma=3.0, wing_skew_mult=1.35, roll_days=14
+    )
+    expected_log_m_14d = 3.0 * iv * math.sqrt(14.0 / 365.0)
+    assert mtm_15["log_moneyness"] == pytest.approx(expected_log_m_14d, rel=1e-12)
+    assert mtm_15["k_put"] == pytest.approx(math.exp(-expected_log_m_14d), rel=1e-12)
+    assert mtm_15["wing_strike_breached"] is False
+    # Honest OTM BSM wing MTM on -15% move is small (< 1% of notional), NEVER a fake 9.42% cap!
+    assert 0.0 < mtm_15["wing_total_mtm_pnl"] < 0.01
+    assert mtm_15["net_iron_butterfly_pnl"] < -0.07
+    # Exact telescoping conservation: wing_theta_cost == wing_entry_px / 14 & no double counting
+    assert mtm_15["wing_theta_cost"] == pytest.approx(mtm_15["wing_entry_px"] / 14.0, rel=1e-12)
+    assert (mtm_15["wing_mtm_payoff"] - mtm_15["wing_theta_cost"]) == pytest.approx(
+        mtm_15["wing_total_mtm_pnl"], abs=1e-12
+    )
+    assert bsm_otm_wing_daily_premium_frac(iv, wing_cap_sigma=3.0, wing_skew_mult=1.35, roll_days=14) == pytest.approx(
+        mtm_15["wing_theta_cost"] + mtm_15["wing_spread_cost"], rel=1e-12
+    )
+
+    # Deep crash past purchased 14-day strike (S1 = 0.50 < K_put = 0.7029) MUST trigger wing strike
+    # and credit authentic Black-76 ITM protection at K_put
+    mtm_50 = bsm_iron_butterfly_day_mtm(
+        iv, math.log(0.50), iv_mark=iv, wing_cap_sigma=3.0, wing_skew_mult=1.35, roll_days=14
+    )
+    assert mtm_50["wing_strike_breached"] is True
+    intrinsic_put_50 = mtm_50["k_put"] - 0.50
+    assert mtm_50["wing_total_mtm_pnl"] > intrinsic_put_50 - mtm_50["wing_entry_px"] - 1e-3
+
+    # 1-day maturity (roll_days=1) strikes at 3.0*sigma_1d (~9.42%) and settles at exact intrinsic payoff
+    mtm_1d = bsm_iron_butterfly_day_mtm(
+        iv, r_15, iv_mark=iv, wing_cap_sigma=3.0, wing_skew_mult=1.35, roll_days=1
+    )
+    expected_log_m_1d = 3.0 * iv / math.sqrt(365.0)
+    assert mtm_1d["log_moneyness"] == pytest.approx(expected_log_m_1d, rel=1e-12)
+    assert mtm_1d["wing_strike_breached"] is True
+    assert mtm_1d["wing_mark_px"] == pytest.approx(mtm_1d["k_put"] - 0.85, abs=1e-12)
+
+    # End-to-end simulator check: -15% shock with 14d wings must NOT trigger wing_cap_activations
+    # and must match exact BSM MTM with $0.00 Decimal NAV conservation in PAPER_SHADOW_ONLY mode.
+    base_panel = build_onchain_vrp_fixture_panel(n_days=120, seed=101)
+    clean_bars = []
+    btc_p = 50_000.0
+    eth_p = 3_000.0
+    for i, b in enumerate(base_panel.bars):
+        if i == 50:
+            # -15% shock (> 9.42% 1-day 3-sigma, still way above 14-day put strike K_put=0.7029)
+            btc_p *= 0.85
+            eth_p *= 0.85
+        elif i > 0:
+            step = 1.005 if i % 2 == 0 else 0.995
+            btc_p *= step
+            eth_p *= step
+        clean_bars.append(
+            replace(
+                b,
+                btc_close=round(btc_p, 4),
+                eth_close=round(eth_p, 4),
+                btc_bvol_iv=0.60,
+                eth_bvol_iv=0.60,
+            )
+        )
+    vrp_cfg = OnChainVrpEventsConfig(
+        vrp_sleeve_budget=0.25,
+        defi_sleeve_budget=0.0,
+        events_sleeve_budget=0.0,
+        onchain_arb_sleeve_budget=0.0,
+        vrp_roll_days=14,
+        vrp_wing_cap_sigma=3.0,
+        vrp_pause_bvol_percentile=0.99,
+    )
+    sim_vrp = simulate_onchain_vrp_events_engine(
+        OnChainVrpEventsPanel(bars=tuple(clean_bars), defi_universe=base_panel.defi_universe),
+        vrp_cfg,
+        starting_capital_usd=1_000_000.0,
+    )
+    assert sim_vrp["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert sim_vrp["live_order_capable"] is False
+    assert sim_vrp["wing_cap_activations"] == 0
+    assert sim_vrp["nav_accounting"]["nav_conservation_residual_usd_exact"] == "0.00"
+    # Day 50 had active VRP weight and suffered honest un-capped -15% iron-butterfly MTM loss
+    assert sim_vrp["decision_audit_rows"][49]["vrp_w"]["BTC"] > 0.05
+    assert sim_vrp["daily_net_returns"][50] < -0.010
+
+
+def test_disk_loader_bounded_staleness_llama_lag_and_no_synthetic_lst_quotes(tmp_path: Path) -> None:
+    pd = pytest.importorskip("pandas")
+
+    data_dir = tmp_path / "data"
+    for sub in ("binance_bvol", "llama/tvl", "events", "hl/d1", "universe"):
+        (data_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    n_days = 75
+    dates = pd.date_range("2025-01-01", periods=n_days, freq="D")
+
+    pd.DataFrame({"iv": [48.0] * n_days}, index=dates).to_parquet(data_dir / "binance_bvol" / "BTC.parquet")
+    pd.DataFrame({"iv": [54.0] * n_days}, index=dates).to_parquet(data_dir / "binance_bvol" / "ETH.parquet")
+    btc_px = [70_000.0 * (1.0 + 0.001 * math.sin(i / 4.0)) for i in range(n_days)]
+    eth_px = [3_000.0 * (1.0 + 0.0012 * math.cos(i / 4.0)) for i in range(n_days)]
+    pd.DataFrame({"c": btc_px}, index=dates).to_parquet(data_dir / "hl" / "d1" / "BTC.parquet")
+    pd.DataFrame({"c": eth_px}, index=dates).to_parquet(data_dir / "hl" / "d1" / "ETH.parquet")
+    pd.DataFrame({"close": eth_px, "funding": [0.0004] * n_days}, index=dates).to_parquet(
+        data_dir / "universe" / "ETHUSDT.parquet"
+    )
+
+    # Stablecoin supply stops updating after day 39 (index 39 = 2025-02-09)
+    stable_dates = dates[:40]
+    stable_vals = [200e9 + i * 5e8 for i in range(len(stable_dates))]
+    pd.DataFrame({"supply": stable_vals}, index=stable_dates).to_parquet(data_dir / "llama" / "stable.parquet")
+
+    # AAVE TVL stops updating after day 44 (index 44 = 2025-02-14); others cover all 75 days
+    for idx, sym in enumerate(("AAVE", "UNI", "LDO", "PENDLE", "CRV", "COMP")):
+        px = [10.0 + idx + 0.25 * math.sin(i / 5.0 + idx) for i in range(n_days)]
+        pd.DataFrame({"c": px}, index=dates).to_parquet(data_dir / "hl" / "d1" / f"{sym}.parquet")
+        tvl_dates = dates[:45] if sym == "AAVE" else dates
+        tvl_vals = [1e9 * (1.0 + 0.08 * math.sin(i / 7.0 + idx)) for i in range(len(tvl_dates))]
+        pd.DataFrame({"tvl": tvl_vals}, index=tvl_dates).to_parquet(data_dir / "llama" / "tvl" / f"{sym}.parquet")
+
+    # Guardrail checks: max_staleness_days > 2 and llama_arrival_lag_days < 1 MUST be rejected
+    with pytest.raises(ValueError, match="max_staleness_days"):
+        load_onchain_vrp_events_panel_from_disk(tmp_path, max_staleness_days=3)
+    with pytest.raises(ValueError, match="llama_arrival_lag_days"):
+        load_onchain_vrp_events_panel_from_disk(tmp_path, llama_arrival_lag_days=0)
+
+    panel = load_onchain_vrp_events_panel_from_disk(
+        tmp_path,
+        protocols=("AAVE", "UNI", "LDO", "PENDLE", "CRV", "COMP"),
+    )
+    assert panel.provenance["llama_arrival_lag_days"] == 1
+    assert panel.provenance["max_staleness_days"] == 2
+    assert panel.provenance["lst_quotes_loaded"] is False
+
+    # 1. Honest +1d publication lag on DeFiLlama snapshots:
+    # Day 0 has NOT arrived yet; Day 1 carries Day 0's snapshot.
+    assert panel.bars[0].stablecoin_supply_usd is None
+    assert panel.bars[0].defi_tvl_usd["AAVE"] is None
+    assert panel.bars[1].stablecoin_supply_usd == pytest.approx(stable_vals[0], rel=1e-12)
+
+    # 2. Bounded forward-fill <= 2 days on stablecoin supply:
+    # Last obs day 39 arrives day 40 (0d stale), forward-fills day 41 (1d) & day 42 (2d),
+    # then emits None on day 43+ (3d+ stale > max_staleness_days=2)!
+    assert panel.bars[40].stablecoin_supply_usd == pytest.approx(stable_vals[39], rel=1e-12)
+    assert panel.bars[41].stablecoin_supply_usd == pytest.approx(stable_vals[39], rel=1e-12)
+    assert panel.bars[42].stablecoin_supply_usd == pytest.approx(stable_vals[39], rel=1e-12)
+    assert panel.bars[43].stablecoin_supply_usd is None
+    assert panel.bars[60].stablecoin_supply_usd is None
+
+    # 3. Bounded forward-fill <= 2 days on protocol TVL (AAVE last obs day 44 -> arrives day 45,
+    # valid days 46 & 47, MUST emit None on day 48+):
+    assert panel.bars[45].defi_tvl_usd["AAVE"] is not None
+    assert panel.bars[47].defi_tvl_usd["AAVE"] is not None
+    assert panel.bars[48].defi_tvl_usd["AAVE"] is None
+    assert panel.bars[65].defi_tvl_usd["AAVE"] is None
+
+    # 4. NEVER synthesize fake LST quotes (12 bp / 3.2% / 5d / $2M) when absent on disk!
+    for bar in panel.bars:
+        assert bar.lst_quote_observed is False
+        assert bar.lst_peg_discount_bp is None
+        assert bar.lst_staking_apr is None
+        assert bar.lst_unstake_days is None
+        assert bar.onchain_pool_depth_usd is None
+
+    # 5. End-to-end fail-closed simulation:
+    #   - LST weight MUST be 0.0 on EVERY bar when real LST quotes are absent
+    #   - DeFi sleeve MUST fail closed to {} once stablecoin supply goes stale (bars >= 43)
+    sim = simulate_onchain_vrp_events_engine(panel)
+    assert sim["nav_accounting"]["nav_conservation_residual_usd_exact"] == "0.00"
+    assert all(row["onchain_w"]["lst"] == 0.0 for row in sim["decision_audit_rows"])
+    assert all(row["defi_w"] == {} for row in sim["decision_audit_rows"][43:])
+
+    # 6. Direct LST entry gate guard: even with attractive numeric fields, lst_quote_observed=False => 0.0 weight
+    unobs_bars = tuple(
+        replace(
+            b,
+            lst_peg_discount_bp=95.0,
+            lst_staking_apr=0.05,
+            lst_unstake_days=4.0,
+            onchain_pool_depth_usd=2_500_000.0,
+            lst_quote_observed=False,
+        )
+        for b in panel.bars
+    )
+    sim_unobs = simulate_onchain_vrp_events_engine(
+        OnChainVrpEventsPanel(bars=unobs_bars, defi_universe=panel.defi_universe)
+    )
+    assert all(row["onchain_w"]["lst"] == 0.0 for row in sim_unobs["decision_audit_rows"])

@@ -540,11 +540,12 @@ def test_canonical_symbol_and_canonical_meme_list() -> None:
 def test_load_meme_event_panel_from_disk_reads_all_six_sources(tmp_path: Path) -> None:
     import pandas as pd
 
-    # Create all 6 on-disk research directories under tmp_path
+    # Create on-disk research directories under tmp_path
     (tmp_path / "data" / "events").mkdir(parents=True)
     (tmp_path / "data" / "universe_ohlcv").mkdir(parents=True)
     (tmp_path / "data" / "hl" / "d1").mkdir(parents=True)
     (tmp_path / "data" / "hl" / "live" / "d1").mkdir(parents=True)
+    (tmp_path / "data" / "hl" / "live" / "funding").mkdir(parents=True)
     (tmp_path / "data" / "funding_raw").mkdir(parents=True)
     (tmp_path / "data" / "unlocks" / "insiders").mkdir(parents=True)
 
@@ -576,11 +577,16 @@ def test_load_meme_event_panel_from_disk_reads_all_six_sources(tmp_path: Path) -
         index=idx[35:],
     ).to_parquet(tmp_path / "data" / "hl" / "live" / "d1" / "kPEPE.parquet")
 
-    # 4. data/funding_raw/1000PEPEUSDT.parquet (8h settlements summed per UTC day)
+    # 4a. Hyperliquid native 1h funding (`data/hl/live/funding/kPEPE.parquet`: 24 x 0.000025 = 0.0006/day)
+    hl_f_idx = pd.date_range("2026-01-01 00:00:00", periods=45 * 24, freq="h")
+    pd.DataFrame({"rate": [0.000025] * len(hl_f_idx)}, index=hl_f_idx).to_parquet(
+        tmp_path / "data" / "hl" / "live" / "funding" / "kPEPE.parquet"
+    )
+    # 4b. Binance funding_raw (`data/funding_raw/1000PEPEUSDT.parquet`: 3 x 0.0005 = 0.0015/day)
     f_rows = []
     for d in idx:
         for hr in (0, 8, 16):
-            f_rows.append({"t": d + pd.Timedelta(hours=hr), "rate": 0.0002})
+            f_rows.append({"t": d + pd.Timedelta(hours=hr), "rate": 0.0005})
     pd.DataFrame(f_rows).to_parquet(tmp_path / "data" / "funding_raw" / "1000PEPEUSDT.parquet")
 
     # 5. data/unlocks/CATMEME.parquet + insiders marker with a 5% cliff unlock on day 30
@@ -595,13 +601,18 @@ def test_load_meme_event_panel_from_disk_reads_all_six_sources(tmp_path: Path) -
     assert "PEPE" in panel.meme_coins
     # Closed-bar cutoff: 2026-02-15T12:00Z -> last closed daily bar open is 2026-02-14
     assert panel.dates[-1] == "2026-02-14"
-    # 3 x 0.0002 = 0.0006 daily funding summed from funding_raw
+    # Hyperliquid uses native HL funding (24 x 0.000025 = 0.0006), NOT Binance funding_raw (0.0015)!
     assert panel.funding_daily["PEPE"][0] == pytest.approx(0.0006)
-    # 5.0% insider cliff unlock detected from data/unlocks
+    # Binance venue reads funding_raw (3 x 0.0005 = 0.0015)
+    panel_bn = load_meme_event_panel_from_disk(tmp_path, venue="binance", as_of_utc="2026-02-15T12:00:00Z")
+    assert panel_bn.funding_daily["PEPE"][0] == pytest.approx(0.0015)
+    # 5.0% realized insider cliff unlock detected from data/unlocks — stamped post-observation (NEVER backdated!)
     assert len(panel.unlock_events) == 1
     assert panel.unlock_events[0].coin == "CATMEME"
     assert panel.unlock_events[0].unlock_pct_circulating == pytest.approx(5.0)
     assert panel.unlock_events[0].is_insider is True
+    assert panel.unlock_events[0].announced_date == panel.unlock_events[0].unlock_date
+    assert panel.unlock_events[0].is_realized_ex_post is True
 
     # Run end-to-end simulation on loaded on-disk panel
     sim = simulate_meme_event_engine(panel, MemeEventConfig(), live=False)
@@ -655,3 +666,234 @@ def test_helper_metrics_edge_cases() -> None:
     )
     assert cap_neg["breakeven_aum_usd"] == 0.0
     assert cap_neg["zero_alpha_aum_usd"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 9. Adversarial Audit W17-A Regressions (Realized Unlocks, Unit Prefix, HL Funding, Embargo, Stress)
+# ---------------------------------------------------------------------------
+def test_w17a_realized_unlocks_never_backdated_and_future_jumps_dropped(tmp_path: Path) -> None:
+    import pandas as pd
+
+    (tmp_path / "data" / "universe_ohlcv").mkdir(parents=True)
+    (tmp_path / "data" / "unlocks").mkdir(parents=True)
+
+    idx = pd.date_range("2026-01-01", periods=45, freq="D")
+    pd.DataFrame(
+        {"open": 90_000.0, "high": 91_000.0, "low": 89_000.0, "close": 90_000.0, "volume": 40_000.0, "qvol": 4e9},
+        index=idx,
+    ).to_parquet(tmp_path / "data" / "universe_ohlcv" / "BTCUSDT.parquet")
+    pd.DataFrame(
+        {"open": 1.0, "high": 1.05, "low": 0.95, "close": [1.0 + 0.01 * i for i in range(45)], "volume": 5e7, "qvol": 6e7},
+        index=idx,
+    ).to_parquet(tmp_path / "data" / "universe_ohlcv" / "ARBUSDT.parquet")
+
+    # Realized jump #1 on day 25 (+5%), realized jump #2 on day 40 (+10%, AFTER as_of_utc!)
+    u_vals = []
+    for i in range(45):
+        if i < 25:
+            u_vals.append(1_000_000.0)
+        elif i < 40:
+            u_vals.append(1_050_000.0)
+        else:
+            u_vals.append(1_155_000.0)
+    pd.DataFrame({"unlocked": u_vals}, index=idx).to_parquet(tmp_path / "data" / "unlocks" / "ARB.parquet")
+
+    # Load with as_of_utc closing day 35 (2026-02-05 open -> closed at 2026-02-06T00:00Z)
+    panel = load_meme_event_panel_from_disk(
+        tmp_path,
+        venue="hyperliquid",
+        as_of_utc="2026-02-06T12:00:00Z",
+        unlock_announce_lead_days=30,
+    )
+    # Day 40 jump (> as_of_utc) MUST be dropped; only day 25 (2026-01-26) survives!
+    assert len(panel.unlock_events) == 1
+    ev = panel.unlock_events[0]
+    assert ev.unlock_date == "2026-01-26"
+    # Realized jump MUST NOT be backdated to unlock_date - 30d!
+    assert ev.announced_date == "2026-01-26"
+    assert ev.announced_ts_ms == mod._iso_date_close_ms("2026-01-26")
+    assert ev.unlock_ts_ms == mod._iso_date_close_ms("2026-01-26")
+    assert ev.is_realized_ex_post is True
+
+    # Running simulator: ZERO pre-unlock short before unlock_date (indices 0..24)!
+    sim = simulate_meme_event_engine(panel, MemeEventConfig(), live=False)
+    s2_w = sim["sleeve_weights"]["cliff_unlock_hedged_short"]
+    for t in range(25):
+        assert s2_w[t] == {}, f"Realized unlock leaked pre-unlock short on day {t}!"
+    # Post-observation (day 25..28 = T+0..T+3) may trade causally after observation
+    assert s2_w[25].get("ARB", 0.0) < 0.0
+
+
+def test_w17a_contract_unit_prefix_normalization_and_future_overlap_invariance(tmp_path: Path) -> None:
+    import pandas as pd
+
+    assert mod.contract_unit_multiplier("kPEPE") == 1_000.0
+    assert mod.contract_unit_multiplier("1000PEPEUSDT") == 1_000.0
+    assert mod.contract_unit_multiplier("1000000MOGUSDT") == 1_000_000.0
+    assert mod.contract_unit_multiplier("DOGEUSDT") == 1.0
+
+    (tmp_path / "data" / "universe_ohlcv").mkdir(parents=True)
+    (tmp_path / "data" / "hl" / "d1").mkdir(parents=True)
+
+    idx = pd.date_range("2026-01-01", periods=15, freq="D")
+    # 1000PEPEUSDT (0.015 per 1000 PEPE) + kPEPE (0.015 per 1000 PEPE) + 1000000MOGUSDT (1.50 per 1M MOG)
+    pd.DataFrame(
+        {"open": 0.015, "high": 0.016, "low": 0.014, "close": 0.015, "volume": 1e7, "qvol": 1.5e8},
+        index=idx[:10],
+    ).to_parquet(tmp_path / "data" / "universe_ohlcv" / "1000PEPEUSDT.parquet")
+    pd.DataFrame(
+        {"o": 0.015, "h": 0.016, "l": 0.014, "c": 0.015, "v": 1e7},
+        index=idx[5:],
+    ).to_parquet(tmp_path / "data" / "hl" / "d1" / "kPEPE.parquet")
+    pd.DataFrame(
+        {"open": 1.50, "high": 1.60, "low": 1.40, "close": 1.50, "volume": 1e6, "qvol": 5e7},
+        index=idx,
+    ).to_parquet(tmp_path / "data" / "universe_ohlcv" / "1000000MOGUSDT.parquet")
+
+    # Unprefixed FOO: Binance has 1.0 on days 0..14; HL initially has 1.0 on days 0..9
+    pd.DataFrame(
+        {"open": 1.0, "high": 1.05, "low": 0.95, "close": 1.0, "volume": 1e7, "qvol": 1e7},
+        index=idx,
+    ).to_parquet(tmp_path / "data" / "universe_ohlcv" / "FOOUSDT.parquet")
+    pd.DataFrame(
+        {"o": 1.0, "h": 1.05, "l": 0.95, "c": 1.0, "v": 1e7},
+        index=idx[:10],
+    ).to_parquet(tmp_path / "data" / "hl" / "d1" / "FOO.parquet")
+
+    p1 = load_meme_event_panel_from_disk(tmp_path, venue="hyperliquid")
+    assert p1.closes["PEPE"][0] == pytest.approx(0.000015, rel=1e-9)
+    assert p1.closes["PEPE"][14] == pytest.approx(0.000015, rel=1e-9)
+    assert p1.closes["MOG"][0] == pytest.approx(0.0000015, rel=1e-9)
+    foo_before = p1.closes["FOO"][:10]
+
+    # Now append FUTURE incompatible 1000x unprefixed rows on HL days 10..14 -> MUST NOT rescale past 0..9
+    # and MUST reject the unmapped >5x discontinuity on days 10..14!
+    pd.DataFrame(
+        {"o": [1.0] * 10 + [1000.0] * 5, "h": [1.05] * 10 + [1050.0] * 5, "l": [0.95] * 10 + [950.0] * 5, "c": [1.0] * 10 + [1000.0] * 5, "v": 1e7},
+        index=idx,
+    ).to_parquet(tmp_path / "data" / "hl" / "d1" / "FOO.parquet")
+
+    p2 = load_meme_event_panel_from_disk(tmp_path, venue="hyperliquid")
+    assert p2.closes["FOO"][:10] == foo_before
+    # Days 10..14 stay at Binance 1.0 (incompatible unmapped 1000x HL discontinuity rejected!)
+    for i in range(10, 15):
+        assert p2.closes["FOO"][i] == pytest.approx(1.0)
+
+
+def test_w17a_hyperliquid_uses_native_funding_only_and_marks_missing_unknown(tmp_path: Path) -> None:
+    import pandas as pd
+
+    (tmp_path / "data" / "hl" / "d1").mkdir(parents=True)
+    (tmp_path / "data" / "hl" / "stats").mkdir(parents=True)
+    (tmp_path / "data" / "hl" / "carry").mkdir(parents=True)
+    (tmp_path / "data" / "hl" / "live" / "funding").mkdir(parents=True)
+    (tmp_path / "data" / "funding_raw").mkdir(parents=True)
+
+    idx = pd.date_range("2026-01-01", periods=10, freq="D")
+    for sym, px in (("BTC", 90_000.0), ("DOGE", 0.20), ("SHIB", 0.02), ("kPEPE", 0.015), ("WIF", 2.0)):
+        pd.DataFrame({"o": px, "h": px * 1.02, "l": px * 0.98, "c": px, "v": 5e8}, index=idx).to_parquet(
+            tmp_path / "data" / "hl" / "d1" / f"{sym}.parquet"
+        )
+
+    # Plant decoy Binance funding_raw for EVERY coin (distinct value 0.0099/day!)
+    for fname in ("DOGEUSDT", "1000SHIBUSDT", "1000PEPEUSDT", "WIFUSDT"):
+        f_rows = [{"t": d + pd.Timedelta(hours=h), "rate": 0.0033} for d in idx for h in (0, 8, 16)]
+        pd.DataFrame(f_rows).to_parquet(tmp_path / "data" / "funding_raw" / f"{fname}.parquet")
+
+    # HL native source 1: data/hl/stats/funding_rate.parquet (annualized sum_funding = 0.365 -> 0.001/day!)
+    pd.DataFrame(
+        [{"time": d, "coin": "DOGE", "sum_funding": 0.365} for d in idx]
+    ).to_parquet(tmp_path / "data" / "hl" / "stats" / "funding_rate.parquet")
+
+    # HL native source 2: data/hl/carry/SHIB_funding.parquet (24 x 0.0001 = 0.0024/day)
+    h_idx = pd.date_range("2026-01-01 00:00:00", periods=10 * 24, freq="h")
+    pd.DataFrame({"rate": [0.0001] * len(h_idx)}, index=h_idx).to_parquet(
+        tmp_path / "data" / "hl" / "carry" / "SHIB_funding.parquet"
+    )
+
+    # HL native source 3: data/hl/live/funding/kPEPE.parquet (24 x 0.00005 = 0.0012/day)
+    pd.DataFrame({"rate": [0.00005] * len(h_idx)}, index=h_idx).to_parquet(
+        tmp_path / "data" / "hl" / "live" / "funding" / "kPEPE.parquet"
+    )
+    # WIF has NO Hyperliquid funding file (ONLY Binance funding_raw decoy!)
+
+    p_hl = load_meme_event_panel_from_disk(tmp_path, venue="hyperliquid")
+    assert p_hl.funding_daily["DOGE"][0] == pytest.approx(0.001, rel=1e-9)
+    assert p_hl.funding_daily["SHIB"][0] == pytest.approx(0.0024, rel=1e-9)
+    assert p_hl.funding_daily["PEPE"][0] == pytest.approx(0.0012, rel=1e-9)
+    # WIF MUST remain None on Hyperliquid (NEVER fall back to Binance funding_raw!)
+    assert all(v is None for v in p_hl.funding_daily["WIF"])
+
+    # On venue="binance", funding_raw IS used (3 x 0.0033 = 0.0099/day)
+    p_bn = load_meme_event_panel_from_disk(tmp_path, venue="binance")
+    assert p_bn.funding_daily["WIF"][0] == pytest.approx(0.0099, rel=1e-9)
+    assert p_bn.funding_daily["DOGE"][0] == pytest.approx(0.0099, rel=1e-9)
+
+    # Missing funding prints on held positions MUST be counted in missing_funding_bars
+    d0 = date(2026, 1, 1)
+    n = 40
+    dates_m = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n))
+    miss_panel = MemeEventPanel(
+        dates=dates_m,
+        coins=("ARB", "BTC"),
+        closes={"ARB": tuple(10.0 for _ in range(n)), "BTC": tuple(90_000.0 for _ in range(n))},
+        qvol_usd={"ARB": tuple(80_000_000.0 for _ in range(n)), "BTC": tuple(4_000_000_000.0 for _ in range(n))},
+        funding_daily={"ARB": tuple(None for _ in range(n)), "BTC": tuple(0.0 for _ in range(n))},
+        unlock_events=(
+            UnlockScheduleEvent(
+                coin="ARB",
+                unlock_date=dates_m[25],
+                announced_date=dates_m[5],
+                unlock_pct_circulating=4.0,
+            ),
+        ),
+        meme_coins=(),
+        venue="hyperliquid",
+    )
+    sim_miss = simulate_meme_event_engine(miss_panel, MemeEventConfig(), live=False)
+    assert sim_miss["missing_funding_bars"] > 0
+    assert sim_miss["funding_complete"] is False
+
+
+def test_w17a_embargo_constrains_meme_folds_and_crisis_stress_labeled_synthetic() -> None:
+    # Build two synthetic config return streams over 260 bars
+    n = 260
+    cfg_a = [0.002 if i % 2 == 0 else -0.0005 for i in range(n)]
+    cfg_b = [0.001 if i % 3 == 0 else -0.0002 for i in range(n)]
+    grid = [("cfg_a", cfg_a), ("cfg_b", cfg_b)]
+
+    wf0 = run_meme_purged_walk_forward_oos(grid, n_folds=4, purge_bars=5, embargo_bars=0)
+    wf12 = run_meme_purged_walk_forward_oos(grid, n_folds=4, purge_bars=5, embargo_bars=12)
+
+    # Embargo=12 MUST push every subsequent fold's test start cleanly past prev_test_end + 12!
+    for k in range(1, len(wf12["folds"])):
+        prev_end = wf12["folds"][k - 1]["test_range"][1]
+        cur_start = wf12["folds"][k]["test_range"][0]
+        assert cur_start >= prev_end + 12
+    assert wf12["folds"][1]["test_range"][0] != wf0["folds"][1]["test_range"][0]
+
+    # Inject huge +50.0 spikes strictly inside EVERY fold's embargo window [test_end, embargo_until):
+    # NO embargoed bar may enter training OR scoring of ANY fold!
+    corrupted_a = list(cfg_a)
+    corrupted_b = list(cfg_b)
+    for f in wf12["folds"]:
+        e_lo, e_hi = f["embargo_range"]
+        for idx in range(e_lo, e_hi):
+            corrupted_a[idx] = -50.0
+            corrupted_b[idx] = 50.0
+    wf12_corrupt = run_meme_purged_walk_forward_oos(
+        [("cfg_a", corrupted_a), ("cfg_b", corrupted_b)],
+        n_folds=4,
+        purge_bars=5,
+        embargo_bars=12,
+    )
+    assert wf12_corrupt["folds"] == wf12["folds"]
+    assert wf12_corrupt["aggregate_oos_sharpe"] == wf12["aggregate_oos_sharpe"]
+
+    # 7-crisis stress MUST be explicitly tagged synthetic
+    crises = run_seven_crisis_meme_stress(seed=20261123, live=False)
+    assert crises["is_synthetic_stress"] is True
+    assert crises["historical_replay_verified"] is False
+    for sc in crises["scenarios"]:
+        assert sc["is_synthetic_stress"] is True
+        assert sc["historical_replay_verified"] is False

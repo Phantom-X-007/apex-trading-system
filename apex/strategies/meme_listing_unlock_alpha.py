@@ -113,7 +113,7 @@ Constitutional Execution & Purity Locks:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import itertools
@@ -354,13 +354,24 @@ def dumps_strict_json(obj: Any, *, indent: Optional[int] = None) -> str:
     return json.dumps(clean, sort_keys=True, indent=indent, ensure_ascii=True, allow_nan=False)
 
 
-def canonical_symbol(raw: str) -> str:
-    """Normalize venue symbol variants (`kPEPE`, `1000PEPEUSDT`, `DOGEUSDT`) to canonical ticker."""
+def _parse_symbol_and_multiplier(raw: str) -> Tuple[str, float, bool]:
+    """Deterministically parse canonical ticker and explicit contract unit multiplier.
+
+    Explicit prefix rules (100% deterministic, zero future-data inspection):
+      - Hyperliquid lowercase ``k`` prefix (`kPEPE`, `kSHIB`, `kBONK`, ...) -> `1000.0`
+      - Numeric prefixes `1000000` (`1000000MOG`), `100000`, `10000`, `1000` (`1000PEPEUSDT`)
+        -> exact numeric contract unit multiplier
+      - Unprefixed tickers -> `1.0`
+    """
     s = str(raw).strip()
     if not s:
-        return ""
+        return "", 1.0, False
+    mult = 1.0
+    has_prefix = False
     if len(s) > 1 and s[0] == "k" and s[1:].isupper():
         s = s[1:]
+        mult = 1_000.0
+        has_prefix = True
     u = s.upper()
     for sep in ("-PERP", "_PERP", "/USDC", "/USDT", "/USD"):
         if u.endswith(sep):
@@ -370,11 +381,42 @@ def canonical_symbol(raw: str) -> str:
         if u.endswith(q_suf) and len(u) > len(q_suf):
             u = u[: -len(q_suf)]
             break
-    for mult_pref in ("1000000", "100000", "10000", "1000"):
+    for mult_pref, mult_val in (
+        ("1000000", 1_000_000.0),
+        ("100000", 100_000.0),
+        ("10000", 10_000.0),
+        ("1000", 1_000.0),
+    ):
         if u.startswith(mult_pref) and len(u) > len(mult_pref):
             u = u[len(mult_pref) :]
+            mult *= mult_val
+            has_prefix = True
             break
-    return u
+    return u, mult, has_prefix
+
+
+def contract_unit_multiplier(raw: str) -> float:
+    """Return deterministic contract unit multiplier (`kPEPE`/`1000PEPE` -> 1000.0, `1000000MOG` -> 1e6)."""
+    _, mult, _ = _parse_symbol_and_multiplier(raw)
+    return mult
+
+
+def canonical_symbol(raw: str) -> str:
+    """Normalize venue symbol variants (`kPEPE`, `1000PEPEUSDT`, `DOGEUSDT`) to canonical ticker."""
+    sym, _, _ = _parse_symbol_and_multiplier(raw)
+    return sym
+
+
+def _iso_date_close_ms(d_str: str, name: str = "date") -> int:
+    """Return exact UTC close timestamp in ms (`(YYYY-MM-DD + 1 day) 00:00:00Z`) for an open-labelled daily bar."""
+    if not isinstance(d_str, str) or len(d_str.strip()) < 10:
+        raise ValueError(f"{name} must be an ISO YYYY-MM-DD string, got {d_str!r}")
+    try:
+        d_obj = date.fromisoformat(d_str.strip()[:10])
+    except ValueError as exc:
+        raise ValueError(f"{name} is not a valid ISO YYYY-MM-DD date: {d_str!r}") from exc
+    close_dt = datetime(d_obj.year, d_obj.month, d_obj.day, tzinfo=timezone.utc) + timedelta(days=1)
+    return int(close_dt.timestamp() * 1000)
 
 
 def _parse_iso_date_ordinal(d_str: str, name: str = "date") -> int:
@@ -421,7 +463,15 @@ def _clamp(x: float, lo: float, hi: float) -> float:
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class UnlockScheduleEvent:
-    """Pre-announced cliff token-unlock schedule entry (strictly causal on `announced_date`)."""
+    """Cliff token-unlock event with strict point-in-time `announced_ts_ms` causality.
+
+    - Genuine pre-announced schedules have ``announced_ts_ms < unlock_ts_ms`` and
+      ``is_realized_ex_post = False``.
+    - Ex-post realized ``cumulative_unlock`` jumps observed only on ``unlock_date``
+      MUST carry ``announced_ts_ms = unlock_date_close_ms`` and
+      ``is_realized_ex_post = True`` (post-observation ONLY, never visible prior
+      to ``unlock_date`` and NEVER eligible for pre-unlock shorts).
+    """
 
     coin: str
     unlock_date: str               # YYYY-MM-DD UTC date of cliff unlock
@@ -429,6 +479,23 @@ class UnlockScheduleEvent:
     unlock_pct_circulating: float  # % of circulating supply (e.g. 2.5 = 2.5%)
     is_insider: bool = True
     source: str = "unlock_schedule"
+    announced_ts_ms: Optional[int] = None
+    unlock_ts_ms: Optional[int] = None
+    is_realized_ex_post: bool = False
+
+    def resolved_announced_ts_ms(self) -> int:
+        if self.announced_ts_ms is not None:
+            if isinstance(self.announced_ts_ms, bool) or not isinstance(self.announced_ts_ms, int):
+                raise ValueError(f"announced_ts_ms must be int, got {self.announced_ts_ms!r}")
+            return int(self.announced_ts_ms)
+        return _iso_date_close_ms(self.announced_date, "announced_date")
+
+    def resolved_unlock_ts_ms(self) -> int:
+        if self.unlock_ts_ms is not None:
+            if isinstance(self.unlock_ts_ms, bool) or not isinstance(self.unlock_ts_ms, int):
+                raise ValueError(f"unlock_ts_ms must be int, got {self.unlock_ts_ms!r}")
+            return int(self.unlock_ts_ms)
+        return _iso_date_close_ms(self.unlock_date, "unlock_date")
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -438,6 +505,9 @@ class UnlockScheduleEvent:
             "unlock_pct_circulating": _clean_float(self.unlock_pct_circulating, 4),
             "is_insider": bool(self.is_insider),
             "source": self.source,
+            "announced_ts_ms": self.resolved_announced_ts_ms(),
+            "unlock_ts_ms": self.resolved_unlock_ts_ms(),
+            "is_realized_ex_post": bool(self.is_realized_ex_post),
         }
 
 
@@ -977,7 +1047,7 @@ def _generate_sleeve2_cliff_unlock_weights(
         return out, bar_betas, 0
 
     # Pre-parse and validate schedule entries without peeking across dates
-    parsed_events: List[Tuple[str, int, int, float, bool]] = []
+    parsed_events: List[Tuple[str, int, int, int, int, float, bool, bool]] = []
     for ev in panel.unlock_events:
         c = canonical_symbol(ev.coin)
         if c not in coin_set or c in HEDGE_COINS:
@@ -988,10 +1058,23 @@ def _generate_sleeve2_cliff_unlock_weights(
             continue
         u_ord = _parse_iso_date_ordinal(ev.unlock_date, "unlock_date")
         a_ord = _parse_iso_date_ordinal(ev.announced_date, "announced_date")
-        # Reject impossible schedules where announced_date > unlock_date (fail-closed)
-        if a_ord > u_ord:
+        unl_ts_ms = ev.resolved_unlock_ts_ms()
+        ann_ts_ms = ev.resolved_announced_ts_ms()
+        # Reject impossible schedules where announced > unlock (fail-closed)
+        if a_ord > u_ord or ann_ts_ms > unl_ts_ms:
             continue
-        parsed_events.append((c, u_ord, a_ord, float(ev.unlock_pct_circulating), bool(ev.is_insider)))
+        parsed_events.append(
+            (
+                c,
+                u_ord,
+                a_ord,
+                unl_ts_ms,
+                ann_ts_ms,
+                float(ev.unlock_pct_circulating),
+                bool(ev.is_insider),
+                bool(ev.is_realized_ex_post),
+            )
+        )
 
     if not parsed_events:
         return out, bar_betas, 0
@@ -1002,6 +1085,7 @@ def _generate_sleeve2_cliff_unlock_weights(
         if eff_t < 0:
             continue
         t_ord = cache.ordinals[eff_t]
+        decision_ts_ms = _iso_date_close_ms(panel.dates[eff_t], "decision_date")
 
         btc_ok = has_btc and _is_valid_pos(panel.closes["BTC"][eff_t])
         eth_ok = has_eth and _is_valid_pos(panel.closes["ETH"][eff_t])
@@ -1011,12 +1095,16 @@ def _generate_sleeve2_cliff_unlock_weights(
         alt_w: Dict[str, float] = {}
         alt_beta: Dict[str, float] = {}
 
-        for c, u_ord, a_ord, pct_circ, is_ins in parsed_events:
-            # STRICT CAUSAL POINT-IN-TIME VISIBILITY GATE: ignore unannounced unlocks!
-            if a_ord > t_ord:
+        for c, u_ord, a_ord, unl_ts_ms, ann_ts_ms, pct_circ, is_ins, is_realized in parsed_events:
+            # STRICT CAUSAL POINT-IN-TIME VISIBILITY GATE: ignore unannounced / post-decision unlocks!
+            if ann_ts_ms > decision_ts_ms or a_ord > t_ord:
                 continue
             delta_d = t_ord - u_ord
             if not (-cfg.unlock_entry_days_before <= delta_d <= cfg.unlock_exit_days_after):
+                continue
+            # Pre-unlock shorts (delta_d < 0) may ONLY trigger for genuine pre-announced schedules
+            # where announced_ts_ms < unlock_ts_ms AND announced_ts_ms <= decision_ts_ms (never ex-post jumps!).
+            if delta_d < 0 and (is_realized or not (ann_ts_ms < unl_ts_ms and ann_ts_ms <= decision_ts_ms)):
                 continue
             if not _is_valid_pos(panel.closes[c][eff_t]):
                 continue
@@ -1360,6 +1448,7 @@ def _execute_weight_trajectory_decimal(
     total_turnover = 0.0
     delist_events_hit = 0
     adl_events_hit = 0
+    missing_funding_bars = 0
     slip_turn_num = 0.0
     slip_turn_den = 0.0
     adv_turn_num = 0.0
@@ -1411,10 +1500,13 @@ def _execute_weight_trajectory_decimal(
                         day_adl += _q_cent(_to_decimal(excess) * _to_decimal(cfg.adl_haircut_frac) * nav_prev)
                         adl_events_hit += 1
 
-                # Funding settlement: positive funding = longs pay shorts (-w * f)
+                # Funding settlement: positive funding = longs pay shorts (-w * f).
+                # Missing funding prints stay explicitly unknown (None -> counted in missing_funding_bars).
                 f_cur = panel.funding_daily[c][t]
                 if _is_valid_finite(f_cur):
                     day_funding_pnl += _q_cent(-_to_decimal(h_w) * _to_decimal(float(f_cur)) * nav_prev)
+                else:
+                    missing_funding_bars += 1
 
         # 2. Target weights executed at bar t close (delayed by signal_lag if requested)
         src_idx = t - signal_lag
@@ -1549,6 +1641,8 @@ def _execute_weight_trajectory_decimal(
         "total_trades": int(total_trades),
         "total_turnover": _clean_float(total_turnover, 6),
         "annual_turnover": _clean_float(annual_turnover, 4),
+        "missing_funding_bars": int(missing_funding_bars),
+        "funding_complete": bool(missing_funding_bars == 0),
         "slippage_diagnostics": {
             "venue": panel.venue,
             "taker_fee_bp": _clean_float(taker_bp, 2),
@@ -1570,6 +1664,8 @@ def _execute_weight_trajectory_decimal(
             "adl_haircut_frac": _clean_float(cfg.adl_haircut_frac, 4),
             "adl_events_hit": int(adl_events_hit),
             "adl_haircut_usd": float(tot_adl_haircut),
+            "missing_funding_bars": int(missing_funding_bars),
+            "funding_complete": bool(missing_funding_bars == 0),
             "max_observed_meme_coin_weight": _clean_float(max_meme_coin_w, 6),
             "max_observed_meme_gross": _clean_float(max_meme_gross, 6),
             "max_observed_total_gross": _clean_float(max_total_gross, 6),
@@ -2004,30 +2100,56 @@ def run_meme_purged_walk_forward_oos(
     embargo_bars: int = 5,
     periods_per_year: float = DAYS_PER_YEAR,
 ) -> Dict[str, Any]:
-    """Expanding-window Purged Walk-Forward OOS with explicit purge=5 and embargo=5 gaps."""
+    """Expanding-window Purged Walk-Forward OOS with enforced purge & embargo isolation.
+
+    Invariants enforced on every fold ``k``:
+      1. ``purge_bars`` immediately prior to ``test_start`` never enter training.
+      2. ``embargo_bars`` immediately following every prior fold's ``test_end`` push the
+         next fold's scoring start cleanly to ``>= prev_test_end + embargo_bars`` AND are
+         strictly excluded from BOTH training and scoring of every subsequent fold.
+    """
     if not grid_returns:
         raise ValueError("grid_returns must be non-empty")
+    if isinstance(n_folds, bool) or not isinstance(n_folds, int) or n_folds < 1:
+        raise ValueError(f"n_folds must be an int >= 1, got {n_folds!r}")
+    if isinstance(purge_bars, bool) or not isinstance(purge_bars, int) or purge_bars < 0:
+        raise ValueError(f"purge_bars must be a non-negative int, got {purge_bars!r}")
+    if isinstance(embargo_bars, bool) or not isinstance(embargo_bars, int) or embargo_bars < 0:
+        raise ValueError(f"embargo_bars must be a non-negative int, got {embargo_bars!r}")
+
     t_len = len(grid_returns[0][1])
     first_test = max(30, int(t_len * min_train_frac))
     rem = t_len - first_test
-    if rem < n_folds * 10:
-        raise ValueError("Not enough bars for purged walk-forward OOS")
+    total_embargo = (n_folds - 1) * embargo_bars
+    usable_test = rem - total_embargo
+    if usable_test < n_folds * 5 or (first_test - purge_bars) < 10:
+        raise ValueError("Not enough bars for purged walk-forward OOS with requested purge/embargo")
 
-    fold_edges = [first_test + (k * rem) // n_folds for k in range(n_folds + 1)]
     folds_out: List[Dict[str, Any]] = []
     combined_oos: List[float] = []
+    embargoed_indices: set[int] = set()
+    excluded_embargo_ranges: List[List[int]] = []
 
     for f_idx in range(n_folds):
-        test_start = fold_edges[f_idx]
-        test_end = fold_edges[f_idx + 1]
-        train_end = max(10, test_start - purge_bars)
+        off_start = (f_idx * usable_test) // n_folds
+        off_end = ((f_idx + 1) * usable_test) // n_folds
+        test_start = first_test + off_start + f_idx * embargo_bars
+        test_end = first_test + off_end + f_idx * embargo_bars
+        raw_train_end = test_start - purge_bars
+        train_indices = [i for i in range(0, raw_train_end) if i not in embargoed_indices]
+        if len(train_indices) < 10:
+            raise ValueError(f"Fold {f_idx + 1} has insufficient non-embargoed training bars ({len(train_indices)})")
+
+        train_start_eff = int(train_indices[0])
+        train_end_eff = int(train_indices[-1] + 1)
         embargo_end = min(t_len, test_end + embargo_bars)
 
         best_idx = 0
         best_sr = -1e9
         best_label = grid_returns[0][0]
         for c_idx, (label, seq) in enumerate(grid_returns):
-            st = compute_return_metrics(seq[:train_end], periods_per_year=periods_per_year)
+            train_slice = [seq[i] for i in train_indices]
+            st = compute_return_metrics(train_slice, periods_per_year=periods_per_year)
             if st["sharpe"] > best_sr:
                 best_sr = st["sharpe"]
                 best_idx = c_idx
@@ -2039,9 +2161,12 @@ def run_meme_purged_walk_forward_oos(
         folds_out.append(
             {
                 "fold": int(f_idx + 1),
-                "train_range": [0, int(train_end)],
+                "train_range": [train_start_eff, train_end_eff],
+                "train_bar_count": int(len(train_indices)),
+                "excluded_embargo_ranges": [list(r) for r in excluded_embargo_ranges],
                 "purge_bars": int(purge_bars),
                 "embargo_bars": int(embargo_bars),
+                "embargo_range": [int(test_end), int(embargo_end)],
                 "embargo_until": int(embargo_end),
                 "test_range": [int(test_start), int(test_end)],
                 "selected_config": best_label,
@@ -2051,6 +2176,9 @@ def run_meme_purged_walk_forward_oos(
                 "oos_max_drawdown": oos_st["max_drawdown"],
             }
         )
+        if embargo_end > test_end:
+            embargoed_indices.update(range(test_end, embargo_end))
+            excluded_embargo_ranges.append([int(test_end), int(embargo_end)])
 
     agg = compute_return_metrics(combined_oos, periods_per_year=periods_per_year)
     return {
@@ -2311,6 +2439,8 @@ def simulate_meme_event_engine(
         "total_trades": exec_res["total_trades"],
         "total_turnover": exec_res["total_turnover"],
         "annual_turnover": exec_res["annual_turnover"],
+        "missing_funding_bars": exec_res["missing_funding_bars"],
+        "funding_complete": exec_res["funding_complete"],
         "slippage_diagnostics": exec_res["slippage_diagnostics"],
         "sleeve_attribution": sleeve_attribution,
         "orthogonality": orth,
@@ -2694,7 +2824,7 @@ def run_seven_crisis_meme_stress(
     seed: int = 20261123,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Replay all 7 canonical historical crypto crises with meme liquidation cascades & delistings."""
+    """Run synthetic parametric 7-crisis stress overlays (NOT verified historical tape replay)."""
     assert_paper_shadow_only(live=live)
     cfg = config or MemeEventConfig()
     scenarios_out: List[Dict[str, Any]] = []
@@ -2804,6 +2934,8 @@ def run_seven_crisis_meme_stress(
                 "crisis_id": sc["id"],
                 "scenario": sc["name"],
                 "label": sc["label"],
+                "is_synthetic_stress": True,
+                "historical_replay_verified": False,
                 "crisis_return": _clean_float(c_ret, 6),
                 "crisis_max_drawdown": _clean_float(c_dd, 6),
                 "delist_events_hit": sim["slippage_diagnostics"]["delist_events_hit"],
@@ -2815,6 +2947,9 @@ def run_seven_crisis_meme_stress(
         )
 
     return {
+        "is_synthetic_stress": True,
+        "historical_replay_verified": False,
+        "stress_methodology": "SYNTHETIC_PARAMETRIC_SHOCK_OVERLAY",
         "total_scenarios": len(scenarios_out),
         "survived_count": int(survived_count),
         "insolvency_count": int(insolvency_count),
@@ -3147,11 +3282,24 @@ def load_meme_event_panel_from_disk(
 
     Reads available local research caches under `root` without ever touching networks or secrets:
       - `data/events/sectors.json` (dynamic meme sector membership merged with CANONICAL_MEME_COINS)
-      - `data/universe_ohlcv/*.parquet` (Binance USD-M daily open/high/low/close/qvol)
-      - `data/hl/d1/*.parquet` and `data/hl/live/d1/*.parquet` (Hyperliquid daily candles)
-      - `data/funding_raw/*.parquet` (settlement-level funding summed by UTC day)
-      - `data/unlocks/*.parquet` & `data/unlocks/insiders/*.parquet` (cliff unlock detection >= 1%)
+      - `data/universe_ohlcv/*.parquet` (Binance USD-M daily open/high/low/close/qvol; deterministically
+        prefix-normalized to 1-token units via `1000*` / `1000000*` contract rules)
+      - `data/hl/d1/*.parquet` and `data/hl/live/d1/*.parquet` (Hyperliquid daily candles; deterministically
+        prefix-normalized via `k*` -> 1000x contract rules)
+      - Venue-native funding ONLY (never mixing Binance funding into Hyperliquid P&L):
+          * `venue == "hyperliquid"`: `data/hl/stats/funding_rate.parquet` (`sum_funding / 365.0`),
+            `data/hl/carry/*_funding.parquet`, `data/hl/funding_recent/*.parquet`,
+            and `data/hl/live/funding/*.parquet` (1h rates summed per UTC day).
+          * `venue == "binance"`: `data/funding_raw/*.parquet` (settlement rates summed per UTC day).
+      - `data/unlocks/*.parquet` & `data/unlocks/insiders/*.parquet` (realized cumulative unlock jumps
+        strictly `<= as_of_utc` stamped post-observation with `announced_ts_ms = unlock_date_close_ms`
+        and `is_realized_ex_post = True`; `unlock_announce_lead_days` is ignored for realized jumps to
+        prevent backdated lookahead).
     """
+    if venue not in VENUE_TAKER_BP:
+        raise ValueError(f"Unsupported venue {venue!r}; expected one of {sorted(VENUE_TAKER_BP)}")
+    _ = unlock_announce_lead_days  # Retained in signature for compatibility; NEVER backdate realized jumps.
+
     import pandas as pd  # Lazy import strictly isolated to on-disk I/O boundary
 
     base = Path(root)
@@ -3201,56 +3349,94 @@ def load_meme_event_panel_from_disk(
     qvol_map: Dict[str, "pd.Series"] = {}
     fund_map: Dict[str, "pd.Series"] = {}
 
-    def _merge_ohlcv(sym: str, c_s: "pd.Series", h_s: "pd.Series", l_s: "pd.Series", q_s: "pd.Series", prefer_new: bool) -> None:
+    def _merge_ohlcv(
+        sym: str,
+        c_s: "pd.Series",
+        h_s: "pd.Series",
+        l_s: "pd.Series",
+        q_s: "pd.Series",
+        prefer_new: bool,
+    ) -> None:
+        """Strictly causal per-date merge on deterministically prefix-normalized 1-token prices.
+
+        NEVER computes a full-series future overlap median to retroactively rescale past bars.
+        Rejects incompatible unmapped scale discontinuities (`> 5x` or `< 0.2x`) point-in-time.
+        """
         if sym not in close_map:
             close_map[sym], high_map[sym], low_map[sym], qvol_map[sym] = c_s, h_s, l_s, q_s
             return
-        # Guard against 1000x / 1M contract-multiplier stitching (e.g. kDOGS/kNEIRO vs DOGS/NEIRO)
-        old_c = close_map[sym]
-        common = old_c.index.intersection(c_s.index)
-        scale_factor = 1.0
-        ratio: Optional[float] = None
-        if len(common) >= 1:
-            ratios = (c_s.reindex(common) / old_c.reindex(common).replace(0.0, float("nan"))).dropna()
-            ratios = ratios[ratios > 0.0]
-            if len(ratios) >= 1:
-                ratio = float(ratios.median())
-        elif len(old_c) >= 1 and len(c_s) >= 1:
-            # Check nearest boundary price continuity across disjoint spans
-            old_last = float(old_c.iloc[-1])
-            new_first = float(c_s.iloc[0])
-            if old_last > 0.0 and new_first > 0.0:
-                ratio = new_first / old_last
-        if ratio is not None and (ratio > 5.0 or ratio < 0.2):
-            # Snap exact 1000x / 1e6x contract multipliers; otherwise reject incompatible stitch
-            snapped = None
-            for mult in (1000.0, 1_000_000.0, 1e-3, 1e-6):
-                if 0.5 <= (ratio / mult) <= 2.0:
-                    snapped = mult
-                    break
-            if snapped is None:
-                return
-            scale_factor = 1.0 / snapped
-        if scale_factor != 1.0:
-            c_s = c_s * scale_factor
-            h_s = h_s * scale_factor
-            l_s = l_s * scale_factor
-        if prefer_new:
-            close_map[sym] = c_s.combine_first(close_map[sym])
-            high_map[sym] = h_s.combine_first(high_map[sym])
-            low_map[sym] = l_s.combine_first(low_map[sym])
-            qvol_map[sym] = q_s.combine_first(qvol_map[sym])
-        else:
-            close_map[sym] = close_map[sym].combine_first(c_s)
-            high_map[sym] = high_map[sym].combine_first(h_s)
-            low_map[sym] = low_map[sym].combine_first(l_s)
-            qvol_map[sym] = qvol_map[sym].combine_first(q_s)
 
-    # 2. Load data/universe_ohlcv/*.parquet (Binance daily OHLCV)
+        old_c = close_map[sym]
+        old_h = high_map[sym]
+        old_l = low_map[sym]
+        old_q = qvol_map[sym]
+
+        all_dates = old_c.index.union(c_s.index).sort_values()
+        out_idx: List[Any] = []
+        out_c: List[float] = []
+        out_h: List[float] = []
+        out_l: List[float] = []
+        out_q: List[float] = []
+        last_merged_c: Optional[float] = None
+
+        for d in all_dates:
+            v_old = old_c.get(d, float("nan"))
+            v_new = c_s.get(d, float("nan"))
+            has_old = _is_valid_pos(v_old)
+            has_new = _is_valid_pos(v_new)
+
+            if has_old and has_new:
+                ratio_d = float(v_new) / float(v_old)
+                if ratio_d > 5.0 or ratio_d < 0.2:
+                    # Incompatible unmapped scale discontinuity -> reject incoming row, preserve existing
+                    use_new = False
+                else:
+                    use_new = bool(prefer_new)
+            elif has_old:
+                use_new = False
+            elif has_new:
+                if last_merged_c is not None:
+                    ratio_d = float(v_new) / last_merged_c
+                    if ratio_d > 5.0 or ratio_d < 0.2:
+                        # Unmapped scale jump > 5x relative to causal history -> fail-closed reject row
+                        continue
+                use_new = True
+            else:
+                continue
+
+            if use_new:
+                c_val = float(v_new)
+                h_raw = h_s.get(d, c_val)
+                l_raw = l_s.get(d, c_val)
+                q_raw = q_s.get(d, float("nan"))
+            else:
+                c_val = float(v_old)
+                h_raw = old_h.get(d, c_val)
+                l_raw = old_l.get(d, c_val)
+                q_raw = old_q.get(d, float("nan"))
+
+            h_val = float(h_raw) if _is_valid_pos(h_raw) else c_val
+            l_val = float(l_raw) if _is_valid_pos(l_raw) else c_val
+            q_val = float(q_raw) if _is_valid_finite(q_raw) else float("nan")
+            out_idx.append(d)
+            out_c.append(c_val)
+            out_h.append(h_val)
+            out_l.append(l_val)
+            out_q.append(q_val)
+            last_merged_c = c_val
+
+        if out_idx:
+            di = pd.DatetimeIndex(out_idx)
+            close_map[sym] = pd.Series(out_c, index=di, dtype=float)
+            high_map[sym] = pd.Series(out_h, index=di, dtype=float)
+            low_map[sym] = pd.Series(out_l, index=di, dtype=float)
+            qvol_map[sym] = pd.Series(out_q, index=di, dtype=float)
+
+    # 2. Load data/universe_ohlcv/*.parquet (Binance daily OHLCV, deterministic prefix normalization)
     ohlcv_dir = base / "data" / "universe_ohlcv"
     if ohlcv_dir.is_dir():
         for p in sorted(ohlcv_dir.glob("*.parquet")):
-            sym = canonical_symbol(p.stem)
+            sym, unit_mult, _ = _parse_symbol_and_multiplier(p.stem)
             if not sym:
                 continue
             try:
@@ -3259,15 +3445,19 @@ def load_meme_event_panel_from_disk(
                 continue
             if df.empty or "close" not in df.columns:
                 continue
-            c_s = pd.to_numeric(df["close"], errors="coerce")
-            h_s = pd.to_numeric(df["high"], errors="coerce") if "high" in df.columns else c_s
-            l_s = pd.to_numeric(df["low"], errors="coerce") if "low" in df.columns else c_s
+            raw_c = pd.to_numeric(df["close"], errors="coerce")
+            raw_h = pd.to_numeric(df["high"], errors="coerce") if "high" in df.columns else raw_c
+            raw_l = pd.to_numeric(df["low"], errors="coerce") if "low" in df.columns else raw_c
             if "qvol" in df.columns:
                 q_s = pd.to_numeric(df["qvol"], errors="coerce")
             elif "volume" in df.columns:
-                q_s = pd.to_numeric(df["volume"], errors="coerce") * c_s
+                # USD notional uses raw contract volume * raw contract price before unit normalization
+                q_s = pd.to_numeric(df["volume"], errors="coerce") * raw_c
             else:
                 q_s = pd.Series(dtype=float, index=df.index)
+            c_s = raw_c / unit_mult if unit_mult != 1.0 else raw_c
+            h_s = raw_h / unit_mult if unit_mult != 1.0 else raw_h
+            l_s = raw_l / unit_mult if unit_mult != 1.0 else raw_l
             _merge_ohlcv(sym, c_s, h_s, l_s, q_s, prefer_new=(venue == "binance"))
 
     # 3. Load data/hl/d1/*.parquet and data/hl/live/d1/*.parquet (Hyperliquid daily candles)
@@ -3278,7 +3468,7 @@ def load_meme_event_panel_from_disk(
         for p in sorted(hl_dir.glob("*.parquet")):
             if "@" in p.stem or "/" in p.stem:
                 continue
-            sym = canonical_symbol(p.stem)
+            sym, unit_mult, _ = _parse_symbol_and_multiplier(p.stem)
             if not sym:
                 continue
             try:
@@ -3290,51 +3480,116 @@ def load_meme_event_panel_from_disk(
             c_col = "c" if "c" in df.columns else ("close" if "close" in df.columns else None)
             if c_col is None:
                 continue
-            c_s = pd.to_numeric(df[c_col], errors="coerce")
-            h_s = pd.to_numeric(df["h"], errors="coerce") if "h" in df.columns else (pd.to_numeric(df["high"], errors="coerce") if "high" in df.columns else c_s)
-            l_s = pd.to_numeric(df["l"], errors="coerce") if "l" in df.columns else (pd.to_numeric(df["low"], errors="coerce") if "low" in df.columns else c_s)
+            raw_c = pd.to_numeric(df[c_col], errors="coerce")
+            raw_h = pd.to_numeric(df["h"], errors="coerce") if "h" in df.columns else (pd.to_numeric(df["high"], errors="coerce") if "high" in df.columns else raw_c)
+            raw_l = pd.to_numeric(df["l"], errors="coerce") if "l" in df.columns else (pd.to_numeric(df["low"], errors="coerce") if "low" in df.columns else raw_c)
             v_col = "v" if "v" in df.columns else ("volume" if "volume" in df.columns else None)
             if "qvol" in df.columns:
                 q_s = pd.to_numeric(df["qvol"], errors="coerce")
             elif v_col is not None:
-                q_s = pd.to_numeric(df[v_col], errors="coerce") * c_s
+                q_s = pd.to_numeric(df[v_col], errors="coerce") * raw_c
             else:
                 q_s = pd.Series(dtype=float, index=df.index)
+            c_s = raw_c / unit_mult if unit_mult != 1.0 else raw_c
+            h_s = raw_h / unit_mult if unit_mult != 1.0 else raw_h
+            l_s = raw_l / unit_mult if unit_mult != 1.0 else raw_l
             _merge_ohlcv(sym, c_s, h_s, l_s, q_s, prefer_new=pref)
 
-    # 4. Load data/funding_raw/*.parquet (settlement-level rates summed per UTC day)
-    f_raw_dir = base / "data" / "funding_raw"
-    if f_raw_dir.is_dir():
-        for p in sorted(f_raw_dir.glob("*.parquet")):
-            sym = canonical_symbol(p.stem)
-            if not sym:
-                continue
-            try:
-                df = pd.read_parquet(p)
-            except Exception:
-                continue
-            if df.empty:
-                continue
-            if "t" in df.columns and "rate" in df.columns:
-                ts = pd.to_datetime(df["t"], errors="coerce")
-                if getattr(ts.dt, "tz", None) is not None:
-                    ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
-                s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=ts).dropna()
-            elif "rate" in df.columns:
-                idx = pd.to_datetime(df.index, errors="coerce")
-                if getattr(idx, "tz", None) is not None:
-                    idx = idx.tz_convert("UTC").tz_localize(None)
-                s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=idx).dropna()
-            else:
-                continue
-            if s.empty:
-                continue
-            daily_f = s.groupby(s.index.floor("D")).sum().sort_index()
-            if cutoff_ts is not None:
-                daily_f = daily_f[daily_f.index <= cutoff_ts]
-            fund_map[sym] = daily_f if sym not in fund_map else daily_f.combine_first(fund_map[sym])
+    # 4. Load VENUE-NATIVE funding strictly (NEVER mix Binance funding_raw into Hyperliquid!)
+    def _daily_funding_from_settlement_df(df: "pd.DataFrame") -> Optional["pd.Series"]:
+        if df.empty or "rate" not in df.columns:
+            return None
+        if "t" in df.columns:
+            ts = pd.to_datetime(df["t"], errors="coerce")
+            if getattr(ts.dt, "tz", None) is not None:
+                ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+            s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=ts)
+        elif "time" in df.columns:
+            ts = pd.to_datetime(df["time"], errors="coerce")
+            if getattr(ts.dt, "tz", None) is not None:
+                ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+            s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=ts)
+        else:
+            idx = pd.to_datetime(df.index, errors="coerce")
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_convert("UTC").tz_localize(None)
+            s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=idx)
+        s = s[s.index.notna()].dropna()
+        if s.empty:
+            return None
+        daily_f = s.groupby(s.index.floor("D")).sum(min_count=1).dropna().sort_index()
+        if cutoff_ts is not None:
+            daily_f = daily_f[daily_f.index <= cutoff_ts]
+        return daily_f if not daily_f.empty else None
 
-    # 5. Load data/unlocks/*.parquet & data/unlocks/insiders/*.parquet -> cliff UnlockScheduleEvent
+    if venue == "binance":
+        f_raw_dir = base / "data" / "funding_raw"
+        if f_raw_dir.is_dir():
+            for p in sorted(f_raw_dir.glob("*.parquet")):
+                sym = canonical_symbol(p.stem)
+                if not sym:
+                    continue
+                try:
+                    df = pd.read_parquet(p)
+                except Exception:
+                    continue
+                daily_f = _daily_funding_from_settlement_df(df)
+                if daily_f is not None:
+                    fund_map[sym] = daily_f if sym not in fund_map else daily_f.combine_first(fund_map[sym])
+    elif venue == "hyperliquid":
+        # 4a. Base Hyperliquid daily stats (`data/hl/stats/funding_rate.parquet`: annualized sum_funding / 365.0)
+        stats_fr = base / "data" / "hl" / "stats" / "funding_rate.parquet"
+        if stats_fr.is_file():
+            try:
+                df_sf = pd.read_parquet(stats_fr)
+            except Exception:
+                df_sf = pd.DataFrame()
+            if not df_sf.empty and {"time", "coin", "sum_funding"}.issubset(set(df_sf.columns)):
+                ts_sf = pd.to_datetime(df_sf["time"], errors="coerce")
+                if getattr(ts_sf.dt, "tz", None) is not None:
+                    ts_sf = ts_sf.dt.tz_convert("UTC").dt.tz_localize(None)
+                df_sf = df_sf.copy()
+                df_sf["_d"] = ts_sf.dt.floor("D")
+                df_sf["_daily_rate"] = pd.to_numeric(df_sf["sum_funding"], errors="coerce") / DAYS_PER_YEAR
+                df_sf = df_sf[df_sf["_d"].notna() & df_sf["_daily_rate"].notna()]
+                if cutoff_ts is not None:
+                    df_sf = df_sf[df_sf["_d"] <= cutoff_ts]
+                for raw_coin, grp in df_sf.groupby("coin"):
+                    sym = canonical_symbol(str(raw_coin))
+                    if not sym:
+                        continue
+                    s_day = grp.set_index("_d")["_daily_rate"]
+                    s_day = s_day[~s_day.index.duplicated(keep="last")].sort_index()
+                    if not s_day.empty:
+                        fund_map[sym] = s_day if sym not in fund_map else s_day.combine_first(fund_map[sym])
+
+        # 4b. Higher-precedence HL 1h native funding (`carry/*_funding.parquet`, `funding_recent/*.parquet`, `live/funding/*.parquet`)
+        for src_dir, suffix in (
+            (base / "data" / "hl" / "carry", "_funding"),
+            (base / "data" / "hl" / "funding_recent", ""),
+            (base / "data" / "hl" / "live" / "funding", ""),
+        ):
+            if not src_dir.is_dir():
+                continue
+            for p in sorted(src_dir.glob("*.parquet")):
+                raw_stem = p.stem
+                if suffix:
+                    if not raw_stem.endswith(suffix):
+                        continue
+                    raw_stem = raw_stem[: -len(suffix)]
+                sym = canonical_symbol(raw_stem)
+                if not sym:
+                    continue
+                try:
+                    df = pd.read_parquet(p)
+                except Exception:
+                    continue
+                daily_f = _daily_funding_from_settlement_df(df)
+                if daily_f is not None:
+                    fund_map[sym] = daily_f if sym not in fund_map else daily_f.combine_first(fund_map[sym])
+
+    # 5. Load data/unlocks/*.parquet & data/unlocks/insiders/*.parquet -> realized post-observation events ONLY!
+    #    NEVER backdate realized cumulative_unlock jumps to fake earlier announcement dates!
     unlock_events: List[UnlockScheduleEvent] = []
     unlocks_dir = base / "data" / "unlocks"
     insiders_dir = unlocks_dir / "insiders"
@@ -3355,6 +3610,9 @@ def load_meme_event_panel_from_disk(
                 idx = idx.tz_convert("UTC").tz_localize(None)
             s = pd.Series(pd.to_numeric(df["unlocked"], errors="coerce").to_numpy(), index=idx.floor("D"))
             s = s[s.index.notna() & s.notna()].groupby(level=0).last().sort_index()
+            # Strictly drop realized jumps after as_of_utc BEFORE differencing
+            if cutoff_ts is not None:
+                s = s[s.index <= cutoff_ts]
             if len(s) < 2:
                 continue
             prev_u = s.shift(1)
@@ -3365,15 +3623,19 @@ def load_meme_event_panel_from_disk(
                 pct_val = float(frac) * 100.0
                 if pct_val >= min_unlock_pct_circulating:
                     u_dt = pd.Timestamp(ts_d).date()
-                    a_dt = u_dt - timedelta(days=max(1, int(unlock_announce_lead_days)))
+                    u_iso = u_dt.isoformat()
+                    u_close_ms = _iso_date_close_ms(u_iso, "unlock_date")
                     unlock_events.append(
                         UnlockScheduleEvent(
                             coin=sym,
-                            unlock_date=u_dt.isoformat(),
-                            announced_date=a_dt.isoformat(),
+                            unlock_date=u_iso,
+                            announced_date=u_iso,
                             unlock_pct_circulating=round(pct_val, 4),
                             is_insider=(sym in insider_syms),
                             source="data/unlocks",
+                            announced_ts_ms=u_close_ms,
+                            unlock_ts_ms=u_close_ms,
+                            is_realized_ex_post=True,
                         )
                     )
 
@@ -3596,6 +3858,7 @@ __all__ = [
     "assert_paper_shadow_only",
     "dumps_strict_json",
     "canonical_symbol",
+    "contract_unit_multiplier",
     "inverse_liquidity_slippage_bp",
     "compute_psr_dsr",
     "compute_return_metrics",

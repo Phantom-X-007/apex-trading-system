@@ -810,3 +810,272 @@ def test_build_hlp_oi_flow_summary_deterministic_strict_json_and_sha256_seal() -
     raw = json.dumps(s1, allow_nan=False, sort_keys=True)
     reloaded = json.loads(raw)
     assert reloaded["summary_sha256"] == s1["summary_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Codex Adversarial Audit W17-A Regression Tests
+# ---------------------------------------------------------------------------
+def test_regression_loader_no_full_window_coin_filter_and_point_in_time_min_history(tmp_path: Path) -> None:
+    stats_dir = tmp_path / "data" / "hl" / "stats"
+    d1_dir = tmp_path / "data" / "hl" / "d1"
+    stats_dir.mkdir(parents=True)
+    d1_dir.mkdir(parents=True)
+
+    n_days = 65
+    dates = _date_list(n_days, start="2026-01-01")
+    early_coins = ("BTC", "ETH", "SOL", "ARB")
+    late_start = 30  # LATE lists on day 30 -> only 15 rows by day 44, 35 rows by day 64
+
+    hlp_rows = []
+    liq_rows = []
+    oi_rows = []
+    fr_rows = []
+
+    for t, d in enumerate(dates):
+        iso_t = f"{d}T00:00:00"
+        active = list(early_coins) + (["LATE"] if t >= late_start else [])
+        for idx, c in enumerate(active):
+            ntl = (1000.0 if t % 2 == 0 else -1000.0) * (1.0 + 0.1 * idx)
+            # Trigger on LATE on bar 40 (only 11 arrived bars < 25 -> must stay flat)
+            # AND trigger on LATE on bar 56 (27 arrived bars >= 25 -> must trade!)
+            if c == "LATE" and t in (40, 56):
+                ntl = 80_000.0
+            hlp_rows.append({"time": iso_t, "coin": c, "daily_ntl": ntl, "daily_ntl_abs": abs(ntl) + 5_000.0})
+            liq_rows.append({"time": iso_t, "coin": c, "daily_notional_liquidated": 100_000.0})
+            oi_rows.append({"time": iso_t, "coin": c, "open_interest": 60_000_000.0})
+            fr_rows.append({"time": iso_t, "coin": c, "sum_funding": 0.1095})
+
+    pd.DataFrame(hlp_rows).to_parquet(stats_dir / "hlp_positions.parquet")
+    pd.DataFrame(liq_rows).to_parquet(stats_dir / "daily_notional_liquidated_by_coin.parquet")
+    pd.DataFrame(oi_rows).to_parquet(stats_dir / "open_interest.parquet")
+    pd.DataFrame(fr_rows).to_parquet(stats_dir / "funding_rate.parquet")
+
+    for idx, c in enumerate(early_coins):
+        base_px = 100.0 * (idx + 1)
+        df = pd.DataFrame(
+            {
+                "o": [base_px * (1.0 + 0.004 * math.sin(t + idx)) for t in range(n_days)],
+                "h": [base_px * 1.02 for _ in range(n_days)],
+                "l": [base_px * 0.98 for _ in range(n_days)],
+                "c": [base_px * (1.0 + 0.004 * math.sin(t + idx)) for t in range(n_days)],
+                "v": [600_000.0 for _ in range(n_days)],
+            },
+            index=pd.to_datetime(dates),
+        )
+        df.to_parquet(d1_dir / f"{c}.parquet")
+
+    late_dates = dates[late_start:]
+    df_late = pd.DataFrame(
+        {
+            "o": [50.0 * (1.0 + 0.005 * math.sin(t)) for t in range(len(late_dates))],
+            "h": [52.0 for _ in range(len(late_dates))],
+            "l": [48.0 for _ in range(len(late_dates))],
+            "c": [50.0 * (1.0 + 0.005 * math.sin(t)) for t in range(len(late_dates))],
+            "v": [2_000_000.0 for _ in range(len(late_dates))],
+        },
+        index=pd.to_datetime(late_dates),
+    )
+    df_late.to_parquet(d1_dir / "LATE.parquet")
+
+    # Truncated window [0..44] has only 15 rows for LATE (< min_history_days=25),
+    # while full window [0..64] has 35 rows (>= 25). Loader MUST include LATE in BOTH!
+    panel_short = load_hlp_oi_panel_from_disk(tmp_path, end_date=dates[44], min_history_days=25)
+    panel_full = load_hlp_oi_panel_from_disk(tmp_path, end_date=dates[64], min_history_days=25)
+
+    assert "LATE" in panel_short.coins
+    assert "LATE" in panel_full.coins
+    assert panel_short.coins == panel_full.coins
+
+    cfg = HlpOiFlowConfig(hlp_z_threshold=1.25, hlp_hold_days=1)
+    sim_short = simulate_hlp_oi_flow_engine(panel_short, cfg)
+    sim_full = simulate_hlp_oi_flow_engine(panel_full, cfg)
+
+    # Point-in-time enforcement: LATE cannot trade before its 25th arrived closed bar (bar 54)
+    for t in range(late_start + 24):
+        assert sim_full["target_weights_history"][t]["LATE"] == 0.0
+    assert sim_full["target_weights_history"][40]["LATE"] == 0.0  # Trigger at bar 40 blocked (<25 bars)
+    assert sim_full["target_weights_history"][56]["LATE"] > 0.0   # Trigger at bar 56 allowed (>=25 bars)
+
+    # Zero lookahead: days 0..44 are bit-for-bit identical regardless of future days 45..64!
+    assert sim_short["target_weights_history"] == sim_full["target_weights_history"][:45]
+    assert sim_short["daily_net_returns"] == sim_full["daily_net_returns"][:45]
+    assert sim_short["equity_curve_usd_str"] == sim_full["equity_curve_usd_str"][:45]
+    assert sim_full["signal_diagnostics"]["effective_min_history_days"] == 25
+
+
+def test_regression_invalid_timestamps_funding_and_zero_depth_fail_closed(tmp_path: Path) -> None:
+    d_str = "2026-02-01"
+    valid_bar = _make_bar(d_str, "BTC")
+    dec_ms = valid_bar.event_ts_ms + eng.MS_PER_DAY
+    max_stale = eng.MAX_STALENESS_MS_DEFAULT
+
+    assert eng._is_valid_bar(valid_bar, dec_ms, max_stale) == (True, "OK")
+
+    # 1. Invalid / non-finite / bool / None / misaligned timestamps MUST return (False, "INVALID_TIMESTAMP")
+    bad_ts_cases = [
+        {"event_ts_ms": None},
+        {"arrival_ts_ms": None},
+        {"event_ts_ms": True},
+        {"arrival_ts_ms": False},
+        {"event_ts_ms": float("nan")},
+        {"arrival_ts_ms": float("nan")},
+        {"event_ts_ms": float("inf")},
+        {"arrival_ts_ms": float("-inf")},
+        {"event_ts_ms": 0},
+        {"arrival_ts_ms": -100},
+        {"arrival_ts_ms": valid_bar.event_ts_ms - 1},               # arrival < event
+        {"arrival_ts_ms": valid_bar.event_ts_ms + 1_000},           # daily bar arrived before close
+        {"event_ts_ms": valid_bar.event_ts_ms + 3_600_000, "arrival_ts_ms": dec_ms},  # unclosed future event
+    ]
+    for overrides in bad_ts_cases:
+        bad_bar = DailyCoinBar(**{**valid_bar.__dict__, **overrides})  # type: ignore[arg-type]
+        ok, reason = eng._is_valid_bar(bad_bar, dec_ms, max_stale)
+        assert (ok, reason) == (False, "INVALID_TIMESTAMP"), f"Expected INVALID_TIMESTAMP for {overrides}, got {(ok, reason)}"
+
+    # 2. NaN / +/-Inf / missing funding prints in disk parquet MUST NEVER be coerced to 0.0
+    stats_dir = tmp_path / "data" / "hl" / "stats"
+    d1_dir = tmp_path / "data" / "hl" / "d1"
+    stats_dir.mkdir(parents=True)
+    d1_dir.mkdir(parents=True)
+
+    dates = _date_list(45, start="2026-01-01")
+    coins = ("BTC", "ETH", "SOL", "ARB")
+    hlp_rows, liq_rows, oi_rows, fr_rows = [], [], [], []
+    for t, d in enumerate(dates):
+        iso_t = f"{d}T00:00:00"
+        for idx, c in enumerate(coins):
+            ntl = (1000.0 if t % 2 == 0 else -1000.0)
+            if c == "BTC" and t in (35, 36, 37, 38):
+                ntl = 80_000.0  # Strong signal on corrupted funding bars — must fail closed!
+            hlp_rows.append({"time": iso_t, "coin": c, "daily_ntl": ntl, "daily_ntl_abs": abs(ntl) + 5_000.0})
+            liq_rows.append({"time": iso_t, "coin": c, "daily_notional_liquidated": 50_000.0})
+            oi_rows.append({"time": iso_t, "coin": c, "open_interest": 50_000_000.0})
+            if c == "BTC" and t == 35:
+                fr_rows.append({"time": iso_t, "coin": c, "sum_funding": float("nan")})
+            elif c == "BTC" and t == 36:
+                fr_rows.append({"time": iso_t, "coin": c, "sum_funding": float("inf")})
+            elif c == "BTC" and t == 37:
+                fr_rows.append({"time": iso_t, "coin": c, "sum_funding": float("-inf")})
+            elif c == "BTC" and t == 38:
+                continue  # Missing funding row on day 38
+            else:
+                fr_rows.append({"time": iso_t, "coin": c, "sum_funding": 0.1095})
+
+    pd.DataFrame(hlp_rows).to_parquet(stats_dir / "hlp_positions.parquet")
+    pd.DataFrame(liq_rows).to_parquet(stats_dir / "daily_notional_liquidated_by_coin.parquet")
+    pd.DataFrame(oi_rows).to_parquet(stats_dir / "open_interest.parquet")
+    pd.DataFrame(fr_rows).to_parquet(stats_dir / "funding_rate.parquet")
+
+    for idx, c in enumerate(coins):
+        px = [100.0 * (idx + 1) * (1.0 + 0.002 * math.sin(t)) for t in range(45)]
+        pd.DataFrame(
+            {"o": px, "h": [p * 1.01 for p in px], "l": [p * 0.99 for p in px], "c": px, "v": [500_000.0] * 45},
+            index=pd.to_datetime(dates),
+        ).to_parquet(d1_dir / f"{c}.parquet")
+
+    disk_panel = load_hlp_oi_panel_from_disk(tmp_path, min_history_days=15)
+    assert disk_panel.bars[35]["BTC"].funding_unknown is True
+    assert disk_panel.bars[35]["BTC"].daily_funding_rate is None
+    assert disk_panel.bars[36]["BTC"].funding_unknown is True
+    assert disk_panel.bars[36]["BTC"].daily_funding_rate is not None and math.isinf(disk_panel.bars[36]["BTC"].daily_funding_rate)
+    assert disk_panel.bars[37]["BTC"].funding_unknown is True
+    assert disk_panel.bars[37]["BTC"].daily_funding_rate is not None and math.isinf(disk_panel.bars[37]["BTC"].daily_funding_rate)
+    assert disk_panel.bars[38]["BTC"].funding_unknown is True
+    assert disk_panel.bars[38]["BTC"].daily_funding_rate is None
+
+    sim_disk = simulate_hlp_oi_flow_engine(disk_panel, HlpOiFlowConfig(hlp_hold_days=1))
+    assert sim_disk["signal_diagnostics"]["funding_unknown_bars"] >= 4
+    for bad_t in (35, 36, 37, 38):
+        assert sim_disk["target_weights_history"][bad_t]["BTC"] == 0.0
+    assert sim_disk["nav_conservation_exact"] is True
+    assert json.loads(dumps_strict_json(sim_disk))["nav_conservation_exact"] is True
+
+    # 3. NEVER fall back to $50,000 synthetic depth when both candle volume and book depth are zero/missing!
+    bars_zero_depth = []
+    for t, d in enumerate(dates[:42]):
+        day = {}
+        for idx, c in enumerate(coins):
+            ntl = 1000.0 if (t % 2 == 0) else -1000.0
+            vol_u = 100_000_000.0
+            if t == 35 and c == "BTC":
+                ntl = 60_000.0   # Signal wants to open LONG BTC at bar 35
+                vol_u = 0.0      # Zero candle volume AND available_depth_usd=None -> observable depth == 0!
+            day[c] = _make_bar(
+                d,
+                c,
+                close=100.0 + 0.05 * math.sin(t + idx),
+                volume_usd=vol_u,
+                hlp_daily_ntl=ntl,
+                hlp_daily_ntl_abs=max(abs(ntl), 5_000.0),
+                available_depth_usd=None,
+            )
+        bars_zero_depth.append(day)
+
+    zero_depth_panel = HlpOiPanel(dates=dates[:42], coins=coins, bars=tuple(bars_zero_depth))
+    sim_zd = simulate_hlp_oi_flow_engine(zero_depth_panel, HlpOiFlowConfig(hlp_hold_days=1))
+    assert sim_zd["target_weights_history"][35]["BTC"] > 0.0, "Signal triggered on bar 35"
+    assert sim_zd["held_weights_history"][36]["BTC"] == 0.0, "Zero observable depth MUST reject new opening (no $50k fallback)"
+    assert sim_zd["rejected_orders"] >= 1
+    assert sim_zd["nav_conservation_exact"] is True
+
+
+def test_regression_purged_wf_embargo_constrains_folds_and_excludes_embargoed_bars() -> None:
+    t_len = 340
+    # Config A has slightly positive steady drift; Config B has slightly negative drift
+    cfg_a = [0.002 + 0.001 * math.sin(i * 0.3) for i in range(t_len)]
+    cfg_b_clean = [-0.001 + 0.001 * math.cos(i * 0.3) for i in range(t_len)]
+
+    wf_clean = run_hlp_oi_purged_wf_oos(
+        [("cfg_a", cfg_a), ("cfg_b", cfg_b_clean)],
+        n_folds=5,
+        purge_bars=5,
+        embargo_bars=8,
+    )
+    assert wf_clean["n_folds"] == 5
+
+    # Verify next fold's scoring starts strictly AFTER prev_test_end + embargo_bars
+    folds = wf_clean["folds"]
+    for i in range(len(folds) - 1):
+        prev_test_end = folds[i]["test_range"][1]
+        prev_embargo_until = folds[i]["embargo_until"]
+        next_test_start = folds[i + 1]["test_range"][0]
+        assert prev_embargo_until == prev_test_end + 8
+        assert next_test_start > prev_test_end + 8
+        assert next_test_start >= prev_embargo_until + 5
+
+    # Inject giant +50.0 spikes ONLY inside embargo intervals [test_end, embargo_until) on cfg_b:
+    # if ANY embargoed bar leaked into training or scoring, cfg_b would win or OOS would change!
+    cfg_b_spiked = list(cfg_b_clean)
+    for f in folds:
+        e_lo, e_hi = f["embargo_range"]
+        for idx in range(e_lo, e_hi):
+            cfg_b_spiked[idx] = 50.0
+
+    wf_spiked = run_hlp_oi_purged_wf_oos(
+        [("cfg_a", cfg_a), ("cfg_b", cfg_b_spiked)],
+        n_folds=5,
+        purge_bars=5,
+        embargo_bars=8,
+    )
+    assert wf_spiked == wf_clean, "Embargoed bars must never enter training or scoring!"
+    for f in wf_spiked["folds"]:
+        assert f["selected_config"] == "cfg_a"
+
+    # Larger embargo_bars must push fold 2 start strictly later than smaller embargo_bars
+    wf_no_embargo = run_hlp_oi_purged_wf_oos(
+        [("cfg_a", cfg_a), ("cfg_b", cfg_b_clean)],
+        n_folds=5,
+        purge_bars=5,
+        embargo_bars=0,
+    )
+    assert wf_clean["folds"][1]["test_range"][0] > wf_no_embargo["folds"][1]["test_range"][0]
+
+
+def test_regression_seven_crisis_stress_explicit_synthetic_tags() -> None:
+    crisis = run_hlp_oi_seven_crisis_stress(seed=20261123)
+    assert crisis["is_synthetic_stress"] is True
+    assert crisis["historical_replay_verified"] is False
+    assert len(crisis["scenarios"]) == 7
+    for sc in crisis["scenarios"]:
+        assert sc["is_synthetic_stress"] is True
+        assert sc["historical_replay_verified"] is False

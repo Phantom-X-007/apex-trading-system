@@ -798,6 +798,7 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
 
     # Hyperliquid outcomes daily parquet files matching exact hl_outcomes.py columns:
     # ts, outcome, name, bid, ask, bid_usd, ask_usd, perp, K, expiry, px
+    # Recorded fresh at 23:59:50 UTC (11s before daily decision_ms = next day 00:00:01 UTC).
     for d_off, (d_str, btc_p) in enumerate(
         [
             ("2026-11-10", 95_000.0),
@@ -809,7 +810,7 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
     ):
         rows = [
             {
-                "ts": pd.Timestamp(f"{d_str} 18:00:00"),
+                "ts": pd.Timestamp(f"{d_str} 23:59:50"),
                 "outcome": 5001,
                 "name": "template:binaryPrice",
                 "bid": 0.34 if d_off == 0 else (0.95 if d_off == 3 else 0.62),
@@ -822,7 +823,6 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
                 "px": btc_p,
             }
         ]
-        # Drop outcome 5001 on final day so settlement inference sees it finished >= 0.90 on day 3
         if d_off == 4:
             rows[0]["outcome"] = 5002
             rows[0]["K"] = 100_000.0
@@ -831,16 +831,17 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
             rows[0]["ask"] = 0.48
         pd.DataFrame(rows).to_parquet(outcomes_dir / f"{d_str}.parquet")
 
-    # Optional HL questions parquet
+    # Optional HL questions parquet: complete recorded bid-only multi-leg book with explicit expiry
     pd.DataFrame(
         [
             {
-                "ts": pd.Timestamp("2026-11-11 12:00:00"),
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
                 "question": "Who wins weekly volume crown?",
                 "n": 3,
-                "sum_bids": 1.045,
-                "edge": 0.045,
-                "size_usd": 1_800.0,
+                "expiry": pd.Timestamp("2026-11-18 20:00:00"),
+                "leg_outcome_ids": ["6001", "6002", "6003"],
+                "leg_bids": [0.40, 0.36, 0.30],
+                "leg_bid_usds": [2_200.0, 2_000.0, 1_800.0],
             }
         ]
     ).to_parquet(questions_dir / "2026-11-11.parquet")
@@ -851,6 +852,8 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
     # Verify causal 1-day BVOL availability lag (2026-11-09 BVOL=60.0 -> 0.60 available on 2026-11-10!)
     assert loaded.days[0].bvol_iv["BTC"] == pytest.approx(0.60, abs=1e-6)
     assert loaded.days[0].bvol_iv["ETH"] == pytest.approx(0.74, abs=1e-6)
+    # Without authoritative resolution file/column, NO settlements are fabricated from quotes!
+    assert all(d.settlements == {} for d in loaded.days)
 
     sim_disk = poe.simulate_prediction_outcome_engine(
         loaded, poe.PredictionOutcomeConfig(venue_mode=poe.VENUE_MODE_HL_ONLY)
@@ -858,6 +861,7 @@ def test_isolated_disk_loader_empty_and_real_parquet_schema(tmp_path: Path) -> N
     assert sim_disk["n_days"] == 5
     assert sim_disk["nav_conservation_residual_usd"] == 0.0
     assert sim_disk["contract_audit"]["total_entered"] >= 1
+    assert sim_disk["sleeve_attribution"][poe.SLEEVE_DUTCH_BOOK]["trade_count"] >= 1
     assert sim_disk["sleeve_attribution"][poe.SLEEVE_CROSS_VENUE]["trade_count"] == 0
 
 
@@ -887,3 +891,331 @@ def test_build_prediction_outcome_summary_strict_rfc8259_json_and_determinism() 
     assert re.search(r"-0\.0(?=[,}\]\s])", raw_json) is None
     roundtrip = json.loads(raw_json)
     assert roundtrip["summary_sha256"] == s1["summary_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Adversarial Audit W17-A Regressions (Settlements, Stale/Future Quotes, Bid-Only Dutch, Null, Stress)
+# ---------------------------------------------------------------------------
+def test_w17a_no_retroactive_settlement_inference_requires_authoritative_resolution_arrival(
+    tmp_path: Path,
+) -> None:
+    # Part 1: Disk loader NEVER infers binary cash settlement from later quotes (mid >= 0.90)
+    outcomes_dir = tmp_path / "data" / "hl" / "outcomes"
+    outcomes_dir.mkdir(parents=True)
+    for d_str, bid_v, ask_v, oid in (
+        ("2026-11-10", 0.34, 0.38, 7001),
+        ("2026-11-11", 0.96, 0.99, 7001),
+        ("2026-11-12", 0.50, 0.54, 7002),
+    ):
+        pd.DataFrame(
+            [
+                {
+                    "ts": pd.Timestamp(f"{d_str} 23:59:50"),
+                    "outcome": oid,
+                    "name": "template:binaryPrice",
+                    "bid": bid_v,
+                    "ask": ask_v,
+                    "bid_usd": 4_000.0,
+                    "ask_usd": 4_000.0,
+                    "perp": "BTC",
+                    "K": 94_000.0,
+                    "expiry": pd.Timestamp("2026-11-11 20:00:00") if oid == 7001 else pd.Timestamp("2026-11-15 20:00:00"),
+                    "px": 95_000.0,
+                }
+            ]
+        ).to_parquet(outcomes_dir / f"{d_str}.parquet")
+
+    loaded_no_res = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert all(d.settlements == {} for d in loaded_no_res.days)
+
+    # Part 2: Simulator NEVER settles from daily spot_prices fallback or future resolution arrival!
+    start_ms = 1_770_000_000_000
+    exp_day2_ms = start_ms + 3 * poe.MS_PER_DAY  # Expires at end of day 2
+    fair_p = poe.price_european_digital_bs(100_000.0, 97_500.0, 2.0 / 365.0, 0.60)["fair_prob"]
+
+    days = []
+    for t in range(5):
+        b_open = start_ms + t * poe.MS_PER_DAY
+        b_close = b_open + poe.MS_PER_DAY
+        dec_ms = b_close + 1_000
+        quotes = ()
+        if t == 0:
+            quotes = (
+                poe.OutcomeQuoteBar(
+                    ts_ms=dec_ms - 500,
+                    outcome_id="AUTH_SETTLE_1",
+                    name="template:binaryPrice",
+                    venue=poe.VENUE_HL_OUTCOMES,
+                    bid=round(fair_p - 0.14, 4),
+                    ask=round(fair_p - 0.10, 4),
+                    bid_usd=5_000.0,
+                    ask_usd=5_000.0,
+                    perp="BTC",
+                    strike_k=97_500.0,
+                    expiry_ts_ms=exp_day2_ms,
+                    px=100_000.0,
+                ),
+            )
+        settles = {}
+        settle_arr = {}
+        if t == 3:
+            # Future resolution_arrival_ts_ms > decision_ts_ms -> MUST NOT settle on day 3!
+            settles = {"AUTH_SETTLE_1": 1.0}
+            settle_arr = {"AUTH_SETTLE_1": dec_ms + 5_000}
+        elif t == 4:
+            # Genuine authoritative resolution arrival <= decision_ts_ms -> settles cleanly on day 4!
+            settles = {"AUTH_SETTLE_1": 1.0}
+            settle_arr = {"AUTH_SETTLE_1": dec_ms - 100}
+        days.append(
+            poe.PredictionDayBar(
+                date_str=poe._date_str_from_ms(b_open),
+                bar_open_ts_ms=b_open,
+                bar_close_ts_ms=b_close,
+                arrival_ts_ms=b_close + 200,
+                decision_ts_ms=dec_ms,
+                spot_prices={"BTC": 120_000.0},  # Way above strike — must NEVER settle from daily spot!
+                bvol_iv={"BTC": 0.60},
+                digital_quotes=quotes,
+                settlements=settles,
+                settlement_arrival_ts_ms=settle_arr,
+            )
+        )
+
+    cfg = poe.PredictionOutcomeConfig(digital_bvol_blend=1.0)
+    # Through day 3 (matured on day 2, no valid arrival by day 3): position MUST stay OPEN!
+    sim_day3 = poe.simulate_prediction_outcome_engine(poe.PredictionOutcomePanel(days=tuple(days[:4])), cfg)
+    assert sim_day3["contract_audit"]["settled"] == 0
+    assert sim_day3["contract_audit"]["open"] == 1
+    assert sim_day3["open_contracts"][0]["contract_key"] == "AUTH_SETTLE_1"
+    assert sim_day3["rejections"]["unknown_timestamp"] >= 1
+
+    # Through day 4 (genuine resolution_arrival_ts_ms <= decision_ts_ms): settles cleanly on day 4!
+    sim_day4 = poe.simulate_prediction_outcome_engine(poe.PredictionOutcomePanel(days=tuple(days)), cfg)
+    assert sim_day4["contract_audit"]["settled"] == 1
+    assert sim_day4["contract_audit"]["open"] == 0
+    assert sim_day4["settled_contracts"][0]["settle_date"] == days[4].date_str
+    assert sim_day4["nav_conservation_residual_usd"] == 0.0
+
+
+def test_w17a_stale_50401s_quotes_and_future_quotes_fail_closed_for_fills_and_nav() -> None:
+    start_ms = 1_770_000_000_000
+    fair_p = poe.price_european_digital_bs(100_000.0, 97_500.0, 3.0 / 365.0, 0.60)["fair_prob"]
+
+    b0_open = start_ms
+    b0_close = b0_open + poe.MS_PER_DAY
+    dec0 = b0_close + 1_000
+    exp3 = dec0 + 3 * poe.MS_PER_DAY
+
+    b1_open = b0_open + poe.MS_PER_DAY
+    b1_close = b1_open + poe.MS_PER_DAY
+    dec1 = b1_close + 1_000
+
+    # Quote 1: 50,401s stale (14h 00m 01s old) -> MUST fail closed on entry!
+    q_stale_entry = poe.OutcomeQuoteBar(
+        ts_ms=dec0 - 50_401_000,
+        outcome_id="STALE_50401S_ENTRY",
+        name="template:binaryPrice",
+        venue=poe.VENUE_HL_OUTCOMES,
+        bid=round(fair_p - 0.14, 4),
+        ask=round(fair_p - 0.10, 4),
+        bid_usd=5_000.0,
+        ask_usd=5_000.0,
+        perp="BTC",
+        strike_k=97_500.0,
+        expiry_ts_ms=exp3,
+        px=100_000.0,
+    )
+    # Quote 2: Future arrival_ts_ms > decision_ts_ms -> MUST fail closed on entry!
+    q_future_arrival = poe.replace(
+        q_stale_entry,
+        outcome_id="FUTURE_ARRIVAL_ENTRY",
+        ts_ms=dec0 - 200,
+        arrival_ts_ms=dec0 + 2_000,
+    )
+    # Quote 3: Valid fresh quote -> enters on day 0 with bid = fair_p - 0.14
+    q_fresh_entry = poe.replace(
+        q_stale_entry,
+        outcome_id="VALID_OPEN_POS",
+        ts_ms=dec0 - 500,
+        arrival_ts_ms=dec0 - 100,
+    )
+
+    # On day 1, inject ONLY future + 50,401s stale MTM quotes with extreme 0.95 bid -> MUST NOT mark NAV!
+    q_day1_future_mtm = poe.replace(
+        q_fresh_entry,
+        ts_ms=dec1 + 5_000,
+        arrival_ts_ms=dec1 + 5_000,
+        bid=0.95,
+        ask=0.98,
+    )
+    q_day1_stale_mtm = poe.replace(
+        q_fresh_entry,
+        ts_ms=dec1 - 50_401_000,
+        arrival_ts_ms=dec1 - 50_401_000,
+        bid=0.94,
+        ask=0.97,
+    )
+
+    days = (
+        poe.PredictionDayBar(
+            date_str=poe._date_str_from_ms(b0_open),
+            bar_open_ts_ms=b0_open,
+            bar_close_ts_ms=b0_close,
+            arrival_ts_ms=b0_close + 200,
+            decision_ts_ms=dec0,
+            spot_prices={"BTC": 100_000.0},
+            bvol_iv={"BTC": 0.60},
+            digital_quotes=(q_stale_entry, q_future_arrival, q_fresh_entry),
+        ),
+        poe.PredictionDayBar(
+            date_str=poe._date_str_from_ms(b1_open),
+            bar_open_ts_ms=b1_open,
+            bar_close_ts_ms=b1_close,
+            arrival_ts_ms=b1_close + 200,
+            decision_ts_ms=dec1,
+            spot_prices={"BTC": 100_000.0},
+            bvol_iv={"BTC": 0.60},
+            digital_quotes=(q_day1_future_mtm, q_day1_stale_mtm),
+        ),
+    )
+
+    sim = poe.simulate_prediction_outcome_engine(
+        poe.PredictionOutcomePanel(days=days),
+        poe.PredictionOutcomeConfig(digital_bvol_blend=1.0),
+    )
+    entered_ids = {r["contract_key"] for r in sim["open_contracts"] + sim["settled_contracts"]}
+    assert entered_ids == {"VALID_OPEN_POS"}
+    assert sim["rejections"]["stale_quote"] >= 1
+    assert sim["rejections"]["unknown_timestamp"] >= 1
+    # Day 1 NAV MUST stay identical to Day 0 NAV (neither future nor 50,401s stale quote marked NAV!)
+    assert sim["daily_nav_curve"][1] == sim["daily_nav_curve"][0]
+    assert sim["daily_net_returns"][1] == 0.0
+    assert sim["nav_conservation_residual_usd"] == 0.0
+
+
+def test_w17a_dutch_book_bid_only_independent_validation_and_disk_fail_closed(tmp_path: Path) -> None:
+    cfg = poe.PredictionOutcomeConfig(venue_mode=poe.VENUE_MODE_HL_ONLY)
+    now_ms = 1_770_000_000_000
+    exp_7d = now_ms + 7 * poe.MS_PER_DAY
+
+    # 1. Pure unit test: bid-only multi-leg book (ask=None, ask_usd=None) validly trades MINT_SELL_ALL!
+    q_bid_only = poe.DutchBookQuestionSnapshot(
+        question_id="Q_BID_ONLY_MINT",
+        venue=poe.VENUE_HL_OUTCOMES,
+        ts_ms=now_ms - 200,
+        expiry_ts_ms=exp_7d,
+        outcomes=(
+            poe.OutcomeLegQuote("L1", 0.40, None, 3_000.0, None, now_ms - 200),
+            poe.OutcomeLegQuote("L2", 0.36, None, 3_000.0, None, now_ms - 150),
+            poe.OutcomeLegQuote("L3", 0.30, None, 3_000.0, None, now_ms - 100),
+        ),
+    )
+    ev = poe.evaluate_dutch_book_question(q_bid_only, now_ms, cfg)
+    assert ev["executable"] is True
+    assert ev["direction"] == "MINT_SELL_ALL"
+    assert ev["sum_price"] == pytest.approx(1.06)
+
+    # 2. Missing expiry fails closed cleanly (never fabricates 7-day expiry!)
+    q_no_exp = poe.replace(q_bid_only, question_id="Q_NO_EXP", expiry_ts_ms=None)
+    ev_no_exp = poe.evaluate_dutch_book_question(q_no_exp, now_ms, cfg)
+    assert ev_no_exp["executable"] is False
+    assert ev_no_exp["reject_reason"] == "missing_expiry"
+
+    # 3. Disk loader: summary-only row (no per-leg quotes, no expiry) MUST fail closed;
+    #    complete recorded multi-leg bid-only row MUST load with ask=None and execute MINT_SELL_ALL!
+    outcomes_dir = tmp_path / "data" / "hl" / "outcomes"
+    questions_dir = outcomes_dir / "questions"
+    questions_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "outcome": 8001,
+                "name": "template:binaryPrice",
+                "bid": 0.48,
+                "ask": 0.52,
+                "bid_usd": 4_000.0,
+                "ask_usd": 4_000.0,
+                "perp": "BTC",
+                "K": 95_000.0,
+                "expiry": pd.Timestamp("2026-11-18 20:00:00"),
+                "px": 95_000.0,
+            }
+        ]
+    ).to_parquet(outcomes_dir / "2026-11-11.parquet")
+
+    # Summary-only legacy file without per-leg quotes or expiry -> must be rejected!
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "question": "Legacy summary-only question",
+                "n": 3,
+                "sum_bids": 1.08,
+                "edge": 0.08,
+                "size_usd": 2_000.0,
+            }
+        ]
+    ).to_parquet(questions_dir / "2026-11-11_legacy.parquet")
+
+    loaded_legacy = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert loaded_legacy.days[0].dutch_book_questions == ()
+    assert loaded_legacy.metadata["skipped_incomplete_dutch_questions"] == 1
+
+    # Complete recorded bid-only multi-leg book with explicit expiry -> loads & trades MINT_SELL_ALL!
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "question": "Complete 3-leg bid-only question",
+                "n": 3,
+                "expiry": pd.Timestamp("2026-11-18 20:00:00"),
+                "leg_outcome_ids": ["9001", "9002", "9003"],
+                "leg_bids": [0.41, 0.36, 0.29],
+                "leg_bid_usds": [2_500.0, 2_500.0, 2_500.0],
+            }
+        ]
+    ).to_parquet(questions_dir / "2026-11-11_complete.parquet")
+
+    loaded_both = poe.load_outcomes_panel_from_disk(tmp_path)
+    qs = loaded_both.days[0].dutch_book_questions
+    assert len(qs) == 1
+    assert all(leg.ask is None and leg.ask_usd is None for leg in qs[0].outcomes)
+    sim_db = poe.simulate_prediction_outcome_engine(loaded_both, cfg)
+    assert sim_db["sleeve_attribution"][poe.SLEEVE_DUTCH_BOOK]["trade_count"] == 1
+    assert sim_db["open_contracts"][0]["side"] == "MINT_SELL_ALL"
+    assert sim_db["nav_conservation_residual_usd"] == 0.0
+
+
+def test_w17a_null_control_fails_insufficient_evidence_on_empty_days_and_synthetic_stress_label() -> None:
+    # 12 empty days with zero quotes/trades/settlements MUST fail closed with INSUFFICIENT_EVIDENCE!
+    start_ms = 1_770_000_000_000
+    empty_days = tuple(
+        poe.PredictionDayBar(
+            date_str=poe._date_str_from_ms(start_ms + t * poe.MS_PER_DAY),
+            bar_open_ts_ms=start_ms + t * poe.MS_PER_DAY,
+            bar_close_ts_ms=start_ms + (t + 1) * poe.MS_PER_DAY,
+            arrival_ts_ms=start_ms + (t + 1) * poe.MS_PER_DAY + 200,
+            decision_ts_ms=start_ms + (t + 1) * poe.MS_PER_DAY + 1_000,
+            spot_prices={"BTC": 95_000.0},
+            bvol_iv={"BTC": 0.60},
+        )
+        for t in range(12)
+    )
+    audit = poe.verify_prediction_lookahead_invariance(
+        poe.PredictionOutcomePanel(days=empty_days),
+        poe.PredictionOutcomeConfig(),
+        cutoff_idx=6,
+    )
+    assert audit["passed"] is False
+    assert audit["null_control_passed"] is False
+    assert audit["status"] == "INSUFFICIENT_EVIDENCE"
+
+    # 7-crisis stress MUST be explicitly tagged synthetic
+    crises = poe.run_prediction_seven_crisis_stress(poe.PredictionOutcomeConfig())
+    assert crises["is_synthetic_stress"] is True
+    assert crises["historical_replay_verified"] is False
+    assert crises["stress_methodology"] == "SYNTHETIC_PRESCRIBED_EXPOSURE_STRESS"
+    for sc in crises["scenarios"]:
+        assert sc["is_synthetic_stress"] is True
+        assert sc["historical_replay_verified"] is False

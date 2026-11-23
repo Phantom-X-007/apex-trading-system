@@ -866,3 +866,213 @@ def test_var_cvar_monotonicity_and_config_validation(short_panel: Mt5MarketPanel
         Mt5MacroConfig(cost_mult=-1.0)
     with pytest.raises(ValueError):
         Mt5MacroConfig(weekend_gap_slippage_mult=0.5)
+
+
+# ---------------------------------------------------------------------------
+# 19. Adversarial Audit W17-A Regressions (Point-in-Time Splice, Ffill Exec, Synthetic Stress)
+# ---------------------------------------------------------------------------
+def test_w17a_point_in_time_etf_splice_never_rewrites_or_deletes_past_and_rejects_unanchored(
+    tmp_path: Path,
+) -> None:
+    etf_dir = tmp_path / "data" / "etf"
+    live_dir = tmp_path / "data" / "etf_live"
+    etf_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+
+    fp = build_mt5_fixture_panel(n_days=35, seed=31415, symbols=("SPY", "GLD"))
+    spy_bars = fp.bars["SPY"]
+    gld_bars = fp.bars["GLD"]
+
+    # Base SPY has days 0..19; Live SPY has days 15..29 scaled by 0.5 (verified overlap ratio k=2.0)
+    base_spy_lines = ["time,open,high,low,close,volume"]
+    for b in spy_bars[:20]:
+        assert b is not None
+        base_spy_lines.append(f"{b.bar_date},{b.open},{b.high},{b.low},{b.close},{b.volume}")
+    (etf_dir / "SPY_D1.csv").write_text("\n".join(base_spy_lines) + "\n", encoding="utf-8")
+
+    live_spy_lines = ["date,open,high,low,close,volume"]
+    for b in spy_bars[15:30]:
+        assert b is not None
+        live_spy_lines.append(
+            f"{b.bar_date},{b.open * 0.5},{b.high * 0.5},{b.low * 0.5},{b.close * 0.5},{b.volume}"
+        )
+    (live_dir / "SPY_D1.csv").write_text("\n".join(live_spy_lines) + "\n", encoding="utf-8")
+
+    # Panel BEFORE future day-30 base/live rows arrive
+    panel_before = load_mt5_panel_from_disk(tmp_path, symbols=("SPY",), prefer_live=True)
+    assert len(panel_before.dates) == 30
+    before_closes = [b.close if b is not None else None for b in panel_before.bars["SPY"]]
+
+    # Now append a FUTURE day-30 base row AND a day-30 live row with a DIFFERENT split ratio (0.25 -> k=4.0)!
+    b30 = spy_bars[30]
+    assert b30 is not None
+    base_spy_lines.append(f"{b30.bar_date},{b30.open},{b30.high},{b30.low},{b30.close},{b30.volume}")
+    (etf_dir / "SPY_D1.csv").write_text("\n".join(base_spy_lines) + "\n", encoding="utf-8")
+    live_spy_lines.append(
+        f"{b30.bar_date},{b30.open * 0.25},{b30.high * 0.25},{b30.low * 0.25},{b30.close * 0.25},{b30.volume}"
+    )
+    (live_dir / "SPY_D1.csv").write_text("\n".join(live_spy_lines) + "\n", encoding="utf-8")
+
+    panel_after = load_mt5_panel_from_disk(tmp_path, symbols=("SPY",), prefer_live=True)
+    assert len(panel_after.dates) == 31
+    # Prior proxy bars 20..29 MUST NOT be deleted when future base day 30 arrives,
+    # and MUST stay bit-for-bit identical (NEVER rewritten by future k=4.0)!
+    for i in range(30):
+        b_after = panel_after.bars["SPY"][i]
+        assert b_after is not None
+        assert b_after.bar_date == panel_before.dates[i]
+        assert b_after.close == before_closes[i]
+
+    # Unanchored >25% discontinuity without verified overlap ratio MUST be rejected!
+    base_gld_lines = ["time,open,high,low,close,volume"]
+    for b in gld_bars[:10]:
+        assert b is not None
+        base_gld_lines.append(f"{b.bar_date},{b.open},{b.high},{b.low},{b.close},{b.volume}")
+    (etf_dir / "GLD_D1.csv").write_text("\n".join(base_gld_lines) + "\n", encoding="utf-8")
+
+    live_gld_lines = ["date,open,high,low,close,volume"]
+    for b in gld_bars[10:15]:
+        assert b is not None
+        # No overlap with base, and 0.5x scale -> abs(proxy/base - 1) ~ 0.50 > 0.25 -> reject!
+        live_gld_lines.append(
+            f"{b.bar_date},{b.open * 0.5},{b.high * 0.5},{b.low * 0.5},{b.close * 0.5},{b.volume}"
+        )
+    (live_dir / "GLD_D1.csv").write_text("\n".join(live_gld_lines) + "\n", encoding="utf-8")
+
+    panel_gld = load_mt5_panel_from_disk(tmp_path, symbols=("GLD",), prefer_live=True)
+    assert len(panel_gld.dates) == 10
+    assert panel_gld.metadata["unanchored_proxy_rejections"] == 5
+
+
+def test_w17a_forward_filled_and_zero_volume_bars_valuation_only_never_open_or_trade(
+    tmp_path: Path,
+) -> None:
+    # Part 1: Disk loader preserves observed_bar_date, is_ffilled=True, volume=0.0 across holidays
+    etf_dir = tmp_path / "data" / "etf"
+    etf_dir.mkdir(parents=True)
+    fp = build_mt5_fixture_panel(n_days=35, seed=909, symbols=("SPY", "EWJ"))
+
+    spy_lines = ["time,open,high,low,close,volume"]
+    ewj_lines = ["time,open,high,low,close,volume"]
+    for idx, d_str in enumerate(fp.dates):
+        bs = fp.bars["SPY"][idx]
+        be = fp.bars["EWJ"][idx]
+        assert bs is not None and be is not None
+        spy_lines.append(f"{bs.bar_date},{bs.open},{bs.high},{bs.low},{bs.close},{bs.volume}")
+        # Omit days 10 and 11 from EWJ (Japanese holiday) -> must be forward-filled!
+        if idx not in (10, 11):
+            ewj_lines.append(f"{be.bar_date},{be.open},{be.high},{be.low},{be.close},{be.volume}")
+    (etf_dir / "SPY_D1.csv").write_text("\n".join(spy_lines) + "\n", encoding="utf-8")
+    (etf_dir / "EWJ_D1.csv").write_text("\n".join(ewj_lines) + "\n", encoding="utf-8")
+
+    disk_panel = load_mt5_panel_from_disk(tmp_path, symbols=("SPY", "EWJ"), prefer_live=False)
+    for hol_idx in (10, 11):
+        hol_bar = disk_panel.bars["EWJ"][hol_idx]
+        assert hol_bar is not None
+        assert hol_bar.is_ffilled is True
+        assert hol_bar.volume == 0.0
+        assert hol_bar.observed_bar_date == fp.dates[9]
+        assert hol_bar.bar_date == fp.dates[hol_idx]
+
+    # Part 2: Forward-filled / zero-volume bar CANNOT open a new position
+    base = build_mt5_fixture_panel(n_days=45, seed=717, symbols=("SPY", "TLT"))
+    # Warmup finishes at bar 20 (trend_fast_window=20); mark SPY bars 20..24 as forward-filled / zero-volume!
+    mod_spy: List[Mt5DailyBar] = []
+    for idx, b in enumerate(base.bars["SPY"]):
+        assert b is not None
+        if 20 <= idx <= 22:
+            prev_c = base.bars["SPY"][19].close  # type: ignore[union-attr]
+            mod_spy.append(
+                Mt5DailyBar(
+                    bar_date=b.bar_date,
+                    open=prev_c,
+                    high=prev_c,
+                    low=prev_c,
+                    close=prev_c,
+                    volume=0.0,
+                    observed_bar_date=base.dates[19],
+                    is_ffilled=True,
+                )
+            )
+        elif idx in (23, 24):
+            # Explicit non-ffilled zero-volume bar must also block opening!
+            mod_spy.append(
+                Mt5DailyBar(
+                    bar_date=b.bar_date,
+                    open=b.open,
+                    high=b.high,
+                    low=b.low,
+                    close=b.close,
+                    volume=0.0,
+                    observed_bar_date=b.bar_date,
+                    is_ffilled=False,
+                )
+            )
+        else:
+            mod_spy.append(b)
+    open_block_panel = Mt5MarketPanel(
+        dates=base.dates,
+        bars={"SPY": tuple(mod_spy), "TLT": base.bars["TLT"]},
+        symbols=("SPY", "TLT"),
+    )
+    cfg_trend = Mt5MacroConfig(
+        enable_ts_trend=True,
+        enable_carry_macro=False,
+        enable_risk_parity=False,
+        enable_crisis_safe_haven=False,
+        trend_rebalance_deadband=0.0,
+    )
+    sim_open = simulate_mt5_macro_engine(open_block_panel, cfg_trend)
+    for idx in range(20, 25):
+        assert sim_open["executed_weights_history"][idx]["SPY"] == 0.0
+    # Once a valid observed bar arrives at idx=25, SPY opens cleanly
+    assert abs(sim_open["executed_weights_history"][25]["SPY"]) > 0.0
+    assert sim_open["execution_stats"]["ffill_zero_vol_exec_blocks"] >= 1
+    assert verify_decimal_nav_conservation(sim_open) == Decimal("0.00")
+
+    # Part 3: Already-open position keeps reductions pending on ffilled bar until observed bar arrives
+    dates_r = build_mt5_fixture_panel(n_days=50, seed=11, symbols=("SPY", "TLT")).dates
+    spy_r: List[Mt5DailyBar] = []
+    tlt_r: List[Mt5DailyBar] = []
+    px_s, px_t = 400.0, 100.0
+    for t, ds in enumerate(dates_r):
+        if t < 30:
+            px_s *= 1.006 if t % 2 == 0 else 1.002
+        elif t in (30, 31):
+            # Sharp reversal creates reduction/flip pressure on bars 30..31
+            px_s *= 0.90
+        elif t == 32:
+            # Bar 32 is forward-filled while position is open and wants to reduce/flip
+            pass
+        else:
+            px_s *= 0.985
+        px_t *= 1.001 if t % 2 == 0 else 0.9995
+        if t == 32:
+            spy_r.append(
+                Mt5DailyBar(ds, px_s, px_s, px_s, px_s, volume=0.0, observed_bar_date=dates_r[31], is_ffilled=True)
+            )
+        else:
+            spy_r.append(Mt5DailyBar(ds, px_s, px_s * 1.002, px_s * 0.998, px_s, volume=1e6, observed_bar_date=ds))
+        tlt_r.append(Mt5DailyBar(ds, px_t, px_t * 1.002, px_t * 0.998, px_t, volume=1e6, observed_bar_date=ds))
+
+    red_panel = Mt5MarketPanel(
+        dates=dates_r,
+        bars={"SPY": tuple(spy_r), "TLT": tuple(tlt_r)},
+        symbols=("SPY", "TLT"),
+    )
+    sim_red = simulate_mt5_macro_engine(red_panel, cfg_trend)
+    # Weight on ffilled bar 32 MUST equal weight held from bar 31 (zero phantom execution on ffilled bar!)
+    assert sim_red["executed_weights_history"][32]["SPY"] == sim_red["executed_weights_history"][31]["SPY"]
+    # And on bar 33 (first observed bar after ffill), execution resumes cleanly
+    assert sim_red["executed_weights_history"][33]["SPY"] != sim_red["executed_weights_history"][32]["SPY"]
+    assert verify_decimal_nav_conservation(sim_red) == Decimal("0.00")
+
+
+def test_w17a_seven_crisis_stress_explicit_synthetic_labeling() -> None:
+    cr = run_mt5_seven_crisis_stress()
+    assert cr["is_synthetic_stress"] is True
+    assert cr["historical_replay_verified"] is False
+    assert cr["stress_methodology"] == "SYNTHETIC_PRESCRIBED_EXPOSURE_STRESS"
+    for sc in cr["scenarios"]:
+        assert sc["is_synthetic_stress"] is True
+        assert sc["historical_replay_verified"] is False

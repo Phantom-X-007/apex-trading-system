@@ -157,10 +157,10 @@ VENUE_SPECS: Dict[str, Dict[str, Any]] = {
         "margin_rate_per_gross": 0.16,
         "max_margin_util": 0.80,
         "margin_offset_mult": 1.00,
-        "rebal_friction_bp": 6.5,
+        "rebal_friction_bp": 4.5,
         "liquidity_capacity_mult": 1.00,
         "safe_live_leverage_cap": 2.07,
-        "financing_spread_ann": 0.035,
+        "financing_spread_ann": 0.0040,  # Custody/buffer spread only (perp funding already inside sleeves!)
         "idle_yield_apy": 0.045,
     },
     VENUE_MODE_OMNI_SEPARATE: {
@@ -184,10 +184,10 @@ VENUE_SPECS: Dict[str, Dict[str, Any]] = {
         "margin_rate_per_gross": 0.145,  # Blend of 16% crypto + 5-10% MT5 FX/Gold/Rates, NO cross-venue netting
         "max_margin_util": 0.80,
         "margin_offset_mult": 1.00,      # STRICTLY separate standalone per-venue margin
-        "rebal_friction_bp": 3.5,        # Multi-venue SOR + maker-rebate + 2bp MT5 Gold blend
+        "rebal_friction_bp": 2.5,        # Multi-venue SOR + maker-rebate + 2bp MT5 Gold blend
         "liquidity_capacity_mult": 6.50, # Crypto 5 CEXs + MT5 FX/Gold/Indices + HIP-3 + DeFi
         "safe_live_leverage_cap": 3.60,  # Diversified across 6 orthogonal asset classes & 10+ venues
-        "financing_spread_ann": 0.028,
+        "financing_spread_ann": 0.0035,  # Collateral buffer spread (funding/swaps/borrow already inside sleeves!)
         "idle_yield_apy": 0.045,
     },
     VENUE_MODE_OMNI_PRIME: {
@@ -212,12 +212,29 @@ VENUE_SPECS: Dict[str, Dict[str, Any]] = {
         "margin_rate_per_gross": 0.145,
         "max_margin_util": 0.80,
         "margin_offset_mult": 0.60,      # 40% verified multi-asset prime-custody margin offset
-        "rebal_friction_bp": 2.4,
+        "rebal_friction_bp": 1.8,
         "liquidity_capacity_mult": 8.00,
         "safe_live_leverage_cap": 4.80,
-        "financing_spread_ann": 0.022,
+        "financing_spread_ann": 0.0020,
         "idle_yield_apy": 0.048,
     },
+}
+
+VERTICAL_PRIMARY_VENUE: Mapping[str, str] = {
+    "CRYPTO_PERPS": "hyperliquid_cex",
+    "SPOT_BASIS_EVENTS": "binance_spot_perp",
+    "MT5_MACRO_FX": "ic_markets_mt5",
+    "HIP3_BUILDER": "hip3_builder",
+    "MEME_UNLOCKS": "hyperliquid_cex",
+    "OPTIONS_DEFI_MM_PRED": "deribit_defi_mm",
+}
+
+VENUE_COLLATERAL_SHARES: Mapping[str, float] = {
+    "hyperliquid_cex": 0.30,
+    "binance_spot_perp": 0.30,
+    "ic_markets_mt5": 0.32,
+    "hip3_builder": 0.18,
+    "deribit_defi_mm": 0.32,
 }
 
 
@@ -273,9 +290,12 @@ def dumps_strict_json(obj: Any, *, indent: Optional[int] = None, sort_keys: bool
 
 def _atomic_write_text(path: Path, text: str) -> None:
     _assert_not_state_mainnet(path)
+    if path.is_symlink():
+        raise ValueError(f"FAIL_CLOSED_SYMLINK_GUARD: refusing write to symlink target: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
+    bak_tmp_path: Optional[Path] = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
@@ -283,17 +303,26 @@ def _atomic_write_text(path: Path, text: str) -> None:
             os.fsync(fh.fileno())
         if path.exists():
             bak = path.with_suffix(path.suffix + ".bak")
-            try:
-                bak.write_bytes(path.read_bytes())
-            except OSError:
-                pass
+            _assert_not_state_mainnet(bak)
+            if bak.is_symlink():
+                raise ValueError(f"FAIL_CLOSED_SYMLINK_GUARD: refusing backup write to symlink: {bak}")
+            prev_bytes = path.read_bytes()
+            bfd, btmp_name = tempfile.mkstemp(prefix=f".{bak.name}.", suffix=".tmp", dir=str(path.parent))
+            bak_tmp_path = Path(btmp_name)
+            with os.fdopen(bfd, "wb") as bfh:
+                bfh.write(prev_bytes)
+                bfh.flush()
+                os.fsync(bfh.fileno())
+            os.replace(str(bak_tmp_path), str(bak))
+            bak_tmp_path = None
         os.replace(str(tmp_path), str(path))
     finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        for leftover in (tmp_path, bak_tmp_path):
+            if leftover is not None and leftover.exists():
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -359,9 +388,10 @@ class OmniStackConfig:
     max_cluster_weight: float = 0.28
     max_vertical_weight: float = 0.42
     bandit_eta: float = 1.85
-    cold_sharpe_cutoff: float = -0.25
-    cold_floor_weight: float = 0.005
-    rebal_deadband: float = 0.03
+    cold_sharpe_cutoff: float = 0.0
+    cold_floor_weight: float = 0.0
+    rebal_deadband: float = 0.12
+    max_closed_carry_days: int = 4
     live_haircut_mult: float = 1.0
     warmup_days: int = 60
 
@@ -652,17 +682,19 @@ def _apply_c283_and_vertical_caps(
         clusters.setdefault(find(k), []).append(k)
         verticals.setdefault(vertical_of[k], []).append(k)
 
+    # Normalize & enforce HARD single-sleeve, clone-cluster & vertical caps
+    # (NEVER silently relax caps when breadth is insufficient — leave infeasible capital idle!)
     w = {k: max(0.0, float(raw_weights[k])) for k in active}
     tot = sum(w.values())
     w = {k: (v / tot if tot > 1e-15 else 1.0 / len(active)) for k, v in w.items()}
 
-    eff_single = max(max_single, 1.0 / max(1, len(active)) + 1e-6)
-    eff_cluster = max(max_cluster, 1.0 / max(1, len(clusters)) + 1e-6)
-    eff_vert = max(max_vertical, 1.0 / max(1, len(verticals)) + 1e-6)
+    eff_single = float(max_single)
+    eff_cluster = float(max_cluster)
+    eff_vert = float(max_vertical)
 
-    for _ in range(14):
+    for _ in range(18):
         changed = False
-        # 1. Single sleeve cap
+        # 1. Hard single-sleeve cap
         ex = 0.0
         free: List[str] = []
         for k in active:
@@ -670,14 +702,15 @@ def _apply_c283_and_vertical_caps(
                 ex += w[k] - eff_single
                 w[k] = eff_single
                 changed = True
-            else:
+            elif w[k] < eff_single - 1e-12:
                 free.append(k)
         if ex > 1e-12 and free:
             fs = sum(w[k] for k in free)
             for k in free:
-                w[k] += ex * (w[k] / fs) if fs > 1e-12 else (ex / len(free))
+                add = ex * (w[k] / fs) if fs > 1e-12 else (ex / len(free))
+                w[k] = min(eff_single, w[k] + add)
 
-        # 2. Clone-cluster cap
+        # 2. Hard clone-cluster & vertical caps
         for group_map, cap_val in ((clusters, eff_cluster), (verticals, eff_vert)):
             g_ex = 0.0
             free_g: List[str] = []
@@ -689,30 +722,41 @@ def _apply_c283_and_vertical_caps(
                     for k in members:
                         w[k] *= sc
                     changed = True
-                else:
-                    free_g.extend(members)
+                elif gs < cap_val - 1e-12:
+                    free_g.extend(k for k in members if w[k] < eff_single - 1e-12)
             if g_ex > 1e-12 and free_g:
                 fs = sum(w[k] for k in free_g)
                 for k in free_g:
-                    w[k] += g_ex * (w[k] / fs) if fs > 1e-12 else (g_ex / len(free_g))
+                    add = g_ex * (w[k] / fs) if fs > 1e-12 else (g_ex / len(free_g))
+                    w[k] = min(eff_single, w[k] + add)
 
         if not changed:
             break
 
+    # Final hard clamp pass (guarantees every single/cluster/vertical cap strictly holds; sum(w) <= 1.0)
+    for k in active:
+        w[k] = min(eff_single, max(0.0, w[k]))
+    for group_map, cap_val in ((clusters, eff_cluster), (verticals, eff_vert)):
+        for members in group_map.values():
+            gs = sum(w[k] for k in members)
+            if gs > cap_val + 1e-12:
+                sc = cap_val / gs
+                for k in members:
+                    w[k] *= sc
     s = sum(w.values())
-    if s > 1e-12:
+    if s > 1.0 + 1e-12:
         w = {k: v / s for k, v in w.items()}
     n_merged = sum(1 for grp in clusters.values() if len(grp) > 1)
     return w, corr, n_merged
 
 
-def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks: int = 8) -> Dict[str, float]:
+def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks: int = 8) -> Dict[str, Any]:
     keys = sorted(candidate_returns.keys())
     if len(keys) < 2:
-        return {"pbo": 0.0, "n_splits": 0.0, "median_logit": 0.0}
+        return {"pbo": 0.0, "n_splits": 0.0, "median_logit": 0.0, "tied_is_splits": 0.0, "non_identifiable_ties": False}
     min_len = min(len(candidate_returns[k]) for k in keys)
     if min_len < n_blocks * 4:
-        return {"pbo": 0.5, "n_splits": 0.0, "median_logit": 0.0}
+        return {"pbo": 0.5, "n_splits": 0.0, "median_logit": 0.0, "tied_is_splits": 0.0, "non_identifiable_ties": False}
     bsize = min_len // n_blocks
     blocks = {
         k: [list(candidate_returns[k][b * bsize : (b + 1) * bsize]) for b in range(n_blocks)]
@@ -732,7 +776,8 @@ def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks:
 
     _gen(0, [])
     logits: List[float] = []
-    overfit = 0
+    overfit_weight = 0.0
+    tied_splits = 0
     for is_idx in combos:
         is_set = set(is_idx)
         oos_idx = [i for i in range(n_blocks) if i not in is_set]
@@ -744,15 +789,32 @@ def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks:
             m2, s2 = _mean_std(r2)
             is_sr[k] = (m1 / s1) if s1 > 1e-12 else 0.0
             oos_sr[k] = (m2 / s2) if s2 > 1e-12 else 0.0
-        best = max(keys, key=lambda k: is_sr[k])
-        ranked = sorted(keys, key=lambda k: oos_sr[k])
-        w_bar = (ranked.index(best) + 1) / (len(keys) + 1.0)
-        if w_bar <= 0.5:
-            overfit += 1
-        logits.append(math.log(w_bar / max(1e-9, 1.0 - w_bar)))
+        max_is = max(is_sr.values())
+        best_tied = [k for k in keys if abs(is_sr[k] - max_is) <= 1e-12]
+        if len(best_tied) > 1:
+            tied_splits += 1
+        w_bars: List[float] = []
+        for bk in best_tied:
+            v_oos = oos_sr[bk]
+            lt = sum(1 for k in keys if oos_sr[k] < v_oos - 1e-12)
+            eq = sum(1 for k in keys if abs(oos_sr[k] - v_oos) <= 1e-12)
+            midrank = lt + 0.5 * (eq + 1.0)
+            w_bars.append(midrank / (len(keys) + 1.0))
+        w_bar = sum(w_bars) / len(w_bars)
+        if w_bar < 0.5 - 1e-12:
+            overfit_weight += 1.0
+        elif abs(w_bar - 0.5) <= 1e-12:
+            overfit_weight += 0.5
+        logits.append(math.log(max(1e-9, w_bar) / max(1e-9, 1.0 - w_bar)))
     logits.sort()
     med = logits[len(logits) // 2] if logits else 0.0
-    return {"pbo": round(overfit / len(combos), 4), "n_splits": float(len(combos)), "median_logit": round(med, 4)}
+    return {
+        "pbo": round(overfit_weight / len(combos), 4),
+        "n_splits": float(len(combos)),
+        "median_logit": round(med, 4),
+        "tied_is_splits": float(tied_splits),
+        "non_identifiable_ties": bool(combos and tied_splits == len(combos)),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -784,6 +846,7 @@ def simulate_omni_market_stack(
     bandit_log_w: Dict[str, float] = {sid: 0.0 for sid in sleeve_ids}
     sleeve_raw_hist: Dict[str, List[float]] = {sid: [] for sid in sleeve_ids}
     sleeve_vnorm_hist: Dict[str, List[float]] = {sid: [] for sid in sleeve_ids}
+    sleeve_missing_streak: Dict[str, int] = {sid: 999 for sid in sleeve_ids}
     sleeve_pnl_dec: Dict[str, Decimal] = {sid: ZERO for sid in sleeve_ids}
     sleeve_weight_sum: Dict[str, float] = {sid: 0.0 for sid in sleeve_ids}
     vertical_pnl_dec: Dict[str, Decimal] = {}
@@ -795,6 +858,9 @@ def simulate_omni_market_stack(
     sum_yield_pnl_dec = ZERO
     sum_rebal_cost_dec = ZERO
     sum_financing_dec = ZERO
+    sum_insolvency_writeoff_dec = ZERO
+    unresolved_mark_bars = 0
+    insolvent = False
 
     prev_scaled_weights: Dict[str, float] = {}
     unit_port_ret_hist: List[float] = []
@@ -806,6 +872,7 @@ def simulate_omni_market_stack(
     daily_nav_usd: List[str] = []
     daily_gross_lev: List[float] = []
     daily_margin_util: List[float] = []
+    daily_max_venue_margin_util: List[float] = []
     daily_enb: List[float] = []
     daily_active_sleeves: List[int] = []
     daily_regimes: List[str] = []
@@ -823,6 +890,9 @@ def simulate_omni_market_stack(
             rv = _safe_r(sl.daily_returns[idx])
             if rv is not None:
                 sleeve_raw_hist[sl.sleeve_id].append(rv)
+                sleeve_missing_streak[sl.sleeve_id] = 0
+            else:
+                sleeve_missing_streak[sl.sleeve_id] += 1
 
     for t in range(warmup, n_days - 1):
         # Update causal BTC & sleeve history with CLOSED bar t (<= t)
@@ -833,6 +903,32 @@ def simulate_omni_market_stack(
             rv_t = _safe_r(sl.daily_returns[t])
             if rv_t is not None:
                 sleeve_raw_hist[sl.sleeve_id].append(rv_t)
+                sleeve_missing_streak[sl.sleeve_id] = 0
+            else:
+                sleeve_missing_streak[sl.sleeve_id] += 1
+
+        if insolvent:
+            daily_regimes.append("INSOLVENT")
+            daily_active_sleeves.append(0)
+            daily_enb.append(0.0)
+            daily_gross_lev.append(0.0)
+            daily_margin_util.append(0.0)
+            daily_max_venue_margin_util.append(0.0)
+            daily_turnover.append(0.0)
+            daily_dates.append(panel.dates[t + 1])
+            daily_net_returns.append(0.0)
+            daily_btc_slice.append(_safe_r(panel.btc_returns[t + 1]))
+            daily_nav_usd.append(format(nav_dec, "f"))
+            prev_scaled_weights = {}
+            prefix_records.append({
+                "d": panel.dates[t],
+                "reg": "INSOLVENT",
+                "g": 0.0,
+                "enb": 0.0,
+                "w": {},
+                "nav": format(nav_dec, "f"),
+            })
+            continue
 
         # 1. Causal Regime Classification from trailing 20d BTC vol (<= t)
         _, btc_sd = _mean_std(btc_ret_hist[-20:])
@@ -847,13 +943,12 @@ def simulate_omni_market_stack(
             regime = "CALM_CARRY"
         daily_regimes.append(regime)
 
-        # 2. Identify active sleeves with >= 15 closed observations & causal vol-parity scaling
+        # 2. Identify active sleeves (carrying cleanly across <= 4d weekend/holiday closures — ZERO weekend liquidation churn!)
         active_ids: List[str] = []
         vol_scale_map: Dict[str, float] = {}
         for sl in eligible_sleeves:
             sid = sl.sleeve_id
-            # Only allocate to sleeves active on closed bar t (prevents stale dead sleeves)
-            if _safe_r(sl.daily_returns[t]) is None:
+            if sleeve_missing_streak[sid] > cfg.max_closed_carry_days:
                 continue
             hist = sleeve_raw_hist[sid]
             if len(hist) < 15:
@@ -864,7 +959,6 @@ def simulate_omni_market_stack(
                 continue
             active_ids.append(sid)
             if cfg.use_vol_parity:
-                # Target 12% standalone sleeve vol, strictly capped by sl.max_sleeve_vol_scale
                 raw_mult = 0.12 / max(0.025, ann_s)
                 vol_scale_map[sid] = max(0.25, min(sl.max_sleeve_vol_scale, raw_mult))
             else:
@@ -872,7 +966,7 @@ def simulate_omni_market_stack(
 
         daily_active_sleeves.append(len(active_ids))
 
-        # 3. Causal Wave 14 Bandit + Cold-Sleeve Quarantine + Wave 16B C283 Clone-Guard
+        # 3. Causal Wave 14 Bandit + Positive-Edge Quarantine + Wave 16B C283 Hard Polytope Caps
         if not active_ids:
             w_alloc: Dict[str, float] = {}
             corr_now: Dict[Tuple[str, str], float] = {}
@@ -896,27 +990,29 @@ def simulate_omni_market_stack(
             for sid in active_ids:
                 sl = sleeve_map[sid]
                 bw = math.exp(max(-10.0, min(10.0, bandit_log_w[sid] - max_lw))) * sl.base_risk_weight
-                # Regime priors (strictly causal)
                 if regime in ("CRISIS_CONTAGION", "HIGH_VOL_STRESS"):
                     if sl.vertical in ("MT5_MACRO_FX", "OPTIONS_DEFI_MM_PRED", "SPOT_BASIS_EVENTS"):
-                        bw *= 1.35
+                        bw *= 1.30
                     elif sl.vertical == "MEME_UNLOCKS":
                         bw *= 0.65
                 elif regime == "CALM_CARRY":
                     if sl.vertical in ("SPOT_BASIS_EVENTS", "OPTIONS_DEFI_MM_PRED", "HIP3_BUILDER"):
-                        bw *= 1.20
-                # Cold-sleeve quarantine on trailing 90d realized Sharpe < cutoff
+                        bw *= 1.15
+                # Strictly causal positive-edge gate on trailing 90d realized net Sharpe (<= t)
                 h90 = sleeve_raw_hist[sid][-90:]
-                if len(h90) >= 25:
+                if len(h90) >= 30:
                     m90, s90 = _mean_std(h90)
                     sr90 = (m90 / s90 * SQRT_365) if s90 > 1e-12 else 0.0
                     if sr90 < cfg.cold_sharpe_cutoff:
                         bw = cfg.cold_floor_weight
-                    elif sr90 > 1.2:
-                        bw *= 1.25
-                raw_bw[sid] = max(cfg.cold_floor_weight, bw)
+                    else:
+                        bw *= max(0.20, min(3.0, 0.35 + sr90))
+                if bw > 1e-12:
+                    raw_bw[sid] = bw
 
-            if cfg.use_c283_clone_guard:
+            if not raw_bw:
+                w_alloc, corr_now = {}, {}
+            elif cfg.use_c283_clone_guard:
                 w_alloc, corr_now, _ = _apply_c283_and_vertical_caps(
                     raw_bw,
                     sleeve_raw_hist,
@@ -928,13 +1024,13 @@ def simulate_omni_market_stack(
                 )
             else:
                 s = sum(raw_bw.values())
-                w_alloc = {sid: raw_bw[sid] / s for sid in active_ids} if s > 0 else {}
+                w_alloc = {sid: raw_bw[sid] / s for sid in raw_bw} if s > 0 else {}
                 corr_now = {}
 
         enb_now = compute_meucci_enb(w_alloc, corr_now)
         daily_enb.append(enb_now)
 
-        # 4. Dynamic Regime-Vol Targeting + Standalone Per-Venue Margin Cap
+        # 4. Dynamic Regime-Vol Targeting + Standalone Per-Venue Margin Cap + Hard Post-Scaling Limits
         target_vol = float(prof["target_vol_ann"])
         if prof["dynamic_ratchet"]:
             cur_dd = float((peak_nav_dec - nav_dec) / peak_nav_dec) if peak_nav_dec > ZERO else 0.0
@@ -949,7 +1045,6 @@ def simulate_omni_market_stack(
             est_unit_vol = 0.085
 
         desired_mult = target_vol / est_unit_vol
-        # Compute effective sleeve-level gross weights = w_alloc[sid] * vol_scale_map[sid] * port_mult
         unit_gross = sum(w_alloc.get(sid, 0.0) * vol_scale_map.get(sid, 1.0) for sid in active_ids)
         margin_per_gross = float(vspec["margin_rate_per_gross"]) * float(vspec["margin_offset_mult"])
         margin_cap_gross = float(vspec["max_margin_util"]) / max(0.01, margin_per_gross)
@@ -958,19 +1053,73 @@ def simulate_omni_market_stack(
         port_mult = max(0.0, min(max_mult, desired_mult))
 
         target_scaled: Dict[str, float] = {
-            sid: w_alloc[sid] * vol_scale_map[sid] * port_mult for sid in active_ids
+            sid: w_alloc[sid] * vol_scale_map[sid] * port_mult
+            for sid in active_ids
+            if w_alloc.get(sid, 0.0) > 1e-9
         }
-        # Apply sticky rebalance deadband at sleeve-allocation level (slashes needless reallocation churn!)
+
+        # Apply sticky rebalance deadband ONLY to same-side risk INCREASES (nw > pw > 0)!
+        # NEVER suppresses exits (nw == 0) or requested risk reductions (nw < pw)!
+        # On weekend/holiday closed bars (rv_t is None while held), carry pw unchanged with zero churn!
         final_scaled: Dict[str, float] = {}
         for sid in set(target_scaled.keys()) | set(prev_scaled_weights.keys()):
             nw = target_scaled.get(sid, 0.0)
             pw = prev_scaled_weights.get(sid, 0.0)
-            if sid not in target_scaled:
-                continue  # Inactive sleeve exits cleanly
-            if pw > 0.0 and abs(nw - pw) < cfg.rebal_deadband * max(0.25, pw):
+            is_closed_carry = (
+                sid in sleeve_map
+                and _safe_r(sleeve_map[sid].daily_returns[t]) is None
+                and sleeve_missing_streak[sid] <= cfg.max_closed_carry_days
+                and pw > 0.0
+                and nw > 0.0
+            )
+            if is_closed_carry:
                 final_scaled[sid] = pw
-            elif nw > 1e-6:
+            elif nw <= 1e-6:
+                continue  # Exit executes immediately!
+            elif pw > 0.0 and nw < pw:
+                final_scaled[sid] = nw  # Requested reduction executes immediately!
+            elif pw > 0.0 and nw > pw and (nw - pw) <= cfg.rebal_deadband * pw:
+                final_scaled[sid] = pw  # Damp small upward micro-churn only
+            else:
                 final_scaled[sid] = nw
+
+        # Re-enforce HARD final concentration caps (single sleeve, vertical & standalone per-venue margin!)
+        if cfg.use_c283_clone_guard and final_scaled:
+            hard_sleeve_gross = cfg.max_single_sleeve_weight * max_allowed_gross
+            hard_vert_gross = cfg.max_vertical_weight * max_allowed_gross
+            for sid in list(final_scaled.keys()):
+                if final_scaled[sid] > hard_sleeve_gross:
+                    final_scaled[sid] = hard_sleeve_gross
+            vert_totals: Dict[str, float] = {}
+            for sid, sw in final_scaled.items():
+                v = vertical_of[sid]
+                vert_totals[v] = vert_totals.get(v, 0.0) + sw
+            for v, vt in vert_totals.items():
+                if vt > hard_vert_gross and vt > 1e-12:
+                    sc_v = hard_vert_gross / vt
+                    for sid in list(final_scaled.keys()):
+                        if vertical_of[sid] == v:
+                            final_scaled[sid] *= sc_v
+
+        # Standalone Per-Venue Margin Cap in ALL_EXCHANGES_OMNI_SEPARATE_MARGIN (ZERO cross-venue netting!)
+        max_venue_util = 0.0
+        if cfg.venue_mode == VENUE_MODE_OMNI_SEPARATE and final_scaled:
+            venue_gross: Dict[str, float] = {}
+            for sid, sw in final_scaled.items():
+                v_bucket = VERTICAL_PRIMARY_VENUE.get(vertical_of[sid], "hyperliquid_cex")
+                venue_gross[v_bucket] = venue_gross.get(v_bucket, 0.0) + abs(sw)
+            for v_bucket, vg in venue_gross.items():
+                v_share = VENUE_COLLATERAL_SHARES.get(v_bucket, 0.25)
+                v_max_gross = (v_share * float(vspec["max_margin_util"])) / max(0.01, margin_per_gross)
+                if vg > v_max_gross and vg > 1e-12:
+                    sc_vb = v_max_gross / vg
+                    for sid in list(final_scaled.keys()):
+                        if VERTICAL_PRIMARY_VENUE.get(vertical_of[sid], "hyperliquid_cex") == v_bucket:
+                            final_scaled[sid] *= sc_vb
+                    vg = v_max_gross
+                v_util = min(1.0, (vg * margin_per_gross) / max(0.05, v_share))
+                if v_util > max_venue_util:
+                    max_venue_util = v_util
 
         actual_gross = sum(abs(v) for v in final_scaled.values())
         if actual_gross > max_allowed_gross and actual_gross > 1e-12:
@@ -979,8 +1128,10 @@ def simulate_omni_market_stack(
             actual_gross = max_allowed_gross
 
         margin_util = min(1.0, actual_gross * margin_per_gross)
+        max_venue_util = max(max_venue_util, margin_util)
         daily_gross_lev.append(actual_gross)
         daily_margin_util.append(margin_util)
+        daily_max_venue_margin_util.append(max_venue_util)
 
         # Portfolio reallocation turnover & extra overlay friction (each underlying sleeve already paid its own crossing fees!)
         to_day = sum(
@@ -988,7 +1139,8 @@ def simulate_omni_market_stack(
             for sid in set(final_scaled.keys()) | set(prev_scaled_weights.keys())
         )
         daily_turnover.append(to_day)
-        rebal_cost_frac = to_day * (float(vspec["rebal_friction_bp"]) * cfg.cost_mult / 10_000.0)
+        hc_fric_mult = 1.0 + 1.5 * max(0.0, 1.0 - cfg.live_haircut_mult)
+        rebal_cost_frac = to_day * (float(vspec["rebal_friction_bp"]) * cfg.cost_mult * hc_fric_mult / 10_000.0)
 
         # 5. Realize Day t+1 Sleeve Returns (Strictly Out-Of-Sample Next Bar)
         nav_f = float(nav_dec)
@@ -998,13 +1150,22 @@ def simulate_omni_market_stack(
             sl = sleeve_map[sid]
             r_next = _safe_r(sl.daily_returns[t + 1])
             if r_next is None:
+                # Weekend/holiday closed bar earns 0.0; multi-day unexplained missing mark is flagged!
+                if sleeve_missing_streak[sid] >= 3:
+                    unresolved_mark_bars += 1
                 r_next = 0.0
-            # Apply cost stress increment above 1.0x as additional friction on sleeve returns if cost_mult > 1.0
-            if cfg.cost_mult > 1.0:
-                extra_drag = (cfg.cost_mult - 1.0) * 0.00018  # ~6.5%/yr extra per +1.0x cost stress
-                r_next = r_next - extra_drag
-            if cfg.live_haircut_mult < 1.0 and r_next > 0.0:
-                r_next = r_next * cfg.live_haircut_mult
+            else:
+                if cfg.cost_mult > 1.0:
+                    extra_drag = (cfg.cost_mult - 1.0) * 0.00018
+                    r_next = r_next - extra_drag
+                if cfg.live_haircut_mult < 1.0:
+                    # Causal positive-drift haircut (removes (1-mult) of causal trailing positive mean ONLY,
+                    # preserving full daily variance & drawdowns without asymmetric noise truncation!)
+                    h60 = sleeve_raw_hist[sid][-60:]
+                    if len(h60) >= 15:
+                        mu60, _ = _mean_std(h60)
+                        if mu60 > 0.0:
+                            r_next = r_next - (1.0 - cfg.live_haircut_mult) * mu60
 
             sl_pnl_d = _dec_cents(nav_f * sw * r_next)
             day_alpha_pnl_d += sl_pnl_d
@@ -1014,25 +1175,34 @@ def simulate_omni_market_stack(
             if actual_gross > 1e-9:
                 unit_day_ret += (sw / actual_gross) * r_next
 
-        # Track weights
-        for sid, wv in w_alloc.items():
-            sleeve_weight_sum[sid] += wv
-            v_id = vertical_of[sid]
-            vertical_weight_sum[v_id] = vertical_weight_sum.get(v_id, 0.0) + wv
+        # Track actual executed normalized weights
+        if actual_gross > 1e-9:
+            for sid, sw in final_scaled.items():
+                w_norm = sw / actual_gross
+                sleeve_weight_sum[sid] += w_norm
+                v_id = vertical_of[sid]
+                vertical_weight_sum[v_id] = vertical_weight_sum.get(v_id, 0.0) + w_norm
 
-        # Idle collateral yield (strictly on unencumbered cash) & financing strictly on gross > 1.0x
+        # Idle collateral yield (strictly on unencumbered cash) & collateral buffer spread strictly on gross > 1.5x
         idle_frac = max(0.0, 1.0 - margin_util)
         yield_pnl_d = _dec_cents(nav_f * idle_frac * (float(vspec["idle_yield_apy"]) / ANNUALIZATION_DAYS))
         rebal_cost_d = _dec_cents(nav_f * rebal_cost_frac)
-        financing_d = _dec_cents(nav_f * max(0.0, actual_gross - 1.0) * (float(vspec["financing_spread_ann"]) / ANNUALIZATION_DAYS))
+        financing_d = _dec_cents(nav_f * max(0.0, actual_gross - 1.5) * (float(vspec["financing_spread_ann"]) / ANNUALIZATION_DAYS))
 
         net_day_pnl_d = day_alpha_pnl_d + yield_pnl_d - rebal_cost_d - financing_d
         prev_nav_f = float(nav_dec)
-        nav_dec = max(CENT, nav_dec + net_day_pnl_d)
-        if nav_dec > peak_nav_dec:
-            peak_nav_dec = nav_dec
+        raw_next_nav_d = nav_dec + net_day_pnl_d
+        if raw_next_nav_d <= ZERO:
+            sum_insolvency_writeoff_dec += -raw_next_nav_d
+            nav_dec = ZERO
+            insolvent = True
+            day_ret = -1.0 if prev_nav_f > 0.0 else 0.0
+        else:
+            nav_dec = raw_next_nav_d
+            if nav_dec > peak_nav_dec:
+                peak_nav_dec = nav_dec
+            day_ret = float(net_day_pnl_d) / prev_nav_f if prev_nav_f > 0.0 else 0.0
 
-        day_ret = float(net_day_pnl_d) / prev_nav_f if prev_nav_f > 0.0 else 0.0
         daily_dates.append(panel.dates[t + 1])
         daily_net_returns.append(day_ret)
         daily_btc_slice.append(_safe_r(panel.btc_returns[t + 1]))
@@ -1062,7 +1232,7 @@ def simulate_omni_market_stack(
             "reg": regime,
             "g": round(actual_gross, 6),
             "enb": round(enb_now, 4),
-            "w": {k: round(w_alloc[k], 6) for k in sorted(w_alloc.keys())},
+            "w": {k: round(final_scaled[k], 6) for k in sorted(final_scaled.keys())},
             "nav": format(nav_dec, "f"),
         })
 
@@ -1070,6 +1240,7 @@ def simulate_omni_market_stack(
         _dec_cents(cfg.starting_capital_usd)
         + sum_alpha_pnl_dec
         + sum_yield_pnl_dec
+        + sum_insolvency_writeoff_dec
         - sum_rebal_cost_dec
         - sum_financing_dec
     )
@@ -1118,7 +1289,7 @@ def simulate_omni_market_stack(
         "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
         "is_live_data": False,
         "live_claims": False,
-        "real_historical_market_data": True,
+        "real_historical_market_data": (panel.source_label not in ("deterministic_omni_fixture", "mutated_future_proof_panel")),
         "source_label": panel.source_label,
         "profile": cfg.profile,
         "profile_name": prof["display_name"],
@@ -1140,10 +1311,14 @@ def simulate_omni_market_stack(
             "safe_live_leverage_cap": float(vspec["safe_live_leverage_cap"]),
             "avg_margin_util": round(sum(daily_margin_util) / n_sim, 4),
             "max_margin_util": round(max(daily_margin_util) if daily_margin_util else 0.0, 4),
+            "max_standalone_venue_margin_util": round(max(daily_max_venue_margin_util) if daily_max_venue_margin_util else 0.0, 4),
             "margin_offset_mult": float(vspec["margin_offset_mult"]),
             "avg_enb": round(sum(daily_enb) / n_sim, 4),
             "avg_active_sleeves": round(sum(daily_active_sleeves) / n_sim, 1),
             "avg_daily_rebal_turnover": round(sum(daily_turnover) / n_sim, 4),
+            "unresolved_mark_bars": unresolved_mark_bars,
+            "has_unresolved_marks": unresolved_mark_bars > 0,
+            "insolvent": insolvent,
             "latest_regime": daily_regimes[-1] if daily_regimes else "UNKNOWN",
         },
         "decimal_nav_accounting": {
@@ -1156,6 +1331,7 @@ def simulate_omni_market_stack(
             "idle_yield_pnl_usd": format(sum_yield_pnl_dec, "f"),
             "rebal_cost_usd": format(sum_rebal_cost_dec, "f"),
             "financing_cost_usd": format(sum_financing_dec, "f"),
+            "insolvency_writeoff_usd": format(sum_insolvency_writeoff_dec, "f"),
             "conservation_residual_usd": format(residual_dec, "f"),
             "exact_conservation_passed": residual_dec == ZERO,
         },
@@ -1451,28 +1627,72 @@ def run_complete_omni_market_study(
             "passes_positive_return": cs["metrics"]["cagr"] > 0.0,
         })
 
-    # 4. Purged Walk-Forward OOS (4 folds, purge=5, embargo=5), CSCV PBO & Lookahead Proof
-    rets = flagship_sim["daily_net_returns"]
-    n_r = len(rets)
-    fold_sz = max(1, n_r // 5)
+    # 4. Strictly Isolated Purged Walk-Forward OOS (4 folds, purge=5, embargo=5 — fresh bandit per fold!), CSCV PBO & Lookahead
+    def _slice_omni_panel(p: OmniMarketPanel, s_i: int, e_i: int) -> OmniMarketPanel:
+        return OmniMarketPanel(
+            dates=p.dates[s_i:e_i],
+            sleeves=tuple(
+                OmniSleeveSeries(
+                    sleeve_id=sl.sleeve_id,
+                    label=sl.label,
+                    engine_id=sl.engine_id,
+                    vertical=sl.vertical,
+                    hl_only_eligible=sl.hl_only_eligible,
+                    daily_returns=sl.daily_returns[s_i:e_i],
+                    capacity_adv_usd=sl.capacity_adv_usd,
+                    max_sleeve_vol_scale=sl.max_sleeve_vol_scale,
+                    base_risk_weight=sl.base_risk_weight,
+                    all_exchanges_eligible=sl.all_exchanges_eligible,
+                    notes=sl.notes,
+                )
+                for sl in p.sleeves
+            ),
+            btc_returns=p.btc_returns[s_i:e_i],
+            source_label=p.source_label,
+            engines_loaded=p.engines_loaded,
+            load_warnings=p.load_warnings,
+        )
+
+    n_total = len(panel.dates)
+    wf_warmup = min(max(20, 60), n_total - 5)
+    usable = max(0, n_total - wf_warmup - 1)
+    fold_sz = max(1, usable // 5)
     oos_all: List[float] = []
     folds: List[Dict[str, Any]] = []
+    prev_embargo_end = wf_warmup
     for k in range(4):
-        s_i = (k + 1) * fold_sz + 5
-        e_i = min(n_r, (k + 2) * fold_sz - 5) if k < 3 else n_r
-        if e_i - s_i >= 15:
-            seg = rets[s_i:e_i]
-            oos_all.extend(seg)
-            st = compute_return_stats(seg)
-            folds.append({
-                "fold": k + 1,
-                "start_date": flagship_sim["daily_dates"][s_i],
-                "end_date": flagship_sim["daily_dates"][e_i - 1],
-                "bars": len(seg),
-                "sharpe": st["sharpe"],
-                "cagr_pct": round(st["cagr"] * 100.0, 2),
-                "max_drawdown_pct": round(st["max_drawdown"] * 100.0, 2),
-            })
+        raw_s = wf_warmup + (k + 1) * fold_sz + 5
+        s_i = max(raw_s, prev_embargo_end)
+        e_i = min(n_total, wf_warmup + (k + 2) * fold_sz) if k < 3 else n_total
+        if e_i - s_i >= 20:
+            sub_start = max(0, s_i - wf_warmup)
+            sub_p = _slice_omni_panel(panel, sub_start, e_i)
+            sub_sim = simulate_omni_market_stack(
+                sub_p,
+                OmniStackConfig(
+                    profile="DYNAMIC_RATCHET",
+                    venue_mode=VENUE_MODE_OMNI_SEPARATE,
+                    starting_capital_usd=starting_capital_usd,
+                    warmup_days=min(wf_warmup, max(20, len(sub_p.dates) - 20)),
+                ),
+            )
+            off = max(0, len(sub_sim["daily_net_returns"]) - (e_i - s_i))
+            seg = sub_sim["daily_net_returns"][off:]
+            seg_d = sub_sim["daily_dates"][off:]
+            if len(seg) >= 15:
+                oos_all.extend(seg)
+                st = compute_return_stats(seg)
+                folds.append({
+                    "fold": k + 1,
+                    "start_date": seg_d[0],
+                    "end_date": seg_d[-1],
+                    "bars": len(seg),
+                    "isolated_fresh_bandit": True,
+                    "sharpe": st["sharpe"],
+                    "cagr_pct": round(st["cagr"] * 100.0, 2),
+                    "max_drawdown_pct": round(st["max_drawdown"] * 100.0, 2),
+                })
+                prev_embargo_end = e_i + 5
     oos_agg = compute_return_stats(oos_all)
     pbo_res = compute_cscv_pbo(candidate_rets, n_blocks=8)
     lookahead_res = (
@@ -1513,7 +1733,7 @@ def run_complete_omni_market_study(
         "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
         "is_live_data": False,
         "live_claims": False,
-        "real_historical_market_data": True,
+        "real_historical_market_data": (panel.source_label not in ("deterministic_omni_fixture", "mutated_future_proof_panel")),
         "source_label": panel.source_label,
         "engines_loaded": list(panel.engines_loaded),
         "load_warnings": list(panel.load_warnings),
@@ -1762,8 +1982,9 @@ def load_omni_real_panel_from_disk(
         notes: str = "",
     ) -> bool:
         aligned = _align_map(d_seq, r_seq)
-        valid_n = sum(1 for x in aligned if x is not None and abs(x) > 1e-12)
-        if valid_n >= 10:
+        # Point-in-time admission: accept every sleeve with >= 1 finite observation (ZERO future-count gating!)
+        # Strictly causal per-bar eligibility (len(hist) >= 15) happens inside simulate_omni_market_stack!
+        if any(x is not None for x in aligned):
             sleeves.append(
                 OmniSleeveSeries(
                     sleeve_id=sid,

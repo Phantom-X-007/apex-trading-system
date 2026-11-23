@@ -771,6 +771,212 @@ def test_isolated_disk_loader_reads_real_schemas_offline(tmp_path: Path) -> None
     assert audit["passed"] is True
 
 
+def test_disk_loader_causal_universe_no_prelisting_backfill_and_binance_provenance(tmp_path: Path) -> None:
+    pd = pytest.importorskip("pandas")
+
+    ohlcv_dir = tmp_path / "data" / "universe_ohlcv"
+    hl_stats_dir = tmp_path / "data" / "hl" / "stats"
+    ohlcv_dir.mkdir(parents=True, exist_ok=True)
+    hl_stats_dir.mkdir(parents=True, exist_ok=True)
+
+    fixture = build_shock_whale_fixture_panel(n_days=75, seed=2121)
+    idx_full = pd.to_datetime(list(fixture.dates))
+    coins_all = list(fixture.coins[:10])  # includes BTC + 9 alts
+
+    def _write_dataset(*, future_qvol_mult: float, late_listing_price_mult: float, add_future_hlp: bool) -> None:
+        hlp_rows = []
+        for ci, c in enumerate(coins_all):
+            bars = fixture.bars_by_coin[c]
+            # Make the last coin (coins_all[-1]) a late-listed coin starting at day 35 (40 bars >= min_days=30)
+            is_late = (ci == len(coins_all) - 1)
+            start_i = 35 if is_late else 0
+            sub_idx = idx_full[start_i:]
+            sub_bars = bars[start_i:]
+
+            opens, highs, lows, closes, qvols, trades = [], [], [], [], [], []
+            for k, b in enumerate(sub_bars):
+                abs_t = start_i + k
+                px_m = late_listing_price_mult if is_late else 1.0
+                qv_m = future_qvol_mult if (abs_t >= 48 and ci >= 6) else 1.0
+                opens.append(b.open * px_m)
+                highs.append(b.high * px_m)
+                lows.append(b.low * px_m)
+                closes.append(b.close * px_m)
+                qvols.append(b.qvol_usd * qv_m)
+                trades.append(b.trades)
+            pd.DataFrame(
+                {
+                    "open": opens,
+                    "high": highs,
+                    "low": lows,
+                    "close": closes,
+                    "volume": [q / max(cl, 1e-6) for q, cl in zip(qvols, closes)],
+                    "qvol": qvols,
+                    "trades": trades,
+                },
+                index=sub_idx,
+            ).to_parquet(ohlcv_dir / f"{c}USDT.parquet")
+
+            # Add HLP auxiliary flow for BTC/ETH always, and for coins_all[2] ONLY in future dates (>= 48)
+            if c in ("BTC", "ETH"):
+                for ts, b in zip(idx_full, bars):
+                    hlp_rows.append({"time": ts.isoformat(), "coin": c, "daily_ntl": b.hlp_net_ntl_usd})
+            elif add_future_hlp and ci == 2:
+                for ts, b in zip(idx_full[48:], bars[48:]):
+                    hlp_rows.append({"time": ts.isoformat(), "coin": c, "daily_ntl": b.hlp_net_ntl_usd})
+        pd.DataFrame(hlp_rows).to_parquet(hl_stats_dir / "hlp_positions.parquet")
+
+    late_coin = coins_all[-1]
+
+    # Run A vs Run B (mutating future qvol by 1e6x, tripling late coin's future listing close, and adding future HLP)
+    _write_dataset(future_qvol_mult=1.0, late_listing_price_mult=1.0, add_future_hlp=False)
+    p_a_capped = load_shock_whale_panel_from_disk(tmp_path, max_coins=7, min_days=30)
+    p_a_all = load_shock_whale_panel_from_disk(tmp_path, max_coins=12, min_days=30)
+    sim_a_capped = simulate_shock_seasonality_whale_engine(p_a_capped)
+    sim_a_all = simulate_shock_seasonality_whale_engine(p_a_all)
+
+    _write_dataset(future_qvol_mult=1_000_000.0, late_listing_price_mult=3.5, add_future_hlp=True)
+    p_b_capped = load_shock_whale_panel_from_disk(tmp_path, max_coins=7, min_days=30)
+    p_b_all = load_shock_whale_panel_from_disk(tmp_path, max_coins=12, min_days=30)
+    sim_b_capped = simulate_shock_seasonality_whale_engine(p_b_capped)
+    sim_b_all = simulate_shock_seasonality_whale_engine(p_b_all)
+
+    # 1. Coin selection under max_coins cap is deterministic & invariant to future quote-volume mutations!
+    assert p_a_capped.coins == p_b_capped.coins
+    assert "BTC" in p_a_capped.coins
+
+    # 2. Pre-listing leading bars [0..34] of late_coin are missing/non-tradable (NEVER backfilled from day 35 close!)
+    assert len(p_a_all.dates) == 75
+    for i in range(35):
+        bar_a = p_a_all.bars_by_coin[late_coin][i]
+        bar_b = p_b_all.bars_by_coin[late_coin][i]
+        assert math.isnan(bar_a.close)
+        assert math.isnan(bar_b.close)
+        assert eng._bar_is_valid(bar_a) is False
+        assert eng._bar_is_valid(bar_b) is False
+        # Pre-listing coin never receives non-zero weight before listing
+        assert sim_a_all["netted_weights"][i][late_coin] == 0.0
+        assert sim_b_all["netted_weights"][i][late_coin] == 0.0
+    assert eng._bar_is_valid(p_a_all.bars_by_coin[late_coin][35]) is True
+
+    # 3. Exact source venue provenance: data/universe_ohlcv OHLCV stays "binance" (8h) even when HLP flow exists!
+    for c in p_a_all.coins:
+        assert p_a_all.venue_by_coin[c] == "binance"
+        assert p_b_all.venue_by_coin[c] == "binance"
+        assert p_a_all.bars_by_coin[c][40].venue == "binance"
+        assert p_a_all.bars_by_coin[c][40].funding_interval_h == 8
+
+    # 4. Prefix [0..47] weights and returns are bit-for-bit identical under future volume & HLP mutations!
+    assert sim_a_capped["netted_weights"][:48] == sim_b_capped["netted_weights"][:48]
+    assert sim_a_capped["daily_net_returns"][:48] == sim_b_capped["daily_net_returns"][:48]
+    assert sim_a_all["netted_weights"][:35] == sim_b_all["netted_weights"][:35]
+    assert sim_a_all["daily_net_returns"][:35] == sim_b_all["daily_net_returns"][:35]
+
+
+def test_rebalance_deadband_never_suppresses_reductions_dd_throttles_or_sign_flips() -> None:
+    base = build_shock_whale_fixture_panel(n_days=65, seed=3131)
+    # Build flat zero-return panel for exact weight-transition verification
+    flat_bars: Dict[str, tuple[CoinBar, ...]] = {}
+    for c in base.coins:
+        seq = []
+        for t, b in enumerate(base.bars_by_coin[c]):
+            # Inject a controlled drawdown on bar 20 (ETH drops -30%, SOL rises +30% -> long ETH / short SOL loses)
+            if t < 20:
+                px = 100.0
+            else:
+                px = 70.0 if c == "ETH" else (130.0 if c == "SOL" else 100.0)
+            seq.append(replace(b, open=px, high=px * 1.005, low=px * 0.995, close=px, funding_daily=0.0))
+        flat_bars[c] = tuple(seq)
+    panel = replace(base, bars_by_coin=flat_bars)
+
+    def _make_sig(target_by_bar: Dict[int, Dict[str, float]]) -> Dict[str, object]:
+        w_stream = {s: [{c: 0.0 for c in base.coins} for _ in range(65)] for s in SLEEVE_NAMES}
+        for t in range(65):
+            row = target_by_bar.get(t, {})
+            for s in SLEEVE_NAMES:
+                for c, val in row.items():
+                    w_stream[s][t][c] = val
+        return {
+            "sleeve_weights": w_stream,
+            "top10_mask_by_bar": [{c: True for c in base.coins} for _ in range(65)],
+            "fail_closed_bars": [],
+            "shock_event_dates": [],
+            "holiday_fade_bars": 0,
+            "tom_bars": 0,
+            "funding_peak_skips": 0,
+            "twap_active_signals": 0,
+            "twap_exhaustion_fades": 0,
+            "whale_exit_warnings": [],
+            "hlp_active_bars": 0,
+        }
+
+    # Huge deadband: 0.05 * 16 * 0.5 = 0.40 (far larger than our 0.008..0.08 trades!)
+    cfg_big_db = ShockSeasonalityWhaleConfig(rebalance_deadband=0.05, enable_dd_throttle=False)
+
+    # Bar 10: open +0.04 ETH / -0.04 SOL (use small deadband or exceed? No, test with 0.02 deadband -> thresh 0.16):
+    # Wait: bar 10 opens 0.05/-0.05? To guarantee bar 10 opens, make deadband=0.005 -> thresh = 0.005 * 16 * 0.5 = 0.04!
+    # Opening +0.04 / -0.04 has total_delta = 0.08 > 0.04 (opens cleanly!), while:
+    # - Bar 11: tiny same-side INCREASE +0.04 -> +0.045 / -0.04 -> -0.045 (total_delta = 0.01 < 0.04) -> DAMPED!
+    # - Bar 12: small RISK REDUCTION +0.04 -> +0.032 / -0.04 -> -0.032 (total_delta = 0.016 < 0.04) -> MUST EXECUTE!
+    # - Bar 13: small SIGN-FLIP +0.032 -> -0.008 / -0.032 -> +0.008 -> actually use +0.015/-0.015 -> -0.004/+0.004 (total_delta=0.038 < 0.04)!
+    cfg_db = ShockSeasonalityWhaleConfig(rebalance_deadband=0.005, enable_dd_throttle=False)
+    sig_1 = _make_sig({
+        10: {"ETH": 0.04, "SOL": -0.04},     # total_delta=0.08 > 0.04 -> opens!
+        11: {"ETH": 0.045, "SOL": -0.045},   # pure same-side increase, total_delta=0.01 < 0.04 -> damped!
+        12: {"ETH": 0.032, "SOL": -0.032},   # risk reduction (target_gross < held_gross), delta=0.016 < 0.04 -> MUST execute!
+        13: {"ETH": 0.015, "SOL": -0.015},   # further reduction, delta=0.034 < 0.04 -> MUST execute!
+        14: {"ETH": -0.004, "SOL": 0.004},   # sign-flip unwind (tw*hw < 0), delta=0.038 < 0.04 -> MUST execute!
+    })
+    sim_1 = simulate_shock_seasonality_whale_engine(
+        panel, cfg_db, starting_capital_usd=100_000.0, precomputed_signals=sig_1
+    )
+    assert sim_1["netted_weights"][10]["ETH"] == pytest.approx(0.04, abs=1e-6)
+    # Bar 11: tiny same-side increase damped cleanly
+    assert sim_1["netted_weights"][11]["ETH"] == pytest.approx(0.04, abs=1e-6)
+    # Bar 12 & 13: risk reductions executed immediately despite total_delta < deadband!
+    assert sim_1["netted_weights"][12]["ETH"] == pytest.approx(0.032, abs=1e-6)
+    assert sim_1["netted_weights"][12]["SOL"] == pytest.approx(-0.032, abs=1e-6)
+    assert sim_1["netted_weights"][13]["ETH"] == pytest.approx(0.015, abs=1e-6)
+    # Bar 14: sign-flip unwind executed immediately despite total_delta < deadband!
+    assert sim_1["netted_weights"][14]["ETH"] == pytest.approx(-0.004, abs=1e-6)
+    assert sim_1["netted_weights"][14]["SOL"] == pytest.approx(0.004, abs=1e-6)
+
+    # Drawdown throttle test: at bar 20, -30% ETH / +30% SOL on +0.05/-0.05 produces ~3% drawdown!
+    # Set dd_throttle_start=0.01, dd_halt_threshold=0.10, rebalance_deadband=0.005 (thresh 0.04):
+    # Throttle scales +0.05 -> ~+0.042 (total_delta ~0.016 < 0.04) -> MUST NOT be suppressed by deadband!
+    cfg_dd = ShockSeasonalityWhaleConfig(
+        rebalance_deadband=0.005,
+        enable_dd_throttle=True,
+        dd_throttle_start=0.01,
+        dd_halt_threshold=0.10,
+    )
+    sig_dd = _make_sig({t: {"ETH": 0.05, "SOL": -0.05} for t in range(10, 25)})
+    sim_dd = simulate_shock_seasonality_whale_engine(
+        panel, cfg_dd, starting_capital_usd=100_000.0, precomputed_signals=sig_dd
+    )
+    assert sim_dd["netted_weights"][19]["ETH"] == pytest.approx(0.05, abs=1e-6)
+    # Bar 20 drawdown crosses 1% throttle -> held ETH MUST immediately reduce strictly below 0.05!
+    assert sim_dd["netted_weights"][20]["ETH"] < 0.048
+    assert abs(sim_dd["netted_weights"][20]["SOL"]) < 0.048
+    assert sim_dd["nav_accounting"]["nav_conserved"] is True
+
+    # Sign-flip when new opposite leg is below min_order_usd: unwind to 0.0 STILL executes immediately!
+    sig_flip_tiny = _make_sig({
+        10: {"ETH": 0.05, "SOL": -0.05},    # $15 on $300 equity -> opens
+        11: {"ETH": -0.01, "SOL": 0.01},    # opposite leg $3 < $10 min_order_usd -> unwind to 0.0 MUST execute!
+    })
+    sim_ft = simulate_shock_seasonality_whale_engine(
+        panel,
+        ShockSeasonalityWhaleConfig(min_order_usd=10.0, rebalance_deadband=0.005, enable_dd_throttle=False),
+        starting_capital_usd=300.0,
+        precomputed_signals=sig_flip_tiny,
+    )
+    assert sim_ft["netted_weights"][10]["ETH"] == pytest.approx(0.05, abs=1e-6)
+    assert sim_ft["netted_weights"][11]["ETH"] == pytest.approx(0.0, abs=1e-6)
+    assert sim_ft["netted_weights"][11]["SOL"] == pytest.approx(0.0, abs=1e-6)
+    assert sim_ft["nav_accounting"]["nav_conserved"] is True
+
+
 # ---------------------------------------------------------------------------
 # 17. Full Summary Determinism & Strict RFC-8259 JSON Serialization
 # ---------------------------------------------------------------------------

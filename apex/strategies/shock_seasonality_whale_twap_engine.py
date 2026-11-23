@@ -918,6 +918,8 @@ def compute_four_sleeve_weights_causal(
 
     # Pre-allocated causal rolling buffers per coin (updated strictly at bar t)
     log_ret_hist: Dict[str, List[float]] = {c: [] for c in coins}
+    valid_ret_hist: Dict[str, List[float]] = {c: [] for c in coins}
+    valid_obs_count: Dict[str, int] = {c: 0 for c in coins}
     qvol_hist: Dict[str, List[float]] = {c: [] for c in coins}
     range_hist: Dict[str, List[float]] = {c: [] for c in coins}
     imbal_hist: Dict[str, List[float]] = {c: [] for c in coins}
@@ -994,6 +996,8 @@ def compute_four_sleeve_weights_causal(
                 else:
                     lr = 0.0
                 log_ret_hist[c].append(lr)
+                valid_ret_hist[c].append(lr)
+                valid_obs_count[c] += 1
                 qvol_hist[c].append(max(b.qvol_usd, 0.0))
                 bar_rng = max((b.high - b.low) / max(b.close, _EPS), 1e-4)
                 range_hist[c].append(bar_rng)
@@ -1023,8 +1027,9 @@ def compute_four_sleeve_weights_causal(
                 per_settle = b.funding_daily / float(settles_per_day)
                 fund_ann_t[c] = annualize_funding_rate(per_settle, b.funding_interval_h)
 
-                # Causal trailing vol & ADV
-                lr_win = log_ret_hist[c][-cfg.vol_lookback_bars:]
+                # Causal trailing vol & ADV (strictly over valid observed bars <= t;
+                # pre-listing missing bars never dilute a newly listed coin's volatility!)
+                lr_win = valid_ret_hist[c][-cfg.vol_lookback_bars:]
                 if len(lr_win) >= cfg.vol_min_periods:
                     _, sd = _sample_mean_std(lr_win)
                     sigma_t[c] = max(sd, cfg.vol_floor)
@@ -1044,7 +1049,7 @@ def compute_four_sleeve_weights_causal(
 
                 # Smart-money flow EMA normalized by causal ADV (strictly <= t)
                 raw_w_flow = b.smart_whale_net_flow_usd / max(adv_t[c], 1.0)
-                if t == 0:
+                if valid_obs_count[c] == 1:
                     whale_ema[c] = raw_w_flow
                 else:
                     whale_ema[c] = cfg.whale_ema_alpha * raw_w_flow + (1.0 - cfg.whale_ema_alpha) * whale_ema[c]
@@ -1203,12 +1208,14 @@ def compute_four_sleeve_weights_causal(
 
         # (d) Funding-clock peak-skip (blocks NEW crowded entries, NEVER blocks risk reductions)
         if has_calendar_event:
-            proj_s2_pre = project_dollar_neutral_capped_weights(
-                raw_s2,
+            valid_raw_s2 = {c: raw_s2[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+            proj_s2_valid = project_dollar_neutral_capped_weights(
+                valid_raw_s2,
                 max_coin_weight=cfg.max_coin_weight,
                 max_gross_leverage=cfg.max_gross_leverage,
                 target_gross=cfg.calendar_target_gross,
             )
+            proj_s2_pre = {c: proj_s2_valid.get(c, 0.0) for c in coins}
         else:
             # Hold quiet mid-week flat rather than churning random noise
             proj_s2_pre = {c: 0.0 for c in coins}
@@ -1232,11 +1239,13 @@ def compute_four_sleeve_weights_causal(
                 filtered_s2[c] = cand
 
         if skipped_any:
-            w_s2 = project_dollar_neutral_capped_weights(
-                filtered_s2,
+            valid_filt_s2 = {c: filtered_s2[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+            proj_filt_s2 = project_dollar_neutral_capped_weights(
+                valid_filt_s2,
                 max_coin_weight=cfg.max_coin_weight,
                 max_gross_leverage=cfg.max_gross_leverage,
             )
+            w_s2 = {c: proj_filt_s2.get(c, 0.0) for c in coins}
         else:
             w_s2 = proj_s2_pre
 
@@ -1323,12 +1332,14 @@ def compute_four_sleeve_weights_causal(
                 if abs(persist) >= 0.5 * cfg.twap_active_thresh and same_sign_frac >= 0.5:
                     raw_s3[c] = (0.35 * persist) / max(sigma_t[c], cfg.vol_floor)
 
-        w_s3 = project_dollar_neutral_capped_weights(
-            raw_s3,
+        valid_raw_s3 = {c: raw_s3[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+        proj_s3 = project_dollar_neutral_capped_weights(
+            valid_raw_s3,
             max_coin_weight=cfg.max_coin_weight,
             max_gross_leverage=cfg.max_gross_leverage,
             target_gross=cfg.twap_target_gross,
         )
+        w_s3 = {c: proj_s3.get(c, 0.0) for c in coins}
         sleeve_weights[SLEEVE_TWAP].append(w_s3)
 
         # ------------------------------------------------------------------
@@ -1430,12 +1441,14 @@ def compute_four_sleeve_weights_causal(
         if bar_has_hlp:
             hlp_active_bars += 1
 
-        w_s4 = project_dollar_neutral_capped_weights(
-            raw_s4,
+        valid_raw_s4 = {c: raw_s4[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+        proj_s4 = project_dollar_neutral_capped_weights(
+            valid_raw_s4,
             max_coin_weight=cfg.max_coin_weight,
             max_gross_leverage=cfg.max_gross_leverage,
             target_gross=cfg.whale_target_gross,
         )
+        w_s4 = {c: proj_s4.get(c, 0.0) for c in coins}
         sleeve_weights[SLEEVE_WHALE].append(w_s4)
 
     return {
@@ -2197,30 +2210,54 @@ def simulate_shock_seasonality_whale_engine(
                     prev_sleeve_scaled[s_name][c] = 0.0
 
         # Project consolidated central book onto dollar-neutral mainnet-pilot box
-        # (Preserve combined weight scale by passing sum of abs raw_net bounded by max_gross)
-        raw_gross = math.fsum(abs(v) for v in raw_net.values())
-        target_net = project_dollar_neutral_capped_weights(
-            raw_net,
+        # ONLY over currently valid/tradable coins (pre-listing/missing coins stay strictly 0.0!)
+        tradable_raw_net = {
+            c: raw_net[c]
+            for c in coins
+            if _bar_is_valid(panel.bars_by_coin[c][t])
+        }
+        raw_gross = math.fsum(abs(v) for v in tradable_raw_net.values())
+        proj_net = project_dollar_neutral_capped_weights(
+            tradable_raw_net,
             max_coin_weight=cfg.max_coin_weight,
             max_gross_leverage=cfg.max_gross_leverage,
             target_gross=min(raw_gross, cfg.max_gross_leverage),
         )
+        target_net = {c: proj_net.get(c, 0.0) for c in coins}
 
         # Drawdown throttle / fail-closed flatten (risk-reducing only)
+        dd_throttle_active = False
         if cfg.enable_dd_throttle:
             if cur_dd >= cfg.dd_halt_threshold:
                 dd_halt_tripped = True
             if dd_halt_tripped:
+                dd_throttle_active = True
                 target_net = {c: 0.0 for c in coins}
             elif cur_dd > cfg.dd_throttle_start:
+                dd_throttle_active = True
                 span = max(cfg.dd_halt_threshold - cfg.dd_throttle_start, 0.02)
                 risk_mult = _clamp(1.0 - 0.70 * ((cur_dd - cfg.dd_throttle_start) / span), 0.25, 1.0)
                 target_net = {c: target_net.get(c, 0.0) * risk_mult for c in coins}
 
-        # Portfolio-level deadband on tiny non-reducing rebalances (preserves exact dollar-neutrality!)
+        # Rebalance deadband: NEVER suppress risk reductions, drawdown throttles, exits,
+        # or sign-flip unwinds! Deadband may ONLY damp same-side risk INCREASES when NOT de-risking.
+        held_gross = math.fsum(abs(held[c]) for c in coins)
+        target_gross = math.fsum(abs(target_net.get(c, 0.0)) for c in coins)
+        is_portfolio_derisking = dd_throttle_active or (target_gross < held_gross - _EPS)
+        has_any_reduction_or_flip = any(
+            (abs(held[c]) > _EPS)
+            and (
+                abs(target_net.get(c, 0.0)) < abs(held[c]) - _EPS
+                or (target_net.get(c, 0.0) * held[c]) < 0.0
+            )
+            for c in coins
+        )
         total_delta = math.fsum(abs(target_net.get(c, 0.0) - held[c]) for c in coins)
-        has_flat_exit = any(target_net.get(c, 0.0) == 0.0 and abs(held[c]) > _EPS for c in coins)
-        if not dd_halt_tripped and not has_flat_exit and total_delta < cfg.rebalance_deadband * len(coins) * 0.5:
+        if (
+            not is_portfolio_derisking
+            and not has_any_reduction_or_flip
+            and total_delta < cfg.rebalance_deadband * len(coins) * 0.5
+        ):
             target_net = dict(held)
 
         # 3. Execute central-book trades at bar t close (no mid fills; risk reductions unblockable)
@@ -2237,26 +2274,43 @@ def simulate_shock_seasonality_whale_engine(
             if abs(dw) <= _EPS:
                 continue
 
-            is_reducing = (abs(tw) < abs(hw)) and (tw * hw >= 0.0)
-            notional_usd = abs(dw) * exec_eq_f
-
-            # $10 Hyperliquid minimum order (NEVER blocks risk-reducing closes)
-            if not is_reducing and notional_usd < cfg.min_order_usd:
-                rejected_min_notional_orders += 1
-                continue
-
-            # Depth participation cap (NEVER blocks risk reductions; partial-fills expansions)
+            is_same_side_reducing = (abs(tw) < abs(hw) - _EPS) and (tw * hw >= 0.0)
+            is_sign_flip = (abs(hw) > _EPS) and ((tw * hw) < 0.0)
             b = panel.bars_by_coin[c][t]
             max_fill_usd = max(b.qvol_usd, 0.0) * cfg.max_bar_participation
-            fill_dw = dw
-            if not is_reducing and max_fill_usd > 0.0 and notional_usd > max_fill_usd and exec_eq_f > _EPS:
-                fill_frac = max_fill_usd / notional_usd
-                fill_dw = dw * fill_frac
-                notional_usd = abs(fill_dw) * exec_eq_f
-                partial_fills += 1
 
-            if is_reducing:
+            if is_same_side_reducing:
+                # Pure risk reduction / exit: NEVER blocked by min_order_usd or participation cap
+                fill_dw = dw
+                notional_usd = abs(fill_dw) * exec_eq_f
                 risk_reductions_executed += 1
+            elif is_sign_flip:
+                # Sign-flip unwind: unwind leg (-hw -> 0) ALWAYS executes immediately;
+                # only the new opposite-side opening leg (tw) is subject to min_order / participation caps
+                risk_reductions_executed += 1
+                open_notional = abs(tw) * exec_eq_f
+                if open_notional < cfg.min_order_usd:
+                    rejected_min_notional_orders += 1
+                    open_dw = 0.0
+                elif max_fill_usd > 0.0 and open_notional > max_fill_usd and exec_eq_f > _EPS:
+                    open_dw = tw * (max_fill_usd / open_notional)
+                    partial_fills += 1
+                else:
+                    open_dw = tw
+                fill_dw = (-hw) + open_dw
+                notional_usd = abs(fill_dw) * exec_eq_f
+            else:
+                # Same-side risk increase: subject to $10 min order and bar depth participation cap
+                notional_usd = abs(dw) * exec_eq_f
+                if notional_usd < cfg.min_order_usd:
+                    rejected_min_notional_orders += 1
+                    continue
+                fill_dw = dw
+                if max_fill_usd > 0.0 and notional_usd > max_fill_usd and exec_eq_f > _EPS:
+                    fill_frac = max_fill_usd / notional_usd
+                    fill_dw = dw * fill_frac
+                    notional_usd = abs(fill_dw) * exec_eq_f
+                    partial_fills += 1
 
             fee_bp = _venue_taker_bp(b.venue, cfg) * c_mult
             slip_bp = (cfg.slip_top10_bp if top10_mask[t].get(c, False) else cfg.slip_non_top10_bp) * c_mult
@@ -2483,11 +2537,14 @@ def verify_shock_whale_lookahead_invariance(
             orig = orig_seq[cut + 1 + k]
             p_scale = rng.uniform(0.40, 2.35)
             v_scale = rng.uniform(0.20, 3.50)
-            c_px = max(1e-6, shuf.close * p_scale)
-            o_px = max(1e-6, shuf.open * p_scale)
-            h_px = max(o_px, c_px, shuf.high * p_scale)
-            l_px = min(o_px, c_px, max(1e-6, shuf.low * p_scale))
-            qv = max(1000.0, shuf.qvol_usd * v_scale)
+            if _bar_is_valid(shuf):
+                c_px = max(1e-6, shuf.close * p_scale)
+                o_px = max(1e-6, shuf.open * p_scale)
+                h_px = max(o_px, c_px, shuf.high * p_scale)
+                l_px = min(o_px, c_px, max(1e-6, shuf.low * p_scale))
+            else:
+                o_px = h_px = l_px = c_px = math.nan
+            qv = max(1000.0, shuf.qvol_usd * v_scale) if math.isfinite(shuf.qvol_usd) else 0.0
             tk = qv * rng.uniform(0.15, 0.85)
             new_tail.append(
                 CoinBar(
@@ -2992,30 +3049,22 @@ def load_shock_whale_panel_from_disk(
     if not ohlcv_frames:
         raise ValueError(f"No usable OHLCV coin series with >= {min_days} days in {ohlcv_dir}")
 
-    # Rank by total quote volume if limiting coin count, always retaining BTC if available
+    # Deterministic coin selection without full-file volume lookahead:
+    # always retain BTC first when present, then deterministic lexicographic order.
+    # Causal liquidity ranking runs strictly per bar t on <= t inside compute_four_sleeve_weights_causal.
     if len(ohlcv_frames) > max_coins:
-        scored = sorted(
+        ordered = sorted(
             ohlcv_frames.keys(),
-            key=lambda c: (
-                0 if c == "BTC" else 1,
-                -float(ohlcv_frames[c]["qvol"].fillna(0.0).median()) if "qvol" in ohlcv_frames[c].columns else 0.0,
-                c,
-            ),
+            key=lambda c: (0 if c == "BTC" else 1, c),
         )
-        keep_coins = sorted(scored[:max_coins])
+        keep_coins = sorted(ordered[:max_coins])
     else:
         keep_coins = sorted(ohlcv_frames.keys())
 
-    # Align on common sorted UTC daily index covering all kept coins
-    common_idx = None
-    for c in keep_coins:
-        idx_c = ohlcv_frames[c].index
-        common_idx = idx_c if common_idx is None else common_idx.intersection(idx_c)
-    if common_idx is None or len(common_idx) < min_days:
-        # Fallback to union of BTC (or first coin) index forward-checked cleanly
-        ref_coin = "BTC" if "BTC" in keep_coins else keep_coins[0]
-        common_idx = ohlcv_frames[ref_coin].index.sort_values()
-    common_idx = common_idx.sort_values()
+    # Align on sorted UTC union calendar across kept coins (never shrinking history
+    # to a late-listed coin's first bar, and leaving pre-listing bars missing/non-tradable!)
+    union_dates = sorted({ts for c in keep_coins for ts in ohlcv_frames[c].index})
+    common_idx = pd.DatetimeIndex(union_dates)
     if len(common_idx) < 2:
         raise ValueError("Aligned date index has fewer than 2 bars")
 
@@ -3162,18 +3211,48 @@ def load_shock_whale_panel_from_disk(
         df_f = taker_frames.get(c)
         if df_f is not None:
             df_f = df_f.reindex(common_idx)
-        has_hl = bool(hlp_map[c])
-        venue = "hyperliquid" if has_hl else "binance"
-        interval_h = 1 if venue == "hyperliquid" else 8
+        # Preserve exact OHLCV source venue provenance ("binance" for data/universe_ohlcv)
+        # even when auxiliary Hyperliquid HLP flow exists — never retroactively switch venue
+        # or fees based on future HLP presence.
+        venue = "binance"
+        interval_h = 8
         venue_by_coin[c] = venue
         seq: List[CoinBar] = []
-        last_valid_close = float(df_c["close"].dropna().iloc[0]) if df_c["close"].notna().any() else 1.0
 
         for i, ts in enumerate(common_idx):
             ds = dates_list[i]
             row = df_c.iloc[i]
-            cl = float(row["close"]) if pd.notna(row["close"]) and float(row["close"]) > 0.0 else last_valid_close
-            last_valid_close = cl
+            raw_cl = row["close"] if "close" in df_c.columns else math.nan
+            has_valid_close = pd.notna(raw_cl) and math.isfinite(float(raw_cl)) and float(raw_cl) > 0.0
+            if not has_valid_close:
+                # Leave pre-listing leading gaps and missing bars explicitly missing / non-tradable
+                # (NEVER backfill from a future listing close!)
+                seq.append(
+                    CoinBar(
+                        date=ds,
+                        open_ts_ms=open_ms_list[i],
+                        event_ts_ms=event_ms_list[i],
+                        arrival_ts_ms=arrival_ms_list[i],
+                        open=math.nan,
+                        high=math.nan,
+                        low=math.nan,
+                        close=math.nan,
+                        qvol_usd=0.0,
+                        taker_buy_qvol_usd=0.0,
+                        trades=0.0,
+                        funding_daily=0.0,
+                        funding_interval_h=interval_h,
+                        hlp_net_ntl_usd=0.0,
+                        smart_whale_net_flow_usd=0.0,
+                        smart_whale_pos_ratio=0.0,
+                        smart_whale_holders=0,
+                        half_spread_bp=DEFAULT_TOP10_HALF_SPREAD_BP if c in ("BTC", "ETH", "SOL") else DEFAULT_ALT_HALF_SPREAD_BP,
+                        venue=venue,
+                    )
+                )
+                continue
+
+            cl = float(raw_cl)
             op = float(row["open"]) if "open" in df_c.columns and pd.notna(row["open"]) and float(row["open"]) > 0.0 else cl
             hi = float(row["high"]) if "high" in df_c.columns and pd.notna(row["high"]) and float(row["high"]) > 0.0 else max(op, cl)
             lo = float(row["low"]) if "low" in df_c.columns and pd.notna(row["low"]) and float(row["low"]) > 0.0 else min(op, cl)

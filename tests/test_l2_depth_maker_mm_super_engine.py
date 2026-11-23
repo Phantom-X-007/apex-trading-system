@@ -582,7 +582,7 @@ def test_disk_loader_real_apex_schemas_and_tape_bbo_in_tmp_dir(tmp_path: Path) -
     depth_dir = tmp_path / "data" / "depth"
     ohlcv_dir = tmp_path / "data" / "universe_ohlcv"
     hl_dir = tmp_path / "data" / "hl" / "d1"
-    tape_dir = tmp_path / "data" / "hl" / "tape" / "bbo" / "2026-11-23"
+    tape_dir = tmp_path / "data" / "hl" / "tape" / "bbo" / "2025-02-15"
     for d in (depth_dir, ohlcv_dir, hl_dir, tape_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -634,11 +634,11 @@ def test_disk_loader_real_apex_schemas_and_tape_bbo_in_tmp_dir(tmp_path: Path) -
         index=idx_daily,
     ).to_parquet(hl_dir / "ETH.parquet")
 
-    # Observed HL BBO tape (.csv.gz)
+    # Observed HL BBO tape (.csv.gz) timestamped 2025-02-15T01:00:00Z (bar index 45 of 2025-01-01..2025-03-11)
     csv_text = (
         "time,coin,bid,bid_sz,ask,ask_sz\n"
-        "1795395824516,BTC,65000.0,2.5,65006.5,1.8\n"
-        "1795395824582,ETH,3200.0,15.0,3200.64,12.0\n"
+        "1739581200000,BTC,65000.0,2.5,65006.5,1.8\n"
+        "1739581200500,ETH,3200.0,15.0,3200.64,12.0\n"
     )
     with gzip.open(tape_dir / "01.csv.gz", "wt", encoding="utf-8") as fh:
         fh.write(csv_text)
@@ -648,6 +648,7 @@ def test_disk_loader_real_apex_schemas_and_tape_bbo_in_tmp_dir(tmp_path: Path) -
     assert set(panel.symbols) == {"BTC", "ETH"}
     assert panel.provenance["source"] == "REAL_ON_DISK_PARQUET_AND_TAPE"
     assert panel.provenance["tape_bbo_coins_found"] == 2
+    assert panel.provenance["tape_bbo_calibration_mode"] == "CAUSAL_EXPANDING_MEDIAN_BAR_GE_OBS_DATE"
     assert "apex_depth1_depth5_skew5" in panel.provenance["schema_variants_handled"]
     assert "explicit_bid_ask_depth" in panel.provenance["schema_variants_handled"]
     assert "hl_d1_ohlcv" in panel.provenance["schema_variants_handled"]
@@ -657,10 +658,203 @@ def test_disk_loader_real_apex_schemas_and_tape_bbo_in_tmp_dir(tmp_path: Path) -
     assert panel.series["BTC"].depth_age_days[1] == 0
     assert panel.series["BTC"].observed_tape_spread_bp == pytest.approx(1.0, rel=1e-2)
     assert panel.series["ETH"].observed_tape_spread_bp == pytest.approx(2.0, rel=1e-2)
+    # Bars BEFORE 2025-02-15 must NOT use future 1.0 bp BBO spread (must remain on conservative default 2.5 bp base!)
+    idx_obs = panel.dates.index("2025-02-15")
+    assert panel.series["BTC"].spread_bp[idx_obs - 1] > panel.series["BTC"].spread_bp[idx_obs] * 1.8
 
     sim = simulate_l2_depth_mm_engine(panel, L2DepthMMConfig(warmup_bars=15))
     assert sim["nav_conservation_residual_usd_str"] == "0.00"
     dumps_strict_json(sim)
+
+
+def test_causal_bbo_spread_calibration_never_broadcasts_future_bbo_backwards(tmp_path: Path) -> None:
+    pd = pytest.importorskip("pandas")
+
+    depth_dir = tmp_path / "data" / "depth"
+    ohlcv_dir = tmp_path / "data" / "universe_ohlcv"
+    hl_dir = tmp_path / "data" / "hl" / "d1"
+    for d in (depth_dir, ohlcv_dir, hl_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    idx_daily = pd.date_range("2025-01-01", periods=70, freq="D")
+    idx_5d = idx_daily[::5]
+
+    for sym, px0 in (("BTC", 60_000.0), ("ETH", 3_000.0)):
+        pd.DataFrame(
+            {"depth1": [1.5e8] * len(idx_5d), "depth5": [5.0e8] * len(idx_5d), "skew5": [0.15] * len(idx_5d)},
+            index=idx_5d,
+        ).to_parquet(depth_dir / f"{sym}USDT.parquet")
+        # Constant relative intraday range (2%) so spread_bp scales purely with base_sp_i
+        pd.DataFrame(
+            {
+                "open": [px0] * len(idx_daily),
+                "high": [px0 * 1.01] * len(idx_daily),
+                "low": [px0 * 0.99] * len(idx_daily),
+                "close": [px0] * len(idx_daily),
+                "volume": [20_000.0] * len(idx_daily),
+                "qvol": [1.2e9] * len(idx_daily),
+            },
+            index=idx_daily,
+        ).to_parquet(ohlcv_dir / f"{sym}USDT.parquet")
+        pd.DataFrame(
+            {"o": [px0] * len(idx_daily), "h": [px0 * 1.01] * len(idx_daily), "l": [px0 * 0.99] * len(idx_daily), "c": [px0] * len(idx_daily), "v": [10_000.0] * len(idx_daily)},
+            index=idx_daily,
+        ).to_parquet(hl_dir / f"{sym}.parquet")
+
+    # 1. Future BBO file AFTER panel end (2026-11-23) must NEVER leak into 2025 bars!
+    future_dir = tmp_path / "data" / "hl" / "tape" / "bbo" / "2026-11-23"
+    future_dir.mkdir(parents=True, exist_ok=True)
+    with gzip.open(future_dir / "01.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write("time,coin,bid,bid_sz,ask,ask_sz\n1795395824516,BTC,60000.0,1.0,60300.0,1.0\n")  # 50 bp spread!
+    p_fut_wide = load_l2_depth_mm_panel_from_disk(tmp_path, max_symbols=10, min_overlap_days=40)
+
+    with gzip.open(future_dir / "01.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write("time,coin,bid,bid_sz,ask,ask_sz\n1795395824516,BTC,60000.0,1.0,60003.0,1.0\n")  # 0.5 bp spread!
+    p_fut_tight = load_l2_depth_mm_panel_from_disk(tmp_path, max_symbols=10, min_overlap_days=40)
+
+    assert p_fut_wide.series["BTC"].observed_tape_spread_bp is None
+    assert p_fut_tight.series["BTC"].observed_tape_spread_bp is None
+    assert p_fut_wide.series["BTC"].spread_bp == p_fut_tight.series["BTC"].spread_bp
+    expected_default_sp = 2.5 * (0.75 + 12.0 * 0.02)
+    assert all(sp == pytest.approx(expected_default_sp, rel=1e-6) for sp in p_fut_wide.series["BTC"].spread_bp)
+
+    # 2. In-window BBO files on 2025-02-01 (day 31) and 2025-02-20 (day 50):
+    #    mutating the future 2025-02-20 file MUST NOT alter bars < 2025-02-20 spreads or simulated P&L!
+    d1_dir = tmp_path / "data" / "hl" / "tape" / "bbo" / "2025-02-01"
+    d2_dir = tmp_path / "data" / "hl" / "tape" / "bbo" / "2025-02-20"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+    d2_dir.mkdir(parents=True, exist_ok=True)
+    # 2025-02-01: BTC spread = 1.0 bp
+    with gzip.open(d1_dir / "00.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write("time,coin,bid,bid_sz,ask,ask_sz\n1738368000000,BTC,60000.0,1.0,60006.0,1.0\n")
+    # 2025-02-20 (run A): BTC spread = 5.0 bp -> causal expanding median on >= 2025-02-20 is median(1.0, 5.0) = 3.0 bp
+    with gzip.open(d2_dir / "00.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write("time,coin,bid,bid_sz,ask,ask_sz\n1740009600000,BTC,60000.0,1.0,60030.0,1.0\n")
+    p_a = load_l2_depth_mm_panel_from_disk(tmp_path, max_symbols=10, min_overlap_days=40)
+    sim_a = simulate_l2_depth_mm_engine(p_a, L2DepthMMConfig(warmup_bars=15))
+
+    # 2025-02-20 (run B): mutate future BBO file to 25.0 bp!
+    with gzip.open(d2_dir / "00.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write("time,coin,bid,bid_sz,ask,ask_sz\n1740009600000,BTC,60000.0,1.0,60150.0,1.0\n")
+    p_b = load_l2_depth_mm_panel_from_disk(tmp_path, max_symbols=10, min_overlap_days=40)
+    sim_b = simulate_l2_depth_mm_engine(p_b, L2DepthMMConfig(warmup_bars=15))
+
+    idx_d1 = p_a.dates.index("2025-02-01")
+    idx_d2 = p_a.dates.index("2025-02-20")
+    mult = 0.75 + 12.0 * 0.02
+
+    # Pre-observation bars (< 2025-02-01) stay strictly on uncalibrated conservative default (2.5 bp)
+    assert all(sp == pytest.approx(2.5 * mult, rel=1e-4) for sp in p_a.series["BTC"].spread_bp[:idx_d1])
+    # First causal window [2025-02-01 .. 2025-02-19] uses observed BBO spread (6 / 60003 * 10000 bp)
+    sp_d1_exact = (6.0 / 60003.0) * 10_000.0
+    sp_d2_a_exact = (30.0 / 60015.0) * 10_000.0
+    sp_d2_b_exact = (150.0 / 60075.0) * 10_000.0
+    assert all(sp == pytest.approx(sp_d1_exact * mult, rel=1e-6) for sp in p_a.series["BTC"].spread_bp[idx_d1:idx_d2])
+    # Second causal window [>= 2025-02-20] uses exact causal expanding median
+    assert p_a.series["BTC"].spread_bp[idx_d2] == pytest.approx(0.5 * (sp_d1_exact + sp_d2_a_exact) * mult, rel=1e-6)
+    assert p_b.series["BTC"].spread_bp[idx_d2] == pytest.approx(0.5 * (sp_d1_exact + sp_d2_b_exact) * mult, rel=1e-6)
+
+    # Bit-for-bit prefix invariance on ALL bars < 2025-02-20 (spreads, decisions, returns, NAV)!
+    assert p_a.series["BTC"].spread_bp[:idx_d2] == p_b.series["BTC"].spread_bp[:idx_d2]
+    assert sim_a["decision_fingerprints"][:idx_d2] == sim_b["decision_fingerprints"][:idx_d2]
+    assert sim_a["daily_net_returns"][:idx_d2] == sim_b["daily_net_returns"][:idx_d2]
+    assert sim_a["daily_nav_usd"][:idx_d2] == sim_b["daily_nav_usd"][:idx_d2]
+
+
+def test_house_mm_fill_realism_side_cap_price_touch_and_unmatched_inventory_mtm() -> None:
+    base = build_l2_depth_mm_fixture_panel(n_days=55, n_symbols=6, seed=77, include_vol_spikes=False)
+    cfg_s3_only = L2DepthMMConfig(
+        sleeve_weight_l2_imbalance=0.0,
+        sleeve_weight_maker_rebate=0.0,
+        sleeve_weight_intafaced_mm=1.0,
+        warmup_bars=20,
+        s3_enable_circuit_breaker=False,
+    )
+
+    # 1. No-touch panel: post-warmup bars have zero intraday range (open=high=low=close=prev_close),
+    #    strictly inside (bid_px, ask_px) -> ZERO fills and ZERO spread capture!
+    no_touch_series: Dict[str, SymbolDepthSeries] = {}
+    for sym, s in base.series.items():
+        o_l, h_l, l_l, c_l = list(s.open_px), list(s.high_px), list(s.low_px), list(s.close_px)
+        anchor = c_l[20]
+        for t in range(21, base.n_bars):
+            o_l[t] = anchor
+            h_l[t] = anchor
+            l_l[t] = anchor
+            c_l[t] = anchor
+        no_touch_series[sym] = SymbolDepthSeries(
+            symbol=s.symbol,
+            open_px=tuple(o_l),
+            high_px=tuple(h_l),
+            low_px=tuple(l_l),
+            close_px=tuple(c_l),
+            qvol_usd=s.qvol_usd,
+            bid_depth1_usd=s.bid_depth1_usd,
+            ask_depth1_usd=s.ask_depth1_usd,
+            bid_depth5_usd=s.bid_depth5_usd,
+            ask_depth5_usd=s.ask_depth5_usd,
+            spread_bp=s.spread_bp,
+            funding_daily=(0.0,) * base.n_bars,
+            depth_age_days=s.depth_age_days,
+            is_hl_listed=s.is_hl_listed,
+        )
+    no_touch_panel = L2DepthMMPanel(dates=base.dates, timestamps_ms=base.timestamps_ms, series=no_touch_series)
+    sim_nt = simulate_l2_depth_mm_engine(no_touch_panel, cfg_s3_only)
+    assert sim_nt["execution_stats"]["s3_no_touch_bars"] > 0
+    assert sim_nt["execution_stats"]["s3_bid_touches"] == 0
+    assert sim_nt["execution_stats"]["s3_ask_touches"] == 0
+    assert sim_nt["execution_stats"]["total_trades"] == 0
+    assert sim_nt["pnl_decomposition"]["gross_spread_capture_usd"] == 0.0
+    assert sim_nt["net_pnl_usd"] == 0.0
+
+    # 2. Bid-only single-sided touch panel: high == prev_close (< ask_px), low/close drop -4% (<= bid_px)
+    #    -> ZERO matched round-trip spread capture, explicit long inventory marked down to close!
+    bid_only_series: Dict[str, SymbolDepthSeries] = {}
+    for sym, s in base.series.items():
+        o_l, h_l, l_l, c_l = list(s.open_px), list(s.high_px), list(s.low_px), list(s.close_px)
+        cur = c_l[20]
+        for t in range(21, base.n_bars):
+            o_l[t] = cur
+            h_l[t] = cur  # strictly below ask_px!
+            c_l[t] = cur * 0.96
+            l_l[t] = cur * 0.955  # clearly touches bid_px!
+            cur = c_l[t]
+        bid_only_series[sym] = SymbolDepthSeries(
+            symbol=s.symbol,
+            open_px=tuple(o_l),
+            high_px=tuple(h_l),
+            low_px=tuple(l_l),
+            close_px=tuple(c_l),
+            qvol_usd=s.qvol_usd,
+            bid_depth1_usd=s.bid_depth1_usd,
+            ask_depth1_usd=s.ask_depth1_usd,
+            bid_depth5_usd=s.bid_depth5_usd,
+            ask_depth5_usd=s.ask_depth5_usd,
+            spread_bp=s.spread_bp,
+            funding_daily=(0.0,) * base.n_bars,
+            depth_age_days=s.depth_age_days,
+            is_hl_listed=s.is_hl_listed,
+        )
+    bid_only_panel = L2DepthMMPanel(dates=base.dates, timestamps_ms=base.timestamps_ms, series=bid_only_series)
+    sim_bo = simulate_l2_depth_mm_engine(bid_only_panel, cfg_s3_only)
+    assert sim_bo["execution_stats"]["s3_bid_touches"] > 0
+    assert sim_bo["execution_stats"]["s3_ask_touches"] == 0
+    assert sim_bo["execution_stats"]["s3_both_touches"] == 0
+    # Strict cap <= 1.00 * quoted_size (NEVER 135%!)
+    assert sim_bo["execution_stats"]["s3_max_side_fill_frac"] <= 1.0 + 1e-12
+    # ZERO matched round-trip spread capture when only one side touched!
+    assert sim_bo["pnl_decomposition"]["gross_spread_capture_usd"] == 0.0
+    # Unmatched bid fill creates directional long inventory marked down to bar close -> negative directional PnL!
+    assert sim_bo["execution_stats"]["max_observed_symbol_inventory"] > 0.0
+    assert sim_bo["pnl_decomposition"]["directional_alpha_pnl_usd"] < 0.0
+    assert sim_bo["nav_conservation_residual_usd_str"] == "0.00"
+
+    # 3. Normal two-sided fixture also strictly obeys <= 1.00 fill fraction cap
+    sim_norm = simulate_l2_depth_mm_engine(base, cfg_s3_only)
+    assert sim_norm["execution_stats"]["s3_max_side_fill_frac"] <= 1.0 + 1e-12
+    assert sim_norm["execution_stats"]["s3_both_touches"] > 0
+    assert sim_norm["pnl_decomposition"]["gross_spread_capture_usd"] > 0.0
+    assert sim_norm["nav_conservation_residual_usd_str"] == "0.00"
 
 
 def test_disk_loader_fails_closed_on_missing_directory(tmp_path: Path) -> None:
