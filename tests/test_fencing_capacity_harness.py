@@ -1315,3 +1315,66 @@ def test_audit_b4_bug10_quarantined_legacy_entry_never_blocks_unrelated_authoriz
     )
     assert res_eth_same_cycle.accepted is True
     assert res_eth_same_cycle.status == "ACCEPTED_PAPER_SHADOW"
+
+    # Audit B6 #10: Venue-specific quote rules (Hyperliquid keeps USDC in BTCUSDC) + unbounded suffix stripping!
+    hl_btcusdc_entry = LogicalIntentJournalEntry(
+        logical_order_id="0x" + "1" * 32,
+        cloid="0x" + "a" * 32,
+        book_id="stack_core",
+        cycle_tag="cycle-b6-quote",
+        leg_id="",
+        symbol="BTCUSDC-PERP-PERP",
+        side="sell",
+        notional_usd=Decimal("4000.00"),
+        intent="flatten",
+        is_reduction=True,
+        leader_id="primary-old",
+        fencing_token=1,
+        status="UNCERTAIN",
+        recorded_at_ms=t0,
+        updated_at_ms=t0 + 100,
+        reason="LEGACY_HL_BTCUSDC",
+    )
+    b3 = FencedExecutionBoundary(intent_journal=[hl_btcusdc_entry], live=False)
+    b3.grant_lease(leader_id="standby-live", fencing_token=2, issued_at_ms=t0 + ttl + 100, lease_expiry_ms=t0 + 2 * ttl + 100)
+    # Matching Hyperliquid BTCUSDC retry MUST be quarantined
+    r_btcusdc = b3.submit_order(
+        FencedOrderRequest("standby-live", 2, "BTCUSDC", "SELL", Decimal("4000.00"), "FLATTEN", cycle_tag="cycle-b6-quote", book_id="stack_core"),
+        now_ms=t0 + ttl + 300,
+    )
+    assert r_btcusdc.accepted is False
+    assert r_btcusdc.reason == "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED"
+    # Unrelated Hyperliquid BTC flatten MUST succeed!
+    r_btc_unrel = b3.submit_order(
+        FencedOrderRequest("standby-live", 2, "BTC", "SELL", Decimal("4000.00"), "FLATTEN", cycle_tag="cycle-b6-quote", book_id="stack_core"),
+        now_ms=t0 + ttl + 350,
+    )
+    assert r_btc_unrel.accepted is True
+
+    # Six stacked `-PERP` suffixes MUST stabilize to BTC and quarantine the BTC retry!
+    six_perp = LogicalIntentJournalEntry(
+        logical_order_id="0x" + "b" * 32,
+        cloid="0x" + "c" * 32,
+        book_id="stack_core",
+        cycle_tag="cycle-b6-six",
+        leg_id="",
+        symbol="BTC-PERP-PERP-PERP-PERP-PERP-PERP",
+        side="sell",
+        notional_usd=Decimal("4000.00"),
+        intent="flatten",
+        is_reduction=True,
+        leader_id="primary-old",
+        fencing_token=1,
+        status="UNCERTAIN",
+        recorded_at_ms=t0,
+        updated_at_ms=t0 + 100,
+        reason="LEGACY_SIX_PERP",
+    )
+    b4 = FencedExecutionBoundary(intent_journal=[six_perp], live=False)
+    b4.grant_lease(leader_id="standby-live", fencing_token=2, issued_at_ms=t0 + ttl + 100, lease_expiry_ms=t0 + 2 * ttl + 100)
+    r_six = b4.submit_order(
+        FencedOrderRequest("standby-live", 2, "BTC", "SELL", Decimal("4000.00"), "FLATTEN", cycle_tag="cycle-b6-six", book_id="stack_core"),
+        now_ms=t0 + ttl + 300,
+    )
+    assert r_six.accepted is False
+    assert r_six.reason == "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED"

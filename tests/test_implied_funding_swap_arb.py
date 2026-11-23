@@ -991,3 +991,31 @@ def test_audit_a3_h7_bound_expiry_retained_while_flat_and_cutoff_applied_at_deci
     assert sigs_3[-1].target_weight == 0.0
     sim_3 = ifsa.simulate_implied_funding_arb(bars_case3, starting_capital_usd=200_000.0)
     assert sim_3["contract_notional_series"][-1] == 0.0
+
+    # Case 4 (Audit A5 H7): Numbered market ID roll (`-C1` -> `-C2`) at bound expiry with omitted
+    # maturity_ts_ms=None MUST reject (requires explicit later maturity_ts_ms > bound_expiry)!
+    c1_bars = [
+        ifsa.ImpliedFundingBar(**{**b.to_dict(), "market_id": "BOROS-ETH-A5-C1"})
+        for b in bars_case1
+    ]
+    c2_omitted = ifsa.ImpliedFundingBar(
+        **{
+            **_make_bar(fixed_maturity, fixed_maturity + 100, 0.80, 30.0, None).to_dict(),
+            "market_id": "BOROS-ETH-A5-C2",
+        }
+    )
+    sigs_4 = ifsa.score_implied_funding_arb_causal(c1_bars + [c2_omitted])
+    assert sigs_4[-1].action == "REJECT_CONTRACT_MISMATCH"
+    assert sigs_4[-1].target_weight == 0.0
+    sim_4 = ifsa.simulate_implied_funding_arb(c1_bars + [c2_omitted], starting_capital_usd=200_000.0)
+    assert sim_4["contract_notional_series"][-1] == 0.0
+
+    # Explicit later maturity on `-C2` at bound expiry IS a legitimate roll!
+    c2_explicit = ifsa.ImpliedFundingBar(
+        **{
+            **_make_bar(fixed_maturity, fixed_maturity + 100, 0.80, 30.0, fixed_maturity + 30 * day_ms).to_dict(),
+            "market_id": "BOROS-ETH-A5-C2",
+        }
+    )
+    sigs_4_ok = ifsa.score_implied_funding_arb_causal(c1_bars + [c2_explicit])
+    assert not sigs_4_ok[-1].action.startswith("REJECT_")

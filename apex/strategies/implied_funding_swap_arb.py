@@ -1112,6 +1112,7 @@ def _check_contract_alignment(
     open_contract_id: Optional[_ContractIdentity],
     prev_dtm: Optional[float],
     effective_dtm: Optional[float] = None,
+    active_bound_expiry: Optional[int] = None,
 ) -> Tuple[Optional[str], bool]:
     """Validate single-market series & open-contract identity alignment.
 
@@ -1124,22 +1125,41 @@ def _check_contract_alignment(
         return ("REJECT_MARKET_MISMATCH", False)
 
     cur_dtm = float(effective_dtm) if effective_dtm is not None else float(bar.days_to_maturity)
+    prior_expired_by_clock = (
+        active_bound_expiry is not None and int(bar.event_ts_ms) >= active_bound_expiry
+    )
     is_forward_roll = (
         prev_dtm is not None
-        and prev_dtm <= 1.0 + 1.0e-6
+        and (prev_dtm <= 1.0 + 1.0e-6 or prior_expired_by_clock)
         and cur_dtm > prev_dtm + 1.0
     )
 
     if open_contract_id is not None:
         if cid.matches_contract(open_contract_id):
             return (None, False)
-        # Allow roll ONLY if the open contract genuinely expired in calendar time!
-        if is_forward_roll and int(bar.event_ts_ms) >= open_contract_id.maturity_ts_ms:
+        # Allow roll ONLY if the open contract genuinely expired in calendar time, AND
+        # when an explicit expiry was bound, require an explicit later maturity_ts_ms!
+        prior_exp = (
+            max(open_contract_id.maturity_ts_ms, active_bound_expiry)
+            if active_bound_expiry is not None
+            else open_contract_id.maturity_ts_ms
+        )
+        if is_forward_roll and int(bar.event_ts_ms) >= prior_exp:
+            if open_contract_id.maturity_explicit or active_bound_expiry is not None:
+                if bar.maturity_ts_ms is None or int(cid.maturity_ts_ms) <= prior_exp:
+                    return ("REJECT_CONTRACT_MISMATCH", False)
             return (None, True)
         return ("REJECT_CONTRACT_MISMATCH", False)
 
     if active_market_id is not None and cid.market_id != active_market_id:
         if is_forward_roll:
+            if active_bound_expiry is not None:
+                if (
+                    bar.maturity_ts_ms is None
+                    or int(bar.event_ts_ms) < active_bound_expiry
+                    or int(cid.maturity_ts_ms) <= active_bound_expiry
+                ):
+                    return ("REJECT_CONTRACT_MISMATCH", False)
             return (None, True)
         return ("REJECT_CONTRACT_MISMATCH", False)
 
@@ -1287,6 +1307,7 @@ def score_implied_funding_arb_causal(
     prev_event_ts_by_contract: Dict[Tuple[str, str, str, str, str, int], int] = {}
     seen_settlements_by_contract: Dict[Tuple[str, str, str, str, str, int], set] = {}
     bound_expiry_by_market: Dict[Tuple[str, str, str, str, str], int] = {}
+    active_bound_expiry: Optional[int] = None
     active_series_family: Optional[Tuple[str, str, str, str, str]] = None
     active_market_id: Optional[str] = None
     open_contract_id: Optional[_ContractIdentity] = None
@@ -1357,6 +1378,7 @@ def score_implied_funding_arb_causal(
             open_contract_id=open_contract_id,
             prev_dtm=prev_dtm,
             effective_dtm=eff_dtm,
+            active_bound_expiry=active_bound_expiry,
         )
         if align_err is not None:
             # H7 fail-closed: foreign market / mismatched contract identity MUST NOT update
@@ -1370,6 +1392,7 @@ def score_implied_funding_arb_causal(
             active_market_id = cid.market_id
         if resolved_bound_mat is not None and market_key is not None:
             bound_expiry_by_market[market_key] = resolved_bound_mat
+            active_bound_expiry = resolved_bound_mat
 
         # Reset lock-in state cleanly ONLY on a legitimate post-expiry maturity roll
         if is_valid_roll:
@@ -1982,6 +2005,7 @@ def simulate_implied_funding_arb(
     active_market_id: Optional[str] = None
     open_contract_id: Optional[_ContractIdentity] = None
     bound_expiry_by_market_sim: Dict[Tuple[str, str, str, str, str], int] = {}
+    active_bound_expiry_sim: Optional[int] = None
     seen_settlements_by_contract: Dict[Tuple[str, str, str, str, str, int], set] = {}
     contract_notional = 0.0
     held_w = 0.0
@@ -2081,6 +2105,7 @@ def simulate_implied_funding_arb(
                         open_contract_id=open_contract_id if held_notional > 1.0e-9 else None,
                         prev_dtm=last_valid_eff_dtm,
                         effective_dtm=eff_dtm_sim,
+                        active_bound_expiry=active_bound_expiry_sim,
                     )
                     if align_err_sim is not None:
                         sim_reject_reason = align_err_sim
@@ -2113,6 +2138,7 @@ def simulate_implied_funding_arb(
             active_market_id = cid.market_id
         if resolved_bound_sim is not None and sim_market_key is not None:
             bound_expiry_by_market_sim[sim_market_key] = resolved_bound_sim
+            active_bound_expiry_sim = resolved_bound_sim
         seen_settlements_by_contract.setdefault(cid.settlement_key(), set()).add(bar.event_ts_ms)
 
         spot_ret_t = float(bar.spot_return) if _is_finite_real(bar.spot_return) else 0.0

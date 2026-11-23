@@ -1754,8 +1754,9 @@ class FencedExecutionBoundary:
         if order.logical_order_id != canonical_lid:
             return "LOGICAL_ORDER_ID_MISMATCH", existing, canonical_lid
 
-        def _recover_legacy_market_id(raw_sym: str) -> Optional[str]:
-            """Best-effort market-identity recovery for malformed legacy symbols (e.g. BTC-PERP-PERP -> BTC)."""
+        def _recover_legacy_market_id(raw_sym: str, *, venue: str) -> Optional[str]:
+            """Venue-aware market-identity recovery for malformed legacy symbols until stable."""
+            norm_v = venue.strip().lower()
             s = raw_sym.strip()
             if not s or any(ch.isspace() for ch in s):
                 return None
@@ -1774,32 +1775,30 @@ class FencedExecutionBoundary:
                 parts = pair_part.split("/")
                 if len(parts) != 2 or not parts[0] or not parts[1]:
                     return None
-                base_p, quote_p = parts[0], parts[1]
-                for _ in range(4):
+                base_p, quote_p = parts[0].strip("-_"), parts[1].strip("-_")
+                while True:
                     changed = False
                     for suf in (*_DELIMITED_SYMBOL_SUFFIXES, "-SWAP", "_SWAP"):
                         if base_p.endswith(suf) and len(base_p) > len(suf):
-                            base_p = base_p[: -len(suf)]
+                            base_p = base_p[: -len(suf)].strip("-_")
                             changed = True
                         if quote_p.endswith(suf) and len(quote_p) > len(suf):
-                            quote_p = quote_p[: -len(suf)]
+                            quote_p = quote_p[: -len(suf)].strip("-_")
                             changed = True
-                    base_p = base_p.strip("-_")
-                    quote_p = quote_p.strip("-_")
                     if not changed:
                         break
                 if not base_p or not quote_p:
                     return None
                 return base_p if quote_p in _QUOTE_CURRENCIES else f"{base_p}/{quote_p}"
             cur = upper_s.strip("-_")
-            for _ in range(5):
+            while True:
                 changed = False
                 for suf in (*_DELIMITED_SYMBOL_SUFFIXES, "-SWAP", "_SWAP"):
                     if cur.endswith(suf) and len(cur) > len(suf):
                         cur = cur[: -len(suf)].strip("-_")
                         changed = True
                         break
-                if not changed:
+                if not changed and norm_v in _CONCAT_QUOTE_VENUES:
                     for suf in _CONCAT_QUOTE_SUFFIXES:
                         if cur.endswith(suf) and len(cur) > len(suf):
                             cur = cur[: -len(suf)].strip("-_")
@@ -1814,8 +1813,7 @@ class FencedExecutionBoundary:
             if not order.is_reduction:
                 return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", quarantined[0], canonical_lid
             # Risk reductions (FLATTEN / REDUCE) are NEVER blocked by unrelated quarantined entries;
-            # normalize legacy fields & recover underlying market identity so matching retries are
-            # quarantined while unrelated reductions in the same book/cycle still proceed!
+            # normalize legacy fields & recover underlying venue-aware market identity until stable!
             ord_book = order.book_id.strip()
             ord_cycle = order.cycle_tag.strip()
             ord_leg = order.leg_id.strip()
@@ -1825,7 +1823,7 @@ class FencedExecutionBoundary:
             for q_entry in quarantined:
                 if q_entry.cloid == order.cloid:
                     return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", q_entry, canonical_lid
-                q_sym_rec = _recover_legacy_market_id(q_entry.symbol)
+                q_sym_rec = _recover_legacy_market_id(q_entry.symbol, venue=order.venue)
                 market_may_match = (q_sym_rec is None) or (q_sym_rec == ord_sym)
                 if (
                     market_may_match
