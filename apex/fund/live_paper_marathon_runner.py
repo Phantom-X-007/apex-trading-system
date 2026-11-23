@@ -1024,10 +1024,9 @@ def _filter_snapshot_as_of(
     )
     for coin in all_coin_keys:
         c_up = str(coin).strip().upper()
-        if coin_filter is not None and c_up not in coin_filter:
-            continue
+        in_entry_universe = (coin_filter is None) or (c_up in coin_filter)
         c_bars_raw = snapshot.ohlcv.get(coin) or {}
-        c_bars = {d: dict(v) for d, v in c_bars_raw.items() if d in keep_dates}
+        c_bars = {d: dict(v) for d, v in c_bars_raw.items() if d in keep_dates} if in_entry_universe else {}
         c_f_sum = {
             d: float(v) for d, v in (snapshot.funding_sum.get(coin) or {}).items() if d in keep_dates
         }
@@ -1223,13 +1222,11 @@ def _parse_synthetic_bars_snapshot(
             funding_sum[coin] = coin_f_sum
             funding_hourly_mean[coin] = coin_f_mean
 
-    # Preserve external funding entries for held/delisted coins missing OHLCV entirely
+    # Preserve external funding entries for held/delisted coins even when outside `coins` entry universe
     if isinstance(ext_funding, Mapping):
         for raw_fc in sorted(ext_funding.keys(), key=lambda x: str(x)):
             coin = str(raw_fc).strip().upper()
             if not coin or coin in funding_sum:
-                continue
-            if coin_filter is not None and coin not in coin_filter:
                 continue
             fmap = ext_funding[raw_fc]
             if not isinstance(fmap, Mapping):
@@ -1342,6 +1339,7 @@ def load_real_hl_market_snapshot(
     synthetic_bars: Optional[Union[HLMarketSnapshot, Mapping[str, Any]]] = None,
     include_hl_shadow: bool = True,
     max_coins: Optional[int] = None,
+    held_coins: Optional[Sequence[str]] = None,
 ) -> HLMarketSnapshot:
     """Strictly read-only loader for real PC `data/hl` parquets with pure-dict fallback.
 
@@ -1480,15 +1478,24 @@ def load_real_hl_market_snapshot(
         if opt_dir.exists() or _is_symlink_or_reparse(opt_dir):
             _assert_contained_regular_path(root_path, opt_dir, allow_missing=False, allow_dir=True)
 
-    # Finding M1: Discover funding parquet files independently of daily candle files so
-    # held coins lacking a d1 candle still settle funding while staying out of `ohlcv`/`coins`.
+    # Finding M1: Discover funding parquet files independently of daily candle files AND
+    # independently of the `coins` entry-universe filter so held funding-only coins settle
+    # funding accurately while staying strictly out of `ohlcv` and entry `coins`.
+    held_filter = (
+        {str(c).strip().upper() for c in held_coins if str(c).strip()}
+        if held_coins is not None
+        else None
+    )
+    funding_allowed: Optional[set[str]] = None
+    if wanted_filter is not None and held_filter is not None:
+        funding_allowed = wanted_filter | held_filter
     funding_sources: Dict[str, List[Path]] = {}
     for f_dir in (funding_dir, live_funding_dir):
         if not f_dir.is_dir():
             continue
         for p_f in sorted(f_dir.glob("*.parquet")):
             c_key = p_f.stem.upper()
-            if wanted_filter is not None and c_key not in wanted_filter:
+            if funding_allowed is not None and c_key not in funding_allowed:
                 continue
             if _is_forbidden_secret_path(p_f):
                 continue
@@ -3913,6 +3920,21 @@ def run_marathon_backfill(
         _parse_utc_datetime(as_of_utc, "as_of_utc") if as_of_utc is not None else _utc_now()
     )
 
+    runner = LivePaperMarathonRunner(
+        state_dir=resolved_dir,
+        tiers=tiers,
+        exec_config=exec_config,
+        live=False,
+    )
+    held_symbols = sorted(
+        {
+            c
+            for bk in runner._books.values()
+            for c, qty in bk.positions_qty.items()
+            if qty != Decimal("0")
+        }
+    )
+
     if snapshot is not None:
         snap = _filter_snapshot_as_of(snapshot, as_of_dt=effective_as_of, coins=coins)
     else:
@@ -3922,14 +3944,8 @@ def run_marathon_backfill(
             max_bars=None,
             as_of_utc=effective_as_of,
             synthetic_bars=synthetic_bars,
+            held_coins=held_symbols if held_symbols else None,
         )
-
-    runner = LivePaperMarathonRunner(
-        state_dir=resolved_dir,
-        tiers=tiers,
-        exec_config=exec_config,
-        live=False,
-    )
 
     if not snap.available or snap.n_bars == 0:
         summary = runner.build_summary(status="NO_MARKET_DATA_FAIL_CLOSED")
@@ -4008,6 +4024,21 @@ def run_marathon_tick(
         else (as_of_utc is not None or (snapshot is None and synthetic_bars is None))
     )
 
+    runner = LivePaperMarathonRunner(
+        state_dir=resolved_dir,
+        tiers=tiers,
+        exec_config=exec_config,
+        live=False,
+    )
+    held_symbols = sorted(
+        {
+            c
+            for bk in runner._books.values()
+            for c, qty in bk.positions_qty.items()
+            if qty != Decimal("0")
+        }
+    )
+
     requested_bar_date: Optional[str] = None
     if snapshot is not None:
         if bar_idx is not None and snapshot.available and snapshot.n_bars > 0:
@@ -4028,14 +4059,8 @@ def run_marathon_tick(
             max_bars=None,
             as_of_utc=effective_as_of,
             synthetic_bars=synthetic_bars,
+            held_coins=held_symbols if held_symbols else None,
         )
-
-    runner = LivePaperMarathonRunner(
-        state_dir=resolved_dir,
-        tiers=tiers,
-        exec_config=exec_config,
-        live=False,
-    )
 
     if not snap.available or snap.n_bars == 0:
         summary = runner.build_summary(status="NO_MARKET_DATA_FAIL_CLOSED")

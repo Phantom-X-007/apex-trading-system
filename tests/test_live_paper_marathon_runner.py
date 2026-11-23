@@ -1712,3 +1712,32 @@ def test_audit_a3_m1_parquet_loader_discovers_funding_only_coins_outside_entry_u
     assert Decimal(t_rec["end_nav_usd_dec"]) == Decimal("199950.00000000")
     assert abs(t_rec["equity_conservation_residual_usd"]) <= 1e-8
     assert t_rec["nav_provisional"] is True
+
+    # Audit A4 M1: Explicit entry-universe restriction `coins=["BTC"]` MUST STILL preserve funding
+    # for held funding-only coin FUNDONLY while keeping `snap_filtered.coins == ("BTC",)`!
+    snap_restricted = lpmr.load_real_hl_market_snapshot(
+        root=pq_root,
+        coins=["BTC"],
+        held_coins=["FUNDONLY"],
+        as_of_utc="2026-06-10T00:00:00Z",
+        include_hl_shadow=False,
+    )
+    assert snap_restricted.coins == ("BTC",)
+    assert "FUNDONLY" not in snap_restricted.ohlcv
+    assert "FUNDONLY" in snap_restricted.funding_sum
+
+    snap_restricted_no_hint = lpmr.load_real_hl_market_snapshot(
+        root=pq_root,
+        coins=["BTC"],
+        as_of_utc="2026-06-10T00:00:00Z",
+        include_hl_shadow=False,
+    )
+    assert snap_restricted_no_hint.coins == ("BTC",)
+    assert "FUNDONLY" not in snap_restricted_no_hint.ohlcv
+    assert "FUNDONLY" in snap_restricted_no_hint.funding_sum
+
+    runner2 = lpmr.LivePaperMarathonRunner(state_dir=tmp_path / "state_a4_m1", tiers=(tier,), live=False)
+    runner2._books[tier.tier_id].positions_qty = {"FUNDONLY": Decimal("100")}
+    runner2._books[tier.tier_id].last_prices = {"FUNDONLY": Decimal("100.00000000")}
+    rec2 = runner2.process_bar(snap_restricted_no_hint, bar_idx=0, as_of_utc="2026-06-10T00:00:00Z", live=False)
+    assert Decimal(str(rec2["tiers"][tier.tier_id]["funding_carry_usd"])) == Decimal("-50.0")

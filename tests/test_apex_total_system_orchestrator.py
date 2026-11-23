@@ -1959,6 +1959,27 @@ def test_audit_a3_h13_sub_6dp_fraction_mutation_fails_digest_and_float_expiry_al
     assert bad_e == []
     assert any("proof_expires_ts_ms" in r for r in bad_e_reasons)
 
+    # Audit A4 H13: Sub-1e-12 float mutation (0.0 -> 5e-16) MUST invalidate digest (zero JSON sanitizer collapse!)
+    zero_fin_proof = atso.build_verified_venue_margin_offset_proof(
+        proof_id="proof-a4-h13-zero",
+        account_id="acct-intafaced-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-long-2",
+        short_position_id="pos-short-2",
+        verified_matched_notional_frac=0.10,
+        verified_financing_offset_fraction=0.0,
+        proof_as_of_ts_ms=dec_ts - 1_000,
+        proof_expires_ts_ms=dec_ts + 60_000,
+    )
+    tampered_tiny = dict(zero_fin_proof, verified_financing_offset_fraction=5e-16)
+    bad_tiny, bad_tiny_reasons = atso._validate_margin_offset_proof_bundle(
+        unit_w, [tampered_tiny], decision_ts_ms=dec_ts
+    )
+    assert bad_tiny == []
+    assert any("attestation_sha256_mismatch" in r for r in bad_tiny_reasons)
+
 
 def test_audit_a3_h14_walk_forward_propagates_malformed_settled_funding_cashflows() -> None:
     """Audit A3 H14: Walk-forward MUST propagate malformed settled_funding_cashflows to fail-closed validation."""

@@ -1994,22 +1994,27 @@ def compute_margin_offset_proof_digest(proof: Mapping[str, Any]) -> str:
     if not _is_finite_number(fin_raw):
         raise ValueError(f"invalid verified_financing_offset_fraction: {fin_raw!r}")
 
-    canonical = dumps_strict_json({
-        "schema": schema_val,
-        "proof_id": str(proof["proof_id"]).strip(),
-        "account_id": str(proof["account_id"]).strip(),
-        "venue": str(proof["venue"]).strip(),
-        "long_pillar_id": str(proof["long_pillar_id"]).strip(),
-        "short_pillar_id": str(proof["short_pillar_id"]).strip(),
-        "long_position_id": str(proof["long_position_id"]).strip(),
-        "short_position_id": str(proof["short_position_id"]).strip(),
-        "verified_matched_notional_frac": _canonical_proof_float(matched_raw),
-        "verified_financing_offset_fraction": _canonical_proof_float(fin_raw),
-        "proof_as_of_ts_ms": int(as_of_raw),
-        "proof_expires_ts_ms": None if exp_raw is None else int(exp_raw),
-        "venue_margin_engine_verified": bool(proof["venue_margin_engine_verified"]),
-        "verified": bool(proof.get("verified", False)),
-    })
+    canonical = json.dumps(
+        {
+            "schema": schema_val,
+            "proof_id": str(proof["proof_id"]).strip(),
+            "account_id": str(proof["account_id"]).strip(),
+            "venue": str(proof["venue"]).strip(),
+            "long_pillar_id": str(proof["long_pillar_id"]).strip(),
+            "short_pillar_id": str(proof["short_pillar_id"]).strip(),
+            "long_position_id": str(proof["long_position_id"]).strip(),
+            "short_position_id": str(proof["short_position_id"]).strip(),
+            "verified_matched_notional_frac": _canonical_proof_float(matched_raw),
+            "verified_financing_offset_fraction": _canonical_proof_float(fin_raw),
+            "proof_as_of_ts_ms": int(as_of_raw),
+            "proof_expires_ts_ms": None if exp_raw is None else int(exp_raw),
+            "venue_margin_engine_verified": bool(proof["venue_margin_engine_verified"]),
+            "verified": bool(proof.get("verified", False)),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -2067,15 +2072,15 @@ def build_verified_venue_margin_offset_proof(
         "short_pillar_id": short_pillar_id,
         "long_position_id": long_position_id.strip(),
         "short_position_id": short_position_id.strip(),
-        "verified_matched_notional_frac": _clean_float(float(verified_matched_notional_frac), 6),
-        "verified_financing_offset_fraction": _clean_float(float(verified_financing_offset_fraction), 6),
+        "verified_matched_notional_frac": _canonical_proof_float(verified_matched_notional_frac),
+        "verified_financing_offset_fraction": _canonical_proof_float(verified_financing_offset_fraction),
         "proof_as_of_ts_ms": int(proof_as_of_ts_ms),
         "proof_expires_ts_ms": None if proof_expires_ts_ms is None else int(proof_expires_ts_ms),
         "venue_margin_engine_verified": bool(venue_margin_engine_verified),
         "verified": bool(verified),
     }
     proof["attestation_sha256"] = compute_margin_offset_proof_digest(proof)
-    return to_json_safe(proof)
+    return proof
 
 
 def _is_hex_sha256(val: Any) -> bool:

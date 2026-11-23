@@ -984,8 +984,9 @@ def _resolve_effective_dtm_days(
             if not (bar.event_ts_ms >= bound_maturity_ts_ms and explicit_mat > bound_maturity_ts_ms):
                 return (None, "REJECT_CONTRACT_MISMATCH", None)
         bound_mat_ts = explicit_mat
-    elif bound_maturity_ts_ms is not None and bar.event_ts_ms < bound_maturity_ts_ms:
-        # Retain previously bound expiry across observations (including while flat!).
+    elif bound_maturity_ts_ms is not None:
+        # Retain previously bound expiry across observations (even while flat and at/past expiry!)
+        # until an EXPLICIT valid later maturity_ts_ms establishes a legitimate roll.
         bound_mat_ts = int(bound_maturity_ts_ms)
     elif cid is not None and cid.maturity_explicit:
         bound_mat_ts = int(cid.maturity_ts_ms)
@@ -1309,7 +1310,7 @@ def score_implied_funding_arb_causal(
             else None
         )
         prior_bound_mat = bound_expiry_by_market.get(market_key) if market_key is not None else None
-        if cid_pre is not None and not cid_pre.maturity_explicit and prior_bound_mat is not None and isinstance(bar.event_ts_ms, int) and not isinstance(bar.event_ts_ms, bool) and bar.event_ts_ms < prior_bound_mat:
+        if cid_pre is not None and not cid_pre.maturity_explicit and prior_bound_mat is not None:
             cid_pre = _ContractIdentity(
                 venue=cid_pre.venue,
                 protocol=cid_pre.protocol,
@@ -2044,7 +2045,7 @@ def simulate_implied_funding_arb(
             if sim_market_key is not None
             else None
         )
-        if cid is not None and not cid.maturity_explicit and prior_bound_sim is not None and isinstance(bar.event_ts_ms, int) and not isinstance(bar.event_ts_ms, bool) and bar.event_ts_ms < prior_bound_sim:
+        if cid is not None and not cid.maturity_explicit and prior_bound_sim is not None:
             cid = _ContractIdentity(
                 venue=cid.venue,
                 protocol=cid.protocol,

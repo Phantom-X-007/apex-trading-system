@@ -982,3 +982,12 @@ def test_audit_a3_h7_bound_expiry_retained_while_flat_and_cutoff_applied_at_deci
     assert sigs_2[-1].target_weight == 0.0
     sim_2 = ifsa.simulate_implied_funding_arb(bars_case2, starting_capital_usd=200_000.0)
     assert sim_2["contract_notional_series"][-1] == 0.0
+
+    # Case 3 (Audit A4 H7): At exact bound expiry, omitting maturity_ts_ms=None with days_to_maturity=30
+    # and implied_apr=0.80 MUST NOT establish an implicit roll -> REJECT_CONTRACT_MISMATCH, $0 opened!
+    bars_case3 = list(bars_case1) + [_make_bar(fixed_maturity, fixed_maturity + 100, 0.80, 30.0, None)]
+    sigs_3 = ifsa.score_implied_funding_arb_causal(bars_case3)
+    assert sigs_3[-1].action == "REJECT_CONTRACT_MISMATCH"
+    assert sigs_3[-1].target_weight == 0.0
+    sim_3 = ifsa.simulate_implied_funding_arb(bars_case3, starting_capital_usd=200_000.0)
+    assert sim_3["contract_notional_series"][-1] == 0.0
