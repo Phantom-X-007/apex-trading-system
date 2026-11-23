@@ -124,6 +124,8 @@ BAK_TRIP_STICKY = False
 # Across midnight with the PC on, the last reading is minutes old, so a normal day change adds nothing. A transfer after the last reading
 # moves it (risk_guardrails.adjust_risk_for_transfers, with TRANSFER_ADJUST). Every runner whose limits go through hl_core_exec.cycle and
 # watch: the mainnet pilot (10 % / 3 %), the testnet copies and the paper stack runners (their own day limits).
+# It acts only with TRANSFER_ADJUST on as well: without it a withdrawal made while the PC was off reads as a loss across the gap and trips
+# the book (review of #122, 2026-11-23).
 DAY_STOP_ACROSS_GAP = False
 DAY_GAP_MAX_H = 24.0
 

@@ -203,6 +203,8 @@ def _gap_loss(equity: float, st: dict, day: str, at) -> Optional[Tuple[float, fl
     """oms_switches.DAY_STOP_ACROSS_GAP: on the first reading of a new UTC day, the loss since the last reading and the hours since it, when
     that reading is less than DAY_GAP_MAX_H old. None otherwise: the same day, no reading kept, an unreadable one, or a clock that went back."""
     from . import oms_switches as sw
+    if not sw.TRANSFER_ADJUST:                       # without it a withdrawal during the gap reads as a loss (review, 2026-11-23)
+        return None
     if st.get("day") in (None, day):
         return None
     try:

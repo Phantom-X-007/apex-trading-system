@@ -45,6 +45,7 @@ def halt(v, st, now, **k):
 @pytest.fixture(autouse=True)
 def _here(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sw, "TRANSFER_ADJUST", True)     # the gap rule acts only with transfers adjusted (review of #122)
 
 
 def test_the_switch_ships_off():
@@ -170,3 +171,14 @@ def test_without_a_last_reading_adjust_is_unchanged():
     wd = [{"time": _ms(LAST_22), "hash": "0xw", "delta": {"type": "withdraw", "usdc": "500"}}]
     out, _, _ = adjust_risk_for_transfers(st, wd, last_transfer_ms=0, day_start_ms=_ms(LAST_22.floor("D")))
     assert out == {"peak": 4500.0, "day": "2026-11-22", "day_start": 4500.0, "transfer_hashes": ["0xw"]}
+
+
+def test_on_without_transfer_adjust_the_gap_rule_does_nothing(monkeypatch):
+    """Review of #122: with TRANSFER_ADJUST off a $250 withdrawal while the PC was off would read as a 5 % loss across the gap and trip
+    the whole book. The rule therefore acts only with TRANSFER_ADJUST on; without it the day stop is as it was."""
+    monkeypatch.setattr(sw, "DAY_STOP_ACROSS_GAP", True)
+    monkeypatch.setattr(sw, "TRANSFER_ADJUST", False)
+    st: dict = {}
+    assert halt(Fake(5000.0), st, LAST_22) is None
+    assert halt(Fake(4750.0), st, FIRST_23) is None and not st.get("tripped")
+    assert st["day"] == "2026-11-23" and st["day_start"] == 4750.0
