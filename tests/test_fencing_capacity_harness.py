@@ -1266,3 +1266,52 @@ def test_audit_b4_bug10_quarantined_legacy_entry_never_blocks_unrelated_authoriz
     )
     assert res_flatten.accepted is True
     assert res_flatten.status == "ACCEPTED_PAPER_SHADOW"
+
+    # Audit B5 #10: Lowercase legacy UNCERTAIN BTC-PERP-PERP flatten blocks matching BTC retry
+    # while allowing an unrelated ETH flatten with IDENTICAL book/cycle/side/size!
+    lc_btc_flatten = LogicalIntentJournalEntry(
+        logical_order_id="0x" + "3" * 32,
+        cloid="0x" + "2" * 32,
+        book_id="stack_core",
+        cycle_tag="cycle-b5-shared",
+        leg_id="",
+        symbol="BTC-PERP-PERP",
+        side="sell",
+        notional_usd=Decimal("4000.00"),
+        intent="flatten",
+        is_reduction=True,
+        leader_id="primary-old",
+        fencing_token=1,
+        status="UNCERTAIN",
+        recorded_at_ms=t0,
+        updated_at_ms=t0 + 100,
+        reason="LEGACY_LOWERCASE_FLATTEN",
+    )
+    b2 = FencedExecutionBoundary(intent_journal=[lc_btc_flatten], live=False)
+    b2.grant_lease(
+        leader_id="standby-live",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl + 100,
+        lease_expiry_ms=t0 + 2 * ttl + 100,
+    )
+    # Matching BTC flatten retry MUST be quarantined!
+    res_btc_retry = b2.submit_order(
+        FencedOrderRequest(
+            "standby-live", 2, "BTC", "SELL", Decimal("4000.00"), "FLATTEN",
+            cycle_tag="cycle-b5-shared", book_id="stack_core",
+        ),
+        now_ms=t0 + ttl + 300,
+    )
+    assert res_btc_retry.accepted is False
+    assert res_btc_retry.reason == "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED"
+
+    # Unrelated ETH flatten with IDENTICAL book/cycle/side/size MUST succeed!
+    res_eth_same_cycle = b2.submit_order(
+        FencedOrderRequest(
+            "standby-live", 2, "ETH", "SELL", Decimal("4000.00"), "FLATTEN",
+            cycle_tag="cycle-b5-shared", book_id="stack_core",
+        ),
+        now_ms=t0 + ttl + 350,
+    )
+    assert res_eth_same_cycle.accepted is True
+    assert res_eth_same_cycle.status == "ACCEPTED_PAPER_SHADOW"

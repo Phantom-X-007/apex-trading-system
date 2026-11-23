@@ -1754,20 +1754,87 @@ class FencedExecutionBoundary:
         if order.logical_order_id != canonical_lid:
             return "LOGICAL_ORDER_ID_MISMATCH", existing, canonical_lid
 
+        def _recover_legacy_market_id(raw_sym: str) -> Optional[str]:
+            """Best-effort market-identity recovery for malformed legacy symbols (e.g. BTC-PERP-PERP -> BTC)."""
+            s = raw_sym.strip()
+            if not s or any(ch.isspace() for ch in s):
+                return None
+            if s.startswith("@"):
+                return "@" + s[1:].upper() if len(s) > 1 else None
+            prefix = ""
+            if ":" in s and "/" not in s:
+                p_head, p_rest = s.split(":", 1)
+                if not p_head or not p_rest or ":" in p_rest:
+                    return None
+                prefix = p_head.lower() + ":"
+                s = p_rest
+            upper_s = s.upper()
+            if "/" in upper_s:
+                pair_part = upper_s.split(":", 1)[0]
+                parts = pair_part.split("/")
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    return None
+                base_p, quote_p = parts[0], parts[1]
+                for _ in range(4):
+                    changed = False
+                    for suf in (*_DELIMITED_SYMBOL_SUFFIXES, "-SWAP", "_SWAP"):
+                        if base_p.endswith(suf) and len(base_p) > len(suf):
+                            base_p = base_p[: -len(suf)]
+                            changed = True
+                        if quote_p.endswith(suf) and len(quote_p) > len(suf):
+                            quote_p = quote_p[: -len(suf)]
+                            changed = True
+                    base_p = base_p.strip("-_")
+                    quote_p = quote_p.strip("-_")
+                    if not changed:
+                        break
+                if not base_p or not quote_p:
+                    return None
+                return base_p if quote_p in _QUOTE_CURRENCIES else f"{base_p}/{quote_p}"
+            cur = upper_s.strip("-_")
+            for _ in range(5):
+                changed = False
+                for suf in (*_DELIMITED_SYMBOL_SUFFIXES, "-SWAP", "_SWAP"):
+                    if cur.endswith(suf) and len(cur) > len(suf):
+                        cur = cur[: -len(suf)].strip("-_")
+                        changed = True
+                        break
+                if not changed:
+                    for suf in _CONCAT_QUOTE_SUFFIXES:
+                        if cur.endswith(suf) and len(cur) > len(suf):
+                            cur = cur[: -len(suf)].strip("-_")
+                            changed = True
+                            break
+                if not changed:
+                    break
+            return f"{prefix}{cur}" if cur else None
+
         quarantined = self._intent_journal.unresolved_quarantined_entries()
         if quarantined:
             if not order.is_reduction:
                 return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", quarantined[0], canonical_lid
             # Risk reductions (FLATTEN / REDUCE) are NEVER blocked by unrelated quarantined entries;
-            # block ONLY if a quarantined entry potentially matches this reduction intent.
+            # normalize legacy fields & recover underlying market identity so matching retries are
+            # quarantined while unrelated reductions in the same book/cycle still proceed!
+            ord_book = order.book_id.strip()
+            ord_cycle = order.cycle_tag.strip()
+            ord_leg = order.leg_id.strip()
+            ord_side = order.side.strip().upper()
+            ord_intent = order.intent.strip().upper()
+            ord_sym = canonicalize_symbol(order.symbol, venue=order.venue)
             for q_entry in quarantined:
-                if q_entry.cloid == order.cloid or (
-                    q_entry.book_id == order.book_id
-                    and q_entry.cycle_tag == order.cycle_tag
-                    and q_entry.leg_id == order.leg_id
-                    and q_entry.side == order.side
+                if q_entry.cloid == order.cloid:
+                    return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", q_entry, canonical_lid
+                q_sym_rec = _recover_legacy_market_id(q_entry.symbol)
+                market_may_match = (q_sym_rec is None) or (q_sym_rec == ord_sym)
+                if (
+                    market_may_match
+                    and q_entry.book_id.strip() == ord_book
+                    and q_entry.cycle_tag.strip() == ord_cycle
+                    and q_entry.leg_id.strip() == ord_leg
+                    and q_entry.side.strip().upper() == ord_side
                     and q_entry.notional_usd == order.notional_usd
-                    and q_entry.intent == order.intent
+                    and q_entry.intent.strip().upper() == ord_intent
                 ):
                     return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", q_entry, canonical_lid
 

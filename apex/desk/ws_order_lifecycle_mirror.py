@@ -3055,8 +3055,13 @@ class OrderLifecycleMirror:
                             order.filled_notional_usd = _normalize_zero(
                                 snap.filled_qty * snap.avg_fill_px
                             )
+                            single_detail = plan.get("single_snap_fill_detail")
                             if snap.fees_paid_usd is not None:
                                 order.fees_paid_usd = snap.fees_paid_usd
+                            elif single_detail is not None and single_detail[3] is not None:
+                                order.fees_paid_usd = _normalize_zero(
+                                    order.fees_paid_usd + single_detail[3]
+                                )
                             else:
                                 order.fees_paid_usd = _normalize_zero(
                                     order.fees_paid_usd
@@ -3070,7 +3075,6 @@ class OrderLifecycleMirror:
                                 order.taker_filled_qty = _normalize_zero(
                                     order.taker_filled_qty + delta_qty
                                 )
-                            single_detail = plan.get("single_snap_fill_detail")
                             if single_detail is not None:
                                 s_fid, s_qty, s_px, s_fee = single_detail
                                 self._confirmed_fill_details[s_fid] = (

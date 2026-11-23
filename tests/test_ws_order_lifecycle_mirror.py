@@ -2719,3 +2719,47 @@ def test_audit_b4_bug8_single_id_snapshot_persists_fill_details_and_multi_id_req
     )
     assert rec_conflict.reconciled is False
     assert any("REST_FILL_CONFLICTING_EVIDENCE" in c for c in rec_conflict.conflicts)
+
+    # Audit B5 #8: Cumulative 2 @ $3,000 snapshot after 1 @ $2,800 ($0.42 fee) with 1 new fill ID
+    # and no fee total MUST store implied $3,200 fill ($0.48 maker fee) AND update aggregate fees to $0.90!
+    m2 = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid_fee = encode_deterministic_cloid("hyperliquid", "b5-bug8", "ETH", "implied-fee")
+    m2.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid", cloid=cid_fee, coin="ETH", side=OrderSide.BUY,
+            qty=Decimal("2"), limit_px=Decimal("3200"), reduce_only=False, post_only=True, sent_ts_ms=t0,
+        )
+    )
+    m2.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid", seq_num=1, event_type=WsEventType.PARTIAL_FILL,
+            event_ts_ms=t0 + 10, arrival_ts_ms=t0 + 12, cloid=cid_fee,
+            fill_id="f-first-2800", fill_qty=Decimal("1"), fill_px=Decimal("2800"), is_maker=True,
+            fee_usd=Decimal("0.42"),
+        ),
+        now_ms=t0 + 12,
+    )
+    m2.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid", seq_num=3, event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 20, arrival_ts_ms=t0 + 22, cloid=cid_fee,
+        ),
+        now_ms=t0 + 22,
+    )
+    rec_imp = m2.reconcile_rest_snapshot(
+        snapshot_seq_num=3,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid_fee, coin="ETH", status=OrderState.FILLED,
+                filled_qty=Decimal("2"), avg_fill_px=Decimal("3000"),
+                fill_ids=("f-first-2800", "f-second-3200"),
+            )
+        ],
+        now_ms=t0 + 30,
+        snapshot_ts_ms=t0 + 25,
+        arrival_ts_ms=t0 + 28,
+    )
+    assert rec_imp.reconciled is True
+    ord_fee = m2.get_order(cid_fee)
+    assert ord_fee is not None
+    assert ord_fee.fees_paid_usd == Decimal("0.900000")
