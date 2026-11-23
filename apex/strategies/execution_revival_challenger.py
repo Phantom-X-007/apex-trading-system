@@ -2419,6 +2419,7 @@ class C293PricedOrder:
     filled_notional_usd: Decimal = _ZERO
     unfilled_notional_usd: Decimal = _ZERO
     ioc_cancelled: bool = False
+    pricing_end_ts_ms: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -2451,6 +2452,7 @@ class C293PricedOrder:
             "filled_notional_usd": str(self.filled_notional_usd),
             "unfilled_notional_usd": str(self.unfilled_notional_usd),
             "ioc_cancelled": self.ioc_cancelled,
+            "pricing_end_ts_ms": self.pricing_end_ts_ms,
         }
 
 
@@ -3261,6 +3263,7 @@ def _price_single_c293_order(
         reprices: int,
         last_fill_ts: int,
         ioc_cancelled: bool,
+        pricing_end_ts_ms: int,
     ) -> C293PricedOrder:
         filled_q = _q_qty_down(sum((q for q, _, _ in parts), _ZERO))
         unfilled_q = _normalize_zero(max(qty - filled_q, _ZERO))
@@ -3310,13 +3313,14 @@ def _price_single_c293_order(
             filled_notional_usd=filled_ntl,
             unfilled_notional_usd=unfilled_ntl,
             ioc_cancelled=is_ioc_cancel,
+            pricing_end_ts_ms=max(t0, pricing_end_ts_ms),
         )
 
     # Policy 1: IMMEDIATE_IOC (control, strictly bounded by displayed depth)
     if policy == POLICY_IMMEDIATE_IOC:
         filled_q, px, unfilled_q = _walk_l2_or_touch(side, qty, ev0, cfg.hl_taker_slip_bp)
         ioc_parts = [(filled_q, px, cfg.hl_taker_fee_bp)] if filled_q > _ZERO else []
-        return _finish(ioc_parts, _ZERO, False, False, 0, t0, unfilled_q > _ZERO)
+        return _finish(ioc_parts, _ZERO, False, False, 0, t0, unfilled_q > _ZERO, t0)
 
     # Policy 2 & 3 initial placement (strictly causal on ev0 ONLY)
     tick = hl_tick_decimal(m0)
@@ -3340,7 +3344,7 @@ def _price_single_c293_order(
             # Queue-selective gate: deep queue on tight spread -> cross immediately (depth-bounded IOC)
             filled_q, px, unfilled_q = _walk_l2_or_touch(side, qty, ev0, cfg.hl_taker_slip_bp)
             ioc_parts = [(filled_q, px, cfg.hl_taker_fee_bp)] if filled_q > _ZERO else []
-            return _finish(ioc_parts, _ZERO, False, False, 0, t0, unfilled_q > _ZERO)
+            return _finish(ioc_parts, _ZERO, False, False, 0, t0, unfilled_q > _ZERO, t0)
     else:
         # PASSIVE_BOUNDED_FALLBACK: post-only at touch, back of displayed queue
         p_lim = _q_px(ev0["bid"] if side > 0 else ev0["ask"])
@@ -3358,6 +3362,7 @@ def _price_single_c293_order(
     timed_out = False
     ioc_cancelled = False
     last_fill_ts = t0
+    pricing_end_ts = t0
     last_ev = ev0
 
     # Iterate strictly causal tape events observed in (t0, deadline_ms]
@@ -3404,6 +3409,7 @@ def _price_single_c293_order(
                         last_fill_ts = ts
 
         if remaining <= _ZERO:
+            pricing_end_ts = last_fill_ts
             break
 
         # 2. Hard arrival-anchored adverse-drift abort (cuts short-gamma runaway tail, depth-bounded IOC)
@@ -3418,6 +3424,7 @@ def _price_single_c293_order(
             if unfilled_q > _ZERO:
                 ioc_cancelled = True
             aborted = True
+            pricing_end_ts = ts
             break
 
         # 3. Bounded passive step-up on requote cadence
@@ -3452,6 +3459,7 @@ def _price_single_c293_order(
     # 4. Bounded timeout mandatory taker fallback sweep (strictly depth-bounded IOC)
     if remaining > _ZERO and not aborted:
         timed_out = True
+        pricing_end_ts = deadline_ms
         if deadline_ms - last_ev["event_ts_ms"] > cfg.max_bbo_age_ms:
             if not parts:
                 return _reject("STALE_DEADLINE_QUOTE", arrival_mid=m0)
@@ -3465,7 +3473,16 @@ def _price_single_c293_order(
             if unfilled_q > _ZERO:
                 ioc_cancelled = True
 
-    return _finish(parts, passive_filled, aborted, timed_out, reprices, last_fill_ts, ioc_cancelled)
+    return _finish(
+        parts,
+        passive_filled,
+        aborted,
+        timed_out,
+        reprices,
+        last_fill_ts,
+        ioc_cancelled,
+        pricing_end_ts,
+    )
 
 
 def _circular_block_bootstrap_p05(
@@ -3641,7 +3658,11 @@ def evaluate_c293_execution_policies(
                 continue
             t0 = ord_item.decision_ts_ms
             win_lo = t0 - cfg.max_bbo_age_ms
-            win_hi = t0 + cfg.passive_timeout_ms
+            actual_end_ts = max(
+                priced_by_order[ord_item.order_id][pol].pricing_end_ts_ms
+                for pol in C293_POLICIES
+            )
+            win_hi = min(t0 + cfg.passive_timeout_ms, max(t0, actual_end_ts))
             pos0 = bisect.bisect_right(arrs_c, t0) - 1
             end_pos = bisect.bisect_right(arrs_c, win_hi)
             start_idx = max(0, pos0)

@@ -607,7 +607,17 @@ def _canonicalize_symbol_once(raw: str, *, norm_venue: str, orig_symbol: Any) ->
             raise ValueError(
                 f"INVALID_SYMBOL: unsupported non-USD quoted swap symbol {orig_symbol!r}"
             )
-        return f"{base}/{quote}"
+        if ":" in base or ":" in quote:
+            raise ValueError(
+                f"INVALID_SYMBOL: malformed non-USD slash pair symbol {orig_symbol!r}"
+            )
+        base_clean = _strip_perp_suffixes(base, venue=norm_venue)
+        quote_clean = _strip_perp_suffixes(quote, venue=norm_venue)
+        if not base_clean or not quote_clean or base_clean != base or quote_clean != quote:
+            raise ValueError(
+                f"INVALID_SYMBOL: stacked or unsupported suffix in non-USD slash pair symbol {orig_symbol!r}"
+            )
+        return f"{base_clean}/{quote_clean}"
 
     canon = _strip_perp_suffixes(upper, venue=norm_venue)
     if not canon:
@@ -970,9 +980,34 @@ class SharedIntentJournal:
     ) -> None:
         self._entries: Dict[str, LogicalIntentJournalEntry] = {}
         self._cloid_index: Dict[str, str] = {}
+        self._canonical_index: Dict[str, List[str]] = {}
+        self._unindexed_quarantine_ids: Set[str] = set()
         if initial_entries is not None:
             for entry in initial_entries:
                 self.upsert(entry)
+
+    @staticmethod
+    def _derive_candidate_canonical_ids(entry: LogicalIntentJournalEntry) -> Tuple[str, ...]:
+        """Derive all valid canonical logical_order_ids across supported venues for an entry."""
+        out: List[str] = []
+        for venue_name in sorted(SUPPORTED_VENUES):
+            try:
+                canon_sym = canonicalize_symbol(entry.symbol, venue=venue_name)
+                clid = derive_logical_order_id(
+                    book_id=entry.book_id,
+                    cycle_tag=entry.cycle_tag,
+                    symbol=canon_sym,
+                    side=entry.side,
+                    notional_usd=entry.notional_usd,
+                    intent=entry.intent,
+                    leg_id=entry.leg_id,
+                    venue=venue_name,
+                )
+            except ValueError:
+                continue
+            if clid not in out:
+                out.append(clid)
+        return tuple(out)
 
     def upsert(self, entry: LogicalIntentJournalEntry) -> LogicalIntentJournalEntry:
         if not isinstance(entry, LogicalIntentJournalEntry):
@@ -990,10 +1025,47 @@ class SharedIntentJournal:
             )
         self._entries[entry.logical_order_id] = entry
         self._cloid_index[entry.cloid] = entry.logical_order_id
+
+        canon_ids = self._derive_candidate_canonical_ids(entry)
+        if not canon_ids:
+            if entry.status in ("UNCERTAIN", "ACCEPTED"):
+                self._unindexed_quarantine_ids.add(entry.logical_order_id)
+            else:
+                self._unindexed_quarantine_ids.discard(entry.logical_order_id)
+        else:
+            self._unindexed_quarantine_ids.discard(entry.logical_order_id)
+            for clid in canon_ids:
+                bucket = self._canonical_index.setdefault(clid, [])
+                if entry.logical_order_id not in bucket:
+                    bucket.append(entry.logical_order_id)
         return entry
 
     def get(self, logical_order_id: str) -> Optional[LogicalIntentJournalEntry]:
         return self._entries.get(_require_non_empty_str(logical_order_id, "logical_order_id"))
+
+    def get_by_canonical(self, canonical_lid: str) -> Tuple[LogicalIntentJournalEntry, ...]:
+        """Return every stored journal entry matching `canonical_lid` (including legacy IDs)."""
+        key = _require_non_empty_str(canonical_lid, "canonical_lid")
+        ids = self._canonical_index.get(key, ())
+        out: List[LogicalIntentJournalEntry] = []
+        seen: Set[str] = set()
+        direct = self._entries.get(key)
+        if direct is not None:
+            out.append(direct)
+            seen.add(key)
+        for lid in ids:
+            if lid not in seen and lid in self._entries:
+                out.append(self._entries[lid])
+                seen.add(lid)
+        return tuple(out)
+
+    def unresolved_quarantined_entries(self) -> Tuple[LogicalIntentJournalEntry, ...]:
+        """Return imported entries with uncanonicalizable/ambiguous identities still active."""
+        return tuple(
+            self._entries[lid]
+            for lid in sorted(self._unindexed_quarantine_ids)
+            if lid in self._entries and self._entries[lid].status in ("UNCERTAIN", "ACCEPTED")
+        )
 
     def get_by_cloid(self, cloid: str) -> Optional[LogicalIntentJournalEntry]:
         lid = self._cloid_index.get(_require_non_empty_str(cloid, "cloid"))
@@ -1675,31 +1747,40 @@ class FencedExecutionBoundary:
             leg_id=order.leg_id,
             venue=order.venue,
         )
+        canonical_matches = self._intent_journal.get_by_canonical(canonical_lid)
         existing = self._intent_journal.get(canonical_lid)
+        if existing is None and canonical_matches:
+            existing = canonical_matches[0]
         if order.logical_order_id != canonical_lid:
             return "LOGICAL_ORDER_ID_MISMATCH", existing, canonical_lid
 
+        quarantined = self._intent_journal.unresolved_quarantined_entries()
+        if quarantined:
+            return "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED", quarantined[0], canonical_lid
+
         existing_by_cloid = self._intent_journal.get_by_cloid(order.cloid)
 
-        if existing is not None:
-            if existing.status == "UNCERTAIN":
-                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", existing, canonical_lid
-            if existing.status in ("ACCEPTED", "RECONCILED_FILLED_OR_OPEN"):
+        for match in canonical_matches:
+            if match.status == "UNCERTAIN":
+                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", match, canonical_lid
+            if match.status in ("ACCEPTED", "RECONCILED_FILLED_OR_OPEN"):
                 if (
-                    existing.leader_id != order.runner_id
-                    or existing.fencing_token != order.fencing_token
+                    match.leader_id != order.runner_id
+                    or match.fencing_token != order.fencing_token
                 ):
-                    return "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER", existing, canonical_lid
-                if existing.cloid == order.cloid:
-                    return "DUPLICATE_CLOID_REJECTED", existing, canonical_lid
-                return "DUPLICATE_LOGICAL_ORDER_REJECTED", existing, canonical_lid
-            # existing.status == "RECONCILED_NOT_SENT" -> retry explicitly unlocked!
+                    return "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER", match, canonical_lid
+                if match.cloid == order.cloid:
+                    return "DUPLICATE_CLOID_REJECTED", match, canonical_lid
+                return "DUPLICATE_LOGICAL_ORDER_REJECTED", match, canonical_lid
+
+        if canonical_matches:
+            # All canonical matches are explicitly RECONCILED_NOT_SENT -> retry unlocked!
             if (
                 existing_by_cloid is not None
-                and existing_by_cloid.logical_order_id != canonical_lid
+                and existing_by_cloid.logical_order_id not in {m.logical_order_id for m in canonical_matches}
             ):
                 return "DUPLICATE_CLOID_REJECTED", existing_by_cloid, canonical_lid
-            return None, existing, canonical_lid
+            return None, canonical_matches[0], canonical_lid
 
         if existing_by_cloid is not None:
             if existing_by_cloid.status == "UNCERTAIN":
@@ -1866,7 +1947,13 @@ class FencedExecutionBoundary:
 
         existing = self._intent_journal.get(lid)
         if existing is None:
-            raise KeyError(f"Unknown logical_order_id {lid!r} in shared intent journal")
+            canon_matches = [
+                m for m in self._intent_journal.get_by_canonical(lid) if m.status == "UNCERTAIN"
+            ]
+            if len(canon_matches) == 1:
+                existing = canon_matches[0]
+            else:
+                raise KeyError(f"Unknown logical_order_id {lid!r} in shared intent journal")
 
         valid, auth_reason = self._validate_leader_authority(
             runner_id=norm_runner,

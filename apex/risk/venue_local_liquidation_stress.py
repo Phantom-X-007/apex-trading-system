@@ -1254,6 +1254,8 @@ def evaluate_venue_local_liquidation_step(
 
             # Adverse crisis exit cost (strictly non-mid: half-spread + taker + impact + liq fee)
             if sh.explicit_exit_slippage_bp is not None:
+                exit_price_slip_bp = sh.explicit_exit_slippage_bp
+                exit_fee_bp = _ZERO
                 exit_cost_bp = sh.explicit_exit_slippage_bp
                 if exit_cost_bp <= _ZERO and notional_mark_usd > _ZERO:
                     raise ValueError(
@@ -1261,18 +1263,29 @@ def evaluate_venue_local_liquidation_step(
                     )
                 rehedge_exit_bp = sh.explicit_exit_slippage_bp
             else:
-                rehedge_exit_bp = (
+                exit_price_slip_bp = (
                     prof.base_half_spread_bp
-                    + prof.taker_bp
                     + prof.base_slippage_bp * sh.slippage_multiplier
                 )
+                exit_fee_bp = prof.taker_bp + prof.liquidation_fee_bp
+                rehedge_exit_bp = exit_price_slip_bp + prof.taker_bp
                 exit_cost_bp = rehedge_exit_bp + prof.liquidation_fee_bp
 
-            exit_px = mark_px * (_ONE - sign_d * (exit_cost_bp / _BP_DIVISOR))
+            if sign_d > _ZERO and notional_mark_usd > _ZERO and exit_price_slip_bp >= _BP_DIVISOR:
+                raise ValueError(
+                    f"{st.venue}: exit slippage ({exit_price_slip_bp} bp) implies nonpositive executable exit price for long position"
+                )
+
+            exit_px = mark_px * (_ONE - sign_d * (exit_price_slip_bp / _BP_DIVISOR))
             if exit_px <= _ZERO:
                 exit_px = Decimal("0.01")
 
-            forced_liq_loss_usd = _q_usd(notional_mark_usd * (exit_cost_bp / _BP_DIVISOR)) if liquidated else Decimal("0.00")
+            if liquidated:
+                price_liq_loss_usd = notional_mark_usd * (abs(mark_px - exit_px) / mark_px)
+                fee_liq_loss_usd = notional_mark_usd * (exit_fee_bp / _BP_DIVISOR)
+                forced_liq_loss_usd = _q_usd(price_liq_loss_usd + fee_liq_loss_usd)
+            else:
+                forced_liq_loss_usd = Decimal("0.00")
             equity_post_liq_usd = equity_pre_liq_usd - forced_liq_loss_usd
 
             # Hyperliquid verified ADL sorting index (apex/adl.py) with exact rational comparison
@@ -1345,6 +1358,8 @@ def evaluate_venue_local_liquidation_step(
                 "margin_0": margin_0,
                 "margin_post": margin_post,
                 "liquidated": liquidated,
+                "exit_price_slip_bp": exit_price_slip_bp,
+                "exit_fee_bp": exit_fee_bp,
                 "exit_cost_bp": exit_cost_bp,
                 "rehedge_exit_bp": rehedge_exit_bp,
                 "forced_liq_loss_usd": forced_liq_loss_usd,
@@ -1491,16 +1506,28 @@ def evaluate_venue_local_liquidation_step(
                 )
                 if secondary_liq:
                     # Settle secondary forced liquidation completely:
-                    # 1. Price close at post-continuation mark + full adverse exit cost (no mid fills).
+                    # 1. Price close at post-continuation mark + full adverse exit slippage (no mid fills),
+                    #    rejecting slippage implying a nonpositive executable price on longs and deriving
+                    #    price loss strictly from the executable fill price plus separate venue fees.
                     # 2. Record FULL surviving-position continuation mark loss in adl_unhedged_loss
                     #    and full forced-liquidation close cost ONCE in forced_liq_loss_v.
                     # 3. Zero remaining exposure BEFORE aggregating portfolio equity & naked residual delta.
-                    sec_exit_px = post_cont_mark_px * (_ONE - sign_d * (rec["exit_cost_bp"] / _BP_DIVISOR))
+                    sec_price_slip_bp = rec["exit_price_slip_bp"]
+                    sec_fee_bp = rec["exit_fee_bp"]
+                    if sign_d > _ZERO and notional_post_cont > _ZERO and sec_price_slip_bp >= _BP_DIVISOR:
+                        raise ValueError(
+                            f"{v}: exit slippage ({sec_price_slip_bp} bp) implies nonpositive executable exit price for long position"
+                        )
+                    sec_exit_px = post_cont_mark_px * (_ONE - sign_d * (sec_price_slip_bp / _BP_DIVISOR))
                     if sec_exit_px <= _ZERO:
                         sec_exit_px = Decimal("0.01")
                     exit_px_v = sec_exit_px
                     adl_unhedged_loss = continuation_loss_usd
-                    forced_liq_loss_v = _q_usd(notional_post_cont * (rec["exit_cost_bp"] / _BP_DIVISOR))
+                    sec_price_loss = notional_post_cont * (
+                        abs(post_cont_mark_px - sec_exit_px) / post_cont_mark_px
+                    )
+                    sec_fee_loss = notional_post_cont * (sec_fee_bp / _BP_DIVISOR)
+                    forced_liq_loss_v = _q_usd(sec_price_loss + sec_fee_loss)
                     remaining_signed_v = Decimal("0.00")
 
             equity_after = rec["equity_pre_liq_usd"] - forced_liq_loss_v - adl_unhedged_loss

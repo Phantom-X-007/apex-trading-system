@@ -859,6 +859,7 @@ def test_one_leg_orphan_exposure_triggers_mandatory_taker_fallback_cross() -> No
         status=OrphanFallbackStatus.FILLED,
         confirmed_filled_qty=act.orphan_qty,
         avg_fill_px=act.fallback_cross_px,
+        fill_ids=("ofb-eth-fill-1",),
         now_ms=t0 + 58,
     )
     mirror.reconcile_orphan_fallback(
@@ -1767,6 +1768,7 @@ def test_audit_bug8_exact_quantity_conservation_ws_late_fill_and_rest_filled() -
                 status=OrderState.CANCELLED,
                 filled_qty=Decimal("1"),
                 avg_fill_px=Decimal("3000.00"),
+                fill_ids=("fill-eth-bug8b",),
             )
         ],
         now_ms=t0 + 120,
@@ -2349,3 +2351,295 @@ def test_audit_b2_bug9_global_fill_id_attribution_blocks_double_credit_across_fa
     assert fb3.orphan_qty == Decimal("1.00000000")
     assert fb3.net_orphan_usd == Decimal("61000.000000")
     assert mirror.verify_event_chain() is True
+
+
+def test_audit_b3_bug7_stale_explicit_rest_row_cannot_reopen_gate() -> None:
+    """Audit B3 #7: Explicit REST rows MUST enforce the same timestamp and sequence floors as omitted orders."""
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "b3-bug7", "BTC", "explicit-stale")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="BTC",
+            side=OrderSide.BUY,
+            qty=Decimal("1"),
+            limit_px=Decimal("65000"),
+            reduce_only=False,
+            post_only=True,
+            sent_ts_ms=t0,
+        )
+    )
+    # Observe WS gap at seq=4 and event_ts=t0+50 -> halts feed
+    gap_res = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=4,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 50,
+            arrival_ts_ms=t0 + 55,
+            cloid=cid,
+        ),
+        now_ms=t0 + 55,
+    )
+    assert gap_res.status == "SEQUENCE_GAP_HALT"
+    assert mirror.openings_allowed is False
+
+    # Stale sequence (seq=3 < 4, ts=t0+60) on explicit CANCELLED row -> MUST stay halted!
+    rec_stale_seq = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=3,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="BTC",
+                status=OrderState.CANCELLED,
+                filled_qty=Decimal("0"),
+            )
+        ],
+        now_ms=t0 + 70,
+        snapshot_ts_ms=t0 + 60,
+        arrival_ts_ms=t0 + 65,
+    )
+    assert rec_stale_seq.reconciled is False
+    assert rec_stale_seq.openings_allowed is False
+    assert any("REST_SNAPSHOT_SEQ_PREDATES_INTENT" in c for c in rec_stale_seq.conflicts)
+
+    # Stale timestamp (seq=4, ts=t0+20 < t0+50) on explicit CANCELLED row -> MUST stay halted!
+    rec_stale_ts = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=4,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="BTC",
+                status=OrderState.CANCELLED,
+                filled_qty=Decimal("0"),
+            )
+        ],
+        now_ms=t0 + 70,
+        snapshot_ts_ms=t0 + 20,
+        arrival_ts_ms=t0 + 65,
+    )
+    assert rec_stale_ts.reconciled is False
+    assert rec_stale_ts.openings_allowed is False
+    assert any("REST_SNAPSHOT_PREDATES_UNRESOLVED_INTENT" in c for c in rec_stale_ts.conflicts)
+
+    # Authoritative snapshot covering BOTH floors (seq=4, ts=t0+60) reconciles cleanly!
+    rec_ok = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=4,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="BTC",
+                status=OrderState.CANCELLED,
+                filled_qty=Decimal("0"),
+            )
+        ],
+        now_ms=t0 + 70,
+        snapshot_ts_ms=t0 + 60,
+        arrival_ts_ms=t0 + 65,
+    )
+    assert rec_ok.reconciled is True
+    assert rec_ok.openings_allowed is True
+
+
+def test_audit_b3_bug8_terminal_rest_requires_fill_ids_and_rejects_conflicting_rest_fills() -> None:
+    """Audit B3 #8: Terminal REST positive deltas require attributable fill_ids and consistent fill details."""
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "b3-bug8", "ETH", "term-fill-id")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="ETH",
+            side=OrderSide.BUY,
+            qty=Decimal("3"),
+            limit_px=Decimal("3000"),
+            reduce_only=False,
+            post_only=True,
+            sent_ts_ms=t0,
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=3,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 10,
+            arrival_ts_ms=t0 + 15,
+            cloid=cid,
+        ),
+        now_ms=t0 + 15,
+    )
+
+    # Probe 8a: Terminal CANCELLED with 1 filled unit and NO fill_ids MUST fail closed!
+    rec_no_id = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=3,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="ETH",
+                status=OrderState.CANCELLED,
+                filled_qty=Decimal("1"),
+                avg_fill_px=Decimal("3000"),
+            )
+        ],
+        now_ms=t0 + 30,
+        snapshot_ts_ms=t0 + 25,
+        arrival_ts_ms=t0 + 28,
+    )
+    assert rec_no_id.reconciled is False
+    assert rec_no_id.openings_allowed is False
+    assert any("REST_FILL_EVIDENCE_MISSING" in c for c in rec_no_id.conflicts)
+
+    # Probe 8b: Conflicting quantities/prices under the SAME REST fill_id MUST fail closed!
+    rec_conflict = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=3,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="ETH",
+                status=OrderState.CANCELLED,
+                filled_qty=Decimal("1"),
+                avg_fill_px=Decimal("3000"),
+                fill_ids=("f-dup-1",),
+            )
+        ],
+        reconciled_fills=[
+            RestFillRecord(cloid=cid, coin="ETH", fill_id="f-dup-1", fill_qty=Decimal("1"), fill_px=Decimal("3000")),
+            RestFillRecord(cloid=cid, coin="ETH", fill_id="f-dup-1", fill_qty=Decimal("2"), fill_px=Decimal("3050")),
+        ],
+        now_ms=t0 + 40,
+        snapshot_ts_ms=t0 + 35,
+        arrival_ts_ms=t0 + 38,
+    )
+    assert rec_conflict.reconciled is False
+    assert any("REST_FILL_CONFLICTING_EVIDENCE" in c for c in rec_conflict.conflicts)
+
+    # Probe 8c: Consistent attributable fill reconciles cleanly and dedupes delayed WS frame!
+    rec_ok = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=3,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="ETH",
+                status=OrderState.CANCELLED,
+                filled_qty=Decimal("1"),
+                avg_fill_px=Decimal("3000"),
+                fill_ids=("f-eth-1",),
+            )
+        ],
+        reconciled_fills=[
+            RestFillRecord(cloid=cid, coin="ETH", fill_id="f-eth-1", fill_qty=Decimal("1"), fill_px=Decimal("3000")),
+        ],
+        now_ms=t0 + 50,
+        snapshot_ts_ms=t0 + 45,
+        arrival_ts_ms=t0 + 48,
+    )
+    assert rec_ok.reconciled is True
+    dup_ws = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=4,
+            event_type=WsEventType.PARTIAL_FILL,
+            event_ts_ms=t0 + 55,
+            arrival_ts_ms=t0 + 58,
+            cloid=cid,
+            fill_id="f-eth-1",
+            fill_qty=Decimal("1"),
+            fill_px=Decimal("3000"),
+            is_maker=True,
+        ),
+        now_ms=t0 + 58,
+    )
+    assert dup_ws.status == "DUPLICATE_FILL_IGNORED"
+    assert mirror.get_order(cid).filled_qty == Decimal("1")  # type: ignore[union-attr]
+
+
+def test_audit_b3_bug9_fallback_requires_new_unique_fill_ids_for_positive_delta() -> None:
+    """Audit B3 #9: Fallback positive confirmed_filled_qty deltas require NEW globally unique fill_ids."""
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(
+        venue="hyperliquid", initial_seq=0, default_max_orphan_usd=Decimal("100"), live=False
+    )
+    pair_id = "pair-b3-bug9"
+    cid_a = encode_deterministic_cloid("hyperliquid", "b3-bug9", "BTC", "A")
+    cid_b = encode_deterministic_cloid("hyperliquid", "b3-bug9", "BTC", "B")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid", cloid=cid_a, coin="BTC", side=OrderSide.BUY,
+            qty=Decimal("2"), limit_px=Decimal("60000"), reduce_only=False, post_only=True,
+            sent_ts_ms=t0, pair_id=pair_id, leg_role="A",
+        )
+    )
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid", cloid=cid_b, coin="BTC", side=OrderSide.SELL,
+            qty=Decimal("2"), limit_px=Decimal("60000"), reduce_only=False, post_only=True,
+            sent_ts_ms=t0, pair_id=pair_id, leg_role="B",
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid", seq_num=1, event_type=WsEventType.FILL,
+            event_ts_ms=t0 + 10, arrival_ts_ms=t0 + 12, cloid=cid_a,
+            fill_id="leg-a-1", fill_qty=Decimal("2"), fill_px=Decimal("60000"), is_maker=True,
+        ),
+        now_ms=t0 + 12,
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid", seq_num=2, event_type=WsEventType.POST_ONLY_REJECT,
+            event_ts_ms=t0 + 15, arrival_ts_ms=t0 + 18, cloid=cid_b,
+        ),
+        now_ms=t0 + 18,
+    )
+    fb1 = mirror.evaluate_orphan_exposure(pair_id, t0 + 20, mark_px_by_coin={"BTC": Decimal("60000")})
+    assert fb1 is not None
+
+    # Confirm 1 unit under f1
+    mirror.reconcile_orphan_fallback(
+        fb1.fallback_id,
+        status=OrphanFallbackStatus.PARTIALLY_FILLED,
+        confirmed_filled_qty=Decimal("1"),
+        avg_fill_px=Decimal("59950"),
+        fill_ids=("f1",),
+        now_ms=t0 + 25,
+    )
+    # Exact replay of (1, ("f1",)) remains idempotent!
+    mirror.reconcile_orphan_fallback(
+        fb1.fallback_id,
+        status=OrphanFallbackStatus.PARTIALLY_FILLED,
+        confirmed_filled_qty=Decimal("1"),
+        avg_fill_px=Decimal("59950"),
+        fill_ids=("f1",),
+        now_ms=t0 + 26,
+    )
+    assert mirror.get_orphan_fallback(fb1.fallback_id).confirmed_filled_qty == Decimal("1")  # type: ignore[union-attr]
+
+    # Increasing cumulative confirmed qty to 2 reusing ONLY ("f1",) MUST fail closed!
+    with pytest.raises(QuantityConservationError, match="FALLBACK_FILL_EVIDENCE_REQUIRED"):
+        mirror.reconcile_orphan_fallback(
+            fb1.fallback_id,
+            status=OrphanFallbackStatus.FILLED,
+            confirmed_filled_qty=Decimal("2"),
+            avg_fill_px=Decimal("59950"),
+            fill_ids=("f1",),
+            now_ms=t0 + 27,
+        )
+    assert mirror.get_orphan_fallback(fb1.fallback_id).confirmed_filled_qty == Decimal("1")  # type: ignore[union-attr]
+
+    # Second fallback attempting positive credit with NO fill_ids MUST fail closed!
+    fb2 = mirror.evaluate_orphan_exposure(pair_id, t0 + 30, mark_px_by_coin={"BTC": Decimal("60000")})
+    assert fb2 is not None
+    with pytest.raises(QuantityConservationError, match="FALLBACK_FILL_EVIDENCE_REQUIRED"):
+        mirror.reconcile_orphan_fallback(
+            fb2.fallback_id,
+            status=OrphanFallbackStatus.FILLED,
+            confirmed_filled_qty=Decimal("1"),
+            avg_fill_px=Decimal("59950"),
+            fill_ids=(),
+            now_ms=t0 + 35,
+        )
+    assert mirror.get_orphan_fallback(fb2.fallback_id).confirmed_filled_qty == Decimal("0")  # type: ignore[union-attr]

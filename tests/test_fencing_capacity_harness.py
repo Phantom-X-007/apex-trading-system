@@ -20,6 +20,7 @@ from apex.desk.fencing_capacity_harness import (
     SCHEMA_VERSION,
     FencedExecutionBoundary,
     FencedOrderRequest,
+    LogicalIntentJournalEntry,
     MarketLiquiditySpec,
     SharedIntentJournal,
     assert_no_secrets,
@@ -1128,3 +1129,94 @@ def test_audit_b2_bug21_idempotent_canonicalization_rejects_repeated_suffixes() 
         c1 = canonicalize_symbol(ok_sym, venue=venue)
         c2 = canonicalize_symbol(c1, venue=venue)
         assert c1 == c2
+
+
+def test_audit_b3_bug10_imported_legacy_uncertain_intent_blocks_canonical_retry() -> None:
+    """Audit B3 #10: Imported legacy UNCERTAIN intent with caller-supplied ID/CLOID MUST block canonical retry."""
+    t0 = 1_763_000_000_000
+    ttl = 10_000
+    legacy_entry = LogicalIntentJournalEntry(
+        logical_order_id="0x" + "9" * 32,  # Legacy non-canonical caller-supplied ID from d867fda0
+        cloid="0x" + "8" * 32,
+        book_id="stack_core",
+        cycle_tag="cycle-legacy-import-1",
+        leg_id="leg-a",
+        symbol="BTC-PERP",
+        side="BUY",
+        notional_usd=Decimal("10000.00"),
+        intent="OPEN",
+        is_reduction=False,
+        leader_id="primary-old",
+        fencing_token=1,
+        status="UNCERTAIN",
+        recorded_at_ms=t0,
+        updated_at_ms=t0 + 100,
+        reason="LEGACY_GATEWAY_TIMEOUT",
+    )
+    imported_journal = SharedIntentJournal.from_snapshot([legacy_entry])
+    standby = FencedExecutionBoundary(intent_journal=imported_journal, live=False)
+    standby.grant_lease(
+        leader_id="standby-new",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl + 100,
+        lease_expiry_ms=t0 + 2 * ttl + 100,
+    )
+
+    # Standby retries the EXACT same logical intent using canonical defaults -> MUST BE BLOCKED!
+    retry_req = FencedOrderRequest(
+        "standby-new",
+        2,
+        "BTC",
+        "BUY",
+        Decimal("10000.00"),
+        "OPEN",
+        cycle_tag="cycle-legacy-import-1",
+        book_id="stack_core",
+        leg_id="leg-a",
+    )
+    res_retry = standby.submit_order(retry_req, now_ms=t0 + ttl + 500)
+    assert res_retry.accepted is False
+    assert res_retry.status == "REJECTED"
+    assert res_retry.reason == "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED"
+
+    # Imported entry with uncanonicalizable/ambiguous symbol MUST quarantine fail-closed!
+    ambig_entry = LogicalIntentJournalEntry(
+        logical_order_id="0x" + "7" * 32,
+        cloid="0x" + "6" * 32,
+        book_id="stack_core",
+        cycle_tag="cycle-ambig",
+        leg_id="",
+        symbol="BTC-PERP-PERP",
+        side="BUY",
+        notional_usd=Decimal("5000.00"),
+        intent="OPEN",
+        is_reduction=False,
+        leader_id="primary-old",
+        fencing_token=1,
+        status="UNCERTAIN",
+        recorded_at_ms=t0,
+        updated_at_ms=t0 + 100,
+        reason="AMBIGUOUS_LEGACY_SYMBOL",
+    )
+    quarantined_boundary = FencedExecutionBoundary(intent_journal=[ambig_entry], live=False)
+    quarantined_boundary.grant_lease(
+        leader_id="standby-q",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl + 100,
+        lease_expiry_ms=t0 + 2 * ttl + 100,
+    )
+    res_q = quarantined_boundary.submit_order(
+        FencedOrderRequest("standby-q", 2, "ETH", "BUY", Decimal("2500.00"), "OPEN", cycle_tag="cycle-q"),
+        now_ms=t0 + ttl + 200,
+    )
+    assert res_q.accepted is False
+    assert res_q.reason == "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED"
+
+
+def test_audit_b3_bug21_non_usd_slash_pair_rejects_repeated_suffixes() -> None:
+    """Audit B3 #21: Non-USD slash pairs MUST validate both components against repeated/stacked suffixes."""
+    for bad_pair in ("BTC-PERP-PERP/ETH", "ETH/BTC-PERP-PERP", "BTC-PERP/ETH", "ETH/BTC-USD-USD"):
+        with pytest.raises(ValueError, match="INVALID_SYMBOL"):
+            canonicalize_symbol(bad_pair, venue="hyperliquid")
+    assert canonicalize_symbol("ETH/BTC", venue="hyperliquid") == "ETH/BTC"
+    assert canonicalize_symbol(canonicalize_symbol("ETH/BTC", venue="hyperliquid"), venue="hyperliquid") == "ETH/BTC"

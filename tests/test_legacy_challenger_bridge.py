@@ -1127,3 +1127,39 @@ class TestWave16AdversarialAuditProbes:
         assert rej_inc is not None
         assert rej_inc.reason_code == "STALE_DATA_FAIL_CLOSED"
         assert "72.000000h" in rej_inc.detail
+
+    def test_audit_b3_bug15_reevaluation_preserves_recorded_stream_identity_mismatch(self) -> None:
+        """Audit B3 #15: Re-evaluating a normalized stream 1ms later MUST preserve STREAM_IDENTITY_MISMATCH."""
+        chal, ctrl, dec_ts = self._make_daily_pair("whale_exit", "c281_half_cut_control", n_days=90)
+        # Build a control stream with 90 valid control records PLUS 1 record from another stream!
+        extra_open = ctrl.observations[-1].bar_open_ts_ms + lcb.DAY_MS
+        extra_ev = extra_open + lcb.DAY_MS
+        contaminated_records = list(ctrl.observations) + [
+            {
+                "stream_id": "rogue_foreign_stream",
+                "bar_open_ts_ms": extra_open,
+                "event_ts_ms": extra_ev,
+                "arrival_ts_ms": extra_ev + 1_000,
+                "net_return": 0.002,
+                "exposure": 1.0,
+                "turnover": 0.05,
+                "finalized": True,
+            }
+        ]
+        norm_ctrl = lcb.normalize_legacy_forward_stream(
+            "c281_half_cut_control",
+            contaminated_records,
+            decision_ts_ms=dec_ts,
+        )
+        assert any(r.reason_code == "STREAM_IDENTITY_MISMATCH" for r in norm_ctrl.rejected_records)
+
+        # At original decision_ts_ms -> CONTROL_MISMATCH_REJECTED
+        res_t0 = lcb.evaluate_legacy_challenger_vs_control(chal, norm_ctrl, decision_ts_ms=dec_ts)
+        assert res_t0.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_t0.graduation_ready is False
+
+        # One millisecond later (forces re-normalization in _resolve_stream_arg) -> MUST STILL BE REJECTED!
+        res_t1 = lcb.evaluate_legacy_challenger_vs_control(chal, norm_ctrl, decision_ts_ms=dec_ts + 1)
+        assert res_t1.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_t1.graduation_ready is False
+        assert "STREAM_IDENTITY_MISMATCH" in res_t1.advisory_note

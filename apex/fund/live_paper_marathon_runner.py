@@ -1480,6 +1480,21 @@ def load_real_hl_market_snapshot(
         if opt_dir.exists() or _is_symlink_or_reparse(opt_dir):
             _assert_contained_regular_path(root_path, opt_dir, allow_missing=False, allow_dir=True)
 
+    # Finding M1: Discover funding parquet files independently of daily candle files so
+    # held coins lacking a d1 candle still settle funding while staying out of `ohlcv`/`coins`.
+    funding_sources: Dict[str, List[Path]] = {}
+    for f_dir in (funding_dir, live_funding_dir):
+        if not f_dir.is_dir():
+            continue
+        for p_f in sorted(f_dir.glob("*.parquet")):
+            c_key = p_f.stem.upper()
+            if wanted_filter is not None and c_key not in wanted_filter:
+                continue
+            if _is_forbidden_secret_path(p_f):
+                continue
+            _assert_contained_regular_path(root_path, p_f, allow_missing=False, allow_dir=False)
+            funding_sources.setdefault(c_key, []).append(p_f)
+
     ohlcv: Dict[str, Dict[str, Dict[str, float]]] = {}
     funding_sum: Dict[str, Dict[str, float]] = {}
     funding_hourly_mean: Dict[str, Dict[str, float]] = {}
@@ -1488,6 +1503,59 @@ def load_real_hl_market_snapshot(
     warnings: List[str] = []
 
     as_of_pd = pd.Timestamp(as_of_dt)
+
+    def _load_coin_funding(coin_id: str, fund_paths: Sequence[Path]) -> Tuple[Dict[str, float], Dict[str, float]]:
+        c_f_sum: Dict[str, float] = {}
+        c_f_mean: Dict[str, float] = {}
+        raw_parts: List[Any] = []
+        for p_fund in fund_paths:
+            if not (p_fund.exists() or _is_symlink_or_reparse(p_fund)):
+                continue
+            if _is_forbidden_secret_path(p_fund):
+                continue
+            _assert_contained_regular_path(root_path, p_fund, allow_missing=False, allow_dir=False)
+            try:
+                fdf = pd.read_parquet(p_fund)
+                if fdf is not None and not fdf.empty and "rate" in fdf.columns:
+                    f_idx = _to_utc_index(fdf.index)
+                    f_mask = ~f_idx.isna()
+                    fdf = fdf.loc[f_mask].copy()
+                    fdf.index = f_idx[f_mask]
+                    fdf = fdf.sort_index(kind="mergesort")
+                    fdf = fdf[~fdf.index.duplicated(keep="last")]
+                    fdf = fdf.loc[fdf.index <= as_of_pd]
+                    rates = pd.to_numeric(fdf["rate"], errors="coerce")
+                    rates = rates.replace([float("inf"), float("-inf")], float("nan")).dropna()
+                    if not rates.empty:
+                        rates = rates.clip(
+                            lower=-_HL_MAX_HOURLY_FUNDING_ABS,
+                            upper=_HL_MAX_HOURLY_FUNDING_ABS,
+                        )
+                        raw_parts.append(rates)
+            except Exception as exc:
+                warnings.append(f"funding:{coin_id}: read error ({exc})")
+
+        if raw_parts:
+            merged_rates = raw_parts[0] if len(raw_parts) == 1 else pd.concat(raw_parts)
+            # Stable sort preserves archive-before-live order on equal timestamps so live wins
+            merged_rates = merged_rates.sort_index(kind="mergesort")
+            merged_rates = merged_rates[~merged_rates.index.duplicated(keep="last")]
+            if not merged_rates.empty:
+                day_keys = (merged_rates.index - pd.Timedelta(nanoseconds=1)).floor("D")
+                grouped_sum = merged_rates.groupby(day_keys).sum()
+                grouped_mean = merged_rates.groupby(day_keys).mean()
+                for ts_day, f_sum_val in grouped_sum.items():
+                    if (ts_day + pd.Timedelta(days=1)) > as_of_pd:
+                        continue
+                    d_str = ts_day.strftime("%Y-%m-%d")
+                    f_sum_f = float(f_sum_val)
+                    f_mean_f = float(grouped_mean.loc[ts_day])
+                    if math.isfinite(f_sum_f) and math.isfinite(f_mean_f):
+                        c_f_sum[d_str] = max(
+                            -_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_sum_f)
+                        )
+                        c_f_mean[d_str] = f_mean_f
+        return c_f_sum, c_f_mean
 
     for coin in coin_keys:
         src_paths = coin_sources[coin]
@@ -1539,69 +1607,8 @@ def load_real_hl_market_snapshot(
             ohlcv[coin] = coin_bars
 
         # Merge raw timestamped observations from archive (`funding_recent`) + live (`live/funding`)
-        # BEFORE daily aggregation (keep="last" on exact timestamps via stable sort) so partial
-        # live files NEVER wipe archived hours, and assign settlements to the interval just ended
-        # (`(ts - 1ns).floor("D")` so midnight 00:00 UTC belongs to the day just completed,
-        # per `docs/GROUND_TRUTH.md` §2).
-        coin_f_sum: Dict[str, float] = {}
-        coin_f_mean: Dict[str, float] = {}
-        raw_funding_parts: List[Any] = []
-        for f_dir in (funding_dir, live_funding_dir):
-            if not f_dir.is_dir():
-                continue
-            p_fund = f_dir / f"{stem_hint}.parquet"
-            if not (p_fund.exists() or _is_symlink_or_reparse(p_fund)):
-                p_fund = f_dir / f"{coin}.parquet"
-            if not (p_fund.exists() or _is_symlink_or_reparse(p_fund)):
-                continue
-            if _is_forbidden_secret_path(p_fund):
-                continue
-            _assert_contained_regular_path(root_path, p_fund, allow_missing=False, allow_dir=False)
-            try:
-                fdf = pd.read_parquet(p_fund)
-                if fdf is not None and not fdf.empty and "rate" in fdf.columns:
-                    f_idx = _to_utc_index(fdf.index)
-                    f_mask = ~f_idx.isna()
-                    fdf = fdf.loc[f_mask].copy()
-                    fdf.index = f_idx[f_mask]
-                    fdf = fdf.sort_index(kind="mergesort")
-                    fdf = fdf[~fdf.index.duplicated(keep="last")]
-                    fdf = fdf.loc[fdf.index <= as_of_pd]
-                    rates = pd.to_numeric(fdf["rate"], errors="coerce")
-                    rates = rates.replace([float("inf"), float("-inf")], float("nan")).dropna()
-                    if not rates.empty:
-                        rates = rates.clip(
-                            lower=-_HL_MAX_HOURLY_FUNDING_ABS,
-                            upper=_HL_MAX_HOURLY_FUNDING_ABS,
-                        )
-                        raw_funding_parts.append(rates)
-            except Exception as exc:
-                warnings.append(f"funding:{coin}: read error ({exc})")
-
-        if raw_funding_parts:
-            merged_rates = (
-                raw_funding_parts[0]
-                if len(raw_funding_parts) == 1
-                else pd.concat(raw_funding_parts)
-            )
-            # Stable sort preserves archive-before-live order on equal timestamps so live wins
-            merged_rates = merged_rates.sort_index(kind="mergesort")
-            merged_rates = merged_rates[~merged_rates.index.duplicated(keep="last")]
-            if not merged_rates.empty:
-                day_keys = (merged_rates.index - pd.Timedelta(nanoseconds=1)).floor("D")
-                grouped_sum = merged_rates.groupby(day_keys).sum()
-                grouped_mean = merged_rates.groupby(day_keys).mean()
-                for ts_day, f_sum_val in grouped_sum.items():
-                    if (ts_day + pd.Timedelta(days=1)) > as_of_pd:
-                        continue
-                    d_str = ts_day.strftime("%Y-%m-%d")
-                    f_sum_f = float(f_sum_val)
-                    f_mean_f = float(grouped_mean.loc[ts_day])
-                    if math.isfinite(f_sum_f) and math.isfinite(f_mean_f):
-                        coin_f_sum[d_str] = max(
-                            -_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_sum_f)
-                        )
-                        coin_f_mean[d_str] = f_mean_f
+        # BEFORE daily aggregation (keep="last" on exact timestamps via stable sort).
+        coin_f_sum, coin_f_mean = _load_coin_funding(coin, funding_sources.get(coin, ()))
 
         if coin_bars or coin_f_sum or coin_f_mean:
             funding_sum[coin] = coin_f_sum
@@ -1660,6 +1667,17 @@ def load_real_hl_market_snapshot(
                         coin_prem[ts_day.strftime("%Y-%m-%d")] = pf
 
         premium[coin] = coin_prem
+
+    # Load funding-only coins (present in funding_recent / live/funding but absent from d1)
+    # into funding_sum / funding_hourly_mean ONLY — never into `ohlcv` or entry `coins`!
+    d1_coin_set = set(coin_keys)
+    for f_coin in sorted(funding_sources.keys()):
+        if f_coin in d1_coin_set:
+            continue
+        f_sum_only, f_mean_only = _load_coin_funding(f_coin, funding_sources[f_coin])
+        if f_sum_only or f_mean_only:
+            funding_sum[f_coin] = f_sum_only
+            funding_hourly_mean[f_coin] = f_mean_only
 
     sorted_dates = sorted(all_dates)
     if max_bars is not None:

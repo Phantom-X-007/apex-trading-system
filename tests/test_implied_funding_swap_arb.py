@@ -918,3 +918,67 @@ def test_audit_a2_h7_explicit_maturity_ts_derives_dtm_and_rejects_conflicting_dt
     assert sigs_drift[bad_idx].days_to_maturity == sigs_clean[bad_idx].days_to_maturity
     assert sim_drift["swap_pv_series"][bad_idx] == sim_clean["swap_pv_series"][bad_idx]
     assert sim_drift["final_equity_usd"] == sim_clean["final_equity_usd"]
+
+
+def test_audit_a3_h7_bound_expiry_retained_while_flat_and_cutoff_applied_at_decision_time() -> None:
+    """Audit A3 H7:
+      1. Bound expiry observation timestamped 100ms BEFORE 24h cutoff and delivered 100ms AFTER
+         MUST be blocked by MATURITY_CLIFF_EXIT at decision time (zero principal opened).
+      2. While flat, omitting a previously bound expiry and supplying a maturity 30s longer
+         MUST STILL enforce the retained bound expiry and block opening inside 24h."""
+    hour_ms = 3_600_000
+    day_ms = 86_400_000
+    fixed_maturity = 1_738_000_000_000
+    warmup = 25
+    # Start warmup ~50 hours before maturity (flat during warmup), binding fixed_maturity on every bar
+    start_ts = fixed_maturity - (day_ms + (warmup + 1) * hour_ms)
+
+    def _make_bar(ev_ts: int, arr_ts: int, r_imp: float, dtm: float, mat_ts: int | None) -> ifsa.ImpliedFundingBar:
+        return ifsa.ImpliedFundingBar(
+            event_ts_ms=ev_ts,
+            arrival_ts_ms=arr_ts,
+            protocol="boros",
+            market_id="BOROS-ETH-CLIFF",
+            instrument="BOROS_FUNDING_SWAP",
+            implied_apr=r_imp,
+            realized_funding_1h=0.10 / ifsa.HOURS_PER_YEAR,
+            days_to_maturity=dtm,
+            maturity_ts_ms=mat_ts,
+            amm_half_spread_bp=7.0,
+            amm_fee_bp=5.0,
+            amm_impact_bp=3.5,
+            perp_fee_bp=4.5,
+            perp_slippage_bp=2.0,
+            gas_usd=3.0,
+        )
+
+    base_bars: list[ifsa.ImpliedFundingBar] = []
+    for i in range(warmup):
+        ev = start_ts + i * hour_ms
+        dtm = (fixed_maturity - ev) / float(day_ms)
+        base_bars.append(_make_bar(ev, ev + 50, 0.10, dtm, fixed_maturity))
+
+    # Case 1: event_ts is 100ms BEFORE 24h cutoff, arrival_ts (decision_ts) is 100ms AFTER 24h cutoff!
+    ev_cutoff = fixed_maturity - day_ms - 100
+    arr_cutoff = fixed_maturity - day_ms + 100
+    bars_case1 = list(base_bars) + [
+        _make_bar(ev_cutoff, arr_cutoff, 0.45, (fixed_maturity - ev_cutoff) / float(day_ms), fixed_maturity)
+    ]
+    sigs_1 = ifsa.score_implied_funding_arb_causal(bars_case1)
+    assert sigs_1[-1].action == "MATURITY_CLIFF_EXIT"
+    assert sigs_1[-1].maturity_cliff_blocked is True
+    assert sigs_1[-1].target_weight == 0.0
+    sim_1 = ifsa.simulate_implied_funding_arb(bars_case1, starting_capital_usd=200_000.0)
+    assert sim_1["contract_notional_series"][-1] == 0.0
+
+    # Case 2: While flat, omit maturity_ts_ms=None and spoof days_to_maturity 30 seconds longer (>24h)!
+    ev_inside = fixed_maturity - day_ms + 1_000
+    arr_inside = ev_inside + 100
+    spoofed_dtm = (day_ms + 30_000) / float(day_ms)  # 24h + 30s
+    bars_case2 = list(base_bars) + [_make_bar(ev_inside, arr_inside, 0.45, spoofed_dtm, None)]
+    sigs_2 = ifsa.score_implied_funding_arb_causal(bars_case2)
+    assert sigs_2[-1].action == "MATURITY_CLIFF_EXIT"
+    assert sigs_2[-1].maturity_cliff_blocked is True
+    assert sigs_2[-1].target_weight == 0.0
+    sim_2 = ifsa.simulate_implied_funding_arb(bars_case2, starting_capital_usd=200_000.0)
+    assert sim_2["contract_notional_series"][-1] == 0.0

@@ -966,3 +966,59 @@ def test_regression_b2_18_exact_rational_adl_threshold_comparison():
     )
     assert res_below["venues"]["hyperliquid"]["adl_band"] == "HIGH"
     assert res_below["venues"]["hyperliquid"]["adl_triggered"] is True
+
+
+def test_audit_b3_bug2_excessive_long_exit_slippage_rejected_and_clamped_loss_consistent() -> None:
+    """Audit B3 #2: Reject exit slippage implying a nonpositive executable price on longs; verify exact exit_px consistency."""
+    venue_states = [
+        {
+            "venue": "hyperliquid",
+            "coin": "ETH",
+            "collateral_usd": "3000.00",
+            "signed_notional_usd": "-10000.00",
+            "entry_price": "2000.00",
+            "adl_eligible": True,
+        },
+        {
+            "venue": "binance",
+            "coin": "ETH",
+            "collateral_usd": "1000.00",
+            "signed_notional_usd": "10000.00",
+            "entry_price": "2000.00",
+            "adl_eligible": False,
+        },
+    ]
+    # 12000 bp (120%) exit slippage on a long implies negative exit price -> MUST fail closed with ValueError!
+    shocks_bad = {
+        "hyperliquid": {
+            "global_price_shock_pct": "-0.10",
+            "adl_queue_active": True,
+            "adl_clip_fraction": "0.50",
+            "post_adl_continuation_bp": "500",
+            "exit_slippage_bp": "50",
+        },
+        "binance": {
+            "global_price_shock_pct": "-0.10",
+            "exit_slippage_bp": "12000",
+        },
+    }
+    with pytest.raises(ValueError, match="nonpositive executable exit price"):
+        evaluate_venue_local_liquidation_step(
+            venue_states, shocks_bad, adl_watch=Decimal("0.005"), adl_high=Decimal("0.01")
+        )
+
+    # Valid 500 bp (5%) slippage on surviving long -> exact algebraic consistency between exit_px and forced_liq_loss_usd
+    shocks_ok = {
+        "hyperliquid": shocks_bad["hyperliquid"],
+        "binance": {
+            "global_price_shock_pct": "-0.10",
+            "exit_slippage_bp": "500",
+        },
+    }
+    res_ok = evaluate_venue_local_liquidation_step(
+        venue_states, shocks_ok, adl_watch=Decimal("0.005"), adl_high=Decimal("0.01")
+    )
+    b_out = res_ok["venues"]["binance"]
+    assert b_out["crisis_exit_price"] > 0.0
+    assert Decimal(b_out["forced_liquidation_loss_usd_exact"]) >= Decimal("0.00")
+    assert b_out["conservation_residual_usd_exact"] == "0.00"

@@ -168,7 +168,7 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §2, §4, §5, §6)
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
@@ -1758,6 +1758,24 @@ def ingest_legacy_observation(
 # ---------------------------------------------------------------------------
 # C283 Causal Clone-Cluster Detection & Deduplication
 # ---------------------------------------------------------------------------
+def _merge_rejected_records(
+    prior: Tuple[RejectedObservation, ...],
+    current: Tuple[RejectedObservation, ...],
+) -> Tuple[RejectedObservation, ...]:
+    """Preserve prior recorded rejections (especially STREAM_IDENTITY_MISMATCH) on re-normalization."""
+    if not prior:
+        return current
+    if not current:
+        return prior
+    merged: List[RejectedObservation] = list(prior)
+    seen = set(prior)
+    for item in current:
+        if item not in seen:
+            merged.append(item)
+            seen.add(item)
+    return tuple(merged)
+
+
 def _coerce_sleeve_input_to_stream(
     sleeve_id: str,
     series_or_stream: Any,
@@ -1794,18 +1812,24 @@ def _coerce_sleeve_input_to_stream(
             and all(o.stream_id == sleeve_id for o in series_or_stream.observations)
         ):
             return series_or_stream, eff_ts
-        return (
-            normalize_legacy_forward_stream(
-                sleeve_id,
-                series_or_stream.observations,
-                decision_ts_ms=eff_ts,
-                matched_control_id=series_or_stream.matched_control_id,
-                max_data_age_ms=max_data_age_ms,
-                max_clock_skew_ms=max_clock_skew_ms,
-                provenance_tier=series_or_stream.provenance_tier,
-            ),
-            eff_ts,
+        renorm = normalize_legacy_forward_stream(
+            sleeve_id,
+            series_or_stream.observations,
+            decision_ts_ms=eff_ts,
+            matched_control_id=series_or_stream.matched_control_id,
+            max_data_age_ms=max_data_age_ms,
+            max_clock_skew_ms=max_clock_skew_ms,
+            provenance_tier=series_or_stream.provenance_tier,
         )
+        if series_or_stream.rejected_records:
+            renorm = replace(
+                renorm,
+                rejected_records=_merge_rejected_records(
+                    series_or_stream.rejected_records,
+                    renorm.rejected_records,
+                ),
+            )
+        return renorm, eff_ts
 
     if isinstance(series_or_stream, (str, bytes)) or not isinstance(series_or_stream, Sequence):
         raise ValueError(f"sleeve_returns[{sleeve_id!r}] must be a Sequence or NormalizedForwardStream")
@@ -2531,6 +2555,14 @@ def _resolve_stream_arg(
             bar_duration_ms=bar_duration_ms,
             provenance_tier=arg.provenance_tier,
         )
+        if arg.rejected_records:
+            norm = replace(
+                norm,
+                rejected_records=_merge_rejected_records(
+                    arg.rejected_records,
+                    norm.rejected_records,
+                ),
+            )
         return norm, obs_ids if obs_ids else (norm.stream_id,)
     if isinstance(arg, Mapping) and "records" in arg:
         sid = str(arg.get("stream_id", default_id)).strip() or default_id

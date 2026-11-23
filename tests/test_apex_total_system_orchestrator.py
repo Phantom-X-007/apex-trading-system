@@ -1905,3 +1905,87 @@ def test_audit_a2_h15_crisis_drawdown_tracks_running_peak_nav_across_stages() ->
     assert bt["within_institutional_25pct"] is False
     assert dyn["all_within_25pct_dd"] is False
     assert bt["survived_no_liquidation"] is True
+
+
+def test_audit_a3_h13_sub_6dp_fraction_mutation_fails_digest_and_float_expiry_alias_rejected() -> None:
+    """Audit A3 H13: Sub-6dp relief fraction tampering MUST invalidate digest, and float expiry alias MUST fail."""
+    dec_ts = 1_763_000_000_000
+    unit_w = [0.0] * len(atso.PILLAR_IDS)
+    unit_w[atso.PILLAR_INDEX["intafaced_house_mm"]] = 0.25
+    unit_w[atso.PILLAR_INDEX["kalman_ecosystem_pairs"]] = 0.25
+    other_pids = [p for p in atso.PILLAR_IDS if p not in ("intafaced_house_mm", "kalman_ecosystem_pairs")]
+    unit_w[atso.PILLAR_INDEX[other_pids[0]]] = 0.25
+    unit_w[atso.PILLAR_INDEX[other_pids[1]]] = 0.25
+
+    valid_proof = atso.build_verified_venue_margin_offset_proof(
+        proof_id="proof-a3-h13",
+        account_id="acct-intafaced-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-long-1",
+        short_position_id="pos-short-1",
+        verified_matched_notional_frac=0.1000000,
+        verified_financing_offset_fraction=0.1000000,
+        proof_as_of_ts_ms=dec_ts - 1_000,
+        proof_expires_ts_ms=dec_ts + 60_000,
+    )
+    ok_list, ok_reasons = atso._validate_margin_offset_proof_bundle(
+        unit_w, [valid_proof], decision_ts_ms=dec_ts
+    )
+    assert len(ok_list) == 1 and not ok_reasons
+
+    # Mutate matched relief fraction from 0.1000000 -> 0.1000004 without recomputing digest -> MUST REJECT!
+    tampered_matched = dict(valid_proof, verified_matched_notional_frac=0.1000004)
+    bad_m, bad_m_reasons = atso._validate_margin_offset_proof_bundle(
+        unit_w, [tampered_matched], decision_ts_ms=dec_ts
+    )
+    assert bad_m == []
+    assert any("attestation_sha256_mismatch" in r for r in bad_m_reasons)
+
+    # Mutate financing relief fraction from 0.1000000 -> 0.1000004 without recomputing digest -> MUST REJECT!
+    tampered_fin = dict(valid_proof, verified_financing_offset_fraction=0.1000004)
+    bad_f, bad_f_reasons = atso._validate_margin_offset_proof_bundle(
+        unit_w, [tampered_fin], decision_ts_ms=dec_ts
+    )
+    assert bad_f == []
+    assert any("attestation_sha256_mismatch" in r for r in bad_f_reasons)
+
+    # Float expiry alias alongside valid int proof_expires_ts_ms -> MUST REJECT before comparing!
+    float_exp = dict(valid_proof, expires_ts_ms=float(dec_ts + 60_000))
+    bad_e, bad_e_reasons = atso._validate_margin_offset_proof_bundle(
+        unit_w, [float_exp], decision_ts_ms=dec_ts
+    )
+    assert bad_e == []
+    assert any("proof_expires_ts_ms" in r for r in bad_e_reasons)
+
+
+def test_audit_a3_h14_walk_forward_propagates_malformed_settled_funding_cashflows() -> None:
+    """Audit A3 H14: Walk-forward MUST propagate malformed settled_funding_cashflows to fail-closed validation."""
+    panel = atso.generate_total_system_panel(n_days=65, seed=303)
+    bad_panel = dict(panel)
+    bad_cf = dict(panel["settled_funding_cashflows"])
+    funding_pid = next(pid for pid in atso.PILLAR_IDS if atso.PILLAR_BY_ID[pid].generates_funding_surplus)
+    bad_cf[funding_pid] = "malformed"
+    bad_panel["settled_funding_cashflows"] = bad_cf
+
+    direct = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        custom_panel=bad_panel,
+    )
+    assert len(direct["excluded_bar_indices"]) == 65
+    assert direct["net_metrics"]["sharpe"] == 0.0
+
+    wf = atso.run_purged_walk_forward_oos(
+        bad_panel,
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        n_splits=2,
+        purge_bars=2,
+        embargo_bars=2,
+        min_train_bars=25,
+    )
+    assert wf["oos_gross_metrics"]["sharpe"] == 0.0
+    assert wf["oos_net_metrics"]["sharpe"] == 0.0
+    assert all(f["oos_net_sharpe"] == 0.0 for f in wf["folds"])

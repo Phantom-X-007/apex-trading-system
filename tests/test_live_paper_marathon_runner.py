@@ -1664,3 +1664,51 @@ def test_audit_a2_m1_max_bars_trim_preserves_funding_for_held_coin_without_retai
         include_hl_shadow=False,
     )
     _assert_funding_settles(snap_parquet, "parquet_loader_max_bars_1")
+
+
+def test_audit_a3_m1_parquet_loader_discovers_funding_only_coins_outside_entry_universe(tmp_path: Path) -> None:
+    """Audit A3 M1: Funding-only coins (no d1 candle file) MUST settle held funding while staying out of entry universe."""
+    pd = pytest.importorskip("pandas")
+    pq_root = tmp_path / "parquet_a3_m1_root"
+    d1_dir = pq_root / "data" / "hl" / "d1"
+    fund_dir = pq_root / "data" / "hl" / "funding_recent"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+    fund_dir.mkdir(parents=True, exist_ok=True)
+
+    pd.DataFrame(
+        {
+            "o": [84500.0],
+            "h": [86000.0],
+            "l": [84000.0],
+            "c": [85000.0],
+            "v": [1e5],
+        },
+        index=pd.DatetimeIndex(["2026-06-05T00:00:00Z"]),
+    ).to_parquet(d1_dir / "BTC.parquet")
+    # Held coin FUNDONLY has ONLY a funding file (+0.005 sum across 2026-06-05) and NO d1 candle!
+    june5_hours = pd.date_range("2026-06-05T01:00:00Z", periods=24, freq="1h")
+    pd.DataFrame({"rate": [0.005 / 24.0] * 24}, index=june5_hours).to_parquet(fund_dir / "FUNDONLY.parquet")
+
+    snap = lpmr.load_real_hl_market_snapshot(
+        root=pq_root,
+        as_of_utc="2026-06-10T00:00:00Z",
+        include_hl_shadow=False,
+    )
+    assert snap.available is True
+    assert snap.coins == ("BTC",)
+    assert "FUNDONLY" not in snap.ohlcv
+    assert "FUNDONLY" in snap.funding_sum
+    assert snap.funding_sum["FUNDONLY"]["2026-06-05"] == pytest.approx(0.005, abs=1e-9)
+
+    # Holding a $10,000 long in FUNDONLY (100 units @ $100) MUST book -$50.00 funding on 2026-06-05!
+    tier = lpmr.DEFAULT_MARATHON_TIERS_BY_ID["prime_35v_prop"]
+    runner = lpmr.LivePaperMarathonRunner(state_dir=tmp_path / "state_a3_m1", tiers=(tier,), live=False)
+    book = runner._books[tier.tier_id]
+    book.positions_qty = {"FUNDONLY": Decimal("100")}
+    book.last_prices = {"FUNDONLY": Decimal("100.00000000")}
+    rec = runner.process_bar(snap, bar_idx=0, as_of_utc="2026-06-10T00:00:00Z", live=False)
+    t_rec = rec["tiers"][tier.tier_id]
+    assert Decimal(str(t_rec["funding_carry_usd"])) == Decimal("-50.0")
+    assert Decimal(t_rec["end_nav_usd_dec"]) == Decimal("199950.00000000")
+    assert abs(t_rec["equity_conservation_residual_usd"]) <= 1e-8
+    assert t_rec["nav_provisional"] is True

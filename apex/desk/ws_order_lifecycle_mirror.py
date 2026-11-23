@@ -1393,6 +1393,9 @@ class OrderLifecycleMirror:
         self._pair_fallback_attempts: Dict[str, int] = {}
         self._seen_fill_ids: Set[str] = set()
         self._confirmed_fill_attribution: Dict[str, str] = {}
+        self._confirmed_fill_details: Dict[
+            str, Tuple[str, str, Decimal, Decimal, Optional[Decimal], bool]
+        ] = {}
 
         self._orphan_actions: List[OrphanFallbackAction] = []
         self._foreign_events: List[Dict[str, Any]] = []
@@ -1954,6 +1957,14 @@ class OrderLifecycleMirror:
         order.fill_ids = order.fill_ids + (fill_id,)
         self._seen_fill_ids.add(fill_id)
         self._confirmed_fill_attribution[fill_id] = owner_key
+        self._confirmed_fill_details[fill_id] = (
+            owner_key,
+            order.coin,
+            fill_qty,
+            fill_px,
+            fee_val,
+            is_maker,
+        )
         return True, status_label
 
     def ingest_event(self, frame: WsOrderEvent, now_ms: int) -> IngestResult:
@@ -2432,9 +2443,21 @@ class OrderLifecycleMirror:
             batch_fill_owners[fill_id] = owner_key
             return True
 
+        def _order_watermark_floors(ord_obj: OrderLifecycleState) -> Tuple[int, int]:
+            floor_ts = ord_obj.sent_ts_ms
+            if ord_obj.last_event_ts_ms is not None and ord_obj.last_event_ts_ms > floor_ts:
+                floor_ts = ord_obj.last_event_ts_ms
+            if ord_obj.cancel_sent_ts_ms is not None and ord_obj.cancel_sent_ts_ms > floor_ts:
+                floor_ts = ord_obj.cancel_sent_ts_ms
+            if self._last_known_event_ts_ms is not None and self._last_known_event_ts_ms > floor_ts:
+                floor_ts = self._last_known_event_ts_ms
+            floor_seq = max(ord_obj.created_seq_num, ord_obj.last_seq_num, self._highest_observed_seq)
+            return floor_ts, floor_seq
+
         # Validate optional reconciled_fills upfront so snapshot cumulative fills AND omitted
         # orders share one authoritative fill-evidence table and global fill_id attribution guard.
         fills_by_cloid: Dict[str, List[RestFillRecord]] = {}
+        batch_fill_records: Dict[str, RestFillRecord] = {}
         if reconciled_fills is not None:
             for frec in reconciled_fills:
                 if not isinstance(frec, RestFillRecord):
@@ -2453,6 +2476,44 @@ class OrderLifecycleMirror:
                     continue
                 if not _check_rest_fill_owner(frec.fill_id, frec.cloid):
                     continue
+                prev_batch = batch_fill_records.get(frec.fill_id)
+                if prev_batch is not None:
+                    if (
+                        prev_batch.cloid != frec.cloid
+                        or prev_batch.coin != frec.coin
+                        or prev_batch.fill_qty != frec.fill_qty
+                        or prev_batch.fill_px != frec.fill_px
+                        or prev_batch.is_maker != frec.is_maker
+                        or prev_batch.fee_usd != frec.fee_usd
+                    ):
+                        _add_conflict(
+                            f"{frec.cloid}: REST_FILL_CONFLICTING_EVIDENCE — conflicting duplicate "
+                            f"RestFillRecord for fill_id {frec.fill_id!r}",
+                            cloid=frec.cloid,
+                        )
+                    continue
+                prev_confirmed = self._confirmed_fill_details.get(frec.fill_id)
+                if prev_confirmed is not None:
+                    _, p_coin, p_qty, p_px, p_fee, p_maker = prev_confirmed
+                    fee_conflict = (
+                        frec.fee_usd is not None
+                        and p_fee is not None
+                        and q_usd(frec.fee_usd) != q_usd(p_fee)
+                    )
+                    if (
+                        p_coin != frec.coin
+                        or p_qty != frec.fill_qty
+                        or p_px != frec.fill_px
+                        or p_maker != frec.is_maker
+                        or fee_conflict
+                    ):
+                        _add_conflict(
+                            f"{frec.cloid}: REST_FILL_CONFLICTING_EVIDENCE — fill_id {frec.fill_id!r} "
+                            f"disagrees with previously confirmed fill details",
+                            cloid=frec.cloid,
+                        )
+                        continue
+                batch_fill_records[frec.fill_id] = frec
                 fills_by_cloid.setdefault(frec.cloid, []).append(frec)
 
         for snap, must_be_terminal in combined_snaps:
@@ -2481,10 +2542,19 @@ class OrderLifecycleMirror:
                     cloid=snap.cloid,
                 )
                 continue
-            if sts is not None and sts < order.sent_ts_ms:
+            order_floor_ts, order_floor_seq = _order_watermark_floors(order)
+            if sts is None or sts < order_floor_ts:
                 _add_conflict(
                     f"{snap.cloid}: REST_SNAPSHOT_PREDATES_UNRESOLVED_INTENT — "
-                    f"snapshot_ts_ms={sts} < created_ts_ms={order.sent_ts_ms}",
+                    f"snapshot_ts_ms={sts} < required_ts_ms={order_floor_ts} "
+                    f"(created_ts_ms={order.sent_ts_ms}, last_known_event_ts_ms={self._last_known_event_ts_ms})",
+                    cloid=snap.cloid,
+                )
+                continue
+            if snap_seq < order_floor_seq:
+                _add_conflict(
+                    f"{snap.cloid}: REST_SNAPSHOT_SEQ_PREDATES_INTENT — "
+                    f"snapshot_seq_num={snap_seq} < required_seq={order_floor_seq}",
                     cloid=snap.cloid,
                 )
                 continue
@@ -2663,22 +2733,36 @@ class OrderLifecycleMirror:
                 )
                 continue
 
-            # Fix #8: Match & retain REST reconciled_fills / fill_ids for any cumulative fill increase
-            # so delayed WS frames carrying the same fill_id are cleanly deduplicated as no-ops.
+            # Fix #8: Match & retain REST reconciled_fills / fill_ids for EVERY cumulative fill
+            # increase (including terminal rows) and verify unique qty/notional/fee consistency
+            # BEFORE commit so delayed WS frames can never double-credit or misstate a fill.
             delta_qty = _normalize_zero(snap.filled_qty - order.filled_qty)
             already_seen_for_order = set(order.fill_ids)
             commit_fill_ids: List[str] = list(snap.fill_ids)
+            snap_new_fills: List[RestFillRecord] = []
             if reconciled_fills is not None:
                 cloid_fills = fills_by_cloid.get(snap.cloid, ())
                 local_seen_fids = set(already_seen_for_order)
                 new_evidence_qty = _DEC_ZERO
+                new_evidence_notional = _DEC_ZERO
+                new_evidence_fees = _DEC_ZERO
                 for frec in cloid_fills:
                     if frec.fill_id not in commit_fill_ids:
                         commit_fill_ids.append(frec.fill_id)
                     if frec.fill_id in local_seen_fids:
                         continue
                     local_seen_fids.add(frec.fill_id)
+                    snap_new_fills.append(frec)
                     new_evidence_qty = _normalize_zero(new_evidence_qty + frec.fill_qty)
+                    new_evidence_notional = _normalize_zero(
+                        new_evidence_notional + (frec.fill_qty * frec.fill_px)
+                    )
+                    fee_val = (
+                        self._estimate_fill_fee(frec.fill_qty, frec.fill_px, frec.is_maker)
+                        if frec.fee_usd is None
+                        else frec.fee_usd
+                    )
+                    new_evidence_fees = _normalize_zero(new_evidence_fees + fee_val)
                 if new_evidence_qty != delta_qty:
                     _add_conflict(
                         f"{snap.cloid}: REST_FILL_EVIDENCE_MISMATCH — REST cumulative filled_qty increase "
@@ -2694,12 +2778,33 @@ class OrderLifecycleMirror:
                         cloid=snap.cloid,
                     )
                     continue
+                if delta_qty > _DEC_ZERO and snap.avg_fill_px is not None:
+                    expected_cum_notional = _normalize_zero(
+                        order.filled_notional_usd + new_evidence_notional
+                    )
+                    expected_avg_px = expected_cum_notional / snap.filled_qty
+                    if abs(q_px(expected_avg_px) - q_px(snap.avg_fill_px)) > Decimal("0.000001"):
+                        _add_conflict(
+                            f"{snap.cloid}: REST_FILL_NOTIONAL_MISMATCH — reconciled_fills VWAP "
+                            f"({q_px(expected_avg_px)}) != snapshot avg_fill_px ({q_px(snap.avg_fill_px)})",
+                            cloid=snap.cloid,
+                        )
+                        continue
+                if delta_qty > _DEC_ZERO and snap.fees_paid_usd is not None:
+                    expected_cum_fees = _normalize_zero(order.fees_paid_usd + new_evidence_fees)
+                    if abs(q_usd(expected_cum_fees) - q_usd(snap.fees_paid_usd)) > Decimal("0.000001"):
+                        _add_conflict(
+                            f"{snap.cloid}: REST_FILL_FEE_MISMATCH — reconciled_fills cumulative fees "
+                            f"({q_usd(expected_cum_fees)}) != snapshot fees_paid_usd ({q_usd(snap.fees_paid_usd)})",
+                            cloid=snap.cloid,
+                        )
+                        continue
             else:
                 new_snap_fids = [fid for fid in snap.fill_ids if fid not in already_seen_for_order]
-                if delta_qty > _DEC_ZERO and not new_snap_fids and target_state not in TERMINAL_ORDER_STATES:
+                if delta_qty > _DEC_ZERO and not new_snap_fids:
                     _add_conflict(
-                        f"{snap.cloid}: REST_FILL_EVIDENCE_MISSING — live REST filled_qty increase "
-                        f"({delta_qty}) requires fill_ids or reconciled_fills evidence",
+                        f"{snap.cloid}: REST_FILL_EVIDENCE_MISSING — REST filled_qty increase "
+                        f"({delta_qty}) requires attributable fill_ids or reconciled_fills evidence",
                         cloid=snap.cloid,
                     )
                     continue
@@ -2713,6 +2818,7 @@ class OrderLifecycleMirror:
                 "target_cancelled": target_cancelled,
                 "increment_cancel_race": increment_cancel_race,
                 "commit_fill_ids": tuple(dict.fromkeys(commit_fill_ids)),
+                "new_fills": snap_new_fills,
             }
 
         # Account for EVERY tracked unresolved order omitted from REST open/terminal snapshots.
@@ -2877,24 +2983,62 @@ class OrderLifecycleMirror:
                     snap = plan["snap"]
                     if snap.venue_order_id is not None:
                         order.venue_order_id = snap.venue_order_id
-                    delta_qty = _normalize_zero(snap.filled_qty - order.filled_qty)
-                    if delta_qty > _DEC_ZERO:
-                        assert snap.avg_fill_px is not None
-                        order.filled_qty = snap.filled_qty
-                        order.avg_fill_px = snap.avg_fill_px
-                        order.filled_notional_usd = _normalize_zero(snap.filled_qty * snap.avg_fill_px)
-                        if snap.fees_paid_usd is not None:
-                            order.fees_paid_usd = snap.fees_paid_usd
-                        else:
-                            order.fees_paid_usd = _normalize_zero(
-                                order.fees_paid_usd
-                                + self._estimate_fill_fee(delta_qty, snap.avg_fill_px, order.post_only)
-                            )
-                        if order.post_only:
-                            order.maker_filled_qty = _normalize_zero(order.maker_filled_qty + delta_qty)
-                        else:
-                            order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + delta_qty)
                     owner_key = f"order:{cid}"
+                    delta_qty = _normalize_zero(snap.filled_qty - order.filled_qty)
+                    plan_new_fills: List[RestFillRecord] = plan.get("new_fills", [])
+                    if delta_qty > _DEC_ZERO:
+                        if plan_new_fills:
+                            for frec in plan_new_fills:
+                                slice_notional = frec.fill_qty * frec.fill_px
+                                order.filled_qty = _normalize_zero(order.filled_qty + frec.fill_qty)
+                                order.filled_notional_usd = _normalize_zero(
+                                    order.filled_notional_usd + slice_notional
+                                )
+                                order.avg_fill_px = order.filled_notional_usd / order.filled_qty
+                                fee_val = (
+                                    self._estimate_fill_fee(frec.fill_qty, frec.fill_px, frec.is_maker)
+                                    if frec.fee_usd is None
+                                    else frec.fee_usd
+                                )
+                                order.fees_paid_usd = _normalize_zero(order.fees_paid_usd + fee_val)
+                                if frec.is_maker:
+                                    order.maker_filled_qty = _normalize_zero(
+                                        order.maker_filled_qty + frec.fill_qty
+                                    )
+                                else:
+                                    order.taker_filled_qty = _normalize_zero(
+                                        order.taker_filled_qty + frec.fill_qty
+                                    )
+                                self._confirmed_fill_details[frec.fill_id] = (
+                                    owner_key,
+                                    order.coin,
+                                    frec.fill_qty,
+                                    frec.fill_px,
+                                    fee_val,
+                                    frec.is_maker,
+                                )
+                        else:
+                            assert snap.avg_fill_px is not None
+                            order.filled_qty = snap.filled_qty
+                            order.avg_fill_px = snap.avg_fill_px
+                            order.filled_notional_usd = _normalize_zero(
+                                snap.filled_qty * snap.avg_fill_px
+                            )
+                            if snap.fees_paid_usd is not None:
+                                order.fees_paid_usd = snap.fees_paid_usd
+                            else:
+                                order.fees_paid_usd = _normalize_zero(
+                                    order.fees_paid_usd
+                                    + self._estimate_fill_fee(delta_qty, snap.avg_fill_px, order.post_only)
+                                )
+                            if order.post_only:
+                                order.maker_filled_qty = _normalize_zero(
+                                    order.maker_filled_qty + delta_qty
+                                )
+                            else:
+                                order.taker_filled_qty = _normalize_zero(
+                                    order.taker_filled_qty + delta_qty
+                                )
                     for fid in plan["commit_fill_ids"]:
                         if fid not in order.fill_ids:
                             order.fill_ids = order.fill_ids + (fid,)
@@ -2919,6 +3063,14 @@ class OrderLifecycleMirror:
                             order.maker_filled_qty = _normalize_zero(order.maker_filled_qty + frec.fill_qty)
                         else:
                             order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + frec.fill_qty)
+                        self._confirmed_fill_details[frec.fill_id] = (
+                            owner_key,
+                            order.coin,
+                            frec.fill_qty,
+                            frec.fill_px,
+                            fee_val,
+                            frec.is_maker,
+                        )
                         order.fill_ids = order.fill_ids + (frec.fill_id,)
                         self._seen_fill_ids.add(frec.fill_id)
                         self._confirmed_fill_attribution[frec.fill_id] = owner_key
@@ -3122,10 +3274,12 @@ class OrderLifecycleMirror:
             fb.requested_qty, new_filled, new_pending, new_failed
         )
 
-        # Fix #9: Bind each confirmed venue fill_id globally to ONE unique order or fallback
-        # BEFORE mutating confirmed_filled_qty so the same fill_id can NEVER be double-credited.
+        # Fix #9: Require new, globally unique per-fill evidence for EVERY positive confirmed
+        # quantity delta while keeping exact replays idempotent. Bind each confirmed fill_id
+        # globally to ONE unique order or fallback BEFORE mutating confirmed_filled_qty.
         owner_key = f"fallback:{fid}"
-        for cfid in parsed_fids:
+        unique_fids = tuple(dict.fromkeys(parsed_fids))
+        for cfid in unique_fids:
             existing_owner = self._confirmed_fill_attribution.get(cfid)
             if existing_owner is not None and existing_owner != owner_key:
                 self._halt_on_conservation_violation(
@@ -3142,12 +3296,56 @@ class OrderLifecycleMirror:
                     f"{existing_owner!r}; cannot re-attribute to {owner_key!r}"
                 )
 
+        delta_filled = _normalize_zero(new_filled - fb.confirmed_filled_qty)
+        new_fids = tuple(cfid for cfid in unique_fids if cfid not in fb.fill_ids)
+        if delta_filled > _DEC_ZERO:
+            if not new_fids:
+                self._halt_on_conservation_violation(
+                    kind="FALLBACK_FILL_EVIDENCE_MISSING_HALT",
+                    payload={
+                        "fallback_id": fid,
+                        "delta_filled": _dec_to_canon_str(delta_filled),
+                        "supplied_fill_ids": list(unique_fids),
+                        "existing_fill_ids": list(fb.fill_ids),
+                    },
+                )
+                raise QuantityConservationError(
+                    f"FALLBACK_FILL_EVIDENCE_REQUIRED: positive confirmed_filled_qty delta "
+                    f"({delta_filled}) for fallback {fid} requires new globally unique fill_ids"
+                )
+            for cfid in new_fids:
+                if cfid in self._seen_fill_ids or cfid in self._confirmed_fill_attribution:
+                    self._halt_on_conservation_violation(
+                        kind="DUPLICATE_FILL_ATTRIBUTION_HALT",
+                        payload={
+                            "fill_id": cfid,
+                            "attempted_owner": owner_key,
+                            "fallback_id": fid,
+                        },
+                    )
+                    raise QuantityConservationError(
+                        f"DUPLICATE_FILL_ATTRIBUTION: fill_id {cfid!r} already consumed; "
+                        f"cannot reuse for positive delta on {owner_key!r}"
+                    )
+        elif new_fids:
+            self._halt_on_conservation_violation(
+                kind="FALLBACK_ZERO_DELTA_NEW_FILL_IDS_HALT",
+                payload={
+                    "fallback_id": fid,
+                    "new_fill_ids": list(new_fids),
+                },
+            )
+            raise QuantityConservationError(
+                f"FALLBACK_ZERO_DELTA_NEW_FILL_IDS: cannot attach new fill_ids {list(new_fids)!r} "
+                f"to zero confirmed_filled_qty delta on fallback {fid}"
+            )
+
         fb.status = target_status
         fb.confirmed_filled_qty = new_filled
         fb.pending_qty = new_pending
         fb.failed_qty = new_failed
         fb.avg_fill_px = parsed_px
-        for cfid in parsed_fids:
+        for cfid in unique_fids:
             if cfid not in fb.fill_ids:
                 fb.fill_ids = fb.fill_ids + (cfid,)
             self._seen_fill_ids.add(cfid)

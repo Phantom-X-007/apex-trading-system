@@ -1914,31 +1914,55 @@ def _project_unit_weights_polytope(
     return w, ""
 
 
+def _canonical_proof_float(val: Any) -> float:
+    """Canonical exact float representation bound identically in digest AND validation."""
+    f = float(val)
+    return 0.0 if f == 0.0 else f
+
+
 def _resolve_margin_proof_pair_field(
     proof: Mapping[str, Any],
     primary_key: str,
     alias_key: str,
     *,
     required: bool,
+    require_int_ts: bool = False,
 ) -> Tuple[Any, bool]:
-    """Resolve a canonical margin-proof field and optional alias, rejecting any conflict."""
+    """Resolve a canonical margin-proof field and optional alias, validating BOTH before comparing."""
     has_primary = primary_key in proof and proof[primary_key] is not None
     has_alias = alias_key in proof and proof[alias_key] is not None
     if has_primary and has_alias:
         p_val = proof[primary_key]
         a_val = proof[alias_key]
-        if isinstance(p_val, bool) or isinstance(a_val, bool):
-            return None, False
-        if _is_finite_number(p_val) and _is_finite_number(a_val):
-            if abs(float(p_val) - float(a_val)) > 1e-12:
+        if require_int_ts:
+            if not _is_valid_ts_ms(p_val) or not _is_valid_ts_ms(a_val):
                 return None, False
-        elif p_val != a_val:
+            if int(p_val) != int(a_val):
+                return None, False
+            return int(p_val), True
+        if not _is_finite_number(p_val) or not _is_finite_number(a_val):
             return None, False
-        return p_val, True
+        if _canonical_proof_float(p_val) != _canonical_proof_float(a_val):
+            return None, False
+        return _canonical_proof_float(p_val), True
     if has_primary:
-        return proof[primary_key], True
+        p_val = proof[primary_key]
+        if require_int_ts:
+            if not _is_valid_ts_ms(p_val):
+                return None, False
+            return int(p_val), True
+        if not _is_finite_number(p_val):
+            return None, False
+        return _canonical_proof_float(p_val), True
     if has_alias:
-        return proof[alias_key], True
+        a_val = proof[alias_key]
+        if require_int_ts:
+            if not _is_valid_ts_ms(a_val):
+                return None, False
+            return int(a_val), True
+        if not _is_finite_number(a_val):
+            return None, False
+        return _canonical_proof_float(a_val), True
     if required:
         return None, False
     return None, True
@@ -1950,12 +1974,12 @@ def compute_margin_offset_proof_digest(proof: Mapping[str, Any]) -> str:
     if not isinstance(schema_val, str) or schema_val != MARGIN_OFFSET_PROOF_SCHEMA:
         raise ValueError(f"unsupported margin offset proof schema: {schema_val!r}")
     as_of_raw, as_of_ok = _resolve_margin_proof_pair_field(
-        proof, "proof_as_of_ts_ms", "as_of_ts_ms", required=True
+        proof, "proof_as_of_ts_ms", "as_of_ts_ms", required=True, require_int_ts=True
     )
     if not as_of_ok or not _is_valid_ts_ms(as_of_raw):
         raise ValueError(f"invalid or conflicting proof_as_of_ts_ms: {as_of_raw!r}")
     exp_raw, exp_ok = _resolve_margin_proof_pair_field(
-        proof, "proof_expires_ts_ms", "expires_ts_ms", required=False
+        proof, "proof_expires_ts_ms", "expires_ts_ms", required=False, require_int_ts=True
     )
     if not exp_ok or (exp_raw is not None and not _is_valid_ts_ms(exp_raw)):
         raise ValueError(f"invalid or conflicting proof_expires_ts_ms: {exp_raw!r}")
@@ -1979,8 +2003,8 @@ def compute_margin_offset_proof_digest(proof: Mapping[str, Any]) -> str:
         "short_pillar_id": str(proof["short_pillar_id"]).strip(),
         "long_position_id": str(proof["long_position_id"]).strip(),
         "short_position_id": str(proof["short_position_id"]).strip(),
-        "verified_matched_notional_frac": _clean_float(float(matched_raw), 6),
-        "verified_financing_offset_fraction": _clean_float(float(fin_raw), 6),
+        "verified_matched_notional_frac": _canonical_proof_float(matched_raw),
+        "verified_financing_offset_fraction": _canonical_proof_float(fin_raw),
         "proof_as_of_ts_ms": int(as_of_raw),
         "proof_expires_ts_ms": None if exp_raw is None else int(exp_raw),
         "venue_margin_engine_verified": bool(proof["venue_margin_engine_verified"]),
@@ -2178,7 +2202,7 @@ def _validate_margin_offset_proof_bundle(
         short_pos_clean = short_pos.strip()
 
         proof_ts, as_of_ok = _resolve_margin_proof_pair_field(
-            proof, "proof_as_of_ts_ms", "as_of_ts_ms", required=True
+            proof, "proof_as_of_ts_ms", "as_of_ts_ms", required=True, require_int_ts=True
         )
         if not as_of_ok or not _is_valid_ts_ms(proof_ts):
             reasons.append(f"{tag}:missing_or_invalid_proof_as_of_ts_ms")
@@ -2191,10 +2215,10 @@ def _validate_margin_offset_proof_bundle(
             continue
 
         exp_ts, exp_ok = _resolve_margin_proof_pair_field(
-            proof, "proof_expires_ts_ms", "expires_ts_ms", required=False
+            proof, "proof_expires_ts_ms", "expires_ts_ms", required=False, require_int_ts=True
         )
         if not exp_ok:
-            reasons.append(f"{tag}:conflicting_proof_expires_ts_ms")
+            reasons.append(f"{tag}:conflicting_or_invalid_proof_expires_ts_ms")
             continue
         if exp_ts is not None:
             if not _is_valid_ts_ms(exp_ts) or exp_ts < proof_ts or decision_ts_ms > exp_ts:
@@ -2207,7 +2231,7 @@ def _validate_margin_offset_proof_bundle(
         if not matched_ok or not _is_finite_number(raw_matched) or not (0.0 < float(raw_matched) <= 0.50):
             reasons.append(f"{tag}:invalid_or_missing_verified_matched_notional_frac")
             continue
-        matched_frac = float(raw_matched)
+        matched_frac = _canonical_proof_float(raw_matched)
 
         raw_fin_off = proof.get("verified_financing_offset_fraction", 0.0)
         if raw_fin_off is None:
@@ -2215,7 +2239,7 @@ def _validate_margin_offset_proof_bundle(
         if not _is_finite_number(raw_fin_off) or not (0.0 <= float(raw_fin_off) <= 0.50):
             reasons.append(f"{tag}:invalid_verified_financing_offset_fraction")
             continue
-        fin_off = float(raw_fin_off)
+        fin_off = _canonical_proof_float(raw_fin_off)
 
         attestation = proof.get("attestation_sha256")
         if not _is_hex_sha256(attestation):
@@ -4737,16 +4761,26 @@ def run_purged_walk_forward_oos(
             "pillar_vols": {pid: list(panel["pillar_vols"][pid][lo : hi_inclusive + 1]) for pid in PILLAR_IDS},
             "context_bars": list(ctx_bars[lo : hi_inclusive + 1]),
         }
-        if isinstance(panel_settled_cf, Mapping):
-            sub["settled_funding_cashflows"] = {
-                pid: list(seq[lo : hi_inclusive + 1])
-                for pid, seq in panel_settled_cf.items()
-                if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes))
-            }
-        elif isinstance(panel_settled_cf, Sequence) and not isinstance(panel_settled_cf, (str, bytes)):
-            sub["settled_funding_cashflows"] = list(panel_settled_cf[lo : hi_inclusive + 1])
-        if isinstance(panel_dec_ts, Sequence) and not isinstance(panel_dec_ts, (str, bytes)):
-            sub["decision_timestamps_ms"] = list(panel_dec_ts[lo : hi_inclusive + 1])
+        if "settled_funding_cashflows" in panel and panel_settled_cf is not None:
+            if isinstance(panel_settled_cf, Mapping):
+                sliced_cf: Dict[Any, Any] = {}
+                for pid, seq in panel_settled_cf.items():
+                    if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+                        sliced_cf[pid] = list(seq[lo : hi_inclusive + 1])
+                    else:
+                        # Preserve malformed non-sequence series intact so replay fails closed!
+                        sliced_cf[pid] = seq
+                sub["settled_funding_cashflows"] = sliced_cf
+            elif isinstance(panel_settled_cf, Sequence) and not isinstance(panel_settled_cf, (str, bytes)):
+                sub["settled_funding_cashflows"] = list(panel_settled_cf[lo : hi_inclusive + 1])
+            else:
+                # Preserve malformed container intact so replay fails closed!
+                sub["settled_funding_cashflows"] = panel_settled_cf
+        if "decision_timestamps_ms" in panel and panel_dec_ts is not None:
+            if isinstance(panel_dec_ts, Sequence) and not isinstance(panel_dec_ts, (str, bytes)):
+                sub["decision_timestamps_ms"] = list(panel_dec_ts[lo : hi_inclusive + 1])
+            else:
+                sub["decision_timestamps_ms"] = panel_dec_ts
         return sub
 
     for fold in range(n_splits):

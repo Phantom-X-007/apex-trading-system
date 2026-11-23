@@ -2010,9 +2010,7 @@ def simulate_intraday_breadth_engine(
                             qty = min(abs(held_qty), qty)
 
                     fill_rounded_usd = qty * exec_px
-                    sub_min_notional = fill_rounded_usd < config.min_order_usd and (
-                        depth_limited or max_fill_usd < config.min_order_usd or not is_full_close
-                    )
+                    sub_min_notional = fill_rounded_usd < config.min_order_usd
 
                     if qty <= 0.0 or sub_min_notional:
                         rejected_orders += 1

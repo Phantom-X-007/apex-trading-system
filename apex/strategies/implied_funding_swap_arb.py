@@ -956,37 +956,49 @@ _MATURITY_DTM_CONFLICT_TOL_DAYS: float = 0.25
 def _resolve_effective_dtm_days(
     bar: ImpliedFundingBar,
     cid: Optional["_ContractIdentity"] = None,
-) -> Tuple[Optional[float], Optional[str]]:
-    """Derive effective `days_to_maturity` strictly from explicit `maturity_ts_ms` when bound.
+    *,
+    bound_maturity_ts_ms: Optional[int] = None,
+) -> Tuple[Optional[float], Optional[str], Optional[int]]:
+    """Derive effective `days_to_maturity` strictly from explicit/bound `maturity_ts_ms`.
 
-    Finding H7: Whenever an explicit `maturity_ts_ms` is bound on the bar/contract,
-    derive `days_to_maturity` strictly from `(maturity_ts_ms - event_ts_ms) / 86_400_000.0`
-    and fail-closed reject (`REJECT_CONTRACT_MISMATCH`) any bar whose supplied
-    `days_to_maturity` materially conflicts with the bound expiry (`> 0.25` days)
-    or where `maturity_ts_ms <= event_ts_ms`.
+    Finding H7: Whenever an explicit `maturity_ts_ms` is present on the bar OR already
+    bound for this market contract (even while flat), derive `days_to_maturity` strictly
+    from `(bound_mat_ts - event_ts_ms) / 86_400_000.0` and fail-closed reject
+    (`REJECT_CONTRACT_MISMATCH`) any bar whose explicit expiry conflicts with the active
+    unexpired bound expiry, whose supplied `days_to_maturity` materially conflicts
+    (`> 0.25` days), or where `bound_mat_ts <= event_ts_ms`.
     """
     if not _is_finite_real(bar.days_to_maturity) or float(bar.days_to_maturity) <= 0.0:
-        return (None, "REJECT_INVALID")
+        return (None, "REJECT_INVALID", None)
+
+    if isinstance(bar.event_ts_ms, bool) or not isinstance(bar.event_ts_ms, int) or bar.event_ts_ms <= 0:
+        return (None, "REJECT_INVALID_TIMESTAMP", None)
 
     bound_mat_ts: Optional[int] = None
     if bar.maturity_ts_ms is not None:
         if isinstance(bar.maturity_ts_ms, bool) or not isinstance(bar.maturity_ts_ms, int) or bar.maturity_ts_ms <= 0:
-            return (None, "REJECT_INVALID_TIMESTAMP")
-        bound_mat_ts = int(bar.maturity_ts_ms)
+            return (None, "REJECT_INVALID_TIMESTAMP", None)
+        explicit_mat = int(bar.maturity_ts_ms)
+        if bound_maturity_ts_ms is not None and explicit_mat != bound_maturity_ts_ms:
+            # Allow rebinding on the same market_id ONLY after the prior bound contract expired.
+            if not (bar.event_ts_ms >= bound_maturity_ts_ms and explicit_mat > bound_maturity_ts_ms):
+                return (None, "REJECT_CONTRACT_MISMATCH", None)
+        bound_mat_ts = explicit_mat
+    elif bound_maturity_ts_ms is not None and bar.event_ts_ms < bound_maturity_ts_ms:
+        # Retain previously bound expiry across observations (including while flat!).
+        bound_mat_ts = int(bound_maturity_ts_ms)
     elif cid is not None and cid.maturity_explicit:
         bound_mat_ts = int(cid.maturity_ts_ms)
 
     if bound_mat_ts is not None:
-        if isinstance(bar.event_ts_ms, bool) or not isinstance(bar.event_ts_ms, int) or bar.event_ts_ms <= 0:
-            return (None, "REJECT_INVALID_TIMESTAMP")
         derived_dtm = (float(bound_mat_ts) - float(bar.event_ts_ms)) / 86_400_000.0
         if not math.isfinite(derived_dtm) or derived_dtm <= 0.0:
-            return (None, "REJECT_CONTRACT_MISMATCH")
+            return (None, "REJECT_CONTRACT_MISMATCH", None)
         if abs(float(bar.days_to_maturity) - derived_dtm) > _MATURITY_DTM_CONFLICT_TOL_DAYS:
-            return (None, "REJECT_CONTRACT_MISMATCH")
-        return (derived_dtm, None)
+            return (None, "REJECT_CONTRACT_MISMATCH", None)
+        return (derived_dtm, None, bound_mat_ts)
 
-    return (float(bar.days_to_maturity), None)
+    return (float(bar.days_to_maturity), None, None)
 
 
 def _market_series_base(market_id_norm: str) -> str:
@@ -1214,7 +1226,7 @@ def _validate_bar_causal(
     cid = _extract_contract_identity(bar)
     if cid is None:
         return "REJECT_INVALID"
-    _eff_dtm, dtm_err = _resolve_effective_dtm_days(bar, cid)
+    _eff_dtm, dtm_err, _bound_mat = _resolve_effective_dtm_days(bar, cid)
     if dtm_err is not None:
         return dtm_err
     return None
@@ -1273,6 +1285,7 @@ def score_implied_funding_arb_causal(
     prev_event_ts: Optional[int] = None
     prev_event_ts_by_contract: Dict[Tuple[str, str, str, str, str, int], int] = {}
     seen_settlements_by_contract: Dict[Tuple[str, str, str, str, str, int], set] = {}
+    bound_expiry_by_market: Dict[Tuple[str, str, str, str, str], int] = {}
     active_series_family: Optional[Tuple[str, str, str, str, str]] = None
     active_market_id: Optional[str] = None
     open_contract_id: Optional[_ContractIdentity] = None
@@ -1290,6 +1303,24 @@ def score_implied_funding_arb_causal(
             else (int(bar.arrival_ts_ms) if isinstance(bar.arrival_ts_ms, int) and not isinstance(bar.arrival_ts_ms, bool) else 0)
         )
         cid_pre = _extract_contract_identity(bar)
+        market_key = (
+            (cid_pre.venue, cid_pre.protocol, cid_pre.market_id, cid_pre.symbol, cid_pre.instrument)
+            if cid_pre is not None
+            else None
+        )
+        prior_bound_mat = bound_expiry_by_market.get(market_key) if market_key is not None else None
+        if cid_pre is not None and not cid_pre.maturity_explicit and prior_bound_mat is not None and isinstance(bar.event_ts_ms, int) and not isinstance(bar.event_ts_ms, bool) and bar.event_ts_ms < prior_bound_mat:
+            cid_pre = _ContractIdentity(
+                venue=cid_pre.venue,
+                protocol=cid_pre.protocol,
+                market_id=cid_pre.market_id,
+                series_base=cid_pre.series_base,
+                symbol=cid_pre.symbol,
+                instrument=cid_pre.instrument,
+                maturity_ts_ms=prior_bound_mat,
+                maturity_bucket_ms=prior_bound_mat,
+                maturity_explicit=True,
+            )
         s_key = cid_pre.settlement_key() if cid_pre is not None else None
         seen_for_contract = seen_settlements_by_contract.get(s_key) if s_key is not None else None
         prev_contract_ts = prev_event_ts_by_contract.get(s_key) if s_key is not None else None
@@ -1309,7 +1340,11 @@ def score_implied_funding_arb_causal(
             continue
 
         cid = cid_pre
-        eff_dtm, dtm_err = _resolve_effective_dtm_days(bar, cid)
+        eff_dtm, dtm_err, resolved_bound_mat = _resolve_effective_dtm_days(
+            bar,
+            cid,
+            bound_maturity_ts_ms=prior_bound_mat,
+        )
         if dtm_err is not None or eff_dtm is None:
             signals.append(_flat_signal(bar, dec_ts, dtm_err or "REJECT_CONTRACT_MISMATCH", guard_triggered=True))
             continue
@@ -1332,6 +1367,8 @@ def score_implied_funding_arb_causal(
             active_series_family = cid.series_family()
         if active_market_id is None or is_valid_roll:
             active_market_id = cid.market_id
+        if resolved_bound_mat is not None and market_key is not None:
+            bound_expiry_by_market[market_key] = resolved_bound_mat
 
         # Reset lock-in state cleanly ONLY on a legitimate post-expiry maturity roll
         if is_valid_roll:
@@ -1394,9 +1431,20 @@ def score_implied_funding_arb_causal(
             open_contract_id = None
             continue
 
-        # 2. Mandatory maturity-roll buffer (strictly flat inside final 24h settlement cliff)
-        hours_to_mat = eff_dtm * 24.0
-        if hours_to_mat <= config.maturity_roll_buffer_hours:
+        # 2. Mandatory maturity-roll buffer evaluated STRICTLY AT DECISION TIME (dec_ts)
+        #    so arrival latency crossing the 24h cutoff can never open inside the cliff.
+        if resolved_bound_mat is not None:
+            cutoff_ms = int(round(config.maturity_roll_buffer_hours * 3_600_000.0))
+            rem_ms_decision = resolved_bound_mat - dec_ts
+            decision_dtm = max(0.0, float(rem_ms_decision) / 86_400_000.0)
+            in_maturity_cliff = rem_ms_decision <= cutoff_ms
+        else:
+            arrival_lag_days = max(0.0, float(dec_ts - bar.event_ts_ms)) / 86_400_000.0
+            decision_dtm = max(0.0, eff_dtm - arrival_lag_days)
+            in_maturity_cliff = (decision_dtm * 24.0) <= config.maturity_roll_buffer_hours + 1.0e-12
+        hours_to_mat = decision_dtm * 24.0
+
+        if in_maturity_cliff:
             signals.append(
                 _flat_signal(
                     bar,
@@ -1405,7 +1453,7 @@ def score_implied_funding_arb_causal(
                     implied_apr=float(bar.implied_apr),
                     forecast_apr=float(fc["forecast_apr"]),
                     uncertainty_apr=float(fc["uncertainty_apr"]),
-                    days_to_maturity=eff_dtm,
+                    days_to_maturity=decision_dtm,
                     maturity_cliff_blocked=True,
                     regime=str(fc["regime"]),
                 )
@@ -1932,6 +1980,7 @@ def simulate_implied_funding_arb(
     active_series_family: Optional[Tuple[str, str, str, str, str]] = None
     active_market_id: Optional[str] = None
     open_contract_id: Optional[_ContractIdentity] = None
+    bound_expiry_by_market_sim: Dict[Tuple[str, str, str, str, str], int] = {}
     seen_settlements_by_contract: Dict[Tuple[str, str, str, str, str, int], set] = {}
     contract_notional = 0.0
     held_w = 0.0
@@ -1985,14 +2034,41 @@ def simulate_implied_funding_arb(
         # REJECT_NON_MONOTONIC_TS, REJECT_MARKET_MISMATCH, REJECT_CONTRACT_MISMATCH, REJECT_INVALID*)
         # MUST NOT touch MTM, carry, PV, or booked contract principal.
         cid = _extract_contract_identity(bar)
+        sim_market_key = (
+            (cid.venue, cid.protocol, cid.market_id, cid.symbol, cid.instrument)
+            if cid is not None
+            else None
+        )
+        prior_bound_sim = (
+            bound_expiry_by_market_sim.get(sim_market_key)
+            if sim_market_key is not None
+            else None
+        )
+        if cid is not None and not cid.maturity_explicit and prior_bound_sim is not None and isinstance(bar.event_ts_ms, int) and not isinstance(bar.event_ts_ms, bool) and bar.event_ts_ms < prior_bound_sim:
+            cid = _ContractIdentity(
+                venue=cid.venue,
+                protocol=cid.protocol,
+                market_id=cid.market_id,
+                series_base=cid.series_base,
+                symbol=cid.symbol,
+                instrument=cid.instrument,
+                maturity_ts_ms=prior_bound_sim,
+                maturity_bucket_ms=prior_bound_sim,
+                maturity_explicit=True,
+            )
         sim_reject_reason: Optional[str] = sig.action if sig.action.startswith("REJECT_") else None
         eff_dtm_sim: Optional[float] = None
+        resolved_bound_sim: Optional[int] = None
         is_valid_roll = False
         if sim_reject_reason is None:
             if cid is None:
                 sim_reject_reason = "REJECT_INVALID"
             else:
-                eff_dtm_sim, dtm_err_sim = _resolve_effective_dtm_days(bar, cid)
+                eff_dtm_sim, dtm_err_sim, resolved_bound_sim = _resolve_effective_dtm_days(
+                    bar,
+                    cid,
+                    bound_maturity_ts_ms=prior_bound_sim,
+                )
                 if dtm_err_sim is not None or eff_dtm_sim is None:
                     sim_reject_reason = dtm_err_sim or "REJECT_CONTRACT_MISMATCH"
                 else:
@@ -2034,6 +2110,8 @@ def simulate_implied_funding_arb(
             active_series_family = cid.series_family()
         if active_market_id is None or is_valid_roll:
             active_market_id = cid.market_id
+        if resolved_bound_sim is not None and sim_market_key is not None:
+            bound_expiry_by_market_sim[sim_market_key] = resolved_bound_sim
         seen_settlements_by_contract.setdefault(cid.settlement_key(), set()).add(bar.event_ts_ms)
 
         spot_ret_t = float(bar.spot_return) if _is_finite_real(bar.spot_return) else 0.0

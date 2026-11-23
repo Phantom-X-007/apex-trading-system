@@ -1579,3 +1579,67 @@ def test_audit_b2_bug22_c293_cohort_coverage_days_counts_only_per_order_windows(
     assert res.distinct_tape_days == 2
     assert res.sample_gate_passed is False
     assert res.verdict == VERDICT_INSUFFICIENT_SAMPLE
+
+
+def test_audit_b3_bug22_post_execution_quotes_cannot_inflate_sample_gate() -> None:
+    """Audit B3 #22: Quotes arriving AFTER full order execution (inside timeout) MUST NOT inflate coverage days."""
+    cfg = C293Config(passive_timeout_ms=60_000, max_bbo_age_ms=30_000)
+    day0 = 1_735_689_600_000  # 2025-01-01 00:00:00 UTC
+    orders: list[C293Order] = []
+    tape: list[TapeQuoteEvent] = []
+
+    # 30 orders placed 2 seconds before midnight on 30 spaced days (every 2 days), all fully filled within 1s!
+    for k in range(30):
+        day_start = day0 + (2 * k) * MS_PER_DAY
+        midnight = day_start + MS_PER_DAY
+        t_k = midnight - 2_000  # 23:59:58 UTC
+        orders.append(
+            C293Order(
+                order_id=f"ord_mid_{k:02d}",
+                arm=ARM_C243,
+                cycle_id=f"CYC_MID_{k:02d}",
+                decision_ts_ms=t_k,
+                coin="BTC",
+                side=1,
+                notional_usd=Decimal("1000.00"),
+                reference_mid=Decimal("60000.00"),
+                qty=Decimal("0.01666667"),
+            )
+        )
+        # Fresh arrival quote at t_k - 100ms
+        tape.append(TapeQuoteEvent("BTC", t_k - 100, t_k, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5")))
+        # Opposing sell trade 1s later (23:59:59 UTC) that completely fills passive policies BEFORE midnight!
+        tape.append(
+            TapeQuoteEvent(
+                "BTC",
+                t_k + 1_000,
+                t_k + 1_000,
+                Decimal("59970"),
+                Decimal("60030"),
+                Decimal("5"),
+                Decimal("5"),
+                trade_px=Decimal("59960"),
+                trade_sz=Decimal("100"),
+                trade_aggressor="A",
+            )
+        )
+        # Post-execution quote just AFTER midnight (00:00:01 UTC, still within 60s timeout!)
+        tape.append(
+            TapeQuoteEvent(
+                "BTC",
+                midnight + 1_000,
+                midnight + 1_000,
+                Decimal("59970"),
+                Decimal("60030"),
+                Decimal("5"),
+                Decimal("5"),
+            )
+        )
+
+    res = evaluate_c293_execution_policies(orders, tape, arm=ARM_C243, config=cfg, live=False)
+    assert res.decision_cycles == 30
+    assert res.raw_tape_days == 60
+    assert res.cohort_coverage_days == 30
+    assert res.distinct_tape_days == 30
+    assert res.sample_gate_passed is False
+    assert res.verdict == VERDICT_INSUFFICIENT_SAMPLE

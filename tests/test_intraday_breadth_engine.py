@@ -1025,3 +1025,83 @@ def test_audit_a2_h5_duplicate_ts_sub_min_notional_and_non_overridable_pending_c
         # Only AFTER bar 27 completes the pending close can bar 28 open the new position!
         assert sim_ov["executed_weights"][28] == pytest.approx(new_open_w, abs=1e-4)
         assert sim_ov["pending_reduce_only"] is False
+
+
+def test_audit_a3_h5_full_close_enforces_min_notional_and_retains_pending_close() -> None:
+    """Audit A3 H5: Even with ample depth, a full close below $10 min_order_usd MUST reject and retain pending close."""
+    cfg = IntradayBreadthConfig(
+        edge_to_cost_ratio=1.1,
+        min_rebalance_delta=0.05,
+        max_depth_participation=0.25,
+        min_order_usd=10.0,
+        lot_size=0.001,
+        tick_size=0.01,
+    )
+    base_bars = _make_timely_impulse_bars(n_warmup=24, tail_bars=5)
+    base_sigs = list(combine_intraday_signals_causal(base_bars, cfg))
+
+    # Open 0.004 units (~$12 at $3,000) with $60 starting capital at bar 25, then request full close at bar 26
+    # when open bid drops to $2,199.99 (0.004 * 2199.99 = ~$8.80 < $10 min_order_usd) with ample depth!
+    sigs = list(base_sigs)
+    sigs[24] = ibe.CombinedIntradaySignal(
+        **{**sigs[24].__dict__, "target_weight": 0.20, "proposed_weight": 0.20, "status": "REBALANCE_EXECUTED"}
+    )
+    for idx in (25, 26, 27, 28):
+        sigs[idx] = ibe.CombinedIntradaySignal(
+            **{**sigs[idx].__dict__, "target_weight": 0.0, "proposed_weight": 0.0, "status": "TIME_EXIT_FLAT"}
+        )
+
+    bars = list(base_bars)
+    bars[25] = IntradayBar(
+        **{
+            **bars[25].__dict__,
+            "open_px": 3000.0,
+            "open_bid_px": 2999.99,
+            "open_ask_px": 3000.00,
+            "close_px": 2200.0,
+            "high_px": 3010.0,
+            "low_px": 2195.0,
+            "open_bid_depth_usd": 500_000.0,
+            "open_ask_depth_usd": 500_000.0,
+        }
+    )
+    bars[26] = IntradayBar(
+        **{
+            **bars[26].__dict__,
+            "open_px": 2200.0,
+            "open_bid_px": 2199.99,
+            "open_ask_px": 2200.01,
+            "close_px": 2600.0,
+            "high_px": 2610.0,
+            "low_px": 2195.0,
+            "open_bid_depth_usd": 500_000.0,
+            "open_ask_depth_usd": 500_000.0,
+        }
+    )
+    bars[27] = IntradayBar(
+        **{
+            **bars[27].__dict__,
+            "open_px": 2600.0,
+            "open_bid_px": 2599.99,
+            "open_ask_px": 2600.01,
+            "close_px": 2605.0,
+            "high_px": 2615.0,
+            "low_px": 2595.0,
+            "open_bid_depth_usd": 500_000.0,
+            "open_ask_depth_usd": 500_000.0,
+        }
+    )
+
+    sim = simulate_intraday_breadth_engine(
+        bars, cfg=cfg, starting_capital_usd=60.0, precomputed_signals=sigs
+    )
+    assert sim["executed_weights"][25] > 0.0
+    # Bar 26: ~$8.80 < $10 min_order_usd -> full close MUST reject and keep position open!
+    assert sim["open_exec_deltas"][26] == 0.0
+    assert sim["open_exec_prices"][26] is None
+    assert sim["executed_weights"][26] > 0.0
+    assert sim["rejected_orders"] >= 1
+    # Bar 27: bid $2,599.99 -> 0.004 * 2599.99 = ~$10.40 >= $10 -> pending full close executes cleanly!
+    assert sim["open_exec_deltas"][27] < 0.0
+    assert sim["executed_weights"][27] == 0.0
+    assert sim["pending_reduce_only"] is False
