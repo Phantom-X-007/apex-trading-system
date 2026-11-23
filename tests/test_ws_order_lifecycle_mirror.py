@@ -2007,3 +2007,345 @@ def test_audit_bug9_orphan_mitigation_requires_confirmed_fill_and_revalues_mark(
     assert mirror.verify_event_chain() is True
     # Snapshot remains strictly RFC-8259 JSON serializable.
     json.dumps(mirror.snapshot(), allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 11. Wave 16 Audit B2 Regression Probes (#7, #8, #9)
+# ---------------------------------------------------------------------------
+def test_audit_b2_bug7_rest_snapshot_predating_unresolved_intent_keeps_halt() -> None:
+    """Audit B2 #7: Empty REST snapshot timestamped 1ms BEFORE intent_ts MUST NOT resolve order or reopen gate."""
+    intent_ts = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "b2-bug7", "BTC", "intent")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="BTC",
+            side=OrderSide.BUY,
+            qty=Decimal("1.0"),
+            limit_px=Decimal("64000.00"),
+            reduce_only=False,
+            sent_ts_ms=intent_ts,
+        )
+    )
+
+    # Trigger WS sequence gap at seq=5, event_ts=intent_ts + 50
+    gap = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=5,
+            event_type=WsEventType.ACK,
+            event_ts_ms=intent_ts + 50,
+            arrival_ts_ms=intent_ts + 60,
+            cloid=cid,
+        ),
+        now_ms=intent_ts + 60,
+    )
+    assert gap.status == "SEQUENCE_GAP_HALT"
+    assert mirror.openings_allowed is False
+
+    # Repro: Empty REST snapshot timestamped 1ms BEFORE intent_ts with empty fills & zero position!
+    rec_pre_intent = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=5,
+        order_snapshots=[],
+        reconciled_fills=[],
+        reconciled_positions_by_coin={"BTC": Decimal("0")},
+        now_ms=intent_ts + 100,
+        snapshot_ts_ms=intent_ts - 1,
+        arrival_ts_ms=intent_ts + 90,
+    )
+    assert rec_pre_intent.reconciled is False
+    assert rec_pre_intent.openings_allowed is False
+    assert rec_pre_intent.reconcile_required is True
+    assert cid in rec_pre_intent.unresolved_orders
+    assert any("REST_SNAPSHOT_PREDATES_UNRESOLVED_INTENT" in c for c in rec_pre_intent.conflicts)
+    ord_state = mirror.get_order(cid)
+    assert ord_state is not None
+    assert ord_state.is_terminal is False
+    assert ord_state.state == OrderState.INTENT_RECORDED
+    assert mirror.can_submit_order(reduce_only=False).allowed is False
+    assert mirror.can_submit_order(reduce_only=True).allowed is True
+    assert mirror.last_seq == 0
+
+    # Also predating last_known_event_ts_ms (intent_ts + 49 < intent_ts + 50) MUST keep halt active!
+    rec_pre_ev = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=5,
+        order_snapshots=[],
+        reconciled_fills=[],
+        reconciled_positions_by_coin={"BTC": Decimal("0")},
+        now_ms=intent_ts + 120,
+        snapshot_ts_ms=intent_ts + 49,
+        arrival_ts_ms=intent_ts + 110,
+    )
+    assert rec_pre_ev.reconciled is False
+    assert rec_pre_ev.openings_allowed is False
+    assert cid in rec_pre_ev.unresolved_orders
+    assert ord_state.is_terminal is False
+
+    # Also sequence watermark predating observed gap seq (4 < 5) MUST keep halt active!
+    rec_pre_seq = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=4,
+        order_snapshots=[],
+        reconciled_fills=[],
+        reconciled_positions_by_coin={"BTC": Decimal("0")},
+        now_ms=intent_ts + 130,
+        snapshot_ts_ms=intent_ts + 60,
+        arrival_ts_ms=intent_ts + 125,
+    )
+    assert rec_pre_seq.reconciled is False
+    assert rec_pre_seq.openings_allowed is False
+    assert any("REST_SNAPSHOT_SEQ_PREDATES_INTENT" in c for c in rec_pre_seq.conflicts)
+    assert ord_state.is_terminal is False
+
+    # Authoritative snapshot covering both intent_ts, last_known_event_ts_ms, and seq_num=5 recovers cleanly!
+    rec_ok = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=5,
+        order_snapshots=[],
+        reconciled_fills=[],
+        reconciled_positions_by_coin={"BTC": Decimal("0")},
+        now_ms=intent_ts + 150,
+        snapshot_ts_ms=intent_ts + 60,
+        arrival_ts_ms=intent_ts + 140,
+    )
+    assert rec_ok.reconciled is True
+    assert rec_ok.openings_allowed is True
+    assert ord_state.state == OrderState.RECONCILED_TERMINAL
+    assert mirror.verify_event_chain() is True
+
+
+def test_audit_b2_bug8_rest_reconciled_fill_ids_retained_dedupes_delayed_ws_frame() -> None:
+    """Audit B2 #8: REST 1-unit partial fill with reconciled_fills=[fill_1] dedupes delayed WS frame fill_1."""
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "b2-bug8", "BTC", "partial-dedupe")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="BTC",
+            side=OrderSide.BUY,
+            qty=Decimal("2"),
+            limit_px=Decimal("65000.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 10,
+            arrival_ts_ms=t0 + 15,
+            cloid=cid,
+        ),
+        now_ms=t0 + 15,
+    )
+    # Trigger sequence gap at seq=4
+    gap = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=4,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 30,
+            arrival_ts_ms=t0 + 35,
+            cloid=cid,
+        ),
+        now_ms=t0 + 35,
+    )
+    assert gap.status == "SEQUENCE_GAP_HALT"
+
+    # Unreconciled fill increase (reconciled_fills=[] does not explain +1 delta) -> halt stays active!
+    rec_missing_evidence = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=4,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="BTC",
+                status=OrderState.PARTIALLY_FILLED,
+                filled_qty=Decimal("1"),
+                avg_fill_px=Decimal("65000.00"),
+            )
+        ],
+        reconciled_fills=[],
+        now_ms=t0 + 80,
+        snapshot_ts_ms=t0 + 60,
+        arrival_ts_ms=t0 + 75,
+    )
+    assert rec_missing_evidence.reconciled is False
+    assert rec_missing_evidence.openings_allowed is False
+    assert any("REST_FILL_EVIDENCE_MISMATCH" in c for c in rec_missing_evidence.conflicts)
+    ord_state = mirror.get_order(cid)
+    assert ord_state is not None
+    assert ord_state.filled_qty == Decimal("0")
+    assert ord_state.open_qty == Decimal("2")
+
+    # REST 1-unit partial fill WITH reconciled_fills=[fill_1] commits cleanly & retains fill_1!
+    rec_ok = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=4,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid,
+                coin="BTC",
+                status=OrderState.PARTIALLY_FILLED,
+                filled_qty=Decimal("1"),
+                avg_fill_px=Decimal("65000.00"),
+            )
+        ],
+        reconciled_fills=[
+            RestFillRecord(
+                cloid=cid,
+                coin="BTC",
+                fill_id="fill_1",
+                fill_qty=Decimal("1"),
+                fill_px=Decimal("65000.00"),
+                is_maker=True,
+            )
+        ],
+        now_ms=t0 + 100,
+        snapshot_ts_ms=t0 + 90,
+        arrival_ts_ms=t0 + 95,
+    )
+    assert rec_ok.reconciled is True
+    assert rec_ok.openings_allowed is True
+    assert ord_state.filled_qty == Decimal("1")
+    assert ord_state.open_qty == Decimal("1")
+    assert "fill_1" in ord_state.fill_ids
+    assert mirror.confirmed_fill_attribution["fill_1"] == f"order:{cid}"
+
+    # Delayed WS frame arrives at seq=5 carrying the SAME fill_1 -> cleanly deduplicated (NO 1 -> 2 jump!)
+    delayed_ws = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=5,
+            event_type=WsEventType.PARTIAL_FILL,
+            event_ts_ms=t0 + 25,
+            arrival_ts_ms=t0 + 120,
+            cloid=cid,
+            fill_id="fill_1",
+            fill_qty=Decimal("1"),
+            fill_px=Decimal("65000.00"),
+        ),
+        now_ms=t0 + 120,
+    )
+    assert delayed_ws.accepted is True
+    assert delayed_ws.duplicate_fill_ignored is True
+    assert delayed_ws.status == "DUPLICATE_FILL_IGNORED"
+    assert ord_state.state == OrderState.PARTIALLY_FILLED
+    assert ord_state.filled_qty == Decimal("1")
+    assert ord_state.open_qty == Decimal("1")
+    assert ord_state.cancelled_qty == Decimal("0")
+    assert mirror.verify_event_chain() is True
+
+
+def test_audit_b2_bug9_global_fill_id_attribution_blocks_double_credit_across_fallbacks() -> None:
+    """Audit B2 #9: Confirming same fill_id (1 BTC) on fallback #1 then #2 MUST reject #2 & keep +1 BTC residual."""
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(
+        venue="hyperliquid",
+        initial_seq=0,
+        default_max_orphan_usd=Decimal("250.00"),
+        live=False,
+    )
+    pair_id = "pair-btc-b2-bug9"
+    mirror.register_pair(pair_id, max_orphan_usd=Decimal("250.00"))
+    cid_a = encode_deterministic_cloid("hyperliquid", "b2-bug9", "BTC", "legA")
+    cid_b = encode_deterministic_cloid("hyperliquid", "b2-bug9", "BTC", "legB")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_a,
+            coin="BTC",
+            side=OrderSide.BUY,
+            qty=Decimal("2"),
+            limit_px=Decimal("60000.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+            pair_id=pair_id,
+            leg_role="PRIMARY",
+        )
+    )
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_b,
+            coin="BTC",
+            side=OrderSide.SELL,
+            qty=Decimal("2"),
+            limit_px=Decimal("60010.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+            pair_id=pair_id,
+            leg_role="HEDGE",
+        )
+    )
+
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.FILL,
+            event_ts_ms=t0 + 10,
+            arrival_ts_ms=t0 + 15,
+            cloid=cid_a,
+            fill_id="legA-fill-2btc",
+            fill_qty=Decimal("2"),
+            fill_px=Decimal("60000.00"),
+            mark_px=Decimal("60000.00"),
+        ),
+        now_ms=t0 + 15,
+    )
+    res_cancel = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=2,
+            event_type=WsEventType.CANCEL_ACK,
+            event_ts_ms=t0 + 20,
+            arrival_ts_ms=t0 + 25,
+            cloid=cid_b,
+            mark_px=Decimal("60000.00"),
+        ),
+        now_ms=t0 + 25,
+    )
+    fb1 = res_cancel.orphan_actions[0]
+    fb2 = mirror.evaluate_orphan_exposure(pair_id, t0 + 50, mark_px_by_coin={"BTC": Decimal("60000.00")})
+    assert fb2 is not None and fb2.fallback_id != fb1.fallback_id
+
+    # Confirm 1 BTC on fallback #1 with venue fill_id="shared-venue-fill-1"
+    mirror.reconcile_orphan_fallback(
+        fb1.fallback_id,
+        status=OrphanFallbackStatus.PARTIALLY_FILLED,
+        confirmed_filled_qty=Decimal("1"),
+        avg_fill_px=Decimal("59950.00"),
+        now_ms=t0 + 60,
+        fill_ids=("shared-venue-fill-1",),
+    )
+    assert mirror.position_qty_by_coin()["BTC"] == Decimal("1.00000000")
+    assert mirror.confirmed_fill_attribution["shared-venue-fill-1"] == f"fallback:{fb1.fallback_id}"
+
+    # Attempt to attribute the EXACT SAME venue fill_id to fallback #2 -> REJECTED before updating qty!
+    with pytest.raises(QuantityConservationError, match="DUPLICATE_FILL_ATTRIBUTION"):
+        mirror.reconcile_orphan_fallback(
+            fb2.fallback_id,
+            status=OrphanFallbackStatus.PARTIALLY_FILLED,
+            confirmed_filled_qty=Decimal("1"),
+            avg_fill_px=Decimal("59950.00"),
+            now_ms=t0 + 70,
+            fill_ids=("shared-venue-fill-1",),
+        )
+
+    # Fallback #2 remains uncredited (0 confirmed), residual stays +1 BTC, and escalation continues!
+    fb2_state = mirror.get_orphan_fallback(fb2.fallback_id)
+    assert fb2_state is not None
+    assert fb2_state.confirmed_filled_qty == Decimal("0")
+    assert "shared-venue-fill-1" not in fb2_state.fill_ids
+    assert mirror.position_qty_by_coin()["BTC"] == Decimal("1.00000000")
+
+    fb3 = mirror.evaluate_orphan_exposure(pair_id, t0 + 90, mark_px_by_coin={"BTC": Decimal("61000.00")})
+    assert fb3 is not None
+    assert fb3.attempt_number == 3
+    assert fb3.escalation_level == "ESCALATED_CRITICAL"
+    assert fb3.orphan_qty == Decimal("1.00000000")
+    assert fb3.net_orphan_usd == Decimal("61000.000000")
+    assert mirror.verify_event_chain() is True

@@ -946,3 +946,185 @@ def test_audit_bug21_market_spec_symbol_mismatch_and_canonicalization_collisions
     # Probe 21g: Unsupported venue fails closed.
     with pytest.raises(ValueError, match="UNSUPPORTED_VENUE"):
         canonicalize_symbol("BTC", venue="unknown_venue")
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 16 Audit B2 Regression Probes (#10 & #21)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_b2_bug10_failover_mismatched_caller_logical_order_id_rejected() -> None:
+    """Audit B2 #10: Primary BTC buy -> failover standby btc-perp with fresh caller logical_order_id MUST reject."""
+    t0 = 1_700_000_000_000
+    ttl = 30_000
+
+    b = FencedExecutionBoundary()
+    b.grant_lease(leader_id="pc-primary", fencing_token=1, issued_at_ms=t0, lease_expiry_ms=t0 + ttl)
+
+    req_primary = FencedOrderRequest(
+        "pc-primary",
+        1,
+        "BTC",
+        "BUY",
+        Decimal("15000.00"),
+        "OPEN",
+        cycle_tag="cycle-b2-10",
+        book_id="stack_core",
+        leg_id="leg-btc-1",
+    )
+    r_prim = b.submit_order(req_primary, now_ms=t0 + 1_000)
+    assert r_prim.accepted is True
+    assert r_prim.status == "ACCEPTED_PAPER_SHADOW"
+
+    # Failover to standby at monotonic fencing_token=2
+    b.grant_lease(
+        leader_id="tokyo-vps-standby",
+        fencing_token=2,
+        issued_at_ms=t0 + ttl,
+        lease_expiry_ms=t0 + 2 * ttl,
+    )
+
+    # Repro: Same (book, cycle, leg, side, notional) with alias "btc-perp" AND fresh caller logical_order_id!
+    req_standby_forged_lid = FencedOrderRequest(
+        "tokyo-vps-standby",
+        2,
+        "btc-perp",
+        "BUY",
+        Decimal("15000.00"),
+        "OPEN",
+        cycle_tag="cycle-b2-10",
+        book_id="stack_core",
+        leg_id="leg-btc-1",
+        logical_order_id="0x" + "a" * 32,
+        cloid="0x" + "b" * 32,
+    )
+    assert req_standby_forged_lid.symbol == "BTC"
+    assert req_standby_forged_lid.canonical_logical_order_id == req_primary.logical_order_id
+    r_forged = b.submit_order(req_standby_forged_lid, now_ms=t0 + ttl + 1_000)
+    assert r_forged.accepted is False
+    assert r_forged.status == "REJECTED"
+    assert r_forged.reason == "LOGICAL_ORDER_ID_MISMATCH"
+
+    # Same alias "btc-perp" with matching canonical logical_order_id -> rejected as failover duplicate!
+    req_standby_exact_lid = FencedOrderRequest(
+        "tokyo-vps-standby",
+        2,
+        "btc-perp",
+        "BUY",
+        Decimal("15000.00"),
+        "OPEN",
+        cycle_tag="cycle-b2-10",
+        book_id="stack_core",
+        leg_id="leg-btc-1",
+        logical_order_id=req_primary.logical_order_id,
+        cloid="0x" + "c" * 32,
+    )
+    r_dup = b.submit_order(req_standby_exact_lid, now_ms=t0 + ttl + 1_500)
+    assert r_dup.accepted is False
+    assert r_dup.status == "REJECTED"
+    assert r_dup.reason == "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER"
+
+    # Even a brand-new order with mismatched caller logical_order_id fails closed on both submit & uncertain!
+    req_brand_new_bad = FencedOrderRequest(
+        "tokyo-vps-standby",
+        2,
+        "ETH-PERP",
+        "SELL",
+        Decimal("8000.00"),
+        "OPEN",
+        cycle_tag="cycle-b2-10-eth",
+        book_id="stack_core",
+        logical_order_id="0x" + "d" * 32,
+    )
+    r_new_bad = b.submit_order(req_brand_new_bad, now_ms=t0 + ttl + 2_000)
+    assert r_new_bad.accepted is False
+    assert r_new_bad.reason == "LOGICAL_ORDER_ID_MISMATCH"
+    r_unc_bad = b.record_uncertain_intent(req_brand_new_bad, now_ms=t0 + ttl + 2_100)
+    assert r_unc_bad.accepted is False
+    assert r_unc_bad.reason == "LOGICAL_ORDER_ID_MISMATCH"
+
+    # Shared intent journal still holds ONLY the primary's single accepted order!
+    assert len(b.intent_journal) == 1
+    assert b.verify_audit_chain() == (True, "AUDIT_CHAIN_VERIFIED")
+
+
+def test_audit_b2_bug21_idempotent_canonicalization_rejects_repeated_suffixes() -> None:
+    """Audit B2 #21: Repeated/malformed suffixes (BTC-PERP-PERP, ETH-USD-USD) MUST fail closed with ValueError."""
+    for bad_sym, venue in (
+        ("BTC-PERP-PERP", "hyperliquid"),
+        ("ETH-USD-USD", "hyperliquid"),
+        ("BTC-USDT-SWAP-PERP", "okx"),
+        ("xyz:NVDA-PERP-PERP", "hyperliquid"),
+        ("BTCUSDTUSDT", "binance"),
+        ("BTC-PERP/USDC:USDC", "hyperliquid"),
+        ("BTC--PERP", "hyperliquid"),
+        ("-PERP", "hyperliquid"),
+    ):
+        with pytest.raises(ValueError, match="INVALID_SYMBOL"):
+            canonicalize_symbol(bad_sym, venue=venue)
+
+    # Exact Audit B2 #21 repro: keys "BTC" (spec symbol="BTC-PERP-PERP") & "BTC-PERP" (spec symbol="BTC")
+    with pytest.raises(ValueError, match="INVALID_SYMBOL"):
+        evaluate_book_capacity_acceptance(
+            "repeated_suffix_dict_collision",
+            {"BTC": Decimal("0.50")},
+            {
+                "BTC": {
+                    "symbol": "BTC-PERP-PERP",
+                    "depth_usd": "12000000",
+                    "adv_usd": "2500000000",
+                    "half_spread_bp": "0.40",
+                },
+                "BTC-PERP": {
+                    "symbol": "BTC",
+                    "depth_usd": "12000000",
+                    "adv_usd": "2500000000",
+                    "half_spread_bp": "0.40",
+                },
+            },
+            aum_ladder=[Decimal("5000")],
+        )
+
+    with pytest.raises(ValueError, match="INVALID_SYMBOL"):
+        MarketLiquiditySpec(
+            symbol="BTC-PERP-PERP",
+            depth_usd=Decimal("12000000"),
+            adv_usd=Decimal("2500000000"),
+            half_spread_bp=Decimal("0.40"),
+        )
+
+    # Defense-in-depth: even a tampered MarketLiquiditySpec whose internal symbol is non-canonical fails closed!
+    tampered_spec = MarketLiquiditySpec(
+        symbol="BTC",
+        depth_usd=Decimal("12000000"),
+        adv_usd=Decimal("2500000000"),
+        half_spread_bp=Decimal("0.40"),
+    )
+    object.__setattr__(tampered_spec, "symbol", "BTC-PERP")
+    btc_spec = MarketLiquiditySpec(
+        symbol="BTC",
+        depth_usd=Decimal("12000000"),
+        adv_usd=Decimal("2500000000"),
+        half_spread_bp=Decimal("0.40"),
+    )
+    with pytest.raises(ValueError, match="MARKET_SPEC_SYMBOL_MISMATCH"):
+        evaluate_book_capacity_acceptance(
+            "tampered_spec_collision",
+            {"BTC": Decimal("0.50")},
+            {"BTC": tampered_spec, "BTC-PERP": btc_spec},
+            aum_ladder=[Decimal("5000")],
+        )
+
+    # Valid canonicalization remains strictly idempotent: canon(canon(s)) == canon(s)
+    for ok_sym, venue in (
+        ("BTC", "hyperliquid"),
+        ("btc-perp", "hyperliquid"),
+        ("BTC/USDC:USDC", "hyperliquid"),
+        ("@107", "hyperliquid"),
+        ("XYZ:nvda-perp", "hyperliquid"),
+        ("BTCUSDT", "binance"),
+        ("BTC-USDT-SWAP", "okx"),
+    ):
+        c1 = canonicalize_symbol(ok_sym, venue=venue)
+        c2 = canonicalize_symbol(c1, venue=venue)
+        assert c1 == c2

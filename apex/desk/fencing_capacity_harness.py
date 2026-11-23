@@ -505,26 +505,126 @@ def _sha256_canonical(payload: Mapping[str, Any]) -> str:
 
 def _strip_perp_suffixes(upper_sym: str, *, venue: str) -> str:
     s = upper_sym
+    if s.startswith(("-", "_")) or s.endswith(("-", "_")):
+        raise ValueError(f"INVALID_SYMBOL: malformed leading/trailing delimiter in symbol {upper_sym!r}")
+
+    stripped_delim = False
+    for suffix in _DELIMITED_SYMBOL_SUFFIXES:
+        if s.endswith(suffix):
+            if len(s) <= len(suffix):
+                raise ValueError(f"INVALID_SYMBOL: bare suffix symbol {upper_sym!r}")
+            s = s[: -len(suffix)]
+            stripped_delim = True
+            break
+
+    if s.startswith(("-", "_")) or s.endswith(("-", "_")):
+        raise ValueError(f"INVALID_SYMBOL: malformed delimiter in symbol {upper_sym!r}")
+
+    # Reject repeated or stacked delimited suffixes (e.g. BTC-PERP-PERP, ETH-USD-USD, BTC-PERP-USD)
     for suffix in _DELIMITED_SYMBOL_SUFFIXES:
         if s.endswith(suffix) and len(s) > len(suffix):
-            s = s[: -len(suffix)]
-            break
+            raise ValueError(
+                f"INVALID_SYMBOL: repeated or stacked suffix in symbol {upper_sym!r}"
+            )
+    for bare_swap in ("-SWAP", "_SWAP"):
+        if s.endswith(bare_swap):
+            raise ValueError(
+                f"INVALID_SYMBOL: repeated or malformed swap suffix in symbol {upper_sym!r}"
+            )
+
     if venue in _CONCAT_QUOTE_VENUES:
+        stripped_concat = False
         for suffix in _CONCAT_QUOTE_SUFFIXES:
             if s.endswith(suffix) and len(s) > len(suffix):
+                if stripped_delim:
+                    raise ValueError(
+                        f"INVALID_SYMBOL: stacked quote and perp suffix in symbol {upper_sym!r}"
+                    )
                 s = s[: -len(suffix)]
+                stripped_concat = True
                 break
+        if stripped_concat:
+            for suffix in _CONCAT_QUOTE_SUFFIXES:
+                if s.endswith(suffix) and len(s) > len(suffix):
+                    raise ValueError(
+                        f"INVALID_SYMBOL: repeated quote suffix in symbol {upper_sym!r}"
+                    )
+            for suffix in _DELIMITED_SYMBOL_SUFFIXES:
+                if s.endswith(suffix) and len(s) > len(suffix):
+                    raise ValueError(
+                        f"INVALID_SYMBOL: stacked suffix in symbol {upper_sym!r}"
+                    )
     return s
 
 
+def _canonicalize_symbol_once(raw: str, *, norm_venue: str, orig_symbol: Any) -> str:
+    if raw.startswith("@"):
+        if norm_venue not in ("hyperliquid", "hyperliquid_builder_standard"):
+            raise ValueError(
+                f"INVALID_SYMBOL: spot index symbol {orig_symbol!r} is only valid on Hyperliquid venues"
+            )
+        rest = raw[1:]
+        if not rest or any(ch in rest for ch in (":", "/", "-")):
+            raise ValueError(f"INVALID_SYMBOL: malformed spot index symbol {orig_symbol!r}")
+        return "@" + rest.upper()
+
+    if ":" in raw and "/" not in raw:
+        if norm_venue not in ("hyperliquid", "hyperliquid_builder_standard"):
+            raise ValueError(
+                f"INVALID_SYMBOL: builder-prefixed symbol {orig_symbol!r} is not supported on venue {norm_venue!r}"
+            )
+        prefix, asset = raw.split(":", 1)
+        if not prefix or not asset or ":" in asset:
+            raise ValueError(f"INVALID_SYMBOL: malformed builder symbol {orig_symbol!r}")
+        base_canon = _strip_perp_suffixes(asset.upper(), venue=norm_venue)
+        if not base_canon:
+            raise ValueError(f"INVALID_SYMBOL: empty base asset in builder symbol {orig_symbol!r}")
+        return f"{prefix.lower()}:{base_canon}"
+
+    upper = raw.upper()
+    if "/" in upper:
+        if ":" in upper:
+            pair, settle = upper.split(":", 1)
+            if not settle or ":" in settle or "/" in settle:
+                raise ValueError(f"INVALID_SYMBOL: malformed unified swap symbol {orig_symbol!r}")
+        else:
+            pair, settle = upper, None
+        base, quote = pair.split("/", 1)
+        if not base or not quote or "/" in quote:
+            raise ValueError(f"INVALID_SYMBOL: malformed slash pair symbol {orig_symbol!r}")
+        if quote in _QUOTE_CURRENCIES:
+            if settle is not None and settle not in _QUOTE_CURRENCIES and settle != base:
+                raise ValueError(
+                    f"INVALID_SYMBOL: unsupported settlement {settle!r} in symbol {orig_symbol!r}"
+                )
+            base_clean = _strip_perp_suffixes(base, venue=norm_venue)
+            if base_clean != base:
+                raise ValueError(
+                    f"INVALID_SYMBOL: stacked perp suffix in unified pair symbol {orig_symbol!r}"
+                )
+            return base_clean
+        if settle is not None:
+            raise ValueError(
+                f"INVALID_SYMBOL: unsupported non-USD quoted swap symbol {orig_symbol!r}"
+            )
+        return f"{base}/{quote}"
+
+    canon = _strip_perp_suffixes(upper, venue=norm_venue)
+    if not canon:
+        raise ValueError(f"INVALID_SYMBOL: symbol {orig_symbol!r} canonicalized to empty string")
+    return canon
+
+
 def canonicalize_symbol(symbol: Any, *, venue: str = "hyperliquid") -> str:
-    """Apply strict venue-supported symbol canonicalization before identity checks.
+    """Apply strict idempotent venue-supported symbol canonicalization before identity checks.
 
     - Preserves Hyperliquid spot index symbols (`@107`) and HIP-3 builder prefixes
       (`xyz:NVDA` with lowercase builder namespace + uppercase base asset).
     - Normalizes CCXT unified swaps (`BTC/USDC:USDC`, `BTC/USD:BTC`), delimited perp/swap
       suffixes (`BTC-PERP`, `BTC-USDT-SWAP`, `BTC-PERPETUAL`), and Binance/Bybit
       concatenated quote symbols (`BTCUSDT`, `BTCUSDC`) to canonical base identity.
+    - Rejects repeated/stacked/malformed suffixes (`BTC-PERP-PERP`, `ETH-USD-USD`, etc.)
+      and enforces strict idempotence (`canon(canon(s)) == canon(s)`).
     - Fails closed (`ValueError`) on unsupported venues, malformed symbols, or whitespace.
     """
     norm_venue = _require_non_empty_str(venue, "venue").lower()
@@ -536,56 +636,12 @@ def canonicalize_symbol(symbol: Any, *, venue: str = "hyperliquid") -> str:
     if any(ch.isspace() for ch in raw):
         raise ValueError(f"INVALID_SYMBOL: internal whitespace forbidden in symbol {symbol!r}")
 
-    if raw.startswith("@"):
-        if norm_venue not in ("hyperliquid", "hyperliquid_builder_standard"):
-            raise ValueError(
-                f"INVALID_SYMBOL: spot index symbol {symbol!r} is only valid on Hyperliquid venues"
-            )
-        rest = raw[1:]
-        if not rest or any(ch in rest for ch in (":", "/", "-")):
-            raise ValueError(f"INVALID_SYMBOL: malformed spot index symbol {symbol!r}")
-        return "@" + rest.upper()
-
-    if ":" in raw and "/" not in raw:
-        if norm_venue not in ("hyperliquid", "hyperliquid_builder_standard"):
-            raise ValueError(
-                f"INVALID_SYMBOL: builder-prefixed symbol {symbol!r} is not supported on venue {norm_venue!r}"
-            )
-        prefix, asset = raw.split(":", 1)
-        if not prefix or not asset or ":" in asset:
-            raise ValueError(f"INVALID_SYMBOL: malformed builder symbol {symbol!r}")
-        base_canon = _strip_perp_suffixes(asset.upper(), venue=norm_venue)
-        if not base_canon:
-            raise ValueError(f"INVALID_SYMBOL: empty base asset in builder symbol {symbol!r}")
-        return f"{prefix.lower()}:{base_canon}"
-
-    upper = raw.upper()
-    if "/" in upper:
-        if ":" in upper:
-            pair, settle = upper.split(":", 1)
-            if not settle or ":" in settle or "/" in settle:
-                raise ValueError(f"INVALID_SYMBOL: malformed unified swap symbol {symbol!r}")
-        else:
-            pair, settle = upper, None
-        base, quote = pair.split("/", 1)
-        if not base or not quote or "/" in quote:
-            raise ValueError(f"INVALID_SYMBOL: malformed slash pair symbol {symbol!r}")
-        if quote in _QUOTE_CURRENCIES:
-            if settle is not None and settle not in _QUOTE_CURRENCIES and settle != base:
-                raise ValueError(
-                    f"INVALID_SYMBOL: unsupported settlement {settle!r} in symbol {symbol!r}"
-                )
-            upper = base
-        else:
-            if settle is not None:
-                raise ValueError(
-                    f"INVALID_SYMBOL: unsupported non-USD quoted swap symbol {symbol!r}"
-                )
-            return f"{base}/{quote}"
-
-    canon = _strip_perp_suffixes(upper, venue=norm_venue)
-    if not canon:
-        raise ValueError(f"INVALID_SYMBOL: symbol {symbol!r} canonicalized to empty string")
+    canon = _canonicalize_symbol_once(raw, norm_venue=norm_venue, orig_symbol=symbol)
+    re_canon = _canonicalize_symbol_once(canon, norm_venue=norm_venue, orig_symbol=symbol)
+    if re_canon != canon:
+        raise ValueError(
+            f"INVALID_SYMBOL: non-idempotent symbol {symbol!r} ({canon!r} -> {re_canon!r})"
+        )
     return canon
 
 
@@ -748,24 +804,25 @@ class FencedOrderRequest:
             raise ValueError(f"leg_id must be str, got {type(self.leg_id).__name__}")
         norm_leg = self.leg_id.strip()
 
+        derived_logical_id = derive_logical_order_id(
+            book_id=norm_book,
+            cycle_tag=norm_cycle,
+            symbol=norm_symbol,
+            side=norm_side,
+            notional_usd=dec_notional,
+            intent=norm_intent,
+            leg_id=norm_leg,
+            venue=norm_venue,
+        )
         if self.logical_order_id is not None:
             norm_logical_id = _require_non_empty_str(self.logical_order_id, "logical_order_id")
         else:
-            norm_logical_id = derive_logical_order_id(
-                book_id=norm_book,
-                cycle_tag=norm_cycle,
-                symbol=norm_symbol,
-                side=norm_side,
-                notional_usd=dec_notional,
-                intent=norm_intent,
-                leg_id=norm_leg,
-                venue=norm_venue,
-            )
+            norm_logical_id = derived_logical_id
 
         if self.cloid is not None:
             norm_cloid = _require_non_empty_str(self.cloid, "cloid")
         else:
-            norm_cloid = norm_logical_id
+            norm_cloid = derived_logical_id
 
         effective_reduction = self.is_reduction or (norm_intent in REDUCTION_INTENTS)
 
@@ -781,6 +838,20 @@ class FencedOrderRequest:
         object.__setattr__(self, "book_id", norm_book)
         object.__setattr__(self, "leg_id", norm_leg)
         object.__setattr__(self, "logical_order_id", norm_logical_id)
+
+    @property
+    def canonical_logical_order_id(self) -> str:
+        """Authoritative leader-/epoch-independent logical intent key derived from canonical fields."""
+        return derive_logical_order_id(
+            book_id=self.book_id,
+            cycle_tag=self.cycle_tag,
+            symbol=canonicalize_symbol(self.symbol, venue=self.venue),
+            side=self.side,
+            notional_usd=self.notional_usd,
+            intent=self.intent,
+            leg_id=self.leg_id,
+            venue=self.venue,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1591,41 +1662,54 @@ class FencedExecutionBoundary:
     def _check_intent_journal_dedupe(
         self,
         order: FencedOrderRequest,
-    ) -> Tuple[Optional[str], Optional[LogicalIntentJournalEntry]]:
-        """Check replicated logical intent journal & cloid index before allowing send."""
+    ) -> Tuple[Optional[str], Optional[LogicalIntentJournalEntry], str]:
+        """Derive canonical intent key, reject mismatched caller logical_order_id, and dedupe."""
         assert order.logical_order_id is not None and order.cloid is not None
-        existing = self._intent_journal.get(order.logical_order_id)
+        canonical_lid = derive_logical_order_id(
+            book_id=order.book_id,
+            cycle_tag=order.cycle_tag,
+            symbol=canonicalize_symbol(order.symbol, venue=order.venue),
+            side=order.side,
+            notional_usd=order.notional_usd,
+            intent=order.intent,
+            leg_id=order.leg_id,
+            venue=order.venue,
+        )
+        existing = self._intent_journal.get(canonical_lid)
+        if order.logical_order_id != canonical_lid:
+            return "LOGICAL_ORDER_ID_MISMATCH", existing, canonical_lid
+
         existing_by_cloid = self._intent_journal.get_by_cloid(order.cloid)
 
         if existing is not None:
             if existing.status == "UNCERTAIN":
-                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", existing
+                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", existing, canonical_lid
             if existing.status in ("ACCEPTED", "RECONCILED_FILLED_OR_OPEN"):
                 if (
                     existing.leader_id != order.runner_id
                     or existing.fencing_token != order.fencing_token
                 ):
-                    return "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER", existing
+                    return "DUPLICATE_LOGICAL_ORDER_ACROSS_FAILOVER", existing, canonical_lid
                 if existing.cloid == order.cloid:
-                    return "DUPLICATE_CLOID_REJECTED", existing
-                return "DUPLICATE_LOGICAL_ORDER_REJECTED", existing
+                    return "DUPLICATE_CLOID_REJECTED", existing, canonical_lid
+                return "DUPLICATE_LOGICAL_ORDER_REJECTED", existing, canonical_lid
             # existing.status == "RECONCILED_NOT_SENT" -> retry explicitly unlocked!
             if (
                 existing_by_cloid is not None
-                and existing_by_cloid.logical_order_id != order.logical_order_id
+                and existing_by_cloid.logical_order_id != canonical_lid
             ):
-                return "DUPLICATE_CLOID_REJECTED", existing_by_cloid
-            return None, existing
+                return "DUPLICATE_CLOID_REJECTED", existing_by_cloid, canonical_lid
+            return None, existing, canonical_lid
 
         if existing_by_cloid is not None:
             if existing_by_cloid.status == "UNCERTAIN":
-                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", existing_by_cloid
-            return "DUPLICATE_CLOID_REJECTED", existing_by_cloid
+                return "UNCERTAIN_LOGICAL_INTENT_RECONCILIATION_REQUIRED", existing_by_cloid, canonical_lid
+            return "DUPLICATE_CLOID_REJECTED", existing_by_cloid, canonical_lid
 
         if order.cloid in self._accepted_cloids:
-            return "DUPLICATE_CLOID_REJECTED", None
+            return "DUPLICATE_CLOID_REJECTED", None, canonical_lid
 
-        return None, None
+        return None, None, canonical_lid
 
     def record_uncertain_intent(
         self,
@@ -1671,7 +1755,7 @@ class FencedExecutionBoundary:
                 is_reduction=order.is_reduction,
             )
 
-        dedupe_reason, existing = self._check_intent_journal_dedupe(order)
+        dedupe_reason, existing, canonical_lid = self._check_intent_journal_dedupe(order)
         if dedupe_reason is not None:
             return self._append_receipt(
                 event_type="INTENT_UNCERTAIN",
@@ -1682,7 +1766,7 @@ class FencedExecutionBoundary:
                 order_fencing_token=order.fencing_token,
                 now_ms=now,
                 cloid=order.cloid,
-                logical_order_id=order.logical_order_id,
+                logical_order_id=canonical_lid,
                 symbol=order.symbol,
                 side=order.side,
                 notional_usd=order.notional_usd,
@@ -1700,7 +1784,7 @@ class FencedExecutionBoundary:
                 order_fencing_token=order.fencing_token,
                 now_ms=now,
                 cloid=order.cloid,
-                logical_order_id=order.logical_order_id,
+                logical_order_id=canonical_lid,
                 symbol=order.symbol,
                 side=order.side,
                 notional_usd=order.notional_usd,
@@ -1712,7 +1796,7 @@ class FencedExecutionBoundary:
         attempt_count = (existing.attempt_count + 1) if existing is not None else 1
         recorded_at = existing.recorded_at_ms if existing is not None else now
         entry = LogicalIntentJournalEntry(
-            logical_order_id=order.logical_order_id,
+            logical_order_id=canonical_lid,
             cloid=order.cloid,
             book_id=order.book_id,
             cycle_tag=order.cycle_tag,
@@ -1742,7 +1826,7 @@ class FencedExecutionBoundary:
             order_fencing_token=order.fencing_token,
             now_ms=now,
             cloid=order.cloid,
-            logical_order_id=order.logical_order_id,
+            logical_order_id=canonical_lid,
             symbol=order.symbol,
             side=order.side,
             notional_usd=order.notional_usd,
@@ -1925,7 +2009,7 @@ class FencedExecutionBoundary:
                 is_reduction=order.is_reduction,
             )
 
-        dedupe_reason, existing = self._check_intent_journal_dedupe(order)
+        dedupe_reason, existing, canonical_lid = self._check_intent_journal_dedupe(order)
         if dedupe_reason is not None:
             return self._append_receipt(
                 event_type="ORDER_SUBMIT",
@@ -1936,7 +2020,7 @@ class FencedExecutionBoundary:
                 order_fencing_token=order.fencing_token,
                 now_ms=now,
                 cloid=order.cloid,
-                logical_order_id=order.logical_order_id,
+                logical_order_id=canonical_lid,
                 symbol=order.symbol,
                 side=order.side,
                 notional_usd=order.notional_usd,
@@ -1954,7 +2038,7 @@ class FencedExecutionBoundary:
                 order_fencing_token=order.fencing_token,
                 now_ms=now,
                 cloid=order.cloid,
-                logical_order_id=order.logical_order_id,
+                logical_order_id=canonical_lid,
                 symbol=order.symbol,
                 side=order.side,
                 notional_usd=order.notional_usd,
@@ -1974,7 +2058,7 @@ class FencedExecutionBoundary:
             else "FENCING_PASSED_PAPER_SHADOW"
         )
         journal_entry = LogicalIntentJournalEntry(
-            logical_order_id=order.logical_order_id,
+            logical_order_id=canonical_lid,
             cloid=order.cloid,
             book_id=order.book_id,
             cycle_tag=order.cycle_tag,
@@ -2004,7 +2088,7 @@ class FencedExecutionBoundary:
             order_fencing_token=order.fencing_token,
             now_ms=now,
             cloid=order.cloid,
-            logical_order_id=order.logical_order_id,
+            logical_order_id=canonical_lid,
             symbol=order.symbol,
             side=order.side,
             notional_usd=order.notional_usd,
@@ -2352,7 +2436,7 @@ def _coerce_market_spec(
     if isinstance(raw, MarketLiquiditySpec):
         key_canon = canonicalize_symbol(symbol, venue=raw.venue)
         spec_canon = canonicalize_symbol(raw.symbol, venue=raw.venue)
-        if spec_canon != key_canon:
+        if spec_canon != key_canon or raw.symbol != spec_canon:
             raise ValueError(
                 f"MARKET_SPEC_SYMBOL_MISMATCH: mapping key {symbol!r} (canonical {key_canon!r}) "
                 f"disagrees with MarketLiquiditySpec.symbol {raw.symbol!r} (canonical {spec_canon!r})"
@@ -2665,7 +2749,13 @@ def evaluate_book_capacity_acceptance(
     for raw_key, raw_spec in sorted(market_depth_and_adv.items(), key=lambda kv: str(kv[0])):
         raw_key_str = _require_non_empty_str(raw_key, "market symbol")
         spec = _coerce_market_spec(raw_key_str, raw_spec)
-        canon_key = spec.symbol
+        canon_key = canonicalize_symbol(raw_key_str, venue=spec.venue)
+        spec_canon = canonicalize_symbol(spec.symbol, venue=spec.venue)
+        if spec.symbol != canon_key or spec_canon != canon_key:
+            raise ValueError(
+                f"MARKET_SPEC_SYMBOL_MISMATCH: mapping key {raw_key_str!r} (canonical {canon_key!r}) "
+                f"disagrees with MarketLiquiditySpec.symbol {spec.symbol!r} (canonical {spec_canon!r})"
+            )
         if canon_key in all_parsed_markets:
             raise ValueError(
                 f"SYMBOL_CANONICALIZATION_COLLISION: market_depth_and_adv keys "

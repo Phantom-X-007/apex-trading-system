@@ -1065,10 +1065,16 @@ class OrderLifecycleState:
     last_event_ts_ms: Optional[int] = None
     last_arrival_ts_ms: Optional[int] = None
     cancel_sent_ts_ms: Optional[int] = None
+    created_seq_num: int = 0
+    last_seq_num: int = 0
     exposure_uncertain: bool = False
     cancel_race_resolved: bool = False
     stale_cancel_ack_ignored: bool = False
     reject_reason: str = ""
+
+    @property
+    def created_ts_ms(self) -> int:
+        return self.sent_ts_ms
 
     @property
     def remaining_qty(self) -> Decimal:
@@ -1376,6 +1382,8 @@ class OrderLifecycleMirror:
         self._reductions_allowed: bool = True
         self._reconcile_required: bool = False
         self._last_event_arrival_ms: Optional[int] = None
+        self._last_known_event_ts_ms: Optional[int] = None
+        self._highest_observed_seq: int = self._last_seq
 
         self._orders: Dict[str, OrderLifecycleState] = {}
         self._pair_limits: Dict[str, Decimal] = {}
@@ -1384,6 +1392,7 @@ class OrderLifecycleMirror:
         self._pair_fallback_ids: Dict[str, List[str]] = {}
         self._pair_fallback_attempts: Dict[str, int] = {}
         self._seen_fill_ids: Set[str] = set()
+        self._confirmed_fill_attribution: Dict[str, str] = {}
 
         self._orphan_actions: List[OrphanFallbackAction] = []
         self._foreign_events: List[Dict[str, Any]] = []
@@ -1446,6 +1455,15 @@ class OrderLifecycleMirror:
     @property
     def duplicate_fill_count(self) -> int:
         return self._duplicate_fill_count
+
+    @property
+    def confirmed_fill_attribution(self) -> Dict[str, str]:
+        """Read-only mirror-wide mapping of confirmed venue fill_id -> unique owner."""
+        return dict(self._confirmed_fill_attribution)
+
+    @property
+    def last_known_event_ts_ms(self) -> Optional[int]:
+        return self._last_known_event_ts_ms
 
     # -- SHA-256 Tamper-Evident Event Chain ---------------------------------
     def _append_chain(self, kind: str, payload: Dict[str, Any]) -> str:
@@ -1624,6 +1642,8 @@ class OrderLifecycleMirror:
             state=OrderState.INTENT_RECORDED,
             pair_id=record.pair_id,
             leg_role=record.leg_role,
+            created_seq_num=self._last_seq,
+            last_seq_num=self._last_seq,
         )
         self._orders[record.cloid] = order
 
@@ -1753,6 +1773,25 @@ class OrderLifecycleMirror:
 
         Returns (applied, status_label). Validates ALL invariants BEFORE mutating order.
         """
+        owner_key = f"order:{order.cloid}"
+        existing_owner = self._confirmed_fill_attribution.get(fill_id)
+        if existing_owner is not None and existing_owner != owner_key:
+            self._halt_on_conservation_violation(
+                kind="DUPLICATE_FILL_ATTRIBUTION_HALT",
+                payload={
+                    "fill_id": fill_id,
+                    "existing_owner": existing_owner,
+                    "attempted_owner": owner_key,
+                    "cloid": order.cloid,
+                },
+                rollback_seq=rollback_seq,
+                rollback_arrival_ms=rollback_arrival_ms,
+                restore_arrival=rollback_seq is not None,
+            )
+            raise QuantityConservationError(
+                f"DUPLICATE_FILL_ATTRIBUTION: fill_id {fill_id!r} already confirmed on "
+                f"{existing_owner!r}; cannot re-attribute to {owner_key!r}"
+            )
         if fill_id in self._seen_fill_ids or fill_id in order.fill_ids:
             self._duplicate_fill_count += 1
             return False, "DUPLICATE_FILL_IGNORED"
@@ -1914,6 +1953,7 @@ class OrderLifecycleMirror:
             order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + fill_qty)
         order.fill_ids = order.fill_ids + (fill_id,)
         self._seen_fill_ids.add(fill_id)
+        self._confirmed_fill_attribution[fill_id] = owner_key
         return True, status_label
 
     def ingest_event(self, frame: WsOrderEvent, now_ms: int) -> IngestResult:
@@ -1968,6 +2008,10 @@ class OrderLifecycleMirror:
             self._openings_allowed = False
             self._reconcile_required = True
             self._disconnect_count += 1
+            if self._last_known_event_ts_ms is None or frame.event_ts_ms > self._last_known_event_ts_ms:
+                self._last_known_event_ts_ms = frame.event_ts_ms
+            if frame.seq_num > self._highest_observed_seq:
+                self._highest_observed_seq = frame.seq_num
             digest = self._append_chain(
                 "WS_DISCONNECT",
                 {
@@ -2002,6 +2046,10 @@ class OrderLifecycleMirror:
             self._openings_allowed = False
             self._reconcile_required = True
             self._sequence_gap_count += 1
+            if self._last_known_event_ts_ms is None or frame.event_ts_ms > self._last_known_event_ts_ms:
+                self._last_known_event_ts_ms = frame.event_ts_ms
+            if frame.seq_num > self._highest_observed_seq:
+                self._highest_observed_seq = frame.seq_num
             gap_rec = {
                 "expected_seq": expected_seq,
                 "received_seq": frame.seq_num,
@@ -2191,6 +2239,11 @@ class OrderLifecycleMirror:
             order.venue_order_id = frame.venue_order_id
         order.last_event_ts_ms = frame.event_ts_ms
         order.last_arrival_ts_ms = frame.arrival_ts_ms
+        order.last_seq_num = frame.seq_num
+        if self._last_known_event_ts_ms is None or frame.event_ts_ms > self._last_known_event_ts_ms:
+            self._last_known_event_ts_ms = frame.event_ts_ms
+        if frame.seq_num > self._highest_observed_seq:
+            self._highest_observed_seq = frame.seq_num
 
         # Check paired one-leg orphan exposure if this order belongs to a pair_id.
         emitted_orphans: List[OrphanFallbackAction] = []
@@ -2279,6 +2332,7 @@ class OrderLifecycleMirror:
 
         conflicts: List[str] = []
         non_omission_conflicts: List[str] = []
+        sts: Optional[int] = None
 
         if snapshot_ts_ms is not None:
             sts = _require_int("snapshot_ts_ms", snapshot_ts_ms, min_val=0)
@@ -2348,6 +2402,7 @@ class OrderLifecycleMirror:
         seen_snap_cloids: Set[str] = set()
         conflicted_cloids: Set[str] = set()
         planned_updates: Dict[str, Dict[str, Any]] = {}
+        batch_fill_owners: Dict[str, str] = {}
 
         def _add_conflict(message: str, *, cloid: Optional[str] = None, is_omission: bool = False) -> None:
             conflicts.append(message)
@@ -2355,6 +2410,50 @@ class OrderLifecycleMirror:
                 non_omission_conflicts.append(message)
             if cloid is not None:
                 conflicted_cloids.add(cloid)
+
+        def _check_rest_fill_owner(fill_id: str, cloid: str) -> bool:
+            owner_key = f"order:{cloid}"
+            existing_owner = self._confirmed_fill_attribution.get(fill_id)
+            if existing_owner is not None and existing_owner != owner_key:
+                _add_conflict(
+                    f"{cloid}: DUPLICATE_FILL_ATTRIBUTION — fill_id {fill_id!r} already confirmed on "
+                    f"{existing_owner!r}; cannot re-attribute to {owner_key!r}",
+                    cloid=cloid,
+                )
+                return False
+            batch_owner = batch_fill_owners.get(fill_id)
+            if batch_owner is not None and batch_owner != owner_key:
+                _add_conflict(
+                    f"{cloid}: DUPLICATE_FILL_ATTRIBUTION — fill_id {fill_id!r} claimed by multiple "
+                    f"orders in REST snapshot ({batch_owner!r} vs {owner_key!r})",
+                    cloid=cloid,
+                )
+                return False
+            batch_fill_owners[fill_id] = owner_key
+            return True
+
+        # Validate optional reconciled_fills upfront so snapshot cumulative fills AND omitted
+        # orders share one authoritative fill-evidence table and global fill_id attribution guard.
+        fills_by_cloid: Dict[str, List[RestFillRecord]] = {}
+        if reconciled_fills is not None:
+            for frec in reconciled_fills:
+                if not isinstance(frec, RestFillRecord):
+                    raise TypeError(f"Expected RestFillRecord, got {type(frec).__name__}")
+                assert_no_secrets(frec)
+                order = self._orders.get(frec.cloid)
+                if order is None:
+                    if frec.cloid not in foreign:
+                        foreign.append(frec.cloid)
+                    continue
+                if frec.coin != order.coin:
+                    _add_conflict(
+                        f"{frec.cloid}: REST fill coin ({frec.coin}) != local coin ({order.coin})",
+                        cloid=frec.cloid,
+                    )
+                    continue
+                if not _check_rest_fill_owner(frec.fill_id, frec.cloid):
+                    continue
+                fills_by_cloid.setdefault(frec.cloid, []).append(frec)
 
         for snap, must_be_terminal in combined_snaps:
             if snap.cloid in seen_snap_cloids:
@@ -2381,6 +2480,19 @@ class OrderLifecycleMirror:
                     f"{snap.cloid}: REST coin ({snap.coin}) != local coin ({order.coin})",
                     cloid=snap.cloid,
                 )
+                continue
+            if sts is not None and sts < order.sent_ts_ms:
+                _add_conflict(
+                    f"{snap.cloid}: REST_SNAPSHOT_PREDATES_UNRESOLVED_INTENT — "
+                    f"snapshot_ts_ms={sts} < created_ts_ms={order.sent_ts_ms}",
+                    cloid=snap.cloid,
+                )
+                continue
+            snap_fill_owner_ok = True
+            for sfid in snap.fill_ids:
+                if not _check_rest_fill_owner(sfid, snap.cloid):
+                    snap_fill_owner_ok = False
+            if not snap_fill_owner_ok:
                 continue
             if snap.filled_qty < order.filled_qty:
                 _add_conflict(
@@ -2551,6 +2663,47 @@ class OrderLifecycleMirror:
                 )
                 continue
 
+            # Fix #8: Match & retain REST reconciled_fills / fill_ids for any cumulative fill increase
+            # so delayed WS frames carrying the same fill_id are cleanly deduplicated as no-ops.
+            delta_qty = _normalize_zero(snap.filled_qty - order.filled_qty)
+            already_seen_for_order = set(order.fill_ids)
+            commit_fill_ids: List[str] = list(snap.fill_ids)
+            if reconciled_fills is not None:
+                cloid_fills = fills_by_cloid.get(snap.cloid, ())
+                local_seen_fids = set(already_seen_for_order)
+                new_evidence_qty = _DEC_ZERO
+                for frec in cloid_fills:
+                    if frec.fill_id not in commit_fill_ids:
+                        commit_fill_ids.append(frec.fill_id)
+                    if frec.fill_id in local_seen_fids:
+                        continue
+                    local_seen_fids.add(frec.fill_id)
+                    new_evidence_qty = _normalize_zero(new_evidence_qty + frec.fill_qty)
+                if new_evidence_qty != delta_qty:
+                    _add_conflict(
+                        f"{snap.cloid}: REST_FILL_EVIDENCE_MISMATCH — REST cumulative filled_qty increase "
+                        f"({delta_qty}) does not reconcile to supplied reconciled_fills ({new_evidence_qty})",
+                        cloid=snap.cloid,
+                    )
+                    continue
+                unmatched_snap_fids = [fid for fid in snap.fill_ids if fid not in local_seen_fids]
+                if unmatched_snap_fids:
+                    _add_conflict(
+                        f"{snap.cloid}: REST_FILL_EVIDENCE_MISMATCH — snapshot fill_ids "
+                        f"{unmatched_snap_fids!r} missing from supplied reconciled_fills",
+                        cloid=snap.cloid,
+                    )
+                    continue
+            else:
+                new_snap_fids = [fid for fid in snap.fill_ids if fid not in already_seen_for_order]
+                if delta_qty > _DEC_ZERO and not new_snap_fids and target_state not in TERMINAL_ORDER_STATES:
+                    _add_conflict(
+                        f"{snap.cloid}: REST_FILL_EVIDENCE_MISSING — live REST filled_qty increase "
+                        f"({delta_qty}) requires fill_ids or reconciled_fills evidence",
+                        cloid=snap.cloid,
+                    )
+                    continue
+
             planned_updates[snap.cloid] = {
                 "kind": "snapshot",
                 "snap": snap,
@@ -2559,27 +2712,8 @@ class OrderLifecycleMirror:
                 "target_open": target_open,
                 "target_cancelled": target_cancelled,
                 "increment_cancel_race": increment_cancel_race,
+                "commit_fill_ids": tuple(dict.fromkeys(commit_fill_ids)),
             }
-
-        # Validate optional reconciled_fills if provided.
-        fills_by_cloid: Dict[str, List[RestFillRecord]] = {}
-        if reconciled_fills is not None:
-            for frec in reconciled_fills:
-                if not isinstance(frec, RestFillRecord):
-                    raise TypeError(f"Expected RestFillRecord, got {type(frec).__name__}")
-                assert_no_secrets(frec)
-                order = self._orders.get(frec.cloid)
-                if order is None:
-                    if frec.cloid not in foreign:
-                        foreign.append(frec.cloid)
-                    continue
-                if frec.coin != order.coin:
-                    _add_conflict(
-                        f"{frec.cloid}: REST fill coin ({frec.coin}) != local coin ({order.coin})",
-                        cloid=frec.cloid,
-                    )
-                    continue
-                fills_by_cloid.setdefault(frec.cloid, []).append(frec)
 
         # Account for EVERY tracked unresolved order omitted from REST open/terminal snapshots.
         unresolved_orders: List[str] = []
@@ -2606,6 +2740,35 @@ class OrderLifecycleMirror:
                     "complete fill+position reconciliation evidence",
                     cloid=cid,
                     is_omission=True,
+                )
+                continue
+
+            # Fix #7: Require REST snapshot timestamp & watermark to cover both the unresolved
+            # intent creation time AND last known event timestamp before resolving as terminal.
+            order_floor_ts = order.sent_ts_ms
+            if order.last_event_ts_ms is not None and order.last_event_ts_ms > order_floor_ts:
+                order_floor_ts = order.last_event_ts_ms
+            if order.cancel_sent_ts_ms is not None and order.cancel_sent_ts_ms > order_floor_ts:
+                order_floor_ts = order.cancel_sent_ts_ms
+            if self._last_known_event_ts_ms is not None and self._last_known_event_ts_ms > order_floor_ts:
+                order_floor_ts = self._last_known_event_ts_ms
+            order_floor_seq = max(order.created_seq_num, order.last_seq_num, self._highest_observed_seq)
+
+            if sts is None or sts < order_floor_ts:
+                unresolved_orders.append(cid)
+                _add_conflict(
+                    f"{cid}: REST_SNAPSHOT_PREDATES_UNRESOLVED_INTENT — "
+                    f"snapshot_ts_ms={sts} < required_ts_ms={order_floor_ts} "
+                    f"(created_ts_ms={order.sent_ts_ms}, last_known_event_ts_ms={self._last_known_event_ts_ms})",
+                    cloid=cid,
+                )
+                continue
+            if snap_seq < order_floor_seq:
+                unresolved_orders.append(cid)
+                _add_conflict(
+                    f"{cid}: REST_SNAPSHOT_SEQ_PREDATES_INTENT — "
+                    f"snapshot_seq_num={snap_seq} < required_seq={order_floor_seq}",
+                    cloid=cid,
                 )
                 continue
 
@@ -2731,11 +2894,14 @@ class OrderLifecycleMirror:
                             order.maker_filled_qty = _normalize_zero(order.maker_filled_qty + delta_qty)
                         else:
                             order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + delta_qty)
-                    for fid in snap.fill_ids:
+                    owner_key = f"order:{cid}"
+                    for fid in plan["commit_fill_ids"]:
                         if fid not in order.fill_ids:
                             order.fill_ids = order.fill_ids + (fid,)
-                            self._seen_fill_ids.add(fid)
+                        self._seen_fill_ids.add(fid)
+                        self._confirmed_fill_attribution[fid] = owner_key
                 else:
+                    owner_key = f"order:{cid}"
                     for frec in plan["new_fills"]:
                         slice_notional = frec.fill_qty * frec.fill_px
                         order.filled_qty = _normalize_zero(order.filled_qty + frec.fill_qty)
@@ -2755,6 +2921,7 @@ class OrderLifecycleMirror:
                             order.taker_filled_qty = _normalize_zero(order.taker_filled_qty + frec.fill_qty)
                         order.fill_ids = order.fill_ids + (frec.fill_id,)
                         self._seen_fill_ids.add(frec.fill_id)
+                        self._confirmed_fill_attribution[frec.fill_id] = owner_key
 
                 order.state = plan["target_state"]
                 order.open_qty = plan["target_open"]
@@ -2769,6 +2936,10 @@ class OrderLifecycleMirror:
                 updated.append(cid)
 
             self._last_seq = snap_seq
+            if snap_seq > self._highest_observed_seq:
+                self._highest_observed_seq = snap_seq
+            if sts is not None and (self._last_known_event_ts_ms is None or sts > self._last_known_event_ts_ms):
+                self._last_known_event_ts_ms = sts
             self._last_event_arrival_ms = ts if arrival_ts_ms is None else arrival_ts_ms
             self._feed_health = FeedHealthState.HEALTHY
             self._openings_allowed = True
@@ -2951,6 +3122,26 @@ class OrderLifecycleMirror:
             fb.requested_qty, new_filled, new_pending, new_failed
         )
 
+        # Fix #9: Bind each confirmed venue fill_id globally to ONE unique order or fallback
+        # BEFORE mutating confirmed_filled_qty so the same fill_id can NEVER be double-credited.
+        owner_key = f"fallback:{fid}"
+        for cfid in parsed_fids:
+            existing_owner = self._confirmed_fill_attribution.get(cfid)
+            if existing_owner is not None and existing_owner != owner_key:
+                self._halt_on_conservation_violation(
+                    kind="DUPLICATE_FILL_ATTRIBUTION_HALT",
+                    payload={
+                        "fill_id": cfid,
+                        "existing_owner": existing_owner,
+                        "attempted_owner": owner_key,
+                        "fallback_id": fid,
+                    },
+                )
+                raise QuantityConservationError(
+                    f"DUPLICATE_FILL_ATTRIBUTION: fill_id {cfid!r} already confirmed on "
+                    f"{existing_owner!r}; cannot re-attribute to {owner_key!r}"
+                )
+
         fb.status = target_status
         fb.confirmed_filled_qty = new_filled
         fb.pending_qty = new_pending
@@ -2959,7 +3150,8 @@ class OrderLifecycleMirror:
         for cfid in parsed_fids:
             if cfid not in fb.fill_ids:
                 fb.fill_ids = fb.fill_ids + (cfid,)
-                self._seen_fill_ids.add(cfid)
+            self._seen_fill_ids.add(cfid)
+            self._confirmed_fill_attribution[cfid] = owner_key
         fb.last_updated_ms = ts
         if reason:
             fb.reason = reason

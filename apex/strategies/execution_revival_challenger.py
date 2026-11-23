@@ -144,7 +144,7 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
 import json
 import math
@@ -290,6 +290,13 @@ def _q_bp(val: Decimal) -> Decimal:
 
 def _q_qty(val: Decimal) -> Decimal:
     return _q(val, _Q_QTY)
+
+
+def _q_qty_down(val: Decimal) -> Decimal:
+    """Quantize an executable fill quantity DOWN to lot precision (never exceeds displayed depth)."""
+    if not val.is_finite():
+        raise ValueError(f"non-finite Decimal encountered: {val!r}")
+    return _normalize_zero(val.quantize(_Q_QTY, rounding=ROUND_DOWN))
 
 
 def _q_px(val: Decimal) -> Decimal:
@@ -899,7 +906,7 @@ def _passive_bar_fill_qty(
             # Market moved down strictly through our resting bid -> queue cleared, fill up to available sell prints
             avail = through_vol + at_vol
             fill = min(remaining_qty, avail)
-            return _q_qty(fill), _ZERO
+            return _q_qty_down(fill), _ZERO
         if p_lim == bid:
             # At touch: through prints clear queue; at-price prints drain queue first
             fill = _ZERO
@@ -915,11 +922,11 @@ def _passive_bar_fill_qty(
                 leftover = at_vol - eat
                 if leftover > _ZERO:
                     fill += min(rem_after, leftover)
-            return _q_qty(fill), _q_qty(max(q, _ZERO))
+            return _q_qty_down(fill), _q_qty(max(q, _ZERO))
         # p_lim < bid (market moved above our resting bid): only prints strictly reaching <= p_lim can fill
         if trade_low is not None and trade_low <= p_lim and through_vol > _ZERO:
             fill = min(remaining_qty, through_vol)
-            return _q_qty(fill), _ZERO
+            return _q_qty_down(fill), _ZERO
         return _ZERO, queue_ahead
 
     # Resting SELL at p_lim: filled strictly by aggressive buyer prints >= p_lim
@@ -929,7 +936,7 @@ def _passive_bar_fill_qty(
     if p_lim < ask:
         avail = through_vol + at_vol
         fill = min(remaining_qty, avail)
-        return _q_qty(fill), _ZERO
+        return _q_qty_down(fill), _ZERO
     if p_lim == ask:
         fill = _ZERO
         q = queue_ahead
@@ -944,10 +951,10 @@ def _passive_bar_fill_qty(
             leftover = at_vol - eat
             if leftover > _ZERO:
                 fill += min(rem_after, leftover)
-        return _q_qty(fill), _q_qty(max(q, _ZERO))
+        return _q_qty_down(fill), _q_qty(max(q, _ZERO))
     if trade_high is not None and trade_high >= p_lim and through_vol > _ZERO:
         fill = min(remaining_qty, through_vol)
-        return _q_qty(fill), _ZERO
+        return _q_qty_down(fill), _ZERO
     return _ZERO, queue_ahead
 
 
@@ -974,8 +981,8 @@ def _taker_fill_qty_twin(
         opp_sz = leg_data["ask_sz"] if side > 0 else leg_data["bid_sz"]
         if opp_sz <= _ZERO:
             return _ZERO
-        return _q_qty(min(qty, opp_sz))
-    return _q_qty(qty)
+        return _q_qty_down(min(qty, opp_sz))
+    return _q_qty_down(qty)
 
 
 def _make_twin_open_pos(
@@ -1646,6 +1653,35 @@ def evaluate_twin_execution_challenger(
 
             filled_passive_1 = _ZERO
             filled_any_this_bar = False
+            leg2_rejected_this_bar = False
+
+            # Fix #14: ONE shared per-bar executable taker depth budget across proportional
+            # close (5a), stub sweep (5b), and timeout sweep (5c) so a single bar can NEVER
+            # consume more than its displayed opposing depth across multiple exit paths!
+            remaining_depth_bar: Dict[str, Optional[Decimal]] = {
+                leg1: (
+                    _q_qty_down(max(leg1_data["ask_sz"] if exit_side_1 > 0 else leg1_data["bid_sz"], _ZERO))
+                    if cfg.enforce_depth
+                    else None
+                ),
+                leg2: (
+                    _q_qty_down(max(leg2_data["ask_sz"] if exit_side_2 > 0 else leg2_data["bid_sz"], _ZERO))
+                    if cfg.enforce_depth
+                    else None
+                ),
+            }
+
+            def _take_bar_depth(leg_id: str, req_qty: Decimal, l_data: Mapping[str, Any]) -> Decimal:
+                if req_qty <= _ZERO or l_data["ioc_rejected"]:
+                    return _ZERO
+                avail = remaining_depth_bar[leg_id]
+                if avail is not None:
+                    if avail <= _ZERO:
+                        return _ZERO
+                    fill_q = _q_qty_down(min(req_qty, avail))
+                    remaining_depth_bar[leg_id] = _normalize_zero(max(avail - fill_q, _ZERO))
+                    return fill_q
+                return _q_qty_down(req_qty)
 
             # Step 5a: Attempt passive fill on remaining Leg 1 while not yet in timeout sweep
             if open_pos[qty1_key] > _ZERO and not pending_exit["timed_out"]:
@@ -1671,14 +1707,14 @@ def evaluate_twin_execution_challenger(
                         is_maker=True,
                         ts_ms=dec_ts,
                     )
-                    # Hedge-close matching proportion on Leg 2 immediately if executable
+                    # Hedge-close matching proportion on Leg 2 immediately within shared bar depth
                     if open_pos[qty2_key] > _ZERO:
                         if open_pos[qty1_key] == _ZERO:
                             q2_target = open_pos[qty2_key]
                         else:
                             q2_prop = _q_qty(open_pos[orig2_key] * (filled_passive_1 / open_pos[orig1_key]))
                             q2_target = min(open_pos[qty2_key], q2_prop)
-                        fill_2 = _taker_fill_qty_twin(exit_side_2, q2_target, leg2_data, cfg.enforce_depth)
+                        fill_2 = _take_bar_depth(leg2, q2_target, leg2_data)
                         if fill_2 > _ZERO:
                             px_2 = _executable_taker_px(exit_side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
                             _apply_open_pos_exit_slice(
@@ -1694,11 +1730,12 @@ def evaluate_twin_execution_challenger(
                             )
                         if fill_2 < q2_target:
                             _rec_reject("EXIT_LEG2_LIQUIDITY_REJECTED")
+                            leg2_rejected_this_bar = True
 
-            # Step 5b: If Leg 1 is already flat but Leg 2 still has open stub, sweep Leg 2 immediately
+            # Step 5b: If Leg 1 is already flat but Leg 2 still has open stub, sweep ONLY remaining bar depth
             if open_pos[qty1_key] == _ZERO and open_pos[qty2_key] > _ZERO and not pending_exit["timed_out"]:
                 rem_2_stub = open_pos[qty2_key]
-                fill_2_stub = _taker_fill_qty_twin(exit_side_2, rem_2_stub, leg2_data, cfg.enforce_depth)
+                fill_2_stub = _take_bar_depth(leg2, rem_2_stub, leg2_data)
                 if fill_2_stub > _ZERO:
                     filled_any_this_bar = True
                     px_2_stub = _executable_taker_px(exit_side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
@@ -1713,10 +1750,11 @@ def evaluate_twin_execution_challenger(
                         is_maker=False,
                         ts_ms=dec_ts,
                     )
-                if fill_2_stub < rem_2_stub:
+                if fill_2_stub < rem_2_stub and not leg2_rejected_this_bar:
                     _rec_reject("EXIT_LEG2_LIQUIDITY_REJECTED")
+                    leg2_rejected_this_bar = True
 
-            # Step 5c: Bounded timeout taker sweep of ONLY remaining open quantities (strictly bounded by depth/rejection)
+            # Step 5c: Bounded timeout taker sweep of ONLY remaining open quantities (within shared bar depth!)
             timed_out = (
                 pending_exit["timed_out"]
                 or pending_exit["bars_waited"] >= cfg.passive_timeout_bars
@@ -1726,7 +1764,7 @@ def evaluate_twin_execution_challenger(
                 pending_exit["timed_out"] = True
                 if open_pos[qty1_key] > _ZERO:
                     rem_1 = open_pos[qty1_key]
-                    take_1 = _taker_fill_qty_twin(exit_side_1, rem_1, leg1_data, cfg.enforce_depth)
+                    take_1 = _take_bar_depth(leg1, rem_1, leg1_data)
                     if take_1 > _ZERO:
                         filled_any_this_bar = True
                         pending_exit["used_taker_fallback_leg1"] = True
@@ -1746,7 +1784,7 @@ def evaluate_twin_execution_challenger(
                         _rec_reject("EXIT_LEG1_LIQUIDITY_REJECTED")
                 if open_pos[qty2_key] > _ZERO:
                     rem_2 = open_pos[qty2_key]
-                    take_2 = _taker_fill_qty_twin(exit_side_2, rem_2, leg2_data, cfg.enforce_depth)
+                    take_2 = _take_bar_depth(leg2, rem_2, leg2_data)
                     if take_2 > _ZERO:
                         filled_any_this_bar = True
                         taker_px_2 = _executable_taker_px(exit_side_2, leg2_data["bid"], leg2_data["ask"], cfg.taker_slip_bp)
@@ -1761,8 +1799,9 @@ def evaluate_twin_execution_challenger(
                             is_maker=False,
                             ts_ms=dec_ts,
                         )
-                    if take_2 < rem_2:
+                    if take_2 < rem_2 and not leg2_rejected_this_bar:
                         _rec_reject("EXIT_LEG2_LIQUIDITY_REJECTED")
+                        leg2_rejected_this_bar = True
 
             pending_exit["qty_1"] = open_pos[qty1_key]
             pending_exit["qty_2"] = open_pos[qty2_key]
@@ -3098,37 +3137,44 @@ def _walk_l2_or_touch(
     """Depth-bounded taker walk returning exact `(filled_qty, vwap_price, unfilled_qty)`.
 
     Strictly bounded by displayed book depth (L2 levels when provided, else
-    displayed opposing touch size `ask_sz`/`bid_sz`). ZERO synthetic overflow
-    liquidity is ever invented beyond the recorded book.
+    displayed opposing touch size `ask_sz`/`bid_sz`) quantized DOWN (`ROUND_DOWN`)
+    to supported lot precision (`_Q_QTY`). ZERO synthetic overflow liquidity is
+    ever invented beyond the recorded book.
     """
     if qty <= _ZERO:
         return _ZERO, _ZERO, _ZERO
 
+    req_qty = _q_qty_down(qty)
+    if req_qty <= _ZERO:
+        return _ZERO, _ZERO, _normalize_zero(qty)
+
     levels: Tuple[Tuple[Decimal, Decimal], ...] = ev["l2_asks"] if side > 0 else ev["l2_bids"]
     if levels:
         ordered = sorted(levels, key=lambda lv: lv[0], reverse=(side < 0))
-        left = qty
+        left = req_qty
         filled = _ZERO
         cost = _ZERO
         for px, sz in ordered:
             if sz <= _ZERO:
                 continue
-            take = min(left, sz)
-            filled += take
+            take = _q_qty_down(min(left, sz))
+            if take <= _ZERO:
+                continue
+            filled = _normalize_zero(filled + take)
             cost += take * px
-            left -= take
+            left = _normalize_zero(left - take)
             if left <= _ZERO:
                 break
-        filled_q = _q_qty(filled)
-        unfilled_q = _q_qty(max(qty - filled_q, _ZERO))
+        filled_q = _q_qty_down(filled)
+        unfilled_q = _normalize_zero(max(qty - filled_q, _ZERO))
         vwap_px = _q_px(cost / filled_q) if filled_q > _ZERO else _ZERO
         return filled_q, vwap_px, unfilled_q
 
     opp_sz: Decimal = ev["ask_sz"] if side > 0 else ev["bid_sz"]
-    filled_q = _q_qty(min(qty, max(opp_sz, _ZERO)))
-    unfilled_q = _q_qty(max(qty - filled_q, _ZERO))
+    filled_q = _q_qty_down(min(req_qty, max(opp_sz, _ZERO)))
+    unfilled_q = _normalize_zero(max(qty - filled_q, _ZERO))
     if filled_q <= _ZERO:
-        return _ZERO, _ZERO, _q_qty(qty)
+        return _ZERO, _ZERO, _normalize_zero(qty)
     exec_px = _executable_taker_px(side, ev["bid"], ev["ask"], taker_slip_bp)
     return filled_q, exec_px, unfilled_q
 
@@ -3216,8 +3262,8 @@ def _price_single_c293_order(
         last_fill_ts: int,
         ioc_cancelled: bool,
     ) -> C293PricedOrder:
-        filled_q = _q_qty(sum((q for q, _, _ in parts), _ZERO))
-        unfilled_q = _q_qty(max(qty - filled_q, _ZERO))
+        filled_q = _q_qty_down(sum((q for q, _, _ in parts), _ZERO))
+        unfilled_q = _normalize_zero(max(qty - filled_q, _ZERO))
         is_ioc_cancel = bool(ioc_cancelled or unfilled_q > _ZERO)
         if filled_q <= _ZERO:
             return _reject(
@@ -3336,25 +3382,25 @@ def _price_single_c293_order(
             # Buy resting at p_lim: opposing sells with tr_px <= p_lim can fill
             # Sell resting at p_lim: opposing buys with tr_px >= p_lim can fill
             if (side > 0 and tr_px < p_lim) or (side < 0 and tr_px > p_lim):
-                # Strictly through our limit price -> queue cleared, size-limited fill
+                # Strictly through our limit price -> queue cleared, size-limited fill (ROUND_DOWN)
                 queue_ahead = _ZERO
-                take = min(remaining, tr_sz)
+                take = _q_qty_down(min(remaining, tr_sz))
                 if take > _ZERO:
                     parts.append((take, p_lim, cfg.hl_maker_fee_bp))
-                    remaining = _q_qty(remaining - take)
-                    passive_filled = _q_qty(passive_filled + take)
+                    remaining = _normalize_zero(max(remaining - take, _ZERO))
+                    passive_filled = _normalize_zero(passive_filled + take)
                     last_fill_ts = ts
             elif tr_px == p_lim:
                 # At our limit price -> drain queue ahead first (no cancellation credit)
                 eat = min(queue_ahead, tr_sz)
-                queue_ahead = _q_qty(queue_ahead - eat)
-                avail = _q_qty(tr_sz - eat)
+                queue_ahead = _q_qty(max(queue_ahead - eat, _ZERO))
+                avail = _q_qty_down(max(tr_sz - eat, _ZERO))
                 if avail > _ZERO:
-                    take = min(remaining, avail)
+                    take = _q_qty_down(min(remaining, avail))
                     if take > _ZERO:
                         parts.append((take, p_lim, cfg.hl_maker_fee_bp))
-                        remaining = _q_qty(remaining - take)
-                        passive_filled = _q_qty(passive_filled + take)
+                        remaining = _normalize_zero(max(remaining - take, _ZERO))
+                        passive_filled = _normalize_zero(passive_filled + take)
                         last_fill_ts = ts
 
         if remaining <= _ZERO:
@@ -3582,29 +3628,35 @@ def evaluate_c293_execution_policies(
     common_order_ids = [o.order_id for o in common_orders]
     rejected_orders_count = len(orders) - len(common_order_ids)
 
-    # Cohort tape coverage strictly over the evaluated order universe and its decision/execution window
+    # Fix #22: Cohort tape coverage strictly over the UNION of actual per-order pricing windows
+    # `[order_start_ts, order_end_ts]` per evaluated coin (ignoring intervening quote-only days!).
     cohort_utc_days: set[int] = set()
     min_cohort_ts: Optional[int] = None
     max_cohort_ts: Optional[int] = None
     if common_orders:
-        evaluated_coins = {o.coin for o in common_orders}
-        min_eval_ts = min(o.decision_ts_ms for o in common_orders)
-        max_eval_ts = max(o.decision_ts_ms for o in common_orders)
-        win_start = min_eval_ts - cfg.max_bbo_age_ms
-        win_end = max_eval_ts + cfg.passive_timeout_ms
-        min_eval_day = min_eval_ts // MS_PER_DAY
-        max_eval_day = win_end // MS_PER_DAY
-        for coin_key in evaluated_coins:
-            for ev in per_coin_events.get(coin_key, ()):
+        for ord_item in common_orders:
+            evs_c = per_coin_events.get(ord_item.coin, ())
+            arrs_c = per_coin_arrivals.get(ord_item.coin, ())
+            if not evs_c:
+                continue
+            t0 = ord_item.decision_ts_ms
+            win_lo = t0 - cfg.max_bbo_age_ms
+            win_hi = t0 + cfg.passive_timeout_ms
+            pos0 = bisect.bisect_right(arrs_c, t0) - 1
+            end_pos = bisect.bisect_right(arrs_c, win_hi)
+            start_idx = max(0, pos0)
+            for k in range(start_idx, end_pos):
+                ev = evs_c[k]
                 ev_t = ev["event_ts_ms"]
-                if win_start <= ev_t <= win_end:
-                    ev_day = ev_t // MS_PER_DAY
-                    if min_eval_day <= ev_day <= max_eval_day:
-                        cohort_utc_days.add(ev_day)
-                        if min_cohort_ts is None or ev_t < min_cohort_ts:
-                            min_cohort_ts = ev_t
-                        if max_cohort_ts is None or ev_t > max_cohort_ts:
-                            max_cohort_ts = ev_t
+                arr_t = ev["arrival_ts_ms"]
+                if win_lo <= ev_t <= win_hi and arr_t <= win_hi:
+                    # Pre-arrival fresh quotes within max_bbo_age_ms attribute to the order's UTC day
+                    covered_ts = t0 if ev_t < t0 else ev_t
+                    cohort_utc_days.add(covered_ts // MS_PER_DAY)
+                    if min_cohort_ts is None or ev_t < min_cohort_ts:
+                        min_cohort_ts = ev_t
+                    if max_cohort_ts is None or ev_t > max_cohort_ts:
+                        max_cohort_ts = ev_t
 
     cohort_coverage_days_count = len(cohort_utc_days)
     tape_span_days = (

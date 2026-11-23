@@ -997,3 +997,133 @@ class TestWave16AdversarialAuditProbes:
         )
         for grp in chain_groups + [["a", "b", "c", "d"]]:
             assert sum((abs(alloc_chain.guarded_weights[m]) for m in grp), Decimal("0")) <= cap
+
+    def test_audit_b2_bug15_wrapped_mapping_with_mismatched_record_stream_id_rejected(self) -> None:
+        """Audit B2 #15: Wrapping 90 'unrelated-control' records under canonical whale_exit control MUST reject."""
+        chal_whale, ctrl_unrelated, dec_ts = self._make_daily_pair("whale_exit", "unrelated-control", n_days=90)
+        raw_unrelated_obs = list(ctrl_unrelated.observations)
+        raw_unrelated_dicts = [o.to_dict() for o in raw_unrelated_obs]
+
+        # Repro A: Wrap ForwardObservation records carrying stream_id="unrelated-control" under canonical control mapping
+        wrapped_obs_ctrl = {
+            "stream_id": "c281_half_cut_control",
+            "records": raw_unrelated_obs,
+        }
+        res_wrapped_obs = lcb.evaluate_legacy_challenger_vs_control(
+            chal_whale, wrapped_obs_ctrl, decision_ts_ms=dec_ts
+        )
+        assert res_wrapped_obs.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_wrapped_obs.graduation_ready is False
+        assert res_wrapped_obs.overlap_bars == 0
+        assert "STREAM_IDENTITY_MISMATCH" in res_wrapped_obs.advisory_note
+
+        # Repro B: Wrap dict records carrying stream_id="unrelated-control" under canonical control mapping
+        wrapped_dict_ctrl = {
+            "stream_id": "c281_half_cut_control",
+            "records": raw_unrelated_dicts,
+        }
+        res_wrapped_dict = lcb.evaluate_legacy_challenger_vs_control(
+            chal_whale, wrapped_dict_ctrl, decision_ts_ms=dec_ts
+        )
+        assert res_wrapped_dict.verdict == "CONTROL_MISMATCH_REJECTED"
+        assert res_wrapped_dict.graduation_ready is False
+        assert res_wrapped_dict.overlap_bars == 0
+        assert "STREAM_IDENTITY_MISMATCH" in res_wrapped_dict.advisory_note
+
+        # Direct normalize_legacy_forward_stream MUST NOT silently relabel mismatched records!
+        norm_relabel = lcb.normalize_legacy_forward_stream(
+            "c281_half_cut_control", raw_unrelated_obs, decision_ts_ms=dec_ts
+        )
+        assert len(norm_relabel.observations) == 0
+        assert len(norm_relabel.rejected_records) == 90
+        assert all(r.reason_code == "STREAM_IDENTITY_MISMATCH" for r in norm_relabel.rejected_records)
+
+        # Incremental ingest_legacy_observation also rejects mismatched per-record stream_id before state mutation!
+        _, norm_valid_ctrl, _ = self._make_daily_pair("whale_exit", "c281_half_cut_control", n_days=10)
+        next_open = norm_valid_ctrl.observations[-1].bar_open_ts_ms + lcb.DAY_MS
+        next_ev = next_open + lcb.DAY_MS
+        mismatched_rec = {
+            "stream_id": "unrelated-control",
+            "bar_open_ts_ms": next_open,
+            "event_ts_ms": next_ev,
+            "arrival_ts_ms": next_ev + 1_000,
+            "net_return": 0.001,
+            "finalized": True,
+        }
+        after_ing, rej_ing = lcb.ingest_legacy_observation(
+            norm_valid_ctrl, mismatched_rec, decision_ts_ms=next_ev + 5_000
+        )
+        assert after_ing is norm_valid_ctrl
+        assert rej_ing is not None
+        assert rej_ing.reason_code == "STREAM_IDENTITY_MISMATCH"
+
+    def test_audit_b2_bug16_bar_close_freshness_measured_from_open_plus_duration(self) -> None:
+        """Audit B2 #16: Daily bar closed 72h ago with event_ts=decision-1s MUST reject STALE_DATA_FAIL_CLOSED."""
+        decision_ts = lcb.NOV2026_START_EPOCH_MS + 10 * lcb.DAY_MS
+        # Bar closed 72h ago: bar_open + 24h == decision_ts - 72h  =>  bar_open == decision_ts - 96h
+        bar_open_ts = decision_ts - 96 * lcb.HOUR_MS
+        bar_close_ts = bar_open_ts + lcb.DAY_MS
+        assert decision_ts - bar_close_ts == 72 * lcb.HOUR_MS
+
+        stale_bar_recent_event = lcb.ForwardObservation(
+            stream_id="whale_exit",
+            bar_open_ts_ms=bar_open_ts,
+            event_ts_ms=decision_ts - 1_000,    # 1 second before decision!
+            arrival_ts_ms=decision_ts - 500,    # 0.5 seconds before decision!
+            gross_return=0.005,
+            cost_return=0.0002,
+            net_return=0.0048,
+            exposure=1.0,
+            turnover=0.10,
+            finalized=True,
+            bar_duration_ms=lcb.DAY_MS,
+        )
+
+        # 1. Batch path: normalize_legacy_forward_stream enforces 48h freshness strictly on bar_close_ts_ms!
+        st_batch = lcb.normalize_legacy_forward_stream(
+            "whale_exit",
+            [stale_bar_recent_event],
+            decision_ts_ms=decision_ts,
+            max_data_age_ms=lcb.MAX_DATA_AGE_MS,
+        )
+        assert st_batch.is_stale is True
+        assert st_batch.freshness_status == "STALE_DATA_FAIL_CLOSED"
+        assert st_batch.data_age_h is not None and st_batch.data_age_h >= 72.0
+        assert st_batch.bar_close_age_h is not None and st_batch.bar_close_age_h >= 72.0
+        assert st_batch.event_age_h is not None and st_batch.event_age_h < 0.01
+        assert st_batch.arrival_age_h is not None and st_batch.arrival_age_h < 0.01
+        d_batch = st_batch.to_dict()
+        assert d_batch["bar_close_age_h"] >= 72.0
+        assert d_batch["event_age_h"] < 0.01
+        assert d_batch["arrival_age_h"] < 0.01
+        # Strict RFC-8259 JSON round-trip check
+        json.dumps(d_batch, allow_nan=False)
+
+        # 2. Incremental path: ingest_legacy_observation rejects BEFORE mutating stream!
+        prev_open = bar_open_ts - lcb.DAY_MS
+        prev_bar = lcb.ForwardObservation(
+            stream_id="whale_exit",
+            bar_open_ts_ms=prev_open,
+            event_ts_ms=prev_open + lcb.DAY_MS,
+            arrival_ts_ms=prev_open + lcb.DAY_MS + 1_000,
+            net_return=0.001,
+            finalized=True,
+            bar_duration_ms=lcb.DAY_MS,
+        )
+        base_stream = lcb.normalize_legacy_forward_stream(
+            "whale_exit",
+            [prev_bar],
+            decision_ts_ms=decision_ts,
+            max_data_age_ms=None,
+        )
+        after_inc, rej_inc = lcb.ingest_legacy_observation(
+            base_stream,
+            stale_bar_recent_event,
+            decision_ts_ms=decision_ts,
+            max_data_age_ms=lcb.MAX_DATA_AGE_MS,
+        )
+        assert after_inc is base_stream
+        assert after_inc.evidence_version == base_stream.evidence_version
+        assert rej_inc is not None
+        assert rej_inc.reason_code == "STALE_DATA_FAIL_CLOSED"
+        assert "72.000000h" in rej_inc.detail

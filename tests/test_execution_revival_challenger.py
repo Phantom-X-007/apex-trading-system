@@ -409,23 +409,38 @@ def test_c293_sample_gate_fails_closed_below_56_days_or_30_cycles() -> None:
     assert res_short_days.sample_gate_passed is False
     assert res_short_days.verdict == VERDICT_INSUFFICIENT_SAMPLE
 
-    # Case 2: >= 56 cohort tape days BUT < 30 decision cycles -> INSUFFICIENT_SAMPLE
+    # Case 2: >= 56 cohort active-order days BUT < 30 decision cycles -> INSUFFICIENT_SAMPLE
     bars_full, tape_full, cfg_full = erc._build_default_c243_fixture(n_days=60, lookback_bars=24)
     orders_full = build_c293_frozen_order_list(bars_full, arm=ARM_C243, config=cfg_full)
-    # Pick 20 unique cycles spread across the full 60-day span (including first & last) so
-    # cohort_coverage_days >= 56 while decision_cycles == 20 < 30.
-    all_cycles: list[str] = []
+    # Group all 59 active order days into 20 multi-day cycle IDs so actual per-order pricing
+    # windows cover >= 56 distinct UTC days while decision_cycles == 20 < 30.
+    orig_cycles: list[str] = []
     for o in orders_full.orders:
-        if o.cycle_id not in all_cycles:
-            all_cycles.append(o.cycle_id)
-    assert len(all_cycles) >= 30
-    step_idxs = sorted({round(i * (len(all_cycles) - 1) / 19) for i in range(20)})
-    keep_cycles = {all_cycles[i] for i in step_idxs}
-    assert len(keep_cycles) == 20
-    trimmed_orders = [o for o in orders_full.orders if o.cycle_id in keep_cycles]
+        if o.cycle_id not in orig_cycles:
+            orig_cycles.append(o.cycle_id)
+    assert len(orig_cycles) >= 56
+    cycle_bucket_map = {cid: f"MULTI_CYC_{min(19, (idx * 20) // len(orig_cycles)):02d}" for idx, cid in enumerate(orig_cycles)}
+    grouped_orders = [
+        C293Order(
+            order_id=o.order_id,
+            arm=o.arm,
+            cycle_id=cycle_bucket_map[o.cycle_id],
+            decision_ts_ms=o.decision_ts_ms,
+            coin=o.coin,
+            side=o.side,
+            notional_usd=o.notional_usd,
+            reference_mid=o.reference_mid,
+            qty=o.qty,
+            is_reduce_only=o.is_reduce_only,
+            hl_only_cost_mutable=o.hl_only_cost_mutable,
+            paired_fixed_taker_venue=o.paired_fixed_taker_venue,
+            paired_fixed_taker_cost_bp=o.paired_fixed_taker_cost_bp,
+        )
+        for o in orders_full.orders
+    ]
 
     res_few_cycles = evaluate_c293_execution_policies(
-        trimmed_orders, tape_full, arm=ARM_C243, config=cfg_full, live=False
+        grouped_orders, tape_full, arm=ARM_C243, config=cfg_full, live=False
     )
     assert res_few_cycles.cohort_coverage_days >= MIN_TAPE_DAYS
     assert res_few_cycles.distinct_tape_days >= MIN_TAPE_DAYS
@@ -476,8 +491,8 @@ def test_c293_pass_vs_fail_deficit_verdicts_and_bootstrap_conservatism() -> None
 
 
 def test_c46_single_leg_only_cost_constraint_binance_never_moves() -> None:
-    # Build 100 days so C46 has >= 56 tape days AND >= 30 decision cycles
-    bars_46, tape_46, cfg_46 = erc._build_default_c46_fixture(n_days=100)
+    # Build 180 days so C46 (trading every 3rd day) has >= 56 active order-pricing days AND >= 30 cycles
+    bars_46, tape_46, cfg_46 = erc._build_default_c46_fixture(n_days=180)
     orders_46 = build_c293_frozen_order_list(bars_46, arm=ARM_C46, config=cfg_46)
 
     assert orders_46.arm == ARM_C46
@@ -1297,3 +1312,270 @@ def test_audit_bug23_bool_funding_interval_rejected_cleanly_in_c46() -> None:
         annualize_funding_rate(Decimal("0.0001"), True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         annualize_funding_rate(Decimal("0.0001"), 1.0)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 16 Audit B2 Regression Probes (#13, #14, #22)
+# ---------------------------------------------------------------------------
+def test_audit_b2_bug13_sub_lot_depth_rounds_down_to_zero() -> None:
+    """Audit B2 #13: Displayed 0.000000007 units MUST round DOWN to 0 (NEVER up to 0.00000001)."""
+    t0 = 1_760_750_000_000
+    cfg = C293Config(passive_timeout_ms=10_000)
+    req_qty = Decimal("1.00000000")
+    order = C293Order(
+        order_id="ord_sublot_01",
+        arm=ARM_C243,
+        cycle_id="H00000350",
+        decision_ts_ms=t0,
+        coin="BTC",
+        side=1,
+        notional_usd=Decimal("60000.00"),
+        reference_mid=Decimal("60000.00"),
+        qty=req_qty,
+    )
+
+    # Probe A: L2 book with 0.000000007 units displayed -> rounds DOWN to 0 filled, full unfilled!
+    ev_l2 = TapeQuoteEvent(
+        "BTC",
+        t0 - 100,
+        t0,
+        Decimal("59990.00"),
+        Decimal("60010.00"),
+        bid_sz=Decimal("0.000000007"),
+        ask_sz=Decimal("0.000000007"),
+        l2_asks=((Decimal("60010.00"), Decimal("0.000000007")),),
+        l2_bids=((Decimal("59990.00"), Decimal("0.000000007")),),
+    )
+    parsed_l2, err_l2 = erc._validate_tape_event(ev_l2, cfg)
+    assert err_l2 is None and parsed_l2 is not None
+    fq_l2, vwap_l2, uq_l2 = erc._walk_l2_or_touch(1, req_qty, parsed_l2, cfg.hl_taker_slip_bp)
+    assert fq_l2 == Decimal("0")
+    assert vwap_l2 == Decimal("0")
+    assert uq_l2 == req_qty
+
+    # Probe B: Multiple sub-lot L2 levels (0.000000007 + 0.000000007) -> each slice rounds DOWN to 0!
+    ev_multi_sublot = TapeQuoteEvent(
+        "BTC",
+        t0 - 100,
+        t0,
+        Decimal("59990.00"),
+        Decimal("60010.00"),
+        bid_sz=Decimal("0.000000007"),
+        ask_sz=Decimal("0.000000007"),
+        l2_asks=(
+            (Decimal("60010.00"), Decimal("0.000000007")),
+            (Decimal("60020.00"), Decimal("0.000000007")),
+        ),
+    )
+    parsed_multi, err_m = erc._validate_tape_event(ev_multi_sublot, cfg)
+    assert err_m is None and parsed_multi is not None
+    fq_m, vwap_m, uq_m = erc._walk_l2_or_touch(1, req_qty, parsed_multi, cfg.hl_taker_slip_bp)
+    assert fq_m == Decimal("0")
+    assert vwap_m == Decimal("0")
+    assert uq_m == req_qty
+
+    # Probe C: BBO-only tape with ask_sz=0.000000007 -> also rounds DOWN to 0 filled!
+    ev_bbo = TapeQuoteEvent(
+        "BTC",
+        t0 - 100,
+        t0,
+        Decimal("59990.00"),
+        Decimal("60010.00"),
+        bid_sz=Decimal("0.000000007"),
+        ask_sz=Decimal("0.000000007"),
+    )
+    res_bbo = evaluate_c293_execution_policies([order], [ev_bbo], arm=ARM_C243, config=cfg, live=False)
+    ioc_bbo = {p.policy: p for p in res_bbo.priced_orders}[POLICY_IMMEDIATE_IOC]
+    assert ioc_bbo.filled_qty == Decimal("0")
+    assert ioc_bbo.unfilled_qty == req_qty
+    assert ioc_bbo.ioc_cancelled is True
+    assert ioc_bbo.on_tape is False
+
+    # Probe D: End-to-end L2 evaluation confirms 0 filled & full unfilled
+    res_l2 = evaluate_c293_execution_policies([order], [ev_l2], arm=ARM_C243, config=cfg, live=False)
+    ioc_l2 = {p.policy: p for p in res_l2.priced_orders}[POLICY_IMMEDIATE_IOC]
+    assert ioc_l2.filled_qty == Decimal("0")
+    assert ioc_l2.unfilled_qty == req_qty
+    assert ioc_l2.ioc_cancelled is True
+
+
+def test_audit_b2_bug14_c256_shared_per_bar_depth_budget_across_exit_paths() -> None:
+    """Audit B2 #14: Leg B has 1 unit bid depth on bar 9 -> total Leg B fills on bar 9 <= 1 unit, residual deferred."""
+    base_ts = 1_760_850_000_000
+    dur = 5 * MS_PER_MINUTE
+
+    def _mk_bar(
+        i: int,
+        mid_a: Decimal,
+        mid_b: Decimal,
+        *,
+        buy_at_a: Decimal = Decimal("0"),
+        sell_th_a: Decimal = Decimal("0"),
+        bid_sz_b: Decimal = Decimal("200"),
+        ask_sz_b: Decimal = Decimal("200"),
+    ) -> TwinQuoteBar:
+        ev = base_ts + (i + 1) * dur
+        return TwinQuoteBar(
+            pair_id="SKHX|SKHY",
+            open_ts_ms=base_ts + i * dur,
+            bar_duration_ms=dur,
+            arrival_ts_ms=ev + 100,
+            decision_ts_ms=ev + 100,
+            bid_a=mid_a - Decimal("0.10"),
+            ask_a=mid_a + Decimal("0.10"),
+            bid_b=mid_b - Decimal("0.02"),
+            ask_b=mid_b + Decimal("0.02"),
+            bid_sz_a=Decimal("50"),
+            ask_sz_a=Decimal("50"),
+            bid_sz_b=bid_sz_b,
+            ask_sz_b=ask_sz_b,
+            buy_vol_at_ask_a=buy_at_a,
+            sell_vol_through_bid_a=sell_th_a,
+            growth_mode_a=True,
+            growth_mode_b=True,
+        )
+
+    def _build_bars() -> list[TwinQuoteBar]:
+        bs = [_mk_bar(i, Decimal("100.00"), Decimal("100.00")) for i in range(6)]
+        # Bar 6: Dislocation -> passive SHORT Leg A (~9.80 units), LONG Leg B (10 units)
+        bs.append(_mk_bar(6, Decimal("102.00"), Decimal("100.00")))
+        # Bar 7: Leg A passive entry fills & Leg B taker buys 10 units
+        bs.append(_mk_bar(7, Decimal("102.00"), Decimal("100.00"), buy_at_a=Decimal("100")))
+        # Bar 8: Convergence -> passive BUY exit posted on Leg A (will sell Leg B to close!)
+        bs.append(_mk_bar(8, Decimal("100.10"), Decimal("100.00")))
+        # Bar 9: Leg A fully fills passively (sell_th_a=100), while Leg B has ONLY 1 unit of bid depth!
+        bs.append(_mk_bar(9, Decimal("100.10"), Decimal("100.00"), sell_th_a=Decimal("100"), bid_sz_b=Decimal("1")))
+        # Bar 10: Leg B liquidity returns (200 units) -> residual 9 units close here!
+        bs.append(_mk_bar(10, Decimal("100.10"), Decimal("100.00"), bid_sz_b=Decimal("200")))
+        return bs
+
+    # Test BOTH non-timeout bar 9 (Step 5a + Step 5b) AND timeout-on-bar-9 (Step 5a + Step 5b + Step 5c)!
+    for timeout_bars in (2, 1):
+        cfg = TwinExecutionConfig(
+            baseline_window=10,
+            baseline_min_bars=5,
+            enter_gap=Decimal("0.01"),
+            leave_gap=Decimal("0.0025"),
+            passive_timeout_bars=timeout_bars,
+            passive_timeout_ms=timeout_bars * dur,
+            queue_frac=Decimal("1.0"),
+            taker_slip_bp=Decimal("1.0"),
+            passive_leg_mode="LEG_A",
+        )
+        res = evaluate_twin_execution_challenger(
+            _build_bars(),
+            policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER,
+            config=cfg,
+            live=False,
+        )
+        snap8 = res.bar_snapshots[8]
+        snap9 = res.bar_snapshots[9]
+        snap10 = res.bar_snapshots[10]
+
+        # On bar 9, Leg A fully closed to 0, while Leg B closed AT MOST 1 unit (NOT 2 or 3)!
+        init_qty_b = snap8.open_qty_b
+        assert init_qty_b > Decimal("2")
+        assert snap9.open_qty_a == Decimal("0")
+        leg_b_closed_on_bar9 = init_qty_b - snap9.open_qty_b
+        assert leg_b_closed_on_bar9 == Decimal("1.00000000"), (
+            f"timeout_bars={timeout_bars}: Leg B closed {leg_b_closed_on_bar9} > displayed depth 1 on bar 9!"
+        )
+        assert snap9.open_qty_b == init_qty_b - Decimal("1.00000000")
+
+        # Residual units carried cleanly to bar 10 and closed when liquidity returned!
+        assert snap10.open_qty_b == Decimal("0")
+        assert res.closed_trades == 1
+        assert res.open_positions_at_end == 0
+        assert res.reconciliation_diff_usd == Decimal("0")
+
+
+def test_audit_b2_bug22_c293_cohort_coverage_days_counts_only_per_order_windows() -> None:
+    """Audit B2 #22: Orders only on day 0 & day 55 with BTC quotes on days 1..54 -> cohort_coverage_days == 2 < 56."""
+    day0 = (1_760_900_000_000 // MS_PER_DAY) * MS_PER_DAY
+    cfg = C293Config(
+        passive_timeout_ms=60_000,
+        c243_historical_deficit_pct=Decimal("0.10"),
+        c243_annual_hl_turnover_x=Decimal("60.0"),
+        bootstrap_resamples=50,
+    )
+
+    orders: list[C293Order] = []
+    tape: list[TapeQuoteEvent] = []
+
+    # 15 BTC decision cycles on Day 0
+    for k in range(15):
+        t_k = day0 + (k + 1) * 30 * MS_PER_MINUTE
+        orders.append(
+            C293Order(
+                order_id=f"ord_btc_d0_{k:02d}",
+                arm=ARM_C243,
+                cycle_id=f"CYC_D0_{k:02d}",
+                decision_ts_ms=t_k,
+                coin="BTC",
+                side=1,
+                notional_usd=Decimal("1000.00"),
+                reference_mid=Decimal("60000.00"),
+                qty=Decimal("0.01666667"),
+            )
+        )
+        tape.append(TapeQuoteEvent("BTC", t_k - 100, t_k, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5")))
+        tape.append(
+            TapeQuoteEvent(
+                "BTC",
+                t_k + 5_000,
+                t_k + 5_000,
+                Decimal("59970"),
+                Decimal("60030"),
+                Decimal("5"),
+                Decimal("5"),
+                trade_px=Decimal("59970"),
+                trade_sz=Decimal("100"),
+                trade_aggressor="A",
+            )
+        )
+
+    # 1 BTC quote per intervening day (days 1..54) with ZERO orders on those 54 days!
+    for d in range(1, 55):
+        ts = day0 + d * MS_PER_DAY + 12 * MS_PER_HOUR
+        tape.append(TapeQuoteEvent("BTC", ts, ts, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5")))
+
+    # 15 BTC decision cycles on Day 55 (total = 30 cycles >= 30, raw tape = 56 days >= 56!)
+    day55 = day0 + 55 * MS_PER_DAY
+    for k in range(15):
+        t_k = day55 + (k + 1) * 30 * MS_PER_MINUTE
+        orders.append(
+            C293Order(
+                order_id=f"ord_btc_d55_{k:02d}",
+                arm=ARM_C243,
+                cycle_id=f"CYC_D55_{k:02d}",
+                decision_ts_ms=t_k,
+                coin="BTC",
+                side=1,
+                notional_usd=Decimal("1000.00"),
+                reference_mid=Decimal("60000.00"),
+                qty=Decimal("0.01666667"),
+            )
+        )
+        tape.append(TapeQuoteEvent("BTC", t_k - 100, t_k, Decimal("59970"), Decimal("60030"), Decimal("5"), Decimal("5")))
+        tape.append(
+            TapeQuoteEvent(
+                "BTC",
+                t_k + 5_000,
+                t_k + 5_000,
+                Decimal("59970"),
+                Decimal("60030"),
+                Decimal("5"),
+                Decimal("5"),
+                trade_px=Decimal("59970"),
+                trade_sz=Decimal("100"),
+                trade_aggressor="A",
+            )
+        )
+
+    res = evaluate_c293_execution_policies(orders, tape, arm=ARM_C243, config=cfg, live=False)
+    assert res.decision_cycles == 30
+    assert res.raw_tape_days == 56
+    assert res.cohort_coverage_days == 2
+    assert res.distinct_tape_days == 2
+    assert res.sample_gate_passed is False
+    assert res.verdict == VERDICT_INSUFFICIENT_SAMPLE

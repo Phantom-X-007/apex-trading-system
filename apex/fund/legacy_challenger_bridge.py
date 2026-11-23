@@ -590,6 +590,11 @@ class ForwardObservation:
     finalized: bool = False
     bar_duration_ms: Optional[int] = None
 
+    @property
+    def bar_close_ts_ms(self) -> int:
+        dur = self.bar_duration_ms if self.bar_duration_ms is not None else DAY_MS
+        return self.bar_open_ts_ms + dur
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "stream_id": self.stream_id,
@@ -660,6 +665,11 @@ class NormalizedForwardStream:
     arrival_age_ms: Optional[int] = None
     data_age_h: Optional[float] = None
     arrival_age_h: Optional[float] = None
+    latest_bar_close_ts_ms: Optional[int] = None
+    bar_close_age_ms: Optional[int] = None
+    event_age_ms: Optional[int] = None
+    bar_close_age_h: Optional[float] = None
+    event_age_h: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -672,11 +682,16 @@ class NormalizedForwardStream:
             "rejected_count": len(self.rejected_records),
             "observations": [obs.to_dict() for obs in self.observations],
             "rejected_records": [rej.to_dict() for rej in self.rejected_records],
+            "latest_bar_close_ts_ms": self.latest_bar_close_ts_ms,
             "latest_event_ts_ms": self.latest_event_ts_ms,
             "latest_arrival_ts_ms": self.latest_arrival_ts_ms,
             "data_age_ms": self.data_age_ms,
+            "bar_close_age_ms": self.bar_close_age_ms,
+            "event_age_ms": self.event_age_ms,
             "arrival_age_ms": self.arrival_age_ms,
             "data_age_h": None if self.data_age_h is None else _clean_float(self.data_age_h, 6),
+            "bar_close_age_h": None if self.bar_close_age_h is None else _clean_float(self.bar_close_age_h, 6),
+            "event_age_h": None if self.event_age_h is None else _clean_float(self.event_age_h, 6),
             "arrival_age_h": None if self.arrival_age_h is None else _clean_float(self.arrival_age_h, 6),
             "is_stale": self.is_stale,
             "freshness_status": self.freshness_status,
@@ -1248,6 +1263,22 @@ def _validate_candidate_observation(
     raw_arrival_ts = raw_map.get("arrival_ts_ms")
     raw_open_ts = raw_map.get("bar_open_ts_ms")
 
+    # 0. Explicit per-record stream_id identity guard (never relabel another stream's records!)
+    if "stream_id" in raw_map and raw_map["stream_id"] is not None:
+        raw_sid = raw_map["stream_id"]
+        if not isinstance(raw_sid, str) or not raw_sid.strip() or raw_sid.strip() != stream_id:
+            return None, RejectedObservation(
+                stream_id=stream_id,
+                record_index=record_index,
+                reason_code="STREAM_IDENTITY_MISMATCH",
+                detail=(
+                    f"Record stream_id {raw_sid!r} disagrees with enclosing "
+                    f"stream_id {stream_id!r}; relabelling is forbidden"
+                ),
+                raw_event_ts_ms=raw_event_ts,
+                raw_arrival_ts_ms=raw_arrival_ts,
+            )
+
     # 1. Explicit finalized bar gate (missing or non-True finalized NEVER enters causal state)
     finalized = raw_map.get("finalized")
     if not isinstance(finalized, bool) or finalized is not True:
@@ -1552,23 +1583,34 @@ def normalize_legacy_forward_stream(
         accepted.sort(key=lambda o: (o.event_ts_ms, o.bar_open_ts_ms))
 
     if not accepted:
+        latest_bar_close_ts = None
         latest_event_ts = None
         latest_arrival_ts = None
-        data_age_ms = None
+        bar_close_age_ms = None
+        event_age_ms = None
         arrival_age_ms = None
-        data_age_h = None
+        data_age_ms = None
+        bar_close_age_h = None
+        event_age_h = None
         arrival_age_h = None
+        data_age_h = None
         is_stale = True
         freshness_status = "EMPTY_STREAM"
     else:
+        latest_bar_close_ts = max(o.bar_close_ts_ms for o in accepted)
         latest_event_ts = max(o.event_ts_ms for o in accepted)
         latest_arrival_ts = max(o.arrival_ts_ms for o in accepted)
-        # Freshness is strictly bar-close age (decision_ts_ms - bar_close_ts_ms), NEVER arrival receipt time!
-        data_age_ms = decision_ts_ms - latest_event_ts
+        # Fix #16: Freshness is strictly bar-close age `decision_ts_ms - (bar_open_ts_ms + bar_duration_ms)`,
+        # NEVER event_ts_ms or arrival_ts_ms! Report bar_close_age_h, event_age_h, arrival_age_h separately.
+        bar_close_age_ms = decision_ts_ms - latest_bar_close_ts
+        event_age_ms = decision_ts_ms - latest_event_ts
         arrival_age_ms = decision_ts_ms - latest_arrival_ts
-        data_age_h = _clean_float(data_age_ms / HOUR_MS, 6)
+        data_age_ms = bar_close_age_ms
+        bar_close_age_h = _clean_float(bar_close_age_ms / HOUR_MS, 6)
+        event_age_h = _clean_float(event_age_ms / HOUR_MS, 6)
         arrival_age_h = _clean_float(arrival_age_ms / HOUR_MS, 6)
-        if max_data_age_ms is not None and data_age_ms > max_data_age_ms:
+        data_age_h = bar_close_age_h
+        if max_data_age_ms is not None and bar_close_age_ms > max_data_age_ms:
             is_stale = True
             freshness_status = "STALE_DATA_FAIL_CLOSED"
         else:
@@ -1591,6 +1633,11 @@ def normalize_legacy_forward_stream(
         arrival_age_ms=arrival_age_ms,
         data_age_h=data_age_h,
         arrival_age_h=arrival_age_h,
+        latest_bar_close_ts_ms=latest_bar_close_ts,
+        bar_close_age_ms=bar_close_age_ms,
+        event_age_ms=event_age_ms,
+        bar_close_age_h=bar_close_age_h,
+        event_age_h=event_age_h,
         is_stale=is_stale,
         freshness_status=freshness_status,
         evidence_version=evidence_version,
@@ -1610,8 +1657,9 @@ def ingest_legacy_observation(
 ) -> Tuple[NormalizedForwardStream, Optional[RejectedObservation]]:
     """Pure functional single-record ingestion proving rejection happens BEFORE state mutation.
 
-    If the candidate record fails ANY causal, cadence close-boundary, freshness
-    (> max_data_age_ms bar-close age even if newly arrived), clock, duplicate,
+    If the candidate record fails ANY causal, stream-identity, cadence close-boundary,
+    bar-close freshness (> max_data_age_ms measured strictly from bar_open_ts_ms +
+    bar_duration_ms even if event_ts_ms / arrival_ts_ms is recent), clock, duplicate,
     monotonicity, or finite-value validation, returns `(stream, RejectedObservation)`
     with the input `stream` untouched (identical `evidence_version` and observations).
     """
@@ -1644,8 +1692,9 @@ def ingest_legacy_observation(
         return stream, rej
 
     assert obs is not None
-    # Fail closed on stale bar-close age (> max_data_age_ms) even if arrival_ts_ms is 1s ago!
-    obs_bar_close_age_ms = decision_ts_ms - obs.event_ts_ms
+    # Fix #16: Fail closed on stale bar-close age `decision_ts_ms - (bar_open_ts_ms + bar_duration_ms)`
+    # even if event_ts_ms or arrival_ts_ms is 1 second ago!
+    obs_bar_close_age_ms = decision_ts_ms - obs.bar_close_ts_ms
     if max_data_age_ms is not None and obs_bar_close_age_ms > max_data_age_ms:
         return (
             stream,
@@ -1656,7 +1705,8 @@ def ingest_legacy_observation(
                 detail=(
                     f"Bar-close data age {obs_bar_close_age_ms / HOUR_MS:.6f}h exceeds "
                     f"max_data_age_h={max_data_age_ms / HOUR_MS:.6f}h "
-                    f"(arrival_age_h={(decision_ts_ms - obs.arrival_ts_ms) / HOUR_MS:.6f}h)"
+                    f"(event_age_h={(decision_ts_ms - obs.event_ts_ms) / HOUR_MS:.6f}h, "
+                    f"arrival_age_h={(decision_ts_ms - obs.arrival_ts_ms) / HOUR_MS:.6f}h)"
                 ),
                 raw_event_ts_ms=obs.event_ts_ms,
                 raw_arrival_ts_ms=obs.arrival_ts_ms,
@@ -1664,13 +1714,18 @@ def ingest_legacy_observation(
         )
 
     new_obs = stream.observations + (obs,)
+    latest_bar_close_ts = max(o.bar_close_ts_ms for o in new_obs)
     latest_event_ts = max(o.event_ts_ms for o in new_obs)
     latest_arrival_ts = max(o.arrival_ts_ms for o in new_obs)
-    data_age_ms = decision_ts_ms - latest_event_ts
+    bar_close_age_ms = decision_ts_ms - latest_bar_close_ts
+    event_age_ms = decision_ts_ms - latest_event_ts
     arrival_age_ms = decision_ts_ms - latest_arrival_ts
-    data_age_h = _clean_float(data_age_ms / HOUR_MS, 6)
+    data_age_ms = bar_close_age_ms
+    bar_close_age_h = _clean_float(bar_close_age_ms / HOUR_MS, 6)
+    event_age_h = _clean_float(event_age_ms / HOUR_MS, 6)
     arrival_age_h = _clean_float(arrival_age_ms / HOUR_MS, 6)
-    is_stale = bool(max_data_age_ms is not None and data_age_ms > max_data_age_ms)
+    data_age_h = bar_close_age_h
+    is_stale = bool(max_data_age_ms is not None and bar_close_age_ms > max_data_age_ms)
     freshness_status = "STALE_DATA_FAIL_CLOSED" if is_stale else "FRESH"
     evidence_version = _compute_stream_evidence_version(
         stream.stream_id, stream.matched_control_id, new_obs
@@ -1688,6 +1743,11 @@ def ingest_legacy_observation(
         arrival_age_ms=arrival_age_ms,
         data_age_h=data_age_h,
         arrival_age_h=arrival_age_h,
+        latest_bar_close_ts_ms=latest_bar_close_ts,
+        bar_close_age_ms=bar_close_age_ms,
+        event_age_ms=event_age_ms,
+        bar_close_age_h=bar_close_age_h,
+        event_age_h=event_age_h,
         is_stale=is_stale,
         freshness_status=freshness_status,
         evidence_version=evidence_version,
@@ -1709,21 +1769,29 @@ def _coerce_sleeve_input_to_stream(
     """Normalize either a NormalizedForwardStream, record list, or plain numeric list."""
     if isinstance(series_or_stream, NormalizedForwardStream):
         eff_ts = decision_ts_ms if decision_ts_ms is not None else series_or_stream.decision_ts_ms
-        # Re-normalize whenever decision clock OR freshness threshold could differ
+        eff_bar_close_ts = (
+            max(o.bar_close_ts_ms for o in series_or_stream.observations)
+            if series_or_stream.observations
+            else None
+        )
+        # Re-normalize whenever decision clock, bar-close freshness, or stream_id could differ
         expected_stale = (
             True
-            if series_or_stream.latest_event_ts_ms is None
+            if eff_bar_close_ts is None
             else bool(
                 max_data_age_ms is not None
-                and (eff_ts - series_or_stream.latest_event_ts_ms) > max_data_age_ms
+                and (eff_ts - eff_bar_close_ts) > max_data_age_ms
             )
         )
+        expected_bar_close_age = None if eff_bar_close_ts is None else (eff_ts - eff_bar_close_ts)
         if (
-            eff_ts == series_or_stream.decision_ts_ms
+            series_or_stream.stream_id == sleeve_id
+            and eff_ts == series_or_stream.decision_ts_ms
             and series_or_stream.is_stale == expected_stale
-            and series_or_stream.data_age_ms == (
-                None if series_or_stream.latest_event_ts_ms is None else (eff_ts - series_or_stream.latest_event_ts_ms)
-            )
+            and series_or_stream.latest_bar_close_ts_ms == eff_bar_close_ts
+            and series_or_stream.bar_close_age_ms == expected_bar_close_age
+            and series_or_stream.data_age_ms == expected_bar_close_age
+            and all(o.stream_id == sleeve_id for o in series_or_stream.observations)
         ):
             return series_or_stream, eff_ts
         return (
@@ -2397,6 +2465,29 @@ def apply_clone_guard_bucket_caps(
 # ---------------------------------------------------------------------------
 # Immutable Paired Challenger vs Matched Control Evaluation
 # ---------------------------------------------------------------------------
+def _extract_explicit_record_stream_ids(records: Sequence[Any]) -> Tuple[str, ...]:
+    """Collect every explicit per-record stream_id BEFORE normalization/relabelling."""
+    observed: List[str] = []
+    for rec in records:
+        has_sid = False
+        raw_sid: Any = None
+        if isinstance(rec, ForwardObservation):
+            has_sid = True
+            raw_sid = rec.stream_id
+        elif isinstance(rec, Mapping) and "stream_id" in rec and rec["stream_id"] is not None:
+            has_sid = True
+            raw_sid = rec["stream_id"]
+        if not has_sid:
+            continue
+        if isinstance(raw_sid, str) and raw_sid.strip():
+            label = raw_sid.strip()
+        else:
+            label = f"<INVALID_STREAM_ID:{raw_sid!r}>"
+        if label not in observed:
+            observed.append(label)
+    return tuple(observed)
+
+
 def _resolve_stream_arg(
     arg: Any,
     default_id: str,
@@ -2408,20 +2499,28 @@ def _resolve_stream_arg(
 ) -> Tuple[NormalizedForwardStream, Tuple[str, ...]]:
     """Resolve stream input and return `(normalized_stream, observed_record_stream_ids)`."""
     if isinstance(arg, NormalizedForwardStream):
+        obs_ids = _extract_explicit_record_stream_ids(arg.observations)
+        eff_bar_close_ts = (
+            max(o.bar_close_ts_ms for o in arg.observations)
+            if arg.observations
+            else None
+        )
         expected_stale = (
             True
-            if arg.latest_event_ts_ms is None
-            else bool(max_data_age_ms is not None and (decision_ts_ms - arg.latest_event_ts_ms) > max_data_age_ms)
+            if eff_bar_close_ts is None
+            else bool(max_data_age_ms is not None and (decision_ts_ms - eff_bar_close_ts) > max_data_age_ms)
         )
+        expected_bar_close_age = None if eff_bar_close_ts is None else (decision_ts_ms - eff_bar_close_ts)
         if (
             arg.decision_ts_ms == decision_ts_ms
             and arg.is_stale == expected_stale
-            and arg.data_age_ms == (
-                None if arg.latest_event_ts_ms is None else (decision_ts_ms - arg.latest_event_ts_ms)
-            )
+            and arg.latest_bar_close_ts_ms == eff_bar_close_ts
+            and arg.bar_close_age_ms == expected_bar_close_age
+            and arg.data_age_ms == expected_bar_close_age
             and bar_duration_ms is None
+            and all(oid == arg.stream_id for oid in obs_ids)
         ):
-            return arg, (arg.stream_id,)
+            return arg, obs_ids if obs_ids else (arg.stream_id,)
         norm = normalize_legacy_forward_stream(
             arg.stream_id,
             arg.observations,
@@ -2432,12 +2531,16 @@ def _resolve_stream_arg(
             bar_duration_ms=bar_duration_ms,
             provenance_tier=arg.provenance_tier,
         )
-        return norm, (norm.stream_id,)
+        return norm, obs_ids if obs_ids else (norm.stream_id,)
     if isinstance(arg, Mapping) and "records" in arg:
         sid = str(arg.get("stream_id", default_id)).strip() or default_id
+        raw_records = arg["records"]
+        if isinstance(raw_records, (str, bytes)) or not isinstance(raw_records, Sequence):
+            raise ValueError(f"Mapping['records'] for {sid!r} must be a Sequence")
+        obs_ids = _extract_explicit_record_stream_ids(raw_records)
         norm = normalize_legacy_forward_stream(
             sid,
-            arg["records"],
+            raw_records,
             decision_ts_ms=decision_ts_ms,
             matched_control_id=arg.get("matched_control_id"),
             max_data_age_ms=max_data_age_ms,
@@ -2445,20 +2548,10 @@ def _resolve_stream_arg(
             bar_duration_ms=bar_duration_ms,
             provenance_tier=str(arg.get("provenance_tier", FORWARD_PROVENANCE_TIER)),
         )
-        return norm, (norm.stream_id,)
+        return norm, obs_ids if obs_ids else (norm.stream_id,)
     if isinstance(arg, Sequence) and not isinstance(arg, (str, bytes)):
-        observed_ids: List[str] = []
-        for rec in arg:
-            rec_sid: Optional[Any] = None
-            if isinstance(rec, ForwardObservation):
-                rec_sid = rec.stream_id
-            elif isinstance(rec, Mapping):
-                rec_sid = rec.get("stream_id")
-            if isinstance(rec_sid, str) and rec_sid.strip():
-                clean_sid = rec_sid.strip()
-                if clean_sid not in observed_ids:
-                    observed_ids.append(clean_sid)
-        resolved_sid = observed_ids[0] if len(observed_ids) == 1 else default_id
+        obs_ids = _extract_explicit_record_stream_ids(arg)
+        resolved_sid = obs_ids[0] if len(obs_ids) == 1 else default_id
         norm = normalize_legacy_forward_stream(
             resolved_sid,
             arg,
@@ -2467,7 +2560,7 @@ def _resolve_stream_arg(
             max_clock_skew_ms=max_clock_skew_ms,
             bar_duration_ms=bar_duration_ms,
         )
-        return norm, tuple(observed_ids) if observed_ids else (norm.stream_id,)
+        return norm, obs_ids if obs_ids else (norm.stream_id,)
     raise ValueError(f"Unsupported stream argument for {default_id!r}: {type(arg).__name__}")
 
 
@@ -2487,11 +2580,13 @@ def evaluate_legacy_challenger_vs_control(
 ) -> ChallengerEvaluationResult:
     """Evaluate a finalized legacy challenger stream against its matched fixed control.
 
-    Before scoring or sealing evidence, strictly verifies that the supplied
-    control stream's resolved ID matches the canonical registered control for
-    known legacy sleeves AND matches the explicitly declared `matched_control_id`
-    for custom challengers — failing closed with `CONTROL_MISMATCH_REJECTED` on
-    any mismatch.
+    Before scoring or sealing evidence, strictly verifies that:
+      - Every explicit per-record `stream_id` inside both challenger and control inputs
+        matches its enclosing stream ID (zero silent relabelling via wrapper mappings).
+      - The supplied control stream's resolved ID AND every explicit per-record `stream_id`
+        match the canonical registered control for known legacy sleeves AND the explicitly
+        declared `matched_control_id` for custom challengers — failing closed with
+        `CONTROL_MISMATCH_REJECTED` (`STREAM_IDENTITY_MISMATCH`) on any discrepancy.
     """
     _assert_paper_shadow_only(live=live)
     _ensure_strict_int(decision_ts_ms, "decision_ts_ms", allow_zero=False)
@@ -2502,7 +2597,7 @@ def evaluate_legacy_challenger_vs_control(
     if t_bar < 0.0:
         raise ValueError(f"min_t_stat must be >= 0, got {t_bar!r}")
 
-    chal, _ = _resolve_stream_arg(
+    chal, chal_observed_ids = _resolve_stream_arg(
         challenger_stream,
         "legacy_challenger",
         decision_ts_ms=decision_ts_ms,
@@ -2532,9 +2627,18 @@ def evaluate_legacy_challenger_vs_control(
         else chal.provenance_tier
     )
 
-    # Strict pre-scoring control identity gate (canonical registry + declared custom control)
+    # Strict pre-scoring stream & control identity gate (canonical registry + explicit per-record stream_id)
     expected_control_id = spec.matched_control_id if spec is not None else chal.matched_control_id
     mismatch_reasons: List[str] = []
+    if len(chal_observed_ids) > 1 or any(oid != chal.stream_id for oid in chal_observed_ids):
+        mismatch_reasons.append(
+            f"STREAM_IDENTITY_MISMATCH: challenger record stream_ids {list(chal_observed_ids)!r} "
+            f"disagree with enclosing challenger stream_id {chal.stream_id!r}"
+        )
+    if any(r.reason_code == "STREAM_IDENTITY_MISMATCH" for r in chal.rejected_records):
+        mismatch_reasons.append(
+            f"STREAM_IDENTITY_MISMATCH: challenger rejected mismatched per-record stream_id(s) for {chal.stream_id!r}"
+        )
     if spec is not None and chal.matched_control_id != spec.matched_control_id:
         mismatch_reasons.append(
             f"canonical sleeve {chal.stream_id!r} declared matched_control_id={chal.matched_control_id!r} "
@@ -2542,7 +2646,16 @@ def evaluate_legacy_challenger_vs_control(
         )
     if len(ctrl_observed_ids) > 1:
         mismatch_reasons.append(
-            f"control stream contains mixed stream_ids {list(ctrl_observed_ids)!r}"
+            f"STREAM_IDENTITY_MISMATCH: control stream contains mixed stream_ids {list(ctrl_observed_ids)!r}"
+        )
+    if any(oid != ctrl.stream_id or oid != expected_control_id for oid in ctrl_observed_ids):
+        mismatch_reasons.append(
+            f"STREAM_IDENTITY_MISMATCH: control record stream_ids {list(ctrl_observed_ids)!r} "
+            f"disagree with enclosing control {ctrl.stream_id!r} / expected control {expected_control_id!r}"
+        )
+    if any(r.reason_code == "STREAM_IDENTITY_MISMATCH" for r in ctrl.rejected_records):
+        mismatch_reasons.append(
+            f"STREAM_IDENTITY_MISMATCH: control rejected mismatched per-record stream_id(s) for {ctrl.stream_id!r}"
         )
     if ctrl.stream_id != expected_control_id:
         mismatch_reasons.append(
@@ -3321,9 +3434,26 @@ def build_legacy_challenger_bridge_summary(
         matched_control_id="c283_clone_guarded_trend_bucket",
         provenance_tier=PREVIEW_PROVENANCE_TIER,
     )
+    trend_ctrl_obs = [
+        ForwardObservation(
+            stream_id="c283_clone_guarded_trend_bucket",
+            bar_open_ts_ms=o.bar_open_ts_ms,
+            event_ts_ms=o.event_ts_ms,
+            arrival_ts_ms=o.arrival_ts_ms,
+            net_return=o.net_return,
+            gross_return=o.gross_return,
+            cost_return=o.cost_return,
+            exposure=o.exposure,
+            turnover=o.turnover,
+            clock_skew_ms=o.clock_skew_ms,
+            finalized=o.finalized,
+            bar_duration_ms=o.bar_duration_ms,
+        )
+        for o in streams["trend"]
+    ]
     trend_ctrl_norm = normalize_legacy_forward_stream(
         "c283_clone_guarded_trend_bucket",
-        streams["trend"],
+        trend_ctrl_obs,
         decision_ts_ms=eff_ts,
         matched_control_id="c283_clone_guarded_trend_bucket",
         provenance_tier=PREVIEW_PROVENANCE_TIER,
