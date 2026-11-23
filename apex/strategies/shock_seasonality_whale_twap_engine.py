@@ -2077,7 +2077,13 @@ def _simulate_single_weight_stream(
             dw = tw - hw
             if abs(dw) > _EPS:
                 b = panel.bars_by_coin[c][t]
-                has_depth = _bar_is_valid(b) and math.isfinite(b.qvol_usd) and b.qvol_usd > 0.0
+                has_depth = (
+                    _bar_is_valid(b)
+                    and math.isfinite(b.qvol_usd)
+                    and math.isfinite(cfg.max_bar_participation)
+                    and cfg.max_bar_participation > 0.0
+                    and (b.qvol_usd * cfg.max_bar_participation) > 0.0
+                )
                 if not has_depth:
                     # Zero-volume / zero-depth guard matching central book: NEVER open or flip through
                     # zero depth; allow pure reductions toward zero and cap sign flips strictly at 0.0 flat!

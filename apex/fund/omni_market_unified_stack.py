@@ -659,7 +659,7 @@ def _apply_c283_and_vertical_caps(
             kj = active[j]
             hj, _, sj = stats_cache[kj]
             m = min(len(hi), len(hj))
-            if m < 20 or si < 1e-12 or sj < 1e-12:
+            if m < 15 or si < 1e-12 or sj < 1e-12:
                 rho = 0.0
             else:
                 xi, xj = hi[-m:], hj[-m:]
@@ -1155,7 +1155,7 @@ def simulate_omni_market_stack(
                         kj = fs_keys[j_k]
                         hj = corr_hist_active.get(kj, [])[-90:]
                         m_len = min(len(hi), len(hj))
-                        if m_len < 20:
+                        if m_len < 15:
                             continue
                         xi, xj = hi[-m_len:], hj[-m_len:]
                         m1, s1 = _mean_std(xi)

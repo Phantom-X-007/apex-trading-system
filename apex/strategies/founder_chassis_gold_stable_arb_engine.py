@@ -2091,24 +2091,32 @@ def _classify_gold_tape_provenance(
     mode: str,
     native_bars: int,
     proxy_bars: int,
+    source_symbol: Optional[str] = None,
 ) -> Tuple[str, bool, bool]:
     """Classify ``(gold_tape_provenance, gold_proxy_fallback_used, gold_tape_is_proxy)`` strictly
     from observed bars processed during the run (never from future lookahead).
     """
+    sym_u = str(source_symbol or "").upper()
     if mode == "mt5_raw_2bp":
         if native_bars > 0 and proxy_bars == 0:
             return "MT5_XAUUSD_NATIVE", False, False
         if native_bars > 0 and proxy_bars > 0:
             return "MIXED_PROXY_THEN_XAUUSD", True, True
         if proxy_bars > 0:
-            return "CRYPTO_PAXG_PROXY_ONLY", True, True
-        return "CRYPTO_PAXG_PROXY_ONLY", False, True
+            if sym_u == "GLD":
+                return "TRADFI_GLD_PROXY_ONLY", True, True
+            if sym_u in ("", "PAXG", "PAXGUSDT"):
+                return "CRYPTO_PAXG_PROXY_ONLY", True, True
+            return f"{sym_u}_PROXY_ONLY", True, True
+        return "NO_GOLD_DATA", False, True
 
     if native_bars > 0 and proxy_bars == 0:
         return "HL_PAXG_NATIVE", False, False
     if native_bars > 0 and proxy_bars > 0:
         return "MIXED_PROXY_AND_PAXG", True, True
     if proxy_bars > 0:
+        if sym_u == "GLD":
+            return "TRADFI_GLD_PROXY_ONLY", True, True
         return "GOLD_PROXY_ONLY", True, True
     return "NO_GOLD_DATA", False, True
 
@@ -2252,11 +2260,11 @@ def _simulate_gold_venue_comparison(
             prev_symbol = gb.symbol
 
         metrics = compute_return_metrics(daily_rets, periods_per_year=DAYS_PER_YEAR)
-        tape_prov, proxy_fallback_used, tape_is_proxy = _classify_gold_tape_provenance(
-            mode_key, native_bars_count, proxy_bars_count
-        )
         src_sym_out = seen_symbols[0] if len(set(seen_symbols)) == 1 else (
             ",".join(dict.fromkeys(seen_symbols)) if seen_symbols else None
+        )
+        tape_prov, proxy_fallback_used, tape_is_proxy = _classify_gold_tape_provenance(
+            mode_key, native_bars_count, proxy_bars_count, source_symbol=src_sym_out
         )
         out[label] = {
             "round_trip_bp": _clean_float(2.0 * oneway_bp * cfg.cost_mult, 4),
@@ -2923,13 +2931,13 @@ def simulate_founder_chassis_engine(
         else 0.0
     )
 
-    gold_tape_provenance, gold_proxy_fallback_used, gold_tape_is_proxy = _classify_gold_tape_provenance(
-        cfg.gold_venue_mode, gold_native_bars, gold_proxy_bars
-    )
     resolved_gold_src_sym = (
         observed_gold_symbols[0]
         if len(set(observed_gold_symbols)) == 1
         else (",".join(dict.fromkeys(observed_gold_symbols)) if observed_gold_symbols else None)
+    )
+    gold_tape_provenance, gold_proxy_fallback_used, gold_tape_is_proxy = _classify_gold_tape_provenance(
+        cfg.gold_venue_mode, gold_native_bars, gold_proxy_bars, source_symbol=resolved_gold_src_sym
     )
 
     result: Dict[str, Any] = {

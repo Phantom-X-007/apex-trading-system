@@ -338,6 +338,35 @@ def test_codex_reaudit_h10_h11_h12_h13_h14_regressions() -> None:
     )
     assert sim_clones_static["portfolio_telemetry"]["max_gross_leverage"] <= 0.28 * 4.8 + 1e-6
 
+    # H11 Staggered-Start Regression (15..19 obs): 3 identical clones with None on bars 0..10 so they hit
+    # eligibility at exactly 15 observations MUST ALSO obey <= 0.28 * 4.8 = 1.344 under BOTH bandit & static!
+    stagger_r = tuple(None if i < 11 else clone_r[i] for i in range(n))
+    panel_clones_15 = om.OmniMarketPanel(
+        dates=dates,
+        sleeves=(
+            om.OmniSleeveSeries("c1", "Clone 1", "e1", "CRYPTO_PERPS", True, stagger_r, max_sleeve_vol_scale=3.0),
+            om.OmniSleeveSeries("c2", "Clone 2", "e2", "MT5_MACRO_FX", False, stagger_r, max_sleeve_vol_scale=3.0),
+            om.OmniSleeveSeries("c3", "Clone 3", "e3", "OPTIONS_DEFI_MM_PRED", False, stagger_r, max_sleeve_vol_scale=3.0),
+        ),
+        btc_returns=btc_r,
+        source_label="deterministic_omni_fixture",
+    )
+    for use_b in (True, False):
+        sim_c15 = om.simulate_omni_market_stack(
+            panel_clones_15,
+            om.OmniStackConfig(
+                profile="DYNAMIC_RATCHET",
+                venue_mode=om.VENUE_MODE_OMNI_PRIME,
+                warmup_days=25,
+                use_bandit_router=use_b,
+                use_c283_clone_guard=True,
+                max_cluster_weight=0.28,
+            ),
+        )
+        assert sim_c15["portfolio_telemetry"]["max_gross_leverage"] <= 0.28 * 4.8 + 1e-6, (
+            f"15-obs clone cluster exceeded 1.344x (bandit={use_b}): {sim_c15['portfolio_telemetry']['max_gross_leverage']}"
+        )
+
     # H14 Final-Audit Regression: BOTH static routing (`use_bandit_router=False`) AND positive `cold_floor_weight > 0`
     # MUST still enforce strict zero allocation (`0.0`) on zero-Sharpe sleeves when `enforce_positive_sharpe_gate=True`!
     sim_zero_static = om.simulate_omni_market_stack(

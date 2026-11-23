@@ -3836,7 +3836,7 @@ def load_builder_panel_from_disk(
                 continue
             frames[canon] = df
 
-            # Optional funding series
+            # Optional funding series (strictly reject bool / non-finite values so False NEVER becomes 0.0!)
             fp = fund_dir / pq.name
             if fp.is_file():
                 fdf = pd.read_parquet(fp)
@@ -3844,11 +3844,24 @@ def load_builder_panel_from_disk(
                     fidx = pd.to_datetime(fdf.index)
                     if fidx.tz is not None:
                         fidx = fidx.tz_convert("UTC").tz_localize(None)
-                    fs = pd.Series(fdf["rate"].astype(float).values, index=fidx)
+                    parsed_rates: List[float] = []
+                    for raw_v in fdf["rate"].tolist():
+                        if raw_v is None or isinstance(raw_v, bool) or type(raw_v).__name__ == "bool_":
+                            parsed_rates.append(float("nan"))
+                            continue
+                        try:
+                            fv = float(raw_v)
+                        except (TypeError, ValueError):
+                            parsed_rates.append(float("nan"))
+                            continue
+                        parsed_rates.append(fv if math.isfinite(fv) else float("nan"))
+                    fs = pd.Series(parsed_rates, index=fidx, dtype=float)
                     fs = fs[~fs.index.duplicated(keep="last")]
                     if cutoff_ts is not None:
                         fs = fs[fs.index <= cutoff_ts]
-                    fund_frames[canon] = fs.groupby(fs.index.floor("D")).sum(min_count=1)
+                    fund_frames[canon] = fs.groupby(fs.index.floor("D")).apply(
+                        lambda s: float("nan") if s.isna().any() else float(s.sum())
+                    )
 
             uinfo = universe_meta.get(canon, {})
             growth_on = (uinfo.get("growthMode") == "enabled") if uinfo else (dex in ("xyz", "io"))

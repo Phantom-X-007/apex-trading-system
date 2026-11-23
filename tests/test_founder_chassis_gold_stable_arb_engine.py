@@ -1092,6 +1092,7 @@ def test_h7_gld_only_disk_never_feeds_hl_perp_10bp_and_tags_mt5_proxy_honestly(t
         include_gold_venue_comparison=False,
     )
     assert sim_hl["gold_execution_audit"]["gold_data_source_symbol"] is None
+    assert sim_hl["gold_execution_audit"]["gold_tape_provenance"] == "NO_GOLD_DATA"
     assert all(r == 0.0 for r in sim_hl["daily_gross_returns"]), "HL gold mode MUST stay flat when only GLD exists"
 
     sim_mt5 = simulate_founder_chassis_engine(
@@ -1107,3 +1108,4 @@ def test_h7_gld_only_disk_never_feeds_hl_perp_10bp_and_tags_mt5_proxy_honestly(t
     )
     assert sim_mt5["gold_execution_audit"]["gold_data_source_symbol"] == "GLD"
     assert sim_mt5["gold_execution_audit"]["gold_tape_is_proxy"] is True
+    assert sim_mt5["gold_execution_audit"]["gold_tape_provenance"] == "TRADFI_GLD_PROXY_ONLY"

@@ -1299,3 +1299,26 @@ def test_r2_b3_unknown_funding_blocks_new_entries_without_blocking_reductions(
         assert sim_bad["executed_weights_history"][17]["xyz:GOLD"] > 0.0
         assert sim_bad["executed_weights_history"][18]["xyz:GOLD"] == 0.0, f"Reduction blocked on funding={bad_fund!r}"
         assert sim_bad["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+    # 4. B3 Parquet-Loader Regression: boolean `False` funding column in parquet MUST NOT coerce to 0.0!
+    pd = pytest.importorskip("pandas")
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        broot = Path(td)
+        (broot / "data" / "hl" / "xyz" / "d1").mkdir(parents=True)
+        (broot / "data" / "hl" / "xyz" / "funding").mkdir(parents=True)
+        idx_b = pd.date_range("2026-01-01", periods=25, freq="D")
+        px_b = [2600.0 if i < 17 else 2496.0 for i in range(25)]
+        pd.DataFrame(
+            {"o": px_b, "h": px_b, "l": px_b, "c": px_b, "v": [20_000_000.0] * 25, "available_depth_usd": [250_000.0] * 25},
+            index=idx_b,
+        ).to_parquet(broot / "data" / "hl" / "xyz" / "d1" / "xyz_GOLD.parquet")
+        pd.DataFrame({"rate": [False] * 25}, index=idx_b).to_parquet(
+            broot / "data" / "hl" / "xyz" / "funding" / "xyz_GOLD.parquet"
+        )
+        p_bool = load_builder_panel_from_disk(broot, min_bars=1, clock_skew_s=0.0)
+        assert all(b.funding_rate_daily is None for b in p_bool.bars["xyz:GOLD"]), (
+            "Boolean False funding in parquet MUST stay None (never coerce to 0.0)!"
+        )
+        sim_bool = simulate_builder_markets_engine(p_bool, cfg)
+        assert sim_bool["central_book_netting"]["total_trades"] == 0

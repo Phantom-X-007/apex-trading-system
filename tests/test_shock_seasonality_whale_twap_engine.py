@@ -1098,3 +1098,26 @@ def test_h6_standalone_sleeve_zero_volume_sign_flip_caps_at_flat() -> None:
     assert res["net_returns"][2] == pytest.approx(0.0, abs=1e-12), (
         f"Zero-volume standalone sign flip leaked into bar 2: {res['net_returns']}"
     )
+
+    # Also verify positive printed volume with max_bar_participation=0.0 (zero executable depth)
+    # caps sign flip at 0.0 flat (NEVER opens opposite short leg)!
+    bars_pos_vol = (
+        CoinBar("2025-06-15", t0, t0 + day, t0 + day + 50, 100.0, 101.0, 99.0, 100.0, 1_000_000.0, venue="hyperliquid"),
+        CoinBar("2025-06-16", t0 + day, t0 + 2 * day, t0 + 2 * day + 50, 100.0, 101.0, 99.0, 100.0, 1_000_000.0, venue="hyperliquid"),
+        CoinBar("2025-06-17", t0 + 2 * day, t0 + 3 * day, t0 + 3 * day + 50, 200.0, 200.0, 200.0, 200.0, 1_000_000.0, venue="hyperliquid"),
+    )
+    panel_pv = ShockWhalePanel(
+        dates=panel.dates,
+        open_ts_ms=panel.open_ts_ms,
+        event_ts_ms=panel.event_ts_ms,
+        arrival_ts_ms=panel.arrival_ts_ms,
+        coins=("AAA",),
+        bar_duration_hours=24.0,
+        bars_by_coin={"AAA": bars_pos_vol},
+        venue_by_coin={"AAA": "hyperliquid"},
+    )
+    cfg_zero_part = ShockSeasonalityWhaleConfig(max_bar_participation=0.0)
+    res_zp = _simulate_single_weight_stream(panel_pv, targets, top10_mask, cfg_zero_part, cost_mult=1.0, signal_lag=0)
+    assert res_zp["gross_returns"][2] == pytest.approx(0.0, abs=1e-12), (
+        f"Zero max_bar_participation opened short leg: {res_zp['gross_returns']}"
+    )
