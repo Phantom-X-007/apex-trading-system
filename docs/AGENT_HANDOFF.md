@@ -1157,3 +1157,13 @@ Worktree: `C:\Users\User\apex-work-lead`, branch `lead/hardening-20261121` off `
   - **Honest Post-Audit Real-PC Discovery (`53` fresh markets + `16` pairs, `2024-05-06 .. 2026-11-22`, Lookahead `PASS`, Null SR `-0.532`):** With full venue switch-crossing costs and strict 15%/35% caps, only two clusters carry persistent single-template OOS specialization edge — **`CRYPTO_MEMES_HIGHBETA`** (`+$6,419`, `CARRY_EXTREME_5_25PCT`, `+0.34` SR lift vs Uniform) and **`PRECIOUS_METALS_GOLD`** (`+$2,556`, `TSMOM_SLOW_40_120`, Avg SR `+0.87`) — while 30-day rolling parameter rotation across Majors/L2s/FX/Pairs overfits noise (`PBO = 0.836`, Specialist SR `-0.16` vs Uniform `+0.12`), confirming Wave 17's orthogonal multi-sleeve **Grand Omni-Market Stack** (`+17.57%` CAGR / SR `+2.03` / `PBO = 0.057`) as the superior architecture.
 - **Independent Cross-Provider Sign-Off (`codex / gpt-6.2-sol`, high):** **SIGNED OFF (`0 CRITICAL · 0 HIGH`)** at `105e5a53` across 3 adversarial audit rounds (closing 8 HIGH + 4 MEDIUM + 1 LOW findings; `0` bars exceeding `0.15` across 882 exact `Fraction` checks; `0` leaked raw/Unicode-escaped addresses). Static security audit: **7/7 PASS, 0 violations** (`983` files, `63` strategy modules).
 - **Pending Owner Decisions:** (1) Restart local UI server `PID 696` only to serve Terminal `v17.1.0`; (2) Shift next sprint focus to 24/7 cloud server (`Y15`), live-path hardening (`E17` outage guard, `stack_core` min-size skips), and live-book wiring before adding more offline engines; (3) Keep all `19` switches in `apex/live/oms_switches.py` OFF vs enabling `E17`; (4) Single registration owner rule for `HL_EDGE.md`/`trials.py`; (5) Archiving older `AGENT_HANDOFF.md` entries & slimming `AGENTS.md` benchmark bar to pointers.
+
+## 2026-11-23 - Hourly price-action research candidates
+
+Added the offline `apex.strategies.price_action` signal generator and
+registered three candidates in HL_EDGE 152–154. This work owns that module,
+`tests/test_price_action.py`, the trial-count bump, and the registration.
+The focused pytest run over `test_price_action.py`,
+`test_trial_count_lockstep.py` and `test_evidence_laneD.py` reported 43 passed.
+The static security audit passed all seven checks. Real-data development,
+execution-cost replay, and sealed holdout evaluation remain pending.

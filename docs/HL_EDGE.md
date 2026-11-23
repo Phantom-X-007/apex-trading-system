@@ -5947,3 +5947,60 @@ Trial count goes to 320.
 - **`carry_maker_bounded` (149, cluster 318) FAILS real-tape bar** (17 days `2026-11-05..2026-11-21`, 336 coin-day-side windows across 10 coins × 2 sides on full 1-second BBO + `tid`-deduplicated real `data/hl/tape/{bbo,trades}`): mean savings `-0.366 bp` (`sd = 8.754 bp`, `t = -0.766`), **median savings `+4.257 bp`**, day-clustered bootstrap 95 % CI `[-1.339, +0.537] bp` (`P(>0) = 23.4 %`), maker fill ratio `82.21 %`, abort rate `21.73 %`, timeout rate `0.0 %`, mean reprices `0.777`, mean exec time `161.31 s`, passive IS `7.303 bp` vs immediate taker IS `6.937 bp`, buy mean `-0.109 bp`, sell mean `-0.622 bp`, **5-minute post-fill adverse selection markout `-4.142 bp`**, worst-5 % tail savings (CVaR-5 %) `-22.834 bp`. **Matched paired comparison vs unbounded `carry_maker24` on the identical 336 windows:** bounded abort beats unbounded chasing (`mean -1.963 bp`, `t = -2.257`, `CVaR-5 % = -58.558 bp`) by **`+1.597 bp` (`paired t = +2.533`)** and cuts 5 % tail shortfall by `61.0 %`, confirming that bounding chase distance removes extreme sweep blowups. However, it still fails to beat immediate IOC taker on average (`-0.366 bp` vs `> +1.5 bp` bar) because unconditional resting quotes at the Hyperliquid touch suffer `-4.14 bp` 5-minute adverse selection and `21.7 %` 15 bp abort hits.
 - **`funding_dispersion_carry` (150, cluster 319) FAILS development** (`2022-03-01..2024-12-31`, 1,037 days, 851 Binance perps including delisted): net Sharpe `-0.0381` (ann `-0.43 %`, CAGR `-1.06 %`, max DD `20.21 %`, NW lag-7 t `-0.068`, PSR `0.4744`, DSR@320 `0.0000`, double-cost Sharpe `-0.3159`, 1d-extra-late `shift(2)` Sharpe `+0.0320`, ann turnover `31.55x`, avg gross `0.6428`, mean scale `0.6965`, `1.83 %` of days in cash, median annualized spread `13.89 %`) vs matched unscaled live-observable lagged carry Sharpe `+0.2723` (ann `+4.13 %`, CAGR `+3.02 %`, max DD `29.57 %`, NW lag-7 t `0.447`, double-cost `-0.0056`, ann turnover `41.67x`; Sharpe delta `-0.3104`). Beats cross-sectional permutation control (`-0.6126 ± 0.5351`) by only `+1.07 sd` and **loses to the random-timing circular-shift scaler control (`+0.2247 ± 0.3078`)**. While the dispersion scaler reduced annual turnover by `24.29 %` and cut max DD by `9.35 pp`, scaling up into wide trailing funding dispersion anti-timed carry by loading full exposure right into peak crowded-leverage liquidation regimes. **Holdout (`2025-01-01..2026-09-30`) stays unopened.**
 - **`low_turnover_xs_vol_carry_blend` (151, cluster 320) FAILS development** (`2022-03-01..2024-12-31`, 1,037 days, 851 Binance perps including delisted): net Sharpe `+0.2150` (ann `+1.43 %`, CAGR `+1.21 %`, **max DD `10.14 %`** [clears `<= 15 %`], NW lag-7 t `0.366`, PSR `0.6408`, DSR@320 `0.0000`, **ann turnover `7.31x/yr`** [clears `< 20x/yr`], pure apples-to-apples cross-sleeve netting reduction **`13.29 %`** vs `8.43x` unnetted, double-cost Sharpe `-0.0552` [fixed-weight double-cost `+0.1022`], 1d-late Sharpe `+0.4444`, avg gross `0.3338`, avg `|net|` `0.0480`, mean overlay scale `0.5613`, min DD throttle `0.2500`). Standalone sleeves had genuinely negative correlation (`-0.1340`) — `slow_carry` Sharpe `+0.2919` (DD `21.07 %`, turnover `23.68x`), `slow_vol_trend` Sharpe `+0.0686` (DD `31.30 %`, turnover `13.85x`) — and hostile 2022-crash stress DD stayed `11.16 %` (Sharpe `+0.0418`), with 4/7 purged 120d walk-forward folds positive (`[-1.515, -0.389, +1.663, +1.540, -0.890, +0.700, +1.785]`). However, it misses the net Sharpe `>= 0.80`, NW t `>= 2.0`, double-cost `> 0.40`, and matched control (`-0.1980 ± 0.5196`; pure XS control `-0.2975 ± 0.6253`) bars because standalone 14d lagged carry (`0.29`) and slow 60/120d altcoin trend (`0.07`) have weak gross edge over the 2022–2024 full Binance archive, and the `5 % -> 12 %` DD throttle dampened exposure after 2022 losses. **Holdout (`2025-01-01..2026-09-30`) stays unopened.**
+
+## 152. `efficient_trend` (Cluster 321, registered 2026-11-23 before any real-data run)
+
+20-bar signed net close-to-close move divided by the sum of absolute moves.
+Long at efficiency >= 0.55, short at <= -0.55, otherwise flat. The thesis
+is that large directional progress relative to path length filters chop.
+
+## 153. `failed_breakout` (Cluster 322, registered 2026-11-23 before any real-data run)
+
+Use the previous 20 highs and lows as a channel. Short when the current high
+pierces the upper bound and the close returns strictly inside the channel.
+Long on the mirror condition. Stay flat when both bounds are pierced or the
+channel is flat. The thesis is that rejection of one extreme predicts reversal.
+
+## 154. `compression_breakout` (Cluster 323, registered 2026-11-23 before any real-data run)
+
+Before the signal bar, require the previous 5-bar high-low range to be at
+most 35% of the previous 20-bar range, with a positive 20-bar range. Long
+when the signal bar closes above the previous 5-bar high, short below the
+previous 5-bar low, otherwise flat. The thesis is that a tight range followed
+by a close outside it can identify directional expansion.
+
+### Shared research contract for clusters 321–323
+
+Use contiguous, open-labelled 1-hour UTC Hyperliquid perp OHLC from BTC, ETH
+and SOL for the registered study. Prices are USD per unit. Signals are
+dimensionless one-bar directional targets (-1, 0, +1) and zero is flat.
+Decisions occur five seconds after close. A candle received after its own
+decision deadline is excluded from all windows. Incomplete or missing
+windows and flat denominators yield a flat signal. No same-close entry.
+
+The development period is 2026-01-01 through 2026-08-31 UTC. Reserve
+2026-09-01 through 2026-11-22 UTC for a sealed holdout. Use executable quotes
+after the decision, charge observed fees and funding, simulate partial fills
+against depth, and compare against a matched shuffled-label control. Check
+a second run at double execution costs. Require positive net results on
+development and the doubled-cost run, a positive majority of monthly
+development folds, and a net Sharpe exceeding the 95th percentile of 200
+matched controls before opening the holdout. Report deflated Sharpe using
+the firm-wide trial count. Assumed arrival times are useful for exploratory
+signal output and cannot qualify as evidence under this registration.
+This change implements signal generation and synthetic checks. No real-data
+development run or holdout has been performed.
+
+Trial count goes to 323.
+
+To generate the three offline signal columns for a single symbol:
+
+```bash
+python -m apex.strategies.price_action hourly.csv > targets.csv
+```
+
+The CSV needs `open_ts,open,high,low,close,arrival_ts`. Use ISO UTC
+timestamps. An hourly parquet file with a datetime index also works. With
+`--assume-on-time`, a file without arrival timestamps is accepted for
+exploration. Provide closed hourly candles. The command prints targets
+and has no venue connection.
