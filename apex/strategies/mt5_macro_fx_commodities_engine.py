@@ -1054,6 +1054,7 @@ class Mt5DailyBar:
     decision_ts_utc: Optional[str] = None  # Optional explicit UTC timestamp for intraday/weekend tests
     observed_bar_date: Optional[str] = None  # Original observation date preserved on forward-filled bars
     is_ffilled: bool = False                 # True when carried forward for valuation ONLY (never tradable)
+    is_unit_discontinuity: bool = False      # True on unanchored source-switch scale break (0% return, resets hist)
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_safe({
@@ -1066,6 +1067,7 @@ class Mt5DailyBar:
             "decision_ts_utc": self.decision_ts_utc,
             "observed_bar_date": self.observed_bar_date or self.bar_date,
             "is_ffilled": bool(self.is_ffilled),
+            "is_unit_discontinuity": bool(self.is_unit_discontinuity),
         })
 
 
@@ -1904,6 +1906,7 @@ def load_mt5_panel_from_disk(
     per_sym_map: Dict[str, Dict[str, Mt5DailyBar]] = {}
     loaded_files: List[str] = []
     unanchored_proxy_rejections = 0
+    unit_discontinuity_count = 0
 
     for sym in target_syms:
         base_path = etf_dir / f"{sym}_D1.csv"
@@ -1919,45 +1922,86 @@ def load_mt5_panel_from_disk(
         if base_rows and live_rows:
             # Strictly causal point-in-time per-date selection (NEVER rewrite or delete
             # prior proxy bars because a future base row or future overlap appeared later).
+            # Guard live_unanchored -> base unit-scale transitions (>25% break) with
+            # `is_unit_discontinuity=True` so no phantom return or corrupted rolling state occurs.
             all_sym_dates = sorted(set(base_rows.keys()) | set(live_rows.keys()))
             last_overlap_k: Optional[float] = None
             last_base_close: Optional[float] = None
+            last_source: Optional[str] = None
+            last_merged_close: Optional[float] = None
             for d_str in all_sym_dates:
                 in_base = d_str in base_rows
                 in_live = d_str in live_rows
                 if in_base:
                     b_base = base_rows[d_str]
-                    merged[d_str] = b_base
-                    last_base_close = b_base.close
+                    k_cand: Optional[float] = None
                     if in_live:
                         b_live = live_rows[d_str]
-                        k_cand = b_base.close / b_live.close
-                        if _is_valid_price(k_cand):
-                            last_overlap_k = k_cand
+                        cand = b_base.close / b_live.close
+                        if _is_valid_price(cand):
+                            k_cand = cand
+                    is_discont = False
+                    if last_source == "live_unanchored":
+                        if (
+                            (not in_live)
+                            and last_merged_close is not None
+                            and abs((b_base.close / last_merged_close) - 1.0) > 0.25
+                        ):
+                            is_discont = True
+                        elif in_live and k_cand is not None and abs(k_cand - 1.0) > 0.25:
+                            is_discont = True
+                    if is_discont:
+                        unit_discontinuity_count += 1
+                        merged[d_str] = Mt5DailyBar(
+                            bar_date=b_base.bar_date,
+                            open=b_base.open,
+                            high=b_base.high,
+                            low=b_base.low,
+                            close=b_base.close,
+                            volume=b_base.volume,
+                            decision_ts_utc=b_base.decision_ts_utc,
+                            observed_bar_date=b_base.observed_bar_date or b_base.bar_date,
+                            is_ffilled=b_base.is_ffilled,
+                            is_unit_discontinuity=True,
+                        )
+                    else:
+                        merged[d_str] = b_base
+                    last_base_close = b_base.close
+                    last_merged_close = b_base.close
+                    last_source = "base"
+                    if k_cand is not None:
+                        last_overlap_k = k_cand
                 elif in_live:
                     b_live = live_rows[d_str]
                     if last_overlap_k is not None:
+                        scaled_close = b_live.close * last_overlap_k
                         merged[d_str] = Mt5DailyBar(
                             bar_date=b_live.bar_date,
                             open=b_live.open * last_overlap_k,
                             high=b_live.high * last_overlap_k,
                             low=b_live.low * last_overlap_k,
-                            close=b_live.close * last_overlap_k,
+                            close=scaled_close,
                             volume=b_live.volume,
                             decision_ts_utc=b_live.decision_ts_utc,
                             observed_bar_date=b_live.observed_bar_date or b_live.bar_date,
                             is_ffilled=b_live.is_ffilled,
                         )
+                        last_merged_close = scaled_close
+                        last_source = "live_anchored"
                     elif last_base_close is not None:
                         # No verified overlap ratio at/before d_str: permit exact 1:1 unit
                         # equivalence ONLY when abs(proxy/base - 1) <= 0.25; fail-closed otherwise.
                         if abs((b_live.close / last_base_close) - 1.0) <= 0.25:
                             merged[d_str] = b_live
+                            last_merged_close = b_live.close
+                            last_source = "live_unanchored"
                         else:
                             unanchored_proxy_rejections += 1
                     else:
                         # Strictly prior to any observed base row -> causal proxy bar
                         merged[d_str] = b_live
+                        last_merged_close = b_live.close
+                        last_source = "live_unanchored"
         elif live_rows:
             merged = live_rows
         elif base_rows:
@@ -2019,6 +2063,7 @@ def load_mt5_panel_from_disk(
             "start_date": all_dates[0],
             "end_date": all_dates[-1],
             "unanchored_proxy_rejections": int(unanchored_proxy_rejections),
+            "unit_discontinuity_bars": int(unit_discontinuity_count),
             "ffilled_bar_count": int(ffilled_bar_count),
         },
     )
@@ -2457,6 +2502,7 @@ def simulate_mt5_macro_engine(
     total_turnover = 0.0
     total_trades = 0
     invalid_price_fail_closed_count = 0
+    unit_discontinuity_bars = 0
     ffill_zero_vol_exec_blocks = 0
     ffill_pending_reductions = 0
     pending_reduction_syms: set[str] = set()
@@ -2514,9 +2560,20 @@ def simulate_mt5_macro_engine(
                 invalid_price_fail_closed_count += 1
                 continue
             valid_now[s] = True
+            c_now = float(bar.close)
+            if bool(bar.is_unit_discontinuity):
+                # Guard live-to-base unit-scale discontinuity: mark 0.0% return on the
+                # switch bar, block phantom execution (queueing any pending reduction to
+                # the next tradable bar), and restart rolling history cleanly on c_now.
+                simple_ret_t[s] = 0.0
+                exec_valid[s] = False
+                log_rets_hist[s].clear()
+                closes_hist[s] = [c_now]
+                prev_valid_close[s] = c_now
+                unit_discontinuity_bars += 1
+                continue
             is_tradable = (not bool(bar.is_ffilled)) and (float(bar.volume) > 0.0)
             exec_valid[s] = is_tradable
-            c_now = float(bar.close)
             c_prev = prev_valid_close[s]
             if c_prev is not None and c_prev > 0.0:
                 sr = (c_now / c_prev) - 1.0
@@ -2932,6 +2989,7 @@ def simulate_mt5_macro_engine(
             "annual_turnover": _clean_float(annual_turnover, 4),
             "max_gross_leverage_observed": _clean_float(max_gross_observed, 4),
             "invalid_price_fail_closed_count": int(invalid_price_fail_closed_count),
+            "unit_discontinuity_bars": int(unit_discontinuity_bars),
             "ffill_zero_vol_exec_blocks": int(ffill_zero_vol_exec_blocks),
             "ffill_pending_reductions": int(ffill_pending_reductions),
             "commission_rt_bp_reference": IC_MARKETS_RAW_COMMISSION_RT_BP,

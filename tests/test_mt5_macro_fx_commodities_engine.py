@@ -26,7 +26,7 @@ Verifies:
 from __future__ import annotations
 
 import ast
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import math
@@ -1076,3 +1076,124 @@ def test_w17a_seven_crisis_stress_explicit_synthetic_labeling() -> None:
     for sc in cr["scenarios"]:
         assert sc["is_synthetic_stress"] is True
         assert sc["historical_replay_verified"] is False
+
+
+def test_w17a_live_to_base_unit_discontinuity_guarded_zero_phantom_return(
+    tmp_path: Path,
+) -> None:
+    """Guard live_unanchored -> base unit-scale switch: [1, 1] in etf_live followed by
+    [100, 101] in etf base MUST mark day-3 return as 0.0% (NOT +9,900%), preserve past
+    proxy rows [1, 1] untouched, and realize cleanly +1.0% on day 4!
+    """
+    etf_dir = tmp_path / "data" / "etf"
+    live_dir = tmp_path / "data" / "etf_live"
+    etf_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+
+    # Part 1: Minimal 4-day reproducer ([1, 1] in etf_live on days 1-2; [100, 101] in etf on days 3-4)
+    (live_dir / "SPY_D1.csv").write_text(
+        "\n".join([
+            "date,open,high,low,close,volume",
+            "2026-01-01,1.0,1.0,1.0,1.0,1000000",
+            "2026-01-02,1.0,1.0,1.0,1.0,1000000",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (etf_dir / "SPY_D1.csv").write_text(
+        "\n".join([
+            "time,open,high,low,close,volume",
+            "2026-01-03,100.0,100.0,100.0,100.0,1000000",
+            "2026-01-04,101.0,101.0,101.0,101.0,1000000",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    p4 = load_mt5_panel_from_disk(tmp_path, symbols=("SPY",), prefer_live=True)
+    spy4 = p4.bars["SPY"]
+    assert len(spy4) == 4
+    # Past proxy rows [1, 1] preserved untouched
+    assert spy4[0] is not None and spy4[0].close == 1.0 and spy4[0].is_unit_discontinuity is False
+    assert spy4[1] is not None and spy4[1].close == 1.0 and spy4[1].is_unit_discontinuity is False
+    # Day-3 source switch (1 -> 100, >25% jump) flagged as unit discontinuity
+    assert spy4[2] is not None and spy4[2].close == 100.0 and spy4[2].is_unit_discontinuity is True
+    # Day-4 continuation on base scale (100 -> 101) is clean
+    assert spy4[3] is not None and spy4[3].close == 101.0 and spy4[3].is_unit_discontinuity is False
+    assert p4.metadata["unit_discontinuity_bars"] == 1
+
+    # Also verify overlapping live+base on day 3 with k_cand = 100.0 (>25% deviation from 1.0)
+    (live_dir / "SPY_D1.csv").write_text(
+        "\n".join([
+            "date,open,high,low,close,volume",
+            "2026-01-01,1.0,1.0,1.0,1.0,1000000",
+            "2026-01-02,1.0,1.0,1.0,1.0,1000000",
+            "2026-01-03,1.0,1.0,1.0,1.0,1000000",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    p4_ov = load_mt5_panel_from_disk(tmp_path, symbols=("SPY",), prefer_live=True)
+    assert p4_ov.bars["SPY"][0] is not None and p4_ov.bars["SPY"][0].close == 1.0
+    assert p4_ov.bars["SPY"][1] is not None and p4_ov.bars["SPY"][1].close == 1.0
+    assert p4_ov.bars["SPY"][2] is not None and p4_ov.bars["SPY"][2].close == 100.0
+    assert p4_ov.bars["SPY"][2].is_unit_discontinuity is True
+    assert p4_ov.bars["SPY"][3] is not None and p4_ov.bars["SPY"][3].is_unit_discontinuity is False
+
+    # Part 2: End-to-end simulator check with an ACTIVE held position across the 1 -> 100 -> 101 switch!
+    # Build 24 days in etf_live (gentle uptrend ending with [1.0, 1.0] on days 23-24 so trend sleeve holds
+    # non-zero SPY weight entering day 25), then etf base starts on day 25 at 100.0 and day 26 at 101.0.
+    sim_root = tmp_path / "sim_case"
+    (sim_root / "data" / "etf").mkdir(parents=True)
+    (sim_root / "data" / "etf_live").mkdir(parents=True)
+
+    start_d = date(2026, 1, 5)
+    all_d = [start_d + timedelta(days=i) for i in range(26)]
+    live_rows = ["date,open,high,low,close,volume"]
+    px = 0.85
+    for idx in range(24):
+        if idx < 22:
+            px = round(0.85 + 0.15 * (idx / 21.0), 6)
+        else:
+            px = 1.0  # Final two live-unanchored days are [1.0, 1.0]
+        d_s = all_d[idx].isoformat()
+        live_rows.append(f"{d_s},{px},{px},{px},{px},1000000")
+    (sim_root / "data" / "etf_live" / "SPY_D1.csv").write_text("\n".join(live_rows) + "\n", encoding="utf-8")
+
+    base_rows = [
+        "time,open,high,low,close,volume",
+        f"{all_d[24].isoformat()},100.0,100.0,100.0,100.0,1000000",
+        f"{all_d[25].isoformat()},101.0,101.0,101.0,101.0,1000000",
+    ]
+    (sim_root / "data" / "etf" / "SPY_D1.csv").write_text("\n".join(base_rows) + "\n", encoding="utf-8")
+
+    panel_sim = load_mt5_panel_from_disk(sim_root, symbols=("SPY",), prefer_live=True)
+    assert panel_sim.bars["SPY"][22] is not None and panel_sim.bars["SPY"][22].close == 1.0
+    assert panel_sim.bars["SPY"][23] is not None and panel_sim.bars["SPY"][23].close == 1.0
+    assert panel_sim.bars["SPY"][24] is not None and panel_sim.bars["SPY"][24].close == 100.0
+    assert panel_sim.bars["SPY"][24].is_unit_discontinuity is True
+    assert panel_sim.bars["SPY"][25] is not None and panel_sim.bars["SPY"][25].close == 101.0
+    assert panel_sim.bars["SPY"][25].is_unit_discontinuity is False
+
+    cfg = Mt5MacroConfig(
+        enable_ts_trend=True,
+        enable_carry_macro=False,
+        enable_risk_parity=False,
+        enable_crisis_safe_haven=False,
+        enable_swap_carry=False,
+        trend_rebalance_deadband=0.0,
+    )
+    sim = simulate_mt5_macro_engine(panel_sim, cfg, live=False)
+    w_held = sim["executed_weights_history"][23]["SPY"]
+    assert w_held > 0.0, "Expected non-zero SPY weight held entering the unit-scale switch bar"
+
+    # On switch bar (idx 24: 1.0 -> 100.0):
+    # - Gross return MUST be 0.0% (NEVER w_held * +9,900%!)
+    # - No phantom execution on discontinuity bar (weight held unchanged until next tradable bar)
+    assert sim["daily_gross_returns"][24] == 0.0
+    assert sim["executed_weights_history"][24]["SPY"] == w_held
+    assert sim["execution_stats"]["unit_discontinuity_bars"] == 1
+
+    # On day after switch (idx 25: 100.0 -> 101.0):
+    # - Realizes clean +1.0% asset return on held weight w_held
+    assert sim["daily_gross_returns"][25] == pytest.approx(w_held * 0.01, abs=1e-7)
+    # - Because rolling indicators restarted cleanly on [100.0], queued reduction executes to 0.0 on bar 25!
+    assert sim["executed_weights_history"][25]["SPY"] == 0.0
+    assert verify_decimal_nav_conservation(sim) == Decimal("0.00")

@@ -869,6 +869,140 @@
         "</div>";
     }
 
+    const omSnap = (sp.omni_market_stack && typeof sp.omni_market_stack === "object")
+      ? sp.omni_market_stack
+      : ((payload && payload.omni_market_stack && typeof payload.omni_market_stack === "object") ? payload.omni_market_stack : null);
+    const uniSnap = (sp.unified_real_stack && typeof sp.unified_real_stack === "object")
+      ? sp.unified_real_stack
+      : ((payload && payload.unified_real_stack && typeof payload.unified_real_stack === "object") ? payload.unified_real_stack : null);
+
+    let omniHtml = "";
+    if (omSnap) {
+      const omPresent = omSnap.present === true;
+      const omFm = omSnap.flagship_metrics && typeof omSnap.flagship_metrics === "object" ? omSnap.flagship_metrics : {};
+      const omFa = omSnap.flagship_accounting && typeof omSnap.flagship_accounting === "object" ? omSnap.flagship_accounting : {};
+      const omFt = omSnap.flagship_telemetry && typeof omSnap.flagship_telemetry === "object" ? omSnap.flagship_telemetry : {};
+      const omDr = omSnap.date_range && typeof omSnap.date_range === "object" ? omSnap.date_range : {};
+      const omAb = omSnap.bandit_vs_static_ab && typeof omSnap.bandit_vs_static_ab === "object" ? omSnap.bandit_vs_static_ab : {};
+      const omSv = omSnap.statistical_validation && typeof omSnap.statistical_validation === "object" ? omSnap.statistical_validation : {};
+      const omWf = omSv.purged_walk_forward_oos && typeof omSv.purged_walk_forward_oos === "object" ? omSv.purged_walk_forward_oos : {};
+      const omPbo = omSv.cscv_pbo && typeof omSv.cscv_pbo === "object" ? omSv.cscv_pbo : {};
+      const omLa = omSv.lookahead_invariance && typeof omSv.lookahead_invariance === "object" ? omSv.lookahead_invariance : {};
+      const omMatrix = Array.isArray(omSnap.multi_venue_omni_matrix) ? omSnap.multi_venue_omni_matrix : [];
+      const omVerts = omSnap.verticals && typeof omSnap.verticals === "object" ? omSnap.verticals : {};
+      const omEq = Array.isArray(omSnap.equity_curve_tail) ? omSnap.equity_curve_tail : [];
+
+      let omniSparkSvg = "";
+      if (omPresent && omEq.length >= 2) {
+        const vals = omEq.map(function (pt) { return toNum(pt && pt.nav_usd, 200000); });
+        let mn = Math.min.apply(null, vals);
+        let mx = Math.max.apply(null, vals);
+        if (mx <= mn) { mx = mn + 1000; }
+        const W = 540, H = 110, pL = 56, pR = 12, pT = 14, pB = 22;
+        const pts = vals.map(function (v, idx) {
+          const x = pL + (idx / Math.max(1, vals.length - 1)) * (W - pL - pR);
+          const y = pT + ((mx - v) / (mx - mn)) * (H - pT - pB);
+          return x.toFixed(1) + "," + y.toFixed(1);
+        }).join(" ");
+        const area = pL + "," + (H - pB) + " " + pts + " " + (W - pR) + "," + (H - pB);
+        omniSparkSvg =
+          '<svg data-pr-svg="omni-equity" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Wave 17 Omni-Market Flagship NAV Curve" ' +
+          'style="width:100%;max-width:100%;height:auto;display:block;background:' + T.bg + ';border:1px solid ' + T.line + ';border-radius:8px;">' +
+            '<polygon points="' + area + '" fill="' + hexToRgba(T.acid, 0.14) + '" />' +
+            '<polyline points="' + pts + '" fill="none" stroke="' + safeHex(T.acid, "#d6fb3e") + '" stroke-width="2" stroke-linejoin="round" />' +
+            '<text x="6" y="' + (pT + 6) + '" fill="' + T.soft + '" font-size="9" font-family="monospace">' + esc(fmtUsd(mx)) + "</text>" +
+            '<text x="6" y="' + (H - pB) + '" fill="' + T.muted + '" font-size="9" font-family="monospace">' + esc(fmtUsd(mn)) + "</text>" +
+            '<text x="' + pL + '" y="' + (H - 6) + '" fill="' + T.muted + '" font-size="9" font-family="monospace">' + esc(omEq[0].date || "") + "</text>" +
+            '<text x="' + (W - pR) + '" y="' + (H - 6) + '" text-anchor="end" fill="' + T.acid + '" font-size="9" font-family="monospace">' + esc(omEq[omEq.length - 1].date || "") + " (" + esc(fmtUsd(vals[vals.length - 1])) + ")</text>" +
+          "</svg>";
+      }
+
+      const omKeyRows = omMatrix.filter(function (r) {
+        return r && (r.profile === "LP_10V" || r.profile === "DYNAMIC_RATCHET" || r.profile === "MAX_PROP_50V");
+      }).map(function (r) {
+        const isFlag = r.venue_mode === "ALL_EXCHANGES_OMNI_SEPARATE_MARGIN" && r.profile === "DYNAMIC_RATCHET";
+        const cagrP = toNum(r.cagr_pct, NaN);
+        const srV = toNum(r.sharpe, NaN);
+        const vLbl = r.venue_mode === "HYPERLIQUID_ONLY" ? "Hyperliquid Only"
+          : (r.venue_mode === "ALL_EXCHANGES_OMNI_SEPARATE_MARGIN" ? "All Exchanges (Sep. Margin)" : "All Exchanges (Prime Custody)");
+        return (
+          '<tr data-pr-omni-row="' + esc((r.venue_mode || "") + "_" + (r.profile || "")) + '" style="border-bottom:1px solid var(--line,' + T.line + ');background:' + (isFlag ? T.okBg : "transparent") + ';">' +
+            '<td style="padding:7px 9px;font-weight:' + (isFlag ? "750" : "600") + ';color:' + (isFlag ? "#d6fb3e" : T.text) + ';white-space:nowrap;">' + esc(vLbl) + "</td>" +
+            '<td class="mono" style="padding:7px 8px;color:' + T.text2 + ';white-space:nowrap;">' + esc(r.profile || "--") + "</td>" +
+            '<td class="n num" style="padding:7px 8px;text-align:right;font-family:var(--mono,monospace);font-weight:700;color:' + (cagrP >= 0 ? T.up : T.down) + ';">' + (Number.isFinite(cagrP) ? ((cagrP > 0 ? "+" : "") + cagrP.toFixed(2) + "%") : "--") + "</td>" +
+            '<td class="n num" style="padding:7px 8px;text-align:right;font-family:var(--mono,monospace);font-weight:700;">' + fmtFixed(srV, 2) + "</td>" +
+            '<td class="n num" style="padding:7px 8px;text-align:right;font-family:var(--mono,monospace);color:' + T.down + ';">-' + fmtFixed(r.max_drawdown_pct, 2) + "%</td>" +
+            '<td class="n num" style="padding:7px 8px;text-align:right;font-family:var(--mono,monospace);color:' + T.cyan + ';">' + fmtFixed(r.avg_enb, 2) + "</td>" +
+            '<td class="n num" style="padding:7px 8px;text-align:right;font-family:var(--mono,monospace);font-weight:700;">' + esc(fmtUsd(r.ending_nav_usd)) + "</td>" +
+          "</tr>"
+        );
+      }).join("");
+
+      const vertChips = Object.keys(omVerts).sort().map(function (vk) {
+        const v = omVerts[vk];
+        if (!v || typeof v !== "object") return "";
+        const pnl = toNum(v.pnl_contribution_usd, 0);
+        return (
+          '<div style="padding:7px 9px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid var(--line,' + T.line + ');min-width:0;">' +
+            '<div style="font-size:10px;text-transform:uppercase;color:var(--muted,' + T.muted + ');">' + esc(vk.replace(/_/g, " ")) + "</div>" +
+            '<div class="mono" style="font-size:12px;font-weight:700;color:' + (pnl > 0 ? T.up : (pnl < 0 ? T.down : T.muted)) + ';">' + (pnl > 0 ? "+" : "") + esc(fmtUsd(pnl)) + "</div>" +
+            '<div class="mono" style="font-size:10px;color:var(--soft,' + T.soft + ');">Wt ' + (toNum(v.avg_weight, 0) * 100.0).toFixed(1) + "% · " + esc(String(v.sleeve_count || 0)) + " slv</div>" +
+          "</div>"
+        );
+      }).join("");
+
+      omniHtml =
+        '<div data-pr="omni-market-stack" data-pr-omni-present="' + (omPresent ? "true" : "false") + '" ' +
+        'style="display:flex;flex-direction:column;gap:10px;padding:13px 15px;border-radius:12px;' +
+        'background:var(--raise,' + T.raise + ');border:1px solid var(--edge,' + T.edge + ');min-width:0;max-width:100%;">' +
+          '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;">' +
+              '<div style="font-size:13.5px;font-weight:750;color:var(--text,' + T.text + ');">' +
+                "Wave 17 Grand Omni-Market All-Venues Real-PC Superstack (" + esc(String((omSnap.engines_loaded || []).length)) + " Engines · " + esc(String(omSnap.total_sleeves_loaded || 0)) + " Sleeves)" +
+              "</div>" +
+              '<div class="mono" style="font-size:11px;color:var(--muted,' + T.muted + ');overflow-wrap:anywhere;">' +
+                (omPresent
+                  ? ("Real PC Parquets " + esc(omDr.start || "--") + " .. " + esc(omDr.end || "--") + " (" + esc(String(omDr.sim_days || 0)) + "d) · Flagship CAGR " +
+                     fmtPctFromDec(omFm.cagr, 2, true) + " · SR " + fmtFixed(omFm.sharpe, 2) + " · Purged OOS SR " + fmtFixed(omWf.oos_sharpe, 2) +
+                     " · PBO " + fmtFixed(omPbo.pbo, 2) + " · Lookahead " + (omLa.passed ? "PASS" : "CHECK") +
+                     " · Bandit Lift +" + fmtFixed(omAb.sharpe_delta, 2) + " SR · Residual $" + esc(omFa.conservation_residual_usd || "0.00"))
+                  : ("Path " + esc(omSnap.state_path || "state/paper/omni_market_stack/omni_stack_summary.json") + " · NOT YET WRITTEN on this host (never fabricated)")) +
+              "</div>" +
+            "</div>" +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+              provenancePillHtml("PAPER_SHADOW_ONLY", T) +
+              '<span class="pill" style="padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;color:' +
+              (omPresent ? T.up : T.muted) + ';background:' + (omPresent ? T.okBg : T.mutedBg) + ';white-space:nowrap;">' +
+                esc(omPresent ? ("REAL PC · " + (omFt.latest_regime || "ACTIVE")) : "NOT YET WRITTEN") +
+              "</span>" +
+            "</div>" +
+          "</div>" +
+          (omPresent
+            ? (omniSparkSvg +
+               '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:8px;">' + vertChips + "</div>" +
+               '<div class="tw" style="overflow-x:auto;max-width:100%;border:1px solid var(--line,' + T.line + ');border-radius:10px;">' +
+                 '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
+                   '<thead><tr style="background:var(--bg,' + T.bg + ');border-bottom:1px solid var(--edge,' + T.edge + ');">' +
+                     '<th style="text-align:left;padding:7px 9px;color:var(--muted,' + T.muted + ');">Venue Architecture</th>' +
+                     '<th style="text-align:left;padding:7px 8px;color:var(--muted,' + T.muted + ');">Vol Tier</th>' +
+                     '<th style="text-align:right;padding:7px 8px;color:var(--muted,' + T.muted + ');">CAGR</th>' +
+                     '<th style="text-align:right;padding:7px 8px;color:var(--muted,' + T.muted + ');">Sharpe</th>' +
+                     '<th style="text-align:right;padding:7px 8px;color:var(--muted,' + T.muted + ');">Max DD</th>' +
+                     '<th style="text-align:right;padding:7px 8px;color:var(--muted,' + T.muted + ');">ENB</th>' +
+                     '<th style="text-align:right;padding:7px 8px;color:var(--muted,' + T.muted + ');">End NAV ($200k)</th>' +
+                   "</tr></thead>" +
+                   "<tbody>" + omKeyRows + "</tbody>" +
+                 "</table>" +
+               "</div>" +
+               (uniSnap && uniSnap.present
+                 ? '<div class="mono" style="font-size:11px;color:var(--info,' + T.info + ');">Wave 17 Unified Top-150 Crypto Stack on disk · SHA ' + esc(uniSnap.summary_sha256 || "--") + " · " + esc(String((uniSnap.multi_venue_matrix || []).length)) + " venue tiers · PAPER_SHADOW_ONLY</div>"
+                 : ""))
+            : '<div style="padding:9px 11px;border-radius:8px;border:1px dashed var(--edge,' + T.edge + ');font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+                "No Wave 17 Omni-Market real-PC summary written on disk yet. Run <code class=\"mono\">python -m apex.fund.omni_market_unified_stack --run --verify</code> to populate." +
+              "</div>") +
+        "</div>";
+    }
+
     return (
       '<section data-pr="charts" aria-label="Multi-Stack Equity and Drawdown Performance" ' +
       'style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');' +
@@ -909,6 +1043,7 @@
           : "") +
         paperRibbonHtml +
         marathonHtml +
+        omniHtml +
       "</section>"
     );
   }

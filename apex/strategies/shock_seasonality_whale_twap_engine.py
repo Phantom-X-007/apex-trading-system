@@ -580,11 +580,14 @@ class ShockWhalePanel:
     provenance: str = "OFFLINE_FIXTURE"
     data_sources: Tuple[str, ...] = ()
     clock_skew_ms: int = 0
+    min_history_days: int = 1
 
     def __post_init__(self) -> None:
         n = len(self.dates)
         if n < 2:
             raise ValueError(f"ShockWhalePanel requires at least 2 bars, got {n}")
+        if isinstance(self.min_history_days, bool) or not isinstance(self.min_history_days, int) or self.min_history_days < 1:
+            raise ValueError(f"min_history_days must be an int >= 1, got {self.min_history_days!r}")
         if not (len(self.open_ts_ms) == len(self.event_ts_ms) == len(self.arrival_ts_ms) == n):
             raise ValueError("Panel timestamp arrays must match len(dates)")
         if self.bar_duration_hours <= 0.0 or not math.isfinite(self.bar_duration_hours):
@@ -1076,6 +1079,14 @@ def compute_four_sleeve_weights_causal(
                 fund_z_t[c] = 0.0
                 fund_ann_t[c] = 0.0
 
+        # Causal point-in-time history eligibility: a coin is tradable at bar `t`
+        # ONLY once it has >= panel.min_history_days observed valid bars strictly <= t.
+        min_hist_req = max(1, int(panel.min_history_days))
+        eligible_coin: Dict[str, bool] = {
+            c: (valid_coin[c] and valid_obs_count[c] >= min_hist_req)
+            for c in coins
+        }
+
         # Causal top-10 liquidity tier ranking (strictly <= t, deterministic tiebreak)
         ranked_liq = sorted(coins, key=lambda c: (-adv_t[c], c))
         top10_set = set(ranked_liq[: min(10, len(ranked_liq))])
@@ -1103,7 +1114,7 @@ def compute_four_sleeve_weights_causal(
         if btc_ok and r_btc <= shock_thresh_log and (t - last_shock_t) > cfg.shock_cooldown_bars:
             elig_alts = [
                 c for c in alt_coins
-                if valid_coin[c] and sigma_t[c] > 0.0 and len(log_ret_hist[c]) >= cfg.vol_min_periods
+                if eligible_coin[c] and sigma_t[c] > 0.0 and len(log_ret_hist[c]) >= cfg.vol_min_periods
             ]
             if len(elig_alts) >= cfg.shock_min_coins:
                 k_leg = len(elig_alts) // 3
@@ -1134,8 +1145,8 @@ def compute_four_sleeve_weights_causal(
                     shock_event_dates.append(date_t)
 
         if t <= active_shock_until and active_shock_weights:
-            # Zero out any coin whose current bar became invalid; keep inactive coins strictly 0.0
-            active_valid = {c: active_shock_weights[c] for c in coins if abs(active_shock_weights.get(c, 0.0)) > _EPS and valid_coin[c]}
+            # Zero out any coin whose current bar became invalid/ineligible; keep inactive coins strictly 0.0
+            active_valid = {c: active_shock_weights[c] for c in coins if abs(active_shock_weights.get(c, 0.0)) > _EPS and eligible_coin[c]}
             if len(active_valid) == sum(1 for v in active_shock_weights.values() if abs(v) > _EPS):
                 w_s1 = dict(active_shock_weights)
             elif len(active_valid) >= 2:
@@ -1168,7 +1179,7 @@ def compute_four_sleeve_weights_causal(
         raw_s2: Dict[str, float] = {}
         has_calendar_event = False
         for c in coins:
-            if not valid_coin[c] or sigma_t[c] <= 0.0:
+            if not eligible_coin[c] or sigma_t[c] <= 0.0:
                 raw_s2[c] = 0.0
                 continue
             score = 0.0
@@ -1208,7 +1219,7 @@ def compute_four_sleeve_weights_causal(
 
         # (d) Funding-clock peak-skip (blocks NEW crowded entries, NEVER blocks risk reductions)
         if has_calendar_event:
-            valid_raw_s2 = {c: raw_s2[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+            valid_raw_s2 = {c: raw_s2[c] for c in coins if eligible_coin[c] and sigma_t[c] > 0.0}
             proj_s2_valid = project_dollar_neutral_capped_weights(
                 valid_raw_s2,
                 max_coin_weight=cfg.max_coin_weight,
@@ -1239,7 +1250,7 @@ def compute_four_sleeve_weights_causal(
                 filtered_s2[c] = cand
 
         if skipped_any:
-            valid_filt_s2 = {c: filtered_s2[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+            valid_filt_s2 = {c: filtered_s2[c] for c in coins if eligible_coin[c] and sigma_t[c] > 0.0}
             proj_filt_s2 = project_dollar_neutral_capped_weights(
                 valid_filt_s2,
                 max_coin_weight=cfg.max_coin_weight,
@@ -1258,7 +1269,7 @@ def compute_four_sleeve_weights_causal(
         raw_s3: Dict[str, float] = {c: 0.0 for c in coins}
         L = max(2, cfg.twap_window)
         for c in coins:
-            if not valid_coin[c] or sigma_t[c] <= 0.0 or len(imbal_hist[c]) < L:
+            if not eligible_coin[c] or sigma_t[c] <= 0.0 or len(imbal_hist[c]) < L:
                 twap_active_run_dir[c] = 0
                 twap_active_run_ret[c] = 0.0
                 twap_fade_rem[c] = 0
@@ -1332,7 +1343,7 @@ def compute_four_sleeve_weights_causal(
                 if abs(persist) >= 0.5 * cfg.twap_active_thresh and same_sign_frac >= 0.5:
                     raw_s3[c] = (0.35 * persist) / max(sigma_t[c], cfg.vol_floor)
 
-        valid_raw_s3 = {c: raw_s3[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+        valid_raw_s3 = {c: raw_s3[c] for c in coins if eligible_coin[c] and sigma_t[c] > 0.0}
         proj_s3 = project_dollar_neutral_capped_weights(
             valid_raw_s3,
             max_coin_weight=cfg.max_coin_weight,
@@ -1347,7 +1358,7 @@ def compute_four_sleeve_weights_causal(
         # ------------------------------------------------------------------
         # Step 4a: Detect explicit whale-exit contrarian unwinds (apex/whale_exit.py)
         for c in coins:
-            if t < 1 or not valid_coin[c]:
+            if t < 1 or not eligible_coin[c]:
                 continue
             b_prev = panel.bars_by_coin[c][t - 1]
             b_cur = panel.bars_by_coin[c][t]
@@ -1398,7 +1409,7 @@ def compute_four_sleeve_weights_causal(
         raw_s4: Dict[str, float] = {c: 0.0 for c in coins}
         bar_has_hlp = False
         for c in coins:
-            if not valid_coin[c] or sigma_t[c] <= 0.0:
+            if not eligible_coin[c] or sigma_t[c] <= 0.0:
                 continue
             w_win = whale_ratio_hist[c][-30:]
             h_win = hlp_ratio_hist[c][-30:]
@@ -1441,7 +1452,7 @@ def compute_four_sleeve_weights_causal(
         if bar_has_hlp:
             hlp_active_bars += 1
 
-        valid_raw_s4 = {c: raw_s4[c] for c in coins if valid_coin[c] and sigma_t[c] > 0.0}
+        valid_raw_s4 = {c: raw_s4[c] for c in coins if eligible_coin[c] and sigma_t[c] > 0.0}
         proj_s4 = project_dollar_neutral_capped_weights(
             valid_raw_s4,
             max_coin_weight=cfg.max_coin_weight,
@@ -2134,6 +2145,8 @@ def simulate_shock_seasonality_whale_engine(
 
     held: Dict[str, float] = {c: 0.0 for c in coins}
     prev_sleeve_scaled: Dict[str, Dict[str, float]] = {s: {c: 0.0 for c in coins} for s in SLEEVE_NAMES}
+    obs_valid_bars: Dict[str, int] = {c: 0 for c in coins}
+    min_hist_req = max(1, int(panel.min_history_days))
 
     daily_net_returns: List[float] = []
     daily_gross_returns: List[float] = []
@@ -2209,12 +2222,18 @@ def simulate_shock_seasonality_whale_engine(
                 for c in coins:
                     prev_sleeve_scaled[s_name][c] = 0.0
 
+        # Update causal point-in-time valid bar counts strictly <= t
+        for c in coins:
+            if _bar_is_valid(panel.bars_by_coin[c][t]):
+                obs_valid_bars[c] += 1
+
         # Project consolidated central book onto dollar-neutral mainnet-pilot box
-        # ONLY over currently valid/tradable coins (pre-listing/missing coins stay strictly 0.0!)
+        # ONLY over currently valid/tradable coins meeting causal min_history_days <= t!
         tradable_raw_net = {
             c: raw_net[c]
             for c in coins
             if _bar_is_valid(panel.bars_by_coin[c][t])
+            and obs_valid_bars[c] >= min_hist_req
         }
         raw_gross = math.fsum(abs(v) for v in tradable_raw_net.values())
         proj_net = project_dollar_neutral_capped_weights(
@@ -2286,27 +2305,40 @@ def simulate_shock_seasonality_whale_engine(
                 risk_reductions_executed += 1
             elif is_sign_flip:
                 # Sign-flip unwind: unwind leg (-hw -> 0) ALWAYS executes immediately;
-                # only the new opposite-side opening leg (tw) is subject to min_order / participation caps
+                # only the new opposite-side opening leg (tw) is subject to min_order / participation caps.
+                # On a zero-volume bar (max_fill_usd <= 0.0), stop at flat (0.0) and NEVER open opposite side!
                 risk_reductions_executed += 1
                 open_notional = abs(tw) * exec_eq_f
                 if open_notional < cfg.min_order_usd:
                     rejected_min_notional_orders += 1
                     open_dw = 0.0
-                elif max_fill_usd > 0.0 and open_notional > max_fill_usd and exec_eq_f > _EPS:
-                    open_dw = tw * (max_fill_usd / open_notional)
-                    partial_fills += 1
+                elif max_fill_usd <= 0.0 or exec_eq_f <= _EPS:
+                    open_dw = 0.0
+                elif open_notional > max_fill_usd:
+                    if max_fill_usd < cfg.min_order_usd:
+                        rejected_min_notional_orders += 1
+                        open_dw = 0.0
+                    else:
+                        open_dw = tw * (max_fill_usd / open_notional)
+                        partial_fills += 1
                 else:
                     open_dw = tw
                 fill_dw = (-hw) + open_dw
                 notional_usd = abs(fill_dw) * exec_eq_f
             else:
-                # Same-side risk increase: subject to $10 min order and bar depth participation cap
+                # Same-side risk increase: subject to $10 min order and bar depth participation cap.
+                # On a zero-volume bar (max_fill_usd <= 0.0), NEVER open or increase risk through zero depth!
                 notional_usd = abs(dw) * exec_eq_f
                 if notional_usd < cfg.min_order_usd:
                     rejected_min_notional_orders += 1
                     continue
+                if max_fill_usd <= 0.0 or exec_eq_f <= _EPS:
+                    continue
                 fill_dw = dw
-                if max_fill_usd > 0.0 and notional_usd > max_fill_usd and exec_eq_f > _EPS:
+                if notional_usd > max_fill_usd:
+                    if max_fill_usd < cfg.min_order_usd:
+                        rejected_min_notional_orders += 1
+                        continue
                     fill_frac = max_fill_usd / notional_usd
                     fill_dw = dw * fill_frac
                     notional_usd = abs(fill_dw) * exec_eq_f
@@ -2583,6 +2615,7 @@ def verify_shock_whale_lookahead_invariance(
         provenance=panel.provenance,
         data_sources=panel.data_sources,
         clock_skew_ms=panel.clock_skew_ms,
+        min_history_days=panel.min_history_days,
     )
 
     mut_sig = compute_four_sleeve_weights_causal(mut_panel, cfg, live=False)
@@ -3030,6 +3063,7 @@ def load_shock_whale_panel_from_disk(
     ohlcv_frames: Dict[str, Any] = {}
     sources_used: List[str] = ["data/universe_ohlcv"]
 
+    min_history_days = max(1, int(min_days))
     for p in ohlcv_files:
         coin = _normalize_coin_symbol(p.stem)
         if wanted is not None and coin.upper() not in wanted and p.stem.upper() not in wanted:
@@ -3043,11 +3077,17 @@ def load_shock_whale_panel_from_disk(
         df = df.copy()
         df.index = idx.floor("D")
         df = df[~df.index.duplicated(keep="last")].sort_index()
-        if len(df) >= min_days:
+        close_s = pd.to_numeric(df["close"], errors="coerce")
+        has_valid_row = bool(((close_s.notna()) & (close_s > 0.0)).any())
+        # NEVER pre-filter symbols by full-file row count (`len(df) >= min_days`) before
+        # bounded `max_coins` selection! That would let future appended rows retroactively
+        # alter the selected universe and prefix bars. Enforce causal point-in-time
+        # `observed_valid_bars_up_to_t >= min_history_days` inside signal & simulate loops.
+        if has_valid_row:
             ohlcv_frames[coin] = df
 
     if not ohlcv_frames:
-        raise ValueError(f"No usable OHLCV coin series with >= {min_days} days in {ohlcv_dir}")
+        raise ValueError(f"No usable OHLCV coin series with >= 1 valid close row in {ohlcv_dir}")
 
     # Deterministic coin selection without full-file volume lookahead:
     # always retain BTC first when present, then deterministic lexicographic order.
@@ -3316,6 +3356,7 @@ def load_shock_whale_panel_from_disk(
         provenance="DISK_LOCAL_RESEARCH",
         data_sources=tuple(sources_used),
         clock_skew_ms=0,
+        min_history_days=min_history_days,
     )
 
 

@@ -1219,3 +1219,307 @@ def test_w17a_null_control_fails_insufficient_evidence_on_empty_days_and_synthet
     for sc in crises["scenarios"]:
         assert sc["is_synthetic_stress"] is True
         assert sc["historical_replay_verified"] is False
+
+
+# ---------------------------------------------------------------------------
+# 10. Codex Re-Audit R2 Regression Tests (P1, P2, P3)
+# ---------------------------------------------------------------------------
+def test_r2_p1_causal_settlement_receipt_and_quoteless_resolution_day(tmp_path: Path) -> None:
+    """P1: Never substitute event time (`resolution_ts`) for receipt; settle on quote-less resolution dates."""
+    outcomes_dir = tmp_path / "data" / "hl" / "outcomes"
+    bvol_dir = tmp_path / "data" / "binance_bvol"
+    outcomes_dir.mkdir(parents=True)
+    bvol_dir.mkdir(parents=True)
+
+    # Provide causal BVOL so digital entry fires cleanly on 2026-11-10
+    bvol_dates = pd.date_range("2026-11-08", periods=4, freq="D")
+    pd.DataFrame({"iv": [60.0, 60.0, 60.0, 60.0]}, index=bvol_dates).to_parquet(bvol_dir / "BTC.parquet")
+
+    # Quote ONLY on 2026-11-10 (contract expires 2026-11-12 20:00:00 UTC)
+    # No quote rows exist on 2026-11-13 or 2026-11-14!
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-10 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-10 23:59:52"),
+                "outcome": 9101,
+                "name": "template:binaryPrice",
+                "bid": 0.30,
+                "ask": 0.34,
+                "bid_usd": 5_000.0,
+                "ask_usd": 5_000.0,
+                "perp": "BTC",
+                "K": 94_000.0,
+                "expiry": pd.Timestamp("2026-11-12 20:00:00"),
+                "px": 95_000.0,
+            }
+        ]
+    ).to_parquet(outcomes_dir / "2026-11-10.parquet")
+
+    # Case 1: Dedicated resolutions.parquet with ONLY `resolution_ts` (NO explicit receipt column)
+    # MUST fail closed (never substitute `resolution_ts` for actual receipt!).
+    res_path = outcomes_dir / "resolutions.parquet"
+    pd.DataFrame(
+        [
+            {
+                "outcome": 9101,
+                "settlement": 1.0,
+                "resolution_ts": pd.Timestamp("2026-11-12 20:05:00"),
+                "expiry": pd.Timestamp("2026-11-12 20:00:00"),
+            }
+        ]
+    ).to_parquet(res_path)
+
+    panel_no_receipt = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert all(d.settlements == {} for d in panel_no_receipt.days)
+    sim_no_receipt = poe.simulate_prediction_outcome_engine(
+        panel_no_receipt, poe.PredictionOutcomeConfig(venue_mode=poe.VENUE_MODE_HL_ONLY, digital_bvol_blend=1.0)
+    )
+    assert sim_no_receipt["contract_audit"]["total_entered"] == 1
+    assert sim_no_receipt["contract_audit"]["settled"] == 0
+    assert sim_no_receipt["contract_audit"]["open"] == 1
+
+    # Case 2: Embedded resolution columns in outcomes/*.parquet with ONLY `resolution_ts` -> MUST also fail closed!
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-12 23:59:50"),
+                "outcome": 9101,
+                "name": "template:binaryPrice",
+                "bid": 0.90,
+                "ask": 0.94,
+                "bid_usd": 5_000.0,
+                "ask_usd": 5_000.0,
+                "perp": "BTC",
+                "K": 94_000.0,
+                "expiry": pd.Timestamp("2026-11-12 20:00:00"),
+                "px": 98_000.0,
+                "settlement": 1.0,
+                "resolution_ts": pd.Timestamp("2026-11-12 20:05:00"),
+            }
+        ]
+    ).to_parquet(outcomes_dir / "2026-11-12.parquet")
+    res_path.unlink()
+    panel_emb_no_rcpt = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert all(d.settlements == {} for d in panel_emb_no_rcpt.days)
+    (outcomes_dir / "2026-11-12.parquet").unlink()
+
+    # Case 3: Receipt BEFORE event (`resolution_arrival_ts < resolution_ts`) -> MUST fail closed!
+    pd.DataFrame(
+        [
+            {
+                "outcome": 9101,
+                "settlement": 1.0,
+                "resolution_ts": pd.Timestamp("2026-11-13 12:00:00"),
+                "resolution_arrival_ts": pd.Timestamp("2026-11-13 10:00:00"),
+                "expiry": pd.Timestamp("2026-11-12 20:00:00"),
+            }
+        ]
+    ).to_parquet(res_path)
+    panel_early_rcpt = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert all(d.settlements == {} for d in panel_early_rcpt.days)
+
+    # Case 4: Valid explicit receipt arriving on quote-less date 2026-11-14 (event on 2026-11-12, receipt on 2026-11-14)
+    # MUST generate a PredictionDayBar for 2026-11-14, NOT settle early, and settle cleanly on 2026-11-14!
+    pd.DataFrame(
+        [
+            {
+                "outcome": 9101,
+                "settlement": 1.0,
+                "resolution_ts": pd.Timestamp("2026-11-12 20:05:00"),
+                "resolution_arrival_ts": pd.Timestamp("2026-11-14 08:00:00"),
+                "expiry": pd.Timestamp("2026-11-12 20:00:00"),
+            }
+        ]
+    ).to_parquet(res_path)
+
+    panel_quoteless = poe.load_outcomes_panel_from_disk(tmp_path)
+    loaded_dates = [d.date_str for d in panel_quoteless.days]
+    assert loaded_dates == ["2026-11-10", "2026-11-14"]
+    assert panel_quoteless.days[0].settlements == {}
+    assert panel_quoteless.days[1].digital_quotes == ()
+    assert panel_quoteless.days[1].settlements == {"9101": 1.0}
+
+    sim_ql = poe.simulate_prediction_outcome_engine(
+        panel_quoteless, poe.PredictionOutcomeConfig(venue_mode=poe.VENUE_MODE_HL_ONLY, digital_bvol_blend=1.0)
+    )
+    assert sim_ql["contract_audit"]["total_entered"] == 1
+    assert sim_ql["contract_audit"]["settled"] == 1
+    assert sim_ql["contract_audit"]["open"] == 0
+    assert sim_ql["settled_contracts"][0]["settle_date"] == "2026-11-14"
+    assert sim_ql["nav_conservation_residual_usd"] == 0.0
+
+
+def test_r2_p2_named_leg_join_receipt_time_and_no_late_spot_in_vol_history(tmp_path: Path) -> None:
+    """P2: Named-leg join preserves leg receipt timestamps; late quotes never leak into spot_prices / vol history."""
+    outcomes_dir = tmp_path / "data" / "hl" / "outcomes"
+    questions_dir = outcomes_dir / "questions"
+    questions_dir.mkdir(parents=True)
+
+    # Day 2026-11-11 has decision_ms = 2026-11-12 00:00:01 UTC.
+    # Both legs have event ts = 23:59:50, but ACTUAL receipt arrival_ts = 2026-11-12 00:05:00 (AFTER decision!).
+    # Also attach extreme late px = 500_000.0 which MUST NOT enter day.spot_prices!
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-12 00:05:00"),
+                "outcome": 9201,
+                "name": "template:multi",
+                "bid": 0.56,
+                "ask": 0.59,
+                "bid_usd": 3_000.0,
+                "ask_usd": 3_000.0,
+                "perp": "BTC",
+                "K": 95_000.0,
+                "expiry": pd.Timestamp("2026-11-18 20:00:00"),
+                "px": 500_000.0,
+            },
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-12 00:05:00"),
+                "outcome": 9202,
+                "name": "template:multi",
+                "bid": 0.52,
+                "ask": 0.55,
+                "bid_usd": 3_000.0,
+                "ask_usd": 3_000.0,
+                "perp": "BTC",
+                "K": 95_000.0,
+                "expiry": pd.Timestamp("2026-11-18 20:00:00"),
+                "px": 500_000.0,
+            },
+        ]
+    ).to_parquet(outcomes_dir / "2026-11-11.parquet")
+
+    # Named-leg question referencing 9201 & 9202 (sum_bids = 1.08 -> would be MINT_SELL_ALL if receipt ignored!)
+    # Even if question also has arrival_ts = 2026-11-12 00:05:00, legs MUST preserve their late arrival_ts_ms!
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-12 00:05:00"),
+                "question": "Late receipt 2-leg MINT_SELL_ALL probe",
+                "n": 2,
+                "named_outcomes": ["9201", "9202"],
+            }
+        ]
+    ).to_parquet(questions_dir / "2026-11-11.parquet")
+
+    panel = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert len(panel.days) == 1
+    day0 = panel.days[0]
+
+    # 1. Late quote-derived spot MUST NOT enter day.spot_prices (and thus never enters spot_history!)
+    assert day0.spot_prices == {}, f"Late quote spot leaked into day.spot_prices: {day0.spot_prices}"
+
+    # 2. If question was loaded, every leg MUST preserve actual receipt > decision_ts_ms (never event ts!)
+    for q in day0.dutch_book_questions:
+        for leg in q.outcomes:
+            assert leg.arrival_ts_ms is not None and leg.arrival_ts_ms > day0.decision_ts_ms
+
+    # 3. Simulator MUST reject MINT_SELL_ALL with zero trades!
+    sim = poe.simulate_prediction_outcome_engine(
+        panel, poe.PredictionOutcomeConfig(venue_mode=poe.VENUE_MODE_HL_ONLY)
+    )
+    assert sim["sleeve_attribution"][poe.SLEEVE_DUTCH_BOOK]["trade_count"] == 0
+    assert sim["contract_audit"]["total_entered"] == 0
+
+    # 4. Also verify question with ON-TIME receipt cannot join legs that arrived AFTER question receipt!
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:52"),
+                "question": "On-time question with late legs",
+                "n": 2,
+                "named_outcomes": ["9201", "9202"],
+            }
+        ]
+    ).to_parquet(questions_dir / "2026-11-11.parquet")
+    panel_ontime_q = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert panel_ontime_q.days[0].dutch_book_questions == ()
+
+
+def test_r2_p3_named_leg_join_uses_min_expiry_and_rejects_any_expired_leg(tmp_path: Path) -> None:
+    """P3: Named-leg join uses min(leg_expiries) and evaluate_dutch_book_question rejects ANY expired leg."""
+    cfg = poe.PredictionOutcomeConfig(venue_mode=poe.VENUE_MODE_HL_ONLY)
+    now_ms = 1_770_000_000_000
+
+    # 1. Direct unit test: question.expiry_ts_ms is in the future, but one leg is ALREADY expired -> REJECT!
+    q_mixed_exp = poe.DutchBookQuestionSnapshot(
+        question_id="Q_ONE_EXPIRED_LEG",
+        venue=poe.VENUE_HL_OUTCOMES,
+        ts_ms=now_ms - 100,
+        expiry_ts_ms=now_ms + 7 * poe.MS_PER_DAY,
+        outcomes=(
+            poe.OutcomeLegQuote("L_EXPIRED", 0.56, 0.59, 3_000.0, 3_000.0, now_ms - 100, now_ms - 50, expiry_ts_ms=now_ms - 1_000),
+            poe.OutcomeLegQuote("L_LIVE", 0.52, 0.55, 3_000.0, 3_000.0, now_ms - 100, now_ms - 50, expiry_ts_ms=now_ms + 7 * poe.MS_PER_DAY),
+        ),
+    )
+    ev = poe.evaluate_dutch_book_question(q_mixed_exp, now_ms, cfg)
+    assert ev["executable"] is False
+    assert ev["reject_reason"] == "expired_contract"
+
+    # 2. Disk loader Path 3 named-leg join: Leg 1 already expired (2026-11-11 20:00), Leg 2 live (2026-11-18 20:00).
+    outcomes_dir = tmp_path / "data" / "hl" / "outcomes"
+    questions_dir = outcomes_dir / "questions"
+    questions_dir.mkdir(parents=True)
+
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:52"),
+                "outcome": 9301,
+                "name": "template:multi",
+                "bid": 0.56,
+                "ask": 0.59,
+                "bid_usd": 3_000.0,
+                "ask_usd": 3_000.0,
+                "perp": "BTC",
+                "K": 95_000.0,
+                "expiry": pd.Timestamp("2026-11-11 20:00:00"),  # Already expired before decision_ms!
+                "px": 95_000.0,
+            },
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:52"),
+                "outcome": 9302,
+                "name": "template:multi",
+                "bid": 0.52,
+                "ask": 0.55,
+                "bid_usd": 3_000.0,
+                "ask_usd": 3_000.0,
+                "perp": "BTC",
+                "K": 95_000.0,
+                "expiry": pd.Timestamp("2026-11-18 20:00:00"),
+                "px": 95_000.0,
+            },
+        ]
+    ).to_parquet(outcomes_dir / "2026-11-11.parquet")
+
+    pd.DataFrame(
+        [
+            {
+                "ts": pd.Timestamp("2026-11-11 23:59:50"),
+                "arrival_ts": pd.Timestamp("2026-11-11 23:59:53"),
+                "question": "Mixed expiry 2-leg MINT_SELL_ALL probe",
+                "n": 2,
+                "named_outcomes": ["9301", "9302"],
+            }
+        ]
+    ).to_parquet(questions_dir / "2026-11-11.parquet")
+
+    panel = poe.load_outcomes_panel_from_disk(tmp_path)
+    assert len(panel.days) == 1
+    assert len(panel.days[0].dutch_book_questions) == 1
+    q_loaded = panel.days[0].dutch_book_questions[0]
+    exp_min_expected = int(pd.Timestamp("2026-11-11 20:00:00", tz="UTC").timestamp() * 1000)
+    assert q_loaded.expiry_ts_ms == exp_min_expected
+    assert q_loaded.outcomes[0].expiry_ts_ms == exp_min_expected
+
+    sim = poe.simulate_prediction_outcome_engine(panel, cfg)
+    assert sim["sleeve_attribution"][poe.SLEEVE_DUTCH_BOOK]["trade_count"] == 0
+    assert sim["rejections"]["expired_contract"] >= 1
+    assert sim["nav_conservation_residual_usd"] == 0.0

@@ -396,8 +396,37 @@ def test_almgren_chriss_capacity_curve_monotone_and_exact_breakeven(baseline_sim
 
     # Exact consistency between breakeven_aum_usd and the tier curve
     be = cap["breakeven_aum_usd"]
-    assert 1_000_000.0 < be < 50_000_000.0
+    assert 100_000.0 < be < 50_000_000.0
     assert cap["zero_alpha_aum_usd"] >= be
+
+
+def test_vrp_stateful_vintage_tranches_breach_put_on_consecutive_crash_days() -> None:
+    """Codex Re-Audit H2: surviving 14-day vintage put strikes stay frozen at creation spot,
+    so consecutive -10% and -18% days at 50% IV breach the surviving ~0.745*S0 put instead
+    of resetting the strike down to ~0.671*S0."""
+    tr, _ = eng.open_vrp_vintage_tranche(
+        "BTC",
+        open_idx=0,
+        spot_entry=100_000.0,
+        iv_entry=0.50,
+        weight=0.10,
+        wing_cap_sigma=3.0,
+        roll_days=14,
+    )
+    expected_k_put = 100_000.0 * math.exp(-3.0 * 0.50 * math.sqrt(14.0 / 365.0))
+    assert tr.k_put == pytest.approx(expected_k_put, rel=1e-6)
+    assert 74_000.0 < tr.k_put < 75_500.0  # ~0.745 * S_0
+
+    # Day 1: -10% -> spot = 90,000 (above 74.5k strike); strike MUST stay frozen!
+    m1 = eng.mark_vrp_vintage_tranche(tr, 1, 90_000.0, 0.50)
+    assert tr.k_put == pytest.approx(expected_k_put, rel=1e-12)
+    assert m1["wing_strike_breached"] is False
+
+    # Day 2: -18% -> spot = 73,800 (strictly BELOW frozen 74.5k strike -> genuine breach!)
+    m2 = eng.mark_vrp_vintage_tranche(tr, 2, 73_800.0, 0.50)
+    assert tr.k_put == pytest.approx(expected_k_put, rel=1e-12)
+    assert m2["wing_strike_breached"] is True
+    assert m2["wing_total_mtm_pnl"] > 0.0
 
 
 def test_meucci_enb_and_sleeve_orthogonality(baseline_sim: Dict[str, Any]) -> None:

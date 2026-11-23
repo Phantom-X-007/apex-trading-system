@@ -267,6 +267,33 @@ VENUE_MODE_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Canonical standalone per-venue collateral allocation for ALL_EXCHANGES_SEPARATE_MARGIN
+# (HL 40% + standalone CEXs 45% [Binance 20% + OKX 15% + Bybit 10%] + HIP-3 15% = 100.0% exact!)
+STANDALONE_VENUE_COLLATERAL_SHARES: Mapping[str, float] = {
+    "hyperliquid": 0.40,
+    "binance": 0.20,
+    "okx": 0.15,
+    "bybit": 0.10,
+    "hip3_builder": 0.15,
+}
+assert abs(sum(STANDALONE_VENUE_COLLATERAL_SHARES.values()) - 1.0) < 1e-12, (
+    f"STANDALONE_VENUE_COLLATERAL_SHARES must sum to 1.00, got {sum(STANDALONE_VENUE_COLLATERAL_SHARES.values())}"
+)
+
+_CRYPTO_PERP_COLLATERAL_SUM: float = (
+    STANDALONE_VENUE_COLLATERAL_SHARES["hyperliquid"]
+    + STANDALONE_VENUE_COLLATERAL_SHARES["binance"]
+    + STANDALONE_VENUE_COLLATERAL_SHARES["okx"]
+    + STANDALONE_VENUE_COLLATERAL_SHARES["bybit"]
+)
+COIN_BOOK_VENUE_ROUTING: Mapping[str, float] = {
+    "hyperliquid": STANDALONE_VENUE_COLLATERAL_SHARES["hyperliquid"] / _CRYPTO_PERP_COLLATERAL_SUM,
+    "binance": STANDALONE_VENUE_COLLATERAL_SHARES["binance"] / _CRYPTO_PERP_COLLATERAL_SUM,
+    "okx": STANDALONE_VENUE_COLLATERAL_SHARES["okx"] / _CRYPTO_PERP_COLLATERAL_SUM,
+    "bybit": STANDALONE_VENUE_COLLATERAL_SHARES["bybit"] / _CRYPTO_PERP_COLLATERAL_SUM,
+}
+assert abs(sum(COIN_BOOK_VENUE_ROUTING.values()) - 1.0) < 1e-12
+
 
 # ---------------------------------------------------------------------------
 # Strict JSON, Decimal & Safety Helpers
@@ -914,20 +941,25 @@ def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks:
         best_tied = [k for k in keys if abs(is_sr[k] - max_is) <= 1e-12]
         if len(best_tied) > 1:
             tied_splits += 1
-        # Average midrank across all IS-tied winners & OOS exact ties (order-invariant!)
-        w_bars: List[float] = []
+        # Exact tie-weighted PBO: score EACH tied IS winner's OOS rank individually, then average
+        # indicators across tied winners (NEVER threshold mean(w_i) < 0.5!)
+        split_overfit_scores: List[float] = []
+        split_logits: List[float] = []
         for bk in best_tied:
             v_oos = oos_sr[bk]
             lt = sum(1 for k in keys if oos_sr[k] < v_oos - 1e-12)
             eq = sum(1 for k in keys if abs(oos_sr[k] - v_oos) <= 1e-12)
             midrank = lt + 0.5 * (eq + 1.0)
-            w_bars.append(midrank / (len(keys) + 1.0))
-        w_bar = sum(w_bars) / len(w_bars)
-        if w_bar < 0.5 - 1e-12:
-            overfit_weight += 1.0
-        elif abs(w_bar - 0.5) <= 1e-12:
-            overfit_weight += 0.5
-        logits.append(math.log(max(1e-9, w_bar) / max(1e-9, 1.0 - w_bar)))
+            w_i = midrank / (len(keys) + 1.0)
+            if w_i < 0.5 - 1e-12:
+                split_overfit_scores.append(1.0)
+            elif abs(w_i - 0.5) <= 1e-12:
+                split_overfit_scores.append(0.5)
+            else:
+                split_overfit_scores.append(0.0)
+            split_logits.append(math.log(max(1e-9, w_i) / max(1e-9, 1.0 - w_i)))
+        overfit_weight += sum(split_overfit_scores) / len(split_overfit_scores)
+        logits.append(sum(split_logits) / len(split_logits))
 
     pbo = overfit_weight / len(combos) if combos else 0.5
     return {
@@ -1244,6 +1276,10 @@ def simulate_unified_real_tape_stack(
     daily_nav_usd: List[str] = []
     daily_gross_lev: List[float] = []
     daily_margin_util: List[float] = []
+    daily_max_venue_margin_util: List[float] = []
+    per_venue_max_gross_observed: Dict[str, float] = {
+        v: 0.0 for v in STANDALONE_VENUE_COLLATERAL_SHARES
+    }
     daily_enb: List[float] = []
     daily_universe_counts: List[int] = []
     daily_netted_turnover: List[float] = []
@@ -1261,8 +1297,21 @@ def simulate_unified_real_tape_stack(
     prefix_records: List[Dict[str, Any]] = []
     warmup = max(cfg.min_history_bars, 30)
 
+    # Strictly causal point-in-time bar count for HIP-3 / TradFi symbols (bars <= t ONLY)
+    min_hip3_history = min(20, max(5, cfg.min_history_bars))
+    hip3_obs_count: Dict[str, int] = {hcoin: 0 for hcoin in panel.hip3_coins}
+    for idx_seed in range(min(warmup, n_days)):
+        for hcoin in panel.hip3_coins:
+            hv = _safe_float(panel.hip3_close[hcoin][idx_seed])
+            if hv is not None and hv > 0.0:
+                hip3_obs_count[hcoin] += 1
+
     # Active decision loop: decide at close of day t -> earn realized return on day t+1
     for t in range(warmup, n_days - 1):
+        for hcoin in panel.hip3_coins:
+            hv_t = _safe_float(panel.hip3_close[hcoin][t])
+            if hv_t is not None and hv_t > 0.0:
+                hip3_obs_count[hcoin] += 1
         # ------------------------------------------------------------------
         # 1. Strictly Causal Universe & Regime Classification (data <= t)
         # ------------------------------------------------------------------
@@ -1480,6 +1529,9 @@ def simulate_unified_real_tape_stack(
         # P8: Wave 14 HIP-3 / TradFi Equity-Perp Gap & Reversion (w/ Wave 16A Corporate-Action Guard)
         hip3_raw: Dict[str, float] = {}
         for hcoin in panel.hip3_coins:
+            # Causal point-in-time history gate (bars <= t ONLY; zero full-file row count lookahead)
+            if hip3_obs_count.get(hcoin, 0) < min_hip3_history:
+                continue
             hc = panel.hip3_close[hcoin]
             c_now = _safe_float(hc[t])
             c_prev = _safe_float(hc[t - 1])
@@ -1684,20 +1736,30 @@ def simulate_unified_real_tape_stack(
         coin_gross = sum(abs(v) for v in net_coin_targets.values())
         xv_single_leg = sum(abs(v) for v in scaled_xvenue.values())
         hip3_gross = sum(abs(v) for v in scaled_hip3.values())
+        max_venue_util_day = 0.0
         if cfg.venue_mode == VENUE_MODE_ALL_SEPARATE:
-            # Independent collateral sleeve per venue (HL 40%, Primary CEXs 45%, HIP-3 15%) — NO cross-venue netting
-            hl_sleeve_gross = 0.40 * coin_gross + xv_single_leg
-            cex_sleeve_gross = 0.60 * coin_gross + xv_single_leg
-            venue_cap_hl = 0.45 * margin_cap_gross
-            venue_cap_cex = 0.55 * margin_cap_gross
-            venue_cap_hip3 = 0.25 * margin_cap_gross
-            if hip3_gross > venue_cap_hip3 and hip3_gross > 1e-12:
-                sc_h = venue_cap_hip3 / hip3_gross
+            # Canonical standalone per-venue collateral shares (sum == 1.00 exact:
+            # hyperliquid 40%, binance 20%, okx 15%, bybit 10%, hip3_builder 15% — ZERO cross-venue netting!)
+            max_u = float(vspec["max_margin_util"])
+            venue_gross_caps = {
+                v_id: (share * max_u) / max(0.01, margin_per_gross)
+                for v_id, share in STANDALONE_VENUE_COLLATERAL_SHARES.items()
+            }
+            if hip3_gross > venue_gross_caps["hip3_builder"] and hip3_gross > 1e-12:
+                sc_h = venue_gross_caps["hip3_builder"] / hip3_gross
                 scaled_hip3 = {c: v * sc_h for c, v in scaled_hip3.items()}
-                hip3_gross = venue_cap_hip3
+                hip3_gross = venue_gross_caps["hip3_builder"]
+
+            hl_gross = COIN_BOOK_VENUE_ROUTING["hyperliquid"] * coin_gross + xv_single_leg
+            bn_gross = COIN_BOOK_VENUE_ROUTING["binance"] * coin_gross + xv_single_leg
+            okx_gross = COIN_BOOK_VENUE_ROUTING["okx"] * coin_gross
+            bybit_gross = COIN_BOOK_VENUE_ROUTING["bybit"] * coin_gross
+
             max_venue_ratio = max(
-                hl_sleeve_gross / max(1e-9, venue_cap_hl),
-                cex_sleeve_gross / max(1e-9, venue_cap_cex),
+                hl_gross / max(1e-9, venue_gross_caps["hyperliquid"]),
+                bn_gross / max(1e-9, venue_gross_caps["binance"]),
+                okx_gross / max(1e-9, venue_gross_caps["okx"]),
+                bybit_gross / max(1e-9, venue_gross_caps["bybit"]),
                 1.0,
             )
             if max_venue_ratio > 1.0:
@@ -1713,11 +1775,31 @@ def simulate_unified_real_tape_stack(
             net_coin_targets = {c: v * shrink for c, v in net_coin_targets.items()}
             scaled_xvenue = {c: v * shrink for c, v in scaled_xvenue.items()}
             scaled_hip3 = {c: v * shrink for c, v in scaled_hip3.items()}
+            coin_gross *= shrink
+            xv_single_leg *= shrink
+            hip3_gross *= shrink
             actual_gross = max_allowed_gross
 
+        if cfg.venue_mode == VENUE_MODE_ALL_SEPARATE:
+            final_venue_gross = {
+                "hyperliquid": COIN_BOOK_VENUE_ROUTING["hyperliquid"] * coin_gross + xv_single_leg,
+                "binance": COIN_BOOK_VENUE_ROUTING["binance"] * coin_gross + xv_single_leg,
+                "okx": COIN_BOOK_VENUE_ROUTING["okx"] * coin_gross,
+                "bybit": COIN_BOOK_VENUE_ROUTING["bybit"] * coin_gross,
+                "hip3_builder": hip3_gross,
+            }
+            for v_id, vg in final_venue_gross.items():
+                if vg > per_venue_max_gross_observed[v_id]:
+                    per_venue_max_gross_observed[v_id] = vg
+                v_util = (vg * margin_per_gross) / STANDALONE_VENUE_COLLATERAL_SHARES[v_id]
+                if v_util > max_venue_util_day:
+                    max_venue_util_day = v_util
+
         margin_util = min(1.0, actual_gross * margin_per_gross)
+        max_venue_util_day = max(max_venue_util_day, margin_util)
         daily_gross_lev.append(actual_gross)
         daily_margin_util.append(margin_util)
+        daily_max_venue_margin_util.append(max_venue_util_day)
 
         # Compute TRUE NETTED vs NAIVE UNNETTED turnover and crossing costs!
         netted_to = 0.0
@@ -2117,6 +2199,13 @@ def simulate_unified_real_tape_stack(
             "safe_live_leverage_cap": float(vspec["safe_live_leverage_cap"]),
             "avg_margin_util": round(avg_margin, 4),
             "max_margin_util": round(max_margin, 4),
+            "max_standalone_venue_margin_util": round(
+                max(daily_max_venue_margin_util) if daily_max_venue_margin_util else 0.0, 4
+            ),
+            "standalone_venue_collateral_shares": dict(STANDALONE_VENUE_COLLATERAL_SHARES),
+            "per_venue_max_gross_observed": {
+                k: round(v, 4) for k, v in per_venue_max_gross_observed.items()
+            },
             "margin_offset_mult": float(vspec["margin_offset_mult"]),
             "avg_enb": round(avg_enb, 4),
             "avg_daily_netted_turnover": round(avg_net_to, 4),
@@ -2905,15 +2994,53 @@ def load_real_market_panel_from_disk(
     if not base.exists():
         raise FileNotFoundError(f"Market data directory not found: {base}")
 
-    # 1. Discover HL-listed coins
-    hl_listed: set[str] = set()
-    for hl_dir in (base / "hl" / "d1", base / "hl" / "live" / "d1"):
-        if hl_dir.exists():
-            for p in hl_dir.glob("*.parquet"):
-                if not p.stem.startswith("@"):
-                    hl_listed.add(_norm_coin_symbol(p.stem))
+    start_ts = pd.Timestamp(start_date)
+    cutoff_ts = pd.Timestamp(end_date) if end_date else None
 
-    # 2. Load primary daily close & qvol from universe_ohlcv + merge HL d1 / live d1 through latest bar
+    # 1. Load HL d1 & live/d1 FIRST with immediate end_date slicing (ZERO post-cutoff lookahead!)
+    #    Every HL coin with >= 1 valid bar on/before cutoff_ts is retained; min_history is enforced
+    #    strictly point-in-time inside precompute_causal_panel_stats / simulate_unified_real_tape_stack.
+    hl_hist_close: Dict[str, Any] = {}
+    hl_hist_qvol: Dict[str, Any] = {}
+    hl_live_close: Dict[str, Any] = {}
+    hl_live_qvol: Dict[str, Any] = {}
+    for hl_dir, is_live in ((base / "hl" / "d1", False), (base / "hl" / "live" / "d1", True)):
+        if not hl_dir.exists():
+            continue
+        for f in sorted(hl_dir.glob("*.parquet")):
+            if f.stem.startswith("@"):
+                continue
+            coin = _norm_coin_symbol(f.stem)
+            if not coin:
+                continue
+            try:
+                df = pd.read_parquet(f)
+                if df.empty or "c" not in df.columns:
+                    continue
+                idx = pd.to_datetime(df.index, utc=False).normalize()
+                c_vals = pd.to_numeric(df["c"], errors="coerce")
+                v_vals = pd.to_numeric(df["v"], errors="coerce") if "v" in df.columns else pd.Series(0.0, index=df.index)
+                s_c = pd.Series(c_vals.to_numpy(), index=idx)
+                s_q = pd.Series((c_vals * v_vals).to_numpy(), index=idx)
+                s_c = s_c[~s_c.index.duplicated(keep="last")].dropna()
+                s_q = s_q[~s_q.index.duplicated(keep="last")].dropna()
+                if cutoff_ts is not None:
+                    s_c = s_c[s_c.index <= cutoff_ts]
+                    s_q = s_q[s_q.index <= cutoff_ts]
+                if len(s_c) < 1:
+                    continue
+                if is_live:
+                    hl_live_close[coin] = s_c.sort_index()
+                    hl_live_qvol[coin] = s_q.sort_index()
+                else:
+                    hl_hist_close[coin] = s_c.sort_index()
+                    hl_hist_qvol[coin] = s_q.sort_index()
+            except Exception:
+                continue
+
+    hl_listed: set[str] = set(hl_hist_close.keys()) | set(hl_live_close.keys())
+
+    # 2. Load primary daily close & qvol from universe_ohlcv with immediate end_date slicing
     close_series: Dict[str, Any] = {}
     qvol_series: Dict[str, Any] = {}
 
@@ -2940,56 +3067,44 @@ def load_real_market_panel_from_disk(
             s_q = pd.Series(pd.to_numeric(df["qvol"], errors="coerce").to_numpy(), index=idx)
             s_c = s_c[~s_c.index.duplicated(keep="last")].dropna()
             s_q = s_q[~s_q.index.duplicated(keep="last")].dropna()
+            if cutoff_ts is not None:
+                s_c = s_c[s_c.index <= cutoff_ts]
+                s_q = s_q[s_q.index <= cutoff_ts]
             if len(s_c) >= 1:
-                close_series[coin] = s_c
-                qvol_series[coin] = s_q
+                close_series[coin] = s_c.sort_index()
+                qvol_series[coin] = s_q.sort_index()
         except Exception:
             continue
 
-    # Merge HL d1 & HL live/d1 (extends bars through 2026-11-22 and adds HL-native coins like HYPE!)
-    for hl_dir, is_live in ((base / "hl" / "d1", False), (base / "hl" / "live" / "d1", True)):
-        if not hl_dir.exists():
-            continue
-        for f in sorted(hl_dir.glob("*.parquet")):
-            if f.stem.startswith("@"):
-                continue
-            coin = _norm_coin_symbol(f.stem)
+    # Merge HL d1 & HL live/d1 (admitting every coin with >= 1 valid bar on/before cutoff_ts — ZERO 35-row future gate!)
+    for hl_c_map, hl_q_map, is_live in (
+        (hl_hist_close, hl_hist_qvol, False),
+        (hl_live_close, hl_live_qvol, True),
+    ):
+        for coin in sorted(hl_c_map.keys()):
             if coin not in close_series and len(close_series) >= candidate_pool_limit + 30 and coin not in must_keep:
                 continue
-            try:
-                df = pd.read_parquet(f)
-                if df.empty or "c" not in df.columns:
-                    continue
-                idx = pd.to_datetime(df.index, utc=False).normalize()
-                c_vals = pd.to_numeric(df["c"], errors="coerce")
-                v_vals = pd.to_numeric(df["v"], errors="coerce") if "v" in df.columns else pd.Series(0.0, index=df.index)
-                s_c = pd.Series(c_vals.to_numpy(), index=idx)
-                s_q = pd.Series((c_vals * v_vals).to_numpy(), index=idx)
-                s_c = s_c[~s_c.index.duplicated(keep="last")].dropna()
-                s_q = s_q[~s_q.index.duplicated(keep="last")].dropna()
-                if coin in close_series:
-                    if is_live:
-                        # Prefer live HL extension for dates after universe_ohlcv ends
-                        merged_c = s_c.combine_first(close_series[coin])
-                        merged_q = s_q.combine_first(qvol_series[coin])
-                    else:
-                        merged_c = close_series[coin].combine_first(s_c)
-                        merged_q = qvol_series[coin].combine_first(s_q)
-                    close_series[coin] = merged_c.sort_index()
-                    qvol_series[coin] = merged_q.sort_index()
-                elif len(s_c) >= 35:
-                    close_series[coin] = s_c.sort_index()
-                    qvol_series[coin] = s_q.sort_index()
-            except Exception:
-                continue
+            s_c = hl_c_map[coin]
+            s_q = hl_q_map[coin]
+            if coin in close_series:
+                if is_live:
+                    merged_c = s_c.combine_first(close_series[coin])
+                    merged_q = s_q.combine_first(qvol_series[coin])
+                else:
+                    merged_c = close_series[coin].combine_first(s_c)
+                    merged_q = qvol_series[coin].combine_first(s_q)
+                close_series[coin] = merged_c.sort_index()
+                qvol_series[coin] = merged_q.sort_index()
+            elif len(s_c) >= 1:
+                close_series[coin] = s_c.sort_index()
+                qvol_series[coin] = s_q.sort_index()
 
     if "BTC" not in close_series:
         raise ValueError("Real panel missing BTC daily close series")
 
-    # Build canonical naive-UTC date axis from BTC
+    # Build canonical naive-UTC date axis from BTC (strictly <= end_ts)
     btc_dates = close_series["BTC"].index
-    start_ts = pd.Timestamp(start_date)
-    end_ts = pd.Timestamp(end_date) if end_date else btc_dates.max()
+    end_ts = cutoff_ts if cutoff_ts is not None else btc_dates.max()
     date_index = pd.date_range(start=max(start_ts, btc_dates.min()), end=end_ts, freq="D")
     dates = tuple(ts.strftime("%Y-%m-%d") for ts in date_index)
     coins = tuple(sorted(close_series.keys()))
@@ -3140,6 +3255,8 @@ def load_real_market_panel_from_disk(
             pass
 
     # 7. Load real HIP-3 / TradFi equity & commodity perps (binance_tradfi + hl/xyz/d1)
+    #    Slice strictly <= end_ts BEFORE admission and keep every symbol with >= 1 valid bar
+    #    (ZERO 20-row future count gate; min history is enforced causally bar-by-bar in simulator!)
     hip3_raw_map: Dict[str, Any] = {}
     tf_dir = base / "binance_tradfi"
     if tf_dir.exists():
@@ -3151,13 +3268,14 @@ def load_real_market_panel_from_disk(
                 idx = pd.to_datetime(df.index, utc=False)
                 s = pd.Series(pd.to_numeric(df["close"], errors="coerce").to_numpy(), index=idx).dropna()
                 s_day = s.resample("1D").last().dropna()
-                if len(s_day) >= 20:
+                s_day = s_day[s_day.index <= end_ts]
+                if len(s_day) >= 1:
                     hip3_raw_map[f"tradfi_{_norm_coin_symbol(fp.stem)}"] = s_day
             except Exception:
                 continue
     xyz_dir = base / "hl" / "xyz" / "d1"
     if xyz_dir.exists():
-        for fp in sorted(xyz_dir.glob("*.parquet"))[:45]:
+        for fp in sorted(xyz_dir.glob("*.parquet")):
             try:
                 df = pd.read_parquet(fp, columns=["c"])
                 if df.empty:
@@ -3165,7 +3283,8 @@ def load_real_market_panel_from_disk(
                 idx = pd.to_datetime(df.index, utc=False).normalize()
                 s = pd.Series(pd.to_numeric(df["c"], errors="coerce").to_numpy(), index=idx).dropna()
                 s = s[~s.index.duplicated(keep="last")]
-                if len(s) >= 20:
+                s = s[s.index <= end_ts]
+                if len(s) >= 1:
                     hip3_raw_map[fp.stem] = s
             except Exception:
                 continue

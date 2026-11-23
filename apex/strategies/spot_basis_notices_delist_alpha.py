@@ -1396,6 +1396,7 @@ def _generate_causal_sleeve_targets(
     basis_ema: Dict[str, Optional[float]] = {c: None for c in coins}
     fund_ema: Dict[str, Optional[float]] = {c: None for c in coins}
     carry_dir: Dict[str, int] = {c: 0 for c in coins}
+    last_arrived_perp_close: Dict[str, Optional[float]] = {c: None for c in coins}
 
     # Event tracking state (purely causal, keyed by event_id)
     delist_entry_px: Dict[str, float] = {}
@@ -1441,14 +1442,14 @@ def _generate_causal_sleeve_targets(
             s3_perp_targets.append({})
             continue
 
-        # Update causal per-coin rolling histories with bar `t` ONLY
+        # Update causal per-coin rolling histories with arrived bar `t` ONLY.
+        # Prior close MUST come from `last_arrived_perp_close` (strictly skipping any unarrived bar).
         btc_ret_t = 0.0
-        if has_btc and t > 0:
-            bp0 = panel.perp_close[btc][t - 1]
+        if has_btc:
+            bp0 = last_arrived_perp_close.get(btc)
             bp1 = panel.perp_close[btc][t]
             if _valid_px(bp0) and _valid_px(bp1):
-                btc_ret_t = (bp1 - bp0) / bp0  # type: ignore[operator]
-        if has_btc:
+                btc_ret_t = (float(bp1) - float(bp0)) / float(bp0)  # type: ignore[arg-type]
             perp_ret_hist[btc].append(btc_ret_t)
             if len(perp_ret_hist[btc]) > cfg.delist_beta_window + 5:
                 del perp_ret_hist[btc][0]
@@ -1476,13 +1477,14 @@ def _generate_causal_sleeve_targets(
 
             if c != btc:
                 r_c = 0.0
-                if t > 0:
-                    p0 = panel.perp_close[c][t - 1]
-                    if _valid_px(p0) and _valid_px(pp):
-                        r_c = (float(pp) - float(p0)) / float(p0)  # type: ignore[arg-type]
+                p0 = last_arrived_perp_close.get(c)
+                if _valid_px(p0) and _valid_px(pp):
+                    r_c = (float(pp) - float(p0)) / float(p0)  # type: ignore[arg-type]
                 perp_ret_hist[c].append(r_c)
                 if len(perp_ret_hist[c]) > cfg.delist_beta_window + 5:
                     del perp_ret_hist[c][0]
+
+            last_arrived_perp_close[c] = float(pp) if _valid_px(pp) else None
 
             if _valid_finite(fr):
                 f_val = float(fr)  # type: ignore[arg-type]
@@ -2062,6 +2064,10 @@ def simulate_spot_basis_notices_engine(
     unhedged_carry_bar_coins = 0
     exec_arrival_gate_skips = 0
 
+    # Strictly causal last-arrived price memory (never populated by unarrived bars!)
+    last_arrived_spot_close: Dict[str, Optional[float]] = {c: None for c in panel.coins}
+    last_arrived_perp_close: Dict[str, Optional[float]] = {c: None for c in panel.coins}
+
     # Prefix hash material (strictly causal bar-by-bar ledger)
     prefix_trace: List[Dict[str, Any]] = []
 
@@ -2069,10 +2075,14 @@ def simulate_spot_basis_notices_engine(
         nav_prev_dec = nav_dec
         nav_prev_f = float(nav_prev_dec)
 
-        # BTC benchmark return on day t
+        # Strict causal arrival gate FIRST — BEFORE marks, PnL, funding, forced-close,
+        # BTC benchmark reads, or rebalance! Unarrived bars are completely invisible at decision_ts[t].
+        bar_arrived_t = panel.bar_arrival_ts(t) <= panel.bar_close_ts_ms[t]
+
+        # BTC benchmark return on day t (strictly over arrived bars only)
         btc_r = 0.0
-        if has_btc and t > 0:
-            bp0 = panel.perp_close[btc][t - 1]
+        if bar_arrived_t and has_btc:
+            bp0 = last_arrived_perp_close.get(btc)
             bp1 = panel.perp_close[btc][t]
             if _valid_px(bp0) and _valid_px(bp1):
                 btc_r = (float(bp1) - float(bp0)) / float(bp0)  # type: ignore[arg-type]
@@ -2083,7 +2093,7 @@ def simulate_spot_basis_notices_engine(
         squeeze_bp_t = _extra_margin_squeeze_bp_by_day.get(t, 0.0) if _extra_margin_squeeze_bp_by_day else 0.0
 
         # ------------------------------------------------------------------
-        # 1. Realize PnL on held positions across day `t` (decided at t - 1 - lag)
+        # 1. Realize PnL on held positions across day `t` (ONLY if bar `t` has arrived!)
         # ------------------------------------------------------------------
         s_price_ret = {s: 0.0 for s in SLEEVE_IDS}
         s_fund_ret = {s: 0.0 for s in SLEEVE_IDS}
@@ -2091,94 +2101,102 @@ def simulate_spot_basis_notices_engine(
         s_exec_ret = {s: 0.0 for s in SLEEVE_IDS}
         day_delist_pen_ret = 0.0
 
-        # Sleeve 1 realized PnL (spot leg + perp leg = basis + any carried residual unhedged leg)
-        s1_coins = sorted(set(held_s1_spot.keys()) | set(held_s1_perp.keys()))
-        s1_force_remove: List[Tuple[str, bool, bool]] = []
-        for c in s1_coins:
-            ws = held_s1_spot.get(c, 0.0)
-            wp = held_s1_perp.get(c, 0.0)
-            has_s = abs(ws) > 1e-12
-            has_p = abs(wp) > 1e-12
-            if t > 0:
-                sp0, sp1 = panel.spot_close[c][t - 1], panel.spot_close[c][t]
-                pp0, pp1 = panel.perp_close[c][t - 1], panel.perp_close[c][t]
-                spot_ok = (not has_s) or (_valid_px(sp0) and _valid_px(sp1))
-                perp_ok = (not has_p) or (_valid_px(pp0) and _valid_px(pp1))
-                if spot_ok and perp_ok:
-                    if has_s:
-                        rs = (float(sp1) - float(sp0)) / float(sp0)  # type: ignore[arg-type]
-                        s_price_ret["spot_perp_cash_and_carry"] += ws * rs + ws * basis_shock_t
-                        if ws < 0.0:
-                            b_ann = cfg.short_spot_borrow_ann_large if c in top10 else cfg.short_spot_borrow_ann_alt
-                            s_borrow_ret["spot_perp_cash_and_carry"] += (-ws) * (b_ann * bmult / DAYS_PER_YEAR)
-                    if has_p:
+        if bar_arrived_t:
+            # Sleeve 1 realized PnL (spot leg + perp leg = basis + any carried residual unhedged leg)
+            s1_coins = sorted(set(held_s1_spot.keys()) | set(held_s1_perp.keys()))
+            s1_force_remove: List[Tuple[str, bool, bool]] = []
+            for c in s1_coins:
+                ws = held_s1_spot.get(c, 0.0)
+                wp = held_s1_perp.get(c, 0.0)
+                has_s = abs(ws) > 1e-12
+                has_p = abs(wp) > 1e-12
+                if t > 0:
+                    sp0, sp1 = last_arrived_spot_close.get(c), panel.spot_close[c][t]
+                    pp0, pp1 = last_arrived_perp_close.get(c), panel.perp_close[c][t]
+                    spot_ok = (not has_s) or (_valid_px(sp0) and _valid_px(sp1))
+                    perp_ok = (not has_p) or (_valid_px(pp0) and _valid_px(pp1))
+                    if spot_ok and perp_ok:
+                        if has_s:
+                            rs = (float(sp1) - float(sp0)) / float(sp0)  # type: ignore[arg-type]
+                            s_price_ret["spot_perp_cash_and_carry"] += ws * rs + ws * basis_shock_t
+                            if ws < 0.0:
+                                b_ann = cfg.short_spot_borrow_ann_large if c in top10 else cfg.short_spot_borrow_ann_alt
+                                s_borrow_ret["spot_perp_cash_and_carry"] += (-ws) * (b_ann * bmult / DAYS_PER_YEAR)
+                        if has_p:
+                            rp = (float(pp1) - float(pp0)) / float(pp0)  # type: ignore[arg-type]
+                            s_price_ret["spot_perp_cash_and_carry"] += wp * rp
+                            fr = panel.daily_funding[c][t]
+                            if _valid_finite(fr):
+                                s_fund_ret["spot_perp_cash_and_carry"] += -wp * float(fr)  # type: ignore[arg-type]
+                        if squeeze_bp_t > 0.0:
+                            s_exec_ret["spot_perp_cash_and_carry"] += (abs(ws) + abs(wp)) * (squeeze_bp_t / BP_DIVISOR)
+                    else:
+                        # Active leg disappeared/halted on arrived bar -> force-close active legs with delist penalty
+                        pen = (abs(ws) + abs(wp)) * (cfg.delist_penalty_bp * cmult / BP_DIVISOR)
+                        s_exec_ret["spot_perp_cash_and_carry"] += pen
+                        day_delist_pen_ret += pen
+                        total_delist_force_closes += 1
+                        s1_force_remove.append((c, has_s, has_p))
+            for c, rm_s, rm_p in s1_force_remove:
+                if rm_s:
+                    held_s1_spot.pop(c, None)
+                if rm_p:
+                    held_s1_perp.pop(c, None)
+
+            # Sleeve 2 realized PnL (delisting shorts + BTC beta hedge)
+            s2_force_remove: List[str] = []
+            for c, wp in sorted(held_s2_perp.items()):
+                if t > 0:
+                    pp0, pp1 = last_arrived_perp_close.get(c), panel.perp_close[c][t]
+                    if _valid_px(pp0) and _valid_px(pp1):
                         rp = (float(pp1) - float(pp0)) / float(pp0)  # type: ignore[arg-type]
-                        s_price_ret["spot_perp_cash_and_carry"] += wp * rp
+                        s_price_ret["delisting_notice_short_event"] += wp * rp
                         fr = panel.daily_funding[c][t]
                         if _valid_finite(fr):
-                            s_fund_ret["spot_perp_cash_and_carry"] += -wp * float(fr)  # type: ignore[arg-type]
-                    if squeeze_bp_t > 0.0:
-                        s_exec_ret["spot_perp_cash_and_carry"] += (abs(ws) + abs(wp)) * (squeeze_bp_t / BP_DIVISOR)
-                else:
-                    # Active leg disappeared/halted -> force-close active legs with delist penalty
-                    pen = (abs(ws) + abs(wp)) * (cfg.delist_penalty_bp * cmult / BP_DIVISOR)
-                    s_exec_ret["spot_perp_cash_and_carry"] += pen
-                    day_delist_pen_ret += pen
-                    total_delist_force_closes += 1
-                    s1_force_remove.append((c, has_s, has_p))
-        for c, rm_s, rm_p in s1_force_remove:
-            if rm_s:
-                held_s1_spot.pop(c, None)
-            if rm_p:
-                held_s1_perp.pop(c, None)
+                            s_fund_ret["delisting_notice_short_event"] += -wp * float(fr)  # type: ignore[arg-type]
+                        if wp < 0.0 and c != btc:
+                            s_borrow_ret["delisting_notice_short_event"] += (-wp) * (
+                                cfg.delist_short_borrow_ann * bmult / DAYS_PER_YEAR
+                            )
+                        if squeeze_bp_t > 0.0:
+                            s_exec_ret["delisting_notice_short_event"] += abs(wp) * (squeeze_bp_t / BP_DIVISOR)
+                    else:
+                        pen = abs(wp) * (cfg.delist_penalty_bp * cmult / BP_DIVISOR)
+                        s_exec_ret["delisting_notice_short_event"] += pen
+                        day_delist_pen_ret += pen
+                        total_delist_force_closes += 1
+                        s2_force_remove.append(c)
+            for c in s2_force_remove:
+                held_s2_perp.pop(c, None)
 
-        # Sleeve 2 realized PnL (delisting shorts + BTC beta hedge)
-        s2_force_remove: List[str] = []
-        for c, wp in sorted(held_s2_perp.items()):
-            if t > 0:
-                pp0, pp1 = panel.perp_close[c][t - 1], panel.perp_close[c][t]
-                if _valid_px(pp0) and _valid_px(pp1):
-                    rp = (float(pp1) - float(pp0)) / float(pp0)  # type: ignore[arg-type]
-                    s_price_ret["delisting_notice_short_event"] += wp * rp
-                    fr = panel.daily_funding[c][t]
-                    if _valid_finite(fr):
-                        s_fund_ret["delisting_notice_short_event"] += -wp * float(fr)  # type: ignore[arg-type]
-                    if wp < 0.0 and c != btc:
-                        s_borrow_ret["delisting_notice_short_event"] += (-wp) * (
-                            cfg.delist_short_borrow_ann * bmult / DAYS_PER_YEAR
-                        )
-                    if squeeze_bp_t > 0.0:
-                        s_exec_ret["delisting_notice_short_event"] += abs(wp) * (squeeze_bp_t / BP_DIVISOR)
-                else:
-                    pen = abs(wp) * (cfg.delist_penalty_bp * cmult / BP_DIVISOR)
-                    s_exec_ret["delisting_notice_short_event"] += pen
-                    day_delist_pen_ret += pen
-                    total_delist_force_closes += 1
-                    s2_force_remove.append(c)
-        for c in s2_force_remove:
-            held_s2_perp.pop(c, None)
+            # Sleeve 3 realized PnL (listing & leverage-tier events + BTC beta hedge)
+            s3_force_remove: List[str] = []
+            for c, wp in sorted(held_s3_perp.items()):
+                if t > 0:
+                    pp0, pp1 = last_arrived_perp_close.get(c), panel.perp_close[c][t]
+                    if _valid_px(pp0) and _valid_px(pp1):
+                        rp = (float(pp1) - float(pp0)) / float(pp0)  # type: ignore[arg-type]
+                        s_price_ret["listing_leverage_tier_event"] += wp * rp
+                        fr = panel.daily_funding[c][t]
+                        if _valid_finite(fr):
+                            s_fund_ret["listing_leverage_tier_event"] += -wp * float(fr)  # type: ignore[arg-type]
+                        if squeeze_bp_t > 0.0:
+                            s_exec_ret["listing_leverage_tier_event"] += abs(wp) * (squeeze_bp_t / BP_DIVISOR)
+                    else:
+                        pen = abs(wp) * (cfg.delist_penalty_bp * cmult / BP_DIVISOR)
+                        s_exec_ret["listing_leverage_tier_event"] += pen
+                        day_delist_pen_ret += pen
+                        total_delist_force_closes += 1
+                        s3_force_remove.append(c)
+            for c in s3_force_remove:
+                held_s3_perp.pop(c, None)
 
-        # Sleeve 3 realized PnL (listing & leverage-tier events + BTC beta hedge)
-        s3_force_remove: List[str] = []
-        for c, wp in sorted(held_s3_perp.items()):
-            if t > 0:
-                pp0, pp1 = panel.perp_close[c][t - 1], panel.perp_close[c][t]
-                if _valid_px(pp0) and _valid_px(pp1):
-                    rp = (float(pp1) - float(pp0)) / float(pp0)  # type: ignore[arg-type]
-                    s_price_ret["listing_leverage_tier_event"] += wp * rp
-                    fr = panel.daily_funding[c][t]
-                    if _valid_finite(fr):
-                        s_fund_ret["listing_leverage_tier_event"] += -wp * float(fr)  # type: ignore[arg-type]
-                    if squeeze_bp_t > 0.0:
-                        s_exec_ret["listing_leverage_tier_event"] += abs(wp) * (squeeze_bp_t / BP_DIVISOR)
-                else:
-                    pen = abs(wp) * (cfg.delist_penalty_bp * cmult / BP_DIVISOR)
-                    s_exec_ret["listing_leverage_tier_event"] += pen
-                    day_delist_pen_ret += pen
-                    total_delist_force_closes += 1
-                    s3_force_remove.append(c)
-        for c in s3_force_remove:
-            held_s3_perp.pop(c, None)
+            # Advance causal last-arrived price memory strictly on arrived bars only
+            for c in panel.coins:
+                sp_cur = panel.spot_close[c][t]
+                pp_cur = panel.perp_close[c][t]
+                last_arrived_spot_close[c] = float(sp_cur) if _valid_px(sp_cur) else None
+                last_arrived_perp_close[c] = float(pp_cur) if _valid_px(pp_cur) else None
 
         # Record held gross exposure during day `t`
         g1 = math.fsum(abs(v) for v in held_s1_spot.values()) + math.fsum(abs(v) for v in held_s1_perp.values())
@@ -2210,7 +2228,6 @@ def simulate_spot_basis_notices_engine(
         # 2. Execute end-of-day `t` rebalance toward target[t - lag]
         #    (becomes held[t + 1]; crossing fees & spread charged at bar `t` close)
         # ------------------------------------------------------------------
-        bar_arrived_t = panel.bar_arrival_ts(t) <= panel.bar_close_ts_ms[t]
         src_idx = t - lag
         if not bar_arrived_t or not targets["freshness_ok"]:
             # Fail closed: unarrived or stale bar CANNOT drive a fill at decision_ts_ms[t].

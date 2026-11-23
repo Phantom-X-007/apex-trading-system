@@ -220,22 +220,38 @@ VENUE_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-VERTICAL_PRIMARY_VENUE: Mapping[str, str] = {
-    "CRYPTO_PERPS": "hyperliquid_cex",
-    "SPOT_BASIS_EVENTS": "binance_spot_perp",
-    "MT5_MACRO_FX": "ic_markets_mt5",
-    "HIP3_BUILDER": "hip3_builder",
-    "MEME_UNLOCKS": "hyperliquid_cex",
-    "OPTIONS_DEFI_MM_PRED": "deribit_defi_mm",
-}
-
 VENUE_COLLATERAL_SHARES: Mapping[str, float] = {
-    "hyperliquid_cex": 0.30,
-    "binance_spot_perp": 0.30,
-    "ic_markets_mt5": 0.32,
-    "hip3_builder": 0.18,
-    "deribit_defi_mm": 0.32,
+    "hyperliquid_perp": 0.22,
+    "binance_cex": 0.22,
+    "okx_bybit_cex": 0.12,
+    "ic_markets_mt5": 0.22,
+    "deribit_defi_pred": 0.14,
+    "hip3_builder": 0.08,
 }
+assert abs(sum(VENUE_COLLATERAL_SHARES.values()) - 1.0) <= 1e-12
+
+
+def _sleeve_venue_exposures(sleeve: "OmniSleeveSeries") -> Dict[str, float]:
+    """Explicit per-sleeve standalone venue margin exposure split (sum >= 1.0, zero hidden venue legs)."""
+    sid = sleeve.sleeve_id.lower()
+    vert = sleeve.vertical
+    if vert == "MT5_MACRO_FX":
+        return {"ic_markets_mt5": 1.0}
+    if vert == "HIP3_BUILDER":
+        return {"hip3_builder": 1.0}
+    if vert == "SPOT_BASIS_EVENTS":
+        # Cash-and-carry spot + perp spans Binance CEX (spot/perp) & OKX/Bybit CEX
+        return {"binance_cex": 0.65, "okx_bybit_cex": 0.35}
+    if vert == "MEME_UNLOCKS":
+        return {"hyperliquid_perp": 1.0}
+    if vert == "OPTIONS_DEFI_MM_PRED":
+        if sleeve.hl_only_eligible:
+            return {"hyperliquid_perp": 1.0}
+        return {"deribit_defi_pred": 1.0}
+    # CRYPTO_PERPS
+    if "unified_all_cex" in sid or not sleeve.hl_only_eligible:
+        return {"hyperliquid_perp": 0.40, "binance_cex": 0.35, "okx_bybit_cex": 0.25}
+    return {"hyperliquid_perp": 1.0}
 
 
 # ---------------------------------------------------------------------------
@@ -794,17 +810,20 @@ def compute_cscv_pbo(candidate_returns: Mapping[str, Sequence[float]], n_blocks:
         if len(best_tied) > 1:
             tied_splits += 1
         w_bars: List[float] = []
+        split_overfit = 0.0
         for bk in best_tied:
             v_oos = oos_sr[bk]
             lt = sum(1 for k in keys if oos_sr[k] < v_oos - 1e-12)
             eq = sum(1 for k in keys if abs(oos_sr[k] - v_oos) <= 1e-12)
             midrank = lt + 0.5 * (eq + 1.0)
-            w_bars.append(midrank / (len(keys) + 1.0))
+            w_i = midrank / (len(keys) + 1.0)
+            w_bars.append(w_i)
+            if w_i < 0.5 - 1e-12:
+                split_overfit += 1.0
+            elif abs(w_i - 0.5) <= 1e-12:
+                split_overfit += 0.5
+        overfit_weight += split_overfit / len(w_bars)
         w_bar = sum(w_bars) / len(w_bars)
-        if w_bar < 0.5 - 1e-12:
-            overfit_weight += 1.0
-        elif abs(w_bar - 0.5) <= 1e-12:
-            overfit_weight += 0.5
         logits.append(math.log(max(1e-9, w_bar) / max(1e-9, 1.0 - w_bar)))
     logits.sort()
     med = logits[len(logits) // 2] if logits else 0.0
@@ -863,6 +882,7 @@ def simulate_omni_market_stack(
     insolvent = False
 
     prev_scaled_weights: Dict[str, float] = {}
+    pending_stale_exit: set[str] = set()
     unit_port_ret_hist: List[float] = []
     btc_ret_hist: List[float] = []
 
@@ -943,12 +963,23 @@ def simulate_omni_market_stack(
             regime = "CALM_CARRY"
         daily_regimes.append(regime)
 
-        # 2. Identify active sleeves (carrying cleanly across <= 4d weekend/holiday closures — ZERO weekend liquidation churn!)
+        # 2. Identify active tradable sleeves (NEVER open from flat on a missing/None bar;
+        # held sleeves on closed/missing bars carry unchanged with 0 turnover and queue exit if stale!)
         active_ids: List[str] = []
         vol_scale_map: Dict[str, float] = {}
         for sl in eligible_sleeves:
             sid = sl.sleeve_id
-            if sleeve_missing_streak[sid] > cfg.max_closed_carry_days:
+            rv_t_now = _safe_r(sl.daily_returns[t])
+            pw_now = prev_scaled_weights.get(sid, 0.0)
+            if rv_t_now is None:
+                if pw_now > 1e-12 and sleeve_missing_streak[sid] > cfg.max_closed_carry_days:
+                    pending_stale_exit.add(sid)
+                    unresolved_mark_bars += 1
+                # Missing bar is strictly non-tradable today (cannot open from flat; carried below if held)
+                continue
+            if sid in pending_stale_exit:
+                # First observed executable mark after prolonged stale gap -> force clean exit!
+                pending_stale_exit.discard(sid)
                 continue
             hist = sleeve_raw_hist[sid]
             if len(hist) < 15:
@@ -966,7 +997,7 @@ def simulate_omni_market_stack(
 
         daily_active_sleeves.append(len(active_ids))
 
-        # 3. Causal Wave 14 Bandit + Positive-Edge Quarantine + Wave 16B C283 Hard Polytope Caps
+        # 3. Causal Wave 14 Bandit + Strict Positive-Edge Quarantine + Wave 16B C283 Hard Polytope Caps
         if not active_ids:
             w_alloc: Dict[str, float] = {}
             corr_now: Dict[Tuple[str, str], float] = {}
@@ -998,12 +1029,13 @@ def simulate_omni_market_stack(
                 elif regime == "CALM_CARRY":
                     if sl.vertical in ("SPOT_BASIS_EVENTS", "OPTIONS_DEFI_MM_PRED", "HIP3_BUILDER"):
                         bw *= 1.15
-                # Strictly causal positive-edge gate on trailing 90d realized net Sharpe (<= t)
+                # Strictly causal positive-edge gate active from first eligibility bar (>=15);
+                # rejects SR <= cold_sharpe_cutoff (including exact SR == 0.0!)
                 h90 = sleeve_raw_hist[sid][-90:]
-                if len(h90) >= 30:
+                if len(h90) >= 15:
                     m90, s90 = _mean_std(h90)
                     sr90 = (m90 / s90 * SQRT_365) if s90 > 1e-12 else 0.0
-                    if sr90 < cfg.cold_sharpe_cutoff:
+                    if sr90 <= cfg.cold_sharpe_cutoff + 1e-12:
                         bw = cfg.cold_floor_weight
                     else:
                         bw *= max(0.20, min(3.0, 0.35 + sr90))
@@ -1060,21 +1092,19 @@ def simulate_omni_market_stack(
 
         # Apply sticky rebalance deadband ONLY to same-side risk INCREASES (nw > pw > 0)!
         # NEVER suppresses exits (nw == 0) or requested risk reductions (nw < pw)!
-        # On weekend/holiday closed bars (rv_t is None while held), carry pw unchanged with zero churn!
+        # On missing/closed bars (rv_t is None): flat stays 0.0 (never opens), held carries pw unchanged with 0 turnover!
         final_scaled: Dict[str, float] = {}
+        carried_missing: set[str] = set()
         for sid in set(target_scaled.keys()) | set(prev_scaled_weights.keys()):
             nw = target_scaled.get(sid, 0.0)
             pw = prev_scaled_weights.get(sid, 0.0)
-            is_closed_carry = (
-                sid in sleeve_map
-                and _safe_r(sleeve_map[sid].daily_returns[t]) is None
-                and sleeve_missing_streak[sid] <= cfg.max_closed_carry_days
-                and pw > 0.0
-                and nw > 0.0
-            )
-            if is_closed_carry:
-                final_scaled[sid] = pw
-            elif nw <= 1e-6:
+            is_missing_today = (sid in sleeve_map) and (_safe_r(sleeve_map[sid].daily_returns[t]) is None)
+            if is_missing_today:
+                if pw > 1e-12:
+                    final_scaled[sid] = pw
+                    carried_missing.add(sid)
+                continue  # Flat stays flat (0.0); held carries unchanged with zero fake turnover!
+            if nw <= 1e-6:
                 continue  # Exit executes immediately!
             elif pw > 0.0 and nw < pw:
                 final_scaled[sid] = nw  # Requested reduction executes immediately!
@@ -1083,49 +1113,133 @@ def simulate_omni_market_stack(
             else:
                 final_scaled[sid] = nw
 
-        # Re-enforce HARD final concentration caps (single sleeve, vertical & standalone per-venue margin!)
+        # Re-enforce HARD final concentration caps (single sleeve, C283 clone cluster, vertical & standalone per-venue margin!)
+        # Note: sleeves carried on a closed/missing market bar cannot be traded today, so cap adjustments scale tradable sleeves first.
         if cfg.use_c283_clone_guard and final_scaled:
             hard_sleeve_gross = cfg.max_single_sleeve_weight * max_allowed_gross
+            hard_cluster_gross = cfg.max_cluster_weight * max_allowed_gross
             hard_vert_gross = cfg.max_vertical_weight * max_allowed_gross
+
             for sid in list(final_scaled.keys()):
-                if final_scaled[sid] > hard_sleeve_gross:
+                if sid not in carried_missing and final_scaled[sid] > hard_sleeve_gross:
                     final_scaled[sid] = hard_sleeve_gross
+
+            # Re-enforce C283 correlated clone-cluster cap post vol-scaling!
+            fs_keys = sorted(final_scaled.keys())
+            if len(fs_keys) >= 2:
+                parent_fs = {k: k for k in fs_keys}
+
+                def _find_fs(x: str) -> str:
+                    while parent_fs[x] != x:
+                        parent_fs[x] = parent_fs[parent_fs[x]]
+                        x = parent_fs[x]
+                    return x
+
+                for i_k, ki in enumerate(fs_keys):
+                    hi = sleeve_raw_hist.get(ki, [])[-90:]
+                    for j_k in range(i_k + 1, len(fs_keys)):
+                        kj = fs_keys[j_k]
+                        hj = sleeve_raw_hist.get(kj, [])[-90:]
+                        m_len = min(len(hi), len(hj))
+                        if m_len < 20:
+                            continue
+                        xi, xj = hi[-m_len:], hj[-m_len:]
+                        m1, s1 = _mean_std(xi)
+                        m2, s2 = _mean_std(xj)
+                        if s1 < 1e-12 or s2 < 1e-12:
+                            continue
+                        cov = sum((a - m1) * (b - m2) for a, b in zip(xi, xj)) / (m_len - 1)
+                        rho = max(-0.99, min(0.99, cov / (s1 * s2)))
+                        if rho >= cfg.clone_corr_threshold:
+                            ri, rj = _find_fs(ki), _find_fs(kj)
+                            if ri != rj:
+                                if ri < rj:
+                                    parent_fs[rj] = ri
+                                else:
+                                    parent_fs[ri] = rj
+
+                fs_clusters: Dict[str, List[str]] = {}
+                for k in fs_keys:
+                    fs_clusters.setdefault(_find_fs(k), []).append(k)
+                for members in fs_clusters.values():
+                    cg = sum(abs(final_scaled[k]) for k in members)
+                    if cg > hard_cluster_gross + 1e-12:
+                        fixed_g = sum(abs(final_scaled[k]) for k in members if k in carried_missing)
+                        trad_members = [k for k in members if k not in carried_missing]
+                        trad_g = sum(abs(final_scaled[k]) for k in trad_members)
+                        if trad_g > 1e-12:
+                            avail_g = max(0.0, hard_cluster_gross - fixed_g)
+                            sc_c = min(1.0, avail_g / trad_g)
+                            for k in trad_members:
+                                final_scaled[k] *= sc_c
+
             vert_totals: Dict[str, float] = {}
             for sid, sw in final_scaled.items():
                 v = vertical_of[sid]
                 vert_totals[v] = vert_totals.get(v, 0.0) + sw
             for v, vt in vert_totals.items():
-                if vt > hard_vert_gross and vt > 1e-12:
-                    sc_v = hard_vert_gross / vt
-                    for sid in list(final_scaled.keys()):
-                        if vertical_of[sid] == v:
+                if vt > hard_vert_gross + 1e-12 and vt > 1e-12:
+                    fixed_v = sum(abs(final_scaled[sid]) for sid in final_scaled if vertical_of[sid] == v and sid in carried_missing)
+                    trad_v_sids = [sid for sid in final_scaled if vertical_of[sid] == v and sid not in carried_missing]
+                    trad_v = sum(abs(final_scaled[sid]) for sid in trad_v_sids)
+                    if trad_v > 1e-12:
+                        sc_v = min(1.0, max(0.0, hard_vert_gross - fixed_v) / trad_v)
+                        for sid in trad_v_sids:
                             final_scaled[sid] *= sc_v
 
-        # Standalone Per-Venue Margin Cap in ALL_EXCHANGES_OMNI_SEPARATE_MARGIN (ZERO cross-venue netting!)
+        # Standalone Per-Venue Margin Cap in ALL_EXCHANGES_OMNI_SEPARATE_MARGIN
+        # Strictly sums collateral shares to 100% (1.00) with explicit multi-venue exposure accounting!
         max_venue_util = 0.0
         if cfg.venue_mode == VENUE_MODE_OMNI_SEPARATE and final_scaled:
-            venue_gross: Dict[str, float] = {}
+            venue_splits = {sid: _sleeve_venue_exposures(sleeve_map[sid]) for sid in final_scaled}
+            for _ in range(8):
+                venue_gross: Dict[str, float] = {}
+                for sid, sw in final_scaled.items():
+                    for vb, frac in venue_splits[sid].items():
+                        venue_gross[vb] = venue_gross.get(vb, 0.0) + abs(sw) * frac
+                breached = False
+                for vb, vg in venue_gross.items():
+                    v_share = VENUE_COLLATERAL_SHARES.get(vb, 0.08)
+                    v_max_gross = (v_share * float(vspec["max_margin_util"])) / max(0.01, margin_per_gross)
+                    if vg > v_max_gross + 1e-12:
+                        fixed_vb = sum(
+                            abs(final_scaled[sid]) * venue_splits[sid].get(vb, 0.0)
+                            for sid in final_scaled
+                            if sid in carried_missing
+                        )
+                        trad_vb = sum(
+                            abs(final_scaled[sid]) * venue_splits[sid].get(vb, 0.0)
+                            for sid in final_scaled
+                            if sid not in carried_missing
+                        )
+                        if trad_vb > 1e-12:
+                            sc_vb = min(1.0, max(0.0, v_max_gross - fixed_vb) / trad_vb)
+                            for sid in list(final_scaled.keys()):
+                                if sid not in carried_missing and venue_splits[sid].get(vb, 0.0) > 0.0:
+                                    final_scaled[sid] *= sc_vb
+                            breached = True
+                if not breached:
+                    break
+            final_venue_gross: Dict[str, float] = {}
             for sid, sw in final_scaled.items():
-                v_bucket = VERTICAL_PRIMARY_VENUE.get(vertical_of[sid], "hyperliquid_cex")
-                venue_gross[v_bucket] = venue_gross.get(v_bucket, 0.0) + abs(sw)
-            for v_bucket, vg in venue_gross.items():
-                v_share = VENUE_COLLATERAL_SHARES.get(v_bucket, 0.25)
-                v_max_gross = (v_share * float(vspec["max_margin_util"])) / max(0.01, margin_per_gross)
-                if vg > v_max_gross and vg > 1e-12:
-                    sc_vb = v_max_gross / vg
-                    for sid in list(final_scaled.keys()):
-                        if VERTICAL_PRIMARY_VENUE.get(vertical_of[sid], "hyperliquid_cex") == v_bucket:
-                            final_scaled[sid] *= sc_vb
-                    vg = v_max_gross
+                for vb, frac in venue_splits[sid].items():
+                    final_venue_gross[vb] = final_venue_gross.get(vb, 0.0) + abs(sw) * frac
+            for vb, vg in final_venue_gross.items():
+                v_share = VENUE_COLLATERAL_SHARES.get(vb, 0.08)
                 v_util = min(1.0, (vg * margin_per_gross) / max(0.05, v_share))
                 if v_util > max_venue_util:
                     max_venue_util = v_util
 
         actual_gross = sum(abs(v) for v in final_scaled.values())
-        if actual_gross > max_allowed_gross and actual_gross > 1e-12:
-            sh = max_allowed_gross / actual_gross
-            final_scaled = {sid: v * sh for sid, v in final_scaled.items()}
-            actual_gross = max_allowed_gross
+        if actual_gross > max_allowed_gross + 1e-12 and actual_gross > 1e-12:
+            fixed_tot = sum(abs(final_scaled[sid]) for sid in final_scaled if sid in carried_missing)
+            trad_tot = sum(abs(final_scaled[sid]) for sid in final_scaled if sid not in carried_missing)
+            if trad_tot > 1e-12:
+                sh = min(1.0, max(0.0, max_allowed_gross - fixed_tot) / trad_tot)
+                for sid in list(final_scaled.keys()):
+                    if sid not in carried_missing:
+                        final_scaled[sid] *= sh
+            actual_gross = sum(abs(v) for v in final_scaled.values())
 
         margin_util = min(1.0, actual_gross * margin_per_gross)
         max_venue_util = max(max_venue_util, margin_util)
@@ -1139,7 +1253,7 @@ def simulate_omni_market_stack(
             for sid in set(final_scaled.keys()) | set(prev_scaled_weights.keys())
         )
         daily_turnover.append(to_day)
-        hc_fric_mult = 1.0 + 1.5 * max(0.0, 1.0 - cfg.live_haircut_mult)
+        hc_fric_mult = 1.0 + max(0.0, 1.0 - cfg.live_haircut_mult)
         rebal_cost_frac = to_day * (float(vspec["rebal_friction_bp"]) * cfg.cost_mult * hc_fric_mult / 10_000.0)
 
         # 5. Realize Day t+1 Sleeve Returns (Strictly Out-Of-Sample Next Bar)
@@ -1150,21 +1264,21 @@ def simulate_omni_market_stack(
             sl = sleeve_map[sid]
             r_next = _safe_r(sl.daily_returns[t + 1])
             if r_next is None:
-                # Weekend/holiday closed bar earns 0.0; multi-day unexplained missing mark is flagged!
-                if sleeve_missing_streak[sid] >= 3:
-                    unresolved_mark_bars += 1
                 r_next = 0.0
             else:
                 if cfg.cost_mult > 1.0:
-                    extra_drag = (cfg.cost_mult - 1.0) * 0.00018
+                    # Additional underlying sleeve churn stress (0.4 bp/day on held gross per +1.0x cost_mult,
+                    # in addition to full cost_mult scaling of portfolio rebalance friction above)
+                    extra_drag = (cfg.cost_mult - 1.0) * 0.00004
                     r_next = r_next - extra_drag
                 if cfg.live_haircut_mult < 1.0:
-                    # Causal positive-drift haircut (removes (1-mult) of causal trailing positive mean ONLY,
-                    # preserving full daily variance & drawdowns without asymmetric noise truncation!)
+                    # Causal positive-drift haircut applied ONLY to sleeves with genuine positive trailing edge
+                    # (sr60 > 0.25), preserving full daily variance without Jensen-inequality drag on zero-mean noise!
                     h60 = sleeve_raw_hist[sid][-60:]
-                    if len(h60) >= 15:
-                        mu60, _ = _mean_std(h60)
-                        if mu60 > 0.0:
+                    if len(h60) >= 20:
+                        mu60, sd60 = _mean_std(h60)
+                        sr60 = (mu60 / sd60 * SQRT_365) if sd60 > 1e-12 else 0.0
+                        if mu60 > 0.0 and sr60 > 0.25:
                             r_next = r_next - (1.0 - cfg.live_haircut_mult) * mu60
 
             sl_pnl_d = _dec_cents(nav_f * sw * r_next)
@@ -2241,9 +2355,18 @@ def load_omni_real_panel_from_disk(
         subs10_mt5 = _extract_subsleeves(s10_mt5, len(d10))
         added10 = False
         if "founder_superatr_refined_gold" in subs10_mt5:
+            g_audit = s10_mt5.get("gold_execution_audit") or {}
+            g_prov = str(g_audit.get("gold_tape_provenance") or "")
+            g_is_proxy = bool(g_audit.get("gold_tape_is_proxy", True))
+            if not g_is_proxy and g_prov == "MT5_XAUUSD_NATIVE":
+                mt5_gold_label = "Founder SuperATR Refined Gold (IC Markets MT5 XAUUSD 2bp)"
+            elif g_prov == "MIXED_PROXY_THEN_XAUUSD":
+                mt5_gold_label = "Founder SuperATR Gold (PAXG Proxy -> MT5 XAUUSD 2bp)"
+            else:
+                mt5_gold_label = "Founder SuperATR Gold (PAXG Proxy · MT5 2bp Fee Model)"
             if _add_sleeve(
                 "founder_superatr_gold_mt5_2bp",
-                "Founder SuperATR Refined Gold (IC Markets MT5 2bp)",
+                mt5_gold_label,
                 "founder_chassis_gold_stable_arb_engine",
                 "MT5_MACRO_FX",
                 False,

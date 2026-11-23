@@ -2049,57 +2049,68 @@ def _gold_oneway_bp_for_mode(mode: str) -> float:
     return HL_GOLD_PERP_RT_BP / 2.0
 
 
-def _resolve_gold_tape_for_mode(
-    panel: FounderChassisPanel,
+def _select_gold_bar_causal(
+    bar: FounderChassisDayBar,
     mode: str,
-) -> Tuple[bool, Optional[str], bool]:
-    """Resolve ``(use_mt5_field, gold_data_source_symbol, gold_tape_is_proxy)`` for a gold venue mode.
+    native_seen: bool,
+) -> Tuple[Optional[AssetBar], bool, bool]:
+    """Strictly causal bar-by-bar gold tape selector (ZERO future-panel scanning).
 
-    - ``mt5_raw_2bp`` uses dedicated ``bar.mt5_gold_bar`` (real MT5 ``XAUUSD``) whenever present;
-      otherwise falls back to ``bar.gold_bar`` and explicitly tags ``gold_tape_is_proxy = True``
-      whenever the source symbol is not ``XAUUSD``.
-    - ``hl_perp_10bp`` (and ``zero_commission_ref``) uses ``bar.gold_bar`` (native ``PAXG``);
-      whenever ``gold_bar`` comes from a non-PAXG proxy (e.g. ``GLD`` or ``XAUUSD``), explicitly
-      tags ``gold_tape_is_proxy = True``.
+    Returns ``(selected_bar, next_native_seen, is_native_bar)``:
+      - ``mt5_raw_2bp``: uses dedicated ``bar.mt5_gold_bar`` (real MT5 ``XAUUSD``) on bar ``t``
+        whenever present; once native MT5 gold has appeared (``native_seen=True``), weekend/holiday
+        ``None`` bars stay ``None`` (never bouncing back to 24/7 crypto ``PAXG``). Before native
+        MT5 gold ever appears, falls back causally to ``bar.gold_bar`` (explicitly tagged as proxy),
+        never rewriting or dropping earlier proxy bars if native ``XAUUSD`` starts later.
+      - ``hl_perp_10bp`` / ``zero_commission_ref``: uses ``bar.gold_bar`` (native ``PAXG``) when
+        present; falls back causally to ``bar.mt5_gold_bar`` only if ``bar.gold_bar`` has never
+        appeared yet.
     """
-    manifest = panel.source_manifest or {}
-    manifest_mt5_sym = manifest.get("mt5_gold_source_symbol")
-    manifest_hl_sym = manifest.get("hl_gold_source_symbol")
-
-    mt5_first_sym: Optional[str] = None
-    hl_first_sym: Optional[str] = None
-    for b in panel.bars:
-        if mt5_first_sym is None and _is_valid_asset_bar(b.mt5_gold_bar):
-            assert b.mt5_gold_bar is not None
-            mt5_first_sym = b.mt5_gold_bar.symbol
-        if hl_first_sym is None and _is_valid_asset_bar(b.gold_bar):
-            assert b.gold_bar is not None
-            hl_first_sym = b.gold_bar.symbol
-        if mt5_first_sym is not None and hl_first_sym is not None:
-            break
-
     if mode == "mt5_raw_2bp":
-        if manifest_mt5_sym == "XAUUSD" or mt5_first_sym is not None:
-            src = mt5_first_sym or str(manifest_mt5_sym)
-            return True, src, (src.upper() != "XAUUSD")
-        if hl_first_sym is not None:
-            return False, hl_first_sym, (hl_first_sym.upper() != "XAUUSD")
-        if manifest_hl_sym is not None:
-            src = str(manifest_hl_sym)
-            return False, src, (src.upper() != "XAUUSD")
-        return False, None, True
+        if bar.mt5_gold_bar is not None:
+            is_valid = _is_valid_asset_bar(bar.mt5_gold_bar)
+            is_native = is_valid and (bar.mt5_gold_bar.symbol.upper() == "XAUUSD")
+            return bar.mt5_gold_bar, (native_seen or is_valid), is_native
+        if native_seen:
+            return None, True, False
+        if bar.gold_bar is not None:
+            is_valid = _is_valid_asset_bar(bar.gold_bar)
+            is_native = is_valid and (bar.gold_bar.symbol.upper() == "XAUUSD")
+            return bar.gold_bar, (native_seen or is_native), is_native
+        return None, native_seen, False
 
-    # hl_perp_10bp or zero_commission_ref
-    if hl_first_sym is not None:
-        is_native_hl = hl_first_sym.upper() in ("PAXG", "PAXGUSDT")
-        return False, hl_first_sym, (not is_native_hl)
-    if manifest_hl_sym is not None:
-        src = str(manifest_hl_sym)
-        is_native_hl = src.upper() in ("PAXG", "PAXGUSDT")
-        return False, src, (not is_native_hl)
-    if mt5_first_sym is not None:
-        return True, mt5_first_sym, True
-    return False, None, True
+    # hl_perp_10bp or zero_commission_ref: strictly use dedicated HL/PAXG gold_bar (never cross-contaminate with MT5 XAUUSD)
+    if bar.gold_bar is not None:
+        is_valid = _is_valid_asset_bar(bar.gold_bar)
+        is_native = is_valid and (bar.gold_bar.symbol.upper() in ("PAXG", "PAXGUSDT"))
+        return bar.gold_bar, (native_seen or is_valid), is_native
+    return None, native_seen, False
+
+
+def _classify_gold_tape_provenance(
+    mode: str,
+    native_bars: int,
+    proxy_bars: int,
+) -> Tuple[str, bool, bool]:
+    """Classify ``(gold_tape_provenance, gold_proxy_fallback_used, gold_tape_is_proxy)`` strictly
+    from observed bars processed during the run (never from future lookahead).
+    """
+    if mode == "mt5_raw_2bp":
+        if native_bars > 0 and proxy_bars == 0:
+            return "MT5_XAUUSD_NATIVE", False, False
+        if native_bars > 0 and proxy_bars > 0:
+            return "MIXED_PROXY_THEN_XAUUSD", True, True
+        if proxy_bars > 0:
+            return "CRYPTO_PAXG_PROXY_ONLY", True, True
+        return "CRYPTO_PAXG_PROXY_ONLY", False, True
+
+    if native_bars > 0 and proxy_bars == 0:
+        return "HL_PAXG_NATIVE", False, False
+    if native_bars > 0 and proxy_bars > 0:
+        return "MIXED_PROXY_AND_PAXG", True, True
+    if proxy_bars > 0:
+        return "GOLD_PROXY_ONLY", True, True
+    return "NO_GOLD_DATA", False, True
 
 
 def _simulate_gold_venue_comparison(
@@ -2119,13 +2130,15 @@ def _simulate_gold_venue_comparison(
         g_state = _GoldSuperAtrRefinedState(cfg)
         oneway_bp = _gold_oneway_bp_for_mode(mode_key)
         eff_oneway_frac = (cfg.cost_mult * oneway_bp) / BP_DIVISOR
-        use_mt5_field, resolved_src_sym, tape_is_proxy = _resolve_gold_tape_for_mode(panel, mode_key)
 
         held_w = 0.0
         pending_target_w = 0.0
         prev_close = 0.0
         prev_symbol: Optional[str] = None
         seen_symbols: List[str] = []
+        native_seen = False
+        native_bars_count = 0
+        proxy_bars_count = 0
         nav = cap0
         daily_rets: List[float] = []
         tot_cost_usd = _DEC_ZERO.quantize(_DEC_CENT)
@@ -2138,11 +2151,11 @@ def _simulate_gold_venue_comparison(
         for bar in panel.bars:
             ok_ts, _ = _validate_day_bar(bar, prev_open_ts, cfg)
             prev_open_ts = bar.open_ts_ms
-            gb = bar.mt5_gold_bar if use_mt5_field else bar.gold_bar
             if not ok_ts:
                 daily_rets.append(0.0)
                 pending_target_w = 0.0
                 continue
+            gb, native_seen, is_native_bar = _select_gold_bar_causal(bar, mode_key, native_seen)
             if gb is None:
                 # Venue closed (e.g. MT5 weekend closure): no cross-instrument fallback, no return
                 daily_rets.append(0.0)
@@ -2151,6 +2164,10 @@ def _simulate_gold_venue_comparison(
                 daily_rets.append(0.0)
                 pending_target_w = 0.0
                 continue
+            if is_native_bar:
+                native_bars_count += 1
+            else:
+                proxy_bars_count += 1
             nav_f = float(nav)
             if not seen_symbols or seen_symbols[-1] != gb.symbol:
                 seen_symbols.append(gb.symbol)
@@ -2235,8 +2252,11 @@ def _simulate_gold_venue_comparison(
             prev_symbol = gb.symbol
 
         metrics = compute_return_metrics(daily_rets, periods_per_year=DAYS_PER_YEAR)
+        tape_prov, proxy_fallback_used, tape_is_proxy = _classify_gold_tape_provenance(
+            mode_key, native_bars_count, proxy_bars_count
+        )
         src_sym_out = seen_symbols[0] if len(set(seen_symbols)) == 1 else (
-            ",".join(dict.fromkeys(seen_symbols)) if seen_symbols else resolved_src_sym
+            ",".join(dict.fromkeys(seen_symbols)) if seen_symbols else None
         )
         out[label] = {
             "round_trip_bp": _clean_float(2.0 * oneway_bp * cfg.cost_mult, 4),
@@ -2244,6 +2264,10 @@ def _simulate_gold_venue_comparison(
             "fee_schedule_verified": False,
             "gold_data_source_symbol": src_sym_out,
             "gold_tape_is_proxy": bool(tape_is_proxy),
+            "gold_tape_provenance": tape_prov,
+            "gold_proxy_fallback_used": bool(proxy_fallback_used),
+            "native_gold_bars": int(native_bars_count),
+            "proxy_gold_bars": int(proxy_bars_count),
             "instrument_switches_count": int(g_state.instrument_switches_count),
             "trades": trades,
             "stop_exits": g_state.stop_exits_count,
@@ -2274,6 +2298,8 @@ def _simulate_gold_venue_comparison(
         "hl_gold_data_source_symbol": hl_m["gold_data_source_symbol"],
         "mt5_gold_tape_is_proxy": bool(mt5_m["gold_tape_is_proxy"]),
         "hl_gold_tape_is_proxy": bool(hl_m["gold_tape_is_proxy"]),
+        "mt5_gold_tape_provenance": mt5_m["gold_tape_provenance"],
+        "mt5_gold_proxy_fallback_used": bool(mt5_m["gold_proxy_fallback_used"]),
         "shared_proxy_tape_used": bool(mt5_m["gold_tape_is_proxy"] or hl_m["gold_tape_is_proxy"]),
     }
     return out
@@ -2328,9 +2354,6 @@ def simulate_founder_chassis_engine(
 
     gold_oneway_bp = _gold_oneway_bp_for_mode(cfg.gold_venue_mode)
     use_mt5_gold_swap = cfg.gold_venue_mode == "mt5_raw_2bp"
-    use_mt5_gold_field, resolved_gold_src_sym, gold_tape_is_proxy = _resolve_gold_tape_for_mode(
-        panel, cfg.gold_venue_mode
-    )
 
     # Held portfolio-level weights per sleeve (already scaled by sleeve capital budget)
     held_gold_w: float = 0.0
@@ -2338,6 +2361,9 @@ def simulate_founder_chassis_engine(
     prev_gold_close: float = 0.0
     prev_gold_symbol: Optional[str] = None
     observed_gold_symbols: List[str] = []
+    gold_native_seen: bool = False
+    gold_native_bars: int = 0
+    gold_proxy_bars: int = 0
 
     held_trend_w: Dict[str, float] = {}
     pending_trend_w: Dict[str, float] = {}
@@ -2437,10 +2463,16 @@ def simulate_founder_chassis_engine(
         # ------------------------------------------------------------------
         # SLEEVE 1: Founder SuperATR + Refined Gold (Gold PAXG / GLD / XAUUSD)
         # ------------------------------------------------------------------
-        gb = bar.mt5_gold_bar if use_mt5_gold_field else bar.gold_bar
+        gb, gold_native_seen, is_native_gold_bar = _select_gold_bar_causal(
+            bar, cfg.gold_venue_mode, gold_native_seen
+        )
         s1 = "founder_superatr_refined_gold"
         if _is_valid_asset_bar(gb):
             assert gb is not None
+            if is_native_gold_bar:
+                gold_native_bars += 1
+            else:
+                gold_proxy_bars += 1
             if not observed_gold_symbols or observed_gold_symbols[-1] != gb.symbol:
                 observed_gold_symbols.append(gb.symbol)
             g_oneway_frac = (cfg.cost_mult * gold_oneway_bp) / BP_DIVISOR
@@ -2891,6 +2923,15 @@ def simulate_founder_chassis_engine(
         else 0.0
     )
 
+    gold_tape_provenance, gold_proxy_fallback_used, gold_tape_is_proxy = _classify_gold_tape_provenance(
+        cfg.gold_venue_mode, gold_native_bars, gold_proxy_bars
+    )
+    resolved_gold_src_sym = (
+        observed_gold_symbols[0]
+        if len(set(observed_gold_symbols)) == 1
+        else (",".join(dict.fromkeys(observed_gold_symbols)) if observed_gold_symbols else None)
+    )
+
     result: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "execution_mode": EXECUTION_MODE,
@@ -2900,6 +2941,8 @@ def simulate_founder_chassis_engine(
         "advisory_only": ADVISORY_ONLY,
         "provenance": panel.provenance,
         "is_live_data": bool(panel.is_live_data),
+        "gold_tape_provenance": gold_tape_provenance,
+        "gold_proxy_fallback_used": bool(gold_proxy_fallback_used),
         "n_days": n_bars,
         "daily_dates": daily_dates,
         "daily_net_returns": daily_net_returns,
@@ -2949,12 +2992,12 @@ def simulate_founder_chassis_engine(
         },
         "gold_execution_audit": {
             "active_venue_mode": cfg.gold_venue_mode,
-            "gold_data_source_symbol": (
-                observed_gold_symbols[0]
-                if len(set(observed_gold_symbols)) == 1
-                else (",".join(dict.fromkeys(observed_gold_symbols)) if observed_gold_symbols else resolved_gold_src_sym)
-            ),
+            "gold_data_source_symbol": resolved_gold_src_sym,
             "gold_tape_is_proxy": bool(gold_tape_is_proxy),
+            "gold_tape_provenance": gold_tape_provenance,
+            "gold_proxy_fallback_used": bool(gold_proxy_fallback_used),
+            "native_gold_bars": int(gold_native_bars),
+            "proxy_gold_bars": int(gold_proxy_bars),
             "instrument_switches_count": int(gold_state.instrument_switches_count),
             "stop_atr_mult": _clean_float(cfg.superatr_stop_atr_mult, 4),
             "stop_exits_count": int(gold_state.stop_exits_count),

@@ -200,3 +200,125 @@ def test_codex_audit_hard_caps_pbo_ties_weekend_carry_and_insolvency_conservatio
     assert sim_ruin["decimal_nav_accounting"]["ending_nav_usd"] == "0.00"
     assert sim_ruin["decimal_nav_accounting"]["conservation_residual_usd"] == "0.00"
     assert sim_ruin["decimal_nav_accounting"]["exact_conservation_passed"] is True
+
+
+def test_codex_reaudit_h10_h11_h12_h13_h14_regressions() -> None:
+    """Verify Codex Re-Audit B findings H10..H14 are permanently closed in Omni Stack."""
+    from datetime import date, timedelta
+
+    # H10: Tie-weighted PBO thresholds each tied IS winner individually, then averages!
+    # 2 splits (n_blocks=2, half=1 -> combos [(0,), (1,)]):
+    # Split 1 (IS=blk0, OOS=blk1): a & b tie IS max (high SR), c & d lower.
+    # OOS: a worst (rank 1/5 = 0.2 < 0.5 -> overfit 1.0), b 3rd (rank 3/5 = 0.6 > 0.5 -> overfit 0.0) -> split contributes 0.5!
+    # Split 2 (IS=blk1, OOS=blk0): d sole IS max, OOS rank 1/5 = 0.2 < 0.5 -> split contributes 1.0!
+    # Total PBO MUST be (0.5 + 1.0) / 2 = 0.75 (NOT 1.00 from thresholding mean rank 0.4)!
+    blk0_hi = [0.02, 0.01, 0.02, 0.01]
+    blk0_mid = [0.005, -0.002, 0.005, -0.002]
+    blk0_lo = [-0.02, -0.01, -0.02, -0.01]
+    blk1_a = [-0.03, -0.02, -0.03, -0.02]  # worst OOS (rank 1/5=0.2)
+    blk1_c = [-0.01, -0.005, -0.01, -0.005]  # 2nd OOS (rank 2/5=0.4)
+    blk1_b = [0.01, 0.005, 0.01, 0.005]  # 3rd OOS (rank 3/5=0.6)
+    blk1_d = [0.03, 0.02, 0.03, 0.02]  # best OOS (rank 4/5=0.8), sole IS max in split 2
+    pbo_mixed = om.compute_cscv_pbo(
+        {
+            "a": blk0_hi + blk1_a,
+            "b": blk0_hi + blk1_b,
+            "c": blk0_mid + blk1_c,
+            "d": blk0_lo + blk1_d,
+        },
+        n_blocks=2,
+    )
+    assert pbo_mixed["pbo"] == pytest.approx(0.75, abs=1e-4)
+
+    # H12: Standalone venue collateral shares MUST sum strictly to 1.00 (never 142%!)
+    assert abs(sum(om.VENUE_COLLATERAL_SHARES.values()) - 1.0) <= 1e-12
+
+    d0 = date(2025, 1, 1)
+    n = 90
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n))
+    btc_r = tuple(0.001 if i % 2 == 0 else -0.0005 for i in range(n))
+
+    # H11: Three identical sleeves across distinct verticals MUST obey post-scaling C283 clone cap <= 0.28 * max_allowed_gross
+    clone_r = tuple(0.003 + 0.002 * ((i % 5) - 2) for i in range(n))
+    panel_clones = om.OmniMarketPanel(
+        dates=dates,
+        sleeves=(
+            om.OmniSleeveSeries("c1", "Clone 1", "e1", "CRYPTO_PERPS", True, clone_r, max_sleeve_vol_scale=3.0),
+            om.OmniSleeveSeries("c2", "Clone 2", "e2", "MT5_MACRO_FX", False, clone_r, max_sleeve_vol_scale=3.0),
+            om.OmniSleeveSeries("c3", "Clone 3", "e3", "OPTIONS_DEFI_MM_PRED", False, clone_r, max_sleeve_vol_scale=3.0),
+        ),
+        btc_returns=btc_r,
+        source_label="deterministic_omni_fixture",
+    )
+    sim_clones = om.simulate_omni_market_stack(
+        panel_clones,
+        om.OmniStackConfig(
+            profile="DYNAMIC_RATCHET",
+            venue_mode=om.VENUE_MODE_OMNI_PRIME,
+            warmup_days=25,
+            use_bandit_router=True,
+            use_c283_clone_guard=True,
+            max_cluster_weight=0.28,
+        ),
+    )
+    assert sim_clones["portfolio_telemetry"]["max_gross_leverage"] <= 0.28 * 4.8 + 1e-6
+
+    # H13: Missing/None bar NEVER opens from flat, and prolonged missing bars (>4d) carry unchanged with 0 turnover!
+    # Flat through bar 29, None on bar 30 (must stay 0.0!), active on bar 31..40, then None for 6 bars 41..46!
+    r_miss = [0.002 if i % 2 == 0 else 0.0005 for i in range(n)]
+    r_miss[25] = None  # warmup end / first decision bar: must NOT open from flat on None!
+    for idx_m in range(40, 46):
+        r_miss[idx_m] = None
+    panel_miss = om.OmniMarketPanel(
+        dates=dates,
+        sleeves=(
+            om.OmniSleeveSeries("mt5_gap", "MT5 Gap", "mt5", "MT5_MACRO_FX", False, tuple(r_miss), max_sleeve_vol_scale=2.0),
+        ),
+        btc_returns=btc_r,
+        source_label="deterministic_omni_fixture",
+    )
+    sim_miss = om.simulate_omni_market_stack(
+        panel_miss,
+        om.OmniStackConfig(profile="LP_10V", warmup_days=25, use_bandit_router=False, use_c283_clone_guard=False),
+    )
+    assert sim_miss["portfolio_telemetry"]["has_unresolved_marks"] is True
+    assert sim_miss["portfolio_telemetry"]["unresolved_mark_bars"] >= 2
+    assert sim_miss["decimal_nav_accounting"]["exact_conservation_passed"] is True
+
+    # H14: Zero-Sharpe alternating +0.2% / -0.2% sleeve MUST receive 0.0 weight on fully warmed (90d even)
+    # window AND at bar 20 (< old 30-bar loophole where trailing 20d mean is exact 0.0)!
+    n_zero = 130
+    dates_z = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n_zero))
+    btc_z = tuple(0.001 if i % 2 == 0 else -0.0005 for i in range(n_zero))
+    zero_sr = tuple(0.002 if i % 2 == 0 else -0.002 for i in range(n_zero))
+    panel_zero = om.OmniMarketPanel(
+        dates=dates_z,
+        sleeves=(
+            om.OmniSleeveSeries("zero_edge", "Zero Edge", "test", "CRYPTO_PERPS", True, zero_sr, max_sleeve_vol_scale=2.0),
+        ),
+        btc_returns=btc_z,
+        source_label="deterministic_omni_fixture",
+    )
+    sim_zero = om.simulate_omni_market_stack(
+        panel_zero,
+        om.OmniStackConfig(profile="DYNAMIC_RATCHET", warmup_days=90, use_bandit_router=True, cold_sharpe_cutoff=0.0),
+    )
+    assert sim_zero["portfolio_telemetry"]["max_gross_leverage"] == 0.0
+    assert sim_zero["sleeves"]["zero_edge"]["avg_weight"] == 0.0
+
+    # Also verify eligibility bar 19 (20 obs, < old 30-bar loophole) rejects exact-zero Sharpe!
+    zero_20 = tuple((-0.002 if i % 2 == 0 else 0.002) for i in range(40))
+    panel_z20 = om.OmniMarketPanel(
+        dates=dates_z[:40],
+        sleeves=(
+            om.OmniSleeveSeries("zero_20", "Zero 20", "test", "CRYPTO_PERPS", True, zero_20, max_sleeve_vol_scale=2.0),
+        ),
+        btc_returns=btc_z[:40],
+        source_label="deterministic_omni_fixture",
+    )
+    sim_z20 = om.simulate_omni_market_stack(
+        panel_z20,
+        om.OmniStackConfig(profile="DYNAMIC_RATCHET", warmup_days=20, use_bandit_router=True, cold_sharpe_cutoff=0.0),
+    )
+    # First decision bar (t=20 -> 21 obs starting with -0.002 -> negative mean) & even obs (mean == 0.0) are BOTH 0.0!
+    assert sim_z20["portfolio_telemetry"]["max_gross_leverage"] == 0.0

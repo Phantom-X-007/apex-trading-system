@@ -589,10 +589,15 @@ def test_load_meme_event_panel_from_disk_reads_all_six_sources(tmp_path: Path) -
             f_rows.append({"t": d + pd.Timedelta(hours=hr), "rate": 0.0005})
     pd.DataFrame(f_rows).to_parquet(tmp_path / "data" / "funding_raw" / "1000PEPEUSDT.parquet")
 
-    # 5. data/unlocks/CATMEME.parquet + insiders marker with a 5% cliff unlock on day 30
+    # 5. data/unlocks/CATMEME.parquet + insiders marker with explicit vintage observed_ts_ms & 5% cliff unlock on day 30
     u_vals = [1_000_000.0 if i < 30 else 1_050_000.0 for i in range(45)]
-    pd.DataFrame({"unlocked": u_vals}, index=idx).to_parquet(tmp_path / "data" / "unlocks" / "CATMEME.parquet")
-    pd.DataFrame({"unlocked": u_vals}, index=idx).to_parquet(tmp_path / "data" / "unlocks" / "insiders" / "CATMEME.parquet")
+    obs_ms = [mod._iso_date_close_ms(d.date().isoformat()) for d in idx]
+    pd.DataFrame({"unlocked": u_vals, "observed_ts_ms": obs_ms}, index=idx).to_parquet(
+        tmp_path / "data" / "unlocks" / "CATMEME.parquet"
+    )
+    pd.DataFrame({"unlocked": u_vals, "observed_ts_ms": obs_ms}, index=idx).to_parquet(
+        tmp_path / "data" / "unlocks" / "insiders" / "CATMEME.parquet"
+    )
 
     panel = load_meme_event_panel_from_disk(tmp_path, venue="hyperliquid", as_of_utc="2026-02-15T12:00:00Z")
     assert panel.provenance == "ON_DISK_RESEARCH_PANEL"
@@ -689,14 +694,18 @@ def test_w17a_realized_unlocks_never_backdated_and_future_jumps_dropped(tmp_path
 
     # Realized jump #1 on day 25 (+5%), realized jump #2 on day 40 (+10%, AFTER as_of_utc!)
     u_vals = []
-    for i in range(45):
+    obs_ms = []
+    for i, d_ts in enumerate(idx):
         if i < 25:
             u_vals.append(1_000_000.0)
         elif i < 40:
             u_vals.append(1_050_000.0)
         else:
             u_vals.append(1_155_000.0)
-    pd.DataFrame({"unlocked": u_vals}, index=idx).to_parquet(tmp_path / "data" / "unlocks" / "ARB.parquet")
+        obs_ms.append(mod._iso_date_close_ms(d_ts.date().isoformat()))
+    pd.DataFrame({"unlocked": u_vals, "observed_ts_ms": obs_ms}, index=idx).to_parquet(
+        tmp_path / "data" / "unlocks" / "ARB.parquet"
+    )
 
     # Load with as_of_utc closing day 35 (2026-02-05 open -> closed at 2026-02-06T00:00Z)
     panel = load_meme_event_panel_from_disk(
@@ -897,3 +906,109 @@ def test_w17a_embargo_constrains_meme_folds_and_crisis_stress_labeled_synthetic(
     for sc in crises["scenarios"]:
         assert sc["is_synthetic_stress"] is True
         assert sc["historical_replay_verified"] is False
+
+
+def test_w17a_vintage_free_unlock_parquet_skipped_and_explicit_published_ts_ms_honored(
+    tmp_path: Path,
+) -> None:
+    """Codex re-audit regression:
+    (a) Vintage-free unlock parquet (`unlocked` column only, matching apex/data/unlocks.py)
+        MUST produce 0 unlock events in load_meme_event_panel_from_disk (never stamped as realized).
+    (b) Unlock parquet WITH explicit `published_ts_ms` preserves exact `published_ts_ms` as
+        `announced_ts_ms`, enforces as_of_utc cutoff against `published_ts_ms`, and trades
+        causally strictly after `announced_ts_ms`.
+    """
+    import pandas as pd
+
+    idx = pd.date_range("2026-01-01", periods=45, freq="D")
+
+    # --- (a) Vintage-free unlock parquet (`unlocked` only) -> 0 events, skipped fail-closed ---
+    root_vf = tmp_path / "vintage_free"
+    (root_vf / "data" / "universe_ohlcv").mkdir(parents=True)
+    (root_vf / "data" / "unlocks").mkdir(parents=True)
+
+    pd.DataFrame(
+        {"open": 90_000.0, "high": 91_000.0, "low": 89_000.0, "close": 90_000.0, "volume": 40_000.0, "qvol": 4e9},
+        index=idx,
+    ).to_parquet(root_vf / "data" / "universe_ohlcv" / "BTCUSDT.parquet")
+    pd.DataFrame(
+        {"open": 1.0, "high": 1.05, "low": 0.95, "close": [1.0 + 0.01 * i for i in range(45)], "volume": 5e7, "qvol": 6e7},
+        index=idx,
+    ).to_parquet(root_vf / "data" / "universe_ohlcv" / "ARBUSDT.parquet")
+
+    # Vintage-free schedule matching apex/data/unlocks.py schema (ONLY `unlocked` column!)
+    u_vf = [1_000_000.0 if i < 25 else 1_060_000.0 for i in range(45)]
+    pd.DataFrame({"unlocked": u_vf}, index=idx).to_parquet(root_vf / "data" / "unlocks" / "ARB.parquet")
+
+    panel_vf = load_meme_event_panel_from_disk(root_vf, venue="hyperliquid", as_of_utc="2026-02-15T12:00:00Z")
+    assert len(panel_vf.unlock_events) == 0
+    assert panel_vf.skipped_unverified_vintage_unlocks == 1
+    sim_vf = simulate_meme_event_engine(panel_vf, MemeEventConfig(), live=False)
+    assert all(w == {} for w in sim_vf["sleeve_weights"]["cliff_unlock_hedged_short"])
+
+    # --- (b) Explicit `published_ts_ms` column -> exact announced_ts_ms & causal trading ---
+    root_pub = tmp_path / "with_published_ts_ms"
+    (root_pub / "data" / "universe_ohlcv").mkdir(parents=True)
+    (root_pub / "data" / "unlocks").mkdir(parents=True)
+
+    pd.DataFrame(
+        {"open": 90_000.0, "high": 91_000.0, "low": 89_000.0, "close": 90_000.0, "volume": 40_000.0, "qvol": 4e9},
+        index=idx,
+    ).to_parquet(root_pub / "data" / "universe_ohlcv" / "BTCUSDT.parquet")
+    pd.DataFrame(
+        {"open": 1.0, "high": 1.05, "low": 0.95, "close": [1.0 + 0.01 * i for i in range(45)], "volume": 5e7, "qvol": 6e7},
+        index=idx,
+    ).to_parquet(root_pub / "data" / "universe_ohlcv" / "ARBUSDT.parquet")
+
+    # Day 25 (2026-01-26): +5% unlock explicitly published on 2026-01-20T12:00:00Z (T-6d pre-announcement)
+    # Day 35 (2026-02-05): +8% unlock whose published_ts_ms is 2026-02-10T00:00:00Z (AFTER as_of_utc!)
+    # Day 15 (2026-01-16): NaN published_ts_ms (missing vintage -> row skipped cleanly)
+    base_pub_ms = int(pd.Timestamp("2026-01-01T00:00:00Z").timestamp() * 1000)
+    pre_pub_ms = int(pd.Timestamp("2026-01-20T12:00:00Z").timestamp() * 1000)
+    post_cutoff_pub_ms = int(pd.Timestamp("2026-02-10T00:00:00Z").timestamp() * 1000)
+
+    u_pub: list[float] = []
+    pub_col: list[float] = []
+    for i in range(45):
+        if i < 25:
+            u_pub.append(1_000_000.0)
+            pub_col.append(float("nan") if i == 15 else float(base_pub_ms))
+        elif i < 35:
+            u_pub.append(1_050_000.0)
+            pub_col.append(float(pre_pub_ms))
+        else:
+            u_pub.append(1_134_000.0)
+            pub_col.append(float(post_cutoff_pub_ms))
+
+    pd.DataFrame({"unlocked": u_pub, "published_ts_ms": pub_col}, index=idx).to_parquet(
+        root_pub / "data" / "unlocks" / "ARB.parquet"
+    )
+
+    panel_pub = load_meme_event_panel_from_disk(
+        root_pub,
+        venue="hyperliquid",
+        as_of_utc="2026-02-06T12:00:00Z",
+    )
+    assert panel_pub.skipped_unverified_vintage_unlocks == 0
+    # Only the day-25 event (published 2026-01-20T12:00Z <= as_of_utc) survives;
+    # day-35 event (published 2026-02-10 > as_of_utc) MUST be dropped by vintage cutoff!
+    assert len(panel_pub.unlock_events) == 1
+    ev = panel_pub.unlock_events[0]
+    assert ev.coin == "ARB"
+    assert ev.unlock_date == "2026-01-26"
+    assert ev.announced_ts_ms == pre_pub_ms
+    assert ev.announced_ts_ms != ev.unlock_ts_ms
+    assert ev.unlock_ts_ms == mod._iso_date_close_ms("2026-01-26")
+    assert ev.is_realized_ex_post is False
+
+    sim_pub = simulate_meme_event_engine(panel_pub, MemeEventConfig(), live=False)
+    s2_w = sim_pub["sleeve_weights"]["cliff_unlock_hedged_short"]
+    # Strictly ZERO positions before published_ts_ms (bars 0..18 = 2026-01-01..2026-01-19;
+    # bar 18 closes at 2026-01-20T00:00Z < 2026-01-20T12:00Z)
+    for t in range(19):
+        assert s2_w[t] == {}, f"Leaked unlock short before published_ts_ms on bar {t} ({panel_pub.dates[t]})"
+    # Active short strictly AFTER published_ts_ms: bar 19 (2026-01-20, closes 2026-01-21T00:00Z) through bar 28 (T+3d)
+    for t in range(19, 29):
+        assert s2_w[t].get("ARB", 0.0) < 0.0, f"Expected active ARB short on bar {t} ({panel_pub.dates[t]})"
+    # Cleanly exited flat on bar 29 (T+4d)
+    assert s2_w[29] == {}

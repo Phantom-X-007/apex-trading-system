@@ -529,6 +529,7 @@ class MemeEventPanel:
     provenance: str = "OFFLINE_CERTIFICATION_PREVIEW"
     arrival_lag_days: int = 0
     sector_source: str = "canonical_hand_list"
+    skipped_unverified_vintage_unlocks: int = 0
 
     def __post_init__(self) -> None:
         if self.venue not in VENUE_TAKER_BP:
@@ -1060,8 +1061,9 @@ def _generate_sleeve2_cliff_unlock_weights(
         a_ord = _parse_iso_date_ordinal(ev.announced_date, "announced_date")
         unl_ts_ms = ev.resolved_unlock_ts_ms()
         ann_ts_ms = ev.resolved_announced_ts_ms()
-        # Reject impossible schedules where announced > unlock (fail-closed)
-        if a_ord > u_ord or ann_ts_ms > unl_ts_ms:
+        # Reject impossible pre-announced schedules where announced > unlock (fail-closed).
+        # Ex-post realized events (`is_realized_ex_post=True`) may be observed at or after unlock.
+        if (not bool(ev.is_realized_ex_post)) and (a_ord > u_ord or ann_ts_ms > unl_ts_ms):
             continue
         parsed_events.append(
             (
@@ -3291,10 +3293,12 @@ def load_meme_event_panel_from_disk(
             `data/hl/carry/*_funding.parquet`, `data/hl/funding_recent/*.parquet`,
             and `data/hl/live/funding/*.parquet` (1h rates summed per UTC day).
           * `venue == "binance"`: `data/funding_raw/*.parquet` (settlement rates summed per UTC day).
-      - `data/unlocks/*.parquet` & `data/unlocks/insiders/*.parquet` (realized cumulative unlock jumps
-        strictly `<= as_of_utc` stamped post-observation with `announced_ts_ms = unlock_date_close_ms`
-        and `is_realized_ex_post = True`; `unlock_announce_lead_days` is ignored for realized jumps to
-        prevent backdated lookahead).
+      - `data/unlocks/*.parquet` & `data/unlocks/insiders/*.parquet`: requires an explicit
+        point-in-time vintage/publication timestamp column (`observed_ts_ms`, `published_ts_ms`,
+        `announced_ts_ms`, `snapshot_ts_ms`, `vintage_ts`, `recorded_ts`, `published_at`, or
+        `announced_date`). Vintage-free schedules (e.g., `apex/data/unlocks.py` parquets with
+        only `"unlocked"`) are skipped fail-closed and NEVER stamped with fabricated observation
+        timestamps (`unlock_announce_lead_days` is ignored to prevent backdated lookahead).
     """
     if venue not in VENUE_TAKER_BP:
         raise ValueError(f"Unsupported venue {venue!r}; expected one of {sorted(VENUE_TAKER_BP)}")
@@ -3304,10 +3308,12 @@ def load_meme_event_panel_from_disk(
 
     base = Path(root)
     cutoff_ts: Optional[pd.Timestamp] = None
+    cutoff_ms: Optional[int] = None
     if as_of_utc is not None:
         raw_ts = pd.Timestamp(as_of_utc)
         if raw_ts.tzinfo is not None:
             raw_ts = raw_ts.tz_convert("UTC").tz_localize(None)
+        cutoff_ms = int(round(raw_ts.tz_localize("UTC").timestamp() * 1000.0))
         # Open-labelled daily bar d closes at d + 1 day <= as_of_utc
         cutoff_ts = (raw_ts - pd.Timedelta(days=1)).floor("D")
 
@@ -3588,9 +3594,83 @@ def load_meme_event_panel_from_disk(
                 if daily_f is not None:
                     fund_map[sym] = daily_f if sym not in fund_map else daily_f.combine_first(fund_map[sym])
 
-    # 5. Load data/unlocks/*.parquet & data/unlocks/insiders/*.parquet -> realized post-observation events ONLY!
-    #    NEVER backdate realized cumulative_unlock jumps to fake earlier announcement dates!
+    # 5. Load data/unlocks/*.parquet & data/unlocks/insiders/*.parquet strictly WITH explicit
+    #    point-in-time vintage/publication timestamps. Vintage-free schedules (e.g.,
+    #    apex/data/unlocks.py parquets containing only "unlocked") MUST be skipped fail-closed —
+    #    NEVER fabricate announced_ts_ms = unlock_close_ts_ms!
+    _VINTAGE_TS_COLS: Tuple[str, ...] = (
+        "observed_ts_ms",
+        "published_ts_ms",
+        "announced_ts_ms",
+        "snapshot_ts_ms",
+        "vintage_ts",
+        "recorded_ts",
+        "published_at",
+        "announced_date",
+    )
+
+    def _parse_vintage_ts_ms(val: Any, col_norm: str) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        if hasattr(val, "item") and not isinstance(val, (str, bytes)):
+            try:
+                val = val.item()
+            except Exception:
+                pass
+        if isinstance(val, bool):
+            return None
+        try:
+            if pd.isna(val):
+                return None
+        except (TypeError, ValueError):
+            pass
+        if isinstance(val, date) and not isinstance(val, datetime):
+            return _iso_date_close_ms(val.isoformat(), col_norm)
+        if isinstance(val, (int, float)):
+            num = float(val)
+            if not math.isfinite(num) or num <= 0.0:
+                return None
+            if col_norm.endswith("_ts_ms") or num >= 1e11:
+                return int(round(num))
+            if num >= 1e8:
+                return int(round(num * 1000.0))
+            return None
+        if isinstance(val, str):
+            s_val = val.strip()
+            if not s_val:
+                return None
+            if col_norm.endswith("_ts_ms") or col_norm.endswith("_ts"):
+                try:
+                    num = float(s_val)
+                    if not math.isfinite(num) or num <= 0.0:
+                        return None
+                    if col_norm.endswith("_ts_ms") or num >= 1e11:
+                        return int(round(num))
+                    if num >= 1e8:
+                        return int(round(num * 1000.0))
+                    return None
+                except ValueError:
+                    pass
+            if len(s_val) == 10 and s_val[4] == "-" and s_val[7] == "-":
+                try:
+                    return _iso_date_close_ms(s_val, col_norm)
+                except ValueError:
+                    return None
+        try:
+            ts_v = pd.Timestamp(val)
+        except (TypeError, ValueError):
+            return None
+        if pd.isna(ts_v):
+            return None
+        if ts_v.tzinfo is not None:
+            ts_v = ts_v.tz_convert("UTC")
+        else:
+            ts_v = ts_v.tz_localize("UTC")
+        ms = int(round(ts_v.timestamp() * 1000.0))
+        return ms if ms > 0 else None
+
     unlock_events: List[UnlockScheduleEvent] = []
+    skipped_unverified_vintage_unlocks = 0
     unlocks_dir = base / "data" / "unlocks"
     insiders_dir = unlocks_dir / "insiders"
     insider_syms = {canonical_symbol(p.stem) for p in insiders_dir.glob("*.parquet")} if insiders_dir.is_dir() else set()
@@ -3605,37 +3685,77 @@ def load_meme_event_panel_from_disk(
                 continue
             if df.empty or "unlocked" not in df.columns:
                 continue
+
+            col_lookup = {str(col).strip().lower(): col for col in df.columns}
+            vintage_col: Optional[Any] = None
+            vintage_col_norm: str = ""
+            for cand in _VINTAGE_TS_COLS:
+                if cand in col_lookup:
+                    vintage_col = col_lookup[cand]
+                    vintage_col_norm = cand
+                    break
+            if vintage_col is None:
+                # Fail-closed: vintage-free unlock schedule cannot establish point-in-time
+                # observation history; skip cleanly without fabricating announced_ts_ms.
+                skipped_unverified_vintage_unlocks += 1
+                continue
+
             idx = pd.to_datetime(df.index, errors="coerce")
             if getattr(idx, "tz", None) is not None:
                 idx = idx.tz_convert("UTC").tz_localize(None)
-            s = pd.Series(pd.to_numeric(df["unlocked"], errors="coerce").to_numpy(), index=idx.floor("D"))
-            s = s[s.index.notna() & s.notna()].groupby(level=0).last().sort_index()
-            # Strictly drop realized jumps after as_of_utc BEFORE differencing
-            if cutoff_ts is not None:
-                s = s[s.index <= cutoff_ts]
-            if len(s) < 2:
-                continue
-            prev_u = s.shift(1)
-            jumps = (s - prev_u) / prev_u.where(prev_u > 0.0)
-            for ts_d, frac in jumps.items():
-                if not math.isfinite(float(frac)):
+            u_num = pd.to_numeric(df["unlocked"], errors="coerce").to_numpy()
+            v_raw = df[vintage_col].tolist()
+
+            by_date: Dict["pd.Timestamp", Tuple[int, float]] = {}
+            for ts_i, u_i, raw_v in zip(idx, u_num, v_raw):
+                if pd.isna(ts_i):
                     continue
-                pct_val = float(frac) * 100.0
+                if isinstance(u_i, bool) or pd.isna(u_i):
+                    continue
+                u_f = float(u_i)
+                if not math.isfinite(u_f) or u_f < 0.0:
+                    continue
+                v_ts_ms = _parse_vintage_ts_ms(raw_v, vintage_col_norm)
+                if v_ts_ms is None:
+                    continue
+                # Enforce point-in-time cutoff strictly against the row's vintage timestamp
+                if cutoff_ms is not None and v_ts_ms > cutoff_ms:
+                    continue
+                d_floor = pd.Timestamp(ts_i).floor("D")
+                prev_rec = by_date.get(d_floor)
+                if prev_rec is None or v_ts_ms >= prev_rec[0]:
+                    by_date[d_floor] = (v_ts_ms, u_f)
+
+            if len(by_date) < 2:
+                continue
+            ordered = sorted(by_date.items(), key=lambda kv: kv[0])
+            for k in range(1, len(ordered)):
+                prev_u = ordered[k - 1][1][1]
+                ts_d, (v_ts_ms, cur_u) = ordered[k]
+                if prev_u <= 0.0:
+                    continue
+                frac = (cur_u - prev_u) / prev_u
+                if not math.isfinite(frac):
+                    continue
+                pct_val = frac * 100.0
                 if pct_val >= min_unlock_pct_circulating:
-                    u_dt = pd.Timestamp(ts_d).date()
-                    u_iso = u_dt.isoformat()
+                    u_iso = pd.Timestamp(ts_d).date().isoformat()
                     u_close_ms = _iso_date_close_ms(u_iso, "unlock_date")
+                    ann_ts_ms = int(v_ts_ms)
+                    ann_date_iso = datetime.fromtimestamp(
+                        (ann_ts_ms - 1) / 1000.0, tz=timezone.utc
+                    ).date().isoformat()
                     unlock_events.append(
                         UnlockScheduleEvent(
                             coin=sym,
                             unlock_date=u_iso,
-                            announced_date=u_iso,
+                            announced_date=ann_date_iso,
                             unlock_pct_circulating=round(pct_val, 4),
                             is_insider=(sym in insider_syms),
                             source="data/unlocks",
-                            announced_ts_ms=u_close_ms,
+                            announced_ts_ms=ann_ts_ms,
                             unlock_ts_ms=u_close_ms,
-                            is_realized_ex_post=True,
+                            is_realized_ex_post=(ann_ts_ms >= u_close_ms),
                         )
                     )
 
@@ -3651,6 +3771,7 @@ def load_meme_event_panel_from_disk(
             venue=venue,
             provenance="ON_DISK_EMPTY",
             sector_source=sector_source,
+            skipped_unverified_vintage_unlocks=skipped_unverified_vintage_unlocks,
         )
 
     all_idx = sorted({d for s in close_map.values() for d in s.index})
@@ -3685,6 +3806,7 @@ def load_meme_event_panel_from_disk(
         provenance="ON_DISK_RESEARCH_PANEL",
         arrival_lag_days=0,
         sector_source=sector_source,
+        skipped_unverified_vintage_unlocks=skipped_unverified_vintage_unlocks,
     )
 
 

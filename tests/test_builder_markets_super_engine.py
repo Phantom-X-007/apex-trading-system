@@ -1066,3 +1066,191 @@ def test_regression_seven_crisis_stress_explicit_synthetic_tags() -> None:
     for sc in crises["scenarios"]:
         assert sc["is_synthetic_stress"] is True
         assert sc["historical_replay_verified"] is False
+
+
+# ---------------------------------------------------------------------------
+# 14. Codex Re-Audit R2 Regression Tests (B1, B2, B3)
+# ---------------------------------------------------------------------------
+def test_r2_b1_causal_asset_selection_invariant_to_future_min_bars_and_causal_warmup(tmp_path: Path) -> None:
+    """B1: Adding one future row MUST NOT switch selected market before max_assets; enforce min_history_bars causally."""
+    pd = pytest.importorskip("pandas")
+    d1_dir = tmp_path / "data" / "hl" / "xyz" / "d1"
+    fund_dir = tmp_path / "data" / "hl" / "xyz" / "funding"
+    d1_dir.mkdir(parents=True)
+    fund_dir.mkdir(parents=True)
+
+    # xyz:ZZZ has 25 bars (2026-08-01..2026-08-25);
+    # xyz:AAA has ONLY 19 bars before 2026-08-26 (2026-08-07..2026-08-25).
+    idx_zzz = pd.date_range("2026-08-01", periods=25, freq="D")
+    idx_aaa_19 = pd.date_range("2026-08-07", periods=19, freq="D")
+
+    def _write_series(name: str, idx: pd.DatetimeIndex) -> None:
+        px = [100.0 + 0.5 * i for i in range(len(idx))]
+        pd.DataFrame(
+            {
+                "o": px,
+                "h": [p * 1.01 for p in px],
+                "l": [p * 0.99 for p in px],
+                "c": px,
+                "v": [200_000.0] * len(idx),
+                "available_depth_usd": [250_000.0] * len(idx),
+            },
+            index=idx,
+        ).to_parquet(d1_dir / f"{name}.parquet")
+        pd.DataFrame({"rate": [0.0001] * len(idx)}, index=idx).to_parquet(fund_dir / f"{name}.parquet")
+
+    _write_series("xyz_ZZZ", idx_zzz)
+    _write_series("xyz_AAA", idx_aaa_19)
+
+    p_before = load_builder_panel_from_disk(
+        tmp_path, as_of_utc="2026-08-26T00:00:00Z", min_bars=20, max_assets=1, clock_skew_s=0.0
+    )
+    assert p_before.assets == ("xyz:AAA",), "Selection MUST NOT drop xyz:AAA via full-window min_bars pre-filter"
+    assert p_before.min_history_bars == 20
+
+    # Causal point-in-time gate: with only 19 valid bars < min_history_bars=20, ALL bars MUST block new openings!
+    g_before = run_corporate_action_split_guard(p_before)
+    assert all(g_before.opening_blocked_mask["xyz:AAA"])
+
+    # Now add ONE future row (2026-08-26 -> bar #20) to xyz_AAA!
+    idx_aaa_20 = pd.date_range("2026-08-07", periods=20, freq="D")
+    _write_series("xyz_AAA", idx_aaa_20)
+
+    p_after = load_builder_panel_from_disk(
+        tmp_path, as_of_utc="2026-08-27T00:00:00Z", min_bars=20, max_assets=1, clock_skew_s=0.0
+    )
+    # Selected market is IDENTICAL before and after adding the future row!
+    assert p_after.assets == p_before.assets == ("xyz:AAA",)
+    g_after = run_corporate_action_split_guard(p_after)
+    # All 19 prefix bars remain opening-blocked; ONLY bar #20 (index 19) unblocks causally!
+    assert all(g_after.opening_blocked_mask["xyz:AAA"][:19])
+    assert g_after.opening_blocked_mask["xyz:AAA"][19] is False
+
+
+def test_r2_b2_disk_loader_preserves_recorded_arrival_ts_ms_and_rejects_late_receipt(tmp_path: Path) -> None:
+    """B2: Disk loader preserves recorded arrival_ts_ms / arrival_ts (HL & TradFi) instead of overwriting with close_ms."""
+    pd = pytest.importorskip("pandas")
+    d1_dir = tmp_path / "data" / "hl" / "xyz" / "d1"
+    fund_dir = tmp_path / "data" / "hl" / "xyz" / "funding"
+    tf_dir = tmp_path / "data" / "binance_tradfi"
+    d1_dir.mkdir(parents=True)
+    fund_dir.mkdir(parents=True)
+    tf_dir.mkdir(parents=True)
+
+    # Probe: Jan 1 bar closes at Jan 2 00:00:00 UTC, but recorded receipt is March 1 00:00:00 UTC!
+    idx_d = pd.date_range("2026-01-01", periods=5, freq="D")
+    mar1_ms = int(pd.Timestamp("2026-03-01T00:00:00Z").timestamp() * 1000)
+    arr_list = [mar1_ms] + [
+        int((ts + pd.Timedelta(days=1)).tz_localize("UTC").timestamp() * 1000) for ts in idx_d[1:]
+    ]
+    pd.DataFrame(
+        {
+            "o": [100.0] * 5,
+            "h": [101.0] * 5,
+            "l": [99.0] * 5,
+            "c": [100.0] * 5,
+            "v": [50_000.0] * 5,
+            "available_depth_usd": [200_000.0] * 5,
+            "arrival_ts_ms": arr_list,
+        },
+        index=idx_d,
+    ).to_parquet(d1_dir / "xyz_GOLD.parquet")
+    pd.DataFrame({"rate": [0.0001] * 5}, index=idx_d).to_parquet(fund_dir / "xyz_GOLD.parquet")
+
+    # Binance TradFi hourly candles with late receipt on day 0 (March 1) and on-time receipts on days 1..4
+    idx_h = pd.date_range("2026-01-01", periods=5 * 24, freq="h")
+    tf_arr = [
+        pd.Timestamp("2026-03-01T00:00:00Z") if ts.day == 1 else (ts + pd.Timedelta(hours=1)).tz_localize("UTC")
+        for ts in idx_h
+    ]
+    pd.DataFrame(
+        {"close": [2600.0] * len(idx_h), "qvol": [100_000.0] * len(idx_h), "arrival_ts": tf_arr},
+        index=idx_h,
+    ).to_parquet(tf_dir / "XAUUSDT.parquet")
+
+    panel = load_builder_panel_from_disk(
+        tmp_path, as_of_utc="2026-01-06T00:00:00Z", min_bars=1, clock_skew_s=0.0
+    )
+    # Exact March 1 receipt MUST be preserved (NEVER overwritten with Jan 2 close_ms!)
+    assert panel.bars["xyz:GOLD"][0].arrival_ts_ms == mar1_ms
+    assert panel.bars["tradfi_GOLD"][0].arrival_ts_ms == mar1_ms
+    # Subsequent on-time bars preserve close_ms receipt
+    assert panel.bars["xyz:GOLD"][1].arrival_ts_ms == panel.bars["xyz:GOLD"][1].close_ts_ms
+    assert panel.bars["tradfi_GOLD"][1].arrival_ts_ms == panel.bars["tradfi_GOLD"][1].close_ts_ms
+
+    # Split guard / validator MUST reject Jan 1 bar at Jan 2 decision as UNARRIVED_DATA!
+    guard = run_corporate_action_split_guard(panel)
+    assert guard.bar_valid_mask["xyz:GOLD"][0] is False
+    assert guard.bar_valid_mask["tradfi_GOLD"][0] is False
+    assert any(r.asset == "xyz:GOLD" and r.bar_idx == 0 and r.reason_code == "UNARRIVED_DATA" for r in guard.quarantined_records)
+    assert any(r.asset == "tradfi_GOLD" and r.bar_idx == 0 and r.reason_code == "UNARRIVED_DATA" for r in guard.quarantined_records)
+    assert guard.bar_valid_mask["xyz:GOLD"][1] is True
+    assert guard.bar_valid_mask["tradfi_GOLD"][1] is True
+
+
+def test_r2_b3_unknown_funding_blocks_new_entries_without_blocking_reductions(
+    fixture_panel: BuilderMarketPanel,
+) -> None:
+    """B3: Removing all funding prints MUST block all new entries (0 trades); existing holdings can still reduce/close."""
+    # 1. Strip EVERY funding print across the entire fixture panel -> MUST produce 0 trades!
+    bars_no_fund = {
+        a: tuple(BuilderBar(**{**b.__dict__, "funding_rate_daily": None}) for b in fixture_panel.bars[a])
+        for a in fixture_panel.assets
+    }
+    panel_no_fund = BuilderMarketPanel(
+        dates=fixture_panel.dates,
+        assets=fixture_panel.assets,
+        meta=fixture_panel.meta,
+        bars=bars_no_fund,
+        twin_pairs=fixture_panel.twin_pairs,
+        clock_skew_s=fixture_panel.clock_skew_s,
+        data_age_hours=fixture_panel.data_age_hours,
+        data_age_ms=fixture_panel.data_age_ms,
+    )
+    sim_nf = simulate_builder_markets_engine(panel_no_fund)
+    assert sim_nf["central_book_netting"]["total_trades"] == 0
+    assert sim_nf["nav_accounting"]["final_nav_usd"] == sim_nf["nav_accounting"]["initial_capital_usd"]
+    assert sim_nf["nav_accounting"]["nav_conservation_residual_usd"] == 0.0
+
+    # 2. Held position entered with valid funding MUST still be allowed to close/reduce on a bar with unknown funding!
+    d0 = date(2026, 1, 1)
+    n_days = 25
+    dates = tuple((d0 + timedelta(days=i)).isoformat() for i in range(n_days))
+    meta = {
+        "xyz:GOLD": BuilderAssetMeta("xyz:GOLD", "xyz", "GOLD", "commodity", True, False, 10.0, 20_000_000.0),
+    }
+    bars_g: List[BuilderBar] = []
+    for i, ds in enumerate(dates):
+        d_cur = date.fromisoformat(ds)
+        wd = d_cur.weekday()
+        om = _utc_ms(d_cur)
+        # Sunday i=17 drops -4% with valid funding -> enters LONG GOLD;
+        # Monday i=18 has unknown funding (None) -> reduction/close to 0.0 MUST NOT be blocked!
+        px = 2600.0 if i < 17 else 2496.0
+        f_rate = None if i == 18 else 0.0001
+        bars_g.append(
+            BuilderBar(
+                ds, om, om + DAY_MS, om + DAY_MS, px, px, px, px, 20_000_000.0, f_rate,
+                is_weekend=(wd in (5, 6)), is_rth_session=(wd < 5), available_depth_usd=250_000.0,
+            )
+        )
+    panel_red = BuilderMarketPanel(
+        dates=dates,
+        assets=("xyz:GOLD",),
+        meta=meta,
+        bars={"xyz:GOLD": tuple(bars_g)},
+        twin_pairs=(),
+        clock_skew_s=0.0,
+        data_age_hours=0.0,
+        data_age_ms=0,
+    )
+    cfg = BuilderMarketsConfig(
+        enable_weekend_gap=True,
+        enable_twin_parity=False,
+        enable_rth_momentum=False,
+        enable_clientele_tug=False,
+    )
+    sim_red = simulate_builder_markets_engine(panel_red, cfg)
+    assert sim_red["executed_weights_history"][17]["xyz:GOLD"] > 0.0, "Entry on valid funding bar 17 should execute"
+    assert sim_red["executed_weights_history"][18]["xyz:GOLD"] == 0.0, "Reduction/close on unknown-funding bar 18 MUST NOT be blocked"
+    assert sim_red["nav_accounting"]["nav_conservation_residual_usd"] == 0.0

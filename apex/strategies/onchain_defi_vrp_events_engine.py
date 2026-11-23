@@ -873,6 +873,177 @@ def bsm_iron_butterfly_day_mtm(
     }
 
 
+@dataclass
+class VrpVintageTranche:
+    """Stateful vintage iron-butterfly option tranche with frozen absolute strikes & expiry.
+
+    Created on bar ``open_idx`` at spot ``S_0`` and IV ``iv_0`` with immutable strikes:
+      - Short ATM straddle at ``k_atm = S_0``
+      - Long OTM protective wings at ``k_put = S_0 * exp(-log_m)``, ``k_call = S_0 * exp(+log_m)``
+      - Expiry at ``expiry_idx = open_idx + roll_days`` (settles at exact intrinsic payoff).
+    Never reset to ``S = 1.0`` or re-struck off subsequent days' spot/IV.
+    """
+
+    symbol: str
+    open_idx: int
+    expiry_idx: int
+    weight: float
+    entry_spot: float
+    entry_iv: float
+    k_atm: float
+    k_put: float
+    k_call: float
+    prev_spot: float
+    prev_iv: float
+    prev_strad_px: float
+    prev_strad_delta: float
+    prev_wing_px: float
+    prev_wing_delta: float
+
+
+def open_vrp_vintage_tranche(
+    symbol: str,
+    open_idx: int,
+    spot_entry: float,
+    iv_entry: float,
+    weight: float,
+    *,
+    wing_cap_sigma: float = 3.0,
+    wing_skew_mult: float = 1.35,
+    roll_days: int = 14,
+) -> Tuple[VrpVintageTranche, float]:
+    """Create a new stateful vintage iron-butterfly tranche with frozen strikes.
+
+    Returns ``(tranche, wing_entry_spread_cost_frac)`` where the entry spread cost is
+    8% of the newly opened wing premium scaled to the tranche's NAV weight.
+    """
+    s0 = _require_positive(spot_entry, "spot_entry")
+    iv0 = max(_require_positive(iv_entry, "iv_entry"), 0.10)
+    w = _require_positive(weight, "weight")
+    k_sig = _require_positive(wing_cap_sigma, "wing_cap_sigma")
+    skew_m = _require_positive(wing_skew_mult, "wing_skew_mult")
+    r_days = _require_int(roll_days, "roll_days", min_val=1)
+
+    tau_full = float(r_days) / DAYS_PER_YEAR
+    log_m = k_sig * iv0 * math.sqrt(tau_full)
+    k_atm = s0
+    k_put = s0 * math.exp(-log_m)
+    k_call = s0 * math.exp(log_m)
+
+    sc0, d_sc0 = _bs76_call_price_delta(s0, k_atm, tau_full, iv0)
+    sp0, d_sp0 = _bs76_put_price_delta(s0, k_atm, tau_full, iv0)
+    strad_px0 = sc0 + sp0
+    strad_delta0 = d_sc0 + d_sp0
+
+    vol_w0 = iv0 * skew_m
+    wc0, d_wc0 = _bs76_call_price_delta(s0, k_call, tau_full, vol_w0)
+    wp0, d_wp0 = _bs76_put_price_delta(s0, k_put, tau_full, vol_w0)
+    wing_px0 = wc0 + wp0
+    wing_delta0 = d_wc0 + d_wp0
+
+    tranche = VrpVintageTranche(
+        symbol=symbol,
+        open_idx=int(open_idx),
+        expiry_idx=int(open_idx) + r_days,
+        weight=w,
+        entry_spot=s0,
+        entry_iv=iv0,
+        k_atm=k_atm,
+        k_put=k_put,
+        k_call=k_call,
+        prev_spot=s0,
+        prev_iv=iv0,
+        prev_strad_px=strad_px0,
+        prev_strad_delta=strad_delta0,
+        prev_wing_px=wing_px0,
+        prev_wing_delta=wing_delta0,
+    )
+    wing_entry_spread_frac = w * (0.08 * (wing_px0 / s0))
+    return tranche, wing_entry_spread_frac
+
+
+def mark_vrp_vintage_tranche(
+    tranche: VrpVintageTranche,
+    bar_idx: int,
+    spot_now: float,
+    iv_now: float,
+    *,
+    wing_skew_mult: float = 1.35,
+) -> Dict[str, Any]:
+    """Reprice one live vintage tranche at actual ``(spot_now, iv_now)`` against frozen strikes.
+
+    - For surviving tranches (``bar_idx < expiry_idx``): exact Black-76 mark at remaining
+      maturity ``(expiry_idx - bar_idx) / 365``.
+    - For maturing tranches (``bar_idx >= expiry_idx``): settles at exact expiration
+      intrinsic payoff ``max(0, K_put - S_t)`` / ``max(0, S_t - K_call)`` / ``|S_t - K_atm|``.
+    - Updates the tranche's prior mark state in place for surviving tranches.
+    """
+    s1 = _require_positive(spot_now, "spot_now")
+    iv1 = max(_require_positive(iv_now, "iv_now"), 0.10)
+    skew_m = _require_positive(wing_skew_mult, "wing_skew_mult")
+
+    rem_days = max(0, tranche.expiry_idx - int(bar_idx))
+    tau_rem = float(rem_days) / DAYS_PER_YEAR
+    matured = rem_days == 0
+
+    sc1, d_sc1 = _bs76_call_price_delta(s1, tranche.k_atm, tau_rem, iv1)
+    sp1, d_sp1 = _bs76_put_price_delta(s1, tranche.k_atm, tau_rem, iv1)
+    strad_px1 = sc1 + sp1
+    strad_delta1 = d_sc1 + d_sp1
+
+    vol_w0 = tranche.prev_iv * skew_m
+    vol_w1 = iv1 * skew_m
+    wc1, d_wc1 = _bs76_call_price_delta(s1, tranche.k_call, tau_rem, vol_w1)
+    wp1, d_wp1 = _bs76_put_price_delta(s1, tranche.k_put, tau_rem, vol_w1)
+    wing_px1 = wc1 + wp1
+    wing_delta1 = d_wc1 + d_wp1
+
+    wc_dec, _ = _bs76_call_price_delta(tranche.prev_spot, tranche.k_call, tau_rem, vol_w0)
+    wp_dec, _ = _bs76_put_price_delta(tranche.prev_spot, tranche.k_put, tau_rem, vol_w0)
+    wing_dec = wc_dec + wp_dec
+
+    scale = tranche.weight / tranche.entry_spot
+    d_spot = s1 - tranche.prev_spot
+
+    # Short ATM straddle daily delta-hedged MTM change: -(val_t - val_{t-1}) + delta_{t-1} * dS
+    straddle_pnl = ((tranche.prev_strad_px - strad_px1) + tranche.prev_strad_delta * d_spot) * scale
+
+    # Long OTM protective wing daily delta-hedged MTM decomposition (exact telescoping identity)
+    wing_theta_raw = tranche.prev_wing_px - wing_dec
+    if wing_theta_raw >= 0.0:
+        wing_theta_cost = wing_theta_raw * scale
+        wing_mtm_payoff = ((wing_px1 - wing_dec) - tranche.prev_wing_delta * d_spot) * scale
+    else:
+        wing_theta_cost = 0.0
+        wing_mtm_payoff = ((wing_px1 - tranche.prev_wing_px) - tranche.prev_wing_delta * d_spot) * scale
+
+    wing_total_mtm_pnl = ((wing_px1 - tranche.prev_wing_px) - tranche.prev_wing_delta * d_spot) * scale
+    wing_strike_breached = (s1 <= tranche.k_put) or (s1 >= tranche.k_call)
+
+    if not matured:
+        tranche.prev_spot = s1
+        tranche.prev_iv = iv1
+        tranche.prev_strad_px = strad_px1
+        tranche.prev_strad_delta = strad_delta1
+        tranche.prev_wing_px = wing_px1
+        tranche.prev_wing_delta = wing_delta1
+
+    return {
+        "matured": matured,
+        "tau_rem": tau_rem,
+        "k_atm": tranche.k_atm,
+        "k_put": tranche.k_put,
+        "k_call": tranche.k_call,
+        "spot_mark": s1,
+        "wing_strike_breached": bool(wing_strike_breached),
+        "straddle_pnl": straddle_pnl,
+        "wing_theta_cost": wing_theta_cost,
+        "wing_mtm_payoff": wing_mtm_payoff,
+        "wing_total_mtm_pnl": wing_total_mtm_pnl,
+        "net_iron_butterfly_pnl": straddle_pnl + wing_total_mtm_pnl,
+    }
+
+
 def bsm_otm_wing_daily_premium_frac(
     iv_ann: float,
     *,
@@ -1076,7 +1247,7 @@ def simulate_onchain_vrp_events_engine(
 
     # Held positions entering day t (decided at bar t-1 close; shift(1) rule!)
     held_vrp: Dict[str, float] = {"BTC": 0.0, "ETH": 0.0}
-    held_vrp_iv: Dict[str, float] = {"BTC": 0.50, "ETH": 0.55}
+    vrp_tranches: Dict[str, List[VrpVintageTranche]] = {"BTC": [], "ETH": []}
     held_defi: Dict[str, float] = {sym: 0.0 for sym in defi_univ}
     held_events: Dict[str, float] = {"BTC": 0.0, "ETH": 0.0, "DEFI_HEDGE": 0.0}
     held_onchain_lst: float = 0.0
@@ -1153,44 +1324,46 @@ def simulate_onchain_vrp_events_engine(
         bar_vrp_fee_f = 0.0
         bar_vrp_slip_f = 0.0
 
-        # (1) Realize Sleeve 1: Horizon-Consistent Black-76 Iron Butterfly
-        #     (Short `vrp_roll_days` ATM Straddle + Long `vrp_roll_days` OTM Wings at purchased strikes)
+        # (1) Realize Sleeve 1: Stateful Vintage Black-76 Iron Butterfly Ladder
+        #     Each live tranche carries immutable creation-day strikes (K_atm, K_put, K_call)
+        #     and exact remaining maturity (expiry_idx - t)/365, settling at exact intrinsic on expiry.
         if t > 0 and bar_ok:
-            for sym, log_r, bar_iv_now in (
-                ("BTC", btc_log_r, float(bar.btc_bvol_iv)),
-                ("ETH", eth_log_r, float(bar.eth_bvol_iv)),
+            for sym, spot_now, log_r, bar_iv_now in (
+                ("BTC", float(bar.btc_close), btc_log_r, float(bar.btc_bvol_iv)),
+                ("ETH", float(bar.eth_close), eth_log_r, float(bar.eth_bvol_iv)),
             ):
-                w_v = held_vrp[sym]
-                if w_v <= _EPS:
+                live_list = vrp_tranches[sym]
+                if not live_list:
                     continue
-                iv_entry = max(held_vrp_iv[sym], 0.10)
                 iv_mark = max(bar_iv_now, 0.10)
-                mtm = bsm_iron_butterfly_day_mtm(
-                    iv_entry,
-                    log_r,
-                    iv_mark=iv_mark,
-                    wing_cap_sigma=cfg.vrp_wing_cap_sigma,
-                    wing_skew_mult=cfg.vrp_wing_skew_mult,
-                    roll_days=cfg.vrp_roll_days,
-                )
-                if mtm["wing_strike_breached"]:
+                sym_breached = False
+                surviving: List[VrpVintageTranche] = []
+                for tr in live_list:
+                    mtm = mark_vrp_vintage_tranche(
+                        tr,
+                        bar_idx=t,
+                        spot_now=spot_now,
+                        iv_now=iv_mark,
+                        wing_skew_mult=cfg.vrp_wing_skew_mult,
+                    )
+                    if mtm["wing_strike_breached"]:
+                        sym_breached = True
+
+                    # Exact Black-76 MTM decomposition across immutable tranche strikes:
+                    #   gross = straddle_pnl + wing_mtm_payoff
+                    #   wing_cost = wing_theta_cost  (entry wing spread charged when slice opens)
+                    s_gross_f[SLEEVE_VRP] += mtm["straddle_pnl"] + mtm["wing_mtm_payoff"]
+                    bar_vrp_wing_prem_f += mtm["wing_theta_cost"]
+
+                    # Daily dynamic delta-hedge rebalance slippage proportional to realized move
+                    dh_slip = tr.weight * abs(log_r) * (cfg.vrp_delta_hedge_slip_bp / BP_PER_UNIT) * c_mult
+                    bar_vrp_slip_f += dh_slip
+
+                    if not mtm["matured"]:
+                        surviving.append(tr)
+                if sym_breached:
                     wing_cap_activations += 1
-
-                # Exact Black-76 MTM decomposition (ZERO double counting):
-                #   gross = straddle_pnl + wing_mtm_payoff
-                #   wing_cost = wing_theta_cost + wing_spread_cost * c_mult
-                #   gross - wing_cost (at 1x) == straddle_pnl + wing_total_mtm_pnl - wing_spread_cost
-                s_gross_f[SLEEVE_VRP] += w_v * (mtm["straddle_pnl"] + mtm["wing_mtm_payoff"])
-                wing_day_cost = mtm["wing_theta_cost"] + mtm["wing_spread_cost"] * c_mult
-
-                # Daily dynamic delta-hedge rebalance slippage proportional to realized move
-                dh_slip = w_v * abs(log_r) * (cfg.vrp_delta_hedge_slip_bp / BP_PER_UNIT) * c_mult
-                # Roll amortization of Deribit 5.0 bp option fee (1/roll_days per day on steady book)
-                roll_fee = w_v * (cfg.vrp_deribit_fee_bp / BP_PER_UNIT) * (1.0 / float(cfg.vrp_roll_days)) * c_mult
-
-                bar_vrp_wing_prem_f += w_v * wing_day_cost
-                bar_vrp_fee_f += roll_fee
-                bar_vrp_slip_f += dh_slip
+                vrp_tranches[sym] = surviving
 
             s_cost_f[SLEEVE_VRP] += bar_vrp_wing_prem_f + bar_vrp_fee_f + bar_vrp_slip_f
 
@@ -1605,22 +1778,61 @@ def simulate_onchain_vrp_events_engine(
                     target_onchain_atomic = 0.45 * cfg.onchain_arb_sleeve_budget * conv_a * onchain_cap_scale
 
         # ---- 4D. Apply Rebalance Deadband (Never Blocking Reductions!) & Charge Turnover Costs ----
-        # Sleeve 1 Turnover & Costs
+        # Sleeve 1 Vintage Ladder Lifecycle:
+        #   - Surviving tranches KEEP their frozen original strikes & expiry.
+        #   - Risk reductions / pause-gate flattens scale down or close surviving tranches immediately.
+        #   - Increases / daily rolls open at most ONE new `1 / vrp_roll_days` vintage tranche at actual
+        #     (S_t, iv_t), charging Deribit fee, vega slippage, and wing spread on the opened/closed slice.
         vrp_turn = 0.0
         new_vrp: Dict[str, float] = {}
-        for sym in ("BTC", "ETH"):
-            nw = _apply_deadband_preserving_reductions(held_vrp[sym], target_vrp[sym], cfg.rebalance_deadband)
-            dw = abs(nw - held_vrp[sym])
-            if dw > 1.0e-9:
-                vrp_turn += dw
+        for sym, spot_now, bar_iv_now in (
+            ("BTC", float(bar.btc_close) if bar_ok else 0.0, float(bar.btc_bvol_iv) if bar_ok else 0.0),
+            ("ETH", float(bar.eth_close) if bar_ok else 0.0, float(bar.eth_bvol_iv) if bar_ok else 0.0),
+        ):
+            desired_w = _apply_deadband_preserving_reductions(held_vrp[sym], target_vrp[sym], cfg.rebalance_deadband)
+            if not bar_ok:
+                desired_w = 0.0
+            surviving_w = math.fsum(tr.weight for tr in vrp_tranches[sym])
+            if desired_w < surviving_w - 1.0e-12:
+                closed_w = surviving_w - desired_w
+                if desired_w <= 1.0e-12:
+                    vrp_tranches[sym] = []
+                else:
+                    scale_down = desired_w / surviving_w
+                    for tr in vrp_tranches[sym]:
+                        tr.weight *= scale_down
+                vrp_turn += closed_w
                 total_trades += 1
-            new_vrp[sym] = nw
-        if vrp_turn > 0.0:
-            fee_tr = vrp_turn * (cfg.vrp_deribit_fee_bp / BP_PER_UNIT) * c_mult
-            slip_tr = vrp_turn * (cfg.vrp_vega_slippage_bp / BP_PER_UNIT) * c_mult
-            bar_vrp_fee_f += fee_tr
-            bar_vrp_slip_f += slip_tr
-            s_cost_f[SLEEVE_VRP] += fee_tr + slip_tr
+                fee_tr = closed_w * (cfg.vrp_deribit_fee_bp / BP_PER_UNIT) * c_mult
+                slip_tr = closed_w * (cfg.vrp_vega_slippage_bp / BP_PER_UNIT) * c_mult
+                bar_vrp_fee_f += fee_tr
+                bar_vrp_slip_f += slip_tr
+                s_cost_f[SLEEVE_VRP] += fee_tr + slip_tr
+            elif bar_ok and desired_w > surviving_w + 1.0e-12:
+                max_slice = desired_w / float(cfg.vrp_roll_days)
+                new_slice_w = min(desired_w - surviving_w, max_slice)
+                if new_slice_w > 1.0e-9:
+                    tr_new, wing_sp_frac = open_vrp_vintage_tranche(
+                        sym,
+                        open_idx=t,
+                        spot_entry=spot_now,
+                        iv_entry=bar_iv_now,
+                        weight=new_slice_w,
+                        wing_cap_sigma=cfg.vrp_wing_cap_sigma,
+                        wing_skew_mult=cfg.vrp_wing_skew_mult,
+                        roll_days=cfg.vrp_roll_days,
+                    )
+                    vrp_tranches[sym].append(tr_new)
+                    vrp_turn += new_slice_w
+                    total_trades += 1
+                    fee_tr = new_slice_w * (cfg.vrp_deribit_fee_bp / BP_PER_UNIT) * c_mult
+                    slip_tr = new_slice_w * (cfg.vrp_vega_slippage_bp / BP_PER_UNIT) * c_mult
+                    wing_sp_tr = wing_sp_frac * c_mult
+                    bar_vrp_fee_f += fee_tr
+                    bar_vrp_slip_f += slip_tr
+                    bar_vrp_wing_prem_f += wing_sp_tr
+                    s_cost_f[SLEEVE_VRP] += fee_tr + slip_tr + wing_sp_tr
+            new_vrp[sym] = math.fsum(tr.weight for tr in vrp_tranches[sym])
         sleeve_turnover_sum[SLEEVE_VRP] += vrp_turn
 
         # Sleeve 2 Turnover & Costs (strictly preserve exact dollar-neutrality!)
@@ -1744,7 +1956,6 @@ def simulate_onchain_vrp_events_engine(
         # Roll forward held positions for bar t+1
         held_vrp = new_vrp
         if bar_ok:
-            held_vrp_iv = {"BTC": float(bar.btc_bvol_iv), "ETH": float(bar.eth_bvol_iv)}
             if bar.lst_quote_observed and _is_finite_number(bar.lst_peg_discount_bp):
                 held_lst_prev_disc_bp = float(bar.lst_peg_discount_bp)  # type: ignore[arg-type]
             else:

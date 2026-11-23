@@ -1931,9 +1931,9 @@ def simulate_l2_depth_mm_engine(
                 if quote_side_usd < cfg.min_order_usd:
                     continue
 
-                # Side-specific price-touch evidence from [bar.low, bar.high]:
-                # - Resting bid fills ONLY if bar.low <= as_quote.bid_px
-                # - Resting ask fills ONLY if bar.high >= as_quote.ask_px
+                # Side-specific price-touch evidence strictly inside [bar.low, bar.high]:
+                # - Resting bid fills ONLY if bar.low <= as_quote.bid_px <= bar.high
+                # - Resting ask fills ONLY if bar.low <= as_quote.ask_px <= bar.high
                 # - Each side's filled quantity is strictly capped at <= 1.00 * quote_side_usd (NEVER > 100%)
                 # - Matched round-trip spread capture applies ONLY on min(buy_usd, sell_usd) when BOTH sides touched
                 # - Unmatched single-side fill creates explicit directional inventory marked to bar close
@@ -1944,8 +1944,26 @@ def simulate_l2_depth_mm_engine(
 
                 bid_px = as_quote.bid_px
                 ask_px = as_quote.ask_px
-                bid_touched = (bid_px is not None) and (bid_px > 0.0) and (bar_lo_s3 <= bid_px)
-                ask_touched = (ask_px is not None) and (ask_px > 0.0) and (bar_hi_s3 >= ask_px)
+                range_valid_s3 = (
+                    math.isfinite(bar_lo_s3)
+                    and math.isfinite(bar_hi_s3)
+                    and (bar_lo_s3 > 0.0)
+                    and (bar_lo_s3 <= bar_hi_s3)
+                )
+                bid_touched = (
+                    range_valid_s3
+                    and (bid_px is not None)
+                    and math.isfinite(bid_px)
+                    and (bid_px > 0.0)
+                    and (bar_lo_s3 <= bid_px <= bar_hi_s3)
+                )
+                ask_touched = (
+                    range_valid_s3
+                    and (ask_px is not None)
+                    and math.isfinite(ask_px)
+                    and (ask_px > 0.0)
+                    and (bar_lo_s3 <= ask_px <= bar_hi_s3)
+                )
 
                 if bid_touched and ask_touched:
                     s3_both_touches += 1
@@ -3628,17 +3646,7 @@ def load_l2_depth_mm_panel_from_disk(
             return None
         return ts_d.tz_localize(None).normalize()
 
-    def _parse_bbo_row_dates(df_bbo: Any, dir_day: Any) -> Any:
-        ts_col = None
-        for cand in ("time", "timestamp", "ts_ms", "ts", "date", "datetime"):
-            if cand in df_bbo.columns:
-                ts_col = cand
-                break
-        if ts_col is None:
-            if dir_day is None:
-                return None
-            return pd.Series(dir_day, index=df_bbo.index)
-        s_col = df_bbo[ts_col]
+    def _parse_ts_series_to_utc_day(s_col: Any) -> Any:
         if pd.api.types.is_numeric_dtype(s_col):
             num_s = pd.to_numeric(s_col, errors="coerce")
             med = float(num_s.dropna().abs().median() or 0.0)
@@ -3646,12 +3654,62 @@ def load_l2_depth_mm_panel_from_disk(
             dt_s = pd.to_datetime(num_s, unit=unit, utc=True, errors="coerce")
         else:
             dt_s = pd.to_datetime(s_col, utc=True, errors="coerce")
-        dt_naive = dt_s.dt.tz_convert("UTC").dt.tz_localize(None).dt.normalize()
-        if dir_day is not None:
-            dt_naive = dt_naive.fillna(dir_day)
-            # Never backdate an observation earlier than its dated directory partition
-            dt_naive = dt_naive.where(dt_naive >= dir_day, dir_day)
-        return dt_naive
+        return dt_s.dt.tz_convert("UTC").dt.tz_localize(None).dt.normalize()
+
+    def _parse_bbo_row_dates(df_bbo: Any, dir_day: Any) -> Any:
+        """Compute strictly causal UTC availability day per BBO row.
+
+        - If an explicit receipt/arrival timestamp column exists (``recv_ts_ms``,
+          ``recv_ms``, ``recv_ts``, ``arrival_ts_ms``, ``arrival_ts``, ``local_ts_ms``,
+          ``local_ts``), bucket every quote strictly by its UTC receipt day (never the
+          filename/directory partition or exchange timestamp; rows missing receipt time
+          drop via NaT).
+        - If ONLY exchange timestamps exist (as emitted by ``apex/hl_recorder.py``,
+          which partitions by exchange ``time`` without receipt time), apply a strict
+          causal +1-day shift (exchange-day ``d`` becomes available at ``d + 1``) so a
+          quote near UTC midnight received after 00:00 can NEVER leak into day ``d``.
+        """
+        recv_col = None
+        for cand in (
+            "recv_ts_ms",
+            "recv_ms",
+            "recv_ts",
+            "arrival_ts_ms",
+            "arrival_ts",
+            "local_ts_ms",
+            "local_ts",
+        ):
+            if cand in df_bbo.columns:
+                recv_col = cand
+                break
+
+        exch_col = None
+        for cand in ("time", "timestamp", "ts_ms", "ts", "date", "datetime"):
+            if cand in df_bbo.columns:
+                exch_col = cand
+                break
+
+        if recv_col is not None:
+            recv_day = _parse_ts_series_to_utc_day(df_bbo[recv_col])
+            if exch_col is not None:
+                exch_day = _parse_ts_series_to_utc_day(df_bbo[exch_col])
+                # Never allow causal inversion where availability precedes exchange day
+                both_ok = recv_day.notna() & exch_day.notna()
+                recv_day = recv_day.where(~both_ok | (recv_day >= exch_day), exch_day)
+            return recv_day
+
+        # Exchange-only BBO file (no receipt timestamp column): shift availability strictly +1 UTC day
+        if exch_col is None:
+            if dir_day is None:
+                return None
+            exch_day = pd.Series(dir_day, index=df_bbo.index)
+        else:
+            exch_day = _parse_ts_series_to_utc_day(df_bbo[exch_col])
+            if dir_day is not None:
+                exch_day = exch_day.fillna(dir_day)
+                # Never backdate an observation earlier than its dated directory partition
+                exch_day = exch_day.where(exch_day >= dir_day, dir_day)
+        return exch_day + pd.Timedelta(days=1)
 
     if tape_bbo_dir.is_dir() and max_tape_files > 0:
         day_dirs = sorted(p for p in tape_bbo_dir.iterdir() if p.is_dir())
@@ -3829,6 +3887,7 @@ def load_l2_depth_mm_panel_from_disk(
             "tape_bbo_coins_found": len(causal_last_spreads),
             "tape_bbo_causal_bars_calibrated": int(causal_bars_calibrated),
             "tape_bbo_calibration_mode": "CAUSAL_EXPANDING_MEDIAN_BAR_GE_OBS_DATE",
+            "tape_bbo_receipt_gating": "RECEIPT_TS_OR_EXCHANGE_PLUS_1D",
             "tape_bbo_median_spread_bp": None if med_tape_sp is None else _clean_float(med_tape_sp, 4),
             "depth_arrival_lag_days": int(lag_days),
             "max_depth_stale_days": int(max_depth_stale_days),

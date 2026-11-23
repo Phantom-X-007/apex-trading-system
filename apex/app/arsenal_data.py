@@ -3658,6 +3658,10 @@ def _load_omni_market_payload(root_path: Path) -> Dict[str, Any]:
         "fee_schedule_verified": False,
         "is_live_data": False,
         "live_claims": False,
+        "sleeves": [],
+        "engine_perf_by_id": {},
+        "equity_curve_tail": [],
+        "aum_capacity_by_venue_mode": {},
     }
     if not summary_p.is_file() or summary_p.is_symlink():
         return empty
@@ -3668,6 +3672,80 @@ def _load_omni_market_payload(root_path: Path) -> Dict[str, Any]:
         if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
             return {**empty, "available": False, "status": "SAFETY_CONTRACT_MISMATCH"}
         flag = raw.get("flagship_omni_stack") if isinstance(raw.get("flagship_omni_stack"), Mapping) else {}
+        raw_sleeves = flag.get("sleeves") if isinstance(flag.get("sleeves"), Mapping) else {}
+
+        sleeves_list: List[Dict[str, Any]] = []
+        eng_agg: Dict[str, Dict[str, Any]] = {}
+        for sid, sdata in raw_sleeves.items():
+            if not isinstance(sdata, Mapping):
+                continue
+            pnl_f = _safe_float(sdata.get("pnl_contribution_usd"), 2) or 0.0
+            sr_f = _safe_float(sdata.get("standalone_sharpe"), 3) or 0.0
+            cagr_f = _safe_float(sdata.get("standalone_cagr"), 4) or 0.0
+            dd_f = _safe_float(sdata.get("standalone_max_dd"), 4) or 0.0
+            wt_f = _safe_float(sdata.get("avg_weight"), 4) or 0.0
+            bars_i = int(sdata.get("active_bars") or 0)
+            eid = str(sdata.get("engine_id") or "")
+            vert = str(sdata.get("vertical") or "")
+            sleeves_list.append({
+                "sleeve_id": str(sid),
+                "label": str(sdata.get("label") or sid),
+                "engine_id": eid,
+                "vertical": vert,
+                "hl_only_eligible": bool(sdata.get("hl_only_eligible", False)),
+                "avg_weight": wt_f,
+                "standalone_sharpe": sr_f,
+                "standalone_cagr": cagr_f,
+                "standalone_max_dd": dd_f,
+                "active_bars": bars_i,
+                "pnl_contribution_usd": pnl_f,
+            })
+            if eid:
+                cur = eng_agg.setdefault(eid, {
+                    "engine_id": eid,
+                    "vertical": vert,
+                    "sleeves_count": 0,
+                    "active_bars": 0,
+                    "total_avg_weight": 0.0,
+                    "total_pnl_usd": 0.0,
+                    "best_sharpe": None,
+                    "best_cagr": None,
+                    "best_sleeve_label": "",
+                })
+                cur["sleeves_count"] += 1
+                cur["active_bars"] = max(cur["active_bars"], bars_i)
+                cur["total_avg_weight"] = round(cur["total_avg_weight"] + wt_f, 4)
+                cur["total_pnl_usd"] = round(cur["total_pnl_usd"] + pnl_f, 2)
+                if cur["best_sharpe"] is None or sr_f > cur["best_sharpe"]:
+                    cur["best_sharpe"] = sr_f
+                    cur["best_cagr"] = cagr_f
+                    cur["best_sleeve_label"] = str(sdata.get("label") or sid)
+
+        sleeves_list.sort(key=lambda r: (r["pnl_contribution_usd"], r["standalone_sharpe"]), reverse=True)
+
+        # Also add omni_market_unified_stack master entry into engine_perf_by_id
+        fm = dict(flag.get("metrics") or {})
+        fa = dict(flag.get("decimal_nav_accounting") or {})
+        dr = dict(raw.get("date_range") or {})
+        eng_agg["omni_market_unified_stack"] = {
+            "engine_id": "omni_market_unified_stack",
+            "vertical": "ALL_6_GLOBAL_VERTICALS",
+            "sleeves_count": int(raw.get("total_sleeves_loaded") or len(sleeves_list)),
+            "active_bars": int(dr.get("sim_days") or 0),
+            "total_avg_weight": 1.0,
+            "total_pnl_usd": _safe_float(fa.get("net_pnl_usd"), 2) or 0.0,
+            "best_sharpe": _safe_float(fm.get("sharpe"), 3) or 0.0,
+            "best_cagr": _safe_float(fm.get("cagr"), 4) or 0.0,
+            "best_sleeve_label": "Flagship Dynamic Ratchet (Separate Margin)",
+        }
+
+        eq_tail_raw = flag.get("equity_curve_tail") if isinstance(flag.get("equity_curve_tail"), list) else []
+        eq_tail = [
+            {"date": str(pt.get("date") or ""), "nav_usd": _safe_float(pt.get("nav_usd"), 2) or 0.0}
+            for pt in eq_tail_raw[-120:]
+            if isinstance(pt, Mapping)
+        ]
+
         return {
             "available": True,
             "status": "ON_DISK_VERIFIED",
@@ -3682,15 +3760,60 @@ def _load_omni_market_payload(root_path: Path) -> Dict[str, Any]:
             "real_historical_market_data": bool(raw.get("real_historical_market_data", False)),
             "engines_loaded": list(raw.get("engines_loaded") or []),
             "total_sleeves_loaded": int(raw.get("total_sleeves_loaded") or 0),
-            "date_range": dict(raw.get("date_range") or {}),
-            "flagship_metrics": dict(flag.get("metrics") or {}),
+            "date_range": dr,
+            "flagship_metrics": fm,
             "flagship_telemetry": dict(flag.get("portfolio_telemetry") or {}),
-            "flagship_accounting": dict(flag.get("decimal_nav_accounting") or {}),
+            "flagship_accounting": fa,
             "verticals": dict(flag.get("verticals") or {}),
+            "sleeves": sleeves_list,
+            "engine_perf_by_id": eng_agg,
+            "equity_curve_tail": eq_tail,
+            "aum_capacity_by_venue_mode": dict(raw.get("aum_capacity_by_venue_mode") or {}),
             "bandit_vs_static_ab": dict(raw.get("bandit_vs_static_ab") or {}),
             "multi_venue_omni_matrix": list(raw.get("multi_venue_omni_matrix") or []),
             "cost_stress_ladder": list(raw.get("cost_stress_ladder") or []),
             "statistical_validation": dict(raw.get("statistical_validation") or {}),
+            "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
+        }
+    except Exception:
+        return empty
+
+
+def _load_unified_real_stack_payload(root_path: Path) -> Dict[str, Any]:
+    """Read-only loader for Wave 17 Unified Top-150 Crypto Real-Tape Stack on disk."""
+    rel_path = "state/paper/unified_real_stack/unified_stack_summary.json"
+    summary_p = root_path / "state" / "paper" / "unified_real_stack" / "unified_stack_summary.json"
+    empty: Dict[str, Any] = {
+        "available": False,
+        "status": "NOT YET WRITTEN",
+        "state_path": rel_path,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+    }
+    if not summary_p.is_file() or summary_p.is_symlink():
+        return empty
+    try:
+        raw = json.loads(summary_p.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            return empty
+        if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
+            return {**empty, "available": False, "status": "SAFETY_CONTRACT_MISMATCH"}
+        return {
+            "available": True,
+            "status": "ON_DISK_VERIFIED",
+            "state_path": rel_path,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "date_range": dict(raw.get("date_range") or {}),
+            "universe_summary": dict(raw.get("universe_summary") or {}),
+            "multi_venue_matrix": list(raw.get("multi_venue_matrix") or []),
+            "aum_capacity_by_venue_mode": dict(raw.get("aum_capacity_by_venue_mode") or {}),
             "summary_sha256": str(raw.get("summary_sha256") or "")[:16],
         }
     except Exception:
@@ -3720,6 +3843,14 @@ def build_arsenal_payload(
     total_system = _load_total_system_payload()
     wave16_guardrails = _load_wave16_guardrails_payload()
     omni_market_stack = _load_omni_market_payload(root_path)
+    unified_real_stack = _load_unified_real_stack_payload(root_path)
+
+    # Attach real on-disk PC shadow performance onto matching Wave 17 frontier_catalog rows
+    eng_perf_map = omni_market_stack.get("engine_perf_by_id") if isinstance(omni_market_stack.get("engine_perf_by_id"), Mapping) else {}
+    for item in frontier_catalog:
+        eid = str(item.get("engine_id") or "")
+        if eid in eng_perf_map:
+            item["real_pc_perf"] = dict(eng_perf_map[eid])
 
     by_category: Dict[str, int] = {cat: 0 for cat in CATEGORY_ORDER}
     verified_by_category: Dict[str, int] = {cat: 0 for cat in CATEGORY_ORDER}
@@ -3762,6 +3893,7 @@ def build_arsenal_payload(
         "wave16_guardrails_available": bool(wave16_guardrails.get("available")),
         "wave16_guardrails_active": int(wave16_guardrails.get("active_count") or 0),
         "omni_market_stack_available": bool(omni_market_stack.get("available")),
+        "unified_real_stack_available": bool(unified_real_stack.get("available")),
     }
 
     payload: Dict[str, Any] = {
@@ -3780,6 +3912,7 @@ def build_arsenal_payload(
         "total_system": total_system,
         "wave16_guardrails": wave16_guardrails,
         "omni_market_stack": omni_market_stack,
+        "unified_real_stack": unified_real_stack,
         "summary": summary,
         "disclosures": [
             "Proven core strategies & stacks reflect apex.app.data.strategies() on-disk forward records.",

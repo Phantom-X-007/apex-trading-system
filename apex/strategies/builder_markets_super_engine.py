@@ -631,10 +631,17 @@ class BuilderMarketPanel:
     data_age_hours: Optional[float] = None
     data_age_ms: Optional[int] = None
     as_of_ts_ms: Optional[int] = None
+    min_history_bars: int = 1
 
     def __post_init__(self) -> None:
         if not self.dates or not self.assets:
             raise ValueError("BuilderMarketPanel requires non-empty dates and assets")
+        if (
+            isinstance(self.min_history_bars, bool)
+            or not isinstance(self.min_history_bars, int)
+            or self.min_history_bars < 1
+        ):
+            raise ValueError(f"min_history_bars must be an int >= 1, got {self.min_history_bars!r}")
         n = len(self.dates)
         for a in self.assets:
             if a not in self.bars:
@@ -999,6 +1006,7 @@ def run_corporate_action_split_guard(
     prev_open_ms: Dict[str, Optional[int]] = {a: None for a in assets}
     cum_mult: Dict[str, float] = {a: 1.0 for a in assets}
     cooldown_until: Dict[str, int] = {a: -1 for a in assets}
+    valid_bars_seen: Dict[str, int] = {a: 0 for a in assets}
     records: List[QuarantinedBarRecord] = []
 
     for t in range(n_days):
@@ -1109,6 +1117,7 @@ def run_corporate_action_split_guard(
                         else:
                             reason_code = "CORPORATE_ACTION_JUMP_GT_35PCT"
 
+            valid_bars_seen[a] += 1
             if split_triggered and prev_raw_close[a] is not None:
                 q_mask[a][t] = True
                 cooldown_until[a] = max(cooldown_until[a], t + cfg.split_quarantine_cooldown_bars)
@@ -1134,6 +1143,13 @@ def run_corporate_action_split_guard(
                 if t <= cooldown_until[a]:
                     blk_mask[a][t] = True
                 clean_ret[a][t] = 0.0 if r_raw is None else float(r_raw)
+
+            # Causal point-in-time min_history_bars & unknown-funding opening guards
+            # (block new entries/increases without quarantining clean returns or blocking reductions!)
+            if valid_bars_seen[a] < panel.min_history_bars:
+                blk_mask[a][t] = True
+            if bar.funding_rate_daily is None or not _is_finite_real(bar.funding_rate_daily):
+                blk_mask[a][t] = True
 
             m = cum_mult[a]
             adj_o[a][t] = float(bar.open) * m
@@ -1726,16 +1742,19 @@ def _project_central_book_caps(
         hw = float(held_weights.get(a, 0.0))
         bar = panel.bars[a][t]
 
-        # 1. Split quarantine & emergency funding guard (never blocks risk reductions!)
+        # 1. Split quarantine, unknown funding & emergency funding guard (never blocks risk reductions!)
+        unknown_funding = (bar.funding_rate_daily is None) or (
+            not _is_finite_real(bar.funding_rate_daily)
+        )
         emergency_fund = (
-            _is_finite_real(bar.funding_rate_daily)
+            (not unknown_funding)
             and abs(float(bar.funding_rate_daily)) >= cfg.emergency_daily_funding_cap
             and (val * float(bar.funding_rate_daily) > 0.0)  # Paying extreme funding
         )
         if guard.quarantined_mask[a][t]:
             # Immediate flatten on corporate-action discontinuity
             val = 0.0
-        elif guard.opening_blocked_mask[a][t] or emergency_fund:
+        elif guard.opening_blocked_mask[a][t] or unknown_funding or emergency_fund:
             # Allow only reductions toward zero
             if abs(hw) <= _EPS:
                 val = 0.0
@@ -2955,6 +2974,7 @@ def verify_builder_lookahead_invariance(
         data_age_hours=panel.data_age_hours,
         data_age_ms=panel.data_age_ms,
         as_of_ts_ms=panel.as_of_ts_ms,
+        min_history_bars=panel.min_history_bars,
     )
 
     base_guard = run_corporate_action_split_guard(panel, cfg, live=False)
@@ -3253,6 +3273,7 @@ def _slice_panel(panel: BuilderMarketPanel, end_exclusive: int) -> BuilderMarket
         data_age_hours=panel.data_age_hours,
         data_age_ms=panel.data_age_ms,
         as_of_ts_ms=panel.as_of_ts_ms,
+        min_history_bars=panel.min_history_bars,
     )
 
 
@@ -3766,8 +3787,31 @@ def load_builder_panel_from_disk(
     frames: Dict[str, Any] = {}
     fund_frames: Dict[str, Any] = {}
     meta_map: Dict[str, BuilderAssetMeta] = {}
+    eff_min_bars = max(1, int(min_bars))
+
+    def _parse_arrival_val_ms(val: Any, *, is_epoch_ms: bool) -> Optional[int]:
+        if val is None or pd.isna(val):
+            return None
+        if is_epoch_ms:
+            if _is_finite_real(val):
+                iv = int(round(float(val)))
+                return iv if iv > 0 else None
+            return None
+        try:
+            pts = pd.Timestamp(val)
+        except Exception:
+            return None
+        if pd.isna(pts):
+            return None
+        if pts.tzinfo is not None:
+            pts = pts.tz_convert("UTC")
+        else:
+            pts = pts.tz_localize("UTC")
+        return int(round(pts.timestamp() * 1000.0))
 
     # 1. Load Hyperliquid HIP-3 daily candles (`xyz_*`, `io_*`, `para_*`)
+    #    NEVER pre-filter assets by full-window `min_bars` before `max_assets` selection!
+    #    Keep every series with >= 1 bar and enforce `min_history_bars` causally point-in-time.
     if d1_dir.is_dir():
         for pq in sorted(d1_dir.glob("*.parquet")):
             stem = pq.stem
@@ -3786,7 +3830,7 @@ def load_builder_panel_from_disk(
             df = df[~df.index.duplicated(keep="last")].sort_index()
             if cutoff_ts is not None:
                 df = df[df.index + pd.Timedelta(days=1) <= cutoff_ts]
-            if len(df) < min_bars:
+            if len(df) < 1:
                 continue
             if not all(col in df.columns for col in ("o", "h", "l", "c", "v")):
                 continue
@@ -3842,18 +3886,37 @@ def load_builder_panel_from_disk(
             df = df[~df.index.duplicated(keep="last")].sort_index()
             if cutoff_ts is not None:
                 df = df[df.index + pd.Timedelta(hours=1) <= cutoff_ts]
+            if len(df) < 1:
+                continue
+            tf_has_arr_ms = "arrival_ts_ms" in df.columns
+            tf_has_arr_ts = "arrival_ts" in df.columns
+            if tf_has_arr_ms or tf_has_arr_ts:
+                arr_vals: List[float] = []
+                for idx_i in range(len(df)):
+                    v_arr: Optional[int] = None
+                    if tf_has_arr_ms:
+                        v_arr = _parse_arrival_val_ms(df["arrival_ts_ms"].iloc[idx_i], is_epoch_ms=True)
+                    if v_arr is None and tf_has_arr_ts:
+                        v_arr = _parse_arrival_val_ms(df["arrival_ts"].iloc[idx_i], is_epoch_ms=False)
+                    arr_vals.append(float("nan") if v_arr is None else float(v_arr))
+                df["_arr_ms"] = arr_vals
             grp = df.groupby(df.index.floor("D"))
             qvol_col = "qvol" if "qvol" in df.columns else None
-            daily_df = pd.DataFrame({
+            daily_cols: Dict[str, Any] = {
                 "o": grp["close"].first().astype(float),
                 "h": grp["close"].max().astype(float),
                 "l": grp["close"].min().astype(float),
                 "c": grp["close"].last().astype(float),
                 "v_usd": grp[qvol_col].sum().astype(float) if qvol_col else pd.Series(0.0, index=grp["close"].first().index),
-            })
+            }
+            if "_arr_ms" in df.columns:
+                daily_cols["arrival_ts_ms"] = grp["_arr_ms"].apply(
+                    lambda s: float("nan") if s.isna().any() else float(s.max())
+                )
+            daily_df = pd.DataFrame(daily_cols)
             if cutoff_ts is not None:
                 daily_df = daily_df[daily_df.index + pd.Timedelta(days=1) <= cutoff_ts]
-            if len(daily_df) < min_bars:
+            if len(daily_df) < 1:
                 continue
             frames[canon] = daily_df
             meta_map[canon] = BuilderAssetMeta(
@@ -3868,9 +3931,9 @@ def load_builder_panel_from_disk(
             )
 
     if not frames:
-        raise ValueError(f"No valid builder parquet series with >= {min_bars} bars found under {root_path}")
+        raise ValueError(f"No valid builder parquet series with >= 1 bar found under {root_path}")
 
-    # Deterministic market selection strictly by canonical asset symbol (ZERO peeking at future volumes!)
+    # Deterministic market selection strictly by canonical asset symbol (ZERO peeking at future volumes or lengths!)
     selected_assets = sorted(frames.keys())
     if max_assets is not None and len(selected_assets) > max_assets:
         selected_assets = selected_assets[: max(0, int(max_assets))]
@@ -3886,6 +3949,8 @@ def load_builder_panel_from_disk(
     bars_out: Dict[str, Tuple[BuilderBar, ...]] = {}
     for a in selected_assets:
         df = frames[a]
+        has_arr_ms_col = "arrival_ts_ms" in df.columns
+        has_arr_ts_col = "arrival_ts" in df.columns
         f_ser = fund_frames.get(a)
         df_by_day = {ts.strftime("%Y-%m-%d"): row for ts, row in df.iterrows()}
         f_by_day: Dict[str, float] = {}
@@ -3916,12 +3981,23 @@ def load_builder_panel_from_disk(
                     if d_col in row and not pd.isna(row[d_col]):
                         depth_usd = float(row[d_col])
                         break
+                # Preserve exact recorded arrival receipt timestamp (NEVER overwrite with close_ms!)
+                if has_arr_ms_col or has_arr_ts_col:
+                    parsed_arr: Optional[int] = None
+                    if has_arr_ms_col:
+                        parsed_arr = _parse_arrival_val_ms(row["arrival_ts_ms"], is_epoch_ms=True)
+                    if parsed_arr is None and has_arr_ts_col:
+                        parsed_arr = _parse_arrival_val_ms(row["arrival_ts"], is_epoch_ms=False)
+                    # Fail closed when arrival column exists on parquet but row receipt is missing/NaN!
+                    arr_ms = parsed_arr if parsed_arr is not None else (close_ms + DAY_MS)
+                else:
+                    arr_ms = close_ms
                 seq.append(
                     BuilderBar(
                         date=d_str,
                         open_ts_ms=open_ms,
                         close_ts_ms=close_ms,
-                        arrival_ts_ms=close_ms,
+                        arrival_ts_ms=arr_ms,
                         open=o_px,
                         high=h_px,
                         low=l_px,
@@ -3999,6 +4075,7 @@ def load_builder_panel_from_disk(
         data_age_hours=obs_data_age_hours,
         data_age_ms=obs_data_age_ms,
         as_of_ts_ms=as_of_ts_ms,
+        min_history_bars=eff_min_bars,
     )
 
 

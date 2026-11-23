@@ -749,6 +749,7 @@ class OutcomeLegQuote:
     ask_usd: Optional[float]
     ts_ms: int
     arrival_ts_ms: Optional[int] = None
+    expiry_ts_ms: Optional[int] = None
 
     @property
     def event_ts_ms(self) -> int:
@@ -1239,6 +1240,12 @@ def evaluate_dutch_book_question(
         return {"executable": False, "reject_reason": "missing_expiry"}
     if question.expiry_ts_ms <= decision_ts_ms:
         return {"executable": False, "reject_reason": "expired_contract"}
+    for leg in question.outcomes:
+        if leg.expiry_ts_ms is not None:
+            if isinstance(leg.expiry_ts_ms, bool) or not isinstance(leg.expiry_ts_ms, int):
+                return {"executable": False, "reject_reason": "missing_expiry"}
+            if leg.expiry_ts_ms <= decision_ts_ms:
+                return {"executable": False, "reject_reason": "expired_contract"}
 
     ok_qts, err_qts = _check_quote_freshness(
         question.ts_ms, question.arrival_ts_ms, decision_ts_ms, config.max_quote_age_ms
@@ -2984,12 +2991,13 @@ def simulate_prediction_outcome_engine(
                     _bump_rej(invalid_mtm_reason_by_id[pos.contract_key])
 
         # 5. Update strictly causal historical memory AFTER all day t decisions are complete
-        for sym, sp in day.spot_prices.items():
-            if _is_finite_number(sp) and float(sp) > 0.0:
-                spot_history.setdefault(str(sym).upper(), []).append(float(sp))
-        for sym, bv in day.bvol_iv.items():
-            if _is_finite_number(bv) and float(bv) > 0.0:
-                prev_day_bvol[str(sym).upper()] = float(bv)
+        if clock_ok:
+            for sym, sp in day.spot_prices.items():
+                if _is_finite_number(sp) and float(sp) > 0.0:
+                    spot_history.setdefault(str(sym).upper(), []).append(float(sp))
+            for sym, bv in day.bvol_iv.items():
+                if _is_finite_number(bv) and float(bv) > 0.0:
+                    prev_day_bvol[str(sym).upper()] = float(bv)
 
         # 6. Compute exact Decimal end-of-day NAV & per-sleeve attribution
         curr_nav_usd = _current_nav_usd()
@@ -3636,12 +3644,47 @@ def load_outcomes_panel_from_disk(
     def _ts_to_utc_ms(ts_val: Any) -> Optional[int]:
         if ts_val is None or pd.isna(ts_val):
             return None
-        pts = pd.Timestamp(ts_val)
+        try:
+            pts = pd.Timestamp(ts_val)
+        except Exception:
+            return None
+        if pd.isna(pts):
+            return None
         if pts.tzinfo is not None:
             pts = pts.tz_convert("UTC")
         else:
             pts = pts.tz_localize("UTC")
         return int(pts.timestamp() * 1000)
+
+    def _ts_col_to_utc_ms(row_obj: Any, col: Optional[str]) -> Optional[int]:
+        if col is None:
+            return None
+        val = row_obj.get(col)
+        if val is None or pd.isna(val):
+            return None
+        if col.endswith("_ms"):
+            if _is_finite_number(val):
+                iv = int(round(float(val)))
+                return iv if iv > 0 else None
+            return None
+        return _ts_to_utc_ms(val)
+
+    def _extract_quote_arrival_ms(
+        row_obj: Any,
+        has_arr_ms_col: bool,
+        has_arr_ts_col: bool,
+        fallback_ts_ms: int,
+    ) -> Optional[int]:
+        if has_arr_ms_col:
+            v = _ts_col_to_utc_ms(row_obj, "arrival_ts_ms")
+            if v is not None:
+                return v
+            if has_arr_ts_col:
+                return _ts_col_to_utc_ms(row_obj, "arrival_ts")
+            return None
+        if has_arr_ts_col:
+            return _ts_col_to_utc_ms(row_obj, "arrival_ts")
+        return fallback_ts_ms
 
     def _parse_leg_seq(val: Any) -> Optional[List[Any]]:
         if val is None:
@@ -3663,8 +3706,9 @@ def load_outcomes_panel_from_disk(
         return None
 
     # Authoritative binary settlements ONLY — NEVER infer settlements retroactively from
-    # later quotes (mid >= 0.90 / <= 0.10) or future daily spot snapshots!
-    # Unresolved positions stay OPEN until genuine resolution evidence arrives with
+    # later quotes (mid >= 0.90 / <= 0.10) or future daily spot snapshots, and NEVER
+    # substitute event time (`resolution_ts` / `resolved_ts` / quote `ts`) for actual receipt!
+    # Unresolved positions stay OPEN until genuine resolution receipt arrives with
     # resolution_arrival_ts_ms <= decision_ts_ms.
     settlements_by_date: Dict[str, Dict[str, float]] = {}
     settlement_arrivals_by_date: Dict[str, Dict[str, int]] = {}
@@ -3674,10 +3718,13 @@ def load_outcomes_panel_from_disk(
         payoff_raw: Any,
         res_arr_ms: Optional[int],
         exp_ms: Optional[int] = None,
+        res_event_ts_ms: Optional[int] = None,
     ) -> None:
         if not _is_finite_number(payoff_raw) or res_arr_ms is None:
             return
         if exp_ms is not None and res_arr_ms < exp_ms:
+            return
+        if res_event_ts_ms is not None and res_arr_ms < res_event_ts_ms:
             return
         pay = 1.0 if float(payoff_raw) >= 0.5 else 0.0
         # Map resolution onto the UTC bar day whose decision_ts_ms >= res_arr_ms
@@ -3693,18 +3740,31 @@ def load_outcomes_panel_from_disk(
         (c for c in ("settlement", "resolution_payoff", "resolved_payoff", "payoff") if c in all_df.columns),
         None,
     )
-    res_ts_col = next(
-        (c for c in ("resolution_arrival_ts", "resolution_ts", "resolved_ts") if c in all_df.columns),
+    res_arr_col = next(
+        (c for c in ("resolution_arrival_ts_ms", "resolution_arrival_ts", "arrival_ts_ms", "arrival_ts") if c in all_df.columns),
         None,
     )
-    if settle_col is not None:
+    res_event_col = next(
+        (c for c in ("resolution_ts_ms", "resolved_ts_ms", "resolution_ts", "resolved_ts") if c in all_df.columns),
+        None,
+    )
+    if settle_col is not None and res_arr_col is not None:
         for _, row in all_df.iterrows():
             s_val = row.get(settle_col)
             if not _is_finite_number(s_val):
                 continue
+            res_arr_ms = _ts_col_to_utc_ms(row, res_arr_col)
+            if res_arr_ms is None:
+                continue
             exp_ms_row = _ts_to_utc_ms(row.get("expiry"))
-            res_ms = _ts_to_utc_ms(row.get(res_ts_col)) if res_ts_col is not None else _ts_to_utc_ms(row.get("ts"))
-            _record_authoritative_resolution(str(row["outcome"]), s_val, res_ms, exp_ms_row)
+            res_event_ms = _ts_col_to_utc_ms(row, res_event_col)
+            _record_authoritative_resolution(
+                str(row["outcome"]),
+                s_val,
+                res_arr_ms,
+                exp_ms_row,
+                res_event_ts_ms=res_event_ms,
+            )
 
     # 2b. Optional dedicated authoritative resolution files (`data/hl/outcomes/resolutions/*.parquet`
     #     or `data/hl/outcomes/resolutions.parquet`)
@@ -3726,30 +3786,54 @@ def load_outcomes_panel_from_disk(
             (c for c in ("settlement", "payoff", "resolution_payoff", "resolved_payoff") if c in rdf.columns),
             None,
         )
-        r_ts_col = next(
-            (c for c in ("resolution_arrival_ts", "resolution_ts", "arrival_ts", "ts") if c in rdf.columns),
+        r_arr_col = next(
+            (c for c in ("resolution_arrival_ts_ms", "resolution_arrival_ts", "arrival_ts_ms", "arrival_ts") if c in rdf.columns),
             None,
         )
-        if r_pay_col is None or r_ts_col is None:
+        r_event_col = next(
+            (c for c in ("resolution_ts_ms", "resolved_ts_ms", "resolution_ts", "resolved_ts") if c in rdf.columns),
+            None,
+        )
+        if r_pay_col is None or r_arr_col is None:
             continue
         for _, rrow in rdf.iterrows():
-            res_ms = _ts_to_utc_ms(rrow.get(r_ts_col))
-            exp_ms_r = _ts_to_utc_ms(rrow.get("expiry")) if "expiry" in rdf.columns else None
-            _record_authoritative_resolution(str(rrow["outcome"]), rrow.get(r_pay_col), res_ms, exp_ms_r)
+            res_arr_ms = _ts_col_to_utc_ms(rrow, r_arr_col)
+            if res_arr_ms is None:
+                continue
+            exp_ms_r = (
+                _ts_col_to_utc_ms(rrow, "expiry_ts_ms")
+                if "expiry_ts_ms" in rdf.columns
+                else (_ts_to_utc_ms(rrow.get("expiry")) if "expiry" in rdf.columns else None)
+            )
+            res_event_ms = _ts_col_to_utc_ms(rrow, r_event_col)
+            _record_authoritative_resolution(
+                str(rrow["outcome"]),
+                rrow.get(r_pay_col),
+                res_arr_ms,
+                exp_ms_r,
+                res_event_ts_ms=res_event_ms,
+            )
 
     # Index recorded outcome book rows by outcome_id for genuine multi-leg join (no fabrication!)
-    books_by_outcome: Dict[str, List[Tuple[int, Optional[float], Optional[float], Optional[float], Optional[float], Optional[int]]]] = {}
+    # Preserve actual recorded receipt timestamp `b_arr_ms` (NEVER substitute event time `b_ts_ms`!).
+    has_all_arr_ms = "arrival_ts_ms" in all_df.columns
+    has_all_arr_ts = "arrival_ts" in all_df.columns
+    books_by_outcome: Dict[
+        str,
+        List[Tuple[int, Optional[int], Optional[float], Optional[float], Optional[float], Optional[float], Optional[int]]],
+    ] = {}
     for _, brow in all_df.iterrows():
         b_ts_ms = _ts_to_utc_ms(brow.get("ts"))
         if b_ts_ms is None:
             continue
+        b_arr_ms = _extract_quote_arrival_ms(brow, has_all_arr_ms, has_all_arr_ts, b_ts_ms)
         b_bid = float(brow["bid"]) if _is_finite_number(brow.get("bid")) else None
         b_ask = float(brow["ask"]) if _is_finite_number(brow.get("ask")) else None
         b_bid_u = float(brow["bid_usd"]) if _is_finite_number(brow.get("bid_usd")) else None
         b_ask_u = float(brow["ask_usd"]) if _is_finite_number(brow.get("ask_usd")) else None
         b_exp_ms = _ts_to_utc_ms(brow.get("expiry"))
         books_by_outcome.setdefault(str(brow["outcome"]), []).append(
-            (b_ts_ms, b_bid, b_ask, b_bid_u, b_ask_u, b_exp_ms)
+            (b_ts_ms, b_arr_ms, b_bid, b_ask, b_bid_u, b_ask_u, b_exp_ms)
         )
 
     # Optional Dutch-Book question snapshots (`data/hl/outcomes/questions/*.parquet`)
@@ -3769,22 +3853,23 @@ def load_outcomes_panel_from_disk(
                 continue
             qdf["ts"] = pd.to_datetime(qdf["ts"], errors="coerce")
             qdf = qdf.dropna(subset=["ts"]).sort_values("ts", kind="stable")
+            q_has_arr_ms = "arrival_ts_ms" in qdf.columns
+            q_has_arr_ts = "arrival_ts" in qdf.columns
             for idx_q, qrow in qdf.iterrows():
                 qts_ms = _ts_to_utc_ms(qrow.get("ts"))
                 if qts_ms is None:
                     skipped_incomplete_dutch_questions += 1
                     continue
-                q_arr_ms = (
-                    int(qrow["arrival_ts_ms"])
-                    if "arrival_ts_ms" in qdf.columns and _is_finite_number(qrow.get("arrival_ts_ms"))
-                    else (_ts_to_utc_ms(qrow.get("arrival_ts")) if "arrival_ts" in qdf.columns else qts_ms)
-                )
+                q_arr_ms = _extract_quote_arrival_ms(qrow, q_has_arr_ms, q_has_arr_ts, qts_ms)
+                if q_arr_ms is None:
+                    skipped_incomplete_dutch_questions += 1
+                    continue
                 dstr = datetime.fromtimestamp(qts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
 
                 # Real expiry ONLY — NEVER invent `+ 7 * MS_PER_DAY`!
                 exp_ms: Optional[int] = None
                 if "expiry_ts_ms" in qdf.columns and _is_finite_number(qrow.get("expiry_ts_ms")):
-                    exp_ms = int(qrow["expiry_ts_ms"])
+                    exp_ms = int(round(float(qrow["expiry_ts_ms"])))
                 elif "expiry" in qdf.columns:
                     exp_ms = _ts_to_utc_ms(qrow.get("expiry"))
 
@@ -3802,6 +3887,7 @@ def load_outcomes_panel_from_disk(
                             break
                 if raw_legs is not None:
                     valid_struct = True
+                    struct_expiries: List[int] = []
                     for k_leg, item in enumerate(raw_legs):
                         if not isinstance(item, Mapping):
                             valid_struct = False
@@ -3811,8 +3897,23 @@ def load_outcomes_panel_from_disk(
                         a_l = float(item["ask"]) if _is_finite_number(item.get("ask")) else None
                         bu_l = float(item["bid_usd"]) if _is_finite_number(item.get("bid_usd")) else None
                         au_l = float(item["ask_usd"]) if _is_finite_number(item.get("ask_usd")) else None
-                        lts_l = int(item["ts_ms"]) if _is_finite_number(item.get("ts_ms")) else qts_ms
-                        larr_l = int(item["arrival_ts_ms"]) if _is_finite_number(item.get("arrival_ts_ms")) else q_arr_ms
+                        lts_l = int(round(float(item["ts_ms"]))) if _is_finite_number(item.get("ts_ms")) else qts_ms
+                        if "arrival_ts_ms" in item:
+                            larr_l = int(round(float(item["arrival_ts_ms"]))) if _is_finite_number(item.get("arrival_ts_ms")) else None
+                        elif "arrival_ts" in item:
+                            larr_l = _ts_to_utc_ms(item.get("arrival_ts"))
+                        else:
+                            larr_l = q_arr_ms
+                        if larr_l is None:
+                            valid_struct = False
+                            break
+                        lexp_l: Optional[int] = None
+                        if _is_finite_number(item.get("expiry_ts_ms")):
+                            lexp_l = int(round(float(item["expiry_ts_ms"])))
+                        elif item.get("expiry") is not None:
+                            lexp_l = _ts_to_utc_ms(item.get("expiry"))
+                        if lexp_l is not None:
+                            struct_expiries.append(lexp_l)
                         legs_built.append(
                             OutcomeLegQuote(
                                 outcome_id=oid_l,
@@ -3822,10 +3923,14 @@ def load_outcomes_panel_from_disk(
                                 ask_usd=au_l,
                                 ts_ms=lts_l,
                                 arrival_ts_ms=larr_l,
+                                expiry_ts_ms=lexp_l,
                             )
                         )
                     if not valid_struct:
                         legs_built = []
+                    elif struct_expiries:
+                        min_s_exp = min(struct_expiries)
+                        exp_ms = min_s_exp if exp_ms is None else min(exp_ms, min_s_exp)
 
                 # Path 2: Parallel recorded per-leg arrays (`leg_bids`/`bids` + `leg_bid_usds`/`bid_usds`)
                 if not legs_built:
@@ -3907,14 +4012,22 @@ def load_outcomes_panel_from_disk(
                             hist_rows = books_by_outcome.get(oid_s, ())
                             best_row = None
                             for row_tup in hist_rows:
-                                if row_tup[0] <= qts_ms and (qts_ms - row_tup[0]) <= HARD_MAX_QUOTE_SKEW_MS:
+                                cand_ts_ms, cand_arr_ms = row_tup[0], row_tup[1]
+                                if (
+                                    cand_ts_ms <= qts_ms
+                                    and (qts_ms - cand_ts_ms) <= HARD_MAX_QUOTE_SKEW_MS
+                                    and cand_arr_ms is not None
+                                    and cand_ts_ms <= cand_arr_ms <= q_arr_ms
+                                ):
                                     best_row = row_tup
                             if best_row is None:
                                 complete_join = False
                                 break
-                            b_ts_ms, b_bid, b_ask, b_bid_u, b_ask_u, b_exp_ms = best_row
-                            if b_exp_ms is not None:
-                                leg_expiries.append(b_exp_ms)
+                            b_ts_ms, b_arr_ms, b_bid, b_ask, b_bid_u, b_ask_u, b_exp_ms = best_row
+                            if b_exp_ms is None:
+                                complete_join = False
+                                break
+                            leg_expiries.append(b_exp_ms)
                             matched_legs.append(
                                 OutcomeLegQuote(
                                     outcome_id=oid_s,
@@ -3923,13 +4036,14 @@ def load_outcomes_panel_from_disk(
                                     bid_usd=b_bid_u,
                                     ask_usd=b_ask_u,
                                     ts_ms=b_ts_ms,
-                                    arrival_ts_ms=b_ts_ms,
+                                    arrival_ts_ms=b_arr_ms,
+                                    expiry_ts_ms=b_exp_ms,
                                 )
                             )
-                        if complete_join:
+                        if complete_join and len(leg_expiries) == len(matched_legs):
                             legs_built = matched_legs
-                            if exp_ms is None and len(leg_expiries) == len(matched_legs):
-                                exp_ms = max(leg_expiries)
+                            min_leg_exp = min(leg_expiries)
+                            exp_ms = min_leg_exp if exp_ms is None else min(exp_ms, min_leg_exp)
 
                 # Fail closed whenever real expiry or complete real per-leg quotes are missing!
                 if exp_ms is None or len(legs_built) < 2:
@@ -3955,7 +4069,12 @@ def load_outcomes_panel_from_disk(
 
     day_bars: List[PredictionDayBar] = []
     last_known_bvol: Dict[str, float] = {}
-    for dstr, grp in all_df.groupby("utc_date", sort=True):
+    grouped = {str(k): g for k, g in all_df.groupby("utc_date", sort=True)}
+    all_utc_dates = sorted(
+        set(grouped.keys()) | set(settlements_by_date.keys()) | set(questions_by_date.keys())
+    )
+    for dstr in all_utc_dates:
+        grp = grouped.get(dstr)
         day_dt = datetime.strptime(str(dstr), "%Y-%m-%d").replace(tzinfo=timezone.utc)
         bar_open_ms = int(day_dt.timestamp() * 1000)
         bar_close_ms = bar_open_ms + MS_PER_DAY
@@ -3966,56 +4085,57 @@ def load_outcomes_panel_from_disk(
             last_known_bvol.update(bvol_by_avail_date[str(dstr)])
 
         # Take latest snapshot per outcome on that UTC day, preserving TRUE un-clamped timestamps!
-        latest_day = grp.groupby("outcome").tail(1)
         spot_map: Dict[str, float] = {}
         dig_quotes: List[OutcomeQuoteBar] = []
-        for _, row in latest_day.iterrows():
-            ts_ms = _ts_to_utc_ms(row.get("ts"))
-            if ts_ms is None:
-                continue
-            q_arr_ms = (
-                int(row["arrival_ts_ms"])
-                if "arrival_ts_ms" in all_df.columns and _is_finite_number(row.get("arrival_ts_ms"))
-                else (_ts_to_utc_ms(row.get("arrival_ts")) if "arrival_ts" in all_df.columns else ts_ms)
-            )
-            perp_raw = row.get("perp")
-            perp_str = None if pd.isna(perp_raw) or not str(perp_raw).strip() else str(perp_raw).strip().upper()
-            px_raw = row.get("px")
-            px_val = float(px_raw) if _is_finite_number(px_raw) and float(px_raw) > 0.0 else None
-            if perp_str and px_val is not None:
-                spot_map[perp_str] = px_val
-            k_raw = row.get("K")
-            k_val = float(k_raw) if _is_finite_number(k_raw) and float(k_raw) > 0.0 else None
-            exp_ms = _ts_to_utc_ms(row.get("expiry"))
-            if exp_ms is None:
-                continue
-            bid_raw, ask_raw = row.get("bid"), row.get("ask")
-            bid_usd_raw, ask_usd_raw = row.get("bid_usd"), row.get("ask_usd")
-            if not (
-                _is_finite_number(bid_raw)
-                and _is_finite_number(ask_raw)
-                and _is_finite_number(bid_usd_raw)
-                and _is_finite_number(ask_usd_raw)
-            ):
-                continue
-            dig_quotes.append(
-                OutcomeQuoteBar(
-                    ts_ms=ts_ms,
-                    outcome_id=str(row["outcome"]),
-                    name=str(row["name"]),
-                    venue=VENUE_HL_OUTCOMES,
-                    bid=float(bid_raw),
-                    ask=float(ask_raw),
-                    bid_usd=float(bid_usd_raw),
-                    ask_usd=float(ask_usd_raw),
-                    perp=perp_str,
-                    strike_k=k_val,
-                    expiry_ts_ms=exp_ms,
-                    px=px_val,
-                    direction="above",
-                    arrival_ts_ms=q_arr_ms,
+        if grp is not None and not grp.empty:
+            latest_day = grp.groupby("outcome").tail(1)
+            for _, row in latest_day.iterrows():
+                ts_ms = _ts_to_utc_ms(row.get("ts"))
+                if ts_ms is None:
+                    continue
+                q_arr_ms = _extract_quote_arrival_ms(row, has_all_arr_ms, has_all_arr_ts, ts_ms)
+                if q_arr_ms is None:
+                    # Arrival column exists on parquet but row receipt is missing/NaN -> fail closed!
+                    continue
+                perp_raw = row.get("perp")
+                perp_str = None if pd.isna(perp_raw) or not str(perp_raw).strip() else str(perp_raw).strip().upper()
+                px_raw = row.get("px")
+                px_val = float(px_raw) if _is_finite_number(px_raw) and float(px_raw) > 0.0 else None
+                # ONLY pass causally arrived spot into day.spot_prices / spot_history!
+                if perp_str and px_val is not None and ts_ms <= q_arr_ms <= decision_ms:
+                    spot_map[perp_str] = px_val
+                k_raw = row.get("K")
+                k_val = float(k_raw) if _is_finite_number(k_raw) and float(k_raw) > 0.0 else None
+                exp_ms = _ts_to_utc_ms(row.get("expiry"))
+                if exp_ms is None:
+                    continue
+                bid_raw, ask_raw = row.get("bid"), row.get("ask")
+                bid_usd_raw, ask_usd_raw = row.get("bid_usd"), row.get("ask_usd")
+                if not (
+                    _is_finite_number(bid_raw)
+                    and _is_finite_number(ask_raw)
+                    and _is_finite_number(bid_usd_raw)
+                    and _is_finite_number(ask_usd_raw)
+                ):
+                    continue
+                dig_quotes.append(
+                    OutcomeQuoteBar(
+                        ts_ms=ts_ms,
+                        outcome_id=str(row["outcome"]),
+                        name=str(row["name"]),
+                        venue=VENUE_HL_OUTCOMES,
+                        bid=float(bid_raw),
+                        ask=float(ask_raw),
+                        bid_usd=float(bid_usd_raw),
+                        ask_usd=float(ask_usd_raw),
+                        perp=perp_str,
+                        strike_k=k_val,
+                        expiry_ts_ms=exp_ms,
+                        px=px_val,
+                        direction="above",
+                        arrival_ts_ms=q_arr_ms,
+                    )
                 )
-            )
 
         day_bars.append(
             PredictionDayBar(

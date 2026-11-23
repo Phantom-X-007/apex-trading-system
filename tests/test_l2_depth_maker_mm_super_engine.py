@@ -658,9 +658,9 @@ def test_disk_loader_real_apex_schemas_and_tape_bbo_in_tmp_dir(tmp_path: Path) -
     assert panel.series["BTC"].depth_age_days[1] == 0
     assert panel.series["BTC"].observed_tape_spread_bp == pytest.approx(1.0, rel=1e-2)
     assert panel.series["ETH"].observed_tape_spread_bp == pytest.approx(2.0, rel=1e-2)
-    # Bars BEFORE 2025-02-15 must NOT use future 1.0 bp BBO spread (must remain on conservative default 2.5 bp base!)
+    # Exchange-only BBO without explicit recv_ts applies causally starting at idx_obs + 1 (never same-day!)
     idx_obs = panel.dates.index("2025-02-15")
-    assert panel.series["BTC"].spread_bp[idx_obs - 1] > panel.series["BTC"].spread_bp[idx_obs] * 1.8
+    assert panel.series["BTC"].spread_bp[idx_obs] > panel.series["BTC"].spread_bp[idx_obs + 1] * 1.8
 
     sim = simulate_l2_depth_mm_engine(panel, L2DepthMMConfig(warmup_bars=15))
     assert sim["nav_conservation_residual_usd_str"] == "0.00"
@@ -743,22 +743,51 @@ def test_causal_bbo_spread_calibration_never_broadcasts_future_bbo_backwards(tmp
     idx_d2 = p_a.dates.index("2025-02-20")
     mult = 0.75 + 12.0 * 0.02
 
-    # Pre-observation bars (< 2025-02-01) stay strictly on uncalibrated conservative default (2.5 bp)
-    assert all(sp == pytest.approx(2.5 * mult, rel=1e-4) for sp in p_a.series["BTC"].spread_bp[:idx_d1])
-    # First causal window [2025-02-01 .. 2025-02-19] uses observed BBO spread (6 / 60003 * 10000 bp)
+    # Pre-availability bars (<= 2025-02-01 for exchange-only BBO without recv_ts) stay on conservative default (2.5 bp)
+    assert all(sp == pytest.approx(2.5 * mult, rel=1e-4) for sp in p_a.series["BTC"].spread_bp[: idx_d1 + 1])
+    # First causal window [2025-02-02 .. 2025-02-20] uses observed BBO spread (6 / 60003 * 10000 bp)
     sp_d1_exact = (6.0 / 60003.0) * 10_000.0
     sp_d2_a_exact = (30.0 / 60015.0) * 10_000.0
     sp_d2_b_exact = (150.0 / 60075.0) * 10_000.0
-    assert all(sp == pytest.approx(sp_d1_exact * mult, rel=1e-6) for sp in p_a.series["BTC"].spread_bp[idx_d1:idx_d2])
-    # Second causal window [>= 2025-02-20] uses exact causal expanding median
-    assert p_a.series["BTC"].spread_bp[idx_d2] == pytest.approx(0.5 * (sp_d1_exact + sp_d2_a_exact) * mult, rel=1e-6)
-    assert p_b.series["BTC"].spread_bp[idx_d2] == pytest.approx(0.5 * (sp_d1_exact + sp_d2_b_exact) * mult, rel=1e-6)
+    assert all(sp == pytest.approx(sp_d1_exact * mult, rel=1e-6) for sp in p_a.series["BTC"].spread_bp[idx_d1 + 1 : idx_d2 + 1])
+    # Second causal window [>= 2025-02-21] uses exact causal expanding median
+    assert p_a.series["BTC"].spread_bp[idx_d2 + 1] == pytest.approx(0.5 * (sp_d1_exact + sp_d2_a_exact) * mult, rel=1e-6)
+    assert p_b.series["BTC"].spread_bp[idx_d2 + 1] == pytest.approx(0.5 * (sp_d1_exact + sp_d2_b_exact) * mult, rel=1e-6)
 
-    # Bit-for-bit prefix invariance on ALL bars < 2025-02-20 (spreads, decisions, returns, NAV)!
-    assert p_a.series["BTC"].spread_bp[:idx_d2] == p_b.series["BTC"].spread_bp[:idx_d2]
-    assert sim_a["decision_fingerprints"][:idx_d2] == sim_b["decision_fingerprints"][:idx_d2]
-    assert sim_a["daily_net_returns"][:idx_d2] == sim_b["daily_net_returns"][:idx_d2]
-    assert sim_a["daily_nav_usd"][:idx_d2] == sim_b["daily_nav_usd"][:idx_d2]
+    # Bit-for-bit prefix invariance on ALL bars <= 2025-02-20 (spreads, decisions, returns, NAV)!
+    assert p_a.series["BTC"].spread_bp[: idx_d2 + 1] == p_b.series["BTC"].spread_bp[: idx_d2 + 1]
+    assert sim_a["decision_fingerprints"][: idx_d2 + 1] == sim_b["decision_fingerprints"][: idx_d2 + 1]
+    assert sim_a["daily_net_returns"][: idx_d2 + 1] == sim_b["daily_net_returns"][: idx_d2 + 1]
+    assert sim_a["daily_nav_usd"][: idx_d2 + 1] == sim_b["daily_nav_usd"][: idx_d2 + 1]
+
+
+def test_h4_house_mm_flat_gap_down_bars_book_zero_out_of_range_bid_fills() -> None:
+    """Codex Re-Audit H4: flat bars gapping down 4% must NEVER book bid fills above [low, high]."""
+    from dataclasses import replace
+
+    base = build_l2_depth_mm_fixture_panel(n_days=55, n_symbols=4, seed=91, include_vol_spikes=False)
+    gap_series = {}
+    for sym, s in base.series.items():
+        o_l, h_l, l_l, c_l = list(s.open_px), list(s.high_px), list(s.low_px), list(s.close_px)
+        px = float(c_l[19])
+        for i in range(20, base.n_bars):
+            px *= 0.96  # Flat -4% gap-down bar: open == high == low == close strictly BELOW prior bid_px!
+            o_l[i] = h_l[i] = l_l[i] = c_l[i] = px
+        gap_series[sym] = replace(s, open_px=tuple(o_l), high_px=tuple(h_l), low_px=tuple(l_l), close_px=tuple(c_l))
+    gap_panel = replace(base, series=gap_series)
+    sim = simulate_l2_depth_mm_engine(
+        gap_panel,
+        L2DepthMMConfig(
+            sleeve_weight_l2_imbalance=0.0,
+            sleeve_weight_maker_rebate=0.0,
+            sleeve_weight_intafaced_mm=1.0,
+            warmup_bars=20,
+            s3_enable_circuit_breaker=False,
+        ),
+    )
+    assert sim["execution_stats"]["s3_bid_touches"] == 0
+    assert sim["execution_stats"]["s3_ask_touches"] == 0
+    assert sim["execution_stats"]["total_trades"] == 0
 
 
 def test_house_mm_fill_realism_side_cap_price_touch_and_unmatched_inventory_mtm() -> None:
