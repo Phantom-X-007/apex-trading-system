@@ -1378,3 +1378,31 @@ def test_audit_b4_bug10_quarantined_legacy_entry_never_blocks_unrelated_authoriz
     )
     assert r_six.accepted is False
     assert r_six.reason == "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED"
+
+    # Binance slash-form legacy `BTCUSDC-PERP-PERP/USDT` quarantines matching Binance `BTC` flatten!
+    bn_slash = LogicalIntentJournalEntry(
+        logical_order_id="0x" + "d" * 32,
+        cloid="0x" + "e" * 32,
+        book_id="stack_core",
+        cycle_tag="cycle-b7-bn",
+        leg_id="",
+        symbol="BTCUSDC-PERP-PERP/USDT",
+        side="sell",
+        notional_usd=Decimal("4000.00"),
+        intent="flatten",
+        is_reduction=True,
+        leader_id="primary-old",
+        fencing_token=1,
+        status="UNCERTAIN",
+        recorded_at_ms=t0,
+        updated_at_ms=t0 + 100,
+        reason="LEGACY_BINANCE_SLASH",
+    )
+    b5 = FencedExecutionBoundary(intent_journal=[bn_slash], live=False)
+    b5.grant_lease(leader_id="standby-live", fencing_token=2, issued_at_ms=t0 + ttl + 100, lease_expiry_ms=t0 + 2 * ttl + 100)
+    r_bn = b5.submit_order(
+        FencedOrderRequest("standby-live", 2, "BTC", "SELL", Decimal("4000.00"), "FLATTEN", cycle_tag="cycle-b7-bn", book_id="stack_core", venue="binance"),
+        now_ms=t0 + ttl + 300,
+    )
+    assert r_bn.accepted is False
+    assert r_bn.reason == "QUARANTINED_LEGACY_INTENT_RECONCILIATION_REQUIRED"

@@ -1019,3 +1019,13 @@ def test_audit_a3_h7_bound_expiry_retained_while_flat_and_cutoff_applied_at_deci
     )
     sigs_4_ok = ifsa.score_implied_funding_arb_causal(c1_bars + [c2_explicit])
     assert not sigs_4_ok[-1].action.startswith("REJECT_")
+
+    # Shorter explicit later roll (36 hours > 24h cliff) also rolls cleanly when expiry is explicitly bound!
+    c2_short = ifsa.ImpliedFundingBar(
+        **{
+            **_make_bar(fixed_maturity, fixed_maturity + 100, 0.80, 1.5, fixed_maturity + 36 * hour_ms).to_dict(),
+            "market_id": "BOROS-ETH-A5-C2",
+        }
+    )
+    sigs_4_short = ifsa.score_implied_funding_arb_causal(c1_bars + [c2_short])
+    assert not sigs_4_short[-1].action.startswith("REJECT_")

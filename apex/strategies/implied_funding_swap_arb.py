@@ -1125,14 +1125,18 @@ def _check_contract_alignment(
         return ("REJECT_MARKET_MISMATCH", False)
 
     cur_dtm = float(effective_dtm) if effective_dtm is not None else float(bar.days_to_maturity)
-    prior_expired_by_clock = (
-        active_bound_expiry is not None and int(bar.event_ts_ms) >= active_bound_expiry
-    )
-    is_forward_roll = (
-        prev_dtm is not None
-        and (prev_dtm <= 1.0 + 1.0e-6 or prior_expired_by_clock)
-        and cur_dtm > prev_dtm + 1.0
-    )
+    if active_bound_expiry is not None:
+        is_forward_roll = bool(
+            bar.maturity_ts_ms is not None
+            and int(bar.event_ts_ms) >= active_bound_expiry
+            and int(cid.maturity_ts_ms) > active_bound_expiry
+        )
+    else:
+        is_forward_roll = (
+            prev_dtm is not None
+            and prev_dtm <= 1.0 + 1.0e-6
+            and cur_dtm > prev_dtm + 1.0
+        )
 
     if open_contract_id is not None:
         if cid.matches_contract(open_contract_id):

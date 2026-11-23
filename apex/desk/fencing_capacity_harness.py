@@ -1769,43 +1769,38 @@ class FencedExecutionBoundary:
                     return None
                 prefix = p_head.lower() + ":"
                 s = p_rest
+            def _stabilize_component(tok: str, *, allow_concat: bool) -> str:
+                cur_t = tok.strip("-_")
+                while True:
+                    changed = False
+                    for suf in (*_DELIMITED_SYMBOL_SUFFIXES, "-SWAP", "_SWAP"):
+                        if cur_t.endswith(suf) and len(cur_t) > len(suf):
+                            cur_t = cur_t[: -len(suf)].strip("-_")
+                            changed = True
+                            break
+                    if not changed and allow_concat:
+                        for suf in _CONCAT_QUOTE_SUFFIXES:
+                            if cur_t.endswith(suf) and len(cur_t) > len(suf):
+                                cur_t = cur_t[: -len(suf)].strip("-_")
+                                changed = True
+                                break
+                    if not changed:
+                        break
+                return cur_t
+
+            allow_concat_v = norm_v in _CONCAT_QUOTE_VENUES
             upper_s = s.upper()
             if "/" in upper_s:
                 pair_part = upper_s.split(":", 1)[0]
                 parts = pair_part.split("/")
                 if len(parts) != 2 or not parts[0] or not parts[1]:
                     return None
-                base_p, quote_p = parts[0].strip("-_"), parts[1].strip("-_")
-                while True:
-                    changed = False
-                    for suf in (*_DELIMITED_SYMBOL_SUFFIXES, "-SWAP", "_SWAP"):
-                        if base_p.endswith(suf) and len(base_p) > len(suf):
-                            base_p = base_p[: -len(suf)].strip("-_")
-                            changed = True
-                        if quote_p.endswith(suf) and len(quote_p) > len(suf):
-                            quote_p = quote_p[: -len(suf)].strip("-_")
-                            changed = True
-                    if not changed:
-                        break
+                base_p = _stabilize_component(parts[0], allow_concat=allow_concat_v)
+                quote_p = _stabilize_component(parts[1], allow_concat=False)
                 if not base_p or not quote_p:
                     return None
                 return base_p if quote_p in _QUOTE_CURRENCIES else f"{base_p}/{quote_p}"
-            cur = upper_s.strip("-_")
-            while True:
-                changed = False
-                for suf in (*_DELIMITED_SYMBOL_SUFFIXES, "-SWAP", "_SWAP"):
-                    if cur.endswith(suf) and len(cur) > len(suf):
-                        cur = cur[: -len(suf)].strip("-_")
-                        changed = True
-                        break
-                if not changed and norm_v in _CONCAT_QUOTE_VENUES:
-                    for suf in _CONCAT_QUOTE_SUFFIXES:
-                        if cur.endswith(suf) and len(cur) > len(suf):
-                            cur = cur[: -len(suf)].strip("-_")
-                            changed = True
-                            break
-                if not changed:
-                    break
+            cur = _stabilize_component(upper_s, allow_concat=allow_concat_v)
             return f"{prefix}{cur}" if cur else None
 
         quarantined = self._intent_journal.unresolved_quarantined_entries()
