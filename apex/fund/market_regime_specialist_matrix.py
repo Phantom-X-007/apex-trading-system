@@ -494,7 +494,7 @@ class MarketBar:
     high: Optional[float] = None
     low: Optional[float] = None
     volume_usd: float = 0.0
-    funding_rate: float = 0.0  # per bar (daily sum for D1, hourly rate for 1H); positive = longs pay
+    funding_rate: Optional[float] = 0.0  # per bar (daily sum for D1, hourly rate for 1H); positive = longs pay; None = unknown
 
 
 @dataclass(frozen=True)
@@ -614,7 +614,7 @@ class SpecialistMatrixConfig:
     max_single_market_weight: float = 0.15
     max_cluster_weight: float = 0.35
     max_data_age_hours: float = 72.0
-    enforce_freshness_gate: bool = False
+    enforce_freshness_gate: bool = True
     live: bool = False
 
     def __post_init__(self) -> None:
@@ -694,22 +694,29 @@ def simulate_single_market_template_causal(
     fund_ema_n = max(2.0, template.p("ema", 5.0))
     a_fund = 2.0 / (fund_ema_n + 1.0)
 
+    expected_step_s = 3600.0 if periods_per_year > 1000.0 else 86_400.0
+    prev_valid_epoch: Optional[float] = None
     held_w = 0.0
 
     for t in range(n):
         b = bars[t]
+        cur_epoch = _parse_bar_date_epoch(b.date)
         c_px = float(b.close) if (b.close is not None and _is_finite_real(b.close) and float(b.close) > 0.0) else None
         h_px = float(b.high) if (b.high is not None and _is_finite_real(b.high) and float(b.high) > 0.0) else c_px
         l_px = float(b.low) if (b.low is not None and _is_finite_real(b.low) and float(b.low) > 0.0) else c_px
         fund_valid = (not market.has_funding) or (b.funding_rate is not None and _is_finite_real(b.funding_rate))
         f_rate = float(b.funding_rate) if (market.has_funding and fund_valid) else 0.0
 
-        # 1. Realize PnL on held weight from bar t-1 -> bar t (distinguishing true 1-bar returns vs data gaps!)
-        is_consec = (prev_valid_t is not None and (t - prev_valid_t) == 1)
+        # 1. Realize PnL on held weight from bar t-1 -> bar t (catching BOTH explicit None bars AND omitted calendar rows!)
+        cal_gap_s = (cur_epoch - prev_valid_epoch) if (cur_epoch is not None and prev_valid_epoch is not None) else None
+        cal_consec = (cal_gap_s is None) or (0.0 < cal_gap_s <= expected_step_s * 1.05)
+        is_consec = (prev_valid_t is not None and (t - prev_valid_t) == 1 and cal_consec)
+        cal_gap_bars = int(round(cal_gap_s / expected_step_s)) if (cal_gap_s is not None and cal_gap_s > 0.0) else ((t - prev_valid_t) if prev_valid_t is not None else 0)
         is_wknd_reopen = (
             prev_valid_t is not None
-            and (t - prev_valid_t) > 1
-            and _is_tradfi_weekend_reopen(market.venue_profile, prev_valid_date or "", b.date, t - prev_valid_t)
+            and not is_consec
+            and cal_gap_bars > 1
+            and _is_tradfi_weekend_reopen(market.venue_profile, prev_valid_date or "", b.date, cal_gap_bars)
         )
         if t > 0 and c_px is not None and prev_valid_close is not None:
             raw_r = (c_px / prev_valid_close) - 1.0
@@ -871,6 +878,7 @@ def simulate_single_market_template_causal(
             prev_valid_close = c_px
             prev_valid_t = t
             prev_valid_date = b.date
+            prev_valid_epoch = cur_epoch
 
         if pnl_r is not None:
             out_rets[t] = pnl_r - trade_cost
@@ -922,10 +930,12 @@ def _simulate_pair_template_causal_full(
     ema_fund_diff: float = 0.0
     fund_obs: int = 0
 
+    expected_step_s = 3600.0 if periods_per_year > 1000.0 else 86_400.0
     prev_a: Optional[float] = None
     prev_b: Optional[float] = None
     prev_valid_t: Optional[int] = None
     prev_valid_date: Optional[str] = None
+    prev_valid_epoch: Optional[float] = None
     held_wa = 0.0
     held_wb = 0.0
     cur_beta = 1.0
@@ -933,6 +943,7 @@ def _simulate_pair_template_causal_full(
     for t in range(n):
         ba = leg_a.bars[t]
         bb = leg_b.bars[t]
+        cur_epoch = _parse_bar_date_epoch(ba.date)
         ca = float(ba.close) if (ba.close is not None and _is_finite_real(ba.close) and float(ba.close) > 0.0) else None
         cb = float(bb.close) if (bb.close is not None and _is_finite_real(bb.close) and float(bb.close) > 0.0) else None
         fa_valid = (not leg_a.has_funding) or (ba.funding_rate is not None and _is_finite_real(ba.funding_rate))
@@ -942,12 +953,16 @@ def _simulate_pair_template_causal_full(
 
         both_ok = (ca is not None) and (cb is not None)
         pnl_r: Optional[float] = None
-        is_consec = (prev_valid_t is not None and (t - prev_valid_t) == 1)
+        cal_gap_s = (cur_epoch - prev_valid_epoch) if (cur_epoch is not None and prev_valid_epoch is not None) else None
+        cal_consec = (cal_gap_s is None) or (0.0 < cal_gap_s <= expected_step_s * 1.05)
+        is_consec = (prev_valid_t is not None and (t - prev_valid_t) == 1 and cal_consec)
+        cal_gap_bars = int(round(cal_gap_s / expected_step_s)) if (cal_gap_s is not None and cal_gap_s > 0.0) else ((t - prev_valid_t) if prev_valid_t is not None else 0)
         is_wknd_reopen = (
             prev_valid_t is not None
-            and (t - prev_valid_t) > 1
-            and _is_tradfi_weekend_reopen(leg_a.venue_profile, prev_valid_date or "", ba.date, t - prev_valid_t)
-            and _is_tradfi_weekend_reopen(leg_b.venue_profile, prev_valid_date or "", bb.date, t - prev_valid_t)
+            and not is_consec
+            and cal_gap_bars > 1
+            and _is_tradfi_weekend_reopen(leg_a.venue_profile, prev_valid_date or "", ba.date, cal_gap_bars)
+            and _is_tradfi_weekend_reopen(leg_b.venue_profile, prev_valid_date or "", bb.date, cal_gap_bars)
         )
 
         if t > 0 and both_ok and prev_a is not None and prev_b is not None:
@@ -1053,6 +1068,7 @@ def _simulate_pair_template_causal_full(
         prev_b = cb
         prev_valid_t = t
         prev_valid_date = ba.date
+        prev_valid_epoch = cur_epoch
         if pnl_r is not None:
             out_rets[t] = pnl_r - trade_cost
         out_weights[t] = abs(held_wa) + abs(held_wb)
@@ -1267,6 +1283,7 @@ def simulate_specialist_matrix(
 
     active_choice: Dict[str, Optional[str]] = {eid: None for eid in entity_ids}
     prev_choice: Dict[str, Optional[str]] = {eid: None for eid in entity_ids}
+    refit_base_weights: Dict[str, float] = {}
     active_weights: Dict[str, float] = {}
     prev_weights: Dict[str, float] = {}
     port_ret_hist: List[float] = []
@@ -1531,9 +1548,11 @@ def simulate_specialist_matrix(
                 if not changed_post:
                     break
 
-            active_weights = scaled_w
+            refit_base_weights = dict(scaled_w)
 
-        # Enforce causal bar-t freshness gate + per-bar combined instrument cap even between periodic refits
+        # Derive bar-t active_weights from periodic refit_base_weights, enforcing bar-t causal freshness
+        # AND exact underlying per-instrument gross exposure cap (outright + pair legs used for P&L <= cap!)
+        active_weights = dict(refit_base_weights)
         if cfg.enforce_freshness_gate:
             for eid in list(active_weights.keys()):
                 if not _is_causally_fresh_at(eid, t):
@@ -1541,27 +1560,46 @@ def simulate_specialist_matrix(
                     active_choice[eid] = None
 
         if active_weights:
-            for _ in range(8):
+            for _ in range(16):
+                trimmed = False
+                # 1) Single-sleeve allocation cap
+                for e in list(active_weights.keys()):
+                    if active_weights[e] > cfg.max_single_market_weight + 1e-12:
+                        active_weights[e] = cfg.max_single_market_weight
+                        trimmed = True
+                # 2) Cluster allocation cap
+                cl_bar: Dict[str, float] = {}
+                for e, wv in active_weights.items():
+                    if wv > 1e-12:
+                        cl = entity_meta[e]["cluster"]
+                        cl_bar[cl] = cl_bar.get(cl, 0.0) + wv
+                for cl, cs in cl_bar.items():
+                    if cs > cfg.max_cluster_weight + 1e-12:
+                        sc_c = cfg.max_cluster_weight / cs
+                        for e in list(active_weights.keys()):
+                            if entity_meta[e]["cluster"] == cl:
+                                active_weights[e] *= sc_c
+                        trimmed = True
+                # 3) Exact underlying gross instrument exposure cap (outright * |w_t| + pair legs * |w_leg_t|)
                 inst_check: Dict[str, List[Tuple[str, float]]] = {}
                 for e, wv in active_weights.items():
                     if wv <= 1e-12:
                         continue
+                    cid_e = active_choice.get(e)
+                    if cid_e is None:
+                        continue
                     if not entity_meta[e]["is_pair"]:
-                        inst_check.setdefault(e, []).append((e, wv))
+                        w_u = abs(cand_weights_single[e][cid_e][t]) if cid_e in cand_weights_single.get(e, {}) else 0.0
+                        inst_check.setdefault(e, []).append((e, wv * w_u))
                     else:
                         la, lb = pair_legs_map[e]
-                        cid_e = active_choice.get(e)
                         wa_e, wb_e = (
                             cand_weights_pair[e][cid_e][t]
-                            if (cid_e is not None and cid_e in cand_weights_pair.get(e, {}))
+                            if cid_e in cand_weights_pair.get(e, {})
                             else (0.0, 0.0)
                         )
-                        tot_ab = abs(wa_e) + abs(wb_e)
-                        fa_e = (abs(wa_e) / tot_ab) if tot_ab > _EPS else 0.5
-                        fb_e = (abs(wb_e) / tot_ab) if tot_ab > _EPS else 0.5
-                        inst_check.setdefault(la, []).append((e, wv * fa_e))
-                        inst_check.setdefault(lb, []).append((e, wv * fb_e))
-                trimmed = False
+                        inst_check.setdefault(la, []).append((e, wv * abs(wa_e)))
+                        inst_check.setdefault(lb, []).append((e, wv * abs(wb_e)))
                 for sym_k, contribs in inst_check.items():
                     tot_sym = math.fsum(c_v for _, c_v in contribs)
                     if tot_sym > cfg.max_single_market_weight + 1e-12:
@@ -1569,10 +1607,16 @@ def simulate_specialist_matrix(
                         for ent_id, _ in contribs:
                             active_weights[ent_id] *= sc_s
                         trimmed = True
+                # 4) Gross allocation & actual gross underlying exposure <= max_gross_leverage
+                gross_alloc = math.fsum(abs(v) for v in active_weights.values())
+                if gross_alloc > cfg.max_gross_leverage + 1e-12:
+                    sc_g = cfg.max_gross_leverage / gross_alloc
+                    active_weights = {e: v * sc_g for e, v in active_weights.items()}
+                    trimmed = True
                 if not trimmed:
                     break
 
-        # Track peak observed exposure metrics for audit proof
+        # Track peak observed exposure metrics for audit proof (using exact underlying P&L positions!)
         if active_weights:
             max_single_sleeve_seen = max(max_single_sleeve_seen, max(active_weights.values()))
             cl_obs: Dict[str, float] = {}
@@ -1580,22 +1624,22 @@ def simulate_specialist_matrix(
             for e, wv in active_weights.items():
                 if wv <= 1e-12:
                     continue
+                cid_e = active_choice.get(e)
+                if cid_e is None:
+                    continue
                 cl_obs[entity_meta[e]["cluster"]] = cl_obs.get(entity_meta[e]["cluster"], 0.0) + wv
                 if not entity_meta[e]["is_pair"]:
-                    inst_obs[e] = inst_obs.get(e, 0.0) + wv
+                    w_u = abs(cand_weights_single[e][cid_e][t]) if cid_e in cand_weights_single.get(e, {}) else 0.0
+                    inst_obs[e] = inst_obs.get(e, 0.0) + wv * w_u
                 else:
                     la, lb = pair_legs_map[e]
-                    cid_e = active_choice.get(e)
                     wa_e, wb_e = (
                         cand_weights_pair[e][cid_e][t]
-                        if (cid_e is not None and cid_e in cand_weights_pair.get(e, {}))
+                        if cid_e in cand_weights_pair.get(e, {})
                         else (0.0, 0.0)
                     )
-                    tot_ab = abs(wa_e) + abs(wb_e)
-                    fa_e = (abs(wa_e) / tot_ab) if tot_ab > _EPS else 0.5
-                    fb_e = (abs(wb_e) / tot_ab) if tot_ab > _EPS else 0.5
-                    inst_obs[la] = inst_obs.get(la, 0.0) + wv * fa_e
-                    inst_obs[lb] = inst_obs.get(lb, 0.0) + wv * fb_e
+                    inst_obs[la] = inst_obs.get(la, 0.0) + wv * abs(wa_e)
+                    inst_obs[lb] = inst_obs.get(lb, 0.0) + wv * abs(wb_e)
             if cl_obs:
                 max_cluster_weight_seen = max(max_cluster_weight_seen, max(cl_obs.values()))
             if inst_obs:
@@ -1689,15 +1733,21 @@ def simulate_specialist_matrix(
     conservation_residual = abs(nav_dec - expected_nav)
     insolvent = insolvency_shortfall_dec > _DEC_ZERO
 
-    # Terminal / live deployment freshness gate (strictly separates end-of-sample age from historical bars!)
-    fresh_live_entities = sorted(
-        eid for eid in entity_ids
-        if (not cfg.enforce_freshness_gate) or bool(entity_meta[eid]["end_of_sample_fresh"])
-    )
-    freshness_excluded_entities = sorted(
-        eid for eid in entity_ids
-        if cfg.enforce_freshness_gate and not bool(entity_meta[eid]["end_of_sample_fresh"])
-    )
+    # Terminal / live deployment freshness gate (always rejects invalid NaN/neg/bool ages;
+    # strictly separates end-of-sample age from historical bars!)
+    def _entity_live_fresh(eid: str) -> bool:
+        em = entity_meta[eid]
+        if cfg.enforce_freshness_gate:
+            return bool(em["end_of_sample_fresh"])
+        # Even if enforce_freshness_gate=False, invalid NaN/neg/bool ages are never fresh
+        if em["is_pair"]:
+            la, lb = pair_legs_map[eid]
+            ma_a, mb_b = mmap[la], mmap[lb]
+            return _is_valid_fresh_age(ma_a.data_age_hours, 1e9) and _is_valid_fresh_age(mb_b.data_age_hours, 1e9)
+        return _is_valid_fresh_age(mmap[eid].data_age_hours, 1e9)
+
+    fresh_live_entities = sorted(eid for eid in entity_ids if _entity_live_fresh(eid))
+    freshness_excluded_entities = sorted(eid for eid in entity_ids if not _entity_live_fresh(eid))
     live_target_weights = {
         eid: _clean_float(active_weights.get(eid, 0.0), 6)
         for eid in fresh_live_entities
@@ -2187,15 +2237,16 @@ def load_fresh_multi_asset_panel_from_disk(
                     arr = pd.to_datetime(pd.to_numeric(ser, errors="coerce"), unit="ms", utc=True).dt.tz_localize(None)
                 else:
                     arr = pd.to_datetime(ser, errors="coerce", utc=True).dt.tz_localize(None)
-                out = out[arr.notna() & (arr <= now_utc_naive)]
+                # Reject BOTH post-cutoff arrivals AND late-arriving bars (arrived after bar_ts + bar_dur!)
+                out = out[arr.notna() & (arr <= now_utc_naive) & (arr <= (out.index + bar_dur))]
         # Open-labelled bar availability: bar_ts + bar_dur <= now_utc_naive (GROUND_TRUTH.md §2)
         return out[(out.index + bar_dur) <= now_utc_naive]
 
     def _safe_file_age_hours(mtime_s: float) -> float:
         if not math.isfinite(mtime_s) or mtime_s <= 0.0:
             return 999.0
-        if mtime_s > now_ts + 300.0:
-            return 999.0  # Reject future-dated mtime fail-closed (never clamp to 0.0!)
+        if mtime_s > now_ts:
+            return 999.0  # Reject ANY future-dated mtime strictly (> now_ts -> invalid/stale, never 0.0!)
         return max(0.0, (now_ts - mtime_s) / 3600.0)
 
     # 1. Load crypto daily bars: historical data/hl/d1 overlaid with LIVE data/hl/live/d1 + funding
@@ -2306,7 +2357,8 @@ def load_fresh_multi_asset_panel_from_disk(
         if f_series_list:
             f_all = pd.concat(f_series_list).sort_index()
             f_all = f_all[~f_all.index.duplicated(keep="last")]
-            merged["f"] = f_all.reindex(merged.index).fillna(0.0)
+            # Preserve missing funding dates as NaN -> None (NEVER fabricate 0.0 on funding-bearing markets!)
+            merged["f"] = f_all.reindex(merged.index)
             has_fund = True
         else:
             merged["f"] = 0.0
@@ -2366,7 +2418,13 @@ def load_fresh_multi_asset_panel_from_disk(
     for sym in sorted(raw_frames.keys()):
         df, cl, vp, has_f, age_h, src_tag = raw_frames[sym]
         row_map = {
-            ts.strftime("%Y-%m-%d"): (float(r["c"]), float(r["h"]), float(r["l"]), float(r["v"]), float(r["f"]))
+            ts.strftime("%Y-%m-%d"): (
+                float(r["c"]),
+                float(r["h"]),
+                float(r["l"]),
+                float(r["v"]),
+                None if (has_f and pd.isna(r["f"])) else (0.0 if pd.isna(r["f"]) else float(r["f"])),
+            )
             for ts, r in df.iterrows()
         }
         bars: List[MarketBar] = []
@@ -2375,7 +2433,7 @@ def load_fresh_multi_asset_panel_from_disk(
         for ds in all_dates:
             tup = row_map.get(ds)
             if tup is None:
-                bars.append(MarketBar(ds, None))
+                bars.append(MarketBar(ds, None, None, None, 0.0, None if has_f else 0.0))
             else:
                 c_v, h_v, l_v, v_v, f_v = tup
                 bars.append(MarketBar(ds, c_v, h_v, l_v, v_v * c_v if v_v < 1e7 else v_v, f_v))
@@ -2440,7 +2498,7 @@ def load_fresh_hourly_panel_from_disk(
                     arr = pd.to_datetime(pd.to_numeric(ser, errors="coerce"), unit="ms", utc=True).dt.tz_localize(None)
                 else:
                     arr = pd.to_datetime(ser, errors="coerce", utc=True).dt.tz_localize(None)
-                out = out[arr.notna() & (arr <= now_utc_naive)]
+                out = out[arr.notna() & (arr <= now_utc_naive) & (arr <= (out.index + bar_dur))]
         return out[(out.index + bar_dur) <= now_utc_naive]
 
     raw_frames: Dict[str, Tuple[Any, str, str, bool, float]] = {}
@@ -2482,7 +2540,7 @@ def load_fresh_hourly_panel_from_disk(
                     fs = pd.Series(pd.to_numeric(fdf_i["rate"], errors="coerce").values, index=fdf_i.index).dropna()
                     if len(fs) > 0:
                         fs = fs.groupby(fs.index.floor("h")).sum()
-                        sub["f"] = fs.reindex(sub.index).fillna(0.0)
+                        sub["f"] = fs.reindex(sub.index)
                         has_f = True
             except Exception:
                 pass
@@ -2490,7 +2548,7 @@ def load_fresh_hourly_panel_from_disk(
             sub["f"] = 0.0
         try:
             mt_s = fp.stat().st_mtime
-            age_h = 999.0 if (not math.isfinite(mt_s) or mt_s <= 0.0 or mt_s > now_ts + 300.0) else max(0.0, (now_ts - mt_s) / 3600.0)
+            age_h = 999.0 if (not math.isfinite(mt_s) or mt_s <= 0.0 or mt_s > now_ts) else max(0.0, (now_ts - mt_s) / 3600.0)
         except OSError:
             age_h = 999.0
         cl = classify_market_cluster(sym)
@@ -2504,13 +2562,20 @@ def load_fresh_hourly_panel_from_disk(
     markets_out: List[MarketSeries] = []
     for sym in sorted(raw_frames.keys()):
         df, cl, vp, has_f, age_h = raw_frames[sym]
-        rmap = {ts.strftime("%Y-%m-%d %H:00"): (float(r["c"]), float(r["v"]), float(r["f"])) for ts, r in df.iterrows()}
+        rmap = {
+            ts.strftime("%Y-%m-%d %H:00"): (
+                float(r["c"]),
+                float(r["v"]),
+                None if (has_f and pd.isna(r["f"])) else (0.0 if pd.isna(r["f"]) else float(r["f"])),
+            )
+            for ts, r in df.iterrows()
+        }
         bars: List[MarketBar] = []
         last_t = ""
         for ts_s in all_ts:
             tup = rmap.get(ts_s)
             if tup is None:
-                bars.append(MarketBar(ts_s, None))
+                bars.append(MarketBar(ts_s, None, None, None, 0.0, None if has_f else 0.0))
             else:
                 c_v, v_v, f_v = tup
                 bars.append(MarketBar(ts_s, c_v, c_v, c_v, v_v * c_v, f_v))

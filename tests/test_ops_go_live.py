@@ -152,7 +152,7 @@ def _seed_minimal_passing_repo(
         (mn_dir / "readiness.json").write_text(
             json.dumps(
                 {
-                    "ran": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "ran": (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat(timespec="seconds"),
                     "ready": False,
                     "cap_usd": 5000.0,
                     "items": [
@@ -217,10 +217,10 @@ def test_readiness_json_red_items_block_owner_signoff_gate(tmp_path):
     _seed_minimal_passing_repo(tmp_path, with_ledger=True, with_fresh_data=True, with_readiness=False)
     mn_dir = tmp_path / "state" / "mainnet"
     mn_dir.mkdir(parents=True, exist_ok=True)
-    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now_iso = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat(timespec="seconds")
     full_items = [
         {"key": "limits", "ok": True, "label": "Limits set"},
-        {"key": "address", "ok": False, "label": "Account address 0x111122223333444455556666777788889999AAAA"},
+        {"key": "address", "ok": False, "label": "Account 0X111122223333444455556666777788889999AAAA bare deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"},
         {"key": "agent", "ok": True, "label": "API wallet entered"},
         {"key": "launcher", "ok": True, "label": "Key launcher in place"},
         {"key": "clock", "ok": True, "label": "Clock synced"},
@@ -230,6 +230,7 @@ def test_readiness_json_red_items_block_owner_signoff_gate(tmp_path):
         {"key": "halt", "ok": True, "label": "No HALT or FLATTEN"},
         {"key": "host", "ok": True, "label": "Unique host id"},
         {"key": "armed", "ok": False, "label": "Armed by the owner"},
+        {"key": "0XCAFEBABECAFEBABECAFEBABECAFEBABECAFEBABE", "ok": False, "label": "extra key"},
     ]
     (mn_dir / "readiness.json").write_text(
         json.dumps({"ran": now_iso, "ready": False, "account": {"agents": ["0xABCD1234567890ABCDEF1234567890ABCDEF1234"]}, "items": full_items}),
@@ -238,13 +239,31 @@ def test_readiness_json_red_items_block_owner_signoff_gate(tmp_path):
     rep = GL.run_go_live_readiness(tmp_path)
     g10 = next(g for g in rep["gates"] if g["id"] == "owner_signoff_gate")
     assert g10["status"] == "BLOCK"
-    assert set(g10["evidence"]["red_items"]) == {"address", "dry_run"}
+    assert {"address", "dry_run"}.issubset(set(g10["evidence"]["red_items"]))
     assert rep["verdict"] == GL.VERDICT_BLOCKED
     assert rep["readiness_score_pct"] <= 45.0
     assert "45.0%" in rep["score_formula"]
-    raw_out = json.dumps(rep)
-    assert "0x111122223333444455556666777788889999AAAA" not in raw_out
-    assert "0xABCD1234567890ABCDEF1234567890ABCDEF1234" not in raw_out
+    raw_out = json.dumps(rep) + GL.render_go_live_markdown(rep)
+    for leaked in (
+        "111122223333444455556666777788889999AAAA",
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "ABCD1234567890ABCDEF1234567890ABCDEF1234",
+        "CAFEBABECAFEBABECAFEBABECAFEBABECAFEBABE",
+    ):
+        assert leaked not in raw_out
+
+    # 1-second-future `ran` timestamp MUST BLOCK (zero future tolerance!)
+    all_ok_unarmed = [
+        {"key": k, "ok": (k != "armed"), "label": k}
+        for k in ("limits", "address", "agent", "launcher", "clock", "testnet", "approved", "dry_run", "halt", "host", "armed")
+    ]
+    fut_now = datetime(2026, 11, 23, 12, 0, 0, tzinfo=timezone.utc)
+    (mn_dir / "readiness.json").write_text(
+        json.dumps({"ran": "2026-11-23T12:00:01Z", "ready": False, "items": all_ok_unarmed}),
+        encoding="utf-8",
+    )
+    rep_fut_ran = GL.run_go_live_readiness(tmp_path, now_utc=fut_now)
+    assert next(g for g in rep_fut_ran["gates"] if g["id"] == "owner_signoff_gate")["status"] == "BLOCK"
 
     # Stale year-2000 timestamp + incomplete checklist MUST BLOCK
     (mn_dir / "readiness.json").write_text(

@@ -55,10 +55,10 @@ PILOT_MAX_DAY = 0.03
 PILOT_MARGIN_MAX = 0.80
 
 DATA_FRESHNESS_MAX_AGE_H = 24.0
-CLOCK_SKEW_FUTURE_TOLERANCE_S = 300.0
+CLOCK_SKEW_FUTURE_TOLERANCE_S = 5.0
 _MARKET_DATA_EXTS = frozenset({".parquet", ".csv", ".jsonl"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{8,}")
+_HEX_ADDR_RE = re.compile(r"(?:0[xX][0-9a-fA-F]{8,}|(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F]))")
 _REQUIRED_READINESS_KEYS = frozenset({
     "limits",
     "address",
@@ -773,7 +773,15 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
             except ValueError:
                 fills_corrupt = True
             else:
-                if isinstance(f_obj, dict) and isinstance(f_obj.get("sources"), dict) and len(f_obj["sources"]) > 0:
+                sources_obj = f_obj.get("sources") if isinstance(f_obj, dict) else None
+                if (
+                    isinstance(sources_obj, dict)
+                    and len(sources_obj) > 0
+                    and all(
+                        isinstance(sk, str) and bool(sk.strip()) and isinstance(sv, dict)
+                        for sk, sv in sources_obj.items()
+                    )
+                ):
                     fills_valid = True
                 else:
                     fills_corrupt = True
@@ -865,33 +873,31 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
             ):
                 broken_chain_links += 1
 
-        # Detect books from genesis `registry.books`
+        # Detect books from genesis `registry.books` (exact raw key names, never stripped)
         reg = row.get("registry")
         if isinstance(reg, dict) and isinstance(reg.get("books"), dict):
             for b in sorted(reg["books"]):
-                b_name = str(b).strip()
-                if b_name:
-                    if b_name not in seen_via_registry_books:
-                        seen_via_registry_books.append(b_name)
-                    if b_name not in books:
-                        books.append(b_name)
+                if isinstance(b, str) and b and b == b.strip():
+                    if b not in seen_via_registry_books:
+                        seen_via_registry_books.append(b)
+                    if b not in books:
+                        books.append(b)
 
-        # Detect books added later via `change.add_books`
+        # Detect books added later via `change.add_books` (exact raw key names, never stripped)
         chg = row.get("change")
         if isinstance(chg, dict) and isinstance(chg.get("add_books"), dict):
             for b in sorted(chg["add_books"]):
-                b_name = str(b).strip()
-                if b_name:
-                    if b_name not in seen_via_add_books:
-                        seen_via_add_books.append(b_name)
-                    if b_name not in books:
-                        books.append(b_name)
+                if isinstance(b, str) and b and b == b.strip():
+                    if b not in seen_via_add_books:
+                        seen_via_add_books.append(b)
+                    if b not in books:
+                        books.append(b)
 
-        # Fallback explicit register row shapes
+        # Fallback explicit register row shapes (exact raw string, never stripped)
         if row.get("kind") in ("register", "registry") or row.get("type") == "register":
-            b_name = str(row.get("book") or row.get("name") or "").strip()
-            if b_name and b_name not in books:
-                books.append(b_name)
+            raw_b = row.get("book") if "book" in row else row.get("name")
+            if isinstance(raw_b, str) and raw_b and raw_b == raw_b.strip() and raw_b not in books:
+                books.append(raw_b)
 
         prev_hash = cur_hash
 
@@ -929,21 +935,27 @@ def _gate_3_ledger_integrity(root: Path) -> GateCheck:
             blocking=True,
         )
 
-    missing_items: List[str] = []
     if not pilot_registered:
-        missing_items.append("pilot_core not registered in ledger")
-    if not fills_on:
-        missing_items.append("state/ledger/fills.json absent (fills chaining OFF)")
+        return GateCheck(
+            id="ledger_integrity",
+            category="Evidence & Accounting",
+            title="Tamper-Evident Ledger, Fills Chaining & Pilot Registration",
+            status="BLOCK",
+            plain_english=f"Ledger hash chain intact ({line_count} lines), but exact `pilot_core` book is not registered.",
+            evidence=evidence,
+            remediation="Run `python -m apex.fund.ledger register-pilot` before T-0h.",
+            blocking=True,
+        )
 
-    if missing_items:
+    if not fills_on:
         return GateCheck(
             id="ledger_integrity",
             category="Evidence & Accounting",
             title="Tamper-Evident Ledger, Fills Chaining & Pilot Registration",
             status="WARN",
-            plain_english=f"Ledger hash chain intact ({line_count} lines), but: {'; '.join(missing_items)}.",
+            plain_english=f"Ledger hash chain intact ({line_count} lines), but: state/ledger/fills.json absent (fills chaining OFF).",
             evidence=evidence,
-            remediation="Run `python -m apex.fund.ledger register-pilot` and `python -m apex.fund.ledger fills-on` before T-0h.",
+            remediation="Run `python -m apex.fund.ledger fills-on` before T-0h.",
             blocking=False,
         )
 
@@ -1814,7 +1826,7 @@ def _gate_10_owner_signoff(root: Path, now_utc: Optional[datetime] = None) -> Ga
     ran_age_s = (now - ran_dt).total_seconds()
     base_evidence["readiness_ran"] = ran_dt.isoformat(timespec="seconds")
     base_evidence["readiness_age_h"] = round(ran_age_s / 3600.0, 2)
-    if ran_age_s < -CLOCK_SKEW_FUTURE_TOLERANCE_S:
+    if ran_age_s < 0.0:
         base_evidence["future_ran"] = True
         return _block("state/mainnet/readiness.json has a future `ran` timestamp — fail-closed.")
     if (ran_age_s / 3600.0) > DATA_FRESHNESS_MAX_AGE_H:
