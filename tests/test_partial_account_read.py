@@ -166,3 +166,23 @@ def test_account_read_off_raises_on_each_side_read_and_on_reports_what_it_could_
         M.account_read(ADDR, failing(w, "mode"))
     with pytest.raises(requests.HTTPError):
         M.account_read(ADDR, failing(w, "spot", M.UNIFIED))
+
+
+def test_on_nothing_opens_when_a_side_read_fails_after_readiness(world, monkeypatch):
+    """Readiness reads the account in full; the pass's own read a moment later misses the builder dex (review, 2026-11-23). The pass is
+    not held by readiness, so the venue itself refuses every opening order while part of the account is unread."""
+    ready(world, monkeypatch)
+    monkeypatch.setattr(M, "make_exchange", lambda a, k: world)
+    monkeypatch.setattr(sw, "PARTIAL_ACCOUNT_READ", True)
+    builder_reads = []
+
+    def post(url, json=None, timeout=None):
+        if json.get("type") == "clearinghouseState" and json.get("dex"):
+            builder_reads.append(1)
+            if len(builder_reads) > 1:
+                return Http500()
+        return world.post(url, json=json, timeout=timeout)
+
+    M.one_pass(env=ENV, post=post)
+    assert len(builder_reads) > 1, "the pass reads the account again after readiness"
+    assert world.sent == [] and world.pos == {}, world.sent

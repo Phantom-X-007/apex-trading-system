@@ -1430,6 +1430,8 @@ class MainnetVenue(Venue):
             return Fill(o.coin, False, error="not armed")
         if HALT.exists() and not o.reduce_only and not self.dry:      # HALT: nothing new; a trip's or a FLATTEN's closes still go
             return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
+        if getattr(self, "unread", None) and not o.reduce_only:     # oms_switches.PARTIAL_ACCOUNT_READ: part of the account went unread this
+            return Fill(o.coin, False, error="partial account read: " + ", ".join(self.unread) + " not read; reductions only")    # pass
         from .stack_testnet import market_symbol
         sym = market_symbol(self.ex, o.coin)
         cid, recorded = None, False
