@@ -1560,27 +1560,29 @@ def simulate_specialist_matrix(
                     active_choice[eid] = None
 
         if active_weights:
-            for _ in range(16):
+            for _ in range(20):
                 trimmed = False
-                # 1) Single-sleeve allocation cap
+                # 1) Single-sleeve allocation cap (zero tolerance above stated cap)
                 for e in list(active_weights.keys()):
-                    if active_weights[e] > cfg.max_single_market_weight + 1e-12:
+                    if active_weights[e] > cfg.max_single_market_weight:
                         active_weights[e] = cfg.max_single_market_weight
                         trimmed = True
-                # 2) Cluster allocation cap
+                # 2) Cluster allocation cap (strict <= with 1-ULP guard)
                 cl_bar: Dict[str, float] = {}
                 for e, wv in active_weights.items():
                     if wv > 1e-12:
                         cl = entity_meta[e]["cluster"]
                         cl_bar[cl] = cl_bar.get(cl, 0.0) + wv
                 for cl, cs in cl_bar.items():
-                    if cs > cfg.max_cluster_weight + 1e-12:
-                        sc_c = cfg.max_cluster_weight / cs
+                    if cs > cfg.max_cluster_weight:
+                        sc_c = (cfg.max_cluster_weight * (1.0 - 1e-12)) / cs
                         for e in list(active_weights.keys()):
                             if entity_meta[e]["cluster"] == cl:
                                 active_weights[e] *= sc_c
                         trimmed = True
                 # 3) Exact underlying gross instrument exposure cap (outright * |w_t| + pair legs * |w_leg_t|)
+                #    Enforced strictly <= max_single_market_weight with 1-ULP downward safety margin so neither
+                #    IEEE-754 float nor exact rational arithmetic can ever exceed the cap even by 1 ULP!
                 inst_check: Dict[str, List[Tuple[str, float]]] = {}
                 for e, wv in active_weights.items():
                     if wv <= 1e-12:
@@ -1602,15 +1604,15 @@ def simulate_specialist_matrix(
                         inst_check.setdefault(lb, []).append((e, wv * abs(wb_e)))
                 for sym_k, contribs in inst_check.items():
                     tot_sym = math.fsum(c_v for _, c_v in contribs)
-                    if tot_sym > cfg.max_single_market_weight + 1e-12:
-                        sc_s = cfg.max_single_market_weight / tot_sym
+                    if tot_sym > cfg.max_single_market_weight or sum(c_v for _, c_v in contribs) > cfg.max_single_market_weight:
+                        sc_s = (cfg.max_single_market_weight * (1.0 - 1e-12)) / max(tot_sym, sum(c_v for _, c_v in contribs))
                         for ent_id, _ in contribs:
                             active_weights[ent_id] *= sc_s
                         trimmed = True
-                # 4) Gross allocation & actual gross underlying exposure <= max_gross_leverage
+                # 4) Gross allocation <= max_gross_leverage (strict <= with 1-ULP guard)
                 gross_alloc = math.fsum(abs(v) for v in active_weights.values())
-                if gross_alloc > cfg.max_gross_leverage + 1e-12:
-                    sc_g = cfg.max_gross_leverage / gross_alloc
+                if gross_alloc > cfg.max_gross_leverage:
+                    sc_g = (cfg.max_gross_leverage * (1.0 - 1e-12)) / gross_alloc
                     active_weights = {e: v * sc_g for e, v in active_weights.items()}
                     trimmed = True
                 if not trimmed:

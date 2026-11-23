@@ -1860,16 +1860,17 @@ def _gate_10_owner_signoff(root: Path, now_utc: Optional[datetime] = None) -> Ga
         if not isinstance(k_raw, str) or not k_raw.strip() or not isinstance(ok_raw, bool):
             malformed_items += 1
             continue
-        k = k_raw.strip()
-        if k in seen_keys:
+        k_clean = k_raw.strip()
+        if k_clean in seen_keys:
             malformed_items += 1
             continue
-        seen_keys[k] = ok_raw
-        lbl_raw = it.get("label") if isinstance(it.get("label"), str) else k
+        seen_keys[k_clean] = ok_raw
+        k_safe = _HEX_ADDR_RE.sub("0xMASKED", k_clean)[:80]
+        lbl_raw = it.get("label") if isinstance(it.get("label"), str) else k_safe
         lbl = _HEX_ADDR_RE.sub("0xMASKED", lbl_raw)[:80]
-        safe_items.append({"key": k, "ok": ok_raw, "label": lbl})
-        if k != "armed" and not ok_raw:
-            red_items.append(k)
+        safe_items.append({"key": k_safe, "ok": ok_raw, "label": lbl})
+        if k_clean != "armed" and not ok_raw:
+            red_items.append(k_safe)
 
     base_evidence["red_items"] = red_items
     base_evidence["items_summary"] = safe_items
