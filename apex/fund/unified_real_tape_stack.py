@@ -1872,6 +1872,8 @@ def simulate_unified_real_tape_stack(
             daily_dates.append(panel.dates[t + 1])
             daily_nav_usd.append(format(nav_dec, "f"))
             port_ret_hist.append(0.0)
+            for p_ins in PILLAR_IDS:
+                pillar_unit_net_rets[p_ins].append(0.0)
             held_coin_weights = {}
             held_xvenue_weights = {}
             held_hip3_weights = {}

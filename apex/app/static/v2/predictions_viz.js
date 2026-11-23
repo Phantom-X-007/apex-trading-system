@@ -874,7 +874,10 @@
       : ((payload && payload.grand_main_stack && typeof payload.grand_main_stack === "object") ? payload.grand_main_stack : null);
     let grandHtml = "";
     if (grandSnap) {
-      const gPresent = grandSnap.present === true;
+      const gStatus = String(grandSnap.status || "NOT YET WRITTEN");
+      const gMismatch = gStatus === "SAFETY_CONTRACT_MISMATCH";
+      const gPresent = grandSnap.present === true && gStatus === "ACTIVE";
+      const gIsRealPc = grandSnap.real_historical_market_data === true;
       const gFm = grandSnap.flagship_metrics && typeof grandSnap.flagship_metrics === "object" ? grandSnap.flagship_metrics : {};
       const gFa = grandSnap.flagship_accounting && typeof grandSnap.flagship_accounting === "object" ? grandSnap.flagship_accounting : {};
       const gFt = grandSnap.flagship_telemetry && typeof grandSnap.flagship_telemetry === "object" ? grandSnap.flagship_telemetry : {};
@@ -900,7 +903,7 @@
         const row = gAb[ck];
         if (!row || row.available === false) return "";
         const isMain = ck === "grand_all_waves_combined";
-        const lbl = isMain ? "Wave 19 Grand Real-PC" : (ck === "wave17_omni_only" ? "Wave 17 Omni Only" : "Live Core + Wave 2-3");
+        const lbl = isMain ? (gIsRealPc ? "Wave 19 Grand Real-PC" : "Wave 19 Grand Preview") : (ck === "wave17_omni_only" ? "Wave 17 Omni Only" : "Live Core + Wave 2-3");
         return (
           '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + (isMain ? T.acid : T.line) + ';min-width:0;">' +
             '<div style="font-size:10px;text-transform:uppercase;color:' + (isMain ? T.acid : T.muted) + ';font-weight:700;">' + esc(lbl) + "</div>" +
@@ -910,37 +913,43 @@
         );
       }).join("") + gOmniCard;
       grandHtml =
-        '<div data-pr="grand-main-stack" data-pr-grand-present="' + (gPresent ? "true" : "false") + '" ' +
+        '<div data-pr="grand-main-stack" data-pr-grand-present="' + (gPresent ? "true" : "false") + '" data-pr-grand-status="' + esc(gStatus) + '" ' +
         'style="display:flex;flex-direction:column;gap:10px;padding:13px 15px;border-radius:12px;' +
-        'background:var(--raise,' + T.raise + ');border:1px solid ' + (gPresent ? T.acid : T.edge) + ';min-width:0;max-width:100%;">' +
+        'background:var(--raise,' + T.raise + ');border:1px solid ' + (gMismatch ? T.danger : (gPresent ? T.acid : T.edge)) + ';min-width:0;max-width:100%;">' +
           '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
             '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;">' +
               '<div style="font-size:13.5px;font-weight:750;color:var(--text,' + T.text + ');">' +
                 "Wave 19 Grand All-Waves Combined Main Super-Stack (" + esc(String((grandSnap.engines_loaded || []).length)) + " Engines · " + esc(String(grandSnap.total_sleeves_loaded || 0)) + " Sleeves)" +
               "</div>" +
-              '<div class="mono" style="font-size:11px;color:var(--muted,' + T.muted + ');overflow-wrap:anywhere;">' +
-                (gPresent
-                  ? ("Real PC " + esc(gDr.start || "--") + " .. " + esc(gDr.end || "--") + " (" + esc(String(gDr.sim_days || 0)) + "d) · Flagship CAGR " +
-                     fmtPctFromDec(gFm.cagr, 2, true) + " · SR " + fmtFixed(gFm.sharpe, 2) + " · MaxDD -" + fmtPctFromDec(gFm.max_drawdown, 2, false) +
-                     " · OOS SR " + fmtFixed(gWf.oos_sharpe, 2) + " · PBO " + fmtFixed(gPbo.pbo, 2) +
-                     " · Lookahead " + (gLa.passed ? "PASS" : "CHECK") + " · SVI Put Borrow $" + esc(gPut.principal_borrowed_usd || "0.00") +
-                     " · Residual $" + esc(gFa.conservation_residual_usd || "0.00"))
-                  : ("Path " + esc(grandSnap.state_path || "state/paper/grand_main_stack/grand_main_summary.json") + " · NOT YET WRITTEN on this host (never fabricated)")) +
+              '<div class="mono" style="font-size:11px;color:' + (gMismatch ? T.danger : 'var(--muted,' + T.muted + ')') + ';overflow-wrap:anywhere;">' +
+                (gMismatch
+                  ? ("FAIL-CLOSED REJECTED: " + esc(grandSnap.state_path || "state/paper/grand_main_stack/grand_main_summary.json") + " failed safety contract verification (SAFETY_CONTRACT_MISMATCH).")
+                  : (gPresent
+                    ? ((gIsRealPc ? "Real PC " : "Offline Preview ") + esc(gDr.start || "--") + " .. " + esc(gDr.end || "--") + " (" + esc(String(gDr.sim_days || 0)) + "d) · Flagship CAGR " +
+                       fmtPctFromDec(gFm.cagr, 2, true) + " · SR " + fmtFixed(gFm.sharpe, 2) + " · MaxDD -" + fmtPctFromDec(gFm.max_drawdown, 2, false) +
+                       " · OOS SR " + fmtFixed(gWf.oos_sharpe, 2) + " · PBO " + fmtFixed(gPbo.pbo, 2) +
+                       " · Lookahead " + (gLa.passed ? "PASS" : "CHECK") + " · SVI Put Borrow $" + esc(gPut.principal_borrowed_usd || "--") +
+                       " · Residual $" + esc(gFa.conservation_residual_usd || "--"))
+                    : ("Path " + esc(grandSnap.state_path || "state/paper/grand_main_stack/grand_main_summary.json") + " · NOT YET WRITTEN on this host (never fabricated)"))) +
               "</div>" +
             "</div>" +
             '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
               provenancePillHtml("PAPER_SHADOW_ONLY", T) +
               '<span class="pill" style="padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;color:' +
-              (gPresent ? T.acid : T.muted) + ';background:' + (gPresent ? T.okBg : T.mutedBg) + ';white-space:nowrap;">' +
-                esc(gPresent ? ("ALL-WAVES MAIN · " + (gFt.latest_regime || "ACTIVE")) : "NOT YET WRITTEN") +
+              (gMismatch ? T.danger : (gPresent ? T.acid : T.muted)) + ';background:' + (gMismatch ? T.badBg : (gPresent ? T.okBg : T.mutedBg)) + ';white-space:nowrap;">' +
+                esc(gMismatch ? "SAFETY_CONTRACT_MISMATCH" : (gPresent ? ((gIsRealPc ? "REAL PC · " : "OFFLINE PREVIEW · ") + (gFt.latest_regime || "ACTIVE")) : "NOT YET WRITTEN")) +
               "</span>" +
             "</div>" +
           "</div>" +
-          (gPresent && gAbCards
-            ? '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:8px;">' + gAbCards + "</div>"
-            : '<div style="padding:8px 10px;border-radius:8px;border:1px dashed var(--edge,' + T.edge + ');font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
-                "Run <code class=\"mono\">python -m apex.fund.apex_grand_combined_main_stack --run --verify</code> to populate Wave 19 real-PC Grand Main Stack telemetry." +
-              "</div>") +
+          (gMismatch
+            ? '<div style="padding:8px 10px;border-radius:8px;border:1px solid ' + T.danger + ';background:' + T.badBg + ';font-size:12px;color:' + T.text + ';overflow-wrap:anywhere;">' +
+                "Summary rejected fail-closed because execution_mode or live_order_capable violated PAPER_SHADOW_ONLY invariants." +
+              "</div>"
+            : (gPresent && gAbCards
+              ? '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:8px;">' + gAbCards + "</div>"
+              : '<div style="padding:8px 10px;border-radius:8px;border:1px dashed var(--edge,' + T.edge + ');font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+                  "Run <code class=\"mono\">python -m apex.fund.apex_grand_combined_main_stack --run --verify</code> to populate Wave 19 real-PC Grand Main Stack telemetry." +
+                "</div>")) +
         "</div>";
     }
 

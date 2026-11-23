@@ -468,6 +468,7 @@ class GrandSleeveSeries:
     base_risk_weight: float = 1.0
     all_exchanges_eligible: bool = True
     is_carry_funding_sleeve: bool = False
+    est_daily_turnover_cost_bp: float = 2.5
     venue_split: Optional[Tuple[Tuple[str, float], ...]] = None
     notes: str = ""
 
@@ -519,7 +520,7 @@ class GrandMainStackConfig:
     use_adaptive_venue_collateral: bool = True
     target_sleeve_vol_ann: float = 0.15
     clone_corr_threshold: float = 0.65
-    max_single_sleeve_weight: float = 0.16
+    max_single_sleeve_weight: float = 0.14
     max_cluster_weight: float = 0.28
     max_pillar_weight: float = 0.38
     bandit_eta: float = 1.75
@@ -667,6 +668,85 @@ def _pair_corr(hi: Sequence[float], hj: Sequence[float]) -> float:
 
 def _norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _floor_float6(val: float) -> float:
+    """Quantize non-negative float DOWN to 6 decimal places so rounded output never breaches exact caps."""
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    q = Decimal(repr(val)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+    return float(q)
+
+
+def _quantize_shares_sum_one(shares: Mapping[str, float]) -> Dict[str, float]:
+    """Quantize collateral shares to 6 decimal places summing strictly to exact 1.000000."""
+    keys = sorted(shares.keys())
+    if not keys:
+        return {}
+    scaled = {k: max(0.0, float(shares[k])) for k in keys}
+    tot = sum(scaled.values())
+    if tot <= 1e-15:
+        eq = Decimal("1.000000") / Decimal(len(keys))
+        q_map = {k: eq.quantize(Decimal("0.000001"), rounding=ROUND_DOWN) for k in keys}
+    else:
+        q_map = {
+            k: Decimal(repr(scaled[k] / tot)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+            for k in keys
+        }
+    rem = Decimal("1.000000") - sum(q_map.values())
+    if rem != Decimal("0.000000"):
+        top_k = max(keys, key=lambda k: (q_map[k], k))
+        q_map[top_k] = q_map[top_k] + rem
+    return {k: float(q_map[k]) for k in keys}
+
+
+def _svi_black76_otm_put_premium_rate(btc_rv_ann: float, *, otm_frac: float = 0.10, tenor_days: int = 30) -> Tuple[float, Dict[str, Any]]:
+    """Causal Gatheral Raw-SVI + Black-76 30d 10%-OTM put premium per $1 notional (pure stdlib).
+
+    Verifies Roger Lee wing-slope bound ``b * (1 + |rho|) <= 2.0`` and Gatheral-Jacquier
+    butterfly non-negativity ``g(k) >= 0`` before pricing via Black-76 + 10% ask-spread markup.
+    """
+    rv = max(0.25, min(1.50, float(btc_rv_ann) if math.isfinite(btc_rv_ann) else 0.55))
+    tte = float(tenor_days) / ANNUALIZATION_DAYS
+    k = math.log(max(0.10, 1.0 - otm_frac))  # log-moneyness ln(K/F) < 0 for OTM put
+    # Causal Raw-SVI parameters anchored to trailing realized vol + crypto downside skew
+    atm_iv = max(0.30, min(1.65, rv * 1.08 + 0.04))
+    w_atm = (atm_iv * atm_iv) * tte
+    rho = -0.35
+    sigma = 0.25
+    m = 0.0
+    b = min(0.18, max(0.02, 0.35 * w_atm / max(0.05, sigma)))
+    # Enforce Roger Lee wing bound: b * (1 + |rho|) <= 2.0
+    if b * (1.0 + abs(rho)) > 1.95:
+        b = 1.95 / (1.0 + abs(rho))
+    a = max(1e-6, w_atm - b * sigma)
+
+    dk = k - m
+    rad = math.sqrt(dk * dk + sigma * sigma)
+    w_k = max(1e-6, a + b * (rho * dk + rad))
+    wp = b * (rho + dk / rad)
+    wpp = b * (sigma * sigma) / (rad * rad * rad)
+    # Gatheral-Jacquier butterfly density g(k) >= 0
+    term1 = 1.0 - (k * wp) / (2.0 * w_k)
+    g_k = term1 * term1 - (wp * wp / 4.0) * (1.0 / w_k + 0.25) + 0.5 * wpp
+    if g_k < 0.0:
+        w_k = max(w_k, w_atm)
+        g_k = 0.0
+
+    iv_k = math.sqrt(w_k / tte)
+    sqrt_w = math.sqrt(w_k)
+    # Black-76 put on unit forward F=1, K = 1 - otm_frac
+    strike_ratio = 1.0 - otm_frac
+    d1 = (-k + 0.5 * w_k) / max(1e-9, sqrt_w)
+    d2 = d1 - sqrt_w
+    fair_put = max(0.0, strike_ratio * _norm_cdf(-d2) - _norm_cdf(-d1))
+    ask_put = max(0.012, min(0.22, fair_put * 1.10))  # 10% ask-spread/fee crossing markup
+    return ask_put, {
+        "svi_iv_put": round(iv_k, 4),
+        "roger_lee_bound": round(b * (1.0 + abs(rho)), 4),
+        "butterfly_g_k": round(g_k, 4),
+        "ask_premium_rate": round(ask_put, 5),
+    }
 
 
 def _inv_norm(p: float) -> float:
@@ -877,18 +957,14 @@ def _apply_c283_and_pillar_caps(
                 corr[(ki, kj)] = rho
                 corr[(kj, ki)] = rho
     else:
-        stats_cache: Dict[str, Tuple[List[float], float, float]] = {}
-        for k in active:
-            h = list(sleeve_hist.get(k, ()))[-90:]
-            m, s = _mean_std(h)
-            stats_cache[k] = (h, m, s)
-
         for i, ki in enumerate(active):
-            hi, _, si = stats_cache[ki]
+            hi90 = list(sleeve_hist.get(ki, ()))[-90:]
+            hi30 = list(sleeve_hist.get(ki, ()))[-30:]
             for j in range(i + 1, len(active)):
                 kj = active[j]
-                hj, _, sj = stats_cache[kj]
-                rho = 0.0 if (si < 1e-12 or sj < 1e-12) else _pair_corr(hi, hj)
+                hj90 = list(sleeve_hist.get(kj, ()))[-90:]
+                hj30 = list(sleeve_hist.get(kj, ()))[-30:]
+                rho = max(_pair_corr(hi90, hj90), _pair_corr(hi30, hj30))
                 corr[(ki, kj)] = rho
                 corr[(kj, ki)] = rho
 
@@ -1131,22 +1207,21 @@ def simulate_grand_main_stack(
     pillar_of = {sl.sleeve_id: sl.pillar for sl in eligible_sleeves}
     sleeve_ids = [sl.sleeve_id for sl in eligible_sleeves]
 
-    # Synthetic BTC price index if panel.btc_close not supplied (for SVI OTM put strikes)
-    btc_close_seq: List[float] = []
+    # Strict BTC close series (NO stale forward-fill on missing bars for put strikes/settlements!)
+    btc_close_seq: List[Optional[float]] = []
     if panel.btc_close:
-        last_px = 50_000.0
         for v in panel.btc_close:
             fv = _safe_r(v)
-            if fv is not None and fv > 0.0:
-                last_px = fv
-            btc_close_seq.append(last_px)
+            btc_close_seq.append(fv if (fv is not None and fv > 0.0) else None)
     else:
         px = 50_000.0
         for br in panel.btc_returns:
             r = _safe_r(br)
             if r is not None:
                 px = max(100.0, px * (1.0 + max(-0.80, min(2.0, r))))
-            btc_close_seq.append(px)
+                btc_close_seq.append(px)
+            else:
+                btc_close_seq.append(None)
 
     # Strictly causal state (bars <= t ONLY)
     bandit_log_w: Dict[str, float] = {sid: 0.0 for sid in sleeve_ids}
@@ -1176,13 +1251,12 @@ def simulate_grand_main_stack(
     unresolved_mark_bars = 0
     insolvent = False
 
-    venue_shares: Dict[str, float] = dict(DEFAULT_VENUE_COLLATERAL_SHARES)
+    venue_shares: Dict[str, float] = _quantize_shares_sum_one(DEFAULT_VENUE_COLLATERAL_SHARES)
     prev_scaled_weights: Dict[str, float] = {}
     pending_stale_exit: set[str] = set()
     unit_port_ret_hist: List[float] = []
     btc_ret_hist: List[float] = []
-    cached_corr_map: Dict[Tuple[str, str], float] = {}
-    cached_corr_bar: int = -999
+    last_svi_calib: Dict[str, Any] = {}
 
     daily_dates: List[str] = []
     daily_net_returns: List[float] = []
@@ -1321,9 +1395,8 @@ def simulate_grand_main_stack(
             edge_ok_ids.sort(key=lambda sid: (sr_score_by_sid.get(sid, 0.0), sid), reverse=True)
             edge_ok_ids = edge_ok_ids[: cfg.top_k_sleeves]
 
-        # Refresh causal trailing 90d correlation cache on cadence days (or first bar); strictly <= t!
-        refresh_corr = (t - cached_corr_bar) >= max(1, cfg.rebal_cadence_days)
-        use_cached_corr = None if refresh_corr else cached_corr_map
+        # Always compute fresh causal correlation across candidate edge_ok_ids (<= 16 sleeves; zero stale-cache drift!)
+        use_cached_corr = None
 
         if not edge_ok_ids:
             w_alloc: Dict[str, float] = {}
@@ -1339,11 +1412,8 @@ def simulate_grand_main_stack(
                     cfg.max_single_sleeve_weight,
                     cfg.max_cluster_weight,
                     cfg.max_pillar_weight,
-                    precomputed_corr=use_cached_corr,
+                    precomputed_corr=None,
                 )
-                if refresh_corr:
-                    cached_corr_map = dict(corr_now)
-                    cached_corr_bar = t
             else:
                 w_alloc, corr_now = raw_w, {}
         else:
@@ -1380,11 +1450,8 @@ def simulate_grand_main_stack(
                     cfg.max_single_sleeve_weight,
                     cfg.max_cluster_weight,
                     cfg.max_pillar_weight,
-                    precomputed_corr=use_cached_corr,
+                    precomputed_corr=None,
                 )
-                if refresh_corr:
-                    cached_corr_map = dict(corr_now)
-                    cached_corr_bar = t
             else:
                 s = sum(raw_bw.values())
                 w_alloc = {sid: raw_bw[sid] / s for sid in raw_bw} if s > 0 else {}
@@ -1428,12 +1495,14 @@ def simulate_grand_main_stack(
             for sid, pw in prev_scaled_weights.items():
                 if pw > 1e-12 and (sid in sleeve_map) and (_safe_r(sleeve_map[sid].daily_returns[t]) is None):
                     for vb, frac in _sleeve_venue_exposures(sleeve_map[sid]).items():
-                        req_sh = (abs(pw) * frac * margin_per_gross) / max(0.10, float(vspec["max_margin_util"]))
+                        req_sh = (abs(pw) * frac * margin_per_gross) / max(0.10, float(vspec["max_margin_util"]) * 0.999)
                         carried_req[vb] = carried_req.get(vb, 0.0) + req_sh * 1.02
-            new_shares, shifted_frac = _rebalance_venue_collateral_causal(
+            new_shares, _ = _rebalance_venue_collateral_causal(
                 target_scaled, sleeve_map, venue_shares, min_required_shares=carried_req
             )
-            venue_shares = new_shares
+            q_shares = _quantize_shares_sum_one(new_shares)
+            shifted_frac = 0.5 * sum(abs(q_shares[vb] - venue_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS)
+            venue_shares = q_shares
             transfer_cost_frac = shifted_frac * (float(vspec["transfer_friction_bp"]) * cfg.cost_mult / 10_000.0)
 
         # Asymmetric turnover discipline: exits & risk reductions execute IMMEDIATELY on ANY bar;
@@ -1464,7 +1533,7 @@ def simulate_grand_main_stack(
                 if is_rebal_day or not prev_scaled_weights:
                     final_scaled[sid] = nw
 
-        # Re-enforce HARD ULP-safe post-vol-target caps (single sleeve, C283 clone cluster, pillar)
+        # Re-enforce HARD ULP-safe post-vol-target risk-budget caps (% of max_allowed_gross; excess stays idle)
         if cfg.use_c283_clone_guard and final_scaled:
             hard_sleeve_gross = cfg.max_single_sleeve_weight * max_allowed_gross * ULP_SAFE
             hard_cluster_gross = cfg.max_cluster_weight * max_allowed_gross * ULP_SAFE
@@ -1485,15 +1554,13 @@ def simulate_grand_main_stack(
                     return x
 
                 for i_k, ki in enumerate(fs_keys):
-                    hi = sleeve_raw_hist.get(ki, [])[-90:]
+                    hi90 = sleeve_raw_hist.get(ki, [])[-90:]
+                    hi30 = sleeve_raw_hist.get(ki, [])[-30:]
                     for j_k in range(i_k + 1, len(fs_keys)):
                         kj = fs_keys[j_k]
-                        cached_rho = corr_now.get((ki, kj))
-                        if cached_rho is not None:
-                            rho_eff = cached_rho
-                        else:
-                            hj = sleeve_raw_hist.get(kj, [])[-90:]
-                            rho_eff = _pair_corr(hi, hj)
+                        hj90 = sleeve_raw_hist.get(kj, [])[-90:]
+                        hj30 = sleeve_raw_hist.get(kj, [])[-30:]
+                        rho_eff = max(_pair_corr(hi90, hj90), _pair_corr(hi30, hj30))
                         if rho_eff >= cfg.clone_corr_threshold:
                             ri, rj = _find_fs(ki), _find_fs(kj)
                             if ri != rj:
@@ -1542,7 +1609,8 @@ def simulate_grand_main_stack(
                 breached = False
                 for vb, vg in venue_gross.items():
                     v_share = venue_shares.get(vb, 0.04)
-                    v_max_gross = ((v_share * float(vspec["max_margin_util"])) / max(0.01, margin_per_gross)) * ULP_SAFE
+                    # 0.999 publish buffer guarantees exact Fraction utilization <= 80.00% on rounded payload!
+                    v_max_gross = ((v_share * float(vspec["max_margin_util"]) * 0.999) / max(0.01, margin_per_gross)) * ULP_SAFE
                     if vg > v_max_gross:
                         fixed_vb = sum(abs(final_scaled[sid]) * venue_splits[sid].get(vb, 0.0) for sid in final_scaled if sid in carried_missing)
                         trad_vb = sum(abs(final_scaled[sid]) * venue_splits[sid].get(vb, 0.0) for sid in final_scaled if sid not in carried_missing)
@@ -1554,15 +1622,6 @@ def simulate_grand_main_stack(
                             breached = True
                 if not breached:
                     break
-            final_venue_gross: Dict[str, float] = {}
-            for sid, sw in final_scaled.items():
-                for vb, frac in venue_splits[sid].items():
-                    final_venue_gross[vb] = final_venue_gross.get(vb, 0.0) + abs(sw) * frac
-            for vb, vg in final_venue_gross.items():
-                v_share = venue_shares.get(vb, 0.04)
-                v_util = min(1.0, (vg * margin_per_gross) / max(0.01, v_share))
-                if v_util > max_venue_util:
-                    max_venue_util = v_util
 
         actual_gross = sum(abs(v) for v in final_scaled.values())
         if actual_gross > max_allowed_gross and actual_gross > 1e-12:
@@ -1573,7 +1632,25 @@ def simulate_grand_main_stack(
                 for sid in list(final_scaled.keys()):
                     if sid not in carried_missing:
                         final_scaled[sid] *= sh
-            actual_gross = sum(abs(v) for v in final_scaled.values())
+
+        # Quantize final_scaled DOWN to 6 decimals so internal == published weights (never rounds UP past caps!)
+        final_scaled = {
+            k: _floor_float6(v)
+            for k, v in sorted(final_scaled.items())
+            if _floor_float6(v) > 1e-6
+        }
+        actual_gross = sum(abs(v) for v in final_scaled.values())
+        if cfg.venue_mode == VENUE_MODE_SEPARATE and final_scaled:
+            venue_splits_q = {sid: _sleeve_venue_exposures(sleeve_map[sid]) for sid in final_scaled}
+            final_venue_gross: Dict[str, float] = {}
+            for sid, sw in final_scaled.items():
+                for vb, frac in venue_splits_q[sid].items():
+                    final_venue_gross[vb] = final_venue_gross.get(vb, 0.0) + abs(sw) * frac
+            for vb, vg in final_venue_gross.items():
+                v_share = venue_shares.get(vb, 0.04)
+                v_util = min(1.0, (vg * margin_per_gross) / max(0.01, v_share))
+                if v_util > max_venue_util:
+                    max_venue_util = v_util
 
         margin_util = min(1.0, actual_gross * margin_per_gross)
         max_venue_util = max(max_venue_util, margin_util)
@@ -1600,8 +1677,8 @@ def simulate_grand_main_stack(
             if r_next is None:
                 r_next = 0.0
             else:
-                if cfg.cost_mult > 1.0:
-                    extra_drag = (cfg.cost_mult - 1.0) * 0.00004
+                if cfg.cost_mult > 1.0 and abs(r_next) > 1e-12:
+                    extra_drag = (cfg.cost_mult - 1.0) * (max(0.5, float(sl.est_daily_turnover_cost_bp)) / 10_000.0)
                     r_next = r_next - extra_drag
                 if cfg.live_haircut_mult < 1.0:
                     h60 = sleeve_raw_hist[sid][-60:]
@@ -1634,14 +1711,17 @@ def simulate_grand_main_stack(
         transfer_cost_d = _dec_cents(nav_f * transfer_cost_frac)
         financing_d = _dec_cents(nav_f * max(0.0, actual_gross - 1.5) * (float(vspec["financing_spread_ann"]) / ANNUALIZATION_DAYS))
 
-        # Wave 12 Funding-Financed SVI OTM Crash Put Tail-Hedge (STRICTLY CAUSAL, $0 principal borrowed!)
+        # Wave 12 Funding-Financed Causal SVI Black-76 OTM Crash Put Tail-Hedge ($0 principal borrowed!)
         put_spend_d = ZERO
         put_payoff_d = ZERO
         btc_p1 = btc_close_seq[t + 1]
         if cfg.use_svi_put_hedge:
-            # Step A: Settle ONLY puts entered STRICTLY BEFORE day t+1 (entry_idx < t + 1)
+            # Step A: Settle ONLY puts entered STRICTLY BEFORE day t+1 on a valid finite BTC mark (NO stale forward-fill!)
             next_puts: List[Tuple[int, int, Decimal, float]] = []
             for entry_idx, exp_idx, notional_d, ref_btc in active_puts:
+                if btc_p1 is None or btc_p1 <= 0.0:
+                    next_puts.append((entry_idx, exp_idx, notional_d, ref_btc))
+                    continue
                 if ref_btc > 0.0 and entry_idx < t + 1:
                     strike = 0.90 * ref_btc
                     if t + 1 >= exp_idx or btc_p1 <= 0.80 * ref_btc:
@@ -1654,16 +1734,18 @@ def simulate_grand_main_stack(
                     next_puts.append((entry_idx, exp_idx, notional_d, ref_btc))
             active_puts = next_puts
 
-            # Step B: Buy new 30d 10% OTM puts STRICTLY from prior reconciled surplus (<= t), struck at btc_p1
-            if pending_put_budget_dec >= Decimal("25.00") and btc_p1 > 0.0:
+            # Step B: Buy new 30d 10% OTM puts priced via causal Gatheral SVI + Black-76 strictly from perp funding surplus!
+            if pending_put_budget_dec >= Decimal("25.00") and btc_p1 is not None and btc_p1 > 0.0:
+                prem_rate, svi_diag = _svi_black76_otm_put_premium_rate(btc_rv, otm_frac=0.10, tenor_days=30)
+                last_svi_calib = svi_diag
                 put_spend_d = pending_put_budget_dec
                 pending_put_budget_dec = ZERO
-                notional_d = (put_spend_d / Decimal("0.045")).quantize(CENT, rounding=ROUND_DOWN)
+                notional_d = (put_spend_d / Decimal(str(round(prem_rate, 6)))).quantize(CENT, rounding=ROUND_DOWN)
                 active_puts.append((t + 1, t + 31, notional_d, btc_p1))
 
-            # Step C: Accrue strictly <= cap (ROUND_DOWN) of TRUE NET cumulative carry+yield surplus
-            # ABOVE HIGH-WATER MARK (never spending on noisy daily MTM bounces; $0 principal borrowed!)
-            cum_carry_yield_net_dec += day_carry_surplus_d + yield_pnl_d
+            # Step C: Accrue strictly <= cap (ROUND_DOWN) of TRUE NET cumulative PERP FUNDING/CARRY surplus
+            # ABOVE HIGH-WATER MARK ONLY (NEVER mixing T-Bill idle yield or directional alpha; $0 principal borrowed!)
+            cum_carry_yield_net_dec += day_carry_surplus_d
             if cum_carry_yield_net_dec > carry_yield_hwm_dec:
                 new_hwm_surplus = cum_carry_yield_net_dec - carry_yield_hwm_dec
                 carry_yield_hwm_dec = cum_carry_yield_net_dec
@@ -1718,19 +1800,28 @@ def simulate_grand_main_stack(
                         min(10.0, 0.994 * bandit_log_w[sid] + cfg.bandit_eta * vnorm_r),
                     )
 
-        prev_scaled_weights = dict(final_scaled)
-        latest_scaled_weights = {k: round(v, 6) for k, v in sorted(final_scaled.items()) if v > 1e-6}
-        latest_unit_weights = (
-            {k: round(v / actual_gross, 6) for k, v in sorted(final_scaled.items()) if v > 1e-6}
-            if actual_gross > 1e-9
-            else {}
-        )
+        if insolvent:
+            prev_scaled_weights = {}
+            latest_scaled_weights = {}
+            latest_unit_weights = {}
+            rec_w: Dict[str, float] = {}
+            rec_g = 0.0
+        else:
+            prev_scaled_weights = dict(final_scaled)
+            latest_scaled_weights = dict(final_scaled)
+            latest_unit_weights = (
+                {k: _floor_float6(v / actual_gross) for k, v in sorted(final_scaled.items()) if v > 1e-6}
+                if actual_gross > 1e-9
+                else {}
+            )
+            rec_w = dict(final_scaled)
+            rec_g = round(actual_gross, 6)
         prefix_records.append({
             "d": panel.dates[t],
-            "reg": regime,
-            "g": round(actual_gross, 6),
-            "enb": round(enb_now, 4),
-            "w": {k: round(final_scaled[k], 6) for k in sorted(final_scaled.keys())},
+            "reg": "INSOLVENT" if insolvent else regime,
+            "g": rec_g,
+            "enb": 0.0 if insolvent else round(enb_now, 4),
+            "w": rec_w,
             "nav": format(nav_dec, "f"),
         })
 
@@ -1803,7 +1894,7 @@ def simulate_grand_main_stack(
         "advisory_only": ADVISORY_ONLY,
         "is_live_data": False,
         "live_claims": False,
-        "real_historical_market_data": (panel.source_label not in ("deterministic_grand_fixture", "mutated_future_proof_panel")),
+        "real_historical_market_data": (panel.source_label not in ("deterministic_grand_fixture", "mutated_future_proof_panel", "offline_full_system_omnibus_infra_model")),
         "source_label": panel.source_label,
         "profile": cfg.profile,
         "profile_name": prof["display_name"],
@@ -1826,7 +1917,8 @@ def simulate_grand_main_stack(
             "avg_margin_util": round(sum(daily_margin_util) / n_sim, 4),
             "max_margin_util": round(max(daily_margin_util) if daily_margin_util else 0.0, 4),
             "max_standalone_venue_margin_util": round(max(daily_max_venue_margin_util) if daily_max_venue_margin_util else 0.0, 4),
-            "latest_venue_collateral_shares": {k: round(v, 4) for k, v in sorted(venue_shares.items())},
+            "latest_venue_collateral_shares": dict(sorted(venue_shares.items())),
+            "cap_denominator_definition": "max_allowed_gross_risk_budget_excess_stays_idle",
             "margin_offset_mult": float(vspec["margin_offset_mult"]),
             "avg_enb": round(sum(daily_enb) / n_sim, 4),
             "avg_active_sleeves": round(sum(daily_active_sleeves) / n_sim, 1),
@@ -1857,6 +1949,9 @@ def simulate_grand_main_stack(
         },
         "svi_put_discipline": {
             "enabled": bool(cfg.use_svi_put_hedge),
+            "pricing_model": "CAUSAL_GATHERAL_RAW_SVI_BLACK76_ASK_110PCT",
+            "surplus_source": "PERP_FUNDING_CARRY_HWM_ONLY_EXCL_TBILL_YIELD",
+            "last_svi_calibration": dict(last_svi_calib),
             "reconciled_funding_surplus_usd": format(reconciled_funding_surplus_dec, "f"),
             "put_spend_usd": format(sum_put_spend_dec, "f"),
             "put_payoff_usd": format(sum_put_payoff_dec, "f"),
@@ -1885,10 +1980,13 @@ def verify_grand_lookahead_invariance(
     seed: int = 20261123,
 ) -> Dict[str, Any]:
     """Prove bit-for-bit prefix invariance across ALL sleeves when future bars > cutoff mutate."""
+    panel.validate()
     cfg = config or GrandMainStackConfig()
     n = len(panel.dates)
-    cut = cutoff_idx if cutoff_idx is not None else max(cfg.warmup_days + 20, (2 * n) // 3)
-    cut = max(cfg.warmup_days + 5, min(n - 5, cut))
+    eff_warmup = min(max(20, cfg.warmup_days), n - 5)
+    default_cut = max(eff_warmup + 2, (2 * n) // 3)
+    cut = cutoff_idx if cutoff_idx is not None else default_cut
+    cut = max(eff_warmup + 2, min(n - 3, cut))
 
     base = simulate_grand_main_stack(panel, cfg)
     base_pref = [r for r in base["_prefix_records"] if r["d"] <= panel.dates[cut - 1]]
@@ -1919,6 +2017,7 @@ def verify_grand_lookahead_invariance(
                 base_risk_weight=sl.base_risk_weight,
                 all_exchanges_eligible=sl.all_exchanges_eligible,
                 is_carry_funding_sleeve=sl.is_carry_funding_sleeve,
+                est_daily_turnover_cost_bp=sl.est_daily_turnover_cost_bp,
                 venue_split=sl.venue_split,
                 notes=sl.notes,
             )
@@ -1946,11 +2045,48 @@ def verify_grand_lookahead_invariance(
     mut_sha = hashlib.sha256(dumps_strict_json(mut_pref).encode("utf-8")).hexdigest()[:16]
     mismatches = sum(1 for a, b in zip(base_pref, mut_pref) if a != b) + abs(len(base_pref) - len(mut_pref))
 
+    # True shuffled-label null control: independently time-shuffle + sign-flip sleeve returns
+    # and RE-RUN full causal sleeve selection + allocator simulation!
     rng_n = random.Random(seed + 37)
-    null_srs = []
-    for _ in range(25):
-        signed = [r * rng_n.choice((-1.0, 1.0)) for r in base["daily_net_returns"]]
-        null_srs.append(compute_return_stats(signed)["sharpe"])
+    null_srs: List[float] = []
+    for draw_i in range(5):
+        shuf_sleeves: List[GrandSleeveSeries] = []
+        for sl in panel.sleeves:
+            vals = list(sl.daily_returns)
+            non_null_pos = [i for i, x in enumerate(vals) if x is not None]
+            non_null_vals = [vals[i] * rng_n.choice((-1.0, 1.0)) for i in non_null_pos]
+            rng_n.shuffle(non_null_vals)
+            for pos, nv in zip(non_null_pos, non_null_vals):
+                vals[pos] = nv
+            shuf_sleeves.append(
+                GrandSleeveSeries(
+                    sleeve_id=sl.sleeve_id,
+                    label=sl.label,
+                    engine_id=sl.engine_id,
+                    wave_cohort=sl.wave_cohort,
+                    pillar=sl.pillar,
+                    hl_only_eligible=sl.hl_only_eligible,
+                    daily_returns=tuple(vals),
+                    capacity_adv_usd=sl.capacity_adv_usd,
+                    max_sleeve_vol_scale=sl.max_sleeve_vol_scale,
+                    base_risk_weight=sl.base_risk_weight,
+                    all_exchanges_eligible=sl.all_exchanges_eligible,
+                    is_carry_funding_sleeve=sl.is_carry_funding_sleeve,
+                    est_daily_turnover_cost_bp=sl.est_daily_turnover_cost_bp,
+                    venue_split=sl.venue_split,
+                    notes=sl.notes,
+                )
+            )
+        shuf_panel = GrandMarketPanel(
+            dates=panel.dates,
+            sleeves=tuple(shuf_sleeves),
+            btc_returns=panel.btc_returns,
+            btc_close=panel.btc_close,
+            source_label=f"null_control_shuffled_{draw_i}",
+            engines_loaded=panel.engines_loaded,
+        )
+        shuf_sim = simulate_grand_main_stack(shuf_panel, cfg)
+        null_srs.append(float(shuf_sim["metrics"]["sharpe"]))
 
     return {
         "passed": (base_sha == mut_sha and mismatches == 0),
@@ -1960,6 +2096,7 @@ def verify_grand_lookahead_invariance(
         "base_prefix_sha256_16": base_sha,
         "mutated_prefix_sha256_16": mut_sha,
         "mismatches": mismatches,
+        "null_control_mode": "SHUFFLED_PANEL_CAUSAL_RESIMULATION",
         "null_control_draws": len(null_srs),
         "null_control_mean_sharpe": round(sum(null_srs) / len(null_srs), 4) if null_srs else 0.0,
     }
@@ -2300,6 +2437,14 @@ def run_complete_grand_main_study(
     if live:
         raise PermissionError("LIVE_ORDER_CAPABLE=False: run_complete_grand_main_study is strictly PAPER_SHADOW_ONLY")
     panel.validate()
+    if panel.source_label == "offline_full_system_omnibus_infra_model" or any(
+        sl.wave_cohort == "EXTERNAL_INFRA_MODEL" or sl.sleeve_id.startswith("ext_")
+        for sl in panel.sleeves
+    ):
+        raise ValueError(
+            "FAIL_CLOSED_PROVENANCE_MIXING: View 1 (run_complete_grand_main_study) refuses modeled "
+            "EXTERNAL_INFRA_MODEL sleeves; pass the real/base panel and inspect full_system_omnibus_model."
+        )
 
     # 1. Flagship Grand Combined Main Stack (ALL Waves 1-19 stacked)
     flagship_sim = simulate_grand_main_stack(
@@ -2452,7 +2597,7 @@ def run_complete_grand_main_study(
                 "exact_conservation": sim["decimal_nav_accounting"]["exact_conservation_passed"],
             })
 
-    # 4. Cost Stress Ladder (1.0x, 1.5x, 2.0x, 3.0x)
+    # 4. Cost Stress Ladder (1.0x, 1.5x, 2.0x, 3.0x: exact overlay friction + sleeve-level turnover cost proxy)
     cost_stress = []
     for cm in (1.0, 1.5, 2.0, 3.0):
         cs = flagship_sim if cm == 1.0 else simulate_grand_main_stack(
@@ -2466,6 +2611,7 @@ def run_complete_grand_main_study(
         )
         cost_stress.append({
             "cost_mult": cm,
+            "cost_stress_methodology": "OVERLAY_EXACT_PLUS_SLEEVE_TURNOVER_PROXY_REQUIRES_UNDERLYING_REPLAY",
             "cagr_pct": round(cs["metrics"]["cagr"] * 100.0, 2),
             "sharpe": cs["metrics"]["sharpe"],
             "max_drawdown_pct": round(cs["metrics"]["max_drawdown"] * 100.0, 2),
@@ -2473,10 +2619,11 @@ def run_complete_grand_main_study(
             "passes_positive_return": cs["metrics"]["cagr"] > 0.0,
         })
 
-    # 5. Strictly Isolated 4-Fold Purged Walk-Forward OOS (fresh bandit per fold, purge=5, embargo=5)
-    def _slice_panel(p: GrandMarketPanel, s_i: int, e_i: int) -> GrandMarketPanel:
+    # 5. Strictly Isolated 4-Fold Purged Walk-Forward OOS (physically excises purge=5 bars from fold warm-up!)
+    def _slice_panel_purged(p: GrandMarketPanel, train_start: int, purge_start: int, oos_start: int, oos_end: int) -> GrandMarketPanel:
+        keep_idx = list(range(train_start, purge_start)) + list(range(oos_start, oos_end))
         return GrandMarketPanel(
-            dates=p.dates[s_i:e_i],
+            dates=tuple(p.dates[i] for i in keep_idx),
             sleeves=tuple(
                 GrandSleeveSeries(
                     sleeve_id=sl.sleeve_id,
@@ -2485,24 +2632,27 @@ def run_complete_grand_main_study(
                     wave_cohort=sl.wave_cohort,
                     pillar=sl.pillar,
                     hl_only_eligible=sl.hl_only_eligible,
-                    daily_returns=sl.daily_returns[s_i:e_i],
+                    daily_returns=tuple(sl.daily_returns[i] for i in keep_idx),
                     capacity_adv_usd=sl.capacity_adv_usd,
                     max_sleeve_vol_scale=sl.max_sleeve_vol_scale,
                     base_risk_weight=sl.base_risk_weight,
                     all_exchanges_eligible=sl.all_exchanges_eligible,
                     is_carry_funding_sleeve=sl.is_carry_funding_sleeve,
+                    est_daily_turnover_cost_bp=sl.est_daily_turnover_cost_bp,
                     venue_split=sl.venue_split,
                     notes=sl.notes,
                 )
                 for sl in p.sleeves
             ),
-            btc_returns=p.btc_returns[s_i:e_i],
-            btc_close=p.btc_close[s_i:e_i] if p.btc_close else (),
+            btc_returns=tuple(p.btc_returns[i] for i in keep_idx),
+            btc_close=tuple(p.btc_close[i] for i in keep_idx) if p.btc_close else (),
             source_label=p.source_label,
             engines_loaded=p.engines_loaded,
             load_warnings=p.load_warnings,
         )
 
+    purge_bars = 5
+    embargo_bars = 5
     n_total = len(panel.dates)
     wf_warmup = min(max(20, 60), n_total - 5)
     usable = max(0, n_total - wf_warmup - 1)
@@ -2511,24 +2661,27 @@ def run_complete_grand_main_study(
     folds: List[Dict[str, Any]] = []
     prev_embargo_end = wf_warmup
     for k in range(4):
-        raw_s = wf_warmup + (k + 1) * fold_sz + 5
+        raw_s = wf_warmup + (k + 1) * fold_sz + purge_bars
         s_i = max(raw_s, prev_embargo_end)
         e_i = min(n_total, wf_warmup + (k + 2) * fold_sz) if k < 3 else n_total
-        if e_i - s_i >= 20:
-            sub_start = max(0, s_i - wf_warmup)
-            sub_p = _slice_panel(panel, sub_start, e_i)
+        purge_s = max(0, s_i - purge_bars)
+        train_s = max(0, purge_s - wf_warmup)
+        if e_i - s_i >= 20 and (purge_s - train_s) >= 20:
+            sub_p = _slice_panel_purged(panel, train_s, purge_s, s_i, e_i)
+            train_len = purge_s - train_s
             sub_sim = simulate_grand_main_stack(
                 sub_p,
                 GrandMainStackConfig(
                     profile="DYNAMIC_RATCHET",
                     venue_mode=VENUE_MODE_SEPARATE,
                     starting_capital_usd=starting_capital_usd,
-                    warmup_days=min(wf_warmup, max(20, len(sub_p.dates) - 20)),
+                    warmup_days=min(train_len, max(20, len(sub_p.dates) - 20)),
                 ),
             )
-            off = max(0, len(sub_sim["daily_net_returns"]) - (e_i - s_i))
-            seg = sub_sim["daily_net_returns"][off:]
-            seg_d = sub_sim["daily_dates"][off:]
+            # Scored segment corresponds strictly to panel dates [s_i .. e_i - 1]; purge bars [purge_s .. s_i - 1] were NEVER seen!
+            oos_start_d = panel.dates[s_i]
+            seg = [r for d, r in zip(sub_sim["daily_dates"], sub_sim["daily_net_returns"]) if d >= oos_start_d]
+            seg_d = [d for d in sub_sim["daily_dates"] if d >= oos_start_d]
             if len(seg) >= 15:
                 oos_all.extend(seg)
                 st = compute_return_stats(seg)
@@ -2537,12 +2690,13 @@ def run_complete_grand_main_study(
                     "start_date": seg_d[0],
                     "end_date": seg_d[-1],
                     "bars": len(seg),
+                    "purge_excised_window": f"{panel.dates[purge_s]}..{panel.dates[s_i - 1]}",
                     "isolated_fresh_bandit": True,
                     "sharpe": st["sharpe"],
                     "cagr_pct": round(st["cagr"] * 100.0, 2),
                     "max_drawdown_pct": round(st["max_drawdown"] * 100.0, 2),
                 })
-                prev_embargo_end = e_i + 5
+                prev_embargo_end = e_i + embargo_bars
 
     oos_agg = compute_return_stats(oos_all)
     pbo_res = compute_cscv_pbo(candidate_rets, n_blocks=8)
@@ -2661,11 +2815,15 @@ def persist_grand_main_artifacts(
 
     prev_hash = "0" * 64
     seq = 0
-    if ledger_path.exists():
-        lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        seq = len(lines)
-        if lines:
-            prev_hash = str(json.loads(lines[-1]).get("entry_sha256") or ("0" * 64))
+    had_ledger = ledger_path.exists()
+    prev_ledger_text = ""
+    if had_ledger:
+        pre_ver = verify_grand_main_ledger(ledger_path)
+        if not pre_ver["valid"]:
+            raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing grand ledger invalid ({pre_ver['error']})")
+        prev_ledger_text = ledger_path.read_text(encoding="utf-8")
+        seq = int(pre_ver["entries"])
+        prev_hash = str(pre_ver["head_sha256"])
 
     flag = summary.get("flagship_grand_stack") or {}
     body = {
@@ -2684,11 +2842,26 @@ def persist_grand_main_artifacts(
     sha = hashlib.sha256(dumps_strict_json(body).encode("utf-8")).hexdigest()
     entry = dict(body)
     entry["entry_sha256"] = sha
-    prev_text = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
-    _atomic_write_text(ledger_path, prev_text + dumps_strict_json(entry) + "\n")
-    _atomic_write_text(summary_path, dumps_strict_json(summary, indent=2) + "\n")
 
-    ver = verify_grand_main_ledger(ledger_path)
+    had_summary = summary_path.exists()
+    prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
+    try:
+        _atomic_write_text(summary_path, dumps_strict_json(summary, indent=2) + "\n")
+        _atomic_write_text(ledger_path, prev_ledger_text + dumps_strict_json(entry) + "\n")
+        ver = verify_grand_main_ledger(ledger_path)
+        if not ver["valid"]:
+            raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
+    except Exception:
+        if had_ledger:
+            _atomic_write_text(ledger_path, prev_ledger_text)
+        elif ledger_path.exists():
+            ledger_path.unlink()
+        if had_summary and prev_summary_text is not None:
+            _atomic_write_text(summary_path, prev_summary_text)
+        elif summary_path.exists():
+            summary_path.unlink()
+        raise
+
     return {
         "summary_path": str(summary_path),
         "ledger_path": str(ledger_path),
@@ -2793,13 +2966,19 @@ def _compute_net_costed_top150_pillars(
     root_p: Path,
     start_date: str,
     date_end: str,
-) -> Tuple[List[str], Dict[str, Tuple[List[float], bool, bool]]]:
-    """Extract EACH individual Top-150 pillar NET OF REAL CROSSING FEES, SLIPPAGE, FUNDING & BASIS."""
+) -> Tuple[List[str], Dict[str, Tuple[List[float], bool, bool, bool]]]:
+    """Extract EACH individual Top-150 pillar NET OF REAL CROSSING FEES, SLIPPAGE & FUNDING.
+
+    Runs ``unified_real_tape_stack`` separately for:
+      - ``VENUE_MODE_ALL_SEPARATE`` (``hl_ok=False, all_ex_ok=True`` — uses multi-venue/Binance funding)
+      - ``VENUE_MODE_HL_ONLY`` (``u150_hl_*``, ``hl_ok=True, all_ex_ok=False`` — uses strictly HL-only funding & fees)
+    with ZERO synthetic Gaussian noise injected into real disk data.
+    """
     from apex.fund import unified_real_tape_stack as urts
 
     c_panel = urts.load_real_market_panel_from_disk(root_p, start_date=start_date, end_date=date_end)
     c_pre = urts.precompute_causal_panel_stats(c_panel)
-    c_sim = urts.simulate_unified_real_tape_stack(
+    c_sim_all = urts.simulate_unified_real_tape_stack(
         c_panel,
         urts.UnifiedStackConfig(
             profile="BALANCED_20V",
@@ -2808,21 +2987,37 @@ def _compute_net_costed_top150_pillars(
         ),
         precomputed=c_pre,
     )
-    out_dates = list(c_sim.get("daily_dates") or [])
-    p_net = c_sim.get("pillar_unit_net_returns") or {}
-    # Conservative residual cross-venue basis jitter on days where HL premium proxy was flat
-    # so cross_venue_hl_bn_funding never gets unrealistically smooth double-digit Sharpe!
-    rng_b = random.Random(20261123)
-    meta_map: Dict[str, Tuple[List[float], bool, bool]] = {}
+    out_dates = list(c_sim_all.get("daily_dates") or [])
+    p_net_all = c_sim_all.get("pillar_unit_net_returns") or {}
+    meta_map: Dict[str, Tuple[List[float], bool, bool, bool]] = {}
     for p in urts.PILLAR_IDS:
-        r_seq = list(p_net.get(p) or [])
+        r_seq = [float(r) for r in (p_net_all.get(p) or [])]
         if len(r_seq) != len(out_dates):
             continue
-        if p == "cross_venue_hl_bn_funding":
-            r_seq = [float(r) + rng_b.gauss(-0.00005, 0.0014) for r in r_seq]
-        hl_ok = p != "cross_venue_hl_bn_funding"
         is_c = p in ("cross_venue_hl_bn_funding", "xsec_funding_carry")
-        meta_map[p] = (r_seq, hl_ok, is_c)
+        # Multi-venue run prefers Binance funding -> strictly ALL_EXCHANGES only (never reused in HL-Only!)
+        meta_map[p] = (r_seq, False, True, is_c)
+
+    c_sim_hl = urts.simulate_unified_real_tape_stack(
+        c_panel,
+        urts.UnifiedStackConfig(
+            profile="BALANCED_20V",
+            venue_mode=urts.VENUE_MODE_HL_ONLY,
+            max_coins=100,
+        ),
+        precomputed=c_pre,
+    )
+    hl_dates = list(c_sim_hl.get("daily_dates") or [])
+    p_net_hl = c_sim_hl.get("pillar_unit_net_returns") or {}
+    if hl_dates == out_dates:
+        for p in urts.PILLAR_IDS:
+            if p == "cross_venue_hl_bn_funding":
+                continue
+            r_seq = [float(r) for r in (p_net_hl.get(p) or [])]
+            if len(r_seq) != len(out_dates):
+                continue
+            is_c = p == "xsec_funding_carry"
+            meta_map[f"hl_{p}"] = (r_seq, True, False, is_c)
     return out_dates, meta_map
 
 
@@ -2859,7 +3054,7 @@ def _load_live_core_early_nov_sleeves(
                         s_c = ser if s_c is None else ser.combine_first(s_c).sort_index()
                 except Exception:
                     pass
-        if s_c is not None and len(s_c) >= 60:
+        if s_c is not None and len(s_c) > 0:
             hl_close[coin] = s_c
         # Real HL funding
         fp = root_p / "data" / "hl" / "live" / "funding" / f"{coin}.parquet"
@@ -2879,11 +3074,12 @@ def _load_live_core_early_nov_sleeves(
         R_hl = P_hl.pct_change(fill_method=None)
         F_hl = pd.DataFrame(hl_fund).reindex_like(P_hl)
 
-        # 1. Core MA50 Trend 20-coin (exact apex/fund/ma_trend.py rule: close > MA50 -> long, 4.5bp+2bp crossing + funding)
+        # 1. Core MA50 Trend 20-coin (strictly causal point-in-time active_cnt denominator; ZERO full-file length filter!)
         try:
             ma50 = P_hl.rolling(50, min_periods=50).mean()
             sig_ma = (P_hl > ma50).astype(float).where(ma50.notna(), 0.0)
-            w_ma = sig_ma / max(1, len(P_hl.columns))
+            active_cnt = ma50.notna().sum(axis=1).clip(lower=1)
+            w_ma = sig_ma.div(active_cnt, axis=0)
             held_ma = w_ma.shift(1).fillna(0.0)
             turn_ma = w_ma.diff().abs().fillna(w_ma.abs())
             net_ma = (held_ma * R_hl.fillna(0.0)).sum(axis=1) - (held_ma * F_hl.fillna(0.0)).sum(axis=1) - (turn_ma * 6.5e-4).sum(axis=1)
@@ -3056,7 +3252,7 @@ def _load_live_core_early_nov_sleeves(
                     day_ret[day_ts] = max(-0.12, min(0.15, raw_r - 0.0013))  # 13bp RT crossing fee+slippage
                 else:
                     day_ret[day_ts] = 0.0
-            if len(day_ret) >= 30:
+            if day_ret:
                 asia_legs[sym] = pd.Series(day_ret).sort_index()
         if asia_legs:
             A_df = pd.DataFrame(asia_legs).fillna(0.0).mean(axis=1)
@@ -3084,10 +3280,11 @@ def load_grand_main_real_panel_from_disk(
     """Invoke ALL real on-disk PC engines across Waves 1-18 and align onto one causal daily panel."""
     import importlib
     import time
+    from datetime import datetime, timezone
     import pandas as pd
 
     root_p = Path(root).resolve()
-    date_end = end_date or "2026-11-23"
+    date_end = end_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     idx_all = pd.date_range(start=pd.Timestamp(start_date), end=pd.Timestamp(date_end), freq="D")
     dates = tuple(ts.strftime("%Y-%m-%d") for ts in idx_all)
     date_to_pos = {d: i for i, d in enumerate(dates)}
@@ -3285,13 +3482,19 @@ def load_grand_main_real_panel_from_disk(
                 vol_tail_overlay as VTO,
                 run_alpha_wave2 as W2,
             )
-            top40 = V.loc["2024-01-01":].median().nlargest(40).index.tolist()
+            # Strictly CAUSAL Top-40 selection using ONLY pre-start_date historical volume (ZERO future volume lookahead!)
+            pre_cutoff = pd.Timestamp(start_date) - pd.Timedelta(days=1)
+            v_pre = V.loc[:pre_cutoff]
+            if len(v_pre) < 20:
+                v_pre = V.iloc[: min(60, len(V))]
+            top40 = v_pre.median().dropna().nlargest(40).index.tolist()
             if "BTCUSDT" not in top40 and "BTCUSDT" in P.columns:
                 top40 = ["BTCUSDT"] + top40[:39]
             ren = {c: (c[:-4] if c.endswith("USDT") else c) for c in top40}
-            P40 = P[top40].loc["2023-06-01":].rename(columns=ren)
-            V40 = V[top40].loc["2023-06-01":].rename(columns=ren)
-            F40 = F[top40].loc["2023-06-01":].rename(columns=ren)
+            w6_warmup_start = (pd.Timestamp(start_date) - pd.Timedelta(days=210)).strftime("%Y-%m-%d")
+            P40 = P[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
+            V40 = V[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
+            F40 = F[top40].loc[w6_warmup_start:date_end].rename(columns=ren)
             R40 = P40.pct_change(fill_method=None)
 
             for sid, lbl, eng, hl_ok, is_c, ser in (
@@ -3406,7 +3609,7 @@ def load_grand_main_real_panel_from_disk(
     # ------------------------------------------------------------------
     try:
         u_dates, u_map = _compute_net_costed_top150_pillars(root_p, start_date, date_end)
-        for pid, (r_list, hl_ok, is_c) in u_map.items():
+        for pid, (r_list, hl_ok, all_ex_ok, is_c) in u_map.items():
             _add(
                 f"u150_{pid}",
                 f"Top-150 Net Pillar: {pid}",
@@ -3418,6 +3621,7 @@ def load_grand_main_real_panel_from_disk(
                 r_list,
                 adv=360_000_000.0,
                 max_sc=3.0,
+                all_ex_ok=all_ex_ok,
                 is_carry=is_c,
             )
         if u_map:

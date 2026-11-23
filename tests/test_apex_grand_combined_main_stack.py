@@ -214,3 +214,86 @@ def test_full_system_omnibus_model_strict_provenance_and_causality() -> None:
     assert omni["flagship_separate_margin"]["svi_put_within_25pct_cap"] is True
     assert omni["flagship_separate_margin"]["svi_put_principal_borrowed_usd"] == "0.00"
     assert len(omni["external_engines_roadmap"]) == len(gm.EXTERNAL_INFRA_OMNIBUS_SPECS)
+
+    # HIGH #6: Passing modeled omnibus panel into View 1 MUST fail closed!
+    with pytest.raises(ValueError, match="FAIL_CLOSED_PROVENANCE_MIXING"):
+        gm.run_complete_grand_main_study(omni_panel, run_lookahead_proof=False, include_full_system_omnibus=False)
+
+
+def test_codex_audit_regressions_purge_margin_put_45bar_and_ledger_precheck(tmp_path: Path) -> None:
+    """Targeted regressions closing ALL Codex Round-1 HIGH & MEDIUM findings."""
+    # 1. HIGH #2: Mutating ONLY the 5 purge bars before Fold 1 MUST leave Fold 1 OOS bit-for-bit identical!
+    panel = gm.build_grand_fixture_panel(n_days=360, seed=42)
+    base_study = gm.run_complete_grand_main_study(panel, run_lookahead_proof=False, include_full_system_omnibus=False)
+    f1_base = base_study["statistical_validation"]["purged_walk_forward_oos"]["folds"][0]
+    p_start_d, p_end_d = f1_base["purge_excised_window"].split("..")
+    p_indices = [i for i, d in enumerate(panel.dates) if p_start_d <= d <= p_end_d]
+    assert len(p_indices) == 5
+
+    mut_sleeves = []
+    for sl in panel.sleeves:
+        lst = list(sl.daily_returns)
+        for pi in p_indices:
+            lst[pi] = -0.35 if (pi % 2 == 0) else 0.40
+        mut_sleeves.append(gm.GrandSleeveSeries(**{**sl.__dict__, "daily_returns": tuple(lst)}))
+    mut_panel = gm.GrandMarketPanel(
+        dates=panel.dates,
+        sleeves=tuple(mut_sleeves),
+        btc_returns=panel.btc_returns,
+        btc_close=panel.btc_close,
+        source_label=panel.source_label,
+        engines_loaded=panel.engines_loaded,
+    )
+    mut_study = gm.run_complete_grand_main_study(mut_panel, run_lookahead_proof=False, include_full_system_omnibus=False)
+    f1_mut = mut_study["statistical_validation"]["purged_walk_forward_oos"]["folds"][0]
+    assert f1_mut["sharpe"] == f1_base["sharpe"]
+    assert f1_mut["cagr_pct"] == f1_base["cagr_pct"]
+
+    # 2. HIGH #4: Exact rational Fraction implied standalone venue margin on PUBLISHED rounded weights & shares <= 80.00%
+    p106 = gm.build_grand_fixture_panel(n_days=106, seed=20261123)
+    sim106 = gm.simulate_grand_main_stack(p106, gm.GrandMainStackConfig(venue_mode=gm.VENUE_MODE_SEPARATE))
+    pub_w = sim106["portfolio_telemetry"]["latest_scaled_weights"]
+    pub_sh = sim106["portfolio_telemetry"]["latest_venue_collateral_shares"]
+    assert sum(Fraction(str(v)) for v in pub_sh.values()) == Fraction(1)
+    smap = {sl.sleeve_id: sl for sl in p106.sleeves}
+    mpg = Fraction(str(gm.VENUE_SPECS[gm.VENUE_MODE_SEPARATE]["margin_rate_per_gross"]))
+    vg_frac: dict[str, Fraction] = {}
+    for sid, sw in pub_w.items():
+        for vb, frac in gm._sleeve_venue_exposures(smap[sid]).items():
+            vg_frac[vb] = vg_frac.get(vb, Fraction(0)) + Fraction(str(sw)) * Fraction(str(frac))
+    for vb, vg in vg_frac.items():
+        util = (vg * mpg) / Fraction(str(pub_sh[vb]))
+        assert util <= Fraction(4, 5), f"Published rounded margin breach on {vb}: {float(util):.6f} > 0.80"
+
+    # 3. HIGH #5: Zero funding/carry sleeves -> $0.00 perp funding surplus & $0.00 put spend (never spends T-Bill yield!)
+    no_carry_sleeves = tuple(
+        gm.GrandSleeveSeries(**{**sl.__dict__, "is_carry_funding_sleeve": False, "daily_returns": tuple(0.0 for _ in sl.daily_returns)})
+        for sl in p106.sleeves[:3]
+    )
+    no_carry_panel = gm.GrandMarketPanel(
+        dates=p106.dates,
+        sleeves=no_carry_sleeves,
+        btc_returns=p106.btc_returns,
+        btc_close=p106.btc_close,
+        source_label="deterministic_grand_fixture",
+    )
+    sim_nc = gm.simulate_grand_main_stack(no_carry_panel, gm.GrandMainStackConfig(use_svi_put_hedge=True))
+    assert sim_nc["svi_put_discipline"]["reconciled_funding_surplus_usd"] == "0.00"
+    assert sim_nc["svi_put_discipline"]["put_spend_usd"] == "0.00"
+    assert sim_nc["svi_put_discipline"]["pricing_model"] == "CAUSAL_GATHERAL_RAW_SVI_BLACK76_ASK_110PCT"
+
+    # 4. MEDIUM #2: Valid 45-bar panel MUST pass lookahead invariance without IndexError + true shuffled-panel null
+    p45 = gm.build_grand_fixture_panel(n_days=45, seed=99)
+    la45 = gm.verify_grand_lookahead_invariance(p45)
+    assert la45["passed"] is True
+    assert la45["mismatches"] == 0
+    assert la45["null_control_mode"] == "SHUFFLED_PANEL_CAUSAL_RESIMULATION"
+
+    # 5. MEDIUM #1: Pre-append corrupted ledger MUST refuse further appends fail-closed!
+    p_res = gm.persist_grand_main_artifacts(tmp_path, base_study, subdir="state/paper/precheck_test")
+    lp = Path(p_res["ledger_path"])
+    bad_obj = json.loads(lp.read_text(encoding="utf-8").splitlines()[0])
+    bad_obj["ending_nav_usd"] = "1.00"
+    lp.write_text(json.dumps(bad_obj) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED_CORRUPTED_LEDGER"):
+        gm.persist_grand_main_artifacts(tmp_path, base_study, subdir="state/paper/precheck_test")

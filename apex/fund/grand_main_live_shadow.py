@@ -71,6 +71,111 @@ def _dumps(obj: Any, *, indent: Optional[int] = None) -> str:
     return gm.dumps_strict_json(obj, indent=indent, sort_keys=True)
 
 
+def _parse_iso_or_epoch_ts(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if not math.isfinite(v) or v <= 0.0:
+            return None
+        if v > 1e14:
+            return v / 1e9
+        if v > 1e11:
+            return v / 1e3
+        return v
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        return _parse_iso_or_epoch_ts(float(s))
+    except ValueError:
+        pass
+    try:
+        iso = s.replace("Z", "+00:00")
+        if len(iso) == 10 and iso[4] == "-" and iso[7] == "-":
+            dt = datetime.fromisoformat(iso + "T00:00:00+00:00")
+            # Open-labelled naive UTC daily bar closes at end of UTC day (+86400s)
+            return dt.timestamp() + 86_400.0
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _extract_latest_market_bar_ts(path: Path) -> Optional[float]:
+    """Read and parse the actual latest market bar timestamp from a live feed file (fail-closed)."""
+    suf = path.suffix.lower()
+    if suf == ".jsonl":
+        try:
+            lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if not lines:
+                return None
+            obj = json.loads(lines[-1])
+            if not isinstance(obj, Mapping):
+                return None
+            for k in ("ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"):
+                if k in obj:
+                    parsed = _parse_iso_or_epoch_ts(obj[k])
+                    if parsed is not None:
+                        return parsed
+            return None
+        except Exception:
+            return None
+    if suf == ".csv":
+        try:
+            lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(lines) < 2:
+                return None
+            headers = [h.strip().lower() for h in lines[0].split(",")]
+            vals = [v.strip() for v in lines[-1].split(",")]
+            ts_idx = 0
+            for cand in ("timestamp", "time", "date", "open_time", "ts"):
+                if cand in headers:
+                    ts_idx = headers.index(cand)
+                    break
+            if ts_idx >= len(vals):
+                return None
+            return _parse_iso_or_epoch_ts(vals[ts_idx])
+        except Exception:
+            return None
+    if suf == ".parquet":
+        try:
+            # Verify Parquet magic bytes before invoking pandas
+            raw_head = path.read_bytes()[:4]
+            if raw_head != b"PAR1":
+                return None
+            import pandas as pd
+
+            df = pd.read_parquet(path)
+            if df is None or len(df) == 0:
+                return None
+            last_idx = df.index[-1]
+            if hasattr(last_idx, "timestamp"):
+                ts_pd = pd.Timestamp(last_idx)
+                if ts_pd.tzinfo is None:
+                    ts_pd = ts_pd.tz_localize("UTC")
+                base_ts = float(ts_pd.timestamp())
+                # Open-labelled 00:00 UTC daily bar closes at +24h
+                if ts_pd.hour == 0 and ts_pd.minute == 0 and ts_pd.second == 0 and "d1" in str(path).replace("\\", "/").lower():
+                    return base_ts + 86_400.0
+                return base_ts
+            for col in ("timestamp", "time", "date", "open_time", "ts"):
+                if col in df.columns:
+                    val = df[col].iloc[-1]
+                    if hasattr(val, "timestamp"):
+                        ts_pd = pd.Timestamp(val)
+                        if ts_pd.tzinfo is None:
+                            ts_pd = ts_pd.tz_localize("UTC")
+                        return float(ts_pd.timestamp())
+                    return _parse_iso_or_epoch_ts(val)
+            return None
+        except Exception:
+            return None
+    return None
+
+
 def check_live_data_freshness(
     root: Path,
     *,
@@ -78,7 +183,7 @@ def check_live_data_freshness(
     max_age_hours: float = MAX_DATA_AGE_HOURS,
     max_future_skew_s: float = MAX_FUTURE_SKEW_SECONDS,
 ) -> Dict[str, Any]:
-    """Fail-closed freshness check across real live PC data directories."""
+    """Fail-closed freshness check verifying BOTH file mtime AND actual market bar timestamps."""
     root_p = Path(root).resolve()
     now_val = float(time.time() if now_ts is None else now_ts)
     if not math.isfinite(now_val) or now_val <= 0.0:
@@ -103,34 +208,73 @@ def check_live_data_freshness(
                 if is_req:
                     reasons.append(f"{key}:missing_dir")
                 continue
-            mtimes: List[float] = []
+            cand_files: List[tuple[float, Path]] = []
             for p in dpath.iterdir():
                 if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl") and p.stat().st_size > 0:
-                    mtimes.append(float(p.stat().st_mtime))
-            if not mtimes:
+                    cand_files.append((float(p.stat().st_mtime), p))
+            if not cand_files:
                 checks[key] = {"path": rel, "required": is_req, "files": 0, "fresh": False, "age_hours": None, "reason": "no_nonempty_files"}
                 if is_req:
                     reasons.append(f"{key}:no_nonempty_files")
                 continue
-            newest = max(mtimes)
-            skew_s = newest - now_val
+            cand_files.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+            newest_mtime, newest_path = cand_files[0]
+            skew_s = newest_mtime - now_val
             if skew_s > max_future_skew_s:
-                checks[key] = {"path": rel, "required": is_req, "files": len(mtimes), "fresh": False, "age_hours": 999.0, "future_skew_s": round(skew_s, 2), "reason": "future_timestamp_skew"}
+                checks[key] = {"path": rel, "required": is_req, "files": len(cand_files), "fresh": False, "age_hours": 999.0, "future_skew_s": round(skew_s, 2), "reason": "future_timestamp_skew"}
                 if is_req:
                     reasons.append(f"{key}:future_skew_{skew_s:.1f}s")
                 continue
-            age_h = max(0.0, (now_val - newest) / 3600.0)
-            fresh = age_h <= max_age_hours
+            mtime_age_h = max(0.0, (now_val - newest_mtime) / 3600.0)
+            bar_ts = _extract_latest_market_bar_ts(newest_path)
+            if bar_ts is None:
+                checks[key] = {
+                    "path": rel,
+                    "required": is_req,
+                    "files": len(cand_files),
+                    "fresh": False,
+                    "age_hours": round(mtime_age_h, 2),
+                    "bar_age_hours": None,
+                    "sample_file": newest_path.name,
+                    "reason": "unparseable_or_empty_market_rows",
+                }
+                if is_req:
+                    reasons.append(f"{key}:unparseable_market_rows")
+                continue
+            bar_skew_s = bar_ts - now_val
+            # Daily close open-label bar can be up to 24h ahead of intraday clock if labelled today's date
+            allowed_bar_skew_s = 86_400.0 + max_future_skew_s if newest_path.suffix.lower() in (".parquet", ".csv") else max_future_skew_s
+            if bar_skew_s > allowed_bar_skew_s:
+                checks[key] = {
+                    "path": rel,
+                    "required": is_req,
+                    "files": len(cand_files),
+                    "fresh": False,
+                    "age_hours": round(mtime_age_h, 2),
+                    "bar_age_hours": 999.0,
+                    "future_skew_s": round(bar_skew_s, 2),
+                    "sample_file": newest_path.name,
+                    "reason": "future_bar_timestamp_skew",
+                }
+                if is_req:
+                    reasons.append(f"{key}:future_bar_skew_{bar_skew_s:.1f}s")
+                continue
+            bar_age_h = max(0.0, (now_val - bar_ts) / 3600.0)
+            eff_age_h = max(mtime_age_h, bar_age_h)
+            fresh = eff_age_h <= max_age_hours
             checks[key] = {
                 "path": rel,
                 "required": is_req,
-                "files": len(mtimes),
+                "files": len(cand_files),
                 "fresh": fresh,
-                "age_hours": round(age_h, 2),
+                "age_hours": round(mtime_age_h, 2),
+                "bar_age_hours": round(bar_age_h, 2),
+                "effective_age_hours": round(eff_age_h, 2),
+                "sample_file": newest_path.name,
                 "reason": "ok" if fresh else "stale",
             }
             if is_req and not fresh:
-                reasons.append(f"{key}:stale_{age_h:.1f}h")
+                reasons.append(f"{key}:stale_{eff_age_h:.1f}h")
 
     return {
         "passed": len(reasons) == 0,
@@ -225,6 +369,33 @@ def run_grand_main_forward_tick(
         }
 
     use_panel = panel if panel is not None else gm.load_grand_main_real_panel_from_disk(root_p)
+
+    # Verify the actual panel's latest market bar date is fresh (not stale or future-skewed!)
+    if enforce_freshness:
+        last_bar_ts = _parse_iso_or_epoch_ts(use_panel.dates[-1]) if use_panel.dates else None
+        panel_bar_age_h = ((now_val - last_bar_ts) / 3600.0) if last_bar_ts is not None else 999.0
+        panel_future_skew_s = (last_bar_ts - now_val) if last_bar_ts is not None else 999_999.0
+        if last_bar_ts is None or panel_bar_age_h > MAX_DATA_AGE_HOURS or panel_future_skew_s > (86_400.0 + MAX_FUTURE_SKEW_SECONDS):
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "engine_id": ENGINE_ID,
+                "execution_mode": EXECUTION_MODE,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+                "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+                "status": "FAIL_CLOSED_STALE_OR_MISSING_DATA",
+                "enabled": enabled,
+                "wrote_files": False,
+                "as_of_utc": as_of_utc,
+                "freshness": {
+                    **fresh,
+                    "panel_last_bar_date": use_panel.dates[-1] if use_panel.dates else None,
+                    "panel_bar_age_hours": round(max(0.0, panel_bar_age_h), 2),
+                    "panel_fresh": False,
+                },
+                "hl_only_target_weights": {},
+                "all_exchanges_target_weights": {},
+            }
+
     hl_sim = gm.simulate_grand_main_stack(
         use_panel,
         gm.GrandMainStackConfig(
@@ -241,6 +412,26 @@ def run_grand_main_forward_tick(
             starting_capital_usd=starting_capital_usd,
         ),
     )
+
+    hl_insolvent = bool(hl_sim["portfolio_telemetry"].get("insolvent", False))
+    sep_insolvent = bool(sep_sim["portfolio_telemetry"].get("insolvent", False))
+    if hl_insolvent or sep_insolvent:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "engine_id": ENGINE_ID,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "status": "FAIL_CLOSED_INSOLVENT_HALT",
+            "enabled": enabled,
+            "wrote_files": False,
+            "as_of_utc": as_of_utc,
+            "latest_bar_date": sep_sim["date_range"].get("end"),
+            "hl_only_insolvent": hl_insolvent,
+            "all_exchanges_insolvent": sep_insolvent,
+            "hl_only_target_weights": {},
+            "all_exchanges_target_weights": {},
+        }
 
     hl_w = dict(hl_sim["portfolio_telemetry"].get("latest_scaled_weights") or {})
     sep_w = dict(sep_sim["portfolio_telemetry"].get("latest_scaled_weights") or {})
@@ -288,11 +479,15 @@ def run_grand_main_forward_tick(
 
         prev_hash = "0" * 64
         seq = 0
-        if ledger_path.exists():
-            lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            seq = len(lines)
-            if lines:
-                prev_hash = str(json.loads(lines[-1]).get("entry_sha256") or ("0" * 64))
+        prev_ledger_text = ""
+        had_ledger = ledger_path.exists()
+        if had_ledger:
+            pre_ver = verify_forward_shadow_ledger(ledger_path)
+            if not pre_ver["valid"]:
+                raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing forward ledger failed verification ({pre_ver['error']})")
+            prev_ledger_text = ledger_path.read_text(encoding="utf-8")
+            seq = int(pre_ver["entries"])
+            prev_hash = str(pre_ver["head_sha256"])
 
         body = {
             "seq": seq,
@@ -309,12 +504,35 @@ def run_grand_main_forward_tick(
         }
         entry = dict(body)
         entry["entry_sha256"] = hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
-        prev_text = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
-        _atomic_write_text(ledger_path, prev_text + _dumps(entry) + "\n")
+
+        # Pre-compute verified head & write snapshot + ledger with atomic rollback on I/O failure
+        had_latest = latest_path.exists()
+        prev_latest_text = latest_path.read_text(encoding="utf-8") if had_latest else None
+        new_ledger_text = prev_ledger_text + _dumps(entry) + "\n"
         record["wrote_files"] = True
-        ver = verify_forward_shadow_ledger(ledger_path)
-        record["ledger_verification"] = ver
-        _atomic_write_text(latest_path, _dumps(record, indent=2) + "\n")
+        record["ledger_verification"] = {
+            "valid": True,
+            "entries": seq + 1,
+            "head_sha256": entry["entry_sha256"],
+            "error": None,
+        }
+        try:
+            _atomic_write_text(latest_path, _dumps(record, indent=2) + "\n")
+            _atomic_write_text(ledger_path, new_ledger_text)
+            ver = verify_forward_shadow_ledger(ledger_path)
+            if not ver["valid"]:
+                raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
+            record["ledger_verification"] = ver
+        except Exception:
+            if had_ledger:
+                _atomic_write_text(ledger_path, prev_ledger_text)
+            elif ledger_path.exists():
+                ledger_path.unlink()
+            if had_latest and prev_latest_text is not None:
+                _atomic_write_text(latest_path, prev_latest_text)
+            elif latest_path.exists():
+                latest_path.unlink()
+            raise
 
     return record
 

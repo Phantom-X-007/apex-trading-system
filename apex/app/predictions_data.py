@@ -833,6 +833,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": False,
         "state_path": rel,
         "engines_loaded": [],
         "total_sleeves_loaded": 0,
@@ -860,7 +861,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
     if doc is None:
         return empty
     if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
-        return {**empty, "present": True, "status": "SAFETY_CONTRACT_MISMATCH"}
+        return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
     flag = doc.get("flagship_grand_stack") if isinstance(doc.get("flagship_grand_stack"), Mapping) else {}
     raw_sleeves = flag.get("sleeves") if isinstance(flag.get("sleeves"), Mapping) else {}
     sleeves_list: List[Dict[str, Any]] = []
@@ -896,6 +897,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA"),
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
         "state_path": rel,
         "engines_loaded": list(doc.get("engines_loaded") or []),
         "total_sleeves_loaded": int(doc.get("total_sleeves_loaded") or 0),
@@ -929,6 +931,7 @@ def _load_specialist_matrix_snapshot(root: Path) -> Dict[str, Any]:
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": False,
         "state_path": rel,
         "n_markets": 0,
         "n_pairs": 0,
@@ -942,13 +945,14 @@ def _load_specialist_matrix_snapshot(root: Path) -> Dict[str, Any]:
     if doc is None:
         return empty
     if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
-        return {**empty, "present": True, "status": "SAFETY_CONTRACT_MISMATCH"}
+        return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
     return {
         "present": True,
         "status": "ACTIVE",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
         "state_path": rel,
         "n_markets": int(doc.get("n_markets") or 0),
         "n_pairs": int(doc.get("n_pairs") or 0),
@@ -1014,6 +1018,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": False,
         "state_path": rel,
         "engines_loaded": [],
         "total_sleeves_loaded": 0,
@@ -1036,7 +1041,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
     if doc is None:
         return empty
     if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
-        return {**empty, "present": True, "status": "SAFETY_CONTRACT_MISMATCH"}
+        return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
     flag = doc.get("flagship_omni_stack") if isinstance(doc.get("flagship_omni_stack"), Mapping) else {}
     raw_sleeves = flag.get("sleeves") if isinstance(flag.get("sleeves"), Mapping) else {}
     sleeves_list: List[Dict[str, Any]] = []
@@ -1070,6 +1075,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_OMNI_REAL_DATA"),
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
         "state_path": rel,
         "engines_loaded": list(doc.get("engines_loaded") or []),
         "total_sleeves_loaded": int(doc.get("total_sleeves_loaded") or 0),
@@ -1099,6 +1105,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": False,
         "state_path": rel,
         "date_range": {},
         "universe_summary": {},
@@ -1111,7 +1118,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
     if doc is None:
         return empty
     if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
-        return {**empty, "present": True, "status": "SAFETY_CONTRACT_MISMATCH"}
+        return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
     return {
         "present": True,
         "status": "ACTIVE",
@@ -1119,6 +1126,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
+        "real_historical_market_data": bool(doc.get("real_historical_market_data", False)),
         "state_path": rel,
         "date_range": dict(doc.get("date_range") or {}),
         "universe_summary": dict(doc.get("universe_summary") or {}),

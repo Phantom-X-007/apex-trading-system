@@ -2,8 +2,8 @@
 
 ## Live money-path map (read this first)
 
-Only **15 core files** sit on the live/testnet money, execution, risk, and ledger path:
-- **Execution, exchange stops & order lifecycle (10):** `apex/live/mainnet.py`, `apex/live/stack_exec.py`, `apex/live/hl_core_exec.py`, `apex/live/order_gate.py`, `apex/live/inflight.py`, `apex/live/reconcile.py`, `apex/live/exch_stops.py`, `apex/live/dynamic.py`, `apex/live/restart_on_boot.py`, `apex/desk/execution.py`
+Only **16 core files** sit on the live/testnet money, execution, risk, and ledger path:
+- **Execution, exchange stops & order lifecycle (11):** `apex/live/mainnet.py`, `apex/live/stack_testnet.py`, `apex/live/stack_exec.py`, `apex/live/hl_core_exec.py`, `apex/live/order_gate.py`, `apex/live/inflight.py`, `apex/live/reconcile.py`, `apex/live/exch_stops.py`, `apex/live/dynamic.py`, `apex/live/restart_on_boot.py`, `apex/desk/execution.py`
 - **Rate limits, risk, durable I/O & tamper-evident ledger (5):** `apex/ratelimit.py`, `apex/risk_guardrails.py`, `apex/fsutil.py`, `apex/fund/ledger.py`, `apex/fund/ledger_verify.py`
 
 Everything under the Wave 1–19 research/arsenal engines (`apex/strategies/*`, `apex/alpha/*` except the 4 early-Nov paper-book sleeves `asia_breakout`/`trend_vt`/`frama_regime`/`fast_hull`, `apex/options/*`, `apex/fund/*` super-stacks/certifiers, and offline OMS twins such as `apex/ops_reconcile.py`, `apex/desk/external_settlement_reconciler.py`, `apex/desk/ws_order_lifecycle_mirror.py`, `apex/desk/priority_ratelimit_governor.py`, `apex/desk/cex_adapters.py`, `apex/desk/intafaced_adapter.py`, `apex/desk/venue_spine.py`) is **offline / UI / shadow research only** — no live or scheduled runner imports it. Never mistake an offline twin fix for a live money-path fix.
