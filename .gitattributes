@@ -1,0 +1,33 @@
+# APEX line-ending & binary hygiene policy
+# Standardize LF across source/config files, CRLF for Windows scripts, and binary for assets/data.
+
+* text=auto eol=lf
+
+# POSIX shell scripts must always stay LF
+*.sh text eol=lf
+
+# Windows scripts must stay CRLF for PowerShell 5.1 / cmd.exe compatibility
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary images, fonts, archives, databases, and market data
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.parquet binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
+*.pkl binary
+*.joblib binary
