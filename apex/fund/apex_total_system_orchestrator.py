@@ -318,7 +318,16 @@ def guard_paper_shadow_only(live: bool = False) -> None:
 
 
 def _is_finite_number(val: Any) -> bool:
-    if isinstance(val, bool) or val is None:
+    t = type(val)
+    if t is float:
+        return math.isfinite(val)
+    if t is int:
+        return True
+    if t is bool or val is None:
+        return False
+    if t is Decimal:
+        return val.is_finite()
+    if isinstance(val, bool):
         return False
     if isinstance(val, Decimal):
         return val.is_finite()
