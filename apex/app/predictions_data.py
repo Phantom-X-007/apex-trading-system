@@ -866,7 +866,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         from apex.fund import apex_grand_combined_main_stack as _gm_verify
 
         ledger_p = p.parent / "grand_main_ledger.jsonl"
-        ok_int, _ = _gm_verify.verify_grand_summary_integrity(doc, ledger_path=(ledger_p if ledger_p.exists() else None))
+        ok_int, _ = _gm_verify.verify_grand_summary_integrity(doc, ledger_path=ledger_p)
         if not ok_int:
             return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
     except Exception:

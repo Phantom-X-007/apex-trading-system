@@ -305,20 +305,17 @@ def test_terminal_v17_2_grand_main_read_only_wiring_and_mismatch_guard(tmp_path:
     assert ars_bad["available"] is False
 
     # 4. HIGH #5: String "false" for real_historical_market_data MUST parse as False (not True!) and label "Offline Preview"
-    #    (Re-sign summary cleanly without ledger so integrity check passes while testing strict bool parsing!)
-    str_false = json.loads(sp.read_text(encoding="utf-8"))
+    #    (Persist cleanly in an isolated root so ledger + content integrity pass while testing strict bool parsing!)
+    sf_root = tmp_path / "str_false_root"
+    str_false = dict(summary)
     str_false["live_order_capable"] = False
     str_false["real_historical_market_data"] = "false"
-    str_false.pop("ledger_checkpoint", None)
     str_false["summary_sha256"] = gm.compute_grand_summary_content_sha256(str_false)
-    lp_gm = sp.parent / "grand_main_ledger.jsonl"
-    if lp_gm.exists():
-        lp_gm.unlink()
-    sp.write_text(json.dumps(str_false), encoding="utf-8")
-    pred_sf = PD._load_grand_main_stack_snapshot(tmp_path)
+    gm.persist_grand_main_artifacts(sf_root, str_false)
+    pred_sf = PD._load_grand_main_stack_snapshot(sf_root)
     assert pred_sf["present"] is True
     assert pred_sf["real_historical_market_data"] is False
-    ars_sf = AD._load_grand_main_stack_payload(tmp_path)
+    ars_sf = AD._load_grand_main_stack_payload(sf_root)
     assert ars_sf["available"] is True
     assert ars_sf["real_historical_market_data"] is False
     w19_preds = PD._build_wave19_grand_predictions(pred_sf, "2026-11-23T09:00:00Z")
@@ -1753,3 +1750,131 @@ def test_codex_round18_junction_dry_run_decimal_ns_zero_price_stale_btc_missing_
     assert ars_t["available"] is False and ars_t["status"] == "SAFETY_CONTRACT_MISMATCH"
     with pytest.raises(ValueError, match="FAIL_CLOSED_CORRUPTED_LEDGER"):
         gm.persist_grand_main_artifacts(tmp_path, s_orig)
+
+
+def test_codex_round19_missing_ledger_forward_weights_tamper_bool_close_jsonl_ns_early_arrival_and_asia_h1(
+    tmp_path: Path,
+) -> None:
+    """Targeted regressions closing ALL six Codex Round-19 HIGH findings."""
+    from datetime import datetime, timezone
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from apex.app import arsenal_data as AD, predictions_data as PD
+
+    now_0915 = datetime(2026, 11, 23, 9, 15, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    for d in (d1_dir, f_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-04-01", "2026-11-22", freq="D")
+    closes = [1000.0 + float(i) * 2.0 for i in range(len(btc_idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    orig_btc_bytes = btc_pq.read_bytes()
+
+    f_idx = pd.date_range("2026-11-20T00:00:00Z", "2026-11-23T09:00:00Z", freq="h")
+    f_pq = f_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx)}, index=f_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 1. HIGH #1: Deleting grand_main_ledger.jsonl (even if Sharpe is rewritten to 9.0 & checkpoint re-hashed!)
+    #    MUST fail closed in BOTH predictions_data AND arsenal_data!
+    r1_root = tmp_path / "r19_missing_ledger"
+    p_fix = gm.build_grand_fixture_panel(n_days=140, seed=191)
+    s1 = gm.run_complete_grand_main_study(p_fix, run_lookahead_proof=False, include_full_system_omnibus=False)
+    s1["flagship_grand_stack"]["metrics"]["sharpe"] = 1.0
+    s1["summary_sha256"] = gm.compute_grand_summary_content_sha256(s1)
+    gm.persist_grand_main_artifacts(r1_root, s1)
+    sp = r1_root / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json"
+    lp_r = r1_root / "state" / "paper" / "grand_main_stack" / "grand_main_ledger.jsonl"
+    lp_r.unlink()
+    assert PD._load_grand_main_stack_snapshot(r1_root)["status"] == "SAFETY_CONTRACT_MISMATCH"
+    assert AD._load_grand_main_stack_payload(r1_root)["status"] == "SAFETY_CONTRACT_MISMATCH"
+    rehashed = json.loads(sp.read_text(encoding="utf-8"))
+    rehashed["flagship_grand_stack"]["metrics"]["sharpe"] = 9.0
+    rehashed["ledger_checkpoint"]["content_sha256"] = gm.compute_grand_summary_content_sha256(rehashed)
+    sp.write_text(json.dumps(rehashed, indent=2), encoding="utf-8")
+    assert PD._load_grand_main_stack_snapshot(r1_root)["status"] == "SAFETY_CONTRACT_MISMATCH"
+    assert AD._load_grand_main_stack_payload(r1_root)["status"] == "SAFETY_CONTRACT_MISMATCH"
+
+    # 2. HIGH #2: Rewriting hl_only_target_weights in forward_shadow_latest.json while preserving ledger_verification
+    #    MUST fail closed on the next tick 60s later under BOTH freshness settings!
+    t1 = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=False)
+    assert t1["status"] == "ACTIVE_FORWARD_SHADOW_TICK"
+    lat_p = tmp_path / "state" / "paper" / "grand_main_stack" / "forward_shadow_latest.json"
+    bad_lat = json.loads(lat_p.read_text(encoding="utf-8"))
+    bad_lat["hl_only_target_weights"] = {"fixture_rewrite": 0.999}
+    lat_p.write_text(json.dumps(bad_lat, indent=2), encoding="utf-8")
+    for enf in (True, False):
+        with pytest.raises(ValueError, match="FAIL_CLOSED_CORRUPTED_LEDGER"):
+            shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915 + 60.0, enforce_freshness=enf, dry_run=False)
+    # Clean forward state before testing remaining data gates
+    lat_p.unlink()
+    (tmp_path / "state" / "paper" / "grand_main_stack" / "forward_shadow_ledger.jsonl").unlink()
+
+    def _assert_both_fail_closed() -> None:
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=False, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 3. HIGH #3: Boolean Parquet closes (True) MUST NOT coerce to 1.0 — fail closed in BOTH freshness & loader!
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": [True] * len(btc_idx), "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+    _assert_both_fail_closed()
+    btc_pq.write_bytes(orig_btc_bytes)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 4. HIGH #4: Unquoted JSONL numeric arrival_ts=1795392000.000000100 (+100ns) MUST preserve exact Decimal precision & fail closed!
+    extra_jl = f_dir / "extra.jsonl"
+    extra_jl.write_text('{"time":"2026-11-23T00:00:00Z","rate":0.001,"arrival_ts":1795392000.000000100}\n', encoding="utf-8")
+    os.utime(extra_jl, (now_0915 - 600.0, now_0915 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+    _assert_both_fail_closed()
+    extra_jl.unlink()
+
+    # 5. HIGH #5: Premature arrival_ts (1795305599 = 1s before 2026-11-22 open!) MUST fail closed in BOTH freshness & loader!
+    arr_early = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp()) for d in btc_idx]
+    arr_early[-1] = 1795305599  # 1s before 2026-11-22T00:00:00Z open!
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"arrival_ts": arr_early, "c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+    _assert_both_fail_closed()
+    btc_pq.write_bytes(orig_btc_bytes)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 6. HIGH #6: data/BTCUSDT_H1.csv with 2026-11-22 H1 bars arriving at 2026-11-24T00:00:00Z MUST fail closed (zero +13.51% return)!
+    h1_csv = tmp_path / "data" / "BTCUSDT_H1.csv"
+    h1_rows = ["time,open,high,low,close,arrival_ts"]
+    for h in range(22):
+        px = 100.0 if h <= 6 else (110.0 if h <= 20 else 125.0)
+        h1_rows.append(f"2026-11-22T{h:02d}:00:00Z,{px},{px+1.0},{px-1.0},{px},2026-11-24T00:00:00Z")
+    h1_csv.write_text("\n".join(h1_rows) + "\n", encoding="utf-8")
+    p_h1 = gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915)
+    assert p_h1.has_unclosed_source_bar is True
+    assert not any(sl.sleeve_id == "core_asia_breakout_gold_btc" for sl in p_h1.sleeves)
+    _assert_both_fail_closed()
+    h1_csv.unlink()

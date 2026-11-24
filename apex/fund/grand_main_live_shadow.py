@@ -85,6 +85,22 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
     """Parse any scalar timestamp into exact integer UTC nanoseconds (zero float64 sub-second precision loss)."""
     if raw is None or isinstance(raw, bool):
         return None
+    if isinstance(raw, Decimal):
+        from decimal import ROUND_CEILING as _RCEIL
+
+        if not raw.is_finite() or raw < Decimal("946684800"):
+            return None
+        if raw >= Decimal("1e25"):
+            return 10**25
+        if raw >= Decimal("1e17"):
+            ns_dec = raw
+        elif raw >= Decimal("1e14"):
+            ns_dec = raw * Decimal("1000")
+        elif raw >= Decimal("1e11"):
+            ns_dec = raw * Decimal("1000000")
+        else:
+            ns_dec = raw * Decimal("1000000000")
+        return int(ns_dec.to_integral_value(rounding=_RCEIL))
     if isinstance(raw, numbers.Integral):
         iv = int(raw)
         if iv < 946_684_800:
@@ -353,11 +369,16 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non_rfc8259_json_constant:{token}")
 
 
-def _strict_json_float(token: str) -> float:
-    val = float(token)
-    if not math.isfinite(val):
+def _strict_json_decimal(token: str) -> Decimal:
+    from decimal import InvalidOperation
+
+    try:
+        dec = Decimal(token)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid_json_decimal:{token}") from exc
+    if not dec.is_finite() or not math.isfinite(float(dec)):
         raise ValueError(f"non_finite_json_float:{token}")
-    return val
+    return dec
 
 
 def _strict_json_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -415,6 +436,8 @@ _MARKET_VALUE_FIELD_NAMES = _MARKET_PRICE_FIELD_NAMES | _MARKET_RATE_FIELD_NAMES
 def _is_finite_market_scalar(val: Any, *, positive_only: bool = False) -> bool:
     if val is None or isinstance(val, bool):
         return False
+    if isinstance(val, Decimal):
+        return val.is_finite() and ((val > 0) if positive_only else True)
     if isinstance(val, numbers.Real):
         fv = float(val)
         return math.isfinite(fv) and ((fv > 0.0) if positive_only else True)
@@ -519,7 +542,7 @@ def _inspect_feed_file_with_bytes(
                     obj = json.loads(
                         ln,
                         parse_constant=_reject_json_constant,
-                        parse_float=_strict_json_float,
+                        parse_float=_strict_json_decimal,
                         object_pairs_hook=_strict_json_object_pairs,
                     )
                 except Exception:
@@ -645,13 +668,21 @@ def _inspect_feed_file_with_bytes(
                 return None, "malformed_feed_file:parquet_empty_rows", None
             if len(set(df.columns)) != len(df.columns):
                 return None, "malformed_feed_file:parquet_duplicate_columns", None
-            # Check primary market value columns (c/close must be finite & > 0; rate/fundingRate/p must be finite)!
+            # Check primary market value columns (reject boolean dtypes/cells; c/close must be finite & > 0; rate/fundingRate/p must be finite)!
             for vcol in df.columns:
                 vcol_l = str(vcol).strip().lower()
                 if vcol_l in _MARKET_VALUE_FIELD_NAMES:
                     pos_only = vcol_l in _MARKET_PRICE_FIELD_NAMES
-                    vser = pd.to_numeric(df[vcol], errors="coerce").to_numpy(dtype=float)
+                    raw_col = df[vcol]
+                    if pd.api.types.is_bool_dtype(raw_col):
+                        row_value_bad.update(range(len(df)))
+                        continue
+                    raw_list = raw_col.tolist()
+                    vser = pd.to_numeric(raw_col, errors="coerce").to_numpy(dtype=float)
                     for r_i, fv in enumerate(vser):
+                        if isinstance(raw_list[r_i], bool):
+                            row_value_bad.add(r_i)
+                            continue
                         fvv = float(fv)
                         if (not math.isfinite(fvv)) or (pos_only and fvv <= 0.0):
                             row_value_bad.add(r_i)
@@ -698,11 +729,14 @@ def _inspect_feed_file_with_bytes(
         if min_b_ns != max_b_ns:
             _note_deferred("malformed_feed_file:conflicting_row_bar_timestamps")
             break
-    # HIGH #2: Exact integer nanosecond arrival check against EARLIEST bar close on the row (catches close + 100ns & backdating!)
+    # HIGH #2 & #5: Exact integer nanosecond arrival check (both upper AND lower bounds against row bar close!)
     for r_i, arr_ns in row_arr_max_ns.items():
         min_b_ns = row_mins_ns.get(r_i)
         if min_b_ns is not None and arr_ns > min_b_ns:
             _note_deferred("malformed_feed_file:late_arrival_after_bar_close")
+            break
+        if min_b_ns is not None and arr_ns < min_b_ns:
+            _note_deferred("malformed_feed_file:premature_arrival_before_bar_close")
             break
     # HIGH #3: Non-finite primary market values (e.g. NaN close) cannot mask stale usable prices -> fail closed!
     if row_value_bad:
@@ -1373,7 +1407,9 @@ def run_grand_main_forward_tick(
                 seq = int(pre_ver["entries"])
                 prev_hash = str(pre_ver["head_sha256"])
 
-            # HIGH #6: Verify existing snapshot head matches the ledger head (detects truncated or deleted ledger!)
+            # HIGH #2 & #6: Verify existing snapshot head, weights digests, and full snapshot content match ledger head!
+            prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()] if had_ledger else []
+            last_ledg_obj = json.loads(prev_lines[-1]) if prev_lines else {}
             had_latest = latest_path.exists()
             prev_latest_text = latest_path.read_text(encoding="utf-8") if had_latest else None
             prev_snap_as_of_s = ""
@@ -1395,13 +1431,43 @@ def run_grand_main_forward_tick(
                         f"FAIL_CLOSED_CORRUPTED_LEDGER: ledger truncation or head mismatch "
                         f"(snapshot={snap_entries}:{snap_head[:12]} vs ledger={seq}:{prev_hash[:12]})"
                     )
+                # Verify snapshot weights digests, gross leverages, provenance, and full snapshot_sha256 match last ledger entry!
+                snap_hl_w = existing_snap.get("hl_only_target_weights")
+                snap_sep_w = existing_snap.get("all_exchanges_target_weights")
+                snap_hl_box = existing_snap.get("hl_only_snapshot") if isinstance(existing_snap.get("hl_only_snapshot"), Mapping) else {}
+                snap_sep_box = existing_snap.get("all_exchanges_separate_snapshot") if isinstance(existing_snap.get("all_exchanges_separate_snapshot"), Mapping) else {}
+                if (
+                    not isinstance(snap_hl_w, Mapping)
+                    or not isinstance(snap_sep_w, Mapping)
+                    or snap_hl_box.get("target_weights") != snap_hl_w
+                    or snap_sep_box.get("target_weights") != snap_sep_w
+                ):
+                    raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: forward snapshot weights structure corrupted")
+                calc_hl_sha16 = hashlib.sha256(_dumps(snap_hl_w).encode("utf-8")).hexdigest()[:16]
+                calc_sep_sha16 = hashlib.sha256(_dumps(snap_sep_w).encode("utf-8")).hexdigest()[:16]
+                if (
+                    calc_hl_sha16 != str(last_ledg_obj.get("hl_only_weights_sha16") or "")
+                    or calc_sep_sha16 != str(last_ledg_obj.get("all_exchanges_weights_sha16") or "")
+                    or snap_hl_box.get("gross_leverage") != last_ledg_obj.get("hl_only_gross")
+                    or snap_sep_box.get("gross_leverage") != last_ledg_obj.get("all_exchanges_gross")
+                    or existing_snap.get("as_of_utc") != last_ledg_obj.get("as_of_utc")
+                    or existing_snap.get("latest_bar_date") != last_ledg_obj.get("latest_bar_date")
+                    or existing_snap.get("status") != last_ledg_obj.get("status")
+                    or existing_snap.get("provenance_tier") != last_ledg_obj.get("provenance_tier")
+                    or existing_snap.get("real_historical_market_data") is not last_ledg_obj.get("real_historical_market_data")
+                    or existing_snap.get("live_order_capable") is not last_ledg_obj.get("live_order_capable")
+                ):
+                    raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: forward snapshot content disagrees with ledger head")
+                if last_ledg_obj.get("snapshot_sha256") is not None:
+                    snap_body_chk = {k: v for k, v in existing_snap.items() if k != "ledger_verification"}
+                    calc_snap_sha = hashlib.sha256(_dumps(snap_body_chk).encode("utf-8")).hexdigest()
+                    if calc_snap_sha != str(last_ledg_obj.get("snapshot_sha256")):
+                        raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: forward snapshot_sha256 mismatch vs ledger head")
                 prev_snap_as_of_s = str(existing_snap.get("as_of_utc") or "")
                 prev_snap_as_of_ns = _parse_iso_or_epoch_ns(prev_snap_as_of_s)
 
             # HIGH #4 & #5: Enforce strictly monotonic forward tick timestamps UNCONDITIONALLY against BOTH
             # ledger tail AND snapshot (even when forward_shadow_latest.json was removed!)
-            prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()] if had_ledger else []
-            last_ledg_obj = json.loads(prev_lines[-1]) if prev_lines else {}
             last_ledg_as_of_s = str(last_ledg_obj.get("as_of_utc") or "")
             last_ledg_as_of_ns = _parse_iso_or_epoch_ns(last_ledg_as_of_s) if last_ledg_as_of_s else None
             cur_as_of_ns = _parse_iso_or_epoch_ns(as_of_utc)
@@ -1427,6 +1493,9 @@ def run_grand_main_forward_tick(
                     "all_exchanges_target_weights": {},
                 }
 
+            record["wrote_files"] = True
+            snap_body_new = {k: v for k, v in record.items() if k != "ledger_verification"}
+            snapshot_sha256 = hashlib.sha256(_dumps(snap_body_new).encode("utf-8")).hexdigest()
             body = {
                 "seq": seq,
                 "prev_sha256": prev_hash,
@@ -1442,13 +1511,13 @@ def run_grand_main_forward_tick(
                 "all_exchanges_gross": record["all_exchanges_separate_snapshot"]["gross_leverage"],
                 "hl_only_weights_sha16": hashlib.sha256(_dumps(hl_w).encode("utf-8")).hexdigest()[:16],
                 "all_exchanges_weights_sha16": hashlib.sha256(_dumps(sep_w).encode("utf-8")).hexdigest()[:16],
+                "snapshot_sha256": snapshot_sha256,
             }
             entry = dict(body)
             entry["entry_sha256"] = hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
 
             # Crash-safe WAL two-phase commit: WAL intent -> Ledger FIRST -> Snapshot SECOND -> clear WAL!
             new_ledger_text = prev_ledger_text + _dumps(entry) + "\n"
-            record["wrote_files"] = True
             record["ledger_verification"] = {
                 "valid": True,
                 "entries": seq + 1,
