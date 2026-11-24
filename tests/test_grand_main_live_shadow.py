@@ -952,7 +952,21 @@ def test_codex_round10_multiline_csv_and_invalid_utf8_jsonl_byte(tmp_path: Path)
     os.utime(nul_csv, (now_09 - 900.0, now_09 - 900.0))
     assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
     assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    nul_csv.unlink()
 
+    # 4. Round-12 HIGH: Unterminated CSV quote absorbing later lines AND strict csv.Error + comma-shifted later row MUST BOTH fail closed!
+    unterm_csv = etf_dir / "SPY_D1.csv"
+    unterm_csv.write_text('note,time,close\nclosed1,2026-11-22T00:00Z,580\n"bad,2026-11-22T00:00Z,581\nplain,2026-11-23T00:00Z,590\n', encoding="utf-8")
+    os.utime(unterm_csv, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    unterm_csv.unlink()
+
+    shift_csv = etf_dir / "SPY_D1.csv"
+    shift_csv.write_text('note,time,close\nclosed1,2026-11-22T00:00Z,580\n"bad"x,2026-11-22T00:00Z,581\n"later,note",2026-11-23T00:00Z,590\n', encoding="utf-8")
+    os.utime(shift_csv, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
 
 
 

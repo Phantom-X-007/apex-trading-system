@@ -43,6 +43,7 @@ import math
 import numbers
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -196,11 +197,12 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
             need_limit = min(2_147_483_647, max(csv.field_size_limit(), len(raw_text) + 1024))
             if need_limit > csv.field_size_limit():
                 csv.field_size_limit(need_limit)
-            # Stream full text directly into csv.reader (RFC-4180 compliant for multiline quoted fields!)
-            reader = csv.reader(io.StringIO(raw_text, newline=""))
+            # Stream full text directly into strict RFC-4180 csv.reader (catches bad quotes & multiline fields!)
+            reader = csv.reader(io.StringIO(raw_text, newline=""), strict=True)
             headers: Optional[List[str]] = None
             ts_cols: List[Tuple[int, str]] = []
             row_idx = 0
+            malformed_csv = (raw_text.count('"') % 2) != 0
             try:
                 for raw_row in reader:
                     if not raw_row or not any(cell.strip() for cell in raw_row):
@@ -213,6 +215,8 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                             if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
                         ]
                         continue
+                    if len(raw_row) != len(headers):
+                        malformed_csv = True
                     vals = [v.strip() for v in raw_row]
                     if ts_cols:
                         for idx_c, h in ts_cols:
@@ -233,27 +237,23 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                             continue
                     row_idx += 1
             except csv.Error:
-                # If malformed quoting still raises csv.Error mid-stream, fall back to scanning every physical line
-                # so later unclosed timestamps can NEVER be hidden by an earlier syntax error!
+                malformed_csv = True
+
+            if malformed_csv:
+                # On ANY malformed CSV (unterminated quote absorbed to EOF, strict csv.Error, or ragged row),
+                # scan EVERY ISO timestamp & epoch token across the raw text regardless of column shift!
+                fb_col = ts_cols[0][1] if ts_cols else (headers[0] if headers else "")
+                fb_is_close = bool(ts_cols) and all("close" in h.lower() for _, h in ts_cols)
+                iso_pat = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b")
+                epoch_pat = re.compile(r"\b\d{10,19}(?:\.\d+)?\b")
                 for fb_i, fb_ln in enumerate(raw_text.splitlines()):
-                    fb_vals = [v.strip().strip('"') for v in fb_ln.split(",")]
-                    if ts_cols:
-                        for idx_c, h in ts_cols:
-                            if idx_c < len(fb_vals):
-                                try:
-                                    parsed_ts = _parse_iso_or_epoch_ts(fb_vals[idx_c], is_explicit_close=("close" in h.lower()))
-                                    if parsed_ts is not None:
-                                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=fb_vals[idx_c]), row_idx=row_idx + fb_i)
-                                except Exception:
-                                    continue
-                    else:
-                        for cell in fb_vals:
-                            try:
-                                parsed_ts = _parse_iso_or_epoch_ts(cell)
-                                if parsed_ts is not None:
-                                    _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name="", raw_str=cell), row_idx=row_idx + fb_i)
-                            except Exception:
-                                continue
+                    for tok in list(iso_pat.findall(fb_ln)) + list(epoch_pat.findall(fb_ln)):
+                        try:
+                            parsed_ts = _parse_iso_or_epoch_ts(tok, is_explicit_close=fb_is_close)
+                            if parsed_ts is not None:
+                                _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=fb_col, raw_str=tok), row_idx=row_idx + fb_i)
+                        except Exception:
+                            continue
         except Exception:
             if not row_mins or all_max_ts is None:
                 return None
