@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from datetime import datetime, time as dtime, timezone
 import importlib
+import json
 import math
 from pathlib import Path
 import re
@@ -115,7 +116,7 @@ _VENUE_SPECS: Tuple[Dict[str, Any], ...] = (
         "default_maker_bp": 1.5,
         "guardrails": (
             "Disarmed by default: requires explicit owner arming phrase on Treasury > Go live",
-            "Hard pilot envelope: $5,000 cap, 2.0x max gross, 5% per-coin cap, 80% real margin ceiling",
+            "Hard mainnet envelope: owner-configured capital cap (code ceiling up to $250,000), 2.0x max gross, 5% per-coin cap, 80% real margin ceiling",
             "API wallet custody policy (withdrawals disabled on exchange; key kept in launcher only)",
             "24 staged OMS switches + exchange-side protective stops + HALT/FLATTEN kill switches",
         ),
@@ -702,11 +703,24 @@ def build_venue_connectivity_payload(
     desk_config = desk.get("config") if isinstance(desk.get("config"), Mapping) else {}
     mm_env = mm.get("pilot_envelope") if isinstance(mm.get("pilot_envelope"), Mapping) else {}
 
+    file_cfg_cap: Optional[float] = None
+    cfg_path = base / "state" / "mainnet" / "config.json"
+    if cfg_path.is_file():
+        try:
+            _raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(_raw_cfg, Mapping):
+                file_cfg_cap = _finite_float(_raw_cfg.get("cap_usd"))
+        except Exception:
+            file_cfg_cap = None
+
     mainnet_cap_usd = _round_clean(
         _finite_float(
             desk_config.get(
                 "cap_usd",
-                desk.get("cap_usd", mm_env.get("hard_cap_usd", 5000.0)),
+                desk.get(
+                    "cap_usd",
+                    file_cfg_cap if file_cfg_cap is not None else 5000.0,
+                ),
             )
         ),
         2,
@@ -1081,7 +1095,20 @@ def build_venue_connectivity_payload(
             },
             "verified_modules": verified_modules,
             "verified_loc_total": verified_loc_total,
-            "risk_guardrails": list(spec["guardrails"]),
+            "risk_guardrails": (
+                [
+                    spec["guardrails"][0],
+                    (
+                        f"Hard mainnet envelope: active cap "
+                        f"{f'${venue_cap:,.0f}' if venue_cap is not None else 'configured cap'} "
+                        f"(code ceiling ${(_finite_float(mm_env.get('hard_cap_usd')) or 250_000.0):,.0f}), "
+                        "2.0x max gross, 5% per-coin cap, 80% real margin ceiling"
+                    ),
+                    *spec["guardrails"][2:],
+                ]
+                if vid == "hyperliquid_mainnet"
+                else list(spec["guardrails"])
+            ),
             "next_promotion_step": spec["next_promotion_step"],
             "deep_link": spec["deep_link"],
             "live_order_capable": live_order_capable,

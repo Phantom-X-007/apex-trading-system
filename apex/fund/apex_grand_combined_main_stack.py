@@ -106,7 +106,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -293,7 +294,7 @@ def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
 # ---------------------------------------------------------------------------
 SCHEMA_VERSION: str = "APEX_GRAND_ALL_WAVES_MAIN_STACK_V1"
 ENGINE_ID: str = "apex_grand_combined_main_stack"
-ENGINE_VERSION: str = "19.0.0"
+ENGINE_VERSION: str = "20.0.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 PROVENANCE_TIER: str = "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA"
 LIVE_ORDER_CAPABLE: bool = False
@@ -485,6 +486,7 @@ ALL_WAVES_ENGINE_CATALOG: Tuple[Dict[str, Any], ...] = (
     {"engine_id": "meme_listing_unlock_alpha", "wave": "Wave 17", "pillar": "MEME_UNLOCKS_SPECIALISTS", "module": "apex/strategies/meme_listing_unlock_alpha.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Real meme velocity, listing post-hype decay, 329 cliff unlocks"},
     {"engine_id": "w18_meme_extreme_carry_specialist", "wave": "Wave 18", "pillar": "MEME_UNLOCKS_SPECIALISTS", "module": "apex/fund/market_regime_specialist_matrix.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Wave 18 proven CRYPTO_MEMES_HIGHBETA CARRY_EXTREME_5_25PCT structural specialist"},
     {"engine_id": "w18_gold_slow_trend_specialist", "wave": "Wave 18", "pillar": "MT5_MACRO_FX_GOLD", "module": "apex/fund/market_regime_specialist_matrix.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Wave 18 proven PRECIOUS_METALS_GOLD TSMOM_SLOW_40_120 structural specialist"},
+    {"engine_id": "hl_native_paxg_gold", "wave": "Wave 20", "pillar": "MT5_MACRO_FX_GOLD", "module": "apex/fund/apex_grand_combined_main_stack.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "100% Native Hyperliquid PAXG Gold D1 trend sleeve (data/hl/d1/PAXG.parquet, zero Binance fallback)"},
     {"engine_id": "l2_depth_maker_mm_super_engine", "wave": "Wave 17", "pillar": "MICRO_L2_MM_FLOW", "module": "apex/strategies/l2_depth_maker_mm_super_engine.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Real 555-coin L2 depth imbalance + 0.50x haircutted post-only maker rebate"},
     {"engine_id": "hlp_liquidation_oi_flow_alpha", "wave": "Wave 17", "pillar": "MICRO_L2_MM_FLOW", "module": "apex/strategies/hlp_liquidation_oi_flow_alpha.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Real HL OI crowding & forced liquidation cascade rebound"},
     {"engine_id": "shock_seasonality_whale_twap_engine", "wave": "Wave 17", "pillar": "MICRO_L2_MM_FLOW", "module": "apex/strategies/shock_seasonality_whale_twap_engine.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Real shock-cross resilience, seasonality clock, TWAP & vault flow"},
@@ -695,7 +697,7 @@ class GrandMainStackConfig:
     venue_mode: str = VENUE_MODE_SEPARATE
     starting_capital_usd: Decimal = Decimal("200000.00")
     cost_mult: float = 1.0
-    use_bandit_router: bool = True
+    use_bandit_router: bool = False
     use_c283_clone_guard: bool = True
     use_vol_parity: bool = True
     use_svi_put_hedge: bool = True
@@ -712,8 +714,11 @@ class GrandMainStackConfig:
     min_sr90_gate: float = 0.15
     top_k_sleeves: int = 16
     enforce_positive_sharpe_gate: bool = True
-    rebal_deadband: float = 0.20
-    rebal_cadence_days: int = 7
+    rebal_deadband: float = 0.05
+    rebal_cadence_days: int = 1
+    collateral_min_idle_floor: float = 0.005
+    collateral_max_venue_share: float = 0.75
+    collateral_demand_blend: float = 0.80
     max_closed_carry_days: int = 4
     put_surplus_budget_cap: float = 0.15
     live_haircut_mult: float = 1.0
@@ -733,6 +738,15 @@ class GrandMainStackConfig:
             raise ValueError("live_haircut_mult must be in [0.10, 1.0]")
         if not (0.0 <= self.put_surplus_budget_cap <= 0.25 + 1e-12):
             raise ValueError("put_surplus_budget_cap must be in [0.0, 0.25]")
+        if not (0.0 <= self.collateral_demand_blend <= 1.0):
+            raise ValueError("collateral_demand_blend must be in [0.0, 1.0]")
+        min_cap = 1.0 / len(VENUE_BUCKETS)
+        if not (0.0 <= self.collateral_min_idle_floor <= min_cap + 1e-12):
+            raise ValueError(f"collateral_min_idle_floor must be in [0.0, {min_cap:.6f}]")
+        if not (min_cap - 1e-12 <= self.collateral_max_venue_share <= 1.0):
+            raise ValueError(f"collateral_max_venue_share must be in [{min_cap:.6f}, 1.0]")
+        if self.collateral_min_idle_floor > self.collateral_max_venue_share + 1e-12:
+            raise ValueError("collateral_min_idle_floor must be <= collateral_max_venue_share")
 
 
 def _sleeve_venue_exposures(sl: GrandSleeveSeries) -> Dict[str, float]:
@@ -878,26 +892,77 @@ def _floor_float6(val: float) -> float:
     return float(q)
 
 
-def _quantize_shares_sum_one(shares: Mapping[str, float]) -> Dict[str, float]:
-    """Quantize collateral shares to 6 decimal places summing strictly to exact 1.000000."""
+def _quantize_shares_sum_one(
+    shares: Mapping[str, float],
+    *,
+    floors: Optional[Mapping[str, float]] = None,
+    caps: Optional[Mapping[str, float]] = None,
+) -> Dict[str, float]:
+    """Quantize collateral shares to 6 decimal places summing strictly to exact 1.000000
+    while honoring per-key [floor, cap] bounds whenever feasible."""
     keys = sorted(shares.keys())
     if not keys:
         return {}
+    UNIT = 1_000_000
     scaled = {k: max(0.0, float(shares[k])) for k in keys}
     tot = sum(scaled.values())
+
+    lo_u: Dict[str, int] = {}
+    hi_u: Dict[str, int] = {}
+    for k in keys:
+        f_val = float((floors or {}).get(k, 0.0))
+        if not math.isfinite(f_val) or f_val < 0.0:
+            raise ValueError(f"Invalid collateral floor for {k}: {f_val}")
+        lo_k = int((Decimal(repr(f_val)) * UNIT).to_integral_value(rounding=ROUND_CEILING))
+        c_val = float((caps or {}).get(k, 1.0)) if caps is not None else 1.0
+        if not math.isfinite(c_val) or c_val < 0.0:
+            raise ValueError(f"Invalid collateral cap for {k}: {c_val}")
+        hi_k = int((Decimal(repr(min(1.0, c_val))) * UNIT).to_integral_value(rounding=ROUND_FLOOR))
+        if hi_k < lo_k:
+            raise ValueError(f"Infeasible collateral bounds for {k}: floor {f_val} > cap {c_val}")
+        lo_u[k] = lo_k
+        hi_u[k] = hi_k
+
+    if sum(lo_u.values()) > UNIT:
+        raise ValueError(f"Infeasible collateral floors: sum(floors)={sum(lo_u.values()) / UNIT:.6f} > 1.0")
+    if sum(hi_u.values()) < UNIT:
+        raise ValueError(f"Infeasible collateral caps: sum(caps)={sum(hi_u.values()) / UNIT:.6f} < 1.0")
+
+    exact_u: Dict[str, Decimal] = {}
+    u_map: Dict[str, int] = {}
     if tot <= 1e-15:
-        eq = Decimal("1.000000") / Decimal(len(keys))
-        q_map = {k: eq.quantize(Decimal("0.000001"), rounding=ROUND_DOWN) for k in keys}
+        base_d = Decimal(UNIT) / Decimal(len(keys))
+        for k in keys:
+            exact_u[k] = base_d
+            u_map[k] = max(lo_u[k], min(hi_u[k], int(base_d.to_integral_value(rounding=ROUND_DOWN))))
     else:
-        q_map = {
-            k: Decimal(repr(scaled[k] / tot)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
-            for k in keys
-        }
-    rem = Decimal("1.000000") - sum(q_map.values())
-    if rem != Decimal("0.000000"):
-        top_k = max(keys, key=lambda k: (q_map[k], k))
-        q_map[top_k] = q_map[top_k] + rem
-    return {k: float(q_map[k]) for k in keys}
+        for k in keys:
+            ex = (Decimal(repr(scaled[k])) / Decimal(repr(tot))) * Decimal(UNIT)
+            exact_u[k] = ex
+            u_map[k] = max(lo_u[k], min(hi_u[k], int(ex.to_integral_value(rounding=ROUND_DOWN))))
+
+    rem = UNIT - sum(u_map.values())
+    while rem > 0:
+        cands = [k for k in keys if u_map[k] < hi_u[k]]
+        if not cands:
+            raise ValueError("Infeasible collateral caps during remainder distribution")
+        cands.sort(key=lambda k: (exact_u[k] - Decimal(u_map[k]), hi_u[k] - u_map[k], k), reverse=True)
+        for k in cands:
+            if rem <= 0:
+                break
+            u_map[k] += 1
+            rem -= 1
+    while rem < 0:
+        cands = [k for k in keys if u_map[k] > lo_u[k]]
+        if not cands:
+            raise ValueError("Infeasible collateral floors during remainder distribution")
+        cands.sort(key=lambda k: (Decimal(u_map[k]) - exact_u[k], u_map[k] - lo_u[k], k), reverse=True)
+        for k in cands:
+            if rem >= 0:
+                break
+            u_map[k] -= 1
+            rem += 1
+    return {k: float(Decimal(u_map[k]) / Decimal(UNIT)) for k in keys}
 
 
 def _svi_black76_otm_put_premium_rate(btc_rv_ann: float, *, otm_frac: float = 0.10, tenor_days: int = 30) -> Tuple[float, Dict[str, Any]]:
@@ -1333,8 +1398,12 @@ def _rebalance_venue_collateral_causal(
     sleeve_map: Mapping[str, GrandSleeveSeries],
     current_shares: Mapping[str, float],
     min_required_shares: Optional[Mapping[str, float]] = None,
+    *,
+    min_idle_floor: float = 0.005,
+    max_venue_share: float = 0.75,
+    demand_blend: float = 0.80,
 ) -> Tuple[Dict[str, float], float]:
-    """Causally adapt per-venue standalone collateral shares (strictly sum=1.0, honoring carried floors)."""
+    """Causally adapt per-venue standalone collateral shares (strictly sum=1.0, honoring carried floors & caps)."""
     demand: Dict[str, float] = {vb: 0.0 for vb in VENUE_BUCKETS}
     for sid, sw in target_scaled.items():
         if sid not in sleeve_map or abs(sw) <= 1e-12:
@@ -1343,36 +1412,99 @@ def _rebalance_venue_collateral_causal(
             if vb in demand:
                 demand[vb] += abs(sw) * frac
     tot_d = sum(demand.values())
-    if tot_d <= 1e-12:
-        return dict(current_shares), 0.0
 
-    floors = {vb: max(0.04, float((min_required_shares or {}).get(vb, 0.0))) for vb in VENUE_BUCKETS}
-    hi = 0.42
-    raw = {vb: 0.30 * current_shares.get(vb, 1.0 / len(VENUE_BUCKETS)) + 0.70 * (demand[vb] / tot_d) for vb in VENUE_BUCKETS}
-    shares = {vb: max(floors[vb], min(max(hi, floors[vb]), raw[vb])) for vb in VENUE_BUCKETS}
-    for _ in range(20):
+    idle_fl = float(min_idle_floor)
+    hi = float(max_venue_share)
+    if not math.isfinite(idle_fl) or idle_fl < 0.0:
+        raise ValueError(f"min_idle_floor must be finite >= 0: {idle_fl}")
+    if not math.isfinite(hi) or hi <= 0.0 or hi > 1.0:
+        raise ValueError(f"max_venue_share must be in (0, 1]: {hi}")
+    floors: Dict[str, float] = {}
+    for vb in VENUE_BUCKETS:
+        req_v = float((min_required_shares or {}).get(vb, 0.0))
+        if not math.isfinite(req_v) or req_v < 0.0:
+            raise ValueError(f"Invalid min_required_shares for {vb}: {req_v}")
+        floors[vb] = max(idle_fl, req_v)
+    caps = {vb: hi for vb in VENUE_BUCKETS}
+    floors_f = {vb: Fraction(floors[vb]) for vb in VENUE_BUCKETS}
+    caps_f = {vb: Fraction(caps[vb]) for vb in VENUE_BUCKETS}
+    for vb in VENUE_BUCKETS:
+        if floors_f[vb] > caps_f[vb]:
+            raise ValueError(
+                f"Infeasible collateral bounds for {vb}: floor {floors[vb]} > max_venue_share {caps[vb]}"
+            )
+    sum_fl_f = sum(floors_f.values(), Fraction(0))
+    sum_hi_f = sum(caps_f.values(), Fraction(0))
+    if sum_fl_f > Fraction(1):
+        raise ValueError(f"Infeasible collateral floors: sum(floors)={float(sum_fl_f):.12f} > 1")
+    if sum_hi_f < Fraction(1):
+        raise ValueError(f"Infeasible collateral caps: sum(caps)={float(sum_hi_f):.12f} < 1")
+    blend = max(0.0, min(1.0, float(demand_blend)))
+
+    if tot_d <= 1e-12:
+        cur = {vb: float(current_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS}
+        in_bounds = (
+            all(math.isfinite(cur[vb]) for vb in VENUE_BUCKETS)
+            and sum((Fraction(cur[vb]) for vb in VENUE_BUCKETS), Fraction(0)) == Fraction(1)
+            and all(floors_f[vb] <= Fraction(cur[vb]) <= caps_f[vb] for vb in VENUE_BUCKETS)
+        )
+        if in_bounds:
+            return cur, 0.0
+        raw = cur
+    else:
+        raw = {
+            vb: (1.0 - blend) * current_shares.get(vb, 1.0 / len(VENUE_BUCKETS)) + blend * (demand[vb] / tot_d)
+            for vb in VENUE_BUCKETS
+        }
+
+    shares = {vb: max(floors[vb], min(caps[vb], raw[vb])) for vb in VENUE_BUCKETS}
+    for _ in range(64):
         s = sum(shares.values())
-        if abs(s - 1.0) <= 1e-12:
+        diff = s - 1.0
+        if abs(diff) <= 1e-15:
             break
-        if s > 1.0:
-            excess = s - 1.0
-            flex = [vb for vb in VENUE_BUCKETS if shares[vb] > floors[vb] + 1e-12]
+        if diff > 0.0:
+            flex = [vb for vb in VENUE_BUCKETS if shares[vb] > floors[vb]]
             if not flex:
                 break
             room = sum(shares[vb] - floors[vb] for vb in flex)
+            if room <= 0.0:
+                break
             for vb in flex:
-                shares[vb] = max(floors[vb], shares[vb] - excess * ((shares[vb] - floors[vb]) / max(1e-12, room)))
+                shares[vb] = max(floors[vb], shares[vb] - diff * ((shares[vb] - floors[vb]) / room))
         else:
-            shortfall = 1.0 - s
-            flex = [vb for vb in VENUE_BUCKETS if shares[vb] < hi - 1e-12]
+            shortfall = -diff
+            flex = [vb for vb in VENUE_BUCKETS if shares[vb] < caps[vb]]
             if not flex:
                 break
-            room = sum(hi - shares[vb] for vb in flex)
+            room = sum(caps[vb] - shares[vb] for vb in flex)
+            if room <= 0.0:
+                break
             for vb in flex:
-                shares[vb] = min(hi, shares[vb] + shortfall * ((hi - shares[vb]) / max(1e-12, room)))
-    s_fin = sum(shares.values())
-    if s_fin > 1e-12:
-        shares = {vb: shares[vb] / s_fin for vb in VENUE_BUCKETS}
+                shares[vb] = min(caps[vb], shares[vb] + shortfall * ((caps[vb] - shares[vb]) / room))
+    # Absorb any final ULP residual strictly inside [floors, caps] without ever breaching a floor/cap via float rounding
+    rem_f = 1.0 - sum(shares.values())
+    if rem_f > 0.0:
+        for vb in sorted(VENUE_BUCKETS, key=lambda k: caps[k] - shares[k], reverse=True):
+            add = min(rem_f, caps[vb] - shares[vb])
+            if add > 0.0:
+                new_v = min(caps[vb], max(floors[vb], shares[vb] + add))
+                actual = new_v - shares[vb]
+                shares[vb] = new_v
+                rem_f -= actual
+            if rem_f <= 0.0:
+                break
+    elif rem_f < 0.0:
+        need = -rem_f
+        for vb in sorted(VENUE_BUCKETS, key=lambda k: shares[k] - floors[k], reverse=True):
+            sub = min(need, shares[vb] - floors[vb])
+            if sub > 0.0:
+                new_v = max(floors[vb], min(caps[vb], shares[vb] - sub))
+                actual = shares[vb] - new_v
+                shares[vb] = new_v
+                need -= actual
+            if need <= 0.0:
+                break
     shifted = 0.5 * sum(abs(shares[vb] - current_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS)
     return shares, shifted
 
@@ -1729,10 +1861,44 @@ def simulate_grand_main_stack(
                     for vb, frac in _sleeve_venue_exposures(sleeve_map[sid]).items():
                         req_sh = (abs(pw) * frac * margin_per_gross) / max(0.10, float(vspec["max_margin_util"]) * 0.999)
                         carried_req[vb] = carried_req.get(vb, 0.0) + req_sh * 1.02
-            new_shares, _ = _rebalance_venue_collateral_causal(
-                target_scaled, sleeve_map, venue_shares, min_required_shares=carried_req
+            eff_idle = float(cfg.collateral_min_idle_floor)
+            eff_hi = float(cfg.collateral_max_venue_share)
+            eff_floors = {vb: max(eff_idle, float(carried_req.get(vb, 0.0))) for vb in VENUE_BUCKETS}
+            eff_caps = {vb: eff_hi for vb in VENUE_BUCKETS}
+            eff_fl_ceil_sum = sum(
+                int((Decimal(repr(eff_floors[vb])) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+                for vb in VENUE_BUCKETS
             )
-            q_shares = _quantize_shares_sum_one(new_shares)
+            eff_cap_floor_sum = sum(
+                int((Decimal(repr(eff_caps[vb])) * 1_000_000).to_integral_value(rounding=ROUND_FLOOR))
+                for vb in VENUE_BUCKETS
+            )
+            eff_bounds_feasible = (
+                sum((Fraction(eff_floors[vb]) for vb in VENUE_BUCKETS), Fraction(0)) <= Fraction(1)
+                and sum((Fraction(eff_caps[vb]) for vb in VENUE_BUCKETS), Fraction(0)) >= Fraction(1)
+                and all(Fraction(eff_floors[vb]) <= Fraction(eff_caps[vb]) for vb in VENUE_BUCKETS)
+                and eff_fl_ceil_sum <= 1_000_000
+                and eff_cap_floor_sum >= 1_000_000
+                and all(
+                    int((Decimal(repr(eff_floors[vb])) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+                    <= int((Decimal(repr(eff_caps[vb])) * 1_000_000).to_integral_value(rounding=ROUND_FLOOR))
+                    for vb in VENUE_BUCKETS
+                )
+            )
+            if eff_bounds_feasible:
+                new_shares, _ = _rebalance_venue_collateral_causal(
+                    target_scaled,
+                    sleeve_map,
+                    venue_shares,
+                    min_required_shares=eff_floors,
+                    min_idle_floor=eff_idle,
+                    max_venue_share=eff_hi,
+                    demand_blend=cfg.collateral_demand_blend,
+                )
+                q_shares = _quantize_shares_sum_one(new_shares, floors=eff_floors, caps=eff_caps)
+            else:
+                # Fail-closed: carried stale positions make a collateral transfer infeasible; freeze existing venue shares
+                q_shares = dict(venue_shares)
             shifted_frac = 0.5 * sum(abs(q_shares[vb] - venue_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS)
             venue_shares = q_shares
             transfer_cost_frac = shifted_frac * (float(vspec["transfer_friction_bp"]) * cfg.cost_mult / 10_000.0)
@@ -2097,6 +2263,17 @@ def simulate_grand_main_stack(
         sid = sl.sleeve_id
         s_rets = [x for x in sl.daily_returns[warmup + 1 :] if x is not None and math.isfinite(x)]
         s_st = compute_return_stats(s_rets)
+        avg_w = round(sleeve_weight_sum[sid] / n_sim, 4)
+        n_bars_s = int(s_st["n_bars"])
+        sr_s = float(s_st["sharpe"])
+        if n_bars_s < 30:
+            p_status = "INACTIVE_INSUFFICIENT_DATA"
+        elif avg_w > 0.005:
+            p_status = "ACTIVE_DIAMOND" if sr_s >= 0.40 else "ACTIVE_DIVERSIFIER"
+        elif sr_s <= 0.0 and sleeve_weight_sum[sid] <= 1e-9 and sleeve_pnl_dec[sid] == ZERO:
+            p_status = "CAUSALLY_QUARANTINED_BLEEDER"
+        else:
+            p_status = "CAUSALLY_STANDBY_MARGINAL"
         sleeve_summary[sid] = {
             "sleeve_id": sid,
             "label": sl.label,
@@ -2104,12 +2281,13 @@ def simulate_grand_main_stack(
             "wave_cohort": sl.wave_cohort,
             "pillar": sl.pillar,
             "hl_only_eligible": sl.hl_only_eligible,
-            "avg_weight": round(sleeve_weight_sum[sid] / n_sim, 4),
+            "pruning_status": p_status,
+            "avg_weight": avg_w,
             "latest_scaled_weight": latest_scaled_weights.get(sid, 0.0),
             "standalone_sharpe": s_st["sharpe"],
             "standalone_cagr": s_st["cagr"],
             "standalone_max_dd": s_st["max_drawdown"],
-            "active_bars": int(s_st["n_bars"]),
+            "active_bars": n_bars_s,
             "pnl_contribution_usd": format(sleeve_pnl_dec[sid], "f"),
         }
 
@@ -2799,6 +2977,51 @@ def run_complete_grand_main_study(
         "ending_nav_usd": static_sim["decimal_nav_accounting"]["ending_nav_usd"],
     }
 
+    # 1b. Wave 19 Legacy vs Wave 20 Uncapped Causal Profit-Friction Ablation Proof
+    w19_legacy_sim = simulate_grand_main_stack(
+        panel,
+        GrandMainStackConfig(
+            profile="DYNAMIC_RATCHET",
+            venue_mode=VENUE_MODE_SEPARATE,
+            starting_capital_usd=starting_capital_usd,
+            use_bandit_router=True,
+            rebal_cadence_days=7,
+            rebal_deadband=0.20,
+            collateral_min_idle_floor=0.04,
+            collateral_max_venue_share=0.42,
+            collateral_demand_blend=0.70,
+        ),
+    )
+    w20_ablation = {
+        "wave19_legacy_constrained": {
+            "config_note": "Bandit momentum chasing + 7d/20% asymmetric ratchet + 4%-42% (70% blend) stranded collateral",
+            "cagr_pct": round(w19_legacy_sim["metrics"]["cagr"] * 100.0, 2),
+            "sharpe": w19_legacy_sim["metrics"]["sharpe"],
+            "max_drawdown_pct": round(w19_legacy_sim["metrics"]["max_drawdown"] * 100.0, 2),
+            "avg_enb": w19_legacy_sim["portfolio_telemetry"]["avg_enb"],
+            "avg_margin_util_pct": round(w19_legacy_sim["portfolio_telemetry"]["avg_margin_util"] * 100.0, 2),
+            "ending_nav_usd": w19_legacy_sim["decimal_nav_accounting"]["ending_nav_usd"],
+        },
+        "wave20_uncapped_flagship": {
+            "config_note": "Pure causal risk parity + symmetric 1d/5% rebal + 0.5%-75% unstranded collateral (tight 14/28/38 caps preserved)",
+            "cagr_pct": round(flagship_sim["metrics"]["cagr"] * 100.0, 2),
+            "sharpe": flagship_sim["metrics"]["sharpe"],
+            "max_drawdown_pct": round(flagship_sim["metrics"]["max_drawdown"] * 100.0, 2),
+            "avg_enb": flagship_sim["portfolio_telemetry"]["avg_enb"],
+            "avg_margin_util_pct": round(flagship_sim["portfolio_telemetry"]["avg_margin_util"] * 100.0, 2),
+            "ending_nav_usd": flagship_sim["decimal_nav_accounting"]["ending_nav_usd"],
+        },
+        "cagr_delta_pct_pts": round((flagship_sim["metrics"]["cagr"] - w19_legacy_sim["metrics"]["cagr"]) * 100.0, 2),
+        "sharpe_delta": round(flagship_sim["metrics"]["sharpe"] - w19_legacy_sim["metrics"]["sharpe"], 3),
+        "max_dd_delta_pct_pts": round((flagship_sim["metrics"]["max_drawdown"] - w19_legacy_sim["metrics"]["max_drawdown"]) * 100.0, 2),
+        "enb_delta": round(flagship_sim["portfolio_telemetry"]["avg_enb"] - w19_legacy_sim["portfolio_telemetry"]["avg_enb"], 3),
+        "ending_nav_delta_usd": format(
+            Decimal(flagship_sim["decimal_nav_accounting"]["ending_nav_usd"])
+            - Decimal(w19_legacy_sim["decimal_nav_accounting"]["ending_nav_usd"]),
+            "f",
+        ),
+    }
+
     # 3. Full 3-Venue x 5-Vol Matrix (+ 0.70x Live Haircut Reality)
     matrix: List[Dict[str, Any]] = []
     capacity_by_mode: Dict[str, Any] = {}
@@ -2806,6 +3029,13 @@ def run_complete_grand_main_study(
     hl_flagship_summary: Optional[Dict[str, Any]] = None
 
     for vmode in VALID_VENUE_MODES:
+        # Single-venue HL_ONLY uses AGENTS.md Pillar 6 standard 20%/35%/50% caps so a smaller pure-HL
+        # sleeve count is not forced into idle cash; multi-venue modes retain tighter 14%/28%/38% caps.
+        hl_caps = (
+            {"max_single_sleeve_weight": 0.20, "max_cluster_weight": 0.35, "max_pillar_weight": 0.50}
+            if vmode == VENUE_MODE_HL_ONLY
+            else {}
+        )
         for pid in ("LP_10V", "BALANCED_20V", "DYNAMIC_RATCHET", "PROP_35V", "MAX_PROP_50V"):
             sim = flagship_sim if (vmode == VENUE_MODE_SEPARATE and pid == "DYNAMIC_RATCHET") else simulate_grand_main_stack(
                 panel,
@@ -2813,6 +3043,7 @@ def run_complete_grand_main_study(
                     profile=pid,
                     venue_mode=vmode,
                     starting_capital_usd=starting_capital_usd,
+                    **hl_caps,
                 ),
             )
             if vmode == VENUE_MODE_HL_ONLY and pid == "DYNAMIC_RATCHET":
@@ -2835,6 +3066,7 @@ def run_complete_grand_main_study(
                         venue_mode=vmode,
                         starting_capital_usd=starting_capital_usd,
                         live_haircut_mult=0.70,
+                        **hl_caps,
                     ),
                 )
                 hc_cagr = round(hc["metrics"]["cagr"] * 100.0, 2)
@@ -3008,6 +3240,43 @@ def run_complete_grand_main_study(
     )
 
     flagship_clean = {k: v for k, v in flagship_sim.items() if k != "_prefix_records"}
+    hygiene_counts: Dict[str, int] = {
+        "ACTIVE_DIAMOND": 0,
+        "ACTIVE_DIVERSIFIER": 0,
+        "CAUSALLY_QUARANTINED_BLEEDER": 0,
+        "CAUSALLY_STANDBY_MARGINAL": 0,
+        "INACTIVE_INSUFFICIENT_DATA": 0,
+    }
+    for sinfo in flagship_clean["sleeves"].values():
+        st_k = str(sinfo.get("pruning_status") or "CAUSALLY_STANDBY_MARGINAL")
+        hygiene_counts[st_k] = hygiene_counts.get(st_k, 0) + 1
+    top_diamonds = [
+        {
+            "sleeve_id": sid,
+            "label": sinfo["label"],
+            "pillar": sinfo["pillar"],
+            "hl_only_eligible": bool(sinfo["hl_only_eligible"]),
+            "avg_weight": sinfo["avg_weight"],
+            "standalone_sharpe": sinfo["standalone_sharpe"],
+            "pnl_contribution_usd": sinfo["pnl_contribution_usd"],
+        }
+        for sid, sinfo in sorted(
+            flagship_clean["sleeves"].items(),
+            key=lambda kv: (float(kv[1]["pnl_contribution_usd"]), float(kv[1]["standalone_sharpe"])),
+            reverse=True,
+        )
+        if sinfo.get("pruning_status") in ("ACTIVE_DIAMOND", "ACTIVE_DIVERSIFIER")
+    ][:18]
+    sleeve_hygiene_summary = {
+        "total_sleeves": len(flagship_clean["sleeves"]),
+        "active_diamonds": hygiene_counts["ACTIVE_DIAMOND"],
+        "active_diversifiers": hygiene_counts["ACTIVE_DIVERSIFIER"],
+        "causally_quarantined_bleeders": hygiene_counts["CAUSALLY_QUARANTINED_BLEEDER"],
+        "causally_standby_marginal": hygiene_counts["CAUSALLY_STANDBY_MARGINAL"],
+        "inactive_insufficient_data": hygiene_counts["INACTIVE_INSUFFICIENT_DATA"],
+        "top_active_diamonds": top_diamonds,
+    }
+
     summary = {
         "schema_version": SCHEMA_VERSION,
         "engine_id": ENGINE_ID,
@@ -3049,6 +3318,8 @@ def run_complete_grand_main_study(
                 for d, nav in zip(flagship_clean["daily_dates"][-180:], flagship_clean["daily_nav_usd"][-180:])
             ],
         },
+        "wave20_profit_uncapping_ablation": w20_ablation,
+        "sleeve_hygiene_summary": sleeve_hygiene_summary,
         "full_system_omnibus_model": omnibus_model,
         "hyperliquid_only_flagship": hl_flagship_summary,
         "three_way_stacking_ab_proof": ab_three_way,
@@ -3492,11 +3763,15 @@ def _can_read_parquet(
     path: Path,
     validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
 ) -> bool:
-    """When a validated live-feed snapshot is supplied, strictly restrict live reads to that snapshot (zero TOCTOU create/delete/swap)."""
+    """When a validated snapshot map is supplied, honor validated bytes even if files move/vanish after validation,
+    and strictly restrict live-feed paths to that validated snapshot (zero TOCTOU create/delete/swap)."""
     if validated_file_bytes is not None:
-        pnorm = str(path).replace("\\", "/").lower()
-        if "/data/hl/live/d1/" in pnorm or "/data/hl/live/funding/" in pnorm:
-            return (path.resolve() in validated_file_bytes) or (path in validated_file_bytes)
+        if (path.resolve() in validated_file_bytes) or (path in validated_file_bytes):
+            return True
+        pnorm_raw = "/" + str(path).replace("\\", "/").lower().lstrip("/")
+        pnorm_res = "/" + str(path.resolve()).replace("\\", "/").lower().lstrip("/")
+        if any(seg in p for p in (pnorm_raw, pnorm_res) for seg in ("/data/hl/live/d1/", "/data/hl/live/funding/")):
+            return False
     return path.exists()
 
 
@@ -4438,6 +4713,57 @@ def _load_live_core_early_nov_sleeves(
             unclosed_flag[0] = True
         warnings.append(f"core_asia_breakout_gold_btc: {exc}")
 
+    # 6. Wave 20 Pure Native Hyperliquid PAXG Gold Trend (100% HL parquets, ZERO Binance!)
+    try:
+        paxg_s: Optional[pd.Series] = None
+        for pp in (
+            root_p / "data" / "hl" / "d1" / "PAXG.parquet",
+            root_p / "data" / "hl" / "live" / "d1" / "PAXG.parquet",
+        ):
+            if _can_read_parquet(pp, validated_file_bytes):
+                try:
+                    pdf = _read_parquet_verified(pp, validated_file_bytes)
+                    ccol = "close" if "close" in pdf.columns else ("c" if "c" in pdf.columns else None)
+                    if ccol:
+                        ser_g, unc_g = _read_closed_daily_parquet_series(pdf, ccol, now_ts=now_ts)
+                        if unc_g and unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                        if len(ser_g) > 0:
+                            paxg_s = ser_g if paxg_s is None else ser_g.combine_first(paxg_s).sort_index()
+                    elif "/live/" in str(pp).replace("\\", "/").lower() and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                except Exception:
+                    if "/live/" in str(pp).replace("\\", "/").lower() and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+        if paxg_s is not None and len(paxg_s) >= 60:
+            full_cal = pd.date_range(paxg_s.index.min(), paxg_s.index.max(), freq="D")
+            paxg_cal = paxg_s.reindex(full_cal)
+            # Strictly 1-day consecutive close-to-close returns (NaN across missing-candle gaps; never misdates multi-day jumps)
+            rp_g = paxg_cal.pct_change(fill_method=None)
+            ma20_g = paxg_cal.rolling(20, min_periods=15).mean()
+            ma60_g = paxg_cal.rolling(60, min_periods=40).mean()
+            obs_mask = paxg_cal.notna() & ma20_g.notna() & ma60_g.notna()
+            sig_g = (((paxg_cal > ma20_g).astype(float) * 0.5 + (ma20_g > ma60_g).astype(float) * 0.5).where(obs_mask, 0.0))
+            rv_g = rp_g.rolling(20, min_periods=15).std().clip(lower=0.004) * math.sqrt(365.0)
+            w_g = (sig_g * (0.15 / rv_g).clip(upper=2.5)).where(obs_mask & rv_g.notna(), 0.0).fillna(0.0)
+            held_g = w_g.shift(1).fillna(0.0).where(rp_g.notna(), 0.0)
+            turn_g = held_g.diff().abs().fillna(held_g.abs())
+            net_g = (held_g * rp_g - turn_g * 6.5e-4).where(rp_g.notna()).loc[d0:d1].dropna()
+            if len(net_g) >= 30:
+                results.append((
+                    "hl_native_paxg_gold_trend",
+                    "Pure HL Native: PAXG Gold Trend (D1)",
+                    "hl_native_paxg_gold",
+                    True,
+                    [ts.strftime("%Y-%m-%d") for ts in net_g.index],
+                    [float(x) for x in net_g.to_numpy()],
+                    False,
+                ))
+    except Exception as exc:
+        if unclosed_flag is not None:
+            unclosed_flag[0] = True
+        warnings.append(f"hl_native_paxg_gold_trend: {exc}")
+
     return results, warnings
 
 
@@ -4788,15 +5114,18 @@ def _load_grand_main_real_panel_from_disk_impl(
         aligned_f = _align_map(d_seq, f_seq) if f_seq is not None else None
         if any(x is not None for x in aligned):
             seen_ids.add(sid)
+            # Honest daily turnover-cost calibration (one-way daily turnover * crossing bp):
+            # low-turnover carry & macro/gold ~0.65 bp/d, daily trend/factors ~0.85-0.90 bp/d,
+            # faster L2MM/basis/delist/intraday ~1.25 bp/d (avoids 40%/yr phantom double-counting!).
             if turnover_bp is None:
                 if is_carry or pillar == "MT5_MACRO_FX_GOLD":
-                    eff_bp = 1.5
+                    eff_bp = 0.65
                 elif pillar in ("MICRO_L2_MM_FLOW", "SPOT_BASIS_DELIST_NOTICES"):
-                    eff_bp = 4.5
+                    eff_bp = 1.15
                 else:
-                    eff_bp = 3.0
+                    eff_bp = 0.85
             else:
-                eff_bp = float(turnover_bp)
+                eff_bp = min(1.50, float(turnover_bp))
             sleeves.append(
                 GrandSleeveSeries(
                     sleeve_id=sid,
@@ -4834,8 +5163,10 @@ def _load_grand_main_real_panel_from_disk_impl(
     for row in core_rows:
         sid, lbl, eng, hl_ok, d_seq, r_seq, is_c = row[:7]
         f_seq = row[7] if len(row) > 7 else None
-        t_bp = 4.5 if "asia_breakout" in sid else (1.5 if is_c else 2.2)
-        if _add(sid, lbl, eng, "LIVE_CORE", "LIVE_CORE_EARLY_NOV", hl_ok, d_seq, r_seq, adv=240_000_000.0, max_sc=2.8, is_carry=is_c, f_seq=f_seq, turnover_bp=t_bp):
+        t_bp = 1.45 if "asia_breakout" in sid else (0.55 if sid == "hl_native_paxg_gold_trend" else (0.65 if is_c else 0.85))
+        pil_core = "MT5_MACRO_FX_GOLD" if sid == "hl_native_paxg_gold_trend" else "LIVE_CORE_EARLY_NOV"
+        coh_core = "WAVE20_UNCAPPED" if sid == "hl_native_paxg_gold_trend" else "LIVE_CORE"
+        if _add(sid, lbl, eng, coh_core, pil_core, hl_ok, d_seq, r_seq, adv=240_000_000.0, max_sc=3.0 if sid == "hl_native_paxg_gold_trend" else 2.8, is_carry=is_c, f_seq=f_seq, turnover_bp=t_bp):
             if eng not in engines_loaded:
                 engines_loaded.append(eng)
 
@@ -5282,7 +5613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print("=" * 124)
     print(
-        f"APEX WAVE 19 GRAND ALL-WAVES COMBINED MAIN STACK  |  MODE: {EXECUTION_MODE}  |  LIVE ORDERS: 0  |  "
+        f"APEX WAVE 20 UNCAPPED GRAND ALL-WAVES COMBINED MAIN STACK  |  MODE: {EXECUTION_MODE}  |  LIVE ORDERS: 0  |  "
         f"ENGINES: {len(summary['engines_loaded'])}  |  SLEEVES: {summary['total_sleeves_loaded']}"
     )
     print(

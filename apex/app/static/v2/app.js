@@ -490,19 +490,19 @@ const SECTIONS = [
   { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["arsenal", "Prime stack and arsenal"], ["predictions", "Predictions and performance"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
   { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits"], ["warroom", "War room"]] },
-  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", group: "PLATFORM", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
+  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", group: "PLATFORM", tabs: [["golive", "Go live"], ["balances", "Balances"], ["venues", "Venues and accounts"], ["portfolio", "Portfolio"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
   { id: "system", label: "System", title: "System", q: "Is everything running", group: "PLATFORM", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
   { id: "admin", label: "Admin", title: "Super-Admin Console", q: "Who is licensed and active", group: "SUPER-ADMIN", ownerOnly: true, tabs: [["control", "Control plane"], ["tenants", "Licensees"], ["telemetry", "User tracking"], ["audit", "Audit chain"]] },
 ];
 // The classic page lists no Phones page for a view-only link (it carries the links and the alert topic): neither does this one.
 const OWNER_TABS = { system: ["phones"] };
-// Declutter the primary bar: secondary/legacy tabs stay 1 click away in the quiet "More" menu and Ctrl+K.
+// Declutter the primary bar: secondary, sandbox, and legacy tabs stay 1 click away in the quiet "More" menu and Ctrl+K.
 const SECONDARY_TABS = {
   home: ["accounts"],
   trade: ["testnet", "models"],
-  markets: ["memes", "outcomes"],
-  strategies: ["runners", "forward", "papers", "statarb", "fund", "copy"],
-  treasury: ["portfolio"],
+  markets: ["memes", "options", "outcomes"],
+  strategies: ["pipeline", "studio", "runners", "forward", "papers", "statarb", "fund", "research", "copy"],
+  treasury: ["portfolio", "desk", "licensing"],
   system: ["logs", "control", "docs", "guide"],
 };
 const tabsOf = (s) => (s.tabs || []).filter(([k]) => !(VIEWER && (OWNER_TABS[s.id] || []).includes(k)));
@@ -580,10 +580,30 @@ function drawChrome(R) {
     const html = (books.length ? books : cur ? [cur] : []).map((b) => `<option value="${esc(b)}" ${b === cur ? "selected" : ""}>${esc(b)}</option>`).join("") || "<option>reading…</option>";
     if (sel.innerHTML !== html) sel.innerHTML = html;
   }
+  const gls = $("#golive-slot");
+  if (gls) gls.innerHTML = goLivePill();
   $("#halt-slot").innerHTML = haltButton("top-halt");
   const hb = $("#btn-hide");
   if (hb && hb.setAttribute) { hb.setAttribute("aria-pressed", String(HIDE)); hb.title = HIDE ? "Show balance" : "Hide balance"; hb.innerHTML = EYE(HIDE); }
   $("#who").textContent = VIEWER ? `View-only link${WHO ? " · " + WHO : ""}` : "";
+}
+function goLivePill() {
+  if (VIEWER) return "";
+  const dk = D("/api/desk"), mn = D("/api/mainnet");
+  const armed = (mn && typeof mn === "object" && Object.prototype.hasOwnProperty.call(mn, "armed"))
+    ? Boolean(mn.armed)
+    : Boolean(dk && dk.mainnet_armed);
+  if (armed) return `<a class="top-golive armed" href="#/treasury/golive" title="Mainnet is ARMED with real capital. Open Go live to review or disarm.">LIVE ARMED</a>`;
+  const rd = (dk && dk.mainnet_readiness) || null;
+  const mnItems = mn && mn.readiness && Array.isArray(mn.readiness.items) ? mn.readiness.items : null;
+  const green = mnItems ? mnItems.filter((i) => i && i.ok).length : (rd && isNum(rd.green) ? rd.green : null);
+  const total = mnItems ? mnItems.length : (rd && isNum(rd.total) ? rd.total : null);
+  if (isNum(green) && isNum(total) && total > 0) {
+    const readyToArm = green >= total - 1;
+    const cls = readyToArm ? "ok" : "warn";
+    return `<a class="top-golive ${cls}" href="#/treasury/golive" title="New account setup & Go-Live checklist (${green} of ${total} checks green). Mainnet stays disarmed until you arm it.">Setup ${green}/${total} ›</a>`;
+  }
+  return `<a class="top-golive" href="#/treasury/golive" title="Open New Account Setup & Go-Live launch checklist">Go live ›</a>`;
 }
 function haltTarget() {                                   // which HALT the switch at the top means: the runner (or mainnet copy) of the money chosen
   if (UI.money === "live") { const mn = D("/api/mainnet"), mm = M("/api/mainnet"); return mn ? { action: "mainnet.halt", on: !!mn.halt, cached: !!mm.cached, params: { value: !mn.halt }, fl: { action: "mainnet.flatten", on: !!mn.flatten, params: { value: !mn.flatten } } } : null; }
@@ -2942,7 +2962,7 @@ function goliveHtml() {
   const ctl = (title, text, btn) => `<div class="ctl"><div><b>${title}</b><div class="small soft">${text}</div></div><div class="toolbar">${btn}</div></div>`;
   const check = items.length ? `<p class="small"><b>${readySum(items)}</b></p>` + tbl([{ h: "", f: (i) => `<span class="dot ${i.ok ? "ok" : "bad"}"></span>` }, { h: "Check", f: (i) => `<b>${esc(i.label)}</b>` }, { h: "Who", f: readyWho }, { h: "Detail", f: readyDetail }], items)
     : '<div class="muted small">Not checked yet: press Check readiness.</div>';
-  const armBtn = m.armed ? act("mainnet.disarm", {}, "Disarm", "ghost") : act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }, "Arm", "danger", rd.ready === false && items.some((i) => !i.ok && i.key !== "armed") ? "disabled" : "");
+  const armBtn = m.armed ? act("mainnet.disarm", {}, "Disarm", "ghost") : act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }, "Arm", "danger", (!items.length || (rd.ready === false && items.some((i) => !i.ok && i.key !== "armed"))) ? "disabled" : "");
   const S = D("/api/strategies"), C = S && (S.stacks || []).find((x) => x.name === "stack_combo");
   let runs = "";
   if (C) {
@@ -2962,7 +2982,7 @@ function goliveHtml() {
       ${L.tiers && !L.tiers.error && L.tiers.read ? `<span class="small muted">Position size limits: ${L.tiers.limited ? `the lowest the exchange sets at top leverage in these markets is <b>${money(L.tiers.lowest_usd, 0)}</b> (${esc(L.tiers.lowest_coin)})` : "none of these markets has one"}; the largest position here is ${money(L.tiers.largest_position_usd, 0)}. ${(L.tiers.over || []).length ? `<b class="down">Over the limit: ${esc(L.tiers.over.join(", "))}</b>` : "Nothing is near a limit."}</span>` : ""}
       <h2>Thinnest markets for this book</h2>${tbl([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b> <span class="small muted">${esc(r.side)}</span>` }, { h: "Order size", n: 1, f: (r) => money(r.usd, 0) }, { h: "Book within 0.5%", n: 1, f: (r) => money(r.depth_usd, 0) },
         { h: "Cover", n: 1, f: (r) => `<b class="${r.cover >= 5 ? "up" : r.cover >= 1 ? "" : "down"}">${r.cover >= 10 ? Math.round(r.cover).toLocaleString("en-US") : num(r.cover, 1)}x</b>` }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(1) + " bp" : DASH) }], L.thinnest || [])}`;
-  const shutoffs = [["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
+  const shutoffs = [[`${usd(m.hard_cap)} hard cap`, `The book sizes on the lower of the account's equity and your capital cap (${usd(c.cap_usd)}, code ceiling ${usd(m.hard_cap)}). Above ${usd(m.hard_cap)} needs a code change.`, true],
     ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true], ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
     ["Leverage and size caps", "At most 2x gross leverage, 5% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
     ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true], ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
@@ -2973,8 +2993,31 @@ function goliveHtml() {
   const scaling = [["1 · First week", "$5,000 at half the testnet shares", "Day one. Each day, live fees and slippage are compared with the testnet's (Risk)."], ["2 · Full pilot", "$5,000 at full shares", "After 7 days: no stop hit, live costs no more than 1.5 times the testnet's, every order accounted for."],
     ["3 · Double", "$10,000", "After 8 weeks at full shares: net positive after fees and funding, worst drawdown under 6%, no stop hit."], ["4 · Scale", "$25,000", "After the 12-week verdicts on the carry book and the main strategies: they pass, and step 3 held for 4 more weeks."],
     ["Step back", "one step down", "Any stop hit, or two weeks below zero: shares drop a step until the record recovers."]];
+  const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
+  const okOf = (k) => !!(byKey[k] && byKey[k].ok);
+  const steps = [
+    { n: 1, done: okOf("dry_run"), title: "Refresh dry run", detail: okOf("dry_run") ? "Fresh simulated first pass verified (0 orders signed)." : "Press Dry run above to verify the first pass with zero keys or orders." },
+    { n: 2, done: okOf("address") && okOf("agent"), title: "Connect new HL account", detail: (okOf("address") && okOf("agent")) ? "Mainnet 0x and trade-only API wallet saved." : "Paste your Hyperliquid mainnet 0x and named trade-only API wallet 0x below (fund within your cap; >= $500 clears HL's $10 min), then press Save." },
+    { n: 3, done: !!m.launcher && okOf("launcher"), title: "Place local key launcher", detail: (m.launcher && okOf("launcher")) ? "state/mainnet/run.ps1 in place (key stays off the app)." : "Copy scripts/mainnet_run.ps1.template to state/mainnet/run.ps1 and paste the named trade-only API wallet key there." },
+    { n: 4, done: okOf("limits") && okOf("approved") && okOf("clock") && okOf("testnet"), title: "Safety rails & shares", detail: `${okOf("limits") ? `${usd(c.cap_usd)} cap (ceiling ${usd(m.hard_cap)}) + 10% DD / 3% day stops locked` : "Verify capital cap"} · ${okOf("approved") ? "shares approved" : "approve shares below"}.` },
+    { n: 5, done: !!m.armed, title: m.armed ? "Mainnet armed" : "Arm when ready", detail: m.armed ? `Armed since ${when(m.armed.at)} at ${usd(m.armed.cap_usd)}.` : `Locked until all checks are green, then type ${m.arm_phrase || "ARM MAINNET"}.` },
+  ];
+  const checked = items.length > 0;
+  const firstOpen = steps.find((st) => !st.done);
+  const remainingOwner = items.filter((i) => !i.ok && i.key !== "armed").length;
+  const wizardPill = m.armed
+    ? pill("LIVE ARMED", "bad")
+    : (!checked
+      ? pill("NOT CHECKED YET", "warn")
+      : pill(remainingOwner === 0 ? "READY TO ARM" : `${green} of ${items.length} green · ${remainingOwner} step${remainingOwner === 1 ? "" : "s"} left`, remainingOwner === 0 ? "ok" : "warn"));
+  const wizardHtml = `<section class="card full" data-gl-wizard="1"><h2>New Account Launch Checklist <span class="aside">${wizardPill}</span></h2>
+    <div class="gl-wizard">${steps.map((st) => {
+      const cls = st.done ? "done" : (firstOpen && firstOpen.n === st.n ? "next" : "");
+      return `<div class="gl-step ${cls}"><div class="gl-step-num"><span>Step ${st.n}</span><span>${st.done ? "DONE" : (cls === "next" ? "NEXT" : "WAIT")}</span></div><b>${esc(st.title)}</b><span class="small soft">${esc(st.detail)}</span></div>`;
+    }).join("")}</div></section>`;
   return `<section class="card full"><h2>Go live: the real-money account ${state} <span class="aside">${act("job.run", { target: "mainnet_check", _title: "Check mainnet readiness", _desc: "Reads the mainnet account publicly, no key.", _level: "safe" }, "Check readiness", "ghost small")} ${act("job.run", { target: "mainnet_dry_run", _title: "Mainnet dry run", _desc: "What the first pass would send at the cap, on a paper copy. Nothing is signed.", _level: "safe" }, "Dry run", "ghost small")}</span></h2>
       <span class="soft">The real-money account on Hyperliquid mainnet. It runs the combined stack (half fixed best stack, half dynamic) at the shares <b>you</b> approve, sized on at most <b>${usd(c.cap_usd)}</b>, and flattens itself at a <b>${isNum(c.max_dd) ? (c.max_dd * 100).toFixed(0) : "?"} % drawdown</b> or a <b>${isNum(c.max_day) ? (c.max_day * 100).toFixed(0) : "?"} % day</b>. Cuts happen on their own; increases wait for your approval. It signs with an API wallet, which can trade and can never withdraw.</span>${src("Mainnet config and readiness", mm.at, mm.cached)}</section>
+    <div class="row">${wizardHtml}</div>
     <div class="row"><section class="card wide"><h2>Readiness <span class="aside small muted">${items.length ? `${green} of ${items.length} green · checked ${when(rd.ran)}` : ""}</span></h2>${check}
         ${ctl(m.armed ? "Armed" : "Arm", m.armed ? `since ${when(m.armed.at)} at ${usd(m.armed.cap_usd)}` : `Type <code>${esc(m.arm_phrase)}</code> once every other check is green.`, armBtn)}
         ${ctl("Emergency", "Halt stops all orders. Flatten closes everything with real orders and holds it flat.", `${act("mainnet.halt", { value: !m.halt }, m.halt ? "Lift halt" : "Halt", "ghost")} ${act("mainnet.flatten", { value: !m.flatten }, m.flatten ? "Lift flatten" : "Flatten", m.flatten ? "ghost" : "danger")}`)}</section>
@@ -2983,7 +3026,7 @@ function goliveHtml() {
         <label class="fld"><b>API wallet address</b><span class="small soft">Create it on app.hyperliquid.xyz → API, approve it, and put its key only in the launcher.</span><input class="field" id="mn-agent" value="${val("agent_address", c.agent_address)}" placeholder="0x…" ${VIEWER ? "readonly" : ""} autocomplete="off"></label>
         <label class="fld"><b>Capital cap</b><span class="small soft">At most ${usd(m.hard_cap)}. Changing it disarms.</span><input class="field" id="mn-cap" type="number" min="100" max="${esc(m.hard_cap)}" step="100" value="${val("cap_usd", c.cap_usd)}" ${VIEWER ? "readonly" : ""}></label>
         ${VIEWER ? "" : '<div class="toolbar"><button class="ghost" id="mn-save">Save</button></div>'}
-        <span class="small muted">Key launcher: ${m.launcher ? pill("in place", "ok") : pill("missing", "warn")} <code>state/mainnet/run.ps1</code>. Copy <code>run.ps1.template</code> beside it, paste the API wallet's key where it says, and start it with <b>APEX Mainnet.bat</b>. The key never goes into this app.</span>
+        <span class="small muted">Key launcher: ${m.launcher ? pill("in place", "ok") : pill("missing", "warn")} <code>state/mainnet/run.ps1</code>. Copy <code>scripts/mainnet_run.ps1.template</code> to <code>state/mainnet/run.ps1</code>, paste the named API wallet's key where it says, and start it with <b>APEX Mainnet.bat</b>. The key never goes into this app.</span>
         <h2>Exchange stops</h2>${ST ? `${line("Stop on every leg", `${ST.on ? pill("on", "ok") : pill("off")} ${isNum(ST.pct) ? `<span class="small muted">${upct(ST.pct, 0)} from price</span>` : ""}`)}<span class="small muted">Read only, as on the classic page: the switch is ${esc(ST.switch || "exch_stops in state/mainnet/config.json")}, set outside this app. Risk shows every resting stop.</span>` : failNote("/api/apex2", null, "the exchange stop record")}</section></div>
     <div class="row"><section class="card full"><h2>What would trade <span class="aside small muted">${d.ran ? `dry run ${when(d.ran)} · ${d.orders} orders · gross ${num(d.gross, 2)}× · ${d.preview ? "preview: nothing approved yet, so this is what approving every share would send" : d.ok ? "passed" : "did not pass"}` : "No dry run yet."}</span></h2>
       ${(d.legs || []).length ? tbl([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b>` }, { h: "Side", f: (r) => (r.side > 0 ? pill("buy", "long") : pill("sell", "short")) }, { h: "USD", n: 1, f: (r) => money(Math.abs(r.usd), 2) }], d.legs.slice(0, 40)) : '<div class="muted small">Run the dry run to see the first pass.</div>'}
@@ -3294,10 +3337,12 @@ function guideHtml() {
   acct.splice(2, 0, [`Testnet account ${moneyPill("testnet")}`, esc(accountInfo("stack_max/testnet").what.replace("stack_max", "the runner named on Trade › Testnet account")) + ' <span class="muted">Demo funds.</span>']);
   const where = OLD_NAMES.filter(([, k], i, a) => a.findIndex((x) => x[1] === k) === i).map(([n, k]) => [esc(n), `<a href="${OLD_PAGES[k][0]}">${esc(OLD_PAGES[k][1])} ›</a>`]);
   const sec = g ? (g.order || []).map((id) => { const h = g.sections[id]; return `<details><summary><b>${esc(h.title)}</b> <span class="small muted">${esc(h.answers.slice(0, 90))}…</span></summary><p class="small soft">${esc(h.answers)}</p>${(h.panels || []).map((p) => line(`<b>${esc(p[0])}</b>`, `<span class="small soft">${esc(p[1])}</span>`)).join("")}<h3 class="small warn-t">When something is red</h3>${(h.red || []).map((p) => line(`<b>${esc(p[0])}</b>`, `<span class="small soft">${esc(p[1])}</span>`)).join("")}</details>`; }).join("") : failNote("/api/guide", null, "the help text");
+  const _mnHelp = D("/api/mainnet"), _mnCfg = (_mnHelp && _mnHelp.config) || {};
+  const _mnCapDesc = isNum(_mnCfg.cap_usd) ? `${usd(_mnCfg.cap_usd)}${isNum(_mnHelp && _mnHelp.hard_cap) ? ` (code ceiling ${usd(_mnHelp.hard_cap)})` : ""}` : "your configured Go-live capital cap (code ceiling up to $250,000)";
   return `<section class="card full"><h2>How to read this app</h2><span class="small soft">Everything on these pages comes from files the trading system writes. The controls write the same switch files the system already obeys. This page explains the money, the accounts, the numbers and every control; the "?" at the top explains the page you are on.</span></section>
     <div class="row"><section class="card"><h2>Is any of this real money?</h2>${rows([[moneyPill("paper") + " Paper", "Simulated money. Orders are filled in software at real Hyperliquid prices, and real funding rates are charged, so the result shows what the strategy would have done. The Fund and the Crypto book each started with $100,000 of simulated money; each stack runner started with $10,000."],
       [moneyPill("testnet") + " Testnet", "Hyperliquid's practice exchange. Orders are real and fill against other testnet traders, so slippage and fees are real, but the funds are demo money that cannot be withdrawn. This is the step before real money."],
-      [pill("Live", "bad") + " Real money", "None until you arm it. The mainnet pilot (Treasury › Go live) runs stack_combo on your own Hyperliquid account at the shares you approve, sized on at most $5,000, flattening at a 10 % drawdown or a 3 % day. It signs with an API wallet that cannot withdraw."]])}</section>
+      [pill("Live", "bad") + " Real money", `None until you arm it. The mainnet copy (Treasury › Go live) runs on your own Hyperliquid account at the shares you approve, sized on at most ${_mnCapDesc}, flattening at a 10 % drawdown or a 3 % day. It signs with an API wallet that cannot withdraw.`]])}</section>
       <section class="card"><h2>Where every classic page is now</h2>${rows(where)}<span class="small muted">Ctrl+K and type an old page's name to jump there. An old classic link (#/golive, #/desk…) opened here goes to its new place.</span></section></div>
     <div class="row"><section class="card full"><h2>The accounts</h2>${rows(acct)}<span class="small muted">The Fund and the Crypto book run the same three strategies on the same coins. The Crypto book is the plain version; the Fund puts a CIO and a risk officer around it. The stack runners are a separate family: they trade the Hyperliquid books in docs/HL_EDGE.md, and one of them is copied to the testnet account.</span></section></div>
     <div class="row"><section class="card"><h2>How a trade happens</h2><ol class="small soft"><li><b>Targets.</b> Each hour the scorers turn market data into target positions for every book.</li><li><b>Runner.</b> Each runner compares its targets with what it holds and decides what to change.</li><li><b>Risk review.</b> Limits on size, data age, drawdown and day loss can shrink or stop the orders.</li><li><b>Order gate.</b> A last check per order: count, size against equity, and reductions first.</li><li><b>Fill.</b> Paper accounts fill in software; the testnet account sends real orders to the practice exchange.</li><li><b>Watch.</b> Every five minutes the limit watch re-checks drawdown, day loss, margin and funding, and acts between the hourly passes.</li></ol></section>
@@ -3328,8 +3373,9 @@ function cmdItems() {
     for (const [k, t] of tabs) if (k !== tabs[0][0]) out.push({ label: `${s.label} › ${t}`, hint: "page", go: `#/${s.id}/${k}` });
   }
   // Bloomberg-style quick institutional commands
+  if (!VIEWER) out.push({ label: "NEW ACCOUNT SETUP & GO-LIVE WIZARD (Mainnet Launch Checklist)", hint: "SETUP · GOLIVE · ARM · g y", go: "#/treasury/golive" });
   if (!VIEWER) out.push({ label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
-  out.push({ label: "APEX GRAND SUPER-STACK & 110-ENGINE ARSENAL", hint: "GRAND · 10-pillar · 110 engines · W19", go: "#/strategies/arsenal" });
+  out.push({ label: "WAVE 20 UNCAPPED SUPER-STACK & 110-ENGINE ARSENAL", hint: "GRAND · W20 · uncapped · diamonds · 110 engines · g s", go: "#/strategies/arsenal" });
   out.push({ label: "LIVE PREDICTIONS, FORWARD DESK & EQUITY CURVES", hint: "PRED · 9 live feeds · 12x12 corr", go: "#/strategies/predictions" });
   out.push({ label: "MULTI-VENUE CONSTELLATION & 4-LAYER CONNECTIVITY HUB", hint: "VENUES · 11 links · DATA/ADAPTER/AUTH/EXEC", go: "#/treasury/venues" });
   out.push({ label: "SVI OPTIONS VOL SURFACE & TAIL-CRASH INSURANCE", hint: "OPT · 30D/90D SVI · $0 principal", go: "#/markets/options" });
@@ -3370,7 +3416,23 @@ function cmdOpen() {
 function cmdFilter() {
   const q = $("#cmdk-input").value.trim().toLowerCase();
   const all = cmdItems();
-  CMD.items = (q ? all.filter((x) => x.label.toLowerCase().includes(q) || x.hint.toLowerCase().includes(q)) : all).slice(0, 60);
+  if (!q) {
+    CMD.items = all.slice(0, 60);
+  } else {
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+    for (let i = 0; i < all.length; i++) {
+      const x = all[i];
+      const lbl = x.label.toLowerCase();
+      const hnt = x.hint.toLowerCase();
+      const hay = lbl + " " + hnt;
+      if (!tokens.every((tk) => hay.includes(tk))) continue;
+      const score = (lbl === q ? 0 : lbl.startsWith(q) ? 1 : lbl.includes(q) ? 2 : hnt.includes(q) ? 3 : 4);
+      scored.push([score, i, x]);
+    }
+    scored.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    CMD.items = scored.slice(0, 60).map((s) => s[2]);
+  }
   CMD.sel = Math.min(CMD.sel, Math.max(0, CMD.items.length - 1));
   $("#cmdk-list").innerHTML = CMD.items.map((x, i) => `<li role="option" data-i="${i}" class="${i === CMD.sel ? "sel" : ""}" aria-selected="${i === CMD.sel}"><span>${esc(x.label)}</span><span class="k">${esc(x.hint)}</span></li>`).join("") || '<li class="muted">Nothing matches.</li>';
 }

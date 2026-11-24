@@ -829,6 +829,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -847,6 +848,9 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         "sleeves": [],
         "equity_curve_tail": [],
         "three_way_stacking_ab_proof": {},
+        "wave20_profit_uncapping_ablation": {},
+        "sleeve_hygiene_summary": {},
+        "hyperliquid_only_flagship": {},
         "multi_venue_grand_matrix": [],
         "cost_stress_ladder": [],
         "seven_crisis_stress": {},
@@ -884,6 +888,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
             "wave_cohort": scrub_text(sdata.get("wave_cohort") or "", max_len=32),
             "pillar": scrub_text(sdata.get("pillar") or "", max_len=36),
             "hl_only_eligible": bool(sdata.get("hl_only_eligible", False)),
+            "pruning_status": scrub_text(sdata.get("pruning_status") or "", max_len=36),
             "avg_weight": _round_clean(sdata.get("avg_weight"), 4, 0.0),
             "latest_scaled_weight": _round_clean(sdata.get("latest_scaled_weight"), 4, 0.0),
             "standalone_sharpe": _round_clean(sdata.get("standalone_sharpe"), 3, 0.0),
@@ -902,6 +907,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA"),
         "live_order_capable": False,
@@ -920,6 +926,9 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         "sleeves": sleeves_list,
         "equity_curve_tail": eq_tail,
         "three_way_stacking_ab_proof": dict(doc.get("three_way_stacking_ab_proof") or {}),
+        "wave20_profit_uncapping_ablation": dict(doc.get("wave20_profit_uncapping_ablation") or {}),
+        "sleeve_hygiene_summary": dict(doc.get("sleeve_hygiene_summary") or {}),
+        "hyperliquid_only_flagship": dict(doc.get("hyperliquid_only_flagship") or {}) if isinstance(doc.get("hyperliquid_only_flagship"), Mapping) else {},
         "multi_venue_grand_matrix": list(doc.get("multi_venue_grand_matrix") or []),
         "cost_stress_ladder": list(doc.get("cost_stress_ladder") or []),
         "seven_crisis_stress": dict(doc.get("seven_crisis_stress") or {}),
@@ -937,6 +946,7 @@ def _load_specialist_matrix_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
@@ -958,6 +968,7 @@ def _load_specialist_matrix_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
@@ -1024,6 +1035,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -1064,6 +1076,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
             "engine_id": scrub_text(sdata.get("engine_id") or "", max_len=64),
             "vertical": scrub_text(sdata.get("vertical") or "", max_len=36),
             "hl_only_eligible": bool(sdata.get("hl_only_eligible", False)),
+            "pruning_status": scrub_text(sdata.get("pruning_status") or "", max_len=36),
             "avg_weight": _round_clean(sdata.get("avg_weight"), 4, 0.0),
             "standalone_sharpe": _round_clean(sdata.get("standalone_sharpe"), 3, 0.0),
             "standalone_cagr": _round_clean(sdata.get("standalone_cagr"), 4, 0.0),
@@ -1081,6 +1094,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_OMNI_REAL_DATA"),
         "live_order_capable": False,
@@ -1111,6 +1125,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -1132,6 +1147,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -1196,6 +1212,7 @@ def _load_paper_marathon_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_LIVE,
         "live_order_capable": False,

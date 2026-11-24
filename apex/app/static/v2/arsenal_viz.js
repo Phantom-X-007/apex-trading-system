@@ -1123,11 +1123,16 @@
     return rows;
   }
 
-  function filterArsenalRows(rows, category, search) {
+  function filterArsenalRows(rows, category, search, activeOnly) {
     const cat = String(category || "ALL").toUpperCase();
     const q = String(search || "").trim().toLowerCase();
+    const onlyActive = activeOnly === true;
     return rows.filter(function (row) {
       if (cat !== "ALL" && row.category !== cat) return false;
+      if (onlyActive) {
+        const hasRealPc = !!(row.realPcPerf && toFinite(row.realPcPerf.active_bars, 0) > 0);
+        if (!row.isProvenCore && !hasRealPc) return false;
+      }
       if (!q) return true;
       const hay = (
         row.id + " " +
@@ -1786,7 +1791,26 @@
       }
     }
 
-    const filtered = filterArsenalRows(allRows, state.category, state.search);
+    const filtered = filterArsenalRows(allRows, state.category, state.search, state.activeOnly === true);
+    let activeRealPcCount = 0;
+    for (let i = 0; i < allRows.length; i++) {
+      const r = allRows[i];
+      if (r.isProvenCore || (r.realPcPerf && toFinite(r.realPcPerf.active_bars, 0) > 0)) {
+        activeRealPcCount += 1;
+      }
+    }
+
+    const activeOnlyOn = state.activeOnly === true;
+    const activeOnlyChipHtml =
+      '<button type="button" data-ar-active-only="1" aria-pressed="' + (activeOnlyOn ? "true" : "false") + '" ' +
+      'style="min-height:34px;padding:4px 12px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:700;' +
+      'display:inline-flex;align-items:center;gap:6px;white-space:nowrap;' +
+      'border:1px solid ' + (activeOnlyOn ? ("var(--up," + T.up + ")") : ("var(--info," + T.info + ")")) + ";" +
+      'background:' + (activeOnlyOn ? ("var(--ok-bg," + T.okBg + ")") : "transparent") + ";" +
+      'color:' + (activeOnlyOn ? ("var(--up," + T.up + ")") : ("var(--info," + T.info + ")")) + ';">' +
+        "<span>Active Real-PC Only</span>" +
+        '<span class="mono" style="font-size:11px;opacity:0.9;">' + fmtInt(activeRealPcCount) + "</span>" +
+      "</button>";
 
     const chipsHtml = ARSENAL_CATEGORIES.map(function (ch) {
       const active = String(state.category || "ALL").toUpperCase() === ch.id;
@@ -1802,7 +1826,7 @@
           '<span class="mono" style="font-size:11px;opacity:0.85;">' + fmtInt(cnt) + "</span>" +
         "</button>"
       );
-    }).join("");
+    }).join("") + activeOnlyChipHtml;
 
     const dossierHtml = inspectedRow ? renderEngineDossierPanel(inspectedRow, T) : "";
 
@@ -2254,6 +2278,139 @@
     );
   }
 
+  function renderWave20GrandMainSection(payload, T) {
+    const gm = payload.grand_main_stack && typeof payload.grand_main_stack === "object" ? payload.grand_main_stack : {};
+    if (gm.available !== true) return "";
+    const fm = gm.flagship_metrics && typeof gm.flagship_metrics === "object" ? gm.flagship_metrics : {};
+    const ft = gm.flagship_telemetry && typeof gm.flagship_telemetry === "object" ? gm.flagship_telemetry : {};
+    const fa = gm.flagship_accounting && typeof gm.flagship_accounting === "object" ? gm.flagship_accounting : {};
+    const dr = gm.date_range && typeof gm.date_range === "object" ? gm.date_range : {};
+    const w20 = gm.wave20_profit_uncapping_ablation && typeof gm.wave20_profit_uncapping_ablation === "object" ? gm.wave20_profit_uncapping_ablation : {};
+    const hyg = gm.sleeve_hygiene_summary && typeof gm.sleeve_hygiene_summary === "object" ? gm.sleeve_hygiene_summary : {};
+    const hl = gm.hyperliquid_only_flagship && typeof gm.hyperliquid_only_flagship === "object" ? gm.hyperliquid_only_flagship : {};
+    const hlM = hl.metrics && typeof hl.metrics === "object" ? hl.metrics : {};
+    const ladder = Array.isArray(gm.cost_stress_ladder) ? gm.cost_stress_ladder : [];
+    let cs2 = null;
+    for (let i = 0; i < ladder.length; i++) {
+      if (ladder[i] && Math.abs(toFinite(ladder[i].cost_mult, 0) - 2.0) < 0.01) {
+        cs2 = ladder[i];
+        break;
+      }
+    }
+    const sv = gm.statistical_validation && typeof gm.statistical_validation === "object" ? gm.statistical_validation : {};
+    const la = sv.lookahead_invariance && typeof sv.lookahead_invariance === "object" ? sv.lookahead_invariance : {};
+    const topDiamonds = Array.isArray(hyg.top_active_diamonds) ? hyg.top_active_diamonds.slice(0, 8) : [];
+
+    const w20DeltaCagr = toFinite(w20.cagr_delta_pct_pts, NaN);
+    const w20DeltaSr = toFinite(w20.sharpe_delta, NaN);
+    const w20LiftVal = Number.isFinite(w20DeltaCagr)
+      ? ((w20DeltaCagr > 0 ? "+" : "") + fmtNum(w20DeltaCagr, 2) + " pp · " + (w20DeltaSr > 0 ? "+" : "") + fmtNum(w20DeltaSr, 2) + " SR")
+      : "--";
+    const w20LiftSub = w20.wave19_legacy_constrained
+      ? ("vs W19 +" + fmtNum(w20.wave19_legacy_constrained.cagr_pct, 2) + "% (NAV " + (toFinite(w20.ending_nav_delta_usd, 0) >= 0 ? "+" : "") + fmtUsd(w20.ending_nav_delta_usd, false) + ")")
+      : "Pure causal risk parity + symmetric 1d/5% rebal + 0.5%-75% collateral";
+
+    const hlVal = Number.isFinite(toFinite(hlM.cagr, NaN))
+      ? (fmtPct(hlM.cagr, 2, true) + " · SR " + fmtNum(hlM.sharpe, 2))
+      : "--";
+    const hlSub = Number.isFinite(toFinite(hlM.max_drawdown, NaN))
+      ? ("DD -" + fmtPct(hlM.max_drawdown, 2, false) + " · " + fmtInt(hl.eligible_sleeves) + " native HL sleeves (incl. PAXG gold)")
+      : "100% Native Hyperliquid · Zero Binance";
+
+    const cs2Val = cs2
+      ? ((toFinite(cs2.cagr_pct, 0) > 0 ? "+" : "") + fmtNum(cs2.cagr_pct, 2) + "% · SR " + fmtNum(cs2.sharpe, 2))
+      : "--";
+    const cs2Sub = cs2
+      ? ("DD -" + fmtNum(cs2.max_drawdown_pct, 2) + "% · " + (cs2.passes_positive_return ? "2.0x COST GATE PASS" : "CHECK"))
+      : "Turnover-calibrated 2.0x fee+slippage stress";
+
+    const diamondsChipsHtml = topDiamonds.length
+      ? '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+          '<span style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted,' + T.muted + ');">Top Active Diamonds:</span>' +
+          topDiamonds.map(function (d) {
+            return (
+              '<span class="mono" style="padding:3px 8px;border-radius:8px;font-size:11px;' +
+              'background:var(--raise,' + T.raise + ');border:1px solid var(--line,' + T.line + ');color:var(--text2,' + T.text2 + ');">' +
+                esc(d.label || d.sleeve_id) +
+                ' <b style="color:var(--up,' + T.up + ');">SR ' + fmtNum(d.standalone_sharpe, 2) + "</b>" +
+              "</span>"
+            );
+          }).join("") +
+        "</div>"
+      : "";
+
+    const isW20 = String(gm.engine_version || "").indexOf("20.") === 0 || (w20 && !!w20.wave20_uncapped_flagship);
+    const isRealPc = gm.real_historical_market_data === true;
+    const secHeading = (isW20 ? "Section B0 — Wave 20 Uncapped " : "Section B0 — Wave 19 ") +
+      "Grand All-Waves Combined Main Super-Stack (" + (isRealPc ? "Real-PC Historical Data" : "Offline Preview Fixture") + ")";
+    const flagKpiLbl = isW20 ? "Wave 20 Flagship (Sep. Margin)" : "Wave 19 Flagship (Sep. Margin)";
+
+    return (
+      '<section class="card ar-section" data-ar-section="wave20-grand-main" style="min-width:0;max-width:100%;box-sizing:border-box;' +
+      'padding:18px 20px;border-radius:14px;background:var(--card,' + T.card + ');border:1px solid var(--accent,' + T.accent + ');' +
+      'display:flex;flex-direction:column;gap:14px;">' +
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
+          '<div style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
+            '<h2 style="margin:0;font-size:16px;font-weight:750;color:var(--text,' + T.text + ');">' +
+              esc(secHeading) +
+            "</h2>" +
+            '<div class="mono" style="font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+              esc(String(dr.start || "--")) + " to " + esc(String(dr.end || "--")) +
+              " (" + fmtInt(dr.days || dr.sim_days) + (isRealPc ? " real days" : " fixture days") + " · " + fmtInt(gm.total_sleeves_loaded) + " sleeves · " +
+              "Active Diamonds " + fmtInt(hyg.active_diamonds) + " · Quarantined Bleeders " + fmtInt(hyg.causally_quarantined_bleeders) +
+              " · Residual $" + esc(fa.conservation_residual_usd || "0.00") + ")" +
+            "</div>" +
+          "</div>" +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+            pill(isRealPc ? "REAL-PC DATA" : "OFFLINE PREVIEW", isRealPc ? "ok" : "warn", T) +
+            pill(la.passed === true ? "LOOKAHEAD PASS" : "LOOKAHEAD CHECK", la.passed === true ? "ok" : "warn", T) +
+            pill("14/28/38 CAPS · <=80% VENUE MARGIN", "info", T) +
+            pill("PAPER_SHADOW_ONLY · ZERO LIVE ORDERS", "warn", T) +
+          "</div>" +
+        "</div>" +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:10px;width:100%;">' +
+          kpiTile(
+            "w20_flagship",
+            flagKpiLbl,
+            fmtPct(fm.cagr, 2, true) + " · SR " + fmtNum(fm.sharpe, 2),
+            "End " + fmtUsd(fa.ending_nav_usd, false) + " · DD -" + fmtPct(fm.max_drawdown, 2, false) + " · ENB " + fmtNum(ft.avg_enb, 2),
+            "var(--up," + T.up + ")",
+            T,
+            "data-ar-w20-kpi"
+          ) +
+          kpiTile(
+            "w20_lift",
+            "Profit-Uncapping Lift (vs W19)",
+            w20LiftVal,
+            w20LiftSub,
+            "var(--accent," + T.accent + ")",
+            T,
+            "data-ar-w20-kpi"
+          ) +
+          kpiTile(
+            "w20_hl_only",
+            "Pure Hyperliquid-Only",
+            hlVal,
+            hlSub,
+            "var(--info," + T.info + ")",
+            T,
+            "data-ar-w20-kpi"
+          ) +
+          kpiTile(
+            "w20_cost_2x",
+            "2.0x Fee+Slippage Stress",
+            cs2Val,
+            cs2Sub,
+            cs2 && cs2.passes_positive_return ? ("var(--up," + T.up + ")") : ("var(--warn," + T.warn + ")"),
+            T,
+            "data-ar-w20-kpi"
+          ) +
+        "</div>" +
+        diamondsChipsHtml +
+      "</section>"
+    );
+  }
+
   /* ------------------------------------------------------------------ 4. Public Arsenal API */
   function renderArsenalView(payload, state) {
     const p = payload && typeof payload === "object" ? payload : {};
@@ -2263,6 +2420,7 @@
       theme: T.id,
       category: String(st.category || "ALL").toUpperCase(),
       search: String(st.search || ""),
+      activeOnly: st.activeOnly === true,
       selectedStackId: st.selectedStackId ? String(st.selectedStackId) : "",
       inspectedEngineId: st.inspectedEngineId ? String(st.inspectedEngineId) : "",
     };
@@ -2272,6 +2430,7 @@
       'style="width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;flex-direction:column;gap:16px;' +
       'color:var(--text,' + T.text + ');font-family:var(--sans,sans-serif);">' +
         renderArsenalHeroAndKpis(p, T) +
+        renderWave20GrandMainSection(p, T) +
         renderPrimeStackSection(p, T) +
         renderBenchmarkCertSection(p, normState, T) +
         renderWave1516TotalSystemSection(p, T) +
@@ -2297,6 +2456,7 @@
       theme: String(o.theme || "obsidian-acid"),
       category: String(o.category || "ALL").toUpperCase(),
       search: String(o.search || ""),
+      activeOnly: o.activeOnly === true,
       selectedStackId: o.selectedStackId ? String(o.selectedStackId) : "",
       inspectedEngineId: o.inspectedEngineId ? String(o.inspectedEngineId) : "",
     };
@@ -2352,10 +2512,18 @@
         return;
       }
 
+      const toggleActiveOnly = readAttr(target, "data-ar-active-only");
+      if (toggleActiveOnly) {
+        state.activeOnly = !state.activeOnly;
+        rerender(false);
+        return;
+      }
+
       const clearBtn = readAttr(target, "data-ar-clear");
       if (clearBtn) {
         state.category = "ALL";
         state.search = "";
+        state.activeOnly = false;
         rerender(false);
         return;
       }
@@ -2392,6 +2560,7 @@
           if (patch.theme !== undefined) state.theme = String(patch.theme);
           if (patch.category !== undefined) state.category = String(patch.category).toUpperCase();
           if (patch.search !== undefined) state.search = String(patch.search);
+          if (patch.activeOnly !== undefined) state.activeOnly = patch.activeOnly === true;
           if (patch.selectedStackId !== undefined) state.selectedStackId = String(patch.selectedStackId);
           if (patch.inspectedEngineId !== undefined) state.inspectedEngineId = String(patch.inspectedEngineId);
         }

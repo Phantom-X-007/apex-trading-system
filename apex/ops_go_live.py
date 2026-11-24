@@ -45,8 +45,8 @@ VERDICT_READY = "READY_FOR_OWNER_SIGNOFF"
 VERDICT_ATTENTION = "NEEDS_ATTENTION"
 VERDICT_BLOCKED = "BLOCKED"
 
-# Expected pilot risk envelope constants (docs/GROUND_TRUTH.md §4; apex/live/mainnet.py)
-PILOT_HARD_CAP_USD = 5_000.0
+# Expected risk envelope constants (docs/GROUND_TRUTH.md §4; apex/live/mainnet.py — owner-authorized $250k ceiling, 2026-11-24)
+PILOT_HARD_CAP_USD = 250_000.0
 PILOT_MAX_GROSS = 2.0
 PILOT_MAX_COIN = 0.05
 PILOT_MAX_CARRY_MULT = 3.0
@@ -1037,7 +1037,7 @@ def _gate_4_risk_envelope(root: Path) -> GateCheck:
     if hard_cap is None or hard_cap <= 0:
         blockers.append("HARD_CAP_USD missing or non-positive in apex/live/mainnet.py")
     elif hard_cap > PILOT_HARD_CAP_USD:
-        warnings.append(f"HARD_CAP_USD (${hard_cap:,.0f}) exceeds initial $5,000 Stage-1 pilot cap")
+        warnings.append(f"HARD_CAP_USD (${hard_cap:,.0f}) exceeds owner-approved ${PILOT_HARD_CAP_USD:,.0f} ceiling")
 
     if max_gross is None or max_gross <= 0 or max_gross > PILOT_MAX_GROSS + 1e-9:
         blockers.append(f"MAX_GROSS ({max_gross}) violates pilot 2.0x gross ceiling")
