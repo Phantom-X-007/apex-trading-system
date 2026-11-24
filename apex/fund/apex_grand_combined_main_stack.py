@@ -2262,6 +2262,8 @@ def verify_grand_lookahead_invariance(
         btc_close=tuple(mut_btc_c),
         hl_btc_returns=tuple(mut_hl_btc),
         hl_btc_close=tuple(mut_hl_btc_c),
+        has_unclosed_source_bar=panel.has_unclosed_source_bar,
+        require_native_hl_btc=panel.require_native_hl_btc,
         source_label="mutated_future_proof_panel",
         engines_loaded=panel.engines_loaded,
     )
@@ -2310,6 +2312,8 @@ def verify_grand_lookahead_invariance(
             btc_close=panel.btc_close,
             hl_btc_returns=panel.hl_btc_returns,
             hl_btc_close=panel.hl_btc_close,
+            has_unclosed_source_bar=panel.has_unclosed_source_bar,
+            require_native_hl_btc=panel.require_native_hl_btc,
             source_label=f"null_control_shuffled_{draw_i}",
             engines_loaded=panel.engines_loaded,
         )
@@ -2877,6 +2881,8 @@ def run_complete_grand_main_study(
             btc_close=tuple(p.btc_close[i] for i in keep_idx) if p.btc_close else (),
             hl_btc_returns=tuple(p.hl_btc_returns[i] for i in keep_idx) if p.hl_btc_returns else (),
             hl_btc_close=tuple(p.hl_btc_close[i] for i in keep_idx) if p.hl_btc_close else (),
+            has_unclosed_source_bar=p.has_unclosed_source_bar,
+            require_native_hl_btc=p.require_native_hl_btc,
             source_label=p.source_label,
             engines_loaded=p.engines_loaded,
             load_warnings=p.load_warnings,
@@ -3125,13 +3131,16 @@ def persist_grand_main_artifacts(
                     ledger_restored_ok = True
             except Exception:
                 ledger_restored_ok = False
-            # CRITICAL: Only unlink WAL if the ledger was genuinely restored (or never committed entry sha)!
-            # If ledger restore failed while ledger holds head B and snapshot holds A, KEEP WAL for recovery!
+            # CRITICAL: Only unlink WAL if ledger restoration actually succeeded OR we have POSITIVE proof
+            # that the ledger on disk is VALID at exact pre-commit prev_hash (NEVER delete WAL when valid=False!)
             if not ledger_restored_ok:
                 try:
-                    cur_v = verify_grand_main_ledger(ledger_path) if ledger_path.exists() else {"valid": False, "head_sha256": ""}
-                    if not (cur_v.get("valid") and str(cur_v.get("head_sha256")) == sha):
+                    if not had_ledger and not ledger_path.exists():
                         ledger_restored_ok = True
+                    elif ledger_path.exists():
+                        cur_v = verify_grand_main_ledger(ledger_path)
+                        if cur_v.get("valid") is True and str(cur_v.get("head_sha256")) == prev_hash:
+                            ledger_restored_ok = True
                 except Exception:
                     ledger_restored_ok = False
             if ledger_restored_ok:
@@ -3327,8 +3336,14 @@ def _compute_net_costed_top150_pillars(
     return out_dates, meta_map
 
 
-def _parse_scalar_ts_utc_close_and_date(val: Any, *, is_daily: bool = True) -> Tuple[Optional[float], Optional[Any]]:
-    """Unit-aware UTC timestamp parser handling epoch s/ms/ns (incl. numpy ints), Timestamp, datetime & ISO strings."""
+def _parse_scalar_ts_utc_close_and_date(
+    val: Any, *, is_daily: bool = True, col_name: str = ""
+) -> Tuple[Optional[float], Optional[Any]]:
+    """Unit-aware UTC timestamp parser handling epoch s/ms/ns (incl. numpy ints), Timestamp, datetime & ISO strings.
+
+    Rejects small RangeIndex integers (< 946684800 / 2000-01-01) and NEVER adds +24h to explicit
+    close-timestamp columns (e.g. ``bar_close_ts_ms``).
+    """
     from datetime import datetime, timezone
     import pandas as pd
 
@@ -3342,6 +3357,8 @@ def _parse_scalar_ts_utc_close_and_date(val: Any, *, is_daily: bool = True) -> T
     t_sec: Optional[float] = None
     if hasattr(val, "timestamp"):
         ts_pd = pd.Timestamp(val)
+        if pd.isna(ts_pd):
+            return None, None
         if ts_pd.tzinfo is None:
             ts_pd = ts_pd.tz_localize("UTC")
         else:
@@ -3349,7 +3366,7 @@ def _parse_scalar_ts_utc_close_and_date(val: Any, *, is_daily: bool = True) -> T
         t_sec = float(ts_pd.timestamp())
     elif isinstance(val, numbers.Real):
         fv = float(val)
-        if not math.isfinite(fv) or fv <= 0.0:
+        if not math.isfinite(fv) or fv < 946_684_800.0:  # >= 2000-01-01 UTC; excludes RangeIndex 0,1,2...
             return None, None
         if fv > 1e14:
             t_sec = fv / 1e9
@@ -3362,11 +3379,13 @@ def _parse_scalar_ts_utc_close_and_date(val: Any, *, is_daily: bool = True) -> T
         if not s:
             return None, None
         try:
-            return _parse_scalar_ts_utc_close_and_date(float(s), is_daily=is_daily)
+            return _parse_scalar_ts_utc_close_and_date(float(s), is_daily=is_daily, col_name=col_name)
         except ValueError:
             pass
         try:
             ts_pd = pd.Timestamp(s)
+            if pd.isna(ts_pd):
+                return None, None
             if ts_pd.tzinfo is None:
                 ts_pd = ts_pd.tz_localize("UTC")
             else:
@@ -3374,10 +3393,15 @@ def _parse_scalar_ts_utc_close_and_date(val: Any, *, is_daily: bool = True) -> T
             t_sec = float(ts_pd.timestamp())
         except Exception:
             return None, None
-    if t_sec is None or not math.isfinite(t_sec) or t_sec <= 0.0:
+    if t_sec is None or not math.isfinite(t_sec) or t_sec < 946_684_800.0:
         return None, None
     dt_u = datetime.fromtimestamp(t_sec, tz=timezone.utc)
-    close_ts = t_sec + 86_400.0 if (is_daily and dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0) else t_sec
+    is_explicit_close = "close" in col_name.lower()
+    close_ts = (
+        t_sec + 86_400.0
+        if (is_daily and not is_explicit_close and dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0)
+        else t_sec
+    )
     return close_ts, pd.Timestamp(dt_u.strftime("%Y-%m-%d"))
 
 
@@ -3394,18 +3418,19 @@ def _read_closed_daily_parquet_series(
     if n_rows == 0:
         return pd.Series(dtype=float), False
 
-    eff_close_ts: List[Optional[float]] = []
-    eff_dates: List[Optional[Any]] = []
-    for iv in df.index:
-        c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(iv, is_daily=True)
-        eff_close_ts.append(c_ts)
-        eff_dates.append(c_dt)
+    eff_close_ts: List[Optional[float]] = [None] * n_rows
+    eff_dates: List[Optional[Any]] = [None] * n_rows
+    if not isinstance(df.index, pd.RangeIndex):
+        for i, iv in enumerate(df.index):
+            c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(iv, is_daily=True, col_name="index")
+            eff_close_ts[i] = c_ts
+            eff_dates[i] = c_dt
 
     for tcol in ("open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "event_ts_ms"):
         if tcol in df.columns:
             col_vals = df[tcol].tolist()
             for i in range(n_rows):
-                c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True)
+                c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol)
                 if c_ts is not None and (eff_close_ts[i] is None or c_ts > eff_close_ts[i]):
                     eff_close_ts[i] = c_ts
                 if c_dt is not None and (eff_dates[i] is None or c_dt > eff_dates[i]):

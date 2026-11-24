@@ -609,6 +609,113 @@ def test_codex_round6_epoch_ms_out_of_order_eth_unclosed_hl_cutoff_and_fwd_rollb
     assert json.loads((rb_dir / "forward_shadow_latest.json").read_text(encoding="utf-8"))["ledger_verification"]["head_sha256"] == ver_b["head_sha256"]
 
 
+def test_codex_round7_csv_jsonl_etf_nat_rangeindex_barclose_and_independent_hl_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing ALL four Codex Round-7 HIGH findings."""
+    from datetime import date, datetime, timedelta, timezone
+    import pandas as pd
+
+    now_4s = datetime(2026, 11, 23, 23, 59, 56, tzinfo=timezone.utc).timestamp()
+    now_09 = datetime(2026, 11, 23, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    # Seed valid closed BTC parquet (with default RangeIndex + explicit midnight bar_close_ts_ms!) + funding
+    btc_idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    # bar_close_ts_ms = 2026-11-23T00:00:00Z (1795392000000 ms) is ALREADY CLOSED at 09:00Z!
+    close_ms = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp() * 1000) for d in btc_idx]
+    btc_pq = d1_dir / "BTC.parquet"
+    pd.DataFrame({"bar_close_ts_ms": close_ms, "c": [60_000.0 + i * 20.0 for i in range(len(btc_idx))], "v": [1e6] * len(btc_idx)}).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_09 - 600.0, now_09 - 600.0))
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T08:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_09 - 600.0, now_09 - 600.0))
+
+    # 1. HIGH #1b: RangeIndex + explicit midnight bar_close_ts_ms MUST PASS as fresh at 09:00Z (not stale / not unclosed!)
+    fr_ok = shadow.check_live_data_freshness(tmp_path, now_ts=now_09)
+    assert fr_ok["passed"] is True, fr_ok
+
+    # 2. HIGH #1b: Parquet open_time=[unclosed, NaT, valid] in older ETH.parquet MUST fail freshness even behind newer BTC!
+    eth_pq = d1_dir / "ETH.parquet"
+    pd.DataFrame(
+        {"open_time": [pd.Timestamp("2026-11-23T00:00:00Z"), pd.NaT, pd.Timestamp("2026-11-22T00:00:00Z")], "c": [3000.0, 3010.0, 3020.0]}
+    ).to_parquet(eth_pq)
+    os.utime(eth_pq, (now_09 - 1200.0, now_09 - 1200.0))
+    fr_nat = shadow.check_live_data_freshness(tmp_path, now_ts=now_09)
+    assert fr_nat["passed"] is False
+    assert fr_nat["feeds"]["hl_live_d1"]["reason"] == "future_or_unclosed_bar_timestamp"
+    eth_pq.unlink()
+
+    # 3. HIGH #1a: Unclosed row in optional data/etf_live MUST fail freshness=True!
+    spy_csv = etf_dir / "SPY.csv"
+    spy_csv.write_text("open_time,close\n2026-11-23T00:00:00Z,590.0\n", encoding="utf-8")
+    os.utime(spy_csv, (now_09 - 300.0, now_09 - 300.0))
+    fr_etf = shadow.check_live_data_freshness(tmp_path, now_ts=now_09)
+    assert fr_etf["passed"] is False
+    spy_csv.unlink()
+
+    # 4. HIGH #1a: Unclosed SOL.csv / SOL.jsonl with enforce_freshness=False on disk-backed tick MUST fail closed!
+    sol_csv = d1_dir / "SOL.csv"
+    sol_csv.write_text("open_time,close\n2026-11-23T00:00:00Z,210.0\n2026-11-22T00:00:00Z,205.0\n", encoding="utf-8")
+    os.utime(sol_csv, (now_4s - 100.0, now_4s - 100.0))
+    r_sol_csv = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_4s, enforce_freshness=False, dry_run=True)
+    assert r_sol_csv["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    sol_csv.unlink()
+
+    sol_jl = d1_dir / "SOL.jsonl"
+    sol_jl.write_text('{"open_time":"2026-11-23T00:00:00Z","c":210.0}\n{"open_time":"2026-11-22T00:00:00Z","c":205.0}\n', encoding="utf-8")
+    os.utime(sol_jl, (now_4s - 100.0, now_4s - 100.0))
+    r_sol_jl = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_4s, enforce_freshness=False, dry_run=True)
+    assert r_sol_jl["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    sol_jl.unlink()
+
+    # 5. HIGH #2: With enforce_freshness=True, blanking last 25 Binance BTC (while HL sleeves intact) MUST preserve HL-only snapshot!
+    base_p = gm.build_grand_fixture_panel(n_days=140, seed=131)
+    dates_nov22 = tuple((date(2026, 11, 22) - timedelta(days=139 - i)).isoformat() for i in range(140))
+    hl_miss = base_p.btc_returns[:-25] + (None,) * 25
+    hl_miss_c = base_p.btc_close[:-25] + (None,) * 25
+    p_full = gm.GrandMarketPanel(
+        dates=dates_nov22, sleeves=base_p.sleeves, btc_returns=base_p.btc_returns, btc_close=base_p.btc_close,
+        hl_btc_returns=hl_miss, hl_btc_close=hl_miss_c, require_native_hl_btc=True, source_label="deterministic_grand_fixture",
+    )
+    p_blank = gm.GrandMarketPanel(
+        dates=dates_nov22, sleeves=base_p.sleeves, btc_returns=hl_miss, btc_close=hl_miss_c,
+        hl_btc_returns=hl_miss, hl_btc_close=hl_miss_c, require_native_hl_btc=True, source_label="deterministic_grand_fixture",
+    )
+    t_full = shadow.run_grand_main_forward_tick(tmp_path, panel=p_full, now_ts=now_09, enforce_freshness=True, dry_run=True)
+    t_blank = shadow.run_grand_main_forward_tick(tmp_path, panel=p_blank, now_ts=now_09, enforce_freshness=True, dry_run=True)
+    assert t_full["status"] == "DRY_RUN_PREVIEW" and t_blank["status"] == "DRY_RUN_PREVIEW"
+    assert t_full["hl_only_snapshot"]["ending_nav_usd"] == t_blank["hl_only_snapshot"]["ending_nav_usd"]
+    assert t_full["hl_only_target_weights"] == t_blank["hl_only_target_weights"]
+    assert t_blank["all_exchanges_target_weights"] == {}
+
+    # 6. HIGH #2b: 29 observed HL bars on a 70-day panel MUST NOT pass all 70 dates into hl_sim!
+    base_70 = gm.build_grand_fixture_panel(n_days=70, seed=137)
+    sl_29 = tuple(
+        gm.GrandSleeveSeries(**{
+            **sl.__dict__,
+            "daily_returns": (sl.daily_returns[:29] + (None,) * 41) if sl.hl_only_eligible else sl.daily_returns,
+        })
+        for sl in base_70.sleeves
+    )
+    p_29 = gm.GrandMarketPanel(
+        dates=base_70.dates, sleeves=sl_29, btc_returns=base_70.btc_returns, btc_close=base_70.btc_close,
+        hl_btc_returns=base_70.btc_returns[:29] + (None,) * 41, hl_btc_close=base_70.btc_close[:29] + (None,) * 41,
+        require_native_hl_btc=True, source_label="deterministic_grand_fixture",
+    )
+    t_29 = shadow.run_grand_main_forward_tick(tmp_path, panel=p_29, now_ts=now_09, enforce_freshness=False, dry_run=True)
+    assert t_29["hl_only_target_weights"] == {}
+    assert t_29["hl_only_snapshot"]["regime"] == "FAIL_CLOSED_INSUFFICIENT_OR_STALE_DATA"
+
+
+
 
 
 

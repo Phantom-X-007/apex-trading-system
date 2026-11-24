@@ -44,7 +44,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from apex.fund import apex_grand_combined_main_stack as gm
 
@@ -78,7 +78,7 @@ def _parse_iso_or_epoch_ts(raw: Any) -> Optional[float]:
         return None
     if isinstance(raw, numbers.Real):
         v = float(raw)
-        if not math.isfinite(v) or v <= 0.0:
+        if not math.isfinite(v) or v < 946_684_800.0:  # >= 2000-01-01 UTC; excludes RangeIndex 0,1,2...
             return None
         if v > 1e14:
             return v / 1e9
@@ -109,7 +109,12 @@ def _parse_iso_or_epoch_ts(raw: Any) -> Optional[float]:
 def _adjust_open_labelled_bar_close(
     parsed_ts: float, *, path: Path, col_name: str = "", raw_str: str = ""
 ) -> float:
-    """For open-labelled 00:00:00 UTC daily bars, shift open_time -> bar_close (+24h)."""
+    """For open-labelled 00:00:00 UTC daily bars, shift open_time -> bar_close (+24h).
+
+    NEVER shifts explicit close-timestamp columns (e.g. ``bar_close_ts_ms``).
+    """
+    if "close" in col_name.lower():
+        return parsed_ts
     raw_v = raw_str.strip()
     is_date_only = (len(raw_v) == 10 and raw_v[4] == "-" and raw_v[7] == "-")
     if is_date_only:
@@ -200,29 +205,38 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
             if df is None or len(df) == 0:
                 return None
             n_r = len(df)
-            # Check index across all rows
-            idx_list = df.index.tolist()
-            for r_i, iv in enumerate(idx_list):
-                is_last = r_i == (n_r - 1)
-                if hasattr(iv, "timestamp"):
-                    ts_pd = pd.Timestamp(iv)
-                    if ts_pd.tzinfo is None:
-                        ts_pd = ts_pd.tz_localize("UTC")
+            # Check index across all rows (skipping default integer RangeIndex 0..N-1 and NaT values!)
+            if not isinstance(df.index, pd.RangeIndex):
+                idx_list = df.index.tolist()
+                for r_i, iv in enumerate(idx_list):
+                    if iv is None or pd.isna(iv):
+                        continue
+                    is_last = r_i == (n_r - 1)
+                    if hasattr(iv, "timestamp"):
+                        ts_pd = pd.Timestamp(iv)
+                        if pd.isna(ts_pd):
+                            continue
+                        if ts_pd.tzinfo is None:
+                            ts_pd = ts_pd.tz_localize("UTC")
+                        else:
+                            ts_pd = ts_pd.tz_convert("UTC")
+                        _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name="index"), is_last=is_last)
                     else:
-                        ts_pd = ts_pd.tz_convert("UTC")
-                    _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name="index"), is_last=is_last)
-                else:
-                    parsed = _parse_iso_or_epoch_ts(iv)
-                    if parsed is not None:
-                        _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name="index", raw_str=str(iv)), is_last=is_last)
-            # Check all timestamp columns across all rows (catching out-of-order & epoch-ms unclosed rows!)
+                        parsed = _parse_iso_or_epoch_ts(iv)
+                        if parsed is not None:
+                            _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name="index", raw_str=str(iv)), is_last=is_last)
+            # Check all timestamp columns across all rows (skipping NaT, catching out-of-order & epoch-ms unclosed rows!)
             for col in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms"):
                 if col in df.columns:
                     col_list = df[col].tolist()
                     for r_i, val in enumerate(col_list):
+                        if val is None or pd.isna(val):
+                            continue
                         is_last = r_i == (n_r - 1)
                         if hasattr(val, "timestamp"):
                             ts_pd = pd.Timestamp(val)
+                            if pd.isna(ts_pd):
+                                continue
                             if ts_pd.tzinfo is None:
                                 ts_pd = ts_pd.tz_localize("UTC")
                             else:
@@ -293,16 +307,17 @@ def check_live_data_freshness(
             skew_s = newest_mtime - now_val
             if skew_s > max_future_skew_s:
                 checks[key] = {"path": rel, "required": is_req, "files": len(cand_files), "fresh": False, "age_hours": 999.0, "future_skew_s": round(skew_s, 2), "reason": "future_timestamp_skew"}
-                if is_req:
-                    reasons.append(f"{key}:future_skew_{skew_s:.1f}s")
+                # Future clock skew in ANY live feed directory (required OR optional) fails closed!
+                reasons.append(f"{key}:future_skew_{skew_s:.1f}s")
                 continue
             # Inspect newest-mtime files PLUS all core anchor files (BTC/ETH/SOL) so a newer valid ETH file
-            # can NEVER mask an unclosed or future-skewed BTC parquet in the same directory!
+            # can NEVER mask an unclosed or future-skewed BTC/SOL parquet/csv/jsonl in the same directory!
             inspect_paths: List[Path] = [newest_path]
             seen_insp: set[str] = {newest_path.name.lower()}
+            scan_all = len(cand_files) <= 25
             for _, p_cand in cand_files[1:]:
                 stem_u = p_cand.stem.upper()
-                if stem_u in ("BTC", "ETH", "SOL", "BTCUSDT", "ETHUSDT", "SOLUSDT") or len(inspect_paths) < 10:
+                if scan_all or stem_u in ("BTC", "ETH", "SOL", "BTCUSDT", "ETHUSDT", "SOLUSDT") or len(inspect_paths) < 12:
                     if p_cand.name.lower() not in seen_insp:
                         inspect_paths.append(p_cand)
                         seen_insp.add(p_cand.name.lower())
@@ -328,8 +343,8 @@ def check_live_data_freshness(
                     "sample_file": hit_p.name,
                     "reason": "future_or_unclosed_bar_timestamp",
                 }
-                if is_req:
-                    reasons.append(f"{key}:future_bar_skew_{hit_skew:.1f}s")
+                # Unclosed/future bar in ANY live feed directory (required OR optional like etf_live!) fails closed!
+                reasons.append(f"{key}:future_bar_skew_{hit_skew:.1f}s")
                 continue
             if bar_bounds is None:
                 checks[key] = {
@@ -473,6 +488,30 @@ def run_grand_main_forward_tick(
             "all_exchanges_target_weights": {},
         }
 
+    # HIGH #1: On disk-backed ticks (panel is None), ALWAYS scan live feed dirs for unclosed/future bars
+    # (across .parquet, .csv, .jsonl including SOL.csv / SOL.jsonl / etf_live) EVEN when enforce_freshness=False!
+    if panel is None and not enforce_freshness:
+        unclosed_scan = check_live_data_freshness(root_p, now_ts=now_val)
+        future_reasons = [
+            r for r in (unclosed_scan.get("reasons") or [])
+            if "future_bar_skew" in r or "future_skew" in r
+        ]
+        if future_reasons:
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "engine_id": ENGINE_ID,
+                "execution_mode": EXECUTION_MODE,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+                "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+                "status": "FAIL_CLOSED_STALE_OR_MISSING_DATA",
+                "enabled": enabled,
+                "wrote_files": False,
+                "as_of_utc": as_of_utc,
+                "freshness": {**unclosed_scan, "unclosed_disk_feed_reasons": future_reasons},
+                "hl_only_target_weights": {},
+                "all_exchanges_target_weights": {},
+            }
+
     if panel is not None:
         use_panel = panel
     else:
@@ -596,12 +635,23 @@ def run_grand_main_forward_tick(
         if last_hl_obs_idx is None and (hl_sl_ok or hl_btc_ok):
             last_hl_obs_idx = idx_b
 
+    def _is_bar_idx_fresh(bar_idx: Optional[int]) -> Tuple[bool, Optional[str], float, float]:
+        b_date = use_panel.dates[bar_idx] if bar_idx is not None else None
+        b_ts = _parse_iso_or_epoch_ts(b_date) if b_date is not None else None
+        age_h = ((now_val - b_ts) / 3600.0) if b_ts is not None else 999.0
+        f_skew = (b_ts - now_val) if b_ts is not None else 999_999.0
+        ok = (bar_idx is not None and b_ts is not None and age_h <= MAX_DATA_AGE_HOURS and f_skew <= 0.0)
+        return ok, b_date, age_h, f_skew
+
+    sep_fresh, sep_last_date, sep_age_h, sep_f_skew = _is_bar_idx_fresh(last_obs_idx)
+    hl_fresh, hl_last_date, hl_age_h, hl_f_skew = _is_bar_idx_fresh(last_hl_obs_idx)
+    sep_has_min_bars = (last_obs_idx is not None and (last_obs_idx + 1) >= 30)
+    hl_has_min_bars = (last_hl_obs_idx is not None and (last_hl_obs_idx + 1) >= 30)
+
     if enforce_freshness:
-        last_obs_date = use_panel.dates[last_obs_idx] if last_obs_idx is not None else None
-        last_bar_ts = _parse_iso_or_epoch_ts(last_obs_date) if last_obs_date is not None else None
-        panel_bar_age_h = ((now_val - last_bar_ts) / 3600.0) if last_bar_ts is not None else 999.0
-        panel_future_skew_s = (last_bar_ts - now_val) if last_bar_ts is not None else 999_999.0
-        if last_obs_idx is None or last_bar_ts is None or panel_bar_age_h > MAX_DATA_AGE_HOURS or panel_future_skew_s > 0.0:
+        # Fail closed completely only if NEITHER All-Exchanges NOR HL-Only is fresh!
+        # If HL-only is fresh while Binance BTC was blanked (making sep stale), HL-only still runs independently!
+        if (not sep_fresh) and (not hl_fresh):
             return {
                 "schema_version": SCHEMA_VERSION,
                 "engine_id": ENGINE_ID,
@@ -614,14 +664,38 @@ def run_grand_main_forward_tick(
                 "as_of_utc": as_of_utc,
                 "freshness": {
                     **fresh,
-                    "panel_last_observed_bar_date": last_obs_date,
-                    "panel_bar_age_hours": round(max(0.0, panel_bar_age_h), 2),
-                    "panel_future_skew_s": round(panel_future_skew_s, 2),
+                    "panel_last_observed_bar_date": sep_last_date or hl_last_date,
+                    "panel_bar_age_hours": round(max(0.0, min(sep_age_h, hl_age_h)), 2),
+                    "panel_future_skew_s": round(max(sep_f_skew, hl_f_skew), 2),
                     "panel_fresh": False,
                 },
                 "hl_only_target_weights": {},
                 "all_exchanges_target_weights": {},
             }
+
+    run_sep = sep_has_min_bars and ((not enforce_freshness) or sep_fresh)
+    run_hl = hl_has_min_bars and ((not enforce_freshness) or hl_fresh)
+    if (not run_sep) and (not run_hl):
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "engine_id": ENGINE_ID,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "status": "FAIL_CLOSED_STALE_OR_MISSING_DATA",
+            "enabled": enabled,
+            "wrote_files": False,
+            "as_of_utc": as_of_utc,
+            "freshness": {
+                **fresh,
+                "insufficient_observed_bars": True,
+                "hl_observed_bars": (last_hl_obs_idx + 1) if last_hl_obs_idx is not None else 0,
+                "sep_observed_bars": (last_obs_idx + 1) if last_obs_idx is not None else 0,
+                "panel_fresh": False,
+            },
+            "hl_only_target_weights": {},
+            "all_exchanges_target_weights": {},
+        }
 
     def _trim_panel(p_in: gm.GrandMarketPanel, cut_n: int) -> gm.GrandMarketPanel:
         if cut_n >= len(p_in.dates):
@@ -650,25 +724,46 @@ def run_grand_main_forward_tick(
             live_deployment_freshness=p_in.live_deployment_freshness,
         )
 
-    sep_panel = _trim_panel(use_panel, last_obs_idx + 1) if (last_obs_idx is not None and last_obs_idx + 1 >= 30) else use_panel
-    hl_panel = _trim_panel(use_panel, last_hl_obs_idx + 1) if (last_hl_obs_idx is not None and last_hl_obs_idx + 1 >= 30) else use_panel
+    def _empty_sim_placeholder(bar_end: Optional[str]) -> Dict[str, Any]:
+        return {
+            "date_range": {"end": bar_end},
+            "portfolio_telemetry": {
+                "insolvent": False,
+                "latest_regime": "FAIL_CLOSED_INSUFFICIENT_OR_STALE_DATA",
+                "latest_scaled_weights": {},
+                "latest_venue_collateral_shares": {},
+            },
+            "decimal_nav_accounting": {
+                "ending_nav_usd": format(starting_capital_usd, "f"),
+                "exact_conservation_passed": True,
+            },
+        }
 
-    hl_sim = gm.simulate_grand_main_stack(
-        hl_panel,
-        gm.GrandMainStackConfig(
-            profile=profile,
-            venue_mode=gm.VENUE_MODE_HL_ONLY,
-            starting_capital_usd=starting_capital_usd,
-        ),
-    )
-    sep_sim = gm.simulate_grand_main_stack(
-        sep_panel,
-        gm.GrandMainStackConfig(
-            profile=profile,
-            venue_mode=gm.VENUE_MODE_SEPARATE,
-            starting_capital_usd=starting_capital_usd,
-        ),
-    )
+    if run_hl and last_hl_obs_idx is not None:
+        hl_panel = _trim_panel(use_panel, last_hl_obs_idx + 1)
+        hl_sim = gm.simulate_grand_main_stack(
+            hl_panel,
+            gm.GrandMainStackConfig(
+                profile=profile,
+                venue_mode=gm.VENUE_MODE_HL_ONLY,
+                starting_capital_usd=starting_capital_usd,
+            ),
+        )
+    else:
+        hl_sim = _empty_sim_placeholder(hl_last_date)
+
+    if run_sep and last_obs_idx is not None:
+        sep_panel = _trim_panel(use_panel, last_obs_idx + 1)
+        sep_sim = gm.simulate_grand_main_stack(
+            sep_panel,
+            gm.GrandMainStackConfig(
+                profile=profile,
+                venue_mode=gm.VENUE_MODE_SEPARATE,
+                starting_capital_usd=starting_capital_usd,
+            ),
+        )
+    else:
+        sep_sim = _empty_sim_placeholder(sep_last_date or hl_last_date)
 
     hl_insolvent = bool(hl_sim["portfolio_telemetry"].get("insolvent", False))
     sep_insolvent = bool(sep_sim["portfolio_telemetry"].get("insolvent", False))
@@ -825,9 +920,12 @@ def run_grand_main_forward_tick(
                     ledger_restored_ok = False
                 if not ledger_restored_ok:
                     try:
-                        cur_v = verify_forward_shadow_ledger(ledger_path) if ledger_path.exists() else {"valid": False, "head_sha256": ""}
-                        if not (cur_v.get("valid") and str(cur_v.get("head_sha256")) == entry["entry_sha256"]):
+                        if not had_ledger and not ledger_path.exists():
                             ledger_restored_ok = True
+                        elif ledger_path.exists():
+                            cur_v = verify_forward_shadow_ledger(ledger_path)
+                            if cur_v.get("valid") is True and str(cur_v.get("head_sha256")) == prev_hash:
+                                ledger_restored_ok = True
                     except Exception:
                         ledger_restored_ok = False
                 if ledger_restored_ok:

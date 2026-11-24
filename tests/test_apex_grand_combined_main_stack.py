@@ -779,4 +779,58 @@ def test_codex_round6_failed_rollback_wal_native_hl_btc_and_builder_config(
     assert json.loads((rb_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "b" * 64
 
 
+def test_codex_round7_lookahead_strict_native_and_corrupt_tail_rollback_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing Codex Round-7 HIGH #2 (lookahead preserves require_native_hl_btc) & HIGH #3 (inconclusive valid=False ledger preserves WAL)."""
+    # 1. HIGH #2: Lookahead proof on strict fixture with empty native HL BTC MUST have 0 mismatches!
+    base_p = gm.build_grand_fixture_panel(n_days=140, seed=121)
+    strict_p = gm.GrandMarketPanel(
+        dates=base_p.dates,
+        sleeves=base_p.sleeves,
+        btc_returns=base_p.btc_returns,
+        btc_close=base_p.btc_close,
+        hl_btc_returns=(),
+        hl_btc_close=(),
+        require_native_hl_btc=True,
+        source_label="deterministic_grand_fixture",
+    )
+    la = gm.verify_grand_lookahead_invariance(
+        strict_p, gm.GrandMainStackConfig(venue_mode=gm.VENUE_MODE_HL_ONLY)
+    )
+    assert la["passed"] is True
+    assert la["mismatches"] == 0
+
+    # 2. HIGH #3: Malformed tail appended during failing snapshot write + OSError on ledger restore MUST preserve WAL!
+    rb_dir = tmp_path / "state" / "paper" / "corrupt_tail_rb"
+    s_a = gm.run_complete_grand_main_study(base_p, run_lookahead_proof=False, include_full_system_omnibus=False)
+    s_a["summary_sha256"] = "a" * 64
+    gm.persist_grand_main_artifacts(tmp_path, s_a, subdir="state/paper/corrupt_tail_rb")
+
+    s_b = dict(s_a)
+    s_b["summary_sha256"] = "b" * 64
+    real_atomic = gm._atomic_write_text
+    ledg_n = {"n": 0}
+
+    def _corrupt_and_fail(p: Path, txt: str) -> None:
+        if p.name == "grand_main_summary.json":
+            # Append malformed tail to ledger (making verifier report valid=False with head B in prefix!) then fail snapshot
+            with open(rb_dir / "grand_main_ledger.jsonl", "a", encoding="utf-8") as fh:
+                fh.write("{corrupted_tail\n")
+            raise OSError("injected_snap_fail_after_corrupt_tail")
+        if p.name == "grand_main_ledger.jsonl":
+            ledg_n["n"] += 1
+            if ledg_n["n"] >= 2:
+                raise OSError("injected_restore_fail")
+        real_atomic(p, txt)
+
+    monkeypatch.setattr(gm, "_atomic_write_text", _corrupt_and_fail)
+    with pytest.raises(OSError, match="injected_snap_fail_after_corrupt_tail"):
+        gm.persist_grand_main_artifacts(tmp_path, s_b, subdir="state/paper/corrupt_tail_rb")
+    # WAL MUST STILL BE PRESERVED on disk when ledger verification is inconclusive (valid=False)!
+    assert (rb_dir / ".apex_pending_commit.json").exists()
+    assert json.loads((rb_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "a" * 64
+
+
+
 
