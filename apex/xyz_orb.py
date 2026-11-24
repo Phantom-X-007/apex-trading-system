@@ -45,6 +45,7 @@ import argparse
 import json
 import os
 import random
+import secrets
 import time
 import zlib
 import tempfile
@@ -60,6 +61,7 @@ import pandas as pd
 from apex.tape_io import hour_path, read_path
 
 from . import hl_xyz as x
+from .fsutil import replace_retry
 
 NY = ZoneInfo("America/New_York")
 STATE = Path("state/xyz_orb")
@@ -75,6 +77,8 @@ TARGET_R = 1.0
 MIN_OR_NTL = 20_000.0             # tape_lab.MIN_NTL
 SETTLE = pd.Timedelta(minutes=10) # a session is scored this long after its close, once the last bar is final
 CANDLE_REACH = pd.Timedelta(days=16)   # the venue serves about 5,000 five-minute bars (17 days); older days need the tape
+TAPE_WAIT = pd.Timedelta(hours=24)     # live tape cannot be backfilled; settle unrecorded sessions as unscored_no_tape after 24 h past close
+MIN_TAPE_SPAN_MS = 5 * 60_000          # at least one full 5-min OR bar of valid two-sided quotes in [open, or_end)
 TM_REPLAYS, TM_SEED, TM_WINDOW, TM_POOL, TM_MIN = 10_000, 19, 2, 59, 20      # trader-timemachine defaults
 
 # NYSE, 2026 and 2027 (holidays and 13:00 early closes). Extend each year.
@@ -233,23 +237,49 @@ def _rates_file(coin: str, root: Path = x.ROOT) -> Optional[pd.Series]:
     return f[~f.index.duplicated(keep="last")]
 
 
-def quote_spread(tape: Path, day, coins: Iterable[str]) -> Optional[pd.Series]:
-    """Median half-spread in bp over the range window, per coin with a two-sided quote. None when the tape does not cover the window."""
-    st = session_times(day)
-    p = hour_path(tape, "bbo", f"{st['open']:%Y-%m-%d}", f"{st['open']:%H}")
+def _book_spread(tape: Path, st: Dict[str, pd.Timestamp], coin_list: List[str]) -> Optional[pd.Series]:
+    """Causal fallback: top-of-book (level 0) two-sided bid/ask from l2Book tape in the exact [open, or_end) window."""
+    p = hour_path(tape, "book", f"{st['open']:%Y-%m-%d}", f"{st['open']:%H}")
     if not p.exists():
         return None
     try:
-        q = read_path(p, low_memory=False)
+        k = read_path(p, low_memory=False)
     except (OSError, EOFError, ValueError, zlib.error):
         return None
-    a, b = int(st["open"].timestamp() * 1000), int(st["or_end"].timestamp() * 1000)
-    q = q[(q["time"] >= a) & (q["time"] < b) & q["coin"].isin(list(coins))].dropna(subset=["bid", "ask"])
-    if not len(q) or (q["time"].max() - q["time"].min()) < 10 * 60_000:       # under 10 of the 15 minutes recorded is a gap
+    if not {"time", "coin", "side", "level", "px"} <= set(k.columns):
         return None
+    a, b = int(st["open"].timestamp() * 1000), int(st["or_end"].timestamp() * 1000)
+    k = k[(k["time"] >= a) & (k["time"] < b) & (k["level"] == 0) & k["coin"].isin(coin_list)]
+    if not len(k):
+        return None
+    bids = k[k["side"] == "B"][["time", "coin", "px"]].rename(columns={"px": "bid"})
+    asks = k[k["side"] == "A"][["time", "coin", "px"]].rename(columns={"px": "ask"})
+    q = bids.merge(asks, on=["time", "coin"], how="inner").dropna(subset=["bid", "ask"])
     q = q[(q["bid"] > 0) & (q["ask"] >= q["bid"])]
+    if not len(q) or (q["time"].max() - q["time"].min()) < MIN_TAPE_SPAN_MS:
+        return None
     half = (q["ask"] - q["bid"]) / ((q["ask"] + q["bid"]) / 2) * 1e4 / 2
     return half.groupby(q["coin"]).median()
+
+
+def quote_spread(tape: Path, day, coins: Iterable[str]) -> Optional[pd.Series]:
+    """Median half-spread in bp over the range window, per coin with a two-sided quote. None when the tape does not cover the window."""
+    st = session_times(day)
+    coin_list = list(coins)
+    p = hour_path(tape, "bbo", f"{st['open']:%Y-%m-%d}", f"{st['open']:%H}")
+    if p.exists():
+        try:
+            q = read_path(p, low_memory=False)
+        except (OSError, EOFError, ValueError, zlib.error):
+            q = None
+        if q is not None and {"time", "coin", "bid", "ask"} <= set(q.columns):
+            a, b = int(st["open"].timestamp() * 1000), int(st["or_end"].timestamp() * 1000)
+            q = q[(q["time"] >= a) & (q["time"] < b) & q["coin"].isin(coin_list)].dropna(subset=["bid", "ask"])
+            q = q[(q["bid"] > 0) & (q["ask"] >= q["bid"])]
+            if len(q) and (q["time"].max() - q["time"].min()) >= MIN_TAPE_SPAN_MS:
+                half = (q["ask"] - q["bid"]) / ((q["ask"] + q["bid"]) / 2) * 1e4 / 2
+                return half.groupby(q["coin"]).median()
+    return _book_spread(tape, st, coin_list)
 
 
 # ------------------------------------------------------------------------------------------------ bars
@@ -296,12 +326,16 @@ def _bars_path(state: Path, day) -> Path:
 
 
 def _write_whole(df: pd.DataFrame, p: Path) -> None:
+    p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    df.to_parquet(tmp)
-    with open(tmp, "r+b") as f:                               # Windows refuses fsync on a read-only handle
-        os.fsync(f.fileno())
-    tmp.replace(p)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        df.to_parquet(tmp)
+        with open(tmp, "r+b") as f:                               # Windows refuses fsync on a read-only handle
+            os.fsync(f.fileno())
+        replace_retry(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def save_bars(state: Path, day, bars: Dict[str, pd.DataFrame], source: str) -> None:
@@ -420,7 +454,7 @@ def _append(state: Path, row: dict) -> None:
             f.write(previous + (json.dumps(row, default=str) + "\n").encode("utf-8"))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temporary, p)
+        replace_retry(temporary, p)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -457,9 +491,10 @@ def forward(day, state: Path = STATE, tape: Path = TAPE, root: Path = x.ROOT, no
         meta = json.loads((Path(root) / "universe.json").read_text(encoding="utf-8"))
         listed = [u["name"] for u in meta["xyz"] if not u.get("isDelisted")]
     listed = set(listed)
-    spread = quote_spread(tape, day, US_UNIVERSE)
+    spread_coins = [c for c in US_UNIVERSE if c in listed] or list(US_UNIVERSE)
+    spread = quote_spread(tape, day, spread_coins)
     if spread is None:
-        if now - st["open"] > CANDLE_REACH:
+        if now - st["close"] > TAPE_WAIT or now - st["open"] > CANDLE_REACH:
             row = {"day": str(day.date()), "status": "unscored_no_tape", "scored_at": str(now)}
             _append(state, row)
             return row

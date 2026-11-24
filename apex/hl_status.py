@@ -55,6 +55,7 @@ HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
 FUNDING_STALE_H = 12             # bayes_band's record is charged funding to here; older and its stored days miss what was paid
+RETIRED_RUNNERS = frozenset({"stack_max_1k"})  # retired 2026-11-20 in scripts/fund_tick.py unless state/testnet/runner.txt names it
 XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", "full_stack_c2", "full_stack_u", "full_stack_u30", "full_stack_n", "full_stack_m", "full_stack_b", "full_stack_90", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
 BOOKS = ("pm_core_n", "pm_core_m", "pm_core_b", "pm_core_band", "pm_core_slow", "pm_core_90", "unlock_30_hl", "unlock_hl", "xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
@@ -166,6 +167,22 @@ def _jsonl(p: Path) -> List[dict]:
 FUNDING_STOP_LATE_H = 1.5       # a funding-stopped leg still held this long after its stop was not cut
 
 
+def _is_retired_runner(mode: str, flags_dir: Optional[Path] = None) -> bool:
+    """True when `mode` is a retired stack runner that is not currently selected in state/testnet/runner.txt."""
+    if mode not in RETIRED_RUNNERS:
+        return False
+    try:
+        active = (Path(TESTNET_FLAGS if flags_dir is None else flags_dir) / "runner.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        active = ""
+    return active != mode
+
+
+def _is_skipped_fill(f: dict) -> bool:
+    from .desk.execution import is_venue_skip
+    return bool(f.get("skipped")) or is_venue_skip(f)
+
+
 def failed_detail(journal: Path, look_back: int = 48) -> str:
     """Which orders failed in the latest cycle, why, and for how many cycles in a row (SPX, 2026-11-13: a close with no testnet seller
     inside the price band failed every hour and the alert never said which order or why). Empty when the journal cannot be read."""
@@ -174,7 +191,8 @@ def failed_detail(journal: Path, look_back: int = 48) -> str:
     except (OSError, ValueError):
         return ""
     def failed(r):
-        return {f.get("coin"): str(f.get("error") or "") for f in (r.get("fills") or []) if isinstance(f, dict) and not f.get("ok")}
+        return {f.get("coin"): str(f.get("error") or "") for f in (r.get("fills") or [])
+                if isinstance(f, dict) and not f.get("ok") and not _is_skipped_fill(f)}
     rows = [r for r in rows if r.get("fills")]
     if not rows or not failed(rows[-1]):
         return ""
@@ -200,7 +218,7 @@ def stuck_closes_only(journal: Path, equity: float, share: float = STUCK_CLOSE_S
         last = next(json.loads(s) for s in reversed(Path(journal).read_text(encoding="utf-8").splitlines()) if s.strip())
     except (OSError, ValueError, StopIteration):
         return False
-    bad = [f for f in (last.get("fills") or []) if isinstance(f, dict) and not f.get("ok")]
+    bad = [f for f in (last.get("fills") or []) if isinstance(f, dict) and not f.get("ok") and not _is_skipped_fill(f)]
     orders = {o.get("coin"): o for o in (last.get("orders") or []) if isinstance(o, dict)}
     if not bad or equity <= 0:
         return False
@@ -879,17 +897,28 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
     for mode in ("paper",) + _runner_names.STACK_RUNNERS + ("testnet",):
         d = Path(exec_dir) / mode
+        retired = _is_retired_runner(mode)
         run = _json(d / "last_run.json")
         if not run:
             if mode == "paper":
                 bad.append("the paper runner has never run")
             elif mode.startswith("stack"):
-                lines.append(f"Runner {mode}: has not traded yet (waiting for its inputs, or not scheduled)")
+                if retired:
+                    lines.append(f"Runner {mode} (retired): not scheduled")
+                else:
+                    lines.append(f"Runner {mode}: has not traded yet (waiting for its inputs, or not scheduled)")
             continue
         age = _age_h(run.get("last_traded") or run.get("ran"), now)
-        if age is None:
+        if age is None and not retired:
             bad.append(f"{d / 'last_run.json'} has no readable 'ran' time (malformed or half-written), so the {mode} runner's age cannot be checked")
         risk = _json(d / "risk.json")
+        if retired:
+            lines.append(f"Runner {mode} (retired): last traded {_ago(age)}, latest cycle {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
+            if mode.startswith("stack"):
+                l, b = testnet_lines(mode, d, now)
+                lines += l
+                bad += b
+            continue
         lines.append(f"Runner {mode}: last traded {_ago(age)}, latest cycle {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
         if age is not None and age > RUNNER_STALE_H:
             bad.append(f"{mode} runner has not traded for {age:.0f} h")

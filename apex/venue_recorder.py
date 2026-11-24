@@ -39,6 +39,7 @@ import gzip
 import json
 import threading
 import time
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -46,6 +47,8 @@ from typing import Callable, Dict, List, Optional
 ROOT = Path("data/venues/funding")
 TIMEOUT_S = 6.0            # per HTTP call: a dead network is a few seconds a venue, not minutes (scripts/fund_tick.py adds a process limit on top)
 DEADLINE_S = 25.0          # all venues together; a venue still waiting at this point (a DNS lookup the socket timeout does not cover) is recorded as timed out
+RETRY_ATTEMPTS = 3         # bounded retries on transient socket resets (e.g. Windows WinError 10054 on Bybit/OKX/Binance)
+RETRY_BACKOFF_S = 0.5      # 0.5s, 1.0s exponential backoff (max 1.5s extra wait, well inside DEADLINE_S)
 BINANCE = "https://fapi.binance.com"
 BYBIT = "https://api.bybit.com"
 OKX = "https://www.okx.com"
@@ -56,22 +59,48 @@ Get = Callable[..., object]
 Post = Callable[..., object]
 
 
-def _get(url: str, params: Optional[dict] = None, timeout: float = TIMEOUT_S):
+def _is_transient_net_error(exc: BaseException) -> bool:
+    """True for transient transport/socket resets (ConnectionResetError 10054, TimeoutError, URLError, OSError); False for HTTP/SSL errors."""
     import requests
-    r = requests.get(url, params=params, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+    if isinstance(exc, (urllib.error.HTTPError, requests.HTTPError, requests.exceptions.SSLError)):
+        return False
+    return isinstance(exc, (ConnectionResetError, ConnectionError, TimeoutError, urllib.error.URLError, OSError,
+                            requests.ConnectionError, requests.Timeout))
 
 
-def _post(url: str, body: dict, timeout: float = TIMEOUT_S):
+def _get(url: str, params: Optional[dict] = None, timeout: float = TIMEOUT_S, *, attempts: int = RETRY_ATTEMPTS,
+         backoff_s: float = RETRY_BACKOFF_S, sleep: Callable[[float], None] = time.sleep):
+    import requests
+    tries = max(1, int(attempts))
+    for attempt in range(tries):
+        try:
+            with requests.get(url, params=params, timeout=timeout, headers={"Connection": "close"}) as r:
+                r.raise_for_status()
+                return r.json()
+        except Exception as exc:
+            if attempt + 1 >= tries or not _is_transient_net_error(exc):
+                raise
+            sleep(backoff_s * (2 ** attempt))
+
+
+def _post(url: str, body: dict, timeout: float = TIMEOUT_S, *, attempts: int = RETRY_ATTEMPTS,
+          backoff_s: float = RETRY_BACKOFF_S, sleep: Callable[[float], None] = time.sleep):
     import requests
     from . import ratelimit as rl
     is_hl = "hyperliquid" in (url or "")
-    if is_hl:
-        rl.acquire(rl.info_weight(body), "research", rl.bucket_for(url))
-    r = requests.post(url, json=body, timeout=timeout)
-    r.raise_for_status()
-    ans = r.json()
+    tries = max(1, int(attempts))
+    for attempt in range(tries):
+        if is_hl:
+            rl.acquire(rl.info_weight(body), "research", rl.bucket_for(url))
+        try:
+            with requests.post(url, json=body, timeout=timeout, headers={"Connection": "close"}) as r:
+                r.raise_for_status()
+                ans = r.json()
+            break
+        except Exception as exc:
+            if attempt + 1 >= tries or not _is_transient_net_error(exc):
+                raise
+            sleep(backoff_s * (2 ** attempt))
     if is_hl and isinstance(ans, list):
         extra = rl.items_weight(body, len(ans))
         if extra:

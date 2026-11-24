@@ -38,6 +38,8 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from .fsutil import write_durable
+
 STATE = Path("state/llm_desk")
 UNIVERSE = Path("data/universe")           # Binance daily: close, qvol, funding (apex/data/perp_universe.py)
 METRICS = Path("data/metrics")             # hourly Binance positioning, if cached: oi_usd (apex/data/metrics.py)
@@ -45,6 +47,7 @@ TOP_N = 10
 LOOKBACK = 30
 HORIZONS = (1, 3, 7)
 RECORD_FROM_H, RECORD_TO_H = 1, 4          # UTC hours in which today's calls may be recorded; after that the day is skipped, not made up later
+MAX_DATA_LAG_DAYS = 3                      # fail closed when universe data is stale (>3 days behind now) so stale snapshots never burn calls
 SHOCK_DAYS = 7
 MIN_CALLS = 60                             # per coin and horizon, directional and non-overlapping, before a cell can read as a verdict
 T_BAR = 2.0
@@ -156,10 +159,36 @@ class BadReply(ValueError):
     pass
 
 
+def _classify_error(err: str) -> str:
+    """Categorize a provider or reply failure for diagnostics and fail-fast handling (no secrets)."""
+    low = (err or "").lower()
+    if "http 402" in low or "insufficient_credits" in low or "billing account" in low or "payment required" in low:
+        return "billing"
+    if "http 401" in low or "http 403" in low or "invalid_api_key" in low or "unauthorized" in low or "forbidden" in low:
+        return "auth"
+    if "http 429" in low or "rate limit" in low or "too many requests" in low:
+        return "rate_limit"
+    if "badreply" in low:
+        return "bad_reply"
+    if "max_tokens" in low or "cut off" in low:
+        return "truncated"
+    if "network error" in low or "timeout" in low or "connection" in low:
+        return "network"
+    if "http 5" in low:
+        return "http_5xx"
+    return "other"
+
+
 def validate(text: str) -> dict:
-    """The call in a reply, or BadReply. Exactly one JSON object (one code fence around it is tolerated), exactly the three keys, call one of
-    long, short or flat in lower case, confidence a real number in [0, 1] and not a boolean, reason a non-empty single line of at most 200 characters."""
-    t = (text or "").strip()
+    """The call in a reply, or BadReply. Exactly one JSON object (optional leading closed <think>...</think> block and one code fence around
+    the JSON are tolerated), exactly the three keys, call one of long, short or flat in lower case, confidence a real number in [0, 1] and not
+    a boolean, reason a non-empty single line of at most 200 characters."""
+    if not isinstance(text, str):
+        raise BadReply("reply text must be a string")
+    t = text.lstrip("\ufeff").strip()
+    think = re.match(r"^(?:<think>.*?</think>\s*)+", t, re.S)
+    if think:
+        t = t[think.end():].strip()
     m = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", t, re.S)
     if m:
         t = m.group(1)
@@ -170,7 +199,7 @@ def validate(text: str) -> dict:
     if not isinstance(obj, dict) or set(obj) != KEYS:
         raise BadReply("keys must be exactly call, confidence, reason")
     call, conf, reason = obj["call"], obj["confidence"], obj["reason"]
-    if call not in VIEWS:
+    if not isinstance(call, str) or call not in VIEWS:
         raise BadReply("call must be long, short or flat")
     if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not math.isfinite(conf) or not 0 <= conf <= 1:
         raise BadReply("confidence must be a number from 0 to 1")
@@ -214,7 +243,7 @@ def append(state: Path, row: dict) -> dict:
         prev = _line_hash(lines[-1]) if lines else ""
     row = {**row, "prev": prev}
     with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
+        f.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n")
     return row
 
 
@@ -238,11 +267,15 @@ def enabled(state: Path = STATE) -> bool:
 def record_day(client, data: Dict[str, pd.DataFrame], now: Optional[pd.Timestamp] = None, state: Path = STATE, shocks_fn: Optional[Callable] = None,
                model: str = "") -> dict:
     """One call per top coin for the last finished day, appended before any outcome exists. Idempotent for a day: a coin already recorded
-    (valid or invalid) for that day is not asked again."""
+    (valid or invalid) for that day is not asked again. Fails closed on stale universe data (>MAX_DATA_LAG_DAYS behind now) and stops
+    immediately on provider-wide billing/auth errors (HTTP 401/402/403) instead of writing 10 invalid rows."""
     now = now if now is not None else _clock()
     asof = last_complete_day(data, now)
     if asof is None:
         return {"status": "no data"}
+    lag_days = int((now.normalize() - asof).days)
+    if lag_days > MAX_DATA_LAG_DAYS:
+        return {"status": "stale data", "asof": str(asof.date()), "lag_days": lag_days}
     coins = top_coins(data, asof)
     done = {(r["symbol"], r["asof"]) for r in _read(state) if r.get("symbol")}
     made, invalid = 0, 0
@@ -251,16 +284,28 @@ def record_day(client, data: Dict[str, pd.DataFrame], now: Optional[pd.Timestamp
         if key in done:
             continue
         d = data[s]
+        entry_close = float(d.loc[asof, "close"])
+        if not math.isfinite(entry_close) or entry_close <= 0:
+            continue
         brief = build_brief(s, d, asof, now, shocks_fn)
         row = {"symbol": s, "coin": base_name(s), "asof": str(asof.date()), "recorded_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-               "entry_close": float(d.loc[asof, "close"]), "brief_sha": hashlib.sha256(brief.encode()).hexdigest()[:16], "brief": brief}
+               "entry_close": entry_close, "brief_sha": hashlib.sha256(brief.encode()).hexdigest()[:16], "brief": brief}
         try:
             reply = client.complete(SYSTEM, brief)
-            call = validate(reply.text)
+            text = getattr(reply, "text", None)
+            if not isinstance(text, str):
+                raise BadReply("reply missing text")
+            call = validate(text)
             row.update(status="ok", model=getattr(reply, "model", model) or model, **call, control=control_view(s, row["asof"], call["call"]))
             made += 1
-        except Exception as e:                                 # a network error and a bad reply are the same: recorded, not retried today
-            row.update(status="invalid", error=f"{type(e).__name__}: {str(e)[:160]}", model=model)
+        except Exception as e:
+            err_msg = f"{type(e).__name__}: {str(e)[:160]}"
+            kind = _classify_error(err_msg)
+            if kind in ("billing", "auth"):
+                # Provider-wide account error (e.g. HTTP 402 insufficient_credits): fail closed immediately without poisoning calls.jsonl
+                return {"status": "provider_error", "error_kind": kind, "error": err_msg, "asof": str(asof.date()),
+                        "calls": made, "invalid": invalid, "coins": len(coins)}
+            row.update(status="invalid", error_kind=kind, error=err_msg, model=model)
             invalid += 1
         append(state, row)
     return {"status": "recorded", "asof": str(asof.date()), "calls": made, "invalid": invalid, "coins": len(coins)}
@@ -308,13 +353,20 @@ def score(state: Path = STATE, data: Optional[Dict[str, pd.DataFrame]] = None, w
                           "model_bp": float(a[:, 0].mean() * 1e4) if len(a) else 0.0, "model_net_bp": float(a[:, 0].mean() * 1e4 - COST_BP) if len(a) else 0.0,
                           "control_bp": float(a[:, 1].mean() * 1e4) if len(a) else 0.0, "paired_bp": float(diff.mean() * 1e4) if len(a) else 0.0, "t": t,
                           "clears": bool(len(a) >= MIN_CALLS and diff.mean() > 0 and t >= T_BAR)})
-    n_all = len(_read(state))
-    out = {"scored": str(_clock()), "records": n_all, "invalid": sum(1 for r in _read(state) if r.get("status") == "invalid"), "chain_ok": chain_ok(state),
+    all_rows = _read(state)
+    invalid_rows = [r for r in all_rows if r.get("status") == "invalid"]
+    invalid_reasons: Dict[str, int] = {}
+    for r in invalid_rows:
+        k = r.get("error_kind") or _classify_error(str(r.get("error") or ""))
+        invalid_reasons[k] = invalid_reasons.get(k, 0) + 1
+    out = {"scored": str(_clock()), "records": len(all_rows), "invalid": len(invalid_rows),
+           "invalid_reasons": invalid_reasons,
+           **({"last_invalid_error": str(invalid_rows[-1].get("error") or "")[:160]} if invalid_rows else {}),
+           "chain_ok": chain_ok(state),
            "bar": f"paired mean above 0 and t >= {T_BAR} after {MIN_CALLS} directional calls per coin and horizon", "cells": cells,
            "cells_clearing": sum(c["clears"] for c in cells), "cells_total": len(cells)}
     if write:
-        Path(state).mkdir(parents=True, exist_ok=True)
-        (Path(state) / "summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+        write_durable(Path(state) / "summary.json", json.dumps(out, indent=1, allow_nan=False), backup=False)
     return out
 
 
@@ -356,8 +408,16 @@ def status_line(state: Path = STATE) -> str:
     if not enabled(state):
         return "LLM desk call: off. `python -m apex.llm_desk enable` turns it on." if rows else ""
     ok = [r for r in rows if r.get("status") == "ok"]
+    inv = [r for r in rows if r.get("status") != "ok"]
     days = len({r["asof"] for r in ok})
-    return f"LLM desk call: {len(ok)} calls over {days} days recorded, {len(rows) - len(ok)} invalid; forward only, scored against a random call, never traded."
+    detail = ""
+    if inv:
+        counts: Dict[str, int] = {}
+        for r in inv:
+            k = r.get("error_kind") or _classify_error(str(r.get("error") or ""))
+            counts[k] = counts.get(k, 0) + 1
+        detail = " (" + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))) + ")"
+    return f"LLM desk call: {len(ok)} calls over {days} days recorded, {len(inv)} invalid{detail}; forward only, scored against a random call, never traded."
 
 
 # ------------------------------------------------------------------------------------------------ the daily step
@@ -385,8 +445,13 @@ def tick(state: Path = STATE, now: Optional[pd.Timestamp] = None, data: Optional
                 return {"status": "no key"}
             client = AbliterationClient(key, temperature=0.2, max_tokens=MAX_TOKENS)
         lock = Path(state) / "running.txt"
-        if lock.exists() and (now - pd.Timestamp(lock.read_text(encoding="utf-8").strip())) < pd.Timedelta(hours=LOCK_H):
-            return {"status": "running"}                       # two copies would ask the same coins twice
+        if lock.exists():
+            try:
+                lock_ts = pd.Timestamp(lock.read_text(encoding="utf-8").strip())
+                if pd.notna(lock_ts) and (now - lock_ts) < pd.Timedelta(hours=LOCK_H):
+                    return {"status": "running"}                       # two copies would ask the same coins twice
+            except (OSError, ValueError, TypeError):
+                pass
         lock.parent.mkdir(parents=True, exist_ok=True)
         lock.write_text(str(now), encoding="utf-8")
         try:
