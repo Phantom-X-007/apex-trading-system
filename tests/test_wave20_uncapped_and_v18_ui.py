@@ -64,16 +64,19 @@ def _run_node(script: str, tmp_path: Path, payload: dict | None = None) -> dict:
 # ---------------------------------------------------------------------------
 def test_wave20_engine_defaults_and_safety_boundaries():
     cfg = GM.GrandMainStackConfig()
-    assert GM.ENGINE_VERSION == "20.0.0"
+    assert GM.ENGINE_VERSION == "21.0.0"
     assert GM.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
     assert GM.LIVE_ORDER_CAPABLE is False
     assert GM.FEE_SCHEDULE_VERIFIED is False
     assert GM.ADVISORY_ONLY is True
 
-    # Profit-uncapping defaults
+    # Wave 21 profit-uncapping + hysteresis anti-whipsaw defaults
     assert cfg.use_bandit_router is False
-    assert cfg.rebal_cadence_days == 1
-    assert cfg.rebal_deadband == pytest.approx(0.05)
+    assert cfg.use_hysteresis_gate is True
+    assert cfg.rebal_cadence_days == 5
+    assert cfg.rebal_deadband == pytest.approx(0.08)
+    assert cfg.max_analytical_l2mm_vol_scale == pytest.approx(1.5)
+    assert cfg.max_analytical_l2mm_weight == pytest.approx(0.08)
     assert cfg.collateral_min_idle_floor == pytest.approx(0.005)
     assert cfg.collateral_max_venue_share == pytest.approx(0.75)
 
@@ -95,7 +98,7 @@ def test_wave20_study_ablation_hygiene_conservation_and_lookahead():
     # Strict RFC-8259 JSON serialization
     json.dumps(summary, allow_nan=False)
 
-    assert summary["engine_version"] == "20.0.0"
+    assert summary["engine_version"] == "21.0.0"
     assert summary["execution_mode"] == "PAPER_SHADOW_ONLY"
     assert summary["live_order_capable"] is False
 
@@ -661,6 +664,14 @@ def test_codex_r1_w19_ablation_uses_legacy_50_50_blend_and_quarantined_zero_pnl(
             venue_mode=GM.VENUE_MODE_SEPARATE,
             starting_capital_usd=Decimal("200000.00"),
             use_bandit_router=True,
+            use_sharpe_tilt=False,
+            use_hysteresis_gate=False,
+            cold_sharpe_cutoff=0.35,
+            min_causal_t_stat=1.25,
+            min_sr90_gate=0.15,
+            top_k_sleeves=16,
+            max_analytical_l2mm_vol_scale=3.5,
+            max_analytical_l2mm_weight=0.14,
             rebal_cadence_days=7,
             rebal_deadband=0.20,
             collateral_min_idle_floor=0.04,
