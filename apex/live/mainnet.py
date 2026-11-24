@@ -1710,7 +1710,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if not disarm(why_short, expected_arm=a):
             return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         if keep_stops and left:
-            xs.remember(STATE, told="disarmed")  # only after CAS disarm succeeds, never mutating a newer arm's bookkeeping
+            with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
+                if armed() is None:
+                    xs.remember(STATE, told="disarmed")  # only while still disarmed under lock, never mutating a newer arm's bookkeeping
         _alert(f"APEX MAINNET DISARMED: {why_label}. Nothing manages the real account now: open it and check its positions.{flat_note}{left}")
         return {"status": "disarmed", "reason": why_label}
 
@@ -1858,7 +1860,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                 rem_left = _stops_left(xs.status(STATE)) if keep_end else _stops_before_disarm(env, cfg, now, exchange, expected_arm=a)
                 if disarm(cap_mismatch_reason, expected_arm=a):
                     if rem_left and keep_end:
-                        xs.remember(STATE, told="disarmed")
+                        with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
+                            if armed() is None:
+                                xs.remember(STATE, told="disarmed")
                     did_flat = isinstance(out, dict) and out.get("status") == "flattened"
                     prefix = "APEX MAINNET DISARMED after FLATTEN pass" if did_flat else "APEX MAINNET DISARMED (cap mismatch; no openings allowed)"
                     _alert(f"{prefix}: {cap_mismatch_reason}.{rem_left}")
@@ -2423,12 +2427,14 @@ def _stops_before_disarm(env: Mapping[str, str], cfg: dict, now: pd.Timestamp, e
             why="disarm",
         )
         if expected_arm is not None:
-            cur1 = armed()
-            if not cur1 or _arm_token(cur1) != _arm_token(expected_arm):
-                return ""
-            if res.get("error") and not res.get("resting"):
-                res = {**res, "resting": xs.status(STATE).get("resting") or {}}
-            xs._record(STATE, res)
+            from . import stack_exec as se
+            with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
+                cur1 = armed()
+                if not cur1 or _arm_token(cur1) != _arm_token(expected_arm):
+                    return ""
+                if res.get("error") and not res.get("resting"):
+                    res = {**res, "resting": xs.status(STATE).get("resting") or {}}
+                xs._record(STATE, res)
         return _stops_left(res)
     except Exception:                                # nothing here may stop the disarm
         if expected_arm is not None:
