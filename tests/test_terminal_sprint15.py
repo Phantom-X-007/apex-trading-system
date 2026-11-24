@@ -55,14 +55,15 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Presenter") -> st
 
 
 def test_sprint15_version_assets_and_sw_v15(server):
-    assert S.VERSION == "18.1.0"
+    maj, mn = S.VERSION.split(".")[:2]
+    assert int(maj) >= 19
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "18.1.0"
+    assert code == 200 and json.loads(body)["version"] == S.VERSION
 
     code, html_bytes, h = _req(server, "/", headers=CK)
     assert code == 200 and h["Content-Type"].startswith("text/html")
     html = html_bytes.decode("utf-8")
-    assert "v18.1.0" in html
+    assert f"v{S.VERSION}" in html
     assert re.search(r'src="/v2/arsenal_viz\.js\?v=\d+"', html)
 
     sc, raw, hdrs = _req(server, "/v2/arsenal_viz.js?v=1")
@@ -70,7 +71,7 @@ def test_sprint15_version_assets_and_sw_v15(server):
     assert "immutable" in hdrs["Cache-Control"] and b"ApexArsenal" in raw
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v18-2";' in sw
+    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
     assert "arsenal_viz" in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 

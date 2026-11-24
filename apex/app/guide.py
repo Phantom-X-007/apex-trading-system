@@ -212,7 +212,7 @@ for _k, _t in _V.items():
 
 # ------------------------------------------------------------------------------------------------ stacks
 S: Dict[str, dict] = {
-    "stack_combo": {"plain": "The best combined stack: everything that has held up, plus the owner's picks, managed every day by the dynamic allocator. This is what the testnet account runs now and what real money will run.",
+    "stack_combo": {"plain": "The best combined stack: everything that has held up, plus the owner's picks, managed every day by the dynamic allocator. It is the dynamic-combined challenger, scored beside stack_core, which is the stack the testnet account and the mainnet configuration run now.",
                     "how": ["18 strategies in five families: carry (binance_carry, hype_carry, the carry dial core_turbo_30), events (token unlocks, the weekend fade), trend (ts_trend, bayes_band, two chassis rules, the owner's picks, four lab rules on the bench), machine learning (xs_ml_net) and macro.",
                             "Each strategy proposes positions; they are added coin by coin into one book, so opposite views cancel and only the net is traded.",
                             "Shares are half fixed (stack_best's weights) and half set daily by stack_dyn's allocator from each strategy's own live record.",
@@ -252,7 +252,7 @@ S: Dict[str, dict] = {
                     "how": ["The three teams at their backtest weights, rebalanced on paper."], "why": "The plain comparison for the Fund.", "risk": "Paper only."},
 }
 
-ROLE = {"stack_combo": "live"}
+ROLE = {"stack_core": "live", "stack_combo": "challenger"}
 
 
 def strategy(name: str, kind: str = "", tested: str = "", where: str = "") -> Optional[dict]:
@@ -274,7 +274,7 @@ def stack(name: str) -> Optional[dict]:
 OVERVIEW: List[List[str]] = [
     ["Strategy", "One trading idea with its own rules, e.g. collect funding, or bet against weekend moves. Each is scored on its own every day, whether or not it trades."],
     ["Stack", "A bundle of strategies traded as one account. Their positions are added coin by coin, so opposite views cancel and only the net is traded."],
-    ["The live stack", "stack_combo: what the testnet account runs now and what real money will run. Every other stack is on paper, for comparison."],
+    ["The live stack", "stack_core: the stack the testnet account runs now and the one the mainnet configuration is set to (carry at 3x, the HYPE hedge, the weekend fade and bayes_band). stack_combo is the dynamic-combined challenger scored beside it. Every other stack is on paper, for comparison."],
     ["Share", "How much of a strategy the stack holds. 1.00 is its normal size, 0.12 is 12 % of equity for the small trend rules, 0 means on the bench. The carry dial is shown as 1x to 3x."],
     ["Dynamic allocator", "Every day it cuts any strategy down 10 % from its peak (out for 28 days), tilts shares towards the better live records after 28 days, and admits bench strategies that earn it. On real money a new admission waits for your approval."],
     ["Forward record", "Results since the strategy started being scored live, after its backtest. One to three weeks says little; verdicts come at 12 or 26 weeks."],

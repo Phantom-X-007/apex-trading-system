@@ -516,9 +516,18 @@ const ctrl2 = AC.renderRiskGaugeDial(c2, {
   margin_util_pct: 26.0,
   var_95_pct: 1.75,
   var_99_pct: 3.25,
+  crises: [
+    { label: "Black Thursday", dd_pct: -8.2 },
+    { label: "LUNA", dd_pct: -6.4 },
+    { label: "FTX", dd_pct: -5.1 },
+    { label: "Yen Carry", dd_pct: -3.8 },
+    { label: "HL ADL", dd_pct: -4.2 },
+  ],
 });
 ctrl2.setHover({ x: 400, y: 150 });
 ctrl2.destroy();
+const c2NoCrises = makeMockCanvas(680, 310);
+AC.renderRiskGaugeDial(c2NoCrises, { gross: 1.45, margin_util_pct: 26.0 }).destroy();
 const c2Empty = makeMockCanvas(680, 310);
 AC.renderRiskGaugeDial(c2Empty, {}).destroy();
 

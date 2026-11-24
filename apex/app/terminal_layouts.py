@@ -1156,23 +1156,113 @@ def evaluate_alert_rules(
     }
 
 
+# --------------------------------------------------------------------------- 4. Audience Panel Modes (v19)
+# A panel mode chooses which panels the Cockpit leads with for an audience. It is a pure presentation filter:
+# it never grants control, never changes what trades, and is independent of the WORKSPACE_PRESETS contract.
+PANEL_MODE_IDS: Tuple[str, ...] = ("founder", "investor", "operator")
+DEFAULT_PANEL_MODE = "founder"
+VIEWER_PANEL_MODE = "investor"
+
+PANEL_MODES: Dict[str, Dict[str, Any]] = {
+    "founder": {
+        "id": "founder",
+        "label": "Founder",
+        "audience": "Owner / founder",
+        "summary": (
+            "Everything in one place: the Best Stack hero with its real equity curve, the honest 5-second brief, "
+            "venue connectivity layers, accounting waterfall and what needs your approval."
+        ),
+        "lead_panels": [
+            "grand_main_hero",
+            "equity_curve",
+            "desk_brief",
+            "venue_constellation",
+            "accounting_waterfall",
+            "approvals",
+        ],
+        "default_workspace": "executive",
+        "owner_only": True,
+        "read_only": False,
+    },
+    "investor": {
+        "id": "investor",
+        "label": "Investor",
+        "audience": "LPs, allocators & read-only viewers",
+        "summary": (
+            "Read-only evidence view: real equity curve, cost-stress ladder, 7-crisis stress, capacity, DSR / PBO "
+            "and provenance tiers. No controls, no account identifiers, no owner caps."
+        ),
+        "lead_panels": [
+            "equity_curve",
+            "verified_study",
+            "cost_stress_ladder",
+            "seven_crisis_stress",
+            "aum_capacity",
+            "provenance_tiers",
+        ],
+        "default_workspace": "family_office_lp",
+        "owner_only": False,
+        "read_only": True,
+    },
+    "operator": {
+        "id": "operator",
+        "label": "Operator",
+        "audience": "Desk operator / risk officer",
+        "summary": (
+            "Run-the-desk view: feed freshness (STALE flags), forward engines, live target sleeves, venue split, "
+            "kill-switch state and reconciliation health."
+        ),
+        "lead_panels": [
+            "feed_freshness",
+            "forward_engines",
+            "live_target_sleeves",
+            "venue_split",
+            "kill_switches",
+            "sleeve_hygiene",
+        ],
+        "default_workspace": "risk_officer",
+        "owner_only": True,
+        "read_only": False,
+    },
+}
+
+
+def list_panel_modes(role: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Return deep copies of the panel modes allowed for ``role`` (viewers: ``investor`` only)."""
+    ro = _is_read_only_role(role)
+    allowed = (VIEWER_PANEL_MODE,) if ro else PANEL_MODE_IDS
+    out: List[Dict[str, Any]] = []
+    for mid in allowed:
+        item = copy.deepcopy(PANEL_MODES[mid])
+        if ro:
+            item["read_only"] = True
+        out.append(item)
+    return out
+
+
 def build_terminal_ux_payload(role: Optional[str] = "owner") -> Dict[str, Any]:
-    """Return a unified JSON-safe UX bundle (workspaces, glossary, alert types) for APEX Terminal."""
+    """Return a unified JSON-safe UX bundle (workspaces, panel modes, glossary, alert types) for APEX Terminal."""
     ro = _is_read_only_role(role)
     return {
         "default_workspace": "family_office_lp" if ro else DEFAULT_WORKSPACE,
         "read_only": ro,
         "workspaces": list_workspace_presets(role=role),
+        "panel_modes": list_panel_modes(role=role),
+        "default_mode": VIEWER_PANEL_MODE if ro else DEFAULT_PANEL_MODE,
         "glossary": list_glossary(),
         "alert_types": list(SUPPORTED_ALERT_TYPES),
     }
 
 
 __all__ = [
+    "DEFAULT_PANEL_MODE",
     "DEFAULT_WORKSPACE",
     "GLOSSARY",
+    "PANEL_MODES",
+    "PANEL_MODE_IDS",
     "REQUIRED_GLOSSARY_IDS",
     "SUPPORTED_ALERT_TYPES",
+    "VIEWER_PANEL_MODE",
     "WORKSPACE_PRESETS",
     "WORKSPACE_PRESET_IDS",
     "build_terminal_ux_payload",
@@ -1180,5 +1270,6 @@ __all__ = [
     "get_glossary_entry",
     "get_workspace_preset",
     "list_glossary",
+    "list_panel_modes",
     "list_workspace_presets",
 ]

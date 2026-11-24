@@ -1028,46 +1028,97 @@ def build_regime_dna_payload(
 
 
 # --------------------------------------------------------------------------- 3. Plain-English Brief
+# Display ceiling for annualized carry; readings beyond it are clamped AND flagged (never presented as yield).
+CARRY_DISPLAY_CEILING_PCT = 500.0
+# Annualized carry above this magnitude is an annualized short-window funding spike, not a sustainable yield.
+CARRY_PLAUSIBLE_MAX_PCT = 100.0
+# docs/GROUND_TRUTH.md "high Sharpe is a bug until proven": headline Sharpe >= 3.0 is unverified without DSR/PBO.
+HIGH_SHARPE_UNVERIFIED = 3.0
+# Thin-sample floor (benchmark certifier CONDITIONAL cap below 30 bars).
+MIN_SHARPE_WINDOW_DAYS = 30
+# Any data-quality flag caps the health score below the "A" band (no A/A+ on clamped or unverified inputs).
+FLAGGED_SCORE_CAP = 79
+UNMEASURED_BOOK = "UNMEASURED"
+
+
+def _brief_text(val: Any, max_len: int = 120) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = " ".join(val.split())
+    return s[:max_len] if s else None
+
+
 def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     """Transform technical portfolio/risk telemetry into a 5-second plain-English brief.
 
     Accepts ``gross``, ``net``, ``margin_util``, ``carry_ann_pct``, ``max_dd_pct``,
     ``sharpe``, ``halt_state``, and ``crash_exit_pct`` (plus common aliases) and
     returns a structured JSON-safe dict with ``headline``, ``health_grade``
-    (``A+`` / ``A`` / ``B`` / ``C`` / ``D``), ``bullets``, and ``next_action``.
+    (``A+`` / ``A`` / ``B`` / ``C`` / ``D``, or ``N/A`` for an unmeasured book), ``bullets``, and ``next_action``.
+
+    Honest-telemetry mode (v19): when the snapshot carries ``book_status`` the narrator never substitutes ``0.0``
+    for an absent gauge. Missing gross / net / margin / drawdown / carry are reported as *not measured*, earn no
+    score bonus, and are listed in ``metrics.unmeasured``. ``book_status == "UNMEASURED"`` (no active book) yields
+    ``health_grade = "N/A"`` and ``health_score = None``. In every mode, carry beyond the +/-500 % display ceiling
+    is flagged as clamped, carry beyond +/-100 % is flagged as a short-window outlier, and Sharpe >= 3.0 or measured
+    over fewer than 30 days is flagged as unverified; any flag removes the matching bonus and caps the score at 79.
     """
     snap = snapshot if isinstance(snapshot, Mapping) else {}
 
-    gross = _finite_float(snap.get("gross", snap.get("gross_leverage", snap.get("leverage"))))
-    gross = 0.0 if gross is None else max(0.0, gross)
+    book_status = _brief_text(snap.get("book_status"), 48)
+    book_status = book_status.upper() if book_status else None
+    honest = book_status is not None
+    book_label = _brief_text(snap.get("book_label"), 140)
+    regime = _brief_text(snap.get("regime"), 48)
+    carry_source = _brief_text(snap.get("carry_source"), 120)
+    record_source = _brief_text(snap.get("record_source"), 96)
+    unmeasured: List[str] = []
 
-    net = _finite_float(snap.get("net", snap.get("net_exposure", snap.get("net_leverage"))))
-    net = 0.0 if net is None else net
+    gross_v = _finite_float(snap.get("gross", snap.get("gross_leverage", snap.get("leverage"))))
+    gross_measured = gross_v is not None
+    gross = 0.0 if gross_v is None else max(0.0, gross_v)
 
+    net_v = _finite_float(snap.get("net", snap.get("net_exposure", snap.get("net_leverage"))))
+    net_measured = net_v is not None
+    net = 0.0 if net_v is None else net_v
+
+    margin_measured = True
     if "margin_util_pct" in snap and _finite_float(snap.get("margin_util_pct")) is not None:
         margin_util_pct = _clamp(_finite_float(snap.get("margin_util_pct")) or 0.0, 0.0, 100.0)
     else:
         raw_mu = _finite_float(snap.get("margin_util", snap.get("margin_ratio")))
         if raw_mu is None:
             margin_util_pct = 0.0
+            margin_measured = False
         elif 0.0 <= raw_mu <= 1.0:
             margin_util_pct = raw_mu * 100.0
         else:
             margin_util_pct = _clamp(raw_mu, 0.0, 100.0)
 
-    carry_ann_pct = _finite_float(snap.get("carry_ann_pct", snap.get("carry_apr", snap.get("funding_ann_pct"))))
-    if carry_ann_pct is None and "carry_ann" in snap:
-        carry_ann_pct = _norm_pct_value(snap.get("carry_ann"), assume_fraction_below_one=True)
-    carry_ann_pct = 0.0 if carry_ann_pct is None else _clamp(carry_ann_pct, -500.0, 500.0)
+    carry_raw = _finite_float(snap.get("carry_ann_pct", snap.get("carry_apr", snap.get("funding_ann_pct"))))
+    if carry_raw is None and "carry_ann" in snap:
+        carry_raw = _norm_pct_value(snap.get("carry_ann"), assume_fraction_below_one=True)
+    carry_measured = carry_raw is not None
+    carry_ann_pct = 0.0 if carry_raw is None else _clamp(carry_raw, -CARRY_DISPLAY_CEILING_PCT, CARRY_DISPLAY_CEILING_PCT)
+    carry_clamped = carry_raw is not None and abs(carry_raw) > CARRY_DISPLAY_CEILING_PCT
+    carry_outlier = carry_raw is not None and abs(carry_raw) > CARRY_PLAUSIBLE_MAX_PCT
 
     raw_dd = _finite_float(snap.get("max_dd_pct"))
     if raw_dd is None and "max_dd" in snap:
         raw_dd = _norm_pct_value(snap.get("max_dd"), assume_fraction_below_one=True)
+    dd_measured = raw_dd is not None
     max_dd_pct = 0.0 if raw_dd is None else _clamp(abs(raw_dd), 0.0, 100.0)
 
-    sharpe = _finite_float(snap.get("sharpe"))
-    if sharpe is not None:
-        sharpe = _clamp(sharpe, -20.0, 20.0)
+    sharpe_raw = _finite_float(snap.get("sharpe"))
+    sharpe = _clamp(sharpe_raw, -20.0, 20.0) if sharpe_raw is not None else None
+    win_v = _finite_float(snap.get("sharpe_window_days", snap.get("history_days")))
+    sharpe_window_days = int(win_v) if (win_v is not None and win_v >= 0.0) else None
+    sharpe_short_window = (
+        sharpe is not None and sharpe_window_days is not None and sharpe_window_days < MIN_SHARPE_WINDOW_DAYS
+    )
+    sharpe_high = sharpe is not None and sharpe >= HIGH_SHARPE_UNVERIFIED
+    sharpe_clamped = sharpe_raw is not None and abs(sharpe_raw) > 20.0
+    sharpe_unverified = sharpe_short_window or sharpe_high or sharpe_clamped
 
     raw_crash = _finite_float(snap.get("crash_exit_pct", snap.get("crash_exit")))
     if raw_crash is None:
@@ -1079,50 +1130,85 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
 
     halted, halt_label = _is_halted(snap.get("halt_state", snap.get("halted")))
 
+    if honest:
+        for name, ok in (
+            ("gross", gross_measured),
+            ("net", net_measured),
+            ("margin_util_pct", margin_measured),
+            ("carry_ann_pct", carry_measured),
+            ("max_dd_pct", dd_measured),
+            ("sharpe", sharpe is not None),
+        ):
+            if not ok:
+                unmeasured.append(name)
+
+    flags: List[str] = []
+    if carry_clamped:
+        flags.append("CARRY_CLAMPED_AT_DISPLAY_CEILING")
+    elif carry_outlier:
+        flags.append("CARRY_SHORT_WINDOW_OUTLIER")
+    if sharpe_clamped:
+        flags.append("SHARPE_CLAMPED")
+    if sharpe_high:
+        flags.append("SHARPE_UNVERIFIED_HIGH_SHARPE_IS_A_BUG")
+    if sharpe_short_window:
+        flags.append("SHARPE_SHORT_WINDOW")
+
+    # In honest mode an absent gauge earns no bonus and no penalty (it is not silently treated as "perfect").
+    use_margin = margin_measured or not honest
+    use_dd = dd_measured or not honest
+    use_gross = gross_measured or not honest
+    use_net = net_measured or not honest
+    use_carry = carry_measured or not honest
+
     # --- Deterministic institutional scoring (0..100) ---
     score = 88.0
 
     # Margin utilization buffer
-    if margin_util_pct < 30.0:
-        score += 5.0
-    elif margin_util_pct < 55.0:
-        score += 0.0
-    elif margin_util_pct < 75.0:
-        score -= 16.0
-    else:
-        score -= 38.0
+    if use_margin:
+        if margin_util_pct < 30.0:
+            score += 5.0
+        elif margin_util_pct < 55.0:
+            score += 0.0
+        elif margin_util_pct < 75.0:
+            score -= 16.0
+        else:
+            score -= 38.0
 
     # Drawdown discipline
-    if max_dd_pct <= 5.0:
-        score += 5.0
-    elif max_dd_pct <= 10.0:
-        score -= 6.0
-    elif max_dd_pct <= 18.0:
-        score -= 22.0
-    else:
-        score -= 42.0
+    if use_dd:
+        if max_dd_pct <= 5.0:
+            score += 5.0
+        elif max_dd_pct <= 10.0:
+            score -= 6.0
+        elif max_dd_pct <= 18.0:
+            score -= 22.0
+        else:
+            score -= 42.0
 
     # Gross leverage discipline
-    if gross <= 2.0:
-        score += 3.0
-    elif gross <= 3.5:
-        score -= 7.0
-    elif gross <= 5.0:
-        score -= 20.0
-    else:
-        score -= 34.0
+    if use_gross:
+        if gross <= 2.0:
+            score += 3.0
+        elif gross <= 3.5:
+            score -= 7.0
+        elif gross <= 5.0:
+            score -= 20.0
+        else:
+            score -= 34.0
 
     # Net directional concentration
     abs_net = abs(net)
-    if abs_net <= 0.20:
-        score += 2.0
-    elif abs_net <= 0.50:
-        score -= 5.0
-    else:
-        score -= 14.0
+    if use_net:
+        if abs_net <= 0.20:
+            score += 2.0
+        elif abs_net <= 0.50:
+            score -= 5.0
+        else:
+            score -= 14.0
 
-    # Risk-adjusted return consistency (Sharpe)
-    if sharpe is not None:
+    # Risk-adjusted return consistency (Sharpe) — unverified Sharpe earns no bonus
+    if sharpe is not None and not sharpe_unverified:
         if sharpe >= 1.8:
             score += 6.0
         elif sharpe >= 1.0:
@@ -1132,11 +1218,12 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         else:
             score -= 16.0
 
-    # Carry tailwind vs funding drag
-    if carry_ann_pct >= 8.0:
-        score += 3.0
-    elif carry_ann_pct < 0.0:
-        score -= 10.0
+    # Carry tailwind vs funding drag — clamped / outlier carry earns no bonus
+    if use_carry:
+        if carry_ann_pct >= 8.0 and not carry_outlier:
+            score += 3.0
+        elif carry_ann_pct < 0.0:
+            score -= 10.0
 
     # Active crash exit / defensive de-risking
     if crash_exit_pct >= 50.0:
@@ -1144,12 +1231,20 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
     elif crash_exit_pct >= 20.0:
         score -= 8.0
 
-    health_score = int(round(_clamp(score, 0.0, 100.0)))
+    health_score: Optional[int] = int(round(_clamp(score, 0.0, 100.0)))
+    if flags and health_score is not None:
+        health_score = min(health_score, FLAGGED_SCORE_CAP)
+
+    book_unmeasured = book_status == UNMEASURED_BOOK
 
     if halted:
-        health_score = min(health_score, 25)
+        health_score = min(health_score or 0, 25)
         grade = "D"
         tone = "bad"
+    elif book_unmeasured:
+        health_score = None
+        grade = "N/A"
+        tone = "info"
     elif health_score >= 92:
         grade = "A+"
         tone = "ok"
@@ -1171,6 +1266,11 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         headline = (
             f"Trading is paused ({halt_label}) to protect capital; no new risk-increasing "
             f"orders can fire until cleared."
+        )
+    elif book_unmeasured:
+        headline = (
+            "No active book is loaded, so leverage, margin and drawdown are unmeasured and no health "
+            "grade is issued."
         )
     elif grade == "A+":
         headline = (
@@ -1197,13 +1297,27 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
             "Critical risk stress detected — tighten exposure immediately and verify exchange "
             "protective stops."
         )
+    if flags and not halted and not book_unmeasured:
+        headline += " Some readings are flagged as clamped or unverified, so the grade is capped."
 
     # --- Crisp 1-Sentence Plain-English Bullets ---
     bullets: List[str] = []
+    book_suffix = f" ({book_label})" if book_label else ""
 
     # 1. Exposure & Market Neutrality
     net_pct = net * 100.0 if abs(net) <= 2.0 else net
-    if gross < 0.05:
+    if honest and not gross_measured:
+        bullets.append(
+            "Gross leverage is not measured because no active book is loaded, so no exposure claim is made."
+            if book_unmeasured
+            else "Gross leverage is not measured for this book, so no exposure claim is made."
+        )
+    elif honest and not net_measured:
+        bullets.append(
+            f"Positions total {gross:.2f}x gross leverage{book_suffix}; net directional exposure is not "
+            f"measured for this book."
+        )
+    elif gross < 0.05:
         bullets.append(
             "The book is flat in cash right now (0.00x leverage), carrying zero active market risk."
         )
@@ -1225,7 +1339,12 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
 
     # 2. Margin Buffer
     free_buffer = max(0.0, 100.0 - margin_util_pct)
-    if margin_util_pct < 35.0:
+    if honest and not margin_measured:
+        bullets.append(
+            "Margin utilization is not measured (no account margin feed for this book), so no "
+            "collateral-buffer claim is made."
+        )
+    elif margin_util_pct < 35.0:
         bullets.append(
             f"Margin usage is a comfortable {margin_util_pct:.1f}%, leaving {free_buffer:.1f}% "
             f"free collateral as a thick shock absorber."
@@ -1241,8 +1360,22 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
             f"buffer left), raising liquidation risk if volatility spikes."
         )
 
-    # 3. Carry / Income Engine
-    if carry_ann_pct >= 5.0:
+    # 3. Carry / Income Engine (clamped / outlier readings are flagged, never presented as yield)
+    src_txt = f" from the {carry_source}" if carry_source else ""
+    if honest and not carry_measured:
+        bullets.append("Carry is not measured right now (no funding-spread reading on disk).")
+    elif carry_clamped:
+        bullets.append(
+            f"The carry reading{src_txt} is {carry_raw:+.1f}% annualized, beyond the ±{CARRY_DISPLAY_CEILING_PCT:.0f}% "
+            f"display ceiling, so it is shown clamped and flagged as a short-window funding spike, not a sustainable yield."
+        )
+    elif carry_outlier:
+        bullets.append(
+            f"The carry reading{src_txt} of {carry_ann_pct:+.1f}% annualized is an outlier (beyond "
+            f"±{CARRY_PLAUSIBLE_MAX_PCT:.0f}%) from annualizing a short funding window; treat it as unverified, "
+            f"not as expected income."
+        )
+    elif carry_ann_pct >= 5.0:
         bullets.append(
             f"Funding and basis carry are earning an estimated +{carry_ann_pct:.1f}% annualized "
             f"tailwind just for holding hedged inventory."
@@ -1259,8 +1392,22 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         )
 
     # 4. Drawdown & Sharpe Quality
-    sharpe_txt = f"Sharpe {sharpe:.2f}" if sharpe is not None else "Sharpe pending more history"
-    if max_dd_pct <= 6.0:
+    if sharpe is None:
+        sharpe_txt = "Sharpe pending more history"
+    elif sharpe_unverified:
+        reasons: List[str] = []
+        if sharpe_high or sharpe_clamped:
+            reasons.append(f"at or above the {HIGH_SHARPE_UNVERIFIED:.1f} high-Sharpe-is-a-bug bar")
+        if sharpe_short_window:
+            reasons.append(f"measured over only {sharpe_window_days} days (< {MIN_SHARPE_WINDOW_DAYS})")
+        sharpe_txt = f"Sharpe {sharpe:.2f} UNVERIFIED: " + " and ".join(reasons) + ", pending DSR/PBO confirmation"
+    else:
+        sharpe_txt = f"Sharpe {sharpe:.2f}"
+    if record_source:
+        sharpe_txt += f"; source: {record_source}"
+    if honest and not dd_measured:
+        bullets.append(f"Drawdown is not measured for this book ({sharpe_txt}).")
+    elif max_dd_pct <= 6.0:
         bullets.append(
             f"Peak-to-trough drawdown is tightly contained at -{max_dd_pct:.1f}% ({sharpe_txt}), "
             f"well inside institutional comfort limits."
@@ -1298,26 +1445,40 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
             "with zero emergency exits triggered."
         )
 
+    # 6. Regime (honest mode only, when the allocator reports one)
+    if honest and regime and not book_unmeasured:
+        bullets.append(f"The allocator currently reads the market regime as {regime}.")
+
     # --- Clear Operational Next Action ---
     if halted:
         next_action = (
             "Inspect the halt reason, reconcile open exchange positions and stops, and clear "
             "the halt only after every check is green."
         )
-    elif margin_util_pct >= 70.0 or gross > 4.0:
+    elif book_unmeasured:
+        next_action = (
+            "Load or start a book (paper shadow or testnet) so leverage, margin and drawdown can be measured "
+            "before any health grade is issued."
+        )
+    elif (use_margin and margin_util_pct >= 70.0) or (use_gross and gross > 4.0):
         next_action = (
             "Scale gross leverage down until margin utilization drops below 45% to restore "
             "a wide safety buffer."
         )
-    elif max_dd_pct >= 15.0 or crash_exit_pct >= 50.0:
+    elif (use_dd and max_dd_pct >= 15.0) or crash_exit_pct >= 50.0:
         next_action = (
             "Stay in defensive sizing, review which strategy sleeve drove the drawdown, "
             "and wait for volatility to normalize before adding risk."
         )
-    elif carry_ann_pct < 0.0:
+    elif use_carry and carry_ann_pct < 0.0:
         next_action = (
             "Review negative-carry legs and rotate capital toward venues with positive "
             "net funding spreads."
+        )
+    elif flags:
+        next_action = (
+            "Treat the flagged carry / Sharpe readings as unverified until a longer forward window, DSR and "
+            "PBO confirm them; do not size up on them."
         )
     elif grade in ("A+", "A"):
         next_action = (
@@ -1330,6 +1491,9 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
             "sleeve if drawdown widens."
         )
 
+    def _m(val: float, ndigits: int, measured: bool) -> Optional[float]:
+        return _round_clean(val, ndigits) if (measured or not honest) else None
+
     return {
         "schema_version": SCHEMA_VERSION,
         "headline": headline,
@@ -1338,16 +1502,27 @@ def explain_portfolio_plain_english(snapshot: Optional[Mapping[str, Any]]) -> Di
         "status_tone": tone,
         "bullets": bullets,
         "next_action": next_action,
+        "book_status": book_status or "LEGACY_SNAPSHOT",
+        "data_quality_flags": flags,
         "metrics": {
-            "gross": _round_clean(gross, 2),
-            "net": _round_clean(net, 3),
-            "margin_util_pct": _round_clean(margin_util_pct, 1),
-            "carry_ann_pct": _round_clean(carry_ann_pct, 2),
-            "max_dd_pct": _round_clean(max_dd_pct, 2),
+            "gross": _m(gross, 2, gross_measured),
+            "net": _m(net, 3, net_measured),
+            "margin_util_pct": _m(margin_util_pct, 1, margin_measured),
+            "carry_ann_pct": _m(carry_ann_pct, 2, carry_measured),
+            "carry_raw_ann_pct": _round_clean(carry_raw, 2) if carry_raw is not None else None,
+            "carry_clamped": carry_clamped,
+            "carry_outlier": carry_outlier,
+            "max_dd_pct": _m(max_dd_pct, 2, dd_measured),
             "sharpe": _round_clean(sharpe, 2),
+            "sharpe_window_days": sharpe_window_days,
+            "sharpe_unverified": sharpe_unverified,
             "halt_state": halt_label,
             "halted": halted,
             "crash_exit_pct": _round_clean(crash_exit_pct, 1),
+            "book_status": book_status or "LEGACY_SNAPSHOT",
+            "book_label": book_label,
+            "regime": regime,
+            "unmeasured": unmeasured,
         },
         "glossary": [dict(item) for item in DEFAULT_GLOSSARY],
     }

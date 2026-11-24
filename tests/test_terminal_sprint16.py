@@ -53,22 +53,23 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Institutional") -
 
 
 def test_sprint16_version_assets_and_sw_v16(server):
-    assert S.VERSION == "18.1.0"
+    maj, mn = S.VERSION.split(".")[:2]
+    assert int(maj) >= 19
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "18.1.0"
+    assert code == 200 and json.loads(body)["version"] == S.VERSION
 
     code, html_bytes, h = _req(server, "/", headers=CK)
     assert code == 200 and h["Content-Type"].startswith("text/html")
     html = html_bytes.decode("utf-8")
-    assert "v18.1.0" in html
-    for asset in ("venue_hub.js", "predictions_viz.js", "arsenal_viz.js", "cockpit_viz.js"):
+    assert f"v{S.VERSION}" in html
+    for asset in ("venue_hub.js", "predictions_viz.js", "arsenal_viz.js", "cockpit_viz.js", "frontier_viz.js"):
         assert re.search(rf'src="/v2/{re.escape(asset)}\?v=\d+"', html), asset
         sc, raw, hdrs = _req(server, f"/v2/{asset}?v=1")
         assert sc == 200 and hdrs["Content-Type"].startswith("text/javascript") and "immutable" in hdrs["Cache-Control"]
         assert len(raw) > 500
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v18-2";' in sw
+    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
     # v16.1.0 mobile safe-area & zero-overlap regression locks
     app_css = (REPO_ROOT / "apex" / "app" / "static" / "v2" / "app.css").read_text(encoding="utf-8")
     wow_css = (REPO_ROOT / "apex" / "app" / "static" / "v2" / "wow_skin.css").read_text(encoding="utf-8")

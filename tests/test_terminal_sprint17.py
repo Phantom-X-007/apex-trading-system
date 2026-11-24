@@ -50,12 +50,13 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Institutional v17
 
 
 def test_sprint17_version_sw_and_95_engine_arsenal(server, root, monkeypatch):
-    assert S.VERSION == "18.1.0"
+    maj, mn = S.VERSION.split(".")[:2]
+    assert int(maj) >= 19
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "18.1.0"
+    assert code == 200 and json.loads(body)["version"] == S.VERSION
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v18-2";' in sw
+    assert f'const SHELL = "apex-shell-v{maj}-{mn}";' in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 
     ar = AD.build_arsenal_payload(root=REPO_ROOT, as_of_utc="2026-11-23T00:00:00Z")

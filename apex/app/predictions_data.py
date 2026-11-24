@@ -793,32 +793,51 @@ def _format_paper_runner_snap(snap: Mapping[str, Any], *, state_on_disk: bool) -
     hmm = snap.get("house_mm") if isinstance(snap.get("house_mm"), Mapping) else {}
     cum = snap.get("cumulative_pnl") if isinstance(snap.get("cumulative_pnl"), Mapping) else {}
 
+    tick_count = int(_finite_float(snap.get("tick_count"), 0) or 0)
+    # Honest empty state: a runner that has never ticked from on-disk state has no observed equity, PnL,
+    # exposure or drawdown. Never present its configured starting capital (e.g. $250,000) as live equity.
+    observed = bool(state_on_disk) and tick_count > 0
+
+    def _obs(val: Any, digits: int) -> Optional[float]:
+        return _round_clean(val, digits) if observed else None
+
+    if observed:
+        status = "ACTIVE_PAPER_STATE"
+    elif state_on_disk:
+        status = "PAPER_STATE_NO_TICKS_YET"
+    else:
+        status = "READY_STANDBY_PAPER_SHADOW"
+
     return {
         "available": True,
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "live_orders_sent": 0,
         "state_on_disk": bool(state_on_disk),
-        "status": "ACTIVE_PAPER_STATE" if state_on_disk else "READY_STANDBY_PAPER_SHADOW",
-        "tick_count": int(snap.get("tick_count", 0) or 0),
-        "last_tick_ts_utc": _norm_ts_str(snap.get("last_tick_ts_utc")),
-        "equity_usd": _round_clean(eq.get("equity_usd"), 2, 250_000.0),
-        "initial_equity_usd": _round_clean(eq.get("initial_equity_usd"), 2, 250_000.0),
-        "total_return_pct": _round_clean(eq.get("total_return_pct"), 6, 0.0),
-        "drawdown_pct": _round_clean(eq.get("drawdown_pct"), 6, 0.0),
-        "net_pnl_usd": _round_clean(cum.get("net_pnl_usd"), 2, 0.0),
-        "fills_count": int(cum.get("fills_count", 0) or 0),
-        "gross_exposure": _round_clean(exp.get("gross"), 4, 0.0),
-        "net_exposure": _round_clean(exp.get("net"), 4, 0.0),
-        "market_regime": str(reg.get("market_regime") or "CALM_CARRY"),
-        "stack_regime": str(reg.get("stack_regime") or "CALM_CARRY"),
-        "meta_regime_gross_scale": _round_clean(reg.get("meta_regime_gross_scale"), 4, 1.0),
-        "sleeve_count": int(stk.get("sleeve_count", stk.get("total_sleeves", 15)) or 15),
-        "journal_valid": bool(jrn.get("valid", True)),
-        "journal_entries": int(jrn.get("entries", 0) or 0),
-        "sentinel_level": str(sent.get("level") or "NOMINAL"),
-        "house_mm_symbol": str(hmm.get("symbol") or "BTC"),
+        "status": status,
+        "observed": observed,
+        "tick_count": tick_count,
+        "last_tick_ts_utc": _norm_ts_str(snap.get("last_tick_ts_utc")) if observed else None,
+        "equity_usd": _obs(eq.get("equity_usd"), 2),
+        "initial_equity_usd": _obs(eq.get("initial_equity_usd"), 2),
+        "total_return_pct": _obs(eq.get("total_return_pct"), 6),
+        "drawdown_pct": _obs(eq.get("drawdown_pct"), 6),
+        "net_pnl_usd": _obs(cum.get("net_pnl_usd"), 2),
+        "fills_count": int(_finite_float(cum.get("fills_count"), 0) or 0) if observed else 0,
+        "gross_exposure": _obs(exp.get("gross"), 4),
+        "net_exposure": _obs(exp.get("net"), 4),
+        "market_regime": scrub_text(reg.get("market_regime"), 48) if (observed and reg.get("market_regime")) else None,
+        "stack_regime": scrub_text(reg.get("stack_regime"), 48) if (observed and reg.get("stack_regime")) else None,
+        "meta_regime_gross_scale": _obs(reg.get("meta_regime_gross_scale"), 4),
+        "sleeve_count": int(_finite_float(stk.get("sleeve_count", stk.get("total_sleeves")), 0) or 0) or None,
+        "journal_valid": (jrn.get("valid") is True) if observed else None,
+        "journal_entries": int(_finite_float(jrn.get("entries"), 0) or 0),
+        "sentinel_level": scrub_text(sent.get("level"), 24) if (observed and sent.get("level")) else None,
+        "house_mm_symbol": scrub_text(hmm.get("symbol"), 24) if hmm.get("symbol") else None,
         "house_mm_order_path": str(hmm.get("order_path") or "paper"),
+        "empty_state_reason": None if observed else (
+            "No paper ticks recorded yet: state/paper/multi_sleeve_stack has no ticked state on disk."
+        ),
         "provenance": PROVENANCE_STACK_SHADOW,
     }
 
@@ -1306,6 +1325,72 @@ def _empty_engine(engine_id: str, label: str, folder: str) -> Dict[str, Any]:
         "recent_items": [],
         "files_found": [],
     }
+
+
+# docs/GROUND_TRUTH.md §2: data older than 48 h is stale; > 5 s of future skew is a clock fault (fail closed).
+FEED_STALE_MAX_AGE_H = 48.0
+FEED_MAX_FUTURE_SKEW_S = 5.0
+
+
+def _parse_feed_ts(val: Any) -> Optional[datetime]:
+    """Parse an on-disk feed timestamp into aware UTC (naive -> UTC; date-only -> 00:00 UTC, the conservative end)."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or len(s) > 40:
+        return None
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+        if not m:
+            return None
+        try:
+            dt = datetime.fromisoformat(m.group(1))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _apply_feed_freshness(eng: Dict[str, Any], now_dt: Optional[datetime]) -> Dict[str, Any]:
+    """Annotate one forward engine with honest freshness (pure; mutates and returns ``eng``).
+
+    ``fresh`` is True only for a present feed whose last on-disk timestamp is within 48 h of ``now_dt``.
+    Stale feeds keep their original status in ``status_raw`` and are relabelled ``STALE``; missing / unparseable
+    timestamps are ``UNKNOWN_TIMESTAMP`` and never count as active.
+    """
+    eng["feed_age_h"] = None
+    eng["fresh"] = False
+    if eng.get("present") is not True:
+        eng["freshness"] = "NOT_WRITTEN"
+        return eng
+    ts = _parse_feed_ts(eng.get("as_of_utc"))
+    if ts is None or now_dt is None:
+        eng["freshness"] = "UNKNOWN_TIMESTAMP"
+        return eng
+    age_s = (now_dt - ts).total_seconds()
+    if age_s < -FEED_MAX_FUTURE_SKEW_S:
+        eng["freshness"] = "FUTURE_TIMESTAMP_CLOCK_SKEW"
+        eng["feed_age_h"] = round(age_s / 3600.0, 2)
+        return eng
+    age_h = max(0.0, age_s) / 3600.0
+    eng["feed_age_h"] = round(age_h, 2)
+    if age_h > FEED_STALE_MAX_AGE_H:
+        eng["freshness"] = "STALE"
+        eng["status_raw"] = eng.get("status")
+        eng["status"] = "STALE"
+        days = age_h / 24.0
+        eng["summary_line"] = (
+            f"STALE: last on-disk update {eng.get('as_of_utc')} ({days:.1f} days old, > 48h). "
+            + str(eng.get("summary_line") or "")
+        )[:360]
+        return eng
+    eng["freshness"] = "FRESH"
+    eng["fresh"] = True
+    return eng
 
 
 def _read_llm_desk(root: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -2694,6 +2779,10 @@ def build_predictions_and_performance_payload(
         kronos_eng,
         exec_eng,
     ]
+    now_dt = _parse_feed_ts(now_iso)
+    for _eng in live_forward_engines:
+        _apply_feed_freshness(_eng, now_dt)
+    stale_engine_labels = {str(e.get("label")) for e in live_forward_engines if e.get("freshness") != "FRESH" and e.get("present") is True}
 
     # 2. Wave 10 APEX Prime v3 Superstack + Benchmark Curves + 12-Sleeve Correlation Matrix
     prime_mod = _try_import("apex.fund.apex_prime_superstack")
@@ -2778,11 +2867,18 @@ def build_predictions_and_performance_payload(
             "as_of_utc": _norm_ts_str(item.get("as_of_utc")) or now_iso,
             "provenance": prov,
             "live_order_capable": False,
+            "feed_stale": cat == "LIVE_ON_DISK" and str(item.get("engine") or "") in stale_engine_labels,
         })
 
     # 4. Executive Summary KPIs
     prime_row = next((s for s in stacks if s.get("stack_id") == "apex_prime_v3"), None)
-    live_active = sum(1 for e in live_forward_engines if e.get("present") is True)
+    live_present = sum(1 for e in live_forward_engines if e.get("present") is True)
+    live_active = sum(1 for e in live_forward_engines if e.get("present") is True and e.get("fresh") is True)
+    live_stale = sum(1 for e in live_forward_engines if e.get("freshness") == "STALE")
+    live_unknown_ts = sum(
+        1 for e in live_forward_engines
+        if e.get("present") is True and e.get("freshness") in ("UNKNOWN_TIMESTAMP", "FUTURE_TIMESTAMP_CLOCK_SKEW")
+    )
     prov_counts: Dict[str, int] = {p: 0 for p in VALID_PROVENANCES}
     for pr in normalized_preds:
         prov_counts[pr["provenance"]] = prov_counts.get(pr["provenance"], 0) + 1
@@ -2790,6 +2886,11 @@ def build_predictions_and_performance_payload(
     summary: Dict[str, Any] = {
         "live_on_disk_feeds_active": int(live_active),
         "live_on_disk_feeds_total": len(live_forward_engines),
+        "live_on_disk_feeds_present": int(live_present),
+        "live_on_disk_feeds_stale": int(live_stale),
+        "live_on_disk_feeds_unknown_timestamp": int(live_unknown_ts),
+        "feed_stale_max_age_h": FEED_STALE_MAX_AGE_H,
+        "freshness_reference_utc": now_iso,
         "total_predictions_count": len(normalized_preds),
         "live_predictions_count": prov_counts.get(PROVENANCE_LIVE, 0),
         "model_predictions_count": len(normalized_preds) - prov_counts.get(PROVENANCE_LIVE, 0),

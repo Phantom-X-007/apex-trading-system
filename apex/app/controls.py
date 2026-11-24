@@ -350,6 +350,10 @@ JOBS: Dict[str, dict] = {
     "track_record": {"title": "Build the track record pack", "level": SAFE,
                      "desc": "python -m apex.fund.track_record: one printable page for outside investors, every figure from ledger_verify on state/ledger, with the hashes to check it against. Writes state/app/track_record.html and .json. Read-only, no network.",
                      "cmd": lambda: [_python(), "-m", "apex.fund.track_record"]},
+    "grand_main_shadow_tick": {"title": "Tick Wave 20 Grand Main paper shadow", "level": SAFE,
+                               "desc": "Run one realistic paper-only forward tick of the Wave 20 Grand Super-Stack (zero live orders)",
+                               "cmd": lambda: [_python(), "-B", "-m", "apex.fund.grand_main_live_shadow", "--root", str(D.ROOT)],
+                               "invalidate_a2_cache": True},
     "verify_controls": {"title": "Verify every control (sandbox)", "level": SAFE,
                         "desc": "Copies the live state into state/app/verify_sandbox and drives every control there through this server; the system's own watch, executor and command inbox then read the results. Live state is only read.",
                         "cmd": lambda: [_python(), str(D.ROOT / "scripts" / "verify_control_center.py")]},
@@ -487,6 +491,14 @@ def _reap_stale_job_files(files: List[Path], active_pid: Optional[int]) -> None:
             _REAPED_JOB_FILES.add(key)
 
 
+def _invalidate_a2_cache() -> None:
+    try:
+        from . import apex2_data as A2
+        A2._cache.clear()
+    except Exception:
+        pass
+
+
 def jobs_state() -> List[dict]:
     out = []
     for jid, spec in JOBS.items():
@@ -500,9 +512,13 @@ def jobs_state() -> List[dict]:
             if p is not None and p.poll() is not None:
                 meta.update(status="done", code=p.returncode, ended=D.iso_now() + "Z")
                 _atomic_write(last[-1], json.dumps(meta))
+                if spec.get("invalidate_a2_cache"):
+                    _invalidate_a2_cache()
             elif p is None and not _alive(meta.get("pid")):     # started by an earlier run of the app, now finished
                 meta.update(status="done", code=None, ended="unknown (the app restarted while it ran)")
                 _atomic_write(last[-1], json.dumps(meta))
+                if spec.get("invalidate_a2_cache"):
+                    _invalidate_a2_cache()
         out.append({"id": jid, "title": spec["title"], "level": spec["level"], "desc": spec["desc"],
                     "available": not spec.get("windows") or sys.platform == "win32",
                     "heavy": jid in HEAVY_JOBS,
@@ -535,6 +551,13 @@ def a_job_run(p: dict) -> dict:
     finally:
         fh.close()
     _RUNNING[jid] = proc
+    if spec.get("invalidate_a2_cache"):
+        def _watch_done(pr: subprocess.Popen) -> None:
+            try:
+                pr.wait()
+            finally:
+                _invalidate_a2_cache()
+        threading.Thread(target=_watch_done, args=(proc,), daemon=True, name=f"job-done-{jid}").start()
     rel_log = str(log.relative_to(D.ROOT) if log.is_relative_to(D.ROOT) else log).replace("\\", "/")
     meta = {"job": jid, "status": "running", "pid": proc.pid, "started": D.iso_now() + "Z", "log": rel_log}
     _atomic_write(JOBS_DIR / f"{stamp}-{jid}.json", json.dumps(meta))

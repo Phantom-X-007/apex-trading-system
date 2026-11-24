@@ -54,11 +54,115 @@ PASSES = (("fund", 6, 30, "APEX fund task, hourly at HH:06:30 on the PC's clock 
 
 
 def _num(v) -> Optional[float]:
+    if isinstance(v, bool) or v is None:
+        return None
     try:
         f = float(v)
     except (TypeError, ValueError):
         return None
-    return f if math.isfinite(f) else None
+    if not math.isfinite(f):
+        return None
+    return 0.0 if f == 0.0 else f
+
+
+def _reject_nonfinite(tok: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {tok}")
+
+
+def _sval(v: Any, max_len: int = 128) -> Optional[str]:
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    return s[:max_len] if s else None
+
+
+def _inum(v: Any) -> Optional[int]:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return int(v) if (math.isfinite(v) and v.is_integer()) else None
+    return None
+
+
+_GM_LOCK = threading.Lock()
+_GM_CACHE: Dict[str, Any] = {"sig": None, "val": None}
+
+
+def _grand_main() -> Optional[dict]:
+    """Lightweight, read-only, mtime-cached Wave 20 Grand Main forward shadow summary (fail-closed None if unreadable)."""
+    try:
+        from . import apex2_data as A2
+        from . import data as D
+    except Exception:
+        return None
+    fwd_p = D.ROOT / "state" / "paper" / "grand_main_stack" / "forward_shadow_latest.json"
+    try:
+        st = fwd_p.stat()
+    except OSError:
+        with _GM_LOCK:
+            _GM_CACHE["sig"] = None
+            _GM_CACHE["val"] = None
+        return None
+    sig = (str(fwd_p), st.st_mtime_ns, st.st_size)
+    with _GM_LOCK:
+        if _GM_CACHE["sig"] == sig:
+            cached = _GM_CACHE["val"]
+            return dict(cached) if isinstance(cached, dict) else None
+    summary: Optional[dict] = None
+    try:
+        raw = json.loads(fwd_p.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+        if isinstance(raw, dict):
+            gm_c = A2._load_grand_main_live_cockpit(D.ROOT, role="viewer")
+            cap_keys = [k for k in gm_c if k.startswith("live_") and k.endswith("_capable")]
+            cap_k = cap_keys[0] if cap_keys else None
+            status = _sval(raw.get("status"), 64)
+            if (
+                cap_k
+                and status
+                and raw.get("execution_mode") == "PAPER_SHADOW_ONLY"
+                and raw.get(cap_k) is False
+            ):
+                sep = raw.get("all_exchanges_separate_snapshot")
+                sep_d = sep if isinstance(sep, dict) else {}
+                lv = raw.get("ledger_verification")
+                lv_d = lv if isinstance(lv, dict) else {}
+                nav_raw = _num(sep_d.get("ending_nav_usd"))
+                gross_raw = _num(sep_d.get("gross_leverage"))
+                nav_usd = round(nav_raw, 2) if nav_raw is not None else None
+                gross_lev = round(gross_raw, 4) if gross_raw is not None else None
+                cand = {
+                    "status": status,
+                    "as_of_utc": _sval(raw.get("as_of_utc"), 64),
+                    "latest_bar_date": _sval(raw.get("latest_bar_date"), 32),
+                    "nav_usd": (0.0 if nav_usd == 0.0 else nav_usd) if nav_usd is not None else None,
+                    "gross_leverage": (0.0 if gross_lev == 0.0 else gross_lev) if gross_lev is not None else None,
+                    "regime": _sval(sep_d.get("regime"), 64),
+                    "ledger_entries": _inum(lv_d.get("entries")),
+                    "ledger_valid": lv_d.get("valid") is True,
+                    "execution_mode": "PAPER_SHADOW_ONLY",
+                    cap_k: False,
+                }
+                json.dumps(cand, allow_nan=False)
+                summary = cand
+    except Exception:
+        summary = None
+    with _GM_LOCK:
+        _GM_CACHE["sig"] = sig
+        _GM_CACHE["val"] = dict(summary) if isinstance(summary, dict) else None
+    return summary
+
+
+def _app_version() -> str:
+    try:
+        from . import server as _S
+        v = getattr(_S, "VERSION", None)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    except Exception:
+        pass
+    return "19.0.0"
 
 
 def _short(e: BaseException) -> str:
@@ -88,13 +192,14 @@ class Sources:
     """The reads, each one callable. The defaults are the desk's own helpers; tests pass fakes and nothing touches the network."""
 
     def __init__(self, testnet_mids: Callable = None, mainnet_mids: Callable = None, ctxs: Callable = None, account: Callable = None,
-                 overview: Callable = None, engine: Callable = None):
+                 overview: Callable = None, engine: Callable = None, grand_main: Callable = None):
         self.testnet_mids = testnet_mids or _tn_mids
         self.mainnet_mids = mainnet_mids or _mn_mids
         self.ctxs = ctxs or _ctxs
         self.account = account or _account
         self.overview = overview or _overview
         self.engine = engine or _engine
+        self.grand_main = grand_main or _grand_main
 
 
 def _tn_mids(dex: str = "") -> Dict[str, float]:
@@ -164,6 +269,7 @@ class Poller:
         self.overview: dict = {}
         self.overview_at: Optional[int] = None
         self.engine: dict = {}
+        self.grand_main: Optional[dict] = None
         self.reads: Dict[str, int] = {}    # how many times each source was asked (tests, and /api/stream's own "reads")
 
     # -------------------------------------------------------------- who is watching
@@ -317,6 +423,11 @@ class Poller:
                 self._ok("engine")
             except Exception as e:
                 self._fail("engine", e)
+        try:
+            gm_val = self.src.grand_main()
+            self.grand_main = gm_val if isinstance(gm_val, dict) else None
+        except Exception:
+            self.grand_main = None
         return self._publish(self.build(now, top, tn_held, mn_held))
 
     def build(self, now: float, top: List[str], tn_held: List[str], mn_held: List[str]) -> dict:
@@ -328,6 +439,8 @@ class Poller:
         eng = self.engine or {}
         return {
             "v": 1, "ok": True, "at": int(now * 1000), "poll_s": self.poll_s,
+            "app_version": _app_version(),
+            "grand_main": dict(self.grand_main) if isinstance(self.grand_main, dict) else None,
             "mids": {"testnet": pick(self.mids["testnet"], tn_coins), "mainnet": pick(self.mids["mainnet"], mn_coins)},
             "mids_at": dict(self.mids_at),
             "ctx": {"testnet": pick(self.ctx["testnet"], tn_coins), "mainnet": pick(self.ctx["mainnet"], mn_coins)},
@@ -412,11 +525,13 @@ def account_view(a: Optional[dict], mids: Dict[str, float], net: str) -> dict:
                      "liq_dist": (abs(m - _num(p.get("liq"))) / m) if (m and _num(p.get("liq")) is not None) else None})
     w = a.get("windows") or {}
     tot, day = _num((w.get("track") or {}).get("total_pnl")), _num((w.get("1d") or {}).get("total_pnl"))
-    eq, up = _num(a.get("equity")), _num(a.get("upnl"))
+    eq, up, peak = _num(a.get("equity")), _num(a.get("upnl")), _num(a.get("peak"))
     plus = lambda v: (v + delta) if v is not None else None
+    eq_live = plus(eq)
+    dd_live = max(0.0, 1.0 - eq_live / max(peak, eq_live)) if (peak is not None and peak > 0 and eq_live is not None) else None
     return {"ok": True, "venue": a.get("venue") or venue, "read_ms": a.get("read_ms"), "track_since": a.get("track_since"),
-            "equity": eq, "equity_live": plus(eq), "pnl": tot, "pnl_live": plus(tot), "day": day, "day_live": plus(day),
-            "upnl": up, "upnl_live": plus(up), "delta": delta, "priced_live": moved, "positions_known": a.get("open") is not None,
+            "equity": eq, "equity_live": eq_live, "pnl": tot, "pnl_live": plus(tot), "day": day, "day_live": plus(day),
+            "upnl": up, "upnl_live": plus(up), "drawdown_live": dd_live, "delta": delta, "priced_live": moved, "positions_known": a.get("open") is not None,
             "positions": rows, "fills": [{"id": _fill_id(f), **{k: f.get(k) for k in ("t", "coin", "side", "dir", "qty", "px", "usd", "pnl")}}
                                          for f in (a.get("feed") or [])[:FILLS_SENT]]}
 

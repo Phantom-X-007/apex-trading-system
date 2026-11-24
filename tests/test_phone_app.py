@@ -16,10 +16,12 @@ V2_HTML = STATIC / "v2" / "index.html"
 
 
 def test_sw_caches_v2_assets_and_evicts_old_shell():
+    from apex.app import server as S
+    maj, mn = S.VERSION.split(".")[:2]
     info = PD.check_sw_v2_support(SW)
     assert info["ok"] is True
     assert info["caches_v2"] is True
-    assert info["shell"] == "apex-shell-v18-2"
+    assert info["shell"] == f"apex-shell-v{maj}-{mn}"
 
 
 def test_v2_index_manifest_sets_start_v2():

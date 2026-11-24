@@ -60,6 +60,14 @@ DEFAULT_SUBDIR: str = "state/paper/grand_main_stack"
 GATE_FILENAME: str = "ENABLED"
 MAX_DATA_AGE_HOURS: float = 48.0
 MAX_FUTURE_SKEW_SECONDS: float = 5.0
+DEFAULT_MIN_INTERVAL_MINUTES: float = 55.0
+_LIVE_MARKET_FEED_DIRS: Tuple[str, ...] = (
+    "data/hl/live/d1",
+    "data/hl/live/funding",
+    "data/hl/live/premium",
+    "data/live_hl",
+    "data/etf_live",
+)
 
 
 def _assert_not_state_mainnet(path: Path) -> None:
@@ -1095,6 +1103,107 @@ def verify_forward_shadow_ledger(ledger_path: Path) -> Dict[str, Any]:
     return {"valid": True, "entries": len(lines), "head_sha256": prev, "error": None}
 
 
+def _latest_live_market_mtime(root_p: Path) -> Optional[float]:
+    """Return the newest mtime across on-disk live market feed files, or None if none exist."""
+    newest: Optional[float] = None
+    for rel in _LIVE_MARKET_FEED_DIRS:
+        dpath = root_p / rel
+        try:
+            if not dpath.is_dir():
+                continue
+            for p in dpath.iterdir():
+                try:
+                    if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl"):
+                        mt = float(p.stat().st_mtime)
+                        if math.isfinite(mt) and (newest is None or mt > newest):
+                            newest = mt
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return newest
+
+
+def _maybe_skip_if_due(
+    root_p: Path,
+    out_dir: Path,
+    *,
+    now_ns_eff: int,
+    now_ts_explicit: bool,
+    as_of_utc: str,
+    enabled: bool,
+    min_interval_min: float,
+    panel: Optional[gm.GrandMarketPanel],
+) -> Optional[Dict[str, Any]]:
+    """Fail-closed --if-due guard: skip ONLY when recent valid snapshot exists, ledger is intact, and market data has not advanced."""
+    if isinstance(min_interval_min, bool) or not isinstance(min_interval_min, (int, float)):
+        raise ValueError(f"Invalid min_interval_min: {min_interval_min!r}")
+    min_iv = float(min_interval_min)
+    if not math.isfinite(min_iv) or min_iv < 0.0:
+        raise ValueError(f"Invalid min_interval_min: {min_interval_min!r}")
+    if min_iv == 0.0:
+        return None
+    latest_path = out_dir / "forward_shadow_latest.json"
+    if not latest_path.is_file():
+        return None
+    try:
+        latest_stat = latest_path.stat()
+        latest_obj = gm.loads_strict_json_object(latest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if (
+        latest_obj.get("execution_mode") != EXECUTION_MODE
+        or latest_obj.get("live_order_capable") is not False
+        or latest_obj.get("status") not in ("ACTIVE_FORWARD_SHADOW_TICK", "FIXTURE_TEST_TICK")
+    ):
+        return None
+    ledger_path = out_dir / "forward_shadow_ledger.jsonl"
+    if ledger_path.exists():
+        ver = verify_forward_shadow_ledger(ledger_path)
+        if not ver.get("valid"):
+            return None
+    last_as_of_s = str(latest_obj.get("as_of_utc") or "")
+    last_as_of_ns = _parse_iso_or_epoch_ns(last_as_of_s)
+    if last_as_of_ns is None:
+        return None
+    age_s = (now_ns_eff - last_as_of_ns) / float(_NS_PER_SEC)
+    if age_s < 0.0 or age_s >= (min_iv * 60.0):
+        return None
+    last_as_of_sec = last_as_of_ns / float(_NS_PER_SEC)
+    last_ref_ts = last_as_of_sec if now_ts_explicit else max(last_as_of_sec, float(latest_stat.st_mtime))
+    max_mkt_mtime = _latest_live_market_mtime(root_p)
+    if panel is None:
+        if max_mkt_mtime is None or max_mkt_mtime > last_ref_ts:
+            return None
+    else:
+        if max_mkt_mtime is not None and max_mkt_mtime > last_ref_ts:
+            return None
+        last_bar = latest_obj.get("latest_bar_date")
+        if panel.dates and isinstance(last_bar, str) and last_bar.strip() and str(panel.dates[-1]) > last_bar.strip():
+            return None
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "engine_id": ENGINE_ID,
+        "engine_version": ENGINE_VERSION,
+        "execution_mode": EXECUTION_MODE,
+        "provenance_tier": str(latest_obj.get("provenance_tier") or PROVENANCE_TIER),
+        "real_historical_market_data": bool(latest_obj.get("real_historical_market_data") is True),
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "status": "SKIPPED_NOT_DUE",
+        "skipped_not_due": True,
+        "enabled": enabled,
+        "wrote_files": False,
+        "as_of_utc": as_of_utc,
+        "last_tick_as_of_utc": last_as_of_s,
+        "latest_bar_date": latest_obj.get("latest_bar_date"),
+        "age_minutes": round(age_s / 60.0, 2),
+        "min_interval_min": round(min_iv, 2),
+        "hl_only_target_weights": dict(latest_obj.get("hl_only_target_weights") or {}),
+        "all_exchanges_target_weights": dict(latest_obj.get("all_exchanges_target_weights") or {}),
+    }
+
+
 def run_grand_main_forward_tick(
     root: Path,
     *,
@@ -1106,6 +1215,8 @@ def run_grand_main_forward_tick(
     enforce_freshness: bool = True,
     dry_run: bool = False,
     allow_fixture_write: bool = False,
+    if_due: bool = False,
+    min_interval_min: float = DEFAULT_MIN_INTERVAL_MINUTES,
     live: bool = False,
 ) -> Dict[str, Any]:
     """Run one off-by-default live forward shadow tick for the Grand Combined Main Stack.
@@ -1141,6 +1252,20 @@ def run_grand_main_forward_tick(
             "hl_only_target_weights": {},
             "all_exchanges_target_weights": {},
         }
+
+    if if_due and not dry_run:
+        skipped = _maybe_skip_if_due(
+            root_p,
+            out_dir,
+            now_ns_eff=now_ns_eff,
+            now_ts_explicit=(now_ts is not None),
+            as_of_utc=as_of_utc,
+            enabled=enabled,
+            min_interval_min=min_interval_min,
+            panel=panel,
+        )
+        if skipped is not None:
+            return skipped
 
     # HIGH #2: Disk-backed ticks (panel is None) ALWAYS enforce full live freshness, completeness,
     # closed-bar, and integrity validation AND capture immutable validated bytes (NEVER publishing
@@ -1722,6 +1847,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--profile", type=str, default="DYNAMIC_RATCHET", help="Risk profile")
     parser.add_argument("--dry-run", action="store_true", help="Compute preview weights without writing ledger")
     parser.add_argument("--fixture", action="store_true", help="Run on offline deterministic fixture")
+    parser.add_argument(
+        "--if-due",
+        action="store_true",
+        default=False,
+        help="Skip re-running if forward_shadow_latest.json was written within --min-interval-min and on-disk market data has not advanced",
+    )
+    parser.add_argument(
+        "--min-interval-min",
+        type=float,
+        default=DEFAULT_MIN_INTERVAL_MINUTES,
+        help="Minimum minutes between forward ticks when --if-due is set (default: 55)",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -1732,11 +1869,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         profile=args.profile,
         enforce_freshness=not args.fixture,
         dry_run=bool(args.dry_run or args.fixture),
+        if_due=bool(args.if_due),
+        min_interval_min=float(args.min_interval_min),
     )
     print(_dumps({
         "status": out["status"],
         "enabled": out["enabled"],
         "wrote_files": out["wrote_files"],
+        "skipped_not_due": bool(out.get("skipped_not_due", False)),
+        "execution_mode": EXECUTION_MODE,
         "live_order_capable": out["live_order_capable"],
         "hl_only_active": len(out.get("hl_only_target_weights") or {}),
         "all_exchanges_active": len(out.get("all_exchanges_target_weights") or {}),
