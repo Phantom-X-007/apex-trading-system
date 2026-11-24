@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-22T06:06:33.263706",
+ "ran": "2026-11-23T06:06:33.793654",
  "markets": {
   "BTC": {
    "mode": "cross",
@@ -1907,6 +1907,11 @@
    "delisted": true
   },
   "xyz:SMCI": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:SOXS": {
    "mode": "noCross",
    "lev": 10,
    "delisted": true

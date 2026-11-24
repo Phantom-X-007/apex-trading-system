@@ -52,3 +52,18 @@
 2026-11-22T14:20:30.385575 state\hl_core_exec\pilot_twin hlcore-2026-11-21-2026112214 paper: 0 order(s), equity $4,990.84, day loss +0.18% (new risk stops at 1.50%), 43 sent today before this
 2026-11-23T01:20:56.091812 state\hl_core_exec\pilot_twin hlcore-2026-11-21-2026112301 paper: 1 order(s), equity $4,989.01, day loss +0.00% (new risk stops at 1.50%), 0 sent today before this
   ORDER 1/1 PASS: SELL 41.1395 AERO at about 0.42582, $17.52 (0.4% of equity), market IOC, reduce-only, cuts a long
+2026-11-23T03:26:02.194411 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112303 paper: 3 order(s), equity $4,988.59, day loss +0.01% (new risk stops at 1.50%), 1 sent today before this
+  ORDER 1/3 PASS: SELL 72.7224 JUP at about 0.231655, $16.85 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/3 PASS: BUY 4.94024 NEAR at about 3.03085, $14.97 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/3 PASS: BUY 534.798 STRK at about 0.03195, $17.09 (0.3% of equity), market IOC, reduce-only, cuts a short
+2026-11-23T04:19:06.558049 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112304 paper: 0 order(s), equity $4,994.56, day loss -0.11% (new risk stops at 1.50%), 4 sent today before this
+2026-11-23T05:30:56.528336 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112305 paper: 0 order(s), equity $4,997.63, day loss -0.17% (new risk stops at 1.50%), 4 sent today before this
+2026-11-23T06:18:52.117666 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112306 paper: 1 order(s), equity $5,000.00, day loss -0.22% (new risk stops at 1.50%), 4 sent today before this
+  ORDER 1/1 PASS: BUY 187.45 FARTCOIN at about 0.08102, $15.19 (0.3% of equity), market IOC, reduce-only, cuts a short
+2026-11-23T07:19:12.200661 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112307 paper: 2 order(s), equity $5,000.00, day loss -0.22% (new risk stops at 1.50%), 5 sent today before this
+  ORDER 1/2 PASS: SELL 17.2066 GRAM at about 1.00285, $17.26 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/2 PASS: SELL 66.1405 WLD at about 0.23819, $15.75 (0.3% of equity), market IOC, reduce-only, cuts a long
+2026-11-23T08:40:14.410172 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112308 paper: 0 order(s), equity $5,000.00, day loss -0.22% (new risk stops at 1.50%), 7 sent today before this
+2026-11-23T09:19:42.035591 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112309 paper: 1 order(s), equity $5,000.00, day loss -0.22% (new risk stops at 1.50%), 7 sent today before this
+  ORDER 1/1 PASS: BUY 0.254297 HYPE at about 63.7485, $16.21 (0.3% of equity), market IOC, reduce-only, cuts a short
+2026-11-23T10:19:53.053503 state\hl_core_exec\pilot_twin hlcore-2026-11-22-2026112310 paper: 0 order(s), equity $5,000.00, day loss -0.22% (new risk stops at 1.50%), 8 sent today before this

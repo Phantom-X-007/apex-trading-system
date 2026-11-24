@@ -3383,3 +3383,17 @@ APEX Control Center is already running on port 8765
 APEX Control Center is already running on port 8765
 APEX Control Center is already running on port 8765
 APEX Control Center is already running on port 8765
+2026-11-23T02:21:53Z GET /api/testnet/markets: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center is already running on port 8765
+2026-11-23T07:36:19Z cache:desk:live:0x4638364eb43798ce22d9179580cbf83290f1f9c3:True: TypeError: 'int' object is not callable (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765

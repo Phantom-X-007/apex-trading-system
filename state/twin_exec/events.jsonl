@@ -2709,3 +2709,63 @@
 {"now": 1795395607137, "utc": "2026-11-23 01:00:07", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
 {"now": 1795395677164, "utc": "2026-11-23 01:01:17", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
 {"now": 1795395737554, "utc": "2026-11-23 01:02:17", "event": "connected"}
+{"now": 1795405919053, "utc": "2026-11-23 03:51:59", "event": "disconnected", "why": "ConnectionClosedOK: received 1000 (OK) Expired; then sent 1000 (OK) Expired"}
+{"now": 1795405920417, "utc": "2026-11-23 03:52:00", "event": "connected"}
+{"now": 1795410050432, "utc": "2026-11-23 05:00:50", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795410052204, "utc": "2026-11-23 05:00:52", "event": "connected"}
+{"now": 1795410091526, "utc": "2026-11-23 05:01:31", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795410102532, "utc": "2026-11-23 05:01:42", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795410114545, "utc": "2026-11-23 05:01:54", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795410118932, "utc": "2026-11-23 05:01:58", "event": "connected"}
+{"now": 1795410333931, "utc": "2026-11-23 05:05:33", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795410335264, "utc": "2026-11-23 05:05:35", "event": "connected"}
+{"now": 1795410728180, "utc": "2026-11-23 05:12:08", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795410729556, "utc": "2026-11-23 05:12:09", "event": "connected"}
+{"now": 1795410771192, "utc": "2026-11-23 05:12:51", "event": "disconnected", "why": "ConnectionClosedError: sent 1011 (internal error) keepalive ping timeout; no close frame received"}
+{"now": 1795410773920, "utc": "2026-11-23 05:12:53", "event": "connected"}
+{"now": 1795410851431, "utc": "2026-11-23 05:14:11", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795410852858, "utc": "2026-11-23 05:14:12", "event": "connected"}
+{"now": 1795411012177, "utc": "2026-11-23 05:16:52", "event": "disconnected", "why": "ConnectionError: no data for 30 seconds"}
+{"now": 1795411016656, "utc": "2026-11-23 05:16:56", "event": "connected"}
+{"now": 1795411059433, "utc": "2026-11-23 05:17:39", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795411060913, "utc": "2026-11-23 05:17:40", "event": "connected"}
+{"now": 1795411100152, "utc": "2026-11-23 05:18:20", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795411111160, "utc": "2026-11-23 05:18:31", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795411123181, "utc": "2026-11-23 05:18:43", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795411132577, "utc": "2026-11-23 05:18:52", "event": "connected"}
+{"now": 1795411173746, "utc": "2026-11-23 05:19:33", "event": "disconnected", "why": "ConnectionError: no data for 30 seconds"}
+{"now": 1795411175918, "utc": "2026-11-23 05:19:35", "event": "connected"}
+{"now": 1795411204032, "utc": "2026-11-23 05:20:04", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795411205579, "utc": "2026-11-23 05:20:05", "event": "connected"}
+{"now": 1795415453168, "utc": "2026-11-23 06:30:53", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795415454794, "utc": "2026-11-23 06:30:54", "event": "connected"}
+{"now": 1795415494017, "utc": "2026-11-23 06:31:34", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795415505043, "utc": "2026-11-23 06:31:45", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795415510391, "utc": "2026-11-23 06:31:50", "event": "connected"}
+{"now": 1795415595820, "utc": "2026-11-23 06:33:15", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795415598169, "utc": "2026-11-23 06:33:18", "event": "connected"}
+{"now": 1795415637379, "utc": "2026-11-23 06:33:57", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795415643012, "utc": "2026-11-23 06:34:03", "event": "connected"}
+{"now": 1795415688988, "utc": "2026-11-23 06:34:48", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795415697569, "utc": "2026-11-23 06:34:57", "event": "connected"}
+{"now": 1795415776817, "utc": "2026-11-23 06:36:16", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795415786229, "utc": "2026-11-23 06:36:26", "event": "connected"}
+{"now": 1795415967117, "utc": "2026-11-23 06:39:27", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795415978192, "utc": "2026-11-23 06:39:38", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795415990204, "utc": "2026-11-23 06:39:50", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416004216, "utc": "2026-11-23 06:40:04", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416022233, "utc": "2026-11-23 06:40:22", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416048259, "utc": "2026-11-23 06:40:48", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416090289, "utc": "2026-11-23 06:41:30", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416160298, "utc": "2026-11-23 06:42:40", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416230328, "utc": "2026-11-23 06:43:50", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416300350, "utc": "2026-11-23 06:45:00", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795416368776, "utc": "2026-11-23 06:46:08", "event": "disconnected", "why": "OSError: [WinError 1231] The network location cannot be reached. For information about network troubleshooting, see Windows Help"}
+{"now": 1795416429138, "utc": "2026-11-23 06:47:09", "event": "connected"}
+{"now": 1795419100294, "utc": "2026-11-23 07:31:40", "event": "disconnected", "why": "ConnectionError: no data for 30 seconds"}
+{"now": 1795419101663, "utc": "2026-11-23 07:31:41", "event": "connected"}
+{"now": 1795429483486, "utc": "2026-11-23 10:24:43", "event": "disconnected", "why": "ConnectionClosedOK: received 1000 (OK) Expired; then sent 1000 (OK) Expired"}
+{"now": 1795429484884, "utc": "2026-11-23 10:24:44", "event": "connected"}
+{"now": 1795482037650, "utc": "2026-11-24 01:00:37", "event": "disconnected", "why": "OSError: [WinError 1232] The network location cannot be reached. For information about network troubleshooting, see Windows Help"}
+{"now": 1795482041443, "utc": "2026-11-24 01:00:41", "event": "disconnected", "why": "OSError: [WinError 1231] The network location cannot be reached. For information about network troubleshooting, see Windows Help"}
+{"now": 1795482043885, "utc": "2026-11-24 01:00:43", "event": "connected"}

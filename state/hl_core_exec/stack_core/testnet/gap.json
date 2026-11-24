@@ -2,80 +2,80 @@
  "runner": "stack_core",
  "status": "ok",
  "from": "2026-11-20 05:52:40.221583",
- "to": "2026-11-23 01:06:45.826842",
- "hours": 67.2,
+ "to": "2026-11-23 01:20:00.002686",
+ "hours": 67.5,
  "opening_cycles_skipped": 0,
- "testnet_return": -0.015604890621449319,
+ "testnet_return": -0.018129893866485003,
  "transfers_left_out": 0,
  "testnet_equity_from": 194296.78,
  "paper_return_journal": 0.0007610000000000117,
  "paper_journal_from": "2026-11-20 06:34:18.710792",
  "paper_journal_to": "2026-11-22 05:35:16.877306",
  "paper_equity_from": 10000.0,
- "paper_price_gain_modelled": -0.012462297743239235,
- "paper_return_modelled": -0.011740840933291228,
+ "paper_price_gain_modelled": -0.014585105074520925,
+ "paper_return_modelled": -0.013863648264572918,
  "paper_parts": {
-  "price": -0.012462297743239235,
+  "price": -0.014585105074520925,
   "costs": -0.003821578253188477,
   "funding": 0.004543035063136485
  },
- "gap_to_paper": -0.003864049688158091,
- "gap_to_paper_prices": -0.003142592878210084,
+ "gap_to_paper": -0.0042662456019120845,
+ "gap_to_paper_prices": -0.0035447887919640778,
  "parts": {
-  "testnet_prices": 0.008868701159123693,
-  "tracking": 0.07489392501147178,
+  "testnet_prices": 0.008734254386511205,
+  "tracking": 0.08028847093910929,
   "funding_testnet": null,
   "funding_tracking": -0.003185648754449643,
-  "fees": -0.0010918386964518915,
-  "slippage": -0.01211545466682463,
+  "fees": -0.0011071016565482967,
+  "slippage": -0.012148192677202366,
   "paper_costs": -0.0008788737432066148,
-  "rest": -0.07035485999782079
+  "rest": -0.07596915409612567
  },
  "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 267 of 882 rows match the positions in the fill logs, so it is not this copy's account",
  "funding_testnet_at_mainnet_rates": 0.0005620783541102365,
  "prices": {
-  "cycles_with_marks": 31,
-  "edge_prices_filled": 6,
+  "cycles_with_marks": 32,
+  "edge_prices_filled": 0,
   "fills_without_entry_price": 0,
   "testnet_edges": "recorded marks"
  },
  "unrated": [],
  "execution": {
-  "filled_orders": 196,
+  "filled_orders": 203,
   "minimum_rejections": 0,
   "no_book_rejections": 1,
-  "minimum_skips": 59
+  "minimum_skips": 62
  },
  "real_legs": 25,
  "shadow_legs": 62,
- "fill_notional": 484005.28122499975,
+ "fill_notional": 490595.3624549998,
  "unpriced": [],
  "testnet_price_worst": {
-  "WLFI": -3e-05,
-  "XLM": -3e-05,
+  "WLFI": -7e-05,
+  "XLM": -0.0,
+  "AAVE": -0.0,
+  "SUI": -0.0,
   "SPX": -0.0,
-  "AERO": 0.0,
-  "DOT": 0.0,
-  "ASTER": 0.0
+  "AERO": 0.0
  },
  "testnet_price_best": {
-  "BNB": 0.00064,
+  "BNB": 0.00065,
   "NEAR": 0.0008,
-  "XMR": 0.00116,
-  "BTC": 0.00279
+  "XMR": 0.00109,
+  "BTC": 0.00281
  },
  "tracking_worst": {
-  "BTC": -0.01382,
-  "BNB": -0.00609,
-  "USELESS": -0.00152,
-  "GRASS": -0.00117,
+  "BTC": -0.01383,
+  "BNB": -0.00611,
+  "USELESS": -0.00156,
+  "GRASS": -0.0012,
   "STRK": -0.00061,
   "PONS": -0.00055
  },
  "tracking_best": {
-  "JUP": 0.00454,
-  "ADA": 0.00535,
-  "XMR": 0.00971,
-  "spot:HYPE": 0.04749
+  "JUP": 0.00452,
+  "ADA": 0.00538,
+  "XMR": 0.00976,
+  "spot:HYPE": 0.05274
  }
 }

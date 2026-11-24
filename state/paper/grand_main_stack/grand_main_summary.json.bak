@@ -1,0 +1,3567 @@
+{
+  "advisory_only": true,
+  "aum_capacity_by_venue_mode": {
+    "ALL_EXCHANGES_PRIME_CUSTODY": {
+      "breakeven_aum_sr1_usd": 3785356549.27,
+      "effective_grand_adv_usd": 45789500000.0,
+      "max_annual_profit_usd": 544858734.13,
+      "optimal_profit_aum_usd": 8134688648.68,
+      "tiers": [
+        {
+          "annual_impact_pct": 0.066,
+          "aum_usd": 200000.0,
+          "est_annual_profit_usd": 40054.95,
+          "net_ann_return_pct": 20.03,
+          "net_sharpe": 1.828,
+          "pov_pct": 0.0002
+        },
+        {
+          "annual_impact_pct": 0.149,
+          "aum_usd": 1000000.0,
+          "est_annual_profit_usd": 199453.74,
+          "net_ann_return_pct": 19.95,
+          "net_sharpe": 1.821,
+          "pov_pct": 0.0008
+        },
+        {
+          "annual_impact_pct": 0.47,
+          "aum_usd": 10000000.0,
+          "est_annual_profit_usd": 1962421.95,
+          "net_ann_return_pct": 19.62,
+          "net_sharpe": 1.791,
+          "pov_pct": 0.0079
+        },
+        {
+          "annual_impact_pct": 1.05,
+          "aum_usd": 50000000.0,
+          "est_annual_profit_usd": 9521831.26,
+          "net_ann_return_pct": 19.04,
+          "net_sharpe": 1.738,
+          "pov_pct": 0.0394
+        },
+        {
+          "annual_impact_pct": 2.348,
+          "aum_usd": 250000000.0,
+          "est_annual_profit_usd": 44363744.02,
+          "net_ann_return_pct": 17.75,
+          "net_sharpe": 1.62,
+          "pov_pct": 0.1971
+        }
+      ],
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY",
+      "zero_alpha_aum_usd": 18303049459.52
+    },
+    "ALL_EXCHANGES_SEPARATE_MARGIN": {
+      "breakeven_aum_sr1_usd": 2108776029.48,
+      "effective_grand_adv_usd": 37709000000.0,
+      "max_annual_profit_usd": 359046377.23,
+      "optimal_profit_aum_usd": 6268887935.26,
+      "tiers": [
+        {
+          "annual_impact_pct": 0.065,
+          "aum_usd": 200000.0,
+          "est_annual_profit_usd": 34235.2,
+          "net_ann_return_pct": 17.12,
+          "net_sharpe": 1.624,
+          "pov_pct": 0.0002
+        },
+        {
+          "annual_impact_pct": 0.145,
+          "aum_usd": 1000000.0,
+          "est_annual_profit_usd": 170376.25,
+          "net_ann_return_pct": 17.04,
+          "net_sharpe": 1.617,
+          "pov_pct": 0.0009
+        },
+        {
+          "annual_impact_pct": 0.458,
+          "aum_usd": 10000000.0,
+          "est_annual_profit_usd": 1672479.61,
+          "net_ann_return_pct": 16.72,
+          "net_sharpe": 1.587,
+          "pov_pct": 0.009
+        },
+        {
+          "annual_impact_pct": 1.023,
+          "aum_usd": 50000000.0,
+          "est_annual_profit_usd": 8079645.11,
+          "net_ann_return_pct": 16.16,
+          "net_sharpe": 1.533,
+          "pov_pct": 0.0452
+        },
+        {
+          "annual_impact_pct": 2.288,
+          "aum_usd": 250000000.0,
+          "est_annual_profit_usd": 37236951.45,
+          "net_ann_return_pct": 14.89,
+          "net_sharpe": 1.413,
+          "pov_pct": 0.2262
+        }
+      ],
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN",
+      "zero_alpha_aum_usd": 14104997854.33
+    },
+    "HYPERLIQUID_ONLY": {
+      "breakeven_aum_sr1_usd": 0.0,
+      "effective_grand_adv_usd": 2321000000.0,
+      "max_annual_profit_usd": 219276.92,
+      "optimal_profit_aum_usd": 19953009.14,
+      "tiers": [
+        {
+          "annual_impact_pct": 0.22,
+          "aum_usd": 200000.0,
+          "est_annual_profit_usd": 6153.7,
+          "net_ann_return_pct": 3.08,
+          "net_sharpe": 0.264,
+          "pov_pct": 0.0025
+        },
+        {
+          "annual_impact_pct": 0.492,
+          "aum_usd": 1000000.0,
+          "est_annual_profit_usd": 28048.49,
+          "net_ann_return_pct": 2.8,
+          "net_sharpe": 0.241,
+          "pov_pct": 0.0123
+        },
+        {
+          "annual_impact_pct": 1.556,
+          "aum_usd": 10000000.0,
+          "est_annual_profit_usd": 174089.74,
+          "net_ann_return_pct": 1.74,
+          "net_sharpe": 0.149,
+          "pov_pct": 0.1228
+        },
+        {
+          "annual_impact_pct": 3.479,
+          "aum_usd": 50000000.0,
+          "est_annual_profit_usd": 0.0,
+          "net_ann_return_pct": -0.18,
+          "net_sharpe": -0.016,
+          "pov_pct": 0.6139
+        },
+        {
+          "annual_impact_pct": 7.78,
+          "aum_usd": 250000000.0,
+          "est_annual_profit_usd": 0.0,
+          "net_ann_return_pct": -4.48,
+          "net_sharpe": -0.385,
+          "pov_pct": 3.0696
+        }
+      ],
+      "venue_mode": "HYPERLIQUID_ONLY",
+      "zero_alpha_aum_usd": 44894270.57
+    }
+  },
+  "cost_stress_ladder": [
+    {
+      "cagr_pct": 18.08,
+      "cost_mult": 1.0,
+      "ending_nav_usd": "314935.50",
+      "max_drawdown_pct": 12.33,
+      "passes_positive_return": true,
+      "sharpe": 1.6304
+    },
+    {
+      "cagr_pct": 14.59,
+      "cost_mult": 1.5,
+      "ending_nav_usd": "290101.11",
+      "max_drawdown_pct": 12.79,
+      "passes_positive_return": true,
+      "sharpe": 1.3454
+    },
+    {
+      "cagr_pct": 11.11,
+      "cost_mult": 2.0,
+      "ending_nav_usd": "266682.39",
+      "max_drawdown_pct": 13.26,
+      "passes_positive_return": true,
+      "sharpe": 1.0539
+    },
+    {
+      "cagr_pct": 4.28,
+      "cost_mult": 3.0,
+      "ending_nav_usd": "224277.00",
+      "max_drawdown_pct": 17.18,
+      "passes_positive_return": true,
+      "sharpe": 0.4522
+    }
+  ],
+  "date_range": {
+    "end": "2026-11-23",
+    "sim_days": 997,
+    "start": "2024-03-02"
+  },
+  "disclosures": [
+    "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA: unifies ALL real-data-runnable engines across Waves 1-19 (Live Early-Nov Core, Registered Wave 2-3, Disaggregated Top-150 Crypto, Wave 17 11-Engine Omni, Wave 18 Structural Specialists, Wave 12 SVI Crash Puts, Wave 13 Base Collateral Yield) with ZERO live order authority (live_order_capable=False).",
+    "FEE_SCHEDULE_VERIFIED=False: multi-venue maker/taker tiers, MT5 swaps, and prime-custody offsets require live broker verification prior to any funded capital.",
+    "External on-chain/CLOB engines (Flashloan EVM/Solana Jito, HyperEVM, DeFi Liquidations, Polymarket/Kalshi live CLOB, Intafaced live MM) are explicitly listed as REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN with zero fabricated returns.",
+    "Mainnet remains strictly disarmed (state/mainnet/ARMED absent, HARD_CAP_USD=$5,000, 0/21 live oms_switches enabled)."
+  ],
+  "engine_coverage_catalog": {
+    "active_entries": [
+      {
+        "engine_id": "hl_core_carry_trend",
+        "module": "apex/fund/hl_shadow.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "Real HL D1 + HL live funding + Binance funding rank",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Live Core"
+      },
+      {
+        "engine_id": "ma50_trend",
+        "module": "apex/fund/ma_trend.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "20-coin HL D1 50-day MA long-or-cash net of crossing + HL funding",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Live Core"
+      },
+      {
+        "engine_id": "bayes_band_trend",
+        "module": "apex/strategies/legacy_upgrade_synergies.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "Causal multi-horizon Bayesian trend on liquid HL majors",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Live Core"
+      },
+      {
+        "engine_id": "macro_shadow_etf",
+        "module": "apex/fund/macro_shadow.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "Real data/etf SPY/QQQ/TLT/GLD/UUP -> crypto spillover",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Live Core"
+      },
+      {
+        "engine_id": "asia_breakout_intraday",
+        "module": "apex/alpha/asia_breakout.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "Real 1H Asia-range breakout on BTC/ETH/PAXG H1",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Live Core"
+      },
+      {
+        "engine_id": "trend_vt_alpha",
+        "module": "apex/alpha/trend_vt.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "Real 1H Volatility-Targeted Trend on BTC/ETH/PAXG H1",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 1"
+      },
+      {
+        "engine_id": "frama_regime_alpha",
+        "module": "apex/alpha/frama_regime.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "Real 1H FRAMA fractal adaptive regime sleeve on BTC/ETH/PAXG H1",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 1"
+      },
+      {
+        "engine_id": "fast_hull_smc_alpha",
+        "module": "apex/alpha/fast_hull.py",
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "reason": "Real 1H FastHull & SMC Pullback sleeves with apex.features.context",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 1"
+      },
+      {
+        "engine_id": "orthogonal_factors_c312",
+        "module": "apex/strategies/orthogonal_factors.py",
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "reason": "HL_EDGE 143 BTC/ETH-orthogonal residual momentum + low-vol on data/universe",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 2"
+      },
+      {
+        "engine_id": "funding_persistence_c311",
+        "module": "apex/strategies/funding_persistence.py",
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "reason": "HL_EDGE 142 FIR beta-neutral carry on data/universe",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 2"
+      },
+      {
+        "engine_id": "spot_perp_basis_c315",
+        "module": "apex/strategies/spot_perp_basis.py",
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "reason": "HL_EDGE 146 468-coin unclamped perp-spot basis residual",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 2"
+      },
+      {
+        "engine_id": "xyz_clientele_tug_c316",
+        "module": "apex/strategies/xyz_clientele_tug.py",
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "reason": "HL_EDGE 147 70 xyz: single-stock intraday-vs-overnight spread",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 2"
+      },
+      {
+        "engine_id": "vol_tail_overlay",
+        "module": "apex/strategies/vol_tail_overlay.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Real BTC BVOL defined-risk convex tail-collar overlay",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 2"
+      },
+      {
+        "engine_id": "funding_dispersion_carry_c319",
+        "module": "apex/strategies/funding_dispersion_carry.py",
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "reason": "HL_EDGE 150 regime-scaled lagged Binance carry",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 3"
+      },
+      {
+        "engine_id": "low_turnover_blend_c320",
+        "module": "apex/strategies/low_turnover_blend.py",
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "reason": "HL_EDGE 151 <20x/yr netted slow carry + 60/120d vol-managed trend",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 3"
+      },
+      {
+        "engine_id": "legacy_upgrade_synergies_w6",
+        "module": "apex/strategies/legacy_upgrade_synergies.py",
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "reason": "hl_core_v2_turbo + bayes_trend_v2_smart + unlock_v2_beta_neutral on real parquets",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 6"
+      },
+      {
+        "engine_id": "vol_dispersion_rv_w6",
+        "module": "apex/strategies/vol_dispersion_rv.py",
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "reason": "Cross-sectional crypto vol dispersion RV + BTC/ETH BVOL VRP overlays",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 6"
+      },
+      {
+        "engine_id": "stat_arb_pca_w6",
+        "module": "apex/strategies/stat_arb_pca.py",
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "reason": "Causal rolling PCA statistical arbitrage residuals on Top-40 crypto perps",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 6"
+      },
+      {
+        "engine_id": "crypto_factor_model_w7",
+        "module": "apex/strategies/crypto_factor_model.py",
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "reason": "Fama-MacBeth 6-factor crypto cross-sectional model on Top-40 perps",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 7"
+      },
+      {
+        "engine_id": "macro_cross_asset_alpha_w7",
+        "module": "apex/strategies/macro_cross_asset_alpha.py",
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "reason": "SPY/GLD/QQQ/TLT/UUP macro regime + session spillover + breadth rotation",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 7"
+      },
+      {
+        "engine_id": "unified_real_tape_stack_9pillars",
+        "module": "apex/fund/unified_real_tape_stack.py",
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "reason": "Disaggregated net-of-cost Top-150 ML, Vol-Mom, Carry, Bayes, HIP-3, Cross-Venue, Intraday 1H, Kalman, Oracle",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 14-17"
+      },
+      {
+        "engine_id": "spot_basis_notices_delist_alpha",
+        "module": "apex/strategies/spot_basis_notices_delist_alpha.py",
+        "pillar": "SPOT_BASIS_DELIST_NOTICES",
+        "reason": "Real 93+ spot/perp basis pairs + 202+ exchange delist/listing notices",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "mt5_macro_fx_commodities_engine",
+        "module": "apex/strategies/mt5_macro_fx_commodities_engine.py",
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "reason": "Real 28-asset IC Markets MT5 Macro/FX/Metals/Energy/Rates/Indices",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "founder_chassis_gold_stable_arb_engine",
+        "module": "apex/strategies/founder_chassis_gold_stable_arb_engine.py",
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "reason": "Founder SuperATR Gold (MT5 2bp + HL 10bp) + Robot/Bayes chassis",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "meme_listing_unlock_alpha",
+        "module": "apex/strategies/meme_listing_unlock_alpha.py",
+        "pillar": "MEME_UNLOCKS_SPECIALISTS",
+        "reason": "Real meme velocity, listing post-hype decay, 329 cliff unlocks",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "w18_meme_extreme_carry_specialist",
+        "module": "apex/fund/market_regime_specialist_matrix.py",
+        "pillar": "MEME_UNLOCKS_SPECIALISTS",
+        "reason": "Wave 18 proven CRYPTO_MEMES_HIGHBETA CARRY_EXTREME_5_25PCT structural specialist",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 18"
+      },
+      {
+        "engine_id": "w18_gold_slow_trend_specialist",
+        "module": "apex/fund/market_regime_specialist_matrix.py",
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "reason": "Wave 18 proven PRECIOUS_METALS_GOLD TSMOM_SLOW_40_120 structural specialist",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 18"
+      },
+      {
+        "engine_id": "l2_depth_maker_mm_super_engine",
+        "module": "apex/strategies/l2_depth_maker_mm_super_engine.py",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "reason": "Real 555-coin L2 depth imbalance + 0.50x haircutted post-only maker rebate",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "hlp_liquidation_oi_flow_alpha",
+        "module": "apex/strategies/hlp_liquidation_oi_flow_alpha.py",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "reason": "Real HL OI crowding & forced liquidation cascade rebound",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "shock_seasonality_whale_twap_engine",
+        "module": "apex/strategies/shock_seasonality_whale_twap_engine.py",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "reason": "Real shock-cross resilience, seasonality clock, TWAP & vault flow",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "onchain_defi_vrp_events_engine",
+        "module": "apex/strategies/onchain_defi_vrp_events_engine.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Real BVOL 3-sigma wing VRP, DeFiLlama TVL/stablecoins, macro events",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "builder_markets_super_engine",
+        "module": "apex/strategies/builder_markets_super_engine.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Real HIP-3 xyz:/binance_tradfi builder markets",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "prediction_outcome_super_engine",
+        "module": "apex/strategies/prediction_outcome_super_engine.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Real HL Outcomes digital contracts",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "vol_surface_tail_hedge_svi_puts",
+        "module": "apex/options/vol_surface_tail_hedge.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Integrated funding-financed 10% OTM BTC crash puts (<=25% positive surplus, $0 borrow)",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 12"
+      },
+      {
+        "engine_id": "portfolio_margin_recycler_yield",
+        "module": "apex/fund/portfolio_margin_recycler.py",
+        "pillar": "TREASURY_YIELD_COLLATERAL",
+        "reason": "Layer-1 tokenized T-Bill/USDC base yield strictly on unencumbered idle collateral",
+        "status": "ACTIVE_REAL_PC_DATA",
+        "wave": "Wave 13"
+      }
+    ],
+    "active_real_pc_families": 35,
+    "external_only_entries": [
+      {
+        "engine_id": "flashloan_master_engine",
+        "module": "apex/strategies/flashloan_master_engine.py",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "reason": "Requires deployed Solidity/Rust flashloan contracts + live EVM/Solana RPC + Flashbots/Jito private relay",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 15"
+      },
+      {
+        "engine_id": "hyperevm_arb",
+        "module": "apex/strategies/hyperevm_arb.py",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "reason": "Requires live HyperEVM RPC & DEX pool state",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 12"
+      },
+      {
+        "engine_id": "solana_atomic_arb",
+        "module": "apex/strategies/solana_atomic_arb.py",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "reason": "Requires live Solana RPC & Jito block-engine bundle feed",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 12"
+      },
+      {
+        "engine_id": "defi_liquidation_keeper",
+        "module": "apex/strategies/defi_liquidation_keeper.py",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "reason": "Requires live Aave/Morpho/Kamino borrower health-factor stream",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 12"
+      },
+      {
+        "engine_id": "intent_rfq_solver",
+        "module": "apex/strategies/intent_rfq_solver.py",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "reason": "Requires live CoW/UniswapX/1inch RFQ auction orderflow",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 14"
+      },
+      {
+        "engine_id": "cross_chain_bridge_arb",
+        "module": "apex/strategies/cross_chain_bridge_arb.py",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "reason": "Requires multi-chain bridge liquidity quotes & settlement finality telemetry",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 14"
+      },
+      {
+        "engine_id": "clmm_active_lp_engine",
+        "module": "apex/strategies/clmm_active_lp_engine.py",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "reason": "Requires on-chain Uniswap v3/v4 / HyperSwap tick-level pool volume",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 14"
+      },
+      {
+        "engine_id": "intafaced_live_house_mm",
+        "module": "apex/desk/intafaced_adapter.py",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "reason": "Requires live Intafaced Exchange WS orderbook & MM SLA feed",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 15"
+      },
+      {
+        "engine_id": "maker_rebate_queue_engine",
+        "module": "apex/alpha/maker_rebate_queue_engine.py",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "reason": "Requires live L2/L3 sub-second orderbook queue telemetry & maker tier verification",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 10"
+      },
+      {
+        "engine_id": "orderbook_microprice_alpha",
+        "module": "apex/alpha/orderbook_microprice_alpha.py",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "reason": "Requires tick-level L2 bid/ask imbalance & OFI websocket stream",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 10"
+      },
+      {
+        "engine_id": "lead_lag_micro_alpha",
+        "module": "apex/strategies/lead_lag_micro_alpha.py",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "reason": "Requires synced sub-minute multi-venue 5m/15m price tape",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 14"
+      },
+      {
+        "engine_id": "implied_funding_swap_pendle_boros",
+        "module": "apex/strategies/implied_funding_swap_arb.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Requires live Pendle PT/YT & Boros implied-APR curve quotes",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 14"
+      },
+      {
+        "engine_id": "live_polymarket_kalshi_clob",
+        "module": "apex/strategies/prediction_market_arb.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Requires live Polymarket CLOB & Kalshi API orderbook snapshots",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 17"
+      },
+      {
+        "engine_id": "gamma_scalp_funding_arb",
+        "module": "apex/strategies/gamma_scalp_funding_arb.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Requires live Deribit options chain + HL perp delta-hedge gateway",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 14"
+      },
+      {
+        "engine_id": "rough_vol_variance_arb",
+        "module": "apex/strategies/rough_vol_variance_arb.py",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "reason": "Requires live multi-expiry implied-volatility options surface feed",
+        "status": "REQUIRES_EXTERNAL_LIVE_FEED_OR_CHAIN",
+        "wave": "Wave 14"
+      }
+    ],
+    "requires_external_live_feed_or_chain": 15,
+    "total_engine_families_accounted": 50
+  },
+  "engine_id": "apex_grand_combined_main_stack",
+  "engine_version": "19.0.0",
+  "engines_loaded": [
+    "ma50_trend",
+    "bayes_band_trend",
+    "hl_core_carry_trend",
+    "macro_shadow_etf",
+    "asia_breakout_intraday",
+    "orthogonal_factors_c312",
+    "low_turnover_blend_c320",
+    "funding_dispersion_carry_c319",
+    "funding_persistence_c311",
+    "xyz_clientele_tug_c316",
+    "unified_real_tape_stack",
+    "spot_basis_notices_delist_alpha",
+    "builder_markets_super_engine",
+    "founder_chassis_gold_stable_arb_engine",
+    "hlp_liquidation_oi_flow_alpha",
+    "l2_depth_maker_mm_super_engine",
+    "meme_listing_unlock_alpha",
+    "mt5_macro_fx_commodities_engine",
+    "prediction_outcome_super_engine",
+    "shock_seasonality_whale_twap_engine",
+    "onchain_defi_vrp_events_engine",
+    "market_regime_specialist_matrix",
+    "spot_perp_basis_c315",
+    "legacy_upgrade_synergies_w6",
+    "vol_dispersion_rv_w6",
+    "crypto_factor_model_w7",
+    "macro_cross_asset_alpha_w7",
+    "vol_tail_overlay",
+    "trend_vt_alpha",
+    "frama_regime_alpha",
+    "fast_hull_smc_alpha",
+    "stat_arb_pca_w6"
+  ],
+  "execution_mode": "PAPER_SHADOW_ONLY",
+  "fee_schedule_verified": false,
+  "flagship_grand_stack": {
+    "cohorts_pnl_usd": {
+      "LIVE_CORE": "-8619.11",
+      "TOP150_PILLAR": "216.22",
+      "WAVE17_OMNI": "130739.96",
+      "WAVE18_SPEC": "5323.90",
+      "WAVE2_3": "-6165.86",
+      "WAVE6_7": "405.06"
+    },
+    "decimal_nav_accounting": {
+      "alpha_pnl_usd": "121900.17",
+      "conservation_residual_usd": "0.00",
+      "ending_nav_usd": "314935.50",
+      "exact_conservation_passed": true,
+      "financing_cost_usd": "4415.91",
+      "idle_yield_pnl_usd": "16104.81",
+      "insolvency_writeoff_usd": "0.00",
+      "net_pnl_usd": "114935.50",
+      "peak_nav_usd": "315007.41",
+      "put_payoff_usd": "13633.27",
+      "put_spend_usd": "21173.14",
+      "rebal_cost_usd": "10664.86",
+      "rounding_mode": "ROUND_HALF_UP",
+      "starting_nav_usd": "200000.00",
+      "transfer_cost_usd": "448.84"
+    },
+    "equity_curve_tail": [
+      {
+        "date": "2026-05-28",
+        "nav_usd": "304239.66"
+      },
+      {
+        "date": "2026-05-29",
+        "nav_usd": "304925.77"
+      },
+      {
+        "date": "2026-05-30",
+        "nav_usd": "303347.22"
+      },
+      {
+        "date": "2026-05-31",
+        "nav_usd": "304201.70"
+      },
+      {
+        "date": "2026-06-01",
+        "nav_usd": "304425.04"
+      },
+      {
+        "date": "2026-06-02",
+        "nav_usd": "305024.68"
+      },
+      {
+        "date": "2026-06-03",
+        "nav_usd": "300588.31"
+      },
+      {
+        "date": "2026-06-04",
+        "nav_usd": "300961.53"
+      },
+      {
+        "date": "2026-06-05",
+        "nav_usd": "300966.99"
+      },
+      {
+        "date": "2026-06-06",
+        "nav_usd": "301579.13"
+      },
+      {
+        "date": "2026-06-07",
+        "nav_usd": "302326.64"
+      },
+      {
+        "date": "2026-06-08",
+        "nav_usd": "303714.73"
+      },
+      {
+        "date": "2026-06-09",
+        "nav_usd": "304204.70"
+      },
+      {
+        "date": "2026-06-10",
+        "nav_usd": "306695.06"
+      },
+      {
+        "date": "2026-06-11",
+        "nav_usd": "306126.73"
+      },
+      {
+        "date": "2026-06-12",
+        "nav_usd": "307341.42"
+      },
+      {
+        "date": "2026-06-13",
+        "nav_usd": "308136.00"
+      },
+      {
+        "date": "2026-06-14",
+        "nav_usd": "308116.87"
+      },
+      {
+        "date": "2026-06-15",
+        "nav_usd": "308639.18"
+      },
+      {
+        "date": "2026-06-16",
+        "nav_usd": "308772.31"
+      },
+      {
+        "date": "2026-06-17",
+        "nav_usd": "308273.34"
+      },
+      {
+        "date": "2026-06-18",
+        "nav_usd": "307734.02"
+      },
+      {
+        "date": "2026-06-19",
+        "nav_usd": "310577.57"
+      },
+      {
+        "date": "2026-06-20",
+        "nav_usd": "309807.00"
+      },
+      {
+        "date": "2026-06-21",
+        "nav_usd": "310561.69"
+      },
+      {
+        "date": "2026-06-22",
+        "nav_usd": "310410.15"
+      },
+      {
+        "date": "2026-06-23",
+        "nav_usd": "310157.39"
+      },
+      {
+        "date": "2026-06-24",
+        "nav_usd": "309883.67"
+      },
+      {
+        "date": "2026-06-25",
+        "nav_usd": "309355.22"
+      },
+      {
+        "date": "2026-06-26",
+        "nav_usd": "309560.23"
+      },
+      {
+        "date": "2026-06-27",
+        "nav_usd": "310133.83"
+      },
+      {
+        "date": "2026-06-28",
+        "nav_usd": "310058.29"
+      },
+      {
+        "date": "2026-06-29",
+        "nav_usd": "310827.06"
+      },
+      {
+        "date": "2026-06-30",
+        "nav_usd": "310988.69"
+      },
+      {
+        "date": "2026-07-01",
+        "nav_usd": "298622.55"
+      },
+      {
+        "date": "2026-07-02",
+        "nav_usd": "298750.27"
+      },
+      {
+        "date": "2026-07-03",
+        "nav_usd": "298228.31"
+      },
+      {
+        "date": "2026-07-04",
+        "nav_usd": "297589.26"
+      },
+      {
+        "date": "2026-07-05",
+        "nav_usd": "297665.23"
+      },
+      {
+        "date": "2026-07-06",
+        "nav_usd": "297760.80"
+      },
+      {
+        "date": "2026-07-07",
+        "nav_usd": "297895.02"
+      },
+      {
+        "date": "2026-07-08",
+        "nav_usd": "297801.90"
+      },
+      {
+        "date": "2026-07-09",
+        "nav_usd": "298207.76"
+      },
+      {
+        "date": "2026-07-10",
+        "nav_usd": "298315.19"
+      },
+      {
+        "date": "2026-07-11",
+        "nav_usd": "298663.32"
+      },
+      {
+        "date": "2026-07-12",
+        "nav_usd": "298673.84"
+      },
+      {
+        "date": "2026-07-13",
+        "nav_usd": "296622.97"
+      },
+      {
+        "date": "2026-07-14",
+        "nav_usd": "296630.81"
+      },
+      {
+        "date": "2026-07-15",
+        "nav_usd": "296689.51"
+      },
+      {
+        "date": "2026-07-16",
+        "nav_usd": "297042.70"
+      },
+      {
+        "date": "2026-07-17",
+        "nav_usd": "296976.71"
+      },
+      {
+        "date": "2026-07-18",
+        "nav_usd": "296980.29"
+      },
+      {
+        "date": "2026-07-19",
+        "nav_usd": "297066.34"
+      },
+      {
+        "date": "2026-07-20",
+        "nav_usd": "296922.58"
+      },
+      {
+        "date": "2026-07-21",
+        "nav_usd": "296907.83"
+      },
+      {
+        "date": "2026-07-22",
+        "nav_usd": "296826.07"
+      },
+      {
+        "date": "2026-07-23",
+        "nav_usd": "297042.41"
+      },
+      {
+        "date": "2026-07-24",
+        "nav_usd": "297150.90"
+      },
+      {
+        "date": "2026-07-25",
+        "nav_usd": "297222.95"
+      },
+      {
+        "date": "2026-07-26",
+        "nav_usd": "296389.67"
+      },
+      {
+        "date": "2026-07-27",
+        "nav_usd": "296656.64"
+      },
+      {
+        "date": "2026-07-28",
+        "nav_usd": "297262.00"
+      },
+      {
+        "date": "2026-07-29",
+        "nav_usd": "296861.17"
+      },
+      {
+        "date": "2026-07-30",
+        "nav_usd": "296968.41"
+      },
+      {
+        "date": "2026-07-31",
+        "nav_usd": "297590.19"
+      },
+      {
+        "date": "2026-08-01",
+        "nav_usd": "297832.42"
+      },
+      {
+        "date": "2026-08-02",
+        "nav_usd": "297675.79"
+      },
+      {
+        "date": "2026-08-03",
+        "nav_usd": "298219.55"
+      },
+      {
+        "date": "2026-08-04",
+        "nav_usd": "298668.18"
+      },
+      {
+        "date": "2026-08-05",
+        "nav_usd": "297145.09"
+      },
+      {
+        "date": "2026-08-06",
+        "nav_usd": "297008.76"
+      },
+      {
+        "date": "2026-08-07",
+        "nav_usd": "296208.52"
+      },
+      {
+        "date": "2026-08-08",
+        "nav_usd": "296400.07"
+      },
+      {
+        "date": "2026-08-09",
+        "nav_usd": "296693.98"
+      },
+      {
+        "date": "2026-08-10",
+        "nav_usd": "296349.56"
+      },
+      {
+        "date": "2026-08-11",
+        "nav_usd": "296633.94"
+      },
+      {
+        "date": "2026-08-12",
+        "nav_usd": "297116.34"
+      },
+      {
+        "date": "2026-08-13",
+        "nav_usd": "297147.58"
+      },
+      {
+        "date": "2026-08-14",
+        "nav_usd": "297673.28"
+      },
+      {
+        "date": "2026-08-15",
+        "nav_usd": "297994.84"
+      },
+      {
+        "date": "2026-08-16",
+        "nav_usd": "298328.24"
+      },
+      {
+        "date": "2026-08-17",
+        "nav_usd": "298613.61"
+      },
+      {
+        "date": "2026-08-18",
+        "nav_usd": "298199.66"
+      },
+      {
+        "date": "2026-08-19",
+        "nav_usd": "294590.14"
+      },
+      {
+        "date": "2026-08-20",
+        "nav_usd": "294416.33"
+      },
+      {
+        "date": "2026-08-21",
+        "nav_usd": "295082.59"
+      },
+      {
+        "date": "2026-08-22",
+        "nav_usd": "295827.56"
+      },
+      {
+        "date": "2026-08-23",
+        "nav_usd": "295965.26"
+      },
+      {
+        "date": "2026-08-24",
+        "nav_usd": "296154.02"
+      },
+      {
+        "date": "2026-08-25",
+        "nav_usd": "297723.33"
+      },
+      {
+        "date": "2026-08-26",
+        "nav_usd": "295918.97"
+      },
+      {
+        "date": "2026-08-27",
+        "nav_usd": "296712.19"
+      },
+      {
+        "date": "2026-08-28",
+        "nav_usd": "295338.85"
+      },
+      {
+        "date": "2026-08-29",
+        "nav_usd": "295598.16"
+      },
+      {
+        "date": "2026-08-30",
+        "nav_usd": "296211.75"
+      },
+      {
+        "date": "2026-08-31",
+        "nav_usd": "296456.31"
+      },
+      {
+        "date": "2026-09-01",
+        "nav_usd": "295885.69"
+      },
+      {
+        "date": "2026-09-02",
+        "nav_usd": "295801.64"
+      },
+      {
+        "date": "2026-09-03",
+        "nav_usd": "296521.39"
+      },
+      {
+        "date": "2026-09-04",
+        "nav_usd": "296255.77"
+      },
+      {
+        "date": "2026-09-05",
+        "nav_usd": "295771.31"
+      },
+      {
+        "date": "2026-09-06",
+        "nav_usd": "296811.29"
+      },
+      {
+        "date": "2026-09-07",
+        "nav_usd": "297527.22"
+      },
+      {
+        "date": "2026-09-08",
+        "nav_usd": "299306.31"
+      },
+      {
+        "date": "2026-09-09",
+        "nav_usd": "300521.81"
+      },
+      {
+        "date": "2026-09-10",
+        "nav_usd": "298021.77"
+      },
+      {
+        "date": "2026-09-11",
+        "nav_usd": "298192.79"
+      },
+      {
+        "date": "2026-09-12",
+        "nav_usd": "298123.38"
+      },
+      {
+        "date": "2026-09-13",
+        "nav_usd": "298420.79"
+      },
+      {
+        "date": "2026-09-14",
+        "nav_usd": "296941.39"
+      },
+      {
+        "date": "2026-09-15",
+        "nav_usd": "297514.23"
+      },
+      {
+        "date": "2026-09-16",
+        "nav_usd": "297786.56"
+      },
+      {
+        "date": "2026-09-17",
+        "nav_usd": "297374.52"
+      },
+      {
+        "date": "2026-09-18",
+        "nav_usd": "296730.06"
+      },
+      {
+        "date": "2026-09-19",
+        "nav_usd": "295215.08"
+      },
+      {
+        "date": "2026-09-20",
+        "nav_usd": "295766.81"
+      },
+      {
+        "date": "2026-09-21",
+        "nav_usd": "292923.38"
+      },
+      {
+        "date": "2026-09-22",
+        "nav_usd": "292312.46"
+      },
+      {
+        "date": "2026-09-23",
+        "nav_usd": "293462.01"
+      },
+      {
+        "date": "2026-09-24",
+        "nav_usd": "293348.50"
+      },
+      {
+        "date": "2026-09-25",
+        "nav_usd": "293536.57"
+      },
+      {
+        "date": "2026-09-26",
+        "nav_usd": "293759.90"
+      },
+      {
+        "date": "2026-09-27",
+        "nav_usd": "294099.55"
+      },
+      {
+        "date": "2026-09-28",
+        "nav_usd": "295055.71"
+      },
+      {
+        "date": "2026-09-29",
+        "nav_usd": "295842.54"
+      },
+      {
+        "date": "2026-09-30",
+        "nav_usd": "296170.85"
+      },
+      {
+        "date": "2026-10-01",
+        "nav_usd": "296748.32"
+      },
+      {
+        "date": "2026-10-02",
+        "nav_usd": "298405.80"
+      },
+      {
+        "date": "2026-10-03",
+        "nav_usd": "298306.69"
+      },
+      {
+        "date": "2026-10-04",
+        "nav_usd": "299672.23"
+      },
+      {
+        "date": "2026-10-05",
+        "nav_usd": "299990.09"
+      },
+      {
+        "date": "2026-10-06",
+        "nav_usd": "300140.26"
+      },
+      {
+        "date": "2026-10-07",
+        "nav_usd": "300149.69"
+      },
+      {
+        "date": "2026-10-08",
+        "nav_usd": "300178.04"
+      },
+      {
+        "date": "2026-10-09",
+        "nav_usd": "300113.37"
+      },
+      {
+        "date": "2026-10-10",
+        "nav_usd": "300260.21"
+      },
+      {
+        "date": "2026-10-11",
+        "nav_usd": "300509.18"
+      },
+      {
+        "date": "2026-10-12",
+        "nav_usd": "300874.72"
+      },
+      {
+        "date": "2026-10-13",
+        "nav_usd": "300912.69"
+      },
+      {
+        "date": "2026-10-14",
+        "nav_usd": "300903.93"
+      },
+      {
+        "date": "2026-10-15",
+        "nav_usd": "302315.86"
+      },
+      {
+        "date": "2026-10-16",
+        "nav_usd": "302380.74"
+      },
+      {
+        "date": "2026-10-17",
+        "nav_usd": "301075.24"
+      },
+      {
+        "date": "2026-10-18",
+        "nav_usd": "302167.64"
+      },
+      {
+        "date": "2026-10-19",
+        "nav_usd": "303582.92"
+      },
+      {
+        "date": "2026-10-20",
+        "nav_usd": "303581.83"
+      },
+      {
+        "date": "2026-10-21",
+        "nav_usd": "303743.68"
+      },
+      {
+        "date": "2026-10-22",
+        "nav_usd": "306421.14"
+      },
+      {
+        "date": "2026-10-23",
+        "nav_usd": "306333.88"
+      },
+      {
+        "date": "2026-10-24",
+        "nav_usd": "306749.22"
+      },
+      {
+        "date": "2026-10-25",
+        "nav_usd": "306720.10"
+      },
+      {
+        "date": "2026-10-26",
+        "nav_usd": "307220.86"
+      },
+      {
+        "date": "2026-10-27",
+        "nav_usd": "307195.62"
+      },
+      {
+        "date": "2026-10-28",
+        "nav_usd": "307613.10"
+      },
+      {
+        "date": "2026-10-29",
+        "nav_usd": "308196.15"
+      },
+      {
+        "date": "2026-10-30",
+        "nav_usd": "308966.30"
+      },
+      {
+        "date": "2026-10-31",
+        "nav_usd": "309871.54"
+      },
+      {
+        "date": "2026-11-01",
+        "nav_usd": "309763.25"
+      },
+      {
+        "date": "2026-11-02",
+        "nav_usd": "309554.63"
+      },
+      {
+        "date": "2026-11-03",
+        "nav_usd": "309607.99"
+      },
+      {
+        "date": "2026-11-04",
+        "nav_usd": "308907.61"
+      },
+      {
+        "date": "2026-11-05",
+        "nav_usd": "308936.98"
+      },
+      {
+        "date": "2026-11-06",
+        "nav_usd": "308964.19"
+      },
+      {
+        "date": "2026-11-07",
+        "nav_usd": "308972.76"
+      },
+      {
+        "date": "2026-11-08",
+        "nav_usd": "308969.22"
+      },
+      {
+        "date": "2026-11-09",
+        "nav_usd": "308994.60"
+      },
+      {
+        "date": "2026-11-10",
+        "nav_usd": "309019.98"
+      },
+      {
+        "date": "2026-11-11",
+        "nav_usd": "309045.36"
+      },
+      {
+        "date": "2026-11-12",
+        "nav_usd": "309129.03"
+      },
+      {
+        "date": "2026-11-13",
+        "nav_usd": "309154.42"
+      },
+      {
+        "date": "2026-11-14",
+        "nav_usd": "312122.37"
+      },
+      {
+        "date": "2026-11-15",
+        "nav_usd": "312119.44"
+      },
+      {
+        "date": "2026-11-16",
+        "nav_usd": "312438.49"
+      },
+      {
+        "date": "2026-11-17",
+        "nav_usd": "312384.47"
+      },
+      {
+        "date": "2026-11-18",
+        "nav_usd": "313181.62"
+      },
+      {
+        "date": "2026-11-19",
+        "nav_usd": "313994.99"
+      },
+      {
+        "date": "2026-11-20",
+        "nav_usd": "315007.41"
+      },
+      {
+        "date": "2026-11-21",
+        "nav_usd": "314931.73"
+      },
+      {
+        "date": "2026-11-22",
+        "nav_usd": "314919.64"
+      },
+      {
+        "date": "2026-11-23",
+        "nav_usd": "314935.50"
+      }
+    ],
+    "metrics": {
+      "ann_return": 0.171823,
+      "ann_vol": 0.105386,
+      "avg_daily_geo_pct": 0.0456,
+      "btc_beta": -0.0285,
+      "cagr": 0.180841,
+      "calmar": 1.4669,
+      "cvar_95": 0.01384,
+      "cvar_99": 0.022801,
+      "dsr_320": 0.0509,
+      "max_drawdown": 0.123277,
+      "n_bars": 997.0,
+      "profit_factor": 1.2859,
+      "psr": 0.9954,
+      "sharpe": 1.6304,
+      "sortino": 2.3146,
+      "total_return": 0.574678,
+      "var_95": 0.008224,
+      "var_99": 0.017029,
+      "win_rate": 0.5677
+    },
+    "pillars": {
+      "LIVE_CORE_EARLY_NOV": {
+        "avg_weight": 0.0384,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "-8619.11",
+        "sleeve_count": 9
+      },
+      "MEME_UNLOCKS_SPECIALISTS": {
+        "avg_weight": 0.0692,
+        "pillar": "MEME_UNLOCKS_SPECIALISTS",
+        "pnl_contribution_usd": "1596.43",
+        "sleeve_count": 2
+      },
+      "MICRO_L2_MM_FLOW": {
+        "avg_weight": 0.2764,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "26387.35",
+        "sleeve_count": 11
+      },
+      "MT5_MACRO_FX_GOLD": {
+        "avg_weight": 0.2551,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "12620.54",
+        "sleeve_count": 6
+      },
+      "OPTIONS_VRP_DEFI_OUTCOMES": {
+        "avg_weight": 0.0415,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "-4527.94",
+        "sleeve_count": 13
+      },
+      "SPOT_BASIS_DELIST_NOTICES": {
+        "avg_weight": 0.0892,
+        "pillar": "SPOT_BASIS_DELIST_NOTICES",
+        "pnl_contribution_usd": "99987.48",
+        "sleeve_count": 3
+      },
+      "TOP150_CRYPTO_DISAGGREGATED": {
+        "avg_weight": 0.0579,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "216.22",
+        "sleeve_count": 9
+      },
+      "WAVE2_3_REGISTERED_ALPHA": {
+        "avg_weight": 0.0264,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "-6165.86",
+        "sleeve_count": 6
+      },
+      "WAVE6_7_QUANT_ALPHA": {
+        "avg_weight": 0.1458,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "405.06",
+        "sleeve_count": 7
+      }
+    },
+    "portfolio_telemetry": {
+      "avg_active_sleeves": 51.3,
+      "avg_daily_rebal_turnover": 0.1857,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 3.4124,
+      "avg_margin_util": 0.4607,
+      "has_unresolved_marks": true,
+      "insolvent": false,
+      "latest_regime": "TREND_EXPANSION",
+      "latest_scaled_weights": {
+        "basis_combined": 0.832,
+        "founder_superatr_gold_mt5_2bp": 0.832,
+        "l2mm_post_only_maker_rebate_harvest": 0.832,
+        "w18_gold_slow_trend": 0.832
+      },
+      "latest_unit_weights": {
+        "basis_combined": 0.25,
+        "founder_superatr_gold_mt5_2bp": 0.25,
+        "l2mm_post_only_maker_rebate_harvest": 0.25,
+        "w18_gold_slow_trend": 0.25
+      },
+      "latest_venue_collateral_shares": {
+        "binance_cex": 0.1334,
+        "deribit_defi_pred": 0.0868,
+        "hip3_builder": 0.0868,
+        "hyperliquid_perp": 0.1773,
+        "ic_markets_mt5": 0.42,
+        "okx_bybit_cex": 0.0957
+      },
+      "margin_offset_mult": 1.0,
+      "max_gross_leverage": 4.727,
+      "max_margin_util": 0.6381,
+      "max_standalone_venue_margin_util": 0.8,
+      "safe_live_leverage_cap": 4.2,
+      "unresolved_mark_bars": 60
+    },
+    "prefix_sha256_16": "d3a304fb000f20de",
+    "profile": "DYNAMIC_RATCHET",
+    "sleeves": {
+      "basis_combined": {
+        "active_bars": 974,
+        "avg_weight": 0.0892,
+        "engine_id": "spot_basis_notices_delist_alpha",
+        "hl_only_eligible": false,
+        "label": "W17 spot_basis_notices_delist_alpha",
+        "latest_scaled_weight": 0.832,
+        "pillar": "SPOT_BASIS_DELIST_NOTICES",
+        "pnl_contribution_usd": "99987.48",
+        "sleeve_id": "basis_combined",
+        "standalone_cagr": 0.666086,
+        "standalone_max_dd": 0.170871,
+        "standalone_sharpe": 2.651,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "builder_builder_clientele_tug_fade": {
+        "active_bars": 406,
+        "avg_weight": 0.0,
+        "engine_id": "builder_markets_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 HIP-3 Builder: builder_clientele_tug_fade",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "builder_builder_clientele_tug_fade",
+        "standalone_cagr": -0.05201,
+        "standalone_max_dd": 0.076599,
+        "standalone_sharpe": -1.2087,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "builder_builder_rth_momentum_orb": {
+        "active_bars": 406,
+        "avg_weight": 0.0,
+        "engine_id": "builder_markets_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 HIP-3 Builder: builder_rth_momentum_orb",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "builder_builder_rth_momentum_orb",
+        "standalone_cagr": -0.092641,
+        "standalone_max_dd": 0.134576,
+        "standalone_sharpe": -1.4198,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "builder_builder_twin_parity_arb": {
+        "active_bars": 406,
+        "avg_weight": 0.0,
+        "engine_id": "builder_markets_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 HIP-3 Builder: builder_twin_parity_arb",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "builder_builder_twin_parity_arb",
+        "standalone_cagr": -0.007615,
+        "standalone_max_dd": 0.012045,
+        "standalone_sharpe": -1.1399,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "builder_hip3_weekend_gap_convergence": {
+        "active_bars": 406,
+        "avg_weight": 0.0173,
+        "engine_id": "builder_markets_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 HIP-3 Builder: hip3_weekend_gap_convergence",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "-2044.14",
+        "sleeve_id": "builder_hip3_weekend_gap_convergence",
+        "standalone_cagr": 0.014835,
+        "standalone_max_dd": 0.014217,
+        "standalone_sharpe": 0.7926,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "core_asia_breakout_gold_btc": {
+        "active_bars": 973,
+        "avg_weight": 0.0,
+        "engine_id": "asia_breakout_intraday",
+        "hl_only_eligible": true,
+        "label": "Live Core: AsiaBreakout H1 (BTC/ETH/PAXG)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "core_asia_breakout_gold_btc",
+        "standalone_cagr": -0.163051,
+        "standalone_max_dd": 0.466469,
+        "standalone_sharpe": -0.6506,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "core_bayes_band_trend": {
+        "active_bars": 996,
+        "avg_weight": 0.0275,
+        "engine_id": "bayes_band_trend",
+        "hl_only_eligible": true,
+        "label": "Live Core: Bayesian Multi-Horizon Trend (HL Majors)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "49.15",
+        "sleeve_id": "core_bayes_band_trend",
+        "standalone_cagr": 0.012086,
+        "standalone_max_dd": 0.034775,
+        "standalone_sharpe": 0.3819,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "core_hl_carry_binance_ranked": {
+        "active_bars": 996,
+        "avg_weight": 0.0072,
+        "engine_id": "hl_core_carry_trend",
+        "hl_only_eligible": true,
+        "label": "Live Core: HL Carry (Binance-Ranked Funding)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "-2184.78",
+        "sleeve_id": "core_hl_carry_binance_ranked",
+        "standalone_cagr": 0.215604,
+        "standalone_max_dd": 0.178869,
+        "standalone_sharpe": 1.084,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "core_ma50_trend_20coin": {
+        "active_bars": 996,
+        "avg_weight": 0.001,
+        "engine_id": "ma50_trend",
+        "hl_only_eligible": true,
+        "label": "Live Core: MA50 Trend (20 HL Perps)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "-2787.25",
+        "sleeve_id": "core_ma50_trend_20coin",
+        "standalone_cagr": 0.069246,
+        "standalone_max_dd": 0.460337,
+        "standalone_sharpe": 0.3657,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "core_macro_etf_spillover": {
+        "active_bars": 996,
+        "avg_weight": 0.0009,
+        "engine_id": "macro_shadow_etf",
+        "hl_only_eligible": true,
+        "label": "Live Core: Macro Shadow ETF-to-Perp Spillover",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "-3323.86",
+        "sleeve_id": "core_macro_etf_spillover",
+        "standalone_cagr": -0.222506,
+        "standalone_max_dd": 0.668983,
+        "standalone_sharpe": -0.4847,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "founder_founder_robot_breakout_bayes_band": {
+        "active_bars": 997,
+        "avg_weight": 0.0051,
+        "engine_id": "founder_chassis_gold_stable_arb_engine",
+        "hl_only_eligible": true,
+        "label": "Founder Chassis: founder_robot_breakout_bayes_band",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "650.97",
+        "sleeve_id": "founder_founder_robot_breakout_bayes_band",
+        "standalone_cagr": 0.004565,
+        "standalone_max_dd": 0.070245,
+        "standalone_sharpe": 0.1156,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "founder_futures_term_structure_rolldown": {
+        "active_bars": 997,
+        "avg_weight": 0.0,
+        "engine_id": "founder_chassis_gold_stable_arb_engine",
+        "hl_only_eligible": false,
+        "label": "Founder Chassis: futures_term_structure_rolldown",
+        "latest_scaled_weight": 0.0,
+        "pillar": "SPOT_BASIS_DELIST_NOTICES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "founder_futures_term_structure_rolldown",
+        "standalone_cagr": 0.0,
+        "standalone_max_dd": 0.0,
+        "standalone_sharpe": 0.0,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "founder_stablecoin_peg_yield_basis": {
+        "active_bars": 997,
+        "avg_weight": 0.0,
+        "engine_id": "founder_chassis_gold_stable_arb_engine",
+        "hl_only_eligible": false,
+        "label": "Founder Chassis: stablecoin_peg_yield_basis",
+        "latest_scaled_weight": 0.0,
+        "pillar": "SPOT_BASIS_DELIST_NOTICES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "founder_stablecoin_peg_yield_basis",
+        "standalone_cagr": 0.0,
+        "standalone_max_dd": 0.0,
+        "standalone_sharpe": 0.0,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "founder_superatr_gold_mt5_2bp": {
+        "active_bars": 997,
+        "avg_weight": 0.0966,
+        "engine_id": "founder_chassis_gold_stable_arb_engine",
+        "hl_only_eligible": false,
+        "label": "Founder SuperATR Gold (MT5 2bp)",
+        "latest_scaled_weight": 0.832,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "8212.85",
+        "sleeve_id": "founder_superatr_gold_mt5_2bp",
+        "standalone_cagr": 0.063101,
+        "standalone_max_dd": 0.03855,
+        "standalone_sharpe": 1.9359,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "hlp_hlp_counter_retail_flow": {
+        "active_bars": 763,
+        "avg_weight": 0.0,
+        "engine_id": "hlp_liquidation_oi_flow_alpha",
+        "hl_only_eligible": true,
+        "label": "W17 hlp: hlp_counter_retail_flow",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "hlp_hlp_counter_retail_flow",
+        "standalone_cagr": -0.097144,
+        "standalone_max_dd": 0.299133,
+        "standalone_sharpe": -0.3797,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "hlp_liquidation_cascade_rebound": {
+        "active_bars": 763,
+        "avg_weight": 0.0,
+        "engine_id": "hlp_liquidation_oi_flow_alpha",
+        "hl_only_eligible": true,
+        "label": "W17 hlp: liquidation_cascade_rebound",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "hlp_liquidation_cascade_rebound",
+        "standalone_cagr": -0.105441,
+        "standalone_max_dd": 0.420518,
+        "standalone_sharpe": -0.5592,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "hlp_oi_crowding_flush_alpha": {
+        "active_bars": 763,
+        "avg_weight": 0.0,
+        "engine_id": "hlp_liquidation_oi_flow_alpha",
+        "hl_only_eligible": true,
+        "label": "W17 hlp: oi_crowding_flush_alpha",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "hlp_oi_crowding_flush_alpha",
+        "standalone_cagr": -0.227271,
+        "standalone_max_dd": 0.431352,
+        "standalone_sharpe": -1.829,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "l2mm_intafaced_house_mm_inventory": {
+        "active_bars": 950,
+        "avg_weight": 0.0,
+        "engine_id": "l2_depth_maker_mm_super_engine",
+        "hl_only_eligible": false,
+        "label": "W17 l2mm: intafaced_house_mm_inventory",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "l2mm_intafaced_house_mm_inventory",
+        "standalone_cagr": -0.762082,
+        "standalone_max_dd": 0.977054,
+        "standalone_sharpe": -3.5084,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "l2mm_l2_depth_imbalance_alpha": {
+        "active_bars": 950,
+        "avg_weight": 0.0,
+        "engine_id": "l2_depth_maker_mm_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 l2mm: l2_depth_imbalance_alpha",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "l2mm_l2_depth_imbalance_alpha",
+        "standalone_cagr": -0.15895,
+        "standalone_max_dd": 0.392285,
+        "standalone_sharpe": -1.9667,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "l2mm_post_only_maker_rebate_harvest": {
+        "active_bars": 950,
+        "avg_weight": 0.2445,
+        "engine_id": "l2_depth_maker_mm_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 l2mm: post_only_maker_rebate_harvest",
+        "latest_scaled_weight": 0.832,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "27295.51",
+        "sleeve_id": "l2mm_post_only_maker_rebate_harvest",
+        "standalone_cagr": 0.057178,
+        "standalone_max_dd": 0.007325,
+        "standalone_sharpe": 3.9794,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "meme_combined": {
+        "active_bars": 996,
+        "avg_weight": 0.0,
+        "engine_id": "meme_listing_unlock_alpha",
+        "hl_only_eligible": true,
+        "label": "W17 meme_listing_unlock_alpha",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MEME_UNLOCKS_SPECIALISTS",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "meme_combined",
+        "standalone_cagr": -0.178032,
+        "standalone_max_dd": 0.552948,
+        "standalone_sharpe": -0.58,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "mt5_mt5_carry_macro": {
+        "active_bars": 684,
+        "avg_weight": 0.1009,
+        "engine_id": "mt5_macro_fx_commodities_engine",
+        "hl_only_eligible": false,
+        "label": "W17 mt5: mt5_carry_macro",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "10262.73",
+        "sleeve_id": "mt5_mt5_carry_macro",
+        "standalone_cagr": 0.059516,
+        "standalone_max_dd": 0.043793,
+        "standalone_sharpe": 1.1467,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "mt5_mt5_crisis_safe_haven": {
+        "active_bars": 684,
+        "avg_weight": 0.0232,
+        "engine_id": "mt5_macro_fx_commodities_engine",
+        "hl_only_eligible": false,
+        "label": "W17 mt5: mt5_crisis_safe_haven",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "-1859.19",
+        "sleeve_id": "mt5_mt5_crisis_safe_haven",
+        "standalone_cagr": -0.000772,
+        "standalone_max_dd": 0.042845,
+        "standalone_sharpe": -0.0141,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "mt5_mt5_risk_parity": {
+        "active_bars": 684,
+        "avg_weight": 0.0127,
+        "engine_id": "mt5_macro_fx_commodities_engine",
+        "hl_only_eligible": false,
+        "label": "W17 mt5: mt5_risk_parity",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "-7723.32",
+        "sleeve_id": "mt5_mt5_risk_parity",
+        "standalone_cagr": 0.068594,
+        "standalone_max_dd": 0.088221,
+        "standalone_sharpe": 0.663,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "mt5_mt5_ts_trend": {
+        "active_bars": 684,
+        "avg_weight": 0.0,
+        "engine_id": "mt5_macro_fx_commodities_engine",
+        "hl_only_eligible": false,
+        "label": "W17 mt5: mt5_ts_trend",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "mt5_mt5_ts_trend",
+        "standalone_cagr": -0.027461,
+        "standalone_max_dd": 0.144664,
+        "standalone_sharpe": -0.2188,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "pred_cross_venue_poly_kalshi_hl_arb": {
+        "active_bars": 17,
+        "avg_weight": 0.0,
+        "engine_id": "prediction_outcome_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 pred: cross_venue_poly_kalshi_hl_arb",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "pred_cross_venue_poly_kalshi_hl_arb",
+        "standalone_cagr": 0.0,
+        "standalone_max_dd": 0.0,
+        "standalone_sharpe": 0.0,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "pred_dutch_book_question_arb": {
+        "active_bars": 17,
+        "avg_weight": 0.0,
+        "engine_id": "prediction_outcome_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 pred: dutch_book_question_arb",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "pred_dutch_book_question_arb",
+        "standalone_cagr": 0.0,
+        "standalone_max_dd": 0.0,
+        "standalone_sharpe": 0.0,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "pred_hl_outcome_digital_fair_value": {
+        "active_bars": 17,
+        "avg_weight": 0.0,
+        "engine_id": "prediction_outcome_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 pred: hl_outcome_digital_fair_value",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "pred_hl_outcome_digital_fair_value",
+        "standalone_cagr": 0.0,
+        "standalone_max_dd": 0.0,
+        "standalone_sharpe": 0.0,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "pred_passive_binary_spread_mm": {
+        "active_bars": 17,
+        "avg_weight": 0.0,
+        "engine_id": "prediction_outcome_super_engine",
+        "hl_only_eligible": true,
+        "label": "W17 pred: passive_binary_spread_mm",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "pred_passive_binary_spread_mm",
+        "standalone_cagr": 0.0,
+        "standalone_max_dd": 0.0,
+        "standalone_sharpe": 0.0,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "shock_calendar_clock_seasonality_alpha": {
+        "active_bars": 974,
+        "avg_weight": 0.0,
+        "engine_id": "shock_seasonality_whale_twap_engine",
+        "hl_only_eligible": true,
+        "label": "W17 shock: calendar_clock_seasonality_alpha",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "shock_calendar_clock_seasonality_alpha",
+        "standalone_cagr": -0.001988,
+        "standalone_max_dd": 0.141779,
+        "standalone_sharpe": 0.0124,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "shock_shock_cross_resilience_continuation": {
+        "active_bars": 974,
+        "avg_weight": 0.0,
+        "engine_id": "shock_seasonality_whale_twap_engine",
+        "hl_only_eligible": true,
+        "label": "W17 shock: shock_cross_resilience_continuation",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "shock_shock_cross_resilience_continuation",
+        "standalone_cagr": 0.004266,
+        "standalone_max_dd": 0.11101,
+        "standalone_sharpe": 0.0987,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "shock_smart_money_vault_whale_flow": {
+        "active_bars": 974,
+        "avg_weight": 0.0125,
+        "engine_id": "shock_seasonality_whale_twap_engine",
+        "hl_only_eligible": true,
+        "label": "W17 shock: smart_money_vault_whale_flow",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "-2039.57",
+        "sleeve_id": "shock_smart_money_vault_whale_flow",
+        "standalone_cagr": -0.03672,
+        "standalone_max_dd": 0.239056,
+        "standalone_sharpe": -0.243,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "shock_twap_metaorder_lifecycle_alpha": {
+        "active_bars": 974,
+        "avg_weight": 0.0144,
+        "engine_id": "shock_seasonality_whale_twap_engine",
+        "hl_only_eligible": true,
+        "label": "W17 shock: twap_metaorder_lifecycle_alpha",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "480.44",
+        "sleeve_id": "shock_twap_metaorder_lifecycle_alpha",
+        "standalone_cagr": -0.054025,
+        "standalone_max_dd": 0.192184,
+        "standalone_sharpe": -1.148,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "u150_bayes_trend_expanded": {
+        "active_bars": 997,
+        "avg_weight": 0.0011,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: bayes_trend_expanded",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "-2104.10",
+        "sleeve_id": "u150_bayes_trend_expanded",
+        "standalone_cagr": -0.06812,
+        "standalone_max_dd": 0.633465,
+        "standalone_sharpe": 0.1851,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_cross_venue_hl_bn_funding": {
+        "active_bars": 997,
+        "avg_weight": 0.0074,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": false,
+        "label": "Top-150 Net Pillar: cross_venue_hl_bn_funding",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "-976.61",
+        "sleeve_id": "u150_cross_venue_hl_bn_funding",
+        "standalone_cagr": -0.097246,
+        "standalone_max_dd": 0.26346,
+        "standalone_sharpe": -3.5752,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_hip3_tradfi_gap_real": {
+        "active_bars": 997,
+        "avg_weight": 0.0,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: hip3_tradfi_gap_real",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "u150_hip3_tradfi_gap_real",
+        "standalone_cagr": 0.010068,
+        "standalone_max_dd": 0.180895,
+        "standalone_sharpe": 0.1419,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_intraday_session_breadth": {
+        "active_bars": 997,
+        "avg_weight": 0.0,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: intraday_session_breadth",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "u150_intraday_session_breadth",
+        "standalone_cagr": -0.217734,
+        "standalone_max_dd": 0.492555,
+        "standalone_sharpe": -1.6941,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_kalman_ecosystem_pairs": {
+        "active_bars": 997,
+        "avg_weight": 0.0,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: kalman_ecosystem_pairs",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "u150_kalman_ecosystem_pairs",
+        "standalone_cagr": -0.115829,
+        "standalone_max_dd": 0.343896,
+        "standalone_sharpe": -1.2895,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_ml_net_alpha_real": {
+        "active_bars": 997,
+        "avg_weight": 0.02,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: ml_net_alpha_real",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "-913.34",
+        "sleeve_id": "u150_ml_net_alpha_real",
+        "standalone_cagr": 0.173546,
+        "standalone_max_dd": 0.230871,
+        "standalone_sharpe": 0.8936,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_oracle_mark_dislocation": {
+        "active_bars": 997,
+        "avg_weight": 0.0,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: oracle_mark_dislocation",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "u150_oracle_mark_dislocation",
+        "standalone_cagr": -0.160416,
+        "standalone_max_dd": 0.380491,
+        "standalone_sharpe": -1.3658,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_xsec_funding_carry": {
+        "active_bars": 997,
+        "avg_weight": 0.0,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: xsec_funding_carry",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "u150_xsec_funding_carry",
+        "standalone_cagr": -0.030599,
+        "standalone_max_dd": 0.274449,
+        "standalone_sharpe": -0.0995,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "u150_xsec_vol_adj_momentum": {
+        "active_bars": 997,
+        "avg_weight": 0.0294,
+        "engine_id": "unified_real_tape_stack",
+        "hl_only_eligible": true,
+        "label": "Top-150 Net Pillar: xsec_vol_adj_momentum",
+        "latest_scaled_weight": 0.0,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "4210.27",
+        "sleeve_id": "u150_xsec_vol_adj_momentum",
+        "standalone_cagr": 0.208219,
+        "standalone_max_dd": 0.218141,
+        "standalone_sharpe": 1.0227,
+        "wave_cohort": "TOP150_PILLAR"
+      },
+      "vrp_bvol_variance_risk_premium": {
+        "active_bars": 950,
+        "avg_weight": 0.0242,
+        "engine_id": "onchain_defi_vrp_events_engine",
+        "hl_only_eligible": false,
+        "label": "W17 vrp: bvol_variance_risk_premium",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "-2483.80",
+        "sleeve_id": "vrp_bvol_variance_risk_premium",
+        "standalone_cagr": 0.006272,
+        "standalone_max_dd": 0.017614,
+        "standalone_sharpe": 0.4697,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "vrp_defi_tvl_stablecoin_flow": {
+        "active_bars": 950,
+        "avg_weight": 0.0,
+        "engine_id": "onchain_defi_vrp_events_engine",
+        "hl_only_eligible": false,
+        "label": "W17 vrp: defi_tvl_stablecoin_flow",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "vrp_defi_tvl_stablecoin_flow",
+        "standalone_cagr": -0.018457,
+        "standalone_max_dd": 0.123395,
+        "standalone_sharpe": -0.3098,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "vrp_macro_crypto_event_calendar": {
+        "active_bars": 950,
+        "avg_weight": 0.0,
+        "engine_id": "onchain_defi_vrp_events_engine",
+        "hl_only_eligible": false,
+        "label": "W17 vrp: macro_crypto_event_calendar",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "vrp_macro_crypto_event_calendar",
+        "standalone_cagr": -0.000356,
+        "standalone_max_dd": 0.036057,
+        "standalone_sharpe": 0.0003,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "vrp_onchain_yield_atomic_arb_sleeve": {
+        "active_bars": 950,
+        "avg_weight": 0.0,
+        "engine_id": "onchain_defi_vrp_events_engine",
+        "hl_only_eligible": false,
+        "label": "W17 vrp: onchain_yield_atomic_arb_sleeve",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "vrp_onchain_yield_atomic_arb_sleeve",
+        "standalone_cagr": 0.0,
+        "standalone_max_dd": 0.0,
+        "standalone_sharpe": 0.0,
+        "wave_cohort": "WAVE17_OMNI"
+      },
+      "w18_gold_slow_trend": {
+        "active_bars": 684,
+        "avg_weight": 0.0217,
+        "engine_id": "market_regime_specialist_matrix",
+        "hl_only_eligible": false,
+        "label": "Wave 18 Specialist: Precious Metals Slow Trend 40/120",
+        "latest_scaled_weight": 0.832,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "3727.47",
+        "sleeve_id": "w18_gold_slow_trend",
+        "standalone_cagr": 0.143411,
+        "standalone_max_dd": 0.077775,
+        "standalone_sharpe": 1.4699,
+        "wave_cohort": "WAVE18_SPEC"
+      },
+      "w18_meme_extreme_carry": {
+        "active_bars": 996,
+        "avg_weight": 0.0692,
+        "engine_id": "market_regime_specialist_matrix",
+        "hl_only_eligible": true,
+        "label": "Wave 18 Specialist: Crypto Memes Extreme Carry",
+        "latest_scaled_weight": 0.0,
+        "pillar": "MEME_UNLOCKS_SPECIALISTS",
+        "pnl_contribution_usd": "1596.43",
+        "sleeve_id": "w18_meme_extreme_carry",
+        "standalone_cagr": 0.009307,
+        "standalone_max_dd": 0.065278,
+        "standalone_sharpe": 0.3007,
+        "wave_cohort": "WAVE18_SPEC"
+      },
+      "w1_fast_hull": {
+        "active_bars": 974,
+        "avg_weight": 0.0,
+        "engine_id": "fast_hull_smc_alpha",
+        "hl_only_eligible": true,
+        "label": "Wave 1: FastHull Intraday (H1)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "w1_fast_hull",
+        "standalone_cagr": -0.271233,
+        "standalone_max_dd": 0.642292,
+        "standalone_sharpe": -1.4836,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "w1_frama_regime": {
+        "active_bars": 974,
+        "avg_weight": 0.0,
+        "engine_id": "frama_regime_alpha",
+        "hl_only_eligible": true,
+        "label": "Wave 1: FRAMA Fractal Regime (H1)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "w1_frama_regime",
+        "standalone_cagr": -0.373654,
+        "standalone_max_dd": 0.714699,
+        "standalone_sharpe": -2.122,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "w1_smc_pullback": {
+        "active_bars": 974,
+        "avg_weight": 0.0,
+        "engine_id": "fast_hull_smc_alpha",
+        "hl_only_eligible": true,
+        "label": "Wave 1: SMC Pullback Confluence (H1)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "w1_smc_pullback",
+        "standalone_cagr": -0.183518,
+        "standalone_max_dd": 0.460548,
+        "standalone_sharpe": -0.8174,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "w1_trend_vt": {
+        "active_bars": 974,
+        "avg_weight": 0.0018,
+        "engine_id": "trend_vt_alpha",
+        "hl_only_eligible": true,
+        "label": "Wave 1: TrendVT Volatility-Targeted Trend (H1)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "-372.37",
+        "sleeve_id": "w1_trend_vt",
+        "standalone_cagr": 0.019425,
+        "standalone_max_dd": 0.283081,
+        "standalone_sharpe": 0.2301,
+        "wave_cohort": "LIVE_CORE"
+      },
+      "w2_c311_funding_persistence_fir": {
+        "active_bars": 943,
+        "avg_weight": 0.0018,
+        "engine_id": "funding_persistence_c311",
+        "hl_only_eligible": true,
+        "label": "Wave 2 C311: FIR Beta-Neutral Carry",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "-3245.22",
+        "sleeve_id": "w2_c311_funding_persistence_fir",
+        "standalone_cagr": -0.112783,
+        "standalone_max_dd": 0.417401,
+        "standalone_sharpe": -0.6747,
+        "wave_cohort": "WAVE2_3"
+      },
+      "w2_c312_orthogonal_factors": {
+        "active_bars": 943,
+        "avg_weight": 0.0091,
+        "engine_id": "orthogonal_factors_c312",
+        "hl_only_eligible": true,
+        "label": "Wave 2 C312: Orthogonal Residual Mom + Low-Vol",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "1317.73",
+        "sleeve_id": "w2_c312_orthogonal_factors",
+        "standalone_cagr": 0.200516,
+        "standalone_max_dd": 0.214638,
+        "standalone_sharpe": 0.7794,
+        "wave_cohort": "WAVE2_3"
+      },
+      "w2_c315_spot_perp_basis": {
+        "active_bars": 943,
+        "avg_weight": 0.004,
+        "engine_id": "spot_perp_basis_c315",
+        "hl_only_eligible": false,
+        "label": "Wave 2 C315: Spot-Perp Basis Residual (468 Coins)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "-937.53",
+        "sleeve_id": "w2_c315_spot_perp_basis",
+        "standalone_cagr": 0.026103,
+        "standalone_max_dd": 0.180855,
+        "standalone_sharpe": 0.2895,
+        "wave_cohort": "WAVE2_3"
+      },
+      "w2_c316_xyz_clientele_tug": {
+        "active_bars": 674,
+        "avg_weight": 0.0,
+        "engine_id": "xyz_clientele_tug_c316",
+        "hl_only_eligible": true,
+        "label": "Wave 2 C316: XYZ Clientele Tug (70 Equities)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "w2_c316_xyz_clientele_tug",
+        "standalone_cagr": -0.058854,
+        "standalone_max_dd": 0.138666,
+        "standalone_sharpe": -0.5017,
+        "wave_cohort": "WAVE2_3"
+      },
+      "w2_vol_tail_overlay_btc": {
+        "active_bars": 919,
+        "avg_weight": 0.0,
+        "engine_id": "vol_tail_overlay",
+        "hl_only_eligible": false,
+        "label": "Wave 2: BTC BVOL Defined-Risk Tail Collar",
+        "latest_scaled_weight": 0.0,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "w2_vol_tail_overlay_btc",
+        "standalone_cagr": -0.01442,
+        "standalone_max_dd": 0.047922,
+        "standalone_sharpe": -0.5844,
+        "wave_cohort": "WAVE6_7"
+      },
+      "w3_c319_funding_dispersion_carry": {
+        "active_bars": 943,
+        "avg_weight": 0.0056,
+        "engine_id": "funding_dispersion_carry_c319",
+        "hl_only_eligible": true,
+        "label": "Wave 3 C319: Regime-Scaled Funding Dispersion Carry",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "-774.86",
+        "sleeve_id": "w3_c319_funding_dispersion_carry",
+        "standalone_cagr": 0.045239,
+        "standalone_max_dd": 0.225665,
+        "standalone_sharpe": 0.3652,
+        "wave_cohort": "WAVE2_3"
+      },
+      "w3_c320_low_turnover_blend": {
+        "active_bars": 943,
+        "avg_weight": 0.0059,
+        "engine_id": "low_turnover_blend_c320",
+        "hl_only_eligible": true,
+        "label": "Wave 3 C320: Low-Turnover Slow Carry + 60/120d Trend",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "-2525.98",
+        "sleeve_id": "w3_c320_low_turnover_blend",
+        "standalone_cagr": 0.046721,
+        "standalone_max_dd": 0.102523,
+        "standalone_sharpe": 0.6277,
+        "wave_cohort": "WAVE2_3"
+      },
+      "w6_bayes_trend_v2_smart": {
+        "active_bars": 943,
+        "avg_weight": 0.0309,
+        "engine_id": "legacy_upgrade_synergies_w6",
+        "hl_only_eligible": true,
+        "label": "Wave 6: Bayes Trend v2 Smart Router",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "3340.43",
+        "sleeve_id": "w6_bayes_trend_v2_smart",
+        "standalone_cagr": 0.034842,
+        "standalone_max_dd": 0.067116,
+        "standalone_sharpe": 0.5044,
+        "wave_cohort": "WAVE6_7"
+      },
+      "w6_hl_core_v2_turbo": {
+        "active_bars": 943,
+        "avg_weight": 0.004,
+        "engine_id": "legacy_upgrade_synergies_w6",
+        "hl_only_eligible": true,
+        "label": "Wave 6: HL Core v2 Turbo Carry",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "-3397.60",
+        "sleeve_id": "w6_hl_core_v2_turbo",
+        "standalone_cagr": 0.10395,
+        "standalone_max_dd": 0.21722,
+        "standalone_sharpe": 0.6391,
+        "wave_cohort": "WAVE6_7"
+      },
+      "w6_stat_arb_pca": {
+        "active_bars": 943,
+        "avg_weight": 0.0,
+        "engine_id": "stat_arb_pca_w6",
+        "hl_only_eligible": true,
+        "label": "Wave 6: Rolling PCA Stat-Arb (Top-40 Perps)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "w6_stat_arb_pca",
+        "standalone_cagr": -0.085987,
+        "standalone_max_dd": 0.281055,
+        "standalone_sharpe": -0.9944,
+        "wave_cohort": "WAVE6_7"
+      },
+      "w6_unlock_v2_beta_neutral": {
+        "active_bars": 943,
+        "avg_weight": 0.025,
+        "engine_id": "legacy_upgrade_synergies_w6",
+        "hl_only_eligible": true,
+        "label": "Wave 6: Unlock v2 Beta-Neutral Short (329 Unlocks)",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "-5147.57",
+        "sleeve_id": "w6_unlock_v2_beta_neutral",
+        "standalone_cagr": 0.086164,
+        "standalone_max_dd": 0.081957,
+        "standalone_sharpe": 1.0441,
+        "wave_cohort": "WAVE6_7"
+      },
+      "w6_vol_dispersion_rv": {
+        "active_bars": 943,
+        "avg_weight": 0.0478,
+        "engine_id": "vol_dispersion_rv_w6",
+        "hl_only_eligible": true,
+        "label": "Wave 6: Cross-Sectional Vol Dispersion RV",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "5084.78",
+        "sleeve_id": "w6_vol_dispersion_rv",
+        "standalone_cagr": 0.051129,
+        "standalone_max_dd": 0.055487,
+        "standalone_sharpe": 0.8876,
+        "wave_cohort": "WAVE6_7"
+      },
+      "w7_crypto_6factor_fama_macbeth": {
+        "active_bars": 943,
+        "avg_weight": 0.0,
+        "engine_id": "crypto_factor_model_w7",
+        "hl_only_eligible": true,
+        "label": "Wave 7: Fama-MacBeth 6-Factor Crypto Model",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "0.00",
+        "sleeve_id": "w7_crypto_6factor_fama_macbeth",
+        "standalone_cagr": -0.102094,
+        "standalone_max_dd": 0.347787,
+        "standalone_sharpe": -0.3511,
+        "wave_cohort": "WAVE6_7"
+      },
+      "w7_macro_cross_asset_alpha": {
+        "active_bars": 943,
+        "avg_weight": 0.0381,
+        "engine_id": "macro_cross_asset_alpha_w7",
+        "hl_only_eligible": true,
+        "label": "Wave 7: Macro Cross-Asset Regime & Spillover",
+        "latest_scaled_weight": 0.0,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "525.02",
+        "sleeve_id": "w7_macro_cross_asset_alpha",
+        "standalone_cagr": -0.001176,
+        "standalone_max_dd": 0.06452,
+        "standalone_sharpe": -0.016,
+        "wave_cohort": "WAVE6_7"
+      }
+    },
+    "svi_put_discipline": {
+      "enabled": true,
+      "principal_borrowed_usd": "0.00",
+      "put_payoff_usd": "13633.27",
+      "put_spend_usd": "21173.14",
+      "reconciled_funding_surplus_usd": "141204.38",
+      "surplus_utilization_ratio": 0.149947,
+      "within_25pct_surplus_cap": true
+    },
+    "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN"
+  },
+  "full_system_omnibus_model": {
+    "cohorts_pnl_usd": {
+      "EXTERNAL_INFRA_MODEL": "295995.27",
+      "LIVE_CORE": "-3397.98",
+      "TOP150_PILLAR": "-884.34",
+      "WAVE17_OMNI": "183841.61",
+      "WAVE18_SPEC": "5409.44",
+      "WAVE2_3": "-7047.25",
+      "WAVE6_7": "7068.52"
+    },
+    "disclosure": "OFFLINE_FULL_SYSTEM_INFRA_MODEL: combines ALL real-PC sleeves with 16 calibrated deterministic models for on-chain/MEV/flashloan/HFT-MM/CLOB/swap/options engines that require live external RPCs, deployed smart contracts, or broker APIs. Strictly separated from View 1 REAL_PC_DATA_ONLY; live_order_capable=False.",
+    "execution_mode": "PAPER_SHADOW_ONLY",
+    "external_engines_roadmap": [
+      {
+        "engine_id": "flashloan_master_engine",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Deployed Solidity flashloan router + private Flashbots/MEV-Share RPC",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_flashloan_v1_dex_arb"
+      },
+      {
+        "engine_id": "defi_liquidation_keeper",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Aave/Morpho/Kamino live health-factor watcher + OEV auction bidder",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_flashloan_v2_oev_liq"
+      },
+      {
+        "engine_id": "flashloan_master_engine",
+        "hl_ecosystem": false,
+        "live_prerequisite": "EVM archive RPC + wstETH/USDe/PT atomic mint-redeem contracts",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_flashloan_v3_peg_mint"
+      },
+      {
+        "engine_id": "clmm_active_lp_engine",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Uniswap v3/v4 & HyperSwap tick-level mempool/pool watcher",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_flashloan_v5_jit_lp"
+      },
+      {
+        "engine_id": "hyperevm_arb",
+        "hl_ecosystem": true,
+        "live_prerequisite": "Dedicated HyperEVM RPC node + HL CoreWrite/precompile executor",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_hyperevm_atomic_arb"
+      },
+      {
+        "engine_id": "solana_atomic_arb",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Low-latency Solana Geyser RPC + Jito block-engine Rust bundle signer",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_solana_jito_atomic_arb"
+      },
+      {
+        "engine_id": "intent_rfq_solver",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Solver bond + live CoW/UniswapX/1inch RFQ auction websocket",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_intent_rfq_solver"
+      },
+      {
+        "engine_id": "cross_chain_bridge_arb",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Multi-chain working-capital inventory + Stargate/Across/CCTP monitors",
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_cross_chain_bridge_arb"
+      },
+      {
+        "engine_id": "intafaced_live_house_mm",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Live Intafaced Exchange API/WS credentials + signed MM SLA",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_intafaced_live_house_mm"
+      },
+      {
+        "engine_id": "maker_rebate_queue_engine",
+        "hl_ecosystem": true,
+        "live_prerequisite": "VIP maker tier verification + co-located WS orderbook feed",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_hft_maker_rebate_queue"
+      },
+      {
+        "engine_id": "orderbook_microprice_alpha",
+        "hl_ecosystem": true,
+        "live_prerequisite": "Sub-second L2 depth feed + low-latency execution server (Y15)",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_orderbook_microprice_hft"
+      },
+      {
+        "engine_id": "lead_lag_micro_alpha",
+        "hl_ecosystem": true,
+        "live_prerequisite": "24/7 synced Binance/HL/Bybit 5m WebSocket bar recorder",
+        "pillar": "MICRO_L2_MM_FLOW",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_lead_lag_5m_mtf"
+      },
+      {
+        "engine_id": "implied_funding_swap_pendle_boros",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Pendle/Boros Arbitrum RPC + HL perp funding-hedge margin",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_pendle_boros_funding_swaps"
+      },
+      {
+        "engine_id": "live_polymarket_kalshi_clob",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Polymarket CLOB Polygon wallet + Kalshi REST/WS API keys",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_polymarket_kalshi_live_clob"
+      },
+      {
+        "engine_id": "gamma_scalp_funding_arb",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Deribit options account + automated HL perp delta hedger",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_gamma_scalp_funding_arb"
+      },
+      {
+        "engine_id": "rough_vol_variance_arb",
+        "hl_ecosystem": false,
+        "live_prerequisite": "Live Deribit multi-expiry IV surface feed + options API",
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "provenance": "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+        "sleeve_id": "ext_rough_vol_variance_arb"
+      }
+    ],
+    "external_infra_sleeves_count": 16,
+    "fee_schedule_verified": false,
+    "flagship_separate_margin": {
+      "ann_vol_pct": 13.31,
+      "avg_daily_geo_pct": 0.1159,
+      "avg_enb": 8.6309,
+      "avg_gross_leverage": 4.2565,
+      "btc_beta": 0.0693,
+      "cagr_pct": 52.62,
+      "conservation_residual_usd": "0.00",
+      "eligible_sleeves": 82,
+      "ending_nav_usd": "634721.25",
+      "exact_conservation_passed": true,
+      "max_drawdown_pct": 8.73,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "net_pnl_usd": "434721.25",
+      "profile": "DYNAMIC_RATCHET",
+      "sharpe": 3.2442,
+      "svi_put_payoff_usd": "19171.91",
+      "svi_put_principal_borrowed_usd": "0.00",
+      "svi_put_spend_usd": "55362.04",
+      "svi_put_within_25pct_cap": true,
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN"
+    },
+    "flagship_separate_margin_070_haircut": {
+      "ann_vol_pct": 13.22,
+      "avg_daily_geo_pct": 0.026,
+      "avg_enb": 8.6309,
+      "avg_gross_leverage": 4.2565,
+      "btc_beta": 0.0715,
+      "cagr_pct": 9.94,
+      "conservation_residual_usd": "0.00",
+      "eligible_sleeves": 82,
+      "ending_nav_usd": "259057.64",
+      "exact_conservation_passed": true,
+      "max_drawdown_pct": 14.37,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "net_pnl_usd": "59057.64",
+      "profile": "DYNAMIC_RATCHET",
+      "sharpe": 0.7827,
+      "svi_put_payoff_usd": "4147.87",
+      "svi_put_principal_borrowed_usd": "0.00",
+      "svi_put_spend_usd": "16020.09",
+      "svi_put_within_25pct_cap": true,
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN"
+    },
+    "flagship_separate_margin_2x_cost": {
+      "ann_vol_pct": 13.31,
+      "avg_daily_geo_pct": 0.0953,
+      "avg_enb": 8.6309,
+      "avg_gross_leverage": 4.2565,
+      "btc_beta": 0.0697,
+      "cagr_pct": 41.56,
+      "conservation_residual_usd": "0.00",
+      "eligible_sleeves": 82,
+      "ending_nav_usd": "516836.93",
+      "exact_conservation_passed": true,
+      "max_drawdown_pct": 10.14,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "net_pnl_usd": "316836.93",
+      "profile": "DYNAMIC_RATCHET",
+      "sharpe": 2.6789,
+      "svi_put_payoff_usd": "15419.98",
+      "svi_put_principal_borrowed_usd": "0.00",
+      "svi_put_spend_usd": "44570.96",
+      "svi_put_within_25pct_cap": true,
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN"
+    },
+    "hyperliquid_plus_hyperevm_ratchet": {
+      "ann_vol_pct": 12.13,
+      "avg_daily_geo_pct": 0.0193,
+      "avg_enb": 5.1873,
+      "avg_gross_leverage": 3.1771,
+      "btc_beta": 0.0062,
+      "cagr_pct": 7.29,
+      "conservation_residual_usd": "0.00",
+      "eligible_sleeves": 54,
+      "ending_nav_usd": "242390.57",
+      "exact_conservation_passed": true,
+      "max_drawdown_pct": 13.47,
+      "max_standalone_venue_margin_util_pct": 73.0,
+      "net_pnl_usd": "42390.57",
+      "profile": "DYNAMIC_RATCHET",
+      "sharpe": 0.6409,
+      "svi_put_payoff_usd": "3169.05",
+      "svi_put_principal_borrowed_usd": "0.00",
+      "svi_put_spend_usd": "5875.40",
+      "svi_put_within_25pct_cap": true,
+      "venue_mode": "HYPERLIQUID_ONLY"
+    },
+    "is_live_data": false,
+    "live_claims": false,
+    "live_order_capable": false,
+    "pillars": {
+      "LIVE_CORE_EARLY_NOV": {
+        "avg_weight": 0.0157,
+        "pillar": "LIVE_CORE_EARLY_NOV",
+        "pnl_contribution_usd": "-3397.98",
+        "sleeve_count": 9
+      },
+      "MEME_UNLOCKS_SPECIALISTS": {
+        "avg_weight": 0.0282,
+        "pillar": "MEME_UNLOCKS_SPECIALISTS",
+        "pnl_contribution_usd": "1118.53",
+        "sleeve_count": 2
+      },
+      "MICRO_L2_MM_FLOW": {
+        "avg_weight": 0.2784,
+        "pillar": "MICRO_L2_MM_FLOW",
+        "pnl_contribution_usd": "93852.70",
+        "sleeve_count": 15
+      },
+      "MT5_MACRO_FX_GOLD": {
+        "avg_weight": 0.1229,
+        "pillar": "MT5_MACRO_FX_GOLD",
+        "pnl_contribution_usd": "10487.94",
+        "sleeve_count": 6
+      },
+      "ONCHAIN_ATOMIC_MEV": {
+        "avg_weight": 0.2272,
+        "pillar": "ONCHAIN_ATOMIC_MEV",
+        "pnl_contribution_usd": "128646.89",
+        "sleeve_count": 8
+      },
+      "OPTIONS_VRP_DEFI_OUTCOMES": {
+        "avg_weight": 0.1643,
+        "pillar": "OPTIONS_VRP_DEFI_OUTCOMES",
+        "pnl_contribution_usd": "104223.49",
+        "sleeve_count": 17
+      },
+      "SPOT_BASIS_DELIST_NOTICES": {
+        "avg_weight": 0.0482,
+        "pillar": "SPOT_BASIS_DELIST_NOTICES",
+        "pnl_contribution_usd": "146916.77",
+        "sleeve_count": 3
+      },
+      "TOP150_CRYPTO_DISAGGREGATED": {
+        "avg_weight": 0.0214,
+        "pillar": "TOP150_CRYPTO_DISAGGREGATED",
+        "pnl_contribution_usd": "-884.34",
+        "sleeve_count": 9
+      },
+      "WAVE2_3_REGISTERED_ALPHA": {
+        "avg_weight": 0.0134,
+        "pillar": "WAVE2_3_REGISTERED_ALPHA",
+        "pnl_contribution_usd": "-7047.25",
+        "sleeve_count": 6
+      },
+      "WAVE6_7_QUANT_ALPHA": {
+        "avg_weight": 0.0802,
+        "pillar": "WAVE6_7_QUANT_ALPHA",
+        "pnl_contribution_usd": "7068.52",
+        "sleeve_count": 7
+      }
+    },
+    "prime_custody_dynamic_ratchet": {
+      "ann_vol_pct": 13.67,
+      "avg_daily_geo_pct": 0.1274,
+      "avg_enb": 8.6309,
+      "avg_gross_leverage": 4.4579,
+      "btc_beta": 0.0693,
+      "cagr_pct": 59.15,
+      "conservation_residual_usd": "0.00",
+      "eligible_sleeves": 82,
+      "ending_nav_usd": "711655.99",
+      "exact_conservation_passed": true,
+      "max_drawdown_pct": 8.6,
+      "max_standalone_venue_margin_util_pct": 42.12,
+      "net_pnl_usd": "511655.99",
+      "profile": "DYNAMIC_RATCHET",
+      "sharpe": 3.4701,
+      "svi_put_payoff_usd": "21130.48",
+      "svi_put_principal_borrowed_usd": "0.00",
+      "svi_put_spend_usd": "62088.45",
+      "svi_put_within_25pct_cap": true,
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY"
+    },
+    "prime_custody_max_prop_50v": {
+      "ann_vol_pct": 17.87,
+      "avg_daily_geo_pct": 0.1617,
+      "avg_enb": 8.6309,
+      "avg_gross_leverage": 5.8297,
+      "btc_beta": 0.0911,
+      "cagr_pct": 80.37,
+      "conservation_residual_usd": "0.00",
+      "eligible_sleeves": 82,
+      "ending_nav_usd": "1001766.94",
+      "exact_conservation_passed": true,
+      "max_drawdown_pct": 11.42,
+      "max_standalone_venue_margin_util_pct": 55.08,
+      "net_pnl_usd": "801766.94",
+      "profile": "MAX_PROP_50V",
+      "sharpe": 3.3932,
+      "svi_put_payoff_usd": "33673.19",
+      "svi_put_principal_borrowed_usd": "0.00",
+      "svi_put_spend_usd": "96728.93",
+      "svi_put_within_25pct_cap": true,
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY"
+    },
+    "provenance_tier": "OFFLINE_FULL_SYSTEM_INFRA_MODEL",
+    "real_historical_market_data": false,
+    "real_pc_sleeves_count": 67,
+    "separate_margin_max_prop_50v": {
+      "ann_vol_pct": 14.52,
+      "avg_daily_geo_pct": 0.1256,
+      "avg_enb": 8.6309,
+      "avg_gross_leverage": 4.6379,
+      "btc_beta": 0.0777,
+      "cagr_pct": 58.09,
+      "conservation_residual_usd": "0.00",
+      "eligible_sleeves": 82,
+      "ending_nav_usd": "698789.75",
+      "exact_conservation_passed": true,
+      "max_drawdown_pct": 9.19,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "net_pnl_usd": "498789.75",
+      "profile": "MAX_PROP_50V",
+      "sharpe": 3.2282,
+      "svi_put_payoff_usd": "22094.81",
+      "svi_put_principal_borrowed_usd": "0.00",
+      "svi_put_spend_usd": "63992.85",
+      "svi_put_within_25pct_cap": true,
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN"
+    },
+    "total_engines": 47,
+    "total_sleeves": 83
+  },
+  "hyperliquid_only_flagship": {
+    "decimal_nav_accounting": {
+      "alpha_pnl_usd": "20831.46",
+      "conservation_residual_usd": "0.00",
+      "ending_nav_usd": "214809.60",
+      "exact_conservation_passed": true,
+      "financing_cost_usd": "3078.91",
+      "idle_yield_pnl_usd": "14311.09",
+      "insolvency_writeoff_usd": "0.00",
+      "net_pnl_usd": "14809.60",
+      "peak_nav_usd": "231708.57",
+      "put_payoff_usd": "1025.50",
+      "put_spend_usd": "4975.44",
+      "rebal_cost_usd": "13304.10",
+      "rounding_mode": "ROUND_HALF_UP",
+      "starting_nav_usd": "200000.00",
+      "transfer_cost_usd": "0.00"
+    },
+    "eligible_sleeves": 50,
+    "metrics": {
+      "ann_return": 0.032969,
+      "ann_vol": 0.116515,
+      "avg_daily_geo_pct": 0.0072,
+      "btc_beta": -0.0424,
+      "cagr": 0.026497,
+      "calmar": 0.1919,
+      "cvar_95": 0.015672,
+      "cvar_99": 0.026884,
+      "dsr_320": 0.0001,
+      "max_drawdown": 0.138072,
+      "n_bars": 997.0,
+      "profit_factor": 1.0483,
+      "psr": 0.6784,
+      "sharpe": 0.283,
+      "sortino": 0.3763,
+      "total_return": 0.074048,
+      "var_95": 0.009428,
+      "var_99": 0.019688,
+      "win_rate": 0.5657
+    },
+    "portfolio_telemetry": {
+      "avg_active_sleeves": 40.3,
+      "avg_daily_rebal_turnover": 0.1432,
+      "avg_enb": 4.2516,
+      "avg_gross_leverage": 2.8498,
+      "avg_margin_util": 0.4417,
+      "has_unresolved_marks": true,
+      "insolvent": false,
+      "latest_regime": "TREND_EXPANSION",
+      "latest_scaled_weights": {
+        "founder_superatr_gold_hl_10bp": 0.825806,
+        "l2mm_post_only_maker_rebate_harvest": 0.825806
+      },
+      "latest_unit_weights": {
+        "founder_superatr_gold_hl_10bp": 0.5,
+        "l2mm_post_only_maker_rebate_harvest": 0.5
+      },
+      "latest_venue_collateral_shares": {
+        "binance_cex": 0.25,
+        "deribit_defi_pred": 0.14,
+        "hip3_builder": 0.06,
+        "hyperliquid_perp": 0.25,
+        "ic_markets_mt5": 0.18,
+        "okx_bybit_cex": 0.12
+      },
+      "margin_offset_mult": 1.0,
+      "max_gross_leverage": 4.4875,
+      "max_margin_util": 0.6956,
+      "max_standalone_venue_margin_util": 0.6956,
+      "safe_live_leverage_cap": 2.6,
+      "unresolved_mark_bars": 42
+    },
+    "profile": "DYNAMIC_RATCHET",
+    "venue_mode": "HYPERLIQUID_ONLY"
+  },
+  "is_live_data": false,
+  "live_claims": false,
+  "live_deployment_freshness": {
+    "etf_live": {
+      "age_hours": 8.63,
+      "files": 13,
+      "fresh": true,
+      "path": "data/etf_live",
+      "reason": "ok",
+      "required": false
+    },
+    "hl_live_d1": {
+      "age_hours": 7.3,
+      "files": 179,
+      "fresh": true,
+      "path": "data/hl/live/d1",
+      "reason": "ok",
+      "required": true
+    },
+    "hl_live_funding": {
+      "age_hours": 7.15,
+      "files": 179,
+      "fresh": true,
+      "path": "data/hl/live/funding",
+      "reason": "ok",
+      "required": true
+    },
+    "live_hl_1h": {
+      "age_hours": 0.64,
+      "files": 60,
+      "fresh": true,
+      "path": "data/live_hl",
+      "reason": "ok",
+      "required": false
+    }
+  },
+  "live_order_capable": false,
+  "load_warnings": [],
+  "multi_venue_grand_matrix": [
+    {
+      "ann_vol_pct": 5.3,
+      "avg_daily_geo_pct": 0.0115,
+      "avg_enb": 4.2516,
+      "avg_gross_leverage": 1.315,
+      "btc_beta": -0.0204,
+      "cagr_pct": 4.28,
+      "eligible_sleeves": 50,
+      "ending_nav_usd": "224277.37",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": null,
+      "haircut_070_max_dd_pct": null,
+      "haircut_070_sharpe": null,
+      "max_drawdown_pct": 5.03,
+      "max_margin_util_pct": 32.34,
+      "max_standalone_venue_margin_util_pct": 32.34,
+      "profile": "LP_10V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA",
+      "sharpe": 0.8177,
+      "venue_label": "Hyperliquid Only (All HL-Eligible Live Core + W2-3 + Top-100 + W17 + W18)",
+      "venue_mode": "HYPERLIQUID_ONLY",
+      "yr1_projected_nav_usd": "208566.80",
+      "yr2_projected_nav_usd": "217500.55",
+      "yr3_projected_nav_usd": "226816.97"
+    },
+    {
+      "ann_vol_pct": 8.53,
+      "avg_daily_geo_pct": 0.009,
+      "avg_enb": 4.2516,
+      "avg_gross_leverage": 2.0946,
+      "btc_beta": -0.031,
+      "cagr_pct": 3.36,
+      "eligible_sleeves": 50,
+      "ending_nav_usd": "218882.54",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": null,
+      "haircut_070_max_dd_pct": null,
+      "haircut_070_sharpe": null,
+      "max_drawdown_pct": 8.89,
+      "max_margin_util_pct": 51.21,
+      "max_standalone_venue_margin_util_pct": 51.21,
+      "profile": "BALANCED_20V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA",
+      "sharpe": 0.43,
+      "venue_label": "Hyperliquid Only (All HL-Eligible Live Core + W2-3 + Top-100 + W17 + W18)",
+      "venue_mode": "HYPERLIQUID_ONLY",
+      "yr1_projected_nav_usd": "206716.00",
+      "yr2_projected_nav_usd": "213657.52",
+      "yr3_projected_nav_usd": "220832.14"
+    },
+    {
+      "ann_vol_pct": 11.65,
+      "avg_daily_geo_pct": 0.0072,
+      "avg_enb": 4.2516,
+      "avg_gross_leverage": 2.8498,
+      "btc_beta": -0.0424,
+      "cagr_pct": 2.65,
+      "eligible_sleeves": 50,
+      "ending_nav_usd": "214809.60",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": -10.79,
+      "haircut_070_max_dd_pct": 31.2,
+      "haircut_070_sharpe": -0.9225,
+      "max_drawdown_pct": 13.81,
+      "max_margin_util_pct": 69.56,
+      "max_standalone_venue_margin_util_pct": 69.56,
+      "profile": "DYNAMIC_RATCHET",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA",
+      "sharpe": 0.283,
+      "venue_label": "Hyperliquid Only (All HL-Eligible Live Core + W2-3 + Top-100 + W17 + W18)",
+      "venue_mode": "HYPERLIQUID_ONLY",
+      "yr1_projected_nav_usd": "205299.40",
+      "yr2_projected_nav_usd": "210739.22",
+      "yr3_projected_nav_usd": "216323.18"
+    },
+    {
+      "ann_vol_pct": 11.7,
+      "avg_daily_geo_pct": 0.0065,
+      "avg_enb": 4.2516,
+      "avg_gross_leverage": 2.8544,
+      "btc_beta": -0.0428,
+      "cagr_pct": 2.4,
+      "eligible_sleeves": 50,
+      "ending_nav_usd": "213381.37",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": -11.18,
+      "haircut_070_max_dd_pct": 32.06,
+      "haircut_070_sharpe": -0.9507,
+      "max_drawdown_pct": 14.5,
+      "max_margin_util_pct": 69.56,
+      "max_standalone_venue_margin_util_pct": 69.56,
+      "profile": "PROP_35V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA",
+      "sharpe": 0.2614,
+      "venue_label": "Hyperliquid Only (All HL-Eligible Live Core + W2-3 + Top-100 + W17 + W18)",
+      "venue_mode": "HYPERLIQUID_ONLY",
+      "yr1_projected_nav_usd": "204798.60",
+      "yr2_projected_nav_usd": "209712.33",
+      "yr3_projected_nav_usd": "214743.96"
+    },
+    {
+      "ann_vol_pct": 11.77,
+      "avg_daily_geo_pct": 0.0065,
+      "avg_enb": 4.2516,
+      "avg_gross_leverage": 2.857,
+      "btc_beta": -0.0422,
+      "cagr_pct": 2.39,
+      "eligible_sleeves": 50,
+      "ending_nav_usd": "213349.05",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": -11.24,
+      "haircut_070_max_dd_pct": 32.44,
+      "haircut_070_sharpe": -0.9502,
+      "max_drawdown_pct": 14.91,
+      "max_margin_util_pct": 69.56,
+      "max_standalone_venue_margin_util_pct": 69.56,
+      "profile": "MAX_PROP_50V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA",
+      "sharpe": 0.2601,
+      "venue_label": "Hyperliquid Only (All HL-Eligible Live Core + W2-3 + Top-100 + W17 + W18)",
+      "venue_mode": "HYPERLIQUID_ONLY",
+      "yr1_projected_nav_usd": "204787.20",
+      "yr2_projected_nav_usd": "209688.99",
+      "yr3_projected_nav_usd": "214708.10"
+    },
+    {
+      "ann_vol_pct": 5.0,
+      "avg_daily_geo_pct": 0.029,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 1.6466,
+      "btc_beta": -0.0141,
+      "cagr_pct": 11.18,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "267163.85",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": null,
+      "haircut_070_max_dd_pct": null,
+      "haircut_070_sharpe": null,
+      "max_drawdown_pct": 6.04,
+      "max_margin_util_pct": 29.85,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "profile": "LP_10V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_MULTI_VENUE_MODEL",
+      "sharpe": 2.1467,
+      "venue_label": "All Exchanges + MT5 + DeFi/Outcomes (Separate Per-Venue Standalone Margin)",
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN",
+      "yr1_projected_nav_usd": "222364.80",
+      "yr2_projected_nav_usd": "247230.52",
+      "yr3_projected_nav_usd": "274876.83"
+    },
+    {
+      "ann_vol_pct": 7.91,
+      "avg_daily_geo_pct": 0.0379,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 2.5808,
+      "btc_beta": -0.0212,
+      "cagr_pct": 14.85,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "291935.09",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": null,
+      "haircut_070_max_dd_pct": null,
+      "haircut_070_sharpe": null,
+      "max_drawdown_pct": 9.81,
+      "max_margin_util_pct": 46.73,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "profile": "BALANCED_20V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_MULTI_VENUE_MODEL",
+      "sharpe": 1.7904,
+      "venue_label": "All Exchanges + MT5 + DeFi/Outcomes (Separate Per-Venue Standalone Margin)",
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN",
+      "yr1_projected_nav_usd": "229701.60",
+      "yr2_projected_nav_usd": "263814.13",
+      "yr3_projected_nav_usd": "302992.63"
+    },
+    {
+      "ann_vol_pct": 10.54,
+      "avg_daily_geo_pct": 0.0456,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 3.4124,
+      "btc_beta": -0.0285,
+      "cagr_pct": 18.08,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "314935.50",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": -1.45,
+      "haircut_070_max_dd_pct": 22.39,
+      "haircut_070_sharpe": -0.0876,
+      "max_drawdown_pct": 12.33,
+      "max_margin_util_pct": 63.81,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "profile": "DYNAMIC_RATCHET",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_MULTI_VENUE_MODEL",
+      "sharpe": 1.6304,
+      "venue_label": "All Exchanges + MT5 + DeFi/Outcomes (Separate Per-Venue Standalone Margin)",
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN",
+      "yr1_projected_nav_usd": "236168.20",
+      "yr2_projected_nav_usd": "278877.09",
+      "yr3_projected_nav_usd": "329309.51"
+    },
+    {
+      "ann_vol_pct": 11.02,
+      "avg_daily_geo_pct": 0.047,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 3.5573,
+      "btc_beta": -0.0299,
+      "cagr_pct": 18.71,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "319536.51",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": -1.73,
+      "haircut_070_max_dd_pct": 23.4,
+      "haircut_070_sharpe": -0.1049,
+      "max_drawdown_pct": 12.76,
+      "max_margin_util_pct": 67.01,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "profile": "PROP_35V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_MULTI_VENUE_MODEL",
+      "sharpe": 1.6118,
+      "venue_label": "All Exchanges + MT5 + DeFi/Outcomes (Separate Per-Venue Standalone Margin)",
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN",
+      "yr1_projected_nav_usd": "237425.60",
+      "yr2_projected_nav_usd": "281854.58",
+      "yr3_projected_nav_usd": "334597.46"
+    },
+    {
+      "ann_vol_pct": 11.62,
+      "avg_daily_geo_pct": 0.0494,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 3.738,
+      "btc_beta": -0.0319,
+      "cagr_pct": 19.75,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "327245.39",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": -1.76,
+      "haircut_070_max_dd_pct": 24.47,
+      "haircut_070_sharpe": -0.0968,
+      "max_drawdown_pct": 13.06,
+      "max_margin_util_pct": 69.72,
+      "max_standalone_venue_margin_util_pct": 80.0,
+      "profile": "MAX_PROP_50V",
+      "provenance": "PAPER_SHADOW_ONLY_GRAND_MULTI_VENUE_MODEL",
+      "sharpe": 1.6103,
+      "venue_label": "All Exchanges + MT5 + DeFi/Outcomes (Separate Per-Venue Standalone Margin)",
+      "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN",
+      "yr1_projected_nav_usd": "239506.80",
+      "yr2_projected_nav_usd": "286817.54",
+      "yr3_projected_nav_usd": "343473.75"
+    },
+    {
+      "ann_vol_pct": 5.02,
+      "avg_daily_geo_pct": 0.0315,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 1.6619,
+      "btc_beta": -0.0146,
+      "cagr_pct": 12.17,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "273717.82",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": null,
+      "haircut_070_max_dd_pct": null,
+      "haircut_070_sharpe": null,
+      "max_drawdown_pct": 5.9,
+      "max_margin_util_pct": 18.44,
+      "max_standalone_venue_margin_util_pct": 18.44,
+      "profile": "LP_10V",
+      "provenance": "THEORETICAL_PRIME_CUSTODY_MODEL",
+      "sharpe": 2.3152,
+      "venue_label": "All Exchanges + MT5 + Tri-Party Prime Custody Margin (Theoretical Ceiling)",
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY",
+      "yr1_projected_nav_usd": "224346.60",
+      "yr2_projected_nav_usd": "251656.98",
+      "yr3_projected_nav_usd": "282291.94"
+    },
+    {
+      "ann_vol_pct": 7.99,
+      "avg_daily_geo_pct": 0.0424,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 2.6375,
+      "btc_beta": -0.0225,
+      "cagr_pct": 16.74,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "305248.14",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": null,
+      "haircut_070_max_dd_pct": null,
+      "haircut_070_sharpe": null,
+      "max_drawdown_pct": 9.62,
+      "max_margin_util_pct": 29.2,
+      "max_standalone_venue_margin_util_pct": 29.2,
+      "profile": "BALANCED_20V",
+      "provenance": "THEORETICAL_PRIME_CUSTODY_MODEL",
+      "sharpe": 1.9773,
+      "venue_label": "All Exchanges + MT5 + Tri-Party Prime Custody Margin (Theoretical Ceiling)",
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY",
+      "yr1_projected_nav_usd": "233482.40",
+      "yr2_projected_nav_usd": "272570.16",
+      "yr3_projected_nav_usd": "318201.67"
+    },
+    {
+      "ann_vol_pct": 10.96,
+      "avg_daily_geo_pct": 0.0534,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 3.6102,
+      "btc_beta": -0.03,
+      "cagr_pct": 21.52,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "340574.93",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": 0.52,
+      "haircut_070_max_dd_pct": 20.98,
+      "haircut_070_sharpe": 0.102,
+      "max_drawdown_pct": 13.21,
+      "max_margin_util_pct": 39.96,
+      "max_standalone_venue_margin_util_pct": 39.96,
+      "profile": "DYNAMIC_RATCHET",
+      "provenance": "THEORETICAL_PRIME_CUSTODY_MODEL",
+      "sharpe": 1.8341,
+      "venue_label": "All Exchanges + MT5 + Tri-Party Prime Custody Margin (Theoretical Ceiling)",
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY",
+      "yr1_projected_nav_usd": "243033.20",
+      "yr2_projected_nav_usd": "295325.68",
+      "yr3_projected_nav_usd": "358869.73"
+    },
+    {
+      "ann_vol_pct": 11.59,
+      "avg_daily_geo_pct": 0.0556,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 3.8191,
+      "btc_beta": -0.0315,
+      "cagr_pct": 22.5,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "348133.72",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": 0.17,
+      "haircut_070_max_dd_pct": 22.4,
+      "haircut_070_sharpe": 0.0723,
+      "max_drawdown_pct": 13.97,
+      "max_margin_util_pct": 42.26,
+      "max_standalone_venue_margin_util_pct": 42.26,
+      "profile": "PROP_35V",
+      "provenance": "THEORETICAL_PRIME_CUSTODY_MODEL",
+      "sharpe": 1.8093,
+      "venue_label": "All Exchanges + MT5 + Tri-Party Prime Custody Margin (Theoretical Ceiling)",
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY",
+      "yr1_projected_nav_usd": "244994.20",
+      "yr2_projected_nav_usd": "300110.79",
+      "yr3_projected_nav_usd": "367627.01"
+    },
+    {
+      "ann_vol_pct": 14.33,
+      "avg_daily_geo_pct": 0.0654,
+      "avg_enb": 5.5356,
+      "avg_gross_leverage": 4.7217,
+      "btc_beta": -0.0387,
+      "cagr_pct": 26.97,
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "383945.59",
+      "exact_conservation": true,
+      "haircut_070_cagr_pct": -1.18,
+      "haircut_070_max_dd_pct": 28.05,
+      "haircut_070_sharpe": -0.0121,
+      "max_drawdown_pct": 17.18,
+      "max_margin_util_pct": 52.25,
+      "max_standalone_venue_margin_util_pct": 52.25,
+      "profile": "MAX_PROP_50V",
+      "provenance": "THEORETICAL_PRIME_CUSTODY_MODEL",
+      "sharpe": 1.7387,
+      "venue_label": "All Exchanges + MT5 + Tri-Party Prime Custody Margin (Theoretical Ceiling)",
+      "venue_mode": "ALL_EXCHANGES_PRIME_CUSTODY",
+      "yr1_projected_nav_usd": "253935.60",
+      "yr2_projected_nav_usd": "322416.44",
+      "yr3_projected_nav_usd": "409365.07"
+    }
+  ],
+  "provenance_tier": "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA",
+  "real_historical_market_data": true,
+  "schema_version": "APEX_GRAND_ALL_WAVES_MAIN_STACK_V1",
+  "seven_crisis_stress": {
+    "all_seven_covered": true,
+    "crises": [
+      {
+        "crisis_id": "black_thursday_2020",
+        "est_loss_pct": 4.49,
+        "evaluation_mode": "EMPIRICAL_BETA_STRESS_MODEL",
+        "insolvency_breach": false,
+        "label": "2020-03 COVID Black Thursday",
+        "window": "2020-03-08..2020-03-16"
+      },
+      {
+        "crisis_id": "may_2021_liquidation_crash",
+        "est_loss_pct": 4.15,
+        "evaluation_mode": "EMPIRICAL_BETA_STRESS_MODEL",
+        "insolvency_breach": false,
+        "label": "2021-05 Leverage Liquidation Crash",
+        "window": "2021-05-10..2021-05-24"
+      },
+      {
+        "crisis_id": "luna_ust_contagion_2022",
+        "est_loss_pct": 4.11,
+        "evaluation_mode": "EMPIRICAL_BETA_STRESS_MODEL",
+        "insolvency_breach": false,
+        "label": "2022-05 LUNA/UST Contagion",
+        "window": "2022-05-07..2022-05-16"
+      },
+      {
+        "crisis_id": "ftx_venue_insolvency_2022",
+        "est_loss_pct": 4.31,
+        "evaluation_mode": "EMPIRICAL_BETA_STRESS_MODEL",
+        "insolvency_breach": false,
+        "label": "2022-11 FTX Insolvency",
+        "window": "2022-11-06..2022-11-14"
+      },
+      {
+        "crisis_id": "usdc_depeg_2023",
+        "est_loss_pct": 3.56,
+        "evaluation_mode": "EMPIRICAL_BETA_STRESS_MODEL",
+        "insolvency_breach": false,
+        "label": "2023-03 SVB / USDC Depeg",
+        "window": "2023-03-09..2023-03-13"
+      },
+      {
+        "crisis_id": "yen_carry_shock_2024",
+        "est_loss_pct": 0.18,
+        "evaluation_mode": "IN_PANEL_REAL_REPLAY",
+        "insolvency_breach": false,
+        "label": "2024-08 Yen Carry Unwind",
+        "window": "2024-08-01..2024-08-08"
+      },
+      {
+        "crisis_id": "hl_adl_cascade_2025",
+        "est_loss_pct": 0.0,
+        "evaluation_mode": "IN_PANEL_REAL_REPLAY",
+        "insolvency_breach": false,
+        "label": "2025-10 HL / Perp ADL Cascade",
+        "window": "2025-10-08..2025-10-14"
+      }
+    ],
+    "crises_covered": 7,
+    "insolvencies_ge_50pct": 0,
+    "worst_crisis_loss_pct": 4.49
+  },
+  "source_label": "real_pc_grand_all_waves_parquets",
+  "statistical_validation": {
+    "cscv_pbo": {
+      "median_logit": 1.7918,
+      "n_splits": 70.0,
+      "non_identifiable_ties": false,
+      "pbo": 0.0,
+      "tied_is_splits": 0.0
+    },
+    "firm_registry_trials": 320,
+    "firm_sr_sd": 0.91,
+    "lookahead_invariance": {
+      "base_prefix_sha256_16": "d013920b5d9c5664",
+      "cutoff_date": "2025-12-05",
+      "cutoff_idx": 705,
+      "mismatches": 0,
+      "mutated_prefix_sha256_16": "d013920b5d9c5664",
+      "null_control_draws": 25,
+      "null_control_mean_sharpe": 0.1285,
+      "passed": true,
+      "prefix_bars_checked": 645
+    },
+    "purged_walk_forward_oos": {
+      "embargo_bars": 5,
+      "folds": [
+        {
+          "bars": 193,
+          "cagr_pct": 36.42,
+          "end_date": "2025-04-02",
+          "fold": 1,
+          "isolated_fresh_bandit": true,
+          "max_drawdown_pct": 3.69,
+          "sharpe": 2.3862,
+          "start_date": "2024-09-22"
+        },
+        {
+          "bars": 193,
+          "cagr_pct": -10.02,
+          "end_date": "2025-10-18",
+          "fold": 2,
+          "isolated_fresh_bandit": true,
+          "max_drawdown_pct": 11.9,
+          "sharpe": -1.2096,
+          "start_date": "2025-04-09"
+        },
+        {
+          "bars": 193,
+          "cagr_pct": 47.63,
+          "end_date": "2026-05-05",
+          "fold": 3,
+          "isolated_fresh_bandit": true,
+          "max_drawdown_pct": 5.11,
+          "sharpe": 3.403,
+          "start_date": "2025-10-25"
+        },
+        {
+          "bars": 196,
+          "cagr_pct": 22.48,
+          "end_date": "2026-11-23",
+          "fold": 4,
+          "isolated_fresh_bandit": true,
+          "max_drawdown_pct": 7.99,
+          "sharpe": 1.7829,
+          "start_date": "2026-05-12"
+        }
+      ],
+      "n_oos_bars": 775,
+      "oos_cagr_pct": 22.06,
+      "oos_dsr_320": 0.1297,
+      "oos_max_drawdown_pct": 11.9,
+      "oos_sharpe": 1.7953,
+      "purge_bars": 5
+    }
+  },
+  "summary_sha256": "dbe397913f2b2b130b814373ec6285812531fca89316e5c3c7792716fda83277",
+  "three_way_stacking_ab_proof": {
+    "grand_all_waves_combined": {
+      "ann_vol_pct": 10.54,
+      "avg_enb": 5.5356,
+      "cagr_pct": 18.08,
+      "cohorts": [
+        "LIVE_CORE",
+        "TOP150_PILLAR",
+        "WAVE17_OMNI",
+        "WAVE18_SPEC",
+        "WAVE2_3",
+        "WAVE6_7"
+      ],
+      "eligible_sleeves": 66,
+      "ending_nav_usd": "314935.50",
+      "max_drawdown_pct": 12.33,
+      "sharpe": 1.6304
+    },
+    "live_core_and_w2_3_only": {
+      "ann_vol_pct": 7.7,
+      "avg_enb": 0.9982,
+      "cagr_pct": 5.38,
+      "cohorts": [
+        "LIVE_CORE",
+        "WAVE2_3"
+      ],
+      "eligible_sleeves": 15,
+      "ending_nav_usd": "230764.32",
+      "max_drawdown_pct": 8.33,
+      "sharpe": 0.7186
+    },
+    "static_equal_weight_all_waves": {
+      "ann_vol_pct": 13.76,
+      "avg_enb": 51.2889,
+      "cagr_pct": -13.91,
+      "ending_nav_usd": "132856.21",
+      "max_drawdown_pct": 37.13,
+      "sharpe": -1.0193
+    },
+    "wave17_omni_only": {
+      "ann_vol_pct": 9.18,
+      "avg_enb": 3.3595,
+      "cagr_pct": 28.32,
+      "cohorts": [
+        "WAVE17_OMNI"
+      ],
+      "eligible_sleeves": 32,
+      "ending_nav_usd": "395179.73",
+      "max_drawdown_pct": 6.12,
+      "sharpe": 2.7617
+    }
+  },
+  "total_sleeves_loaded": 67
+}

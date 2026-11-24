@@ -1,11 +1,11 @@
 {
  "book": "testnet:stack_core",
- "at": "2026-11-23T01:20:00+00:00",
+ "at": "2026-11-24T01:19:59+00:00",
  "report_only": true,
  "worst": "ok",
  "ok": true,
  "counts": {
-  "matched": 14
+  "matched": 16
  },
  "findings": [
   {
@@ -41,9 +41,9 @@
   {
    "kind": "matched",
    "severity": "ok",
-   "line": "ARB: order 0x566d67f02f821342232fbac0d395ff2d rests on the venue, as recorded",
+   "line": "ARB: order 0x566d67f02f8213420616f71d1b6872d7 rests on the venue, as recorded",
    "coin": "ARB",
-   "cloid": "0x566d67f02f821342232fbac0d395ff2d",
+   "cloid": "0x566d67f02f8213420616f71d1b6872d7",
    "detail": {}
   },
   {
@@ -68,20 +68,39 @@
   {
    "kind": "matched",
    "severity": "ok",
-   "line": "INJ: 2829.3 on the venue, as the book expects",
-   "coin": "INJ",
+   "line": "CHIP: 162806 on the venue, as the book expects",
+   "coin": "CHIP",
    "cloid": "",
    "detail": {
-    "expected": 2829.3,
-    "venue": 2829.3
+    "expected": 162806.0,
+    "venue": 162806.0
    }
   },
   {
    "kind": "matched",
    "severity": "ok",
-   "line": "INJ: order 0x566d67f02f8213424d92f7c322f552f5 rests on the venue, as recorded",
+   "line": "CHIP: order 0x566d67f02f82134237eb26238fd5688a rests on the venue, as recorded",
+   "coin": "CHIP",
+   "cloid": "0x566d67f02f82134237eb26238fd5688a",
+   "detail": {}
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "INJ: 2681.5 on the venue, as the book expects",
    "coin": "INJ",
-   "cloid": "0x566d67f02f8213424d92f7c322f552f5",
+   "cloid": "",
+   "detail": {
+    "expected": 2681.5,
+    "venue": 2681.5
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "INJ: order 0x566d67f02f8213427e52dc9d9e272ac5 rests on the venue, as recorded",
+   "coin": "INJ",
+   "cloid": "0x566d67f02f8213427e52dc9d9e272ac5",
    "detail": {}
   },
   {
@@ -106,39 +125,39 @@
   {
    "kind": "matched",
    "severity": "ok",
-   "line": "WLD: 63660.8 on the venue, as the book expects",
+   "line": "WLD: 60176.4 on the venue, as the book expects",
    "coin": "WLD",
    "cloid": "",
    "detail": {
-    "expected": 63660.8,
-    "venue": 63660.8
+    "expected": 60176.4,
+    "venue": 60176.4
    }
   },
   {
    "kind": "matched",
    "severity": "ok",
-   "line": "WLD: order 0x566d67f02f821342dd2c64559e408d0f rests on the venue, as recorded",
+   "line": "WLD: order 0x566d67f02f821342afab7621ed62ce02 rests on the venue, as recorded",
    "coin": "WLD",
-   "cloid": "0x566d67f02f821342dd2c64559e408d0f",
+   "cloid": "0x566d67f02f821342afab7621ed62ce02",
    "detail": {}
   },
   {
    "kind": "matched",
    "severity": "ok",
-   "line": "kPEPE: 4.33001e+06 on the venue, as the book expects",
+   "line": "kPEPE: 4.1302e+06 on the venue, as the book expects",
    "coin": "kPEPE",
    "cloid": "",
    "detail": {
-    "expected": 4330011.0,
-    "venue": 4330011.0
+    "expected": 4130203.0,
+    "venue": 4130203.0
    }
   },
   {
    "kind": "matched",
    "severity": "ok",
-   "line": "kPEPE: order 0x566d67f02f82134294857ad280c3bef4 rests on the venue, as recorded",
+   "line": "kPEPE: order 0x566d67f02f821342ecec598f4bf5a4d8 rests on the venue, as recorded",
    "coin": "kPEPE",
-   "cloid": "0x566d67f02f82134294857ad280c3bef4",
+   "cloid": "0x566d67f02f821342ecec598f4bf5a4d8",
    "detail": {}
   }
  ],
@@ -148,25 +167,27 @@
   ],
   "expected": {
    "AVAX": 1630.41,
-   "kPEPE": 4330011.0,
+   "kPEPE": 4130203.0,
    "ARB": 93967.2,
-   "WLD": 63660.8,
-   "INJ": 2829.3,
+   "WLD": 60176.4,
+   "INJ": 2681.5,
    "ADA": 73789.0,
-   "TRUMP": 16777.5
+   "TRUMP": 16777.5,
+   "CHIP": 162806.0
   },
   "venue": {
    "AVAX": 1630.41,
-   "kPEPE": 4330011.0,
+   "kPEPE": 4130203.0,
    "ARB": 93967.2,
-   "WLD": 63660.8,
-   "INJ": 2829.3,
+   "WLD": 60176.4,
+   "INJ": 2681.5,
    "ADA": 73789.0,
-   "TRUMP": 16777.5
+   "TRUMP": 16777.5,
+   "CHIP": 162806.0
   },
-  "open_orders": 7,
+  "open_orders": 8,
   "inflight_open": [],
   "closed_now": [],
-  "fills_read": 3
+  "fills_read": 8
  }
 }

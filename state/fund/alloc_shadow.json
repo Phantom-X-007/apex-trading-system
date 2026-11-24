@@ -19,12 +19,12 @@
    "bucket": "crypto",
    "cap": 0.1,
    "holds": true,
-   "net_after": -0.095563,
-   "net_before": -0.259455,
+   "net_after": -0.088974,
+   "net_before": -0.22891,
    "scale": {
-    "bayes_band": 0.549975,
-    "macro": 0.502008,
-    "trend": 0.549975
+    "bayes_band": 0.632943,
+    "macro": 0.513875,
+    "trend": 0.632943
    }
   },
   {
@@ -35,17 +35,17 @@
    "cap": 0.1,
    "holds": true,
    "net_after": 0.1,
-   "net_before": 0.109555,
+   "net_before": 0.123171,
    "scale": {
-    "macro": 0.502008
+    "macro": 0.513875
    }
   }
  ],
  "diff_vs_fixed": {
-  "bayes_band": -0.061074,
-  "macro": -0.497992,
+  "bayes_band": -0.052185,
+  "macro": -0.486125,
   "ml": 0.0,
-  "trend": -0.508951
+  "trend": -0.434872
  },
  "groups": [
   [
@@ -77,23 +77,23 @@
  },
  "net_exposure": {
   "fixed": {
-   "crypto": -0.290874,
-   "xyz": 0.1992
+   "crypto": -0.259942,
+   "xyz": 0.1946
   },
   "shadow": {
-   "crypto": -0.095563,
+   "crypto": -0.088974,
    "xyz": 0.1
   }
  },
  "no_legs": [],
  "notes": [],
  "output_weights": {
-  "bayes_band": 0.05892590015792649,
-  "macro": 0.5020080321285141,
+  "bayes_band": 0.06781536829793054,
+  "macro": 0.513874614594039,
   "ml": 1.0,
-  "trend": 0.4910491679827207
+  "trend": 0.5651280691494212
  },
- "ran": "2026-11-23T01:09:17",
+ "ran": "2026-11-24T01:29:06",
  "too_little_history": [],
  "trades": false
 }

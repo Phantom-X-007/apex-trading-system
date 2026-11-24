@@ -1,18 +1,18 @@
 {
- "ran": "2026-11-23T02:08:33",
+ "ran": "2026-11-24T02:09:02",
  "rule": "twin_tight",
  "venue": "paper-twin",
  "paper": true,
  "connected": true,
  "halt": false,
- "equity": 9950.707578007728,
+ "equity": 10003.826930672658,
  "baseline_at": {
-  "xyz:SKHX|xyz:SKHY": "2026-11-22 04:00:00",
-  "xyz:KR200|xyz:EWY": "2026-11-22 04:00:00",
-  "xyz:JP225|xyz:EWJ": "2026-11-22 04:00:00"
+  "xyz:SKHX|xyz:SKHY": "2026-11-24 00:00:00",
+  "xyz:KR200|xyz:EWY": "2026-11-24 00:00:00",
+  "xyz:JP225|xyz:EWJ": "2026-11-24 00:00:00"
  },
- "day": "2026-11-23",
- "day_pnl": -85.8936797866445,
+ "day": "2026-11-24",
+ "day_pnl": 103.50767811200785,
  "loss_stop_usd": 300.0,
  "stopped": false,
  "limits": {
@@ -22,12 +22,12 @@
   "max_failed_pairs": 3
  },
  "counts": {
-  "entered": 4,
-  "closed": 1,
+  "entered": 5,
+  "closed": 3,
   "failed_pairs": 0,
   "legged_exits": 1,
   "loss_stops": 0,
-  "reconnects": 2537,
+  "reconnects": 2575,
   "bad_messages": 0
  },
  "failed_today": 0,
@@ -35,14 +35,11 @@
  "positions": {
   "xyz:SKHX": -1.5203258058201872,
   "xyz:SKHY": 10.499101014475634,
-  "xyz:KR200": 1.6804675060601857,
-  "xyz:EWY": -9.550756300514545,
-  "xyz:JP225": 0.023425718510709945,
-  "xyz:EWJ": -15.467096651953591
+  "xyz:JP225": -0.022612475868248407,
+  "xyz:EWJ": 15.132170047760912
  },
  "isolated_only": [
-  "xyz:EWJ",
-  "xyz:EWY"
+  "xyz:EWJ"
  ],
  "open": [
   {
@@ -52,111 +49,105 @@
    "gap_at_entry": 0.005553967056283637
   },
   {
-   "pair": "xyz:KR200|xyz:EWY",
-   "side": "long a, short b",
-   "since": 1795069500000,
-   "gap_at_entry": -0.010106994980568107
-  },
-  {
    "pair": "xyz:JP225|xyz:EWJ",
-   "side": "long a, short b",
-   "since": 1795135200000,
-   "gap_at_entry": -0.010579303047157929
+   "side": "short a, long b",
+   "since": 1795484100000,
+   "gap_at_entry": 0.005259989456227743
   }
  ],
  "closing": [],
  "quotes": {
   "xyz:EWJ": {
-   "bid": 85.631,
-   "ask": 85.711,
-   "age_ms": 3752,
-   "lag_ms": 289
+   "bid": 87.715,
+   "ask": 87.739,
+   "age_ms": 9799,
+   "lag_ms": 514
   },
   "xyz:EWY": {
-   "bid": 126.88,
-   "ask": 126.91,
-   "age_ms": 158,
-   "lag_ms": 356
+   "bid": 135.77,
+   "ask": 135.79,
+   "age_ms": 74,
+   "lag_ms": 524
   },
   "xyz:JP225": {
-   "bid": 56004.0,
-   "ask": 56033.0,
-   "age_ms": 270,
-   "lag_ms": 314
+   "bid": 58467.0,
+   "ask": 58507.0,
+   "age_ms": 682,
+   "lag_ms": 524
   },
   "xyz:KR200": {
-   "bid": 723.13,
-   "ask": 724.19,
-   "age_ms": 517,
-   "lag_ms": 328
+   "bid": 777.26,
+   "ask": 777.76,
+   "age_ms": 5092,
+   "lag_ms": 425
   },
   "xyz:SKHX": {
-   "bid": 796.59,
-   "ask": 796.62,
+   "bid": 869.96,
+   "ask": 870.34,
    "age_ms": 0,
-   "lag_ms": 313
+   "lag_ms": 518
   },
   "xyz:SKHY": {
-   "bid": 111.24,
-   "ask": 111.25,
-   "age_ms": 158,
-   "lag_ms": 356
+   "bid": 123.64,
+   "ask": 123.66,
+   "age_ms": 74,
+   "lag_ms": 524
   }
  },
  "last_decision": {
   "xyz:SKHX|xyz:SKHY": {
-   "slot": 1795399500000,
-   "now": 1795399500227,
+   "slot": 1795485900000,
+   "now": 1795485900003,
    "pair": "xyz:SKHX|xyz:SKHY",
    "held": true,
-   "gap": 0.03694880225836483,
+   "gap": 0.018825734493409962,
    "a": [
-    800.18,
-    800.28,
+    865.69,
+    865.7,
     0
    ],
    "b": [
-    111.65,
-    111.67,
-    938
+    122.98,
+    122.99,
+    99
    ],
    "want": "hold",
    "action": "hold"
   },
   "xyz:KR200|xyz:EWY": {
-   "slot": 1795399500000,
-   "now": 1795399501348,
+   "slot": 1795485900000,
+   "now": 1795485900003,
    "pair": "xyz:KR200|xyz:EWY",
-   "held": true,
-   "gap": -0.005774639405244475,
+   "held": false,
+   "gap": -0.0020515097683342365,
    "a": [
-    726.59,
-    727.89,
-    0
+    774.8,
+    775.73,
+    207
    ],
    "b": [
-    127.42,
-    127.43,
-    199
+    135.33,
+    135.34,
+    1307
    ],
-   "want": "hold",
-   "action": "hold"
+   "want": "none",
+   "action": "none"
   },
   "xyz:JP225|xyz:EWJ": {
-   "slot": 1795399500000,
-   "now": 1795399507113,
+   "slot": 1795485900000,
+   "now": 1795485900003,
    "pair": "xyz:JP225|xyz:EWJ",
    "held": true,
-   "gap": -0.01752107274610548,
+   "gap": 0.0014350070311088814,
    "a": [
-    56090.0,
-    56119.0,
-    502
+    58384.0,
+    58397.0,
+    207
    ],
    "b": [
-    85.682,
-    85.758,
-    0
+    87.494,
+    87.581,
+    1056
    ],
    "want": "hold",
    "action": "hold"

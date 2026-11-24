@@ -420,3 +420,13 @@
 {"t": "2026-11-22T12:16:44Z", "action": "app.start", "ok": true, "port": 8765, "pid": 57456}
 {"t": "2026-11-22T12:22:39Z", "action": "app.start", "ok": true, "port": 8765, "pid": 15344}
 {"t": "2026-11-23T00:47:14Z", "action": "app.start", "ok": true, "port": 8765, "pid": 8652}
+{"t": "2026-11-23T02:51:10Z", "action": "app.shutdown", "ok": true, "restart": false, "client": "127.0.0.1"}
+{"t": "2026-11-23T02:51:17Z", "action": "app.start", "ok": true, "port": 8765, "pid": 696}
+{"t": "2026-11-23T07:13:18Z", "action": "app.start", "ok": true, "port": 8765, "pid": 5552}
+{"t": "2026-11-23T07:31:16Z", "action": "phone", "params": {"value": "add", "target": "Shizu"}, "client": "127.0.0.1", "ok": true, "result": {"id": "f14b6f07", "name": "Shizu", "note": "view-only link made for Shizu"}, "level": "caution"}
+{"t": "2026-11-23T07:52:39Z", "action": "app.start", "ok": true, "port": 8765, "pid": 14544}
+{"t": "2026-11-23T08:07:39Z", "action": "app.start", "ok": true, "port": 8765, "pid": 22552}
+{"t": "2026-11-23T08:26:20Z", "action": "app.shutdown", "ok": true, "restart": false, "client": "127.0.0.1"}
+{"t": "2026-11-23T08:26:26Z", "action": "app.start", "ok": true, "port": 8765, "pid": 34156}
+{"t": "2026-11-23T09:07:38Z", "action": "app.start", "ok": true, "port": 8765, "pid": 14416}
+{"t": "2026-11-24T01:00:24Z", "action": "app.start", "ok": true, "port": 8765, "pid": 22256}

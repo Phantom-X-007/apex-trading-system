@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-23T01:20:56",
+ "ran": "2026-11-23T10:19:53",
  "books": {
   "pilot_twin": {
    "book": "pilot_twin",
@@ -17,9 +17,9 @@
    "verdict": "RECORDING",
    "status": "traded",
    "released": null,
-   "gross": 1.6018,
-   "net": -0.0568,
-   "legs_at_cap": 26,
+   "gross": 1.601,
+   "net": -0.0506,
+   "legs_at_cap": 27,
    "legs": 41
   },
   "netted_pilot_twin": {
@@ -36,11 +36,11 @@
    "trips": 0,
    "sharpe": 0.0,
    "verdict": "RECORDING",
-   "status": "traded",
+   "status": "watched",
    "released": null,
    "targets": "stack_b_targets.json",
-   "gross": 2.0018,
-   "net": 0.1836,
+   "gross": 2.0286,
+   "net": 0.1917,
    "legs_at_cap": 0,
    "legs": 66
   },
@@ -62,17 +62,17 @@
    "first_day": "2026-11-22",
    "read_on": "2027-05-23",
    "decide_on": "2027-11-21",
-   "days": 0,
+   "days": 1,
    "sharpe": 0.0,
-   "total": 0.0,
+   "total": -0.00092,
    "sharpe_monday": 0.0,
    "sharpe_seven": 0.0,
-   "paired_bp_day": null,
+   "paired_bp_day": -5.472,
    "paired_nw_t": 0.0,
    "weekly_t": 0.0,
    "verdict": "COLLECTING",
    "read_due": false,
-   "gross_now": 0.2219,
+   "gross_now": 0.2241,
    "longs": 30,
    "shorts": 24
   }

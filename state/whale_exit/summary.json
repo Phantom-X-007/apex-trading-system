@@ -2,9 +2,9 @@
  "whale_exit": {
   "cluster": 281,
   "weeks": 0,
-  "events_scored": 0,
-  "a_events": 0,
-  "a_mean_bp": null,
+  "events_scored": 7,
+  "a_events": 7,
+  "a_mean_bp": 90.61,
   "b_events": 0,
   "b_mean_bp": null,
   "b_t": 0.0,

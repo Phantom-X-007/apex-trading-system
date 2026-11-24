@@ -1,8 +1,8 @@
 {
- "ran": "2026-11-23T01:20:56.091812",
+ "ran": "2026-11-23T10:19:53.053503",
  "status": "traded",
  "trigger": "sleeves",
- "hedge_gap": 0.02964,
+ "hedge_gap": 0.03261,
  "failed": 0,
  "margin_use": null,
  "isolated_cash": 0.0,
@@ -23,10 +23,10 @@
   "xyz": 1.0
  },
  "funding_stopped": [],
- "funding_paid": -1.3,
+ "funding_paid": -6.03,
  "notes": [
-  "weekend of 2026-11-22: entry missed, so no fade this weekend",
-  "carry at 3.0x, throttled to 2.97x by the drawdown",
+  "funding owed for 5 coin(s), charged next pass (request budget)",
+  "carry at 3.0x",
   "net direction capped: crypto at 65%"
  ],
  "last_traded": null,

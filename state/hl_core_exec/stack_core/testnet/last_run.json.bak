@@ -1,15 +1,15 @@
 {
- "ran": "2026-11-23T01:20:00.002686",
+ "ran": "2026-11-24T01:19:59.994252",
  "status": "traded",
- "trigger": "sleeves",
- "hedge_gap": 1e-05,
+ "trigger": "forced",
+ "hedge_gap": -0.00076,
  "failed": 0,
  "margin_use": null,
  "isolated_cash": 0.0,
  "delisted_legs": [],
  "idle_cash": 1.0,
  "usdc_rates": {
-  "supply": 0.0259508991,
+  "supply": 0.026284263,
   "borrow": 0.05
  },
  "fade_legs": 0,
@@ -19,41 +19,20 @@
   "carry": 1.0
  },
  "net_cap": {
-  "crypto": 0.654,
+  "crypto": 1.0,
   "xyz": 1.0
  },
  "funding_stopped": [
   "INIT"
  ],
- "funding_paid": -429.11,
+ "funding_paid": -503.86,
  "notes": [
-  "carry at 5.0x, throttled to 4.25x by the drawdown",
-  "funding stop holds out INIT",
-  "net direction capped: crypto at 65%"
+  "carry at 5.0x, throttled to 4.04x by the drawdown",
+  "bayes_band: 20 coins without fresh bars this hour",
+  "funding stop holds out INIT"
  ],
- "last_traded": "2026-11-23T01:20:00.002686",
- "extra_applied": {
-  "ADA": -0.00648,
-  "AVAX": -0.00582,
-  "BNB": -0.01123,
-  "BTC": -0.01223,
-  "DOGE": -0.00796,
-  "ETH": -0.00888,
-  "LINK": -0.00671,
-  "SOL": -0.00948,
-  "SUI": -0.0058,
-  "XRP": -0.00946,
-  "LTC": -0.00831,
-  "TRX": -0.01501,
-  "XLM": -0.00799,
-  "BCH": -0.00732,
-  "DOT": -0.00601,
-  "UNI": -0.00499,
-  "AAVE": -0.00578,
-  "NEAR": -0.00454,
-  "ARB": -0.0046,
-  "INJ": -0.00427
- },
+ "last_traded": "2026-11-24T01:19:59.994252",
+ "extra_applied": {},
  "exits_due": {},
  "margin_trigger": 0.9,
  "margin_use_coinlev": null
