@@ -134,8 +134,23 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
     if s.isdigit():
         return _parse_iso_or_epoch_ns(int(s), is_explicit_close=is_explicit_close)
     try:
-        return _parse_iso_or_epoch_ns(float(s), is_explicit_close=is_explicit_close)
-    except ValueError:
+        from decimal import Decimal as _Dec, InvalidOperation as _InvOp, ROUND_CEILING as _RCEIL
+
+        dec = _Dec(s)
+        if not dec.is_finite() or dec < _Dec("946684800"):
+            return None
+        if dec >= _Dec("1e25"):
+            return 10**25
+        if dec >= _Dec("1e17"):
+            ns_dec = dec
+        elif dec >= _Dec("1e14"):
+            ns_dec = dec * _Dec("1000")
+        elif dec >= _Dec("1e11"):
+            ns_dec = dec * _Dec("1000000")
+        else:
+            ns_dec = dec * _Dec("1000000000")
+        return int(ns_dec.to_integral_value(rounding=_RCEIL))
+    except (_InvOp, ValueError):
         pass
     try:
         iso = s.replace("Z", "+00:00")
@@ -392,19 +407,23 @@ def _is_valid_rfc4180_csv(text: str) -> bool:
     return state != 2  # False if unterminated quote at EOF
 
 
-_MARKET_VALUE_FIELD_NAMES = frozenset({"c", "close", "rate", "fundingrate", "p"})
+_MARKET_PRICE_FIELD_NAMES = frozenset({"c", "close"})
+_MARKET_RATE_FIELD_NAMES = frozenset({"rate", "fundingrate", "p"})
+_MARKET_VALUE_FIELD_NAMES = _MARKET_PRICE_FIELD_NAMES | _MARKET_RATE_FIELD_NAMES
 
 
-def _is_finite_market_scalar(val: Any) -> bool:
+def _is_finite_market_scalar(val: Any, *, positive_only: bool = False) -> bool:
     if val is None or isinstance(val, bool):
         return False
     if isinstance(val, numbers.Real):
-        return math.isfinite(float(val))
+        fv = float(val)
+        return math.isfinite(fv) and ((fv > 0.0) if positive_only else True)
     s = str(val).strip()
     if not s:
         return False
     try:
-        return math.isfinite(float(s))
+        fv = float(s)
+        return math.isfinite(fv) and ((fv > 0.0) if positive_only else True)
     except ValueError:
         return False
 
@@ -510,7 +529,9 @@ def _inspect_feed_file_with_bytes(
                 row_had_bar_ts = False
                 for k, raw_val in obj.items():
                     kl = str(k).strip().lower()
-                    if kl in _MARKET_VALUE_FIELD_NAMES and not _is_finite_market_scalar(raw_val):
+                    if kl in _MARKET_VALUE_FIELD_NAMES and not _is_finite_market_scalar(
+                        raw_val, positive_only=(kl in _MARKET_PRICE_FIELD_NAMES)
+                    ):
                         row_value_bad.add(idx_ln)
                     if kl in _ALL_TIME_FIELD_NAMES:
                         is_arr = kl in _ARRIVAL_FIELD_NAMES
@@ -553,7 +574,7 @@ def _inspect_feed_file_with_bytes(
             headers: Optional[List[str]] = None
             ts_cols: List[Tuple[int, str]] = []
             arr_cols: List[Tuple[int, str]] = []
-            val_cols: List[int] = []
+            val_cols: List[Tuple[int, bool]] = []
             row_idx = 0
             for raw_row in reader:
                 if headers is None:
@@ -562,15 +583,19 @@ def _inspect_feed_file_with_bytes(
                     headers = [h.strip().lower() for h in raw_row]
                     ts_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _TS_FIELD_NAMES]
                     arr_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _ARRIVAL_FIELD_NAMES]
-                    val_cols = [idx_c for idx_c, h in enumerate(headers) if h in _MARKET_VALUE_FIELD_NAMES]
+                    val_cols = [
+                        (idx_c, h in _MARKET_PRICE_FIELD_NAMES)
+                        for idx_c, h in enumerate(headers)
+                        if h in _MARKET_VALUE_FIELD_NAMES
+                    ]
                     continue
                 if len(raw_row) != len(headers):
                     return None, "malformed_feed_file:csv_ragged_row", None
                 if not any(cell.strip() for cell in raw_row):
                     return None, "malformed_feed_file:csv_blank_data_row", None
                 vals = [v.strip() for v in raw_row]
-                for idx_v in val_cols:
-                    if not _is_finite_market_scalar(vals[idx_v]):
+                for idx_v, pos_only in val_cols:
+                    if not _is_finite_market_scalar(vals[idx_v], positive_only=pos_only):
                         row_value_bad.add(row_idx)
                 if ts_cols:
                     for idx_c, h in ts_cols:
@@ -620,12 +645,15 @@ def _inspect_feed_file_with_bytes(
                 return None, "malformed_feed_file:parquet_empty_rows", None
             if len(set(df.columns)) != len(df.columns):
                 return None, "malformed_feed_file:parquet_duplicate_columns", None
-            # Check primary market value columns (c/close/rate/fundingRate/p) so NaN closes cannot mask stale prices!
+            # Check primary market value columns (c/close must be finite & > 0; rate/fundingRate/p must be finite)!
             for vcol in df.columns:
-                if str(vcol).strip().lower() in _MARKET_VALUE_FIELD_NAMES:
+                vcol_l = str(vcol).strip().lower()
+                if vcol_l in _MARKET_VALUE_FIELD_NAMES:
+                    pos_only = vcol_l in _MARKET_PRICE_FIELD_NAMES
                     vser = pd.to_numeric(df[vcol], errors="coerce").to_numpy(dtype=float)
                     for r_i, fv in enumerate(vser):
-                        if not math.isfinite(float(fv)):
+                        fvv = float(fv)
+                        if (not math.isfinite(fvv)) or (pos_only and fvv <= 0.0):
                             row_value_bad.add(r_i)
             if not isinstance(df.index, pd.RangeIndex):
                 idx_list = df.index.tolist()
@@ -782,7 +810,9 @@ def check_live_data_freshness(
                     malformed_hit = (ip, ierr)
                     break
                 if _snapshot_out is not None and raw_b is not None:
-                    _snapshot_out[ip.resolve()] = raw_b
+                    # Key strictly by LOGICAL path under root_p (NOT ip.resolve()) so a junction live dir
+                    # like data/etf_live -> data/etf can NEVER materialize back into data/etf!
+                    _snapshot_out[root_p / rel / ip.name] = raw_b
                 # EVERY file in required live directories (BTC, ATOM, SOL, etc.) MUST satisfy freshness independently
                 # so no consumed Top-150 or core file can ever borrow freshness from another newer file!
                 if is_req and ib is not None:
@@ -889,6 +919,7 @@ def verify_forward_shadow_ledger(ledger_path: Path) -> Dict[str, Any]:
         return {"valid": False, "entries": 0, "head_sha256": "0" * 64, "error": "missing"}
     lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     prev = "0" * 64
+    prev_as_of_ns: Optional[int] = None
     for idx, line in enumerate(lines):
         try:
             obj = json.loads(line)
@@ -896,12 +927,18 @@ def verify_forward_shadow_ledger(ledger_path: Path) -> Dict[str, Any]:
             return {"valid": False, "entries": idx, "head_sha256": prev, "error": f"json_error:{exc}"}
         if obj.get("seq") != idx or obj.get("prev_sha256") != prev:
             return {"valid": False, "entries": idx, "head_sha256": prev, "error": "chain_break"}
+        cur_as_of_ns = _parse_iso_or_epoch_ns(obj.get("as_of_utc"))
+        if cur_as_of_ns is None:
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "invalid_as_of_utc"}
+        if prev_as_of_ns is not None and cur_as_of_ns <= prev_as_of_ns:
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "non_monotonic_or_duplicate_as_of_utc"}
         exp = obj.get("entry_sha256")
         body = {k: v for k, v in obj.items() if k != "entry_sha256"}
         calc = hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
         if calc != exp:
             return {"valid": False, "entries": idx, "head_sha256": prev, "error": "hash_mismatch"}
         prev = calc
+        prev_as_of_ns = cur_as_of_ns
     return {"valid": True, "entries": len(lines), "head_sha256": prev, "error": None}
 
 
@@ -1053,6 +1090,7 @@ def run_grand_main_forward_tick(
             and use_panel.btc_close[idx_b] is not None
             and not isinstance(use_panel.btc_close[idx_b], bool)
             and math.isfinite(float(use_panel.btc_close[idx_b]))
+            and float(use_panel.btc_close[idx_b]) > 0.0
         )
         hl_btc_ok = (
             bool(use_panel.hl_btc_returns)
@@ -1067,6 +1105,7 @@ def run_grand_main_forward_tick(
             and use_panel.hl_btc_close[idx_b] is not None
             and not isinstance(use_panel.hl_btc_close[idx_b], bool)
             and math.isfinite(float(use_panel.hl_btc_close[idx_b]))
+            and float(use_panel.hl_btc_close[idx_b]) > 0.0
         )
         sl_ok = any(
             (sl.daily_returns[idx_b] is not None and not isinstance(sl.daily_returns[idx_b], bool) and math.isfinite(float(sl.daily_returns[idx_b])))
@@ -1109,13 +1148,14 @@ def run_grand_main_forward_tick(
                 "hl_only_target_weights": {},
                 "all_exchanges_target_weights": {},
             }
-        if btc_ok and sep_sl_ok:
+        btc_usable = btc_ok and (btc_c_ok if bool(use_panel.btc_close) else True)
+        hl_btc_usable = hl_btc_ok and (hl_btc_c_ok if bool(use_panel.hl_btc_close) else True)
+        if btc_usable and sep_sl_ok:
             sep_obs_count += 1
             if last_obs_idx is None:
                 last_obs_idx = idx_b
-        # HIGH #3: On disk-backed live ticks (panel is None), require BOTH native HL BTC AND HL sleeve
-        # so finite zero returns from Top-150 can NEVER mask stale/NaN HL BTC prices!
-        hl_row_observed = (hl_btc_ok and hl_sl_ok) if (panel is None and getattr(use_panel, "require_native_hl_btc", False)) else (hl_sl_ok or hl_btc_ok)
+        # HIGH #3: On disk-backed live ticks (panel is None), require BOTH usable positive native HL BTC close+ret AND HL sleeve!
+        hl_row_observed = (hl_btc_usable and hl_sl_ok) if (panel is None and getattr(use_panel, "require_native_hl_btc", False)) else (hl_sl_ok or hl_btc_usable)
         if hl_row_observed:
             hl_obs_count += 1
             if last_hl_obs_idx is None:
@@ -1135,7 +1175,9 @@ def run_grand_main_forward_tick(
     sep_has_min_bars = (last_obs_idx is not None and sep_obs_count >= 30 and (last_obs_idx + 1) >= 30)
     hl_has_min_bars = (last_hl_obs_idx is not None and hl_obs_count >= 30 and (last_hl_obs_idx + 1) >= 30)
 
-    if enforce_freshness:
+    # HIGH #3: Disk-backed ticks (panel is None) NEVER bypass the panel-level freshness gate even with enforce_freshness=False!
+    need_panel_fresh = bool(enforce_freshness or panel is None)
+    if need_panel_fresh:
         # Fail closed completely only if NEITHER All-Exchanges NOR HL-Only is fresh!
         # If HL-only is fresh while Binance BTC was blanked (making sep stale), HL-only still runs independently!
         if (not sep_fresh) and (not hl_fresh):
@@ -1160,8 +1202,8 @@ def run_grand_main_forward_tick(
                 "all_exchanges_target_weights": {},
             }
 
-    run_sep = sep_has_min_bars and ((not enforce_freshness) or sep_fresh)
-    run_hl = hl_has_min_bars and ((not enforce_freshness) or hl_fresh)
+    run_sep = sep_has_min_bars and ((not need_panel_fresh) or sep_fresh)
+    run_hl = hl_has_min_bars and ((not need_panel_fresh) or hl_fresh)
     if (not run_sep) and (not run_hl):
         return {
             "schema_version": SCHEMA_VERSION,
@@ -1334,6 +1376,8 @@ def run_grand_main_forward_tick(
             # HIGH #6: Verify existing snapshot head matches the ledger head (detects truncated or deleted ledger!)
             had_latest = latest_path.exists()
             prev_latest_text = latest_path.read_text(encoding="utf-8") if had_latest else None
+            prev_snap_as_of_s = ""
+            prev_snap_as_of_ns: Optional[int] = None
             if had_latest and prev_latest_text is not None:
                 if not had_ledger:
                     raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: forward ledger missing while snapshot exists")
@@ -1351,33 +1395,37 @@ def run_grand_main_forward_tick(
                         f"FAIL_CLOSED_CORRUPTED_LEDGER: ledger truncation or head mismatch "
                         f"(snapshot={snap_entries}:{snap_head[:12]} vs ledger={seq}:{prev_hash[:12]})"
                     )
-                # HIGH #5: Enforce strictly monotonic forward tick timestamps (reject backward clocks & duplicate retries!)
-                prev_as_of_s = str(existing_snap.get("as_of_utc") or "")
-                prev_as_of_ns = _parse_iso_or_epoch_ns(prev_as_of_s)
-                prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()]
-                last_ledg_as_of_ns = _parse_iso_or_epoch_ns(json.loads(prev_lines[-1]).get("as_of_utc")) if prev_lines else None
-                cur_as_of_ns = _parse_iso_or_epoch_ns(as_of_utc)
-                prev_bound_ns = max(
-                    [v for v in (prev_as_of_ns, last_ledg_as_of_ns) if v is not None],
-                    default=None,
-                )
-                if prev_bound_ns is not None and (cur_as_of_ns is None or cur_as_of_ns <= prev_bound_ns):
-                    return {
-                        "schema_version": SCHEMA_VERSION,
-                        "engine_id": ENGINE_ID,
-                        "execution_mode": EXECUTION_MODE,
-                        "provenance_tier": record["provenance_tier"],
-                        "real_historical_market_data": record["real_historical_market_data"],
-                        "live_order_capable": LIVE_ORDER_CAPABLE,
-                        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
-                        "status": "FAIL_CLOSED_BACKWARD_OR_DUPLICATE_TICK",
-                        "enabled": enabled,
-                        "wrote_files": False,
-                        "as_of_utc": as_of_utc,
-                        "previous_as_of_utc": prev_as_of_s,
-                        "hl_only_target_weights": {},
-                        "all_exchanges_target_weights": {},
-                    }
+                prev_snap_as_of_s = str(existing_snap.get("as_of_utc") or "")
+                prev_snap_as_of_ns = _parse_iso_or_epoch_ns(prev_snap_as_of_s)
+
+            # HIGH #4 & #5: Enforce strictly monotonic forward tick timestamps UNCONDITIONALLY against BOTH
+            # ledger tail AND snapshot (even when forward_shadow_latest.json was removed!)
+            prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()] if had_ledger else []
+            last_ledg_obj = json.loads(prev_lines[-1]) if prev_lines else {}
+            last_ledg_as_of_s = str(last_ledg_obj.get("as_of_utc") or "")
+            last_ledg_as_of_ns = _parse_iso_or_epoch_ns(last_ledg_as_of_s) if last_ledg_as_of_s else None
+            cur_as_of_ns = _parse_iso_or_epoch_ns(as_of_utc)
+            prev_bound_ns = max(
+                [v for v in (prev_snap_as_of_ns, last_ledg_as_of_ns) if v is not None],
+                default=None,
+            )
+            if prev_bound_ns is not None and (cur_as_of_ns is None or cur_as_of_ns <= prev_bound_ns):
+                return {
+                    "schema_version": SCHEMA_VERSION,
+                    "engine_id": ENGINE_ID,
+                    "execution_mode": EXECUTION_MODE,
+                    "provenance_tier": record["provenance_tier"],
+                    "real_historical_market_data": record["real_historical_market_data"],
+                    "live_order_capable": LIVE_ORDER_CAPABLE,
+                    "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+                    "status": "FAIL_CLOSED_BACKWARD_OR_DUPLICATE_TICK",
+                    "enabled": enabled,
+                    "wrote_files": False,
+                    "as_of_utc": as_of_utc,
+                    "previous_as_of_utc": prev_snap_as_of_s or last_ledg_as_of_s,
+                    "hl_only_target_weights": {},
+                    "all_exchanges_target_weights": {},
+                }
 
             body = {
                 "seq": seq,

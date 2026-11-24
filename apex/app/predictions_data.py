@@ -862,6 +862,15 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         return empty
     if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
         return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
+    try:
+        from apex.fund import apex_grand_combined_main_stack as _gm_verify
+
+        ledger_p = p.parent / "grand_main_ledger.jsonl"
+        ok_int, _ = _gm_verify.verify_grand_summary_integrity(doc, ledger_path=(ledger_p if ledger_p.exists() else None))
+        if not ok_int:
+            return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
+    except Exception:
+        return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
     flag = doc.get("flagship_grand_stack") if isinstance(doc.get("flagship_grand_stack"), Mapping) else {}
     raw_sleeves = flag.get("sleeves") if isinstance(flag.get("sleeves"), Mapping) else {}
     sleeves_list: List[Dict[str, Any]] = []

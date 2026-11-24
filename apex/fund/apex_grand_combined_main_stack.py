@@ -3038,6 +3038,48 @@ def run_complete_grand_main_study(
 # ---------------------------------------------------------------------------
 # Hash-Chained Tamper-Evident Persistence (Strictly Under state/paper/)
 # ---------------------------------------------------------------------------
+def compute_grand_summary_content_sha256(doc: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 over the full summary payload excluding digest/checkpoint wrappers."""
+    body = {k: v for k, v in doc.items() if k not in ("summary_sha256", "ledger_checkpoint")}
+    return hashlib.sha256(dumps_strict_json(body).encode("utf-8")).hexdigest()
+
+
+def verify_grand_summary_integrity(
+    doc: Mapping[str, Any],
+    *,
+    ledger_path: Optional[Path] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Verify summary payload matches its cryptographic content digest and optional hash-chained ledger."""
+    if not isinstance(doc, Mapping):
+        return False, "non_object_summary"
+    actual_sha = compute_grand_summary_content_sha256(doc)
+    chk = doc.get("ledger_checkpoint")
+    if isinstance(chk, Mapping):
+        chk_csha = str(chk.get("content_sha256") or "")
+        if not chk_csha or chk_csha != actual_sha:
+            return False, "summary_content_hash_mismatch"
+    else:
+        stored_sha = str(doc.get("summary_sha256") or "")
+        if not stored_sha or stored_sha != actual_sha:
+            return False, "summary_sha256_mismatch"
+    if ledger_path is not None and ledger_path.exists():
+        lver = verify_grand_main_ledger(ledger_path)
+        if not lver["valid"]:
+            return False, f"ledger_invalid:{lver['error']}"
+        lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return False, "ledger_empty"
+        last_entry = json.loads(lines[-1])
+        if str(last_entry.get("summary_sha256") or "") != str(doc.get("summary_sha256") or ""):
+            return False, "ledger_summary_sha_mismatch"
+        if last_entry.get("content_sha256") is not None and str(last_entry.get("content_sha256")) != actual_sha:
+            return False, "ledger_content_sha_mismatch"
+        if isinstance(chk, Mapping):
+            if str(chk.get("head_sha256") or "") != str(lver["head_sha256"]) or chk.get("entries") != lver["entries"]:
+                return False, "ledger_checkpoint_mismatch"
+    return True, None
+
+
 def persist_grand_main_artifacts(
     root: Path,
     summary: Mapping[str, Any],
@@ -3066,7 +3108,7 @@ def persist_grand_main_artifacts(
         elif summary_path.exists():
             raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: grand ledger missing while summary snapshot exists")
 
-        # HIGH #4: Verify existing summary snapshot matches the pre-append ledger head (detects truncated valid prefix!)
+        # HIGH #4 & #5: Verify existing summary snapshot matches pre-append ledger head AND re-hash full content!
         had_summary = summary_path.exists()
         prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
         if had_summary and prev_summary_text is not None:
@@ -3076,20 +3118,11 @@ def persist_grand_main_artifacts(
                 raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing grand summary invalid JSON ({exc_s})") from exc_s
             if not isinstance(existing_snap, Mapping):
                 raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: existing grand summary non-object")
-            prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()]
-            last_entry = json.loads(prev_lines[-1]) if prev_lines else {}
-            if str(existing_snap.get("summary_sha256") or "") != str(last_entry.get("summary_sha256") or ""):
-                raise ValueError(
-                    "FAIL_CLOSED_CORRUPTED_LEDGER: grand ledger truncation or summary_sha256 mismatch vs snapshot"
-                )
-            chk = existing_snap.get("ledger_checkpoint")
-            if isinstance(chk, Mapping):
-                if str(chk.get("head_sha256") or "") != prev_hash or chk.get("entries") != seq:
-                    raise ValueError(
-                        f"FAIL_CLOSED_CORRUPTED_LEDGER: grand ledger checkpoint mismatch "
-                        f"(snapshot={chk.get('entries')}:{str(chk.get('head_sha256'))[:12]} vs ledger={seq}:{prev_hash[:12]})"
-                    )
+            ok_snap, snap_err = verify_grand_summary_integrity(existing_snap, ledger_path=ledger_path)
+            if not ok_snap:
+                raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing grand summary tampered or mismatched ({snap_err})")
 
+        content_sha = compute_grand_summary_content_sha256(summary)
         flag = summary.get("flagship_grand_stack") or {}
         body = {
             "seq": seq,
@@ -3103,13 +3136,18 @@ def persist_grand_main_artifacts(
             "sharpe": (flag.get("metrics") or {}).get("sharpe"),
             "max_drawdown": (flag.get("metrics") or {}).get("max_drawdown"),
             "summary_sha256": summary.get("summary_sha256"),
+            "content_sha256": content_sha,
         }
         sha = hashlib.sha256(dumps_strict_json(body).encode("utf-8")).hexdigest()
         entry = dict(body)
         entry["entry_sha256"] = sha
 
         persisted_summary = dict(summary)
-        persisted_summary["ledger_checkpoint"] = {"entries": seq + 1, "head_sha256": sha}
+        persisted_summary["ledger_checkpoint"] = {
+            "entries": seq + 1,
+            "head_sha256": sha,
+            "content_sha256": content_sha,
+        }
         summary_text = dumps_strict_json(persisted_summary, indent=2) + "\n"
         new_ledger_text = prev_ledger_text + dumps_strict_json(entry) + "\n"
         wal_path = out_dir / ".apex_pending_commit.json"
@@ -3488,20 +3526,33 @@ def _parse_scalar_ts_utc_close_and_date(
         if s.isdigit():
             return _parse_scalar_ts_utc_close_and_date(int(s), is_daily=is_daily, col_name=col_name)
         try:
-            return _parse_scalar_ts_utc_close_and_date(float(s), is_daily=is_daily, col_name=col_name)
-        except ValueError:
-            pass
-        try:
-            ts_pd = pd.Timestamp(s)
-            if pd.isna(ts_pd):
+            from decimal import Decimal as _Dec, InvalidOperation as _InvOp, ROUND_CEILING as _RCEIL
+
+            dec = _Dec(s)
+            if not dec.is_finite() or dec < _Dec("946684800"):
                 return None, None, False
-            if ts_pd.tzinfo is None:
-                ts_pd = ts_pd.tz_localize("UTC")
+            if dec >= _Dec("1e25"):
+                t_ns = 10**25
+            elif dec >= _Dec("1e17"):
+                t_ns = int(dec.to_integral_value(rounding=_RCEIL))
+            elif dec >= _Dec("1e14"):
+                t_ns = int((dec * _Dec("1000")).to_integral_value(rounding=_RCEIL))
+            elif dec >= _Dec("1e11"):
+                t_ns = int((dec * _Dec("1000000")).to_integral_value(rounding=_RCEIL))
             else:
-                ts_pd = ts_pd.tz_convert("UTC")
-            t_ns = int(ts_pd.value)
-        except Exception:
-            return None, None, False
+                t_ns = int((dec * _Dec("1000000000")).to_integral_value(rounding=_RCEIL))
+        except (_InvOp, ValueError):
+            try:
+                ts_pd = pd.Timestamp(s)
+                if pd.isna(ts_pd):
+                    return None, None, False
+                if ts_pd.tzinfo is None:
+                    ts_pd = ts_pd.tz_localize("UTC")
+                else:
+                    ts_pd = ts_pd.tz_convert("UTC")
+                t_ns = int(ts_pd.value)
+            except Exception:
+                return None, None, False
 
     if t_ns is None or t_ns < _MIN_NS:
         return None, None, False
@@ -3588,10 +3639,13 @@ def _read_closed_daily_parquet_series(
                         eff_dates[i] = c_dt
 
     vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+    is_price_col = str(col).strip().lower() in ("c", "close")
     kept_dates: List[Any] = []
     kept_vals: List[float] = []
     for i in range(n_rows):
-        if not math.isfinite(vals[i]):
+        if not math.isfinite(vals[i]) or (is_price_col and vals[i] <= 0.0):
+            if is_price_col and (not math.isfinite(vals[i]) or vals[i] <= 0.0):
+                saw_unclosed = True
             continue
         if row_bad[i] or bar_min_ns[i] is None or bar_max_ns[i] is None or eff_dates[i] is None:
             saw_unclosed = True
@@ -3935,15 +3989,36 @@ class _HermeticLiveSnapshotRoot:
                 elif child.is_file():
                     self._link_or_copy_file(child, dst)
 
-        # Materialize ONLY the exact immutable validated bytes for all 5 live feed directories!
+        # Materialize ONLY the exact immutable validated bytes strictly inside the 5 isolated live subdirs!
+        # NEVER resolve orig_p through junctions/symlinks (so a junction data/etf_live -> data/etf can NEVER
+        # write back through snap_data/etf into the real source feed!).
+        allowed_live_prefixes = (
+            ("data", "hl", "live", "d1"),
+            ("data", "hl", "live", "funding"),
+            ("data", "hl", "live", "premium"),
+            ("data", "live_hl"),
+            ("data", "etf_live"),
+        )
+        tmp_res = tmp_dir.resolve()
         snap_mtime = (float(self._now_eff) - 60.0) if self._now_eff is not None else float(time.time())
         for orig_p, raw_b in self._snap.items():
             try:
-                rel = orig_p.resolve().relative_to(self._root_p)
+                rel = orig_p.relative_to(self._root_p)
             except ValueError:
+                try:
+                    rel = orig_p.resolve().relative_to(self._root_p)
+                except ValueError:
+                    continue
+            rel_parts = tuple(p.lower() for p in rel.parts)
+            if not any(len(rel_parts) == len(pref) + 1 and rel_parts[:-1] == pref for pref in allowed_live_prefixes):
                 continue
             dst_p = tmp_dir / rel
             dst_p.parent.mkdir(parents=True, exist_ok=True)
+            # Hard containment check: parent MUST resolve strictly inside tmp_dir (never through a junction into root_p!)
+            try:
+                dst_p.parent.resolve().relative_to(tmp_res)
+            except ValueError as exc_esc:
+                raise ValueError(f"FAIL_CLOSED_SNAPSHOT_ESCAPE: {dst_p}") from exc_esc
             dst_p.write_bytes(raw_b)
             try:
                 os.utime(dst_p, (snap_mtime, snap_mtime))
