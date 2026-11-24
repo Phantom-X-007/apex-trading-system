@@ -312,3 +312,146 @@ def test_terminal_v17_2_grand_main_read_only_wiring_and_mismatch_guard(tmp_path:
         assert "Real PC" not in wp["horizon"]
         assert "Offline Preview" in wp["horizon"]
 
+
+def test_codex_round4_strict_close_parquet_open_time_enforce_false_and_ledger_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing Codex Round-4 HIGH #1 (strict 0s bar close, Parquet open_time vs index, enforce_freshness=False) & MEDIUM #2 (ledger provenance)."""
+    from datetime import date, datetime, timedelta, timezone
+    import pandas as pd
+
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    # 1. HIGH #1a: 4 seconds BEFORE UTC midnight close (2026-11-23T23:59:56Z) -> D1 CSV AND panel MUST BOTH FAIL CLOSED!
+    now_4s_before = datetime(2026, 11, 23, 23, 59, 56, tzinfo=timezone.utc).timestamp()
+    d1_csv = tmp_path / "data" / "hl" / "live" / "d1" / "BTC.csv"
+    d1_csv.parent.mkdir(parents=True, exist_ok=True)
+    d1_csv.write_text("open_time,close\n2026-11-23T00:00:00Z,91000.0\n", encoding="utf-8")
+    os.utime(d1_csv, (now_4s_before - 60.0, now_4s_before - 60.0))
+    f_csv = tmp_path / "data" / "hl" / "live" / "funding" / "BTC.csv"
+    f_csv.parent.mkdir(parents=True, exist_ok=True)
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T23:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_4s_before - 60.0, now_4s_before - 60.0))
+
+    fr_4s = shadow.check_live_data_freshness(tmp_path, now_ts=now_4s_before)
+    assert fr_4s["passed"] is False
+    assert fr_4s["feeds"]["hl_live_d1"]["reason"] == "future_or_unclosed_bar_timestamp"
+
+    base_p = gm.build_grand_fixture_panel(n_days=140, seed=41)
+    dates_nov23 = tuple((date(2026, 11, 23) - timedelta(days=139 - i)).isoformat() for i in range(140))
+    panel_nov23 = gm.GrandMarketPanel(
+        dates=dates_nov23,
+        sleeves=base_p.sleeves,
+        btc_returns=base_p.btc_returns,
+        btc_close=base_p.btc_close,
+        source_label=base_p.source_label,
+    )
+    # Even if CSVs are closed (2026-11-22), panel with 2026-11-23 at 23:59:56Z MUST fail closed!
+    d1_csv.write_text("open_time,close\n2026-11-22T00:00:00Z,91000.0\n", encoding="utf-8")
+    os.utime(d1_csv, (now_4s_before - 60.0, now_4s_before - 60.0))
+    r_4s = shadow.run_grand_main_forward_tick(tmp_path, panel=panel_nov23, now_ts=now_4s_before, dry_run=True)
+    assert r_4s["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    assert r_4s["all_exchanges_target_weights"] == {}
+
+    # 2. HIGH #1b: Parquet with datetime index 08:00Z AND open_time=2026-11-23T00:00:00Z MUST fail closed at 09:00Z!
+    now_09 = datetime(2026, 11, 23, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    d1_csv.unlink()
+    d1_pq = tmp_path / "data" / "hl" / "live" / "d1" / "BTC.parquet"
+    df_pq = pd.DataFrame(
+        {"open_time": [pd.Timestamp("2026-11-23T00:00:00Z")], "close": [91000.0]},
+        index=pd.DatetimeIndex([pd.Timestamp("2026-11-23T08:00:00Z")]),
+    )
+    df_pq.to_parquet(d1_pq)
+    os.utime(d1_pq, (now_09 - 600.0, now_09 - 600.0))
+    os.utime(f_csv, (now_09 - 600.0, now_09 - 600.0))
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T08:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_09 - 600.0, now_09 - 600.0))
+    fr_pq = shadow.check_live_data_freshness(tmp_path, now_ts=now_09)
+    assert fr_pq["passed"] is False
+    assert fr_pq["feeds"]["hl_live_d1"]["reason"] == "future_or_unclosed_bar_timestamp"
+    d1_pq.unlink()
+
+    # 3. HIGH #1c: Calling enabled bridge with enforce_freshness=False on real-labelled disk loader with future row MUST STILL FAIL CLOSED!
+    real_like_future = gm.GrandMarketPanel(
+        dates=dates_nov23,
+        sleeves=base_p.sleeves,
+        btc_returns=base_p.btc_returns,
+        btc_close=base_p.btc_close,
+        source_label="real_pc_grand_all_waves_parquets",
+    )
+    monkeypatch.setattr(gm, "load_grand_main_real_panel_from_disk", lambda root: real_like_future)
+    r_enf_false = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False)
+    assert r_enf_false["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    assert r_enf_false["wrote_files"] is False
+    assert r_enf_false["all_exchanges_target_weights"] == {}
+
+    # 4. MEDIUM #2: Forward ledger entries MUST hash provenance_tier, status & real_historical_market_data!
+    dates_nov22 = tuple((date(2026, 11, 22) - timedelta(days=139 - i)).isoformat() for i in range(140))
+    fix_p = gm.GrandMarketPanel(
+        dates=dates_nov22, sleeves=base_p.sleeves, btc_returns=base_p.btc_returns,
+        btc_close=base_p.btc_close, source_label="deterministic_grand_fixture",
+    )
+    real_p = gm.GrandMarketPanel(
+        dates=dates_nov22, sleeves=base_p.sleeves, btc_returns=base_p.btc_returns,
+        btc_close=base_p.btc_close, source_label="real_pc_grand_all_waves_parquets",
+    )
+    dir_fix = tmp_path / "state" / "paper" / "prov_fix"
+    dir_real = tmp_path / "state" / "paper" / "prov_real"
+    for d in (dir_fix, dir_real):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "ENABLED").write_text("enabled\n", encoding="utf-8")
+    monkeypatch.setattr(gm, "load_grand_main_real_panel_from_disk", lambda root: real_p)
+    shadow.run_grand_main_forward_tick(tmp_path, panel=fix_p, subdir="state/paper/prov_fix", now_ts=now_09, enforce_freshness=False, allow_fixture_write=True)
+    shadow.run_grand_main_forward_tick(tmp_path, panel=None, subdir="state/paper/prov_real", now_ts=now_09, enforce_freshness=False)
+    e_fix = json.loads((dir_fix / "forward_shadow_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    e_real = json.loads((dir_real / "forward_shadow_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert e_fix["provenance_tier"] == "OFFLINE_FIXTURE_SHADOW_TEST"
+    assert e_fix["status"] == "FIXTURE_TEST_TICK"
+    assert e_fix["real_historical_market_data"] is False
+    assert e_real["provenance_tier"] == "LIVE_FORWARD_ON_DISK_SHADOW"
+    assert e_real["status"] == "ACTIVE_FORWARD_SHADOW_TICK"
+    assert e_real["real_historical_market_data"] is True
+    assert e_fix["entry_sha256"] != e_real["entry_sha256"]
+
+    # 5. HIGH #5: Forward shadow subprocess hard-exit (os._exit(97)) right after forward_shadow_latest.json replacement
+    #    leaves snapshot == ledger head AND zero stuck lock on retry!
+    import subprocess
+    import sys
+
+    fwd_crash_dir = tmp_path / "state" / "paper" / "fwd_crash"
+    fwd_crash_dir.mkdir(parents=True, exist_ok=True)
+    (fwd_crash_dir / "ENABLED").write_text("enabled\n", encoding="utf-8")
+    fwd_script = "\n".join([
+        "import os",
+        "from datetime import date, datetime, timedelta, timezone",
+        "from pathlib import Path",
+        "from apex.fund import apex_grand_combined_main_stack as gm, grand_main_live_shadow as sh",
+        "real_atomic = sh._atomic_write_text",
+        "def _exit_after_latest(p, txt):",
+        "    real_atomic(p, txt)",
+        "    if p.name == 'forward_shadow_latest.json':",
+        "        os._exit(97)",
+        "sh._atomic_write_text = _exit_after_latest",
+        "bp = gm.build_grand_fixture_panel(n_days=140, seed=81)",
+        "ds = tuple((date(2026, 11, 22) - timedelta(days=139 - i)).isoformat() for i in range(140))",
+        "fp = gm.GrandMarketPanel(dates=ds, sleeves=bp.sleeves, btc_returns=bp.btc_returns, btc_close=bp.btc_close, source_label='deterministic_grand_fixture')",
+        "now0 = datetime(2026, 11, 23, 9, 0, 0, tzinfo=timezone.utc).timestamp()",
+        f"sh.run_grand_main_forward_tick(Path(r'{tmp_path}'), panel=fp, subdir='state/paper/fwd_crash', now_ts=now0, enforce_freshness=False, allow_fixture_write=True)",
+    ])
+    p_fwd = subprocess.run([sys.executable, "-X", "specialize=0", "-c", fwd_script], capture_output=True)
+    assert p_fwd.returncode == 97, p_fwd.stderr.decode("utf-8", errors="ignore")
+    v_fwd = shadow.verify_forward_shadow_ledger(fwd_crash_dir / "forward_shadow_ledger.jsonl")
+    assert v_fwd["valid"] is True and v_fwd["entries"] == 1
+    lat_doc = json.loads((fwd_crash_dir / "forward_shadow_latest.json").read_text(encoding="utf-8"))
+    assert lat_doc["ledger_verification"]["head_sha256"] == v_fwd["head_sha256"]
+    # Retry immediately succeeds without lock timeout!
+    r_retry = shadow.run_grand_main_forward_tick(
+        tmp_path, panel=fix_p, subdir="state/paper/fwd_crash", now_ts=now_09 + 60.0, enforce_freshness=False, allow_fixture_write=True
+    )
+    assert r_retry["wrote_files"] is True
+    assert r_retry["ledger_verification"]["entries"] == 2
+
+
+

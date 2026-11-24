@@ -123,9 +123,14 @@ def _adjust_open_labelled_bar_close(
     return parsed_ts
 
 
-def _extract_latest_market_bar_ts(path: Path) -> Optional[float]:
-    """Read and parse the actual latest market bar timestamp from a live feed file (fail-closed)."""
+def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, float]]:
+    """Read ALL timestamp fields on the latest row and return (min_bar_close_ts, max_bar_close_ts).
+
+    Inspecting BOTH index AND every timestamp column prevents a Parquet datetime index (e.g. 08:00Z)
+    from masking an unclosed ``open_time=YYYY-MM-DDT00:00:00Z`` daily column (closes +24h).
+    """
     suf = path.suffix.lower()
+    ts_vals: List[float] = []
     if suf == ".jsonl":
         try:
             lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -138,34 +143,31 @@ def _extract_latest_market_bar_ts(path: Path) -> Optional[float]:
                 if k in obj:
                     parsed = _parse_iso_or_epoch_ts(obj[k])
                     if parsed is not None:
-                        return _adjust_open_labelled_bar_close(parsed, path=path, col_name=k, raw_str=str(obj[k]))
-            return None
+                        ts_vals.append(_adjust_open_labelled_bar_close(parsed, path=path, col_name=k, raw_str=str(obj[k])))
         except Exception:
             return None
-    if suf == ".csv":
+    elif suf == ".csv":
         try:
             lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             if len(lines) < 2:
                 return None
             headers = [h.strip().lower() for h in lines[0].split(",")]
             vals = [v.strip() for v in lines[-1].split(",")]
-            ts_idx = 0
-            for cand in ("timestamp", "time", "date", "open_time", "ts"):
-                if cand in headers:
-                    ts_idx = headers.index(cand)
-                    break
-            if ts_idx >= len(vals):
-                return None
-            parsed_ts = _parse_iso_or_epoch_ts(vals[ts_idx])
-            if parsed_ts is None:
-                return None
-            col_name = headers[ts_idx] if ts_idx < len(headers) else ""
-            return _adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=col_name, raw_str=vals[ts_idx])
+            matched = False
+            for idx_c, h in enumerate(headers):
+                if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms") and idx_c < len(vals):
+                    matched = True
+                    parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c])
+                    if parsed_ts is not None:
+                        ts_vals.append(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]))
+            if not matched and len(vals) > 0:
+                parsed_ts = _parse_iso_or_epoch_ts(vals[0])
+                if parsed_ts is not None:
+                    ts_vals.append(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=(headers[0] if headers else ""), raw_str=vals[0]))
         except Exception:
             return None
-    if suf == ".parquet":
+    elif suf == ".parquet":
         try:
-            # Verify Parquet magic bytes before invoking pandas
             raw_head = path.read_bytes()[:4]
             if raw_head != b"PAR1":
                 return None
@@ -179,22 +181,32 @@ def _extract_latest_market_bar_ts(path: Path) -> Optional[float]:
                 ts_pd = pd.Timestamp(last_idx)
                 if ts_pd.tzinfo is None:
                     ts_pd = ts_pd.tz_localize("UTC")
-                return _adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name="index")
-            for col in ("timestamp", "time", "date", "open_time", "ts"):
+                ts_vals.append(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name="index"))
+            for col in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms"):
                 if col in df.columns:
                     val = df[col].iloc[-1]
                     if hasattr(val, "timestamp"):
                         ts_pd = pd.Timestamp(val)
                         if ts_pd.tzinfo is None:
                             ts_pd = ts_pd.tz_localize("UTC")
-                        return _adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name=col)
-                    parsed = _parse_iso_or_epoch_ts(val)
-                    if parsed is not None:
-                        return _adjust_open_labelled_bar_close(parsed, path=path, col_name=col, raw_str=str(val))
-            return None
+                        ts_vals.append(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name=col))
+                    else:
+                        parsed = _parse_iso_or_epoch_ts(val)
+                        if parsed is not None:
+                            ts_vals.append(_adjust_open_labelled_bar_close(parsed, path=path, col_name=col, raw_str=str(val)))
         except Exception:
             return None
-    return None
+    else:
+        return None
+    if not ts_vals:
+        return None
+    return (min(ts_vals), max(ts_vals))
+
+
+def _extract_latest_market_bar_ts(path: Path) -> Optional[float]:
+    """Return latest bar close timestamp across all timestamp fields on the final row."""
+    bounds = _extract_latest_market_bar_ts_bounds(path)
+    return bounds[1] if bounds is not None else None
 
 
 def check_live_data_freshness(
@@ -247,8 +259,8 @@ def check_live_data_freshness(
                     reasons.append(f"{key}:future_skew_{skew_s:.1f}s")
                 continue
             mtime_age_h = max(0.0, (now_val - newest_mtime) / 3600.0)
-            bar_ts = _extract_latest_market_bar_ts(newest_path)
-            if bar_ts is None:
+            bar_bounds = _extract_latest_market_bar_ts_bounds(newest_path)
+            if bar_bounds is None:
                 checks[key] = {
                     "path": rel,
                     "required": is_req,
@@ -262,9 +274,10 @@ def check_live_data_freshness(
                 if is_req:
                     reasons.append(f"{key}:unparseable_market_rows")
                 continue
-            bar_skew_s = bar_ts - now_val
-            # Strict closed-bar availability (GROUND_TRUTH.md §2): NO future/unclosed bar grace!
-            if bar_skew_s > max_future_skew_s:
+            bar_min_ts, bar_max_ts = bar_bounds
+            bar_skew_s = bar_max_ts - now_val
+            # Strict closed-bar availability (GROUND_TRUTH.md §2): ZERO future grace on bar close (even 1s before close fails closed!)
+            if bar_skew_s > 0.0:
                 checks[key] = {
                     "path": rel,
                     "required": is_req,
@@ -279,7 +292,7 @@ def check_live_data_freshness(
                 if is_req:
                     reasons.append(f"{key}:future_bar_skew_{bar_skew_s:.1f}s")
                 continue
-            bar_age_h = max(0.0, (now_val - bar_ts) / 3600.0)
+            bar_age_h = max(0.0, (now_val - bar_min_ts) / 3600.0)
             eff_age_h = max(mtime_age_h, bar_age_h)
             fresh = eff_age_h <= max_age_hours
             checks[key] = {
@@ -411,60 +424,62 @@ def run_grand_main_forward_tick(
             "(pass dry_run=True or allow_fixture_write=True in isolated tests)."
         )
 
-    # HIGH #1 & #2: Reject ANY populated unclosed/future bar (BTC, close, sleeve returns, OR funding!) AND validate latest closed observed bar!
+    # HIGH #1 & #2: ALWAYS reject ANY populated unclosed/future bar (bar_close > now_val, ZERO future grace!)
+    # EVEN when enforce_freshness=False, AND trim trailing unpopulated rows strictly at last_obs_idx + 1!
+    last_obs_idx: Optional[int] = None
+    for idx_b in range(len(use_panel.dates) - 1, -1, -1):
+        bar_close_b = _parse_iso_or_epoch_ts(use_panel.dates[idx_b])
+        btc_v = use_panel.btc_returns[idx_b]
+        btc_ok = (btc_v is not None and not isinstance(btc_v, bool) and math.isfinite(float(btc_v)))
+        btc_c_ok = (
+            bool(use_panel.btc_close)
+            and idx_b < len(use_panel.btc_close)
+            and use_panel.btc_close[idx_b] is not None
+            and not isinstance(use_panel.btc_close[idx_b], bool)
+            and math.isfinite(float(use_panel.btc_close[idx_b]))
+        )
+        sl_ok = any(
+            (sl.daily_returns[idx_b] is not None and not isinstance(sl.daily_returns[idx_b], bool) and math.isfinite(float(sl.daily_returns[idx_b])))
+            for sl in use_panel.sleeves
+        )
+        sl_f_ok = any(
+            (
+                sl.daily_funding_returns is not None
+                and idx_b < len(sl.daily_funding_returns)
+                and sl.daily_funding_returns[idx_b] is not None
+                and not isinstance(sl.daily_funding_returns[idx_b], bool)
+                and math.isfinite(float(sl.daily_funding_returns[idx_b]))
+            )
+            for sl in use_panel.sleeves
+        )
+        if (btc_ok or btc_c_ok or sl_ok or sl_f_ok) and (bar_close_b is None or bar_close_b > now_val):
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "engine_id": ENGINE_ID,
+                "execution_mode": EXECUTION_MODE,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+                "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+                "status": "FAIL_CLOSED_STALE_OR_MISSING_DATA",
+                "enabled": enabled,
+                "wrote_files": False,
+                "as_of_utc": as_of_utc,
+                "freshness": {
+                    **fresh,
+                    "unclosed_populated_bar_date": use_panel.dates[idx_b],
+                    "panel_fresh": False,
+                },
+                "hl_only_target_weights": {},
+                "all_exchanges_target_weights": {},
+            }
+        if last_obs_idx is None and btc_ok and sl_ok:
+            last_obs_idx = idx_b
+
     if enforce_freshness:
-        last_obs_idx: Optional[int] = None
-        for idx_b in range(len(use_panel.dates) - 1, -1, -1):
-            bar_close_b = _parse_iso_or_epoch_ts(use_panel.dates[idx_b])
-            btc_v = use_panel.btc_returns[idx_b]
-            btc_ok = (btc_v is not None and not isinstance(btc_v, bool) and math.isfinite(float(btc_v)))
-            btc_c_ok = (
-                bool(use_panel.btc_close)
-                and idx_b < len(use_panel.btc_close)
-                and use_panel.btc_close[idx_b] is not None
-                and not isinstance(use_panel.btc_close[idx_b], bool)
-                and math.isfinite(float(use_panel.btc_close[idx_b]))
-            )
-            sl_ok = any(
-                (sl.daily_returns[idx_b] is not None and not isinstance(sl.daily_returns[idx_b], bool) and math.isfinite(float(sl.daily_returns[idx_b])))
-                for sl in use_panel.sleeves
-            )
-            sl_f_ok = any(
-                (
-                    sl.daily_funding_returns is not None
-                    and idx_b < len(sl.daily_funding_returns)
-                    and sl.daily_funding_returns[idx_b] is not None
-                    and not isinstance(sl.daily_funding_returns[idx_b], bool)
-                    and math.isfinite(float(sl.daily_funding_returns[idx_b]))
-                )
-                for sl in use_panel.sleeves
-            )
-            if (btc_ok or btc_c_ok or sl_ok or sl_f_ok) and (bar_close_b is None or (bar_close_b - now_val) > MAX_FUTURE_SKEW_SECONDS):
-                return {
-                    "schema_version": SCHEMA_VERSION,
-                    "engine_id": ENGINE_ID,
-                    "execution_mode": EXECUTION_MODE,
-                    "live_order_capable": LIVE_ORDER_CAPABLE,
-                    "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
-                    "status": "FAIL_CLOSED_STALE_OR_MISSING_DATA",
-                    "enabled": enabled,
-                    "wrote_files": False,
-                    "as_of_utc": as_of_utc,
-                    "freshness": {
-                        **fresh,
-                        "unclosed_populated_bar_date": use_panel.dates[idx_b],
-                        "panel_fresh": False,
-                    },
-                    "hl_only_target_weights": {},
-                    "all_exchanges_target_weights": {},
-                }
-            if last_obs_idx is None and btc_ok and sl_ok:
-                last_obs_idx = idx_b
         last_obs_date = use_panel.dates[last_obs_idx] if last_obs_idx is not None else None
         last_bar_ts = _parse_iso_or_epoch_ts(last_obs_date) if last_obs_date is not None else None
         panel_bar_age_h = ((now_val - last_bar_ts) / 3600.0) if last_bar_ts is not None else 999.0
         panel_future_skew_s = (last_bar_ts - now_val) if last_bar_ts is not None else 999_999.0
-        if last_obs_idx is None or last_bar_ts is None or panel_bar_age_h > MAX_DATA_AGE_HOURS or panel_future_skew_s > MAX_FUTURE_SKEW_SECONDS:
+        if last_obs_idx is None or last_bar_ts is None or panel_bar_age_h > MAX_DATA_AGE_HOURS or panel_future_skew_s > 0.0:
             return {
                 "schema_version": SCHEMA_VERSION,
                 "engine_id": ENGINE_ID,
@@ -485,28 +500,29 @@ def run_grand_main_forward_tick(
                 "hl_only_target_weights": {},
                 "all_exchanges_target_weights": {},
             }
-        # Trim strictly at last_obs_idx + 1 so unverified trailing rows can NEVER be simulated!
-        if last_obs_idx + 1 < len(use_panel.dates):
-            cut_n = last_obs_idx + 1
-            use_panel = gm.GrandMarketPanel(
-                dates=use_panel.dates[:cut_n],
-                sleeves=tuple(
-                    gm.GrandSleeveSeries(
-                        **{
-                            **sl.__dict__,
-                            "daily_returns": sl.daily_returns[:cut_n],
-                            "daily_funding_returns": (sl.daily_funding_returns[:cut_n] if sl.daily_funding_returns is not None else None),
-                        }
-                    )
-                    for sl in use_panel.sleeves
-                ),
-                btc_returns=use_panel.btc_returns[:cut_n],
-                btc_close=(use_panel.btc_close[:cut_n] if use_panel.btc_close else ()),
-                source_label=use_panel.source_label,
-                engines_loaded=use_panel.engines_loaded,
-                load_warnings=use_panel.load_warnings,
-                live_deployment_freshness=use_panel.live_deployment_freshness,
-            )
+
+    # Trim strictly at last_obs_idx + 1 so unverified trailing rows can NEVER be simulated!
+    if last_obs_idx is not None and last_obs_idx + 1 < len(use_panel.dates):
+        cut_n = last_obs_idx + 1
+        use_panel = gm.GrandMarketPanel(
+            dates=use_panel.dates[:cut_n],
+            sleeves=tuple(
+                gm.GrandSleeveSeries(
+                    **{
+                        **sl.__dict__,
+                        "daily_returns": sl.daily_returns[:cut_n],
+                        "daily_funding_returns": (sl.daily_funding_returns[:cut_n] if sl.daily_funding_returns is not None else None),
+                    }
+                )
+                for sl in use_panel.sleeves
+            ),
+            btc_returns=use_panel.btc_returns[:cut_n],
+            btc_close=(use_panel.btc_close[:cut_n] if use_panel.btc_close else ()),
+            source_label=use_panel.source_label,
+            engines_loaded=use_panel.engines_loaded,
+            load_warnings=use_panel.load_warnings,
+            live_deployment_freshness=use_panel.live_deployment_freshness,
+        )
 
     hl_sim = gm.simulate_grand_main_stack(
         use_panel,
@@ -591,6 +607,7 @@ def run_grand_main_forward_tick(
         ledger_path = out_dir / "forward_shadow_ledger.jsonl"
 
         with gm._DirectoryWriteGuard(out_dir):
+            gm._recover_pending_commit(out_dir, verify_forward_shadow_ledger)
             prev_hash = "0" * 64
             seq = 0
             prev_ledger_text = ""
@@ -608,6 +625,9 @@ def run_grand_main_forward_tick(
                 "prev_sha256": prev_hash,
                 "schema_version": SCHEMA_VERSION,
                 "execution_mode": EXECUTION_MODE,
+                "provenance_tier": record["provenance_tier"],
+                "status": record["status"],
+                "real_historical_market_data": record["real_historical_market_data"],
                 "live_order_capable": LIVE_ORDER_CAPABLE,
                 "as_of_utc": as_of_utc,
                 "latest_bar_date": record["latest_bar_date"],
@@ -619,7 +639,7 @@ def run_grand_main_forward_tick(
             entry = dict(body)
             entry["entry_sha256"] = hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
 
-            # Pre-compute verified head & write snapshot + ledger atomically under exclusive directory lock
+            # Crash-safe WAL two-phase commit: WAL intent -> Ledger FIRST -> Snapshot SECOND -> clear WAL!
             had_latest = latest_path.exists()
             prev_latest_text = latest_path.read_text(encoding="utf-8") if had_latest else None
             new_ledger_text = prev_ledger_text + _dumps(entry) + "\n"
@@ -630,15 +650,31 @@ def run_grand_main_forward_tick(
                 "head_sha256": entry["entry_sha256"],
                 "error": None,
             }
+            latest_text = _dumps(record, indent=2) + "\n"
+            wal_path = out_dir / ".apex_pending_commit.json"
+            wal_payload = _dumps(
+                {
+                    "snapshot_path": str(latest_path),
+                    "ledger_path": str(ledger_path),
+                    "expected_head_sha256": entry["entry_sha256"],
+                    "snapshot_text": latest_text,
+                }
+            )
             try:
-                _atomic_write_text(latest_path, _dumps(record, indent=2) + "\n")
+                _atomic_write_text(wal_path, wal_payload)
                 _atomic_write_text(ledger_path, new_ledger_text)
                 ver = verify_forward_shadow_ledger(ledger_path)
                 if not ver["valid"]:
                     raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
                 record["ledger_verification"] = ver
+                _atomic_write_text(latest_path, latest_text)
+                try:
+                    if wal_path.exists():
+                        wal_path.unlink()
+                except OSError:
+                    pass
             except Exception:
-                # Always restore snapshot independently FIRST so a failing ledger write never leaves uncommitted snapshot!
+                # Always restore snapshot independently FIRST, then ledger, then clear WAL!
                 try:
                     if had_latest and prev_latest_text is not None:
                         _atomic_write_text(latest_path, prev_latest_text)
@@ -652,6 +688,11 @@ def run_grand_main_forward_tick(
                     elif ledger_path.exists():
                         ledger_path.unlink()
                 except Exception:
+                    pass
+                try:
+                    if wal_path.exists():
+                        wal_path.unlink()
+                except OSError:
                     pass
                 raise
 

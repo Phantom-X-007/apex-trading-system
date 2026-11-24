@@ -134,7 +134,7 @@ def _get_dir_lock(out_dir: Path) -> threading.Lock:
 
 
 class _DirectoryWriteGuard:
-    """Thread + cross-process exclusive critical-section lock for snapshot+ledger atomicity."""
+    """Thread + crash-safe OS-kernel cross-process exclusive lock for snapshot+ledger atomicity."""
 
     def __init__(self, out_dir: Path, timeout_s: float = 15.0) -> None:
         self._out_dir = out_dir.resolve()
@@ -142,41 +142,103 @@ class _DirectoryWriteGuard:
         self._lockfile = self._out_dir / ".apex_write.lock"
         self._timeout_s = timeout_s
         self._fd: Optional[int] = None
+        self._locked: bool = False
+
+    def _release_resources(self) -> None:
+        if self._fd is not None:
+            if self._locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(self._fd, 0, os.SEEK_SET)
+                        msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(self._fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                self._locked = False
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
 
     def __enter__(self) -> "_DirectoryWriteGuard":
         self._tlock.acquire()
         try:
             self._out_dir.mkdir(parents=True, exist_ok=True)
+            # Persistent OS-kernel lockfile: OS kernel automatically releases lock if holder crashes (os._exit/SIGKILL)!
+            fd = os.open(str(self._lockfile), os.O_CREAT | os.O_RDWR, 0o600)
+            self._fd = fd
+            if os.fstat(fd).st_size == 0:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.write(fd, b"L")
+                except OSError:
+                    pass
             deadline = time.monotonic() + self._timeout_s
             while True:
                 try:
-                    self._fd = os.open(str(self._lockfile), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    os.write(self._fd, f"{os.getpid()}\n".encode("ascii"))
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._locked = True
                     break
-                except FileExistsError:
+                except OSError:
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"FAIL_CLOSED_LOCK_TIMEOUT: could not acquire {self._lockfile}")
                     time.sleep(0.01)
+            # Write owner PID starting at byte offset 1 (never perturbing locked byte 0); fail-safe cleanup on error!
+            os.lseek(fd, 1, os.SEEK_SET)
+            os.write(fd, f"{os.getpid():<16d}\n".encode("ascii"))
             return self
         except Exception:
+            self._release_resources()
             self._tlock.release()
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
-            if self._fd is not None:
-                try:
-                    os.close(self._fd)
-                except OSError:
-                    pass
-                self._fd = None
-            try:
-                if self._lockfile.exists():
-                    self._lockfile.unlink()
-            except OSError:
-                pass
+            self._release_resources()
         finally:
             self._tlock.release()
+
+
+def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
+    """Replay or discard an interrupted WAL commit under _DirectoryWriteGuard."""
+    wal_path = out_dir / ".apex_pending_commit.json"
+    if not wal_path.exists():
+        return
+    try:
+        wal = json.loads(wal_path.read_text(encoding="utf-8"))
+        snap_p = Path(wal["snapshot_path"]).resolve()
+        ledg_p = Path(wal["ledger_path"]).resolve()
+        out_r = out_dir.resolve()
+        if snap_p.parent != out_r or ledg_p.parent != out_r:
+            return
+        exp_head = str(wal["expected_head_sha256"])
+        snap_text = str(wal["snapshot_text"])
+        ver = verify_fn(ledg_p) if ledg_p.exists() else {"valid": False, "head_sha256": ""}
+        if ver.get("valid") and str(ver.get("head_sha256")) == exp_head:
+            # Ledger durably committed prior to process crash -> roll forward snapshot to match ledger head!
+            _atomic_write_text(snap_p, snap_text)
+    except Exception:
+        pass
+    finally:
+        try:
+            if wal_path.exists():
+                wal_path.unlink()
+        except OSError:
+            pass
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety & Governance Constants
@@ -2933,6 +2995,7 @@ def persist_grand_main_artifacts(
     ledger_path = out_dir / "grand_main_ledger.jsonl"
 
     with _DirectoryWriteGuard(out_dir):
+        _recover_pending_commit(out_dir, verify_grand_main_ledger)
         prev_hash = "0" * 64
         seq = 0
         had_ledger = ledger_path.exists()
@@ -2965,14 +3028,34 @@ def persist_grand_main_artifacts(
 
         had_summary = summary_path.exists()
         prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
+        summary_text = dumps_strict_json(summary, indent=2) + "\n"
+        new_ledger_text = prev_ledger_text + dumps_strict_json(entry) + "\n"
+        wal_path = out_dir / ".apex_pending_commit.json"
+        wal_payload = dumps_strict_json(
+            {
+                "snapshot_path": str(summary_path),
+                "ledger_path": str(ledger_path),
+                "expected_head_sha256": sha,
+                "snapshot_text": summary_text,
+            }
+        )
         try:
-            _atomic_write_text(summary_path, dumps_strict_json(summary, indent=2) + "\n")
-            _atomic_write_text(ledger_path, prev_ledger_text + dumps_strict_json(entry) + "\n")
+            # Crash-safe WAL two-phase commit:
+            # 1) Write durable WAL intent -> 2) Commit ledger FIRST -> 3) Commit snapshot SECOND -> 4) Clear WAL.
+            # Exiting immediately after snapshot replacement leaves ledger & snapshot 100% matched!
+            # Exiting after ledger replacement rolls forward snapshot cleanly on next write via _recover_pending_commit!
+            _atomic_write_text(wal_path, wal_payload)
+            _atomic_write_text(ledger_path, new_ledger_text)
             ver = verify_grand_main_ledger(ledger_path)
             if not ver["valid"]:
                 raise RuntimeError(f"post_write_ledger_verification_failed:{ver['error']}")
+            _atomic_write_text(summary_path, summary_text)
+            try:
+                if wal_path.exists():
+                    wal_path.unlink()
+            except OSError:
+                pass
         except Exception:
-            # Always restore snapshot independently FIRST so a failing ledger write never leaves uncommitted snapshot!
             try:
                 if had_summary and prev_summary_text is not None:
                     _atomic_write_text(summary_path, prev_summary_text)
@@ -2986,6 +3069,11 @@ def persist_grand_main_artifacts(
                 elif ledger_path.exists():
                     ledger_path.unlink()
             except Exception:
+                pass
+            try:
+                if wal_path.exists():
+                    wal_path.unlink()
+            except OSError:
                 pass
             raise
 
@@ -3111,7 +3199,9 @@ def _compute_net_costed_top150_pillars(
     """
     from apex.fund import unified_real_tape_stack as urts
 
-    c_panel = urts.load_real_market_panel_from_disk(root_p, start_date=start_date, end_date=date_end)
+    c_panel = urts.load_real_market_panel_from_disk(
+        root_p, start_date=start_date, end_date=date_end, hl_only_sources=False
+    )
     c_pre = urts.precompute_causal_panel_stats(c_panel)
     c_sim_all = urts.simulate_unified_real_tape_stack(
         c_panel,
@@ -3130,29 +3220,43 @@ def _compute_net_costed_top150_pillars(
         if len(r_seq) != len(out_dates):
             continue
         is_c = p in ("cross_venue_hl_bn_funding", "xsec_funding_carry")
-        # Multi-venue run prefers Binance funding -> strictly ALL_EXCHANGES only (never reused in HL-Only!)
+        # Multi-venue run prefers Binance prices/funding -> strictly ALL_EXCHANGES only (never reused in HL-Only!)
         meta_map[p] = (r_seq, False, True, is_c)
 
-    c_sim_hl = urts.simulate_unified_real_tape_stack(
-        c_panel,
-        urts.UnifiedStackConfig(
-            profile="BALANCED_20V",
-            venue_mode=urts.VENUE_MODE_HL_ONLY,
-            max_coins=100,
-        ),
-        precomputed=c_pre,
-    )
-    hl_dates = list(c_sim_hl.get("daily_dates") or [])
-    p_net_hl = c_sim_hl.get("pillar_unit_net_returns") or {}
-    if hl_dates == out_dates:
+    # Strictly isolated HL-ONLY panel reading ZERO Binance files (universe_ohlcv, funding_raw, binance_tradfi, bvol, hourly/features, ml_net_sig)!
+    try:
+        c_panel_hl = urts.load_real_market_panel_from_disk(
+            root_p, start_date=start_date, end_date=date_end, hl_only_sources=True
+        )
+        c_pre_hl = urts.precompute_causal_panel_stats(c_panel_hl)
+        c_sim_hl = urts.simulate_unified_real_tape_stack(
+            c_panel_hl,
+            urts.UnifiedStackConfig(
+                profile="BALANCED_20V",
+                venue_mode=urts.VENUE_MODE_HL_ONLY,
+                max_coins=100,
+            ),
+            precomputed=c_pre_hl,
+        )
+        hl_dates = list(c_sim_hl.get("daily_dates") or [])
+        hl_idx = {d: i for i, d in enumerate(hl_dates)}
+        p_net_hl = c_sim_hl.get("pillar_unit_net_returns") or {}
         for p in urts.PILLAR_IDS:
-            if p == "cross_venue_hl_bn_funding":
+            if p in ("cross_venue_hl_bn_funding", "intraday_session_micro", "ml_net_sig", "bvol_vol_regime"):
                 continue
-            r_seq = [float(r) for r in (p_net_hl.get(p) or [])]
-            if len(r_seq) != len(out_dates):
+            r_raw = p_net_hl.get(p) or []
+            if len(r_raw) != len(hl_dates):
                 continue
-            is_c = p == "xsec_funding_carry"
-            meta_map[f"hl_{p}"] = (r_seq, True, False, is_c)
+            # Align strictly onto out_dates without forward-filling (0.0 only if date missing before HL inception -> preserve None? wait _add handles float list; use exact aligned list)
+            if hl_dates == out_dates:
+                r_seq = [float(r) for r in r_raw]
+            else:
+                r_seq = [float(r_raw[hl_idx[d]]) if d in hl_idx else float("nan") for d in out_dates]
+            if any(math.isfinite(x) and abs(x) > 1e-12 for x in r_seq):
+                is_c = p == "xsec_funding_carry"
+                meta_map[f"hl_{p}"] = (r_seq, True, False, is_c)
+    except Exception:
+        pass
     return out_dates, meta_map
 
 
@@ -3457,8 +3561,8 @@ def load_grand_main_real_panel_from_disk(
     btc_c: Optional[Any] = None
     for bp in (
         root_p / "data" / "hl" / "live" / "d1" / "BTC.parquet",
-        root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet",
         root_p / "data" / "hl" / "d1" / "BTC.parquet",
+        root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet",
     ):
         if bp.exists():
             try:
@@ -3733,7 +3837,8 @@ def load_grand_main_real_panel_from_disk(
                         net_h = pos * df["close"].pct_change().fillna(0.0) - pos.diff().abs().fillna(pos.abs()) * 6.5e-4
                         legs[sym] = (1.0 + net_h).groupby(net_h.index.normalize()).prod() - 1.0
                     comb_w1 = pd.DataFrame(legs).mean(axis=1).dropna()
-                    if _add(sid, lbl, eng, "LIVE_CORE", "LIVE_CORE_EARLY_NOV", True, [ts.strftime("%Y-%m-%d") for ts in comb_w1.index], [float(x) for x in comb_w1.to_numpy()], adv=220_000_000.0, max_sc=2.5, is_carry=False):
+                    # Uses Binance USDT H1 CSVs -> strictly ALL_EXCHANGES only (never hl_only_eligible=True!)
+                    if _add(sid, lbl, eng, "LIVE_CORE", "LIVE_CORE_EARLY_NOV", False, [ts.strftime("%Y-%m-%d") for ts in comb_w1.index], [float(x) for x in comb_w1.to_numpy()], adv=220_000_000.0, max_sc=2.5, is_carry=False):
                         if eng not in engines_loaded:
                             engines_loaded.append(eng)
         except Exception as exc:
@@ -3747,9 +3852,10 @@ def load_grand_main_real_panel_from_disk(
         r_xct = XCT.backtest(xz["close"], xz["raw"], xz["open"], xz["usd"], spy_ret=xz["spy_ret"], cfg=XCT.ClienteleConfig())
         df_xct = r_xct[1] if isinstance(r_xct, tuple) else r_xct
         net_x = df_xct["net"].dropna()
+        # Uses equity/SPY feeds (data/events/stocks + data/etf/SPY_D1.csv) -> strictly ALL_EXCHANGES only!
         if _add(
             "w2_c316_xyz_clientele_tug", "Wave 2 C316: XYZ Clientele Tug (70 Equities)",
-            "xyz_clientele_tug_c316", "WAVE2_3", "WAVE2_3_REGISTERED_ALPHA", True,
+            "xyz_clientele_tug_c316", "WAVE2_3", "WAVE2_3_REGISTERED_ALPHA", False,
             [ts.strftime("%Y-%m-%d") for ts in net_x.index],
             [float(x) for x in net_x.to_numpy()],
             adv=180_000_000.0, max_sc=2.5, is_carry=False,
@@ -3804,6 +3910,10 @@ def load_grand_main_real_panel_from_disk(
             pil = vert_to_pillar.get(osl.vertical, "OPTIONS_VRP_DEFI_OUTCOMES")
             if osl.engine_id == "l2_depth_maker_mm_super_engine":
                 pil = "MICRO_L2_MM_FLOW"
+            # Strictly enforce pure-HL data isolation: only Wave 17 engines reading 100% HL-native sources
+            # stay hl_only_eligible=True; engines ingesting Binance universe_ohlcv/funding_raw/binance_tradfi stay ALL_EXCHANGES only!
+            pure_hl_w17_engines = {"hlp_liquidation_oi_flow_alpha", "prediction_outcome_super_engine"}
+            is_hl_pure = bool(osl.hl_only_eligible) and (osl.engine_id in pure_hl_w17_engines)
             # Wave 17 sleeve series are composite net returns without separated perp funding leg -> is_carry=False
             d_list = [o_panel.dates[i] for i, v in enumerate(osl.daily_returns) if v is not None]
             r_list = [float(v) for v in osl.daily_returns if v is not None]
@@ -3813,7 +3923,7 @@ def load_grand_main_real_panel_from_disk(
                 osl.engine_id,
                 "WAVE17_OMNI",
                 pil,
-                osl.hl_only_eligible,
+                is_hl_pure,
                 d_list,
                 r_list,
                 adv=osl.capacity_adv_usd,
@@ -3834,7 +3944,7 @@ def load_grand_main_real_panel_from_disk(
             import dataclasses as _dc
             from apex.strategies import builder_markets_super_engine as bmse
 
-            pb = bmse.load_builder_panel_from_disk(root_p, start_date=start_date, end_date=date_end)
+            pb = bmse.load_builder_panel_from_disk(root_p, as_of_utc=f"{date_end}T23:59:59Z")
             pb_hist = _dc.replace(pb, data_age_hours=1.0, data_age_ms=3_600_000, clock_skew_s=0.0)
             br = bmse.simulate_builder_super_engine(pb_hist, bmse.BuilderSuperConfig())
             b_dates = list(br.get("daily_dates") or [])
@@ -3843,13 +3953,14 @@ def load_grand_main_real_panel_from_disk(
                     sid = f"builder_{sub_id}"
                     seen_ids.discard(sid)
                     sleeves[:] = [sl for sl in sleeves if sl.sleeve_id != sid]
+                    # Builder panel combines hl/xyz + binance_tradfi -> strictly ALL_EXCHANGES only!
                     _add(
                         sid,
                         f"HIP-3 Builder: {sub_id}",
                         "builder_markets_super_engine",
                         "WAVE17_OMNI",
                         "OPTIONS_VRP_DEFI_OUTCOMES",
-                        True,
+                        False,
                         b_dates,
                         [float(x) for x in sub_rets],
                         adv=90_000_000.0,

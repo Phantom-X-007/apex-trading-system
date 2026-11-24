@@ -2998,6 +2998,7 @@ def load_real_market_panel_from_disk(
     start_date: str = "2023-06-15",
     end_date: Optional[str] = None,
     candidate_pool_limit: int = 220,
+    hl_only_sources: bool = False,
 ) -> RealMarketPanel:
     """Ingest REAL multi-year + live PC parquets into a strictly aligned ``RealMarketPanel``.
 
@@ -3065,14 +3066,14 @@ def load_real_market_panel_from_disk(
 
     hl_listed: set[str] = set(hl_hist_close.keys()) | set(hl_live_close.keys())
 
-    # 2. Load primary daily close & qvol from universe_ohlcv with immediate end_date slicing
+    # 2. Load primary daily close & qvol from universe_ohlcv (SKIPPED when hl_only_sources=True!)
     close_series: Dict[str, Any] = {}
     qvol_series: Dict[str, Any] = {}
 
     # Deterministic symbol ordering (ZERO file-size / full-file history lookahead!)
     must_keep = {c for pair in CANONICAL_ECOSYSTEM_PAIRS for c in pair} | {"BTC", "ETH", "SOL", "HYPE"}
     u_dir = base / "universe_ohlcv"
-    u_files = sorted(u_dir.glob("*USDT.parquet")) if u_dir.exists() else []
+    u_files = ([] if hl_only_sources else (sorted(u_dir.glob("*USDT.parquet")) if u_dir.exists() else []))
     scored_files: List[Tuple[int, str, Path, str]] = []
     for f in u_files:
         coin = _norm_coin_symbol(f.stem)
@@ -3146,21 +3147,22 @@ def load_real_market_panel_from_disk(
                 out.append(None)
         return tuple(out)
 
-    # 3. Load Binance 8h funding (summed to daily decimal rate)
+    # 3. Load Binance 8h funding (summed to daily decimal rate; SKIPPED when hl_only_sources=True!)
     bn_funding: Dict[str, Tuple[Optional[float], ...]] = {}
     f_raw_dir = base / "funding_raw"
-    for coin in coins:
-        fp = f_raw_dir / f"{coin}USDT.parquet"
-        if fp.exists():
-            try:
-                df = pd.read_parquet(fp)
-                if not df.empty and "rate" in df.columns:
-                    tcol = pd.to_datetime(df["t"], utc=False) if "t" in df.columns else pd.to_datetime(df.index, utc=False)
-                    s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=tcol).dropna()
-                    s_day = s.resample("1D").sum(min_count=1)
-                    bn_funding[coin] = _align_series(s_day)
-            except Exception:
-                pass
+    if not hl_only_sources:
+        for coin in coins:
+            fp = f_raw_dir / f"{coin}USDT.parquet"
+            if fp.exists():
+                try:
+                    df = pd.read_parquet(fp)
+                    if not df.empty and "rate" in df.columns:
+                        tcol = pd.to_datetime(df["t"], utc=False) if "t" in df.columns else pd.to_datetime(df.index, utc=False)
+                        s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=tcol).dropna()
+                        s_day = s.resample("1D").sum(min_count=1)
+                        bn_funding[coin] = _align_series(s_day)
+                except Exception:
+                    pass
 
     # 4. Load Hyperliquid daily funding (stats / 365.0 + carry 1h sum + funding_recent + live/funding)
     hl_f_map: Dict[str, Any] = {}
@@ -3234,12 +3236,12 @@ def load_real_market_panel_from_disk(
     hl_funding = {c: _align_series(hl_f_map[c]) for c in coins if c in hl_f_map}
     hl_premium = {c: _align_series(hl_p_map[c]) for c in coins if c in hl_p_map}
 
-    # 5. Load real hourly microstructure/session features (data/hourly/features/*.parquet)
+    # 5. Load real hourly microstructure/session features (Binance USDT; SKIPPED when hl_only_sources=True!)
     session_ret_us: Dict[str, Tuple[Optional[float], ...]] = {}
     session_up_frac: Dict[str, Tuple[Optional[float], ...]] = {}
     session_skew: Dict[str, Tuple[Optional[float], ...]] = {}
     hf_dir = base / "hourly" / "features"
-    if hf_dir.exists():
+    if (not hl_only_sources) and hf_dir.exists():
         for coin in coins:
             fp = hf_dir / f"{coin}USDT.parquet"
             if not fp.exists():
@@ -3263,10 +3265,10 @@ def load_real_market_panel_from_disk(
             except Exception:
                 continue
 
-    # 6. Load real ML net signal (data/hl/quant/ml_net_sig.parquet)
+    # 6. Load real ML net signal (Binance USDT-trained; SKIPPED when hl_only_sources=True!)
     ml_score: Dict[str, Tuple[Optional[float], ...]] = {}
     ml_path = base / "hl" / "quant" / "ml_net_sig.parquet"
-    if ml_path.exists():
+    if (not hl_only_sources) and ml_path.exists():
         try:
             df_ml = pd.read_parquet(ml_path)
             idx = pd.to_datetime(df_ml.index, utc=False).normalize()
@@ -3279,12 +3281,12 @@ def load_real_market_panel_from_disk(
         except Exception:
             pass
 
-    # 7. Load real HIP-3 / TradFi equity & commodity perps (binance_tradfi + hl/xyz/d1)
+    # 7. Load real HIP-3 / TradFi equity & commodity perps (hl/xyz/d1 always; binance_tradfi SKIPPED when hl_only_sources=True!)
     #    Slice strictly <= end_ts BEFORE admission and keep every symbol with >= 1 valid bar
     #    (ZERO 20-row future count gate; min history is enforced causally bar-by-bar in simulator!)
     hip3_raw_map: Dict[str, Any] = {}
     tf_dir = base / "binance_tradfi"
-    if tf_dir.exists():
+    if (not hl_only_sources) and tf_dir.exists():
         for fp in sorted(tf_dir.glob("*.parquet")):
             try:
                 df = pd.read_parquet(fp, columns=["close"])
@@ -3316,8 +3318,10 @@ def load_real_market_panel_from_disk(
     hip3_coins = tuple(sorted(hip3_raw_map.keys()))
     hip3_close = {c: _align_series(hip3_raw_map[c]) for c in hip3_coins}
 
-    # 8. Load real Binance BVOL implied volatility (percentage points / 100.0 -> decimal IV)
+    # 8. Load real Binance BVOL implied volatility (SKIPPED when hl_only_sources=True!)
     def _load_bvol(sym: str) -> Tuple[Optional[float], ...]:
+        if hl_only_sources:
+            return tuple(None for _ in range(len(date_index)))
         bp = base / "binance_bvol" / f"{sym}.parquet"
         if not bp.exists():
             return tuple(None for _ in range(len(date_index)))

@@ -467,3 +467,119 @@ def test_codex_round3_regressions_deficit_put_budget_and_concurrent_writes(tmp_p
     last_entry = json.loads((out_dir / "grand_main_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     snap_doc = json.loads((out_dir / "grand_main_summary.json").read_text(encoding="utf-8"))
     assert snap_doc["summary_sha256"] == last_entry["summary_sha256"]
+
+
+def test_codex_round4_hl_only_isolation_and_crash_safe_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Targeted regressions closing Codex Round-4 HIGH #3 (HL-only Binance price isolation) & HIGH #5 (crash-safe locks/WAL)."""
+    import os
+    import subprocess
+    import sys
+    import pandas as pd
+
+    # 1. HIGH #3: Mutating data/universe_ohlcv/BTCUSDT.parquet & deleting data/binance_tradfi/* MUST NOT change u150_hl_*!
+    idx = pd.date_range("2024-01-01", periods=150, freq="D")
+    hl_dir = tmp_path / "data" / "hl" / "d1"
+    hl_dir.mkdir(parents=True, exist_ok=True)
+    xyz_dir = tmp_path / "data" / "hl" / "xyz" / "d1"
+    xyz_dir.mkdir(parents=True, exist_ok=True)
+    u_dir = tmp_path / "data" / "universe_ohlcv"
+    u_dir.mkdir(parents=True, exist_ok=True)
+    tf_dir = tmp_path / "data" / "binance_tradfi"
+    tf_dir.mkdir(parents=True, exist_ok=True)
+
+    for coin, base_p, drift in (("BTC", 50_000.0, 0.002), ("ETH", 3_000.0, 0.0015), ("SOL", 120.0, 0.003)):
+        px = [base_p * ((1.0 + drift + (0.01 if (i % 5 == 0) else -0.004)) ** (i * 0.1)) for i in range(len(idx))]
+        pd.DataFrame({"c": px, "v": [1_000_000.0] * len(idx)}, index=idx).to_parquet(hl_dir / f"{coin}.parquet")
+        pd.DataFrame({"close": px, "qvol": [5e8] * len(idx)}, index=idx).to_parquet(u_dir / f"{coin}USDT.parquet")
+    pd.DataFrame({"c": [100.0 + i * 0.2 for i in range(len(idx))]}, index=idx).to_parquet(xyz_dir / "XYZ_NVDA.parquet")
+    pd.DataFrame({"close": [2000.0 + i * 2.0 for i in range(len(idx))]}, index=idx).to_parquet(tf_dir / "GOLDUSDT.parquet")
+
+    _, map_base = gm._compute_net_costed_top150_pillars(tmp_path, "2024-01-01", "2024-05-29")
+    hl_keys_base = sorted(k for k in map_base if k.startswith("hl_"))
+    assert len(hl_keys_base) >= 1
+
+    # Now drastically mutate Binance BTCUSDT price & delete Binance TradFi GOLDUSDT!
+    mut_px = [90_000.0 * (0.985 ** (i % 17)) for i in range(len(idx))]
+    pd.DataFrame({"close": mut_px, "qvol": [9e9] * len(idx)}, index=idx).to_parquet(u_dir / "BTCUSDT.parquet")
+    (tf_dir / "GOLDUSDT.parquet").unlink()
+
+    _, map_mut = gm._compute_net_costed_top150_pillars(tmp_path, "2024-01-01", "2024-05-29")
+    hl_keys_mut = sorted(k for k in map_mut if k.startswith("hl_"))
+    assert hl_keys_mut == hl_keys_base
+    for k in hl_keys_base:
+        assert map_mut[k][0] == map_base[k][0], f"HL-only pillar {k} leaked Binance price/tradfi data!"
+
+    # 2. HIGH #5a: OSError injected during PID write inside _DirectoryWriteGuard MUST clean up fd & lock!
+    lock_dir = tmp_path / "state" / "paper" / "lock_err_test"
+    real_write = os.write
+
+    def _boom_write(fd: int, data: bytes) -> int:
+        if data != b"L":
+            raise OSError("injected_pid_write_error")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", _boom_write)
+    with pytest.raises(OSError, match="injected_pid_write_error"):
+        with gm._DirectoryWriteGuard(lock_dir, timeout_s=1.0):
+            pass
+    monkeypatch.setattr(os, "write", real_write)
+    # Next acquisition MUST succeed immediately (no leaked lock or fd)!
+    with gm._DirectoryWriteGuard(lock_dir, timeout_s=1.0):
+        pass
+
+    # 3. HIGH #5b: Hard process exit (os._exit(1)) right after snapshot replacement AND right after ledger replacement!
+    crash_dir = tmp_path / "state" / "paper" / "crash_test"
+    panel_c = gm.build_grand_fixture_panel(n_days=140, seed=71)
+    s0 = gm.run_complete_grand_main_study(panel_c, run_lookahead_proof=False, include_full_system_omnibus=False)
+    gm.persist_grand_main_artifacts(tmp_path, s0, subdir="state/paper/crash_test")
+
+    # Spawn subprocess that hard-exits IMMEDIATELY after snapshot replacement!
+    crash_script_snap = "\n".join([
+        "import os",
+        "from pathlib import Path",
+        "from apex.fund import apex_grand_combined_main_stack as gm",
+        "real_atomic = gm._atomic_write_text",
+        "def _exit_after_snap(p, txt):",
+        "    real_atomic(p, txt)",
+        "    if p.name == 'grand_main_summary.json':",
+        "        os._exit(99)",
+        "gm._atomic_write_text = _exit_after_snap",
+        "p = gm.build_grand_fixture_panel(n_days=140, seed=72)",
+        "s = gm.run_complete_grand_main_study(p, run_lookahead_proof=False, include_full_system_omnibus=False)",
+        f"gm.persist_grand_main_artifacts(Path(r'{tmp_path}'), s, subdir='state/paper/crash_test')",
+    ])
+    proc1 = subprocess.run([sys.executable, "-X", "specialize=0", "-c", crash_script_snap], capture_output=True)
+    assert proc1.returncode == 99, proc1.stderr.decode("utf-8", errors="ignore")
+    # Disk MUST ALREADY be 100% synchronized right after crash!
+    ver1 = gm.verify_grand_main_ledger(crash_dir / "grand_main_ledger.jsonl")
+    assert ver1["valid"] is True and ver1["entries"] == 2
+    snap1 = json.loads((crash_dir / "grand_main_summary.json").read_text(encoding="utf-8"))
+    last1 = json.loads((crash_dir / "grand_main_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert snap1["summary_sha256"] == last1["summary_sha256"]
+
+    # Spawn subprocess that hard-exits IMMEDIATELY after ledger replacement (before snapshot write)!
+    crash_script_ledg = "\n".join([
+        "import os",
+        "from pathlib import Path",
+        "from apex.fund import apex_grand_combined_main_stack as gm",
+        "real_atomic = gm._atomic_write_text",
+        "def _exit_after_ledg(p, txt):",
+        "    real_atomic(p, txt)",
+        "    if p.name == 'grand_main_ledger.jsonl':",
+        "        os._exit(98)",
+        "gm._atomic_write_text = _exit_after_ledg",
+        "p = gm.build_grand_fixture_panel(n_days=140, seed=73)",
+        "s = gm.run_complete_grand_main_study(p, run_lookahead_proof=False, include_full_system_omnibus=False)",
+        f"gm.persist_grand_main_artifacts(Path(r'{tmp_path}'), s, subdir='state/paper/crash_test')",
+    ])
+    proc2 = subprocess.run([sys.executable, "-X", "specialize=0", "-c", crash_script_ledg], capture_output=True)
+    assert proc2.returncode == 98, proc2.stderr.decode("utf-8", errors="ignore")
+    # Retry MUST NOT hit FAIL_CLOSED_LOCK_TIMEOUT and MUST recover WAL + commit seq 3 cleanly!
+    s3 = dict(s0)
+    s3["summary_sha256"] = "3" * 64
+    res3 = gm.persist_grand_main_artifacts(tmp_path, s3, subdir="state/paper/crash_test")
+    assert res3["ledger_verified"] is True and res3["ledger_entries"] == 4
+    snap3 = json.loads((crash_dir / "grand_main_summary.json").read_text(encoding="utf-8"))
+    last3 = json.loads((crash_dir / "grand_main_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert snap3["summary_sha256"] == last3["summary_sha256"] == "3" * 64
+
