@@ -42,12 +42,13 @@
   function fk(v) { if (!isNum(v)) return DASH; const a = Math.abs(v), s = v < 0 ? "−$" : "$"; return a >= 1e6 ? s + (a / 1e6).toFixed(2) + "M" : a >= 1e4 ? s + (a / 1e3).toFixed(1) + "k" : s + a.toLocaleString("en-US", { maximumFractionDigits: 0 }); }
   function fpx(v) { if (!isNum(v)) return DASH; const a = Math.abs(v); return v.toLocaleString("en-US", { maximumFractionDigits: a >= 100 ? 2 : a >= 1 ? 4 : 6 }); }
   const fpct = (v, d = 2) => (isNum(v) ? `<span class="${sign(v)}">${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v * 100).toFixed(d)}%</span>` : DASH);
+  const upct = (v, d = 1) => (isNum(v) ? (Math.max(0, v) * 100).toFixed(d) + "%" : DASH);
   function agoS(ms) { if (!isNum(ms)) return "time unknown"; const s = Math.max(0, (nowMs() - ms) / 1000); return s < 60 ? Math.round(s) + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : (s / 3600).toFixed(1) + " h ago"; }
   function clockOf(ms) { if (!isNum(ms)) return "–"; const s = Math.max(0, Math.round((ms - nowMs()) / 1000)); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0"); }
   const utc = (ms) => (isNum(ms) ? new Date(ms).toISOString().slice(11, 19) + " UTC" : "");
   const isSpot = (c) => String(c).includes("spot");
-  // The headline numbers app.js marks with data-live and live.js moves (drawdown needs the peak, so it is left as read).
-  const KPI = { nav: 1, pnl_reset: 1, pnl_24h: 1, upnl_total: 1, long: 1, short: 1, net: 1, gross: 1 };
+  // The headline numbers app.js marks with data-live and live.js moves (including live drawdown restated from peak).
+  const KPI = { nav: 1, pnl_reset: 1, pnl_24h: 1, drawdown: 1, upnl_total: 1, long: 1, short: 1, net: 1, gross: 1 };
 
   /* -------------------------------------------------------------------------------- small DOM helpers (layout is never read in a tick) */
   function mk(tag, cls, html) { const e = doc.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; }
@@ -325,6 +326,74 @@
       if (a && a.ok && isNum(a.pnl_live)) { const ser = L.series[net]; ser.push([at, a.pnl_live]); if (ser.length > 1200) ser.shift(); }
     }
   }
+  function liveDrawdown(el, a) {
+    if (!a || !a.ok) return null;
+    if (isNum(a.drawdown_live)) return Math.max(0, a.drawdown_live);
+    if (!isNum(a.equity) || a.equity <= 0 || !isNum(a.equity_live)) return null;
+    if (el && el.__lvPeak === undefined) {
+      const m = String(el.textContent || "").match(/([0-9]+(?:\.[0-9]+)?)\s*%/);
+      if (m) {
+        const dd0 = Number(m[1]) / 100;
+        if (isNum(dd0) && dd0 >= 0 && dd0 < 0.9999) el.__lvPeak = a.equity / (1 - dd0);
+      }
+    }
+    if (el && isNum(el.__lvPeak) && el.__lvPeak > 0) {
+      const peak = Math.max(el.__lvPeak, a.equity_live);
+      el.__lvPeak = peak;
+      return Math.max(0, 1 - a.equity_live / peak);
+    }
+    return null;
+  }
+  function applyGrandMain(view, s, fresh) {
+    const gm = s && s.grand_main && typeof s.grand_main === "object" ? s.grand_main : null;
+    if (!view || !gm) return;
+    const hide = hidden();
+    const rawAt = gm.as_of_utc ? Date.parse(gm.as_of_utc) : NaN;
+    const gmAt = isNum(rawAt) ? rawAt : s.at;
+    const gmSrc = `Wave 20 Grand Main paper shadow (${gm.execution_mode || "PAPER_SHADOW_ONLY"})${gm.latest_bar_date ? " · bar " + gm.latest_bar_date : ""}`;
+    const navVal = isNum(gm.nav_usd) ? gm.nav_usd : (typeof gm.nav_usd === "string" && gm.nav_usd.trim() !== "" && isFinite(Number(gm.nav_usd)) ? Number(gm.nav_usd) : null);
+    for (const el of all(view, "[data-live]")) {
+      const k = String(el.getAttribute("data-live") || "");
+      if (k === "gm_nav" && isNum(navVal)) {
+        count(el, navVal, (v) => (hide ? "$••••" : fusd(v, 0)));
+        setSrc(el, gmSrc, gmAt);
+      } else if (k === "gm_gross" && isNum(gm.gross_leverage)) {
+        count(el, gm.gross_leverage, (v) => v.toFixed(2) + "x");
+        setSrc(el, gmSrc, gmAt);
+      } else if (k === "gm_regime" && typeof gm.regime === "string" && gm.regime.trim()) {
+        const nextTxt = gm.regime.trim();
+        if (el.textContent !== nextTxt) {
+          el.textContent = nextTxt;
+          if (fresh && el.__lvSeen) flash(el, 1);
+        }
+        el.__lvSeen = true;
+        setSrc(el, gmSrc, gmAt);
+      } else if (k === "gm_tick") {
+        const parts = [];
+        if (isNum(gm.ledger_entries)) parts.push("Tick #" + Math.round(gm.ledger_entries));
+        if (isNum(rawAt)) parts.push(agoS(rawAt));
+        else if (typeof gm.status === "string" && gm.status.trim()) parts.push(gm.status.trim());
+        const nextTxt = parts.join(" · ");
+        if (nextTxt) {
+          if (el.textContent !== nextTxt) {
+            el.textContent = nextTxt;
+            if (fresh && el.__lvSeen) flash(el, 1);
+          }
+          el.__lvSeen = true;
+          setSrc(el, gmSrc, gmAt);
+        }
+      }
+    }
+  }
+  function emitStream(s) {
+    try {
+      if (typeof doc.dispatchEvent === "function" && typeof CustomEvent === "function") {
+        doc.dispatchEvent(new CustomEvent("apex:stream", {
+          detail: { mode: L.mode, at: (s && isNum(s.at)) ? s.at : L.gotAt, grand_main: (s && s.grand_main) || null },
+        }));
+      }
+    } catch (e) { /* minimal DOM / restricted host */ }
+  }
   function apply(s, fresh) {
     if (fresh) { record(s); L.snap = s; toasts(s); }
     const m = money(), net = netOf(m), a = net ? (s.accounts || {})[net] : null, R = page();
@@ -339,7 +408,16 @@
       const vals = { nav: [a.equity_live, (v) => (hide ? "$••••" : fusd(v))], pnl_reset: [a.pnl_live, (v) => fsusd(v)], pnl_24h: [a.day_live, (v) => fsusd(v)],
         upnl_total: [a.upnl_live, (v) => fsusd(v)], long: [long, fk], short: [short, fk], net: [long - short, fk], gross: [long + short, fk] };
       for (const el of all(view, "[data-live]")) {
-        const k = String(el.getAttribute("data-live") || ""), v = KPI[k] && vals[k];
+        const k = String(el.getAttribute("data-live") || "");
+        if (!KPI[k]) continue;
+        if (k === "drawdown") {
+          const dd = liveDrawdown(el, a);
+          if (!isNum(dd)) continue;
+          count(el, dd, (v) => upct(v, 1));
+          setSrc(el, lbl + "; drawdown restated at the live mid", a.read_ms);
+          continue;
+        }
+        const v = vals[k];
         if (!v || !isNum(v[0])) continue;
         count(el, v[0], v[1]);
         setSrc(el, lbl + (k === "nav" && !hide ? `; equity as read ${fusd(a.equity).replace(/<[^>]+>/g, "")}` : k === "pnl_reset" ? `; since the reset as read ${fusd(a.pnl).replace(/<[^>]+>/g, "")}` : ""), a.read_ms);
@@ -364,7 +442,9 @@
       if (notConnected(a)) { const h = doc.getElementById("lv-heat"); if (h) h.remove(); }
       else doc.getElementById("lv-heat-box").innerHTML = `<div class="muted small">${!net ? "Paper books are marked by their hourly pass: no live marks." : a && a.error ? `The live read failed just now (${esc(a.error)}); the table below is the last good read.` : "The account is not read yet."}</div>`;
     }
+    if (view) applyGrandMain(view, s, fresh);
     if (R.sec === "markets") drawMovers(s);
+    if (fresh) emitStream(s);
   }
   function drawChart(view, net, a) {
     const cb = view.querySelector('[data-live="chart"]');
@@ -533,10 +613,18 @@
     }
     if (ev === "tick" && data) { try { onSnap(JSON.parse(data)); } catch (e) { /* a torn frame: the next one replaces it */ } }
   }
+  function isInvestorPreview() {
+    try { return typeof sessionStorage !== "undefined" && sessionStorage && sessionStorage.getItem("apexPreview") === "investor"; }
+    catch (e) { return false; }
+  }
   async function streamOnce() {
     const ctl = typeof AbortController === "function" ? new AbortController() : null;
     L.ctl = ctl;
-    const r = await fetch(STREAM, { headers: { "X-APEX-Token": TOKEN, Accept: "text/event-stream" }, cache: "no-store", signal: ctl ? ctl.signal : undefined });
+    const preview = isInvestorPreview();
+    const STREAM = preview ? "/api/stream?view_as=viewer" : "/api/stream";
+    const hdrs = { "X-APEX-Token": TOKEN, Accept: "text/event-stream" };
+    if (preview) hdrs["X-APEX-View-As"] = "viewer";
+    const r = await fetch(STREAM, { headers: hdrs, cache: "no-store", signal: ctl ? ctl.signal : undefined });
     if (!r.ok || !r.body || typeof r.body.getReader !== "function") throw new Error("HTTP " + r.status);
     L.mode = "stream"; L.fails = 0; L.beatAt = nowMs();
     const rd = r.body.getReader(), dec = new TextDecoder();
@@ -550,7 +638,10 @@
     }
   }
   async function pollOnce() {
-    const r = await fetch(STREAM + "?once=1", { headers: { "X-APEX-Token": TOKEN }, cache: "no-store" });
+    const preview = isInvestorPreview();
+    const hdrs = { "X-APEX-Token": TOKEN };
+    if (preview) hdrs["X-APEX-View-As"] = "viewer";
+    const r = await fetch(STREAM + "?once=1", { headers: hdrs, cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     L.beatAt = nowMs();
     onSnap(await r.json());

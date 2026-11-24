@@ -44,7 +44,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "18.1.0"
+VERSION = "19.0.0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -149,6 +149,25 @@ def for_viewer(path: str, obj):
                 for w in out["workspaces"]
                 if isinstance(w, dict)
             ]
+        if "panel_modes" in out:
+            pm = out.get("panel_modes")
+            if isinstance(pm, list):
+                if pm and all(isinstance(x, dict) for x in pm):
+                    out["panel_modes"] = [
+                        x for x in pm
+                        if str(x.get("id") or x.get("mode") or "").strip().lower() == "investor"
+                    ]
+                else:
+                    kept_pm = [
+                        x for x in pm
+                        if (isinstance(x, str) and x.strip().lower() == "investor")
+                        or (isinstance(x, dict) and str(x.get("id") or x.get("mode") or "").strip().lower() == "investor")
+                    ]
+                    out["panel_modes"] = kept_pm if kept_pm else ["investor"]
+            elif isinstance(pm, dict):
+                out["panel_modes"] = {k: v for k, v in pm.items() if str(k).strip().lower() == "investor"}
+            else:
+                out["panel_modes"] = ["investor"]
         gm = out.get("grand_main_stack")
         if isinstance(gm, dict):
             gm_v = dict(gm)
@@ -521,6 +540,17 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:                                 # the client has gone, or the answer was already part sent
                 return None
 
+    def _view_as_viewer_requested(self, q: dict = None, *, allow_view_as_query: bool = False) -> bool:
+        """True when an owner explicitly requests Investor Preview (strictly downgrade-only; never escalates)."""
+        if (self.headers.get("X-APEX-View-As") or "").strip().lower() == "viewer":
+            return True
+        if q is not None:
+            if (q.get("preview") or [""])[0].strip().lower() in ("investor", "viewer"):
+                return True
+            if allow_view_as_query and (q.get("view_as") or [""])[0].strip().lower() in ("viewer", "investor"):
+                return True
+        return False
+
     def _get(self):
         if not self._host_ok():
             return self._send(421, b"wrong host", "text/plain")
@@ -533,15 +563,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, LOCKED.encode(), "text/html; charset=utf-8")
             want_classic = (q.get("classic") or [""])[0] == "1"
             is_v2 = not want_classic
+            want_preview = role == "owner" and self._view_as_viewer_requested(q)
+            eff_role = "viewer" if want_preview else role
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
             cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure"
             if self._local():                                # on the PC: drop it from the address bar
                 loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
+                if want_preview:
+                    loc += ("&preview=investor" if "?" in loc else "?preview=investor")
                 return self._send(303, b"", "text/plain", {"Location": loc, "Set-Cookie": cookie})
-            return self._page(t, role, {"Set-Cookie": cookie}, v2=is_v2)   # on a phone: keep the link, so Add to Home Screen saves one that opens
+            return self._page(t, eff_role, {"Set-Cookie": cookie}, v2=is_v2)   # on a phone: keep the link, so Add to Home Screen saves one that opens
         tok = self._cookie_token() or self.headers.get("X-APEX-Token", "")
-        role = self._role(tok)
-        authed = role is not None
+        real_role = self._role(tok)
+        authed = real_role is not None
+        role = "viewer" if (real_role == "owner" and self._view_as_viewer_requested(q)) else real_role
         if url.path in ("/", "/index.html"):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
@@ -623,11 +658,17 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/api/"):
             if url.path == "/api/ping":
                 return self._json(200, self.server.routes["/api/ping"](q))
-            hrole = self._role(self.headers.get("X-APEX-Token", ""))
-            if not hrole:
+            hdr_tok = self.headers.get("X-APEX-Token", "")
+            real_hrole = self._role(hdr_tok)
+            if not real_hrole:
                 return self._json(401, {"error": "unauthorized"})
-            if not self._same_session(self.headers.get("X-APEX-Token", "")):
+            if not self._same_session(hdr_tok):
                 return self._json(401, {"error": "another APEX link was opened in this browser since this page loaded: reload the page or open your link again"})
+            # Frontier v19.0: strictly downgrade-only investor preview for authenticated owners (never elevates a viewer token)
+            downgraded = real_hrole == "owner" and self._view_as_viewer_requested(
+                q, allow_view_as_query=(url.path == "/api/stream")
+            )
+            hrole = "viewer" if downgraded else real_hrole
             if url.path == "/api/phone":                     # carries the links: owner only
                 if hrole != "owner":
                     return self._json(403, {"error": "view-only link"})
@@ -641,13 +682,19 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
                 if hrole == "owner":
                     return ST.serve(self, role="owner")
-                tok = self.headers.get("X-APEX-Token", "")        # a team link: masked as ?once=1 is, and ended once the link is removed
-                return ST.serve(self, view=lambda snap: for_viewer("/api/stream", snap), still_ok=lambda: self._role(tok) == "viewer", role="viewer")
+                # Team link OR owner previewing Investor View: strictly masked via for_viewer, ended if underlying token loses its role
+                expected_real = "owner" if downgraded else "viewer"
+                return ST.serve(
+                    self,
+                    view=lambda snap: for_viewer("/api/stream", snap),
+                    still_ok=lambda: self._role(hdr_tok) == expected_real,
+                    role=expected_real,
+                )
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})
             try:
-                res = fn(q)
+                res = A2.cockpit(D.ROOT, role=hrole) if url.path == "/api/cockpit" else fn(q)
                 return self._json(200, res if hrole == "owner" else for_viewer(url.path, res))
             except KeyError as e:
                 return self._json(404, {"error": str(e).strip("'\"")})
@@ -692,6 +739,9 @@ class Handler(BaseHTTPRequestHandler):
         if prole != "owner":                                 # team links look, they never act
             C.audit({"action": "view_only.refused", "path": self.path, "ok": False, "error": "view-only link", "client": self._who()})
             return self._json(403, {"ok": False, "error": "This is a view-only link: only the owner can change anything."})
+        if (self.headers.get("X-APEX-View-As") or "").strip().lower() == "viewer":
+            C.audit({"action": "investor_preview.refused", "path": self.path[:200], "ok": False, "error": "investor preview mode is read-only", "client": self._who()})
+            return self._json(403, {"ok": False, "error": "Investor preview mode is read-only."})
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             return self._json(415, {"ok": False, "error": "json only"})
         url = urllib.parse.urlparse(self.path)
@@ -732,7 +782,7 @@ class Handler(BaseHTTPRequestHandler):
         for asset in (
             "app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css",
             "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
-            "admin_console.js", "arsenal_viz.js", "venue_hub.js", "predictions_viz.js",
+            "admin_console.js", "arsenal_viz.js", "venue_hub.js", "predictions_viz.js", "frontier_viz.js",
         ):   # a new version reaches every browser and phone at once
             try:
                 page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")

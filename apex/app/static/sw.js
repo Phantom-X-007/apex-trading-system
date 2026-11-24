@@ -14,7 +14,7 @@
    Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
    <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
    that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
-const SHELL = "apex-shell-v18-2";
+const SHELL = "apex-shell-v19-0";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
@@ -80,7 +80,7 @@ self.addEventListener("fetch", (e) => {
     return;
   }
   if (url.pathname.startsWith("/static/") || url.pathname.startsWith("/v2/")) {
-    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|venue_hub|predictions_viz)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
+    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|venue_hub|predictions_viz|frontier_viz)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
       if (code) {                                                  // the app's own code at an address that can change: the PC first
