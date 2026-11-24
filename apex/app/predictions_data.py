@@ -860,7 +860,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
     if _safe_read_json(p, root) is None:
         return empty
     try:
-        from apex.fund import apex_grand_combined_main_stack as _gm_verify
+        _gm_verify = importlib.import_module("apex.fund.apex_grand_combined_main_stack")
 
         doc = _gm_verify.loads_strict_json_object(p.read_text(encoding="utf-8"))
         if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:

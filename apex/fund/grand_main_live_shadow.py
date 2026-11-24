@@ -896,7 +896,13 @@ def check_live_data_freshness(
     for is_req, group in ((True, required_dirs), (False, optional_dirs)):
         for key, rel in group:
             dpath = root_p / rel
-            if not dpath.is_dir():
+            try:
+                is_dir_ok = dpath.is_dir()
+            except OSError:
+                checks[key] = {"path": rel, "required": is_req, "files": 0, "fresh": False, "age_hours": None, "reason": "malformed_feed_file:dir_permission_error"}
+                reasons.append(f"{key}:malformed_feed_file:dir_permission_error")
+                continue
+            if not is_dir_ok:
                 checks[key] = {"path": rel, "required": is_req, "files": 0, "fresh": False, "age_hours": None, "reason": "missing_dir"}
                 if is_req:
                     reasons.append(f"{key}:missing_dir")
@@ -1167,7 +1173,7 @@ def run_grand_main_forward_tick(
     if panel is not None:
         use_panel = panel
     else:
-        snap_arg = validated_snapshot if validated_snapshot else None
+        snap_arg = validated_snapshot if need_disk_scan else None
         try:
             use_panel = gm.load_grand_main_real_panel_from_disk(
                 root_p, now_ts=now_raw, validated_file_bytes=snap_arg

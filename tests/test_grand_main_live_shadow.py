@@ -2584,3 +2584,48 @@ def test_codex_round24_cross_stream_wal_direct_loader_toctou_permission_high_pre
     assert r_inj["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
     assert r_inj["hl_only_target_weights"] == {}
     assert r_inj["all_exchanges_target_weights"] == {}
+
+    # 4a. Live feed appearing AFTER an empty scan MUST NOT be read by direct loader (empty {} snapshot still mounts hermetic root)!
+    emp_root = tmp_path / "r25_empty_scan"
+    (emp_root / "data" / "hl" / "d1").mkdir(parents=True, exist_ok=True)
+    (emp_root / "data" / "hl" / "live" / "d1").mkdir(parents=True, exist_ok=True)
+    hist_btc = emp_root / "data" / "hl" / "d1" / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        hist_btc,
+        write_page_checksum=True,
+    )
+    appeared = [False]
+
+    def _appear_after_empty_scan(*args, **kwargs):
+        res = orig_check(*args, **kwargs)
+        if not appeared[0]:
+            appeared[0] = True
+            bad_closes = list(closes)
+            bad_closes[-1] = 9999.0
+            pq.write_table(
+                pa.Table.from_pandas(pd.DataFrame({"c": bad_closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+                emp_root / "data" / "hl" / "live" / "d1" / "BTC.parquet",
+                write_page_checksum=True,
+            )
+        return res
+
+    monkeypatch.setattr(shadow, "check_live_data_freshness", _appear_after_empty_scan)
+    p_emp = gm.load_grand_main_real_panel_from_disk(emp_root, start_date="2026-04-01", end_date="2026-11-22", now_ts=now_exact)
+    monkeypatch.setattr(shadow, "check_live_data_freshness", orig_check)
+    assert p_emp.hl_btc_close[-1] == pytest.approx(1235.0)
+
+    # 4b. PermissionError on the feed directory itself (`dpath.is_dir()`) MUST fail closed in both freshness & direct loader!
+    orig_is_dir = Path.is_dir
+
+    def _perm_err_is_dir(self: Path, *args, **kwargs):
+        if self.name == "etf_live":
+            raise PermissionError("simulated_dir_permission_denied")
+        return orig_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", _perm_err_is_dir)
+    fr_dir_perm = shadow.check_live_data_freshness(tmp_path, now_ts=now_exact)
+    p_dir_perm = gm.load_grand_main_real_panel_from_disk(tmp_path, start_date="2026-04-01", end_date="2026-11-22", now_ts=now_exact)
+    monkeypatch.setattr(Path, "is_dir", orig_is_dir)
+    assert fr_dir_perm["passed"] is False
+    assert p_dir_perm.has_unclosed_source_bar is True

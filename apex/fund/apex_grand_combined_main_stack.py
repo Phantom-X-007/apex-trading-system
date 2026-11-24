@@ -4599,7 +4599,7 @@ def load_grand_main_real_panel_from_disk(
                     pre_scan_unclosed = True
         except Exception:
             pre_scan_unclosed = True
-        if snap_direct and not pre_scan_unclosed:
+        if not pre_scan_unclosed:
             eff_validated = snap_direct
     with _HermeticLiveSnapshotRoot(root_p, eff_validated, now_eff=now_eff) as eff_root:
         return _load_grand_main_real_panel_from_disk_impl(
@@ -4676,7 +4676,12 @@ def _load_grand_main_real_panel_from_disk_impl(
         ("etf_live", "data/etf_live"),
     ):
         dpath = root_p / rel
-        if dpath.is_dir():
+        try:
+            is_dir_ok = dpath.is_dir()
+        except OSError:
+            saw_unclosed_source_bar = True
+            is_dir_ok = False
+        if is_dir_ok:
             mtimes = []
             try:
                 for p in dpath.iterdir():
@@ -5255,7 +5260,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             start_date=args.start_date,
             end_date=args.end_date,
             now_ts=now_cli,
-            validated_file_bytes=(snap_cli if snap_cli else None),
+            validated_file_bytes=snap_cli,
         )
     if (not args.fixture) and getattr(panel, "has_unclosed_source_bar", False):
         raise RuntimeError(
