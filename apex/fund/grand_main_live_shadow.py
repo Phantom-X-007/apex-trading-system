@@ -73,7 +73,7 @@ def _dumps(obj: Any, *, indent: Optional[int] = None) -> str:
     return gm.dumps_strict_json(obj, indent=indent, sort_keys=True)
 
 
-def _parse_iso_or_epoch_ts(raw: Any) -> Optional[float]:
+def _parse_iso_or_epoch_ts(raw: Any, *, is_explicit_close: bool = False) -> Optional[float]:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, numbers.Real):
@@ -89,15 +89,16 @@ def _parse_iso_or_epoch_ts(raw: Any) -> Optional[float]:
     if not s:
         return None
     try:
-        return _parse_iso_or_epoch_ts(float(s))
+        return _parse_iso_or_epoch_ts(float(s), is_explicit_close=is_explicit_close)
     except ValueError:
         pass
     try:
         iso = s.replace("Z", "+00:00")
         if len(iso) == 10 and iso[4] == "-" and iso[7] == "-":
             dt = datetime.fromisoformat(iso + "T00:00:00+00:00")
-            # Open-labelled naive UTC daily bar closes at end of UTC day (+86400s)
-            return dt.timestamp() + 86_400.0
+            # Open-labelled naive UTC daily bar closes at end of UTC day (+86400s);
+            # explicit close column date-only string (e.g. bar_close_ts_ms="2026-11-23") is already the close!
+            return dt.timestamp() if is_explicit_close else (dt.timestamp() + 86_400.0)
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -138,32 +139,35 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
     the fail-closed closed-bar check, while ``latest_row_min_close_ts`` enforces freshness on the latest bar.
     """
     suf = path.suffix.lower()
-    last_row_ts: List[float] = []
+    row_mins: Dict[int, float] = {}
     all_max_ts: Optional[float] = None
 
-    def _record_ts(val_ts: float, *, is_last: bool) -> None:
+    def _record_ts(val_ts: float, *, row_idx: int) -> None:
         nonlocal all_max_ts
         if all_max_ts is None or val_ts > all_max_ts:
             all_max_ts = val_ts
-        if is_last:
-            last_row_ts.append(val_ts)
+        prev = row_mins.get(row_idx)
+        if prev is None or val_ts < prev:
+            row_mins[row_idx] = val_ts
 
     if suf == ".jsonl":
         try:
             lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             if not lines:
                 return None
-            n_ln = len(lines)
             for idx_ln, ln in enumerate(lines):
-                obj = json.loads(ln)
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    # Skip malformed JSON line without discarding valid/unclosed timestamps on other lines!
+                    continue
                 if not isinstance(obj, Mapping):
                     continue
-                is_last = idx_ln == (n_ln - 1)
                 for k in ("ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"):
                     if k in obj:
-                        parsed = _parse_iso_or_epoch_ts(obj[k])
+                        parsed = _parse_iso_or_epoch_ts(obj[k], is_explicit_close=("close" in k.lower()))
                         if parsed is not None:
-                            _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=k, raw_str=str(obj[k])), is_last=is_last)
+                            _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=k, raw_str=str(obj[k])), row_idx=idx_ln)
         except Exception:
             return None
     elif suf == ".csv":
@@ -178,20 +182,22 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                 if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
             ]
             data_lines = lines[1:]
-            n_dl = len(data_lines)
             for idx_ln, ln in enumerate(data_lines):
-                vals = [v.strip() for v in next(csv.reader([ln]))]
-                is_last = idx_ln == (n_dl - 1)
+                try:
+                    vals = [v.strip() for v in next(csv.reader([ln]))]
+                except Exception:
+                    continue
                 if ts_cols:
                     for idx_c, h in ts_cols:
                         if idx_c < len(vals):
-                            parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c])
+                            parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h.lower()))
                             if parsed_ts is not None:
-                                _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), is_last=is_last)
+                                _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=idx_ln)
                 elif len(vals) > 0:
-                    parsed_ts = _parse_iso_or_epoch_ts(vals[0])
+                    h0 = headers[0] if headers else ""
+                    parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0.lower()))
                     if parsed_ts is not None:
-                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=(headers[0] if headers else ""), raw_str=vals[0]), is_last=is_last)
+                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=idx_ln)
         except Exception:
             return None
     elif suf == ".parquet":
@@ -204,14 +210,12 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
             df = pd.read_parquet(path)
             if df is None or len(df) == 0:
                 return None
-            n_r = len(df)
             # Check index across all rows (skipping default integer RangeIndex 0..N-1 and NaT values!)
             if not isinstance(df.index, pd.RangeIndex):
                 idx_list = df.index.tolist()
                 for r_i, iv in enumerate(idx_list):
                     if iv is None or pd.isna(iv):
                         continue
-                    is_last = r_i == (n_r - 1)
                     if hasattr(iv, "timestamp"):
                         ts_pd = pd.Timestamp(iv)
                         if pd.isna(ts_pd):
@@ -220,19 +224,19 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                             ts_pd = ts_pd.tz_localize("UTC")
                         else:
                             ts_pd = ts_pd.tz_convert("UTC")
-                        _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name="index"), is_last=is_last)
+                        _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name="index"), row_idx=r_i)
                     else:
                         parsed = _parse_iso_or_epoch_ts(iv)
                         if parsed is not None:
-                            _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name="index", raw_str=str(iv)), is_last=is_last)
+                            _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name="index", raw_str=str(iv)), row_idx=r_i)
             # Check all timestamp columns across all rows (skipping NaT, catching out-of-order & epoch-ms unclosed rows!)
             for col in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms"):
                 if col in df.columns:
                     col_list = df[col].tolist()
+                    is_exp_close = "close" in col.lower()
                     for r_i, val in enumerate(col_list):
                         if val is None or pd.isna(val):
                             continue
-                        is_last = r_i == (n_r - 1)
                         if hasattr(val, "timestamp"):
                             ts_pd = pd.Timestamp(val)
                             if pd.isna(ts_pd):
@@ -241,18 +245,20 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                                 ts_pd = ts_pd.tz_localize("UTC")
                             else:
                                 ts_pd = ts_pd.tz_convert("UTC")
-                            _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name=col), is_last=is_last)
+                            _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name=col), row_idx=r_i)
                         else:
-                            parsed = _parse_iso_or_epoch_ts(val)
+                            parsed = _parse_iso_or_epoch_ts(val, is_explicit_close=is_exp_close)
                             if parsed is not None:
-                                _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=col, raw_str=str(val)), is_last=is_last)
+                                _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=col, raw_str=str(val)), row_idx=r_i)
         except Exception:
             return None
     else:
         return None
-    if not last_row_ts or all_max_ts is None:
+    if not row_mins or all_max_ts is None:
         return None
-    return (min(last_row_ts), all_max_ts)
+    # Use the LAST row with >= 1 valid timestamp (so a trailing NaT row NEVER masks earlier unclosed bars!)
+    latest_valid_row_min = row_mins[max(row_mins.keys())]
+    return (latest_valid_row_min, all_max_ts)
 
 
 def _extract_latest_market_bar_ts(path: Path) -> Optional[float]:
@@ -310,17 +316,9 @@ def check_live_data_freshness(
                 # Future clock skew in ANY live feed directory (required OR optional) fails closed!
                 reasons.append(f"{key}:future_skew_{skew_s:.1f}s")
                 continue
-            # Inspect newest-mtime files PLUS all core anchor files (BTC/ETH/SOL) so a newer valid ETH file
-            # can NEVER mask an unclosed or future-skewed BTC/SOL parquet/csv/jsonl in the same directory!
-            inspect_paths: List[Path] = [newest_path]
-            seen_insp: set[str] = {newest_path.name.lower()}
-            scan_all = len(cand_files) <= 25
-            for _, p_cand in cand_files[1:]:
-                stem_u = p_cand.stem.upper()
-                if scan_all or stem_u in ("BTC", "ETH", "SOL", "BTCUSDT", "ETHUSDT", "SOLUSDT") or len(inspect_paths) < 12:
-                    if p_cand.name.lower() not in seen_insp:
-                        inspect_paths.append(p_cand)
-                        seen_insp.add(p_cand.name.lower())
+            # Exhaustively scan ALL feed files in the directory (zero sampling cap!) so an unclosed file
+            # behind 25+ newer valid files in data/etf_live or data/hl/live/d1 can NEVER be skipped!
+            inspect_paths: List[Path] = [p_cand for _, p_cand in cand_files]
 
             mtime_age_h = max(0.0, (now_val - newest_mtime) / 3600.0)
             bar_bounds = _extract_latest_market_bar_ts_bounds(newest_path)
@@ -567,6 +565,8 @@ def run_grand_main_forward_tick(
     # so blanking Binance BTC closes can NEVER shift the HL-only forward cutoff or HL-only NAV!
     last_obs_idx: Optional[int] = None
     last_hl_obs_idx: Optional[int] = None
+    sep_obs_count = 0
+    hl_obs_count = 0
     hl_only_sleeves = [sl for sl in use_panel.sleeves if sl.hl_only_eligible]
     for idx_b in range(len(use_panel.dates) - 1, -1, -1):
         bar_close_b = _parse_iso_or_epoch_ts(use_panel.dates[idx_b])
@@ -630,10 +630,14 @@ def run_grand_main_forward_tick(
                 "hl_only_target_weights": {},
                 "all_exchanges_target_weights": {},
             }
-        if last_obs_idx is None and btc_ok and sl_ok:
-            last_obs_idx = idx_b
-        if last_hl_obs_idx is None and (hl_sl_ok or hl_btc_ok):
-            last_hl_obs_idx = idx_b
+        if btc_ok and sl_ok:
+            sep_obs_count += 1
+            if last_obs_idx is None:
+                last_obs_idx = idx_b
+        if hl_sl_ok or hl_btc_ok:
+            hl_obs_count += 1
+            if last_hl_obs_idx is None:
+                last_hl_obs_idx = idx_b
 
     def _is_bar_idx_fresh(bar_idx: Optional[int]) -> Tuple[bool, Optional[str], float, float]:
         b_date = use_panel.dates[bar_idx] if bar_idx is not None else None
@@ -645,8 +649,9 @@ def run_grand_main_forward_tick(
 
     sep_fresh, sep_last_date, sep_age_h, sep_f_skew = _is_bar_idx_fresh(last_obs_idx)
     hl_fresh, hl_last_date, hl_age_h, hl_f_skew = _is_bar_idx_fresh(last_hl_obs_idx)
-    sep_has_min_bars = (last_obs_idx is not None and (last_obs_idx + 1) >= 30)
-    hl_has_min_bars = (last_hl_obs_idx is not None and (last_hl_obs_idx + 1) >= 30)
+    # Count ACTUAL non-null observed bars (not calendar positions!) so 41 leading None + 29 populated fails closed (< 30)!
+    sep_has_min_bars = (last_obs_idx is not None and sep_obs_count >= 30 and (last_obs_idx + 1) >= 30)
+    hl_has_min_bars = (last_hl_obs_idx is not None and hl_obs_count >= 30 and (last_hl_obs_idx + 1) >= 30)
 
     if enforce_freshness:
         # Fail closed completely only if NEITHER All-Exchanges NOR HL-Only is fresh!

@@ -3344,7 +3344,7 @@ def _parse_scalar_ts_utc_close_and_date(
     Rejects small RangeIndex integers (< 946684800 / 2000-01-01) and NEVER adds +24h to explicit
     close-timestamp columns (e.g. ``bar_close_ts_ms``).
     """
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     import pandas as pd
 
     if val is None or isinstance(val, bool):
@@ -3397,12 +3397,12 @@ def _parse_scalar_ts_utc_close_and_date(
         return None, None
     dt_u = datetime.fromtimestamp(t_sec, tz=timezone.utc)
     is_explicit_close = "close" in col_name.lower()
-    close_ts = (
-        t_sec + 86_400.0
-        if (is_daily and not is_explicit_close and dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0)
-        else t_sec
-    )
-    return close_ts, pd.Timestamp(dt_u.strftime("%Y-%m-%d"))
+    is_midnight = (dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0)
+    close_ts = (t_sec + 86_400.0) if (is_daily and not is_explicit_close and is_midnight) else t_sec
+    # An explicit midnight close timestamp (e.g. bar_close_ts_ms=2026-11-23T00:00Z) labels the open-labelled
+    # daily bar that opened 24h earlier (2026-11-22), so the newest closed bar is preserved!
+    label_dt = (dt_u - timedelta(days=1)) if (is_daily and is_explicit_close and is_midnight) else dt_u
+    return close_ts, pd.Timestamp(label_dt.strftime("%Y-%m-%d"))
 
 
 def _read_closed_daily_parquet_series(

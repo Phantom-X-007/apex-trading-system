@@ -715,6 +715,102 @@ def test_codex_round7_csv_jsonl_etf_nat_rangeindex_barclose_and_independent_hl_f
     assert t_29["hl_only_snapshot"]["regime"] == "FAIL_CLOSED_INSUFFICIENT_OR_STALE_DATA"
 
 
+def test_codex_round8_exhaustive_scan_malformed_jsonl_trailing_nat_close_label_and_actual_bar_count(
+    tmp_path: Path,
+) -> None:
+    """Targeted regressions closing ALL four Codex Round-8 HIGH findings."""
+    from datetime import date, datetime, timedelta, timezone
+    import pandas as pd
+
+    now_09 = datetime(2026, 11, 23, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    # Seed valid BTC & funding
+    btc_idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    close_ms = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp() * 1000) for d in btc_idx]
+    btc_px = [1000.0 + float(i) for i in range(len(btc_idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pd.DataFrame({"bar_close_ts_ms": close_ms, "c": btc_px, "v": [1e6] * len(btc_idx)}).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_09 - 600.0, now_09 - 600.0))
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T08:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_09 - 600.0, now_09 - 600.0))
+
+    # 1. HIGH #3: Explicit midnight close bar_close_ts_ms=2026-11-23T00:00Z MUST retain newest BTC close (1144.0) on 2026-11-22!
+    #    AND date-only ISO value "2026-11-23" in explicit bar_close_ts_ms column MUST pass at 09:00Z (no +24h shift)!
+    p_loaded = gm.load_grand_main_real_panel_from_disk(tmp_path, start_date="2026-07-01", now_ts=now_09)
+    assert p_loaded.dates[-1] == "2026-11-22"
+    assert p_loaded.btc_close[-1] == btc_px[-1]
+    assert p_loaded.hl_btc_close[-1] == btc_px[-1]
+    close_iso_csv = etf_dir / "CLOSE_ISO.csv"
+    close_iso_csv.write_text("bar_close_ts_ms,close\n2026-11-23,590.0\n", encoding="utf-8")
+    os.utime(close_iso_csv, (now_09 - 600.0, now_09 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is True
+    close_iso_csv.unlink()
+
+    # 2. HIGH #1: Unclosed SPY.csv behind 26 newer valid ETF CSVs MUST STILL FAIL CLOSED under both freshness settings!
+    spy_csv = etf_dir / "SPY.csv"
+    spy_csv.write_text("open_time,close\n2026-11-23T00:00:00Z,590.0\n", encoding="utf-8")
+    os.utime(spy_csv, (now_09 - 900.0, now_09 - 900.0))
+    for i in range(26):
+        ep = etf_dir / f"ETF_{i:02d}.csv"
+        ep.write_text("open_time,close\n2026-11-22T00:00:00Z,100.0\n", encoding="utf-8")
+        os.utime(ep, (now_09 - 60.0 + i, now_09 - 60.0 + i))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    r_etf_off = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)
+    assert r_etf_off["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    spy_csv.unlink()
+    for i in range(26):
+        (etf_dir / f"ETF_{i:02d}.csv").unlink()
+
+    # 3. HIGH #2a: Malformed JSONL middle line MUST NOT discard unclosed timestamp on line 1!
+    sol_jl = d1_dir / "SOL.jsonl"
+    sol_jl.write_text('{"open_time":"2026-11-23T00:00:00Z","c":210.0}\n{MALFORMED_JSON\n{"open_time":"2026-11-22T00:00:00Z","c":205.0}\n', encoding="utf-8")
+    os.utime(sol_jl, (now_09 - 600.0, now_09 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    r_jl_off = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)
+    assert r_jl_off["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    sol_jl.unlink()
+
+    # 4. HIGH #2b: Optional Parquet with open_time=[unclosed, valid, NaT] (trailing NaT!) MUST STILL FAIL CLOSED!
+    opt_pq = etf_dir / "OPT_NAT.parquet"
+    pd.DataFrame(
+        {"open_time": [pd.Timestamp("2026-11-23T00:00:00Z"), pd.Timestamp("2026-11-22T00:00:00Z"), pd.NaT], "c": [1.0, 2.0, 3.0]}
+    ).to_parquet(opt_pq)
+    os.utime(opt_pq, (now_09 - 600.0, now_09 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    r_nat_off = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)
+    assert r_nat_off["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    opt_pq.unlink()
+
+    # 5. HIGH #4: 41 leading None + 29 trailing populated HL bars on 70-date panel -> actual count 29 < 30 -> FAIL CLOSED!
+    base_70 = gm.build_grand_fixture_panel(n_days=70, seed=149)
+    dates_70 = tuple((date(2026, 11, 22) - timedelta(days=69 - i)).isoformat() for i in range(70))
+    sl_lead_none = tuple(
+        gm.GrandSleeveSeries(**{
+            **sl.__dict__,
+            "daily_returns": ((None,) * 41 + sl.daily_returns[41:]) if sl.hl_only_eligible else sl.daily_returns,
+        })
+        for sl in base_70.sleeves
+    )
+    p_lead = gm.GrandMarketPanel(
+        dates=dates_70, sleeves=sl_lead_none, btc_returns=base_70.btc_returns, btc_close=base_70.btc_close,
+        hl_btc_returns=(None,) * 41 + base_70.btc_returns[41:], hl_btc_close=(None,) * 41 + base_70.btc_close[41:],
+        require_native_hl_btc=True, source_label="deterministic_grand_fixture",
+    )
+    t_lead = shadow.run_grand_main_forward_tick(tmp_path, panel=p_lead, now_ts=now_09, enforce_freshness=True, dry_run=True)
+    assert t_lead["hl_only_target_weights"] == {}
+    assert t_lead["hl_only_snapshot"]["regime"] == "FAIL_CLOSED_INSUFFICIENT_OR_STALE_DATA"
+
+
+
 
 
 
