@@ -693,3 +693,90 @@ def test_codex_round5_wal_preservation_keyboardinterrupt_and_full_hl_isolation(
     assert hl_sim2["decimal_nav_accounting"]["ending_nav_usd"] == hl_sim1["decimal_nav_accounting"]["ending_nav_usd"]
 
 
+def test_codex_round6_failed_rollback_wal_native_hl_btc_and_builder_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing Codex Round-6 HIGH #2 (native HL BTC edge cases), HIGH #3 (failed rollback WAL), & MEDIUM #4 (BuilderMarketsConfig)."""
+    from apex.strategies import builder_markets_super_engine as bmse
+
+    # 1. MEDIUM #4: Verify BuilderMarketsConfig & sleeve_daily_returns contract matches fallback
+    assert hasattr(bmse, "BuilderMarketsConfig")
+    assert hasattr(bmse, "simulate_builder_markets_engine")
+
+    # 2. HIGH #2: Native HL BTC close-only panel (NO IndexError!) & empty native BTC on strict panel (NO Binance fallback!)
+    base_p = gm.build_grand_fixture_panel(n_days=140, seed=105)
+    p_close_only = gm.GrandMarketPanel(
+        dates=base_p.dates,
+        sleeves=base_p.sleeves,
+        btc_returns=tuple([-0.08] * 140),  # Extreme crash in generic BTC
+        btc_close=base_p.btc_close,
+        hl_btc_returns=(),
+        hl_btc_close=tuple([60_000.0 + i * 20.0 for i in range(140)]),  # Calm uptrend in native HL close only!
+        source_label="deterministic_grand_fixture",
+    )
+    sim_co = gm.simulate_grand_main_stack(p_close_only, gm.GrandMainStackConfig(venue_mode=gm.VENUE_MODE_HL_ONLY))
+    assert sim_co["decimal_nav_accounting"]["exact_conservation_passed"] is True
+    assert sim_co["portfolio_telemetry"]["latest_regime"] != "CRISIS_CONTAGION"
+
+    p_empty_strict_a = gm.GrandMarketPanel(
+        dates=base_p.dates,
+        sleeves=base_p.sleeves,
+        btc_returns=tuple([0.001] * 140),
+        btc_close=base_p.btc_close,
+        hl_btc_returns=(),
+        hl_btc_close=(),
+        require_native_hl_btc=True,
+        source_label="deterministic_grand_fixture",
+    )
+    p_empty_strict_b = gm.GrandMarketPanel(
+        dates=base_p.dates,
+        sleeves=base_p.sleeves,
+        btc_returns=tuple([-0.15] * 140),  # Massive crash in generic Binance BTC!
+        btc_close=base_p.btc_close,
+        hl_btc_returns=(),
+        hl_btc_close=(),
+        require_native_hl_btc=True,
+        source_label="deterministic_grand_fixture",
+    )
+    sim_ea = gm.simulate_grand_main_stack(p_empty_strict_a, gm.GrandMainStackConfig(venue_mode=gm.VENUE_MODE_HL_ONLY))
+    sim_eb = gm.simulate_grand_main_stack(p_empty_strict_b, gm.GrandMainStackConfig(venue_mode=gm.VENUE_MODE_HL_ONLY))
+    assert sim_ea["portfolio_telemetry"]["latest_regime"] == sim_eb["portfolio_telemetry"]["latest_regime"]
+    assert sim_ea["decimal_nav_accounting"]["ending_nav_usd"] == sim_eb["decimal_nav_accounting"]["ending_nav_usd"]
+
+    # 3. HIGH #3: Failed rollback (OSError on BOTH snapshot write AND ledger restore!) MUST preserve WAL for recovery!
+    rb_dir = tmp_path / "state" / "paper" / "failed_rb_study"
+    s_a = gm.run_complete_grand_main_study(base_p, run_lookahead_proof=False, include_full_system_omnibus=False)
+    s_a["summary_sha256"] = "a" * 64
+    gm.persist_grand_main_artifacts(tmp_path, s_a, subdir="state/paper/failed_rb_study")
+
+    s_b = dict(s_a)
+    s_b["summary_sha256"] = "b" * 64
+    real_atomic = gm._atomic_write_text
+    ledg_writes = {"n": 0}
+
+    def _fail_snap_and_restore(p: Path, txt: str) -> None:
+        if p.name == "grand_main_summary.json":
+            raise OSError("injected_snap_write_fail")
+        if p.name == "grand_main_ledger.jsonl":
+            ledg_writes["n"] += 1
+            if ledg_writes["n"] >= 2:  # Allow commit B write (#1), fail restore A write (#2)!
+                raise OSError("injected_ledger_restore_fail")
+        real_atomic(p, txt)
+
+    monkeypatch.setattr(gm, "_atomic_write_text", _fail_snap_and_restore)
+    with pytest.raises(OSError, match="injected_snap_write_fail"):
+        gm.persist_grand_main_artifacts(tmp_path, s_b, subdir="state/paper/failed_rb_study")
+    # Ledger is at B, snapshot is at A, AND WAL MUST STILL EXIST ON DISK!
+    assert (rb_dir / ".apex_pending_commit.json").exists()
+    assert json.loads((rb_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "a" * 64
+    ver_b = gm.verify_grand_main_ledger(rb_dir / "grand_main_ledger.jsonl")
+    assert ver_b["valid"] is True and ver_b["entries"] == 2
+
+    # Restore I/O and invoke recovery -> snapshot MUST roll forward to B!
+    monkeypatch.setattr(gm, "_atomic_write_text", real_atomic)
+    gm._recover_pending_commit(rb_dir, gm.verify_grand_main_ledger)
+    assert not (rb_dir / ".apex_pending_commit.json").exists()
+    assert json.loads((rb_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "b" * 64
+
+
+

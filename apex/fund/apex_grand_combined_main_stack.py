@@ -110,6 +110,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import random
@@ -606,6 +607,7 @@ class GrandMarketPanel:
     hl_btc_returns: Tuple[Optional[float], ...] = field(default_factory=tuple)
     hl_btc_close: Tuple[Optional[float], ...] = field(default_factory=tuple)
     has_unclosed_source_bar: bool = False
+    require_native_hl_btc: bool = False
     source_label: str = "real_pc_grand_all_waves_engines"
     engines_loaded: Tuple[str, ...] = field(default_factory=tuple)
     load_warnings: Tuple[str, ...] = field(default_factory=tuple)
@@ -1358,9 +1360,32 @@ def simulate_grand_main_stack(
     sleeve_ids = [sl.sleeve_id for sl in eligible_sleeves]
 
     # Strict venue-native BTC series: HL_ONLY uses strictly HL-native BTC (NEVER Binance BTCUSDT fallback!)
-    use_hl_btc = hl_only and (bool(panel.hl_btc_returns) or bool(panel.hl_btc_close))
-    active_btc_returns: Tuple[Optional[float], ...] = panel.hl_btc_returns if use_hl_btc else panel.btc_returns
-    active_btc_close: Tuple[Optional[float], ...] = panel.hl_btc_close if use_hl_btc else panel.btc_close
+    # Handles all 3 cases safely: (a) native returns+closes, (b) native closes only (derive returns causally, NO IndexError!),
+    # (c) both native fields empty on real/strict panels -> (None,)*n_days (ZERO fallback to generic Binance BTC!).
+    strict_native_hl = bool(panel.require_native_hl_btc) or (panel.source_label == "real_pc_grand_all_waves_parquets")
+    has_hl_r = bool(panel.hl_btc_returns)
+    has_hl_c = bool(panel.hl_btc_close)
+    if hl_only and (has_hl_r or has_hl_c or strict_native_hl):
+        if has_hl_r:
+            active_btc_returns: Tuple[Optional[float], ...] = panel.hl_btc_returns
+        elif has_hl_c:
+            derived_r: List[Optional[float]] = [None] * n_days
+            prev_c: Optional[float] = None
+            for i_c, cv in enumerate(panel.hl_btc_close):
+                fc = _safe_r(cv)
+                if fc is not None and fc > 0.0:
+                    if prev_c is not None and prev_c > 0.0:
+                        derived_r[i_c] = (fc - prev_c) / prev_c
+                    prev_c = fc
+                else:
+                    prev_c = None
+            active_btc_returns = tuple(derived_r)
+        else:
+            active_btc_returns = tuple(None for _ in range(n_days))
+        active_btc_close: Tuple[Optional[float], ...] = panel.hl_btc_close if has_hl_c else ()
+    else:
+        active_btc_returns = panel.btc_returns
+        active_btc_close = panel.btc_close
 
     # Strict BTC close series (NO stale forward-fill on missing bars for put strikes/settlements!)
     btc_close_seq: List[Optional[float]] = []
@@ -3088,18 +3113,33 @@ def persist_grand_main_artifacts(
                     summary_path.unlink()
             except Exception:
                 pass
+            ledger_restored_ok = False
             try:
                 if had_ledger:
                     _atomic_write_text(ledger_path, prev_ledger_text)
+                    ledger_restored_ok = True
                 elif ledger_path.exists():
                     ledger_path.unlink()
+                    ledger_restored_ok = True
+                else:
+                    ledger_restored_ok = True
             except Exception:
-                pass
-            try:
-                if wal_path.exists():
-                    wal_path.unlink()
-            except OSError:
-                pass
+                ledger_restored_ok = False
+            # CRITICAL: Only unlink WAL if the ledger was genuinely restored (or never committed entry sha)!
+            # If ledger restore failed while ledger holds head B and snapshot holds A, KEEP WAL for recovery!
+            if not ledger_restored_ok:
+                try:
+                    cur_v = verify_grand_main_ledger(ledger_path) if ledger_path.exists() else {"valid": False, "head_sha256": ""}
+                    if not (cur_v.get("valid") and str(cur_v.get("head_sha256")) == sha):
+                        ledger_restored_ok = True
+                except Exception:
+                    ledger_restored_ok = False
+            if ledger_restored_ok:
+                try:
+                    if wal_path.exists():
+                        wal_path.unlink()
+                except OSError:
+                    pass
             raise
 
     return {
@@ -3287,9 +3327,115 @@ def _compute_net_costed_top150_pillars(
     return out_dates, meta_map
 
 
+def _parse_scalar_ts_utc_close_and_date(val: Any, *, is_daily: bool = True) -> Tuple[Optional[float], Optional[Any]]:
+    """Unit-aware UTC timestamp parser handling epoch s/ms/ns (incl. numpy ints), Timestamp, datetime & ISO strings."""
+    from datetime import datetime, timezone
+    import pandas as pd
+
+    if val is None or isinstance(val, bool):
+        return None, None
+    try:
+        if pd.isna(val):
+            return None, None
+    except Exception:
+        pass
+    t_sec: Optional[float] = None
+    if hasattr(val, "timestamp"):
+        ts_pd = pd.Timestamp(val)
+        if ts_pd.tzinfo is None:
+            ts_pd = ts_pd.tz_localize("UTC")
+        else:
+            ts_pd = ts_pd.tz_convert("UTC")
+        t_sec = float(ts_pd.timestamp())
+    elif isinstance(val, numbers.Real):
+        fv = float(val)
+        if not math.isfinite(fv) or fv <= 0.0:
+            return None, None
+        if fv > 1e14:
+            t_sec = fv / 1e9
+        elif fv > 1e11:
+            t_sec = fv / 1e3
+        else:
+            t_sec = fv
+    else:
+        s = str(val).strip()
+        if not s:
+            return None, None
+        try:
+            return _parse_scalar_ts_utc_close_and_date(float(s), is_daily=is_daily)
+        except ValueError:
+            pass
+        try:
+            ts_pd = pd.Timestamp(s)
+            if ts_pd.tzinfo is None:
+                ts_pd = ts_pd.tz_localize("UTC")
+            else:
+                ts_pd = ts_pd.tz_convert("UTC")
+            t_sec = float(ts_pd.timestamp())
+        except Exception:
+            return None, None
+    if t_sec is None or not math.isfinite(t_sec) or t_sec <= 0.0:
+        return None, None
+    dt_u = datetime.fromtimestamp(t_sec, tz=timezone.utc)
+    close_ts = t_sec + 86_400.0 if (is_daily and dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0) else t_sec
+    return close_ts, pd.Timestamp(dt_u.strftime("%Y-%m-%d"))
+
+
+def _read_closed_daily_parquet_series(
+    df: Any,
+    col: str,
+    *,
+    now_ts: Optional[float] = None,
+) -> Tuple[Any, bool]:
+    """Align daily parquet using MAX(index, all timestamp columns) and flag ANY unclosed bar (> now_ts)."""
+    import pandas as pd
+
+    n_rows = len(df)
+    if n_rows == 0:
+        return pd.Series(dtype=float), False
+
+    eff_close_ts: List[Optional[float]] = []
+    eff_dates: List[Optional[Any]] = []
+    for iv in df.index:
+        c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(iv, is_daily=True)
+        eff_close_ts.append(c_ts)
+        eff_dates.append(c_dt)
+
+    for tcol in ("open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "event_ts_ms"):
+        if tcol in df.columns:
+            col_vals = df[tcol].tolist()
+            for i in range(n_rows):
+                c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True)
+                if c_ts is not None and (eff_close_ts[i] is None or c_ts > eff_close_ts[i]):
+                    eff_close_ts[i] = c_ts
+                if c_dt is not None and (eff_dates[i] is None or c_dt > eff_dates[i]):
+                    eff_dates[i] = c_dt
+
+    vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+    kept_dates: List[Any] = []
+    kept_vals: List[float] = []
+    saw_unclosed = False
+    for i in range(n_rows):
+        if not math.isfinite(vals[i]):
+            continue
+        if eff_close_ts[i] is not None and now_ts is not None and eff_close_ts[i] > now_ts:
+            saw_unclosed = True
+            continue
+        if eff_dates[i] is not None:
+            kept_dates.append(eff_dates[i])
+            kept_vals.append(float(vals[i]))
+    if not kept_dates:
+        return pd.Series(dtype=float), saw_unclosed
+    s = pd.Series(kept_vals, index=pd.DatetimeIndex(kept_dates))
+    return s[~s.index.duplicated(keep="last")].dropna().sort_index(), saw_unclosed
+
+
 def _load_live_core_early_nov_sleeves(
     root_p: Path,
     dates: Tuple[str, ...],
+    *,
+    now_ts: Optional[float] = None,
+    unclosed_flag: Optional[List[bool]] = None,
 ) -> Tuple[List[Tuple[str, str, str, bool, List[str], List[float], bool]], List[str]]:
     """Run APEX's real early-Nov Live Core sleeves on real PC parquets (strictly causal & costed)."""
     import numpy as np
@@ -3299,7 +3445,7 @@ def _load_live_core_early_nov_sleeves(
     warnings: List[str] = []
     d0, d1 = pd.Timestamp(dates[0]), pd.Timestamp(dates[-1])
 
-    # Load real HL D1 closes + live overlay + real HL funding
+    # Load real HL D1 closes + live overlay + real HL funding (with strict closed-bar check across ALL core coins!)
     hl_close: Dict[str, pd.Series] = {}
     hl_fund: Dict[str, pd.Series] = {}
     core_coins = (
@@ -3314,10 +3460,11 @@ def _load_live_core_early_nov_sleeves(
                     df = pd.read_parquet(p)
                     col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
                     if col:
-                        idx = pd.to_datetime(df.index).tz_localize(None).normalize()
-                        ser = pd.Series(pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float), index=idx)
-                        ser = ser[~ser.index.duplicated(keep="last")].dropna().sort_index()
-                        s_c = ser if s_c is None else ser.combine_first(s_c).sort_index()
+                        ser, unc = _read_closed_daily_parquet_series(df, col, now_ts=now_ts)
+                        if unc and unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                        if len(ser) > 0:
+                            s_c = ser if s_c is None else ser.combine_first(s_c).sort_index()
                 except Exception:
                     pass
         if s_c is not None and len(s_c) > 0:
@@ -3555,55 +3702,12 @@ def load_grand_main_real_panel_from_disk(
     saw_unclosed_source_bar = False
 
     def _read_closed_daily_parquet(bp: Path, df: Any, col: str) -> Any:
-        """Align daily parquet using MAX(index, timestamp columns) and flag any unclosed bar (> now_eff)."""
+        """Align daily parquet using unit-aware MAX(index, timestamp cols) and flag any unclosed bar (> now_eff)."""
         nonlocal saw_unclosed_source_bar
-        n_rows = len(df)
-        if n_rows == 0:
-            return pd.Series(dtype=float)
-
-        def _col_to_utc_ts_and_date(seq: Any, col_name: str) -> Tuple[List[Optional[float]], List[Optional[Any]]]:
-            parsed = pd.to_datetime(seq, utc=True, errors="coerce")
-            close_ts_list: List[Optional[float]] = []
-            norm_dates: List[Optional[Any]] = []
-            for v in parsed:
-                if pd.isna(v):
-                    close_ts_list.append(None)
-                    norm_dates.append(None)
-                else:
-                    t_sec = float(v.timestamp())
-                    # Open-labelled 00:00:00 UTC daily bar closes at +24h!
-                    if v.hour == 0 and v.minute == 0 and v.second == 0:
-                        t_sec += 86_400.0
-                    close_ts_list.append(t_sec)
-                    norm_dates.append(v.tz_localize(None).normalize())
-            return close_ts_list, norm_dates
-
-        eff_close_ts, eff_dates = _col_to_utc_ts_and_date(df.index, "index")
-        for tcol in ("open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "event_ts_ms"):
-            if tcol in df.columns:
-                c_ts, c_dt = _col_to_utc_ts_and_date(df[tcol], tcol)
-                for i in range(n_rows):
-                    if c_ts[i] is not None and (eff_close_ts[i] is None or c_ts[i] > eff_close_ts[i]):
-                        eff_close_ts[i] = c_ts[i]
-                    if c_dt[i] is not None and (eff_dates[i] is None or c_dt[i] > eff_dates[i]):
-                        eff_dates[i] = c_dt[i]
-
-        vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
-        kept_dates: List[Any] = []
-        kept_vals: List[float] = []
-        for i in range(n_rows):
-            if not math.isfinite(vals[i]):
-                continue
-            if eff_close_ts[i] is not None and now_ts is not None and eff_close_ts[i] > now_eff:
-                saw_unclosed_source_bar = True
-                continue
-            if eff_dates[i] is not None:
-                kept_dates.append(eff_dates[i])
-                kept_vals.append(float(vals[i]))
-        if not kept_dates:
-            return pd.Series(dtype=float)
-        s = pd.Series(kept_vals, index=pd.DatetimeIndex(kept_dates))
-        return s[~s.index.duplicated(keep="last")].dropna().sort_index()
+        ser, unc = _read_closed_daily_parquet_series(df, col, now_ts=(now_eff if now_ts is not None else None))
+        if unc:
+            saw_unclosed_source_bar = True
+        return ser
 
     def _align_map(d_seq: Sequence[str], r_seq: Sequence[float]) -> Tuple[Optional[float], ...]:
         arr: List[Optional[float]] = [None] * n_days
@@ -3754,7 +3858,15 @@ def load_grand_main_real_panel_from_disk(
     # ------------------------------------------------------------------
     # 1. LIVE CORE EARLY-NOV SLEEVES (ma50_trend, bayes_band, hl_core carry, macro_shadow, asia_breakout)
     # ------------------------------------------------------------------
-    core_rows, core_warns = _load_live_core_early_nov_sleeves(root_p, dates)
+    core_unclosed = [False]
+    core_rows, core_warns = _load_live_core_early_nov_sleeves(
+        root_p,
+        dates,
+        now_ts=(now_eff if now_ts is not None else None),
+        unclosed_flag=core_unclosed,
+    )
+    if core_unclosed[0]:
+        saw_unclosed_source_bar = True
     load_warnings.extend(core_warns)
     for row in core_rows:
         sid, lbl, eng, hl_ok, d_seq, r_seq, is_c = row[:7]
@@ -4055,9 +4167,9 @@ def load_grand_main_real_panel_from_disk(
 
             pb = bmse.load_builder_panel_from_disk(root_p, as_of_utc=f"{date_end}T23:59:59Z")
             pb_hist = _dc.replace(pb, data_age_hours=1.0, data_age_ms=3_600_000, clock_skew_s=0.0)
-            br = bmse.simulate_builder_markets_engine(pb_hist, bmse.BuilderSuperConfig())
+            br = bmse.simulate_builder_markets_engine(pb_hist, bmse.BuilderMarketsConfig())
             b_dates = list(br.get("daily_dates") or [])
-            for sub_id, sub_rets in (br.get("sub_sleeve_daily_returns") or {}).items():
+            for sub_id, sub_rets in (br.get("sleeve_daily_returns") or {}).items():
                 if len(sub_rets) == len(b_dates):
                     sid = f"builder_{sub_id}"
                     seen_ids.discard(sid)
@@ -4123,6 +4235,7 @@ def load_grand_main_real_panel_from_disk(
         hl_btc_returns=tuple(hl_btc_rets_arr),
         hl_btc_close=tuple(hl_btc_close_arr),
         has_unclosed_source_bar=saw_unclosed_source_bar,
+        require_native_hl_btc=True,
         source_label="real_pc_grand_all_waves_parquets",
         engines_loaded=tuple(engines_loaded),
         load_warnings=tuple(load_warnings),

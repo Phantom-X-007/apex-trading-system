@@ -506,5 +506,109 @@ def test_codex_round5_quoted_csv_and_disk_loader_unclosed_open_time_parquet(tmp_
     assert r_off["all_exchanges_target_weights"] == {}
 
 
+def test_codex_round6_epoch_ms_out_of_order_eth_unclosed_hl_cutoff_and_fwd_rollback_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing Codex Round-6 HIGH #1 (epoch-ms, out-of-order row, unclosed ETH), HIGH #2 (HL forward cutoff isolation), & HIGH #3 (forward failed rollback WAL)."""
+    from datetime import date, datetime, timedelta, timezone
+    import pandas as pd
+
+    now_4s = datetime(2026, 11, 23, 23, 59, 56, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+    f_dir.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T23:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_4s - 60.0, now_4s - 60.0))
+
+    # 1. HIGH #1a: Epoch-ms open_time=1795392000000 (Nov 23 midnight UTC) placed BEFORE a valid final Nov 22 row!
+    idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    ots_ms = [int(pd.Timestamp(d, tz="UTC").timestamp() * 1000) for d in idx]
+    ots_ms[-2] = 1795392000000  # Unclosed Nov 23 midnight UTC in epoch ms, BEFORE valid final row!
+    px = [60_000.0 + i * 50.0 for i in range(len(idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pd.DataFrame({"open_time": ots_ms, "c": px, "v": [1e6] * len(idx)}, index=idx).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_4s - 60.0, now_4s - 60.0))
+
+    # Both freshness=True AND freshness=False MUST fail closed!
+    fr_ms = shadow.check_live_data_freshness(tmp_path, now_ts=now_4s)
+    assert fr_ms["passed"] is False
+    assert fr_ms["feeds"]["hl_live_d1"]["reason"] == "future_or_unclosed_bar_timestamp"
+    r_ms_off = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_4s, enforce_freshness=False, dry_run=True)
+    assert r_ms_off["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 2. HIGH #1b: Valid BTC + ISO-timestamped unclosed ETH bar -> MUST fail closed even with enforce_freshness=False!
+    ots_ok = [int(pd.Timestamp(d, tz="UTC").timestamp() * 1000) for d in idx]
+    pd.DataFrame({"open_time": ots_ok, "c": px, "v": [1e6] * len(idx)}, index=idx).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_4s - 60.0, now_4s - 60.0))
+    eth_idx = pd.date_range("2026-07-01", "2026-11-23", freq="D")
+    eth_pq = d1_dir / "ETH.parquet"
+    pd.DataFrame({"c": [3000.0 + i * 10.0 for i in range(len(eth_idx))], "v": [1e6] * len(eth_idx)}, index=eth_idx).to_parquet(eth_pq)
+    os.utime(eth_pq, (now_4s - 120.0, now_4s - 120.0))
+    r_eth_off = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_4s, enforce_freshness=False, dry_run=True)
+    assert r_eth_off["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 3. HIGH #2: Blanking last 25 Binance BTC closes (with HL BTC missing last 25 & HL sleeves intact) MUST NOT change HL-only forward NAV!
+    base_p = gm.build_grand_fixture_panel(n_days=140, seed=111)
+    dates_may = tuple((date(2024, 5, 29) - timedelta(days=139 - i)).isoformat() for i in range(140))
+    hl_btc_missing_tail = base_p.btc_returns[:-25] + (None,) * 25
+    hl_btc_c_missing_tail = base_p.btc_close[:-25] + (None,) * 25
+    p_bn_full = gm.GrandMarketPanel(
+        dates=dates_may, sleeves=base_p.sleeves, btc_returns=base_p.btc_returns, btc_close=base_p.btc_close,
+        hl_btc_returns=hl_btc_missing_tail, hl_btc_close=hl_btc_c_missing_tail, require_native_hl_btc=True,
+        source_label="deterministic_grand_fixture",
+    )
+    p_bn_blank = gm.GrandMarketPanel(
+        dates=dates_may, sleeves=base_p.sleeves, btc_returns=hl_btc_missing_tail, btc_close=hl_btc_c_missing_tail,
+        hl_btc_returns=hl_btc_missing_tail, hl_btc_close=hl_btc_c_missing_tail, require_native_hl_btc=True,
+        source_label="deterministic_grand_fixture",
+    )
+    now_may30 = datetime(2024, 5, 30, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    t1 = shadow.run_grand_main_forward_tick(tmp_path, panel=p_bn_full, now_ts=now_may30, enforce_freshness=False, dry_run=True)
+    t2 = shadow.run_grand_main_forward_tick(tmp_path, panel=p_bn_blank, now_ts=now_may30, enforce_freshness=False, dry_run=True)
+    assert t1["hl_only_snapshot"]["ending_nav_usd"] == t2["hl_only_snapshot"]["ending_nav_usd"]
+    assert t1["hl_only_target_weights"] == t2["hl_only_target_weights"]
+
+    # 4. HIGH #3: Forward writer failed rollback (snapshot fail + ledger restore fail) MUST preserve WAL so recovery heals snapshot!
+    rb_dir = tmp_path / "state" / "paper" / "fwd_rb_wal"
+    rb_dir.mkdir(parents=True, exist_ok=True)
+    (rb_dir / "ENABLED").write_text("enabled\n", encoding="utf-8")
+    r_a = shadow.run_grand_main_forward_tick(
+        tmp_path, panel=p_bn_full, subdir="state/paper/fwd_rb_wal", now_ts=now_may30, enforce_freshness=False, allow_fixture_write=True
+    )
+    head_a = r_a["ledger_verification"]["head_sha256"]
+    real_atomic = shadow._atomic_write_text
+    ledg_n = {"n": 0}
+
+    def _fail_fwd_snap_and_restore(p: Path, txt: str) -> None:
+        if p.name == "forward_shadow_latest.json":
+            raise OSError("injected_fwd_snap_fail")
+        if p.name == "forward_shadow_ledger.jsonl":
+            ledg_n["n"] += 1
+            if ledg_n["n"] >= 2:
+                raise OSError("injected_fwd_ledger_restore_fail")
+        real_atomic(p, txt)
+
+    monkeypatch.setattr(shadow, "_atomic_write_text", _fail_fwd_snap_and_restore)
+    with pytest.raises(OSError, match="injected_fwd_snap_fail"):
+        shadow.run_grand_main_forward_tick(
+            tmp_path, panel=p_bn_full, subdir="state/paper/fwd_rb_wal", now_ts=now_may30 + 60.0, enforce_freshness=False, allow_fixture_write=True
+        )
+    assert (rb_dir / ".apex_pending_commit.json").exists()
+    assert json.loads((rb_dir / "forward_shadow_latest.json").read_text(encoding="utf-8"))["ledger_verification"]["head_sha256"] == head_a
+    ver_b = shadow.verify_forward_shadow_ledger(rb_dir / "forward_shadow_ledger.jsonl")
+    assert ver_b["valid"] is True and ver_b["entries"] == 2 and ver_b["head_sha256"] != head_a
+
+    monkeypatch.setattr(shadow, "_atomic_write_text", real_atomic)
+    gm._recover_pending_commit(rb_dir, shadow.verify_forward_shadow_ledger)
+    assert not (rb_dir / ".apex_pending_commit.json").exists()
+    assert json.loads((rb_dir / "forward_shadow_latest.json").read_text(encoding="utf-8"))["ledger_verification"]["head_sha256"] == ver_b["head_sha256"]
+
+
+
 
 
