@@ -810,6 +810,88 @@ def test_codex_round8_exhaustive_scan_malformed_jsonl_trailing_nat_close_label_a
     assert t_lead["hl_only_snapshot"]["regime"] == "FAIL_CLOSED_INSUFFICIENT_OR_STALE_DATA"
 
 
+def test_codex_round9_overflow_epoch_bom_etf_d1_and_sep_eligible_observation_count(tmp_path: Path) -> None:
+    """Targeted regressions closing ALL three Codex Round-9 HIGH findings."""
+    from datetime import date, datetime, timedelta, timezone
+    import pandas as pd
+
+    now_09 = datetime(2026, 11, 23, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    close_ms = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp() * 1000) for d in btc_idx]
+    btc_pq = d1_dir / "BTC.parquet"
+    pd.DataFrame({"bar_close_ts_ms": close_ms, "c": [1000.0 + i for i in range(len(btc_idx))], "v": [1e6] * len(btc_idx)}).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_09 - 10.0, now_09 - 10.0))
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T08:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_09 - 10.0, now_09 - 10.0))
+
+    # 1. HIGH #1: 1e100 overflow epoch on middle JSONL line MUST NOT discard unclosed line 1!
+    sol_jl = d1_dir / "SOL.jsonl"
+    sol_jl.write_text(
+        '{"open_time":"2026-11-23T00:00Z","c":210.0}\n{"open_time":1e100,"c":208.0}\n{"open_time":"2026-11-22T00:00Z","c":205.0}\n',
+        encoding="utf-8",
+    )
+    os.utime(sol_jl, (now_09 - 600.0, now_09 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    sol_jl.unlink()
+
+    # 2. HIGH #2: UTF-8 BOM before open_time in SPY.csv AND time header in SPY_D1.csv MUST BOTH fail closed!
+    for i in range(28):
+        ep = etf_dir / f"ETF_{i:02d}.csv"
+        ep.write_text("open_time,close\n2026-11-22T00:00:00Z,100.0\n", encoding="utf-8")
+        os.utime(ep, (now_09 - 60.0 + i, now_09 - 60.0 + i))
+
+    bom_csv = etf_dir / "SPY.csv"
+    bom_csv.write_bytes("\ufeffopen_time,close\n2026-11-23T00:00:00Z,590.0\n".encode("utf-8"))
+    os.utime(bom_csv, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    bom_csv.unlink()
+
+    d1_etf = etf_dir / "SPY_D1.csv"
+    d1_etf.write_text("time,close\n2026-11-23T00:00:00Z,590.0\n", encoding="utf-8")
+    os.utime(d1_etf, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    d1_etf.unlink()
+
+    # 3. HIGH #3: HL-only sleeve (all_exchanges_eligible=False) MUST NOT satisfy All-Exchanges 30-bar minimum!
+    #    AND failure diagnostic MUST report actual observed count (29), NOT calendar index (70)!
+    dates_70 = tuple((date(2026, 11, 22) - timedelta(days=69 - i)).isoformat() for i in range(70))
+    btc_30 = (None,) * 40 + tuple(0.002 for _ in range(30))
+    sep_29 = (None,) * 41 + tuple(0.004 if (i % 2 == 0) else 0.008 for i in range(29))
+    hl_only_1 = (None,) * 40 + (0.005,) + (None,) * 29
+    sl_sep = gm.GrandSleeveSeries(
+        sleeve_id="sep_29_bars", label="Sep 29", engine_id="test_s", wave_cohort="LIVE_CORE",
+        pillar="LIVE_CORE_EARLY_NOV", hl_only_eligible=False, all_exchanges_eligible=True, daily_returns=sep_29,
+    )
+    sl_hl = gm.GrandSleeveSeries(
+        sleeve_id="hl_only_fill_missing", label="HL Only Fill", engine_id="test_h", wave_cohort="LIVE_CORE",
+        pillar="LIVE_CORE_EARLY_NOV", hl_only_eligible=True, all_exchanges_eligible=False, daily_returns=hl_only_1,
+    )
+    p_cross = gm.GrandMarketPanel(
+        dates=dates_70, sleeves=(sl_sep, sl_hl), btc_returns=btc_30, btc_close=(),
+        hl_btc_returns=(None,) * 70, hl_btc_close=(), require_native_hl_btc=True,
+        source_label="deterministic_grand_fixture",
+    )
+    r_cross = shadow.run_grand_main_forward_tick(tmp_path, panel=p_cross, now_ts=now_09, enforce_freshness=False, dry_run=True)
+    assert r_cross["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    assert r_cross["all_exchanges_target_weights"] == {}
+    assert r_cross["freshness"]["sep_observed_bars"] == 29
+    assert r_cross["freshness"]["hl_observed_bars"] == 1
+
+
+
 
 
 
