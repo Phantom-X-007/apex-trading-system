@@ -44,7 +44,8 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "19.0.0"
+VERSION = "20.0.0"
+SHELL = "apex-shell-v20-0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -170,7 +171,7 @@ def for_viewer(path: str, obj):
                 out["panel_modes"] = ["investor"]
         gm = out.get("grand_main_stack")
         if isinstance(gm, dict):
-            gm_v = dict(gm)
+            gm_v = _drop_key(dict(gm), "cap_usd")
             gm_v.pop("owner_mainnet_cap_usd", None)
             if isinstance(gm_v.get("venue_split_100k"), list):
                 scrubbed_vs = []
@@ -185,6 +186,9 @@ def for_viewer(path: str, obj):
                         r_v["execution_status"] = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
                     scrubbed_vs.append(r_v)
                 gm_v["venue_split_100k"] = scrubbed_vs
+            gm_v = _drop_key(gm_v, "owner_mainnet_cap_usd")
+            gm_v = _drop_key(gm_v, "file_path")
+            gm_v = _drop_key(gm_v, "state_path")
             out["grand_main_stack"] = gm_v
     elif path == "/api/war-room":                              # Sprint 13: drop any internal trace/log blobs for viewers
         out.pop("trace", None)
@@ -694,7 +698,13 @@ class Handler(BaseHTTPRequestHandler):
             if fn is None:
                 return self._json(404, {"error": "not found"})
             try:
-                res = A2.cockpit(D.ROOT, role=hrole) if url.path == "/api/cockpit" else fn(q)
+                if url.path == "/api/cockpit":
+                    try:
+                        res = A2.cockpit(D.ROOT, role=hrole, total_system_wait_s=1.5)
+                    except TypeError:
+                        res = A2.cockpit(D.ROOT, role=hrole)
+                else:
+                    res = fn(q)
                 return self._json(200, res if hrole == "owner" else for_viewer(url.path, res))
             except KeyError as e:
                 return self._json(404, {"error": str(e).strip("'\"")})
@@ -853,12 +863,13 @@ def main(argv=None) -> int:
                     D.note_error("warm", e)
                 _t.sleep(15)
         threading.Thread(target=warm, daemon=True, name="warm").start()
-        def warm_research():                             # pre-warm deterministic Wave 10-12 arsenal, options, predictions & venue hub once on boot
+        def warm_research():                             # pre-warm deterministic Wave 10-21 arsenal, options, predictions, venue hub & v20 suites once on boot
             for name, fn in (
                 ("arsenal", lambda: A2.arsenal(D.ROOT)),
                 ("options", lambda: A2.options_surface(D.ROOT)),
                 ("predictions", lambda: A2.predictions(D.ROOT)),
                 ("venue_connectivity", lambda: A2.venue_connectivity(D.ROOT)),
+                ("frontier_v20_suites", lambda: A2.warm_frontier_v20_suites(D.ROOT)),
             ):
                 try:
                     fn()

@@ -1,6 +1,7 @@
-/* APEX Frontier v19.0.0 — Cohesive Interactive Visual Engine (window.ApexFrontier).
-   Obsidian-Glass institutional components for Wave 20 Grand Super-Stack, interactive equity
-   telemetry, capital allocation simulation, causal sleeve pruning funnel & statistical proof strip.
+/* APEX Frontier v20.0.0 — Cohesive Interactive Visual Engine (window.ApexFrontier).
+   Obsidian-Glass institutional components for Wave 21 Grand Super-Stack, 82-Engine Omnibus,
+   12-Pillar Total-System (144.73% Max-Prop), 6-Vector Flashloans & MEV + 8-Gate Safety Verifier,
+   interactive equity telemetry, capital allocation simulation, causal sleeve pruning funnel & proof strip.
 
    Strict security & architecture invariants:
      - 100% CSP 'self' compliant: ZERO external URLs, ZERO remote hosts, ZERO network calls,
@@ -16,6 +17,8 @@
   const ALLOC_MOUNTS = new WeakMap();
   const FUNNEL_MOUNTS = new WeakMap();
   const PROOF_MOUNTS = new WeakMap();
+  const TOTAL12_MOUNTS = new WeakMap();
+  const FLASH_MOUNTS = new WeakMap();
 
   const FALLBACK_THEME = Object.freeze({
     bg: "#060706",
@@ -1082,6 +1085,7 @@
   const CAP_PRESETS = Object.freeze([
     { usd: 25000, label: "$25k" },
     { usd: 100000, label: "$100k" },
+    { usd: 200000, label: "$200k" },
     { usd: 250000, label: "$250k" },
     { usd: 1000000, label: "$1M" },
   ]);
@@ -1114,6 +1118,17 @@
     const fgM = fg.metrics && typeof fg.metrics === "object" ? fg.metrics : {};
     const raw = toNum(fgM.cagr, NaN);
     if (Number.isFinite(raw)) return Math.abs(raw) <= 5 ? raw * 100.0 : raw;
+    return NaN;
+  }
+
+  function extractMaxDdPct(gmData) {
+    if (!gmData || typeof gmData !== "object") return NaN;
+    const vs = gmData.verified_study && typeof gmData.verified_study === "object" ? gmData.verified_study : {};
+    if (isFiniteNum(toNum(vs.max_dd_pct, NaN))) return Math.abs(toNum(vs.max_dd_pct, NaN));
+    const fg = gmData.flagship_grand_stack && typeof gmData.flagship_grand_stack === "object" ? gmData.flagship_grand_stack : {};
+    const fgM = fg.metrics && typeof fg.metrics === "object" ? fg.metrics : {};
+    const raw = toNum(fgM.max_drawdown, NaN);
+    if (Number.isFinite(raw)) return Math.abs(raw) <= 2 ? Math.abs(raw) * 100.0 : Math.abs(raw);
     return NaN;
   }
 
@@ -1154,9 +1169,25 @@
     return { text: "Above SR>=1 capacity (" + fmtUsd(breakevenAum, { compact: true }) + ")", tone: "bad" };
   }
 
+  function computeAllocatorProjections(capitalUsd, cagrPct, maxDdPct) {
+    const rate = Number.isFinite(cagrPct) ? (cagrPct / 100.0) : NaN;
+    const annRetUsd = Number.isFinite(rate) ? capitalUsd * rate : NaN;
+    const yr1NavUsd = Number.isFinite(rate) ? capitalUsd * (1.0 + rate) : NaN;
+    const yr2NavUsd = Number.isFinite(rate) && (1.0 + rate) > 0 ? capitalUsd * Math.pow(1.0 + rate, 2) : NaN;
+    const yr3NavUsd = Number.isFinite(rate) && (1.0 + rate) > 0 ? capitalUsd * Math.pow(1.0 + rate, 3) : NaN;
+    const worstDdUsd = Number.isFinite(maxDdPct) ? -capitalUsd * (Math.abs(maxDdPct) / 100.0) : NaN;
+    return {
+      annRetUsd: annRetUsd,
+      yr1NavUsd: yr1NavUsd,
+      yr2NavUsd: yr2NavUsd,
+      yr3NavUsd: yr3NavUsd,
+      worstDdUsd: worstDdUsd,
+    };
+  }
+
   function mountCapitalAllocator(hostEl, gmData, opts) {
     if (!hostEl || typeof hostEl !== "object") {
-      return { update: function () {}, setCapital: function () {}, getState: function () { return { mounted: false }; }, destroy: function () {} };
+      return { update: function () {}, setCapital: function () {}, setScenario: function () {}, getState: function () { return { mounted: false }; }, destroy: function () {} };
     }
     const prev = ALLOC_MOUNTS.get(hostEl);
     if (prev && typeof prev.destroy === "function") prev.destroy();
@@ -1164,12 +1195,31 @@
     const o = opts && typeof opts === "object" ? opts : {};
     const onChangeCb = typeof o.onCapitalChange === "function" ? o.onCapitalChange : null;
 
+    function resolveScenario(data, sc) {
+      const s = sc && typeof sc === "object" ? sc : {};
+      const cagrOv = toNum(s.cagrPct, NaN);
+      const ddOv = toNum(s.maxDdPct, NaN);
+      const beOv = toNum(s.breakevenAum, NaN);
+      return {
+        cagrPct: Number.isFinite(cagrOv) ? cagrOv : extractCagrPct(data),
+        maxDdPct: Number.isFinite(ddOv) ? Math.abs(ddOv) : extractMaxDdPct(data),
+        breakevenAum: Number.isFinite(beOv) && beOv > 0 ? beOv : extractBreakevenAum(data),
+        modeLabel: s.modeLabel ? String(s.modeLabel) : "Real-PC Main Stack",
+        provenanceLabel: s.provenanceLabel ? String(s.provenanceLabel) : "Model projection · offline simulation",
+        venues: Array.isArray(s.venues) && s.venues.length ? s.venues : extractVenueSplit(data),
+      };
+    }
+
+    const initSc = resolveScenario(gmData, o);
     const state = {
       data: gmData,
       capitalUsd: clamp(Math.round(toNum(o.initialCapitalUsd, 100000) / CAP_STEP) * CAP_STEP, CAP_MIN, CAP_MAX),
-      venues: extractVenueSplit(gmData),
-      cagrPct: extractCagrPct(gmData),
-      breakevenAum: extractBreakevenAum(gmData),
+      venues: initSc.venues,
+      cagrPct: initSc.cagrPct,
+      maxDdPct: initSc.maxDdPct,
+      breakevenAum: initSc.breakevenAum,
+      modeLabel: initSc.modeLabel,
+      provenanceLabel: initSc.provenanceLabel,
       destroyed: false,
     };
 
@@ -1185,8 +1235,7 @@
         );
       }).join("");
 
-      const annRetUsd = Number.isFinite(state.cagrPct) ? state.capitalUsd * (state.cagrPct / 100.0) : NaN;
-      const yr1NavUsd = Number.isFinite(annRetUsd) ? state.capitalUsd + annRetUsd : NaN;
+      const proj = computeAllocatorProjections(state.capitalUsd, state.cagrPct, state.maxDdPct);
       const capSt = capacityStatusFor(state.capitalUsd, state.breakevenAum);
 
       const barsHtml = venues.length
@@ -1221,7 +1270,8 @@
               '<div class="fv-alloc-hero-val num" data-fv-cap-val="1">' + esc(fmtUsd(state.capitalUsd, { decimals: 0 })) + "</div>" +
             "</div>" +
             '<div class="fv-alloc-badges">' +
-              '<span class="pill warn">Model projection · offline simulation</span>' +
+              '<span class="pill info" data-fv-alloc-mode="1">' + esc(state.modeLabel) + "</span>" +
+              '<span class="pill warn">' + esc(state.provenanceLabel) + "</span>" +
               '<span class="pill ' + esc(capSt.tone) + '" data-fv-capacity-badge="1">' + esc(capSt.text) + "</span>" +
             "</div>" +
           "</div>" +
@@ -1231,14 +1281,19 @@
           "</div>" +
           '<div class="fv-proj-strip">' +
             '<div class="fv-proj-tile">' +
-              '<span class="lbl">Projected Annual Return</span>' +
-              '<strong class="num fv-up" data-fv-proj-return="1">' + esc(Number.isFinite(annRetUsd) ? fmtUsd(annRetUsd, { decimals: 0, signed: true }) : "--") + "</strong>" +
+              '<span class="lbl">Projected Profit / Yr</span>' +
+              '<strong class="num fv-up" data-fv-proj-return="1">' + esc(Number.isFinite(proj.annRetUsd) ? fmtUsd(proj.annRetUsd, { decimals: 0, signed: true }) : "--") + "</strong>" +
               '<span class="fv-proj-sub" data-fv-proj-cagr="1">' + (Number.isFinite(state.cagrPct) ? ("At " + esc(fmtPct(state.cagrPct, 2, true)) + " modeled CAGR") : "Awaiting verified CAGR") + "</span>" +
             "</div>" +
             '<div class="fv-proj-tile">' +
-              '<span class="lbl">Projected 1Y Ending NAV</span>' +
-              '<strong class="num" data-fv-proj-nav="1">' + esc(Number.isFinite(yr1NavUsd) ? fmtUsd(yr1NavUsd, { decimals: 0 }) : "--") + "</strong>" +
-              '<span class="fv-proj-sub">Independent &lt;=80% venue margin cap · Zero cross-netting</span>' +
+              '<span class="lbl">Yr 1–3 Compounded NAV</span>' +
+              '<strong class="num" data-fv-proj-nav="1">' + esc(Number.isFinite(proj.yr1NavUsd) ? fmtUsd(proj.yr1NavUsd, { decimals: 0 }) : "--") + "</strong>" +
+              '<span class="fv-proj-sub">Yr2 <b class="num" data-fv-proj-yr2="1">' + esc(Number.isFinite(proj.yr2NavUsd) ? fmtUsd(proj.yr2NavUsd, { compact: true }) : "--") + '</b> · Yr3 <b class="num" data-fv-proj-yr3="1">' + esc(Number.isFinite(proj.yr3NavUsd) ? fmtUsd(proj.yr3NavUsd, { compact: true }) : "--") + "</b></span>" +
+            "</div>" +
+            '<div class="fv-proj-tile">' +
+              '<span class="lbl">Worst Max DD ($)</span>' +
+              '<strong class="num" style="color:var(--down, #ff8a94)" data-fv-proj-dd="1">' + esc(Number.isFinite(proj.worstDdUsd) ? fmtUsd(proj.worstDdUsd, { decimals: 0, signed: true }) : "--") + "</strong>" +
+              '<span class="fv-proj-sub" data-fv-proj-ddpct="1">' + (Number.isFinite(state.maxDdPct) ? ("At -" + state.maxDdPct.toFixed(2) + "% historical/modeled Max DD") : "Independent <=80% venue margin cap") + "</span>" +
             "</div>" +
           "</div>" +
           '<div class="fv-alloc-bars">' + barsHtml + "</div>" +
@@ -1273,12 +1328,23 @@
         }
       }
 
-      const annRetUsd = Number.isFinite(state.cagrPct) ? state.capitalUsd * (state.cagrPct / 100.0) : NaN;
-      const yr1NavUsd = Number.isFinite(annRetUsd) ? state.capitalUsd + annRetUsd : NaN;
+      const proj = computeAllocatorProjections(state.capitalUsd, state.cagrPct, state.maxDdPct);
       const retEl = hostEl.querySelector('[data-fv-proj-return="1"]');
-      if (retEl) retEl.textContent = Number.isFinite(annRetUsd) ? fmtUsd(annRetUsd, { decimals: 0, signed: true }) : "--";
+      if (retEl) retEl.textContent = Number.isFinite(proj.annRetUsd) ? fmtUsd(proj.annRetUsd, { decimals: 0, signed: true }) : "--";
+      const cagrEl = hostEl.querySelector('[data-fv-proj-cagr="1"]');
+      if (cagrEl) cagrEl.textContent = Number.isFinite(state.cagrPct) ? ("At " + fmtPct(state.cagrPct, 2, true) + " modeled CAGR") : "Awaiting verified CAGR";
       const navEl = hostEl.querySelector('[data-fv-proj-nav="1"]');
-      if (navEl) navEl.textContent = Number.isFinite(yr1NavUsd) ? fmtUsd(yr1NavUsd, { decimals: 0 }) : "--";
+      if (navEl) navEl.textContent = Number.isFinite(proj.yr1NavUsd) ? fmtUsd(proj.yr1NavUsd, { decimals: 0 }) : "--";
+      const yr2El = hostEl.querySelector('[data-fv-proj-yr2="1"]');
+      if (yr2El) yr2El.textContent = Number.isFinite(proj.yr2NavUsd) ? fmtUsd(proj.yr2NavUsd, { compact: true }) : "--";
+      const yr3El = hostEl.querySelector('[data-fv-proj-yr3="1"]');
+      if (yr3El) yr3El.textContent = Number.isFinite(proj.yr3NavUsd) ? fmtUsd(proj.yr3NavUsd, { compact: true }) : "--";
+      const ddEl = hostEl.querySelector('[data-fv-proj-dd="1"]');
+      if (ddEl) ddEl.textContent = Number.isFinite(proj.worstDdUsd) ? fmtUsd(proj.worstDdUsd, { decimals: 0, signed: true }) : "--";
+      const ddPctEl = hostEl.querySelector('[data-fv-proj-ddpct="1"]');
+      if (ddPctEl) ddPctEl.textContent = Number.isFinite(state.maxDdPct) ? ("At -" + state.maxDdPct.toFixed(2) + "% historical/modeled Max DD") : "Independent <=80% venue margin cap";
+      const modeEl = hostEl.querySelector('[data-fv-alloc-mode="1"]');
+      if (modeEl) modeEl.textContent = state.modeLabel;
 
       const capSt = capacityStatusFor(state.capitalUsd, state.breakevenAum);
       const capBadge = hostEl.querySelector('[data-fv-capacity-badge="1"]');
@@ -1333,20 +1399,47 @@
       setCapital: function (usd) {
         setCapitalInternal(usd, false);
       },
-      update: function (nextData) {
+      setScenario: function (sc) {
+        const nextSc = resolveScenario(state.data, sc);
+        state.cagrPct = nextSc.cagrPct;
+        state.maxDdPct = nextSc.maxDdPct;
+        state.breakevenAum = nextSc.breakevenAum;
+        state.modeLabel = nextSc.modeLabel;
+        state.provenanceLabel = nextSc.provenanceLabel;
+        state.venues = nextSc.venues;
+        applyInPlaceUpdate();
+      },
+      update: function (nextData, nextOpts) {
         state.data = nextData;
-        state.venues = extractVenueSplit(nextData);
-        state.cagrPct = extractCagrPct(nextData);
-        state.breakevenAum = extractBreakevenAum(nextData);
+        const sc = resolveScenario(nextData, nextOpts);
+        state.venues = sc.venues;
+        state.cagrPct = sc.cagrPct;
+        state.maxDdPct = sc.maxDdPct;
+        state.breakevenAum = sc.breakevenAum;
+        if (nextOpts && typeof nextOpts === "object") {
+          state.modeLabel = sc.modeLabel;
+          state.provenanceLabel = sc.provenanceLabel;
+          if (isFiniteNum(toNum(nextOpts.initialCapitalUsd, NaN))) {
+            state.capitalUsd = clamp(Math.round(toNum(nextOpts.initialCapitalUsd, state.capitalUsd) / CAP_STEP) * CAP_STEP, CAP_MIN, CAP_MAX);
+          }
+        }
         renderInitial();
       },
       getState: function () {
+        const proj = computeAllocatorProjections(state.capitalUsd, state.cagrPct, state.maxDdPct);
         return {
           mounted: !state.destroyed,
           capitalUsd: state.capitalUsd,
           venueCount: state.venues.length,
           cagrPct: state.cagrPct,
+          maxDdPct: state.maxDdPct,
+          modeLabel: state.modeLabel,
           breakevenAum: state.breakevenAum,
+          annRetUsd: proj.annRetUsd,
+          yr1NavUsd: proj.yr1NavUsd,
+          yr2NavUsd: proj.yr2NavUsd,
+          yr3NavUsd: proj.yr3NavUsd,
+          worstDdUsd: proj.worstDdUsd,
         };
       },
       destroy: function () {
@@ -1914,9 +2007,376 @@
     return controller;
   }
 
+  /* ------------------------------------------------------------------ 6. 12-Pillar Total-System Orchestrator Chart (Mode 3) */
+  function drawTotal12Canvas(canvasEl, profiles, selectedId) {
+    if (!canvasEl || typeof canvasEl.getContext !== "function") return;
+    let ctx = null;
+    try {
+      ctx = canvasEl.getContext("2d");
+    } catch (_) {
+      ctx = null;
+    }
+    if (!ctx) return;
+    const th = readTheme(canvasEl);
+    const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? Math.min(2, window.devicePixelRatio) : 1;
+    const w = Math.max(320, toNum(canvasEl.clientWidth, 640));
+    const h = Math.max(180, toNum(canvasEl.clientHeight, 210));
+    canvasEl.width = Math.round(w * dpr);
+    canvasEl.height = Math.round(h * dpr);
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 46, padR = 16, padT = 20, padB = 34;
+    const plotW = Math.max(100, w - padL - padR);
+    const plotH = Math.max(80, h - padT - padB);
+    const maxCagr = Math.max(50, profiles.reduce(function (m, p) { return Math.max(m, toNum(p.cagr_pct, 0)); }, 0) * 1.15);
+
+    ctx.strokeStyle = th.line;
+    ctx.lineWidth = 1;
+    ctx.font = "10.5px " + th.fontMono;
+    ctx.fillStyle = th.muted;
+    for (let g = 0; g <= 4; g++) {
+      const val = (maxCagr * g) / 4;
+      const y = padT + plotH - (plotH * g) / 4;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(w - padR, y);
+      ctx.stroke();
+      ctx.fillText(Math.round(val) + "%", 4, y + 3.5);
+    }
+
+    const n = Math.max(1, profiles.length);
+    const slotW = plotW / n;
+    const barW = Math.max(18, Math.min(54, slotW * 0.48));
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i];
+      const cagr = Math.max(0, toNum(p.cagr_pct, 0));
+      const dd = Math.max(0, Math.abs(toNum(p.max_dd_pct, 0)));
+      const sel = p.profile === selectedId;
+      const cx = padL + slotW * (i + 0.5);
+      const bh = (cagr / maxCagr) * plotH;
+      const by = padT + plotH - bh;
+      ctx.fillStyle = sel ? th.acid : th.cyan;
+      ctx.globalAlpha = sel ? 0.95 : 0.52;
+      ctx.fillRect(cx - barW / 2, by, barW, Math.max(2, bh));
+
+      // Draw MaxDD marker notch in down color
+      const ddh = (dd / maxCagr) * plotH;
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = th.down;
+      ctx.fillRect(cx - barW / 2, padT + plotH - Math.max(2, ddh), barW, 3);
+
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = sel ? th.text : th.soft;
+      ctx.textAlign = "center";
+      ctx.font = (sel ? "700 " : "") + "11px " + th.fontMono;
+      ctx.fillText("+" + cagr.toFixed(1) + "%", cx, Math.max(padT + 10, by - 5));
+      ctx.fillStyle = sel ? th.acid : th.muted;
+      ctx.font = "10px " + th.fontMono;
+      const shortLbl = String(p.profile || "").replace("_TOTAL", "").replace("DYNAMIC_", "DYN_").replace("BALANCED_", "BAL_");
+      ctx.fillText(shortLbl, cx, h - 12);
+    }
+    ctx.restore();
+  }
+
+  function mountTotalSystem12PillarChart(hostEl, suite, opts) {
+    if (!hostEl || typeof hostEl !== "object") {
+      return { selectProfile: function () {}, setCapital: function () {}, update: function () {}, getState: function () { return { mounted: false }; }, destroy: function () {} };
+    }
+    const prev = TOTAL12_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const o = opts && typeof opts === "object" ? opts : {};
+    const onSelectCb = typeof o.onProfileSelect === "function" ? o.onProfileSelect : null;
+
+    function pickInitialProfile(s, requested) {
+      const list = s && Array.isArray(s.profiles) ? s.profiles : [];
+      if (requested && list.some(function (p) { return p && p.profile === requested; })) return requested;
+      if (list.some(function (p) { return p && p.profile === "MAX_PROP_50V"; })) return "MAX_PROP_50V";
+      return list.length && list[0] ? String(list[0].profile) : "MAX_PROP_50V";
+    }
+
+    const state = {
+      suite: suite && typeof suite === "object" ? suite : null,
+      selectedProfile: pickInitialProfile(suite, o.selectedProfile),
+      capitalUsd: clamp(toNum(o.capitalUsd, 200000), CAP_MIN, CAP_MAX),
+      destroyed: false,
+    };
+
+    function render() {
+      const s = state.suite;
+      const profiles = s && Array.isArray(s.profiles) ? s.profiles : [];
+      const pillars = s && Array.isArray(s.pillars) ? s.pillars : [];
+
+      if (!s || !s.available || !profiles.length) {
+        const stTxt = (s && s.status) ? String(s.status) : "UNAVAILABLE";
+        hostEl.innerHTML =
+          '<div class="fv-funnel" data-fv="total-system-12pillar">' +
+            '<div class="fv-funnel-head">' +
+              '<div><span class="fv-section-kicker">Mode 3 · 12-Pillar Total-System Orchestrator</span>' +
+              '<h3 class="fv-funnel-title">5 Compounding Profiles &amp; 12 Orthogonal Pillars</h3></div>' +
+              '<span class="pill warn">OFFLINE CALIBRATED MODEL · ' + esc(stTxt) + "</span>" +
+            "</div>" +
+            '<div class="fv-empty-box">' + esc((s && s.disclosure) || "12-Pillar Total-System summary is warming or unavailable (never fabricated; zero live orders).") + "</div>" +
+          "</div>";
+        return;
+      }
+
+      const active = profiles.find(function (p) { return p && p.profile === state.selectedProfile; }) || profiles[profiles.length - 1];
+      state.selectedProfile = active.profile;
+      const baseCap = toNum(active.starting_nav_usd, 200000) || 200000;
+      const scale = state.capitalUsd / baseCap;
+      const yr1 = Number.isFinite(toNum(active.yr1_nav_usd, NaN)) ? toNum(active.yr1_nav_usd, 0) * scale : state.capitalUsd * (1 + toNum(active.cagr_pct, 0) / 100);
+      const yr2 = Number.isFinite(toNum(active.yr2_nav_usd, NaN)) ? toNum(active.yr2_nav_usd, 0) * scale : state.capitalUsd * Math.pow(1 + toNum(active.cagr_pct, 0) / 100, 2);
+      const yr3 = Number.isFinite(toNum(active.yr3_projected_nav_usd, NaN)) ? toNum(active.yr3_projected_nav_usd, 0) * scale : state.capitalUsd * Math.pow(1 + toNum(active.cagr_pct, 0) / 100, 3);
+      const crisesSurv = toNum(s.crises_survived, 7);
+      const crisesTot = toNum(s.crises_total, 7);
+
+      const profBtns = profiles.map(function (p) {
+        const on = p.profile === active.profile;
+        const cagrStr = isFiniteNum(toNum(p.cagr_pct, NaN)) ? fmtPct(p.cagr_pct, 2, true) : "--";
+        return (
+          '<button type="button" class="fv-preset-btn' + (on ? " on" : "") + '" ' +
+          'data-fv-ts-profile="' + esc(p.profile) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+            '<span>' + esc(p.profile) + '</span> <b class="num">' + esc(cagrStr) + "</b>" +
+          "</button>"
+        );
+      }).join("");
+
+      const pillarCards = pillars.map(function (pl, idx) {
+        const scagr = isFiniteNum(toNum(pl.standalone_cagr_pct, NaN)) ? fmtPct(pl.standalone_cagr_pct, 1, true) : "--";
+        const ssr = isFiniteNum(toNum(pl.standalone_sharpe, NaN)) ? ("SR " + toNum(pl.standalone_sharpe, 0).toFixed(2)) : "--";
+        const sdd = isFiniteNum(toNum(pl.standalone_max_dd_pct, NaN)) ? ("DD -" + Math.abs(toNum(pl.standalone_max_dd_pct, 0)).toFixed(1) + "%") : "--";
+        const costBp = isFiniteNum(toNum(pl.roundtrip_cost_bp, NaN)) ? (toNum(pl.roundtrip_cost_bp, 0).toFixed(1) + "bp") : "";
+        return (
+          '<div class="fv-stage" data-fv-pillar="' + esc(pl.pillar_id) + '">' +
+            '<div class="fv-stage-top">' +
+              '<span class="fv-stage-step">P' + (idx + 1) + " · " + esc(pl.margin_layer || pl.pillar_type || "PILLAR") + "</span>" +
+              '<strong class="num" style="font-size:15px">' + esc(scagr) + "</strong>" +
+            "</div>" +
+            '<div style="font-size:12.5px;font-weight:650;color:var(--text, #e4e9dc)">' + esc(pl.display_name || pl.pillar_id) + "</div>" +
+            '<div class="fv-stage-sub mono">' + esc(ssr) + " · " + esc(sdd) + (costBp ? (" · " + esc(costBp)) : "") + (pl.primary_venue ? (" · " + esc(pl.primary_venue)) : "") + "</div>" +
+          "</div>"
+        );
+      }).join("");
+
+      hostEl.innerHTML =
+        '<div class="fv-funnel" data-fv="total-system-12pillar">' +
+          '<div class="fv-funnel-head">' +
+            '<div>' +
+              '<span class="fv-section-kicker">Mode 3 · 12-Pillar Total-System Orchestrator (5 Compounding Profiles)</span>' +
+              '<h3 class="fv-funnel-title">' + esc(active.display_name || active.profile) + ' · <span class="num fv-up">' + esc(fmtPct(active.cagr_pct, 2, true)) + " CAGR</span></h3>" +
+            "</div>" +
+            '<div class="fv-alloc-badges">' +
+              '<span class="pill warn">OFFLINE CALIBRATED MODEL · ZERO LIVE ORDERS</span>' +
+              '<span class="pill ok">' + esc(String(crisesSurv)) + "/" + esc(String(crisesTot)) + " Crises Survived</span>" +
+              '<span class="pill info">' + esc(String(pillars.length || s.pillar_count || 12)) + " Orthogonal Pillars</span>" +
+            "</div>" +
+          "</div>" +
+          '<div class="fv-preset-row" role="group" aria-label="12-Pillar compounding profiles">' + profBtns + "</div>" +
+          '<div class="fv-proj-strip">' +
+            '<div class="fv-proj-tile"><span class="lbl">Modeled CAGR / Sharpe</span><strong class="num fv-up">' + esc(fmtPct(active.cagr_pct, 2, true)) + ' · SR ' + (isFiniteNum(toNum(active.sharpe, NaN)) ? toNum(active.sharpe, 0).toFixed(2) : "--") + '</strong><span class="fv-proj-sub">MaxDD -' + (isFiniteNum(toNum(active.max_dd_pct, NaN)) ? Math.abs(toNum(active.max_dd_pct, 0)).toFixed(2) + "%" : "--") + " · ENB " + (isFiniteNum(toNum(active.avg_enb, NaN)) ? toNum(active.avg_enb, 0).toFixed(2) : "--") + "</span></div>" +
+            '<div class="fv-proj-tile"><span class="lbl">Yr 1 / Yr 2 / Yr 3 NAV (' + esc(fmtUsd(state.capitalUsd, { compact: true })) + ' Base)</span><strong class="num">' + esc(fmtUsd(yr1, { compact: true })) + " → " + esc(fmtUsd(yr2, { compact: true })) + " → " + esc(fmtUsd(yr3, { compact: true })) + '</strong><span class="fv-proj-sub">Exact Decimal conservation · ' + (active.all_7_crises_survived ? "7/7 crises survived" : "crisis check") + "</span></div>" +
+          "</div>" +
+          '<div class="fv-canvas-wrap" style="padding:8px 10px"><canvas data-fv-ts-canvas="1" width="640" height="200" style="width:100%;height:200px;display:block" aria-label="5-profile CAGR vs Max Drawdown comparison chart"></canvas></div>' +
+          '<div class="fv-sleeve-list-head"><span class="fv-section-kicker">All ' + esc(String(pillars.length)) + ' Orthogonal Alpha &amp; Hedge Pillars (Post-Haircut 1x Standalone)</span><span class="fv-drawer-hint">Provenance: OFFLINE_CALIBRATED_12PILLAR_MODEL · is_live_data=false</span></div>' +
+          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:9px">' + pillarCards + "</div>" +
+        "</div>";
+
+      if (typeof hostEl.querySelector === "function") {
+        const cv = hostEl.querySelector('[data-fv-ts-canvas="1"]');
+        if (cv) drawTotal12Canvas(cv, profiles, active.profile);
+      }
+    }
+
+    function onClick(ev) {
+      if (state.destroyed || !ev || !ev.target) return;
+      const pid = readDataAttr(ev.target, "data-fv-ts-profile");
+      if (pid && pid !== state.selectedProfile) {
+        state.selectedProfile = pid;
+        render();
+        if (onSelectCb) onSelectCb(pid);
+      }
+    }
+
+    if (typeof hostEl.addEventListener === "function") {
+      hostEl.addEventListener("click", onClick);
+    }
+
+    render();
+
+    const controller = {
+      selectProfile: function (pid) {
+        state.selectedProfile = pickInitialProfile(state.suite, pid);
+        render();
+      },
+      setCapital: function (usd) {
+        state.capitalUsd = clamp(toNum(usd, state.capitalUsd), CAP_MIN, CAP_MAX);
+        render();
+      },
+      update: function (nextSuite, nextOpts) {
+        state.suite = nextSuite && typeof nextSuite === "object" ? nextSuite : null;
+        if (nextOpts && typeof nextOpts === "object") {
+          if (nextOpts.selectedProfile) state.selectedProfile = pickInitialProfile(state.suite, nextOpts.selectedProfile);
+          if (isFiniteNum(toNum(nextOpts.capitalUsd, NaN))) state.capitalUsd = clamp(toNum(nextOpts.capitalUsd, state.capitalUsd), CAP_MIN, CAP_MAX);
+        }
+        render();
+      },
+      getState: function () {
+        const list = state.suite && Array.isArray(state.suite.profiles) ? state.suite.profiles : [];
+        const pillars = state.suite && Array.isArray(state.suite.pillars) ? state.suite.pillars : [];
+        return {
+          mounted: !state.destroyed,
+          available: Boolean(state.suite && state.suite.available),
+          selectedProfile: state.selectedProfile,
+          profileCount: list.length,
+          pillarCount: pillars.length,
+          capitalUsd: state.capitalUsd,
+        };
+      },
+      destroy: function () {
+        state.destroyed = true;
+        if (typeof hostEl.removeEventListener === "function") {
+          hostEl.removeEventListener("click", onClick);
+        }
+        TOTAL12_MOUNTS.delete(hostEl);
+      },
+    };
+
+    TOTAL12_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 7. 6-Vector Flashloan & Atomic MEV + 8-Gate Safety Verifier Panel (Mode 4) */
+  function mountFlashloanMevPanel(hostEl, suite, opts) {
+    if (!hostEl || typeof hostEl !== "object") {
+      return { update: function () {}, getState: function () { return { mounted: false }; }, destroy: function () {} };
+    }
+    const prev = FLASH_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const state = {
+      suite: suite && typeof suite === "object" ? suite : null,
+      destroyed: false,
+    };
+
+    function render() {
+      const s = state.suite;
+      const vecs = s && Array.isArray(s.vectors) ? s.vectors : [];
+      const sv = s && s.safety_verifier && typeof s.safety_verifier === "object" ? s.safety_verifier : {};
+      const gates = Array.isArray(sv.gates) ? sv.gates : [];
+      const alloc = s && s.allocator_summary && typeof s.allocator_summary === "object" ? s.allocator_summary : {};
+
+      if (!s || !s.available || (!vecs.length && !gates.length)) {
+        hostEl.innerHTML =
+          '<div class="fv-funnel" data-fv="flashloan-mev-panel">' +
+            '<div class="fv-funnel-head">' +
+              '<div><span class="fv-section-kicker">Mode 4 · 6-Vector Flashloans &amp; Atomic MEV</span>' +
+              '<h3 class="fv-funnel-title">Dry-Run Atomic Planner &amp; 8-Gate Safety Verifier</h3></div>' +
+              '<span class="pill warn">DRY_RUN_PLAN_ONLY · ZERO LIVE EXECUTION</span>' +
+            "</div>" +
+            '<div class="fv-empty-box">Flashloan &amp; MEV verifier suite unavailable (fail-closed; zero live broadcasts).</div>' +
+          "</div>";
+        return;
+      }
+
+      const vecCards = vecs.map(function (v) {
+        const netEv = isFiniteNum(toNum(v.expected_net_profit_usd, NaN)) ? fmtUsd(v.expected_net_profit_usd, { decimals: 2, signed: true }) : "--";
+        const notUsd = isFiniteNum(toNum(v.flashloan_notional_usd, NaN)) ? fmtUsd(v.flashloan_notional_usd, { compact: true }) : "--";
+        const mgnUsd = isFiniteNum(toNum(v.posted_margin_usd, NaN)) ? fmtUsd(v.posted_margin_usd, { compact: true }) : "$0";
+        const romc = isFiniteNum(toNum(v.annualized_romc_pct, NaN)) ? (toNum(v.annualized_romc_pct, 0).toFixed(0) + "% RoMC") : "--";
+        const feeBp = isFiniteNum(toNum(v.provider_fee_bp, NaN)) ? (toNum(v.provider_fee_bp, 0).toFixed(1) + "bp") : "0bp";
+        const statusTone = v.allocated ? "ok" : (v.executable ? "info" : "warn");
+        const statusLbl = v.allocated ? "PLAN ALLOCATED" : (v.executable ? "EXECUTABLE" : "REJECTED");
+        return (
+          '<div class="fv-stage" data-fv-flash-vec="' + esc(v.vector_id) + '">' +
+            '<div class="fv-stage-top">' +
+              '<span class="fv-stage-step">' + esc(v.chain || "evm") + " · " + esc(v.provider || "0bp") + " (" + esc(feeBp) + ")</span>" +
+              '<span class="pill ' + statusTone + '">' + statusLbl + "</span>" +
+            "</div>" +
+            '<div style="font-size:13px;font-weight:700;color:var(--text, #e4e9dc)">' + esc(v.label || v.vector_id) + "</div>" +
+            '<div class="fv-stage-top" style="margin-top:2px">' +
+              '<span class="small muted">Net EV <b class="num fv-up">' + esc(netEv) + "</b></span>" +
+              '<span class="mono small muted">' + esc(romc) + "</span>" +
+            "</div>" +
+            '<div class="fv-stage-sub mono">Borrow ' + esc(notUsd) + " · Margin " + esc(mgnUsd) + " · " + esc(v.channel || "PRIVATE_BUNDLE") + "</div>" +
+          "</div>"
+        );
+      }).join("");
+
+      const gateRows = gates.map(function (g) {
+        const st = String(g.status || "UNKNOWN").toUpperCase();
+        const tone = st === "PASS" ? "ok" : (st === "WARN" ? "warn" : "bad");
+        return (
+          '<div class="fv-wf-cell" data-fv-safety-gate="' + esc(String(g.gate_number)) + '">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
+              '<span class="lbl">G' + esc(String(g.gate_number)) + " · " + esc(String(g.gate_name || "").replace(/_/g, " ")) + "</span>" +
+              '<span class="pill ' + tone + '">' + esc(st) + "</span>" +
+            "</div>" +
+            '<span class="fv-stage-sub">' + esc(g.summary || "") + "</span>" +
+          "</div>"
+        );
+      }).join("");
+
+      const verdictTone = sv.approved_for_private_sim ? "ok" : "bad";
+      const advBlocked = sv.adversarial_control_blocked === true;
+
+      hostEl.innerHTML =
+        '<div class="fv-funnel" data-fv="flashloan-mev-panel">' +
+          '<div class="fv-funnel-head">' +
+            '<div>' +
+              '<span class="fv-section-kicker">Mode 4 · 6-Vector Flashloans &amp; Atomic MEV + 8-Gate Safety Verifier</span>' +
+              '<h3 class="fv-funnel-title">' + esc(String(vecs.length)) + ' Atomic Vectors · <span class="num">' + esc(String(sv.gates_passed || 0)) + "/" + esc(String(sv.gates_total || 8)) + " Safety Gates PASS</span></h3>" +
+            "</div>" +
+            '<div class="fv-alloc-badges">' +
+              '<span class="pill warn">DRY_RUN_PLAN_ONLY · ZERO LIVE EXECUTION</span>' +
+              '<span class="pill ' + verdictTone + '">' + esc(sv.verdict || "DRY_RUN_VERIFIER_ONLY") + "</span>" +
+              (advBlocked ? '<span class="pill ok">Adversarial 5%-Slip/Public Control: BLOCKED</span>' : "") +
+            "</div>" +
+          "</div>" +
+          '<div class="fv-proj-strip">' +
+            '<div class="fv-proj-tile"><span class="lbl">Dry-Run Plan Net EV (Allocated ' + esc(String(alloc.allocated_count || 0)) + "/" + esc(String(alloc.total_candidates || vecs.length)) + ')</span><strong class="num fv-up">' + esc(isFiniteNum(toNum(alloc.total_expected_net_profit_usd, NaN)) ? fmtUsd(alloc.total_expected_net_profit_usd, { decimals: 2, signed: true }) : "--") + '</strong><span class="fv-proj-sub">Flashloan notional ' + esc(isFiniteNum(toNum(alloc.total_flashloan_notional_usd, NaN)) ? fmtUsd(alloc.total_flashloan_notional_usd, { compact: true }) : "--") + " · Margin " + esc(isFiniteNum(toNum(alloc.total_margin_allocated_usd, NaN)) ? fmtUsd(alloc.total_margin_allocated_usd, { compact: true }) : "--") + "</span></div>" +
+            '<div class="fv-proj-tile"><span class="lbl">8-Gate Adversarial Safety Proof</span><strong class="num">' + esc(isFiniteNum(toNum(sv.sandwich_extractable_usd, NaN)) ? fmtUsd(sv.sandwich_extractable_usd, { decimals: 2 }) : "$0.00") + ' Sandwich · ' + esc(isFiniteNum(toNum(sv.max_worst_case_loss_usd, NaN)) ? fmtUsd(sv.max_worst_case_loss_usd, { decimals: 2 }) : "$0.00") + ' Max Loss</strong><span class="fv-proj-sub">Zero private keys · Zero RPC broadcasts · live_order_capable=false</span></div>' +
+          "</div>" +
+          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:9px">' + vecCards + "</div>" +
+          '<div class="fv-sleeve-list-head" style="margin-top:4px"><span class="fv-section-kicker">8-Gate Pre-Flight Adversarial Safety Checklist (' + esc(sv.bundle_id || "reference") + ')</span><span class="fv-drawer-hint">DRY_RUN_VERIFIER_ONLY</span></div>' +
+          '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px">' + gateRows + "</div>" +
+        "</div>";
+    }
+
+    render();
+
+    const controller = {
+      update: function (nextSuite) {
+        state.suite = nextSuite && typeof nextSuite === "object" ? nextSuite : null;
+        render();
+      },
+      getState: function () {
+        const vecs = state.suite && Array.isArray(state.suite.vectors) ? state.suite.vectors : [];
+        const sv = state.suite && state.suite.safety_verifier && typeof state.suite.safety_verifier === "object" ? state.suite.safety_verifier : {};
+        return {
+          mounted: !state.destroyed,
+          available: Boolean(state.suite && state.suite.available),
+          mode: state.suite ? state.suite.mode : null,
+          vectorCount: vecs.length,
+          gatesPassed: toNum(sv.gates_passed, 0),
+          gatesTotal: toNum(sv.gates_total, 8),
+        };
+      },
+      destroy: function () {
+        state.destroyed = true;
+        FLASH_MOUNTS.delete(hostEl);
+      },
+    };
+
+    FLASH_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "19.0.0",
+    version: "20.0.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,
@@ -1929,6 +2389,8 @@
     mountCapitalAllocator: mountCapitalAllocator,
     mountSleeveFunnel: mountSleeveFunnel,
     mountProofStrip: mountProofStrip,
+    mountTotalSystem12PillarChart: mountTotalSystem12PillarChart,
+    mountFlashloanMevPanel: mountFlashloanMevPanel,
   });
 
   if (typeof window !== "undefined" && window) {

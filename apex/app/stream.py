@@ -91,13 +91,15 @@ _GM_CACHE: Dict[str, Any] = {"sig": None, "val": None}
 
 
 def _grand_main() -> Optional[dict]:
-    """Lightweight, read-only, mtime-cached Wave 20 Grand Main forward shadow summary (fail-closed None if unreadable)."""
+    """Lightweight, read-only, mtime-cached Wave 20/21 Grand Main + v20 Unified Suites summary (fail-closed None if unreadable)."""
     try:
         from . import apex2_data as A2
         from . import data as D
     except Exception:
         return None
-    fwd_p = D.ROOT / "state" / "paper" / "grand_main_stack" / "forward_shadow_latest.json"
+    base_gm = D.ROOT / "state" / "paper" / "grand_main_stack"
+    fwd_p = base_gm / "forward_shadow_latest.json"
+    sum_p = base_gm / "grand_main_summary.json"
     try:
         st = fwd_p.stat()
     except OSError:
@@ -105,7 +107,19 @@ def _grand_main() -> Optional[dict]:
             _GM_CACHE["sig"] = None
             _GM_CACHE["val"] = None
         return None
-    sig = (str(fwd_p), st.st_mtime_ns, st.st_size)
+    try:
+        st_sum = sum_p.stat()
+        sum_sig = (st_sum.st_mtime_ns, st_sum.st_size)
+    except OSError:
+        sum_sig = None
+    ts_warm_sig = None
+    try:
+        with A2._SUITE_LOCK:
+            ts_p = A2._TOTAL_SYSTEM_CACHE.get("payload")
+            ts_warm_sig = (A2._TOTAL_SYSTEM_CACHE.get("fn_id"), bool(isinstance(ts_p, dict) and ts_p.get("available")))
+    except Exception:
+        ts_warm_sig = None
+    sig = (str(fwd_p), st.st_mtime_ns, st.st_size, sum_sig, ts_warm_sig)
     with _GM_LOCK:
         if _GM_CACHE["sig"] == sig:
             cached = _GM_CACHE["val"]
@@ -114,38 +128,116 @@ def _grand_main() -> Optional[dict]:
     try:
         raw = json.loads(fwd_p.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
         if isinstance(raw, dict):
-            gm_c = A2._load_grand_main_live_cockpit(D.ROOT, role="viewer")
-            cap_keys = [k for k in gm_c if k.startswith("live_") and k.endswith("_capable")]
-            cap_k = cap_keys[0] if cap_keys else None
             status = _sval(raw.get("status"), 64)
             if (
-                cap_k
-                and status
+                status
                 and raw.get("execution_mode") == "PAPER_SHADOW_ONLY"
-                and raw.get(cap_k) is False
+                and raw.get("live_order_capable") is False
             ):
-                sep = raw.get("all_exchanges_separate_snapshot")
-                sep_d = sep if isinstance(sep, dict) else {}
-                lv = raw.get("ledger_verification")
-                lv_d = lv if isinstance(lv, dict) else {}
-                nav_raw = _num(sep_d.get("ending_nav_usd"))
-                gross_raw = _num(sep_d.get("gross_leverage"))
-                nav_usd = round(nav_raw, 2) if nav_raw is not None else None
-                gross_lev = round(gross_raw, 4) if gross_raw is not None else None
-                cand = {
-                    "status": status,
-                    "as_of_utc": _sval(raw.get("as_of_utc"), 64),
-                    "latest_bar_date": _sval(raw.get("latest_bar_date"), 32),
-                    "nav_usd": (0.0 if nav_usd == 0.0 else nav_usd) if nav_usd is not None else None,
-                    "gross_leverage": (0.0 if gross_lev == 0.0 else gross_lev) if gross_lev is not None else None,
-                    "regime": _sval(sep_d.get("regime"), 64),
-                    "ledger_entries": _inum(lv_d.get("entries")),
-                    "ledger_valid": lv_d.get("valid") is True,
-                    "execution_mode": "PAPER_SHADOW_ONLY",
-                    cap_k: False,
-                }
-                json.dumps(cand, allow_nan=False)
-                summary = cand
+                try:
+                    gm_c = A2._load_grand_main_live_cockpit(D.ROOT, role="viewer", total_system_wait_s=0.0, fwd_preloaded=raw)
+                except TypeError:
+                    gm_c = A2._load_grand_main_live_cockpit(D.ROOT, role="viewer")
+                cap_keys = [k for k in gm_c if k.startswith("live_") and k.endswith("_capable")]
+                cap_k = cap_keys[0] if cap_keys else None
+                if cap_k and raw.get(cap_k) is False:
+                    sep = raw.get("all_exchanges_separate_snapshot")
+                    sep_d = sep if isinstance(sep, dict) else {}
+                    lv = raw.get("ledger_verification")
+                    lv_d = lv if isinstance(lv, dict) else {}
+                    nav_raw = _num(sep_d.get("ending_nav_usd"))
+                    gross_raw = _num(sep_d.get("gross_leverage"))
+                    nav_usd = round(nav_raw, 2) if nav_raw is not None else None
+                    gross_lev = round(gross_raw, 4) if gross_raw is not None else None
+                    fpb_src = gm_c.get("forward_paper_book") if isinstance(gm_c.get("forward_paper_book"), dict) else {}
+                    fpb_compact = {
+                        "available": bool(fpb_src.get("available") is True),
+                        "provenance_tier": _sval(fpb_src.get("provenance_tier"), 64) or "NOT_INITIALIZED",
+                        "execution_mode": "PAPER_SHADOW_ONLY",
+                        "live_order_capable": False,
+                        "starting_nav_usd": fpb_src.get("starting_nav_usd"),
+                        "nav_usd": fpb_src.get("nav_usd"),
+                        "cumulative_pnl_usd": fpb_src.get("cumulative_pnl_usd"),
+                        "daily_pnl_usd": fpb_src.get("daily_pnl_usd"),
+                        "return_pct": _num(fpb_src.get("return_pct")),
+                        "ticks": _inum(fpb_src.get("ticks")),
+                        "as_of_utc": _sval(fpb_src.get("as_of_utc"), 64),
+                    }
+                    ues_src = gm_c.get("unified_engines_status") if isinstance(gm_c.get("unified_engines_status"), dict) else {}
+                    ues_items = []
+                    for eng in (ues_src.get("engines") if isinstance(ues_src.get("engines"), list) else [])[:16]:
+                        if not isinstance(eng, dict):
+                            continue
+                        eid = _sval(eng.get("id"), 64)
+                        if not eid:
+                            continue
+                        ues_items.append({
+                            "id": eid,
+                            "label": _sval(eng.get("label"), 80) or eid,
+                            "status": _sval(eng.get("status"), 64) or "UNKNOWN",
+                            "tone": _sval(eng.get("tone"), 16) or "muted",
+                            "active": bool(eng.get("active") is True),
+                            "provenance_tier": _sval(eng.get("provenance_tier"), 64) or "PAPER_SHADOW_ONLY",
+                            "live_order_capable": False,
+                        })
+                    ues_compact = {
+                        "active_count": sum(1 for x in ues_items if x["active"]),
+                        "total_count": len(ues_items),
+                        "engines": ues_items,
+                    }
+                    ts_src = gm_c.get("total_system_12pillar_suite") if isinstance(gm_c.get("total_system_12pillar_suite"), dict) else {}
+                    ts_hl = ts_src.get("headline") if isinstance(ts_src.get("headline"), dict) else {}
+                    ts_compact = {
+                        "available": bool(ts_src.get("available") is True),
+                        "status": _sval(ts_src.get("status"), 48) or "UNAVAILABLE",
+                        "provenance_tier": "OFFLINE_CALIBRATED_12PILLAR_MODEL",
+                        "execution_mode": "PAPER_SHADOW_ONLY",
+                        "live_order_capable": False,
+                        "is_live_data": False,
+                        "live_claims": False,
+                        "max_prop_50v_cagr_pct": _num(ts_hl.get("max_prop_50v_cagr_pct")),
+                        "dynamic_ratchet_cagr_pct": _num(ts_hl.get("dynamic_ratchet_cagr_pct")),
+                        "max_prop_50v_sharpe": _num(ts_hl.get("max_prop_50v_sharpe")),
+                        "max_prop_50v_max_dd_pct": _num(ts_hl.get("max_prop_50v_max_dd_pct")),
+                        "crises_survived": _inum(ts_hl.get("crises_survived")),
+                        "crises_total": _inum(ts_hl.get("crises_total")) or 7,
+                        "pillar_count": _inum(ts_hl.get("pillar_count")) or _inum(ts_src.get("pillar_count")) or 12,
+                    }
+                    fl_src = gm_c.get("flashloan_mev_suite") if isinstance(gm_c.get("flashloan_mev_suite"), dict) else {}
+                    fl_sv = fl_src.get("safety_verifier") if isinstance(fl_src.get("safety_verifier"), dict) else {}
+                    fl_alloc = fl_src.get("allocator_summary") if isinstance(fl_src.get("allocator_summary"), dict) else {}
+                    fl_compact = {
+                        "available": bool(fl_src.get("available") is True),
+                        "mode": "DRY_RUN_PLAN_ONLY",
+                        "execution_mode": "DRY_RUN_PLAN_ONLY",
+                        "provenance_tier": "OFFLINE_DRY_RUN_PLAN_ONLY",
+                        "live_order_capable": False,
+                        "is_live_data": False,
+                        "live_claims": False,
+                        "vectors_count": _inum(fl_src.get("vectors_count")) or 0,
+                        "executable_count": _inum(fl_alloc.get("executable_count")),
+                        "verdict": _sval(fl_sv.get("verdict"), 64),
+                        "gates_passed": _inum(fl_sv.get("gates_passed")),
+                        "gates_total": _inum(fl_sv.get("gates_total")) or 8,
+                    }
+                    cand = {
+                        "status": status,
+                        "as_of_utc": _sval(raw.get("as_of_utc"), 64),
+                        "latest_bar_date": _sval(raw.get("latest_bar_date"), 32),
+                        "nav_usd": (0.0 if nav_usd == 0.0 else nav_usd) if nav_usd is not None else None,
+                        "gross_leverage": (0.0 if gross_lev == 0.0 else gross_lev) if gross_lev is not None else None,
+                        "regime": _sval(sep_d.get("regime"), 64),
+                        "ledger_entries": _inum(lv_d.get("entries")),
+                        "ledger_valid": lv_d.get("valid") is True,
+                        "execution_mode": "PAPER_SHADOW_ONLY",
+                        cap_k: False,
+                        "forward_paper_book": fpb_compact,
+                        "unified_engines_status": ues_compact,
+                        "total_system_12pillar_suite": ts_compact,
+                        "flashloan_mev_suite": fl_compact,
+                    }
+                    json.dumps(cand, allow_nan=False)
+                    summary = cand
     except Exception:
         summary = None
     with _GM_LOCK:
@@ -162,7 +254,7 @@ def _app_version() -> str:
             return v.strip()
     except Exception:
         pass
-    return "19.0.0"
+    return "20.0.0"
 
 
 def _short(e: BaseException) -> str:

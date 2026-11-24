@@ -1029,8 +1029,1250 @@ def tearsheet_html(root: Optional[Path] = None) -> str:
     )
 
 
-def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, Any]:
-    """Read-only loader for Wave 20 Grand All-Waves Combined Main Super-Stack (summary + live forward shadow).
+_SUITE_LOCK = threading.Lock()
+_TOTAL_SYSTEM_CACHE: Dict[str, Any] = {"fn_id": None, "payload": None}
+_TOTAL_SYSTEM_WARM_EVENT: Optional[threading.Event] = None
+_TOTAL_SYSTEM_WARM_FN_ID: Optional[int] = None
+_FLASHLOAN_MEV_CACHE: Dict[str, Any] = {"fn_key": None, "payload": None}
+
+_FLASH_VECTOR_LABELS: Dict[str, str] = {
+    "V1_ATOMIC_DEX_ARB": "V1 · Atomic Multi-Hop DEX Arb",
+    "V2_OEV_LIQUIDATION": "V2 · OEV Flash Liquidation",
+    "V3_PEG_MINT_REDEEM": "V3 · Peg / Pendle PT+YT Arb",
+    "V4_ATOMIC_REFI_LOOP": "V4 · Atomic Debt Refi & Loop",
+    "V5_JIT_LIQUIDITY": "V5 · JIT Concentrated Liquidity",
+    "V6_CROSS_DOMAIN_SOLVER": "V6 · Cross-Domain Intent Solver",
+}
+
+
+def _v20_reject_nonfinite(tok: str) -> None:
+    raise ValueError(f"Non-finite JSON constant: {tok}")
+
+
+def _v20_fnum(v: Any, nd: int = 4, lim: float = 1e15) -> Optional[float]:
+    if isinstance(v, bool) or v is None or not isinstance(v, (int, float, str)):
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x) or abs(x) > lim:
+        return None
+    r = round(x, nd)
+    return 0.0 if r == 0.0 else r
+
+
+def _v20_fnum_pct(v: Any, nd: int = 2, abs_val: bool = False) -> Optional[float]:
+    x = _v20_fnum(v, 10, 1e9)
+    if x is None:
+        return None
+    if abs_val:
+        x = abs(x)
+    r = round(x * 100.0, nd)
+    return 0.0 if r == 0.0 else r
+
+
+def _v20_inum(v: Any) -> Optional[int]:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return int(v) if (math.isfinite(v) and v.is_integer()) else None
+    if isinstance(v, str) and re.fullmatch(r"[+-]?\d+", v.strip()):
+        try:
+            return int(v.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _v20_sval(v: Any, max_len: int = 160) -> Optional[str]:
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    return s[:max_len] if s else None
+
+
+def _v20_dec_str(v: Any) -> Optional[str]:
+    if isinstance(v, bool) or v is None or not isinstance(v, (int, float, str)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    raw_s = v.strip() if isinstance(v, str) else str(v)
+    if not raw_s or len(raw_s) > 64:
+        return None
+    try:
+        d = Decimal(raw_s)
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    if d == 0:
+        return "0.00"
+    if abs(d.adjusted()) > 30:
+        return None
+    return format(d, "f")
+
+
+def _unavailable_total_system_suite(status: str = "UNAVAILABLE", disclosure: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "available": False,
+        "status": status,
+        "source": None,
+        "provenance_tier": "OFFLINE_CALIBRATED_12PILLAR_MODEL",
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "starting_capital_usd": "200000.00",
+        "pillar_count": 12,
+        "profiles": [],
+        "profiles_by_id": {},
+        "pillars": [],
+        "headline": {},
+        "crises_survived": None,
+        "crises_total": 7,
+        "summary_sha256": None,
+        "disclosure": disclosure or (
+            "OFFLINE_CALIBRATED_12PILLAR_MODEL: deterministic 12-pillar total-system orchestrator; "
+            "live_order_capable=False, is_live_data=False, live_claims=False."
+        ),
+    }
+
+
+def _normalize_total_system_12pillar_suite(raw: Any, *, source: str) -> Dict[str, Any]:
+    """Strictly validate & normalize 12-Pillar Total-System summary into RFC-8259 JSON."""
+    if not isinstance(raw, dict):
+        return _unavailable_total_system_suite("INVALID_PAYLOAD")
+    if raw.get("live_order_capable") is not False:
+        return _unavailable_total_system_suite("FAIL_CLOSED_LIVE_FLAG")
+    if raw.get("is_live_data") is True or raw.get("live_claims") is True:
+        return _unavailable_total_system_suite("FAIL_CLOSED_PROVENANCE")
+
+    # Ensure raw itself has zero NaN/Inf anywhere we consume
+    try:
+        json.dumps(raw, allow_nan=False)
+    except (TypeError, ValueError):
+        return _unavailable_total_system_suite("FAIL_CLOSED_NONFINITE")
+
+    raw_profiles = raw.get("profile_benchmark_table")
+    if raw_profiles is None:
+        raw_profiles = raw.get("profiles")
+    prof_rows: List[Dict[str, Any]] = []
+    if isinstance(raw_profiles, dict):
+        items = [(k, v) for k, v in raw_profiles.items()]
+    elif isinstance(raw_profiles, list):
+        items = [(None, v) for v in raw_profiles]
+    else:
+        items = []
+
+    for pk, pv in items[:16]:
+        if not isinstance(pv, dict):
+            continue
+        pid = _v20_sval(pv.get("profile"), 64) or _v20_sval(pv.get("profile_id"), 64) or _v20_sval(pk, 64)
+        if not pid:
+            continue
+        cagr_pct = _v20_fnum(pv.get("cagr_pct"), 2, 1e6)
+        if cagr_pct is None:
+            cagr_pct = _v20_fnum_pct(pv.get("cagr"), 2)
+        sharpe = _v20_fnum(pv.get("net_sharpe") if pv.get("net_sharpe") is not None else pv.get("sharpe"), 2, 1e3)
+        max_dd_pct = _v20_fnum(pv.get("max_dd_pct"), 2, 1e4)
+        if max_dd_pct is not None:
+            max_dd_pct = abs(max_dd_pct)
+        else:
+            max_dd_pct = _v20_fnum_pct(pv.get("max_drawdown"), 2, abs_val=True)
+        target_vol_pct = _v20_fnum(pv.get("target_vol_pct"), 1, 1e4)
+        if target_vol_pct is None:
+            target_vol_pct = _v20_fnum_pct(pv.get("target_vol_ann"), 1, abs_val=True)
+        worst_crisis_pct = _v20_fnum(pv.get("worst_crisis_dd_pct"), 2, 1e4)
+        if worst_crisis_pct is not None:
+            worst_crisis_pct = abs(worst_crisis_pct)
+        else:
+            worst_crisis_pct = _v20_fnum_pct(pv.get("worst_crisis_drawdown"), 2, abs_val=True)
+        margin_pct = _v20_fnum(pv.get("avg_margin_util_pct"), 2, 1e4)
+        if margin_pct is None:
+            margin_pct = _v20_fnum_pct(pv.get("avg_margin_util"), 2, abs_val=True)
+        prof_rows.append({
+            "profile": pid,
+            "display_name": _v20_sval(pv.get("display_name"), 96) or pid,
+            "target_vol_pct": target_vol_pct,
+            "cagr_pct": cagr_pct,
+            "sharpe": sharpe,
+            "max_dd_pct": max_dd_pct,
+            "avg_enb": _v20_fnum(pv.get("avg_enb"), 2, 1e3),
+            "avg_gross_leverage": _v20_fnum(pv.get("avg_gross_leverage"), 2, 1e3),
+            "avg_margin_util_pct": margin_pct,
+            "dsr": _v20_fnum(pv.get("dsr"), 4, 10.0),
+            "psr": _v20_fnum(pv.get("psr"), 4, 10.0),
+            "starting_nav_usd": _v20_dec_str(pv.get("starting_nav_usd")) or _v20_dec_str(raw.get("starting_capital_usd")) or "200000.00",
+            "yr1_nav_usd": _v20_dec_str(pv.get("yr1_nav_usd")),
+            "yr2_nav_usd": _v20_dec_str(pv.get("yr2_nav_usd")),
+            "yr3_projected_nav_usd": _v20_dec_str(pv.get("yr3_projected_nav_usd") if pv.get("yr3_projected_nav_usd") is not None else pv.get("yr3_nav_usd")),
+            "worst_crisis_dd_pct": worst_crisis_pct,
+            "all_7_crises_survived": pv.get("all_7_crises_survived") is True,
+            "exact_nav_conservation": (pv.get("exact_nav_conservation") is True or pv.get("exact_conservation") is True),
+            "liquidated": pv.get("liquidated") is True,
+        })
+
+    if not prof_rows:
+        return _unavailable_total_system_suite("EMPTY_PROFILES")
+
+    profiles_by_id = {p["profile"]: p for p in prof_rows}
+    latest_w = raw.get("flagship_latest_weights") if isinstance(raw.get("flagship_latest_weights"), dict) else {}
+
+    pillars_raw = raw.get("pillars")
+    pillars_out: List[Dict[str, Any]] = []
+    if isinstance(pillars_raw, list):
+        for pv in pillars_raw[:32]:
+            if not isinstance(pv, dict):
+                continue
+            pid = _v20_sval(pv.get("pillar_id"), 80) or _v20_sval(pv.get("id"), 80)
+            if not pid:
+                continue
+            scagr = _v20_fnum(pv.get("standalone_cagr_pct"), 2, 1e6)
+            if scagr is None:
+                scagr = _v20_fnum_pct(pv.get("standalone_post_haircut_cagr"), 2)
+            sdd = _v20_fnum(pv.get("standalone_max_dd_pct"), 2, 1e4)
+            if sdd is not None:
+                sdd = abs(sdd)
+            else:
+                sdd = _v20_fnum_pct(pv.get("standalone_post_haircut_max_dd"), 2, abs_val=True)
+            pillars_out.append({
+                "pillar_id": pid,
+                "display_name": _v20_sval(pv.get("display_name"), 96) or pid.replace("_", " "),
+                "pillar_type": _v20_sval(pv.get("pillar_type"), 48),
+                "margin_layer": _v20_sval(pv.get("margin_layer"), 64),
+                "primary_venue": _v20_sval(pv.get("primary_venue"), 64),
+                "standalone_cagr_pct": scagr,
+                "standalone_sharpe": _v20_fnum(pv.get("standalone_sharpe") if pv.get("standalone_sharpe") is not None else pv.get("standalone_post_haircut_sharpe"), 2, 1e3),
+                "standalone_max_dd_pct": sdd,
+                "roundtrip_cost_bp": _v20_fnum(pv.get("roundtrip_cost_bp"), 2, 1e4),
+                "flagship_weight": _v20_fnum(latest_w.get(pid) if pid in latest_w else pv.get("flagship_weight"), 4, 100.0),
+            })
+
+    mp = profiles_by_id.get("MAX_PROP_50V") or {}
+    dr = profiles_by_id.get("DYNAMIC_RATCHET_TOTAL") or {}
+    lp = profiles_by_id.get("LP_10V") or {}
+    ba = profiles_by_id.get("BALANCED_20V") or {}
+    pr = profiles_by_id.get("PROP_35V") or {}
+
+    all_surv = all(p.get("all_7_crises_survived") is True for p in prof_rows)
+    crises_survived = 7 if (mp.get("all_7_crises_survived") is True or all_surv) else sum(1 for p in prof_rows if p.get("all_7_crises_survived"))
+    if not all_surv and mp.get("all_7_crises_survived") is not True:
+        crises_survived = min(crises_survived, 6)
+
+    headline = {
+        "max_prop_50v_cagr_pct": mp.get("cagr_pct"),
+        "max_prop_50v_sharpe": mp.get("sharpe"),
+        "max_prop_50v_max_dd_pct": mp.get("max_dd_pct"),
+        "max_prop_50v_enb": mp.get("avg_enb"),
+        "max_prop_50v_yr1_nav_usd": mp.get("yr1_nav_usd"),
+        "max_prop_50v_yr2_nav_usd": mp.get("yr2_nav_usd"),
+        "max_prop_50v_yr3_nav_usd": mp.get("yr3_projected_nav_usd"),
+        "dynamic_ratchet_cagr_pct": dr.get("cagr_pct"),
+        "dynamic_ratchet_sharpe": dr.get("sharpe"),
+        "dynamic_ratchet_max_dd_pct": dr.get("max_dd_pct"),
+        "dynamic_ratchet_enb": dr.get("avg_enb"),
+        "lp_10v_cagr_pct": lp.get("cagr_pct"),
+        "balanced_20v_cagr_pct": ba.get("cagr_pct"),
+        "prop_35v_cagr_pct": pr.get("cagr_pct"),
+        "crises_survived": crises_survived,
+        "crises_total": 7,
+        "pillar_count": len(pillars_out) or _v20_inum(raw.get("pillar_count")) or 12,
+    }
+
+    out = {
+        "available": True,
+        "status": "READY",
+        "source": source,
+        "provenance_tier": "OFFLINE_CALIBRATED_12PILLAR_MODEL",
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "starting_capital_usd": _v20_dec_str(raw.get("starting_capital_usd")) or mp.get("starting_nav_usd") or "200000.00",
+        "simulation_days": _v20_inum(raw.get("simulation_days")),
+        "pillar_count": len(pillars_out) or _v20_inum(raw.get("pillar_count")) or 12,
+        "profiles": prof_rows,
+        "profiles_by_id": profiles_by_id,
+        "pillars": pillars_out,
+        "headline": headline,
+        "crises_survived": crises_survived,
+        "crises_total": 7,
+        "summary_sha256": _v20_sval(raw.get("summary_sha256"), 64),
+        "disclosure": (
+            "OFFLINE_CALIBRATED_12PILLAR_MODEL: deterministic 12-pillar total-system orchestrator across 5 risk "
+            "profiles (LP_10V to MAX_PROP_50V) with 7-crisis stress & exact Decimal accounting; live_order_capable=False, "
+            "is_live_data=False, live_claims=False."
+        ),
+    }
+    json.dumps(out, allow_nan=False)
+    return out
+
+
+def _load_total_system_12pillar_suite(sum_d: Dict[str, Any], *, wait_s: Optional[float] = None) -> Dict[str, Any]:
+    """Read total_system_12pillar_suite from grand_main_summary.json or compute & cache via orchestrator."""
+    global _TOTAL_SYSTEM_WARM_EVENT, _TOTAL_SYSTEM_WARM_FN_ID
+    disk_raw = sum_d.get("total_system_12pillar_suite")
+    if isinstance(disk_raw, dict):
+        norm = _normalize_total_system_12pillar_suite(disk_raw, source="grand_main_summary.json")
+        if norm.get("available"):
+            return norm
+        # If disk explicitly had tampered/non-finite data, fail closed rather than silently masking it
+        if norm.get("status", "").startswith("FAIL_CLOSED"):
+            return norm
+
+    try:
+        from ..fund import apex_total_system_orchestrator as atso
+        fn = atso.build_total_system_summary
+    except Exception:
+        return _unavailable_total_system_suite("ORCHESTRATOR_IMPORT_ERROR")
+
+    fn_id = id(fn)
+    with _SUITE_LOCK:
+        if _TOTAL_SYSTEM_CACHE.get("fn_id") == fn_id and isinstance(_TOTAL_SYSTEM_CACHE.get("payload"), dict):
+            return json.loads(json.dumps(_TOTAL_SYSTEM_CACHE["payload"], allow_nan=False))
+
+    if wait_s is None:
+        try:
+            raw = fn()
+            norm = _normalize_total_system_12pillar_suite(raw, source="apex_total_system_orchestrator")
+        except Exception:
+            return _unavailable_total_system_suite("COMPUTE_ERROR")
+        if norm.get("available"):
+            with _SUITE_LOCK:
+                _TOTAL_SYSTEM_CACHE["fn_id"] = fn_id
+                _TOTAL_SYSTEM_CACHE["payload"] = norm
+        return json.loads(json.dumps(norm, allow_nan=False))
+
+    # Bounded async warmup so HTTP/SSE callers never block past socket timeouts
+    with _SUITE_LOCK:
+        if _TOTAL_SYSTEM_WARM_EVENT is None or _TOTAL_SYSTEM_WARM_FN_ID != fn_id or _TOTAL_SYSTEM_WARM_EVENT.is_set():
+            ev = threading.Event()
+            _TOTAL_SYSTEM_WARM_EVENT = ev
+            _TOTAL_SYSTEM_WARM_FN_ID = fn_id
+
+            def _bg_compute(target_fn=fn, target_id=fn_id, done_ev=ev) -> None:
+                try:
+                    raw_bg = target_fn()
+                    norm_bg = _normalize_total_system_12pillar_suite(raw_bg, source="apex_total_system_orchestrator")
+                    if norm_bg.get("available"):
+                        with _SUITE_LOCK:
+                            _TOTAL_SYSTEM_CACHE["fn_id"] = target_id
+                            _TOTAL_SYSTEM_CACHE["payload"] = norm_bg
+                except Exception:
+                    pass
+                finally:
+                    done_ev.set()
+
+            threading.Thread(target=_bg_compute, daemon=True, name="apex-v20-total12-warm").start()
+        else:
+            ev = _TOTAL_SYSTEM_WARM_EVENT
+
+    if wait_s > 0:
+        ev.wait(timeout=float(wait_s))
+
+    with _SUITE_LOCK:
+        if _TOTAL_SYSTEM_CACHE.get("fn_id") == fn_id and isinstance(_TOTAL_SYSTEM_CACHE.get("payload"), dict):
+            return json.loads(json.dumps(_TOTAL_SYSTEM_CACHE["payload"], allow_nan=False))
+    return _unavailable_total_system_suite(
+        "COMPUTING_CACHE",
+        "Warming deterministic 12-pillar total-system orchestrator cache in background (offline model; zero live orders).",
+    )
+
+
+def _unavailable_flashloan_suite(status: str = "UNAVAILABLE") -> Dict[str, Any]:
+    return {
+        "available": False,
+        "status": status,
+        "mode": "DRY_RUN_PLAN_ONLY",
+        "execution_mode": "DRY_RUN_PLAN_ONLY",
+        "provenance_tier": "OFFLINE_DRY_RUN_PLAN_ONLY",
+        "live_order_capable": False,
+        "live_execution_enabled": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "source": None,
+        "vectors_count": 0,
+        "vectors": [],
+        "allocator_summary": {},
+        "safety_verifier": {
+            "verifier_mode": "DRY_RUN_VERIFIER_ONLY",
+            "verdict": "UNAVAILABLE",
+            "approved_for_private_sim": False,
+            "gates_passed": 0,
+            "gates_total": 8,
+            "gates_blocked": 0,
+            "gates_warned": 0,
+            "gates": [],
+        },
+        "disclosure": "DRY_RUN_PLAN_ONLY: flashloan/MEV planner and 8-gate safety verifier; live_order_capable=False, is_live_data=False.",
+    }
+
+
+def _normalize_flashloan_mev_suite(raw: Any, *, source: str) -> Dict[str, Any]:
+    """Strictly validate & normalize 6-Vector Flashloan & MEV + 8-Gate Safety Verifier payload."""
+    if not isinstance(raw, dict):
+        return _unavailable_flashloan_suite("INVALID_PAYLOAD")
+    if raw.get("live_order_capable") is not False or raw.get("live_execution_enabled") is True:
+        return _unavailable_flashloan_suite("FAIL_CLOSED_LIVE_FLAG")
+    if raw.get("is_live_data") is True or raw.get("live_claims") is True:
+        return _unavailable_flashloan_suite("FAIL_CLOSED_PROVENANCE")
+    try:
+        json.dumps(raw, allow_nan=False)
+    except (TypeError, ValueError):
+        return _unavailable_flashloan_suite("FAIL_CLOSED_NONFINITE")
+
+    vecs_in = raw.get("vectors") if isinstance(raw.get("vectors"), list) else []
+    vecs_out: List[Dict[str, Any]] = []
+    for v in vecs_in[:16]:
+        if not isinstance(v, dict):
+            continue
+        vid = _v20_sval(v.get("vector_id") or v.get("vector"), 64)
+        if not vid:
+            continue
+        romc_pct = _v20_fnum(v.get("annualized_romc_pct"), 1, 1e9)
+        if romc_pct is None:
+            romc_raw = _v20_fnum(v.get("annualized_romc"), 4, 1e7)
+            romc_pct = round(romc_raw * 100.0, 1) if romc_raw is not None else None
+        vecs_out.append({
+            "vector_id": vid,
+            "label": _v20_sval(v.get("label"), 96) or _FLASH_VECTOR_LABELS.get(vid, vid),
+            "opportunity_id": _v20_sval(v.get("opportunity_id"), 96) or vid,
+            "chain": _v20_sval(v.get("chain"), 48) or "ethereum",
+            "provider": _v20_sval(v.get("provider") or v.get("provider_name"), 48) or "balancer_v3",
+            "provider_fee_bp": _v20_fnum(v.get("provider_fee_bp"), 2, 1e4),
+            "flashloan_notional_usd": _v20_fnum(v.get("flashloan_notional_usd"), 2, 1e12),
+            "posted_margin_usd": _v20_fnum(v.get("posted_margin_usd") if v.get("posted_margin_usd") is not None else v.get("required_margin_usd"), 2, 1e12),
+            "expected_net_profit_usd": _v20_fnum(v.get("expected_net_profit_usd"), 2, 1e12),
+            "daily_expected_net_profit_usd": _v20_fnum(v.get("daily_expected_net_profit_usd"), 2, 1e12),
+            "annualized_romc_pct": romc_pct,
+            "channel": _v20_sval(v.get("channel"), 48) or "PRIVATE_BUNDLE",
+            "executable": v.get("executable") is True,
+            "allocated": v.get("allocated") is True,
+        })
+
+    sv_in = raw.get("safety_verifier") if isinstance(raw.get("safety_verifier"), dict) else {}
+    gates_in = sv_in.get("gates") if isinstance(sv_in.get("gates"), list) else []
+    gates_out: List[Dict[str, Any]] = []
+    for g in gates_in[:16]:
+        if not isinstance(g, dict):
+            continue
+        gnum = _v20_inum(g.get("gate_number"))
+        gname = _v20_sval(g.get("gate_name"), 80)
+        gst = _v20_sval(g.get("status"), 24)
+        if gnum is None or not gname or not gst:
+            continue
+        gates_out.append({
+            "gate_number": gnum,
+            "gate_name": gname,
+            "status": gst,
+            "summary": _v20_sval(g.get("summary"), 220) or "",
+            "blocker_codes": [str(x)[:64] for x in (g.get("blocker_codes") or []) if isinstance(x, str)][:8],
+            "warning_codes": [str(x)[:64] for x in (g.get("warning_codes") or []) if isinstance(x, str)][:8],
+        })
+
+    if not vecs_out and not gates_out:
+        return _unavailable_flashloan_suite("EMPTY_SUITE")
+
+    alloc_in = raw.get("allocator_summary") if isinstance(raw.get("allocator_summary"), dict) else {}
+    alloc_out = {
+        "total_candidates": _v20_inum(alloc_in.get("total_candidates")) or len(vecs_out),
+        "executable_count": _v20_inum(alloc_in.get("executable_count")) if alloc_in.get("executable_count") is not None else sum(1 for x in vecs_out if x["executable"]),
+        "allocated_count": _v20_inum(alloc_in.get("allocated_count")) if alloc_in.get("allocated_count") is not None else sum(1 for x in vecs_out if x["allocated"]),
+        "total_expected_net_profit_usd": _v20_fnum(alloc_in.get("total_expected_net_profit_usd"), 2, 1e12),
+        "total_daily_expected_net_profit_usd": _v20_fnum(alloc_in.get("total_daily_expected_net_profit_usd"), 2, 1e12),
+        "total_flashloan_notional_usd": _v20_fnum(alloc_in.get("total_flashloan_notional_usd"), 2, 1e12),
+        "total_margin_allocated_usd": _v20_fnum(alloc_in.get("total_margin_allocated_usd"), 2, 1e12),
+        "total_gas_allocated_usd": _v20_fnum(alloc_in.get("total_gas_allocated_usd"), 2, 1e12),
+        "portfolio_capital_velocity_multiplier": _v20_fnum(alloc_in.get("portfolio_capital_velocity_multiplier"), 2, 1e6),
+    }
+
+    gates_passed = _v20_inum(sv_in.get("gates_passed"))
+    if gates_passed is None:
+        gates_passed = sum(1 for g in gates_out if g["status"] == "PASS")
+    gates_blocked = _v20_inum(sv_in.get("gates_blocked"))
+    if gates_blocked is None:
+        gates_blocked = sum(1 for g in gates_out if g["status"] == "BLOCK")
+    gates_warned = _v20_inum(sv_in.get("gates_warned"))
+    if gates_warned is None:
+        gates_warned = sum(1 for g in gates_out if g["status"] == "WARN")
+
+    sv_out = {
+        "verifier_mode": "DRY_RUN_VERIFIER_ONLY",
+        "bundle_id": _v20_sval(sv_in.get("bundle_id"), 80) or "balv3_atomic_arb_001",
+        "verdict": _v20_sval(sv_in.get("verdict"), 64) or ("APPROVED_FOR_PRIVATE_SIM" if gates_blocked == 0 and gates_passed >= 8 else "BLOCKED_UNSAFE"),
+        "approved_for_private_sim": sv_in.get("approved_for_private_sim") is True,
+        "gates_passed": gates_passed,
+        "gates_total": _v20_inum(sv_in.get("gates_total")) or max(len(gates_out), 8),
+        "gates_blocked": gates_blocked,
+        "gates_warned": gates_warned,
+        "expected_net_profit_usd": _v20_fnum(sv_in.get("expected_net_profit_usd"), 2, 1e12),
+        "sandwich_extractable_usd": _v20_fnum(sv_in.get("sandwich_extractable_usd"), 2, 1e12),
+        "max_worst_case_loss_usd": _v20_fnum(sv_in.get("max_worst_case_loss_usd"), 2, 1e12),
+        "adversarial_control_blocked": sv_in.get("adversarial_control_blocked") is True,
+        "adversarial_blocker_codes": [str(x)[:64] for x in (sv_in.get("adversarial_blocker_codes") or []) if isinstance(x, str)][:8],
+        "gates": gates_out,
+    }
+
+    out = {
+        "available": True,
+        "status": "DRY_RUN_PLAN_ONLY",
+        "mode": "DRY_RUN_PLAN_ONLY",
+        "execution_mode": "DRY_RUN_PLAN_ONLY",
+        "provenance_tier": "OFFLINE_DRY_RUN_PLAN_ONLY",
+        "live_order_capable": False,
+        "live_execution_enabled": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "source": source,
+        "vectors_count": len(vecs_out),
+        "vectors": vecs_out,
+        "allocator_summary": alloc_out,
+        "safety_verifier": sv_out,
+        "disclosure": (
+            "DRY_RUN_PLAN_ONLY: deterministic 6-vector flashloan/MEV planner and 8-gate adversarial pre-flight "
+            "safety verifier; zero private keys, zero RPC broadcasts, live_order_capable=False, is_live_data=False."
+        ),
+    }
+    json.dumps(out, allow_nan=False)
+    return out
+
+
+def _build_flashloan_mev_suite(sum_d: Dict[str, Any]) -> Dict[str, Any]:
+    """Read flashloan_mev_suite from grand_main_summary.json or compute & cache via flashloan engines (<2ms)."""
+    disk_raw = sum_d.get("flashloan_mev_suite")
+    if isinstance(disk_raw, dict):
+        norm = _normalize_flashloan_mev_suite(disk_raw, source="grand_main_summary.json")
+        if norm.get("available") or norm.get("status", "").startswith("FAIL_CLOSED"):
+            return norm
+
+    try:
+        from ..strategies import flashloan_master_engine as flm
+        from ..strategies import flashloan_safety_verifier as fls
+    except Exception:
+        return _unavailable_flashloan_suite("ENGINE_IMPORT_ERROR")
+
+    fn_key = (id(flm.rank_flashloan_opportunities), id(fls.verify_flashloan_bundle_preflight))
+    with _SUITE_LOCK:
+        if _FLASHLOAN_MEV_CACHE.get("fn_key") == fn_key and isinstance(_FLASHLOAN_MEV_CACHE.get("payload"), dict):
+            return json.loads(json.dumps(_FLASHLOAN_MEV_CACHE["payload"], allow_nan=False))
+
+    try:
+        v1 = flm.evaluate_atomic_dex_arb(
+            flm.PoolSpec.cpmm("hl_a", chain="hyperevm", reserve_quote=1_000_000.0, reserve_base=500.0, fee_bp=5.0),
+            flm.PoolSpec.cpmm("hl_b", chain="hyperevm", reserve_quote=1_015_000.0, reserve_base=500.0, fee_bp=5.0),
+            gas_cost_usd=0.05,
+            builder_tip_share=0.05,
+            win_probability=0.90,
+            opportunity_id="ref_v1_atomic_dex_arb",
+        )
+        v2 = flm.evaluate_oev_liquidation_flash(
+            collateral_usd=250_000.0,
+            debt_usd=220_000.0,
+            liquidation_threshold=0.82,
+            liquidation_bonus_bp=550.0,
+            n_competing_bidders=4,
+            opportunity_id="ref_v2_oev_liquidation",
+        )
+        v3 = flm.evaluate_peg_mint_redeem_flash(
+            mode="pendle_pt_yt",
+            pt_price_in_sy=0.912,
+            yt_price_in_sy=0.077,
+            amm_pool_depth_usd=6_000_000.0,
+            protocol_cap_usd=250_000.0,
+            opportunity_id="ref_v3_peg_mint_redeem",
+        )
+        v4 = flm.evaluate_atomic_refi_and_loop(
+            operation="debt_refinance",
+            equity_usd=40_000.0,
+            collateral_usd=160_000.0,
+            debt_usd=120_000.0,
+            source_borrow_apr=0.12,
+            target_borrow_apr=0.045,
+            holding_horizon_days=90.0,
+            opportunity_id="ref_v4_atomic_refi_loop",
+        )
+        v5 = flm.evaluate_jit_liquidity_flash(
+            whale_swap_usd=800_000.0,
+            pool_fee_bp=30.0,
+            existing_active_liquidity_usd=200_000.0,
+            jit_liquidity_usd=1_800_000.0,
+            annual_volatility=0.40,
+            hedge_perp_leverage=20.0,
+            opportunity_id="ref_v5_jit_liquidity",
+        )
+        v6 = flm.evaluate_cross_domain_solver_flash(
+            fill_notional_usd=40_000.0,
+            gross_spread_bp=18.0,
+            daily_fill_count=25.0,
+            perp_leverage=5.0,
+            margin_safety_buffer_frac=0.35,
+            opportunity_id="ref_v6_cross_domain_solver",
+        )
+        all_cands = [v1, v2, v3, v4, v5, v6]
+        plan = flm.rank_flashloan_opportunities(
+            all_cands,
+            total_margin_budget_usd=100_000.0,
+            max_gas_budget_usd=500.0,
+            max_stress_loss_budget_usd=25_000.0,
+        )
+        selected_ids = {row.get("opportunity_id") for row in plan.get("selected_plan", []) if isinstance(row, dict)}
+        vec_rows = []
+        for cand in all_cands:
+            opp = cand.to_opportunity()
+            d = opp.to_dict()
+            prov_fee = getattr(cand, "provider_fee_bp", 0.0)
+            vec_rows.append({
+                "vector_id": d.get("vector"),
+                "label": _FLASH_VECTOR_LABELS.get(str(d.get("vector")), str(d.get("vector"))),
+                "opportunity_id": d.get("opportunity_id"),
+                "chain": d.get("chain"),
+                "provider": d.get("provider_name"),
+                "provider_fee_bp": prov_fee,
+                "flashloan_notional_usd": d.get("flashloan_notional_usd"),
+                "posted_margin_usd": d.get("required_margin_usd"),
+                "expected_net_profit_usd": d.get("expected_net_profit_usd"),
+                "daily_expected_net_profit_usd": d.get("daily_expected_net_profit_usd"),
+                "annualized_romc": d.get("annualized_romc"),
+                "channel": d.get("channel"),
+                "executable": bool(d.get("executable")),
+                "allocated": d.get("opportunity_id") in selected_ids,
+            })
+
+        # 8-Gate Safety Verifier: clean Balancer V3 0-bp reference route + adversarial control
+        borrow_usd = 25_000.0
+        x1, y1, f1 = 2_000_000.0, 1_000.0, 5.0
+        dy = fls.cpmm_amount_out(borrow_usd, x1, y1, f1)
+        x2, y2, f2 = 2_120_000.0, 1_000.0, 5.0
+        dx_out = fls.cpmm_amount_out(dy, y2, x2, f2)
+        toks = (
+            fls.TokenSecurityProfile(symbol="USDC", address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", chain="ethereum", decimals=6, is_mutable_proxy=True, proxy_whitelisted=True),
+            fls.TokenSecurityProfile(symbol="WETH", address="0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", chain="ethereum", decimals=18),
+        )
+
+        def _make_spec(bundle_id: str, channel: str, slip_frac: float, rev_prot: bool) -> Any:
+            h1 = fls.RouteHop(
+                hop_id="leg1_buy_weth", venue="balancer_v3", pool_type="cpmm",
+                token_in="USDC", token_out="WETH", amount_in=borrow_usd,
+                expected_amount_out=dy, min_amount_out=dy * (1.0 - slip_frac),
+                token_in_price_usd=1.0, token_out_price_usd=2_000.0, fee_bp=f1,
+                reserve_in=x1, reserve_out=y1,
+            )
+            h2 = fls.RouteHop(
+                hop_id="leg2_sell_weth", venue="sushiswap_v2", pool_type="cpmm",
+                token_in="WETH", token_out="USDC", amount_in=dy,
+                expected_amount_out=dx_out, min_amount_out=dx_out * (1.0 - slip_frac),
+                token_in_price_usd=2_000.0, token_out_price_usd=1.0, fee_bp=f2,
+                reserve_in=y2, reserve_out=x2,
+            )
+            return fls.FlashloanBundleSpec(
+                bundle_id=bundle_id, chain="ethereum", route_type="arb",
+                flashloan_provider="balancer_v3", borrow_token="USDC", borrow_amount_usd=borrow_usd,
+                execution_channel=channel, relay_name="flashbots_buildernet",
+                hops=(h1, h2), tokens=toks, base_gas_usd=12.0, l1_blob_fee_usd=0.0,
+                builder_tip_frac=0.20, pre_balance_usd=1_000.0, min_net_profit_usd=50.0,
+                revert_protection=rev_prot, onchain_profit_check=True, bundle_deadline_blocks=1,
+            )
+
+        clean_v = fls.verify_flashloan_bundle_preflight(_make_spec("balv3_atomic_arb_001", "private_bundle", 0.0, True))
+        adv_v = fls.verify_flashloan_bundle_preflight(_make_spec("adv_public_5pct_slip", "public_mempool", 0.05, False))
+
+        gates_rows = []
+        for g in clean_v.gates:
+            gates_rows.append({
+                "gate_number": int(g.gate_number),
+                "gate_name": str(g.gate_name),
+                "status": str(g.status),
+                "summary": str(g.summary),
+                "blocker_codes": list(g.blocker_codes),
+                "warning_codes": list(g.warning_codes),
+            })
+
+        ps = plan.get("portfolio_summary") if isinstance(plan.get("portfolio_summary"), dict) else {}
+        raw_built = {
+            "live_order_capable": False,
+            "live_execution_enabled": False,
+            "is_live_data": False,
+            "live_claims": False,
+            "vectors": vec_rows,
+            "allocator_summary": {
+                "total_candidates": ps.get("total_candidates"),
+                "executable_count": sum(1 for r in vec_rows if r["executable"]),
+                "allocated_count": ps.get("selected_count"),
+                "total_expected_net_profit_usd": ps.get("total_expected_net_profit_usd"),
+                "total_daily_expected_net_profit_usd": ps.get("total_daily_expected_net_profit_usd"),
+                "total_flashloan_notional_usd": ps.get("total_flashloan_notional_usd"),
+                "total_margin_allocated_usd": ps.get("total_margin_allocated_usd"),
+                "total_gas_allocated_usd": ps.get("total_gas_allocated_usd"),
+                "portfolio_capital_velocity_multiplier": ps.get("portfolio_capital_velocity_multiplier"),
+            },
+            "safety_verifier": {
+                "verifier_mode": str(clean_v.mode),
+                "bundle_id": str(clean_v.bundle_id),
+                "verdict": str(clean_v.verdict),
+                "approved_for_private_sim": bool(clean_v.approved_for_private_sim),
+                "gates_passed": sum(1 for g in clean_v.gates if g.status == "PASS"),
+                "gates_total": len(clean_v.gates),
+                "gates_blocked": sum(1 for g in clean_v.gates if g.status == "BLOCK"),
+                "gates_warned": sum(1 for g in clean_v.gates if g.status == "WARN"),
+                "expected_net_profit_usd": float(clean_v.expected_net_profit_usd),
+                "sandwich_extractable_usd": float(clean_v.sandwich_extractable_usd),
+                "max_worst_case_loss_usd": float(clean_v.max_worst_case_loss_usd),
+                "adversarial_control_blocked": (adv_v.verdict == "BLOCKED_UNSAFE"),
+                "adversarial_blocker_codes": list(adv_v.blocker_codes)[:6],
+                "gates": gates_rows,
+            },
+        }
+        norm = _normalize_flashloan_mev_suite(raw_built, source="flashloan_master_engine+safety_verifier")
+        if norm.get("available"):
+            with _SUITE_LOCK:
+                _FLASHLOAN_MEV_CACHE["fn_key"] = fn_key
+                _FLASHLOAN_MEV_CACHE["payload"] = norm
+        return json.loads(json.dumps(norm, allow_nan=False))
+    except Exception:
+        return _unavailable_flashloan_suite("COMPUTE_ERROR")
+
+
+def _parse_full_system_omnibus(sum_d: Dict[str, Any]) -> Dict[str, Any]:
+    """Strictly validate Mode 2 (82-Engine Full System Omnibus) from grand_main_summary.json."""
+    empty = {
+        "available": False,
+        "provenance_tier": "OFFLINE_FULL_SYSTEM_INFRA_MODEL",
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "total_sleeves": None,
+        "real_pc_sleeves_count": None,
+        "external_infra_sleeves_count": None,
+        "total_engines": None,
+        "flagship_separate_margin": {},
+        "flagship_separate_margin_070_haircut": {},
+        "flagship_separate_margin_2x_cost": {},
+        "separate_margin_max_prop_50v": {},
+        "prime_custody_dynamic_ratchet": {},
+        "prime_custody_max_prop_50v": {},
+        "hyperliquid_plus_hyperevm_ratchet": {},
+        "pillars": [],
+        "external_engines_roadmap": [],
+        "disclosure": (
+            "OFFLINE_FULL_SYSTEM_INFRA_MODEL: combines Real-PC sleeves with 16 calibrated external-infra engine models; "
+            "live_order_capable=False, is_live_data=False."
+        ),
+    }
+    raw = sum_d.get("full_system_omnibus_model")
+    if raw is None:
+        raw = sum_d.get("full_system_omnibus")
+    if not isinstance(raw, dict):
+        return empty
+    if raw.get("live_order_capable") is not False or raw.get("is_live_data") is True or raw.get("live_claims") is True:
+        return empty
+    try:
+        json.dumps(raw, allow_nan=False)
+    except (TypeError, ValueError):
+        return empty
+
+    def _pack_profile(obj: Any) -> Dict[str, Any]:
+        if not isinstance(obj, dict):
+            return {}
+        cagr_p = _v20_fnum(obj.get("cagr_pct"), 2, 1e6)
+        if cagr_p is None:
+            cagr_p = _v20_fnum_pct(obj.get("cagr"), 2)
+        dd_p = _v20_fnum(obj.get("max_drawdown_pct") if obj.get("max_drawdown_pct") is not None else obj.get("max_dd_pct"), 2, 1e4)
+        if dd_p is not None:
+            dd_p = abs(dd_p)
+        else:
+            dd_p = _v20_fnum_pct(obj.get("max_drawdown"), 2, abs_val=True)
+        return {
+            "profile": _v20_sval(obj.get("profile"), 64),
+            "venue_mode": _v20_sval(obj.get("venue_mode"), 64),
+            "eligible_sleeves": _v20_inum(obj.get("eligible_sleeves")),
+            "cagr_pct": cagr_p,
+            "sharpe": _v20_fnum(obj.get("sharpe"), 2, 1e3),
+            "ann_vol_pct": _v20_fnum(obj.get("ann_vol_pct"), 2, 1e4),
+            "max_dd_pct": dd_p,
+            "avg_enb": _v20_fnum(obj.get("avg_enb"), 2, 1e3),
+            "avg_gross_leverage": _v20_fnum(obj.get("avg_gross_leverage"), 2, 1e3),
+            "max_standalone_venue_margin_util_pct": _v20_fnum(obj.get("max_standalone_venue_margin_util_pct"), 2, 1e4),
+            "btc_beta": _v20_fnum(obj.get("btc_beta"), 3, 100.0),
+            "ending_nav_usd": _v20_dec_str(obj.get("ending_nav_usd")),
+            "net_pnl_usd": _v20_dec_str(obj.get("net_pnl_usd")),
+            "conservation_residual_usd": _v20_dec_str(obj.get("conservation_residual_usd")),
+            "exact_conservation_passed": obj.get("exact_conservation_passed") is True,
+        }
+
+    pil_rows: List[Dict[str, Any]] = []
+    pil_raw = raw.get("pillars")
+    pil_items = list(pil_raw.items()) if isinstance(pil_raw, dict) else ([(None, x) for x in pil_raw] if isinstance(pil_raw, list) else [])
+    for pk, pv in pil_items[:64]:
+        if not isinstance(pv, dict):
+            continue
+        pid = _v20_sval(pv.get("pillar_id") or pv.get("pillar") or pk, 64)
+        if not pid:
+            continue
+        pil_rows.append({
+            "pillar_id": pid,
+            "pnl_usd": _v20_dec_str(pv.get("pnl_usd") if pv.get("pnl_usd") is not None else pv.get("pnl_contribution_usd")),
+            "weight_share": _v20_fnum(pv.get("weight_share") if pv.get("weight_share") is not None else pv.get("avg_weight"), 4, 1e3),
+            "sleeve_count": _v20_inum(pv.get("sleeve_count")),
+        })
+    pil_rows.sort(key=lambda r: r["pillar_id"])
+
+    roadmap_out: List[Dict[str, Any]] = []
+    rm_raw = raw.get("external_engines_roadmap")
+    if isinstance(rm_raw, list):
+        for item in rm_raw[:32]:
+            if not isinstance(item, dict):
+                continue
+            sid = _v20_sval(item.get("sleeve_id"), 96)
+            if not sid:
+                continue
+            roadmap_out.append({
+                "sleeve_id": sid,
+                "engine_id": _v20_sval(item.get("engine_id"), 64),
+                "pillar": _v20_sval(item.get("pillar"), 64),
+                "hl_ecosystem": item.get("hl_ecosystem") is True,
+                "live_prerequisite": _v20_sval(item.get("live_prerequisite"), 160),
+                "provenance": _v20_sval(item.get("provenance"), 64) or "OFFLINE_INFRA_MODEL_PENDING_LIVE_FEED",
+            })
+
+    sep = _pack_profile(raw.get("flagship_separate_margin"))
+    hc = _pack_profile(raw.get("flagship_separate_margin_070_haircut"))
+    c2x = _pack_profile(raw.get("flagship_separate_margin_2x_cost"))
+    smax = _pack_profile(raw.get("separate_margin_max_prop_50v"))
+    pr_r = _pack_profile(raw.get("prime_custody_dynamic_ratchet"))
+    pr_m = _pack_profile(raw.get("prime_custody_max_prop_50v"))
+    hl_r = _pack_profile(raw.get("hyperliquid_plus_hyperevm_ratchet"))
+    avail = bool(sep.get("cagr_pct") is not None or pr_m.get("cagr_pct") is not None)
+
+    return {
+        "available": avail,
+        "provenance_tier": "OFFLINE_FULL_SYSTEM_INFRA_MODEL",
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "is_live_data": False,
+        "live_claims": False,
+        "total_sleeves": _v20_inum(raw.get("total_sleeves")),
+        "real_pc_sleeves_count": _v20_inum(raw.get("real_pc_sleeves_count")),
+        "external_infra_sleeves_count": _v20_inum(raw.get("external_infra_sleeves_count")),
+        "total_engines": _v20_inum(raw.get("total_engines")),
+        "flagship_separate_margin": sep,
+        "flagship_separate_margin_070_haircut": hc,
+        "flagship_separate_margin_2x_cost": c2x,
+        "separate_margin_max_prop_50v": smax,
+        "prime_custody_dynamic_ratchet": pr_r,
+        "prime_custody_max_prop_50v": pr_m,
+        "hyperliquid_plus_hyperevm_ratchet": hl_r,
+        "pillars": pil_rows,
+        "external_engines_roadmap": roadmap_out,
+        "disclosure": _v20_sval(raw.get("disclosure"), 400) or empty["disclosure"],
+    }
+
+
+def _parse_forward_paper_book(base: Path, fwd_d: Dict[str, Any], sum_d: Dict[str, Any]) -> Dict[str, Any]:
+    """Read live incremental $200k forward_paper_book from forward_shadow_latest.json / disk (never fabricated)."""
+    empty = {
+        "available": False,
+        "provenance_tier": "NOT_INITIALIZED",
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "starting_nav_usd": None,
+        "nav_usd": None,
+        "cumulative_pnl_usd": None,
+        "daily_pnl_usd": None,
+        "return_pct": None,
+        "max_dd_pct": None,
+        "ticks": None,
+        "positions_count": None,
+        "latest_bar_date": None,
+        "as_of_utc": None,
+        "exact_conservation": False,
+    }
+    raw = fwd_d.get("forward_paper_book")
+    if not isinstance(raw, dict):
+        raw = sum_d.get("forward_paper_book")
+    if not isinstance(raw, dict):
+        fpb_file = base / "state" / "paper" / "grand_main_stack" / "forward_paper_book.json"
+        if fpb_file.is_file():
+            try:
+                cand = json.loads(fpb_file.read_text(encoding="utf-8"), parse_constant=_v20_reject_nonfinite)
+                if isinstance(cand, dict) and cand.get("live_order_capable") is not True:
+                    raw = cand
+            except Exception:
+                raw = None
+    if not isinstance(raw, dict):
+        return empty
+    if raw.get("live_order_capable") is True:
+        return empty
+    nav_s = _v20_dec_str(raw.get("nav_usd") if raw.get("nav_usd") is not None else raw.get("current_nav_usd"))
+    start_s = _v20_dec_str(raw.get("starting_nav_usd") if raw.get("starting_nav_usd") is not None else raw.get("starting_capital_usd"))
+    cum_pnl_s = _v20_dec_str(raw.get("cumulative_pnl_usd") if raw.get("cumulative_pnl_usd") is not None else raw.get("pnl_usd"))
+    day_pnl_s = _v20_dec_str(raw.get("daily_pnl_usd") if raw.get("daily_pnl_usd") is not None else raw.get("last_tick_pnl_usd"))
+    if nav_s is None and cum_pnl_s is None:
+        return empty
+    ret_pct = _v20_fnum(raw.get("return_pct"), 2, 1e6)
+    if ret_pct is None and raw.get("return") is not None:
+        ret_pct = _v20_fnum_pct(raw.get("return"), 2)
+    dd_pct = _v20_fnum(raw.get("max_dd_pct") if raw.get("max_dd_pct") is not None else raw.get("max_drawdown_pct"), 2, 1e4)
+    if dd_pct is not None:
+        dd_pct = abs(dd_pct)
+    return {
+        "available": True,
+        "provenance_tier": "LIVE_FORWARD_ON_DISK_PAPER_BOOK",
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "starting_nav_usd": start_s,
+        "nav_usd": nav_s,
+        "cumulative_pnl_usd": cum_pnl_s,
+        "daily_pnl_usd": day_pnl_s,
+        "return_pct": ret_pct,
+        "max_dd_pct": dd_pct,
+        "ticks": _v20_inum(raw.get("ticks") if raw.get("ticks") is not None else raw.get("tick_count")),
+        "positions_count": _v20_inum(raw.get("positions_count") if raw.get("positions_count") is not None else raw.get("active_sleeves")),
+        "latest_bar_date": _v20_sval(raw.get("latest_bar_date"), 32) or _v20_sval(fwd_d.get("latest_bar_date"), 32),
+        "as_of_utc": _v20_sval(raw.get("as_of_utc"), 64) or _v20_sval(fwd_d.get("as_of_utc"), 64),
+        "exact_conservation": raw.get("exact_conservation") is True or raw.get("exact_conservation_passed") is True,
+    }
+
+
+def _parse_venue_freshness(fwd_d: Dict[str, Any], sum_d: Dict[str, Any]) -> Dict[str, Any]:
+    """Strictly validate Wave 21 per-venue feed freshness without fabricating timestamps."""
+    src = fwd_d.get("venue_freshness")
+    if not isinstance(src, (dict, list)):
+        src = sum_d.get("venue_freshness")
+    venues_out: List[Dict[str, Any]] = []
+    if isinstance(src, dict):
+        # Accept either {"venues": [...]} or {"hyperliquid": {...}, ...}
+        if isinstance(src.get("venues"), list):
+            items = [(None, x) for x in src["venues"]]
+        else:
+            items = [(k, v) for k, v in src.items() if isinstance(v, dict)]
+    elif isinstance(src, list):
+        items = [(None, x) for x in src]
+    else:
+        items = []
+
+    for vk, vv in items[:24]:
+        if not isinstance(vv, dict):
+            continue
+        vid = _v20_sval(vv.get("venue_id") or vv.get("venue") or vk, 64)
+        if not vid:
+            continue
+        age_h = _v20_fnum(vv.get("age_hours"), 2, 1e6)
+        age_s = _v20_fnum(vv.get("age_s"), 1, 1e9)
+        if age_h is None and age_s is not None:
+            age_h = round(age_s / 3600.0, 2)
+        fresh = vv.get("fresh") is True if "fresh" in vv else (age_h is not None and age_h <= 48.0)
+        venues_out.append({
+            "venue_id": vid,
+            "label": _v20_sval(vv.get("label"), 80) or vid.replace("_", " "),
+            "status": _v20_sval(vv.get("status"), 32) or ("FRESH" if fresh else "STALE"),
+            "fresh": fresh,
+            "age_hours": age_h,
+            "last_bar": _v20_sval(vv.get("last_bar") or vv.get("latest_bar_date") or vv.get("as_of_utc"), 64),
+        })
+    venues_out.sort(key=lambda r: r["venue_id"])
+    fresh_cnt = sum(1 for v in venues_out if v["fresh"])
+    return {
+        "available": len(venues_out) > 0,
+        "fresh_count": fresh_cnt,
+        "total_count": len(venues_out),
+        "all_fresh": len(venues_out) > 0 and fresh_cnt == len(venues_out),
+        "venues": venues_out,
+    }
+
+
+def _probe_disk_engine_freshness(paths: List[Path], now_ts: float) -> Dict[str, Any]:
+    """Read-only mtime probe of on-disk state files (returns relative freshness only, zero host paths)."""
+    newest_mtime: Optional[float] = None
+    found = False
+    for p in paths:
+        try:
+            if p.is_file():
+                found = True
+                mt = p.stat().st_mtime
+                if newest_mtime is None or mt > newest_mtime:
+                    newest_mtime = mt
+            elif p.is_dir():
+                for child in list(p.iterdir())[:40]:
+                    if child.is_file() and child.suffix in (".json", ".jsonl", ".csv", ".txt"):
+                        found = True
+                        mt = child.stat().st_mtime
+                        if newest_mtime is None or mt > newest_mtime:
+                            newest_mtime = mt
+        except OSError:
+            continue
+    if not found or newest_mtime is None:
+        return {"found": False, "age_s": None, "updated_utc": None}
+    age_s = max(0.0, round(now_ts - newest_mtime, 1))
+    upd = datetime.fromtimestamp(newest_mtime, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return {"found": True, "age_s": age_s, "updated_utc": upd}
+
+
+def _build_unified_engines_status(
+    base: Path,
+    fwd_d: Dict[str, Any],
+    sum_d: Dict[str, Any],
+    fpb: Dict[str, Any],
+    ts_suite: Dict[str, Any],
+    fl_suite: Dict[str, Any],
+    *,
+    fwd_active: bool,
+    sum_present: bool,
+    enabled: bool,
+) -> Dict[str, Any]:
+    """Build honest multi-engine live/paper/model status across all 8 unified APEX engines."""
+    now_ts = time.time()
+    ext_map: Dict[str, Dict[str, Any]] = {}
+    ext_src = fwd_d.get("unified_engines_status")
+    if not isinstance(ext_src, (dict, list)):
+        ext_src = sum_d.get("unified_engines_status")
+    if isinstance(ext_src, dict):
+        src_list = ext_src.get("engines") if isinstance(ext_src.get("engines"), list) else [{"id": k, **v} for k, v in ext_src.items() if isinstance(v, dict)]
+    elif isinstance(ext_src, list):
+        src_list = ext_src
+    else:
+        src_list = []
+    for row in src_list[:24]:
+        if isinstance(row, dict):
+            eid = _v20_sval(row.get("id") or row.get("engine_id"), 64)
+            if eid:
+                ext_map[eid] = row
+
+    def _from_ext_or_probe(eid: str, label: str, prov: str, probe_paths: List[Path], stale_s: float = 86400.0) -> Dict[str, Any]:
+        ov = ext_map.get(eid)
+        if isinstance(ov, dict):
+            st = _v20_sval(ov.get("status"), 48) or "UNKNOWN"
+            active = ov.get("active") is True or ov.get("running") is True or st.upper() in ("RUNNING", "ACTIVE", "FRESH", "OK", "READY")
+            age_s = _v20_fnum(ov.get("age_s"), 1, 1e9)
+            tone = "ok" if active else ("warn" if st.upper() in ("STALE", "PAUSED", "AWAITING_TICK") else "muted")
+            return {
+                "id": eid,
+                "label": label,
+                "provenance_tier": _v20_sval(ov.get("provenance_tier"), 64) or prov,
+                "status": st,
+                "tone": tone,
+                "active": active,
+                "live_order_capable": False,
+                "headline": _v20_sval(ov.get("headline"), 96) or st,
+                "detail": _v20_sval(ov.get("detail"), 160) or "",
+                "age_s": age_s,
+                "updated_utc": _v20_sval(ov.get("updated_utc") or ov.get("as_of_utc"), 64),
+            }
+        pr = _probe_disk_engine_freshness(probe_paths, now_ts)
+        if pr["found"]:
+            fresh = pr["age_s"] is not None and pr["age_s"] <= stale_s
+            return {
+                "id": eid,
+                "label": label,
+                "provenance_tier": prov,
+                "status": "ACTIVE_ON_DISK" if fresh else "STALE_ON_DISK",
+                "tone": "ok" if fresh else "warn",
+                "active": fresh,
+                "live_order_capable": False,
+                "headline": "Fresh on-disk state" if fresh else "State older than 24h",
+                "detail": "Read-only on-disk paper/demo heartbeat",
+                "age_s": pr["age_s"],
+                "updated_utc": pr["updated_utc"],
+            }
+        return {
+            "id": eid,
+            "label": label,
+            "provenance_tier": prov,
+            "status": "NOT_STARTED",
+            "tone": "muted",
+            "active": False,
+            "live_order_capable": False,
+            "headline": "No state on disk",
+            "detail": "Not running in this checkout yet",
+            "age_s": None,
+            "updated_utc": None,
+        }
+
+    # 1. Grand Main Paper Book
+    if fpb.get("available"):
+        gm_eng = {
+            "id": "grand_main_paper_book",
+            "label": "Grand Main Paper Book",
+            "provenance_tier": "LIVE_FORWARD_ON_DISK_PAPER_BOOK",
+            "status": "LIVE_PAPER_TICKING",
+            "tone": "ok",
+            "active": True,
+            "live_order_capable": False,
+            "headline": f"${fpb['nav_usd']} NAV" if fpb.get("nav_usd") else "Live Paper Book",
+            "detail": f"Tick #{fpb['ticks']}" if fpb.get("ticks") is not None else "Incremental paper shadow",
+            "age_s": None,
+            "updated_utc": fpb.get("as_of_utc"),
+        }
+    elif fwd_active:
+        gm_eng = {
+            "id": "grand_main_paper_book",
+            "label": "Grand Main Paper Book",
+            "provenance_tier": "LIVE_FORWARD_ON_DISK_SHADOW",
+            "status": "ACTIVE_SHADOW_TICK",
+            "tone": "ok",
+            "active": True,
+            "live_order_capable": False,
+            "headline": "Forward Shadow Active",
+            "detail": f"Bar {fwd_d.get('latest_bar_date') or 'latest'}",
+            "age_s": None,
+            "updated_utc": _v20_sval(fwd_d.get("as_of_utc"), 64),
+        }
+    elif sum_present:
+        gm_eng = {
+            "id": "grand_main_paper_book",
+            "label": "Grand Main Paper Book",
+            "provenance_tier": "OFFLINE_CERTIFICATION_PREVIEW",
+            "status": "AWAITING_TICK" if enabled else "STUDY_READY_SHADOW_OFF",
+            "tone": "info" if enabled else "warn",
+            "active": False,
+            "live_order_capable": False,
+            "headline": "Study Ready" if not enabled else "Enabled · Awaiting Tick",
+            "detail": "PAPER_SHADOW_ONLY · 0 real orders",
+            "age_s": None,
+            "updated_utc": None,
+        }
+    else:
+        gm_eng = {
+            "id": "grand_main_paper_book",
+            "label": "Grand Main Paper Book",
+            "provenance_tier": "NOT_INITIALIZED",
+            "status": "NOT_INITIALIZED",
+            "tone": "muted",
+            "active": False,
+            "live_order_capable": False,
+            "headline": "Not initialized",
+            "detail": "Run shadow tick to initialize",
+            "age_s": None,
+            "updated_utc": None,
+        }
+
+    # 2. 12-Pillar Total System
+    ts_hl = ts_suite.get("headline") if isinstance(ts_suite.get("headline"), dict) else {}
+    ts_avail = ts_suite.get("available") is True
+    ts_cagr = ts_hl.get("max_prop_50v_cagr_pct")
+    ts_eng = {
+        "id": "total_system_12pillar",
+        "label": "12-Pillar Total System",
+        "provenance_tier": "OFFLINE_CALIBRATED_12PILLAR_MODEL",
+        "status": "MODEL_READY" if ts_avail else (ts_suite.get("status") or "UNAVAILABLE"),
+        "tone": "info" if ts_avail else "warn",
+        "active": ts_avail,
+        "live_order_capable": False,
+        "headline": f"+{ts_cagr:.2f}% Max-Prop" if isinstance(ts_cagr, (int, float)) else (ts_suite.get("status") or "Warming"),
+        "detail": f"{ts_suite.get('pillar_count') or 12} pillars · 7/7 crises · offline model",
+        "age_s": None,
+        "updated_utc": None,
+    }
+
+    # 3. 6-Vector Flashloans & MEV
+    fl_sv = fl_suite.get("safety_verifier") if isinstance(fl_suite.get("safety_verifier"), dict) else {}
+    fl_avail = fl_suite.get("available") is True
+    fl_eng = {
+        "id": "flashloan_mev_suite",
+        "label": "6-Vector Flashloans & MEV",
+        "provenance_tier": "OFFLINE_DRY_RUN_PLAN_ONLY",
+        "status": "DRY_RUN_PLAN_ONLY" if fl_avail else "UNAVAILABLE",
+        "tone": "info" if fl_avail else "warn",
+        "active": fl_avail,
+        "live_order_capable": False,
+        "headline": f"{fl_suite.get('vectors_count', 0)} vectors · {fl_sv.get('gates_passed', 0)}/{fl_sv.get('gates_total', 8)} gates",
+        "detail": "DRY_RUN_PLAN_ONLY · 0 live broadcasts",
+        "age_s": None,
+        "updated_utc": None,
+    }
+
+    # 4-8. Live Testnet + On-Disk Paper Engines
+    tn_runner = "stack_combo"
+    try:
+        r_txt = base / "state" / "testnet" / "runner.txt"
+        if r_txt.is_file():
+            val = r_txt.read_text(encoding="utf-8").strip()
+            if val and _NAME.match(val):
+                tn_runner = val
+    except OSError:
+        pass
+    engines = [
+        gm_eng,
+        ts_eng,
+        fl_eng,
+        _from_ext_or_probe(
+            "hl_testnet_stack_core",
+            "Live HL Testnet (stack_core)",
+            "TESTNET_DEMO",
+            [base / "state" / "hl_core_exec" / tn_runner / "testnet", base / "state" / "hl_core_exec" / "stack_core" / "testnet", base / "state" / "testnet"],
+        ),
+        _from_ext_or_probe(
+            "hip3_twin_arb",
+            "HIP-3 Twin Arb (twin_exec)",
+            "LIVE_FORWARD_ON_DISK",
+            [base / "state" / "twin_exec"],
+        ),
+        _from_ext_or_probe(
+            "hl_outcomes_0bp",
+            "HL Outcomes (0bp)",
+            "LIVE_FORWARD_ON_DISK",
+            [base / "state" / "outcome_taker"],
+        ),
+        _from_ext_or_probe(
+            "whale_exit",
+            "Whale Exit",
+            "LIVE_FORWARD_ON_DISK",
+            [base / "state" / "whale_exit"],
+        ),
+        _from_ext_or_probe(
+            "crypto_paper_book",
+            "Crypto Paper Book",
+            "LIVE_FORWARD_ON_DISK",
+            [base / "state" / "crypto_book", base / "state" / "fund" / "crypto_book"],
+        ),
+    ]
+    return {
+        "active_count": sum(1 for e in engines if e["active"]),
+        "total_count": len(engines),
+        "engines": engines,
+    }
+
+
+def warm_frontier_v20_suites(root: Optional[Path] = None) -> Dict[str, Any]:
+    """Pre-warm deterministic v20 Total-System 12-Pillar & Flashloan/MEV suites once at server boot."""
+    base = Path(root) if root is not None else Path(".")
+    sum_p = base / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json"
+    sum_d: Dict[str, Any] = {}
+    if sum_p.is_file():
+        try:
+            obj = json.loads(sum_p.read_text(encoding="utf-8"), parse_constant=_v20_reject_nonfinite)
+            if isinstance(obj, dict) and obj.get("live_order_capable") is False:
+                sum_d = obj
+        except Exception:
+            sum_d = {}
+    fl = _build_flashloan_mev_suite(sum_d)
+    ts = _load_total_system_12pillar_suite(sum_d, wait_s=None)
+    return {"total_system_available": bool(ts.get("available")), "flashloan_available": bool(fl.get("available"))}
+
+
+def _load_grand_main_live_cockpit(
+    base: Path,
+    role: str = "owner",
+    *,
+    total_system_wait_s: Optional[float] = None,
+    fwd_preloaded: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Read-only loader for Wave 20/21 Grand All-Waves Combined Main Super-Stack + v20 Unified Suites.
+
+    Exposes 4 strictly provenance-separated, strictly RFC-8259-validated modes:
+      1. Mode 1 — flagship & hl_only + live incremental forward_paper_book + venue_freshness + unified_engines_status
+      2. Mode 2 — full_system_omnibus (82+ sleeves = Real-PC + 16 external infra engines, OFFLINE_FULL_SYSTEM_INFRA_MODEL)
+      3. Mode 3 — total_system_12pillar_suite (5 profiles up to MAX_PROP_50V +144.73% + 12 pillars, OFFLINE_CALIBRATED_12PILLAR_MODEL)
+      4. Mode 4 — flashloan_mev_suite (6 Flashloan/MEV vectors + 8-Gate Safety Verifier, DRY_RUN_PLAN_ONLY)
 
     Never fabricates missing state, never reads secrets, never imports live execution engines,
     strictly PAPER_SHADOW_ONLY (live_order_capable=False), and strictly RFC-8259 JSON safe (no NaN / Inf).
@@ -1137,7 +2379,13 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
             hl_active_cap = None
 
     fwd_raw: Optional[Dict[str, Any]] = None
-    if fwd_p.is_file():
+    if isinstance(fwd_preloaded, dict):
+        if (
+            fwd_preloaded.get("execution_mode") == "PAPER_SHADOW_ONLY"
+            and fwd_preloaded.get("live_order_capable") is False
+        ):
+            fwd_raw = fwd_preloaded
+    elif fwd_p.is_file():
         try:
             obj = _strict_loads(fwd_p.read_text(encoding="utf-8"))
             if (
@@ -1476,6 +2724,60 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
         oos_cagr_pct_val = _fnum_scaled(pwf.get("oos_cagr"), 100.0, 2)
     days_src = dr.get("sim_days") if dr.get("sim_days") is not None else dr.get("days")
 
+    # ---------------------------------------------------------------- v20.0.0 4-Mode Unified Provenance-Separated Suites
+    full_omnibus = _parse_full_system_omnibus(sum_d)
+    total_system_suite = _load_total_system_12pillar_suite(sum_d, wait_s=total_system_wait_s)
+    flashloan_suite = _build_flashloan_mev_suite(sum_d)
+    forward_paper_book = _parse_forward_paper_book(base, fwd_d, sum_d)
+    venue_freshness = _parse_venue_freshness(fwd_d, sum_d)
+    unified_engines_status = _build_unified_engines_status(
+        base,
+        fwd_d,
+        sum_d,
+        forward_paper_book,
+        total_system_suite,
+        flashloan_suite,
+        fwd_active=fwd_active,
+        sum_present=sum_present,
+        enabled=enabled,
+    )
+
+    hl_only_dd_pct = _fnum_scaled(hl_only_m.get("max_drawdown"), 100.0, 2, abs_val=True)
+    flagship_mode1 = {
+        "provenance_tier": "LIVE_FORWARD_ON_DISK_SHADOW" if fwd_active else ("REAL_PC_DATA_ONLY" if sum_present else "NOT_INITIALIZED"),
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "real_historical_market_data": _btrue(sum_d.get("real_historical_market_data")),
+        "cagr_pct": _fnum_scaled(fg_m.get("cagr"), 100.0, 2),
+        "sharpe": _fnum(fg_m.get("sharpe"), 2),
+        "max_dd_pct": _fnum_scaled(fg_m.get("max_drawdown"), 100.0, 2, abs_val=True),
+        "avg_enb": _fnum(fg_t.get("avg_enb"), 2),
+        "ending_nav_usd": _dec_str(fwd_sep.get("ending_nav_usd")) or _dec_str(fg_a.get("ending_nav_usd")),
+        "oos_cagr_pct": oos_cagr_pct_val,
+        "oos_sharpe": _fnum(pwf.get("oos_sharpe"), 2),
+        "dsr_320": _fnum(fg_m.get("dsr_320"), 4),
+        "cscv_pbo": _fnum(_as_dict(stat_val.get("cscv_pbo")).get("pbo"), 4),
+        "lookahead_passed": _btrue(lookahead_d.get("passed")),
+        "gross_leverage": _pick_fnum(fwd_sep.get("gross_leverage"), fg_t.get("avg_gross_leverage"), 3),
+        "regime": _sval(fwd_sep.get("regime"), 64) or _sval(fg_t.get("latest_regime"), 64),
+        "latest_bar_date": _sval(fwd_d.get("latest_bar_date"), 32) or _sval(dr.get("end"), 32),
+        "active_sleeves_count": len(sep_weights_list),
+    }
+    hl_only_mode1 = {
+        "provenance_tier": "LIVE_FORWARD_ON_DISK_SHADOW" if fwd_active else ("REAL_PC_DATA_ONLY" if sum_present else "NOT_INITIALIZED"),
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "real_historical_market_data": _btrue(sum_d.get("real_historical_market_data")),
+        "cagr_pct": _fnum_scaled(hl_only_m.get("cagr"), 100.0, 2),
+        "sharpe": _fnum(hl_only_m.get("sharpe"), 2),
+        "max_dd_pct": hl_only_dd_pct,
+        "eligible_sleeves": _inum(hl_only_sum.get("eligible_sleeves")),
+        "ending_nav_usd": _dec_str(fwd_hl.get("ending_nav_usd")) or _dec_str(_as_dict(hl_only_sum.get("decimal_nav_accounting")).get("ending_nav_usd")),
+        "gross_leverage": _fnum(fwd_hl.get("gross_leverage"), 3),
+        "active_sleeves_count": len(hl_weights_list),
+        "target_sleeves": hl_weights_list[:8],
+    }
+
     out: Dict[str, Any] = {
         "execution_mode": "PAPER_SHADOW_ONLY",
         "live_order_capable": False,
@@ -1544,14 +2846,25 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
         "aum_capacity": aum_out,
         "seven_crisis_stress": crisis_out,
         "sleeves_catalog": sleeves_out,
+        "flagship": flagship_mode1,
+        "hl_only": hl_only_mode1,
+        "forward_paper_book": forward_paper_book,
+        "venue_freshness": venue_freshness,
+        "unified_engines_status": unified_engines_status,
+        "full_system_omnibus": full_omnibus,
+        "total_system_12pillar_suite": total_system_suite,
+        "flashloan_mev_suite": flashloan_suite,
     }
     if is_owner and hl_active_cap is not None:
         out["owner_mainnet_cap_usd"] = hl_active_cap
+    if not is_owner:
+        out = _mask(out)
+    json.dumps(out, allow_nan=False)
     return out
 
 
 # ------------------------------------------------------------------------------------------------ Sprint 13: Flagship WOW Terminal read-only payloads
-def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.0) -> dict:
+def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.0, *, total_system_wait_s: Optional[float] = None) -> dict:
     """Read-only Visual Intelligence Cockpit payload (Venue Constellation, Regime DNA, 5-Second Brief, Workspaces, Glossary)."""
     from . import cockpit_data as CD
     from . import terminal_layouts as TL
@@ -1611,7 +2924,7 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
 
     ux = TL.build_terminal_ux_payload(role=norm_role)
     try:
-        gm_cockpit = _load_grand_main_live_cockpit(base, role=norm_role)
+        gm_cockpit = _load_grand_main_live_cockpit(base, role=norm_role, total_system_wait_s=total_system_wait_s)
     except Exception:
         gm_cockpit = {
             "execution_mode": "PAPER_SHADOW_ONLY",
@@ -1637,6 +2950,14 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
             "aum_capacity": {},
             "seven_crisis_stress": {},
             "sleeves_catalog": [],
+            "flagship": {"execution_mode": "PAPER_SHADOW_ONLY", "live_order_capable": False, "provenance_tier": "LOAD_ERROR"},
+            "hl_only": {"execution_mode": "PAPER_SHADOW_ONLY", "live_order_capable": False, "provenance_tier": "LOAD_ERROR"},
+            "forward_paper_book": {"available": False, "execution_mode": "PAPER_SHADOW_ONLY", "live_order_capable": False, "provenance_tier": "LOAD_ERROR"},
+            "venue_freshness": {"available": False, "fresh_count": 0, "total_count": 0, "all_fresh": False, "venues": []},
+            "unified_engines_status": {"active_count": 0, "total_count": 0, "engines": []},
+            "full_system_omnibus": _parse_full_system_omnibus({}),
+            "total_system_12pillar_suite": _unavailable_total_system_suite("LOAD_ERROR"),
+            "flashloan_mev_suite": _unavailable_flashloan_suite("LOAD_ERROR"),
         }
 
     snap = _cockpit_brief_snapshot(
@@ -1666,7 +2987,11 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
         "glossary": ux["glossary"],
         "alert_types": ux["alert_types"],
     }
-    if ttl_s > 0:
+    ts_warming = (
+        isinstance(gm_cockpit.get("total_system_12pillar_suite"), dict)
+        and gm_cockpit["total_system_12pillar_suite"].get("status") == "COMPUTING_CACHE"
+    )
+    if ttl_s > 0 and not ts_warming:
         _cache[key] = (now_t, res)
     return res
 

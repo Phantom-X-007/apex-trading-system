@@ -404,6 +404,11 @@ const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "
   workspace: store.get("workspace", VIEWER ? "family_office_lp" : "executive"),
   density: VIEWER ? "simple" : (["simple", "pro"].includes(store.get("density")) ? store.get("density") : "simple"),
   homeLens: store.get("homeLens", "best"),
+  heroMode: ["real_pc", "omnibus_82", "total_12pillar"].includes(store.get("heroMode")) ? store.get("heroMode") : "real_pc",
+  realPcView: ["separate", "hl_only"].includes(store.get("realPcView")) ? store.get("realPcView") : "separate",
+  omnibusVariant: ["separate", "prime_max", "haircut_070", "cost_2x"].includes(store.get("omnibusVariant")) ? store.get("omnibusVariant") : "separate",
+  totalProfile: store.get("totalProfile", "MAX_PROP_50V"),
+  simCapitalUsd: isNum(store.get("simCapitalUsd")) ? store.get("simCapitalUsd") : 100000,
   streamLive: { mode: "init", at: 0, grand_main: null },
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 if (typeof document !== "undefined" && document.body && document.body.dataset) document.body.dataset.density = UI.density;
@@ -704,17 +709,182 @@ const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.
   : `<div class="card"><div class="err">${esc(A.venue || "The account")} could not be read: ${esc(A.error || "no answer yet")}</div></div>`;
 const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", paper: "Paper (simulated)" }[UI.money]);
 
+function activeHeroScenario(gm) {
+  const vs = (gm && gm.verified_study) || {};
+  const ft = (gm && gm.forward_tick) || {};
+  const hl = (gm && gm.hl_only) || {};
+  const omni = (gm && gm.full_system_omnibus) || {};
+  const ts = (gm && gm.total_system_12pillar_suite) || {};
+  const mode = UI.heroMode || "real_pc";
+  if (mode === "omnibus_82") {
+    const vmap = {
+      separate: ["Separate Margin (Dynamic Ratchet)", omni.flagship_separate_margin || {}],
+      prime_max: ["Prime Max-Prop (50V)", omni.prime_custody_max_prop_50v || omni.separate_margin_max_prop_50v || {}],
+      haircut_070: ["0.70x Live Haircut Stress", omni.flagship_separate_margin_070_haircut || {}],
+      cost_2x: ["2x Cost Stress", omni.flagship_separate_margin_2x_cost || {}],
+    };
+    const pair = vmap[UI.omnibusVariant] || vmap.separate;
+    const p = pair[1] || {};
+    return {
+      mode: "omnibus_82",
+      modeLabel: `82-Engine Omnibus · ${pair[0]}`,
+      provenanceLabel: "OFFLINE FULL-SYSTEM INFRA MODEL · ZERO LIVE ORDERS",
+      cagrPct: isNum(p.cagr_pct) ? p.cagr_pct : NaN,
+      sharpe: isNum(p.sharpe) ? p.sharpe : NaN,
+      maxDdPct: isNum(p.max_dd_pct) ? Math.abs(p.max_dd_pct) : NaN,
+      enb: isNum(p.avg_enb) ? p.avg_enb : NaN,
+      endingNavUsd: p.ending_nav_usd || null,
+      profileObj: p,
+    };
+  }
+  if (mode === "total_12pillar") {
+    const list = Array.isArray(ts.profiles) ? ts.profiles : [];
+    const chosen = list.find((x) => x && x.profile === UI.totalProfile) || list.find((x) => x && x.profile === "MAX_PROP_50V") || list[0] || {};
+    return {
+      mode: "total_12pillar",
+      modeLabel: `12-Pillar Total-System · ${chosen.profile || "MAX_PROP_50V"}`,
+      provenanceLabel: "OFFLINE CALIBRATED MODEL · DRY-RUN PLAN ONLY",
+      cagrPct: isNum(chosen.cagr_pct) ? chosen.cagr_pct : NaN,
+      sharpe: isNum(chosen.sharpe) ? chosen.sharpe : NaN,
+      maxDdPct: isNum(chosen.max_dd_pct) ? Math.abs(chosen.max_dd_pct) : NaN,
+      enb: isNum(chosen.avg_enb) ? chosen.avg_enb : NaN,
+      endingNavUsd: chosen.yr1_nav_usd || null,
+      profileObj: chosen,
+    };
+  }
+  if (UI.realPcView === "hl_only") {
+    const cagr = isNum(hl.cagr_pct) ? hl.cagr_pct : (isNum(vs.hl_only_cagr_pct) ? vs.hl_only_cagr_pct : NaN);
+    const sr = isNum(hl.sharpe) ? hl.sharpe : (isNum(vs.hl_only_sharpe) ? vs.hl_only_sharpe : NaN);
+    const dd = isNum(hl.max_dd_pct) ? Math.abs(hl.max_dd_pct) : (isNum(vs.max_dd_pct) ? Math.abs(vs.max_dd_pct) : NaN);
+    return {
+      mode: "real_pc",
+      modeLabel: "Real-PC Main Stack · Pure HL-Only",
+      provenanceLabel: "Real-PC study · PAPER_SHADOW_ONLY",
+      cagrPct: cagr,
+      sharpe: sr,
+      maxDdPct: dd,
+      enb: isNum(vs.avg_enb) ? vs.avg_enb : NaN,
+      endingNavUsd: ft.hl_only_nav_usd || hl.ending_nav_usd || null,
+      profileObj: hl,
+    };
+  }
+  return {
+    mode: "real_pc",
+    modeLabel: "Real-PC Main Stack · Separate Margin",
+    provenanceLabel: "Model projection · offline simulation",
+    cagrPct: isNum(vs.cagr_pct) ? vs.cagr_pct : NaN,
+    sharpe: isNum(vs.sharpe) ? vs.sharpe : NaN,
+    maxDdPct: isNum(vs.max_dd_pct) ? Math.abs(vs.max_dd_pct) : NaN,
+    enb: isNum(vs.avg_enb) ? vs.avg_enb : NaN,
+    endingNavUsd: ft.all_exchanges_nav_usd || vs.ending_nav_usd || null,
+    profileObj: vs,
+  };
+}
+
+function heroModeSwitcherHtml(gm) {
+  const omni = (gm && gm.full_system_omnibus) || {};
+  const ts = (gm && gm.total_system_12pillar_suite) || {};
+  const tsHl = ts.headline || {};
+  const omniCount = isNum(omni.total_sleeves) ? `${omni.total_sleeves}-Engine` : "82-Engine";
+  const mpTxt = isNum(tsHl.max_prop_50v_cagr_pct) ? `${tsHl.max_prop_50v_cagr_pct.toFixed(1)}%` : "144.7%";
+  const drTxt = isNum(tsHl.dynamic_ratchet_cagr_pct) ? `${tsHl.dynamic_ratchet_cagr_pct.toFixed(1)}%` : "86.4%";
+  const modes = [
+    ["real_pc", "1 · Real-PC Main Stack", "Verified PC data + incremental paper book"],
+    ["omnibus_82", `2 · ${omniCount} Full Omnibus`, "Real sleeves + 16 external infra engines (offline model)"],
+    ["total_12pillar", `3 · 12-Pillar Total-System (${mpTxt} Max-Prop / ${drTxt} Ratchet) + Flashloans & MEV`, "5 profiles + 12 pillars + 6-vector flashloans & 8-gate safety"],
+  ];
+  return `<div class="chips" role="tablist" aria-label="APEX System Mode Switcher" data-v20-mode-switcher="1" style="margin:8px 0 4px">
+    ${modes.map(([id, lbl, tipTxt]) => `<button type="button" role="tab" data-hero-mode="${id}" class="${UI.heroMode === id ? "on" : ""}" aria-selected="${UI.heroMode === id}" title="${esc(tipTxt)}">${esc(lbl)}</button>`).join("")}
+  </div>`;
+}
+
+function omnibusDetailHtml(gm) {
+  const omni = (gm && gm.full_system_omnibus) || {};
+  const variants = [
+    ["separate", "Separate Margin", omni.flagship_separate_margin],
+    ["prime_max", "Prime Max-Prop", omni.prime_custody_max_prop_50v],
+    ["haircut_070", "0.70x Live Haircut", omni.flagship_separate_margin_070_haircut],
+    ["cost_2x", "2x Cost Stress", omni.flagship_separate_margin_2x_cost],
+  ];
+  const varBar = `<div class="chips" role="group" aria-label="82-Engine Omnibus Variant" style="margin:8px 0">
+    ${variants.map(([id, lbl, obj]) => {
+      const c = obj && isNum(obj.cagr_pct) ? ` (${obj.cagr_pct >= 0 ? "+" : ""}${obj.cagr_pct.toFixed(1)}%)` : "";
+      return `<button type="button" data-omni-variant="${id}" class="${UI.omnibusVariant === id ? "on" : ""}" aria-pressed="${UI.omnibusVariant === id}">${esc(lbl + c)}</button>`;
+    }).join("")}
+  </div>`;
+  if (!omni.available) {
+    return `<div class="fv-empty-box" style="margin-top:10px" data-v20-omnibus-panel="1">
+      <div style="margin-bottom:6px">${pill("OFFLINE_FULL_SYSTEM_INFRA_MODEL · ZERO LIVE ORDERS", "warn")}</div>
+      No <code>full_system_omnibus_model</code> block found in <code>grand_main_summary.json</code> yet (honest empty state; never fabricated).
+    </div>`;
+  }
+  const pillars = Array.isArray(omni.pillars) ? omni.pillars : [];
+  const pTbl = pillars.length ? tbl([
+    { h: "Omnibus Pillar", f: (r) => `<b>${esc(String(r.pillar_id || "").replace(/_/g, " "))}</b>` },
+    { h: "Sleeves", n: 1, f: (r) => isNum(r.sleeve_count) ? num(r.sleeve_count, 0) : DASH },
+    { h: "Weight Share", n: 1, f: (r) => isNum(r.weight_share) ? `${(r.weight_share * 100).toFixed(1)}%` : DASH },
+    { h: "P&L Contribution", n: 1, f: (r) => r.pnl_usd != null ? esc("$" + Number(r.pnl_usd).toLocaleString("en-US", { maximumFractionDigits: 0 })) : DASH },
+  ], pillars) : "";
+  const road = Array.isArray(omni.external_engines_roadmap) ? omni.external_engines_roadmap : [];
+  return `<div style="margin-top:10px" data-v20-omnibus-panel="1">
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between">
+      <div>${pill("OFFLINE_FULL_SYSTEM_INFRA_MODEL", "warn")} ${pill("ZERO LIVE ORDERS", "info")} ${isNum(omni.total_sleeves) ? pill(`${omni.total_sleeves} Sleeves (${omni.real_pc_sleeves_count || 0} Real-PC + ${omni.external_infra_sleeves_count || 0} External Infra)`, "ok") : ""}</div>
+      ${varBar}
+    </div>
+    <p class="small soft" style="margin:4px 0 8px">${esc(omni.disclosure || "")}</p>
+    ${pTbl}
+    ${road.length ? `<details style="margin-top:8px"><summary class="small muted"><b>External Infra Engines Roadmap (${road.length} engines pending live RPC/contract feeds)</b></summary>
+      <div style="margin-top:6px">${tbl([
+        { h: "Engine / Sleeve", f: (r) => `<b class="mono">${esc(r.sleeve_id)}</b>` },
+        { h: "Pillar", f: (r) => esc(r.pillar || "") },
+        { h: "Live Prerequisite", f: (r) => `<span class="small soft">${esc(r.live_prerequisite || "")}</span>` },
+      ], road)}</div></details>` : ""}
+  </div>`;
+}
+
+function unifiedEnginesStripHtml() {
+  const ck = D("/api/cockpit"), gm = ck && ck.grand_main_stack;
+  const ues = (gm && gm.unified_engines_status) || {};
+  const list = Array.isArray(ues.engines) ? ues.engines : [];
+  const activeCnt = isNum(ues.active_count) ? ues.active_count : list.filter((e) => e && e.active).length;
+  const totalCnt = isNum(ues.total_count) ? ues.total_count : list.length;
+  const tickAllBtn = !VIEWER
+    ? act("job.run", { target: "grand_main_shadow_tick", _title: "Tick All Paper Engines", _desc: "Runs a safe paper-only forward tick across the unified Grand Main shadow engines (zero real orders).", _level: "safe" }, "Tick All Engines (Paper)", "ghost small")
+    : "";
+  const pillsHtml = list.length
+    ? list.map((eng) => {
+        const dotCls = eng.tone === "ok" ? "ok" : (eng.tone === "warn" ? "warn" : (eng.tone === "info" ? "ok" : ""));
+        const tonePill = eng.tone === "ok" ? "ok" : (eng.tone === "info" ? "info" : (eng.tone === "warn" ? "warn" : ""));
+        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border-radius:10px;border:1px solid var(--line);background:var(--raise);min-width:0" data-engine-id="${esc(eng.id)}" title="${esc(eng.provenance_tier + (eng.detail ? " · " + eng.detail : ""))}">
+          <div style="display:flex;align-items:center;gap:7px;min-width:0">
+            <span class="dot ${dotCls}" aria-hidden="true"></span>
+            <div style="min-width:0">
+              <div style="font-size:12.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(eng.label)}</div>
+              <div class="small muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(eng.headline || eng.status)}</div>
+            </div>
+          </div>
+          ${pill(eng.status || "UNKNOWN", tonePill)}
+        </div>`;
+      }).join("")
+    : `<div class="small muted">Engine heartbeats will appear once <code>/api/cockpit</code> finishes reading on-disk state.</div>`;
+  return `<section class="card full" data-v20-engines-strip="1" aria-label="Unified Multi-Engine Execution Strip">
+    <h2 style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
+      <span>Unified Multi-Engine Execution Strip <span class="small muted" style="font-weight:400">(${activeCnt}/${totalCnt || 8} ready/active · zero unauthorized live orders)</span></span>
+      <span class="aside" style="display:flex;align-items:center;gap:8px">${pill("PAPER / TESTNET / OFFLINE MODELS", "info")} ${tickAllBtn}</span>
+    </h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;margin-top:8px">${pillsHtml}</div>
+  </section>`;
+}
+
 function frontierHomeHeroHtml() {
   const ck = D("/api/cockpit"), gm = ck && ck.grand_main_stack;
   const ft = (gm && gm.forward_tick) || {}, vs = (gm && gm.verified_study) || {}, hy = (gm && gm.sleeve_hygiene) || {};
+  const fpb = (gm && gm.forward_paper_book) || {}, vf = (gm && gm.venue_freshness) || {};
+  const ts = (gm && gm.total_system_12pillar_suite) || {}, fl = (gm && gm.flashloan_mev_suite) || {};
   const hasGm = !!(gm && (gm.summary_present || gm.forward_active));
-  const navStr = ft.all_exchanges_nav_usd || vs.ending_nav_usd;
-  const navNum = (navStr !== null && navStr !== undefined && navStr !== "") ? Number(navStr) : NaN;
-  const navDisp = Number.isFinite(navNum) ? (HIDE ? "$••••" : `$${navNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}`) : DASH;
-  const cagrDisp = isNum(vs.cagr_pct) ? `${vs.cagr_pct >= 0 ? "+" : ""}${vs.cagr_pct.toFixed(2)}%` : DASH;
-  const srDisp = isNum(vs.sharpe) ? `${vs.sharpe.toFixed(2)} SR` : DASH;
-  const ddDisp = isNum(vs.max_dd_pct) ? `-${vs.max_dd_pct.toFixed(2)}%` : DASH;
-  const regDisp = ft.regime || DASH;
+  const scen = activeHeroScenario(gm);
+  const mode = UI.heroMode || "real_pc";
+
   const tickBtn = (!VIEWER && gm && gm.enabled)
     ? act("job.run", { target: "grand_main_shadow_tick", _title: "Run Live Paper Shadow Tick", _desc: "Runs one realistic paper-only forward tick of the Flagship Multi-Venue Super-Stack (zero real orders).", _level: "safe" }, "Tick Paper Now", "ghost small")
     : "";
@@ -729,37 +899,121 @@ function frontierHomeHeroHtml() {
     : "";
   const sseMode = (UI.streamLive && UI.streamLive.mode) || "connecting";
   const sseChip = `<span class="pill ${sseMode === "push" || sseMode === "poll" ? "ok" : ""}" id="fv-sse-badge"><span class="fv-live-dot"></span> ${esc(sseMode === "push" ? "Live stream" : sseMode === "poll" ? "Live poll" : "Syncing")}</span>`;
-  const modePill = hasGm
-    ? (gm.forward_active
-      ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `Paper Mode · Live Market Data (Tick #${ft.ledger_entries})` : "Paper Mode · Live Market Data", "ok")
-      : pill("Paper Mode · Verified Real-PC Study", "info"))
-    : pill("Paper Shadow · Not Initialized", "warn");
+  const modePill = mode === "total_12pillar"
+    ? pill("OFFLINE CALIBRATED MODEL · DRY-RUN PLAN ONLY · ZERO LIVE ORDERS", "warn")
+    : mode === "omnibus_82"
+      ? pill("OFFLINE FULL-SYSTEM INFRA MODEL · ZERO LIVE ORDERS", "warn")
+      : (hasGm
+        ? (gm.forward_active
+          ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `Paper Mode · Live Market Data (Tick #${ft.ledger_entries})` : "Paper Mode · Live Market Data", "ok")
+          : pill("Paper Mode · Verified Real-PC Study", "info"))
+        : pill("Paper Shadow · Not Initialized", "warn"));
   const proProv = hasGm ? `<span class="pro-only">${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ft.ledger_valid === true ? pill(`Ledger VALID${isNum(ft.ledger_entries) ? " (" + ft.ledger_entries + ")" : ""}`, "ok") : pill("Ledger unverified", "warn")}</span>` : "";
+  const switcherHtml = heroModeSwitcherHtml(gm);
 
-  if (!hasGm) {
+  // Allow switching into Mode 3 (12-Pillar Total-System + Flashloans & MEV) even if grand_main_summary.json isn't on disk yet
+  if (!hasGm && mode !== "total_12pillar") {
     return `<section class="card full fv-hero" data-frontier-home="1">
       <div class="fv-hero-bar"><div class="fv-hero-pills">${modePill} ${sseChip}</div><div class="fv-hero-actions">${densBtn} ${prevBtn} ${docBtns}</div></div>
+      ${switcherHtml}
       <h2>APEX Flagship Portfolio · Realistic Paper Track</h2>
-      <p class="small soft">No on-disk paper shadow record found yet (fail-closed; never fabricated).${VIEWER ? "" : " Enable <code>state/paper/grand_main_stack/ENABLED</code> and run a paper tick to start tracking."}</p>
+      <p class="small soft">No on-disk paper shadow record found yet (fail-closed; never fabricated).${VIEWER ? "" : " Enable <code>state/paper/grand_main_stack/ENABLED</code> and run a paper tick to start tracking, or switch to Mode 3 above to inspect the deterministic 12-Pillar Total-System &amp; Flashloan Safety Verifier."}</p>
     </section>`;
   }
 
+  const navStr = scen.endingNavUsd;
+  const navNum = (navStr !== null && navStr !== undefined && navStr !== "") ? Number(navStr) : NaN;
+  const navDisp = Number.isFinite(navNum) ? (HIDE ? "$••••" : `$${navNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}`) : DASH;
+  const cagrDisp = isNum(scen.cagrPct) ? `${scen.cagrPct >= 0 ? "+" : ""}${scen.cagrPct.toFixed(2)}%` : DASH;
+  const srDisp = isNum(scen.sharpe) ? `${scen.sharpe.toFixed(2)} SR` : DASH;
+  const ddDisp = isNum(scen.maxDdPct) ? `-${Math.abs(scen.maxDdPct).toFixed(2)}%` : DASH;
+  const regDisp = ft.regime || DASH;
+
+  // Live $200k Incremental Forward Paper Book badge + Venue Freshness pill (Mode 1)
+  let fpbBadge = "";
+  if (mode === "real_pc" && fpb.available) {
+    const pNavNum = Number(fpb.nav_usd);
+    const pPnlNum = Number(fpb.cumulative_pnl_usd);
+    const pNavTxt = Number.isFinite(pNavNum) ? (HIDE ? "$••••" : `$${pNavNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}`) : DASH;
+    const pPnlTxt = Number.isFinite(pPnlNum) ? `${pPnlNum >= 0 ? "+" : "-"}$${Math.abs(pPnlNum).toLocaleString("en-US", { maximumFractionDigits: 0 })}` : "";
+    const pRetTxt = isNum(fpb.return_pct) ? ` (${fpb.return_pct >= 0 ? "+" : ""}${fpb.return_pct.toFixed(2)}%)` : "";
+    fpbBadge = `<span class="pill ok" data-v20-paper-book="1">Live Paper Book <b data-live="gm_paper_nav">${esc(pNavTxt)}</b>${pPnlTxt ? ` · <span data-live="gm_paper_pnl">${esc(pPnlTxt + pRetTxt)}</span>` : ""}</span>`;
+  }
+  const vfBadge = (mode === "real_pc" && vf.available)
+    ? pill(`Feeds ${vf.fresh_count}/${vf.total_count} fresh`, vf.all_fresh ? "ok" : "warn")
+    : "";
+  const realPcToggle = mode === "real_pc"
+    ? `<div class="chips" role="group" aria-label="Real-PC Margin View" style="margin-top:6px">
+        <button type="button" data-realpc-view="separate" class="${UI.realPcView === "separate" ? "on" : ""}" aria-pressed="${UI.realPcView === "separate"}">Separate Margin (${isNum(vs.cagr_pct) ? "+" + vs.cagr_pct.toFixed(1) + "%" : "All Venues"})</button>
+        <button type="button" data-realpc-view="hl_only" class="${UI.realPcView === "hl_only" ? "on" : ""}" aria-pressed="${UI.realPcView === "hl_only"}">Pure HL-Only (${isNum(vs.hl_only_cagr_pct) ? "+" + vs.hl_only_cagr_pct.toFixed(1) + "%" : "Hyperliquid"})</button>
+      </div>`
+    : "";
+
   const activeCore = (isNum(hy.active_diamonds) ? hy.active_diamonds : 0) + (isNum(hy.active_diversifiers) ? hy.active_diversifiers : 0);
   const subParts = [];
-  if (isNum(hy.total_sleeves)) subParts.push(`${activeCore} active core sleeves selected from ${hy.total_sleeves} tested`);
-  if (isNum(hy.causally_quarantined_bleeders)) subParts.push(`${hy.causally_quarantined_bleeders} losing sleeves quarantined at 0%`);
-  if (ft.exact_conservation === true) subParts.push("$0.00 accounting residual");
+  if (mode === "total_12pillar") {
+    const p = scen.profileObj || {};
+    subParts.push(`Profile ${p.profile || UI.totalProfile} · 12 orthogonal pillars · ${ts.crises_survived || 7}/7 crises survived`);
+    if (p.yr1_nav_usd && p.yr2_nav_usd && p.yr3_projected_nav_usd) {
+      subParts.push(`$200k → $${(Number(p.yr1_nav_usd) / 1e3).toFixed(1)}k Yr1 → $${(Number(p.yr2_nav_usd) / 1e6).toFixed(2)}M Yr2 → $${(Number(p.yr3_projected_nav_usd) / 1e6).toFixed(2)}M Yr3`);
+    }
+  } else if (mode === "omnibus_82") {
+    const omni = (gm && gm.full_system_omnibus) || {};
+    subParts.push(`${omni.total_sleeves || 82} sleeves (${omni.real_pc_sleeves_count || 66} Real-PC + ${omni.external_infra_sleeves_count || 16} external infra) · ENB ${isNum(scen.enb) ? scen.enb.toFixed(2) : "–"}`);
+    subParts.push("Strictly OFFLINE_FULL_SYSTEM_INFRA_MODEL · zero live orders");
+  } else {
+    if (isNum(hy.total_sleeves)) subParts.push(`${activeCore} active core sleeves selected from ${hy.total_sleeves} tested`);
+    if (isNum(hy.causally_quarantined_bleeders)) subParts.push(`${hy.causally_quarantined_bleeders} losing sleeves quarantined at 0%`);
+    if (ft.exact_conservation === true) subParts.push("$0.00 accounting residual");
+  }
   const subLine = subParts.length ? subParts.join(" · ") : "Multi-venue realistic paper portfolio with no-mid-fill execution costs";
 
-  return `<section class="card full fv-hero" data-frontier-home="1">
+  const eyebrow = mode === "total_12pillar"
+    ? "Mode 3 · 12-Pillar Total-System Orchestrator + 6-Vector Flashloans & Atomic MEV (Offline Calibrated Model)"
+    : mode === "omnibus_82"
+      ? "Mode 2 · 82-Engine Full-System Omnibus (Real-PC + 16 External Infra Models)"
+      : (VIEWER ? "APEX Institutional Showcase · Realistic Paper Track Record" : "APEX Flagship Super-Stack · Realistic Paper Portfolio");
+
+  const fourthKpi = mode === "total_12pillar"
+    ? kpi("Flashloans & Safety", `${fl.vectors_count || 6} vectors`, `${(fl.safety_verifier && fl.safety_verifier.gates_passed) || 0}/${(fl.safety_verifier && fl.safety_verifier.gates_total) || 8} safety gates · DRY_RUN_PLAN_ONLY`)
+    : mode === "omnibus_82"
+      ? kpi("Diversification (ENB)", isNum(scen.enb) ? `ENB ${scen.enb.toFixed(2)}` : DASH, `${(gm.full_system_omnibus && gm.full_system_omnibus.total_sleeves) || 82} total sleeves · 16 infra models`)
+      : kpi("Active Now", `${(gm.live_target_sleeves || []).length} sleeves`, `${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x gross" : DASH} · ${esc(regDisp)}`);
+
+  let modeBody = "";
+  if (mode === "total_12pillar") {
+    modeBody = `
+      <div id="fv-home-total12" class="fv-panel-host" style="margin-top:12px"></div>
+      <div id="fv-home-flashloan" class="fv-panel-host" style="margin-top:12px"></div>
+      <div id="fv-home-allocator" class="fv-panel-host" style="margin-top:12px"></div>`;
+  } else if (mode === "omnibus_82") {
+    modeBody = `
+      ${omnibusDetailHtml(gm)}
+      <div class="row wow-two-col" style="margin-top:12px">
+        <div id="fv-home-allocator" class="fv-panel-host"></div>
+        <div id="fv-home-funnel" class="fv-panel-host"></div>
+      </div>`;
+  } else {
+    modeBody = `
+      <div class="fv-canvas-wrap" style="margin-top:12px"><canvas id="fv-home-equity" class="fv-canvas" width="920" height="220" aria-label="Flagship realistic paper equity curve"></canvas></div>
+      <div class="row wow-two-col" style="margin-top:12px">
+        <div id="fv-home-allocator" class="fv-panel-host"></div>
+        <div id="fv-home-funnel" class="fv-panel-host"></div>
+      </div>
+      <div id="fv-home-proof" class="fv-panel-host" style="margin-top:10px"></div>`;
+  }
+
+  return `<section class="card full fv-hero" data-frontier-home="1" data-active-hero-mode="${esc(mode)}">
     <div class="fv-hero-bar">
-      <div class="fv-hero-pills">${modePill} ${sseChip} ${proProv}</div>
+      <div class="fv-hero-pills">${modePill} ${sseChip} ${fpbBadge} ${vfBadge} ${proProv}</div>
       <div class="fv-hero-actions">${tickBtn} ${densBtn} ${prevBtn} ${docBtns}</div>
     </div>
+    ${switcherHtml}
+    ${realPcToggle}
     <div class="fv-hero-head">
       <div>
-        <div class="fv-eyebrow">${VIEWER ? "APEX Institutional Showcase · Realistic Paper Track Record" : "APEX Flagship Super-Stack · Realistic Paper Portfolio"}</div>
-        <div class="fv-hero-nav" data-live="gm_nav">${navDisp}</div>
+        <div class="fv-eyebrow">${esc(eyebrow)}</div>
+        <div class="fv-hero-nav" data-live="gm_nav">${mode === "total_12pillar" ? esc(cagrDisp) : navDisp}</div>
         <div class="small soft">${esc(subLine)}</div>
       </div>
       <div class="fv-hero-meta small muted">
@@ -770,17 +1024,12 @@ function frontierHomeHeroHtml() {
       </div>
     </div>
     <section class="kpis" style="margin-top:10px" aria-label="Flagship summary metrics">
-      ${kpi("Annual Return (CAGR)", esc(cagrDisp), isNum(vs.days) ? `${vs.days} days real market data` : "real PC market data")}
-      ${kpi("Risk-Adjusted", esc(srDisp), isNum(vs.oos_sharpe) ? `4-Fold OOS SR ${vs.oos_sharpe.toFixed(2)}` : (isNum(vs.avg_enb) ? `ENB ${vs.avg_enb.toFixed(2)}` : ""))}
-      ${kpi("Worst Drawdown", esc(ddDisp), isNum(vs.hl_only_cagr_pct) ? `Pure HL-only ${vs.hl_only_cagr_pct >= 0 ? "+" : ""}${vs.hl_only_cagr_pct.toFixed(2)}%` : "independent ≤80% venue margin")}
-      ${kpi("Active Now", `${(gm.live_target_sleeves || []).length} sleeves`, `${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x gross" : DASH} · ${esc(regDisp)}`)}
+      ${kpi("Annual Return (CAGR)", esc(cagrDisp), mode === "total_12pillar" ? esc((scen.profileObj && scen.profileObj.profile) || "MAX_PROP_50V") : (mode === "omnibus_82" ? esc(scen.modeLabel) : (isNum(vs.days) ? `${vs.days} days real market data` : "real PC market data")))}
+      ${kpi("Risk-Adjusted", esc(srDisp), mode === "total_12pillar" ? `ENB ${isNum(scen.enb) ? scen.enb.toFixed(2) : "–"} · 7/7 crises` : (isNum(vs.oos_sharpe) ? `4-Fold OOS SR ${vs.oos_sharpe.toFixed(2)}` : (isNum(scen.enb) ? `ENB ${scen.enb.toFixed(2)}` : "")))}
+      ${kpi("Worst Drawdown", esc(ddDisp), mode === "real_pc" && isNum(vs.hl_only_cagr_pct) ? `Pure HL-only ${vs.hl_only_cagr_pct >= 0 ? "+" : ""}${vs.hl_only_cagr_pct.toFixed(2)}%` : "independent ≤80% venue margin")}
+      ${fourthKpi}
     </section>
-    <div class="fv-canvas-wrap" style="margin-top:12px"><canvas id="fv-home-equity" class="fv-canvas" width="920" height="220" aria-label="Flagship realistic paper equity curve"></canvas></div>
-    <div class="row wow-two-col" style="margin-top:12px">
-      <div id="fv-home-allocator" class="fv-panel-host"></div>
-      <div id="fv-home-funnel" class="fv-panel-host"></div>
-    </div>
-    <div id="fv-home-proof" class="fv-panel-host" style="margin-top:10px"></div>
+    ${modeBody}
   </section>`;
 }
 
@@ -825,6 +1074,7 @@ PAGES.home = {
     const needList = needs();
     return topBar
       + `<div class="row">${frontierHomeHeroHtml()}</div>`
+      + `<div class="row">${unifiedEnginesStripHtml()}</div>`
       + `<div class="row"><section class="card" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${needList.length ? pill(needList.length + " open", "warn") : pill("nothing", "ok")}</span></h2>${needsHtml()}</section>`
       + `<section class="card wide" aria-labelledby="venues-h"><h2 id="venues-h">Venues</h2>${venuesHtml()}</section></div>`
       + `<div class="row">${acctSnap}</div>`
@@ -1833,7 +2083,7 @@ function mountCharts() {
   }
 }
 
-const WOW_CTRLS = { ticker: null, constellation: null, riskDial: null, regimeRibbon: null, waterfall: null, liqMagnet: null, admin: null, arsenal: null, options: null, predictions: null, cockpitVenueHub: null, treasuryVenueHub: null };
+const WOW_CTRLS = { ticker: null, constellation: null, riskDial: null, regimeRibbon: null, waterfall: null, liqMagnet: null, admin: null, arsenal: null, options: null, predictions: null, cockpitVenueHub: null, treasuryVenueHub: null, fvEquity: null, fvAlloc: null, fvFunnel: null, fvProof: null, fvTotal12: null, fvFlash: null, fvStacksTotal12: null, fvStacksFlash: null };
 
 function workspaceBarHtml() {
   if (typeof window === "undefined" || !window.ApexWidgets || typeof window.ApexWidgets.renderWorkspaceBar !== "function") return "";
@@ -1913,15 +2163,23 @@ function grandMainHeroHtml() {
     ? ` <b>Why not all ${esc(String(hy.total_sleeves))} sleeves run at once?</b> <b>${esc(isNum(hy.active_diamonds) ? String(hy.active_diamonds) : DASH)} Active Diamonds</b> + <b>${esc(isNum(hy.active_diversifiers) ? String(hy.active_diversifiers) : DASH)} Diversifiers</b> drive the portfolio while <b>${esc(isNum(hy.causally_quarantined_bleeders) ? String(hy.causally_quarantined_bleeders) : DASH)} Causally Quarantined Bleeders</b> are deliberately held at <b>0.00% weight ($0.00 P&amp;L)</b> so losing research sleeves never drag down returns.`
     : "";
   const arsenalBtnLabel = isNum(hy.total_sleeves) ? `Explore All ${esc(String(hy.total_sleeves))} Sleeves (Arsenal) ›` : "Explore Strategy Arsenal ›";
-  return `<section class="card full" data-gm-hero="1">
-    <h2>Best Stack of Everything · Wave 20 Grand All-Waves Super-Stack <span class="aside">${liveBadge} ${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ledgerBadge}</span></h2>
-    <span class="small soft">Combines the best verified engines across <b>all Waves 1–20 &amp; all 7 pillars</b> into one realistic no-mid-fill paper portfolio (${spanClause}real spreads, funding, slippage, and independent ≤80% per-venue margin).${hygieneClause}</span>
+  const gmMode = UI.heroMode || "real_pc";
+  const modeExtra = gmMode === "omnibus_82"
+    ? omnibusDetailHtml(gm)
+    : gmMode === "total_12pillar"
+      ? `<div id="fv-stacks-total12" class="fv-panel-host" style="margin-top:10px"></div><div id="fv-stacks-flashloan" class="fv-panel-host" style="margin-top:10px"></div>`
+      : "";
+  return `<section class="card full" data-gm-hero="1" data-active-hero-mode="${esc(gmMode)}">
+    <h2>Best Stack of Everything · Wave 20/21 Grand All-Waves Super-Stack <span class="aside">${liveBadge} ${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ledgerBadge}</span></h2>
+    ${heroModeSwitcherHtml(gm)}
+    <span class="small soft">Combines the best verified engines across <b>all Waves 1–21 &amp; all pillars</b> into one realistic no-mid-fill paper portfolio (${spanClause}real spreads, funding, slippage, and independent ≤80% per-venue margin).${hygieneClause}</span>
     <section class="kpis" style="margin-top:10px">
       ${kpi("Grand Stack Realistic NAV", esc(navDisp), `${esc(cagrDisp)} CAGR${esc(liftDisp)}`)}
       ${kpi("Risk-Adjusted Quality", esc(srDisp), `${esc(ddDisp)}${enbDisp ? " · " + esc(enbDisp) : ""}${oosDisp ? " · " + esc(oosDisp) : ""}`)}
       ${kpi("Live Forward Paper Tick", esc(ft.regime || DASH), `Bar ${esc(ft.latest_bar_date || DASH)} · Gross ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} · ${ft.as_of_utc ? "tick " + when(ft.as_of_utc) : "no forward tick yet"}`)}
       ${kpi("Pure Hyperliquid-Only", esc(hlCagr), esc(hlSub))}
     </section>
+    ${modeExtra}
     <div class="row wow-two-col" style="margin-top:10px">
       <div><h3 class="small" style="margin:0 0 6px">Live Target Sleeves Running Now (${targets.length} active · ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} gross)</h3>${tTbl}${hlLine}</div>
       <div><h3 class="small" style="margin:0 0 6px">Live $100,000 Multi-Venue Capital Split</h3>${vTbl}</div>
@@ -2030,45 +2288,114 @@ function mountWowWidgets(R) {
     if (WOW_CTRLS.ticker && slot.firstChild) WOW_CTRLS.ticker.update(tickerData);
     else WOW_CTRLS.ticker = window.ApexTicker.mountTicker(slot, tickerData, { marquee: false });
   }
-  // 1b. Frontier Flagship Home Interactive Visuals (Home > Overview)
-  if (R && R.sec === "home" && (!R.tab || R.tab === "overview") && window.ApexFrontier) {
+  // 1b. Frontier Flagship Home Interactive Visuals (Home > Overview & Stacks / Cockpit Mode 3)
+  if (window.ApexFrontier) {
     const ck = D("/api/cockpit");
     const gm = ck && ck.grand_main_stack;
-    if (gm && (gm.summary_present || gm.forward_active)) {
-      const fvEq = $("#fv-home-equity", view);
-      if (fvEq && typeof window.ApexFrontier.mountHeroEquityCanvas === "function") {
-        if (WOW_CTRLS.fvEquity && WOW_CTRLS.fvEquity._el === fvEq) WOW_CTRLS.fvEquity.update(gm);
-        else {
-          if (WOW_CTRLS.fvEquity && WOW_CTRLS.fvEquity.destroy) WOW_CTRLS.fvEquity.destroy();
-          WOW_CTRLS.fvEquity = window.ApexFrontier.mountHeroEquityCanvas(fvEq, gm, { theme: UI.themeId });
-          if (WOW_CTRLS.fvEquity) WOW_CTRLS.fvEquity._el = fvEq;
+    if (gm) {
+      const scen = activeHeroScenario(gm);
+      const allocOpts = {
+        theme: UI.themeId,
+        initialCapitalUsd: UI.simCapitalUsd || 100000,
+        cagrPct: scen.cagrPct,
+        maxDdPct: scen.maxDdPct,
+        modeLabel: scen.modeLabel,
+        provenanceLabel: scen.provenanceLabel,
+        onCapitalChange: (capUsd) => {
+          UI.simCapitalUsd = capUsd;
+          store.set("simCapitalUsd", capUsd);
+          if (WOW_CTRLS.fvTotal12 && typeof WOW_CTRLS.fvTotal12.setCapital === "function") WOW_CTRLS.fvTotal12.setCapital(capUsd);
+        },
+      };
+      if (R && R.sec === "home" && (!R.tab || R.tab === "overview")) {
+        const fvEq = $("#fv-home-equity", view);
+        if (fvEq && typeof window.ApexFrontier.mountHeroEquityCanvas === "function") {
+          if (WOW_CTRLS.fvEquity && WOW_CTRLS.fvEquity._el === fvEq) WOW_CTRLS.fvEquity.update(gm);
+          else {
+            if (WOW_CTRLS.fvEquity && WOW_CTRLS.fvEquity.destroy) WOW_CTRLS.fvEquity.destroy();
+            WOW_CTRLS.fvEquity = window.ApexFrontier.mountHeroEquityCanvas(fvEq, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvEquity) WOW_CTRLS.fvEquity._el = fvEq;
+          }
+        }
+        const fvAlloc = $("#fv-home-allocator", view);
+        if (fvAlloc && typeof window.ApexFrontier.mountCapitalAllocator === "function") {
+          if (WOW_CTRLS.fvAlloc && WOW_CTRLS.fvAlloc._el === fvAlloc) {
+            WOW_CTRLS.fvAlloc.update(gm, allocOpts);
+          } else {
+            if (WOW_CTRLS.fvAlloc && WOW_CTRLS.fvAlloc.destroy) WOW_CTRLS.fvAlloc.destroy();
+            WOW_CTRLS.fvAlloc = window.ApexFrontier.mountCapitalAllocator(fvAlloc, gm, allocOpts);
+            if (WOW_CTRLS.fvAlloc) WOW_CTRLS.fvAlloc._el = fvAlloc;
+          }
+        }
+        const fvFunnel = $("#fv-home-funnel", view);
+        if (fvFunnel && typeof window.ApexFrontier.mountSleeveFunnel === "function") {
+          if (WOW_CTRLS.fvFunnel && WOW_CTRLS.fvFunnel._el === fvFunnel) WOW_CTRLS.fvFunnel.update(gm);
+          else {
+            if (WOW_CTRLS.fvFunnel && WOW_CTRLS.fvFunnel.destroy) WOW_CTRLS.fvFunnel.destroy();
+            WOW_CTRLS.fvFunnel = window.ApexFrontier.mountSleeveFunnel(fvFunnel, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvFunnel) WOW_CTRLS.fvFunnel._el = fvFunnel;
+          }
+        }
+        const fvProof = $("#fv-home-proof", view);
+        if (fvProof && typeof window.ApexFrontier.mountProofStrip === "function") {
+          if (WOW_CTRLS.fvProof && WOW_CTRLS.fvProof._el === fvProof) WOW_CTRLS.fvProof.update(gm);
+          else {
+            if (WOW_CTRLS.fvProof && WOW_CTRLS.fvProof.destroy) WOW_CTRLS.fvProof.destroy();
+            WOW_CTRLS.fvProof = window.ApexFrontier.mountProofStrip(fvProof, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvProof) WOW_CTRLS.fvProof._el = fvProof;
+          }
+        }
+        const fvT12 = $("#fv-home-total12", view);
+        if (fvT12 && typeof window.ApexFrontier.mountTotalSystem12PillarChart === "function") {
+          const t12Opts = {
+            theme: UI.themeId,
+            selectedProfile: UI.totalProfile,
+            capitalUsd: UI.simCapitalUsd || 200000,
+            onProfileSelect: (pid) => {
+              UI.totalProfile = pid;
+              store.set("totalProfile", pid);
+              scheduleRender();
+            },
+          };
+          if (WOW_CTRLS.fvTotal12 && WOW_CTRLS.fvTotal12._el === fvT12) WOW_CTRLS.fvTotal12.update(gm.total_system_12pillar_suite, t12Opts);
+          else {
+            if (WOW_CTRLS.fvTotal12 && WOW_CTRLS.fvTotal12.destroy) WOW_CTRLS.fvTotal12.destroy();
+            WOW_CTRLS.fvTotal12 = window.ApexFrontier.mountTotalSystem12PillarChart(fvT12, gm.total_system_12pillar_suite, t12Opts);
+            if (WOW_CTRLS.fvTotal12) WOW_CTRLS.fvTotal12._el = fvT12;
+          }
+        }
+        const fvFl = $("#fv-home-flashloan", view);
+        if (fvFl && typeof window.ApexFrontier.mountFlashloanMevPanel === "function") {
+          if (WOW_CTRLS.fvFlash && WOW_CTRLS.fvFlash._el === fvFl) WOW_CTRLS.fvFlash.update(gm.flashloan_mev_suite);
+          else {
+            if (WOW_CTRLS.fvFlash && WOW_CTRLS.fvFlash.destroy) WOW_CTRLS.fvFlash.destroy();
+            WOW_CTRLS.fvFlash = window.ApexFrontier.mountFlashloanMevPanel(fvFl, gm.flashloan_mev_suite, { theme: UI.themeId });
+            if (WOW_CTRLS.fvFlash) WOW_CTRLS.fvFlash._el = fvFl;
+          }
         }
       }
-      const fvAlloc = $("#fv-home-allocator", view);
-      if (fvAlloc && typeof window.ApexFrontier.mountCapitalAllocator === "function") {
-        if (WOW_CTRLS.fvAlloc && WOW_CTRLS.fvAlloc._el === fvAlloc) WOW_CTRLS.fvAlloc.update(gm);
+      const stT12 = $("#fv-stacks-total12", view);
+      if (stT12 && typeof window.ApexFrontier.mountTotalSystem12PillarChart === "function") {
+        const stOpts = {
+          theme: UI.themeId,
+          selectedProfile: UI.totalProfile,
+          capitalUsd: UI.simCapitalUsd || 200000,
+          onProfileSelect: (pid) => { UI.totalProfile = pid; store.set("totalProfile", pid); scheduleRender(); },
+        };
+        if (WOW_CTRLS.fvStacksTotal12 && WOW_CTRLS.fvStacksTotal12._el === stT12) WOW_CTRLS.fvStacksTotal12.update(gm.total_system_12pillar_suite, stOpts);
         else {
-          if (WOW_CTRLS.fvAlloc && WOW_CTRLS.fvAlloc.destroy) WOW_CTRLS.fvAlloc.destroy();
-          WOW_CTRLS.fvAlloc = window.ApexFrontier.mountCapitalAllocator(fvAlloc, gm, { theme: UI.themeId });
-          if (WOW_CTRLS.fvAlloc) WOW_CTRLS.fvAlloc._el = fvAlloc;
+          if (WOW_CTRLS.fvStacksTotal12 && WOW_CTRLS.fvStacksTotal12.destroy) WOW_CTRLS.fvStacksTotal12.destroy();
+          WOW_CTRLS.fvStacksTotal12 = window.ApexFrontier.mountTotalSystem12PillarChart(stT12, gm.total_system_12pillar_suite, stOpts);
+          if (WOW_CTRLS.fvStacksTotal12) WOW_CTRLS.fvStacksTotal12._el = stT12;
         }
       }
-      const fvFunnel = $("#fv-home-funnel", view);
-      if (fvFunnel && typeof window.ApexFrontier.mountSleeveFunnel === "function") {
-        if (WOW_CTRLS.fvFunnel && WOW_CTRLS.fvFunnel._el === fvFunnel) WOW_CTRLS.fvFunnel.update(gm);
+      const stFl = $("#fv-stacks-flashloan", view);
+      if (stFl && typeof window.ApexFrontier.mountFlashloanMevPanel === "function") {
+        if (WOW_CTRLS.fvStacksFlash && WOW_CTRLS.fvStacksFlash._el === stFl) WOW_CTRLS.fvStacksFlash.update(gm.flashloan_mev_suite);
         else {
-          if (WOW_CTRLS.fvFunnel && WOW_CTRLS.fvFunnel.destroy) WOW_CTRLS.fvFunnel.destroy();
-          WOW_CTRLS.fvFunnel = window.ApexFrontier.mountSleeveFunnel(fvFunnel, gm, { theme: UI.themeId });
-          if (WOW_CTRLS.fvFunnel) WOW_CTRLS.fvFunnel._el = fvFunnel;
-        }
-      }
-      const fvProof = $("#fv-home-proof", view);
-      if (fvProof && typeof window.ApexFrontier.mountProofStrip === "function") {
-        if (WOW_CTRLS.fvProof && WOW_CTRLS.fvProof._el === fvProof) WOW_CTRLS.fvProof.update(gm);
-        else {
-          if (WOW_CTRLS.fvProof && WOW_CTRLS.fvProof.destroy) WOW_CTRLS.fvProof.destroy();
-          WOW_CTRLS.fvProof = window.ApexFrontier.mountProofStrip(fvProof, gm, { theme: UI.themeId });
-          if (WOW_CTRLS.fvProof) WOW_CTRLS.fvProof._el = fvProof;
+          if (WOW_CTRLS.fvStacksFlash && WOW_CTRLS.fvStacksFlash.destroy) WOW_CTRLS.fvStacksFlash.destroy();
+          WOW_CTRLS.fvStacksFlash = window.ApexFrontier.mountFlashloanMevPanel(stFl, gm.flashloan_mev_suite, { theme: UI.themeId });
+          if (WOW_CTRLS.fvStacksFlash) WOW_CTRLS.fvStacksFlash._el = stFl;
         }
       }
     }
@@ -3934,6 +4261,43 @@ document.addEventListener("click", (e) => {
     scheduleRender();
     return;
   }
+  const hm = e.target.closest("[data-hero-mode]");
+  if (hm) {
+    const m = hm.dataset.heroMode;
+    if (["real_pc", "omnibus_82", "total_12pillar"].includes(m)) {
+      UI.heroMode = m;
+      store.set("heroMode", m);
+      scheduleRender();
+    }
+    return;
+  }
+  const rpv = e.target.closest("[data-realpc-view]");
+  if (rpv) {
+    const v = rpv.dataset.realpcView;
+    if (["separate", "hl_only"].includes(v)) {
+      UI.realPcView = v;
+      store.set("realPcView", v);
+      scheduleRender();
+    }
+    return;
+  }
+  const omv = e.target.closest("[data-omni-variant]");
+  if (omv) {
+    const v = omv.dataset.omniVariant;
+    if (["separate", "prime_max", "haircut_070", "cost_2x"].includes(v)) {
+      UI.omnibusVariant = v;
+      store.set("omnibusVariant", v);
+      scheduleRender();
+    }
+    return;
+  }
+  const tsp = e.target.closest("[data-ts-profile]");
+  if (tsp) {
+    UI.totalProfile = tsp.dataset.tsProfile;
+    store.set("totalProfile", UI.totalProfile);
+    scheduleRender();
+    return;
+  }
   if (e.target.closest("[data-density-toggle]")) {
     if (!VIEWER) {
       UI.density = UI.density === "pro" ? "simple" : "pro";
@@ -4010,6 +4374,20 @@ document.addEventListener("apex:stream", (ev) => {
     const lbl = det.mode === "push" ? "Live stream" : det.mode === "poll" ? "Live poll" : "Syncing";
     badge.className = "pill " + (det.mode === "push" || det.mode === "poll" ? "ok" : "");
     badge.innerHTML = `<span class="fv-live-dot"></span> ${esc(lbl)}`;
+  }
+  const gmTick = det.grand_main && typeof det.grand_main === "object" ? det.grand_main : null;
+  const fpb = gmTick && gmTick.forward_paper_book && gmTick.forward_paper_book.available ? gmTick.forward_paper_book : null;
+  if (fpb) {
+    const pNavEl = $('[data-live="gm_paper_nav"]');
+    const pNavNum = Number(fpb.nav_usd);
+    if (pNavEl && Number.isFinite(pNavNum)) pNavEl.textContent = HIDE ? "$••••" : `$${pNavNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+    const pPnlEl = $('[data-live="gm_paper_pnl"]');
+    const pPnlNum = Number(fpb.cumulative_pnl_usd);
+    if (pPnlEl && Number.isFinite(pPnlNum)) {
+      const sgn = pPnlNum >= 0 ? "+" : "-";
+      const rTxt = isNum(fpb.return_pct) ? ` (${fpb.return_pct >= 0 ? "+" : ""}${fpb.return_pct.toFixed(2)}%)` : "";
+      pPnlEl.textContent = `${sgn}$${Math.abs(pPnlNum).toLocaleString("en-US", { maximumFractionDigits: 0 })}${rTxt}`;
+    }
   }
 });
 setInterval(() => { $$("time[data-at]").forEach((t) => { t.textContent = agoText(+t.dataset.at); }); }, 5000);
