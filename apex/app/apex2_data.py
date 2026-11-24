@@ -1178,20 +1178,36 @@ def _normalize_total_system_12pillar_suite(raw: Any, *, source: str) -> Dict[str
         if cagr_pct is None:
             cagr_pct = _v20_fnum_pct(pv.get("cagr"), 2)
         sharpe = _v20_fnum(pv.get("net_sharpe") if pv.get("net_sharpe") is not None else pv.get("sharpe"), 2, 1e3)
-        max_dd_pct = _v20_fnum(pv.get("max_dd_pct"), 2, 1e4)
+        max_dd_pct = _v20_fnum(
+            pv.get("max_dd_pct") if pv.get("max_dd_pct") is not None else pv.get("max_drawdown_pct"),
+            2,
+            1e4,
+        )
         if max_dd_pct is not None:
             max_dd_pct = abs(max_dd_pct)
         else:
             max_dd_pct = _v20_fnum_pct(pv.get("max_drawdown"), 2, abs_val=True)
-        target_vol_pct = _v20_fnum(pv.get("target_vol_pct"), 1, 1e4)
+        target_vol_pct = _v20_fnum(
+            pv.get("target_vol_pct") if pv.get("target_vol_pct") is not None else pv.get("target_vol_ann_pct"),
+            1,
+            1e4,
+        )
         if target_vol_pct is None:
             target_vol_pct = _v20_fnum_pct(pv.get("target_vol_ann"), 1, abs_val=True)
-        worst_crisis_pct = _v20_fnum(pv.get("worst_crisis_dd_pct"), 2, 1e4)
+        worst_crisis_pct = _v20_fnum(
+            pv.get("worst_crisis_dd_pct") if pv.get("worst_crisis_dd_pct") is not None else pv.get("worst_crisis_drawdown_pct"),
+            2,
+            1e4,
+        )
         if worst_crisis_pct is not None:
             worst_crisis_pct = abs(worst_crisis_pct)
         else:
             worst_crisis_pct = _v20_fnum_pct(pv.get("worst_crisis_drawdown"), 2, abs_val=True)
-        margin_pct = _v20_fnum(pv.get("avg_margin_util_pct"), 2, 1e4)
+        margin_pct = _v20_fnum(
+            pv.get("avg_margin_util_pct") if pv.get("avg_margin_util_pct") is not None else pv.get("max_standalone_margin_util_pct"),
+            2,
+            1e4,
+        )
         if margin_pct is None:
             margin_pct = _v20_fnum_pct(pv.get("avg_margin_util"), 2, abs_val=True)
         prof_rows.append({
@@ -1900,30 +1916,66 @@ def _parse_forward_paper_book(base: Path, fwd_d: Dict[str, Any], sum_d: Dict[str
     if not isinstance(raw, dict):
         raw = sum_d.get("forward_paper_book")
     if not isinstance(raw, dict):
-        fpb_file = base / "state" / "paper" / "grand_main_stack" / "forward_paper_book.json"
-        if fpb_file.is_file():
-            try:
-                cand = json.loads(fpb_file.read_text(encoding="utf-8"), parse_constant=_v20_reject_nonfinite)
-                if isinstance(cand, dict) and cand.get("live_order_capable") is not True:
-                    raw = cand
-            except Exception:
-                raw = None
+        for fname in ("paper_book_state.json", "forward_paper_book.json"):
+            fpb_file = base / "state" / "paper" / "grand_main_stack" / fname
+            if fpb_file.is_file():
+                try:
+                    cand = json.loads(fpb_file.read_text(encoding="utf-8"), parse_constant=_v20_reject_nonfinite)
+                    if isinstance(cand, dict) and cand.get("live_order_capable") is not True:
+                        raw = cand
+                        break
+                except Exception:
+                    raw = None
     if not isinstance(raw, dict):
         return empty
     if raw.get("live_order_capable") is True:
         return empty
     nav_s = _v20_dec_str(raw.get("nav_usd") if raw.get("nav_usd") is not None else raw.get("current_nav_usd"))
     start_s = _v20_dec_str(raw.get("starting_nav_usd") if raw.get("starting_nav_usd") is not None else raw.get("starting_capital_usd"))
-    cum_pnl_s = _v20_dec_str(raw.get("cumulative_pnl_usd") if raw.get("cumulative_pnl_usd") is not None else raw.get("pnl_usd"))
-    day_pnl_s = _v20_dec_str(raw.get("daily_pnl_usd") if raw.get("daily_pnl_usd") is not None else raw.get("last_tick_pnl_usd"))
+    cum_pnl_raw = (
+        raw.get("cumulative_pnl_usd")
+        if raw.get("cumulative_pnl_usd") is not None
+        else (raw.get("cum_net_pnl_usd") if raw.get("cum_net_pnl_usd") is not None else raw.get("pnl_usd"))
+    )
+    cum_pnl_s = _v20_dec_str(cum_pnl_raw)
+    last_settle = raw.get("last_settlement") if isinstance(raw.get("last_settlement"), dict) else {}
+    day_pnl_raw = (
+        raw.get("daily_pnl_usd")
+        if raw.get("daily_pnl_usd") is not None
+        else (raw.get("last_tick_pnl_usd") if raw.get("last_tick_pnl_usd") is not None else last_settle.get("net_pnl_usd"))
+    )
+    day_pnl_s = _v20_dec_str(day_pnl_raw)
     if nav_s is None and cum_pnl_s is None:
         return empty
-    ret_pct = _v20_fnum(raw.get("return_pct"), 2, 1e6)
+    ret_pct = _v20_fnum(raw.get("return_pct") if raw.get("return_pct") is not None else raw.get("total_return_pct"), 2, 1e6)
     if ret_pct is None and raw.get("return") is not None:
         ret_pct = _v20_fnum_pct(raw.get("return"), 2)
+    if ret_pct is None and nav_s is not None and start_s is not None:
+        try:
+            sv = float(start_s)
+            if sv > 0.0:
+                ret_pct = round(((float(nav_s) - sv) / sv) * 100.0, 2)
+        except Exception:
+            ret_pct = None
     dd_pct = _v20_fnum(raw.get("max_dd_pct") if raw.get("max_dd_pct") is not None else raw.get("max_drawdown_pct"), 2, 1e4)
     if dd_pct is not None:
         dd_pct = abs(dd_pct)
+    else:
+        peak_s = _v20_dec_str(raw.get("peak_nav_usd"))
+        if peak_s is not None and nav_s is not None:
+            try:
+                pk = float(peak_s)
+                if pk > 0.0:
+                    dd_pct = round(max(0.0, (pk - float(nav_s)) / pk) * 100.0, 2)
+            except Exception:
+                dd_pct = None
+    ticks_raw = raw.get("ticks")
+    if ticks_raw is None:
+        ticks_raw = raw.get("tick_count")
+    if ticks_raw is None:
+        ticks_raw = raw.get("settled_bars")
+    if ticks_raw is None:
+        ticks_raw = raw.get("ledger_entries")
     return {
         "available": True,
         "provenance_tier": "LIVE_FORWARD_ON_DISK_PAPER_BOOK",
@@ -1935,9 +1987,9 @@ def _parse_forward_paper_book(base: Path, fwd_d: Dict[str, Any], sum_d: Dict[str
         "daily_pnl_usd": day_pnl_s,
         "return_pct": ret_pct,
         "max_dd_pct": dd_pct,
-        "ticks": _v20_inum(raw.get("ticks") if raw.get("ticks") is not None else raw.get("tick_count")),
+        "ticks": _v20_inum(ticks_raw),
         "positions_count": _v20_inum(raw.get("positions_count") if raw.get("positions_count") is not None else raw.get("active_sleeves")),
-        "latest_bar_date": _v20_sval(raw.get("latest_bar_date"), 32) or _v20_sval(fwd_d.get("latest_bar_date"), 32),
+        "latest_bar_date": _v20_sval(raw.get("latest_bar_date") or raw.get("last_settled_date"), 32) or _v20_sval(fwd_d.get("latest_bar_date"), 32),
         "as_of_utc": _v20_sval(raw.get("as_of_utc"), 64) or _v20_sval(fwd_d.get("as_of_utc"), 64),
         "exact_conservation": raw.get("exact_conservation") is True or raw.get("exact_conservation_passed") is True,
     }
