@@ -1418,19 +1418,31 @@ def _rebalance_venue_collateral_causal(
         raise ValueError(f"min_idle_floor must be finite >= 0: {idle_fl}")
     if not math.isfinite(hi) or hi <= 0.0 or hi > 1.0:
         raise ValueError(f"max_venue_share must be in (0, 1]: {hi}")
-    floors = {vb: max(idle_fl, float((min_required_shares or {}).get(vb, 0.0))) for vb in VENUE_BUCKETS}
-    caps = {vb: min(1.0, max(hi, floors[vb])) for vb in VENUE_BUCKETS}
-    if sum(floors.values()) > 1.0 + 1e-9:
-        raise ValueError(f"Infeasible collateral floors: sum(floors)={sum(floors.values()):.6f} > 1.0")
-    if sum(caps.values()) < 1.0 - 1e-9:
-        raise ValueError(f"Infeasible collateral caps: sum(caps)={sum(caps.values()):.6f} < 1.0")
+    floors: Dict[str, float] = {}
+    for vb in VENUE_BUCKETS:
+        req_v = float((min_required_shares or {}).get(vb, 0.0))
+        if not math.isfinite(req_v) or req_v < 0.0:
+            raise ValueError(f"Invalid min_required_shares for {vb}: {req_v}")
+        floors[vb] = max(idle_fl, req_v)
+    caps = {vb: hi for vb in VENUE_BUCKETS}
+    for vb in VENUE_BUCKETS:
+        if Decimal(repr(floors[vb])) > Decimal(repr(caps[vb])):
+            raise ValueError(
+                f"Infeasible collateral bounds for {vb}: floor {floors[vb]} > max_venue_share {caps[vb]}"
+            )
+    sum_fl_d = sum(Decimal(repr(floors[vb])) for vb in VENUE_BUCKETS)
+    sum_hi_d = sum(Decimal(repr(caps[vb])) for vb in VENUE_BUCKETS)
+    if sum_fl_d > Decimal("1"):
+        raise ValueError(f"Infeasible collateral floors: sum(floors)={sum_fl_d} > 1")
+    if sum_hi_d < Decimal("1"):
+        raise ValueError(f"Infeasible collateral caps: sum(caps)={sum_hi_d} < 1")
     blend = max(0.0, min(1.0, float(demand_blend)))
 
     if tot_d <= 1e-12:
         cur = {vb: float(current_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS}
         in_bounds = (
             abs(sum(cur.values()) - 1.0) <= 1e-12
-            and all(floors[vb] - 1e-12 <= cur[vb] <= caps[vb] + 1e-12 for vb in VENUE_BUCKETS)
+            and all(floors[vb] <= cur[vb] <= caps[vb] for vb in VENUE_BUCKETS)
         )
         if in_bounds:
             return cur, 0.0
@@ -1442,29 +1454,49 @@ def _rebalance_venue_collateral_causal(
         }
 
     shares = {vb: max(floors[vb], min(caps[vb], raw[vb])) for vb in VENUE_BUCKETS}
-    for _ in range(20):
+    for _ in range(64):
         s = sum(shares.values())
-        if abs(s - 1.0) <= 1e-12:
+        diff = s - 1.0
+        if abs(diff) <= 1e-15:
             break
-        if s > 1.0:
-            excess = s - 1.0
-            flex = [vb for vb in VENUE_BUCKETS if shares[vb] > floors[vb] + 1e-12]
+        if diff > 0.0:
+            flex = [vb for vb in VENUE_BUCKETS if shares[vb] > floors[vb]]
             if not flex:
                 break
             room = sum(shares[vb] - floors[vb] for vb in flex)
+            if room <= 0.0:
+                break
             for vb in flex:
-                shares[vb] = max(floors[vb], shares[vb] - excess * ((shares[vb] - floors[vb]) / max(1e-12, room)))
+                shares[vb] = max(floors[vb], shares[vb] - diff * ((shares[vb] - floors[vb]) / room))
         else:
-            shortfall = 1.0 - s
-            flex = [vb for vb in VENUE_BUCKETS if shares[vb] < caps[vb] - 1e-12]
+            shortfall = -diff
+            flex = [vb for vb in VENUE_BUCKETS if shares[vb] < caps[vb]]
             if not flex:
                 break
             room = sum(caps[vb] - shares[vb] for vb in flex)
+            if room <= 0.0:
+                break
             for vb in flex:
-                shares[vb] = min(caps[vb], shares[vb] + shortfall * ((caps[vb] - shares[vb]) / max(1e-12, room)))
-    s_fin = sum(shares.values())
-    if s_fin > 1e-12 and abs(s_fin - 1.0) > 1e-12:
-        shares = {vb: shares[vb] / s_fin for vb in VENUE_BUCKETS}
+                shares[vb] = min(caps[vb], shares[vb] + shortfall * ((caps[vb] - shares[vb]) / room))
+    # Absorb any final ULP residual strictly inside [floors, caps] (never re-divide past bounds)
+    rem_f = 1.0 - sum(shares.values())
+    if rem_f > 0.0:
+        for vb in sorted(VENUE_BUCKETS, key=lambda k: caps[k] - shares[k], reverse=True):
+            add = min(rem_f, caps[vb] - shares[vb])
+            if add > 0.0:
+                shares[vb] += add
+                rem_f -= add
+            if rem_f <= 0.0:
+                break
+    elif rem_f < 0.0:
+        need = -rem_f
+        for vb in sorted(VENUE_BUCKETS, key=lambda k: shares[k] - floors[k], reverse=True):
+            sub = min(need, shares[vb] - floors[vb])
+            if sub > 0.0:
+                shares[vb] -= sub
+                need -= sub
+            if need <= 0.0:
+                break
     shifted = 0.5 * sum(abs(shares[vb] - current_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS)
     return shares, shifted
 
@@ -1824,20 +1856,33 @@ def simulate_grand_main_stack(
             eff_idle = float(cfg.collateral_min_idle_floor)
             eff_hi = float(cfg.collateral_max_venue_share)
             eff_floors = {vb: max(eff_idle, float(carried_req.get(vb, 0.0))) for vb in VENUE_BUCKETS}
-            tot_fl = sum(eff_floors.values())
-            if tot_fl > 1.0 - 1e-9:
-                eff_floors = {vb: eff_floors[vb] * ((1.0 - 1e-6) / tot_fl) for vb in VENUE_BUCKETS}
-            eff_caps = {vb: min(1.0, max(eff_hi, eff_floors[vb])) for vb in VENUE_BUCKETS}
-            new_shares, _ = _rebalance_venue_collateral_causal(
-                target_scaled,
-                sleeve_map,
-                venue_shares,
-                min_required_shares=eff_floors,
-                min_idle_floor=eff_idle,
-                max_venue_share=eff_hi,
-                demand_blend=cfg.collateral_demand_blend,
+            eff_caps = {vb: eff_hi for vb in VENUE_BUCKETS}
+            eff_fl_ceil_sum = sum(
+                int((Decimal(repr(eff_floors[vb])) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+                for vb in VENUE_BUCKETS
             )
-            q_shares = _quantize_shares_sum_one(new_shares, floors=eff_floors, caps=eff_caps)
+            eff_bounds_feasible = (
+                eff_fl_ceil_sum <= 1_000_000
+                and all(
+                    int((Decimal(repr(eff_floors[vb])) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+                    <= int((Decimal(repr(eff_caps[vb])) * 1_000_000).to_integral_value(rounding=ROUND_FLOOR))
+                    for vb in VENUE_BUCKETS
+                )
+            )
+            if eff_bounds_feasible:
+                new_shares, _ = _rebalance_venue_collateral_causal(
+                    target_scaled,
+                    sleeve_map,
+                    venue_shares,
+                    min_required_shares=eff_floors,
+                    min_idle_floor=eff_idle,
+                    max_venue_share=eff_hi,
+                    demand_blend=cfg.collateral_demand_blend,
+                )
+                q_shares = _quantize_shares_sum_one(new_shares, floors=eff_floors, caps=eff_caps)
+            else:
+                # Fail-closed: carried stale positions make a collateral transfer infeasible; freeze existing venue shares
+                q_shares = dict(venue_shares)
             shifted_frac = 0.5 * sum(abs(q_shares[vb] - venue_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS)
             venue_shares = q_shares
             transfer_cost_frac = shifted_frac * (float(vspec["transfer_friction_bp"]) * cfg.cost_mult / 10_000.0)

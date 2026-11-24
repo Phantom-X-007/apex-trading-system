@@ -668,8 +668,8 @@ def test_codex_r1_w19_ablation_uses_legacy_50_50_blend_and_quarantined_zero_pnl(
         summary["wave20_profit_uncapping_ablation"]["wave19_legacy_constrained"]["ending_nav_usd"]
         == direct_w19["decimal_nav_accounting"]["ending_nav_usd"]
     )
-    # Match bfe2b0e1 baseline within $0.05 (bounded quantizer removes the 2-micro-unit cap overflow only)
-    assert abs(Decimal(direct_w19["decimal_nav_accounting"]["ending_nav_usd"]) - Decimal("264791.87")) <= Decimal("1.00")
+    # Exact match to bfe2b0e1 + bounded quantizer ($264,792.02; $0.15 delta from bfe2b0e1's 2-micro-unit cap overflow fix)
+    assert direct_w19["decimal_nav_accounting"]["ending_nav_usd"] == "264792.02"
 
     # Every CAUSALLY_QUARANTINED_BLEEDER must genuinely have 0 weight and $0.00 realized P&L
     for sdata in summary["flagship_grand_stack"]["sleeves"].values():
@@ -786,9 +786,22 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
     assert min(sh_20.values()) >= 0.005 - 1e-12
     assert abs(sum(sh_20.values()) - 1.0) <= 1e-12
 
-    # 2. Infeasible caps (two 0.49 caps -> sum 0.98 < 1.0) MUST raise ValueError (never silently relax to 0.50)
+    # 2. Infeasible caps/floors MUST raise ValueError (never silently raise caps or relax bounds)
     with pytest.raises(ValueError, match="Infeasible collateral caps"):
         GM._quantize_shares_sum_one({"a": 0.5, "b": 0.5}, caps={"a": 0.49, "b": 0.49})
+    with pytest.raises(ValueError, match="Infeasible collateral bounds"):
+        GM._rebalance_venue_collateral_causal(
+            {}, {}, skewed, min_required_shares={"hyperliquid_perp": 0.30}, min_idle_floor=0.005, max_venue_share=0.20
+        )
+    with pytest.raises(ValueError, match="Infeasible collateral floors"):
+        GM._rebalance_venue_collateral_causal(
+            {},
+            {},
+            skewed,
+            min_required_shares={vb: 0.1666667 for vb in GM.VENUE_BUCKETS},
+            min_idle_floor=0.005,
+            max_venue_share=0.75,
+        )
 
     # 3. Relative live path denied under empty validated_file_bytes snapshot
     live_dir = tmp_path / "data" / "hl" / "live" / "d1"
