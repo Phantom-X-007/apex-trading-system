@@ -1733,24 +1733,36 @@ function briefCardHtml(compact) {
 
 function grandMainHeroHtml() {
   const ck = D("/api/cockpit"), gm = ck && ck.grand_main_stack;
+  if (gm && gm.provenance_tier === "LOAD_ERROR") {
+    return `<section class="card full" data-gm-hero="1"><h2>Best Stack of Everything · Wave 20 Grand All-Waves Super-Stack <span class="aside">${pill("PAPER SHADOW · LOAD ERROR", "warn")}</span></h2>
+      <span class="small soft">Unable to read on-disk state under <code>state/paper/grand_main_stack/</code> (fail-closed; never fabricated).</span></section>`;
+  }
   if (!gm || (!gm.summary_present && !gm.forward_active)) {
     return `<section class="card full" data-gm-hero="1"><h2>Best Stack of Everything · Wave 20 Grand All-Waves Super-Stack <span class="aside">${pill("PAPER SHADOW · NOT INITIALIZED", "warn")}</span></h2>
       <span class="small soft">No on-disk state found under <code>state/paper/grand_main_stack/</code> yet (never fabricated). Enable <code>state/paper/grand_main_stack/ENABLED</code> and run <code>python -m apex.fund.grand_main_live_shadow</code> to start live realistic paper shadow ticks.</span></section>`;
   }
   const ft = gm.forward_tick || {}, vs = gm.verified_study || {}, hy = gm.sleeve_hygiene || {};
   const liveBadge = gm.forward_active
-    ? pill(`LIVE REALISTIC PAPER · Tick #${ft.ledger_entries || 1}`, "ok")
+    ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `LIVE REALISTIC PAPER · Tick #${ft.ledger_entries}` : "LIVE REALISTIC PAPER", "ok")
     : (gm.enabled ? pill("PAPER SHADOW ENABLED · AWAITING TICK", "warn") : pill("REAL-PC VERIFIED · SHADOW OFF", "warn"));
-  const ledgerBadge = ft.ledger_valid ? pill(`Ledger VALID (${ft.ledger_entries || 0})`, "ok") : pill("Ledger pending", "warn");
+  const ledgerBadge = ft.ledger_valid === true
+    ? pill(isNum(ft.ledger_entries) ? `Ledger VALID (${ft.ledger_entries})` : "Ledger VALID", "ok")
+    : pill("Ledger unverified", "warn");
   const navStr = ft.all_exchanges_nav_usd || vs.ending_nav_usd;
-  const navDisp = navStr ? `$${Number(navStr).toLocaleString("en-US", { maximumFractionDigits: 0 })}` : DASH;
+  const navNum = (navStr !== null && navStr !== undefined && navStr !== "") ? Number(navStr) : NaN;
+  const navDisp = Number.isFinite(navNum) ? `$${navNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}` : DASH;
   const cagrDisp = isNum(vs.cagr_pct) ? `${vs.cagr_pct >= 0 ? "+" : ""}${vs.cagr_pct.toFixed(2)}%` : DASH;
-  const liftDisp = isNum(vs.w20_cagr_delta_pp) ? `+${vs.w20_cagr_delta_pp.toFixed(2)} pp vs W19` : "real PC costs";
+  const liftDisp = isNum(vs.w20_cagr_delta_pp) ? ` · ${vs.w20_cagr_delta_pp >= 0 ? "+" : ""}${vs.w20_cagr_delta_pp.toFixed(2)} pp vs W19` : "";
   const srDisp = isNum(vs.sharpe) ? `SR ${vs.sharpe.toFixed(2)}` : DASH;
   const ddDisp = isNum(vs.max_dd_pct) ? `MaxDD -${vs.max_dd_pct.toFixed(2)}%` : DASH;
   const enbDisp = isNum(vs.avg_enb) ? `ENB ${vs.avg_enb.toFixed(2)}` : "";
-  const oosDisp = isNum(vs.oos_cagr_pct) ? `4-Fold OOS +${vs.oos_cagr_pct.toFixed(1)}%` : "";
+  const oosDisp = isNum(vs.oos_cagr_pct) ? `4-Fold OOS ${vs.oos_cagr_pct >= 0 ? "+" : ""}${vs.oos_cagr_pct.toFixed(1)}%` : "";
   const hlCagr = isNum(vs.hl_only_cagr_pct) ? `${vs.hl_only_cagr_pct >= 0 ? "+" : ""}${vs.hl_only_cagr_pct.toFixed(2)}%` : DASH;
+  const hlNavNum = (ft.hl_only_nav_usd !== null && ft.hl_only_nav_usd !== undefined && ft.hl_only_nav_usd !== "") ? Number(ft.hl_only_nav_usd) : NaN;
+  const hlSubParts = [];
+  if (isNum(vs.hl_only_eligible_sleeves)) hlSubParts.push(`${vs.hl_only_eligible_sleeves} HL sleeves · 0 Binance`);
+  if (Number.isFinite(hlNavNum)) hlSubParts.push(`NAV $${hlNavNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}`);
+  const hlSub = hlSubParts.length ? hlSubParts.join(" · ") : "Pure Hyperliquid paper book";
   const targets = Array.isArray(gm.live_target_sleeves) ? gm.live_target_sleeves : [];
   const hlTargets = Array.isArray(gm.hl_only_target_sleeves) ? gm.hl_only_target_sleeves : [];
   const venues = Array.isArray(gm.venue_split_100k) ? gm.venue_split_100k : [];
@@ -1763,25 +1775,32 @@ function grandMainHeroHtml() {
     { h: "Venue Bucket (Zero Cross-Netting)", f: (r) => `<b>${esc(r.label)}</b>` },
     { h: "Share", n: 1, f: (r) => `${num(r.share_pct, 2)}%` },
     { h: "$100k Slice", n: 1, f: (r) => `<b>${money(r.usd_at_100k, 0)}</b>` },
-    { h: "Execution", f: (r) => pill(r.execution_status, String(r.execution_status || "").includes("LIVE") || String(r.execution_status || "").includes("UNIFIED") ? "ok" : "") },
+    { h: "Execution", f: (r) => pill(r.execution_status, "") },
   ], venues, { empty: "Venue split unavailable." });
   const hlLine = hlTargets.length
     ? `<div class="small muted" style="margin-top:6px"><b>Pure Hyperliquid-Only live targets (${hlTargets.length}):</b> ${hlTargets.map((x) => `<span class="mono">${esc(x.sleeve_id)}</span> (${num(x.weight, 2)}x)`).join(" · ")}</div>`
     : "";
+  const dateStart = vs.date_start || "";
+  const dateEnd = ft.latest_bar_date || vs.date_end || "";
+  const spanClause = (dateStart || dateEnd) ? `${esc(dateStart || DASH)}–${esc(dateEnd || DASH)}, ` : "";
+  const hygieneClause = isNum(hy.total_sleeves)
+    ? ` <b>Why not all ${esc(String(hy.total_sleeves))} sleeves run at once?</b> <b>${esc(isNum(hy.active_diamonds) ? String(hy.active_diamonds) : DASH)} Active Diamonds</b> + <b>${esc(isNum(hy.active_diversifiers) ? String(hy.active_diversifiers) : DASH)} Diversifiers</b> drive the portfolio while <b>${esc(isNum(hy.causally_quarantined_bleeders) ? String(hy.causally_quarantined_bleeders) : DASH)} Causally Quarantined Bleeders</b> are deliberately held at <b>0.00% weight ($0.00 P&amp;L)</b> so losing research sleeves never drag down returns.`
+    : "";
+  const arsenalBtnLabel = isNum(hy.total_sleeves) ? `Explore All ${esc(String(hy.total_sleeves))} Sleeves (Arsenal) ›` : "Explore Strategy Arsenal ›";
   return `<section class="card full" data-gm-hero="1">
     <h2>Best Stack of Everything · Wave 20 Grand All-Waves Super-Stack <span class="aside">${liveBadge} ${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ledgerBadge}</span></h2>
-    <span class="small soft">Combines the best verified engines across <b>all Waves 1–20 &amp; all 7 pillars</b> into one realistic no-mid-fill paper portfolio (${esc(vs.date_start || "2024")}–${esc(ft.latest_bar_date || vs.date_end || "now")}, real spreads, funding, slippage, and independent ≤80% per-venue margin). <b>Why not all ${esc(String(hy.total_sleeves || 73))} sleeves run at once?</b> <b>${esc(String(hy.active_diamonds || 0))} Active Diamonds</b> + <b>${esc(String(hy.active_diversifiers || 0))} Diversifiers</b> drive the portfolio while <b>${esc(String(hy.causally_quarantined_bleeders || 0))} Causally Quarantined Bleeders</b> are deliberately held at <b>0.00% weight ($0.00 P&amp;L)</b> so losing research sleeves never drag down returns.</span>
+    <span class="small soft">Combines the best verified engines across <b>all Waves 1–20 &amp; all 7 pillars</b> into one realistic no-mid-fill paper portfolio (${spanClause}real spreads, funding, slippage, and independent ≤80% per-venue margin).${hygieneClause}</span>
     <section class="kpis" style="margin-top:10px">
-      ${kpi("Grand Stack Realistic NAV", esc(navDisp), `${esc(cagrDisp)} CAGR · ${esc(liftDisp)}`)}
+      ${kpi("Grand Stack Realistic NAV", esc(navDisp), `${esc(cagrDisp)} CAGR${esc(liftDisp)}`)}
       ${kpi("Risk-Adjusted Quality", esc(srDisp), `${esc(ddDisp)}${enbDisp ? " · " + esc(enbDisp) : ""}${oosDisp ? " · " + esc(oosDisp) : ""}`)}
-      ${kpi("Live Forward Paper Tick", esc(ft.regime || "TREND"), `Bar ${esc(ft.latest_bar_date || "–")} · Gross ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} · ${ft.as_of_utc ? "tick " + when(ft.as_of_utc) : "real-PC study"}`)}
-      ${kpi("Pure Hyperliquid-Only", esc(hlCagr), `${vs.hl_only_eligible_sleeves || 0} HL sleeves · 0 Binance · ${ft.hl_only_nav_usd ? "NAV $" + Number(ft.hl_only_nav_usd).toLocaleString("en-US", { maximumFractionDigits: 0 }) : "native PAXG Gold"}`)}
+      ${kpi("Live Forward Paper Tick", esc(ft.regime || DASH), `Bar ${esc(ft.latest_bar_date || DASH)} · Gross ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} · ${ft.as_of_utc ? "tick " + when(ft.as_of_utc) : "no forward tick yet"}`)}
+      ${kpi("Pure Hyperliquid-Only", esc(hlCagr), esc(hlSub))}
     </section>
     <div class="row wow-two-col" style="margin-top:10px">
       <div><h3 class="small" style="margin:0 0 6px">Live Target Sleeves Running Now (${targets.length} active · ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} gross)</h3>${tTbl}${hlLine}</div>
       <div><h3 class="small" style="margin:0 0 6px">Live $100,000 Multi-Venue Capital Split</h3>${vTbl}</div>
     </div>
-    <div class="toolbar" style="margin-top:10px"><a class="button ghost small" href="#/strategies/arsenal">Explore All 73 Sleeves (Arsenal) ›</a> <a class="button ghost small" href="#/strategies/predictions">Attribution &amp; Live Predictions ›</a> <a class="button ghost small" href="#/treasury/venues">4-Layer Venue Hub ›</a> <a class="button ghost small" href="#/treasury/golive">Go Live Setup ›</a></div>
+    <div class="toolbar" style="margin-top:10px"><a class="button ghost small" href="#/strategies/arsenal">${arsenalBtnLabel}</a> <a class="button ghost small" href="#/strategies/predictions">Attribution &amp; Live Predictions ›</a> <a class="button ghost small" href="#/treasury/venues">4-Layer Venue Hub ›</a> <a class="button ghost small" href="#/treasury/golive">Go Live Setup ›</a></div>
   </section>`;
 }
 

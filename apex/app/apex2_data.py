@@ -25,8 +25,9 @@ import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 LIQ = Path("state/mainnet/liq_watch.json")
 SHADOW = Path("state/fund/hl_shadow")
@@ -964,47 +965,115 @@ def tearsheet_html(root: Optional[Path] = None) -> str:
     )
 
 
-def _load_grand_main_live_cockpit(base: Path) -> Dict[str, Any]:
+def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, Any]:
     """Read-only loader for Wave 20 Grand All-Waves Combined Main Super-Stack (summary + live forward shadow).
 
-    Never fabricates missing state, never reads secrets, strictly PAPER_SHADOW_ONLY (live_order_capable=False),
-    and strictly RFC-8259 JSON safe (no NaN / Inf).
+    Never fabricates missing state, never reads secrets, never imports live execution engines,
+    strictly PAPER_SHADOW_ONLY (live_order_capable=False), and strictly RFC-8259 JSON safe (no NaN / Inf).
     """
     gm_dir = base / "state" / "paper" / "grand_main_stack"
     enabled = (gm_dir / "ENABLED").is_file()
     fwd_p = gm_dir / "forward_shadow_latest.json"
     sum_p = gm_dir / "grand_main_summary.json"
     cfg_p = base / "state" / "mainnet" / "config.json"
+    mainnet_armed = (base / "state" / "mainnet" / "ARMED").is_file()
+    is_owner = str(role or "").lower() not in ("viewer", "lp", "read_only", "readonly")
+
+    def _reject_nonfinite(tok: str) -> None:
+        raise ValueError(f"Non-finite JSON constant: {tok}")
+
+    def _strict_loads(text: str) -> Any:
+        return json.loads(text, parse_constant=_reject_nonfinite)
+
+    def _as_dict(v: Any) -> Dict[str, Any]:
+        return v if isinstance(v, dict) else {}
 
     def _fnum(v: Any, nd: int = 4) -> Optional[float]:
-        if isinstance(v, bool) or v is None:
+        if isinstance(v, bool) or v is None or not isinstance(v, (int, float, str)):
             return None
         try:
             x = float(v)
         except (TypeError, ValueError):
             return None
-        return round(x, nd) if math.isfinite(x) else None
+        if not math.isfinite(x):
+            return None
+        r = round(x, nd)
+        return 0.0 if r == 0.0 else r
 
-    hl_active_cap = 5_000.0
-    if cfg_p.is_file():
+    def _fnum_scaled(v: Any, scale: float = 100.0, nd: int = 2, abs_val: bool = False) -> Optional[float]:
+        x = _fnum(v, 12)
+        if x is None:
+            return None
+        if abs_val:
+            x = abs(x)
+        y = x * scale
+        if not math.isfinite(y):
+            return None
+        r = round(y, nd)
+        return 0.0 if r == 0.0 else r
+
+    def _pick_fnum(a: Any, b: Any, nd: int = 3) -> Optional[float]:
+        va = _fnum(a, nd)
+        return va if va is not None else _fnum(b, nd)
+
+    def _inum(v: Any) -> Optional[int]:
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float):
+            return int(v) if (math.isfinite(v) and v.is_integer()) else None
+        if isinstance(v, str):
+            s = v.strip()
+            if re.fullmatch(r"[+-]?\d+", s):
+                try:
+                    return int(s)
+                except ValueError:
+                    return None
+        return None
+
+    def _sval(v: Any, max_len: int = 128) -> Optional[str]:
+        if not isinstance(v, str):
+            return None
+        s = v.strip()
+        return s[:max_len] if s else None
+
+    def _dec_str(v: Any) -> Optional[str]:
+        if isinstance(v, bool) or v is None or not isinstance(v, (int, float, str)):
+            return None
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        raw_s = v.strip() if isinstance(v, str) else str(v)
+        if not raw_s:
+            return None
         try:
-            _c = json.loads(cfg_p.read_text(encoding="utf-8"))
+            d = Decimal(raw_s)
+        except (InvalidOperation, ValueError):
+            return None
+        if not d.is_finite():
+            return None
+        if d == 0:
+            return "0.00"
+        return format(d, "f")
+
+    def _btrue(v: Any) -> bool:
+        return v is True
+
+    hl_active_cap: Optional[float] = None
+    if is_owner and cfg_p.is_file():
+        try:
+            _c = _strict_loads(cfg_p.read_text(encoding="utf-8"))
             if isinstance(_c, dict):
                 _cv = _fnum(_c.get("cap_usd"), 2)
                 if _cv is not None and _cv > 0:
                     hl_active_cap = _cv
         except Exception:
-            pass
-    try:
-        from ..live import mainnet as _mn_mod
-        hl_hard_cap = float(_mn_mod.HARD_CAP_USD)
-    except Exception:
-        hl_hard_cap = 250_000.0
+            hl_active_cap = None
 
     fwd_raw: Optional[Dict[str, Any]] = None
     if fwd_p.is_file():
         try:
-            obj = json.loads(fwd_p.read_text(encoding="utf-8"))
+            obj = _strict_loads(fwd_p.read_text(encoding="utf-8"))
             if (
                 isinstance(obj, dict)
                 and obj.get("execution_mode") == "PAPER_SHADOW_ONLY"
@@ -1017,7 +1086,7 @@ def _load_grand_main_live_cockpit(base: Path) -> Dict[str, Any]:
     sum_raw: Optional[Dict[str, Any]] = None
     if sum_p.is_file():
         try:
-            obj = json.loads(sum_p.read_text(encoding="utf-8"))
+            obj = _strict_loads(sum_p.read_text(encoding="utf-8"))
             if (
                 isinstance(obj, dict)
                 and obj.get("execution_mode") == "PAPER_SHADOW_ONLY"
@@ -1027,75 +1096,119 @@ def _load_grand_main_live_cockpit(base: Path) -> Dict[str, Any]:
         except Exception:
             sum_raw = None
 
-    fwd_active = bool(fwd_raw is not None and fwd_raw.get("status") == "ACTIVE_FORWARD_SHADOW_TICK")
+    fwd_d = _as_dict(fwd_raw)
+    sum_d = _as_dict(sum_raw)
+    fwd_active = fwd_raw is not None and fwd_d.get("status") == "ACTIVE_FORWARD_SHADOW_TICK"
     sum_present = sum_raw is not None
 
-    fg = (sum_raw.get("flagship_grand_stack") or {}) if isinstance(sum_raw, dict) else {}
-    fg_m = fg.get("metrics") if isinstance(fg.get("metrics"), dict) else {}
-    fg_t = fg.get("portfolio_telemetry") if isinstance(fg.get("portfolio_telemetry"), dict) else {}
-    fg_a = fg.get("decimal_nav_accounting") if isinstance(fg.get("decimal_nav_accounting"), dict) else {}
-    hl_only_sum = (sum_raw.get("hyperliquid_only_flagship") or {}) if isinstance(sum_raw, dict) else {}
-    hl_only_m = hl_only_sum.get("metrics") if isinstance(hl_only_sum.get("metrics"), dict) else {}
-    ablation = (sum_raw.get("wave20_profit_uncapping_ablation") or {}) if isinstance(sum_raw, dict) else {}
-    hygiene = (sum_raw.get("sleeve_hygiene_summary") or {}) if isinstance(sum_raw, dict) else {}
-    stat_val = (sum_raw.get("statistical_validation") or {}) if isinstance(sum_raw, dict) else {}
-    pwf = stat_val.get("purged_walk_forward_oos") if isinstance(stat_val.get("purged_walk_forward_oos"), dict) else {}
-    dr = (sum_raw.get("date_range") or {}) if isinstance(sum_raw, dict) else {}
+    fg = _as_dict(sum_d.get("flagship_grand_stack"))
+    fg_m = _as_dict(fg.get("metrics"))
+    fg_t = _as_dict(fg.get("portfolio_telemetry"))
+    fg_a = _as_dict(fg.get("decimal_nav_accounting"))
+    hl_only_sum = _as_dict(sum_d.get("hyperliquid_only_flagship"))
+    hl_only_m = _as_dict(hl_only_sum.get("metrics"))
+    ablation = _as_dict(sum_d.get("wave20_profit_uncapping_ablation"))
+    hygiene = _as_dict(sum_d.get("sleeve_hygiene_summary"))
+    stat_val = _as_dict(sum_d.get("statistical_validation"))
+    pwf = _as_dict(stat_val.get("purged_walk_forward_oos"))
+    lookahead_d = _as_dict(stat_val.get("lookahead_invariance"))
+    dr = _as_dict(sum_d.get("date_range"))
 
-    fwd_sep = (fwd_raw.get("all_exchanges_separate_snapshot") or {}) if isinstance(fwd_raw, dict) else {}
-    fwd_hl = (fwd_raw.get("hl_only_snapshot") or {}) if isinstance(fwd_raw, dict) else {}
-    fwd_lv = (fwd_raw.get("ledger_verification") or {}) if isinstance(fwd_raw, dict) else {}
+    fwd_sep = _as_dict(fwd_d.get("all_exchanges_separate_snapshot"))
+    fwd_hl = _as_dict(fwd_d.get("hl_only_snapshot"))
+    fwd_lv = _as_dict(fwd_d.get("ledger_verification"))
 
     # Live active target weights (prefer forward shadow tick; fall back cleanly to verified real-PC summary)
     sep_weights_src = fwd_sep.get("target_weights") if isinstance(fwd_sep.get("target_weights"), dict) else fg_t.get("latest_scaled_weights")
     sep_weights_list: List[Dict[str, Any]] = []
     if isinstance(sep_weights_src, dict):
-        for sid, wv in sorted(sep_weights_src.items(), key=lambda kv: -abs(float(kv[1]) if _fnum(kv[1]) is not None else 0.0)):
+        parsed_sep = []
+        for sid, wv in sep_weights_src.items():
             wn = _fnum(wv, 6)
-            if wn is not None and abs(wn) > 1e-9:
-                sep_weights_list.append({
-                    "sleeve_id": str(sid),
-                    "weight": wn,
-                    "notional_per_100k_usd": round(wn * 100_000.0, 2),
-                })
+            sid_s = _sval(sid, 96)
+            if sid_s is not None and wn is not None and abs(wn) > 1e-9:
+                parsed_sep.append((sid_s, wn))
+        for sid_s, wn in sorted(parsed_sep, key=lambda kv: (-abs(kv[1]), kv[0])):
+            sep_weights_list.append({
+                "sleeve_id": sid_s,
+                "weight": wn,
+                "notional_per_100k_usd": round(wn * 100_000.0, 2),
+            })
 
     hl_weights_src = fwd_hl.get("target_weights") if isinstance(fwd_hl.get("target_weights"), dict) else {}
     hl_weights_list: List[Dict[str, Any]] = []
     if isinstance(hl_weights_src, dict):
-        for sid, wv in sorted(hl_weights_src.items(), key=lambda kv: -abs(float(kv[1]) if _fnum(kv[1]) is not None else 0.0)):
+        parsed_hl = []
+        for sid, wv in hl_weights_src.items():
             wn = _fnum(wv, 6)
-            if wn is not None and abs(wn) > 1e-9:
-                hl_weights_list.append({
-                    "sleeve_id": str(sid),
-                    "weight": wn,
-                    "notional_per_100k_usd": round(wn * 100_000.0, 2),
-                })
+            sid_s = _sval(sid, 96)
+            if sid_s is not None and wn is not None and abs(wn) > 1e-9:
+                parsed_hl.append((sid_s, wn))
+        for sid_s, wn in sorted(parsed_hl, key=lambda kv: (-abs(kv[1]), kv[0])):
+            hl_weights_list.append({
+                "sleeve_id": sid_s,
+                "weight": wn,
+                "notional_per_100k_usd": round(wn * 100_000.0, 2),
+            })
 
-    # Live 6-venue collateral split (for $100k multi-venue allocation transparency)
+    # Live 6-venue collateral split (strictly PAPER_SHADOW_ONLY; never conflate with live mainnet)
+    if is_owner:
+        if mainnet_armed:
+            hl_exec_status = (
+                f"PAPER_SHADOW_ONLY (HL mainnet ARMED · ${hl_active_cap:,.0f} cap)"
+                if hl_active_cap is not None
+                else "PAPER_SHADOW_ONLY (HL mainnet ARMED)"
+            )
+            hip3_exec_status = "PAPER_SHADOW_ONLY (HL unified · mainnet ARMED)"
+        else:
+            hl_exec_status = (
+                f"PAPER_SHADOW_ONLY (HL live gated on ARMED · ${hl_active_cap:,.0f} cap)"
+                if hl_active_cap is not None
+                else "PAPER_SHADOW_ONLY (HL live path gated on ARMED)"
+            )
+            hip3_exec_status = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
+    else:
+        hl_exec_status = "PAPER_SHADOW_ONLY (HL live path gated on ARMED)"
+        hip3_exec_status = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
+
     col_src = fwd_sep.get("venue_collateral_shares") if isinstance(fwd_sep.get("venue_collateral_shares"), dict) else fg_t.get("latest_venue_collateral_shares")
     venue_meta = {
         "ic_markets_mt5": ("IC Markets MT5 (Gold / Macro / FX)", "PAPER_SHADOW_ONLY"),
-        "hyperliquid_perp": ("Hyperliquid Mainnet Perp", f"LIVE READY (${hl_active_cap:,.0f} / ${hl_hard_cap:,.0f} cap)"),
+        "hyperliquid_perp": ("Hyperliquid Mainnet Perp", hl_exec_status),
         "binance_cex": ("Binance USD-M Futures", "PAPER_SHADOW_ONLY"),
         "okx_bybit_cex": ("OKX / Bybit CEX", "PAPER_SHADOW_ONLY"),
-        "hip3_builder": ("HIP-3 Builder (xyz:)", "HL UNIFIED ACCOUNT"),
+        "hip3_builder": ("HIP-3 Builder (xyz:)", hip3_exec_status),
         "deribit_defi_pred": ("Deribit / DeFi / Pred", "PAPER_SHADOW_ONLY"),
     }
     venue_split_100k: List[Dict[str, Any]] = []
     if isinstance(col_src, dict):
-        for vid, sv in sorted(col_src.items(), key=lambda kv: -(float(kv[1]) if _fnum(kv[1]) is not None else 0.0)):
+        parsed_col = []
+        for vid, sv in col_src.items():
             sn = _fnum(sv, 6)
-            if sn is not None:
-                lbl, st = venue_meta.get(str(vid), (str(vid), "PAPER_SHADOW_ONLY"))
-                venue_split_100k.append({
-                    "venue_id": str(vid),
-                    "label": lbl,
-                    "share_pct": round(sn * 100.0, 2),
-                    "usd_at_100k": round(sn * 100_000.0, 2),
-                    "execution_status": st,
-                })
+            vid_s = _sval(vid, 64)
+            if vid_s is not None and sn is not None:
+                parsed_col.append((vid_s, sn))
+        for vid_s, sn in sorted(parsed_col, key=lambda kv: (-kv[1], kv[0])):
+            lbl, st = venue_meta.get(vid_s, (vid_s, "PAPER_SHADOW_ONLY"))
+            venue_split_100k.append({
+                "venue_id": vid_s,
+                "label": lbl,
+                "share_pct": round(sn * 100.0, 2),
+                "usd_at_100k": round(sn * 100_000.0, 2),
+                "execution_status": st,
+            })
 
-    return {
+    exact_cons = (
+        _btrue(fwd_sep.get("exact_conservation"))
+        if "exact_conservation" in fwd_sep
+        else _btrue(fg_a.get("exact_conservation_passed"))
+    )
+    head_sha = _sval(fwd_lv.get("head_sha256"), 64)
+    total_sleeves_val = _inum(hygiene.get("total_sleeves"))
+    if total_sleeves_val is None:
+        total_sleeves_val = _inum(sum_d.get("total_sleeves_loaded"))
+
+    out: Dict[str, Any] = {
         "execution_mode": "PAPER_SHADOW_ONLY",
         "live_order_capable": False,
         "fee_schedule_verified": False,
@@ -1103,56 +1216,60 @@ def _load_grand_main_live_cockpit(base: Path) -> Dict[str, Any]:
         "enabled": enabled,
         "forward_active": fwd_active,
         "summary_present": sum_present,
+        "mainnet_armed": mainnet_armed,
         "state_dir": "state/paper/grand_main_stack",
-        "engine_version": str((sum_raw or {}).get("engine_version") or (fwd_raw or {}).get("engine_version") or "20.0.0"),
+        "engine_version": _sval(sum_d.get("engine_version")) or _sval(fwd_d.get("engine_version")),
         "forward_tick": {
-            "status": str((fwd_raw or {}).get("status") or ("ENABLED_AWAITING_TICK" if enabled else "DISABLED_OFF_BY_DEFAULT")),
-            "as_of_utc": (fwd_raw or {}).get("as_of_utc"),
-            "latest_bar_date": (fwd_raw or {}).get("latest_bar_date") or dr.get("end"),
-            "regime": fwd_sep.get("regime") or fg_t.get("latest_regime"),
-            "all_exchanges_gross": _fnum(fwd_sep.get("gross_leverage"), 3) or _fnum(fg_t.get("avg_gross_leverage"), 3),
-            "all_exchanges_nav_usd": fwd_sep.get("ending_nav_usd") or fg_a.get("ending_nav_usd"),
+            "status": _sval(fwd_d.get("status")) or ("ENABLED_AWAITING_TICK" if enabled else "DISABLED_OFF_BY_DEFAULT"),
+            "as_of_utc": _sval(fwd_d.get("as_of_utc"), 64),
+            "latest_bar_date": _sval(fwd_d.get("latest_bar_date"), 32) or _sval(dr.get("end"), 32),
+            "regime": _sval(fwd_sep.get("regime"), 64) or _sval(fg_t.get("latest_regime"), 64),
+            "all_exchanges_gross": _pick_fnum(fwd_sep.get("gross_leverage"), fg_t.get("avg_gross_leverage"), 3),
+            "all_exchanges_nav_usd": _dec_str(fwd_sep.get("ending_nav_usd")) or _dec_str(fg_a.get("ending_nav_usd")),
             "all_exchanges_active_sleeves": len(sep_weights_list),
             "hl_only_gross": _fnum(fwd_hl.get("gross_leverage"), 3),
-            "hl_only_nav_usd": fwd_hl.get("ending_nav_usd"),
+            "hl_only_nav_usd": _dec_str(fwd_hl.get("ending_nav_usd")),
             "hl_only_active_sleeves": len(hl_weights_list),
-            "exact_conservation": bool(fwd_sep.get("exact_conservation", fg_a.get("exact_conservation_passed", False))),
-            "ledger_valid": bool(fwd_lv.get("valid", False)),
-            "ledger_entries": int(fwd_lv.get("entries") or 0),
-            "ledger_head_sha16": str(fwd_lv.get("head_sha256") or "")[:16],
+            "exact_conservation": exact_cons,
+            "ledger_valid": _btrue(fwd_lv.get("valid")),
+            "ledger_entries": _inum(fwd_lv.get("entries")),
+            "ledger_head_sha16": head_sha[:16] if head_sha is not None else None,
         },
         "verified_study": {
-            "real_historical_market_data": bool((sum_raw or {}).get("real_historical_market_data", False)),
-            "total_sleeves_loaded": int((sum_raw or {}).get("total_sleeves_loaded") or 0),
-            "date_start": dr.get("start"),
-            "date_end": dr.get("end"),
-            "days": int(dr.get("days") or 0),
-            "cagr_pct": _fnum((fg_m.get("cagr") or 0.0) * 100.0, 2) if fg_m.get("cagr") is not None else None,
+            "real_historical_market_data": _btrue(sum_d.get("real_historical_market_data")),
+            "total_sleeves_loaded": _inum(sum_d.get("total_sleeves_loaded")),
+            "date_start": _sval(dr.get("start"), 32),
+            "date_end": _sval(dr.get("end"), 32),
+            "days": _inum(dr.get("days")),
+            "cagr_pct": _fnum_scaled(fg_m.get("cagr"), 100.0, 2),
             "sharpe": _fnum(fg_m.get("sharpe"), 2),
-            "max_dd_pct": _fnum(abs(float(fg_m.get("max_drawdown") or 0.0)) * 100.0, 2) if fg_m.get("max_drawdown") is not None else None,
+            "max_dd_pct": _fnum_scaled(fg_m.get("max_drawdown"), 100.0, 2, abs_val=True),
             "avg_enb": _fnum(fg_t.get("avg_enb"), 2),
-            "ending_nav_usd": fg_a.get("ending_nav_usd"),
-            "conservation_residual_usd": fg_a.get("conservation_residual_usd"),
-            "oos_cagr_pct": _fnum((pwf.get("oos_cagr") or 0.0) * 100.0, 2) if pwf.get("oos_cagr") is not None else None,
+            "ending_nav_usd": _dec_str(fg_a.get("ending_nav_usd")),
+            "conservation_residual_usd": _dec_str(fg_a.get("conservation_residual_usd")),
+            "oos_cagr_pct": _fnum_scaled(pwf.get("oos_cagr"), 100.0, 2),
             "oos_sharpe": _fnum(pwf.get("oos_sharpe"), 2),
             "w20_cagr_delta_pp": _fnum(ablation.get("cagr_delta_pct_pts"), 2),
-            "w20_nav_delta_usd": ablation.get("ending_nav_delta_usd"),
-            "hl_only_cagr_pct": _fnum((hl_only_m.get("cagr") or 0.0) * 100.0, 2) if hl_only_m.get("cagr") is not None else None,
+            "w20_nav_delta_usd": _dec_str(ablation.get("ending_nav_delta_usd")),
+            "hl_only_cagr_pct": _fnum_scaled(hl_only_m.get("cagr"), 100.0, 2),
             "hl_only_sharpe": _fnum(hl_only_m.get("sharpe"), 2),
-            "hl_only_eligible_sleeves": int(hl_only_sum.get("eligible_sleeves") or 0),
-            "lookahead_passed": bool((stat_val.get("lookahead_invariance") or {}).get("passed", False)),
+            "hl_only_eligible_sleeves": _inum(hl_only_sum.get("eligible_sleeves")),
+            "lookahead_passed": _btrue(lookahead_d.get("passed")),
         },
         "sleeve_hygiene": {
-            "total_sleeves": int(hygiene.get("total_sleeves") or (sum_raw or {}).get("total_sleeves_loaded") or 0),
-            "active_diamonds": int(hygiene.get("active_diamonds") or 0),
-            "active_diversifiers": int(hygiene.get("active_diversifiers") or 0),
-            "causally_quarantined_bleeders": int(hygiene.get("causally_quarantined_bleeders") or 0),
-            "inactive_insufficient_data": int(hygiene.get("inactive_insufficient_data") or 0),
+            "total_sleeves": total_sleeves_val,
+            "active_diamonds": _inum(hygiene.get("active_diamonds")),
+            "active_diversifiers": _inum(hygiene.get("active_diversifiers")),
+            "causally_quarantined_bleeders": _inum(hygiene.get("causally_quarantined_bleeders")),
+            "inactive_insufficient_data": _inum(hygiene.get("inactive_insufficient_data")),
         },
         "live_target_sleeves": sep_weights_list[:12],
         "hl_only_target_sleeves": hl_weights_list[:8],
         "venue_split_100k": venue_split_100k,
     }
+    if is_owner and hl_active_cap is not None:
+        out["owner_mainnet_cap_usd"] = hl_active_cap
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ Sprint 13: Flagship WOW Terminal read-only payloads
@@ -1221,7 +1338,27 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
     }
     brief = CD.explain_portfolio_plain_english(snap)
     ux = TL.build_terminal_ux_payload(role=norm_role)
-    gm_cockpit = _load_grand_main_live_cockpit(base)
+    try:
+        gm_cockpit = _load_grand_main_live_cockpit(base, role=norm_role)
+    except Exception:
+        gm_cockpit = {
+            "execution_mode": "PAPER_SHADOW_ONLY",
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "provenance_tier": "LOAD_ERROR",
+            "enabled": False,
+            "forward_active": False,
+            "summary_present": False,
+            "mainnet_armed": False,
+            "state_dir": "state/paper/grand_main_stack",
+            "engine_version": None,
+            "forward_tick": {},
+            "verified_study": {},
+            "sleeve_hygiene": {},
+            "live_target_sleeves": [],
+            "hl_only_target_sleeves": [],
+            "venue_split_100k": [],
+        }
 
     res = {
         "schema_version": 1,

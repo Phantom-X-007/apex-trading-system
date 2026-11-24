@@ -1048,17 +1048,98 @@ def test_v18_1_grand_main_live_paper_cockpit_hero_and_honest_empty_state(tmp_pat
         }),
         encoding="utf-8",
     )
-    pop_gm = A2._load_grand_main_live_cockpit(tmp_path)
+    pop_gm = A2._load_grand_main_live_cockpit(tmp_path, role="owner")
     assert pop_gm["forward_active"] is True
     assert pop_gm["summary_present"] is True
+    assert pop_gm["mainnet_armed"] is False
     assert pop_gm["provenance_tier"] == "LIVE_FORWARD_ON_DISK_SHADOW"
     assert pop_gm["forward_tick"]["ledger_valid"] is True
+    assert pop_gm["owner_mainnet_cap_usd"] == 30_000.0
     assert len(pop_gm["venue_split_100k"]) == 6
     hl_row = next(v for v in pop_gm["venue_split_100k"] if v["venue_id"] == "hyperliquid_perp")
-    assert "$30,000 / $250,000" in hl_row["execution_status"]
+    assert "PAPER_SHADOW_ONLY" in hl_row["execution_status"]
+    assert "LIVE READY" not in hl_row["execution_status"]
+    assert "$30,000 cap" in hl_row["execution_status"]
     assert json.dumps(pop_gm, allow_nan=False)
 
-    # 3. Verify cockpitHtml() & stacksHtml() render the hero cleanly in Node VM
+    # 2b. Viewer RBAC: cap_usd from state/mainnet/config.json is NEVER exposed to viewers (both loader & server.for_viewer)
+    viewer_gm = A2._load_grand_main_live_cockpit(tmp_path, role="viewer")
+    assert "owner_mainnet_cap_usd" not in viewer_gm
+    v_hl_row = next(v for v in viewer_gm["venue_split_100k"] if v["venue_id"] == "hyperliquid_perp")
+    assert "$30,000" not in v_hl_row["execution_status"]
+    assert "PAPER_SHADOW_ONLY" in v_hl_row["execution_status"]
+
+    from apex.app import server as S
+    scrubbed_ck = S.for_viewer("/api/cockpit", {"role": "owner", "grand_main_stack": pop_gm})
+    assert "owner_mainnet_cap_usd" not in scrubbed_ck["grand_main_stack"]
+    sv_hl = next(v for v in scrubbed_ck["grand_main_stack"]["venue_split_100k"] if v["venue_id"] == "hyperliquid_perp")
+    assert "$30,000" not in sv_hl["execution_status"]
+    assert "PAPER_SHADOW_ONLY" in sv_hl["execution_status"]
+
+    # 2c. Strict RFC-8259 & malformed-field hardening (NaN/Inf, string booleans, bad ints/floats, zero leverage, missing engine_version)
+    bad_dir = tmp_path / "bad_case" / "state" / "paper" / "grand_main_stack"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    # Non-finite JSON constant (NaN) MUST be rejected by strict parser
+    (bad_dir / "forward_shadow_latest.json").write_text(
+        '{"status":"ACTIVE_FORWARD_SHADOW_TICK","execution_mode":"PAPER_SHADOW_ONLY","live_order_capable":false,"all_exchanges_separate_snapshot":{"ending_nav_usd":NaN}}',
+        encoding="utf-8",
+    )
+    nan_gm = A2._load_grand_main_live_cockpit(tmp_path / "bad_case")
+    assert nan_gm["forward_active"] is False
+    assert nan_gm["engine_version"] is None
+    assert json.dumps(nan_gm, allow_nan=False)
+
+    # Malformed fields (bad ints/floats, string "false" booleans, NaN strings, 0.0 gross_leverage) MUST NOT crash and MUST NOT fabricate
+    (bad_dir / "forward_shadow_latest.json").write_text(
+        json.dumps({
+            "status": "ACTIVE_FORWARD_SHADOW_TICK",
+            "execution_mode": "PAPER_SHADOW_ONLY",
+            "live_order_capable": False,
+            "as_of_utc": 12345,
+            "all_exchanges_separate_snapshot": {
+                "ending_nav_usd": "NaN",
+                "exact_conservation": "false",
+                "gross_leverage": 0.0,
+                "regime": 999,
+            },
+            "hl_only_snapshot": {"ending_nav_usd": "Infinity", "gross_leverage": "bad"},
+            "ledger_verification": {"valid": "false", "entries": "abc", "head_sha256": 123},
+        }),
+        encoding="utf-8",
+    )
+    (bad_dir / "grand_main_summary.json").write_text(
+        json.dumps({
+            "execution_mode": "PAPER_SHADOW_ONLY",
+            "live_order_capable": False,
+            "real_historical_market_data": "false",
+            "total_sleeves_loaded": "bad",
+            "date_range": {"start": 2024, "end": None, "days": "x"},
+            "flagship_grand_stack": {
+                "metrics": {"cagr": "0.5", "sharpe": "not-a-num", "max_drawdown": "bad"},
+                "portfolio_telemetry": {"avg_gross_leverage": 2.5},
+                "decimal_nav_accounting": {"ending_nav_usd": "NaN", "conservation_residual_usd": "Inf", "exact_conservation_passed": "false"},
+            },
+            "statistical_validation": {"lookahead_invariance": {"passed": "false"}},
+        }),
+        encoding="utf-8",
+    )
+    mal_gm = A2._load_grand_main_live_cockpit(tmp_path / "bad_case")
+    assert mal_gm["forward_active"] is True
+    assert mal_gm["engine_version"] is None
+    assert mal_gm["forward_tick"]["all_exchanges_gross"] == 0.0  # 0.0 NOT treated as falsy!
+    assert mal_gm["forward_tick"]["all_exchanges_nav_usd"] is None
+    assert mal_gm["forward_tick"]["hl_only_nav_usd"] is None
+    assert mal_gm["forward_tick"]["exact_conservation"] is False
+    assert mal_gm["forward_tick"]["ledger_valid"] is False
+    assert mal_gm["forward_tick"]["ledger_entries"] is None
+    assert mal_gm["forward_tick"]["regime"] is None
+    assert mal_gm["verified_study"]["days"] is None
+    assert mal_gm["verified_study"]["cagr_pct"] == 50.0  # valid numeric string handled safely without TypeError
+    assert mal_gm["verified_study"]["real_historical_market_data"] is False
+    assert mal_gm["verified_study"]["lookahead_passed"] is False
+    assert json.dumps(mal_gm, allow_nan=False)
+
+    # 3. Verify cockpitHtml() & stacksHtml() render both populated and sparse payloads cleanly in Node VM (no invented placeholders)
     vm_script = r"""
 const fs = require("fs");
 const vm = require("vm");
@@ -1090,14 +1171,27 @@ vm.createContext(sb);
 vm.runInContext(appCode + '\nglobalThis.__app = { cockpitHtml, stacksHtml, DATA, keyOf };', sb, { filename: "app.js" });
 sb.__app.DATA[sb.__app.keyOf("/api/cockpit")] = { body: { brief: { headline: "ok", bullets: [] }, glossary: [], grand_main_stack: bundle.gm }, at: Date.now() };
 sb.__app.DATA[sb.__app.keyOf("/api/strategies")] = { body: { rows: {}, stacks: [], dynamic: {}, desk: {} }, at: Date.now() };
-process.stdout.write(JSON.stringify({ ck: sb.__app.cockpitHtml(), st: sb.__app.stacksHtml() }));
+const ck = sb.__app.cockpitHtml();
+const st = sb.__app.stacksHtml();
+sb.__app.DATA[sb.__app.keyOf("/api/cockpit")] = { body: { brief: { headline: "ok", bullets: [] }, glossary: [], grand_main_stack: bundle.malGm }, at: Date.now() };
+const sparseCk = sb.__app.cockpitHtml();
+process.stdout.write(JSON.stringify({ ck, st, sparseCk }));
 """
-    out = _run_node(vm_script, tmp_path, payload={"appJs": str(APP_JS), "gm": pop_gm})
+    out = _run_node(vm_script, tmp_path, payload={"appJs": str(APP_JS), "gm": pop_gm, "malGm": mal_gm})
     for html in (out["ck"], out["st"]):
         assert 'data-gm-hero="1"' in html
         assert "Best Stack of Everything" in html
         assert "LIVE REALISTIC PAPER" in html
         assert "PAPER_SHADOW_ONLY" in html
+        assert "LIVE READY" not in html
         assert "36" in html and "Causally Quarantined Bleeders" in html
-        assert "IC Markets MT5" in html and "$30,000 / $250,000" in html
+        assert "IC Markets MT5" in html and "$30,000 cap" in html
         assert "core_hl_carry_binance_ranked" in html
+    # Sparse payload MUST NOT invent "TREND", "Tick #1", "2024", "73", or "native PAXG Gold"
+    sp = out["sparseCk"]
+    assert "Tick #1" not in sp
+    assert ">TREND<" not in sp
+    assert "native PAXG Gold" not in sp
+    assert "Explore All 73 Sleeves" not in sp
+    assert "Explore Strategy Arsenal" in sp
+    assert "Ledger VALID" not in sp

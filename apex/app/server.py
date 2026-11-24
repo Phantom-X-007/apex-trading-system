@@ -149,6 +149,24 @@ def for_viewer(path: str, obj):
                 for w in out["workspaces"]
                 if isinstance(w, dict)
             ]
+        gm = out.get("grand_main_stack")
+        if isinstance(gm, dict):
+            gm_v = dict(gm)
+            gm_v.pop("owner_mainnet_cap_usd", None)
+            if isinstance(gm_v.get("venue_split_100k"), list):
+                scrubbed_vs = []
+                for row in gm_v["venue_split_100k"]:
+                    if not isinstance(row, dict):
+                        continue
+                    r_v = dict(row)
+                    vid = str(r_v.get("venue_id") or "")
+                    if vid == "hyperliquid_perp":
+                        r_v["execution_status"] = "PAPER_SHADOW_ONLY (HL live path gated on ARMED)"
+                    elif vid == "hip3_builder":
+                        r_v["execution_status"] = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
+                    scrubbed_vs.append(r_v)
+                gm_v["venue_split_100k"] = scrubbed_vs
+            out["grand_main_stack"] = gm_v
     elif path == "/api/war-room":                              # Sprint 13: drop any internal trace/log blobs for viewers
         out.pop("trace", None)
         out.pop("raw_log", None)
