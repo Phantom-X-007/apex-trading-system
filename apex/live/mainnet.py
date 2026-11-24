@@ -474,18 +474,29 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
         return rec
 
 
-def disarm(why: str = "owner") -> bool:
-    if not ARMED.exists():
-        return False
-    dst = ARMED.with_name(f"ARMED.disarmed_{pd.Timestamp.now(tz='UTC'):%Y%m%dT%H%M%S}")
-    shutil.move(str(ARMED), str(dst))
-    try:                                             # audit Y07: the disarmed record, copied back, must not verify
-        (ARMED.parent / ARM_KEY).unlink(missing_ok=True)
-    except OSError:
-        pass
-    with open(dst, "a", encoding="utf-8") as f:
-        f.write(f"\n# disarmed: {why}\n")
-    return True
+def disarm(why: str = "owner", expected_arm: Optional[dict] = None) -> bool:
+    def _do_disarm() -> bool:
+        if expected_arm is not None:
+            cur = armed()
+            if not cur or _arm_token(cur) != _arm_token(expected_arm):
+                return False
+        if not ARMED.exists():
+            return False
+        dst = ARMED.with_name(f"ARMED.disarmed_{pd.Timestamp.now(tz='UTC'):%Y%m%dT%H%M%S}")
+        shutil.move(str(ARMED), str(dst))
+        try:                                             # audit Y07: the disarmed record, copied back, must not verify
+            (ARMED.parent / ARM_KEY).unlink(missing_ok=True)
+        except OSError:
+            pass
+        with open(dst, "a", encoding="utf-8") as f:
+            f.write(f"\n# disarmed: {why}\n")
+        return True
+
+    if expected_arm is not None:
+        from . import stack_exec as se
+        with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
+            return _do_disarm()
+    return _do_disarm()
 
 
 # ------------------------------------------------------------------------------------------------ public reads (no key)
@@ -1154,6 +1165,10 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None, ex
         bound_attr = _arm_token(getattr(ex, "_apex_expected_arm", None))
         if bound_attr is not None and _arm_token(cur) != bound_attr:
             raise RuntimeError("refusing: mainnet arm record changed mid-pass")
+        if getattr(ex, "_apex_close_only", False) and kind == "order":
+            orders_in = action.get("orders") if isinstance(action.get("orders"), list) else []
+            if not orders_in or not all(isinstance(o, dict) and o.get("r") is True for o in orders_in):
+                raise RuntimeError("refusing: close-only cap-mismatch pass cannot send opening orders")
 
     def only_orders(request, *a, **k):
         check(request)
@@ -1233,6 +1248,7 @@ class MainnetVenue(Venue):
     def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post, builder: Optional[set] = None,
                  modes: Optional[Dict[str, dict]] = None):
         self.ex, self.address, self.cap, self._post = ex, address, float(cap_usd), post
+        self.close_only: bool = False
         require_mainnet(ex)
         self.ex.load_markets()
         self._m: Optional[Dict[str, float]] = None
@@ -1288,7 +1304,7 @@ class MainnetVenue(Venue):
         allowed to open that pass the same checks. An isolated-only market opens at its own leverage outside the margin the loop reads,
         and a delisted one only reduces (review, 2026-11-18). Under HALT: none, so the planner skips every opening (NOT_OPENABLE) and no
         refusal reads as a failed order. Coins are Hyperliquid's own names (kPEPE), from the market's info, where ccxt's base is KPEPE."""
-        return set() if HALT.exists() else self._listed_open()
+        return set() if (HALT.exists() or self.close_only) else self._listed_open()
 
     def _listed_open(self) -> set:
         """openable() without HALT: the markets this venue lists as open to new positions."""
@@ -1479,6 +1495,8 @@ class MainnetVenue(Venue):
             return Fill(o.coin, False, error="not armed")
         if HALT.exists() and not o.reduce_only and not self.dry:      # HALT: nothing new; a trip's or a FLATTEN's closes still go
             return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
+        if self.close_only and not o.reduce_only and not self.dry:
+            return Fill(o.coin, False, error="close_only: cap-mismatch pass refuses opening orders, reductions only")
         if getattr(self, "unread", None) and not o.reduce_only:     # oms_switches.PARTIAL_ACCOUNT_READ: part of the account went unread this
             return Fill(o.coin, False, error="partial account read: " + ", ".join(self.unread) + " not read; reductions only")    # pass
         from .stack_testnet import market_symbol
@@ -1667,8 +1685,15 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         return {"status": "off", "reason": f"state/mainnet/ARMED was made on {away!r} and this machine is {host_id(env)!r}, so this loop does not run: two armed "
                                            "loops on one account would each trade the whole book. Disarm in the app, check that no other loop runs, and arm again on this machine"}
     r = readiness(now, post, cfg)
+    # First check whether ARMED changed while readiness() ran — a superseded pass must never disarm or touch a newer arm's stops.
+    cur_a_after_rd = armed()
+    if not cur_a_after_rd or _arm_token(cur_a_after_rd) != _arm_token(a):
+        return {"status": "held", "reason": "arm record changed during pass; re-reading on next pass"}
 
     def _disarm_with_stops(why_short: str, why_label: str) -> dict:
+        cur_before = armed()
+        if not cur_before or _arm_token(cur_before) != _arm_token(a):
+            return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         acct = r.get("account")
         held = sorted(acct.get("positions") or {}) if isinstance(acct, dict) else None       # None: the account was not read
         if switch_on("flatten_keeps_stops", cfg) and held != []:
@@ -1682,7 +1707,8 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         else:
             left = _stops_before_disarm(env, cfg, now, exchange)   # while still armed: once disarmed the signer sends nothing, a cancel included
         flat_note = " FLATTEN was pending and could not run before disarming: check positions on app.hyperliquid.xyz." if FLATTEN.exists() else ""
-        disarm(why_short)
+        if not disarm(why_short, expected_arm=a):
+            return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         _alert(f"APEX MAINNET DISARMED: {why_label}. Nothing manages the real account now: open it and check its positions.{flat_note}{left}")
         return {"status": "disarmed", "reason": why_label}
 
@@ -1738,11 +1764,15 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     ex = exchange if exchange is not None else make_exchange(addr, key)
     try:
         setattr(ex, "_apex_expected_arm", a)
+        if cap_mismatch_reason:
+            setattr(ex, "_apex_close_only", True)
     except (AttributeError, TypeError):
         pass
     del key
     _tell_once("key", "", "")
     venue = MainnetVenue(ex, addr, effective_cap, post, builder_markets((r.get("account") or {}).get("mode"), cfg))
+    if cap_mismatch_reason:
+        venue.close_only = True
     try:
         venue.pass_id = now.isoformat(timespec="seconds")  # in each order's in-flight record (inflight.py); a record only
     except AttributeError:
@@ -1776,7 +1806,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     foreign_fail_hold = sw.FOREIGN_WATERMARK and not foreign_ok
     foreign_reduce = (sw.FOREIGN_HALT_REDUCE and halted and not flat and not closing and not hold
                       and not foreign_fail_hold and _is_foreign_halt(foreign))
-    lo = (limits_only or hold or halted or foreign_fail_hold) and not flat      # while the testnet twin is unhealthy, under HALT, or blind on fills: limits only
+    lo = True if cap_mismatch_reason else ((limits_only or hold or halted or foreign_fail_hold) and not flat)      # cap-mismatch pass stays strictly close-only (FLATTEN runs via hx.watch; lifting FLATTEN mid-pass never opens)
     transfer_delta = 0.0
     try:
         with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
@@ -1800,16 +1830,20 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     # is, unless the book is being closed (FLATTEN or a trip): then the sync cancels the stops of the positions closed.
     stops = _exch_stops(venue, cfg, now) if not halted or closing else {"on": xs.switched_on(cfg), "held": "HALT in place: the stops on the exchange are left as they rest"}
     if cap_mismatch_reason:
-        # Pending FLATTEN ran reduce-only first so risk reduction was never blocked; disarm fail-closed now and report remaining stops.
-        rem_left = _stops_left(xs.status(STATE))
-        if rem_left and switch_on("flatten_keeps_stops", cfg):
-            xs.remember(STATE, told="disarmed")
-        elif not switch_on("flatten_keeps_stops", cfg):
-            rem_left = _stops_before_disarm(env, cfg, now, exchange)
-        disarm(cap_mismatch_reason)
-        _alert(f"APEX MAINNET DISARMED after FLATTEN pass: {cap_mismatch_reason}.{rem_left}")
-        if isinstance(out, dict):
-            out["disarmed_after_flatten"] = cap_mismatch_reason
+        # Pending FLATTEN ran close-only first so risk reduction was never blocked; disarm fail-closed now (CAS on arm_id) and report remaining stops.
+        cur_end = armed()
+        if cur_end and _arm_token(cur_end) == _arm_token(a):
+            rem_left = _stops_left(xs.status(STATE))
+            if rem_left and switch_on("flatten_keeps_stops", cfg):
+                xs.remember(STATE, told="disarmed")
+            elif not switch_on("flatten_keeps_stops", cfg):
+                rem_left = _stops_before_disarm(env, cfg, now, exchange)
+            if disarm(cap_mismatch_reason, expected_arm=a):
+                did_flat = isinstance(out, dict) and out.get("status") == "flattened"
+                prefix = "APEX MAINNET DISARMED after FLATTEN pass" if did_flat else "APEX MAINNET DISARMED (cap mismatch; no openings allowed)"
+                _alert(f"{prefix}: {cap_mismatch_reason}.{rem_left}")
+                if isinstance(out, dict):
+                    out["disarmed_after_flatten"] = cap_mismatch_reason
     if isinstance(out, dict):                        # how long the pass took, for the record: before the venue was ready, and the run itself
         out["full"] = not lo
         out["timing"] = {"ready_s": round(t_open - t_start, 1), "run_s": round(t_run - t_open, 1), "orders": len(out.get("orders") or [])}

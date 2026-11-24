@@ -1097,7 +1097,8 @@ def test_codex_r2_cap_mismatch_never_blocks_pending_flatten_and_reports_resting_
 
     def fake_se_run(**kwargs):
         ran_caps.append(kwargs["built"][0].cap)
-        assert kwargs["limits_only"] is False  # FLATTEN must run, never reduced to limits_only
+        assert kwargs["limits_only"] is True   # cap-drift pass stays strictly close-only (hx.watch still flattens when FLATTEN exists; never opens if FLATTEN lifts mid-pass)
+        assert kwargs["built"][0].close_only is True
         return {"status": "flattened", "orders": [{"coin": "ETH", "side": -1, "qty": 1.0}]}
 
     monkeypatch.setattr(se, "run", fake_se_run)
@@ -1107,3 +1108,72 @@ def test_codex_r2_cap_mismatch_never_blocks_pending_flatten_and_reports_resting_
     assert "disarmed_after_flatten" in res
     assert M.armed() is None
     assert any("DISARMED after FLATTEN" in m and "ETH" in m for m in alerts)
+
+
+def test_codex_r3_stale_pass_hard_failure_never_disarms_newer_arm(monkeypatch):
+    """Codex Round-3 Finding 1: a $30k pass hitting a hard readiness failure after owner re-armed at $5k must NOT disarm the $5k arm."""
+    ready_cfg()
+    M.set_config({"cap_usd": 30_000.0})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    M.arm("ARM MAINNET $30,000", now=NOW, check=green)
+
+    def hard_fail_after_rearm(now, post, cfg):
+        # Owner lowers cap to $5k and re-arms while old $30k pass's readiness fails hard!
+        M.set_config({"cap_usd": 5_000.0})
+        M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+        return {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet removed"}], "account": {"equity": 5_000.0, "positions": {}, "mode": "default"}}
+
+    alerts = []
+    monkeypatch.setattr(M, "_alert", lambda msg: alerts.append(msg))
+    monkeypatch.setattr(M, "readiness", hard_fail_after_rearm)
+    res = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, post=fake_post(equity=5_000.0))
+    assert res["status"] == "held"
+    assert "arm record changed" in res["reason"]
+    assert M.armed() is not None and M.armed()["cap_usd"] == 5_000.0
+    assert alerts == []
+
+
+def test_codex_r3_lifting_flatten_mid_cap_drift_pass_never_sends_opening_orders(monkeypatch):
+    """Codex Round-3 Finding 2: lifting FLATTEN after one_pass() reads it cannot let cap-drift pass open positions."""
+    from apex.desk.execution import Order
+    from apex.live import stack_exec as se
+    ready_cfg()
+    M.set_config({"cap_usd": 5_000.0})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+    M._save(M.CONFIG, {**M.config(), "cap_usd": 30_000.0})
+    M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
+    M.FLATTEN.write_text("owner flatten\n", encoding="utf-8")
+
+    alerts = []
+    monkeypatch.setattr(M, "_alert", lambda msg: alerts.append(msg))
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "limits", "ok": True, "label": "ok"}], "account": {"equity": 5_000.0, "positions": {}, "mode": "default"}})
+    monkeypatch.setattr(M, "key_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "ccxt_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_foreign_fills_checked", lambda *a, **k: ([], True))
+    monkeypatch.setattr(M, "_exch_stops", lambda *a, **k: {"on": False})
+
+    # Lift FLATTEN right as se.run starts and attempt an opening order directly through the venue + signer!
+    fake = FakeEx()
+    ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+    open_results = []
+
+    def se_run_after_flatten_lifted(**kwargs):
+        M.FLATTEN.unlink(missing_ok=True)
+        venue = kwargs["built"][0]
+        assert kwargs["limits_only"] is True
+        assert venue.openable() == set()
+        fill = venue.submit(Order(coin="BTC", side=1, qty=0.01, reduce_only=False, mid=100_000.0, cloid="0x" + "3" * 32))
+        open_results.append(fill)
+        # Even direct signer attempt for an opening order must refuse under _apex_close_only
+        plain_open = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "3" * 32)}]}
+        with pytest.raises(RuntimeError, match="close-only"):
+            ex.privatePostExchange({"action": plain_open})
+        return {"status": "watched", "orders": []}
+
+    monkeypatch.setattr(se, "run", se_run_after_flatten_lifted)
+    res = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, exchange=ex, post=fake_post(equity=5_000.0))
+    assert len(open_results) == 1 and not open_results[0].ok and "close_only" in str(open_results[0].error)
+    assert fake.sent == []
+    assert M.armed() is None
+    assert any("no openings allowed" in m for m in alerts)
