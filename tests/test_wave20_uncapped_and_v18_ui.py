@@ -203,9 +203,9 @@ def test_hl_native_paxg_gold_trend_closed_and_unclosed_fail_closed(tmp_path):
 # 2. APEX Terminal v18.0.0 UI, Smart Navigation & Wave 20 Telemetry Tests
 # ---------------------------------------------------------------------------
 def test_terminal_v18_version_and_sw_shell():
-    assert S.VERSION == "18.0.1"
+    assert S.VERSION == "18.1.0"
     sw_src = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v18-1";' in sw_src
+    assert 'const SHELL = "apex-shell-v18-2";' in sw_src
 
 
 def test_terminal_v18_golive_pill_wizard_declutter_and_fuzzy_cmdk(tmp_path):
@@ -986,3 +986,118 @@ process.stdout.write(JSON.stringify({ html: sb.__app.goliveHtml() }));
     tag_close = out["html"].find(">", idx)
     btn_tag = out["html"][tag_open : tag_close + 1]
     assert "disabled" in btn_tag
+
+
+def test_v18_1_grand_main_live_paper_cockpit_hero_and_honest_empty_state(tmp_path):
+    """Verify v18.1.0 Best Stack of Everything hero on Home > Cockpit and Strategies > Stacks."""
+    from apex.app import apex2_data as A2
+
+    # 1. Honest empty state when state/paper/grand_main_stack does not exist (never fabricates)
+    empty_gm = A2._load_grand_main_live_cockpit(tmp_path)
+    assert empty_gm["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert empty_gm["live_order_capable"] is False
+    assert empty_gm["forward_active"] is False
+    assert empty_gm["summary_present"] is False
+    assert empty_gm["provenance_tier"] == "NOT_INITIALIZED"
+    assert json.dumps(empty_gm, allow_nan=False)
+
+    # 2. Populated live forward paper shadow + verified summary
+    gm_dir = tmp_path / "state" / "paper" / "grand_main_stack"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    (gm_dir / "ENABLED").write_text("enabled\n", encoding="utf-8")
+    (tmp_path / "state" / "mainnet").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "mainnet" / "config.json").write_text(json.dumps({"cap_usd": 30_000.0}), encoding="utf-8")
+    (gm_dir / "forward_shadow_latest.json").write_text(
+        json.dumps({
+            "status": "ACTIVE_FORWARD_SHADOW_TICK",
+            "as_of_utc": "2026-11-24T10:06:24Z",
+            "latest_bar_date": "2026-11-23",
+            "execution_mode": "PAPER_SHADOW_ONLY",
+            "live_order_capable": False,
+            "hl_only_snapshot": {"active_sleeves": 1, "ending_nav_usd": "235366.17", "gross_leverage": 0.72, "target_weights": {"core_hl_carry_binance_ranked": 0.72}},
+            "all_exchanges_separate_snapshot": {
+                "active_sleeves": 2,
+                "ending_nav_usd": "414542.07",
+                "exact_conservation": True,
+                "gross_leverage": 3.64,
+                "regime": "TREND_EXPANSION",
+                "target_weights": {"core_hl_carry_binance_ranked": 0.728, "founder_superatr_gold_mt5_2bp": 0.728},
+                "venue_collateral_shares": {"ic_markets_mt5": 0.4621, "hyperliquid_perp": 0.2770, "binance_cex": 0.1505, "okx_bybit_cex": 0.1004, "hip3_builder": 0.005, "deribit_defi_pred": 0.005},
+            },
+            "ledger_verification": {"valid": True, "entries": 1, "head_sha256": "38d35983dca86b09" + "0" * 48},
+        }),
+        encoding="utf-8",
+    )
+    (gm_dir / "grand_main_summary.json").write_text(
+        json.dumps({
+            "execution_mode": "PAPER_SHADOW_ONLY",
+            "live_order_capable": False,
+            "engine_version": "20.0.0",
+            "real_historical_market_data": True,
+            "total_sleeves_loaded": 73,
+            "date_range": {"start": "2024-01-01", "end": "2026-11-23", "days": 1058},
+            "flagship_grand_stack": {
+                "metrics": {"cagr": 0.3059, "sharpe": 1.80, "max_drawdown": 0.1285},
+                "portfolio_telemetry": {"avg_enb": 5.62, "latest_regime": "TREND_EXPANSION"},
+                "decimal_nav_accounting": {"ending_nav_usd": "414571.56", "conservation_residual_usd": "0.00", "exact_conservation_passed": True},
+            },
+            "hyperliquid_only_flagship": {"eligible_sleeves": 23, "metrics": {"cagr": 0.0668, "sharpe": 0.71}},
+            "wave20_profit_uncapping_ablation": {"cagr_delta_pct_pts": 6.99, "ending_nav_delta_usd": "57817.00"},
+            "sleeve_hygiene_summary": {"total_sleeves": 73, "active_diamonds": 21, "active_diversifiers": 12, "causally_quarantined_bleeders": 36, "inactive_insufficient_data": 4},
+            "statistical_validation": {"purged_walk_forward_oos": {"oos_cagr": 0.3996, "oos_sharpe": 2.46}, "lookahead_invariance": {"passed": True}},
+        }),
+        encoding="utf-8",
+    )
+    pop_gm = A2._load_grand_main_live_cockpit(tmp_path)
+    assert pop_gm["forward_active"] is True
+    assert pop_gm["summary_present"] is True
+    assert pop_gm["provenance_tier"] == "LIVE_FORWARD_ON_DISK_SHADOW"
+    assert pop_gm["forward_tick"]["ledger_valid"] is True
+    assert len(pop_gm["venue_split_100k"]) == 6
+    hl_row = next(v for v in pop_gm["venue_split_100k"] if v["venue_id"] == "hyperliquid_perp")
+    assert "$30,000 / $250,000" in hl_row["execution_status"]
+    assert json.dumps(pop_gm, allow_nan=False)
+
+    # 3. Verify cockpitHtml() & stacksHtml() render the hero cleanly in Node VM
+    vm_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const bundle = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const appCode = fs.readFileSync(bundle.appJs, "utf8");
+const els = new Map();
+function makeEl(id) {
+  return { id: id || "", value: "", content: "", innerHTML: "", textContent: "", open: false, hidden: false, dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+    getAttribute(k) { return k === "content" ? this.content : null; },
+    appendChild() {}, querySelector: (s) => getEl(s), querySelectorAll: () => [], focus() {}, close() {}, showModal() {} };
+}
+function getEl(sel) { if (!els.has(sel)) els.set(sel, makeEl(sel)); return els.get(sel); }
+getEl('meta[name="apex-role"]').content = "owner";
+const loc = { hash: "#/home/cockpit", pathname: "/v2/", search: "", origin: "http://127.0.0.1:18765", protocol: "http:" };
+const sb = {
+  window: { location: loc, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), navigator: {}, history: { replaceState() {}, pushState() {} }, innerWidth: 1280 },
+  document: { documentElement: makeEl("html"), body: makeEl("body"), getElementById: (id) => getEl("#" + id), querySelector: (sel) => getEl(sel), querySelectorAll: () => [], addEventListener() {}, createElement: (tag) => makeEl(tag) },
+  location: loc, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  navigator: { clipboard: { writeText: () => Promise.resolve() } },
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve("") }),
+  setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
+  URLSearchParams, console,
+};
+sb.window.document = sb.document; sb.window.localStorage = sb.localStorage; sb.globalThis = sb;
+vm.createContext(sb);
+vm.runInContext(appCode + '\nglobalThis.__app = { cockpitHtml, stacksHtml, DATA, keyOf };', sb, { filename: "app.js" });
+sb.__app.DATA[sb.__app.keyOf("/api/cockpit")] = { body: { brief: { headline: "ok", bullets: [] }, glossary: [], grand_main_stack: bundle.gm }, at: Date.now() };
+sb.__app.DATA[sb.__app.keyOf("/api/strategies")] = { body: { rows: {}, stacks: [], dynamic: {}, desk: {} }, at: Date.now() };
+process.stdout.write(JSON.stringify({ ck: sb.__app.cockpitHtml(), st: sb.__app.stacksHtml() }));
+"""
+    out = _run_node(vm_script, tmp_path, payload={"appJs": str(APP_JS), "gm": pop_gm})
+    for html in (out["ck"], out["st"]):
+        assert 'data-gm-hero="1"' in html
+        assert "Best Stack of Everything" in html
+        assert "LIVE REALISTIC PAPER" in html
+        assert "PAPER_SHADOW_ONLY" in html
+        assert "36" in html and "Causally Quarantined Bleeders" in html
+        assert "IC Markets MT5" in html and "$30,000 / $250,000" in html
+        assert "core_hl_carry_binance_ranked" in html
