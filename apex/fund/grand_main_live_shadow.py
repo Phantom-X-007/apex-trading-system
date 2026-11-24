@@ -74,40 +74,108 @@ def _dumps(obj: Any, *, indent: Optional[int] = None) -> str:
     return gm.dumps_strict_json(obj, indent=indent, sort_keys=True)
 
 
-def _parse_iso_or_epoch_ts(raw: Any, *, is_explicit_close: bool = False) -> Optional[float]:
+_NS_PER_SEC: int = 1_000_000_000
+_NS_PER_HOUR: int = 3_600 * _NS_PER_SEC
+_NS_PER_DAY: int = 86_400 * _NS_PER_SEC
+_MIN_EPOCH_NS: int = 946_684_800 * _NS_PER_SEC
+_EPOCH_UTC: datetime = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Optional[int]:
+    """Parse any scalar timestamp into exact integer UTC nanoseconds (zero float64 sub-second precision loss)."""
     if raw is None or isinstance(raw, bool):
         return None
+    if isinstance(raw, numbers.Integral):
+        iv = int(raw)
+        if iv < 946_684_800:
+            return None
+        if iv >= 10**17:
+            return iv
+        if iv >= 10**14:
+            return iv * 1_000
+        if iv >= 10**11:
+            return iv * 1_000_000
+        return iv * _NS_PER_SEC
+    if hasattr(raw, "timestamp"):
+        if hasattr(raw, "value"):
+            try:
+                import pandas as pd
+
+                ts_pd = pd.Timestamp(raw)
+                if pd.isna(ts_pd):
+                    return None
+                if ts_pd.tzinfo is None:
+                    ts_pd = ts_pd.tz_localize("UTC")
+                else:
+                    ts_pd = ts_pd.tz_convert("UTC")
+                return int(ts_pd.value)
+            except Exception:
+                pass
+        if isinstance(raw, datetime):
+            dt = raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+            delta = dt - _EPOCH_UTC
+            return (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + delta.microseconds * 1_000
     if isinstance(raw, numbers.Real):
         v = float(raw)
-        if not math.isfinite(v) or v < 946_684_800.0:  # >= 2000-01-01 UTC; excludes RangeIndex 0,1,2...
+        if not math.isfinite(v) or v < 946_684_800.0:
             return None
+        if v >= 1e25:
+            return 10**25
         if v >= 1e17:
-            return v / 1e9  # nanoseconds
+            return int(round(v))
         if v >= 1e14:
-            return v / 1e6  # microseconds
+            return int(round(v * 1e3))
         if v >= 1e11:
-            return v / 1e3  # milliseconds
-        return v
+            return int(round(v * 1e6))
+        return int(round(v * 1e9))
     s = str(raw).strip()
     if not s:
         return None
+    if s.isdigit():
+        return _parse_iso_or_epoch_ns(int(s), is_explicit_close=is_explicit_close)
     try:
-        return _parse_iso_or_epoch_ts(float(s), is_explicit_close=is_explicit_close)
+        return _parse_iso_or_epoch_ns(float(s), is_explicit_close=is_explicit_close)
     except ValueError:
         pass
     try:
         iso = s.replace("Z", "+00:00")
         if len(iso) == 10 and iso[4] == "-" and iso[7] == "-":
             dt = datetime.fromisoformat(iso + "T00:00:00+00:00")
-            # Open-labelled naive UTC daily bar closes at end of UTC day (+86400s);
-            # explicit close column date-only string (e.g. bar_close_ts_ms="2026-11-23") is already the close!
-            return dt.timestamp() if is_explicit_close else (dt.timestamp() + 86_400.0)
-        dt = datetime.fromisoformat(iso)
+            delta = dt - _EPOCH_UTC
+            base_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC
+            return base_ns if is_explicit_close else (base_ns + _NS_PER_DAY)
+        # Preserve exact 9-digit nanosecond fractional part in ISO strings (e.g. .000000100Z)
+        extra_ns = 0
+        iso_parse = iso
+        if "." in iso:
+            head, rest = iso.split(".", 1)
+            frac_digits = []
+            idx_end = 0
+            for idx_ch, ch in enumerate(rest):
+                if ch.isdigit():
+                    frac_digits.append(ch)
+                    idx_end = idx_ch + 1
+                else:
+                    break
+            tail = rest[idx_end:]
+            if frac_digits:
+                f_str = "".join(frac_digits)
+                extra_ns = int(f_str[:9].ljust(9, "0"))
+                iso_parse = head + tail
+        dt = datetime.fromisoformat(iso_parse)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        else:
+            dt = dt.astimezone(timezone.utc)
+        delta = dt - _EPOCH_UTC
+        return (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + extra_ns
     except ValueError:
         return None
+
+
+def _parse_iso_or_epoch_ts(raw: Any, *, is_explicit_close: bool = False) -> Optional[float]:
+    ns = _parse_iso_or_epoch_ns(raw, is_explicit_close=is_explicit_close)
+    return (ns / 1e9) if ns is not None else None
 
 
 _TS_FIELD_NAMES = frozenset(
@@ -209,6 +277,36 @@ def _classify_feed_cadence(path: Path, col_name: str = "") -> str:
     return "instant"
 
 
+def _adjust_open_labelled_bar_close_ns_with_grid(
+    parsed_ns: int,
+    *,
+    path: Path,
+    col_name: str = "",
+    raw_str: str = "",
+) -> Tuple[int, bool]:
+    """Return ``(bar_close_ns_utc, is_off_grid)`` in exact integer nanoseconds (hourly +1h, daily +24h)."""
+    cadence = _classify_feed_cadence(path, col_name=col_name)
+    if cadence in ("instant", "funding"):
+        return parsed_ns, False
+    is_explicit_close = "close" in col_name.lower()
+    raw_v = raw_str.strip()
+    is_date_only = (len(raw_v) == 10 and raw_v[4] == "-" and raw_v[7] == "-")
+    if is_date_only:
+        return parsed_ns, False
+    if parsed_ns >= 10**24:
+        return parsed_ns, False  # Preserve extreme overflow future epoch (e.g. 1e100)
+    period_ns = _NS_PER_HOUR if cadence == "hourly" else _NS_PER_DAY
+    on_grid = (parsed_ns % period_ns) == 0
+    if is_explicit_close:
+        return parsed_ns, (not on_grid)
+    if cadence == "hourly":
+        return parsed_ns + _NS_PER_HOUR, (not on_grid)
+    if on_grid:
+        return parsed_ns + _NS_PER_DAY, False
+    # Off-grid intraday/subsecond timestamp on a UTC daily bar cannot close before UTC day end AND flags off-grid!
+    return ((parsed_ns // _NS_PER_DAY) + 1) * _NS_PER_DAY, True
+
+
 def _adjust_open_labelled_bar_close_with_grid(
     parsed_ts: float,
     *,
@@ -217,37 +315,14 @@ def _adjust_open_labelled_bar_close_with_grid(
     raw_str: str = "",
     raw_val: Any = None,
 ) -> Tuple[float, bool]:
-    """Return ``(bar_close_ts_utc, is_off_grid)`` applying exact source cadence (hourly +1h, daily +24h).
-
-    Explicit close columns (``bar_close_ts_ms``) are NOT shifted, but ARE strictly grid-validated
-    down to single-nanosecond integer precision. Arrival columns are never shifted or grid-constrained.
-    """
-    cadence = _classify_feed_cadence(path, col_name=col_name)
-    if cadence in ("instant", "funding"):
-        return parsed_ts, False
-    is_explicit_close = "close" in col_name.lower()
-    raw_v = raw_str.strip()
-    is_date_only = (len(raw_v) == 10 and raw_v[4] == "-" and raw_v[7] == "-")
-    if is_date_only:
-        return parsed_ts, False  # _parse_iso_or_epoch_ts already aligned YYYY-MM-DD to UTC midnight
-    try:
-        dt_c = datetime.fromtimestamp(parsed_ts, tz=timezone.utc)
-        on_grid = _is_raw_val_exact_on_grid(
-            raw_val if raw_val is not None else (raw_v or None), parsed_ts, cadence=cadence
-        )
-    except (OverflowError, OSError, ValueError):
-        # Preserve extreme/out-of-range future epoch (e.g. 1e100) without aborting file scan!
-        return parsed_ts, False
-    if is_explicit_close:
-        return parsed_ts, (not on_grid)
-    if cadence == "hourly":
-        return parsed_ts + 3_600.0, (not on_grid)
-    # cadence == "daily"
-    if on_grid:
-        return parsed_ts + 86_400.0, False
-    # Off-grid intraday/subsecond timestamp on a UTC daily bar cannot close before UTC day end AND flags off-grid!
-    day_start = datetime(dt_c.year, dt_c.month, dt_c.day, tzinfo=timezone.utc).timestamp()
-    return day_start + 86_400.0, True
+    """Compatibility wrapper returning ``(bar_close_ts_utc, is_off_grid)``."""
+    raw_ns = _parse_iso_or_epoch_ns(raw_val if raw_val is not None else parsed_ts, is_explicit_close=("close" in col_name.lower()))
+    if raw_ns is None:
+        raw_ns = int(round(parsed_ts * 1e9))
+    close_ns, off_g = _adjust_open_labelled_bar_close_ns_with_grid(
+        raw_ns, path=path, col_name=col_name, raw_str=raw_str
+    )
+    return close_ns / 1e9, off_g
 
 
 def _adjust_open_labelled_bar_close(
@@ -317,22 +392,44 @@ def _is_valid_rfc4180_csv(text: str) -> bool:
     return state != 2  # False if unterminated quote at EOF
 
 
+_MARKET_VALUE_FIELD_NAMES = frozenset({"c", "close", "rate", "fundingrate", "p"})
+
+
+def _is_finite_market_scalar(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, numbers.Real):
+        return math.isfinite(float(val))
+    s = str(val).strip()
+    if not s:
+        return False
+    try:
+        return math.isfinite(float(s))
+    except ValueError:
+        return False
+
+
 def _inspect_feed_file_with_bytes(
     path: Path,
 ) -> Tuple[Optional[tuple[float, float]], Optional[str], Optional[bytes]]:
     """Strict fail-closed feed file inspector returning ((latest_valid_row_min, overall_max), error_reason, raw_bytes).
 
-    Enforces zero-byte rejection, strict RFC-4180 CSV grammar/width, strict RFC-8259 JSONL (no bare CR
-    at EOF, no NaN/Inf, no duplicate keys), Parquet CRC32 page checksum verification, source-cadence
-    close shifting (+1h hourly, +24h daily), off-grid daily/hourly rejection, per-column monotonic
-    ordering, arrival_ts_ms receipt bounds, and non-null timestamps on every populated Parquet row.
+    Uses exact integer nanosecond timestamps throughout to enforce:
+    - zero-byte rejection, strict RFC-4180 CSV grammar/width, strict RFC-8259 JSONL (no bare CR at EOF,
+      no NaN/Inf, no duplicate keys), Parquet CRC32 page checksum verification,
+    - exact source-cadence close shifting (+1h hourly, +24h daily) and ns-exact grid checks,
+    - conflicting multi-column row bar timestamps rejection (`row_bar_min_ns != row_bar_max_ns`),
+    - exact ns arrival vs earliest bar-close comparison (`arrival_ns > row_bar_min_ns`, catching +100ns!),
+    - per-column monotonic ordering, non-null Parquet index/timestamp cells, and finite primary market values
+      (preventing trailing NaN closes from masking stale usable prices!).
     """
     suf = path.suffix.lower()
-    row_mins: Dict[int, float] = {}
-    row_bar_max: Dict[int, float] = {}
-    row_arr_max: Dict[int, float] = {}
-    all_max_ts: Optional[float] = None
-    col_prev_ts: Dict[str, float] = {}
+    row_mins_ns: Dict[int, int] = {}
+    row_bar_max_ns: Dict[int, int] = {}
+    row_arr_max_ns: Dict[int, int] = {}
+    row_value_bad: set[int] = set()
+    all_max_ns: Optional[int] = None
+    col_prev_ns: Dict[str, int] = {}
     deferred_err: Optional[str] = None
 
     def _note_deferred(err: str) -> None:
@@ -340,34 +437,34 @@ def _inspect_feed_file_with_bytes(
         if deferred_err is None:
             deferred_err = err
 
-    def _record_ts(
-        val_ts: float,
+    def _record_ts_ns(
+        val_ns: int,
         *,
         row_idx: int,
         col_key: str,
         is_arrival: bool = False,
         is_off_grid: bool = False,
     ) -> None:
-        nonlocal all_max_ts
-        if all_max_ts is None or val_ts > all_max_ts:
-            all_max_ts = val_ts
+        nonlocal all_max_ns
+        if all_max_ns is None or val_ns > all_max_ns:
+            all_max_ns = val_ns
         if is_off_grid:
             _note_deferred("malformed_feed_file:off_grid_candle_timestamp")
         if is_arrival:
-            prev_a = row_arr_max.get(row_idx)
-            if prev_a is None or val_ts > prev_a:
-                row_arr_max[row_idx] = val_ts
+            prev_a = row_arr_max_ns.get(row_idx)
+            if prev_a is None or val_ns > prev_a:
+                row_arr_max_ns[row_idx] = val_ns
         else:
-            prev_c = col_prev_ts.get(col_key)
-            if prev_c is not None and val_ts < prev_c:
+            prev_c = col_prev_ns.get(col_key)
+            if prev_c is not None and val_ns < prev_c:
                 _note_deferred("malformed_feed_file:non_monotonic_timestamps")
-            col_prev_ts[col_key] = val_ts
-            prev = row_mins.get(row_idx)
-            if prev is None or val_ts < prev:
-                row_mins[row_idx] = val_ts
-            prev_b = row_bar_max.get(row_idx)
-            if prev_b is None or val_ts > prev_b:
-                row_bar_max[row_idx] = val_ts
+            col_prev_ns[col_key] = val_ns
+            prev = row_mins_ns.get(row_idx)
+            if prev is None or val_ns < prev:
+                row_mins_ns[row_idx] = val_ns
+            prev_b = row_bar_max_ns.get(row_idx)
+            if prev_b is None or val_ns > prev_b:
+                row_bar_max_ns[row_idx] = val_ns
 
     if suf not in (".jsonl", ".csv", ".parquet"):
         return None, None, None
@@ -383,7 +480,6 @@ def _inspect_feed_file_with_bytes(
         try:
             if b"\x00" in raw_bytes:
                 return None, "malformed_feed_file:jsonl_nul_byte", None
-            # Allow optional UTF-8 BOM ONLY at byte offset 0 (never mid-file!)
             body_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
             ends_with_lf = body_bytes.endswith(b"\n")
             raw_lines = body_bytes.split(b"\n")
@@ -400,7 +496,6 @@ def _inspect_feed_file_with_bytes(
                 if not raw_ln:
                     return None, "malformed_feed_file:jsonl_blank_line", None
                 try:
-                    # Strictly DO NOT strip raw_ln (so illegal leading/trailing 0x0B/0x0C/BOM fail json.loads!)
                     ln = raw_ln.decode("utf-8")
                     obj = json.loads(
                         ln,
@@ -415,19 +510,21 @@ def _inspect_feed_file_with_bytes(
                 row_had_bar_ts = False
                 for k, raw_val in obj.items():
                     kl = str(k).strip().lower()
+                    if kl in _MARKET_VALUE_FIELD_NAMES and not _is_finite_market_scalar(raw_val):
+                        row_value_bad.add(idx_ln)
                     if kl in _ALL_TIME_FIELD_NAMES:
                         is_arr = kl in _ARRIVAL_FIELD_NAMES
                         is_exp_close = is_arr or ("close" in kl)
                         try:
-                            parsed = _parse_iso_or_epoch_ts(raw_val, is_explicit_close=is_exp_close)
+                            parsed_ns = _parse_iso_or_epoch_ns(raw_val, is_explicit_close=is_exp_close)
                         except Exception:
                             return None, "malformed_feed_file:jsonl_timestamp_error", None
-                        if parsed is None:
+                        if parsed_ns is None:
                             return None, "malformed_feed_file:jsonl_invalid_timestamp", None
-                        adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                            parsed, path=path, col_name=kl, raw_str=str(raw_val), raw_val=raw_val
+                        adj_ns, off_g = _adjust_open_labelled_bar_close_ns_with_grid(
+                            parsed_ns, path=path, col_name=kl, raw_str=str(raw_val)
                         )
-                        _record_ts(adj_ts, row_idx=idx_ln, col_key=kl, is_arrival=is_arr, is_off_grid=off_g)
+                        _record_ts_ns(adj_ns, row_idx=idx_ln, col_key=kl, is_arrival=is_arr, is_off_grid=off_g)
                         if not is_arr:
                             row_had_bar_ts = True
                 if not row_had_bar_ts:
@@ -449,7 +546,6 @@ def _inspect_feed_file_with_bytes(
                 return None, "malformed_feed_file:csv_empty_content", None
             if not _is_valid_rfc4180_csv(raw_text):
                 return None, "malformed_feed_file:csv_rfc4180_quote_error", None
-            # Raise field_size_limit dynamically so valid large CSV fields (>131,072 chars) parse cleanly!
             need_limit = min(2_147_483_647, max(csv.field_size_limit(), len(raw_text) + 1024))
             if need_limit > csv.field_size_limit():
                 csv.field_size_limit(need_limit)
@@ -457,6 +553,7 @@ def _inspect_feed_file_with_bytes(
             headers: Optional[List[str]] = None
             ts_cols: List[Tuple[int, str]] = []
             arr_cols: List[Tuple[int, str]] = []
+            val_cols: List[int] = []
             row_idx = 0
             for raw_row in reader:
                 if headers is None:
@@ -465,36 +562,39 @@ def _inspect_feed_file_with_bytes(
                     headers = [h.strip().lower() for h in raw_row]
                     ts_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _TS_FIELD_NAMES]
                     arr_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _ARRIVAL_FIELD_NAMES]
+                    val_cols = [idx_c for idx_c, h in enumerate(headers) if h in _MARKET_VALUE_FIELD_NAMES]
                     continue
-                # Validate exact column width BEFORE any blank check so ragged empty rows (",\r\n", "\"\",\" \"\r\n", "\r\n") fail closed!
                 if len(raw_row) != len(headers):
                     return None, "malformed_feed_file:csv_ragged_row", None
                 if not any(cell.strip() for cell in raw_row):
                     return None, "malformed_feed_file:csv_blank_data_row", None
                 vals = [v.strip() for v in raw_row]
+                for idx_v in val_cols:
+                    if not _is_finite_market_scalar(vals[idx_v]):
+                        row_value_bad.add(row_idx)
                 if ts_cols:
                     for idx_c, h in ts_cols:
-                        parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h))
-                        if parsed_ts is None:
+                        parsed_ns = _parse_iso_or_epoch_ns(vals[idx_c], is_explicit_close=("close" in h))
+                        if parsed_ns is None:
                             return None, "malformed_feed_file:csv_invalid_timestamp", None
-                        adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                            parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]
+                        adj_ns, off_g = _adjust_open_labelled_bar_close_ns_with_grid(
+                            parsed_ns, path=path, col_name=h, raw_str=vals[idx_c]
                         )
-                        _record_ts(adj_ts, row_idx=row_idx, col_key=f"{idx_c}:{h}", is_off_grid=off_g)
+                        _record_ts_ns(adj_ns, row_idx=row_idx, col_key=f"{idx_c}:{h}", is_off_grid=off_g)
                 elif len(vals) > 0:
                     h0 = headers[0] if headers else ""
-                    parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0))
-                    if parsed_ts is None:
+                    parsed_ns = _parse_iso_or_epoch_ns(vals[0], is_explicit_close=("close" in h0))
+                    if parsed_ns is None:
                         return None, "malformed_feed_file:csv_invalid_timestamp", None
-                    adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                        parsed_ts, path=path, col_name=h0, raw_str=vals[0]
+                    adj_ns, off_g = _adjust_open_labelled_bar_close_ns_with_grid(
+                        parsed_ns, path=path, col_name=h0, raw_str=vals[0]
                     )
-                    _record_ts(adj_ts, row_idx=row_idx, col_key=f"0:{h0}", is_off_grid=off_g)
+                    _record_ts_ns(adj_ns, row_idx=row_idx, col_key=f"0:{h0}", is_off_grid=off_g)
                 for idx_c, h in arr_cols:
-                    parsed_arr = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=True)
-                    if parsed_arr is None:
+                    parsed_arr_ns = _parse_iso_or_epoch_ns(vals[idx_c], is_explicit_close=True)
+                    if parsed_arr_ns is None:
                         return None, "malformed_feed_file:csv_invalid_arrival_timestamp", None
-                    _record_ts(parsed_arr, row_idx=row_idx, col_key=f"{idx_c}:{h}", is_arrival=True)
+                    _record_ts_ns(parsed_arr_ns, row_idx=row_idx, col_key=f"{idx_c}:{h}", is_arrival=True)
                 row_idx += 1
             if headers is None or row_idx == 0:
                 return None, "malformed_feed_file:csv_no_data_rows", None
@@ -520,32 +620,25 @@ def _inspect_feed_file_with_bytes(
                 return None, "malformed_feed_file:parquet_empty_rows", None
             if len(set(df.columns)) != len(df.columns):
                 return None, "malformed_feed_file:parquet_duplicate_columns", None
+            # Check primary market value columns (c/close/rate/fundingRate/p) so NaN closes cannot mask stale prices!
+            for vcol in df.columns:
+                if str(vcol).strip().lower() in _MARKET_VALUE_FIELD_NAMES:
+                    vser = pd.to_numeric(df[vcol], errors="coerce").to_numpy(dtype=float)
+                    for r_i, fv in enumerate(vser):
+                        if not math.isfinite(float(fv)):
+                            row_value_bad.add(r_i)
             if not isinstance(df.index, pd.RangeIndex):
                 idx_list = df.index.tolist()
                 for r_i, iv in enumerate(idx_list):
                     if iv is None or pd.isna(iv):
                         _note_deferred("malformed_feed_file:parquet_null_index_timestamp")
                         continue
-                    if hasattr(iv, "timestamp"):
-                        ts_pd = pd.Timestamp(iv)
-                        if pd.isna(ts_pd):
-                            _note_deferred("malformed_feed_file:parquet_null_index_timestamp")
-                            continue
-                        if ts_pd.tzinfo is None:
-                            ts_pd = ts_pd.tz_localize("UTC")
-                        else:
-                            ts_pd = ts_pd.tz_convert("UTC")
-                        adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                            float(ts_pd.timestamp()), path=path, col_name="index", raw_val=ts_pd
+                    parsed_ns = _parse_iso_or_epoch_ns(iv, is_explicit_close=False)
+                    if parsed_ns is not None:
+                        adj_ns, off_g = _adjust_open_labelled_bar_close_ns_with_grid(
+                            parsed_ns, path=path, col_name="index", raw_str=str(iv)
                         )
-                        _record_ts(adj_ts, row_idx=r_i, col_key="index", is_off_grid=off_g)
-                    else:
-                        parsed = _parse_iso_or_epoch_ts(iv)
-                        if parsed is not None:
-                            adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                                parsed, path=path, col_name="index", raw_str=str(iv), raw_val=iv
-                            )
-                            _record_ts(adj_ts, row_idx=r_i, col_key="index", is_off_grid=off_g)
+                        _record_ts_ns(adj_ns, row_idx=r_i, col_key="index", is_off_grid=off_g)
             for col in df.columns:
                 col_l = str(col).strip().lower()
                 if col_l in _ALL_TIME_FIELD_NAMES:
@@ -557,43 +650,44 @@ def _inspect_feed_file_with_bytes(
                             if val is None or pd.isna(val):
                                 _note_deferred("malformed_feed_file:parquet_null_timestamp_cell")
                                 continue
-                            if hasattr(val, "timestamp"):
-                                ts_pd = pd.Timestamp(val)
-                                if pd.isna(ts_pd):
-                                    _note_deferred("malformed_feed_file:parquet_null_timestamp_cell")
-                                    continue
-                                if ts_pd.tzinfo is None:
-                                    ts_pd = ts_pd.tz_localize("UTC")
-                                else:
-                                    ts_pd = ts_pd.tz_convert("UTC")
-                                adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                                    float(ts_pd.timestamp()), path=path, col_name=col_l, raw_val=ts_pd
-                                )
-                                _record_ts(adj_ts, row_idx=r_i, col_key=col_l, is_arrival=is_arr, is_off_grid=off_g)
-                            else:
-                                parsed = _parse_iso_or_epoch_ts(val, is_explicit_close=is_exp_close)
-                                if parsed is None:
-                                    return None, "malformed_feed_file:parquet_invalid_timestamp", None
-                                adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                                    parsed, path=path, col_name=col_l, raw_str=str(val), raw_val=val
-                                )
-                                _record_ts(adj_ts, row_idx=r_i, col_key=col_l, is_arrival=is_arr, is_off_grid=off_g)
+                            parsed_ns = _parse_iso_or_epoch_ns(val, is_explicit_close=is_exp_close)
+                            if parsed_ns is None:
+                                return None, "malformed_feed_file:parquet_invalid_timestamp", None
+                            adj_ns, off_g = _adjust_open_labelled_bar_close_ns_with_grid(
+                                parsed_ns, path=path, col_name=col_l, raw_str=str(val)
+                            )
+                            _record_ts_ns(adj_ns, row_idx=r_i, col_key=col_l, is_arrival=is_arr, is_off_grid=off_g)
                         except Exception:
                             return None, "malformed_feed_file:parquet_timestamp_error", None
-            # Blocking HIGH #3: Every row in a market-data Parquet file MUST carry a valid bar timestamp!
-            if len(row_mins) < len(df):
+            if len(row_mins_ns) < len(df):
                 _note_deferred("malformed_feed_file:parquet_row_missing_timestamp")
         except Exception:
             return None, "malformed_feed_file:parquet_read_or_checksum_error", None
-    # HIGH #5: Any row whose arrival_ts > bar_close_ts (late arrival / backfill) fails closed so prior returns can never be rewritten!
-    for r_i, arr_ts in row_arr_max.items():
-        bar_c = row_bar_max.get(r_i)
-        if bar_c is not None and arr_ts > bar_c:
+
+    # HIGH #2: Conflicting bar-close timestamps on any row (e.g. index=Nov 10 vs bar_close_ts_ms=Nov 18) fail closed!
+    for r_i, min_b_ns in row_mins_ns.items():
+        max_b_ns = row_bar_max_ns.get(r_i, min_b_ns)
+        if min_b_ns != max_b_ns:
+            _note_deferred("malformed_feed_file:conflicting_row_bar_timestamps")
+            break
+    # HIGH #2: Exact integer nanosecond arrival check against EARLIEST bar close on the row (catches close + 100ns & backdating!)
+    for r_i, arr_ns in row_arr_max_ns.items():
+        min_b_ns = row_mins_ns.get(r_i)
+        if min_b_ns is not None and arr_ns > min_b_ns:
             _note_deferred("malformed_feed_file:late_arrival_after_bar_close")
-    if not row_mins or all_max_ts is None:
+            break
+    # HIGH #3: Non-finite primary market values (e.g. NaN close) cannot mask stale usable prices -> fail closed!
+    if row_value_bad:
+        _note_deferred("malformed_feed_file:non_finite_market_value")
+
+    if not row_mins_ns or all_max_ns is None:
         return None, "malformed_feed_file:no_valid_timestamps", None
-    latest_valid_row_min = row_mins[max(row_mins.keys())]
-    return (latest_valid_row_min, all_max_ts), deferred_err, (raw_bytes if deferred_err is None else None)
+    usable_rows = [r_i for r_i in row_mins_ns.keys() if r_i not in row_value_bad]
+    if not usable_rows:
+        return None, "malformed_feed_file:no_finite_market_values", None
+    latest_valid_row_min_s = row_mins_ns[max(usable_rows)] / 1e9
+    all_max_s = all_max_ns / 1e9
+    return (latest_valid_row_min_s, all_max_s), deferred_err, (raw_bytes if deferred_err is None else None)
 
 
 def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]], Optional[str]]:
@@ -1019,7 +1113,10 @@ def run_grand_main_forward_tick(
             sep_obs_count += 1
             if last_obs_idx is None:
                 last_obs_idx = idx_b
-        if hl_sl_ok or hl_btc_ok:
+        # HIGH #3: On disk-backed live ticks (panel is None), require BOTH native HL BTC AND HL sleeve
+        # so finite zero returns from Top-150 can NEVER mask stale/NaN HL BTC prices!
+        hl_row_observed = (hl_btc_ok and hl_sl_ok) if (panel is None and getattr(use_panel, "require_native_hl_btc", False)) else (hl_sl_ok or hl_btc_ok)
+        if hl_row_observed:
             hl_obs_count += 1
             if last_hl_obs_idx is None:
                 last_hl_obs_idx = idx_b
@@ -1254,6 +1351,33 @@ def run_grand_main_forward_tick(
                         f"FAIL_CLOSED_CORRUPTED_LEDGER: ledger truncation or head mismatch "
                         f"(snapshot={snap_entries}:{snap_head[:12]} vs ledger={seq}:{prev_hash[:12]})"
                     )
+                # HIGH #5: Enforce strictly monotonic forward tick timestamps (reject backward clocks & duplicate retries!)
+                prev_as_of_s = str(existing_snap.get("as_of_utc") or "")
+                prev_as_of_ns = _parse_iso_or_epoch_ns(prev_as_of_s)
+                prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()]
+                last_ledg_as_of_ns = _parse_iso_or_epoch_ns(json.loads(prev_lines[-1]).get("as_of_utc")) if prev_lines else None
+                cur_as_of_ns = _parse_iso_or_epoch_ns(as_of_utc)
+                prev_bound_ns = max(
+                    [v for v in (prev_as_of_ns, last_ledg_as_of_ns) if v is not None],
+                    default=None,
+                )
+                if prev_bound_ns is not None and (cur_as_of_ns is None or cur_as_of_ns <= prev_bound_ns):
+                    return {
+                        "schema_version": SCHEMA_VERSION,
+                        "engine_id": ENGINE_ID,
+                        "execution_mode": EXECUTION_MODE,
+                        "provenance_tier": record["provenance_tier"],
+                        "real_historical_market_data": record["real_historical_market_data"],
+                        "live_order_capable": LIVE_ORDER_CAPABLE,
+                        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+                        "status": "FAIL_CLOSED_BACKWARD_OR_DUPLICATE_TICK",
+                        "enabled": enabled,
+                        "wrote_files": False,
+                        "as_of_utc": as_of_utc,
+                        "previous_as_of_utc": prev_as_of_s,
+                        "hl_only_target_weights": {},
+                        "all_exchanges_target_weights": {},
+                    }
 
             body = {
                 "seq": seq,

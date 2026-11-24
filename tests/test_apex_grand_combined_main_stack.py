@@ -830,3 +830,24 @@ def test_codex_round7_lookahead_strict_native_and_corrupt_tail_rollback_wal(
     # WAL MUST STILL BE PRESERVED on disk when ledger verification is inconclusive (valid=False)!
     assert (rb_dir / ".apex_pending_commit.json").exists()
     assert json.loads((rb_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "a" * 64
+
+
+def test_codex_round17_research_ledger_truncation_fail_closed(tmp_path: Path) -> None:
+    """Targeted regression closing Codex Round-17 HIGH #4 (truncated valid research ledger prefix)."""
+    base_p = gm.build_grand_fixture_panel(n_days=140, seed=127)
+    s_base = gm.run_complete_grand_main_study(base_p, run_lookahead_proof=False, include_full_system_omnibus=False)
+    trunc_dir = tmp_path / "state" / "paper" / "trunc_research_test"
+    s1 = dict(s_base)
+    s1["summary_sha256"] = "1" * 64
+    s2 = dict(s_base)
+    s2["summary_sha256"] = "2" * 64
+    s3 = dict(s_base)
+    s3["summary_sha256"] = "3" * 64
+    gm.persist_grand_main_artifacts(tmp_path, s1, subdir="state/paper/trunc_research_test")
+    gm.persist_grand_main_artifacts(tmp_path, s2, subdir="state/paper/trunc_research_test")
+    lp = trunc_dir / "grand_main_ledger.jsonl"
+    lines = lp.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    lp.write_text(lines[0] + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="FAIL_CLOSED_CORRUPTED_LEDGER"):
+        gm.persist_grand_main_artifacts(tmp_path, s3, subdir="state/paper/trunc_research_test")

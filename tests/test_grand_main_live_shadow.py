@@ -1414,3 +1414,152 @@ def test_codex_round16_top150_snapshot_all_file_freshness_ns_grid_null_index_lat
     lp.write_text(lines[0] + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="FAIL_CLOSED_CORRUPTED_LEDGER"):
         shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915 + 120.0, enforce_freshness=True, dry_run=False)
+
+
+def test_codex_round17_hermetic_etf_snapshot_conflicting_ns_arrival_nan_closes_and_monotonic_forward_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing ALL Round-17 HIGH findings (1, 2, 3, 5; #4 covered in grand stack suite)."""
+    from datetime import datetime, timezone
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    now_0915 = datetime(2026, 11, 23, 9, 15, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-04-01", "2026-11-22", freq="D")
+    closes = [1000.0 + float(i) * 2.0 for i in range(len(btc_idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    orig_btc_bytes = btc_pq.read_bytes()
+
+    f_idx = pd.date_range("2026-11-20T00:00:00Z", "2026-11-23T09:00:00Z", freq="h")
+    f_pq = f_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx)}, index=f_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # Seed data/etf_live/{GLD,SPY,QQQ,TLT,UUP,USO}_D1.csv so MT5 Macro engine actually runs inside Omni!
+    etf_dates = pd.date_range("2025-06-01", "2026-11-22", freq="D")
+    for sym_i, sym in enumerate(("GLD", "SPY", "QQQ", "TLT", "UUP", "USO")):
+        ep = etf_dir / f"{sym}_D1.csv"
+        rows = ["time,open,high,low,close,volume"]
+        px = 100.0 + sym_i * 25.0
+        for d_i, dt_e in enumerate(etf_dates):
+            px *= 1.0 + (0.0015 if (d_i % 3 != 0) else -0.001)
+            rows.append(f"{dt_e.strftime('%Y-%m-%d')},{px:.4f},{px*1.01:.4f},{px*0.99:.4f},{px:.4f},1000000")
+        ep.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        os.utime(ep, (now_0915 - 600.0, now_0915 - 600.0))
+
+    gld_p = etf_dir / "GLD_D1.csv"
+    orig_gld_bytes = gld_p.read_bytes()
+    gld_lines = orig_gld_bytes.decode("utf-8").splitlines()
+    mut_lines = list(gld_lines)
+    for k in range(1, 11):
+        parts = mut_lines[-k].split(",")
+        mult = 1.0 + 0.01 * (11 - k)
+        for j in (1, 2, 3, 4):
+            parts[j] = f"{float(parts[j]) * mult:.4f}"
+        mut_lines[-k] = ",".join(parts)
+    mut_gld_bytes = ("\n".join(mut_lines) + "\n").encode("utf-8")
+
+    # 1. HIGH #1: Atomically swapping data/etf_live/GLD_D1.csv AFTER freshness MUST NOT change MT5/Omni weights or NAV!
+    base_tick = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=True)
+    assert base_tick["status"] == "DRY_RUN_PREVIEW"
+
+    real_check = shadow.check_live_data_freshness
+    def _swap_gld(*args, **kwargs):
+        res = real_check(*args, **kwargs)
+        tmp_g = etf_dir / "GLD_D1.swap"
+        tmp_g.write_bytes(mut_gld_bytes)
+        os.replace(tmp_g, gld_p)
+        return res
+
+    monkeypatch.setattr(shadow, "check_live_data_freshness", _swap_gld)
+    for enf in (True, False):
+        gld_p.write_bytes(orig_gld_bytes)
+        os.utime(gld_p, (now_0915 - 600.0, now_0915 - 600.0))
+        t_sw = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=enf, dry_run=True)
+        assert t_sw["all_exchanges_separate_snapshot"]["ending_nav_usd"] == base_tick["all_exchanges_separate_snapshot"]["ending_nav_usd"]
+        assert t_sw["all_exchanges_target_weights"] == base_tick["all_exchanges_target_weights"]
+    monkeypatch.setattr(shadow, "check_live_data_freshness", real_check)
+    gld_p.write_bytes(orig_gld_bytes)
+    os.utime(gld_p, (now_0915 - 600.0, now_0915 - 600.0))
+
+    def _assert_both_fail_closed() -> None:
+        assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=False, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 2. HIGH #2a: Conflicting timestamps (index=Nov 10, bar_close_ts_ms=Nov 18, arrival_ts=Nov 18, omitting Nov 11..17) MUST fail closed!
+    keep_idx = [d for d in btc_idx if not (pd.Timestamp("2026-11-11") <= d <= pd.Timestamp("2026-11-17"))]
+    close_ms_c = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp() * 1000) for d in keep_idx]
+    arr_c = [pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1) for d in keep_idx]
+    p10 = keep_idx.index(pd.Timestamp("2026-11-10"))
+    close_ms_c[p10] = int(pd.Timestamp("2026-11-18T00:00:00Z").timestamp() * 1000)
+    arr_c[p10] = pd.Timestamp("2026-11-18T00:00:00Z")
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"bar_close_ts_ms": close_ms_c, "arrival_ts": arr_c, "c": [1000.0 + i for i in range(len(keep_idx))], "v": [1e6] * len(keep_idx)}, index=pd.DatetimeIndex(keep_idx))),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    _assert_both_fail_closed()
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+
+    # 2b. HIGH #2b: arrival_ts = close + 100 ns MUST fail closed (exact integer ns comparison!)
+    arr_ns_plus100 = [pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1) for d in btc_idx]
+    arr_ns_plus100[-1] = arr_ns_plus100[-1] + pd.Timedelta(nanoseconds=100)
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"arrival_ts": arr_ns_plus100, "c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    _assert_both_fail_closed()
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+
+    # 3. HIGH #3: Last 5 BTC closes = NaN (valid timestamps through Nov 22!) MUST fail closed (never publish 1.44x HL leverage on stale Nov 17 prices!)
+    closes_nan5 = list(closes)
+    for k in range(1, 6):
+        closes_nan5[-k] = float("nan")
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes_nan5, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    _assert_both_fail_closed()
+
+    # 5. HIGH #5: Backward tick (09:16Z -> 09:15Z) AND duplicate tick retry (09:16Z -> 09:16Z) MUST fail closed with zero writes!
+    btc_pq.write_bytes(orig_btc_bytes)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    now_0916 = now_0915 + 60.0
+    r_0916 = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0916, enforce_freshness=True, dry_run=False)
+    assert r_0916["status"] == "ACTIVE_FORWARD_SHADOW_TICK" and r_0916["wrote_files"] is True
+    for bad_ts in (now_0915, now_0916):
+        for enf in (True, False):
+            r_bad = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=bad_ts, enforce_freshness=enf, dry_run=False)
+            assert r_bad["status"] == "FAIL_CLOSED_BACKWARD_OR_DUPLICATE_TICK"
+            assert r_bad["wrote_files"] is False
+            assert r_bad["hl_only_target_weights"] == {}
+    lp = tmp_path / "state" / "paper" / "grand_main_stack" / "forward_shadow_ledger.jsonl"
+    lat = json.loads((tmp_path / "state" / "paper" / "grand_main_stack" / "forward_shadow_latest.json").read_text(encoding="utf-8"))
+    assert len(lp.read_text(encoding="utf-8").splitlines()) == 1
+    assert lat["as_of_utc"] == "2026-11-23T09:16:00Z"

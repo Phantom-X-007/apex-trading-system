@@ -3066,6 +3066,30 @@ def persist_grand_main_artifacts(
         elif summary_path.exists():
             raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: grand ledger missing while summary snapshot exists")
 
+        # HIGH #4: Verify existing summary snapshot matches the pre-append ledger head (detects truncated valid prefix!)
+        had_summary = summary_path.exists()
+        prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
+        if had_summary and prev_summary_text is not None:
+            try:
+                existing_snap = json.loads(prev_summary_text)
+            except Exception as exc_s:
+                raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing grand summary invalid JSON ({exc_s})") from exc_s
+            if not isinstance(existing_snap, Mapping):
+                raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: existing grand summary non-object")
+            prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()]
+            last_entry = json.loads(prev_lines[-1]) if prev_lines else {}
+            if str(existing_snap.get("summary_sha256") or "") != str(last_entry.get("summary_sha256") or ""):
+                raise ValueError(
+                    "FAIL_CLOSED_CORRUPTED_LEDGER: grand ledger truncation or summary_sha256 mismatch vs snapshot"
+                )
+            chk = existing_snap.get("ledger_checkpoint")
+            if isinstance(chk, Mapping):
+                if str(chk.get("head_sha256") or "") != prev_hash or chk.get("entries") != seq:
+                    raise ValueError(
+                        f"FAIL_CLOSED_CORRUPTED_LEDGER: grand ledger checkpoint mismatch "
+                        f"(snapshot={chk.get('entries')}:{str(chk.get('head_sha256'))[:12]} vs ledger={seq}:{prev_hash[:12]})"
+                    )
+
         flag = summary.get("flagship_grand_stack") or {}
         body = {
             "seq": seq,
@@ -3084,9 +3108,9 @@ def persist_grand_main_artifacts(
         entry = dict(body)
         entry["entry_sha256"] = sha
 
-        had_summary = summary_path.exists()
-        prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
-        summary_text = dumps_strict_json(summary, indent=2) + "\n"
+        persisted_summary = dict(summary)
+        persisted_summary["ledger_checkpoint"] = {"entries": seq + 1, "head_sha256": sha}
+        summary_text = dumps_strict_json(persisted_summary, indent=2) + "\n"
         new_ledger_text = prev_ledger_text + dumps_strict_json(entry) + "\n"
         wal_path = out_dir / ".apex_pending_commit.json"
         wal_payload = dumps_strict_json(
@@ -3399,10 +3423,11 @@ def _exact_int_on_utc_grid(iv: int, *, period_s: int) -> bool:
 
 def _parse_scalar_ts_utc_close_and_date(
     val: Any, *, is_daily: bool = True, col_name: str = ""
-) -> Tuple[Optional[float], Optional[Any], bool]:
-    """Unit-aware UTC timestamp parser -> (bar_close_ts_utc, bar_date_ts, is_off_grid).
+) -> Tuple[Optional[int], Optional[Any], bool]:
+    """Exact nanosecond UTC timestamp parser -> (bar_close_ns_utc, bar_date_ts, is_off_grid).
 
-    Uses exact integer modulo before float conversion so even +100ns off-grid daily bars are caught.
+    Uses arbitrary-precision integer nanoseconds so even +100ns off-grid or +100ns late arrivals
+    are caught with zero IEEE-754 float64 rounding!
     """
     from datetime import datetime, timedelta, timezone
     import pandas as pd
@@ -3414,9 +3439,13 @@ def _parse_scalar_ts_utc_close_and_date(
             return None, None, False
     except Exception:
         pass
-    t_sec: Optional[float] = None
-    exact_subsec_nonzero = False
-    exact_int_val: Optional[int] = None
+
+    _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    _NS_PER_SEC = 1_000_000_000
+    _NS_PER_DAY = 86_400 * _NS_PER_SEC
+    _MIN_NS = 946_684_800 * _NS_PER_SEC
+
+    t_ns: Optional[int] = None
     if hasattr(val, "timestamp"):
         ts_pd = pd.Timestamp(val)
         if pd.isna(ts_pd):
@@ -3425,34 +3454,33 @@ def _parse_scalar_ts_utc_close_and_date(
             ts_pd = ts_pd.tz_localize("UTC")
         else:
             ts_pd = ts_pd.tz_convert("UTC")
-        t_sec = float(ts_pd.timestamp())
-        ns_part = int(getattr(ts_pd, "nanosecond", 0) or 0)
-        exact_subsec_nonzero = (ns_part != 0) or (ts_pd.microsecond != 0)
+        t_ns = int(ts_pd.value)
     elif isinstance(val, numbers.Integral):
         iv = int(val)
         if iv < 946_684_800:
             return None, None, False
-        exact_int_val = iv
         if iv >= 10**17:
-            t_sec = iv / 1e9
+            t_ns = iv
         elif iv >= 10**14:
-            t_sec = iv / 1e6
+            t_ns = iv * 1_000
         elif iv >= 10**11:
-            t_sec = iv / 1e3
+            t_ns = iv * 1_000_000
         else:
-            t_sec = float(iv)
+            t_ns = iv * _NS_PER_SEC
     elif isinstance(val, numbers.Real):
         fv = float(val)
         if not math.isfinite(fv) or fv < 946_684_800.0:  # >= 2000-01-01 UTC; excludes RangeIndex 0,1,2...
             return None, None, False
-        if fv >= 1e17:
-            t_sec = fv / 1e9  # nanoseconds
+        if fv >= 1e25:
+            t_ns = 10**25
+        elif fv >= 1e17:
+            t_ns = int(round(fv))
         elif fv >= 1e14:
-            t_sec = fv / 1e6  # microseconds
+            t_ns = int(round(fv * 1e3))
         elif fv >= 1e11:
-            t_sec = fv / 1e3  # milliseconds
+            t_ns = int(round(fv * 1e6))
         else:
-            t_sec = fv
+            t_ns = int(round(fv * 1e9))
     else:
         s = str(val).strip()
         if not s:
@@ -3471,44 +3499,33 @@ def _parse_scalar_ts_utc_close_and_date(
                 ts_pd = ts_pd.tz_localize("UTC")
             else:
                 ts_pd = ts_pd.tz_convert("UTC")
-            t_sec = float(ts_pd.timestamp())
-            ns_part = int(getattr(ts_pd, "nanosecond", 0) or 0)
-            exact_subsec_nonzero = (ns_part != 0) or (ts_pd.microsecond != 0)
+            t_ns = int(ts_pd.value)
         except Exception:
             return None, None, False
-    if t_sec is None or not math.isfinite(t_sec) or t_sec < 946_684_800.0:
+
+    if t_ns is None or t_ns < _MIN_NS:
         return None, None, False
-    try:
-        dt_u = datetime.fromtimestamp(t_sec, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return t_sec, None, False
     col_l = col_name.lower()
     is_arrival = ("arrival" in col_l) or ("received" in col_l) or ("ingested" in col_l)
     is_explicit_close = ("close" in col_l) or is_arrival
-    if exact_int_val is not None:
-        is_midnight = _exact_int_on_utc_grid(exact_int_val, period_s=86_400)
-    else:
-        is_midnight = (
-            (not exact_subsec_nonzero)
-            and dt_u.hour == 0
-            and dt_u.minute == 0
-            and dt_u.second == 0
-            and dt_u.microsecond == 0
-        )
+    is_midnight = (t_ns % _NS_PER_DAY) == 0
     off_grid = bool(is_daily and (not is_arrival) and (not is_midnight))
     if is_daily and not is_explicit_close:
         if is_midnight:
-            close_ts = t_sec + 86_400.0
+            close_ns = t_ns + _NS_PER_DAY
         else:
-            # Off-grid intraday timestamp on a UTC daily bar cannot close before UTC day end!
-            day_start = datetime(dt_u.year, dt_u.month, dt_u.day, tzinfo=timezone.utc).timestamp()
-            close_ts = day_start + 86_400.0
+            # Off-grid intraday/subsecond timestamp on a UTC daily bar cannot close before UTC day end!
+            close_ns = ((t_ns // _NS_PER_DAY) + 1) * _NS_PER_DAY
     else:
-        close_ts = t_sec
+        close_ns = t_ns
+    try:
+        dt_u = _EPOCH_UTC + timedelta(seconds=(t_ns // _NS_PER_SEC))
+    except (OverflowError, OSError, ValueError):
+        return close_ns, None, off_grid
     # An explicit midnight close timestamp (e.g. bar_close_ts_ms=2026-11-23T00:00Z) labels the open-labelled
     # daily bar that opened 24h earlier (2026-11-22), so the newest closed bar is preserved!
     label_dt = (dt_u - timedelta(days=1)) if (is_daily and ("close" in col_l) and is_midnight) else dt_u
-    return close_ts, pd.Timestamp(label_dt.strftime("%Y-%m-%d")), off_grid
+    return close_ns, pd.Timestamp(label_dt.strftime("%Y-%m-%d")), off_grid
 
 
 def _read_closed_daily_parquet_series(
@@ -3517,15 +3534,17 @@ def _read_closed_daily_parquet_series(
     *,
     now_ts: Optional[float] = None,
 ) -> Tuple[Any, bool]:
-    """Align daily parquet using MAX(index, all timestamp cols) and fail closed on unclosed, off-grid, null-index, or late-arriving bars."""
+    """Align daily parquet using exact integer ns across index & all timestamp cols, failing closed on unclosed, off-grid, conflicting, null-index, or late-arriving bars."""
     import pandas as pd
 
     n_rows = len(df)
     if n_rows == 0:
         return pd.Series(dtype=float), False
 
-    eff_close_ts: List[Optional[float]] = [None] * n_rows
-    eff_arrival_ts: List[Optional[float]] = [None] * n_rows
+    now_ns: Optional[int] = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
+    bar_min_ns: List[Optional[int]] = [None] * n_rows
+    bar_max_ns: List[Optional[int]] = [None] * n_rows
+    eff_arrival_ns: List[Optional[int]] = [None] * n_rows
     eff_dates: List[Optional[Any]] = [None] * n_rows
     row_bad: List[bool] = [False] * n_rows
     saw_unclosed = False
@@ -3535,10 +3554,11 @@ def _read_closed_daily_parquet_series(
             if iv is None or pd.isna(iv):
                 row_bad[i] = True
                 continue
-            c_ts, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(iv, is_daily=True, col_name="index")
+            c_ns, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(iv, is_daily=True, col_name="index")
             if off_g:
                 row_bad[i] = True
-            eff_close_ts[i] = c_ts
+            bar_min_ns[i] = c_ns
+            bar_max_ns[i] = c_ns
             eff_dates[i] = c_dt
 
     for tcol in (
@@ -3552,15 +3572,18 @@ def _read_closed_daily_parquet_series(
                 if col_vals[i] is None or pd.isna(col_vals[i]):
                     row_bad[i] = True
                     continue
-                c_ts, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol)
+                c_ns, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol)
                 if off_g:
                     row_bad[i] = True
                 if is_arrival:
-                    if c_ts is not None and (eff_arrival_ts[i] is None or c_ts > eff_arrival_ts[i]):
-                        eff_arrival_ts[i] = c_ts
+                    if c_ns is not None and (eff_arrival_ns[i] is None or c_ns > eff_arrival_ns[i]):
+                        eff_arrival_ns[i] = c_ns
                 else:
-                    if c_ts is not None and (eff_close_ts[i] is None or c_ts > eff_close_ts[i]):
-                        eff_close_ts[i] = c_ts
+                    if c_ns is not None:
+                        if bar_min_ns[i] is None or c_ns < bar_min_ns[i]:
+                            bar_min_ns[i] = c_ns
+                        if bar_max_ns[i] is None or c_ns > bar_max_ns[i]:
+                            bar_max_ns[i] = c_ns
                     if c_dt is not None and (eff_dates[i] is None or c_dt > eff_dates[i]):
                         eff_dates[i] = c_dt
 
@@ -3570,16 +3593,19 @@ def _read_closed_daily_parquet_series(
     for i in range(n_rows):
         if not math.isfinite(vals[i]):
             continue
-        if row_bad[i] or eff_close_ts[i] is None or eff_dates[i] is None:
-            # Populated row with null index, null timestamp cell, or off-grid timestamp MUST fail closed!
+        if row_bad[i] or bar_min_ns[i] is None or bar_max_ns[i] is None or eff_dates[i] is None:
             saw_unclosed = True
             continue
-        if now_ts is not None and eff_close_ts[i] > now_ts:
+        # HIGH #2: Conflicting bar-close timestamps on the same row (e.g. index=Nov 10 vs bar_close_ts_ms=Nov 18) MUST fail closed!
+        if bar_min_ns[i] != bar_max_ns[i]:
             saw_unclosed = True
             continue
-        if eff_arrival_ts[i] is not None:
-            if (now_ts is not None and eff_arrival_ts[i] > now_ts) or (eff_arrival_ts[i] > eff_close_ts[i]):
-                # HIGH #5: Late-arriving historical bar (arrival_ts > bar_close_ts) MUST NOT rewrite prior dates!
+        if now_ns is not None and bar_max_ns[i] > now_ns:
+            saw_unclosed = True
+            continue
+        if eff_arrival_ns[i] is not None:
+            # Exact nanosecond arrival check against earliest row bar close (catches close + 100ns & late backfills!)
+            if (now_ns is not None and eff_arrival_ns[i] > now_ns) or (eff_arrival_ns[i] > bar_min_ns[i]):
                 saw_unclosed = True
                 continue
         kept_dates.append(eff_dates[i])
@@ -3841,7 +3867,130 @@ def _load_live_core_early_nov_sleeves(
     return results, warnings
 
 
+class _HermeticLiveSnapshotRoot:
+    """Materialize validated live feed bytes into an isolated temporary root so ZERO downstream engine
+    (Core, Top-150, Omni, MT5, Meme, HLP, Founder-Chassis, Builder, Wave 18) can reopen mutated live files!
+    """
+
+    def __init__(
+        self,
+        root_p: Path,
+        validated_file_bytes: Optional[Mapping[Path, bytes]],
+        *,
+        now_eff: Optional[float] = None,
+    ) -> None:
+        self._root_p = root_p.resolve()
+        self._snap = validated_file_bytes
+        self._now_eff = now_eff
+        self._tmp_root: Optional[Path] = None
+        self._junctions: List[Path] = []
+
+    def _link_dir(self, src: Path, dst: Path) -> None:
+        if os.name == "nt":
+            import _winapi  # Built-in Windows stdlib; requires zero admin privileges
+
+            _winapi.CreateJunction(str(src), str(dst))
+        else:
+            os.symlink(str(src), str(dst), target_is_directory=True)
+        self._junctions.append(dst)
+
+    def _link_or_copy_file(self, src: Path, dst: Path) -> None:
+        try:
+            os.link(src, dst)
+        except OSError:
+            import shutil
+
+            shutil.copy2(src, dst)
+
+    def __enter__(self) -> Path:
+        if self._snap is None:
+            return self._root_p
+        tmp_dir = Path(tempfile.mkdtemp(prefix="apex_live_snap_"))
+        self._tmp_root = tmp_dir
+        snap_data = tmp_dir / "data"
+        snap_data.mkdir(parents=True, exist_ok=True)
+
+        real_data = self._root_p / "data"
+        live_top_names = {"live_hl", "etf_live"}
+        if real_data.is_dir():
+            for child in real_data.iterdir():
+                name_l = child.name.lower()
+                if name_l in live_top_names:
+                    continue
+                if name_l == "hl" and child.is_dir():
+                    snap_hl = snap_data / "hl"
+                    snap_hl.mkdir(parents=True, exist_ok=True)
+                    for hl_child in child.iterdir():
+                        if hl_child.name.lower() == "live":
+                            continue
+                        dst_hl = snap_hl / hl_child.name
+                        if hl_child.is_dir():
+                            self._link_dir(hl_child, dst_hl)
+                        elif hl_child.is_file():
+                            self._link_or_copy_file(hl_child, dst_hl)
+                    continue
+                dst = snap_data / child.name
+                if child.is_dir():
+                    self._link_dir(child, dst)
+                elif child.is_file():
+                    self._link_or_copy_file(child, dst)
+
+        # Materialize ONLY the exact immutable validated bytes for all 5 live feed directories!
+        snap_mtime = (float(self._now_eff) - 60.0) if self._now_eff is not None else float(time.time())
+        for orig_p, raw_b in self._snap.items():
+            try:
+                rel = orig_p.resolve().relative_to(self._root_p)
+            except ValueError:
+                continue
+            dst_p = tmp_dir / rel
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            dst_p.write_bytes(raw_b)
+            try:
+                os.utime(dst_p, (snap_mtime, snap_mtime))
+            except OSError:
+                pass
+        return tmp_dir
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        # Remove every junction/symlink FIRST (never recursing into real workspace dirs!), then delete temp root!
+        for j in reversed(self._junctions):
+            try:
+                if os.name == "nt":
+                    os.rmdir(j)
+                else:
+                    j.unlink()
+            except OSError:
+                pass
+        self._junctions.clear()
+        if self._tmp_root is not None and self._tmp_root.exists():
+            import shutil
+
+            shutil.rmtree(self._tmp_root, ignore_errors=True)
+            self._tmp_root = None
+
+
 def load_grand_main_real_panel_from_disk(
+    root: Path,
+    *,
+    start_date: str = "2024-01-01",
+    end_date: Optional[str] = None,
+    now_ts: Optional[float] = None,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+) -> GrandMarketPanel:
+    """Invoke ALL real on-disk PC engines across Waves 1-18 inside a hermetic validated live snapshot root."""
+    root_p = Path(root).resolve()
+    now_eff = float(now_ts) if now_ts is not None else float(time.time())
+    with _HermeticLiveSnapshotRoot(root_p, validated_file_bytes, now_eff=now_eff) as eff_root:
+        return _load_grand_main_real_panel_from_disk_impl(
+            eff_root,
+            start_date=start_date,
+            end_date=end_date,
+            now_ts=now_ts,
+            validated_file_bytes=None,
+        )
+
+
+def _load_grand_main_real_panel_from_disk_impl(
     root: Path,
     *,
     start_date: str = "2024-01-01",
