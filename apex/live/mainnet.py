@@ -1710,9 +1710,12 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if not disarm(why_short, expected_arm=a):
             return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         if keep_stops and left:
-            with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
-                if armed() is None:
-                    xs.remember(STATE, told="disarmed")  # only while still disarmed under lock, never mutating a newer arm's bookkeeping
+            try:
+                with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
+                    if armed() is None:
+                        xs.remember(STATE, told="disarmed")  # only while still disarmed under lock, never mutating a newer arm's bookkeeping
+            except Exception:
+                pass  # never let stop-bookkeeping lock contention suppress the disarm alert below
         _alert(f"APEX MAINNET DISARMED: {why_label}. Nothing manages the real account now: open it and check its positions.{flat_note}{left}")
         return {"status": "disarmed", "reason": why_label}
 
@@ -1835,9 +1838,13 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     stops = _exch_stops(venue, cfg, now) if not halted or closing else {"on": xs.switched_on(cfg), "held": "HALT in place: the stops on the exchange are left as they rest"}
     if cap_mismatch_reason:
         # Pending FLATTEN ran close-only first so risk reduction was never blocked.
-        # Keep close-only retries active while FLATTEN is still set and positions remain open (e.g., flatten_incomplete).
+        # Keep close-only retries active while FLATTEN is still set and positions remain open (e.g., flatten_incomplete)
+        # or any venue sub-dex (e.g. builder_dex under PARTIAL_ACCOUNT_READ) was unread so flatness is not proven.
         try:
             rem_pos = venue.account()[1]
+            rem_unread = set(unread) | set(getattr(venue, "unread", None) or [])
+            if rem_unread:
+                rem_pos = None
         except Exception:
             rem_pos = None
         still_closing = FLATTEN.exists() and (
@@ -1860,9 +1867,12 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                 rem_left = _stops_left(xs.status(STATE)) if keep_end else _stops_before_disarm(env, cfg, now, exchange, expected_arm=a)
                 if disarm(cap_mismatch_reason, expected_arm=a):
                     if rem_left and keep_end:
-                        with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
-                            if armed() is None:
-                                xs.remember(STATE, told="disarmed")
+                        try:
+                            with se.state_lock(wait_s=10.0, path=CONFIG.parent / ".cfg.lock"):
+                                if armed() is None:
+                                    xs.remember(STATE, told="disarmed")
+                        except Exception:
+                            pass  # never let stop-bookkeeping lock contention suppress the disarm alert below
                     did_flat = isinstance(out, dict) and out.get("status") == "flattened"
                     prefix = "APEX MAINNET DISARMED after FLATTEN pass" if did_flat else "APEX MAINNET DISARMED (cap mismatch; no openings allowed)"
                     _alert(f"{prefix}: {cap_mismatch_reason}.{rem_left}")

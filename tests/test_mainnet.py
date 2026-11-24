@@ -1267,3 +1267,37 @@ def test_codex_r4_rejected_flatten_close_stays_armed_close_only_until_flat(monke
     assert "disarmed_after_flatten" in r2
     assert M.armed() is None
     assert attempts[0] == 2
+
+
+def test_opus_r5_partial_account_read_unread_builder_dex_keeps_close_only_retry_armed(monkeypatch):
+    """Opus 5.5 Round-5 Finding: unread builder_dex under PARTIAL_ACCOUNT_READ cannot disarm while xyz positions may still be open."""
+    from apex.live import oms_switches as sw, stack_exec as se
+    ready_cfg()
+    M.set_config({"cap_usd": 5_000.0, "exch_stops": True, "flatten_keeps_stops": True})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+    M._save(M.CONFIG, {**M.config(), "cap_usd": 30_000.0})
+    M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
+    M.FLATTEN.write_text("owner flatten\n", encoding="utf-8")
+
+    monkeypatch.setattr(sw, "PARTIAL_ACCOUNT_READ", True)
+    monkeypatch.setattr(M, "_alert", lambda *a, **k: None)
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {
+        "items": [{"key": "limits", "ok": True, "label": "ok"}],
+        "account": {"equity": 5_000.0, "positions": {}, "mode": "unifiedAccount", "unread": ["builder_dex"]},
+    })
+    monkeypatch.setattr(M, "key_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "ccxt_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_foreign_fills_checked", lambda *a, **k: ([], True))
+    monkeypatch.setattr(M, "_exch_stops", lambda *a, **k: {"on": True, "held": "builder_dex unread"})
+    monkeypatch.setattr(M, "builder_markets", lambda *a, **k: set())
+
+    def se_run_main_flat(**kwargs):
+        kwargs["built"][0].unread = ["builder_dex"]
+        return {"status": "flattened", "orders": [], "failed": 0}
+
+    monkeypatch.setattr(se, "run", se_run_main_flat)
+    res = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, exchange=FakeEx(), post=fake_post(positions={}))
+    assert "close_only_retry" in res
+    assert "disarmed_after_flatten" not in res
+    assert M.armed() is not None and M.armed()["cap_usd"] == 5_000.0
