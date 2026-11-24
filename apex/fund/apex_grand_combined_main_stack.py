@@ -3527,34 +3527,71 @@ def _parse_scalar_ts_utc_close_and_date(
             return None, None, False
         if s.isdigit():
             return _parse_scalar_ts_utc_close_and_date(int(s), is_daily=is_daily, col_name=col_name)
-        try:
-            from decimal import Decimal as _Dec, InvalidOperation as _InvOp, ROUND_CEILING as _RCEIL
-
-            dec = _Dec(s)
-            if not dec.is_finite() or dec < _Dec("946684800"):
-                return None, None, False
-            if dec >= _Dec("1e25"):
-                t_ns = 10**25
-            elif dec >= _Dec("1e17"):
-                t_ns = int(dec.to_integral_value(rounding=_RCEIL))
-            elif dec >= _Dec("1e14"):
-                t_ns = int((dec * _Dec("1000")).to_integral_value(rounding=_RCEIL))
-            elif dec >= _Dec("1e11"):
-                t_ns = int((dec * _Dec("1000000")).to_integral_value(rounding=_RCEIL))
-            else:
-                t_ns = int((dec * _Dec("1000000000")).to_integral_value(rounding=_RCEIL))
-        except (_InvOp, ValueError):
+        if len(s) >= 10 and s[4] == "-" and s[7] == "-":
             try:
-                ts_pd = pd.Timestamp(s)
-                if pd.isna(ts_pd):
-                    return None, None, False
-                if ts_pd.tzinfo is None:
-                    ts_pd = ts_pd.tz_localize("UTC")
+                iso = s.replace("Z", "+00:00")
+                extra_ns = 0
+                iso_parse = iso
+                if "." in iso:
+                    head, rest = iso.split(".", 1)
+                    idx_end = 0
+                    for idx_ch, ch in enumerate(rest):
+                        if ch.isdigit():
+                            idx_end = idx_ch + 1
+                        else:
+                            break
+                    if idx_end > 0:
+                        f_str = rest[:idx_end]
+                        if len(f_str) > 9 and any(c != "0" for c in f_str[9:]):
+                            base_ns = int(f_str[:9])
+                            extra_ns = base_ns if base_ns == 999_999_999 else (base_ns + 1)
+                        else:
+                            extra_ns = int(f_str[:9].ljust(9, "0"))
+                        iso_parse = head + rest[idx_end:]
+                if len(iso_parse) == 10:
+                    dt_i = datetime.fromisoformat(iso_parse + "T00:00:00+00:00")
                 else:
-                    ts_pd = ts_pd.tz_convert("UTC")
-                t_ns = int(ts_pd.value)
-            except Exception:
-                return None, None, False
+                    dt_i = datetime.fromisoformat(iso_parse)
+                    if dt_i.tzinfo is None:
+                        dt_i = dt_i.replace(tzinfo=timezone.utc)
+                    else:
+                        dt_i = dt_i.astimezone(timezone.utc)
+                delta = dt_i - _EPOCH_UTC
+                t_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + extra_ns
+            except ValueError:
+                t_ns = None
+        if t_ns is None:
+            try:
+                from decimal import Decimal as _Dec, InvalidOperation as _InvOp, ROUND_CEILING as _RCEIL
+
+                dec = _Dec(s)
+                if not dec.is_finite() or dec < _Dec("946684800"):
+                    return None, None, False
+                if dec >= _Dec("1e25"):
+                    t_ns = 10**25
+                else:
+                    if dec >= _Dec("1e17"):
+                        ns_dec = dec
+                    elif dec >= _Dec("1e14"):
+                        ns_dec = dec * _Dec("1000")
+                    elif dec >= _Dec("1e11"):
+                        ns_dec = dec * _Dec("1000000")
+                    else:
+                        ns_dec = dec * _Dec("1000000000")
+                    ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
+                    t_ns = (ceiled - 1) if (ns_dec < _Dec(ceiled) and (ceiled % _NS_PER_SEC) == 0) else ceiled
+            except (_InvOp, ValueError):
+                try:
+                    ts_pd = pd.Timestamp(s)
+                    if pd.isna(ts_pd):
+                        return None, None, False
+                    if ts_pd.tzinfo is None:
+                        ts_pd = ts_pd.tz_localize("UTC")
+                    else:
+                        ts_pd = ts_pd.tz_convert("UTC")
+                    t_ns = int(ts_pd.value)
+                except Exception:
+                    return None, None, False
 
     if t_ns is None or t_ns < _MIN_NS:
         return None, None, False
@@ -3571,13 +3608,15 @@ def _parse_scalar_ts_utc_close_and_date(
             close_ns = ((t_ns // _NS_PER_DAY) + 1) * _NS_PER_DAY
     else:
         close_ns = t_ns
+    if not is_daily:
+        return close_ns, None, off_grid
     try:
         dt_u = _EPOCH_UTC + timedelta(seconds=(t_ns // _NS_PER_SEC))
     except (OverflowError, OSError, ValueError):
         return close_ns, None, off_grid
     # An explicit midnight close timestamp (e.g. bar_close_ts_ms=2026-11-23T00:00Z) labels the open-labelled
     # daily bar that opened 24h earlier (2026-11-22), so the newest closed bar is preserved!
-    label_dt = (dt_u - timedelta(days=1)) if (is_daily and ("close" in col_l) and is_midnight) else dt_u
+    label_dt = (dt_u - timedelta(days=1)) if (("close" in col_l) and is_midnight) else dt_u
     return close_ns, pd.Timestamp(label_dt.strftime("%Y-%m-%d")), off_grid
 
 
@@ -3597,7 +3636,8 @@ def _read_closed_daily_parquet_series(
     now_ns: Optional[int] = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
     bar_min_ns: List[Optional[int]] = [None] * n_rows
     bar_max_ns: List[Optional[int]] = [None] * n_rows
-    eff_arrival_ns: List[Optional[int]] = [None] * n_rows
+    eff_arrival_min_ns: List[Optional[int]] = [None] * n_rows
+    eff_arrival_max_ns: List[Optional[int]] = [None] * n_rows
     eff_dates: List[Optional[Any]] = [None] * n_rows
     row_bad: List[bool] = [False] * n_rows
     saw_unclosed = False
@@ -3614,25 +3654,34 @@ def _read_closed_daily_parquet_series(
             bar_max_ns[i] = c_ns
             eff_dates[i] = c_dt
 
-    for tcol in (
-        "open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "event_ts_ms",
-        "arrival_ts_ms", "arrival_ts", "received_ts_ms", "received_ts", "ingested_ts_ms",
-    ):
-        if tcol in df.columns:
+    _TS_COLS_LOWER = frozenset({
+        "open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "bar_close_ts", "event_ts_ms",
+        "arrival_ts_ms", "arrival_ts", "received_ts_ms", "received_ts", "received_at", "ingested_ts_ms", "ingested_ts",
+    })
+    for tcol in df.columns:
+        tcol_l = str(tcol).strip().lower()
+        if tcol_l in _TS_COLS_LOWER:
             col_vals = df[tcol].tolist()
-            is_arrival = ("arrival" in tcol) or ("received" in tcol) or ("ingested" in tcol)
+            is_arrival = ("arrival" in tcol_l) or ("received" in tcol_l) or ("ingested" in tcol_l)
             for i in range(n_rows):
                 if col_vals[i] is None or pd.isna(col_vals[i]):
                     row_bad[i] = True
                     continue
-                c_ns, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol)
+                c_ns, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol_l)
                 if off_g:
                     row_bad[i] = True
                 if is_arrival:
-                    if c_ns is not None and (eff_arrival_ns[i] is None or c_ns > eff_arrival_ns[i]):
-                        eff_arrival_ns[i] = c_ns
+                    if c_ns is None:
+                        row_bad[i] = True
+                    else:
+                        if eff_arrival_min_ns[i] is None or c_ns < eff_arrival_min_ns[i]:
+                            eff_arrival_min_ns[i] = c_ns
+                        if eff_arrival_max_ns[i] is None or c_ns > eff_arrival_max_ns[i]:
+                            eff_arrival_max_ns[i] = c_ns
                 else:
-                    if c_ns is not None:
+                    if c_ns is None:
+                        row_bad[i] = True
+                    else:
                         if bar_min_ns[i] is None or c_ns < bar_min_ns[i]:
                             bar_min_ns[i] = c_ns
                         if bar_max_ns[i] is None or c_ns > bar_max_ns[i]:
@@ -3653,8 +3702,7 @@ def _read_closed_daily_parquet_series(
             saw_unclosed = True
             continue
         if not math.isfinite(vals[i]) or (is_price_col and vals[i] <= 0.0):
-            if is_price_col and (not math.isfinite(vals[i]) or vals[i] <= 0.0):
-                saw_unclosed = True
+            saw_unclosed = True
             continue
         if row_bad[i] or bar_min_ns[i] is None or bar_max_ns[i] is None or eff_dates[i] is None:
             saw_unclosed = True
@@ -3666,12 +3714,12 @@ def _read_closed_daily_parquet_series(
         if now_ns is not None and bar_max_ns[i] > now_ns:
             saw_unclosed = True
             continue
-        if eff_arrival_ns[i] is not None:
-            # Exact nanosecond arrival check: arrival MUST NOT precede bar close/open nor exceed bar close or decision time!
+        if eff_arrival_max_ns[i] is not None or eff_arrival_min_ns[i] is not None:
+            # Exact nanosecond arrival check across BOTH min and max arrival cols (a valid received_ts cannot mask premature arrival_ts!)
             if (
-                (now_ns is not None and eff_arrival_ns[i] > now_ns)
-                or (eff_arrival_ns[i] > bar_min_ns[i])
-                or (eff_arrival_ns[i] < bar_min_ns[i])
+                (now_ns is not None and eff_arrival_max_ns[i] is not None and eff_arrival_max_ns[i] > now_ns)
+                or (eff_arrival_max_ns[i] is not None and eff_arrival_max_ns[i] > bar_min_ns[i])
+                or (eff_arrival_min_ns[i] is not None and eff_arrival_min_ns[i] < bar_min_ns[i])
             ):
                 saw_unclosed = True
                 continue
@@ -3829,37 +3877,76 @@ def _load_live_core_early_nov_sleeves(
             warnings.append(f"core_hl_carry_binance_ranked: {exc}")
 
         # 4. Core Macro Shadow ETF-to-Perp Spillover (SPY/QQQ/GLD/UUP/TLT -> BTC/ETH/SOL)
+        def _parse_pos_finite_price_str(raw_v: Any) -> Optional[float]:
+            if raw_v is None or isinstance(raw_v, bool):
+                return None
+            s = str(raw_v).strip()
+            if not s or s.lower() in ("true", "false", "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+                return None
+            try:
+                fv = float(s)
+            except (TypeError, ValueError):
+                return None
+            return fv if (math.isfinite(fv) and fv > 0.0) else None
+
         def _filter_csv_bars_with_arrival(
-            df_csv: Any, *, tcol_name: str, bar_period_ns: int
+            df_csv: Any, *, tcol_name: str, bar_period_ns: int, price_cols: Sequence[str] = ("close",)
         ) -> Tuple[Any, bool]:
-            """Enforce bar close <= now_ts and arrival_ts causality on CSV bar feeds (ETF D1 & AsiaBreakout H1)."""
+            """Enforce bar close <= now_ts, exact Decimal-ns arrival causality, and finite positive prices on string-read CSV feeds."""
             now_ns_loc = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
             arr_cols = [
                 c for c in df_csv.columns
-                if str(c).strip().lower() in ("arrival_ts", "arrival_ts_ms", "received_ts", "received_ts_ms", "received_at", "ingested_ts_ms")
+                if str(c).strip().lower() in (
+                    "arrival_ts", "arrival_ts_ms", "received_ts", "received_ts_ms",
+                    "received_at", "ingested_ts_ms", "ingested_ts",
+                )
             ]
             t_vals = df_csv[tcol_name].tolist()
             n_r = len(df_csv)
+            bar_open_ns_list: List[Optional[int]] = [None] * n_r
             bar_close_ns_list: List[Optional[int]] = [None] * n_r
             bad_any = False
             keep_mask = [True] * n_r
             for i_r, tv in enumerate(t_vals):
                 c_ns, _, _ = _parse_scalar_ts_utc_close_and_date(tv, is_daily=False, col_name="open_time")
-                if c_ns is None:
+                if c_ns is None or (c_ns % bar_period_ns) != 0:
                     keep_mask[i_r] = False
                     bad_any = True
                     continue
                 close_ns_r = c_ns + bar_period_ns
+                bar_open_ns_list[i_r] = c_ns
                 bar_close_ns_list[i_r] = close_ns_r
                 if now_ns_loc is not None and close_ns_r > now_ns_loc:
                     keep_mask[i_r] = False
                     bad_any = True
+            extra_bar_cols = [
+                c for c in df_csv.columns
+                if c != tcol_name and str(c).strip().lower() in (
+                    "time", "timestamp", "open_time", "date", "ts", "bar_close_ts_ms", "bar_close_ts", "event_ts_ms"
+                )
+            ]
+            for bcol in extra_bar_cols:
+                bcol_l = str(bcol).strip().lower()
+                is_exp_close_b = "close" in bcol_l
+                for i_r, bv in enumerate(df_csv[bcol].tolist()):
+                    if not keep_mask[i_r]:
+                        continue
+                    b_ns, _, _ = _parse_scalar_ts_utc_close_and_date(bv, is_daily=False, col_name=bcol_l)
+                    bc_ns = bar_close_ns_list[i_r]
+                    if b_ns is None or bc_ns is None or (b_ns % bar_period_ns) != 0:
+                        keep_mask[i_r] = False
+                        bad_any = True
+                        continue
+                    eff_b_close = b_ns if is_exp_close_b else (b_ns + bar_period_ns)
+                    if eff_b_close != bc_ns:
+                        keep_mask[i_r] = False
+                        bad_any = True
             for acol in arr_cols:
                 a_vals = df_csv[acol].tolist()
                 for i_r, av in enumerate(a_vals):
                     if not keep_mask[i_r]:
                         continue
-                    a_ns, _, _ = _parse_scalar_ts_utc_close_and_date(av, is_daily=False, col_name=acol)
+                    a_ns, _, _ = _parse_scalar_ts_utc_close_and_date(av, is_daily=False, col_name=str(acol).strip().lower())
                     bc_ns = bar_close_ns_list[i_r]
                     if (
                         a_ns is None
@@ -3870,7 +3957,26 @@ def _load_live_core_early_nov_sleeves(
                     ):
                         keep_mask[i_r] = False
                         bad_any = True
-            return df_csv.loc[keep_mask].copy(), bad_any
+            parsed_prices: Dict[str, List[Optional[float]]] = {}
+            for pc in price_cols:
+                if pc not in df_csv.columns:
+                    continue
+                p_list = [_parse_pos_finite_price_str(v) for v in df_csv[pc].tolist()]
+                parsed_prices[pc] = p_list
+                for i_r, pv in enumerate(p_list):
+                    if pv is None:
+                        keep_mask[i_r] = False
+                        bad_any = True
+            kept_idx = [i_r for i_r, k in enumerate(keep_mask) if k]
+            if not kept_idx:
+                return df_csv.iloc[0:0].copy(), bad_any
+            out_df = df_csv.iloc[kept_idx].copy()
+            out_df["_parsed_bar_open_ts"] = pd.to_datetime(
+                [bar_open_ns_list[i_r] for i_r in kept_idx], unit="ns", utc=True
+            ).tz_localize(None)
+            for pc, p_list in parsed_prices.items():
+                out_df[pc] = [float(p_list[i_r]) for i_r in kept_idx]  # type: ignore[arg-type]
+            return out_df, bad_any
 
         try:
             etf_dir = root_p / "data" / "etf"
@@ -3878,16 +3984,19 @@ def _load_live_core_early_nov_sleeves(
             for sym in ("SPY", "QQQ", "GLD", "UUP", "TLT"):
                 ep = etf_dir / f"{sym}_D1.csv"
                 if ep.exists():
-                    edf = pd.read_csv(ep)
+                    # Round 20 HIGH #1: Read with dtype=str so sub-microsecond arrival_ts strings are NEVER float64-rounded!
+                    edf = pd.read_csv(ep, dtype=str, keep_default_na=False)
                     tcol = "time" if "time" in edf.columns else edf.columns[0]
-                    edf, bad_etf = _filter_csv_bars_with_arrival(edf, tcol_name=tcol, bar_period_ns=86_400 * 1_000_000_000)
+                    edf, bad_etf = _filter_csv_bars_with_arrival(
+                        edf, tcol_name=tcol, bar_period_ns=86_400 * 1_000_000_000, price_cols=("close",)
+                    )
                     if bad_etf and unclosed_flag is not None:
                         unclosed_flag[0] = True
-                    if len(edf) == 0:
+                    if len(edf) == 0 or "close" not in edf.columns:
                         continue
-                    edf[tcol] = pd.to_datetime(edf[tcol]).dt.tz_localize(None).dt.normalize()
-                    edf = edf.drop_duplicates(subset=[tcol], keep="last").set_index(tcol).sort_index()
-                    etf_r[sym] = pd.to_numeric(edf["close"], errors="coerce").pct_change()
+                    edf["_bar_day"] = edf["_parsed_bar_open_ts"].dt.normalize()
+                    edf = edf.drop_duplicates(subset=["_bar_day"], keep="last").set_index("_bar_day").sort_index()
+                    etf_r[sym] = edf["close"].astype(float).pct_change()
             if {"SPY", "QQQ", "UUP"}.issubset(etf_r.keys()) and {"BTC", "ETH"}.issubset(R_hl.columns):
                 E_df = pd.DataFrame(etf_r).reindex(P_hl.index).ffill(limit=3)
                 risk_on = (
@@ -3915,44 +4024,89 @@ def _load_live_core_early_nov_sleeves(
                     False,
                 ))
         except Exception as exc:
+            if unclosed_flag is not None:
+                unclosed_flag[0] = True
             warnings.append(f"core_macro_etf_spillover: {exc}")
 
     # 5. Core AsiaBreakout Intraday H1 on Real BTCUSDT_H1.csv + ETHUSDT_H1.csv + PAXGUSDT_H1.csv
     try:
+        def _parse_pos_finite_h1(raw_v: Any) -> Optional[float]:
+            if raw_v is None or isinstance(raw_v, bool):
+                return None
+            s = str(raw_v).strip()
+            if not s or s.lower() in ("true", "false", "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+                return None
+            try:
+                fv = float(s)
+            except (TypeError, ValueError):
+                return None
+            return fv if (math.isfinite(fv) and fv > 0.0) else None
+
         now_ns_h1 = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
         asia_legs: Dict[str, pd.Series] = {}
         for fname, sym in (("BTCUSDT_H1.csv", "BTC"), ("ETHUSDT_H1.csv", "ETH"), ("PAXGUSDT_H1.csv", "PAXG")):
             hp = root_p / "data" / fname
             if not hp.exists():
                 continue
-            hdf = pd.read_csv(hp)
+            # Round 20 HIGH #1 & #3: Read with dtype=str so sub-microsecond arrival_ts strings keep exact Decimal precision
+            # AND every OHLC price is strictly verified finite and positive (never letting NaN hit min(0.15, NaN) == 0.15!)
+            hdf = pd.read_csv(hp, dtype=str, keep_default_na=False)
             tcol = next((c for c in ("time", "timestamp", "open_time", "date") if c in hdf.columns), hdf.columns[0])
             arr_cols_h1 = [
                 c for c in hdf.columns
-                if str(c).strip().lower() in ("arrival_ts", "arrival_ts_ms", "received_ts", "received_ts_ms", "received_at", "ingested_ts_ms")
+                if str(c).strip().lower() in (
+                    "arrival_ts", "arrival_ts_ms", "received_ts", "received_ts_ms",
+                    "received_at", "ingested_ts_ms", "ingested_ts",
+                )
             ]
             t_vals_h1 = hdf[tcol].tolist()
             n_h1 = len(hdf)
+            bar_open_h1: List[Optional[int]] = [None] * n_h1
             bar_close_h1: List[Optional[int]] = [None] * n_h1
             keep_h1 = [True] * n_h1
             for i_r, tv in enumerate(t_vals_h1):
                 c_ns, _, _ = _parse_scalar_ts_utc_close_and_date(tv, is_daily=False, col_name="open_time")
-                if c_ns is None:
+                if c_ns is None or (c_ns % (3_600 * 1_000_000_000)) != 0:
                     keep_h1[i_r] = False
                     if unclosed_flag is not None:
                         unclosed_flag[0] = True
                     continue
                 bc_ns = c_ns + 3_600 * 1_000_000_000
+                bar_open_h1[i_r] = c_ns
                 bar_close_h1[i_r] = bc_ns
                 if now_ns_h1 is not None and bc_ns > now_ns_h1:
                     keep_h1[i_r] = False
                     if unclosed_flag is not None:
                         unclosed_flag[0] = True
+            extra_bar_h1 = [
+                c for c in hdf.columns
+                if c != tcol and str(c).strip().lower() in (
+                    "time", "timestamp", "open_time", "date", "ts", "bar_close_ts_ms", "bar_close_ts", "event_ts_ms"
+                )
+            ]
+            for bcol in extra_bar_h1:
+                bcol_l = str(bcol).strip().lower()
+                is_exp_close_b = "close" in bcol_l
+                for i_r, bv in enumerate(hdf[bcol].tolist()):
+                    if not keep_h1[i_r]:
+                        continue
+                    b_ns, _, _ = _parse_scalar_ts_utc_close_and_date(bv, is_daily=False, col_name=bcol_l)
+                    bc_ns = bar_close_h1[i_r]
+                    if b_ns is None or bc_ns is None or (b_ns % (3_600 * 1_000_000_000)) != 0:
+                        keep_h1[i_r] = False
+                        if unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                        continue
+                    eff_b_close = b_ns if is_exp_close_b else (b_ns + 3_600 * 1_000_000_000)
+                    if eff_b_close != bc_ns:
+                        keep_h1[i_r] = False
+                        if unclosed_flag is not None:
+                            unclosed_flag[0] = True
             for acol in arr_cols_h1:
                 for i_r, av in enumerate(hdf[acol].tolist()):
                     if not keep_h1[i_r]:
                         continue
-                    a_ns, _, _ = _parse_scalar_ts_utc_close_and_date(av, is_daily=False, col_name=acol)
+                    a_ns, _, _ = _parse_scalar_ts_utc_close_and_date(av, is_daily=False, col_name=str(acol).strip().lower())
                     bc_ns = bar_close_h1[i_r]
                     if (
                         a_ns is None
@@ -3964,13 +4118,29 @@ def _load_live_core_early_nov_sleeves(
                         keep_h1[i_r] = False
                         if unclosed_flag is not None:
                             unclosed_flag[0] = True
-            hdf = hdf.loc[keep_h1].copy()
-            if len(hdf) == 0:
-                continue
-            hdf[tcol] = pd.to_datetime(hdf[tcol], utc=True).dt.tz_localize(None)
-            hdf = hdf.drop_duplicates(subset=[tcol], keep="last").set_index(tcol).sort_index()
             if not {"open", "high", "low", "close"}.issubset(hdf.columns):
+                if unclosed_flag is not None:
+                    unclosed_flag[0] = True
                 continue
+            parsed_ohlc: Dict[str, List[Optional[float]]] = {}
+            for pcol in ("open", "high", "low", "close"):
+                p_vals = [_parse_pos_finite_h1(v) for v in hdf[pcol].tolist()]
+                parsed_ohlc[pcol] = p_vals
+                for i_r, pv in enumerate(p_vals):
+                    if pv is None:
+                        keep_h1[i_r] = False
+                        if unclosed_flag is not None:
+                            unclosed_flag[0] = True
+            kept_h1_idx = [i_r for i_r, k in enumerate(keep_h1) if k]
+            if not kept_h1_idx:
+                continue
+            hdf = hdf.iloc[kept_h1_idx].copy()
+            hdf["_bar_open_ts"] = pd.to_datetime(
+                [bar_open_h1[i_r] for i_r in kept_h1_idx], unit="ns", utc=True
+            ).tz_localize(None)
+            for pcol in ("open", "high", "low", "close"):
+                hdf[pcol] = [float(parsed_ohlc[pcol][i_r]) for i_r in kept_h1_idx]  # type: ignore[arg-type]
+            hdf = hdf.drop_duplicates(subset=["_bar_open_ts"], keep="last").set_index("_bar_open_ts").sort_index()
             # Strictly causal Asia session 00:00-06:59 UTC range -> breakout check at 07:00-13:59 -> exit at 22:00 UTC
             day_ret: Dict[pd.Timestamp, float] = {}
             for day_ts, grp in hdf.groupby(hdf.index.normalize()):
@@ -3983,13 +4153,19 @@ def _load_live_core_early_nov_sleeves(
                 rh = float(asia["high"].max())
                 rl = float(asia["low"].min())
                 width = rh - rl
-                if width <= 0.0 or rl <= 0.0:
+                if (not math.isfinite(rh)) or (not math.isfinite(rl)) or width <= 0.0 or rl <= 0.0:
                     continue
                 trig_side = 0
                 entry_px = 0.0
                 exit_px = float(eu_us["close"].iloc[-1])
+                if (not math.isfinite(exit_px)) or exit_px <= 0.0:
+                    if unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    continue
                 for idx_h in range(len(eu_us) - 1):
                     c_bar = float(eu_us["close"].iloc[idx_h])
+                    if not math.isfinite(c_bar) or c_bar <= 0.0:
+                        continue
                     if c_bar > rh * 1.0005:
                         trig_side = 1
                         entry_px = float(eu_us["open"].iloc[idx_h + 1])  # Fill strictly at NEXT bar open!
@@ -3998,9 +4174,13 @@ def _load_live_core_early_nov_sleeves(
                         trig_side = -1
                         entry_px = float(eu_us["open"].iloc[idx_h + 1])
                         break
-                if trig_side != 0 and entry_px > 0.0:
+                if trig_side != 0 and math.isfinite(entry_px) and entry_px > 0.0 and math.isfinite(exit_px) and exit_px > 0.0:
                     raw_r = trig_side * ((exit_px - entry_px) / entry_px)
-                    day_ret[day_ts] = max(-0.12, min(0.15, raw_r - 0.0013))  # 13bp RT crossing fee+slippage
+                    if math.isfinite(raw_r):
+                        day_ret[day_ts] = max(-0.12, min(0.15, raw_r - 0.0013))  # 13bp RT crossing fee+slippage
+                    else:
+                        if unclosed_flag is not None:
+                            unclosed_flag[0] = True
                 else:
                     day_ret[day_ts] = 0.0
             if day_ret:
@@ -4018,6 +4198,8 @@ def _load_live_core_early_nov_sleeves(
                 False,
             ))
     except Exception as exc:
+        if unclosed_flag is not None:
+            unclosed_flag[0] = True
         warnings.append(f"core_asia_breakout_gold_btc: {exc}")
 
     return results, warnings
@@ -4183,18 +4365,27 @@ def _load_grand_main_real_panel_from_disk_impl(
 
     root_p = Path(root).resolve()
     now_eff = float(now_ts) if now_ts is not None else float(time.time())
-    # Default end_date = latest CLOSED UTC daily bar (yesterday UTC relative to now_eff), never an unclosed intraday bar!
-    date_end = end_date or (datetime.fromtimestamp(now_eff, tz=timezone.utc).date() - timedelta(days=1)).isoformat()
+    # Default & hard upper cap = latest CLOSED UTC daily bar (yesterday UTC relative to now_eff), never an unclosed intraday bar!
+    latest_closed_date = (datetime.fromtimestamp(now_eff, tz=timezone.utc).date() - timedelta(days=1)).isoformat()
+    saw_unclosed_source_bar = False
+    if end_date is not None:
+        req_end = str(end_date).strip()[:10]
+        if req_end > latest_closed_date:
+            saw_unclosed_source_bar = True
+            date_end = latest_closed_date
+        else:
+            date_end = req_end
+    else:
+        date_end = latest_closed_date
     idx_all = pd.date_range(start=pd.Timestamp(start_date), end=pd.Timestamp(date_end), freq="D")
     dates = tuple(ts.strftime("%Y-%m-%d") for ts in idx_all)
     date_to_pos = {d: i for i, d in enumerate(dates)}
     n_days = len(dates)
-    saw_unclosed_source_bar = False
 
     def _read_closed_daily_parquet(bp: Path, df: Any, col: str) -> Any:
-        """Align daily parquet using unit-aware MAX(index, timestamp cols) and flag any unclosed bar (> now_eff)."""
+        """Align daily parquet using unit-aware exact integer ns and unconditionally flag any unclosed bar (> now_eff)."""
         nonlocal saw_unclosed_source_bar
-        ser, unc = _read_closed_daily_parquet_series(df, col, now_ts=(now_eff if now_ts is not None else None))
+        ser, unc = _read_closed_daily_parquet_series(df, col, now_ts=now_eff)
         if unc:
             saw_unclosed_source_bar = True
         return ser
@@ -4353,7 +4544,7 @@ def _load_grand_main_real_panel_from_disk_impl(
     core_rows, core_warns = _load_live_core_early_nov_sleeves(
         root_p,
         dates,
-        now_ts=(now_eff if now_ts is not None else None),
+        now_ts=now_eff,
         unclosed_flag=core_unclosed,
         validated_file_bytes=validated_file_bytes,
     )
@@ -4761,13 +4952,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--fixture", action="store_true", help="Run strictly on deterministic offline fixture")
     args = parser.parse_args(argv)
 
+    import time as _time
+
     root = Path(args.root).resolve()
     cap = _dec_cents(args.capital)
     panel = (
         build_grand_fixture_panel(n_days=360)
         if args.fixture
-        else load_grand_main_real_panel_from_disk(root, start_date=args.start_date, end_date=args.end_date)
+        else load_grand_main_real_panel_from_disk(
+            root,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            now_ts=_time.time(),
+        )
     )
+    if (not args.fixture) and getattr(panel, "has_unclosed_source_bar", False):
+        raise RuntimeError(
+            "FAIL_CLOSED_UNCLOSED_OR_CORRUPT_SOURCE_BAR: real disk panel contained unclosed, "
+            "future-dated, premature/late-arriving, or non-finite source bars; refusing to certify or persist."
+        )
     summary = run_complete_grand_main_study(
         panel,
         starting_capital_usd=cap,

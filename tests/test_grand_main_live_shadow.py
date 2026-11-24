@@ -1878,3 +1878,140 @@ def test_codex_round19_missing_ledger_forward_weights_tamper_bool_close_jsonl_ns
     assert not any(sl.sleeve_id == "core_asia_breakout_gold_btc" for sl in p_h1.sleeves)
     _assert_both_fail_closed()
     h1_csv.unlink()
+
+
+def test_codex_round20_csv_decimal_ns_min_max_arrival_asia_nan_exit_and_cli_unclosed_bar(tmp_path: Path) -> None:
+    """Round-20 adversarial regression covering all 4 HIGH findings:
+    1. CSV dtype=str preserves exact sub-microsecond arrival_ts (1795384800.000000100 H1 & 1795392000.000000100 ETF D1).
+    2. Valid received_ts=1795392000 can NEVER mask premature arrival_ts=1795305599 on the same Parquet row.
+    3. Missing/NaN 21:00 exit close in data/BTCUSDT_H1.csv NEVER turns into +15.0% via min(0.15, NaN) — fails closed!
+    4. Research CLI `main(["--root", ..., "--end-date", today_utc, "--run"])` enforces wall-clock closed-bar cutoff and
+       fails closed on unclosed daily bars without writing summary or ledger files!
+    """
+    from datetime import datetime, timedelta, timezone
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    now_0915 = datetime(2026, 11, 23, 9, 15, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_dir = tmp_path / "data" / "etf"
+    for d in (d1_dir, f_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-04-01", "2026-11-22", freq="D")
+    closes = [1000.0 + float(i) * 2.0 for i in range(len(btc_idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    orig_btc_bytes = btc_pq.read_bytes()
+
+    f_idx = pd.date_range("2026-11-20T00:00:00Z", "2026-11-23T09:00:00Z", freq="h")
+    f_pq = f_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx)}, index=f_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    def _assert_both_fail_closed() -> None:
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=False, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 1a. HIGH #1 (H1 CSV): arrival_ts=1795384800.000000100 (+100ns) MUST fail closed (no float64 rounding!)
+    h1_csv = tmp_path / "data" / "BTCUSDT_H1.csv"
+    h1_rows = ["time,open,high,low,close,arrival_ts"]
+    for h in range(22):
+        px = 100.0 if h <= 6 else (110.0 if h <= 20 else 125.0)
+        close_s = int(datetime(2026, 11, 22, h, 0, 0, tzinfo=timezone.utc).timestamp()) + 3600
+        arr_str = "1795384800.000000100" if h == 21 else str(close_s)
+        h1_rows.append(f"2026-11-22T{h:02d}:00:00Z,{px},{px+1.0},{px-1.0},{px},{arr_str}")
+    h1_csv.write_text("\n".join(h1_rows) + "\n", encoding="utf-8")
+    p_h1_ns = gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915)
+    assert p_h1_ns.has_unclosed_source_bar is True
+    _assert_both_fail_closed()
+    h1_csv.unlink()
+
+    # 1b. HIGH #1 (ETF D1 CSV): arrival_ts=1795392000.000000100 (+100ns) on SPY_D1.csv MUST fail closed!
+    spy_csv = etf_dir / "SPY_D1.csv"
+    spy_csv.write_text(
+        "time,open,high,low,close,arrival_ts\n"
+        "2026-11-21,500,502,499,501,1795305600\n"
+        "2026-11-22,501,504,500,503,1795392000.000000100\n",
+        encoding="utf-8",
+    )
+    p_etf_ns = gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915)
+    assert p_etf_ns.has_unclosed_source_bar is True
+    _assert_both_fail_closed()
+    spy_csv.unlink()
+
+    # 2. HIGH #2: Valid received_ts=1795392000 MUST NOT mask premature arrival_ts=1795305599 on Nov 22 BTC Parquet!
+    arr_col = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp()) for d in btc_idx]
+    rec_col = list(arr_col)
+    arr_col[-1] = 1795305599  # premature by 1s before open; rec_col[-1] stays 1795392000 (exact close)
+    pq.write_table(
+        pa.Table.from_pandas(
+            pd.DataFrame({"arrival_ts": arr_col, "received_ts": rec_col, "c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)
+        ),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+    _assert_both_fail_closed()
+    btc_pq.write_bytes(orig_btc_bytes)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 3. HIGH #3: Missing/NaN 21:00 exit close in BTCUSDT_H1.csv MUST fail closed (NEVER +15.0% via min(0.15, NaN)!)
+    h1_nan_rows = ["time,open,high,low,close,arrival_ts"]
+    for h in range(22):
+        px = 100.0 if h <= 6 else 110.0
+        close_s = int(datetime(2026, 11, 22, h, 0, 0, tzinfo=timezone.utc).timestamp()) + 3600
+        close_val = "NaN" if h == 21 else str(px)
+        h1_nan_rows.append(f"2026-11-22T{h:02d}:00:00Z,{px},{px+1.0},{px-1.0},{close_val},{close_s}")
+    h1_csv.write_text("\n".join(h1_nan_rows) + "\n", encoding="utf-8")
+    p_h1_nan = gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915)
+    assert p_h1_nan.has_unclosed_source_bar is True
+    for sl in p_h1_nan.sleeves:
+        if sl.sleeve_id == "core_asia_breakout_gold_btc":
+            assert all((r is None or r < 0.14) for r in sl.daily_returns)
+    _assert_both_fail_closed()
+    h1_csv.unlink()
+
+    # 4. HIGH #4: Research CLI with today's unclosed daily bar MUST fail closed & write ZERO summary/ledger files!
+    cli_root = tmp_path / "r20_cli_unclosed"
+    cli_d1 = cli_root / "data" / "hl" / "live" / "d1"
+    cli_d1.mkdir(parents=True, exist_ok=True)
+    today_utc = datetime.now(timezone.utc).date()
+    start_d = today_utc - timedelta(days=149)
+    idx_cli = pd.date_range(start_d.isoformat(), today_utc.isoformat(), freq="D")
+    btc_c = [1000.0 + float(i) * 2.0 for i in range(len(idx_cli))]
+    btc_c[-1] = btc_c[-2] * 1.3889  # +38.89% unclosed intraday spike on today_utc!
+    eth_c = [2000.0 + float(i) * 3.0 for i in range(len(idx_cli))]
+    for sym_c, vals_c in (("BTC", btc_c), ("ETH", eth_c)):
+        pq.write_table(
+            pa.Table.from_pandas(pd.DataFrame({"c": vals_c, "v": [1e6] * len(idx_cli)}, index=idx_cli)),
+            cli_d1 / f"{sym_c}.parquet",
+            write_page_checksum=True,
+        )
+    # Direct loader without now_ts MUST still apply wall-clock cutoff and flag unclosed bar
+    p_cli = gm.load_grand_main_real_panel_from_disk(
+        cli_root, start_date=start_d.isoformat(), end_date=today_utc.isoformat()
+    )
+    assert p_cli.has_unclosed_source_bar is True
+    assert p_cli.dates[-1] < today_utc.isoformat()
+    # CLI --run MUST fail closed before persisting any artifact!
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED_UNCLOSED_OR_CORRUPT_SOURCE_BAR"):
+        gm.main(["--root", str(cli_root), "--start-date", start_d.isoformat(), "--end-date", today_utc.isoformat(), "--run"])
+    assert not (cli_root / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json").exists()
+    assert not (cli_root / "state" / "paper" / "grand_main_stack" / "grand_main_ledger.jsonl").exists()

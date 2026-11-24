@@ -100,7 +100,10 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
             ns_dec = raw * Decimal("1000000")
         else:
             ns_dec = raw * Decimal("1000000000")
-        return int(ns_dec.to_integral_value(rounding=_RCEIL))
+        ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
+        if ns_dec < Decimal(ceiled) and (ceiled % _NS_PER_SEC) == 0:
+            return ceiled - 1
+        return ceiled
     if isinstance(raw, numbers.Integral):
         iv = int(raw)
         if iv < 946_684_800:
@@ -165,7 +168,10 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
             ns_dec = dec * _Dec("1000000")
         else:
             ns_dec = dec * _Dec("1000000000")
-        return int(ns_dec.to_integral_value(rounding=_RCEIL))
+        ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
+        if ns_dec < _Dec(ceiled) and (ceiled % _NS_PER_SEC) == 0:
+            return ceiled - 1
+        return ceiled
     except (_InvOp, ValueError):
         pass
     try:
@@ -191,7 +197,11 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
             tail = rest[idx_end:]
             if frac_digits:
                 f_str = "".join(frac_digits)
-                extra_ns = int(f_str[:9].ljust(9, "0"))
+                if len(f_str) > 9 and any(c != "0" for c in f_str[9:]):
+                    base_ns = int(f_str[:9])
+                    extra_ns = base_ns if base_ns == 999_999_999 else (base_ns + 1)
+                else:
+                    extra_ns = int(f_str[:9].ljust(9, "0"))
                 iso_parse = head + tail
         dt = datetime.fromisoformat(iso_parse)
         if dt.tzinfo is None:
@@ -213,7 +223,7 @@ _TS_FIELD_NAMES = frozenset(
     {"ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"}
 )
 _ARRIVAL_FIELD_NAMES = frozenset(
-    {"arrival_ts_ms", "arrival_ts", "received_ts_ms", "received_ts", "ingested_ts_ms"}
+    {"arrival_ts_ms", "arrival_ts", "received_ts_ms", "received_ts", "received_at", "ingested_ts_ms", "ingested_ts"}
 )
 _ALL_TIME_FIELD_NAMES = _TS_FIELD_NAMES | _ARRIVAL_FIELD_NAMES
 _CORE_CONSUMED_STEMS = frozenset(
@@ -468,6 +478,7 @@ def _inspect_feed_file_with_bytes(
     suf = path.suffix.lower()
     row_mins_ns: Dict[int, int] = {}
     row_bar_max_ns: Dict[int, int] = {}
+    row_arr_min_ns: Dict[int, int] = {}
     row_arr_max_ns: Dict[int, int] = {}
     row_value_bad: set[int] = set()
     all_max_ns: Optional[int] = None
@@ -493,6 +504,9 @@ def _inspect_feed_file_with_bytes(
         if is_off_grid:
             _note_deferred("malformed_feed_file:off_grid_candle_timestamp")
         if is_arrival:
+            prev_a_min = row_arr_min_ns.get(row_idx)
+            if prev_a_min is None or val_ns < prev_a_min:
+                row_arr_min_ns[row_idx] = val_ns
             prev_a = row_arr_max_ns.get(row_idx)
             if prev_a is None or val_ns > prev_a:
                 row_arr_max_ns[row_idx] = val_ns
@@ -729,13 +743,16 @@ def _inspect_feed_file_with_bytes(
         if min_b_ns != max_b_ns:
             _note_deferred("malformed_feed_file:conflicting_row_bar_timestamps")
             break
-    # HIGH #2 & #5: Exact integer nanosecond arrival check (both upper AND lower bounds against row bar close!)
-    for r_i, arr_ns in row_arr_max_ns.items():
+    # HIGH #2 & #5 (Round 20): Check BOTH row_arr_max_ns (> bar close) AND row_arr_min_ns (< bar close) so a valid
+    # received_ts can NEVER mask a premature arrival_ts (or vice versa) on the same row!
+    for r_i, arr_max_ns in row_arr_max_ns.items():
         min_b_ns = row_mins_ns.get(r_i)
-        if min_b_ns is not None and arr_ns > min_b_ns:
+        if min_b_ns is not None and arr_max_ns > min_b_ns:
             _note_deferred("malformed_feed_file:late_arrival_after_bar_close")
             break
-        if min_b_ns is not None and arr_ns < min_b_ns:
+    for r_i, arr_min_ns in row_arr_min_ns.items():
+        min_b_ns = row_mins_ns.get(r_i)
+        if min_b_ns is not None and arr_min_ns < min_b_ns:
             _note_deferred("malformed_feed_file:premature_arrival_before_bar_close")
             break
     # HIGH #3: Non-finite primary market values (e.g. NaN close) cannot mask stale usable prices -> fail closed!
