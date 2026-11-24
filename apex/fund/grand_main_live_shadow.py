@@ -37,6 +37,7 @@ import csv
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
+import io
 import json
 import math
 import numbers
@@ -163,14 +164,15 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
 
     if suf == ".jsonl":
         try:
-            lines = [ln.strip() for ln in path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-            if not lines:
+            raw_lines = [ln.strip() for ln in path.read_bytes().splitlines() if ln.strip()]
+            if not raw_lines:
                 return None
-            for idx_ln, ln in enumerate(lines):
+            for idx_ln, raw_ln in enumerate(raw_lines):
                 try:
+                    ln = raw_ln.decode("utf-8-sig", errors="replace").lstrip("\ufeff")
                     obj = json.loads(ln)
                 except Exception:
-                    # Skip malformed JSON line without discarding valid/unclosed timestamps on other lines!
+                    # Skip malformed JSON/UTF-8 line without discarding valid/unclosed timestamps on other lines!
                     continue
                 if not isinstance(obj, Mapping):
                     continue
@@ -187,28 +189,33 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                 return None
     elif suf == ".csv":
         try:
-            lines = [ln.strip() for ln in path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-            if len(lines) < 2:
+            raw_text = path.read_bytes().decode("utf-8-sig", errors="replace")
+            if not raw_text.strip():
                 return None
-            headers = [h.lstrip("\ufeff").strip().lower() for h in next(csv.reader([lines[0]]))]
-            ts_cols = [
-                (idx_c, h)
-                for idx_c, h in enumerate(headers)
-                if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
-            ]
-            data_lines = lines[1:]
-            for idx_ln, ln in enumerate(data_lines):
-                try:
-                    vals = [v.strip() for v in next(csv.reader([ln]))]
-                except Exception:
+            # Stream full text directly into csv.reader (RFC-4180 compliant for multiline quoted fields!)
+            reader = csv.reader(io.StringIO(raw_text, newline=""))
+            headers: Optional[List[str]] = None
+            ts_cols: List[Tuple[int, str]] = []
+            row_idx = 0
+            for raw_row in reader:
+                if not raw_row or not any(cell.strip() for cell in raw_row):
                     continue
+                if headers is None:
+                    headers = [h.lstrip("\ufeff").strip().lower() for h in raw_row]
+                    ts_cols = [
+                        (idx_c, h)
+                        for idx_c, h in enumerate(headers)
+                        if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
+                    ]
+                    continue
+                vals = [v.strip() for v in raw_row]
                 if ts_cols:
                     for idx_c, h in ts_cols:
                         if idx_c < len(vals):
                             try:
                                 parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h.lower()))
                                 if parsed_ts is not None:
-                                    _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=idx_ln)
+                                    _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
                             except Exception:
                                 continue
                 elif len(vals) > 0:
@@ -216,9 +223,10 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                     try:
                         parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0.lower()))
                         if parsed_ts is not None:
-                            _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=idx_ln)
+                            _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
                     except Exception:
                         continue
+                row_idx += 1
         except Exception:
             if not row_mins or all_max_ts is None:
                 return None

@@ -891,6 +891,51 @@ def test_codex_round9_overflow_epoch_bom_etf_d1_and_sep_eligible_observation_cou
     assert r_cross["freshness"]["hl_observed_bars"] == 1
 
 
+def test_codex_round10_multiline_csv_and_invalid_utf8_jsonl_byte(tmp_path: Path) -> None:
+    """Targeted regressions closing both Codex Round-10 HIGH findings."""
+    from datetime import datetime, timezone
+    import pandas as pd
+
+    now_09 = datetime(2026, 11, 23, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    close_ms = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp() * 1000) for d in btc_idx]
+    btc_pq = d1_dir / "BTC.parquet"
+    pd.DataFrame({"bar_close_ts_ms": close_ms, "c": [1000.0 + i for i in range(len(btc_idx))], "v": [1e6] * len(btc_idx)}).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_09 - 10.0, now_09 - 10.0))
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T08:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_09 - 10.0, now_09 - 10.0))
+    for i in range(28):
+        ep = etf_dir / f"ETF_{i:02d}.csv"
+        ep.write_text("open_time,close\n2026-11-22T00:00:00Z,100.0\n", encoding="utf-8")
+        os.utime(ep, (now_09 - 60.0 + i, now_09 - 60.0 + i))
+
+    # 1. HIGH #1: Multiline quoted CSV field in SPY_D1.csv MUST parse via streaming csv.reader & fail closed!
+    ml_csv = etf_dir / "SPY_D1.csv"
+    ml_csv.write_bytes(b'note,time,close\r\n"line 1\r\nline 2,with comma",2026-11-23T00:00Z,590\r\nplain,2026-11-22T00:00Z,580\r\n')
+    os.utime(ml_csv, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    ml_csv.unlink()
+
+    # 2. HIGH #2: Invalid UTF-8 byte (0xff) on line 2 of SOL.jsonl MUST NOT discard unclosed line 1!
+    sol_jl = d1_dir / "SOL.jsonl"
+    sol_jl.write_bytes(b'{"open_time":"2026-11-23T00:00Z","c":210.0}\n{"note":"\xff"}\n{"open_time":"2026-11-22T00:00Z","c":205.0}\n')
+    os.utime(sol_jl, (now_09 - 600.0, now_09 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+
+
 
 
 
