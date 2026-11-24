@@ -989,3 +989,87 @@ def test_codex_round10_multiline_csv_and_invalid_utf8_jsonl_byte(tmp_path: Path)
     valid_both.write_text("note,open_time,bar_close_ts_ms,close\nok,2026-11-22T00:00Z,2026-11-23T00:00Z,580\n", encoding="utf-8")
     os.utime(valid_both, (now_09 - 900.0, now_09 - 900.0))
     assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is True
+    valid_both.unlink()
+
+
+def test_codex_round14_ragged_empty_csv_strict_jsonl_parquet_checksum_and_zero_byte_files(tmp_path: Path) -> None:
+    """Targeted regressions closing ALL three Codex Round-14 HIGH findings."""
+    from datetime import datetime, timezone
+    import struct
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    now_09 = datetime(2026, 11, 23, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    close_ms = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp() * 1000) for d in btc_idx]
+    btc_pq = d1_dir / "BTC.parquet"
+    pd.DataFrame({"bar_close_ts_ms": close_ms, "c": [1000.0 + i for i in range(len(btc_idx))], "v": [1e6] * len(btc_idx)}).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_09 - 10.0, now_09 - 10.0))
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T08:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_09 - 10.0, now_09 - 10.0))
+    for i in range(28):
+        ep = etf_dir / f"ETF_{i:02d}.csv"
+        ep.write_text("open_time,close\n2026-11-22T00:00:00Z,100.0\n", encoding="utf-8")
+        os.utime(ep, (now_09 - 60.0 + i, now_09 - 60.0 + i))
+
+    def _assert_both_fail_closed() -> None:
+        assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=True, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 1. HIGH #1: Ragged CSV records with empty/whitespace fields (",\r\n" and "\"\",\" \"\r\n") MUST fail closed!
+    for payload in (
+        b"note,open_time,bar_close_ts_ms,close\r\nok,2026-11-22T00:00Z,2026-11-23T00:00Z,580\r\n,\r\n",
+        b'note,open_time,bar_close_ts_ms,close\r\nok,2026-11-22T00:00Z,2026-11-23T00:00Z,580\r\n""," "\r\n',
+        b"note,open_time,bar_close_ts_ms,close\r\nok,2026-11-22T00:00Z,2026-11-23T00:00Z,580\r\n,,,\r\n",
+    ):
+        p = etf_dir / "SPY_D1.csv"
+        p.write_bytes(payload)
+        os.utime(p, (now_09 - 900.0, now_09 - 900.0))
+        _assert_both_fail_closed()
+        p.unlink()
+
+    # 2. HIGH #2: JSONL bare NaN, leading 0x0B byte, AND duplicate "open_time" key hiding unclosed bar MUST ALL fail closed!
+    for payload in (
+        b'{"open_time":"2026-11-22T00:00Z","c":NaN}\n',
+        b'\x0b{"open_time":"2026-11-22T00:00Z","c":100.0}\n',
+        b'{"open_time":"2026-11-23T00:00Z","open_time":"2026-11-22T00:00Z","c":100.0}\n',
+    ):
+        p = d1_dir / "SOL.jsonl"
+        p.write_bytes(payload)
+        os.utime(p, (now_09 - 900.0, now_09 - 900.0))
+        _assert_both_fail_closed()
+        p.unlink()
+
+    # 3. HIGH #3a: Corrupted Parquet page CRC32 checksum MUST fail closed (page_checksum_verification=True)!
+    bad_pq = d1_dir / "SOL.parquet"
+    ts_orig = 1795478400000  # 2026-11-24T00:00Z
+    ts_fake = 1795392000000  # 2026-11-23T00:00Z
+    tbl = pa.table({"bar_close_ts_ms": pa.array([ts_orig], type=pa.int64()), "c": pa.array([100.0])})
+    pq.write_table(tbl, bad_pq, compression="NONE", use_dictionary=False, write_statistics=False, write_page_checksum=True)
+    raw = bad_pq.read_bytes()
+    bad_pq.write_bytes(raw.replace(struct.pack("<q", ts_orig), struct.pack("<q", ts_fake), 1))
+    os.utime(bad_pq, (now_09 - 900.0, now_09 - 900.0))
+    _assert_both_fail_closed()
+    bad_pq.unlink()
+
+    # 4. HIGH #3b: Zero-byte .parquet (and .csv / .jsonl) alongside healthy feeds MUST fail closed!
+    for zpath in (d1_dir / "EMPTY.parquet", etf_dir / "EMPTY.csv", d1_dir / "EMPTY.jsonl"):
+        zpath.write_bytes(b"")
+        os.utime(zpath, (now_09 - 900.0, now_09 - 900.0))
+        _assert_both_fail_closed()
+        zpath.unlink()
+
+    # Control: healthy fixture still passes after cleanup!
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is True

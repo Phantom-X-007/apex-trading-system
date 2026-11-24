@@ -143,15 +143,44 @@ def _adjust_open_labelled_bar_close(
     return parsed_ts
 
 
+_TS_FIELD_NAMES = frozenset(
+    {"ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"}
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non_rfc8259_json_constant:{token}")
+
+
+def _strict_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non_finite_json_float:{token}")
+    return val
+
+
+def _strict_json_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate_json_key:{k}")
+        out[k] = v
+    return out
+
+
 def _is_valid_rfc4180_csv(text: str) -> bool:
     """Deterministic O(N) finite automaton validating strict RFC-4180 CSV quoting grammar.
 
     Accepts valid multiline quoted fields and escaped ``""`` quotes; rejects unterminated quotes,
-    balanced or unbalanced bare quotes inside unquoted fields (e.g. ``bad"note"``), and trailing
-    garbage after a closing quote (e.g. ``"bad"x``).
+    balanced or unbalanced bare quotes inside unquoted fields (e.g. ``bad"note"``), trailing
+    garbage after a closing quote (e.g. ``"bad"x``), and illegal C0 control characters
+    (e.g. ``0x0B``, ``0x0C``).
     """
     state = 0  # 0=START_FIELD, 1=UNQUOTED, 2=IN_QUOTES, 3=AFTER_QUOTE
     for ch in text:
+        code = ord(ch)
+        if code < 0x20 and ch not in ("\t", "\r", "\n"):
+            return False
         if state == 0:
             if ch == '"':
                 state = 2
@@ -180,9 +209,10 @@ def _is_valid_rfc4180_csv(text: str) -> bool:
 def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]], Optional[str]]:
     """Strict fail-closed feed file inspector returning ((latest_valid_row_min, overall_max), error_reason).
 
-    Any corrupt/malformed file (invalid UTF-8, NUL byte, malformed JSONL, RFC-4180 CSV quote/width error,
-    or corrupted Parquet) returns ``(None, "malformed_feed_file:...")`` so freshness & forward shadow
-    ticks fail closed IMMEDIATELY instead of accepting partial or shifted timestamps!
+    Any corrupt/malformed file (zero-byte file, invalid UTF-8, NUL/control bytes, malformed or
+    duplicate-key/non-RFC-8259 JSONL, RFC-4180 CSV quote/width/blank-row error, or Parquet bad
+    magic / failed CRC32 page checksum) returns ``(None, "malformed_feed_file:...")`` so freshness
+    & forward shadow ticks fail closed IMMEDIATELY instead of accepting partial or corrupted data!
     """
     suf = path.suffix.lower()
     row_mins: Dict[int, float] = {}
@@ -196,43 +226,81 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
         if prev is None or val_ts < prev:
             row_mins[row_idx] = val_ts
 
+    if suf not in (".jsonl", ".csv", ".parquet"):
+        return None, None
+
+    try:
+        raw_bytes = path.read_bytes()
+    except Exception:
+        return None, "malformed_feed_file:io_read_error"
+    if len(raw_bytes) == 0:
+        return None, "malformed_feed_file:empty_zero_byte_file"
+
     if suf == ".jsonl":
         try:
-            raw_bytes = path.read_bytes()
             if b"\x00" in raw_bytes:
                 return None, "malformed_feed_file:jsonl_nul_byte"
-            raw_lines = [ln.strip() for ln in raw_bytes.splitlines() if ln.strip()]
+            # Allow optional UTF-8 BOM ONLY at byte offset 0 (never mid-file!)
+            if raw_bytes.startswith(b"\xef\xbb\xbf"):
+                raw_bytes = raw_bytes[3:]
+            raw_lines = raw_bytes.split(b"\n")
+            if raw_lines and raw_lines[-1] == b"":
+                raw_lines = raw_lines[:-1]
             if not raw_lines:
-                return None, None
+                return None, "malformed_feed_file:jsonl_empty_content"
             for idx_ln, raw_ln in enumerate(raw_lines):
+                if raw_ln.endswith(b"\r"):
+                    raw_ln = raw_ln[:-1]
+                if b"\r" in raw_ln:
+                    return None, "malformed_feed_file:jsonl_bare_cr"
+                if not raw_ln:
+                    return None, "malformed_feed_file:jsonl_blank_line"
                 try:
-                    ln = raw_ln.decode("utf-8-sig").lstrip("\ufeff")
-                    obj = json.loads(ln)
+                    # Strictly DO NOT strip raw_ln (so illegal leading/trailing 0x0B/0x0C/BOM fail json.loads!)
+                    ln = raw_ln.decode("utf-8")
+                    obj = json.loads(
+                        ln,
+                        parse_constant=_reject_json_constant,
+                        parse_float=_strict_json_float,
+                        object_pairs_hook=_strict_json_object_pairs,
+                    )
                 except Exception:
-                    return None, "malformed_feed_file:jsonl_decode_or_json_error"
+                    return None, "malformed_feed_file:jsonl_decode_or_rfc8259_error"
                 if not isinstance(obj, Mapping):
                     return None, "malformed_feed_file:jsonl_non_object_row"
-                for k in ("ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"):
-                    if k in obj:
+                row_had_ts = False
+                for k, raw_val in obj.items():
+                    kl = str(k).strip().lower()
+                    if kl in _TS_FIELD_NAMES:
                         try:
-                            parsed = _parse_iso_or_epoch_ts(obj[k], is_explicit_close=("close" in k.lower()))
-                            if parsed is not None:
-                                _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=k, raw_str=str(obj[k])), row_idx=idx_ln)
+                            parsed = _parse_iso_or_epoch_ts(raw_val, is_explicit_close=("close" in kl))
                         except Exception:
                             return None, "malformed_feed_file:jsonl_timestamp_error"
+                        if parsed is None:
+                            return None, "malformed_feed_file:jsonl_invalid_timestamp"
+                        _record_ts(
+                            _adjust_open_labelled_bar_close(parsed, path=path, col_name=kl, raw_str=str(raw_val)),
+                            row_idx=idx_ln,
+                        )
+                        row_had_ts = True
+                if not row_had_ts:
+                    return None, "malformed_feed_file:jsonl_row_missing_timestamp"
         except Exception:
             return None, "malformed_feed_file:jsonl_io_error"
     elif suf == ".csv":
         try:
-            raw_bytes = path.read_bytes()
             if b"\x00" in raw_bytes:
                 return None, "malformed_feed_file:csv_nul_byte"
+            if raw_bytes.startswith(b"\xef\xbb\xbf"):
+                raw_bytes = raw_bytes[3:]
             try:
-                raw_text = raw_bytes.decode("utf-8-sig")
+                raw_text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError:
                 return None, "malformed_feed_file:csv_invalid_utf8"
+            if "\ufeff" in raw_text:
+                return None, "malformed_feed_file:csv_stray_utf8_bom"
             if not raw_text.strip():
-                return None, None
+                return None, "malformed_feed_file:csv_empty_content"
             if not _is_valid_rfc4180_csv(raw_text):
                 return None, "malformed_feed_file:csv_rfc4180_quote_error"
             # Raise field_size_limit dynamically so valid large CSV fields (>131,072 chars) parse cleanly!
@@ -244,44 +312,59 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
             ts_cols: List[Tuple[int, str]] = []
             row_idx = 0
             for raw_row in reader:
-                if not raw_row or not any(cell.strip() for cell in raw_row):
-                    continue
                 if headers is None:
-                    headers = [h.lstrip("\ufeff").strip().lower() for h in raw_row]
+                    if not raw_row or not any(cell.strip() for cell in raw_row):
+                        return None, "malformed_feed_file:csv_empty_header"
+                    headers = [h.strip().lower() for h in raw_row]
                     ts_cols = [
                         (idx_c, h)
                         for idx_c, h in enumerate(headers)
-                        if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
+                        if h in _TS_FIELD_NAMES
                     ]
                     continue
+                # Validate exact column width BEFORE any blank check so ragged empty rows (",\r\n", "\"\",\" \"\r\n", "\r\n") fail closed!
                 if len(raw_row) != len(headers):
                     return None, "malformed_feed_file:csv_ragged_row"
+                if not any(cell.strip() for cell in raw_row):
+                    return None, "malformed_feed_file:csv_blank_data_row"
                 vals = [v.strip() for v in raw_row]
                 if ts_cols:
                     for idx_c, h in ts_cols:
-                        parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h.lower()))
-                        if parsed_ts is not None:
-                            _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
+                        parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h))
+                        if parsed_ts is None:
+                            return None, "malformed_feed_file:csv_invalid_timestamp"
+                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
                 elif len(vals) > 0:
                     h0 = headers[0] if headers else ""
-                    parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0.lower()))
-                    if parsed_ts is not None:
-                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
+                    parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0))
+                    if parsed_ts is None:
+                        return None, "malformed_feed_file:csv_invalid_timestamp"
+                    _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
                 row_idx += 1
+            if headers is None or row_idx == 0:
+                return None, "malformed_feed_file:csv_no_data_rows"
         except csv.Error:
             return None, "malformed_feed_file:csv_syntax_error"
         except Exception:
             return None, "malformed_feed_file:csv_io_error"
     elif suf == ".parquet":
         try:
-            raw_head = path.read_bytes()[:4]
-            if raw_head != b"PAR1":
+            if len(raw_bytes) < 12 or raw_bytes[:4] != b"PAR1" or raw_bytes[-4:] != b"PAR1":
                 return None, "malformed_feed_file:parquet_bad_magic"
             import pandas as pd
+            import pyarrow as pa
+            import pyarrow.parquet as pq
 
-            df = pd.read_parquet(path)
+            pf = pq.ParquetFile(pa.BufferReader(raw_bytes), page_checksum_verification=True)
+            try:
+                table = pf.read()
+            finally:
+                pf.close()
+            df = table.to_pandas()
             if df is None or len(df) == 0:
-                return None, None
+                return None, "malformed_feed_file:parquet_empty_rows"
+            if len(set(df.columns)) != len(df.columns):
+                return None, "malformed_feed_file:parquet_duplicate_columns"
             if not isinstance(df.index, pd.RangeIndex):
                 idx_list = df.index.tolist()
                 for r_i, iv in enumerate(idx_list):
@@ -300,10 +383,11 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
                         parsed = _parse_iso_or_epoch_ts(iv)
                         if parsed is not None:
                             _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name="index", raw_str=str(iv)), row_idx=r_i)
-            for col in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms"):
-                if col in df.columns:
+            for col in df.columns:
+                col_l = str(col).strip().lower()
+                if col_l in _TS_FIELD_NAMES:
                     col_list = df[col].tolist()
-                    is_exp_close = "close" in col.lower()
+                    is_exp_close = "close" in col_l
                     for r_i, val in enumerate(col_list):
                         try:
                             if val is None or pd.isna(val):
@@ -316,19 +400,18 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
                                     ts_pd = ts_pd.tz_localize("UTC")
                                 else:
                                     ts_pd = ts_pd.tz_convert("UTC")
-                                _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name=col), row_idx=r_i)
+                                _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name=col_l), row_idx=r_i)
                             else:
                                 parsed = _parse_iso_or_epoch_ts(val, is_explicit_close=is_exp_close)
-                                if parsed is not None:
-                                    _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=col, raw_str=str(val)), row_idx=r_i)
+                                if parsed is None:
+                                    return None, "malformed_feed_file:parquet_invalid_timestamp"
+                                _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=col_l, raw_str=str(val)), row_idx=r_i)
                         except Exception:
                             return None, "malformed_feed_file:parquet_timestamp_error"
         except Exception:
-            return None, "malformed_feed_file:parquet_read_error"
-    else:
-        return None, None
+            return None, "malformed_feed_file:parquet_read_or_checksum_error"
     if not row_mins or all_max_ts is None:
-        return None, None
+        return None, "malformed_feed_file:no_valid_timestamps"
     latest_valid_row_min = row_mins[max(row_mins.keys())]
     return (latest_valid_row_min, all_max_ts), None
 
@@ -379,7 +462,7 @@ def check_live_data_freshness(
                 continue
             cand_files: List[tuple[float, Path]] = []
             for p in dpath.iterdir():
-                if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl") and p.stat().st_size > 0:
+                if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl"):
                     cand_files.append((float(p.stat().st_mtime), p))
             if not cand_files:
                 checks[key] = {"path": rel, "required": is_req, "files": 0, "fresh": False, "age_hours": None, "reason": "no_nonempty_files"}
