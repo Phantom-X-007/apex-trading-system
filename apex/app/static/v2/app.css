@@ -86,6 +86,19 @@ button.danger.on { background: var(--bad-bg); }
 button.caution { border-color: var(--amber); color: var(--warn); background: transparent; }
 button.top-halt, a.top-halt { border-color: var(--danger); color: var(--down); background: transparent; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--danger); text-decoration: none; white-space: nowrap; }
 button.top-halt.on, a.top-halt.on { background: var(--bad-bg); }
+a.top-golive { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 0 13px; border-radius: 10px; border: 1px solid var(--edge); background: var(--raise); color: var(--text); font: 700 12.5px var(--sans); text-decoration: none; white-space: nowrap; }
+a.top-golive:hover { border-color: var(--acid); color: var(--acid); }
+a.top-golive.warn { border-color: var(--amber); background: var(--warn-bg); color: var(--warn); }
+a.top-golive.ok { border-color: var(--acid); background: var(--ok-bg); color: var(--acid); }
+a.top-golive.armed { border-color: var(--danger); background: var(--bad-bg); color: var(--down); }
+.gl-wizard { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px; }
+.gl-step { padding: 12px 14px; border-radius: 12px; background: var(--raise); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.gl-step.done { border-color: var(--edge); background: var(--ok-bg); }
+.gl-step.next { border-color: var(--amber); background: var(--warn-bg); }
+.gl-step-num { font: 700 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.gl-step.done .gl-step-num { color: var(--acid); }
+.gl-step.next .gl-step-num { color: var(--warn); }
+.gl-step b { font-size: 13.5px; color: var(--text); }
 
 .health-line { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--soft); min-height: 20px; flex-wrap: wrap; }
 .health-line button { min-height: 32px; font-size: 12.5px; padding: 0 10px; }
@@ -609,10 +622,12 @@ pre.block { font-size: 12px; }
   .ht-keys { margin-left: 0; }
   /* the phone's header in three short rows instead of five (2026-11-21): logo and the three icon buttons, the title, then the money switch
      beside HALT. The page's own numbers now start in the first screen. */
-  .top { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 44px); grid-template-areas: "logo s h q" "title title title title" "money halt halt halt" "book book book book"; gap: 10px 8px; align-items: center; }
+  .top { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 44px); grid-template-areas: "logo s h q" "title title title title" "money halt halt halt" "golive golive golive golive" "book book book book"; gap: 10px 8px; align-items: center; }
   .top-actions { display: contents; }
   .top-logo { grid-area: logo; } .titles { grid-area: title; } .money { grid-area: money; } .book-pick:not([hidden]) { grid-area: book; }
-  #btn-cmdk { grid-area: s; } #btn-hide { grid-area: h; } #btn-help { grid-area: q; } #halt-slot { grid-area: halt; }
+  #btn-cmdk { grid-area: s; } #btn-hide { grid-area: h; } #btn-help { grid-area: q; } #halt-slot { grid-area: halt; } #golive-slot { grid-area: golive; }
+  #golive-slot:empty { display: none; }
+  #golive-slot > a.top-golive { width: 100%; min-height: 44px; }
   .top:has(#halt-slot:empty) .money { grid-column: 1 / -1; }
   #btn-cmdk, #btn-hide, #btn-help { width: 44px; min-width: 44px; padding: 0; border-radius: 12px; justify-content: center; }
   .money { padding: 3px; }

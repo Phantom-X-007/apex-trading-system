@@ -888,8 +888,29 @@
       const gPbo = gSv.cscv_pbo && typeof gSv.cscv_pbo === "object" ? gSv.cscv_pbo : {};
       const gLa = gSv.lookahead_invariance && typeof gSv.lookahead_invariance === "object" ? gSv.lookahead_invariance : {};
       const gPut = grandSnap.svi_put_discipline && typeof grandSnap.svi_put_discipline === "object" ? grandSnap.svi_put_discipline : {};
+      const gW20 = grandSnap.wave20_profit_uncapping_ablation && typeof grandSnap.wave20_profit_uncapping_ablation === "object" ? grandSnap.wave20_profit_uncapping_ablation : null;
+      const gHyg = grandSnap.sleeve_hygiene_summary && typeof grandSnap.sleeve_hygiene_summary === "object" ? grandSnap.sleeve_hygiene_summary : null;
+      const gHl = grandSnap.hyperliquid_only_flagship && typeof grandSnap.hyperliquid_only_flagship === "object" ? grandSnap.hyperliquid_only_flagship : null;
       const gOmni = grandSnap.full_system_omnibus_model && typeof grandSnap.full_system_omnibus_model === "object" ? grandSnap.full_system_omnibus_model : null;
       const gOmniFlag = gOmni && gOmni.flagship_separate_margin && typeof gOmni.flagship_separate_margin === "object" ? gOmni.flagship_separate_margin : null;
+      const gW20Card = gW20 && gW20.wave20_uncapped_flagship && gW20.wave19_legacy_constrained
+        ? (
+          '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + T.cyan + ';min-width:0;">' +
+            '<div style="font-size:10px;text-transform:uppercase;color:' + T.cyan + ';font-weight:700;">Wave 20 Uncapping Lift (vs W19)</div>' +
+            '<div class="mono" style="font-size:13px;font-weight:750;color:' + (toNum(gW20.cagr_delta_pct_pts, 0) >= 0 ? T.up : T.down) + ';">' + (toNum(gW20.cagr_delta_pct_pts, 0) > 0 ? "+" : "") + fmtFixed(gW20.cagr_delta_pct_pts, 2) + " pp CAGR · " + (toNum(gW20.sharpe_delta, 0) > 0 ? "+" : "") + fmtFixed(gW20.sharpe_delta, 2) + " SR</div>" +
+            '<div class="mono" style="font-size:10px;color:var(--soft,' + T.soft + ');">NAV ' + (toNum(gW20.ending_nav_delta_usd, 0) >= 0 ? "+" : "") + esc(fmtUsd(gW20.ending_nav_delta_usd)) + " · ENB " + (toNum(gW20.enb_delta, 0) >= 0 ? "+" : "") + fmtFixed(gW20.enb_delta, 2) + "</div>" +
+          "</div>"
+        )
+        : "";
+      const gHlCard = gHl && gHl.metrics
+        ? (
+          '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + T.info + ';min-width:0;">' +
+            '<div style="font-size:10px;text-transform:uppercase;color:' + T.info + ';font-weight:700;">Pure Hyperliquid-Only (Zero Binance)</div>' +
+            '<div class="mono" style="font-size:13px;font-weight:750;color:' + (toNum(gHl.metrics.cagr, 0) >= 0 ? T.up : T.down) + ';">' + fmtPctFromDec(gHl.metrics.cagr, 2, true) + " CAGR · SR " + fmtFixed(gHl.metrics.sharpe, 2) + "</div>" +
+            '<div class="mono" style="font-size:10px;color:var(--soft,' + T.soft + ');">DD -' + fmtPctFromDec(gHl.metrics.max_drawdown, 2, false) + " · " + esc(String(gHl.eligible_sleeves || 0)) + " native HL slv</div>" +
+          "</div>"
+        )
+        : "";
       const gOmniCard = gOmniFlag
         ? (
           '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + T.warn + ';min-width:0;">' +
@@ -899,11 +920,17 @@
           "</div>"
         )
         : "";
+      const gHygieneLine = gHyg && toNum(gHyg.total_sleeves, 0) > 0
+        ? ('<div class="mono" style="font-size:11px;color:var(--soft,' + T.soft + ');">Sleeve Hygiene: <b style="color:' + T.up + ';">' + esc(String(gHyg.active_diamonds || 0)) + ' Active Diamonds</b> · ' +
+           esc(String(gHyg.active_diversifiers || 0)) + " Diversifiers · " +
+           esc(String(gHyg.causally_standby_marginal || 0)) + " Standby · " +
+           '<span style="color:' + T.warn + ';">' + esc(String(gHyg.causally_quarantined_bleeders || 0)) + " Causally Quarantined Bleeders</span> (auto-zeroed by quality gate)</div>")
+        : "";
       const gAbCards = ["live_core_and_w2_3_only", "wave17_omni_only", "grand_all_waves_combined"].map(function (ck) {
         const row = gAb[ck];
         if (!row || row.available === false) return "";
         const isMain = ck === "grand_all_waves_combined";
-        const lbl = isMain ? (gIsRealPc ? "Wave 19 Grand Real-PC" : "Wave 19 Grand Preview") : (ck === "wave17_omni_only" ? "Wave 17 Omni Only" : "Live Core + Wave 2-3");
+        const lbl = isMain ? (gIsRealPc ? "Wave 20 Grand Real-PC" : "Wave 20 Grand Preview") : (ck === "wave17_omni_only" ? "Wave 17 Omni Only" : "Live Core + Wave 2-3");
         return (
           '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + (isMain ? T.acid : T.line) + ';min-width:0;">' +
             '<div style="font-size:10px;text-transform:uppercase;color:' + (isMain ? T.acid : T.muted) + ';font-weight:700;">' + esc(lbl) + "</div>" +
@@ -911,7 +938,7 @@
             '<div class="mono" style="font-size:10px;color:var(--soft,' + T.soft + ');">DD -' + fmtFixed(row.max_drawdown_pct, 2) + "% · ENB " + fmtFixed(row.avg_enb, 2) + " · " + esc(String(row.eligible_sleeves || 0)) + " slv</div>" +
           "</div>"
         );
-      }).join("") + gOmniCard;
+      }).join("") + gW20Card + gHlCard + gOmniCard;
       grandHtml =
         '<div data-pr="grand-main-stack" data-pr-grand-present="' + (gPresent ? "true" : "false") + '" data-pr-grand-status="' + esc(gStatus) + '" ' +
         'style="display:flex;flex-direction:column;gap:10px;padding:13px 15px;border-radius:12px;' +
@@ -919,7 +946,7 @@
           '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
             '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;">' +
               '<div style="font-size:13.5px;font-weight:750;color:var(--text,' + T.text + ');">' +
-                "Wave 19 Grand All-Waves Combined Main Super-Stack (" + esc(String((grandSnap.engines_loaded || []).length)) + " Engines · " + esc(String(grandSnap.total_sleeves_loaded || 0)) + " Sleeves)" +
+                "Wave 20 Uncapped Grand All-Waves Combined Main Super-Stack (" + esc(String((grandSnap.engines_loaded || []).length)) + " Engines · " + esc(String(grandSnap.total_sleeves_loaded || 0)) + " Sleeves)" +
               "</div>" +
               '<div class="mono" style="font-size:11px;color:' + (gMismatch ? T.danger : 'var(--muted,' + T.muted + ')') + ';overflow-wrap:anywhere;">' +
                 (gMismatch
@@ -932,6 +959,7 @@
                        " · Residual $" + esc(gFa.conservation_residual_usd || "--"))
                     : ("Path " + esc(grandSnap.state_path || "state/paper/grand_main_stack/grand_main_summary.json") + " · NOT YET WRITTEN on this host (never fabricated)"))) +
               "</div>" +
+              gHygieneLine +
             "</div>" +
             '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
               provenancePillHtml("PAPER_SHADOW_ONLY", T) +
@@ -948,7 +976,7 @@
             : (gPresent && gAbCards
               ? '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:8px;">' + gAbCards + "</div>"
               : '<div style="padding:8px 10px;border-radius:8px;border:1px dashed var(--edge,' + T.edge + ');font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
-                  "Run <code class=\"mono\">python -m apex.fund.apex_grand_combined_main_stack --run --verify</code> to populate Wave 19 real-PC Grand Main Stack telemetry." +
+                  "Run <code class=\"mono\">python -m apex.fund.apex_grand_combined_main_stack --run --verify</code> to populate Wave 20 real-PC Grand Main Stack telemetry." +
                 "</div>")) +
         "</div>";
     }

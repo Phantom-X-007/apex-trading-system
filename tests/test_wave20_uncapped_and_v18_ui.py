@@ -1,0 +1,544 @@
+"""Wave 20 Profit-Uncapping, Pure-HL PAXG Gold Awakening & APEX Terminal v18.0.0 UI Tests.
+
+Offline, deterministic test suite covering:
+  1. Wave 20 engine config defaults (pure causal risk parity, symmetric 1d/5% rebal,
+     unstranded 0.5%..75% collateral, tight 14%/28%/38% multi-venue caps preserved,
+     ENGINE_VERSION == "20.0.0").
+  2. Exact Fraction standalone venue margin <= 80%, Decimal $0.00 conservation,
+     bit-for-bit prefix_sha256 lookahead invariance, wave20_profit_uncapping_ablation,
+     and sleeve_hygiene_summary classification.
+  3. Pure HL-Only single-venue 20%/35%/50% cap profile & native HL PAXG gold trend
+     sleeve closed-bar parsing + unclosed-bar fail-closed rejection.
+  4. APEX Terminal v18.0.0 UI/UX & RBAC:
+     - Version 18.0.0 & apex-shell-v18-0 service worker shell
+     - Top-bar Go-Live / New Account Setup pill (owner visible, viewer hidden, zero .mainnet/.live)
+     - 5-step New Account Launch Checklist wizard on #/treasury/golive (promoted to tab #1)
+     - Decluttered primary navigation tabs with SECONDARY_TABS preserving 100% of pages
+     - Multi-token fuzzy Ctrl+K smart navigation ranking
+     - Arsenal Section B0 Wave 20 Uncapped card & interactive Active Real-PC Only toggle
+     - Predictions Wave 20 Uncapping Lift, Pure HL-Only, and Sleeve Hygiene telemetry
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+import pandas as pd
+import pytest
+
+from apex.app import arsenal_data as AD
+from apex.app import predictions_data as PD
+from apex.app import server as S
+from apex.fund import apex_grand_combined_main_stack as GM
+
+ROOT = Path(__file__).resolve().parents[1]
+V2_DIR = ROOT / "apex" / "app" / "static" / "v2"
+APP_JS = V2_DIR / "app.js"
+ARSENAL_JS = V2_DIR / "arsenal_viz.js"
+PREDICTIONS_JS = V2_DIR / "predictions_viz.js"
+SW_JS = ROOT / "apex" / "app" / "static" / "sw.js"
+
+
+def _run_node(script: str, tmp_path: Path, payload: dict | None = None) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    harness = tmp_path / "run_w20_vm.js"
+    harness.write_text(script, encoding="utf-8")
+    args = [node, str(harness)]
+    if payload is not None:
+        pf = tmp_path / "payload.json"
+        pf.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        args.append(str(pf))
+    res = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert res.returncode == 0, f"node failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    return json.loads(res.stdout)
+
+
+# ---------------------------------------------------------------------------
+# 1. Wave 20 Engine Defaults, Uncapping Ablation & Causal Proofs
+# ---------------------------------------------------------------------------
+def test_wave20_engine_defaults_and_safety_boundaries():
+    cfg = GM.GrandMainStackConfig()
+    assert GM.ENGINE_VERSION == "20.0.0"
+    assert GM.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
+    assert GM.LIVE_ORDER_CAPABLE is False
+    assert GM.FEE_SCHEDULE_VERIFIED is False
+    assert GM.ADVISORY_ONLY is True
+
+    # Profit-uncapping defaults
+    assert cfg.use_bandit_router is False
+    assert cfg.rebal_cadence_days == 1
+    assert cfg.rebal_deadband == pytest.approx(0.05)
+    assert cfg.collateral_min_idle_floor == pytest.approx(0.005)
+    assert cfg.collateral_max_venue_share == pytest.approx(0.75)
+
+    # Tight multi-venue institutional concentration & put-budget caps strictly preserved
+    assert cfg.max_single_sleeve_weight == pytest.approx(0.14)
+    assert cfg.max_cluster_weight == pytest.approx(0.28)
+    assert cfg.max_pillar_weight == pytest.approx(0.38)
+    assert cfg.put_surplus_budget_cap <= 0.25
+
+
+def test_wave20_study_ablation_hygiene_conservation_and_lookahead():
+    panel = GM.build_grand_fixture_panel(n_days=260)
+    summary = GM.run_complete_grand_main_study(
+        panel,
+        starting_capital_usd=Decimal("200000.00"),
+        run_lookahead_proof=True,
+        include_full_system_omnibus=False,
+    )
+    # Strict RFC-8259 JSON serialization
+    json.dumps(summary, allow_nan=False)
+
+    assert summary["engine_version"] == "20.0.0"
+    assert summary["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert summary["live_order_capable"] is False
+
+    # Lookahead invariance & exact Decimal conservation
+    assert summary["statistical_validation"]["lookahead_invariance"]["passed"] is True
+    assert summary["statistical_validation"]["lookahead_invariance"]["mismatches"] == 0
+    acct = summary["flagship_grand_stack"]["decimal_nav_accounting"]
+    assert acct["exact_conservation_passed"] is True
+    assert acct["conservation_residual_usd"] == "0.00"
+    assert summary["flagship_grand_stack"]["portfolio_telemetry"]["max_standalone_venue_margin_util"] <= 0.8000001
+
+    # Wave 20 Profit-Uncapping Ablation block
+    abl = summary["wave20_profit_uncapping_ablation"]
+    assert "wave19_legacy_constrained" in abl and "wave20_uncapped_flagship" in abl
+    for key in ("cagr_delta_pct_pts", "sharpe_delta", "max_dd_delta_pct_pts", "enb_delta", "ending_nav_delta_usd"):
+        assert key in abl
+
+    # Sleeve hygiene summary & per-sleeve pruning_status tags
+    hyg = summary["sleeve_hygiene_summary"]
+    total_tagged = (
+        hyg["active_diamonds"]
+        + hyg["active_diversifiers"]
+        + hyg["causally_quarantined_bleeders"]
+        + hyg["causally_standby_marginal"]
+        + hyg["inactive_insufficient_data"]
+    )
+    assert total_tagged == hyg["total_sleeves"] == len(summary["flagship_grand_stack"]["sleeves"])
+    valid_tags = {
+        "ACTIVE_DIAMOND",
+        "ACTIVE_DIVERSIFIER",
+        "CAUSALLY_QUARANTINED_BLEEDER",
+        "CAUSALLY_STANDBY_MARGINAL",
+        "INACTIVE_INSUFFICIENT_DATA",
+    }
+    for sdata in summary["flagship_grand_stack"]["sleeves"].values():
+        assert sdata["pruning_status"] in valid_tags
+
+    # Pure HL-Only flagship block
+    hl = summary["hyperliquid_only_flagship"]
+    assert hl["venue_mode"] == GM.VENUE_MODE_HL_ONLY
+    assert hl["profile"] == "DYNAMIC_RATCHET"
+    assert hl["portfolio_telemetry"]["max_standalone_venue_margin_util"] <= 0.8000001
+
+    # Crypto summary hash integrity check
+    ok_int, reason = GM.verify_grand_summary_integrity(summary)
+    assert ok_int is True, reason
+
+
+def test_hl_native_paxg_gold_trend_closed_and_unclosed_fail_closed(tmp_path):
+    """Verify native HL PAXG gold sleeve loads cleanly on closed daily bars and flags unclosed bars."""
+    d1_dir = tmp_path / "data" / "hl" / "d1"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+    base = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    rows = []
+    dates = []
+    px = 2600.0
+    for i in range(90):
+        px *= 1.002 if (i % 7 != 0) else 0.997
+        dt = base + timedelta(days=i)
+        dates.append(dt.strftime("%Y-%m-%d"))
+        rows.append({
+            "timestamp": dt,
+            "open": px * 0.999,
+            "high": px * 1.004,
+            "low": px * 0.996,
+            "close": px,
+            "volume": 1000.0 + i,
+        })
+    paxg_p = d1_dir / "PAXG.parquet"
+    pd.DataFrame(rows).to_parquet(paxg_p, index=False)
+
+    # 1. Closed cutoff: 2026-04-02 00:00Z (after last bar 2026-03-31 + 24h = 2026-04-01 00:00Z)
+    closed_cutoff = datetime(2026, 4, 2, 0, 0, tzinfo=timezone.utc).timestamp()
+    unclosed_flag = [False]
+    validated = {paxg_p.resolve(): paxg_p.read_bytes()}
+    results, _warnings = GM._load_live_core_early_nov_sleeves(
+        tmp_path,
+        tuple(dates),
+        now_ts=closed_cutoff,
+        unclosed_flag=unclosed_flag,
+        validated_file_bytes=validated,
+    )
+    paxg_rows = [r for r in results if r[0] == "hl_native_paxg_gold_trend"]
+    assert len(paxg_rows) == 1
+    sid, _label, engine_id, hl_only, sl_dates, sl_rets, _is_carry = paxg_rows[0]
+    assert sid == "hl_native_paxg_gold_trend"
+    assert engine_id == "hl_native_paxg_gold"
+    assert hl_only is True
+    assert len(sl_dates) == len(sl_rets) >= 50
+    assert unclosed_flag[0] is False
+
+    # 2. Unclosed cutoff: last bar 2026-03-31 00:00Z is NOT closed at 2026-03-31 12:00Z!
+    unclosed_cutoff = datetime(2026, 3, 31, 12, 0, tzinfo=timezone.utc).timestamp()
+    unclosed_flag2 = [False]
+    GM._load_live_core_early_nov_sleeves(
+        tmp_path,
+        tuple(dates),
+        now_ts=unclosed_cutoff,
+        unclosed_flag=unclosed_flag2,
+    )
+    assert unclosed_flag2[0] is True
+
+
+# ---------------------------------------------------------------------------
+# 2. APEX Terminal v18.0.0 UI, Smart Navigation & Wave 20 Telemetry Tests
+# ---------------------------------------------------------------------------
+def test_terminal_v18_version_and_sw_shell():
+    assert S.VERSION == "18.0.0"
+    sw_src = SW_JS.read_text(encoding="utf-8")
+    assert 'const SHELL = "apex-shell-v18-0";' in sw_src
+
+
+def test_terminal_v18_golive_pill_wizard_declutter_and_fuzzy_cmdk(tmp_path):
+    """Run app.js pure UI functions in Node VM to verify v18.0.0 top-bar pill, wizard, tabs, and Ctrl+K."""
+    app_src = APP_JS.read_text(encoding="utf-8")
+    assert '["golive", "Go live"]' in app_src
+    # Promoted Go live to tab #1 of treasury
+    treasury_idx = app_src.index('id: "treasury"')
+    golive_idx = app_src.index('["golive", "Go live"]', treasury_idx)
+    balances_idx = app_src.index('["balances", "Balances"]', treasury_idx)
+    assert golive_idx < balances_idx
+
+    vm_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[2], "utf8");
+
+function bootApp(role) {
+  const els = new Map();
+  function makeEl(id) {
+    return {
+      id: id || "",
+      value: "",
+      content: "",
+      innerHTML: "",
+      textContent: "",
+      open: false,
+      hidden: false,
+      dataset: {},
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      addEventListener() {},
+      removeEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      getAttribute(k) { return k === "content" ? this.content : null; },
+      appendChild() {},
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      focus() {},
+      close() { this.open = false; },
+      showModal() { this.open = true; },
+    };
+  }
+  function getEl(sel) {
+    if (!els.has(sel)) els.set(sel, makeEl(sel));
+    return els.get(sel);
+  }
+  getEl('meta[name="apex-role"]').content = role;
+  const loc = { hash: "#/home/cockpit", pathname: "/v2/", search: "", origin: "http://127.0.0.1:8787", protocol: "http:" };
+  const sandbox = {
+    window: {
+      location: loc,
+      addEventListener() {},
+      removeEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      navigator: {},
+      history: { replaceState() {}, pushState() {} },
+      innerWidth: 1280,
+    },
+    document: {
+      documentElement: makeEl("html"),
+      body: makeEl("body"),
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (sel) => getEl(sel),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      createElement: (tag) => makeEl(tag),
+    },
+    location: loc,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve("") }),
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
+    requestAnimationFrame: () => 0,
+    URLSearchParams,
+    console,
+  };
+  sandbox.window.document = sandbox.document;
+  sandbox.window.localStorage = sandbox.localStorage;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(
+    code + '\nglobalThis.__v18 = { SECTIONS, SECONDARY_TABS, goLivePill, goliveHtml, cmdItems, cmdFilter, CMD, DATA, keyOf };',
+    sandbox,
+    { filename: "app.js" }
+  );
+  return { v18: sandbox.__v18, getEl };
+}
+
+const ownerBoot = bootApp("owner");
+const v18 = ownerBoot.v18;
+const byId = (id) => v18.SECTIONS.find((s) => s.id === id);
+
+// 1. Decluttered tabs: Strategies primary = 3, Treasury primary = 3, Markets primary = 4
+const hasSec = (col, id) => (col && typeof col.has === "function" ? col.has(id) : Array.isArray(col) && col.includes(id));
+const stratPrim = byId("strategies").tabs.filter(([id]) => !hasSec(v18.SECONDARY_TABS.strategies, id)).map(([id]) => id);
+const treasPrim = byId("treasury").tabs.filter(([id]) => !hasSec(v18.SECONDARY_TABS.treasury, id)).map(([id]) => id);
+const mktsPrim = byId("markets").tabs.filter(([id]) => !hasSec(v18.SECONDARY_TABS.markets, id)).map(([id]) => id);
+
+// 2. Top-bar Go-Live pill for Owner (7/12 ready, disarmed) vs Armed vs Viewer (hidden)
+const deskPayload = {
+  mainnet_armed: false,
+  mainnet_readiness: { green: 7, total: 12, ready: false },
+};
+const mainnetPayload = {
+  armed: null,
+  arm_phrase: "ARM MAINNET $5,000",
+  launcher: false,
+  halt: false,
+  flatten: false,
+  hard_cap: 5000,
+  readiness: {
+    ran: "2026-11-24T05:08:59",
+    ready: false,
+    items: [
+      { key: "limits", ok: true, label: "Limits set" },
+      { key: "approved", ok: true, label: "Shares approved" },
+      { key: "clock", ok: true, label: "Clock synced" },
+      { key: "testnet", ok: true, label: "Testnet ok" },
+      { key: "health", ok: true, label: "Health ok" },
+      { key: "halts", ok: true, label: "No halts" },
+      { key: "caps", ok: true, label: "Caps set" },
+      { key: "dry_run", ok: false, label: "Dry-run check" },
+      { key: "address", ok: false, label: "Account address entered" },
+      { key: "agent", ok: false, label: "API wallet address entered" },
+      { key: "launcher", ok: false, label: "Launcher in place" },
+      { key: "armed", ok: false, label: "Armed" },
+    ],
+  },
+  config: { cap_usd: 5000, max_dd: 0.10, max_day: 0.03, address: "", agent_address: "" },
+};
+v18.DATA[v18.keyOf("/api/desk")] = { body: deskPayload, at: Date.now() };
+v18.DATA[v18.keyOf("/api/mainnet")] = { body: mainnetPayload, at: Date.now() };
+
+const ownerPill = v18.goLivePill();
+const wizardHtml = v18.goliveHtml();
+
+deskPayload.mainnet_armed = true;
+mainnetPayload.armed = { at: "2026-11-24T06:00:00Z", cap_usd: 5000 };
+const armedPill = v18.goLivePill();
+
+const viewerBoot = bootApp("viewer");
+viewerBoot.v18.DATA[viewerBoot.v18.keyOf("/api/desk")] = { body: { mainnet_armed: false, mainnet_readiness: { green: 7, total: 12, ready: false } }, at: Date.now() };
+const viewerPill = viewerBoot.v18.goLivePill();
+
+// 3. Multi-token fuzzy Ctrl+K smart navigation
+const runCmdQuery = (q) => {
+  ownerBoot.getEl("#cmdk-input").value = q;
+  v18.cmdFilter();
+  return v18.CMD.items.map((x) => x.label);
+};
+const matchSetup = runCmdQuery("new account setup");
+const matchW20 = runCmdQuery("wave 20 diamonds");
+const matchMulti = runCmdQuery("treasury venues");
+
+process.stdout.write(JSON.stringify({
+  stratPrim,
+  treasPrim,
+  mktsPrim,
+  ownerPill,
+  viewerPill,
+  armedPill,
+  wizardHtml,
+  topSetupTitle: matchSetup[0] || "",
+  topW20Title: matchW20[0] || "",
+  matchMultiCount: matchMulti.length,
+}));
+"""
+    harness = tmp_path / "run_app_v18.js"
+    harness.write_text(vm_script, encoding="utf-8")
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    res = subprocess.run([node, str(harness), str(APP_JS)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert res.returncode == 0, f"node failed:\n{res.stderr}"
+    out = json.loads(res.stdout)
+
+    assert out["stratPrim"] == ["arsenal", "predictions", "stacks"]
+    assert out["treasPrim"] == ["golive", "balances", "venues"]
+    assert out["mktsPrim"] == ["moving", "arb"]
+
+    assert "Setup 7/12" in out["ownerPill"]
+    assert "#/treasury/golive" in out["ownerPill"]
+    assert out["viewerPill"] == ""
+    assert "LIVE ARMED" in out["armedPill"]
+
+    assert "New Account Launch Checklist" in out["wizardHtml"]
+    assert "7 of 12 green" in out["wizardHtml"]
+    assert "gl-wizard" in out["wizardHtml"]
+    assert "Step 1" in out["wizardHtml"] and "Step 5" in out["wizardHtml"]
+
+    assert "NEW ACCOUNT SETUP" in out["topSetupTitle"]
+    assert "WAVE 20" in out["topW20Title"]
+    assert out["matchMultiCount"] >= 1
+
+
+def test_arsenal_and_predictions_viz_wave20_cards_and_active_filter(tmp_path):
+    """Verify Arsenal Section B0 Wave 20 card, Active Real-PC Only toggle, and Predictions Wave 20 lift."""
+    arsenal_payload = AD.build_arsenal_payload(root=ROOT, as_of_utc="2026-11-24T00:00:00Z")
+    arsenal_payload["grand_main_stack"] = {
+        "available": True,
+        "status": "ON_DISK_VERIFIED",
+        "total_sleeves_loaded": 73,
+        "date_range": {"start": "2024-01-01", "end": "2026-11-23", "days": 1058},
+        "flagship_metrics": {"cagr": 0.3258, "sharpe": 1.94, "max_drawdown": 0.1208},
+        "flagship_telemetry": {"avg_enb": 5.71},
+        "flagship_accounting": {"ending_nav_usd": "432065.76", "conservation_residual_usd": "0.00"},
+        "wave20_profit_uncapping_ablation": {
+            "wave19_legacy_constrained": {"cagr_pct": 21.73, "sharpe": 1.61, "ending_nav_usd": "342224.00"},
+            "wave20_uncapped_flagship": {"cagr_pct": 32.58, "sharpe": 1.94, "ending_nav_usd": "432065.76"},
+            "cagr_delta_pct_pts": 10.85,
+            "sharpe_delta": 0.33,
+            "enb_delta": 0.39,
+            "ending_nav_delta_usd": "89841.76",
+        },
+        "sleeve_hygiene_summary": {
+            "total_sleeves": 73,
+            "active_diamonds": 21,
+            "active_diversifiers": 12,
+            "causally_standby_marginal": 0,
+            "causally_quarantined_bleeders": 36,
+            "inactive_insufficient_data": 4,
+            "top_active_diamonds": [
+                {"sleeve_id": "hl_native_paxg_gold_trend", "label": "HL Native PAXG Gold", "standalone_sharpe": 1.75},
+            ],
+        },
+        "hyperliquid_only_flagship": {
+            "eligible_sleeves": 23,
+            "metrics": {"cagr": 0.0704, "sharpe": 0.72, "max_drawdown": 0.0882},
+        },
+        "cost_stress_ladder": [
+            {"cost_mult": 2.0, "cagr_pct": 15.66, "sharpe": 1.04, "max_drawdown_pct": 13.79, "passes_positive_return": True},
+        ],
+        "statistical_validation": {"lookahead_invariance": {"passed": True, "mismatches": 0}},
+    }
+
+    pred_payload = PD.build_predictions_and_performance_payload(root=ROOT)
+    grand_mock = {
+        "present": True,
+        "status": "ACTIVE",
+        "state_path": "state/paper/grand_main_stack/grand_main_summary.json",
+        "real_historical_market_data": True,
+        "engines_loaded": ["live_core", "w17_omni", "hl_native_paxg_gold"],
+        "total_sleeves_loaded": 73,
+        "date_range": {"start": "2024-01-01", "end": "2026-11-23", "days": 1058},
+        "flagship_metrics": {"cagr": 0.3258, "sharpe": 1.94, "max_drawdown": 0.1208},
+        "flagship_telemetry": {"avg_enb": 5.71, "avg_margin_util": 0.50},
+        "flagship_accounting": {"ending_nav_usd": "432065.76", "conservation_residual_usd": "0.00"},
+        "wave20_profit_uncapping_ablation": arsenal_payload["grand_main_stack"]["wave20_profit_uncapping_ablation"],
+        "sleeve_hygiene_summary": arsenal_payload["grand_main_stack"]["sleeve_hygiene_summary"],
+        "hyperliquid_only_flagship": arsenal_payload["grand_main_stack"]["hyperliquid_only_flagship"],
+        "three_way_stacking_ab_proof": {
+            "grand_all_waves_combined": {"cagr_pct": 32.58, "sharpe": 1.94, "max_drawdown_pct": 12.08, "avg_enb": 5.71, "eligible_sleeves": 73},
+        },
+        "statistical_validation": {"lookahead_invariance": {"passed": True, "mismatches": 0}, "purged_walk_forward_oos": {"oos_sharpe": 1.75}},
+    }
+    pred_payload["grand_main_stack"] = grand_mock
+    for k in ("stack_performance", "performance", "strategy_performance"):
+        if isinstance(pred_payload.get(k), dict):
+            pred_payload[k]["grand_main_stack"] = grand_mock
+
+    vm_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const bundle = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const arCode = fs.readFileSync(bundle.arsenalJs, "utf8");
+const prCode = fs.readFileSync(bundle.predictionsJs, "utf8");
+
+const sandbox = { window: {}, globalThis: {}, console };
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(arCode, sandbox, { filename: "arsenal_viz.js" });
+vm.runInContext(prCode, sandbox, { filename: "predictions_viz.js" });
+
+const listeners = {};
+const box = {
+  innerHTML: "",
+  addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+  removeEventListener(t, fn) { listeners[t] = (listeners[t] || []).filter((f) => f !== fn); },
+};
+const ctrl = sandbox.ApexArsenal.mountArsenalView(box, bundle.arsenalPayload, {});
+const allHtml = box.innerHTML;
+const allCount = (allHtml.match(/data-ar-engine-row="/g) || []).length;
+
+// Toggle Active Real-PC Only chip
+const target = {
+  getAttribute: (n) => (n === "data-ar-active-only" ? "1" : null),
+  closest: (s) => (s === "[data-ar-active-only]" ? target : null),
+};
+for (const fn of listeners.click || []) fn({ target });
+const activeHtml = box.innerHTML;
+const activeCount = (activeHtml.match(/data-ar-engine-row="/g) || []).length;
+const stateAfter = ctrl.getState();
+ctrl.destroy();
+
+const predHtml = sandbox.ApexPredictions.renderPredictionsView(bundle.predPayload, {});
+
+process.stdout.write(JSON.stringify({
+  allHtml,
+  allCount,
+  activeCount,
+  stateAfter,
+  predHtml,
+}));
+"""
+    out = _run_node(
+        vm_script,
+        tmp_path,
+        payload={
+            "arsenalJs": str(ARSENAL_JS),
+            "predictionsJs": str(PREDICTIONS_JS),
+            "arsenalPayload": arsenal_payload,
+            "predPayload": pred_payload,
+        },
+    )
+
+    assert 'data-ar-section="wave20-grand-main"' in out["allHtml"]
+    assert "+32.58%" in out["allHtml"]
+    assert "+10.85 pp" in out["allHtml"]
+    assert "HL Native PAXG Gold" in out["allHtml"]
+    assert "2.0x COST GATE PASS" in out["allHtml"]
+    assert "Active Real-PC Only" in out["allHtml"]
+    assert out["stateAfter"]["activeOnly"] is True
+    assert 0 < out["activeCount"] < out["allCount"]
+
+    assert "Wave 20 Uncapped Grand All-Waves Combined Main Super-Stack" in out["predHtml"]
+    assert "Wave 20 Uncapping Lift (vs W19)" in out["predHtml"]
+    assert "Pure Hyperliquid-Only (Zero Binance)" in out["predHtml"]
+    assert "21 Active Diamonds" in out["predHtml"]
+    assert "36 Causally Quarantined Bleeders" in out["predHtml"]

@@ -44,7 +44,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "17.2.0"
+VERSION = "18.0.0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
