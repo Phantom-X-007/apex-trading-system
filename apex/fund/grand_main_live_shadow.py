@@ -858,6 +858,7 @@ def check_live_data_freshness(
     now_ts: Optional[float] = None,
     max_age_hours: float = MAX_DATA_AGE_HOURS,
     max_future_skew_s: float = MAX_FUTURE_SKEW_SECONDS,
+    check_mtime_skew: bool = True,
     _snapshot_out: Optional[Dict[Path, bytes]] = None,
 ) -> Dict[str, Any]:
     """Fail-closed freshness check verifying BOTH file mtime AND actual market bar timestamps.
@@ -904,7 +905,7 @@ def check_live_data_freshness(
             cand_files.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
             newest_mtime, newest_path = cand_files[0]
             skew_s = newest_mtime - now_val
-            if skew_s > max_future_skew_s:
+            if check_mtime_skew and skew_s > max_future_skew_s:
                 checks[key] = {"path": rel, "required": is_req, "files": len(cand_files), "fresh": False, "age_hours": 999.0, "future_skew_s": round(skew_s, 2), "reason": "future_timestamp_skew"}
                 # Future clock skew in ANY live feed directory (required OR optional) fails closed!
                 reasons.append(f"{key}:future_skew_{skew_s:.1f}s")

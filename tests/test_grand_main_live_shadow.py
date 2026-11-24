@@ -2386,3 +2386,14 @@ def test_codex_round23_wal_pair_lock_decimal_now_ts_cross_field_funding_dup_bool
     assert not (tmp_path / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json").exists()
     f_pq.write_bytes(orig_f_bytes)
     os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+
+    # 5. Non-core coin (`ATOM.parquet` outside 20 core coins) with future funding MUST ALSO fail closed in direct public loader!
+    atom_f = f_dir / "ATOM.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001]}, index=pd.DatetimeIndex([pd.Timestamp("2026-11-23T09:15:00.000000200Z")]))),
+        atom_f,
+        write_page_checksum=True,
+    )
+    os.utime(atom_f, (now_exact - 600.0, now_exact - 600.0))
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, end_date="2026-11-22", now_ts=now_dec).has_unclosed_source_bar is True
+    atom_f.unlink()

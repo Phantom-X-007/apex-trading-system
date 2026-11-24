@@ -4605,6 +4605,25 @@ def _load_grand_main_real_panel_from_disk_impl(
     date_to_pos = {d: i for i, d in enumerate(dates)}
     n_days = len(dates)
 
+    # Universal live-feed bar-content & cutoff verification across ALL coins/files in ALL 5 live dirs
+    # (closes any gap between 20 core coins and non-core coins like ATOM/ZORA when the public loader is called directly!)
+    if validated_file_bytes is None:
+        try:
+            from apex.fund import grand_main_live_shadow as _gms_load
+
+            fresh_direct = _gms_load.check_live_data_freshness(
+                root_p, now_ts=now_raw, check_mtime_skew=False
+            )
+            for _fk, _finfo in (fresh_direct.get("feeds") or {}).items():
+                if not isinstance(_finfo, Mapping):
+                    continue
+                _fr = str(_finfo.get("reason") or "")
+                if _fr.startswith("malformed_feed_file") or _fr == "future_or_unclosed_bar_timestamp":
+                    saw_unclosed_source_bar = True
+                    break
+        except Exception:
+            pass
+
     def _read_closed_daily_parquet(bp: Path, df: Any, col: str) -> Any:
         """Align daily parquet using unit-aware exact integer ns and unconditionally flag any unclosed bar (> now_raw)."""
         nonlocal saw_unclosed_source_bar
