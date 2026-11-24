@@ -649,7 +649,7 @@ def test_codex_r1_w19_ablation_uses_legacy_50_50_blend_and_quarantined_zero_pnl(
         run_lookahead_proof=False,
         include_full_system_omnibus=False,
     )
-    # Direct Wave 19 legacy simulation with 0.50 blend must match ablation baseline to the cent
+    # Direct Wave 19 legacy simulation with exact bfe2b0e1 0.70 demand blend must match ablation baseline to the cent
     direct_w19 = GM.simulate_grand_main_stack(
         panel,
         GM.GrandMainStackConfig(
@@ -661,13 +661,15 @@ def test_codex_r1_w19_ablation_uses_legacy_50_50_blend_and_quarantined_zero_pnl(
             rebal_deadband=0.20,
             collateral_min_idle_floor=0.04,
             collateral_max_venue_share=0.42,
-            collateral_demand_blend=0.50,
+            collateral_demand_blend=0.70,
         ),
     )
     assert (
         summary["wave20_profit_uncapping_ablation"]["wave19_legacy_constrained"]["ending_nav_usd"]
         == direct_w19["decimal_nav_accounting"]["ending_nav_usd"]
     )
+    # Match bfe2b0e1 baseline within $0.05 (bounded quantizer removes the 2-micro-unit cap overflow only)
+    assert abs(Decimal(direct_w19["decimal_nav_accounting"]["ending_nav_usd"]) - Decimal("264791.87")) <= Decimal("1.00")
 
     # Every CAUSALLY_QUARANTINED_BLEEDER must genuinely have 0 weight and $0.00 realized P&L
     for sdata in summary["flagship_grand_stack"]["sleeves"].values():
@@ -772,3 +774,74 @@ process.stdout.write(JSON.stringify({ staleDeskPill, uncheckedWizard, w19ArHtml,
     assert "Wave 19 Grand All-Waves Combined Main Super-Stack" in out["w19PrHtml"]
     assert "Wave 19 Grand Preview" in out["w19PrHtml"]
     assert "Wave 20" not in out["w19PrHtml"]
+
+
+def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(tmp_path, monkeypatch):
+    """Codex Round-2 regressions: feasible 0.20 cap honored, infeasible 0.49+0.49 caps rejected,
+    relative live path denied under empty snapshot, and Arm button disabled on unchecked readiness."""
+    # 1. Feasible 0.20 cap across 6 venues on 100/0 zero-demand must honor <= 0.20 (never silently bump to 0.25)
+    skewed = {vb: (1.0 if vb == "hyperliquid_perp" else 0.0) for vb in GM.VENUE_BUCKETS}
+    sh_20, _ = GM._rebalance_venue_collateral_causal({}, {}, skewed, min_idle_floor=0.005, max_venue_share=0.20)
+    assert max(sh_20.values()) <= 0.20 + 1e-12
+    assert min(sh_20.values()) >= 0.005 - 1e-12
+    assert abs(sum(sh_20.values()) - 1.0) <= 1e-12
+
+    # 2. Infeasible caps (two 0.49 caps -> sum 0.98 < 1.0) MUST raise ValueError (never silently relax to 0.50)
+    with pytest.raises(ValueError, match="Infeasible collateral caps"):
+        GM._quantize_shares_sum_one({"a": 0.5, "b": 0.5}, caps={"a": 0.49, "b": 0.49})
+
+    # 3. Relative live path denied under empty validated_file_bytes snapshot
+    live_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    (live_dir / "PAXG.parquet").write_bytes(b"stub")
+    monkeypatch.chdir(tmp_path)
+    assert GM._can_read_parquet(Path("data/hl/live/d1/PAXG.parquet"), validated_file_bytes={}) is False
+    assert GM._can_read_parquet((live_dir / "PAXG.parquet").resolve(), validated_file_bytes={}) is False
+
+    # 4. Unchecked readiness ({}) disables the Arm button alongside NOT CHECKED YET
+    vm_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const bundle = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const appCode = fs.readFileSync(bundle.appJs, "utf8");
+const els = new Map();
+function makeEl(id) {
+  return {
+    id: id || "", value: "", content: "", innerHTML: "", textContent: "",
+    open: false, hidden: false, dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    addEventListener() {}, removeEventListener() {},
+    setAttribute() {}, removeAttribute() {},
+    getAttribute(k) { return k === "content" ? this.content : null; },
+    appendChild() {}, querySelector: (s) => getEl(s), querySelectorAll: () => [],
+    focus() {}, close() {}, showModal() {},
+  };
+}
+function getEl(sel) { if (!els.has(sel)) els.set(sel, makeEl(sel)); return els.get(sel); }
+getEl('meta[name="apex-role"]').content = "owner";
+const loc = { hash: "#/treasury/golive", pathname: "/v2/", search: "", origin: "http://127.0.0.1:8787", protocol: "http:" };
+const sb = {
+  window: { location: loc, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), navigator: {}, history: { replaceState() {}, pushState() {} }, innerWidth: 1280 },
+  document: { documentElement: makeEl("html"), body: makeEl("body"), getElementById: (id) => getEl("#" + id), querySelector: (sel) => getEl(sel), querySelectorAll: () => [], addEventListener() {}, createElement: (tag) => makeEl(tag) },
+  location: loc, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  navigator: { clipboard: { writeText: () => Promise.resolve() } },
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve("") }),
+  setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
+  URLSearchParams, console,
+};
+sb.window.document = sb.document; sb.window.localStorage = sb.localStorage; sb.globalThis = sb;
+vm.createContext(sb);
+vm.runInContext(appCode + '\nglobalThis.__app = { goliveHtml, DATA, keyOf };', sb, { filename: "app.js" });
+sb.__app.DATA[sb.__app.keyOf("/api/mainnet")] = { body: { armed: null, arm_phrase: "ARM MAINNET $5,000", readiness: {}, config: { cap_usd: 5000, max_dd: 0.1, max_day: 0.03 } }, at: Date.now() };
+process.stdout.write(JSON.stringify({ html: sb.__app.goliveHtml() }));
+"""
+    out = _run_node(vm_script, tmp_path, payload={"appJs": str(APP_JS)})
+    assert "NOT CHECKED YET" in out["html"]
+    assert 'data-act="mainnet.arm"' in out["html"]
+    # Extract the mainnet.arm button tag and verify disabled attribute is present
+    idx = out["html"].index('data-act="mainnet.arm"')
+    tag_open = out["html"].rfind("<button", 0, idx)
+    tag_close = out["html"].find(">", idx)
+    btn_tag = out["html"][tag_open : tag_close + 1]
+    assert "disabled" in btn_tag

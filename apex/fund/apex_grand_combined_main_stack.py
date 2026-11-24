@@ -739,6 +739,13 @@ class GrandMainStackConfig:
             raise ValueError("put_surplus_budget_cap must be in [0.0, 0.25]")
         if not (0.0 <= self.collateral_demand_blend <= 1.0):
             raise ValueError("collateral_demand_blend must be in [0.0, 1.0]")
+        min_cap = 1.0 / len(VENUE_BUCKETS)
+        if not (0.0 <= self.collateral_min_idle_floor <= min_cap + 1e-12):
+            raise ValueError(f"collateral_min_idle_floor must be in [0.0, {min_cap:.6f}]")
+        if not (min_cap - 1e-12 <= self.collateral_max_venue_share <= 1.0):
+            raise ValueError(f"collateral_max_venue_share must be in [{min_cap:.6f}, 1.0]")
+        if self.collateral_min_idle_floor > self.collateral_max_venue_share + 1e-12:
+            raise ValueError("collateral_min_idle_floor must be <= collateral_max_venue_share")
 
 
 def _sleeve_venue_exposures(sl: GrandSleeveSeries) -> Dict[str, float]:
@@ -902,20 +909,23 @@ def _quantize_shares_sum_one(
     lo_u: Dict[str, int] = {}
     hi_u: Dict[str, int] = {}
     for k in keys:
-        f_val = max(0.0, float((floors or {}).get(k, 0.0)))
+        f_val = float((floors or {}).get(k, 0.0))
+        if not math.isfinite(f_val) or f_val < 0.0:
+            raise ValueError(f"Invalid collateral floor for {k}: {f_val}")
         lo_k = int((Decimal(repr(f_val)) * UNIT).to_integral_value(rounding=ROUND_CEILING))
         c_val = float((caps or {}).get(k, 1.0)) if caps is not None else 1.0
-        hi_k = int((Decimal(repr(min(1.0, max(0.0, c_val)))) * UNIT).to_integral_value(rounding=ROUND_FLOOR))
+        if not math.isfinite(c_val) or c_val < 0.0:
+            raise ValueError(f"Invalid collateral cap for {k}: {c_val}")
+        hi_k = int((Decimal(repr(min(1.0, c_val))) * UNIT).to_integral_value(rounding=ROUND_FLOOR))
         if hi_k < lo_k:
-            hi_k = lo_k
-        lo_u[k] = min(UNIT, lo_k)
-        hi_u[k] = min(UNIT, hi_k)
+            raise ValueError(f"Infeasible collateral bounds for {k}: floor {f_val} > cap {c_val}")
+        lo_u[k] = lo_k
+        hi_u[k] = hi_k
 
-    sum_lo = sum(lo_u.values())
-    if sum_lo > UNIT:
-        lo_u = {k: (lo_u[k] * UNIT) // sum_lo for k in keys}
-        for k in keys:
-            hi_u[k] = max(hi_u[k], lo_u[k])
+    if sum(lo_u.values()) > UNIT:
+        raise ValueError(f"Infeasible collateral floors: sum(floors)={sum(lo_u.values()) / UNIT:.6f} > 1.0")
+    if sum(hi_u.values()) < UNIT:
+        raise ValueError(f"Infeasible collateral caps: sum(caps)={sum(hi_u.values()) / UNIT:.6f} < 1.0")
 
     exact_u: Dict[str, Decimal] = {}
     u_map: Dict[str, int] = {}
@@ -934,9 +944,7 @@ def _quantize_shares_sum_one(
     while rem > 0:
         cands = [k for k in keys if u_map[k] < hi_u[k]]
         if not cands:
-            cands = [k for k in keys if u_map[k] < UNIT]
-        if not cands:
-            break
+            raise ValueError("Infeasible collateral caps during remainder distribution")
         cands.sort(key=lambda k: (exact_u[k] - Decimal(u_map[k]), hi_u[k] - u_map[k], k), reverse=True)
         for k in cands:
             if rem <= 0:
@@ -946,9 +954,7 @@ def _quantize_shares_sum_one(
     while rem < 0:
         cands = [k for k in keys if u_map[k] > lo_u[k]]
         if not cands:
-            cands = [k for k in keys if u_map[k] > 0]
-        if not cands:
-            break
+            raise ValueError("Infeasible collateral floors during remainder distribution")
         cands.sort(key=lambda k: (Decimal(u_map[k]) - exact_u[k], u_map[k] - lo_u[k], k), reverse=True)
         for k in cands:
             if rem >= 0:
@@ -1406,10 +1412,18 @@ def _rebalance_venue_collateral_causal(
                 demand[vb] += abs(sw) * frac
     tot_d = sum(demand.values())
 
-    idle_fl = max(0.002, min(0.10, float(min_idle_floor)))
+    idle_fl = float(min_idle_floor)
+    hi = float(max_venue_share)
+    if not math.isfinite(idle_fl) or idle_fl < 0.0:
+        raise ValueError(f"min_idle_floor must be finite >= 0: {idle_fl}")
+    if not math.isfinite(hi) or hi <= 0.0 or hi > 1.0:
+        raise ValueError(f"max_venue_share must be in (0, 1]: {hi}")
     floors = {vb: max(idle_fl, float((min_required_shares or {}).get(vb, 0.0))) for vb in VENUE_BUCKETS}
-    hi = max(0.25, min(0.90, float(max_venue_share)))
-    caps = {vb: max(hi, floors[vb]) for vb in VENUE_BUCKETS}
+    caps = {vb: min(1.0, max(hi, floors[vb])) for vb in VENUE_BUCKETS}
+    if sum(floors.values()) > 1.0 + 1e-9:
+        raise ValueError(f"Infeasible collateral floors: sum(floors)={sum(floors.values()):.6f} > 1.0")
+    if sum(caps.values()) < 1.0 - 1e-9:
+        raise ValueError(f"Infeasible collateral caps: sum(caps)={sum(caps.values()):.6f} < 1.0")
     blend = max(0.0, min(1.0, float(demand_blend)))
 
     if tot_d <= 1e-12:
@@ -1807,19 +1821,22 @@ def simulate_grand_main_stack(
                     for vb, frac in _sleeve_venue_exposures(sleeve_map[sid]).items():
                         req_sh = (abs(pw) * frac * margin_per_gross) / max(0.10, float(vspec["max_margin_util"]) * 0.999)
                         carried_req[vb] = carried_req.get(vb, 0.0) + req_sh * 1.02
+            eff_idle = float(cfg.collateral_min_idle_floor)
+            eff_hi = float(cfg.collateral_max_venue_share)
+            eff_floors = {vb: max(eff_idle, float(carried_req.get(vb, 0.0))) for vb in VENUE_BUCKETS}
+            tot_fl = sum(eff_floors.values())
+            if tot_fl > 1.0 - 1e-9:
+                eff_floors = {vb: eff_floors[vb] * ((1.0 - 1e-6) / tot_fl) for vb in VENUE_BUCKETS}
+            eff_caps = {vb: min(1.0, max(eff_hi, eff_floors[vb])) for vb in VENUE_BUCKETS}
             new_shares, _ = _rebalance_venue_collateral_causal(
                 target_scaled,
                 sleeve_map,
                 venue_shares,
-                min_required_shares=carried_req,
-                min_idle_floor=cfg.collateral_min_idle_floor,
-                max_venue_share=cfg.collateral_max_venue_share,
+                min_required_shares=eff_floors,
+                min_idle_floor=eff_idle,
+                max_venue_share=eff_hi,
                 demand_blend=cfg.collateral_demand_blend,
             )
-            eff_idle = max(0.002, min(0.10, float(cfg.collateral_min_idle_floor)))
-            eff_hi = max(0.25, min(0.90, float(cfg.collateral_max_venue_share)))
-            eff_floors = {vb: max(eff_idle, float(carried_req.get(vb, 0.0))) for vb in VENUE_BUCKETS}
-            eff_caps = {vb: max(eff_hi, eff_floors[vb]) for vb in VENUE_BUCKETS}
             q_shares = _quantize_shares_sum_one(new_shares, floors=eff_floors, caps=eff_caps)
             shifted_frac = 0.5 * sum(abs(q_shares[vb] - venue_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS)
             venue_shares = q_shares
@@ -2911,12 +2928,12 @@ def run_complete_grand_main_study(
             rebal_deadband=0.20,
             collateral_min_idle_floor=0.04,
             collateral_max_venue_share=0.42,
-            collateral_demand_blend=0.50,
+            collateral_demand_blend=0.70,
         ),
     )
     w20_ablation = {
         "wave19_legacy_constrained": {
-            "config_note": "Bandit momentum chasing + 7d/20% asymmetric ratchet + 4%-42% stranded collateral",
+            "config_note": "Bandit momentum chasing + 7d/20% asymmetric ratchet + 4%-42% (70% blend) stranded collateral",
             "cagr_pct": round(w19_legacy_sim["metrics"]["cagr"] * 100.0, 2),
             "sharpe": w19_legacy_sim["metrics"]["sharpe"],
             "max_drawdown_pct": round(w19_legacy_sim["metrics"]["max_drawdown"] * 100.0, 2),
@@ -3690,8 +3707,9 @@ def _can_read_parquet(
     if validated_file_bytes is not None:
         if (path.resolve() in validated_file_bytes) or (path in validated_file_bytes):
             return True
-        pnorm = str(path).replace("\\", "/").lower()
-        if "/data/hl/live/d1/" in pnorm or "/data/hl/live/funding/" in pnorm:
+        pnorm_raw = "/" + str(path).replace("\\", "/").lower().lstrip("/")
+        pnorm_res = "/" + str(path.resolve()).replace("\\", "/").lower().lstrip("/")
+        if any(seg in p for p in (pnorm_raw, pnorm_res) for seg in ("/data/hl/live/d1/", "/data/hl/live/funding/")):
             return False
     return path.exists()
 

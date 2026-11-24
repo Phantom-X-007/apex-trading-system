@@ -2962,7 +2962,7 @@ function goliveHtml() {
   const ctl = (title, text, btn) => `<div class="ctl"><div><b>${title}</b><div class="small soft">${text}</div></div><div class="toolbar">${btn}</div></div>`;
   const check = items.length ? `<p class="small"><b>${readySum(items)}</b></p>` + tbl([{ h: "", f: (i) => `<span class="dot ${i.ok ? "ok" : "bad"}"></span>` }, { h: "Check", f: (i) => `<b>${esc(i.label)}</b>` }, { h: "Who", f: readyWho }, { h: "Detail", f: readyDetail }], items)
     : '<div class="muted small">Not checked yet: press Check readiness.</div>';
-  const armBtn = m.armed ? act("mainnet.disarm", {}, "Disarm", "ghost") : act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }, "Arm", "danger", rd.ready === false && items.some((i) => !i.ok && i.key !== "armed") ? "disabled" : "");
+  const armBtn = m.armed ? act("mainnet.disarm", {}, "Disarm", "ghost") : act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }, "Arm", "danger", (!items.length || (rd.ready === false && items.some((i) => !i.ok && i.key !== "armed"))) ? "disabled" : "");
   const S = D("/api/strategies"), C = S && (S.stacks || []).find((x) => x.name === "stack_combo");
   let runs = "";
   if (C) {
