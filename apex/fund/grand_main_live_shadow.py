@@ -35,7 +35,7 @@ from __future__ import annotations
 import argparse
 import csv
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import io
 import json
@@ -44,6 +44,7 @@ import numbers
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -51,7 +52,7 @@ from apex.fund import apex_grand_combined_main_stack as gm
 
 SCHEMA_VERSION: str = "APEX_GRAND_MAIN_LIVE_SHADOW_V1"
 ENGINE_ID: str = "grand_main_live_shadow"
-ENGINE_VERSION: str = "19.0.0"
+ENGINE_VERSION: str = "21.0.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 PROVENANCE_TIER: str = "LIVE_FORWARD_ON_DISK_SHADOW"
 LIVE_ORDER_CAPABLE: bool = False
@@ -68,6 +69,40 @@ _LIVE_MARKET_FEED_DIRS: Tuple[str, ...] = (
     "data/live_hl",
     "data/etf_live",
 )
+_MULTI_VENUE_FEED_DIRS: Tuple[Tuple[str, str], ...] = (
+    ("binance_perp_d1", "data/live_multi_venue/binance/perp_d1"),
+    ("binance_spot_d1", "data/live_multi_venue/binance/spot_d1"),
+    ("binance_funding", "data/live_multi_venue/binance/funding"),
+    ("okx_perp_d1", "data/live_multi_venue/okx/perp_d1"),
+    ("bybit_perp_d1", "data/live_multi_venue/bybit/perp_d1"),
+)
+
+# Independent Incremental $200,000.00 Forward Paper-Fill Book Constants
+PAPER_BOOK_SCHEMA_VERSION: str = "APEX_GRAND_MAIN_FORWARD_PAPER_BOOK_V1"
+PAPER_BOOK_STATE_FILENAME: str = "paper_book_state.json"
+PAPER_FILLS_LEDGER_FILENAME: str = "paper_fills_ledger.jsonl"
+PAPER_BOOK_STARTING_NAV_USD: Decimal = Decimal("200000.00")
+PAPER_BOOK_IDLE_YIELD_APY: Decimal = Decimal("0.045")
+PAPER_BOOK_MAX_VENUE_MARGIN_UTIL: float = 0.80
+PAPER_BOOK_MARGIN_RATE_PER_GROSS: float = 0.135
+_PAPER_CENT: Decimal = Decimal("0.01")
+_PAPER_ZERO: Decimal = Decimal("0.00")
+_PAPER_ULP_SAFE: float = 1.0 - 1e-12
+
+# Explicit no-mid-fill per-venue crossing cost schedule (FEE_SCHEDULE_VERIFIED = False)
+PAPER_BOOK_VENUE_COST_MODEL_BP: Dict[str, Dict[str, float]] = {
+    "hyperliquid_perp": {"fee_bp": 4.5, "slippage_bp": 2.0, "total_side_bp": 6.5},
+    "binance_cex": {"fee_bp": 5.0, "slippage_bp": 2.0, "total_side_bp": 7.0},
+    "okx_bybit_cex": {"fee_bp": 5.0, "slippage_bp": 2.0, "total_side_bp": 7.0},
+    "spot_leg": {"fee_bp": 10.0, "slippage_bp": 0.0, "total_side_bp": 10.0},
+    "ic_markets_mt5": {"fee_bp": 0.35, "slippage_bp": 1.65, "total_side_bp": 2.0},
+    "hip3_builder": {"fee_bp": 9.0, "slippage_bp": 1.0, "total_side_bp": 10.0},
+    "deribit_defi_pred": {"fee_bp": 5.0, "slippage_bp": 2.0, "total_side_bp": 7.0},
+}
+
+_UNIFIED_CACHE_LOCK = threading.Lock()
+_TOTAL_SYSTEM_12PILLAR_CACHE: Dict[str, Dict[str, Any]] = {}
+_OMNIBUS_82_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def _assert_not_state_mainnet(path: Path) -> None:
@@ -1104,9 +1139,10 @@ def verify_forward_shadow_ledger(ledger_path: Path) -> Dict[str, Any]:
 
 
 def _latest_live_market_mtime(root_p: Path) -> Optional[float]:
-    """Return the newest mtime across on-disk live market feed files, or None if none exist."""
+    """Return the newest mtime across on-disk live market feed files (HL, ETF, and live_multi_venue), or None."""
     newest: Optional[float] = None
-    for rel in _LIVE_MARKET_FEED_DIRS:
+    all_dirs = _LIVE_MARKET_FEED_DIRS + tuple(rel for _, rel in _MULTI_VENUE_FEED_DIRS)
+    for rel in all_dirs:
         dpath = root_p / rel
         try:
             if not dpath.is_dir():
@@ -1122,6 +1158,1549 @@ def _latest_live_market_mtime(root_p: Path) -> Optional[float]:
         except OSError:
             continue
     return newest
+
+
+# ---------------------------------------------------------------------------
+# Wave 21 Per-Venue Freshness Diagnostics (HL + ETF + data/live_multi_venue)
+# ---------------------------------------------------------------------------
+def inspect_multi_venue_freshness(
+    root: Path,
+    *,
+    now_ts: Optional[Any] = None,
+    max_age_hours: float = MAX_DATA_AGE_HOURS,
+    max_future_skew_s: float = MAX_FUTURE_SKEW_SECONDS,
+) -> Dict[str, Any]:
+    """Per-venue freshness diagnostics across HL live dirs, ETF live, and `data/live_multi_venue/`.
+
+    Explicitly separates HL vs non-HL feeds and reports ``fresh`` / ``stale`` / ``absent`` with
+    exact ``age_hours`` per venue — NEVER blending stale non-HL feeds into fake "live" status.
+    """
+    root_p = Path(root).resolve()
+    now_raw: Any = time.time() if now_ts is None else now_ts
+    now_val = float(now_raw)
+    if not math.isfinite(now_val) or now_val <= 0.0:
+        raise ValueError(f"Invalid now_ts: {now_ts!r}")
+    now_ns = gm._ts_to_exact_floor_ns(now_raw)
+    checked_utc = (_EPOCH_UTC + timedelta(seconds=(now_ns // _NS_PER_SEC))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    venue_dirs: Tuple[Tuple[str, str, bool], ...] = (
+        ("hl_live_d1", "data/hl/live/d1", True),
+        ("hl_live_funding", "data/hl/live/funding", True),
+        ("hl_live_premium", "data/hl/live/premium", True),
+        ("live_hl_1h", "data/live_hl", True),
+        ("etf_live_mt5", "data/etf_live", False),
+        ("binance_perp_d1", "data/live_multi_venue/binance/perp_d1", False),
+        ("binance_spot_d1", "data/live_multi_venue/binance/spot_d1", False),
+        ("binance_funding", "data/live_multi_venue/binance/funding", False),
+        ("okx_perp_d1", "data/live_multi_venue/okx/perp_d1", False),
+        ("bybit_perp_d1", "data/live_multi_venue/bybit/perp_d1", False),
+    )
+
+    venues: Dict[str, Dict[str, Any]] = {}
+    fresh_list: List[str] = []
+    stale_list: List[str] = []
+    absent_list: List[str] = []
+
+    for vkey, rel, is_hl in venue_dirs:
+        dpath = root_p / rel
+        try:
+            exists_dir = dpath.is_dir()
+        except OSError:
+            venues[vkey] = {
+                "path": rel,
+                "is_hl_venue": is_hl,
+                "status": "stale",
+                "fresh_within_48h": False,
+                "integrity_ok": False,
+                "files": 0,
+                "age_hours": None,
+                "mtime_age_hours": None,
+                "bar_age_hours": None,
+                "last_bar_date": None,
+                "reason": "dir_permission_error",
+            }
+            stale_list.append(vkey)
+            continue
+
+        if not exists_dir:
+            venues[vkey] = {
+                "path": rel,
+                "is_hl_venue": is_hl,
+                "status": "absent",
+                "fresh_within_48h": False,
+                "integrity_ok": True,
+                "files": 0,
+                "age_hours": None,
+                "mtime_age_hours": None,
+                "bar_age_hours": None,
+                "last_bar_date": None,
+                "reason": "absent",
+            }
+            absent_list.append(vkey)
+            continue
+
+        cand_files: List[Tuple[float, Path]] = []
+        io_err = False
+        try:
+            for p in dpath.iterdir():
+                try:
+                    if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl"):
+                        cand_files.append((float(p.stat().st_mtime), p))
+                except OSError:
+                    io_err = True
+        except OSError:
+            io_err = True
+
+        if io_err:
+            venues[vkey] = {
+                "path": rel,
+                "is_hl_venue": is_hl,
+                "status": "stale",
+                "fresh_within_48h": False,
+                "integrity_ok": False,
+                "files": len(cand_files),
+                "age_hours": None,
+                "mtime_age_hours": None,
+                "bar_age_hours": None,
+                "last_bar_date": None,
+                "reason": "io_permission_error",
+            }
+            stale_list.append(vkey)
+            continue
+
+        if not cand_files:
+            venues[vkey] = {
+                "path": rel,
+                "is_hl_venue": is_hl,
+                "status": "absent",
+                "fresh_within_48h": False,
+                "integrity_ok": True,
+                "files": 0,
+                "age_hours": None,
+                "mtime_age_hours": None,
+                "bar_age_hours": None,
+                "last_bar_date": None,
+                "reason": "no_files",
+            }
+            absent_list.append(vkey)
+            continue
+
+        cand_files.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+        newest_mtime, newest_path = cand_files[0]
+        mtime_skew_s = newest_mtime - now_val
+        mtime_age_h = max(0.0, (now_val - newest_mtime) / 3600.0)
+        if mtime_skew_s > max_future_skew_s:
+            venues[vkey] = {
+                "path": rel,
+                "is_hl_venue": is_hl,
+                "status": "stale",
+                "fresh_within_48h": False,
+                "integrity_ok": False,
+                "files": len(cand_files),
+                "age_hours": 999.0,
+                "mtime_age_hours": 999.0,
+                "bar_age_hours": None,
+                "last_bar_date": None,
+                "sample_file": newest_path.name,
+                "future_skew_s": round(mtime_skew_s, 2),
+                "reason": "future_timestamp_skew",
+            }
+            stale_list.append(vkey)
+            continue
+
+        newest_bounds_ns: Optional[Tuple[int, int]] = None
+        unclosed_file: Optional[Tuple[str, float]] = None
+        malformed_file: Optional[Tuple[str, str]] = None
+        for _, ip in cand_files:
+            ib_ns, ierr, _ = _inspect_feed_file_with_bytes_ns(ip)
+            if ip == newest_path:
+                newest_bounds_ns = ib_ns
+            if ib_ns is not None and ib_ns[1] > now_ns:
+                unclosed_file = (ip.name, (ib_ns[1] - now_ns) / 1e9)
+                break
+            if ierr is not None:
+                malformed_file = (ip.name, ierr)
+                break
+
+        if unclosed_file is not None:
+            venues[vkey] = {
+                "path": rel,
+                "is_hl_venue": is_hl,
+                "status": "stale",
+                "fresh_within_48h": False,
+                "integrity_ok": False,
+                "files": len(cand_files),
+                "age_hours": 999.0,
+                "mtime_age_hours": round(mtime_age_h, 2),
+                "bar_age_hours": 999.0,
+                "last_bar_date": None,
+                "sample_file": unclosed_file[0],
+                "future_skew_s": round(unclosed_file[1], 2),
+                "reason": "future_or_unclosed_bar_timestamp",
+            }
+            stale_list.append(vkey)
+            continue
+
+        if malformed_file is not None or newest_bounds_ns is None:
+            bad_name = malformed_file[0] if malformed_file else newest_path.name
+            bad_reason = malformed_file[1] if malformed_file else "unparseable_or_empty_market_rows"
+            venues[vkey] = {
+                "path": rel,
+                "is_hl_venue": is_hl,
+                "status": "stale",
+                "fresh_within_48h": False,
+                "integrity_ok": False,
+                "files": len(cand_files),
+                "age_hours": round(mtime_age_h, 2),
+                "mtime_age_hours": round(mtime_age_h, 2),
+                "bar_age_hours": None,
+                "last_bar_date": None,
+                "sample_file": bad_name,
+                "reason": bad_reason,
+            }
+            stale_list.append(vkey)
+            continue
+
+        bar_min_ns, _ = newest_bounds_ns
+        bar_age_h = max(0.0, (now_ns - bar_min_ns) / (3600.0 * _NS_PER_SEC))
+        eff_age_h = max(mtime_age_h, bar_age_h)
+        cadence = _classify_feed_cadence(newest_path)
+        bar_dt = _EPOCH_UTC + timedelta(seconds=(bar_min_ns // _NS_PER_SEC))
+        if cadence == "daily":
+            last_bar_date = (bar_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            last_bar_date = bar_dt.strftime("%Y-%m-%d")
+
+        is_fresh = eff_age_h <= max_age_hours
+        v_status = "fresh" if is_fresh else "stale"
+        venues[vkey] = {
+            "path": rel,
+            "is_hl_venue": is_hl,
+            "status": v_status,
+            "fresh_within_48h": is_fresh,
+            "integrity_ok": True,
+            "files": len(cand_files),
+            "age_hours": round(eff_age_h, 2),
+            "mtime_age_hours": round(mtime_age_h, 2),
+            "bar_age_hours": round(bar_age_h, 2),
+            "last_bar_date": last_bar_date,
+            "sample_file": newest_path.name,
+            "reason": "ok" if is_fresh else "stale",
+        }
+        if is_fresh:
+            fresh_list.append(vkey)
+        else:
+            stale_list.append(vkey)
+
+    refresh_status_path = root_p / "data" / "live_multi_venue" / "refresh_status.json"
+    refresh_status_meta: Dict[str, Any] = {
+        "present": False,
+        "as_of_utc": None,
+        "all_ok": None,
+        "cutoff_closed_bar_date": None,
+    }
+    try:
+        if refresh_status_path.is_file():
+            rs_obj = gm.loads_strict_json_object(refresh_status_path.read_text(encoding="utf-8"))
+            refresh_status_meta = {
+                "present": True,
+                "as_of_utc": rs_obj.get("as_of_utc"),
+                "all_ok": bool(rs_obj.get("all_ok") is True),
+                "cutoff_closed_bar_date": rs_obj.get("cutoff_closed_bar_date"),
+            }
+    except Exception:
+        refresh_status_meta["error"] = "unreadable_refresh_status"
+
+    non_hl_keys = [k for k, v in venues.items() if not v["is_hl_venue"]]
+    non_hl_fresh = [k for k in non_hl_keys if venues[k]["status"] == "fresh"]
+    non_hl_stale = [k for k in non_hl_keys if venues[k]["status"] == "stale"]
+    non_hl_absent = [k for k in non_hl_keys if venues[k]["status"] == "absent"]
+    hl_core_ok = (
+        venues.get("hl_live_d1", {}).get("status") == "fresh"
+        and venues.get("hl_live_funding", {}).get("status") == "fresh"
+    )
+
+    return {
+        "checked_utc": checked_utc,
+        "max_age_hours": float(max_age_hours),
+        "hl_live_ready": hl_core_ok,
+        "non_hl_live_ready": len(non_hl_fresh) > 0 and len(non_hl_stale) == 0,
+        "any_non_hl_stale": len(non_hl_stale) > 0,
+        "fresh_venues": fresh_list,
+        "stale_venues": stale_list,
+        "absent_venues": absent_list,
+        "non_hl_fresh_venues": non_hl_fresh,
+        "non_hl_stale_venues": non_hl_stale,
+        "non_hl_absent_venues": non_hl_absent,
+        "refresh_status": refresh_status_meta,
+        "venues": venues,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 21 Independent Incremental $200,000.00 Forward Paper-Fill Book
+# ---------------------------------------------------------------------------
+def _dec_usd(val: Any) -> Decimal:
+    """Exact Decimal monetary quantization to $0.01 (ROUND_HALF_UP), normalizing -0.00 to 0.00."""
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"Invalid monetary value: {val!r}")
+    if isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, int):
+        d = Decimal(val)
+    elif isinstance(val, str):
+        d = Decimal(val.strip())
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite monetary float: {val!r}")
+        d = Decimal(repr(0.0 if val == 0.0 else val))
+    else:
+        raise ValueError(f"Unsupported monetary value type: {type(val).__name__}")
+    if not d.is_finite():
+        raise ValueError(f"Non-finite Decimal monetary value: {val!r}")
+    q = d.quantize(_PAPER_CENT, rounding=ROUND_HALF_UP)
+    return _PAPER_ZERO if q == _PAPER_ZERO else q
+
+
+def _floor_weight6(val: float) -> float:
+    if not math.isfinite(val):
+        return 0.0
+    sign = -1.0 if val < 0.0 else 1.0
+    mag = math.floor(abs(val) * 1_000_000.0) / 1_000_000.0
+    return 0.0 if mag <= 1e-9 else (sign * mag)
+
+
+def _normalize_venue_shares(raw_shares: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+    base = dict(gm.DEFAULT_VENUE_COLLATERAL_SHARES)
+    if isinstance(raw_shares, Mapping) and raw_shares:
+        parsed: Dict[str, float] = {}
+        for vb in gm.VENUE_BUCKETS:
+            v = raw_shares.get(vb)
+            if v is not None and not isinstance(v, bool):
+                try:
+                    fv = float(v)
+                    if math.isfinite(fv) and fv > 0.0:
+                        parsed[vb] = fv
+                except (TypeError, ValueError):
+                    pass
+        if parsed and sum(parsed.values()) > 0.0:
+            base = {vb: parsed.get(vb, 0.005) for vb in gm.VENUE_BUCKETS}
+    tot = sum(base.values())
+    return {vb: round(base[vb] / tot, 6) for vb in gm.VENUE_BUCKETS}
+
+
+def _sleeve_cost_breakdown_bp(sleeve_id: str, sl: Optional[gm.GrandSleeveSeries]) -> Tuple[float, Dict[str, float]]:
+    """Return explicit per-side no-mid-fill crossing cost in bps and venue split."""
+    sid_l = str(sleeve_id).lower()
+    splits = gm._sleeve_venue_exposures(sl) if sl is not None else {"hyperliquid_perp": 1.0}
+    if "spot" in sid_l or (sl is not None and sl.pillar == "SPOT_BASIS_DELIST_NOTICES"):
+        if "spot" in sid_l and "basis" not in sid_l:
+            return float(PAPER_BOOK_VENUE_COST_MODEL_BP["spot_leg"]["total_side_bp"]), {"spot_leg": 1.0}
+        # Spot-perp basis pays explicit 10bp spot leg + 7bp perp leg weighted equally (8.5bp blended)
+        spot_bp = float(PAPER_BOOK_VENUE_COST_MODEL_BP["spot_leg"]["total_side_bp"])
+        perp_bp = float(PAPER_BOOK_VENUE_COST_MODEL_BP["binance_cex"]["total_side_bp"])
+        return round(0.5 * spot_bp + 0.5 * perp_bp, 4), dict(splits)
+    tot_w = sum(splits.values()) or 1.0
+    blended = 0.0
+    for vb, frac in splits.items():
+        spec = PAPER_BOOK_VENUE_COST_MODEL_BP.get(vb, PAPER_BOOK_VENUE_COST_MODEL_BP["hyperliquid_perp"])
+        blended += (frac / tot_w) * float(spec["total_side_bp"])
+    return round(blended, 4), dict(splits)
+
+
+def _clamp_weights_standalone_venue_margin(
+    target_weights: Mapping[str, float],
+    sleeve_map: Mapping[str, gm.GrandSleeveSeries],
+    venue_shares: Mapping[str, float],
+    *,
+    margin_rate: float = PAPER_BOOK_MARGIN_RATE_PER_GROSS,
+    max_util: float = PAPER_BOOK_MAX_VENUE_MARGIN_UTIL,
+) -> Tuple[Dict[str, float], Dict[str, float], float, float]:
+    """Enforce strict <= 80% standalone per-venue margin utilization (zero cross-venue netting)."""
+    weights: Dict[str, float] = {}
+    for sid, raw_w in sorted(target_weights.items()):
+        if isinstance(raw_w, bool) or raw_w is None:
+            continue
+        fw = float(raw_w)
+        if math.isfinite(fw) and abs(fw) > 1e-6:
+            weights[str(sid)] = fw
+
+    norm_shares = _normalize_venue_shares(venue_shares)
+    splits_map: Dict[str, Dict[str, float]] = {
+        sid: (gm._sleeve_venue_exposures(sleeve_map[sid]) if sid in sleeve_map else {"hyperliquid_perp": 1.0})
+        for sid in weights
+    }
+
+    cap_safe = max_util * _PAPER_ULP_SAFE
+    for _ in range(12):
+        venue_gross: Dict[str, float] = {vb: 0.0 for vb in gm.VENUE_BUCKETS}
+        for sid, sw in weights.items():
+            for vb, frac in splits_map[sid].items():
+                venue_gross[vb] = venue_gross.get(vb, 0.0) + abs(sw) * frac
+        breached = False
+        for vb, vg in venue_gross.items():
+            if vg <= 1e-12:
+                continue
+            v_sh = max(0.005, float(norm_shares.get(vb, 0.05)))
+            v_util = (vg * margin_rate) / v_sh
+            if v_util > cap_safe:
+                scale = (cap_safe / v_util) * _PAPER_ULP_SAFE
+                for sid in list(weights.keys()):
+                    if splits_map[sid].get(vb, 0.0) > 0.0:
+                        weights[sid] *= scale
+                breached = True
+        if not breached:
+            break
+
+    agg_gross = sum(abs(v) for v in weights.values())
+    max_agg_gross = cap_safe / max(0.01, margin_rate)
+    if agg_gross > max_agg_gross and agg_gross > 1e-12:
+        agg_scale = (max_agg_gross / agg_gross) * _PAPER_ULP_SAFE
+        weights = {sid: w * agg_scale for sid, w in weights.items()}
+
+    clamped: Dict[str, float] = {}
+    for sid in sorted(weights.keys()):
+        q = _floor_weight6(weights[sid])
+        if abs(q) > 1e-6:
+            clamped[sid] = q
+
+    final_v_gross: Dict[str, float] = {vb: 0.0 for vb in gm.VENUE_BUCKETS}
+    for sid, sw in clamped.items():
+        for vb, frac in splits_map[sid].items():
+            final_v_gross[vb] = final_v_gross.get(vb, 0.0) + abs(sw) * frac
+    venue_utils: Dict[str, float] = {}
+    for vb in gm.VENUE_BUCKETS:
+        v_sh = max(0.005, float(norm_shares.get(vb, 0.05)))
+        venue_utils[vb] = round(min(1.0, (final_v_gross.get(vb, 0.0) * margin_rate) / v_sh), 6)
+
+    agg_util = round(min(1.0, sum(abs(v) for v in clamped.values()) * margin_rate), 6)
+    max_v_util = round(max([agg_util] + list(venue_utils.values())), 6)
+    return clamped, venue_utils, max_v_util, agg_util
+
+
+def verify_paper_fills_ledger(ledger_path: Path) -> Dict[str, Any]:
+    """Verify SHA-256 hash chain, strict RFC-8259 JSON, unique ascending bar dates, and $0.00 conservation."""
+    if not ledger_path.exists():
+        return {"valid": False, "entries": 0, "head_sha256": "0" * 64, "error": "missing"}
+    try:
+        lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError as exc:
+        return {"valid": False, "entries": 0, "head_sha256": "0" * 64, "error": f"io_error:{exc}"}
+    if not lines:
+        return {"valid": False, "entries": 0, "head_sha256": "0" * 64, "error": "empty"}
+
+    prev = "0" * 64
+    seen_dates: set[str] = set()
+    prev_bar_date: Optional[str] = None
+    for idx, line in enumerate(lines):
+        try:
+            obj = gm.loads_strict_json_object(line)
+        except Exception as exc:
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": f"json_error:{exc}"}
+        if obj.get("seq") != idx or obj.get("prev_sha256") != prev:
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "chain_break"}
+        if obj.get("execution_mode") != EXECUTION_MODE or obj.get("live_order_capable") is not False:
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "safety_contract_violation"}
+        if obj.get("conservation_residual_usd") != "0.00":
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "conservation_residual_nonzero"}
+        b_date = str(obj.get("bar_date") or "").strip()
+        if not b_date:
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "missing_bar_date"}
+        if b_date in seen_dates or (prev_bar_date is not None and b_date <= prev_bar_date):
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "duplicate_or_non_monotonic_bar_date"}
+        exp = obj.get("entry_sha256")
+        body = {k: v for k, v in obj.items() if k != "entry_sha256"}
+        calc = hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
+        if calc != exp:
+            return {"valid": False, "entries": idx, "head_sha256": prev, "error": "hash_mismatch"}
+        prev = calc
+        seen_dates.add(b_date)
+        prev_bar_date = b_date
+    return {
+        "valid": True,
+        "entries": len(lines),
+        "head_sha256": prev,
+        "last_bar_date": prev_bar_date,
+        "error": None,
+    }
+
+
+def _compute_paper_book_plan(
+    out_dir: Path,
+    *,
+    bar_date: Optional[str],
+    as_of_utc: str,
+    target_weights: Mapping[str, float],
+    sleeve_map: Mapping[str, gm.GrandSleeveSeries],
+    panel: gm.GrandMarketPanel,
+    venue_shares: Mapping[str, float],
+    starting_capital_usd: Decimal = PAPER_BOOK_STARTING_NAV_USD,
+    provenance_tier: str = PROVENANCE_TIER,
+) -> Dict[str, Any]:
+    """Compute next independent incremental $200,000.00 forward paper-fill book state purely in memory."""
+    _assert_not_state_mainnet(out_dir)
+    state_path = out_dir / PAPER_BOOK_STATE_FILENAME
+    fills_path = out_dir / PAPER_FILLS_LEDGER_FILENAME
+    start_nav_d = _dec_usd(starting_capital_usd)
+    if start_nav_d <= _PAPER_ZERO:
+        raise ValueError(f"starting_capital_usd must be > 0, got {starting_capital_usd!r}")
+
+    had_state = state_path.exists()
+    had_fills = fills_path.exists()
+    prev_fills_text = ""
+    prev_head = "0" * 64
+    prev_seq = 0
+    existing_state: Optional[Dict[str, Any]] = None
+
+    if had_fills:
+        f_ver = verify_paper_fills_ledger(fills_path)
+        if not f_ver["valid"]:
+            raise ValueError(
+                f"FAIL_CLOSED_CORRUPTED_PAPER_BOOK_LEDGER: existing paper fills ledger failed verification ({f_ver['error']})"
+            )
+        prev_fills_text = fills_path.read_text(encoding="utf-8")
+        prev_head = str(f_ver["head_sha256"])
+        prev_seq = int(f_ver["entries"])
+
+    if had_state:
+        if not had_fills:
+            raise ValueError("FAIL_CLOSED_CORRUPTED_PAPER_BOOK_LEDGER: paper_book_state.json exists without paper_fills_ledger.jsonl")
+        try:
+            existing_state = gm.loads_strict_json_object(state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"FAIL_CLOSED_CORRUPTED_PAPER_BOOK_LEDGER: invalid paper_book_state.json ({exc})") from exc
+        if (
+            existing_state.get("execution_mode") != EXECUTION_MODE
+            or existing_state.get("live_order_capable") is not False
+            or str(existing_state.get("ledger_head_sha256") or "") != prev_head
+            or int(existing_state.get("ledger_entries") or -1) != prev_seq
+        ):
+            raise ValueError("FAIL_CLOSED_CORRUPTED_PAPER_BOOK_LEDGER: paper_book_state.json disagrees with paper_fills_ledger.jsonl head")
+    elif had_fills:
+        raise ValueError("FAIL_CLOSED_CORRUPTED_PAPER_BOOK_LEDGER: paper_fills_ledger.jsonl exists without paper_book_state.json")
+
+    clamped_w, v_utils, max_v_util, agg_util = _clamp_weights_standalone_venue_margin(
+        target_weights, sleeve_map, venue_shares
+    )
+    norm_shares = _normalize_venue_shares(venue_shares)
+
+    if not bar_date or not str(bar_date).strip():
+        summary_empty = {
+            "schema_version": PAPER_BOOK_SCHEMA_VERSION,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "separate_from_historical_backtest": True,
+            "starting_nav_usd": format(start_nav_d, "f"),
+            "nav_usd": str(existing_state.get("nav_usd")) if existing_state else format(start_nav_d, "f"),
+            "last_settled_date": existing_state.get("last_settled_date") if existing_state else None,
+            "settled_bars": int(existing_state.get("settled_bars") or 0) if existing_state else 0,
+            "settlement_action": "SKIPPED_NO_BAR_DATE",
+            "settled_this_tick": False,
+            "conservation_residual_usd": "0.00",
+            "exact_conservation_passed": True,
+            "max_venue_margin_util": max_v_util,
+            "ledger_entries": prev_seq,
+            "ledger_head_sha256": prev_head,
+            "ledger_valid": True if had_fills else False,
+        }
+        return {"needs_write": False, "state": existing_state, "new_ledger_text": prev_fills_text, "summary": summary_empty}
+
+    cur_bar = str(bar_date).strip()[:10]
+
+    # Case 1: Fresh initialization on first tick (starts at exact $200,000.00)
+    if existing_state is None:
+        entry_body: Dict[str, Any] = {
+            "seq": 0,
+            "prev_sha256": "0" * 64,
+            "schema_version": PAPER_BOOK_SCHEMA_VERSION,
+            "execution_mode": EXECUTION_MODE,
+            "provenance_tier": provenance_tier,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "event": "INCEPTION_INIT",
+            "bar_date": cur_bar,
+            "as_of_utc": as_of_utc,
+            "starting_nav_usd": format(start_nav_d, "f"),
+            "prev_nav_usd": format(start_nav_d, "f"),
+            "nav_usd": format(start_nav_d, "f"),
+            "mtm_pnl_usd": "0.00",
+            "funding_pnl_usd": "0.00",
+            "crossing_cost_usd": "0.00",
+            "idle_yield_usd": "0.00",
+            "insolvency_writeoff_usd": "0.00",
+            "net_pnl_usd": "0.00",
+            "conservation_residual_usd": "0.00",
+            "aggregate_margin_util": agg_util,
+            "max_venue_margin_util": max_v_util,
+            "venue_margin_utils": v_utils,
+            "held_weights": clamped_w,
+            "fills": [],
+        }
+        entry = dict(entry_body)
+        entry["entry_sha256"] = hashlib.sha256(_dumps(entry_body).encode("utf-8")).hexdigest()
+        head_sha = entry["entry_sha256"]
+        state_obj: Dict[str, Any] = {
+            "schema_version": PAPER_BOOK_SCHEMA_VERSION,
+            "book_id": "grand_main_forward_paper_book",
+            "execution_mode": EXECUTION_MODE,
+            "provenance_tier": provenance_tier,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "separate_from_historical_backtest": True,
+            "as_of_utc": as_of_utc,
+            "inception_bar_date": cur_bar,
+            "last_settled_date": cur_bar,
+            "settled_bars": 0,
+            "initial_entry_settled": False,
+            "insolvent": False,
+            "starting_nav_usd": format(start_nav_d, "f"),
+            "nav_usd": format(start_nav_d, "f"),
+            "peak_nav_usd": format(start_nav_d, "f"),
+            "cum_mtm_pnl_usd": "0.00",
+            "cum_funding_pnl_usd": "0.00",
+            "cum_crossing_cost_usd": "0.00",
+            "cum_idle_yield_usd": "0.00",
+            "cum_insolvency_writeoff_usd": "0.00",
+            "cum_net_pnl_usd": "0.00",
+            "conservation_residual_usd": "0.00",
+            "exact_conservation_passed": True,
+            "max_venue_margin_cap": PAPER_BOOK_MAX_VENUE_MARGIN_UTIL,
+            "aggregate_margin_util": agg_util,
+            "max_venue_margin_util": max_v_util,
+            "venue_margin_utils": v_utils,
+            "venue_collateral_shares": norm_shares,
+            "cost_schedule_bp": PAPER_BOOK_VENUE_COST_MODEL_BP,
+            "idle_yield_apy": format(PAPER_BOOK_IDLE_YIELD_APY, "f"),
+            "held_weights": clamped_w,
+            "last_settlement": {
+                "event": "INCEPTION_INIT",
+                "bar_date": cur_bar,
+                "net_pnl_usd": "0.00",
+                "mtm_pnl_usd": "0.00",
+                "funding_pnl_usd": "0.00",
+                "crossing_cost_usd": "0.00",
+                "idle_yield_usd": "0.00",
+                "fills_count": 0,
+            },
+            "ledger_entries": 1,
+            "ledger_head_sha256": head_sha,
+            "ledger_valid": True,
+        }
+        new_fills_text = _dumps(entry) + "\n"
+        summary = _paper_book_summary_from_state(state_obj, settlement_action="INITIALIZED_FRESH_200K", settled_this_tick=True)
+        return {"needs_write": True, "state": state_obj, "new_ledger_text": new_fills_text, "summary": summary}
+
+    # Case 2: Duplicate or older bar_date -> IDEMPOTENT NO-OP (refuses duplicate settlement!)
+    last_settled = str(existing_state.get("last_settled_date") or "").strip()
+    if last_settled and cur_bar <= last_settled:
+        summary = _paper_book_summary_from_state(
+            existing_state,
+            settlement_action="SKIPPED_DUPLICATE_BAR_DATE",
+            settled_this_tick=False,
+        )
+        return {"needs_write": False, "state": existing_state, "new_ledger_text": prev_fills_text, "summary": summary}
+
+    # Case 3: Strictly newer closed bar_date > last_settled_date -> Settle incrementally in exact Decimal!
+    book_start_d = _dec_usd(existing_state["starting_nav_usd"])
+    nav_d = _dec_usd(existing_state["nav_usd"])
+    peak_nav_d = _dec_usd(existing_state.get("peak_nav_usd", existing_state["nav_usd"]))
+    cum_mtm_d = _dec_usd(existing_state.get("cum_mtm_pnl_usd", "0.00"))
+    cum_fund_d = _dec_usd(existing_state.get("cum_funding_pnl_usd", "0.00"))
+    cum_cost_d = _dec_usd(existing_state.get("cum_crossing_cost_usd", "0.00"))
+    cum_yield_d = _dec_usd(existing_state.get("cum_idle_yield_usd", "0.00"))
+    cum_writeoff_d = _dec_usd(existing_state.get("cum_insolvency_writeoff_usd", "0.00"))
+    settled_bars = int(existing_state.get("settled_bars") or 0)
+    initial_entry_settled = bool(existing_state.get("initial_entry_settled") is True)
+    insolvent = bool(existing_state.get("insolvent") is True)
+    held_w: Dict[str, float] = {
+        str(k): float(v)
+        for k, v in (existing_state.get("held_weights") or {}).items()
+        if not isinstance(v, bool) and v is not None and math.isfinite(float(v)) and abs(float(v)) > 1e-6
+    }
+
+    date_to_idx: Dict[str, int] = {str(d)[:10]: i for i, d in enumerate(panel.dates)}
+    dates_to_settle = [str(d)[:10] for d in panel.dates if last_settled < str(d)[:10] <= cur_bar]
+    if not dates_to_settle or dates_to_settle[-1] != cur_bar:
+        if cur_bar not in dates_to_settle:
+            dates_to_settle.append(cur_bar)
+    dates_to_settle = sorted(set(dates_to_settle))
+
+    seq_cursor = prev_seq
+    head_cursor = prev_head
+    appended_lines: List[str] = []
+    last_settlement_info: Dict[str, Any] = dict(existing_state.get("last_settlement") or {})
+
+    for step_idx, d_step in enumerate(dates_to_settle):
+        is_final_step = step_idx == (len(dates_to_settle) - 1)
+        p_idx = date_to_idx.get(d_step)
+        prev_nav_step = nav_d
+
+        # Causal positions held entering d_step (never lookahead!)
+        _, held_v_utils, held_max_v_util, held_agg_util = _clamp_weights_standalone_venue_margin(
+            held_w, sleeve_map, norm_shares
+        )
+
+        mtm_pnl_d = _PAPER_ZERO
+        fund_pnl_d = _PAPER_ZERO
+        if not insolvent and prev_nav_step > _PAPER_ZERO and p_idx is not None:
+            for sid, sw in sorted(held_w.items()):
+                sl = sleeve_map.get(sid)
+                if sl is None or p_idx >= len(sl.daily_returns):
+                    continue
+                raw_r = sl.daily_returns[p_idx]
+                if raw_r is None or isinstance(raw_r, bool) or not math.isfinite(float(raw_r)):
+                    continue
+                tot_r = float(raw_r)
+                fund_r = 0.0
+                if sl.daily_funding_returns is not None and p_idx < len(sl.daily_funding_returns):
+                    raw_f = sl.daily_funding_returns[p_idx]
+                    if raw_f is not None and not isinstance(raw_f, bool) and math.isfinite(float(raw_f)):
+                        fund_r = float(raw_f)
+                price_r = tot_r - fund_r
+                mtm_pnl_d += _dec_usd(prev_nav_step * Decimal(repr(sw)) * Decimal(repr(price_r)))
+                if abs(fund_r) > 0.0:
+                    fund_pnl_d += _dec_usd(prev_nav_step * Decimal(repr(sw)) * Decimal(repr(fund_r)))
+
+        idle_frac = max(0.0, 1.0 - held_agg_util)
+        idle_yield_d = (
+            _dec_usd(prev_nav_step * Decimal(repr(idle_frac)) * PAPER_BOOK_IDLE_YIELD_APY / Decimal("365"))
+            if (not insolvent and prev_nav_step > _PAPER_ZERO)
+            else _PAPER_ZERO
+        )
+
+        next_w = {} if insolvent else (clamped_w if is_final_step else dict(held_w))
+        crossing_cost_d = _PAPER_ZERO
+        fills_list: List[Dict[str, Any]] = []
+        if not insolvent and prev_nav_step > _PAPER_ZERO:
+            all_sids = sorted(set(held_w.keys()) | set(next_w.keys()))
+            for sid in all_sids:
+                w_old = held_w.get(sid, 0.0)
+                w_new = next_w.get(sid, 0.0)
+                rebal_delta = w_new - w_old
+                entry_turn = abs(w_old) if (not initial_entry_settled and abs(w_old) > 1e-9) else 0.0
+                tot_turn = entry_turn + abs(rebal_delta)
+                if tot_turn <= 1e-9:
+                    continue
+                cost_bp, v_split = _sleeve_cost_breakdown_bp(sid, sleeve_map.get(sid))
+                notional_d = _dec_usd(prev_nav_step * Decimal(repr(tot_turn)))
+                c_usd = _dec_usd(notional_d * Decimal(repr(cost_bp)) / Decimal("10000"))
+                crossing_cost_d += c_usd
+                fills_list.append({
+                    "sleeve_id": sid,
+                    "prev_weight": round(w_old, 6),
+                    "new_weight": round(w_new, 6),
+                    "turnover_weight": round(tot_turn, 6),
+                    "includes_initial_entry": bool(entry_turn > 0.0),
+                    "notional_usd": format(notional_d, "f"),
+                    "cost_bp": cost_bp,
+                    "cost_usd": format(c_usd, "f"),
+                    "venues": v_split,
+                    "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+                })
+            initial_entry_settled = True
+
+        net_pnl_d = mtm_pnl_d + fund_pnl_d + idle_yield_d - crossing_cost_d
+        raw_next_nav = prev_nav_step + net_pnl_d
+        writeoff_d = _PAPER_ZERO
+        if raw_next_nav <= _PAPER_ZERO:
+            writeoff_d = -raw_next_nav
+            nav_d = _PAPER_ZERO
+            insolvent = True
+            next_w = {}
+        else:
+            nav_d = raw_next_nav
+            if nav_d > peak_nav_d:
+                peak_nav_d = nav_d
+
+        cum_mtm_d += mtm_pnl_d
+        cum_fund_d += fund_pnl_d
+        cum_cost_d += crossing_cost_d
+        cum_yield_d += idle_yield_d
+        cum_writeoff_d += writeoff_d
+        settled_bars += 1
+
+        reconstructed_nav = (
+            book_start_d + cum_mtm_d + cum_fund_d + cum_yield_d + cum_writeoff_d - cum_cost_d
+        )
+        residual_d = nav_d - reconstructed_nav
+        if residual_d != _PAPER_ZERO:
+            raise RuntimeError(f"FAIL_CLOSED_NAV_CONSERVATION_ERROR: residual={residual_d}")
+
+        _, post_v_utils, post_max_v_util, post_agg_util = _clamp_weights_standalone_venue_margin(
+            next_w, sleeve_map, norm_shares
+        )
+        entry_body = {
+            "seq": seq_cursor,
+            "prev_sha256": head_cursor,
+            "schema_version": PAPER_BOOK_SCHEMA_VERSION,
+            "execution_mode": EXECUTION_MODE,
+            "provenance_tier": provenance_tier,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "event": "DAILY_BAR_SETTLEMENT",
+            "bar_date": d_step,
+            "as_of_utc": as_of_utc,
+            "starting_nav_usd": format(book_start_d, "f"),
+            "prev_nav_usd": format(prev_nav_step, "f"),
+            "nav_usd": format(nav_d, "f"),
+            "mtm_pnl_usd": format(mtm_pnl_d, "f"),
+            "funding_pnl_usd": format(fund_pnl_d, "f"),
+            "crossing_cost_usd": format(crossing_cost_d, "f"),
+            "idle_yield_usd": format(idle_yield_d, "f"),
+            "insolvency_writeoff_usd": format(writeoff_d, "f"),
+            "net_pnl_usd": format(net_pnl_d, "f"),
+            "conservation_residual_usd": format(residual_d, "f"),
+            "aggregate_margin_util": post_agg_util,
+            "max_venue_margin_util": post_max_v_util,
+            "venue_margin_utils": post_v_utils,
+            "held_weights": next_w,
+            "fills": fills_list,
+        }
+        entry = dict(entry_body)
+        entry["entry_sha256"] = hashlib.sha256(_dumps(entry_body).encode("utf-8")).hexdigest()
+        appended_lines.append(_dumps(entry) + "\n")
+        head_cursor = entry["entry_sha256"]
+        seq_cursor += 1
+        held_w = next_w
+        last_settlement_info = {
+            "event": "DAILY_BAR_SETTLEMENT",
+            "bar_date": d_step,
+            "net_pnl_usd": format(net_pnl_d, "f"),
+            "mtm_pnl_usd": format(mtm_pnl_d, "f"),
+            "funding_pnl_usd": format(fund_pnl_d, "f"),
+            "crossing_cost_usd": format(crossing_cost_d, "f"),
+            "idle_yield_usd": format(idle_yield_d, "f"),
+            "fills_count": len(fills_list),
+        }
+
+    cum_net_d = nav_d - book_start_d
+    _, final_v_utils, final_max_v_util, final_agg_util = _clamp_weights_standalone_venue_margin(
+        held_w, sleeve_map, norm_shares
+    )
+    final_state: Dict[str, Any] = {
+        "schema_version": PAPER_BOOK_SCHEMA_VERSION,
+        "book_id": "grand_main_forward_paper_book",
+        "execution_mode": EXECUTION_MODE,
+        "provenance_tier": provenance_tier,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "separate_from_historical_backtest": True,
+        "as_of_utc": as_of_utc,
+        "inception_bar_date": str(existing_state.get("inception_bar_date") or last_settled),
+        "last_settled_date": dates_to_settle[-1],
+        "settled_bars": settled_bars,
+        "initial_entry_settled": initial_entry_settled,
+        "insolvent": insolvent,
+        "starting_nav_usd": format(book_start_d, "f"),
+        "nav_usd": format(nav_d, "f"),
+        "peak_nav_usd": format(peak_nav_d, "f"),
+        "cum_mtm_pnl_usd": format(cum_mtm_d, "f"),
+        "cum_funding_pnl_usd": format(cum_fund_d, "f"),
+        "cum_crossing_cost_usd": format(cum_cost_d, "f"),
+        "cum_idle_yield_usd": format(cum_yield_d, "f"),
+        "cum_insolvency_writeoff_usd": format(cum_writeoff_d, "f"),
+        "cum_net_pnl_usd": format(cum_net_d, "f"),
+        "conservation_residual_usd": "0.00",
+        "exact_conservation_passed": True,
+        "max_venue_margin_cap": PAPER_BOOK_MAX_VENUE_MARGIN_UTIL,
+        "aggregate_margin_util": final_agg_util,
+        "max_venue_margin_util": final_max_v_util,
+        "venue_margin_utils": final_v_utils,
+        "venue_collateral_shares": norm_shares,
+        "cost_schedule_bp": PAPER_BOOK_VENUE_COST_MODEL_BP,
+        "idle_yield_apy": format(PAPER_BOOK_IDLE_YIELD_APY, "f"),
+        "held_weights": held_w,
+        "last_settlement": last_settlement_info,
+        "ledger_entries": seq_cursor,
+        "ledger_head_sha256": head_cursor,
+        "ledger_valid": True,
+    }
+    new_ledger_text = prev_fills_text + "".join(appended_lines)
+    summary = _paper_book_summary_from_state(
+        final_state,
+        settlement_action="SETTLED_NEW_BAR",
+        settled_this_tick=True,
+        bars_settled_this_tick=len(dates_to_settle),
+    )
+    return {"needs_write": True, "state": final_state, "new_ledger_text": new_ledger_text, "summary": summary}
+
+
+def _paper_book_summary_from_state(
+    state: Mapping[str, Any],
+    *,
+    settlement_action: str,
+    settled_this_tick: bool,
+    bars_settled_this_tick: int = 0,
+) -> Dict[str, Any]:
+    return {
+        "schema_version": PAPER_BOOK_SCHEMA_VERSION,
+        "book_id": "grand_main_forward_paper_book",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "separate_from_historical_backtest": True,
+        "starting_nav_usd": str(state.get("starting_nav_usd", "200000.00")),
+        "nav_usd": str(state.get("nav_usd", "200000.00")),
+        "peak_nav_usd": str(state.get("peak_nav_usd", state.get("nav_usd", "200000.00"))),
+        "inception_bar_date": state.get("inception_bar_date"),
+        "last_settled_date": state.get("last_settled_date"),
+        "settled_bars": int(state.get("settled_bars") or 0),
+        "bars_settled_this_tick": int(bars_settled_this_tick),
+        "settlement_action": settlement_action,
+        "settled_this_tick": bool(settled_this_tick),
+        "cum_net_pnl_usd": str(state.get("cum_net_pnl_usd", "0.00")),
+        "cum_mtm_pnl_usd": str(state.get("cum_mtm_pnl_usd", "0.00")),
+        "cum_funding_pnl_usd": str(state.get("cum_funding_pnl_usd", "0.00")),
+        "cum_crossing_cost_usd": str(state.get("cum_crossing_cost_usd", "0.00")),
+        "cum_idle_yield_usd": str(state.get("cum_idle_yield_usd", "0.00")),
+        "conservation_residual_usd": str(state.get("conservation_residual_usd", "0.00")),
+        "exact_conservation_passed": bool(state.get("exact_conservation_passed") is True),
+        "max_venue_margin_cap": PAPER_BOOK_MAX_VENUE_MARGIN_UTIL,
+        "aggregate_margin_util": float(state.get("aggregate_margin_util") or 0.0),
+        "max_venue_margin_util": float(state.get("max_venue_margin_util") or 0.0),
+        "venue_margin_utils": dict(state.get("venue_margin_utils") or {}),
+        "active_sleeves": len(state.get("held_weights") or {}),
+        "last_settlement": dict(state.get("last_settlement") or {}),
+        "ledger_entries": int(state.get("ledger_entries") or 0),
+        "ledger_head_sha256": str(state.get("ledger_head_sha256") or ("0" * 64)),
+        "ledger_valid": bool(state.get("ledger_valid") is True),
+    }
+
+
+def _persist_paper_book(out_dir: Path, plan: Mapping[str, Any]) -> None:
+    """Atomically persist `paper_fills_ledger.jsonl` first, verify hash chain, then `paper_book_state.json`."""
+    _assert_not_state_mainnet(out_dir)
+    if not plan.get("needs_write") or plan.get("state") is None:
+        return
+    state_path = out_dir / PAPER_BOOK_STATE_FILENAME
+    fills_path = out_dir / PAPER_FILLS_LEDGER_FILENAME
+    had_state = state_path.exists()
+    had_fills = fills_path.exists()
+    prev_state_text = state_path.read_text(encoding="utf-8") if had_state else None
+    prev_fills_text = fills_path.read_text(encoding="utf-8") if had_fills else None
+    state_text = _dumps(plan["state"], indent=2) + "\n"
+    fills_text = str(plan["new_ledger_text"])
+    try:
+        _atomic_write_text(fills_path, fills_text)
+        ver = verify_paper_fills_ledger(fills_path)
+        if not ver["valid"]:
+            raise RuntimeError(f"post_write_paper_fills_ledger_failed:{ver['error']}")
+        _atomic_write_text(state_path, state_text)
+    except Exception:
+        try:
+            if had_state and prev_state_text is not None:
+                _atomic_write_text(state_path, prev_state_text)
+            elif state_path.exists():
+                state_path.unlink()
+        except Exception:
+            pass
+        try:
+            if had_fills and prev_fills_text is not None:
+                _atomic_write_text(fills_path, prev_fills_text)
+            elif fills_path.exists():
+                fills_path.unlink()
+        except Exception:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Wave 21 Unified All-Engines Multi-Layer Shadow Telemetry
+# ---------------------------------------------------------------------------
+def _panel_fingerprint(panel: gm.GrandMarketPanel) -> str:
+    h = hashlib.sha256()
+    h.update(str(panel.source_label).encode("utf-8"))
+    h.update(f"|{len(panel.dates)}|{panel.dates[0] if panel.dates else ''}|{panel.dates[-1] if panel.dates else ''}|{len(panel.sleeves)}".encode("utf-8"))
+    for sl in panel.sleeves:
+        tail = sl.daily_returns[-3:] if sl.daily_returns else ()
+        h.update(f"|{sl.sleeve_id}:{tail!r}".encode("utf-8"))
+    return h.hexdigest()[:24]
+
+
+def _build_omnibus_82_status(
+    base_panel: gm.GrandMarketPanel,
+    *,
+    starting_capital_usd: Decimal,
+) -> Dict[str, Any]:
+    """Layer 2: 82-Sleeve Full-System Omnibus (Real-PC + 16 External Infra; Separate Margin & Prime MAX_PROP_50V)."""
+    cache_key = f"{_panel_fingerprint(base_panel)}:{format(starting_capital_usd, 'f')}"
+    with _UNIFIED_CACHE_LOCK:
+        cached = _OMNIBUS_82_CACHE.get(cache_key)
+        if cached is not None:
+            return json.loads(_dumps(cached))
+
+    omni_panel = gm.build_full_system_omnibus_panel(base_panel, seed=20261123)
+
+    def _pack_omni(sim: Mapping[str, Any]) -> Dict[str, Any]:
+        m = sim["metrics"]
+        t = sim["portfolio_telemetry"]
+        a = sim["decimal_nav_accounting"]
+        return {
+            "profile": sim["profile"],
+            "venue_mode": sim["venue_mode"],
+            "eligible_sleeves": int(sim["eligible_sleeve_count"]),
+            "active_sleeves": len(t.get("latest_scaled_weights") or {}),
+            "cagr_pct": round(float(m["cagr"]) * 100.0, 2),
+            "sharpe": round(float(m["sharpe"]), 4),
+            "max_drawdown_pct": round(float(m["max_drawdown"]) * 100.0, 2),
+            "avg_gross_leverage": round(float(t["avg_gross_leverage"]), 4),
+            "avg_enb": round(float(t["avg_enb"]), 4),
+            "max_standalone_venue_margin_util_pct": round(float(t["max_standalone_venue_margin_util"]) * 100.0, 2),
+            "ending_nav_usd": str(a["ending_nav_usd"]),
+            "exact_conservation": bool(a["exact_conservation_passed"]),
+        }
+
+    sep_ratchet = gm.simulate_grand_main_stack(
+        omni_panel,
+        gm.GrandMainStackConfig(
+            profile="DYNAMIC_RATCHET",
+            venue_mode=gm.VENUE_MODE_SEPARATE,
+            starting_capital_usd=starting_capital_usd,
+            top_k_sleeves=24,
+        ),
+    )
+    sep_max = gm.simulate_grand_main_stack(
+        omni_panel,
+        gm.GrandMainStackConfig(
+            profile="MAX_PROP_50V",
+            venue_mode=gm.VENUE_MODE_SEPARATE,
+            starting_capital_usd=starting_capital_usd,
+            top_k_sleeves=24,
+        ),
+    )
+    prime_max = gm.simulate_grand_main_stack(
+        omni_panel,
+        gm.GrandMainStackConfig(
+            profile="MAX_PROP_50V",
+            venue_mode=gm.VENUE_MODE_PRIME,
+            starting_capital_usd=starting_capital_usd,
+            top_k_sleeves=24,
+        ),
+    )
+
+    out: Dict[str, Any] = {
+        "provenance_tier": "OFFLINE_FULL_SYSTEM_INFRA_MODEL",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "is_live_data": False,
+        "real_historical_market_data": False,
+        "real_pc_sleeves_count": len(base_panel.sleeves),
+        "external_infra_sleeves_count": len(omni_panel.sleeves) - len(base_panel.sleeves),
+        "total_sleeves": len(omni_panel.sleeves),
+        "separate_margin_dynamic_ratchet": _pack_omni(sep_ratchet),
+        "separate_margin_max_prop_50v": _pack_omni(sep_max),
+        "prime_custody_max_prop_50v": _pack_omni(prime_max),
+    }
+    with _UNIFIED_CACHE_LOCK:
+        if len(_OMNIBUS_82_CACHE) >= 16:
+            _OMNIBUS_82_CACHE.clear()
+        _OMNIBUS_82_CACHE[cache_key] = out
+    return json.loads(_dumps(out))
+
+
+def _build_total_system_12pillar_status(*, starting_capital_usd: Decimal) -> Dict[str, Any]:
+    """Layer 3: Wave 15 12-Pillar Total-System Orchestrator tick (OFFLINE_CALIBRATED_12PILLAR_MODEL)."""
+    cache_key = format(_dec_usd(starting_capital_usd), "f")
+    with _UNIFIED_CACHE_LOCK:
+        cached = _TOTAL_SYSTEM_12PILLAR_CACHE.get(cache_key)
+        if cached is not None:
+            return json.loads(_dumps(cached))
+
+    from apex.fund.apex_total_system_orchestrator import build_total_system_summary
+
+    summary = build_total_system_summary(starting_capital_usd=_dec_usd(starting_capital_usd), live=False)
+    profiles_out: Dict[str, Dict[str, Any]] = {}
+    for row in summary.get("profile_benchmark_table") or []:
+        pid = str(row["profile"])
+        profiles_out[pid] = {
+            "cagr_pct": round(float(row["cagr"]) * 100.0, 2),
+            "annualized_return_pct": round(float(row["annualized_return"]) * 100.0, 2),
+            "net_sharpe": round(float(row["net_sharpe"]), 4),
+            "max_drawdown_pct": round(float(row["max_drawdown"]) * 100.0, 2),
+            "avg_gross_leverage": round(float(row["avg_gross_leverage"]), 4),
+            "avg_enb": round(float(row["avg_enb"]), 4),
+            "yr1_nav_usd": str(row["yr1_nav_usd"]),
+            "yr2_nav_usd": str(row["yr2_nav_usd"]),
+            "exact_nav_conservation": bool(row["exact_nav_conservation"]),
+            "all_7_crises_survived": bool(row["all_7_crises_survived"]),
+        }
+
+    out: Dict[str, Any] = {
+        "provenance_tier": "OFFLINE_CALIBRATED_12PILLAR_MODEL",
+        "source_provenance_tier": str(summary.get("provenance_tier") or "OFFLINE_CERTIFICATION_PREVIEW"),
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "is_live_data": False,
+        "starting_capital_usd": str(summary.get("starting_capital_usd")),
+        "pillar_count": int(summary.get("pillar_count") or 12),
+        "pillar_ids": [str(p["pillar_id"]) for p in (summary.get("pillars") or [])],
+        "dynamic_ratchet_total_cagr_pct": profiles_out.get("DYNAMIC_RATCHET_TOTAL", {}).get("cagr_pct"),
+        "prop_35v_cagr_pct": profiles_out.get("PROP_35V", {}).get("cagr_pct"),
+        "max_prop_50v_cagr_pct": profiles_out.get("MAX_PROP_50V", {}).get("cagr_pct"),
+        "profiles": profiles_out,
+        "flagship_latest_weights": dict(summary.get("flagship_latest_weights") or {}),
+        "lookahead_proof_passed": bool(
+            (summary.get("statistical_validation") or {}).get("lookahead_shuffling_proof", {}).get("passed", False)
+        ),
+        "summary_sha256": str(summary.get("summary_sha256") or ""),
+    }
+    with _UNIFIED_CACHE_LOCK:
+        _TOTAL_SYSTEM_12PILLAR_CACHE[cache_key] = out
+    return json.loads(_dumps(out))
+
+
+def _build_flashloan_mev_6vector_status(
+    *,
+    starting_capital_usd: Decimal,
+    halt_flag_active: bool = False,
+) -> Dict[str, Any]:
+    """Layer 4: 6-Vector Flashloan Master Engine + 8-Gate Adversarial Pre-Flight Safety Verifier (DRY_RUN_PLAN_ONLY)."""
+    from apex.strategies.flashloan_master_engine import (
+        MODE_DRY_RUN_PLAN_ONLY,
+        PoolSpec,
+        evaluate_atomic_dex_arb,
+        evaluate_atomic_refi_and_loop,
+        evaluate_cross_domain_solver_flash,
+        evaluate_jit_liquidity_flash,
+        evaluate_oev_liquidation_flash,
+        evaluate_peg_mint_redeem_flash,
+        rank_flashloan_opportunities,
+    )
+    from apex.strategies.flashloan_safety_verifier import (
+        CircuitBreakerState,
+        FlashloanBundleSpec,
+        GATE_PASS,
+        RouteHop,
+        TokenSecurityProfile,
+        VERIFIER_MODE,
+        cpmm_amount_out,
+        verify_flashloan_bundle_preflight,
+    )
+
+    v1 = evaluate_atomic_dex_arb(
+        PoolSpec.cpmm("hyperevm_a", chain="hyperevm", reserve_quote=1_000_000.0, reserve_base=500.0, fee_bp=5.0),
+        PoolSpec.cpmm("hyperevm_b", chain="hyperevm", reserve_quote=1_015_000.0, reserve_base=500.0, fee_bp=5.0),
+        gas_cost_usd=0.05,
+        builder_tip_share=0.05,
+        win_probability=0.90,
+        opportunity_id="shadow_v1_dex_arb",
+    )
+    v2 = evaluate_oev_liquidation_flash(
+        collateral_usd=250_000.0,
+        debt_usd=220_000.0,
+        liquidation_threshold=0.82,
+        liquidation_bonus_bp=550.0,
+        n_competing_bidders=4,
+        opportunity_id="shadow_v2_oev_liq",
+    )
+    v3 = evaluate_peg_mint_redeem_flash(
+        mode="pendle_pt_yt",
+        pt_price_in_sy=0.912,
+        yt_price_in_sy=0.077,
+        amm_pool_depth_usd=6_000_000.0,
+        protocol_cap_usd=250_000.0,
+        opportunity_id="shadow_v3_peg_mint",
+    )
+    v4 = evaluate_atomic_refi_and_loop(
+        operation="debt_refinance",
+        equity_usd=40_000.0,
+        collateral_usd=160_000.0,
+        debt_usd=120_000.0,
+        source_borrow_apr=0.12,
+        target_borrow_apr=0.045,
+        holding_horizon_days=90.0,
+        opportunity_id="shadow_v4_refi_loop",
+    )
+    v5 = evaluate_jit_liquidity_flash(
+        whale_swap_usd=800_000.0,
+        pool_fee_bp=30.0,
+        existing_active_liquidity_usd=200_000.0,
+        jit_liquidity_usd=1_800_000.0,
+        annual_volatility=0.40,
+        hedge_perp_leverage=20.0,
+        opportunity_id="shadow_v5_jit_lp",
+    )
+    v6 = evaluate_cross_domain_solver_flash(
+        fill_notional_usd=40_000.0,
+        gross_spread_bp=18.0,
+        daily_fill_count=25.0,
+        perp_leverage=5.0,
+        margin_safety_buffer_frac=0.35,
+        opportunity_id="shadow_v6_cross_solver",
+    )
+
+    margin_budget = max(50_000.0, float(_dec_usd(starting_capital_usd)) * 0.75)
+    plan = rank_flashloan_opportunities(
+        [v1, v2, v3, v4, v5, v6],
+        total_margin_budget_usd=margin_budget,
+        max_gas_budget_usd=500.0,
+        max_stress_loss_budget_usd=50_000.0,
+        rank_by="composite",
+    )
+    ps = plan["portfolio_summary"]
+
+    # Canonical private-bundle 0-bp Balancer V3 2-hop atomic arb verified across all 8 adversarial gates
+    borrow_usd = 25_000.0
+    x1, y1, f1 = 2_000_000.0, 1_000.0, 5.0
+    dy = cpmm_amount_out(borrow_usd, x1, y1, f1)
+    x2, y2, f2 = 2_120_000.0, 1_000.0, 5.0
+    dx_out = cpmm_amount_out(dy, y2, x2, f2)
+    hop1 = RouteHop(
+        hop_id="leg1_buy_weth",
+        venue="balancer_v3",
+        pool_type="cpmm",
+        token_in="USDC",
+        token_out="WETH",
+        amount_in=borrow_usd,
+        expected_amount_out=dy,
+        min_amount_out=dy,
+        token_in_price_usd=1.0,
+        token_out_price_usd=2_000.0,
+        fee_bp=f1,
+        reserve_in=x1,
+        reserve_out=y1,
+    )
+    hop2 = RouteHop(
+        hop_id="leg2_sell_weth",
+        venue="sushiswap_v2",
+        pool_type="cpmm",
+        token_in="WETH",
+        token_out="USDC",
+        amount_in=dy,
+        expected_amount_out=dx_out,
+        min_amount_out=dx_out,
+        token_in_price_usd=2_000.0,
+        token_out_price_usd=1.0,
+        fee_bp=f2,
+        reserve_in=y2,
+        reserve_out=x2,
+    )
+    tokens = (
+        TokenSecurityProfile(
+            symbol="USDC",
+            address="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            chain="ethereum",
+            decimals=6,
+            is_mutable_proxy=True,
+            proxy_whitelisted=True,
+        ),
+        TokenSecurityProfile(
+            symbol="WETH",
+            address="0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+            chain="ethereum",
+            decimals=18,
+        ),
+    )
+    bundle = FlashloanBundleSpec(
+        bundle_id="shadow_preflight_balv3_arb",
+        chain="ethereum",
+        route_type="arb",
+        flashloan_provider="balancer_v3",
+        borrow_token="USDC",
+        borrow_amount_usd=borrow_usd,
+        execution_channel="private_bundle",
+        relay_name="flashbots_buildernet",
+        hops=(hop1, hop2),
+        tokens=tokens,
+        base_gas_usd=12.0,
+        l1_blob_fee_usd=0.0,
+        builder_tip_frac=0.20,
+        pre_balance_usd=1_000.0,
+        min_net_profit_usd=50.0,
+        revert_protection=True,
+        onchain_profit_check=True,
+        bundle_deadline_blocks=1,
+    )
+    verdict = verify_flashloan_bundle_preflight(
+        bundle,
+        circuit_state=CircuitBreakerState(halt_flag_active=bool(halt_flag_active)),
+    )
+    gates_passed = sum(1 for g in verdict.gates if g.status == GATE_PASS)
+
+    return {
+        "provenance_tier": MODE_DRY_RUN_PLAN_ONLY,
+        "mode": MODE_DRY_RUN_PLAN_ONLY,
+        "verifier_mode": VERIFIER_MODE,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "live_execution_enabled": False,
+        "is_live_data": False,
+        "vectors_evaluated": 6,
+        "selected_count": int(ps["selected_count"]),
+        "rejected_count": int(ps["rejected_count"]),
+        "total_expected_net_profit_usd": round(float(ps["total_expected_net_profit_usd"]), 2),
+        "total_daily_expected_net_profit_usd": round(float(ps["total_daily_expected_net_profit_usd"]), 2),
+        "total_flashloan_notional_usd": round(float(ps["total_flashloan_notional_usd"]), 2),
+        "total_margin_allocated_usd": round(float(ps["total_margin_allocated_usd"]), 2),
+        "portfolio_annualized_romc_on_budget": round(float(ps["portfolio_annualized_romc_on_budget"]), 4),
+        "by_vector": {
+            k: {
+                "count": int(v["count"]),
+                "expected_net_profit_usd": round(float(v["expected_net_profit_usd"]), 2),
+                "daily_expected_net_profit_usd": round(float(v["daily_expected_net_profit_usd"]), 2),
+                "flashloan_notional_usd": round(float(v["flashloan_notional_usd"]), 2),
+            }
+            for k, v in (ps.get("by_vector") or {}).items()
+        },
+        "safety_verifier_8gates": {
+            "bundle_id": verdict.bundle_id,
+            "verdict": verdict.verdict,
+            "approved_for_private_sim": bool(verdict.approved_for_private_sim),
+            "gates_passed": int(gates_passed),
+            "gates_total": int(len(verdict.gates)),
+            "blocker_codes": list(verdict.blocker_codes),
+            "warning_codes": list(verdict.warning_codes),
+            "expected_net_profit_usd": round(float(verdict.expected_net_profit_usd), 2),
+            "sandwich_extractable_usd": round(float(verdict.sandwich_extractable_usd), 2),
+            "max_worst_case_loss_usd": round(float(verdict.max_worst_case_loss_usd), 2),
+        },
+    }
+
+
+def _safe_read_json_readonly(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        if not path.is_file():
+            return None
+        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _safe_tail_jsonl_readonly(path: Path, max_lines: int = 40) -> Tuple[List[Dict[str, Any]], int, bool]:
+    try:
+        if not path.is_file():
+            return [], 0, False
+        raw_lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        total = len(raw_lines)
+        rows: List[Dict[str, Any]] = []
+        for ln in raw_lines[-max_lines:]:
+            try:
+                rec = json.loads(ln)
+                if isinstance(rec, dict):
+                    rows.append(rec)
+            except Exception:
+                continue
+        return rows, total, True
+    except Exception:
+        return [], 0, False
+
+
+def _clean_opt_float(val: Any, digits: int = 2) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    r = round(fv, digits)
+    return 0.0 if r == 0.0 else r
+
+
+def _age_hours_from_stamp(stamp: Any, now_val: float) -> Optional[float]:
+    if not stamp:
+        return None
+    ns = _parse_iso_or_epoch_ns(stamp)
+    if ns is None:
+        return None
+    return round(max(0.0, (now_val - (ns / 1e9)) / 3600.0), 2)
+
+
+def _read_live_parallel_paper_engines(root_p: Path, *, now_val: float) -> Dict[str, Any]:
+    """Layer 5: Strictly read-only status rollup of parallel live paper engines from `state/`."""
+    state_root = root_p / "state"
+    engines: Dict[str, Any] = {}
+
+    # 1. twin_exec
+    te_dir = state_root / "twin_exec"
+    te_status = _safe_read_json_readonly(te_dir / "status.json")
+    te_book = _safe_read_json_readonly(te_dir / "book.json")
+    te_decs, te_dec_n, te_dec_ok = _safe_tail_jsonl_readonly(te_dir / "decisions.jsonl")
+    if te_status is not None or te_book is not None or te_dec_ok:
+        te_as_of = (te_status.get("ran") if te_status else None) or (te_decs[-1].get("now") if te_decs else None)
+        te_halt = bool((te_status or {}).get("halt", False)) or (te_dir / "HALT").is_file()
+        te_conn = bool((te_status or {}).get("connected", False))
+        te_open = (te_status or {}).get("open")
+        te_open_n = len(te_open) if isinstance(te_open, list) else (len((te_book or {}).get("open") or {}) if isinstance((te_book or {}).get("open"), dict) else 0)
+        te_counts = (te_status or {}).get("counts") if isinstance((te_status or {}).get("counts"), dict) else ((te_book or {}).get("counts") if isinstance((te_book or {}).get("counts"), dict) else {})
+        engines["twin_exec"] = {
+            "present": True,
+            "status": "HALTED" if te_halt else ("ACTIVE" if te_conn else "IDLE"),
+            "provenance_tier": "LIVE_FORWARD_ON_DISK",
+            "live_order_capable": False,
+            "as_of_utc": str(te_as_of) if te_as_of else None,
+            "age_hours": _age_hours_from_stamp(te_as_of, now_val),
+            "equity_usd": _clean_opt_float((te_status or {}).get("equity"), 2),
+            "day_pnl_usd": _clean_opt_float((te_status or {}).get("day_pnl"), 2),
+            "open_pairs": int(te_open_n),
+            "entered": int(_clean_opt_float(te_counts.get("entered"), 0) or 0),
+            "closed": int(_clean_opt_float(te_counts.get("closed"), 0) or 0),
+            "decisions_logged": int(te_dec_n),
+            "halt": te_halt,
+        }
+    else:
+        engines["twin_exec"] = {"present": False, "status": "ABSENT", "provenance_tier": "ABSENT", "live_order_capable": False}
+
+    # 2. outcome_taker
+    ot_dir = state_root / "outcome_taker"
+    ot_h, ot_h_n, ot_h_ok = _safe_tail_jsonl_readonly(ot_dir / "hours.jsonl")
+    ot_p, ot_p_n, ot_p_ok = _safe_tail_jsonl_readonly(ot_dir / "positions.jsonl")
+    _, ot_s_n, ot_s_ok = _safe_tail_jsonl_readonly(ot_dir / "settlements.jsonl")
+    if ot_h_ok or ot_p_ok or ot_s_ok:
+        ot_ts = (ot_h[-1].get("recorded_at") or ot_h[-1].get("hour")) if ot_h else ((ot_p[-1].get("recorded_at") or ot_p[-1].get("hour")) if ot_p else None)
+        engines["outcome_taker"] = {
+            "present": True,
+            "status": "COLLECTING" if (ot_h_n > 0 or ot_p_n > 0) else "IDLE",
+            "provenance_tier": "LIVE_FORWARD_ON_DISK",
+            "live_order_capable": False,
+            "as_of_utc": str(ot_ts) if ot_ts else None,
+            "age_hours": _age_hours_from_stamp(ot_ts, now_val),
+            "hours_decided": int(ot_h_n),
+            "positions_opened": int(ot_p_n),
+            "settlements_recorded": int(ot_s_n),
+        }
+    else:
+        engines["outcome_taker"] = {"present": False, "status": "ABSENT", "provenance_tier": "ABSENT", "live_order_capable": False}
+
+    # 3. whale_exit
+    we_dir = state_root / "whale_exit"
+    we_sum = _safe_read_json_readonly(we_dir / "summary.json")
+    we_scan = _safe_read_json_readonly(we_dir / "scan.json")
+    we_ev, we_ev_n, we_ev_ok = _safe_tail_jsonl_readonly(we_dir / "events.jsonl")
+    if we_sum is not None or we_scan is not None or we_ev_ok:
+        we_v = we_sum.get("whale_exit") if (we_sum and isinstance(we_sum.get("whale_exit"), dict)) else (we_sum or {})
+        we_ts = (we_scan.get("through") if we_scan else None) or (we_ev[-1].get("h") if we_ev else None)
+        verdict_s = str(we_v.get("verdict") or "COLLECTING").upper()
+        engines["whale_exit"] = {
+            "present": True,
+            "status": verdict_s if verdict_s in ("CANDIDATE", "FAILED", "COLLECTING") else "ACTIVE",
+            "provenance_tier": "LIVE_FORWARD_ON_DISK",
+            "live_order_capable": False,
+            "as_of_utc": str(we_ts) if we_ts else None,
+            "age_hours": _age_hours_from_stamp(we_ts, now_val),
+            "verdict": verdict_s,
+            "events_total": int(we_ev_n),
+            "events_scored": int(_clean_opt_float(we_v.get("events_scored"), 0) or 0),
+        }
+    else:
+        engines["whale_exit"] = {"present": False, "status": "ABSENT", "provenance_tier": "ABSENT", "live_order_capable": False}
+
+    # 4. xyz_orb
+    orb_rows, orb_n, orb_ok = _safe_tail_jsonl_readonly(state_root / "xyz_orb" / "journal.jsonl", max_lines=200)
+    if orb_ok:
+        scored = [r for r in orb_rows if str(r.get("status", "")).lower() == "scored"]
+        orb_day = (scored[-1] if scored else (orb_rows[-1] if orb_rows else {})).get("day")
+        engines["xyz_orb"] = {
+            "present": True,
+            "status": "ACTIVE" if scored else "COLLECTING",
+            "provenance_tier": "LIVE_FORWARD_ON_DISK",
+            "live_order_capable": False,
+            "as_of_utc": str(orb_day) if orb_day else None,
+            "age_hours": _age_hours_from_stamp(orb_day, now_val),
+            "journal_rows": int(orb_n),
+            "scored_sessions": len(scored),
+            "long_trades": sum(int(_clean_opt_float(r.get("long_trades"), 0) or 0) for r in scored),
+            "short_trades": sum(int(_clean_opt_float(r.get("short_trades"), 0) or 0) for r in scored),
+        }
+    else:
+        engines["xyz_orb"] = {"present": False, "status": "ABSENT", "provenance_tier": "ABSENT", "live_order_capable": False}
+
+    # 5. crypto_book
+    cb_dir = state_root / "crypto_book"
+    cb_paper = _safe_read_json_readonly(cb_dir / "paper.json")
+    cb_health = _safe_read_json_readonly(cb_dir / "health.json")
+    if cb_paper is not None or cb_health is not None:
+        cb_ts = (cb_health or {}).get("last_ok") or (cb_paper or {}).get("last_bar")
+        cb_age = _age_hours_from_stamp(cb_ts, now_val)
+        cb_errs = int(_clean_opt_float((cb_health or {}).get("consecutive_errors"), 0) or 0)
+        cb_qty = (cb_paper or {}).get("qty")
+        cb_pos = len(cb_qty) if isinstance(cb_qty, dict) else 0
+        cb_status = "STALE" if (cb_age is not None and cb_age > 48.0) else ("ACTIVE" if cb_errs == 0 else "IDLE")
+        engines["crypto_book"] = {
+            "present": True,
+            "status": cb_status,
+            "provenance_tier": "LIVE_FORWARD_ON_DISK",
+            "live_order_capable": False,
+            "as_of_utc": str(cb_ts) if cb_ts else None,
+            "age_hours": cb_age,
+            "equity_usd": _clean_opt_float((cb_paper or {}).get("equity"), 2),
+            "positions": int(cb_pos),
+            "consecutive_errors": cb_errs,
+        }
+    else:
+        engines["crypto_book"] = {"present": False, "status": "ABSENT", "provenance_tier": "ABSENT", "live_order_capable": False}
+
+    # 6. hl_core_exec (stack, stack_lab, stack_core)
+    hl_exec_out: Dict[str, Any] = {}
+    for runner in ("stack", "stack_lab", "stack_core"):
+        rdir = state_root / "hl_core_exec" / runner
+        last_run = _safe_read_json_readonly(rdir / "last_run.json")
+        venue_p = _safe_read_json_readonly(rdir / "paper_venue.json")
+        risk_p = _safe_read_json_readonly(rdir / "risk.json")
+        if last_run is not None or venue_p is not None or risk_p is not None:
+            r_ran = (last_run or {}).get("ran")
+            r_age = _age_hours_from_stamp(r_ran, now_val)
+            r_halt = (rdir / "HALT").is_file()
+            r_flat = (rdir / "FLATTEN").is_file()
+            r_eq = _clean_opt_float((venue_p or {}).get("equity"), 2)
+            r_status = "HALTED" if (r_halt or r_flat) else ("STALE" if (r_age is not None and r_age > 48.0) else "ACTIVE")
+            hl_exec_out[runner] = {
+                "present": True,
+                "status": r_status,
+                "provenance_tier": "LIVE_FORWARD_ON_DISK",
+                "live_order_capable": False,
+                "as_of_utc": str(r_ran) if r_ran else None,
+                "age_hours": r_age,
+                "equity_usd": r_eq,
+                "margin_use": _clean_opt_float((last_run or {}).get("margin_use"), 4),
+                "runner_status": str((last_run or {}).get("status") or ""),
+                "halt": r_halt,
+                "flatten": r_flat,
+                "tripped": bool((risk_p or {}).get("tripped")) if risk_p is not None else False,
+            }
+        else:
+            hl_exec_out[runner] = {"present": False, "status": "ABSENT", "provenance_tier": "ABSENT", "live_order_capable": False}
+    engines["hl_core_exec"] = hl_exec_out
+
+    flat_statuses: Dict[str, bool] = {}
+    for k, v in engines.items():
+        if k == "hl_core_exec":
+            for rk, rv in v.items():
+                flat_statuses[f"hl_core_exec.{rk}"] = bool(rv.get("present"))
+        else:
+            flat_statuses[k] = bool(v.get("present"))
+
+    return {
+        "provenance_tier": "LIVE_FORWARD_ON_DISK_READONLY",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "engines_present_count": sum(1 for ok in flat_statuses.values() if ok),
+        "engines_total_count": len(flat_statuses),
+        "present_engines": [k for k, ok in flat_statuses.items() if ok],
+        "absent_engines": [k for k, ok in flat_statuses.items() if not ok],
+        "engines": engines,
+    }
+
+
+def _parse_cli_now_utc(raw: Optional[str]) -> Optional[Any]:
+    if raw is None or not str(raw).strip():
+        return None
+    s = str(raw).strip()
+    try:
+        dec = Decimal(s)
+        if dec.is_finite() and dec >= Decimal("946684800"):
+            return dec
+    except InvalidOperation:
+        pass
+    ns = _parse_iso_or_epoch_ns(s, is_explicit_close=True)
+    if ns is None:
+        raise ValueError(f"Invalid --now-utc timestamp: {raw!r}")
+    return Decimal(ns) / Decimal(_NS_PER_SEC)
 
 
 def _maybe_skip_if_due(
@@ -1217,9 +2796,12 @@ def run_grand_main_forward_tick(
     allow_fixture_write: bool = False,
     if_due: bool = False,
     min_interval_min: float = DEFAULT_MIN_INTERVAL_MINUTES,
+    force: bool = False,
+    include_unified_engines: bool = True,
+    settle_paper_book: bool = True,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Run one off-by-default live forward shadow tick for the Grand Combined Main Stack.
+    """Run one off-by-default unified multi-engine live forward shadow tick for the Grand Combined Main Stack.
 
     Requires ``<root>/<subdir>/ENABLED`` to exist before writing any state (ships ABSENT/OFF).
     Never submits orders and refuses any write inside ``state/mainnet``.
@@ -1253,7 +2835,7 @@ def run_grand_main_forward_tick(
             "all_exchanges_target_weights": {},
         }
 
-    if if_due and not dry_run:
+    if if_due and not force and not dry_run:
         skipped = _maybe_skip_if_due(
             root_p,
             out_dir,
@@ -1279,6 +2861,7 @@ def run_grand_main_forward_tick(
             fresh = check_live_data_freshness(root_p, now_ts=now_raw)
     else:
         fresh = {"passed": True, "reasons": [], "skipped": True}
+    venue_freshness = inspect_multi_venue_freshness(root_p, now_ts=now_raw)
     if need_disk_scan and not fresh["passed"]:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -1291,6 +2874,7 @@ def run_grand_main_forward_tick(
             "wrote_files": False,
             "as_of_utc": as_of_utc,
             "freshness": fresh,
+            "venue_freshness": venue_freshness,
             "hl_only_target_weights": {},
             "all_exchanges_target_weights": {},
         }
@@ -1554,6 +3138,9 @@ def run_grand_main_forward_tick(
             },
         }
 
+    hl_panel: Optional[gm.GrandMarketPanel] = None
+    sep_panel: Optional[gm.GrandMarketPanel] = None
+
     if run_hl and last_hl_obs_idx is not None:
         hl_panel = _trim_panel(use_panel, last_hl_obs_idx + 1)
         hl_sim = gm.simulate_grand_main_stack(
@@ -1602,13 +3189,103 @@ def run_grand_main_forward_tick(
 
     hl_w = dict(hl_sim["portfolio_telemetry"].get("latest_scaled_weights") or {})
     sep_w = dict(sep_sim["portfolio_telemetry"].get("latest_scaled_weights") or {})
+    tick_provenance = PROVENANCE_TIER if is_real_panel else "OFFLINE_FIXTURE_SHADOW_TEST"
+
+    # Independent Incremental $200,000.00 Forward Paper-Fill Book inputs (strictly separated from historical $414k NAV!)
+    sleeve_map_all = {sl.sleeve_id: sl for sl in use_panel.sleeves}
+    paper_target_w = sep_w if sep_w else hl_w
+    paper_bar_date = sep_sim["date_range"].get("end") if sep_w else hl_sim["date_range"].get("end")
+    paper_panel = sep_panel if (sep_w and sep_panel is not None) else (hl_panel if hl_panel is not None else use_panel)
+    paper_venue_shares = (
+        sep_sim["portfolio_telemetry"].get("latest_venue_collateral_shares")
+        if sep_w
+        else gm.DEFAULT_VENUE_COLLATERAL_SHARES
+    )
+    paper_plan: Optional[Dict[str, Any]] = None
+    if settle_paper_book and (dry_run or not enabled):
+        paper_plan = _compute_paper_book_plan(
+            out_dir,
+            bar_date=paper_bar_date,
+            as_of_utc=as_of_utc,
+            target_weights=paper_target_w,
+            sleeve_map=sleeve_map_all,
+            panel=paper_panel,
+            venue_shares=paper_venue_shares or gm.DEFAULT_VENUE_COLLATERAL_SHARES,
+            starting_capital_usd=starting_capital_usd,
+            provenance_tier=tick_provenance,
+        )
+    paper_book_summary = paper_plan["summary"] if paper_plan is not None else None
+
+    hl_snapshot_box = {
+        "regime": hl_sim["portfolio_telemetry"].get("latest_regime"),
+        "gross_leverage": round(sum(abs(v) for v in hl_w.values()), 4),
+        "active_sleeves": len(hl_w),
+        "target_weights": hl_w,
+        "ending_nav_usd": hl_sim["decimal_nav_accounting"].get("ending_nav_usd"),
+        "exact_conservation": hl_sim["decimal_nav_accounting"].get("exact_conservation_passed"),
+    }
+    sep_snapshot_box = {
+        "regime": sep_sim["portfolio_telemetry"].get("latest_regime"),
+        "gross_leverage": round(sum(abs(v) for v in sep_w.values()), 4),
+        "active_sleeves": len(sep_w),
+        "target_weights": sep_w,
+        "venue_collateral_shares": sep_sim["portfolio_telemetry"].get("latest_venue_collateral_shares"),
+        "ending_nav_usd": sep_sim["decimal_nav_accounting"].get("ending_nav_usd"),
+        "exact_conservation": sep_sim["decimal_nav_accounting"].get("exact_conservation_passed"),
+    }
+
+    unified_engines_status: Optional[Dict[str, Any]] = None
+    if include_unified_engines:
+        omni_base = sep_panel if sep_panel is not None else (hl_panel if hl_panel is not None else use_panel)
+        halt_flag = (out_dir / "HALT").is_file()
+        unified_engines_status = {
+            "real_pc_grand_stack": {
+                "provenance_tier": tick_provenance,
+                "execution_mode": EXECUTION_MODE,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+                "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+                "real_historical_market_data": is_real_panel,
+                "sleeves_loaded": len(use_panel.sleeves),
+                "latest_bar_date": sep_sim["date_range"].get("end"),
+                "flagship": {
+                    "regime": sep_snapshot_box["regime"],
+                    "gross_leverage": sep_snapshot_box["gross_leverage"],
+                    "active_sleeves": sep_snapshot_box["active_sleeves"],
+                    "ending_nav_usd": sep_snapshot_box["ending_nav_usd"],
+                    "exact_conservation": sep_snapshot_box["exact_conservation"],
+                },
+                "hl_only": {
+                    "regime": hl_snapshot_box["regime"],
+                    "gross_leverage": hl_snapshot_box["gross_leverage"],
+                    "active_sleeves": hl_snapshot_box["active_sleeves"],
+                    "ending_nav_usd": hl_snapshot_box["ending_nav_usd"],
+                    "exact_conservation": hl_snapshot_box["exact_conservation"],
+                },
+                "forward_paper_book": paper_book_summary,
+            },
+            "omnibus_82_model": _build_omnibus_82_status(
+                omni_base,
+                starting_capital_usd=starting_capital_usd,
+            ),
+            "total_system_12pillar": _build_total_system_12pillar_status(
+                starting_capital_usd=starting_capital_usd,
+            ),
+            "flashloan_mev_6vector": _build_flashloan_mev_6vector_status(
+                starting_capital_usd=starting_capital_usd,
+                halt_flag_active=halt_flag,
+            ),
+            "live_parallel_paper_engines": _read_live_parallel_paper_engines(
+                root_p,
+                now_val=now_val,
+            ),
+        }
 
     record: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
-        "provenance_tier": (PROVENANCE_TIER if is_real_panel else "OFFLINE_FIXTURE_SHADOW_TEST"),
+        "provenance_tier": tick_provenance,
         "real_historical_market_data": is_real_panel,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
@@ -1618,23 +3295,11 @@ def run_grand_main_forward_tick(
         "latest_bar_date": sep_sim["date_range"].get("end"),
         "profile": profile,
         "freshness": fresh,
-        "hl_only_snapshot": {
-            "regime": hl_sim["portfolio_telemetry"].get("latest_regime"),
-            "gross_leverage": round(sum(abs(v) for v in hl_w.values()), 4),
-            "active_sleeves": len(hl_w),
-            "target_weights": hl_w,
-            "ending_nav_usd": hl_sim["decimal_nav_accounting"].get("ending_nav_usd"),
-            "exact_conservation": hl_sim["decimal_nav_accounting"].get("exact_conservation_passed"),
-        },
-        "all_exchanges_separate_snapshot": {
-            "regime": sep_sim["portfolio_telemetry"].get("latest_regime"),
-            "gross_leverage": round(sum(abs(v) for v in sep_w.values()), 4),
-            "active_sleeves": len(sep_w),
-            "target_weights": sep_w,
-            "venue_collateral_shares": sep_sim["portfolio_telemetry"].get("latest_venue_collateral_shares"),
-            "ending_nav_usd": sep_sim["decimal_nav_accounting"].get("ending_nav_usd"),
-            "exact_conservation": sep_sim["decimal_nav_accounting"].get("exact_conservation_passed"),
-        },
+        "venue_freshness": venue_freshness,
+        "hl_only_snapshot": hl_snapshot_box,
+        "all_exchanges_separate_snapshot": sep_snapshot_box,
+        "forward_paper_book": paper_book_summary,
+        "unified_engines_status": unified_engines_status,
         "hl_only_target_weights": hl_w,
         "all_exchanges_target_weights": sep_w,
         "wrote_files": False,
@@ -1745,6 +3410,25 @@ def run_grand_main_forward_tick(
                     "all_exchanges_target_weights": {},
                 }
 
+            # Compute incremental $200k paper-book plan strictly inside _DirectoryWriteGuard (zero TOCTOU race!)
+            if settle_paper_book:
+                paper_plan = _compute_paper_book_plan(
+                    out_dir,
+                    bar_date=paper_bar_date,
+                    as_of_utc=as_of_utc,
+                    target_weights=paper_target_w,
+                    sleeve_map=sleeve_map_all,
+                    panel=paper_panel,
+                    venue_shares=paper_venue_shares or gm.DEFAULT_VENUE_COLLATERAL_SHARES,
+                    starting_capital_usd=starting_capital_usd,
+                    provenance_tier=tick_provenance,
+                )
+                record["forward_paper_book"] = paper_plan["summary"]
+                if isinstance(record.get("unified_engines_status"), dict):
+                    rc_box = record["unified_engines_status"].get("real_pc_grand_stack")
+                    if isinstance(rc_box, dict):
+                        rc_box["forward_paper_book"] = paper_plan["summary"]
+
             record["wrote_files"] = True
             snap_body_new = {k: v for k, v in record.items() if k != "ledger_verification"}
             snapshot_sha256 = hashlib.sha256(_dumps(snap_body_new).encode("utf-8")).hexdigest()
@@ -1838,11 +3522,15 @@ def run_grand_main_forward_tick(
                         pass
                 raise
 
+            # Persist independent $200,000.00 forward paper-fill book state + hash-chained fills ledger
+            if paper_plan is not None and paper_plan.get("needs_write"):
+                _persist_paper_book(out_dir, paper_plan)
+
     return record
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="APEX Wave 19 Off-By-Default Grand Main Forward Shadow Bridge")
+    parser = argparse.ArgumentParser(description="APEX Wave 21 Unified Multi-Engine Off-By-Default Grand Main Forward Shadow Bridge")
     parser.add_argument("--root", type=str, default=".", help="APEX repository root")
     parser.add_argument("--profile", type=str, default="DYNAMIC_RATCHET", help="Risk profile")
     parser.add_argument("--dry-run", action="store_true", help="Compute preview weights without writing ledger")
@@ -1859,18 +3547,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=DEFAULT_MIN_INTERVAL_MINUTES,
         help="Minimum minutes between forward ticks when --if-due is set (default: 55)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Force a fresh forward tick even when --if-due would otherwise skip",
+    )
+    parser.add_argument(
+        "--now-utc",
+        type=str,
+        default=None,
+        help="Override UTC timestamp (ISO-8601 or epoch seconds) for deterministic forward ticks",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
+    now_ts_override = _parse_cli_now_utc(args.now_utc)
     panel = gm.build_grand_fixture_panel(n_days=360) if args.fixture else None
     out = run_grand_main_forward_tick(
         root,
         panel=panel,
         profile=args.profile,
+        now_ts=now_ts_override,
         enforce_freshness=not args.fixture,
         dry_run=bool(args.dry_run or args.fixture),
         if_due=bool(args.if_due),
         min_interval_min=float(args.min_interval_min),
+        force=bool(args.force),
     )
     print(_dumps({
         "status": out["status"],
@@ -1881,6 +3584,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "live_order_capable": out["live_order_capable"],
         "hl_only_active": len(out.get("hl_only_target_weights") or {}),
         "all_exchanges_active": len(out.get("all_exchanges_target_weights") or {}),
+        "paper_book_nav_usd": (out.get("forward_paper_book") or {}).get("nav_usd"),
+        "unified_layers": sorted((out.get("unified_engines_status") or {}).keys()),
     }, indent=2))
     return 0
 

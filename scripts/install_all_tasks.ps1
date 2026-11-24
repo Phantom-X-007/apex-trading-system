@@ -12,6 +12,8 @@
 #           APEX fund               hourly at HH:06:30 (scripts\fund_tick.py), as before, now also logged off
 #           APEX recorder           the market tape, at startup and every 5 minutes if it stopped, as before, now also logged off
 #           APEX crypto paper book  hourly at HH:01:30 (scripts\paper_tick.py), as before, now also logged off
+#           APEX grand paper        hourly at HH:35:00 (apex.fund.grand_main_live_shadow --if-due), paper shadow only, logged off
+#           APEX multi-venue feeds  daily at 00:25:00 UTC (scripts\refresh_multi_venue_feeds.py), public read-only REST, logged off
 #           APEX outcomes, APEX outcome trades, APEX fullrate: only if already installed, switched to run logged off
 #           APEX time sync          hourly clock resync (as SYSTEM)
 #   power   no sleep and no hibernate while on mains power; wake timers allowed, so an hourly task can wake a sleeping PC
@@ -153,6 +155,23 @@ $paperSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatt
     -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 5)
 Install-Task "APEX crypto paper book" "Hourly paper cycle of the APEX crypto-perp book (scripts\paper_tick.py). Log: logs\paper_tick.log" `
     $paper @(New-ScheduledTaskTrigger -Once -At (Next-At 1 30) -RepetitionInterval (New-TimeSpan -Hours 1)) $paperSet
+
+# Unified multi-engine paper shadow tick (PAPER_SHADOW_ONLY, zero keys, zero live orders): hourly at HH:35:00.
+$grandPaper = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -m apex.fund.grand_main_live_shadow --root `"$root`" --if-due --min-interval-min 55" -WorkingDirectory $root
+$grandPaperSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -RestartCount 1 -RestartInterval (New-TimeSpan -Minutes 5)
+Install-Task "APEX grand paper" "Hourly unified multi-engine paper shadow tick (apex.fund.grand_main_live_shadow --if-due). Paper only, zero keys, zero orders." `
+    $grandPaper @(New-ScheduledTaskTrigger -Once -At (Next-At 35 0) -RepetitionInterval (New-TimeSpan -Hours 1)) $grandPaperSet
+
+# Public read-only multi-venue closed-bar feed refresher (zero API keys, zero orders): daily at 00:25:00 UTC in local time.
+$utcFeedAt = [DateTime]::SpecifyKind($now.ToUniversalTime().Date.AddMinutes(25), [DateTimeKind]::Utc).ToLocalTime()
+$mvFeeds = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 `"$root\scripts\refresh_multi_venue_feeds.py`" --root `"$root`"" -WorkingDirectory $root
+$mvFeedsSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 5)
+Install-Task "APEX multi-venue feeds" "Daily 00:25 UTC read-only public REST closed-bar feed refresh into data\live_multi_venue and data\etf_live (zero keys, zero orders)." `
+    $mvFeeds @(New-ScheduledTaskTrigger -Daily -At $utcFeedAt) $mvFeedsSet
 
 
 # The Control Center, on its own: the owner's window onto the PC, and the phones' through Tailscale. No key. "Stop app" in its side bar
