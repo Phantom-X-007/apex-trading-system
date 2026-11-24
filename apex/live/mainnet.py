@@ -61,7 +61,8 @@ LAUNCHER = STATE / "run.ps1"                     # the owner's; its content is n
 SERVER_KEY = STATE / "server_key.json"           # on a server, where there is no launcher: deploy/mainnet_start.py's record that the key check passed. No key in it
 DRY = STATE / "dry_run.json"
 READY = STATE / "readiness.json"
-HARD_CAP_USD = 5_000.0                           # owner, 2026-11-16: "it can be 5k real money" (after briefly 15k). A larger cap is a code change
+HARD_CAP_USD = 250_000.0                         # owner, 2026-11-24: raised from $5,000 to $250,000 ceiling for $100k+ multi-venue scaling; active cap stays in config.json
+DEFAULT_CAP_USD = 5_000.0                        # safe fresh-install default; owner raises cap_usd in Go live up to HARD_CAP_USD
 MIN_EQUITY_USD = 100.0
 MIN_ORDER_USD = 10.0
 MARGIN_MAX = 0.80
@@ -80,7 +81,7 @@ MODES_OK = PLAIN_MODES + (UNIFIED,)              # portfolio margin and anything
 SOFT_ITEMS = ("account", "testnet")
 HELD = STATE / "held.json"
 HOLD_ALERT_MIN = 15.0
-DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_combo", "address": "", "agent_address": "", "hedge": False,
+DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_combo", "address": "", "agent_address": "", "hedge": False,
             "builder": True,
             # Protective stops resting on the exchange (exch_stops.py). Off: no trigger order is built, and the signer refuses one.
             "exch_stops": False, "exch_stop_pct": xs.STOP_PCT,
@@ -415,7 +416,7 @@ def key_in_place(cfg: Optional[dict] = None, env: Mapping[str, str] = os.environ
     key is the API wallet this config names. It counts only for that wallet and on the machine that checked it, so a copy of another
     machine's state cannot stand in for a key that is not here."""
     if LAUNCHER.exists():
-        return True, "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner)"
+        return True, "state/mainnet/run.ps1 (from scripts/mainnet_run.ps1.template, filled in by the owner)"
     k = _load(SERVER_KEY)
     if k.get("ok") is True:
         agent = str((cfg or config()).get("agent_address") or "").lower()
@@ -424,7 +425,7 @@ def key_in_place(cfg: Optional[dict] = None, env: Mapping[str, str] = os.environ
         if str(k.get("host") or "") != host_id(env):
             return False, f"the key was checked on {k.get('host')!r} and this is {host_id(env)!r}: state/mainnet/server_key.json belongs to that machine"
         return True, f"the server's env file holds the key of the API wallet entered here (checked {k.get('checked', '')} by the mainnet service)"
-    return False, "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner); on a server, the env file of the mainnet service (deploy/README.md)"
+    return False, "state/mainnet/run.ps1 (from scripts/mainnet_run.ps1.template, filled in by the owner); on a server, the env file of the mainnet service (deploy/README.md)"
 
 
 def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post: Callable = requests.post, check: Optional[Callable] = None) -> dict:
@@ -620,7 +621,7 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "limits": {"who": "owner", "todo": "Set the capital cap on Go live to ${hard} or less; the loss stops stay at a 10% drawdown and a 3% day or tighter."},
     "address": {"who": "owner", "todo": "Paste your Hyperliquid mainnet account address (it starts with 0x) into Go live, under Account, and press Save."},
     "agent": {"who": "owner", "todo": "On app.hyperliquid.xyz, open API and create an API wallet, then paste its address (not your main account's) into Go live and press Save."},
-    "launcher": {"who": "owner", "todo": "Copy run.ps1.template to state/mainnet/run.ps1 on this PC and paste the API wallet's private key where it says; the key never goes into the app."},
+    "launcher": {"who": "owner", "todo": "Copy scripts/mainnet_run.ps1.template to state/mainnet/run.ps1 on this PC and paste the named API wallet's private key where it says; the key never goes into the app."},
     "account": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer this check, and it reads the account again at the next hourly check. If it stays red, check the address you entered."},
     "account_partial": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer part of the account read. The limits and a FLATTEN still act; nothing new opens until it reads in full at a later check."},
     "mode": {"who": "owner", "todo": "On app.hyperliquid.xyz, set the account to the standard mode or to a unified account; portfolio margin is not supported."},

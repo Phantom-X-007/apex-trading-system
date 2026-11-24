@@ -64,7 +64,7 @@ def test_config_takes_only_addresses_and_a_cap_within_the_hard_cap():
     c = M.set_config({"address": ADDR, "agent_address": AGENT, "cap_usd": 2500})
     assert c["cap_usd"] == 2500 and c["max_dd"] == 0.10 and c["max_day"] == 0.03 and c["hedge"] is False
     with pytest.raises(ValueError):
-        M.set_config({"cap_usd": 6000})
+        M.set_config({"cap_usd": M.HARD_CAP_USD + 1})
     with pytest.raises(ValueError):
         M.set_config({"max_dd": 0.5})
     with pytest.raises(ValueError):
@@ -377,7 +377,7 @@ def test_the_mainnet_pass_carries_the_owners_hard_limits():
     assert kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03
     lim = kw["limits"]
     assert lim.max_gross <= 2.0 and lim.max_coin <= 0.25 and lim.max_turnover <= 4.0
-    assert kw["hedge"] is False and M.HARD_CAP_USD == 5_000.0 and M.MARGIN_MAX <= 0.80
+    assert kw["hedge"] is False and M.HARD_CAP_USD == 250_000.0 and M.DEFAULTS["cap_usd"] == 5_000.0 and M.MARGIN_MAX <= 0.80
     assert M.ALLOWED_ACTIONS == ("order", "cancelByCloid")
 
 
@@ -965,3 +965,28 @@ def test_readiness_shows_the_clock_and_the_distance_to_liquidation_and_neither_h
     import inspect
     src = inspect.getsource(M)
     assert '"open_orders", "clock")]' in src                              # the armed loop's blocking list leaves the clock out
+
+
+def test_owner_authorized_250k_hard_cap_and_30k_active_cap():
+    """2026-11-24 owner authorization: HARD_CAP_USD ceiling raised to $250k while default stays $5k and cap edits disarm."""
+    assert M.HARD_CAP_USD == 250_000.0
+    assert M.DEFAULTS["cap_usd"] == 5_000.0
+    ready_cfg()
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    M.arm(M.arm_phrase(), now=NOW, check=green)
+    assert M.armed() is not None
+
+    # Raising cap_usd to $30,000 succeeds, auto-disarms, updates arm phrase, and enforces within_cap at $30k
+    cfg = M.set_config({"cap_usd": 30_000.0})
+    assert cfg["cap_usd"] == 30_000.0
+    assert M.armed() is None
+    assert M.arm_phrase(cfg) == "ARM MAINNET $30,000"
+    ok_items = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=30_000.0), save=False)["items"]}
+    assert ok_items["limits"]["ok"] and ok_items["within_cap"]["ok"]
+    over_items = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=31_000.0), save=False)["items"]}
+    assert not over_items["within_cap"]["ok"]
+
+    # Code ceiling $250,000 accepted; anything above $250,000 rejected fail-closed
+    assert M.set_config({"cap_usd": 250_000.0})["cap_usd"] == 250_000.0
+    with pytest.raises(ValueError, match="250,000"):
+        M.set_config({"cap_usd": 250_001.0})

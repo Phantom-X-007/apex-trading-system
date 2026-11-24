@@ -150,7 +150,7 @@ def test_all_8_sections_populated_against_real_repo_root() -> None:
     # Section 3: Risk Management & Hard Caps
     s3 = secs["risk_management_and_hard_caps"]
     assert s3["status"] == DDQ.STATUS_VERIFIED
-    assert s3["facts"]["pilot_hard_cap_usd"] == 5000.0
+    assert s3["facts"]["pilot_hard_cap_usd"] == 250000.0
     assert s3["facts"]["pilot_max_gross_leverage"] == 2.0
     assert s3["facts"]["pilot_max_coin_fraction"] == 0.05
     assert s3["facts"]["fail_closed_risk_guard"] is True

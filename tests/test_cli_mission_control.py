@@ -69,7 +69,7 @@ def test_real_repo_root_snapshot_and_invariants() -> None:
     gl = snap["go_live"]
     assert gl["owner_signoff_required"] is True
     assert gl["switches"]["on_count"] == 0
-    assert gl["pilot_envelope"]["hard_cap_usd"] == 5000.0
+    assert gl["pilot_envelope"]["hard_cap_usd"] == 250000.0
 
     # 3. Venues: 110 CCXT venues across all 5 verticals + APEX profiles + Intafaced adapter
     ven = snap["venues"]
