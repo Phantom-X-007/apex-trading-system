@@ -1086,23 +1086,28 @@ def test_codex_r2_cap_mismatch_never_blocks_pending_flatten_and_reports_resting_
     M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
     M.FLATTEN.write_text("owner flatten\n", encoding="utf-8")
 
+    live_pos = {"ETH": 1.0}
     alerts = []
     ran_caps = []
     monkeypatch.setattr(M, "_alert", lambda msg: alerts.append(msg))
-    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "limits", "ok": True, "label": "ok"}], "account": {"equity": 5_000.0, "positions": {"ETH": 1.0}, "mode": "default"}})
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "limits", "ok": True, "label": "ok"}], "account": {"equity": 5_000.0, "positions": dict(live_pos), "mode": "default"}})
     monkeypatch.setattr(M, "key_refusal", lambda *a, **k: None)
     monkeypatch.setattr(M, "ccxt_refusal", lambda *a, **k: None)
     monkeypatch.setattr(M, "_foreign_fills_checked", lambda *a, **k: ([], True))
     monkeypatch.setattr(M, "_exch_stops", lambda *a, **k: {"on": True, "ran": NOW.isoformat(), "resting": {"ETH": {"trigger": 2500.0}}})
 
+    def dynamic_post(url, json=None, timeout=None):
+        return fake_post(positions=dict(live_pos))(url, json=json, timeout=timeout)
+
     def fake_se_run(**kwargs):
         ran_caps.append(kwargs["built"][0].cap)
         assert kwargs["limits_only"] is True   # cap-drift pass stays strictly close-only (hx.watch still flattens when FLATTEN exists; never opens if FLATTEN lifts mid-pass)
         assert kwargs["built"][0].close_only is True
+        live_pos.clear()
         return {"status": "flattened", "orders": [{"coin": "ETH", "side": -1, "qty": 1.0}]}
 
     monkeypatch.setattr(se, "run", fake_se_run)
-    res = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, exchange=FakeEx(), post=fake_post(positions={"ETH": 1.0}))
+    res = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, exchange=FakeEx(), post=dynamic_post)
     assert res["status"] == "flattened"
     assert ran_caps == [5_000.0]  # capped strictly at lower armed $5k cap during FLATTEN
     assert "disarmed_after_flatten" in res
@@ -1177,3 +1182,88 @@ def test_codex_r3_lifting_flatten_mid_cap_drift_pass_never_sends_opening_orders(
     assert fake.sent == []
     assert M.armed() is None
     assert any("no openings allowed" in m for m in alerts)
+
+
+def test_codex_r4_stale_pass_stop_cleanup_never_cancels_newer_arm_stop_or_mutates_bookkeeping(monkeypatch):
+    """Codex Round-4 Finding 1: re-arming during stop lookup blocks cancellation AND leaves exch_stops.json untouched."""
+    ready_cfg()
+    M.set_config({"cap_usd": 30_000.0, "exch_stops": True, "flatten_keeps_stops": False})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    arm_30k = M.arm("ARM MAINNET $30,000", now=NOW, check=green)
+
+    orig_book = {"ran": NOW.isoformat(), "resting": {"ETH": {"cloid": xs.stop_cloid("ETH", -1, 1.0, 2500.0), "trigger": 2500.0}}, "told": ""}
+    M._save(M.STATE / "exch_stops.json", orig_book)
+
+    cancelled = []
+
+    class CancelFakeEx(FakeEx):
+        def cancel_orders(self, ids, symbol, params):
+            cancelled.append((symbol, params))
+            return self.privatePostExchange({"action": {"type": "cancelByCloid", "cancels": []}})
+
+    fake = CancelFakeEx()
+    ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+
+    # Simulate owner lowering cap to $5k and re-arming RIGHT DURING xs.resting() stop lookup!
+    def resting_during_rearm(ex_in, dexes):
+        M.set_config({"cap_usd": 5_000.0})
+        M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+        return ({"ETH": [{"cloid": xs.stop_cloid("ETH", -1, 1.0, 2500.0), "trigger": 2500.0}]}, 0)
+
+    monkeypatch.setattr(xs, "resting", resting_during_rearm)
+    left = M._stops_before_disarm({"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, M.config(), NOW, exchange=ex, expected_arm=arm_30k)
+    assert left == ""
+    assert cancelled == []
+    assert fake.sent == []
+    assert M.armed() is not None and M.armed()["cap_usd"] == 5_000.0
+    assert xs.status(M.STATE) == orig_book
+
+
+def test_codex_r4_rejected_flatten_close_stays_armed_close_only_until_flat(monkeypatch):
+    """Codex Round-4 Finding 2: flatten_incomplete under cap drift must NOT disarm; next pass retries close-only until flat."""
+    from apex.live import stack_exec as se
+    ready_cfg()
+    M.set_config({"cap_usd": 5_000.0, "exch_stops": True, "flatten_keeps_stops": True})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+    M._save(M.CONFIG, {**M.config(), "cap_usd": 30_000.0})
+    M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
+    M.FLATTEN.write_text("owner flatten\n", encoding="utf-8")
+
+    live_pos = {"ETH": 1.0}
+    alerts = []
+    monkeypatch.setattr(M, "_alert", lambda msg: alerts.append(msg))
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "limits", "ok": True, "label": "ok"}], "account": {"equity": 5_000.0, "positions": dict(live_pos), "mode": "default"}})
+    monkeypatch.setattr(M, "key_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "ccxt_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_foreign_fills_checked", lambda *a, **k: ([], True))
+    monkeypatch.setattr(M, "_exch_stops", lambda *a, **k: {"on": True, "ran": NOW.isoformat(), "resting": {}})
+
+    def dynamic_post(url, json=None, timeout=None):
+        return fake_post(positions=dict(live_pos))(url, json=json, timeout=timeout)
+
+    attempts = [0]
+
+    def se_run_reject_then_close(**kwargs):
+        attempts[0] += 1
+        assert kwargs["limits_only"] is True
+        assert kwargs["built"][0].close_only is True
+        if attempts[0] == 1:
+            return {"status": "flatten_incomplete", "orders": [], "failed": 1}
+        live_pos.clear()
+        return {"status": "flattened", "orders": [{"coin": "ETH", "side": -1, "qty": 1.0}], "failed": 0}
+
+    monkeypatch.setattr(se, "run", se_run_reject_then_close)
+
+    # Pass 1: close rejected -> must STAY armed in close-only retry mode!
+    r1 = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, exchange=FakeEx(), post=dynamic_post)
+    assert r1["status"] == "flatten_incomplete"
+    assert "close_only_retry" in r1
+    assert M.armed() is not None and M.armed()["cap_usd"] == 5_000.0
+
+    # Pass 2: retry runs (not 'off'), closes ETH flat, and THEN disarms cleanly!
+    r2 = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, exchange=FakeEx(), post=dynamic_post)
+    assert r2["status"] == "flattened"
+    assert "disarmed_after_flatten" in r2
+    assert M.armed() is None
+    assert attempts[0] == 2

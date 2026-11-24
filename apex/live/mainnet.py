@@ -1696,19 +1696,21 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
         acct = r.get("account")
         held = sorted(acct.get("positions") or {}) if isinstance(acct, dict) else None       # None: the account was not read
-        if switch_on("flatten_keeps_stops", cfg) and held != []:
+        keep_stops = switch_on("flatten_keeps_stops", cfg) and held != []
+        if keep_stops:
             # Audit E04 (2026-11-21): with positions open, or none known, the reduce-only stops are all that is left protecting them once
             # the loop disarms, so they stay. Only an account read as flat has its stops cancelled first, as before.
             left = _stops_left(xs.status(STATE))
             if left:
                 left += (f" They are left in place because positions are open: {', '.join(held)[:120]}." if held
                          else " They are left in place because the account could not be read.")
-                xs.remember(STATE, told="disarmed")  # this message says it: the next, unarmed pass does not say it again
         else:
-            left = _stops_before_disarm(env, cfg, now, exchange)   # while still armed: once disarmed the signer sends nothing, a cancel included
+            left = _stops_before_disarm(env, cfg, now, exchange, expected_arm=a)   # bound to a: never cancels or edits a newer arm's stops
         flat_note = " FLATTEN was pending and could not run before disarming: check positions on app.hyperliquid.xyz." if FLATTEN.exists() else ""
         if not disarm(why_short, expected_arm=a):
             return {"status": "held", "reason": "arm record changed before disarm; leaving newer arm intact"}
+        if keep_stops and left:
+            xs.remember(STATE, told="disarmed")  # only after CAS disarm succeeds, never mutating a newer arm's bookkeeping
         _alert(f"APEX MAINNET DISARMED: {why_label}. Nothing manages the real account now: open it and check its positions.{flat_note}{left}")
         return {"status": "disarmed", "reason": why_label}
 
@@ -1830,20 +1832,38 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     # is, unless the book is being closed (FLATTEN or a trip): then the sync cancels the stops of the positions closed.
     stops = _exch_stops(venue, cfg, now) if not halted or closing else {"on": xs.switched_on(cfg), "held": "HALT in place: the stops on the exchange are left as they rest"}
     if cap_mismatch_reason:
-        # Pending FLATTEN ran close-only first so risk reduction was never blocked; disarm fail-closed now (CAS on arm_id) and report remaining stops.
-        cur_end = armed()
-        if cur_end and _arm_token(cur_end) == _arm_token(a):
-            rem_left = _stops_left(xs.status(STATE))
-            if rem_left and switch_on("flatten_keeps_stops", cfg):
-                xs.remember(STATE, told="disarmed")
-            elif not switch_on("flatten_keeps_stops", cfg):
-                rem_left = _stops_before_disarm(env, cfg, now, exchange)
-            if disarm(cap_mismatch_reason, expected_arm=a):
-                did_flat = isinstance(out, dict) and out.get("status") == "flattened"
-                prefix = "APEX MAINNET DISARMED after FLATTEN pass" if did_flat else "APEX MAINNET DISARMED (cap mismatch; no openings allowed)"
-                _alert(f"{prefix}: {cap_mismatch_reason}.{rem_left}")
-                if isinstance(out, dict):
-                    out["disarmed_after_flatten"] = cap_mismatch_reason
+        # Pending FLATTEN ran close-only first so risk reduction was never blocked.
+        # Keep close-only retries active while FLATTEN is still set and positions remain open (e.g., flatten_incomplete).
+        try:
+            rem_pos = venue.account()[1]
+        except Exception:
+            rem_pos = None
+        still_closing = FLATTEN.exists() and (
+            (isinstance(out, dict) and out.get("status") == "flatten_incomplete")
+            or bool(rem_pos)
+            or rem_pos is None
+        )
+        if still_closing:
+            _tell_once(
+                "cap_mismatch_flatten",
+                cap_mismatch_reason,
+                f"APEX MAINNET: {cap_mismatch_reason}, but FLATTEN has not closed every position yet. Staying armed in close-only mode (zero openings allowed) to retry closes until flat.",
+            )
+            if isinstance(out, dict):
+                out["close_only_retry"] = cap_mismatch_reason
+        else:
+            cur_end = armed()
+            if cur_end and _arm_token(cur_end) == _arm_token(a):
+                keep_end = switch_on("flatten_keeps_stops", cfg)
+                rem_left = _stops_left(xs.status(STATE)) if keep_end else _stops_before_disarm(env, cfg, now, exchange, expected_arm=a)
+                if disarm(cap_mismatch_reason, expected_arm=a):
+                    if rem_left and keep_end:
+                        xs.remember(STATE, told="disarmed")
+                    did_flat = isinstance(out, dict) and out.get("status") == "flattened"
+                    prefix = "APEX MAINNET DISARMED after FLATTEN pass" if did_flat else "APEX MAINNET DISARMED (cap mismatch; no openings allowed)"
+                    _alert(f"{prefix}: {cap_mismatch_reason}.{rem_left}")
+                    if isinstance(out, dict):
+                        out["disarmed_after_flatten"] = cap_mismatch_reason
     if isinstance(out, dict):                        # how long the pass took, for the record: before the venue was ready, and the run itself
         out["full"] = not lo
         out["timing"] = {"ready_s": round(t_open - t_start, 1), "run_s": round(t_run - t_open, 1), "orders": len(out.get("orders") or [])}
@@ -2324,11 +2344,18 @@ def _tell_owner(out: dict) -> None:
         pass
 
 
-def _stops_guard(ex) -> Callable[[], None]:
-    def guard() -> None:                             # mainnet and armed, before each stop or cancel. Not HALT: a stop is reduce-only and a
-        require_mainnet(ex)                          # cancel opens nothing, and under HALT with a FLATTEN or a trip they must still come off
-        if not armed():
+def _stops_guard(ex, expected_arm: Optional[dict] = None) -> Callable[[], None]:
+    bound = _arm_token(expected_arm) or _arm_token(getattr(ex, "_apex_expected_arm", None))
+
+    def guard() -> None:                             # mainnet and armed (and still the same arm record), before each stop or cancel. Not HALT:
+        require_mainnet(ex)                          # a stop is reduce-only and a cancel opens nothing, and under HALT with a FLATTEN or a trip they must still come off
+        cur = armed()
+        if not cur:
             raise RuntimeError("not armed")
+        if armed_elsewhere(cur):
+            raise RuntimeError("armed elsewhere")
+        if bound is not None and _arm_token(cur) != bound:
+            raise RuntimeError("arm record changed mid-pass")
     return guard
 
 
@@ -2366,10 +2393,15 @@ def _exch_stops(venue, cfg: dict, now: pd.Timestamp, flatten: bool = False) -> d
     return out
 
 
-def _stops_before_disarm(env: Mapping[str, str], cfg: dict, now: pd.Timestamp, exchange=None) -> str:
+def _stops_before_disarm(env: Mapping[str, str], cfg: dict, now: pd.Timestamp, exchange=None, expected_arm: Optional[dict] = None) -> str:
     """The loop is about to disarm itself: cancel its stops while it still can. What to tell the owner about any that may be left.
-    With exch_stops off and none recorded this builds nothing and returns "". Never raises."""
+    With exch_stops off and none recorded this builds nothing and returns "". When expected_arm is given, cancellation and
+    bookkeeping are strictly bound to that arm record so a superseded pass never cancels or edits a newer arm's stops. Never raises."""
     try:
+        if expected_arm is not None:
+            cur0 = armed()
+            if not cur0 or _arm_token(cur0) != _arm_token(expected_arm):
+                return ""
         if not xs.switched_on(cfg) and not xs.status(STATE).get("resting"):
             return ""
         from types import SimpleNamespace
@@ -2377,9 +2409,32 @@ def _stops_before_disarm(env: Mapping[str, str], cfg: dict, now: pd.Timestamp, e
         if exchange is None and (not key or addr.lower() != cfg["address"].lower() or key_refusal(key, cfg)):
             return _stops_left(xs.status(STATE))
         ex = exchange if exchange is not None else make_exchange(addr, key)
+        if expected_arm is not None:
+            try:
+                setattr(ex, "_apex_expected_arm", expected_arm)
+            except (AttributeError, TypeError):
+                pass
         del key
-        return _stops_left(xs.cancel_all(SimpleNamespace(ex=ex), guard=_stops_guard(ex), state=STATE, now=now, why="disarm"))
+        res = xs.cancel_all(
+            SimpleNamespace(ex=ex),
+            guard=_stops_guard(ex, expected_arm=expected_arm),
+            state=None if expected_arm is not None else STATE,
+            now=now,
+            why="disarm",
+        )
+        if expected_arm is not None:
+            cur1 = armed()
+            if not cur1 or _arm_token(cur1) != _arm_token(expected_arm):
+                return ""
+            if res.get("error") and not res.get("resting"):
+                res = {**res, "resting": xs.status(STATE).get("resting") or {}}
+            xs._record(STATE, res)
+        return _stops_left(res)
     except Exception:                                # nothing here may stop the disarm
+        if expected_arm is not None:
+            cur2 = armed()
+            if not cur2 or _arm_token(cur2) != _arm_token(expected_arm):
+                return ""
         return _stops_left(xs.status(STATE)) or " Its protective stops on Hyperliquid could not be checked: look at the open orders on app.hyperliquid.xyz."
 
 
