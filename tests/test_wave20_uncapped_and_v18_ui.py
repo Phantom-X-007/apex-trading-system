@@ -831,7 +831,8 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
     )
     assert tiny_out[GM.VENUE_BUCKETS[4]] >= 1e-33
     assert abs(sum(tiny_out.values()) - 1.0) <= 1e-14
-    # Near-infeasible quantized cap (0.16666666666666669 -> 6*166666=999996 < 1e6) freezes cleanly instead of raising
+    # Near-infeasible quantized cap (0.16666666666666669 -> 6*166666=999996 < 1e6) AND binary-float floor sum > 1
+    # (0.2025 + 5*0.1595 == 1 + 2^-55) both freeze shares cleanly instead of raising ValueError
     mini_panel = GM.build_grand_fixture_panel(n_days=90)
     res_freeze = GM.simulate_grand_main_stack(
         mini_panel,
@@ -843,6 +844,12 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
         ),
     )
     assert res_freeze["decimal_nav_accounting"]["exact_conservation_passed"] is True
+    # Direct exact Fraction vs quantized preflight parity check for 0.2025 + 5*0.1595
+    from fractions import Fraction as _F
+    bin_floors = {GM.VENUE_BUCKETS[0]: 0.2025, **{vb: 0.1595 for vb in GM.VENUE_BUCKETS[1:]}}
+    assert sum((_F(v) for v in bin_floors.values()), _F(0)) > _F(1)
+    with pytest.raises(ValueError, match="Infeasible collateral floors"):
+        GM._rebalance_venue_collateral_causal({}, {}, skewed, min_required_shares=bin_floors, min_idle_floor=0.0, max_venue_share=0.75)
 
     # 3. Relative live path denied under empty validated_file_bytes snapshot
     live_dir = tmp_path / "data" / "hl" / "live" / "d1"

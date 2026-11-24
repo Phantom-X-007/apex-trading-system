@@ -1874,7 +1874,10 @@ def simulate_grand_main_stack(
                 for vb in VENUE_BUCKETS
             )
             eff_bounds_feasible = (
-                eff_fl_ceil_sum <= 1_000_000
+                sum((Fraction(eff_floors[vb]) for vb in VENUE_BUCKETS), Fraction(0)) <= Fraction(1)
+                and sum((Fraction(eff_caps[vb]) for vb in VENUE_BUCKETS), Fraction(0)) >= Fraction(1)
+                and all(Fraction(eff_floors[vb]) <= Fraction(eff_caps[vb]) for vb in VENUE_BUCKETS)
+                and eff_fl_ceil_sum <= 1_000_000
                 and eff_cap_floor_sum >= 1_000_000
                 and all(
                     int((Decimal(repr(eff_floors[vb])) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
