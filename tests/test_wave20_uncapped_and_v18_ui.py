@@ -802,6 +802,47 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
             min_idle_floor=0.005,
             max_venue_share=0.75,
         )
+    # Exact Fraction feasibility catches 4*0.25 + 1e-30 > 1.0 (beyond Decimal 28-digit precision)
+    with pytest.raises(ValueError, match="Infeasible collateral floors"):
+        GM._rebalance_venue_collateral_causal(
+            {},
+            {},
+            skewed,
+            min_required_shares={
+                GM.VENUE_BUCKETS[0]: 0.25,
+                GM.VENUE_BUCKETS[1]: 0.25,
+                GM.VENUE_BUCKETS[2]: 0.25,
+                GM.VENUE_BUCKETS[3]: 0.25,
+                GM.VENUE_BUCKETS[4]: 1e-30,
+                GM.VENUE_BUCKETS[5]: 0.0,
+            },
+            min_idle_floor=0.0,
+            max_venue_share=0.75,
+        )
+    # Tiny 1e-33 floor preserved (never rounded to 0.0), and 1.0000000000001 zero-demand drift corrected
+    tiny_in = {vb: (0.25 if i < 4 else (1e-33 if i == 4 else 1e-13)) for i, vb in enumerate(GM.VENUE_BUCKETS)}
+    tiny_out, _ = GM._rebalance_venue_collateral_causal(
+        {},
+        {},
+        tiny_in,
+        min_required_shares={GM.VENUE_BUCKETS[4]: 1e-33},
+        min_idle_floor=0.0,
+        max_venue_share=0.75,
+    )
+    assert tiny_out[GM.VENUE_BUCKETS[4]] >= 1e-33
+    assert abs(sum(tiny_out.values()) - 1.0) <= 1e-14
+    # Near-infeasible quantized cap (0.16666666666666669 -> 6*166666=999996 < 1e6) freezes cleanly instead of raising
+    mini_panel = GM.build_grand_fixture_panel(n_days=90)
+    res_freeze = GM.simulate_grand_main_stack(
+        mini_panel,
+        GM.GrandMainStackConfig(
+            profile="DYNAMIC_RATCHET",
+            venue_mode=GM.VENUE_MODE_SEPARATE,
+            collateral_min_idle_floor=0.005,
+            collateral_max_venue_share=0.16666666666666669,
+        ),
+    )
+    assert res_freeze["decimal_nav_accounting"]["exact_conservation_passed"] is True
 
     # 3. Relative live path denied under empty validated_file_bytes snapshot
     live_dir = tmp_path / "data" / "hl" / "live" / "d1"

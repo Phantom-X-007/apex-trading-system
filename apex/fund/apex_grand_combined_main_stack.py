@@ -107,6 +107,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -1425,24 +1426,27 @@ def _rebalance_venue_collateral_causal(
             raise ValueError(f"Invalid min_required_shares for {vb}: {req_v}")
         floors[vb] = max(idle_fl, req_v)
     caps = {vb: hi for vb in VENUE_BUCKETS}
+    floors_f = {vb: Fraction(floors[vb]) for vb in VENUE_BUCKETS}
+    caps_f = {vb: Fraction(caps[vb]) for vb in VENUE_BUCKETS}
     for vb in VENUE_BUCKETS:
-        if Decimal(repr(floors[vb])) > Decimal(repr(caps[vb])):
+        if floors_f[vb] > caps_f[vb]:
             raise ValueError(
                 f"Infeasible collateral bounds for {vb}: floor {floors[vb]} > max_venue_share {caps[vb]}"
             )
-    sum_fl_d = sum(Decimal(repr(floors[vb])) for vb in VENUE_BUCKETS)
-    sum_hi_d = sum(Decimal(repr(caps[vb])) for vb in VENUE_BUCKETS)
-    if sum_fl_d > Decimal("1"):
-        raise ValueError(f"Infeasible collateral floors: sum(floors)={sum_fl_d} > 1")
-    if sum_hi_d < Decimal("1"):
-        raise ValueError(f"Infeasible collateral caps: sum(caps)={sum_hi_d} < 1")
+    sum_fl_f = sum(floors_f.values(), Fraction(0))
+    sum_hi_f = sum(caps_f.values(), Fraction(0))
+    if sum_fl_f > Fraction(1):
+        raise ValueError(f"Infeasible collateral floors: sum(floors)={float(sum_fl_f):.12f} > 1")
+    if sum_hi_f < Fraction(1):
+        raise ValueError(f"Infeasible collateral caps: sum(caps)={float(sum_hi_f):.12f} < 1")
     blend = max(0.0, min(1.0, float(demand_blend)))
 
     if tot_d <= 1e-12:
         cur = {vb: float(current_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS}
         in_bounds = (
-            abs(sum(cur.values()) - 1.0) <= 1e-12
-            and all(floors[vb] <= cur[vb] <= caps[vb] for vb in VENUE_BUCKETS)
+            all(math.isfinite(cur[vb]) for vb in VENUE_BUCKETS)
+            and sum((Fraction(cur[vb]) for vb in VENUE_BUCKETS), Fraction(0)) == Fraction(1)
+            and all(floors_f[vb] <= Fraction(cur[vb]) <= caps_f[vb] for vb in VENUE_BUCKETS)
         )
         if in_bounds:
             return cur, 0.0
@@ -1478,14 +1482,16 @@ def _rebalance_venue_collateral_causal(
                 break
             for vb in flex:
                 shares[vb] = min(caps[vb], shares[vb] + shortfall * ((caps[vb] - shares[vb]) / room))
-    # Absorb any final ULP residual strictly inside [floors, caps] (never re-divide past bounds)
+    # Absorb any final ULP residual strictly inside [floors, caps] without ever breaching a floor/cap via float rounding
     rem_f = 1.0 - sum(shares.values())
     if rem_f > 0.0:
         for vb in sorted(VENUE_BUCKETS, key=lambda k: caps[k] - shares[k], reverse=True):
             add = min(rem_f, caps[vb] - shares[vb])
             if add > 0.0:
-                shares[vb] += add
-                rem_f -= add
+                new_v = min(caps[vb], max(floors[vb], shares[vb] + add))
+                actual = new_v - shares[vb]
+                shares[vb] = new_v
+                rem_f -= actual
             if rem_f <= 0.0:
                 break
     elif rem_f < 0.0:
@@ -1493,8 +1499,10 @@ def _rebalance_venue_collateral_causal(
         for vb in sorted(VENUE_BUCKETS, key=lambda k: shares[k] - floors[k], reverse=True):
             sub = min(need, shares[vb] - floors[vb])
             if sub > 0.0:
-                shares[vb] -= sub
-                need -= sub
+                new_v = max(floors[vb], min(caps[vb], shares[vb] - sub))
+                actual = shares[vb] - new_v
+                shares[vb] = new_v
+                need -= actual
             if need <= 0.0:
                 break
     shifted = 0.5 * sum(abs(shares[vb] - current_shares.get(vb, 0.0)) for vb in VENUE_BUCKETS)
@@ -1861,8 +1869,13 @@ def simulate_grand_main_stack(
                 int((Decimal(repr(eff_floors[vb])) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
                 for vb in VENUE_BUCKETS
             )
+            eff_cap_floor_sum = sum(
+                int((Decimal(repr(eff_caps[vb])) * 1_000_000).to_integral_value(rounding=ROUND_FLOOR))
+                for vb in VENUE_BUCKETS
+            )
             eff_bounds_feasible = (
                 eff_fl_ceil_sum <= 1_000_000
+                and eff_cap_floor_sum >= 1_000_000
                 and all(
                     int((Decimal(repr(eff_floors[vb])) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
                     <= int((Decimal(repr(eff_caps[vb])) * 1_000_000).to_integral_value(rounding=ROUND_FLOOR))
