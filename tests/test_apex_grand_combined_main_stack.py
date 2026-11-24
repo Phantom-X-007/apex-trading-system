@@ -830,7 +830,3 @@ def test_codex_round7_lookahead_strict_native_and_corrupt_tail_rollback_wal(
     # WAL MUST STILL BE PRESERVED on disk when ledger verification is inconclusive (valid=False)!
     assert (rb_dir / ".apex_pending_commit.json").exists()
     assert json.loads((rb_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "a" * 64
-
-
-
-

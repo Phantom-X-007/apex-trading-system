@@ -967,12 +967,25 @@ def test_codex_round10_multiline_csv_and_invalid_utf8_jsonl_byte(tmp_path: Path)
     os.utime(shift_csv, (now_09 - 900.0, now_09 - 900.0))
     assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
     assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    shift_csv.unlink()
 
+    # 5. Round-13 HIGH: Balanced bare quotes, scientific/compact timestamps in malformed CSV, AND valid multi-col open_time+bar_close_ts_ms!
+    bare_q = etf_dir / "SPY_D1.csv"
+    bare_q.write_text('note,time,close\nclosed1,2026-11-22T00:00Z,580\nbad"note",extra,2026-11-23T00:00Z\n', encoding="utf-8")
+    os.utime(bare_q, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    bare_q.unlink()
 
+    sci_csv = etf_dir / "SPY_D1.csv"
+    sci_csv.write_text('note,time,close\nclosed1,2026-11-22T00:00Z,580\n"bad"x,2026-11-22T00:00Z,581\n"later,note",1.795392e12,590\n', encoding="utf-8")
+    os.utime(sci_csv, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_09, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    sci_csv.unlink()
 
-
-
-
-
-
-
+    # Valid closed-only CSV with open_time BEFORE bar_close_ts_ms MUST PASS (zero header-order regression!)
+    valid_both = etf_dir / "SPY_D1.csv"
+    valid_both.write_text("note,open_time,bar_close_ts_ms,close\nok,2026-11-22T00:00Z,2026-11-23T00:00Z,580\n", encoding="utf-8")
+    os.utime(valid_both, (now_09 - 900.0, now_09 - 900.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is True

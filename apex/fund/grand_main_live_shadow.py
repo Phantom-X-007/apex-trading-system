@@ -43,7 +43,6 @@ import math
 import numbers
 import os
 from pathlib import Path
-import re
 import tempfile
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -144,12 +143,46 @@ def _adjust_open_labelled_bar_close(
     return parsed_ts
 
 
-def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, float]]:
-    """Read ALL rows & timestamp fields and return (latest_row_min_close_ts, overall_max_close_ts).
+def _is_valid_rfc4180_csv(text: str) -> bool:
+    """Deterministic O(N) finite automaton validating strict RFC-4180 CSV quoting grammar.
 
-    Scanning ALL rows for ``overall_max_close_ts`` prevents an unclosed row placed BEFORE a valid
-    final row (or a datetime index masking an unclosed epoch-ms/ISO ``open_time`` column) from bypassing
-    the fail-closed closed-bar check, while ``latest_row_min_close_ts`` enforces freshness on the latest bar.
+    Accepts valid multiline quoted fields and escaped ``""`` quotes; rejects unterminated quotes,
+    balanced or unbalanced bare quotes inside unquoted fields (e.g. ``bad"note"``), and trailing
+    garbage after a closing quote (e.g. ``"bad"x``).
+    """
+    state = 0  # 0=START_FIELD, 1=UNQUOTED, 2=IN_QUOTES, 3=AFTER_QUOTE
+    for ch in text:
+        if state == 0:
+            if ch == '"':
+                state = 2
+            elif ch in (",", "\r", "\n"):
+                state = 0
+            else:
+                state = 1
+        elif state == 1:
+            if ch == '"':
+                return False  # Bare quote inside unquoted field
+            elif ch in (",", "\r", "\n"):
+                state = 0
+        elif state == 2:
+            if ch == '"':
+                state = 3
+        else:  # state == 3 (AFTER_QUOTE)
+            if ch == '"':
+                state = 2  # Escaped "" inside quoted field
+            elif ch in (",", "\r", "\n"):
+                state = 0
+            else:
+                return False  # Character immediately after closing quote
+    return state != 2  # False if unterminated quote at EOF
+
+
+def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]], Optional[str]]:
+    """Strict fail-closed feed file inspector returning ((latest_valid_row_min, overall_max), error_reason).
+
+    Any corrupt/malformed file (invalid UTF-8, NUL byte, malformed JSONL, RFC-4180 CSV quote/width error,
+    or corrupted Parquet) returns ``(None, "malformed_feed_file:...")`` so freshness & forward shadow
+    ticks fail closed IMMEDIATELY instead of accepting partial or shifted timestamps!
     """
     suf = path.suffix.lower()
     row_mins: Dict[int, float] = {}
@@ -165,18 +198,20 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
 
     if suf == ".jsonl":
         try:
-            raw_lines = [ln.strip() for ln in path.read_bytes().splitlines() if ln.strip()]
+            raw_bytes = path.read_bytes()
+            if b"\x00" in raw_bytes:
+                return None, "malformed_feed_file:jsonl_nul_byte"
+            raw_lines = [ln.strip() for ln in raw_bytes.splitlines() if ln.strip()]
             if not raw_lines:
-                return None
+                return None, None
             for idx_ln, raw_ln in enumerate(raw_lines):
                 try:
-                    ln = raw_ln.decode("utf-8-sig", errors="replace").lstrip("\ufeff")
+                    ln = raw_ln.decode("utf-8-sig").lstrip("\ufeff")
                     obj = json.loads(ln)
                 except Exception:
-                    # Skip malformed JSON/UTF-8 line without discarding valid/unclosed timestamps on other lines!
-                    continue
+                    return None, "malformed_feed_file:jsonl_decode_or_json_error"
                 if not isinstance(obj, Mapping):
-                    continue
+                    return None, "malformed_feed_file:jsonl_non_object_row"
                 for k in ("ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"):
                     if k in obj:
                         try:
@@ -184,90 +219,69 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                             if parsed is not None:
                                 _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=k, raw_str=str(obj[k])), row_idx=idx_ln)
                         except Exception:
-                            continue
+                            return None, "malformed_feed_file:jsonl_timestamp_error"
         except Exception:
-            if not row_mins or all_max_ts is None:
-                return None
+            return None, "malformed_feed_file:jsonl_io_error"
     elif suf == ".csv":
         try:
-            raw_text = path.read_bytes().decode("utf-8-sig", errors="replace").replace("\x00", "")
+            raw_bytes = path.read_bytes()
+            if b"\x00" in raw_bytes:
+                return None, "malformed_feed_file:csv_nul_byte"
+            try:
+                raw_text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                return None, "malformed_feed_file:csv_invalid_utf8"
             if not raw_text.strip():
-                return None
-            # Ensure oversized CSV fields (>131,072 chars default) never abort streaming csv.reader mid-file!
+                return None, None
+            if not _is_valid_rfc4180_csv(raw_text):
+                return None, "malformed_feed_file:csv_rfc4180_quote_error"
+            # Raise field_size_limit dynamically so valid large CSV fields (>131,072 chars) parse cleanly!
             need_limit = min(2_147_483_647, max(csv.field_size_limit(), len(raw_text) + 1024))
             if need_limit > csv.field_size_limit():
                 csv.field_size_limit(need_limit)
-            # Stream full text directly into strict RFC-4180 csv.reader (catches bad quotes & multiline fields!)
             reader = csv.reader(io.StringIO(raw_text, newline=""), strict=True)
             headers: Optional[List[str]] = None
             ts_cols: List[Tuple[int, str]] = []
             row_idx = 0
-            malformed_csv = (raw_text.count('"') % 2) != 0
-            try:
-                for raw_row in reader:
-                    if not raw_row or not any(cell.strip() for cell in raw_row):
-                        continue
-                    if headers is None:
-                        headers = [h.lstrip("\ufeff").strip().lower() for h in raw_row]
-                        ts_cols = [
-                            (idx_c, h)
-                            for idx_c, h in enumerate(headers)
-                            if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
-                        ]
-                        continue
-                    if len(raw_row) != len(headers):
-                        malformed_csv = True
-                    vals = [v.strip() for v in raw_row]
-                    if ts_cols:
-                        for idx_c, h in ts_cols:
-                            if idx_c < len(vals):
-                                try:
-                                    parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h.lower()))
-                                    if parsed_ts is not None:
-                                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
-                                except Exception:
-                                    continue
-                    elif len(vals) > 0:
-                        h0 = headers[0] if headers else ""
-                        try:
-                            parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0.lower()))
-                            if parsed_ts is not None:
-                                _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
-                        except Exception:
-                            continue
-                    row_idx += 1
-            except csv.Error:
-                malformed_csv = True
-
-            if malformed_csv:
-                # On ANY malformed CSV (unterminated quote absorbed to EOF, strict csv.Error, or ragged row),
-                # scan EVERY ISO timestamp & epoch token across the raw text regardless of column shift!
-                fb_col = ts_cols[0][1] if ts_cols else (headers[0] if headers else "")
-                fb_is_close = bool(ts_cols) and all("close" in h.lower() for _, h in ts_cols)
-                iso_pat = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b")
-                epoch_pat = re.compile(r"\b\d{10,19}(?:\.\d+)?\b")
-                for fb_i, fb_ln in enumerate(raw_text.splitlines()):
-                    for tok in list(iso_pat.findall(fb_ln)) + list(epoch_pat.findall(fb_ln)):
-                        try:
-                            parsed_ts = _parse_iso_or_epoch_ts(tok, is_explicit_close=fb_is_close)
-                            if parsed_ts is not None:
-                                _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=fb_col, raw_str=tok), row_idx=row_idx + fb_i)
-                        except Exception:
-                            continue
+            for raw_row in reader:
+                if not raw_row or not any(cell.strip() for cell in raw_row):
+                    continue
+                if headers is None:
+                    headers = [h.lstrip("\ufeff").strip().lower() for h in raw_row]
+                    ts_cols = [
+                        (idx_c, h)
+                        for idx_c, h in enumerate(headers)
+                        if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
+                    ]
+                    continue
+                if len(raw_row) != len(headers):
+                    return None, "malformed_feed_file:csv_ragged_row"
+                vals = [v.strip() for v in raw_row]
+                if ts_cols:
+                    for idx_c, h in ts_cols:
+                        parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h.lower()))
+                        if parsed_ts is not None:
+                            _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
+                elif len(vals) > 0:
+                    h0 = headers[0] if headers else ""
+                    parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0.lower()))
+                    if parsed_ts is not None:
+                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
+                row_idx += 1
+        except csv.Error:
+            return None, "malformed_feed_file:csv_syntax_error"
         except Exception:
-            if not row_mins or all_max_ts is None:
-                return None
+            return None, "malformed_feed_file:csv_io_error"
     elif suf == ".parquet":
         try:
             raw_head = path.read_bytes()[:4]
             if raw_head != b"PAR1":
-                return None
+                return None, "malformed_feed_file:parquet_bad_magic"
             import pandas as pd
 
             df = pd.read_parquet(path)
             if df is None or len(df) == 0:
-                return None
-            # Check index across all rows (skipping default integer RangeIndex 0..N-1 and NaT values!)
+                return None, None
             if not isinstance(df.index, pd.RangeIndex):
                 idx_list = df.index.tolist()
                 for r_i, iv in enumerate(idx_list):
@@ -286,7 +300,6 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                         parsed = _parse_iso_or_epoch_ts(iv)
                         if parsed is not None:
                             _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name="index", raw_str=str(iv)), row_idx=r_i)
-            # Check all timestamp columns across all rows (skipping NaT, catching out-of-order & epoch-ms unclosed rows!)
             for col in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms"):
                 if col in df.columns:
                     col_list = df[col].tolist()
@@ -309,17 +322,21 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                                 if parsed is not None:
                                     _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=col, raw_str=str(val)), row_idx=r_i)
                         except Exception:
-                            continue
+                            return None, "malformed_feed_file:parquet_timestamp_error"
         except Exception:
-            if not row_mins or all_max_ts is None:
-                return None
+            return None, "malformed_feed_file:parquet_read_error"
     else:
-        return None
+        return None, None
     if not row_mins or all_max_ts is None:
-        return None
-    # Use the LAST row with >= 1 valid timestamp (so a trailing NaT row NEVER masks earlier unclosed bars!)
+        return None, None
     latest_valid_row_min = row_mins[max(row_mins.keys())]
-    return (latest_valid_row_min, all_max_ts)
+    return (latest_valid_row_min, all_max_ts), None
+
+
+def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, float]]:
+    """Read ALL rows & timestamp fields and return (latest_row_min_close_ts, overall_max_close_ts)."""
+    bounds, _ = _inspect_feed_file_bounds(path)
+    return bounds
 
 
 def _extract_latest_market_bar_ts(path: Path) -> Optional[float]:
@@ -382,13 +399,33 @@ def check_live_data_freshness(
             inspect_paths: List[Path] = [p_cand for _, p_cand in cand_files]
 
             mtime_age_h = max(0.0, (now_val - newest_mtime) / 3600.0)
-            bar_bounds = _extract_latest_market_bar_ts_bounds(newest_path)
+            bar_bounds: Optional[tuple[float, float]] = None
             unclosed_hit: Optional[tuple[Path, float]] = None
+            malformed_hit: Optional[tuple[Path, str]] = None
             for ip in inspect_paths:
-                ib = _extract_latest_market_bar_ts_bounds(ip)
+                ib, ierr = _inspect_feed_file_bounds(ip)
+                if ip == newest_path:
+                    bar_bounds = ib
+                if ierr is not None:
+                    malformed_hit = (ip, ierr)
+                    break
                 if ib is not None and (ib[1] - now_val) > 0.0:
                     unclosed_hit = (ip, ib[1] - now_val)
                     break
+            if malformed_hit is not None:
+                bad_p, bad_err = malformed_hit
+                checks[key] = {
+                    "path": rel,
+                    "required": is_req,
+                    "files": len(cand_files),
+                    "fresh": False,
+                    "age_hours": round(mtime_age_h, 2),
+                    "bar_age_hours": None,
+                    "sample_file": bad_p.name,
+                    "reason": bad_err,
+                }
+                reasons.append(f"{key}:{bad_err}")
+                continue
             if unclosed_hit is not None:
                 hit_p, hit_skew = unclosed_hit
                 checks[key] = {
@@ -553,7 +590,7 @@ def run_grand_main_forward_tick(
         unclosed_scan = check_live_data_freshness(root_p, now_ts=now_val)
         future_reasons = [
             r for r in (unclosed_scan.get("reasons") or [])
-            if "future_bar_skew" in r or "future_skew" in r
+            if "future_bar_skew" in r or "future_skew" in r or "malformed_feed_file" in r
         ]
         if future_reasons:
             return {
