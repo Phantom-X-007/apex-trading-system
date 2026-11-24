@@ -2049,6 +2049,8 @@ def load_omni_real_panel_from_disk(
     *,
     start_date: str = "2024-01-01",
     end_date: Optional[str] = None,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+    skip_unified_top150: bool = False,
 ) -> OmniMarketPanel:
     """Invoke ALL real on-disk Wave 17 engine loaders across all 6 global market verticals."""
     import importlib
@@ -2073,22 +2075,32 @@ def load_omni_real_panel_from_disk(
     # Real BTC daily return series (for BTC beta & regime classification)
     btc_rets_arr: List[Optional[float]] = [None] * n_days
     btc_p_candidates = [
-        root_p / "data" / "hl" / "live" / "d1" / "BTC.parquet",
-        root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet",
-        root_p / "data" / "hl" / "d1" / "BTC.parquet",
+        (root_p / "data" / "hl" / "live" / "d1" / "BTC.parquet", True),
+        (root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet", False),
+        (root_p / "data" / "hl" / "d1" / "BTC.parquet", False),
     ]
     btc_c: Optional[Any] = None
-    for bp in btc_p_candidates:
-        if bp.exists():
-            try:
+    for bp, is_live_bp in btc_p_candidates:
+        if is_live_bp and validated_file_bytes is not None:
+            if bp.resolve() not in validated_file_bytes and bp not in validated_file_bytes:
+                continue
+        elif not bp.exists():
+            continue
+        try:
+            if is_live_bp and validated_file_bytes is not None:
+                from apex.fund import unified_real_tape_stack as _urts_snap
+                df = _urts_snap._read_pq_verified_or_snapshot(bp, validated_file_bytes)
+                idx_s = _urts_snap._normalize_daily_parquet_index(df)
+            else:
                 df = pd.read_parquet(bp)
-                col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
-                if col:
-                    s = pd.Series(pd.to_numeric(df[col], errors="coerce").to_numpy(), index=pd.to_datetime(df.index, utc=False).normalize())
-                    s = s[~s.index.duplicated(keep="last")].dropna().sort_index()
-                    btc_c = s if btc_c is None else btc_c.combine_first(s).sort_index()
-            except Exception:
-                pass
+                idx_s = pd.to_datetime(df.index, utc=False).normalize()
+            col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
+            if col:
+                s = pd.Series(pd.to_numeric(df[col], errors="coerce").to_numpy(), index=idx_s)
+                s = s[~s.index.duplicated(keep="last")].dropna().sort_index()
+                btc_c = s if btc_c is None else btc_c.combine_first(s).sort_index()
+        except Exception:
+            pass
     if btc_c is not None and len(btc_c) >= 2:
         br = btc_c.pct_change().dropna()
         for ts, val in br.items():
@@ -2152,56 +2164,62 @@ def load_omni_real_panel_from_disk(
         return out
 
     # 1. Core Expanded Top-150 Crypto Stack (unified_real_tape_stack)
-    try:
-        from apex.fund import unified_real_tape_stack as urts
+    if not skip_unified_top150:
+        try:
+            from apex.fund import unified_real_tape_stack as urts
 
-        c_panel = urts.load_real_market_panel_from_disk(root_p, start_date=start_date, end_date=date_end)
-        c_pre = urts.precompute_causal_panel_stats(c_panel)
-        c_sim = urts.simulate_unified_real_tape_stack(
-            c_panel,
-            urts.UnifiedStackConfig(
-                profile="BALANCED_20V",
-                venue_mode=urts.VENUE_MODE_ALL_SEPARATE,
-                max_coins=150,
-            ),
-            precomputed=c_pre,
-        )
-        _add_sleeve(
-            "crypto_top150_unified_all_cex",
-            "Expanded Top-150 Crypto Perps (Multi-Exchange)",
-            "unified_real_tape_stack",
-            "CRYPTO_PERPS",
-            False,
-            c_sim["daily_dates"],
-            c_sim["daily_net_returns"],
-            adv=600_000_000.0,
-            max_sc=2.0,
-            all_ex_ok=True,
-        )
-        hl_sim = urts.simulate_unified_real_tape_stack(
-            c_panel,
-            urts.UnifiedStackConfig(
-                profile="LP_10V",
-                venue_mode=urts.VENUE_MODE_HL_ONLY,
-                max_coins=100,
-            ),
-            precomputed=c_pre,
-        )
-        _add_sleeve(
-            "crypto_top100_hl_only",
-            "Expanded Top-100 Crypto Perps (Hyperliquid Only)",
-            "unified_real_tape_stack",
-            "CRYPTO_PERPS",
-            True,
-            hl_sim["daily_dates"],
-            hl_sim["daily_net_returns"],
-            adv=220_000_000.0,
-            max_sc=2.0,
-            all_ex_ok=False,  # Replaced by crypto_top150_unified_all_cex in All-Exchanges mode
-        )
-        engines_loaded.append("unified_real_tape_stack")
-    except Exception as exc:
-        load_warnings.append(f"unified_real_tape_stack: {type(exc).__name__}: {exc}")
+            c_panel = urts.load_real_market_panel_from_disk(
+                root_p,
+                start_date=start_date,
+                end_date=date_end,
+                validated_file_bytes=validated_file_bytes,
+            )
+            c_pre = urts.precompute_causal_panel_stats(c_panel)
+            c_sim = urts.simulate_unified_real_tape_stack(
+                c_panel,
+                urts.UnifiedStackConfig(
+                    profile="BALANCED_20V",
+                    venue_mode=urts.VENUE_MODE_ALL_SEPARATE,
+                    max_coins=150,
+                ),
+                precomputed=c_pre,
+            )
+            _add_sleeve(
+                "crypto_top150_unified_all_cex",
+                "Expanded Top-150 Crypto Perps (Multi-Exchange)",
+                "unified_real_tape_stack",
+                "CRYPTO_PERPS",
+                False,
+                c_sim["daily_dates"],
+                c_sim["daily_net_returns"],
+                adv=600_000_000.0,
+                max_sc=2.0,
+                all_ex_ok=True,
+            )
+            hl_sim = urts.simulate_unified_real_tape_stack(
+                c_panel,
+                urts.UnifiedStackConfig(
+                    profile="LP_10V",
+                    venue_mode=urts.VENUE_MODE_HL_ONLY,
+                    max_coins=100,
+                ),
+                precomputed=c_pre,
+            )
+            _add_sleeve(
+                "crypto_top100_hl_only",
+                "Expanded Top-100 Crypto Perps (Hyperliquid Only)",
+                "unified_real_tape_stack",
+                "CRYPTO_PERPS",
+                True,
+                hl_sim["daily_dates"],
+                hl_sim["daily_net_returns"],
+                adv=220_000_000.0,
+                max_sc=2.0,
+                all_ex_ok=False,  # Replaced by crypto_top150_unified_all_cex in All-Exchanges mode
+            )
+            engines_loaded.append("unified_real_tape_stack")
+        except Exception as exc:
+            load_warnings.append(f"unified_real_tape_stack: {type(exc).__name__}: {exc}")
 
     # 2. Engine #1 — IC Markets MT5 Macro / FX / Metals / Energy / Rates / Indices
     try:

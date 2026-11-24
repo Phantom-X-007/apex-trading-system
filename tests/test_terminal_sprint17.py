@@ -50,19 +50,19 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Institutional v17
 
 
 def test_sprint17_version_sw_and_95_engine_arsenal(server, root, monkeypatch):
-    assert S.VERSION == "17.1.0"
+    assert S.VERSION == "17.2.0"
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "17.1.0"
+    assert code == 200 and json.loads(body)["version"] == "17.2.0"
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v17-1";' in sw
+    assert 'const SHELL = "apex-shell-v17-2";' in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 
     ar = AD.build_arsenal_payload(root=REPO_ROOT, as_of_utc="2026-11-23T00:00:00Z")
     json.dumps(ar, allow_nan=False)
     assert ar["live_order_capable"] is False
-    assert ar["summary"]["total_engines"] == 107
-    assert ar["summary"]["verified_on_disk"] == 107
+    assert ar["summary"]["total_engines"] == 110
+    assert ar["summary"]["verified_on_disk"] == 110
     assert ar["summary"]["pending_merge_count"] == 0
     assert ar["summary"]["total_system_available"] is True
     assert ar["summary"]["wave16_guardrails_available"] is True

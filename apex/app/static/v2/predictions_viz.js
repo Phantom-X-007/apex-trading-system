@@ -869,6 +869,90 @@
         "</div>";
     }
 
+    const grandSnap = (sp.grand_main_stack && typeof sp.grand_main_stack === "object")
+      ? sp.grand_main_stack
+      : ((payload && payload.grand_main_stack && typeof payload.grand_main_stack === "object") ? payload.grand_main_stack : null);
+    let grandHtml = "";
+    if (grandSnap) {
+      const gStatus = String(grandSnap.status || "NOT YET WRITTEN");
+      const gMismatch = gStatus === "SAFETY_CONTRACT_MISMATCH";
+      const gPresent = grandSnap.present === true && gStatus === "ACTIVE";
+      const gIsRealPc = grandSnap.real_historical_market_data === true;
+      const gFm = grandSnap.flagship_metrics && typeof grandSnap.flagship_metrics === "object" ? grandSnap.flagship_metrics : {};
+      const gFa = grandSnap.flagship_accounting && typeof grandSnap.flagship_accounting === "object" ? grandSnap.flagship_accounting : {};
+      const gFt = grandSnap.flagship_telemetry && typeof grandSnap.flagship_telemetry === "object" ? grandSnap.flagship_telemetry : {};
+      const gDr = grandSnap.date_range && typeof grandSnap.date_range === "object" ? grandSnap.date_range : {};
+      const gAb = grandSnap.three_way_stacking_ab_proof && typeof grandSnap.three_way_stacking_ab_proof === "object" ? grandSnap.three_way_stacking_ab_proof : {};
+      const gSv = grandSnap.statistical_validation && typeof grandSnap.statistical_validation === "object" ? grandSnap.statistical_validation : {};
+      const gWf = gSv.purged_walk_forward_oos && typeof gSv.purged_walk_forward_oos === "object" ? gSv.purged_walk_forward_oos : {};
+      const gPbo = gSv.cscv_pbo && typeof gSv.cscv_pbo === "object" ? gSv.cscv_pbo : {};
+      const gLa = gSv.lookahead_invariance && typeof gSv.lookahead_invariance === "object" ? gSv.lookahead_invariance : {};
+      const gPut = grandSnap.svi_put_discipline && typeof grandSnap.svi_put_discipline === "object" ? grandSnap.svi_put_discipline : {};
+      const gOmni = grandSnap.full_system_omnibus_model && typeof grandSnap.full_system_omnibus_model === "object" ? grandSnap.full_system_omnibus_model : null;
+      const gOmniFlag = gOmni && gOmni.flagship_separate_margin && typeof gOmni.flagship_separate_margin === "object" ? gOmni.flagship_separate_margin : null;
+      const gOmniCard = gOmniFlag
+        ? (
+          '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + T.warn + ';min-width:0;">' +
+            '<div style="font-size:10px;text-transform:uppercase;color:' + T.warn + ';font-weight:700;">Full-System Omnibus (Offline Infra Model)</div>' +
+            '<div class="mono" style="font-size:13px;font-weight:750;color:' + (toNum(gOmniFlag.cagr_pct, 0) >= 0 ? T.up : T.down) + ';">' + (toNum(gOmniFlag.cagr_pct, 0) > 0 ? "+" : "") + fmtFixed(gOmniFlag.cagr_pct, 2) + "% CAGR · SR " + fmtFixed(gOmniFlag.sharpe, 2) + "</div>" +
+            '<div class="mono" style="font-size:10px;color:var(--soft,' + T.soft + ');">DD -' + fmtFixed(gOmniFlag.max_drawdown_pct, 2) + "% · ENB " + fmtFixed(gOmniFlag.avg_enb, 2) + " · " + esc(String(gOmni.total_sleeves || 0)) + " slv (+" + esc(String(gOmni.external_infra_sleeves_count || 0)) + " ext)</div>" +
+          "</div>"
+        )
+        : "";
+      const gAbCards = ["live_core_and_w2_3_only", "wave17_omni_only", "grand_all_waves_combined"].map(function (ck) {
+        const row = gAb[ck];
+        if (!row || row.available === false) return "";
+        const isMain = ck === "grand_all_waves_combined";
+        const lbl = isMain ? (gIsRealPc ? "Wave 19 Grand Real-PC" : "Wave 19 Grand Preview") : (ck === "wave17_omni_only" ? "Wave 17 Omni Only" : "Live Core + Wave 2-3");
+        return (
+          '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + (isMain ? T.acid : T.line) + ';min-width:0;">' +
+            '<div style="font-size:10px;text-transform:uppercase;color:' + (isMain ? T.acid : T.muted) + ';font-weight:700;">' + esc(lbl) + "</div>" +
+            '<div class="mono" style="font-size:13px;font-weight:750;color:' + (toNum(row.cagr_pct, 0) >= 0 ? T.up : T.down) + ';">' + (toNum(row.cagr_pct, 0) > 0 ? "+" : "") + fmtFixed(row.cagr_pct, 2) + "% CAGR · SR " + fmtFixed(row.sharpe, 2) + "</div>" +
+            '<div class="mono" style="font-size:10px;color:var(--soft,' + T.soft + ');">DD -' + fmtFixed(row.max_drawdown_pct, 2) + "% · ENB " + fmtFixed(row.avg_enb, 2) + " · " + esc(String(row.eligible_sleeves || 0)) + " slv</div>" +
+          "</div>"
+        );
+      }).join("") + gOmniCard;
+      grandHtml =
+        '<div data-pr="grand-main-stack" data-pr-grand-present="' + (gPresent ? "true" : "false") + '" data-pr-grand-status="' + esc(gStatus) + '" ' +
+        'style="display:flex;flex-direction:column;gap:10px;padding:13px 15px;border-radius:12px;' +
+        'background:var(--raise,' + T.raise + ');border:1px solid ' + (gMismatch ? T.danger : (gPresent ? T.acid : T.edge)) + ';min-width:0;max-width:100%;">' +
+          '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;">' +
+              '<div style="font-size:13.5px;font-weight:750;color:var(--text,' + T.text + ');">' +
+                "Wave 19 Grand All-Waves Combined Main Super-Stack (" + esc(String((grandSnap.engines_loaded || []).length)) + " Engines · " + esc(String(grandSnap.total_sleeves_loaded || 0)) + " Sleeves)" +
+              "</div>" +
+              '<div class="mono" style="font-size:11px;color:' + (gMismatch ? T.danger : 'var(--muted,' + T.muted + ')') + ';overflow-wrap:anywhere;">' +
+                (gMismatch
+                  ? ("FAIL-CLOSED REJECTED: " + esc(grandSnap.state_path || "state/paper/grand_main_stack/grand_main_summary.json") + " failed safety contract verification (SAFETY_CONTRACT_MISMATCH).")
+                  : (gPresent
+                    ? ((gIsRealPc ? "Real PC " : "Offline Preview ") + esc(gDr.start || "--") + " .. " + esc(gDr.end || "--") + " (" + esc(String(gDr.sim_days || 0)) + "d) · Flagship CAGR " +
+                       fmtPctFromDec(gFm.cagr, 2, true) + " · SR " + fmtFixed(gFm.sharpe, 2) + " · MaxDD -" + fmtPctFromDec(gFm.max_drawdown, 2, false) +
+                       " · OOS SR " + fmtFixed(gWf.oos_sharpe, 2) + " · PBO " + fmtFixed(gPbo.pbo, 2) +
+                       " · Lookahead " + (gLa.passed ? "PASS" : "CHECK") + " · SVI Put Borrow $" + esc(gPut.principal_borrowed_usd || "--") +
+                       " · Residual $" + esc(gFa.conservation_residual_usd || "--"))
+                    : ("Path " + esc(grandSnap.state_path || "state/paper/grand_main_stack/grand_main_summary.json") + " · NOT YET WRITTEN on this host (never fabricated)"))) +
+              "</div>" +
+            "</div>" +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+              provenancePillHtml("PAPER_SHADOW_ONLY", T) +
+              '<span class="pill" style="padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;color:' +
+              (gMismatch ? T.danger : (gPresent ? T.acid : T.muted)) + ';background:' + (gMismatch ? T.badBg : (gPresent ? T.okBg : T.mutedBg)) + ';white-space:nowrap;">' +
+                esc(gMismatch ? "SAFETY_CONTRACT_MISMATCH" : (gPresent ? ((gIsRealPc ? "REAL PC · " : "OFFLINE PREVIEW · ") + (gFt.latest_regime || "ACTIVE")) : "NOT YET WRITTEN")) +
+              "</span>" +
+            "</div>" +
+          "</div>" +
+          (gMismatch
+            ? '<div style="padding:8px 10px;border-radius:8px;border:1px solid ' + T.danger + ';background:' + T.badBg + ';font-size:12px;color:' + T.text + ';overflow-wrap:anywhere;">' +
+                "Summary rejected fail-closed because execution_mode or live_order_capable violated PAPER_SHADOW_ONLY invariants." +
+              "</div>"
+            : (gPresent && gAbCards
+              ? '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:8px;">' + gAbCards + "</div>"
+              : '<div style="padding:8px 10px;border-radius:8px;border:1px dashed var(--edge,' + T.edge + ');font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
+                  "Run <code class=\"mono\">python -m apex.fund.apex_grand_combined_main_stack --run --verify</code> to populate Wave 19 real-PC Grand Main Stack telemetry." +
+                "</div>")) +
+        "</div>";
+    }
+
     const omSnap = (sp.omni_market_stack && typeof sp.omni_market_stack === "object")
       ? sp.omni_market_stack
       : ((payload && payload.omni_market_stack && typeof payload.omni_market_stack === "object") ? payload.omni_market_stack : null);
@@ -1043,6 +1127,7 @@
           : "") +
         paperRibbonHtml +
         marathonHtml +
+        grandHtml +
         omniHtml +
       "</section>"
     );

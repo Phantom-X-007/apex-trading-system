@@ -1270,6 +1270,8 @@ def simulate_unified_real_tape_stack(
     prev_pillar_coin_weights: Dict[str, Dict[str, float]] = {p: {} for p in PILLAR_IDS}
     prev_pillar_xvenue_weights: Dict[str, float] = {}
     prev_pillar_hip3_weights: Dict[str, float] = {}
+    prev_unit_pillar_weights: Dict[str, Dict[str, float]] = {p: {} for p in PILLAR_IDS}
+    pillar_unit_net_return_hist: Dict[str, List[float]] = {p: [] for p in PILLAR_IDS}
 
     # Daily histories
     daily_net_returns: List[float] = []
@@ -1870,6 +1872,8 @@ def simulate_unified_real_tape_stack(
             daily_dates.append(panel.dates[t + 1])
             daily_nav_usd.append(format(nav_dec, "f"))
             port_ret_hist.append(0.0)
+            for p_ins in PILLAR_IDS:
+                pillar_unit_net_return_hist[p_ins].append(0.0)
             held_coin_weights = {}
             held_xvenue_weights = {}
             held_hip3_weights = {}
@@ -2051,8 +2055,15 @@ def simulate_unified_real_tape_stack(
         # 7. Realized Per-Pillar Returns & Causal Bandit Update (after t+1)
         # ------------------------------------------------------------------
         for p in PILLAR_IDS:
+            p_unit_cost = 0.0
+            prev_uw = prev_unit_pillar_weights[p]
             if p == "cross_venue_hl_bn_funding":
                 pr = 0.0
+                for c in set(xvenue_targets.keys()) | set(prev_uw.keys()):
+                    dw = abs(xvenue_targets.get(c, 0.0) - prev_uw.get(c, 0.0))
+                    if dw > 1e-9:
+                        p_unit_cost += 2.0 * dw * (_slippage_and_fee_bp_for_rank(ranks.get(c, 40), vspec, cfg.cost_mult) / 10_000.0)
+                prev_unit_pillar_weights[p] = dict(xvenue_targets)
                 for c, w in xvenue_targets.items():
                     hf1 = _safe_float(panel.hl_funding[c][t + 1]) if c in panel.hl_funding else None
                     bf1 = _safe_float(panel.bn_funding[c][t + 1]) if c in panel.bn_funding else None
@@ -2062,6 +2073,11 @@ def simulate_unified_real_tape_stack(
                 p_gross_d = xvenue_pnl_d
             elif p == "hip3_tradfi_gap_real":
                 pr = 0.0
+                for hc in set(hip3_targets.keys()) | set(prev_uw.keys()):
+                    dw = abs(hip3_targets.get(hc, 0.0) - prev_uw.get(hc, 0.0))
+                    if dw > 1e-9:
+                        p_unit_cost += dw * (_slippage_and_fee_bp_for_rank(25, vspec, cfg.cost_mult) / 10_000.0)
+                prev_unit_pillar_weights[p] = dict(hip3_targets)
                 for hc, w in hip3_targets.items():
                     p0 = _safe_float(panel.hip3_close[hc][t])
                     p1 = _safe_float(panel.hip3_close[hc][t + 1])
@@ -2072,13 +2088,20 @@ def simulate_unified_real_tape_stack(
                 p_gross_d = hip3_pnl_d
             else:
                 pr = 0.0
-                for c, w in pillar_coin_targets[p].items():
+                tgt_p = pillar_coin_targets[p]
+                for c in set(tgt_p.keys()) | set(prev_uw.keys()):
+                    dw = abs(tgt_p.get(c, 0.0) - prev_uw.get(c, 0.0))
+                    if dw > 1e-9:
+                        p_unit_cost += dw * (_slippage_and_fee_bp_for_rank(ranks.get(c, 80), vspec, cfg.cost_mult) / 10_000.0)
+                prev_unit_pillar_weights[p] = dict(tgt_p)
+                for c, w in tgt_p.items():
                     r_c = coin_ret_next.get(c, 0.0)
                     f_c = coin_fund_next.get(c, 0.0)
                     pr += w * r_c - w * f_c
                 p_gross_d = _dec_cents(prev_nav_f * gross_scale * p_weights[p] * pr)
 
             pillar_return_hist[p].append(pr)
+            pillar_unit_net_return_hist[p].append(pr - p_unit_cost)
             pillar_gross_pnl_dec[p] += p_gross_d
 
             # Update causal Hedge/EXP3 log-weight using strictly realized day t+1 return
@@ -2248,6 +2271,7 @@ def simulate_unified_real_tape_stack(
             "principal_borrowed_usd": "0.00",
         },
         "pillars": pillar_summary,
+        "pillar_unit_net_returns": {p: [round(x, 8) for x in pillar_unit_net_return_hist[p]] for p in PILLAR_IDS},
         "daily_dates": daily_dates,
         "daily_net_returns": [round(x, 8) for x in daily_net_returns],
         "daily_nav_usd": daily_nav_usd,
@@ -2968,12 +2992,81 @@ def _norm_coin_symbol(raw_name: str) -> str:
     return s
 
 
+def _read_pq_verified_or_snapshot(
+    path: Path,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+) -> Any:
+    """Read Parquet from immutable validated bytes when supplied (zero TOCTOU), verifying CRC32 page checksums."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    raw_bytes: Optional[bytes] = None
+    if validated_file_bytes is not None:
+        raw_bytes = validated_file_bytes.get(path.resolve())
+        if raw_bytes is None:
+            raw_bytes = validated_file_bytes.get(path)
+    if raw_bytes is None:
+        raw_bytes = path.read_bytes()
+    if len(raw_bytes) < 12 or raw_bytes[:4] != b"PAR1" or raw_bytes[-4:] != b"PAR1":
+        raise ValueError(f"parquet_bad_magic:{path.name}")
+    pf = pq.ParquetFile(pa.BufferReader(raw_bytes), page_checksum_verification=True)
+    try:
+        table = pf.read()
+    finally:
+        pf.close()
+    return table.to_pandas()
+
+
+def _iter_dir_parquets_or_snapshot(
+    dir_path: Path,
+    *,
+    is_live: bool,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+) -> List[Path]:
+    """Return sorted Parquet paths, strictly bounded to validated_file_bytes for live dirs when provided."""
+    if is_live and validated_file_bytes is not None:
+        d_res = dir_path.resolve()
+        matched = [
+            p for p in validated_file_bytes.keys()
+            if p.suffix.lower() == ".parquet" and p.parent.resolve() == d_res
+        ]
+        return sorted(matched, key=lambda p: p.name)
+    if not dir_path.exists():
+        return []
+    return sorted(dir_path.glob("*.parquet"))
+
+
+def _normalize_daily_parquet_index(df: Any) -> Any:
+    """Resolve daily UTC DatetimeIndex from df.index or explicit open_time/bar_close_ts_ms columns."""
+    import pandas as pd
+
+    if not isinstance(df.index, pd.RangeIndex):
+        idx = pd.to_datetime(df.index, utc=True)
+        return idx.tz_localize(None).normalize()
+    for col in ("bar_close_ts_ms", "open_time", "timestamp", "time", "date", "ts"):
+        if col in df.columns:
+            ser = df[col]
+            if pd.api.types.is_numeric_dtype(ser):
+                mx = float(ser.dropna().max()) if len(ser.dropna()) else 0.0
+                unit = "ns" if mx >= 1e17 else ("us" if mx >= 1e14 else ("ms" if mx >= 1e11 else "s"))
+                ts = pd.to_datetime(ser, unit=unit, utc=True)
+            else:
+                ts = pd.to_datetime(ser, utc=True)
+            if "close" in col.lower():
+                is_mid = (ts.dt.hour == 0) & (ts.dt.minute == 0) & (ts.dt.second == 0) & (ts.dt.nanosecond == 0)
+                ts = ts.where(~is_mid, ts - pd.Timedelta(days=1))
+            return pd.DatetimeIndex(ts.dt.tz_localize(None).dt.normalize())
+    return pd.to_datetime(df.index, utc=False).normalize()
+
+
 def load_real_market_panel_from_disk(
     root: Path,
     *,
     start_date: str = "2023-06-15",
     end_date: Optional[str] = None,
     candidate_pool_limit: int = 220,
+    hl_only_sources: bool = False,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
 ) -> RealMarketPanel:
     """Ingest REAL multi-year + live PC parquets into a strictly aligned ``RealMarketPanel``.
 
@@ -3006,19 +3099,18 @@ def load_real_market_panel_from_disk(
     hl_live_close: Dict[str, Any] = {}
     hl_live_qvol: Dict[str, Any] = {}
     for hl_dir, is_live in ((base / "hl" / "d1", False), (base / "hl" / "live" / "d1", True)):
-        if not hl_dir.exists():
-            continue
-        for f in sorted(hl_dir.glob("*.parquet")):
+        pq_files = _iter_dir_parquets_or_snapshot(hl_dir, is_live=is_live, validated_file_bytes=validated_file_bytes)
+        for f in pq_files:
             if f.stem.startswith("@"):
                 continue
             coin = _norm_coin_symbol(f.stem)
             if not coin:
                 continue
             try:
-                df = pd.read_parquet(f)
+                df = _read_pq_verified_or_snapshot(f, validated_file_bytes) if is_live else pd.read_parquet(f)
                 if df.empty or "c" not in df.columns:
                     continue
-                idx = pd.to_datetime(df.index, utc=False).normalize()
+                idx = _normalize_daily_parquet_index(df)
                 c_vals = pd.to_numeric(df["c"], errors="coerce")
                 v_vals = pd.to_numeric(df["v"], errors="coerce") if "v" in df.columns else pd.Series(0.0, index=df.index)
                 s_c = pd.Series(c_vals.to_numpy(), index=idx)
@@ -3041,14 +3133,14 @@ def load_real_market_panel_from_disk(
 
     hl_listed: set[str] = set(hl_hist_close.keys()) | set(hl_live_close.keys())
 
-    # 2. Load primary daily close & qvol from universe_ohlcv with immediate end_date slicing
+    # 2. Load primary daily close & qvol from universe_ohlcv (SKIPPED when hl_only_sources=True!)
     close_series: Dict[str, Any] = {}
     qvol_series: Dict[str, Any] = {}
 
     # Deterministic symbol ordering (ZERO file-size / full-file history lookahead!)
     must_keep = {c for pair in CANONICAL_ECOSYSTEM_PAIRS for c in pair} | {"BTC", "ETH", "SOL", "HYPE"}
     u_dir = base / "universe_ohlcv"
-    u_files = sorted(u_dir.glob("*USDT.parquet")) if u_dir.exists() else []
+    u_files = ([] if hl_only_sources else (sorted(u_dir.glob("*USDT.parquet")) if u_dir.exists() else []))
     scored_files: List[Tuple[int, str, Path, str]] = []
     for f in u_files:
         coin = _norm_coin_symbol(f.stem)
@@ -3122,21 +3214,22 @@ def load_real_market_panel_from_disk(
                 out.append(None)
         return tuple(out)
 
-    # 3. Load Binance 8h funding (summed to daily decimal rate)
+    # 3. Load Binance 8h funding (summed to daily decimal rate; SKIPPED when hl_only_sources=True!)
     bn_funding: Dict[str, Tuple[Optional[float], ...]] = {}
     f_raw_dir = base / "funding_raw"
-    for coin in coins:
-        fp = f_raw_dir / f"{coin}USDT.parquet"
-        if fp.exists():
-            try:
-                df = pd.read_parquet(fp)
-                if not df.empty and "rate" in df.columns:
-                    tcol = pd.to_datetime(df["t"], utc=False) if "t" in df.columns else pd.to_datetime(df.index, utc=False)
-                    s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=tcol).dropna()
-                    s_day = s.resample("1D").sum(min_count=1)
-                    bn_funding[coin] = _align_series(s_day)
-            except Exception:
-                pass
+    if not hl_only_sources:
+        for coin in coins:
+            fp = f_raw_dir / f"{coin}USDT.parquet"
+            if fp.exists():
+                try:
+                    df = pd.read_parquet(fp)
+                    if not df.empty and "rate" in df.columns:
+                        tcol = pd.to_datetime(df["t"], utc=False) if "t" in df.columns else pd.to_datetime(df.index, utc=False)
+                        s = pd.Series(pd.to_numeric(df["rate"], errors="coerce").to_numpy(), index=tcol).dropna()
+                        s_day = s.resample("1D").sum(min_count=1)
+                        bn_funding[coin] = _align_series(s_day)
+                except Exception:
+                    pass
 
     # 4. Load Hyperliquid daily funding (stats / 365.0 + carry 1h sum + funding_recent + live/funding)
     hl_f_map: Dict[str, Any] = {}
@@ -3159,19 +3252,22 @@ def load_real_market_panel_from_disk(
             pass
 
     # Merge HL 1h funding & premium sources (higher precedence for recent & live dates)
-    for src_dir, suffix, has_prem in (
-        (base / "hl" / "carry", "_funding.parquet", True),
-        (base / "hl" / "funding_recent", ".parquet", False),
-        (base / "hl" / "live" / "funding", ".parquet", False),
+    for src_dir, suffix, has_prem, is_live_src in (
+        (base / "hl" / "carry", "_funding.parquet", True, False),
+        (base / "hl" / "funding_recent", ".parquet", False, False),
+        (base / "hl" / "live" / "funding", ".parquet", False, True),
     ):
-        if not src_dir.exists():
+        if (not is_live_src or validated_file_bytes is None) and not src_dir.exists():
             continue
         for coin in coins:
             fp = src_dir / f"{coin}{suffix}"
-            if not fp.exists():
+            if is_live_src and validated_file_bytes is not None:
+                if fp.resolve() not in validated_file_bytes and fp not in validated_file_bytes:
+                    continue
+            elif not fp.exists():
                 continue
             try:
-                df = pd.read_parquet(fp)
+                df = _read_pq_verified_or_snapshot(fp, validated_file_bytes) if is_live_src else pd.read_parquet(fp)
                 if df.empty or "rate" not in df.columns:
                     continue
                 idx = pd.to_datetime(df.index, utc=False)
@@ -3189,15 +3285,18 @@ def load_real_market_panel_from_disk(
                 continue
 
     # Merge HL premium_m & live/premium
-    for p_dir in (base / "hl" / "premium_m", base / "hl" / "live" / "premium"):
-        if not p_dir.exists():
+    for p_dir, is_live_p in ((base / "hl" / "premium_m", False), (base / "hl" / "live" / "premium", True)):
+        if (not is_live_p or validated_file_bytes is None) and not p_dir.exists():
             continue
         for coin in coins:
             fp = p_dir / f"{coin}.parquet"
-            if not fp.exists():
+            if is_live_p and validated_file_bytes is not None:
+                if fp.resolve() not in validated_file_bytes and fp not in validated_file_bytes:
+                    continue
+            elif not fp.exists():
                 continue
             try:
-                df = pd.read_parquet(fp)
+                df = _read_pq_verified_or_snapshot(fp, validated_file_bytes) if is_live_p else pd.read_parquet(fp)
                 if df.empty or "p" not in df.columns:
                     continue
                 idx = pd.to_datetime(df.index, utc=False)
@@ -3210,12 +3309,12 @@ def load_real_market_panel_from_disk(
     hl_funding = {c: _align_series(hl_f_map[c]) for c in coins if c in hl_f_map}
     hl_premium = {c: _align_series(hl_p_map[c]) for c in coins if c in hl_p_map}
 
-    # 5. Load real hourly microstructure/session features (data/hourly/features/*.parquet)
+    # 5. Load real hourly microstructure/session features (Binance USDT; SKIPPED when hl_only_sources=True!)
     session_ret_us: Dict[str, Tuple[Optional[float], ...]] = {}
     session_up_frac: Dict[str, Tuple[Optional[float], ...]] = {}
     session_skew: Dict[str, Tuple[Optional[float], ...]] = {}
     hf_dir = base / "hourly" / "features"
-    if hf_dir.exists():
+    if (not hl_only_sources) and hf_dir.exists():
         for coin in coins:
             fp = hf_dir / f"{coin}USDT.parquet"
             if not fp.exists():
@@ -3239,10 +3338,10 @@ def load_real_market_panel_from_disk(
             except Exception:
                 continue
 
-    # 6. Load real ML net signal (data/hl/quant/ml_net_sig.parquet)
+    # 6. Load real ML net signal (Binance USDT-trained; SKIPPED when hl_only_sources=True!)
     ml_score: Dict[str, Tuple[Optional[float], ...]] = {}
     ml_path = base / "hl" / "quant" / "ml_net_sig.parquet"
-    if ml_path.exists():
+    if (not hl_only_sources) and ml_path.exists():
         try:
             df_ml = pd.read_parquet(ml_path)
             idx = pd.to_datetime(df_ml.index, utc=False).normalize()
@@ -3255,12 +3354,12 @@ def load_real_market_panel_from_disk(
         except Exception:
             pass
 
-    # 7. Load real HIP-3 / TradFi equity & commodity perps (binance_tradfi + hl/xyz/d1)
+    # 7. Load real HIP-3 / TradFi equity & commodity perps (hl/xyz/d1 always; binance_tradfi SKIPPED when hl_only_sources=True!)
     #    Slice strictly <= end_ts BEFORE admission and keep every symbol with >= 1 valid bar
     #    (ZERO 20-row future count gate; min history is enforced causally bar-by-bar in simulator!)
     hip3_raw_map: Dict[str, Any] = {}
     tf_dir = base / "binance_tradfi"
-    if tf_dir.exists():
+    if (not hl_only_sources) and tf_dir.exists():
         for fp in sorted(tf_dir.glob("*.parquet")):
             try:
                 df = pd.read_parquet(fp, columns=["close"])
@@ -3292,8 +3391,10 @@ def load_real_market_panel_from_disk(
     hip3_coins = tuple(sorted(hip3_raw_map.keys()))
     hip3_close = {c: _align_series(hip3_raw_map[c]) for c in hip3_coins}
 
-    # 8. Load real Binance BVOL implied volatility (percentage points / 100.0 -> decimal IV)
+    # 8. Load real Binance BVOL implied volatility (SKIPPED when hl_only_sources=True!)
     def _load_bvol(sym: str) -> Tuple[Optional[float], ...]:
+        if hl_only_sources:
+            return tuple(None for _ in range(len(date_index)))
         bp = base / "binance_bvol" / f"{sym}.parquet"
         if not bp.exists():
             return tuple(None for _ in range(len(date_index)))
