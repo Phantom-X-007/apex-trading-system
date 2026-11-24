@@ -401,6 +401,10 @@ process.stdout.write(JSON.stringify({
     assert "7 of 12 green" in out["wizardHtml"]
     assert "gl-wizard" in out["wizardHtml"]
     assert "Step 1" in out["wizardHtml"] and "Step 5" in out["wizardHtml"]
+    assert "scripts/mainnet_run.ps1.template" in out["wizardHtml"]
+    assert "Copy run.ps1.template" not in out["wizardHtml"]
+    assert "Copy <code>run.ps1.template</code>" not in out["wizardHtml"]
+    assert "named trade-only API wallet" in out["wizardHtml"]
 
     assert "NEW ACCOUNT SETUP" in out["topSetupTitle"]
     assert "WAVE 20" in out["topW20Title"]
