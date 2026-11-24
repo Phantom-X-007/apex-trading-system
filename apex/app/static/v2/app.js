@@ -590,12 +590,14 @@ function drawChrome(R) {
 function goLivePill() {
   if (VIEWER) return "";
   const dk = D("/api/desk"), mn = D("/api/mainnet");
-  const armed = Boolean((dk && dk.mainnet_armed) || (mn && mn.armed));
+  const armed = (mn && typeof mn === "object" && Object.prototype.hasOwnProperty.call(mn, "armed"))
+    ? Boolean(mn.armed)
+    : Boolean(dk && dk.mainnet_armed);
   if (armed) return `<a class="top-golive armed" href="#/treasury/golive" title="Mainnet is ARMED with real capital. Open Go live to review or disarm.">LIVE ARMED</a>`;
   const rd = (dk && dk.mainnet_readiness) || null;
   const mnItems = mn && mn.readiness && Array.isArray(mn.readiness.items) ? mn.readiness.items : null;
-  const green = rd && isNum(rd.green) ? rd.green : (mnItems ? mnItems.filter((i) => i && i.ok).length : null);
-  const total = rd && isNum(rd.total) ? rd.total : (mnItems ? mnItems.length : null);
+  const green = mnItems ? mnItems.filter((i) => i && i.ok).length : (rd && isNum(rd.green) ? rd.green : null);
+  const total = mnItems ? mnItems.length : (rd && isNum(rd.total) ? rd.total : null);
   if (isNum(green) && isNum(total) && total > 0) {
     const readyToArm = green >= total - 1;
     const cls = readyToArm ? "ok" : "warn";
@@ -3000,9 +3002,15 @@ function goliveHtml() {
     { n: 4, done: okOf("limits") && okOf("approved") && okOf("clock") && okOf("testnet"), title: "Safety rails & shares", detail: `${okOf("limits") ? "$5,000 cap + 10% DD / 3% day stops locked" : "Verify capital cap"} · ${okOf("approved") ? "shares approved" : "approve shares below"}.` },
     { n: 5, done: !!m.armed, title: m.armed ? "Mainnet armed" : "Arm when ready", detail: m.armed ? `Armed since ${when(m.armed.at)} at ${usd(m.armed.cap_usd)}.` : `Locked until all checks are green, then type ${m.arm_phrase || "ARM MAINNET"}.` },
   ];
+  const checked = items.length > 0;
   const firstOpen = steps.find((st) => !st.done);
   const remainingOwner = items.filter((i) => !i.ok && i.key !== "armed").length;
-  const wizardHtml = `<section class="card full" data-gl-wizard="1"><h2>New Account Launch Checklist <span class="aside">${m.armed ? pill("LIVE ARMED", "bad") : pill(remainingOwner === 0 ? "READY TO ARM" : `${green} of ${items.length || 12} green · ${remainingOwner} step${remainingOwner === 1 ? "" : "s"} left`, remainingOwner === 0 ? "ok" : "warn")}</span></h2>
+  const wizardPill = m.armed
+    ? pill("LIVE ARMED", "bad")
+    : (!checked
+      ? pill("NOT CHECKED YET", "warn")
+      : pill(remainingOwner === 0 ? "READY TO ARM" : `${green} of ${items.length} green · ${remainingOwner} step${remainingOwner === 1 ? "" : "s"} left`, remainingOwner === 0 ? "ok" : "warn"));
+  const wizardHtml = `<section class="card full" data-gl-wizard="1"><h2>New Account Launch Checklist <span class="aside">${wizardPill}</span></h2>
     <div class="gl-wizard">${steps.map((st) => {
       const cls = st.done ? "done" : (firstOpen && firstOpen.n === st.n ? "next" : "");
       return `<div class="gl-step ${cls}"><div class="gl-step-num"><span>Step ${st.n}</span><span>${st.done ? "DONE" : (cls === "next" ? "NEXT" : "WAIT")}</span></div><b>${esc(st.title)}</b><span class="small soft">${esc(st.detail)}</span></div>`;

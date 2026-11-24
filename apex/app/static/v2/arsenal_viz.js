@@ -2339,6 +2339,12 @@
         "</div>"
       : "";
 
+    const isW20 = String(gm.engine_version || "").indexOf("20.") === 0 || (w20 && !!w20.wave20_uncapped_flagship);
+    const isRealPc = gm.real_historical_market_data === true;
+    const secHeading = (isW20 ? "Section B0 — Wave 20 Uncapped " : "Section B0 — Wave 19 ") +
+      "Grand All-Waves Combined Main Super-Stack (" + (isRealPc ? "Real-PC Historical Data" : "Offline Preview Fixture") + ")";
+    const flagKpiLbl = isW20 ? "Wave 20 Flagship (Sep. Margin)" : "Wave 19 Flagship (Sep. Margin)";
+
     return (
       '<section class="card ar-section" data-ar-section="wave20-grand-main" style="min-width:0;max-width:100%;box-sizing:border-box;' +
       'padding:18px 20px;border-radius:14px;background:var(--card,' + T.card + ');border:1px solid var(--accent,' + T.accent + ');' +
@@ -2346,16 +2352,17 @@
         '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
           '<div style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
             '<h2 style="margin:0;font-size:16px;font-weight:750;color:var(--text,' + T.text + ');">' +
-              "Section B0 — Wave 20 Uncapped Grand All-Waves Combined Main Super-Stack (Real-PC Verified)" +
+              esc(secHeading) +
             "</h2>" +
             '<div class="mono" style="font-size:12px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
               esc(String(dr.start || "--")) + " to " + esc(String(dr.end || "--")) +
-              " (" + fmtInt(dr.days) + " real days · " + fmtInt(gm.total_sleeves_loaded) + " sleeves · " +
+              " (" + fmtInt(dr.days || dr.sim_days) + (isRealPc ? " real days" : " fixture days") + " · " + fmtInt(gm.total_sleeves_loaded) + " sleeves · " +
               "Active Diamonds " + fmtInt(hyg.active_diamonds) + " · Quarantined Bleeders " + fmtInt(hyg.causally_quarantined_bleeders) +
               " · Residual $" + esc(fa.conservation_residual_usd || "0.00") + ")" +
             "</div>" +
           "</div>" +
           '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+            pill(isRealPc ? "REAL-PC DATA" : "OFFLINE PREVIEW", isRealPc ? "ok" : "warn", T) +
             pill(la.passed === true ? "LOOKAHEAD PASS" : "LOOKAHEAD CHECK", la.passed === true ? "ok" : "warn", T) +
             pill("14/28/38 CAPS · <=80% VENUE MARGIN", "info", T) +
             pill("PAPER_SHADOW_ONLY · ZERO LIVE ORDERS", "warn", T) +
@@ -2364,7 +2371,7 @@
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:10px;width:100%;">' +
           kpiTile(
             "w20_flagship",
-            "Wave 20 Flagship (Sep. Margin)",
+            flagKpiLbl,
             fmtPct(fm.cagr, 2, true) + " · SR " + fmtNum(fm.sharpe, 2),
             "End " + fmtUsd(fa.ending_nav_usd, false) + " · DD -" + fmtPct(fm.max_drawdown, 2, false) + " · ENB " + fmtNum(ft.avg_enb, 2),
             "var(--up," + T.up + ")",

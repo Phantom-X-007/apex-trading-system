@@ -920,17 +920,19 @@
           "</div>"
         )
         : "";
+      const gIsW20 = String(grandSnap.engine_version || "").indexOf("20.") === 0 || !!(gW20 && gW20.wave20_uncapped_flagship);
       const gHygieneLine = gHyg && toNum(gHyg.total_sleeves, 0) > 0
         ? ('<div class="mono" style="font-size:11px;color:var(--soft,' + T.soft + ');">Sleeve Hygiene: <b style="color:' + T.up + ';">' + esc(String(gHyg.active_diamonds || 0)) + ' Active Diamonds</b> · ' +
            esc(String(gHyg.active_diversifiers || 0)) + " Diversifiers · " +
            esc(String(gHyg.causally_standby_marginal || 0)) + " Standby · " +
-           '<span style="color:' + T.warn + ';">' + esc(String(gHyg.causally_quarantined_bleeders || 0)) + " Causally Quarantined Bleeders</span> (auto-zeroed by quality gate)</div>")
+           '<span style="color:' + T.warn + ';">' + esc(String(gHyg.causally_quarantined_bleeders || 0)) + " Causally Quarantined Bleeders</span> (0% weight, $0 P&amp;L)</div>")
         : "";
       const gAbCards = ["live_core_and_w2_3_only", "wave17_omni_only", "grand_all_waves_combined"].map(function (ck) {
         const row = gAb[ck];
         if (!row || row.available === false) return "";
         const isMain = ck === "grand_all_waves_combined";
-        const lbl = isMain ? (gIsRealPc ? "Wave 20 Grand Real-PC" : "Wave 20 Grand Preview") : (ck === "wave17_omni_only" ? "Wave 17 Omni Only" : "Live Core + Wave 2-3");
+        const waveLbl = gIsW20 ? "Wave 20" : "Wave 19";
+        const lbl = isMain ? (gIsRealPc ? (waveLbl + " Grand Real-PC") : (waveLbl + " Grand Preview")) : (ck === "wave17_omni_only" ? "Wave 17 Omni Only" : "Live Core + Wave 2-3");
         return (
           '<div style="padding:8px 10px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid ' + (isMain ? T.acid : T.line) + ';min-width:0;">' +
             '<div style="font-size:10px;text-transform:uppercase;color:' + (isMain ? T.acid : T.muted) + ';font-weight:700;">' + esc(lbl) + "</div>" +
@@ -946,7 +948,8 @@
           '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
             '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;">' +
               '<div style="font-size:13.5px;font-weight:750;color:var(--text,' + T.text + ');">' +
-                "Wave 20 Uncapped Grand All-Waves Combined Main Super-Stack (" + esc(String((grandSnap.engines_loaded || []).length)) + " Engines · " + esc(String(grandSnap.total_sleeves_loaded || 0)) + " Sleeves)" +
+                (gPresent ? (gIsW20 ? "Wave 20 Uncapped " : "Wave 19 ") : "Wave 20 Uncapped ") +
+                "Grand All-Waves Combined Main Super-Stack (" + esc(String((grandSnap.engines_loaded || []).length)) + " Engines · " + esc(String(grandSnap.total_sleeves_loaded || 0)) + " Sleeves)" +
               "</div>" +
               '<div class="mono" style="font-size:11px;color:' + (gMismatch ? T.danger : 'var(--muted,' + T.muted + ')') + ';overflow-wrap:anywhere;">' +
                 (gMismatch

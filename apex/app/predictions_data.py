@@ -829,6 +829,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -906,6 +907,7 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA"),
         "live_order_capable": False,
@@ -944,6 +946,7 @@ def _load_specialist_matrix_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
@@ -965,6 +968,7 @@ def _load_specialist_matrix_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "fee_schedule_verified": False,
@@ -1031,6 +1035,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -1089,6 +1094,7 @@ def _load_omni_market_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": str(doc.get("provenance_tier") or "PAPER_SHADOW_ONLY_OMNI_REAL_DATA"),
         "live_order_capable": False,
@@ -1119,6 +1125,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -1140,6 +1147,7 @@ def _load_unified_real_stack_snapshot(root: Path) -> Dict[str, Any]:
     return {
         "present": True,
         "status": "ACTIVE",
+        "engine_version": str(doc.get("engine_version") or ""),
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
@@ -1204,6 +1212,7 @@ def _load_paper_marathon_snapshot(root: Path) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "present": False,
         "status": "NOT YET WRITTEN",
+        "engine_version": "",
         "execution_mode": PROVENANCE_STACK_SHADOW,
         "provenance": PROVENANCE_LIVE,
         "live_order_capable": False,

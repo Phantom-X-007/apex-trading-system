@@ -542,3 +542,233 @@ process.stdout.write(JSON.stringify({
     assert "Pure Hyperliquid-Only (Zero Binance)" in out["predHtml"]
     assert "21 Active Diamonds" in out["predHtml"]
     assert "36 Causally Quarantined Bleeders" in out["predHtml"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Codex Round-1 Sign-Off Regression Tests (All 5 Findings Locked Closed)
+# ---------------------------------------------------------------------------
+def test_codex_r1_collateral_quantizer_and_zero_demand_bounds():
+    """Finding 1: Quantizer never exceeds cap (0.750000 max) and zero-demand enforces [floor, cap]."""
+    hl_sleeve = GM.GrandSleeveSeries(
+        sleeve_id="hl_only_test",
+        label="HL Test",
+        engine_id="hl_test",
+        wave_cohort="LIVE_CORE",
+        pillar="LIVE_CORE_EARLY_NOV",
+        hl_only_eligible=True,
+        daily_returns=(0.001,) * 10,
+        venue_split=(("hyperliquid_perp", 1.0),),
+    )
+    smap = {"hl_only_test": hl_sleeve}
+    floors = {vb: 0.005 for vb in GM.VENUE_BUCKETS}
+    caps = {vb: 0.75 for vb in GM.VENUE_BUCKETS}
+
+    # All target demand on HL -> quantized share must stay <= 0.750000 and sum to exact 1.000000
+    raw_sh, _ = GM._rebalance_venue_collateral_causal(
+        {"hl_only_test": 1.0},
+        smap,
+        GM.DEFAULT_VENUE_COLLATERAL_SHARES,
+        min_idle_floor=0.005,
+        max_venue_share=0.75,
+        demand_blend=0.80,
+    )
+    q_sh = GM._quantize_shares_sum_one(raw_sh, floors=floors, caps=caps)
+    assert round(sum(q_sh.values()), 6) == 1.0
+    assert max(q_sh.values()) <= 0.75 + 1e-12
+    assert min(q_sh.values()) >= 0.005 - 1e-12
+
+    # Zero demand with 100/0 starting split must project into [0.005, 0.75] (never leave zeros)
+    skewed_start = {vb: (1.0 if vb == "hyperliquid_perp" else 0.0) for vb in GM.VENUE_BUCKETS}
+    zero_sh, shifted = GM._rebalance_venue_collateral_causal(
+        {},
+        smap,
+        skewed_start,
+        min_idle_floor=0.005,
+        max_venue_share=0.75,
+    )
+    q_zero = GM._quantize_shares_sum_one(zero_sh, floors=floors, caps=caps)
+    assert shifted > 0.0
+    assert round(sum(q_zero.values()), 6) == 1.0
+    assert max(q_zero.values()) <= 0.75 + 1e-12
+    assert min(q_zero.values()) >= 0.005 - 1e-12
+
+
+def test_codex_r1_paxg_gap_no_multi_day_return_and_validated_bytes_after_unlink(tmp_path):
+    """Finding 2: Missing PAXG candle never books a 2-day jump, and validated bytes survive file removal."""
+    d1_dir = tmp_path / "data" / "hl" / "d1"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+    base = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    rows = []
+    dates = []
+    px = 2600.0
+    gap_idx = 72  # drop 1 daily candle in the active window
+    gap_next_date = (base + timedelta(days=gap_idx + 1)).strftime("%Y-%m-%d")
+    for i in range(90):
+        dt = base + timedelta(days=i)
+        dates.append(dt.strftime("%Y-%m-%d"))
+        px *= 1.01
+        if i == gap_idx:
+            continue
+        rows.append({
+            "timestamp": dt,
+            "open": px * 0.999,
+            "high": px * 1.002,
+            "low": px * 0.998,
+            "close": px,
+            "volume": 1000.0,
+        })
+    paxg_p = d1_dir / "PAXG.parquet"
+    pd.DataFrame(rows).to_parquet(paxg_p, index=False)
+    validated = {paxg_p.resolve(): paxg_p.read_bytes()}
+    # Remove file from disk after validation -> loader must still read from validated bytes!
+    paxg_p.unlink()
+
+    closed_cutoff = datetime(2026, 4, 2, 0, 0, tzinfo=timezone.utc).timestamp()
+    unclosed_flag = [False]
+    results, _ = GM._load_live_core_early_nov_sleeves(
+        tmp_path,
+        tuple(dates),
+        now_ts=closed_cutoff,
+        unclosed_flag=unclosed_flag,
+        validated_file_bytes=validated,
+    )
+    paxg_rows = [r for r in results if r[0] == "hl_native_paxg_gold_trend"]
+    assert len(paxg_rows) == 1
+    sl_dates, sl_rets = paxg_rows[0][4], paxg_rows[0][5]
+    # Reopening day immediately after dropped candle MUST NOT book a 2-day return!
+    assert gap_next_date not in sl_dates
+    assert unclosed_flag[0] is False
+
+
+def test_codex_r1_w19_ablation_uses_legacy_50_50_blend_and_quarantined_zero_pnl():
+    """Findings 3 & 5b: Wave 19 ablation uses exact 0.50 collateral blend; quarantined bleeders have $0.00 P&L."""
+    panel = GM.build_grand_fixture_panel(n_days=260)
+    summary = GM.run_complete_grand_main_study(
+        panel,
+        starting_capital_usd=Decimal("200000.00"),
+        run_lookahead_proof=False,
+        include_full_system_omnibus=False,
+    )
+    # Direct Wave 19 legacy simulation with 0.50 blend must match ablation baseline to the cent
+    direct_w19 = GM.simulate_grand_main_stack(
+        panel,
+        GM.GrandMainStackConfig(
+            profile="DYNAMIC_RATCHET",
+            venue_mode=GM.VENUE_MODE_SEPARATE,
+            starting_capital_usd=Decimal("200000.00"),
+            use_bandit_router=True,
+            rebal_cadence_days=7,
+            rebal_deadband=0.20,
+            collateral_min_idle_floor=0.04,
+            collateral_max_venue_share=0.42,
+            collateral_demand_blend=0.50,
+        ),
+    )
+    assert (
+        summary["wave20_profit_uncapping_ablation"]["wave19_legacy_constrained"]["ending_nav_usd"]
+        == direct_w19["decimal_nav_accounting"]["ending_nav_usd"]
+    )
+
+    # Every CAUSALLY_QUARANTINED_BLEEDER must genuinely have 0 weight and $0.00 realized P&L
+    for sdata in summary["flagship_grand_stack"]["sleeves"].values():
+        if sdata["pruning_status"] == "CAUSALLY_QUARANTINED_BLEEDER":
+            assert float(sdata["avg_weight"]) == 0.0
+            assert Decimal(str(sdata["pnl_contribution_usd"])) == Decimal("0.00")
+
+
+def test_codex_r1_golive_stale_desk_and_unchecked_wizard_plus_honest_w19_offline_labels(tmp_path):
+    """Findings 4 & 5a: Authoritative /api/mainnet armed:null beats stale desk, unchecked wizard says NOT CHECKED YET,
+    and Wave 19 offline preview never renders as Wave 20 or Real-PC Verified."""
+    vm_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const bundle = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const appCode = fs.readFileSync(bundle.appJs, "utf8");
+const arCode = fs.readFileSync(bundle.arsenalJs, "utf8");
+const prCode = fs.readFileSync(bundle.predictionsJs, "utf8");
+
+const els = new Map();
+function makeEl(id) {
+  return {
+    id: id || "", value: "", content: "", innerHTML: "", textContent: "",
+    open: false, hidden: false, dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    addEventListener() {}, removeEventListener() {},
+    setAttribute() {}, removeAttribute() {},
+    getAttribute(k) { return k === "content" ? this.content : null; },
+    appendChild() {}, querySelector: (s) => getEl(s), querySelectorAll: () => [],
+    focus() {}, close() {}, showModal() {},
+  };
+}
+function getEl(sel) { if (!els.has(sel)) els.set(sel, makeEl(sel)); return els.get(sel); }
+getEl('meta[name="apex-role"]').content = "owner";
+const loc = { hash: "#/home/cockpit", pathname: "/v2/", search: "", origin: "http://127.0.0.1:8787", protocol: "http:" };
+const sb = {
+  window: { location: loc, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), navigator: {}, history: { replaceState() {}, pushState() {} }, innerWidth: 1280 },
+  document: { documentElement: makeEl("html"), body: makeEl("body"), getElementById: (id) => getEl("#" + id), querySelector: (sel) => getEl(sel), querySelectorAll: () => [], addEventListener() {}, createElement: (tag) => makeEl(tag) },
+  location: loc, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  navigator: { clipboard: { writeText: () => Promise.resolve() } },
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve("") }),
+  setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
+  URLSearchParams, console,
+};
+sb.window.document = sb.document;
+sb.window.localStorage = sb.localStorage;
+sb.globalThis = sb;
+vm.createContext(sb);
+vm.runInContext(appCode + '\nglobalThis.__app = { goLivePill, goliveHtml, DATA, keyOf };', sb, { filename: "app.js" });
+
+// Stale /api/desk says mainnet_armed:true while authoritative /api/mainnet says armed:null + readiness:{}
+sb.__app.DATA[sb.__app.keyOf("/api/desk")] = { body: { mainnet_armed: true }, at: Date.now() - 60000 };
+sb.__app.DATA[sb.__app.keyOf("/api/mainnet")] = { body: { armed: null, readiness: {}, config: { cap_usd: 5000, max_dd: 0.1, max_day: 0.03 } }, at: Date.now() };
+const staleDeskPill = sb.__app.goLivePill();
+const uncheckedWizard = sb.__app.goliveHtml();
+
+// Wave 19 offline fixture payload in Arsenal & Predictions
+const sb2 = { window: {}, globalThis: {}, console };
+sb2.window = sb2; sb2.globalThis = sb2;
+vm.createContext(sb2);
+vm.runInContext(arCode, sb2, { filename: "arsenal_viz.js" });
+vm.runInContext(prCode, sb2, { filename: "predictions_viz.js" });
+
+const w19ArHtml = sb2.ApexArsenal.renderArsenalView({
+  summary: {}, proven_core: { stacks: [], strategies: [] }, frontier_catalog: [],
+  grand_main_stack: {
+    available: true, engine_version: "19.0.0", real_historical_market_data: false,
+    total_sleeves_loaded: 12, date_range: { start: "2025-01-01", end: "2025-09-01", days: 240 },
+    flagship_metrics: { cagr: 0.12, sharpe: 1.1, max_drawdown: 0.08 },
+    flagship_telemetry: { avg_enb: 3.1 }, flagship_accounting: { ending_nav_usd: "224000.00", conservation_residual_usd: "0.00" },
+  },
+}, {});
+
+const w19PrHtml = sb2.ApexPredictions.renderPredictionsView({
+  stack_performance: {
+    stacks: [],
+    grand_main_stack: {
+      present: true, status: "ACTIVE", engine_version: "19.0.0", real_historical_market_data: false,
+      engines_loaded: ["fixture"], total_sleeves_loaded: 12,
+      date_range: { start: "2025-01-01", end: "2025-09-01", sim_days: 240 },
+      flagship_metrics: { cagr: 0.12, sharpe: 1.1, max_drawdown: 0.08 },
+      flagship_telemetry: { avg_enb: 3.1 }, flagship_accounting: { ending_nav_usd: "224000.00", conservation_residual_usd: "0.00" },
+      three_way_stacking_ab_proof: { grand_all_waves_combined: { cagr_pct: 12.0, sharpe: 1.1, max_drawdown_pct: 8.0, avg_enb: 3.1, eligible_sleeves: 12 } },
+    },
+  },
+}, {});
+
+process.stdout.write(JSON.stringify({ staleDeskPill, uncheckedWizard, w19ArHtml, w19PrHtml }));
+"""
+    out = _run_node(
+        vm_script,
+        tmp_path,
+        payload={"appJs": str(APP_JS), "arsenalJs": str(ARSENAL_JS), "predictionsJs": str(PREDICTIONS_JS)},
+    )
+    assert "LIVE ARMED" not in out["staleDeskPill"]
+    assert "READY TO ARM" not in out["uncheckedWizard"]
+    assert "NOT CHECKED YET" in out["uncheckedWizard"]
+    assert "Wave 19 Grand All-Waves Combined Main Super-Stack (Offline Preview Fixture)" in out["w19ArHtml"]
+    assert "Real-PC Verified" not in out["w19ArHtml"]
+    assert "Wave 20" not in out["w19ArHtml"]
+    assert "Wave 19 Grand All-Waves Combined Main Super-Stack" in out["w19PrHtml"]
+    assert "Wave 19 Grand Preview" in out["w19PrHtml"]
+    assert "Wave 20" not in out["w19PrHtml"]
