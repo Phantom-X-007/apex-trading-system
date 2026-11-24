@@ -3038,6 +3038,31 @@ def run_complete_grand_main_study(
 # ---------------------------------------------------------------------------
 # Hash-Chained Tamper-Evident Persistence (Strictly Under state/paper/)
 # ---------------------------------------------------------------------------
+def _strict_json_no_dup_pairs(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate_json_key:{k}")
+        out[k] = v
+    return out
+
+
+def _reject_json_nonfinite_constant(token: str) -> Any:
+    raise ValueError(f"non_rfc8259_json_constant:{token}")
+
+
+def loads_strict_json_object(raw_text: str) -> Dict[str, Any]:
+    """Parse strict RFC-8259 JSON object rejecting duplicate keys and NaN/Infinity constants."""
+    obj = json.loads(
+        raw_text,
+        object_pairs_hook=_strict_json_no_dup_pairs,
+        parse_constant=_reject_json_nonfinite_constant,
+    )
+    if not isinstance(obj, dict):
+        raise ValueError("json_root_not_object")
+    return obj
+
+
 def compute_grand_summary_content_sha256(doc: Mapping[str, Any]) -> str:
     """Compute canonical SHA-256 over the full summary payload excluding digest/checkpoint wrappers."""
     body = {k: v for k, v in doc.items() if k not in ("summary_sha256", "ledger_checkpoint")}
@@ -3071,7 +3096,10 @@ def verify_grand_summary_integrity(
         lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if not lines:
             return False, "ledger_empty"
-        last_entry = json.loads(lines[-1])
+        try:
+            last_entry = loads_strict_json_object(lines[-1])
+        except Exception as exc_l:
+            return False, f"ledger_json_error:{exc_l}"
         if str(last_entry.get("summary_sha256") or "") != str(doc.get("summary_sha256") or ""):
             return False, "ledger_summary_sha_mismatch"
         if last_entry.get("content_sha256") is not None and str(last_entry.get("content_sha256")) != actual_sha:
@@ -3115,7 +3143,7 @@ def persist_grand_main_artifacts(
         prev_summary_text = summary_path.read_text(encoding="utf-8") if had_summary else None
         if had_summary and prev_summary_text is not None:
             try:
-                existing_snap = json.loads(prev_summary_text)
+                existing_snap = loads_strict_json_object(prev_summary_text)
             except Exception as exc_s:
                 raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing grand summary invalid JSON ({exc_s})") from exc_s
             if not isinstance(existing_snap, Mapping):
@@ -3233,7 +3261,7 @@ def verify_grand_main_ledger(ledger_path: Path) -> Dict[str, Any]:
     prev = "0" * 64
     for idx, line in enumerate(lines):
         try:
-            obj = json.loads(line)
+            obj = loads_strict_json_object(line)
         except Exception as exc:
             return {"valid": False, "entries": idx, "head_sha256": prev, "error": f"json_error:{exc}"}
         if obj.get("seq") != idx or obj.get("prev_sha256") != prev:
@@ -3529,11 +3557,16 @@ def _parse_scalar_ts_utc_close_and_date(
             return _parse_scalar_ts_utc_close_and_date(int(s), is_daily=is_daily, col_name=col_name)
         if len(s) >= 10 and s[4] == "-" and s[7] == "-":
             try:
-                iso = s.replace("Z", "+00:00")
+                iso = (s[:-1] + "+00:00") if s.endswith(("Z", "z")) else s
                 extra_ns = 0
                 iso_parse = iso
-                if "." in iso:
-                    head, rest = iso.split(".", 1)
+                sep_pos = -1
+                for idx_s, ch_s in enumerate(iso):
+                    if ch_s in (".", ","):
+                        sep_pos = idx_s
+                        break
+                if sep_pos >= 0:
+                    head, rest = iso[:sep_pos], iso[sep_pos + 1:]
                     idx_end = 0
                     for idx_ch, ch in enumerate(rest):
                         if ch.isdigit():
@@ -3557,7 +3590,7 @@ def _parse_scalar_ts_utc_close_and_date(
                     else:
                         dt_i = dt_i.astimezone(timezone.utc)
                 delta = dt_i - _EPOCH_UTC
-                t_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + extra_ns
+                t_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + (delta.microseconds * 1_000) + extra_ns
             except ValueError:
                 t_ns = None
         if t_ns is None:
@@ -3772,16 +3805,96 @@ def _load_live_core_early_nov_sleeves(
                         unclosed_flag[0] = True
         if s_c is not None and len(s_c) > 0:
             hl_close[coin] = s_c
-        # Real HL funding
+        # Real HL funding (strictly validate event timestamps, now_ts cutoff, arrival/received_at bounds, and finite non-bool rates!)
         fp = root_p / "data" / "hl" / "live" / "funding" / f"{coin}.parquet"
         if _can_read_parquet(fp, validated_file_bytes):
             try:
                 fdf = _read_parquet_verified(fp, validated_file_bytes)
                 fcol = next((c for c in ("fundingRate", "funding", "rate", "r") if c in fdf.columns), None)
                 if fcol:
-                    fidx = pd.to_datetime(fdf.index).tz_localize(None).normalize()
-                    fser = pd.Series(pd.to_numeric(fdf[fcol], errors="coerce").to_numpy(dtype=float), index=fidx)
-                    hl_fund[coin] = fser.groupby(fser.index).sum().sort_index()
+                    f_raw_ser = fdf[fcol]
+                    if pd.api.types.is_bool_dtype(f_raw_ser):
+                        if unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                    else:
+                        n_f = len(fdf)
+                        now_ns_f: Optional[int] = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
+                        ev_min_ns: List[Optional[int]] = [None] * n_f
+                        ev_max_ns: List[Optional[int]] = [None] * n_f
+                        f_arr_min_ns: List[Optional[int]] = [None] * n_f
+                        f_arr_max_ns: List[Optional[int]] = [None] * n_f
+                        f_row_bad: List[bool] = [False] * n_f
+                        if not isinstance(fdf.index, pd.RangeIndex):
+                            for i_f, iv in enumerate(fdf.index):
+                                if iv is None or pd.isna(iv):
+                                    f_row_bad[i_f] = True
+                                    continue
+                                c_ns, _, _ = _parse_scalar_ts_utc_close_and_date(iv, is_daily=False, col_name="timestamp")
+                                if c_ns is None:
+                                    f_row_bad[i_f] = True
+                                else:
+                                    ev_min_ns[i_f] = c_ns
+                                    ev_max_ns[i_f] = c_ns
+                        _F_TS_COLS = frozenset({
+                            "open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "bar_close_ts", "event_ts_ms",
+                            "arrival_ts_ms", "arrival_ts", "received_ts_ms", "received_ts", "received_at", "ingested_ts_ms", "ingested_ts",
+                        })
+                        for tcol in fdf.columns:
+                            tcol_l = str(tcol).strip().lower()
+                            if tcol_l not in _F_TS_COLS:
+                                continue
+                            is_arr_f = ("arrival" in tcol_l) or ("received" in tcol_l) or ("ingested" in tcol_l)
+                            for i_f, fv in enumerate(fdf[tcol].tolist()):
+                                if fv is None or pd.isna(fv):
+                                    f_row_bad[i_f] = True
+                                    continue
+                                c_ns, _, _ = _parse_scalar_ts_utc_close_and_date(fv, is_daily=False, col_name=tcol_l)
+                                if c_ns is None:
+                                    f_row_bad[i_f] = True
+                                elif is_arr_f:
+                                    if f_arr_min_ns[i_f] is None or c_ns < f_arr_min_ns[i_f]:
+                                        f_arr_min_ns[i_f] = c_ns
+                                    if f_arr_max_ns[i_f] is None or c_ns > f_arr_max_ns[i_f]:
+                                        f_arr_max_ns[i_f] = c_ns
+                                else:
+                                    if ev_min_ns[i_f] is None or c_ns < ev_min_ns[i_f]:
+                                        ev_min_ns[i_f] = c_ns
+                                    if ev_max_ns[i_f] is None or c_ns > ev_max_ns[i_f]:
+                                        ev_max_ns[i_f] = c_ns
+                        f_raw_list = f_raw_ser.tolist()
+                        f_num = pd.to_numeric(f_raw_ser, errors="coerce").to_numpy(dtype=float)
+                        kept_f_ns: List[int] = []
+                        kept_f_vals: List[float] = []
+                        saw_bad_f = False
+                        for i_f in range(n_f):
+                            if isinstance(f_raw_list[i_f], bool) or not math.isfinite(f_num[i_f]):
+                                saw_bad_f = True
+                                continue
+                            if f_row_bad[i_f] or ev_min_ns[i_f] is None or ev_max_ns[i_f] is None:
+                                saw_bad_f = True
+                                continue
+                            if ev_min_ns[i_f] != ev_max_ns[i_f]:
+                                saw_bad_f = True
+                                continue
+                            if now_ns_f is not None and ev_max_ns[i_f] > now_ns_f:
+                                saw_bad_f = True
+                                continue
+                            if f_arr_max_ns[i_f] is not None or f_arr_min_ns[i_f] is not None:
+                                if (
+                                    (now_ns_f is not None and f_arr_max_ns[i_f] is not None and f_arr_max_ns[i_f] > now_ns_f)
+                                    or (f_arr_max_ns[i_f] is not None and f_arr_max_ns[i_f] > ev_min_ns[i_f])
+                                    or (f_arr_min_ns[i_f] is not None and f_arr_min_ns[i_f] < ev_min_ns[i_f])
+                                ):
+                                    saw_bad_f = True
+                                    continue
+                            kept_f_ns.append(ev_min_ns[i_f])
+                            kept_f_vals.append(float(f_num[i_f]))
+                        if saw_bad_f and unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                        if kept_f_ns:
+                            fidx = pd.to_datetime(kept_f_ns, unit="ns", utc=True).tz_localize(None).normalize()
+                            fser = pd.Series(kept_f_vals, index=fidx)
+                            hl_fund[coin] = fser.groupby(fser.index).sum().sort_index()
             except Exception:
                 if unclosed_flag is not None:
                     unclosed_flag[0] = True
@@ -3978,14 +4091,37 @@ def _load_live_core_early_nov_sleeves(
                 out_df[pc] = [float(p_list[i_r]) for i_r in kept_idx]  # type: ignore[arg-type]
             return out_df, bad_any
 
+        def _read_csv_strict_headers_df(csv_path: Path) -> Tuple[Optional[Any], bool]:
+            """Verify CSV header has zero duplicate or blank column names before pandas reads it (prevents arrival_ts.1 masking!)."""
+            import csv as _csv
+            import io as _io
+
+            raw_b = csv_path.read_bytes()
+            if not raw_b or b"\x00" in raw_b:
+                return None, True
+            body_b = raw_b[3:] if raw_b.startswith(b"\xef\xbb\xbf") else raw_b
+            first_nl = body_b.find(b"\n")
+            hdr_line = (body_b[:first_nl] if first_nl >= 0 else body_b).decode("utf-8")
+            hdr_rows = list(_csv.reader(_io.StringIO(hdr_line, newline=""), strict=True))
+            if not hdr_rows or not hdr_rows[0]:
+                return None, True
+            norm_hdrs = [str(c).strip().lower() for c in hdr_rows[0]]
+            if any(not h for h in norm_hdrs) or len(norm_hdrs) != len(set(norm_hdrs)):
+                return None, True
+            return pd.read_csv(csv_path, dtype=str, keep_default_na=False), False
+
         try:
             etf_dir = root_p / "data" / "etf"
             etf_r: Dict[str, pd.Series] = {}
             for sym in ("SPY", "QQQ", "GLD", "UUP", "TLT"):
                 ep = etf_dir / f"{sym}_D1.csv"
                 if ep.exists():
-                    # Round 20 HIGH #1: Read with dtype=str so sub-microsecond arrival_ts strings are NEVER float64-rounded!
-                    edf = pd.read_csv(ep, dtype=str, keep_default_na=False)
+                    # Round 20-21 HIGH #1: Reject duplicate CSV headers & read with dtype=str so arrival_ts keeps exact Decimal precision!
+                    edf, hdr_bad = _read_csv_strict_headers_df(ep)
+                    if hdr_bad or edf is None:
+                        if unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                        continue
                     tcol = "time" if "time" in edf.columns else edf.columns[0]
                     edf, bad_etf = _filter_csv_bars_with_arrival(
                         edf, tcol_name=tcol, bar_period_ns=86_400 * 1_000_000_000, price_cols=("close",)
@@ -4048,8 +4184,29 @@ def _load_live_core_early_nov_sleeves(
             hp = root_p / "data" / fname
             if not hp.exists():
                 continue
-            # Round 20 HIGH #1 & #3: Read with dtype=str so sub-microsecond arrival_ts strings keep exact Decimal precision
-            # AND every OHLC price is strictly verified finite and positive (never letting NaN hit min(0.15, NaN) == 0.15!)
+            # Round 20-21 HIGH #1 & #3: Reject duplicate CSV headers (prevents arrival_ts.1 masking!), read with dtype=str
+            # so sub-microsecond arrival_ts strings keep exact Decimal precision, AND strictly verify finite positive OHLC!
+            import csv as _csv_h1
+            import io as _io_h1
+
+            raw_h1_b = hp.read_bytes()
+            if not raw_h1_b or b"\x00" in raw_h1_b:
+                if unclosed_flag is not None:
+                    unclosed_flag[0] = True
+                continue
+            body_h1_b = raw_h1_b[3:] if raw_h1_b.startswith(b"\xef\xbb\xbf") else raw_h1_b
+            nl_h1 = body_h1_b.find(b"\n")
+            hdr_h1_line = (body_h1_b[:nl_h1] if nl_h1 >= 0 else body_h1_b).decode("utf-8")
+            hdr_h1_rows = list(_csv_h1.reader(_io_h1.StringIO(hdr_h1_line, newline=""), strict=True))
+            if not hdr_h1_rows or not hdr_h1_rows[0]:
+                if unclosed_flag is not None:
+                    unclosed_flag[0] = True
+                continue
+            norm_h1_hdrs = [str(c).strip().lower() for c in hdr_h1_rows[0]]
+            if any(not h for h in norm_h1_hdrs) or len(norm_h1_hdrs) != len(set(norm_h1_hdrs)):
+                if unclosed_flag is not None:
+                    unclosed_flag[0] = True
+                continue
             hdf = pd.read_csv(hp, dtype=str, keep_default_na=False)
             tcol = next((c for c in ("time", "timestamp", "open_time", "date") if c in hdf.columns), hdf.columns[0])
             arr_cols_h1 = [

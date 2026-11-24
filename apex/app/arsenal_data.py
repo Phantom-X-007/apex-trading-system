@@ -3927,13 +3927,11 @@ def _load_grand_main_stack_payload(root_path: Path) -> Dict[str, Any]:
     if not summary_p.is_file():
         return empty
     try:
-        raw = json.loads(summary_p.read_text(encoding="utf-8"))
-        if not isinstance(raw, Mapping):
-            return empty
-        if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
-            return {**empty, "status": "SAFETY_CONTRACT_MISMATCH"}
         from apex.fund import apex_grand_combined_main_stack as _gm_verify
 
+        raw = _gm_verify.loads_strict_json_object(summary_p.read_text(encoding="utf-8"))
+        if raw.get("execution_mode") != EXECUTION_MODE or raw.get("live_order_capable") is not False:
+            return {**empty, "status": "SAFETY_CONTRACT_MISMATCH"}
         ledger_p = summary_p.parent / "grand_main_ledger.jsonl"
         ok_int, _ = _gm_verify.verify_grand_summary_integrity(raw, ledger_path=ledger_p)
         if not ok_int:

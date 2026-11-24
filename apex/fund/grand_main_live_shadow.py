@@ -175,17 +175,22 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
     except (_InvOp, ValueError):
         pass
     try:
-        iso = s.replace("Z", "+00:00")
+        iso = (s[:-1] + "+00:00") if s.endswith(("Z", "z")) else s
         if len(iso) == 10 and iso[4] == "-" and iso[7] == "-":
             dt = datetime.fromisoformat(iso + "T00:00:00+00:00")
             delta = dt - _EPOCH_UTC
             base_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC
             return base_ns if is_explicit_close else (base_ns + _NS_PER_DAY)
-        # Preserve exact 9-digit nanosecond fractional part in ISO strings (e.g. .000000100Z)
+        # Preserve exact 9-digit nanosecond fractional part in ISO strings (both '.' and ISO-8601 ',' decimal separators!)
         extra_ns = 0
         iso_parse = iso
-        if "." in iso:
-            head, rest = iso.split(".", 1)
+        sep_pos = -1
+        for idx_s, ch_s in enumerate(iso):
+            if ch_s in (".", ","):
+                sep_pos = idx_s
+                break
+        if sep_pos >= 0:
+            head, rest = iso[:sep_pos], iso[sep_pos + 1:]
             frac_digits = []
             idx_end = 0
             for idx_ch, ch in enumerate(rest):
@@ -209,7 +214,7 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
         else:
             dt = dt.astimezone(timezone.utc)
         delta = dt - _EPOCH_UTC
-        return (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + extra_ns
+        return (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + (delta.microseconds * 1_000) + extra_ns
     except ValueError:
         return None
 
@@ -246,9 +251,14 @@ def _exact_int_on_utc_grid(iv: int, *, period_s: int) -> bool:
 
 
 def _iso_has_nonzero_subsec(s: str) -> bool:
-    if "." not in s:
+    sep_pos = -1
+    for idx_s, ch_s in enumerate(s):
+        if ch_s in (".", ","):
+            sep_pos = idx_s
+            break
+    if sep_pos < 0:
         return False
-    frac = s.split(".", 1)[1]
+    frac = s[sep_pos + 1:]
     digits = []
     for ch in frac:
         if ch.isdigit():
@@ -461,9 +471,26 @@ def _is_finite_market_scalar(val: Any, *, positive_only: bool = False) -> bool:
         return False
 
 
+def _inspect_feed_file_with_bytes_ns(
+    path: Path,
+) -> Tuple[Optional[tuple[int, int]], Optional[str], Optional[bytes]]:
+    """Strict fail-closed feed file inspector returning ((latest_valid_row_min_ns, overall_max_ns), error_reason, raw_bytes)."""
+    return _inspect_feed_file_with_bytes_impl(path)
+
+
 def _inspect_feed_file_with_bytes(
     path: Path,
 ) -> Tuple[Optional[tuple[float, float]], Optional[str], Optional[bytes]]:
+    """Backward-compatible float-seconds wrapper around exact integer-nanosecond inspector."""
+    bounds_ns, err, raw_bytes = _inspect_feed_file_with_bytes_impl(path)
+    if bounds_ns is None:
+        return None, err, raw_bytes
+    return (bounds_ns[0] / 1e9, bounds_ns[1] / 1e9), err, raw_bytes
+
+
+def _inspect_feed_file_with_bytes_impl(
+    path: Path,
+) -> Tuple[Optional[tuple[int, int]], Optional[str], Optional[bytes]]:
     """Strict fail-closed feed file inspector returning ((latest_valid_row_min, overall_max), error_reason, raw_bytes).
 
     Uses exact integer nanosecond timestamps throughout to enforce:
@@ -618,6 +645,8 @@ def _inspect_feed_file_with_bytes(
                     if not raw_row or not any(cell.strip() for cell in raw_row):
                         return None, "malformed_feed_file:csv_empty_header", None
                     headers = [h.strip().lower() for h in raw_row]
+                    if len(headers) != len(set(headers)):
+                        return None, "malformed_feed_file:csv_duplicate_header", None
                     ts_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _TS_FIELD_NAMES]
                     arr_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _ARRIVAL_FIELD_NAMES]
                     val_cols = [
@@ -764,9 +793,8 @@ def _inspect_feed_file_with_bytes(
     usable_rows = [r_i for r_i in row_mins_ns.keys() if r_i not in row_value_bad]
     if not usable_rows:
         return None, "malformed_feed_file:no_finite_market_values", None
-    latest_valid_row_min_s = row_mins_ns[max(usable_rows)] / 1e9
-    all_max_s = all_max_ns / 1e9
-    return (latest_valid_row_min_s, all_max_s), deferred_err, (raw_bytes if deferred_err is None else None)
+    latest_valid_row_min_ns = row_mins_ns[max(usable_rows)]
+    return (latest_valid_row_min_ns, all_max_ns), deferred_err, (raw_bytes if deferred_err is None else None)
 
 
 def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]], Optional[str]]:
@@ -801,9 +829,16 @@ def check_live_data_freshness(
     file so downstream disk loaders consume the identical validated snapshot with zero TOCTOU race.
     """
     root_p = Path(root).resolve()
-    now_val = float(time.time() if now_ts is None else now_ts)
+    now_raw = time.time() if now_ts is None else now_ts
+    now_val = float(now_raw)
     if not math.isfinite(now_val) or now_val <= 0.0:
         raise ValueError(f"Invalid now_ts: {now_ts!r}")
+    if isinstance(now_raw, int) and not isinstance(now_raw, bool):
+        now_ns = int(now_raw) * _NS_PER_SEC
+    elif isinstance(now_raw, Decimal) and now_raw.is_finite():
+        now_ns = int(now_raw * Decimal(_NS_PER_SEC))
+    else:
+        now_ns = int(round(now_val * _NS_PER_SEC))
 
     required_dirs = (
         ("hl_live_d1", "data/hl/live/d1"),
@@ -850,12 +885,13 @@ def check_live_data_freshness(
             malformed_hit: Optional[tuple[Path, str]] = None
             core_worst: Optional[tuple[float, Path, float, float]] = None
             for file_mtime, ip in cand_files:
-                ib, ierr, raw_b = _inspect_feed_file_with_bytes(ip)
+                ib_ns, ierr, raw_b = _inspect_feed_file_with_bytes_ns(ip)
+                ib = (ib_ns[0] / 1e9, ib_ns[1] / 1e9) if ib_ns is not None else None
                 if ip == newest_path:
                     bar_bounds = ib
-                # Evaluate unclosed/future bar skew BEFORE deferred format checks so unclosed bars always surface!
-                if ib is not None and (ib[1] - now_val) > 0.0:
-                    unclosed_hit = (ip, ib[1] - now_val)
+                # Exact integer-nanosecond cutoff check (zero float64 sub-microsecond rounding loss!)
+                if ib_ns is not None and ib_ns[1] > now_ns:
+                    unclosed_hit = (ip, (ib_ns[1] - now_ns) / 1e9)
                     break
                 if ierr is not None:
                     malformed_hit = (ip, ierr)
@@ -866,9 +902,9 @@ def check_live_data_freshness(
                     _snapshot_out[root_p / rel / ip.name] = raw_b
                 # EVERY file in required live directories (BTC, ATOM, SOL, etc.) MUST satisfy freshness independently
                 # so no consumed Top-150 or core file can ever borrow freshness from another newer file!
-                if is_req and ib is not None:
+                if is_req and ib_ns is not None:
                     c_mtime_h = max(0.0, (now_val - file_mtime) / 3600.0)
-                    c_bar_h = max(0.0, (now_val - ib[0]) / 3600.0)
+                    c_bar_h = max(0.0, (now_ns - ib_ns[0]) / (3600.0 * _NS_PER_SEC))
                     c_eff_h = max(c_mtime_h, c_bar_h)
                     if core_worst is None or c_eff_h > core_worst[0]:
                         core_worst = (c_eff_h, ip, c_mtime_h, c_bar_h)
@@ -973,7 +1009,7 @@ def verify_forward_shadow_ledger(ledger_path: Path) -> Dict[str, Any]:
     prev_as_of_ns: Optional[int] = None
     for idx, line in enumerate(lines):
         try:
-            obj = json.loads(line)
+            obj = gm.loads_strict_json_object(line)
         except Exception as exc:
             return {"valid": False, "entries": idx, "head_sha256": prev, "error": f"json_error:{exc}"}
         if obj.get("seq") != idx or obj.get("prev_sha256") != prev:
@@ -1426,7 +1462,7 @@ def run_grand_main_forward_tick(
 
             # HIGH #2 & #6: Verify existing snapshot head, weights digests, and full snapshot content match ledger head!
             prev_lines = [ln for ln in prev_ledger_text.splitlines() if ln.strip()] if had_ledger else []
-            last_ledg_obj = json.loads(prev_lines[-1]) if prev_lines else {}
+            last_ledg_obj = gm.loads_strict_json_object(prev_lines[-1]) if prev_lines else {}
             had_latest = latest_path.exists()
             prev_latest_text = latest_path.read_text(encoding="utf-8") if had_latest else None
             prev_snap_as_of_s = ""
@@ -1435,7 +1471,7 @@ def run_grand_main_forward_tick(
                 if not had_ledger:
                     raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: forward ledger missing while snapshot exists")
                 try:
-                    existing_snap = json.loads(prev_latest_text)
+                    existing_snap = gm.loads_strict_json_object(prev_latest_text)
                 except Exception as exc_s:
                     raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing snapshot invalid JSON ({exc_s})") from exc_s
                 snap_lv = existing_snap.get("ledger_verification") if isinstance(existing_snap, Mapping) else None

@@ -857,14 +857,14 @@ def _load_grand_main_stack_snapshot(root: Path) -> Dict[str, Any]:
         "summary_sha256": "",
     }
     p = root / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json"
-    doc = _safe_read_json(p, root)
-    if doc is None:
+    if _safe_read_json(p, root) is None:
         return empty
-    if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
-        return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
     try:
         from apex.fund import apex_grand_combined_main_stack as _gm_verify
 
+        doc = _gm_verify.loads_strict_json_object(p.read_text(encoding="utf-8"))
+        if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
+            return {**empty, "present": False, "status": "SAFETY_CONTRACT_MISMATCH"}
         ledger_p = p.parent / "grand_main_ledger.jsonl"
         ok_int, _ = _gm_verify.verify_grand_summary_integrity(doc, ledger_path=ledger_p)
         if not ok_int:

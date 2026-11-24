@@ -2015,3 +2015,126 @@ def test_codex_round20_csv_decimal_ns_min_max_arrival_asia_nan_exit_and_cli_uncl
         gm.main(["--root", str(cli_root), "--start-date", start_d.isoformat(), "--end-date", today_utc.isoformat(), "--run"])
     assert not (cli_root / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json").exists()
     assert not (cli_root / "state" / "paper" / "grand_main_stack" / "grand_main_ledger.jsonl").exists()
+
+
+def test_codex_round21_dup_csv_headers_iso_comma_ns_cutoff_funding_arrival_and_dup_json_key(tmp_path: Path) -> None:
+    """Round-21 regression covering all 4 HIGH findings + duplicate ledger JSON key defense:
+    1. Duplicate CSV headers (`arrival_ts,arrival_ts`) in BTCUSDT_H1.csv / ETF CSV fail closed (no pandas `.1` hiding!).
+    2. ISO-8601 comma fractional seconds (`2026-11-23T00:00:00,5Z`) preserve sub-second fraction in BOTH freshness & loader!
+    3. Exact integer-ns freshness cutoff catches `1795425300.000000100` (> `now_ts=1795425300`) with zero float64 rounding!
+    4. Funding Parquet loader validates `received_at`/`arrival_ts` + `now_ts` so late funding fails closed in CLI `--run`!
+    5. Duplicate JSON key inserted before original key in `grand_main_ledger.jsonl` fails closed in ledger & BOTH UI readers!
+    """
+    from datetime import datetime, timedelta, timezone
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from apex.app import arsenal_data as AD, predictions_data as PD
+
+    now_0915 = int(datetime(2026, 11, 23, 9, 15, 0, tzinfo=timezone.utc).timestamp())  # 1795425300
+    assert now_0915 == 1795425300
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_live_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_live_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-04-01", "2026-11-22", freq="D")
+    closes = [1000.0 + float(i) * 2.0 for i in range(len(btc_idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    f_idx = pd.date_range("2026-11-20T00:00:00Z", "2026-11-23T09:00:00Z", freq="h")
+    f_pq = f_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx)}, index=f_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    orig_f_bytes = f_pq.read_bytes()
+
+    def _assert_both_fail_closed() -> None:
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=False, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 1. HIGH #1: Duplicate CSV headers `arrival_ts,arrival_ts` in data/BTCUSDT_H1.csv MUST fail closed!
+    h1_csv = tmp_path / "data" / "BTCUSDT_H1.csv"
+    h1_rows = ["time,open,high,low,close,arrival_ts,arrival_ts"]
+    for h in range(22):
+        close_s = int(datetime(2026, 11, 22, h, 0, 0, tzinfo=timezone.utc).timestamp()) + 3600
+        a2 = close_s + 1 if h == 21 else close_s
+        h1_rows.append(f"2026-11-22T{h:02d}:00:00Z,100,101,99,100,{close_s},{a2}")
+    h1_csv.write_text("\n".join(h1_rows) + "\n", encoding="utf-8")
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+    _assert_both_fail_closed()
+    h1_csv.unlink()
+
+    # 2. HIGH #2: ISO-8601 comma fractional seconds `2026-11-23T00:00:00,5Z` MUST NOT truncate to midnight!
+    spy_live = etf_live_dir / "SPY_D1.csv"
+    spy_live.write_text(
+        'time,open,high,low,close,arrival_ts\n'
+        '2026-11-22,500,502,499,501,"2026-11-23T00:00:00,5Z"\n',
+        encoding="utf-8",
+    )
+    os.utime(spy_live, (now_0915 - 600.0, now_0915 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+    _assert_both_fail_closed()
+    spy_live.unlink()
+    etf_hist = tmp_path / "data" / "etf" / "SPY_D1.csv"
+    etf_hist.parent.mkdir(parents=True, exist_ok=True)
+    etf_hist.write_text(
+        'time,open,high,low,close,arrival_ts\n'
+        '2026-11-22,500,502,499,501,"2026-11-23T00:00:00,5Z"\n',
+        encoding="utf-8",
+    )
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+    _assert_both_fail_closed()
+    etf_hist.unlink()
+
+    # 3. HIGH #3: Exact integer-ns freshness cutoff catches `1795425300.000000100` (> `now_ts=1795425300`)!
+    eth_jl = f_dir / "ETH.jsonl"
+    eth_jl.write_text('{"timestamp":1795425300.000000100,"rate":0.01}\n', encoding="utf-8")
+    os.utime(eth_jl, (now_0915 - 600.0, now_0915 - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+    _assert_both_fail_closed()
+    eth_jl.unlink()
+
+    # 4. HIGH #4: Late funding Parquet row (`received_at=2026-11-24T12:00:00Z` on Nov 22 row) MUST fail closed in loader & CLI!
+    f_late_idx = pd.DatetimeIndex([pd.Timestamp("2026-11-22T12:00:00Z")])
+    pq.write_table(
+        pa.Table.from_pandas(
+            pd.DataFrame({"rate": [0.25], "received_at": ["2026-11-24T12:00:00Z"]}, index=f_late_idx)
+        ),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, end_date="2026-11-22", now_ts=now_0915).has_unclosed_source_bar is True
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED_UNCLOSED_OR_CORRUPT_SOURCE_BAR"):
+        gm.main(["--root", str(tmp_path), "--start-date", "2026-04-01", "--end-date", "2026-11-22", "--run"])
+    assert not (tmp_path / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json").exists()
+    f_pq.write_bytes(orig_f_bytes)
+    os.utime(f_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 5. BONUS: Duplicate JSON key (`"sharpe":9.99,`) injected before original key in ledger line MUST fail closed!
+    d_root = tmp_path / "r21_dup_json"
+    p_fix = gm.build_grand_fixture_panel(n_days=140, seed=211)
+    s_fix = gm.run_complete_grand_main_study(p_fix, run_lookahead_proof=False, include_full_system_omnibus=False)
+    gm.persist_grand_main_artifacts(d_root, s_fix)
+    lp = d_root / "state" / "paper" / "grand_main_stack" / "grand_main_ledger.jsonl"
+    orig_line = lp.read_text(encoding="utf-8").strip()
+    assert '"sharpe":' in orig_line
+    dup_line = orig_line.replace('"sharpe":', '"sharpe":9.99,"sharpe":', 1)
+    lp.write_text(dup_line + "\n", encoding="utf-8")
+    assert gm.verify_grand_main_ledger(lp)["valid"] is False
+    assert PD._load_grand_main_stack_snapshot(d_root)["status"] == "SAFETY_CONTRACT_MISMATCH"
+    assert AD._load_grand_main_stack_payload(d_root)["status"] == "SAFETY_CONTRACT_MISMATCH"
