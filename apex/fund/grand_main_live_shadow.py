@@ -81,10 +81,12 @@ def _parse_iso_or_epoch_ts(raw: Any, *, is_explicit_close: bool = False) -> Opti
         v = float(raw)
         if not math.isfinite(v) or v < 946_684_800.0:  # >= 2000-01-01 UTC; excludes RangeIndex 0,1,2...
             return None
-        if v > 1e14:
-            return v / 1e9
-        if v > 1e11:
-            return v / 1e3
+        if v >= 1e17:
+            return v / 1e9  # nanoseconds
+        if v >= 1e14:
+            return v / 1e6  # microseconds
+        if v >= 1e11:
+            return v / 1e3  # milliseconds
         return v
     s = str(raw).strip()
     if not s:
@@ -108,44 +110,93 @@ def _parse_iso_or_epoch_ts(raw: Any, *, is_explicit_close: bool = False) -> Opti
         return None
 
 
-def _adjust_open_labelled_bar_close(
-    parsed_ts: float, *, path: Path, col_name: str = "", raw_str: str = ""
-) -> float:
-    """For open-labelled 00:00:00 UTC daily bars, shift open_time -> bar_close (+24h).
+_TS_FIELD_NAMES = frozenset(
+    {"ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"}
+)
+_ARRIVAL_FIELD_NAMES = frozenset(
+    {"arrival_ts_ms", "arrival_ts", "received_ts_ms", "received_ts", "ingested_ts_ms"}
+)
+_ALL_TIME_FIELD_NAMES = _TS_FIELD_NAMES | _ARRIVAL_FIELD_NAMES
+_CORE_CONSUMED_STEMS = frozenset(
+    {
+        "BTC", "ETH", "SOL", "HYPE", "XRP", "DOGE", "SUI", "AVAX", "LINK", "AAVE",
+        "ARB", "OP", "NEAR", "APT", "TIA", "INJ", "UNI", "LTC", "BCH", "ADA",
+    }
+)
 
-    NEVER shifts explicit close-timestamp columns (e.g. ``bar_close_ts_ms``).
-    """
-    if "close" in col_name.lower():
-        return parsed_ts
-    raw_v = raw_str.strip()
-    is_date_only = (len(raw_v) == 10 and raw_v[4] == "-" and raw_v[7] == "-")
-    if is_date_only:
-        return parsed_ts  # _parse_iso_or_epoch_ts already shifted YYYY-MM-DD by +86400s
+
+def _classify_feed_cadence(path: Path, col_name: str = "") -> str:
+    """Classify a feed file+column into 'instant', 'funding', 'hourly', or 'daily'."""
+    col_l = col_name.lower()
+    if ("close" in col_l) or (col_l in _ARRIVAL_FIELD_NAMES):
+        return "instant"
     pnorm = str(path).replace("\\", "/").lower()
     stem_l = path.stem.lower()
-    is_daily_source = (
+    if "funding" in pnorm or "funding" in stem_l:
+        return "funding"
+    if (
+        "_1h" in stem_l
+        or "-1h" in stem_l
+        or stem_l.endswith("1h")
+        or "_h1" in stem_l
+        or "-h1" in stem_l
+        or stem_l.endswith("h1")
+        or "/live_hl/" in pnorm
+    ):
+        return "hourly"
+    if (
         "/d1/" in pnorm
         or pnorm.endswith("/d1")
         or "d1" in path.parent.name.lower()
         or "_d1" in stem_l
         or "-d1" in stem_l
         or stem_l.endswith("d1")
-        or (col_name == "open_time" and "funding" not in pnorm and "1h" not in pnorm and "live_hl" not in pnorm)
+        or "/etf_live/" in pnorm
+        or col_l == "open_time"
+    ):
+        return "daily"
+    return "instant"
+
+
+def _adjust_open_labelled_bar_close_with_grid(
+    parsed_ts: float, *, path: Path, col_name: str = "", raw_str: str = ""
+) -> Tuple[float, bool]:
+    """Return ``(bar_close_ts_utc, is_off_grid)`` applying exact source cadence (hourly +1h, daily +24h).
+
+    NEVER shifts explicit close-timestamp or arrival-timestamp columns (``bar_close_ts_ms``, ``arrival_ts_ms``).
+    Flags off-grid timestamps on UTC daily/hourly candle sources so non-midnight daily opens fail closed.
+    """
+    cadence = _classify_feed_cadence(path, col_name=col_name)
+    if cadence in ("instant", "funding"):
+        return parsed_ts, False
+    raw_v = raw_str.strip()
+    is_date_only = (len(raw_v) == 10 and raw_v[4] == "-" and raw_v[7] == "-")
+    if is_date_only:
+        return parsed_ts, False  # _parse_iso_or_epoch_ts already shifted YYYY-MM-DD by +86400s
+    try:
+        dt_c = datetime.fromtimestamp(parsed_ts, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        # Preserve extreme/out-of-range future epoch (e.g. 1e100) without aborting file scan!
+        return parsed_ts, False
+    if cadence == "hourly":
+        on_grid = (dt_c.minute == 0 and dt_c.second == 0 and dt_c.microsecond == 0)
+        return parsed_ts + 3_600.0, (not on_grid)
+    # cadence == "daily"
+    on_grid = (dt_c.hour == 0 and dt_c.minute == 0 and dt_c.second == 0 and dt_c.microsecond == 0)
+    if on_grid:
+        return parsed_ts + 86_400.0, False
+    # Off-grid intraday timestamp on a UTC daily bar cannot close before UTC day end AND flags off-grid!
+    day_start = datetime(dt_c.year, dt_c.month, dt_c.day, tzinfo=timezone.utc).timestamp()
+    return day_start + 86_400.0, True
+
+
+def _adjust_open_labelled_bar_close(
+    parsed_ts: float, *, path: Path, col_name: str = "", raw_str: str = ""
+) -> float:
+    close_ts, _ = _adjust_open_labelled_bar_close_with_grid(
+        parsed_ts, path=path, col_name=col_name, raw_str=raw_str
     )
-    if is_daily_source:
-        try:
-            dt_c = datetime.fromtimestamp(parsed_ts, tz=timezone.utc)
-            if dt_c.hour == 0 and dt_c.minute == 0 and dt_c.second == 0:
-                return parsed_ts + 86_400.0
-        except (OverflowError, OSError, ValueError):
-            # Preserve extreme/out-of-range future epoch (e.g. 1e100) without aborting file scan!
-            return parsed_ts
-    return parsed_ts
-
-
-_TS_FIELD_NAMES = frozenset(
-    {"ts", "timestamp", "time", "date", "bar_close_ts_ms", "event_ts_ms", "open_time"}
-)
+    return close_ts
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -206,55 +257,79 @@ def _is_valid_rfc4180_csv(text: str) -> bool:
     return state != 2  # False if unterminated quote at EOF
 
 
-def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]], Optional[str]]:
-    """Strict fail-closed feed file inspector returning ((latest_valid_row_min, overall_max), error_reason).
+def _inspect_feed_file_with_bytes(
+    path: Path,
+) -> Tuple[Optional[tuple[float, float]], Optional[str], Optional[bytes]]:
+    """Strict fail-closed feed file inspector returning ((latest_valid_row_min, overall_max), error_reason, raw_bytes).
 
-    Any corrupt/malformed file (zero-byte file, invalid UTF-8, NUL/control bytes, malformed or
-    duplicate-key/non-RFC-8259 JSONL, RFC-4180 CSV quote/width/blank-row error, or Parquet bad
-    magic / failed CRC32 page checksum) returns ``(None, "malformed_feed_file:...")`` so freshness
-    & forward shadow ticks fail closed IMMEDIATELY instead of accepting partial or corrupted data!
+    Enforces zero-byte rejection, strict RFC-4180 CSV grammar/width, strict RFC-8259 JSONL (no bare CR
+    at EOF, no NaN/Inf, no duplicate keys), Parquet CRC32 page checksum verification, source-cadence
+    close shifting (+1h hourly, +24h daily), off-grid daily/hourly rejection, per-column monotonic
+    ordering, arrival_ts_ms receipt bounds, and non-null timestamps on every populated Parquet row.
     """
     suf = path.suffix.lower()
     row_mins: Dict[int, float] = {}
     all_max_ts: Optional[float] = None
+    col_prev_ts: Dict[str, float] = {}
+    deferred_err: Optional[str] = None
 
-    def _record_ts(val_ts: float, *, row_idx: int) -> None:
+    def _note_deferred(err: str) -> None:
+        nonlocal deferred_err
+        if deferred_err is None:
+            deferred_err = err
+
+    def _record_ts(
+        val_ts: float,
+        *,
+        row_idx: int,
+        col_key: str,
+        is_arrival: bool = False,
+        is_off_grid: bool = False,
+    ) -> None:
         nonlocal all_max_ts
         if all_max_ts is None or val_ts > all_max_ts:
             all_max_ts = val_ts
-        prev = row_mins.get(row_idx)
-        if prev is None or val_ts < prev:
-            row_mins[row_idx] = val_ts
+        if is_off_grid:
+            _note_deferred("malformed_feed_file:off_grid_candle_timestamp")
+        if not is_arrival:
+            prev_c = col_prev_ts.get(col_key)
+            if prev_c is not None and val_ts < prev_c:
+                _note_deferred("malformed_feed_file:non_monotonic_timestamps")
+            col_prev_ts[col_key] = val_ts
+            prev = row_mins.get(row_idx)
+            if prev is None or val_ts < prev:
+                row_mins[row_idx] = val_ts
 
     if suf not in (".jsonl", ".csv", ".parquet"):
-        return None, None
+        return None, None, None
 
     try:
         raw_bytes = path.read_bytes()
     except Exception:
-        return None, "malformed_feed_file:io_read_error"
+        return None, "malformed_feed_file:io_read_error", None
     if len(raw_bytes) == 0:
-        return None, "malformed_feed_file:empty_zero_byte_file"
+        return None, "malformed_feed_file:empty_zero_byte_file", None
 
     if suf == ".jsonl":
         try:
             if b"\x00" in raw_bytes:
-                return None, "malformed_feed_file:jsonl_nul_byte"
+                return None, "malformed_feed_file:jsonl_nul_byte", None
             # Allow optional UTF-8 BOM ONLY at byte offset 0 (never mid-file!)
-            if raw_bytes.startswith(b"\xef\xbb\xbf"):
-                raw_bytes = raw_bytes[3:]
-            raw_lines = raw_bytes.split(b"\n")
-            if raw_lines and raw_lines[-1] == b"":
+            body_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
+            ends_with_lf = body_bytes.endswith(b"\n")
+            raw_lines = body_bytes.split(b"\n")
+            if ends_with_lf:
                 raw_lines = raw_lines[:-1]
             if not raw_lines:
-                return None, "malformed_feed_file:jsonl_empty_content"
+                return None, "malformed_feed_file:jsonl_empty_content", None
             for idx_ln, raw_ln in enumerate(raw_lines):
-                if raw_ln.endswith(b"\r"):
+                has_lf_terminator = ends_with_lf or (idx_ln < len(raw_lines) - 1)
+                if has_lf_terminator and raw_ln.endswith(b"\r"):
                     raw_ln = raw_ln[:-1]
                 if b"\r" in raw_ln:
-                    return None, "malformed_feed_file:jsonl_bare_cr"
+                    return None, "malformed_feed_file:jsonl_bare_cr", None
                 if not raw_ln:
-                    return None, "malformed_feed_file:jsonl_blank_line"
+                    return None, "malformed_feed_file:jsonl_blank_line", None
                 try:
                     # Strictly DO NOT strip raw_ln (so illegal leading/trailing 0x0B/0x0C/BOM fail json.loads!)
                     ln = raw_ln.decode("utf-8")
@@ -265,44 +340,46 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
                         object_pairs_hook=_strict_json_object_pairs,
                     )
                 except Exception:
-                    return None, "malformed_feed_file:jsonl_decode_or_rfc8259_error"
+                    return None, "malformed_feed_file:jsonl_decode_or_rfc8259_error", None
                 if not isinstance(obj, Mapping):
-                    return None, "malformed_feed_file:jsonl_non_object_row"
-                row_had_ts = False
+                    return None, "malformed_feed_file:jsonl_non_object_row", None
+                row_had_bar_ts = False
                 for k, raw_val in obj.items():
                     kl = str(k).strip().lower()
-                    if kl in _TS_FIELD_NAMES:
+                    if kl in _ALL_TIME_FIELD_NAMES:
+                        is_arr = kl in _ARRIVAL_FIELD_NAMES
+                        is_exp_close = is_arr or ("close" in kl)
                         try:
-                            parsed = _parse_iso_or_epoch_ts(raw_val, is_explicit_close=("close" in kl))
+                            parsed = _parse_iso_or_epoch_ts(raw_val, is_explicit_close=is_exp_close)
                         except Exception:
-                            return None, "malformed_feed_file:jsonl_timestamp_error"
+                            return None, "malformed_feed_file:jsonl_timestamp_error", None
                         if parsed is None:
-                            return None, "malformed_feed_file:jsonl_invalid_timestamp"
-                        _record_ts(
-                            _adjust_open_labelled_bar_close(parsed, path=path, col_name=kl, raw_str=str(raw_val)),
-                            row_idx=idx_ln,
+                            return None, "malformed_feed_file:jsonl_invalid_timestamp", None
+                        adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
+                            parsed, path=path, col_name=kl, raw_str=str(raw_val)
                         )
-                        row_had_ts = True
-                if not row_had_ts:
-                    return None, "malformed_feed_file:jsonl_row_missing_timestamp"
+                        _record_ts(adj_ts, row_idx=idx_ln, col_key=kl, is_arrival=is_arr, is_off_grid=off_g)
+                        if not is_arr:
+                            row_had_bar_ts = True
+                if not row_had_bar_ts:
+                    return None, "malformed_feed_file:jsonl_row_missing_timestamp", None
         except Exception:
-            return None, "malformed_feed_file:jsonl_io_error"
+            return None, "malformed_feed_file:jsonl_io_error", None
     elif suf == ".csv":
         try:
             if b"\x00" in raw_bytes:
-                return None, "malformed_feed_file:csv_nul_byte"
-            if raw_bytes.startswith(b"\xef\xbb\xbf"):
-                raw_bytes = raw_bytes[3:]
+                return None, "malformed_feed_file:csv_nul_byte", None
+            body_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
             try:
-                raw_text = raw_bytes.decode("utf-8")
+                raw_text = body_bytes.decode("utf-8")
             except UnicodeDecodeError:
-                return None, "malformed_feed_file:csv_invalid_utf8"
+                return None, "malformed_feed_file:csv_invalid_utf8", None
             if "\ufeff" in raw_text:
-                return None, "malformed_feed_file:csv_stray_utf8_bom"
+                return None, "malformed_feed_file:csv_stray_utf8_bom", None
             if not raw_text.strip():
-                return None, "malformed_feed_file:csv_empty_content"
+                return None, "malformed_feed_file:csv_empty_content", None
             if not _is_valid_rfc4180_csv(raw_text):
-                return None, "malformed_feed_file:csv_rfc4180_quote_error"
+                return None, "malformed_feed_file:csv_rfc4180_quote_error", None
             # Raise field_size_limit dynamically so valid large CSV fields (>131,072 chars) parse cleanly!
             need_limit = min(2_147_483_647, max(csv.field_size_limit(), len(raw_text) + 1024))
             if need_limit > csv.field_size_limit():
@@ -310,47 +387,56 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
             reader = csv.reader(io.StringIO(raw_text, newline=""), strict=True)
             headers: Optional[List[str]] = None
             ts_cols: List[Tuple[int, str]] = []
+            arr_cols: List[Tuple[int, str]] = []
             row_idx = 0
             for raw_row in reader:
                 if headers is None:
                     if not raw_row or not any(cell.strip() for cell in raw_row):
-                        return None, "malformed_feed_file:csv_empty_header"
+                        return None, "malformed_feed_file:csv_empty_header", None
                     headers = [h.strip().lower() for h in raw_row]
-                    ts_cols = [
-                        (idx_c, h)
-                        for idx_c, h in enumerate(headers)
-                        if h in _TS_FIELD_NAMES
-                    ]
+                    ts_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _TS_FIELD_NAMES]
+                    arr_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _ARRIVAL_FIELD_NAMES]
                     continue
                 # Validate exact column width BEFORE any blank check so ragged empty rows (",\r\n", "\"\",\" \"\r\n", "\r\n") fail closed!
                 if len(raw_row) != len(headers):
-                    return None, "malformed_feed_file:csv_ragged_row"
+                    return None, "malformed_feed_file:csv_ragged_row", None
                 if not any(cell.strip() for cell in raw_row):
-                    return None, "malformed_feed_file:csv_blank_data_row"
+                    return None, "malformed_feed_file:csv_blank_data_row", None
                 vals = [v.strip() for v in raw_row]
                 if ts_cols:
                     for idx_c, h in ts_cols:
                         parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h))
                         if parsed_ts is None:
-                            return None, "malformed_feed_file:csv_invalid_timestamp"
-                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
+                            return None, "malformed_feed_file:csv_invalid_timestamp", None
+                        adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
+                            parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]
+                        )
+                        _record_ts(adj_ts, row_idx=row_idx, col_key=f"{idx_c}:{h}", is_off_grid=off_g)
                 elif len(vals) > 0:
                     h0 = headers[0] if headers else ""
                     parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0))
                     if parsed_ts is None:
-                        return None, "malformed_feed_file:csv_invalid_timestamp"
-                    _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
+                        return None, "malformed_feed_file:csv_invalid_timestamp", None
+                    adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
+                        parsed_ts, path=path, col_name=h0, raw_str=vals[0]
+                    )
+                    _record_ts(adj_ts, row_idx=row_idx, col_key=f"0:{h0}", is_off_grid=off_g)
+                for idx_c, h in arr_cols:
+                    parsed_arr = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=True)
+                    if parsed_arr is None:
+                        return None, "malformed_feed_file:csv_invalid_arrival_timestamp", None
+                    _record_ts(parsed_arr, row_idx=row_idx, col_key=f"{idx_c}:{h}", is_arrival=True)
                 row_idx += 1
             if headers is None or row_idx == 0:
-                return None, "malformed_feed_file:csv_no_data_rows"
+                return None, "malformed_feed_file:csv_no_data_rows", None
         except csv.Error:
-            return None, "malformed_feed_file:csv_syntax_error"
+            return None, "malformed_feed_file:csv_syntax_error", None
         except Exception:
-            return None, "malformed_feed_file:csv_io_error"
+            return None, "malformed_feed_file:csv_io_error", None
     elif suf == ".parquet":
         try:
             if len(raw_bytes) < 12 or raw_bytes[:4] != b"PAR1" or raw_bytes[-4:] != b"PAR1":
-                return None, "malformed_feed_file:parquet_bad_magic"
+                return None, "malformed_feed_file:parquet_bad_magic", None
             import pandas as pd
             import pyarrow as pa
             import pyarrow.parquet as pq
@@ -362,9 +448,9 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
                 pf.close()
             df = table.to_pandas()
             if df is None or len(df) == 0:
-                return None, "malformed_feed_file:parquet_empty_rows"
+                return None, "malformed_feed_file:parquet_empty_rows", None
             if len(set(df.columns)) != len(df.columns):
-                return None, "malformed_feed_file:parquet_duplicate_columns"
+                return None, "malformed_feed_file:parquet_duplicate_columns", None
             if not isinstance(df.index, pd.RangeIndex):
                 idx_list = df.index.tolist()
                 for r_i, iv in enumerate(idx_list):
@@ -378,42 +464,66 @@ def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]]
                             ts_pd = ts_pd.tz_localize("UTC")
                         else:
                             ts_pd = ts_pd.tz_convert("UTC")
-                        _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name="index"), row_idx=r_i)
+                        adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
+                            float(ts_pd.timestamp()), path=path, col_name="index"
+                        )
+                        _record_ts(adj_ts, row_idx=r_i, col_key="index", is_off_grid=off_g)
                     else:
                         parsed = _parse_iso_or_epoch_ts(iv)
                         if parsed is not None:
-                            _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name="index", raw_str=str(iv)), row_idx=r_i)
+                            adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
+                                parsed, path=path, col_name="index", raw_str=str(iv)
+                            )
+                            _record_ts(adj_ts, row_idx=r_i, col_key="index", is_off_grid=off_g)
             for col in df.columns:
                 col_l = str(col).strip().lower()
-                if col_l in _TS_FIELD_NAMES:
+                if col_l in _ALL_TIME_FIELD_NAMES:
                     col_list = df[col].tolist()
-                    is_exp_close = "close" in col_l
+                    is_arr = col_l in _ARRIVAL_FIELD_NAMES
+                    is_exp_close = is_arr or ("close" in col_l)
                     for r_i, val in enumerate(col_list):
                         try:
                             if val is None or pd.isna(val):
+                                _note_deferred("malformed_feed_file:parquet_null_timestamp_cell")
                                 continue
                             if hasattr(val, "timestamp"):
                                 ts_pd = pd.Timestamp(val)
                                 if pd.isna(ts_pd):
+                                    _note_deferred("malformed_feed_file:parquet_null_timestamp_cell")
                                     continue
                                 if ts_pd.tzinfo is None:
                                     ts_pd = ts_pd.tz_localize("UTC")
                                 else:
                                     ts_pd = ts_pd.tz_convert("UTC")
-                                _record_ts(_adjust_open_labelled_bar_close(float(ts_pd.timestamp()), path=path, col_name=col_l), row_idx=r_i)
+                                adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
+                                    float(ts_pd.timestamp()), path=path, col_name=col_l
+                                )
+                                _record_ts(adj_ts, row_idx=r_i, col_key=col_l, is_arrival=is_arr, is_off_grid=off_g)
                             else:
                                 parsed = _parse_iso_or_epoch_ts(val, is_explicit_close=is_exp_close)
                                 if parsed is None:
-                                    return None, "malformed_feed_file:parquet_invalid_timestamp"
-                                _record_ts(_adjust_open_labelled_bar_close(parsed, path=path, col_name=col_l, raw_str=str(val)), row_idx=r_i)
+                                    return None, "malformed_feed_file:parquet_invalid_timestamp", None
+                                adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
+                                    parsed, path=path, col_name=col_l, raw_str=str(val)
+                                )
+                                _record_ts(adj_ts, row_idx=r_i, col_key=col_l, is_arrival=is_arr, is_off_grid=off_g)
                         except Exception:
-                            return None, "malformed_feed_file:parquet_timestamp_error"
+                            return None, "malformed_feed_file:parquet_timestamp_error", None
+            # Blocking HIGH #3: Every row in a market-data Parquet file MUST carry a valid bar timestamp!
+            if len(row_mins) < len(df):
+                _note_deferred("malformed_feed_file:parquet_row_missing_timestamp")
         except Exception:
-            return None, "malformed_feed_file:parquet_read_or_checksum_error"
+            return None, "malformed_feed_file:parquet_read_or_checksum_error", None
     if not row_mins or all_max_ts is None:
-        return None, "malformed_feed_file:no_valid_timestamps"
+        return None, "malformed_feed_file:no_valid_timestamps", None
     latest_valid_row_min = row_mins[max(row_mins.keys())]
-    return (latest_valid_row_min, all_max_ts), None
+    return (latest_valid_row_min, all_max_ts), deferred_err, (raw_bytes if deferred_err is None else None)
+
+
+def _inspect_feed_file_bounds(path: Path) -> Tuple[Optional[tuple[float, float]], Optional[str]]:
+    """Strict fail-closed feed file inspector returning ((latest_valid_row_min, overall_max), error_reason)."""
+    bounds, err, _ = _inspect_feed_file_with_bytes(path)
+    return bounds, err
 
 
 def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, float]]:
@@ -434,8 +544,13 @@ def check_live_data_freshness(
     now_ts: Optional[float] = None,
     max_age_hours: float = MAX_DATA_AGE_HOURS,
     max_future_skew_s: float = MAX_FUTURE_SKEW_SECONDS,
+    _snapshot_out: Optional[Dict[Path, bytes]] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed freshness check verifying BOTH file mtime AND actual market bar timestamps."""
+    """Fail-closed freshness check verifying BOTH file mtime AND actual market bar timestamps.
+
+    When ``_snapshot_out`` is provided, stores the exact validated raw bytes of every clean feed
+    file so downstream disk loaders consume the identical validated snapshot with zero TOCTOU race.
+    """
     root_p = Path(root).resolve()
     now_val = float(time.time() if now_ts is None else now_ts)
     if not math.isfinite(now_val) or now_val <= 0.0:
@@ -477,38 +592,34 @@ def check_live_data_freshness(
                 # Future clock skew in ANY live feed directory (required OR optional) fails closed!
                 reasons.append(f"{key}:future_skew_{skew_s:.1f}s")
                 continue
-            # Exhaustively scan ALL feed files in the directory (zero sampling cap!) so an unclosed file
-            # behind 25+ newer valid files in data/etf_live or data/hl/live/d1 can NEVER be skipped!
-            inspect_paths: List[Path] = [p_cand for _, p_cand in cand_files]
-
+            # Exhaustively scan ALL feed files in the directory (zero sampling cap!) so an unclosed,
+            # malformed, or stale core file behind 25+ newer valid files can NEVER be skipped!
             mtime_age_h = max(0.0, (now_val - newest_mtime) / 3600.0)
             bar_bounds: Optional[tuple[float, float]] = None
             unclosed_hit: Optional[tuple[Path, float]] = None
             malformed_hit: Optional[tuple[Path, str]] = None
-            for ip in inspect_paths:
-                ib, ierr = _inspect_feed_file_bounds(ip)
+            core_worst: Optional[tuple[float, Path, float, float]] = None
+            for file_mtime, ip in cand_files:
+                ib, ierr, raw_b = _inspect_feed_file_with_bytes(ip)
                 if ip == newest_path:
                     bar_bounds = ib
-                if ierr is not None:
-                    malformed_hit = (ip, ierr)
-                    break
+                # Evaluate unclosed/future bar skew BEFORE deferred format checks so unclosed bars always surface!
                 if ib is not None and (ib[1] - now_val) > 0.0:
                     unclosed_hit = (ip, ib[1] - now_val)
                     break
-            if malformed_hit is not None:
-                bad_p, bad_err = malformed_hit
-                checks[key] = {
-                    "path": rel,
-                    "required": is_req,
-                    "files": len(cand_files),
-                    "fresh": False,
-                    "age_hours": round(mtime_age_h, 2),
-                    "bar_age_hours": None,
-                    "sample_file": bad_p.name,
-                    "reason": bad_err,
-                }
-                reasons.append(f"{key}:{bad_err}")
-                continue
+                if ierr is not None:
+                    malformed_hit = (ip, ierr)
+                    break
+                if _snapshot_out is not None and raw_b is not None:
+                    _snapshot_out[ip.resolve()] = raw_b
+                # Consumed core files (BTC/ETH/SOL/... in required dirs) MUST satisfy freshness independently
+                # so a stale BTC.parquet (49h) can NEVER borrow freshness from an unrelated newer SOL.csv!
+                if is_req and ip.stem.upper() in _CORE_CONSUMED_STEMS and ib is not None:
+                    c_mtime_h = max(0.0, (now_val - file_mtime) / 3600.0)
+                    c_bar_h = max(0.0, (now_val - ib[0]) / 3600.0)
+                    c_eff_h = max(c_mtime_h, c_bar_h)
+                    if core_worst is None or c_eff_h > core_worst[0]:
+                        core_worst = (c_eff_h, ip, c_mtime_h, c_bar_h)
             if unclosed_hit is not None:
                 hit_p, hit_skew = unclosed_hit
                 checks[key] = {
@@ -524,6 +635,20 @@ def check_live_data_freshness(
                 }
                 # Unclosed/future bar in ANY live feed directory (required OR optional like etf_live!) fails closed!
                 reasons.append(f"{key}:future_bar_skew_{hit_skew:.1f}s")
+                continue
+            if malformed_hit is not None:
+                bad_p, bad_err = malformed_hit
+                checks[key] = {
+                    "path": rel,
+                    "required": is_req,
+                    "files": len(cand_files),
+                    "fresh": False,
+                    "age_hours": round(mtime_age_h, 2),
+                    "bar_age_hours": None,
+                    "sample_file": bad_p.name,
+                    "reason": bad_err,
+                }
+                reasons.append(f"{key}:{bad_err}")
                 continue
             if bar_bounds is None:
                 checks[key] = {
@@ -559,6 +684,10 @@ def check_live_data_freshness(
                 continue
             bar_age_h = max(0.0, (now_val - bar_min_ts) / 3600.0)
             eff_age_h = max(mtime_age_h, bar_age_h)
+            sample_name = newest_path.name
+            if core_worst is not None and core_worst[0] > eff_age_h:
+                eff_age_h, worst_p, mtime_age_h, bar_age_h = core_worst
+                sample_name = worst_p.name
             fresh = eff_age_h <= max_age_hours
             checks[key] = {
                 "path": rel,
@@ -568,7 +697,7 @@ def check_live_data_freshness(
                 "age_hours": round(mtime_age_h, 2),
                 "bar_age_hours": round(bar_age_h, 2),
                 "effective_age_hours": round(eff_age_h, 2),
-                "sample_file": newest_path.name,
+                "sample_file": sample_name,
                 "reason": "ok" if fresh else "stale",
             }
             if is_req and not fresh:
@@ -650,7 +779,14 @@ def run_grand_main_forward_tick(
             "all_exchanges_target_weights": {},
         }
 
-    fresh = check_live_data_freshness(root_p, now_ts=now_val) if enforce_freshness else {"passed": True, "reasons": [], "skipped": True}
+    validated_snapshot: Dict[Path, bytes] = {}
+    if enforce_freshness:
+        try:
+            fresh = check_live_data_freshness(root_p, now_ts=now_val, _snapshot_out=validated_snapshot)
+        except TypeError:
+            fresh = check_live_data_freshness(root_p, now_ts=now_val)
+    else:
+        fresh = {"passed": True, "reasons": [], "skipped": True}
     if enforce_freshness and not fresh["passed"]:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -667,10 +803,13 @@ def run_grand_main_forward_tick(
             "all_exchanges_target_weights": {},
         }
 
-    # HIGH #1: On disk-backed ticks (panel is None), ALWAYS scan live feed dirs for unclosed/future bars
-    # (across .parquet, .csv, .jsonl including SOL.csv / SOL.jsonl / etf_live) EVEN when enforce_freshness=False!
+    # HIGH #1: On disk-backed ticks (panel is None), ALWAYS scan live feed dirs for unclosed/future/malformed bars
+    # AND capture the exact immutable validated bytes snapshot EVEN when enforce_freshness=False!
     if panel is None and not enforce_freshness:
-        unclosed_scan = check_live_data_freshness(root_p, now_ts=now_val)
+        try:
+            unclosed_scan = check_live_data_freshness(root_p, now_ts=now_val, _snapshot_out=validated_snapshot)
+        except TypeError:
+            unclosed_scan = check_live_data_freshness(root_p, now_ts=now_val)
         future_reasons = [
             r for r in (unclosed_scan.get("reasons") or [])
             if "future_bar_skew" in r or "future_skew" in r or "malformed_feed_file" in r
@@ -694,10 +833,16 @@ def run_grand_main_forward_tick(
     if panel is not None:
         use_panel = panel
     else:
+        snap_arg = validated_snapshot if validated_snapshot else None
         try:
-            use_panel = gm.load_grand_main_real_panel_from_disk(root_p, now_ts=now_val)
+            use_panel = gm.load_grand_main_real_panel_from_disk(
+                root_p, now_ts=now_val, validated_file_bytes=snap_arg
+            )
         except TypeError:
-            use_panel = gm.load_grand_main_real_panel_from_disk(root_p)
+            try:
+                use_panel = gm.load_grand_main_real_panel_from_disk(root_p, now_ts=now_val)
+            except TypeError:
+                use_panel = gm.load_grand_main_real_panel_from_disk(root_p)
 
     # HIGH #1: If disk loader detected ANY unclosed bar (e.g. index=Nov 22 + open_time=Nov 23T00:00Z before midnight close),
     # fail closed UNCONDITIONALLY even when enforce_freshness=False!

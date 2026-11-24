@@ -3336,13 +3336,51 @@ def _compute_net_costed_top150_pillars(
     return out_dates, meta_map
 
 
+def _can_read_parquet(
+    path: Path,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+) -> bool:
+    """When a validated live-feed snapshot is supplied, strictly restrict live reads to that snapshot (zero TOCTOU create/delete/swap)."""
+    if validated_file_bytes is not None:
+        pnorm = str(path).replace("\\", "/").lower()
+        if "/data/hl/live/d1/" in pnorm or "/data/hl/live/funding/" in pnorm:
+            return (path.resolve() in validated_file_bytes) or (path in validated_file_bytes)
+    return path.exists()
+
+
+def _read_parquet_verified(
+    path: Path,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+) -> Any:
+    """Read a Parquet file from validated immutable bytes (zero TOCTOU) with CRC32 page checksum verification."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rp = path.resolve()
+    raw_bytes: Optional[bytes] = None
+    if validated_file_bytes is not None:
+        raw_bytes = validated_file_bytes.get(rp)
+        if raw_bytes is None:
+            raw_bytes = validated_file_bytes.get(path)
+    if raw_bytes is None:
+        raw_bytes = path.read_bytes()
+    if len(raw_bytes) < 12 or raw_bytes[:4] != b"PAR1" or raw_bytes[-4:] != b"PAR1":
+        raise ValueError(f"parquet_bad_magic:{path.name}")
+    pf = pq.ParquetFile(pa.BufferReader(raw_bytes), page_checksum_verification=True)
+    try:
+        table = pf.read()
+    finally:
+        pf.close()
+    return table.to_pandas()
+
+
 def _parse_scalar_ts_utc_close_and_date(
     val: Any, *, is_daily: bool = True, col_name: str = ""
 ) -> Tuple[Optional[float], Optional[Any]]:
-    """Unit-aware UTC timestamp parser handling epoch s/ms/ns (incl. numpy ints), Timestamp, datetime & ISO strings.
+    """Unit-aware UTC timestamp parser handling epoch s/ms/us/ns (incl. numpy ints), Timestamp, datetime & ISO strings.
 
     Rejects small RangeIndex integers (< 946684800 / 2000-01-01) and NEVER adds +24h to explicit
-    close-timestamp columns (e.g. ``bar_close_ts_ms``).
+    close-timestamp or arrival-timestamp columns (e.g. ``bar_close_ts_ms``, ``arrival_ts_ms``).
     """
     from datetime import datetime, timedelta, timezone
     import pandas as pd
@@ -3368,10 +3406,12 @@ def _parse_scalar_ts_utc_close_and_date(
         fv = float(val)
         if not math.isfinite(fv) or fv < 946_684_800.0:  # >= 2000-01-01 UTC; excludes RangeIndex 0,1,2...
             return None, None
-        if fv > 1e14:
-            t_sec = fv / 1e9
-        elif fv > 1e11:
-            t_sec = fv / 1e3
+        if fv >= 1e17:
+            t_sec = fv / 1e9  # nanoseconds
+        elif fv >= 1e14:
+            t_sec = fv / 1e6  # microseconds
+        elif fv >= 1e11:
+            t_sec = fv / 1e3  # milliseconds
         else:
             t_sec = fv
     else:
@@ -3395,13 +3435,25 @@ def _parse_scalar_ts_utc_close_and_date(
             return None, None
     if t_sec is None or not math.isfinite(t_sec) or t_sec < 946_684_800.0:
         return None, None
-    dt_u = datetime.fromtimestamp(t_sec, tz=timezone.utc)
-    is_explicit_close = "close" in col_name.lower()
-    is_midnight = (dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0)
-    close_ts = (t_sec + 86_400.0) if (is_daily and not is_explicit_close and is_midnight) else t_sec
+    try:
+        dt_u = datetime.fromtimestamp(t_sec, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return t_sec, None
+    col_l = col_name.lower()
+    is_explicit_close = ("close" in col_l) or ("arrival" in col_l) or ("received" in col_l) or ("ingested" in col_l)
+    is_midnight = (dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0 and dt_u.microsecond == 0)
+    if is_daily and not is_explicit_close:
+        if is_midnight:
+            close_ts = t_sec + 86_400.0
+        else:
+            # Off-grid intraday timestamp on a UTC daily bar cannot close before UTC day end!
+            day_start = datetime(dt_u.year, dt_u.month, dt_u.day, tzinfo=timezone.utc).timestamp()
+            close_ts = day_start + 86_400.0
+    else:
+        close_ts = t_sec
     # An explicit midnight close timestamp (e.g. bar_close_ts_ms=2026-11-23T00:00Z) labels the open-labelled
     # daily bar that opened 24h earlier (2026-11-22), so the newest closed bar is preserved!
-    label_dt = (dt_u - timedelta(days=1)) if (is_daily and is_explicit_close and is_midnight) else dt_u
+    label_dt = (dt_u - timedelta(days=1)) if (is_daily and ("close" in col_l) and is_midnight) else dt_u
     return close_ts, pd.Timestamp(label_dt.strftime("%Y-%m-%d"))
 
 
@@ -3411,7 +3463,7 @@ def _read_closed_daily_parquet_series(
     *,
     now_ts: Optional[float] = None,
 ) -> Tuple[Any, bool]:
-    """Align daily parquet using MAX(index, all timestamp columns) and flag ANY unclosed bar (> now_ts)."""
+    """Align daily parquet using MAX(index, all timestamp columns) and flag ANY unclosed or missing-timestamp populated row."""
     import pandas as pd
 
     n_rows = len(df)
@@ -3426,14 +3478,18 @@ def _read_closed_daily_parquet_series(
             eff_close_ts[i] = c_ts
             eff_dates[i] = c_dt
 
-    for tcol in ("open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "event_ts_ms"):
+    for tcol in (
+        "open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "event_ts_ms",
+        "arrival_ts_ms", "arrival_ts", "received_ts_ms", "received_ts", "ingested_ts_ms",
+    ):
         if tcol in df.columns:
             col_vals = df[tcol].tolist()
+            is_arrival = ("arrival" in tcol) or ("received" in tcol) or ("ingested" in tcol)
             for i in range(n_rows):
                 c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol)
                 if c_ts is not None and (eff_close_ts[i] is None or c_ts > eff_close_ts[i]):
                     eff_close_ts[i] = c_ts
-                if c_dt is not None and (eff_dates[i] is None or c_dt > eff_dates[i]):
+                if (not is_arrival) and c_dt is not None and (eff_dates[i] is None or c_dt > eff_dates[i]):
                     eff_dates[i] = c_dt
 
     vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
@@ -3443,12 +3499,15 @@ def _read_closed_daily_parquet_series(
     for i in range(n_rows):
         if not math.isfinite(vals[i]):
             continue
-        if eff_close_ts[i] is not None and now_ts is not None and eff_close_ts[i] > now_ts:
+        if eff_close_ts[i] is None or eff_dates[i] is None:
+            # Populated data row with missing/null timestamp MUST fail closed (never silently dropped!)
             saw_unclosed = True
             continue
-        if eff_dates[i] is not None:
-            kept_dates.append(eff_dates[i])
-            kept_vals.append(float(vals[i]))
+        if now_ts is not None and eff_close_ts[i] > now_ts:
+            saw_unclosed = True
+            continue
+        kept_dates.append(eff_dates[i])
+        kept_vals.append(float(vals[i]))
     if not kept_dates:
         return pd.Series(dtype=float), saw_unclosed
     s = pd.Series(kept_vals, index=pd.DatetimeIndex(kept_dates))
@@ -3461,6 +3520,7 @@ def _load_live_core_early_nov_sleeves(
     *,
     now_ts: Optional[float] = None,
     unclosed_flag: Optional[List[bool]] = None,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
 ) -> Tuple[List[Tuple[str, str, str, bool, List[str], List[float], bool]], List[str]]:
     """Run APEX's real early-Nov Live Core sleeves on real PC parquets (strictly causal & costed)."""
     import numpy as np
@@ -3470,7 +3530,7 @@ def _load_live_core_early_nov_sleeves(
     warnings: List[str] = []
     d0, d1 = pd.Timestamp(dates[0]), pd.Timestamp(dates[-1])
 
-    # Load real HL D1 closes + live overlay + real HL funding (with strict closed-bar check across ALL core coins!)
+    # Load real HL D1 closes + live overlay + real HL funding (with strict closed-bar & validated-snapshot check across ALL core coins!)
     hl_close: Dict[str, pd.Series] = {}
     hl_fund: Dict[str, pd.Series] = {}
     core_coins = (
@@ -3480,9 +3540,9 @@ def _load_live_core_early_nov_sleeves(
     for coin in core_coins:
         s_c: Optional[pd.Series] = None
         for p in (root_p / "data" / "hl" / "d1" / f"{coin}.parquet", root_p / "data" / "hl" / "live" / "d1" / f"{coin}.parquet"):
-            if p.exists():
+            if _can_read_parquet(p, validated_file_bytes):
                 try:
-                    df = pd.read_parquet(p)
+                    df = _read_parquet_verified(p, validated_file_bytes)
                     col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
                     if col:
                         ser, unc = _read_closed_daily_parquet_series(df, col, now_ts=now_ts)
@@ -3491,21 +3551,23 @@ def _load_live_core_early_nov_sleeves(
                         if len(ser) > 0:
                             s_c = ser if s_c is None else ser.combine_first(s_c).sort_index()
                 except Exception:
-                    pass
+                    if "/live/" in str(p).replace("\\", "/").lower() and unclosed_flag is not None:
+                        unclosed_flag[0] = True
         if s_c is not None and len(s_c) > 0:
             hl_close[coin] = s_c
         # Real HL funding
         fp = root_p / "data" / "hl" / "live" / "funding" / f"{coin}.parquet"
-        if fp.exists():
+        if _can_read_parquet(fp, validated_file_bytes):
             try:
-                fdf = pd.read_parquet(fp)
+                fdf = _read_parquet_verified(fp, validated_file_bytes)
                 fcol = next((c for c in ("fundingRate", "funding", "rate", "r") if c in fdf.columns), None)
                 if fcol:
                     fidx = pd.to_datetime(fdf.index).tz_localize(None).normalize()
                     fser = pd.Series(pd.to_numeric(fdf[fcol], errors="coerce").to_numpy(dtype=float), index=fidx)
                     hl_fund[coin] = fser.groupby(fser.index).sum().sort_index()
             except Exception:
-                pass
+                if unclosed_flag is not None:
+                    unclosed_flag[0] = True
 
     if hl_close:
         P_hl = pd.DataFrame(hl_close).sort_index()
@@ -3709,6 +3771,7 @@ def load_grand_main_real_panel_from_disk(
     start_date: str = "2024-01-01",
     end_date: Optional[str] = None,
     now_ts: Optional[float] = None,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
 ) -> GrandMarketPanel:
     """Invoke ALL real on-disk PC engines across Waves 1-18 and align onto one causal daily panel."""
     import importlib
@@ -3744,7 +3807,7 @@ def load_grand_main_real_panel_from_disk(
         return tuple(arr)
 
     # Freshness audit on real live directories (separated cleanly from historical sim!)
-    now_ts = time.time()
+    wall_now_ts = now_eff
     fresh_info: Dict[str, Any] = {}
     for label, rel in (
         ("hl_live_d1", "data/hl/live/d1"),
@@ -3760,7 +3823,7 @@ def load_grand_main_real_panel_from_disk(
                     mtimes.append(p.stat().st_mtime)
             if mtimes:
                 newest = max(mtimes)
-                age_h = (now_ts - newest) / 3600.0 if newest <= now_ts + 5.0 else 999.0
+                age_h = (wall_now_ts - newest) / 3600.0 if newest <= wall_now_ts + 5.0 else 999.0
                 fresh_info[label] = {"files": len(mtimes), "newest_age_h": round(max(0.0, age_h), 2), "fresh_48h": (0.0 <= age_h <= 48.0)}
             else:
                 fresh_info[label] = {"files": 0, "newest_age_h": None, "fresh_48h": False}
@@ -3777,21 +3840,22 @@ def load_grand_main_real_panel_from_disk(
         root_p / "data" / "hl" / "live" / "d1" / "BTC.parquet",
         root_p / "data" / "hl" / "d1" / "BTC.parquet",
     ):
-        if bp.exists():
+        if _can_read_parquet(bp, validated_file_bytes):
             try:
-                df = pd.read_parquet(bp)
+                df = _read_parquet_verified(bp, validated_file_bytes)
                 col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
                 if col:
                     s = _read_closed_daily_parquet(bp, df, col)
                     if len(s) > 0:
                         hl_btc_c = s if hl_btc_c is None else hl_btc_c.combine_first(s).sort_index()
             except Exception:
-                pass
+                if "/live/" in str(bp).replace("\\", "/").lower():
+                    saw_unclosed_source_bar = True
     btc_c: Optional[Any] = hl_btc_c
     bn_btc_p = root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet"
     if bn_btc_p.exists():
         try:
-            df = pd.read_parquet(bn_btc_p)
+            df = _read_parquet_verified(bn_btc_p, validated_file_bytes)
             col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
             if col:
                 s = _read_closed_daily_parquet(bn_btc_p, df, col)
@@ -3889,6 +3953,7 @@ def load_grand_main_real_panel_from_disk(
         dates,
         now_ts=(now_eff if now_ts is not None else None),
         unclosed_flag=core_unclosed,
+        validated_file_bytes=validated_file_bytes,
     )
     if core_unclosed[0]:
         saw_unclosed_source_bar = True

@@ -12,9 +12,15 @@ from apex.fund import apex_grand_combined_main_stack as gm
 from apex.fund import grand_main_live_shadow as shadow
 
 
-def _seed_fresh_live_dirs(root: Path, mtime: float, bar_iso: str = "2026-11-23T08:00:00Z") -> None:
+def _seed_fresh_live_dirs(
+    root: Path,
+    mtime: float,
+    bar_iso: str = "2026-11-23T08:00:00Z",
+    d1_iso: str | None = None,
+) -> None:
+    d1_bar = d1_iso if d1_iso is not None else ("2026-11-22T00:00:00Z" if bar_iso.startswith("2026-11-23") else bar_iso)
     for rel, row in (
-        ("data/hl/live/d1/BTC.csv", f"timestamp,close\n{bar_iso},91000.0\n"),
+        ("data/hl/live/d1/BTC.csv", f"open_time,close\n{d1_bar},91000.0\n"),
         ("data/hl/live/funding/BTC.csv", f"timestamp,fundingRate\n{bar_iso},0.0001\n"),
     ):
         p = root / rel
@@ -1073,3 +1079,166 @@ def test_codex_round14_ragged_empty_csv_strict_jsonl_parquet_checksum_and_zero_b
 
     # Control: healthy fixture still passes after cleanup!
     assert shadow.check_live_data_freshness(tmp_path, now_ts=now_09)["passed"] is True
+
+
+def test_codex_round15_toctou_snapshot_hourly_cadence_null_row_core_freshness_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing ALL three Codex Round-15 blocking HIGHs + all confirmed gaps."""
+    from datetime import datetime, timezone
+    import struct
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    now_0915 = datetime(2026, 11, 23, 9, 15, 0, tzinfo=timezone.utc).timestamp()
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    lh_dir = tmp_path / "data" / "live_hl"
+    etf_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, lh_dir, etf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    close_ms = [int((pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)).timestamp() * 1000) for d in btc_idx]
+    closes = [1000.0 + float(i) for i in range(len(btc_idx))]
+    closes[-1] = 1052.0
+    btc_pq = d1_dir / "BTC.parquet"
+    tbl_btc = pa.table({
+        "bar_close_ts_ms": pa.array(close_ms, type=pa.int64()),
+        "c": pa.array(closes, type=pa.float64()),
+        "v": pa.array([1e6] * len(btc_idx), type=pa.float64()),
+    })
+    pq.write_table(tbl_btc, btc_pq, compression="NONE", use_dictionary=False, write_statistics=False, write_page_checksum=True)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T09:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_0915 - 600.0, now_0915 - 600.0))
+
+    def _assert_both_fail_closed() -> None:
+        assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=False, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 1. Blocking HIGH #1 (TOCTOU): Replacing BTC.parquet with mutated-close bytes (1500.0, invalid CRC32)
+    #    AFTER freshness scan returns MUST NEVER feed 1500.0 into the loader (exact validated 1052.0 snapshot used)!
+    orig_btc_bytes = btc_pq.read_bytes()
+    mutated_btc_bytes = orig_btc_bytes.replace(struct.pack("<d", 1052.0), struct.pack("<d", 1500.0), 1)
+    assert mutated_btc_bytes != orig_btc_bytes
+    seen_last_btc_close: list[float] = []
+    real_check = shadow.check_live_data_freshness
+    real_load = gm.load_grand_main_real_panel_from_disk
+
+    def _swap_after_check(*args, **kwargs):
+        res = real_check(*args, **kwargs)
+        tmp_bad = d1_dir / "BTC.parquet.bad"
+        tmp_bad.write_bytes(mutated_btc_bytes)
+        os.replace(tmp_bad, btc_pq)
+        return res
+
+    def _spy_load(*args, **kwargs):
+        p = real_load(*args, **kwargs)
+        seen_last_btc_close.append(float(p.btc_close[-1]))
+        return p
+
+    monkeypatch.setattr(shadow, "check_live_data_freshness", _swap_after_check)
+    monkeypatch.setattr(gm, "load_grand_main_real_panel_from_disk", _spy_load)
+    for enf in (True, False):
+        btc_pq.write_bytes(orig_btc_bytes)
+        os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+        seen_last_btc_close.clear()
+        shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=enf, dry_run=True)
+        assert seen_last_btc_close == [1052.0], f"TOCTOU leak under enforce_freshness={enf}: {seen_last_btc_close}"
+
+    # Direct loader call without snapshot on corrupted CRC32 bytes MUST ALSO fail closed!
+    btc_pq.write_bytes(mutated_btc_bytes)
+    p_corrupt = real_load(tmp_path, now_ts=now_0915)
+    assert p_corrupt.has_unclosed_source_bar is True
+
+    monkeypatch.setattr(shadow, "check_live_data_freshness", real_check)
+    monkeypatch.setattr(gm, "load_grand_main_real_panel_from_disk", real_load)
+    btc_pq.write_bytes(orig_btc_bytes)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 2. Blocking HIGH #2: Still-open hourly candles (09:00 at 09:15 -> closes at 10:00!) & off-grid daily 01:00 MUST fail closed!
+    eth_1h = lh_dir / "ETH_1h.parquet"
+    pd.DataFrame({"close": [2000.0]}, index=pd.DatetimeIndex([pd.Timestamp("2026-11-23T09:00:00Z")])).to_parquet(eth_1h)
+    os.utime(eth_1h, (now_0915 - 300.0, now_0915 - 300.0))
+    _assert_both_fail_closed()
+    eth_1h.unlink()
+
+    eth_h1_csv = etf_dir / "ETHUSDT_H1.csv"
+    eth_h1_csv.write_text("open_time,close\n2026-11-23T09:00:00Z,2000\n", encoding="utf-8")
+    os.utime(eth_h1_csv, (now_0915 - 300.0, now_0915 - 300.0))
+    _assert_both_fail_closed()
+    eth_h1_csv.unlink()
+
+    # Valid closed 08:00 hourly candle (closes at 09:00 <= 09:15) MUST pass!
+    eth_h1_ok = etf_dir / "ETHUSDT_H1.csv"
+    eth_h1_ok.write_text("open_time,close\n2026-11-23T08:00:00Z,2000\n", encoding="utf-8")
+    os.utime(eth_h1_ok, (now_0915 - 300.0, now_0915 - 300.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is True
+    eth_h1_ok.unlink()
+
+    # Off-grid daily open_time (01:00 on current day OR past day) MUST fail closed!
+    for off_iso in ("2026-11-23T01:00:00Z", "2026-11-22T01:00:00Z"):
+        og = d1_dir / "SOL.csv"
+        og.write_text(f"open_time,close\n{off_iso},210.0\n", encoding="utf-8")
+        os.utime(og, (now_0915 - 300.0, now_0915 - 300.0))
+        _assert_both_fail_closed()
+        og.unlink()
+
+    # 3. Blocking HIGH #3: Populated Parquet row with null bar_close_ts_ms MUST fail closed (both freshness & loader)!
+    tbl_null = pa.table({
+        "bar_close_ts_ms": pa.array(close_ms + [None], type=pa.int64()),
+        "c": pa.array(closes + [999.0], type=pa.float64()),
+        "v": pa.array([1e6] * (len(btc_idx) + 1), type=pa.float64()),
+    })
+    pq.write_table(tbl_null, btc_pq, write_page_checksum=True)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+    _assert_both_fail_closed()
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, now_ts=now_0915).has_unclosed_source_bar is True
+    btc_pq.write_bytes(orig_btc_bytes)
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 4. Gap A: Stale consumed BTC.parquet (49h old) MUST NOT borrow freshness from unrelated fresh SOL.csv!
+    os.utime(btc_pq, (now_0915 - 49.0 * 3600.0, now_0915 - 49.0 * 3600.0))
+    sol_fresh = d1_dir / "SOL.csv"
+    sol_fresh.write_text("open_time,close\n2026-11-22T00:00:00Z,210.0\n", encoding="utf-8")
+    os.utime(sol_fresh, (now_0915 - 60.0, now_0915 - 60.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is False
+    assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_0915, enforce_freshness=True, dry_run=True)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    sol_fresh.unlink()
+    os.utime(btc_pq, (now_0915 - 600.0, now_0915 - 600.0))
+
+    # 5. Gap B & C: Microsecond future epoch, non-monotonic CSV order, future arrival_ts_ms, and EOF bare CR JSONL MUST ALL fail closed!
+    us_csv = d1_dir / "SOL.csv"
+    us_csv.write_text("open_time,c\n1795478400000000,100\n", encoding="utf-8")
+    os.utime(us_csv, (now_0915 - 900.0, now_0915 - 900.0))
+    _assert_both_fail_closed()
+    us_csv.unlink()
+
+    nm_csv = d1_dir / "SOL.csv"
+    nm_csv.write_text("open_time,c\n2026-11-22T00:00:00Z,101\n2026-11-21T00:00:00Z,100\n", encoding="utf-8")
+    os.utime(nm_csv, (now_0915 - 900.0, now_0915 - 900.0))
+    _assert_both_fail_closed()
+    nm_csv.unlink()
+
+    arr_jl = d1_dir / "SOL.jsonl"
+    arr_jl.write_text('{"open_time":"2026-11-22T00:00:00Z","arrival_ts_ms":1795478400000,"c":100}\n', encoding="utf-8")
+    os.utime(arr_jl, (now_0915 - 900.0, now_0915 - 900.0))
+    _assert_both_fail_closed()
+    arr_jl.unlink()
+
+    cr_jl = d1_dir / "SOL.jsonl"
+    cr_jl.write_bytes(b'{"open_time":"2026-11-22T00:00:00Z","c":100}\r')
+    os.utime(cr_jl, (now_0915 - 900.0, now_0915 - 900.0))
+    _assert_both_fail_closed()
+    cr_jl.unlink()
+
+    # Control: clean fixture passes again!
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_0915)["passed"] is True
