@@ -203,9 +203,9 @@ def test_hl_native_paxg_gold_trend_closed_and_unclosed_fail_closed(tmp_path):
 # 2. APEX Terminal v18.0.0 UI, Smart Navigation & Wave 20 Telemetry Tests
 # ---------------------------------------------------------------------------
 def test_terminal_v18_version_and_sw_shell():
-    assert S.VERSION == "18.1.0"
+    assert S.VERSION == "19.0.0"
     sw_src = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v18-2";' in sw_src
+    assert 'const SHELL = "apex-shell-v19-0";' in sw_src
 
 
 def test_terminal_v18_golive_pill_wizard_declutter_and_fuzzy_cmdk(tmp_path):
@@ -1204,3 +1204,85 @@ process.stdout.write(JSON.stringify({ ck, st, sparseCk }));
     assert "Explore All 73 Sleeves" not in sp
     assert "Explore Strategy Arsenal" in sp
     assert "Ledger VALID" not in sp
+
+
+def test_v19_frontier_unified_home_honesty_and_modes(tmp_path):
+    """Verify Frontier v19.0.0 puts the Flagship Hero on default #/home, fixes all honesty bugs, and enforces viewer RBAC."""
+    vm_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const bundle = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const appCode = fs.readFileSync(bundle.appJs, "utf8");
+function runRole(role) {
+  const els = new Map();
+  function makeEl(id) {
+    return { id: id || "", value: "", content: "", innerHTML: "", textContent: "", open: false, hidden: false, dataset: {}, style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+      getAttribute(k) { return k === "content" ? this.content : null; },
+      appendChild() {}, querySelector: (s) => getEl(s), querySelectorAll: () => [], focus() {}, close() {}, showModal() {} };
+  }
+  function getEl(sel) { if (!els.has(sel)) els.set(sel, makeEl(sel)); return els.get(sel); }
+  getEl('meta[name="apex-role"]').content = role;
+  const loc = { hash: "#/home", pathname: "/v2/", search: "", origin: "http://127.0.0.1:8765", protocol: "http:" };
+  const sb = {
+    window: { location: loc, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }), navigator: {}, history: { replaceState() {}, pushState() {} }, innerWidth: 1280 },
+    document: { documentElement: makeEl("html"), body: makeEl("body"), getElementById: (id) => getEl("#" + id), querySelector: (sel) => getEl(sel), querySelectorAll: () => [], addEventListener() {}, createElement: (tag) => makeEl(tag), dispatchEvent() {} },
+    location: loc, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve("") }),
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, requestAnimationFrame: () => 0,
+    URLSearchParams, console,
+  };
+  sb.window.document = sb.document; sb.window.localStorage = sb.localStorage; sb.globalThis = sb;
+  vm.createContext(sb);
+  vm.runInContext(appCode + '\nglobalThis.__app = { PAGES, DATA, UI, keyOf, needs, warRoomHtml, drawChrome, route };', sb, { filename: "app.js" });
+  sb.__app.DATA[sb.__app.keyOf("/api/cockpit")] = { body: { brief: { headline: "ok", bullets: [] }, glossary: [], grand_main_stack: bundle.gm }, at: Date.now() };
+  sb.__app.DATA[sb.__app.keyOf("/api/overview")] = { body: { flags: [{ runner: "stack_core/testnet", flag: "HALT" }], health: { bad: [] } }, at: Date.now() };
+  sb.__app.DATA[sb.__app.keyOf("/api/war-room")] = { body: { ai_council: {}, go_live: {} }, at: Date.now() };
+  sb.__app.DATA[sb.__app.keyOf("/api/mainnet")] = { body: { armed: false, halt: false, flatten: false }, at: Date.now() };
+  sb.__app.UI.money = "paper";
+  const homeHtml = sb.__app.PAGES.home.render({ sec: "home", tab: "overview" });
+  const needList = sb.__app.needs();
+  const wrHtml = sb.__app.warRoomHtml();
+  const sysNeeds = sb.__app.PAGES.system.needs({ sec: "system", tab: "status" });
+  sb.__app.drawChrome({ sec: "home", tab: "overview" });
+  const tabbarHtml = getEl("#tabbar").innerHTML;
+  return { homeHtml, needList, wrHtml, sysNeeds, tabbarHtml };
+}
+process.stdout.write(JSON.stringify({ owner: runRole("owner"), viewer: runRole("viewer") }));
+"""
+    gm = {
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "enabled": True,
+        "forward_active": True,
+        "summary_present": True,
+        "forward_tick": {"all_exchanges_nav_usd": "414542.07", "all_exchanges_gross": 3.64, "regime": "TREND_EXPANSION", "latest_bar_date": "2026-11-23", "ledger_valid": True, "ledger_entries": 1, "exact_conservation": True},
+        "verified_study": {"cagr_pct": 30.59, "sharpe": 1.80, "max_dd_pct": 12.85, "days": 997, "hl_only_cagr_pct": 6.68},
+        "sleeve_hygiene": {"total_sleeves": 66, "active_diamonds": 17, "active_diversifiers": 10, "causally_quarantined_bleeders": 23},
+        "live_target_sleeves": [{"sleeve_id": "spot_basis_notices_combined", "weight": 0.728, "notional_per_100k_usd": 72800.0}],
+        "venue_split_100k": [],
+    }
+    out = _run_node(vm_script, tmp_path, payload={"appJs": str(APP_JS), "gm": gm})
+    # 1. Default #/home renders the Frontier Flagship Super-Stack right on landing page!
+    assert 'data-frontier-home="1"' in out["owner"]["homeHtml"]
+    assert "$414,542" in out["owner"]["homeHtml"]
+    assert 'id="fv-home-equity"' in out["owner"]["homeHtml"]
+    assert 'id="fv-home-allocator"' in out["owner"]["homeHtml"]
+    assert 'data-enter-preview="1"' in out["owner"]["homeHtml"]
+    assert "Tick Paper Now" in out["owner"]["homeHtml"]
+    # 2. Cross-lens safety: Testnet HALT is visible even while viewing Paper mode!
+    assert any("HALT" in x["text"] and "Testnet" in x["text"] for x in out["owner"]["needList"])
+    # 3. Honest DDQ empty badge (no fabricated "AIMA DDQ Ready")
+    assert "DDQ not generated" in out["owner"]["wrHtml"]
+    assert "AIMA DDQ Ready" not in out["owner"]["wrHtml"]
+    # 4. Mobile tabbar cleanly capped at <= 6 icons (no 9-icon overflow; viewer gets 5)
+    assert out["owner"]["tabbarHtml"].count("<a ") == 6
+    assert out["viewer"]["tabbarHtml"].count("<a ") == 5
+    # 5. Viewer isolation: zero data-act, zero OWNER_ONLY fetches on System, zero Preview button
+    assert 'data-act=' not in out["viewer"]["homeHtml"]
+    assert 'data-enter-preview=' not in out["viewer"]["homeHtml"]
+    assert ["/api/services"] not in out["viewer"]["sysNeeds"]
+    assert "Tear Sheet (PDF)" in out["viewer"]["homeHtml"]

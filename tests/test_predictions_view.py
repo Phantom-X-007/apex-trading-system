@@ -304,7 +304,7 @@ def test_rich_mock_state_parsing_across_all_on_disk_engines(tmp_path):
         }
     ])
 
-    payload = PD.build_predictions_and_performance_payload(root=tmp_path)
+    payload = PD.build_predictions_and_performance_payload(root=tmp_path, as_of_utc="2026-11-22T12:00:00Z")
     json.dumps(payload, allow_nan=False)
 
     assert payload["summary"]["live_on_disk_feeds_active"] == 9
@@ -469,7 +469,7 @@ def test_secret_refusal_0x_scrubbing_and_rfc8259_nan_guard(tmp_path):
         },
     })
 
-    payload = PD.build_predictions_and_performance_payload(root=tmp_path)
+    payload = PD.build_predictions_and_performance_payload(root=tmp_path, as_of_utc="2026-11-22T12:00:00Z")
     blob = json.dumps(payload, allow_nan=False)
 
     assert secret_sentinel not in blob

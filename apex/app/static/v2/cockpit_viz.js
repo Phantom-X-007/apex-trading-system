@@ -2287,7 +2287,7 @@
   /* ================================================================== 5. PLAIN-ENGLISH 5-SECOND BRIEF */
   function sanitizeGrade(raw) {
     const g = String(raw || "").trim().toUpperCase();
-    if (g === "A+" || g === "A" || g === "B" || g === "C" || g === "D") return g;
+    if (g === "A+" || g === "A" || g === "B" || g === "C" || g === "D" || g === "N/A") return g;
     return "B";
   }
 
@@ -2297,6 +2297,7 @@
     if (g === "A") return "grade-a ok";
     if (g === "B") return "grade-b info";
     if (g === "C") return "grade-c warn";
+    if (g === "N/A") return "grade-na muted";
     return "grade-d bad";
   }
 

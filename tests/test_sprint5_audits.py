@@ -133,7 +133,9 @@ def test_a8_a10_a16_a18_ui_contracts():
     # Mobile "What happened": 24h clock + non-overlapping mobile width
     assert 'hour12: false' in v2_js
     assert 'min-width: 92px; white-space: nowrap;' in v2_css
-    assert 'apex-shell-v18-2' in sw_js
+    from apex.app import server as S
+    maj, mn = S.VERSION.split(".")[:2]
+    assert f"apex-shell-v{maj}-{mn}" in sw_js
 
 
 def test_a9_and_a10_runbook_sections():
