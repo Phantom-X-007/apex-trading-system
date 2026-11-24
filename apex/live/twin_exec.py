@@ -53,6 +53,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -64,6 +65,7 @@ from .. import hl_xyz as x
 from .. import twin_tape as tt
 from ..compact import _try_lock
 from ..desk.execution import MAX_SLIPPAGE, Fill, Order, Venue
+from ..fsutil import replace_retry
 from ..hl_maker import MAX_BBO_AGE_MS
 from ..hl_recorder import MAX_BACKOFF_S, WS_URL, note
 
@@ -197,6 +199,24 @@ def cloid(slot: int, pair: str, coin: str, leg: str) -> str:
     return "0x" + hashlib.sha256(f"twin_exec|{RULE}|{slot}|{pair}|{coin}|{leg}".encode()).hexdigest()[:32]
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Write text to a unique temp file beside path, flush/fsync, then replace_retry (handles Windows WinError 5/32 locks)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        replace_retry(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 # ------------------------------------------------------------------------------------------------ the paper venue
 class PaperTwinVenue(Venue):
     """Fills at the live quote the board has just seen, in its own state file. No key, no request, nothing signed.
@@ -217,9 +237,7 @@ class PaperTwinVenue(Venue):
         self.s = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {"cash": float(equity), "qty": {}, "mark": {}, "done": {}}
 
     def _save(self) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.s), encoding="utf-8")
-        tmp.replace(self.path)
+        _write_atomic(self.path, json.dumps(self.s))
 
     def mids(self) -> Dict[str, float]:
         """The live mid of each quoted market; for one with no quote now, the last mid seen, so a held leg always has a value."""
@@ -706,7 +724,7 @@ class TwinExecutor:
     def _append(self, name: str, row: dict) -> None:
         path = self.dir / name
         if path.exists() and path.stat().st_size > JOURNAL_MAX_BYTES:
-            path.replace(path.with_suffix(".jsonl.1"))
+            replace_retry(path, path.with_suffix(".jsonl.1"))
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
 
@@ -719,9 +737,7 @@ class TwinExecutor:
         self._append("events.jsonl", {"now": now, "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now / 1000)), "event": what, **more})
 
     def _save(self) -> None:
-        tmp = self.dir / "book.tmp"
-        tmp.write_text(json.dumps(self.st), encoding="utf-8")
-        tmp.replace(self.dir / "book.json")
+        _write_atomic(self.dir / "book.json", json.dumps(self.st))
 
     def write_status(self, now: int) -> dict:
         self._status_at = now / 1000
@@ -737,9 +753,7 @@ class TwinExecutor:
                "closing": [{"pair": k, "why": c["why"], "tries": c["tries"], "left": {g["coin"]: g["left"] for g in c["legs"]}} for k, c in self.st["closing"].items()],
                "quotes": {c: {"bid": q.bid, "ask": q.ask, "age_ms": now - q.recv, "lag_ms": q.recv - q.t} for c, q in sorted(self.board.q.items())},
                "last_decision": self._last}
-        tmp = self.dir / "status.tmp"
-        tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
-        tmp.replace(self.dir / "status.json")
+        _write_atomic(self.dir / "status.json", json.dumps(out, indent=1))
         return out
 
 

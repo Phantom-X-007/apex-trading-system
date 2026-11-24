@@ -1252,8 +1252,9 @@ class StackTestnetVenue(Venue):
                 lev, why_not = self.lower_leverage(o.coin, sym) if tc.LEVERAGE_SWITCH.exists() else (None, "the owner's switch for lowering leverage is off")
                 why = TIER_SKIP + (f": leverage set to {lev}x, sent again next cycle" if lev else f": the position stays at the size the testnet allows ({why_not})")
                 _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
-                                                       "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
-                f = Fill(o.coin, False, 0.0, None, why)                    # the venue's limit, not a fault: counted with the venue skips
+                                                       "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why,
+                                                       "skipped": True, "skip_reason": "TIER_SKIP"})
+                return Fill(o.coin, False, 0.0, None, why)                    # the venue's limit, not a fault: logged under skipped, never fills.jsonl failures
         _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
                                             None if fee is None else float(fee), oid, f.error))
         return f
@@ -1373,6 +1374,8 @@ class StackTestnetVenue(Venue):
         return Fill(f.coin, f.ok, None if f.filled_qty is None else float(f.filled_qty) / self.gear, f.avg_px, f.error) if geared else f
 
     def _record(self, o: Order, f: Fill, fee: Optional[float], oid) -> None:
+        if not f.ok and isinstance(f.error, str) and f.error.startswith(TIER_SKIP):
+            return
         _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
                                             None if fee is None else float(fee), oid, f.error))
 
@@ -1387,7 +1390,8 @@ class StackTestnetVenue(Venue):
             lev, why_not = self.lower_leverage(o.coin, sym) if tc.LEVERAGE_SWITCH.exists() else (None, "the owner's switch for lowering leverage is off")
             why = TIER_SKIP + (f": leverage set to {lev}x, sent again next cycle" if lev else f": the position stays at the size the testnet allows ({why_not})")
             _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
-                                                   "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
+                                                   "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why,
+                                                   "skipped": True, "skip_reason": "TIER_SKIP"})
             f = Fill(o.coin, False, 0.0, None, why)
         return f
 

@@ -58,6 +58,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import secrets
 import time
 from pathlib import Path
 from typing import Callable, Dict, Optional
@@ -66,7 +68,7 @@ import numpy as np
 import pandas as pd
 
 from .. import tv_gold as g
-from ..fsutil import read_parquet_or_aside, read_parquet_safe, write_parquet
+from ..fsutil import read_parquet_or_aside, read_parquet_safe, replace_retry, write_parquet
 
 STATE = Path("state/fund/estate_shadow")
 BARS = Path("data/live_paxg/PAXG_5m.parquet")
@@ -142,15 +144,52 @@ def funding_cut(trades: Dict[str, pd.DataFrame], fund: Dict[str, pd.Series], sta
     return out
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Write text to a unique temp file beside path, flush/fsync, then replace_retry (avoids Windows WinError 5/32 crashes)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        replace_retry(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _append_days(path: Path, new: pd.Series) -> pd.Series:
+    """Append newly final days without rewriting stored days, using atomic write_parquet (fsync + replace_retry)."""
+    path = Path(path)
+    if path.exists():
+        old = pd.read_parquet(path)["net"]
+        if len(old):
+            add = new[new.index > old.index.max()]
+            if not len(add):
+                return old
+            combined = pd.concat([old, add])
+        elif not len(new):
+            return old
+        else:
+            combined = new
+    else:
+        combined = new
+    write_parquet(combined.to_frame("net"), path)
+    return combined
+
+
 def keep(name: str, fresh: pd.Series, final: pd.Timestamp, store: Optional[Path], r: dict, hold: Optional[str] = None) -> pd.Series:
     """The rule's record as stored: the newly final days appended to <store>/<name>_daily.parquet, the days already there left as they were.
     With store None (a direct call) the fresh series is returned unstored. hold says why nothing may be appended this run (a coin not read)."""
     if store is None:
         return fresh
-    from .xyz_shadow import append_days
     Path(store).mkdir(parents=True, exist_ok=True)
     new = fresh.iloc[:0] if hold else fresh[fresh.index < final]
-    kept = append_days(Path(store) / f"{name}_daily.parquet", new.astype(float))
+    kept = _append_days(Path(store) / f"{name}_daily.parquet", new.astype(float))
     r["stored_days"] = int(len(kept))
     r["stored_through"] = str(kept.index[-1].date()) if len(kept) else None
     if hold:
@@ -171,11 +210,9 @@ def provisional(name: str, fresh: Callable[[], pd.Series], marks: Optional[Path]
         return
     try:
         s = fresh().astype(float)
-        Path(marks).mkdir(parents=True, exist_ok=True)
-        tmp = Path(marks) / f"{name}.tmp"
-        tmp.write_text(json.dumps({"ran": now.isoformat(timespec="seconds"), "rule": name, "open": int(open_trades), "total": round(float(s.sum()), 6),
-                                   "days": {str(d.date()): round(float(v), 8) for d, v in s.items()}}), encoding="utf-8")
-        tmp.replace(Path(marks) / f"{name}.json")
+        payload = json.dumps({"ran": now.isoformat(timespec="seconds"), "rule": name, "open": int(open_trades), "total": round(float(s.sum()), 6),
+                              "days": {str(d.date()): round(float(v), 8) for d, v in s.items()}})
+        _write_atomic(Path(marks) / f"{name}.json", payload)
     except Exception as e:                                    # the mark is extra: the stored record and the summary must not depend on it
         r["mark_error"] = f"{type(e).__name__}: {str(e)[:120]}"
 
@@ -429,7 +466,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
         except Exception as e2:                               # a torn file: set aside, so the next run reads the venue's 17 days afresh
             aside = Path(bars_path).with_name(f"{Path(bars_path).name}.torn-{now:%Y%m%d%H%M}")
             try:
-                Path(bars_path).replace(aside)
+                replace_retry(bars_path, aside)
             except OSError:
                 aside = None
             b5, paxg_skip = empty, f"stored PAXG bars unreadable ({type(e2).__name__}){f', moved to {aside.name}' if aside else ''}; PAXG rules skipped this run"
@@ -522,10 +559,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
         out["rules"]["lab_blend"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     if stop:
         out["reads_stopped"] = stop[0]
-    state.mkdir(parents=True, exist_ok=True)
-    tmp = state / "summary.tmp"
-    tmp.write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")
-    tmp.replace(state / "summary.json")
+    _write_atomic(state / "summary.json", json.dumps(out, indent=1, default=str))
     return out
 
 
