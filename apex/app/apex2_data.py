@@ -1044,7 +1044,7 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
         if isinstance(v, float) and not math.isfinite(v):
             return None
         raw_s = v.strip() if isinstance(v, str) else str(v)
-        if not raw_s:
+        if not raw_s or len(raw_s) > 64:
             return None
         try:
             d = Decimal(raw_s)
@@ -1054,6 +1054,8 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
             return None
         if d == 0:
             return "0.00"
+        if abs(d.adjusted()) > 30:
+            return None
         return format(d, "f")
 
     def _btrue(v: Any) -> bool:
@@ -1126,13 +1128,14 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
         for sid, wv in sep_weights_src.items():
             wn = _fnum(wv, 6)
             sid_s = _sval(sid, 96)
-            if sid_s is not None and wn is not None and abs(wn) > 1e-9:
-                parsed_sep.append((sid_s, wn))
-        for sid_s, wn in sorted(parsed_sep, key=lambda kv: (-abs(kv[1]), kv[0])):
+            notional = _fnum_scaled(wn, 100_000.0, 2) if (wn is not None and abs(wn) <= 1e6) else None
+            if sid_s is not None and wn is not None and notional is not None and abs(wn) > 1e-9:
+                parsed_sep.append((sid_s, wn, notional))
+        for sid_s, wn, notional in sorted(parsed_sep, key=lambda kv: (-abs(kv[1]), kv[0])):
             sep_weights_list.append({
                 "sleeve_id": sid_s,
                 "weight": wn,
-                "notional_per_100k_usd": round(wn * 100_000.0, 2),
+                "notional_per_100k_usd": notional,
             })
 
     hl_weights_src = fwd_hl.get("target_weights") if isinstance(fwd_hl.get("target_weights"), dict) else {}
@@ -1142,13 +1145,14 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
         for sid, wv in hl_weights_src.items():
             wn = _fnum(wv, 6)
             sid_s = _sval(sid, 96)
-            if sid_s is not None and wn is not None and abs(wn) > 1e-9:
-                parsed_hl.append((sid_s, wn))
-        for sid_s, wn in sorted(parsed_hl, key=lambda kv: (-abs(kv[1]), kv[0])):
+            notional = _fnum_scaled(wn, 100_000.0, 2) if (wn is not None and abs(wn) <= 1e6) else None
+            if sid_s is not None and wn is not None and notional is not None and abs(wn) > 1e-9:
+                parsed_hl.append((sid_s, wn, notional))
+        for sid_s, wn, notional in sorted(parsed_hl, key=lambda kv: (-abs(kv[1]), kv[0])):
             hl_weights_list.append({
                 "sleeve_id": sid_s,
                 "weight": wn,
-                "notional_per_100k_usd": round(wn * 100_000.0, 2),
+                "notional_per_100k_usd": notional,
             })
 
     # Live 6-venue collateral split (strictly PAPER_SHADOW_ONLY; never conflate with live mainnet)
@@ -1186,15 +1190,18 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
         for vid, sv in col_src.items():
             sn = _fnum(sv, 6)
             vid_s = _sval(vid, 64)
-            if vid_s is not None and sn is not None:
-                parsed_col.append((vid_s, sn))
-        for vid_s, sn in sorted(parsed_col, key=lambda kv: (-kv[1], kv[0])):
+            if vid_s is not None and sn is not None and abs(sn) <= 1e6:
+                sh_pct = _fnum_scaled(sn, 100.0, 2)
+                usd_100k = _fnum_scaled(sn, 100_000.0, 2)
+                if sh_pct is not None and usd_100k is not None:
+                    parsed_col.append((vid_s, sn, sh_pct, usd_100k))
+        for vid_s, _sn, sh_pct, usd_100k in sorted(parsed_col, key=lambda kv: (-kv[1], kv[0])):
             lbl, st = venue_meta.get(vid_s, (vid_s, "PAPER_SHADOW_ONLY"))
             venue_split_100k.append({
                 "venue_id": vid_s,
                 "label": lbl,
-                "share_pct": round(sn * 100.0, 2),
-                "usd_at_100k": round(sn * 100_000.0, 2),
+                "share_pct": sh_pct,
+                "usd_at_100k": usd_100k,
                 "execution_status": st,
             })
 

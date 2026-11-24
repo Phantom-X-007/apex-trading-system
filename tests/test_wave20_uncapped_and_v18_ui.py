@@ -1097,12 +1097,18 @@ def test_v18_1_grand_main_live_paper_cockpit_hero_and_honest_empty_state(tmp_pat
             "live_order_capable": False,
             "as_of_utc": 12345,
             "all_exchanges_separate_snapshot": {
-                "ending_nav_usd": "NaN",
+                "ending_nav_usd": "1e999999999",
                 "exact_conservation": "false",
                 "gross_leverage": 0.0,
                 "regime": 999,
+                "target_weights": {"overflow_sleeve": 1e305, "ok_sleeve": 0.5},
+                "venue_collateral_shares": {"hyperliquid_perp": 1e307, "ic_markets_mt5": 0.5},
             },
-            "hl_only_snapshot": {"ending_nav_usd": "Infinity", "gross_leverage": "bad"},
+            "hl_only_snapshot": {
+                "ending_nav_usd": "Infinity",
+                "gross_leverage": "bad",
+                "target_weights": {"hl_overflow": 1e305, "hl_ok": 0.25},
+            },
             "ledger_verification": {"valid": "false", "entries": "abc", "head_sha256": 123},
         }),
         encoding="utf-8",
@@ -1137,6 +1143,9 @@ def test_v18_1_grand_main_live_paper_cockpit_hero_and_honest_empty_state(tmp_pat
     assert mal_gm["verified_study"]["cagr_pct"] == 50.0  # valid numeric string handled safely without TypeError
     assert mal_gm["verified_study"]["real_historical_market_data"] is False
     assert mal_gm["verified_study"]["lookahead_passed"] is False
+    assert [r["sleeve_id"] for r in mal_gm["live_target_sleeves"]] == ["ok_sleeve"]
+    assert [r["sleeve_id"] for r in mal_gm["hl_only_target_sleeves"]] == ["hl_ok"]
+    assert [r["venue_id"] for r in mal_gm["venue_split_100k"]] == ["ic_markets_mt5"]
     assert json.dumps(mal_gm, allow_nan=False)
 
     # 3. Verify cockpitHtml() & stacksHtml() render both populated and sparse payloads cleanly in Node VM (no invented placeholders)
