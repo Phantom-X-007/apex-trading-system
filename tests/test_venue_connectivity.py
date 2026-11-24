@@ -315,6 +315,32 @@ def test_venue_connectivity_merges_live_inputs_and_handles_dirty_values():
     assert armed_mn["live_order_capable"] is True
     assert armed_mn["pipeline"]["execution_path"]["state"] == "LIVE"
 
+    # Active cap reads state/mainnet/config.json ($30k) instead of falling back to HARD_CAP_USD ($250k)
+    cfg_root = ROOT
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        from pathlib import Path as _P
+        troot = _P(td)
+        (troot / "state" / "mainnet").mkdir(parents=True, exist_ok=True)
+        (troot / "state" / "mainnet" / "config.json").write_text(json.dumps({"cap_usd": 30_000.0}), encoding="utf-8")
+        vc_30k = build_venue_connectivity_payload(
+            root=troot,
+            intafaced_mm={"pilot_envelope": {"hard_cap_usd": 250_000.0}},
+        )
+        mn_30k = next(v for v in vc_30k["venues"] if v["id"] == "hyperliquid_mainnet")
+        assert mn_30k["telemetry"]["cap_usd"] == pytest.approx(30_000.0)
+        assert any("active cap $30,000 (code ceiling $250,000)" in g for g in mn_30k["risk_guardrails"])
+
+        # Without config.json, default active cap is $5,000 (never the $250k code ceiling)
+        (troot / "state" / "mainnet" / "config.json").unlink()
+        vc_def = build_venue_connectivity_payload(
+            root=troot,
+            intafaced_mm={"pilot_envelope": {"hard_cap_usd": 250_000.0}},
+        )
+        mn_def = next(v for v in vc_def["venues"] if v["id"] == "hyperliquid_mainnet")
+        assert mn_def["telemetry"]["cap_usd"] == pytest.approx(5_000.0)
+        assert any("active cap $5,000 (code ceiling $250,000)" in g for g in mn_def["risk_guardrails"])
+
 
 # --------------------------------------------------------------------------- 4. Address & secret scrubbing
 def test_venue_connectivity_scrubs_raw_addresses_and_secrets():

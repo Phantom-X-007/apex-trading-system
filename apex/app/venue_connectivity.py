@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from datetime import datetime, time as dtime, timezone
 import importlib
+import json
 import math
 from pathlib import Path
 import re
@@ -702,11 +703,24 @@ def build_venue_connectivity_payload(
     desk_config = desk.get("config") if isinstance(desk.get("config"), Mapping) else {}
     mm_env = mm.get("pilot_envelope") if isinstance(mm.get("pilot_envelope"), Mapping) else {}
 
+    file_cfg_cap: Optional[float] = None
+    cfg_path = base / "state" / "mainnet" / "config.json"
+    if cfg_path.is_file():
+        try:
+            _raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(_raw_cfg, Mapping):
+                file_cfg_cap = _finite_float(_raw_cfg.get("cap_usd"))
+        except Exception:
+            file_cfg_cap = None
+
     mainnet_cap_usd = _round_clean(
         _finite_float(
             desk_config.get(
                 "cap_usd",
-                desk.get("cap_usd", mm_env.get("hard_cap_usd", 5000.0)),
+                desk.get(
+                    "cap_usd",
+                    file_cfg_cap if file_cfg_cap is not None else 5000.0,
+                ),
             )
         ),
         2,

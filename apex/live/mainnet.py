@@ -434,6 +434,13 @@ def key_in_place(cfg: Optional[dict] = None, env: Mapping[str, str] = os.environ
     return False, "state/mainnet/run.ps1 (from scripts/mainnet_run.ps1.template, filled in by the owner); on a server, the env file of the mainnet service (deploy/README.md)"
 
 
+def _arm_token(rec: Optional[dict]) -> Optional[tuple]:
+    """Identity tuple binding a pass and its signer to the exact ARMED record that authorized it."""
+    if not isinstance(rec, dict):
+        return None
+    return (rec.get("arm_id"), rec.get("at"), rec.get("cap_usd"), rec.get("runner"), rec.get("host"), rec.get("mac"))
+
+
 def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post: Callable = requests.post, check: Optional[Callable] = None) -> dict:
     from . import stack_exec as se
     cfg = config()
@@ -452,7 +459,8 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
                 or str(latest.get("agent_address") or "").lower() != str(cfg.get("agent_address") or "").lower()):
             raise ValueError(f"config changed while arming (cap now ${float(latest['cap_usd']):,.0f}); run readiness and arm again")
         # host: which machine armed. one_pass and the signer refuse an ARMED made on another one (armed_elsewhere).
-        rec = {"at": (now or pd.Timestamp.now(tz="UTC")).isoformat(), "by": by, "cap_usd": float(cfg["cap_usd"]), "runner": cfg["runner"], "host": host_id()}
+        rec = {"arm_id": secrets.token_hex(16), "at": (now or pd.Timestamp.now(tz="UTC")).isoformat(), "by": by,
+               "cap_usd": float(cfg["cap_usd"]), "runner": cfg["runner"], "host": host_id()}
         try:                                             # signed whatever arm_signed says, so switching it on later needs no new arming
             (ARMED.parent / ARM_KEY).unlink(missing_ok=True)       # a new secret at every arming: no earlier record (a disarmed one) verifies
             key = _arm_key(ARMED.parent, create=True)
@@ -1112,7 +1120,7 @@ def _implode_hosts(ex) -> None:
         ex.urls["api"] = fill(api)
 
 
-def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
+def make_exchange(address: str, key: str, factory: Optional[Callable] = None, expected_arm: Optional[dict] = None):
     """ccxt pointed at mainnet, with the signer wrapped: nothing but an order or a cancel by client id can leave this process, and of
     trigger orders only this loop's own protective stop (trigger_refusal). Refuses a ccxt the signer was not tested with (ccxt_refusal)."""
     if factory is None:
@@ -1125,6 +1133,7 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
     _implode_hosts(ex)
     require_mainnet(ex)
     raw = ex.privatePostExchange
+    bound_token = _arm_token(expected_arm)
 
     def check(request) -> None:
         action = (request.get("action") or {}) if isinstance(request, dict) else {}
@@ -1135,10 +1144,16 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
         if why:
             raise RuntimeError(f"refusing to send {why} on mainnet")
         require_mainnet(ex)
-        if not armed():
+        cur = armed()
+        if not cur:
             raise RuntimeError("refusing: mainnet is not armed")
-        if armed_elsewhere():
+        if armed_elsewhere(cur):
             raise RuntimeError("refusing: mainnet was armed on another machine, not this one")
+        if bound_token is not None and _arm_token(cur) != bound_token:
+            raise RuntimeError("refusing: mainnet arm record changed mid-pass")
+        bound_attr = _arm_token(getattr(ex, "_apex_expected_arm", None))
+        if bound_attr is not None and _arm_token(cur) != bound_attr:
+            raise RuntimeError("refusing: mainnet arm record changed mid-pass")
 
     def only_orders(request, *a, **k):
         check(request)
@@ -1624,39 +1639,36 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         return {"status": "off", "reason": "mainnet is not armed"}
     cfg_cap = float(cfg["cap_usd"])
     raw_armed_cap = a.get("cap_usd")
+    cap_mismatch_reason: Optional[str] = None
     if raw_armed_cap is not None:
         try:
             armed_cap_f = float(raw_armed_cap)
         except (TypeError, ValueError):
             armed_cap_f = float("nan")
         if isinstance(raw_armed_cap, bool) or not math.isfinite(armed_cap_f) or not (MIN_EQUITY_USD <= armed_cap_f <= HARD_CAP_USD):
-            disarm("armed record has invalid cap_usd")
-            _alert("APEX MAINNET DISARMED: state/mainnet/ARMED cap_usd is invalid. Arm again in the app.")
-            return {"status": "disarmed", "reason": "armed record has invalid cap_usd"}
-        if abs(cfg_cap - armed_cap_f) > 1e-6:
-            disarm(f"cap changed from armed ${armed_cap_f:,.0f} to ${cfg_cap:,.0f}")
-            _alert(f"APEX MAINNET DISARMED: config cap (${cfg_cap:,.0f}) does not match armed cap (${armed_cap_f:,.0f}). Arm again in the app.")
-            return {"status": "disarmed", "reason": f"config cap (${cfg_cap:,.0f}) does not match armed cap (${armed_cap_f:,.0f})"}
-        effective_cap = min(cfg_cap, armed_cap_f)
+            cap_mismatch_reason = "armed record has invalid cap_usd"
+            effective_cap = min(cfg_cap, DEFAULT_CAP_USD)
+        elif abs(cfg_cap - armed_cap_f) > 1e-6:
+            cap_mismatch_reason = f"config cap (${cfg_cap:,.0f}) does not match armed cap (${armed_cap_f:,.0f})"
+            effective_cap = min(cfg_cap, armed_cap_f)
+        else:
+            effective_cap = min(cfg_cap, armed_cap_f)
     else:
         if cfg_cap > DEFAULT_CAP_USD + 1e-6:
-            disarm(f"legacy ARMED record missing cap_usd while config cap is ${cfg_cap:,.0f}")
-            _alert(f"APEX MAINNET DISARMED: legacy ARMED record has no cap_usd while config cap is ${cfg_cap:,.0f}. Arm again in the app.")
-            return {"status": "disarmed", "reason": "legacy ARMED record missing cap_usd"}
+            cap_mismatch_reason = f"legacy ARMED record missing cap_usd while config cap is ${cfg_cap:,.0f}"
         effective_cap = min(cfg_cap, DEFAULT_CAP_USD)
     hp = host_problem(env)
     if hp:                                           # a name another machine may share: ARMED, the order ids and the stops would read as both machines'
         _tell_once("host", hp, f"APEX MAINNET IS NOT RUNNING: {hp}. If positions are open nothing is watching them: check app.hyperliquid.xyz.")
         return {"status": "off", "reason": hp}
-    away = armed_elsewhere(env=env)
+    away = armed_elsewhere(a, env=env)
     if away:                                         # before anything is read or built: this machine's loop has no business with that account
         _told_away(away, env)                        # the loop ends on "off": without this the owner heard nothing (review, 2026-11-18)
         return {"status": "off", "reason": f"state/mainnet/ARMED was made on {away!r} and this machine is {host_id(env)!r}, so this loop does not run: two armed "
                                            "loops on one account would each trade the whole book. Disarm in the app, check that no other loop runs, and arm again on this machine"}
     r = readiness(now, post, cfg)
-    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap", "host", "foreign_stops", "open_orders", "clock")]      # host: checked above
-    hard = [i for i in blocking if not is_soft(i)]
-    if hard:
+
+    def _disarm_with_stops(why_short: str, why_label: str) -> dict:
         acct = r.get("account")
         held = sorted(acct.get("positions") or {}) if isinstance(acct, dict) else None       # None: the account was not read
         if switch_on("flatten_keeps_stops", cfg) and held != []:
@@ -1669,10 +1681,20 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
                 xs.remember(STATE, told="disarmed")  # this message says it: the next, unarmed pass does not say it again
         else:
             left = _stops_before_disarm(env, cfg, now, exchange)   # while still armed: once disarmed the signer sends nothing, a cancel included
-        disarm("readiness failed: " + "; ".join(i["key"] for i in hard))
+        flat_note = " FLATTEN was pending and could not run before disarming: check positions on app.hyperliquid.xyz." if FLATTEN.exists() else ""
+        disarm(why_short)
+        _alert(f"APEX MAINNET DISARMED: {why_label}. Nothing manages the real account now: open it and check its positions.{flat_note}{left}")
+        return {"status": "disarmed", "reason": why_label}
+
+    # If cap_usd drifted from ARMED["cap_usd"] and no FLATTEN is pending, disarm fail-closed before constructing MainnetVenue.
+    # If FLATTEN IS pending, never block risk reduction: execute the reduce-only FLATTEN close first, then disarm below.
+    if cap_mismatch_reason and not FLATTEN.exists():
+        return _disarm_with_stops(cap_mismatch_reason, cap_mismatch_reason)
+    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap", "host", "foreign_stops", "open_orders", "clock")]      # host: checked above
+    hard = [i for i in blocking if not is_soft(i)]
+    if hard:
         why = "; ".join(i["label"] for i in hard)
-        _alert(f"APEX MAINNET DISARMED: {why}. Nothing manages the real account now: open it and check its positions.{left}")
-        return {"status": "disarmed", "reason": "readiness failed: " + why}
+        return _disarm_with_stops("readiness failed: " + "; ".join(i["key"] for i in hard), "readiness failed: " + why)
     soft = [i for i in blocking if is_soft(i)]
     hold = _hold(now, soft)
     fs = next((i for i in r["items"] if i.get("key") == "foreign_stops" and not i.get("ok") and not i.get("soft")), None)
@@ -1692,6 +1714,12 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         _tell_once("over_cap", "over" if wc is not None and not wc["ok"] else "",
                    f"APEX mainnet: the account holds more than the cap ({wc['detail'] if wc else ''}). The API wallet's key can trade all of it, "
                    "not just the cap: move the excess to a wallet the key cannot reach." if wc is not None else "")
+    # Re-verify that ARMED (and cap_usd unless running close-only FLATTEN) was not superseded while readiness ran.
+    cur_a, cur_cfg = armed(), config()
+    if not cur_a or _arm_token(cur_a) != _arm_token(a):
+        return {"status": "held", "reason": "arm record changed during pass; re-reading on next pass"}
+    if not cap_mismatch_reason and abs(float(cur_cfg["cap_usd"]) - effective_cap) > 1e-6:
+        return {"status": "held", "reason": "capital cap changed during pass; re-reading on next pass"}
     addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
     if not key or addr.lower() != cfg["address"].lower():
         return {"status": "off", "reason": "the launcher did not set HL_MAINNET_ADDRESS (matching the app) and HL_MAINNET_AGENT_KEY"}
@@ -1708,6 +1736,10 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             del key
             return {"status": "held", "reason": f"untested ccxt: {why}"}
     ex = exchange if exchange is not None else make_exchange(addr, key)
+    try:
+        setattr(ex, "_apex_expected_arm", a)
+    except (AttributeError, TypeError):
+        pass
     del key
     _tell_once("key", "", "")
     venue = MainnetVenue(ex, addr, effective_cap, post, builder_markets((r.get("account") or {}).get("mode"), cfg))
@@ -1732,6 +1764,8 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         if not _load(TOLD).get("risk_unreadable", "").startswith("restored"):
             _tell_once("risk_unreadable", "", "")
     halted, flat = HALT.exists(), FLATTEN.exists()
+    if cap_mismatch_reason and not flat:
+        return _disarm_with_stops(cap_mismatch_reason, cap_mismatch_reason)
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
     t_open = time.monotonic()
     if closing and not switch_on("flatten_keeps_stops", cfg) and "builder_dex" not in unread:     # the stops come off first, under HALT too
@@ -1765,6 +1799,17 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     # last, on what the account holds after the pass. {"on": False} by default: nothing read or sent. Under HALT what rests stays as it
     # is, unless the book is being closed (FLATTEN or a trip): then the sync cancels the stops of the positions closed.
     stops = _exch_stops(venue, cfg, now) if not halted or closing else {"on": xs.switched_on(cfg), "held": "HALT in place: the stops on the exchange are left as they rest"}
+    if cap_mismatch_reason:
+        # Pending FLATTEN ran reduce-only first so risk reduction was never blocked; disarm fail-closed now and report remaining stops.
+        rem_left = _stops_left(xs.status(STATE))
+        if rem_left and switch_on("flatten_keeps_stops", cfg):
+            xs.remember(STATE, told="disarmed")
+        elif not switch_on("flatten_keeps_stops", cfg):
+            rem_left = _stops_before_disarm(env, cfg, now, exchange)
+        disarm(cap_mismatch_reason)
+        _alert(f"APEX MAINNET DISARMED after FLATTEN pass: {cap_mismatch_reason}.{rem_left}")
+        if isinstance(out, dict):
+            out["disarmed_after_flatten"] = cap_mismatch_reason
     if isinstance(out, dict):                        # how long the pass took, for the record: before the venue was ready, and the run itself
         out["full"] = not lo
         out["timing"] = {"ready_s": round(t_open - t_start, 1), "run_s": round(t_run - t_open, 1), "orders": len(out.get("orders") or [])}

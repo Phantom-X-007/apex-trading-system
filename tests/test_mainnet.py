@@ -1036,3 +1036,74 @@ def test_readiness_requires_fresh_dry_run_at_current_cap():
     M._save(M.DRY, {"ran": NOW.isoformat(timespec="seconds"), "ok": True, "preview": False, "equity": 30_000.0, "cap_usd": 30_000.0, "orders": 20, "gross": 1.2})
     items_30k_fresh = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=30_000.0), save=False)["items"]}
     assert items_30k_fresh["dry_run"]["ok"] is True
+
+
+def test_codex_r2_superseded_arm_cannot_execute_old_cap_and_signer_rejects_mid_pass_rearm(monkeypatch):
+    """Codex Round-2 Finding 1: lowering cap and re-arming during readiness blocks superseded $30k venue and signer."""
+    ready_cfg()
+    M.set_config({"cap_usd": 30_000.0})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    arm_30k = M.arm("ARM MAINNET $30,000", now=NOW, check=green)
+
+    # 1. Signer bound to arm_30k refuses signing once owner re-arms at $5,000
+    fake = FakeEx()
+    ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake, expected_arm=arm_30k)
+    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "2" * 32)}]}
+    ex.privatePostExchange({"action": plain})
+    assert len(fake.sent) == 1
+
+    # 2. Simulate owner lowering cap to $5,000 and re-arming during one_pass() readiness
+    def rearm_mid_readiness(now, post, cfg):
+        M.set_config({"cap_usd": 5_000.0})
+        M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+        return {"items": [{"key": "limits", "ok": True, "label": "ok"}], "account": {"equity": 5_000.0, "positions": {}, "mode": "default"}}
+
+    constructed = []
+    monkeypatch.setattr(M, "readiness", rearm_mid_readiness)
+    monkeypatch.setattr(M, "key_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "MainnetVenue", lambda *a, **k: constructed.append(a))
+    res = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, post=fake_post(equity=5_000.0))
+    assert res["status"] == "held"
+    assert "arm record changed" in res["reason"]
+    assert constructed == []
+    assert M.armed()["cap_usd"] == 5_000.0  # owner's new $5k arm stays intact
+
+    # Bound signer from the superseded $30k pass must refuse to sign under the new $5k arm!
+    with pytest.raises(RuntimeError, match="arm record changed mid-pass"):
+        ex.privatePostExchange({"action": plain})
+
+
+def test_codex_r2_cap_mismatch_never_blocks_pending_flatten_and_reports_resting_stops(monkeypatch):
+    """Codex Round-2 Finding 2: cap mismatch runs pending FLATTEN first, then disarms and reports resting stops."""
+    from apex.live import stack_exec as se
+    ready_cfg()
+    M.set_config({"cap_usd": 5_000.0, "exch_stops": True, "flatten_keeps_stops": True})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+    # Out-of-band cap drift to $30,000 while a protective stop rests and FLATTEN is pending
+    M._save(M.CONFIG, {**M.config(), "cap_usd": 30_000.0})
+    M._save(M.STATE / "exch_stops.json", {"ran": NOW.isoformat(), "resting": {"ETH": {"cloid": "0x" + "a" * 32, "trigger": 2500.0}}})
+    M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
+    M.FLATTEN.write_text("owner flatten\n", encoding="utf-8")
+
+    alerts = []
+    ran_caps = []
+    monkeypatch.setattr(M, "_alert", lambda msg: alerts.append(msg))
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "limits", "ok": True, "label": "ok"}], "account": {"equity": 5_000.0, "positions": {"ETH": 1.0}, "mode": "default"}})
+    monkeypatch.setattr(M, "key_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "ccxt_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(M, "_foreign_fills_checked", lambda *a, **k: ([], True))
+    monkeypatch.setattr(M, "_exch_stops", lambda *a, **k: {"on": True, "ran": NOW.isoformat(), "resting": {"ETH": {"trigger": 2500.0}}})
+
+    def fake_se_run(**kwargs):
+        ran_caps.append(kwargs["built"][0].cap)
+        assert kwargs["limits_only"] is False  # FLATTEN must run, never reduced to limits_only
+        return {"status": "flattened", "orders": [{"coin": "ETH", "side": -1, "qty": 1.0}]}
+
+    monkeypatch.setattr(se, "run", fake_se_run)
+    res = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, exchange=FakeEx(), post=fake_post(positions={"ETH": 1.0}))
+    assert res["status"] == "flattened"
+    assert ran_caps == [5_000.0]  # capped strictly at lower armed $5k cap during FLATTEN
+    assert "disarmed_after_flatten" in res
+    assert M.armed() is None
+    assert any("DISARMED after FLATTEN" in m and "ETH" in m for m in alerts)
