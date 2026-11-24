@@ -29,18 +29,18 @@
   ]);
 
   const LAYER_STYLE = Object.freeze({
-    LIVE: Object.freeze({ fg: "#d6fb3e", bg: "#1d2a0c", bar: "#d6fb3e", pill: "ok" }),
-    READY: Object.freeze({ fg: "#38e8d6", bg: "#0e2624", bar: "#38e8d6", pill: "info" }),
-    STAGED: Object.freeze({ fg: "#9cc3ff", bg: "#0f1a2a", bar: "#9cc3ff", pill: "info" }),
-    DEGRADED: Object.freeze({ fg: "#ffcf70", bg: "#2a2410", bar: "#ffcf70", pill: "warn" }),
-    OFFLINE: Object.freeze({ fg: "#8d9686", bg: "#1a1d19", bar: "#3a4036", pill: "" }),
+    LIVE: Object.freeze({ fg: "var(--acid,#d6fb3e)", bg: "var(--ok-bg,#1d2a0c)", bar: "var(--acid,#d6fb3e)", pill: "ok" }),
+    READY: Object.freeze({ fg: "var(--cyan,#38e8d6)", bg: "var(--info-bg,#0f1a2a)", bar: "var(--cyan,#38e8d6)", pill: "info" }),
+    STAGED: Object.freeze({ fg: "var(--info,#9cc3ff)", bg: "var(--info-bg,#0f1a2a)", bar: "var(--info,#9cc3ff)", pill: "info" }),
+    DEGRADED: Object.freeze({ fg: "var(--warn,#ffcf70)", bg: "var(--warn-bg,#2a2410)", bar: "var(--warn,#ffcf70)", pill: "warn" }),
+    OFFLINE: Object.freeze({ fg: "var(--muted,#8d9686)", bg: "var(--muted-bg,#1a1d19)", bar: "var(--edge,#272d24)", pill: "" }),
   });
 
   const TONE_BEACON = Object.freeze({
-    ok: "#d6fb3e",
-    info: "#38e8d6",
-    warn: "#ffcf70",
-    muted: "#8d9686",
+    ok: "var(--acid,#d6fb3e)",
+    info: "var(--cyan,#38e8d6)",
+    warn: "var(--warn,#ffcf70)",
+    muted: "var(--muted,#8d9686)",
   });
 
   /* ------------------------------------------------------------------ pure safety & format helpers */
@@ -155,25 +155,25 @@
     const svgBanner =
       '<svg viewBox="0 0 880 68" role="img" aria-label="4-layer venue connectivity architecture: Data Feed, Adapter Engine, Auth and Custody, Execution Path" ' +
       'style="width:100%;max-width:100%;height:auto;display:block;">' +
-        '<rect x="2" y="8" width="194" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
-        '<rect x="2" y="8" width="4" height="52" rx="2" fill="#d6fb3e"/>' +
-        '<text x="18" y="29" fill="#d6fb3e" font-size="10.5" font-weight="700" font-family="monospace">01 · DATA FEED</text>' +
-        '<text x="18" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(liveFeeds)) + ' live / ' + esc(fmtInt(totalV)) + ' venues</text>' +
-        '<path d="M202 34 L224 34 M218 28 L225 34 L218 40" fill="none" stroke="#38e8d6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<rect x="230" y="8" width="194" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
-        '<rect x="230" y="8" width="4" height="52" rx="2" fill="#38e8d6"/>' +
-        '<text x="246" y="29" fill="#38e8d6" font-size="10.5" font-weight="700" font-family="monospace">02 · ADAPTER ENGINE</text>' +
-        '<text x="246" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(verAdapters)) + '/' + esc(fmtInt(totalV)) + ' · ' + esc(fmtInt(totalLoc)) + ' LOC</text>' +
-        '<path d="M430 34 L452 34 M446 28 L453 34 L446 40" fill="none" stroke="#9cc3ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<rect x="458" y="8" width="194" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
-        '<rect x="458" y="8" width="4" height="52" rx="2" fill="#9cc3ff"/>' +
-        '<text x="474" y="29" fill="#9cc3ff" font-size="10.5" font-weight="700" font-family="monospace">03 · AUTH &amp; CUSTODY</text>' +
-        '<text x="474" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">Zero-Withdraw API Lock</text>' +
-        '<path d="M658 34 L680 34 M674 28 L681 34 L674 40" fill="none" stroke="#ffcf70" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<rect x="686" y="8" width="192" height="52" rx="10" fill="#111410" stroke="#272d24" stroke-width="1.2"/>' +
-        '<rect x="686" y="8" width="4" height="52" rx="2" fill="' + (armed ? "#ffcf70" : "#d6fb3e") + '"/>' +
-        '<text x="702" y="29" fill="' + (armed ? "#ffcf70" : "#d6fb3e") + '" font-size="10.5" font-weight="700" font-family="monospace">04 · EXECUTION PATH</text>' +
-        '<text x="702" y="47" fill="#c9d1c0" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(liveExec)) + ' live · ' + (armed ? "Mainnet ARMED" : "Mainnet Disarmed") + '</text>' +
+        '<rect x="2" y="8" width="194" height="52" rx="10" fill="var(--raise,#111410)" stroke="var(--edge,#272d24)" stroke-width="1.2"/>' +
+        '<rect x="2" y="8" width="4" height="52" rx="2" fill="var(--acid,#d6fb3e)"/>' +
+        '<text x="18" y="29" fill="var(--acid,#d6fb3e)" font-size="10.5" font-weight="700" font-family="monospace">01 · DATA FEED</text>' +
+        '<text x="18" y="47" fill="var(--text2,#c9d1c0)" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(liveFeeds)) + ' live / ' + esc(fmtInt(totalV)) + ' venues</text>' +
+        '<path d="M202 34 L224 34 M218 28 L225 34 L218 40" fill="none" stroke="var(--cyan,#38e8d6)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<rect x="230" y="8" width="194" height="52" rx="10" fill="var(--raise,#111410)" stroke="var(--edge,#272d24)" stroke-width="1.2"/>' +
+        '<rect x="230" y="8" width="4" height="52" rx="2" fill="var(--cyan,#38e8d6)"/>' +
+        '<text x="246" y="29" fill="var(--cyan,#38e8d6)" font-size="10.5" font-weight="700" font-family="monospace">02 · ADAPTER ENGINE</text>' +
+        '<text x="246" y="47" fill="var(--text2,#c9d1c0)" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(verAdapters)) + '/' + esc(fmtInt(totalV)) + ' · ' + esc(fmtInt(totalLoc)) + ' LOC</text>' +
+        '<path d="M430 34 L452 34 M446 28 L453 34 L446 40" fill="none" stroke="var(--info,#9cc3ff)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<rect x="458" y="8" width="194" height="52" rx="10" fill="var(--raise,#111410)" stroke="var(--edge,#272d24)" stroke-width="1.2"/>' +
+        '<rect x="458" y="8" width="4" height="52" rx="2" fill="var(--info,#9cc3ff)"/>' +
+        '<text x="474" y="29" fill="var(--info,#9cc3ff)" font-size="10.5" font-weight="700" font-family="monospace">03 · AUTH &amp; CUSTODY</text>' +
+        '<text x="474" y="47" fill="var(--text2,#c9d1c0)" font-size="11.5" font-family="sans-serif">Zero-Withdraw API Lock</text>' +
+        '<path d="M658 34 L680 34 M674 28 L681 34 L674 40" fill="none" stroke="var(--warn,#ffcf70)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<rect x="686" y="8" width="192" height="52" rx="10" fill="var(--raise,#111410)" stroke="var(--edge,#272d24)" stroke-width="1.2"/>' +
+        '<rect x="686" y="8" width="4" height="52" rx="2" fill="' + (armed ? "var(--warn,#ffcf70)" : "var(--acid,#d6fb3e)") + '"/>' +
+        '<text x="702" y="29" fill="' + (armed ? "var(--warn,#ffcf70)" : "var(--acid,#d6fb3e)") + '" font-size="10.5" font-weight="700" font-family="monospace">04 · EXECUTION PATH</text>' +
+        '<text x="702" y="47" fill="var(--text2,#c9d1c0)" font-size="11.5" font-family="sans-serif">' + esc(fmtInt(liveExec)) + ' live · ' + (armed ? "Mainnet ARMED" : "Mainnet Disarmed") + '</text>' +
       '</svg>';
 
     const kpis = [
@@ -184,7 +184,7 @@
     ];
 
     const kpiHtml = kpis.map(function (k) {
-      const col = TONE_BEACON[k.tone] || "#e4e9dc";
+      const col = TONE_BEACON[k.tone] || "var(--text,#e4e9dc)";
       return (
         '<div style="background:var(--raise,#111410);border:1px solid var(--line,#1f241d);border-radius:10px;padding:12px 14px;min-width:0;display:flex;flex-direction:column;gap:4px;">' +
           '<span style="font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,#8d9686);font-weight:600;">' + esc(k.lbl) + '</span>' +
@@ -242,11 +242,11 @@
       ? (coins > 0 ? fmtInt(coins) + " coins · fresh" : "feed live")
       : (coins > 0 ? fmtInt(coins) + " coins · stale" : "no live tape");
     const feeUnverifiedChip = tel.fee_verified === false
-      ? '<span class="chip-unv" title="Base public fee tier not verified in account" style="font-size:10px;font-weight:700;color:#ffcf70;background:#2a2410;border:1px solid #5a4a1c;border-radius:4px;padding:1px 5px;margin-left:4px;white-space:nowrap;">UNVERIFIED</span>'
-      : '<span style="font-size:10px;font-weight:700;color:#d6fb3e;background:#1d2a0c;border:1px solid #394d18;border-radius:4px;padding:1px 5px;margin-left:4px;white-space:nowrap;">VERIFIED</span>';
+      ? '<span class="chip-unv" title="Base public fee tier not verified in account" style="font-size:10px;font-weight:700;color:var(--warn,#ffcf70);background:var(--warn-bg,#2a2410);border:1px solid var(--edge,#272d24);border-radius:4px;padding:1px 5px;margin-left:4px;white-space:nowrap;">UNVERIFIED</span>'
+      : '<span style="font-size:10px;font-weight:700;color:var(--acid,#d6fb3e);background:var(--ok-bg,#1d2a0c);border:1px solid var(--edge,#272d24);border-radius:4px;padding:1px 5px;margin-left:4px;white-space:nowrap;">VERIFIED</span>';
     const borderCol = isSelected ? "var(--acid,#d6fb3e)" : "var(--line,#1f241d)";
     const bgCol = isSelected ? "var(--hover,#151915)" : "var(--raise,#111410)";
-    const shadow = isSelected ? "box-shadow:0 0 0 1px rgba(214,251,62,0.35),0 6px 20px rgba(0,0,0,0.35);" : "";
+    const shadow = isSelected ? "box-shadow:0 0 0 1px var(--wow-halo-mid,rgba(214,251,62,0.28)),0 6px 20px rgba(0,0,0,0.35);" : "";
 
     return (
       '<article class="vh-card' + (isSelected ? " is-selected" : "") + '" ' +
@@ -267,7 +267,7 @@
           '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Feed:</span><strong style="color:var(--text2,#c9d1c0);font-weight:600;">' + esc(freshTxt) + '</strong></div>' +
           '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Clock:</span><span style="color:var(--text2,#c9d1c0);">' + esc(tel.carry_clock || "--") + '</span></div>' +
           '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:center;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Fees:</span><span class="mono" style="font-size:11.5px;color:var(--text2,#c9d1c0);">' + esc(fmtFees(tel)) + '</span>' + feeUnverifiedChip + '</div>' +
-          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Adapter:</span><span class="mono" style="font-size:11.5px;color:#38e8d6;">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC</span></div>' +
+          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Adapter:</span><span class="mono" style="font-size:11.5px;color:var(--cyan,#38e8d6);">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC</span></div>' +
         '</div>' +
       '</article>'
     );
@@ -379,15 +379,15 @@
           '<div><div style="color:var(--muted,#8d9686);">Carry Clock</div><strong style="color:var(--text2,#c9d1c0);">' + esc(tel.carry_clock || "--") + '</strong></div>' +
           '<div><div style="color:var(--muted,#8d9686);">Fees (Taker / Maker)</div><strong class="mono" style="color:var(--text2,#c9d1c0);">' + esc(fmtFees(tel)) + '</strong>' +
             (tel.fee_verified === false
-              ? ' <span style="color:#ffcf70;font-weight:700;font-size:10.5px;">UNVERIFIED</span>'
-              : ' <span style="color:#d6fb3e;font-weight:700;font-size:10.5px;">VERIFIED</span>') +
+              ? ' <span style="color:var(--warn,#ffcf70);font-weight:700;font-size:10.5px;">UNVERIFIED</span>'
+              : ' <span style="color:var(--acid,#d6fb3e);font-weight:700;font-size:10.5px;">VERIFIED</span>') +
           '</div>' +
           '<div><div style="color:var(--muted,#8d9686);">Latency</div><strong class="mono" style="color:var(--text2,#c9d1c0);">' + esc(latTxt) + '</strong></div>' +
           '<div><div style="color:var(--muted,#8d9686);">Clock Skew / Stops / Cap</div><strong class="mono" style="color:var(--text2,#c9d1c0);">' + esc(skewTxt) + ' · ' + esc(fmtInt(tel.resting_stops)) + ' stops · ' + esc(capTxt) + '</strong></div>' +
         '</div>' +
 
         (unvFields.length
-          ? '<div style="font-size:12px;color:#ffcf70;background:#2a2410;border:1px solid #5a4a1c;border-radius:9px;padding:8px 12px;overflow-wrap:anywhere;">' +
+          ? '<div style="font-size:12px;color:var(--warn,#ffcf70);background:var(--warn-bg,#2a2410);border:1px solid var(--edge,#272d24);border-radius:9px;padding:8px 12px;overflow-wrap:anywhere;">' +
               '<strong>Unverified profile fields:</strong> ' + esc(unvFields.join(", ")) +
             '</div>'
           : "") +
@@ -395,7 +395,7 @@
         '<div style="display:flex;flex-direction:column;gap:4px;">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
             '<span style="font-size:11.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,#8d9686);">Verified Python Modules on Disk</span>' +
-            '<span class="mono" style="font-size:11.5px;color:#38e8d6;">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC total</span>' +
+            '<span class="mono" style="font-size:11.5px;color:var(--cyan,#38e8d6);">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC total</span>' +
           '</div>' +
           modsHtml +
         '</div>' +
@@ -405,8 +405,8 @@
           guardsHtml +
         '</div>' +
 
-        '<div style="background:#0f1a2a;border:1px solid #223b5e;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:4px;">' +
-          '<span style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#9cc3ff;">Next Promotion Step</span>' +
+        '<div style="background:var(--info-bg,#0f1a2a);border:1px solid var(--edge,#272d24);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:4px;">' +
+          '<span style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--info,#9cc3ff);">Next Promotion Step</span>' +
           '<span style="font-size:13px;color:var(--text,#e4e9dc);overflow-wrap:anywhere;">' + esc(venue.next_promotion_step || "Confirm account controls before promotion.") + '</span>' +
         '</div>' +
       '</aside>'
@@ -638,7 +638,7 @@
         : (toNum(tel.coins, 0) > 0 ? fmtInt(tel.coins) + " stale" : "no feed");
 
       return (
-        '<a href="#/treasury/venues" class="vh-compact-card" ' +
+        '<a href="#/treasury/venues" class="vh-compact-card" data-inspect-venue="' + esc(v.id) + '" ' +
         'style="background:var(--raise,#111410);border:1px solid var(--line,#1f241d);border-left:3px solid ' + beacon + ';border-radius:10px;padding:11px 12px;display:flex;flex-direction:column;gap:6px;text-decoration:none;color:var(--text,#e4e9dc);min-width:0;max-width:100%;box-sizing:border-box;min-height:44px;">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;min-width:0;">' +
             '<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">' +

@@ -34,14 +34,6 @@
     fontNum: '"Archivo", "Bahnschrift", "DIN Alternate", "Inter", system-ui, sans-serif',
   };
 
-  const DEFAULT_CRISES = [
-    { id: "black_thursday", label: "Black Thursday (2020)", survival_pct: 94.8, impact_pct: -5.2 },
-    { id: "luna", label: "LUNA Collapse (2022)", survival_pct: 96.4, impact_pct: -3.6 },
-    { id: "ftx", label: "FTX Contagion (2022)", survival_pct: 93.1, impact_pct: -6.9 },
-    { id: "yen_carry", label: "Yen Carry Unwind (2024)", survival_pct: 97.2, impact_pct: -2.8 },
-    { id: "hl_adl", label: "HL ADL Cascade", survival_pct: 95.5, impact_pct: -4.5 },
-  ];
-
   const DEFAULT_GLOSSARY = [
     {
       term: "Gross Leverage",
@@ -1505,7 +1497,7 @@
     /* Crisis Survival Bars */
     const crisesRaw = Array.isArray(data.crises) && data.crises.length
       ? data.crises
-      : (Array.isArray(data.stress_scenarios) && data.stress_scenarios.length ? data.stress_scenarios : DEFAULT_CRISES);
+      : (Array.isArray(data.stress_scenarios) && data.stress_scenarios.length ? data.stress_scenarios : []);
 
     const crisisTop = barY + barH + 30;
     ctx.textAlign = "left";
@@ -1515,6 +1507,28 @@
 
     const rowGap = 28;
     const crisisLayouts = [];
+    if (!crisesRaw.length) {
+      const emptyBoxY = crisisTop + 14;
+      const emptyBoxH = Math.max(48, Math.min(72, H - emptyBoxY - 12));
+      ctx.save();
+      roundRectPath(ctx, rx, emptyBoxY, rw, emptyBoxH, 8);
+      ctx.fillStyle = T.raise;
+      ctx.fill();
+      ctx.strokeStyle = T.edge;
+      ctx.lineWidth = 1;
+      safeSetDash(ctx, [4, 4]);
+      ctx.stroke();
+      safeSetDash(ctx, []);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = "600 11.5px " + T.fontSans;
+      ctx.fillStyle = T.soft;
+      ctx.fillText("No crisis stress data loaded", rx + rw * 0.5, emptyBoxY + emptyBoxH * 0.5 - 7);
+      ctx.font = "500 9.5px " + T.fontMono;
+      ctx.fillStyle = T.muted;
+      ctx.fillText("Awaiting verified crisis replay payload", rx + rw * 0.5, emptyBoxY + emptyBoxH * 0.5 + 10);
+      ctx.restore();
+    }
     for (let i = 0; i < crisesRaw.length; i++) {
       const c = crisesRaw[i] || {};
       const ryRow = crisisTop + 18 + i * rowGap;

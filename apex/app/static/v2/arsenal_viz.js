@@ -1214,11 +1214,24 @@
           "audit_status",
           "Audit & Safety Gate",
           "Wave 1-16 Audited",
-          "Wave 3 " + String(s.wave3_audit_closed || "16/16") + " · W13-16 gpt-6.2-sol · Zero Live Orders",
+          "Wave 3 " + String(s.wave3_audit_closed || "16/16") + " · Causal & Security Gates · Zero Live Orders",
           "var(--up," + T.up + ")",
           T
         ) +
       "</div>";
+
+    const hasWave20 = Boolean(payload.grand_main_stack && typeof payload.grand_main_stack === "object" && payload.grand_main_stack.available === true);
+    const heroBadges = hasWave20
+      ? (
+          pill("WAVE 20 GRAND STACK · FLAGSHIP", "ok", T) +
+          pill("APEX PRIME v3 · WAVE 10–12 BASELINE", "info", T) +
+          pill("PAPER_SHADOW_ONLY · ZERO LIVE ORDERS", "warn", T)
+        )
+      : (
+          pill("APEX PRIME v3 · WAVE 10–12 BASELINE", "ok", T) +
+          pill("12 Sleeves · 5 Buckets · ENB · Lookahead Verified", "info", T) +
+          pill("PAPER_SHADOW_ONLY · ZERO LIVE ORDERS", "warn", T)
+        );
 
     return (
       '<section class="wow-hero ar-hero" data-ar-section="hero" style="min-width:0;max-width:100%;box-sizing:border-box;' +
@@ -1228,15 +1241,13 @@
         '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;min-width:0;">' +
           '<div style="display:flex;flex-direction:column;gap:5px;min-width:0;">' +
             '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
-              pill("APEX PRIME v3 · NEW BEST STACK", "ok", T) +
-              pill("12 Sleeves · 5 Buckets · ENB · Lookahead Verified", "info", T) +
-              pill("PAPER_SHADOW_ONLY · ZERO LIVE ORDERS", "warn", T) +
+              heroBadges +
             "</div>" +
             '<h1 style="margin:4px 0 0;font-size:22px;font-weight:750;letter-spacing:-0.01em;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
               "APEX Institutional Strategy Arsenal &amp; 10-Pillar Certification" +
             "</h1>" +
             '<div style="font-size:13px;color:var(--soft,' + T.soft + ');overflow-wrap:anywhere;">' +
-              esc(payload.honest_banner || "Complete Proven Core + Wave 1-16 Frontier Engine Inventory") +
+              esc(payload.honest_banner || "Complete Proven Core + Wave 1-20 Frontier Engine Inventory") +
             "</div>" +
           "</div>" +
           '<div class="mono" style="font-size:11.5px;color:var(--muted,' + T.muted + ');display:flex;flex-direction:column;align-items:flex-end;gap:3px;min-width:0;">' +
@@ -1258,7 +1269,7 @@
         'padding:18px 20px;border-radius:14px;background:var(--card,' + T.card + ');border:1px solid var(--line,' + T.line + ');' +
         'display:flex;flex-direction:column;gap:12px;">' +
           '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
-            '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Section A — APEX Prime v3 &quot;New Best Stack&quot; &amp; 5-Stack Comparison Matrix</h2>' +
+            '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Section A — APEX Prime v3 (Wave 10–12 Baseline) &amp; 5-Stack Comparison Matrix</h2>' +
             pill("WAVE 10 STAGED · NOT YET MERGED", "warn", T) +
           "</div>" +
           '<div class="nc" style="padding:14px;border-radius:10px;border:1px dashed var(--edge,' + T.edge + ');background:var(--raise,' + T.raise + ');color:var(--soft,' + T.soft + ');font-size:13px;">' +
@@ -1300,7 +1311,7 @@
         return (
           '<tr data-ar-matrix-row="' + esc(sName) + '" style="background:' + rowBg + ';">' +
             '<td style="padding:10px 10px;border-bottom:1px solid var(--line2,' + T.line2 + ');font-weight:' + (isPrime ? "750" : "600") + ';color:var(--text,' + T.text + ');white-space:nowrap;">' +
-              esc(label) + (isPrime ? (" " + pill("NEW BEST", "ok", T, "font-size:9.5px;padding:1px 6px;margin-left:4px;")) : "") +
+              esc(label) + (isPrime ? (" " + pill("W10–12 BASELINE", "info", T, "font-size:9.5px;padding:1px 6px;margin-left:4px;")) : "") +
             "</td>" +
             '<td class="n mono" style="padding:10px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;color:var(--text2,' + T.text2 + ');">' + fmtInt(row.sleeve_count) + "</td>" +
             '<td class="n mono" style="padding:10px 8px;border-bottom:1px solid var(--line2,' + T.line2 + ');text-align:right;font-weight:700;color:' + (isPrime ? ("var(--up," + T.up + ")") : ("var(--text," + T.text + ")")) + ';">' + fmtNum(row.net_sharpe, 2) + "</td>" +
@@ -1374,7 +1385,7 @@
         '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
           '<div style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
             '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">' +
-              "Section A — APEX Prime v3 &quot;New Best Stack&quot; &amp; 5-Stack Head-to-Head Matrix" +
+              "Section A — APEX Prime v3 (Wave 10–12 Baseline) &amp; 5-Stack Head-to-Head Matrix" +
             "</h2>" +
             '<div style="font-size:12.5px;color:var(--muted,' + T.muted + ');">' +
               "Regime: " + esc(reg.current_regime || "--") +
@@ -2593,7 +2604,11 @@
     const T = resolveTheme(o);
     const matFilter = String(o.maturity || "ALL").toUpperCase();
 
-    const bannerText = p.honest_banner || "PAPER_SHADOW_ONLY · DERIBIT/OKX FEES UNVERIFIED · ZERO LIVE ORDER AUTHORITY";
+    const rawBanner = String(p.honest_banner || "").trim();
+    const dedupBanner = rawBanner
+      .replace(/^PAPER_SHADOW_ONLY\s*[·|\-]\s*Deribit\/OKX fees unverified\s*(?:[·|\-]\s*)?/i, "")
+      .trim();
+    const bannerNote = dedupBanner || (rawBanner ? "" : "Zero live order authority");
 
     const bannerHtml =
       '<div class="ar-opt-banner" data-ar-opt-banner="1" style="padding:12px 16px;border-radius:12px;' +
@@ -2601,9 +2616,11 @@
       'display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;min-width:0;">' +
         '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;">' +
           pill("PAPER_SHADOW_ONLY · DERIBIT/OKX FEES UNVERIFIED", "warn", T) +
-          '<span style="font-size:12.5px;font-weight:600;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
-            esc(bannerText) +
-          "</span>" +
+          (bannerNote
+            ? '<span style="font-size:12.5px;font-weight:600;color:var(--text,' + T.text + ');overflow-wrap:anywhere;">' +
+                esc(bannerNote) +
+              "</span>"
+            : "") +
         "</div>" +
         '<span class="mono" style="font-size:11px;color:var(--soft,' + T.soft + ');">' +
           esc((p.underlying || "BTC") + " · " + String(p.venue || "deribit").toUpperCase() + " · " + (p.as_of_utc || "--")) +

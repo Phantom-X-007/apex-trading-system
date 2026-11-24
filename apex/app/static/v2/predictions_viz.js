@@ -345,6 +345,30 @@
     };
   }
 
+  const MARATHON_TIER_LABELS = Object.freeze({
+    prime_10v_lp: "LP Conservative (10% Vol)",
+    prime_35v_prop: "Prop Core (35% Vol)",
+    prime_50v_maxprop: "Max Prop (50% Vol)",
+    prime_dynamic_ratchet: "Dynamic Ratchet (35–50% Vol)",
+  });
+
+  function humanMarathonTier(tierId) {
+    const raw = String(tierId || "").trim();
+    if (!raw) return "--";
+    if (Object.prototype.hasOwnProperty.call(MARATHON_TIER_LABELS, raw)) {
+      return MARATHON_TIER_LABELS[raw];
+    }
+    return raw
+      .replace(/^prime_/i, "")
+      .split(/[_\-]+/)
+      .filter(Boolean)
+      .map(function (w) {
+        if (/^\d+v$/i.test(w)) return w.slice(0, -1) + "% Vol";
+        return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+      })
+      .join(" ");
+  }
+
   /* ------------------------------------------------------------------ 1. Executive KPI & Provenance Header */
   function renderHeaderAndKpis(payload, T) {
     const p = payload && typeof payload === "object" ? payload : {};
@@ -352,8 +376,11 @@
     const sp = p.stack_performance && typeof p.stack_performance === "object" ? p.stack_performance : {};
     const cm = sp.correlation_matrix && typeof sp.correlation_matrix === "object" ? sp.correlation_matrix : {};
 
+    const enginesList = Array.isArray(p.live_forward_engines) ? p.live_forward_engines : [];
     const feedsActive = Math.max(0, Math.round(toNum(sum.live_on_disk_feeds_active, 0)));
-    const feedsTotal = Math.max(1, Math.round(toNum(sum.live_on_disk_feeds_total, 9)));
+    const rawFeedsTotal = toNum(sum.live_on_disk_feeds_total, enginesList.length);
+    const feedsTotal = Number.isFinite(rawFeedsTotal) ? Math.max(0, Math.round(rawFeedsTotal)) : 0;
+    const feedsDisplay = feedsTotal > 0 ? (feedsActive + " / " + feedsTotal) : (feedsActive > 0 ? String(feedsActive) : "--");
     const totalPreds = Math.max(0, Math.round(toNum(sum.total_predictions_count, 0)));
     const livePreds = Math.max(0, Math.round(toNum(sum.live_predictions_count, 0)));
     const modelPreds = Math.max(0, Math.round(toNum(sum.model_predictions_count, totalPreds - livePreds)));
@@ -369,7 +396,7 @@
     const kpiCards = [
       {
         label: "Live On-Disk Feeds",
-        value: feedsActive + " / " + feedsTotal,
+        value: feedsDisplay,
         sub: feedsActive > 0 ? "Real PC state under state/" : "Awaiting local state writes",
         accent: feedsActive > 0 ? T.up : T.muted,
       },
@@ -400,7 +427,7 @@
       {
         label: "Causal Regime Posture",
         value: regime.replace(/_/g, " "),
-        sub: "live_order_capable: false",
+        sub: "Advisory only · No auto-orders",
         accent: regime.indexOf("STRESS") !== -1 || regime.indexOf("CONTAGION") !== -1 ? T.warn : T.info,
       },
     ];
@@ -806,7 +833,10 @@
         const ddP = toNum(t.max_drawdown_pct, NaN);
         return (
           '<tr data-pr-marathon-tier="' + esc(t.tier_id || "") + '" style="border-bottom:1px solid var(--line,' + T.line + ');background:' + (isRatchet ? T.okBg : "transparent") + ';">' +
-            '<td class="mono" style="padding:8px 10px;font-weight:' + (isRatchet ? "750" : "600") + ';color:' + (isRatchet ? "#d6fb3e" : T.text) + ';white-space:nowrap;">' + esc(t.tier_id || "--") + "</td>" +
+            '<td style="padding:8px 10px;font-weight:' + (isRatchet ? "750" : "600") + ';color:' + (isRatchet ? "#d6fb3e" : T.text) + ';white-space:nowrap;">' +
+              esc(humanMarathonTier(t.tier_id)) +
+              (t.tier_id ? ' <code class="mono pro-only" style="font-size:10px;color:var(--muted,' + T.muted + ');margin-left:5px;">' + esc(t.tier_id) + "</code>" : "") +
+            "</td>" +
             '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);font-weight:700;">' + esc(fmtUsd(t.current_nav_usd)) + "</td>" +
             '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);color:' + (retP >= 0 ? T.up : T.down) + ';">' + (Number.isFinite(retP) ? ((retP > 0 ? "+" : "") + retP.toFixed(2) + "%") : "--") + "</td>" +
             '<td class="n num" style="padding:8px 8px;text-align:right;font-family:var(--mono,monospace);color:' + (cagrP >= 0 ? T.up : T.down) + ';">' + (Number.isFinite(cagrP) ? ((cagrP > 0 ? "+" : "") + cagrP.toFixed(1) + "%") : "--") + "</td>" +
@@ -1283,7 +1313,9 @@
         '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">' +
           '<div>' +
             '<h3 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Live On-Disk Forward Desk &amp; AI Prediction Engines</h3>' +
-            '<div style="font-size:12px;color:var(--muted,' + T.muted + ');">Direct read-only parsers across all 9 local PC state/ forward modules (secret-scrubbed)</div>' +
+            '<div style="font-size:12px;color:var(--muted,' + T.muted + ');">' +
+              (engines.length ? ("Direct read-only parsers across " + engines.length + " local PC state/ forward modules (secret-scrubbed)") : "Direct read-only parsers across local PC state/ forward modules (secret-scrubbed)") +
+            "</div>" +
           "</div>" +
           provenancePillHtml("LIVE FORWARD ON-DISK", T) +
         "</header>" +
@@ -1381,7 +1413,7 @@
           '<div>' +
             '<h3 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Causal Predictions &amp; Alpha Forecast Board</h3>' +
             '<div style="font-size:12px;color:var(--muted,' + T.muted + ');" data-pr-pred-count="1">' +
-              "Showing " + filtered.length + " of " + allPreds.length + " forecasts · Strictly advisory (live_order_capable=false)" +
+              "Showing " + filtered.length + " of " + allPreds.length + " forecasts · Advisory only · No auto-orders" +
             "</div>" +
           "</div>" +
           '<input type="search" data-pr-search="1" value="' + esc(st.search) + '" ' +
