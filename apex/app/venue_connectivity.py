@@ -115,7 +115,7 @@ _VENUE_SPECS: Tuple[Dict[str, Any], ...] = (
         "default_maker_bp": 1.5,
         "guardrails": (
             "Disarmed by default: requires explicit owner arming phrase on Treasury > Go live",
-            "Hard pilot envelope: $5,000 cap, 2.0x max gross, 5% per-coin cap, 80% real margin ceiling",
+            "Hard mainnet envelope: owner-configured capital cap (code ceiling up to $250,000), 2.0x max gross, 5% per-coin cap, 80% real margin ceiling",
             "API wallet custody policy (withdrawals disabled on exchange; key kept in launcher only)",
             "24 staged OMS switches + exchange-side protective stops + HALT/FLATTEN kill switches",
         ),
@@ -1081,7 +1081,20 @@ def build_venue_connectivity_payload(
             },
             "verified_modules": verified_modules,
             "verified_loc_total": verified_loc_total,
-            "risk_guardrails": list(spec["guardrails"]),
+            "risk_guardrails": (
+                [
+                    spec["guardrails"][0],
+                    (
+                        f"Hard mainnet envelope: active cap "
+                        f"{f'${venue_cap:,.0f}' if venue_cap is not None else 'configured cap'} "
+                        f"(code ceiling ${(_finite_float(mm_env.get('hard_cap_usd')) or 250_000.0):,.0f}), "
+                        "2.0x max gross, 5% per-coin cap, 80% real margin ceiling"
+                    ),
+                    *spec["guardrails"][2:],
+                ]
+                if vid == "hyperliquid_mainnet"
+                else list(spec["guardrails"])
+            ),
             "next_promotion_step": spec["next_promotion_step"],
             "deep_link": spec["deep_link"],
             "live_order_capable": live_order_capable,

@@ -203,9 +203,9 @@ def test_hl_native_paxg_gold_trend_closed_and_unclosed_fail_closed(tmp_path):
 # 2. APEX Terminal v18.0.0 UI, Smart Navigation & Wave 20 Telemetry Tests
 # ---------------------------------------------------------------------------
 def test_terminal_v18_version_and_sw_shell():
-    assert S.VERSION == "18.0.0"
+    assert S.VERSION == "18.0.1"
     sw_src = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v18-0";' in sw_src
+    assert 'const SHELL = "apex-shell-v18-1";' in sw_src
 
 
 def test_terminal_v18_golive_pill_wizard_declutter_and_fuzzy_cmdk(tmp_path):

@@ -990,3 +990,49 @@ def test_owner_authorized_250k_hard_cap_and_30k_active_cap():
     assert M.set_config({"cap_usd": 250_000.0})["cap_usd"] == 250_000.0
     with pytest.raises(ValueError, match="250,000"):
         M.set_config({"cap_usd": 250_001.0})
+
+
+def test_arm_and_one_pass_bind_execution_cap_against_concurrent_cap_save(monkeypatch):
+    """Codex Round-1 Finding 1: cap save racing with arm() fails closed; one_pass disarms on cap_usd mismatch."""
+    ready_cfg()
+
+    def racing_check(now=None, post=None, cfg=None):
+        # Simulate concurrent cap raise to $30,000 while arm('ARM MAINNET $5,000') runs readiness
+        M.set_config({"cap_usd": 30_000.0})
+        return {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+
+    with pytest.raises(ValueError, match="config changed while arming"):
+        M.arm("ARM MAINNET $5,000", now=NOW, check=racing_check)
+    assert M.armed() is None
+
+    # Even if config.json is altered out-of-band after arming at $5,000, one_pass disarms before building MainnetVenue
+    M.set_config({"cap_usd": 5_000.0})
+    green = lambda now=None, post=None, cfg=None: {"items": [{"key": "armed", "ok": False, "label": "x"}, {"key": "limits", "ok": True, "label": "y"}]}
+    M.arm("ARM MAINNET $5,000", now=NOW, check=green)
+    assert M.armed()["cap_usd"] == 5_000.0
+    M._save(M.CONFIG, {**M.config(), "cap_usd": 30_000.0})
+    constructed = []
+    monkeypatch.setattr(M, "MainnetVenue", lambda *a, **k: constructed.append(a))
+    monkeypatch.setattr(M, "_alert", lambda *a, **k: None)
+    out = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "0x" + "1" * 64}, post=fake_post(equity=30_000.0))
+    assert out["status"] == "disarmed"
+    assert "does not match armed cap" in out["reason"]
+    assert M.armed() is None
+    assert constructed == []
+
+
+def test_readiness_requires_fresh_dry_run_at_current_cap():
+    """Codex Round-1 Finding 2: a passing $5,000 dry run must not clear readiness once cap_usd is $30,000."""
+    ready_cfg()
+    M._save(M.DRY, {"ran": NOW.isoformat(timespec="seconds"), "ok": True, "preview": False, "equity": 5_000.0, "orders": 20, "gross": 1.2})
+    items_5k = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=5_000.0), save=False)["items"]}
+    assert items_5k["dry_run"]["ok"] is True
+
+    M.set_config({"cap_usd": 30_000.0})
+    items_30k = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=30_000.0), save=False)["items"]}
+    assert items_30k["dry_run"]["ok"] is False
+    assert "ran at $5,000" in items_30k["dry_run"]["detail"]
+
+    M._save(M.DRY, {"ran": NOW.isoformat(timespec="seconds"), "ok": True, "preview": False, "equity": 30_000.0, "cap_usd": 30_000.0, "orders": 20, "gross": 1.2})
+    items_30k_fresh = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=30_000.0), save=False)["items"]}
+    assert items_30k_fresh["dry_run"]["ok"] is True

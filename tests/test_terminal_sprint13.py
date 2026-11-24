@@ -150,15 +150,15 @@ def test_finding12_hyperliquid_bin_rate_uses_bin_interval_h(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ 2. Version, static assets, and service worker v16
 def test_sprint13_version_static_assets_and_sw(server):
-    assert S.VERSION == "18.0.0"
+    assert S.VERSION == "18.0.1"
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "18.0.0"
+    assert code == 200 and json.loads(body)["version"] == "18.0.1"
 
     code, html_bytes, h = _req(server, "/", headers=CK)
     assert code == 200 and h["Content-Type"].startswith("text/html")
     html = html_bytes.decode("utf-8")
     assert '<div id="wow-ticker"' in html
-    assert "v18.0.0" in html
+    assert "v18.0.1" in html
     for fname, ctype in WOW_ASSETS:
         escaped = re.escape(fname)
         assert re.search(rf'(?:href|src)="/v2/{escaped}\?v=\d+"', html), f"Missing cache-busted tag for {fname}"
@@ -169,7 +169,7 @@ def test_sprint13_version_static_assets_and_sw(server):
         assert len(raw) > 200, fname
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v18-0";' in sw
+    assert 'const SHELL = "apex-shell-v18-1";' in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw  # Wave 2 M-02 preserved
     for stem in ("wow_skin", "ticker_tape", "pro_widgets", "cockpit_viz", "sim_studio", "war_room_viz", "admin_console", "arsenal_viz", "venue_hub", "predictions_viz"):
         assert stem in sw, f"{stem} missing from sw.js unversioned code check"
