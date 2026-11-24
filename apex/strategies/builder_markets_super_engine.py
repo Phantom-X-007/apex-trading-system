@@ -198,6 +198,16 @@ COMMON_SPLIT_RATIOS: Tuple[Tuple[int, int], ...] = (
     (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8),
     (1, 10), (1, 15), (1, 20), (1, 25), (1, 50), (2, 3), (2, 5), (3, 4),
 )
+# Precomputed (expected_px_ratio, inv_denom, canonical_label) table so _match_split_ratio
+# avoids hot-loop tuple unpacking, float/float division, and f-string allocation (Python 3.13 opcode safety).
+_SPLIT_RATIO_LOOKUP: Tuple[Tuple[float, float, str], ...] = tuple(
+    (
+        float(old_sh) / float(new_sh),
+        1.0 / (float(old_sh) / float(new_sh) if (float(old_sh) / float(new_sh)) > 1e-12 else 1e-12),
+        f"{new_sh}:{old_sh}",
+    )
+    for new_sh, old_sh in COMMON_SPLIT_RATIOS
+)
 
 # Statistical Skepticism & Institutional Certification Constants
 FIRM_REGISTRY_TRIALS: int = REGISTRY_TRIALS
@@ -881,13 +891,12 @@ def _match_split_ratio(price_ratio: float, tol: float) -> Optional[str]:
         return None
     best_label: Optional[str] = None
     best_err = tol + 1.0
-    for new_sh, old_sh in COMMON_SPLIT_RATIOS:
-        # Forward N:D split (e.g. 4:1) divides raw price by N/D -> expected price_ratio = D/N
-        expected_px_ratio = float(old_sh) / float(new_sh)
-        rel_err = abs(price_ratio - expected_px_ratio) / max(expected_px_ratio, _EPS)
+    for item in _SPLIT_RATIO_LOOKUP:
+        diff = price_ratio - item[0]
+        rel_err = (-diff if diff < 0.0 else diff) * item[1]
         if rel_err <= tol and rel_err < best_err:
             best_err = rel_err
-            best_label = f"{new_sh}:{old_sh}"
+            best_label = item[2]
     return best_label
 
 

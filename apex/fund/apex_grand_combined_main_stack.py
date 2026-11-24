@@ -105,6 +105,7 @@ FORMAL MATHEMATICAL, CAUSAL & CONSTITUTIONAL SPECIFICATION (GROUND_TRUTH.md §0,
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP
 from fractions import Fraction
@@ -294,7 +295,7 @@ def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
 # ---------------------------------------------------------------------------
 SCHEMA_VERSION: str = "APEX_GRAND_ALL_WAVES_MAIN_STACK_V1"
 ENGINE_ID: str = "apex_grand_combined_main_stack"
-ENGINE_VERSION: str = "20.0.0"
+ENGINE_VERSION: str = "21.0.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 PROVENANCE_TIER: str = "PAPER_SHADOW_ONLY_GRAND_ALL_WAVES_REAL_DATA"
 LIVE_ORDER_CAPABLE: bool = False
@@ -487,6 +488,8 @@ ALL_WAVES_ENGINE_CATALOG: Tuple[Dict[str, Any], ...] = (
     {"engine_id": "w18_meme_extreme_carry_specialist", "wave": "Wave 18", "pillar": "MEME_UNLOCKS_SPECIALISTS", "module": "apex/fund/market_regime_specialist_matrix.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Wave 18 proven CRYPTO_MEMES_HIGHBETA CARRY_EXTREME_5_25PCT structural specialist"},
     {"engine_id": "w18_gold_slow_trend_specialist", "wave": "Wave 18", "pillar": "MT5_MACRO_FX_GOLD", "module": "apex/fund/market_regime_specialist_matrix.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Wave 18 proven PRECIOUS_METALS_GOLD TSMOM_SLOW_40_120 structural specialist"},
     {"engine_id": "hl_native_paxg_gold", "wave": "Wave 20", "pillar": "MT5_MACRO_FX_GOLD", "module": "apex/fund/apex_grand_combined_main_stack.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "100% Native Hyperliquid PAXG Gold D1 trend sleeve (data/hl/d1/PAXG.parquet, zero Binance fallback)"},
+    {"engine_id": "hl_native_pm_hype_hedge", "wave": "Wave 21", "pillar": "LIVE_CORE_EARLY_NOV", "module": "apex/fund/apex_grand_combined_main_stack.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "100% Native Hyperliquid HYPE spot-perp funding hedge with 15.5bp RT fees and causal forced-resize guard"},
+    {"engine_id": "hl_native_carry_unlock_netted", "wave": "Wave 21", "pillar": "LIVE_CORE_EARLY_NOV", "module": "apex/fund/apex_grand_combined_main_stack.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "100% Native Hyperliquid funding carry netted with 30-day cliff unlocks (5%/coin cap, 7-day stagger, 6.5bp crossing)"},
     {"engine_id": "l2_depth_maker_mm_super_engine", "wave": "Wave 17", "pillar": "MICRO_L2_MM_FLOW", "module": "apex/strategies/l2_depth_maker_mm_super_engine.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Real 555-coin L2 depth imbalance + 0.50x haircutted post-only maker rebate"},
     {"engine_id": "hlp_liquidation_oi_flow_alpha", "wave": "Wave 17", "pillar": "MICRO_L2_MM_FLOW", "module": "apex/strategies/hlp_liquidation_oi_flow_alpha.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Real HL OI crowding & forced liquidation cascade rebound"},
     {"engine_id": "shock_seasonality_whale_twap_engine", "wave": "Wave 17", "pillar": "MICRO_L2_MM_FLOW", "module": "apex/strategies/shock_seasonality_whale_twap_engine.py", "status": "ACTIVE_REAL_PC_DATA", "reason": "Real shock-cross resilience, seasonality clock, TWAP & vault flow"},
@@ -698,6 +701,8 @@ class GrandMainStackConfig:
     starting_capital_usd: Decimal = Decimal("200000.00")
     cost_mult: float = 1.0
     use_bandit_router: bool = False
+    use_sharpe_tilt: bool = True
+    use_hysteresis_gate: bool = True
     use_c283_clone_guard: bool = True
     use_vol_parity: bool = True
     use_svi_put_hedge: bool = True
@@ -707,15 +712,19 @@ class GrandMainStackConfig:
     max_single_sleeve_weight: float = 0.14
     max_cluster_weight: float = 0.28
     max_pillar_weight: float = 0.38
+    max_analytical_l2mm_vol_scale: float = 1.5
+    max_analytical_l2mm_weight: float = 0.08
     bandit_eta: float = 1.75
-    cold_sharpe_cutoff: float = 0.35
-    min_causal_t_stat: float = 1.25
+    cold_sharpe_cutoff: float = 0.30
+    stay_sharpe_cutoff: float = 0.10
+    min_causal_t_stat: float = 1.10
     min_causal_obs_days: int = 60
-    min_sr90_gate: float = 0.15
-    top_k_sleeves: int = 16
+    min_sr90_gate: float = 0.05
+    stay_sr90_cutoff: float = -0.25
+    top_k_sleeves: int = 10
     enforce_positive_sharpe_gate: bool = True
-    rebal_deadband: float = 0.05
-    rebal_cadence_days: int = 1
+    rebal_deadband: float = 0.08
+    rebal_cadence_days: int = 5
     collateral_min_idle_floor: float = 0.005
     collateral_max_venue_share: float = 0.75
     collateral_demand_blend: float = 0.80
@@ -747,6 +756,12 @@ class GrandMainStackConfig:
             raise ValueError(f"collateral_max_venue_share must be in [{min_cap:.6f}, 1.0]")
         if self.collateral_min_idle_floor > self.collateral_max_venue_share + 1e-12:
             raise ValueError("collateral_min_idle_floor must be <= collateral_max_venue_share")
+        if self.max_closed_carry_days < 0:
+            raise ValueError("max_closed_carry_days must be >= 0")
+        if not (0.0 < self.max_analytical_l2mm_vol_scale <= 10.0):
+            raise ValueError("max_analytical_l2mm_vol_scale must be in (0, 10]")
+        if not (0.0 < self.max_analytical_l2mm_weight <= 1.0):
+            raise ValueError("max_analytical_l2mm_weight must be in (0, 1]")
 
 
 def _sleeve_venue_exposures(sl: GrandSleeveSeries) -> Dict[str, float]:
@@ -1205,6 +1220,7 @@ def _apply_c283_and_pillar_caps(
     max_cluster: float,
     max_pillar: float,
     precomputed_corr: Optional[Mapping[Tuple[str, str], float]] = None,
+    per_sleeve_caps: Optional[Mapping[str, float]] = None,
 ) -> Tuple[Dict[str, float], Dict[Tuple[str, str], float], int]:
     """Causal C283 Union-Find clone clustering + strict ULP-safe single/cluster/pillar caps."""
     active = sorted(k for k, v in raw_weights.items() if v > 1e-12)
@@ -1263,7 +1279,13 @@ def _apply_c283_and_pillar_caps(
     tot = sum(w.values())
     w = {k: (v / tot if tot > 1e-15 else 1.0 / len(active)) for k, v in w.items()}
 
-    eff_single = float(max_single) * ULP_SAFE
+    eff_single_base = float(max_single) * ULP_SAFE
+    eff_single_by_k: Dict[str, float] = {}
+    for k in active:
+        k_cap = float(max_single)
+        if per_sleeve_caps is not None and k in per_sleeve_caps:
+            k_cap = min(k_cap, float(per_sleeve_caps[k]))
+        eff_single_by_k[k] = max(0.0, k_cap) * ULP_SAFE
     eff_cluster = float(max_cluster) * ULP_SAFE
     eff_pillar = float(max_pillar) * ULP_SAFE
 
@@ -1272,17 +1294,18 @@ def _apply_c283_and_pillar_caps(
         ex = 0.0
         free: List[str] = []
         for k in active:
-            if w[k] > eff_single:
-                ex += w[k] - eff_single
-                w[k] = eff_single
+            cap_k = eff_single_by_k[k]
+            if w[k] > cap_k:
+                ex += w[k] - cap_k
+                w[k] = cap_k
                 changed = True
-            elif w[k] < eff_single - 1e-12:
+            elif w[k] < cap_k - 1e-12:
                 free.append(k)
         if ex > 1e-12 and free:
             fs = sum(w[k] for k in free)
             for k in free:
                 add = ex * (w[k] / fs) if fs > 1e-12 else (ex / len(free))
-                w[k] = min(eff_single, w[k] + add)
+                w[k] = min(eff_single_by_k[k], w[k] + add)
 
         for group_map, cap_val in ((clusters, eff_cluster), (pillars, eff_pillar)):
             g_ex = 0.0
@@ -1296,18 +1319,18 @@ def _apply_c283_and_pillar_caps(
                         w[k] *= sc
                     changed = True
                 elif gs < cap_val - 1e-12:
-                    free_g.extend(k for k in members if w[k] < eff_single - 1e-12)
+                    free_g.extend(k for k in members if w[k] < eff_single_by_k[k] - 1e-12)
             if g_ex > 1e-12 and free_g:
                 fs = sum(w[k] for k in free_g)
                 for k in free_g:
                     add = g_ex * (w[k] / fs) if fs > 1e-12 else (g_ex / len(free_g))
-                    w[k] = min(eff_single, w[k] + add)
+                    w[k] = min(eff_single_by_k[k], w[k] + add)
         if not changed:
             break
 
     # Final hard ULP-safe clamp pass (NEVER silently relaxes caps; infeasible capital stays idle!)
     for k in active:
-        w[k] = min(eff_single, max(0.0, w[k]))
+        w[k] = min(eff_single_by_k[k], max(0.0, w[k]))
     for group_map, cap_val in ((clusters, eff_cluster), (pillars, eff_pillar)):
         for members in group_map.values():
             gs = sum(w[k] for k in members)
@@ -1611,11 +1634,13 @@ def simulate_grand_main_stack(
     ever_exceeded_live_funding_cap = False
     active_puts: List[Tuple[int, int, Decimal, float]] = []  # (entry_idx, exp_idx, notional_d, ref_btc)
     unresolved_mark_bars = 0
+    forced_stale_exits = 0
     insolvent = False
 
     venue_shares: Dict[str, float] = _quantize_shares_sum_one(DEFAULT_VENUE_COLLATERAL_SHARES)
     prev_scaled_weights: Dict[str, float] = {}
     pending_stale_exit: set[str] = set()
+    admitted_sleeves: set[str] = set()
     unit_port_ret_hist: List[float] = []
     btc_ret_hist: List[float] = []
     last_svi_calib: Dict[str, Any] = {}
@@ -1711,7 +1736,11 @@ def simulate_grand_main_stack(
             if rv_t_now is None:
                 if pw_now > 1e-12 and sleeve_missing_streak[sid] > cfg.max_closed_carry_days:
                     pending_stale_exit.add(sid)
+                    admitted_sleeves.discard(sid)
                     unresolved_mark_bars += 1
+                    forced_stale_exits += 1
+                elif sleeve_missing_streak[sid] > cfg.max_closed_carry_days:
+                    admitted_sleeves.discard(sid)
                 continue
             if sid in pending_stale_exit:
                 pending_stale_exit.discard(sid)
@@ -1726,47 +1755,96 @@ def simulate_grand_main_stack(
             active_ids.append(sid)
             if cfg.use_vol_parity:
                 raw_mult = cfg.target_sleeve_vol_ann / max(0.02, ann_s)
-                vol_scale_map[sid] = max(0.25, min(sl.max_sleeve_vol_scale, raw_mult))
+                eff_max_sc = sl.max_sleeve_vol_scale
+                if sid == "l2mm_post_only_maker_rebate_harvest":
+                    eff_max_sc = min(eff_max_sc, cfg.max_analytical_l2mm_vol_scale)
+                vol_scale_map[sid] = max(0.25, min(eff_max_sc, raw_mult))
             else:
                 vol_scale_map[sid] = 1.0
 
         daily_active_sleeves.append(len(active_ids))
 
-        # 3. Causal Expanding-Window t-Stat + Empirical-Bayes Positive-Edge Gate + Top-K Markowitz + Bandit
+        # 3. Strictly Causal Hysteresis Positive-Edge Gate + Empirical-Bayes Quality Tilt / Bandit + C283 Caps
         min_obs_req = min(cfg.min_causal_obs_days, max(20, warmup))
         edge_ok_ids: List[str] = []
         sr_score_by_sid: Dict[str, float] = {}
         for sid in active_ids:
             h_full = sleeve_raw_hist[sid]
             h365 = h_full[-365:]
+            h180 = h_full[-180:]
             h90 = h_full[-90:]
+            m_exp, s_exp = _mean_std(h_full)
+            sr_exp = (m_exp / s_exp * SQRT_365) if s_exp > 1e-12 else 0.0
+            t_exp = (m_exp / s_exp * math.sqrt(len(h_full))) if (s_exp > 1e-12 and len(h_full) >= 20) else 0.0
+            eb_exp = sr_exp * (len(h_full) / (len(h_full) + 60.0))
+
             m365, s365 = _mean_std(h365)
             sr365 = (m365 / s365 * SQRT_365) if s365 > 1e-12 else 0.0
-            t_stat = (m365 / s365 * math.sqrt(len(h365))) if (s365 > 1e-12 and len(h365) >= 20) else 0.0
+            t_stat365 = (m365 / s365 * math.sqrt(len(h365))) if (s365 > 1e-12 and len(h365) >= 20) else 0.0
+            eb_365 = sr365 * (len(h365) / (len(h365) + 60.0))
+
+            m180, s180 = _mean_std(h180)
+            sr180 = (m180 / s180 * SQRT_365) if s180 > 1e-12 else 0.0
+            t_stat180 = (m180 / s180 * math.sqrt(len(h180))) if (s180 > 1e-12 and len(h180) >= 20) else 0.0
+            eb_180 = sr180 * (len(h180) / (len(h180) + 60.0))
+
             m90, s90 = _mean_std(h90)
             sr90 = (m90 / s90 * SQRT_365) if s90 > 1e-12 else 0.0
-            # Causal Empirical-Bayes shrinkage toward 0 (eliminates short-window false discoveries!)
-            eb_shrunk = sr365 * (len(h365) / (len(h365) + 60.0))
-            sr_score_by_sid[sid] = eb_shrunk
+
+            sr_score_by_sid[sid] = eb_exp if cfg.use_hysteresis_gate else eb_365
             if cfg.enforce_positive_sharpe_gate:
-                if len(h365) < min_obs_req:
+                if len(h_full) < min_obs_req:
+                    admitted_sleeves.discard(sid)
                     continue
-                if eb_shrunk <= cfg.cold_sharpe_cutoff + 1e-12 or t_stat < cfg.min_causal_t_stat or sr90 < cfg.min_sr90_gate:
-                    continue
+                if cfg.use_hysteresis_gate:
+                    if sid in admitted_sleeves:
+                        # Stay active unless genuine structural breakdown (eliminates 90d whipsaw churn!)
+                        if eb_exp < cfg.stay_sharpe_cutoff or sr90 <= cfg.stay_sr90_cutoff:
+                            admitted_sleeves.discard(sid)
+                            continue
+                    else:
+                        # Strictly expanding causal evidence prevents short-window 180d flukes on negative-SR sleeves
+                        if (
+                            eb_exp < cfg.cold_sharpe_cutoff
+                            or t_exp < cfg.min_causal_t_stat
+                            or sr90 < cfg.min_sr90_gate
+                        ):
+                            continue
+                        admitted_sleeves.add(sid)
+                else:
+                    if eb_365 <= cfg.cold_sharpe_cutoff + 1e-12 or t_stat365 < cfg.min_causal_t_stat or sr90 < cfg.min_sr90_gate:
+                        continue
             edge_ok_ids.append(sid)
 
         if cfg.enforce_positive_sharpe_gate and cfg.top_k_sleeves > 0 and len(edge_ok_ids) > cfg.top_k_sleeves:
-            edge_ok_ids.sort(key=lambda sid: (sr_score_by_sid.get(sid, 0.0), sid), reverse=True)
+            # Small stickiness bonus (+0.10) for already-held sleeves eliminates rank-boundary flip-flop
+            stick = 0.10 if cfg.use_hysteresis_gate else 0.0
+            edge_ok_ids.sort(
+                key=lambda sid: (
+                    sr_score_by_sid.get(sid, 0.0) + (stick if prev_scaled_weights.get(sid, 0.0) > 1e-6 else 0.0),
+                    sid,
+                ),
+                reverse=True,
+            )
             edge_ok_ids = edge_ok_ids[: cfg.top_k_sleeves]
 
-        # Always compute fresh causal correlation across candidate edge_ok_ids (<= 16 sleeves; zero stale-cache drift!)
-        use_cached_corr = None
+        per_sleeve_caps: Optional[Dict[str, float]] = (
+            {"l2mm_post_only_maker_rebate_harvest": min(cfg.max_single_sleeve_weight, cfg.max_analytical_l2mm_weight)}
+            if "l2mm_post_only_maker_rebate_harvest" in edge_ok_ids
+            else None
+        )
 
         if not edge_ok_ids:
             w_alloc: Dict[str, float] = {}
             corr_now: Dict[Tuple[str, str], float] = {}
         elif not cfg.use_bandit_router:
-            raw_w = {sid: 1.0 / len(edge_ok_ids) for sid in edge_ok_ids}
+            if cfg.use_sharpe_tilt:
+                raw_w = {
+                    sid: max(0.35, min(2.25, 0.50 + max(0.0, sr_score_by_sid.get(sid, 0.0)))) * sleeve_map[sid].base_risk_weight
+                    for sid in edge_ok_ids
+                }
+            else:
+                raw_w = {sid: 1.0 / len(edge_ok_ids) for sid in edge_ok_ids}
             if cfg.use_c283_clone_guard:
                 w_alloc, corr_now, _ = _apply_c283_and_pillar_caps(
                     raw_w,
@@ -1777,9 +1855,12 @@ def simulate_grand_main_stack(
                     cfg.max_cluster_weight,
                     cfg.max_pillar_weight,
                     precomputed_corr=None,
+                    per_sleeve_caps=per_sleeve_caps,
                 )
             else:
-                w_alloc, corr_now = raw_w, {}
+                s_rw = sum(raw_w.values())
+                w_alloc = {sid: raw_w[sid] / s_rw for sid in raw_w} if s_rw > 1e-15 else {}
+                corr_now = {}
         else:
             raw_bw: Dict[str, float] = {}
             max_lw = max(bandit_log_w[sid] for sid in edge_ok_ids)
@@ -1795,7 +1876,8 @@ def simulate_grand_main_stack(
                     if sl.pillar in ("SPOT_BASIS_DELIST_NOTICES", "MICRO_L2_MM_FLOW", "LIVE_CORE_EARLY_NOV"):
                         bw *= 1.15
                 sr_eb = sr_score_by_sid.get(sid, 0.0)
-                if cfg.enforce_positive_sharpe_gate and sr_eb <= cfg.cold_sharpe_cutoff + 1e-12:
+                min_sr_floor = cfg.stay_sharpe_cutoff if cfg.use_hysteresis_gate else (cfg.cold_sharpe_cutoff + 1e-12)
+                if cfg.enforce_positive_sharpe_gate and sr_eb < min_sr_floor:
                     bw = 0.0
                 else:
                     # Markowitz risk-adjusted Sharpe-squared score weighting on orthogonal sleeves
@@ -1815,6 +1897,7 @@ def simulate_grand_main_stack(
                     cfg.max_cluster_weight,
                     cfg.max_pillar_weight,
                     precomputed_corr=None,
+                    per_sleeve_caps=per_sleeve_caps,
                 )
             else:
                 s = sum(raw_bw.values())
@@ -1857,7 +1940,12 @@ def simulate_grand_main_stack(
         if cfg.venue_mode == VENUE_MODE_SEPARATE and cfg.use_adaptive_venue_collateral and ((t - warmup) % 30 == 0):
             carried_req: Dict[str, float] = {}
             for sid, pw in prev_scaled_weights.items():
-                if pw > 1e-12 and (sid in sleeve_map) and (_safe_r(sleeve_map[sid].daily_returns[t]) is None):
+                if (
+                    pw > 1e-12
+                    and (sid in sleeve_map)
+                    and (_safe_r(sleeve_map[sid].daily_returns[t]) is None)
+                    and (sleeve_missing_streak[sid] <= cfg.max_closed_carry_days)
+                ):
                     for vb, frac in _sleeve_venue_exposures(sleeve_map[sid]).items():
                         req_sh = (abs(pw) * frac * margin_per_gross) / max(0.10, float(vspec["max_margin_util"]) * 0.999)
                         carried_req[vb] = carried_req.get(vb, 0.0) + req_sh * 1.02
@@ -1903,19 +1991,24 @@ def simulate_grand_main_stack(
             venue_shares = q_shares
             transfer_cost_frac = shifted_frac * (float(vspec["transfer_friction_bp"]) * cfg.cost_mult / 10_000.0)
 
-        # Asymmetric turnover discipline: exits & risk reductions execute IMMEDIATELY on ANY bar;
-        # routine entries/upsizes follow weekly rebalance cadence + sticky deadband to slash churn!
+        # Asymmetric turnover discipline: exits, quarantine drops, stale-bar force-exits & risk reductions
+        # execute IMMEDIATELY on ANY bar (zero deadband); routine entries/upsizes follow cadence + deadband!
         is_rebal_day = (cfg.rebal_cadence_days <= 1) or (((t - warmup) % cfg.rebal_cadence_days) == 0)
         final_scaled: Dict[str, float] = {}
         carried_missing: set[str] = set()
+        forced_exit_weights: Dict[str, float] = {}
         for sid in set(target_scaled.keys()) | set(prev_scaled_weights.keys()):
             nw = target_scaled.get(sid, 0.0)
             pw = prev_scaled_weights.get(sid, 0.0)
             is_missing_today = (sid in sleeve_map) and (_safe_r(sleeve_map[sid].daily_returns[t]) is None)
             if is_missing_today:
                 if pw > 1e-12:
-                    final_scaled[sid] = pw
-                    carried_missing.add(sid)
+                    if sleeve_missing_streak[sid] > cfg.max_closed_carry_days:
+                        # Wave 21 Zombie-Carry Fix: force-exit frozen feed to 0.0 immediately with exit friction!
+                        forced_exit_weights[sid] = pw
+                    else:
+                        final_scaled[sid] = pw
+                        carried_missing.add(sid)
                 continue
             if nw <= 1e-6:
                 continue  # Exit executes immediately!
@@ -1934,12 +2027,14 @@ def simulate_grand_main_stack(
         # Re-enforce HARD ULP-safe post-vol-target risk-budget caps (% of max_allowed_gross; excess stays idle)
         if cfg.use_c283_clone_guard and final_scaled:
             hard_sleeve_gross = cfg.max_single_sleeve_weight * max_allowed_gross * ULP_SAFE
+            hard_l2mm_gross = min(hard_sleeve_gross, cfg.max_analytical_l2mm_weight * max_allowed_gross * ULP_SAFE)
             hard_cluster_gross = cfg.max_cluster_weight * max_allowed_gross * ULP_SAFE
             hard_pillar_gross = cfg.max_pillar_weight * max_allowed_gross * ULP_SAFE
 
             for sid in list(final_scaled.keys()):
-                if sid not in carried_missing and final_scaled[sid] > hard_sleeve_gross:
-                    final_scaled[sid] = hard_sleeve_gross
+                sid_cap_g = hard_l2mm_gross if sid == "l2mm_post_only_maker_rebate_harvest" else hard_sleeve_gross
+                if sid not in carried_missing and final_scaled[sid] > sid_cap_g:
+                    final_scaled[sid] = sid_cap_g
 
             fs_keys = sorted(final_scaled.keys())
             if len(fs_keys) >= 2:
@@ -2062,7 +2157,12 @@ def simulate_grand_main_stack(
         )
         daily_turnover.append(to_day)
         hc_fric_mult = 1.0 + max(0.0, 1.0 - cfg.live_haircut_mult)
-        rebal_cost_frac = to_day * (float(vspec["rebal_friction_bp"]) * cfg.cost_mult * hc_fric_mult / 10_000.0)
+        forced_exit_extra_frac = sum(
+            pw_ex * (max(0.5, float(sleeve_map[sid_ex].est_daily_turnover_cost_bp)) * cfg.cost_mult * hc_fric_mult / 10_000.0)
+            for sid_ex, pw_ex in forced_exit_weights.items()
+            if sid_ex in sleeve_map
+        )
+        rebal_cost_frac = to_day * (float(vspec["rebal_friction_bp"]) * cfg.cost_mult * hc_fric_mult / 10_000.0) + forced_exit_extra_frac
 
         # 5. Realize Day t+1 Sleeve Returns + Layer-1 Base Yield + Wave 12 SVI Crash Puts
         nav_f = float(nav_dec)
@@ -2359,6 +2459,7 @@ def simulate_grand_main_stack(
             "avg_active_sleeves": round(sum(daily_active_sleeves) / n_sim, 1),
             "avg_daily_rebal_turnover": round(sum(daily_turnover) / n_sim, 4),
             "unresolved_mark_bars": unresolved_mark_bars,
+            "forced_stale_exits": forced_stale_exits,
             "has_unresolved_marks": unresolved_mark_bars > 0,
             "insolvent": insolvent,
             "latest_regime": daily_regimes[-1] if daily_regimes else "UNKNOWN",
@@ -2883,15 +2984,397 @@ def run_full_system_omnibus_model(
     }
 
 
+_SUITE_CACHE_LOCK = threading.Lock()
+_TOTAL_SYSTEM_SUITE_CACHE: Dict[str, Dict[str, Any]] = {}
+_FLASHLOAN_MEV_SUITE_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _build_total_system_12pillar_suite(
+    starting_capital_usd: Decimal = Decimal("200000.00"),
+) -> Dict[str, Any]:
+    """Build strictly provenance-separated Wave 15 12-Pillar Total-System Orchestrator suite.
+
+    Imports ``apex.fund.apex_total_system_orchestrator`` lazily inside this builder so
+    module top-level remains 100% pure stdlib + ``apex.trials``. Cached thread-safely
+    per starting capital (returning deep copies) to avoid redundant 730-day recomputation.
+    """
+    cap_dec = _dec_cents(starting_capital_usd)
+    cap_key = format(cap_dec, "f")
+    with _SUITE_CACHE_LOCK:
+        cached = _TOTAL_SYSTEM_SUITE_CACHE.get(cap_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+    from apex.fund.apex_total_system_orchestrator import build_total_system_summary
+
+    raw = build_total_system_summary(starting_capital_usd=cap_dec, live=False)
+    profiles_by_id: Dict[str, Dict[str, Any]] = {}
+    for row in raw.get("profile_benchmark_table") or []:
+        pid = str(row["profile"])
+        profiles_by_id[pid] = {
+            "profile": pid,
+            "display_name": str(row.get("display_name") or pid),
+            "target_vol_ann_pct": round(float(row.get("target_vol_ann", 0.0)) * 100.0, 2),
+            "realized_vol_ann_pct": round(float(row.get("realized_vol_ann", 0.0)) * 100.0, 2),
+            "cagr_pct": round(float(row.get("cagr", 0.0)) * 100.0, 2),
+            "sharpe": round(float(row.get("net_sharpe", 0.0)), 2),
+            "sharpe_exact": round(float(row.get("net_sharpe", 0.0)), 4),
+            "max_drawdown_pct": round(float(row.get("max_drawdown", 0.0)) * 100.0, 2),
+            "avg_daily_geo_pct": round(float(row.get("avg_daily_geo_return", 0.0)) * 100.0, 4),
+            "avg_enb": round(float(row.get("avg_enb", 0.0)), 2),
+            "avg_gross_leverage": round(float(row.get("avg_gross_leverage", 0.0)), 2),
+            "max_standalone_margin_util_pct": round(float(row.get("max_standalone_margin_util", 0.0)) * 100.0, 2),
+            "starting_nav_usd": str(row.get("starting_nav_usd") or cap_key),
+            "yr1_nav_usd": str(row.get("yr1_nav_usd") or cap_key),
+            "yr2_nav_usd": str(row.get("yr2_nav_usd") or cap_key),
+            "yr3_projected_nav_usd": str(row.get("yr3_projected_nav_usd") or cap_key),
+            "dsr": round(float(row.get("dsr", 0.0)), 4),
+            "worst_crisis_drawdown_pct": round(float(row.get("worst_crisis_drawdown", 0.0)) * 100.0, 2),
+            "all_7_crises_survived": bool(row.get("all_7_crises_survived", False)),
+            "exact_nav_conservation": bool(row.get("exact_nav_conservation", False)),
+            "liquidated": bool(row.get("liquidated", False)),
+        }
+
+    def _flagship_pack(pid: str) -> Dict[str, Any]:
+        p = profiles_by_id.get(pid) or {}
+        return {
+            "profile": pid,
+            "cagr_pct": p.get("cagr_pct", 0.0),
+            "sharpe": p.get("sharpe", 0.0),
+            "max_drawdown_pct": p.get("max_drawdown_pct", 0.0),
+            "yr1_nav_usd": p.get("yr1_nav_usd", cap_key),
+            "yr2_nav_usd": p.get("yr2_nav_usd", cap_key),
+            "yr3_projected_nav_usd": p.get("yr3_projected_nav_usd", cap_key),
+            "avg_enb": p.get("avg_enb", 0.0),
+            "avg_gross_leverage": p.get("avg_gross_leverage", 0.0),
+            "all_7_crises_survived": bool(p.get("all_7_crises_survived", False)),
+        }
+
+    pillars_out: List[Dict[str, Any]] = []
+    for pl in raw.get("pillars") or []:
+        pillars_out.append({
+            "pillar_id": str(pl.get("pillar_id") or ""),
+            "display_name": str(pl.get("display_name") or ""),
+            "pillar_type": str(pl.get("pillar_type") or ""),
+            "margin_layer": pl.get("margin_layer"),
+            "primary_venue": str(pl.get("primary_venue") or ""),
+            "venues": list(pl.get("venues") or []),
+            "fee_schedule_verified": bool(pl.get("fee_schedule_verified", False)),
+            "standalone_post_haircut_cagr_pct": round(float(pl.get("standalone_post_haircut_cagr", 0.0)) * 100.0, 2),
+            "standalone_post_haircut_sharpe": round(float(pl.get("standalone_post_haircut_sharpe", 0.0)), 2),
+            "standalone_post_haircut_max_dd_pct": round(float(pl.get("standalone_post_haircut_max_dd", 0.0)) * 100.0, 2),
+        })
+
+    stat_val = raw.get("statistical_validation") or {}
+    suite: Dict[str, Any] = to_json_safe({
+        "provenance_tier": "OFFLINE_CALIBRATED_12PILLAR_MODEL",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "advisory_only": ADVISORY_ONLY,
+        "is_live_data": False,
+        "live_claims": False,
+        "real_historical_market_data": False,
+        "source_engine_id": str(raw.get("engine_id") or "APEX_WAVE15_TOTAL_SYSTEM_ORCHESTRATOR"),
+        "source_engine_version": str(raw.get("engine_version") or ""),
+        "starting_capital_usd": cap_key,
+        "simulation_days": int(raw.get("simulation_days", 730)),
+        "profiles": profiles_by_id,
+        "flagship_max_prop_50v": _flagship_pack("MAX_PROP_50V"),
+        "flagship_dynamic_ratchet": _flagship_pack("DYNAMIC_RATCHET_TOTAL"),
+        "pillar_count": len(pillars_out),
+        "pillars": pillars_out,
+        "cost_breakeven_mult": (raw.get("cost_stress_ladder") or {}).get("cost_breakeven_mult"),
+        "lookahead_passed": bool((stat_val.get("lookahead_shuffling_proof") or {}).get("passed", False)),
+        "cscv_pbo": (stat_val.get("cscv_pbo") or {}).get("pbo"),
+        "source_summary_sha256": str(raw.get("summary_sha256") or ""),
+        "disclosure": (
+            "OFFLINE_CALIBRATED_12PILLAR_MODEL: Wave 15 Total-System Orchestrator deterministic 730-day model "
+            "across 12 alpha/non-alpha pillars (live_order_capable=False, is_live_data=False, live_claims=False). "
+            "Strictly separated from View 1 Real-PC Grand Main Stack."
+        ),
+    })
+    with _SUITE_CACHE_LOCK:
+        _TOTAL_SYSTEM_SUITE_CACHE[cap_key] = copy.deepcopy(suite)
+    return copy.deepcopy(suite)
+
+
+def _build_flashloan_mev_suite() -> Dict[str, Any]:
+    """Build strictly provenance-separated 6-Vector Flashloans & Atomic MEV dry-run suite.
+
+    Imports ``flashloan_master_engine`` and ``flashloan_safety_verifier`` lazily inside
+    this builder so module top-level remains 100% pure stdlib + ``apex.trials``.
+    """
+    global _FLASHLOAN_MEV_SUITE_CACHE
+    with _SUITE_CACHE_LOCK:
+        if _FLASHLOAN_MEV_SUITE_CACHE is not None:
+            return copy.deepcopy(_FLASHLOAN_MEV_SUITE_CACHE)
+
+    from apex.strategies import flashloan_master_engine as fme
+    from apex.strategies import flashloan_safety_verifier as fsv
+
+    vector_specs = (
+        (
+            "V1: 0-bp Multi-DEX Atomic Arbitrage",
+            fme.evaluate_atomic_dex_arb(
+                fme.PoolSpec(
+                    pool_id="uv4_weth_usdc",
+                    venue="uniswap_v4",
+                    chain="ethereum",
+                    pool_type="cpmm",
+                    base_token="WETH",
+                    quote_token="USDC",
+                    reserve_base=1_000.0,
+                    reserve_quote=2_000_000.0,
+                    fee_bp=5.0,
+                ),
+                fme.PoolSpec(
+                    pool_id="bal3_weth_usdc",
+                    venue="balancer_v3",
+                    chain="ethereum",
+                    pool_type="cpmm",
+                    base_token="WETH",
+                    quote_token="USDC",
+                    reserve_base=1_000.0,
+                    reserve_quote=2_060_000.0,
+                    fee_bp=5.0,
+                ),
+                provider="uniswap_v4",
+                channel="private_bundle",
+                gas_cost_usd=2.0,
+            ),
+            [
+                "Audited Uniswap V4 / Balancer V3 Solidity atomic arb router",
+                "Private Flashbots / BuilderNet revert-protected bundle relay",
+                "Live EVM full-node / mempool pool-state indexer",
+            ],
+        ),
+        (
+            "V2: Zero-Capital DeFi Liquidation & OEV Keeper",
+            fme.evaluate_oev_liquidation_flash(
+                collateral_usd=120_000.0,
+                debt_usd=100_000.0,
+                liquidation_threshold=0.80,
+                liquidation_bonus_bp=500.0,
+                provider="morpho_blue",
+                channel="oev_auction",
+            ),
+            [
+                "Audited Morpho Blue / Aave V3 flash-liquidation keeper contract",
+                "Live borrower health-factor stream + OEV auction bidder",
+                "Verified Chainlink / Pyth oracle freshness & TWAP guards",
+            ],
+        ),
+        (
+            "V3: Peg-Dislocation & LST/PT-YT Mint-Redeem Arb",
+            fme.evaluate_peg_mint_redeem_flash(
+                mode="stablecoin_psm",
+                asset="USDS",
+                market_price=0.996,
+                par_or_nav_price=1.0,
+                provider="balancer_v3",
+                channel="private_bundle",
+            ),
+            [
+                "Audited atomic PSM / LST / Pendle PT-YT mint-redeem contract",
+                "Live reserve-backing & depeg-velocity circuit breaker feed",
+                "Private bundle submission with strict on-chain profit check",
+            ],
+        ),
+        (
+            "V4: One-Tx Debt Refinancing & Leverage Loop",
+            fme.evaluate_atomic_refi_and_loop(
+                operation="debt_refinance",
+                equity_usd=100_000.0,
+                source_borrow_apr=0.12,
+                target_borrow_apr=0.045,
+                collateral_yield_apr=0.10,
+                provider="morpho_blue",
+            ),
+            [
+                "Audited EVC / Morpho Blue atomic debt migration contract",
+                "Post-tx stressed health-factor verification (-30% / +300% shock)",
+                "Explicit owner treasury authorization (PAPER_SHADOW_ONLY today)",
+            ],
+        ),
+        (
+            "V5: UniV4 JIT Concentrated Liquidity Provision",
+            fme.evaluate_jit_liquidity_flash(
+                whale_swap_usd=1_500_000.0,
+                pool_fee_bp=30.0,
+                existing_active_liquidity_usd=2_000_000.0,
+                annual_volatility=0.65,
+                provider="uniswap_v4",
+                channel="private_bundle",
+            ),
+            [
+                "Audited Uniswap V4 hook / singleton flash-accounting JIT contract",
+                "Private orderflow auction / block-builder top-of-block bundle access",
+                "Sub-second perp delta-hedge gateway to neutralize inventory risk",
+            ],
+        ),
+        (
+            "V6: Cross-Domain Flashloan + Perp Intent Solver",
+            fme.evaluate_cross_domain_solver_flash(
+                fill_notional_usd=50_000.0,
+                gross_spread_bp=22.0,
+                provider="balancer_v3",
+                channel="private_bundle",
+            ),
+            [
+                "CoW / UniswapX / 1inch Fusion solver bond & live RFQ websocket",
+                "Cross-domain HyperCore / CEX perp margin buffer for hedge leg",
+                "Atomic settlement verifier + reorg unwind circuit breaker",
+            ],
+        ),
+    )
+
+    vectors_out: List[Dict[str, Any]] = []
+    for display_name, res_obj, prereqs in vector_specs:
+        opp = res_obj.to_opportunity()
+        vectors_out.append({
+            "vector_id": str(opp.vector),
+            "display_name": display_name,
+            "chain": str(opp.chain),
+            "provider": str(opp.provider_name),
+            "provider_fee_bp": round(float(opp.provider_fee_bp), 2),
+            "channel": str(opp.channel),
+            "executable": bool(opp.executable),
+            "reject_reason": opp.reject_reason,
+            "flashloan_notional_usd": round(float(opp.flashloan_notional_usd), 2),
+            "required_margin_usd": round(float(opp.required_margin_usd), 2),
+            "gross_profit_usd": round(float(opp.gross_profit_usd), 2),
+            "gas_cost_usd": round(float(opp.gas_cost_usd), 2),
+            "builder_tip_usd": round(float(opp.builder_tip_usd), 2),
+            "expected_net_profit_usd": round(float(opp.expected_net_profit_usd), 2),
+            "stress_adjusted_ev_usd": round(float(opp.stress_adjusted_ev_usd), 2),
+            "daily_expected_net_profit_usd": round(float(opp.daily_expected_net_profit_usd), 2),
+            "capital_velocity_multiplier": round(float(opp.capital_velocity_multiplier), 2),
+            "prerequisites": list(prereqs),
+        })
+
+    # Run all 8 institutional adversarial pre-flight safety gates on a reference 0-bp private bundle
+    usdc = fsv.TokenSecurityProfile(
+        symbol="USDC",
+        address="erc20:usdc:ethereum",
+        chain="ethereum",
+        decimals=6,
+        is_mutable_proxy=True,
+        proxy_whitelisted=True,
+    )
+    weth = fsv.TokenSecurityProfile(
+        symbol="WETH",
+        address="erc20:weth:ethereum",
+        chain="ethereum",
+        decimals=18,
+    )
+    borrow_usd = 25_000.0
+    x1, y1, f1 = 2_000_000.0, 1_000.0, 5.0
+    dy = fsv.cpmm_amount_out(borrow_usd, x1, y1, f1)
+    x2, y2, f2 = 2_120_000.0, 1_000.0, 5.0
+    dx_out = fsv.cpmm_amount_out(dy, y2, x2, f2)
+    ref_bundle = fsv.FlashloanBundleSpec(
+        bundle_id="apex_w21_preflight_ref_balv3_arb",
+        chain="ethereum",
+        route_type="arb",
+        flashloan_provider="balancer_v3",
+        borrow_token="USDC",
+        borrow_amount_usd=borrow_usd,
+        execution_channel="private_bundle",
+        relay_name="flashbots_buildernet",
+        hops=(
+            fsv.RouteHop(
+                hop_id="leg1_buy_weth",
+                venue="balancer_v3",
+                pool_type="cpmm",
+                token_in="USDC",
+                token_out="WETH",
+                amount_in=borrow_usd,
+                expected_amount_out=dy,
+                min_amount_out=dy,
+                token_in_price_usd=1.0,
+                token_out_price_usd=2_000.0,
+                fee_bp=f1,
+                reserve_in=x1,
+                reserve_out=y1,
+            ),
+            fsv.RouteHop(
+                hop_id="leg2_sell_weth",
+                venue="sushiswap_v2",
+                pool_type="cpmm",
+                token_in="WETH",
+                token_out="USDC",
+                amount_in=dy,
+                expected_amount_out=dx_out,
+                min_amount_out=dx_out,
+                token_in_price_usd=2_000.0,
+                token_out_price_usd=1.0,
+                fee_bp=f2,
+                reserve_in=y2,
+                reserve_out=x2,
+            ),
+        ),
+        tokens=(usdc, weth),
+        base_gas_usd=12.0,
+        l1_blob_fee_usd=0.0,
+        builder_tip_frac=0.20,
+        pre_balance_usd=1_000.0,
+        min_net_profit_usd=50.0,
+        revert_protection=True,
+        onchain_profit_check=True,
+        bundle_deadline_blocks=1,
+        lender_callback_reentrancy_guard=True,
+    )
+    preflight = fsv.verify_flashloan_bundle_preflight(ref_bundle)
+    gates_passed = sum(1 for g in preflight.gates if g.status == fsv.GATE_PASS)
+
+    suite: Dict[str, Any] = to_json_safe({
+        "provenance_tier": "DRY_RUN_PLAN_ONLY_FLASHLOAN_MEV",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "advisory_only": ADVISORY_ONLY,
+        "is_live_data": False,
+        "live_claims": False,
+        "real_historical_market_data": False,
+        "vectors_count": len(vectors_out),
+        "vectors": vectors_out,
+        "safety_gates_total": 8,
+        "safety_gates_passed": int(gates_passed),
+        "verdict": str(preflight.verdict),
+        "approved_for_private_sim": bool(preflight.approved_for_private_sim),
+        "reference_bundle_expected_net_profit_usd": round(float(preflight.expected_net_profit_usd), 2),
+        "reference_bundle_sandwich_extractable_usd": round(float(preflight.sandwich_extractable_usd), 2),
+        "safety_gates": [
+            {
+                "gate_number": int(g.gate_number),
+                "gate_name": str(g.gate_name),
+                "status": str(g.status),
+                "summary": str(g.summary),
+            }
+            for g in preflight.gates
+        ],
+        "disclosure": (
+            "DRY_RUN_PLAN_ONLY_FLASHLOAN_MEV: offline mathematical planning and 8-gate adversarial pre-flight "
+            "verification only (live_order_capable=False, is_live_data=False, live_claims=False). "
+            "Requires audited Solidity/Rust contracts, private Flashbots/Jito relays, and live RPC infrastructure."
+        ),
+    })
+    with _SUITE_CACHE_LOCK:
+        _FLASHLOAN_MEV_SUITE_CACHE = copy.deepcopy(suite)
+    return copy.deepcopy(suite)
+
+
 def run_complete_grand_main_study(
     panel: GrandMarketPanel,
     *,
     starting_capital_usd: Decimal = Decimal("200000.00"),
     run_lookahead_proof: bool = True,
     include_full_system_omnibus: bool = True,
+    include_total_system_suites: bool = True,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Run the complete Wave 19 Grand All-Waves Combined Main Super-Stack study."""
+    """Run the complete Wave 21 Upgraded Grand All-Waves Combined Main Super-Stack study."""
     if live:
         raise PermissionError("LIVE_ORDER_CAPABLE=False: run_complete_grand_main_study is strictly PAPER_SHADOW_ONLY")
     panel.validate()
@@ -2977,7 +3460,7 @@ def run_complete_grand_main_study(
         "ending_nav_usd": static_sim["decimal_nav_accounting"]["ending_nav_usd"],
     }
 
-    # 1b. Wave 19 Legacy vs Wave 20 Uncapped Causal Profit-Friction Ablation Proof
+    # 1b. Wave 19 Legacy vs Wave 21 Upgraded Causal Profit-Friction Ablation Proof
     w19_legacy_sim = simulate_grand_main_stack(
         panel,
         GrandMainStackConfig(
@@ -2985,6 +3468,14 @@ def run_complete_grand_main_study(
             venue_mode=VENUE_MODE_SEPARATE,
             starting_capital_usd=starting_capital_usd,
             use_bandit_router=True,
+            use_sharpe_tilt=False,
+            use_hysteresis_gate=False,
+            cold_sharpe_cutoff=0.35,
+            min_causal_t_stat=1.25,
+            min_sr90_gate=0.15,
+            top_k_sleeves=16,
+            max_analytical_l2mm_vol_scale=3.5,
+            max_analytical_l2mm_weight=0.14,
             rebal_cadence_days=7,
             rebal_deadband=0.20,
             collateral_min_idle_floor=0.04,
@@ -3003,7 +3494,7 @@ def run_complete_grand_main_study(
             "ending_nav_usd": w19_legacy_sim["decimal_nav_accounting"]["ending_nav_usd"],
         },
         "wave20_uncapped_flagship": {
-            "config_note": "Pure causal risk parity + symmetric 1d/5% rebal + 0.5%-75% unstranded collateral (tight 14/28/38 caps preserved)",
+            "config_note": "Wave 21 causal hysteresis + quality-tilted risk parity + 5d/8% rebal + analytical l2mm cap + unstranded 0.5%-75% collateral",
             "cagr_pct": round(flagship_sim["metrics"]["cagr"] * 100.0, 2),
             "sharpe": flagship_sim["metrics"]["sharpe"],
             "max_drawdown_pct": round(flagship_sim["metrics"]["max_drawdown"] * 100.0, 2),
@@ -3238,6 +3729,16 @@ def run_complete_grand_main_study(
         if include_full_system_omnibus
         else {}
     )
+    total_system_12pillar_suite = (
+        _build_total_system_12pillar_suite(starting_capital_usd=starting_capital_usd)
+        if include_total_system_suites
+        else {}
+    )
+    flashloan_mev_suite = (
+        _build_flashloan_mev_suite()
+        if include_total_system_suites
+        else {}
+    )
 
     flagship_clean = {k: v for k, v in flagship_sim.items() if k != "_prefix_records"}
     hygiene_counts: Dict[str, int] = {
@@ -3321,6 +3822,8 @@ def run_complete_grand_main_study(
         "wave20_profit_uncapping_ablation": w20_ablation,
         "sleeve_hygiene_summary": sleeve_hygiene_summary,
         "full_system_omnibus_model": omnibus_model,
+        "total_system_12pillar_suite": total_system_12pillar_suite,
+        "flashloan_mev_suite": flashloan_mev_suite,
         "hyperliquid_only_flagship": hl_flagship_summary,
         "three_way_stacking_ab_proof": ab_three_way,
         "multi_venue_grand_matrix": matrix,
@@ -3352,6 +3855,26 @@ def run_complete_grand_main_study(
     }
     summary["summary_sha256"] = hashlib.sha256(dumps_strict_json(summary).encode("utf-8")).hexdigest()
     return summary
+
+
+def build_grand_main_summary(
+    panel: GrandMarketPanel,
+    *,
+    starting_capital_usd: Decimal = Decimal("200000.00"),
+    run_lookahead_proof: bool = True,
+    include_full_system_omnibus: bool = True,
+    include_total_system_suites: bool = True,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Canonical Wave 21 entrypoint building the full Grand Combined Main Stack summary."""
+    return run_complete_grand_main_study(
+        panel,
+        starting_capital_usd=starting_capital_usd,
+        run_lookahead_proof=run_lookahead_proof,
+        include_full_system_omnibus=include_full_system_omnibus,
+        include_total_system_suites=include_total_system_suites,
+        live=live,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4465,11 +4988,18 @@ def _load_live_core_early_nov_sleeves(
             return pd.read_csv(csv_path, dtype=str, keep_default_na=False), False
 
         try:
-            etf_dir = root_p / "data" / "etf"
             etf_r: Dict[str, pd.Series] = {}
             for sym in ("SPY", "QQQ", "GLD", "UUP", "TLT"):
-                ep = etf_dir / f"{sym}_D1.csv"
-                if ep.exists():
+                sym_close: Optional[pd.Series] = None
+                etf_csv_candidates = (
+                    root_p / "data" / "etf" / f"{sym}_D1.csv",
+                    root_p / "data" / "etf_live" / f"{sym}_D1.csv",
+                    root_p / "data" / "live_multi_venue" / "etf" / f"{sym}_D1.csv",
+                    root_p / "data" / "live_multi_venue" / f"{sym}_D1.csv",
+                )
+                for ep in etf_csv_candidates:
+                    if not ep.exists():
+                        continue
                     # Round 20-21 HIGH #1: Reject duplicate CSV headers & read with dtype=str so arrival_ts keeps exact Decimal precision!
                     edf, hdr_bad = _read_csv_strict_headers_df(ep)
                     if hdr_bad or edf is None:
@@ -4486,7 +5016,29 @@ def _load_live_core_early_nov_sleeves(
                         continue
                     edf["_bar_day"] = edf["_parsed_bar_open_ts"].dt.normalize()
                     edf = edf.drop_duplicates(subset=["_bar_day"], keep="last").set_index("_bar_day").sort_index()
-                    etf_r[sym] = edf["close"].astype(float).pct_change()
+                    ser_e = edf["close"].astype(float)
+                    sym_close = ser_e if sym_close is None else ser_e.combine_first(sym_close).sort_index()
+                for epq in (
+                    root_p / "data" / "live_multi_venue" / "etf" / f"{sym}.parquet",
+                    root_p / "data" / "live_multi_venue" / "etf" / f"{sym}_D1.parquet",
+                    root_p / "data" / "live_multi_venue" / f"{sym}_D1.parquet",
+                ):
+                    if not _can_read_parquet(epq, validated_file_bytes):
+                        continue
+                    try:
+                        pq_df = _read_parquet_verified(epq, validated_file_bytes)
+                        ccol_e = "close" if "close" in pq_df.columns else ("c" if "c" in pq_df.columns else None)
+                        if ccol_e:
+                            ser_pq, unc_pq = _read_closed_daily_parquet_series(pq_df, ccol_e, now_ts=now_ts)
+                            if unc_pq and unclosed_flag is not None:
+                                unclosed_flag[0] = True
+                            if len(ser_pq) > 0:
+                                sym_close = ser_pq if sym_close is None else ser_pq.combine_first(sym_close).sort_index()
+                    except Exception:
+                        if unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                if sym_close is not None and len(sym_close) >= 2:
+                    etf_r[sym] = sym_close.pct_change()
             if {"SPY", "QQQ", "UUP"}.issubset(etf_r.keys()) and {"BTC", "ETH"}.issubset(R_hl.columns):
                 E_df = pd.DataFrame(etf_r).reindex(P_hl.index).ffill(limit=3)
                 risk_on = (
@@ -4535,123 +5087,136 @@ def _load_live_core_early_nov_sleeves(
         now_ns_h1 = _ts_to_exact_floor_ns(now_ts) if now_ts is not None else None
         asia_legs: Dict[str, pd.Series] = {}
         for fname, sym in (("BTCUSDT_H1.csv", "BTC"), ("ETHUSDT_H1.csv", "ETH"), ("PAXGUSDT_H1.csv", "PAXG")):
-            hp = root_p / "data" / fname
-            if not hp.exists():
-                continue
-            # Round 20-21 HIGH #1 & #3: Reject duplicate CSV headers (prevents arrival_ts.1 masking!), read with dtype=str
-            # so sub-microsecond arrival_ts strings keep exact Decimal precision, AND strictly verify finite positive OHLC!
-            import csv as _csv_h1
-            import io as _io_h1
-
-            raw_h1_b = hp.read_bytes()
-            if not raw_h1_b or b"\x00" in raw_h1_b:
-                if unclosed_flag is not None:
-                    unclosed_flag[0] = True
-                continue
-            body_h1_b = raw_h1_b[3:] if raw_h1_b.startswith(b"\xef\xbb\xbf") else raw_h1_b
-            nl_h1 = body_h1_b.find(b"\n")
-            hdr_h1_line = (body_h1_b[:nl_h1] if nl_h1 >= 0 else body_h1_b).decode("utf-8")
-            hdr_h1_rows = list(_csv_h1.reader(_io_h1.StringIO(hdr_h1_line, newline=""), strict=True))
-            if not hdr_h1_rows or not hdr_h1_rows[0]:
-                if unclosed_flag is not None:
-                    unclosed_flag[0] = True
-                continue
-            norm_h1_hdrs = [str(c).strip().lower() for c in hdr_h1_rows[0]]
-            if any(not h for h in norm_h1_hdrs) or len(norm_h1_hdrs) != len(set(norm_h1_hdrs)):
-                if unclosed_flag is not None:
-                    unclosed_flag[0] = True
-                continue
-            hdf = pd.read_csv(hp, dtype=str, keep_default_na=False)
-            tcol = next((c for c in ("time", "timestamp", "open_time", "date") if c in hdf.columns), hdf.columns[0])
-            arr_cols_h1 = [
-                c for c in hdf.columns
-                if str(c).strip().lower() in (
-                    "arrival_ts", "arrival_ts_ms", "received_ts", "received_ts_ms",
-                    "received_at", "ingested_ts_ms", "ingested_ts",
+            h1_candidates = [
+                cand for cand in (
+                    root_p / "data" / fname,
+                    root_p / "data" / "etf_live" / fname,
+                    root_p / "data" / "live_multi_venue" / fname,
+                    root_p / "data" / "live_multi_venue" / "h1" / fname,
                 )
+                if cand.exists()
             ]
-            t_vals_h1 = hdf[tcol].tolist()
-            n_h1 = len(hdf)
-            bar_open_h1: List[Optional[int]] = [None] * n_h1
-            bar_close_h1: List[Optional[int]] = [None] * n_h1
-            keep_h1 = [True] * n_h1
-            for i_r, tv in enumerate(t_vals_h1):
-                c_ns, _, _ = _parse_scalar_ts_utc_close_and_date(tv, is_daily=False, col_name="open_time")
-                if c_ns is None or (c_ns % (3_600 * 1_000_000_000)) != 0:
-                    keep_h1[i_r] = False
+            if not h1_candidates:
+                continue
+            hdf_parts: List[pd.DataFrame] = []
+            for hp in h1_candidates:
+                # Round 20-21 HIGH #1 & #3: Reject duplicate CSV headers (prevents arrival_ts.1 masking!), read with dtype=str
+                # so sub-microsecond arrival_ts strings keep exact Decimal precision, AND strictly verify finite positive OHLC!
+                import csv as _csv_h1
+                import io as _io_h1
+
+                raw_h1_b = hp.read_bytes()
+                if not raw_h1_b or b"\x00" in raw_h1_b:
                     if unclosed_flag is not None:
                         unclosed_flag[0] = True
                     continue
-                bc_ns = c_ns + 3_600 * 1_000_000_000
-                bar_open_h1[i_r] = c_ns
-                bar_close_h1[i_r] = bc_ns
-                if now_ns_h1 is not None and bc_ns > now_ns_h1:
-                    keep_h1[i_r] = False
+                body_h1_b = raw_h1_b[3:] if raw_h1_b.startswith(b"\xef\xbb\xbf") else raw_h1_b
+                nl_h1 = body_h1_b.find(b"\n")
+                hdr_h1_line = (body_h1_b[:nl_h1] if nl_h1 >= 0 else body_h1_b).decode("utf-8")
+                hdr_h1_rows = list(_csv_h1.reader(_io_h1.StringIO(hdr_h1_line, newline=""), strict=True))
+                if not hdr_h1_rows or not hdr_h1_rows[0]:
                     if unclosed_flag is not None:
                         unclosed_flag[0] = True
-            extra_bar_h1 = [
-                c for c in hdf.columns
-                if c != tcol and str(c).strip().lower() in (
-                    "time", "timestamp", "open_time", "date", "ts", "bar_close_ts_ms", "bar_close_ts", "event_ts_ms"
-                )
-            ]
-            for bcol in extra_bar_h1:
-                bcol_l = str(bcol).strip().lower()
-                is_exp_close_b = "close" in bcol_l
-                for i_r, bv in enumerate(hdf[bcol].tolist()):
-                    if not keep_h1[i_r]:
-                        continue
-                    b_ns, _, _ = _parse_scalar_ts_utc_close_and_date(bv, is_daily=False, col_name=bcol_l)
-                    bc_ns = bar_close_h1[i_r]
-                    if b_ns is None or bc_ns is None or (b_ns % (3_600 * 1_000_000_000)) != 0:
+                    continue
+                norm_h1_hdrs = [str(c).strip().lower() for c in hdr_h1_rows[0]]
+                if any(not h for h in norm_h1_hdrs) or len(norm_h1_hdrs) != len(set(norm_h1_hdrs)):
+                    if unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    continue
+                hdf_p = pd.read_csv(hp, dtype=str, keep_default_na=False)
+                tcol = next((c for c in ("time", "timestamp", "open_time", "date") if c in hdf_p.columns), hdf_p.columns[0])
+                arr_cols_h1 = [
+                    c for c in hdf_p.columns
+                    if str(c).strip().lower() in (
+                        "arrival_ts", "arrival_ts_ms", "received_ts", "received_ts_ms",
+                        "received_at", "ingested_ts_ms", "ingested_ts",
+                    )
+                ]
+                t_vals_h1 = hdf_p[tcol].tolist()
+                n_h1 = len(hdf_p)
+                bar_open_h1: List[Optional[int]] = [None] * n_h1
+                bar_close_h1: List[Optional[int]] = [None] * n_h1
+                keep_h1 = [True] * n_h1
+                for i_r, tv in enumerate(t_vals_h1):
+                    c_ns, _, _ = _parse_scalar_ts_utc_close_and_date(tv, is_daily=False, col_name="open_time")
+                    if c_ns is None or (c_ns % (3_600 * 1_000_000_000)) != 0:
                         keep_h1[i_r] = False
                         if unclosed_flag is not None:
                             unclosed_flag[0] = True
                         continue
-                    eff_b_close = b_ns if is_exp_close_b else (b_ns + 3_600 * 1_000_000_000)
-                    if eff_b_close != bc_ns:
+                    bc_ns = c_ns + 3_600 * 1_000_000_000
+                    bar_open_h1[i_r] = c_ns
+                    bar_close_h1[i_r] = bc_ns
+                    if now_ns_h1 is not None and bc_ns > now_ns_h1:
                         keep_h1[i_r] = False
                         if unclosed_flag is not None:
                             unclosed_flag[0] = True
-            for acol in arr_cols_h1:
-                for i_r, av in enumerate(hdf[acol].tolist()):
-                    if not keep_h1[i_r]:
-                        continue
-                    a_ns, _, _ = _parse_scalar_ts_utc_close_and_date(av, is_daily=False, col_name=str(acol).strip().lower())
-                    bc_ns = bar_close_h1[i_r]
-                    if (
-                        a_ns is None
-                        or bc_ns is None
-                        or (now_ns_h1 is not None and a_ns > now_ns_h1)
-                        or a_ns > bc_ns
-                        or a_ns < bc_ns
-                    ):
-                        keep_h1[i_r] = False
-                        if unclosed_flag is not None:
-                            unclosed_flag[0] = True
-            if not {"open", "high", "low", "close"}.issubset(hdf.columns):
-                if unclosed_flag is not None:
-                    unclosed_flag[0] = True
+                extra_bar_h1 = [
+                    c for c in hdf_p.columns
+                    if c != tcol and str(c).strip().lower() in (
+                        "time", "timestamp", "open_time", "date", "ts", "bar_close_ts_ms", "bar_close_ts", "event_ts_ms"
+                    )
+                ]
+                for bcol in extra_bar_h1:
+                    bcol_l = str(bcol).strip().lower()
+                    is_exp_close_b = "close" in bcol_l
+                    for i_r, bv in enumerate(hdf_p[bcol].tolist()):
+                        if not keep_h1[i_r]:
+                            continue
+                        b_ns, _, _ = _parse_scalar_ts_utc_close_and_date(bv, is_daily=False, col_name=bcol_l)
+                        bc_ns = bar_close_h1[i_r]
+                        if b_ns is None or bc_ns is None or (b_ns % (3_600 * 1_000_000_000)) != 0:
+                            keep_h1[i_r] = False
+                            if unclosed_flag is not None:
+                                unclosed_flag[0] = True
+                            continue
+                        eff_b_close = b_ns if is_exp_close_b else (b_ns + 3_600 * 1_000_000_000)
+                        if eff_b_close != bc_ns:
+                            keep_h1[i_r] = False
+                            if unclosed_flag is not None:
+                                unclosed_flag[0] = True
+                for acol in arr_cols_h1:
+                    for i_r, av in enumerate(hdf_p[acol].tolist()):
+                        if not keep_h1[i_r]:
+                            continue
+                        a_ns, _, _ = _parse_scalar_ts_utc_close_and_date(av, is_daily=False, col_name=str(acol).strip().lower())
+                        bc_ns = bar_close_h1[i_r]
+                        if (
+                            a_ns is None
+                            or bc_ns is None
+                            or (now_ns_h1 is not None and a_ns > now_ns_h1)
+                            or a_ns > bc_ns
+                            or a_ns < bc_ns
+                        ):
+                            keep_h1[i_r] = False
+                            if unclosed_flag is not None:
+                                unclosed_flag[0] = True
+                if not {"open", "high", "low", "close"}.issubset(hdf_p.columns):
+                    if unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    continue
+                parsed_ohlc: Dict[str, List[Optional[float]]] = {}
+                for pcol in ("open", "high", "low", "close"):
+                    p_vals = [_parse_pos_finite_h1(v) for v in hdf_p[pcol].tolist()]
+                    parsed_ohlc[pcol] = p_vals
+                    for i_r, pv in enumerate(p_vals):
+                        if pv is None:
+                            keep_h1[i_r] = False
+                            if unclosed_flag is not None:
+                                unclosed_flag[0] = True
+                kept_h1_idx = [i_r for i_r, k in enumerate(keep_h1) if k]
+                if not kept_h1_idx:
+                    continue
+                hdf_p = hdf_p.iloc[kept_h1_idx].copy()
+                hdf_p["_bar_open_ts"] = pd.to_datetime(
+                    [bar_open_h1[i_r] for i_r in kept_h1_idx], unit="ns", utc=True
+                ).tz_localize(None)
+                for pcol in ("open", "high", "low", "close"):
+                    hdf_p[pcol] = [float(parsed_ohlc[pcol][i_r]) for i_r in kept_h1_idx]  # type: ignore[arg-type]
+                hdf_parts.append(hdf_p[["_bar_open_ts", "open", "high", "low", "close"]])
+            if not hdf_parts:
                 continue
-            parsed_ohlc: Dict[str, List[Optional[float]]] = {}
-            for pcol in ("open", "high", "low", "close"):
-                p_vals = [_parse_pos_finite_h1(v) for v in hdf[pcol].tolist()]
-                parsed_ohlc[pcol] = p_vals
-                for i_r, pv in enumerate(p_vals):
-                    if pv is None:
-                        keep_h1[i_r] = False
-                        if unclosed_flag is not None:
-                            unclosed_flag[0] = True
-            kept_h1_idx = [i_r for i_r, k in enumerate(keep_h1) if k]
-            if not kept_h1_idx:
-                continue
-            hdf = hdf.iloc[kept_h1_idx].copy()
-            hdf["_bar_open_ts"] = pd.to_datetime(
-                [bar_open_h1[i_r] for i_r in kept_h1_idx], unit="ns", utc=True
-            ).tz_localize(None)
-            for pcol in ("open", "high", "low", "close"):
-                hdf[pcol] = [float(parsed_ohlc[pcol][i_r]) for i_r in kept_h1_idx]  # type: ignore[arg-type]
-            hdf = hdf.drop_duplicates(subset=["_bar_open_ts"], keep="last").set_index("_bar_open_ts").sort_index()
+            hdf = pd.concat(hdf_parts, ignore_index=True).drop_duplicates(subset=["_bar_open_ts"], keep="last").set_index("_bar_open_ts").sort_index()
             # Strictly causal Asia session 00:00-06:59 UTC range -> breakout check at 07:00-13:59 -> exit at 22:00 UTC
             day_ret: Dict[pd.Timestamp, float] = {}
             for day_ts, grp in hdf.groupby(hdf.index.normalize()):
@@ -4763,6 +5328,368 @@ def _load_live_core_early_nov_sleeves(
         if unclosed_flag is not None:
             unclosed_flag[0] = True
         warnings.append(f"hl_native_paxg_gold_trend: {exc}")
+
+    # Helper to strictly parse hourly HL funding parquets with now_ts & validated_file_bytes enforcement
+    def _read_hl_hourly_funding_daily_sum(fp: Path) -> Optional[pd.Series]:
+        if not _can_read_parquet(fp, validated_file_bytes):
+            return None
+        is_live_f = "/live/" in str(fp).replace("\\", "/").lower()
+        try:
+            fdf_loc = _read_parquet_verified(fp, validated_file_bytes)
+            fcol_loc = next((c for c in ("fundingRate", "funding", "rate", "r") if c in fdf_loc.columns), None)
+            if fcol_loc is None or len(fdf_loc) == 0:
+                if is_live_f and unclosed_flag is not None:
+                    unclosed_flag[0] = True
+                return None
+            f_raw_loc = fdf_loc[fcol_loc]
+            if pd.api.types.is_bool_dtype(f_raw_loc):
+                if is_live_f and unclosed_flag is not None:
+                    unclosed_flag[0] = True
+                return None
+            now_ns_loc: Optional[int] = _ts_to_exact_floor_ns(now_ts) if now_ts is not None else None
+            t_col_loc = next((c for c in fdf_loc.columns if str(c).strip().lower() in ("timestamp", "time", "open_time", "ts", "date")), None)
+            ts_src = fdf_loc[t_col_loc].tolist() if t_col_loc is not None else list(fdf_loc.index)
+            f_vals_raw = f_raw_loc.tolist()
+            f_vals_num = pd.to_numeric(f_raw_loc, errors="coerce").to_numpy(dtype=float)
+            kept_ns_loc: List[int] = []
+            kept_v_loc: List[float] = []
+            for i_row, raw_t in enumerate(ts_src):
+                if isinstance(f_vals_raw[i_row], bool) or not math.isfinite(f_vals_num[i_row]):
+                    if is_live_f and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    continue
+                c_ns, _, _ = _parse_scalar_ts_utc_close_and_date(raw_t, is_daily=False, col_name="timestamp")
+                if c_ns is None:
+                    if is_live_f and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    continue
+                if now_ns_loc is not None and c_ns > now_ns_loc:
+                    if is_live_f and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    continue
+                kept_ns_loc.append(c_ns)
+                kept_v_loc.append(float(f_vals_num[i_row]))
+            if not kept_ns_loc:
+                return None
+            h_idx = pd.to_datetime(kept_ns_loc, unit="ns", utc=True).tz_localize(None).floor("h")
+            h_ser = pd.Series(kept_v_loc, index=h_idx)
+            h_ser = h_ser[~h_ser.index.duplicated(keep="last")].sort_index()
+            return h_ser
+        except Exception:
+            if is_live_f and unclosed_flag is not None:
+                unclosed_flag[0] = True
+            return None
+
+    # 7. Wave 21 Pure Native Hyperliquid HYPE Spot-Perp Funding Hedge (100% real HL data, ZERO synthesis!)
+    try:
+        hype_c: Optional[pd.Series] = None
+        hype_h: Optional[pd.Series] = None
+        hype_l: Optional[pd.Series] = None
+        for hp_p in (
+            root_p / "data" / "hl" / "d1" / "HYPE.parquet",
+            root_p / "data" / "hl" / "live" / "d1" / "HYPE.parquet",
+        ):
+            if _can_read_parquet(hp_p, validated_file_bytes):
+                try:
+                    hdf_h = _read_parquet_verified(hp_p, validated_file_bytes)
+                    ccol_h = "close" if "close" in hdf_h.columns else ("c" if "c" in hdf_h.columns else None)
+                    hcol_h = "high" if "high" in hdf_h.columns else ("h" if "h" in hdf_h.columns else None)
+                    lcol_h = "low" if "low" in hdf_h.columns else ("l" if "l" in hdf_h.columns else None)
+                    if ccol_h:
+                        sc_h, unc_h = _read_closed_daily_parquet_series(hdf_h, ccol_h, now_ts=now_ts)
+                        if unc_h and unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                        if len(sc_h) > 0:
+                            hype_c = sc_h if hype_c is None else sc_h.combine_first(hype_c).sort_index()
+                    elif "/live/" in str(hp_p).replace("\\", "/").lower() and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    if hcol_h:
+                        sh_h, _ = _read_closed_daily_parquet_series(hdf_h, hcol_h, now_ts=now_ts)
+                        if len(sh_h) > 0:
+                            hype_h = sh_h if hype_h is None else sh_h.combine_first(hype_h).sort_index()
+                    if lcol_h:
+                        sl_h, _ = _read_closed_daily_parquet_series(hdf_h, lcol_h, now_ts=now_ts)
+                        if len(sl_h) > 0:
+                            hype_l = sl_h if hype_l is None else sl_h.combine_first(hype_l).sort_index()
+                except Exception:
+                    if "/live/" in str(hp_p).replace("\\", "/").lower() and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+
+        hype_sp_c: Optional[pd.Series] = None
+        hype_sp_path = root_p / "data" / "hl" / "carry" / "HYPE_spot.parquet"
+        if _can_read_parquet(hype_sp_path, validated_file_bytes):
+            try:
+                sp_df = _read_parquet_verified(hype_sp_path, validated_file_bytes)
+                sp_ccol = "close" if "close" in sp_df.columns else ("c" if "c" in sp_df.columns else None)
+                if sp_ccol:
+                    sp_ser, unc_sp = _read_closed_daily_parquet_series(sp_df, sp_ccol, now_ts=now_ts)
+                    if unc_sp and unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                    if len(sp_ser) > 0:
+                        hype_sp_c = sp_ser
+            except Exception:
+                pass
+
+        hype_f_parts: List[pd.Series] = []
+        for hf_p in (
+            root_p / "data" / "hl" / "carry" / "HYPE_funding.parquet",
+            root_p / "data" / "hl" / "funding_recent" / "HYPE.parquet",
+            root_p / "data" / "hl" / "live" / "funding" / "HYPE.parquet",
+        ):
+            hf_ser = _read_hl_hourly_funding_daily_sum(hf_p)
+            if hf_ser is not None and len(hf_ser) > 0:
+                hype_f_parts.append(hf_ser)
+
+        if hype_c is not None and len(hype_c) >= 10 and hype_f_parts:
+            h_fund_hr = pd.concat(hype_f_parts)
+            h_fund_hr = h_fund_hr[~h_fund_hr.index.duplicated(keep="last")].sort_index()
+            h_daily_f = h_fund_hr.groupby(h_fund_hr.index.normalize()).sum()
+            h_daily_f = h_daily_f.loc[:d1]
+            overlap_idx = hype_c.index.intersection(h_daily_f.index)
+            if len(overlap_idx) >= 10:
+                full_h_cal = pd.date_range(overlap_idx.min(), min(overlap_idx.max(), d1), freq="D")
+                pc_h = hype_c.reindex(full_h_cal)
+                ph_h = hype_h.reindex(full_h_cal) if hype_h is not None else pc_h
+                pl_h = hype_l.reindex(full_h_cal) if hype_l is not None else pc_h
+                df_h = h_daily_f.reindex(full_h_cal)
+                sp_h = hype_sp_c.reindex(full_h_cal) if hype_sp_c is not None else pd.Series(np.nan, index=full_h_cal)
+
+                f7_h_ann = df_h.rolling(7, min_periods=5).mean() * 365.0
+                st_h = 0.0
+                pos_h_vals: List[float] = []
+                for dt_h in full_h_cal:
+                    fv_h = f7_h_ann.loc[dt_h]
+                    if pd.notna(fv_h) and pd.notna(pc_h.loc[dt_h]):
+                        if st_h == 0.0 and float(fv_h) >= 0.055:
+                            st_h = 1.0
+                        elif st_h == 1.0 and float(fv_h) < 0.0:
+                            st_h = 0.0
+                    pos_h_vals.append(st_h)
+                pos_h = pd.Series(pos_h_vals, index=full_h_cal)
+                held_h = pos_h.shift(1).fillna(0.0).where(pc_h.notna() & df_h.notna(), 0.0)
+                change_h = pos_h.diff().abs().fillna(pos_h.abs())
+                # Real spot-perp basis where spot exists; conservative -0.5bp/d tracking where only perp+funding live
+                sp_r_h = sp_h.pct_change(fill_method=None)
+                pp_r_h = pc_h.pct_change(fill_method=None)
+                has_sp_h = sp_r_h.notna() & pp_r_h.notna()
+                hedged_h = (sp_r_h - pp_r_h).where(has_sp_h, -0.00005).fillna(0.0)
+                leg_bp_h = 4.5 + 2.0 + 7.0 + 2.0  # 15.5bp RT (HL perp taker+slip + spot taker+slip)
+                # Causal forced-resize & liquidation guard (exact hl_search2.margin_charges rules)
+                ref_h: Optional[float] = None
+                prev_h = float("nan")
+                charge_h_vals: List[float] = []
+                for dt_h in full_h_cal:
+                    w_v = float(held_h.loc[dt_h])
+                    c_v = float(pc_h.loc[dt_h]) if pd.notna(pc_h.loc[dt_h]) else float("nan")
+                    hi_v = float(ph_h.loc[dt_h]) if pd.notna(ph_h.loc[dt_h]) else c_v
+                    lo_v = float(pl_h.loc[dt_h]) if pd.notna(pl_h.loc[dt_h]) else c_v
+                    ch_day = 0.0
+                    if w_v <= 0.0 or not math.isfinite(c_v) or c_v <= 0.0:
+                        ref_h = None
+                    else:
+                        if ref_h is None:
+                            ref_h = prev_h if (math.isfinite(prev_h) and prev_h > 0.0) else c_v
+                        if hi_v >= ref_h * 1.45:
+                            ch_day += w_v * (0.05 + leg_bp_h * 1e-4)
+                            ref_h = c_v
+                        else:
+                            while hi_v >= ref_h * 1.25:
+                                ch_day += w_v * 0.25 * leg_bp_h * 1e-4
+                                ref_h *= 1.25
+                            while lo_v <= ref_h / 1.25 and ref_h > 1e-9:
+                                ch_day += w_v * 0.25 * leg_bp_h * 1e-4
+                                ref_h /= 1.25
+                    charge_h_vals.append(ch_day)
+                    if math.isfinite(c_v) and c_v > 0.0:
+                        prev_h = c_v
+                charge_h = pd.Series(charge_h_vals, index=full_h_cal)
+                fund_leg_h = held_h * df_h.fillna(0.0)
+                net_hype = (held_h * hedged_h + fund_leg_h - change_h * (leg_bp_h * 1e-4) - charge_h).where(
+                    pc_h.notna() & df_h.notna()
+                ).loc[d0:d1].dropna()
+                if len(net_hype) >= 10:
+                    fund_h_al = fund_leg_h.reindex(net_hype.index).fillna(0.0)
+                    results.append((
+                        "hl_native_pm_hype_hedge",
+                        "Pure HL Native: HYPE Spot-Perp Funding Hedge",
+                        "hl_native_pm_hype_hedge",
+                        True,
+                        [ts.strftime("%Y-%m-%d") for ts in net_hype.index],
+                        [float(x) for x in net_hype.to_numpy()],
+                        True,
+                        [float(x) for x in fund_h_al.to_numpy()],
+                    ))
+            else:
+                warnings.append("hl_native_pm_hype_hedge: skipped (fewer than 10 overlapping HYPE D1 + funding days)")
+        else:
+            warnings.append("hl_native_pm_hype_hedge: skipped (missing real HL HYPE D1 or funding files)")
+    except Exception as exc:
+        if unclosed_flag is not None:
+            unclosed_flag[0] = True
+        warnings.append(f"hl_native_pm_hype_hedge: {exc}")
+
+    # 8. Wave 21 Pure Native Hyperliquid Funding Carry + 30-Day Cliff Unlocks Netted (100% HL + real data/unlocks)
+    try:
+        unlocks_dir = root_p / "data" / "unlocks"
+        hl_d1_dir = root_p / "data" / "hl" / "d1"
+        hl_live_d1_dir = root_p / "data" / "hl" / "live" / "d1"
+        if unlocks_dir.is_dir() and (hl_d1_dir.is_dir() or hl_live_d1_dir.is_dir()):
+            cu_close: Dict[str, pd.Series] = {}
+            cu_vol: Dict[str, pd.Series] = {}
+            for scan_dir in (hl_d1_dir, hl_live_d1_dir):
+                if not scan_dir.is_dir():
+                    continue
+                is_live_d = "/live/" in str(scan_dir).replace("\\", "/").lower()
+                for fp_c in sorted(scan_dir.glob("*.parquet")):
+                    coin_c = fp_c.stem
+                    if "@" in coin_c or "/" in coin_c or not _can_read_parquet(fp_c, validated_file_bytes):
+                        continue
+                    try:
+                        df_c = _read_parquet_verified(fp_c, validated_file_bytes)
+                        cc_c = "close" if "close" in df_c.columns else ("c" if "c" in df_c.columns else None)
+                        vc_c = "volume" if "volume" in df_c.columns else ("v" if "v" in df_c.columns else None)
+                        if not cc_c:
+                            continue
+                        sc_c, unc_c = _read_closed_daily_parquet_series(df_c, cc_c, now_ts=now_ts)
+                        if unc_c and is_live_d and unclosed_flag is not None:
+                            unclosed_flag[0] = True
+                        if len(sc_c) > 0:
+                            cu_close[coin_c] = sc_c if coin_c not in cu_close else sc_c.combine_first(cu_close[coin_c]).sort_index()
+                        if vc_c:
+                            sv_c, _ = _read_closed_daily_parquet_series(df_c, vc_c, now_ts=now_ts)
+                            if len(sv_c) > 0 and len(sc_c) > 0:
+                                usd_v = (sv_c * sc_c.reindex(sv_c.index)).dropna()
+                                if len(usd_v) > 0:
+                                    cu_vol[coin_c] = usd_v if coin_c not in cu_vol else usd_v.combine_first(cu_vol[coin_c]).sort_index()
+                    except Exception:
+                        if is_live_d and unclosed_flag is not None:
+                            unclosed_flag[0] = True
+
+            # Bulk HL stats funding & volume (strictly <= d1)
+            f_bulk_df: Optional[pd.DataFrame] = None
+            v_bulk_df: Optional[pd.DataFrame] = None
+            f_stats_p = root_p / "data" / "hl" / "stats" / "funding_rate.parquet"
+            if f_stats_p.exists():
+                try:
+                    fs_df = _read_parquet_verified(f_stats_p, validated_file_bytes)
+                    if {"time", "coin", "sum_funding"}.issubset(fs_df.columns):
+                        fs_df = fs_df.copy()
+                        fs_df["time"] = pd.to_datetime(fs_df["time"], utc=True).dt.tz_localize(None).dt.normalize()
+                        fs_df = fs_df[fs_df["time"] <= d1]
+                        f_bulk_df = fs_df.pivot_table(index="time", columns="coin", values="sum_funding", aggfunc="last") / 365.0
+                except Exception:
+                    pass
+            v_stats_p = root_p / "data" / "hl" / "stats" / "daily_usd_volume_by_coin.parquet"
+            if v_stats_p.exists():
+                try:
+                    vs_df = _read_parquet_verified(v_stats_p, validated_file_bytes)
+                    if {"time", "coin", "daily_usd_volume"}.issubset(vs_df.columns):
+                        vs_df = vs_df.copy()
+                        vs_df["time"] = pd.to_datetime(vs_df["time"], utc=True).dt.tz_localize(None).dt.normalize()
+                        vs_df = vs_df[vs_df["time"] <= d1]
+                        v_bulk_df = vs_df.pivot_table(index="time", columns="coin", values="daily_usd_volume", aggfunc="last")
+                except Exception:
+                    pass
+
+            cu_fund: Dict[str, pd.Series] = {}
+            for f_dir in (root_p / "data" / "hl" / "funding_recent", root_p / "data" / "hl" / "live" / "funding"):
+                if not f_dir.is_dir():
+                    continue
+                for fp_f in sorted(f_dir.glob("*.parquet")):
+                    h_ser = _read_hl_hourly_funding_daily_sum(fp_f)
+                    if h_ser is not None and len(h_ser) > 0:
+                        ds_f = h_ser.groupby(h_ser.index.normalize()).sum()
+                        ds_f = ds_f.loc[:d1]
+                        coin_f = fp_f.stem
+                        cu_fund[coin_f] = ds_f if coin_f not in cu_fund else ds_f.combine_first(cu_fund[coin_f]).sort_index()
+
+            cols_cu = sorted(cu_close.keys())
+            u_dict_cu: Dict[str, pd.Series] = {}
+            for c_u in cols_cu:
+                up_c = unlocks_dir / f"{c_u}.parquet"
+                if up_c.exists():
+                    try:
+                        udf = _read_parquet_verified(up_c, validated_file_bytes)
+                        if "unlocked" in udf.columns and len(udf) > 0:
+                            us = pd.to_numeric(udf["unlocked"], errors="coerce").dropna()
+                            us.index = pd.to_datetime(us.index, utc=True).tz_localize(None).normalize()
+                            u_dict_cu[c_u] = us[~us.index.duplicated(keep="last")].sort_index()
+                    except Exception:
+                        pass
+
+            if len(cols_cu) >= 6 and u_dict_cu and (cu_fund or f_bulk_df is not None):
+                idx_cu = pd.date_range(d0, d1, freq="D")
+                P_cu = pd.DataFrame(cu_close).reindex(index=idx_cu, columns=cols_cu)
+                V_cu = pd.DataFrame(cu_vol).reindex(index=idx_cu, columns=cols_cu)
+                if v_bulk_df is not None:
+                    V_cu = v_bulk_df.reindex(index=idx_cu, columns=cols_cu).combine_first(V_cu)
+                F_cu = pd.DataFrame(cu_fund).reindex(index=idx_cu, columns=cols_cu) if cu_fund else pd.DataFrame(index=idx_cu, columns=cols_cu, dtype=float)
+                if f_bulk_df is not None:
+                    F_cu = F_cu.combine_first(f_bulk_df.reindex(index=idx_cu, columns=cols_cu))
+
+                idx_u_ext = idx_cu.union(pd.date_range(idx_cu[0], idx_cu[-1] + pd.Timedelta(days=60), freq="D"))
+                U_cu = pd.DataFrame(u_dict_cu).reindex(idx_u_ext).ffill()
+                U_pos = U_cu.where(U_cu > 0.0)
+                u_sig_30 = (-(U_pos.shift(-30) / U_pos - 1.0)).reindex(index=idx_cu, columns=cols_cu)
+
+                v30_cu = V_cu.rolling(30, min_periods=10).median()
+                has_large_usd = bool((v30_cu >= 1e6).any().any())
+                vol_floor_cu = 1e6 if has_large_usd else 1.0
+                elig_cu = (v30_cu >= vol_floor_cu) & (v30_cu.rank(axis=1, ascending=False) <= 100) & P_cu.notna() & (P_cu > 0.0)
+                R_cu = P_cu.pct_change(fill_method=None)
+                dvol_cu = np.log(P_cu.where(P_cu > 0.0)).diff().rolling(30, min_periods=10).std().clip(lower=0.005)
+                min_names_cu = 12 if len(cols_cu) >= 24 else 6
+
+                def _stagger_cu(sig_df: pd.DataFrame) -> pd.DataFrame:
+                    s_e = sig_df.where(elig_cu)
+                    rk_s = s_e.rank(axis=1, pct=True)
+                    side_s = pd.DataFrame(0.0, index=idx_cu, columns=cols_cu)
+                    side_s = side_s.mask(rk_s >= (2.0 / 3.0), 1.0).mask(rk_s <= (1.0 / 3.0), -1.0)
+                    cnt_s = s_e.notna().sum(axis=1)
+                    side_s = side_s.where(cnt_s >= min_names_cu, 0.0)
+                    raw_s = (side_s / dvol_cu).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+                    pos_s = raw_s.clip(lower=0.0)
+                    neg_s = (-raw_s).clip(lower=0.0)
+                    pos_s = pos_s.div(pos_s.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.0) * 0.5
+                    neg_s = neg_s.div(neg_s.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.0) * 0.5
+                    w_d = (pos_s - neg_s).clip(-0.05, 0.05)
+                    w_st = sum(
+                        w_d.where(pd.Series(idx_cu.dayofweek == wd, index=idx_cu), np.nan).ffill().fillna(0.0)
+                        for wd in range(7)
+                    ) / 7.0
+                    return w_st.clip(-0.05, 0.05)
+
+                wc_cu = _stagger_cu(-F_cu.rolling(7, min_periods=5).sum())
+                wu_cu = _stagger_cu(u_sig_30)
+                w_net_cu = (wc_cu + wu_cu).clip(-0.05, 0.05)
+                held_cu = w_net_cu.shift(1).fillna(0.0).where(P_cu.notna(), 0.0)
+                turn_cu = held_cu.diff().abs().fillna(held_cu.abs())
+                fund_cu = (-held_cu * F_cu.fillna(0.0)).sum(axis=1)
+                net_cu = (held_cu * R_cu.fillna(0.0)).sum(axis=1) + fund_cu - (turn_cu * 6.5e-4).sum(axis=1)
+                nz_cu = net_cu.ne(0.0)
+                if nz_cu.any():
+                    first_nz = nz_cu.idxmax()
+                    net_cu = net_cu.loc[first_nz:d1].dropna()
+                    if len(net_cu) >= 20:
+                        fund_cu_al = fund_cu.reindex(net_cu.index).fillna(0.0)
+                        results.append((
+                            "hl_native_carry_unlock_netted",
+                            "Pure HL Native: Funding Carry + 30d Unlocks Netted (5% Cap)",
+                            "hl_native_carry_unlock_netted",
+                            True,
+                            [ts.strftime("%Y-%m-%d") for ts in net_cu.index],
+                            [float(x) for x in net_cu.to_numpy()],
+                            True,
+                            [float(x) for x in fund_cu_al.to_numpy()],
+                        ))
+            else:
+                warnings.append("hl_native_carry_unlock_netted: skipped (insufficient HL D1/funding/unlocks files)")
+        else:
+            warnings.append("hl_native_carry_unlock_netted: skipped (missing data/unlocks or data/hl/d1)")
+    except Exception as exc:
+        if unclosed_flag is not None:
+            unclosed_flag[0] = True
+        warnings.append(f"hl_native_carry_unlock_netted: {exc}")
 
     return results, warnings
 
@@ -5000,6 +5927,7 @@ def _load_grand_main_real_panel_from_disk_impl(
         ("hl_live_funding", "data/hl/live/funding"),
         ("live_hl_1h", "data/live_hl"),
         ("etf_live", "data/etf_live"),
+        ("live_multi_venue", "data/live_multi_venue"),
     ):
         dpath = root_p / rel
         try:
@@ -5051,17 +5979,22 @@ def _load_grand_main_real_panel_from_disk_impl(
                 if "/live/" in str(bp).replace("\\", "/").lower():
                     saw_unclosed_source_bar = True
     btc_c: Optional[Any] = hl_btc_c
-    bn_btc_p = root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet"
-    if bn_btc_p.exists():
-        try:
-            df = _read_parquet_verified(bn_btc_p, validated_file_bytes)
-            col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
-            if col:
-                s = _read_closed_daily_parquet(bn_btc_p, df, col)
-                if len(s) > 0:
-                    btc_c = s if btc_c is None else btc_c.combine_first(s).sort_index()
-        except Exception:
-            pass
+    for bn_btc_p in (
+        root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet",
+        root_p / "data" / "live_multi_venue" / "binance" / "BTCUSDT.parquet",
+        root_p / "data" / "live_multi_venue" / "binance_usdm" / "BTCUSDT.parquet",
+        root_p / "data" / "live_multi_venue" / "BTCUSDT.parquet",
+    ):
+        if bn_btc_p.exists():
+            try:
+                df = _read_parquet_verified(bn_btc_p, validated_file_bytes)
+                col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
+                if col:
+                    s = _read_closed_daily_parquet(bn_btc_p, df, col)
+                    if len(s) > 0:
+                        btc_c = s if btc_c is None else s.combine_first(btc_c).sort_index()
+            except Exception:
+                pass
 
     if hl_btc_c is not None and len(hl_btc_c) >= 1:
         for ts, val in hl_btc_c.items():
@@ -5163,10 +6096,27 @@ def _load_grand_main_real_panel_from_disk_impl(
     for row in core_rows:
         sid, lbl, eng, hl_ok, d_seq, r_seq, is_c = row[:7]
         f_seq = row[7] if len(row) > 7 else None
-        t_bp = 1.45 if "asia_breakout" in sid else (0.55 if sid == "hl_native_paxg_gold_trend" else (0.65 if is_c else 0.85))
-        pil_core = "MT5_MACRO_FX_GOLD" if sid == "hl_native_paxg_gold_trend" else "LIVE_CORE_EARLY_NOV"
-        coh_core = "WAVE20_UNCAPPED" if sid == "hl_native_paxg_gold_trend" else "LIVE_CORE"
-        if _add(sid, lbl, eng, coh_core, pil_core, hl_ok, d_seq, r_seq, adv=240_000_000.0, max_sc=3.0 if sid == "hl_native_paxg_gold_trend" else 2.8, is_carry=is_c, f_seq=f_seq, turnover_bp=t_bp):
+        if sid == "hl_native_pm_hype_hedge":
+            t_bp = 0.45
+            pil_core = "LIVE_CORE_EARLY_NOV"
+            coh_core = "WAVE21_HL_NATIVE"
+            max_sc_core = 2.0
+        elif sid == "hl_native_carry_unlock_netted":
+            t_bp = 0.65
+            pil_core = "LIVE_CORE_EARLY_NOV"
+            coh_core = "WAVE21_HL_NATIVE"
+            max_sc_core = 2.6
+        elif sid == "hl_native_paxg_gold_trend":
+            t_bp = 0.55
+            pil_core = "MT5_MACRO_FX_GOLD"
+            coh_core = "WAVE20_UNCAPPED"
+            max_sc_core = 3.0
+        else:
+            t_bp = 1.45 if "asia_breakout" in sid else (0.65 if is_c else 0.85)
+            pil_core = "LIVE_CORE_EARLY_NOV"
+            coh_core = "LIVE_CORE"
+            max_sc_core = 2.8
+        if _add(sid, lbl, eng, coh_core, pil_core, hl_ok, d_seq, r_seq, adv=240_000_000.0, max_sc=max_sc_core, is_carry=is_c, f_seq=f_seq, turnover_bp=t_bp):
             if eng not in engines_loaded:
                 engines_loaded.append(eng)
 
@@ -5295,13 +6245,43 @@ def _load_grand_main_real_panel_from_disk_impl(
 
                 etfs = {}
                 for sym, coln in (("SPY", "xyz:SP500"), ("GLD", "xyz:GOLD"), ("QQQ", "xyz:QQQ"), ("TLT", "xyz:TLT"), ("UUP", "xyz:DXY")):
-                    ep = root_p / "data" / "etf" / f"{sym}_D1.csv"
-                    if ep.exists():
-                        edf = pd.read_csv(ep)
-                        tc = "time" if "time" in edf.columns else edf.columns[0]
-                        edf[tc] = pd.to_datetime(edf[tc]).dt.tz_localize(None).dt.normalize()
-                        edf = edf.drop_duplicates(subset=[tc], keep="last").set_index(tc).sort_index()
-                        etfs[coln] = pd.to_numeric(edf["close"], errors="coerce")
+                    ser_etf: Optional[pd.Series] = None
+                    for ep in (
+                        root_p / "data" / "etf" / f"{sym}_D1.csv",
+                        root_p / "data" / "etf_live" / f"{sym}_D1.csv",
+                        root_p / "data" / "live_multi_venue" / "etf" / f"{sym}_D1.csv",
+                        root_p / "data" / "live_multi_venue" / f"{sym}_D1.csv",
+                    ):
+                        if ep.exists():
+                            try:
+                                edf = pd.read_csv(ep)
+                                tc = "time" if "time" in edf.columns else edf.columns[0]
+                                edf[tc] = pd.to_datetime(edf[tc], utc=True).dt.tz_localize(None).dt.normalize()
+                                edf = edf[edf[tc] <= pd.Timestamp(date_end)]
+                                edf = edf.drop_duplicates(subset=[tc], keep="last").set_index(tc).sort_index()
+                                sc_e = pd.to_numeric(edf["close"], errors="coerce").dropna()
+                                if len(sc_e) > 0:
+                                    ser_etf = sc_e if ser_etf is None else sc_e.combine_first(ser_etf).sort_index()
+                            except Exception:
+                                pass
+                    for epq in (
+                        root_p / "data" / "live_multi_venue" / "etf" / f"{sym}.parquet",
+                        root_p / "data" / "live_multi_venue" / "etf" / f"{sym}_D1.parquet",
+                        root_p / "data" / "live_multi_venue" / f"{sym}_D1.parquet",
+                    ):
+                        if epq.exists():
+                            try:
+                                pq_e = _read_parquet_verified(epq, validated_file_bytes)
+                                ccol_pq = "close" if "close" in pq_e.columns else ("c" if "c" in pq_e.columns else None)
+                                if ccol_pq:
+                                    sc_pq = _read_closed_daily_parquet(epq, pq_e, ccol_pq)
+                                    sc_pq = sc_pq.loc[: pd.Timestamp(date_end)]
+                                    if len(sc_pq) > 0:
+                                        ser_etf = sc_pq if ser_etf is None else sc_pq.combine_first(ser_etf).sort_index()
+                            except Exception:
+                                pass
+                    if ser_etf is not None and len(ser_etf) > 0:
+                        etfs[coln] = ser_etf
                 if {"xyz:SP500", "xyz:GOLD"}.issubset(etfs.keys()):
                     macro_df = pd.DataFrame(etfs).reindex(P40.index).ffill(limit=3)
                     s_mca = MCA.simulate_macro_cross_asset(P40.iloc[:, :15], macro_df, F40.iloc[:, :15])["timeseries"]["net_pnl"].dropna()
@@ -5330,12 +6310,24 @@ def _load_grand_main_real_panel_from_disk_impl(
             import numpy as np
             h1_dfs = {}
             for fname, sym in (("BTCUSDT_H1.csv", "BTC"), ("ETHUSDT_H1.csv", "ETH"), ("PAXGUSDT_H1.csv", "PAXG")):
-                hp = root_p / "data" / fname
-                if hp.exists():
-                    hdf = pd.read_csv(hp)
-                    tc = next((c for c in ("time", "timestamp", "open_time", "date") if c in hdf.columns), hdf.columns[0])
-                    hdf[tc] = pd.to_datetime(hdf[tc]).dt.tz_localize(None)
-                    h1_dfs[sym] = hdf.drop_duplicates(subset=[tc], keep="last").set_index(tc).sort_index().loc["2023-09-01":]
+                h1_cands = [
+                    p_h1 for p_h1 in (
+                        root_p / "data" / fname,
+                        root_p / "data" / "etf_live" / fname,
+                        root_p / "data" / "live_multi_venue" / fname,
+                        root_p / "data" / "live_multi_venue" / "h1" / fname,
+                    )
+                    if p_h1.exists()
+                ]
+                if h1_cands:
+                    h_list = []
+                    for hp in h1_cands:
+                        hdf = pd.read_csv(hp)
+                        tc = next((c for c in ("time", "timestamp", "open_time", "date") if c in hdf.columns), hdf.columns[0])
+                        hdf[tc] = pd.to_datetime(hdf[tc], utc=True).dt.tz_localize(None)
+                        hdf = hdf[hdf[tc] <= (pd.Timestamp(date_end) + pd.Timedelta(hours=23))]
+                        h_list.append(hdf.rename(columns={tc: "_h1_ts"}))
+                    h1_dfs[sym] = pd.concat(h_list, ignore_index=True).drop_duplicates(subset=["_h1_ts"], keep="last").set_index("_h1_ts").sort_index().loc["2023-09-01":]
             if h1_dfs:
                 h1_ctxs = {sym: FCTX.build_context(df) for sym, df in h1_dfs.items()}
                 for sid, lbl, eng, cls in (
@@ -5440,6 +6432,11 @@ def _load_grand_main_real_panel_from_disk_impl(
             # Wave 17 sleeve series are composite net returns without separated perp funding leg -> is_carry=False
             d_list = [o_panel.dates[i] for i, v in enumerate(osl.daily_returns) if v is not None]
             r_list = [float(v) for v in osl.daily_returns if v is not None]
+            eff_max_sc = (
+                1.5
+                if osl.sleeve_id == "l2mm_post_only_maker_rebate_harvest"
+                else min(3.5, max(2.2, osl.max_sleeve_vol_scale * 1.2))
+            )
             _add(
                 osl.sleeve_id,
                 osl.label,
@@ -5450,7 +6447,7 @@ def _load_grand_main_real_panel_from_disk_impl(
                 d_list,
                 r_list,
                 adv=osl.capacity_adv_usd,
-                max_sc=min(3.5, max(2.2, osl.max_sleeve_vol_scale * 1.2)),
+                max_sc=eff_max_sc,
                 all_ex_ok=osl.all_exchanges_eligible,
                 is_carry=False,
             )
@@ -5613,7 +6610,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print("=" * 124)
     print(
-        f"APEX WAVE 20 UNCAPPED GRAND ALL-WAVES COMBINED MAIN STACK  |  MODE: {EXECUTION_MODE}  |  LIVE ORDERS: 0  |  "
+        f"APEX WAVE 21 UPGRADED GRAND ALL-WAVES COMBINED MAIN STACK  |  MODE: {EXECUTION_MODE}  |  LIVE ORDERS: 0  |  "
         f"ENGINES: {len(summary['engines_loaded'])}  |  SLEEVES: {summary['total_sleeves_loaded']}"
     )
     print(
