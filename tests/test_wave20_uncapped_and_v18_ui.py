@@ -852,7 +852,8 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
     with pytest.raises(ValueError, match="Infeasible collateral floors"):
         GM._rebalance_venue_collateral_causal({}, {}, skewed, min_required_shares=bin_floors, min_idle_floor=0.0, max_venue_share=0.75)
 
-    n_sim_bars = 72
+    n_sim_bars = 92
+    stale_idx = 90  # (90 - warmup=60) % 30 == 0 -> hits the monthly collateral rebalance bar (loop runs range(60, 91))
     base_dt = datetime(2025, 1, 1, tzinfo=timezone.utc)
     sim_dates = tuple((base_dt + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n_sim_bars))
     # Calibrate single-sleeve cap so 6-dp pre-stale weight (1.182520) yields carried_req == 0.203745 on hyperliquid_perp
@@ -861,7 +862,7 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
     max_gross = float(GM.GRAND_PROFILES["DYNAMIC_RATCHET"]["max_gross_leverage"])
     unit_cap = (1.18252 + 1e-8) / max_gross
     idle_fl = 0.159251
-    rets_hl = tuple(None if i == n_sim_bars - 1 else (0.004 if i % 3 != 0 else 0.001) for i in range(n_sim_bars))
+    rets_hl = tuple(None if i == stale_idx else (0.004 if i % 3 != 0 else 0.001) for i in range(n_sim_bars))
     sl_hl = GM.GrandSleeveSeries(
         sleeve_id="hl_stale_exact_floor",
         label="HL Stale Floor Test",
@@ -889,26 +890,36 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
         collateral_max_venue_share=0.75,
         use_svi_put_hedge=False,
     )
+    # Pre-stale panel ends right before bar 90 (last simulated decision bar is 89)
     pre_panel = GM.GrandMarketPanel(
-        dates=sim_dates[:-1],
+        dates=sim_dates[: stale_idx + 1],
         sleeves=(GM.GrandSleeveSeries(
             sleeve_id=sl_hl.sleeve_id, label=sl_hl.label, engine_id=sl_hl.engine_id,
             wave_cohort=sl_hl.wave_cohort, pillar=sl_hl.pillar, hl_only_eligible=True,
-            daily_returns=rets_hl[:-1], venue_split=sl_hl.venue_split,
+            daily_returns=tuple(0.004 if i % 3 != 0 else 0.001 for i in range(stale_idx + 1)),
+            venue_split=sl_hl.venue_split,
         ),),
-        btc_returns=tuple(0.001 for _ in range(n_sim_bars - 1)),
+        btc_returns=tuple(0.001 for _ in range(stale_idx + 1)),
         source_label="deterministic_stale_floor_fixture",
     )
     res_pre = GM.simulate_grand_main_stack(pre_panel, cfg_bin)
     pw_pre = float(res_pre["portfolio_telemetry"]["latest_scaled_weights"]["hl_stale_exact_floor"])
-    carried_hl = (pw_pre * mpg / (0.80 * 0.999)) * 1.02
+    carried_hl = ((pw_pre * mpg) / (0.80 * 0.999)) * 1.02
     from decimal import ROUND_CEILING as _RC
     eff_fl_test = {"hyperliquid_perp": max(idle_fl, carried_hl), **{vb: idle_fl for vb in GM.VENUE_BUCKETS if vb != "hyperliquid_perp"}}
-    # Prove this fixture genuinely hits the exact boundary: quantized sum == 1_000_000 AND exact Fraction sum > 1
+    # Prove bar 90 genuinely hits the exact boundary: quantized sum == 1_000_000 AND exact Fraction sum == 1 + 2^-55 > 1
     assert sum(int((Decimal(repr(v)) * 1_000_000).to_integral_value(rounding=_RC)) for v in eff_fl_test.values()) == 1_000_000
-    assert sum((_F(v) for v in eff_fl_test.values()), _F(0)) > _F(1)
-    # Now run through the stale bar: simulator MUST freeze venue shares fail-closed with zero transfer and $0.00 residual
+    assert sum((_F(v) for v in eff_fl_test.values()), _F(0)) == _F(1) + _F(1, 36028797018963968)
+    # Run through bar 90 (monthly rebalance with stale HL bar): simulator MUST freeze venue shares fail-closed!
+    rebal_calls = []
+    orig_rebal = GM._rebalance_venue_collateral_causal
+    def _spy_rebal(*args, **kwargs):
+        rebal_calls.append(kwargs.get("min_required_shares"))
+        return orig_rebal(*args, **kwargs)
+    monkeypatch.setattr(GM, "_rebalance_venue_collateral_causal", _spy_rebal)
     res_stale = GM.simulate_grand_main_stack(stale_panel, cfg_bin)
+    # Only bar 60 called rebalancer; bar 90 skipped it fail-closed (frozen shares) instead of raising ValueError!
+    assert len(rebal_calls) == 1
     assert res_stale["decimal_nav_accounting"]["exact_conservation_passed"] is True
     assert res_stale["decimal_nav_accounting"]["conservation_residual_usd"] == "0.00"
     assert (
