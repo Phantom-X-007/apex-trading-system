@@ -944,6 +944,7 @@ PAGES.strategies = {
     const n = [["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []);
     if (!R.tab || R.tab === "arsenal") n.push(["/api/arsenal"]);
     if (R.tab === "predictions") n.push(["/api/predictions"]);
+    if (R.tab === "stacks") n.push(["/api/cockpit"]);
     if (R.tab === "studio") n.push(["/api/sim-studio"]);
     if (R.tab === "runners") { const nm = (R.rest || [])[0]; n.push(["/api/runners"], ["/api/overview"]); if (nm) n.push(["/api/runner", { name: nm }]); }
     if (R.tab === "forward") n.push(["/api/health"], ["/api/overview"]);
@@ -1730,6 +1731,79 @@ function briefCardHtml(compact) {
     ${Array.isArray(b.bullets) ? `<ul class="small muted">${b.bullets.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</section>`;
 }
 
+function grandMainHeroHtml() {
+  const ck = D("/api/cockpit"), gm = ck && ck.grand_main_stack;
+  if (gm && gm.provenance_tier === "LOAD_ERROR") {
+    return `<section class="card full" data-gm-hero="1"><h2>Best Stack of Everything · Wave 20 Grand All-Waves Super-Stack <span class="aside">${pill("PAPER SHADOW · LOAD ERROR", "warn")}</span></h2>
+      <span class="small soft">Unable to read on-disk state under <code>state/paper/grand_main_stack/</code> (fail-closed; never fabricated).</span></section>`;
+  }
+  if (!gm || (!gm.summary_present && !gm.forward_active)) {
+    return `<section class="card full" data-gm-hero="1"><h2>Best Stack of Everything · Wave 20 Grand All-Waves Super-Stack <span class="aside">${pill("PAPER SHADOW · NOT INITIALIZED", "warn")}</span></h2>
+      <span class="small soft">No on-disk state found under <code>state/paper/grand_main_stack/</code> yet (never fabricated). Enable <code>state/paper/grand_main_stack/ENABLED</code> and run <code>python -m apex.fund.grand_main_live_shadow</code> to start live realistic paper shadow ticks.</span></section>`;
+  }
+  const ft = gm.forward_tick || {}, vs = gm.verified_study || {}, hy = gm.sleeve_hygiene || {};
+  const liveBadge = gm.forward_active
+    ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `LIVE REALISTIC PAPER · Tick #${ft.ledger_entries}` : "LIVE REALISTIC PAPER", "ok")
+    : (gm.enabled ? pill("PAPER SHADOW ENABLED · AWAITING TICK", "warn") : pill("REAL-PC VERIFIED · SHADOW OFF", "warn"));
+  const ledgerBadge = ft.ledger_valid === true
+    ? pill(isNum(ft.ledger_entries) ? `Ledger VALID (${ft.ledger_entries})` : "Ledger VALID", "ok")
+    : pill("Ledger unverified", "warn");
+  const navStr = ft.all_exchanges_nav_usd || vs.ending_nav_usd;
+  const navNum = (navStr !== null && navStr !== undefined && navStr !== "") ? Number(navStr) : NaN;
+  const navDisp = Number.isFinite(navNum) ? `$${navNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}` : DASH;
+  const cagrDisp = isNum(vs.cagr_pct) ? `${vs.cagr_pct >= 0 ? "+" : ""}${vs.cagr_pct.toFixed(2)}%` : DASH;
+  const liftDisp = isNum(vs.w20_cagr_delta_pp) ? ` · ${vs.w20_cagr_delta_pp >= 0 ? "+" : ""}${vs.w20_cagr_delta_pp.toFixed(2)} pp vs W19` : "";
+  const srDisp = isNum(vs.sharpe) ? `SR ${vs.sharpe.toFixed(2)}` : DASH;
+  const ddDisp = isNum(vs.max_dd_pct) ? `MaxDD -${vs.max_dd_pct.toFixed(2)}%` : DASH;
+  const enbDisp = isNum(vs.avg_enb) ? `ENB ${vs.avg_enb.toFixed(2)}` : "";
+  const oosDisp = isNum(vs.oos_cagr_pct) ? `4-Fold OOS ${vs.oos_cagr_pct >= 0 ? "+" : ""}${vs.oos_cagr_pct.toFixed(1)}%` : "";
+  const hlCagr = isNum(vs.hl_only_cagr_pct) ? `${vs.hl_only_cagr_pct >= 0 ? "+" : ""}${vs.hl_only_cagr_pct.toFixed(2)}%` : DASH;
+  const hlNavNum = (ft.hl_only_nav_usd !== null && ft.hl_only_nav_usd !== undefined && ft.hl_only_nav_usd !== "") ? Number(ft.hl_only_nav_usd) : NaN;
+  const hlSubParts = [];
+  if (isNum(vs.hl_only_eligible_sleeves)) hlSubParts.push(`${vs.hl_only_eligible_sleeves} HL sleeves · 0 Binance`);
+  if (Number.isFinite(hlNavNum)) hlSubParts.push(`NAV $${hlNavNum.toLocaleString("en-US", { maximumFractionDigits: 0 })}`);
+  const hlSub = hlSubParts.length ? hlSubParts.join(" · ") : "Pure Hyperliquid paper book";
+  const targets = Array.isArray(gm.live_target_sleeves) ? gm.live_target_sleeves : [];
+  const hlTargets = Array.isArray(gm.hl_only_target_sleeves) ? gm.hl_only_target_sleeves : [];
+  const venues = Array.isArray(gm.venue_split_100k) ? gm.venue_split_100k : [];
+  const tTbl = tbl([
+    { h: "Active Sleeve (Running Now)", f: (r) => `<b class="mono">${esc(r.sleeve_id)}</b>` },
+    { h: "Live Weight", n: 1, f: (r) => `<b>${num(r.weight, 3)}x</b>` },
+    { h: "Notional / $100k", n: 1, f: (r) => money(r.notional_per_100k_usd, 0) },
+  ], targets, { empty: "No active sleeves on this bar." });
+  const vTbl = tbl([
+    { h: "Venue Bucket (Zero Cross-Netting)", f: (r) => `<b>${esc(r.label)}</b>` },
+    { h: "Share", n: 1, f: (r) => `${num(r.share_pct, 2)}%` },
+    { h: "$100k Slice", n: 1, f: (r) => `<b>${money(r.usd_at_100k, 0)}</b>` },
+    { h: "Execution", f: (r) => pill(r.execution_status, "") },
+  ], venues, { empty: "Venue split unavailable." });
+  const hlLine = hlTargets.length
+    ? `<div class="small muted" style="margin-top:6px"><b>Pure Hyperliquid-Only live targets (${hlTargets.length}):</b> ${hlTargets.map((x) => `<span class="mono">${esc(x.sleeve_id)}</span> (${num(x.weight, 2)}x)`).join(" · ")}</div>`
+    : "";
+  const dateStart = vs.date_start || "";
+  const dateEnd = ft.latest_bar_date || vs.date_end || "";
+  const spanClause = (dateStart || dateEnd) ? `${esc(dateStart || DASH)}–${esc(dateEnd || DASH)}, ` : "";
+  const hygieneClause = isNum(hy.total_sleeves)
+    ? ` <b>Why not all ${esc(String(hy.total_sleeves))} sleeves run at once?</b> <b>${esc(isNum(hy.active_diamonds) ? String(hy.active_diamonds) : DASH)} Active Diamonds</b> + <b>${esc(isNum(hy.active_diversifiers) ? String(hy.active_diversifiers) : DASH)} Diversifiers</b> drive the portfolio while <b>${esc(isNum(hy.causally_quarantined_bleeders) ? String(hy.causally_quarantined_bleeders) : DASH)} Causally Quarantined Bleeders</b> are deliberately held at <b>0.00% weight ($0.00 P&amp;L)</b> so losing research sleeves never drag down returns.`
+    : "";
+  const arsenalBtnLabel = isNum(hy.total_sleeves) ? `Explore All ${esc(String(hy.total_sleeves))} Sleeves (Arsenal) ›` : "Explore Strategy Arsenal ›";
+  return `<section class="card full" data-gm-hero="1">
+    <h2>Best Stack of Everything · Wave 20 Grand All-Waves Super-Stack <span class="aside">${liveBadge} ${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ledgerBadge}</span></h2>
+    <span class="small soft">Combines the best verified engines across <b>all Waves 1–20 &amp; all 7 pillars</b> into one realistic no-mid-fill paper portfolio (${spanClause}real spreads, funding, slippage, and independent ≤80% per-venue margin).${hygieneClause}</span>
+    <section class="kpis" style="margin-top:10px">
+      ${kpi("Grand Stack Realistic NAV", esc(navDisp), `${esc(cagrDisp)} CAGR${esc(liftDisp)}`)}
+      ${kpi("Risk-Adjusted Quality", esc(srDisp), `${esc(ddDisp)}${enbDisp ? " · " + esc(enbDisp) : ""}${oosDisp ? " · " + esc(oosDisp) : ""}`)}
+      ${kpi("Live Forward Paper Tick", esc(ft.regime || DASH), `Bar ${esc(ft.latest_bar_date || DASH)} · Gross ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} · ${ft.as_of_utc ? "tick " + when(ft.as_of_utc) : "no forward tick yet"}`)}
+      ${kpi("Pure Hyperliquid-Only", esc(hlCagr), esc(hlSub))}
+    </section>
+    <div class="row wow-two-col" style="margin-top:10px">
+      <div><h3 class="small" style="margin:0 0 6px">Live Target Sleeves Running Now (${targets.length} active · ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} gross)</h3>${tTbl}${hlLine}</div>
+      <div><h3 class="small" style="margin:0 0 6px">Live $100,000 Multi-Venue Capital Split</h3>${vTbl}</div>
+    </div>
+    <div class="toolbar" style="margin-top:10px"><a class="button ghost small" href="#/strategies/arsenal">${arsenalBtnLabel}</a> <a class="button ghost small" href="#/strategies/predictions">Attribution &amp; Live Predictions ›</a> <a class="button ghost small" href="#/treasury/venues">4-Layer Venue Hub ›</a> <a class="button ghost small" href="#/treasury/golive">Go Live Setup ›</a></div>
+  </section>`;
+}
+
 function cockpitHtml() {
   const ck = D("/api/cockpit"), ckm = M("/api/cockpit");
   if (!ck) return `<div class="card">${failNote("/api/cockpit", null, "the visual intelligence cockpit")}</div>`;
@@ -1738,6 +1812,7 @@ function cockpitHtml() {
   const glHtml = gl.length ? `<section class="card full"><details><summary><b>Institutional Glossary (${gl.length} plain-English terms)</b></summary>
     <div style="margin-top:8px">${gl.map((g) => line(`<b>${esc(g.term)}</b>`, `<span class="small soft">${esc(g.plain_english || g.definition || "")}</span>`)).join("")}</div></details></section>` : "";
   return `${wsBar ? `<div class="row"><section class="card full wow-ws-card">${wsBar}</section></div>` : ""}
+    <div class="row">${grandMainHeroHtml()}</div>
     <div class="row">${briefCardHtml(false)}</div>
     <div class="row">
       <section class="card full"><h2>Multi-Venue Constellation · 3-Tier Execution Topology <span class="aside"><span class="small muted">Click any venue card to inspect 4-layer connectivity below</span> ${src("Venue network & funding topology", ckm.at, ckm.cached)}</span></h2>
@@ -2893,7 +2968,8 @@ function stacksHtml() {
       ${line("<b>Waiting for you</b>", `<span class="small soft">${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span>`)}
       ${line("<b>Changed today</b>", `<span class="small soft">${(Dy.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span>`)}
       ${line("<b>ML allocator</b>", `<span class="small soft">${esc((Dy.ml || {}).status || "not run yet")}${(Dy.ml || {}).switch ? ` · ${esc(Dy.ml.switch)}` : ""}. In shadow until its own record earns it.</span>`)}</section>`;
-  return `<section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
+  return `<div class="row">${grandMainHeroHtml()}</div>
+    <section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
     <div class="row"><section class="card wide"><h2>How APEX works <span class="aside small muted">the words used on this page</span></h2>${(s.overview || []).map((r) => line(`<b>${esc(r[0])}</b>`, `<span class="small soft">${esc(r[1])}</span>`)).join("") || '<div class="muted small">No glossary in this read.</div>'}</section>
       <section class="card"><h2>What the labels mean</h2>${Object.keys(TESTED).map((k) => line(testedPill(k), `<span class="small soft">${esc(TESTED[k][2])}</span>`)).join("")}</section></div>
     <div class="row"><section class="card wide"><h2>Stacks side by side <span class="aside small muted">they started on different days: compare the last 24 h, not the totals</span></h2>${tbl([

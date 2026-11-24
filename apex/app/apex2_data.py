@@ -19,13 +19,15 @@ shocks(): the shock recorder's events (state/shocks/<date>.jsonl, apex/shocks.py
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 LIQ = Path("state/mainnet/liq_watch.json")
 SHADOW = Path("state/fund/hl_shadow")
@@ -963,6 +965,320 @@ def tearsheet_html(root: Optional[Path] = None) -> str:
     )
 
 
+def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, Any]:
+    """Read-only loader for Wave 20 Grand All-Waves Combined Main Super-Stack (summary + live forward shadow).
+
+    Never fabricates missing state, never reads secrets, never imports live execution engines,
+    strictly PAPER_SHADOW_ONLY (live_order_capable=False), and strictly RFC-8259 JSON safe (no NaN / Inf).
+    """
+    gm_dir = base / "state" / "paper" / "grand_main_stack"
+    enabled = (gm_dir / "ENABLED").is_file()
+    fwd_p = gm_dir / "forward_shadow_latest.json"
+    sum_p = gm_dir / "grand_main_summary.json"
+    cfg_p = base / "state" / "mainnet" / "config.json"
+    mainnet_armed = (base / "state" / "mainnet" / "ARMED").is_file()
+    is_owner = str(role or "").lower() not in ("viewer", "lp", "read_only", "readonly")
+
+    def _reject_nonfinite(tok: str) -> None:
+        raise ValueError(f"Non-finite JSON constant: {tok}")
+
+    def _strict_loads(text: str) -> Any:
+        return json.loads(text, parse_constant=_reject_nonfinite)
+
+    def _as_dict(v: Any) -> Dict[str, Any]:
+        return v if isinstance(v, dict) else {}
+
+    def _fnum(v: Any, nd: int = 4) -> Optional[float]:
+        if isinstance(v, bool) or v is None or not isinstance(v, (int, float, str)):
+            return None
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(x):
+            return None
+        r = round(x, nd)
+        return 0.0 if r == 0.0 else r
+
+    def _fnum_scaled(v: Any, scale: float = 100.0, nd: int = 2, abs_val: bool = False) -> Optional[float]:
+        x = _fnum(v, 12)
+        if x is None:
+            return None
+        if abs_val:
+            x = abs(x)
+        y = x * scale
+        if not math.isfinite(y):
+            return None
+        r = round(y, nd)
+        return 0.0 if r == 0.0 else r
+
+    def _pick_fnum(a: Any, b: Any, nd: int = 3) -> Optional[float]:
+        va = _fnum(a, nd)
+        return va if va is not None else _fnum(b, nd)
+
+    def _inum(v: Any) -> Optional[int]:
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float):
+            return int(v) if (math.isfinite(v) and v.is_integer()) else None
+        if isinstance(v, str):
+            s = v.strip()
+            if re.fullmatch(r"[+-]?\d+", s):
+                try:
+                    return int(s)
+                except ValueError:
+                    return None
+        return None
+
+    def _sval(v: Any, max_len: int = 128) -> Optional[str]:
+        if not isinstance(v, str):
+            return None
+        s = v.strip()
+        return s[:max_len] if s else None
+
+    def _dec_str(v: Any) -> Optional[str]:
+        if isinstance(v, bool) or v is None or not isinstance(v, (int, float, str)):
+            return None
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        raw_s = v.strip() if isinstance(v, str) else str(v)
+        if not raw_s or len(raw_s) > 64:
+            return None
+        try:
+            d = Decimal(raw_s)
+        except (InvalidOperation, ValueError):
+            return None
+        if not d.is_finite():
+            return None
+        if d == 0:
+            return "0.00"
+        if abs(d.adjusted()) > 30:
+            return None
+        return format(d, "f")
+
+    def _btrue(v: Any) -> bool:
+        return v is True
+
+    hl_active_cap: Optional[float] = None
+    if is_owner and cfg_p.is_file():
+        try:
+            _c = _strict_loads(cfg_p.read_text(encoding="utf-8"))
+            if isinstance(_c, dict):
+                _cv = _fnum(_c.get("cap_usd"), 2)
+                if _cv is not None and _cv > 0:
+                    hl_active_cap = _cv
+        except Exception:
+            hl_active_cap = None
+
+    fwd_raw: Optional[Dict[str, Any]] = None
+    if fwd_p.is_file():
+        try:
+            obj = _strict_loads(fwd_p.read_text(encoding="utf-8"))
+            if (
+                isinstance(obj, dict)
+                and obj.get("execution_mode") == "PAPER_SHADOW_ONLY"
+                and obj.get("live_order_capable") is False
+            ):
+                fwd_raw = obj
+        except Exception:
+            fwd_raw = None
+
+    sum_raw: Optional[Dict[str, Any]] = None
+    if sum_p.is_file():
+        try:
+            obj = _strict_loads(sum_p.read_text(encoding="utf-8"))
+            if (
+                isinstance(obj, dict)
+                and obj.get("execution_mode") == "PAPER_SHADOW_ONLY"
+                and obj.get("live_order_capable") is False
+            ):
+                sum_raw = obj
+        except Exception:
+            sum_raw = None
+
+    fwd_d = _as_dict(fwd_raw)
+    sum_d = _as_dict(sum_raw)
+    fwd_active = fwd_raw is not None and fwd_d.get("status") == "ACTIVE_FORWARD_SHADOW_TICK"
+    sum_present = sum_raw is not None
+
+    fg = _as_dict(sum_d.get("flagship_grand_stack"))
+    fg_m = _as_dict(fg.get("metrics"))
+    fg_t = _as_dict(fg.get("portfolio_telemetry"))
+    fg_a = _as_dict(fg.get("decimal_nav_accounting"))
+    hl_only_sum = _as_dict(sum_d.get("hyperliquid_only_flagship"))
+    hl_only_m = _as_dict(hl_only_sum.get("metrics"))
+    ablation = _as_dict(sum_d.get("wave20_profit_uncapping_ablation"))
+    hygiene = _as_dict(sum_d.get("sleeve_hygiene_summary"))
+    stat_val = _as_dict(sum_d.get("statistical_validation"))
+    pwf = _as_dict(stat_val.get("purged_walk_forward_oos"))
+    lookahead_d = _as_dict(stat_val.get("lookahead_invariance"))
+    dr = _as_dict(sum_d.get("date_range"))
+
+    fwd_sep = _as_dict(fwd_d.get("all_exchanges_separate_snapshot"))
+    fwd_hl = _as_dict(fwd_d.get("hl_only_snapshot"))
+    fwd_lv = _as_dict(fwd_d.get("ledger_verification"))
+
+    # Live active target weights (prefer forward shadow tick; fall back cleanly to verified real-PC summary)
+    sep_weights_src = fwd_sep.get("target_weights") if isinstance(fwd_sep.get("target_weights"), dict) else fg_t.get("latest_scaled_weights")
+    sep_weights_list: List[Dict[str, Any]] = []
+    if isinstance(sep_weights_src, dict):
+        parsed_sep = []
+        for sid, wv in sep_weights_src.items():
+            wn = _fnum(wv, 6)
+            sid_s = _sval(sid, 96)
+            notional = _fnum_scaled(wn, 100_000.0, 2) if (wn is not None and abs(wn) <= 1e6) else None
+            if sid_s is not None and wn is not None and notional is not None and abs(wn) > 1e-9:
+                parsed_sep.append((sid_s, wn, notional))
+        for sid_s, wn, notional in sorted(parsed_sep, key=lambda kv: (-abs(kv[1]), kv[0])):
+            sep_weights_list.append({
+                "sleeve_id": sid_s,
+                "weight": wn,
+                "notional_per_100k_usd": notional,
+            })
+
+    hl_weights_src = fwd_hl.get("target_weights") if isinstance(fwd_hl.get("target_weights"), dict) else {}
+    hl_weights_list: List[Dict[str, Any]] = []
+    if isinstance(hl_weights_src, dict):
+        parsed_hl = []
+        for sid, wv in hl_weights_src.items():
+            wn = _fnum(wv, 6)
+            sid_s = _sval(sid, 96)
+            notional = _fnum_scaled(wn, 100_000.0, 2) if (wn is not None and abs(wn) <= 1e6) else None
+            if sid_s is not None and wn is not None and notional is not None and abs(wn) > 1e-9:
+                parsed_hl.append((sid_s, wn, notional))
+        for sid_s, wn, notional in sorted(parsed_hl, key=lambda kv: (-abs(kv[1]), kv[0])):
+            hl_weights_list.append({
+                "sleeve_id": sid_s,
+                "weight": wn,
+                "notional_per_100k_usd": notional,
+            })
+
+    # Live 6-venue collateral split (strictly PAPER_SHADOW_ONLY; never conflate with live mainnet)
+    if is_owner:
+        if mainnet_armed:
+            hl_exec_status = (
+                f"PAPER_SHADOW_ONLY (HL mainnet ARMED · ${hl_active_cap:,.0f} cap)"
+                if hl_active_cap is not None
+                else "PAPER_SHADOW_ONLY (HL mainnet ARMED)"
+            )
+            hip3_exec_status = "PAPER_SHADOW_ONLY (HL unified · mainnet ARMED)"
+        else:
+            hl_exec_status = (
+                f"PAPER_SHADOW_ONLY (HL live gated on ARMED · ${hl_active_cap:,.0f} cap)"
+                if hl_active_cap is not None
+                else "PAPER_SHADOW_ONLY (HL live path gated on ARMED)"
+            )
+            hip3_exec_status = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
+    else:
+        hl_exec_status = "PAPER_SHADOW_ONLY (HL live path gated on ARMED)"
+        hip3_exec_status = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
+
+    col_src = fwd_sep.get("venue_collateral_shares") if isinstance(fwd_sep.get("venue_collateral_shares"), dict) else fg_t.get("latest_venue_collateral_shares")
+    venue_meta = {
+        "ic_markets_mt5": ("IC Markets MT5 (Gold / Macro / FX)", "PAPER_SHADOW_ONLY"),
+        "hyperliquid_perp": ("Hyperliquid Mainnet Perp", hl_exec_status),
+        "binance_cex": ("Binance USD-M Futures", "PAPER_SHADOW_ONLY"),
+        "okx_bybit_cex": ("OKX / Bybit CEX", "PAPER_SHADOW_ONLY"),
+        "hip3_builder": ("HIP-3 Builder (xyz:)", hip3_exec_status),
+        "deribit_defi_pred": ("Deribit / DeFi / Pred", "PAPER_SHADOW_ONLY"),
+    }
+    venue_split_100k: List[Dict[str, Any]] = []
+    if isinstance(col_src, dict):
+        parsed_col = []
+        for vid, sv in col_src.items():
+            sn = _fnum(sv, 6)
+            vid_s = _sval(vid, 64)
+            if vid_s is not None and sn is not None and abs(sn) <= 1e6:
+                sh_pct = _fnum_scaled(sn, 100.0, 2)
+                usd_100k = _fnum_scaled(sn, 100_000.0, 2)
+                if sh_pct is not None and usd_100k is not None:
+                    parsed_col.append((vid_s, sn, sh_pct, usd_100k))
+        for vid_s, _sn, sh_pct, usd_100k in sorted(parsed_col, key=lambda kv: (-kv[1], kv[0])):
+            lbl, st = venue_meta.get(vid_s, (vid_s, "PAPER_SHADOW_ONLY"))
+            venue_split_100k.append({
+                "venue_id": vid_s,
+                "label": lbl,
+                "share_pct": sh_pct,
+                "usd_at_100k": usd_100k,
+                "execution_status": st,
+            })
+
+    exact_cons = (
+        _btrue(fwd_sep.get("exact_conservation"))
+        if "exact_conservation" in fwd_sep
+        else _btrue(fg_a.get("exact_conservation_passed"))
+    )
+    head_sha = _sval(fwd_lv.get("head_sha256"), 64)
+    total_sleeves_val = _inum(hygiene.get("total_sleeves"))
+    if total_sleeves_val is None:
+        total_sleeves_val = _inum(sum_d.get("total_sleeves_loaded"))
+
+    out: Dict[str, Any] = {
+        "execution_mode": "PAPER_SHADOW_ONLY",
+        "live_order_capable": False,
+        "fee_schedule_verified": False,
+        "provenance_tier": "LIVE_FORWARD_ON_DISK_SHADOW" if fwd_active else ("OFFLINE_CERTIFICATION_PREVIEW" if sum_present else "NOT_INITIALIZED"),
+        "enabled": enabled,
+        "forward_active": fwd_active,
+        "summary_present": sum_present,
+        "mainnet_armed": mainnet_armed,
+        "state_dir": "state/paper/grand_main_stack",
+        "engine_version": _sval(sum_d.get("engine_version")) or _sval(fwd_d.get("engine_version")),
+        "forward_tick": {
+            "status": _sval(fwd_d.get("status")) or ("ENABLED_AWAITING_TICK" if enabled else "DISABLED_OFF_BY_DEFAULT"),
+            "as_of_utc": _sval(fwd_d.get("as_of_utc"), 64),
+            "latest_bar_date": _sval(fwd_d.get("latest_bar_date"), 32) or _sval(dr.get("end"), 32),
+            "regime": _sval(fwd_sep.get("regime"), 64) or _sval(fg_t.get("latest_regime"), 64),
+            "all_exchanges_gross": _pick_fnum(fwd_sep.get("gross_leverage"), fg_t.get("avg_gross_leverage"), 3),
+            "all_exchanges_nav_usd": _dec_str(fwd_sep.get("ending_nav_usd")) or _dec_str(fg_a.get("ending_nav_usd")),
+            "all_exchanges_active_sleeves": len(sep_weights_list),
+            "hl_only_gross": _fnum(fwd_hl.get("gross_leverage"), 3),
+            "hl_only_nav_usd": _dec_str(fwd_hl.get("ending_nav_usd")),
+            "hl_only_active_sleeves": len(hl_weights_list),
+            "exact_conservation": exact_cons,
+            "ledger_valid": _btrue(fwd_lv.get("valid")),
+            "ledger_entries": _inum(fwd_lv.get("entries")),
+            "ledger_head_sha16": head_sha[:16] if head_sha is not None else None,
+        },
+        "verified_study": {
+            "real_historical_market_data": _btrue(sum_d.get("real_historical_market_data")),
+            "total_sleeves_loaded": _inum(sum_d.get("total_sleeves_loaded")),
+            "date_start": _sval(dr.get("start"), 32),
+            "date_end": _sval(dr.get("end"), 32),
+            "days": _inum(dr.get("days")),
+            "cagr_pct": _fnum_scaled(fg_m.get("cagr"), 100.0, 2),
+            "sharpe": _fnum(fg_m.get("sharpe"), 2),
+            "max_dd_pct": _fnum_scaled(fg_m.get("max_drawdown"), 100.0, 2, abs_val=True),
+            "avg_enb": _fnum(fg_t.get("avg_enb"), 2),
+            "ending_nav_usd": _dec_str(fg_a.get("ending_nav_usd")),
+            "conservation_residual_usd": _dec_str(fg_a.get("conservation_residual_usd")),
+            "oos_cagr_pct": _fnum_scaled(pwf.get("oos_cagr"), 100.0, 2),
+            "oos_sharpe": _fnum(pwf.get("oos_sharpe"), 2),
+            "w20_cagr_delta_pp": _fnum(ablation.get("cagr_delta_pct_pts"), 2),
+            "w20_nav_delta_usd": _dec_str(ablation.get("ending_nav_delta_usd")),
+            "hl_only_cagr_pct": _fnum_scaled(hl_only_m.get("cagr"), 100.0, 2),
+            "hl_only_sharpe": _fnum(hl_only_m.get("sharpe"), 2),
+            "hl_only_eligible_sleeves": _inum(hl_only_sum.get("eligible_sleeves")),
+            "lookahead_passed": _btrue(lookahead_d.get("passed")),
+        },
+        "sleeve_hygiene": {
+            "total_sleeves": total_sleeves_val,
+            "active_diamonds": _inum(hygiene.get("active_diamonds")),
+            "active_diversifiers": _inum(hygiene.get("active_diversifiers")),
+            "causally_quarantined_bleeders": _inum(hygiene.get("causally_quarantined_bleeders")),
+            "inactive_insufficient_data": _inum(hygiene.get("inactive_insufficient_data")),
+        },
+        "live_target_sleeves": sep_weights_list[:12],
+        "hl_only_target_sleeves": hl_weights_list[:8],
+        "venue_split_100k": venue_split_100k,
+    }
+    if is_owner and hl_active_cap is not None:
+        out["owner_mainnet_cap_usd"] = hl_active_cap
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ Sprint 13: Flagship WOW Terminal read-only payloads
 def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.0) -> dict:
     """Read-only Visual Intelligence Cockpit payload (Venue Constellation, Regime DNA, 5-Second Brief, Workspaces, Glossary)."""
@@ -1029,6 +1345,27 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
     }
     brief = CD.explain_portfolio_plain_english(snap)
     ux = TL.build_terminal_ux_payload(role=norm_role)
+    try:
+        gm_cockpit = _load_grand_main_live_cockpit(base, role=norm_role)
+    except Exception:
+        gm_cockpit = {
+            "execution_mode": "PAPER_SHADOW_ONLY",
+            "live_order_capable": False,
+            "fee_schedule_verified": False,
+            "provenance_tier": "LOAD_ERROR",
+            "enabled": False,
+            "forward_active": False,
+            "summary_present": False,
+            "mainnet_armed": False,
+            "state_dir": "state/paper/grand_main_stack",
+            "engine_version": None,
+            "forward_tick": {},
+            "verified_study": {},
+            "sleeve_hygiene": {},
+            "live_target_sleeves": [],
+            "hl_only_target_sleeves": [],
+            "venue_split_100k": [],
+        }
 
     res = {
         "schema_version": 1,
@@ -1039,6 +1376,7 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
         "venue_connectivity": vc,
         "regime_dna": regime_dna,
         "brief": brief,
+        "grand_main_stack": gm_cockpit,
         "workspaces": ux["workspaces"],
         "default_workspace": ux["default_workspace"],
         "glossary": ux["glossary"],
