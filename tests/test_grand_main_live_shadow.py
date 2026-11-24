@@ -2273,6 +2273,7 @@ def test_codex_round23_wal_pair_lock_decimal_now_ts_cross_field_funding_dup_bool
     3. Cross-field funding JSONL duplicate (`time` row 0 vs `timestamp` row 1) AND boolean `{"r": true}` fail closed!
     4. CLI `--run` rejects blank-header `data/etf_live/SPY_D1.csv` AND case-duplicate `rate`/`RATE` Parquet with zero artifacts!
     """
+    from datetime import date, datetime, timedelta, timezone
     from decimal import Decimal
     import pandas as pd
     import pyarrow as pa
@@ -2397,3 +2398,189 @@ def test_codex_round23_wal_pair_lock_decimal_now_ts_cross_field_funding_dup_bool
     os.utime(atom_f, (now_exact - 600.0, now_exact - 600.0))
     assert gm.load_grand_main_real_panel_from_disk(tmp_path, end_date="2026-11-22", now_ts=now_dec).has_unclosed_source_bar is True
     atom_f.unlink()
+
+
+def test_codex_round24_cross_stream_wal_direct_loader_toctou_permission_high_prec_decimal_and_midnight_minus_100ns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-24 regression covering all 3 HIGH findings:
+    1. Cross-stream WAL recovery: an interrupted research write (after ledger commit) followed by a forward tick MUST
+       roll forward the committed research summary instead of mis-verifying it with the forward verifier & deleting WAL!
+    2. Direct `load_grand_main_real_panel_from_disk`: (a) swapping BTC.parquet after the internal scan MUST still return
+       the validated bytes (1235, never 9000); (b) PermissionError on an optional live file MUST fail closed (never erase
+       an already-detected future ATOM row)!
+    3. Arbitrary-precision Decimal & pre-midnight floor cutoffs:
+       (a) `Decimal("1795425300.0000001999999999999999")` MUST floor to `...199` and reject `+200 ns` funding!
+       (b) `Decimal("1795391999.999999900")` (`100 ns` before 2026-11-23T00:00:00Z midnight) MUST reject the unclosed
+           2026-11-22 daily bar in forward preview with zero target weights!
+    """
+    from datetime import date, datetime, timedelta, timezone
+    from decimal import Decimal
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    now_exact = 1795425300.0  # 2026-11-23T09:15:00Z
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_live_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_live_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-04-01", "2026-11-22", freq="D")
+    closes = [1000.0 + float(i) for i in range(len(btc_idx))]
+    assert closes[-1] == 1235.0
+    btc_pq = d1_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_exact - 600.0, now_exact - 600.0))
+    orig_btc_bytes = btc_pq.read_bytes()
+
+    f_idx = pd.date_range("2026-11-20T00:00:00Z", "2026-11-23T09:00:00Z", freq="h")
+    f_pq = f_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx)}, index=f_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+    orig_f_bytes = f_pq.read_bytes()
+
+    # 1. HIGH #1: Research write interrupted after ledger commit -> forward tick runs -> next research write MUST succeed!
+    cw_root = tmp_path / "r24_cross_wal"
+    (cw_root / "state" / "paper" / "grand_main_stack").mkdir(parents=True, exist_ok=True)
+    (cw_root / "state" / "paper" / "grand_main_stack" / "ENABLED").write_text("enabled\n", encoding="utf-8")
+    p_fix1 = gm.build_grand_fixture_panel(n_days=140, seed=241)
+    s1 = gm.run_complete_grand_main_study(p_fix1, run_lookahead_proof=False, include_full_system_omnibus=False)
+    gm.persist_grand_main_artifacts(cw_root, s1)
+    p_fix2 = gm.build_grand_fixture_panel(n_days=140, seed=242)
+    s2 = gm.run_complete_grand_main_study(p_fix2, run_lookahead_proof=False, include_full_system_omnibus=False)
+    orig_atomic = gm._atomic_write_text
+
+    class _HardCrash(BaseException):
+        pass
+
+    def _crash_on_summary(path: Path, text: str) -> None:
+        if path.name == "grand_main_summary.json":
+            raise _HardCrash("simulated_sigkill_after_research_ledger_commit")
+        orig_atomic(path, text)
+
+    monkeypatch.setattr(gm, "_atomic_write_text", _crash_on_summary)
+    with pytest.raises(_HardCrash, match="simulated_sigkill_after_research_ledger_commit"):
+        gm.persist_grand_main_artifacts(cw_root, s2)
+    monkeypatch.setattr(gm, "_atomic_write_text", orig_atomic)
+    assert (cw_root / "state" / "paper" / "grand_main_stack" / ".apex_pending_commit.json").exists()
+    assert gm.verify_grand_main_ledger(cw_root / "state" / "paper" / "grand_main_stack" / "grand_main_ledger.jsonl")["entries"] == 2
+    # Forward tick runs while research WAL is pending -> must roll forward research summary cleanly (NOT delete WAL!)
+    fwd_r = shadow.run_grand_main_forward_tick(
+        cw_root, panel=p_fix2, now_ts=datetime(2025, 5, 22, 12, 0, 0, tzinfo=timezone.utc).timestamp(),
+        enforce_freshness=False, dry_run=False, allow_fixture_write=True,
+    )
+    assert fwd_r["wrote_files"] is True
+    # Subsequent research write MUST succeed with zero ledger_checkpoint_mismatch!
+    pinfo3 = gm.persist_grand_main_artifacts(cw_root, s2)
+    assert pinfo3["ledger_entries"] == 3
+
+    # 2a. HIGH #2: Swapping BTC.parquet from 1235 -> 9000 right after direct-loader scan MUST still return 1235!
+    orig_check = shadow.check_live_data_freshness
+    swapped = [False]
+
+    def _swap_after_scan(*args, **kwargs):
+        res = orig_check(*args, **kwargs)
+        if not swapped[0]:
+            swapped[0] = True
+            mut_closes = list(closes)
+            mut_closes[-1] = 9000.0
+            pq.write_table(
+                pa.Table.from_pandas(pd.DataFrame({"c": mut_closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+                btc_pq,
+                write_page_checksum=True,
+            )
+            os.utime(btc_pq, (now_exact - 600.0, now_exact - 600.0))
+        return res
+
+    monkeypatch.setattr(shadow, "check_live_data_freshness", _swap_after_scan)
+    p_direct = gm.load_grand_main_real_panel_from_disk(tmp_path, start_date="2026-04-01", end_date="2026-11-22", now_ts=now_exact)
+    monkeypatch.setattr(shadow, "check_live_data_freshness", orig_check)
+    assert p_direct.has_unclosed_source_bar is False
+    assert p_direct.hl_btc_close[-1] == pytest.approx(1235.0)
+    btc_pq.write_bytes(orig_btc_bytes)
+    os.utime(btc_pq, (now_exact - 600.0, now_exact - 600.0))
+
+    # 2b. HIGH #2: PermissionError on optional file MUST NOT erase detected future ATOM row!
+    atom_f = f_dir / "ATOM.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001]}, index=pd.DatetimeIndex([pd.Timestamp("2026-11-23T09:15:01Z")]))),
+        atom_f,
+        write_page_checksum=True,
+    )
+    os.utime(atom_f, (now_exact - 600.0, now_exact - 600.0))
+    opt_csv = etf_live_dir / "SPY_D1.csv"
+    opt_csv.write_text("time,close\n2026-11-22,501\n", encoding="utf-8")
+    orig_stat = Path.stat
+
+    def _perm_err_stat(self: Path, *args, **kwargs):
+        if self.name == "SPY_D1.csv":
+            raise PermissionError("simulated_permission_denied")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _perm_err_stat)
+    p_perm = gm.load_grand_main_real_panel_from_disk(tmp_path, start_date="2026-04-01", end_date="2026-11-22", now_ts=now_exact)
+    monkeypatch.setattr(Path, "stat", orig_stat)
+    assert p_perm.has_unclosed_source_bar is True
+    atom_f.unlink()
+    opt_csv.unlink()
+
+    # 3a. HIGH #3: 32-digit Decimal("1795425300.0000001999999999999999") MUST floor to ...199 and reject +200ns funding!
+    dec_199 = Decimal("1795425300.0000001999999999999999")
+    assert gm._ts_to_exact_floor_ns(dec_199) == 1795425300_000_000_199
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001]}, index=pd.DatetimeIndex([pd.Timestamp("2026-11-23T09:15:00.000000200Z")]))),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=dec_199)["passed"] is False
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, end_date="2026-11-22", now_ts=dec_199).has_unclosed_source_bar is True
+    f_pq.write_bytes(orig_f_bytes)
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+
+    # 3b. HIGH #3: 100 ns before 2026-11-23T00:00:00Z midnight MUST treat 2026-11-22 daily bar as UNCLOSED (zero target weights)!
+    pre_midnight = Decimal("1795391999.999999900")  # 2026-11-22T23:59:59.999999900Z
+    f_idx_pre = pd.date_range("2026-11-20T00:00:00Z", "2026-11-22T23:00:00Z", freq="h")
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx_pre)}, index=f_idx_pre)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (1795391400.0, 1795391400.0))
+    os.utime(f_pq, (1795391400.0, 1795391400.0))
+    for enf in (True, False):
+        r_pre = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=pre_midnight, enforce_freshness=enf, dry_run=True)
+        assert r_pre["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+        assert r_pre["hl_only_target_weights"] == {}
+        assert r_pre["all_exchanges_target_weights"] == {}
+    # Also test injected panel directly at 100ns before midnight (bypassing disk freshness) -> STILL rejects unclosed 2026-11-22!
+    inj = gm.build_grand_fixture_panel(n_days=60, seed=244)
+    # Shift dates so final bar is 2026-11-22 (closes 2026-11-23T00:00:00Z = 1795392000 > pre_midnight!)
+    from datetime import date, timedelta
+    end_d = date(2026, 11, 22)
+    shifted_dates = tuple((end_d - timedelta(days=59 - i)).isoformat() for i in range(60))
+    inj_shifted = gm.GrandMarketPanel(
+        dates=shifted_dates,
+        sleeves=inj.sleeves,
+        btc_returns=inj.btc_returns,
+        btc_close=inj.btc_close,
+        hl_btc_returns=inj.hl_btc_returns,
+        hl_btc_close=inj.hl_btc_close,
+    )
+    r_inj = shadow.run_grand_main_forward_tick(tmp_path, panel=inj_shifted, now_ts=pre_midnight, enforce_freshness=False, dry_run=True)
+    assert r_inj["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    assert r_inj["hl_only_target_weights"] == {}
+    assert r_inj["all_exchanges_target_weights"] == {}

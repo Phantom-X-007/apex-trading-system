@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import io
@@ -86,24 +86,27 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, Decimal):
-        from decimal import ROUND_CEILING as _RCEIL
+        from decimal import ROUND_CEILING as _RCEIL, localcontext as _lctx
 
         if not raw.is_finite() or raw < Decimal("946684800"):
             return None
         if raw >= Decimal("1e25"):
             return 10**25
-        if raw >= Decimal("1e17"):
-            ns_dec = raw
-        elif raw >= Decimal("1e14"):
-            ns_dec = raw * Decimal("1000")
-        elif raw >= Decimal("1e11"):
-            ns_dec = raw * Decimal("1000000")
-        else:
-            ns_dec = raw * Decimal("1000000000")
-        ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
-        if ns_dec < Decimal(ceiled) and (ceiled % _NS_PER_SEC) == 0:
-            return ceiled - 1
-        return ceiled
+        prec_need = max(64, len(raw.as_tuple().digits) + 20)
+        with _lctx() as ctx:
+            ctx.prec = prec_need
+            if raw >= Decimal("1e17"):
+                ns_dec = raw
+            elif raw >= Decimal("1e14"):
+                ns_dec = raw * Decimal("1000")
+            elif raw >= Decimal("1e11"):
+                ns_dec = raw * Decimal("1000000")
+            else:
+                ns_dec = raw * Decimal("1000000000")
+            ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
+            if ns_dec < Decimal(ceiled) and (ceiled % _NS_PER_SEC) == 0:
+                return ceiled - 1
+            return ceiled
     if isinstance(raw, numbers.Integral):
         iv = int(raw)
         if iv < 946_684_800:
@@ -160,18 +163,23 @@ def _parse_iso_or_epoch_ns(raw: Any, *, is_explicit_close: bool = False) -> Opti
             return None
         if dec >= _Dec("1e25"):
             return 10**25
-        if dec >= _Dec("1e17"):
-            ns_dec = dec
-        elif dec >= _Dec("1e14"):
-            ns_dec = dec * _Dec("1000")
-        elif dec >= _Dec("1e11"):
-            ns_dec = dec * _Dec("1000000")
-        else:
-            ns_dec = dec * _Dec("1000000000")
-        ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
-        if ns_dec < _Dec(ceiled) and (ceiled % _NS_PER_SEC) == 0:
-            return ceiled - 1
-        return ceiled
+        from decimal import localcontext as _lctx
+
+        prec_need = max(64, len(dec.as_tuple().digits) + 20)
+        with _lctx() as ctx:
+            ctx.prec = prec_need
+            if dec >= _Dec("1e17"):
+                ns_dec = dec
+            elif dec >= _Dec("1e14"):
+                ns_dec = dec * _Dec("1000")
+            elif dec >= _Dec("1e11"):
+                ns_dec = dec * _Dec("1000000")
+            else:
+                ns_dec = dec * _Dec("1000000000")
+            ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
+            if ns_dec < _Dec(ceiled) and (ceiled % _NS_PER_SEC) == 0:
+                return ceiled - 1
+            return ceiled
     except (_InvOp, ValueError):
         pass
     try:
@@ -894,9 +902,28 @@ def check_live_data_freshness(
                     reasons.append(f"{key}:missing_dir")
                 continue
             cand_files: List[tuple[float, Path]] = []
-            for p in dpath.iterdir():
-                if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl"):
-                    cand_files.append((float(p.stat().st_mtime), p))
+            io_dir_err: Optional[str] = None
+            try:
+                entries = list(dpath.iterdir())
+            except OSError:
+                io_dir_err = "malformed_feed_file:dir_io_or_permission_error"
+                entries = []
+            if io_dir_err is not None:
+                checks[key] = {"path": rel, "required": is_req, "files": 0, "fresh": False, "age_hours": None, "reason": io_dir_err}
+                reasons.append(f"{key}:{io_dir_err}")
+                continue
+            stat_err_file: Optional[Path] = None
+            for p in entries:
+                try:
+                    if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl"):
+                        cand_files.append((float(p.stat().st_mtime), p))
+                except OSError:
+                    if stat_err_file is None:
+                        stat_err_file = p
+            if stat_err_file is not None:
+                checks[key] = {"path": rel, "required": is_req, "files": len(cand_files), "fresh": False, "age_hours": None, "sample_file": stat_err_file.name, "reason": "malformed_feed_file:io_permission_error"}
+                reasons.append(f"{key}:malformed_feed_file:io_permission_error:{stat_err_file.name}")
+                continue
             if not cand_files:
                 checks[key] = {"path": rel, "required": is_req, "files": 0, "fresh": False, "age_hours": None, "reason": "no_nonempty_files"}
                 if is_req:
@@ -1029,7 +1056,7 @@ def check_live_data_freshness(
         "reasons": reasons,
         "max_age_hours": max_age_hours,
         "max_future_skew_s": max_future_skew_s,
-        "checked_utc": datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "checked_utc": (_EPOCH_UTC + timedelta(seconds=(now_ns // _NS_PER_SEC))).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "feeds": checks,
     }
 
@@ -1090,7 +1117,8 @@ def run_grand_main_forward_tick(
     enabled = gate_path.is_file()
     now_raw: Any = time.time() if now_ts is None else now_ts
     now_val = float(now_raw)
-    as_of_utc = datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_ns_eff = gm._ts_to_exact_floor_ns(now_raw)
+    as_of_utc = (_EPOCH_UTC + timedelta(seconds=(now_ns_eff // _NS_PER_SEC))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if not enabled and not dry_run:
         return {
@@ -1202,7 +1230,7 @@ def run_grand_main_forward_tick(
     hl_only_sleeves = [sl for sl in use_panel.sleeves if sl.hl_only_eligible]
     all_ex_sleeves = [sl for sl in use_panel.sleeves if sl.all_exchanges_eligible]
     for idx_b in range(len(use_panel.dates) - 1, -1, -1):
-        bar_close_b = _parse_iso_or_epoch_ts(use_panel.dates[idx_b])
+        bar_close_b_ns = _parse_iso_or_epoch_ns(use_panel.dates[idx_b])
         btc_v = use_panel.btc_returns[idx_b]
         btc_ok = (btc_v is not None and not isinstance(btc_v, bool) and math.isfinite(float(btc_v)))
         btc_c_ok = (
@@ -1250,7 +1278,7 @@ def run_grand_main_forward_tick(
             )
             for sl in use_panel.sleeves
         )
-        if (btc_ok or btc_c_ok or hl_btc_ok or hl_btc_c_ok or sl_ok or sl_f_ok) and (bar_close_b is None or bar_close_b > now_val):
+        if (btc_ok or btc_c_ok or hl_btc_ok or hl_btc_c_ok or sl_ok or sl_f_ok) and (bar_close_b_ns is None or bar_close_b_ns > now_ns_eff):
             return {
                 "schema_version": SCHEMA_VERSION,
                 "engine_id": ENGINE_ID,
@@ -1284,10 +1312,16 @@ def run_grand_main_forward_tick(
 
     def _is_bar_idx_fresh(bar_idx: Optional[int]) -> Tuple[bool, Optional[str], float, float]:
         b_date = use_panel.dates[bar_idx] if bar_idx is not None else None
-        b_ts = _parse_iso_or_epoch_ts(b_date) if b_date is not None else None
-        age_h = ((now_val - b_ts) / 3600.0) if b_ts is not None else 999.0
-        f_skew = (b_ts - now_val) if b_ts is not None else 999_999.0
-        ok = (bar_idx is not None and b_ts is not None and age_h <= MAX_DATA_AGE_HOURS and f_skew <= 0.0)
+        b_ns = _parse_iso_or_epoch_ns(b_date) if b_date is not None else None
+        age_h = ((now_ns_eff - b_ns) / (3600.0 * _NS_PER_SEC)) if b_ns is not None else 999.0
+        f_skew = ((b_ns - now_ns_eff) / float(_NS_PER_SEC)) if b_ns is not None else 999_999.0
+        max_age_ns = int(round(MAX_DATA_AGE_HOURS * 3600.0)) * _NS_PER_SEC
+        ok = (
+            bar_idx is not None
+            and b_ns is not None
+            and b_ns <= now_ns_eff
+            and (now_ns_eff - b_ns) <= max_age_ns
+        )
         return ok, b_date, age_h, f_skew
 
     sep_fresh, sep_last_date, sep_age_h, sep_f_skew = _is_bar_idx_fresh(last_obs_idx)

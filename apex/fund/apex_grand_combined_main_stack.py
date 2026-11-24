@@ -250,7 +250,15 @@ def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
         snap_obj = loads_strict_json_object(snap_text)
     except Exception as exc_s:
         raise ValueError(f"FAIL_CLOSED_CORRUPTED_WAL: snapshot_text invalid JSON ({exc_s})") from exc_s
-    ver = verify_fn(ledg_p) if ledg_p.exists() else {"valid": False, "head_sha256": ""}
+    if ledg_p.name == "grand_main_ledger.jsonl":
+        eff_verify = verify_grand_main_ledger
+    elif ledg_p.name == "forward_shadow_ledger.jsonl":
+        from apex.fund import grand_main_live_shadow as _gms_wal
+
+        eff_verify = _gms_wal.verify_forward_shadow_ledger
+    else:
+        eff_verify = verify_fn
+    ver = eff_verify(ledg_p) if ledg_p.exists() else {"valid": False, "head_sha256": ""}
     if ver.get("valid") and str(ver.get("head_sha256")) == exp_head:
         # Verify candidate WAL snapshot cryptographically matches the committed ledger BEFORE overwriting snap_p!
         if snap_p.name == "grand_main_summary.json":
@@ -3639,7 +3647,7 @@ def _parse_scalar_ts_utc_close_and_date(
                 t_ns = None
         if t_ns is None:
             try:
-                from decimal import Decimal as _Dec, InvalidOperation as _InvOp, ROUND_CEILING as _RCEIL
+                from decimal import Decimal as _Dec, InvalidOperation as _InvOp, ROUND_CEILING as _RCEIL, localcontext as _lctx
 
                 dec = _Dec(s)
                 if not dec.is_finite() or dec < _Dec("946684800"):
@@ -3647,16 +3655,19 @@ def _parse_scalar_ts_utc_close_and_date(
                 if dec >= _Dec("1e25"):
                     t_ns = 10**25
                 else:
-                    if dec >= _Dec("1e17"):
-                        ns_dec = dec
-                    elif dec >= _Dec("1e14"):
-                        ns_dec = dec * _Dec("1000")
-                    elif dec >= _Dec("1e11"):
-                        ns_dec = dec * _Dec("1000000")
-                    else:
-                        ns_dec = dec * _Dec("1000000000")
-                    ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
-                    t_ns = (ceiled - 1) if (ns_dec < _Dec(ceiled) and (ceiled % _NS_PER_SEC) == 0) else ceiled
+                    prec_need = max(64, len(dec.as_tuple().digits) + 20)
+                    with _lctx() as ctx:
+                        ctx.prec = prec_need
+                        if dec >= _Dec("1e17"):
+                            ns_dec = dec
+                        elif dec >= _Dec("1e14"):
+                            ns_dec = dec * _Dec("1000")
+                        elif dec >= _Dec("1e11"):
+                            ns_dec = dec * _Dec("1000000")
+                        else:
+                            ns_dec = dec * _Dec("1000000000")
+                        ceiled = int(ns_dec.to_integral_value(rounding=_RCEIL))
+                        t_ns = (ceiled - 1) if (ns_dec < _Dec(ceiled) and (ceiled % _NS_PER_SEC) == 0) else ceiled
             except (_InvOp, ValueError):
                 try:
                     ts_pd = pd.Timestamp(s)
@@ -3698,14 +3709,17 @@ def _parse_scalar_ts_utc_close_and_date(
 
 
 def _ts_to_exact_floor_ns(ts: Any) -> int:
-    """Convert any int/Decimal/float epoch seconds to exact integer nanoseconds floored (never rounds a cutoff UP)."""
-    from decimal import Decimal as _Dec, ROUND_FLOOR as _RFLOOR
+    """Convert any int/Decimal/float epoch seconds to exact integer nanoseconds floored (arbitrary precision, never rounds UP)."""
+    from decimal import Decimal as _Dec, ROUND_FLOOR as _RFLOOR, localcontext as _lctx
 
     if isinstance(ts, int) and not isinstance(ts, bool):
         return int(ts) * 1_000_000_000
-    if isinstance(ts, _Dec):
-        return int((ts * _Dec(1_000_000_000)).to_integral_value(rounding=_RFLOOR))
-    return int((_Dec.from_float(float(ts)) * _Dec(1_000_000_000)).to_integral_value(rounding=_RFLOOR))
+    dec_val = ts if isinstance(ts, _Dec) else _Dec.from_float(float(ts))
+    prec_need = max(64, len(dec_val.as_tuple().digits) + 20)
+    with _lctx() as ctx:
+        ctx.prec = prec_need
+        ctx.rounding = _RFLOOR
+        return int((dec_val * _Dec(1_000_000_000)).to_integral_value(rounding=_RFLOOR))
 
 
 def _read_closed_daily_parquet_series(
@@ -4560,14 +4574,41 @@ def load_grand_main_real_panel_from_disk(
 ) -> GrandMarketPanel:
     """Invoke ALL real on-disk PC engines across Waves 1-18 inside a hermetic validated live snapshot root."""
     root_p = Path(root).resolve()
-    now_eff = float(now_ts) if now_ts is not None else float(time.time())
-    with _HermeticLiveSnapshotRoot(root_p, validated_file_bytes, now_eff=now_eff) as eff_root:
+    now_raw: Any = now_ts if now_ts is not None else time.time()
+    now_eff = float(now_raw)
+    eff_validated: Optional[Mapping[Path, bytes]] = validated_file_bytes
+    pre_scan_unclosed = False
+    if eff_validated is None:
+        # Capture immutable validated live bytes + detect any malformed/future/permission-denied live file
+        # BEFORE mounting _HermeticLiveSnapshotRoot so direct callers get 100% TOCTOU isolation too!
+        snap_direct: Dict[Path, bytes] = {}
+        try:
+            from apex.fund import grand_main_live_shadow as _gms_load
+
+            fresh_direct = _gms_load.check_live_data_freshness(
+                root_p,
+                now_ts=now_raw,
+                check_mtime_skew=False,
+                _snapshot_out=snap_direct,
+            )
+            for _fk, _finfo in (fresh_direct.get("feeds") or {}).items():
+                if not isinstance(_finfo, Mapping):
+                    continue
+                _fr = str(_finfo.get("reason") or "")
+                if _fr.startswith("malformed_feed_file") or _fr == "future_or_unclosed_bar_timestamp":
+                    pre_scan_unclosed = True
+        except Exception:
+            pre_scan_unclosed = True
+        if snap_direct and not pre_scan_unclosed:
+            eff_validated = snap_direct
+    with _HermeticLiveSnapshotRoot(root_p, eff_validated, now_eff=now_eff) as eff_root:
         return _load_grand_main_real_panel_from_disk_impl(
             eff_root,
             start_date=start_date,
             end_date=end_date,
-            now_ts=now_ts,
+            now_ts=now_raw,
             validated_file_bytes=None,
+            _pre_scan_unclosed=pre_scan_unclosed,
         )
 
 
@@ -4578,6 +4619,7 @@ def _load_grand_main_real_panel_from_disk_impl(
     end_date: Optional[str] = None,
     now_ts: Optional[float] = None,
     validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+    _pre_scan_unclosed: bool = False,
 ) -> GrandMarketPanel:
     """Invoke ALL real on-disk PC engines across Waves 1-18 and align onto one causal daily panel."""
     import importlib
@@ -4588,9 +4630,11 @@ def _load_grand_main_real_panel_from_disk_impl(
     root_p = Path(root).resolve()
     now_raw: Any = now_ts if now_ts is not None else time.time()
     now_eff = float(now_raw)
-    # Default & hard upper cap = latest CLOSED UTC daily bar (yesterday UTC relative to now_eff), never an unclosed intraday bar!
-    latest_closed_date = (datetime.fromtimestamp(now_eff, tz=timezone.utc).date() - timedelta(days=1)).isoformat()
-    saw_unclosed_source_bar = False
+    now_ns_eff = _ts_to_exact_floor_ns(now_raw)
+    now_dt_utc = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=(now_ns_eff // 1_000_000_000))
+    # Default & hard upper cap = latest CLOSED UTC daily bar (yesterday UTC relative to floored now_ns_eff)!
+    latest_closed_date = (now_dt_utc.date() - timedelta(days=1)).isoformat()
+    saw_unclosed_source_bar = bool(_pre_scan_unclosed)
     if end_date is not None:
         req_end = str(end_date).strip()[:10]
         if req_end > latest_closed_date:
@@ -4604,25 +4648,6 @@ def _load_grand_main_real_panel_from_disk_impl(
     dates = tuple(ts.strftime("%Y-%m-%d") for ts in idx_all)
     date_to_pos = {d: i for i, d in enumerate(dates)}
     n_days = len(dates)
-
-    # Universal live-feed bar-content & cutoff verification across ALL coins/files in ALL 5 live dirs
-    # (closes any gap between 20 core coins and non-core coins like ATOM/ZORA when the public loader is called directly!)
-    if validated_file_bytes is None:
-        try:
-            from apex.fund import grand_main_live_shadow as _gms_load
-
-            fresh_direct = _gms_load.check_live_data_freshness(
-                root_p, now_ts=now_raw, check_mtime_skew=False
-            )
-            for _fk, _finfo in (fresh_direct.get("feeds") or {}).items():
-                if not isinstance(_finfo, Mapping):
-                    continue
-                _fr = str(_finfo.get("reason") or "")
-                if _fr.startswith("malformed_feed_file") or _fr == "future_or_unclosed_bar_timestamp":
-                    saw_unclosed_source_bar = True
-                    break
-        except Exception:
-            pass
 
     def _read_closed_daily_parquet(bp: Path, df: Any, col: str) -> Any:
         """Align daily parquet using unit-aware exact integer ns and unconditionally flag any unclosed bar (> now_raw)."""
@@ -4653,9 +4678,15 @@ def _load_grand_main_real_panel_from_disk_impl(
         dpath = root_p / rel
         if dpath.is_dir():
             mtimes = []
-            for p in dpath.iterdir():
-                if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl") and p.stat().st_size > 0:
-                    mtimes.append(p.stat().st_mtime)
+            try:
+                for p in dpath.iterdir():
+                    try:
+                        if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".jsonl") and p.stat().st_size > 0:
+                            mtimes.append(p.stat().st_mtime)
+                    except OSError:
+                        saw_unclosed_source_bar = True
+            except OSError:
+                saw_unclosed_source_bar = True
             if mtimes:
                 newest = max(mtimes)
                 age_h = (wall_now_ts - newest) / 3600.0 if newest <= wall_now_ts + 5.0 else 999.0
