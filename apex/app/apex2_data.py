@@ -841,8 +841,72 @@ def investor_tearsheet(root: Optional[Path] = None) -> dict:
         "ledger_last_t": last_t,
         "ledger_head_prefix": head_prefix,
         "fills_chaining_on": fills_on,
-        "anchors": "DigiCert + Sectigo RFC 3161 + Bitcoin OpenTimestamps",
-        "custody": "Self-custodied API wallets (withdrawals disabled on exchange)",
+        **_ledger_anchor_evidence(ledger_dir),
+    }
+
+
+_ANCHOR_RECEIPT_RE = re.compile(r"(\d{6})\.([a-z0-9_]{1,24})\.(tsr|ots)")
+_TSA_NAMES = {"digicert": "DigiCert", "sectigo": "Sectigo"}
+
+
+def _ledger_anchor_evidence(ledger_dir: Path) -> Dict[str, Any]:
+    """Describe timestamp anchoring and custody from on-disk evidence only (pure read, no network).
+
+    Counts RFC 3161 (``NNNNNN.<tsa>.tsr``) and OpenTimestamps (``NNNNNN.<calendar>.ots``) receipt files that
+    ``apex.fund.ledger.stamp`` writes under ``state/ledger/anchors/``. File presence is reported as presence only;
+    cryptographic validity and Bitcoin confirmation are verified offline by ``apex.fund.ledger_verify``. Custody
+    controls (exchange withdrawal permissions) have no on-disk receipt, so they are labelled as a policy target.
+    """
+    anchors_dir = Path(ledger_dir) / "anchors"
+    counts: Dict[str, int] = {"rfc3161_tsr": 0, "opentimestamps_ots": 0}
+    tsa_seen: List[str] = []
+    last_seq: Optional[int] = None
+    try:
+        entries = sorted(anchors_dir.iterdir()) if anchors_dir.is_dir() else []
+    except OSError:
+        entries = []
+    for f in entries[:100_000]:
+        m = _ANCHOR_RECEIPT_RE.fullmatch(f.name)
+        if not m:
+            continue
+        try:
+            if not f.is_file() or f.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        seq, svc, ext = int(m.group(1)), m.group(2), m.group(3)
+        if ext == "tsr":
+            counts["rfc3161_tsr"] += 1
+            label = _TSA_NAMES.get(svc, svc)
+            if label not in tsa_seen:
+                tsa_seen.append(label)
+        else:
+            counts["opentimestamps_ots"] += 1
+        last_seq = seq if last_seq is None else max(last_seq, seq)
+
+    total = counts["rfc3161_tsr"] + counts["opentimestamps_ots"]
+    if total:
+        parts: List[str] = []
+        if counts["rfc3161_tsr"]:
+            parts.append(f"{' + '.join(sorted(tsa_seen))} RFC 3161 ({counts['rfc3161_tsr']} receipts)")
+        if counts["opentimestamps_ots"]:
+            parts.append(f"OpenTimestamps ({counts['opentimestamps_ots']} proofs; Bitcoin confirmation checked by ledger_verify)")
+        anchors_txt = "On-disk receipts: " + " + ".join(parts)
+    else:
+        anchors_txt = (
+            "Policy target: DigiCert + Sectigo RFC 3161 + Bitcoin OpenTimestamps "
+            "(independent on-disk receipt pending)"
+        )
+    return {
+        "anchors": anchors_txt,
+        "anchors_evidence": "ON_DISK_RECEIPTS" if total else "POLICY_TARGET_RECEIPT_PENDING",
+        "anchor_receipts": dict(counts),
+        "anchor_last_seq": last_seq,
+        "custody": (
+            "Policy target: self-custodied API/agent wallets with withdrawals disabled on exchange "
+            "(independent on-disk receipt pending)"
+        ),
+        "custody_evidence": "POLICY_TARGET_RECEIPT_PENDING",
     }
 
 
@@ -1215,6 +1279,203 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
     if total_sleeves_val is None:
         total_sleeves_val = _inum(sum_d.get("total_sleeves_loaded"))
 
+    # ---------------------------------------------------------------- v19.0.0 real on-disk pass-through
+    # Every value below is copied from grand_main_summary.json only after strict validation; absent or
+    # malformed inputs yield None / [] / {} (honest empty state), never a synthesized default.
+    _F_LIM = 1e12
+
+    def _fb(v: Any, nd: int = 4, lim: float = _F_LIM) -> Optional[float]:
+        x = _fnum(v, nd)
+        return x if (x is not None and abs(x) <= lim) else None
+
+    def _dec_nonneg(v: Any) -> Optional[str]:
+        s = _dec_str(v)
+        if s is None:
+            return None
+        try:
+            return s if Decimal(s) >= 0 else None
+        except (InvalidOperation, ValueError):
+            return None
+
+    _date_re = re.compile(r"\d{4}-\d{2}-\d{2}([T ][0-9:.]+Z?)?")
+
+    eq_tail_out: List[Dict[str, Any]] = []
+    eq_raw = fg.get("equity_curve_tail")
+    if isinstance(eq_raw, list):
+        last_date: Optional[str] = None
+        for pt in eq_raw[-2000:]:
+            if not isinstance(pt, dict):
+                continue
+            d_s = _sval(pt.get("date"), 32)
+            nav_s = _dec_nonneg(pt.get("nav_usd"))
+            if d_s is None or nav_s is None or not _date_re.fullmatch(d_s):
+                continue
+            if last_date is not None and d_s <= last_date:
+                continue  # non-monotonic timestamps are dropped (fail-closed timestamp hygiene)
+            last_date = d_s
+            eq_tail_out.append({"date": d_s, "nav_usd": nav_s})
+        eq_tail_out = eq_tail_out[-180:]
+
+    pillars_out: List[Dict[str, Any]] = []
+    pil_raw = fg.get("pillars")
+    pil_items: List[Any] = []
+    if isinstance(pil_raw, dict):
+        pil_items = [(k, v) for k, v in pil_raw.items()]
+    elif isinstance(pil_raw, list):
+        pil_items = [(None, v) for v in pil_raw]
+    for key, pv in pil_items[:64]:
+        if not isinstance(pv, dict):
+            continue
+        pid = _sval(pv.get("pillar_id"), 64) or _sval(pv.get("pillar"), 64) or _sval(key, 64)
+        if pid is None:
+            continue
+        pnl_src = pv.get("pnl_usd") if pv.get("pnl_usd") is not None else pv.get("pnl_contribution_usd")
+        ws_src = pv.get("weight_share") if pv.get("weight_share") is not None else pv.get("avg_weight")
+        pillars_out.append({
+            "pillar_id": pid,
+            "pnl_usd": _dec_str(pnl_src),
+            "weight_share": _fb(ws_src, 4, 1e3),
+            "sleeve_count": _inum(pv.get("sleeve_count")),
+        })
+    pillars_out.sort(key=lambda r: r["pillar_id"])
+
+    waterfall_keys = (
+        "starting_nav_usd", "alpha_pnl_usd", "idle_yield_pnl_usd", "put_payoff_usd", "put_spend_usd",
+        "rebal_cost_usd", "financing_cost_usd", "transfer_cost_usd", "insolvency_writeoff_usd",
+        "net_pnl_usd", "ending_nav_usd", "conservation_residual_usd",
+    )
+    waterfall_out: Dict[str, Any] = {}
+    if fg_a:
+        waterfall_out = {k: _dec_str(fg_a.get(k)) for k in waterfall_keys}
+        waterfall_out["exact_conservation_passed"] = _btrue(fg_a.get("exact_conservation_passed"))
+        waterfall_out["rounding_mode"] = _sval(fg_a.get("rounding_mode"), 32)
+
+    ladder_out: List[Dict[str, Any]] = []
+    ladder_raw = sum_d.get("cost_stress_ladder")
+    if isinstance(ladder_raw, list):
+        for row in ladder_raw[:16]:
+            if not isinstance(row, dict):
+                continue
+            mult = _fb(row.get("cost_mult") if row.get("cost_mult") is not None else row.get("multiplier"), 2, 100.0)
+            if mult is None or mult <= 0:
+                continue
+            dd_src = row.get("max_drawdown_pct") if row.get("max_drawdown_pct") is not None else row.get("max_dd_pct")
+            dd_v = _fb(dd_src, 2, 1e4)
+            ladder_out.append({
+                "multiplier": mult,
+                "cagr_pct": _fb(row.get("cagr_pct"), 2, 1e6),
+                "sharpe": _fb(row.get("sharpe"), 2, 1e3),
+                "max_dd_pct": abs(dd_v) if dd_v is not None else None,
+                "ending_nav_usd": _dec_str(row.get("ending_nav_usd")),
+                "passes_positive_return": _btrue(row.get("passes_positive_return")),
+            })
+        ladder_out.sort(key=lambda r: r["multiplier"])
+
+    cap_src = _as_dict(_as_dict(sum_d.get("aum_capacity_by_venue_mode")).get("ALL_EXCHANGES_SEPARATE_MARGIN"))
+    aum_out: Dict[str, Any] = {}
+    if cap_src:
+        tiers_out: List[Dict[str, Any]] = []
+        tiers_raw = cap_src.get("tiers")
+        if isinstance(tiers_raw, list):
+            for t in tiers_raw[:16]:
+                if not isinstance(t, dict):
+                    continue
+                aum_v = _fb(t.get("aum_usd"), 2, 1e13)
+                if aum_v is None or aum_v <= 0:
+                    continue
+                tiers_out.append({
+                    "aum_usd": aum_v,
+                    "pov_pct": _fb(t.get("pov_pct"), 4, 1e6),
+                    "annual_impact_pct": _fb(t.get("annual_impact_pct"), 3, 1e6),
+                    "net_ann_return_pct": _fb(t.get("net_ann_return_pct"), 2, 1e6),
+                    "net_sharpe": _fb(t.get("net_sharpe"), 3, 1e3),
+                    "est_annual_profit_usd": _fb(t.get("est_annual_profit_usd"), 2, 1e13),
+                })
+        aum_out = {
+            "venue_mode": "ALL_EXCHANGES_SEPARATE_MARGIN",
+            "breakeven_aum_sr1_usd": _fb(cap_src.get("breakeven_aum_sr1_usd"), 2, 1e15),
+            "optimal_profit_aum_usd": _fb(cap_src.get("optimal_profit_aum_usd"), 2, 1e15),
+            "zero_alpha_aum_usd": _fb(cap_src.get("zero_alpha_aum_usd"), 2, 1e15),
+            "tiers": tiers_out,
+        }
+
+    crisis_raw = sum_d.get("seven_crisis_stress")
+    if crisis_raw is None:
+        crisis_raw = fg.get("seven_crisis_stress")
+    crisis_out: Dict[str, Any] = {}
+    crisis_rows_raw: Any = None
+    crisis_d: Dict[str, Any] = {}
+    if isinstance(crisis_raw, dict):
+        crisis_d = crisis_raw
+        crisis_rows_raw = crisis_raw.get("crises")
+    elif isinstance(crisis_raw, list):
+        crisis_rows_raw = crisis_raw
+    if crisis_d or isinstance(crisis_rows_raw, list):
+        rows_out: List[Dict[str, Any]] = []
+        for c in (crisis_rows_raw if isinstance(crisis_rows_raw, list) else [])[:16]:
+            if not isinstance(c, dict):
+                continue
+            cid = _sval(c.get("crisis_id"), 64)
+            if cid is None:
+                continue
+            rows_out.append({
+                "crisis_id": cid,
+                "label": _sval(c.get("label"), 96),
+                "window": _sval(c.get("window"), 32),
+                "evaluation_mode": _sval(c.get("evaluation_mode"), 48),
+                "est_loss_pct": _fb(c.get("est_loss_pct"), 2, 1e4),
+                "insolvency_breach": _btrue(c.get("insolvency_breach")),
+            })
+        crisis_out = {
+            "crises_covered": _inum(crisis_d.get("crises_covered")) if crisis_d else len(rows_out),
+            "all_seven_covered": _btrue(crisis_d.get("all_seven_covered")) if crisis_d else len(rows_out) == 7,
+            "insolvencies_ge_50pct": _inum(crisis_d.get("insolvencies_ge_50pct")) if crisis_d else sum(1 for r in rows_out if r["insolvency_breach"]),
+            "worst_crisis_loss_pct": _fb(crisis_d.get("worst_crisis_loss_pct"), 2, 1e4) if crisis_d else max(
+                (r["est_loss_pct"] for r in rows_out if r["est_loss_pct"] is not None), default=None
+            ),
+            "crises": rows_out,
+        }
+
+    sleeves_out: List[Dict[str, Any]] = []
+    sl_raw = fg.get("sleeves")
+    sl_items: List[Any] = []
+    if isinstance(sl_raw, dict):
+        sl_items = list(sl_raw.items())
+    elif isinstance(sl_raw, list):
+        sl_items = [(None, v) for v in sl_raw]
+    for key, sv in sl_items[:2000]:
+        if not isinstance(sv, dict):
+            continue
+        sid = _sval(sv.get("sleeve_id"), 96) or _sval(sv.get("id"), 96) or _sval(key, 96)
+        if sid is None:
+            continue
+        w_src = sv.get("latest_scaled_weight") if sv.get("latest_scaled_weight") is not None else sv.get("weight")
+        pnl_src = sv.get("pnl_contribution_usd") if sv.get("pnl_contribution_usd") is not None else sv.get("pnl_usd")
+        sh_src = sv.get("standalone_sharpe") if sv.get("standalone_sharpe") is not None else sv.get("sharpe")
+        sleeves_out.append({
+            "sleeve_id": sid,
+            "bucket": _sval(sv.get("pillar"), 64) or _sval(sv.get("bucket"), 64),
+            "status": _sval(sv.get("pruning_status"), 48) or _sval(sv.get("status"), 48),
+            "pnl_usd": _dec_str(pnl_src),
+            "sharpe": _fb(sh_src, 2, 1e3),
+            "weight": _fb(w_src, 4, 1e3),
+        })
+
+    def _sleeve_sort_key(r: Dict[str, Any]) -> Any:
+        try:
+            pnl_v = float(Decimal(r["pnl_usd"])) if r["pnl_usd"] is not None else 0.0
+        except (InvalidOperation, ValueError, OverflowError):
+            pnl_v = 0.0
+        return (-abs(r["weight"] or 0.0), -pnl_v, r["sleeve_id"])
+
+    sleeves_out.sort(key=_sleeve_sort_key)
+    sleeves_out = sleeves_out[:100]
+
+    oos_cagr_pct_val = _fb(pwf.get("oos_cagr_pct"), 2, 1e6)
+    if oos_cagr_pct_val is None:
+        oos_cagr_pct_val = _fnum_scaled(pwf.get("oos_cagr"), 100.0, 2)
+    days_src = dr.get("sim_days") if dr.get("sim_days") is not None else dr.get("days")
+
     out: Dict[str, Any] = {
         "execution_mode": "PAPER_SHADOW_ONLY",
         "live_order_capable": False,
@@ -1247,15 +1508,17 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
             "total_sleeves_loaded": _inum(sum_d.get("total_sleeves_loaded")),
             "date_start": _sval(dr.get("start"), 32),
             "date_end": _sval(dr.get("end"), 32),
-            "days": _inum(dr.get("days")),
+            "days": _inum(days_src),
             "cagr_pct": _fnum_scaled(fg_m.get("cagr"), 100.0, 2),
             "sharpe": _fnum(fg_m.get("sharpe"), 2),
             "max_dd_pct": _fnum_scaled(fg_m.get("max_drawdown"), 100.0, 2, abs_val=True),
             "avg_enb": _fnum(fg_t.get("avg_enb"), 2),
             "ending_nav_usd": _dec_str(fg_a.get("ending_nav_usd")),
             "conservation_residual_usd": _dec_str(fg_a.get("conservation_residual_usd")),
-            "oos_cagr_pct": _fnum_scaled(pwf.get("oos_cagr"), 100.0, 2),
+            "oos_cagr_pct": oos_cagr_pct_val,
             "oos_sharpe": _fnum(pwf.get("oos_sharpe"), 2),
+            "dsr_320": _fnum(fg_m.get("dsr_320"), 4),
+            "cscv_pbo": _fnum(_as_dict(stat_val.get("cscv_pbo")).get("pbo"), 4),
             "w20_cagr_delta_pp": _fnum(ablation.get("cagr_delta_pct_pts"), 2),
             "w20_nav_delta_usd": _dec_str(ablation.get("ending_nav_delta_usd")),
             "hl_only_cagr_pct": _fnum_scaled(hl_only_m.get("cagr"), 100.0, 2),
@@ -1269,10 +1532,18 @@ def _load_grand_main_live_cockpit(base: Path, role: str = "owner") -> Dict[str, 
             "active_diversifiers": _inum(hygiene.get("active_diversifiers")),
             "causally_quarantined_bleeders": _inum(hygiene.get("causally_quarantined_bleeders")),
             "inactive_insufficient_data": _inum(hygiene.get("inactive_insufficient_data")),
+            "causally_standby_marginal": _inum(hygiene.get("causally_standby_marginal")),
         },
         "live_target_sleeves": sep_weights_list[:12],
         "hl_only_target_sleeves": hl_weights_list[:8],
         "venue_split_100k": venue_split_100k,
+        "equity_curve_tail": eq_tail_out,
+        "pillars": pillars_out,
+        "accounting_waterfall": waterfall_out,
+        "cost_stress_ladder": ladder_out,
+        "aum_capacity": aum_out,
+        "seven_crisis_stress": crisis_out,
+        "sleeves_catalog": sleeves_out,
     }
     if is_owner and hl_active_cap is not None:
         out["owner_mainnet_cap_usd"] = hl_active_cap
@@ -1315,17 +1586,22 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
     pm = (pbook or {}).get("metrics") or {}
     spreads = xm.get("spreads") or []
     hl_leaders = xm.get("hl_funding_leaders") or []
-    carry_ann_pct = 0.0
+    carry_ann_pct: Optional[float] = None
+    carry_source: Optional[str] = None
     if spreads and spreads[0].get("ann_spread") is not None:
         try:
             carry_ann_pct = float(spreads[0]["ann_spread"]) * 100.0
+            carry_source = "top cross-venue funding spread (annualized, not book carry)"
         except (TypeError, ValueError):
-            carry_ann_pct = 0.0
+            carry_ann_pct = None
     elif hl_leaders and hl_leaders[0].get("ann") is not None:
         try:
             carry_ann_pct = float(hl_leaders[0]["ann"]) * 100.0
+            carry_source = "top Hyperliquid funding leader (annualized, not book carry)"
         except (TypeError, ValueError):
-            carry_ann_pct = 0.0
+            carry_ann_pct = None
+    if carry_ann_pct is not None and not math.isfinite(carry_ann_pct):
+        carry_ann_pct, carry_source = None, None
 
     halt_state = "OK"
     if (base / "state" / "mainnet" / "FLATTEN").exists():
@@ -1333,17 +1609,6 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
     elif (base / "state" / "mainnet" / "HALT").exists():
         halt_state = "HALT"
 
-    snap = {
-        "gross": 0.0,
-        "net": 0.0,
-        "margin_util_pct": 0.0,
-        "carry_ann_pct": carry_ann_pct,
-        "max_dd_pct": abs(float(pm.get("max_dd") or 0.0)) * 100.0,
-        "sharpe": pm.get("sharpe"),
-        "halt_state": halt_state,
-        "crash_exit_pct": 0.0,
-    }
-    brief = CD.explain_portfolio_plain_english(snap)
     ux = TL.build_terminal_ux_payload(role=norm_role)
     try:
         gm_cockpit = _load_grand_main_live_cockpit(base, role=norm_role)
@@ -1365,7 +1630,24 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
             "live_target_sleeves": [],
             "hl_only_target_sleeves": [],
             "venue_split_100k": [],
+            "equity_curve_tail": [],
+            "pillars": [],
+            "accounting_waterfall": {},
+            "cost_stress_ladder": [],
+            "aum_capacity": {},
+            "seven_crisis_stress": {},
+            "sleeves_catalog": [],
         }
+
+    snap = _cockpit_brief_snapshot(
+        gm_cockpit,
+        pm,
+        carry_ann_pct=carry_ann_pct,
+        carry_source=carry_source,
+        halt_state=halt_state,
+        primary_book=prim if isinstance(prim, str) else None,
+    )
+    brief = CD.explain_portfolio_plain_english(snap)
 
     res = {
         "schema_version": 1,
@@ -1379,12 +1661,77 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
         "grand_main_stack": gm_cockpit,
         "workspaces": ux["workspaces"],
         "default_workspace": ux["default_workspace"],
+        "panel_modes": ux["panel_modes"],
+        "default_mode": ux["default_mode"],
         "glossary": ux["glossary"],
         "alert_types": ux["alert_types"],
     }
     if ttl_s > 0:
         _cache[key] = (now_t, res)
     return res
+
+
+def _cockpit_brief_snapshot(
+    gm_cockpit: Any,
+    port_metrics: Any,
+    *,
+    carry_ann_pct: Optional[float] = None,
+    carry_source: Optional[str] = None,
+    halt_state: str = "OK",
+    primary_book: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Pure builder of the Cockpit Brief input snapshot (no I/O).
+
+    The brief must never contradict the Hero rendered from ``grand_main_stack``: gross leverage and regime come
+    from the same ``forward_tick`` fields the Hero shows. Fields with no measured source (net exposure, account
+    margin) are passed as ``None`` and labelled unmeasured instead of a fabricated ``0.0``. When no book telemetry
+    exists at all, ``book_status = "UNMEASURED"`` and the brief issues no health grade.
+    """
+    gm = gm_cockpit if isinstance(gm_cockpit, dict) else {}
+    ft = gm.get("forward_tick") if isinstance(gm.get("forward_tick"), dict) else {}
+    pmx = port_metrics if isinstance(port_metrics, dict) else {}
+
+    def _fin(v: Any) -> Optional[float]:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        x = float(v)
+        return x if math.isfinite(x) else None
+
+    gross = _fin(ft.get("all_exchanges_gross"))
+    regime = ft.get("regime") if isinstance(ft.get("regime"), str) and ft.get("regime").strip() else None
+    if gross is not None and gm.get("forward_active") is True:
+        book_status = "PAPER_SHADOW_FORWARD"
+        book_label = "Best Stack of Everything (paper shadow forward tick, all exchanges, separate margin)"
+    elif gross is not None and gm.get("summary_present") is True:
+        book_status = "OFFLINE_SUMMARY_PREVIEW"
+        book_label = "Best Stack of Everything (offline verified-study telemetry, no forward tick yet)"
+    else:
+        book_status = "UNMEASURED"
+        book_label = "No active book loaded"
+        gross = None
+        regime = None
+
+    max_dd_raw = _fin(pmx.get("max_dd"))
+    sharpe = _fin(pmx.get("sharpe"))
+    days = pmx.get("days")
+    window_days = int(days) if isinstance(days, int) and not isinstance(days, bool) and days >= 0 else None
+    record_label = f"{primary_book} forward record" if primary_book else None
+    return {
+        "book_status": book_status,
+        "book_label": book_label,
+        "regime": regime,
+        "gross": gross,
+        "net": None,
+        "margin_util_pct": None,
+        "carry_ann_pct": carry_ann_pct,
+        "carry_source": carry_source,
+        "max_dd_pct": abs(max_dd_raw) * 100.0 if max_dd_raw is not None else None,
+        "sharpe": sharpe,
+        "sharpe_window_days": window_days,
+        "record_source": record_label if (max_dd_raw is not None or sharpe is not None) else None,
+        "halt_state": halt_state,
+        "crash_exit_pct": None,
+    }
 
 
 def sim_studio(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
