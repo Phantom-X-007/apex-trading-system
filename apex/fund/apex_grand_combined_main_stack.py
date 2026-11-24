@@ -217,13 +217,20 @@ class _DirectoryWriteGuard:
 def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
     """Replay or discard an interrupted WAL commit under _DirectoryWriteGuard.
 
-    Preserves the WAL record if snapshot replay fails (propagating the error fail-closed)
-    so a subsequent retry after I/O recovery still rolls forward the snapshot cleanly.
+    Strictly parses the WAL and candidate snapshot via RFC-8259 duplicate-key-rejecting JSON
+    and verifies the candidate snapshot matches the durably committed ledger head BEFORE
+    writing ``snapshot_path`` or removing the WAL record (zero state mutation on tampered WAL).
     """
     wal_path = out_dir / ".apex_pending_commit.json"
     if not wal_path.exists():
         return
-    wal = json.loads(wal_path.read_text(encoding="utf-8"))
+    try:
+        wal = loads_strict_json_object(wal_path.read_text(encoding="utf-8"))
+    except Exception as exc_w:
+        raise ValueError(f"FAIL_CLOSED_CORRUPTED_WAL: invalid or duplicate-key WAL JSON ({exc_w})") from exc_w
+    for req_k in ("snapshot_path", "ledger_path", "expected_head_sha256", "snapshot_text"):
+        if req_k not in wal or not isinstance(wal[req_k], str) or not wal[req_k]:
+            raise ValueError(f"FAIL_CLOSED_CORRUPTED_WAL: missing or invalid WAL field '{req_k}'")
     snap_p = Path(wal["snapshot_path"]).resolve()
     ledg_p = Path(wal["ledger_path"]).resolve()
     out_r = out_dir.resolve()
@@ -231,9 +238,34 @@ def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
         raise ValueError("FAIL_CLOSED_WAL_PATH_ESCAPE: pending commit targets outside output directory")
     exp_head = str(wal["expected_head_sha256"])
     snap_text = str(wal["snapshot_text"])
+    try:
+        snap_obj = loads_strict_json_object(snap_text)
+    except Exception as exc_s:
+        raise ValueError(f"FAIL_CLOSED_CORRUPTED_WAL: snapshot_text invalid JSON ({exc_s})") from exc_s
     ver = verify_fn(ledg_p) if ledg_p.exists() else {"valid": False, "head_sha256": ""}
     if ver.get("valid") and str(ver.get("head_sha256")) == exp_head:
-        # Ledger durably committed prior to process crash -> roll forward snapshot to match ledger head!
+        # Verify candidate WAL snapshot cryptographically matches the committed ledger BEFORE overwriting snap_p!
+        if snap_p.name == "grand_main_summary.json":
+            ok_s, err_s = verify_grand_summary_integrity(snap_obj, ledger_path=ledg_p)
+            if not ok_s:
+                raise ValueError(f"FAIL_CLOSED_CORRUPTED_WAL: summary WAL failed integrity verification ({err_s})")
+        elif snap_p.name == "forward_shadow_latest.json":
+            snap_lv = snap_obj.get("ledger_verification")
+            if (
+                not isinstance(snap_lv, Mapping)
+                or str(snap_lv.get("head_sha256") or "") != exp_head
+                or snap_lv.get("entries") != ver.get("entries")
+            ):
+                raise ValueError("FAIL_CLOSED_CORRUPTED_WAL: forward snapshot WAL head/entries mismatch")
+            ledg_lines = [ln for ln in ledg_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            last_ledg = loads_strict_json_object(ledg_lines[-1])
+            exp_snap_sha = last_ledg.get("snapshot_sha256")
+            if exp_snap_sha is not None:
+                body_snap = {k: v for k, v in snap_obj.items() if k != "ledger_verification"}
+                calc_snap_sha = hashlib.sha256(dumps_strict_json(body_snap).encode("utf-8")).hexdigest()
+                if str(exp_snap_sha) != calc_snap_sha:
+                    raise ValueError("FAIL_CLOSED_CORRUPTED_WAL: forward snapshot WAL digest mismatch")
+        # Ledger durably committed prior to process crash -> roll forward verified snapshot to match ledger head!
         # If this fails (e.g. OSError), WAL stays intact on disk for the next recovery attempt!
         _atomic_write_text(snap_p, snap_text)
     # Only delete WAL AFTER verified roll-forward succeeded (or ledger confirmed uncommitted)
@@ -3653,6 +3685,17 @@ def _parse_scalar_ts_utc_close_and_date(
     return close_ns, pd.Timestamp(label_dt.strftime("%Y-%m-%d")), off_grid
 
 
+def _ts_to_exact_floor_ns(ts: Any) -> int:
+    """Convert any int/Decimal/float epoch seconds to exact integer nanoseconds floored (never rounds a cutoff UP)."""
+    from decimal import Decimal as _Dec, ROUND_FLOOR as _RFLOOR
+
+    if isinstance(ts, int) and not isinstance(ts, bool):
+        return int(ts) * 1_000_000_000
+    if isinstance(ts, _Dec):
+        return int((ts * _Dec(1_000_000_000)).to_integral_value(rounding=_RFLOOR))
+    return int((_Dec.from_float(float(ts)) * _Dec(1_000_000_000)).to_integral_value(rounding=_RFLOOR))
+
+
 def _read_closed_daily_parquet_series(
     df: Any,
     col: str,
@@ -3666,7 +3709,7 @@ def _read_closed_daily_parquet_series(
     if n_rows == 0:
         return pd.Series(dtype=float), False
 
-    now_ns: Optional[int] = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
+    now_ns: Optional[int] = _ts_to_exact_floor_ns(now_ts) if now_ts is not None else None
     bar_min_ns: List[Optional[int]] = [None] * n_rows
     bar_max_ns: List[Optional[int]] = [None] * n_rows
     eff_arrival_min_ns: List[Optional[int]] = [None] * n_rows
@@ -3800,25 +3843,30 @@ def _load_live_core_early_nov_sleeves(
                             unclosed_flag[0] = True
                         if len(ser) > 0:
                             s_c = ser if s_c is None else ser.combine_first(s_c).sort_index()
+                    elif "/live/" in str(p).replace("\\", "/").lower() and unclosed_flag is not None:
+                        unclosed_flag[0] = True
                 except Exception:
                     if "/live/" in str(p).replace("\\", "/").lower() and unclosed_flag is not None:
                         unclosed_flag[0] = True
         if s_c is not None and len(s_c) > 0:
             hl_close[coin] = s_c
-        # Real HL funding (strictly validate event timestamps, now_ts cutoff, arrival/received_at bounds, and finite non-bool rates!)
+        # Real HL funding (strictly validate event timestamps, now_ts cutoff, uniqueness, arrival/received_at bounds, and finite non-bool rates!)
         fp = root_p / "data" / "hl" / "live" / "funding" / f"{coin}.parquet"
         if _can_read_parquet(fp, validated_file_bytes):
             try:
                 fdf = _read_parquet_verified(fp, validated_file_bytes)
                 fcol = next((c for c in ("fundingRate", "funding", "rate", "r") if c in fdf.columns), None)
-                if fcol:
+                if fcol is None or len(fdf) == 0:
+                    if unclosed_flag is not None:
+                        unclosed_flag[0] = True
+                else:
                     f_raw_ser = fdf[fcol]
                     if pd.api.types.is_bool_dtype(f_raw_ser):
                         if unclosed_flag is not None:
                             unclosed_flag[0] = True
                     else:
                         n_f = len(fdf)
-                        now_ns_f: Optional[int] = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
+                        now_ns_f: Optional[int] = _ts_to_exact_floor_ns(now_ts) if now_ts is not None else None
                         ev_min_ns: List[Optional[int]] = [None] * n_f
                         ev_max_ns: List[Optional[int]] = [None] * n_f
                         f_arr_min_ns: List[Optional[int]] = [None] * n_f
@@ -3865,6 +3913,7 @@ def _load_live_core_early_nov_sleeves(
                         f_num = pd.to_numeric(f_raw_ser, errors="coerce").to_numpy(dtype=float)
                         kept_f_ns: List[int] = []
                         kept_f_vals: List[float] = []
+                        seen_f_ev_ns: set[int] = set()
                         saw_bad_f = False
                         for i_f in range(n_f):
                             if isinstance(f_raw_list[i_f], bool) or not math.isfinite(f_num[i_f]):
@@ -3874,6 +3923,9 @@ def _load_live_core_early_nov_sleeves(
                                 saw_bad_f = True
                                 continue
                             if ev_min_ns[i_f] != ev_max_ns[i_f]:
+                                saw_bad_f = True
+                                continue
+                            if ev_min_ns[i_f] in seen_f_ev_ns:
                                 saw_bad_f = True
                                 continue
                             if now_ns_f is not None and ev_max_ns[i_f] > now_ns_f:
@@ -3887,6 +3939,7 @@ def _load_live_core_early_nov_sleeves(
                                 ):
                                     saw_bad_f = True
                                     continue
+                            seen_f_ev_ns.add(ev_min_ns[i_f])
                             kept_f_ns.append(ev_min_ns[i_f])
                             kept_f_vals.append(float(f_num[i_f]))
                         if saw_bad_f and unclosed_flag is not None:
@@ -4006,7 +4059,7 @@ def _load_live_core_early_nov_sleeves(
             df_csv: Any, *, tcol_name: str, bar_period_ns: int, price_cols: Sequence[str] = ("close",)
         ) -> Tuple[Any, bool]:
             """Enforce bar close <= now_ts, exact Decimal-ns arrival causality, and finite positive prices on string-read CSV feeds."""
-            now_ns_loc = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
+            now_ns_loc = _ts_to_exact_floor_ns(now_ts) if now_ts is not None else None
             arr_cols = [
                 c for c in df_csv.columns
                 if str(c).strip().lower() in (
@@ -4178,7 +4231,7 @@ def _load_live_core_early_nov_sleeves(
                 return None
             return fv if (math.isfinite(fv) and fv > 0.0) else None
 
-        now_ns_h1 = int(round(now_ts * 1_000_000_000)) if now_ts is not None else None
+        now_ns_h1 = _ts_to_exact_floor_ns(now_ts) if now_ts is not None else None
         asia_legs: Dict[str, pd.Series] = {}
         for fname, sym in (("BTCUSDT_H1.csv", "BTC"), ("ETHUSDT_H1.csv", "ETH"), ("PAXGUSDT_H1.csv", "PAXG")):
             hp = root_p / "data" / fname
@@ -4598,6 +4651,8 @@ def _load_grand_main_real_panel_from_disk_impl(
                     s = _read_closed_daily_parquet(bp, df, col)
                     if len(s) > 0:
                         hl_btc_c = s if hl_btc_c is None else hl_btc_c.combine_first(s).sort_index()
+                elif "/live/" in str(bp).replace("\\", "/").lower():
+                    saw_unclosed_source_bar = True
             except Exception:
                 if "/live/" in str(bp).replace("\\", "/").lower():
                     saw_unclosed_source_bar = True

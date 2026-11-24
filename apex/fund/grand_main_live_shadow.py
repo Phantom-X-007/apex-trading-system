@@ -503,6 +503,14 @@ def _inspect_feed_file_with_bytes_impl(
       (preventing trailing NaN closes from masking stale usable prices!).
     """
     suf = path.suffix.lower()
+    path_parts_l = {part.lower() for part in path.parts}
+    is_funding_feed = ("funding" in path_parts_l) or ("funding" in path.stem.lower())
+    is_premium_feed = "premium" in path_parts_l
+    req_val_fields = (
+        frozenset({"rate", "fundingrate", "funding", "r"})
+        if is_funding_feed
+        else (frozenset({"p", "premium", "rate"}) if is_premium_feed else frozenset({"c", "close"}))
+    )
     row_mins_ns: Dict[int, int] = {}
     row_bar_max_ns: Dict[int, int] = {}
     row_arr_min_ns: Dict[int, int] = {}
@@ -539,8 +547,11 @@ def _inspect_feed_file_with_bytes_impl(
                 row_arr_max_ns[row_idx] = val_ns
         else:
             prev_c = col_prev_ns.get(col_key)
-            if prev_c is not None and val_ns < prev_c:
-                _note_deferred("malformed_feed_file:non_monotonic_timestamps")
+            if prev_c is not None:
+                if val_ns < prev_c:
+                    _note_deferred("malformed_feed_file:non_monotonic_timestamps")
+                elif is_funding_feed and val_ns == prev_c:
+                    _note_deferred("malformed_feed_file:duplicate_funding_timestamp")
             col_prev_ns[col_key] = val_ns
             prev = row_mins_ns.get(row_idx)
             if prev is None or val_ns < prev:
@@ -591,8 +602,11 @@ def _inspect_feed_file_with_bytes_impl(
                 if not isinstance(obj, Mapping):
                     return None, "malformed_feed_file:jsonl_non_object_row", None
                 row_had_bar_ts = False
+                row_had_req_val = False
                 for k, raw_val in obj.items():
                     kl = str(k).strip().lower()
+                    if kl in req_val_fields:
+                        row_had_req_val = True
                     if kl in _MARKET_VALUE_FIELD_NAMES and not _is_finite_market_scalar(
                         raw_val, positive_only=(kl in _MARKET_PRICE_FIELD_NAMES)
                     ):
@@ -612,6 +626,8 @@ def _inspect_feed_file_with_bytes_impl(
                         _record_ts_ns(adj_ns, row_idx=idx_ln, col_key=kl, is_arrival=is_arr, is_off_grid=off_g)
                         if not is_arr:
                             row_had_bar_ts = True
+                if not row_had_req_val:
+                    _note_deferred("malformed_feed_file:missing_required_value_field")
                 if not row_had_bar_ts:
                     return None, "malformed_feed_file:jsonl_row_missing_timestamp", None
         except Exception:
@@ -645,8 +661,12 @@ def _inspect_feed_file_with_bytes_impl(
                     if not raw_row or not any(cell.strip() for cell in raw_row):
                         return None, "malformed_feed_file:csv_empty_header", None
                     headers = [h.strip().lower() for h in raw_row]
+                    if any(not h for h in headers):
+                        return None, "malformed_feed_file:csv_blank_header", None
                     if len(headers) != len(set(headers)):
                         return None, "malformed_feed_file:csv_duplicate_header", None
+                    if not any(h in req_val_fields for h in headers):
+                        _note_deferred("malformed_feed_file:missing_required_value_column")
                     ts_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _TS_FIELD_NAMES]
                     arr_cols = [(idx_c, h) for idx_c, h in enumerate(headers) if h in _ARRIVAL_FIELD_NAMES]
                     val_cols = [
@@ -709,8 +729,11 @@ def _inspect_feed_file_with_bytes_impl(
             df = table.to_pandas()
             if df is None or len(df) == 0:
                 return None, "malformed_feed_file:parquet_empty_rows", None
-            if len(set(df.columns)) != len(df.columns):
+            norm_pq_cols = [str(c).strip().lower() for c in df.columns]
+            if len(set(norm_pq_cols)) != len(norm_pq_cols):
                 return None, "malformed_feed_file:parquet_duplicate_columns", None
+            if not any(c in req_val_fields for c in norm_pq_cols):
+                _note_deferred("malformed_feed_file:missing_required_value_column")
             # Check primary market value columns (reject boolean dtypes/cells; c/close must be finite & > 0; rate/fundingRate/p must be finite)!
             for vcol in df.columns:
                 vcol_l = str(vcol).strip().lower()
@@ -833,12 +856,7 @@ def check_live_data_freshness(
     now_val = float(now_raw)
     if not math.isfinite(now_val) or now_val <= 0.0:
         raise ValueError(f"Invalid now_ts: {now_ts!r}")
-    if isinstance(now_raw, int) and not isinstance(now_raw, bool):
-        now_ns = int(now_raw) * _NS_PER_SEC
-    elif isinstance(now_raw, Decimal) and now_raw.is_finite():
-        now_ns = int(now_raw * Decimal(_NS_PER_SEC))
-    else:
-        now_ns = int(round(now_val * _NS_PER_SEC))
+    now_ns = gm._ts_to_exact_floor_ns(now_raw)
 
     required_dirs = (
         ("hl_live_d1", "data/hl/live/d1"),
