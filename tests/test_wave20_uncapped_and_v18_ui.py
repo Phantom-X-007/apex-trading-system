@@ -844,12 +844,77 @@ def test_codex_r2_strict_infeasible_bounds_relative_live_path_and_arm_disabled(t
         ),
     )
     assert res_freeze["decimal_nav_accounting"]["exact_conservation_passed"] is True
-    # Direct exact Fraction vs quantized preflight parity check for 0.2025 + 5*0.1595
+    # End-to-end simulator regression for 0.2025 + 5*0.1595 (quantized sum == 1_000_000, exact Fraction sum == 1 + 2^-55 > 1):
+    # simulator MUST freeze collateral shares fail-closed instead of raising ValueError, with exact NAV conservation.
     from fractions import Fraction as _F
     bin_floors = {GM.VENUE_BUCKETS[0]: 0.2025, **{vb: 0.1595 for vb in GM.VENUE_BUCKETS[1:]}}
     assert sum((_F(v) for v in bin_floors.values()), _F(0)) > _F(1)
     with pytest.raises(ValueError, match="Infeasible collateral floors"):
         GM._rebalance_venue_collateral_causal({}, {}, skewed, min_required_shares=bin_floors, min_idle_floor=0.0, max_venue_share=0.75)
+
+    n_sim_bars = 72
+    base_dt = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    sim_dates = tuple((base_dt + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n_sim_bars))
+    # Calibrate single-sleeve cap so 6-dp pre-stale weight (1.182520) yields carried_req == 0.203745 on hyperliquid_perp
+    # with 5 other venues at 0.159251: quantized sum == 1_000_000 micro-units, while exact Fraction sum == 1 + 2^-55 > 1!
+    mpg = float(GM.VENUE_SPECS[GM.VENUE_MODE_SEPARATE]["margin_rate_per_gross"])
+    max_gross = float(GM.GRAND_PROFILES["DYNAMIC_RATCHET"]["max_gross_leverage"])
+    unit_cap = (1.18252 + 1e-8) / max_gross
+    idle_fl = 0.159251
+    rets_hl = tuple(None if i == n_sim_bars - 1 else (0.004 if i % 3 != 0 else 0.001) for i in range(n_sim_bars))
+    sl_hl = GM.GrandSleeveSeries(
+        sleeve_id="hl_stale_exact_floor",
+        label="HL Stale Floor Test",
+        engine_id="hl_stale_test",
+        wave_cohort="LIVE_CORE",
+        pillar="LIVE_CORE_EARLY_NOV",
+        hl_only_eligible=True,
+        daily_returns=rets_hl,
+        venue_split=(("hyperliquid_perp", 1.0),),
+    )
+    stale_panel = GM.GrandMarketPanel(
+        dates=sim_dates,
+        sleeves=(sl_hl,),
+        btc_returns=tuple(0.001 for _ in range(n_sim_bars)),
+        source_label="deterministic_stale_floor_fixture",
+    )
+    cfg_bin = GM.GrandMainStackConfig(
+        profile="DYNAMIC_RATCHET",
+        venue_mode=GM.VENUE_MODE_SEPARATE,
+        warmup_days=60,
+        max_single_sleeve_weight=unit_cap,
+        max_cluster_weight=max(0.28, unit_cap),
+        max_pillar_weight=max(0.38, unit_cap),
+        collateral_min_idle_floor=idle_fl,
+        collateral_max_venue_share=0.75,
+        use_svi_put_hedge=False,
+    )
+    pre_panel = GM.GrandMarketPanel(
+        dates=sim_dates[:-1],
+        sleeves=(GM.GrandSleeveSeries(
+            sleeve_id=sl_hl.sleeve_id, label=sl_hl.label, engine_id=sl_hl.engine_id,
+            wave_cohort=sl_hl.wave_cohort, pillar=sl_hl.pillar, hl_only_eligible=True,
+            daily_returns=rets_hl[:-1], venue_split=sl_hl.venue_split,
+        ),),
+        btc_returns=tuple(0.001 for _ in range(n_sim_bars - 1)),
+        source_label="deterministic_stale_floor_fixture",
+    )
+    res_pre = GM.simulate_grand_main_stack(pre_panel, cfg_bin)
+    pw_pre = float(res_pre["portfolio_telemetry"]["latest_scaled_weights"]["hl_stale_exact_floor"])
+    carried_hl = (pw_pre * mpg / (0.80 * 0.999)) * 1.02
+    from decimal import ROUND_CEILING as _RC
+    eff_fl_test = {"hyperliquid_perp": max(idle_fl, carried_hl), **{vb: idle_fl for vb in GM.VENUE_BUCKETS if vb != "hyperliquid_perp"}}
+    # Prove this fixture genuinely hits the exact boundary: quantized sum == 1_000_000 AND exact Fraction sum > 1
+    assert sum(int((Decimal(repr(v)) * 1_000_000).to_integral_value(rounding=_RC)) for v in eff_fl_test.values()) == 1_000_000
+    assert sum((_F(v) for v in eff_fl_test.values()), _F(0)) > _F(1)
+    # Now run through the stale bar: simulator MUST freeze venue shares fail-closed with zero transfer and $0.00 residual
+    res_stale = GM.simulate_grand_main_stack(stale_panel, cfg_bin)
+    assert res_stale["decimal_nav_accounting"]["exact_conservation_passed"] is True
+    assert res_stale["decimal_nav_accounting"]["conservation_residual_usd"] == "0.00"
+    assert (
+        res_stale["portfolio_telemetry"]["latest_venue_collateral_shares"]
+        == res_pre["portfolio_telemetry"]["latest_venue_collateral_shares"]
+    )
 
     # 3. Relative live path denied under empty validated_file_bytes snapshot
     live_dir = tmp_path / "data" / "hl" / "live" / "d1"
