@@ -189,44 +189,71 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
                 return None
     elif suf == ".csv":
         try:
-            raw_text = path.read_bytes().decode("utf-8-sig", errors="replace")
+            raw_text = path.read_bytes().decode("utf-8-sig", errors="replace").replace("\x00", "")
             if not raw_text.strip():
                 return None
+            # Ensure oversized CSV fields (>131,072 chars default) never abort streaming csv.reader mid-file!
+            need_limit = min(2_147_483_647, max(csv.field_size_limit(), len(raw_text) + 1024))
+            if need_limit > csv.field_size_limit():
+                csv.field_size_limit(need_limit)
             # Stream full text directly into csv.reader (RFC-4180 compliant for multiline quoted fields!)
             reader = csv.reader(io.StringIO(raw_text, newline=""))
             headers: Optional[List[str]] = None
             ts_cols: List[Tuple[int, str]] = []
             row_idx = 0
-            for raw_row in reader:
-                if not raw_row or not any(cell.strip() for cell in raw_row):
-                    continue
-                if headers is None:
-                    headers = [h.lstrip("\ufeff").strip().lower() for h in raw_row]
-                    ts_cols = [
-                        (idx_c, h)
-                        for idx_c, h in enumerate(headers)
-                        if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
-                    ]
-                    continue
-                vals = [v.strip() for v in raw_row]
-                if ts_cols:
-                    for idx_c, h in ts_cols:
-                        if idx_c < len(vals):
+            try:
+                for raw_row in reader:
+                    if not raw_row or not any(cell.strip() for cell in raw_row):
+                        continue
+                    if headers is None:
+                        headers = [h.lstrip("\ufeff").strip().lower() for h in raw_row]
+                        ts_cols = [
+                            (idx_c, h)
+                            for idx_c, h in enumerate(headers)
+                            if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms")
+                        ]
+                        continue
+                    vals = [v.strip() for v in raw_row]
+                    if ts_cols:
+                        for idx_c, h in ts_cols:
+                            if idx_c < len(vals):
+                                try:
+                                    parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h.lower()))
+                                    if parsed_ts is not None:
+                                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
+                                except Exception:
+                                    continue
+                    elif len(vals) > 0:
+                        h0 = headers[0] if headers else ""
+                        try:
+                            parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0.lower()))
+                            if parsed_ts is not None:
+                                _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
+                        except Exception:
+                            continue
+                    row_idx += 1
+            except csv.Error:
+                # If malformed quoting still raises csv.Error mid-stream, fall back to scanning every physical line
+                # so later unclosed timestamps can NEVER be hidden by an earlier syntax error!
+                for fb_i, fb_ln in enumerate(raw_text.splitlines()):
+                    fb_vals = [v.strip().strip('"') for v in fb_ln.split(",")]
+                    if ts_cols:
+                        for idx_c, h in ts_cols:
+                            if idx_c < len(fb_vals):
+                                try:
+                                    parsed_ts = _parse_iso_or_epoch_ts(fb_vals[idx_c], is_explicit_close=("close" in h.lower()))
+                                    if parsed_ts is not None:
+                                        _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=fb_vals[idx_c]), row_idx=row_idx + fb_i)
+                                except Exception:
+                                    continue
+                    else:
+                        for cell in fb_vals:
                             try:
-                                parsed_ts = _parse_iso_or_epoch_ts(vals[idx_c], is_explicit_close=("close" in h.lower()))
+                                parsed_ts = _parse_iso_or_epoch_ts(cell)
                                 if parsed_ts is not None:
-                                    _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h, raw_str=vals[idx_c]), row_idx=row_idx)
+                                    _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name="", raw_str=cell), row_idx=row_idx + fb_i)
                             except Exception:
                                 continue
-                elif len(vals) > 0:
-                    h0 = headers[0] if headers else ""
-                    try:
-                        parsed_ts = _parse_iso_or_epoch_ts(vals[0], is_explicit_close=("close" in h0.lower()))
-                        if parsed_ts is not None:
-                            _record_ts(_adjust_open_labelled_bar_close(parsed_ts, path=path, col_name=h0, raw_str=vals[0]), row_idx=row_idx)
-                    except Exception:
-                        continue
-                row_idx += 1
         except Exception:
             if not row_mins or all_max_ts is None:
                 return None
