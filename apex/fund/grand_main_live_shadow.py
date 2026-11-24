@@ -125,10 +125,60 @@ _CORE_CONSUMED_STEMS = frozenset(
 )
 
 
+def _exact_int_on_utc_grid(iv: int, *, period_s: int) -> bool:
+    """Arbitrary-precision integer UTC grid alignment check (zero float64 nanosecond precision loss!)."""
+    if iv >= 10**17:
+        return (iv % (period_s * 1_000_000_000)) == 0
+    if iv >= 10**14:
+        return (iv % (period_s * 1_000_000)) == 0
+    if iv >= 10**11:
+        return (iv % (period_s * 1_000)) == 0
+    return (iv % period_s) == 0
+
+
+def _iso_has_nonzero_subsec(s: str) -> bool:
+    if "." not in s:
+        return False
+    frac = s.split(".", 1)[1]
+    digits = []
+    for ch in frac:
+        if ch.isdigit():
+            digits.append(ch)
+        else:
+            break
+    return any(ch != "0" for ch in digits)
+
+
+def _is_raw_val_exact_on_grid(raw_val: Any, parsed_ts: float, *, cadence: str) -> bool:
+    period_s = 3_600 if cadence == "hourly" else 86_400
+    if raw_val is not None and not isinstance(raw_val, bool):
+        if isinstance(raw_val, numbers.Integral):
+            return _exact_int_on_utc_grid(int(raw_val), period_s=period_s)
+        if hasattr(raw_val, "timestamp"):
+            ns_part = int(getattr(raw_val, "nanosecond", 0) or 0)
+            us_part = int(getattr(raw_val, "microsecond", 0) or 0)
+            if ns_part != 0 or us_part != 0:
+                return False
+        elif isinstance(raw_val, str):
+            sv = raw_val.strip()
+            if sv.isdigit():
+                return _exact_int_on_utc_grid(int(sv), period_s=period_s)
+            if _iso_has_nonzero_subsec(sv):
+                return False
+    dt_c = datetime.fromtimestamp(parsed_ts, tz=timezone.utc)
+    if cadence == "hourly":
+        return dt_c.minute == 0 and dt_c.second == 0 and dt_c.microsecond == 0
+    return dt_c.hour == 0 and dt_c.minute == 0 and dt_c.second == 0 and dt_c.microsecond == 0
+
+
 def _classify_feed_cadence(path: Path, col_name: str = "") -> str:
-    """Classify a feed file+column into 'instant', 'funding', 'hourly', or 'daily'."""
+    """Classify a feed file+column into 'instant', 'funding', 'hourly', or 'daily'.
+
+    Explicit close columns (``bar_close_ts_ms``) retain the file's candle cadence so off-grid
+    close timestamps (e.g. ``2026-11-23T01:00:00Z`` on a daily bar) are rejected fail-closed!
+    """
     col_l = col_name.lower()
-    if ("close" in col_l) or (col_l in _ARRIVAL_FIELD_NAMES):
+    if col_l in _ARRIVAL_FIELD_NAMES:
         return "instant"
     pnorm = str(path).replace("\\", "/").lower()
     stem_l = path.stem.lower()
@@ -142,6 +192,7 @@ def _classify_feed_cadence(path: Path, col_name: str = "") -> str:
         or "-h1" in stem_l
         or stem_l.endswith("h1")
         or "/live_hl/" in pnorm
+        or "/live/premium/" in pnorm
     ):
         return "hourly"
     if (
@@ -159,33 +210,42 @@ def _classify_feed_cadence(path: Path, col_name: str = "") -> str:
 
 
 def _adjust_open_labelled_bar_close_with_grid(
-    parsed_ts: float, *, path: Path, col_name: str = "", raw_str: str = ""
+    parsed_ts: float,
+    *,
+    path: Path,
+    col_name: str = "",
+    raw_str: str = "",
+    raw_val: Any = None,
 ) -> Tuple[float, bool]:
     """Return ``(bar_close_ts_utc, is_off_grid)`` applying exact source cadence (hourly +1h, daily +24h).
 
-    NEVER shifts explicit close-timestamp or arrival-timestamp columns (``bar_close_ts_ms``, ``arrival_ts_ms``).
-    Flags off-grid timestamps on UTC daily/hourly candle sources so non-midnight daily opens fail closed.
+    Explicit close columns (``bar_close_ts_ms``) are NOT shifted, but ARE strictly grid-validated
+    down to single-nanosecond integer precision. Arrival columns are never shifted or grid-constrained.
     """
     cadence = _classify_feed_cadence(path, col_name=col_name)
     if cadence in ("instant", "funding"):
         return parsed_ts, False
+    is_explicit_close = "close" in col_name.lower()
     raw_v = raw_str.strip()
     is_date_only = (len(raw_v) == 10 and raw_v[4] == "-" and raw_v[7] == "-")
     if is_date_only:
-        return parsed_ts, False  # _parse_iso_or_epoch_ts already shifted YYYY-MM-DD by +86400s
+        return parsed_ts, False  # _parse_iso_or_epoch_ts already aligned YYYY-MM-DD to UTC midnight
     try:
         dt_c = datetime.fromtimestamp(parsed_ts, tz=timezone.utc)
+        on_grid = _is_raw_val_exact_on_grid(
+            raw_val if raw_val is not None else (raw_v or None), parsed_ts, cadence=cadence
+        )
     except (OverflowError, OSError, ValueError):
         # Preserve extreme/out-of-range future epoch (e.g. 1e100) without aborting file scan!
         return parsed_ts, False
+    if is_explicit_close:
+        return parsed_ts, (not on_grid)
     if cadence == "hourly":
-        on_grid = (dt_c.minute == 0 and dt_c.second == 0 and dt_c.microsecond == 0)
         return parsed_ts + 3_600.0, (not on_grid)
     # cadence == "daily"
-    on_grid = (dt_c.hour == 0 and dt_c.minute == 0 and dt_c.second == 0 and dt_c.microsecond == 0)
     if on_grid:
         return parsed_ts + 86_400.0, False
-    # Off-grid intraday timestamp on a UTC daily bar cannot close before UTC day end AND flags off-grid!
+    # Off-grid intraday/subsecond timestamp on a UTC daily bar cannot close before UTC day end AND flags off-grid!
     day_start = datetime(dt_c.year, dt_c.month, dt_c.day, tzinfo=timezone.utc).timestamp()
     return day_start + 86_400.0, True
 
@@ -269,6 +329,8 @@ def _inspect_feed_file_with_bytes(
     """
     suf = path.suffix.lower()
     row_mins: Dict[int, float] = {}
+    row_bar_max: Dict[int, float] = {}
+    row_arr_max: Dict[int, float] = {}
     all_max_ts: Optional[float] = None
     col_prev_ts: Dict[str, float] = {}
     deferred_err: Optional[str] = None
@@ -291,7 +353,11 @@ def _inspect_feed_file_with_bytes(
             all_max_ts = val_ts
         if is_off_grid:
             _note_deferred("malformed_feed_file:off_grid_candle_timestamp")
-        if not is_arrival:
+        if is_arrival:
+            prev_a = row_arr_max.get(row_idx)
+            if prev_a is None or val_ts > prev_a:
+                row_arr_max[row_idx] = val_ts
+        else:
             prev_c = col_prev_ts.get(col_key)
             if prev_c is not None and val_ts < prev_c:
                 _note_deferred("malformed_feed_file:non_monotonic_timestamps")
@@ -299,6 +365,9 @@ def _inspect_feed_file_with_bytes(
             prev = row_mins.get(row_idx)
             if prev is None or val_ts < prev:
                 row_mins[row_idx] = val_ts
+            prev_b = row_bar_max.get(row_idx)
+            if prev_b is None or val_ts > prev_b:
+                row_bar_max[row_idx] = val_ts
 
     if suf not in (".jsonl", ".csv", ".parquet"):
         return None, None, None
@@ -356,7 +425,7 @@ def _inspect_feed_file_with_bytes(
                         if parsed is None:
                             return None, "malformed_feed_file:jsonl_invalid_timestamp", None
                         adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                            parsed, path=path, col_name=kl, raw_str=str(raw_val)
+                            parsed, path=path, col_name=kl, raw_str=str(raw_val), raw_val=raw_val
                         )
                         _record_ts(adj_ts, row_idx=idx_ln, col_key=kl, is_arrival=is_arr, is_off_grid=off_g)
                         if not is_arr:
@@ -455,24 +524,26 @@ def _inspect_feed_file_with_bytes(
                 idx_list = df.index.tolist()
                 for r_i, iv in enumerate(idx_list):
                     if iv is None or pd.isna(iv):
+                        _note_deferred("malformed_feed_file:parquet_null_index_timestamp")
                         continue
                     if hasattr(iv, "timestamp"):
                         ts_pd = pd.Timestamp(iv)
                         if pd.isna(ts_pd):
+                            _note_deferred("malformed_feed_file:parquet_null_index_timestamp")
                             continue
                         if ts_pd.tzinfo is None:
                             ts_pd = ts_pd.tz_localize("UTC")
                         else:
                             ts_pd = ts_pd.tz_convert("UTC")
                         adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                            float(ts_pd.timestamp()), path=path, col_name="index"
+                            float(ts_pd.timestamp()), path=path, col_name="index", raw_val=ts_pd
                         )
                         _record_ts(adj_ts, row_idx=r_i, col_key="index", is_off_grid=off_g)
                     else:
                         parsed = _parse_iso_or_epoch_ts(iv)
                         if parsed is not None:
                             adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                                parsed, path=path, col_name="index", raw_str=str(iv)
+                                parsed, path=path, col_name="index", raw_str=str(iv), raw_val=iv
                             )
                             _record_ts(adj_ts, row_idx=r_i, col_key="index", is_off_grid=off_g)
             for col in df.columns:
@@ -496,7 +567,7 @@ def _inspect_feed_file_with_bytes(
                                 else:
                                     ts_pd = ts_pd.tz_convert("UTC")
                                 adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                                    float(ts_pd.timestamp()), path=path, col_name=col_l
+                                    float(ts_pd.timestamp()), path=path, col_name=col_l, raw_val=ts_pd
                                 )
                                 _record_ts(adj_ts, row_idx=r_i, col_key=col_l, is_arrival=is_arr, is_off_grid=off_g)
                             else:
@@ -504,7 +575,7 @@ def _inspect_feed_file_with_bytes(
                                 if parsed is None:
                                     return None, "malformed_feed_file:parquet_invalid_timestamp", None
                                 adj_ts, off_g = _adjust_open_labelled_bar_close_with_grid(
-                                    parsed, path=path, col_name=col_l, raw_str=str(val)
+                                    parsed, path=path, col_name=col_l, raw_str=str(val), raw_val=val
                                 )
                                 _record_ts(adj_ts, row_idx=r_i, col_key=col_l, is_arrival=is_arr, is_off_grid=off_g)
                         except Exception:
@@ -514,6 +585,11 @@ def _inspect_feed_file_with_bytes(
                 _note_deferred("malformed_feed_file:parquet_row_missing_timestamp")
         except Exception:
             return None, "malformed_feed_file:parquet_read_or_checksum_error", None
+    # HIGH #5: Any row whose arrival_ts > bar_close_ts (late arrival / backfill) fails closed so prior returns can never be rewritten!
+    for r_i, arr_ts in row_arr_max.items():
+        bar_c = row_bar_max.get(r_i)
+        if bar_c is not None and arr_ts > bar_c:
+            _note_deferred("malformed_feed_file:late_arrival_after_bar_close")
     if not row_mins or all_max_ts is None:
         return None, "malformed_feed_file:no_valid_timestamps", None
     latest_valid_row_min = row_mins[max(row_mins.keys())]
@@ -561,6 +637,7 @@ def check_live_data_freshness(
         ("hl_live_funding", "data/hl/live/funding"),
     )
     optional_dirs = (
+        ("hl_live_premium", "data/hl/live/premium"),
         ("live_hl_1h", "data/live_hl"),
         ("etf_live", "data/etf_live"),
     )
@@ -612,9 +689,9 @@ def check_live_data_freshness(
                     break
                 if _snapshot_out is not None and raw_b is not None:
                     _snapshot_out[ip.resolve()] = raw_b
-                # Consumed core files (BTC/ETH/SOL/... in required dirs) MUST satisfy freshness independently
-                # so a stale BTC.parquet (49h) can NEVER borrow freshness from an unrelated newer SOL.csv!
-                if is_req and ip.stem.upper() in _CORE_CONSUMED_STEMS and ib is not None:
+                # EVERY file in required live directories (BTC, ATOM, SOL, etc.) MUST satisfy freshness independently
+                # so no consumed Top-150 or core file can ever borrow freshness from another newer file!
+                if is_req and ib is not None:
                     c_mtime_h = max(0.0, (now_val - file_mtime) / 3600.0)
                     c_bar_h = max(0.0, (now_val - ib[0]) / 3600.0)
                     c_eff_h = max(c_mtime_h, c_bar_h)
@@ -779,15 +856,19 @@ def run_grand_main_forward_tick(
             "all_exchanges_target_weights": {},
         }
 
+    # HIGH #2: Disk-backed ticks (panel is None) ALWAYS enforce full live freshness, completeness,
+    # closed-bar, and integrity validation AND capture immutable validated bytes (NEVER publishing
+    # stale/missing live inputs even when enforce_freshness=False!).
     validated_snapshot: Dict[Path, bytes] = {}
-    if enforce_freshness:
+    need_disk_scan = bool(enforce_freshness or panel is None)
+    if need_disk_scan:
         try:
             fresh = check_live_data_freshness(root_p, now_ts=now_val, _snapshot_out=validated_snapshot)
         except TypeError:
             fresh = check_live_data_freshness(root_p, now_ts=now_val)
     else:
         fresh = {"passed": True, "reasons": [], "skipped": True}
-    if enforce_freshness and not fresh["passed"]:
+    if need_disk_scan and not fresh["passed"]:
         return {
             "schema_version": SCHEMA_VERSION,
             "engine_id": ENGINE_ID,
@@ -802,33 +883,6 @@ def run_grand_main_forward_tick(
             "hl_only_target_weights": {},
             "all_exchanges_target_weights": {},
         }
-
-    # HIGH #1: On disk-backed ticks (panel is None), ALWAYS scan live feed dirs for unclosed/future/malformed bars
-    # AND capture the exact immutable validated bytes snapshot EVEN when enforce_freshness=False!
-    if panel is None and not enforce_freshness:
-        try:
-            unclosed_scan = check_live_data_freshness(root_p, now_ts=now_val, _snapshot_out=validated_snapshot)
-        except TypeError:
-            unclosed_scan = check_live_data_freshness(root_p, now_ts=now_val)
-        future_reasons = [
-            r for r in (unclosed_scan.get("reasons") or [])
-            if "future_bar_skew" in r or "future_skew" in r or "malformed_feed_file" in r
-        ]
-        if future_reasons:
-            return {
-                "schema_version": SCHEMA_VERSION,
-                "engine_id": ENGINE_ID,
-                "execution_mode": EXECUTION_MODE,
-                "live_order_capable": LIVE_ORDER_CAPABLE,
-                "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
-                "status": "FAIL_CLOSED_STALE_OR_MISSING_DATA",
-                "enabled": enabled,
-                "wrote_files": False,
-                "as_of_utc": as_of_utc,
-                "freshness": {**unclosed_scan, "unclosed_disk_feed_reasons": future_reasons},
-                "hl_only_target_weights": {},
-                "all_exchanges_target_weights": {},
-            }
 
     if panel is not None:
         use_panel = panel
@@ -1180,6 +1234,27 @@ def run_grand_main_forward_tick(
                 seq = int(pre_ver["entries"])
                 prev_hash = str(pre_ver["head_sha256"])
 
+            # HIGH #6: Verify existing snapshot head matches the ledger head (detects truncated or deleted ledger!)
+            had_latest = latest_path.exists()
+            prev_latest_text = latest_path.read_text(encoding="utf-8") if had_latest else None
+            if had_latest and prev_latest_text is not None:
+                if not had_ledger:
+                    raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: forward ledger missing while snapshot exists")
+                try:
+                    existing_snap = json.loads(prev_latest_text)
+                except Exception as exc_s:
+                    raise ValueError(f"FAIL_CLOSED_CORRUPTED_LEDGER: existing snapshot invalid JSON ({exc_s})") from exc_s
+                snap_lv = existing_snap.get("ledger_verification") if isinstance(existing_snap, Mapping) else None
+                if not isinstance(snap_lv, Mapping):
+                    raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: existing snapshot missing ledger_verification")
+                snap_head = str(snap_lv.get("head_sha256") or "")
+                snap_entries = snap_lv.get("entries")
+                if snap_head != prev_hash or snap_entries != seq:
+                    raise ValueError(
+                        f"FAIL_CLOSED_CORRUPTED_LEDGER: ledger truncation or head mismatch "
+                        f"(snapshot={snap_entries}:{snap_head[:12]} vs ledger={seq}:{prev_hash[:12]})"
+                    )
+
             body = {
                 "seq": seq,
                 "prev_sha256": prev_hash,
@@ -1200,8 +1275,6 @@ def run_grand_main_forward_tick(
             entry["entry_sha256"] = hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
 
             # Crash-safe WAL two-phase commit: WAL intent -> Ledger FIRST -> Snapshot SECOND -> clear WAL!
-            had_latest = latest_path.exists()
-            prev_latest_text = latest_path.read_text(encoding="utf-8") if had_latest else None
             new_ledger_text = prev_ledger_text + _dumps(entry) + "\n"
             record["wrote_files"] = True
             record["ledger_verification"] = {

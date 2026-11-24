@@ -2218,17 +2218,39 @@ def load_fresh_multi_asset_panel_from_disk(
     start_date: str = "2024-01-01",
     max_crypto_markets: int = 42,
     now_epoch: Optional[float] = None,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
 ) -> SpecialistMatrixPanel:
     """Load fresh real-PC multi-asset daily panel overlaying LIVE ``data/hl/live/d1`` &
     ``data/hl/live/funding`` on top of ``data/hl/d1`` (eliminating the 19-day stale gap!)
     plus LIVE ``data/etf_live/*_D1.csv`` right up to the latest closed UTC day.
     """
+    import io
     import pandas as pd  # Lazy import strictly isolated inside disk loader
 
     root_p = Path(root).resolve()
     now_ts = float(now_epoch if now_epoch is not None else time.time())
     now_utc_naive = pd.Timestamp(now_ts, unit="s")
     start_ts = pd.Timestamp(start_date)
+
+    def _has_live_file(fp: Path) -> bool:
+        if validated_file_bytes is not None:
+            return (fp.resolve() in validated_file_bytes) or (fp in validated_file_bytes)
+        return fp.is_file()
+
+    def _read_live_pq(fp: Path) -> Any:
+        if validated_file_bytes is not None:
+            from apex.fund import unified_real_tape_stack as _urts_snap
+            return _urts_snap._read_pq_verified_or_snapshot(fp, validated_file_bytes)
+        return pd.read_parquet(fp)
+
+    def _read_live_csv(fp: Path) -> Any:
+        if validated_file_bytes is not None:
+            raw = validated_file_bytes.get(fp.resolve())
+            if raw is None:
+                raw = validated_file_bytes.get(fp)
+            if raw is not None:
+                return pd.read_csv(io.BytesIO(raw))
+        return pd.read_csv(fp)
 
     def _apply_arrival_and_closed_bar_cutoff(df_in: Any, bar_dur: Any) -> Any:
         out = df_in.copy()
@@ -2275,17 +2297,20 @@ def load_fresh_multi_asset_panel_from_disk(
             break
         hist_p = hl_d1_dir / f"{sym}.parquet"
         live_p = hl_live_d1_dir / f"{sym}.parquet"
-        if not hist_p.is_file() and not live_p.is_file():
+        if not hist_p.is_file() and not _has_live_file(live_p):
             continue
 
         dfs = []
         src_parts = []
         newest_mt = 0.0
-        for fp, tag in ((hist_p, "hl/d1"), (live_p, "hl/live/d1")):
-            if not fp.is_file():
+        for fp, tag, is_lv in ((hist_p, "hl/d1", False), (live_p, "hl/live/d1", True)):
+            if is_lv:
+                if not _has_live_file(fp):
+                    continue
+            elif not fp.is_file():
                 continue
             try:
-                df = pd.read_parquet(fp)
+                df = _read_live_pq(fp) if is_lv else pd.read_parquet(fp)
             except Exception:
                 continue
             if df is None or len(df) == 0:
@@ -2339,9 +2364,9 @@ def load_fresh_multi_asset_panel_from_disk(
             except Exception:
                 pass
         lf_p = hl_live_fund_dir / f"{sym}.parquet"
-        if lf_p.is_file():
+        if _has_live_file(lf_p):
             try:
-                lf = pd.read_parquet(lf_p)
+                lf = _read_live_pq(lf_p)
                 if "rate" in lf.columns and len(lf) > 0:
                     fidx = pd.to_datetime(lf.index)
                     if fidx.tz is not None:
@@ -2372,44 +2397,53 @@ def load_fresh_multi_asset_panel_from_disk(
 
     # 2. Load LIVE Macro ETFs / Metals / FX / Energy from data/etf_live/*_D1.csv
     etf_live_dir = root_p / "data" / "etf_live"
-    if etf_live_dir.is_dir():
-        for csv_p in sorted(etf_live_dir.glob("*_D1.csv")):
-            sym = csv_p.stem.replace("_D1", "").upper()
-            try:
-                df = pd.read_csv(csv_p)
-            except Exception:
-                continue
-            if len(df) < 160 or "close" not in df.columns:
-                continue
-            tcol = "time" if "time" in df.columns else df.columns[0]
-            idx = pd.to_datetime(df[tcol], errors="coerce")
-            df_c = df.copy()
-            df_c.index = idx
-            df_c = df_c[df_c.index.notna()]
-            if df_c.index.tz is not None:
-                df_c.index = df_c.index.tz_convert("UTC").tz_localize(None)
-            df_c.index = df_c.index.floor("D")
-            df_c = _apply_arrival_and_closed_bar_cutoff(df_c, pd.Timedelta(days=1))
-            if len(df_c) < 160:
-                continue
-            sub = pd.DataFrame({
-                "c": pd.to_numeric(df_c["close"], errors="coerce").values,
-                "h": pd.to_numeric(df_c["high"] if "high" in df_c.columns else df_c["close"], errors="coerce").values,
-                "l": pd.to_numeric(df_c["low"] if "low" in df_c.columns else df_c["close"], errors="coerce").values,
-                "v": pd.to_numeric(df_c["volume"] if "volume" in df_c.columns else 0.0, errors="coerce").fillna(0.0).values,
-                "f": 0.0,
-            }, index=df_c.index).dropna(subset=["c"])
-            sub = sub[~sub.index.duplicated(keep="last")].sort_index()
-            sub = sub[sub.index >= start_ts]
-            if len(sub) < 160:
-                continue
-            try:
-                age_h = _safe_file_age_hours(csv_p.stat().st_mtime)
-            except OSError:
-                age_h = 999.0
-            cl = classify_market_cluster(sym)
-            vp = venue_cost_profile_for_market(sym, cl)
-            raw_frames[sym] = (sub, cl, vp, False, age_h, "etf_live")
+    if validated_file_bytes is not None:
+        etf_res = etf_live_dir.resolve()
+        etf_csv_paths = sorted(
+            [p for p in validated_file_bytes.keys() if p.parent.resolve() == etf_res and p.name.endswith("_D1.csv")],
+            key=lambda p: p.name,
+        )
+    elif etf_live_dir.is_dir():
+        etf_csv_paths = sorted(etf_live_dir.glob("*_D1.csv"))
+    else:
+        etf_csv_paths = []
+    for csv_p in etf_csv_paths:
+        sym = csv_p.stem.replace("_D1", "").upper()
+        try:
+            df = _read_live_csv(csv_p)
+        except Exception:
+            continue
+        if len(df) < 160 or "close" not in df.columns:
+            continue
+        tcol = "time" if "time" in df.columns else df.columns[0]
+        idx = pd.to_datetime(df[tcol], errors="coerce")
+        df_c = df.copy()
+        df_c.index = idx
+        df_c = df_c[df_c.index.notna()]
+        if df_c.index.tz is not None:
+            df_c.index = df_c.index.tz_convert("UTC").tz_localize(None)
+        df_c.index = df_c.index.floor("D")
+        df_c = _apply_arrival_and_closed_bar_cutoff(df_c, pd.Timedelta(days=1))
+        if len(df_c) < 160:
+            continue
+        sub = pd.DataFrame({
+            "c": pd.to_numeric(df_c["close"], errors="coerce").values,
+            "h": pd.to_numeric(df_c["high"] if "high" in df_c.columns else df_c["close"], errors="coerce").values,
+            "l": pd.to_numeric(df_c["low"] if "low" in df_c.columns else df_c["close"], errors="coerce").values,
+            "v": pd.to_numeric(df_c["volume"] if "volume" in df_c.columns else 0.0, errors="coerce").fillna(0.0).values,
+            "f": 0.0,
+        }, index=df_c.index).dropna(subset=["c"])
+        sub = sub[~sub.index.duplicated(keep="last")].sort_index()
+        sub = sub[sub.index >= start_ts]
+        if len(sub) < 160:
+            continue
+        try:
+            age_h = _safe_file_age_hours(csv_p.stat().st_mtime)
+        except OSError:
+            age_h = 0.0 if validated_file_bytes is not None else 999.0
+        cl = classify_market_cluster(sym)
+        vp = venue_cost_profile_for_market(sym, cl)
+        raw_frames[sym] = (sub, cl, vp, False, age_h, "etf_live")
 
     if not raw_frames:
         raise FileNotFoundError(f"No valid real-PC multi-asset series found under {root_p / 'data'}")

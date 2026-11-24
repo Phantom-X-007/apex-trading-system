@@ -2992,6 +2992,73 @@ def _norm_coin_symbol(raw_name: str) -> str:
     return s
 
 
+def _read_pq_verified_or_snapshot(
+    path: Path,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+) -> Any:
+    """Read Parquet from immutable validated bytes when supplied (zero TOCTOU), verifying CRC32 page checksums."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    raw_bytes: Optional[bytes] = None
+    if validated_file_bytes is not None:
+        raw_bytes = validated_file_bytes.get(path.resolve())
+        if raw_bytes is None:
+            raw_bytes = validated_file_bytes.get(path)
+    if raw_bytes is None:
+        raw_bytes = path.read_bytes()
+    if len(raw_bytes) < 12 or raw_bytes[:4] != b"PAR1" or raw_bytes[-4:] != b"PAR1":
+        raise ValueError(f"parquet_bad_magic:{path.name}")
+    pf = pq.ParquetFile(pa.BufferReader(raw_bytes), page_checksum_verification=True)
+    try:
+        table = pf.read()
+    finally:
+        pf.close()
+    return table.to_pandas()
+
+
+def _iter_dir_parquets_or_snapshot(
+    dir_path: Path,
+    *,
+    is_live: bool,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
+) -> List[Path]:
+    """Return sorted Parquet paths, strictly bounded to validated_file_bytes for live dirs when provided."""
+    if is_live and validated_file_bytes is not None:
+        d_res = dir_path.resolve()
+        matched = [
+            p for p in validated_file_bytes.keys()
+            if p.suffix.lower() == ".parquet" and p.parent.resolve() == d_res
+        ]
+        return sorted(matched, key=lambda p: p.name)
+    if not dir_path.exists():
+        return []
+    return sorted(dir_path.glob("*.parquet"))
+
+
+def _normalize_daily_parquet_index(df: Any) -> Any:
+    """Resolve daily UTC DatetimeIndex from df.index or explicit open_time/bar_close_ts_ms columns."""
+    import pandas as pd
+
+    if not isinstance(df.index, pd.RangeIndex):
+        idx = pd.to_datetime(df.index, utc=True)
+        return idx.tz_localize(None).normalize()
+    for col in ("bar_close_ts_ms", "open_time", "timestamp", "time", "date", "ts"):
+        if col in df.columns:
+            ser = df[col]
+            if pd.api.types.is_numeric_dtype(ser):
+                mx = float(ser.dropna().max()) if len(ser.dropna()) else 0.0
+                unit = "ns" if mx >= 1e17 else ("us" if mx >= 1e14 else ("ms" if mx >= 1e11 else "s"))
+                ts = pd.to_datetime(ser, unit=unit, utc=True)
+            else:
+                ts = pd.to_datetime(ser, utc=True)
+            if "close" in col.lower():
+                is_mid = (ts.dt.hour == 0) & (ts.dt.minute == 0) & (ts.dt.second == 0) & (ts.dt.nanosecond == 0)
+                ts = ts.where(~is_mid, ts - pd.Timedelta(days=1))
+            return pd.DatetimeIndex(ts.dt.tz_localize(None).dt.normalize())
+    return pd.to_datetime(df.index, utc=False).normalize()
+
+
 def load_real_market_panel_from_disk(
     root: Path,
     *,
@@ -2999,6 +3066,7 @@ def load_real_market_panel_from_disk(
     end_date: Optional[str] = None,
     candidate_pool_limit: int = 220,
     hl_only_sources: bool = False,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
 ) -> RealMarketPanel:
     """Ingest REAL multi-year + live PC parquets into a strictly aligned ``RealMarketPanel``.
 
@@ -3031,19 +3099,18 @@ def load_real_market_panel_from_disk(
     hl_live_close: Dict[str, Any] = {}
     hl_live_qvol: Dict[str, Any] = {}
     for hl_dir, is_live in ((base / "hl" / "d1", False), (base / "hl" / "live" / "d1", True)):
-        if not hl_dir.exists():
-            continue
-        for f in sorted(hl_dir.glob("*.parquet")):
+        pq_files = _iter_dir_parquets_or_snapshot(hl_dir, is_live=is_live, validated_file_bytes=validated_file_bytes)
+        for f in pq_files:
             if f.stem.startswith("@"):
                 continue
             coin = _norm_coin_symbol(f.stem)
             if not coin:
                 continue
             try:
-                df = pd.read_parquet(f)
+                df = _read_pq_verified_or_snapshot(f, validated_file_bytes) if is_live else pd.read_parquet(f)
                 if df.empty or "c" not in df.columns:
                     continue
-                idx = pd.to_datetime(df.index, utc=False).normalize()
+                idx = _normalize_daily_parquet_index(df)
                 c_vals = pd.to_numeric(df["c"], errors="coerce")
                 v_vals = pd.to_numeric(df["v"], errors="coerce") if "v" in df.columns else pd.Series(0.0, index=df.index)
                 s_c = pd.Series(c_vals.to_numpy(), index=idx)
@@ -3185,19 +3252,22 @@ def load_real_market_panel_from_disk(
             pass
 
     # Merge HL 1h funding & premium sources (higher precedence for recent & live dates)
-    for src_dir, suffix, has_prem in (
-        (base / "hl" / "carry", "_funding.parquet", True),
-        (base / "hl" / "funding_recent", ".parquet", False),
-        (base / "hl" / "live" / "funding", ".parquet", False),
+    for src_dir, suffix, has_prem, is_live_src in (
+        (base / "hl" / "carry", "_funding.parquet", True, False),
+        (base / "hl" / "funding_recent", ".parquet", False, False),
+        (base / "hl" / "live" / "funding", ".parquet", False, True),
     ):
-        if not src_dir.exists():
+        if (not is_live_src or validated_file_bytes is None) and not src_dir.exists():
             continue
         for coin in coins:
             fp = src_dir / f"{coin}{suffix}"
-            if not fp.exists():
+            if is_live_src and validated_file_bytes is not None:
+                if fp.resolve() not in validated_file_bytes and fp not in validated_file_bytes:
+                    continue
+            elif not fp.exists():
                 continue
             try:
-                df = pd.read_parquet(fp)
+                df = _read_pq_verified_or_snapshot(fp, validated_file_bytes) if is_live_src else pd.read_parquet(fp)
                 if df.empty or "rate" not in df.columns:
                     continue
                 idx = pd.to_datetime(df.index, utc=False)
@@ -3215,15 +3285,18 @@ def load_real_market_panel_from_disk(
                 continue
 
     # Merge HL premium_m & live/premium
-    for p_dir in (base / "hl" / "premium_m", base / "hl" / "live" / "premium"):
-        if not p_dir.exists():
+    for p_dir, is_live_p in ((base / "hl" / "premium_m", False), (base / "hl" / "live" / "premium", True)):
+        if (not is_live_p or validated_file_bytes is None) and not p_dir.exists():
             continue
         for coin in coins:
             fp = p_dir / f"{coin}.parquet"
-            if not fp.exists():
+            if is_live_p and validated_file_bytes is not None:
+                if fp.resolve() not in validated_file_bytes and fp not in validated_file_bytes:
+                    continue
+            elif not fp.exists():
                 continue
             try:
-                df = pd.read_parquet(fp)
+                df = _read_pq_verified_or_snapshot(fp, validated_file_bytes) if is_live_p else pd.read_parquet(fp)
                 if df.empty or "p" not in df.columns:
                     continue
                 idx = pd.to_datetime(df.index, utc=False)

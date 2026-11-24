@@ -3063,6 +3063,8 @@ def persist_grand_main_artifacts(
             prev_ledger_text = ledger_path.read_text(encoding="utf-8")
             seq = int(pre_ver["entries"])
             prev_hash = str(pre_ver["head_sha256"])
+        elif summary_path.exists():
+            raise ValueError("FAIL_CLOSED_CORRUPTED_LEDGER: grand ledger missing while summary snapshot exists")
 
         flag = summary.get("flagship_grand_stack") or {}
         body = {
@@ -3263,6 +3265,8 @@ def _compute_net_costed_top150_pillars(
     root_p: Path,
     start_date: str,
     date_end: str,
+    *,
+    validated_file_bytes: Optional[Mapping[Path, bytes]] = None,
 ) -> Tuple[List[str], Dict[str, Tuple[List[float], bool, bool, bool, List[str]]]]:
     """Extract EACH individual Top-150 pillar NET OF REAL CROSSING FEES, SLIPPAGE & FUNDING.
 
@@ -3278,7 +3282,11 @@ def _compute_net_costed_top150_pillars(
     meta_map: Dict[str, Tuple[List[float], bool, bool, bool, List[str]]] = {}
     try:
         c_panel = urts.load_real_market_panel_from_disk(
-            root_p, start_date=start_date, end_date=date_end, hl_only_sources=False
+            root_p,
+            start_date=start_date,
+            end_date=date_end,
+            hl_only_sources=False,
+            validated_file_bytes=validated_file_bytes,
         )
         c_pre = urts.precompute_causal_panel_stats(c_panel)
         c_sim_all = urts.simulate_unified_real_tape_stack(
@@ -3305,7 +3313,11 @@ def _compute_net_costed_top150_pillars(
     # Strictly isolated HL-ONLY panel reading ZERO Binance files and keeping its OWN native hl_dates axis!
     try:
         c_panel_hl = urts.load_real_market_panel_from_disk(
-            root_p, start_date=start_date, end_date=date_end, hl_only_sources=True
+            root_p,
+            start_date=start_date,
+            end_date=date_end,
+            hl_only_sources=True,
+            validated_file_bytes=validated_file_bytes,
         )
         c_pre_hl = urts.precompute_causal_panel_stats(c_panel_hl)
         c_sim_hl = urts.simulate_unified_real_tape_stack(
@@ -3374,38 +3386,65 @@ def _read_parquet_verified(
     return table.to_pandas()
 
 
+def _exact_int_on_utc_grid(iv: int, *, period_s: int) -> bool:
+    """Check exact UTC grid alignment using arbitrary-precision integer modulo (zero float64 ns rounding!)."""
+    if iv >= 10**17:
+        return (iv % (period_s * 1_000_000_000)) == 0
+    if iv >= 10**14:
+        return (iv % (period_s * 1_000_000)) == 0
+    if iv >= 10**11:
+        return (iv % (period_s * 1_000)) == 0
+    return (iv % period_s) == 0
+
+
 def _parse_scalar_ts_utc_close_and_date(
     val: Any, *, is_daily: bool = True, col_name: str = ""
-) -> Tuple[Optional[float], Optional[Any]]:
-    """Unit-aware UTC timestamp parser handling epoch s/ms/us/ns (incl. numpy ints), Timestamp, datetime & ISO strings.
+) -> Tuple[Optional[float], Optional[Any], bool]:
+    """Unit-aware UTC timestamp parser -> (bar_close_ts_utc, bar_date_ts, is_off_grid).
 
-    Rejects small RangeIndex integers (< 946684800 / 2000-01-01) and NEVER adds +24h to explicit
-    close-timestamp or arrival-timestamp columns (e.g. ``bar_close_ts_ms``, ``arrival_ts_ms``).
+    Uses exact integer modulo before float conversion so even +100ns off-grid daily bars are caught.
     """
     from datetime import datetime, timedelta, timezone
     import pandas as pd
 
     if val is None or isinstance(val, bool):
-        return None, None
+        return None, None, False
     try:
         if pd.isna(val):
-            return None, None
+            return None, None, False
     except Exception:
         pass
     t_sec: Optional[float] = None
+    exact_subsec_nonzero = False
+    exact_int_val: Optional[int] = None
     if hasattr(val, "timestamp"):
         ts_pd = pd.Timestamp(val)
         if pd.isna(ts_pd):
-            return None, None
+            return None, None, False
         if ts_pd.tzinfo is None:
             ts_pd = ts_pd.tz_localize("UTC")
         else:
             ts_pd = ts_pd.tz_convert("UTC")
         t_sec = float(ts_pd.timestamp())
+        ns_part = int(getattr(ts_pd, "nanosecond", 0) or 0)
+        exact_subsec_nonzero = (ns_part != 0) or (ts_pd.microsecond != 0)
+    elif isinstance(val, numbers.Integral):
+        iv = int(val)
+        if iv < 946_684_800:
+            return None, None, False
+        exact_int_val = iv
+        if iv >= 10**17:
+            t_sec = iv / 1e9
+        elif iv >= 10**14:
+            t_sec = iv / 1e6
+        elif iv >= 10**11:
+            t_sec = iv / 1e3
+        else:
+            t_sec = float(iv)
     elif isinstance(val, numbers.Real):
         fv = float(val)
         if not math.isfinite(fv) or fv < 946_684_800.0:  # >= 2000-01-01 UTC; excludes RangeIndex 0,1,2...
-            return None, None
+            return None, None, False
         if fv >= 1e17:
             t_sec = fv / 1e9  # nanoseconds
         elif fv >= 1e14:
@@ -3417,7 +3456,9 @@ def _parse_scalar_ts_utc_close_and_date(
     else:
         s = str(val).strip()
         if not s:
-            return None, None
+            return None, None, False
+        if s.isdigit():
+            return _parse_scalar_ts_utc_close_and_date(int(s), is_daily=is_daily, col_name=col_name)
         try:
             return _parse_scalar_ts_utc_close_and_date(float(s), is_daily=is_daily, col_name=col_name)
         except ValueError:
@@ -3425,23 +3466,36 @@ def _parse_scalar_ts_utc_close_and_date(
         try:
             ts_pd = pd.Timestamp(s)
             if pd.isna(ts_pd):
-                return None, None
+                return None, None, False
             if ts_pd.tzinfo is None:
                 ts_pd = ts_pd.tz_localize("UTC")
             else:
                 ts_pd = ts_pd.tz_convert("UTC")
             t_sec = float(ts_pd.timestamp())
+            ns_part = int(getattr(ts_pd, "nanosecond", 0) or 0)
+            exact_subsec_nonzero = (ns_part != 0) or (ts_pd.microsecond != 0)
         except Exception:
-            return None, None
+            return None, None, False
     if t_sec is None or not math.isfinite(t_sec) or t_sec < 946_684_800.0:
-        return None, None
+        return None, None, False
     try:
         dt_u = datetime.fromtimestamp(t_sec, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
-        return t_sec, None
+        return t_sec, None, False
     col_l = col_name.lower()
-    is_explicit_close = ("close" in col_l) or ("arrival" in col_l) or ("received" in col_l) or ("ingested" in col_l)
-    is_midnight = (dt_u.hour == 0 and dt_u.minute == 0 and dt_u.second == 0 and dt_u.microsecond == 0)
+    is_arrival = ("arrival" in col_l) or ("received" in col_l) or ("ingested" in col_l)
+    is_explicit_close = ("close" in col_l) or is_arrival
+    if exact_int_val is not None:
+        is_midnight = _exact_int_on_utc_grid(exact_int_val, period_s=86_400)
+    else:
+        is_midnight = (
+            (not exact_subsec_nonzero)
+            and dt_u.hour == 0
+            and dt_u.minute == 0
+            and dt_u.second == 0
+            and dt_u.microsecond == 0
+        )
+    off_grid = bool(is_daily and (not is_arrival) and (not is_midnight))
     if is_daily and not is_explicit_close:
         if is_midnight:
             close_ts = t_sec + 86_400.0
@@ -3454,7 +3508,7 @@ def _parse_scalar_ts_utc_close_and_date(
     # An explicit midnight close timestamp (e.g. bar_close_ts_ms=2026-11-23T00:00Z) labels the open-labelled
     # daily bar that opened 24h earlier (2026-11-22), so the newest closed bar is preserved!
     label_dt = (dt_u - timedelta(days=1)) if (is_daily and ("close" in col_l) and is_midnight) else dt_u
-    return close_ts, pd.Timestamp(label_dt.strftime("%Y-%m-%d"))
+    return close_ts, pd.Timestamp(label_dt.strftime("%Y-%m-%d")), off_grid
 
 
 def _read_closed_daily_parquet_series(
@@ -3463,7 +3517,7 @@ def _read_closed_daily_parquet_series(
     *,
     now_ts: Optional[float] = None,
 ) -> Tuple[Any, bool]:
-    """Align daily parquet using MAX(index, all timestamp columns) and flag ANY unclosed or missing-timestamp populated row."""
+    """Align daily parquet using MAX(index, all timestamp cols) and fail closed on unclosed, off-grid, null-index, or late-arriving bars."""
     import pandas as pd
 
     n_rows = len(df)
@@ -3471,10 +3525,19 @@ def _read_closed_daily_parquet_series(
         return pd.Series(dtype=float), False
 
     eff_close_ts: List[Optional[float]] = [None] * n_rows
+    eff_arrival_ts: List[Optional[float]] = [None] * n_rows
     eff_dates: List[Optional[Any]] = [None] * n_rows
+    row_bad: List[bool] = [False] * n_rows
+    saw_unclosed = False
+
     if not isinstance(df.index, pd.RangeIndex):
         for i, iv in enumerate(df.index):
-            c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(iv, is_daily=True, col_name="index")
+            if iv is None or pd.isna(iv):
+                row_bad[i] = True
+                continue
+            c_ts, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(iv, is_daily=True, col_name="index")
+            if off_g:
+                row_bad[i] = True
             eff_close_ts[i] = c_ts
             eff_dates[i] = c_dt
 
@@ -3486,26 +3549,39 @@ def _read_closed_daily_parquet_series(
             col_vals = df[tcol].tolist()
             is_arrival = ("arrival" in tcol) or ("received" in tcol) or ("ingested" in tcol)
             for i in range(n_rows):
-                c_ts, c_dt = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol)
-                if c_ts is not None and (eff_close_ts[i] is None or c_ts > eff_close_ts[i]):
-                    eff_close_ts[i] = c_ts
-                if (not is_arrival) and c_dt is not None and (eff_dates[i] is None or c_dt > eff_dates[i]):
-                    eff_dates[i] = c_dt
+                if col_vals[i] is None or pd.isna(col_vals[i]):
+                    row_bad[i] = True
+                    continue
+                c_ts, c_dt, off_g = _parse_scalar_ts_utc_close_and_date(col_vals[i], is_daily=True, col_name=tcol)
+                if off_g:
+                    row_bad[i] = True
+                if is_arrival:
+                    if c_ts is not None and (eff_arrival_ts[i] is None or c_ts > eff_arrival_ts[i]):
+                        eff_arrival_ts[i] = c_ts
+                else:
+                    if c_ts is not None and (eff_close_ts[i] is None or c_ts > eff_close_ts[i]):
+                        eff_close_ts[i] = c_ts
+                    if c_dt is not None and (eff_dates[i] is None or c_dt > eff_dates[i]):
+                        eff_dates[i] = c_dt
 
     vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
     kept_dates: List[Any] = []
     kept_vals: List[float] = []
-    saw_unclosed = False
     for i in range(n_rows):
         if not math.isfinite(vals[i]):
             continue
-        if eff_close_ts[i] is None or eff_dates[i] is None:
-            # Populated data row with missing/null timestamp MUST fail closed (never silently dropped!)
+        if row_bad[i] or eff_close_ts[i] is None or eff_dates[i] is None:
+            # Populated row with null index, null timestamp cell, or off-grid timestamp MUST fail closed!
             saw_unclosed = True
             continue
         if now_ts is not None and eff_close_ts[i] > now_ts:
             saw_unclosed = True
             continue
+        if eff_arrival_ts[i] is not None:
+            if (now_ts is not None and eff_arrival_ts[i] > now_ts) or (eff_arrival_ts[i] > eff_close_ts[i]):
+                # HIGH #5: Late-arriving historical bar (arrival_ts > bar_close_ts) MUST NOT rewrite prior dates!
+                saw_unclosed = True
+                continue
         kept_dates.append(eff_dates[i])
         kept_vals.append(float(vals[i]))
     if not kept_dates:
@@ -4179,7 +4255,9 @@ def load_grand_main_real_panel_from_disk(
     # 3. DISAGGREGATED NET-OF-COST TOP-150 CRYPTO PILLARS (unified_real_tape_stack)
     # ------------------------------------------------------------------
     try:
-        _, u_map = _compute_net_costed_top150_pillars(root_p, start_date, date_end)
+        _, u_map = _compute_net_costed_top150_pillars(
+            root_p, start_date, date_end, validated_file_bytes=validated_file_bytes
+        )
         for pid, (r_list, hl_ok, all_ex_ok, is_c, p_dates) in u_map.items():
             _add(
                 f"u150_{pid}",
@@ -4205,7 +4283,13 @@ def load_grand_main_real_panel_from_disk(
     # ------------------------------------------------------------------
     try:
         from apex.fund import omni_market_unified_stack as w17
-        o_panel = w17.load_omni_real_panel_from_disk(root_p, start_date=start_date, end_date=date_end)
+        o_panel = w17.load_omni_real_panel_from_disk(
+            root_p,
+            start_date=start_date,
+            end_date=date_end,
+            validated_file_bytes=validated_file_bytes,
+            skip_unified_top150=True,
+        )
         vert_to_pillar = {
             "CRYPTO_PERPS": "MICRO_L2_MM_FLOW",
             "SPOT_BASIS_EVENTS": "SPOT_BASIS_DELIST_NOTICES",
@@ -4289,7 +4373,12 @@ def load_grand_main_real_panel_from_disk(
     # ------------------------------------------------------------------
     try:
         w18 = importlib.import_module("apex.fund.market_regime_specialist_matrix")
-        w18_panel = w18.load_fresh_multi_asset_panel_from_disk(root_p, start_date=start_date)
+        w18_panel = w18.load_fresh_multi_asset_panel_from_disk(
+            root_p,
+            start_date=start_date,
+            now_epoch=now_eff,
+            validated_file_bytes=validated_file_bytes,
+        )
         tpl_by_id = {tpl.template_id: tpl for tpl in w18.SINGLE_MARKET_TEMPLATES}
         for sid, lbl, cluster_name, tpl_name, pil, hl_ok, is_c in (
             ("w18_meme_extreme_carry", "Wave 18 Specialist: Crypto Memes Extreme Carry", "CRYPTO_MEMES_HIGHBETA", "CARRY_EXTREME_5_25PCT", "MEME_UNLOCKS_SPECIALISTS", False, False),
@@ -4314,7 +4403,7 @@ def load_grand_main_real_panel_from_disk(
     except Exception as exc:
         load_warnings.append(f"wave18_specialists: {type(exc).__name__}: {exc}")
 
-    if not sleeves:
+    if not sleeves and not saw_unclosed_source_bar:
         raise RuntimeError(f"No real-data Grand Main Stack sleeves loaded from {root_p} (warnings={load_warnings})")
 
     return GrandMarketPanel(
