@@ -236,6 +236,14 @@ def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
     out_r = out_dir.resolve()
     if snap_p.parent != out_r or ledg_p.parent != out_r:
         raise ValueError("FAIL_CLOSED_WAL_PATH_ESCAPE: pending commit targets outside output directory")
+    allowed_pairs = {
+        ("grand_main_summary.json", "grand_main_ledger.jsonl"),
+        ("forward_shadow_latest.json", "forward_shadow_ledger.jsonl"),
+    }
+    if (snap_p.name, ledg_p.name) not in allowed_pairs or snap_p == ledg_p:
+        raise ValueError(
+            f"FAIL_CLOSED_CORRUPTED_WAL: invalid snapshot/ledger filename pair ({snap_p.name!r}, {ledg_p.name!r})"
+        )
     exp_head = str(wal["expected_head_sha256"])
     snap_text = str(wal["snapshot_text"])
     try:
@@ -3507,7 +3515,11 @@ def _read_parquet_verified(
         table = pf.read()
     finally:
         pf.close()
-    return table.to_pandas()
+    df_out = table.to_pandas()
+    norm_cols = [str(c).strip().lower() for c in df_out.columns]
+    if len(set(norm_cols)) != len(norm_cols):
+        raise ValueError(f"parquet_duplicate_columns:{path.name}")
+    return df_out
 
 
 def _exact_int_on_utc_grid(iv: int, *, period_s: int) -> bool:
@@ -4574,7 +4586,8 @@ def _load_grand_main_real_panel_from_disk_impl(
     import pandas as pd
 
     root_p = Path(root).resolve()
-    now_eff = float(now_ts) if now_ts is not None else float(time.time())
+    now_raw: Any = now_ts if now_ts is not None else time.time()
+    now_eff = float(now_raw)
     # Default & hard upper cap = latest CLOSED UTC daily bar (yesterday UTC relative to now_eff), never an unclosed intraday bar!
     latest_closed_date = (datetime.fromtimestamp(now_eff, tz=timezone.utc).date() - timedelta(days=1)).isoformat()
     saw_unclosed_source_bar = False
@@ -4593,9 +4606,9 @@ def _load_grand_main_real_panel_from_disk_impl(
     n_days = len(dates)
 
     def _read_closed_daily_parquet(bp: Path, df: Any, col: str) -> Any:
-        """Align daily parquet using unit-aware exact integer ns and unconditionally flag any unclosed bar (> now_eff)."""
+        """Align daily parquet using unit-aware exact integer ns and unconditionally flag any unclosed bar (> now_raw)."""
         nonlocal saw_unclosed_source_bar
-        ser, unc = _read_closed_daily_parquet_series(df, col, now_ts=now_eff)
+        ser, unc = _read_closed_daily_parquet_series(df, col, now_ts=now_raw)
         if unc:
             saw_unclosed_source_bar = True
         return ser
@@ -4756,7 +4769,7 @@ def _load_grand_main_real_panel_from_disk_impl(
     core_rows, core_warns = _load_live_core_early_nov_sleeves(
         root_p,
         dates,
-        now_ts=now_eff,
+        now_ts=now_raw,
         unclosed_flag=core_unclosed,
         validated_file_bytes=validated_file_bytes,
     )
@@ -5168,16 +5181,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     root = Path(args.root).resolve()
     cap = _dec_cents(args.capital)
-    panel = (
-        build_grand_fixture_panel(n_days=360)
-        if args.fixture
-        else load_grand_main_real_panel_from_disk(
+    if args.fixture:
+        panel = build_grand_fixture_panel(n_days=360)
+    else:
+        from apex.fund import grand_main_live_shadow as _gms
+
+        now_cli = _time.time()
+        snap_cli: Dict[Path, bytes] = {}
+        fresh_cli = _gms.check_live_data_freshness(root, now_ts=now_cli, _snapshot_out=snap_cli)
+        for feed_k, feed_info in (fresh_cli.get("feeds") or {}).items():
+            if not isinstance(feed_info, Mapping):
+                continue
+            r_str = str(feed_info.get("reason") or "")
+            if (
+                r_str.startswith("malformed_feed_file")
+                or r_str in ("future_or_unclosed_bar_timestamp", "future_timestamp_skew")
+            ):
+                raise RuntimeError(
+                    f"FAIL_CLOSED_UNCLOSED_OR_CORRUPT_SOURCE_BAR: live feed integrity failure ({feed_k}:{r_str})"
+                )
+        panel = load_grand_main_real_panel_from_disk(
             root,
             start_date=args.start_date,
             end_date=args.end_date,
-            now_ts=_time.time(),
+            now_ts=now_cli,
+            validated_file_bytes=(snap_cli if snap_cli else None),
         )
-    )
     if (not args.fixture) and getattr(panel, "has_unclosed_source_bar", False):
         raise RuntimeError(
             "FAIL_CLOSED_UNCLOSED_OR_CORRUPT_SOURCE_BAR: real disk panel contained unclosed, "

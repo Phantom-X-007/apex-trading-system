@@ -449,7 +449,7 @@ def _is_valid_rfc4180_csv(text: str) -> bool:
 
 
 _MARKET_PRICE_FIELD_NAMES = frozenset({"c", "close"})
-_MARKET_RATE_FIELD_NAMES = frozenset({"rate", "fundingrate", "p"})
+_MARKET_RATE_FIELD_NAMES = frozenset({"rate", "fundingrate", "funding", "r", "p", "premium"})
 _MARKET_VALUE_FIELD_NAMES = _MARKET_PRICE_FIELD_NAMES | _MARKET_RATE_FIELD_NAMES
 
 
@@ -795,6 +795,20 @@ def _inspect_feed_file_with_bytes_impl(
         if min_b_ns != max_b_ns:
             _note_deferred("malformed_feed_file:conflicting_row_bar_timestamps")
             break
+    # Round 23 HIGH #3: Row-level funding timestamp uniqueness & monotonicity across ALL timestamp field aliases (time vs timestamp!)
+    if is_funding_feed and row_mins_ns:
+        seen_f_row_ns: set[int] = set()
+        prev_f_row_ns: Optional[int] = None
+        for r_i in sorted(row_mins_ns.keys()):
+            cur_f_ns = row_mins_ns[r_i]
+            if cur_f_ns in seen_f_row_ns:
+                _note_deferred("malformed_feed_file:duplicate_funding_timestamp")
+                break
+            if prev_f_row_ns is not None and cur_f_ns < prev_f_row_ns:
+                _note_deferred("malformed_feed_file:non_monotonic_timestamps")
+                break
+            seen_f_row_ns.add(cur_f_ns)
+            prev_f_row_ns = cur_f_ns
     # HIGH #2 & #5 (Round 20): Check BOTH row_arr_max_ns (> bar close) AND row_arr_min_ns (< bar close) so a valid
     # received_ts can NEVER mask a premature arrival_ts (or vice versa) on the same row!
     for r_i, arr_max_ns in row_arr_max_ns.items():
@@ -1073,7 +1087,8 @@ def run_grand_main_forward_tick(
     _assert_not_state_mainnet(out_dir)
     gate_path = out_dir / GATE_FILENAME
     enabled = gate_path.is_file()
-    now_val = float(time.time() if now_ts is None else now_ts)
+    now_raw: Any = time.time() if now_ts is None else now_ts
+    now_val = float(now_raw)
     as_of_utc = datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if not enabled and not dry_run:
@@ -1099,9 +1114,9 @@ def run_grand_main_forward_tick(
     need_disk_scan = bool(enforce_freshness or panel is None)
     if need_disk_scan:
         try:
-            fresh = check_live_data_freshness(root_p, now_ts=now_val, _snapshot_out=validated_snapshot)
+            fresh = check_live_data_freshness(root_p, now_ts=now_raw, _snapshot_out=validated_snapshot)
         except TypeError:
-            fresh = check_live_data_freshness(root_p, now_ts=now_val)
+            fresh = check_live_data_freshness(root_p, now_ts=now_raw)
     else:
         fresh = {"passed": True, "reasons": [], "skipped": True}
     if need_disk_scan and not fresh["passed"]:
@@ -1126,11 +1141,11 @@ def run_grand_main_forward_tick(
         snap_arg = validated_snapshot if validated_snapshot else None
         try:
             use_panel = gm.load_grand_main_real_panel_from_disk(
-                root_p, now_ts=now_val, validated_file_bytes=snap_arg
+                root_p, now_ts=now_raw, validated_file_bytes=snap_arg
             )
         except TypeError:
             try:
-                use_panel = gm.load_grand_main_real_panel_from_disk(root_p, now_ts=now_val)
+                use_panel = gm.load_grand_main_real_panel_from_disk(root_p, now_ts=now_raw)
             except TypeError:
                 use_panel = gm.load_grand_main_real_panel_from_disk(root_p)
 

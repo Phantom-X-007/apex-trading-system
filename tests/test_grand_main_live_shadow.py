@@ -2264,3 +2264,125 @@ def test_codex_round22_nextafter_cutoff_funding_replay_missing_col_wal_dup_key_a
     assert shadow.check_live_data_freshness(tmp_path, now_ts=now_exact)["passed"] is False
     _assert_both_fail_closed(now_exact)
     spy_blank.unlink()
+
+
+def test_codex_round23_wal_pair_lock_decimal_now_ts_cross_field_funding_dup_bool_r_and_cli_live_admission(tmp_path: Path) -> None:
+    """Round-23 regression covering all 4 blocking findings:
+    1. WAL recovery rejects `snapshot_path == ledger_path` (invalid filename pair) BEFORE mutating ledger or deleting WAL!
+    2. `Decimal("1795425300.000000150")` passed as `now_ts` is preserved end-to-end without float rounding (+150ns rejects +200ns)!
+    3. Cross-field funding JSONL duplicate (`time` row 0 vs `timestamp` row 1) AND boolean `{"r": true}` fail closed!
+    4. CLI `--run` rejects blank-header `data/etf_live/SPY_D1.csv` AND case-duplicate `rate`/`RATE` Parquet with zero artifacts!
+    """
+    from decimal import Decimal
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    now_exact = 1795425300.0
+    now_dec = Decimal("1795425300.000000150")
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    etf_live_dir = tmp_path / "data" / "etf_live"
+    for d in (d1_dir, f_dir, etf_live_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    btc_idx = pd.date_range("2026-04-01", "2026-11-22", freq="D")
+    closes = [1000.0 + float(i) * 2.0 for i in range(len(btc_idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"c": closes, "v": [1e6] * len(btc_idx)}, index=btc_idx)),
+        btc_pq,
+        write_page_checksum=True,
+    )
+    os.utime(btc_pq, (now_exact - 600.0, now_exact - 600.0))
+
+    f_idx = pd.date_range("2026-11-20T00:00:00Z", "2026-11-23T09:00:00Z", freq="h")
+    f_pq = f_dir / "BTC.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx)}, index=f_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+    orig_f_bytes = f_pq.read_bytes()
+
+    # 1. HIGH #1: WAL with snapshot_path == ledger_path MUST NOT overwrite ledger or delete WAL!
+    w_root = tmp_path / "r23_wal_overwrite"
+    p_fix = gm.build_grand_fixture_panel(n_days=140, seed=231)
+    s_fix = gm.run_complete_grand_main_study(p_fix, run_lookahead_proof=False, include_full_system_omnibus=False)
+    pinfo = gm.persist_grand_main_artifacts(w_root, s_fix)
+    lp = Path(pinfo["ledger_path"])
+    orig_ledger_text = lp.read_text(encoding="utf-8")
+    lver = gm.verify_grand_main_ledger(lp)
+    wal_p = lp.parent / ".apex_pending_commit.json"
+    wal_p.write_text(
+        json.dumps({
+            "snapshot_path": str(lp),
+            "ledger_path": str(lp),
+            "expected_head_sha256": lver["head_sha256"],
+            "snapshot_text": '{"x":1}',
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="FAIL_CLOSED_CORRUPTED_WAL"):
+        gm.persist_grand_main_artifacts(w_root, s_fix)
+    assert lp.read_text(encoding="utf-8") == orig_ledger_text
+    assert wal_p.exists()
+
+    # 2. HIGH #2: Decimal("1795425300.000000150") MUST reject +200ns funding in freshness, disk loader & forward tick!
+    f_200_idx = pd.DatetimeIndex([pd.Timestamp("2026-11-23T09:15:00.000000200Z")])
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001]}, index=f_200_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_dec)["passed"] is False
+    assert gm.load_grand_main_real_panel_from_disk(tmp_path, end_date="2026-11-22", now_ts=now_dec).has_unclosed_source_bar is True
+    for enf in (True, False):
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_dec, enforce_freshness=enf, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    f_pq.write_bytes(orig_f_bytes)
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+
+    # 3a. HIGH #3: Cross-field funding JSONL replay (`time` vs `timestamp` at same UTC instant) MUST fail closed!
+    eth_jl = f_dir / "ETH.jsonl"
+    eth_jl.write_text(
+        '{"time":"2026-11-23T09:00:00Z","rate":0.0001}\n'
+        '{"timestamp":"2026-11-23T09:00:00Z","rate":0.0001}\n',
+        encoding="utf-8",
+    )
+    os.utime(eth_jl, (now_exact - 600.0, now_exact - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_exact)["passed"] is False
+    for enf in (True, False):
+        assert shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_exact, enforce_freshness=enf, dry_run=False)["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+
+    # 3b. HIGH #3: Boolean short-alias funding field `{"r": true}` MUST fail closed!
+    eth_jl.write_text('{"time":"2026-11-23T09:00:00Z","r":true}\n', encoding="utf-8")
+    os.utime(eth_jl, (now_exact - 600.0, now_exact - 600.0))
+    assert shadow.check_live_data_freshness(tmp_path, now_ts=now_exact)["passed"] is False
+    eth_jl.unlink()
+
+    # 4a. HIGH #4: CLI `--run` MUST fail closed on blank-header `data/etf_live/SPY_D1.csv` with zero artifacts!
+    spy_blank = etf_live_dir / "SPY_D1.csv"
+    spy_blank.write_text("time,close,\n2026-11-22,501,\n", encoding="utf-8")
+    os.utime(spy_blank, (now_exact - 600.0, now_exact - 600.0))
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED_UNCLOSED_OR_CORRUPT_SOURCE_BAR"):
+        gm.main(["--root", str(tmp_path), "--start-date", "2026-04-01", "--end-date", "2026-11-22", "--run"])
+    assert not (tmp_path / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json").exists()
+    spy_blank.unlink()
+
+    # 4b. HIGH #4: CLI `--run` MUST fail closed on case-duplicate `rate`/`RATE` Parquet with zero artifacts!
+    pq.write_table(
+        pa.Table.from_pandas(pd.DataFrame({"rate": [0.0001] * len(f_idx), "RATE": [0.0002] * len(f_idx)}, index=f_idx)),
+        f_pq,
+        write_page_checksum=True,
+    )
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
+    with pytest.raises(RuntimeError, match="FAIL_CLOSED_UNCLOSED_OR_CORRUPT_SOURCE_BAR"):
+        gm.main(["--root", str(tmp_path), "--start-date", "2026-04-01", "--end-date", "2026-11-22", "--run"])
+    assert not (tmp_path / "state" / "paper" / "grand_main_stack" / "grand_main_summary.json").exists()
+    f_pq.write_bytes(orig_f_bytes)
+    os.utime(f_pq, (now_exact - 600.0, now_exact - 600.0))
