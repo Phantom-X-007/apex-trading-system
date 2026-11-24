@@ -454,4 +454,57 @@ def test_codex_round4_strict_close_parquet_open_time_enforce_false_and_ledger_pr
     assert r_retry["ledger_verification"]["entries"] == 2
 
 
+def test_codex_round5_quoted_csv_and_disk_loader_unclosed_open_time_parquet(tmp_path: Path) -> None:
+    """Targeted regressions closing Codex Round-5 HIGH #1 (quoted CSV open_time, BTC parquet index=Nov22 + open_time=Nov23T00:00Z with newer ETH.csv, both enforce_freshness=True & False)."""
+    from datetime import datetime, timezone
+    import pandas as pd
+
+    now_4s = datetime(2026, 11, 23, 23, 59, 56, tzinfo=timezone.utc).timestamp()
+    gate = tmp_path / "state" / "paper" / "grand_main_stack" / "ENABLED"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text("enabled\n", encoding="utf-8")
+
+    # 1. Quoted CSV open_time MUST be unquoted via csv.reader and rejected as unclosed!
+    d1_dir = tmp_path / "data" / "hl" / "live" / "d1"
+    f_dir = tmp_path / "data" / "hl" / "live" / "funding"
+    d1_dir.mkdir(parents=True, exist_ok=True)
+    f_dir.mkdir(parents=True, exist_ok=True)
+    q_csv = d1_dir / "BTC.csv"
+    q_csv.write_text('open_time,timestamp,close\n"2026-11-23T00:00:00Z",2026-11-23T08:00:00Z,91000\n', encoding="utf-8")
+    os.utime(q_csv, (now_4s - 60.0, now_4s - 60.0))
+    f_csv = f_dir / "BTC.csv"
+    f_csv.write_text("timestamp,fundingRate\n2026-11-23T23:00:00Z,0.0001\n", encoding="utf-8")
+    os.utime(f_csv, (now_4s - 60.0, now_4s - 60.0))
+    fr_q = shadow.check_live_data_freshness(tmp_path, now_ts=now_4s)
+    assert fr_q["passed"] is False
+    assert fr_q["feeds"]["hl_live_d1"]["reason"] == "future_or_unclosed_bar_timestamp"
+    q_csv.unlink()
+
+    # 2. Real BTC D1 Parquet with index=2026-11-22 AND open_time=2026-11-23T00:00:00Z + newer valid ETH.csv:
+    #    MUST fail closed under BOTH enforce_freshness=True AND enforce_freshness=False!
+    idx = pd.date_range("2026-07-01", "2026-11-22", freq="D")
+    open_times = [pd.Timestamp(d, tz="UTC") for d in idx]
+    open_times[-1] = pd.Timestamp("2026-11-23T00:00:00Z")
+    px = [60_000.0 + i * 50.0 for i in range(len(idx))]
+    btc_pq = d1_dir / "BTC.parquet"
+    pd.DataFrame({"open_time": open_times, "c": px, "v": [1e6] * len(idx)}, index=idx).to_parquet(btc_pq)
+    os.utime(btc_pq, (now_4s - 300.0, now_4s - 300.0))
+    # Newer valid closed ETH.csv so ETH.csv has the newest mtime in data/hl/live/d1!
+    eth_csv = d1_dir / "ETH.csv"
+    eth_csv.write_text("open_time,close\n2026-11-22T00:00:00Z,3200.0\n", encoding="utf-8")
+    os.utime(eth_csv, (now_4s - 10.0, now_4s - 10.0))
+
+    # 2a. Freshness enabled MUST catch unclosed BTC.parquet even behind newer ETH.csv!
+    fr_eth_newer = shadow.check_live_data_freshness(tmp_path, now_ts=now_4s)
+    assert fr_eth_newer["passed"] is False
+    assert fr_eth_newer["feeds"]["hl_live_d1"]["reason"] == "future_or_unclosed_bar_timestamp"
+
+    # 2b. Freshness disabled on real disk loader MUST ALSO detect has_unclosed_source_bar and fail closed!
+    r_off = shadow.run_grand_main_forward_tick(tmp_path, panel=None, now_ts=now_4s, enforce_freshness=False)
+    assert r_off["status"] == "FAIL_CLOSED_STALE_OR_MISSING_DATA"
+    assert r_off["wrote_files"] is False
+    assert r_off["all_exchanges_target_weights"] == {}
+
+
+
 

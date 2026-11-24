@@ -33,6 +33,7 @@ FORMAL SPECIFICATION & CONSTITUTIONAL SAFETY BOUNDARIES (GROUND_TRUTH.md §2, §
 from __future__ import annotations
 
 import argparse
+import csv
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -151,8 +152,8 @@ def _extract_latest_market_bar_ts_bounds(path: Path) -> Optional[tuple[float, fl
             lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             if len(lines) < 2:
                 return None
-            headers = [h.strip().lower() for h in lines[0].split(",")]
-            vals = [v.strip() for v in lines[-1].split(",")]
+            headers = [h.strip().lower() for h in next(csv.reader([lines[0]]))]
+            vals = [v.strip() for v in next(csv.reader([lines[-1]]))]
             matched = False
             for idx_c, h in enumerate(headers):
                 if h in ("timestamp", "time", "date", "open_time", "ts", "bar_close_ts_ms", "event_ts_ms") and idx_c < len(vals):
@@ -258,8 +259,41 @@ def check_live_data_freshness(
                 if is_req:
                     reasons.append(f"{key}:future_skew_{skew_s:.1f}s")
                 continue
+            # Inspect newest-mtime files PLUS all core anchor files (BTC/ETH/SOL) so a newer valid ETH file
+            # can NEVER mask an unclosed or future-skewed BTC parquet in the same directory!
+            inspect_paths: List[Path] = [newest_path]
+            seen_insp: set[str] = {newest_path.name.lower()}
+            for _, p_cand in cand_files[1:]:
+                stem_u = p_cand.stem.upper()
+                if stem_u in ("BTC", "ETH", "SOL", "BTCUSDT", "ETHUSDT", "SOLUSDT") or len(inspect_paths) < 10:
+                    if p_cand.name.lower() not in seen_insp:
+                        inspect_paths.append(p_cand)
+                        seen_insp.add(p_cand.name.lower())
+
             mtime_age_h = max(0.0, (now_val - newest_mtime) / 3600.0)
             bar_bounds = _extract_latest_market_bar_ts_bounds(newest_path)
+            unclosed_hit: Optional[tuple[Path, float]] = None
+            for ip in inspect_paths:
+                ib = _extract_latest_market_bar_ts_bounds(ip)
+                if ib is not None and (ib[1] - now_val) > 0.0:
+                    unclosed_hit = (ip, ib[1] - now_val)
+                    break
+            if unclosed_hit is not None:
+                hit_p, hit_skew = unclosed_hit
+                checks[key] = {
+                    "path": rel,
+                    "required": is_req,
+                    "files": len(cand_files),
+                    "fresh": False,
+                    "age_hours": round(mtime_age_h, 2),
+                    "bar_age_hours": 999.0,
+                    "future_skew_s": round(hit_skew, 2),
+                    "sample_file": hit_p.name,
+                    "reason": "future_or_unclosed_bar_timestamp",
+                }
+                if is_req:
+                    reasons.append(f"{key}:future_bar_skew_{hit_skew:.1f}s")
+                continue
             if bar_bounds is None:
                 checks[key] = {
                     "path": rel,
@@ -402,7 +436,35 @@ def run_grand_main_forward_tick(
             "all_exchanges_target_weights": {},
         }
 
-    use_panel = panel if panel is not None else gm.load_grand_main_real_panel_from_disk(root_p)
+    if panel is not None:
+        use_panel = panel
+    else:
+        try:
+            use_panel = gm.load_grand_main_real_panel_from_disk(root_p, now_ts=now_val)
+        except TypeError:
+            use_panel = gm.load_grand_main_real_panel_from_disk(root_p)
+
+    # HIGH #1: If disk loader detected ANY unclosed bar (e.g. index=Nov 22 + open_time=Nov 23T00:00Z before midnight close),
+    # fail closed UNCONDITIONALLY even when enforce_freshness=False!
+    if getattr(use_panel, "has_unclosed_source_bar", False):
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "engine_id": ENGINE_ID,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "status": "FAIL_CLOSED_STALE_OR_MISSING_DATA",
+            "enabled": enabled,
+            "wrote_files": False,
+            "as_of_utc": as_of_utc,
+            "freshness": {
+                **fresh,
+                "unclosed_source_bar_detected": True,
+                "panel_fresh": False,
+            },
+            "hl_only_target_weights": {},
+            "all_exchanges_target_weights": {},
+        }
 
     # HIGH #5: Strictly refuse modeled EXTERNAL_INFRA_MODEL panels in the live forward shadow bridge!
     if use_panel.source_label == "offline_full_system_omnibus_infra_model" or any(
@@ -518,6 +580,9 @@ def run_grand_main_forward_tick(
             ),
             btc_returns=use_panel.btc_returns[:cut_n],
             btc_close=(use_panel.btc_close[:cut_n] if use_panel.btc_close else ()),
+            hl_btc_returns=(use_panel.hl_btc_returns[:cut_n] if use_panel.hl_btc_returns else ()),
+            hl_btc_close=(use_panel.hl_btc_close[:cut_n] if use_panel.hl_btc_close else ()),
+            has_unclosed_source_bar=use_panel.has_unclosed_source_bar,
             source_label=use_panel.source_label,
             engines_loaded=use_panel.engines_loaded,
             load_warnings=use_panel.load_warnings,

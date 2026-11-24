@@ -197,11 +197,11 @@ class _DirectoryWriteGuard:
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"FAIL_CLOSED_LOCK_TIMEOUT: could not acquire {self._lockfile}")
                     time.sleep(0.01)
-            # Write owner PID starting at byte offset 1 (never perturbing locked byte 0); fail-safe cleanup on error!
+            # Write owner PID starting at byte offset 1 (never perturbing locked byte 0); fail-safe cleanup on ANY abort!
             os.lseek(fd, 1, os.SEEK_SET)
             os.write(fd, f"{os.getpid():<16d}\n".encode("ascii"))
             return self
-        except Exception:
+        except BaseException:
             self._release_resources()
             self._tlock.release()
             raise
@@ -214,31 +214,30 @@ class _DirectoryWriteGuard:
 
 
 def _recover_pending_commit(out_dir: Path, verify_fn: Any) -> None:
-    """Replay or discard an interrupted WAL commit under _DirectoryWriteGuard."""
+    """Replay or discard an interrupted WAL commit under _DirectoryWriteGuard.
+
+    Preserves the WAL record if snapshot replay fails (propagating the error fail-closed)
+    so a subsequent retry after I/O recovery still rolls forward the snapshot cleanly.
+    """
     wal_path = out_dir / ".apex_pending_commit.json"
     if not wal_path.exists():
         return
-    try:
-        wal = json.loads(wal_path.read_text(encoding="utf-8"))
-        snap_p = Path(wal["snapshot_path"]).resolve()
-        ledg_p = Path(wal["ledger_path"]).resolve()
-        out_r = out_dir.resolve()
-        if snap_p.parent != out_r or ledg_p.parent != out_r:
-            return
-        exp_head = str(wal["expected_head_sha256"])
-        snap_text = str(wal["snapshot_text"])
-        ver = verify_fn(ledg_p) if ledg_p.exists() else {"valid": False, "head_sha256": ""}
-        if ver.get("valid") and str(ver.get("head_sha256")) == exp_head:
-            # Ledger durably committed prior to process crash -> roll forward snapshot to match ledger head!
-            _atomic_write_text(snap_p, snap_text)
-    except Exception:
-        pass
-    finally:
-        try:
-            if wal_path.exists():
-                wal_path.unlink()
-        except OSError:
-            pass
+    wal = json.loads(wal_path.read_text(encoding="utf-8"))
+    snap_p = Path(wal["snapshot_path"]).resolve()
+    ledg_p = Path(wal["ledger_path"]).resolve()
+    out_r = out_dir.resolve()
+    if snap_p.parent != out_r or ledg_p.parent != out_r:
+        raise ValueError("FAIL_CLOSED_WAL_PATH_ESCAPE: pending commit targets outside output directory")
+    exp_head = str(wal["expected_head_sha256"])
+    snap_text = str(wal["snapshot_text"])
+    ver = verify_fn(ledg_p) if ledg_p.exists() else {"valid": False, "head_sha256": ""}
+    if ver.get("valid") and str(ver.get("head_sha256")) == exp_head:
+        # Ledger durably committed prior to process crash -> roll forward snapshot to match ledger head!
+        # If this fails (e.g. OSError), WAL stays intact on disk for the next recovery attempt!
+        _atomic_write_text(snap_p, snap_text)
+    # Only delete WAL AFTER verified roll-forward succeeded (or ledger confirmed uncommitted)
+    if wal_path.exists():
+        wal_path.unlink()
 
 # ---------------------------------------------------------------------------
 # Constitutional Safety & Governance Constants
@@ -604,6 +603,9 @@ class GrandMarketPanel:
     sleeves: Tuple[GrandSleeveSeries, ...]
     btc_returns: Tuple[Optional[float], ...]
     btc_close: Tuple[Optional[float], ...] = field(default_factory=tuple)
+    hl_btc_returns: Tuple[Optional[float], ...] = field(default_factory=tuple)
+    hl_btc_close: Tuple[Optional[float], ...] = field(default_factory=tuple)
+    has_unclosed_source_bar: bool = False
     source_label: str = "real_pc_grand_all_waves_engines"
     engines_loaded: Tuple[str, ...] = field(default_factory=tuple)
     load_warnings: Tuple[str, ...] = field(default_factory=tuple)
@@ -620,6 +622,10 @@ class GrandMarketPanel:
             raise ValueError("btc_returns length mismatch")
         if self.btc_close and len(self.btc_close) != n:
             raise ValueError("btc_close length mismatch")
+        if self.hl_btc_returns and len(self.hl_btc_returns) != n:
+            raise ValueError("hl_btc_returns length mismatch")
+        if self.hl_btc_close and len(self.hl_btc_close) != n:
+            raise ValueError("hl_btc_close length mismatch")
         if not self.sleeves:
             raise ValueError("GrandMarketPanel requires >= 1 sleeve")
         seen: set[str] = set()
@@ -1351,15 +1357,20 @@ def simulate_grand_main_stack(
     pillar_of = {sl.sleeve_id: sl.pillar for sl in eligible_sleeves}
     sleeve_ids = [sl.sleeve_id for sl in eligible_sleeves]
 
+    # Strict venue-native BTC series: HL_ONLY uses strictly HL-native BTC (NEVER Binance BTCUSDT fallback!)
+    use_hl_btc = hl_only and (bool(panel.hl_btc_returns) or bool(panel.hl_btc_close))
+    active_btc_returns: Tuple[Optional[float], ...] = panel.hl_btc_returns if use_hl_btc else panel.btc_returns
+    active_btc_close: Tuple[Optional[float], ...] = panel.hl_btc_close if use_hl_btc else panel.btc_close
+
     # Strict BTC close series (NO stale forward-fill on missing bars for put strikes/settlements!)
     btc_close_seq: List[Optional[float]] = []
-    if panel.btc_close:
-        for v in panel.btc_close:
+    if active_btc_close:
+        for v in active_btc_close:
             fv = _safe_r(v)
             btc_close_seq.append(fv if (fv is not None and fv > 0.0) else None)
     else:
         px = 50_000.0
-        for br in panel.btc_returns:
+        for br in active_btc_returns:
             r = _safe_r(br)
             if r is not None:
                 px = max(100.0, px * (1.0 + max(-0.80, min(2.0, r))))
@@ -1422,7 +1433,7 @@ def simulate_grand_main_stack(
     warmup = min(max(20, cfg.warmup_days), n_days - 5)
 
     for idx in range(warmup):
-        br = _safe_r(panel.btc_returns[idx])
+        br = _safe_r(active_btc_returns[idx])
         if br is not None:
             btc_ret_hist.append(br)
         for sl in eligible_sleeves:
@@ -1435,7 +1446,7 @@ def simulate_grand_main_stack(
                 sleeve_missing_streak[sl.sleeve_id] += 1
 
     for t in range(warmup, n_days - 1):
-        br_t = _safe_r(panel.btc_returns[t])
+        br_t = _safe_r(active_btc_returns[t])
         if br_t is not None:
             btc_ret_hist.append(br_t)
         for sl in eligible_sleeves:
@@ -1457,7 +1468,7 @@ def simulate_grand_main_stack(
             daily_turnover.append(0.0)
             daily_dates.append(panel.dates[t + 1])
             daily_net_returns.append(0.0)
-            daily_btc_slice.append(_safe_r(panel.btc_returns[t + 1]))
+            daily_btc_slice.append(_safe_r(active_btc_returns[t + 1]))
             daily_nav_usd.append(format(nav_dec, "f"))
             prev_scaled_weights = {}
             latest_scaled_weights = {}
@@ -1944,7 +1955,7 @@ def simulate_grand_main_stack(
 
         daily_dates.append(panel.dates[t + 1])
         daily_net_returns.append(day_ret)
-        daily_btc_slice.append(_safe_r(panel.btc_returns[t + 1]))
+        daily_btc_slice.append(_safe_r(active_btc_returns[t + 1]))
         daily_nav_usd.append(format(nav_dec, "f"))
         unit_port_ret_hist.append(unit_day_ret)
 
@@ -2204,18 +2215,28 @@ def verify_grand_lookahead_invariance(
 
     mut_btc = list(panel.btc_returns)
     mut_btc_c = list(panel.btc_close) if panel.btc_close else []
+    mut_hl_btc = list(panel.hl_btc_returns) if panel.hl_btc_returns else []
+    mut_hl_btc_c = list(panel.hl_btc_close) if panel.hl_btc_close else []
     for oi, si in zip(fut, perm):
         vb = panel.btc_returns[si]
         mut_btc[oi] = (vb * rng.uniform(-2.5, 2.5)) if vb is not None else None
         if mut_btc_c:
             vc = panel.btc_close[si]
             mut_btc_c[oi] = (vc * rng.uniform(0.5, 1.8)) if vc is not None else None
+        if mut_hl_btc:
+            vh = panel.hl_btc_returns[si]
+            mut_hl_btc[oi] = (vh * rng.uniform(-2.5, 2.5)) if vh is not None else None
+        if mut_hl_btc_c:
+            vhc = panel.hl_btc_close[si]
+            mut_hl_btc_c[oi] = (vhc * rng.uniform(0.5, 1.8)) if vhc is not None else None
 
     mut_panel = GrandMarketPanel(
         dates=panel.dates,
         sleeves=tuple(mut_sleeves),
         btc_returns=tuple(mut_btc),
         btc_close=tuple(mut_btc_c),
+        hl_btc_returns=tuple(mut_hl_btc),
+        hl_btc_close=tuple(mut_hl_btc_c),
         source_label="mutated_future_proof_panel",
         engines_loaded=panel.engines_loaded,
     )
@@ -2262,6 +2283,8 @@ def verify_grand_lookahead_invariance(
             sleeves=tuple(shuf_sleeves),
             btc_returns=panel.btc_returns,
             btc_close=panel.btc_close,
+            hl_btc_returns=panel.hl_btc_returns,
+            hl_btc_close=panel.hl_btc_close,
             source_label=f"null_control_shuffled_{draw_i}",
             engines_loaded=panel.engines_loaded,
         )
@@ -2827,6 +2850,8 @@ def run_complete_grand_main_study(
             ),
             btc_returns=tuple(p.btc_returns[i] for i in keep_idx),
             btc_close=tuple(p.btc_close[i] for i in keep_idx) if p.btc_close else (),
+            hl_btc_returns=tuple(p.hl_btc_returns[i] for i in keep_idx) if p.hl_btc_returns else (),
+            hl_btc_close=tuple(p.hl_btc_close[i] for i in keep_idx) if p.hl_btc_close else (),
             source_label=p.source_label,
             engines_loaded=p.engines_loaded,
             load_warnings=p.load_warnings,
@@ -3189,41 +3214,46 @@ def _compute_net_costed_top150_pillars(
     root_p: Path,
     start_date: str,
     date_end: str,
-) -> Tuple[List[str], Dict[str, Tuple[List[float], bool, bool, bool]]]:
+) -> Tuple[List[str], Dict[str, Tuple[List[float], bool, bool, bool, List[str]]]]:
     """Extract EACH individual Top-150 pillar NET OF REAL CROSSING FEES, SLIPPAGE & FUNDING.
 
     Runs ``unified_real_tape_stack`` separately for:
-      - ``VENUE_MODE_ALL_SEPARATE`` (``hl_ok=False, all_ex_ok=True`` — uses multi-venue/Binance funding)
-      - ``VENUE_MODE_HL_ONLY`` (``u150_hl_*``, ``hl_ok=True, all_ex_ok=False`` — uses strictly HL-only funding & fees)
+      - ``VENUE_MODE_ALL_SEPARATE`` (``hl_ok=False, all_ex_ok=True`` — multi-venue + Binance)
+      - ``VENUE_MODE_HL_ONLY`` (``hl_*``, ``hl_ok=True, all_ex_ok=False`` — strictly HL-native prices,
+        funding & native ``hl_dates`` axis, 100% independent of Binance files!)
     with ZERO synthetic Gaussian noise injected into real disk data.
     """
     from apex.fund import unified_real_tape_stack as urts
 
-    c_panel = urts.load_real_market_panel_from_disk(
-        root_p, start_date=start_date, end_date=date_end, hl_only_sources=False
-    )
-    c_pre = urts.precompute_causal_panel_stats(c_panel)
-    c_sim_all = urts.simulate_unified_real_tape_stack(
-        c_panel,
-        urts.UnifiedStackConfig(
-            profile="BALANCED_20V",
-            venue_mode=urts.VENUE_MODE_ALL_SEPARATE,
-            max_coins=150,
-        ),
-        precomputed=c_pre,
-    )
-    out_dates = list(c_sim_all.get("daily_dates") or [])
-    p_net_all = c_sim_all.get("pillar_unit_net_returns") or {}
-    meta_map: Dict[str, Tuple[List[float], bool, bool, bool]] = {}
-    for p in urts.PILLAR_IDS:
-        r_seq = [float(r) for r in (p_net_all.get(p) or [])]
-        if len(r_seq) != len(out_dates):
-            continue
-        is_c = p in ("cross_venue_hl_bn_funding", "xsec_funding_carry")
-        # Multi-venue run prefers Binance prices/funding -> strictly ALL_EXCHANGES only (never reused in HL-Only!)
-        meta_map[p] = (r_seq, False, True, is_c)
+    out_dates: List[str] = []
+    meta_map: Dict[str, Tuple[List[float], bool, bool, bool, List[str]]] = {}
+    try:
+        c_panel = urts.load_real_market_panel_from_disk(
+            root_p, start_date=start_date, end_date=date_end, hl_only_sources=False
+        )
+        c_pre = urts.precompute_causal_panel_stats(c_panel)
+        c_sim_all = urts.simulate_unified_real_tape_stack(
+            c_panel,
+            urts.UnifiedStackConfig(
+                profile="BALANCED_20V",
+                venue_mode=urts.VENUE_MODE_ALL_SEPARATE,
+                max_coins=150,
+            ),
+            precomputed=c_pre,
+        )
+        out_dates = list(c_sim_all.get("daily_dates") or [])
+        p_net_all = c_sim_all.get("pillar_unit_net_returns") or {}
+        for p in urts.PILLAR_IDS:
+            r_seq = [float(r) for r in (p_net_all.get(p) or [])]
+            if len(r_seq) != len(out_dates):
+                continue
+            is_c = p in ("cross_venue_hl_bn_funding", "xsec_funding_carry")
+            # Multi-venue run prefers Binance prices/funding -> strictly ALL_EXCHANGES only!
+            meta_map[p] = (r_seq, False, True, is_c, out_dates)
+    except Exception:
+        pass
 
-    # Strictly isolated HL-ONLY panel reading ZERO Binance files (universe_ohlcv, funding_raw, binance_tradfi, bvol, hourly/features, ml_net_sig)!
+    # Strictly isolated HL-ONLY panel reading ZERO Binance files and keeping its OWN native hl_dates axis!
     try:
         c_panel_hl = urts.load_real_market_panel_from_disk(
             root_p, start_date=start_date, end_date=date_end, hl_only_sources=True
@@ -3239,7 +3269,6 @@ def _compute_net_costed_top150_pillars(
             precomputed=c_pre_hl,
         )
         hl_dates = list(c_sim_hl.get("daily_dates") or [])
-        hl_idx = {d: i for i, d in enumerate(hl_dates)}
         p_net_hl = c_sim_hl.get("pillar_unit_net_returns") or {}
         for p in urts.PILLAR_IDS:
             if p in ("cross_venue_hl_bn_funding", "intraday_session_micro", "ml_net_sig", "bvol_vol_regime"):
@@ -3247,14 +3276,12 @@ def _compute_net_costed_top150_pillars(
             r_raw = p_net_hl.get(p) or []
             if len(r_raw) != len(hl_dates):
                 continue
-            # Align strictly onto out_dates without forward-filling (0.0 only if date missing before HL inception -> preserve None? wait _add handles float list; use exact aligned list)
-            if hl_dates == out_dates:
-                r_seq = [float(r) for r in r_raw]
-            else:
-                r_seq = [float(r_raw[hl_idx[d]]) if d in hl_idx else float("nan") for d in out_dates]
+            r_seq = [float(r) for r in r_raw]
             if any(math.isfinite(x) and abs(x) > 1e-12 for x in r_seq):
                 is_c = p == "xsec_funding_carry"
-                meta_map[f"hl_{p}"] = (r_seq, True, False, is_c)
+                meta_map[f"hl_{p}"] = (r_seq, True, False, is_c, hl_dates)
+        if not out_dates:
+            out_dates = hl_dates
     except Exception:
         pass
     return out_dates, meta_map
@@ -3426,11 +3453,12 @@ def _load_live_core_early_nov_sleeves(
                 turn_m = w_m.diff().abs().fillna(w_m.abs())
                 net_m = (held_m * R_hl[w_m.columns].fillna(0.0)).sum(axis=1) - (held_m * F_hl[w_m.columns].fillna(0.0)).sum(axis=1) - (turn_m * 6.5e-4).sum(axis=1)
                 net_m = net_m.loc[d0:d1].dropna()
+                # Uses external ETF feeds (data/etf/*_D1.csv) -> strictly ALL_EXCHANGES only (never hl_only_eligible=True!)
                 results.append((
                     "core_macro_etf_spillover",
                     "Live Core: Macro Shadow ETF-to-Perp Spillover",
                     "macro_shadow_etf",
-                    True,
+                    False,
                     [ts.strftime("%Y-%m-%d") for ts in net_m.index],
                     [float(x) for x in net_m.to_numpy()],
                     False,
@@ -3487,11 +3515,12 @@ def _load_live_core_early_nov_sleeves(
                 asia_legs[sym] = pd.Series(day_ret).sort_index()
         if asia_legs:
             A_df = pd.DataFrame(asia_legs).fillna(0.0).mean(axis=1)
+            # Uses Binance USDT H1 CSVs (BTCUSDT_H1.csv / ETHUSDT_H1.csv / PAXGUSDT_H1.csv) -> strictly ALL_EXCHANGES only!
             results.append((
                 "core_asia_breakout_gold_btc",
                 "Live Core: AsiaBreakout H1 (BTC/ETH/PAXG)",
                 "asia_breakout_intraday",
-                True,
+                False,
                 [ts.strftime("%Y-%m-%d") for ts in A_df.index],
                 [float(x) for x in A_df.to_numpy()],
                 False,
@@ -3507,6 +3536,7 @@ def load_grand_main_real_panel_from_disk(
     *,
     start_date: str = "2024-01-01",
     end_date: Optional[str] = None,
+    now_ts: Optional[float] = None,
 ) -> GrandMarketPanel:
     """Invoke ALL real on-disk PC engines across Waves 1-18 and align onto one causal daily panel."""
     import importlib
@@ -3515,12 +3545,65 @@ def load_grand_main_real_panel_from_disk(
     import pandas as pd
 
     root_p = Path(root).resolve()
-    # Default end_date = latest CLOSED UTC daily bar (yesterday UTC), never an unclosed intraday bar!
-    date_end = end_date or (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    now_eff = float(now_ts) if now_ts is not None else float(time.time())
+    # Default end_date = latest CLOSED UTC daily bar (yesterday UTC relative to now_eff), never an unclosed intraday bar!
+    date_end = end_date or (datetime.fromtimestamp(now_eff, tz=timezone.utc).date() - timedelta(days=1)).isoformat()
     idx_all = pd.date_range(start=pd.Timestamp(start_date), end=pd.Timestamp(date_end), freq="D")
     dates = tuple(ts.strftime("%Y-%m-%d") for ts in idx_all)
     date_to_pos = {d: i for i, d in enumerate(dates)}
     n_days = len(dates)
+    saw_unclosed_source_bar = False
+
+    def _read_closed_daily_parquet(bp: Path, df: Any, col: str) -> Any:
+        """Align daily parquet using MAX(index, timestamp columns) and flag any unclosed bar (> now_eff)."""
+        nonlocal saw_unclosed_source_bar
+        n_rows = len(df)
+        if n_rows == 0:
+            return pd.Series(dtype=float)
+
+        def _col_to_utc_ts_and_date(seq: Any, col_name: str) -> Tuple[List[Optional[float]], List[Optional[Any]]]:
+            parsed = pd.to_datetime(seq, utc=True, errors="coerce")
+            close_ts_list: List[Optional[float]] = []
+            norm_dates: List[Optional[Any]] = []
+            for v in parsed:
+                if pd.isna(v):
+                    close_ts_list.append(None)
+                    norm_dates.append(None)
+                else:
+                    t_sec = float(v.timestamp())
+                    # Open-labelled 00:00:00 UTC daily bar closes at +24h!
+                    if v.hour == 0 and v.minute == 0 and v.second == 0:
+                        t_sec += 86_400.0
+                    close_ts_list.append(t_sec)
+                    norm_dates.append(v.tz_localize(None).normalize())
+            return close_ts_list, norm_dates
+
+        eff_close_ts, eff_dates = _col_to_utc_ts_and_date(df.index, "index")
+        for tcol in ("open_time", "timestamp", "time", "date", "ts", "bar_close_ts_ms", "event_ts_ms"):
+            if tcol in df.columns:
+                c_ts, c_dt = _col_to_utc_ts_and_date(df[tcol], tcol)
+                for i in range(n_rows):
+                    if c_ts[i] is not None and (eff_close_ts[i] is None or c_ts[i] > eff_close_ts[i]):
+                        eff_close_ts[i] = c_ts[i]
+                    if c_dt[i] is not None and (eff_dates[i] is None or c_dt[i] > eff_dates[i]):
+                        eff_dates[i] = c_dt[i]
+
+        vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+        kept_dates: List[Any] = []
+        kept_vals: List[float] = []
+        for i in range(n_rows):
+            if not math.isfinite(vals[i]):
+                continue
+            if eff_close_ts[i] is not None and now_ts is not None and eff_close_ts[i] > now_eff:
+                saw_unclosed_source_bar = True
+                continue
+            if eff_dates[i] is not None:
+                kept_dates.append(eff_dates[i])
+                kept_vals.append(float(vals[i]))
+        if not kept_dates:
+            return pd.Series(dtype=float)
+        s = pd.Series(kept_vals, index=pd.DatetimeIndex(kept_dates))
+        return s[~s.index.duplicated(keep="last")].dropna().sort_index()
 
     def _align_map(d_seq: Sequence[str], r_seq: Sequence[float]) -> Tuple[Optional[float], ...]:
         arr: List[Optional[float]] = [None] * n_days
@@ -3555,25 +3638,51 @@ def load_grand_main_real_panel_from_disk(
         else:
             fresh_info[label] = {"files": 0, "newest_age_h": None, "fresh_48h": False}
 
-    # Real BTC daily returns + closes (for regime classification, beta & SVI put strikes)
+    # Real BTC daily returns + closes: strictly separate HL-native BTC from multi-venue BTC (ZERO Binance fallback in HL_ONLY!)
     btc_rets_arr: List[Optional[float]] = [None] * n_days
     btc_close_arr: List[Optional[float]] = [None] * n_days
-    btc_c: Optional[Any] = None
+    hl_btc_rets_arr: List[Optional[float]] = [None] * n_days
+    hl_btc_close_arr: List[Optional[float]] = [None] * n_days
+    hl_btc_c: Optional[Any] = None
     for bp in (
         root_p / "data" / "hl" / "live" / "d1" / "BTC.parquet",
         root_p / "data" / "hl" / "d1" / "BTC.parquet",
-        root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet",
     ):
         if bp.exists():
             try:
                 df = pd.read_parquet(bp)
                 col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
                 if col:
-                    s = pd.Series(pd.to_numeric(df[col], errors="coerce").to_numpy(), index=pd.to_datetime(df.index, utc=False).normalize())
-                    s = s[~s.index.duplicated(keep="last")].dropna().sort_index()
-                    btc_c = s if btc_c is None else btc_c.combine_first(s).sort_index()
+                    s = _read_closed_daily_parquet(bp, df, col)
+                    if len(s) > 0:
+                        hl_btc_c = s if hl_btc_c is None else hl_btc_c.combine_first(s).sort_index()
             except Exception:
                 pass
+    btc_c: Optional[Any] = hl_btc_c
+    bn_btc_p = root_p / "data" / "universe_ohlcv" / "BTCUSDT.parquet"
+    if bn_btc_p.exists():
+        try:
+            df = pd.read_parquet(bn_btc_p)
+            col = "close" if "close" in df.columns else ("c" if "c" in df.columns else None)
+            if col:
+                s = _read_closed_daily_parquet(bn_btc_p, df, col)
+                if len(s) > 0:
+                    btc_c = s if btc_c is None else btc_c.combine_first(s).sort_index()
+        except Exception:
+            pass
+
+    if hl_btc_c is not None and len(hl_btc_c) >= 1:
+        for ts, val in hl_btc_c.items():
+            pos = date_to_pos.get(pd.Timestamp(ts).strftime("%Y-%m-%d"))
+            if pos is not None and math.isfinite(float(val)) and float(val) > 0.0:
+                hl_btc_close_arr[pos] = float(val)
+        if len(hl_btc_c) >= 2:
+            hbr = hl_btc_c.pct_change().dropna()
+            for ts, val in hbr.items():
+                pos = date_to_pos.get(pd.Timestamp(ts).strftime("%Y-%m-%d"))
+                if pos is not None and math.isfinite(float(val)):
+                    hl_btc_rets_arr[pos] = float(val)
+
     if btc_c is not None and len(btc_c) >= 2:
         for ts, val in btc_c.items():
             pos = date_to_pos.get(pd.Timestamp(ts).strftime("%Y-%m-%d"))
@@ -3868,8 +3977,8 @@ def load_grand_main_real_panel_from_disk(
     # 3. DISAGGREGATED NET-OF-COST TOP-150 CRYPTO PILLARS (unified_real_tape_stack)
     # ------------------------------------------------------------------
     try:
-        u_dates, u_map = _compute_net_costed_top150_pillars(root_p, start_date, date_end)
-        for pid, (r_list, hl_ok, all_ex_ok, is_c) in u_map.items():
+        _, u_map = _compute_net_costed_top150_pillars(root_p, start_date, date_end)
+        for pid, (r_list, hl_ok, all_ex_ok, is_c, p_dates) in u_map.items():
             _add(
                 f"u150_{pid}",
                 f"Top-150 Net Pillar: {pid}",
@@ -3877,7 +3986,7 @@ def load_grand_main_real_panel_from_disk(
                 "TOP150_PILLAR",
                 "TOP150_CRYPTO_DISAGGREGATED",
                 hl_ok,
-                u_dates,
+                p_dates,
                 r_list,
                 adv=360_000_000.0,
                 max_sc=3.0,
@@ -3910,9 +4019,9 @@ def load_grand_main_real_panel_from_disk(
             pil = vert_to_pillar.get(osl.vertical, "OPTIONS_VRP_DEFI_OUTCOMES")
             if osl.engine_id == "l2_depth_maker_mm_super_engine":
                 pil = "MICRO_L2_MM_FLOW"
-            # Strictly enforce pure-HL data isolation: only Wave 17 engines reading 100% HL-native sources
-            # stay hl_only_eligible=True; engines ingesting Binance universe_ohlcv/funding_raw/binance_tradfi stay ALL_EXCHANGES only!
-            pure_hl_w17_engines = {"hlp_liquidation_oi_flow_alpha", "prediction_outcome_super_engine"}
+            # Strictly enforce pure-HL data isolation: ONLY Wave 17 engines reading 100% HL-native sources
+            # stay hl_only_eligible=True (prediction_outcome_super_engine reads Binance BVOL -> ALL_EXCHANGES only!)
+            pure_hl_w17_engines = {"hlp_liquidation_oi_flow_alpha"}
             is_hl_pure = bool(osl.hl_only_eligible) and (osl.engine_id in pure_hl_w17_engines)
             # Wave 17 sleeve series are composite net returns without separated perp funding leg -> is_carry=False
             d_list = [o_panel.dates[i] for i, v in enumerate(osl.daily_returns) if v is not None]
@@ -3946,7 +4055,7 @@ def load_grand_main_real_panel_from_disk(
 
             pb = bmse.load_builder_panel_from_disk(root_p, as_of_utc=f"{date_end}T23:59:59Z")
             pb_hist = _dc.replace(pb, data_age_hours=1.0, data_age_ms=3_600_000, clock_skew_s=0.0)
-            br = bmse.simulate_builder_super_engine(pb_hist, bmse.BuilderSuperConfig())
+            br = bmse.simulate_builder_markets_engine(pb_hist, bmse.BuilderSuperConfig())
             b_dates = list(br.get("daily_dates") or [])
             for sub_id, sub_rets in (br.get("sub_sleeve_daily_returns") or {}).items():
                 if len(sub_rets) == len(b_dates):
@@ -4011,6 +4120,9 @@ def load_grand_main_real_panel_from_disk(
         sleeves=tuple(sleeves),
         btc_returns=tuple(btc_rets_arr),
         btc_close=tuple(btc_close_arr),
+        hl_btc_returns=tuple(hl_btc_rets_arr),
+        hl_btc_close=tuple(hl_btc_close_arr),
+        has_unclosed_source_bar=saw_unclosed_source_bar,
         source_label="real_pc_grand_all_waves_parquets",
         engines_loaded=tuple(engines_loaded),
         load_warnings=tuple(load_warnings),

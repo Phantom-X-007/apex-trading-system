@@ -583,3 +583,113 @@ def test_codex_round4_hl_only_isolation_and_crash_safe_locks(tmp_path: Path, mon
     last3 = json.loads((crash_dir / "grand_main_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert snap3["summary_sha256"] == last3["summary_sha256"] == "3" * 64
 
+
+def test_codex_round5_wal_preservation_keyboardinterrupt_and_full_hl_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Targeted regressions closing Codex Round-5 HIGH #3 (full HL-only external isolation) & HIGH #5 (WAL preservation + KeyboardInterrupt)."""
+    import os
+    import subprocess
+    import sys
+    import pandas as pd
+
+    # 1. HIGH #5a: Failed WAL replay (OSError on snapshot write) MUST preserve .apex_pending_commit.json so recovery succeeds once writes heal!
+    wal_dir = tmp_path / "state" / "paper" / "wal_preserve_test"
+    p_a = gm.build_grand_fixture_panel(n_days=140, seed=91)
+    s_a = gm.run_complete_grand_main_study(p_a, run_lookahead_proof=False, include_full_system_omnibus=False)
+    s_a["summary_sha256"] = "a" * 64
+    gm.persist_grand_main_artifacts(tmp_path, s_a, subdir="state/paper/wal_preserve_test")
+
+    # Hard-exit immediately after ledger updated to head B (snapshot still at A, WAL on disk!)
+    crash_b = "\n".join([
+        "import os",
+        "from pathlib import Path",
+        "from apex.fund import apex_grand_combined_main_stack as gm",
+        "real_atomic = gm._atomic_write_text",
+        "def _exit_after_ledg(p, txt):",
+        "    real_atomic(p, txt)",
+        "    if p.name == 'grand_main_ledger.jsonl':",
+        "        os._exit(96)",
+        "gm._atomic_write_text = _exit_after_ledg",
+        "p = gm.build_grand_fixture_panel(n_days=140, seed=92)",
+        "s = gm.run_complete_grand_main_study(p, run_lookahead_proof=False, include_full_system_omnibus=False)",
+        "s['summary_sha256'] = 'b' * 64",
+        f"gm.persist_grand_main_artifacts(Path(r'{tmp_path}'), s, subdir='state/paper/wal_preserve_test')",
+    ])
+    proc_b = subprocess.run([sys.executable, "-X", "specialize=0", "-c", crash_b], capture_output=True)
+    assert proc_b.returncode == 96, proc_b.stderr.decode("utf-8", errors="ignore")
+    assert (wal_dir / ".apex_pending_commit.json").exists()
+    assert json.loads((wal_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "a" * 64
+
+    # Inject OSError on snapshot write during recovery -> MUST propagate error AND keep WAL intact!
+    real_atomic = gm._atomic_write_text
+
+    def _fail_snap(p: Path, txt: str) -> None:
+        if p.name == "grand_main_summary.json":
+            raise OSError("injected_wal_replay_snapshot_error")
+        real_atomic(p, txt)
+
+    monkeypatch.setattr(gm, "_atomic_write_text", _fail_snap)
+    with pytest.raises(OSError, match="injected_wal_replay_snapshot_error"):
+        gm._recover_pending_commit(wal_dir, gm.verify_grand_main_ledger)
+    assert (wal_dir / ".apex_pending_commit.json").exists()
+
+    # Restore writes and invoke recovery -> snapshot MUST roll forward cleanly to B!
+    monkeypatch.setattr(gm, "_atomic_write_text", real_atomic)
+    gm._recover_pending_commit(wal_dir, gm.verify_grand_main_ledger)
+    assert not (wal_dir / ".apex_pending_commit.json").exists()
+    assert json.loads((wal_dir / "grand_main_summary.json").read_text(encoding="utf-8"))["summary_sha256"] == "b" * 64
+
+    # 2. HIGH #5b: KeyboardInterrupt during PID os.write in _DirectoryWriteGuard MUST release fd, kernel lock & thread lock!
+    ki_dir = tmp_path / "state" / "paper" / "ki_lock_test"
+    real_write = os.write
+
+    def _ki_write(fd: int, data: bytes) -> int:
+        if data != b"L":
+            raise KeyboardInterrupt("simulated_sigint_in_pid_write")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", _ki_write)
+    with pytest.raises(KeyboardInterrupt):
+        with gm._DirectoryWriteGuard(ki_dir, timeout_s=1.0):
+            pass
+    monkeypatch.setattr(os, "write", real_write)
+    with gm._DirectoryWriteGuard(ki_dir, timeout_s=1.0):
+        pass
+
+    # 3. HIGH #3: Blanking first 15 Binance BTC closes MUST NOT shorten/alter u150_hl_* dates or returns;
+    #    missing last 25 HL BTC closes + mutating Binance BTC MUST NOT flip HL-only regime!
+    idx = pd.date_range("2024-01-01", periods=150, freq="D")
+    hl_dir = tmp_path / "data" / "hl" / "d1"
+    hl_dir.mkdir(parents=True, exist_ok=True)
+    u_dir = tmp_path / "data" / "universe_ohlcv"
+    u_dir.mkdir(parents=True, exist_ok=True)
+    for coin, base_p, drift in (("BTC", 50_000.0, 0.002), ("ETH", 3_000.0, 0.0015), ("SOL", 120.0, 0.003)):
+        px = [base_p * ((1.0 + drift + (0.01 if (i % 5 == 0) else -0.004)) ** (i * 0.1)) for i in range(len(idx))]
+        if coin == "BTC":
+            # Drop last 25 HL BTC closes to test Binance BTC fallback isolation!
+            px_hl = px[:-25]
+            pd.DataFrame({"c": px_hl, "v": [1_000_000.0] * len(px_hl)}, index=idx[:-25]).to_parquet(hl_dir / "BTC.parquet")
+        else:
+            pd.DataFrame({"c": px, "v": [1_000_000.0] * len(idx)}, index=idx).to_parquet(hl_dir / f"{coin}.parquet")
+        pd.DataFrame({"close": px, "qvol": [5e8] * len(idx)}, index=idx).to_parquet(u_dir / f"{coin}USDT.parquet")
+
+    _, map1 = gm._compute_net_costed_top150_pillars(tmp_path, "2024-01-01", "2024-05-29")
+    hl_k = sorted(k for k in map1 if k.startswith("hl_"))
+    assert len(hl_k) >= 1
+    p_full1 = gm.load_grand_main_real_panel_from_disk(tmp_path, start_date="2024-01-01", end_date="2024-05-29")
+    hl_sim1 = gm.simulate_grand_main_stack(p_full1, gm.GrandMainStackConfig(venue_mode=gm.VENUE_MODE_HL_ONLY))
+
+    # Now blank first 15 Binance BTC closes AND crash last 25 Binance BTC closes by -60%!
+    px_bn_mut = [float("nan")] * 15 + [50_000.0] * 110 + [50_000.0 * (0.94 ** j) for j in range(25)]
+    pd.DataFrame({"close": px_bn_mut, "qvol": [5e8] * len(idx)}, index=idx).to_parquet(u_dir / "BTCUSDT.parquet")
+    _, map2 = gm._compute_net_costed_top150_pillars(tmp_path, "2024-01-01", "2024-05-29")
+    for k in hl_k:
+        assert map2[k][4] == map1[k][4], f"HL pillar {k} date axis shifted by Binance BTC blanking!"
+        assert map2[k][0] == map1[k][0], f"HL pillar {k} returns shifted by Binance BTC mutation!"
+    p_full2 = gm.load_grand_main_real_panel_from_disk(tmp_path, start_date="2024-01-01", end_date="2024-05-29")
+    hl_sim2 = gm.simulate_grand_main_stack(p_full2, gm.GrandMainStackConfig(venue_mode=gm.VENUE_MODE_HL_ONLY))
+    assert hl_sim2["portfolio_telemetry"]["latest_regime"] == hl_sim1["portfolio_telemetry"]["latest_regime"]
+    assert hl_sim2["decimal_nav_accounting"]["ending_nav_usd"] == hl_sim1["decimal_nav_accounting"]["ending_nav_usd"]
+
+
