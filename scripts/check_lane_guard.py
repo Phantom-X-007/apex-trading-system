@@ -7,10 +7,15 @@ Mechanically enforces the boundary between:
 Rules:
   1. A PR may NOT mix Lane B files with Lane A production code (`FAIL_MIXED_A+B`).
      Shared/neutral paths (`tests/`, `docs/`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`)
-     are permitted alongside either lane (except protected `docs/HL_EDGE.md` and
-     `tests/test_evidence_laneD.py`, which are strictly Lane B).
+     are permitted alongside either lane (except protected `docs/HL_EDGE.md` and the
+     gate tests listed in `LANE_B_EXACT`, which are strictly Lane B).
   2. In CI (`--require-lane-b-label`), any PR touching Lane B files MUST carry the
      `lane-b` GitHub label so live/security/CI paths are never modified silently.
+
+Diffs are read with `--no-renames -z`: a rename is reported as delete-old + add-new
+(so moving a Lane B file away from its protected path is still Lane B), and paths are
+NUL-separated so git never C-quotes a non-ASCII name past the prefix checks.
+Every Lane B path must also be covered by `.github/CODEOWNERS` (tests/test_lane_guard.py).
 """
 from __future__ import annotations
 
@@ -44,19 +49,28 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "apex/live/oms_switches.py",
     "apex/runner_names.py",
     "apex/app/server.py",
+    "apex/app/controls.py",            # arms mainnet, sets cap_usd, writes HALT/FLATTEN
     "apex/security_audit.py",
     "apex/trials.py",
     "docs/HL_EDGE.md",
-    "tests/test_evidence_laneD.py",
-    # The lane guard itself cannot be silently weakened in a Lane A PR
+    # Protected active runners & launchers (AGENTS.md)
+    "scripts/fund_tick.py",
+    "scripts/keepalive.ps1",
+    "scripts/install_all_tasks.ps1",
+    "apex/research_jobs.py",
+    # The lane guard and the tests that ARE the gates cannot be weakened in a Lane A PR
     "scripts/check_lane_guard.py",
+    "tests/test_lane_guard.py",
+    "tests/test_live_reachability.py",
+    "tests/test_runner_names.py",
+    "tests/test_evidence_laneD.py",
 })
 
 LANE_B_PREFIXES: tuple[str, ...] = (
+    "apex/live/",      # whole folder: fast_watch, twin_exec, testnet_check, ... drive testnet/paper order flow
+    ".github/",        # workflows, actions, CODEOWNERS, dependabot, ...
     "mev_bot/",
     "contracts/",
-    ".github/workflows/",
-    ".github/CODEOWNERS",
 )
 
 NEUTRAL_PREFIXES: tuple[str, ...] = (
@@ -145,30 +159,25 @@ def evaluate_paths(
     }
 
 
-def _git_changed_files(root: Path, base: str, head: str) -> list[str]:
+def _git_z(root: Path, cmd: str, *args: str) -> list[str]:
+    """Run `git <cmd> -z ...` (NUL-separated, never C-quoted) and return the non-empty paths."""
     out = subprocess.check_output(
-        ["git", "-C", str(root), "diff", "--name-only", f"{base}...{head}"],
+        ["git", "-C", str(root), cmd, "-z", *args],
         text=True,
         encoding="utf-8",
         errors="replace",
     )
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return [p for p in out.split("\0") if p.strip()]
+
+
+def _git_changed_files(root: Path, base: str, head: str) -> list[str]:
+    return _git_z(root, "diff", "--name-only", "--no-renames", f"{base}...{head}")
 
 
 def _git_working_tree_files(root: Path) -> list[str]:
-    tracked = subprocess.check_output(
-        ["git", "-C", str(root), "diff", "--name-only", "HEAD"],
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    ).splitlines()
-    untracked = subprocess.check_output(
-        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    ).splitlines()
-    return [p.strip() for p in (*tracked, *untracked) if p.strip()]
+    tracked = _git_z(root, "diff", "--name-only", "--no-renames", "HEAD")
+    untracked = _git_z(root, "ls-files", "--others", "--exclude-standard")
+    return [*tracked, *untracked]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
