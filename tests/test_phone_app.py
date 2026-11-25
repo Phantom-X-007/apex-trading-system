@@ -16,8 +16,8 @@ V2_HTML = STATIC / "v2" / "index.html"
 
 
 def test_sw_caches_v2_assets_and_evicts_old_shell():
-    from apex.app import server as S
-    maj, mn = S.VERSION.split(".")[:2]
+    from apex.app import version as V
+    maj, mn = V.VERSION.split(".")[:2]          # the static shell follows apex/app/version.py
     info = PD.check_sw_v2_support(SW)
     assert info["ok"] is True
     assert info["caches_v2"] is True

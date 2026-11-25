@@ -29,6 +29,7 @@ from apex.app import arsenal_data as AD
 from apex.app import predictions_data as PD
 from apex.app import remote as R
 from apex.app import server as S
+from apex.app import version as V
 from tests.test_app import TOKEN, _req, root, server  # noqa: F401  (fixtures)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +51,7 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Institutional v17
 
 
 def test_sprint17_version_sw_and_95_engine_arsenal(server, root, monkeypatch):
-    maj, mn = S.VERSION.split(".")[:2]
+    maj, mn = V.VERSION.split(".")[:2]          # the static shell follows apex/app/version.py
     assert int(maj) >= 19
     code, body, _ = _req(server, "/api/ping")
     assert code == 200 and json.loads(body)["version"] == S.VERSION

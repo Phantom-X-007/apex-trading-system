@@ -25,6 +25,12 @@ if (IS_PREVIEW) document.body.classList.add("investor-preview");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const isNum = (v) => typeof v === "number" && isFinite(v);
 const DASH = '<span class="faint">–</span>';
+function mainnetTag(mn) {                                 // [text, armed] from /api/mainnet; the cap is owner-only data
+  if (!mn || typeof mn !== "object" || typeof mn.armed === "undefined") return ["MAINNET STATUS –", false];
+  if (mn.armed) return ["MAINNET ARMED", true];
+  const cap = mn.config && mn.config.cap_usd;
+  return [!VIEWER && isNum(cap) ? `MAINNET DISARMED · ${usd(cap, 0)} CAP` : "MAINNET DISARMED", false];
+}
 function usd(v, d = 0) { return isNum(v) ? (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : DASH; }
 function susd(v, d = 0) { if (!isNum(v)) return DASH; const s = (v > 0 ? "+" : v < 0 ? "−" : "") + "$" + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }); return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>`; }
 function kusd(v) { if (!isNum(v)) return DASH; const a = Math.abs(v), s = v < 0 ? "−$" : "$"; return a >= 1e6 ? s + (a / 1e6).toFixed(2) + "M" : a >= 1e4 ? s + (a / 1e3).toFixed(1) + "k" : s + a.toLocaleString("en-US", { maximumFractionDigits: 0 }); }
@@ -99,7 +105,7 @@ function slim(k, body) {                                  // what the pages read
 // raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
 // (401: a link that was replaced or removed) clears the copy too.
 const CACHE_NS = "apex2.c.owner:";
-const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency|admin(?:\/[^?]*)?)(\?|$)/;
+const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone
 function saveCache(k, body) {
   if (VIEWER || NEVER_KEPT.test(k)) return;
   try {
@@ -135,7 +141,7 @@ const keyOf = (path, params) => path + (params ? "?" + new URLSearchParams(param
 async function api(path, params) {
   const q = params ? "?" + new URLSearchParams(params).toString() : "";
   const hdrs = { "X-APEX-Token": TOKEN };
-  if (IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
+  if (typeof IS_PREVIEW !== "undefined" && IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
   const r = await fetch(path + q, { headers: hdrs, cache: "no-store" });
   const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
   if (r.status === 401) purgeCache(null);                 // this page's link no longer opens the app: nothing it kept may be shown again
@@ -144,7 +150,7 @@ async function api(path, params) {
 }
 async function post(path, body) {
   const hdrs = { "X-APEX-Token": TOKEN, "Content-Type": "application/json" };
-  if (IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
+  if (typeof IS_PREVIEW !== "undefined" && IS_PREVIEW) hdrs["X-APEX-View-As"] = "viewer";
   const r = await fetch(path, { method: "POST", headers: hdrs, body: JSON.stringify(body) });
   return r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
 }
@@ -398,9 +404,17 @@ let HIDE = !!store.get("hide", false);
 const eqv = (v, d = 0) => (HIDE && isNum(v) ? "$••••" : usd(v, d));
 const EYE = (off) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>${off ? '<path d="M3 3l18 18"/>' : ""}</svg>`;
 const MONEY_TIP = { live: "Real money: the Hyperliquid mainnet pilot", testnet: "Hyperliquid's practice exchange: real orders, demo money", paper: "Simulated books at real market prices" };
-const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "paper" : "testnet"), paper: store.get("paper", null), stage: store.get("stage", "all"), drawer: null, healthOpen: false,
+const BRAND_LOCK_VER = "apex-ember-v31-no-testnet";
+if (store.get("brandLock") !== BRAND_LOCK_VER) {
+  const _savedTheme = store.get("themeId");
+  if (!_savedTheme || _savedTheme === "obsidian-acid") store.set("themeId", "apex-ember");
+  if (store.get("money") === "testnet") store.set("money", "live");
+  store.set("density", "simple");
+  store.set("brandLock", BRAND_LOCK_VER);
+}
+const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "paper" : "live"), paper: store.get("paper", null), stage: store.get("stage", "all"), drawer: null, healthOpen: false,
   logName: null, logGrep: "", logN: 400, logFollow: true, docName: null, showInactive: false, interval: ["15m", "1h", "4h", "1d"].includes(store.get("interval")) ? store.get("interval") : "1h",
-  termCoin: store.get("termCoin", "BTC"), termTab: store.get("termTab", "positions"), themeId: store.get("themeId", "obsidian-acid"),
+  termCoin: store.get("termCoin", "BTC"), termTab: store.get("termTab", "positions"), themeId: store.get("themeId", "apex-ember") || "apex-ember",
   workspace: store.get("workspace", VIEWER ? "family_office_lp" : "executive"),
   density: VIEWER ? "simple" : (["simple", "pro"].includes(store.get("density")) ? store.get("density") : "simple"),
   homeLens: store.get("homeLens", "best"),
@@ -410,6 +424,9 @@ const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "
   totalProfile: store.get("totalProfile", "MAX_PROP_50V"),
   simCapitalUsd: isNum(store.get("simCapitalUsd")) ? store.get("simCapitalUsd") : 100000,
   streamLive: { mode: "init", at: 0, grand_main: null },
+  wrTab: "radar",
+  wrOrient: "vertical",
+  wrGateFilter: "ALL",
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 if (typeof document !== "undefined" && document.body && document.body.dataset) document.body.dataset.density = UI.density;
 const tnName = () => { const d = D("/api/desk"), o = D("/api/overview"); return (d && d.testnet_runner) || (o && o.testnet && o.testnet.runner) || null; };
@@ -498,26 +515,26 @@ const ICON = {
 };
 // Each section's tabs, most used first, in plain words. Every classic page lives in one of them (OLD_PAGES below).
 const SECTIONS = [
-  { id: "home", label: "Home", title: "Fund", q: "How is the fund", group: "COMMAND", tabs: [["overview", "Overview"], ["cockpit", "Cockpit"], ["accounts", "All accounts"]] },
+  { id: "home", label: "Home", title: "Fund", q: "How is the fund", group: "COMMAND", tabs: [["launch", "Launch live"], ["overview", "Research lab"], ["cockpit", "Cockpit"], ["accounts", "All accounts"]] },
   { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal", group: "COMMAND" },
   { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", group: "EXECUTION", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
-  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["arsenal", "Prime stack and arsenal"], ["predictions", "Predictions and performance"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
+  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["stacks", "Alpha engines"], ["predictions", "Live signals"], ["arsenal", "Full library"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
-  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits"], ["warroom", "War room"]] },
-  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", group: "PLATFORM", tabs: [["golive", "Go live"], ["balances", "Balances"], ["venues", "Venues and accounts"], ["portfolio", "Portfolio"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
+  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits and stops"], ["warroom", "War room"]] },
+  { id: "treasury", label: "Capital", title: "Capital & Venues", q: "Where capital runs", group: "PLATFORM", tabs: [["golive", "Go live"], ["venues", "Venues and custody"], ["licensing", "Investor room"], ["balances", "Balances"], ["portfolio", "Portfolio"], ["desk", "Intafaced desk"]] },
   { id: "system", label: "System", title: "System", q: "Is everything running", group: "PLATFORM", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
-  { id: "admin", label: "Admin", title: "Super-Admin Console", q: "Who is licensed and active", group: "SUPER-ADMIN", ownerOnly: true, tabs: [["control", "Control plane"], ["tenants", "Licensees"], ["telemetry", "User tracking"], ["audit", "Audit chain"]] },
+  { id: "admin", label: "Admin", title: "Super-Admin Console", q: "Licensees and governance", group: "INTERNAL OPS", ownerOnly: true, tabs: [["control", "Control plane"], ["tenants", "Licensees"], ["telemetry", "User tracking"], ["audit", "Audit chain"]] },
 ];
 // The classic page lists no Phones page for a view-only link (it carries the links and the alert topic): neither does this one.
-const OWNER_TABS = { system: ["phones"] };
+const OWNER_TABS = { home: ["launch"], system: ["phones"] };
 // Declutter the primary bar: secondary, sandbox, and legacy tabs stay 1 click away in the quiet "More" menu and Ctrl+K.
 const SECONDARY_TABS = {
-  home: ["accounts"],
+  home: ["overview", "cockpit", "accounts"],
   trade: ["testnet", "models"],
   markets: ["memes", "options", "outcomes"],
   strategies: ["pipeline", "studio", "runners", "forward", "papers", "statarb", "fund", "research", "copy"],
-  treasury: ["portfolio", "desk", "licensing"],
+  treasury: ["balances", "portfolio", "desk"],
   system: ["logs", "control", "docs", "guide"],
 };
 const tabsOf = (s) => (s.tabs || []).filter(([k]) => !(VIEWER && (OWNER_TABS[s.id] || []).includes(k)));
@@ -566,15 +583,15 @@ const VIEWER_HIDDEN_TABS = {
   treasury: ["golive", "desk"],
 };
 const WORKSPACES = [
-  { ws: "home", label: "Home", href: "#/home", icon: "home", q: "How is the fund", group: "COMMAND", sections: ["home"] },
-  { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "What do we hold and what is moving", group: "EXECUTION", sections: ["trade", "terminal", "markets", "coin"],
-    primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null], ["#/markets/moving", "Markets", "markets", "moving"]],
-    lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/testnet", "Testnet account", "trade", "testnet"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
-  { ws: "strategies", label: "Strategies", href: "#/strategies/stacks", icon: "strategies", q: "What earns", group: "ALPHA & RISK", sections: ["strategies"] },
-  { ws: "risk", label: "Risk", href: "#/risk/limits", icon: "risk", q: "What can hurt us", group: "ALPHA & RISK", sections: ["risk"] },
-  { ws: "money", label: "Money", href: "#/treasury/golive", viewerHref: "#/treasury/licensing", icon: "treasury", q: "Where is the money", group: "PLATFORM", sections: ["treasury"] },
-  { ws: "system", label: "System", href: "#/system/status", viewerHref: "#/system/guide", icon: "system", q: "Is everything running", group: "PLATFORM", sections: ["system"] },
-  { ws: "admin", label: "Admin", href: "#/admin", icon: "admin", q: "Who is licensed and active", group: "SUPER-ADMIN", ownerOnly: true, sections: ["admin"] },
+  { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
+  { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
+    primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
+    lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
+  { ws: "strategies", label: "Strategies", href: "#/strategies/stacks", icon: "strategies", q: "6 independent alpha engines & live signals", group: "FUND PLATFORM", sections: ["strategies"] },
+  { ws: "risk", label: "Risk", href: "#/risk/limits", icon: "risk", q: "Kill switches, limits & crisis proof", group: "FUND PLATFORM", sections: ["risk"] },
+  { ws: "money", label: "Capital", href: "#/treasury/venues", viewerHref: "#/treasury/licensing", icon: "treasury", q: "Venues, go-live & investor room", group: "FUND PLATFORM", sections: ["treasury"] },
+  { ws: "admin", label: "Admin", href: "#/admin", icon: "admin", q: "Internal operator console: licensees, MRR & audit", group: "INTERNAL OPS", ownerOnly: true, sections: ["admin"] },
+  { ws: "system", label: "System", href: "#/system/status", viewerHref: "#/system/guide", icon: "system", q: "Local services, jobs & logs", group: "INTERNAL OPS", proOnly: true, sections: ["system"] },
 ];
 const MOBILE_WS_OWNER = ["home", "trading", "strategies", "risk", "money", "admin"];
 const MOBILE_WS_VIEWER = ["home", "strategies", "risk", "money", "system"];
@@ -583,13 +600,29 @@ function drawChrome(R) {
   const curWs = visWorkspaces.find((w) => w.sections.includes(R.sec)) || visWorkspaces[0];
   let lastGroup = "";
   $("#rail-links").innerHTML = visWorkspaces.map((w) => {
-    const grp = w.group && w.group !== lastGroup ? `<div class="rail-group">${esc(w.group)}</div>` : "";
+    const proCls = w.proOnly ? " pro-only" : "";
+    const isOpsHeader = w.group === "INTERNAL OPS";
+    const grp = w.group && w.group !== lastGroup
+      ? `<div class="rail-group${isOpsHeader ? " rail-group-ops" : " pro-only"}">${esc(w.group)}</div>`
+      : "";
     lastGroup = w.group || lastGroup;
-    const badge = w.ownerOnly ? '<span class="rail-owner-badge">OWNER</span>' : "";
+    const badge = w.ownerOnly ? '<span class="rail-owner-badge">OPS</span>' : "";
     const href = (VIEWER && w.viewerHref) ? w.viewerHref : w.href;
     const on = curWs && curWs.ws === w.ws;
-    return `${grp}<a class="nav ${on ? "on" : ""}${w.ownerOnly ? " nav-owner" : ""}" href="${href}" ${on ? 'aria-current="page"' : ""} title="${esc(w.q)}">${icon(w.icon)}<span>${w.label}</span>${badge}</a>`;
+    return `${grp}<a class="nav ${on ? "on" : ""}${w.ownerOnly ? " nav-owner" : ""}${proCls}" href="${href}" ${on ? 'aria-current="page"' : ""} title="${esc(w.q)}">${icon(w.icon)}<span>${w.label}</span>${badge}</a>`;
   }).join("");
+  const railFoot = document.querySelector(".rail-foot");
+  if (railFoot && !VIEWER) {
+    let sw = $("#rail-mode-sw");
+    if (!sw) {
+      sw = document.createElement("div");
+      sw.id = "rail-mode-sw";
+      sw.className = "rail-mode-sw";
+      railFoot.prepend(sw);
+    }
+    const isPro = UI.density === "pro";
+    sw.innerHTML = `<button type="button" data-density-set="simple" aria-pressed="${!isPro}">Focus</button><button type="button" data-density-set="pro" aria-pressed="${isPro}">Pro</button>`;
+  }
   const mobIds = VIEWER ? MOBILE_WS_VIEWER : MOBILE_WS_OWNER;
   const mobWs = mobIds.map((id) => visWorkspaces.find((w) => w.ws === id)).filter(Boolean);
   $("#tabbar").innerHTML = mobWs.map((w) => {
@@ -601,14 +634,14 @@ function drawChrome(R) {
   if (onMob && typeof onMob.scrollIntoView === "function") { try { onMob.scrollIntoView({ inline: "center", block: "nearest" }); } catch (_) {} }
   const s = SECTIONS.find((x) => x.id === R.sec);
   if (curWs && Array.isArray(curWs.primary)) {
-    const linkWs = ([href, label, secId, tabId]) => {
+    const linkWs = ([href, label, secId, tabId, proOnly]) => {
       const on = R.sec === secId && (tabId === null || R.tab === tabId);
-      return `<a href="${href}" class="${on ? "on" : ""}" ${on ? 'aria-current="page"' : ""}>${esc(label)}</a>`;
+      return `<a href="${href}" class="${on ? "on" : ""}${proOnly ? " pro-only" : ""}" ${on ? 'aria-current="page"' : ""}>${esc(label)}</a>`;
     };
     const extra = (curWs.lab || []).filter(([, , secId, tabId]) => !(VIEWER && (VIEWER_HIDDEN_TABS[secId] || []).includes(tabId)));
     const activeExtra = extra.find(([, , secId, tabId]) => R.sec === secId && R.tab === tabId);
     const moreHtml = extra.length
-      ? `<details class="tab-more${activeExtra ? " on" : ""}"><summary aria-label="More pages">${activeExtra ? `Lab · ${esc(activeExtra[1])}` : `Lab (${extra.length})`} ▾</summary><div class="tab-more-menu" role="menu">${extra.map(linkWs).join("")}</div></details>`
+      ? `<details class="tab-more pro-only${activeExtra ? " on" : ""}"><summary aria-label="More pages">${activeExtra ? `Lab · ${esc(activeExtra[1])}` : `Lab (${extra.length})`} ▾</summary><div class="tab-more-menu" role="menu">${extra.map(linkWs).join("")}</div></details>`
       : "";
     $("#tabs").innerHTML = curWs.primary.map(linkWs).join("") + moreHtml;
   } else if (s && s.tabs) {
@@ -620,13 +653,13 @@ function drawChrome(R) {
     const linkHtml = ([k, t]) => `<a href="#/${s.id}/${k}" class="${R.tab === k ? "on" : ""}" ${R.tab === k ? 'aria-current="page"' : ""}>${esc(t)}</a>`;
     const moreLabel = s.id === "strategies" ? "Quant Lab" : "More";
     const moreHtml = extra.length
-      ? `<details class="tab-more${activeExtra ? " on" : ""}"><summary aria-label="More pages">${activeExtra ? `${moreLabel} · ${esc(activeExtra[1])}` : `${moreLabel} (${extra.length})`} ▾</summary><div class="tab-more-menu" role="menu">${extra.map(linkHtml).join("")}</div></details>`
+      ? `<details class="tab-more pro-only${activeExtra ? " on" : ""}"><summary aria-label="More pages">${activeExtra ? `${moreLabel} · ${esc(activeExtra[1])}` : `${moreLabel} (${extra.length})`} ▾</summary><div class="tab-more-menu" role="menu">${extra.map(linkHtml).join("")}</div></details>`
       : "";
     $("#tabs").innerHTML = primary.map(linkHtml).join("") + moreHtml;
   } else {
     $("#tabs").innerHTML = "";
   }
-  $("#money").innerHTML = Object.entries(MONEY).map(([k, t]) => `<button data-money="${k}" aria-pressed="${UI.money === k}" title="${esc(MONEY_TIP[k])}">${t}</button>`).join("");
+  $("#money").innerHTML = Object.entries(MONEY).filter(([k]) => k !== "testnet").map(([k, t]) => `<button data-money="${k}" aria-pressed="${UI.money === k}" title="${esc(MONEY_TIP[k])}">${t}</button>`).join("");
   const pick = $("#book-pick"), sel = $("#book-select");
   pick.hidden = UI.money !== "paper";
   if (UI.money === "paper") {
@@ -695,7 +728,7 @@ function healthLine0() {
   const items = bad.map((b) => esc(b)).concat(stopped.map((l) => `${esc(l.label)} has stopped (${esc(l.note)})`));
   const at = tms(o.health && o.health.at);
   const d = new Date(), clk = `<span class="clock num">${d.toISOString().slice(11, 16)} UTC · ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })} here</span>`;
-  if (!items.length) return `<span class="dot ok"></span>All running · status check ${ago(at)}${om.cached ? " · saved copy" : ""} ${clk}`;
+  if (!items.length) return `<span class="hl-quiet-ok"><span class="dot ok"></span>All running · status check ${ago(at)}${om.cached ? " · saved copy" : ""} ${clk}</span>`;
   return `<span class="dot warn"></span><b>${items.length} thing${items.length === 1 ? "" : "s"} to look at</b> · status check ${ago(at)}
     <button class="ghost" data-health-toggle aria-expanded="${UI.healthOpen}">${UI.healthOpen ? "Hide" : "Show"}</button><a href="#/system/status">System ›</a> ${clk}
     ${UI.healthOpen ? `<div class="health-detail">${items.map((x) => `<div>${x}</div>`).join("")}</div>` : ""}`;
@@ -705,7 +738,19 @@ function healthLine0() {
 const PAGES = {};
 const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.venue || "account")}…</div>`
   : A.notConnected && A.money === "testnet" ? `<div class="card">${nc(A.venue + " account", "The app finds the testnet account's address in the testnet copy's startup check (state/testnet_check/log.jsonl), and has none: the copy has not started on this PC, or its log is gone. Restart the testnet copy (System) and look again.")}</div>`   // audit A7: this used to send the owner to the mainnet setup
-  : A.notConnected ? `<div class="card">${nc(A.venue + " account", "Turns on when the mainnet account address is entered on Treasury › Go live. It is read publicly; no key is needed to watch it.")}<a href="#/treasury/golive">Open Treasury › Go live ›</a></div>`
+  : A.notConnected ? `<section class="card full wr-empty-cta">
+      <div class="wr-empty-cta-body">
+        <div>
+          <div class="wr-eyebrow">LIVE MAINNET PLUGIN · READ-ONLY WATCH READY</div>
+          <h3>Ready for Your Live Hyperliquid Account</h3>
+          <p class="small soft">Paste your public wallet address on <b>Capital › Go live</b> to track live balances, open positions, and real P&amp;L here automatically. No private key is needed to view.</p>
+        </div>
+        <div class="wr-empty-cta-actions">
+          <a class="lh-btn-primary" href="#/treasury/golive">Plug In Live Account &rsaquo;</a>
+          <button type="button" class="lh-btn-ghost" data-money="paper">View Paper Book Instead</button>
+        </div>
+      </div>
+    </section>`
   : `<div class="card"><div class="err">${esc(A.venue || "The account")} could not be read: ${esc(A.error || "no answer yet")}</div></div>`;
 const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", paper: "Paper (simulated)" }[UI.money]);
 
@@ -782,18 +827,12 @@ function activeHeroScenario(gm) {
 }
 
 function heroModeSwitcherHtml(gm) {
-  const omni = (gm && gm.full_system_omnibus) || {};
-  const ts = (gm && gm.total_system_12pillar_suite) || {};
-  const tsHl = ts.headline || {};
-  const omniCount = isNum(omni.total_sleeves) ? `${omni.total_sleeves}-Engine` : "82-Engine";
-  const mpTxt = isNum(tsHl.max_prop_50v_cagr_pct) ? `${tsHl.max_prop_50v_cagr_pct.toFixed(1)}%` : "144.7%";
-  const drTxt = isNum(tsHl.dynamic_ratchet_cagr_pct) ? `${tsHl.dynamic_ratchet_cagr_pct.toFixed(1)}%` : "86.4%";
   const modes = [
-    ["real_pc", "1 · Real-PC Main Stack", "Verified PC data + incremental paper book"],
-    ["omnibus_82", `2 · ${omniCount} Full Omnibus`, "Real sleeves + 16 external infra engines (offline model)"],
-    ["total_12pillar", `3 · 12-Pillar Total-System (${mpTxt} Max-Prop / ${drTxt} Ratchet) + Flashloans & MEV`, "5 profiles + 12 pillars + 6-vector flashloans & 8-gate safety"],
+    ["real_pc", "6 Stacks & Netting", "6 independent same-account stacks + pre-execution netting + simulated (paper) real-PC study"],
+    ["omnibus_82", "Alpha Frontier", "3D compounding ridge, honest 80%->160%->200-300% benchmark ladder & 91-engine omnibus"],
+    ["total_12pillar", "Live Edge & MEV", "Live 6-source public market scanner, 6-vector 0-bp flashloans, 12-pillar total-system & risk oscilloscope"],
   ];
-  return `<div class="chips" role="tablist" aria-label="APEX System Mode Switcher" data-v20-mode-switcher="1" style="margin:8px 0 4px">
+  return `<div class="ax-tabs" role="tablist" aria-label="APEX System Mode Switcher" data-v20-mode-switcher="1">
     ${modes.map(([id, lbl, tipTxt]) => `<button type="button" role="tab" data-hero-mode="${id}" class="${UI.heroMode === id ? "on" : ""}" aria-selected="${UI.heroMode === id}" title="${esc(tipTxt)}">${esc(lbl)}</button>`).join("")}
   </div>`;
 }
@@ -869,7 +908,7 @@ function unifiedEnginesStripHtml() {
     : `<div class="small muted">Engine heartbeats will appear once <code>/api/cockpit</code> finishes reading on-disk state.</div>`;
   return `<section class="card full" data-v20-engines-strip="1" aria-label="Unified Multi-Engine Execution Strip">
     <h2 style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
-      <span>Unified Multi-Engine Execution Strip <span class="small muted" style="font-weight:400">(${activeCnt}/${totalCnt || 8} ready/active · zero unauthorized live orders)</span></span>
+      <span>Unified Multi-Engine Execution Strip <span class="small muted" style="font-weight:400">(${totalCnt ? `${activeCnt}/${totalCnt}` : "–"} ready/active · zero unauthorized live orders)</span></span>
       <span class="aside" style="display:flex;align-items:center;gap:8px">${pill("PAPER / TESTNET / OFFLINE MODELS", "info")} ${tickAllBtn}</span>
     </h2>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;margin-top:8px">${pillsHtml}</div>
@@ -906,7 +945,7 @@ function frontierHomeHeroHtml() {
       : (hasGm
         ? (gm.forward_active
           ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `Paper Mode · Live Market Data (Tick #${ft.ledger_entries})` : "Paper Mode · Live Market Data", "ok")
-          : pill("Paper Mode · Verified Real-PC Study", "info"))
+          : pill("Paper Mode · Simulated Study (Real-PC Data)", "info"))
         : pill("Paper Shadow · Not Initialized", "warn"));
   const proProv = hasGm ? `<span class="pro-only">${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ft.ledger_valid === true ? pill(`Ledger VALID${isNum(ft.ledger_entries) ? " (" + ft.ledger_entries + ")" : ""}`, "ok") : pill("Ledger unverified", "warn")}</span>` : "";
   const switcherHtml = heroModeSwitcherHtml(gm);
@@ -943,7 +982,7 @@ function frontierHomeHeroHtml() {
     ? pill(`Feeds ${vf.fresh_count}/${vf.total_count} fresh`, vf.all_fresh ? "ok" : "warn")
     : "";
   const realPcToggle = mode === "real_pc"
-    ? `<div class="chips" role="group" aria-label="Real-PC Margin View" style="margin-top:6px">
+    ? `<div class="ax-sub-toggle" role="group" aria-label="Real-PC Margin View">
         <button type="button" data-realpc-view="separate" class="${UI.realPcView === "separate" ? "on" : ""}" aria-pressed="${UI.realPcView === "separate"}">Separate Margin (${isNum(vs.cagr_pct) ? "+" + vs.cagr_pct.toFixed(1) + "%" : "All Venues"})</button>
         <button type="button" data-realpc-view="hl_only" class="${UI.realPcView === "hl_only" ? "on" : ""}" aria-pressed="${UI.realPcView === "hl_only"}">Pure HL-Only (${isNum(vs.hl_only_cagr_pct) ? "+" + vs.hl_only_cagr_pct.toFixed(1) + "%" : "Hyperliquid"})</button>
       </div>`
@@ -953,17 +992,17 @@ function frontierHomeHeroHtml() {
   const subParts = [];
   if (mode === "total_12pillar") {
     const p = scen.profileObj || {};
-    subParts.push(`Profile ${p.profile || UI.totalProfile} · 12 orthogonal pillars · ${ts.crises_survived || 7}/7 crises survived`);
+    subParts.push(`Profile ${p.profile || UI.totalProfile} · 12 orthogonal pillars${isNum(ts.crises_survived) && isNum(ts.crises_total) ? ` · ${ts.crises_survived}/${ts.crises_total} crises survived (model)` : ""}`);
     if (p.yr1_nav_usd && p.yr2_nav_usd && p.yr3_projected_nav_usd) {
       subParts.push(`$200k → $${(Number(p.yr1_nav_usd) / 1e3).toFixed(1)}k Yr1 → $${(Number(p.yr2_nav_usd) / 1e6).toFixed(2)}M Yr2 → $${(Number(p.yr3_projected_nav_usd) / 1e6).toFixed(2)}M Yr3`);
     }
   } else if (mode === "omnibus_82") {
     const omni = (gm && gm.full_system_omnibus) || {};
-    subParts.push(`${omni.total_sleeves || 82} sleeves (${omni.real_pc_sleeves_count || 66} Real-PC + ${omni.external_infra_sleeves_count || 16} external infra) · ENB ${isNum(scen.enb) ? scen.enb.toFixed(2) : "–"}`);
+    subParts.push(`${isNum(omni.total_sleeves) ? omni.total_sleeves : "–"} sleeves (${isNum(omni.real_pc_sleeves_count) ? omni.real_pc_sleeves_count : "–"} Real-PC + ${isNum(omni.external_infra_sleeves_count) ? omni.external_infra_sleeves_count : "–"} external infra) · ENB ${isNum(scen.enb) ? scen.enb.toFixed(2) : "–"}`);
     subParts.push("Strictly OFFLINE_FULL_SYSTEM_INFRA_MODEL · zero live orders");
   } else {
-    if (isNum(hy.total_sleeves)) subParts.push(`${activeCore} active core sleeves selected from ${hy.total_sleeves} tested`);
-    if (isNum(hy.causally_quarantined_bleeders)) subParts.push(`${hy.causally_quarantined_bleeders} losing sleeves quarantined at 0%`);
+    if (isNum(hy.total_sleeves)) subParts.push(`6 independent alpha pods · ${activeCore} active engines`);
+    subParts.push("pre-execution netted on one account");
     if (ft.exact_conservation === true) subParts.push("$0.00 accounting residual");
   }
   const subLine = subParts.length ? subParts.join(" · ") : "Multi-venue realistic paper portfolio with no-mid-fill execution costs";
@@ -974,61 +1013,98 @@ function frontierHomeHeroHtml() {
       ? "Mode 2 · 82-Engine Full-System Omnibus (Real-PC + 16 External Infra Models)"
       : (VIEWER ? "APEX Institutional Showcase · Realistic Paper Track Record" : "APEX Flagship Super-Stack · Realistic Paper Portfolio");
 
+  const flSv = (fl && fl.safety_verifier) || {};
+  const flGates = isNum(flSv.gates_passed) && isNum(flSv.gates_total) ? `${flSv.gates_passed}/${flSv.gates_total}` : "";   // only when the verifier reported both
+  const omniTotal = gm.full_system_omnibus && gm.full_system_omnibus.total_sleeves, omniInfra = gm.full_system_omnibus && gm.full_system_omnibus.external_infra_sleeves_count;
   const fourthKpi = mode === "total_12pillar"
-    ? kpi("Flashloans & Safety", `${fl.vectors_count || 6} vectors`, `${(fl.safety_verifier && fl.safety_verifier.gates_passed) || 0}/${(fl.safety_verifier && fl.safety_verifier.gates_total) || 8} safety gates · DRY_RUN_PLAN_ONLY`)
+    ? kpi("Flashloans & Safety", isNum(fl.vectors_count) ? `${fl.vectors_count} vectors` : DASH, `${flGates ? `${flGates} safety gates` : "safety gates not reported"} · DRY_RUN_PLAN_ONLY`)
     : mode === "omnibus_82"
-      ? kpi("Diversification (ENB)", isNum(scen.enb) ? `ENB ${scen.enb.toFixed(2)}` : DASH, `${(gm.full_system_omnibus && gm.full_system_omnibus.total_sleeves) || 82} total sleeves · 16 infra models`)
+      ? kpi("Diversification (ENB)", isNum(scen.enb) ? `ENB ${scen.enb.toFixed(2)}` : DASH, `${isNum(omniTotal) ? omniTotal : "–"} total sleeves · ${isNum(omniInfra) ? omniInfra : "–"} infra models`)
       : kpi("Active Now", `${(gm.live_target_sleeves || []).length} sleeves`, `${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x gross" : DASH} · ${esc(regDisp)}`);
 
   let modeBody = "";
   if (mode === "total_12pillar") {
     modeBody = `
-      <div id="fv-home-total12" class="fv-panel-host" style="margin-top:12px"></div>
-      <div id="fv-home-flashloan" class="fv-panel-host" style="margin-top:12px"></div>
-      <div id="fv-home-allocator" class="fv-panel-host" style="margin-top:12px"></div>`;
+      <div id="fv-home-radar" class="fv-panel-host"></div>
+      <div id="fv-home-total12" class="fv-panel-host pro-only"></div>
+      <div id="fv-home-flashloan" class="fv-panel-host pro-only"></div>
+      <div id="fv-home-allocator" class="fv-panel-host pro-only"></div>`;
   } else if (mode === "omnibus_82") {
     modeBody = `
-      ${omnibusDetailHtml(gm)}
-      <div class="row wow-two-col" style="margin-top:12px">
-        <div id="fv-home-allocator" class="fv-panel-host"></div>
-        <div id="fv-home-funnel" class="fv-panel-host"></div>
-      </div>`;
+      <div id="fv-home-frontier" class="fv-panel-host"></div>
+      <div class="pro-only">${omnibusDetailHtml(gm)}</div>
+      <div id="fv-home-allocator" class="fv-panel-host pro-only"></div>`;
   } else {
     modeBody = `
-      <div class="fv-canvas-wrap" style="margin-top:12px"><canvas id="fv-home-equity" class="fv-canvas" width="920" height="220" aria-label="Flagship realistic paper equity curve"></canvas></div>
-      <div class="row wow-two-col" style="margin-top:12px">
-        <div id="fv-home-allocator" class="fv-panel-host"></div>
-        <div id="fv-home-funnel" class="fv-panel-host"></div>
-      </div>
-      <div id="fv-home-proof" class="fv-panel-host" style="margin-top:10px"></div>`;
+      <div class="ax-motion-stage"><canvas id="fv-home-motion" style="display:block;width:100%;height:220px" width="960" height="220" aria-label="APEX Capital in Motion multi-stack signal netting topology"></canvas></div>
+      <div id="fv-home-stacks" class="fv-panel-host"></div>
+      <div class="ax-section pro-only">
+        <div class="ax-section-head">
+          <span class="ax-section-title">REALISTIC PAPER EQUITY CURVE</span>
+          ${realPcToggle}
+        </div>
+        <div class="fv-canvas-wrap"><canvas id="fv-home-equity" class="fv-canvas" width="920" height="210" aria-label="Flagship realistic paper equity curve"></canvas></div>
+      </div>`;
   }
 
-  return `<section class="card full fv-hero" data-frontier-home="1" data-active-hero-mode="${esc(mode)}">
-    <div class="fv-hero-bar">
-      <div class="fv-hero-pills">${modePill} ${sseChip} ${fpbBadge} ${vfBadge} ${proProv}</div>
-      <div class="fv-hero-actions">${tickBtn} ${densBtn} ${prevBtn} ${docBtns}</div>
+  const imsNet = (gm && gm.independent_multi_stack && gm.independent_multi_stack.same_account_netting) || {};
+  const liveScan = (gm && gm.live_edge_scanner) || {};
+  const modeStatusTxt = mode === "total_12pillar"
+    ? "OFFLINE CALIBRATED MODEL · DRY-RUN PLAN ONLY"
+    : mode === "omnibus_82"
+      ? "OFFLINE FULL-SYSTEM MODEL · BENCHMARK FRONTIER"
+      : (gm.forward_active ? `PAPER SHADOW · BAR ${ft.latest_bar_date || "—"}` : "SIMULATED STUDY (PAPER) · ZERO LIVE ORDERS");
+  const fourthVal = mode === "total_12pillar"
+    ? `${liveScan.available && isNum(liveScan.total_live_signals) ? liveScan.total_live_signals + " live" : isNum(fl.vectors_count) ? fl.vectors_count + " vec" : "—"}`
+    : mode === "omnibus_82"
+      ? `${isNum(scen.enb) ? "ENB " + scen.enb.toFixed(1) : "—"}`
+      : (isNum(imsNet.netting_compression_pct) ? `-${imsNet.netting_compression_pct.toFixed(1)}%` : `${(gm.live_target_sleeves || []).length}`);
+  const fourthLbl = mode === "total_12pillar" ? "Live Signals / Safety" : mode === "omnibus_82" ? "Effective Bets (ENB)" : "Same-Account Netting";
+  const fourthSub = mode === "total_12pillar"
+    ? (flGates ? `${flGates} adversarial gates pass` : "safety gates not reported")
+    : mode === "omnibus_82"
+      ? (isNum(omniTotal) ? `${omniTotal} sleeves modeled` : "sleeve count not reported")
+      : `${isNum(imsNet.gross_leverage_unnetted) ? imsNet.gross_leverage_unnetted.toFixed(2) + "x -> " + imsNet.net_leverage_market.toFixed(2) + "x net" : esc(regDisp)}`;
+
+  return `<section class="ax-stage" data-frontier-home="1" data-active-hero-mode="${esc(mode)}">
+    <div class="ax-meta-bar pro-only">
+      <div class="ax-meta-left">
+        <span><span class="ax-dot-inline ${sseMode === "push" || sseMode === "poll" ? "ok" : "ember"}"></span>${esc(modeStatusTxt)}</span>
+        ${fpbBadge ? `<span>${fpbBadge}</span>` : ""}
+        ${vf.available ? `<span>FEEDS ${vf.fresh_count}/${vf.total_count}</span>` : ""}
+      </div>
+      <div class="ax-meta-actions">${tickBtn} ${prevBtn} ${docBtns}</div>
     </div>
-    ${switcherHtml}
-    ${realPcToggle}
-    <div class="fv-hero-head">
+    <div class="ax-hero-top">
       <div>
-        <div class="fv-eyebrow">${esc(eyebrow)}</div>
-        <div class="fv-hero-nav" data-live="gm_nav">${mode === "total_12pillar" ? esc(cagrDisp) : navDisp}</div>
-        <div class="small soft">${esc(subLine)}</div>
+        <div class="ember-eyebrow">SYSTEMATIC TRADING</div>
+        <div class="ax-title">CAPITAL IN MOTION</div>
+        <div class="ax-sub">${esc(subLine)}</div>
       </div>
-      <div class="fv-hero-meta small muted">
-        <span>Bar <b>${esc(ft.latest_bar_date || DASH)}</b></span>
-        <span>Gross <b data-live="gm_gross">${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH}</b></span>
-        <span>Regime <b data-live="gm_regime">${esc(regDisp)}</b></span>
-        ${ft.as_of_utc ? `<span>Tick ${ago(tms(ft.as_of_utc))}</span>` : ""}
+      ${switcherHtml}
+    </div>
+    <div class="ax-kpi-strip" aria-label="Flagship summary metrics">
+      <div class="ax-kpi">
+        <span class="ax-kpi-lbl">${mode === "total_12pillar" ? "Modeled CAGR" : "Portfolio NAV"}</span>
+        <span class="ax-kpi-val accent" data-live="gm_nav">${mode === "total_12pillar" ? esc(cagrDisp) : navDisp}</span>
+        <span class="ax-kpi-note">${esc(scen.modeLabel)}</span>
+      </div>
+      <div class="ax-kpi">
+        <span class="ax-kpi-lbl">Annual Return</span>
+        <span class="ax-kpi-val">${esc(cagrDisp)}</span>
+        <span class="ax-kpi-note">${mode === "real_pc" && isNum(vs.days) ? `${vs.days}d simulated study on real-PC data` : esc(scen.provenanceLabel)}</span>
+      </div>
+      <div class="ax-kpi">
+        <span class="ax-kpi-lbl">Sharpe / Worst DD</span>
+        <span class="ax-kpi-val">${esc(isNum(scen.sharpe) ? scen.sharpe.toFixed(2) : "—")} <span style="font-size:15px;color:#8e96a4">/ ${esc(ddDisp)}</span></span>
+        <span class="ax-kpi-note">${isNum(vs.oos_sharpe) && mode === "real_pc" ? `4-Fold OOS SR ${vs.oos_sharpe.toFixed(2)} · <=80% cap` : "independent <=80% margin cap"}</span>
+      </div>
+      <div class="ax-kpi">
+        <span class="ax-kpi-lbl">${esc(fourthLbl)}</span>
+        <span class="ax-kpi-val">${esc(fourthVal)}</span>
+        <span class="ax-kpi-note">${esc(fourthSub)}</span>
       </div>
     </div>
-    <section class="kpis" style="margin-top:10px" aria-label="Flagship summary metrics">
-      ${kpi("Annual Return (CAGR)", esc(cagrDisp), mode === "total_12pillar" ? esc((scen.profileObj && scen.profileObj.profile) || "MAX_PROP_50V") : (mode === "omnibus_82" ? esc(scen.modeLabel) : (isNum(vs.days) ? `${vs.days} days real market data` : "real PC market data")))}
-      ${kpi("Risk-Adjusted", esc(srDisp), mode === "total_12pillar" ? `ENB ${isNum(scen.enb) ? scen.enb.toFixed(2) : "–"} · 7/7 crises` : (isNum(vs.oos_sharpe) ? `4-Fold OOS SR ${vs.oos_sharpe.toFixed(2)}` : (isNum(scen.enb) ? `ENB ${scen.enb.toFixed(2)}` : "")))}
-      ${kpi("Worst Drawdown", esc(ddDisp), mode === "real_pc" && isNum(vs.hl_only_cagr_pct) ? `Pure HL-only ${vs.hl_only_cagr_pct >= 0 ? "+" : ""}${vs.hl_only_cagr_pct.toFixed(2)}%` : "independent ≤80% venue margin")}
-      ${fourthKpi}
-    </section>
     ${modeBody}
   </section>`;
 }
@@ -1053,8 +1129,8 @@ PAGES.home = {
     else {
       const Rk = riskOf(A), sinceTxt = A.since ? `Since ${day(A.since)}${A.money === "paper" ? " (first pass)" : " reset"}` : "Since the count began";
       const s = src(A.src, A.at, A.cached);
-      acctSnap = `<section class="card full" aria-label="Active account summary">
-        <h2>${esc(moneyWord())} Account Snapshot <span class="aside">${s}</span></h2>
+      acctSnap = `<section class="ax-acct-bar" aria-label="Active account summary">
+        <div class="ax-section-head"><span class="ax-section-title">${esc(moneyWord())} Account</span><span class="aside">${s}</span></div>
         <section class="kpis" aria-label="Headline numbers">
           ${kpi(tip("Net asset value", "What the account is worth now: cash plus open positions at today's prices."), A.equity === null || A.equity === undefined ? DASH : eqv(A.equity), esc(A.equityErr || moneyWord()), s, "nav")}
           ${kpi(esc(sinceTxt), isNum(A.pnl) ? susd(A.pnl) : DASH, A.pnlErr ? `<span class="warn-t">${esc(A.pnlErr)}</span>` : isNum(A.day) ? `Last 24 h <span data-live="pnl_24h">${susd(A.day)}</span>` : "", s, "pnl_reset")}
@@ -1063,28 +1139,47 @@ PAGES.home = {
           ${kpi(tip("Exposure", "Gross: everything held, long plus short, as a multiple of the account. Net: long minus short."), isNum(Rk.gx) ? `${num(Rk.gx, 2)}x` : DASH,
             Rk.gross !== undefined ? `<span class="num">L <span data-live="long">${kusd(Rk.long)}</span> · S <span data-live="short">${kusd(Rk.short)}</span> · net <span data-live="net">${kusd(Rk.net)}</span> · gross <span data-live="gross">${kusd(Rk.gross)}</span></span>` : "positions not read", src(A.openSrc || A.src, A.openAt || A.at, A.cached))}
         </section>
-        <details style="margin-top:8px"><summary class="small muted"><b>${A.money === "paper" ? "Profit since the first pass" : "Profit and loss since the reset"}</b></summary>
-          <div style="margin-top:8px">${lineChart(A.curve, { zero: true, sign: true, fmt: (v) => kusd(v), label: "P&L since the reset" })}</div>
-        </details>
       </section>`;
     }
-    const wsBar = workspaceBarHtml();
     const briefBlock = briefCardHtml(true);
-    const topBar = `<div class="v14-exec-strip">${moneyBanner()}${wsBar ? `<div class="v14-ws-inline pro-only">${wsBar}</div>` : ""}</div>`;
     const needList = needs();
-    return topBar
-      + `<div class="row">${frontierHomeHeroHtml()}</div>`
-      + `<div class="row">${unifiedEnginesStripHtml()}</div>`
-      + `<div class="row"><section class="card" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${needList.length ? pill(needList.length + " open", "warn") : pill("nothing", "ok")}</span></h2>${needsHtml()}</section>`
-      + `<section class="card wide" aria-labelledby="venues-h"><h2 id="venues-h">Venues</h2>${venuesHtml()}</section></div>`
-      + `<div class="row">${acctSnap}</div>`
-      + `<div class="row"><section class="card full"><details><summary><b>Deep Desk Brief, Legacy Paper Books &amp; Full Directory</b> <span class="small muted">(expand for classic views &amp; recent events)</span></summary>
-          <div style="margin-top:10px">${briefBlock ? `<div class="row">${briefBlock}</div>` : ""}
-          <div class="row"><section class="card wide" aria-labelledby="books-h">${booksHtml()}</section>
-          <section class="card" aria-labelledby="ev-h"><h2 id="ev-h">What happened</h2>${eventsHtml()}</section></div>
-          <div class="row">${sectionsHtml()}</div></div></details></section></div>`;
+    const venuesBar = `<section class="ax-venues-strip" aria-label="Connected venues">
+      <span class="mono small muted">VENUES</span>
+      <div class="ember-bracket-row">
+        ${venueChipsHtml()}
+      </div>
+      <a class="mono small" href="#/treasury/venues" style="color:#ff6a2b">4-Layer Hub &rsaquo;</a>
+    </section>`;
+    const alertBlock = needList.length
+      ? `<section class="card full" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${pill(needList.length + " open", "warn")}</span></h2>${needsHtml()}</section>`
+      : "";
+    if (!VIEWER && R && R.tab === "launch") {
+      return `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
+    }
+    return acctSnap
+      + frontierHomeHeroHtml()
+      + `<div class="pro-only">${venuesBar}</div>`
+      + alertBlock
+      + `<details class="pro-only" style="padding:12px 16px;border:1px solid rgba(255,255,255,.075);border-radius:12px;background:#0c0e13"><summary class="small muted" style="cursor:pointer"><b>Quant Pro &amp; Diagnostics</b> &nbsp;&middot;&nbsp; Engine Heartbeats, Capital Simulator, Sleeve Pruning, Venues &amp; Legacy Archive</summary>
+          <div style="margin-top:14px;display:flex;flex-direction:column;gap:14px">
+            <div class="row">${unifiedEnginesStripHtml()}</div>
+            <div class="row wow-two-col"><div id="fv-home-allocator" class="fv-panel-host"></div><div id="fv-home-funnel" class="fv-panel-host"></div></div>
+            <div id="fv-home-proof" class="fv-panel-host"></div>
+            <section class="card full" aria-labelledby="venues-h"><h2 id="venues-h">Venues</h2>${venuesHtml()}</section>
+            ${briefBlock ? `<div class="row">${briefBlock}</div>` : ""}
+            <div class="row"><section class="card wide" aria-labelledby="books-h">${booksHtml()}</section>
+            <section class="card" aria-labelledby="ev-h"><h2 id="ev-h">What happened</h2>${eventsHtml()}</section></div>
+            <div class="row">${sectionsHtml()}</div>
+          </div></details>`;
   },
 };
+function venueChipsHtml() {                              // one chip per venue the connectivity check reports, its dot from that check's tone
+  const vc = D("/api/venues/connectivity"), rows = vc && Array.isArray(vc.venues) ? vc.venues : null;
+  if (!rows) return '<span class="small muted">Venue status not loaded yet</span>';
+  if (!rows.length) return '<span class="small muted">No venues reported</span>';
+  const dot = (t) => (t === "ok" ? "ok" : t === "warn" || t === "bad" ? "warn" : "");
+  return rows.filter((v) => v && typeof v === "object").map((v) => `<span class="ember-bracket-chip" title="${esc(v.headline_status || "")}"><span class="ax-dot-inline ${dot(v.status_tone)}"></span>${esc(v.short_label || v.label || v.id || "")}</span>`).join("");
+}
 function needs() {
   const out = [], o = D("/api/overview"), dk = D("/api/desk"), mn = D("/api/mainnet");
   if (mn && mn.flatten) out.push({ text: "[Mainnet] FLATTEN is active on real-money account", go: "#/risk", where: "Risk" });
@@ -1126,7 +1221,7 @@ function venuesHtml() {
     const e = dk.engine || {};
     tiles.push(`<div class="venue"><b>Hyperliquid testnet</b>${L.ok ? pill(`Trading · ${dk.testnet_runner || "?"}`, "ok") : pill("Not read", "bad")}<span class="small muted">${e.status ? `Last pass ${esc(e.status)} ${ago(tms(e.at))}` : esc(L.error || "")}</span></div>`);
     const rd = dk.mainnet_readiness;
-    tiles.push(`<div class="venue"><b>Hyperliquid mainnet</b>${dk.mainnet_armed ? pill("Armed: real money", "bad") : pill(`Not armed${mn && mn.config && isNum(mn.config.cap_usd) ? " · " + usd(mn.config.cap_usd) + " cap" : ""}`, "warn")}<span class="small muted">${rd ? `${rd.green} of ${rd.total} go-live checks green` : ""}</span></div>`);
+    tiles.push(`<div class="venue"><b>Hyperliquid mainnet</b>${dk.mainnet_armed ? pill("Armed: real money", "bad") : pill(`Not armed${!VIEWER && mn && mn.config && isNum(mn.config.cap_usd) ? " · " + usd(mn.config.cap_usd) + " cap" : ""}`, "warn")}<span class="small muted">${rd ? `${rd.green} of ${rd.total} go-live checks green` : ""}</span></div>`);
   } else tiles.push(`<div class="venue">${failNote("/api/desk", null, "the trading desk")}</div>`);
   if (rr.length) tiles.push(`<div class="venue"><b>Paper books</b>${pill(`${paperBooks().length} running`, "")}<span class="small muted">simulated at real prices</span></div>`);
   for (const v of (a2 && a2.venues) || []) if (v.name !== "hyperliquid" && v.order_path !== "live") tiles.push(`<div class="venue"><b>${esc(v.label)}</b>${pill(v.order_path === "read-only" ? "Read-only" : "Not connected", "")}<span class="small muted">${v.now ? (v.now.open ? "market open now" : "market closed now") : ""}</span></div>`);
@@ -1162,7 +1257,7 @@ function eventsHtml() {
 PAGES.trade = {
   needs(R) {
     const n = [["/api/desk"], ["/api/runners"], ["/api/overview"], ["/api/apex2"]], t = R && R.tab;
-    if (t === "performance") { n.push(["/api/strategies"], ["/api/papers"]); if (UI.money === "paper" && paperSel()) n.push(["/api/runner", { name: paperSel() }]); }
+    if (t === "performance") { n.push(["/api/strategies"], ["/api/papers"], ["/api/cockpit"]); if (UI.money === "paper" && paperSel()) n.push(["/api/runner", { name: paperSel() }]); }
     if (t === "closed" && UI.money === "testnet") n.push(["/api/testnet/markets"]);
     if (t === "testnet") { n.push(["/api/testnet"], ["/api/testnet/markets"]); if (UI.tnLive) n.push(["/api/testnet/live"]); }
     return n;
@@ -1217,7 +1312,7 @@ PAGES.trade = {
       ${line(tip("Taker share", "Share of fills that crossed the spread instead of resting on the book"), upct(ex.taker_share, 0))}${line("Average fill", kusd(ex.avg_fill_usd))}
       ${dk.slippage && UI.money === "testnet" ? line(tip("Slippage vs mid", "Distance of fills from the mid price when the order was sent, from the copy's journals"), isNum(dk.slippage.mean_bp) ? `${num(dk.slippage.mean_bp, 2)} bp mean · ${dk.slippage.n} orders` : DASH) : ""}
       ${s}<span class="small muted">No order panel: APEX trades by its own rules; this app never sends orders.</span></section>` : "";
-    return kp + `<div class="row">${pos}${at}</div><div class="row">${fills}${exec}</div>`;
+    return kp + `<div class="row">${pos}<div class="pro-only" style="display:contents">${at}</div></div><div class="row pro-only">${fills}${exec}</div>`;
   },
 };
 function stopNote(ST, shown) {
@@ -1308,7 +1403,7 @@ function outcomesHtml() {
 }
 
 // ---------------------------------------------------------------- Strategies: what earns
-const STAGES = [["all", "All active"], ["idea", "Ideas"], ["registered", "Registered"], ["paper", "Paper"], ["testnet", "Testnet"], ["live", "Live"], ["retired", "Retired"]];
+const STAGES = [["all", "All active"], ["idea", "Ideas"], ["registered", "Registered"], ["paper", "Paper"], ["testnet", "Core stack"], ["live", "Live"], ["retired", "Retired"]];
 const STAGE_PILL = { idea: "", registered: "info", paper: "", testnet: "ok", live: "warn", retired: "bad" };
 function pipeline() {
   const S = D("/api/strategies");
@@ -1337,9 +1432,9 @@ function pipeline() {
 PAGES.strategies = {
   needs(R) {
     const n = [["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []);
-    if (!R.tab || R.tab === "arsenal") n.push(["/api/arsenal"]);
+    if (!R.tab || R.tab === "stacks") n.push(["/api/cockpit"]);
+    if (R.tab === "arsenal") n.push(["/api/arsenal"]);
     if (R.tab === "predictions") n.push(["/api/predictions"]);
-    if (R.tab === "stacks") n.push(["/api/cockpit"]);
     if (R.tab === "studio") n.push(["/api/sim-studio"]);
     if (R.tab === "runners") { const nm = (R.rest || [])[0]; n.push(["/api/runners"], ["/api/overview"]); if (nm) n.push(["/api/runner", { name: nm }]); }
     if (R.tab === "forward") n.push(["/api/health"], ["/api/overview"]);
@@ -1350,11 +1445,11 @@ PAGES.strategies = {
     return n;
   },
   render(R) {
-    if (!R.tab || R.tab === "arsenal") return arsenalHtml();
+    if (!R.tab || R.tab === "stacks") return stacksHtml();
+    if (R.tab === "arsenal") return arsenalHtml();
     if (R.tab === "predictions") return predictionsHtml();
     if (R.tab === "studio") return simStudioHtml();
     if (R.tab === "research") return researchHtml();
-    if (R.tab === "stacks") return stacksHtml();
     if (R.tab === "runners") return runnersHtml(R);
     if (R.tab === "forward") return forwardHtml();
     if (R.tab === "papers") return papersHtml();
@@ -1371,7 +1466,7 @@ PAGES.strategies = {
     const lanes = `<div class="lanes">${STAGES.slice(1).map(([k, t]) => { const rs = P.rows.filter((r) => r.stage === k);
       return `<button class="lane ${UI.stage === k ? "on" : ""}" data-stage="${k}" aria-pressed="${UI.stage === k}"><span class="lane-h"><b>${t}</b>${pill(String(rs.length), STAGE_PILL[k])}</span>${rs.slice(0, 3).map((r) => `<span class="lane-i"><b>${esc(r.name)}</b><span>${r.forward && isNum(r.forward.return) ? pct(r.forward.return) : esc(r.kind)}</span></span>`).join("") || `<span class="lane-i muted">${k === "idea" ? (I ? (I.missing ? "the idea mill has not run" : "no idea queued") : "reading the idea mill…") : k === "live" ? (P.armed ? "nothing live" : "mainnet not armed") : "none"}</span>`}</span></button>`; }).join("")}</div>`;
     const kp = `<section class="kpis">
-      ${kpi("On the testnet", count("testnet"), P.tnStack ? `parts of ${esc(P.tnStack.name)}` : "", src("Strategy records", sm.at, sm.cached))}
+      ${kpi("Core stack parts", count("testnet"), P.tnStack ? `parts of ${esc(P.tnStack.name)}` : "", src("Strategy records", sm.at, sm.cached))}
       ${kpi("On paper", count("paper"), "scored forward, no real orders", src("Strategy records", sm.at, sm.cached))}
       ${kpi("Live", count("live"), P.armed ? `parts of ${esc(P.mnRunner)}` : "mainnet pilot not armed", src("Mainnet config", M("/api/mainnet").at))}
       ${kpi(tip("Trial count", "Every test ever run counts, so a lucky result among many tries is not mistaken for an edge"), a2 ? num(a2.trials, 0) : DASH, "every test ever run", a2 ? src("Registry trial count", M("/api/apex2").at, M("/api/apex2").cached) : failNote("/api/apex2", null, "the trial count"))}
@@ -1464,7 +1559,7 @@ PAGES.risk = {
         }
       }
       limits = `<section class="card"><h2>${title}</h2>${g.join("")}${UI.money === "live" ? src("Mainnet config", M("/api/mainnet").at, M("/api/mainnet").cached) + (A.ok ? s : "") : s}
-        ${UI.money === "live" && isNum(mnc.cap_usd) ? `<span class="small muted">Sized on at most ${usd(mnc.cap_usd)} (hard cap ${usd((D("/api/mainnet") || {}).hard_cap)}).</span>` : ""}
+        ${UI.money === "live" && !VIEWER && isNum(mnc.cap_usd) ? `<span class="small muted">Sized on at most ${usd(mnc.cap_usd)} (hard cap ${usd((D("/api/mainnet") || {}).hard_cap)}).</span>` : ""}
         ${R && isNum(R.stopDd) ? `<span class="small muted">The runner's own stop counts from its all-time peak: ${upct(R.stopDd)} now.</span>` : ""}</section>`;
     }
     // liquidation distance
@@ -1497,15 +1592,30 @@ PAGES.risk = {
     const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
       <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
       : `<div class="muted small">Reading which runner this money trades…</div>`;
-    const flags = (o.flags || []).length ? `<div class="small">In force now: ${o.flags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
+    const activeFlags = (o.flags || []).filter((f) => UI.money === "testnet" || !/testnet/i.test(String((f && f.runner) || "")));
+    const flags = activeFlags.length ? `<div class="small">In force now: ${activeFlags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
     const killPanel = killStatusHtml();
     const evPanel = evidenceSizingHtml(a2, a2m);
     const swPanel = omsSwitchesHtml(a2, a2m);
-    return `<div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
-      <div class="row"><section class="card"><h2>Books that move together count once</h2>${clones}</section><section class="card"><h2>Protection when the machine is off</h2>${prot.join("")}</section></div>
-      <div class="row"><section class="card full"><h2>Stop everything</h2>${stopAll}${flags}${killPanel}</section></div>
-      <div class="row"><section class="card full"><h2>${tip("Evidence-to-size governor", "Empirical Bayes + DSR shrinkage mapping dev, holdout and forward records into supported capital (read-only)")}</h2>${evPanel}</section></div>
-      <div class="row"><section class="card full"><h2>Audit safety switches (read-only)</h2>${swPanel}</section></div>${deskRiskHtml()}`;
+    const mnBanner = D("/api/mainnet") || {};
+    const wrBanner = `<div class="row"><section class="card full wr-risk-banner">
+      <div class="wr-risk-banner-inner">
+        <div>
+          <div class="wr-eyebrow">TACTICAL COMMAND CENTER · READ-ONLY FORENSICS</div>
+          <b>Executive War Room &amp; 10-Gate Launch Mission Control</b>
+          <span class="small soft">Inspect 8-component PnL attribution, live liquidation clusters, 3-model AI council consensus, and all 10 go-live readiness gates.</span>
+        </div>
+        <div class="wr-risk-banner-actions">
+          ${(([t, armed]) => pill(t, armed ? "bad" : mnBanner.config ? "ok" : ""))(mainnetTag(D("/api/mainnet")))}
+          <a class="lh-btn-primary" href="#/risk/warroom">Open War Room &rsaquo;</a>
+        </div>
+      </div>
+    </section></div>`;
+    return `${wrBanner}<div class="row"><section class="card full"><h2>Emergency circuit breakers</h2>${stopAll}${flags}${killPanel}</section></div>
+      <div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
+      <div class="row"><section class="card"><h2>Protection when the machine is off</h2>${prot.join("")}</section><section class="card"><h2>Correlation &amp; clone guard</h2>${clones}</section></div>
+      <div class="row pro-only"><section class="card full"><h2>${tip("Evidence-to-size governor", "Empirical Bayes + DSR shrinkage mapping dev, holdout and forward records into supported capital (read-only)")}</h2>${evPanel}</section></div>
+      <div class="row pro-only"><section class="card full"><h2>Audit safety switches (read-only)</h2>${swPanel}</section></div><div class="pro-only">${deskRiskHtml()}</div>`;
   },
 };
 
@@ -1603,7 +1713,7 @@ function clockProt(a2, a2m) {
 
 // ---------------------------------------------------------------- Treasury: where is the money
 PAGES.treasury = {
-  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"], ["/api/venues/connectivity"]] : (R.tab === "desk" || R.tab === "licensing") ? [["/api/apex2"], ["/api/mainnet"]]
+  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"], ["/api/venues/connectivity"]] : R.tab === "licensing" ? [["/api/apex2"], ["/api/mainnet"], ["/api/cockpit"]] : R.tab === "desk" ? [["/api/apex2"], ["/api/mainnet"]]
     : R.tab === "golive" ? [["/api/mainnet"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/portfolio"]]
     : [["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
@@ -1675,7 +1785,7 @@ function venuesPage() {
   const carry = (v) => v.carry === "funding" ? (isNum(v.interval_h) ? `funding every ${v.interval_h} h` : "funding") : v.carry === "swap" ? `daily swap${isNum(v.triple_swap_weekday) ? `, triple on ${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][v.triple_swap_weekday]}` : ""}` : esc(v.carry || "none");
   const cost = (v) => isNum(v.commission_per_lot_side) ? `$${num(v.commission_per_lot_side, 2)} a lot a side` : `${num(v.taker_bp, 1)} / ${num(v.maker_bp, 1)} bp`;
   const hubBlock = vc ? `<div class="row"><section class="card full arsenal-shell-card"><div id="treasury-venue-hub" class="arsenal-host"></div></section></div>` : "";
-  return `${hubBlock}<div class="row"><section class="card full"><h2>Venue profiles <span class="aside">${src("Venue profiles and market calendar", m.at, m.cached)}</span></h2>${tbl([
+  const legacyTables = `<div class="row"><section class="card full"><h2>Venue profiles <span class="aside">${src("Venue profiles and market calendar", m.at, m.cached)}</span></h2>${tbl([
     { h: "Venue", f: (v) => `<b>${esc(v.label)}</b><div class="small muted">${esc((v.kinds || []).join(", "))}</div>` },
     { h: "Carry is paid", f: (v) => unv(v, v.carry === "swap" ? "triple_swap_weekday" : "interval_h", carry(v)) },
     { h: "Trading cost", tip: "Taker / maker fee in basis points (1 bp = 0.01%), or commission per lot", f: (v) => unv(v, "taker_bp", cost(v)) },
@@ -1684,6 +1794,10 @@ function venuesPage() {
     { h: "Notes", f: (v) => `<span class="small soft">${esc(v.notes || "")}</span>` }], (a2 && a2.venues) || [])}
     <span class="small muted">Fields marked unverified are confirmed in each account before money moves.</span></section></div>
     <div class="row"><section class="card full">${a2 ? checklistHtml(a2) : failNote("/api/apex2", null, "the setup checklist")}</section></div>`;
+  if (vc) {
+    return `${hubBlock}<details class="ic-more-drawer"><summary><b>Detailed Fee Schedules &amp; Account Setup Checklist</b> &nbsp;&middot;&nbsp; Full venue fee table, market hours &amp; key setup notes</summary><div style="margin-top:14px;display:flex;flex-direction:column;gap:14px">${legacyTables}</div></details>`;
+  }
+  return legacyTables;
 }
 
 // ---------------------------------------------------------------- System: is everything running
@@ -1825,7 +1939,7 @@ function _coinLevels(coin, A) {
   if (A && A.ok && Array.isArray(A.open)) {
     const pos = A.open.find((p) => p.coin === coin);
     if (pos && isNum(pos.entry)) {
-      lv.push({ label: `${pos.side === "long" ? "LONG" : "SHORT"} ENTRY`, px: pos.entry, color: pos.side === "long" ? "#d6fb3e" : "#ff8a94", bg: "rgba(13,15,13,0.9)" });
+      lv.push({ label: `${pos.side === "long" ? "LONG" : "SHORT"} ENTRY`, px: pos.entry, color: pos.side === "long" ? "#34d399" : "#ff7080", bg: "rgba(13,15,19,0.92)" });
     }
   }
   const st = stopsFor(UI.money);
@@ -2034,30 +2148,17 @@ function portHeatmapHtml(pa) {
 function licensingHtml() {
   const a2 = D("/api/apex2"), a2m = M("/api/apex2");
   if (!a2) return `<div class="card">${failNote("/api/apex2", null, "the LP & licensing view")}</div>`;
-  const br = a2.brand || {}, ts = a2.investor_tearsheet || {}, pa = a2.port_analytics || {};
+  const br = a2.brand || {}, pa = a2.port_analytics || {};
   const tiers = Array.isArray(br.editions_catalog) ? br.editions_catalog : [];
-  const themes = Array.isArray(a2.themes) ? a2.themes : [];
-  const themeButtons = themes.length ? `<div class="chips" role="group" aria-label="Terminal theme">${themes.map((t) => `<button data-theme="${esc(t.id)}" class="${UI.themeId === t.id ? "on" : ""}" aria-pressed="${UI.themeId === t.id}" title="${esc(t.description)}">${esc(t.label)}</button>`).join("")}</div>` : "";
-  return `<div class="row"><section class="card full"><h2>${esc(br.product_name || "APEX Terminal")} · LP Tear Sheet & Commercial Licensing <span class="aside"><a class="tv-btn on" href="/tearsheet.html" target="_blank" rel="noopener noreferrer">Open Printable LP Tear Sheet (PDF) ↗</a> <a class="tv-btn" href="/reports/ddq.html" target="_blank" rel="noopener noreferrer">Open AIMA Investor DDQ (PDF) ↗</a> ${pill(br.edition || "Institutional", "ok")}</span></h2>
-    <p class="small soft">${esc(br.tagline || "")} — Built as our proprietary Intafaced market-maker & hedge fund engine, packaged cleanly for white-label licensing to external hedge funds, family offices, and individual traders.</p>
-    <div class="tier-grid">${tiers.map((t) => `<div class="tier-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3>${esc(t.tier)}</h3>${pill(t.status || "Ready", t.status === "Active Core" ? "ok" : "info")}</div><div class="small muted">${esc(t.audience)}</div><ul>${(t.capabilities || []).map((c) => `<li>${esc(c)}</li>`).join("")}</ul></div>`).join("")}</div></section></div>
-    <div class="row"><section class="card full"><h2>Institutional Portfolio Analytics & Monthly Return Heatmap <span class="aside">${src("analytics_pro.py", tms(pa.at) || a2m.at, a2m.cached)}</span></h2>${portHeatmapHtml(pa)}</section></div>
-    <div class="row"><section class="card"><h2>Verified Forward Track Record (LP Proof)</h2>
-      ${line("Tamper-evident ledger", ts.ledger_present ? pill(`${ts.ledger_lines} stamped lines`, "ok") : pill("not started", "warn"))}
-      ${line("Registered books", esc((ts.ledger_books || []).join(", ") || "none"))}
-      ${line("Ledger head hash", `<code>${esc(ts.ledger_head_prefix || "–")}</code>`)}
-      ${line("Live fill chaining (Y11)", ts.fills_chaining_on ? pill("ON", "ok") : pill("OFF", "warn"))}
-      ${line("External anchors", `<span class="small soft">${esc(ts.anchors || "")}</span>`)}
-      ${line("Custody policy", `<span class="small soft">${esc(ts.custody || "")}</span>`)}
-      <span class="small muted">Anyone can verify the ledger independently with <code>python apex/fund/ledger_verify.py state/ledger --online</code>.</span></section>
-    <section class="card"><h2>White-Label Theme & Tenant Configuration</h2>
-      ${themeButtons}
-      ${line("Organization", `<b>${esc(br.organization || "–")}</b>`)}
-      ${line("Product title", esc(br.product_name || "APEX Terminal"))}
-      ${line("Config source", `<code>${esc(br.source || "default")}</code>`)}
-      ${line("White-label ready", br.white_label_ready ? pill("yes (state/app/brand.json)", "ok") : pill("no"))}
-      <span class="small muted">Switch institutional themes live above (strictly validated CSS tokens from <code>licensing.py</code>) or customize tenant branding via non-secret <code>state/app/brand.json</code>.</span></section></div>
-    <div class="row"><section class="card full"><h2>Evidence-to-Size Governor (Live Capital Discipline)</h2>${evidenceSizingHtml(a2, a2m)}</section></div>`;
+  return `<div id="fv-client-suite" class="fv-panel-host" data-v31-client-room="1"></div>
+    <details class="ic-more-drawer" style="margin-top:14px"><summary><b>Full Institutional Analytics, Monthly Heatmap &amp; Evidence-to-Size Governor</b></summary>
+      <div style="margin-top:14px;display:flex;flex-direction:column;gap:14px">
+        <div class="row"><section class="card full"><div id="fv-investor-roi" class="fv-panel-host"></div></section></div>
+        <div class="row"><section class="card full"><h2>Institutional Portfolio Analytics &amp; Monthly Return Heatmap <span class="aside">${src("analytics_pro.py", tms(pa.at) || a2m.at, a2m.cached)}</span></h2>${portHeatmapHtml(pa)}</section></div>
+        <div class="row"><section class="card full"><h2>Commercial Edition Tiers</h2><div class="tier-grid">${tiers.map((t) => `<div class="tier-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3>${esc(t.tier)}</h3>${pill(t.status || "Ready", t.status === "Active Core" ? "ok" : "info")}</div><div class="small muted">${esc(t.audience)}</div><ul>${(t.capabilities || []).map((c) => `<li>${esc(c)}</li>`).join("")}</ul></div>`).join("")}</div></section></div>
+        <div class="row"><section class="card full"><h2>Evidence-to-size governor (Live Capital Discipline)</h2>${evidenceSizingHtml(a2, a2m)}</section></div>
+      </div>
+    </details>`;
 }
 
 function mountCharts() {
@@ -2120,7 +2221,7 @@ function grandMainHeroHtml() {
   const ft = gm.forward_tick || {}, vs = gm.verified_study || {}, hy = gm.sleeve_hygiene || {};
   const liveBadge = gm.forward_active
     ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `LIVE REALISTIC PAPER · Tick #${ft.ledger_entries}` : "LIVE REALISTIC PAPER", "ok")
-    : (gm.enabled ? pill("PAPER SHADOW ENABLED · AWAITING TICK", "warn") : pill("REAL-PC VERIFIED · SHADOW OFF", "warn"));
+    : (gm.enabled ? pill("PAPER SHADOW ENABLED · AWAITING TICK", "warn") : pill("SIMULATED STUDY · SHADOW OFF", "warn"));
   const ledgerBadge = ft.ledger_valid === true
     ? pill(isNum(ft.ledger_entries) ? `Ledger VALID (${ft.ledger_entries})` : "Ledger VALID", "ok")
     : pill("Ledger unverified", "warn");
@@ -2142,49 +2243,58 @@ function grandMainHeroHtml() {
   const targets = Array.isArray(gm.live_target_sleeves) ? gm.live_target_sleeves : [];
   const hlTargets = Array.isArray(gm.hl_only_target_sleeves) ? gm.hl_only_target_sleeves : [];
   const venues = Array.isArray(gm.venue_split_100k) ? gm.venue_split_100k : [];
+  const ims = gm.independent_multi_stack || {};
+  const net = ims.same_account_netting || {};
+  const sleeveMeta = (id) => (typeof window !== "undefined" && window.ApexFrontier && typeof window.ApexFrontier.humanSleeveMeta === "function")
+    ? window.ApexFrontier.humanSleeveMeta(id)
+    : { title: String(id || "").replace(/_/g, " "), mechanism: "" };
   const tTbl = tbl([
-    { h: "Active Sleeve (Running Now)", f: (r) => `<b class="mono">${esc(r.sleeve_id)}</b>` },
-    { h: "Live Weight", n: 1, f: (r) => `<b>${num(r.weight, 3)}x</b>` },
-    { h: "Notional / $100k", n: 1, f: (r) => money(r.notional_per_100k_usd, 0) },
-  ], targets, { empty: "No active sleeves on this bar." });
+    { h: "Active Strategy Engine", f: (r) => { const m = sleeveMeta(r.sleeve_id); return `<b>${esc(m.title)}</b>${m.mechanism ? `<div class="small muted">${esc(m.mechanism)}</div>` : ""}`; } },
+    { h: "Target Weight", n: 1, f: (r) => `<b>${num(r.weight, 2)}x</b>` },
+    { h: "Per $100k", n: 1, f: (r) => money(r.notional_per_100k_usd, 0) },
+  ], targets.slice().sort((a, b) => Math.abs(b.weight || 0) - Math.abs(a.weight || 0)), { empty: "No active engines on this bar.", click: (r) => `data-inspect-sleeve="${esc(r.sleeve_id)}"` });
   const vTbl = tbl([
-    { h: "Venue Bucket (Zero Cross-Netting)", f: (r) => `<b>${esc(r.label)}</b>` },
-    { h: "Share", n: 1, f: (r) => `${num(r.share_pct, 2)}%` },
-    { h: "$100k Slice", n: 1, f: (r) => `<b>${money(r.usd_at_100k, 0)}</b>` },
-    { h: "Execution", f: (r) => pill(r.execution_status, "") },
+    { h: "Venue (Independent Margin)", f: (r) => `<b>${esc(r.label)}</b>` },
+    { h: "Allocation", n: 1, f: (r) => `${num(r.share_pct, 1)}%` },
+    { h: "Per $100k", n: 1, f: (r) => `<b>${money(r.usd_at_100k, 0)}</b>` },
+    { h: "Status", f: (r) => pill(r.execution_status, /ACTIVE|LIVE|READY/i.test(String(r.execution_status || "")) ? "ok" : "") },
   ], venues, { empty: "Venue split unavailable." });
   const hlLine = hlTargets.length
-    ? `<div class="small muted" style="margin-top:6px"><b>Pure Hyperliquid-Only live targets (${hlTargets.length}):</b> ${hlTargets.map((x) => `<span class="mono">${esc(x.sleeve_id)}</span> (${num(x.weight, 2)}x)`).join(" · ")}</div>`
+    ? `<div class="small muted pro-only" style="margin-top:6px"><b>Pure Hyperliquid-Only live targets (${hlTargets.length}):</b> ${hlTargets.map((x) => `<span class="mono">${esc(x.sleeve_id)}</span> (${num(x.weight, 2)}x)`).join(" · ")}</div>`
     : "";
   const dateStart = vs.date_start || "";
   const dateEnd = ft.latest_bar_date || vs.date_end || "";
   const spanClause = (dateStart || dateEnd) ? `${esc(dateStart || DASH)}–${esc(dateEnd || DASH)}, ` : "";
   const hygieneClause = isNum(hy.total_sleeves)
-    ? ` <b>Why not all ${esc(String(hy.total_sleeves))} sleeves run at once?</b> <b>${esc(isNum(hy.active_diamonds) ? String(hy.active_diamonds) : DASH)} Active Diamonds</b> + <b>${esc(isNum(hy.active_diversifiers) ? String(hy.active_diversifiers) : DASH)} Diversifiers</b> drive the portfolio while <b>${esc(isNum(hy.causally_quarantined_bleeders) ? String(hy.causally_quarantined_bleeders) : DASH)} Causally Quarantined Bleeders</b> are deliberately held at <b>0.00% weight ($0.00 P&amp;L)</b> so losing research sleeves never drag down returns.`
+    ? ` <b>Why only ${esc(String((isNum(hy.active_diamonds) ? hy.active_diamonds : 0) + (isNum(hy.active_diversifiers) ? hy.active_diversifiers : 0)))} of ${esc(String(hy.total_sleeves))} sleeves deploy capital:</b> weak or fee-losing strategies are held at 0% weight automatically.`
     : "";
-  const arsenalBtnLabel = isNum(hy.total_sleeves) ? `Explore All ${esc(String(hy.total_sleeves))} Sleeves (Arsenal) ›` : "Explore Strategy Arsenal ›";
+  const arsenalBtnLabel = isNum(hy.total_sleeves) ? `Full Strategy Library (${esc(String(hy.total_sleeves))}) ›` : "Full Strategy Library ›";
   const gmMode = UI.heroMode || "real_pc";
   const modeExtra = gmMode === "omnibus_82"
-    ? omnibusDetailHtml(gm)
+    ? `<div id="fv-stacks-frontier" class="fv-panel-host" style="margin-top:10px"></div><div class="pro-only">${omnibusDetailHtml(gm)}</div>`
     : gmMode === "total_12pillar"
-      ? `<div id="fv-stacks-total12" class="fv-panel-host" style="margin-top:10px"></div><div id="fv-stacks-flashloan" class="fv-panel-host" style="margin-top:10px"></div>`
-      : "";
+      ? `<div id="fv-stacks-radar" class="fv-panel-host" style="margin-top:10px"></div><div id="fv-stacks-total12" class="fv-panel-host pro-only" style="margin-top:10px"></div><div id="fv-stacks-flashloan" class="fv-panel-host pro-only" style="margin-top:10px"></div>`
+      : `<div id="fv-stacks-board" class="fv-panel-host" style="margin-top:10px"></div>`;
+  const netCompTxt = isNum(net.netting_compression_pct) ? `-${net.netting_compression_pct.toFixed(1)}%` : DASH;
+  const netSubTxt = isNum(net.gross_leverage_unnetted)
+    ? `${net.gross_leverage_unnetted.toFixed(2)}x → ${net.net_leverage_market.toFixed(2)}x net · +$${Number(net.annual_fee_saved_usd || 0).toLocaleString("en-US", { maximumFractionDigits: 0 })}/yr saved`
+    : "Opposing legs netted internally";
   return `<section class="card full" data-gm-hero="1" data-active-hero-mode="${esc(gmMode)}">
-    <h2>Best Stack of Everything · Wave 20/21 Grand All-Waves Super-Stack <span class="aside">${liveBadge} ${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ledgerBadge}</span></h2>
+    <h2>APEX Alpha Engines · 6 Independent Same-Account Stacks <span class="aside">${liveBadge} <span class="pro-only">${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ledgerBadge}</span></span></h2>
     ${heroModeSwitcherHtml(gm)}
-    <span class="small soft">Combines the best verified engines across <b>all Waves 1–21 &amp; all pillars</b> into one realistic no-mid-fill paper portfolio (${spanClause}real spreads, funding, slippage, and independent ≤80% per-venue margin).${hygieneClause}</span>
+    <span class="small soft">Six uncorrelated systematic pods running independently on one account with pre-execution netting, no-mid-fill realistic costs, and ≤80% per-venue margin caps (${spanClause}real spreads &amp; funding).${hygieneClause}</span>
     <section class="kpis" style="margin-top:10px">
-      ${kpi("Grand Stack Realistic NAV", esc(navDisp), `${esc(cagrDisp)} CAGR${esc(liftDisp)}`)}
-      ${kpi("Risk-Adjusted Quality", esc(srDisp), `${esc(ddDisp)}${enbDisp ? " · " + esc(enbDisp) : ""}${oosDisp ? " · " + esc(oosDisp) : ""}`)}
-      ${kpi("Live Forward Paper Tick", esc(ft.regime || DASH), `Bar ${esc(ft.latest_bar_date || DASH)} · Gross ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} · ${ft.as_of_utc ? "tick " + when(ft.as_of_utc) : "no forward tick yet"}`)}
-      ${kpi("Pure Hyperliquid-Only", esc(hlCagr), esc(hlSub))}
+      ${kpi("Simulated Annual Return (Study)", esc(cagrDisp), `Paper NAV ${esc(navDisp)} · Pure HL ${esc(hlCagr)}`)}
+      ${kpi("Risk-Adjusted Quality", esc(srDisp), `${esc(ddDisp)}${oosDisp ? " · " + esc(oosDisp) : ""}`)}
+      ${kpi("Same-Account Netting", esc(netCompTxt), esc(netSubTxt))}
+      ${kpi("Active Core Engines", `${targets.length} active`, `${esc(ft.regime || "Normal")} regime · Bar ${esc(ft.latest_bar_date || DASH)}`)}
     </section>
     ${modeExtra}
-    <div class="row wow-two-col" style="margin-top:10px">
-      <div><h3 class="small" style="margin:0 0 6px">Live Target Sleeves Running Now (${targets.length} active · ${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x" : DASH} gross)</h3>${tTbl}${hlLine}</div>
-      <div><h3 class="small" style="margin:0 0 6px">Live $100,000 Multi-Venue Capital Split</h3>${vTbl}</div>
+    <div class="row wow-two-col" style="margin-top:14px">
+      <div><h3 class="small" style="margin:0 0 8px;color:#cfd4dc">Active Deployed Engines (click any row for details)</h3>${tTbl}${hlLine}</div>
+      <div><h3 class="small" style="margin:0 0 8px;color:#cfd4dc">Capital Allocation by Venue</h3>${vTbl}</div>
     </div>
-    <div class="toolbar" style="margin-top:10px"><a class="button ghost small" href="#/strategies/arsenal">${arsenalBtnLabel}</a> <a class="button ghost small" href="#/strategies/predictions">Attribution &amp; Live Predictions ›</a> <a class="button ghost small" href="#/treasury/venues">4-Layer Venue Hub ›</a> <a class="button ghost small" href="#/treasury/golive">Go Live Setup ›</a></div>
+    <div class="toolbar" style="margin-top:10px"><a class="button ghost small" href="#/strategies/predictions">Live Signals &amp; Spreads ›</a> <a class="button ghost small" href="#/strategies/arsenal">${arsenalBtnLabel}</a> <a class="button ghost small" href="#/treasury/venues">4-Layer Venue Hub ›</a> <a class="button ghost small" href="#/treasury/golive">Go Live Setup ›</a></div>
   </section>`;
 }
 
@@ -2238,29 +2348,181 @@ function predictionsHtml() {
 
 function warRoomHtml() {
   const wr = D("/api/war-room"), wrm = M("/api/war-room");
-  const dq = D("/api/ddq");
+  const dq = D("/api/ddq"), mn = D("/api/mainnet") || {}, a2 = D("/api/apex2") || {}, ks = D("/api/kill_status") || {};
   if (!wr) return `<div class="card">${failNote("/api/war-room", null, "the executive war room")}</div>`;
   const hasWR = typeof window !== "undefined" && window.ApexWarRoom;
-  const councilHtml = hasWR && typeof window.ApexWarRoom.renderAiCouncilRoom === "function"
-    ? window.ApexWarRoom.renderAiCouncilRoom(wr.ai_council || {}, { theme: UI.themeId })
-    : `<section class="card full"><h2>AI Multi-Model Council (Advisory Only)</h2><div class="small muted">Consensus ${num(((wr.ai_council || {}).consensus_pct), 1)}%</div></section>`;
-  const goLiveHtml = hasWR && typeof window.ApexWarRoom.renderGoLiveMissionControl === "function"
-    ? window.ApexWarRoom.renderGoLiveMissionControl(wr.go_live || {}, { theme: UI.themeId })
-    : `<section class="card full"><h2>Go-Live 10-Gate Mission Control</h2><div class="small muted">Verdict: ${esc((wr.go_live || {}).verdict || "PENDING")}</div></section>`;
+  const wf = wr.pnl_waterfall || {};
+  const liq = wr.liquidation_clusters || {};
+  const cn = wr.ai_council || {};
+  const gl = wr.go_live || {};
+  const gates = Array.isArray(gl.gates) ? gl.gates : [];
+  const passN = gates.filter((g) => g && String(g.status).toUpperCase() === "PASS").length;
+  const warnN = gates.filter((g) => g && String(g.status).toUpperCase() === "WARN").length;
+  const blockN = gates.filter((g) => g && String(g.status).toUpperCase() === "BLOCK").length;
+  const scorePct = isNum(gl.readiness_score_pct) ? Math.min(95, gl.readiness_score_pct) : null;
+
+  const mnT = mainnetTag(D("/api/mainnet"));
+  const isFlatten = Boolean(mn.flatten);
+  const isHalt = Boolean(mn.halt);
+  const defcon = isFlatten
+    ? { code: "DEFCON 1", label: "FLATTEN ACTIVE", cls: "bad" }
+    : isHalt
+      ? { code: "DEFCON 3", label: "HALT ACTIVE", cls: "warn" }
+      : mn.armed
+        ? { code: "DEFCON 4", label: "LIVE ARMED", cls: "warn" }
+        : { code: "DEFCON 5", label: "NOMINAL · SAFE LOCK", cls: "ok" };
+
+  const netPnl = isNum(wf.start_equity) && isNum(wf.end_equity) ? wf.end_equity - wf.start_equity : null;
+  const netBp = isNum(netPnl) && wf.start_equity > 0 ? (netPnl / wf.start_equity) * 10000 : null;
+  const wfSample = wf.source === "sample_institutional_model";            // war_room_data's built-in illustration when no attribution state exists
+  const residualKnown = !wfSample && (wf.reconciled === true || isNum(wf.residual_usd));   // a seal needs a reported residual or reconcile flag
+  const reconciled = residualKnown && wf.reconciled !== false && (!isNum(wf.residual_usd) || Math.abs(wf.residual_usd) < 1e-4);
+
+  const nearBp = isNum(liq.nearest_magnet_bp) ? liq.nearest_magnet_bp : null;
+  const imb = isNum(liq.imbalance_ratio) ? liq.imbalance_ratio : null;
+  const imbLabel = imb === null ? "Imbalance not reported" : imb > 0.05 ? `Short Squeeze +${(imb * 100).toFixed(0)}%` : imb < -0.05 ? `Long Flush ${(imb * 100).toFixed(0)}%` : "Balanced Book";
+
+  const consPct = isNum(cn.consensus_score_pct) ? cn.consensus_score_pct : (isNum(cn.consensus_pct) ? cn.consensus_pct : null);
+  const tally = (t) => (t && isNum(t.closed) && isNum(t.total) ? `${t.closed}/${t.total}` : "–");
+  const omsT = tally(cn.audit_tallies && cn.audit_tallies.oms), termT = tally(cn.audit_tallies && cn.audit_tallies.terminal);
+  const secF = ((((dq && dq.sections) || {}).custody_and_key_security) || {}).facts || {};
+  const secTxt = typeof secF.security_checks_passed === "string" && typeof secF.static_security_audit_ok === "boolean"
+    ? `${secF.security_checks_passed} Security Audit ${secF.static_security_audit_ok ? "PASS" : "FAIL"}` : "Security audit not in the DDQ yet";
+
   const sc = (dq && dq.section_counts) || {};
-  const ddqBadge = dq && dq.overall_status
-    ? pill(`DDQ ${dq.overall_status}${isNum(sc.verified) && isNum(sc.total) ? ` · ${sc.verified}/${sc.total} verified` : ""}`, dq.overall_status === "VERIFIED" ? "ok" : "warn")
-    : pill("DDQ not generated", "warn");
-  return `<section class="card full"><h2>Executive War-Room & Go-Live Mission Control <span class="aside">${ddqBadge} <a class="tv-btn on" href="/reports/ddq.html" target="_blank" rel="noopener noreferrer">Open AIMA Investor DDQ Data Room (PDF) ↗</a> ${src("war_room_data.py", wrm.at, wrm.cached)}</span></h2>
-      <span class="small soft">Read-only forensic attribution, liquidation magnet telemetry, advisory multi-model council governance, and the 10-gate launch board. Automated readiness gates never arm real capital without explicit owner authorization.</span></section>
-    <div class="row wow-two-col">
-      <section class="card"><h2>8-Component PnL Attribution Waterfall</h2>
-        <div class="wr-canvas-wrap"><canvas id="wr-waterfall" class="wr-canvas" width="760" height="340" aria-label="8-component PnL attribution waterfall"></canvas></div></section>
-      <section class="card"><h2>Liquidation-Cluster Magnet Bar</h2>
-        <div class="wr-canvas-wrap"><canvas id="wr-liq-magnet" class="wr-canvas" width="760" height="340" aria-label="Liquidation cluster magnet bar"></canvas></div></section>
+  const ddqStatus = (dq && dq.overall_status) ? String(dq.overall_status) : "DDQ not generated";
+  const ddqTxt = dq && dq.overall_status && isNum(sc.verified) && isNum(sc.total) ? `${ddqStatus} (${sc.verified}/${sc.total})` : ddqStatus;
+  const ddqTone = dq && dq.overall_status === "VERIFIED" ? "up" : "warn-t";
+
+  const mnKs = ks["mainnet"] || {};
+  const stops = stopsFor("live") || {};
+  const clk = a2.clock || {};
+  const clkSkew = clk.measured && isNum(clk.skew_s) ? `${clk.skew_s > 0 ? "+" : ""}${num(clk.skew_s, 1)}s` : "Not measured";
+  const clkOk = clk.measured && isNum(clk.skew_s) && Math.abs(clk.skew_s) <= (clk.warn_s || 5);
+
+  const councilHtml = hasWR && typeof window.ApexWarRoom.renderAiCouncilRoom === "function"
+    ? window.ApexWarRoom.renderAiCouncilRoom(cn, { theme: UI.themeId })
+    : `<section class="card full"><h2>AI Multi-Model Council (Advisory Only)</h2><div class="small muted">Consensus ${isNum(consPct) ? `${num(consPct, 1)}%` : "not reported"}</div></section>`;
+  const goLiveHtml = hasWR && typeof window.ApexWarRoom.renderGoLiveMissionControl === "function"
+    ? window.ApexWarRoom.renderGoLiveMissionControl(gl, { theme: UI.themeId })
+    : `<section class="card full"><h2>Go-Live 10-Gate Mission Control</h2><div class="small muted">Verdict: ${esc(gl.verdict || "PENDING")}</div></section>`;
+
+  const tab = UI.wrTab || "radar";
+  const orient = UI.wrOrient === "horizontal" ? "horizontal" : "vertical";
+  const gf = UI.wrGateFilter || "ALL";
+
+  return `<div class="wr-bunker" data-war-room-bunker="1">
+    <section class="wr-hero">
+      <div class="wr-hero-top">
+        <div class="wr-hero-title">
+          <div class="wr-defcon-row">
+            <span class="wr-defcon is-${defcon.cls}"><i class="wr-pulse"></i>${esc(defcon.code)} · ${esc(defcon.label)}</span>
+            <span class="lh-tag ${mnT[1] ? "is-amber" : mn.config ? "is-ok" : "is-info"}">${esc(mnT[0])}</span>
+            <span class="lh-tag is-info">READ-ONLY · ZERO ORDER AUTHORITY</span>
+          </div>
+          <h2>APEX War Room &amp; Mission Control</h2>
+          <p class="small soft">Forensic PnL breakdown, live liquidation magnets, 3-model AI safety council, and the 10-gate launch board — organized into 3 clean command views.</p>
+        </div>
+        <div class="wr-hero-actions">
+          <a class="lh-btn-ghost" href="#/risk/limits">Circuit Breakers &rsaquo;</a>
+          ${VIEWER ? "" : `<a class="lh-btn-ghost" href="#/home/launch">Launch Hub &rsaquo;</a>`}
+          <a class="lh-btn-primary" href="/reports/ddq.html" target="_blank" rel="noopener noreferrer">AIMA DDQ (PDF) &nearr;</a>
+          <a class="lh-btn-ghost" href="/reports/monthly_lp.html" target="_blank" rel="noopener noreferrer">Monthly LP &nearr;</a>
+        </div>
+      </div>
+
+      <div class="wr-kpi-strip">
+        <div class="wr-kpi">
+          <span>Go-Live Readiness</span>
+          <b class="${blockN > 0 ? "down" : "up"}">${isNum(scorePct) ? `${num(scorePct, 0)}%` : DASH} <small>/ 95% cap</small></b>
+          <small>${passN} pass · ${warnN} attention · ${blockN} blocked</small>
+        </div>
+        <div class="wr-kpi">
+          <span>PnL Attribution Seal</span>
+          <b class="${isNum(netPnl) && !wfSample && netPnl < 0 ? "down" : "up"}">${wfSample ? "Sample model" : `${susd(netPnl)}${isNum(netBp) ? ` <small>(${netBp >= 0 ? "+" : ""}${num(netBp, 0)} bp)</small>` : ""}`}</b>
+          <small>${wfSample ? "Illustration only · no attribution state on disk" : !residualKnown ? "Residual not reported" : reconciled ? "&#10003; 0.00 residual (reconciled)" : "Residual drift flagged"}</small>
+        </div>
+        <div class="wr-kpi">
+          <span>Nearest Liq. Magnet</span>
+          <b class="${isNum(nearBp) && nearBp < 0 ? "up" : "down"}">${isNum(nearBp) ? `${nearBp >= 0 ? "+" : ""}${num(nearBp, 0)} bp` : DASH} <small>${esc(liq.symbol || "")}</small></b>
+          <small>${esc(imbLabel)}</small>
+        </div>
+        <div class="wr-kpi">
+          <span>AI Safety Council</span>
+          <b class="up">${isNum(consPct) ? `${num(consPct, 0)}%` : DASH} <small>Consensus</small></b>
+          <small>${esc(omsT)} OMS · ${esc(termT)} UI Closed</small>
+        </div>
+      </div>
+
+      <div class="wr-tabs" role="tablist" aria-label="War Room command views">
+        <button type="button" class="wr-tab${tab === "radar" ? " is-on" : ""}" data-wr-tab="radar" role="tab" aria-selected="${tab === "radar"}">1. Tactical Radar &amp; Attribution</button>
+        <button type="button" class="wr-tab${tab === "council" ? " is-on" : ""}" data-wr-tab="council" role="tab" aria-selected="${tab === "council"}">2. AI Safety Council${Array.isArray(cn.providers) ? ` (${cn.providers.length})` : ""}</button>
+        <button type="button" class="wr-tab${tab === "gates" ? " is-on" : ""}" data-wr-tab="gates" role="tab" aria-selected="${tab === "gates"}">3. 10-Gate Launch Control${gates.length ? ` (${passN}/${gates.length})` : ""}</button>
+        <span class="wr-tab-src">${src("war_room_data.py", wrm.at, wrm.cached)}</span>
+      </div>
+    </section>
+
+    <div class="wr-panel" data-wr-panel="radar"${tab !== "radar" ? " hidden" : ""}>
+      <div class="wr-charts-grid">
+        <section class="card wr-chart-card">
+          <div class="wr-canvas-bar">
+            <h2>8-Component PnL Attribution Waterfall</h2>
+            <span class="lh-tag ${reconciled ? "is-ok" : "is-amber"}">${wfSample ? "SAMPLE MODEL · NOT A RESULT" : !residualKnown ? "Residual not reported" : reconciled ? "&#10003; 0.00 Residual" : "Check Residual"}</span>
+          </div>
+          <div class="wr-canvas-wrap"><canvas id="wr-waterfall" class="wr-canvas" width="760" height="340" aria-label="8-component PnL attribution waterfall"></canvas></div>
+        </section>
+        <section class="card wr-chart-card">
+          <div class="wr-canvas-bar">
+            <h2>Liquidation-Cluster Magnet Ladder</h2>
+            <div class="wr-seg-mini" role="group" aria-label="Ladder orientation">
+              <button type="button" class="${orient === "vertical" ? "is-on" : ""}" data-wr-orient="vertical">Ladder</button>
+              <button type="button" class="${orient === "horizontal" ? "is-on" : ""}" data-wr-orient="horizontal">Horizontal</button>
+            </div>
+          </div>
+          <div class="wr-canvas-wrap"><canvas id="wr-liq-magnet" class="wr-canvas" width="760" height="340" aria-label="Liquidation cluster magnet bar"></canvas></div>
+        </section>
+      </div>
+
+      <section class="wr-defense-strip" aria-label="Live operational defense telemetry">
+        <div class="wr-def-item">
+          <span>Kill-Switch Lock</span>
+          <b class="${isFlatten ? "down" : isHalt ? "warn-t" : "up"}">${isFlatten ? "FLATTEN ARMED" : isHalt ? "HALTED" : (mnKs.loop_alive ? "Heartbeat Alive" : "Standby · Disarmed")}</b>
+          <small>${!VIEWER && mn.config && isNum(mn.config.cap_usd) ? `Mainnet cap ${usd(mn.config.cap_usd, 0)} · ` : ""}${mn.config && isNum(mn.config.max_dd) && isNum(mn.config.max_day) ? `${num(mn.config.max_dd * 100, 0)}% DD / ${num(mn.config.max_day * 100, 0)}% Day stop` : "Stops: mainnet config not read"}</small>
+        </div>
+        <div class="wr-def-item">
+          <span>Exchange Resting Stops</span>
+          <b class="${stops.on ? "up" : "warn-t"}">${stops.on ? `Active (${(stops.resting || []).length} resting)` : "Off (Mainnet Idle)"}</b>
+          <small>Reduce-only stops protect positions even if PC sleeps</small>
+        </div>
+        <div class="wr-def-item">
+          <span>Exchange Clock Sync</span>
+          <b class="${clkOk ? "up" : "warn-t"}">${esc(clkSkew)}</b>
+          <small>Max safe drift 5.0s against Hyperliquid L1</small>
+        </div>
+        <div class="wr-def-item">
+          <span>Investor DDQ &amp; Audit</span>
+          <b class="${ddqTone}">${esc(ddqTxt)}</b>
+          <small>${esc(secTxt)} · Owner Sign-Off Lock</small>
+        </div>
+      </section>
     </div>
-    <div class="row">${councilHtml}</div>
-    <div class="row">${goLiveHtml}</div>`;
+
+    <div class="wr-panel" data-wr-panel="council"${tab !== "council" ? " hidden" : ""}>
+      <div class="row">${councilHtml}</div>
+    </div>
+
+    <div class="wr-panel" data-wr-panel="gates"${tab !== "gates" ? " hidden" : ""}>
+      <div class="wr-gfilters" role="group" aria-label="Filter launch gates">
+        <span class="small muted">Filter gates:</span>
+        <button type="button" class="wr-gchip${gf === "ALL" ? " is-on" : ""}" data-wr-gfilter="ALL">All${gates.length ? ` ${gates.length}` : ""}</button>
+        <button type="button" class="wr-gchip${gf === "PASS" ? " is-on" : ""}" data-wr-gfilter="PASS">Passed (${passN})</button>
+        <button type="button" class="wr-gchip${gf === "WARN" ? " is-on" : ""}" data-wr-gfilter="WARN">Attention (${warnN})</button>
+        <button type="button" class="wr-gchip${gf === "BLOCK" ? " is-on" : ""}" data-wr-gfilter="BLOCK">Blocked (${blockN})</button>
+        <a class="lh-btn-ghost" href="#/treasury/golive" style="margin-left:auto">Open Go-Live Setup &rsaquo;</a>
+      </div>
+      <div class="row">${goLiveHtml}</div>
+    </div>
+  </div>`;
 }
 
 function mountWowWidgets(R) {
@@ -2287,11 +2549,24 @@ function mountWowWidgets(R) {
     };
     if (WOW_CTRLS.ticker && slot.firstChild) WOW_CTRLS.ticker.update(tickerData);
     else WOW_CTRLS.ticker = window.ApexTicker.mountTicker(slot, tickerData, { marquee: false });
+    slot.hidden = !!(R && ((R.sec === "home" && R.tab === "launch") || (R.sec === "treasury" && R.tab === "licensing") || (R.sec === "risk" && R.tab === "warroom")));
   }
-  // 1b. Frontier Flagship Home Interactive Visuals (Home > Overview & Stacks / Cockpit Mode 3)
+  // 1b. Frontier Flagship Home Interactive Visuals (Home > Overview & Stacks / Cockpit Mode 3) & Wave 31 Client Suite
   if (window.ApexFrontier) {
     const ck = D("/api/cockpit");
     const gm = ck && ck.grand_main_stack;
+    const clientSuite = $("#fv-client-suite", view);
+    if (clientSuite && typeof window.ApexFrontier.mountInstitutionalClientSuite === "function") {
+      const a2 = D("/api/apex2") || {};
+      const csPayload = { brand: a2.brand || {}, investor_tearsheet: a2.investor_tearsheet || {}, themes: a2.themes || [], grand_main: gm || {} };
+      const csOpts = { themeId: UI.themeId, isViewer: VIEWER };
+      if (WOW_CTRLS.fvClientSuite && WOW_CTRLS.fvClientSuite._el === clientSuite) WOW_CTRLS.fvClientSuite.update(csPayload, csOpts);
+      else {
+        if (WOW_CTRLS.fvClientSuite && WOW_CTRLS.fvClientSuite.destroy) WOW_CTRLS.fvClientSuite.destroy();
+        WOW_CTRLS.fvClientSuite = window.ApexFrontier.mountInstitutionalClientSuite(clientSuite, csPayload, csOpts);
+        if (WOW_CTRLS.fvClientSuite) WOW_CTRLS.fvClientSuite._el = clientSuite;
+      }
+    }
     if (gm) {
       const scen = activeHeroScenario(gm);
       const allocOpts = {
@@ -2307,7 +2582,74 @@ function mountWowWidgets(R) {
           if (WOW_CTRLS.fvTotal12 && typeof WOW_CTRLS.fvTotal12.setCapital === "function") WOW_CTRLS.fvTotal12.setCapital(capUsd);
         },
       };
+      if (R && R.sec === "home" && R.tab === "launch" && !VIEWER) {
+        const fvLaunch = $("#fv-home-launch-hub", view);
+        if (fvLaunch && typeof window.ApexFrontier.mountLiveLaunchHub === "function") {
+          const A = acc("live");
+          const mn = D("/api/mainnet") || {};
+          const visibleAlerts = needs().filter((n) => !/\[Testnet\]|testnet/i.test(String(n && n.text || "")));
+          const lOpts = {
+            theme: UI.themeId,
+            money: "live",
+            moneyLabel: "Real Mainnet",
+            hideBalance: HIDE,
+            activeAccount: A && A.ok ? {
+              ok: true,
+              money: "live",
+              venue: A.venue,
+              equity: A.equity,
+              pnl: A.pnl,
+              day: A.day,
+              openCount: Array.isArray(A.open) ? A.open.length : 0,
+            } : { ok: false, money: "live", venue: "Hyperliquid mainnet", error: A ? A.error : "" },
+            mainnetArmed: !!(mn && mn.armed),
+            alertCount: visibleAlerts.length,
+          };
+          if (WOW_CTRLS.fvLaunch && WOW_CTRLS.fvLaunch._el === fvLaunch) WOW_CTRLS.fvLaunch.update(gm, lOpts);
+          else {
+            if (WOW_CTRLS.fvLaunch && WOW_CTRLS.fvLaunch.destroy) WOW_CTRLS.fvLaunch.destroy();
+            WOW_CTRLS.fvLaunch = window.ApexFrontier.mountLiveLaunchHub(fvLaunch, gm, lOpts);
+            if (WOW_CTRLS.fvLaunch) WOW_CTRLS.fvLaunch._el = fvLaunch;
+          }
+        }
+      }
       if (R && R.sec === "home" && (!R.tab || R.tab === "overview")) {
+        const fvMot = $("#fv-home-motion", view);
+        if (fvMot && typeof window.ApexFrontier.mountCapitalInMotionCanvas === "function") {
+          if (WOW_CTRLS.fvMotion && WOW_CTRLS.fvMotion._el === fvMot) WOW_CTRLS.fvMotion.update(gm);
+          else {
+            if (WOW_CTRLS.fvMotion && WOW_CTRLS.fvMotion.destroy) WOW_CTRLS.fvMotion.destroy();
+            WOW_CTRLS.fvMotion = window.ApexFrontier.mountCapitalInMotionCanvas(fvMot, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvMotion) WOW_CTRLS.fvMotion._el = fvMot;
+          }
+        }
+        const fvStacks = $("#fv-home-stacks", view);
+        if (fvStacks && typeof window.ApexFrontier.mountIndependentStacksBoard === "function") {
+          if (WOW_CTRLS.fvStacks && WOW_CTRLS.fvStacks._el === fvStacks) WOW_CTRLS.fvStacks.update(gm);
+          else {
+            if (WOW_CTRLS.fvStacks && WOW_CTRLS.fvStacks.destroy) WOW_CTRLS.fvStacks.destroy();
+            WOW_CTRLS.fvStacks = window.ApexFrontier.mountIndependentStacksBoard(fvStacks, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvStacks) WOW_CTRLS.fvStacks._el = fvStacks;
+          }
+        }
+        const fvFront = $("#fv-home-frontier", view);
+        if (fvFront && typeof window.ApexFrontier.mountTopographicFrontierCanvas === "function") {
+          if (WOW_CTRLS.fvFrontier && WOW_CTRLS.fvFrontier._el === fvFront) WOW_CTRLS.fvFrontier.update(gm);
+          else {
+            if (WOW_CTRLS.fvFrontier && WOW_CTRLS.fvFrontier.destroy) WOW_CTRLS.fvFrontier.destroy();
+            WOW_CTRLS.fvFrontier = window.ApexFrontier.mountTopographicFrontierCanvas(fvFront, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvFrontier) WOW_CTRLS.fvFrontier._el = fvFront;
+          }
+        }
+        const fvRadar = $("#fv-home-radar", view);
+        if (fvRadar && typeof window.ApexFrontier.mountEdgeCaseRadarAndOscilloscope === "function") {
+          if (WOW_CTRLS.fvRadar && WOW_CTRLS.fvRadar._el === fvRadar) WOW_CTRLS.fvRadar.update(gm);
+          else {
+            if (WOW_CTRLS.fvRadar && WOW_CTRLS.fvRadar.destroy) WOW_CTRLS.fvRadar.destroy();
+            WOW_CTRLS.fvRadar = window.ApexFrontier.mountEdgeCaseRadarAndOscilloscope(fvRadar, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvRadar) WOW_CTRLS.fvRadar._el = fvRadar;
+          }
+        }
         const fvEq = $("#fv-home-equity", view);
         if (fvEq && typeof window.ApexFrontier.mountHeroEquityCanvas === "function") {
           if (WOW_CTRLS.fvEquity && WOW_CTRLS.fvEquity._el === fvEq) WOW_CTRLS.fvEquity.update(gm);
@@ -2374,6 +2716,33 @@ function mountWowWidgets(R) {
           }
         }
       }
+      const stBoard = $("#fv-stacks-board", view);
+      if (stBoard && typeof window.ApexFrontier.mountIndependentStacksBoard === "function") {
+        if (WOW_CTRLS.fvStacksBoard && WOW_CTRLS.fvStacksBoard._el === stBoard) WOW_CTRLS.fvStacksBoard.update(gm);
+        else {
+          if (WOW_CTRLS.fvStacksBoard && WOW_CTRLS.fvStacksBoard.destroy) WOW_CTRLS.fvStacksBoard.destroy();
+          WOW_CTRLS.fvStacksBoard = window.ApexFrontier.mountIndependentStacksBoard(stBoard, gm, { theme: UI.themeId });
+          if (WOW_CTRLS.fvStacksBoard) WOW_CTRLS.fvStacksBoard._el = stBoard;
+        }
+      }
+      const stFront = $("#fv-stacks-frontier", view);
+      if (stFront && typeof window.ApexFrontier.mountTopographicFrontierCanvas === "function") {
+        if (WOW_CTRLS.fvStacksFront && WOW_CTRLS.fvStacksFront._el === stFront) WOW_CTRLS.fvStacksFront.update(gm);
+        else {
+          if (WOW_CTRLS.fvStacksFront && WOW_CTRLS.fvStacksFront.destroy) WOW_CTRLS.fvStacksFront.destroy();
+          WOW_CTRLS.fvStacksFront = window.ApexFrontier.mountTopographicFrontierCanvas(stFront, gm, { theme: UI.themeId });
+          if (WOW_CTRLS.fvStacksFront) WOW_CTRLS.fvStacksFront._el = stFront;
+        }
+      }
+      const stRadar = $("#fv-stacks-radar", view);
+      if (stRadar && typeof window.ApexFrontier.mountEdgeCaseRadarAndOscilloscope === "function") {
+        if (WOW_CTRLS.fvStacksRadar && WOW_CTRLS.fvStacksRadar._el === stRadar) WOW_CTRLS.fvStacksRadar.update(gm);
+        else {
+          if (WOW_CTRLS.fvStacksRadar && WOW_CTRLS.fvStacksRadar.destroy) WOW_CTRLS.fvStacksRadar.destroy();
+          WOW_CTRLS.fvStacksRadar = window.ApexFrontier.mountEdgeCaseRadarAndOscilloscope(stRadar, gm, { theme: UI.themeId });
+          if (WOW_CTRLS.fvStacksRadar) WOW_CTRLS.fvStacksRadar._el = stRadar;
+        }
+      }
       const stT12 = $("#fv-stacks-total12", view);
       if (stT12 && typeof window.ApexFrontier.mountTotalSystem12PillarChart === "function") {
         const stOpts = {
@@ -2396,6 +2765,26 @@ function mountWowWidgets(R) {
           if (WOW_CTRLS.fvStacksFlash && WOW_CTRLS.fvStacksFlash.destroy) WOW_CTRLS.fvStacksFlash.destroy();
           WOW_CTRLS.fvStacksFlash = window.ApexFrontier.mountFlashloanMevPanel(stFl, gm.flashloan_mev_suite, { theme: UI.themeId });
           if (WOW_CTRLS.fvStacksFlash) WOW_CTRLS.fvStacksFlash._el = stFl;
+        }
+      }
+      if (typeof window.ApexFrontier.mountExecutionRoiPanel === "function") {
+        const roiPerf = $("#fv-perf-roi", view);
+        if (roiPerf) {
+          if (WOW_CTRLS.fvPerfRoi && WOW_CTRLS.fvPerfRoi._el === roiPerf) WOW_CTRLS.fvPerfRoi.update(gm);
+          else {
+            if (WOW_CTRLS.fvPerfRoi && WOW_CTRLS.fvPerfRoi.destroy) WOW_CTRLS.fvPerfRoi.destroy();
+            WOW_CTRLS.fvPerfRoi = window.ApexFrontier.mountExecutionRoiPanel(roiPerf, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvPerfRoi) WOW_CTRLS.fvPerfRoi._el = roiPerf;
+          }
+        }
+        const roiInv = $("#fv-investor-roi", view);
+        if (roiInv) {
+          if (WOW_CTRLS.fvInvRoi && WOW_CTRLS.fvInvRoi._el === roiInv) WOW_CTRLS.fvInvRoi.update(gm);
+          else {
+            if (WOW_CTRLS.fvInvRoi && WOW_CTRLS.fvInvRoi.destroy) WOW_CTRLS.fvInvRoi.destroy();
+            WOW_CTRLS.fvInvRoi = window.ApexFrontier.mountExecutionRoiPanel(roiInv, gm, { theme: UI.themeId });
+            if (WOW_CTRLS.fvInvRoi) WOW_CTRLS.fvInvRoi._el = roiInv;
+          }
         }
       }
     }
@@ -2460,20 +2849,36 @@ function mountWowWidgets(R) {
       window.ApexSimStudio.mountSimStudio(host, ss);
     }
   }
-  // 4. Executive War-Room Canvases (Risk > War room)
+  // 4. Executive War-Room Canvases & Gate Filters (Risk > War room)
   if (R && R.sec === "risk" && R.tab === "warroom" && window.ApexWarRoom) {
     const wr = D("/api/war-room");
     if (wr) {
       const cvWf = $("#wr-waterfall", view);
-      if (cvWf) {
-        if (WOW_CTRLS.waterfall && WOW_CTRLS.waterfall._el === cvWf && typeof WOW_CTRLS.waterfall.update === "function") WOW_CTRLS.waterfall.update(wr.pnl_waterfall);
-        else { if (WOW_CTRLS.waterfall && WOW_CTRLS.waterfall.destroy) WOW_CTRLS.waterfall.destroy(); WOW_CTRLS.waterfall = window.ApexWarRoom.renderPnlWaterfall(cvWf, wr.pnl_waterfall, { theme: UI.themeId }); if (WOW_CTRLS.waterfall) WOW_CTRLS.waterfall._el = cvWf; }
+      if (cvWf && (UI.wrTab || "radar") === "radar") {
+        if (WOW_CTRLS.waterfall && WOW_CTRLS.waterfall._el === cvWf && WOW_CTRLS.waterfall._theme === UI.themeId && typeof WOW_CTRLS.waterfall.update === "function") {
+          WOW_CTRLS.waterfall.update(wr.pnl_waterfall);
+        } else {
+          if (WOW_CTRLS.waterfall && WOW_CTRLS.waterfall.destroy) WOW_CTRLS.waterfall.destroy();
+          WOW_CTRLS.waterfall = window.ApexWarRoom.renderPnlWaterfall(cvWf, wr.pnl_waterfall, { theme: UI.themeId });
+          if (WOW_CTRLS.waterfall) { WOW_CTRLS.waterfall._el = cvWf; WOW_CTRLS.waterfall._theme = UI.themeId; }
+        }
       }
       const cvLiq = $("#wr-liq-magnet", view);
-      if (cvLiq) {
-        if (WOW_CTRLS.liqMagnet && WOW_CTRLS.liqMagnet._el === cvLiq && typeof WOW_CTRLS.liqMagnet.update === "function") WOW_CTRLS.liqMagnet.update(wr.liquidation_clusters);
-        else { if (WOW_CTRLS.liqMagnet && WOW_CTRLS.liqMagnet.destroy) WOW_CTRLS.liqMagnet.destroy(); WOW_CTRLS.liqMagnet = window.ApexWarRoom.renderLiquidationMagnetBar(cvLiq, wr.liquidation_clusters, { theme: UI.themeId, orientation: "vertical" }); if (WOW_CTRLS.liqMagnet) WOW_CTRLS.liqMagnet._el = cvLiq; }
+      const orient = UI.wrOrient === "horizontal" ? "horizontal" : "vertical";
+      if (cvLiq && (UI.wrTab || "radar") === "radar") {
+        if (WOW_CTRLS.liqMagnet && WOW_CTRLS.liqMagnet._el === cvLiq && WOW_CTRLS.liqMagnet._theme === UI.themeId && WOW_CTRLS.liqMagnet.orientation === orient && typeof WOW_CTRLS.liqMagnet.update === "function") {
+          WOW_CTRLS.liqMagnet.update(wr.liquidation_clusters);
+        } else {
+          if (WOW_CTRLS.liqMagnet && WOW_CTRLS.liqMagnet.destroy) WOW_CTRLS.liqMagnet.destroy();
+          WOW_CTRLS.liqMagnet = window.ApexWarRoom.renderLiquidationMagnetBar(cvLiq, wr.liquidation_clusters, { theme: UI.themeId, orientation: orient });
+          if (WOW_CTRLS.liqMagnet) { WOW_CTRLS.liqMagnet._el = cvLiq; WOW_CTRLS.liqMagnet._theme = UI.themeId; }
+        }
       }
+      const gf = UI.wrGateFilter || "ALL";
+      $$(".wr-gate-tile", view).forEach((tile) => {
+        const st = String(tile.getAttribute("data-gate-status") || "").toUpperCase();
+        tile.hidden = gf !== "ALL" && st !== gf;
+      });
     }
   }
   // 5. Owner-Only Super-Admin Multi-Tenant Control Plane (Admin)
@@ -2577,16 +2982,17 @@ PAGES.admin = {
 function applyBrand() {
   const a2 = D("/api/apex2"), br = a2 && a2.brand;
   if (typeof document === "undefined") return;
+  const activeTheme = UI.themeId || "apex-ember";
   if (document.documentElement && document.documentElement.setAttribute) {
-    document.documentElement.setAttribute("data-theme", UI.themeId || "obsidian-acid");
+    document.documentElement.setAttribute("data-theme", activeTheme);
   }
   if (br) {
     const tg = $("#brand-tagline"), ed = $("#brand-edition");
-    if (tg && br.product_name) tg.textContent = br.product_name;
+    if (tg && br.tagline) tg.textContent = "SYSTEMATIC TRADING";
     if (ed && br.edition) ed.textContent = `${br.short_name || "APEX"} · ${br.edition}`;
   }
   const themes = (a2 && Array.isArray(a2.themes)) ? a2.themes : [];
-  const chosen = themes.find((t) => t.id === UI.themeId);
+  const chosen = themes.find((t) => t.id === activeTheme) || themes.find((t) => t.id === "apex-ember");
   if (chosen && chosen.css_vars && document.documentElement && document.documentElement.style) {
     for (const [k, v] of Object.entries(chosen.css_vars)) document.documentElement.style.setProperty(k, v);
   } else if (br && br.custom_loaded && br.accent && document.documentElement && document.documentElement.style) {
@@ -2629,7 +3035,7 @@ function candleChart(rows, fills, o = {}) {
    read with the place it has here. */
 const money = (v, d = 2) => usd(v, d);
 const signed$ = (v, d = 2) => susd(v, d);
-const PALETTE = ["#d6fb3e", "#3fe0d0", "#c08cff", "#ffb224", "#ff6fae", "#7fb2ff", "#efff7a", "#ff7a59", "#7dffb3", "#a3ab9c", "#ff9f43", "#2bb3a3"];
+const PALETTE = ["#ff6a2b", "#38e8d6", "#c08cff", "#ffc65c", "#ff7080", "#8fc0ff", "#ff925c", "#34d399", "#9ca3b0", "#ffa83d", "#60a5fa", "#2dd4bf"];
 const OWNER_ONLY_NOTE = '<div class="muted small">Owner only: a view-only link does not see this, as on the classic page.</div>';
 const hhmmUTC = (ms) => new Date(ms).toISOString().slice(11, 16);
 function niceTicks(lo, hi, n = 4) {
@@ -2951,7 +3357,7 @@ function positionMap(open) {
       title="${esc(p.coin)} ${esc(p.side)} · $${Math.round(p.value)} · open P&L ${(p.upnl >= 0 ? "+" : "-") + "$" + Math.abs(p.upnl || 0).toFixed(2)} (${(r * 100).toFixed(2)}%)"><span class="ht-top">${tier === "xs" ? "" : `<b class="ht-coin">${esc(p.coin)}</b>`}${tier === "l" || tier === "m" ? `<i class="ht-side ${side}">${tier === "l" ? (side === "long" ? "Long" : "Short") : side === "long" ? "L" : "S"}</i>` : ""}</span>${tier === "l" || tier === "m" ? `<span class="ht-pnl num">${pnl}</span>` : ""}${tier === "l" ? `<span class="ht-pct num">${(r >= 0 ? "+" : "−") + Math.abs(r * 100).toFixed(2)}%</span>` : ""}</a>`; }).join("")}</div>${heatLegend("−2%", "+2%", true)}`;
 }
 // The running stack's parts as cards (the classic desk's "The stack's parts"): each card is that part's own forward paper record.
-const FAM = { Carry: ["CA", "#d6fb3e"], Event: ["EV", "#ffb224"], Trend: ["TR", "#7fb2ff"], ML: ["ML", "#c08cff"], Macro: ["MA", "#5fd4c4"], Other: ["··", "#8d9686"] };
+const FAM = { Carry: ["CA", "#ff6a2b"], Event: ["EV", "#ffc65c"], Trend: ["TR", "#8fc0ff"], ML: ["ML", "#c08cff"], Macro: ["MA", "#38e8d6"], Other: ["··", "#8e96a4"] };
 const FAM_LABEL = { Carry: "Carry", Event: "Events", Trend: "Trend", ML: "Machine learning", Macro: "Macro", Other: "Other" };
 function engineHtml(s, papers) {
   if (!s) return failNote("/api/strategies", null, "the stack's parts");
@@ -3042,12 +3448,12 @@ function performanceHtml() {
   if (mode0 === "bench") {
     const B = dk.benchmark || {}, t0 = pts.length ? pts[0][0] : 0, accR = pts.length > 1 ? pts.map((p) => [p[0], p[1] / pts[0][1] - 1]) : [];
     let btc = (B.btc || []).filter((p) => p[0] >= t0); btc = btc.length > 1 ? btc.map((p) => [p[0], p[1] / btc[0][1] - 1]) : [];
-    chart = multiChart([{ name: "Account", pts: accR, color: "#d6fb3e" }, { name: "BTC", pts: btc, color: "#f7a531" }], { h: 240, base: 0, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet.", label: "account against BTC" });
+    chart = multiChart([{ name: "Account", pts: accR, color: "#ff6a2b" }, { name: "BTC", pts: btc, color: "#8fc0ff" }], { h: 240, base: 0, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet.", label: "account against BTC" });
   } else {
     const C = CP, g = (FS && FS.gear) || 1, base = A.baseline_equity;
-    const mline = !real && mode === "pnl" && fsOk && FW.from_reset && C.ok && (C.curve || []).length > 1 && isNum(base) ? [{ name: `Paper at mainnet prices, at the account's size${g !== 1 ? ` and ${num(g, 0)}x` : ""}`, pts: C.curve.map((x) => [x[0], x[1] * base * g]), color: "#5ab0ff" }] : [];
+    const mline = !real && mode === "pnl" && fsOk && FW.from_reset && C.ok && (C.curve || []).length > 1 && isNum(base) ? [{ name: `Paper at mainnet prices, at the account's size${g !== 1 ? ` and ${num(g, 0)}x` : ""}`, pts: C.curve.map((x) => [x[0], x[1] * base * g]), color: "#8fc0ff" }] : [];
     const fmt = (v) => (mode === "pnl" ? kusd(v) : HIDE ? "$••••" : kusd(v));
-    chart = fsOk ? multiChart([{ name: mode === "pnl" ? "Full stack P&L" : "Full-stack value", pts, color: "#d6fb3e" }, { name: mode === "pnl" ? "Account only" : "Account value", pts: acctPts, color: "#8a927f" }, ...mline], { h: 240, base: mode === "pnl" ? 0 : undefined, fmt, label: "P&L" })
+    chart = fsOk ? multiChart([{ name: mode === "pnl" ? "Full stack P&L" : "Full-stack value", pts, color: "#ff6a2b" }, { name: mode === "pnl" ? "Account only" : "Account value", pts: acctPts, color: "#8e96a4" }, ...mline], { h: 240, base: mode === "pnl" ? 0 : undefined, fmt, label: "P&L" })
       : lineChart(pts, { zero: mode === "pnl", sign: mode === "pnl", fmt, label: mode === "pnl" ? "P&L" : "account value", empty: "The curve starts with the next reading, within a minute." });
   }
   const fsNotes = FS ? `<span class="small muted">The carried part is a simulation, not money in any account: ${num(FS.legs, 0)} legs the testnet cannot hold (perp and HYPE spot), counted from the same reset${isNum(FS.gear) && FS.gear !== 1 ? ` at the account's ${num(FS.gear, 0)}x` : ""}, priced at ${esc(FS.priced || "mainnet prices")}. Margin is the stack's own model for every leg, a portfolio-margin assumption. Account only shows the real fills alone.${(FS.stale || []).length ? ` <b>${num(FS.stale.length, 0)} leg(s) are at the shadow's last marks</b> (${esc(FS.stale.slice(0, 6).join(", "))}).` : ""}${(FS.notes || []).length ? ` <b>${FS.approximate ? "Approximate" : "Note"}:</b> ${esc(FS.notes.join("; "))}.` : ""}</span>`
@@ -3067,28 +3473,29 @@ function performanceHtml() {
   const W1 = (A.windows || {})["1d"] || {}, P1 = periodLabel(A, "1d"), cost1 = isNum(W1.fees) && W1.notional ? W1.fees / W1.notional * 1e4 : null;
   const XF = FS ? FS.exposure || {} : null, XL = XF ? XF.longs : R0.longs, XS = XF ? XF.shorts : R0.shorts, lsum = (XL || 0) + (XS || 0), liq = (R0.liquidation || [])[0];
   const strats = D("/api/strategies"), papers = D("/api/papers");
-  return banners + `<div class="toolbar">${seg("win", S.win, Object.entries(WIN_LABEL).map(([k, l]) => [k, k === "track" ? trackLabel(A.track_since) : l]))}${viewSeg}</div>
+  return banners + `<div class="toolbar">${seg("win", S.win, Object.entries(WIN_LABEL).map(([k, l]) => [k, k === "track" ? trackLabel(A.track_since) : l]))}<span class="pro-only">${viewSeg}</span></div>
     <section class="kpis">
-      ${kpi(FS ? "Full-stack value" : "Account equity", eqv(eqShown, 2), `${FS ? `account ${eqv(A.equity, 2)} + carried legs' simulated P&L ${HIDE ? "$••••" : signed$(FS.carried)}<br>` : ""}${HIDE ? "balance hidden" : `${isNum(A.available) ? `${money(A.available, 0)} available · ` : ""}${isNum(A.margin_used) ? `${money(A.margin_used, 0)} margin in use` : ""}`}${A.equity_counts ? `<br>account equity counts ${esc(A.equity_counts)}` : ""}`, s)}
-      ${kpi(esc(fsOk ? `Full stack P&L ${PL}` : FS ? `Account P&L ${PL}` : `P&L ${PL}`), `${isNum(tot) ? susd(tot, 2) : DASH}${isNum(totPct) ? ` <span class="of">${(totPct >= 0 ? "+" : "−") + Math.abs(totPct * 100).toFixed(3)}%</span>` : ""}`,
-        `${fsLine ? fsLine + "<br>" : ""}${totWhy}${fsOk && isNum(FW.realized) ? `realized ${signed$(FW.realized)} · open positions ${signed$(FW.open)}${fsOther}` : `${FS ? "account: " : ""}realized ${signed$(W.net_realized)} · open positions ${signed$(openPart)}${other}`}${compare ? "<br>" + compare : ""}`, s)}
-      ${dialCard(mshare, isNum(mshare) ? (mshare * 100).toFixed(1) + "%" : DASH, FX0 && isNum(FS.margin_use) ? "Model margin" : "Margin in use", FX0 && isNum(FS.margin_use) ? `target ${Math.round((FS.margin_target || 0.8) * 100)}% · cuts at ${Math.round((FS.margin_trigger || 0.9) * 100)}% · real ${isNum(A.margin_used) && A.equity ? (A.margin_used / A.equity * 100).toFixed(0) + "%" : "–"}` : isNum(A.available) && !HIDE ? money(A.available, 0) + " free" : "", isNum(mshare) && mshare > 0.8 ? "down" : "")}
-      ${dialCard(isNum(lev) ? lev / levMax : null, isNum(lev) ? lev.toFixed(2) + "x" : DASH, FE ? "Leverage, full stack" : "Leverage", `long ${money(LS.longs, 0)} · short ${money(LS.shorts, 0)}`)}
+      ${kpi(FS ? "Portfolio value" : "Account equity", eqv(eqShown, 2), `${HIDE ? "balance hidden" : `${isNum(A.available) ? `${money(A.available, 0)} available` : ""}${isNum(A.margin_used) ? ` · ${money(A.margin_used, 0)} margin` : ""}`}<span class="pro-only">${FS ? `<br>account ${eqv(A.equity, 2)} + carried simulated ${HIDE ? "$••••" : signed$(FS.carried)}` : ""}${A.equity_counts ? `<br>account equity counts ${esc(A.equity_counts)}` : ""}</span>`, s)}
+      ${kpi(esc(`P&L · ${PL}`), `${isNum(tot) ? susd(tot, 2) : DASH}${isNum(totPct) ? ` <span class="of">${(totPct >= 0 ? "+" : "−") + Math.abs(totPct * 100).toFixed(2)}%</span>` : ""}`,
+        `${totWhy}${fsOk && isNum(FW.realized) ? `realized ${signed$(FW.realized)} · open ${signed$(FW.open)}` : `realized ${signed$(W.net_realized)} · open ${signed$(openPart)}`}<span class="pro-only">${fsLine ? "<br>" + fsLine : ""}${compare ? "<br>" + compare : ""}</span>`, s)}
+      ${dialCard(mshare, isNum(mshare) ? (mshare * 100).toFixed(1) + "%" : DASH, "Margin used", isNum(A.available) && !HIDE ? money(A.available, 0) + " free" : "", isNum(mshare) && mshare > 0.8 ? "down" : "")}
+      ${dialCard(isNum(lev) ? lev / levMax : null, isNum(lev) ? lev.toFixed(2) + "x" : DASH, "Leverage", `long ${money(LS.longs, 0)} · short ${money(LS.shorts, 0)}`)}
     </section>
-    <section class="kpis">
+    <section class="kpis pro-only">
       ${dialCard(wr, isNum(wr) ? Math.round(wr * 100) + "%" : DASH, FX0 ? "Win rate, full stack" : "Win rate", `${cW} of ${cN} closed · ${cL} lost${W.closed ? " · profit factor " + pfx(W.profit_factor) : ""}`)}
       ${kpi(fsOk && isNum(FW.realized) ? "Realized, full stack" : "Realized", signed$(fsOk && isNum(FW.realized) ? FW.realized : W.net_realized), FX ? `closed ${signed$(fClosed)} − fees ${money(fFees)} + funding ${signed$(fFund)}` : `closed − fees + funding · ${esc(PL)}`)}
       ${kpi(FS ? "Open P&L now, full stack" : "Open P&L now", signed$(FS ? FS.upnl : A.upnl), FS ? `${nOpen} on the account ${signed$(A.upnl)} + ${num(FS.legs, 0)} carried ${signed$(FS.carried_upnl)}` : `${nOpen} positions${A.rebased && isNum(A.upnl_exchange) ? ` · ${signed$(A.upnl_exchange)} from each position's original entry` : ""}`)}
       ${FX ? kpi("Fees, funding and volume, full stack", `−${money(fFees)}`, `funding ${signed$(fFund)}${MF ? ` (account at mainnet's rates ${signed$(MF.at_mainnet)})` : ""} · volume ${money(W.notional + FS.carried_volume, 0)}`)
         : kpi("Fees, funding and volume", isNum(W.fees) ? "−" + money(W.fees) : DASH, `${isNum(W.notional) && W.notional ? (W.fees / W.notional * 1e4).toFixed(1) + " bp of volume · " : ""}funding ${signed$(W.funding)}${MF ? ` (at mainnet's rates ${signed$(MF.at_mainnet)})` : ""} · volume ${isNum(W.notional) ? money(W.notional, 0) : DASH} in ${num(W.fills || 0, 0)} fills`)}
     </section>
-    <div class="row"><section class="card full"><h2>${esc(mode === "pnl" ? (fsOk ? "Full stack P&L" : "P&L") : mode0 === "bench" ? "Against BTC" : "Value")}, ${esc(PL)} <span class="aside">${seg("cmode", mode0, [["pnl", "P&L"], ["value", "Value"], ["bench", "vs BTC"]])}</span></h2>${chart}
-      <span class="small muted">${fromStart(A, S.win) && A.baseline_equity ? `counted from ${esc(resetStamp(A.track_since))}${HIDE ? "" : ", at " + money(A.baseline_equity, 0)}` : "realized and open together, as Hyperliquid counts it"}</span>${fsNotes}${stdNote}${s}</section></div>
-    ${fsOk ? `<section class="kpis">${kpi("Account", signed$(FW.account), "real testnet fills")}${kpi("Carried, in the mainnet pilot", FW.from_reset ? signed$(FS.carried_held) : DASH, "simulated · legs the pilot would hold")}${kpi("Carried, not in the pilot", FW.from_reset ? signed$(FS.carried_not_held) : DASH, "simulated · HYPE hedge, isolated builder markets")}${kpi("Carried funding and other", FW.from_reset ? signed$(FS.carried_unsplit) : DASH, `simulated · carried, all ${signed$(FW.carried)} · full stack ${signed$(FW.total)}`)}</section>` : ""}
-    ${mfNote ? `<div class="row">${mfNote}</div>` : ""}${attr ? `<div class="row">${attr}</div>` : ""}
-    <div class="row"><section class="card wide"><h2>Position map <span class="aside small muted">area is position size · colour is open P&L, −2% to +2%</span></h2>${posUnknown ? '<div class="muted small">The open positions could not be read just now.</div>' : positionMap(opens)}</section>
-      <section class="card"><h2>P&L by market <span class="aside small muted">${esc(PT)}${FS ? " · carried legs are simulated" : ""}</span></h2>${bc.length ? `<div class="pl">${best.map(brow).join("")}${worst.length ? '<div class="pl-gap"></div>' + worst.map(brow).join("") : ""}</div>` : '<div class="muted small">No trades in this period yet.</div>'}</section></div>
-    <div class="row"><section class="card"><h2>Exposure <span class="aside small muted">${XF ? `full stack · ${num(XF.positions, 0)} positions: ${num(XF.account_positions, 0)} on the account, ${num(XF.carried_positions || 0, 0)} carried` : `${nOpen} markets`}</span></h2>
+    <div class="row"><section class="card full"><h2>${esc(mode === "pnl" ? "Performance" : mode0 === "bench" ? "Against BTC" : "Account Value")} <span class="aside">${seg("cmode", mode0, [["pnl", "P&L"], ["value", "Value"], ["bench", "vs BTC"]])}</span></h2>${chart}
+      <span class="small muted pro-only">${fromStart(A, S.win) && A.baseline_equity ? `counted from ${esc(resetStamp(A.track_since))}${HIDE ? "" : ", at " + money(A.baseline_equity, 0)}` : "realized and open together, as Hyperliquid counts it"}</span><span class="pro-only">${fsNotes}${stdNote}</span>${s}</section></div>
+    <div class="row"><section class="card full"><div id="fv-perf-roi" class="fv-panel-host"></div></section></div>
+    ${fsOk ? `<section class="kpis pro-only">${kpi("Account", signed$(FW.account), "real testnet fills")}${kpi("Carried, in the mainnet pilot", FW.from_reset ? signed$(FS.carried_held) : DASH, "simulated · legs the pilot would hold")}${kpi("Carried, not in the pilot", FW.from_reset ? signed$(FS.carried_not_held) : DASH, "simulated · HYPE hedge, isolated builder markets")}${kpi("Carried funding and other", FW.from_reset ? signed$(FS.carried_unsplit) : DASH, `simulated · carried, all ${signed$(FW.carried)} · full stack ${signed$(FW.total)}`)}</section>` : ""}
+    ${mfNote ? `<div class="row pro-only">${mfNote}</div>` : ""}${attr ? `<div class="row pro-only">${attr}</div>` : ""}
+    <div class="row"><section class="card wide"><h2>Position map <span class="aside small muted">size &amp; open P&amp;L</span></h2>${posUnknown ? '<div class="muted small">The open positions could not be read just now.</div>' : positionMap(opens)}</section>
+      <section class="card"><h2>Top movers <span class="aside small muted">${esc(PT)}</span></h2>${bc.length ? `<div class="pl">${best.map(brow).join("")}${worst.length ? '<div class="pl-gap"></div>' + worst.map(brow).join("") : ""}</div>` : '<div class="muted small">No trades in this period yet.</div>'}</section></div>
+    <div class="row pro-only"><section class="card"><h2>Exposure <span class="aside small muted">${XF ? `full stack · ${num(XF.positions, 0)} positions: ${num(XF.account_positions, 0)} on the account, ${num(XF.carried_positions || 0, 0)} carried` : `${nOpen} markets`}</span></h2>
         <div class="ls"><span class="l" style="width:${lsum ? (XL / lsum * 100).toFixed(1) : 50}%"><b>Long</b> ${money(XL, 0)}</span><span class="s"><b>Short</b> ${money(XS, 0)}</span></div>
         ${line("Net", signed$(XF ? XF.net : R0.net, 0))}${line("Gross", `${money(XF ? XF.gross : R0.gross, 0)}${XF ? ` <span class="small muted">account ${money(XF.account_gross, 0)}</span>` : ""}`)}
         ${line("Largest position", (R0.top || [])[0] ? `${esc(R0.top[0].coin)} ${money(R0.top[0].value, 0)} <span class="small muted">${A.equity ? (R0.top[0].value / A.equity * 100).toFixed(1) + "% of equity" : ""}</span>` : DASH)}
@@ -3096,7 +3503,7 @@ function performanceHtml() {
         ${line("Nearest liquidation", posUnknown || !Array.isArray(R0.liquidation) ? DASH : liq && liq.dist < 1 ? `${esc(liq.coin)} <span class="small muted">${(liq.dist * 100).toFixed(0)}% away</span>` : '<span class="small muted">none within 100%</span>')}</section>
       <section class="card"><h2>Activity <span class="aside small muted">${esc(P1)}</span></h2><div class="actbars">${actv.map((b) => `<span title="${esc(hhmmUTC(b[0]))} UTC · ${b[1]} fills · $${Math.round(b[2]).toLocaleString("en-US")} traded" class="${b[1] ? "" : "z"}" style="height:${b[1] ? Math.max(6, b[2] / amax * 100).toFixed(1) : 2}%"></span>`).join("")}</div>
         ${line("Fills", num(afills, 0))}${line("Traded", money(avol, 0))}${line(`Cost, ${esc(P1)}`, `${isNum(cost1) ? cost1.toFixed(1) + " bp fees" : DASH}${X.mine && isNum((dk.slippage || {}).mean_bp) ? ` <span class="small muted">slippage ${dk.slippage.mean_bp.toFixed(1)} bp ${esc(PT)}</span>` : ""}`)}</section></div>
-    <div class="row"><section class="card full"><h2>The stack's parts <a class="aside" href="#/strategies/stacks">how each one works ›</a></h2>${engineHtml(strats, papers)}${!real && E.shadow_legs ? `<span class="small muted">${engineNote(E, FULL, S.view)}</span>` : ""}</section></div>`;
+    <div class="row pro-only"><section class="card full"><h2>The stack's parts <a class="aside" href="#/strategies/stacks">how each one works ›</a></h2>${engineHtml(strats, papers)}${!real && E.shadow_legs ? `<span class="small muted">${engineNote(E, FULL, S.view)}</span>` : ""}</section></div>`;
 }
 const A0src = (X) => X.A0.src || "the account";
 
@@ -3469,6 +3876,7 @@ function stacksHtml() {
       ${line("<b>Changed today</b>", `<span class="small soft">${(Dy.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span>`)}
       ${line("<b>ML allocator</b>", `<span class="small soft">${esc((Dy.ml || {}).status || "not run yet")}${(Dy.ml || {}).switch ? ` · ${esc(Dy.ml.switch)}` : ""}. In shadow until its own record earns it.</span>`)}</section>`;
   return `<div class="row">${grandMainHeroHtml()}</div>
+    <div class="pro-only">
     <section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
     <div class="row"><section class="card wide"><h2>How APEX works <span class="aside small muted">the words used on this page</span></h2>${(s.overview || []).map((r) => line(`<b>${esc(r[0])}</b>`, `<span class="small soft">${esc(r[1])}</span>`)).join("") || '<div class="muted small">No glossary in this read.</div>'}</section>
       <section class="card"><h2>What the labels mean</h2>${Object.keys(TESTED).map((k) => line(testedPill(k), `<span class="small soft">${esc(TESTED[k][2])}</span>`)).join("")}</section></div>
@@ -3486,7 +3894,8 @@ function stacksHtml() {
         { h: "Against the bar", f: (c) => (isNum(c.bar) ? (c.t >= c.bar ? pill("above, look at 28 days", "ok") : pill("below")) : pill("timing only")) }], cells, { empty: "No signals scored yet." })}
       <span class="small muted">${K.orb ? `xyz opening range: ${K.orb.days} day scored, longs ${num(K.orb.long_bp, 0)} bp over ${K.orb.long_trades} trades, shorts ${num(K.orb.short_bp, 0)} bp over ${K.orb.short_trades}. ` : ""}${K.kronos ? `Kronos price model: on since ${esc(K.kronos.since)}, ${K.kronos.days} days of forecasts, scored in the forward desk as k4 and k24.` : ""}</span></section>
     <section class="card full"><h2>Scored on paper, in no stack <span class="aside small muted">${(s.forward_only || []).length} books: no orders, scored daily so their record builds before any of them is given money</span></h2>${partRows(s.forward_only)}</section>
-    <section class="card full"><details><summary><b>Retired: tested and dropped (${(s.retired || []).length})</b></summary>${partRows(s.retired)}</details></section>`;
+    <section class="card full"><details><summary><b>Retired: tested and dropped (${(s.retired || []).length})</b></summary>${partRows(s.retired)}</details></section>
+    </div>`;
 }
 
 /* ---- Strategies › Research and registry: the classic Research page (registry, cluster verdicts, studies, ledgers) plus the idea mill */
@@ -4001,7 +4410,7 @@ function cmdFilter() {
       const x = all[i];
       const lbl = x.label.toLowerCase();
       const hnt = x.hint.toLowerCase();
-      const hay = lbl + " " + hnt;
+      const hay = lbl + " " + hnt + " " + String(x.go || "").toLowerCase();
       if (!tokens.every((tk) => hay.includes(tk))) continue;
       const score = (lbl === q ? 0 : lbl.startsWith(q) ? 1 : lbl.includes(q) ? 2 : hnt.includes(q) ? 3 : 4);
       scored.push([score, i, x]);
@@ -4248,8 +4657,8 @@ document.addEventListener("click", (e) => {
   if (tt) { UI.termTab = tt.dataset.termTab; store.set("termTab", UI.termTab); scheduleRender(); return; }
   const ov = e.target.closest("[data-ov]");
   if (ov) { const k = ov.dataset.ov; UI.overlays = { ...(UI.overlays || {}), [k]: !(UI.overlays && UI.overlays[k]) }; store.set("overlays", UI.overlays); scheduleRender(); return; }
-  const th = e.target.closest("[data-theme]");
-  if (th) { UI.themeId = th.dataset.theme; store.set("themeId", UI.themeId); applyBrand(); scheduleRender(); return; }
+  const th = e.target.closest("button[data-theme]");
+  if (th) { UI.themeId = th.dataset.theme; store.set("themeId", UI.themeId); applyBrand(); render(); return; }
   const ws = e.target.closest("[data-workspace-id]");
   if (ws) {
     UI.workspace = ws.dataset.workspaceId;
@@ -4258,7 +4667,7 @@ document.addEventListener("click", (e) => {
     const hit = ((ck && ck.workspaces) || []).find((x) => x && x.id === UI.workspace);
     if (hit && hit.default_theme && !store.get("themeId")) { UI.themeId = hit.default_theme; applyBrand(); }
     if (ws.dataset.route && /^#\/[a-z0-9/_-]+$/i.test(ws.dataset.route)) location.hash = ws.dataset.route;
-    scheduleRender();
+    render();
     return;
   }
   const hm = e.target.closest("[data-hero-mode]");
@@ -4267,7 +4676,7 @@ document.addEventListener("click", (e) => {
     if (["real_pc", "omnibus_82", "total_12pillar"].includes(m)) {
       UI.heroMode = m;
       store.set("heroMode", m);
-      scheduleRender();
+      render();
     }
     return;
   }
@@ -4277,7 +4686,7 @@ document.addEventListener("click", (e) => {
     if (["separate", "hl_only"].includes(v)) {
       UI.realPcView = v;
       store.set("realPcView", v);
-      scheduleRender();
+      render();
     }
     return;
   }
@@ -4287,7 +4696,7 @@ document.addEventListener("click", (e) => {
     if (["separate", "prime_max", "haircut_070", "cost_2x"].includes(v)) {
       UI.omnibusVariant = v;
       store.set("omnibusVariant", v);
-      scheduleRender();
+      render();
     }
     return;
   }
@@ -4295,7 +4704,19 @@ document.addEventListener("click", (e) => {
   if (tsp) {
     UI.totalProfile = tsp.dataset.tsProfile;
     store.set("totalProfile", UI.totalProfile);
-    scheduleRender();
+    render();
+    return;
+  }
+  const ds = e.target.closest("[data-density-set]");
+  if (ds) {
+    if (!VIEWER) {
+      const next = ds.dataset.densitySet === "pro" ? "pro" : "simple";
+      UI.density = next;
+      store.set("density", next);
+      if (document.body && document.body.dataset) document.body.dataset.density = next;
+      drawChrome(route());
+      render();
+    }
     return;
   }
   if (e.target.closest("[data-density-toggle]")) {
@@ -4303,7 +4724,8 @@ document.addEventListener("click", (e) => {
       UI.density = UI.density === "pro" ? "simple" : "pro";
       store.set("density", UI.density);
       if (document.body && document.body.dataset) document.body.dataset.density = UI.density;
-      scheduleRender();
+      drawChrome(route());
+      render();
     }
     return;
   }
@@ -4327,6 +4749,32 @@ document.addEventListener("click", (e) => {
   if (isl) { openDrawer("sleeve", isl.dataset.inspectSleeve); return; }
   const ivn = e.target.closest("[data-inspect-venue]");
   if (ivn) { openDrawer("venue", ivn.dataset.inspectVenue); return; }
+  const wrt = e.target.closest("[data-wr-tab]");
+  if (wrt) {
+    const next = wrt.dataset.wrTab;
+    if (["radar", "council", "gates"].includes(next) && UI.wrTab !== next) {
+      UI.wrTab = next;
+      if (WOW_CTRLS.waterfall) WOW_CTRLS.waterfall._el = null;
+      if (WOW_CTRLS.liqMagnet) WOW_CTRLS.liqMagnet._el = null;
+      render();
+    }
+    return;
+  }
+  const wro = e.target.closest("[data-wr-orient]");
+  if (wro) {
+    const next = wro.dataset.wrOrient === "horizontal" ? "horizontal" : "vertical";
+    if (UI.wrOrient !== next) { UI.wrOrient = next; render(); }
+    return;
+  }
+  const wrg = e.target.closest("[data-wr-gfilter]");
+  if (wrg) {
+    const next = wrg.dataset.wrGfilter || "ALL";
+    if (["ALL", "PASS", "WARN", "BLOCK"].includes(next) && UI.wrGateFilter !== next) {
+      UI.wrGateFilter = next;
+      render();
+    }
+    return;
+  }
   const st = e.target.closest("[data-stage]");
   if (st) { UI.stage = st.dataset.stage; store.set("stage", UI.stage); scheduleRender(); return; }
   const sr = e.target.closest("[data-strategy]");
@@ -4366,6 +4814,10 @@ $("#cmdk-input").addEventListener("input", () => { CMD.sel = 0; cmdFilter(); });
 $("#book-select").addEventListener("change", (e) => { UI.paper = e.target.value; store.set("paper", UI.paper); scheduleRender(); });
 window.addEventListener("hashchange", () => { closeDrawer(); render(); view.focus({ preventScroll: true }); window.scrollTo(0, 0); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleRender(); });
+document.addEventListener("apex:pods-updated", () => {
+  purgeCache("/api/cockpit");
+  load("/api/cockpit").then(() => scheduleRender()).catch(() => {});
+});
 document.addEventListener("apex:stream", (ev) => {
   const det = (ev && ev.detail) || {};
   UI.streamLive = { mode: det.mode || "push", at: det.at || Date.now(), grand_main: det.grand_main || null };

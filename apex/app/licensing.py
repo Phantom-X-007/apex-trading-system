@@ -72,6 +72,41 @@ ALLOWED_CSS_VARS: Tuple[str, ...] = (
 _ALLOWED_CSS_VAR_SET = frozenset(ALLOWED_CSS_VARS)
 
 THEME_PRESETS: Dict[str, Dict[str, Any]] = {
+    "apex-ember": {
+        "id": "apex-ember",
+        "label": "APEX Ember (Locked Brand)",
+        "description": "Locked APEX Systematic Trading obsidian carbon canvas with molten signal-orange telemetry and architectural precision.",
+        "color_scheme": "dark",
+        "css_vars": {
+            "--bg": "#07080a",
+            "--card": "#0d0f13",
+            "--raise": "#13161c",
+            "--hover": "#191d25",
+            "--line": "#1f242e",
+            "--line2": "#161a22",
+            "--edge": "#2b313e",
+            "--text": "#f4f5f7",
+            "--text2": "#cfd4dc",
+            "--soft": "#9ca3b0",
+            "--muted": "#8e96a4",
+            "--acid": "#ff6a2b",
+            "--acid2": "#ff925c",
+            "--accent": "#ff6a2b",
+            "--accent2": "#ff925c",
+            "--up": "#34d399",
+            "--down": "#ff7080",
+            "--warn": "#ffc65c",
+            "--info": "#8fc0ff",
+            "--danger": "#ff6170",
+            "--amber": "#ffa83d",
+            "--ok-bg": "#1e120b",
+            "--warn-bg": "#271d0c",
+            "--bad-bg": "#291014",
+            "--info-bg": "#0e1a2b",
+            "--muted-bg": "#181c24",
+            "--halt": "#c08cff",
+        },
+    },
     "obsidian-acid": {
         "id": "obsidian-acid",
         "label": "Obsidian Acid",
@@ -214,7 +249,7 @@ THEME_PRESETS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-DEFAULT_THEME = "obsidian-acid"
+DEFAULT_THEME = "apex-ember"
 
 
 def validate_theme_vars(vars_map: Mapping[str, Any]) -> Dict[str, str]:
