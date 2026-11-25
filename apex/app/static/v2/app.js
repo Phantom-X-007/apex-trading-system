@@ -99,7 +99,7 @@ function slim(k, body) {                                  // what the pages read
 // raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
 // (401: a link that was replaced or removed) clears the copy too.
 const CACHE_NS = "apex2.c.owner:";
-const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency|admin(?:\/[^?]*)?)(\?|$)/;
+const NEVER_KEPT = /^\/api\/(phone|audit|logs?|docs?|services|account\/raw|latency|admin(?:\/[^?]*)?)(\?|$)/;   // every OWNER_ONLY route in server.py, plus /api/phone
 function saveCache(k, body) {
   if (VIEWER || NEVER_KEPT.test(k)) return;
   try {
