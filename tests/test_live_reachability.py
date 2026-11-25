@@ -6,7 +6,9 @@ real order-flow entry points rather than trusting agent-authored prose tags:
   - `apex/live/fast_watch.py` (fast testnet watch/exit loop)
   - `scripts/fund_tick.py` (scheduled fund tick). Scripts are not packages: their
     `import apex...` / `from apex...` imports resolve against the repo root the same way.
-  - `scripts/run_master_all_stacks.py` only when it exists in the tree (optional entry).
+  - NOT `scripts/run_master_all_stacks.py`: it is the paper-only research daemon that drives the
+    offline engines (live=False everywhere, and stack_exec.hourly(omni=True, env={}) so no testnet
+    copy). Importing research there is its job; test_master_runner_stays_paper_only pins that.
 Every resolved module also pulls in its parent package `__init__.py` files, because
 Python executes them on import.
 
@@ -47,9 +49,8 @@ LIVE_ENTRY_POINTS: Tuple[str, ...] = (
 )
 
 # Included only when present on disk (or supplied via overrides); a missing optional entry never fails.
-OPTIONAL_ENTRY_POINTS: Tuple[str, ...] = (
-    "scripts/run_master_all_stacks.py",
-)
+# Empty today: scripts/run_master_all_stacks.py is a PAPER process, not an order-flow entry (see the docstring).
+OPTIONAL_ENTRY_POINTS: Tuple[str, ...] = ()
 
 CORE_LIVE_MODULES: Tuple[str, ...] = (
     "apex/live/mainnet.py",
@@ -423,9 +424,19 @@ def test_mutation_catches_script_entry_point_leak():
     assert any(x.startswith("OFFLINE_LEAK_INTO_LIVE: apex/ops_reconcile.py") for x in v), v
 
 
-def test_optional_entry_point_is_followed_when_present():
-    reach = compute_live_reachable(ROOT, overrides={"scripts/run_master_all_stacks.py": "import apex.ops_reconcile\n"})
-    assert "apex/ops_reconcile.py" in reach
+def test_master_runner_stays_paper_only():
+    """The research daemon may import offline engines because it is not an order-flow entry. That only holds while it
+    never asks for live or testnet execution: every engine call passes live=False and the stack_omni pass passes env={}
+    (so stack_testnet.runner() is None and no testnet copy runs)."""
+    assert "scripts/run_master_all_stacks.py" not in live_entry_points(ROOT)
+    p = ROOT / "scripts" / "run_master_all_stacks.py"
+    if not p.is_file():
+        return
+    src = p.read_text(encoding="utf-8")
+    assert "live=True" not in src and "LIVE_ORDER_CAPABLE = True" not in src
+    for line in src.splitlines():
+        if "hourly(" in line and "def " not in line:
+            assert "env={}" in line, f"stack_exec.hourly must be called with env={{}} (paper only): {line.strip()}"
     assert set(live_entry_points(ROOT)) >= set(LIVE_ENTRY_POINTS)
 
 
