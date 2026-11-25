@@ -238,7 +238,8 @@ if ((Test-Path (Join-Path $root "state\twin_exec\RUN")) -and -not (Running "apex
 }
 
 # Wave 23: Unified Master All-Stacks & 16-Family Live-Marked Paper Loop (zero keys, zero live orders; auto-heals after reboot).
-if (-not (Running "run_master_all_stacks.py --loop")) {
+# Only once the script exists: it lands in a separate change, and without this every pass started a cmd.exe that failed at once.
+if ((Test-Path (Join-Path $root "scripts\run_master_all_stacks.py")) -and -not (Running "run_master_all_stacks.py --loop")) {
     $masLine = "`"$python`" -X specialize=0 scripts\run_master_all_stacks.py --loop --interval-min 15 >> logs\master_all_stacks.log 2>&1"
     Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $masLine
     Note "started scripts\run_master_all_stacks.py --loop"

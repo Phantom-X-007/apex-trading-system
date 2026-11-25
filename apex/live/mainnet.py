@@ -2,8 +2,9 @@
 
 What it is
   The combined stack (stack_combo, section 80: half stack_best fixed, half stack_dyn governed) on the owner's own mainnet account, with three differences from the testnet copy:
-  - capital: the book is sized on min(account equity, cap_usd). The cap is $5,000 (owner, 2026-11-16). Raising it is the owner's
-    decision in the app; above HARD_CAP_USD it needs a code change.
+  - capital: the book is sized on min(account equity, cap_usd). The active cap is cap_usd in state/mainnet/config.json; a fresh install
+    starts at DEFAULT_CAP_USD ($5,000, owner 2026-11-16). Raising it is the owner's decision in the app, up to HARD_CAP_USD ($250,000,
+    owner 2026-11-24); above that it needs a code change. A cap change disarms.
   - shares: dynamic.mainnet_shares(): never above what the owner approved. A cut applies at once; an increase waits for the owner.
   - hedge: off. A plain account cannot use spot HYPE as perp margin, so the HYPE spot-and-short sleeve stays on paper and testnet.
   Its own limits: a 10 % drawdown from peak or a 3 % day flattens the book and holds it flat until the owner resets risk.json (owner,

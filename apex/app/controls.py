@@ -358,7 +358,7 @@ JOBS: Dict[str, dict] = {
                         "desc": "Copies the live state into state/app/verify_sandbox and drives every control there through this server; the system's own watch, executor and command inbox then read the results. Live state is only read.",
                         "cmd": lambda: [_python(), str(D.ROOT / "scripts" / "verify_control_center.py")]},
     "stack_omni_pass": {"title": "Run a stack_omni paper pass now", "level": CAUTION,
-                        "desc": "One forced paper pass of stack_omni (all 13 sleeves + 16 live-marked alpha families + 3.0x carry combined). Paper only.",
+                        "desc": "One forced paper pass of stack_omni (all 13 stack_best sleeves + the Hyperliquid legs of every family in the live-edge paper book + Grand Main tilts + 3.0x carry combined). Paper only.",
                         "cmd": lambda: [_python(), "-c", "import json, os; os.environ.pop('APEX_STACK_TESTNET', None); from apex.live import stack_exec as se; "
                                         "lock = se.state_lock(); lock.__enter__(); r = se.run(force=True, **{'state': se.STATE, **se.runner_args('stack_omni')}); "
                                         "print(json.dumps({k: r.get(k) for k in ('status', 'trigger', 'failed', 'equity', 'notes')}, default=str))"]},

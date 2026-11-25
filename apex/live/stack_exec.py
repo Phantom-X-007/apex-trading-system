@@ -13,6 +13,7 @@ import inspect
 import json
 import math
 import os
+import re
 import socket
 import time
 from contextlib import contextmanager
@@ -1574,9 +1575,10 @@ CORE_BAND_WEIGHT = 0.25
 # Combines EVERY active strategy, engine & pillar onto one netted Hyperliquid account:
 #   1. Carry + unlocks netted (TARGETS_N) at OMNI_CARRY_MULT (3.0x drawdown-throttled)
 #   2. All 13 stack_best sleeves (trend, ML, macro, bayes_band, chassis breakout/gold, superatr_stop_1h, superatr_breadth, lab_bayesian_trend)
-#   3. Live 10-family signal execution book (state/paper/live_edge_book/book_state.json: HL legs of Cross-Venue Funding Arb,
-#      Oracle-Mark Mean Reversion, Spot-Perp Basis, Extreme Funding Carry, Momentum Breakout, Liquidation Rebound,
-#      Factor RV Dispersion, OI Crowding Squeeze, Live Gold PAXG, Vol Tail Overlay) + Wave 20/21 Grand Main Real-PC HL weights.
+#   3. The live-edge paper book (state/paper/live_edge_book/book_state.json): the Hyperliquid legs of every family it holds, no family
+#      filter. Ten were named when this was written (Cross-Venue Funding Arb, Oracle-Mark Mean Reversion, Spot-Perp Basis, Extreme Funding
+#      Carry, Momentum Breakout, Liquidation Rebound, Factor RV Dispersion, OI Crowding Squeeze, Live Gold PAXG, Vol Tail Overlay); the
+#      book's writer has more since. + Wave 20/21 Grand Main Real-PC HL weights.
 #   4. Weekend fade + no HYPE hedge drag (100% of testnet cash backs the combined multi-pillar book up to REAL_MARGIN_MAX 80%).
 STATE_OMNI = Path("state/hl_core_exec/stack_omni")
 LIMITS_OMNI = RiskLimits(max_gross=8.0, max_coin=1.25, max_turnover=8.0, max_data_age_h=48.0)
@@ -1588,6 +1590,37 @@ OMNI_LIVE_EDGE_MAX_COIN = 0.14
 OMNI_LIVE_EDGE_MAX_GROSS = 1.60
 OMNI_GRAND_MAIN_FWD = Path("state/paper/grand_main_stack/forward_shadow_latest.json")
 OMNI_NET_CRYPTO_CAP, OMNI_NET_XYZ_CAP = 0.25, 0.15
+OMNI_FUTURE_TOL_H = 0.1        # a book stamped more than 6 minutes after now is from a wrong clock: it adds nothing
+OMNI_BANDIT_MIN, OMNI_BANDIT_MAX = 0.25, 1.50
+# Grand Main tilts: (coin, sleeve-id tokens that name it, multiplier, clamp). The clamp bounds one sleeve's tilt AND the coin's total over all
+# sleeves. Tokens are whole words of the sleeve id split on anything not a letter or digit, in this order (first match wins, as authored):
+# a substring match tilted SOL for "intent_rfq_solver" / "isolated_fresh_bandit" and ETH for "w7_crypto_6factor_fama_macbeth" (2026-11-25).
+OMNI_GM_TILTS = (("PAXG", frozenset({"paxg", "gold"}), 0.25, 0.12), ("BTC", frozenset({"btc"}), 0.20, 0.10),
+                 ("ETH", frozenset({"eth"}), 0.20, 0.10), ("SOL", frozenset({"sol"}), 0.20, 0.10))
+
+
+def _omni_bandit_scale(raw) -> Optional[float]:
+    """A family's bandit multiplier from the live-edge book, clamped to [OMNI_BANDIT_MIN, OMNI_BANDIT_MAX].
+    None (the book gives no scale): 1.0, as for a family the book does not list. Anything that is not a finite number (NaN, +-inf, a bool,
+    text): None, and stack_omni DROPS that family's legs for the pass (fail closed). The authored max(0.25, min(1.50, x)) turned NaN into
+    1.50, the maximum, since min(1.5, nan) is 1.5; and its `or 1.0` turned the book's 0.0 (a paused bleeder) into 1.0. 0.0 is now the 0.25 floor."""
+    if raw is None:
+        return 1.0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    x = float(raw)
+    if not math.isfinite(x):
+        return None
+    return max(OMNI_BANDIT_MIN, min(OMNI_BANDIT_MAX, x))
+
+
+def _omni_gm_coin(sleeve_id) -> Optional[str]:
+    """The coin a Grand Main sleeve id tilts, by whole tokens (OMNI_GM_TILTS), or None."""
+    tokens = {t for t in re.split(r"[^0-9a-z]+", str(sleeve_id).lower()) if t}
+    for coin, names, _mult, _clamp in OMNI_GM_TILTS:
+        if tokens & names:
+            return coin
+    return None
 
 
 def _utc_age_hours(ts_raw: str, now: pd.Timestamp) -> float:
@@ -1605,24 +1638,32 @@ def _omni_live_edge_extras(
     book_path: Path = OMNI_LIVE_EDGE_BOOK,
     gm_path: Path = OMNI_GRAND_MAIN_FWD,
 ) -> Tuple[Dict[str, float], List[str]]:
-    """Translate fresh live-marked 10-family positions + Grand Main Real-PC HL weights into bounded perp weights (fail-closed on stale)."""
+    """Translate the fresh live-edge paper book's Hyperliquid positions + Grand Main Real-PC HL weights into bounded perp weights
+    (fail-closed on stale, future-dated or malformed input: that part adds nothing and says why in a note).
+    The live-edge part has no family filter: every family in state/paper/live_edge_book whose leg is on Hyperliquid counts (ten were named
+    when this was written; the book's own count is its by_family list). Each leg: notional / nav x OMNI_LIVE_EDGE_SCALE x the family's bandit
+    scale, at most OMNI_LIVE_EDGE_MAX_COIN (0.04 for an unhedged cross-venue arb leg); each coin's sum at most OMNI_LIVE_EDGE_MAX_COIN; the
+    sleeve's gross at most OMNI_LIVE_EDGE_MAX_GROSS. A family whose bandit scale is not a finite number is dropped (_omni_bandit_scale)."""
     out: Dict[str, float] = {}
     notes: List[str] = []
 
-    # 1. Live 10-family signal book (Arb HL legs, Oracle-Mark, Spot-Perp, Extreme Carry, Momentum, Rebound, RV, OI Squeeze, Gold PAXG, Tail)
+    # 1. Live-edge signal book (Arb HL legs, Oracle-Mark, Spot-Perp, Extreme Carry, Momentum, Rebound, RV, OI Squeeze, Gold PAXG, Tail, ...)
     try:
         raw = hx._load(Path(book_path))
         as_of = raw.get("as_of_utc")
         nav = float(raw.get("nav_usd") or 0.0)
-        if as_of and math.isfinite(nav) and nav > 0:
+        if not Path(book_path).exists():
+            notes.append(f"live_edge_10fam: no book at {Path(book_path).as_posix()}, adds nothing")
+        elif as_of and math.isfinite(nav) and nav > 0:
             age_h = _utc_age_hours(str(as_of), now)
-            if 0.0 - 0.1 <= age_h <= OMNI_LIVE_EDGE_MAX_AGE_H:
-                # Read live self-tuning bandit multipliers per family (0.35x..1.40x)
+            if -OMNI_FUTURE_TOL_H <= age_h <= OMNI_LIVE_EDGE_MAX_AGE_H:
+                # The book's self-tuning bandit multiplier per family (its writer gives 0.00x..1.75x), clamped to 0.25x..1.50x; None drops it.
                 fam_scale_map = {
-                    str(f.get("family") or ""): max(0.25, min(1.50, float(f.get("bandit_scale") or 1.0)))
+                    str(f.get("family") or ""): _omni_bandit_scale(f.get("bandit_scale"))
                     for f in (raw.get("by_family") or [])
                     if isinstance(f, dict) and f.get("family")
                 }
+                dropped = sorted(k for k, v in fam_scale_map.items() if v is None)
                 edge_w: Dict[str, float] = {}
                 for pos in (raw.get("open_positions") or []):
                     if not isinstance(pos, dict):
@@ -1642,6 +1683,8 @@ def _omni_live_edge_extras(
                         continue
                     vec_name = str(pos.get("vector") or "")
                     b_sc = fam_scale_map.get(vec_name, 1.0)
+                    if b_sc is None:                       # non-finite bandit scale: the family is dropped, never sized up
+                        continue
                     # Cap single-leg unhedged cross-venue arb legs at 0.04 on HL-only Testnet until CEX leg is wired
                     coin_cap = 0.04 if vec_name == "CROSS_VENUE_FUNDING_ARB" else OMNI_LIVE_EDGE_MAX_COIN
                     w = (notional / nav) * OMNI_LIVE_EDGE_SCALE * b_sc
@@ -1658,47 +1701,64 @@ def _omni_live_edge_extras(
                     out[c] = out.get(c, 0.0) + v
                 if edge_w:
                     notes.append(f"live_edge_10fam: {len(edge_w)} HL legs ({sum(abs(v) for v in edge_w.values()):.2f}x gross)")
+                if dropped:
+                    notes.append(f"live_edge_10fam: dropped {', '.join(dropped)} (bandit scale not a finite number)")
+            elif age_h < -OMNI_FUTURE_TOL_H:
+                notes.append(f"live_edge_10fam: dated {-age_h:.1f}h in the future, adds nothing")
             else:
                 notes.append(f"live_edge_10fam: stale ({age_h:.1f}h > {OMNI_LIVE_EDGE_MAX_AGE_H}h), adds nothing")
+        else:
+            notes.append("live_edge_10fam: no as_of_utc or no positive nav_usd, adds nothing")
     except Exception as e:
         notes.append(f"live_edge_10fam: unavailable ({type(e).__name__}), adds nothing")
 
-    # 2. Wave 20/21 Grand Main Real-PC HL pillar overlay (BTC/ETH/SOL/PAXG directional ballast when fresh <= 48h)
+    # 2. Wave 20/21 Grand Main Real-PC HL pillar overlay (BTC/ETH/SOL/PAXG directional ballast when fresh <= 48h). Each sleeve's tilt and each
+    # coin's total over all sleeves are held to the coin's clamp (OMNI_GM_TILTS); sleeves are matched to coins by whole id tokens.
     try:
         gm = hx._load(Path(gm_path))
         gm_as_of = gm.get("as_of_utc")
-        if gm_as_of and _utc_age_hours(str(gm_as_of), now) <= LIMITS_OMNI.max_data_age_h:
+        gm_age = _utc_age_hours(str(gm_as_of), now) if gm_as_of else float("nan")
+        if not Path(gm_path).exists():
+            notes.append(f"grand_main_hl: no snapshot at {Path(gm_path).as_posix()}, adds nothing")
+        elif not gm_as_of:
+            notes.append("grand_main_hl: no as_of_utc, adds nothing")
+        elif gm_age < -OMNI_FUTURE_TOL_H:
+            notes.append(f"grand_main_hl: dated {-gm_age:.1f}h in the future, adds nothing")
+        elif not gm_age <= LIMITS_OMNI.max_data_age_h:              # also NaN (an unparseable stamp)
+            notes.append(f"grand_main_hl: stale ({gm_age:.1f}h > {LIMITS_OMNI.max_data_age_h}h), adds nothing")
+        else:
             hl_snap = gm.get("hl_only_snapshot") or {}
-            t_w = hl_snap.get("latest_target_weights") or {}
-            if isinstance(t_w, dict):
+            t_w = hl_snap.get("latest_target_weights") if isinstance(hl_snap, dict) else None
+            if not isinstance(t_w, dict):
+                notes.append("grand_main_hl: hl_only_snapshot has no latest_target_weights, adds nothing")
+            else:
+                clamp = {c: k for c, _n, _m, k in OMNI_GM_TILTS}
+                mult = {c: m for c, _n, m, _k in OMNI_GM_TILTS}
+                tilt: Dict[str, float] = {}
                 gm_added = 0
                 for sid, w_raw in t_w.items():
-                    w_val = float(w_raw or 0.0)
+                    if isinstance(w_raw, bool) or not isinstance(w_raw, (int, float)):
+                        continue
+                    w_val = float(w_raw)
                     if not math.isfinite(w_val) or abs(w_val) < 1e-4:
                         continue
-                    s_low = str(sid).lower()
-                    if "paxg" in s_low or "gold" in s_low:
-                        out["PAXG"] = out.get("PAXG", 0.0) + max(-0.12, min(0.12, w_val * 0.25))
-                        gm_added += 1
-                    elif "btc" in s_low:
-                        out["BTC"] = out.get("BTC", 0.0) + max(-0.10, min(0.10, w_val * 0.20))
-                        gm_added += 1
-                    elif "eth" in s_low:
-                        out["ETH"] = out.get("ETH", 0.0) + max(-0.10, min(0.10, w_val * 0.20))
-                        gm_added += 1
-                    elif "sol" in s_low:
-                        out["SOL"] = out.get("SOL", 0.0) + max(-0.10, min(0.10, w_val * 0.20))
-                        gm_added += 1
+                    coin = _omni_gm_coin(sid)
+                    if coin is None:
+                        continue
+                    tilt[coin] = tilt.get(coin, 0.0) + max(-clamp[coin], min(clamp[coin], w_val * mult[coin]))
+                    gm_added += 1
+                for c, v in tilt.items():
+                    out[c] = out.get(c, 0.0) + max(-clamp[c], min(clamp[c], v))
                 if gm_added:
                     notes.append(f"grand_main_hl: {gm_added} Real-PC pillar tilts applied")
-    except Exception:
-        pass
+    except Exception as e:
+        notes.append(f"grand_main_hl: unavailable ({type(e).__name__}), adds nothing")
 
     return out, notes
 
 
 def _omni_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
-    """stack_omni's combined sleeves: ALL 13 stack_best sleeves + ALL 10 live-marked edge/alpha families + Grand Main Real-PC HL tilts."""
+    """stack_omni's combined sleeves: ALL 13 stack_best sleeves + the HL legs of every live-edge book family + Grand Main Real-PC HL tilts."""
     out, notes = _best_extras(now)
     out = dict(out)
     live_w, live_notes = _omni_live_edge_extras(now)
@@ -1782,7 +1842,8 @@ def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False
     from . import stack_testnet
     name = "stack_omni" if omni else "stack_core" if core else "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
     kw = runner_args(name)
-    if (maxed or max1k or everything or best or dyn or combo) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
+    # omni builds on _best_extras (trend and ML among its sleeves), so its first start waits for those targets too
+    if (maxed or max1k or everything or best or dyn or combo or omni) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
     with state_lock():                                      # waits for a fast-watch pass, so the two never write this state at once
         r = run(limits_only=limits_only, **kw)
