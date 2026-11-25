@@ -39,13 +39,12 @@ from . import apex2_data as A2
 from . import guide as GD
 from . import kill_status as KS
 from . import stream as ST
+from .version import SHELL, VERSION
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "20.0.0"
-SHELL = "apex-shell-v20-0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -65,6 +64,12 @@ _CSV_PURE_NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 # entries (the accounting export's), the deposits and withdrawals, and the exchange's full value history (2026-11-18 review: the desk
 # handed a team link what /api/account/raw refuses it).
 VIEWER_DROP = ("raw", "closed_all", "transfers", "history")
+# What only the owner is shown of the Grand Main cockpit (apex2_data._load_grand_main_live_cockpit adds these only for an owner). Both of
+# the data layer's role checks treat an unknown role as the owner, so every viewer answer drops them again here (defense in depth):
+# live_launch_hub is the owner's MEV launch panel (executor address, keeper logs, wallet and launch state). Drop them at the cockpit's top
+# level too. tests/test_server_viewer_hardening.py fails if the loader gains an out["..."] key this list does not name.
+GM_OWNER_ONLY = ("owner_mainnet_cap_usd", "internal_prop_lab", "live_edge_book", "onchain_mev", "bubblemap_alpha", "wave25_extraction",
+                 "max_profit_blueprint", "live_launch_hub")
 _ADDR = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")      # an address, not the start of a 64-digit hash
 
 
@@ -97,6 +102,15 @@ def _drop_key(o, key: str):
         return {k: _drop_key(v, key) for k, v in o.items() if k != key}
     if isinstance(o, (list, tuple)):
         return [_drop_key(v, key) for v in o]
+    return o
+
+
+def _drop_keys(o, keys: frozenset):
+    """o without any of keys at any depth, in one walk. Never changes o."""
+    if isinstance(o, dict):
+        return {k: _drop_keys(v, keys) for k, v in o.items() if k not in keys}
+    if isinstance(o, (list, tuple)):
+        return [_drop_keys(v, keys) for v in o]
     return o
 
 
@@ -169,10 +183,11 @@ def for_viewer(path: str, obj):
                 out["panel_modes"] = {k: v for k, v in pm.items() if str(k).strip().lower() == "investor"}
             else:
                 out["panel_modes"] = ["investor"]
+        for k in GM_OWNER_ONLY:
+            out.pop(k, None)
         gm = out.get("grand_main_stack")
         if isinstance(gm, dict):
-            gm_v = _drop_key(dict(gm), "cap_usd")
-            gm_v.pop("owner_mainnet_cap_usd", None)
+            gm_v = _drop_keys(dict(gm), frozenset(GM_OWNER_ONLY) | {"cap_usd", "file_path", "state_path"})     # at any depth
             if isinstance(gm_v.get("venue_split_100k"), list):
                 scrubbed_vs = []
                 for row in gm_v["venue_split_100k"]:
@@ -186,9 +201,19 @@ def for_viewer(path: str, obj):
                         r_v["execution_status"] = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
                     scrubbed_vs.append(r_v)
                 gm_v["venue_split_100k"] = scrubbed_vs
-            gm_v = _drop_key(gm_v, "owner_mainnet_cap_usd")
-            gm_v = _drop_key(gm_v, "file_path")
-            gm_v = _drop_key(gm_v, "state_path")
+            if isinstance(gm_v.get("master_all_stacks"), dict):
+                ms_v = dict(gm_v["master_all_stacks"])
+                if isinstance(ms_v.get("ambition_tiers"), list):
+                    ms_v["ambition_tiers"] = [
+                        t for t in ms_v["ambition_tiers"]
+                        if isinstance(t, dict) and t.get("audience") != "INTERNAL_OWNER_ONLY"
+                    ]
+                ms_v.pop("repo_strategy_census", None)
+                ms_v.pop("prop_lab_tickets_count", None)
+                ms_v.pop("prop_lab_venues_active", None)
+                ms_v.pop("prop_lab_planned_notional_usd", None)
+                ms_v.pop("prop_lab_plan_sha16", None)
+                gm_v["master_all_stacks"] = ms_v
             out["grand_main_stack"] = gm_v
     elif path == "/api/war-room":                              # Sprint 13: drop any internal trace/log blobs for viewers
         out.pop("trace", None)
@@ -625,6 +650,18 @@ class Handler(BaseHTTPRequestHandler):
             if role != "owner":                              # every fill and payment of the account: the owner's only
                 return self._send(403, b"view-only link", "text/plain")
             kind = url.path[len("/export/"):-4].split("-")[0]
+            if kind == "monthly_lp_pack":                    # owner-only (the role check above); every cell, the header row too, formula-safe
+                import csv, io
+                from . import lp_monthly_report as LP
+                rows = [r for r in (LP.build_monthly_lp_csv_rows(D.ROOT) or []) if isinstance(r, dict)]
+                fields = list(dict.fromkeys(k for r in rows for k in r))      # every row's columns: a row with an extra one is not a 500
+                buf = io.StringIO()
+                if rows:
+                    w = csv.writer(buf)
+                    w.writerow([_csv_safe_cell(str(k)) for k in fields])
+                    w.writerows([_csv_safe_cell(r.get(k, "")) for k in fields] for r in rows)
+                name = f"apex-monthly-lp-pack-{time.strftime('%Y-%m-%d')}.csv"
+                return self._send(200, buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", {"Content-Disposition": f'attachment; filename="{name}"'})
             if kind not in ("fills", "funding", "closed"):
                 return self._send(404, b"not found", "text/plain")
             account = "mainnet" if (q.get("account") or [""])[0] == "mainnet" else "testnet"
@@ -659,6 +696,11 @@ class Handler(BaseHTTPRequestHandler):
             if not authed:
                 return self._send(401, b"unauthorized", "text/plain")
             return self._send(200, A2.ddq_html(D.ROOT).encode("utf-8"), "text/html; charset=utf-8")
+        if url.path == "/reports/monthly_lp.html":           # Wave 23: self-contained, zero-CDN, address-scrubbed Monthly LP Statement PDF/HTML
+            if not authed:
+                return self._send(401, b"unauthorized", "text/plain")
+            from . import lp_monthly_report as LP
+            return self._send(200, LP.render_monthly_lp_html(D.ROOT).encode("utf-8"), "text/html; charset=utf-8")
         if url.path.startswith("/api/"):
             if url.path == "/api/ping":
                 return self._json(200, self.server.routes["/api/ping"](q))
@@ -765,6 +807,24 @@ class Handler(BaseHTTPRequestHandler):
             params = body.get("params")                      # anything but an object is refused there with 400 and an audit line
             res = C.execute(str(body.get("action", "")), {} if params is None else params, client=self._who())
             return self._json(200 if res.get("ok") else 400, res)
+        if url.path == "/api/pods/control":                  # Wave 23: owner-only independent pod pause/resume, allocation scaling & internal gate toggle (PAPER_SHADOW_ONLY)
+            from apex.fund import pod_governance as PG
+            try:
+                res = PG.update_pod_control(
+                    D.ROOT / "state" / "paper" / "grand_main_stack",
+                    stack_id=str(body.get("stack_id") or "") or None,
+                    halted=body.get("halted") if "halted" in body else None,
+                    scale=body.get("scale") if "scale" in body else None,
+                    gate_profile=body.get("gate_profile") if "gate_profile" in body else None,
+                    actor=self._who(),
+                    reason=str(body.get("reason") or ""),
+                )
+                C.audit({"action": "pod.control", "stack_id": res.get("stack_id"), "gate_profile": res.get("gate_profile"), "after": res.get("after"), "ok": True, "client": self._who()})
+                A2._cache.clear()
+                return self._json(200, res)
+            except ValueError as e:
+                C.audit({"action": "pod.control", "ok": False, "error": str(e), "client": self._who()})
+                return self._json(400, {"ok": False, "error": str(e)})
         if url.path == "/api/shutdown":
             restart = body.get("restart") is True             # keepalive starts it again within 15 min; a plain stop stays stopped
             C.audit({"action": "app.shutdown", "ok": True, "restart": restart, "client": self._who()})
