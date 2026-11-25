@@ -1,11 +1,15 @@
 # APEX CI workflow — fast PR feedback gate + nightly full offline suite.
 # Preserves Python 3.13 + exact requirements.lock pins, read-only permissions on fast-gate,
-# no secrets, and offline fixtures. A new push to the same PR cancels superseded runs automatically.
+# no secrets, and offline fixtures. A new push to the same PR cancels superseded PR runs only;
+# push and nightly runs on the default branch are never cancelled by each other.
 name: tests
 
 on:
   pull_request:
     branches: [feat/agent-desk]
+    # labeled/unlabeled: adding or removing `lane-b` starts a fresh run with the current labels
+    # ("Re-run" replays the original event payload, so it keeps the label list it started with).
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
   push:
     branches: [feat/agent-desk]
   schedule:
@@ -16,8 +20,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # feat/agent-desk is the default branch, so push and schedule share github.ref: keying on the
+  # event name stops a merge from cancelling the 60-minute nightly (a cancelled run skips failure()).
+  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
@@ -149,7 +155,7 @@ jobs:
           fi
 
       - name: Open or update nightly failure issue (prevent silent rot)
-        if: failure() && github.event_name == 'schedule'
+        if: (failure() || cancelled()) && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
