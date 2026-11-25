@@ -39,6 +39,9 @@ def one_leg(c: str, w: float) -> dict:
 
 
 LIQ = sc.Liquidity()
+# The simulator's mechanics are tested at one fixed mainnet book size. Slippage and the share of a flatten each look fills are in
+# dollars, so without a pinned size these answers would move with the PC's state/mainnet/config.json (books() reads its cap_usd).
+MECH_USD = 5_000.0
 
 
 # ------------------------------------------------------------------------------------------------ the runners and the book
@@ -49,7 +52,45 @@ def test_specs_are_the_live_figures():
     m = b["mainnet"]
     assert m.mult == mn.MAINNET_CORE_CARRY_MULT and (m.limits.max_gross, m.limits.max_coin) == (mn.MAX_GROSS, mn.MAX_COIN)
     assert (m.max_dd, m.max_day, m.leg_loss) == (mn.DEFAULTS["max_dd"], mn.DEFAULTS["max_day"], xs.LEG_LOSS)
+    assert m.equity == float(mn.config()["cap_usd"])                     # the cap the owner would arm, not the HARD_CAP_USD ceiling
     assert sc.books(builder=False)["mainnet"].fade is False
+    assert sc.books(mainnet_equity=12_345)["mainnet"].equity == 12_345.0 and sc.books(mainnet_equity=12_345)["testnet"].equity == se.PAPER_EQUITY
+
+
+def test_mainnet_size_is_the_cap_the_owner_would_arm(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)                                          # mainnet.CONFIG is relative: state/mainnet/config.json under here
+    s = sc.mainnet_size()
+    assert s["usd"] == mn.DEFAULT_CAP_USD and "DEFAULTS" in s["source"]   # no config file, as in CI
+    cfg = tmp_path / mn.CONFIG
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"builder": False}), encoding="utf-8")
+    assert sc.mainnet_size()["usd"] == mn.DEFAULT_CAP_USD and "DEFAULTS" in sc.mainnet_size()["source"]
+    cfg.write_text(json.dumps({"cap_usd": 30000, "address": "0x" + "a" * 40}), encoding="utf-8")
+    s = sc.mainnet_size()
+    assert s["usd"] == 30_000.0 and s["source"] == "state/mainnet/config.json cap_usd" and not s["above_hard_cap"]
+    assert "0x" not in json.dumps(s)                                     # only the cap is taken from the file
+    assert sc.books()["mainnet"].equity == 30_000.0
+    for bad in (True, "abc", 1e9, 50.0, -5):                             # not a cap set_config would accept: the largest legal book, said so
+        cfg.write_text(json.dumps({"cap_usd": bad}), encoding="utf-8")
+        s = sc.mainnet_size()
+        assert s["usd"] == mn.HARD_CAP_USD and "not a cap the app could set" in s["source"], bad
+    s = sc.mainnet_size(100_000)
+    assert s["usd"] == 100_000.0 and s["source"].startswith("given") and s["hard_cap_usd"] == mn.HARD_CAP_USD
+    assert sc.mainnet_size(mn.HARD_CAP_USD * 2)["above_hard_cap"] is True
+    for bad in (0, -1.0, float("nan"), float("inf"), True, "x"):
+        with pytest.raises(ValueError):
+            sc.mainnet_size(bad)
+
+
+def test_cli_passes_the_mainnet_equity_and_refuses_a_bad_one(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(sc, "run", lambda **k: seen.update(k) or {})
+    assert sc.main(["run", "--quick", "--mainnet-equity", "30000"]) == 0
+    assert seen == {"quick": True, "workers": 8, "mainnet_equity": 30_000.0}
+    assert sc.main(["run"]) == 0 and seen["mainnet_equity"] is None and seen["quick"] is False
+    for bad in ("nan", "0", "-5"):
+        with pytest.raises(SystemExit):
+            sc.main(["run", "--mainnet-equity", bad])
 
 
 def test_book_is_review_of_the_runners_targets():
@@ -97,7 +138,7 @@ def test_book_inputs_read_only_what_the_runner_reads(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ the simulator
 def test_a_fast_move_hits_the_exchange_stop_at_its_trigger():
-    spec = sc.books()["mainnet"]
+    spec = sc.books(mainnet_equity=MECH_USD)["mainnet"]
     r = pd.DataFrame({"ALT": [-0.15, 0.0]})
     out = sc.simulate_shock(one_leg("ALT", 0.05), spec, sc.Shock("t", "t", r, r * 0), LIQ, exch=True)
     assert out["exch_stops"] == 1
@@ -109,14 +150,14 @@ def test_a_fast_move_hits_the_exchange_stop_at_its_trigger():
 
 
 def test_a_gap_past_the_stops_limit_fills_nothing():
-    spec = sc.books()["mainnet"]
+    spec = sc.books(mainnet_equity=MECH_USD)["mainnet"]
     r = pd.DataFrame({"ALT": [-0.30, 0.0]})
     out = sc.simulate_shock(one_leg("ALT", 0.05), spec, sc.Shock("t", "t", r, r * 0, gap=np.array([True, False])), LIQ, exch=True)
     assert out["stops_unfilled"] == 1 and out["exch_stops"] == 0
 
 
 def test_a_slow_grind_is_followed_by_the_stop_while_the_pc_runs():
-    spec = sc.books()["mainnet"]
+    spec = sc.books(mainnet_equity=MECH_USD)["mainnet"]
     steps = 20
     r = pd.DataFrame({"ALT": np.full(steps, -0.02)})                 # about -33 % in 2 % hours
     on = sc.simulate_shock(one_leg("ALT", 0.05), spec, sc.Shock("t", "t", r, r * 0), LIQ, exch=True)
@@ -126,7 +167,10 @@ def test_a_slow_grind_is_followed_by_the_stop_while_the_pc_runs():
 
 
 def test_day_stop_fires_and_flattens():
-    spec = sc.books()["mainnet"]
+    # The trip's timing at one fixed size. One leg at 0.5 is ten times mainnet's 5 % coin cap: a stress of the mechanics, not a book the
+    # pilot can hold. Its $2,500 leg closes inside the trip hour at $5k; the same leg at $10k or more needs a second hour (0.0433 at $10k,
+    # 0.0697 at $250k), which is what the full-book test below measures on a book the pilot can hold.
+    spec = sc.books(mainnet_equity=MECH_USD)["mainnet"]
     book = {"weights": {"ALT": 0.5}, "parts": {"carry": {"ALT": 0.5}, "band": {}, "fade": {}}}
     r = pd.DataFrame({"ALT": [-0.04, -0.04, -0.04, -0.04]})
     out = sc.simulate_shock(book, spec, sc.Shock("t", "t", r, r * 0), LIQ, exch=False)
@@ -134,8 +178,55 @@ def test_day_stop_fires_and_flattens():
     assert out["loss"] < 0.5 * 0.08 + 0.002                              # out after the second hour, not the fourth
 
 
+# The day stop on the largest book the pilot can hold, at the dollars the owner may arm.
+FULL_LEGS = int(round(mn.MAX_GROSS / mn.MAX_COIN))                     # 40 legs at the 5 % coin cap make the 2x gross cap
+FULL_MOVE = 0.01                                                       # every leg 1 % an hour against it: the book loses 2 % an hour
+# Measured 2026-11-25 (default Liquidity, crash stress): the bound below holds to $153,125 and breaks by $153,223. Above that the
+# flatten cannot finish inside the trip hour (about $3,200 an hour fills a coin: 0.02 % of an alt's $20M day within the IOC band, a
+# fifth of the depth, a third of the band, 12 looks) and the open part keeps losing. At HARD_CAP_USD the loss is 7.0 % against 5.7 %.
+DAY_STOP_HOLDS_TO_USD = 150_000.0
+
+
+def full_mainnet_book() -> dict:
+    """FULL_LEGS alts at MAX_COIN, half long and half short (the carry book's shape), all carry so the throttle acts as it would."""
+    w = {f"ALT{k:02d}": (mn.MAX_COIN if k % 2 == 0 else -mn.MAX_COIN) for k in range(FULL_LEGS)}
+    return {"weights": w, "parts": {"carry": dict(w), "band": {}, "fade": {}}}
+
+
+def full_book_day_stop(equity: float, steps: int = 8) -> tuple:
+    """Every leg moves FULL_MOVE an hour against it for `steps` hours (alts -7.7 % and +8.3 % over 8 hours), PC on, exchange stops
+    off, crash depth. The bound: the 3 % day limit, plus one hour at full gross (the loop checks once a step, so the trip lands up to a
+    step past the limit), plus the exit cost the run measured, plus 1e-4 for the rounding of loss. Market loss on legs still open after
+    the trip hour is what it does not allow for."""
+    book = full_mainnet_book()
+    r = pd.DataFrame({c: np.full(steps, -np.sign(v) * FULL_MOVE) for c, v in book["weights"].items()})
+    out = sc.simulate_shock(book, sc.books(mainnet_equity=equity)["mainnet"], sc.Shock("full_book", "t", r, r * 0), LIQ, exch=False)
+    bound = float(mn.DEFAULTS["max_day"]) + mn.MAX_GROSS * FULL_MOVE + out["slippage_pct"] + 1e-4
+    return out, bound
+
+
+def test_day_stop_contains_a_full_mainnet_book_only_up_to_the_measured_size():
+    """Below DAY_STOP_HOLDS_TO_USD the 3 % day stop holds a full pilot book's loss to the bound; above it, and at HARD_CAP_USD, it does
+    not. If the liquidity model or the simulator changes, this fails and the threshold is measured again: it is not to be widened."""
+    book = full_mainnet_book()
+    spec = sc.books(mainnet_equity=30_000)["mainnet"]
+    d = review(book["weights"], {}, 1.0, 0.0, cycle_id="full", limits=spec.limits)            # the pilot's own review passes it whole
+    assert d.approved and d.targets == pytest.approx(book["weights"])
+    assert sum(abs(v) for v in book["weights"].values()) == pytest.approx(mn.MAX_GROSS)
+    for eq in (mn.DEFAULT_CAP_USD, 30_000.0, 100_000.0, DAY_STOP_HOLDS_TO_USD):
+        out, bound = full_book_day_stop(eq)
+        assert out["pc_stop"]["step"] == 1 and "day loss" in out["pc_stop"]["why"], (eq, out)
+        assert out["flatten_left"] is None and out["account_liquidated"] is None, (eq, out)
+        assert out["loss"] <= bound, (eq, out["loss"], bound)
+    for eq in (DAY_STOP_HOLDS_TO_USD + 5_000.0, mn.HARD_CAP_USD):
+        out, bound = full_book_day_stop(eq)
+        assert out["flatten_left"] is None and out["loss"] > bound, (eq, out["loss"], bound)       # flat in the end, but too late
+    lo, hi = full_book_day_stop(30_000.0)[0], full_book_day_stop(mn.HARD_CAP_USD)[0]
+    assert hi["loss"] > lo["loss"] and hi["slippage_usd"] > lo["slippage_usd"]
+
+
 def test_the_pc_offline_stops_nothing():
-    spec = sc.books()["mainnet"]
+    spec = sc.books(mainnet_equity=MECH_USD)["mainnet"]
     book = {"weights": {"ALT": 0.5}, "parts": {"carry": {"ALT": 0.5}, "band": {}, "fade": {}}}
     r = pd.DataFrame({"ALT": [-0.04] * 4})
     out = sc.simulate_shock(book, spec, sc.Shock("t", "t", r, r * 0, pc=np.zeros(4, bool)), LIQ, exch=False)
@@ -143,7 +234,7 @@ def test_the_pc_offline_stops_nothing():
 
 
 def test_an_outage_delivers_the_move_as_one_gap():
-    spec = sc.books()["mainnet"]
+    spec = sc.books(mainnet_equity=MECH_USD)["mainnet"]
     r = pd.DataFrame({"ALT": [0.0, -0.05, -0.05, -0.05, 0.0]})
     up = np.array([True, False, False, False, True])
     out = sc.simulate_shock(one_leg("ALT", 0.05), spec, sc.Shock("t", "t", r, r * 0, up=up), LIQ, exch=True)
@@ -188,7 +279,7 @@ def test_adl_takes_the_winners_and_the_next_pass_puts_them_back():
 
 
 def test_every_synthetic_shock_runs_on_both_books():
-    for spec in sc.books().values():
+    for spec in sc.books(mainnet_equity=MECH_USD).values():
         book = sc.build_book(spec, inputs())
         shocks = sc.synthetic_shocks(book)
         names = {s.name for s in shocks}
@@ -354,12 +445,31 @@ def test_run_writes_json_and_markdown(tmp_path):
     assert j["stats"]["components"]["carry_hl"]["trials"] == sc.TRIALS and "walk_forward" in j["stats"]["walk_forward"]["band_weight"]
     assert j["stats"]["pbo"]["band_grid_230"]["error"] and "perfect_storm" in md and "Selection luck" in md
     assert res["written"]
+    size = j["mainnet_equity"]                                           # the book size tested is in both reports
+    assert size["usd"] == float(mn.config()["cap_usd"]) == j["stress"]["mainnet"]["spec"]["equity"]
+    assert f"Mainnet book tested at **${size['usd']:,.0f}**" in md and f"## mainnet (${size['usd']:,.0f} book)" in md
+
+
+def test_run_records_a_given_mainnet_equity_and_tests_the_book_at_it(tmp_path):
+    g = {"inputs": inputs(), "liquidity": sc.Liquidity(), "preps": {}, "records": {}, "variants": {}, "forward": {}, "probes": {}, "errors": {}}
+    small = sc.run(gathered=g, now=pd.Timestamp("2026-11-25 01:00"), out_dir=tmp_path, mainnet_equity=5_000)
+    big = sc.run(gathered=g, now=pd.Timestamp("2026-11-25 02:00"), out_dir=tmp_path, mainnet_equity=250_000)
+    j = json.loads((tmp_path / "stress_committee_20261125T020000Z.json").read_text(encoding="utf-8"))
+    md = (tmp_path / "stress_committee_20261125T020000Z.md").read_text(encoding="utf-8")
+    assert j["mainnet_equity"]["usd"] == 250_000.0 and j["mainnet_equity"]["source"].startswith("given")
+    assert j["stress"]["mainnet"]["spec"]["equity"] == 250_000.0 and j["stress"]["testnet"]["spec"]["equity"] == se.PAPER_EQUITY
+    assert "Mainnet book tested at **$250,000** (given (--mainnet-equity))" in md
+    a, b = small["stress"]["mainnet"]["synthetic"]["short_squeeze"]["exch_off"], big["stress"]["mainnet"]["synthetic"]["short_squeeze"]["exch_off"]
+    assert b["slippage_pct"] > a["slippage_pct"]                         # the same weights cost more to close at fifty times the dollars
+    assert small["stress"]["testnet"]["synthetic"] == big["stress"]["testnet"]["synthetic"]     # the testnet book does not move with it
+    with pytest.raises(ValueError):
+        sc.run(gathered=g, out_dir=tmp_path, mainnet_equity=float("nan"))
 
 
 def test_run_without_targets_still_writes_the_statistics(tmp_path):
     g = {"inputs": inputs(targets=None), "records": {}, "variants": {}, "forward": {}, "probes": {}, "errors": {}}
     res = sc.run(gathered=g, now=pd.Timestamp("2026-11-20"), out_dir=tmp_path)
-    assert "error" in res["stress"] and "stats" in res
+    assert "error" in res["stress"] and "stats" in res and res["mainnet_equity"]["usd"] > 0
 
 
 def test_throttle_cut_stays_bounded_when_carry_part_exceeds_the_leg():

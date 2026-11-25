@@ -18,6 +18,7 @@ from apex.app import data as D
 from apex.app import server as S
 from apex.app import stream as ST
 from apex.app import trading as T
+from apex.app import version as V
 from apex.fund import apex_grand_combined_main_stack as gm
 from apex.fund import grand_main_live_shadow as shadow
 from tests.test_app import TOKEN, _req, phones, root, server  # noqa: F401
@@ -112,12 +113,12 @@ def _seed_fresh_live_dirs(
 
 # ------------------------------------------------------------------------------------------------ 1. Version & SW
 def test_v19_version_sw_and_frontier_asset_wiring(server):
-    assert S.VERSION == "20.0.0"
+    assert V.VERSION == "21.1.0"
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "20.0.0"
+    assert code == 200 and json.loads(body)["version"] == S.VERSION     # the server reports its own version
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v20-0";' in sw
+    assert f'const SHELL = "{V.SHELL}";' in sw
     assert "frontier_viz" in sw
 
     srv_src = Path(S.__file__).read_text(encoding="utf-8")
@@ -300,7 +301,7 @@ def test_stream_includes_grand_main_rfc8259_fail_closed_and_view_as_viewer(serve
     assert code == 200
     snap = json.loads(body)
     assert json.dumps(snap, allow_nan=False)
-    assert snap["app_version"] == "20.0.0"
+    assert snap["app_version"] == S.VERSION      # the stream reports the version the server runs
     gm_s = snap["grand_main"]
     assert isinstance(gm_s, dict)
     assert gm_s["status"] == "ACTIVE_FORWARD_SHADOW_TICK"

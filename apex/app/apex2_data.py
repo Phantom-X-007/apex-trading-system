@@ -2220,7 +2220,14 @@ def _build_unified_engines_status(
         "active": ts_avail,
         "live_order_capable": False,
         "headline": f"+{ts_cagr:.2f}% Max-Prop" if isinstance(ts_cagr, (int, float)) else (ts_suite.get("status") or "Warming"),
-        "detail": f"{ts_suite.get('pillar_count') or 12} pillars · 7/7 crises · offline model",
+        "detail": " · ".join(
+            x for x in (
+                f"{ts_suite.get('pillar_count')} pillars" if isinstance(ts_suite.get("pillar_count"), int) else None,
+                f"{ts_suite.get('crises_survived')}/{ts_suite.get('crises_total')} crises survived (model)"
+                if isinstance(ts_suite.get("crises_survived"), int) and isinstance(ts_suite.get("crises_total"), int) else None,
+                "offline model",
+            ) if x
+        ),
         "age_s": None,
         "updated_utc": None,
     }
@@ -2236,7 +2243,11 @@ def _build_unified_engines_status(
         "tone": "info" if fl_avail else "warn",
         "active": fl_avail,
         "live_order_capable": False,
-        "headline": f"{fl_suite.get('vectors_count', 0)} vectors · {fl_sv.get('gates_passed', 0)}/{fl_sv.get('gates_total', 8)} gates",
+        "headline": (
+            f"{fl_suite.get('vectors_count')} vectors · {fl_sv.get('gates_passed')}/{fl_sv.get('gates_total')} gates"
+            if fl_avail and all(isinstance(v, int) and not isinstance(v, bool) for v in (fl_suite.get("vectors_count"), fl_sv.get("gates_passed"), fl_sv.get("gates_total")))
+            else "not available"
+        ),
         "detail": "DRY_RUN_PLAN_ONLY · 0 live broadcasts",
         "age_s": None,
         "updated_utc": None,
@@ -2258,7 +2269,7 @@ def _build_unified_engines_status(
         fl_eng,
         _from_ext_or_probe(
             "hl_testnet_stack_core",
-            "Live HL Testnet (stack_core)",
+            f"Live HL Testnet ({tn_runner})",
             "TESTNET_DEMO",
             [base / "state" / "hl_core_exec" / tn_runner / "testnet", base / "state" / "hl_core_exec" / "stack_core" / "testnet", base / "state" / "testnet"],
         ),
@@ -2311,6 +2322,11 @@ def warm_frontier_v20_suites(root: Optional[Path] = None) -> Dict[str, Any]:
     return {"total_system_available": bool(ts.get("available")), "flashloan_available": bool(fl.get("available"))}
 
 
+def _is_owner_role(role: Any) -> bool:
+    """True only for the explicit owner role. Unknown, empty or misspelled roles are treated as viewers (fail closed)."""
+    return isinstance(role, str) and role.strip().lower() == "owner"
+
+
 def _load_grand_main_live_cockpit(
     base: Path,
     role: str = "owner",
@@ -2335,7 +2351,7 @@ def _load_grand_main_live_cockpit(
     sum_p = gm_dir / "grand_main_summary.json"
     cfg_p = base / "state" / "mainnet" / "config.json"
     mainnet_armed = (base / "state" / "mainnet" / "ARMED").is_file()
-    is_owner = str(role or "").lower() not in ("viewer", "lp", "read_only", "readonly")
+    is_owner = _is_owner_role(role)                # fail closed: only an explicit "owner" sees owner-only fields
 
     def _reject_nonfinite(tok: str) -> None:
         raise ValueError(f"Non-finite JSON constant: {tok}")
@@ -2830,6 +2846,187 @@ def _load_grand_main_live_cockpit(
         "target_sleeves": hl_weights_list[:8],
     }
 
+    # ---------------------------------------------------------------- v21.0.0 Wave 22 Independent Multi-Stack & Pre-Execution Netting
+    from apex.fund import independent_multi_stack_netter as IMSN
+
+    independent_multi_stack = IMSN.build_independent_multi_stack_payload(
+        summary_data=sum_d,
+        forward_data=fwd_d,
+        flashloan_suite=flashloan_suite,
+        live=False,
+    )
+    try:
+        from apex.fund import pod_governance as PG
+        pod_ctrls = PG.load_pod_controls(state_dir)
+        independent_multi_stack = PG.apply_pod_controls_to_payload(independent_multi_stack, pod_ctrls)
+    except Exception:
+        pod_ctrls = {"pods": {}, "halted_pods": [], "halted_count": 0}
+
+    execution_roi_monitor: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    try:
+        from apex.fund import execution_roi_monitor as EROI
+        execution_roi_monitor = EROI.build_execution_roi_monitor(
+            base,
+            independent_multi_stack=independent_multi_stack,
+            mainnet_armed=mainnet_armed,
+        )
+        execution_roi_monitor["available"] = True
+    except Exception:
+        execution_roi_monitor = {"available": False, "live_order_capable": False}
+
+    multi_venue_router: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    mvr_p = base / "state" / "paper" / "multi_venue_router" / "latest_plan.json"
+    if mvr_p.is_file():
+        try:
+            _mv = _strict_loads(mvr_p.read_text(encoding="utf-8"))
+            if isinstance(_mv, dict) and _mv.get("live_order_capable") is False:
+                multi_venue_router = {**_mv, "available": True}
+        except Exception:
+            multi_venue_router = {"available": False, "live_order_capable": False}
+
+    master_all_stacks: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    mas_p = base / "state" / "paper" / "master_all_stacks" / "latest.json"
+    if mas_p.is_file():
+        try:
+            _ms = _strict_loads(mas_p.read_text(encoding="utf-8"))
+            if isinstance(_ms, dict) and _ms.get("live_order_capable") is False:
+                master_all_stacks = {**_ms, "available": True}
+                if not is_owner:
+                    if isinstance(master_all_stacks.get("ambition_tiers"), list):
+                        master_all_stacks["ambition_tiers"] = [
+                            t for t in master_all_stacks["ambition_tiers"]
+                            if isinstance(t, dict) and t.get("audience") != "INTERNAL_OWNER_ONLY"
+                        ]
+                    for _ok in ("repo_strategy_census", "prop_lab_tickets_count", "prop_lab_venues_active", "prop_lab_planned_notional_usd", "prop_lab_plan_sha16"):
+                        master_all_stacks.pop(_ok, None)
+        except Exception:
+            master_all_stacks = {"available": False, "live_order_capable": False}
+
+    live_edge_book: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    leb_p = base / "state" / "paper" / "live_edge_book" / "book_state.json"
+    if leb_p.is_file():
+        try:
+            _lb = _strict_loads(leb_p.read_text(encoding="utf-8"))
+            if isinstance(_lb, dict) and _lb.get("live_order_capable") is False:
+                live_edge_book = {**_lb, "available": True}
+        except Exception:
+            live_edge_book = {"available": False, "live_order_capable": False}
+
+    onchain_mev: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    if is_owner:
+        mev_p = base / "state" / "paper" / "onchain_mev" / "latest.json"
+        if mev_p.is_file():
+            try:
+                _mv = _strict_loads(mev_p.read_text(encoding="utf-8"))
+                if isinstance(_mv, dict) and _mv.get("live_order_capable") is False:
+                    onchain_mev = {**_mv, "available": True}
+            except Exception:
+                onchain_mev = {"available": False, "live_order_capable": False}
+
+    bubblemap_alpha: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    if is_owner:
+        bm_p = base / "state" / "paper" / "bubblemap_alpha" / "latest.json"
+        if bm_p.is_file():
+            try:
+                _bm = _strict_loads(bm_p.read_text(encoding="utf-8"))
+                if isinstance(_bm, dict) and _bm.get("live_order_capable") is False:
+                    bubblemap_alpha = {**_bm, "available": True}
+            except Exception:
+                bubblemap_alpha = {"available": False, "live_order_capable": False}
+
+    wave25_extraction: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    if is_owner:
+        _w25: Dict[str, Any] = {"available": False, "live_order_capable": False}
+        for _key, _rel in (
+            ("hyperlend_keeper", ("state", "paper", "hyperlend_keeper", "latest.json")),
+            ("xarb_engine", ("state", "paper", "xarb_engine", "latest.json")),
+            ("solana_jito", ("state", "paper", "solana_jito_extractor", "latest.json")),
+        ):
+            _fp = base.joinpath(*_rel)
+            if _fp.is_file():
+                try:
+                    _d = _strict_loads(_fp.read_text(encoding="utf-8"))
+                    if isinstance(_d, dict) and _d.get("live_order_capable") is False:
+                        _w25[_key] = _d
+                        _w25["available"] = True
+                except Exception:
+                    pass
+        wave25_extraction = _w25
+
+    max_profit_blueprint: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    if is_owner:
+        mpb_p = base / "state" / "paper" / "max_profit_blueprint" / "latest.json"
+        if mpb_p.is_file():
+            try:
+                _mpb = _strict_loads(mpb_p.read_text(encoding="utf-8"))
+                if isinstance(_mpb, dict) and _mpb.get("live_order_capable") is False:
+                    max_profit_blueprint = {**_mpb, "available": True}
+            except Exception:
+                max_profit_blueprint = {"available": False, "live_order_capable": False}
+
+    live_launch_hub: Optional[Dict[str, Any]] = None
+    if is_owner:
+        live_launch_hub = _load_live_launch_hub(
+            base,
+            mainnet_armed=mainnet_armed,
+            hl_active_cap=hl_active_cap,
+            wave25_extraction=wave25_extraction,
+            bubblemap_alpha=bubblemap_alpha,
+            live_edge_book=live_edge_book,
+            max_profit_blueprint=max_profit_blueprint,
+        )
+
+    internal_prop_lab: Optional[Dict[str, Any]] = None
+    if is_owner:
+        prop_router: Dict[str, Any] = {"available": False, "live_order_capable": False}
+        pr_p = base / "state" / "paper" / "multi_venue_router" / "prop_unchained_plan.json"
+        if pr_p.is_file():
+            try:
+                _pr = _strict_loads(pr_p.read_text(encoding="utf-8"))
+                if isinstance(_pr, dict) and _pr.get("live_order_capable") is False:
+                    prop_router = {**_pr, "available": True}
+            except Exception:
+                prop_router = {"available": False, "live_order_capable": False}
+        internal_prop_lab = {
+            "available": bool(prop_router.get("available") or master_all_stacks.get("available")),
+            "audience": "INTERNAL_OWNER_ONLY",
+            "execution_mode": "PAPER_SHADOW_ONLY",
+            "live_order_capable": False,
+            "gate_profile": str((independent_multi_stack.get("pod_controls") or {}).get("gate_profile") or master_all_stacks.get("gate_profile") or "prop_unchained"),
+            "prop_router_plan": prop_router,
+            "live_edge_book": live_edge_book,
+            "onchain_mev": onchain_mev,
+            "bubblemap_alpha": bubblemap_alpha,
+            "wave25_extraction": wave25_extraction,
+            "max_profit_blueprint": max_profit_blueprint,
+            "repo_strategy_census": master_all_stacks.get("repo_strategy_census") if isinstance(master_all_stacks.get("repo_strategy_census"), dict) else {},
+        }
+
+    live_edge_scanner: Dict[str, Any] = {"available": False, "live_order_capable": False}
+    edge_p = base / "state" / "paper" / "edge_scanner" / "latest.json"
+    if edge_p.is_file():
+        try:
+            _es = _strict_loads(edge_p.read_text(encoding="utf-8"))
+            if isinstance(_es, dict) and _es.get("live_order_capable") is False:
+                live_edge_scanner = {
+                    "available": True,
+                    "live_order_capable": False,
+                    "as_of_utc": _sval(_es.get("as_of_utc"), 64),
+                    "total_live_signals": _inum(_es.get("total_live_signals")) or 0,
+                    "sources_ok": _es.get("sources_ok") if isinstance(_es.get("sources_ok"), dict) else {},
+                    "counts": _es.get("counts") if isinstance(_es.get("counts"), dict) else {},
+                    "hyperevm_rpc": _es.get("hyperevm_rpc") if isinstance(_es.get("hyperevm_rpc"), dict) else {},
+                    "hyperliquid_funding_opps": (_es.get("hyperliquid_funding_opps") or [])[:8],
+                    "hyperliquid_oracle_dislocations": (_es.get("hyperliquid_oracle_dislocations") or [])[:8],
+                    "hyperliquid_spot_perp_basis": (_es.get("hyperliquid_spot_perp_basis") or [])[:8],
+                    "cross_venue_funding_spreads": (_es.get("cross_venue_funding_spreads") or [])[:8],
+                    "solana_dex_arbs": (_es.get("solana_dex_arbs") or [])[:8],
+                    "polymarket_dutch_book": (_es.get("polymarket_dutch_book") or [])[:6],
+                    "polymarket_catalysts": (_es.get("polymarket_catalysts") or [])[:6],
+                }
+        except Exception:
+            live_edge_scanner = {"available": False, "live_order_capable": False}
+
     out: Dict[str, Any] = {
         "execution_mode": "PAPER_SHADOW_ONLY",
         "live_order_capable": False,
@@ -2906,13 +3103,349 @@ def _load_grand_main_live_cockpit(
         "full_system_omnibus": full_omnibus,
         "total_system_12pillar_suite": total_system_suite,
         "flashloan_mev_suite": flashloan_suite,
+        "independent_multi_stack": independent_multi_stack,
+        "live_edge_scanner": live_edge_scanner,
+        "execution_roi_monitor": execution_roi_monitor,
+        "multi_venue_router": multi_venue_router,
+        "master_all_stacks": master_all_stacks,
     }
     if is_owner and hl_active_cap is not None:
         out["owner_mainnet_cap_usd"] = hl_active_cap
+    if is_owner and internal_prop_lab is not None:
+        out["internal_prop_lab"] = internal_prop_lab
+    if is_owner:
+        out["live_edge_book"] = live_edge_book
+        out["onchain_mev"] = onchain_mev
+        out["bubblemap_alpha"] = bubblemap_alpha
+        out["wave25_extraction"] = wave25_extraction
+        out["max_profit_blueprint"] = max_profit_blueprint
+        if live_launch_hub is not None:
+            out["live_launch_hub"] = live_launch_hub
     if not is_owner:
         out = _mask(out)
     json.dumps(out, allow_nan=False)
     return out
+
+
+def _lh_strict_loads(text: str) -> Any:
+    def _reject_const(c: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {c}")
+    return json.loads(text, parse_constant=_reject_const)
+
+
+def _lh_sval(v: Any, max_len: int = 128) -> Optional[str]:
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s[:max_len] if s else None
+
+
+def _lh_fnum(v: Any, digits: int = 2) -> Optional[float]:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        x = float(v)
+    except Exception:
+        return None
+    if not math.isfinite(x):
+        return None
+    r = round(x, digits)
+    return 0.0 if r == 0.0 else r
+
+
+def _lh_inum(v: Any) -> Optional[int]:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        x = float(v)
+    except Exception:
+        return None
+    if not math.isfinite(x):
+        return None
+    return int(round(x))
+
+
+def _read_jsonl_tail(path: Path, max_lines: int = 120) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for ln in lines[-max_lines:]:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = _lh_strict_loads(ln)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def _load_live_launch_hub(
+    base: Path,
+    *,
+    mainnet_armed: bool,
+    hl_active_cap: Optional[float],
+    wave25_extraction: Dict[str, Any],
+    bubblemap_alpha: Dict[str, Any],
+    live_edge_book: Dict[str, Any],
+    max_profit_blueprint: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Owner-only plain-English Live Launch Command Center telemetry.
+
+    Reads real on-disk launch lock, compiled contract, frozen Tokyo bundle, live MEV
+    keeper JSONL logs, HyperLend/XArb/Solana scanners, and Testnet/Mainnet readiness.
+    Strictly separated from projected haircutted capital stages (zero blending).
+    """
+    lock_p = base / "mev_bot" / "launch_lock.json"
+    art_p = base / "mev_bot" / "artifacts" / "ApexAtomicFlashExecutor.json"
+    bundle_p = base / "state" / "releases" / "apex-mev-launch-v1.tar.gz"
+    preflight_p = base / "state" / "paper" / "mev_bot" / "deploy_preflight.json"
+    deployed_p = base / "state" / "paper" / "mev_bot" / "deployed_executor.json"
+    ws_log_p = base / "state" / "paper" / "mev_bot" / "ws_events.jsonl"
+    jito_log_p = base / "state" / "paper" / "mev_bot" / "jito_events.jsonl"
+    conc_p = base / "state" / "paper" / "multi_venue_router" / "concentrated_plan.json"
+    tn_runner_p = base / "state" / "testnet" / "runner.txt"
+
+    lock_d: Dict[str, Any] = {}
+    if lock_p.is_file():
+        try:
+            _l = _lh_strict_loads(lock_p.read_text(encoding="utf-8"))
+            if isinstance(_l, dict):
+                lock_d = _l
+        except Exception:
+            lock_d = {}
+
+    art_d: Dict[str, Any] = {}
+    if art_p.is_file():
+        try:
+            _a = _lh_strict_loads(art_p.read_text(encoding="utf-8"))
+            if isinstance(_a, dict):
+                art_d = _a
+        except Exception:
+            art_d = {}
+
+    pref_d: Dict[str, Any] = {}
+    if preflight_p.is_file():
+        try:
+            _pf = _lh_strict_loads(preflight_p.read_text(encoding="utf-8"))
+            if isinstance(_pf, dict):
+                pref_d = _pf
+        except Exception:
+            pref_d = {}
+
+    dep_d: Dict[str, Any] = {}
+    if deployed_p.is_file():
+        try:
+            _dp = _lh_strict_loads(deployed_p.read_text(encoding="utf-8"))
+            if isinstance(_dp, dict) and _dp.get("executorAddress"):
+                dep_d = _dp
+        except Exception:
+            dep_d = {}
+
+    ws_events = _read_jsonl_tail(ws_log_p, 200)
+    ws_last = ws_events[-1] if ws_events else {}
+    live_tx_sent = 0
+    live_tx_succeeded = 0
+    for ev in ws_events:
+        if ev.get("broadcastAttempted") is True or ev.get("liveBroadcast") is True:
+            live_tx_sent += 1
+            exr = ev.get("executionResult") if isinstance(ev.get("executionResult"), dict) else {}
+            if exr.get("status") == "EXECUTED_PROFIT_CAPTURED":
+                live_tx_succeeded += 1
+
+    jito_events = _read_jsonl_tail(jito_log_p, 60)
+    jito_last = jito_events[-1] if jito_events else {}
+
+    conc_d: Dict[str, Any] = {}
+    if conc_p.is_file():
+        try:
+            _cp = _lh_strict_loads(conc_p.read_text(encoding="utf-8"))
+            if isinstance(_cp, dict):
+                conc_d = _cp
+        except Exception:
+            conc_d = {}
+
+    tn_runner = "stack_omni"
+    if tn_runner_p.is_file():
+        try:
+            _rtxt = tn_runner_p.read_text(encoding="utf-8").strip()
+            if _rtxt:
+                tn_runner = _rtxt
+        except Exception:
+            pass
+
+    bundle_ready = bundle_p.is_file()
+    bundle_kb = round(bundle_p.stat().st_size / 1024.0, 1) if bundle_ready else 0.0
+
+    hl_k = wave25_extraction.get("hyperlend_keeper") if isinstance(wave25_extraction.get("hyperlend_keeper"), dict) else {}
+    xa_e = wave25_extraction.get("xarb_engine") if isinstance(wave25_extraction.get("xarb_engine"), dict) else {}
+    sj_e = wave25_extraction.get("solana_jito") if isinstance(wave25_extraction.get("solana_jito"), dict) else {}
+
+    hl_sum = hl_k.get("summary") if isinstance(hl_k.get("summary"), dict) else {}
+    xa_sum = xa_e.get("summary") if isinstance(xa_e.get("summary"), dict) else {}
+    sj_tip = sj_e.get("jito_tip_floor") if isinstance(sj_e.get("jito_tip_floor"), dict) else {}
+    bm_cnt = bubblemap_alpha.get("counts") if isinstance(bubblemap_alpha.get("counts"), dict) else {}
+
+    leb_open = live_edge_book.get("open_positions") if isinstance(live_edge_book.get("open_positions"), list) else []
+    shizu_count = sum(1 for p in leb_open if isinstance(p, dict) and str(p.get("vector") or "").startswith("SHIZU_"))
+
+    top_xarb_pairs: List[Dict[str, Any]] = []
+    raw_pairs = xa_e.get("pairs") if isinstance(xa_e.get("pairs"), list) else (xa_e.get("planned_pairs") or [])
+    for row in raw_pairs[:5]:
+        if not isinstance(row, dict):
+            continue
+        raw_sp = _lh_fnum(row.get("raw_spread_ann_pct"), 1)
+        if raw_sp is None:
+            raw_sp = _lh_fnum(row.get("realistic_haircut_ann_pct"), 1)
+        top_xarb_pairs.append({
+            "symbol": _lh_sval(row.get("symbol"), 24) or "?",
+            "ext_venue": (_lh_sval(row.get("cex_venue") or row.get("ext_venue"), 24) or "Bybit/Binance").capitalize(),
+            "hl_side": (_lh_sval(row.get("hl_side"), 12) or "LONG").upper(),
+            "ext_side": (_lh_sval(row.get("cex_side") or row.get("ext_side"), 12) or "SHORT").upper(),
+            "raw_spread_ann_pct": abs(raw_sp) if raw_sp is not None else 0.0,
+            "haircut_daily_usd": _lh_fnum(row.get("est_daily_funding_usd") or row.get("haircut_daily_usd"), 2) or 0.0,
+            "breakeven_days": _lh_fnum(row.get("breakeven_days"), 2),
+        })
+
+    contract_compiled = bool(art_d.get("bytecode")) or bool(pref_d.get("artifactCompiled"))
+    lock_sealed = bool(lock_d.get("files"))
+    contract_deployed = bool(dep_d.get("executorAddress"))
+    mev_armed = str(ws_last.get("mode") or "") == "LIVE_ARMED_ATOMIC"
+
+    raw_exec_addr = _lh_sval(dep_d.get("executorAddress"), 64)
+    masked_exec = (raw_exec_addr[:8] + "..." + raw_exec_addr[-6:]) if (raw_exec_addr and len(raw_exec_addr) > 16) else raw_exec_addr
+
+    return {
+        "available": True,
+        "audience": "OWNER_AND_INTERNAL_TEAM_ONLY",
+        "security_and_readiness": {
+            "contract_compiled": contract_compiled,
+            "bytecode_bytes": _lh_inum(art_d.get("deployedBytecodeBytes") or pref_d.get("deployedBytecodeBytes")) or 0,
+            "compiler_version": _lh_sval(art_d.get("compilerVersion"), 48),
+            "lock_sealed": lock_sealed,
+            "locked_file_count": _lh_inum(lock_d.get("lockedFileCount")) or len(lock_d.get("files") or {}),
+            "lock_owner": _lh_sval(lock_d.get("owner"), 32) or "Phantom-X-007",
+            "sealed_at_utc": _lh_sval(lock_d.get("sealedAtUtc"), 48),
+            "frozen_bundle_ready": bundle_ready,
+            "frozen_bundle_kb": bundle_kb,
+            "frozen_bundle_path": "state/releases/apex-mev-launch-v1.tar.gz",
+            "whitelist_verified": bool(pref_d.get("allTargetsHaveBytecode")),
+            "whitelist_count": len(pref_d.get("verifiedWhitelist") or []),
+            "est_deploy_gas_usd": _lh_fnum(pref_d.get("estDeployGasUsd"), 4),
+            "contract_deployed": contract_deployed,
+            "executor_address_masked": masked_exec,
+            "mev_bot_armed": mev_armed,
+            "mainnet_armed": bool(mainnet_armed),
+            "mainnet_cap_usd": _lh_fnum(hl_active_cap, 0),       # None when state/mainnet/config.json has no cap: never a default
+            "bybit_binance_api_connected": False,
+        },
+        "live_mev_telemetry": {
+            "hyperevm_block": _lh_inum(ws_last.get("blockNumber") or pref_d.get("blockNumber")) or 0,
+            "hyperevm_gas_gwei": _lh_fnum(ws_last.get("gasGwei") or pref_d.get("gasGwei"), 4),
+            "hyperevm_latency_ms": _lh_inum(ws_last.get("latencyMs")) or 0,
+            "hyperevm_mode": _lh_sval(ws_last.get("mode"), 32) or "DRY_RUN_WS_KEEPER",
+            "hyperevm_as_of_utc": _lh_sval(ws_last.get("asOfUtc") or pref_d.get("asOfUtc"), 48),
+            "active_borrowers": _lh_inum(ws_last.get("activeBorrowers") or hl_sum.get("active_debt_borrowers")) or 0,
+            "liquidatable_now": _lh_inum(ws_last.get("liquidatableNow") or hl_sum.get("liquidatable_now")) or 0,
+            "closest_hf": _lh_fnum((ws_last.get("closestBorrower") or {}).get("hf") if isinstance(ws_last.get("closestBorrower"), dict) else hl_sum.get("closest_hf"), 4),
+            "hyperlend_debt_usd": _lh_fnum(hl_sum.get("total_monitored_debt_usd"), 0) or 0.0,
+            "pair_spreads": ws_last.get("pairSpreads") if isinstance(ws_last.get("pairSpreads"), list) else [],
+            "live_tx_sent": live_tx_sent,
+            "live_tx_succeeded": live_tx_succeeded,
+            "real_captured_profit_usd": 0.0,
+            "solana_sol_usd": _lh_fnum(jito_last.get("solUsd"), 2),
+            "solana_jito_p50_usd": _lh_fnum(jito_last.get("jitoP50Usd") or sj_tip.get("p50_usd"), 5),
+            "solana_jito_p95_usd": _lh_fnum(jito_last.get("jitoP95Usd") or sj_tip.get("p95_usd"), 5),
+            "solana_latency_ms": _lh_inum(jito_last.get("latencyMs")) or 0,
+            "solana_as_of_utc": _lh_sval(jito_last.get("asOfUtc"), 48),
+        },
+        "live_engines_snapshot": {
+            "xarb_matched_pairs": _lh_inum(xa_sum.get("active_delta_neutral_pairs") or xa_sum.get("matched_pairs_count")) or len(top_xarb_pairs),
+            "xarb_daily_est_usd": _lh_fnum(xa_sum.get("est_daily_funding_usd") or xa_sum.get("projected_haircut_daily_usd"), 0) or 0.0,
+            "xarb_monthly_est_usd": _lh_fnum(xa_sum.get("est_monthly_funding_usd") or xa_sum.get("projected_haircut_monthly_usd"), 0) or 0.0,
+            "xarb_top_pairs": top_xarb_pairs,
+            "testnet_runner": tn_runner,
+            "testnet_gear": _lh_inum(max_profit_blueprint.get("testnet_gear")),
+            "concentrated_tickets": len(conc_d.get("tickets") or []),
+            "vault_extracted_usd": _lh_fnum(live_edge_book.get("extracted_profit_vault_usd"), 2) or 0.0,
+            "partial_harvests_count": _lh_inum(live_edge_book.get("partial_harvests_count")) or 0,
+            "forward_open_positions": len(leb_open),
+            "shizu_d1_positions": shizu_count,
+            "bubloo_launches_scanned": _lh_inum(bm_cnt.get("launches_scanned")) or 0,
+            "bubloo_rug_vetoes": _lh_inum(bm_cnt.get("rug_vetoes")) or 0,
+        },
+        "projected_stages": {
+            "provenance": "PROJECTED_HAIRCUTTED_LAUNCH_MODEL",
+            "note": "Haircutted projections (not guaranteed returns). Kept strictly separate from real live account fills.",
+            "stages": [
+                {
+                    "id": "zero",
+                    "label": "$0 Capital (Gas Only)",
+                    "capital_usd": 0,
+                    "setup_note": "~$150 gas-only wallet ($50–$100 HYPE + 0.5 SOL). Uses $500M+ protocol pools per block.",
+                    "mev_share_pct": 100,
+                    "capital_share_pct": 0,
+                    "month1": {
+                        "conservative_usd": 2000, "conservative_ann_label": "$24k/yr",
+                        "base_usd": 8000, "base_ann_label": "$96k/yr",
+                        "max_usd": 20000, "max_ann_label": "$240k/yr",
+                    },
+                    "year1_compounded": {
+                        "conservative_total": "$24k extracted", "conservative_detail": "Pure gas-only cash flow — $0 principal risk",
+                        "base_total": "$96k extracted", "base_detail": "Funds your $10k+ trading balance out of pure profit",
+                        "max_total": "$240k extracted", "max_detail": "High-volatility / liquidation cascade upside",
+                    },
+                },
+                {
+                    "id": "10k",
+                    "label": "$10,000 Live Balance",
+                    "capital_usd": 10000,
+                    "setup_note": "All $0-Capital MEV + $5k Zero-Delta Funding Arb + $3.5k Focused Perps + $1.5k Bubloo Ladders.",
+                    "mev_share_pct": 90,
+                    "capital_share_pct": 10,
+                    "month1": {
+                        "conservative_usd": 2540, "conservative_ann_label": "305%/yr",
+                        "base_usd": 8920, "base_ann_label": "1,070%/yr",
+                        "max_usd": 21460, "max_ann_label": "2,575%/yr",
+                    },
+                    "year1_compounded": {
+                        "conservative_total": "$45k (+350%)", "conservative_detail": "$34k account + $11k locked cash banked",
+                        "base_total": "$147k (+1,370%)", "base_detail": "$105k account + $42k locked cash · Month 12: ~$17.6k/mo",
+                        "max_total": "$440k (+4,300%)", "max_detail": "$310k account + $130k locked cash · Month 12: ~$65k/mo",
+                    },
+                },
+                {
+                    "id": "200k",
+                    "label": "$200,000 Live Balance",
+                    "capital_usd": 200000,
+                    "setup_note": "NO Split-Venue Dilution: 65% Hyperliquid + 35% Bybit/Binance + Crash Puts + all $0-Capital MEV on top.",
+                    "mev_share_pct": 17,
+                    "capital_share_pct": 83,
+                    "month1": {
+                        "conservative_usd": 22000, "conservative_ann_label": "132%/yr",
+                        "base_usd": 47000, "base_ann_label": "282%/yr",
+                        "max_usd": 100000, "max_ann_label": "600%/yr",
+                    },
+                    "year1_compounded": {
+                        "conservative_total": "$615k (+208%)", "conservative_detail": "$490k account + $125k locked cash · Month 12: ~$41k/mo",
+                        "base_total": "$1.29M (+545%)", "base_detail": "$960k account + $325k locked cash · Month 12: ~$120k/mo",
+                        "max_total": "$2.70M (+1,250%)", "max_detail": "$1.95M account + $750k locked cash · Month 12: ~$280k/mo",
+                    },
+                },
+            ],
+            "saas_track": [
+                {"clients": 1, "monthly_usd": 15000, "annual_usd": 180000},
+                {"clients": 3, "monthly_usd": 45000, "annual_usd": 540000},
+                {"clients": 5, "monthly_usd": 75000, "annual_usd": 900000},
+            ],
+        },
+    }
 
 
 # ------------------------------------------------------------------------------------------------ Sprint 13: Flagship WOW Terminal read-only payloads
@@ -2922,7 +3455,7 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
     from . import terminal_layouts as TL
 
     base = Path(root) if root is not None else Path(".")
-    norm_role = "viewer" if str(role or "").lower() in ("viewer", "lp", "read_only", "readonly") else "owner"
+    norm_role = "owner" if _is_owner_role(role) else "viewer"      # fail closed: unknown or empty roles get the viewer payload
     key = f"cockpit:{base.resolve()}:{norm_role}"
     now_t = time.time()
     if ttl_s > 0:

@@ -589,6 +589,14 @@ def _merge_funding_frames(
 # ---------------------------------------------------------------------------
 # Read-Only Public HTTP Client (Zero Auth / Zero Secrets)
 # ---------------------------------------------------------------------------
+_BINANCE_FAPI_HOSTS: Tuple[str, ...] = (
+    "fapi.binance.com",
+    "fapi1.binance.com",
+    "fapi2.binance.com",
+    "fapi3.binance.com",
+)
+
+
 def fetch_json_with_retry(
     url: str,
     *,
@@ -596,36 +604,44 @@ def fetch_json_with_retry(
     retries: int = DEFAULT_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Any:
-    """Fetch public REST JSON with bounded retries and clean geo-block detection."""
+    """Fetch public REST JSON with bounded retries, Binance FAPI mirror fallback, and clean geo-block detection."""
     parsed = urlparse.urlparse(url)
     if parsed.scheme not in ("https", "http"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    candidate_urls: List[str] = [url]
+    if parsed.netloc == "fapi.binance.com":
+        for alt_host in _BINANCE_FAPI_HOSTS[1:]:
+            candidate_urls.append(parsed._replace(netloc=alt_host).geturl())
     attempts = max(1, int(retries) + 1)
     last_exc: Optional[Exception] = None
-    for attempt in range(attempts):
-        if attempt > 0:
-            sleep_fn(min(3.0, 0.5 * (2 ** (attempt - 1))))
-        req = urlrequest.Request(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "application/json",
-            },
-            method="GET",
-        )
-        try:
-            with urlrequest.urlopen(req, timeout=float(timeout_s)) as resp:
-                raw = resp.read().decode("utf-8", errors="strict")
-                return json.loads(raw)
-        except urlerror.HTTPError as exc:
-            code = int(getattr(exc, "code", 0) or 0)
-            if code in (451, 403):
-                raise GeoBlockedError(code, url) from exc
-            last_exc = exc
-            if code in (400, 404):
-                break  # Symbol unsupported / bad request -> no retry needed
-        except (urlerror.URLError, TimeoutError, OSError, ValueError) as exc:
-            last_exc = exc
+    for cand_url in candidate_urls:
+        for attempt in range(attempts):
+            if attempt > 0:
+                sleep_fn(min(3.0, 0.5 * (2 ** (attempt - 1))))
+            req = urlrequest.Request(
+                cand_url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json",
+                },
+                method="GET",
+            )
+            try:
+                with urlrequest.urlopen(req, timeout=float(timeout_s)) as resp:
+                    raw = resp.read().decode("utf-8", errors="strict")
+                    return json.loads(raw)
+            except urlerror.HTTPError as exc:
+                code = int(getattr(exc, "code", 0) or 0)
+                if code in (451, 403):
+                    raise GeoBlockedError(code, cand_url) from exc
+                last_exc = exc
+                if code in (400, 404):
+                    break  # Symbol unsupported / bad request -> no retry needed
+            except (urlerror.URLError, TimeoutError, OSError, ValueError) as exc:
+                last_exc = exc
+        # If it was a 400/404 symbol error, don't try mirror hosts
+        if isinstance(last_exc, urlerror.HTTPError) and int(getattr(last_exc, "code", 0) or 0) in (400, 404):
+            break
     assert last_exc is not None
     raise last_exc
 
@@ -693,7 +709,10 @@ def _refresh_crypto_venue(
             errors[sym] = str(exc)
             break  # Venue geo-blocked: stop hammering remaining symbols cleanly
         except Exception as exc:
-            errors[sym] = f"{type(exc).__name__}:{str(exc)[:120]}"
+            err_s = f"{type(exc).__name__}:{str(exc)[:120]}"
+            errors[sym] = err_s
+            if updated == 0 and len(errors) >= 2 and ("10054" in err_s or "timed out" in err_s.lower()):
+                break  # Fail-fast when venue TCP host resets consecutive symbols
             continue
 
         if len(fresh_df) == 0:
