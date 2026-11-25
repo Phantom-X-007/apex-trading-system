@@ -1,0 +1,395 @@
+/**
+ * APEX MEV kit v2 — shared HyperEVM helpers: batched JSON-RPC with rate-limit retry, the verified address book,
+ * pool introspection (tokens, decimals, factory round-trip, swap-callback name read from the pool's bytecode),
+ * artifact loading, revert decoding, and Hyperliquid L1-action signing (for the one-time big-blocks toggle).
+ * Pure Node built-ins + ethers. No keys are read here.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { ethers } from "ethers";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const KIT_DIR = __dirname;
+export const ROOT = path.resolve(__dirname, "..");
+export const ARTIFACT_PATH = path.join(__dirname, "artifacts", "ApexAtomicFlashExecutor.json");
+export const CHAIN_ID = 999;
+export const PUBLIC_RPC = "https://rpc.hyperliquid.xyz/evm";
+export const HL_API = "https://api.hyperliquid.xyz";
+
+// Verified on chain 2026-11-25 (token0/token1/fee/factory getPool round-trip; HyperLend provider.getPool()).
+export const TOKENS = {
+  WHYPE: { address: "0x5555555555555555555555555555555555555555", decimals: 18, hlCoin: "HYPE" },
+  UBTC: { address: "0x9FDBdA0A5e284c32744D2f17Ee5c74B284993463", decimals: 8, hlCoin: "BTC" },
+  UETH: { address: "0xBe6727B535545C67d5cAa73dEa54865B92CF7907", decimals: 18, hlCoin: "ETH" },
+  // USD₮0, verified 2026-11-25 as the asset of the Felix USDT0 Morpho vault; valued at its 1.00 USD peg
+  USDT0: { address: "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb", decimals: 6, hlCoin: null, usdPeg: 1 },
+};
+export const HYPERLEND = {
+  pool: "0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b",
+  addressesProvider: "0x72c98246a98bfe64022a3190e7710e157497170c",
+};
+// Morpho Blue singleton on HyperEVM, verified 2026-11-25: returned by morpho() of the Felix USDT0 vault adapter
+// 0x8A1B391b05A3B558234992cf76269Cc10bBF73B9; 15,582 bytes of code; flashLoan and liquidate selectors present;
+// flash loans are fee-free. Idle balances then: ~457k WHYPE, 45.6 UBTC, 37.3 UETH, ~1.82M USDT0.
+export const MORPHO_BLUE = "0x68e37dE8d93d3496ae143F2E900490f6280C57cD";
+export const USDT0 = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb";
+export const FACTORIES = {
+  projectx: { address: "0xff7b3e8c00e57ea31477c32a5b52a58eea47b072", kind: "univ3" },
+  hyperswap: { address: "0xb1c0fa0b789320044a6f623cfe5ebda9562602e3", kind: "univ3" },
+  nest: { address: "0xf77bd082c627aa54591cf2f2eaa811fd1ab3b1f3", kind: "algebra" },
+};
+export const POOLS = [
+  { label: "prjx_WHYPE_UBTC", dex: "projectx", address: "0x0D6ECB912b6ee160e95Bc198b618Acc1bCb92525" },
+  { label: "hyperswap_WHYPE_UBTC", dex: "hyperswap", address: "0x3A36B04bcC1D5E2E303981eF643D2668E00b43e7" },
+  { label: "prjx_WHYPE_UETH", dex: "projectx", address: "0xaf80230eB13222DB743C21762f65A046bb5F5437" },
+  { label: "nest_WHYPE_UETH", dex: "nest", address: "0x998007a512531d9081e116F85605C40d41Abd4f1" },
+  // Added 2026-11-25 from factory getPool() enumeration (TVL at HYPE $57.7, BTC $58.6k, ETH $1.64k): every pool
+  // with >= $50k, verified by inspectPool (factory round-trip, decimals, callback read from bytecode).
+  { label: "prjx_WHYPE_USDT0_500", dex: "projectx", address: "0xBd19E19E4b70eB7F248695a42208bc1EdBBFb57D" },         // $448k, 5 bp
+  { label: "hyperswap_WHYPE_USDT0_500", dex: "hyperswap", address: "0x337b56d87A6185cD46AF3Ac2cDF03CBC37070C30" },  // $361k, 5 bp
+  { label: "prjx_UBTC_UETH", dex: "projectx", address: "0x6ae099fd8695c51f94954f93CA3FcB6C9BDdb2A4" },             // $307k
+  { label: "prjx_UBTC_USDT0_500", dex: "projectx", address: "0xfd0cb41a4a28b5cA13affe65cd5924F461b3C850" },        // $126k, 5 bp
+  { label: "hyperswap_WHYPE_UETH", dex: "hyperswap", address: "0x719D7F4388cb0eFb6A48F3c3266e443edCE6588a" },       // $77k
+  { label: "prjx_WHYPE_USDT0", dex: "projectx", address: "0x161fB7d6c764f81DAE581E8a4981772750416727" },             // $69k
+  { label: "hyperswap_WHYPE_USDT0", dex: "hyperswap", address: "0x56aBfaf40F5B7464e9cC8cFF1af13863D6914508" },      // $61k
+];
+
+// The executor implements exactly these pool callbacks. A pool whose bytecode calls anything else is refused.
+export const SUPPORTED_CALLBACKS = {
+  "0xfa461e33": "uniswapV3SwapCallback",
+  "0x2c8958f6": "algebraSwapCallback",
+  "0x23a69e75": "pancakeV3SwapCallback",
+  "0xfa85398b": "hyperswapV3SwapCallback",
+};
+export const SMALL_BLOCK_GAS_FALLBACK = 3_000_000n;
+
+const IFACE = {
+  erc20: new ethers.Interface(["function decimals() view returns (uint8)", "function balanceOf(address) view returns (uint256)"]),
+  pool: new ethers.Interface([
+    "function token0() view returns (address)",
+    "function token1() view returns (address)",
+    "function fee() view returns (uint24)",
+    "function factory() view returns (address)",
+    "function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,uint8,bool)",
+    "function globalState() view returns (uint160 price,int24 tick,uint16 lastFee,uint8 pluginConfig,uint16 communityFee,bool unlocked)",
+    "function liquidity() view returns (uint128)",
+  ]),
+  univ3Factory: new ethers.Interface(["function getPool(address,address,uint24) view returns (address)"]),
+  algebraFactory: new ethers.Interface(["function poolByPair(address,address) view returns (address)"]),
+};
+export { IFACE };
+
+export function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * JSON-RPC client. `call(method, params)` for one request; `batch([[method, params], ...])` sends one HTTP POST
+ * (falls back to sequential calls if the endpoint refuses batches). Retries rate limits (-32005 / 429) with backoff.
+ */
+export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-MEV/2.0" } = {}) {
+  let id = 1;
+  let batchOk = true;
+  async function post(body) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      let res;
+      try {
+        res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "User-Agent": userAgent },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        if (attempt === retries) throw err;
+        await sleep(200 * (attempt + 1));
+        continue;
+      }
+      const text = await res.text();
+      const limited = res.status === 429 || text.includes('"code":-32005') || text.includes("rate limited");
+      if (limited && attempt < retries) {
+        await sleep(250 * 2 ** attempt);
+        continue;
+      }
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error(`RPC ${res.status}: ${text.slice(0, 120)}`);
+      }
+    }
+    throw new Error("RPC retries exhausted");
+  }
+  async function call(method, params = []) {
+    const out = await post({ jsonrpc: "2.0", id: id++, method, params });
+    if (out?.error) {
+      const e = new Error(out.error.message || "rpc error");
+      e.code = out.error.code;
+      e.data = out.error.data;
+      throw e;
+    }
+    return out?.result;
+  }
+  async function batch(reqs) {
+    if (reqs.length === 0) return [];
+    if (batchOk && reqs.length > 1) {
+      const body = reqs.map(([m, p]) => ({ jsonrpc: "2.0", id: id++, method: m, params: p }));
+      try {
+        const out = await post(body);              // a thrown network error propagates (batching stays on)
+        if (Array.isArray(out)) {
+          const byId = new Map(out.map((r) => [r.id, r]));
+          return body.map((b) => {
+            const r = byId.get(b.id);
+            return r && !r.error ? { ok: true, result: r.result } : { ok: false, error: r?.error || { message: "missing" } };
+          });
+        }
+        batchOk = false;                           // endpoint answered a batch with a single object: no batching
+      } catch {
+        // transient failure: fall back to single calls for this round only
+      }
+    }
+    const results = [];
+    for (const [m, p] of reqs) {
+      try {
+        results.push({ ok: true, result: await call(m, p) });
+      } catch (err) {
+        results.push({ ok: false, error: { message: err.message, code: err.code, data: err.data } });
+      }
+    }
+    return results;
+  }
+  return { call, batch, url };
+}
+
+/** An rpc-compatible adapter over any EIP-1193 provider (hardhat in tests). */
+export function rpcFromEip1193(provider) {
+  async function call(method, params = []) {
+    return provider.request({ method, params });
+  }
+  async function batch(reqs) {
+    const out = [];
+    for (const [m, p] of reqs) {
+      try {
+        out.push({ ok: true, result: await call(m, p) });
+      } catch (err) {
+        out.push({ ok: false, error: { message: err.message, data: err.data } });
+      }
+    }
+    return out;
+  }
+  return { call, batch, url: "eip1193" };
+}
+
+export function ethCall(to, iface, fn, args = []) {
+  return ["eth_call", [{ to, data: iface.encodeFunctionData(fn, args) }, "latest"]];
+}
+
+export function decodeResult(iface, fn, r) {
+  if (!r?.ok || typeof r.result !== "string" || r.result === "0x") return null;
+  try {
+    return iface.decodeFunctionResult(fn, r.result);
+  } catch {
+    return null;
+  }
+}
+
+/** PUSH4 constants in runtime bytecode (selectors the code may call or dispatch on). */
+export function push4Selectors(code) {
+  const b = Buffer.from(String(code || "0x").replace(/^0x/, ""), "hex");
+  const found = new Set();
+  for (let i = 0; i < b.length; i++) {
+    const op = b[i];
+    if (op === 0x63) {
+      found.add("0x" + b.subarray(i + 1, i + 5).toString("hex"));
+      i += 4;
+    } else if (op >= 0x60 && op <= 0x7f) {
+      i += op - 0x5f;
+    }
+  }
+  return found;
+}
+
+/**
+ * Introspect a pool: tokens, decimals, fee, factory round-trip and the swap-callback it calls.
+ * Returns { ok, reasons[], ...meta }. ok=false pools must never be whitelisted or traded.
+ */
+export async function inspectPool(rpc, pool) {
+  const reasons = [];
+  const [code, t0, t1, fee, fac] = await rpc.batch([
+    ["eth_getCode", [pool.address, "latest"]],
+    ethCall(pool.address, IFACE.pool, "token0"),
+    ethCall(pool.address, IFACE.pool, "token1"),
+    ethCall(pool.address, IFACE.pool, "fee"),
+    ethCall(pool.address, IFACE.pool, "factory"),
+  ]);
+  const codeHex = code?.ok ? code.result : "0x";
+  if (!codeHex || codeHex.length <= 4) reasons.push("no bytecode");
+  const token0 = decodeResult(IFACE.pool, "token0", t0)?.[0];
+  const token1 = decodeResult(IFACE.pool, "token1", t1)?.[0];
+  const feeVal = decodeResult(IFACE.pool, "fee", fee)?.[0];
+  const factory = decodeResult(IFACE.pool, "factory", fac)?.[0];
+  if (!token0 || !token1) reasons.push("token0/token1 unreadable");
+
+  const sels = push4Selectors(codeHex);
+  const callbacks = [...sels].filter((s) => SUPPORTED_CALLBACKS[s]).map((s) => SUPPORTED_CALLBACKS[s]);
+  if (callbacks.length !== 1) reasons.push(callbacks.length === 0 ? "pool calls no swap callback the executor implements" : `ambiguous callbacks ${callbacks.join(",")}`);
+  const isAlgebra = callbacks[0] === "algebraSwapCallback";
+
+  const expectFactory = FACTORIES[pool.dex];
+  if (!expectFactory) reasons.push(`unknown dex ${pool.dex}: no factory to verify against`);
+  if (expectFactory && factory && factory.toLowerCase() !== expectFactory.address.toLowerCase()) {
+    reasons.push(`factory ${factory} is not the expected ${pool.dex} factory`);
+  }
+  let roundTrip = null;
+  if (expectFactory && token0 && token1) {
+    const req = expectFactory.kind === "algebra"
+      ? ethCall(expectFactory.address, IFACE.algebraFactory, "poolByPair", [token0, token1])
+      : ethCall(expectFactory.address, IFACE.univ3Factory, "getPool", [token0, token1, feeVal ?? 0]);
+    const [r] = await rpc.batch([req]);
+    roundTrip = decodeResult(expectFactory.kind === "algebra" ? IFACE.algebraFactory : IFACE.univ3Factory, expectFactory.kind === "algebra" ? "poolByPair" : "getPool", r)?.[0] || null;
+    if (!roundTrip || roundTrip.toLowerCase() !== pool.address.toLowerCase()) reasons.push("factory round-trip does not return this pool");
+  }
+  let dec0 = null;
+  let dec1 = null;
+  if (token0 && token1) {
+    const [d0, d1] = await rpc.batch([ethCall(token0, IFACE.erc20, "decimals"), ethCall(token1, IFACE.erc20, "decimals")]);
+    dec0 = decodeResult(IFACE.erc20, "decimals", d0)?.[0];
+    dec1 = decodeResult(IFACE.erc20, "decimals", d1)?.[0];
+    if (dec0 == null || dec1 == null) reasons.push("token decimals unreadable");
+  }
+  return {
+    ...pool,
+    ok: reasons.length === 0,
+    reasons,
+    token0: token0?.toLowerCase() || null,
+    token1: token1?.toLowerCase() || null,
+    decimals0: dec0 == null ? null : Number(dec0),
+    decimals1: dec1 == null ? null : Number(dec1),
+    feePpm: feeVal == null ? null : Number(feeVal),
+    factory: factory || null,
+    callback: callbacks[0] || null,
+    isAlgebra,
+  };
+}
+
+/** sqrtPriceX96 requests for a set of inspected pools (slot0 for V3, globalState for Algebra). */
+export function priceRequests(pools) {
+  return pools.map((p) => (p.isAlgebra ? ethCall(p.address, IFACE.pool, "globalState") : ethCall(p.address, IFACE.pool, "slot0")));
+}
+
+export function decodeSqrtPrice(pool, r) {
+  const d = decodeResult(IFACE.pool, pool.isAlgebra ? "globalState" : "slot0", r);
+  return d ? BigInt(d[0]) : 0n;
+}
+
+/** Human price of token0 in token1 from sqrtPriceX96 (float, for ranking and USD conversion only). */
+export function priceToken0InToken1(sqrtP, dec0, dec1) {
+  const s = Number(sqrtP) / 2 ** 96;
+  return s * s * 10 ** (dec0 - dec1);
+}
+
+export function loadArtifact() {
+  if (!fs.existsSync(ARTIFACT_PATH)) return null;
+  const a = JSON.parse(fs.readFileSync(ARTIFACT_PATH, "utf-8"));
+  if (!Array.isArray(a.abi) || typeof a.bytecode !== "string" || typeof a.deployedBytecode !== "string") return null;
+  return a;
+}
+
+/** The revert payload (0x...) inside any RPC / ethers error shape, or null. */
+export function revertDataOf(err) {
+  let e = err;
+  for (let i = 0; i < 6 && e; i++) {
+    for (const d of [e.data, e?.data?.data, e?.info?.error?.data, e?.error?.data]) {
+      if (typeof d === "string" && /^0x[0-9a-fA-F]{8,}$/.test(d)) return d;
+    }
+    e = e.error || e.info?.error || e.cause;
+  }
+  const m = String(err?.message || "").match(/0x[0-9a-fA-F]{8,}/);
+  return m ? m[0] : null;
+}
+
+/** Decode an executor revert (custom errors) from an ethers error. */
+export function decodeRevert(iface, err) {
+  let e = err;
+  for (let i = 0; i < 6 && e; i++) {
+    const d = typeof e.data === "string" ? e.data : typeof e?.data?.data === "string" ? e.data.data : e?.info?.error?.data;
+    if (typeof d === "string" && d.startsWith("0x") && d.length >= 10) {
+      try {
+        const p = iface.parseError(d);
+        if (p) return { name: p.name, args: p.args, data: d };
+      } catch {
+        // not one of ours
+      }
+      return { name: "UNKNOWN", args: [], data: d };
+    }
+    e = e.error || e.info?.error || e.cause;
+  }
+  return { name: "NO_DATA", args: [], data: null, message: String(err?.shortMessage || err?.message || err).slice(0, 160) };
+}
+
+export async function fetchHlMids({ fetchImpl = fetch, timeoutMs = 4000 } = {}) {
+  const r = await fetchImpl(`${HL_API}/info`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type: "allMids" }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!r.ok) throw new Error(`allMids HTTP ${r.status}`);
+  const j = await r.json();
+  const out = {};
+  for (const [k, v] of Object.entries(j || {})) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) out[k] = n;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hyperliquid L1 action signing (phantom agent), byte-compatible with the official SDK and ccxt's action_hash.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Minimal msgpack encoder for the small maps L1 actions use (string keys; string / bool / small int values). */
+export function msgpackEncode(value) {
+  const parts = [];
+  const enc = (v) => {
+    if (v === true) parts.push(Buffer.from([0xc3]));
+    else if (v === false) parts.push(Buffer.from([0xc2]));
+    else if (v === null) parts.push(Buffer.from([0xc0]));
+    else if (typeof v === "string") {
+      const b = Buffer.from(v, "utf-8");
+      if (b.length < 32) parts.push(Buffer.from([0xa0 | b.length]));
+      else if (b.length < 256) parts.push(Buffer.from([0xd9, b.length]));
+      else throw new Error("string too long");
+      parts.push(b);
+    } else if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 128) {
+      parts.push(Buffer.from([v]));
+    } else if (typeof v === "object" && !Array.isArray(v)) {
+      const keys = Object.keys(v);
+      if (keys.length >= 16) throw new Error("map too large");
+      parts.push(Buffer.from([0x80 | keys.length]));
+      for (const k of keys) {
+        enc(k);
+        enc(v[k]);
+      }
+    } else {
+      throw new Error(`unsupported msgpack value ${typeof v}`);
+    }
+  };
+  enc(value);
+  return Buffer.concat(parts);
+}
+
+export function l1ActionHash(action, nonce, vaultAddress = null) {
+  const nonceBuf = Buffer.from(BigInt(nonce).toString(16).padStart(16, "0"), "hex");
+  const vault = vaultAddress ? Buffer.concat([Buffer.from([1]), Buffer.from(vaultAddress.replace(/^0x/, ""), "hex")]) : Buffer.from([0]);
+  return ethers.keccak256(Buffer.concat([msgpackEncode(action), nonceBuf, vault]));
+}
+
+export async function signL1Action(wallet, action, nonce, { mainnet = true } = {}) {
+  const connectionId = l1ActionHash(action, nonce);
+  const domain = { name: "Exchange", version: "1", chainId: 1337, verifyingContract: ethers.ZeroAddress };
+  const types = { Agent: [{ name: "source", type: "string" }, { name: "connectionId", type: "bytes32" }] };
+  const sig = ethers.Signature.from(await wallet.signTypedData(domain, types, { source: mainnet ? "a" : "b", connectionId }));
+  return { r: sig.r, s: sig.s, v: sig.v };
+}
