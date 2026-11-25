@@ -1,0 +1,23 @@
+{
+  "name": "apex-mev-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "APEX Zero-Capital Flashloan & Sub-Second MEV Execution Kit (HyperEVM Chain 999 + Solana Jito)",
+  "scripts": {
+    "compile": "node compile_contract.mjs",
+    "verify-lock": "node verify_launch_lock.mjs",
+    "export-bundle": "node export_frozen_bundle.mjs",
+    "preflight": "node deploy_executor.mjs",
+    "deploy:live": "node deploy_executor.mjs --broadcast",
+    "watch:hyperevm": "node hyperevm_ws_keeper.mjs --poll-ms 1000",
+    "watch:hyperevm:once": "node hyperevm_ws_keeper.mjs --once",
+    "watch:solana": "node solana_jito_fast_watcher.mjs --interval-ms 1500",
+    "watch:solana:once": "node solana_jito_fast_watcher.mjs --once"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "ethers": "^6.13.4",
+    "solc": "^0.8.28"
+  }
+}

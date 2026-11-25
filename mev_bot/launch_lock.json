@@ -1,0 +1,19 @@
+{
+  "schema": "APEX_MEV_LAUNCH_LOCK_V1",
+  "owner": "Phantom-X-007",
+  "sealedAtUtc": "2026-11-25T06:17:19.961Z",
+  "lockedFileCount": 10,
+  "expectedBytecodeSha256": "8705e2d2c0fcace12d265df0dcf9ba90a6a9183998e583fc511d01eeff0a9128",
+  "files": {
+    "contracts/ApexAtomicFlashExecutor.sol": "876c0b4194754e18eead65793b0fd88db9cc75996a940f012daed8fd122e50ba",
+    "mev_bot/compile_contract.mjs": "e0d0b6147403029164ee6a3341abed0f3d5bcf2b7158ee0e2cc5f4c21f6a8106",
+    "mev_bot/deploy_executor.mjs": "9e7f9c8430fb8bd4b46d5c090281c44d34f6f025cbfb301bae1e6f82bfb7c3ca",
+    "mev_bot/hyperevm_ws_keeper.mjs": "472b7f06e98cc9c94233f36ebf9db2f219dad6cd343b85f0cc25bbef51bfafe5",
+    "mev_bot/solana_jito_fast_watcher.mjs": "b4d92c74d7fce695247eb521d8a69fb873d4e84ae23738c8a85054733da2f1cf",
+    "mev_bot/verify_launch_lock.mjs": "a3784bd0bceddf656a9095234c80353034a5aacc6077f2a5fa91f595481eef68",
+    "mev_bot/export_frozen_bundle.mjs": "c68d4988de88e04d4ec20606cdc82ff31e122c348702d4b75f940c3d1d6c05b3",
+    "mev_bot/package.json": "debb7c9b8f5dee899040f5dee8661fe58f31305620635f393bb242f11e2847ff",
+    "mev_bot/env.example": "ce38b28555fde4bd97b2a2afa035005debbf71f8099f3057e40d15dc6e2daa77",
+    "mev_bot/setup_tokyo_vps.sh": "4edb7cca23a06e1b3b76ac2ab313d9d715c4e06125f31f0b9a38b86f151e4ca3"
+  }
+}
