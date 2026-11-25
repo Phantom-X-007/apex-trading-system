@@ -92,7 +92,7 @@ if ($lines.Count -eq 3) {
     }
     if ($values.Count -eq 3 -and $values.ContainsKey("HL_TESTNET_ADDRESS") -and
         $values.ContainsKey("HL_TESTNET_KEY") -and $values["HL_TESTNET_ADDRESS"] -and $values["HL_TESTNET_KEY"] -and
-        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo", "stack_core")) {
+        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo", "stack_core", "stack_omni")) {
         $haveTestnet = $true
     }
 }
@@ -235,6 +235,13 @@ if ((Test-Path (Join-Path $root "state\fullrate\RUN")) -and -not (Test-Path (Joi
 # paper venue and no other. state\twin_exec\HALT stops its entries without ending the loop; removing RUN stops this restarting it.
 if ((Test-Path (Join-Path $root "state\twin_exec\RUN")) -and -not (Running "apex.live.twin_exec --paper --loop" "twin_exec")) {
     Launch "apex.live.twin_exec --paper --loop" "logs\twin_exec.log"
+}
+
+# Wave 23: Unified Master All-Stacks & 16-Family Live-Marked Paper Loop (zero keys, zero live orders; auto-heals after reboot).
+if (-not (Running "run_master_all_stacks.py --loop")) {
+    $masLine = "`"$python`" -X specialize=0 scripts\run_master_all_stacks.py --loop --interval-min 15 >> logs\master_all_stacks.log 2>&1"
+    Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $masLine
+    Note "started scripts\run_master_all_stacks.py --loop"
 }
 
 # The testnet copy starts only when the owner's three lines exist.

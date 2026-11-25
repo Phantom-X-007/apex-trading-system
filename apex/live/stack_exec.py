@@ -1570,6 +1570,151 @@ STATE_CORE = Path("state/hl_core_exec/stack_core")
 CORE_CARRY_MULT = 5.0
 CORE_BAND_WEIGHT = 0.25
 
+# stack_omni (Wave 23, explicit owner authorization 2026-11-25 for Hyperliquid Testnet & Paper ONLY; NEVER in mainnet.MAINNET_RUNNERS):
+# Combines EVERY active strategy, engine & pillar onto one netted Hyperliquid account:
+#   1. Carry + unlocks netted (TARGETS_N) at OMNI_CARRY_MULT (3.0x drawdown-throttled)
+#   2. All 13 stack_best sleeves (trend, ML, macro, bayes_band, chassis breakout/gold, superatr_stop_1h, superatr_breadth, lab_bayesian_trend)
+#   3. Live 10-family signal execution book (state/paper/live_edge_book/book_state.json: HL legs of Cross-Venue Funding Arb,
+#      Oracle-Mark Mean Reversion, Spot-Perp Basis, Extreme Funding Carry, Momentum Breakout, Liquidation Rebound,
+#      Factor RV Dispersion, OI Crowding Squeeze, Live Gold PAXG, Vol Tail Overlay) + Wave 20/21 Grand Main Real-PC HL weights.
+#   4. Weekend fade + no HYPE hedge drag (100% of testnet cash backs the combined multi-pillar book up to REAL_MARGIN_MAX 80%).
+STATE_OMNI = Path("state/hl_core_exec/stack_omni")
+LIMITS_OMNI = RiskLimits(max_gross=8.0, max_coin=1.25, max_turnover=8.0, max_data_age_h=48.0)
+OMNI_CARRY_MULT = 3.0
+OMNI_LIVE_EDGE_BOOK = Path("state/paper/live_edge_book/book_state.json")
+OMNI_LIVE_EDGE_MAX_AGE_H = 4.0
+OMNI_LIVE_EDGE_SCALE = 0.40
+OMNI_LIVE_EDGE_MAX_COIN = 0.14
+OMNI_LIVE_EDGE_MAX_GROSS = 1.60
+OMNI_GRAND_MAIN_FWD = Path("state/paper/grand_main_stack/forward_shadow_latest.json")
+OMNI_NET_CRYPTO_CAP, OMNI_NET_XYZ_CAP = 0.25, 0.15
+
+
+def _utc_age_hours(ts_raw: str, now: pd.Timestamp) -> float:
+    t = pd.Timestamp(ts_raw)
+    if t.tzinfo is not None:
+        t = t.tz_convert("UTC").tz_localize(None)
+    n = pd.Timestamp(now)
+    if n.tzinfo is not None:
+        n = n.tz_convert("UTC").tz_localize(None)
+    return float((n - t).total_seconds() / 3600.0)
+
+
+def _omni_live_edge_extras(
+    now: pd.Timestamp,
+    book_path: Path = OMNI_LIVE_EDGE_BOOK,
+    gm_path: Path = OMNI_GRAND_MAIN_FWD,
+) -> Tuple[Dict[str, float], List[str]]:
+    """Translate fresh live-marked 10-family positions + Grand Main Real-PC HL weights into bounded perp weights (fail-closed on stale)."""
+    out: Dict[str, float] = {}
+    notes: List[str] = []
+
+    # 1. Live 10-family signal book (Arb HL legs, Oracle-Mark, Spot-Perp, Extreme Carry, Momentum, Rebound, RV, OI Squeeze, Gold PAXG, Tail)
+    try:
+        raw = hx._load(Path(book_path))
+        as_of = raw.get("as_of_utc")
+        nav = float(raw.get("nav_usd") or 0.0)
+        if as_of and math.isfinite(nav) and nav > 0:
+            age_h = _utc_age_hours(str(as_of), now)
+            if 0.0 - 0.1 <= age_h <= OMNI_LIVE_EDGE_MAX_AGE_H:
+                # Read live self-tuning bandit multipliers per family (0.35x..1.40x)
+                fam_scale_map = {
+                    str(f.get("family") or ""): max(0.25, min(1.50, float(f.get("bandit_scale") or 1.0)))
+                    for f in (raw.get("by_family") or [])
+                    if isinstance(f, dict) and f.get("family")
+                }
+                edge_w: Dict[str, float] = {}
+                for pos in (raw.get("open_positions") or []):
+                    if not isinstance(pos, dict):
+                        continue
+                    if str(pos.get("venue") or "").lower() != "hyperliquid":
+                        continue
+                    coin = str(pos.get("coin") or pos.get("symbol") or "").strip().upper()
+                    if coin.endswith("-PERP"):
+                        coin = coin[:-5]
+                    if not coin or coin == hx.HEDGE_COIN:
+                        continue
+                    side = str(pos.get("side") or "").lower()
+                    if side not in ("long", "short"):
+                        continue
+                    notional = float(pos.get("notional_usd") or 0.0)
+                    if not math.isfinite(notional) or notional <= 0:
+                        continue
+                    vec_name = str(pos.get("vector") or "")
+                    b_sc = fam_scale_map.get(vec_name, 1.0)
+                    # Cap single-leg unhedged cross-venue arb legs at 0.04 on HL-only Testnet until CEX leg is wired
+                    coin_cap = 0.04 if vec_name == "CROSS_VENUE_FUNDING_ARB" else OMNI_LIVE_EDGE_MAX_COIN
+                    w = (notional / nav) * OMNI_LIVE_EDGE_SCALE * b_sc
+                    w = min(coin_cap, w)
+                    signed_w = w if side == "long" else -w
+                    edge_w[coin] = edge_w.get(coin, 0.0) + signed_w
+                # Bound per-coin and total live-edge sleeve gross so no signal burst overwhelms the book
+                edge_w = {c: max(-OMNI_LIVE_EDGE_MAX_COIN, min(OMNI_LIVE_EDGE_MAX_COIN, v)) for c, v in edge_w.items() if abs(v) >= 0.005}
+                gross_e = sum(abs(v) for v in edge_w.values())
+                if gross_e > OMNI_LIVE_EDGE_MAX_GROSS > 0:
+                    k_e = OMNI_LIVE_EDGE_MAX_GROSS / gross_e
+                    edge_w = {c: v * k_e for c, v in edge_w.items()}
+                for c, v in edge_w.items():
+                    out[c] = out.get(c, 0.0) + v
+                if edge_w:
+                    notes.append(f"live_edge_10fam: {len(edge_w)} HL legs ({sum(abs(v) for v in edge_w.values()):.2f}x gross)")
+            else:
+                notes.append(f"live_edge_10fam: stale ({age_h:.1f}h > {OMNI_LIVE_EDGE_MAX_AGE_H}h), adds nothing")
+    except Exception as e:
+        notes.append(f"live_edge_10fam: unavailable ({type(e).__name__}), adds nothing")
+
+    # 2. Wave 20/21 Grand Main Real-PC HL pillar overlay (BTC/ETH/SOL/PAXG directional ballast when fresh <= 48h)
+    try:
+        gm = hx._load(Path(gm_path))
+        gm_as_of = gm.get("as_of_utc")
+        if gm_as_of and _utc_age_hours(str(gm_as_of), now) <= LIMITS_OMNI.max_data_age_h:
+            hl_snap = gm.get("hl_only_snapshot") or {}
+            t_w = hl_snap.get("latest_target_weights") or {}
+            if isinstance(t_w, dict):
+                gm_added = 0
+                for sid, w_raw in t_w.items():
+                    w_val = float(w_raw or 0.0)
+                    if not math.isfinite(w_val) or abs(w_val) < 1e-4:
+                        continue
+                    s_low = str(sid).lower()
+                    if "paxg" in s_low or "gold" in s_low:
+                        out["PAXG"] = out.get("PAXG", 0.0) + max(-0.12, min(0.12, w_val * 0.25))
+                        gm_added += 1
+                    elif "btc" in s_low:
+                        out["BTC"] = out.get("BTC", 0.0) + max(-0.10, min(0.10, w_val * 0.20))
+                        gm_added += 1
+                    elif "eth" in s_low:
+                        out["ETH"] = out.get("ETH", 0.0) + max(-0.10, min(0.10, w_val * 0.20))
+                        gm_added += 1
+                    elif "sol" in s_low:
+                        out["SOL"] = out.get("SOL", 0.0) + max(-0.10, min(0.10, w_val * 0.20))
+                        gm_added += 1
+                if gm_added:
+                    notes.append(f"grand_main_hl: {gm_added} Real-PC pillar tilts applied")
+    except Exception:
+        pass
+
+    return out, notes
+
+
+def _omni_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    """stack_omni's combined sleeves: ALL 13 stack_best sleeves + ALL 10 live-marked edge/alpha families + Grand Main Real-PC HL tilts."""
+    out, notes = _best_extras(now)
+    out = dict(out)
+    live_w, live_notes = _omni_live_edge_extras(now)
+    for c, w in live_w.items():
+        out[c] = out.get(c, 0.0) + w
+    return out, notes + live_notes
+
+
+def _omni_carry(now, state: Path = STATE_OMNI, equity=None, book=None, mult: Optional[float] = None):
+    """stack_omni's netted carry+unlocks lever: OMNI_CARRY_MULT (3.0x), throttled by the book's own drawdown."""
+    from . import dynamic
+    k = OMNI_CARRY_MULT if mult is None else float(mult)
+    t = dynamic.throttle(state, equity if dynamic._same_book(Path(state), book) else None)
+    m = k * t
+    return m, f"omni carry at {k:.1f}x" + (f", throttled to {m:.2f}x by the drawdown" if t < 1 else "")
+
 
 def _core_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     """stack_core's one added sleeve: bayes_band at CORE_BAND_WEIGHT."""
@@ -1588,6 +1733,9 @@ def _core_carry(now, state: Path = STATE_CORE, equity=None, book=None, mult: Opt
 
 def runner_args(name: str) -> dict:
     """run's arguments for each runner, by the name of its state folder."""
+    if name == "stack_omni":
+        return dict(state=STATE_OMNI, targets_path=TARGETS_N, extras=_omni_extras, limits=LIMITS_OMNI, margin_target=MARGIN_TARGET,
+                    net_cap=(OMNI_NET_CRYPTO_CAP, OMNI_NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, carry_scale=_omni_carry, hedge=False)
     if name == "stack_core":
         return dict(state=STATE_CORE, targets_path=hx.TARGETS, extras=_core_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
                     net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, carry_scale=_core_carry, hedge=False)
@@ -1629,10 +1777,10 @@ SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
 
 
 def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None,
-           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False, combo: bool = False, core: bool = False) -> dict:
+           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False, combo: bool = False, core: bool = False, omni: bool = False) -> dict:
     """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
     from . import stack_testnet
-    name = "stack_core" if core else "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
+    name = "stack_omni" if omni else "stack_core" if core else "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
     kw = runner_args(name)
     if (maxed or max1k or everything or best or dyn or combo) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
