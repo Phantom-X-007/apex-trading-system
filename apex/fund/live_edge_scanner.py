@@ -4,7 +4,7 @@
 FORMAL SPECIFICATION & CONSTITUTIONAL SAFETY BOUNDARIES (GROUND_TRUTH.md §1, §2, §4)
 ================================================================================
 1. Strictly Read-Only Public Telemetry (Zero Keys, Zero Orders)
-   - ``EXECUTION_MODE = "READ_ONLY_PUBLIC_SCANNER"``
+   - ``EXECUTION_MODE = "PAPER_SHADOW_ONLY"``, ``ENGINE_ROLE = "READ_ONLY_PUBLIC_SCANNER"``
    - ``LIVE_ORDER_CAPABLE = False`` (passing ``live=True`` raises ``PermissionError``)
    - ``API_KEYS_USED = False``
    - ``FEE_SCHEDULE_VERIFIED = False``
@@ -42,7 +42,9 @@ from apex.fsutil import replace_retry
 SCHEMA_VERSION: str = "APEX_LIVE_EDGE_SCANNER_V1"
 ENGINE_ID: str = "live_edge_scanner"
 ENGINE_VERSION: str = "22.2.0"
-EXECUTION_MODE: str = "READ_ONLY_PUBLIC_SCANNER"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# What this engine does inside the paper/shadow tier (it never sends orders).
+ENGINE_ROLE: str = "READ_ONLY_PUBLIC_SCANNER"
 PROVENANCE_TIER: str = "LIVE_PUBLIC_READONLY_SCAN"
 LIVE_ORDER_CAPABLE: bool = False
 API_KEYS_USED: bool = False
@@ -674,6 +676,7 @@ def run_live_edge_scan(
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "engine_role": ENGINE_ROLE,
         "provenance_tier": PROVENANCE_TIER,
         "live_order_capable": False,
         "api_keys_used": False,

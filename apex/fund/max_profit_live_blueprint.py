@@ -11,7 +11,7 @@ codebase into ONE unified, brutally honest, owner-only live architecture — cov
               Bubloo Bubblemap 3-Tranche Launch Extractor + Rug-Shield + Funding-Financed OTM Put Tail Hedge)
 
 Constitutional Boundary:
-  - Strictly `EXECUTION_MODE = "MASTER_PROFIT_AGGREGATOR_READONLY"`, `LIVE_ORDER_CAPABLE = False`.
+  - Strictly `EXECUTION_MODE = "PAPER_SHADOW_ONLY"`, `ENGINE_ROLE = "MASTER_PROFIT_AGGREGATOR_READONLY"`, `LIVE_ORDER_CAPABLE = False`.
   - Never executes orders, never reads private keys, never writes to `state/mainnet/*`.
   - Exact `Decimal` arithmetic (`ROUND_HALF_UP`) + strict RFC-8259 JSON (`allow_nan=False`).
 """
@@ -32,7 +32,9 @@ from apex.fsutil import replace_retry
 SCHEMA_VERSION: str = "APEX_MAX_PROFIT_LIVE_BLUEPRINT_V1"
 ENGINE_ID: str = "max_profit_live_blueprint"
 ENGINE_VERSION: str = "26.0.0"
-EXECUTION_MODE: str = "MASTER_PROFIT_AGGREGATOR_READONLY"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# What this engine does inside the paper/shadow tier (it never sends orders).
+ENGINE_ROLE: str = "MASTER_PROFIT_AGGREGATOR_READONLY"
 LIVE_ORDER_CAPABLE: bool = False
 DEFAULT_SUBDIR: str = "state/paper/max_profit_blueprint"
 Q2 = Decimal("0.01")
@@ -364,6 +366,7 @@ def build_max_profit_live_blueprint(
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "engine_role": ENGINE_ROLE,
         "live_order_capable": False,
         "mainnet_armed": mainnet_armed,
         "testnet_runner": "stack_omni",

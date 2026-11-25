@@ -2,7 +2,7 @@
 
 Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 ================================================================================
-1. Strictly Read-Only / Dry-Run Bundle Builder (`EXECUTION_MODE = "DRY_RUN_JITO_BUNDLE_BUILDER"`,
+1. Strictly Read-Only / Dry-Run Bundle Builder (`EXECUTION_MODE = "PAPER_SHADOW_ONLY"`, `ENGINE_ROLE = "DRY_RUN_JITO_BUNDLE_BUILDER"`,
    `LIVE_ORDER_CAPABLE = False`, `LIVE_BROADCAST = False`, `API_KEYS_USED = False`):
    - NEVER loads Solana private keys, NEVER signs transactions, NEVER calls `sendBundle` live.
    - Probes 3 real live public endpoints:
@@ -38,7 +38,9 @@ from apex.fsutil import replace_retry
 SCHEMA_VERSION: str = "APEX_SOLANA_JITO_EXTRACTOR_V1"
 ENGINE_ID: str = "solana_jito_bubloo_extractor"
 ENGINE_VERSION: str = "25.3.0"
-EXECUTION_MODE: str = "DRY_RUN_JITO_BUNDLE_BUILDER"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# What this engine does inside the paper/shadow tier (it never sends orders).
+ENGINE_ROLE: str = "DRY_RUN_JITO_BUNDLE_BUILDER"
 PROVENANCE_TIER: str = "LIVE_JUPITER_JITO_READONLY"
 LIVE_ORDER_CAPABLE: bool = False
 LIVE_BROADCAST: bool = False
@@ -358,6 +360,7 @@ def run_solana_jito_extractor_scan(
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "engine_role": ENGINE_ROLE,
         "provenance_tier": PROVENANCE_TIER,
         "live_order_capable": False,
         "live_broadcast": False,

@@ -2,7 +2,7 @@
 
 Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 ================================================================================
-1. Strictly Read-Only Intelligence Engine (`EXECUTION_MODE = "READ_ONLY_CLUSTER_INTELLIGENCE"`,
+1. Strictly Read-Only Intelligence Engine (`EXECUTION_MODE = "PAPER_SHADOW_ONLY"`, `ENGINE_ROLE = "READ_ONLY_CLUSTER_INTELLIGENCE"`,
    `LIVE_ORDER_CAPABLE = False`, `API_KEYS_USED = False`):
    - Connects read-only to the owner's Bubloo Solana Cluster & Launch Engine
      (`APEX_BUBLOO_URL`, default `https://164.92.253.117`) and public Hyperliquid / DexScreener
@@ -50,7 +50,9 @@ from apex.fsutil import replace_retry
 SCHEMA_VERSION: str = "APEX_BUBBLEMAP_CLUSTER_ALPHA_V1"
 ENGINE_ID: str = "bubblemap_cluster_alpha"
 ENGINE_VERSION: str = "24.5.0"
-EXECUTION_MODE: str = "READ_ONLY_CLUSTER_INTELLIGENCE"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# What this engine does inside the paper/shadow tier (it never sends orders).
+ENGINE_ROLE: str = "READ_ONLY_CLUSTER_INTELLIGENCE"
 PROVENANCE_TIER: str = "LIVE_ONCHAIN_BUBBLEMAP_SCAN"
 LIVE_ORDER_CAPABLE: bool = False
 API_KEYS_USED: bool = False
@@ -527,6 +529,7 @@ def run_bubblemap_cluster_scan(
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "engine_role": ENGINE_ROLE,
         "provenance_tier": PROVENANCE_TIER,
         "live_order_capable": False,
         "api_keys_used": False,

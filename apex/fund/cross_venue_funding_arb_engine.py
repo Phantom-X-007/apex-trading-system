@@ -3,7 +3,7 @@
 Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 ================================================================================
 1. Constitutional Safety Boundary:
-   - Ships strictly `EXECUTION_MODE = "DRY_RUN_DELTA_NEUTRAL_PLANNER"`, `LIVE_ORDER_CAPABLE = False`.
+   - Ships strictly `EXECUTION_MODE = "PAPER_SHADOW_ONLY"`, `ENGINE_ROLE = "DRY_RUN_DELTA_NEUTRAL_PLANNER"`, `LIVE_ORDER_CAPABLE = False`.
    - NEVER holds hardcoded API keys or submits real exchange orders unless an explicit future
      owner-armed runtime supplies env credentials AND clears all pre-send risk gates.
    - Never writes to `state/mainnet/*`; persists atomically under `state/paper/xarb_engine/`.
@@ -47,7 +47,9 @@ from apex import venue_profiles as vp
 SCHEMA_VERSION: str = "APEX_CROSS_VENUE_XARB_ENGINE_V1"
 ENGINE_ID: str = "cross_venue_funding_arb_engine"
 ENGINE_VERSION: str = "25.2.0"
-EXECUTION_MODE: str = "DRY_RUN_DELTA_NEUTRAL_PLANNER"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# What this engine does inside the paper/shadow tier (it never sends orders).
+ENGINE_ROLE: str = "DRY_RUN_DELTA_NEUTRAL_PLANNER"
 PROVENANCE_TIER: str = "LIVE_PUBLIC_XARB_PLAN"
 LIVE_ORDER_CAPABLE: bool = False
 API_KEYS_USED: bool = False
@@ -432,6 +434,7 @@ def build_delta_neutral_xarb_plan(
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "engine_role": ENGINE_ROLE,
         "provenance_tier": PROVENANCE_TIER,
         "live_order_capable": False,
         "api_keys_used": False,

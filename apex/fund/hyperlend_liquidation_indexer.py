@@ -2,7 +2,7 @@
 
 Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 ================================================================================
-1. Strictly Read-Only On-Chain Keeper Indexer (`EXECUTION_MODE = "READ_ONLY_LIQUIDATION_INDEXER"`,
+1. Strictly Read-Only On-Chain Keeper Indexer (`EXECUTION_MODE = "PAPER_SHADOW_ONLY"`, `ENGINE_ROLE = "READ_ONLY_LIQUIDATION_INDEXER"`,
    `LIVE_ORDER_CAPABLE = False`, `LIVE_BROADCAST = False`, `API_KEYS_USED = False`):
    - Connects directly to HyperEVM Mainnet (`Chain ID 999`, `https://rpc.hyperliquid.xyz/evm`).
    - Verified on-chain HyperLend Aave V3 core addresses (verified via `eth_getCode` on Chain 999):
@@ -55,7 +55,9 @@ from apex.strategies.defi_liquidation_keeper import (
 SCHEMA_VERSION: str = "APEX_HYPERLEND_LIQ_INDEXER_V1"
 ENGINE_ID: str = "hyperlend_liquidation_indexer"
 ENGINE_VERSION: str = "25.1.0"
-EXECUTION_MODE: str = "READ_ONLY_LIQUIDATION_INDEXER"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# What this engine does inside the paper/shadow tier (it never sends orders).
+ENGINE_ROLE: str = "READ_ONLY_LIQUIDATION_INDEXER"
 PROVENANCE_TIER: str = "LIVE_ONCHAIN_HYPEREVM_KEEPER"
 LIVE_ORDER_CAPABLE: bool = False
 LIVE_BROADCAST: bool = False
@@ -486,6 +488,7 @@ def run_hyperlend_liquidation_scan(
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "engine_role": ENGINE_ROLE,
         "provenance_tier": PROVENANCE_TIER,
         "live_order_capable": False,
         "live_broadcast": False,

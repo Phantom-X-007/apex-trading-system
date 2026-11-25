@@ -2,7 +2,7 @@
 
 Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 ================================================================================
-1. Strictly Read-Only Public Telemetry (`EXECUTION_MODE = "READ_ONLY_ONCHAIN_SCANNER"`,
+1. Strictly Read-Only Public Telemetry (`EXECUTION_MODE = "PAPER_SHADOW_ONLY"`, `ENGINE_ROLE = "READ_ONLY_ONCHAIN_SCANNER"`,
    `LIVE_ORDER_CAPABLE = False`, `API_KEYS_USED = False`):
    - NEVER holds private keys, NEVER signs or broadcasts transactions, NEVER writes to `state/mainnet/*`.
    - Reads live on-chain state from:
@@ -66,7 +66,9 @@ from apex.strategies.hyperevm_arb import (
 SCHEMA_VERSION: str = "APEX_ONCHAIN_MEV_SCANNER_V1"
 ENGINE_ID: str = "onchain_mev_scanner"
 ENGINE_VERSION: str = "24.0.0"
-EXECUTION_MODE: str = "READ_ONLY_ONCHAIN_SCANNER"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+# What this engine does inside the paper/shadow tier (it never sends orders).
+ENGINE_ROLE: str = "READ_ONLY_ONCHAIN_SCANNER"
 PROVENANCE_TIER: str = "LIVE_ONCHAIN_READONLY_RPC"
 LIVE_ORDER_CAPABLE: bool = False
 API_KEYS_USED: bool = False
@@ -1031,6 +1033,7 @@ def run_onchain_mev_scan(
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
+        "engine_role": ENGINE_ROLE,
         "provenance_tier": PROVENANCE_TIER,
         "live_order_capable": False,
         "api_keys_used": False,
