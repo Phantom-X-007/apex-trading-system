@@ -4,12 +4,14 @@ import pytest
 
 from apex import stress_committee as sc
 
+MECH_USD = 5_000.0      # a fixed mainnet book size: books() otherwise reads the PC's state/mainnet/config.json cap
+
 
 def run_path(returns, funding, up, weight=0.05):
     book = {"weights": {"ALT": weight}, "parts": {"carry": {"ALT": weight}, "band": {}, "fade": {}}}
     shock = sc.Shock("audit", "synthetic outage", pd.DataFrame({"ALT": returns}),
                      pd.DataFrame({"ALT": funding}), up=up, pc=[False] * len(up))
-    return sc.simulate_shock(book, sc.books()["mainnet"], shock, sc.Liquidity(), exch=False)
+    return sc.simulate_shock(book, sc.books(mainnet_equity=MECH_USD)["mainnet"], shock, sc.Liquidity(), exch=False)
 
 
 def test_terminal_outage_keeps_market_loss_and_no_execution():

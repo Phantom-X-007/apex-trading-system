@@ -24,6 +24,9 @@ Part 1, stress
       (nothing trades or triggers, the book is still marked and pays funding, the reopen is a gap), and the PC offline (no limit, no throttle, no funding stop, no fade exit, stops not reset).
   Slippage at exits: the recorded order books (data/hl/tape, the last hours) walked at the order's size times the scenario's depth cut,
   plus the widened spread; with no tape, the square-root rule of hl_hold (one day's vol x root of the share of a day's volume).
+  Book size: slippage and how much of a flatten fills each look are in dollars, so the size tested decides them. The testnet book is
+  stack_exec.PAPER_EQUITY; the mainnet book is the cap the owner would arm (state/mainnet/config.json cap_usd through mainnet.config(),
+  mainnet.DEFAULT_CAP_USD with no config file, as in CI), or --mainnet-equity. Every report names the size it tested (mainnet_equity).
   Historical windows (March 2020, LUNA, FTX, August 2024, October 2025, where the PC's data covers them) two ways: today's weights through
   those days' prices (a coin with no history then moves with the alt basket and is named), and the book as it would have held then
   (cap_study.simulate on the Binance list for 2020-23 and on Hyperliquid's own panel from 2024, with the runner's own limits).
@@ -40,7 +43,7 @@ Holdouts: the pilot's 5 %-cap book on cap_study's locked dates (after cap_study.
 (reports/cap_study_holdouts_opened.txt), so this cannot open it by the back door. Every other date read here has been seen before.
 No trial: nothing is chosen. docs/pending/committee_wiring.md wires it as a research job.
 
-python -m apex.stress_committee run [--quick] [--workers N]   -> reports/stress_committee_<time>.json and .md
+python -m apex.stress_committee run [--quick] [--workers N] [--mainnet-equity USD]   -> reports/stress_committee_<time>.json and .md
 """
 from __future__ import annotations
 
@@ -96,17 +99,51 @@ class BookSpec:
     limits: RiskLimits
     max_dd: float
     max_day: float
-    equity: float                # dollars, for slippage
+    equity: float                # dollars, for slippage and the share of a flatten each look fills (simulate_shock only)
     stop_pct: float              # exchange stop distance (the widest, when sized by weight)
     leg_loss: Optional[float]    # sized by weight: a triggered stop loses at most this share of equity; None is the flat distance
     fade: bool                   # builder legs (the weekend fade) can open on this account
 
 
+def _usd(v) -> Optional[float]:
+    """A finite number of dollars, or None (a bool, text, NaN or infinity is not one)."""
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def mainnet_size(mainnet_equity: Optional[float] = None, path: Path = mn.CONFIG) -> dict:
+    """The dollars the mainnet book is tested at, and where the figure came from. Given: that figure, a what-if (a positive finite number;
+    above HARD_CAP_USD it is flagged, since the app cannot arm there). Else the cap the owner would arm: cap_usd from mainnet.config()
+    (state/mainnet/config.json over mainnet.DEFAULTS, so DEFAULT_CAP_USD where there is no file, as in CI). A stored cap the app could not
+    have set (not a number, or outside [MIN_EQUITY_USD, HARD_CAP_USD]) is tested at HARD_CAP_USD, the largest book the code allows, and
+    the source says so: a figure that does not read is never taken as the small, cheap book. mainnet.config() only reads a readable file."""
+    out = {"hard_cap_usd": mn.HARD_CAP_USD, "default_cap_usd": mn.DEFAULT_CAP_USD}
+    if mainnet_equity is not None:
+        v = _usd(mainnet_equity)
+        if v is None or v <= 0:
+            raise ValueError(f"mainnet_equity must be a positive number of dollars, not {mainnet_equity!r}")
+        return {"usd": v, "source": "given (--mainnet-equity)", "above_hard_cap": v > mn.HARD_CAP_USD, **out}
+    p = Path(path)
+    raw = mn.config(p).get("cap_usd")
+    src = f"{p.as_posix()} cap_usd" if p.exists() and "cap_usd" in mn._load(p) else f"mainnet.DEFAULTS cap_usd (no cap in {p.as_posix()})"
+    v = _usd(raw)
+    if v is None or not (mn.MIN_EQUITY_USD <= v <= mn.HARD_CAP_USD):
+        return {"usd": mn.HARD_CAP_USD, "source": f"{src} is {raw!r}, not a cap the app could set: tested at HARD_CAP_USD",
+                "above_hard_cap": False, **out}
+    return {"usd": v, "source": src, "above_hard_cap": False, **out}
+
+
 def books(builder: Optional[bool] = None, mainnet_equity: Optional[float] = None) -> Dict[str, BookSpec]:
     """Every figure from the module that sets it live, so the committee tests what runs, not a copy of it. builder: the pilot's own
     config.json "builder" switch where the PC has one (its default is on: the weekend legs then open on a unified account).
-    mainnet_equity defaults to the safe pilot cap in mn.DEFAULTS['cap_usd'] ($5k) rather than the $250k HARD_CAP_USD ceiling."""
-    mn_eq = float(mn.DEFAULTS["cap_usd"]) if mainnet_equity is None else float(mainnet_equity)
+    mainnet_equity: the mainnet book's dollars (mainnet_size): None is the cap the owner would arm, read from state/mainnet/config.json.
+    A test of the simulator's mechanics passes its own figure, so the answer does not move with the PC's config."""
+    mn_eq = mainnet_size(mainnet_equity)["usd"]
     return {"testnet": BookSpec("testnet", se.CORE_CARRY_MULT, se.LIMITS_MAX, se.MAX_DD, se.MAX_DAY_LOSS, se.PAPER_EQUITY, xs.STOP_PCT, None, True),
             "mainnet": BookSpec("mainnet", mn.MAINNET_CORE_CARRY_MULT,
                                 RiskLimits(max_gross=mn.MAX_GROSS, max_coin=mn.MAX_COIN, max_turnover=mn.MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h),
@@ -1175,12 +1212,14 @@ def _try(out: dict, key: str, fn: Callable, *a, **k):
     return out[key]
 
 
-def stress_part(inputs: dict, liq: Liquidity, panels: Mapping[str, Optional[dict]], preps: Mapping[str, Optional[dict]]) -> dict:
-    """Part 1 for both runners: the book now, the synthetic shocks with exchange stops off and on, the windows two ways."""
+def stress_part(inputs: dict, liq: Liquidity, panels: Mapping[str, Optional[dict]], preps: Mapping[str, Optional[dict]],
+                mainnet_equity: Optional[float] = None) -> dict:
+    """Part 1 for both runners: the book now, the synthetic shocks with exchange stops off and on, the windows two ways. mainnet_equity:
+    the mainnet book's dollars (books)."""
     out: dict = {"inputs": {"missing": inputs.get("missing"), "fade_sunday": inputs.get("fade_sunday"), "throttle": inputs.get("throttle"),
                             "band_legs": len(inputs.get("band") or {}), "fade_legs": len(inputs.get("fade") or {}), "held_gross": inputs.get("held_gross")}}
     modes = inputs.get("modes") or {}
-    for name, spec in books(inputs.get("mainnet_builder")).items():
+    for name, spec in books(inputs.get("mainnet_builder"), mainnet_equity).items():
         res: dict = {"spec": {"mult": spec.mult, "max_gross": spec.limits.max_gross, "max_coin": spec.limits.max_coin, "max_dd": spec.max_dd,
                               "max_day": spec.max_day, "equity": spec.equity, "stop_pct": spec.stop_pct, "leg_loss": spec.leg_loss, "fade": spec.fade}}
         book = build_book(spec, inputs, with_fade=True)
@@ -1226,7 +1265,7 @@ def stress_part(inputs: dict, liq: Liquidity, panels: Mapping[str, Optional[dict
     except Exception as e:                                  # research: report and go on
         out["capacity_crash_flatten"] = {"error": f"{type(e).__name__}: {e}"}
     try:
-        pilot_book = build_book(books(inputs.get("mainnet_builder"))["mainnet"], inputs, with_fade=False)
+        pilot_book = build_book(books(inputs.get("mainnet_builder"), mainnet_equity)["mainnet"], inputs, with_fade=False)
         pilot_sizes = (5_000, 100_000, 250_000, 500_000, 1_000_000)
         out["pilot_capacity_crash_flatten"] = {
             "crash": _cap_table(pilot_book["weights"], pilot_sizes, STRESS["crash"]),
@@ -1391,14 +1430,18 @@ def gather(quick: bool = False, workers: int = 8, root: Path = Path(".")) -> dic
 
 
 def run(quick: bool = False, workers: int = 8, now: Optional[pd.Timestamp] = None, out_dir: Path = REPORTS,
-        gathered: Optional[dict] = None) -> dict:
+        gathered: Optional[dict] = None, mainnet_equity: Optional[float] = None) -> dict:
+    """mainnet_equity: the mainnet book's dollars; None is the cap the owner would arm (mainnet_size). Read once, before the data, so a
+    bad figure stops the run at once and every part tests the same book."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    size = mainnet_size(mainnet_equity)
+    print(f"mainnet book tested at ${size['usd']:,.0f} ({size['source']})", flush=True)
     g = gathered if gathered is not None else gather(quick, workers)
     res: dict = {"study": "stress_committee", "ran": now.isoformat(timespec="seconds"), "runner": "stack_core", "quick": quick,
-                 "cap_study_holdout_open": _safe(cap_holdout_open), "data_errors": g.get("errors", {})}
+                 "mainnet_equity": size, "cap_study_holdout_open": _safe(cap_holdout_open), "data_errors": g.get("errors", {})}
     if g.get("inputs") and g["inputs"].get("targets"):
         panels = {"binance": g.get("binance_panel")}
-        _try(res, "stress", stress_part, g["inputs"], g.get("liquidity") or Liquidity(), panels, g.get("preps") or {})
+        _try(res, "stress", stress_part, g["inputs"], g.get("liquidity") or Liquidity(), panels, g.get("preps") or {}, size["usd"])
     else:
         res["stress"] = {"error": "no carry targets on this PC (state/fund/hl_shadow/hl_core_targets.json): the book cannot be sized"}
     _try(res, "stats", stats_part, g.get("records") or {}, g.get("variants") or {}, g.get("forward") or {}, g.get("probes") or {})
@@ -1436,6 +1479,12 @@ def _cell(v) -> str:
 def markdown(res: dict) -> str:
     L = [f"# Risk committee replay of `stack_core` ({res['ran']} UTC)", "",
          "Research only (apex/stress_committee.py). Losses are shares of the account; positive is a loss. Nothing here changed a live file.", ""]
+    size = res.get("mainnet_equity")
+    if isinstance(size, dict) and size.get("usd") is not None:
+        L += [f"Mainnet book tested at **${float(size['usd']):,.0f}** ({size.get('source')}"
+              + ("; ABOVE HARD_CAP_USD, which the app cannot arm" if size.get("above_hard_cap") else "")
+              + f"). HARD_CAP_USD ${float(size['hard_cap_usd']):,.0f}, fresh-install default ${float(size['default_cap_usd']):,.0f}. "
+              "Slippage and how much of a flatten fills each look grow with this size: rerun with --mainnet-equity for another cap.", ""]
     if res.get("data_errors"):
         L += ["Missing or failed sources: " + "; ".join(f"{k}: {v}" for k, v in res["data_errors"].items()), ""]
     s = res.get("stress") or {}
@@ -1446,7 +1495,7 @@ def markdown(res: dict) -> str:
         if not isinstance(r, dict):
             continue
         b, sp = r["book"], r["spec"]
-        L += [f"## {name}: carry x{b['carry_mult']}, {sp['max_gross']}x gross, {sp['max_coin']:.0%} a coin, flat at {sp['max_dd']:.0%} / {sp['max_day']:.0%} a day", "",
+        L += [f"## {name} (${float(sp['equity']):,.0f} book): carry x{b['carry_mult']}, {sp['max_gross']}x gross, {sp['max_coin']:.0%} a coin, flat at {sp['max_dd']:.0%} / {sp['max_day']:.0%} a day", "",
               f"Book now: {b['legs']} legs, gross {b['gross']}, net {b['net']} (majors {b['net_majors']}, alts {b['net_alts']}, builder {b['net_builder']}), "
               f"parts gross {b['parts_gross']}, at the coin cap {b['at_coin_cap']}, maintenance margin {b['maintenance_margin']}. An alt-only move of "
               f"{_pct(b['alt_move_to_liquidation'])} or a market move of {_pct(b['market_move_to_liquidation'])} empties it. Every long stop firing costs "
@@ -1535,8 +1584,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("cmd", choices=["run"])
     ap.add_argument("--quick", action="store_true", help="skip the 2020-23 replays and cluster 230's 54 rebuilds")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--mainnet-equity", type=float, default=None, metavar="USD",
+                    help="the mainnet book's dollars for slippage and flatten fills (default: cap_usd in state/mainnet/config.json, "
+                         f"${mn.DEFAULT_CAP_USD:,.0f} without one)")
     a = ap.parse_args(argv)
-    run(quick=a.quick, workers=a.workers)
+    try:
+        mainnet_size(a.mainnet_equity)                      # a bad figure is a usage error before any data is read
+    except ValueError as e:
+        ap.error(str(e))
+    run(quick=a.quick, workers=a.workers, mainnet_equity=a.mainnet_equity)
     return 0
 
 

@@ -39,7 +39,7 @@ def test_v07_frozen_and_settled_shock_is_present_deterministic_and_unprotected_b
         "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": 0.0},
     }
     inp = {"targets": targets, "band": {}, "fade": {}, "throttle": 1.0, "modes": {}, "missing": []}
-    spec_main = sc.books(builder=False)["mainnet"]
+    spec_main = sc.books(builder=False, mainnet_equity=5_000)["mainnet"]      # a fixed size: the default reads the PC's config.json cap
     book_main = sc.build_book(spec_main, inp, with_fade=False)
 
     shocks_a = {s.name: s for s in sc.synthetic_shocks(book_main)}
@@ -66,7 +66,7 @@ def test_v07_frozen_and_settled_shock_is_present_deterministic_and_unprotected_b
 
 
 def test_v07_frozen_coin_cannot_be_closed_during_freeze_and_huge_unclipped_leg_liquidates():
-    spec_main = sc.books(builder=False)["mainnet"]
+    spec_main = sc.books(builder=False, mainnet_equity=5_000)["mainnet"]
     # Step 0: BTC drops hard and triggers PC day stop; JELLY is frozen until step 2 and must stay unclosed during flatten.
     book = {"weights": {"BTC": 0.40, "JELLY": -0.05}, "parts": {"carry": {"BTC": 0.40, "JELLY": -0.05}, "band": {}, "fade": {}}}
     ret = pd.DataFrame({"BTC": [-0.10, 0.0, 0.0], "JELLY": [0.0, 0.0, 0.0]})
