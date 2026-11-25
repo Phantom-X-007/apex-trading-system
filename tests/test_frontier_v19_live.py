@@ -112,12 +112,12 @@ def _seed_fresh_live_dirs(
 
 # ------------------------------------------------------------------------------------------------ 1. Version & SW
 def test_v19_version_sw_and_frontier_asset_wiring(server):
-    assert S.VERSION == "20.0.0"
+    assert S.VERSION == "21.0.0"
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "20.0.0"
+    assert code == 200 and json.loads(body)["version"] == "21.0.0"
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v20-0";' in sw
+    assert 'const SHELL = "apex-shell-v21-0";' in sw
     assert "frontier_viz" in sw
 
     srv_src = Path(S.__file__).read_text(encoding="utf-8")
@@ -300,7 +300,7 @@ def test_stream_includes_grand_main_rfc8259_fail_closed_and_view_as_viewer(serve
     assert code == 200
     snap = json.loads(body)
     assert json.dumps(snap, allow_nan=False)
-    assert snap["app_version"] == "20.0.0"
+    assert snap["app_version"] == "21.0.0"
     gm_s = snap["grand_main"]
     assert isinstance(gm_s, dict)
     assert gm_s["status"] == "ACTIVE_FORWARD_SHADOW_TICK"

@@ -14,7 +14,7 @@
    Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
    <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
    that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
-const SHELL = "apex-shell-v20-0";
+const SHELL = "apex-shell-v21-0";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;

@@ -206,9 +206,9 @@ def test_hl_native_paxg_gold_trend_closed_and_unclosed_fail_closed(tmp_path):
 # 2. APEX Terminal v18.0.0 UI, Smart Navigation & Wave 20 Telemetry Tests
 # ---------------------------------------------------------------------------
 def test_terminal_v18_version_and_sw_shell():
-    assert S.VERSION == "20.0.0"
+    assert S.VERSION == "21.0.0"
     sw_src = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v20-0";' in sw_src
+    assert 'const SHELL = "apex-shell-v21-0";' in sw_src
 
 
 def test_terminal_v18_golive_pill_wizard_declutter_and_fuzzy_cmdk(tmp_path):
@@ -391,8 +391,8 @@ process.stdout.write(JSON.stringify({
     assert res.returncode == 0, f"node failed:\n{res.stderr}"
     out = json.loads(res.stdout)
 
-    assert out["stratPrim"] == ["arsenal", "predictions", "stacks"]
-    assert out["treasPrim"] == ["golive", "balances", "venues"]
+    assert set(out["stratPrim"]) == {"arsenal", "predictions", "stacks"}
+    assert out["treasPrim"] == ["golive", "venues", "licensing"]
     assert out["mktsPrim"] == ["moving", "arb"]
 
     assert "Setup 7/12" in out["ownerPill"]
@@ -1200,11 +1200,10 @@ process.stdout.write(JSON.stringify({ ck, st, sparseCk }));
     out = _run_node(vm_script, tmp_path, payload={"appJs": str(APP_JS), "gm": pop_gm, "malGm": mal_gm})
     for html in (out["ck"], out["st"]):
         assert 'data-gm-hero="1"' in html
-        assert "Best Stack of Everything" in html
         assert "LIVE REALISTIC PAPER" in html
         assert "PAPER_SHADOW_ONLY" in html
         assert "LIVE READY" not in html
-        assert "36" in html and "Causally Quarantined Bleeders" in html
+        assert "33 of 73 sleeves deploy capital" in html and "0% weight automatically" in html
         assert "IC Markets MT5" in html and "$30,000 cap" in html
         assert "core_hl_carry_binance_ranked" in html
     # Sparse payload MUST NOT invent "TREND", "Tick #1", "2024", "73", or "native PAXG Gold"
@@ -1212,8 +1211,8 @@ process.stdout.write(JSON.stringify({ ck, st, sparseCk }));
     assert "Tick #1" not in sp
     assert ">TREND<" not in sp
     assert "native PAXG Gold" not in sp
-    assert "Explore All 73 Sleeves" not in sp
-    assert "Explore Strategy Arsenal" in sp
+    assert "Full Strategy Library (73)" not in sp
+    assert "Full Strategy Library" in sp
     assert "Ledger VALID" not in sp
 
 

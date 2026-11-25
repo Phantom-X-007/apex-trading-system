@@ -144,6 +144,37 @@
     }),
   });
 
+  /* Internal APEX Ember palette (matches locked default wow_skin.css while preserving THEME_PRESETS 4-key contract). */
+  const EMBER_PRESET = Object.freeze({
+    id: "apex-ember",
+    bg: "#07080a",
+    card: "#101319",
+    raise: "#151923",
+    hover: "#1c2230",
+    line: "#222938",
+    line2: "#181d28",
+    edge: "#2c3547",
+    text: "#f4f5f7",
+    text2: "#d8dee9",
+    soft: "#9ca3b0",
+    muted: "#7e8796",
+    acid: "#ff6a2b",
+    acid2: "#ff9b6b",
+    accent: "#ff6a2b",
+    up: "#34d399",
+    down: "#fb7185",
+    warn: "#ffc65c",
+    info: "#7dd3fc",
+    danger: "#ff5c72",
+    amber: "#ffb224",
+    halt: "#c084fc",
+    okBg: "#0d2a20",
+    warnBg: "#2e220c",
+    badBg: "#2e1017",
+    infoBg: "#0e2238",
+    mutedBg: "#171c26",
+  });
+
   const CANVAS_CTRLS = new WeakMap();
 
   /* ------------------------------------------------------------------ 1. Pure Security & Theme Helpers */
@@ -237,10 +268,13 @@
 
   function resolveTheme(el, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
-    const presetKey = typeof o.theme === "string" && Object.prototype.hasOwnProperty.call(THEME_PRESETS, o.theme)
-      ? o.theme
-      : "obsidian-acid";
-    const t = Object.assign({}, THEME_PRESETS[presetKey], {
+    const requested = typeof o.theme === "string" ? o.theme.trim().toLowerCase() : "";
+    const basePreset = requested === "apex-ember"
+      ? EMBER_PRESET
+      : (Object.prototype.hasOwnProperty.call(THEME_PRESETS, requested)
+          ? THEME_PRESETS[requested]
+          : THEME_PRESETS["obsidian-acid"]);
+    const t = Object.assign({}, basePreset, {
       fontSans: FONTS.sans,
       fontNum: FONTS.num,
       fontMono: FONTS.mono,
@@ -342,9 +376,10 @@
         rectH = 0;
       }
     }
+    const parentW = canvas.parentElement ? toFinite(canvas.parentElement.clientWidth, 0) : 0;
     const width = Math.max(
       280,
-      Math.round(toFinite(o.width, rectW || toFinite(canvas.clientWidth, 0) || toFinite(canvas.width, 0) || defaultW))
+      Math.round(toFinite(o.width, parentW || rectW || toFinite(canvas.clientWidth, 0) || toFinite(canvas.width, 0) || defaultW))
     );
     const height = Math.max(
       200,
@@ -516,7 +551,7 @@
   function renderPnlWaterfall(canvas, waterfall, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const T = resolveTheme(canvas, o);
-    const model = normalizeWaterfall(waterfall);
+    let model = normalizeWaterfall(waterfall);
     const setup = canvas ? setupCanvas(canvas, o, 800, 360) : null;
 
     let hoverIndex = typeof o.hoverIndex === "number" ? o.hoverIndex : -1;
@@ -546,20 +581,6 @@
       const plotW = Math.max(120, W - padL - padR);
       const plotH = Math.max(90, H - padT - padB);
 
-      ctx.fillStyle = T.text;
-      ctx.font = "700 13px " + T.fontNum;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText("PNL ATTRIBUTION WATERFALL", 18, 22);
-
-      ctx.fillStyle = model.netPnl >= 0 ? T.up : T.down;
-      ctx.font = "700 12px " + T.fontMono;
-      ctx.fillText(
-        fmtUsd(model.netPnl, true) + " (" + fmtBp(model.netBp, true) + ") · " + model.periodLabel,
-        18,
-        41
-      );
-
       /* Reconciliation seal badge (top-right) */
       const sealText = model.reconciliationBadge;
       ctx.font = "700 11px " + T.fontMono;
@@ -568,6 +589,22 @@
       const sealH = 26;
       const sealX = W - padR - sealW;
       const sealY = 14;
+
+      ctx.fillStyle = T.text;
+      ctx.font = "700 13px " + T.fontNum;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText("PNL ATTRIBUTION WATERFALL", 18, 22);
+
+      ctx.fillStyle = model.netPnl >= 0 ? T.up : T.down;
+      ctx.font = "700 11.5px " + T.fontMono;
+      const rawSub = fmtUsd(model.netPnl, true) + " (" + fmtBp(model.netBp, true) + ") · " + model.periodLabel;
+      const maxSubW = Math.max(120, sealX - 28);
+      const estCharW = 6.9;
+      const maxSubChars = Math.max(18, Math.floor(maxSubW / estCharW));
+      const cleanSub = rawSub.length > maxSubChars ? (rawSub.slice(0, maxSubChars - 1) + "…") : rawSub;
+      ctx.fillText(cleanSub, 18, 41);
+
       fillRoundedRect(
         ctx,
         sealX,
@@ -729,11 +766,19 @@
           ctx.stroke();
         }
 
-        /* Value ($ + bp) callout labels */
+        /* Value ($ + bp) callout labels (compact integer rounding on narrow slots so labels never kiss) */
+        const tightSlot = slotW < 58;
+        const fmtBarUsd = function (v, signed) {
+          if (tightSlot && Math.abs(v) < 1000) {
+            const sign = signed ? (v > 0 ? "+" : v < 0 ? "-" : "") : (v < 0 ? "-" : "");
+            return sign + "$" + Math.round(Math.abs(v));
+          }
+          return fmtUsdCompact(v, signed);
+        };
         const usdTxt = (b.kind === "anchor" || b.kind === "total")
-          ? fmtUsdCompact(b.usd, false)
-          : fmtUsdCompact(b.usd, true);
-        const bpTxt = b.kind === "anchor" ? "BASE" : fmtBp(b.bp, true);
+          ? fmtBarUsd(b.usd, false)
+          : fmtBarUsd(b.usd, true);
+        const bpTxt = b.kind === "anchor" ? "BASE" : (tightSlot ? (b.bp >= 0 ? "+" : "") + Math.round(b.bp) + "bp" : fmtBp(b.bp, true));
         const labelAbove = b.kind !== "negative";
         const yPrimary = labelAbove
           ? Math.max(padT + 8, b.y - 18)
@@ -856,12 +901,18 @@
     draw();
 
     const ctrl = {
-      model: model,
+      get model() { return model; },
       get bars() { return barRects.slice(); },
       get hoverIndex() { return hoverIndex; },
-      reconciliationBadge: model.reconciliationBadge,
+      get reconciliationBadge() { return model.reconciliationBadge; },
       hitTest: hitTest,
       setHoverIndex: setHoverIndex,
+      update: function (nextWaterfall) {
+        if (nextWaterfall && typeof nextWaterfall === "object") {
+          model = normalizeWaterfall(nextWaterfall);
+        }
+        draw();
+      },
       redraw: draw,
       destroy: function () {
         if (canvas && typeof canvas.removeEventListener === "function") {
@@ -959,7 +1010,7 @@
     const o = opts && typeof opts === "object" ? opts : {};
     const T = resolveTheme(canvas, o);
     const orientation = o.orientation === "horizontal" ? "horizontal" : "vertical";
-    const model = normalizeClusters(clusters);
+    let model = normalizeClusters(clusters);
     const setup = canvas ? setupCanvas(canvas, o, 760, orientation === "vertical" ? 380 : 320) : null;
 
     let hoverIndex = typeof o.hoverIndex === "number" ? o.hoverIndex : -1;
@@ -1010,8 +1061,11 @@
 
       if (orientation === "vertical") {
         /* Vertical institutional price ladder: Shorts stacked above Mark, Longs stacked below Mark */
-        const padL = 104;
-        const padR = 112;
+        const markLabel = "MARK " + fmtPx(model.markPrice);
+        ctx.font = "700 10px " + T.fontMono;
+        const markW = typeof ctx.measureText === "function" ? ctx.measureText(markLabel).width : markLabel.length * 6.5;
+        const padL = Math.max(114, Math.ceil(markW + 30));
+        const padR = 116;
         const padT = 62;
         const padB = 56;
         const plotW = Math.max(120, W - padL - padR);
@@ -1137,7 +1191,6 @@
         ctx.fill();
         ctx.restore();
 
-        const markLabel = "MARK " + fmtPx(model.markPrice);
         fillRoundedRect(ctx, 10, markY - 12, padL - 18, 24, 6, T.raise, T.accent, 1.2);
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
@@ -1362,12 +1415,18 @@
     draw();
 
     const ctrl = {
-      model: model,
+      get model() { return model; },
       orientation: orientation,
       get bars() { return barRects.slice(); },
       get hoverIndex() { return hoverIndex; },
       hitTest: hitTest,
       setHoverIndex: setHoverIndex,
+      update: function (nextClusters) {
+        if (nextClusters && typeof nextClusters === "object") {
+          model = normalizeClusters(nextClusters);
+        }
+        draw();
+      },
       redraw: draw,
       destroy: function () {
         if (canvas && typeof canvas.removeEventListener === "function") {

@@ -225,15 +225,19 @@ def _seed_v20_state(base: Path) -> Path:
 
 # ------------------------------------------------------------------------------------------------ 1. Version & Shell
 def test_v20_version_shell_and_assets():
-    assert S.VERSION == "20.0.0"
-    assert S.SHELL == "apex-shell-v20-0"
-    assert ST._app_version() == "20.0.0"
+    assert S.VERSION == "21.0.0"
+    assert S.SHELL == "apex-shell-v21-0"
+    assert ST._app_version() == "21.0.0"
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v20-0";' in sw
+    assert 'const SHELL = "apex-shell-v21-0";' in sw
     fv = FRONTIER_JS.read_text(encoding="utf-8")
-    assert 'version: "20.0.0"' in fv
+    assert 'version: "21.0.0"' in fv
     assert "mountTotalSystem12PillarChart" in fv
     assert "mountFlashloanMevPanel" in fv
+    assert "mountCapitalInMotionCanvas" in fv
+    assert "mountIndependentStacksBoard" in fv
+    assert "mountTopographicFrontierCanvas" in fv
+    assert "mountEdgeCaseRadarAndOscilloscope" in fv
 
 
 # ------------------------------------------------------------------------------------------------ 2. 4-Mode Real Compute & Cache
@@ -485,7 +489,7 @@ sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 vm.runInNewContext(fvCode, sandbox);
 const AF = sandbox.window.ApexFrontier;
-if (AF.version !== "20.0.0") throw new Error("Expected version 20.0.0, got " + AF.version);
+if (AF.version !== "21.0.0") throw new Error("Expected version 21.0.0, got " + AF.version);
 
 // 1. Capital Allocator recalculation across modes & profiles
 const allocEl = makeHost();
@@ -658,7 +662,6 @@ process.stdout.write(JSON.stringify(out));
         "Grand Main Paper Book",
         "12-Pillar Total System",
         "6-Vector Flashloans &amp; MEV",
-        "Live HL Testnet (stack_core)",
         "HIP-3 Twin Arb (twin_exec)",
         "HL Outcomes (0bp)",
         "Whale Exit",
