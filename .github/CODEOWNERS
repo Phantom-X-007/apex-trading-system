@@ -1,0 +1,25 @@
+# APEX Code Owners — Launch-Critical Execution, Smart Contracts, Live Money Path & CI
+# Any PR touching these paths requires explicit owner review from @Phantom-X-007.
+
+/contracts/                                     @Phantom-X-007
+/mev_bot/                                       @Phantom-X-007
+/.github/                                       @Phantom-X-007
+/apex/live/                                     @Phantom-X-007
+/apex/desk/execution.py                         @Phantom-X-007
+/apex/risk_guardrails.py                        @Phantom-X-007
+/apex/ratelimit.py                              @Phantom-X-007
+/apex/fsutil.py                                 @Phantom-X-007
+/apex/fund/ledger.py                            @Phantom-X-007
+/apex/fund/ledger_verify.py                     @Phantom-X-007
+/apex/fund/onchain_mev_scanner.py               @Phantom-X-007
+/apex/fund/hyperlend_liquidation_indexer.py     @Phantom-X-007
+/apex/fund/cross_venue_funding_arb_engine.py    @Phantom-X-007
+/apex/fund/solana_jito_bubloo_extractor.py      @Phantom-X-007
+/apex/fund/bubblemap_cluster_alpha.py           @Phantom-X-007
+/apex/fund/max_profit_live_blueprint.py         @Phantom-X-007
+/apex/fund/multi_venue_router.py                @Phantom-X-007
+/apex/fund/live_edge_paper_trader.py            @Phantom-X-007
+/apex/fund/master_all_stacks_executor.py        @Phantom-X-007
+/apex/app/server.py                             @Phantom-X-007
+/apex/app/controls.py                           @Phantom-X-007
+/apex/app/licensing.py                          @Phantom-X-007
