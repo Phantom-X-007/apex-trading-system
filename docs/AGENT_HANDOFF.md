@@ -52,3 +52,32 @@
 - **Left out (other owners / Lane B):** `server.py`, `controls.py`, `apex/live/stack_exec.py`, `runner_names.py`, `stress_committee.py`, `.github/*`, lane-guard + reachability tests, `keepalive.ps1`, `install_all_tasks.ps1`, `AGENTS.md` (Two-Lane text references the Lane B guard), `test_wave27` (needs `mev_bot/`), `mev_bot/`, `contracts/`, `Claude outputs/`, the allocation agreement docs.
 - **Verification (Windows, `-X specialize=0`):** branch 1 — 50 passed / 4 skipped (new + Wave 23–26), 37 passed (grand-main/feeds/v19); branch 2 — 81 files, 1,066 passed / 3 failed / 8 skipped; all 3 failures pre-existing at `e5f251f8` (`test_stream` word check; `test_m08` timing; `test_x_apex_view_as_viewer` cold-start timeout). `node --check` 15/15; security audit 7/7 PASS on both. Headless Chromium on `:8799` from the worktree (no `state/`): 18 page × viewport checks (owner + investor preview; 1280×800, 390×844) — 0 px overflow, 0 console/page errors.
 - **Lane B / follow-ups (not done):** `server.py` should import `version.py` and add the monthly-LP + `/api/pods/control` routes; `/api/mainnet` still sends `config.cap_usd` to view-only links (`for_viewer` has no scrub); `run_master_all_stacks.py --loop` calls `stack_exec.hourly(omni=True)`, which needs the Lane B `stack_omni` runner; first `/api/cockpit` call imports `apex/strategies/flashloan_master_engine.py`, whose module-level code runs ~18k allocations (24–50 s); `moneyBanner()` still says "Paper & Testnet active" as fixed text; `war_room_data.build_pnl_waterfall` defaults to a sample model (now labelled in the UI); the LP statement's print button uses an inline `onclick` that a strict CSP blocks.
+
+---
+
+## 2026-11-25 (Claude Opus 5.5, owner-delegated lead): audit → PR stack landed; MEV kit v2 ready behind owner consent
+
+- **Landed on `feat/agent-desk` (all Fast Gate green):**
+  - #128: stress committee tests the cap you arm.
+  - #129: CI guardrails (rename bypass, label re-trigger, nightly cancel, full Lane B set + CODEOWNERS, wider reachability).
+  - #130: Waves 22–35 research engines, all `PAPER_SHADOW_ONLY`.
+  - #131: Control Center v21.1 + client-honesty fixes.
+  - #133: `stack_omni` testnet/paper runner + fail-closed sleeve fixes; never mainnet.
+  - #134: `server.py` v21 routes + full viewer strip.
+  - Every uncommitted file in the shared checkout is captured byte-for-byte in an "as authored" commit, except `scripts/install_all_tasks.ps1` (see below).
+- **Correction to the entry above:** "all 12 fast-gate suites 273/273 PASS" did not reproduce on `e5f251f8`. CI and local runs both failed `test_day_stop_fires_and_flattens` and `test_app_cache_roles::test_a_refused_link_clears_the_kept_copy`; #128 and #131 fixed them.
+- **Mainnet cap evidence** (quick committee, this PC's data): $30k supported, up to $100k defensible, and the day stop fails above about $153k on a full book. Live `config.json` cap_usd = 30000. Mainnet stays disarmed (no ARMED file; 0/21 OMS switches).
+- **PR #132 (draft, OWNER CONSENT REQUIRED):** MEV kit v2 on `mev/kit-v2-hardening`. Commit 1 is v1 byte-for-byte.
+  - v1 could not launch: the deploy needs 4.0–4.2M gas against a 3M block limit; HyperSwap pools call `hyperswapV3SwapCallback`, which v1 lacked; and the defaults ignored token decimals.
+  - v2 adds: cold owner/treasury + hot operator; authenticated callbacks; an all-token no-loss invariant; Morpho-first liquidations (Morpho Blue `0x68e37dE8d93d3496ae143F2E900490f6280C57cD`, 0-fee flash); 11 verified pools including 5 bp WHYPE/USDT0; triangular arbs; gas/nonce/breaker gates; big-blocks deploy; exact pins + lockfile; reseal (14 files + bytecode).
+  - Tests: 56 unit/adversarial; 5 live-node (`eth_call` + state overrides); fork V3/Algebra paths; Gemini review (1C/4H/6M) all fixed with tests. CI now compiles, checks the seal and runs the 56 tests.
+  - v2 bundle: `C:\Users\User\apex-wt\mev-kit-v2\state\releases\apex-mev-launch-v2.tar.gz`. The v1 bundle and the shared checkout's `mev_bot/` are untouched.
+- **Live dry run** (keeper v2 on real HyperEVM, 158 scans, 35 min): 0.30% pool pairs showed 0.3–6 bp spreads against a 56–60 bp fee hurdle (0 executable); 0 liquidatable (closest HF 1.111); public-RPC latency p50 8 s / p90 31 s, so **a private RPC is required**. 5 bp vs 30 bp WHYPE/USDT0 pools sat at 21–24 bp against a 35 bp hurdle.
+- **Open owner decisions:**
+  1. Merge #132; this replaces the sealed v1 kit.
+  2. Move the shared checkout onto `origin/feat/agent-desk`. It touches files the running UI server reads, so it is owner-gated; nothing would be lost (see the capture note above).
+  3. `install_all_tasks.ps1` is held back: it adds a 15-min `run_master_all_stacks` task while `keepalive.ps1` already runs that loop (two writers).
+  4. The `stack_omni` Grand Main overlay has never applied a tilt (key `latest_target_weights` vs writer `target_weights`). Turning it on adds testnet risk.
+  5. GitHub rulesets: the required check is exactly `Fast Gate (Security, JS, Live & UI)`. A code-owner rule cannot be satisfied while PRs are authored by the only code owner.
+  6. Cut `chassis_lab`'s top-level `throne_lab` import (research loaded on mainnet full passes).
+- **Launch needs from the owner:** cold owner + treasury addresses; a fresh hot deployer funded with $50–100 HYPE and activated on HyperCore; a private HyperEVM RPC/WS; a Tokyo VPS. Then `APEX_DEPLOY_ARMED=1 npm run deploy:live`, followed by `APEX_MEV_LIVE_ARMED=1` (`mev_bot/README_DEPLOY.md`).
