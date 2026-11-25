@@ -28,6 +28,7 @@ from apex import security_audit as SA
 from apex.app import apex2_data as A2
 from apex.app import remote as R
 from apex.app import server as S
+from apex.app import version as V
 from tests.test_app import TOKEN, _req, root, server  # noqa: F401  (fixtures)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -150,7 +151,7 @@ def test_finding12_hyperliquid_bin_rate_uses_bin_interval_h(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ 2. Version, static assets, and service worker v16
 def test_sprint13_version_static_assets_and_sw(server):
-    maj, mn = S.VERSION.split(".")[:2]
+    maj, mn = V.VERSION.split(".")[:2]          # the static shell follows apex/app/version.py
     assert int(maj) >= 19
     code, body, _ = _req(server, "/api/ping")
     assert code == 200 and json.loads(body)["version"] == S.VERSION
@@ -373,7 +374,7 @@ def test_sprint13_full_wow_ui_integration_in_node_vm(tmp_path):
         assert all(out["globals"].values()), out["globals"]
         assert "wow-ticker-bar" in out["tickerHtml"]
         rd = out["rendered"]
-        assert "pw-ws-bar" in rd["home_overview"]
+        assert "pw-ws-bar" in rd["home_cockpit"]          # v21: the workspace bar moved from Home › Overview to the Cockpit tab
         assert "cockpit-brief" in rd["home_overview"]
         assert 'id="ck-constellation"' in rd["home_cockpit"]
         assert 'id="ck-risk-dial"' in rd["home_cockpit"]
@@ -382,7 +383,9 @@ def test_sprint13_full_wow_ui_integration_in_node_vm(tmp_path):
         assert 'id="wr-waterfall"' in rd["risk_warroom"]
         assert 'id="wr-liq-magnet"' in rd["risk_warroom"]
         assert "/reports/ddq.html" in rd["risk_warroom"]
-        assert "/reports/ddq.html" in rd["treasury_licensing"]
+        # v21 (Wave 31): Treasury › Licensing is the client suite, mounted by frontier_viz.js; its data room links the DDQ
+        assert 'data-v31-client-room="1"' in rd["treasury_licensing"]
+        assert "/reports/ddq.html" in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
         assert "wr-go-live-board" in rd["risk_warroom"]
         if role == "viewer":
             for k, html in rd.items():

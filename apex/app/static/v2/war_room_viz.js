@@ -144,6 +144,37 @@
     }),
   });
 
+  /* Internal APEX Ember palette (matches locked default wow_skin.css while preserving THEME_PRESETS 4-key contract). */
+  const EMBER_PRESET = Object.freeze({
+    id: "apex-ember",
+    bg: "#07080a",
+    card: "#101319",
+    raise: "#151923",
+    hover: "#1c2230",
+    line: "#222938",
+    line2: "#181d28",
+    edge: "#2c3547",
+    text: "#f4f5f7",
+    text2: "#d8dee9",
+    soft: "#9ca3b0",
+    muted: "#7e8796",
+    acid: "#ff6a2b",
+    acid2: "#ff9b6b",
+    accent: "#ff6a2b",
+    up: "#34d399",
+    down: "#fb7185",
+    warn: "#ffc65c",
+    info: "#7dd3fc",
+    danger: "#ff5c72",
+    amber: "#ffb224",
+    halt: "#c084fc",
+    okBg: "#0d2a20",
+    warnBg: "#2e220c",
+    badBg: "#2e1017",
+    infoBg: "#0e2238",
+    mutedBg: "#171c26",
+  });
+
   const CANVAS_CTRLS = new WeakMap();
 
   /* ------------------------------------------------------------------ 1. Pure Security & Theme Helpers */
@@ -237,10 +268,13 @@
 
   function resolveTheme(el, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
-    const presetKey = typeof o.theme === "string" && Object.prototype.hasOwnProperty.call(THEME_PRESETS, o.theme)
-      ? o.theme
-      : "obsidian-acid";
-    const t = Object.assign({}, THEME_PRESETS[presetKey], {
+    const requested = typeof o.theme === "string" ? o.theme.trim().toLowerCase() : "";
+    const basePreset = requested === "apex-ember"
+      ? EMBER_PRESET
+      : (Object.prototype.hasOwnProperty.call(THEME_PRESETS, requested)
+          ? THEME_PRESETS[requested]
+          : THEME_PRESETS["obsidian-acid"]);
+    const t = Object.assign({}, basePreset, {
       fontSans: FONTS.sans,
       fontNum: FONTS.num,
       fontMono: FONTS.mono,
@@ -342,9 +376,10 @@
         rectH = 0;
       }
     }
+    const parentW = canvas.parentElement ? toFinite(canvas.parentElement.clientWidth, 0) : 0;
     const width = Math.max(
       280,
-      Math.round(toFinite(o.width, rectW || toFinite(canvas.clientWidth, 0) || toFinite(canvas.width, 0) || defaultW))
+      Math.round(toFinite(o.width, parentW || rectW || toFinite(canvas.clientWidth, 0) || toFinite(canvas.width, 0) || defaultW))
     );
     const height = Math.max(
       200,
@@ -436,6 +471,8 @@
 
   function normalizeWaterfall(raw) {
     const d = raw && typeof raw === "object" ? raw : {};
+    const hasData = Number.isFinite(toFinite(d.start_equity, NaN));            // nothing reported: the chart keeps its scale, the seal claims nothing
+    const isSample = d.source === "sample_institutional_model";               // war_room_data's built-in illustration, not a ledger result
     const startEq = toFinite(d.start_equity, 100000);
     const safeStart = startEq > 0 ? startEq : 100000;
 
@@ -480,7 +517,7 @@
       ? toFinite(d.residual_usd, endEq - impliedEnd)
       : (endEq - impliedEnd);
     const residual = Math.abs(rawResidual) < 1e-6 ? 0 : rawResidual;
-    const reconciled = Math.abs(residual) < 1e-6 && Math.abs(endEq - impliedEnd) < 1e-4;
+    const reconciled = hasData && !isSample && Math.abs(residual) < 1e-6 && Math.abs(endEq - impliedEnd) < 1e-4;
     const netPnl = endEq - safeStart;
     const netBp = (netPnl / safeStart) * 10000;
 
@@ -495,9 +532,13 @@
       cumAfter: endEq,
     });
 
-    const badge = reconciled
-      ? "0.00 Residual Verified"
-      : ("Residual " + fmtUsd(residual, true));
+    const badge = !hasData
+      ? "Attribution not reported"
+      : isSample
+        ? "Sample model · not a result"
+        : reconciled
+          ? "0.00 Residual Verified"
+          : ("Residual " + fmtUsd(residual, true));
 
     return {
       startEquity: safeStart,
@@ -506,6 +547,8 @@
       netBp: netBp,
       residualUsd: residual,
       reconciled: reconciled,
+      hasData: hasData,
+      isSample: isSample,
       reconciliationBadge: badge,
       periodLabel: String(d.period_label || "PnL Attribution Bridge"),
       plainEnglish: String(d.plain_english || ""),
@@ -516,7 +559,7 @@
   function renderPnlWaterfall(canvas, waterfall, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const T = resolveTheme(canvas, o);
-    const model = normalizeWaterfall(waterfall);
+    let model = normalizeWaterfall(waterfall);
     const setup = canvas ? setupCanvas(canvas, o, 800, 360) : null;
 
     let hoverIndex = typeof o.hoverIndex === "number" ? o.hoverIndex : -1;
@@ -546,20 +589,6 @@
       const plotW = Math.max(120, W - padL - padR);
       const plotH = Math.max(90, H - padT - padB);
 
-      ctx.fillStyle = T.text;
-      ctx.font = "700 13px " + T.fontNum;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText("PNL ATTRIBUTION WATERFALL", 18, 22);
-
-      ctx.fillStyle = model.netPnl >= 0 ? T.up : T.down;
-      ctx.font = "700 12px " + T.fontMono;
-      ctx.fillText(
-        fmtUsd(model.netPnl, true) + " (" + fmtBp(model.netBp, true) + ") · " + model.periodLabel,
-        18,
-        41
-      );
-
       /* Reconciliation seal badge (top-right) */
       const sealText = model.reconciliationBadge;
       ctx.font = "700 11px " + T.fontMono;
@@ -568,6 +597,22 @@
       const sealH = 26;
       const sealX = W - padR - sealW;
       const sealY = 14;
+
+      ctx.fillStyle = T.text;
+      ctx.font = "700 13px " + T.fontNum;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText("PNL ATTRIBUTION WATERFALL", 18, 22);
+
+      ctx.fillStyle = model.netPnl >= 0 ? T.up : T.down;
+      ctx.font = "700 11.5px " + T.fontMono;
+      const rawSub = fmtUsd(model.netPnl, true) + " (" + fmtBp(model.netBp, true) + ") · " + model.periodLabel;
+      const maxSubW = Math.max(120, sealX - 28);
+      const estCharW = 6.9;
+      const maxSubChars = Math.max(18, Math.floor(maxSubW / estCharW));
+      const cleanSub = rawSub.length > maxSubChars ? (rawSub.slice(0, maxSubChars - 1) + "…") : rawSub;
+      ctx.fillText(cleanSub, 18, 41);
+
       fillRoundedRect(
         ctx,
         sealX,
@@ -729,11 +774,19 @@
           ctx.stroke();
         }
 
-        /* Value ($ + bp) callout labels */
+        /* Value ($ + bp) callout labels (compact integer rounding on narrow slots so labels never kiss) */
+        const tightSlot = slotW < 58;
+        const fmtBarUsd = function (v, signed) {
+          if (tightSlot && Math.abs(v) < 1000) {
+            const sign = signed ? (v > 0 ? "+" : v < 0 ? "-" : "") : (v < 0 ? "-" : "");
+            return sign + "$" + Math.round(Math.abs(v));
+          }
+          return fmtUsdCompact(v, signed);
+        };
         const usdTxt = (b.kind === "anchor" || b.kind === "total")
-          ? fmtUsdCompact(b.usd, false)
-          : fmtUsdCompact(b.usd, true);
-        const bpTxt = b.kind === "anchor" ? "BASE" : fmtBp(b.bp, true);
+          ? fmtBarUsd(b.usd, false)
+          : fmtBarUsd(b.usd, true);
+        const bpTxt = b.kind === "anchor" ? "BASE" : (tightSlot ? (b.bp >= 0 ? "+" : "") + Math.round(b.bp) + "bp" : fmtBp(b.bp, true));
         const labelAbove = b.kind !== "negative";
         const yPrimary = labelAbove
           ? Math.max(padT + 8, b.y - 18)
@@ -856,12 +909,18 @@
     draw();
 
     const ctrl = {
-      model: model,
+      get model() { return model; },
       get bars() { return barRects.slice(); },
       get hoverIndex() { return hoverIndex; },
-      reconciliationBadge: model.reconciliationBadge,
+      get reconciliationBadge() { return model.reconciliationBadge; },
       hitTest: hitTest,
       setHoverIndex: setHoverIndex,
+      update: function (nextWaterfall) {
+        if (nextWaterfall && typeof nextWaterfall === "object") {
+          model = normalizeWaterfall(nextWaterfall);
+        }
+        draw();
+      },
       redraw: draw,
       destroy: function () {
         if (canvas && typeof canvas.removeEventListener === "function") {
@@ -959,7 +1018,7 @@
     const o = opts && typeof opts === "object" ? opts : {};
     const T = resolveTheme(canvas, o);
     const orientation = o.orientation === "horizontal" ? "horizontal" : "vertical";
-    const model = normalizeClusters(clusters);
+    let model = normalizeClusters(clusters);
     const setup = canvas ? setupCanvas(canvas, o, 760, orientation === "vertical" ? 380 : 320) : null;
 
     let hoverIndex = typeof o.hoverIndex === "number" ? o.hoverIndex : -1;
@@ -1010,8 +1069,11 @@
 
       if (orientation === "vertical") {
         /* Vertical institutional price ladder: Shorts stacked above Mark, Longs stacked below Mark */
-        const padL = 104;
-        const padR = 112;
+        const markLabel = "MARK " + fmtPx(model.markPrice);
+        ctx.font = "700 10px " + T.fontMono;
+        const markW = typeof ctx.measureText === "function" ? ctx.measureText(markLabel).width : markLabel.length * 6.5;
+        const padL = Math.max(114, Math.ceil(markW + 30));
+        const padR = 116;
         const padT = 62;
         const padB = 56;
         const plotW = Math.max(120, W - padL - padR);
@@ -1137,7 +1199,6 @@
         ctx.fill();
         ctx.restore();
 
-        const markLabel = "MARK " + fmtPx(model.markPrice);
         fillRoundedRect(ctx, 10, markY - 12, padL - 18, 24, 6, T.raise, T.accent, 1.2);
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
@@ -1362,12 +1423,18 @@
     draw();
 
     const ctrl = {
-      model: model,
+      get model() { return model; },
       orientation: orientation,
       get bars() { return barRects.slice(); },
       get hoverIndex() { return hoverIndex; },
       hitTest: hitTest,
       setHoverIndex: setHoverIndex,
+      update: function (nextClusters) {
+        if (nextClusters && typeof nextClusters === "object") {
+          model = normalizeClusters(nextClusters);
+        }
+        draw();
+      },
       redraw: draw,
       destroy: function () {
         if (canvas && typeof canvas.removeEventListener === "function") {
@@ -1391,16 +1458,19 @@
     const round2 = String(c.round2_status || "COMPLETE").toUpperCase();
     const vetoTriggered = Boolean(c.veto_triggered) || toFinite(c.veto_count, 0) > 0;
     const vetoCount = Math.max(0, Math.round(toFinite(c.veto_count, 0)));
-    const outcome = vetoTriggered ? "VETO_REJECT" : String(c.outcome || "UNANIMOUS_PASS");
+    const outcome = vetoTriggered ? "VETO_REJECT" : String(c.outcome || "NOT_REPORTED");   // no council record: no verdict claimed
     const consensusPct = clamp(toFinite(c.consensus_score_pct, 0), 0, 100);
 
     const tallies = c.audit_tallies && typeof c.audit_tallies === "object" ? c.audit_tallies : {};
-    const oms = tallies.oms && typeof tallies.oms === "object" ? tallies.oms : { closed: 12, total: 12, label: "OMS Findings Closed" };
-    const term = tallies.terminal && typeof tallies.terminal === "object" ? tallies.terminal : { closed: 6, total: 6, label: "Terminal Findings Closed" };
-    const omsClosed = Math.max(0, Math.round(toFinite(oms.closed, 0)));
-    const omsTotal = Math.max(omsClosed, Math.round(toFinite(oms.total, 1)), 1);
-    const termClosed = Math.max(0, Math.round(toFinite(term.closed, 0)));
-    const termTotal = Math.max(termClosed, Math.round(toFinite(term.total, 1)), 1);
+    const oms = tallies.oms && typeof tallies.oms === "object" ? tallies.oms : null;       // tallies only from the council record
+    const term = tallies.terminal && typeof tallies.terminal === "object" ? tallies.terminal : null;
+    const tallyPill = function (t, kind, label) {
+      if (!t || !Number.isFinite(toFinite(t.closed, NaN)) || !Number.isFinite(toFinite(t.total, NaN))) {
+        return '<span class="pill" data-war-room="' + kind + '">' + escapeHtml(label) + ': not reported</span>';
+      }
+      const cl = Math.max(0, Math.round(toFinite(t.closed, 0))), tot = Math.max(cl, Math.round(toFinite(t.total, 0)));
+      return '<span class="pill ' + (cl === tot ? "ok" : "warn") + '" data-war-room="' + kind + '">' + ICONS.check + ' ' + cl + '/' + tot + ' ' + escapeHtml(t.label || label) + '</span>';
+    };
 
     const quorumObj = c.quorum && typeof c.quorum === "object" ? c.quorum : {};
     const qPresent = Math.max(0, Math.round(toFinite(quorumObj.present, providers.length)));
@@ -1515,8 +1585,8 @@
         /* Cross-Model Audit Resolution Tally */
         '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:10px;background:var(--raise,' + T.raise + ');border:1px solid var(--line,' + T.line + ');">' +
           '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
-            '<span class="pill ok" data-war-room="oms-tally">' + ICONS.check + ' ' + omsClosed + '/' + omsTotal + ' ' + escapeHtml(oms.label || "OMS Findings Closed") + '</span>' +
-            '<span class="pill ok" data-war-room="terminal-tally">' + ICONS.check + ' ' + termClosed + '/' + termTotal + ' ' + escapeHtml(term.label || "Terminal Findings Closed") + '</span>' +
+            tallyPill(oms, "oms-tally", "OMS Findings Closed") +
+            tallyPill(term, "terminal-tally", "Terminal Findings Closed") +
           '</div>' +
           '<span style="font-size:11.5px;color:var(--muted,' + T.muted + ');">' + complianceNote + '</span>' +
         '</div>' +
@@ -1561,7 +1631,7 @@
       };
     });
 
-    const totalGates = normalizedGates.length || 10;
+    const totalGates = normalizedGates.length;
     const computedScore = normalizedGates.length
       ? (100 * (passCount + warnCount * 0.5)) / normalizedGates.length
       : toFinite(r.readiness_score_pct, 0);

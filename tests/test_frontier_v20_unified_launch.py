@@ -26,6 +26,7 @@ from apex.app import apex2_data as A2
 from apex.app import data as D
 from apex.app import server as S
 from apex.app import stream as ST
+from apex.app import version as V
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 V2_DIR = REPO_ROOT / "apex" / "app" / "static" / "v2"
@@ -225,15 +226,19 @@ def _seed_v20_state(base: Path) -> Path:
 
 # ------------------------------------------------------------------------------------------------ 1. Version & Shell
 def test_v20_version_shell_and_assets():
-    assert S.VERSION == "20.0.0"
-    assert S.SHELL == "apex-shell-v20-0"
-    assert ST._app_version() == "20.0.0"
+    assert V.VERSION == "21.1.0"
+    assert V.SHELL == "apex-shell-v21-1"
+    assert ST._app_version() == S.VERSION      # the stream reports the version the server runs
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v20-0";' in sw
+    assert f'const SHELL = "{V.SHELL}";' in sw
     fv = FRONTIER_JS.read_text(encoding="utf-8")
-    assert 'version: "20.0.0"' in fv
+    assert f'version: "{V.VERSION}"' in fv
     assert "mountTotalSystem12PillarChart" in fv
     assert "mountFlashloanMevPanel" in fv
+    assert "mountCapitalInMotionCanvas" in fv
+    assert "mountIndependentStacksBoard" in fv
+    assert "mountTopographicFrontierCanvas" in fv
+    assert "mountEdgeCaseRadarAndOscilloscope" in fv
 
 
 # ------------------------------------------------------------------------------------------------ 2. 4-Mode Real Compute & Cache
@@ -485,7 +490,7 @@ sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 vm.runInNewContext(fvCode, sandbox);
 const AF = sandbox.window.ApexFrontier;
-if (AF.version !== "20.0.0") throw new Error("Expected version 20.0.0, got " + AF.version);
+if (AF.version !== "21.1.0") throw new Error("Expected version 21.1.0, got " + AF.version);
 
 // 1. Capital Allocator recalculation across modes & profiles
 const allocEl = makeHost();
@@ -519,7 +524,7 @@ process.stdout.write(JSON.stringify({ st1, st2, st3, allocHtml, t12Html, picked,
 """
     gm_file = tmp_path / "gm.json"
     gm_file.write_text(gm_json, encoding="utf-8")
-    res = subprocess.run(["node", "-e", node_script, str(FRONTIER_JS), str(gm_file)], capture_output=True, text=True, check=True, timeout=20)
+    res = subprocess.run(["node", "-e", node_script, str(FRONTIER_JS), str(gm_file)], capture_output=True, text=True, encoding="utf-8", check=True, timeout=20)  # node writes UTF-8
     out = json.loads(res.stdout)
 
     # Allocator math verified across Real-PC -> MAX_PROP_50V -> $500k
@@ -640,7 +645,7 @@ const out = {
 };
 process.stdout.write(JSON.stringify(out));
 """
-    res = subprocess.run(["node", "-e", node_script, str(APP_JS), str(gm_file)], capture_output=True, text=True, check=True, timeout=20)
+    res = subprocess.run(["node", "-e", node_script, str(APP_JS), str(gm_file)], capture_output=True, text=True, encoding="utf-8", check=True, timeout=20)  # node writes UTF-8
     out = json.loads(res.stdout)
 
     # Owner Mode 1 (#/home/overview)
@@ -658,7 +663,6 @@ process.stdout.write(JSON.stringify(out));
         "Grand Main Paper Book",
         "12-Pillar Total System",
         "6-Vector Flashloans &amp; MEV",
-        "Live HL Testnet (stack_core)",
         "HIP-3 Twin Arb (twin_exec)",
         "HL Outcomes (0bp)",
         "Whale Exit",

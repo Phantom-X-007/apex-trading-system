@@ -510,9 +510,11 @@ def test_headless_canvas_waterfall_and_liquidation_magnet_bar(tmp_path):
     assert wf["styleW"] == "820px" and wf["styleH"] == "360px"
     assert wf["transforms"][0][:4] == [2, 0, 0, 2]
     assert wf["barCount"] == 9  # Start + 7 attribution drivers + End
-    assert wf["reconciliationBadge"] == "0.00 Residual Verified"
+    # an empty root gives war_room_data's built-in sample waterfall: the seal says so instead of "0.00 Residual Verified"
+    assert wf["reconciliationBadge"] == "Sample model · not a result"
     assert wf["hasDashedRails"] is True
-    assert any("0.00 Residual Verified" in t for t in wf["texts"])
+    assert any("Sample model · not a result" in t for t in wf["texts"])
+    assert not any("Residual Verified" in t for t in wf["texts"])
     assert any("bp" in t for t in wf["texts"])
     assert any("$" in t for t in wf["texts"])
     assert wf["hitIdx"] == 1

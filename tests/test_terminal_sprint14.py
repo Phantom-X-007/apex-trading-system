@@ -30,6 +30,7 @@ from apex import security_audit as SA
 from apex.app import apex2_data as A2
 from apex.app import remote as R
 from apex.app import server as S
+from apex.app import version as V
 from tests.test_app import TOKEN, _req, root, server  # noqa: F401  (fixtures)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +51,7 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP External") -> str
 
 
 def test_sprint14_version_assets_and_sw_v14(server):
-    maj, mn = S.VERSION.split(".")[:2]
+    maj, mn = V.VERSION.split(".")[:2]          # the static shell follows apex/app/version.py
     assert int(maj) >= 19
     assert "/api/admin/control-plane" in S.OWNER_ONLY
     code, body, _ = _req(server, "/api/ping")
@@ -206,9 +207,11 @@ def test_sprint14_desktop_mobile_and_admin_console_vm(tmp_path):
     owner = json.loads(ro.stdout)
     assert owner["hasAdminGlobal"] is True
     assert not any("admin" in k for k in owner["cachedKeys"]), owner["cachedKeys"]
-    assert "SUPER-ADMIN" in owner["railHtml"] and 'href="#/admin"' in owner["railHtml"]
+    # v21 regrouped the rail: Admin now sits under the owner-only INTERNAL OPS group (was SUPER-ADMIN)
+    assert "INTERNAL OPS" in owner["railHtml"] and 'href="#/admin"' in owner["railHtml"]
     assert 'href="#/admin"' in owner["tabbarHtml"]
-    assert "v14-exec-strip" in owner["homeHtml"] and "v14-ribbon" in owner["homeHtml"]
+    # v21 home: the money ribbon/exec strip gave way to the account bar + Capital in Motion hero
+    assert 'data-frontier-home="1"' in owner["homeHtml"]
     assert 'id="admin-console-host"' in owner["adminHtml"]
     assert "OWNER-ONLY CONTROL PLANE" in owner["mountedAdminHtml"]
     assert any("SUPER-ADMIN CONSOLE" in lbl for lbl in owner["cmdLabels"])
