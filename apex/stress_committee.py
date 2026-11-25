@@ -102,13 +102,15 @@ class BookSpec:
     fade: bool                   # builder legs (the weekend fade) can open on this account
 
 
-def books(builder: Optional[bool] = None) -> Dict[str, BookSpec]:
+def books(builder: Optional[bool] = None, mainnet_equity: Optional[float] = None) -> Dict[str, BookSpec]:
     """Every figure from the module that sets it live, so the committee tests what runs, not a copy of it. builder: the pilot's own
-    config.json "builder" switch where the PC has one (its default is on: the weekend legs then open on a unified account)."""
+    config.json "builder" switch where the PC has one (its default is on: the weekend legs then open on a unified account).
+    mainnet_equity defaults to the safe pilot cap in mn.DEFAULTS['cap_usd'] ($5k) rather than the $250k HARD_CAP_USD ceiling."""
+    mn_eq = float(mn.DEFAULTS["cap_usd"]) if mainnet_equity is None else float(mainnet_equity)
     return {"testnet": BookSpec("testnet", se.CORE_CARRY_MULT, se.LIMITS_MAX, se.MAX_DD, se.MAX_DAY_LOSS, se.PAPER_EQUITY, xs.STOP_PCT, None, True),
             "mainnet": BookSpec("mainnet", mn.MAINNET_CORE_CARRY_MULT,
                                 RiskLimits(max_gross=mn.MAX_GROSS, max_coin=mn.MAX_COIN, max_turnover=mn.MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h),
-                                float(mn.DEFAULTS["max_dd"]), float(mn.DEFAULTS["max_day"]), mn.HARD_CAP_USD, xs.STOP_PCT, xs.LEG_LOSS,
+                                float(mn.DEFAULTS["max_dd"]), float(mn.DEFAULTS["max_day"]), mn_eq, xs.STOP_PCT, xs.LEG_LOSS,
                                 bool(mn.DEFAULTS.get("builder")) if builder is None else bool(builder))}
 
 
