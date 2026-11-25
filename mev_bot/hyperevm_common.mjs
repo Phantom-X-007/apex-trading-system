@@ -23,6 +23,8 @@ export const TOKENS = {
   WHYPE: { address: "0x5555555555555555555555555555555555555555", decimals: 18, hlCoin: "HYPE" },
   UBTC: { address: "0x9FDBdA0A5e284c32744D2f17Ee5c74B284993463", decimals: 8, hlCoin: "BTC" },
   UETH: { address: "0xBe6727B535545C67d5cAa73dEa54865B92CF7907", decimals: 18, hlCoin: "ETH" },
+  // USD₮0, verified 2026-11-25 as the asset of the Felix USDT0 Morpho vault; valued at its 1.00 USD peg
+  USDT0: { address: "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb", decimals: 6, hlCoin: null, usdPeg: 1 },
 };
 export const HYPERLEND = {
   pool: "0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b",
@@ -43,6 +45,15 @@ export const POOLS = [
   { label: "hyperswap_WHYPE_UBTC", dex: "hyperswap", address: "0x3A36B04bcC1D5E2E303981eF643D2668E00b43e7" },
   { label: "prjx_WHYPE_UETH", dex: "projectx", address: "0xaf80230eB13222DB743C21762f65A046bb5F5437" },
   { label: "nest_WHYPE_UETH", dex: "nest", address: "0x998007a512531d9081e116F85605C40d41Abd4f1" },
+  // Added 2026-11-25 from factory getPool() enumeration (TVL at HYPE $57.7, BTC $58.6k, ETH $1.64k): every pool
+  // with >= $50k, verified by inspectPool (factory round-trip, decimals, callback read from bytecode).
+  { label: "prjx_WHYPE_USDT0_500", dex: "projectx", address: "0xBd19E19E4b70eB7F248695a42208bc1EdBBFb57D" },         // $448k, 5 bp
+  { label: "hyperswap_WHYPE_USDT0_500", dex: "hyperswap", address: "0x337b56d87A6185cD46AF3Ac2cDF03CBC37070C30" },  // $361k, 5 bp
+  { label: "prjx_UBTC_UETH", dex: "projectx", address: "0x6ae099fd8695c51f94954f93CA3FcB6C9BDdb2A4" },             // $307k
+  { label: "prjx_UBTC_USDT0_500", dex: "projectx", address: "0xfd0cb41a4a28b5cA13affe65cd5924F461b3C850" },        // $126k, 5 bp
+  { label: "hyperswap_WHYPE_UETH", dex: "hyperswap", address: "0x719D7F4388cb0eFb6A48F3c3266e443edCE6588a" },       // $77k
+  { label: "prjx_WHYPE_USDT0", dex: "projectx", address: "0x161fB7d6c764f81DAE581E8a4981772750416727" },             // $69k
+  { label: "hyperswap_WHYPE_USDT0", dex: "hyperswap", address: "0x56aBfaf40F5B7464e9cC8cFF1af13863D6914508" },      // $61k
 ];
 
 // The executor implements exactly these pool callbacks. A pool whose bytecode calls anything else is refused.

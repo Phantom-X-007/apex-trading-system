@@ -9,7 +9,7 @@ import { ethers } from "ethers";
 import { hre, executorArtifact, deploy, deployMock, poolStep as rawPoolStep, MAX } from "../helpers.mjs";
 import {
   feePlan, minProfitFloor, findSpreads, findRoute, Breaker, loadConfig, virtualExecutorOverrides, usdToRaw, rawToUsd, v3ArbCall,
-  smallBlockLimit, usdToRawCeil, createKeeper,
+  smallBlockLimit, usdToRawCeil, createKeeper, findCycles,
 } from "../../keeper_engine.mjs";
 import { msgpackEncode, l1ActionHash, signL1Action, push4Selectors, SUPPORTED_CALLBACKS, TOKENS } from "../../hyperevm_common.mjs";
 import { bigBlocksAction } from "../../hl_big_blocks.mjs";
@@ -72,6 +72,26 @@ describe("opportunity search", () => {
     assert.deepEqual(twoHop[0].map((s) => s.kind), [2, 1], "Algebra leg then V3 leg");
     assert.equal(twoHop[0][0].zeroForOne, false, "UETH is token1 in WHYPE/UETH");
     assert.equal(findRoute([pWB], E, B).length, 0);
+  });
+});
+
+describe("triangular cycles", () => {
+  test("a mispriced WHYPE -> USDT0 -> UBTC -> WHYPE triangle is found; a consistent one is not", () => {
+    const W = TOKENS.WHYPE.address.toLowerCase();
+    const U = TOKENS.USDT0.address.toLowerCase();
+    const B = TOKENS.UBTC.address.toLowerCase();
+    const sq = (price, d0, d1) => BigInt(Math.round(Math.sqrt(price / 10 ** (d0 - d1)) * 2 ** 48)) * 2n ** 48n;
+    // token order follows address order: WHYPE (0x55..) < UBTC (0x9f..) < USDT0 (0xb8..)
+    const pWU = { label: "wu", address: ethers.Wallet.createRandom().address, token0: W, token1: U, decimals0: 18, decimals1: 6, feePpm: 500 };
+    const pBU = { label: "bu", address: ethers.Wallet.createRandom().address, token0: B, token1: U, decimals0: 8, decimals1: 6, feePpm: 500 };
+    const pWB = { label: "wb", address: ethers.Wallet.createRandom().address, token0: W, token1: B, decimals0: 18, decimals1: 8, feePpm: 3000 };
+    const consistent = new Map([[pWU.address.toLowerCase(), sq(60, 18, 6)], [pBU.address.toLowerCase(), sq(60000, 8, 6)], [pWB.address.toLowerCase(), sq(0.001, 18, 8)]]);
+    assert.equal(findCycles([pWU, pBU, pWB], consistent, W, 3).length, 0, "fees make a consistent triangle a loss");
+    const skewed = new Map([[pWU.address.toLowerCase(), sq(61.5, 18, 6)], [pBU.address.toLowerCase(), sq(60000, 8, 6)], [pWB.address.toLowerCase(), sq(0.001, 18, 8)]]);
+    const cyc = findCycles([pWU, pBU, pWB], skewed, W, 3);
+    assert.equal(cyc.length, 1);
+    assert.deepEqual(cyc[0].legs.map((l) => l.pool.label), ["wu", "bu", "wb"]);
+    assert.ok(cyc[0].edgeBp > 100);
   });
 });
 

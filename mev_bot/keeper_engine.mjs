@@ -27,7 +27,7 @@ import path from "node:path";
 import { ethers } from "ethers";
 import {
   TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE,
-  inspectPool, priceRequests, decodeSqrtPrice, ethCall, decodeResult, sleep, revertDataOf, IFACE,
+  inspectPool, priceRequests, decodeSqrtPrice, ethCall, decodeResult, sleep, revertDataOf, IFACE, priceToken0InToken1,
 } from "./hyperevm_common.mjs";
 
 export const STEP_V3 = 1;
@@ -136,6 +136,7 @@ export function tokenMeta(address) {
 export function tokenUsd(address, mids, decimalsHint = null) {
   const t = tokenMeta(address);
   if (!t) return null;
+  if (t.usdPeg) return { usd: t.usdPeg, decimals: decimalsHint ?? t.decimals, sym: t.sym };
   const px = mids?.[t.hlCoin];
   return Number.isFinite(px) && px > 0 ? { usd: px, decimals: decimalsHint ?? t.decimals, sym: t.sym } : null;
 }
@@ -186,6 +187,34 @@ export function findSpreads(pools, sqrtByAddr, minEdgeBp) {
   }
   out.sort((a, b) => b.spreadBp - b.feeBp - (a.spreadBp - a.feeBp));
   return { candidates: out, all };
+}
+
+/**
+ * Three-pool cycles start -> a -> b -> start whose mid-price product, after each pool's fee, beats 1 + minEdgeBp.
+ * Mid prices ignore price impact: this is only a prefilter; the executor's own simulation decides.
+ */
+export function findCycles(pools, sqrtByAddr, startToken, minEdgeBp) {
+  const edges = [];
+  for (const p of pools) {
+    const s = sqrtByAddr.get(p.address.toLowerCase());
+    if (!s || s <= 0n || p.feePpm == null || p.decimals0 == null || p.decimals1 == null) continue;
+    const px = priceToken0InToken1(s, p.decimals0, p.decimals1);
+    if (!Number.isFinite(px) || px <= 0) continue;
+    const f = 1 - p.feePpm / 1e6;
+    edges.push({ pool: p, from: p.token0, to: p.token1, rate: px * f });
+    edges.push({ pool: p, from: p.token1, to: p.token0, rate: (1 / px) * f });
+  }
+  const start = startToken.toLowerCase();
+  const out = [];
+  for (const e1 of edges.filter((e) => e.from === start)) {
+    for (const e2 of edges.filter((e) => e.from === e1.to && e.to !== start && e.pool !== e1.pool)) {
+      for (const e3 of edges.filter((e) => e.from === e2.to && e.to === start && e.pool !== e1.pool && e.pool !== e2.pool)) {
+        const edgeBp = (e1.rate * e2.rate * e3.rate - 1) * 10_000;
+        if (edgeBp > minEdgeBp) out.push({ legs: [e1, e2, e3], edgeBp: +edgeBp.toFixed(2) });
+      }
+    }
+  }
+  return out.sort((a, b) => b.edgeBp - a.edgeBp);
 }
 
 export function poolStep(pool, tokenIn, tokenOut) {
@@ -643,6 +672,28 @@ export function createKeeper({
         fits: best.fits, floorOk: best.floorOk, tried,
       };
       return { pairSpreads, opportunity, execution: await maybeExecute(best, gctx) };
+    }
+    // Triangular cycles through WHYPE, funded by a Morpho flash loan (0 fee): one atomic multi-step plan.
+    if (config.morpho) {
+      const W = TOKENS.WHYPE.address;
+      const usdW = px(W);
+      for (const cyc of findCycles(state.pools, sqrtBy, W, config.minEdgeBp).slice(0, 2)) {
+        if (!usdW) break;
+        const steps = cyc.legs.map((l) => poolStep(l.pool, l.from, l.to));
+        const route = cyc.legs.map((l) => l.pool.label).join(">");
+        const calls = config.arbSizesUsd.map((sz) => ({
+          label: `$${sz}`, fn: "executeMorphoFlashArb", args: [config.morpho, W, usdToRaw(sz, usdW.decimals, usdW.usd), { minProfit: 1n, steps }], profitToken: W,
+        }));
+        const { best, tried } = await chooseBest(calls, gctx, px);
+        if (!best) continue;
+        state.totals.simulatedOpportunities += 1;
+        if (best.fits && best.floorOk && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
+        const opportunity = {
+          kind: "TRIANGLE_MORPHO_FLASH", route, midEdgeBp: cyc.edgeBp, size: best.label, profitUsd: +best.profitUsd.toFixed(4),
+          netUsd: best.netUsd == null ? null : +best.netUsd.toFixed(4), gas: best.gasUnits.toString(), fits: best.fits, floorOk: best.floorOk, tried,
+        };
+        return { pairSpreads, opportunity, execution: await maybeExecute(best, gctx) };
+      }
     }
     return { pairSpreads, opportunity: null, execution: null };
   }
