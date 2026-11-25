@@ -3280,6 +3280,79 @@ def run_grand_main_forward_tick(
             ),
         }
 
+    # Wave 22.3 / 23: Same-Account 6-Stack Pre-Execution Netting & PM Pod Governance (PAPER_SHADOW_ONLY)
+    from apex.fund import independent_multi_stack_netter as _imsn
+    from apex.fund import pod_governance as _pgov
+
+    _pod_ctrls = _pgov.load_pod_controls(out_dir)
+    pod_halts_list: List[str] = sorted({str(x).strip() for x in (_pod_ctrls.get("halted_pods") or []) if str(x).strip()})
+    _pod_scales: Dict[str, float] = {
+        pid: float(_pod_ctrls["pods"][pid].get("scale", "1.00"))
+        for pid in (_pod_ctrls.get("pods") or {})
+    }
+    pod_halts_p = out_dir / "pod_halts.json"
+    if pod_halts_p.is_file():
+        try:
+            _ph_raw = json.loads(pod_halts_p.read_text(encoding="utf-8"))
+            if isinstance(_ph_raw, list):
+                pod_halts_list = sorted(set(pod_halts_list) | {str(x).strip() for x in _ph_raw if str(x).strip()})
+            elif isinstance(_ph_raw, Mapping) and isinstance(_ph_raw.get("halted_stacks"), list):
+                pod_halts_list = sorted(set(pod_halts_list) | {str(x).strip() for x in _ph_raw["halted_stacks"] if str(x).strip()})
+        except (OSError, ValueError):
+            pass
+
+    _paper_nav_dec = _imsn._to_dec(
+        (paper_book_summary or {}).get("nav_usd") or sep_snapshot_box.get("ending_nav_usd") or starting_capital_usd,
+        Decimal("200000.00"),
+    )
+    _ims_payload = _imsn.build_independent_multi_stack_payload(
+        summary_data={"flagship_grand_stack": sep_sim},
+        forward_data={"all_exchanges_separate_snapshot": sep_snapshot_box},
+        equity_usd=_paper_nav_dec if _paper_nav_dec > Decimal("0.00") else Decimal("200000.00"),
+        live=False,
+    )
+    if pod_halts_list:
+        _stack_pos = {
+            st["stack_id"]: {a: coef for a, coef in _imsn._STACK_BY_ID[st["stack_id"]].factor_exposure if abs(coef) > 1e-9}
+            for st in _ims_payload["stacks"]
+            if st["stack_id"] in _imsn._STACK_BY_ID
+        }
+        _ims_net = _imsn.compute_pre_execution_netting(
+            _stack_pos,
+            equity_usd=_paper_nav_dec if _paper_nav_dec > Decimal("0.00") else Decimal("200000.00"),
+            halted_stacks=pod_halts_list,
+            live=False,
+        )
+    else:
+        _ims_net = _ims_payload["same_account_netting"]
+
+    independent_multi_stack_tick: Dict[str, Any] = {
+        "schema_version": _imsn.SCHEMA_VERSION,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": False,
+        "halted_stacks": pod_halts_list,
+        "active_stacks_count": _ims_net["active_stacks_count"],
+        "gross_leverage_unnetted": _ims_net["gross_leverage_unnetted"],
+        "net_leverage_market": _ims_net["net_leverage_market"],
+        "netting_compression_pct": _ims_net["netting_compression_pct"],
+        "margin_util_unnetted_pct": _ims_net["margin_util_unnetted_pct"],
+        "margin_util_netted_pct": _ims_net["margin_util_netted_pct"],
+        "annual_fee_saved_usd": _ims_net["annual_fee_saved_usd"],
+        "annual_fee_saved_bps": _ims_net["annual_fee_saved_bps"],
+        "exact_margin_cap_respected": _ims_net["exact_margin_cap_respected"],
+        "stacks_summary": [
+            {
+                "stack_id": st["stack_id"],
+                "code": st["code"],
+                "name": st["name"],
+                "pm_scale": 0.0 if st["stack_id"] in pod_halts_list else _pod_scales.get(st["stack_id"], 1.0),
+                "status": "HALTED_POD" if st["stack_id"] in pod_halts_list else st["status"],
+                "live_target_gross": 0.0 if st["stack_id"] in pod_halts_list else round(float(st["live_target_gross"]) * _pod_scales.get(st["stack_id"], 1.0), 4),
+            }
+            for st in _ims_payload["stacks"]
+        ],
+    }
+
     record: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "engine_id": ENGINE_ID,
@@ -3299,6 +3372,7 @@ def run_grand_main_forward_tick(
         "hl_only_snapshot": hl_snapshot_box,
         "all_exchanges_separate_snapshot": sep_snapshot_box,
         "forward_paper_book": paper_book_summary,
+        "independent_multi_stack_tick": independent_multi_stack_tick,
         "unified_engines_status": unified_engines_status,
         "hl_only_target_weights": hl_w,
         "all_exchanges_target_weights": sep_w,
