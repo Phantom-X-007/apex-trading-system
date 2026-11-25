@@ -76,6 +76,22 @@ jobs:
             echo "mev_bot/ not yet on branch; skipping until sealed MEV kit PR lands."
           fi
 
+      # The sealed bytecode must be reproducible from source with the pinned solc, and the contract + keeper
+      # unit/adversarial suite (in-process EVM, no network) must pass. Fork and live-node suites stay manual.
+      - name: MEV kit - pinned compile, bytecode seal, unit + adversarial tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d mev_bot ]; then
+            cd mev_bot
+            npm ci --no-audit --no-fund
+            npm run compile
+            node verify_launch_lock.mjs --require-artifact
+            npm test
+          else
+            echo "mev_bot/ not on this branch."
+          fi
+
       - name: JavaScript syntax check (sw.js + v2/*.js)
         shell: bash
         run: |
