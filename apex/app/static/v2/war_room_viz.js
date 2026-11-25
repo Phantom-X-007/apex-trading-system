@@ -471,6 +471,8 @@
 
   function normalizeWaterfall(raw) {
     const d = raw && typeof raw === "object" ? raw : {};
+    const hasData = Number.isFinite(toFinite(d.start_equity, NaN));            // nothing reported: the chart keeps its scale, the seal claims nothing
+    const isSample = d.source === "sample_institutional_model";               // war_room_data's built-in illustration, not a ledger result
     const startEq = toFinite(d.start_equity, 100000);
     const safeStart = startEq > 0 ? startEq : 100000;
 
@@ -515,7 +517,7 @@
       ? toFinite(d.residual_usd, endEq - impliedEnd)
       : (endEq - impliedEnd);
     const residual = Math.abs(rawResidual) < 1e-6 ? 0 : rawResidual;
-    const reconciled = Math.abs(residual) < 1e-6 && Math.abs(endEq - impliedEnd) < 1e-4;
+    const reconciled = hasData && !isSample && Math.abs(residual) < 1e-6 && Math.abs(endEq - impliedEnd) < 1e-4;
     const netPnl = endEq - safeStart;
     const netBp = (netPnl / safeStart) * 10000;
 
@@ -530,9 +532,13 @@
       cumAfter: endEq,
     });
 
-    const badge = reconciled
-      ? "0.00 Residual Verified"
-      : ("Residual " + fmtUsd(residual, true));
+    const badge = !hasData
+      ? "Attribution not reported"
+      : isSample
+        ? "Sample model · not a result"
+        : reconciled
+          ? "0.00 Residual Verified"
+          : ("Residual " + fmtUsd(residual, true));
 
     return {
       startEquity: safeStart,
@@ -541,6 +547,8 @@
       netBp: netBp,
       residualUsd: residual,
       reconciled: reconciled,
+      hasData: hasData,
+      isSample: isSample,
       reconciliationBadge: badge,
       periodLabel: String(d.period_label || "PnL Attribution Bridge"),
       plainEnglish: String(d.plain_english || ""),
@@ -1450,16 +1458,19 @@
     const round2 = String(c.round2_status || "COMPLETE").toUpperCase();
     const vetoTriggered = Boolean(c.veto_triggered) || toFinite(c.veto_count, 0) > 0;
     const vetoCount = Math.max(0, Math.round(toFinite(c.veto_count, 0)));
-    const outcome = vetoTriggered ? "VETO_REJECT" : String(c.outcome || "UNANIMOUS_PASS");
+    const outcome = vetoTriggered ? "VETO_REJECT" : String(c.outcome || "NOT_REPORTED");   // no council record: no verdict claimed
     const consensusPct = clamp(toFinite(c.consensus_score_pct, 0), 0, 100);
 
     const tallies = c.audit_tallies && typeof c.audit_tallies === "object" ? c.audit_tallies : {};
-    const oms = tallies.oms && typeof tallies.oms === "object" ? tallies.oms : { closed: 12, total: 12, label: "OMS Findings Closed" };
-    const term = tallies.terminal && typeof tallies.terminal === "object" ? tallies.terminal : { closed: 6, total: 6, label: "Terminal Findings Closed" };
-    const omsClosed = Math.max(0, Math.round(toFinite(oms.closed, 0)));
-    const omsTotal = Math.max(omsClosed, Math.round(toFinite(oms.total, 1)), 1);
-    const termClosed = Math.max(0, Math.round(toFinite(term.closed, 0)));
-    const termTotal = Math.max(termClosed, Math.round(toFinite(term.total, 1)), 1);
+    const oms = tallies.oms && typeof tallies.oms === "object" ? tallies.oms : null;       // tallies only from the council record
+    const term = tallies.terminal && typeof tallies.terminal === "object" ? tallies.terminal : null;
+    const tallyPill = function (t, kind, label) {
+      if (!t || !Number.isFinite(toFinite(t.closed, NaN)) || !Number.isFinite(toFinite(t.total, NaN))) {
+        return '<span class="pill" data-war-room="' + kind + '">' + escapeHtml(label) + ': not reported</span>';
+      }
+      const cl = Math.max(0, Math.round(toFinite(t.closed, 0))), tot = Math.max(cl, Math.round(toFinite(t.total, 0)));
+      return '<span class="pill ' + (cl === tot ? "ok" : "warn") + '" data-war-room="' + kind + '">' + ICONS.check + ' ' + cl + '/' + tot + ' ' + escapeHtml(t.label || label) + '</span>';
+    };
 
     const quorumObj = c.quorum && typeof c.quorum === "object" ? c.quorum : {};
     const qPresent = Math.max(0, Math.round(toFinite(quorumObj.present, providers.length)));
@@ -1574,8 +1585,8 @@
         /* Cross-Model Audit Resolution Tally */
         '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:10px;background:var(--raise,' + T.raise + ');border:1px solid var(--line,' + T.line + ');">' +
           '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
-            '<span class="pill ok" data-war-room="oms-tally">' + ICONS.check + ' ' + omsClosed + '/' + omsTotal + ' ' + escapeHtml(oms.label || "OMS Findings Closed") + '</span>' +
-            '<span class="pill ok" data-war-room="terminal-tally">' + ICONS.check + ' ' + termClosed + '/' + termTotal + ' ' + escapeHtml(term.label || "Terminal Findings Closed") + '</span>' +
+            tallyPill(oms, "oms-tally", "OMS Findings Closed") +
+            tallyPill(term, "terminal-tally", "Terminal Findings Closed") +
           '</div>' +
           '<span style="font-size:11.5px;color:var(--muted,' + T.muted + ');">' + complianceNote + '</span>' +
         '</div>' +
@@ -1620,7 +1631,7 @@
       };
     });
 
-    const totalGates = normalizedGates.length || 10;
+    const totalGates = normalizedGates.length;
     const computedScore = normalizedGates.length
       ? (100 * (passCount + warnCount * 0.5)) / normalizedGates.length
       : toFinite(r.readiness_score_pct, 0);

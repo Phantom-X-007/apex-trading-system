@@ -2134,8 +2134,8 @@
       const yr1 = Number.isFinite(toNum(active.yr1_nav_usd, NaN)) ? toNum(active.yr1_nav_usd, 0) * scale : state.capitalUsd * (1 + toNum(active.cagr_pct, 0) / 100);
       const yr2 = Number.isFinite(toNum(active.yr2_nav_usd, NaN)) ? toNum(active.yr2_nav_usd, 0) * scale : state.capitalUsd * Math.pow(1 + toNum(active.cagr_pct, 0) / 100, 2);
       const yr3 = Number.isFinite(toNum(active.yr3_projected_nav_usd, NaN)) ? toNum(active.yr3_projected_nav_usd, 0) * scale : state.capitalUsd * Math.pow(1 + toNum(active.cagr_pct, 0) / 100, 3);
-      const crisesSurv = toNum(s.crises_survived, 7);
-      const crisesTot = toNum(s.crises_total, 7);
+      const crisesSurv = toNum(s.crises_survived, NaN);
+      const crisesTot = toNum(s.crises_total, NaN);
 
       const profBtns = profiles.map(function (p) {
         const on = p.profile === active.profile;
@@ -2174,8 +2174,8 @@
             "</div>" +
             '<div class="fv-alloc-badges">' +
               '<span class="pill warn">OFFLINE CALIBRATED MODEL · ZERO LIVE ORDERS</span>' +
-              '<span class="pill ok">' + esc(String(crisesSurv)) + "/" + esc(String(crisesTot)) + " Crises Survived</span>" +
-              '<span class="pill info">' + esc(String(pillars.length || s.pillar_count || 12)) + " Orthogonal Pillars</span>" +
+              (isFiniteNum(crisesSurv) && isFiniteNum(crisesTot) ? '<span class="pill ok">' + esc(String(crisesSurv)) + "/" + esc(String(crisesTot)) + " Crises Survived (Model)</span>" : "") +
+              (pillars.length || isFiniteNum(toNum(s.pillar_count, NaN)) ? '<span class="pill info">' + esc(String(pillars.length || s.pillar_count)) + " Orthogonal Pillars</span>" : "") +
             "</div>" +
           "</div>" +
           '<div class="fv-preset-row" role="group" aria-label="12-Pillar compounding profiles">' + profBtns + "</div>" +
@@ -2331,7 +2331,7 @@
           '<div class="fv-funnel-head">' +
             '<div>' +
               '<span class="fv-section-kicker">Mode 4 · 6-Vector Flashloans &amp; Atomic MEV + 8-Gate Safety Verifier</span>' +
-              '<h3 class="fv-funnel-title">' + esc(String(vecs.length)) + ' Atomic Vectors · <span class="num">' + esc(String(sv.gates_passed || 0)) + "/" + esc(String(sv.gates_total || 8)) + " Safety Gates PASS</span></h3>" +
+              '<h3 class="fv-funnel-title">' + esc(String(vecs.length)) + ' Atomic Vectors' + (isFiniteNum(toNum(sv.gates_passed, NaN)) && isFiniteNum(toNum(sv.gates_total, NaN)) ? ' · <span class="num">' + esc(String(sv.gates_passed)) + "/" + esc(String(sv.gates_total)) + " Safety Gates PASS</span>" : ' · <span class="num">safety gates not reported</span>') + "</h3>" +
             "</div>" +
             '<div class="fv-alloc-badges">' +
               '<span class="pill warn">DRY_RUN_PLAN_ONLY · ZERO LIVE EXECUTION</span>' +
@@ -2415,17 +2415,17 @@
 
       const ims = (state.gm && state.gm.independent_multi_stack) || {};
       const stacks = Array.isArray(ims.stacks) && ims.stacks.length ? ims.stacks.slice(0, 6) : [
-        { code: "w.01", name: "Carry", status: "ACTIVE_REAL_PC" },
-        { code: "w.02", name: "Trend", status: "ACTIVE_REAL_PC" },
-        { code: "w.03", name: "Event", status: "ACTIVE_REAL_PC" },
-        { code: "w.04", name: "Macro", status: "ACTIVE_REAL_PC" },
-        { code: "w.05", name: "Micro MM", status: "ACTIVE_REAL_PC" },
-        { code: "w.06", name: "Flash / MEV", status: "DRY_RUN_8_GATES" },
+        { code: "w.01", name: "Carry", status: "NO_DATA" },
+        { code: "w.02", name: "Trend", status: "NO_DATA" },
+        { code: "w.03", name: "Event", status: "NO_DATA" },
+        { code: "w.04", name: "Macro", status: "NO_DATA" },
+        { code: "w.05", name: "Micro MM", status: "NO_DATA" },
+        { code: "w.06", name: "Flash / MEV", status: "NO_DATA" },
       ];
       const net = ims.same_account_netting || {};
-      const compPct = toNum(net.netting_compression_pct, 59.3);
-      const grossLev = toNum(net.gross_leverage_unnetted, 4.77);
-      const netLev = toNum(net.net_leverage_market, 1.94);
+      const compPct = toNum(net.netting_compression_pct, NaN);
+      const grossLev = toNum(net.gross_leverage_unnetted, NaN);
+      const netLev = toNum(net.net_leverage_market, NaN);
 
       // Ultra-subtle architectural coordinate grid (PDF Page 1)
       ctx.strokeStyle = "rgba(255,255,255,0.022)";
@@ -2513,9 +2513,9 @@
 
       // 3. Central Silicon Spine -> Right Execution Fibers (netted stream)
       const outLanes = [
-        { k: "NET MARKET", v: netLev.toFixed(2) + "x", y: H * 0.28, hot: true },
-        { k: "NETTED", v: "-" + compPct.toFixed(1) + "%", y: H * 0.52, hot: true },
-        { k: "GROSS / CAP", v: compact ? (grossLev.toFixed(1) + "x <=80%") : (grossLev.toFixed(2) + "x / <=80%"), y: H * 0.76, hot: false },
+        { k: "NET MARKET", v: isFiniteNum(netLev) ? netLev.toFixed(2) + "x" : "—", y: H * 0.28, hot: true },
+        { k: "NETTED", v: isFiniteNum(compPct) ? "-" + compPct.toFixed(1) + "%" : "—", y: H * 0.52, hot: true },
+        { k: "GROSS / CAP", v: !isFiniteNum(grossLev) ? "— / <=80%" : compact ? (grossLev.toFixed(1) + "x <=80%") : (grossLev.toFixed(2) + "x / <=80%"), y: H * 0.76, hot: false },
       ];
       for (let i = 0; i < 24; i++) {
         const lane = outLanes[i % outLanes.length];
@@ -2721,7 +2721,7 @@
             '<td class="n">' + esc(String(st.sleeve_count || 0)) + '</td>' +
             '<td class="n ' + (toNum(st.avg_sleeve_sharpe, 0) > 0 ? "up" : "") + '">' + esc(srTxt) + '</td>' +
             '<td class="n ' + (pnlN >= 0 ? "up" : "down") + '">' + esc(fmtUsd(pnlN, { signed: true, compact: true })) + '</td>' +
-            '<td class="n muted">' + esc(String(st.base_vol_budget_pct || 15)) + '% / -' + esc(String(st.independent_dd_halt_pct || 10)) + '%</td>' +
+            '<td class="n muted">' + (isFiniteNum(toNum(st.base_vol_budget_pct, NaN)) ? esc(String(st.base_vol_budget_pct)) + '%' : '—') + ' / ' + (isFiniteNum(toNum(st.independent_dd_halt_pct, NaN)) ? '-' + esc(String(st.independent_dd_halt_pct)) + '%' : '—') + '</td>' +
             '<td class="n mono" style="font-size:11px"><span class="ax-dot-inline ' + dotCls + '"></span>' + esc(statusTxt) + '</td>' +
             pmCtlCell +
           "</tr>"
@@ -3126,7 +3126,7 @@
       ctx.fillStyle = "#ff6a2b";
       ctx.font = '700 9.5px "JetBrains Mono", monospace';
       ctx.textAlign = "right";
-      ctx.fillText("HALT · DD -" + toNum(ddPct, 12.85).toFixed(1) + "%", W - 8, 52);
+      ctx.fillText(isFiniteNum(toNum(ddPct, NaN)) ? "HALT · DD -" + Math.abs(toNum(ddPct, 0)).toFixed(1) + "%" : "HALT · DD —", W - 8, 52);
       ctx.restore();
     }
 
@@ -3262,7 +3262,7 @@
           '<div class="ax-prop-lab-card" data-v23-live-edge-book="1">' +
             '<div class="ax-section-head">' +
               '<span class="ax-section-title" style="color:#ff6a2b">20-FAMILY LIVE-MARKED EXECUTION BOOK · SMART EXTRACTION &amp; BANDIT · ' + esc(String(leb.active_families_count || famList.length)) + ' ACTIVE · ' + esc(String(leb.open_positions_count || 0)) + ' OPEN · ' + esc(String(leb.fills_total || 0)) + ' FILLS</span>' +
-              '<span class="mono small muted">Tick #' + esc(String(leb.ticks || 1)) + ' · $0.00 Residual · 50% Partial Harvest + Chandelier Trail + Shizu D1 + Bubblemap</span>' +
+              '<span class="mono small muted">' + (isFiniteNum(toNum(leb.ticks, NaN)) ? 'Tick #' + esc(String(leb.ticks)) : 'Tick —') + (leb.exact_conservation_residual_usd != null ? ' · $' + esc(String(leb.exact_conservation_residual_usd)) + ' Residual' : '') + ' · 50% Partial Harvest + Chandelier Trail + Shizu D1 + Bubblemap</span>' +
             '</div>' +
             '<div class="ax-roi-grid" style="margin-top:8px">' +
               '<div class="ax-roi-kpi"><span class="lbl">Live-Marked NAV</span><b class="val" style="color:#ff6a2b">' + esc(fmtUsd(leb.nav_usd, { decimals: 2 })) + '</b><span class="sub">Start $200,000 · ' + esc((toNum(leb.return_pct, 0) >= 0 ? "+" : "") + toNum(leb.return_pct, 0).toFixed(2) + "%") + '</span></div>' +
@@ -3332,7 +3332,7 @@
               '<td class="n mono small">' + esc(toNum(o.gross_spread_bp, 0).toFixed(1)) + ' bp <span class="muted">/ ' + esc(toNum(o.total_fee_bp, 0).toFixed(1)) + ' bp fee</span></td>' +
               '<td class="n">' + esc(fmtUsd(o.optimal_borrow_usd, { decimals: 0 })) + '</td>' +
               '<td class="n ' + (netU > 0 ? "up" : "muted") + '" style="font-weight:700">' + esc(fmtUsd(netU, { signed: true, decimals: 2 })) + '</td>' +
-              '<td class="n mono small" style="color:' + (isExec ? "#34d399" : "#9ca3b0") + '">' + esc(isExec ? ("EXEC " + (o.safety_gates_passed || 8) + "/8") : "WATCH") + '</td>' +
+              '<td class="n mono small" style="color:' + (isExec ? "#34d399" : "#9ca3b0") + '">' + esc(isExec ? ("EXEC" + (isFiniteNum(toNum(o.safety_gates_passed, NaN)) ? " " + o.safety_gates_passed + "/8" : "")) : "WATCH") + '</td>' +
             '</tr>'
           );
         }).join("");
@@ -3421,13 +3421,13 @@
         const sjt = sj.jito_tip_floor || {};
 
         const hkRows = (hk.closest_to_liquidation || []).slice(0, 5).map(function (r) {
-          const hf = toNum(r.health_factor, 99);
-          const clr = hf < 1.0 ? "#34d399" : (hf <= 1.08 ? "#ff6a2b" : "#9ca3b0");
+          const hf = toNum(r.health_factor, NaN);
+          const clr = !isFiniteNum(hf) ? "#9ca3b0" : hf < 1.0 ? "#34d399" : (hf <= 1.08 ? "#ff6a2b" : "#9ca3b0");
           return (
             '<tr>' +
               '<td class="mono small">' + esc(r.borrower_masked) + ' <span style="color:' + clr + '">' + esc(String(r.tier || "").replace(/_/g, " ")) + '</span></td>' +
               '<td class="n">' + esc(fmtUsd(r.debt_usd, { decimals: 0 })) + '</td>' +
-              '<td class="n mono small" style="color:' + clr + ';font-weight:700">' + esc(hf.toFixed(4)) + '</td>' +
+              '<td class="n mono small" style="color:' + clr + ';font-weight:700">' + esc(isFiniteNum(hf) ? hf.toFixed(4) : "—") + '</td>' +
               '<td class="n mono small muted">-' + esc(toNum(r.drop_to_liq_pct, 0).toFixed(1)) + '%</td>' +
               '<td class="n up">' + esc(fmtUsd(r.est_net_profit_usd, { signed: true, decimals: 0 })) + '</td>' +
             '</tr>'
@@ -3548,11 +3548,11 @@
           '<div class="ax-prop-lab-card" style="margin-bottom:12px;border:1px solid rgba(255,106,43,.65);background:linear-gradient(180deg,rgba(255,106,43,.07),rgba(10,12,16,.92))" data-v26-max-profit-blueprint="1">' +
             '<div class="ax-section-head">' +
               '<span class="ax-section-title" style="color:#ff6a2b;font-size:13px">MAXED-OUT LIVE PROFIT MASTER STACK · CONCENTRATED TOP-2 VENUES + $0-CAPITAL MEV</span>' +
-              '<span class="mono small muted">Testnet stack_omni ' + esc(String(mpb.testnet_gear || "3")) + 'x · Mainnet ' + esc(mpb.mainnet_armed ? "ARMED" : "DISARMED") + ' · ' + esc(String(bps.total_master_engines || 12)) + ' Engines</span>' +
+              '<span class="mono small muted">Testnet stack_omni ' + esc(isFiniteNum(toNum(mpb.testnet_gear, NaN)) ? String(mpb.testnet_gear) + "x" : "gear —") + ' · Mainnet ' + esc(mpb.mainnet_armed === true ? "ARMED" : mpb.mainnet_armed === false ? "DISARMED" : "—") + ' · ' + esc(isFiniteNum(toNum(bps.total_master_engines, NaN)) ? String(bps.total_master_engines) : "—") + ' Engines</span>' +
             '</div>' +
             concHtml +
             '<div class="ax-roi-grid" style="margin-top:8px">' +
-              '<div class="ax-roi-kpi"><span class="lbl">Master Stack Readiness</span><b class="val" style="color:#ff6a2b">' + esc(String((bps.live_testnet_active || 0) + (bps.live_paper_or_scanner_active || 0) + (bps.dry_run_ready_for_keys || 0))) + '/12</b><span class="sub">' + esc(String(bps.live_testnet_active || 0)) + ' Testnet · ' + esc(String(bps.live_paper_or_scanner_active || 0)) + ' Paper/Scan · ' + esc(String(bps.dry_run_ready_for_keys || 0)) + ' Ready for Keys</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Master Stack Readiness</span><b class="val" style="color:#ff6a2b">' + esc(String((bps.live_testnet_active || 0) + (bps.live_paper_or_scanner_active || 0) + (bps.dry_run_ready_for_keys || 0))) + '/' + esc(isFiniteNum(toNum(bps.total_master_engines, NaN)) ? String(bps.total_master_engines) : "—") + '</b><span class="sub">' + esc(String(bps.live_testnet_active || 0)) + ' Testnet · ' + esc(String(bps.live_paper_or_scanner_active || 0)) + ' Paper/Scan · ' + esc(String(bps.dry_run_ready_for_keys || 0)) + ' Ready for Keys</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Delta-Neutral XArb Live</span><b class="val up">' + esc(fmtUsd(bps.live_xarb_monthly_est_usd, { signed: true, decimals: 0 })) + '/mo</b><span class="sub">Matched HL &harr; Bybit/Binance · $0.00 delta</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">HyperLend Live Debt Watch</span><b class="val">' + esc(fmtUsd(bps.hyperlend_monitored_debt_usd, { decimals: 0 })) + '</b><span class="sub">Chain #999 · +$3,048 net / $100k liq</span></div>' +
               '<div class="ax-roi-kpi"><span class="lbl">Locked Extraction Vault</span><b class="val up">' + esc(fmtUsd(bps.live_extracted_vault_usd, { decimals: 2 })) + '</b><span class="sub">30% cash sweep · ' + esc(String(bps.bubloo_launches_scanned || 0)) + ' Bubloo launches</span></div>' +
@@ -3574,7 +3574,7 @@
           liveBlotterHtml +
           routerHtml +
           '<div class="ax-section-head" style="margin-top:6px"><span class="ax-section-title">10-VECTOR EDGE-CASE OPPORTUNITY RADAR</span><span class="mono small muted">' + esc(String(radar.real_pc_active_count || 3)) + ' Real-PC Active · ' + esc(String(radar.safety_gates_passed || 8)) + '/' + esc(String(radar.safety_gates_total || 8)) + ' Adversarial Safety Gates</span></div>' +
-          '<div class="tw"><table class="ax-table"><thead><tr><th>Vector &amp; Venues</th><th>Verified Edge / Model Output</th><th class="n">Margin</th><th class="n">Safety Gate</th></tr></thead><tbody>' + vecRows + "</tbody></table></div>" +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Vector &amp; Venues</th><th>Model Output (Simulated)</th><th class="n">Margin</th><th class="n">Safety Gate</th></tr></thead><tbody>' + vecRows + "</tbody></table></div>" +
           '<div class="ax-osc-grid">' +
             '<div>' +
               '<div class="ember-eyebrow">PORTFOLIO RISK CONTROLS</div>' +
@@ -3690,7 +3690,7 @@
             '<span class="mono small muted">Exact Decimal · ' + esc(String(roi.mainnet_status || "DISARMED")) + '</span>' +
           '</div>' +
           '<div class="ax-roi-grid">' +
-            '<div class="ax-roi-kpi"><span class="lbl">Same-Account Crossing Saved</span><b class="val up">-' + esc(toNum(ne.compression_pct, 58.1).toFixed(1)) + '%</b><span class="sub">' + esc(toNum(ne.annual_crossing_saved_bps, 409).toFixed(0)) + ' bp/yr friction eliminated</span></div>' +
+            '<div class="ax-roi-kpi"><span class="lbl">Same-Account Crossing Saved</span><b class="val up">' + (isFiniteNum(toNum(ne.compression_pct, NaN)) ? '-' + esc(toNum(ne.compression_pct, 0).toFixed(1)) + '%' : '—') + '</b><span class="sub">' + (isFiniteNum(toNum(ne.annual_crossing_saved_bps, NaN)) ? esc(toNum(ne.annual_crossing_saved_bps, 0).toFixed(0)) + ' bp/yr friction eliminated' : 'netting not reported') + '</span></div>' +
             '<div class="ax-roi-kpi"><span class="lbl">License Break-Even AUM</span><b class="val" style="color:#ff6a2b">' + esc(fmtUsd(lp.netting_breakeven_aum_usd, { compact: true })) + '</b><span class="sub">Pays back $180k/yr on netting alone</span></div>' +
             '<div class="ax-roi-kpi"><span class="lbl">Observed Testnet Execution</span><b class="val">' + esc(tnVal) + '</b><span class="sub">Runner: ' + esc(te.runner || "—") + ' · Demo fills</span></div>' +
             '<div class="ax-roi-kpi"><span class="lbl">Observed Forward Paper</span><b class="val">' + esc(paperVal) + '</b><span class="sub">No-mid-fill realistic crossing ledger</span></div>' +
@@ -3826,18 +3826,18 @@
       const mpb = gmObj.max_profit_blueprint || {};
 
       const hasBackendHub = Boolean(hub && hub.available);
-      const sec = hasBackendHub ? (hub.security_and_readiness || {}) : {
-        contract_compiled: true, bytecode_bytes: 13481, lock_sealed: true, locked_file_count: 10,
-        frozen_bundle_ready: true, frozen_bundle_kb: 17.5, frozen_bundle_path: "state/releases/apex-mev-launch-v1.tar.gz",
-        whitelist_verified: true, whitelist_count: 5, contract_deployed: false, mev_bot_armed: false,
-        mainnet_armed: Boolean(gmObj.mainnet_armed), mainnet_cap_usd: toNum(gmObj.owner_mainnet_cap_usd, 5000),
+      const sec = hasBackendHub ? (hub.security_and_readiness || {}) : {      // no launch-hub payload: nothing is claimed compiled, sealed or verified
+        contract_compiled: false, bytecode_bytes: null, lock_sealed: false, locked_file_count: null,
+        frozen_bundle_ready: false, frozen_bundle_kb: null, frozen_bundle_path: null,
+        whitelist_verified: false, whitelist_count: null, contract_deployed: false, mev_bot_armed: false,
+        mainnet_armed: Boolean(gmObj.mainnet_armed), mainnet_cap_usd: toNum(gmObj.owner_mainnet_cap_usd, NaN),
       };
       const mev = hasBackendHub ? (hub.live_mev_telemetry || {}) : {
         hyperevm_block: toNum((omv.hyperevm_chain || {}).block_number, 0),
-        hyperevm_gas_gwei: toNum((omv.hyperevm_chain || {}).gas_gwei, 0.1),
+        hyperevm_gas_gwei: toNum((omv.hyperevm_chain || {}).gas_gwei, NaN),
         hyperlend_debt_usd: toNum((hlk.summary || {}).total_monitored_debt_usd, 0),
         closest_hf: toNum((hlk.summary || {}).closest_hf, NaN),
-        solana_jito_p50_usd: toNum((sje.jito_tip_floor || {}).p50_usd, 0.0001),
+        solana_jito_p50_usd: toNum((sje.jito_tip_floor || {}).p50_usd, NaN),
         real_captured_profit_usd: 0, live_tx_sent: 0, live_tx_succeeded: 0, pair_spreads: [],
       };
       const eng = hasBackendHub ? (hub.live_engines_snapshot || {}) : {
@@ -3851,7 +3851,7 @@
             haircut_daily_usd: toNum(r.est_daily_funding_usd || r.haircut_daily_usd, 0),
           };
         }),
-        testnet_runner: "stack_omni", testnet_gear: toNum(mpb.testnet_gear, 3),
+        testnet_runner: "stack_omni", testnet_gear: toNum(mpb.testnet_gear, NaN),
         vault_extracted_usd: toNum(leb.extracted_profit_vault_usd, 0),
         partial_harvests_count: toNum(leb.partial_harvests_count, 0),
         shizu_d1_positions: (leb.open_positions || []).filter(function (p) { return String((p && p.vector) || "").indexOf("SHIZU_") === 0; }).length,
@@ -3910,7 +3910,7 @@
           '<div class="lh-flows-stack">' +
             '<div class="lh-eng-card">' +
               '<div class="lh-eng-top"><div><b>1. $0-Capital Flashloans &amp; Liquidations</b> <span class="lh-tag is-ok">$0 Principal Risk</span></div>' +
-                '<div class="lh-mini-stats"><span>Block ' + esc(blockDisp) + '</span><span>~$0.002 gas</span><span>' + esc(String(sec.whitelist_count || 5)) + '/5 pools verified</span></div></div>' +
+                '<div class="lh-mini-stats"><span>Block ' + esc(blockDisp) + '</span><span>' + (isFiniteNum(toNum(sec.est_deploy_gas_usd, NaN)) ? '~' + esc(fmtUsd(sec.est_deploy_gas_usd, { decimals: 3 })) + ' deploy gas' : 'gas —') + '</span><span>' + (isFiniteNum(toNum(sec.whitelist_count, NaN)) && sec.whitelist_verified === true ? esc(String(sec.whitelist_count)) + ' pools verified' : 'pools not verified') + '</span></div></div>' +
               renderCompactFlow([
                 { title: "Spot Gap", sub: "HyperEVM & Solana" },
                 { title: "Borrow $100k–$1M", sub: "Free inside 1 block" },
@@ -3973,7 +3973,7 @@
                 '<div class="lh-rm"><span>HyperLend Debt Watched</span><b>' + esc(fmtUsd(mev.hyperlend_debt_usd || 0, { decimals: 0 })) + '</b></div>' +
                 '<div class="lh-rm"><span>Closest Liquidation Score</span><b class="' + (isFiniteNum(hf) && hf < 1.1 ? "down" : "up") + '">' + (isFiniteNum(hf) ? esc(hf.toFixed(2)) : "—") + ' <small>(triggers &lt; 1.00)</small></b></div>' +
                 '<div class="lh-gauge-track"><div class="lh-gauge-fill ' + hfTone + '" style="width:' + hfPct.toFixed(0) + '%"></div></div>' +
-                '<div class="lh-rm"><span>Solana Jito Tip (Median)</span><b>$' + esc(toNum(mev.solana_jito_p50_usd, 0.0001).toFixed(5)) + ' <small>($0 on revert)</small></b></div>' +
+                '<div class="lh-rm"><span>Solana Jito Tip (Median)</span><b>' + (isFiniteNum(toNum(mev.solana_jito_p50_usd, NaN)) ? '$' + esc(toNum(mev.solana_jito_p50_usd, 0).toFixed(5)) : '—') + ' <small>($0 on revert)</small></b></div>' +
                 '<div class="lh-rm"><span>Bubloo Scam Radar</span><b>' + esc(String(eng.bubloo_launches_scanned || 0)) + ' scanned · ' + esc(String(eng.bubloo_rug_vetoes || 0)) + ' blocked</b></div>' +
               '</div>' +
             '</div>' +
@@ -4004,7 +4004,7 @@
             '<div class="lh-title-grp">' +
               '<h2>APEX Live Launch Dashboard</h2>' +
               '<div class="lh-dots">' +
-                dot(sec.lock_sealed ? ("Tamper Lock: " + String(sec.locked_file_count || 10) + "/" + String(sec.locked_file_count || 10) + " SEALED") : "Lock Pending", sec.lock_sealed ? "ok" : "amber") +
+                dot(sec.lock_sealed && isFiniteNum(toNum(sec.locked_file_count, NaN)) ? ("Tamper Lock: " + String(sec.locked_file_count) + "/" + String(sec.locked_file_count) + " SEALED") : "Lock Pending", sec.lock_sealed && isFiniteNum(toNum(sec.locked_file_count, NaN)) ? "ok" : "amber") +
                 dot(sec.contract_deployed ? "Contract Live" : "Contract Ready (13.5 KB)", sec.contract_deployed ? "ok" : "info") +
                 dot(sec.mev_bot_armed ? "MEV Bot Live" : "MEV Dry-Run", sec.mev_bot_armed ? "ok" : "amber") +
                 dot(mainnetArmed ? "Mainnet Live" : "Mainnet Disarmed", mainnetArmed ? "ok" : "amber") +
@@ -4054,7 +4054,7 @@
             '<section class="lh-panel lh-chart-panel">' +
               '<div class="lh-chart-top">' +
                 '<div>' +
-                  '<div class="lh-panel-kicker is-ember">12-MONTH COMPOUNDED TARGET · 30% BANKED / 70% COMPOUNDED</div>' +
+                  '<div class="lh-panel-kicker is-ember">HYPOTHETICAL 12-MONTH PROJECTION · NOT A RESULT · 30% BANKED / 70% COMPOUNDED</div>' +
                 '</div>' +
                 '<div class="lh-seg-group">' +
                   '<button type="button" class="lh-seg' + (state.stageId === "zero" ? " is-on" : "") + '" data-lh-stage="zero">$0</button>' +
@@ -4075,11 +4075,11 @@
               buildGrowthSvg(curve) +
 
               '<div class="lh-chart-kpis">' +
-                '<div><span>Month 1 Pace</span><b>' + esc(fmtUsd(curve.m1, { decimals: 0 })) + '/mo</b><small>' + esc(curStage.ann[state.tierId] || "") + '</small></div>' +
-                '<div><span>Month 12 Pace</span><b>' + esc(fmtUsd(curve.m12, { decimals: 0 })) + '/mo</b><small>' + esc(String(curStage.mevPct)) + '% MEV · ' + esc(String(curStage.capPct)) + '% Cap</small></div>' +
-                '<div><span>12-Mo Total</span><b class="up">' + esc(curve.totalLbl) + ' (' + esc(curve.pctLbl) + ')</b><small>' + esc(fmtUsd(curve.vault, { compact: true })) + ' cash banked</small></div>' +
+                '<div><span>Projected Month 1</span><b>' + esc(fmtUsd(curve.m1, { decimals: 0 })) + '/mo</b><small>Projection · ' + esc(curStage.ann[state.tierId] || "") + '</small></div>' +
+                '<div><span>Projected Month 12</span><b>' + esc(fmtUsd(curve.m12, { decimals: 0 })) + '/mo</b><small>' + esc(String(curStage.mevPct)) + '% MEV · ' + esc(String(curStage.capPct)) + '% Cap</small></div>' +
+                '<div><span>Projected 12-Mo Total</span><b class="up">' + esc(curve.totalLbl) + ' (' + esc(curve.pctLbl) + ')</b><small>scenario · ' + esc(fmtUsd(curve.vault, { compact: true })) + ' cash banked</small></div>' +
               '</div>' +
-              '<div class="lh-saas-strip"><span>+ Client License SaaS ($0 trading risk):</span><b>1 Client +$15k/mo</b> · <b>3 Clients +$45k/mo</b> · <b>5 Clients +$75k/mo</b></div>' +
+              '<div class="lh-saas-strip"><span>+ Hypothetical client licence revenue (scenario, $0 trading risk):</span><b>1 Client +$15k/mo</b> · <b>3 Clients +$45k/mo</b> · <b>5 Clients +$75k/mo</b></div>' +
             '</section>' +
           '</div>' +
 
@@ -4317,9 +4317,9 @@
                 '<span class="ic-wl-sub">Non-Custodial · Read-Only LP</span>' +
               '</div>' +
               '<div class="ic-wl-kpis">' +
-                '<div style="background:' + esc(th.card) + '"><span>Managed NAV</span><b>' + esc(fmtUsd(aum, { compact: true })) + '</b></div>' +
-                '<div style="background:' + esc(th.card) + '"><span>Verified CAGR</span><b style="color:' + esc(th.accent) + '">+' + esc(toNum(vs.cagr_pct, 44.92).toFixed(1)) + '%</b></div>' +
-                '<div style="background:' + esc(th.card) + '"><span>Sharpe / Max DD</span><b>' + esc(toNum(vs.sharpe, 2.15).toFixed(2)) + ' / ' + esc(toNum(vs.max_dd_pct, 14.15).toFixed(1)) + '%</b></div>' +
+                '<div style="background:' + esc(th.card) + '"><span>Example AUM (slider)</span><b>' + esc(fmtUsd(aum, { compact: true })) + '</b></div>' +
+                '<div style="background:' + esc(th.card) + '"><span>Simulated CAGR (Study)</span><b style="color:' + esc(th.accent) + '">' + (isFiniteNum(toNum(vs.cagr_pct, NaN)) ? esc(fmtPct(vs.cagr_pct, 1, true)) : '—') + '</b></div>' +
+                '<div style="background:' + esc(th.card) + '"><span>Sharpe / Max DD (Simulated)</span><b>' + (isFiniteNum(toNum(vs.sharpe, NaN)) ? esc(toNum(vs.sharpe, 0).toFixed(2)) : '—') + ' / ' + (isFiniteNum(toNum(vs.max_dd_pct, NaN)) ? esc(Math.abs(toNum(vs.max_dd_pct, 0)).toFixed(1)) + '%' : '—') + '</b></div>' +
               '</div>' +
               '<div class="ic-wl-foot"><span>Powered by APEX Institutional Engine · Cryptographic SHA-256 Audit Active</span><span>0% Carry Share · $15k/mo Flat</span></div>' +
             '</div>' +

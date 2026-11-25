@@ -25,6 +25,12 @@ if (IS_PREVIEW) document.body.classList.add("investor-preview");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const isNum = (v) => typeof v === "number" && isFinite(v);
 const DASH = '<span class="faint">–</span>';
+function mainnetTag(mn) {                                 // [text, armed] from /api/mainnet; the cap is owner-only data
+  if (!mn || typeof mn !== "object" || typeof mn.armed === "undefined") return ["MAINNET STATUS –", false];
+  if (mn.armed) return ["MAINNET ARMED", true];
+  const cap = mn.config && mn.config.cap_usd;
+  return [!VIEWER && isNum(cap) ? `MAINNET DISARMED · ${usd(cap, 0)} CAP` : "MAINNET DISARMED", false];
+}
 function usd(v, d = 0) { return isNum(v) ? (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : DASH; }
 function susd(v, d = 0) { if (!isNum(v)) return DASH; const s = (v > 0 ? "+" : v < 0 ? "−" : "") + "$" + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }); return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>`; }
 function kusd(v) { if (!isNum(v)) return DASH; const a = Math.abs(v), s = v < 0 ? "−$" : "$"; return a >= 1e6 ? s + (a / 1e6).toFixed(2) + "M" : a >= 1e4 ? s + (a / 1e3).toFixed(1) + "k" : s + a.toLocaleString("en-US", { maximumFractionDigits: 0 }); }
@@ -822,7 +828,7 @@ function activeHeroScenario(gm) {
 
 function heroModeSwitcherHtml(gm) {
   const modes = [
-    ["real_pc", "6 Stacks & Netting", "6 independent same-account stacks + pre-execution netting + verified real-PC paper book"],
+    ["real_pc", "6 Stacks & Netting", "6 independent same-account stacks + pre-execution netting + simulated (paper) real-PC study"],
     ["omnibus_82", "Alpha Frontier", "3D compounding ridge, honest 80%->160%->200-300% benchmark ladder & 91-engine omnibus"],
     ["total_12pillar", "Live Edge & MEV", "Live 6-source public market scanner, 6-vector 0-bp flashloans, 12-pillar total-system & risk oscilloscope"],
   ];
@@ -902,7 +908,7 @@ function unifiedEnginesStripHtml() {
     : `<div class="small muted">Engine heartbeats will appear once <code>/api/cockpit</code> finishes reading on-disk state.</div>`;
   return `<section class="card full" data-v20-engines-strip="1" aria-label="Unified Multi-Engine Execution Strip">
     <h2 style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
-      <span>Unified Multi-Engine Execution Strip <span class="small muted" style="font-weight:400">(${activeCnt}/${totalCnt || 8} ready/active · zero unauthorized live orders)</span></span>
+      <span>Unified Multi-Engine Execution Strip <span class="small muted" style="font-weight:400">(${totalCnt ? `${activeCnt}/${totalCnt}` : "–"} ready/active · zero unauthorized live orders)</span></span>
       <span class="aside" style="display:flex;align-items:center;gap:8px">${pill("PAPER / TESTNET / OFFLINE MODELS", "info")} ${tickAllBtn}</span>
     </h2>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;margin-top:8px">${pillsHtml}</div>
@@ -939,7 +945,7 @@ function frontierHomeHeroHtml() {
       : (hasGm
         ? (gm.forward_active
           ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `Paper Mode · Live Market Data (Tick #${ft.ledger_entries})` : "Paper Mode · Live Market Data", "ok")
-          : pill("Paper Mode · Verified Real-PC Study", "info"))
+          : pill("Paper Mode · Simulated Study (Real-PC Data)", "info"))
         : pill("Paper Shadow · Not Initialized", "warn"));
   const proProv = hasGm ? `<span class="pro-only">${pill("PAPER_SHADOW_ONLY · 0 Real Orders", "info")} ${ft.ledger_valid === true ? pill(`Ledger VALID${isNum(ft.ledger_entries) ? " (" + ft.ledger_entries + ")" : ""}`, "ok") : pill("Ledger unverified", "warn")}</span>` : "";
   const switcherHtml = heroModeSwitcherHtml(gm);
@@ -986,13 +992,13 @@ function frontierHomeHeroHtml() {
   const subParts = [];
   if (mode === "total_12pillar") {
     const p = scen.profileObj || {};
-    subParts.push(`Profile ${p.profile || UI.totalProfile} · 12 orthogonal pillars · ${ts.crises_survived || 7}/7 crises survived`);
+    subParts.push(`Profile ${p.profile || UI.totalProfile} · 12 orthogonal pillars${isNum(ts.crises_survived) && isNum(ts.crises_total) ? ` · ${ts.crises_survived}/${ts.crises_total} crises survived (model)` : ""}`);
     if (p.yr1_nav_usd && p.yr2_nav_usd && p.yr3_projected_nav_usd) {
       subParts.push(`$200k → $${(Number(p.yr1_nav_usd) / 1e3).toFixed(1)}k Yr1 → $${(Number(p.yr2_nav_usd) / 1e6).toFixed(2)}M Yr2 → $${(Number(p.yr3_projected_nav_usd) / 1e6).toFixed(2)}M Yr3`);
     }
   } else if (mode === "omnibus_82") {
     const omni = (gm && gm.full_system_omnibus) || {};
-    subParts.push(`${omni.total_sleeves || 82} sleeves (${omni.real_pc_sleeves_count || 66} Real-PC + ${omni.external_infra_sleeves_count || 16} external infra) · ENB ${isNum(scen.enb) ? scen.enb.toFixed(2) : "–"}`);
+    subParts.push(`${isNum(omni.total_sleeves) ? omni.total_sleeves : "–"} sleeves (${isNum(omni.real_pc_sleeves_count) ? omni.real_pc_sleeves_count : "–"} Real-PC + ${isNum(omni.external_infra_sleeves_count) ? omni.external_infra_sleeves_count : "–"} external infra) · ENB ${isNum(scen.enb) ? scen.enb.toFixed(2) : "–"}`);
     subParts.push("Strictly OFFLINE_FULL_SYSTEM_INFRA_MODEL · zero live orders");
   } else {
     if (isNum(hy.total_sleeves)) subParts.push(`6 independent alpha pods · ${activeCore} active engines`);
@@ -1007,10 +1013,13 @@ function frontierHomeHeroHtml() {
       ? "Mode 2 · 82-Engine Full-System Omnibus (Real-PC + 16 External Infra Models)"
       : (VIEWER ? "APEX Institutional Showcase · Realistic Paper Track Record" : "APEX Flagship Super-Stack · Realistic Paper Portfolio");
 
+  const flSv = (fl && fl.safety_verifier) || {};
+  const flGates = isNum(flSv.gates_passed) && isNum(flSv.gates_total) ? `${flSv.gates_passed}/${flSv.gates_total}` : "";   // only when the verifier reported both
+  const omniTotal = gm.full_system_omnibus && gm.full_system_omnibus.total_sleeves, omniInfra = gm.full_system_omnibus && gm.full_system_omnibus.external_infra_sleeves_count;
   const fourthKpi = mode === "total_12pillar"
-    ? kpi("Flashloans & Safety", `${fl.vectors_count || 6} vectors`, `${(fl.safety_verifier && fl.safety_verifier.gates_passed) || 0}/${(fl.safety_verifier && fl.safety_verifier.gates_total) || 8} safety gates · DRY_RUN_PLAN_ONLY`)
+    ? kpi("Flashloans & Safety", isNum(fl.vectors_count) ? `${fl.vectors_count} vectors` : DASH, `${flGates ? `${flGates} safety gates` : "safety gates not reported"} · DRY_RUN_PLAN_ONLY`)
     : mode === "omnibus_82"
-      ? kpi("Diversification (ENB)", isNum(scen.enb) ? `ENB ${scen.enb.toFixed(2)}` : DASH, `${(gm.full_system_omnibus && gm.full_system_omnibus.total_sleeves) || 82} total sleeves · 16 infra models`)
+      ? kpi("Diversification (ENB)", isNum(scen.enb) ? `ENB ${scen.enb.toFixed(2)}` : DASH, `${isNum(omniTotal) ? omniTotal : "–"} total sleeves · ${isNum(omniInfra) ? omniInfra : "–"} infra models`)
       : kpi("Active Now", `${(gm.live_target_sleeves || []).length} sleeves`, `${isNum(ft.all_exchanges_gross) ? num(ft.all_exchanges_gross, 2) + "x gross" : DASH} · ${esc(regDisp)}`);
 
   let modeBody = "";
@@ -1044,17 +1053,17 @@ function frontierHomeHeroHtml() {
     ? "OFFLINE CALIBRATED MODEL · DRY-RUN PLAN ONLY"
     : mode === "omnibus_82"
       ? "OFFLINE FULL-SYSTEM MODEL · BENCHMARK FRONTIER"
-      : (gm.forward_active ? `PAPER SHADOW · BAR ${ft.latest_bar_date || "—"}` : "VERIFIED REAL-PC STUDY · ZERO LIVE ORDERS");
+      : (gm.forward_active ? `PAPER SHADOW · BAR ${ft.latest_bar_date || "—"}` : "SIMULATED STUDY (PAPER) · ZERO LIVE ORDERS");
   const fourthVal = mode === "total_12pillar"
-    ? `${liveScan.available ? liveScan.total_live_signals + " live" : (fl.vectors_count || 6) + " vec"}`
+    ? `${liveScan.available && isNum(liveScan.total_live_signals) ? liveScan.total_live_signals + " live" : isNum(fl.vectors_count) ? fl.vectors_count + " vec" : "—"}`
     : mode === "omnibus_82"
       ? `${isNum(scen.enb) ? "ENB " + scen.enb.toFixed(1) : "—"}`
       : (isNum(imsNet.netting_compression_pct) ? `-${imsNet.netting_compression_pct.toFixed(1)}%` : `${(gm.live_target_sleeves || []).length}`);
   const fourthLbl = mode === "total_12pillar" ? "Live Signals / Safety" : mode === "omnibus_82" ? "Effective Bets (ENB)" : "Same-Account Netting";
   const fourthSub = mode === "total_12pillar"
-    ? `${(fl.safety_verifier && fl.safety_verifier.gates_passed) || 8}/8 adversarial gates pass`
+    ? (flGates ? `${flGates} adversarial gates pass` : "safety gates not reported")
     : mode === "omnibus_82"
-      ? `${(gm.full_system_omnibus && gm.full_system_omnibus.total_sleeves) || 91} sleeves modeled`
+      ? (isNum(omniTotal) ? `${omniTotal} sleeves modeled` : "sleeve count not reported")
       : `${isNum(imsNet.gross_leverage_unnetted) ? imsNet.gross_leverage_unnetted.toFixed(2) + "x -> " + imsNet.net_leverage_market.toFixed(2) + "x net" : esc(regDisp)}`;
 
   return `<section class="ax-stage" data-frontier-home="1" data-active-hero-mode="${esc(mode)}">
@@ -1083,7 +1092,7 @@ function frontierHomeHeroHtml() {
       <div class="ax-kpi">
         <span class="ax-kpi-lbl">Annual Return</span>
         <span class="ax-kpi-val">${esc(cagrDisp)}</span>
-        <span class="ax-kpi-note">${mode === "real_pc" && isNum(vs.days) ? `${vs.days}d verified real PC data` : esc(scen.provenanceLabel)}</span>
+        <span class="ax-kpi-note">${mode === "real_pc" && isNum(vs.days) ? `${vs.days}d simulated study on real-PC data` : esc(scen.provenanceLabel)}</span>
       </div>
       <div class="ax-kpi">
         <span class="ax-kpi-lbl">Sharpe / Worst DD</span>
@@ -1137,13 +1146,7 @@ PAGES.home = {
     const venuesBar = `<section class="ax-venues-strip" aria-label="Connected venues">
       <span class="mono small muted">VENUES</span>
       <div class="ember-bracket-row">
-        <span class="ember-bracket-chip"><span class="ax-dot-inline ok"></span>Hyperliquid</span>
-        <span class="ember-bracket-chip"><span class="ax-dot-inline ok"></span>Binance</span>
-        <span class="ember-bracket-chip"><span class="ax-dot-inline ok"></span>OKX</span>
-        <span class="ember-bracket-chip"><span class="ax-dot-inline ok"></span>Bybit</span>
-        <span class="ember-bracket-chip"><span class="ax-dot-inline ok"></span>IC MT5</span>
-        <span class="ember-bracket-chip"><span class="ax-dot-inline ember"></span>PumpFun</span>
-        <span class="ember-bracket-chip"><span class="ax-dot-inline ok"></span>Polymarket</span>
+        ${venueChipsHtml()}
       </div>
       <a class="mono small" href="#/treasury/venues" style="color:#ff6a2b">4-Layer Hub &rsaquo;</a>
     </section>`;
@@ -1170,6 +1173,13 @@ PAGES.home = {
           </div></details>`;
   },
 };
+function venueChipsHtml() {                              // one chip per venue the connectivity check reports, its dot from that check's tone
+  const vc = D("/api/venues/connectivity"), rows = vc && Array.isArray(vc.venues) ? vc.venues : null;
+  if (!rows) return '<span class="small muted">Venue status not loaded yet</span>';
+  if (!rows.length) return '<span class="small muted">No venues reported</span>';
+  const dot = (t) => (t === "ok" ? "ok" : t === "warn" || t === "bad" ? "warn" : "");
+  return rows.filter((v) => v && typeof v === "object").map((v) => `<span class="ember-bracket-chip" title="${esc(v.headline_status || "")}"><span class="ax-dot-inline ${dot(v.status_tone)}"></span>${esc(v.short_label || v.label || v.id || "")}</span>`).join("");
+}
 function needs() {
   const out = [], o = D("/api/overview"), dk = D("/api/desk"), mn = D("/api/mainnet");
   if (mn && mn.flatten) out.push({ text: "[Mainnet] FLATTEN is active on real-money account", go: "#/risk", where: "Risk" });
@@ -1211,7 +1221,7 @@ function venuesHtml() {
     const e = dk.engine || {};
     tiles.push(`<div class="venue"><b>Hyperliquid testnet</b>${L.ok ? pill(`Trading · ${dk.testnet_runner || "?"}`, "ok") : pill("Not read", "bad")}<span class="small muted">${e.status ? `Last pass ${esc(e.status)} ${ago(tms(e.at))}` : esc(L.error || "")}</span></div>`);
     const rd = dk.mainnet_readiness;
-    tiles.push(`<div class="venue"><b>Hyperliquid mainnet</b>${dk.mainnet_armed ? pill("Armed: real money", "bad") : pill(`Not armed${mn && mn.config && isNum(mn.config.cap_usd) ? " · " + usd(mn.config.cap_usd) + " cap" : ""}`, "warn")}<span class="small muted">${rd ? `${rd.green} of ${rd.total} go-live checks green` : ""}</span></div>`);
+    tiles.push(`<div class="venue"><b>Hyperliquid mainnet</b>${dk.mainnet_armed ? pill("Armed: real money", "bad") : pill(`Not armed${!VIEWER && mn && mn.config && isNum(mn.config.cap_usd) ? " · " + usd(mn.config.cap_usd) + " cap" : ""}`, "warn")}<span class="small muted">${rd ? `${rd.green} of ${rd.total} go-live checks green` : ""}</span></div>`);
   } else tiles.push(`<div class="venue">${failNote("/api/desk", null, "the trading desk")}</div>`);
   if (rr.length) tiles.push(`<div class="venue"><b>Paper books</b>${pill(`${paperBooks().length} running`, "")}<span class="small muted">simulated at real prices</span></div>`);
   for (const v of (a2 && a2.venues) || []) if (v.name !== "hyperliquid" && v.order_path !== "live") tiles.push(`<div class="venue"><b>${esc(v.label)}</b>${pill(v.order_path === "read-only" ? "Read-only" : "Not connected", "")}<span class="small muted">${v.now ? (v.now.open ? "market open now" : "market closed now") : ""}</span></div>`);
@@ -1549,7 +1559,7 @@ PAGES.risk = {
         }
       }
       limits = `<section class="card"><h2>${title}</h2>${g.join("")}${UI.money === "live" ? src("Mainnet config", M("/api/mainnet").at, M("/api/mainnet").cached) + (A.ok ? s : "") : s}
-        ${UI.money === "live" && isNum(mnc.cap_usd) ? `<span class="small muted">Sized on at most ${usd(mnc.cap_usd)} (hard cap ${usd((D("/api/mainnet") || {}).hard_cap)}).</span>` : ""}
+        ${UI.money === "live" && !VIEWER && isNum(mnc.cap_usd) ? `<span class="small muted">Sized on at most ${usd(mnc.cap_usd)} (hard cap ${usd((D("/api/mainnet") || {}).hard_cap)}).</span>` : ""}
         ${R && isNum(R.stopDd) ? `<span class="small muted">The runner's own stop counts from its all-time peak: ${upct(R.stopDd)} now.</span>` : ""}</section>`;
     }
     // liquidation distance
@@ -1596,7 +1606,7 @@ PAGES.risk = {
           <span class="small soft">Inspect 8-component PnL attribution, live liquidation clusters, 3-model AI council consensus, and all 10 go-live readiness gates.</span>
         </div>
         <div class="wr-risk-banner-actions">
-          ${mnBanner.armed ? pill("MAINNET ARMED", "bad") : pill("MAINNET DISARMED · $5k CAP", "ok")}
+          ${(([t, armed]) => pill(t, armed ? "bad" : mnBanner.config ? "ok" : ""))(mainnetTag(D("/api/mainnet")))}
           <a class="lh-btn-primary" href="#/risk/warroom">Open War Room &rsaquo;</a>
         </div>
       </div>
@@ -2211,7 +2221,7 @@ function grandMainHeroHtml() {
   const ft = gm.forward_tick || {}, vs = gm.verified_study || {}, hy = gm.sleeve_hygiene || {};
   const liveBadge = gm.forward_active
     ? pill(isNum(ft.ledger_entries) && ft.ledger_entries > 0 ? `LIVE REALISTIC PAPER · Tick #${ft.ledger_entries}` : "LIVE REALISTIC PAPER", "ok")
-    : (gm.enabled ? pill("PAPER SHADOW ENABLED · AWAITING TICK", "warn") : pill("REAL-PC VERIFIED · SHADOW OFF", "warn"));
+    : (gm.enabled ? pill("PAPER SHADOW ENABLED · AWAITING TICK", "warn") : pill("SIMULATED STUDY · SHADOW OFF", "warn"));
   const ledgerBadge = ft.ledger_valid === true
     ? pill(isNum(ft.ledger_entries) ? `Ledger VALID (${ft.ledger_entries})` : "Ledger VALID", "ok")
     : pill("Ledger unverified", "warn");
@@ -2274,7 +2284,7 @@ function grandMainHeroHtml() {
     ${heroModeSwitcherHtml(gm)}
     <span class="small soft">Six uncorrelated systematic pods running independently on one account with pre-execution netting, no-mid-fill realistic costs, and ≤80% per-venue margin caps (${spanClause}real spreads &amp; funding).${hygieneClause}</span>
     <section class="kpis" style="margin-top:10px">
-      ${kpi("Verified Annual Return", esc(cagrDisp), `Paper NAV ${esc(navDisp)} · Pure HL ${esc(hlCagr)}`)}
+      ${kpi("Simulated Annual Return (Study)", esc(cagrDisp), `Paper NAV ${esc(navDisp)} · Pure HL ${esc(hlCagr)}`)}
       ${kpi("Risk-Adjusted Quality", esc(srDisp), `${esc(ddDisp)}${oosDisp ? " · " + esc(oosDisp) : ""}`)}
       ${kpi("Same-Account Netting", esc(netCompTxt), esc(netSubTxt))}
       ${kpi("Active Core Engines", `${targets.length} active`, `${esc(ft.regime || "Normal")} regime · Bar ${esc(ft.latest_bar_date || DASH)}`)}
@@ -2349,8 +2359,9 @@ function warRoomHtml() {
   const passN = gates.filter((g) => g && String(g.status).toUpperCase() === "PASS").length;
   const warnN = gates.filter((g) => g && String(g.status).toUpperCase() === "WARN").length;
   const blockN = gates.filter((g) => g && String(g.status).toUpperCase() === "BLOCK").length;
-  const scorePct = isNum(gl.readiness_score_pct) ? Math.min(95, gl.readiness_score_pct) : 0;
+  const scorePct = isNum(gl.readiness_score_pct) ? Math.min(95, gl.readiness_score_pct) : null;
 
+  const mnT = mainnetTag(D("/api/mainnet"));
   const isFlatten = Boolean(mn.flatten);
   const isHalt = Boolean(mn.halt);
   const defcon = isFlatten
@@ -2361,19 +2372,22 @@ function warRoomHtml() {
         ? { code: "DEFCON 4", label: "LIVE ARMED", cls: "warn" }
         : { code: "DEFCON 5", label: "NOMINAL · SAFE LOCK", cls: "ok" };
 
-  const startEq = isNum(wf.start_equity) ? wf.start_equity : 100000;
-  const endEq = isNum(wf.end_equity) ? wf.end_equity : startEq;
-  const netPnl = endEq - startEq;
-  const netBp = startEq > 0 ? (netPnl / startEq) * 10000 : 0;
-  const reconciled = wf.reconciled !== false && Math.abs(Number(wf.residual_usd) || 0) < 1e-4;
+  const netPnl = isNum(wf.start_equity) && isNum(wf.end_equity) ? wf.end_equity - wf.start_equity : null;
+  const netBp = isNum(netPnl) && wf.start_equity > 0 ? (netPnl / wf.start_equity) * 10000 : null;
+  const wfSample = wf.source === "sample_institutional_model";            // war_room_data's built-in illustration when no attribution state exists
+  const residualKnown = !wfSample && (wf.reconciled === true || isNum(wf.residual_usd));   // a seal needs a reported residual or reconcile flag
+  const reconciled = residualKnown && wf.reconciled !== false && (!isNum(wf.residual_usd) || Math.abs(wf.residual_usd) < 1e-4);
 
-  const nearBp = isNum(liq.nearest_magnet_bp) ? liq.nearest_magnet_bp : 0;
-  const imb = isNum(liq.imbalance_ratio) ? liq.imbalance_ratio : 0;
-  const imbLabel = imb > 0.05 ? `Short Squeeze +${(imb * 100).toFixed(0)}%` : imb < -0.05 ? `Long Flush ${(imb * 100).toFixed(0)}%` : "Balanced Book";
+  const nearBp = isNum(liq.nearest_magnet_bp) ? liq.nearest_magnet_bp : null;
+  const imb = isNum(liq.imbalance_ratio) ? liq.imbalance_ratio : null;
+  const imbLabel = imb === null ? "Imbalance not reported" : imb > 0.05 ? `Short Squeeze +${(imb * 100).toFixed(0)}%` : imb < -0.05 ? `Long Flush ${(imb * 100).toFixed(0)}%` : "Balanced Book";
 
-  const consPct = isNum(cn.consensus_score_pct) ? cn.consensus_score_pct : (isNum(cn.consensus_pct) ? cn.consensus_pct : 100);
-  const omsT = (cn.audit_tallies && cn.audit_tallies.oms) || { closed: 12, total: 12 };
-  const termT = (cn.audit_tallies && cn.audit_tallies.terminal) || { closed: 6, total: 6 };
+  const consPct = isNum(cn.consensus_score_pct) ? cn.consensus_score_pct : (isNum(cn.consensus_pct) ? cn.consensus_pct : null);
+  const tally = (t) => (t && isNum(t.closed) && isNum(t.total) ? `${t.closed}/${t.total}` : "–");
+  const omsT = tally(cn.audit_tallies && cn.audit_tallies.oms), termT = tally(cn.audit_tallies && cn.audit_tallies.terminal);
+  const secF = ((((dq && dq.sections) || {}).custody_and_key_security) || {}).facts || {};
+  const secTxt = typeof secF.security_checks_passed === "string" && typeof secF.static_security_audit_ok === "boolean"
+    ? `${secF.security_checks_passed} Security Audit ${secF.static_security_audit_ok ? "PASS" : "FAIL"}` : "Security audit not in the DDQ yet";
 
   const sc = (dq && dq.section_counts) || {};
   const ddqStatus = (dq && dq.overall_status) ? String(dq.overall_status) : "DDQ not generated";
@@ -2388,7 +2402,7 @@ function warRoomHtml() {
 
   const councilHtml = hasWR && typeof window.ApexWarRoom.renderAiCouncilRoom === "function"
     ? window.ApexWarRoom.renderAiCouncilRoom(cn, { theme: UI.themeId })
-    : `<section class="card full"><h2>AI Multi-Model Council (Advisory Only)</h2><div class="small muted">Consensus ${num(consPct, 1)}%</div></section>`;
+    : `<section class="card full"><h2>AI Multi-Model Council (Advisory Only)</h2><div class="small muted">Consensus ${isNum(consPct) ? `${num(consPct, 1)}%` : "not reported"}</div></section>`;
   const goLiveHtml = hasWR && typeof window.ApexWarRoom.renderGoLiveMissionControl === "function"
     ? window.ApexWarRoom.renderGoLiveMissionControl(gl, { theme: UI.themeId })
     : `<section class="card full"><h2>Go-Live 10-Gate Mission Control</h2><div class="small muted">Verdict: ${esc(gl.verdict || "PENDING")}</div></section>`;
@@ -2403,7 +2417,7 @@ function warRoomHtml() {
         <div class="wr-hero-title">
           <div class="wr-defcon-row">
             <span class="wr-defcon is-${defcon.cls}"><i class="wr-pulse"></i>${esc(defcon.code)} · ${esc(defcon.label)}</span>
-            <span class="lh-tag ${mn.armed ? "is-amber" : "is-ok"}">${mn.armed ? "MAINNET ARMED" : "MAINNET DISARMED · $5k CAP"}</span>
+            <span class="lh-tag ${mnT[1] ? "is-amber" : mn.config ? "is-ok" : "is-info"}">${esc(mnT[0])}</span>
             <span class="lh-tag is-info">READ-ONLY · ZERO ORDER AUTHORITY</span>
           </div>
           <h2>APEX War Room &amp; Mission Control</h2>
@@ -2420,30 +2434,30 @@ function warRoomHtml() {
       <div class="wr-kpi-strip">
         <div class="wr-kpi">
           <span>Go-Live Readiness</span>
-          <b class="${blockN > 0 ? "down" : "up"}">${num(scorePct, 0)}% <small>/ 95% cap</small></b>
+          <b class="${blockN > 0 ? "down" : "up"}">${isNum(scorePct) ? `${num(scorePct, 0)}%` : DASH} <small>/ 95% cap</small></b>
           <small>${passN} pass · ${warnN} attention · ${blockN} blocked</small>
         </div>
         <div class="wr-kpi">
           <span>PnL Attribution Seal</span>
-          <b class="${netPnl >= 0 ? "up" : "down"}">${susd(netPnl)} <small>(${netBp >= 0 ? "+" : ""}${num(netBp, 0)} bp)</small></b>
-          <small>${reconciled ? "&#10003; 0.00 Residual Verified" : "Residual drift flagged"}</small>
+          <b class="${isNum(netPnl) && !wfSample && netPnl < 0 ? "down" : "up"}">${wfSample ? "Sample model" : `${susd(netPnl)}${isNum(netBp) ? ` <small>(${netBp >= 0 ? "+" : ""}${num(netBp, 0)} bp)</small>` : ""}`}</b>
+          <small>${wfSample ? "Illustration only · no attribution state on disk" : !residualKnown ? "Residual not reported" : reconciled ? "&#10003; 0.00 residual (reconciled)" : "Residual drift flagged"}</small>
         </div>
         <div class="wr-kpi">
           <span>Nearest Liq. Magnet</span>
-          <b class="${nearBp >= 0 ? "down" : "up"}">${nearBp >= 0 ? "+" : ""}${num(nearBp, 0)} bp <small>${esc(liq.symbol || "BTC-PERP")}</small></b>
+          <b class="${isNum(nearBp) && nearBp < 0 ? "up" : "down"}">${isNum(nearBp) ? `${nearBp >= 0 ? "+" : ""}${num(nearBp, 0)} bp` : DASH} <small>${esc(liq.symbol || "")}</small></b>
           <small>${esc(imbLabel)}</small>
         </div>
         <div class="wr-kpi">
           <span>AI Safety Council</span>
-          <b class="up">${num(consPct, 0)}% <small>Consensus</small></b>
-          <small>${esc(String(omsT.closed || 12))}/${esc(String(omsT.total || 12))} OMS · ${esc(String(termT.closed || 6))}/${esc(String(termT.total || 6))} UI Closed</small>
+          <b class="up">${isNum(consPct) ? `${num(consPct, 0)}%` : DASH} <small>Consensus</small></b>
+          <small>${esc(omsT)} OMS · ${esc(termT)} UI Closed</small>
         </div>
       </div>
 
       <div class="wr-tabs" role="tablist" aria-label="War Room command views">
         <button type="button" class="wr-tab${tab === "radar" ? " is-on" : ""}" data-wr-tab="radar" role="tab" aria-selected="${tab === "radar"}">1. Tactical Radar &amp; Attribution</button>
-        <button type="button" class="wr-tab${tab === "council" ? " is-on" : ""}" data-wr-tab="council" role="tab" aria-selected="${tab === "council"}">2. AI Safety Council (${Array.isArray(cn.providers) ? cn.providers.length : 3}/3)</button>
-        <button type="button" class="wr-tab${tab === "gates" ? " is-on" : ""}" data-wr-tab="gates" role="tab" aria-selected="${tab === "gates"}">3. 10-Gate Launch Control (${passN}/${gates.length || 10})</button>
+        <button type="button" class="wr-tab${tab === "council" ? " is-on" : ""}" data-wr-tab="council" role="tab" aria-selected="${tab === "council"}">2. AI Safety Council${Array.isArray(cn.providers) ? ` (${cn.providers.length})` : ""}</button>
+        <button type="button" class="wr-tab${tab === "gates" ? " is-on" : ""}" data-wr-tab="gates" role="tab" aria-selected="${tab === "gates"}">3. 10-Gate Launch Control${gates.length ? ` (${passN}/${gates.length})` : ""}</button>
         <span class="wr-tab-src">${src("war_room_data.py", wrm.at, wrm.cached)}</span>
       </div>
     </section>
@@ -2453,7 +2467,7 @@ function warRoomHtml() {
         <section class="card wr-chart-card">
           <div class="wr-canvas-bar">
             <h2>8-Component PnL Attribution Waterfall</h2>
-            <span class="lh-tag ${reconciled ? "is-ok" : "is-amber"}">${reconciled ? "&#10003; 0.00 Residual" : "Check Residual"}</span>
+            <span class="lh-tag ${reconciled ? "is-ok" : "is-amber"}">${wfSample ? "SAMPLE MODEL · NOT A RESULT" : !residualKnown ? "Residual not reported" : reconciled ? "&#10003; 0.00 Residual" : "Check Residual"}</span>
           </div>
           <div class="wr-canvas-wrap"><canvas id="wr-waterfall" class="wr-canvas" width="760" height="340" aria-label="8-component PnL attribution waterfall"></canvas></div>
         </section>
@@ -2473,7 +2487,7 @@ function warRoomHtml() {
         <div class="wr-def-item">
           <span>Kill-Switch Lock</span>
           <b class="${isFlatten ? "down" : isHalt ? "warn-t" : "up"}">${isFlatten ? "FLATTEN ARMED" : isHalt ? "HALTED" : (mnKs.loop_alive ? "Heartbeat Alive" : "Standby · Disarmed")}</b>
-          <small>Mainnet cap ${usd((mn.config && mn.config.cap_usd) || 5000, 0)} · 10% DD / 3% Day stop</small>
+          <small>${!VIEWER && mn.config && isNum(mn.config.cap_usd) ? `Mainnet cap ${usd(mn.config.cap_usd, 0)} · ` : ""}${mn.config && isNum(mn.config.max_dd) && isNum(mn.config.max_day) ? `${num(mn.config.max_dd * 100, 0)}% DD / ${num(mn.config.max_day * 100, 0)}% Day stop` : "Stops: mainnet config not read"}</small>
         </div>
         <div class="wr-def-item">
           <span>Exchange Resting Stops</span>
@@ -2488,7 +2502,7 @@ function warRoomHtml() {
         <div class="wr-def-item">
           <span>Investor DDQ &amp; Audit</span>
           <b class="${ddqTone}">${esc(ddqTxt)}</b>
-          <small>7/7 Security Audit PASS · Owner Sign-Off Lock</small>
+          <small>${esc(secTxt)} · Owner Sign-Off Lock</small>
         </div>
       </section>
     </div>
@@ -2500,7 +2514,7 @@ function warRoomHtml() {
     <div class="wr-panel" data-wr-panel="gates"${tab !== "gates" ? " hidden" : ""}>
       <div class="wr-gfilters" role="group" aria-label="Filter launch gates">
         <span class="small muted">Filter gates:</span>
-        <button type="button" class="wr-gchip${gf === "ALL" ? " is-on" : ""}" data-wr-gfilter="ALL">All ${gates.length || 10}</button>
+        <button type="button" class="wr-gchip${gf === "ALL" ? " is-on" : ""}" data-wr-gfilter="ALL">All${gates.length ? ` ${gates.length}` : ""}</button>
         <button type="button" class="wr-gchip${gf === "PASS" ? " is-on" : ""}" data-wr-gfilter="PASS">Passed (${passN})</button>
         <button type="button" class="wr-gchip${gf === "WARN" ? " is-on" : ""}" data-wr-gfilter="WARN">Attention (${warnN})</button>
         <button type="button" class="wr-gchip${gf === "BLOCK" ? " is-on" : ""}" data-wr-gfilter="BLOCK">Blocked (${blockN})</button>
