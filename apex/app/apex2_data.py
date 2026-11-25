@@ -2220,7 +2220,14 @@ def _build_unified_engines_status(
         "active": ts_avail,
         "live_order_capable": False,
         "headline": f"+{ts_cagr:.2f}% Max-Prop" if isinstance(ts_cagr, (int, float)) else (ts_suite.get("status") or "Warming"),
-        "detail": f"{ts_suite.get('pillar_count') or 12} pillars · 7/7 crises · offline model",
+        "detail": " · ".join(
+            x for x in (
+                f"{ts_suite.get('pillar_count')} pillars" if isinstance(ts_suite.get("pillar_count"), int) else None,
+                f"{ts_suite.get('crises_survived')}/{ts_suite.get('crises_total')} crises survived (model)"
+                if isinstance(ts_suite.get("crises_survived"), int) and isinstance(ts_suite.get("crises_total"), int) else None,
+                "offline model",
+            ) if x
+        ),
         "age_s": None,
         "updated_utc": None,
     }
@@ -2236,7 +2243,11 @@ def _build_unified_engines_status(
         "tone": "info" if fl_avail else "warn",
         "active": fl_avail,
         "live_order_capable": False,
-        "headline": f"{fl_suite.get('vectors_count', 0)} vectors · {fl_sv.get('gates_passed', 0)}/{fl_sv.get('gates_total', 8)} gates",
+        "headline": (
+            f"{fl_suite.get('vectors_count')} vectors · {fl_sv.get('gates_passed')}/{fl_sv.get('gates_total')} gates"
+            if fl_avail and all(isinstance(v, int) and not isinstance(v, bool) for v in (fl_suite.get("vectors_count"), fl_sv.get("gates_passed"), fl_sv.get("gates_total")))
+            else "not available"
+        ),
         "detail": "DRY_RUN_PLAN_ONLY · 0 live broadcasts",
         "age_s": None,
         "updated_utc": None,
@@ -2311,6 +2322,11 @@ def warm_frontier_v20_suites(root: Optional[Path] = None) -> Dict[str, Any]:
     return {"total_system_available": bool(ts.get("available")), "flashloan_available": bool(fl.get("available"))}
 
 
+def _is_owner_role(role: Any) -> bool:
+    """True only for the explicit owner role. Unknown, empty or misspelled roles are treated as viewers (fail closed)."""
+    return isinstance(role, str) and role.strip().lower() == "owner"
+
+
 def _load_grand_main_live_cockpit(
     base: Path,
     role: str = "owner",
@@ -2335,7 +2351,7 @@ def _load_grand_main_live_cockpit(
     sum_p = gm_dir / "grand_main_summary.json"
     cfg_p = base / "state" / "mainnet" / "config.json"
     mainnet_armed = (base / "state" / "mainnet" / "ARMED").is_file()
-    is_owner = str(role or "").lower() not in ("viewer", "lp", "read_only", "readonly")
+    is_owner = _is_owner_role(role)                # fail closed: only an explicit "owner" sees owner-only fields
 
     def _reject_nonfinite(tok: str) -> None:
         raise ValueError(f"Non-finite JSON constant: {tok}")
@@ -3321,17 +3337,17 @@ def _load_live_launch_hub(
             "frozen_bundle_path": "state/releases/apex-mev-launch-v1.tar.gz",
             "whitelist_verified": bool(pref_d.get("allTargetsHaveBytecode")),
             "whitelist_count": len(pref_d.get("verifiedWhitelist") or []),
-            "est_deploy_gas_usd": _lh_fnum(pref_d.get("estDeployGasUsd"), 4) or 0.013,
+            "est_deploy_gas_usd": _lh_fnum(pref_d.get("estDeployGasUsd"), 4),
             "contract_deployed": contract_deployed,
             "executor_address_masked": masked_exec,
             "mev_bot_armed": mev_armed,
             "mainnet_armed": bool(mainnet_armed),
-            "mainnet_cap_usd": _lh_fnum(hl_active_cap, 0) or 5000.0,
+            "mainnet_cap_usd": _lh_fnum(hl_active_cap, 0),       # None when state/mainnet/config.json has no cap: never a default
             "bybit_binance_api_connected": False,
         },
         "live_mev_telemetry": {
             "hyperevm_block": _lh_inum(ws_last.get("blockNumber") or pref_d.get("blockNumber")) or 0,
-            "hyperevm_gas_gwei": _lh_fnum(ws_last.get("gasGwei") or pref_d.get("gasGwei"), 4) or 0.1,
+            "hyperevm_gas_gwei": _lh_fnum(ws_last.get("gasGwei") or pref_d.get("gasGwei"), 4),
             "hyperevm_latency_ms": _lh_inum(ws_last.get("latencyMs")) or 0,
             "hyperevm_mode": _lh_sval(ws_last.get("mode"), 32) or "DRY_RUN_WS_KEEPER",
             "hyperevm_as_of_utc": _lh_sval(ws_last.get("asOfUtc") or pref_d.get("asOfUtc"), 48),
@@ -3344,8 +3360,8 @@ def _load_live_launch_hub(
             "live_tx_succeeded": live_tx_succeeded,
             "real_captured_profit_usd": 0.0,
             "solana_sol_usd": _lh_fnum(jito_last.get("solUsd"), 2),
-            "solana_jito_p50_usd": _lh_fnum(jito_last.get("jitoP50Usd") or sj_tip.get("p50_usd"), 5) or 0.0001,
-            "solana_jito_p95_usd": _lh_fnum(jito_last.get("jitoP95Usd") or sj_tip.get("p95_usd"), 5) or 0.0009,
+            "solana_jito_p50_usd": _lh_fnum(jito_last.get("jitoP50Usd") or sj_tip.get("p50_usd"), 5),
+            "solana_jito_p95_usd": _lh_fnum(jito_last.get("jitoP95Usd") or sj_tip.get("p95_usd"), 5),
             "solana_latency_ms": _lh_inum(jito_last.get("latencyMs")) or 0,
             "solana_as_of_utc": _lh_sval(jito_last.get("asOfUtc"), 48),
         },
@@ -3355,7 +3371,7 @@ def _load_live_launch_hub(
             "xarb_monthly_est_usd": _lh_fnum(xa_sum.get("est_monthly_funding_usd") or xa_sum.get("projected_haircut_monthly_usd"), 0) or 0.0,
             "xarb_top_pairs": top_xarb_pairs,
             "testnet_runner": tn_runner,
-            "testnet_gear": _lh_inum(max_profit_blueprint.get("testnet_gear")) or 3,
+            "testnet_gear": _lh_inum(max_profit_blueprint.get("testnet_gear")),
             "concentrated_tickets": len(conc_d.get("tickets") or []),
             "vault_extracted_usd": _lh_fnum(live_edge_book.get("extracted_profit_vault_usd"), 2) or 0.0,
             "partial_harvests_count": _lh_inum(live_edge_book.get("partial_harvests_count")) or 0,
@@ -3439,7 +3455,7 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
     from . import terminal_layouts as TL
 
     base = Path(root) if root is not None else Path(".")
-    norm_role = "viewer" if str(role or "").lower() in ("viewer", "lp", "read_only", "readonly") else "owner"
+    norm_role = "owner" if _is_owner_role(role) else "viewer"      # fail closed: unknown or empty roles get the viewer payload
     key = f"cockpit:{base.resolve()}:{norm_role}"
     now_t = time.time()
     if ttl_s > 0:
