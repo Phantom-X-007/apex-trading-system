@@ -1,67 +1,122 @@
 /**
- * APEX Wave 28 — HyperEVM (Chain ID 999) Pre-Flight Verifier & 1-Command Deployer
- * for `contracts/ApexAtomicFlashExecutor.sol` (Zero Foundry required).
+ * APEX MEV kit v2 — HyperEVM (chain 999) pre-flight verifier and one-command deployer for
+ * contracts/ApexAtomicFlashExecutor.sol.
  *
- * Constitutional Safety Boundaries:
- *   - Default mode (`node mev_bot/deploy_executor.mjs`): 100% READ-ONLY DRY_RUN (`liveBroadcast: false`).
- *     Verifies Chain ID === 999, live gas, compiled bytecode, and on-chain bytecode for every
- *     initial whitelist contract without touching any private key.
- *   - Live deploy mode (`--broadcast`): HARD-REFUSES unless ALL of the following are true:
- *       1. `APEX_DEPLOY_ARMED=1`
- *       2. Valid 32-byte `APEX_DEPLOYER_KEY` in environment / `mev_bot/.env`
- *       3. Live Chain ID === 999 & all initial whitelist targets have verified bytecode
- *       4. Deployer wallet balance >= 0.005 HYPE
- *   - Never prints or writes private keys to disk or logs.
+ * Default (`node mev_bot/deploy_executor.mjs`): READ-ONLY DRY RUN (liveBroadcast: false). Checks chain id 999, the
+ * launch lock, every pool (bytecode, factory round-trip, decimals, and the swap callback it calls), HyperLend's pool
+ * against its addresses provider, the deployment's gas against the live block gas limit, and the roles.
+ *
+ * Live (`--broadcast`) refuses unless ALL hold:
+ *   1. APEX_DEPLOY_ARMED=1
+ *   2. launch lock intact with the compiled artifact (bytecode hash sealed)
+ *   3. every whitelisted target verified on chain (above)
+ *   4. APEX_OWNER_ADDRESS and APEX_TREASURY_ADDRESS set (cold wallets) and different from the deployer
+ *      (override only with APEX_ALLOW_HOT_OWNER=1); APEX_DEPLOYER_KEY valid; balance >= 0.01 HYPE
+ * The deployer becomes the operator (hot key) unless APEX_OPERATOR_ADDRESS names another address.
+ * When the deployment needs more gas than a small block holds, big blocks are switched on for the deployer, the
+ * contract is deployed, and big blocks are switched off again (always, even on failure).
+ * After deploying it checks the runtime bytecode keccak against the artifact and reads back every role.
+ * Never prints or writes a private key.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertLaunchLockIntact, verifyLaunchLock } from "./verify_launch_lock.mjs";
+import { ethers } from "ethers";
+import { verifyLaunchLock } from "./verify_launch_lock.mjs";
+import {
+  CHAIN_ID, PUBLIC_RPC, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK,
+  makeRpc, inspectPool, loadArtifact, sleep, fetchHlMids,
+} from "./hyperevm_common.mjs";
+import { setBigBlocks } from "./hl_big_blocks.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, "..");
-
-// Optional dotenv load from mev_bot/.env (never fails if dotenv or .env is absent)
 try {
-  const dotenv = await import("dotenv");
   const envFile = path.join(__dirname, ".env");
-  if (fs.existsSync(envFile)) {
-    dotenv.config({ path: envFile, quiet: true });
-  }
+  if (fs.existsSync(envFile)) (await import("dotenv")).config({ path: envFile, quiet: true });
 } catch {
-  // Pure read-only preflight works even without node_modules installed.
+  // dry run works without node_modules/dotenv
 }
 
-const RPC_URL = process.env.APEX_HYPEREVM_RPC_URL || "https://rpc.hyperliquid.xyz/evm";
-const VERIFIED_WHITELIST = [
-  { name: "HyperLend_Pool_AaveV3", address: "0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b" },
-  { name: "ProjectX_UBTC_WHYPE_V3", address: "0x0D6ECB912b6ee160e95Bc198b618Acc1bCb92525" },
-  { name: "HyperSwap_UBTC_WHYPE_V3", address: "0x3A36B04bcC1D5E2E303981eF643D2668E00b43e7" },
-  { name: "ProjectX_UETH_WHYPE_V3", address: "0xaf80230eB13222DB743C21762f65A046bb5F5437" },
-  { name: "Nest_UETH_WHYPE_Algebra", address: "0x998007a512531d9081e116F85605C40d41Abd4f1" },
-];
+const RPC_URL = process.env.APEX_HYPEREVM_RPC_URL || PUBLIC_RPC;
+const OUT_DIR = path.join(ROOT, "state", "paper", "mev_bot");
+const MIN_DEPLOYER_HYPE = 0.01;
+const DEPLOY_WAIT_MS = 300_000;          // big blocks come about once a minute
 
-async function rpc(method, params) {
-  const res = await fetch(RPC_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "User-Agent": "APEX-DeployPreflight/2.0" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(10000),
-  });
-  return res.json();
+function addrOrNull(v) {
+  const s = String(v || "").trim();
+  return ethers.isAddress(s) ? ethers.getAddress(s) : null;
 }
 
-function loadCompiledArtifact() {
-  const artifactPath = path.join(__dirname, "artifacts", "ApexAtomicFlashExecutor.json");
-  if (!fs.existsSync(artifactPath)) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(artifactPath, "utf-8"));
-    if (Array.isArray(parsed.abi) && typeof parsed.bytecode === "string" && parsed.bytecode.startsWith("0x")) {
-      return parsed;
+export async function preflight({ rpc = makeRpc(RPC_URL), deployer = null, owner = null, treasury = null, operator = null } = {}) {
+  const artifact = loadArtifact();
+  const lock = verifyLaunchLock({ requireArtifact: true });
+  const chainId = Number(BigInt(await rpc.call("eth_chainId", [])));
+  const block = await rpc.call("eth_getBlockByNumber", ["latest", false]);
+  const blockGasLimit = block?.gasLimit ? BigInt(block.gasLimit) : SMALL_BLOCK_GAS_FALLBACK;
+  const gasPriceWei = BigInt(await rpc.call("eth_gasPrice", []));
+
+  const pools = [];
+  for (const p of POOLS) pools.push(await inspectPool(rpc, p));
+  const providerIface = new ethers.Interface(["function getPool() view returns (address)"]);
+  const hlPoolRaw = await rpc.call("eth_call", [{ to: HYPERLEND.addressesProvider, data: providerIface.encodeFunctionData("getPool") }, "latest"]);
+  const hlPool = providerIface.decodeFunctionResult("getPool", hlPoolRaw)[0];
+  const hyperlendOk = hlPool.toLowerCase() === HYPERLEND.pool.toLowerCase();
+
+  const whitelist = [HYPERLEND.pool, ...pools.filter((p) => p.ok).map((p) => p.address)];
+  const morpho = addrOrNull(process.env.APEX_MORPHO_ADDRESS);
+  let morphoOk = null;
+  if (morpho) {
+    const code = await rpc.call("eth_getCode", [morpho, "latest"]);
+    morphoOk = typeof code === "string" && code.length > 4;
+    if (morphoOk) whitelist.push(morpho);
+  }
+
+  let deployGas = null;
+  let deployGasError = null;
+  if (artifact) {
+    const from = deployer || "0x000000000000000000000000000000000000dEaD";
+    const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode);
+    const tx = await factory.getDeployTransaction(owner || from, operator || from, treasury || from, whitelist);
+    try {
+      deployGas = BigInt(await rpc.call("eth_estimateGas", [{ from, data: tx.data }]));
+    } catch (err) {
+      deployGasError = String(err?.message || err).slice(0, 160);
     }
-  } catch {
-    return null;
+  }
+  const needsBigBlocks = deployGas != null && deployGas > (blockGasLimit * 95n) / 100n;
+  return {
+    asOfUtc: new Date().toISOString(),
+    chainId,
+    chainOk: chainId === CHAIN_ID,
+    blockNumber: Number(BigInt(block?.number || "0x0")),
+    blockGasLimit: Number(blockGasLimit),
+    gasPriceGwei: Number(gasPriceWei) / 1e9,
+    artifactCompiled: Boolean(artifact),
+    deployedBytecodeBytes: artifact?.deployedBytecodeBytes ?? null,
+    deployedBytecodeKeccak: artifact?.deployedBytecodeKeccak ?? null,
+    launchLockVerified: lock.ok,
+    launchLockErrors: lock.errors,
+    pools: pools.map((p) => ({ label: p.label, address: p.address, ok: p.ok, callback: p.callback, feePpm: p.feePpm, reasons: p.reasons })),
+    allPoolsOk: pools.every((p) => p.ok),
+    hyperlendPool: HYPERLEND.pool,
+    hyperlendOk,
+    morpho,
+    morphoOk,
+    whitelist,
+    deployGas: deployGas == null ? null : Number(deployGas),
+    deployGasError,
+    needsBigBlocks,
+    estDeployCostHype: deployGas == null ? null : Number(deployGas * gasPriceWei) / 1e18,
+  };
+}
+
+async function waitForCode(provider, address, timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    const code = await provider.getCode(address).catch(() => "0x");
+    if (code && code !== "0x") return code;
+    await sleep(3000);
   }
   return null;
 }
@@ -72,145 +127,155 @@ async function main() {
   if (wantBroadcast && process.env.APEX_DEPLOY_ARMED !== "1") {
     throw new Error("CONSTITUTIONAL_GUARD: refusing --broadcast without APEX_DEPLOY_ARMED=1");
   }
+  const rawKey = (process.env.APEX_DEPLOYER_KEY || "").trim();
+  const normKey = rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`;
+  const haveKey = /^0x[0-9a-fA-F]{64}$/.test(normKey);
+  const deployerAddr = haveKey ? new ethers.Wallet(normKey).address : addrOrNull(args[args.indexOf("--deployer") + 1]);
+  const owner = addrOrNull(process.env.APEX_OWNER_ADDRESS);
+  const treasury = addrOrNull(process.env.APEX_TREASURY_ADDRESS);
+  const operator = addrOrNull(process.env.APEX_OPERATOR_ADDRESS) || deployerAddr;
 
-  const solPath = path.join(ROOT, "contracts", "ApexAtomicFlashExecutor.sol");
-  if (!fs.existsSync(solPath)) throw new Error(`Missing contract: ${solPath}`);
-
-  const artifact = loadCompiledArtifact();
-  const lockStatus = verifyLaunchLock({ requireArtifact: wantBroadcast });
-  if (wantBroadcast && !lockStatus.ok) {
-    throw new Error(`LAUNCH_LOCK_TAMPERED: refusing live deploy — ${lockStatus.errors.join("; ")}`);
+  const pf = await preflight({ deployer: deployerAddr, owner, treasury, operator });
+  const roleProblems = [];
+  if (!owner) roleProblems.push("APEX_OWNER_ADDRESS (cold wallet) not set");
+  if (!treasury) roleProblems.push("APEX_TREASURY_ADDRESS (cold wallet) not set");
+  if (deployerAddr && owner && owner.toLowerCase() === deployerAddr.toLowerCase() && process.env.APEX_ALLOW_HOT_OWNER !== "1") {
+    roleProblems.push("owner equals the hot deployer key (set APEX_ALLOW_HOT_OWNER=1 only if you accept that risk)");
   }
-  const chainResp = await rpc("eth_chainId", []);
-  const blkResp = await rpc("eth_blockNumber", []);
-  const gasResp = await rpc("eth_gasPrice", []);
-  const chainId = parseInt(chainResp?.result || "0x0", 16);
-  const blockNum = parseInt(blkResp?.result || "0x0", 16);
-  const gasGwei = +(parseInt(gasResp?.result || "0x0", 16) / 1e9).toFixed(4);
-  if (chainId !== 999) throw new Error(`Expected HyperEVM Chain ID 999, got ${chainId}`);
-
-  // Verify every initial whitelist target has real deployed bytecode on HyperEVM Chain 999
-  const verified = [];
-  for (const t of VERIFIED_WHITELIST) {
-    const codeResp = await rpc("eth_getCode", [t.address, "latest"]);
-    const codeLen = typeof codeResp?.result === "string" ? codeResp.result.length : 0;
-    verified.push({ ...t, hasBytecode: codeLen > 4, codeHexLen: codeLen });
+  if (deployerAddr && treasury && treasury.toLowerCase() === deployerAddr.toLowerCase() && process.env.APEX_ALLOW_HOT_OWNER !== "1") {
+    roleProblems.push("treasury equals the hot deployer key");
   }
-  const allTargetsOk = verified.every((v) => v.hasBytecode);
-
-  const depIdx = args.indexOf("--deployer");
-  const deployerArg = depIdx >= 0 ? String(args[depIdx + 1] || "") : "<OWNER_GAS_WALLET_0x...>";
-
-  let balanceHype = null;
-  if (/^0x[0-9a-fA-F]{40}$/.test(deployerArg)) {
-    const balResp = await rpc("eth_getBalance", [deployerArg, "latest"]);
-    if (balResp?.result) {
-      balanceHype = +(Number(BigInt(balResp.result) / 10n ** 12n) / 1e6).toFixed(4);
-    }
+  let hypeUsd = null;
+  try {
+    hypeUsd = (await fetchHlMids()).HYPE ?? null;
+  } catch {
+    hypeUsd = null;
   }
+  const report = {
+    mode: wantBroadcast ? "DEPLOY_LIVE" : "DEPLOY_PREFLIGHT_DRY_RUN",
+    liveBroadcast: false,
+    ...pf,
+    owner, treasury, operator, deployer: deployerAddr, roleProblems,
+    // v1 field names the Control Center reads; values are measured (null when unknown, never a default)
+    allTargetsHaveBytecode: pf.allPoolsOk && pf.hyperlendOk,
+    verifiedWhitelist: pf.whitelist,
+    estDeployGasUsd: pf.estDeployCostHype != null && hypeUsd != null ? +(pf.estDeployCostHype * hypeUsd).toFixed(4) : null,
+  };
 
-  // DRY_RUN pre-flight report (always default)
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  fs.writeFileSync(path.join(OUT_DIR, "deploy_preflight.json"), JSON.stringify(report, null, 2) + "\n", "utf-8");
+
+  console.log("================================================================================");
+  console.log(`APEX ATOMIC FLASH EXECUTOR v2 — HYPEREVM CHAIN 999 ${wantBroadcast ? "LIVE DEPLOY" : "PRE-FLIGHT (DRY_RUN)"}`);
+  console.log("================================================================================");
+  console.log(`Chain ${pf.chainId} ${pf.chainOk ? "OK" : "WRONG"} | block #${pf.blockNumber} | block gas limit ${pf.blockGasLimit.toLocaleString()} | gas ${pf.gasPriceGwei} gwei`);
+  console.log(`Artifact: ${pf.artifactCompiled ? `${pf.deployedBytecodeBytes} bytes, runtime keccak ${String(pf.deployedBytecodeKeccak).slice(0, 18)}…` : "MISSING (npm run compile)"}`);
+  console.log(`Launch lock: ${pf.launchLockVerified ? "VERIFIED" : "NOT VERIFIED — " + pf.launchLockErrors.join("; ")}`);
+  console.log(`HyperLend pool matches its addresses provider: ${pf.hyperlendOk}`);
+  for (const p of pf.pools) console.log(`  [${p.ok ? "OK  " : "FAIL"}] ${p.label.padEnd(24)} ${p.address} callback=${p.callback || "-"}${p.ok ? "" : " — " + p.reasons.join("; ")}`);
+  if (pf.morpho) console.log(`Morpho ${pf.morpho}: ${pf.morphoOk ? "bytecode present (whitelisted)" : "NO BYTECODE (not whitelisted)"}`);
+  console.log(`Deploy gas ${pf.deployGas?.toLocaleString() ?? "n/a"}${pf.deployGasError ? " (" + pf.deployGasError + ")" : ""} -> ${pf.needsBigBlocks ? "NEEDS BIG BLOCKS (handled automatically on --broadcast)" : "fits a small block"}; est cost ${pf.estDeployCostHype ?? "n/a"} HYPE`);
+  console.log(`Roles: owner=${owner || "UNSET"} treasury=${treasury || "UNSET"} operator=${operator || "UNSET (= deployer)"}`);
+  for (const r of roleProblems) console.log(`  ROLE PROBLEM: ${r}`);
+
   if (!wantBroadcast) {
-    const report = {
-      asOfUtc: new Date().toISOString(),
-      mode: "DEPLOY_PREFLIGHT_DRY_RUN",
-      liveBroadcast: false,
-      chainId,
-      blockNumber: blockNum,
-      gasGwei,
-      contractPath: "contracts/ApexAtomicFlashExecutor.sol",
-      artifactCompiled: Boolean(artifact),
-      launchLockVerified: lockStatus.ok,
-      deployedBytecodeBytes: artifact ? artifact.deployedBytecodeBytes : null,
-      estDeployGasUsd: +(2_200_000 * gasGwei * 1e-9 * 59.0).toFixed(4),
-      deployerBalanceHype: balanceHype,
-      verifiedWhitelist: verified,
-      allTargetsHaveBytecode: allTargetsOk,
-      oneCommandDeploy: "APEX_DEPLOY_ARMED=1 npm run deploy:live",
-    };
-
-    const outDir = path.join(ROOT, "state", "paper", "mev_bot");
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, "deploy_preflight.json"), JSON.stringify(report, null, 2) + "\n", "utf-8");
-
-    console.log("================================================================================");
-    console.log("APEX ATOMIC FLASH EXECUTOR — HYPEREVM CHAIN 999 DEPLOY PRE-FLIGHT (DRY_RUN)");
-    console.log("================================================================================");
-    console.log(`Chain ID: ${chainId} | Block: #${blockNum} | Gas: ${gasGwei} gwei | Est Deploy Cost: ~$${report.estDeployGasUsd}`);
-    console.log(`Compiled Artifact Ready: ${report.artifactCompiled}${artifact ? ` (${artifact.deployedBytecodeBytes} bytes)` : " (run: npm run compile)"}`);
-    console.log(`Launch Lock Integrity:   ${lockStatus.ok ? "VERIFIED" : "TAMPERED (" + lockStatus.errors.join("; ") + ")"}`);
-    console.log(`All ${verified.length} Whitelist Contracts Verified On-Chain: ${allTargetsOk}`);
-    for (const v of verified) {
-      console.log(`  [${v.hasBytecode ? "OK  " : "MISS"}] ${v.name.padEnd(26)} ${v.address} (bytecodeHexLen=${v.codeHexLen})`);
-    }
-    console.log("\n1-Command Zero-Foundry Live Deploy (after setting APEX_DEPLOYER_KEY in mev_bot/.env):");
+    console.log("\nLive deploy (after setting the keys and cold addresses in mev_bot/.env):");
     console.log("  cd mev_bot && APEX_DEPLOY_ARMED=1 npm run deploy:live");
     return;
   }
 
-  // ---------------------------------------------------------------------------
-  // ARMED LIVE DEPLOYMENT PATH (only reached with --broadcast + APEX_DEPLOY_ARMED=1)
-  // ---------------------------------------------------------------------------
-  if (!artifact) {
-    throw new Error("Missing compiled artifact. Run `npm run compile` in mev_bot/ first.");
-  }
-  if (!allTargetsOk) {
-    throw new Error("CONSTITUTIONAL_GUARD: refusing deploy because one or more whitelist targets lack bytecode.");
-  }
-  const rawKey = (process.env.APEX_DEPLOYER_KEY || "").trim();
-  const normKey = rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`;
-  if (!/^0x[0-9a-fA-F]{64}$/.test(normKey)) {
-    throw new Error("Missing or invalid APEX_DEPLOYER_KEY (must be 64 hex chars for a fresh gas-only wallet).");
-  }
+  // ---------------------------------------------------------------------------------------------------------
+  // ARMED LIVE DEPLOYMENT
+  // ---------------------------------------------------------------------------------------------------------
+  const blockers = [];
+  if (!pf.chainOk) blockers.push("wrong chain");
+  if (!pf.artifactCompiled) blockers.push("artifact missing");
+  if (!pf.launchLockVerified) blockers.push("launch lock not verified");
+  if (!pf.allPoolsOk) blockers.push("a pool failed verification");
+  if (!pf.hyperlendOk) blockers.push("HyperLend pool does not match its provider");
+  if (pf.deployGas == null) blockers.push("deploy gas could not be estimated");
+  if (!haveKey) blockers.push("APEX_DEPLOYER_KEY missing or invalid");
+  blockers.push(...roleProblems);
+  if (blockers.length) throw new Error(`CONSTITUTIONAL_GUARD: refusing deploy — ${blockers.join("; ")}`);
 
-  const { ethers } = await import("ethers");
-  const provider = new ethers.JsonRpcProvider(RPC_URL, 999);
+  const artifact = loadArtifact();
+  const provider = new ethers.JsonRpcProvider(RPC_URL, CHAIN_ID, { staticNetwork: true });
   const wallet = new ethers.Wallet(normKey, provider);
-  const walletBalWei = await provider.getBalance(wallet.address);
-  const walletBalHype = Number(ethers.formatEther(walletBalWei));
-  if (walletBalHype < 0.005) {
-    throw new Error(`Insufficient gas in ${wallet.address}: ${walletBalHype.toFixed(6)} HYPE (need >= 0.005 HYPE).`);
+  const bal = Number(ethers.formatEther(await provider.getBalance(wallet.address)));
+  if (bal < MIN_DEPLOYER_HYPE) throw new Error(`Insufficient gas in ${wallet.address}: ${bal.toFixed(6)} HYPE (need >= ${MIN_DEPLOYER_HYPE}).`);
+
+  let bigOn = false;
+  let receipt = null;
+  let deployedAddress = null;
+  try {
+    if (pf.needsBigBlocks) {
+      console.log("[LIVE DEPLOY] switching the deployer to big blocks for the deployment...");
+      await setBigBlocks(wallet, true, { broadcast: true });
+      bigOn = true;
+      await sleep(5000);
+    }
+    const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, wallet);
+    const fee = await provider.getFeeData();
+    const contract = await factory.deploy(owner, operator, treasury, pf.whitelist, {
+      gasLimit: (BigInt(pf.deployGas) * 115n) / 100n,
+      maxFeePerGas: fee.maxFeePerGas ?? undefined,
+      maxPriorityFeePerGas: fee.maxPriorityFeePerGas ?? undefined,
+    });
+    const tx = contract.deploymentTransaction();
+    deployedAddress = await contract.getAddress();
+    console.log(`[LIVE DEPLOY] tx ${tx.hash} -> ${deployedAddress}; waiting up to ${DEPLOY_WAIT_MS / 1000}s for a ${pf.needsBigBlocks ? "big" : "small"} block...`);
+    receipt = await provider.waitForTransaction(tx.hash, 1, DEPLOY_WAIT_MS);
+    if (!receipt || receipt.status !== 1) throw new Error(`deployment not confirmed (status ${receipt?.status ?? "timeout"}); tx ${tx.hash}`);
+  } finally {
+    if (bigOn) {
+      try {
+        await setBigBlocks(wallet, false, { broadcast: true });
+        console.log("[LIVE DEPLOY] big blocks switched off: the operator's trades use fast small blocks again.");
+      } catch (err) {
+        console.error(`[LIVE DEPLOY] WARNING: could not switch big blocks off (${err?.message}). Run: APEX_DEPLOY_ARMED=1 npm run big-blocks:off`);
+      }
+    }
   }
 
-  const whitelistAddrs = VERIFIED_WHITELIST.map((x) => x.address);
-  console.log(`[LIVE DEPLOY] Deploying ApexAtomicFlashExecutor to HyperEVM Chain 999 from ${wallet.address} (bal=${walletBalHype.toFixed(4)} HYPE)...`);
-
-  const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, wallet);
-  const contract = await factory.deploy(wallet.address, whitelistAddrs);
-  const tx = contract.deploymentTransaction();
-  console.log(`[LIVE DEPLOY] Tx broadcast: ${tx?.hash || "pending"} — waiting for confirmation...`);
-  await contract.waitForDeployment();
-  const deployedAddress = await contract.getAddress();
-
-  // Verify on-chain owner & first whitelist target immediately
-  const onchainOwner = await contract.owner();
-  const firstWhitelisted = await contract.whitelistedTarget(whitelistAddrs[0]);
-
+  const code = await waitForCode(provider, deployedAddress, 30_000);
+  const codeKeccak = code ? ethers.keccak256(code) : null;
+  const ex = new ethers.Contract(deployedAddress, artifact.abi, provider);
+  const [onOwner, onOperator, onTreasury] = await Promise.all([ex.owner(), ex.operator(), ex.treasury()]);
+  const wl = await Promise.all(pf.whitelist.map((a) => ex.whitelistedTarget(a)));
+  const verified = {
+    runtimeBytecodeMatchesArtifact: codeKeccak === artifact.deployedBytecodeKeccak,
+    ownerOk: onOwner.toLowerCase() === owner.toLowerCase(),
+    operatorOk: onOperator.toLowerCase() === operator.toLowerCase(),
+    treasuryOk: onTreasury.toLowerCase() === treasury.toLowerCase(),
+    whitelistOk: wl.every(Boolean),
+  };
   const receiptOut = {
     deployedAtUtc: new Date().toISOString(),
-    chainId: 999,
+    chainId: CHAIN_ID,
     contractName: "ApexAtomicFlashExecutor",
+    kitVersion: 2,
     executorAddress: deployedAddress,
-    ownerAddress: onchainOwner,
-    txHash: tx?.hash || null,
-    whitelistCount: whitelistAddrs.length,
-    firstTargetVerified: Boolean(firstWhitelisted),
+    ownerAddress: onOwner,
+    operatorAddress: onOperator,
+    treasuryAddress: onTreasury,
+    txHash: receipt.hash,
+    gasUsed: receipt.gasUsed.toString(),
+    whitelist: pf.whitelist,
     bytecodeSha256: artifact.bytecodeSha256,
+    deployedBytecodeKeccak: artifact.deployedBytecodeKeccak,
+    verified,
   };
-  const outDir = path.join(ROOT, "state", "paper", "mev_bot");
-  fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(path.join(outDir, "deployed_executor.json"), JSON.stringify(receiptOut, null, 2) + "\n", "utf-8");
-
+  fs.writeFileSync(path.join(OUT_DIR, "deployed_executor.json"), JSON.stringify(receiptOut, null, 2) + "\n", "utf-8");
   console.log("================================================================================");
-  console.log("DEPLOY SUCCESS — ApexAtomicFlashExecutor LIVE ON HYPEREVM CHAIN 999");
+  console.log(Object.values(verified).every(Boolean) ? "DEPLOY VERIFIED — ApexAtomicFlashExecutor v2 LIVE ON HYPEREVM" : "DEPLOYED BUT VERIFICATION FAILED — DO NOT ARM");
   console.log("================================================================================");
-  console.log(`Contract Address: ${deployedAddress}`);
-  console.log(`Verified Owner:   ${onchainOwner}`);
-  console.log(`Whitelist Ready:  ${firstWhitelisted} (${whitelistAddrs.length} targets)`);
-  console.log(`\nPaste this line into mev_bot/.env:\n  APEX_EXECUTOR_ADDRESS=${deployedAddress}`);
+  console.log(JSON.stringify(verified));
+  console.log(`\nAdd to mev_bot/.env:\n  APEX_EXECUTOR_ADDRESS=${deployedAddress}`);
 }
 
-main().catch((err) => {
-  console.error("[DEPLOY PREFLIGHT ERR]", err?.message || err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error("[DEPLOY ERR]", err?.message || err);
+    process.exit(1);
+  });
+}

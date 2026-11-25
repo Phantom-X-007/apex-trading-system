@@ -2,7 +2,7 @@
  * APEX Wave 28.5 — Export Standalone Immutable Tokyo VPS Launch Bundle.
  *
  * Verifies `mev_bot/launch_lock.json` first, then packages ONLY the clean, zero-secret,
- * zero-git launch kit into `state/releases/apex-mev-launch-v1/` and `.tar.gz` so the
+ * zero-git launch kit into `state/releases/apex-mev-launch-v2/` and `.tar.gz` so the
  * Tokyo server runs completely disconnected from shared Git branches.
  */
 
@@ -37,8 +37,8 @@ function main() {
   const lockCheck = assertLaunchLockIntact({ requireArtifact: true });
 
   const releaseBase = path.join(ROOT, "state", "releases");
-  const bundleDir = path.join(releaseBase, "apex-mev-launch-v1");
-  const tarPath = path.join(releaseBase, "apex-mev-launch-v1.tar.gz");
+  const bundleDir = path.join(releaseBase, "apex-mev-launch-v2");
+  const tarPath = path.join(releaseBase, "apex-mev-launch-v2.tar.gz");
 
   if (fs.existsSync(bundleDir)) {
     fs.rmSync(bundleDir, { recursive: true, force: true });
@@ -57,7 +57,7 @@ function main() {
   let tarCreated = false;
   let tarSha256 = null;
   try {
-    execFileSync("tar", ["-czf", tarPath, "-C", releaseBase, "apex-mev-launch-v1"], { stdio: "pipe" });
+    execFileSync("tar", ["-czf", tarPath, "-C", releaseBase, "apex-mev-launch-v2"], { stdio: "pipe" });
     tarCreated = fs.existsSync(tarPath);
     if (tarCreated) {
       tarSha256 = crypto.createHash("sha256").update(fs.readFileSync(tarPath)).digest("hex");
@@ -71,14 +71,14 @@ function main() {
   console.log("================================================================================");
   console.log(`Lock Status:     VERIFIED (${lockCheck.checkedFiles} sealed files + bytecode)`);
   console.log(`Files Packed:    ${copied.length} (zero secrets, zero .env, zero .git)`);
-  console.log(`Frozen Folder:   state/releases/apex-mev-launch-v1/`);
+  console.log(`Frozen Folder:   state/releases/apex-mev-launch-v2/`);
   if (tarCreated) {
-    console.log(`Upload Archive:  state/releases/apex-mev-launch-v1.tar.gz`);
+    console.log(`Upload Archive:  state/releases/apex-mev-launch-v2.tar.gz`);
     console.log(`Archive SHA-256: ${tarSha256}`);
   }
   console.log("\nTo deploy to Tokyo VPS with zero GitHub dependency:");
-  console.log("  scp state/releases/apex-mev-launch-v1.tar.gz ubuntu@<TOKYO_IP>:~/");
-  console.log("  ssh ubuntu@<TOKYO_IP> 'tar -xzf apex-mev-launch-v1.tar.gz && cd apex-mev-launch-v1 && bash mev_bot/setup_tokyo_vps.sh'");
+  console.log("  scp state/releases/apex-mev-launch-v2.tar.gz ubuntu@<TOKYO_IP>:~/");
+  console.log("  ssh ubuntu@<TOKYO_IP> 'tar -xzf apex-mev-launch-v2.tar.gz && cd apex-mev-launch-v2 && bash mev_bot/setup_tokyo_vps.sh'");
 }
 
 main();

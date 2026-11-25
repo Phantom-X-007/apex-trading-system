@@ -2,7 +2,8 @@
  * APEX Wave 27.2 — Sub-Second Solana Jito + Jupiter Atomic Bundle & Bubloo Ladder Watcher.
  *
  * Constitutional Safety Boundaries:
- *   - Ships strictly DRY_RUN by default (`LIVE_ARMED = false`, zero private keys).
+ *   - WATCH-ONLY: this file contains no signing or sending code at all (zero private keys). It records quotes and
+ *     tip floors only; any armed flag is ignored and labelled as such.
  *   - Queries live Jito tip_floor + Jupiter V1 exact 2-leg cross-AMM quotes (`USDC -> TOKEN -> USDC`)
  *     and pairs them with Bubloo clean renounced 3-tranche ladders (`+15% / +35% / -8% trail`).
  *   - Writes dry-run telemetry strictly under `state/paper/mev_bot/jito_events.jsonl`.
@@ -19,7 +20,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
-const LIVE_ARMED = process.env.APEX_JITO_LIVE_ARMED === "1";
+const ARMED_FLAG_SET = process.env.APEX_JITO_LIVE_ARMED === "1";   // ignored: there is no execution path here
 const JITO_TIP_URL = "https://bundles.jito.wtf/api/v1/bundles/tip_floor";
 const JUP_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote";
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -100,7 +101,8 @@ async function scanOnce(borrowUsdc = 2000) {
   const elapsedMs = Date.now() - t0;
   const ev = {
     asOfUtc: new Date().toISOString(),
-    mode: LIVE_ARMED ? "LIVE_PREFLIGHT_ARMED" : "DRY_RUN_JITO_WATCHER",
+    mode: "DRY_RUN_JITO_WATCHER",
+    armedFlagIgnored: ARMED_FLAG_SET,
     liveBroadcast: false,
     solUsd,
     jitoP50Usd: p50Usd,

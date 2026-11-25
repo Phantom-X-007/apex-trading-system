@@ -21,3 +21,7 @@ mev_bot/artifacts/
 /state/app/viewers.json
 /state/app/token*
 /state/app/remote.json
+
+# hardhat fork cache (mev_bot tests)
+mev_bot/edr-cache/
+mev_bot/cache/

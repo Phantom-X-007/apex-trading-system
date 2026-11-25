@@ -27,14 +27,30 @@ export const SEALED_FILES = [
   "contracts/ApexAtomicFlashExecutor.sol",
   "mev_bot/compile_contract.mjs",
   "mev_bot/deploy_executor.mjs",
+  "mev_bot/hl_big_blocks.mjs",
+  "mev_bot/hyperevm_common.mjs",
+  "mev_bot/keeper_engine.mjs",
   "mev_bot/hyperevm_ws_keeper.mjs",
   "mev_bot/solana_jito_fast_watcher.mjs",
   "mev_bot/verify_launch_lock.mjs",
   "mev_bot/export_frozen_bundle.mjs",
   "mev_bot/package.json",
+  "mev_bot/package-lock.json",
   "mev_bot/env.example",
   "mev_bot/setup_tokyo_vps.sh",
 ];
+
+/** Every dependency must be an exact version (no ^ ~ * ranges): the lockfile and the sealed bytecode depend on it. */
+export function unpinnedDependencies(pkgPath = path.join(__dirname, "package.json")) {
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+  const bad = [];
+  for (const section of ["dependencies", "devDependencies"]) {
+    for (const [name, spec] of Object.entries(pkg[section] || {})) {
+      if (!/^\d+\.\d+\.\d+$/.test(String(spec))) bad.push(`${name}@${spec}`);
+    }
+  }
+  return bad;
+}
 
 function sha256Normalized(absPath) {
   const raw = fs.readFileSync(absPath, "utf-8").replace(/\r\n/g, "\n");
@@ -62,7 +78,7 @@ export function buildLockManifest() {
     throw new Error("Cannot seal without compiled artifact. Run `node mev_bot/compile_contract.mjs` first.");
   }
   return {
-    schema: "APEX_MEV_LAUNCH_LOCK_V1",
+    schema: "APEX_MEV_LAUNCH_LOCK_V2",
     owner: "Phantom-X-007",
     sealedAtUtc: new Date().toISOString(),
     lockedFileCount: SEALED_FILES.length,
@@ -99,6 +115,13 @@ export function verifyLaunchLock({ lockPath = LOCK_PATH, requireArtifact = false
     if (actualHash !== expectedHash) {
       errors.push(`MODIFIED: ${rel} (expected ${expectedHash.slice(0, 12)}, got ${actualHash.slice(0, 12)})`);
     }
+  }
+
+  try {
+    const bad = unpinnedDependencies();
+    if (bad.length) errors.push(`UNPINNED_DEPENDENCIES: ${bad.join(", ")}`);
+  } catch (err) {
+    errors.push(`PACKAGE_JSON_UNREADABLE: ${err?.message || err}`);
   }
 
   const actualBytecodeHash = readArtifactBytecodeHash();
