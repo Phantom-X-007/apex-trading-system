@@ -212,6 +212,12 @@ for _k, _t in _V.items():
 
 # ------------------------------------------------------------------------------------------------ stacks
 S: Dict[str, dict] = {
+    "stack_omni": {"plain": "All-pillars combined max-profit Testnet & Paper runner: nets 3.0x carry+unlocks, all 13 stack_best sleeves, all 16 live-marked multi-strategy families (with self-tuning bandit weights), and Grand Main Real-PC HL tilts onto one account.",
+                   "how": ["3.0x drawdown-throttled carry+unlocks + trend, ML, macro, bayes_band, chassis breakout/gold, superatr, and all 16 live-marked edge/alpha families summed coin by coin.",
+                           "Self-tuning bandit scales winning families up (up to 1.4x) and throttles losing ones down (to 0.35x); unhedged cross-venue HL legs stay capped at 4%.",
+                           "Runs live on Hyperliquid Testnet (demo money) with resting exchange stops, 80% margin cap, and 25% DD / 8% day stops. Excluded from Mainnet."],
+                   "why": "Combines every active strategy, engine, and live signal family onto one netted account for maximum live-tested alpha discovery.",
+                   "risk": "Higher combined gross exposure (up to 8x paper / 80% Testnet margin cap). Testnet & paper only — never enabled on Mainnet."},
     "stack_combo": {"plain": "The best combined stack: everything that has held up, plus the owner's picks, managed every day by the dynamic allocator. It is the dynamic-combined challenger, scored beside stack_core, which is the stack the testnet account and the mainnet configuration run now.",
                     "how": ["18 strategies in five families: carry (binance_carry, hype_carry, the carry dial core_turbo_30), events (token unlocks, the weekend fade), trend (ts_trend, bayes_band, two chassis rules, the owner's picks, four lab rules on the bench), machine learning (xs_ml_net) and macro.",
                             "Each strategy proposes positions; they are added coin by coin into one book, so opposite views cancel and only the net is traded.",

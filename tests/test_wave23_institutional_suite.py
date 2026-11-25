@@ -374,7 +374,8 @@ def test_monthly_lp_statement_csv_rbac_and_two_track_viewer_isolation(tmp_path, 
     from apex.app import remote as R
     from apex.app import server as S
 
-    if not hasattr(S, "_csv_safe_cell"):
+    _srv_src = Path(S.__file__).read_text(encoding="utf-8")
+    if not all(r in _srv_src for r in ("/reports/monthly_lp.html", "monthly_lp_pack", "/api/pods/control")):
         pytest.skip("needs the Lane B server.py routes for /reports/monthly_lp.html, /export/monthly_lp_pack.csv and /api/pods/control")
     # Isolated workspace state for HTTP server test
     monkeypatch.setattr(D, "ROOT", tmp_path)

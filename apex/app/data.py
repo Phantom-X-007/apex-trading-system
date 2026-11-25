@@ -1141,6 +1141,8 @@ MAX8 = ["binance_carry", "unlock_hl", "hype_carry", "weekend_fade", "ts_trend", 
 DYN_PARTS = MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend",
                     "lab_scalp_slayer", "lab_super_volume", "lab_scalper_dd", "lab_robot_momentum", "core_turbo_30"]
 STACKS = [
+    ("stack_omni", "All-pillars combined max-profit Testnet & Paper runner: 3.0x netted carry+unlocks + all 13 stack_best sleeves + all 16 live-marked multi-strategy families (self-tuning bandit) + Grand Main Real-PC HL tilts, zero HYPE hedge drag.",
+     MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend"]),
     ("stack_combo", "The book the testnet account runs and the mainnet pilot would run: every sleeve half at stack_best's fixed weight and half at stack_dyn's governed share, the carry lever half 1x and half governed (HL_EDGE section 80).",
      DYN_PARTS),
     ("stack_dyn", "Every sleeve in one stack, its share set each day by its own forward record: failing parts cut automatically, new ones admitted on evidence, the carry leg levered towards core_turbo_30 while that record leads (HL_EDGE section 77).",
