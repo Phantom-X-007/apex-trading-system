@@ -64,6 +64,12 @@ _CSV_PURE_NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 # entries (the accounting export's), the deposits and withdrawals, and the exchange's full value history (2026-11-18 review: the desk
 # handed a team link what /api/account/raw refuses it).
 VIEWER_DROP = ("raw", "closed_all", "transfers", "history")
+# What only the owner is shown of the Grand Main cockpit (apex2_data._load_grand_main_live_cockpit adds these only for an owner). Both of
+# the data layer's role checks treat an unknown role as the owner, so every viewer answer drops them again here (defense in depth):
+# live_launch_hub is the owner's MEV launch panel (executor address, keeper logs, wallet and launch state). Drop them at the cockpit's top
+# level too. tests/test_server_viewer_hardening.py fails if the loader gains an out["..."] key this list does not name.
+GM_OWNER_ONLY = ("owner_mainnet_cap_usd", "internal_prop_lab", "live_edge_book", "onchain_mev", "bubblemap_alpha", "wave25_extraction",
+                 "max_profit_blueprint", "live_launch_hub")
 _ADDR = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")      # an address, not the start of a 64-digit hash
 
 
@@ -96,6 +102,15 @@ def _drop_key(o, key: str):
         return {k: _drop_key(v, key) for k, v in o.items() if k != key}
     if isinstance(o, (list, tuple)):
         return [_drop_key(v, key) for v in o]
+    return o
+
+
+def _drop_keys(o, keys: frozenset):
+    """o without any of keys at any depth, in one walk. Never changes o."""
+    if isinstance(o, dict):
+        return {k: _drop_keys(v, keys) for k, v in o.items() if k not in keys}
+    if isinstance(o, (list, tuple)):
+        return [_drop_keys(v, keys) for v in o]
     return o
 
 
@@ -168,10 +183,11 @@ def for_viewer(path: str, obj):
                 out["panel_modes"] = {k: v for k, v in pm.items() if str(k).strip().lower() == "investor"}
             else:
                 out["panel_modes"] = ["investor"]
+        for k in GM_OWNER_ONLY:
+            out.pop(k, None)
         gm = out.get("grand_main_stack")
         if isinstance(gm, dict):
-            gm_v = _drop_key(dict(gm), "cap_usd")
-            gm_v.pop("owner_mainnet_cap_usd", None)
+            gm_v = _drop_keys(dict(gm), frozenset(GM_OWNER_ONLY) | {"cap_usd", "file_path", "state_path"})     # at any depth
             if isinstance(gm_v.get("venue_split_100k"), list):
                 scrubbed_vs = []
                 for row in gm_v["venue_split_100k"]:
@@ -185,11 +201,6 @@ def for_viewer(path: str, obj):
                         r_v["execution_status"] = "PAPER_SHADOW_ONLY (HL unified path gated on ARMED)"
                     scrubbed_vs.append(r_v)
                 gm_v["venue_split_100k"] = scrubbed_vs
-            gm_v = _drop_key(gm_v, "owner_mainnet_cap_usd")
-            gm_v = _drop_key(gm_v, "file_path")
-            gm_v = _drop_key(gm_v, "state_path")
-            gm_v.pop("internal_prop_lab", None)
-            gm_v.pop("live_edge_book", None)
             if isinstance(gm_v.get("master_all_stacks"), dict):
                 ms_v = dict(gm_v["master_all_stacks"])
                 if isinstance(ms_v.get("ambition_tiers"), list):
@@ -639,15 +650,16 @@ class Handler(BaseHTTPRequestHandler):
             if role != "owner":                              # every fill and payment of the account: the owner's only
                 return self._send(403, b"view-only link", "text/plain")
             kind = url.path[len("/export/"):-4].split("-")[0]
-            if kind == "monthly_lp_pack":
+            if kind == "monthly_lp_pack":                    # owner-only (the role check above); every cell, the header row too, formula-safe
                 import csv, io
                 from . import lp_monthly_report as LP
-                rows = LP.build_monthly_lp_csv_rows(D.ROOT)
+                rows = [r for r in (LP.build_monthly_lp_csv_rows(D.ROOT) or []) if isinstance(r, dict)]
+                fields = list(dict.fromkeys(k for r in rows for k in r))      # every row's columns: a row with an extra one is not a 500
                 buf = io.StringIO()
                 if rows:
-                    w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
-                    w.writeheader()
-                    w.writerows({k: _csv_safe_cell(v) for k, v in row.items()} for row in rows)
+                    w = csv.writer(buf)
+                    w.writerow([_csv_safe_cell(str(k)) for k in fields])
+                    w.writerows([_csv_safe_cell(r.get(k, "")) for k in fields] for r in rows)
                 name = f"apex-monthly-lp-pack-{time.strftime('%Y-%m-%d')}.csv"
                 return self._send(200, buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", {"Content-Disposition": f'attachment; filename="{name}"'})
             if kind not in ("fills", "funding", "closed"):
