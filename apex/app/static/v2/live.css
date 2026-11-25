@@ -3,7 +3,7 @@
 /* Flush with the top and the whole width of the main column (it cancels .main's 24px / 32px padding): with -8px it stood 16px down, a dark
    strip of backdrop above the tape that read as a black band, and content scrolled past it in the side gutters (2026-11-20 QA). Glass like
    the rail, not a near-black slab. */
-.lv-bar { position: sticky; top: 0; z-index: 15; margin: -24px -32px 0; padding: 10px 32px 8px; background: linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,.01)), rgba(5,7,5,.8); -webkit-backdrop-filter: blur(24px) saturate(160%); backdrop-filter: blur(24px) saturate(160%); border-bottom: 1px solid rgba(255,255,255,.07); display: flex; flex-direction: column; gap: 4px; }
+.lv-bar { position: sticky; top: 0; z-index: 15; margin: -24px -32px 0; padding: 10px 32px 8px; background: linear-gradient(180deg, rgba(255,255,255,.028), rgba(255,255,255,.008)), rgba(7,8,10,.86); -webkit-backdrop-filter: blur(24px) saturate(160%); backdrop-filter: blur(24px) saturate(160%); border-bottom: 1px solid rgba(255,255,255,.07); display: flex; flex-direction: column; gap: 4px; }
 /* on a laptop screen the keyboard hint, then "Hourly run", wrapped to lines of their own: one line that scrolls sideways, as on the phone */
 @media (max-width: 1279px) { .lv-hint { display: none; } .lv-status { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; } .lv-status::-webkit-scrollbar { display: none; } }
 /* the positions card, once live.js adds its Live column, takes the whole row so no column hides behind a scroll on a desk screen */
@@ -16,7 +16,7 @@
 .lv-item { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 16px; color: var(--text2); white-space: nowrap; border-right: 1px solid rgba(255,255,255,.05); border-radius: 0; font-size: 13px; font-variant-numeric: tabular-nums; }
 .lv-item b { color: var(--text); font: 700 13px var(--num); font-stretch: 106%; letter-spacing: .02em; }
 .lv-item .lv-ch { font-size: 12px; font-weight: 550; }
-.lv-item.held b { color: var(--acid); }
+.lv-item.held b { color: #ff925c; }
 .lv-item .lv-px { color: var(--text); padding: 1px 3px; border-radius: 4px; display: inline-block; text-align: right; font-weight: 500; }
 .lv-item:hover { background: var(--hover); color: var(--text); }
 .lv-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--soft); min-height: 22px; padding: 0 4px; }
@@ -25,12 +25,12 @@
 .lv-state.ok { color: var(--text); } .lv-state.warn { color: var(--warn); } .lv-state.bad { color: var(--down); } .lv-state.pause { color: var(--info); }
 .lv-cd { font-variant-numeric: tabular-nums; color: var(--soft); }
 .lv-hint { color: var(--muted); margin-left: auto; }
-.lv-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; position: relative; }
-.lv-dot.ok { background: var(--acid); box-shadow: 0 0 10px rgba(214,251,62,.6); }
+.lv-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; position: relative; }
+.lv-dot.ok { background: var(--up); box-shadow: 0 0 0 3px rgba(52,211,153,.18); }
 .lv-dot.warn { background: var(--amber); }
-.lv-dot.bad { background: var(--danger); box-shadow: 0 0 10px rgba(255,79,94,.6); }
+.lv-dot.bad { background: var(--danger); box-shadow: 0 0 0 3px rgba(255,97,112,.22); }
 .lv-dot.pause { background: var(--info); }
-.lv-dot.pulse::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--acid); animation: lv-pulse 1.6s ease-out infinite; }
+.lv-dot.pulse::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--up); animation: lv-pulse 1.8s ease-out infinite; }
 @keyframes lv-pulse { from { transform: scale(1); opacity: .7; } to { transform: scale(2.8); opacity: 0; } }
 
 /* positions: the live column */

@@ -16,11 +16,12 @@ _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 DEFAULT_BRAND: Dict[str, Any] = {
     "product_name": "APEX Terminal",
     "short_name": "APEX",
-    "tagline": "Intafaced Market Maker · Multi-Venue Fund & Pro Terminal",
-    "organization": "Intafaced / APEX Capital",
-    "edition": "Proprietary Desk & Institutional Terminal",
-    "accent": "#d6fb3e",
-    "accent_alt": "#38e8d6",
+    "tagline": "Systematic Trading · Capital in Motion",
+    "organization": "APEX Systematic Trading",
+    "edition": "Institutional Quantitative Platform",
+    "accent": "#ff6a2b",
+    "accent_alt": "#34d399",
+    "default_theme": "apex-ember",
     "white_label_ready": True,
     "intafaced_role": "House Market-Maker & Multi-Venue Liquidity Router",
     "workspaces": [

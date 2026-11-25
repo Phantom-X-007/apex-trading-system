@@ -8,6 +8,8 @@ __pycache__/
 .pytest_cache/
 .env
 .env.*
+node_modules/
+mev_bot/artifacts/
 *.key
 *.pem
 # The server move's archives (deploy/README.md): a bundle and a state archive made in the repo root must never be committed.

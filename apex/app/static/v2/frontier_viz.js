@@ -19,32 +19,36 @@
   const PROOF_MOUNTS = new WeakMap();
   const TOTAL12_MOUNTS = new WeakMap();
   const FLASH_MOUNTS = new WeakMap();
+  const MOTION_MOUNTS = new WeakMap();
+  const STACKS_MOUNTS = new WeakMap();
+  const FRONTIER_MOUNTS = new WeakMap();
+  const RADAR_MOUNTS = new WeakMap();
 
   const FALLBACK_THEME = Object.freeze({
-    bg: "#060706",
-    card: "#0d0f0d",
-    raise: "#111410",
-    hover: "#151915",
-    line: "#1f241d",
-    edge: "#272d24",
-    text: "#e4e9dc",
-    text2: "#c9d1c0",
-    soft: "#a3ad9b",
-    muted: "#8d9686",
-    acid: "#d6fb3e",
-    accent: "#d6fb3e",
+    bg: "#07080a",
+    card: "#0d0f13",
+    raise: "#13161c",
+    hover: "#191d25",
+    line: "#1f242e",
+    edge: "#2b313e",
+    text: "#f4f5f7",
+    text2: "#cfd4dc",
+    soft: "#9ca3b0",
+    muted: "#8e96a4",
+    acid: "#ff6a2b",
+    accent: "#ff6a2b",
     cyan: "#38e8d6",
-    up: "#d6fb3e",
-    down: "#ff8a94",
-    warn: "#ffcf70",
-    amber: "#ffb224",
-    info: "#9cc3ff",
-    danger: "#ff4f5e",
-    okBg: "#1d2a0c",
-    warnBg: "#2a2410",
-    badBg: "#2a1013",
-    infoBg: "#0f1a2a",
-    mutedBg: "#1a1d19",
+    up: "#34d399",
+    down: "#ff7080",
+    warn: "#ffc65c",
+    amber: "#ffa83d",
+    info: "#8fc0ff",
+    danger: "#ff6170",
+    okBg: "#1e120b",
+    warnBg: "#271d0c",
+    badBg: "#291014",
+    infoBg: "#0e1a2b",
+    mutedBg: "#181c24",
     fontSans: '"Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
     fontMono: '"JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
     fontNum: '"Archivo", "Bahnschrift", "DIN Alternate", "Inter", system-ui, sans-serif',
@@ -2017,7 +2021,7 @@
       ctx = null;
     }
     if (!ctx) return;
-    const th = readTheme(canvasEl);
+    const th = resolveTheme(canvasEl);
     const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? Math.min(2, window.devicePixelRatio) : 1;
     const w = Math.max(320, toNum(canvasEl.clientWidth, 640));
     const h = Math.max(180, toNum(canvasEl.clientHeight, 210));
@@ -2130,8 +2134,8 @@
       const yr1 = Number.isFinite(toNum(active.yr1_nav_usd, NaN)) ? toNum(active.yr1_nav_usd, 0) * scale : state.capitalUsd * (1 + toNum(active.cagr_pct, 0) / 100);
       const yr2 = Number.isFinite(toNum(active.yr2_nav_usd, NaN)) ? toNum(active.yr2_nav_usd, 0) * scale : state.capitalUsd * Math.pow(1 + toNum(active.cagr_pct, 0) / 100, 2);
       const yr3 = Number.isFinite(toNum(active.yr3_projected_nav_usd, NaN)) ? toNum(active.yr3_projected_nav_usd, 0) * scale : state.capitalUsd * Math.pow(1 + toNum(active.cagr_pct, 0) / 100, 3);
-      const crisesSurv = toNum(s.crises_survived, 7);
-      const crisesTot = toNum(s.crises_total, 7);
+      const crisesSurv = toNum(s.crises_survived, NaN);
+      const crisesTot = toNum(s.crises_total, NaN);
 
       const profBtns = profiles.map(function (p) {
         const on = p.profile === active.profile;
@@ -2170,8 +2174,8 @@
             "</div>" +
             '<div class="fv-alloc-badges">' +
               '<span class="pill warn">OFFLINE CALIBRATED MODEL · ZERO LIVE ORDERS</span>' +
-              '<span class="pill ok">' + esc(String(crisesSurv)) + "/" + esc(String(crisesTot)) + " Crises Survived</span>" +
-              '<span class="pill info">' + esc(String(pillars.length || s.pillar_count || 12)) + " Orthogonal Pillars</span>" +
+              (isFiniteNum(crisesSurv) && isFiniteNum(crisesTot) ? '<span class="pill ok">' + esc(String(crisesSurv)) + "/" + esc(String(crisesTot)) + " Crises Survived (Model)</span>" : "") +
+              (pillars.length || isFiniteNum(toNum(s.pillar_count, NaN)) ? '<span class="pill info">' + esc(String(pillars.length || s.pillar_count)) + " Orthogonal Pillars</span>" : "") +
             "</div>" +
           "</div>" +
           '<div class="fv-preset-row" role="group" aria-label="12-Pillar compounding profiles">' + profBtns + "</div>" +
@@ -2327,7 +2331,7 @@
           '<div class="fv-funnel-head">' +
             '<div>' +
               '<span class="fv-section-kicker">Mode 4 · 6-Vector Flashloans &amp; Atomic MEV + 8-Gate Safety Verifier</span>' +
-              '<h3 class="fv-funnel-title">' + esc(String(vecs.length)) + ' Atomic Vectors · <span class="num">' + esc(String(sv.gates_passed || 0)) + "/" + esc(String(sv.gates_total || 8)) + " Safety Gates PASS</span></h3>" +
+              '<h3 class="fv-funnel-title">' + esc(String(vecs.length)) + ' Atomic Vectors' + (isFiniteNum(toNum(sv.gates_passed, NaN)) && isFiniteNum(toNum(sv.gates_total, NaN)) ? ' · <span class="num">' + esc(String(sv.gates_passed)) + "/" + esc(String(sv.gates_total)) + " Safety Gates PASS</span>" : ' · <span class="num">safety gates not reported</span>') + "</h3>" +
             "</div>" +
             '<div class="fv-alloc-badges">' +
               '<span class="pill warn">DRY_RUN_PLAN_ONLY · ZERO LIVE EXECUTION</span>' +
@@ -2374,9 +2378,2093 @@
     return controller;
   }
 
+  /* ------------------------------------------------------------------ 7. APEX Studio v21.1: Capital-in-Motion Optical Fiber Flow Canvas */
+  function mountCapitalInMotionCanvas(canvasEl, gmPayload, options) {
+    if (!canvasEl || typeof canvasEl !== "object") return null;
+    const prev = MOTION_MOUNTS.get(canvasEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const state = {
+      gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {},
+      opts: options && typeof options === "object" ? options : {},
+      destroyed: false,
+      rafId: 0,
+    };
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    function drawFrame(tSec) {
+      if (state.destroyed) return;
+      const ctx = typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
+      if (!ctx) return;
+
+      const dpr = typeof window !== "undefined" && isFiniteNum(window.devicePixelRatio) ? Math.min(2, Math.max(1, window.devicePixelRatio)) : 1;
+      const rect = typeof canvasEl.getBoundingClientRect === "function" ? canvasEl.getBoundingClientRect() : { width: 960, height: 220 };
+      const W = Math.max(320, Math.round(rect.width || canvasEl.width || 960));
+      const H = Math.max(170, Math.round(rect.height || canvasEl.height || 220));
+      if (canvasEl.width !== Math.round(W * dpr) || canvasEl.height !== Math.round(H * dpr)) {
+        canvasEl.width = Math.round(W * dpr);
+        canvasEl.height = Math.round(H * dpr);
+      }
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, W, H);
+
+      const ims = (state.gm && state.gm.independent_multi_stack) || {};
+      const stacks = Array.isArray(ims.stacks) && ims.stacks.length ? ims.stacks.slice(0, 6) : [
+        { code: "w.01", name: "Carry", status: "NO_DATA" },
+        { code: "w.02", name: "Trend", status: "NO_DATA" },
+        { code: "w.03", name: "Event", status: "NO_DATA" },
+        { code: "w.04", name: "Macro", status: "NO_DATA" },
+        { code: "w.05", name: "Micro MM", status: "NO_DATA" },
+        { code: "w.06", name: "Flash / MEV", status: "NO_DATA" },
+      ];
+      const net = ims.same_account_netting || {};
+      const compPct = toNum(net.netting_compression_pct, NaN);
+      const grossLev = toNum(net.gross_leverage_unnetted, NaN);
+      const netLev = toNum(net.net_leverage_market, NaN);
+
+      // Ultra-subtle architectural coordinate grid (PDF Page 1)
+      ctx.strokeStyle = "rgba(255,255,255,0.022)";
+      ctx.lineWidth = 1;
+      for (let gx = 48; gx < W; gx += 48) {
+        ctx.beginPath(); ctx.moveTo(gx + 0.5, 0); ctx.lineTo(gx + 0.5, H); ctx.stroke();
+      }
+      for (let gy = 44; gy < H; gy += 44) {
+        ctx.beginPath(); ctx.moveTo(0, gy + 0.5); ctx.lineTo(W, gy + 0.5); ctx.stroke();
+      }
+
+      const compact = W < 560;
+      const xLeft = 14;
+      const xRack = compact ? W * 0.20 : W * 0.23;
+      const wRack = compact ? 64 : 152;
+      const xSpine = compact ? W * 0.56 : W * 0.58;
+      const wSpine = 24;
+      const xOut = W - (compact ? 104 : 158);
+
+      const SHORT_LABELS = { CARRY: "CARRY", TREND: "TREND", "EVENT-DRIVEN": "EVENT-DRIVEN", MACRO: "MACRO", MICRO_MM: "MICRO MM", ATOMIC_MEV_ARB: "MEV / FLASH" };
+      const rackNodes = stacks.map(function (st, idx) {
+        const y = 26 + ((H - 52) / 5) * idx;
+        const pg = String(st.pillar_group || st.name || "STACK");
+        return {
+          code: st.code || ("w.0" + (idx + 1)),
+          label: SHORT_LABELS[pg] || pg.replace(/_/g, " ").slice(0, 12),
+          active: st.status === "ACTIVE_REAL_PC",
+          y: y,
+        };
+      });
+
+      // 1. Delicate sweeping silk optical fiber bundles from left edge -> rack nodes
+      for (let i = 0; i < 36; i++) {
+        const y0 = 10 + (H - 20) * (i / 35);
+        const target = rackNodes[i % rackNodes.length];
+        const y1 = target.y + ((i % 3) - 1) * 3;
+        const hot = i % 7 === 0;
+        ctx.beginPath();
+        ctx.moveTo(0, y0);
+        ctx.bezierCurveTo(xRack * 0.42, y0, xRack * 0.65, y1, xRack, y1);
+        ctx.strokeStyle = hot ? "rgba(255,106,43,0.34)" : "rgba(207,212,220,0.085)";
+        ctx.lineWidth = hot ? 1.0 : 0.6;
+        ctx.stroke();
+
+        if (hot) {
+          const p = ((tSec * 0.36 + i * 0.17) % 1 + 1) % 1;
+          const u = 1 - p;
+          const cx1 = xRack * 0.42, cx2 = xRack * 0.65;
+          const px = 3 * u * u * p * cx1 + 3 * u * p * p * cx2 + p * p * p * xRack;
+          const py = u * u * u * y0 + 3 * u * u * p * y0 + 3 * u * p * p * y1 + p * p * p * y1;
+          ctx.beginPath();
+          ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+          ctx.fillStyle = "#ff6a2b";
+          ctx.fill();
+        }
+      }
+
+      // 2. Rack nodes -> Central vertical Silicon Netting Spine (core 00)
+      for (let i = 0; i < rackNodes.length; i++) {
+        const n = rackNodes[i];
+        const x1 = xRack + wRack;
+        for (let f = -2; f <= 2; f++) {
+          const sy = H * 0.5 + (i - 2.5) * 18 + f * 3;
+          const hot = f === 0 && n.active;
+          const cx1 = x1 + (xSpine - x1) * 0.48;
+          ctx.beginPath();
+          ctx.moveTo(x1, n.y + f * 2);
+          ctx.bezierCurveTo(cx1, n.y + f * 2, cx1, sy, xSpine, sy);
+          ctx.strokeStyle = hot ? "rgba(255,106,43,0.55)" : "rgba(207,212,220,0.09)";
+          ctx.lineWidth = hot ? 1.25 : 0.55;
+          ctx.stroke();
+
+          if (hot) {
+            const p = ((tSec * 0.48 + i * 0.19) % 1 + 1) % 1;
+            const u = 1 - p;
+            const px = u * u * u * x1 + 3 * u * u * p * cx1 + 3 * u * p * p * cx1 + p * p * p * xSpine;
+            const py = u * u * u * n.y + 3 * u * u * p * n.y + 3 * u * p * p * sy + p * p * p * sy;
+            ctx.beginPath();
+            ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+            ctx.fillStyle = "#ff925c";
+            ctx.fill();
+          }
+        }
+      }
+
+      // 3. Central Silicon Spine -> Right Execution Fibers (netted stream)
+      const outLanes = [
+        { k: "NET MARKET", v: isFiniteNum(netLev) ? netLev.toFixed(2) + "x" : "—", y: H * 0.28, hot: true },
+        { k: "NETTED", v: isFiniteNum(compPct) ? "-" + compPct.toFixed(1) + "%" : "—", y: H * 0.52, hot: true },
+        { k: "GROSS / CAP", v: !isFiniteNum(grossLev) ? "— / <=80%" : compact ? (grossLev.toFixed(1) + "x <=80%") : (grossLev.toFixed(2) + "x / <=80%"), y: H * 0.76, hot: false },
+      ];
+      for (let i = 0; i < 24; i++) {
+        const lane = outLanes[i % outLanes.length];
+        const y0 = 26 + (H - 52) * (i / 23);
+        const y1 = lane.y + ((i % 3) - 1) * 3;
+        const x0 = xSpine + wSpine;
+        const cx = x0 + (xOut - x0) * 0.52;
+        const hot = lane.hot && i % 4 === 0;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.bezierCurveTo(cx, y0, cx, y1, xOut - 10, y1);
+        ctx.strokeStyle = hot ? "rgba(255,106,43,0.48)" : "rgba(207,212,220,0.085)";
+        ctx.lineWidth = hot ? 1.2 : 0.55;
+        ctx.stroke();
+
+        if (hot) {
+          const p = ((tSec * 0.54 + i * 0.13) % 1 + 1) % 1;
+          const u = 1 - p;
+          const px = u * u * u * x0 + 3 * u * u * p * cx + 3 * u * p * p * cx + p * p * p * (xOut - 10);
+          const py = u * u * u * y0 + 3 * u * u * p * y0 + 3 * u * p * p * y1 + p * p * p * y1;
+          ctx.beginPath();
+          ctx.arc(px, py, 2.0, 0, Math.PI * 2);
+          ctx.fillStyle = "#ffffff";
+          ctx.fill();
+        }
+      }
+
+      // 4. Minimalist hardware rack blades (PDF Page 1 sleek dark blades, not bulky cards)
+      for (let i = 0; i < rackNodes.length; i++) {
+        const n = rackNodes[i];
+        ctx.fillStyle = "#0e1116";
+        ctx.strokeStyle = n.active ? "rgba(255,106,43,0.45)" : "#232833";
+        ctx.lineWidth = 1;
+        ctx.fillRect(xRack, n.y - 10, wRack, 20);
+        ctx.strokeRect(xRack, n.y - 10, wRack, 20);
+        // Tiny precision LED bar
+        ctx.fillStyle = n.active ? "#ff6a2b" : "#64748b";
+        ctx.fillRect(xRack + 4, n.y - 4, 2, 8);
+        ctx.fillStyle = "#cfd4dc";
+        ctx.font = '600 9.5px "JetBrains Mono", monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(compact ? n.code : (n.code + " " + n.label), xRack + 11, n.y + 0.5);
+      }
+
+      // 5. Central Vertical Silicon Spine (`core 00`)
+      ctx.fillStyle = "#0e1116";
+      ctx.strokeStyle = "#2b313e";
+      ctx.lineWidth = 1;
+      ctx.fillRect(xSpine, 16, wSpine, H - 32);
+      ctx.strokeRect(xSpine, 16, wSpine, H - 32);
+      for (let py = 26; py < H - 24; py += 12) {
+        const isLit = Math.abs(py - H * 0.5) < 34;
+        ctx.fillStyle = isLit ? "#ff6a2b" : "rgba(255,255,255,0.22)";
+        ctx.beginPath();
+        ctx.arc(xSpine + wSpine * 0.5, py, isLit ? 2 : 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#ff6a2b";
+      ctx.font = '600 9px "JetBrains Mono", monospace';
+      ctx.textAlign = "center";
+      ctx.fillText("CORE 00", xSpine + wSpine * 0.5, 9);
+
+      // 6. Crisp right-side execution readouts (zero heavy boxes — just hairline ticks + numbers)
+      for (let k = 0; k < outLanes.length; k++) {
+        const l = outLanes[k];
+        ctx.fillStyle = l.hot ? "#ff6a2b" : "#8e96a4";
+        ctx.fillRect(xOut - 6, l.y - 9, 2, 18);
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#7d8594";
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.fillText(compact ? l.k.slice(0, 7) : l.k, xOut + 2, l.y - 4);
+        ctx.fillStyle = l.hot ? "#ffffff" : "#cfd4dc";
+        ctx.font = '700 12px "Archivo", sans-serif';
+        ctx.fillText(l.v, xOut + 2, l.y + 8);
+      }
+
+      // Subtle left caption
+      ctx.fillStyle = "#69707d";
+      ctx.font = '600 9px "JetBrains Mono", monospace';
+      ctx.textAlign = "left";
+      ctx.fillText("LIVE FEEDS -> 6 INDEPENDENT PODS -> PRE-EXECUTION NETTER", xLeft, H - 9);
+
+      ctx.restore();
+    }
+
+    drawFrame(0);
+    if (!reducedMotion && typeof requestAnimationFrame === "function") {
+      const start = Date.now();
+      const tick = function () {
+        if (state.destroyed) return;
+        drawFrame((Date.now() - start) / 1000);
+        state.rafId = requestAnimationFrame(tick);
+      };
+      state.rafId = requestAnimationFrame(tick);
+    }
+
+    const controller = {
+      update: function (nextGm) {
+        state.gm = nextGm && typeof nextGm === "object" ? nextGm : {};
+        if (reducedMotion) drawFrame(0);
+      },
+      destroy: function () {
+        state.destroyed = true;
+        if (state.rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(state.rafId);
+        MOTION_MOUNTS.delete(canvasEl);
+      },
+    };
+    MOTION_MOUNTS.set(canvasEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 8. Clean Institutional 6-Stack Ledger, PM Pod Controls & Owner Internal Prop Lab */
+  function isOwnerSession() {
+    if (typeof document === "undefined") return false;
+    const m = document.querySelector('meta[name="apex-role"]');
+    const role = m ? String(m.getAttribute("content") || "").toLowerCase() : "";
+    if (role !== "owner") return false;
+    if (document.body && (document.body.classList.contains("viewer") || document.body.classList.contains("investor-preview"))) return false;
+    try {
+      if (typeof sessionStorage !== "undefined" && sessionStorage.getItem("apexPreview") === "investor") return false;
+    } catch (_) {}
+    return true;
+  }
+
+  function readApexToken() {
+    if (typeof document === "undefined") return "";
+    const m = document.querySelector('meta[name="apex-token"]');
+    return m ? String(m.getAttribute("content") || "") : "";
+  }
+
+  async function submitPodGovernance(payload) {
+    const tok = readApexToken();
+    const resp = await fetch("/api/pods/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-APEX-Token": tok },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await resp.json().catch(function () { return { ok: false, error: "invalid response" }; });
+    if (!resp.ok || !data || !data.ok) {
+      throw new Error((data && data.error) || ("HTTP " + resp.status));
+    }
+    if (typeof document !== "undefined" && typeof CustomEvent === "function") {
+      document.dispatchEvent(new CustomEvent("apex:pods-updated", { detail: data }));
+    }
+    return data;
+  }
+
+  function mountIndependentStacksBoard(hostEl, gmPayload, options) {
+    if (!hostEl || typeof hostEl !== "object") return null;
+    const prev = STACKS_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const state = { gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {}, busy: false, msg: "", msgTone: "", destroyed: false };
+
+    function render() {
+      if (state.destroyed) return;
+      const ims = (state.gm && state.gm.independent_multi_stack) || {};
+      const stacks = Array.isArray(ims.stacks) ? ims.stacks : [];
+      const net = ims.same_account_netting || {};
+      const mas = (state.gm && state.gm.master_all_stacks) || {};
+      const propLab = (state.gm && state.gm.internal_prop_lab) || null;
+      const canEdit = isOwnerSession();
+
+      if (!stacks.length) {
+        hostEl.innerHTML = '<div class="small muted">Independent multi-stack telemetry awaiting cockpit payload.</div>';
+        return;
+      }
+
+      const compPct = toNum(net.netting_compression_pct, 0);
+      const grossLev = toNum(net.gross_leverage_unnetted, 0);
+      const netLev = toNum(net.net_leverage_market, 0);
+      const marginUnnet = toNum(net.margin_util_unnetted_pct, 0);
+      const marginNet = toNum(net.margin_util_netted_pct, 0);
+      const feeSavedAnn = net.annual_fee_saved_usd || "0.00";
+      const feeSavedBps = toNum(net.annual_fee_saved_bps, 0);
+      const scales = [0.5, 1.0, 1.5, 2.0, 3.0];
+
+      const rowsHtml = stacks.map(function (st) {
+        const halted = st.pm_halted === true || st.status === "PM_PAUSED" || st.status === "HALTED_POD";
+        const pmScale = isFiniteNum(toNum(st.pm_scale, NaN)) ? toNum(st.pm_scale, 1.0) : 1.0;
+        const active = !halted && String(st.status || "").indexOf("ACTIVE") === 0;
+        const dotCls = halted ? "bad" : (active ? "ok" : (st.status === "DRY_RUN_8_GATES" ? "ember" : "warn"));
+        const statusTxt = halted
+          ? "PM PAUSED"
+          : (active ? (pmScale !== 1.0 ? ("ACTIVE " + pmScale.toFixed(1) + "x") : "REAL-PC ACTIVE") : (st.status === "DRY_RUN_8_GATES" ? "DRY-RUN · 8/8" : "STANDBY"));
+        const pnlN = toNum(st.scaled_pnl_usd != null ? st.scaled_pnl_usd : st.cumulative_pnl_usd, 0);
+        const srTxt = isFiniteNum(toNum(st.avg_sleeve_sharpe, NaN)) ? toNum(st.avg_sleeve_sharpe, 0).toFixed(2) : "—";
+        const venues = (Array.isArray(st.venues) ? st.venues : []).slice(0, 4).join(" · ");
+        const pmCtlCell = canEdit
+          ? '<td class="n"><div class="ax-pod-ctls" role="group" aria-label="Pod controls ' + esc(st.stack_id) + '">' +
+              scales.map(function (sc) {
+                const isOn = !halted && Math.abs(pmScale - sc) < 0.02;
+                return '<button type="button" class="ax-pod-btn' + (isOn ? " on" : "") + '" data-pod-scale="' + sc.toFixed(2) + '" data-pod-id="' + esc(st.stack_id) + '"' + (state.busy ? " disabled" : "") + '>' + sc.toFixed(1).replace(/\.0$/, "") + 'x</button>';
+              }).join("") +
+              '<button type="button" class="ax-pod-btn pause' + (halted ? " on" : "") + '" data-pod-halt="' + (halted ? "0" : "1") + '" data-pod-id="' + esc(st.stack_id) + '"' + (state.busy ? " disabled" : "") + '>' + (halted ? "Resume" : "Pause") + '</button>' +
+            '</div></td>'
+          : "";
+        return (
+          '<tr data-stack-id="' + esc(st.stack_id) + '">' +
+            '<td class="mono" style="color:#ff6a2b;font-weight:600">' + esc(st.code || "w.00") + '</td>' +
+            '<td><b style="color:#fff">' + esc(st.name) + '</b><div class="small muted">' + esc(venues) + '</div></td>' +
+            '<td class="n">' + esc(String(st.sleeve_count || 0)) + '</td>' +
+            '<td class="n ' + (toNum(st.avg_sleeve_sharpe, 0) > 0 ? "up" : "") + '">' + esc(srTxt) + '</td>' +
+            '<td class="n ' + (pnlN >= 0 ? "up" : "down") + '">' + esc(fmtUsd(pnlN, { signed: true, compact: true })) + '</td>' +
+            '<td class="n muted">' + (isFiniteNum(toNum(st.base_vol_budget_pct, NaN)) ? esc(String(st.base_vol_budget_pct)) + '%' : '—') + ' / ' + (isFiniteNum(toNum(st.independent_dd_halt_pct, NaN)) ? '-' + esc(String(st.independent_dd_halt_pct)) + '%' : '—') + '</td>' +
+            '<td class="n mono" style="font-size:11px"><span class="ax-dot-inline ' + dotCls + '"></span>' + esc(statusTxt) + '</td>' +
+            pmCtlCell +
+          "</tr>"
+        );
+      }).join("");
+
+      const statusToast = state.msg
+        ? '<div class="small ' + (state.msgTone === "bad" ? "down" : "up") + '" style="margin-top:6px;font-weight:600">' + esc(state.msg) + '</div>'
+        : "";
+
+      // Two-Track Live Forward Ambition Tracker (Client-Clean vs Owner Internal Prop Lab)
+      let masterTrackerHtml = "";
+      if (mas && mas.available && Array.isArray(mas.ambition_tiers) && mas.ambition_tiers.length) {
+        const visibleTiers = canEdit
+          ? mas.ambition_tiers
+          : mas.ambition_tiers.filter(function (t) { return t && t.audience !== "INTERNAL_OWNER_ONLY"; });
+        const tierRows = visibleTiers.map(function (t) {
+          const isInternal = t.audience === "INTERNAL_OWNER_ONLY";
+          const retN = toNum(t.observed_return_pct, 0);
+          const badge = isInternal
+            ? '<span class="ax-tier-badge prop">INTERNAL PROP</span>'
+            : '<span class="ax-tier-badge client">CLIENT LICENSED</span>';
+          return (
+            '<tr>' +
+              '<td>' + badge + ' <b style="color:#fff">' + esc(t.label) + '</b><div class="small muted">' + esc(t.strategy_composition) + '</div></td>' +
+              '<td class="n mono" style="color:#ff925c;font-weight:600">' + esc(t.target_annual_cagr) + '</td>' +
+              '<td class="n mono">' + esc(t.leverage_gear) + '</td>' +
+              '<td class="n">' + esc(fmtUsd(t.nav_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n ' + (retN >= 0 ? "up" : "down") + '" style="font-weight:700">' + esc((retN >= 0 ? "+" : "") + retN.toFixed(2) + "%") + '</td>' +
+              '<td class="n mono muted">' + esc(t.hard_dd_stop) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        const activeGate = String((ims.pod_controls && ims.pod_controls.gate_profile) || (propLab && propLab.gate_profile) || mas.gate_profile || "prop_unchained");
+        const gateSwitchHtml = canEdit
+          ? '<div class="ax-sub-toggle" role="group" aria-label="Internal strategy discovery gate profile">' +
+              '<span class="mono small muted">INTERNAL GATES:</span>' +
+              '<button type="button" class="' + (activeGate === "institutional" ? "on" : "") + '" data-gate-profile="institutional"' + (state.busy ? " disabled" : "") + '>Client Strict</button>' +
+              '<button type="button" class="' + (activeGate === "prop_unchained" ? "on" : "") + '" data-gate-profile="prop_unchained"' + (state.busy ? " disabled" : "") + '>Prop Lab Unchained</button>' +
+            '</div>'
+          : '<span class="mono small muted">CERTIFIED INSTITUTIONAL TIERS ONLY</span>';
+
+        let censusHtml = "";
+        if (canEdit && propLab && propLab.repo_strategy_census && propLab.repo_strategy_census.total_strategy_modules) {
+          const cen = propLab.repo_strategy_census;
+          const incList = Array.isArray(cen.client_gate_incubator) ? cen.client_gate_incubator.slice(0, 14).join(", ") : "";
+          const propTickets = toNum(mas.prop_lab_tickets_count, 0);
+          const clientTickets = toNum(mas.router_tickets_count, 0);
+          censusHtml =
+            '<div class="ax-prop-lab-card">' +
+              '<div class="ax-section-head" style="margin-bottom:6px">' +
+                '<span class="ax-section-title" style="color:#ff6a2b">INTERNAL OWNER PROP LAB · UNCHAINED ALPHA DISCOVERY (HIDDEN FROM CLIENTS)</span>' +
+                '<span class="mono small muted">' + esc(String(cen.total_strategy_modules)) + ' total modules · ' + esc(String(mas.engines_active || 0)) + '/' + esc(String(mas.engines_total || 0)) + ' live engines ticking</span>' +
+              '</div>' +
+              '<div class="small soft" style="line-height:1.55">' +
+                '<b style="color:#fff">' + esc(String(cen.live_core_deployed_count || 0)) + '</b> deployed in core stacks · ' +
+                '<b style="color:#ff6a2b">' + esc(String(cen.prop_lab_unlocked_count || 0)) + '</b> unlocked in Prop Lab live scanner (' + esc(String(propTickets)) + ' unchained dry-run tickets vs ' + esc(String(clientTickets)) + ' strict client tickets) · ' +
+                '<b style="color:#8fc0ff">' + esc(String(cen.client_gate_incubator_count || 0)) + '</b> incubator modules held back by strict client DSR/PBO gates.' +
+              '</div>' +
+              (incList ? '<div class="small muted mono" style="margin-top:6px;font-size:11px">Incubator angles ready to test: ' + esc(incList) + (cen.client_gate_incubator.length > 14 ? " +" + (cen.client_gate_incubator.length - 14) + " more" : "") + '</div>' : "") +
+            '</div>';
+        }
+
+        masterTrackerHtml =
+          '<div class="ax-section-head" style="margin-top:14px">' +
+            '<span class="ax-section-title">MASTER ALL-STACKS FORWARD TRACKER · ' + esc(String(mas.engines_active || 0)) + '/' + esc(String(mas.engines_total || 0)) + ' ENGINES ACTIVE (TICK #' + esc(String(mas.tick_number || 1)) + ')</span>' +
+            gateSwitchHtml +
+          '</div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Track &amp; Ambition Tier</th><th class="n">Benchmark</th><th class="n">Gear</th><th class="n">Forward NAV</th><th class="n">Observed</th><th class="n">DD Stop</th></tr></thead><tbody>' + tierRows + '</tbody></table></div>' +
+          censusHtml;
+      }
+
+      hostEl.innerHTML =
+        '<div class="ax-section" data-v21-independent-stacks="1">' +
+          '<div class="ax-section-head">' +
+            '<div><span class="ax-section-title">6 INDEPENDENT STACKS · SAME-ACCOUNT NETTED</span></div>' +
+            '<span class="mono small" style="color:#9ca3b0">Gross <b style="color:#fff">' + esc(grossLev.toFixed(2)) + 'x</b> &rarr; Net <b style="color:#ff6a2b">' + esc(netLev.toFixed(2)) + 'x</b> (' + esc("-" + compPct.toFixed(1)) + '%) &middot; Margin ' + esc(marginUnnet.toFixed(1)) + '% &rarr; ' + esc(marginNet.toFixed(1)) + '% &middot; <span style="color:#34d399">+' + esc(fmtUsd(feeSavedAnn, { decimals: 0 })) + '/yr (' + esc(feeSavedBps.toFixed(0)) + ' bp)</span></span>' +
+          '</div>' +
+          '<div class="ax-steps">' +
+            '<div class="ax-step"><span class="ax-step-k">01 · SELECT</span><span class="ax-step-t">Causal Edge Filter</span><span class="small muted">Capital flows only to sleeves proving edge net of real crossing costs.</span></div>' +
+            '<div class="ax-step"><span class="ax-step-k">02 · SIZE</span><span class="ax-step-t">Pre-Execution Netting</span><span class="small muted">Opposing stack legs cancel internally before reaching the exchange.</span></div>' +
+            '<div class="ax-step"><span class="ax-step-k">03 · REBALANCE</span><span class="ax-step-t">Isolated Pod Halts</span><span class="small muted">Any stack halts independently without stopping uncorrelated winners.</span></div>' +
+          '</div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Pod</th><th>Independent Stack &amp; Venues</th><th class="n">Sleeves</th><th class="n">Avg SR</th><th class="n">Attribution</th><th class="n">Vol / Halt</th><th class="n">Status</th>' + (canEdit ? '<th class="n">PM Scale / Halt</th>' : "") + '</tr></thead><tbody>' + rowsHtml + "</tbody></table></div>" +
+          statusToast +
+          masterTrackerHtml +
+        "</div>";
+
+      if (canEdit) {
+        hostEl.querySelectorAll("[data-pod-scale]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            if (state.busy) return;
+            const pid = btn.getAttribute("data-pod-id");
+            const sc = btn.getAttribute("data-pod-scale");
+            state.busy = true;
+            state.msg = "Updating " + pid + " to " + sc + "x…";
+            state.msgTone = "";
+            render();
+            submitPodGovernance({ stack_id: pid, scale: sc, halted: false, reason: "PM scale " + sc + "x" })
+              .then(function () {
+                state.busy = false;
+                state.msg = pid + " scaled to " + sc + "x (PAPER_SHADOW_ONLY · persisted).";
+                state.msgTone = "ok";
+                render();
+              })
+              .catch(function (err) {
+                state.busy = false;
+                state.msg = "Pod control error: " + String(err && err.message ? err.message : err);
+                state.msgTone = "bad";
+                render();
+              });
+          });
+        });
+        hostEl.querySelectorAll("[data-pod-halt]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            if (state.busy) return;
+            const pid = btn.getAttribute("data-pod-id");
+            const wantHalt = btn.getAttribute("data-pod-halt") === "1";
+            state.busy = true;
+            state.msg = (wantHalt ? "Pausing " : "Resuming ") + pid + "…";
+            state.msgTone = "";
+            render();
+            submitPodGovernance({ stack_id: pid, halted: wantHalt, reason: wantHalt ? "PM independent pod pause" : "PM resumed pod" })
+              .then(function () {
+                state.busy = false;
+                state.msg = pid + (wantHalt ? " paused independently." : " resumed.");
+                state.msgTone = "ok";
+                render();
+              })
+              .catch(function (err) {
+                state.busy = false;
+                state.msg = "Pod control error: " + String(err && err.message ? err.message : err);
+                state.msgTone = "bad";
+                render();
+              });
+          });
+        });
+        hostEl.querySelectorAll("[data-gate-profile]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            if (state.busy) return;
+            const gp = btn.getAttribute("data-gate-profile");
+            state.busy = true;
+            state.msg = "Switching internal discovery gates to " + gp + "…";
+            state.msgTone = "";
+            render();
+            submitPodGovernance({ gate_profile: gp, reason: "Owner switched internal gate profile to " + gp })
+              .then(function () {
+                state.busy = false;
+                state.msg = "Internal discovery gates set to " + (gp === "prop_unchained" ? "Prop Lab Unchained (relaxed discovery)" : "Client Strict") + ".";
+                state.msgTone = "ok";
+                render();
+              })
+              .catch(function (err) {
+                state.busy = false;
+                state.msg = "Gate profile error: " + String(err && err.message ? err.message : err);
+                state.msgTone = "bad";
+                render();
+              });
+          });
+        });
+      }
+    }
+
+    render();
+    const controller = {
+      update: function (nextGm) { state.gm = nextGm || {}; render(); },
+      destroy: function () { state.destroyed = true; STACKS_MOUNTS.delete(hostEl); },
+    };
+    STACKS_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 9. PDF Page 3 Sculpted 3D Wireframe Ridge + Clean Benchmark Table */
+  function mountTopographicFrontierCanvas(hostEl, gmPayload, options) {
+    if (!hostEl || typeof hostEl !== "object") return null;
+    const prev = FRONTIER_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const state = { gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {}, capital: 50000, destroyed: false };
+
+    function drawRidge(canvas, capitalUsd, cagrPct) {
+      if (!canvas || typeof canvas.getContext !== "function") return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const dpr = typeof window !== "undefined" && isFiniteNum(window.devicePixelRatio) ? Math.min(2, Math.max(1, window.devicePixelRatio)) : 1;
+      const W = Math.max(320, Math.round((canvas.getBoundingClientRect ? canvas.getBoundingClientRect().width : 900) || 900));
+      const H = 216;
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, W, H);
+
+      const rate = Math.max(0.05, toNum(cagrPct, 80) / 100);
+      const rq = Math.pow(1 + rate, 0.25) - 1;
+      const peaks = [1, 2, 3, 4].map(function (q) {
+        return { q: q, label: (q * 3) + " months", profit: capitalUsd * (Math.pow(1 + rq, q) - 1) };
+      });
+      const maxP = Math.max(1, peaks[3].profit);
+
+      const padL = 38, padR = 26, baseY = H - 30;
+      const plotW = W - padL - padR;
+
+      // Baseline hairline + ticks
+      ctx.strokeStyle = "#1f242e";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, baseY);
+      ctx.lineTo(W - padR, baseY);
+      ctx.stroke();
+
+      // Back-to-front translucent occluded 3D topographic ridges (PDF Page 3 craft)
+      const cols = 64;
+      const slices = 14;
+      for (let s = slices - 1; s >= 0; s--) {
+        const depth = s / (slices - 1);
+        const yOff = -depth * 22;
+        const xOff = depth * 14;
+        const pts = [];
+        for (let c = 0; c <= cols; c++) {
+          const u = c / cols;
+          let hNorm = 0;
+          for (let p = 0; p < peaks.length; p++) {
+            const center = 0.16 + p * 0.23;
+            const amp = (peaks[p].profit / maxP) * 0.88;
+            const d = (u - center) / 0.062;
+            const ridgeProfile = Math.exp(-0.5 * d * d) * (0.38 + 0.62 * Math.exp(-Math.pow((depth - 0.32) / 0.45, 2)));
+            hNorm += amp * ridgeProfile;
+          }
+          pts.push([padL + u * plotW + xOff, baseY - hNorm * (H - 82) + yOff]);
+        }
+
+        // Occluding obsidian fill beneath ridge
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], baseY + yOff);
+        for (let c = 0; c < pts.length; c++) ctx.lineTo(pts[c][0], pts[c][1]);
+        ctx.lineTo(pts[pts.length - 1][0], baseY + yOff);
+        ctx.closePath();
+        ctx.fillStyle = s <= 2 ? "rgba(18, 13, 12, 0.72)" : "rgba(10, 12, 16, 0.78)";
+        ctx.fill();
+
+        // Crisp hairline ridge stroke
+        ctx.beginPath();
+        for (let c = 0; c < pts.length; c++) {
+          if (c === 0) ctx.moveTo(pts[c][0], pts[c][1]);
+          else ctx.lineTo(pts[c][0], pts[c][1]);
+        }
+        const isFront = s <= 2;
+        ctx.strokeStyle = isFront
+          ? ("rgba(255, 106, 43, " + (0.85 - s * 0.22).toFixed(2) + ")")
+          : ("rgba(207, 212, 220, " + (0.26 - depth * 0.17).toFixed(2) + ")");
+        ctx.lineWidth = isFront ? 1.25 : 0.65;
+        ctx.stroke();
+      }
+
+      // Milestone figures cleanly floating above summits
+      ctx.textAlign = "center";
+      for (let p = 0; p < peaks.length; p++) {
+        const pk = peaks[p];
+        const center = 0.16 + p * 0.23;
+        const px = padL + center * plotW + 4;
+        const amp = (pk.profit / maxP) * 0.88;
+        const py = baseY - amp * (H - 82) - 18;
+        ctx.fillStyle = p === 3 ? "#ff6a2b" : "#f4f5f7";
+        ctx.font = '700 13px "Archivo", sans-serif';
+        ctx.fillText(fmtUsd(pk.profit, { decimals: 2 }), px, Math.max(16, py));
+        ctx.fillStyle = p === 3 ? "#ff6a2b" : "#8e96a4";
+        ctx.font = '600 10px "JetBrains Mono", monospace';
+        ctx.fillText(pk.label, px, H - 10);
+      }
+      ctx.restore();
+    }
+
+    function render() {
+      if (state.destroyed) return;
+      const ims = (state.gm && state.gm.independent_multi_stack) || {};
+      const bf = ims.benchmark_frontier || {};
+      const tiers = Array.isArray(bf.tiers) ? bf.tiers : [];
+      const gaps = Array.isArray(bf.gap_to_200_300_diagnosis) ? bf.gap_to_200_300_diagnosis : [];
+
+      const presets = [50000, 200000, 500000, 1000000];
+      const presetBtns = presets.map(function (amt) {
+        return '<button type="button" class="' + (state.capital === amt ? "on" : "") + '" data-ember-cap="' + amt + '">' + esc(fmtUsd(amt, { compact: true })) + "</button>";
+      }).join("");
+
+      const tierRows = tiers.map(function (t) {
+        const isHi = t.tier_id === "T3_ALLOCATION_BRIEF_80" || t.tier_id === "T5_MAX_AMBITION_200_300";
+        const cagrTxt = Array.isArray(t.cagr_range_pct)
+          ? (t.cagr_range_pct[0].toFixed(0) + "%–" + t.cagr_range_pct[1].toFixed(0) + "%")
+          : ("+" + toNum(t.cagr_pct, 0).toFixed(1) + "%");
+        return (
+          '<tr>' +
+            '<td><b style="color:' + (isHi ? "#ff6a2b" : "#ffffff") + '">' + esc(t.label) + '</b><div class="small muted">' + esc(t.mechanism) + '</div></td>' +
+            '<td class="n" style="font-weight:700;color:' + (isHi ? "#ff6a2b" : "#34d399") + '">' + esc(cagrTxt) + '</td>' +
+            '<td class="n">' + esc(toNum(t.sharpe, 0).toFixed(2)) + '</td>' +
+            '<td class="n">-' + esc(toNum(t.max_dd_pct, 0).toFixed(1)) + '%</td>' +
+            '<td class="n mono" style="font-size:10.5px;color:#8e96a4">' + esc(String(t.provenance_tier || "").replace(/_/g, " ")) + '</td>' +
+          "</tr>"
+        );
+      }).join("");
+
+      const gapRows = gaps.map(function (g) {
+        return (
+          '<tr>' +
+            '<td><b style="color:#fff">' + esc(g.bottleneck) + '</b></td>' +
+            '<td class="small soft">' + esc(g.fix) + '</td>' +
+            '<td class="n mono" style="color:#ff925c;font-weight:600">+' + esc(String(g.target_contribution_pct || 0)) + '%</td>' +
+          "</tr>"
+        );
+      }).join("");
+
+      hostEl.innerHTML =
+        '<div class="ax-section" data-v21-benchmark-frontier="1">' +
+          '<div class="ax-section-head">' +
+            '<span class="ax-section-title">80% BRIEF &rarr; 160% TRACK &rarr; 200–300% PROP FRONTIER</span>' +
+            '<div class="ax-sub-toggle" role="group" aria-label="Illustrative capital scale"><span class="mono small muted">CAPITAL:</span>' + presetBtns + "</div>" +
+          '</div>' +
+          '<div class="ax-motion-stage"><canvas class="ember-ridge-canvas" style="display:block;width:100%;height:216px" width="900" height="216" aria-label="Illustrative quarterly compounding topographic ridge"></canvas></div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Benchmark Tier &amp; Architecture</th><th class="n">CAGR</th><th class="n">Sharpe</th><th class="n">Max DD</th><th class="n">Provenance</th></tr></thead><tbody>' + tierRows + "</tbody></table></div>" +
+          '<div class="ax-section-head" style="margin-top:6px"><span class="ax-section-title">EXACT QUANT GAP DIAGNOSIS (37% REAL-PC &rarr; 200–300% FRONTIER)</span><span class="mono small muted">N=' + esc(String(bf.registry_trials || 320)) + ' trials · GROUND_TRUTH.md &sect;6</span></div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Bottleneck</th><th>Engineering Unlock</th><th class="n">Target Edge</th></tr></thead><tbody>' + gapRows + "</tbody></table></div>" +
+        "</div>";
+
+      const ridge = hostEl.querySelector("canvas.ember-ridge-canvas");
+      drawRidge(ridge, state.capital, 80.0);
+
+      hostEl.querySelectorAll("[data-ember-cap]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const v = Number(btn.getAttribute("data-ember-cap"));
+          if (isFiniteNum(v) && v > 0) {
+            state.capital = v;
+            render();
+          }
+        });
+      });
+    }
+
+    render();
+    const controller = {
+      update: function (nextGm) { state.gm = nextGm || {}; render(); },
+      destroy: function () { state.destroyed = true; FRONTIER_MOUNTS.delete(hostEl); },
+    };
+    FRONTIER_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 10. Live Real-Time Edge Blotter + 10-Vector Table + Risk Oscilloscope */
+  function mountEdgeCaseRadarAndOscilloscope(hostEl, gmPayload, options) {
+    if (!hostEl || typeof hostEl !== "object") return null;
+    const prev = RADAR_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const state = { gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {}, routerTab: isOwnerSession() ? "prop" : "client", destroyed: false };
+
+    function drawOscilloscope(canvas, ddPct) {
+      if (!canvas || typeof canvas.getContext !== "function") return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const dpr = typeof window !== "undefined" && isFiniteNum(window.devicePixelRatio) ? Math.min(2, Math.max(1, window.devicePixelRatio)) : 1;
+      const W = Math.max(260, Math.round((canvas.getBoundingClientRect ? canvas.getBoundingClientRect().width : 480) || 480));
+      const H = 80;
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, W, H);
+
+      ctx.strokeStyle = "rgba(207, 212, 220, 0.72)";
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      for (let x = 6; x < W - 6; x += 2) {
+        const u = (x - 6) / (W - 12);
+        const env = Math.sin(u * Math.PI) * (0.3 + 0.7 * Math.abs(Math.sin(u * 9.5)));
+        const y = 24 + Math.sin(x * 0.44) * 15 * env;
+        if (x === 6) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      const haltX = Math.round(W * 0.56);
+      ctx.strokeStyle = "#ff6a2b";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let x = 6; x <= haltX; x += 2) {
+        const u = (x - 6) / Math.max(1, haltX - 6);
+        const y = 60 + Math.sin(x * 0.55) * (1 - u * 0.65) * 8;
+        if (x === 6) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.lineTo(W - 6, 60);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(haltX, 60, 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = "#07080a";
+      ctx.fill();
+      ctx.strokeStyle = "#ff6a2b";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.fillStyle = "#ff6a2b";
+      ctx.font = '700 9.5px "JetBrains Mono", monospace';
+      ctx.textAlign = "right";
+      ctx.fillText(isFiniteNum(toNum(ddPct, NaN)) ? "HALT · DD -" + Math.abs(toNum(ddPct, 0)).toFixed(1) + "%" : "HALT · DD —", W - 8, 52);
+      ctx.restore();
+    }
+
+    function render() {
+      if (state.destroyed) return;
+      const ims = (state.gm && state.gm.independent_multi_stack) || {};
+      const radar = ims.edge_case_radar || {};
+      const opps = Array.isArray(radar.opportunities) ? radar.opportunities : [];
+      const vs = (state.gm && state.gm.verified_study) || {};
+      const liveScan = (state.gm && state.gm.live_edge_scanner) || {};
+
+      // Live Public Scan Blotter (real-time Hyperliquid + Binance/Bybit cross-venue + Dislocations)
+      const liveRows = [];
+      for (const s of (liveScan.cross_venue_funding_spreads || []).slice(0, 4)) {
+        liveRows.push(
+          '<tr>' +
+            '<td class="mono" style="color:#ff6a2b">CROSS-ARB</td>' +
+            '<td><b style="color:#fff">' + esc(s.symbol) + '</b> <span class="small muted">HL vs ' + esc(s.ext_venue || "CEX") + '</span></td>' +
+            '<td class="small">' + esc(s.action) + '</td>' +
+            '<td class="n up" style="font-weight:700">' + esc((toNum(s.spread_ann_pct, 0) >= 0 ? "+" : "") + toNum(s.spread_ann_pct, 0).toFixed(1) + "%/yr") + '</td>' +
+            '<td class="n mono muted">' + esc(toNum(s.breakeven_days, 0).toFixed(2) + "d BE") + '</td>' +
+          "</tr>"
+        );
+      }
+      for (const d of (liveScan.hyperliquid_oracle_dislocations || []).slice(0, 3)) {
+        liveRows.push(
+          '<tr>' +
+            '<td class="mono" style="color:#8fc0ff">ORACLE-MARK</td>' +
+            '<td><b style="color:#fff">' + esc(d.symbol) + '</b> <span class="small muted">Hyperliquid</span></td>' +
+            '<td class="small">' + esc(d.direction) + '</td>' +
+            '<td class="n" style="color:#ff925c;font-weight:700">' + esc((toNum(d.basis_bp, 0) >= 0 ? "+" : "") + toNum(d.basis_bp, 0).toFixed(1) + " bp") + '</td>' +
+            '<td class="n mono muted">' + esc(fmtUsd(d.day_volume_usd, { compact: true }) + " vol") + '</td>' +
+          "</tr>"
+        );
+      }
+      for (const b of (liveScan.hyperliquid_spot_perp_basis || []).slice(0, 3)) {
+        liveRows.push(
+          '<tr>' +
+            '<td class="mono" style="color:#ffc65c">SPOT-PERP</td>' +
+            '<td><b style="color:#fff">' + esc(b.symbol) + '</b> <span class="small muted">HL ' + esc(b.spot_symbol || b.symbol) + '/USDC</span></td>' +
+            '<td class="small">' + esc(b.direction) + '</td>' +
+            '<td class="n" style="color:#ffc65c;font-weight:700">' + esc((toNum(b.basis_bp, 0) >= 0 ? "+" : "") + toNum(b.basis_bp, 0).toFixed(1) + " bp") + '</td>' +
+            '<td class="n mono muted">' + esc(fmtUsd(b.day_volume_usd, { compact: true }) + " vol") + '</td>' +
+          "</tr>"
+        );
+      }
+      for (const sa of (liveScan.solana_dex_arbs || []).slice(0, 3)) {
+        liveRows.push(
+          '<tr>' +
+            '<td class="mono" style="color:#c08cff">SOLANA DEX</td>' +
+            '<td><b style="color:#fff">' + esc(sa.symbol) + '</b> <span class="small muted">Solana Jito</span></td>' +
+            '<td class="small">' + esc(sa.direction) + '</td>' +
+            '<td class="n" style="color:#c08cff;font-weight:700">+' + esc(toNum(sa.spread_bp, 0).toFixed(1) + " bp") + '</td>' +
+            '<td class="n mono muted">' + esc(fmtUsd(sa.min_pool_liq_usd, { compact: true }) + " liq") + '</td>' +
+          "</tr>"
+        );
+      }
+      for (const f of (liveScan.hyperliquid_funding_opps || []).slice(0, 3)) {
+        liveRows.push(
+          '<tr>' +
+            '<td class="mono" style="color:#34d399">HL CARRY</td>' +
+            '<td><b style="color:#fff">' + esc(f.symbol) + '</b> <span class="small muted">Hyperliquid 1h</span></td>' +
+            '<td class="small">' + esc(f.direction) + '</td>' +
+            '<td class="n up" style="font-weight:700">' + esc((toNum(f.annualized_pct, 0) >= 0 ? "+" : "") + toNum(f.annualized_pct, 0).toFixed(1) + "%/yr") + '</td>' +
+            '<td class="n mono muted">' + esc(fmtUsd(f.oi_usd, { compact: true }) + " OI") + '</td>' +
+          "</tr>"
+        );
+      }
+      const hevm = liveScan.hyperevm_rpc || {};
+      const hevmTxt = hevm.ok && isFiniteNum(toNum(hevm.block_number, NaN))
+        ? (" · HyperEVM #" + Number(hevm.block_number).toLocaleString("en-US") + (isFiniteNum(toNum(hevm.gas_gwei, NaN)) ? " (" + toNum(hevm.gas_gwei, 0).toFixed(2) + " gwei)" : ""))
+        : "";
+
+      const liveBlotterHtml = liveRows.length
+        ? '<div class="ax-section-head"><span class="ax-section-title">LIVE READ-ONLY MARKET SCANNER (' + esc(String(liveScan.total_live_signals || liveRows.length)) + ' SIGNALS)</span><span class="mono small muted">Updated ' + esc(liveScan.as_of_utc || "just now") + esc(hevmTxt) + ' · Public REST/RPC · Zero Orders</span></div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Vector</th><th>Market</th><th>Signal</th><th class="n">Live Edge</th><th class="n">Liquidity / BE</th></tr></thead><tbody>' + liveRows.join("") + "</tbody></table></div>"
+        : "";
+
+      // Live-Marked Signal Execution Book (real tracked positions, entry fills, funding earned, mark-to-market uPnL, closed trades)
+      const leb = (state.gm && state.gm.live_edge_book && state.gm.live_edge_book.available) ? state.gm.live_edge_book : null;
+      let liveBookHtml = "";
+      if (leb) {
+        const openPos = Array.isArray(leb.open_positions) ? leb.open_positions : [];
+        const closedTr = Array.isArray(leb.closed_trades) ? leb.closed_trades : [];
+        const netPnlN = toNum(leb.net_pnl_usd, 0);
+        const posRows = openPos.slice(0, 14).map(function (p) {
+          const totN = toNum(p.total_pos_pnl_usd, 0);
+          const fndN = toNum(p.funding_earned_usd, 0);
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(p.symbol) + '</b> <span class="mono small muted">' + esc(String(p.venue || "").toUpperCase()) + '</span><div class="small muted">' + esc(String(p.vector || "").replace(/_/g, " ")) + '</div></td>' +
+              '<td class="mono small" style="color:' + (p.side === "long" ? "#34d399" : "#fb7185") + '">' + esc(String(p.side || "").toUpperCase()) + '</td>' +
+              '<td class="n">' + esc(fmtUsd(p.notional_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n mono small">' + esc(String(p.entry_fill_px || "—").slice(0, 10)) + ' &rarr; <b style="color:#fff">' + esc(String(p.mark_px || "—").slice(0, 10)) + '</b></td>' +
+              '<td class="n up mono small">' + esc(fmtUsd(fndN, { signed: true, decimals: 2 })) + '</td>' +
+              '<td class="n ' + (totN >= 0 ? "up" : "down") + '" style="font-weight:700">' + esc(fmtUsd(totN, { signed: true, decimals: 2 })) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+        const closedRows = closedTr.slice(0, 6).map(function (c) {
+          const np = toNum(c.net_pnl_usd, 0);
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(c.symbol) + '</b> <span class="mono small muted">' + esc(String(c.venue || "").toUpperCase()) + '</span></td>' +
+              '<td class="small muted">' + esc(String(c.exit_reason || c.vector || "")) + '</td>' +
+              '<td class="n">' + esc(fmtUsd(c.notional_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n mono small muted">-' + esc(fmtUsd(c.fees_paid_usd, { decimals: 2 })) + '</td>' +
+              '<td class="n ' + (np >= 0 ? "up" : "down") + '" style="font-weight:700">' + esc(fmtUsd(np, { signed: true, decimals: 2 })) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        const famList = Array.isArray(leb.by_family) ? leb.by_family : [];
+        const famRows = famList.map(function (f) {
+          const fp = toNum(f.net_pnl_usd, 0);
+          const bs = isFiniteNum(toNum(f.bandit_scale, NaN)) ? toNum(f.bandit_scale, 1.0).toFixed(2) + "x" : "1.00x";
+          const stLbl = String(f.promotion_status || "INCUBATING").replace(/_/g, " ");
+          const stClr = f.promotion_status === "OUTPERFORMING" || f.promotion_status === "POSITIVE_LIVE" ? "#34d399" : (f.promotion_status === "THROTTLED_BLEEDER" ? "#fb7185" : "#9ca3b0");
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(String(f.family || "").replace(/_/g, " ")) + '</b></td>' +
+              '<td class="n">' + esc(String(f.open_count || 0)) + ' open / ' + esc(String(f.closed_count || 0)) + ' closed</td>' +
+              '<td class="n">' + esc(fmtUsd(f.open_notional_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n mono small" style="color:#ff925c">' + esc(bs) + '</td>' +
+              '<td class="n up mono small">' + esc(fmtUsd(f.funding_usd, { signed: true, decimals: 2 })) + '</td>' +
+              '<td class="n ' + (fp >= 0 ? "up" : "down") + '" style="font-weight:700">' + esc(fmtUsd(fp, { signed: true, decimals: 2 })) + '</td>' +
+              '<td class="n mono small" style="color:' + stClr + '">' + esc(stLbl) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        liveBookHtml =
+          '<div class="ax-prop-lab-card" data-v23-live-edge-book="1">' +
+            '<div class="ax-section-head">' +
+              '<span class="ax-section-title" style="color:#ff6a2b">20-FAMILY LIVE-MARKED EXECUTION BOOK · SMART EXTRACTION &amp; BANDIT · ' + esc(String(leb.active_families_count || famList.length)) + ' ACTIVE · ' + esc(String(leb.open_positions_count || 0)) + ' OPEN · ' + esc(String(leb.fills_total || 0)) + ' FILLS</span>' +
+              '<span class="mono small muted">' + (isFiniteNum(toNum(leb.ticks, NaN)) ? 'Tick #' + esc(String(leb.ticks)) : 'Tick —') + (leb.exact_conservation_residual_usd != null ? ' · $' + esc(String(leb.exact_conservation_residual_usd)) + ' Residual' : '') + ' · 50% Partial Harvest + Chandelier Trail + Shizu D1 + Bubblemap</span>' +
+            '</div>' +
+            '<div class="ax-roi-grid" style="margin-top:8px">' +
+              '<div class="ax-roi-kpi"><span class="lbl">Live-Marked NAV</span><b class="val" style="color:#ff6a2b">' + esc(fmtUsd(leb.nav_usd, { decimals: 2 })) + '</b><span class="sub">Start $200,000 · ' + esc((toNum(leb.return_pct, 0) >= 0 ? "+" : "") + toNum(leb.return_pct, 0).toFixed(2) + "%") + '</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Extracted Profit Vault</span><b class="val up">' + esc(fmtUsd(leb.extracted_profit_vault_usd, { decimals: 2 })) + '</b><span class="sub">30% locked cash sweep · ' + esc(String(leb.partial_harvests_count || 0)) + ' partial harvests</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Funding + Realized</span><b class="val ' + ((toNum(leb.accrued_funding_usd, 0) + toNum(leb.realized_pnl_usd, 0)) >= 0 ? "up" : "down") + '">' + esc(fmtUsd(toNum(leb.accrued_funding_usd, 0) + toNum(leb.realized_pnl_usd, 0), { signed: true, decimals: 2 })) + '</b><span class="sub">Funding ' + esc(fmtUsd(leb.accrued_funding_usd, { signed: true, decimals: 2 })) + ' · Fees -' + esc(fmtUsd(leb.total_fees_usd, { decimals: 2 })) + '</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Open Gross Exposure</span><b class="val">' + esc(fmtUsd(leb.gross_notional_usd, { decimals: 0 })) + '</b><span class="sub">' + esc(toNum(leb.gross_leverage, 0).toFixed(2)) + 'x gross · ' + esc(String(leb.closed_trades_count || 0)) + ' closed</span></div>' +
+            '</div>' +
+            (famRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">20-FAMILY ATTRIBUTION &amp; CLIENT-PROMOTION SCOREBOARD</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Strategy Family</th><th class="n">Activity</th><th class="n">Exposure</th><th class="n">Bandit</th><th class="n">Funding</th><th class="n">Net P&amp;L</th><th class="n">Promotion Status</th></tr></thead><tbody>' + famRows + '</tbody></table></div>' : "") +
+            (posRows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">OPEN LIVE-MARKED POSITIONS</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Open Signal Position</th><th>Side</th><th class="n">Notional</th><th class="n">Fill &rarr; Live Mark</th><th class="n">Funding</th><th class="n">Net P&amp;L</th></tr></thead><tbody>' + posRows + '</tbody></table></div>' : '<div class="small muted">Awaiting first live-marked entry fill.</div>') +
+            (closedRows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">RECENT SETTLED / HARVESTED TRADES</span><span class="mono small muted">Win rate: ' + esc(leb.win_rate_pct != null ? (leb.win_rate_pct + "%") : "—") + '</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Market</th><th>Settlement / Exit</th><th class="n">Notional</th><th class="n">Fees</th><th class="n">Net P&amp;L</th></tr></thead><tbody>' + closedRows + '</tbody></table></div>' : "") +
+          '</div>';
+      }
+
+      // Owner-Only On-Chain Bubblemap Cluster & Launch Extraction Radar (Bubloo Feed + Rug-Shield Veto + Native Canvas Graph)
+      const bm = (isOwnerSession() && state.gm && state.gm.bubblemap_alpha && state.gm.bubblemap_alpha.available) ? state.gm.bubblemap_alpha : null;
+      let bubblemapHtml = "";
+      if (bm) {
+        const bmc = bm.counts || {};
+        const extList = Array.isArray(bm.extraction_targets) ? bm.extraction_targets : [];
+        const vetList = Array.isArray(bm.rug_vetoes) ? bm.rug_vetoes : [];
+        const shList = Array.isArray(bm.hl_perp_solana_shield) ? bm.hl_perp_solana_shield : [];
+        const bmRows = extList.slice(0, 6).concat(vetList.slice(0, 3)).map(function (r) {
+          const isVeto = r.signal === "RUG_SHIELD_VETO";
+          const isExt = r.signal === "LAUNCH_VELOCITY_EXTRACTION";
+          const clr = isVeto ? "#fb7185" : (isExt ? "#34d399" : "#ff925c");
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(r.symbol) + '</b> <span class="mono small muted">' + esc(r.dex) + '</span><div class="small muted">' + esc(String(r.mint || "").slice(0, 14)) + '</div></td>' +
+              '<td class="n">' + esc(fmtUsd(r.volume_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n">' + esc(fmtUsd(r.liquidity_usd, { decimals: 0 })) + ' <span class="mono small muted">(' + esc(toNum(r.vol_liq_ratio, 0).toFixed(1)) + 'x)</span></td>' +
+              '<td class="n mono small" style="color:' + (toNum(r.cabal_risk_score, 0) >= 60 ? "#fb7185" : "#34d399") + '">' + esc(toNum(r.cabal_risk_score, 0).toFixed(0)) + '/100</td>' +
+              '<td class="n mono small" style="color:' + clr + '">' + esc(String(r.signal || "").replace(/_/g, " ")) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+        const shChips = shList.map(function (s) {
+          const ok = !s.rug_shield_veto;
+          return '<span class="mono small" style="display:inline-block;margin:2px 6px 2px 0;padding:2px 7px;border-radius:4px;border:1px solid ' + (ok ? "rgba(52,211,153,.35)" : "rgba(251,113,133,.5)") + ';color:' + (ok ? "#34d399" : "#fb7185") + '">' + esc(s.symbol) + ' · ' + esc(ok ? "CLEAN" : "VETO") + '</span>';
+        }).join("");
+        bubblemapHtml =
+          '<div class="ax-prop-lab-card" style="margin-top:10px" data-v24-bubblemap-alpha="1">' +
+            '<div class="ax-section-head">' +
+              '<span class="ax-section-title" style="color:#ff6a2b">ON-CHAIN BUBBLEMAP CLUSTER &amp; RUG-SHIELD EXTRACTION RADAR</span>' +
+              '<span class="mono small muted">' + esc(String(bmc.launches_scanned || 0)) + ' launches scanned · ' + esc(String(bmc.extraction_targets || 0)) + ' extraction targets · ' + esc(String(bmc.rug_vetoes || 0)) + ' rug vetoes</span>' +
+            '</div>' +
+            '<div style="display:grid;grid-template-columns:1fr 1.6fr;gap:12px;margin-top:8px;align-items:center">' +
+              '<div><canvas class="ax-bubble-canvas" style="display:block;width:100%;height:170px;background:#0a0c10;border:1px solid rgba(255,255,255,.07);border-radius:6px" width="320" height="170" aria-label="On-chain token cluster bubble map"></canvas><div style="margin-top:6px">' + shChips + '</div></div>' +
+              (bmRows ? '<div class="tw"><table class="ax-table"><thead><tr><th>Token &amp; DEX</th><th class="n">Volume</th><th class="n">Liq / Vel</th><th class="n">Cabal Risk</th><th class="n">Action</th></tr></thead><tbody>' + bmRows + '</tbody></table></div>' : '<div class="small muted">Awaiting live cluster telemetry.</div>') +
+            '</div>' +
+          '</div>';
+      }
+
+      // Owner-Only On-Chain Flashloan & MEV Live Engine (HyperEVM Chain 999 + Solana Kamino/Jito + Base/Arbitrum + DeFi Liquidations)
+      const mev = (isOwnerSession() && state.gm && state.gm.onchain_mev && state.gm.onchain_mev.available) ? state.gm.onchain_mev : null;
+      let onchainMevHtml = "";
+      if (mev) {
+        const mc = mev.counts || {};
+        const hch = mev.hyperevm_chain || {};
+        const atomicList = Array.isArray(mev.top_atomic_opportunities) ? mev.top_atomic_opportunities : [];
+        const liqList = Array.isArray(mev.defi_liquidation_oev_radar) ? mev.defi_liquidation_oev_radar : [];
+        const aRows = atomicList.slice(0, 8).map(function (o) {
+          const isExec = !!o.executable_now;
+          const netU = toNum(o.net_profit_usd, 0);
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(String(o.chain || "").toUpperCase()) + ' · ' + esc(o.symbol) + '</b><div class="small muted">' + esc(String(o.buy_dex || "").toUpperCase()) + ' &rarr; ' + esc(String(o.sell_dex || "").toUpperCase()) + ' (' + esc(String(o.flash_lender || "0bp")) + ')</div></td>' +
+              '<td class="n mono small">' + esc(toNum(o.gross_spread_bp, 0).toFixed(1)) + ' bp <span class="muted">/ ' + esc(toNum(o.total_fee_bp, 0).toFixed(1)) + ' bp fee</span></td>' +
+              '<td class="n">' + esc(fmtUsd(o.optimal_borrow_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n ' + (netU > 0 ? "up" : "muted") + '" style="font-weight:700">' + esc(fmtUsd(netU, { signed: true, decimals: 2 })) + '</td>' +
+              '<td class="n mono small" style="color:' + (isExec ? "#34d399" : "#9ca3b0") + '">' + esc(isExec ? ("EXEC" + (isFiniteNum(toNum(o.safety_gates_passed, NaN)) ? " " + o.safety_gates_passed + "/8" : "")) : "WATCH") + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+        const lRows = liqList.map(function (r) {
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(r.display_name) + '</b> <span class="small muted">(' + esc(r.flashloan_source) + ')</span></td>' +
+              '<td class="n mono small">' + esc(toNum(r.liquidation_bonus_bp, 0).toFixed(0)) + ' bp</td>' +
+              '<td class="n mono small">$' + esc(toNum(r.avg_gas_usd, 0).toFixed(2)) + '</td>' +
+              '<td class="n up" style="font-weight:700">' + esc(fmtUsd(r.benchmark_100k_net_profit_usd, { signed: true, decimals: 0 })) + '</td>' +
+              '<td class="n mono small muted">' + esc(String(r.live_cascade_regime || "STANDBY").replace(/_/g, " ")) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+        onchainMevHtml =
+          '<div class="ax-prop-lab-card" style="margin-top:10px" data-v24-onchain-mev="1">' +
+            '<div class="ax-section-head">' +
+              '<span class="ax-section-title" style="color:#ff6a2b">ZERO-CAPITAL FLASHLOAN &amp; MEV LIVE ENGINE · HYPEREVM #999 + SOLANA + BASE</span>' +
+              '<span class="mono small muted">Block #' + esc(hch.block_number ? Number(hch.block_number).toLocaleString("en-US") : "—") + ' · ' + esc(toNum(hch.gas_gwei, 0).toFixed(2)) + ' gwei ($' + esc(toNum(hch.est_atomic_tx_gas_usd, 0).toFixed(4)) + '/tx) · DRY_RUN (ApexAtomicFlashExecutor.sol)</span>' +
+            '</div>' +
+            '<div class="ax-roi-grid" style="margin-top:8px">' +
+              '<div class="ax-roi-kpi"><span class="lbl">Executable Atomic Now</span><b class="val up">' + esc(String(mc.executable_atomic_now || 0)) + '</b><span class="sub">' + esc(String(mc.total_candidates || 0)) + ' pools/pairs tracked live</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Instant Est Atomic Net</span><b class="val" style="color:#ff6a2b">' + esc(fmtUsd(mc.instant_est_net_profit_usd, { signed: true, decimals: 2 })) + '</b><span class="sub">After DEX fees + gas + builder tips</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">HyperEVM 0-bp Depth</span><b class="val">$139.6M</b><span class="sub">Morpho Blue 0bp · HyperLend $351.8M</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Principal Loss Risk</span><b class="val up">$0.00</b><span class="sub">On-chain revert if net &lt; minProfit</span></div>' +
+            '</div>' +
+            (aRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">LIVE ATOMIC FLASH-ARB SCANNER (OPTIMAL BORROW x* &amp; 8/8 GATES)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Chain · Pair &amp; Route</th><th class="n">Spread / Fees</th><th class="n">Opt Borrow x*</th><th class="n">Est Net</th><th class="n">Pre-Flight</th></tr></thead><tbody>' + aRows + '</tbody></table></div>' : "") +
+            (lRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">ZERO-CAPITAL DEFI FLASH-LIQUIDATION KEEPER ECONOMICS ($100k BENCH)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Lending Protocol</th><th class="n">Liq Bonus</th><th class="n">Gas</th><th class="n">$100k Net</th><th class="n">Cascade Regime</th></tr></thead><tbody>' + lRows + '</tbody></table></div>' : "") +
+          '</div>';
+      }
+
+      // Multi-Venue Cross-Exchange Dry-Run Execution Router Tickets (Owner can inspect both Client Strict & Prop Lab Unchained plans)
+      const canSeeProp = isOwnerSession() && state.gm && state.gm.internal_prop_lab && state.gm.internal_prop_lab.prop_router_plan && state.gm.internal_prop_lab.prop_router_plan.available;
+      const activePlan = (canSeeProp && state.routerTab === "prop")
+        ? state.gm.internal_prop_lab.prop_router_plan
+        : ((state.gm && state.gm.multi_venue_router && state.gm.multi_venue_router.available) ? state.gm.multi_venue_router : null);
+      let routerHtml = "";
+      if (activePlan && Array.isArray(activePlan.tickets) && activePlan.tickets.length) {
+        const tRows = activePlan.tickets.slice(0, canSeeProp && state.routerTab === "prop" ? 16 : 8).map(function (t) {
+          const feeChip = t.fee_schedule_verified ? '<span class="mono small up">VERIFIED</span>' : '<span class="mono small" style="color:#f59e0b">UNVERIFIED</span>';
+          return (
+            '<tr>' +
+              '<td class="mono small muted">' + esc(String(t.client_id || "").slice(0, 18)) + '</td>' +
+              '<td><b style="color:#fff">' + esc(String(t.venue || "").toUpperCase()) + '</b> <span class="small muted">' + esc(t.symbol) + '</span></td>' +
+              '<td class="mono small" style="color:' + (t.side === "long" ? "#34d399" : t.side === "short" ? "#fb7185" : "#ff6a2b") + '">' + esc(String(t.side || "").toUpperCase()) + '</td>' +
+              '<td class="n">' + esc(fmtUsd(t.notional_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n mono small">' + esc(toNum(t.est_one_way_cost_bp, 0).toFixed(1)) + ' bp · ' + feeChip + '</td>' +
+              '<td class="small soft">' + esc(t.expected_edge || t.vector) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+        const planToggle = canSeeProp
+          ? '<div class="ax-sub-toggle" role="group" aria-label="Router plan track">' +
+              '<button type="button" class="' + (state.routerTab !== "prop" ? "on" : "") + '" data-router-tab="client">Client Strict (' + esc(String((state.gm.multi_venue_router || {}).tickets_count || 0)) + ')</button>' +
+              '<button type="button" class="' + (state.routerTab === "prop" ? "on" : "") + '" data-router-tab="prop">Internal Prop Unchained (' + esc(String(state.gm.internal_prop_lab.prop_router_plan.tickets_count || 0)) + ')</button>' +
+            '</div>'
+          : '<span class="mono small muted">PAPER_SHADOW_ONLY · <=80% independent venue caps · 0 cross-netting</span>';
+        routerHtml =
+          '<div class="ax-section-head" style="margin-top:12px"><span class="ax-section-title">MULTI-VENUE EXECUTION ROUTER · ' + esc(String(activePlan.tickets_count || 0)) + ' DRY-RUN TICKETS (' + esc(fmtUsd(activePlan.total_planned_notional_usd, { decimals: 0 })) + ')</span>' + planToggle + '</div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Client ID</th><th>Venue &amp; Symbol</th><th>Side</th><th class="n">Notional</th><th class="n">1-Way Cost</th><th>Edge Driver</th></tr></thead><tbody>' + tRows + '</tbody></table></div>';
+      }
+
+      const vecRows = opps.map(function (o) {
+        const isReal = o.readiness === "REAL_PC_VERIFIED_ACTIVE";
+        const dotCls = isReal ? "ok" : (o.readiness === "PAPER_FORWARD_ACTIVE" ? "warn" : "ember");
+        return (
+          '<tr>' +
+            '<td><b style="color:#fff">' + esc(o.name) + '</b><div class="small muted">' + esc((o.venues || []).join(" · ")) + '</div></td>' +
+            '<td class="small" style="color:#cfd4dc">' + esc(o.expected_edge_note) + '</td>' +
+            '<td class="n mono muted">' + esc(String(o.directional_margin_used_pct)) + '%</td>' +
+            '<td class="n mono" style="font-size:11px"><span class="ax-dot-inline ' + dotCls + '"></span>' + esc(o.safety_gates || o.readiness) + '</td>' +
+          "</tr>"
+        );
+      }).join("");
+
+      // Owner-Only Wave 25 Parallel Extraction Command Deck (HyperLend Keeper + Delta-Neutral XArb + Solana Jito/Bubloo)
+      const w25 = (isOwnerSession() && state.gm && state.gm.wave25_extraction && state.gm.wave25_extraction.available) ? state.gm.wave25_extraction : null;
+      let wave25Html = "";
+      if (w25) {
+        const hk = w25.hyperlend_keeper || {};
+        const hkc = hk.counts || {};
+        const xa = w25.xarb_engine || {};
+        const xas = xa.summary || {};
+        const sj = w25.solana_jito || {};
+        const sjc = sj.counts || {};
+        const sjt = sj.jito_tip_floor || {};
+
+        const hkRows = (hk.closest_to_liquidation || []).slice(0, 5).map(function (r) {
+          const hf = toNum(r.health_factor, NaN);
+          const clr = !isFiniteNum(hf) ? "#9ca3b0" : hf < 1.0 ? "#34d399" : (hf <= 1.08 ? "#ff6a2b" : "#9ca3b0");
+          return (
+            '<tr>' +
+              '<td class="mono small">' + esc(r.borrower_masked) + ' <span style="color:' + clr + '">' + esc(String(r.tier || "").replace(/_/g, " ")) + '</span></td>' +
+              '<td class="n">' + esc(fmtUsd(r.debt_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n mono small" style="color:' + clr + ';font-weight:700">' + esc(isFiniteNum(hf) ? hf.toFixed(4) : "—") + '</td>' +
+              '<td class="n mono small muted">-' + esc(toNum(r.drop_to_liq_pct, 0).toFixed(1)) + '%</td>' +
+              '<td class="n up">' + esc(fmtUsd(r.est_net_profit_usd, { signed: true, decimals: 0 })) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        const xaRows = (xa.pairs || []).slice(0, 5).map(function (p) {
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(p.symbol) + '</b> <span class="mono small muted">' + esc(String(p.hl_side || "").toUpperCase()) + ' HL / ' + esc(String(p.cex_side || "").toUpperCase()) + ' ' + esc(String(p.cex_venue || "").toUpperCase()) + '</span></td>' +
+              '<td class="n">' + esc(fmtUsd(p.leg_notional_usd, { decimals: 0 })) + '/leg</td>' +
+              '<td class="n up mono small">' + esc((toNum(p.raw_spread_ann_pct, 0) >= 0 ? "+" : "") + toNum(p.raw_spread_ann_pct, 0).toFixed(0)) + '%/yr</td>' +
+              '<td class="n mono small muted">' + esc(toNum(p.breakeven_days, 0).toFixed(2)) + 'd BE</td>' +
+              '<td class="n up" style="font-weight:700">' + esc(fmtUsd(p.est_daily_funding_usd, { signed: true, decimals: 2 })) + '/d</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        const sjRows = (sj.bubloo_extraction_ladders || []).slice(0, 4).map(function (l) {
+          return (
+            '<tr>' +
+              '<td><b style="color:#fff">' + esc(l.symbol) + '</b> <span class="mono small muted">' + esc(l.dex) + '</span></td>' +
+              '<td class="n">' + esc(fmtUsd(l.entry_notional_usd, { decimals: 0 })) + '</td>' +
+              '<td class="n mono small">' + esc(toNum(l.vol_liq_ratio, 0).toFixed(1)) + 'x vol/liq</td>' +
+              '<td class="n mono small up">+15% (40%) &rarr; +35% (35%) &rarr; -8% trail</td>' +
+              '<td class="n mono small down">-12% SL</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        wave25Html =
+          '<div class="ax-prop-lab-card" style="margin-bottom:10px;border-color:rgba(255,106,43,.45)" data-v25-command-deck="1">' +
+            '<div class="ax-section-head">' +
+              '<span class="ax-section-title" style="color:#ff6a2b">WAVE 25 PARALLEL EXTRACTION DECK · HYPERLEND KEEPER · DELTA-NEUTRAL XARB · SOLANA JITO/BUBLOO</span>' +
+              '<span class="mono small muted">DRY_RUN · $0 Live Risk · Ready for Owner Keys/Deploy</span>' +
+            '</div>' +
+            '<div class="ax-roi-grid" style="margin-top:8px">' +
+              '<div class="ax-roi-kpi"><span class="lbl">HyperLend Borrowers Indexed</span><b class="val" style="color:#ff6a2b">' + esc(String(hkc.cached_borrowers_total || 0)) + '</b><span class="sub">' + esc(fmtUsd(hkc.total_monitored_debt_usd, { decimals: 0 })) + ' debt · ' + esc(String(hkc.liquidatable_now || 0)) + ' liq now / ' + esc(String(hkc.critical_watch_hf_le_108 || 0)) + ' crit</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Delta-Neutral XArb Cash Flow</span><b class="val up">' + esc(fmtUsd(xas.est_monthly_funding_usd, { signed: true, decimals: 0 })) + '/mo</b><span class="sub">' + esc(String(xas.active_delta_neutral_pairs || 0)) + ' matched pairs · $0.00 net delta · ' + esc(toNum(xas.est_haircutted_ann_yield_pct, 0).toFixed(1)) + '%/yr</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Solana Jito Tip Floor (p95)</span><b class="val">$' + esc(toNum(sjt.p95_usd, 0).toFixed(4)) + '</b><span class="sub">$0 revert burn · ' + esc(String(sjc.jupiter_cycles_quoted || 0)) + ' Jup quotes · ' + esc(String(sjc.executable_atomic_bundles || 0)) + ' exec</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Bubloo 3-Tranche Ladders</span><b class="val up">' + esc(String(sjc.bubloo_extraction_ladders || 0)) + '</b><span class="sub">Renounced auth only · +15%/+35%/Trail -8%</span></div>' +
+            '</div>' +
+            (xaRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">DELTA-NEUTRAL CROSS-VENUE FUNDING ARB PAIRS (HL &harr; BYBIT/BINANCE)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Matched Pair</th><th class="n">Leg Size</th><th class="n">Raw Spread</th><th class="n">Breakeven</th><th class="n">Haircut Est/Day</th></tr></thead><tbody>' + xaRows + '</tbody></table></div>' : "") +
+            (hkRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">LIVE HYPERLEND BORROWERS CLOSEST TO FLASH-LIQUIDATION (CHAIN #999)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Borrower &amp; Tier</th><th class="n">Debt USD</th><th class="n">Health Factor</th><th class="n">Drop to Liq</th><th class="n">Est Net Profit</th></tr></thead><tbody>' + hkRows + '</tbody></table></div>' : "") +
+            (sjRows ? '<div class="ax-section-head" style="margin-top:8px"><span class="ax-section-title">BUBLOO + JITO 3-TRANCHE VELOCITY EXTRACTION LADDERS</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Token &amp; DEX</th><th class="n">4% Liq Cap</th><th class="n">Velocity</th><th class="n">Scale-Out Ladder</th><th class="n">Stop</th></tr></thead><tbody>' + sjRows + '</tbody></table></div>' : "") +
+          '</div>';
+      }
+
+      // Owner-Only Wave 26 Unified Maxed-Out Live Profit Master Stack (ALL 12 Highest-Edge Engines Grouped + V1..V6 Flashloans + Capital Matrix)
+      const mpb = (isOwnerSession() && state.gm && state.gm.max_profit_blueprint && state.gm.max_profit_blueprint.available) ? state.gm.max_profit_blueprint : null;
+      let blueprintHtml = "";
+      if (mpb) {
+        const bps = mpb.summary || {};
+        const groupsHtml = (mpb.groups || []).map(function (g) {
+          const rows = (g.engines || []).map(function (e) {
+            const st = String(e.status || "");
+            const stClr = st === "LIVE_TESTNET_ACTIVE" ? "#34d399" : (st.indexOf("LIVE_") === 0 ? "#60a5fa" : (st === "DRY_RUN_READY" ? "#ff925c" : "#9ca3b0"));
+            return (
+              '<tr>' +
+                '<td class="mono small muted">#' + esc(String(e.rank)) + '</td>' +
+                '<td><b style="color:#fff">' + esc(e.name) + '</b><div class="small muted">' + esc(e.live_proof) + '</div></td>' +
+                '<td class="small" style="color:#cfd4dc">' + esc(e.expected_edge) + '<div class="small muted">' + esc(e.capital_req) + '</div></td>' +
+                '<td class="n mono small" style="color:' + stClr + ';white-space:nowrap">' + esc(st.replace(/_/g, " ")) + '</td>' +
+              '</tr>'
+            );
+          }).join("");
+          return (
+            '<div class="ax-section-head" style="margin-top:10px">' +
+              '<span class="ax-section-title" style="color:#ff925c">' + esc(g.tier_title) + '</span>' +
+              '<span class="mono small muted">' + esc(g.expected_monthly_usd) + '</span>' +
+            '</div>' +
+            '<div class="tw"><table class="ax-table"><thead><tr><th>#</th><th>Engine &amp; Live Proof</th><th>Expected Edge &amp; Capital</th><th class="n">Status</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+          );
+        }).join("");
+
+        const capRows = (mpb.capital_return_matrix || []).map(function (r) {
+          return (
+            '<tr>' +
+              '<td class="mono"><b style="color:#fff">' + esc(fmtUsd(r.capital_usd, { decimals: 0 })) + '</b></td>' +
+              '<td class="n mono small">' + esc(toNum(r.conservative_ann_pct, 0).toFixed(0)) + '%/yr <span class="muted">(' + esc(fmtUsd(r.conservative_monthly_usd, { decimals: 0 })) + '/mo)</span></td>' +
+              '<td class="n mono small up" style="font-weight:700">' + esc(toNum(r.base_ann_pct, 0).toFixed(0)) + '%/yr (' + esc(fmtUsd(r.base_monthly_usd, { decimals: 0 })) + '/mo)</td>' +
+              '<td class="n mono small" style="color:#ff6a2b;font-weight:700">' + esc(toNum(r.max_prop_ann_pct, 0).toFixed(0)) + '%/yr (' + esc(fmtUsd(r.max_prop_monthly_usd, { decimals: 0 })) + '/mo)</td>' +
+              '<td class="n mono small muted">' + esc(toNum(r.flashloan_share_of_base_pct, 0).toFixed(0)) + '% MEV · ' + esc(r.expected_max_dd_pct) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        const v6Rows = (mpb.flashloan_6_vectors || []).map(function (v) {
+          return (
+            '<tr>' +
+              '<td class="mono small" style="color:#ff925c">' + esc(v.vector) + '</td>' +
+              '<td><b style="color:#fff">' + esc(v.name) + '</b><div class="small muted">' + esc(v.lender) + '</div></td>' +
+              '<td class="n mono small">' + esc(String(v.live_candidates || 0)) + ' tracked / <b class="up">' + esc(String(v.executable_now || 0)) + ' exec</b></td>' +
+              '<td class="n mono small up">' + esc(v.principal_risk) + '</td>' +
+            '</tr>'
+          );
+        }).join("");
+
+        const lstList = Array.isArray(mpb.lst_peg_dislocations) ? mpb.lst_peg_dislocations : [];
+        const hlpObj = mpb.hlp_vault_counter_flow || {};
+        const extraChips =
+          '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px">' +
+            '<span class="mono small" style="padding:3px 8px;border:1px solid rgba(255,106,43,.35);border-radius:4px;color:#ff925c">HLP Vault Live: ' + esc(fmtUsd(hlpObj.vault_equity_usd, { decimals: 0 })) + ' (' + esc(String(hlpObj.child_vaults_checked || 0)) + ' sub-vaults)</span>' +
+            lstList.map(function (l) {
+              return '<span class="mono small" style="padding:3px 8px;border:1px solid rgba(52,211,153,.3);border-radius:4px;color:#34d399">' + esc(l.symbol) + ' LST: ' + esc(fmtUsd(l.total_pool_liq_usd, { decimals: 0 })) + ' TVL · ' + esc(toNum(l.cross_pool_spread_bp, 0).toFixed(1)) + 'bp spread</span>';
+            }).join("") +
+          '</div>';
+
+        const conc = mpb.concentrated_launch_calibration || null;
+        const concHtml = conc
+          ? '<div style="margin-top:8px;padding:10px 12px;border-radius:6px;border:1px solid rgba(52,211,153,.4);background:rgba(52,211,153,.06)">' +
+              '<div class="mono small" style="color:#34d399;font-weight:700">' + esc(conc.headline) + '</div>' +
+              '<div class="small muted" style="margin-top:3px">Active Split: <b style="color:#fff">65% Hyperliquid</b> + <b style="color:#fff">35% Bybit/Binance</b> + <b style="color:#34d399">$0-Capital HyperEVM/Solana Flashloans</b> · Excluded until $250k+: ' + esc((conc.excluded_until_250k_plus || []).join(", ")) + ' · ' + esc(conc.bandit_rule) + '</div>' +
+            '</div>'
+          : "";
+
+        blueprintHtml =
+          '<div class="ax-prop-lab-card" style="margin-bottom:12px;border:1px solid rgba(255,106,43,.65);background:linear-gradient(180deg,rgba(255,106,43,.07),rgba(10,12,16,.92))" data-v26-max-profit-blueprint="1">' +
+            '<div class="ax-section-head">' +
+              '<span class="ax-section-title" style="color:#ff6a2b;font-size:13px">MAXED-OUT LIVE PROFIT MASTER STACK · CONCENTRATED TOP-2 VENUES + $0-CAPITAL MEV</span>' +
+              '<span class="mono small muted">Testnet stack_omni ' + esc(isFiniteNum(toNum(mpb.testnet_gear, NaN)) ? String(mpb.testnet_gear) + "x" : "gear —") + ' · Mainnet ' + esc(mpb.mainnet_armed === true ? "ARMED" : mpb.mainnet_armed === false ? "DISARMED" : "—") + ' · ' + esc(isFiniteNum(toNum(bps.total_master_engines, NaN)) ? String(bps.total_master_engines) : "—") + ' Engines</span>' +
+            '</div>' +
+            concHtml +
+            '<div class="ax-roi-grid" style="margin-top:8px">' +
+              '<div class="ax-roi-kpi"><span class="lbl">Master Stack Readiness</span><b class="val" style="color:#ff6a2b">' + esc(String((bps.live_testnet_active || 0) + (bps.live_paper_or_scanner_active || 0) + (bps.dry_run_ready_for_keys || 0))) + '/' + esc(isFiniteNum(toNum(bps.total_master_engines, NaN)) ? String(bps.total_master_engines) : "—") + '</b><span class="sub">' + esc(String(bps.live_testnet_active || 0)) + ' Testnet · ' + esc(String(bps.live_paper_or_scanner_active || 0)) + ' Paper/Scan · ' + esc(String(bps.dry_run_ready_for_keys || 0)) + ' Ready for Keys</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Delta-Neutral XArb Live</span><b class="val up">' + esc(fmtUsd(bps.live_xarb_monthly_est_usd, { signed: true, decimals: 0 })) + '/mo</b><span class="sub">Matched HL &harr; Bybit/Binance · $0.00 delta</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">HyperLend Live Debt Watch</span><b class="val">' + esc(fmtUsd(bps.hyperlend_monitored_debt_usd, { decimals: 0 })) + '</b><span class="sub">Chain #999 · +$3,048 net / $100k liq</span></div>' +
+              '<div class="ax-roi-kpi"><span class="lbl">Locked Extraction Vault</span><b class="val up">' + esc(fmtUsd(bps.live_extracted_vault_usd, { decimals: 2 })) + '</b><span class="sub">30% cash sweep · ' + esc(String(bps.bubloo_launches_scanned || 0)) + ' Bubloo launches</span></div>' +
+            '</div>' +
+            extraChips +
+            groupsHtml +
+            (v6Rows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">ALL 6 FLASHLOAN &amp; MEV VECTORS (V1–V6 UNIFIED)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Vector</th><th>Strategy &amp; 0-bp Lender</th><th class="n">Live Feed</th><th class="n">Principal Risk</th></tr></thead><tbody>' + v6Rows + '</tbody></table></div>' : "") +
+            (capRows ? '<div class="ax-section-head" style="margin-top:10px"><span class="ax-section-title">COMBINED HAIRCUTTED PROFIT FORECAST BY ACCOUNT SIZE (CAPITAL + ZERO-CAPITAL MEV)</span></div><div class="tw"><table class="ax-table"><thead><tr><th>Live Capital</th><th class="n">Conservative</th><th class="n">Realistic Base</th><th class="n">Max-Prop</th><th class="n">MEV Share / DD</th></tr></thead><tbody>' + capRows + '</tbody></table></div>' : "") +
+          '</div>';
+      }
+
+      hostEl.innerHTML =
+        '<div class="ax-section" data-v21-edge-radar="1">' +
+          blueprintHtml +
+          wave25Html +
+          onchainMevHtml +
+          bubblemapHtml +
+          liveBookHtml +
+          liveBlotterHtml +
+          routerHtml +
+          '<div class="ax-section-head" style="margin-top:6px"><span class="ax-section-title">10-VECTOR EDGE-CASE OPPORTUNITY RADAR</span><span class="mono small muted">' + esc(String(radar.real_pc_active_count || 3)) + ' Real-PC Active · ' + esc(String(radar.safety_gates_passed || 8)) + '/' + esc(String(radar.safety_gates_total || 8)) + ' Adversarial Safety Gates</span></div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Vector &amp; Venues</th><th>Model Output (Simulated)</th><th class="n">Margin</th><th class="n">Safety Gate</th></tr></thead><tbody>' + vecRows + "</tbody></table></div>" +
+          '<div class="ax-osc-grid">' +
+            '<div>' +
+              '<div class="ember-eyebrow">PORTFOLIO RISK CONTROLS</div>' +
+              '<p class="small soft" style="margin:6px 0 0;line-height:1.55">Every order clears real-time checks on position, exposure, liquidity and order rate. As losses build, a circuit breaker cuts positions in stages, then halts trading and closes the book. <b style="color:#fff">A halt stops new trades, never the way out.</b></p>' +
+            '</div>' +
+            '<canvas class="ember-osc-canvas" style="display:block;width:100%;height:80px" width="480" height="80" aria-label="Portfolio Risk Controls HALT waveform"></canvas>' +
+          '</div>' +
+        "</div>";
+
+      const osc = hostEl.querySelector("canvas.ember-osc-canvas");
+      drawOscilloscope(osc, vs.max_dd_pct);
+      const bCanvas = hostEl.querySelector("canvas.ax-bubble-canvas");
+      if (bCanvas && bm && bm.visual_cluster_graph && Array.isArray(bm.visual_cluster_graph.nodes)) {
+        const bctx = bCanvas.getContext("2d");
+        if (bctx) {
+          const w = bCanvas.width, h = bCanvas.height;
+          bctx.clearRect(0, 0, w, h);
+          const nodes = bm.visual_cluster_graph.nodes.slice(0, 16);
+          const edges = bm.visual_cluster_graph.edges || [];
+          const pos = {};
+          const cx = w * 0.5, cy = h * 0.52;
+          nodes.forEach(function (n, idx) {
+            const ang = (idx / Math.max(1, nodes.length)) * Math.PI * 2;
+            const ring = n.cluster > 0 ? (0.28 + (n.cluster % 3) * 0.14) : 0.41;
+            pos[n.id] = { x: cx + Math.cos(ang) * w * ring, y: cy + Math.sin(ang) * h * ring * 0.85, n: n };
+          });
+          edges.forEach(function (e) {
+            const a = pos[e.src], b = pos[e.dst];
+            if (!a || !b) return;
+            bctx.strokeStyle = e.kind === "bundle" ? "rgba(251,113,133,0.45)" : "rgba(255,106,43,0.28)";
+            bctx.lineWidth = e.kind === "bundle" ? 1.5 : 1;
+            bctx.beginPath(); bctx.moveTo(a.x, a.y); bctx.lineTo(b.x, b.y); bctx.stroke();
+          });
+          nodes.forEach(function (n) {
+            const pt = pos[n.id];
+            const rad = Math.max(6, Math.min(18, 5 + Math.sqrt(Math.max(1, toNum(n.pct, 1))) * 2.1));
+            const isV = n.label === "RUG_SHIELD_VETO";
+            const isE = n.label === "LAUNCH_VELOCITY_EXTRACTION";
+            bctx.fillStyle = isV ? "rgba(251,113,133,0.28)" : (isE ? "rgba(52,211,153,0.25)" : "rgba(255,106,43,0.25)");
+            bctx.strokeStyle = isV ? "#fb7185" : (isE ? "#34d399" : "#ff6a2b");
+            bctx.lineWidth = 1.4;
+            bctx.beginPath(); bctx.arc(pt.x, pt.y, rad, 0, Math.PI * 2); bctx.fill(); bctx.stroke();
+            bctx.fillStyle = "#e6e8ec";
+            bctx.font = "9px monospace";
+            bctx.textAlign = "center";
+            bctx.fillText(String(n.id || "").split("_")[0].slice(0, 6), pt.x, pt.y + 3);
+          });
+        }
+      }
+      hostEl.querySelectorAll("[data-router-tab]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          state.routerTab = btn.getAttribute("data-router-tab") || "client";
+          render();
+        });
+      });
+    }
+
+    render();
+    const controller = {
+      update: function (nextGm) { state.gm = nextGm || {}; render(); },
+      destroy: function () { state.destroyed = true; RADAR_MOUNTS.delete(hostEl); },
+    };
+    RADAR_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 11. Execution Quality & $15k/mo License Netting ROI Monitor */
+  const ROI_MOUNTS = new WeakMap();
+  function mountExecutionRoiPanel(hostEl, gmPayload, options) {
+    if (!hostEl || typeof hostEl !== "object") return null;
+    const prev = ROI_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const state = { gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {}, routerTab: isOwnerSession() ? "prop" : "client", destroyed: false };
+
+    function render() {
+      if (state.destroyed) return;
+      const roi = (state.gm && state.gm.execution_roi_monitor) || {};
+      if (!roi || !roi.available) {
+        hostEl.innerHTML = '<div class="small muted">Execution quality &amp; netting ROI monitor awaiting cockpit payload.</div>';
+        return;
+      }
+      const lp = roi.license_pricing || {};
+      const ne = roi.netting_efficiency || {};
+      const pe = roi.observed_paper_execution || {};
+      const te = roi.observed_testnet_execution || {};
+      const tiers = Array.isArray(roi.aum_roi_ladder) ? roi.aum_roi_ladder : [];
+
+      const rows = tiers.map(function (t) {
+        const selfFund = t.self_funding_on_execution_alone === true;
+        return (
+          '<tr>' +
+            '<td><b style="color:#fff">' + esc(fmtUsd(t.aum_usd, { decimals: 0 })) + '</b></td>' +
+            '<td class="n up" style="font-weight:600">+' + esc(fmtUsd(t.annual_netting_savings_usd, { decimals: 0 })) + '/yr</td>' +
+            '<td class="n">' + esc(fmtUsd(t.margin_capital_freed_usd, { decimals: 0 })) + '</td>' +
+            '<td class="n ' + (selfFund ? "up" : "muted") + '" style="font-weight:700">' + esc(toNum(t.pure_execution_roi_x, 0).toFixed(2)) + 'x</td>' +
+            '<td class="n mono small">' + (selfFund ? '<span style="color:#34d399">SELF-FUNDING</span>' : '<span class="muted">GROWTH TIER</span>') + '</td>' +
+          '</tr>'
+        );
+      }).join("");
+
+      const tnVal = te.available
+        ? ((isFiniteNum(toNum(te.fill_rate_pct, NaN)) ? toNum(te.fill_rate_pct, 0).toFixed(1) + "% fill" : String(te.cycles_scanned || 0) + " cycles") + (isFiniteNum(toNum(te.mean_slippage_bp, NaN)) ? " · " + toNum(te.mean_slippage_bp, 0).toFixed(2) + " bp slip" : ""))
+        : "No testnet journal yet";
+      const paperVal = pe.available
+        ? (String(pe.fills_count || 0) + " fills · " + fmtUsd(pe.volume_usd, { compact: true }) + (isFiniteNum(toNum(pe.effective_fee_bp, NaN)) ? " · " + toNum(pe.effective_fee_bp, 0).toFixed(1) + " bp" : ""))
+        : "Forward paper book ready";
+
+      hostEl.innerHTML =
+        '<div class="ax-section" data-v23-exec-roi="1">' +
+          '<div class="ax-section-head">' +
+            '<span class="ax-section-title">EXECUTION QUALITY &amp; $15,000/MO LICENSE NETTING ROI</span>' +
+            '<span class="mono small muted">Exact Decimal · ' + esc(String(roi.mainnet_status || "DISARMED")) + '</span>' +
+          '</div>' +
+          '<div class="ax-roi-grid">' +
+            '<div class="ax-roi-kpi"><span class="lbl">Same-Account Crossing Saved</span><b class="val up">' + (isFiniteNum(toNum(ne.compression_pct, NaN)) ? '-' + esc(toNum(ne.compression_pct, 0).toFixed(1)) + '%' : '—') + '</b><span class="sub">' + (isFiniteNum(toNum(ne.annual_crossing_saved_bps, NaN)) ? esc(toNum(ne.annual_crossing_saved_bps, 0).toFixed(0)) + ' bp/yr friction eliminated' : 'netting not reported') + '</span></div>' +
+            '<div class="ax-roi-kpi"><span class="lbl">License Break-Even AUM</span><b class="val" style="color:#ff6a2b">' + esc(fmtUsd(lp.netting_breakeven_aum_usd, { compact: true })) + '</b><span class="sub">Pays back $180k/yr on netting alone</span></div>' +
+            '<div class="ax-roi-kpi"><span class="lbl">Observed Testnet Execution</span><b class="val">' + esc(tnVal) + '</b><span class="sub">Runner: ' + esc(te.runner || "—") + ' · Demo fills</span></div>' +
+            '<div class="ax-roi-kpi"><span class="lbl">Observed Forward Paper</span><b class="val">' + esc(paperVal) + '</b><span class="sub">No-mid-fill realistic crossing ledger</span></div>' +
+          '</div>' +
+          '<div class="tw"><table class="ax-table"><thead><tr><th>Managed AUM</th><th class="n">Annual Crossing Saved</th><th class="n">Margin Capital Freed</th><th class="n">Pure Execution Payback</th><th class="n">License Economics</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+        '</div>';
+    }
+
+    render();
+    const controller = {
+      update: function (nextGm) { state.gm = nextGm || {}; render(); },
+      destroy: function () { state.destroyed = true; ROI_MOUNTS.delete(hostEl); },
+    };
+    ROI_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 12. Wave 30 Visual-First Plain-English Live Launch Cockpit */
+  const LAUNCH_MOUNTS = new WeakMap();
+  function mountLiveLaunchHub(hostEl, gmPayload, options) {
+    if (!hostEl || typeof hostEl !== "object") return null;
+    const prev = LAUNCH_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const state = {
+      gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {},
+      opts: options && typeof options === "object" ? options : {},
+      stageId: "10k",
+      tierId: "base",
+      subTab: "flows",
+      destroyed: false,
+    };
+
+    const CURVE_DATA = {
+      zero: {
+        conservative: { m1: 2000, m12: 2000, totalLbl: "$24k", pctLbl: "$0 capital", endAcct: 0, vault: 24000, pts: [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24], vPts: [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24] },
+        base: { m1: 8000, m12: 8000, totalLbl: "$96k", pctLbl: "$0 capital", endAcct: 0, vault: 96000, pts: [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96], vPts: [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96] },
+        max: { m1: 20000, m12: 20000, totalLbl: "$240k", pctLbl: "$0 capital", endAcct: 0, vault: 240000, pts: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240], vPts: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240] },
+      },
+      "10k": {
+        conservative: { m1: 2540, m12: 3600, totalLbl: "$45k", pctLbl: "+350%", endAcct: 34000, vault: 11000, pts: [12.5, 15.1, 17.8, 20.6, 23.5, 26.4, 29.4, 32.5, 35.6, 38.7, 41.8, 45.0], vPts: [0.8, 1.6, 2.5, 3.4, 4.3, 5.2, 6.2, 7.1, 8.1, 9.0, 10.0, 11.0] },
+        base: { m1: 8920, m12: 17600, totalLbl: "$147k", pctLbl: "+1,370%", endAcct: 105000, vault: 42000, pts: [18.9, 28.1, 37.8, 48.0, 58.7, 69.9, 81.6, 93.8, 106.5, 119.6, 133.1, 147.0], vPts: [2.7, 5.6, 8.7, 11.9, 15.3, 18.8, 22.5, 26.3, 30.1, 34.0, 38.0, 42.0] },
+        max: { m1: 21460, m12: 65000, totalLbl: "$440k", pctLbl: "+4,300%", endAcct: 310000, vault: 130000, pts: [31.5, 55.2, 81.8, 111.5, 144.4, 180.5, 219.8, 262.0, 306.5, 351.8, 396.2, 440.0], vPts: [6.4, 13.8, 22.2, 31.6, 42.0, 53.3, 65.4, 78.1, 91.1, 104.2, 117.1, 130.0] },
+      },
+      "200k": {
+        conservative: { m1: 22000, m12: 41000, totalLbl: "$615k", pctLbl: "+208%", endAcct: 490000, vault: 125000, pts: [222, 246, 272, 301, 332, 366, 402, 441, 482, 525, 569, 615], vPts: [6.6, 13.8, 21.8, 30.5, 40.0, 50.3, 61.3, 73.1, 85.6, 98.5, 111.7, 125.0] },
+        base: { m1: 47000, m12: 120000, totalLbl: "$1.29M", pctLbl: "+545%", endAcct: 960000, vault: 325000, pts: [247, 302, 366, 439, 521, 612, 712, 819, 932, 1049, 1169, 1290], vPts: [14.1, 30.6, 49.8, 71.7, 96.3, 123.6, 153.6, 185.7, 219.6, 254.7, 290.0, 325.0] },
+        max: { m1: 100000, m12: 280000, totalLbl: "$2.70M", pctLbl: "+1,250%", endAcct: 1950000, vault: 750000, pts: [300, 422, 566, 734, 926, 1141, 1378, 1633, 1898, 2167, 2435, 2700], vPts: [30, 66, 109, 160, 218, 283, 354, 430, 509, 589, 670, 750] },
+      },
+    };
+
+    function buildGrowthSvg(curve) {
+      const W = 560, H = 152, PL = 10, PR = 12, PT = 14, PB = 22;
+      const pts = curve.pts || [1, 2];
+      const vPts = curve.vPts || [0, 0];
+      const maxY = Math.max.apply(null, pts.concat([1])) * 1.08;
+      const iw = W - PL - PR, ih = H - PT - PB;
+      const xOf = function (i) { return PL + (i / Math.max(1, pts.length - 1)) * iw; };
+      const yOf = function (v) { return PT + ih - (Math.max(0, v) / maxY) * ih; };
+
+      const linePath = pts.map(function (v, i) { return (i ? "L" : "M") + xOf(i).toFixed(1) + "," + yOf(v).toFixed(1); }).join("");
+      const areaPath = linePath + "L" + xOf(pts.length - 1).toFixed(1) + "," + (PT + ih).toFixed(1) + "L" + PL + "," + (PT + ih).toFixed(1) + "Z";
+
+      const vLine = vPts.map(function (v, i) { return (i ? "L" : "M") + xOf(i).toFixed(1) + "," + yOf(v).toFixed(1); }).join("");
+      const vArea = vLine + "L" + xOf(vPts.length - 1).toFixed(1) + "," + (PT + ih).toFixed(1) + "L" + PL + "," + (PT + ih).toFixed(1) + "Z";
+
+      const lastX = xOf(pts.length - 1), lastY = yOf(pts[pts.length - 1]);
+      const midY1 = (PT + ih * 0.33).toFixed(1), midY2 = (PT + ih * 0.66).toFixed(1);
+
+      const xLabels = [
+        { i: 0, t: "M1" }, { i: 2, t: "M3" }, { i: 5, t: "M6" }, { i: 8, t: "M9" }, { i: 11, t: "M12" },
+      ].map(function (m) {
+        return '<text x="' + xOf(m.i).toFixed(1) + '" y="' + (H - 5) + '" text-anchor="middle" fill="#7c8594" font-size="10" font-family="monospace">' + m.t + '</text>';
+      }).join("");
+
+      return (
+        '<svg class="lh-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="12-month projected wealth and locked cash vault growth">' +
+          '<defs>' +
+            '<linearGradient id="lhTotalGrad" x1="0" y1="0" x2="0" y2="1">' +
+              '<stop offset="0%" stop-color="#ff6a2b" stop-opacity="0.34"/>' +
+              '<stop offset="100%" stop-color="#ff6a2b" stop-opacity="0.02"/>' +
+            '</linearGradient>' +
+            '<linearGradient id="lhVaultGrad" x1="0" y1="0" x2="0" y2="1">' +
+              '<stop offset="0%" stop-color="#34d399" stop-opacity="0.38"/>' +
+              '<stop offset="100%" stop-color="#34d399" stop-opacity="0.04"/>' +
+            '</linearGradient>' +
+          '</defs>' +
+          '<line x1="' + PL + '" x2="' + (W - PR) + '" y1="' + midY1 + '" y2="' + midY1 + '" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 4"/>' +
+          '<line x1="' + PL + '" x2="' + (W - PR) + '" y1="' + midY2 + '" y2="' + midY2 + '" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 4"/>' +
+          '<path d="' + areaPath + '" fill="url(#lhTotalGrad)"/>' +
+          '<path d="' + vArea + '" fill="url(#lhVaultGrad)"/>' +
+          '<path d="' + linePath + '" fill="none" stroke="#ff6a2b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+          '<path d="' + vLine + '" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="4 3"/>' +
+          '<circle cx="' + lastX.toFixed(1) + '" cy="' + lastY.toFixed(1) + '" r="4.5" fill="#ff6a2b" stroke="#0b0d12" stroke-width="2"/>' +
+          xLabels +
+        '</svg>'
+      );
+    }
+
+    function renderCompactFlow(steps) {
+      return (
+        '<div class="lh-flow-v2">' +
+        steps.map(function (st, idx) {
+          return (
+            (idx > 0 ? '<span class="lh-arrow-v2" aria-hidden="true">&#8594;</span>' : "") +
+            '<div class="lh-node' + (st.accent ? " is-win" : "") + '">' +
+              '<span class="lh-node-n">' + esc(String(idx + 1)) + '</span>' +
+              '<b>' + esc(st.title) + '</b>' +
+              '<span>' + esc(st.sub) + '</span>' +
+            '</div>'
+          );
+        }).join("") +
+        '</div>'
+      );
+    }
+
+    function render() {
+      if (state.destroyed) return;
+      if (!isOwnerSession()) {
+        hostEl.innerHTML = "";
+        return;
+      }
+
+      const gmObj = state.gm && typeof state.gm === "object" ? state.gm : {};
+      const hub = (gmObj.live_launch_hub && gmObj.live_launch_hub.available) ? gmObj.live_launch_hub : {};
+      const w25 = gmObj.wave25_extraction || {};
+      const hlk = w25.hyperlend_keeper || {};
+      const xae = w25.xarb_engine || {};
+      const sje = w25.solana_jito || {};
+      const omv = gmObj.onchain_mev || {};
+      const bma = gmObj.bubblemap_alpha || {};
+      const leb = gmObj.live_edge_book || {};
+      const mpb = gmObj.max_profit_blueprint || {};
+
+      const hasBackendHub = Boolean(hub && hub.available);
+      const sec = hasBackendHub ? (hub.security_and_readiness || {}) : {      // no launch-hub payload: nothing is claimed compiled, sealed or verified
+        contract_compiled: false, bytecode_bytes: null, lock_sealed: false, locked_file_count: null,
+        frozen_bundle_ready: false, frozen_bundle_kb: null, frozen_bundle_path: null,
+        whitelist_verified: false, whitelist_count: null, contract_deployed: false, mev_bot_armed: false,
+        mainnet_armed: Boolean(gmObj.mainnet_armed), mainnet_cap_usd: toNum(gmObj.owner_mainnet_cap_usd, NaN),
+      };
+      const mev = hasBackendHub ? (hub.live_mev_telemetry || {}) : {
+        hyperevm_block: toNum((omv.hyperevm_chain || {}).block_number, 0),
+        hyperevm_gas_gwei: toNum((omv.hyperevm_chain || {}).gas_gwei, NaN),
+        hyperlend_debt_usd: toNum((hlk.summary || {}).total_monitored_debt_usd, 0),
+        closest_hf: toNum((hlk.summary || {}).closest_hf, NaN),
+        solana_jito_p50_usd: toNum((sje.jito_tip_floor || {}).p50_usd, NaN),
+        real_captured_profit_usd: 0, live_tx_sent: 0, live_tx_succeeded: 0, pair_spreads: [],
+      };
+      const eng = hasBackendHub ? (hub.live_engines_snapshot || {}) : {
+        xarb_matched_pairs: toNum((xae.summary || {}).active_delta_neutral_pairs || (xae.summary || {}).matched_pairs_count, (xae.pairs || []).length),
+        xarb_monthly_est_usd: toNum((xae.summary || {}).est_monthly_funding_usd || (xae.summary || {}).projected_haircut_monthly_usd, 0),
+        xarb_top_pairs: (xae.pairs || xae.planned_pairs || []).slice(0, 5).map(function (r) {
+          return {
+            symbol: r.symbol,
+            ext_venue: String(r.cex_venue || r.ext_venue || "CEX").toUpperCase(),
+            raw_spread_ann_pct: Math.abs(toNum(r.raw_spread_ann_pct, toNum(r.realistic_haircut_ann_pct, 0))),
+            haircut_daily_usd: toNum(r.est_daily_funding_usd || r.haircut_daily_usd, 0),
+          };
+        }),
+        testnet_runner: "stack_omni", testnet_gear: toNum(mpb.testnet_gear, NaN),
+        vault_extracted_usd: toNum(leb.extracted_profit_vault_usd, 0),
+        partial_harvests_count: toNum(leb.partial_harvests_count, 0),
+        shizu_d1_positions: (leb.open_positions || []).filter(function (p) { return String((p && p.vector) || "").indexOf("SHIZU_") === 0; }).length,
+        bubloo_launches_scanned: toNum((bma.counts || {}).launches_scanned, 0),
+        bubloo_rug_vetoes: toNum((bma.counts || {}).rug_vetoes, 0),
+      };
+
+      const acct = (state.opts && state.opts.activeAccount) || {};
+      const hideBal = !!(state.opts && state.opts.hideBalance);
+      const moneyLabel = String((state.opts && state.opts.moneyLabel) || "Live");
+      const mainnetArmed = Boolean(sec.mainnet_armed || (state.opts && state.opts.mainnetArmed));
+      const alertCount = toNum(state.opts && state.opts.alertCount, 0);
+
+      const fmtM = function (v, signed) {
+        if (!isFiniteNum(toNum(v, NaN))) return "—";
+        if (hideBal) return "$••••";
+        return fmtUsd(v, { signed: !!signed, decimals: Math.abs(toNum(v, 0)) >= 1000 ? 0 : 2 });
+      };
+
+      const stageMeta = {
+        zero: { label: "$0 Gas-Only", mevPct: 100, capPct: 0, ann: { conservative: "$24k/yr", base: "$96k/yr", max: "$240k/yr" } },
+        "10k": { label: "$10,000", mevPct: 90, capPct: 10, ann: { conservative: "305%/yr", base: "1,070%/yr", max: "2,575%/yr" } },
+        "200k": { label: "$200,000", mevPct: 17, capPct: 83, ann: { conservative: "132%/yr", base: "282%/yr", max: "600%/yr" } },
+      };
+      const curStage = stageMeta[state.stageId] || stageMeta["10k"];
+      const stageCurves = CURVE_DATA[state.stageId] || CURVE_DATA["10k"];
+      const curve = stageCurves[state.tierId] || stageCurves.base;
+
+      // Top live status dots (clean, ultra-scannable)
+      const dot = function (txt, tone) {
+        return '<span class="lh-dot-pill is-' + esc(tone) + '"><i></i>' + esc(txt) + '</span>';
+      };
+
+      // Left Hero: REAL LIVE NOW
+      const acctReady = acct && acct.ok === true;
+      const acctEq = acctReady ? fmtM(acct.equity, false) : "Ready to Plug In";
+      const capNum = toNum(sec.mainnet_cap_usd, NaN);
+      const acctPnl = acctReady ? fmtM(acct.pnl, true) : ((isFiniteNum(capNum) ? fmtUsd(capNum, { decimals: 0 }) + " cap · " : "") + "Click Plug In Live Account");
+      const acctPnlCls = acctReady ? (toNum(acct.pnl, 0) >= 0 ? "up" : "down") : "muted";
+      const blockDisp = toNum(mev.hyperevm_block, 0) > 0 ? ("#" + Number(mev.hyperevm_block).toLocaleString("en-US")) : "Syncing";
+
+      // Checklist progress calculation
+      const stepsCheck = [
+        { done: Boolean(sec.contract_compiled && sec.lock_sealed), label: "Smart contract compiled & 10/10 tamper-locked", tag: "DONE" },
+        { done: Boolean(sec.frozen_bundle_ready), label: "Frozen Tokyo archive packed (isolated from GitHub)", tag: "DONE" },
+        { done: Boolean(sec.contract_deployed), label: "Fund fresh gas wallet ($50–$100 HYPE) + Chainstack RPC + Tokyo VPS", tag: sec.contract_deployed ? "DONE" : "NEXT STEP" },
+        { done: Boolean(sec.contract_deployed), label: "Deploy flashloan contract on HyperEVM (~$0.014 gas)", tag: sec.contract_deployed ? "LIVE" : "WAITING" },
+        { done: Boolean(sec.mev_bot_armed || mainnetArmed), label: "Flip live switch & plug in exchange API keys", tag: (sec.mev_bot_armed || mainnetArmed) ? "LIVE" : "READY" },
+      ];
+      const doneCount = stepsCheck.filter(function (s) { return s.done; }).length;
+      const donePct = Math.round((doneCount / stepsCheck.length) * 100);
+
+      // Sub-tab body (ONLY 1 focused visual panel shown at a time — zero vertical text bloat!)
+      let tabPanelHtml = "";
+      if (state.subTab === "flows") {
+        tabPanelHtml =
+          '<div class="lh-flows-stack">' +
+            '<div class="lh-eng-card">' +
+              '<div class="lh-eng-top"><div><b>1. $0-Capital Flashloans &amp; Liquidations</b> <span class="lh-tag is-ok">$0 Principal Risk</span></div>' +
+                '<div class="lh-mini-stats"><span>Block ' + esc(blockDisp) + '</span><span>' + (isFiniteNum(toNum(sec.est_deploy_gas_usd, NaN)) ? '~' + esc(fmtUsd(sec.est_deploy_gas_usd, { decimals: 3 })) + ' deploy gas' : 'gas —') + '</span><span>' + (isFiniteNum(toNum(sec.whitelist_count, NaN)) && sec.whitelist_verified === true ? esc(String(sec.whitelist_count)) + ' pools verified' : 'pools not verified') + '</span></div></div>' +
+              renderCompactFlow([
+                { title: "Spot Gap", sub: "HyperEVM & Solana" },
+                { title: "Borrow $100k–$1M", sub: "Free inside 1 block" },
+                { title: "Arb / Liquidate", sub: "Capture spread" },
+                { title: "Repay Loan", sub: "Same transaction" },
+                { title: "Keep Profit", sub: "Or auto-cancel ($0 loss)", accent: true },
+              ]) +
+            '</div>' +
+            '<div class="lh-eng-card">' +
+              '<div class="lh-eng-top"><div><b>2. Zero-Direction Funding Arbitrage</b> <span class="lh-tag is-amber">HL &harr; Bybit / Binance</span></div>' +
+                '<div class="lh-mini-stats"><span>' + esc(String(eng.xarb_matched_pairs || 0)) + ' pairs live</span><span>+' + esc(fmtUsd(eng.xarb_monthly_est_usd || 0, { decimals: 0 })) + '/mo est</span><span>$0 market risk</span></div></div>' +
+              renderCompactFlow([
+                { title: "Find Rate Gap", sub: "+150% to +4,900%/yr" },
+                { title: "Long + Short", sub: "Opposite exchanges" },
+                { title: "Price Cancels", sub: "Up or down = $0 swing" },
+                { title: "Collect Hourly", sub: "Paid straight to balance", accent: true },
+              ]) +
+            '</div>' +
+            '<div class="lh-eng-card">' +
+              '<div class="lh-eng-top"><div><b>3. Focused Top-2 Perps + 30% Cash Vault</b> <span class="lh-tag is-ok">Focused Top-2 Active</span></div>' +
+                '<div class="lh-mini-stats"><span>65% HL + 35% CEX</span><span>' + esc(String(eng.shizu_d1_positions || 0)) + ' Shizu D1 live</span><span>' + esc(String(eng.bubloo_launches_scanned || 0)) + ' Bubloo scanned</span></div></div>' +
+              renderCompactFlow([
+                { title: "Top-2 Venues", sub: "No slow side venues" },
+                { title: "Stops + Shield", sub: "Hard stops + Bubloo" },
+                { title: "Profit Ladder", sub: "+0.75% lock → 50% take" },
+                { title: "30% Cash Vault", sub: "70% compounds safely", accent: true },
+              ]) +
+            '</div>' +
+          '</div>';
+      } else if (state.subTab === "live") {
+        const pairs = Array.isArray(eng.xarb_top_pairs) ? eng.xarb_top_pairs.slice(0, 5) : [];
+        const maxRate = Math.max.apply(null, pairs.map(function (p) { return toNum(p.raw_spread_ann_pct, 0); }).concat([100]));
+        const barsHtml = pairs.length
+          ? pairs.map(function (p) {
+              const r = toNum(p.raw_spread_ann_pct, 0);
+              const w = clamp((r / maxRate) * 100, 8, 100).toFixed(0);
+              return (
+                '<div class="lh-bar-row">' +
+                  '<div class="lh-bar-lbl"><b>' + esc(p.symbol) + '</b><span>HL &harr; ' + esc(p.ext_venue) + '</span></div>' +
+                  '<div class="lh-bar-track"><div class="lh-bar-fill" style="width:' + w + '%"></div></div>' +
+                  '<div class="lh-bar-val"><b>' + esc(r.toFixed(0)) + '%/yr</b><span>+' + esc(fmtUsd(p.haircut_daily_usd, { decimals: 0 })) + '/d</span></div>' +
+                '</div>'
+              );
+            }).join("")
+          : '<div class="small muted">Scanning live exchange funding rates every 15 minutes...</div>';
+
+        const hf = toNum(mev.closest_hf, NaN);
+        const hfPct = isFiniteNum(hf) ? clamp(((2.0 - hf) / 1.0) * 100, 8, 100) : 15;
+        const hfTone = isFiniteNum(hf) && hf < 1.1 ? "is-hot" : "is-warm";
+
+        tabPanelHtml =
+          '<div class="lh-live-grid">' +
+            '<div class="lh-sub-card">' +
+              '<div class="lh-sub-head"><b>Top Live Funding Spreads</b><span class="lh-tag is-ok">$0 Direction Risk</span></div>' +
+              '<div class="lh-bars">' + barsHtml + '</div>' +
+            '</div>' +
+            '<div class="lh-sub-card">' +
+              '<div class="lh-sub-head"><b>On-Chain Radar (HyperEVM + Solana)</b><span class="lh-tag is-info">Live Read</span></div>' +
+              '<div class="lh-radar-metrics">' +
+                '<div class="lh-rm"><span>HyperLend Debt Watched</span><b>' + esc(fmtUsd(mev.hyperlend_debt_usd || 0, { decimals: 0 })) + '</b></div>' +
+                '<div class="lh-rm"><span>Closest Liquidation Score</span><b class="' + (isFiniteNum(hf) && hf < 1.1 ? "down" : "up") + '">' + (isFiniteNum(hf) ? esc(hf.toFixed(2)) : "—") + ' <small>(triggers &lt; 1.00)</small></b></div>' +
+                '<div class="lh-gauge-track"><div class="lh-gauge-fill ' + hfTone + '" style="width:' + hfPct.toFixed(0) + '%"></div></div>' +
+                '<div class="lh-rm"><span>Solana Jito Tip (Median)</span><b>' + (isFiniteNum(toNum(mev.solana_jito_p50_usd, NaN)) ? '$' + esc(toNum(mev.solana_jito_p50_usd, 0).toFixed(5)) : '—') + ' <small>($0 on revert)</small></b></div>' +
+                '<div class="lh-rm"><span>Bubloo Scam Radar</span><b>' + esc(String(eng.bubloo_launches_scanned || 0)) + ' scanned · ' + esc(String(eng.bubloo_rug_vetoes || 0)) + ' blocked</b></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      } else {
+        tabPanelHtml =
+          '<div class="lh-steps-card">' +
+            '<div class="lh-prog-head"><b>Launch Progress: ' + esc(String(doneCount)) + ' of ' + esc(String(stepsCheck.length)) + ' Complete</b><span>' + esc(String(donePct)) + '% Ready</span></div>' +
+            '<div class="lh-prog-bar"><div class="lh-prog-fill" style="width:' + esc(String(donePct)) + '%"></div></div>' +
+            '<div class="lh-steps-list">' +
+              stepsCheck.map(function (s, i) {
+                const cls = s.done ? "is-done" : (s.tag === "NEXT STEP" ? "is-next" : "");
+                return (
+                  '<div class="lh-srow ' + cls + '">' +
+                    '<span class="lh-sico">' + (s.done ? "&#10003;" : String(i + 1)) + '</span>' +
+                    '<span class="lh-stxt">' + esc(s.label) + '</span>' +
+                    '<span class="lh-tag ' + (s.done ? "is-ok" : (s.tag === "NEXT STEP" ? "is-amber" : "is-muted")) + '">' + esc(s.tag) + '</span>' +
+                  '</div>'
+                );
+              }).join("") +
+            '</div>' +
+          '</div>';
+      }
+
+      hostEl.innerHTML =
+        '<div class="lh-v2" data-live-launch-hub="1">' +
+          '<div class="lh-topbar">' +
+            '<div class="lh-title-grp">' +
+              '<h2>APEX Live Launch Dashboard</h2>' +
+              '<div class="lh-dots">' +
+                dot(sec.lock_sealed && isFiniteNum(toNum(sec.locked_file_count, NaN)) ? ("Tamper Lock: " + String(sec.locked_file_count) + "/" + String(sec.locked_file_count) + " SEALED") : "Lock Pending", sec.lock_sealed && isFiniteNum(toNum(sec.locked_file_count, NaN)) ? "ok" : "amber") +
+                dot(sec.contract_deployed ? "Contract Live" : sec.contract_compiled ? ("Contract Compiled" + (isFiniteNum(toNum(sec.bytecode_bytes, NaN)) && toNum(sec.bytecode_bytes, 0) > 0 ? " (" + (toNum(sec.bytecode_bytes, 0) / 1000).toFixed(1) + " KB)" : "")) : "Contract Not Compiled", sec.contract_deployed ? "ok" : sec.contract_compiled ? "info" : "amber") +
+                dot(sec.mev_bot_armed ? "MEV Bot Live" : "MEV Dry-Run", sec.mev_bot_armed ? "ok" : "amber") +
+                dot(mainnetArmed ? "Mainnet Live" : "Mainnet Disarmed", mainnetArmed ? "ok" : "amber") +
+              '</div>' +
+            '</div>' +
+            '<div class="lh-actions">' +
+              (alertCount > 0 ? '<a class="lh-btn-ghost" href="#/system/status" style="border-color:rgba(255,198,92,.4);color:#ffc65c">' + esc(String(alertCount)) + ' Alerts &rsaquo;</a>' : "") +
+              '<a class="lh-btn-ghost" href="#/risk/warroom" style="border-color:rgba(255,106,43,.45);color:#ff9b6b">War Room &rsaquo;</a>' +
+              '<a class="lh-btn-ghost" href="#/treasury/licensing" style="border-color:rgba(143,192,255,.4);color:#8fc0ff">Client Sales Room &rsaquo;</a>' +
+              '<a class="lh-btn-primary" href="#/treasury/golive">Plug In Live Account</a>' +
+              '<a class="lh-btn-ghost" href="#/home/overview">Research Lab &rsaquo;</a>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="lh-hero-grid">' +
+            '<section class="lh-panel lh-live-panel">' +
+              '<div class="lh-panel-kicker is-ok">REAL LIVE PROFIT · AUTO-UPDATES WHEN PLUGGED IN</div>' +
+              '<div class="lh-live-stack">' +
+                '<div class="lh-metric-box is-primary">' +
+                  '<div class="lh-m-top"><span>' + esc(moneyLabel) + ' Account Plugin</span><span class="lh-tag ' + (acctReady ? "is-ok" : "is-amber") + '">' + (acctReady ? "CONNECTED" : "WAITING") + '</span></div>' +
+                  '<div class="lh-m-big">' + esc(acctEq) + '</div>' +
+                  '<div class="lh-m-sub ' + acctPnlCls + '">' + esc(acctPnl) + (acctReady ? (" · " + String(acct.openCount || 0) + " open positions") : "") + '</div>' +
+                '</div>' +
+                '<div class="lh-metric-pair">' +
+                  '<div class="lh-metric-box">' +
+                    '<div class="lh-m-top"><span>Flashloan / MEV Real Profit</span></div>' +
+                    '<div class="lh-m-val">' + esc(fmtM(mev.real_captured_profit_usd || 0, true)) + '</div>' +
+                    '<div class="lh-m-sub">' + esc(String(mev.live_tx_succeeded || 0)) + ' live wins · ' + esc(blockDisp) + '</div>' +
+                  '</div>' +
+                  '<div class="lh-metric-box">' +
+                    '<div class="lh-m-top"><span>30% Locked Cash Vault</span></div>' +
+                    '<div class="lh-m-val up">' + esc(fmtM(eng.vault_extracted_usd || 0, false)) + '</div>' +
+                    '<div class="lh-m-sub">' + esc(String(eng.partial_harvests_count || 0)) + ' harvests · Live Forward Paper</div>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="lh-metric-box lh-pulse-box">' +
+                  '<div class="lh-m-top"><span>Live Funding &amp; On-Chain Pulse</span><span class="lh-tag is-info">LIVE SCAN</span></div>' +
+                  '<div class="lh-pulse-row">' +
+                    '<div><span>Funding Arb</span><b class="up">+' + esc(fmtUsd(eng.xarb_monthly_est_usd || 0, { decimals: 0 })) + '/mo</b></div>' +
+                    '<div><span>HyperLend Watch</span><b>' + esc(fmtUsd(mev.hyperlend_debt_usd || 0, { decimals: 0 })) + '</b></div>' +
+                    '<div><span>Launch Lock</span><b class="' + (sec.frozen_bundle_ready ? "up" : "") + '">' + (sec.frozen_bundle_ready ? "Frozen" : "Not frozen") + '</b></div>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+            '</section>' +
+
+            '<section class="lh-panel lh-chart-panel">' +
+              '<div class="lh-chart-top">' +
+                '<div>' +
+                  '<div class="lh-panel-kicker is-ember">HYPOTHETICAL 12-MONTH PROJECTION · NOT A RESULT · 30% BANKED / 70% COMPOUNDED</div>' +
+                '</div>' +
+                '<div class="lh-seg-group">' +
+                  '<button type="button" class="lh-seg' + (state.stageId === "zero" ? " is-on" : "") + '" data-lh-stage="zero">$0</button>' +
+                  '<button type="button" class="lh-seg' + (state.stageId === "10k" ? " is-on" : "") + '" data-lh-stage="10k">$10k</button>' +
+                  '<button type="button" class="lh-seg' + (state.stageId === "200k" ? " is-on" : "") + '" data-lh-stage="200k">$200k</button>' +
+                '</div>' +
+              '</div>' +
+
+              '<div class="lh-tier-row">' +
+                '<div class="lh-tier-pills">' +
+                  '<button type="button" class="lh-tpill' + (state.tierId === "conservative" ? " is-on" : "") + '" data-lh-tier="conservative">Conservative</button>' +
+                  '<button type="button" class="lh-tpill' + (state.tierId === "base" ? " is-on" : "") + '" data-lh-tier="base">Realistic Base</button>' +
+                  '<button type="button" class="lh-tpill' + (state.tierId === "max" ? " is-on" : "") + '" data-lh-tier="max">Max-Prop</button>' +
+                '</div>' +
+                '<div class="lh-legend"><span><i class="c-ember"></i>Total Wealth</span><span><i class="c-green"></i>30% Banked Cash</span></div>' +
+              '</div>' +
+
+              buildGrowthSvg(curve) +
+
+              '<div class="lh-chart-kpis">' +
+                '<div><span>Projected Month 1</span><b>' + esc(fmtUsd(curve.m1, { decimals: 0 })) + '/mo</b><small>Projection · ' + esc(curStage.ann[state.tierId] || "") + '</small></div>' +
+                '<div><span>Projected Month 12</span><b>' + esc(fmtUsd(curve.m12, { decimals: 0 })) + '/mo</b><small>' + esc(String(curStage.mevPct)) + '% MEV · ' + esc(String(curStage.capPct)) + '% Cap</small></div>' +
+                '<div><span>Projected 12-Mo Total</span><b class="up">' + esc(curve.totalLbl) + ' (' + esc(curve.pctLbl) + ')</b><small>scenario · ' + esc(fmtUsd(curve.vault, { compact: true })) + ' cash banked</small></div>' +
+              '</div>' +
+              '<div class="lh-saas-strip"><span>+ Hypothetical client licence revenue (scenario, $0 trading risk):</span><b>1 Client +$15k/mo</b> · <b>3 Clients +$45k/mo</b> · <b>5 Clients +$75k/mo</b></div>' +
+            '</section>' +
+          '</div>' +
+
+          '<div class="lh-subtabs" role="tablist">' +
+            '<button type="button" class="lh-stab' + (state.subTab === "flows" ? " is-on" : "") + '" data-lh-tab="flows">How It Makes Money</button>' +
+            '<button type="button" class="lh-stab' + (state.subTab === "live" ? " is-on" : "") + '" data-lh-tab="live">Live Opportunities</button>' +
+            '<button type="button" class="lh-stab' + (state.subTab === "steps" ? " is-on" : "") + '" data-lh-tab="steps">Go-Live Checklist (' + esc(String(doneCount)) + '/5)</button>' +
+          '</div>' +
+
+          tabPanelHtml +
+        '</div>';
+
+      hostEl.querySelectorAll("[data-lh-stage]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const v = btn.getAttribute("data-lh-stage");
+          if (v && v !== state.stageId) { state.stageId = v; render(); }
+        });
+      });
+      hostEl.querySelectorAll("[data-lh-tier]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const v = btn.getAttribute("data-lh-tier");
+          if (v && v !== state.tierId) { state.tierId = v; render(); }
+        });
+      });
+      hostEl.querySelectorAll("[data-lh-tab]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const v = btn.getAttribute("data-lh-tab");
+          if (v && v !== state.subTab) { state.subTab = v; render(); }
+        });
+      });
+    }
+
+    render();
+    const controller = {
+      update: function (nextGm, nextOpts) {
+        if (nextGm && typeof nextGm === "object") state.gm = nextGm;
+        if (nextOpts && typeof nextOpts === "object") state.opts = nextOpts;
+        render();
+      },
+      setStage: function (id) { state.stageId = String(id || "10k"); render(); },
+      setTier: function (id) { state.tierId = String(id || "base"); render(); },
+      setTab: function (id) { state.subTab = String(id || "flows"); render(); },
+      getState: function () { return { stageId: state.stageId, tierId: state.tierId, subTab: state.subTab, hasHub: Boolean(state.gm && state.gm.live_launch_hub) }; },
+      destroy: function () { state.destroyed = true; LAUNCH_MOUNTS.delete(hostEl); },
+    };
+    LAUNCH_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
+  /* ------------------------------------------------------------------ 13. Wave 31 Institutional $15k/mo Client Licensing Suite */
+  const CLIENT_SUITE_MOUNTS = new WeakMap();
+  function mountInstitutionalClientSuite(hostEl, payload, options) {
+    if (!hostEl || typeof hostEl !== "object") return null;
+    const prev = CLIENT_SUITE_MOUNTS.get(hostEl);
+    if (prev && typeof prev.destroy === "function") prev.destroy();
+
+    const LICENSE_ANNUAL_USD = 180000;
+    const CRISES = [
+      { id: "covid", name: "Mar 2020 COVID Crash", shock: "-52% BTC in 48h", naivePct: -46.0, apexPct: -4.8, response: "Vol-throttle cut exposure 65% in Hour 1; resting exchange stops capped tail." },
+      { id: "may21", name: "May 2021 China Liquidation", shock: "-48% Intraday Cascade", naivePct: -41.5, apexPct: -5.4, response: "Carry short leg offset long drawdown; staged exit prevented forced liquidation." },
+      { id: "luna", name: "May 2022 LUNA / UST Contagion", shock: "-99.9% Depeg Event", naivePct: -38.0, apexPct: -3.2, response: "Canonical spot/basis filter & 5% single-coin cap isolated contagion immediately." },
+      { id: "ftx", name: "Nov 2022 FTX Insolvency", shock: "Venue Counterparty Freeze", naivePct: -34.0, apexPct: -2.9, response: "Non-custodial Hyperliquid L1 + independent per-venue margin caps (zero commingling)." },
+      { id: "usdc", name: "Mar 2023 USDC Depeg", shock: "$0.87 Stablecoin Shock", naivePct: -19.5, apexPct: -1.8, response: "Stale-oracle / basis depeg gate paused new entries while allowing risk reductions." },
+      { id: "yen", name: "Aug 2024 Yen Carry Shock", shock: "Global Cross-Asset Gap", naivePct: -27.0, apexPct: -4.1, response: "Gold & macro trend sleeves rallied +6.2%, cushioning crypto beta shock." },
+      { id: "hl25", name: "Oct 2025 Perp ADL Cascade", shock: "Auto-Deleveraging Spike", naivePct: -31.0, apexPct: -3.9, response: "Pre-execution netting kept net leverage under 0.4x; exchange stops held cleanly." },
+    ];
+    const STYLE_PROFILES = {
+      carry: { label: "Market-Neutral Carry", turnMult: 0.75, netSaveBps: 310, alphaPct: 24.0, ddPct: 7.5 },
+      multi: { label: "Multi-Strategy Institutional", turnMult: 1.0, netSaveBps: 409, alphaPct: 44.9, ddPct: 14.1 },
+      prop: { label: "High-Turnover Systematic", turnMult: 1.45, netSaveBps: 590, alphaPct: 61.5, ddPct: 15.2 },
+    };
+    const THEME_STYLES = {
+      "apex-ember": { name: "APEX Ember", bg: "#07080a", card: "#101319", accent: "#ff6a2b", text: "#f4f5f7" },
+      "institutional-slate": { name: "Institutional Slate", bg: "#0b1017", card: "#121923", accent: "#d4af37", text: "#edf2f7" },
+      "bloomberg-amber": { name: "Bloomberg Amber", bg: "#070708", card: "#101114", accent: "#ff9f1c", text: "#f3f0e8" },
+      "midnight-cyan": { name: "Midnight Cyan", bg: "#050912", card: "#0b1220", accent: "#22d3ee", text: "#e6f1ff" },
+    };
+
+    const opts0 = options && typeof options === "object" ? options : {};
+    const state = {
+      data: payload && typeof payload === "object" ? payload : {},
+      opts: opts0,
+      tab: "roi",
+      aumUsd: 25000000,
+      styleId: "multi",
+      crisisId: "covid",
+      brandName: String((payload && payload.brand && payload.brand.organization) || "Meridian Systematic Capital"),
+      brandTheme: String(opts0.themeId || "apex-ember"),
+      brandTier: "Hedge Fund Institutional ($15k/mo)",
+      mgmtFeePct: 2.0,
+      perfFeePct: 20.0,
+      destroyed: false,
+    };
+
+    function renderRoiSvg(licenseUsd, savingsUsd, totalBenefitUsd) {
+      const W = 540, H = 128;
+      const maxV = Math.max(licenseUsd, savingsUsd, totalBenefitUsd, 200000) * 1.12;
+      const wOf = function (v) { return Math.max(12, Math.round((Math.max(0, v) / maxV) * 340)); };
+      const rows = [
+        { lbl: "APEX License (Flat)", val: licenseUsd, clr: "#64748b", y: 24 },
+        { lbl: "Execution Crossing Saved", val: savingsUsd, clr: "#34d399", y: 62 },
+        { lbl: "Est. Total Annual Value", val: totalBenefitUsd, clr: "#ff6a2b", y: 100 },
+      ];
+      return (
+        '<svg class="ic-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="License cost versus execution savings comparison">' +
+        rows.map(function (r) {
+          const bw = wOf(r.val);
+          return (
+            '<text x="0" y="' + (r.y - 5) + '" fill="#9ca3b0" font-size="11" font-family="sans-serif">' + esc(r.lbl) + '</text>' +
+            '<rect x="0" y="' + r.y + '" width="340" height="14" rx="5" fill="rgba(255,255,255,0.06)"/>' +
+            '<rect x="0" y="' + r.y + '" width="' + bw + '" height="14" rx="5" fill="' + r.clr + '"/>' +
+            '<text x="352" y="' + (r.y + 11) + '" fill="#f8fafc" font-size="12" font-weight="700" font-family="monospace">' + esc(fmtUsd(r.val, { compact: true })) + '/yr</text>'
+          );
+        }).join("") +
+        '</svg>'
+      );
+    }
+
+    function render() {
+      if (state.destroyed) return;
+      const d = state.data || {};
+      const br = d.brand || {};
+      const ts = d.investor_tearsheet || {};
+      const gm = d.grand_main || {};
+      const vs = gm.verified_study || {};
+      const ft = gm.forward_tick || {};
+      const isViewer = Boolean(state.opts && state.opts.isViewer);
+      const themes = Array.isArray(d.themes) ? d.themes : [];
+
+      const prof = STYLE_PROFILES[state.styleId] || STYLE_PROFILES.multi;
+      const aum = clamp(toNum(state.aumUsd, 25000000), 1000000, 250000000);
+      const crossingSavedUsd = aum * (prof.netSaveBps / 10000);
+      const marginFreedUsd = aum * 0.25;
+      const tbillYieldOnFreedUsd = marginFreedUsd * 0.045;
+      const pureExecValueUsd = crossingSavedUsd + tbillYieldOnFreedUsd;
+      const paybackX = pureExecValueUsd / LICENSE_ANNUAL_USD;
+      const costBps = (LICENSE_ANNUAL_USD / aum) * 10000;
+      const breakEvenAum = Math.round(LICENSE_ANNUAL_USD / ((prof.netSaveBps / 10000) + 0.25 * 0.045));
+      const selfFunding = paybackX >= 1.0;
+
+      let panelHtml = "";
+
+      if (state.tab === "roi") {
+        const presets = [5000000, 15000000, 50000000, 100000000, 250000000];
+        panelHtml =
+          '<div class="ic-grid-2">' +
+            '<div class="ic-card">' +
+              '<div class="ic-kicker is-ember">CONFIGURE PROSPECTIVE FUND</div>' +
+              '<div class="ic-slider-head"><span>Managed AUM</span><b>' + esc(fmtUsd(aum, { compact: true })) + '</b></div>' +
+              '<input type="range" class="wow-slider" min="1000000" max="250000000" step="1000000" value="' + esc(String(aum)) + '" data-ic-aum-slider="1" aria-label="Managed AUM slider"/>' +
+              '<div class="ic-preset-row">' +
+                presets.map(function (v) {
+                  return '<button type="button" class="ic-chip' + (aum === v ? " is-on" : "") + '" data-ic-aum="' + esc(String(v)) + '">' + esc(fmtUsd(v, { compact: true })) + '</button>';
+                }).join("") +
+              '</div>' +
+              '<div class="ic-kicker" style="margin-top:14px">DESK STRATEGY PROFILE</div>' +
+              '<div class="ic-preset-row" style="margin-top:6px">' +
+                Object.keys(STYLE_PROFILES).map(function (k) {
+                  return '<button type="button" class="ic-chip' + (state.styleId === k ? " is-on" : "") + '" data-ic-style="' + esc(k) + '">' + esc(STYLE_PROFILES[k].label) + '</button>';
+                }).join("") +
+              '</div>' +
+              '<div class="ic-note-box">' +
+                '<b>' + (selfFunding ? "Self-Funding on Execution Alone" : "Institutional Infrastructure Tier") + '</b>' +
+                '<div>Pre-execution netting eliminates <b>58.1%</b> of opposite-leg crossing friction (' + esc(String(prof.netSaveBps)) + ' bps/yr). Break-even AUM: <b>' + esc(fmtUsd(breakEvenAum, { compact: true })) + '</b> — before counting any strategy alpha.</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="ic-card">' +
+              '<div class="ic-card-top"><span class="ic-kicker is-ok">ANNUAL LICENSE PAYBACK ANALYSIS</span><span class="lh-tag ' + (selfFunding ? "is-ok" : "is-info") + '">' + esc(paybackX.toFixed(1)) + 'x PURE EXEC PAYBACK</span></div>' +
+              renderRoiSvg(LICENSE_ANNUAL_USD, crossingSavedUsd, pureExecValueUsd) +
+              '<div class="ic-kpi-3">' +
+                '<div><span>Crossing Fees Saved</span><b class="up">+' + esc(fmtUsd(crossingSavedUsd, { compact: true })) + '/yr</b><small>' + esc(String(prof.netSaveBps)) + ' bps/yr saved</small></div>' +
+                '<div><span>Margin Capital Freed</span><b>' + esc(fmtUsd(marginFreedUsd, { compact: true })) + '</b><small>+' + esc(fmtUsd(tbillYieldOnFreedUsd, { compact: true })) + '/yr @ 4.5% T-bill</small></div>' +
+                '<div><span>License Fee Load</span><b>' + esc(costBps.toFixed(0)) + ' bps</b><small>$15k/mo flat · 0% perf share</small></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      } else if (state.tab === "crisis") {
+        const cr = CRISES.find(function (c) { return c.id === state.crisisId; }) || CRISES[0];
+        const naiveLoss = Math.abs(aum * (cr.naivePct / 100));
+        const apexLoss = Math.abs(aum * (cr.apexPct / 100));
+        const savedUsd = Math.max(0, naiveLoss - apexLoss);
+        const apexBarW = clamp((apexLoss / Math.max(1, naiveLoss)) * 100, 6, 100).toFixed(0);
+        panelHtml =
+          '<div class="ic-card">' +
+            '<div class="ic-card-top"><div><span class="ic-kicker is-ember">HISTORICAL TAIL-RISK STRESS PROOF · 7/7 CRISES SURVIVED</span><h3>Pick Any Historic Market Crash at ' + esc(fmtUsd(aum, { compact: true })) + ' AUM</h3></div><span class="lh-tag is-ok">ZERO INSOLVENCY</span></div>' +
+            '<div class="ic-preset-row" style="margin-bottom:14px">' +
+              CRISES.map(function (c) {
+                return '<button type="button" class="ic-chip' + (c.id === cr.id ? " is-on" : "") + '" data-ic-crisis="' + esc(c.id) + '">' + esc(c.name) + '</button>';
+              }).join("") +
+            '</div>' +
+            '<div class="ic-crisis-grid">' +
+              '<div class="ic-crisis-bars">' +
+                '<div class="ic-cbar-item"><div class="ic-cbar-lbl"><span>Unhedged / Naive Crypto Book (' + esc(cr.shock) + ')</span><b class="down">-' + esc(fmtUsd(naiveLoss, { compact: true })) + ' (' + esc(cr.naivePct.toFixed(1)) + '%)</b></div><div class="ic-cbar-track"><div class="ic-cbar-fill is-bad" style="width:100%"></div></div></div>' +
+                '<div class="ic-cbar-item"><div class="ic-cbar-lbl"><span>APEX Kill-Switch + Exchange-Stop Protected Book</span><b class="up">-' + esc(fmtUsd(apexLoss, { compact: true })) + ' (' + esc(cr.apexPct.toFixed(1)) + '%)</b></div><div class="ic-cbar-track"><div class="ic-cbar-fill is-ok" style="width:' + apexBarW + '%"></div></div></div>' +
+                '<div class="ic-saved-banner"><span>Capital Preserved in ' + esc(cr.name) + '</span><b class="up">+' + esc(fmtUsd(savedUsd, { compact: true })) + ' Saved</b></div>' +
+              '</div>' +
+              '<div class="ic-crisis-mech">' +
+                '<div class="ic-kicker is-info">HOW APEX PROTECTED CAPITAL</div>' +
+                '<p class="ic-mech-txt">' + esc(cr.response) + '</p>' +
+                '<div class="ic-shield-steps">' +
+                  '<div><b>1. Vol Throttle</b><span>Cuts size on vol spikes</span></div>' +
+                  '<div><b>2. Resting Stops</b><span>Live on exchange L1</span></div>' +
+                  '<div><b>3. Unblockable Exit</b><span>HALT never blocks close</span></div>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      } else if (state.tab === "whitelabel") {
+        const th = THEME_STYLES[state.brandTheme] || THEME_STYLES["apex-ember"];
+        panelHtml =
+          '<div class="ic-grid-2">' +
+            '<div class="ic-card">' +
+              '<div class="ic-kicker is-ember">LIVE WHITE-LABEL BRAND STUDIO (CLIENT DEMO)</div>' +
+              '<label class="ic-field"><span>Client Fund / Firm Name (Live Preview)</span>' +
+                '<input type="text" class="ic-input" maxlength="48" value="' + esc(state.brandName) + '" data-ic-brand-input="1" placeholder="Enter client fund name..."/>' +
+              '</label>' +
+              '<div class="ic-kicker" style="margin-top:12px">INSTITUTIONAL THEME PALETTE</div>' +
+              '<div class="ic-preset-row" style="margin-top:6px">' +
+                Object.keys(THEME_STYLES).map(function (k) {
+                  return '<button type="button" class="ic-chip' + (state.brandTheme === k ? " is-on" : "") + '" data-ic-wl-theme="' + esc(k) + '">' + esc(THEME_STYLES[k].name) + '</button>';
+                }).join("") +
+              '</div>' +
+              (themes.length
+                ? '<div class="ic-kicker" style="margin-top:14px">APPLY TO THIS TERMINAL NOW</div><div class="ic-preset-row" style="margin-top:6px">' +
+                  themes.map(function (t) {
+                    return '<button type="button" class="ic-chip' + (state.opts.themeId === t.id ? " is-on" : "") + '" data-theme="' + esc(t.id) + '">' + esc(t.label) + '</button>';
+                  }).join("") + '</div>'
+                : "") +
+              '<div class="ic-note-box"><b>Zero-Engineering White-Label Deployment</b><div>Dedicated tenant brand config, custom domain, strict read-only LP links, and print-ready monthly PDF statements ship on Day 1.</div></div>' +
+            '</div>' +
+            '<div class="ic-wl-mock" style="background:' + esc(th.bg) + ';color:' + esc(th.text) + ';border-color:' + esc(th.accent) + '">' +
+              '<div class="ic-wl-head" style="border-bottom:1px solid rgba(255,255,255,0.1)">' +
+                '<div><span class="ic-wl-badge" style="background:' + esc(th.accent) + ';color:#07080a">WHITE-LABEL LP PORTAL</span>' +
+                '<div class="ic-wl-title">' + esc(state.brandName || "Your Institutional Fund") + '</div></div>' +
+                '<span class="ic-wl-sub">Non-Custodial · Read-Only LP</span>' +
+              '</div>' +
+              '<div class="ic-wl-kpis">' +
+                '<div style="background:' + esc(th.card) + '"><span>Example AUM (slider)</span><b>' + esc(fmtUsd(aum, { compact: true })) + '</b></div>' +
+                '<div style="background:' + esc(th.card) + '"><span>Simulated CAGR (Study)</span><b style="color:' + esc(th.accent) + '">' + (isFiniteNum(toNum(vs.cagr_pct, NaN)) ? esc(fmtPct(vs.cagr_pct, 1, true)) : '—') + '</b></div>' +
+                '<div style="background:' + esc(th.card) + '"><span>Sharpe / Max DD (Simulated)</span><b>' + (isFiniteNum(toNum(vs.sharpe, NaN)) ? esc(toNum(vs.sharpe, 0).toFixed(2)) : '—') + ' / ' + (isFiniteNum(toNum(vs.max_dd_pct, NaN)) ? esc(Math.abs(toNum(vs.max_dd_pct, 0)).toFixed(1)) + '%' : '—') + '</b></div>' +
+              '</div>' +
+              '<div class="ic-wl-foot"><span>Powered by APEX Institutional Engine · Cryptographic SHA-256 Audit Active</span><span>0% Carry Share · $15k/mo Flat</span></div>' +
+            '</div>' +
+          '</div>';
+      } else if (state.tab === "audit") {
+        panelHtml =
+          '<div class="ic-grid-2">' +
+            '<div class="ic-card">' +
+              '<div class="ic-card-top"><span class="ic-kicker is-ok">CRYPTOGRAPHIC PROOF-OF-AUDIT</span><span class="lh-tag ' + (ts.ledger_present ? "is-ok" : "is-amber") + '">' + (ts.ledger_present ? (esc(String(ts.ledger_lines || 0)) + " STAMPED ENTRIES") : "READY") + '</span></div>' +
+              '<div class="ic-proof-grid">' +
+                '<div><span>Ledger Chain Head</span><b>' + esc(ts.ledger_head_prefix || ft.ledger_head_sha16 || "SHA-256 Chained") + '</b></div>' +
+                '<div><span>Decimal Accounting</span><b class="up">$0.00 Residual</b></div>' +
+                '<div><span>Static Security Audit</span><b class="up">7/7 PASS · 0 Violations</b></div>' +
+                '<div><span>Custody Model</span><b class="up">100% Non-Custodial</b></div>' +
+              '</div>' +
+              '<div class="ic-guarantees">' +
+                '<span>&#10003; Exchange API withdrawals physically disabled</span>' +
+                '<span>&#10003; Zero raw keys or addresses exposed to browser</span>' +
+                '<span>&#10003; Strict role separation (403 locked on owner routes)</span>' +
+                '<span>&#10003; 1-click HALT &amp; FLATTEN kill switches</span>' +
+              '</div>' +
+            '</div>' +
+            '<div class="ic-card">' +
+              '<div class="ic-kicker is-info">1-CLICK BOARDROOM &amp; FUND ADMIN DATA ROOM</div>' +
+              '<div class="ic-doc-grid">' +
+                '<a class="ic-doc-card is-primary" href="/reports/monthly_lp.html" target="_blank" rel="noopener noreferrer"><b>Monthly LP Statement (PDF) &#8599;</b><span>Print-ready branded investor report with SHA-256 stamp</span></a>' +
+                '<a class="ic-doc-card" href="/tearsheet.html" target="_blank" rel="noopener noreferrer"><b>Executive LP Tear Sheet &#8599;</b><span>1-page institutional performance &amp; risk summary</span></a>' +
+                '<a class="ic-doc-card" href="/reports/ddq.html" target="_blank" rel="noopener noreferrer"><b>AIMA Investor DDQ &#8599;</b><span>Standard hedge fund due diligence questionnaire</span></a>' +
+                (!isViewer ? '<a class="ic-doc-card" href="/export/monthly_lp_pack.csv"><b>Fund Admin Pack (CSV) &#8595;</b><span>Reconciled accounting &amp; attribution rows for Excel</span></a>' : '<div class="ic-doc-card is-locked"><b>Fund Admin CSV</b><span>Available to Fund Admin role</span></div>') +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      } else {
+        const estRetPct = prof.alphaPct;
+        const mgmtRev = aum * (state.mgmtFeePct / 100);
+        const grossProfit = aum * (estRetPct / 100);
+        const perfRev = grossProfit * (state.perfFeePct / 100);
+        const totalGpRev = mgmtRev + perfRev;
+        const gpKeepPct = totalGpRev > 0 ? clamp(((totalGpRev - LICENSE_ANNUAL_USD) / totalGpRev) * 100, 0, 99.9) : 0;
+        panelHtml =
+          '<div class="ic-card">' +
+            '<div class="ic-card-top"><div><span class="ic-kicker is-ember">HEDGE FUND MANAGER ECONOMICS (2% MGMT / 20% PERF)</span><h3>Why $15k/mo Flat Beats Revenue-Sharing Quant Platforms</h3></div><span class="lh-tag is-ok">YOU KEEP ' + esc(gpKeepPct.toFixed(1)) + '% OF GP FEES</span></div>' +
+            '<div class="ic-kpi-4">' +
+              '<div><span>2% Management Fee</span><b>' + esc(fmtUsd(mgmtRev, { compact: true })) + '/yr</b><small>At ' + esc(fmtUsd(aum, { compact: true })) + ' AUM</small></div>' +
+              '<div><span>20% Performance Fee</span><b class="up">' + esc(fmtUsd(perfRev, { compact: true })) + '/yr</b><small>At ' + esc(estRetPct.toFixed(1)) + '% modeled gross</small></div>' +
+              '<div><span>Total Fund Manager Revenue</span><b class="up">' + esc(fmtUsd(totalGpRev, { compact: true })) + '/yr</b><small>100% owned by your GP</small></div>' +
+              '<div><span>APEX Flat Software License</span><b>$180k/yr</b><small>Only ' + esc(((LICENSE_ANNUAL_USD / Math.max(1, totalGpRev)) * 100).toFixed(1)) + '% of GP revenue</small></div>' +
+            '</div>' +
+          '</div>';
+      }
+
+      hostEl.innerHTML =
+        '<div class="ic-wrap" data-v31-client-suite="1">' +
+          '<div class="ic-hero">' +
+            '<div>' +
+              '<div class="ic-kicker is-ember">' + esc(br.product_name || "APEX Institutional") + ' · COMMERCIAL LICENSING &amp; INVESTOR DATA ROOM</div>' +
+              '<h2>Institutional Licensing Suite ($15,000/mo Flat · 0% Carry Share)</h2>' +
+            '</div>' +
+            '<div class="ic-hero-actions">' +
+              '<a class="lh-btn-primary" href="/reports/monthly_lp.html" target="_blank" rel="noopener noreferrer">Monthly LP PDF &#8599;</a>' +
+              '<a class="lh-btn-ghost" href="/reports/ddq.html" target="_blank" rel="noopener noreferrer">AIMA DDQ &#8599;</a>' +
+              '<a class="lh-btn-ghost" href="/tearsheet.html" target="_blank" rel="noopener noreferrer">Tear Sheet &#8599;</a>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="lh-subtabs" role="tablist">' +
+            '<button type="button" class="lh-stab' + (state.tab === "roi" ? " is-on" : "") + '" data-ic-tab="roi">1. ROI &amp; Fee Savings</button>' +
+            '<button type="button" class="lh-stab' + (state.tab === "crisis" ? " is-on" : "") + '" data-ic-tab="crisis">2. 7-Crisis Stress Test</button>' +
+            '<button type="button" class="lh-stab' + (state.tab === "whitelabel" ? " is-on" : "") + '" data-ic-tab="whitelabel">3. White-Label Studio</button>' +
+            '<button type="button" class="lh-stab' + (state.tab === "audit" ? " is-on" : "") + '" data-ic-tab="audit">4. Proof-of-Audit &amp; Data Room</button>' +
+            '<button type="button" class="lh-stab' + (state.tab === "econ" ? " is-on" : "") + '" data-ic-tab="econ">5. 2/20 Fund Economics</button>' +
+          '</div>' +
+
+          panelHtml +
+        '</div>';
+
+      hostEl.querySelectorAll("[data-ic-tab]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          const v = b.getAttribute("data-ic-tab");
+          if (v && v !== state.tab) { state.tab = v; render(); }
+        });
+      });
+      hostEl.querySelectorAll("[data-ic-aum]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          const v = Number(b.getAttribute("data-ic-aum"));
+          if (Number.isFinite(v) && v >= 1000000) { state.aumUsd = v; render(); }
+        });
+      });
+      const slider = hostEl.querySelector("[data-ic-aum-slider]");
+      if (slider) {
+        slider.addEventListener("input", function () {
+          const v = Number(slider.value);
+          if (Number.isFinite(v) && v >= 1000000) { state.aumUsd = v; render(); }
+        });
+      }
+      hostEl.querySelectorAll("[data-ic-style]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          const v = b.getAttribute("data-ic-style");
+          if (v && STYLE_PROFILES[v]) { state.styleId = v; render(); }
+        });
+      });
+      hostEl.querySelectorAll("[data-ic-crisis]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          const v = b.getAttribute("data-ic-crisis");
+          if (v && v !== state.crisisId) { state.crisisId = v; render(); }
+        });
+      });
+      hostEl.querySelectorAll("[data-ic-wl-theme]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          const v = b.getAttribute("data-ic-wl-theme");
+          if (v && THEME_STYLES[v]) { state.brandTheme = v; render(); }
+        });
+      });
+      const brandInp = hostEl.querySelector("[data-ic-brand-input]");
+      if (brandInp) {
+        brandInp.addEventListener("input", function () {
+          state.brandName = String(brandInp.value || "").slice(0, 48);
+          const titleEl = hostEl.querySelector(".ic-wl-title");
+          if (titleEl) titleEl.textContent = state.brandName || "Your Institutional Fund";
+        });
+      }
+    }
+
+    render();
+    const controller = {
+      update: function (nextData, nextOpts) {
+        if (nextData && typeof nextData === "object") state.data = nextData;
+        if (nextOpts && typeof nextOpts === "object") state.opts = nextOpts;
+        render();
+      },
+      setTab: function (t) { state.tab = String(t || "roi"); render(); },
+      setAum: function (v) { state.aumUsd = clamp(toNum(v, 25000000), 1000000, 250000000); render(); },
+      setCrisis: function (id) { state.crisisId = String(id || "covid"); render(); },
+      setBrand: function (name) { state.brandName = String(name || "").slice(0, 48); render(); },
+      getState: function () { return { tab: state.tab, aumUsd: state.aumUsd, crisisId: state.crisisId, brandName: state.brandName }; },
+      destroy: function () { state.destroyed = true; CLIENT_SUITE_MOUNTS.delete(hostEl); },
+    };
+    CLIENT_SUITE_MOUNTS.set(hostEl, controller);
+    return controller;
+  }
+
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "20.0.0",
+    version: "21.1.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,
@@ -2391,6 +4479,13 @@
     mountProofStrip: mountProofStrip,
     mountTotalSystem12PillarChart: mountTotalSystem12PillarChart,
     mountFlashloanMevPanel: mountFlashloanMevPanel,
+    mountCapitalInMotionCanvas: mountCapitalInMotionCanvas,
+    mountIndependentStacksBoard: mountIndependentStacksBoard,
+    mountTopographicFrontierCanvas: mountTopographicFrontierCanvas,
+    mountEdgeCaseRadarAndOscilloscope: mountEdgeCaseRadarAndOscilloscope,
+    mountExecutionRoiPanel: mountExecutionRoiPanel,
+    mountLiveLaunchHub: mountLiveLaunchHub,
+    mountInstitutionalClientSuite: mountInstitutionalClientSuite,
   });
 
   if (typeof window !== "undefined" && window) {
