@@ -1,27 +1,54 @@
 """Mechanical AST proof of the Lab vs. Live execution boundary.
 
 Derives live reachability directly from the Python import graph starting at the
-real exchange execution entry points (`apex/live/mainnet.py` and
-`apex/live/stack_testnet.py`) rather than trusting agent-authored prose tags.
+real order-flow entry points rather than trusting agent-authored prose tags:
+  - `apex/live/mainnet.py`, `apex/live/stack_testnet.py` (exchange execution loops)
+  - `apex/live/fast_watch.py` (fast testnet watch/exit loop)
+  - `scripts/fund_tick.py` (scheduled fund tick). Scripts are not packages: their
+    `import apex...` / `from apex...` imports resolve against the repo root the same way.
+  - `scripts/run_master_all_stacks.py` only when it exists in the tree (optional entry).
+Every resolved module also pulls in its parent package `__init__.py` files, because
+Python executes them on import.
 
 Fails immediately when:
-  1. Any offline research strategy (`apex/strategies/*`), options module
-     (`apex/options/*`), or offline OMS twin silently enters the live import graph.
+  1. Any offline research module (`apex/strategies/*`, `apex/options/*`, `apex/alpha/*`
+     outside the reviewed `OFFLINE_PREFIX_ALLOWLIST`) or offline OMS twin silently
+     enters the live import graph.
   2. Any unreachable module declares top-level `LIVE_ORDER_CAPABLE = True`.
   3. Any live-reachable module claims top-level `LIVE_ORDER_CAPABLE = False`
      or `EXECUTION_MODE = "PAPER_SHADOW_ONLY"`.
+  4. Any live-reachable module makes a dynamic import (`importlib.import_module`,
+     `__import__`, `find_spec` / `module_from_spec` / `exec_module`, `runpy`) whose exact
+     call is not in `DYNAMIC_IMPORT_ALLOWLIST`. String-literal `apex...` targets and the
+     targets an allowlisted call declares are followed in the graph, so rules 1-3 still
+     apply to whatever they load.
+
+Scope limit: `apex/app/*` is deliberately NOT an entry point. The UI server imports
+research modules lazily inside request handlers to render offline panels; that is
+legitimate and would drown this proof. App modules that an entry point above imports
+(e.g. `scripts/fund_tick.py -> apex/app/data.py`) ARE in the graph and are checked.
+The app's own order authority lives in `apex/app/controls.py`, which is Lane B in
+`scripts/check_lane_guard.py`.
 """
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 
 LIVE_ENTRY_POINTS: Tuple[str, ...] = (
     "apex/live/mainnet.py",
     "apex/live/stack_testnet.py",
+    "apex/live/fast_watch.py",
+    "scripts/fund_tick.py",
+)
+
+# Included only when present on disk (or supplied via overrides); a missing optional entry never fails.
+OPTIONAL_ENTRY_POINTS: Tuple[str, ...] = (
+    "scripts/run_master_all_stacks.py",
 )
 
 CORE_LIVE_MODULES: Tuple[str, ...] = (
@@ -43,7 +70,24 @@ CORE_LIVE_MODULES: Tuple[str, ...] = (
 OFFLINE_ONLY_PREFIXES: Tuple[str, ...] = (
     "apex/strategies/",
     "apex/options/",
+    "apex/alpha/",
 )
+
+# Reviewed exceptions under OFFLINE_ONLY_PREFIXES that may be live-reachable.
+OFFLINE_PREFIX_ALLOWLIST: frozenset[str] = frozenset({
+    "apex/alpha/__init__.py",        # package marker (empty); executed whenever any sleeve is imported
+    "apex/alpha/base.py",            # shared sleeve base class
+    # The 4 early-Nov paper-book sleeves AGENTS.md allows
+    "apex/alpha/asia_breakout.py",
+    "apex/alpha/trend_vt.py",
+    "apex/alpha/frama_regime.py",
+    "apex/alpha/fast_hull.py",
+    # FLAGGED FOR OWNER: smc is NOT one of the sleeves AGENTS.md allows. It is live-reachable today via
+    #   apex/live/mainnet.py -> apex/live/stack_exec.py -> apex/perp_book.py -> apex/config.py -> apex/alpha/smc.py
+    # (config.py imports it at top level; stack_testnet/fast_watch reach it through stack_exec, and
+    # scripts/fund_tick.py through apex/fund/hl_shadow.py -> apex/portfolio.py -> apex/config.py).
+    "apex/alpha/smc.py",
+})
 
 OFFLINE_OMS_TWINS: frozenset[str] = frozenset({
     "apex/ops_reconcile.py",
@@ -54,6 +98,56 @@ OFFLINE_OMS_TWINS: frozenset[str] = frozenset({
     "apex/desk/intafaced_adapter.py",
     "apex/desk/venue_spine.py",
 })
+
+DYNAMIC_IMPORT_CALLS: frozenset[str] = frozenset({
+    "__import__",
+    "import_module",
+    "find_spec",
+    "spec_from_file_location",
+    "spec_from_loader",
+    "module_from_spec",
+    "exec_module",
+    "run_module",
+    "run_path",
+})
+
+# Throne backtest strategies `apex/throne_test.py::build` can load; pinned to its STRATEGIES map by a test below.
+THRONE_DYNAMIC_TARGETS: Tuple[str, ...] = tuple(
+    f"apex/throne/strategies/{m}.py"
+    for m in (
+        "liquidity_sweep",
+        "trend_continuation",
+        "breakout_strategy",
+        "momentum_strategy",
+        "mean_reversion_strategy",
+        "scalping_strategy",
+        "sr_fibo_wrapper",
+    )
+)
+
+# Reviewed dynamic-import call sites in live-reachable modules:
+#   module -> {exact call source (ast.unparse): extra modules it can load, followed in the graph}.
+# String-literal `apex...` targets are followed automatically, so their extra-target tuple is empty.
+# Changing a call's text, or adding a new call, makes it unreviewed again.
+DYNAMIC_IMPORT_ALLOWLIST: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    # Locates certifi's cacert.pem path without importing it (stdlib-only token verification). Third party; no apex code.
+    "apex/fund/ledger_verify.py": {"importlib.util.find_spec('certifi')": ()},
+    # Status page: kill-switch flag lines. Literal target; kill_status imports only stdlib + pandas.
+    "apex/hl_status.py": {"__import__('apex.app.kill_status', fromlist=['status_lines'])": ()},
+    # Strategies page: static OVERVIEW help text (guide.py imports only typing). Reached via scripts/fund_tick.py.
+    "apex/app/data.py": {"__import__('apex.app.guide', fromlist=['OVERVIEW'])": ()},
+    # FLAGGED FOR OWNER: the target IS offline research (the 7 Throne backtest strategies). Reachable via
+    #   apex/live/mainnet.py -> apex/live/dynamic.py (lazy, line ~501) -> apex/fund/estate_shadow.py (lazy)
+    #   -> apex/chassis_lab.py -> apex/throne_lab.py (lazy) -> apex/throne_test.py
+    # and scripts/fund_tick.py -> apex/desk/shadow.py -> apex/throne_test.py. Allowed only with its targets declared
+    # (so they are in the graph and checked) and pinned to throne_test.STRATEGIES.
+    "apex/throne_test.py": {"importlib.import_module(f'apex.throne.strategies.{mod}')": THRONE_DYNAMIC_TARGETS},
+}
+
+
+def live_entry_points(root: Path = ROOT, overrides: Optional[Dict[str, str]] = None) -> Tuple[str, ...]:
+    optional = tuple(p for p in OPTIONAL_ENTRY_POINTS if (root / p).is_file() or (overrides and p in overrides))
+    return LIVE_ENTRY_POINTS + optional
 
 
 def _resolve_module(root: Path, mod_name: str) -> Optional[str]:
@@ -69,15 +163,57 @@ def _resolve_module(root: Path, mod_name: str) -> Optional[str]:
     return None
 
 
+def _with_package_inits(root: Path, rel: str) -> Set[str]:
+    """`rel` plus every parent package `__init__.py` Python executes before it (apex/__init__.py, ...)."""
+    out = {rel}
+    parts = rel.split("/")[:-1]
+    for i in range(1, len(parts) + 1):
+        init = "/".join(parts[:i]) + "/__init__.py"
+        if (root / init).is_file():
+            out.add(init)
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def _parse_disk(root: Path, rel_path: str) -> Optional[ast.Module]:
+    p = root / rel_path
+    if not p.is_file():
+        return None
+    return ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=rel_path)
+
+
 def _parse_source(root: Path, rel_path: str, overrides: Optional[Dict[str, str]] = None) -> Optional[ast.Module]:
     if overrides and rel_path in overrides:
-        src = overrides[rel_path]
-    else:
-        p = root / rel_path
-        if not p.is_file():
-            return None
-        src = p.read_text(encoding="utf-8", errors="replace")
-    return ast.parse(src, filename=rel_path)
+        return ast.parse(overrides[rel_path], filename=rel_path)
+    return _parse_disk(root, rel_path)   # trees are only read, never mutated, so one parse per file per run
+
+
+def _dynamic_import_calls(tree: ast.Module) -> List[Tuple[int, str, ast.Call]]:
+    """Every call to a dynamic-import function, including local aliases (`from importlib import import_module as im`)."""
+    names = set(DYNAMIC_IMPORT_CALLS)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in ("importlib", "runpy"):
+            names.update(a.asname for a in node.names if a.asname and a.name in DYNAMIC_IMPORT_CALLS)
+    out: List[Tuple[int, str, ast.Call]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+            if name in names:
+                out.append((node.lineno, ast.unparse(node), node))
+    return out
+
+
+def _literal_dynamic_targets(call: ast.Call) -> List[str]:
+    """Dotted module names a dynamic-import call names with string literals (first arg + literal fromlist)."""
+    if not call.args or not isinstance(call.args[0], ast.Constant) or not isinstance(call.args[0].value, str):
+        return []
+    mod = call.args[0].value
+    out = [mod]
+    for kw in call.keywords:
+        if kw.arg == "fromlist" and isinstance(kw.value, (ast.List, ast.Tuple)):
+            out += [f"{mod}.{e.value}" for e in kw.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    return out
 
 
 def _direct_apex_imports(root: Path, rel_path: str, overrides: Optional[Dict[str, str]] = None) -> Set[str]:
@@ -85,14 +221,18 @@ def _direct_apex_imports(root: Path, rel_path: str, overrides: Optional[Dict[str
     if tree is None:
         return set()
     out: Set[str] = set()
+
+    def add(mod_name: str) -> None:
+        resolved = _resolve_module(root, mod_name)
+        if resolved:
+            out.update(_with_package_inits(root, resolved))
+
     pkg = rel_path[:-3].split("/")[:-1]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("apex"):
-                    resolved = _resolve_module(root, alias.name)
-                    if resolved:
-                        out.add(resolved)
+                    add(alias.name)
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
                 base = pkg[: max(0, len(pkg) - node.level + 1)]
@@ -100,23 +240,27 @@ def _direct_apex_imports(root: Path, rel_path: str, overrides: Optional[Dict[str
             else:
                 mod = node.module or ""
             if mod.startswith("apex"):
-                resolved = _resolve_module(root, mod)
-                if resolved:
-                    out.add(resolved)
+                add(mod)
                 for alias in node.names:
-                    sub = _resolve_module(root, f"{mod}.{alias.name}")
-                    if sub:
-                        out.add(sub)
+                    add(f"{mod}.{alias.name}")
+    reviewed = DYNAMIC_IMPORT_ALLOWLIST.get(rel_path, {})
+    for _lineno, src, call in _dynamic_import_calls(tree):
+        for target in _literal_dynamic_targets(call):
+            if target.startswith("apex"):
+                add(target)
+        for extra in reviewed.get(src, ()):
+            if (root / extra).is_file():
+                out.update(_with_package_inits(root, extra))
     return out
 
 
 def compute_live_reachable(
     root: Path = ROOT,
-    entries: Iterable[str] = LIVE_ENTRY_POINTS,
+    entries: Optional[Iterable[str]] = None,
     overrides: Optional[Dict[str, str]] = None,
 ) -> Set[str]:
     seen: Set[str] = set()
-    queue = list(entries)
+    queue = list(live_entry_points(root, overrides) if entries is None else entries)
     while queue:
         cur = queue.pop()
         if cur in seen:
@@ -153,12 +297,21 @@ def audit_live_lab_boundary(
     root: Path = ROOT,
     overrides: Optional[Dict[str, str]] = None,
 ) -> list[str]:
-    reachable = compute_live_reachable(root, overrides=overrides)
+    entries = live_entry_points(root, overrides)
+    reachable = compute_live_reachable(root, entries=entries, overrides=overrides)
     violations: list[str] = []
 
     for mod in sorted(reachable):
-        if mod.startswith(OFFLINE_ONLY_PREFIXES) or mod in OFFLINE_OMS_TWINS:
-            violations.append(f"OFFLINE_LEAK_INTO_LIVE: {mod} is reachable from {list(LIVE_ENTRY_POINTS)}")
+        offline = mod.startswith(OFFLINE_ONLY_PREFIXES) and mod not in OFFLINE_PREFIX_ALLOWLIST
+        if offline or mod in OFFLINE_OMS_TWINS:
+            violations.append(f"OFFLINE_LEAK_INTO_LIVE: {mod} is reachable from {list(entries)}")
+        tree = _parse_source(root, mod, overrides=overrides)
+        if tree is None:
+            continue
+        reviewed = DYNAMIC_IMPORT_ALLOWLIST.get(mod, {})
+        for lineno, src, _call in _dynamic_import_calls(tree):
+            if src not in reviewed:
+                violations.append(f"UNREVIEWED_DYNAMIC_IMPORT: {mod}:{lineno} {src}")
 
     all_apex = sorted(p.relative_to(root).as_posix() for p in (root / "apex").rglob("*.py"))
     for rel in all_apex:
@@ -178,15 +331,53 @@ def audit_live_lab_boundary(
     return violations
 
 
+def test_required_live_entry_points_exist():
+    missing = [p for p in LIVE_ENTRY_POINTS if not (ROOT / p).is_file()]
+    assert missing == [], f"Live entry points missing from the tree: {missing}"
+
+
 def test_core_live_modules_are_reachable_from_live_entry_points():
     reachable = compute_live_reachable(ROOT)
     missing = [m for m in CORE_LIVE_MODULES if m not in reachable]
     assert missing == [], f"Expected live-path core modules to be reachable: {missing}"
 
 
+def test_parent_package_inits_are_in_the_graph():
+    # `import apex.live.mainnet` executes apex/__init__.py (which imports apex/netfix.py) first.
+    reachable = compute_live_reachable(ROOT)
+    for mod in ("apex/__init__.py", "apex/netfix.py", "apex/live/__init__.py"):
+        assert mod in reachable, mod
+
+
 def test_repo_live_lab_boundary_has_zero_violations():
     violations = audit_live_lab_boundary(ROOT)
     assert violations == [], "Live/Lab boundary violations:\n" + "\n".join(violations)
+
+
+def test_reviewed_allowlists_have_no_stale_entries():
+    for rel in OFFLINE_PREFIX_ALLOWLIST:
+        assert (ROOT / rel).is_file(), f"stale OFFLINE_PREFIX_ALLOWLIST entry: {rel}"
+    for rel, calls in DYNAMIC_IMPORT_ALLOWLIST.items():
+        tree = _parse_source(ROOT, rel)
+        assert tree is not None, f"stale DYNAMIC_IMPORT_ALLOWLIST module: {rel}"
+        present = {src for _l, src, _c in _dynamic_import_calls(tree)}
+        assert set(calls) <= present, f"{rel}: allowlisted call(s) no longer present: {set(calls) - present}"
+        for extra in (t for targets in calls.values() for t in targets):
+            assert (ROOT / extra).is_file(), f"{rel}: declared dynamic target missing: {extra}"
+
+
+def test_throne_dynamic_targets_match_its_strategies_map():
+    tree = _parse_source(ROOT, "apex/throne_test.py")
+    assert tree is not None
+    strategies = next(
+        ast.literal_eval(s.value)
+        for s in tree.body
+        if isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "STRATEGIES" for t in s.targets)
+    )
+    derived = sorted(f"apex/throne/strategies/{mod}.py" for mod, _cls in strategies.values())
+    assert derived == sorted(THRONE_DYNAMIC_TARGETS)
+    reachable = compute_live_reachable(ROOT)
+    assert set(THRONE_DYNAMIC_TARGETS) <= reachable  # declared targets are followed, not hidden
 
 
 def test_mutation_catches_unreachable_module_claiming_live():
@@ -212,3 +403,54 @@ def test_mutation_catches_live_module_claiming_paper_or_importing_offline():
         overrides={"apex/live/order_gate.py": "import apex.ops_reconcile\n"},
     )
     assert any(v.startswith("OFFLINE_LEAK_INTO_LIVE: apex/ops_reconcile.py") for v in v2), v2
+
+
+def test_mutation_catches_unallowlisted_alpha_sleeve():
+    others = sorted(
+        p.relative_to(ROOT).as_posix()
+        for p in (ROOT / "apex" / "alpha").glob("*.py")
+        if p.relative_to(ROOT).as_posix() not in OFFLINE_PREFIX_ALLOWLIST
+    )
+    assert others, "Expected offline alpha modules outside the sleeve allowlist"
+    mod = others[0][:-3].replace("/", ".")
+    v = audit_live_lab_boundary(ROOT, overrides={"apex/live/order_gate.py": f"import {mod}\n"})
+    assert any(x.startswith(f"OFFLINE_LEAK_INTO_LIVE: {others[0]}") for x in v), v
+
+
+def test_mutation_catches_script_entry_point_leak():
+    # scripts/fund_tick.py is not a package; its absolute apex imports must still be followed.
+    v = audit_live_lab_boundary(ROOT, overrides={"scripts/fund_tick.py": "from apex import ops_reconcile\n"})
+    assert any(x.startswith("OFFLINE_LEAK_INTO_LIVE: apex/ops_reconcile.py") for x in v), v
+
+
+def test_optional_entry_point_is_followed_when_present():
+    reach = compute_live_reachable(ROOT, overrides={"scripts/run_master_all_stacks.py": "import apex.ops_reconcile\n"})
+    assert "apex/ops_reconcile.py" in reach
+    assert set(live_entry_points(ROOT)) >= set(LIVE_ENTRY_POINTS)
+
+
+def test_mutation_catches_dynamic_imports_in_live_modules():
+    # Literal target: flagged as unreviewed AND followed, so the offline leak is also caught.
+    v1 = audit_live_lab_boundary(
+        ROOT,
+        overrides={"apex/live/order_gate.py": "import importlib\nm = importlib.import_module('apex.ops_reconcile')\n"},
+    )
+    assert any(x.startswith("UNREVIEWED_DYNAMIC_IMPORT: apex/live/order_gate.py:2") for x in v1), v1
+    assert any(x.startswith("OFFLINE_LEAK_INTO_LIVE: apex/ops_reconcile.py") for x in v1), v1
+
+    # Computed target, aliased function, __import__ and runpy are all caught.
+    for src in (
+        "from importlib import import_module as im\nname = 'x'\nm = im('apex.' + name)\n",
+        "m = __import__(NAME)\n",
+        "import runpy\nrunpy.run_module(NAME)\n",
+        "import importlib.util as u\ns = u.spec_from_file_location('m', PATH)\n",
+    ):
+        v = audit_live_lab_boundary(ROOT, overrides={"apex/live/order_gate.py": src})
+        assert any(x.startswith("UNREVIEWED_DYNAMIC_IMPORT: apex/live/order_gate.py") for x in v), (src, v)
+
+    # Editing a reviewed call's text makes it unreviewed again.
+    v3 = audit_live_lab_boundary(
+        ROOT,
+        overrides={"apex/fund/ledger_verify.py": "import importlib.util\nspec = importlib.util.find_spec('apex.strategies')\n"},
+    )
+    assert any(x.startswith("UNREVIEWED_DYNAMIC_IMPORT: apex/fund/ledger_verify.py") for x in v3), v3
