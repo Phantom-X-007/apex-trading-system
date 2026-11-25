@@ -3888,7 +3888,8 @@
       // Left Hero: REAL LIVE NOW
       const acctReady = acct && acct.ok === true;
       const acctEq = acctReady ? fmtM(acct.equity, false) : "Ready to Plug In";
-      const acctPnl = acctReady ? fmtM(acct.pnl, true) : ("$5,000 cap · Click Plug In Live Account");
+      const capNum = toNum(sec.mainnet_cap_usd, NaN);
+      const acctPnl = acctReady ? fmtM(acct.pnl, true) : ((isFiniteNum(capNum) ? fmtUsd(capNum, { decimals: 0 }) + " cap · " : "") + "Click Plug In Live Account");
       const acctPnlCls = acctReady ? (toNum(acct.pnl, 0) >= 0 ? "up" : "down") : "muted";
       const blockDisp = toNum(mev.hyperevm_block, 0) > 0 ? ("#" + Number(mev.hyperevm_block).toLocaleString("en-US")) : "Syncing";
 
@@ -4005,7 +4006,7 @@
               '<h2>APEX Live Launch Dashboard</h2>' +
               '<div class="lh-dots">' +
                 dot(sec.lock_sealed && isFiniteNum(toNum(sec.locked_file_count, NaN)) ? ("Tamper Lock: " + String(sec.locked_file_count) + "/" + String(sec.locked_file_count) + " SEALED") : "Lock Pending", sec.lock_sealed && isFiniteNum(toNum(sec.locked_file_count, NaN)) ? "ok" : "amber") +
-                dot(sec.contract_deployed ? "Contract Live" : "Contract Ready (13.5 KB)", sec.contract_deployed ? "ok" : "info") +
+                dot(sec.contract_deployed ? "Contract Live" : sec.contract_compiled ? ("Contract Compiled" + (isFiniteNum(toNum(sec.bytecode_bytes, NaN)) && toNum(sec.bytecode_bytes, 0) > 0 ? " (" + (toNum(sec.bytecode_bytes, 0) / 1000).toFixed(1) + " KB)" : "")) : "Contract Not Compiled", sec.contract_deployed ? "ok" : sec.contract_compiled ? "info" : "amber") +
                 dot(sec.mev_bot_armed ? "MEV Bot Live" : "MEV Dry-Run", sec.mev_bot_armed ? "ok" : "amber") +
                 dot(mainnetArmed ? "Mainnet Live" : "Mainnet Disarmed", mainnetArmed ? "ok" : "amber") +
               '</div>' +
@@ -4045,7 +4046,7 @@
                   '<div class="lh-pulse-row">' +
                     '<div><span>Funding Arb</span><b class="up">+' + esc(fmtUsd(eng.xarb_monthly_est_usd || 0, { decimals: 0 })) + '/mo</b></div>' +
                     '<div><span>HyperLend Watch</span><b>' + esc(fmtUsd(mev.hyperlend_debt_usd || 0, { decimals: 0 })) + '</b></div>' +
-                    '<div><span>Launch Lock</span><b class="up">' + (sec.frozen_bundle_ready ? "Frozen" : "Ready") + '</b></div>' +
+                    '<div><span>Launch Lock</span><b class="' + (sec.frozen_bundle_ready ? "up" : "") + '">' + (sec.frozen_bundle_ready ? "Frozen" : "Not frozen") + '</b></div>' +
                   '</div>' +
                 '</div>' +
               '</div>' +

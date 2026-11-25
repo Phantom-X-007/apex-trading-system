@@ -132,6 +132,8 @@ def test_launch_hub_labels_projections_and_claims_no_kit_without_data():
     assert "Projection · 1,070%/yr" in html and "Projected 12-Mo Total" in html and "$147k (+1,370%)" in html
     assert "Lock Pending" in html and "SEALED" not in html
     assert "pools not verified" in html and "~$0.002" not in html
+    assert "Contract Not Compiled" in html and "13.5 KB" not in html and "Not frozen" in html
+    assert "$5,000 cap" not in html                           # the cap comes from the hub payload, never a constant
 
 
 @needs_node
