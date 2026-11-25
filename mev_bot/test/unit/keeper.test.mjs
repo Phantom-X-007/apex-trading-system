@@ -9,6 +9,7 @@ import { ethers } from "ethers";
 import { hre, executorArtifact, deploy, deployMock, poolStep as rawPoolStep, MAX } from "../helpers.mjs";
 import {
   feePlan, minProfitFloor, findSpreads, findRoute, Breaker, loadConfig, virtualExecutorOverrides, usdToRaw, rawToUsd, v3ArbCall,
+  smallBlockLimit, usdToRawCeil, createKeeper,
 } from "../../keeper_engine.mjs";
 import { msgpackEncode, l1ActionHash, signL1Action, push4Selectors, SUPPORTED_CALLBACKS, TOKENS } from "../../hyperevm_common.mjs";
 import { bigBlocksAction } from "../../hl_big_blocks.mjs";
@@ -101,6 +102,47 @@ describe("circuit breaker", () => {
     assert.equal(b.canBroadcast().ok, true);
     b.record({ status: "TX_TIMEOUT" });
     assert.match(b.canBroadcast().reason, /not mined in time/);
+  });
+});
+
+describe("review H1/H2/M5 regressions", () => {
+  test("the small-block gas limit never rises with a big block in latest (H2)", () => {
+    assert.equal(smallBlockLimit(30_000_000n), 3_000_000n);
+    assert.equal(smallBlockLimit(2_000_000n), 2_000_000n);
+    assert.equal(smallBlockLimit(0n), 3_000_000n);
+    assert.throws(() => loadConfig({ APEX_MAX_TX_GAS: "3000000" }), /APEX_MAX_TX_GAS/);
+  });
+
+  test("gas costs round up, never down (H1 sub-bug)", () => {
+    assert.ok(usdToRawCeil(0.0019, 8, 100_000) >= usdToRaw(0.0019, 8, 100_000));
+    assert.equal(usdToRawCeil(0.0019, 8, 100_000), 2n);
+  });
+
+  test("a trade whose on-chain floor exceeds its simulated profit is never sent (H1)", async () => {
+    const art = executorArtifact();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-keeper-"));
+    const rpc = { call: async () => { throw new Error("no network in this test"); }, batch: async () => [] };
+    const k = createKeeper({ rpc, config: loadConfig({}), artifact: art, mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json") });
+    k.state.armed = true;
+    const gctx = { fees: { ok: true, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n }, blockGasLimit: 3_000_000n, baseFeeWei: 1n };
+    const r = await k.maybeExecute({ gasEstimated: true, fits: true, floorOk: false, minProfit: 3600n, profitRaw: 3550n, netUsd: 0.55 }, gctx);
+    assert.equal(r.status, "SKIP_MIN_PROFIT_EXCEEDS_SIM");
+  });
+
+  test("deleting the HALT file resumes a tripped breaker; a zero daily budget blocks every send (M5)", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-breaker2-"));
+    const halt = path.join(dir, "HALT");
+    const b = new Breaker({ maxConsecutiveReverts: 1, maxDailyGasWei: 10n ** 18n, haltFile: halt, stateFile: path.join(dir, "s.json") });
+    b.record({ status: "TX_REVERTED_ONCHAIN" });
+    assert.equal(b.canBroadcast().ok, false);
+    fs.rmSync(halt);
+    assert.equal(b.canBroadcast().ok, true, "the owner deleted HALT: resume without a restart");
+    const z = new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: 0n, haltFile: null });
+    assert.match(z.canBroadcast().reason, /ZERO/);
+    const p1 = new Breaker({ maxConsecutiveReverts: 9, maxDailyGasWei: 10n ** 18n, haltFile: null, stateFile: path.join(dir, "g.json") });
+    p1.record({ status: "EXECUTED_PROFIT_CAPTURED", gasWei: 123n });
+    const p2 = new Breaker({ maxConsecutiveReverts: 9, maxDailyGasWei: 10n ** 18n, haltFile: null, stateFile: path.join(dir, "g.json") });
+    assert.equal(p2.dailyGasWei, 123n, "the day's gas survives a restart");
   });
 });
 

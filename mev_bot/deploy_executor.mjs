@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { verifyLaunchLock } from "./verify_launch_lock.mjs";
 import {
-  CHAIN_ID, PUBLIC_RPC, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK,
+  CHAIN_ID, PUBLIC_RPC, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE,
   makeRpc, inspectPool, loadArtifact, sleep, fetchHlMids,
 } from "./hyperevm_common.mjs";
 import { setBigBlocks } from "./hl_big_blocks.mjs";
@@ -53,7 +53,9 @@ export async function preflight({ rpc = makeRpc(RPC_URL), deployer = null, owner
   const lock = verifyLaunchLock({ requireArtifact: true });
   const chainId = Number(BigInt(await rpc.call("eth_chainId", [])));
   const block = await rpc.call("eth_getBlockByNumber", ["latest", false]);
-  const blockGasLimit = block?.gasLimit ? BigInt(block.gasLimit) : SMALL_BLOCK_GAS_FALLBACK;
+  const latestGasLimit = block?.gasLimit ? BigInt(block.gasLimit) : SMALL_BLOCK_GAS_FALLBACK;
+  // "latest" can be a 30M big block; the small-block limit is never taken above SMALL_BLOCK_GAS_FALLBACK.
+  const blockGasLimit = latestGasLimit > 0n && latestGasLimit < SMALL_BLOCK_GAS_FALLBACK ? latestGasLimit : SMALL_BLOCK_GAS_FALLBACK;
   const gasPriceWei = BigInt(await rpc.call("eth_gasPrice", []));
 
   const pools = [];
@@ -64,7 +66,9 @@ export async function preflight({ rpc = makeRpc(RPC_URL), deployer = null, owner
   const hyperlendOk = hlPool.toLowerCase() === HYPERLEND.pool.toLowerCase();
 
   const whitelist = [HYPERLEND.pool, ...pools.filter((p) => p.ok).map((p) => p.address)];
-  const morpho = addrOrNull(process.env.APEX_MORPHO_ADDRESS);
+  const morphoRaw = String(process.env.APEX_MORPHO_ADDRESS ?? "").trim();
+  const morpho = morphoRaw.toLowerCase() === "none" ? null : morphoRaw ? addrOrNull(morphoRaw) : ethers.getAddress(MORPHO_BLUE);
+  const morphoConfigError = morphoRaw && morphoRaw.toLowerCase() !== "none" && !morpho ? `APEX_MORPHO_ADDRESS ${morphoRaw} is not an address` : null;
   let morphoOk = null;
   if (morpho) {
     const code = await rpc.call("eth_getCode", [morpho, "latest"]);
@@ -84,13 +88,15 @@ export async function preflight({ rpc = makeRpc(RPC_URL), deployer = null, owner
       deployGasError = String(err?.message || err).slice(0, 160);
     }
   }
-  const needsBigBlocks = deployGas != null && deployGas > (blockGasLimit * 95n) / 100n;
+  const deployGasLimit = deployGas == null ? null : (deployGas * 115n) / 100n;
+  const needsBigBlocks = deployGasLimit != null && deployGasLimit > (blockGasLimit * 95n) / 100n;
   return {
     asOfUtc: new Date().toISOString(),
     chainId,
     chainOk: chainId === CHAIN_ID,
     blockNumber: Number(BigInt(block?.number || "0x0")),
     blockGasLimit: Number(blockGasLimit),
+    latestBlockGasLimit: Number(latestGasLimit),
     gasPriceGwei: Number(gasPriceWei) / 1e9,
     artifactCompiled: Boolean(artifact),
     deployedBytecodeBytes: artifact?.deployedBytecodeBytes ?? null,
@@ -103,8 +109,10 @@ export async function preflight({ rpc = makeRpc(RPC_URL), deployer = null, owner
     hyperlendOk,
     morpho,
     morphoOk,
+    morphoConfigError,
     whitelist,
     deployGas: deployGas == null ? null : Number(deployGas),
+    deployGasLimit: deployGasLimit == null ? null : Number(deployGasLimit),
     deployGasError,
     needsBigBlocks,
     estDeployCostHype: deployGas == null ? null : Number(deployGas * gasPriceWei) / 1e18,
@@ -130,7 +138,8 @@ async function main() {
   const rawKey = (process.env.APEX_DEPLOYER_KEY || "").trim();
   const normKey = rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`;
   const haveKey = /^0x[0-9a-fA-F]{64}$/.test(normKey);
-  const deployerAddr = haveKey ? new ethers.Wallet(normKey).address : addrOrNull(args[args.indexOf("--deployer") + 1]);
+  const depIdx = args.indexOf("--deployer");
+  const deployerAddr = haveKey ? new ethers.Wallet(normKey).address : depIdx >= 0 ? addrOrNull(args[depIdx + 1]) : null;
   const owner = addrOrNull(process.env.APEX_OWNER_ADDRESS);
   const treasury = addrOrNull(process.env.APEX_TREASURY_ADDRESS);
   const operator = addrOrNull(process.env.APEX_OPERATOR_ADDRESS) || deployerAddr;
@@ -144,6 +153,11 @@ async function main() {
   }
   if (deployerAddr && treasury && treasury.toLowerCase() === deployerAddr.toLowerCase() && process.env.APEX_ALLOW_HOT_OWNER !== "1") {
     roleProblems.push("treasury equals the hot deployer key");
+  }
+  for (const [name, a] of [["owner", owner], ["treasury", treasury]]) {
+    if (a && operator && a.toLowerCase() === operator.toLowerCase() && process.env.APEX_ALLOW_HOT_OWNER !== "1") {
+      roleProblems.push(`${name} equals the hot operator (${operator})`);
+    }
   }
   let hypeUsd = null;
   try {
@@ -195,6 +209,8 @@ async function main() {
   if (!pf.hyperlendOk) blockers.push("HyperLend pool does not match its provider");
   if (pf.deployGas == null) blockers.push("deploy gas could not be estimated");
   if (!haveKey) blockers.push("APEX_DEPLOYER_KEY missing or invalid");
+  if (pf.morphoConfigError) blockers.push(pf.morphoConfigError);
+  if (pf.morpho && pf.morphoOk === false) blockers.push(`Morpho ${pf.morpho} has no bytecode`);
   blockers.push(...roleProblems);
   if (blockers.length) throw new Error(`CONSTITUTIONAL_GUARD: refusing deploy — ${blockers.join("; ")}`);
 
@@ -204,9 +220,17 @@ async function main() {
   const bal = Number(ethers.formatEther(await provider.getBalance(wallet.address)));
   if (bal < MIN_DEPLOYER_HYPE) throw new Error(`Insufficient gas in ${wallet.address}: ${bal.toFixed(6)} HYPE (need >= ${MIN_DEPLOYER_HYPE}).`);
 
+  const capWei = ethers.parseUnits(Number(process.env.APEX_MAX_GAS_GWEI || "2").toFixed(9), "gwei");
+  const fee = await provider.getFeeData();
+  const baseNow = (await provider.getBlock("latest"))?.baseFeePerGas ?? fee.gasPrice ?? 0n;
+  if (baseNow > capWei) throw new Error(`base fee ${baseNow} wei is above APEX_MAX_GAS_GWEI; not deploying now`);
+  const maxFeePerGas = fee.maxFeePerGas && fee.maxFeePerGas < capWei ? fee.maxFeePerGas : capWei;
+  const maxPriorityFeePerGas = fee.maxPriorityFeePerGas && fee.maxPriorityFeePerGas < maxFeePerGas ? fee.maxPriorityFeePerGas : 0n;
+
   let bigOn = false;
   let receipt = null;
   let deployedAddress = null;
+  let txPending = false;
   try {
     if (pf.needsBigBlocks) {
       console.log("[LIVE DEPLOY] switching the deployer to big blocks for the deployment...");
@@ -215,24 +239,28 @@ async function main() {
       await sleep(5000);
     }
     const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, wallet);
-    const fee = await provider.getFeeData();
     const contract = await factory.deploy(owner, operator, treasury, pf.whitelist, {
-      gasLimit: (BigInt(pf.deployGas) * 115n) / 100n,
-      maxFeePerGas: fee.maxFeePerGas ?? undefined,
-      maxPriorityFeePerGas: fee.maxPriorityFeePerGas ?? undefined,
+      gasLimit: BigInt(pf.deployGasLimit),
+      maxFeePerGas,
+      maxPriorityFeePerGas,
     });
     const tx = contract.deploymentTransaction();
+    txPending = true;
     deployedAddress = await contract.getAddress();
     console.log(`[LIVE DEPLOY] tx ${tx.hash} -> ${deployedAddress}; waiting up to ${DEPLOY_WAIT_MS / 1000}s for a ${pf.needsBigBlocks ? "big" : "small"} block...`);
     receipt = await provider.waitForTransaction(tx.hash, 1, DEPLOY_WAIT_MS);
+    if (receipt) txPending = false;
     if (!receipt || receipt.status !== 1) throw new Error(`deployment not confirmed (status ${receipt?.status ?? "timeout"}); tx ${tx.hash}`);
   } finally {
-    if (bigOn) {
+    if (bigOn && txPending) {
+      console.error("[LIVE DEPLOY] the deployment may still be pending: big blocks LEFT ON so it can land. When it is mined (or dropped), run:");
+      console.error("  APEX_DEPLOY_ARMED=1 node mev_bot/hl_big_blocks.mjs --off --broadcast");
+    } else if (bigOn) {
       try {
         await setBigBlocks(wallet, false, { broadcast: true });
         console.log("[LIVE DEPLOY] big blocks switched off: the operator's trades use fast small blocks again.");
       } catch (err) {
-        console.error(`[LIVE DEPLOY] WARNING: could not switch big blocks off (${err?.message}). Run: APEX_DEPLOY_ARMED=1 npm run big-blocks:off`);
+        console.error(`[LIVE DEPLOY] WARNING: could not switch big blocks off (${err?.message}). Run: APEX_DEPLOY_ARMED=1 node mev_bot/hl_big_blocks.mjs --off --broadcast`);
       }
     }
   }
@@ -270,6 +298,9 @@ async function main() {
   console.log(Object.values(verified).every(Boolean) ? "DEPLOY VERIFIED — ApexAtomicFlashExecutor v2 LIVE ON HYPEREVM" : "DEPLOYED BUT VERIFICATION FAILED — DO NOT ARM");
   console.log("================================================================================");
   console.log(JSON.stringify(verified));
+  if (!Object.values(verified).every(Boolean)) {
+    throw new Error(`post-deploy verification failed at ${deployedAddress}: do not arm; see state/paper/mev_bot/deployed_executor.json`);
+  }
   console.log(`\nAdd to mev_bot/.env:\n  APEX_EXECUTOR_ADDRESS=${deployedAddress}`);
 }
 

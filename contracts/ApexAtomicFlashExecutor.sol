@@ -16,7 +16,9 @@ pragma solidity ^0.8.24;
  *   I1  profit token balance >= before + minProfit, with minProfit > 0
  *   I2  no other token the plan touches (step tokens, collateral) ends below its starting balance
  *   I3  callbacks are accepted only from the exact lender/pool this call invoked, only for the callback kind it
- *       expects, and only with byte-identical data (keccak256 match); a callback can run at most once
+ *       expects, and only with byte-identical data (keccak256 match); a callback can run at most once; a
+ *       lender callback must name exactly the asset and amount this call requested, and every approval granted to a
+ *       lender is reset to zero before the transaction ends
  *   I4  a swap-step callback pays only the step's own input token and never more than the step's input amount
  *   I5  swap steps form a chain: first tokenIn = start asset, each tokenIn = previous tokenOut, last tokenOut = end asset
  *
@@ -131,6 +133,7 @@ contract ApexAtomicFlashExecutor {
     error UnknownFlashKind(uint8 kind);
     error SafeTransferFailed(address token);
     error NativeTransferFailed();
+    error BadAmount();
 
     // ---------------------------------------------------------------------------------------------------------
     // Events
@@ -335,9 +338,10 @@ contract ApexAtomicFlashExecutor {
         (address[] memory toks, uint256[] memory before) = _snapshot(plan.steps, asset, address(0));
 
         bytes memory data = abi.encode(PURPOSE_ARB, abi.encode(asset, plan));
-        _setCtx(Ctx(CTX_MORPHO_FLASH, morpho, keccak256(data), address(0), 0));
+        _setCtx(Ctx(CTX_MORPHO_FLASH, morpho, keccak256(data), asset, amount));
         IMorphoBlue(morpho).flashLoan(asset, amount, data);
         _clearCtx();
+        _safeApprove(asset, morpho, 0);
 
         _settle("MORPHO_FLASH_ARB", asset, amount, plan.minProfit, toks, before);
     }
@@ -357,9 +361,10 @@ contract ApexAtomicFlashExecutor {
         (address[] memory toks, uint256[] memory before) = _snapshot(plan.steps, asset, address(0));
 
         bytes memory data = abi.encode(PURPOSE_ARB, abi.encode(asset, plan));
-        _setCtx(Ctx(CTX_AAVE_FLASH, aavePool, keccak256(data), address(0), 0));
+        _setCtx(Ctx(CTX_AAVE_FLASH, aavePool, keccak256(data), asset, amount));
         IAaveV3Pool(aavePool).flashLoanSimple(address(this), asset, amount, data, 0);
         _clearCtx();
+        _safeApprove(asset, aavePool, 0);
 
         _settle("AAVE_FLASH_ARB", asset, amount, plan.minProfit, toks, before);
     }
@@ -380,15 +385,16 @@ contract ApexAtomicFlashExecutor {
 
         bytes memory data = abi.encode(PURPOSE_AAVE_LIQ, abi.encode(plan));
         if (plan.flashKind == FLASH_MORPHO) {
-            _setCtx(Ctx(CTX_MORPHO_FLASH, plan.flashLender, keccak256(data), address(0), 0));
+            _setCtx(Ctx(CTX_MORPHO_FLASH, plan.flashLender, keccak256(data), plan.debtAsset, plan.debtToCover));
             IMorphoBlue(plan.flashLender).flashLoan(plan.debtAsset, plan.debtToCover, data);
         } else if (plan.flashKind == FLASH_AAVE) {
-            _setCtx(Ctx(CTX_AAVE_FLASH, plan.flashLender, keccak256(data), address(0), 0));
+            _setCtx(Ctx(CTX_AAVE_FLASH, plan.flashLender, keccak256(data), plan.debtAsset, plan.debtToCover));
             IAaveV3Pool(plan.flashLender).flashLoanSimple(address(this), plan.debtAsset, plan.debtToCover, data, 0);
         } else {
             revert UnknownFlashKind(plan.flashKind);
         }
         _clearCtx();
+        _safeApprove(plan.debtAsset, plan.flashLender, 0);
 
         _settle("AAVE_LIQUIDATION", plan.debtAsset, plan.debtToCover, plan.minProfit, toks, before);
     }
@@ -408,6 +414,7 @@ contract ApexAtomicFlashExecutor {
     ) external onlyExecutor whenNotPaused nonReentrant {
         _requireWhitelisted(pool);
         _requireMinProfit(plan.minProfit);
+        if (amountOut == 0 || amountOut > uint256(type(int256).max)) revert BadAmount();
         _requireChain(plan.steps, borrowToken, repayToken);
         (address[] memory toks, uint256[] memory before) = _snapshot(plan.steps, repayToken, borrowToken);
 
@@ -445,11 +452,12 @@ contract ApexAtomicFlashExecutor {
 
         uint256 colBefore = IERC20Minimal(marketParams.collateralToken).balanceOf(address(this));
         bytes memory data = abi.encode(marketParams.collateralToken, marketParams.loanToken, colBefore, plan);
-        _setCtx(Ctx(CTX_MORPHO_LIQ, morpho, keccak256(data), address(0), 0));
-        IMorphoBlue(morpho).liquidate(marketParams, borrower, seizedAssets, repaidShares, data);
+        _setCtx(Ctx(CTX_MORPHO_LIQ, morpho, keccak256(data), marketParams.loanToken, 0));
+        (, uint256 repaidAssets) = IMorphoBlue(morpho).liquidate(marketParams, borrower, seizedAssets, repaidShares, data);
         _clearCtx();
+        _safeApprove(marketParams.loanToken, morpho, 0);
 
-        _settle("MORPHO_LIQUIDATION", marketParams.loanToken, 0, plan.minProfit, toks, before);
+        _settle("MORPHO_LIQUIDATION", marketParams.loanToken, repaidAssets, plan.minProfit, toks, before);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -457,8 +465,11 @@ contract ApexAtomicFlashExecutor {
     // ---------------------------------------------------------------------------------------------------------
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
         _enterCallback(CTX_MORPHO_FLASH, data);
+        address expectAsset = _ctxPayToken;
+        if (assets != _ctxMaxPay) revert InvalidCallback(msg.sender);
         (uint8 purpose, bytes memory inner) = abi.decode(data, (uint8, bytes));
         address repayAsset = _runFlashPurpose(purpose, inner, assets);
+        if (repayAsset != expectAsset) revert InvalidCallback(msg.sender);
         _safeApprove(repayAsset, msg.sender, assets);  // Morpho pulls exactly `assets` after this returns
     }
 
@@ -471,8 +482,11 @@ contract ApexAtomicFlashExecutor {
     ) external returns (bool) {
         if (initiator != address(this)) revert InvalidCallback(msg.sender);
         _enterCallback(CTX_AAVE_FLASH, params);
+        // A rogue or upgraded lender cannot obtain an approval on any other token, or for another amount.
+        if (asset != _ctxPayToken || amount != _ctxMaxPay) revert InvalidCallback(msg.sender);
         (uint8 purpose, bytes memory inner) = abi.decode(params, (uint8, bytes));
-        _runFlashPurpose(purpose, inner, amount);
+        address repayAsset = _runFlashPurpose(purpose, inner, amount);
+        if (repayAsset != asset) revert InvalidCallback(msg.sender);
         _safeApprove(asset, msg.sender, amount + premium);  // the pool pulls amount + premium after this returns
         return true;
     }
@@ -481,6 +495,7 @@ contract ApexAtomicFlashExecutor {
         _enterCallback(CTX_MORPHO_LIQ, data);
         (address collateral, address loanToken, uint256 colBefore, ArbPlan memory plan) =
             abi.decode(data, (address, address, uint256, ArbPlan));
+        if (loanToken != _ctxPayToken) revert InvalidCallback(msg.sender);
         uint256 colNow = IERC20Minimal(collateral).balanceOf(address(this));
         if (colNow <= colBefore) revert NothingSeized();
         _executeSteps(plan.steps, colNow - colBefore);
@@ -534,7 +549,7 @@ contract ApexAtomicFlashExecutor {
         uint256 owed = amount0Delta > 0 ? uint256(amount0Delta) : uint256(amount1Delta);
         uint8 kind = _ctxKind;
         if (kind == CTX_STEP_SWAP) {
-            if (msg.sender != _ctxCaller) revert InvalidCallback(msg.sender);
+            if (msg.sender != _ctxCaller || data.length != 0) revert InvalidCallback(msg.sender);
             uint256 maxPay = _ctxMaxPay;
             if (owed > maxPay) revert OverPayRequested(owed, maxPay);
             _ctxKind = CTX_BUSY;                     // one callback per step swap
@@ -560,6 +575,7 @@ contract ApexAtomicFlashExecutor {
             uint256 outBefore = IERC20Minimal(st.tokenOut).balanceOf(address(this));
 
             if (st.kind == STEP_V3_POOL || st.kind == STEP_ALGEBRA_POOL) {
+                if (amt > uint256(type(int256).max)) revert BadAmount();
                 Ctx memory saved = _getCtx();
                 _setCtx(Ctx(CTX_STEP_SWAP, st.target, bytes32(0), st.tokenIn, amt));
                 uint160 lim = st.sqrtPriceLimitX96 != 0
@@ -703,9 +719,11 @@ contract ApexAtomicFlashExecutor {
         (bool ok, bytes memory data) = token.call(abi.encodeWithSelector(IERC20Minimal.approve.selector, spender, value));
         if (ok && (data.length == 0 || abi.decode(data, (bool))) && token.code.length > 0) return;
         // USDT-style tokens: approve to zero first, then to the value.
-        (bool ok0, ) = token.call(abi.encodeWithSelector(IERC20Minimal.approve.selector, spender, 0));
+        (bool ok0, bytes memory data0) = token.call(abi.encodeWithSelector(IERC20Minimal.approve.selector, spender, 0));
+        if (!ok0 || (data0.length > 0 && !abi.decode(data0, (bool))) || token.code.length == 0) revert SafeTransferFailed(token);
+        if (value == 0) return;
         (bool ok1, bytes memory data1) = token.call(abi.encodeWithSelector(IERC20Minimal.approve.selector, spender, value));
-        if (!ok0 || !ok1 || (data1.length > 0 && !abi.decode(data1, (bool))) || token.code.length == 0) {
+        if (!ok1 || (data1.length > 0 && !abi.decode(data1, (bool)))) {
             revert SafeTransferFailed(token);
         }
     }

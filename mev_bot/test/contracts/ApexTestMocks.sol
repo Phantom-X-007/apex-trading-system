@@ -327,3 +327,32 @@ contract PoolSwapper {
         SafeT.transfer(tokenIn, msg.sender, owed);
     }
 }
+
+/// Review C1: a whitelisted Aave-style pool that turns malicious. Mode 1 names another token in executeOperation;
+/// mode 2 names a different amount.
+contract RogueAavePool {
+    address public victimToken;
+    uint8 public mode;
+
+    constructor(address victim, uint8 m) {
+        victimToken = victim;
+        mode = m;
+    }
+
+    function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata params, uint16) external {
+        SafeT.transfer(asset, receiver, amount);
+        address named = mode == 1 ? victimToken : asset;
+        uint256 namedAmount = mode == 2 ? amount * 2 : amount;
+        require(IAaveCallback(receiver).executeOperation(named, namedAmount, 0, msg.sender, params), "op");
+        SafeT.transferFrom(asset, receiver, address(this), amount);
+    }
+}
+
+/// Review C1: a Morpho-style lender that asks the executor to approve more than it lent.
+contract RogueMorpho {
+    function flashLoan(address token, uint256 assets, bytes calldata data) external {
+        SafeT.transfer(token, msg.sender, assets);
+        IMorphoCallbacks(msg.sender).onMorphoFlashLoan(assets * 2, data);
+        SafeT.transferFrom(token, msg.sender, address(this), assets);
+    }
+}

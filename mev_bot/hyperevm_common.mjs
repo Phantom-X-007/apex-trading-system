@@ -28,6 +28,11 @@ export const HYPERLEND = {
   pool: "0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b",
   addressesProvider: "0x72c98246a98bfe64022a3190e7710e157497170c",
 };
+// Morpho Blue singleton on HyperEVM, verified 2026-11-25: returned by morpho() of the Felix USDT0 vault adapter
+// 0x8A1B391b05A3B558234992cf76269Cc10bBF73B9; 15,582 bytes of code; flashLoan and liquidate selectors present;
+// flash loans are fee-free. Idle balances then: ~457k WHYPE, 45.6 UBTC, 37.3 UETH, ~1.82M USDT0.
+export const MORPHO_BLUE = "0x68e37dE8d93d3496ae143F2E900490f6280C57cD";
+export const USDT0 = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb";
 export const FACTORIES = {
   projectx: { address: "0xff7b3e8c00e57ea31477c32a5b52a58eea47b072", kind: "univ3" },
   hyperswap: { address: "0xb1c0fa0b789320044a6f623cfe5ebda9562602e3", kind: "univ3" },
@@ -120,7 +125,7 @@ export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-
     if (batchOk && reqs.length > 1) {
       const body = reqs.map(([m, p]) => ({ jsonrpc: "2.0", id: id++, method: m, params: p }));
       try {
-        const out = await post(body);
+        const out = await post(body);              // a thrown network error propagates (batching stays on)
         if (Array.isArray(out)) {
           const byId = new Map(out.map((r) => [r.id, r]));
           return body.map((b) => {
@@ -128,9 +133,9 @@ export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-
             return r && !r.error ? { ok: true, result: r.result } : { ok: false, error: r?.error || { message: "missing" } };
           });
         }
-        batchOk = false;
+        batchOk = false;                           // endpoint answered a batch with a single object: no batching
       } catch {
-        batchOk = false;
+        // transient failure: fall back to single calls for this round only
       }
     }
     const results = [];
@@ -221,6 +226,7 @@ export async function inspectPool(rpc, pool) {
   const isAlgebra = callbacks[0] === "algebraSwapCallback";
 
   const expectFactory = FACTORIES[pool.dex];
+  if (!expectFactory) reasons.push(`unknown dex ${pool.dex}: no factory to verify against`);
   if (expectFactory && factory && factory.toLowerCase() !== expectFactory.address.toLowerCase()) {
     reasons.push(`factory ${factory} is not the expected ${pool.dex} factory`);
   }
@@ -277,6 +283,19 @@ export function loadArtifact() {
   const a = JSON.parse(fs.readFileSync(ARTIFACT_PATH, "utf-8"));
   if (!Array.isArray(a.abi) || typeof a.bytecode !== "string" || typeof a.deployedBytecode !== "string") return null;
   return a;
+}
+
+/** The revert payload (0x...) inside any RPC / ethers error shape, or null. */
+export function revertDataOf(err) {
+  let e = err;
+  for (let i = 0; i < 6 && e; i++) {
+    for (const d of [e.data, e?.data?.data, e?.info?.error?.data, e?.error?.data]) {
+      if (typeof d === "string" && /^0x[0-9a-fA-F]{8,}$/.test(d)) return d;
+    }
+    e = e.error || e.info?.error || e.cause;
+  }
+  const m = String(err?.message || "").match(/0x[0-9a-fA-F]{8,}/);
+  return m ? m[0] : null;
 }
 
 /** Decode an executor revert (custom errors) from an ethers error. */

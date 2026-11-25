@@ -19,8 +19,9 @@
     "watch:hyperevm:once": "node hyperevm_ws_keeper.mjs --once",
     "watch:solana": "node solana_jito_fast_watcher.mjs --interval-ms 1500",
     "watch:solana:once": "node solana_jito_fast_watcher.mjs --once",
-    "test": "node --test test/",
-    "test:fork": "APEX_FORK_TESTS=1 node --test test/"
+    "test": "node --test \"test/unit/*.test.mjs\"",
+    "test:fork": "node --test --test-timeout=1700000 \"test/fork/*.test.mjs\"",
+    "test:live": "node --test --test-timeout=900000 \"test/live/*.test.mjs\""
   },
   "dependencies": {
     "dotenv": "16.6.1",

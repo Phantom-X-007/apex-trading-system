@@ -384,6 +384,46 @@ describe("adversarial: callbacks, pools and routers", () => {
   });
 });
 
+describe("review C1/M1 regressions", () => {
+  test("a rogue lender naming another token, or another amount, in executeOperation is refused", async () => {
+    const C = await deployMock(lp, "MockERC20", ["Idle", "IDL", 6]);
+    await (await C.mint(ex.target, 1_000_000_000n)).wait();
+    for (const mode of [1, 2]) {
+      const rogue = await deployMock(lp, "RogueAavePool", [C.target, mode]);
+      await (await A.mint(rogue.target, 10n ** 24n)).wait();
+      await (await ex.connect(owner).setWhitelisted(rogue.target, true)).wait();
+      await expectCustomError(ex.connect(operator).executeAaveFlashArb(rogue.target, A.target, FLASH, arbPlan(1n, cycleSteps())), I, "InvalidCallback");
+      assert.equal(await C.allowance(ex.target, rogue.target), 0n);
+    }
+    assert.equal(await C.balanceOf(ex.target), 1_000_000_000n, "idle token untouched");
+  });
+
+  test("a rogue Morpho asking to approve more than it lent is refused", async () => {
+    const rogue = await deployMock(lp, "RogueMorpho");
+    await (await A.mint(rogue.target, 10n ** 24n)).wait();
+    await (await ex.connect(owner).setWhitelisted(rogue.target, true)).wait();
+    await expectCustomError(ex.connect(operator).executeMorphoFlashArb(rogue.target, A.target, FLASH, arbPlan(1n, cycleSteps())), I, "InvalidCallback");
+  });
+
+  test("no approval to any lender survives a trade (paths A, B, C)", async () => {
+    await (await ex.connect(operator).executeMorphoFlashArb(morpho.target, A.target, FLASH, arbPlan(1n, cycleSteps()))).wait();
+    await (await ex.connect(operator).executeAaveFlashArb(aave.target, A.target, FLASH, arbPlan(1n, cycleSteps()))).wait();
+    await (await aave.setLiq(42000n, MAX)).wait();
+    await (await ex.connect(operator).executeAaveLiquidation({
+      flashKind: FLASH_MORPHO, flashLender: morpho.target, aavePool: aave.target, collateralAsset: B.target, debtAsset: A.target,
+      borrower: "0x0000000000000000000000000000000000000001", debtToCover: FLASH, minProfit: 1n,
+      swapBackSteps: [poolStep(pool1.target, B.target, A.target, false)],
+    })).wait();
+    for (const spender of [morpho.target, aave.target]) assert.equal(await A.allowance(ex.target, spender), 0n);
+  });
+
+  test("flash-swap amounts outside (0, int256 max] are refused", async () => {
+    const steps = [poolStep(pool2.target, A.target, B.target, true)];
+    await expectCustomError(ex.connect(operator).executeV3FlashArb(pool1.target, false, 0n, A.target, B.target, arbPlan(1n, steps)), I, "BadAmount");
+    await expectCustomError(ex.connect(operator).executeV3FlashArb(pool1.target, false, 2n ** 255n, A.target, B.target, arbPlan(1n, steps)), I, "BadAmount");
+  });
+});
+
 describe("tokens", () => {
   test("USDT-style token (no return value, approve-from-zero) works as the flash asset", async () => {
     const pU1 = await deployMock(lp, "MockV3Pool", [U.target, B.target, 1_000_000_000_000_000_000n, 3000, 0]);

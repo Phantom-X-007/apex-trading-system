@@ -57,7 +57,8 @@ function main() {
   let tarCreated = false;
   let tarSha256 = null;
   try {
-    execFileSync("tar", ["-czf", tarPath, "-C", releaseBase, "apex-mev-launch-v2"], { stdio: "pipe" });
+    // relative paths from releaseBase: GNU tar reads "C:\..." as a remote host
+    execFileSync("tar", ["-czf", path.basename(tarPath), "apex-mev-launch-v2"], { stdio: "pipe", cwd: releaseBase });
     tarCreated = fs.existsSync(tarPath);
     if (tarCreated) {
       tarSha256 = crypto.createHash("sha256").update(fs.readFileSync(tarPath)).digest("hex");

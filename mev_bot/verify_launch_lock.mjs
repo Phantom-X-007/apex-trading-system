@@ -104,6 +104,11 @@ export function verifyLaunchLock({ lockPath = LOCK_PATH, requireArtifact = false
   if (entries.length === 0) {
     errors.push("Launch lock manifest contains zero files.");
   }
+  if (manifest.schema !== "APEX_MEV_LAUNCH_LOCK_V2") errors.push(`SCHEMA: ${manifest.schema} is not APEX_MEV_LAUNCH_LOCK_V2 (reseal)`);
+  const sealed = new Set(Object.keys(expectedFiles));
+  for (const rel of SEALED_FILES) if (!sealed.has(rel)) errors.push(`NOT_SEALED: ${rel}`);
+  for (const rel of sealed) if (!SEALED_FILES.includes(rel)) errors.push(`UNKNOWN_SEALED_FILE: ${rel}`);
+  if (!manifest.expectedBytecodeSha256) errors.push("NO_BYTECODE_HASH in the manifest");
 
   for (const [rel, expectedHash] of entries) {
     const abs = path.join(ROOT, rel);
