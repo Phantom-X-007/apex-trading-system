@@ -1,21 +1,29 @@
-# APEX CI workflow — fast PR feedback gate + parallel full regression suite.
-# Preserves Python 3.13 + exact requirements.lock pins, read-only permissions, no secrets, and offline fixtures.
-# A new push to the same PR cancels superseded runs automatically.
+# APEX CI workflow — fast PR feedback gate + nightly full offline suite.
+# Preserves Python 3.13 + exact requirements.lock pins, read-only permissions on fast-gate,
+# no secrets, and offline fixtures. A new push to the same PR cancels superseded PR runs only;
+# push and nightly runs on the default branch are never cancelled by each other.
 name: tests
 
 on:
   pull_request:
     branches: [feat/agent-desk]
+    # labeled/unlabeled: adding or removing `lane-b` starts a fresh run with the current labels
+    # ("Re-run" replays the original event payload, so it keeps the label list it started with).
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
   push:
     branches: [feat/agent-desk]
+  schedule:
+    - cron: "0 18 * * *"   # nightly full offline research suite (non-blocking on PRs; opens issue on red)
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # feat/agent-desk is the default branch, so push and schedule share github.ref: keying on the
+  # event name stops a merge from cancelling the 60-minute nightly (a cancelled run skips failure()).
+  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
@@ -34,6 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2   # v10.3.3
         with:
@@ -46,8 +55,26 @@ jobs:
           uv venv --python 3.13 .venv
           uv pip install --python .venv/bin/python -r requirements.lock
 
+      - name: Two-Lane PR path guard (Lane A vs Lane B separation)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          .venv/bin/python -B -u scripts/check_lane_guard.py \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --require-lane-b-label
+
       - name: Static security audit (7/7 PASS)
         run: .venv/bin/python -B -u -m apex.security_audit --root .
+
+      - name: Launch-kit cryptographic integrity lock
+        run: |
+          if [ -d mev_bot ]; then
+            node mev_bot/verify_launch_lock.mjs
+          else
+            echo "mev_bot/ not yet on branch; skipping until sealed MEV kit PR lands."
+          fi
 
       - name: JavaScript syntax check (sw.js + v2/*.js)
         shell: bash
@@ -64,20 +91,32 @@ jobs:
           done
           echo "Checked ${#js_files[@]} JavaScript files cleanly."
 
-      - name: Targeted live-path + UI test suite
+      - name: Targeted live-path, reachability, lane-guard, risk & UI test suite
         run: |
           .venv/bin/python -B -u -m pytest -q -p no:cacheprovider \
+            tests/test_lane_guard.py \
+            tests/test_live_reachability.py \
             tests/test_mainnet.py \
             tests/test_mainnet_e2e.py \
+            tests/test_stress_committee.py \
+            tests/test_app_cache_roles.py \
             tests/test_app_v2.py \
+            tests/test_war_room_viz.py \
+            tests/test_admin_control_plane.py \
+            tests/test_wow_ui_polish.py \
             tests/test_wave20_uncapped_and_v18_ui.py \
+            tests/test_frontier_v20_unified_launch.py \
             tests/test_phone_app.py \
             tests/test_sprint5_audits.py
 
   full-suite:
-    name: Full Test Suite
+    name: Full Offline Research Suite (Nightly / Manual)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
         with:
@@ -113,4 +152,22 @@ jobs:
           else
             echo "Running full pytest suite sequentially (pytest-xdist not installed)..."
             .venv/bin/python -B -u -m pytest -q -p no:cacheprovider
+          fi
+
+      - name: Open or update nightly failure issue (prevent silent rot)
+        if: (failure() || cancelled()) && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TITLE="[Nightly CI] Full Offline Suite Failed"
+          BODY="Scheduled nightly full offline suite failed on commit \`${COMMIT_SHA}\`.\n\n- Run: ${RUN_URL}\n- Branch: \`${GITHUB_REF_NAME}\`\n\nThis issue is maintained automatically so offline research tests cannot rot silently."
+          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${TITLE}\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "${EXISTING}" ]; then
+            gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "$(printf '%b' "${BODY}")"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "$(printf '%b' "${BODY}")" --label "bug"
           fi

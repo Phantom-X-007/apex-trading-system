@@ -1,0 +1,40 @@
+# APEX Code Owners — Launch-Critical Execution, Smart Contracts, Live Money Path & CI
+# Any PR touching these paths requires explicit owner review from @Phantom-X-007.
+
+/contracts/                                     @Phantom-X-007
+/mev_bot/                                       @Phantom-X-007
+/.github/                                       @Phantom-X-007
+/apex/live/                                     @Phantom-X-007
+/apex/desk/execution.py                         @Phantom-X-007
+/apex/risk_guardrails.py                        @Phantom-X-007
+/apex/ratelimit.py                              @Phantom-X-007
+/apex/fsutil.py                                 @Phantom-X-007
+/apex/fund/ledger.py                            @Phantom-X-007
+/apex/fund/ledger_verify.py                     @Phantom-X-007
+/apex/fund/onchain_mev_scanner.py               @Phantom-X-007
+/apex/fund/hyperlend_liquidation_indexer.py     @Phantom-X-007
+/apex/fund/cross_venue_funding_arb_engine.py    @Phantom-X-007
+/apex/fund/solana_jito_bubloo_extractor.py      @Phantom-X-007
+/apex/fund/bubblemap_cluster_alpha.py           @Phantom-X-007
+/apex/fund/max_profit_live_blueprint.py         @Phantom-X-007
+/apex/fund/multi_venue_router.py                @Phantom-X-007
+/apex/fund/live_edge_paper_trader.py            @Phantom-X-007
+/apex/fund/master_all_stacks_executor.py        @Phantom-X-007
+/apex/app/server.py                             @Phantom-X-007
+/apex/app/controls.py                           @Phantom-X-007
+/apex/app/licensing.py                          @Phantom-X-007
+# Lane B gates, registries & protected runners (must cover every Lane B path in
+# scripts/check_lane_guard.py; tests/test_lane_guard.py fails if they drift apart)
+/apex/security_audit.py                         @Phantom-X-007
+/apex/trials.py                                 @Phantom-X-007
+/apex/runner_names.py                           @Phantom-X-007
+/apex/research_jobs.py                          @Phantom-X-007
+/docs/HL_EDGE.md                                @Phantom-X-007
+/scripts/check_lane_guard.py                    @Phantom-X-007
+/scripts/fund_tick.py                           @Phantom-X-007
+/scripts/keepalive.ps1                          @Phantom-X-007
+/scripts/install_all_tasks.ps1                  @Phantom-X-007
+/tests/test_evidence_laneD.py                   @Phantom-X-007
+/tests/test_lane_guard.py                       @Phantom-X-007
+/tests/test_live_reachability.py                @Phantom-X-007
+/tests/test_runner_names.py                     @Phantom-X-007
