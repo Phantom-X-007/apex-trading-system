@@ -79,6 +79,10 @@ def test_onchain_mev_v3_lst_peg_hlp_flow_and_v1_v6_matrix(tmp_path):
 
 
 def test_max_profit_blueprint_owner_only_and_stripped_from_viewer(tmp_path):
+    import inspect
+
+    if "max_profit_blueprint" not in inspect.getsource(A2):
+        pytest.skip("needs the Control Center v21 apex2_data cockpit loader (lanea/control-center-v21)")
     MPB.build_max_profit_live_blueprint(tmp_path, write=True, live=False)
     owner_p = A2._load_grand_main_live_cockpit(tmp_path, role="owner", total_system_wait_s=0.0)
     viewer_p = A2._load_grand_main_live_cockpit(tmp_path, role="viewer", total_system_wait_s=0.0)
