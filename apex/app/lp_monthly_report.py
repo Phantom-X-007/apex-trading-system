@@ -15,6 +15,7 @@ import datetime as dt
 import hashlib
 import html
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -41,6 +42,41 @@ def _fmt_pct(val: Any, signed: bool = True) -> str:
         return f"{abs(n):.2f}%"
     except (TypeError, ValueError):
         return "—"
+
+
+def _num(val: Any) -> Optional[float]:
+    """A finite number from val, or None. Booleans, None, blanks and non-numeric text are not numbers."""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _txt(val: Any) -> str:
+    """CSV cell text for a value that may be absent: absent stays empty, never a placeholder number."""
+    return "" if val is None else str(val)
+
+
+def _row(section: str, item: str, metric: str, value: Any, provenance: str, audit_hash: Any = "") -> Dict[str, Any]:
+    """One accounting row. Provenance and audit hash describe the value's own source, and are empty when the value is absent."""
+    v = _txt(value)
+    present = v != ""
+    return {
+        "section": section,
+        "item": item,
+        "metric": metric,
+        "value": v,
+        "provenance": provenance if present else "",
+        "audit_hash": _txt(audit_hash) if present else "",
+    }
+
+
+def _forward_book(gm: Dict[str, Any]) -> Dict[str, Any]:
+    fpb = gm.get("forward_paper_book")
+    return fpb if isinstance(fpb, dict) and fpb.get("available") is True else {}
 
 
 def _collect_lp_snapshot(root: Path) -> Dict[str, Any]:
@@ -71,110 +107,59 @@ def build_monthly_lp_csv_rows(root: Optional[Path] = None) -> List[Dict[str, Any
     gm = snap["grand_main"]
     vs = gm.get("verified_study") or {}
     ft = gm.get("forward_tick") or {}
-    fpb = gm.get("forward_paper_book") or {}
     ims = gm.get("independent_multi_stack") or {}
     net = ims.get("same_account_netting") or {}
     roi = gm.get("execution_roi_monitor") or {}
     mvr = gm.get("multi_venue_router") or {}
 
+    fwd = _forward_book(gm)
+    sharpe, oos = vs.get("sharpe"), vs.get("oos_sharpe")
     rows: List[Dict[str, Any]] = [
-        {
-            "section": "SUMMARY",
-            "item": "Statement Period",
-            "metric": snap["statement_period"],
-            "value": snap["generated_utc"],
-            "provenance": gm.get("provenance_tier", "PAPER_SHADOW_ONLY"),
-            "audit_hash": snap["statement_sha256"][:16],
-        },
-        {
-            "section": "PERFORMANCE",
-            "item": "Verified Real-PC Model NAV",
-            "metric": "Ending NAV (USD)",
-            "value": str(vs.get("ending_nav_usd") or ft.get("all_exchanges_nav_usd") or ""),
-            "provenance": "REAL_PC_STUDY_NO_MID_FILLS",
-            "audit_hash": str(ft.get("ledger_head_sha16") or ""),
-        },
-        {
-            "section": "PERFORMANCE",
-            "item": "Forward $200k Paper Book NAV",
-            "metric": "Live Paper NAV (USD)",
-            "value": str(fpb.get("nav_usd") or ""),
-            "provenance": "LIVE_FORWARD_ON_DISK_PAPER",
-            "audit_hash": str(ft.get("ledger_head_sha16") or ""),
-        },
-        {
-            "section": "PERFORMANCE",
-            "item": "Verified Annualized Return (CAGR)",
-            "metric": "CAGR (%)",
-            "value": str(vs.get("cagr_pct") or ""),
-            "provenance": "REAL_PC_STUDY",
-            "audit_hash": "",
-        },
-        {
-            "section": "RISK",
-            "item": "Sharpe Ratio / 4-Fold OOS Sharpe",
-            "metric": "Sharpe / OOS",
-            "value": f"{vs.get('sharpe', '')} / {vs.get('oos_sharpe', '')}",
-            "provenance": "PURGED_WALK_FORWARD",
-            "audit_hash": "",
-        },
-        {
-            "section": "RISK",
-            "item": "Maximum Drawdown",
-            "metric": "Max DD (%)",
-            "value": str(vs.get("max_dd_pct") or ""),
-            "provenance": "REAL_PC_STUDY",
-            "audit_hash": "",
-        },
-        {
-            "section": "NETTING",
-            "item": "Same-Account Pre-Execution Netting Compression",
-            "metric": "Crossing Eliminated (%)",
-            "value": str(net.get("netting_compression_pct") or ""),
-            "provenance": "EXACT_DECIMAL_CONSERVATION",
-            "audit_hash": "",
-        },
-        {
-            "section": "NETTING",
-            "item": "Annualized Crossing Friction Saved",
-            "metric": "Savings (bps/yr)",
-            "value": str(net.get("annual_fee_saved_bps") or ""),
-            "provenance": "SAME_ACCOUNT_NETTER",
-            "audit_hash": "",
-        },
-        {
-            "section": "ROI",
-            "item": "Netting Break-Even AUM at $15k/mo License",
-            "metric": "Break-Even AUM (USD)",
-            "value": str((roi.get("license_pricing") or {}).get("netting_breakeven_aum_usd") or ""),
-            "provenance": "EXECUTION_ROI_MONITOR",
-            "audit_hash": "",
-        },
+        _row("SUMMARY", "Statement Period", snap["statement_period"], snap["generated_utc"],
+             str(gm.get("provenance_tier") or "PAPER_SHADOW_ONLY"), snap["statement_sha256"][:16]),
+        # The study's ending NAV only: a missing study value stays empty and is never filled from the forward tick or book.
+        _row("PERFORMANCE", "Simulated Study Ending NAV (paper, real-PC data)", "Ending NAV (USD)", vs.get("ending_nav_usd"),
+             "SIMULATED_STUDY_PAPER_NO_MID_FILLS"),
+        # The forward paper book only when it is on disk; its audit hash is the forward ledger head that book is chained to.
+        _row("PERFORMANCE", "Forward Paper Book NAV", "Paper NAV (USD)", fwd.get("nav_usd"),
+             "LIVE_FORWARD_ON_DISK_PAPER", ft.get("ledger_head_sha16")),
+        _row("PERFORMANCE", "Simulated Study CAGR (paper)", "CAGR (%)", vs.get("cagr_pct"), "SIMULATED_STUDY_PAPER"),
+        _row("RISK", "Sharpe Ratio / 4-Fold OOS Sharpe (simulated study)", "Sharpe / OOS",
+             f"{_txt(sharpe) or '—'} / {_txt(oos) or '—'}" if (sharpe is not None or oos is not None) else None,
+             "SIMULATED_STUDY_PURGED_WALK_FORWARD"),
+        _row("RISK", "Maximum Drawdown (simulated study)", "Max DD (%)", vs.get("max_dd_pct"), "SIMULATED_STUDY_PAPER"),
+        _row("NETTING", "Same-Account Pre-Execution Netting Compression", "Crossing Eliminated (%)",
+             net.get("netting_compression_pct"), "EXACT_DECIMAL_CONSERVATION"),
+        _row("NETTING", "Annualized Crossing Friction Saved", "Savings (bps/yr)", net.get("annual_fee_saved_bps"),
+             "SAME_ACCOUNT_NETTER"),
+        _row("ROI", "Netting Break-Even AUM at $15k/mo License", "Break-Even AUM (USD)",
+             (roi.get("license_pricing") or {}).get("netting_breakeven_aum_usd"), "EXECUTION_ROI_MONITOR"),
     ]
 
     for st in (ims.get("stacks") or []):
         if not isinstance(st, dict):
             continue
-        rows.append({
-            "section": "POD_ATTRIBUTION",
-            "item": f"{st.get('code', '')} {st.get('name', '')}".strip(),
-            "metric": f"Scale {st.get('pm_scale_str', '1.00')}x | SR {st.get('avg_sleeve_sharpe', '')}",
-            "value": str(st.get("scaled_pnl_usd") or st.get("cumulative_pnl_usd") or "0.00"),
-            "provenance": str(st.get("status") or ""),
-            "audit_hash": "",
-        })
+        pnl = st.get("scaled_pnl_usd") if st.get("scaled_pnl_usd") is not None else st.get("cumulative_pnl_usd")
+        rows.append(_row(
+            "POD_ATTRIBUTION",
+            f"{st.get('code', '')} {st.get('name', '')}".strip(),
+            f"Scale {_txt(st.get('pm_scale_str')) or '—'}x | SR {_txt(st.get('avg_sleeve_sharpe')) or '—'}",
+            pnl,
+            str(st.get("status") or "PAPER_SHADOW_ONLY"),
+        ))
 
     for v in (mvr.get("venue_summary") or []):
         if not isinstance(v, dict):
             continue
-        rows.append({
-            "section": "VENUE_ROUTER",
-            "item": str(v.get("venue") or "").upper(),
-            "metric": f"Margin {v.get('margin_util_pct', 0)}% / {v.get('margin_cap_pct', 80)}% cap",
-            "value": str(v.get("planned_notional_usd") or "0.00"),
-            "provenance": "PAPER_SHADOW_DRY_RUN",
-            "audit_hash": str(mvr.get("plan_sha256") or "")[:16],
-        })
+        util, cap = _num(v.get("margin_util_pct")), _num(v.get("margin_cap_pct"))
+        rows.append(_row(
+            "VENUE_ROUTER",
+            str(v.get("venue") or "").upper(),
+            f"Margin {_txt(v.get('margin_util_pct')) if util is not None else '—'}% / {_txt(v.get('margin_cap_pct')) if cap is not None else '—'}% cap",
+            v.get("planned_notional_usd"),
+            "PAPER_SHADOW_DRY_RUN",
+            str(mvr.get("plan_sha256") or "")[:16],
+        ))
 
     return rows
 
@@ -187,7 +172,6 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
     gm = snap["grand_main"]
     vs = gm.get("verified_study") or {}
     ft = gm.get("forward_tick") or {}
-    fpb = gm.get("forward_paper_book") or {}
     ims = gm.get("independent_multi_stack") or {}
     net = ims.get("same_account_netting") or {}
     roi = gm.get("execution_roi_monitor") or {}
@@ -208,10 +192,10 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
             f"<tr>"
             f"<td class='mono accent'>{_esc(st.get('code'))}</td>"
             f"<td><b>{_esc(st.get('name'))}</b><div class='sub'>{_esc(venues)}</div></td>"
-            f"<td class='n'>{_esc(st.get('sleeve_count', 0))}</td>"
+            f"<td class='n'>{_esc(st.get('sleeve_count') if st.get('sleeve_count') is not None else '—')}</td>"
             f"<td class='n'>{_esc(st.get('avg_sleeve_sharpe') if st.get('avg_sleeve_sharpe') is not None else '—')}</td>"
-            f"<td class='n'>{_fmt_usd(st.get('scaled_pnl_usd') or st.get('cumulative_pnl_usd'))}</td>"
-            f"<td class='n'>{_esc(st.get('pm_scale_str', '1.00'))}x</td>"
+            f"<td class='n'>{_fmt_usd(st.get('scaled_pnl_usd') if st.get('scaled_pnl_usd') is not None else st.get('cumulative_pnl_usd'))}</td>"
+            f"<td class='n'>{(_esc(st.get('pm_scale_str')) + 'x') if st.get('pm_scale_str') else '—'}</td>"
             f"<td class='n mono'>{_esc(st.get('status'))}</td>"
             f"</tr>"
         )
@@ -221,8 +205,14 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
         if not isinstance(v, dict):
             continue
         vname = str(v.get("venue") or v.get("label") or "").upper()
-        notional = _fmt_usd(v.get("planned_notional_usd") or v.get("usd_at_100k"))
-        margin = f"{v.get('margin_util_pct', 0):.1f}% / 80%" if v.get("margin_util_pct") is not None else f"{v.get('share_pct', 0):.1f}% slice"
+        notional = _fmt_usd(v.get("planned_notional_usd") if v.get("planned_notional_usd") is not None else v.get("usd_at_100k"))
+        util, cap, share = _num(v.get("margin_util_pct")), _num(v.get("margin_cap_pct")), _num(v.get("share_pct"))
+        if util is not None:
+            margin = f"{util:.1f}% / " + (f"{cap:.0f}%" if cap is not None else "—")
+        elif share is not None:
+            margin = f"{share:.1f}% slice"
+        else:
+            margin = "—"
         fee_flag = "VERIFIED" if v.get("fee_schedule_verified") else "UNVERIFIED (CONSERVATIVE)"
         venue_rows += (
             f"<tr><td><b>{_esc(vname)}</b></td>"
@@ -243,11 +233,24 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
             f"<td class='n'><b>{_esc(tier.get('pure_execution_roi_x'))}x</b></td></tr>"
         )
 
-    nav_disp = _fmt_usd(fpb.get("nav_usd") if fpb.get("available") else (ft.get("all_exchanges_nav_usd") or vs.get("ending_nav_usd")))
+    fwd = _forward_book(gm)
+    # Forward paper NAV comes from the forward paper book only. Without it the KPI says so: a study number is never relabelled.
+    nav_disp = _fmt_usd(fwd.get("nav_usd")) if fwd else "—"
+    if fwd:
+        nav_note_parts = [f"Bar {fwd.get('latest_bar_date') or ft.get('latest_bar_date') or '—'}"]
+        if fwd.get("exact_conservation") is True:
+            nav_note_parts.append("$0.00 residual (exact conservation)")
+        nav_note = " · ".join(nav_note_parts)
+    else:
+        nav_note = "Forward paper book not available"
     cagr_disp = _fmt_pct(vs.get("cagr_pct"))
-    sr_disp = f"{vs.get('sharpe', '—')} / OOS {vs.get('oos_sharpe', '—')}"
-    dd_disp = f"-{_fmt_pct(vs.get('max_dd_pct'), signed=False)}"
-    net_disp = f"-{net.get('netting_compression_pct', 58.1):.1f}%"
+    sr_disp = f"{vs.get('sharpe') if vs.get('sharpe') is not None else '—'} / OOS {vs.get('oos_sharpe') if vs.get('oos_sharpe') is not None else '—'}"
+    dd_n = _num(vs.get("max_dd_pct"))
+    dd_disp = f"-{abs(dd_n):.2f}%" if dd_n is not None else "—"
+    comp = _num(net.get("netting_compression_pct"))
+    net_disp = f"-{comp:.1f}%" if comp is not None else "—"
+    armed = gm.get("mainnet_armed")
+    mainnet_disp = "ARMED" if armed is True else ("DISARMED" if armed is False else "not reported")
 
     return f"""<!doctype html>
 <html lang="en">
@@ -308,16 +311,16 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
     <div class="meta">
       <div>Generated: {gen_utc}</div>
       <div>Provenance: {_esc(gm.get('provenance_tier', 'PAPER_SHADOW_ONLY'))}</div>
-      <div>Mainnet: {'ARMED' if gm.get('mainnet_armed') else 'DISARMED (0 Live Orders)'}</div>
+      <div>Mainnet: {_esc(mainnet_disp)}</div>
       <div style="margin-top:8px"><button class="print-btn" onclick="window.print()">Print / Save PDF</button></div>
     </div>
   </header>
 
   <section class="kpis">
-    <div class="kpi"><div class="lbl">Forward Paper NAV</div><div class="val accent">{nav_disp}</div><div class="note">Bar {_esc(ft.get('latest_bar_date') or '—')} · $0.00 residual</div></div>
-    <div class="kpi"><div class="lbl">Verified Real-PC CAGR</div><div class="val">{cagr_disp}</div><div class="note">{_esc(vs.get('days') or '—')}d no-mid-fill study</div></div>
-    <div class="kpi"><div class="lbl">Sharpe / OOS / Max DD</div><div class="val">{_esc(sr_disp)}</div><div class="note">Max DD {dd_disp} · 7/7 crises</div></div>
-    <div class="kpi"><div class="lbl">Same-Account Netting</div><div class="val up">{net_disp}</div><div class="note">{_esc(net.get('gross_leverage_unnetted', '—'))}x &rarr; {_esc(net.get('net_leverage_market', '—'))}x net</div></div>
+    <div class="kpi"><div class="lbl">Forward Paper NAV</div><div class="val accent">{_esc(nav_disp)}</div><div class="note">{_esc(nav_note)}</div></div>
+    <div class="kpi"><div class="lbl">Simulated Study CAGR (Paper)</div><div class="val">{_esc(cagr_disp)}</div><div class="note">{_esc(vs.get('days') if vs.get('days') is not None else '—')}d no-mid-fill simulation on real-PC data</div></div>
+    <div class="kpi"><div class="lbl">Sharpe / OOS / Max DD (Simulated)</div><div class="val">{_esc(sr_disp)}</div><div class="note">Max DD {_esc(dd_disp)} · simulated study</div></div>
+    <div class="kpi"><div class="lbl">Same-Account Netting</div><div class="val up">{_esc(net_disp)}</div><div class="note">{_esc(net.get('gross_leverage_unnetted', '—'))}x &rarr; {_esc(net.get('net_leverage_market', '—'))}x net</div></div>
   </section>
 
   <section class="card">
@@ -346,7 +349,7 @@ def render_monthly_lp_html(root: Optional[Path] = None) -> str:
 
   <footer class="disc">
     <b>Cryptographic Attestation &amp; Provenance Notice:</b> Statement SHA-256: <span class="mono">{stmt_hash}</span> · Forward Ledger Head: <span class="mono">{_esc(ft.get('ledger_head_sha16') or 'uninitialized')}</span>.<br>
-    All figures above strictly distinguish verified real-PC paper shadow studies and on-disk forward paper books (`PAPER_SHADOW_ONLY`, `live_order_capable = false`) from live funded trading. Past simulated or paper performance is not indicative of future results. Zero private keys, account addresses, or sensitive operational secrets are embedded in this document.
+    All figures above strictly distinguish simulated (paper) studies on real-PC data and on-disk forward paper books (`PAPER_SHADOW_ONLY`, `live_order_capable = false`) from live funded trading. Past simulated or paper performance is not indicative of future results. Zero private keys, account addresses, or sensitive operational secrets are embedded in this document.
   </footer>
 </div>
 </body>
