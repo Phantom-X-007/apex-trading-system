@@ -34,6 +34,7 @@ from apex import security_audit as SA
 from apex.app import apex2_data as A2
 from apex.app import remote as R
 from apex.app import server as S
+from apex.app import version as V
 from tests.test_app import TOKEN, _req, root, server  # noqa: F401  (fixtures)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +56,7 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Presenter") -> st
 
 
 def test_sprint15_version_assets_and_sw_v15(server):
-    maj, mn = S.VERSION.split(".")[:2]
+    maj, mn = V.VERSION.split(".")[:2]          # the static shell follows apex/app/version.py
     assert int(maj) >= 19
     code, body, _ = _req(server, "/api/ping")
     assert code == 200 and json.loads(body)["version"] == S.VERSION

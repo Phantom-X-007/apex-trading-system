@@ -33,6 +33,7 @@ import pytest
 from apex.app import arsenal_data as AD
 from apex.app import predictions_data as PD
 from apex.app import server as S
+from apex.app import version as V
 from apex.fund import apex_grand_combined_main_stack as GM
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -206,9 +207,9 @@ def test_hl_native_paxg_gold_trend_closed_and_unclosed_fail_closed(tmp_path):
 # 2. APEX Terminal v18.0.0 UI, Smart Navigation & Wave 20 Telemetry Tests
 # ---------------------------------------------------------------------------
 def test_terminal_v18_version_and_sw_shell():
-    assert S.VERSION == "21.0.0"
+    assert V.VERSION == "21.0.0"
     sw_src = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v21-0";' in sw_src
+    assert f'const SHELL = "{V.SHELL}";' in sw_src
 
 
 def test_terminal_v18_golive_pill_wizard_declutter_and_fuzzy_cmdk(tmp_path):
