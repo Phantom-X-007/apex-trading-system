@@ -108,6 +108,26 @@ def test_ledger_freshness_and_recon_report_triage(tmp_path):
     assert len(r_alerts) == 1 and r_alerts[0].severity == S.CRIT
 
 
+def test_ledger_freshness_reads_real_t_field_and_flags_clock_skew_and_non_object_recon(tmp_path):
+    now_s = 1_800_000_000.0
+    real_t = datetime.fromtimestamp(now_s - 300, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ldir = tmp_path / "ledger"
+    ldir.mkdir()
+    # Matches actual APEX state/ledger/ledger.jsonl schema ("t": "...Z", "seq": 383, "kind": "fills")
+    (ldir / "ledger.jsonl").write_text(json.dumps({"seq": 383, "kind": "fills", "t": real_t}) + "\n", encoding="utf-8")
+    assert S.check_ledger_freshness(ldir, now_s=now_s) == []
+
+    future_t = datetime.fromtimestamp(now_s + 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (ldir / "ledger.jsonl").write_text(json.dumps({"seq": 384, "t": future_t}) + "\n", encoding="utf-8")
+    skew = S.check_ledger_freshness(ldir, now_s=now_s)
+    assert len(skew) == 1 and skew[0].severity == S.WARN and "future" in skew[0].message
+
+    bad_recon = tmp_path / "bad_recon.json"
+    bad_recon.write_text("[1, 2, 3]\n", encoding="utf-8")
+    r_alerts = S.check_recon_report(bad_recon, now_ms=int(now_s * 1000))
+    assert len(r_alerts) == 1 and r_alerts[0].severity == S.CRIT
+
+
 def test_run_sentinel_aggregates_cleanly_and_isolates_network_errors(tmp_path):
     now_ms = 1_800_000_000_000
     now_iso = datetime.fromtimestamp(now_ms / 1000.0 - 600, tz=timezone.utc).isoformat()

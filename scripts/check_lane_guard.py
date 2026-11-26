@@ -47,6 +47,9 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "apex/fund/ledger_verify.py",
     # Live runner registry, switches, security, auth & protected research gates
     "apex/live/oms_switches.py",
+    "apex/execution/brokers.py",       # CCXT/MT5 order & protective stop execution
+    "apex/singleton.py",               # OS process locks for mainnet/testnet/keepalive loops
+    "apex/core_bridge.py",             # FFI bridge to rust/apex-core rounding & order kernels
     "apex/runner_names.py",
     "apex/app/server.py",
     "apex/app/controls.py",            # arms mainnet, sets cap_usd, writes HALT/FLATTEN
@@ -68,6 +71,8 @@ LANE_B_EXACT: frozenset[str] = frozenset({
 
 LANE_B_PREFIXES: tuple[str, ...] = (
     "apex/live/",      # whole folder: fast_watch, twin_exec, testnet_check, ... drive testnet/paper order flow
+    "apex/carry_exec/",  # cross-venue Binance/HL carry executor & margin defense
+    "rust/",           # compiled Rust HL rounding oracle & order-size kernels
     ".github/",        # workflows, actions, CODEOWNERS, dependabot, ...
     "mev_bot/",
     "contracts/",

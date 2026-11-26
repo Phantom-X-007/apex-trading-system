@@ -1,0 +1,52 @@
+"""The PR gate runs a test for every Lane B core money-path file (AGENTS.md), so a change there cannot go green untested.
+
+Until 2026-11-26 Fast Gate ran only the mainnet, reachability, lane-guard and UI suites: stack_exec.py, exch_stops.py, the
+ledger and the carry executor were tested nightly only. This pins the list so it cannot shrink back silently.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
+
+# Each Lane B core module and the test file(s) that must run in the fast-gate job.
+CORE_TESTS = {
+    "apex/live/mainnet.py": ["tests/test_mainnet.py", "tests/test_mainnet_e2e.py"],
+    "apex/live/stack_testnet.py": ["tests/test_testnet_exch_stops.py", "tests/test_testnet_check.py"],
+    "apex/live/stack_exec.py": ["tests/test_stack_exec.py", "tests/test_fast_watch.py"],
+    "apex/live/hl_core_exec.py": ["tests/test_hl_core_exec.py"],
+    "apex/live/order_gate.py": ["tests/test_order_gate.py"],
+    "apex/live/inflight.py": ["tests/test_inflight.py"],
+    "apex/live/reconcile.py": ["tests/test_reconcile.py"],
+    "apex/live/exch_stops.py": ["tests/test_exch_stops.py"],
+    "apex/live/dynamic.py": ["tests/test_dynamic.py"],
+    "apex/live/restart_on_boot.py": ["tests/test_restart_on_boot.py"],
+    "apex/risk_guardrails.py": ["tests/test_risk_guardrails.py"],
+    "apex/fsutil.py": ["tests/test_fsutil.py"],
+    "apex/fund/ledger.py": ["tests/test_ledger.py", "tests/test_ledger_fills.py"],
+    "apex/carry_exec/engine.py": ["tests/test_carry_exec_engine.py", "tests/test_carry_exec_margin_defense.py"],
+    "apex/carry_exec/executor.py": ["tests/test_carry_exec_sim.py"],
+    "apex/carry_exec/hl_perp.py": ["tests/test_carry_exec_hl.py"],
+    "apex/carry_exec/binance_spot.py": ["tests/test_carry_exec_binance.py"],
+    "apex/app/controls.py": ["tests/test_runtime_controls.py", "tests/test_order_recovery_controls.py"],
+    "apex/app/server.py": ["tests/test_server_viewer_hardening.py"],
+}
+
+
+def _fast_gate_text() -> str:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    start = text.index("  fast-gate:")
+    end = text.index("  full-suite:")
+    return text[start:end]
+
+
+def test_every_lane_b_core_file_has_its_tests_in_the_fast_gate_job():
+    gate = _fast_gate_text()
+    missing = [t for tests in CORE_TESTS.values() for t in tests if t not in gate]
+    assert not missing, f"Fast Gate does not run: {', '.join(missing)}"
+
+
+def test_every_pinned_module_and_test_file_exists():
+    absent = [p for mod, tests in CORE_TESTS.items() for p in (mod, *tests) if not (ROOT / p).exists()]
+    assert not absent, f"pinned but not in the repo: {', '.join(absent)}"

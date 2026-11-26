@@ -135,6 +135,12 @@ def test_whole_live_folder_github_folder_controls_and_runners_are_lane_b():
         "scripts/keepalive.ps1",
         "scripts/install_all_tasks.ps1",
         "apex/research_jobs.py",
+        "apex/carry_exec/engine.py",
+        "apex/carry_exec/hl_perp.py",
+        "apex/execution/brokers.py",
+        "apex/singleton.py",
+        "apex/core_bridge.py",
+        "rust/apex-core/src/hl.rs",
     ):
         assert LG.is_lane_b(path), f"{path} must be classified Lane B"
     # Decision pinned: licensing.py only computes descriptive can_control metadata for client_sdk/ddq exports;
