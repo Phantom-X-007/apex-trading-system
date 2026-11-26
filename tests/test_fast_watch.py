@@ -84,7 +84,9 @@ def test_a_weekend_leg_paying_the_emergency_rate_runs_the_pass_with_the_rates(tm
     d = book(tmp_path / "s", qty={"BTC": 10.0, "HYPE": -100.0, "xyz:AAA": 10.0}, px={**MIDS, "xyz:AAA": 100.0}, day="2026-11-08")
     (d / "fade_legs.json").write_text(json.dumps({"sunday": "2026-11-08", "targets": {"xyz:AAA": 0.1}}), encoding="utf-8")
     mids = {**MIDS, "xyz:AAA": 100.0}
-    assert look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": 0.005})[1] == []
+    assert look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": 0.0039})[1] == []
+    r, calls = look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": 0.005})
+    assert len(calls) == 1 and calls[0][3] == {"xyz:AAA": 0.005} and "emergency" in r["reasons"][0]
     r, calls = look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": 0.02})
     assert len(calls) == 1 and calls[0][3] == {"xyz:AAA": 0.02} and "emergency" in r["reasons"][0]
     assert look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": -0.02})[1] == []      # a long is paid by a negative rate

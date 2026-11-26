@@ -50,7 +50,7 @@ MAX_DAY_LOSS = 0.08            # the worst backtest day was about half of this
 MAX_ORDER_FRAC = 1.5           # the hedge alone is one times equity
 HYPE_UNITS = 1.0
 PERP_LEV, HYPE_LEV, HYPE_LTV = 5.0, 10.0, 0.65
-EMERGENCY_RATE = 0.01          # an hourly funding rate against a weekend leg that closes it. The highest seen to 2026-11-06 is 0.5 %, and the venue's cap is 4 %
+EMERGENCY_RATE = 0.004         # 0.40%/h (80% of HL's measured +/-0.50%/h funding cap; prior 1%/h could never fire under HL's cap; owner approved 2026-11-26)
 MAX_ACCRUE_H = 24.0            # a long gap is charged at most this, as the rates in it are not known
 PAPER_EQUITY = 10_000.0
 # Most builder markets take isolated margin only, and portfolio margin nets cross positions alone, so those legs need their own cash.
