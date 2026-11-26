@@ -1629,16 +1629,29 @@ function fmtBytesCompact(bytes) {
   return Math.round(bytes) + " B";
 }
 
+function fmtBp(v, d = 1) {
+  if (!isNum(v)) return "–";
+  const sign = v > 0 ? "+" : v < 0 ? "−" : "";
+  return `${sign}${Math.abs(v).toFixed(d)} bp`;
+}
+
+function fmtSignedPct(v, d = 1) {
+  if (!isNum(v)) return "–";
+  const sign = v > 0 ? "+" : v < 0 ? "−" : "";
+  return `${sign}${Math.abs(v).toFixed(d)}%`;
+}
+
 function opsSentinelHudHtml(srcObj, metaObj) {
   const data = srcObj && typeof srcObj === "object" ? srcObj : {};
   const meta = metaObj && typeof metaObj === "object" ? metaObj : {};
   const sen = data.ops_sentinel && typeof data.ops_sentinel === "object" ? data.ops_sentinel : null;
   const md = data.margin_defense && typeof data.margin_defense === "object" ? data.margin_defense : null;
   const dl = data.data_lake && typeof data.data_lake === "object" ? data.data_lake : null;
-  if (!sen && !md && !dl && meta.body === undefined && !meta.err) {
+  const sp = data.telemetry_spine && typeof data.telemetry_spine === "object" ? data.telemetry_spine : null;
+  if (!sen && !md && !dl && !sp && meta.body === undefined && !meta.err) {
     return `<div class="row"><section class="card full ops-hud-card" data-ops-sentinel-hud="1">
       <h2>Ops Sentinel &amp; Margin Defense <span class="aside">${pill("LOADING")}</span></h2>
-      <div class="small muted">Reading ops_sentinel, carry_exec margin defense, and catalog_manifest telemetry…</div>
+      <div class="small muted">Reading ops_sentinel, carry_exec margin defense, catalog_manifest, and telemetry_spine telemetry…</div>
     </section></div>`;
   }
 
@@ -1709,8 +1722,72 @@ function opsSentinelHudHtml(srcObj, metaObj) {
        ${dlDatasets.length ? `<div class="ops-hud-list">${dlDatasets.slice(0, 3).map((ds) => `<div class="ops-hud-ex"><span class="mono small">${esc(ds.name || "dataset")}</span><span class="ops-hud-ex-r"><span class="small muted">${esc(ds.fmt || "")}</span> <span class="num small">${esc(String(ds.file_count || 0))}f</span> <span class="num small soft">${esc(fmtBytesCompact(ds.total_bytes))}</span>${ds.hashed && ds.sha12 ? ` <span class="mono small muted" title="SHA-256 prefix">${esc(ds.sha12)}</span>` : ""}</span></div>`).join("")}</div>` : ""}`
     : `<div class="small muted">${dl && dl.error ? esc(dl.error) : "No state/catalog_manifest.json yet. Build with python -m apex.data_catalog --manifest state/catalog_manifest.json."}</div>`;
 
-  const aside = `${pill("SENTINEL " + senStatus, senTone)}${pill("DEFENSE " + defState, defTone)}${pill("LAKE " + dlPillText, dlPillTone)}`;
-  const stampAt = (sen && isNum(sen.checked_at_ms)) ? tms(sen.checked_at_ms) : meta.at;
+  // 4. Multi-Venue Funding & HIP-3 Spreads tile (telemetry_spine.json)
+  const spAvail = !!(sp && sp.available);
+  const spStatus = sp ? String(sp.status || "MISSING").toUpperCase() : "MISSING";
+  const spTone = spStatus === "OK" ? "ok" : spStatus === "WARN" ? "warn" : spStatus === "CRIT" ? "bad" : "";
+  const spGenMs = sp && isNum(sp.generated_ms) && sp.generated_ms > 0 && sp.generated_ms < 8.64e15 ? tms(sp.generated_ms) : null;
+  const spAt = spGenMs !== null ? ago(spGenMs) : (sp && isNum(sp.age_s) ? esc(Math.round(sp.age_s) + " s ago") : "not recorded");
+  const spBasisVal = sp && isNum(sp.usdc_usdt_basis_bp) ? sp.usdc_usdt_basis_bp : null;
+  const spMidVal = sp && isNum(sp.usdc_usdt_mid) ? sp.usdc_usdt_mid : null;
+  const spBasisTxt = spBasisVal !== null ? fmtBp(spBasisVal, 1) : "–";
+  const spBasisTone = spBasisVal === null ? "" : Math.abs(spBasisVal) >= 25 ? "bad" : Math.abs(spBasisVal) >= 15 ? "warn" : "info";
+  const spCapPins = sp && isNum(sp.cap_pin_count) ? sp.cap_pin_count : 0;
+  const spHip3Count = sp && isNum(sp.hip3_market_count) ? sp.hip3_market_count : 0;
+  const spDeadDexes = sp && Array.isArray(sp.dead_dexes) ? sp.dead_dexes.filter(Boolean) : [];
+  const spErrors = sp && Array.isArray(sp.errors) ? sp.errors.filter(Boolean) : [];
+  const spErrCount = sp && isNum(sp.error_count) ? sp.error_count : spErrors.length;
+  const tf = sp && sp.top_funding && typeof sp.top_funding === "object" ? sp.top_funding : null;
+  const th = sp && sp.top_hip3 && typeof sp.top_hip3 === "object" ? sp.top_hip3 : null;
+  const tb = sp && sp.top_basis && typeof sp.top_basis === "object" ? sp.top_basis : null;
+
+  let tfRow = `<div class="ops-hud-ex"><span class="small muted">Top Funding</span><span class="small muted">none</span></div>`;
+  if (tf && tf.coin) {
+    const pinBadge = tf.hl_cap_pin ? ` ${pill("CAP PIN", "warn")}` : "";
+    let right = `<span class="small muted">–</span>`;
+    if (tf.cex_venue && isNum(tf.spread_bp_h)) {
+      const spCls = Math.abs(tf.spread_bp_h) >= 10 ? "warn-t" : "soft";
+      const annTxt = isNum(tf.spread_ann_pct) ? ` <span class="num small muted">(${esc(fmtSignedPct(tf.spread_ann_pct, 0))} ann)</span>` : "";
+      right = `<span class="num small ${spCls}">${esc(fmtBp(tf.spread_bp_h, 2))}/h</span> <span class="small muted">vs ${esc(tf.cex_venue)}</span>${annTxt}`;
+    } else if (isNum(tf.hl_bp_h)) {
+      right = `<span class="num small warn-t">HL ${esc(fmtBp(tf.hl_bp_h, 2))}/h</span>`;
+    }
+    tfRow = `<div class="ops-hud-ex"><span class="ops-hud-ex-l"><span class="small muted">Top Funding</span> <span class="mono small"><b>${esc(tf.coin)}</b></span>${pinBadge}</span><span class="ops-hud-ex-r">${right}</span></div>`;
+  }
+
+  let thRow = `<div class="ops-hud-ex"><span class="small muted">Top HIP-3</span><span class="small muted">none ≥ $500k OI</span></div>`;
+  if (th && th.coin && isNum(th.dislocation_bp)) {
+    const absD = Math.abs(th.dislocation_bp);
+    const dCls = absD >= 150 ? "down" : absD >= 50 ? "warn-t" : "soft";
+    const oiTxt = isNum(th.oi_usd) ? ` <span class="num small muted">${kusd(th.oi_usd)} OI</span>` : "";
+    const dexTxt = th.dex ? ` <span class="small muted">${esc(th.dex)}</span>` : "";
+    thRow = `<div class="ops-hud-ex"><span class="ops-hud-ex-l"><span class="small muted">Top HIP-3</span> <span class="mono small"><b>${esc(th.coin)}</b></span>${dexTxt}</span><span class="ops-hud-ex-r"><span class="num small ${dCls}">${esc(fmtBp(th.dislocation_bp, 1))}</span>${oiTxt}</span></div>`;
+  }
+
+  const tbRow = tb && tb.coin && isNum(tb.adjusted_bp)
+    ? `<div class="ops-hud-ex"><span class="ops-hud-ex-l"><span class="small muted">Basis-Adj Px</span> <span class="mono small">${esc(tb.coin)}</span></span><span class="ops-hud-ex-r"><span class="num small soft">${esc(fmtBp(tb.adjusted_bp, 1))}</span>${isNum(tb.raw_bp) ? ` <span class="small muted">(raw ${esc(fmtBp(tb.raw_bp, 1))})</span>` : ""}</span></div>`
+    : "";
+  const spErrRow = spErrors.length
+    ? `<div class="ops-hud-item">${pill("ERR", "warn")} <span class="small soft">${esc(spErrors[0])}</span></div>`
+    : "";
+  const spChips = [
+    `<span class="ops-hud-chip ${spBasisTone}">USDC/USDT <b class="num">${esc(spBasisTxt)}</b></span>`,
+    `<span class="ops-hud-chip ${spCapPins > 0 ? "warn" : "ok"}">Cap Pins: <b class="num">${esc(String(spCapPins))}</b></span>`,
+    spDeadDexes.length ? `<span class="ops-hud-chip">Dead DEX: ${esc(spDeadDexes.join(", "))}</span>` : "",
+    spErrCount > 0 ? `<span class="ops-hud-chip warn">Feed Err: <b class="num">${esc(String(spErrCount))}</b></span>` : "",
+  ].filter(Boolean).join("");
+  const spBody = spAvail
+    ? `<div class="ops-hud-meta">USDC/USDT <b class="num">${esc(spBasisTxt)}</b>${spMidVal !== null ? ` (<span class="num">${esc(spMidVal.toFixed(4))}</span>)` : ""} · <span class="num">${esc(String(spHip3Count))}</span> HIP-3 · ${spAt}${sp.stale ? ` ${pill("STALE", "warn")}` : ""}${sp.hashed && sp.sha12 ? ` · <span class="mono small muted" title="Snapshot SHA-256 prefix">${esc(sp.sha12)}</span>` : ""}</div>
+       <div class="ops-hud-chips">${spChips}</div>
+       <div class="ops-hud-list">${tfRow}${thRow}${tbRow}${spErrRow}</div>`
+    : `<div class="small muted">${sp && sp.error ? esc(sp.error) : "No state/telemetry_spine.json yet. Run python -m apex.telemetry_spine --out state/telemetry_spine.json."}</div>`;
+
+  const aside = `${pill("SENTINEL " + senStatus, senTone)}${pill("DEFENSE " + defState, defTone)}${pill("LAKE " + dlPillText, dlPillTone)}${pill("SPINE " + spStatus, spTone)}`;
+  const stampCandidates = [
+    sen && isNum(sen.checked_at_ms) ? tms(sen.checked_at_ms) : null,
+    spGenMs,
+  ].filter(isNum);
+  const stampAt = stampCandidates.length ? Math.max(...stampCandidates) : meta.at;
   return `<div class="row"><section class="card full ops-hud-card" data-ops-sentinel-hud="1">
     <h2>Ops Sentinel &amp; Margin Defense <span class="aside">${aside}</span></h2>
     <div class="ops-hud-grid">
@@ -1726,8 +1803,12 @@ function opsSentinelHudHtml(srcObj, metaObj) {
         <div class="ops-hud-head"><span class="lbl">Data Lake Catalog</span>${pill(dlPillText, dlPillTone)}</div>
         ${dlBody}
       </div>
+      <div class="ops-hud-tile" data-telemetry-spine-tile="1">
+        <div class="ops-hud-head"><span class="lbl">Multi-Venue Funding &amp; HIP-3 Spreads</span>${pill(spStatus, spTone)}</div>
+        ${spBody}
+      </div>
     </div>
-    ${src("Read-only telemetry · ops_sentinel · carry_exec · catalog_manifest", stampAt, meta.cached)}
+    ${src("Read-only telemetry · ops_sentinel · carry_exec · catalog_manifest · telemetry_spine", stampAt, meta.cached)}
   </section></div>`;
 }
 
@@ -1964,8 +2045,8 @@ PAGES.system = {
     const loops = s.loops || [], run = loops.filter((l) => l.running === true).length, optIn = loops.filter((l) => /opt-in/.test(l.note || "")).length;
     const fund = (s.ticks || {}).fund || {}, steps = (fund.last || {}).steps || [], m = s.machine || {};
     const bad = (h && h.bad) || [];
-    const opsHudSrc = (s.ops_sentinel || s.margin_defense || s.data_lake) ? s : o;
-    const opsHudMeta = (s.ops_sentinel || s.margin_defense || s.data_lake) ? sm : M("/api/overview");
+    const opsHudSrc = (s.ops_sentinel || s.margin_defense || s.data_lake || s.telemetry_spine) ? s : o;
+    const opsHudMeta = (s.ops_sentinel || s.margin_defense || s.data_lake || s.telemetry_spine) ? sm : M("/api/overview");
     return `<section class="kpis">
       ${kpi("Loops", `${run} of ${loops.length}`, `running${optIn ? `; ${optIn} opt-in` : ""}`, src("Session loops", sm.at, sm.cached))}
       ${kpi("Hourly run", `${steps.length} steps`, fund.last && fund.last.at ? `last ${esc(fund.last.at)}${fund.errors ? ` · ${fund.errors} errors in a row` : ""}` : "no tick on record", src("logs/fund_tick.log", sm.at, sm.cached))}
