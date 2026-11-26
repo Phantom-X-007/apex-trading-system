@@ -283,6 +283,7 @@ class SimHyperliquid(_Venue):
         super().__init__(market, clock, seed, faults)
         self.pos: Dict[str, Decimal] = {}
         self.account_value, self.fee_bp = Decimal(account_value), Decimal(fee_bp)
+        self.liq_px_override: Dict[str, Decimal] = {}
         self.flip_attempts = 0
 
     def stamp(self) -> int:
@@ -301,8 +302,16 @@ class SimHyperliquid(_Venue):
     def state(self) -> Dict[str, Any]:
         self._read()
         ntl = sum((abs(q) * self.m.hl_mid(c) for c, q in self.pos.items()), ZERO)
+        aps = []
+        for c, q in sorted(self.pos.items()):
+            if q == 0:
+                continue
+            pos_d: Dict[str, Any] = {"coin": c, "szi": str(q)}
+            if c in self.liq_px_override:
+                pos_d["liquidationPx"] = str(self.liq_px_override[c])
+            aps.append({"position": pos_d})
         return {"marginSummary": {"accountValue": str(self.account_value), "totalNtlPos": str(ntl)},
-                "assetPositions": [{"position": {"coin": c, "szi": str(q)}} for c, q in sorted(self.pos.items()) if q != 0],
+                "assetPositions": aps,
                 "time": self.clock.wall}
 
     def positions(self, st: Optional[Mapping[str, Any]] = None) -> Dict[str, Decimal]:
@@ -312,6 +321,16 @@ class SimHyperliquid(_Venue):
     def account(self, st: Optional[Mapping[str, Any]] = None) -> Tuple[Decimal, Decimal]:
         st = st if st is not None else self.state()
         return E.D(st["marginSummary"]["accountValue"]), E.D(st["marginSummary"]["totalNtlPos"])
+
+    def liquidation_prices(self, st: Optional[Mapping[str, Any]] = None) -> Dict[str, Decimal]:
+        st = st if st is not None else self.state()
+        out: Dict[str, Decimal] = {}
+        for ap in st.get("assetPositions") or ():
+            p = ap.get("position") or {}
+            raw = p.get("liquidationPx")
+            if raw not in (None, ""):
+                out[str(p["coin"])] = E.D(raw)
+        return out
 
     def _process_inflight(self) -> None:
         keep = []
