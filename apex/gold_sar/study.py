@@ -33,6 +33,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("APEX_GOLD_SAR_DATA") or (ROOT / "data")) / "gold_sar"
 REPORTS = ROOT / "reports" / "gold_sar"
 HOLDOUT_START = "2026-07-01"
+HL_COINS = ["xyz:GOLD", "PAXG", "xyz:SILVER", "xyz:PLATINUM", "xyz:CL", "xyz:NATGAS", "xyz:XYZ100", "xyz:SP500", "xyz:EUR", "xyz:JPY",
+            "BTC", "ETH", "SOL", "HYPE"]
 HOLDOUT_END = "2026-11-25"          # last full UTC day in the archives when downloaded: 2026-11-24
 NOTIONAL = 40_000.0
 MAX_TRADES = 4_000_000
@@ -501,15 +503,14 @@ def run_holdout(cell: Cell, workers: int = 16, log=print) -> Dict:
     return out
 
 
-def run_hl(coin: str, kind: str, p: SARParams, label: str, workers: int = 8, log=print) -> Dict:
+def run_hl(coin: str, kind: str, p: SARParams, label: str, workers: int = 8, log=print, tk: Optional[ticks.Ticks] = None,
+           gold: Optional[ticks.Ticks] = None) -> Dict:
     """Descriptive only (registration): HL's recorded quotes with the frozen setting scaled by HL's own volatility against xyz:GOLD."""
-    tk = ticks.load_hl_bbo(coin, kind)
-    folder = DATA / "quotes" / f"hl_{kind}_{coin.replace(':', '_')}"
-    tk.save(folder)
+    tk = tk if tk is not None else ticks.load_hl_bbo(coin, kind)
     if coin in ("xyz:GOLD", "PAXG"):
         k = 1.0
     else:
-        g = ticks.load_hl_bbo("xyz:GOLD", kind)
+        g = gold if gold is not None else ticks.load_hl_bbo("xyz:GOLD", kind)
         k = ticks.minute_sigma(tk) / ticks.minute_sigma(g)
     mid0 = float(np.median(0.5 * (tk.bid[:5000] + tk.ask[:5000])))
     qty = 10.0 if coin in ("xyz:GOLD", "PAXG") else float(f"{NOTIONAL / mid0:.3g}")
@@ -571,15 +572,62 @@ def bounce_check(coin: str = "xyz:GOLD", log=print) -> Dict:
     return out
 
 
+def diagnostics(log=print) -> Dict:
+    """Engine bias on random walks, and the parity week on both feeds across fill latencies (development data). Written to reports/gold_sar/."""
+    out = {"random_walk": [], "latency_week": []}
+    rng = np.random.default_rng(42)
+    n = 3_000_000
+    t0 = int(pd.Timestamp("2026-01-05").value // 10 ** 6)
+    t = t0 + np.cumsum(rng.integers(20, 200, n))
+    for name, steps in {"gaussian": np.round(rng.normal(0, 0.02, n), 2), "plus_minus_one_tick": rng.choice([-0.01, 0.01], n)}.items():
+        mid = 4000 + np.cumsum(steps)
+        for spr in (0.0, 0.04):
+            b, a = np.round(mid - spr / 2, 2), np.round(mid + spr / 2, 2)
+            for lab, p in {"video default": SARParams(), "trail_start 0": SARParams(trail_start=0.0)}.items():
+                tr = engine.run(t, b, a, np.ones(n), p.vector(costs.VENUES["gross"], FillModel.parity(0.01))).trades
+                se = float(tr.pnl_mid.std() / math.sqrt(len(tr)) / 10)
+                out["random_walk"].append({"walk": name, "spread": spr, "setting": lab, "trades": len(tr), "mid_per_trade_usd_oz": float(tr.pnl_mid.mean() / 10),
+                                           "se": se, "after_spread_per_trade_usd_oz": float(tr.pnl_gross_px.mean() / 10)})
+    par = DATA / "parity"
+    if (par / "GoldSAR_ticks.csv").exists():
+        from . import mt5io
+        tk = pd.read_csv(par / "GoldSAR_ticks.csv")
+        tk = tk[mt5io.trade_session_mask(tk.time_msc.to_numpy(np.int64), mt5io.read_sessions(par / "GoldSAR_sessions.csv"))]
+        mt_t = ticks.server_to_utc_ms(tk.time_msc.to_numpy(np.int64), ticks.SERVER_CLOCKS["MetaQuotes-Demo"])
+        o = np.argsort(mt_t, kind="stable")
+        feeds = {"MetaQuotes-Demo XAUUSD": (mt_t[o], tk.bid.to_numpy(float)[o], tk.ask.to_numpy(float)[o], None, "hedging")}
+        bq = quotes_dir(CELLS["bnum_xauusdt"], "dev")
+        if (bq / "meta.json").exists():
+            bn = ticks.Ticks.load(bq).window(int(mt_t.min()), int(mt_t.max()) + 1)
+            feeds["Binance XAUUSDT"] = (bn.t, bn.bid, bn.ask, bn.n1s, "netting")
+        for fname, (tt, bb, aa, nn, dbl) in feeds.items():
+            nn = np.ones(len(tt)) if nn is None else nn
+            for lat in (0, 1, 10, 50, 250):
+                for lab, p in {"video default (0.30)": SARParams(), "0.50 stops": SARParams(init_stop=0.5, rev_sl=0.5, trail_dist=0.5)}.items():
+                    p = replace(p, fill_latency_ms=lat, double_fill=dbl)
+                    tr = engine.run(tt, bb, aa, nn, p.vector(costs.VENUES["gross"], FillModel.parity(0.01))).trades
+                    out["latency_week"].append({"feed": fname, "setting": lab, "fill_latency_ms": lat, "trades": len(tr), "mid_to_mid": float(tr.pnl_mid.sum()),
+                                                "after_spread": float(tr.pnl.sum())})
+            dm = np.diff(0.5 * (aa + bb))
+            dm = dm[dm != 0]
+            out.setdefault("feed_autocorr_tick_changes", {})[fname] = float(np.corrcoef(dm[:-1], dm[1:])[0, 1])
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    (REPORTS / "diagnostics.json").write_text(json.dumps(out, indent=1, default=_js))
+    log(pd.DataFrame(out["random_walk"]).to_string())
+    log(pd.DataFrame(out["latency_week"]).to_string())
+    log(json.dumps(out.get("feed_autocorr_tick_changes", {})))
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="gold_sar registered study")
-    ap.add_argument("cmd", choices=["build", "scale", "dev", "holdout", "hl", "bounce_check"])
+    ap.add_argument("cmd", choices=["build", "scale", "dev", "holdout", "hl", "bounce_check", "diagnostics"])
     ap.add_argument("--cell", action="append")
     ap.add_argument("--period", default="dev")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--coin")
     ap.add_argument("--kind", default="fullrate")
-    ap.add_argument("--label", default="gold_default")
+    ap.add_argument("--label", default="gold_default", help="comma list: gold_default and/or cells from selection.json")
     a = ap.parse_args(argv)
     log = lambda s: print(s, flush=True)
     cells = [CELLS[c] for c in (a.cell or [])]
@@ -597,10 +645,21 @@ def main(argv=None) -> int:
             run_holdout(c, a.workers, log)
     elif a.cmd == "hl":
         sel = ROOT / "docs" / "research" / "gold_sar" / "selection.json"
-        p = SARParams()
-        if a.label != "gold_default":
-            p = SARParams(**json.loads(sel.read_text())[a.label]["params"])
-        run_hl(a.coin, a.kind, p, a.label, log=log)
+        labels = (a.label or "gold_default").split(",")
+        coins = (a.coin or ",".join(HL_COINS)).split(",")
+        many = ticks.load_hl_bbo_many(sorted(set(coins) | {"xyz:GOLD"}), a.kind)
+        for lab in labels:
+            p = SARParams()
+            if lab != "gold_default":
+                p = SARParams(**json.loads(sel.read_text())[lab]["params"])
+                p = replace(p, qty=10.0, stops_level=0.0, double_fill="netting")
+            for c in coins:
+                if c in many:
+                    run_hl(c, a.kind, p, lab, log=log, tk=many[c], gold=many.get("xyz:GOLD"))
+                else:
+                    log(f"HL {c} {a.kind}: no quotes recorded")
+    elif a.cmd == "diagnostics":
+        diagnostics(log)
     elif a.cmd == "bounce_check":
         bounce_check(a.coin or "xyz:GOLD", log)
     return 0

@@ -80,7 +80,7 @@ def section4(d: Dict) -> str:
                                                            f"{_f(b.get('payoff'), 2)}"),
         ("gross mid-to-mid / spread and slippage / fees / net", f"${_f(b.get('gross_mid'))} / ${_f(b.get('spread_slip_cost'))} / ${_f(b.get('fees'))} / "
                                                                 f"${_f(b['net'])}"),
-        ("costs as a share of gross (|mid-to-mid|)", f"{_f(100 * b.get('cost_share_of_gross', float('nan')), 0)} %"),
+        ("costs as a share of gross (absolute mid-to-mid)", f"{_f(100 * b.get('cost_share_of_gross', float('nan')), 0)} %"),
         ("stop slippage vs the trigger: entry mean / SL exit mean / SL exit p95", f"{_f(b.get('stop_slip_entry_mean'), 3)} / {_f(b.get('stop_slip_exit_mean'), 3)} / "
                                                                                   f"{_f(b.get('stop_slip_exit_p95'), 3)}"),
         ("median spread at entry", _f(b.get("spread_entry_median"), 3)),

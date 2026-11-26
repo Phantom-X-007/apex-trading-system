@@ -195,14 +195,13 @@ def server_to_utc_ms(server_ms: np.ndarray, rule: str = "ny7") -> np.ndarray:
         zone, shift = ZoneInfo("Europe/Athens"), 0
     else:
         raise ValueError(rule)
-    s = pd.to_datetime(server_ms - shift, unit="ms")
-    hours = s.floor("h")
-    off = {}
-    for h in pd.unique(hours):
-        dt = pd.Timestamp(h).to_pydatetime().replace(tzinfo=zone)
-        off[pd.Timestamp(h)] = int(dt.utcoffset().total_seconds() * 1000)
-    o = np.array([off[pd.Timestamp(h)] for h in hours], dtype=np.int64)
-    return server_ms - shift - o
+    from datetime import datetime, timedelta
+    wall = server_ms - shift
+    hour = wall // 3_600_000                                  # wall-clock hour number; the offset is constant within an hour
+    uh, inv = np.unique(hour, return_inverse=True)
+    epoch = datetime(1970, 1, 1)
+    off_u = np.array([int((epoch + timedelta(hours=int(h))).replace(tzinfo=zone).utcoffset().total_seconds() * 1000) for h in uh], dtype=np.int64)
+    return wall - off_u[inv]
 
 
 # ----------------------------------------------------------------------------------------------------------- file readers
@@ -273,6 +272,30 @@ def load_hl_bbo(coin: str, kind: str = "fullrate", root: Path = MAIN_CHECKOUT_DA
     df = pd.concat(parts, ignore_index=True).dropna(subset=[tcol, "bid", "ask"])
     df = df.drop_duplicates(subset=[tcol, "bid", "ask"])
     return quotes_from_bbo(df[tcol].to_numpy(np.int64), df["bid"].to_numpy(float), df["ask"].to_numpy(float), source=f"hl_{kind}:{coin}")
+
+
+def load_hl_bbo_many(coins: List[str], kind: str = "fullrate", root: Path = MAIN_CHECKOUT_DATA) -> dict:
+    """Several coins in one pass over the recorder files (each file is read once)."""
+    if kind == "fullrate":
+        files = sorted(glob.glob(str(root / "fullrate" / "hl" / "*" / "bbo-*.csv.gz")))
+        cols, tcol = ["exch_ms", "coin", "bid", "ask"], "exch_ms"
+    else:
+        files = sorted(glob.glob(str(root / "hl" / "tape" / "bbo" / "*" / "*.csv.gz")))
+        cols, tcol = ["time", "coin", "bid", "ask"], "time"
+    want = set(coins)
+    parts = {c: [] for c in coins}
+    for f in files:
+        d = _read_csv_gz(f, cols)
+        d = d[d["coin"].isin(want)]
+        for c, g in d.groupby("coin"):
+            parts[c].append(g)
+    out = {}
+    for c, ps in parts.items():
+        if not ps:
+            continue
+        df = pd.concat(ps, ignore_index=True).dropna(subset=[tcol, "bid", "ask"]).drop_duplicates(subset=[tcol, "bid", "ask"])
+        out[c] = quotes_from_bbo(df[tcol].to_numpy(np.int64), df["bid"].to_numpy(float), df["ask"].to_numpy(float), source=f"hl_{kind}:{c}")
+    return out
 
 
 def load_hl_trades(coin: str, root: Path = MAIN_CHECKOUT_DATA, start: Optional[str] = None, end: Optional[str] = None) -> pd.DataFrame:
