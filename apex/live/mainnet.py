@@ -40,7 +40,7 @@ import os
 import secrets
 import shutil
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -562,16 +562,59 @@ LIQ_WARN = 0.20      # a held leg whose liquidation price is within this move of
 LIQ_FILE = STATE / "liq_watch.json"
 
 
+_VENUE_MAX = Decimal("1e15")
+
+
+def _finite_dec(val, field: str, *, allow_empty: bool = False) -> Decimal:
+    """Parse a venue numeric field into a finite, float-safe Decimal; fail closed on NaN, Inf, bool, overflow, or malformed input."""
+    if isinstance(val, bool):
+        raise RuntimeError(f"invalid boolean value for {field}: {val!r}")
+    if val is None or (isinstance(val, str) and not val.strip()):
+        if allow_empty:
+            return Decimal("0")
+        raise RuntimeError(f"missing {field}: not reading an equity from it")
+    if isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, int):
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise RuntimeError(f"non-finite {field}: {val!r}")
+        d = Decimal(str(val))
+    elif isinstance(val, str):
+        try:
+            d = Decimal(val.strip())
+        except InvalidOperation:
+            raise RuntimeError(f"malformed {field}: {val!r}") from None
+    else:
+        raise RuntimeError(f"unexpected type for {field}: {type(val).__name__}")
+    if not d.is_finite():
+        raise RuntimeError(f"non-finite {field}: {val!r}")
+    if abs(d) > _VENUE_MAX:
+        raise RuntimeError(f"out-of-range {field}: {val!r}")
+    return d
+
+
+def _dec_to_float(d: Decimal, field: str) -> float:
+    """Convert a summed Decimal to a finite float, refusing overflow."""
+    if not d.is_finite() or abs(d) > _VENUE_MAX:
+        raise RuntimeError(f"out-of-range {field}: {d!r}")
+    f = float(d)
+    if not math.isfinite(f):
+        raise RuntimeError(f"non-finite {field}: {d!r}")
+    return f
+
+
 def _liq_of(position: dict, out: Dict[str, dict]) -> None:
     """The exchange's own liquidation price for one position, its mark (position value / size) and the move between them. Skipped if missing."""
     try:
         q = float(position.get("szi") or 0.0)
         lp = position.get("liquidationPx")
         val = float(position.get("positionValue") or 0.0)
-        if not q or lp in (None, "") or val <= 0:
+        if not math.isfinite(q) or not math.isfinite(val) or not q or lp in (None, "") or val <= 0:
             return
         lp, mark = float(lp), val / abs(q)
-        if mark <= 0 or lp <= 0:
+        if not (math.isfinite(lp) and math.isfinite(mark)) or mark <= 0 or lp <= 0:
             return
         out[str(position.get("coin"))] = {"liq_px": lp, "mark": mark, "dist": abs(mark - lp) / mark}
     except (TypeError, ValueError):
@@ -605,41 +648,53 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
     if not isinstance(ms, dict) or ms.get("accountValue") in (None, ""):
         # Read as $0 this was a "funds" failure, which disarms with positions open (review, 2026-11-18). An answer without the figure is no answer.
         raise RuntimeError("the account's answer carried no accountValue: not reading an equity from it")
-    equity = float(ms["accountValue"])
-    used = float(ms.get("totalMarginUsed") or 0.0)     # the whole account's margin, isolated included; crossMarginSummary leaves isolated out
+    equity_d = _finite_dec(ms["accountValue"], "marginSummary.accountValue")
+    used_d = _finite_dec(ms.get("totalMarginUsed"), "marginSummary.totalMarginUsed", allow_empty=True)
     pos, liq = {}, {}
     for p in st.get("assetPositions") or []:
-        q = float((p.get("position") or {}).get("szi") or 0.0)
-        if q:
-            pos[p["position"]["coin"]] = q
-            _liq_of(p["position"], liq)
+        if not isinstance(p, dict) or not isinstance(p.get("position") or {}, dict):
+            raise RuntimeError(f"malformed assetPositions entry: {type(p).__name__}")
+        pinfo = p.get("position") or {}
+        q_d = _finite_dec(pinfo.get("szi"), f"position[{pinfo.get('coin')}].szi", allow_empty=True)
+        if q_d != 0:
+            pos[pinfo["coin"]] = _dec_to_float(q_d, f"position[{pinfo.get('coin')}].szi")
+            _liq_of(pinfo, liq)
     mode = str(info({"type": "userAbstraction", "user": address}, post)).strip('"')
     if partial and mode != UNIFIED:                  # outside a unified account the spot wallet is not in the equity: reported only
         spot = side("spot", {"type": "spotClearinghouseState", "user": address}, None)
     else:
         spot = info({"type": "spotClearinghouseState", "user": address}, post)
-    usdc = sum(float(b.get("total") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")
+    usdc_d = sum(
+        (_finite_dec(b.get("total"), "spot.USDC.total", allow_empty=True) for b in (spot or {}).get("balances") or [] if isinstance(b, dict) and b.get("coin") == "USDC"),
+        Decimal("0"),
+    )
     if mode == UNIFIED:
         # Hyperliquid's unified account keeps the dollars in the spot wallet; the perp accountValue is only the margin posted from them
         # (measured on the testnet account, 2026-11-17: perp 37,994 = hold 37,954 + withdrawable 40, inside spot USDC 203,003, and that
         # USDC total moved one for one with the perp P&L). So the account's equity is the spot USDC, never the two added. If the spot
         # dollars do not cover the perp value this is not that picture, and the account is not read at all.
-        if usdc + 1.0 < equity:
-            raise RuntimeError(f"unified account: spot USDC {usdc:.2f} below the perp value {equity:.2f}; not reading an equity from it")
-        equity = usdc
+        if usdc_d + Decimal("1") < equity_d:
+            raise RuntimeError(f"unified account: spot USDC {_dec_to_float(usdc_d, 'spot.USDC.total'):.2f} below the perp value {_dec_to_float(equity_d, 'marginSummary.accountValue'):.2f}; not reading an equity from it")
+        equity_d = usdc_d
     # Positions on the builder dex are read whatever the mode, so one that is there is never invisible to the book or to the flat-start check.
     bx = side("builder_dex", {"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, {}) or {}
     for p in bx.get("assetPositions") or []:
-        q = float((p.get("position") or {}).get("szi") or 0.0)
-        if q:
-            pos[p["position"]["coin"]] = q
-            _liq_of(p["position"], liq)
-    used += float((bx.get("marginSummary") or {}).get("totalMarginUsed") or 0.0)
+        if not isinstance(p, dict) or not isinstance(p.get("position") or {}, dict):
+            raise RuntimeError(f"malformed builder assetPositions entry: {type(p).__name__}")
+        pinfo = p.get("position") or {}
+        q_d = _finite_dec(pinfo.get("szi"), f"builder.position[{pinfo.get('coin')}].szi", allow_empty=True)
+        if q_d != 0:
+            pos[pinfo["coin"]] = _dec_to_float(q_d, f"builder.position[{pinfo.get('coin')}].szi")
+            _liq_of(pinfo, liq)
+    used_d += _finite_dec((bx.get("marginSummary") or {}).get("totalMarginUsed"), "builder.marginSummary.totalMarginUsed", allow_empty=True)
     if mode == UNIFIED:                              # the margin posted from the one USDC balance, as the exchange holds it (hold 37,954 of
-        hold = sum(float(b.get("hold") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")     # 203,003 on the testnet)
-        used = max(used, hold)
-    if equity <= 0 and pos:                          # nothing of value behind positions held: a wrong reading, not an empty account
-        raise RuntimeError(f"equity {equity:.2f} read while {len(pos)} positions are held: not reading an equity from it")
+        hold_d = sum(
+            (_finite_dec(b.get("hold"), "spot.USDC.hold", allow_empty=True) for b in (spot or {}).get("balances") or [] if isinstance(b, dict) and b.get("coin") == "USDC"),
+            Decimal("0"),
+        )
+        used_d = max(used_d, hold_d)
+    if equity_d <= 0 and pos:                        # nothing of value behind positions held: a wrong reading, not an empty account
+        raise RuntimeError(f"equity {_dec_to_float(equity_d, 'equity'):.2f} read while {len(pos)} positions are held: not reading an equity from it")
     agents = side("agents", {"type": "extraAgents", "user": address}, []) or []
     until = {}
     for a in agents:
@@ -648,8 +703,13 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
                 until[str(a.get("address", "")).lower()] = int(a["validUntil"])
         except (TypeError, ValueError):
             pass
-    out = {"equity": equity, "margin_used": used, "positions": pos, "liq": liq, "mode": mode, "spot_usdc": usdc,
-           "spot_hype": sum(float(b.get("total") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == hx.HEDGE_COIN),
+    hype_d = sum(
+        (_finite_dec(b.get("total"), f"spot.{hx.HEDGE_COIN}.total", allow_empty=True) for b in (spot or {}).get("balances") or [] if isinstance(b, dict) and b.get("coin") == hx.HEDGE_COIN),
+        Decimal("0"),
+    )
+    out = {"equity": _dec_to_float(equity_d, "equity"), "margin_used": _dec_to_float(used_d, "margin_used"),
+           "positions": pos, "liq": liq, "mode": mode, "spot_usdc": _dec_to_float(usdc_d, "spot_usdc"),
+           "spot_hype": _dec_to_float(hype_d, "spot_hype"),
            "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
     if partial:
         if "spot" in unread:
@@ -1131,16 +1191,12 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
 # ------------------------------------------------------------------------------------------------ the live venue (armed only)
 def ccxt_refusal() -> Optional[str]:
     """Why the installed ccxt may not sign on mainnet, None when it may: apex.version_guard.assert_ccxt_ok (lane E2: a tested version, and
-    a Hyperliquid class that signs through privatePostExchange alone, which the wrapper below guards). Before that module is merged:
-    None, as before."""
+    a Hyperliquid class that signs through privatePostExchange alone, which the wrapper below guards). Fails closed if apex.version_guard
+    is missing or broken: never sign unchecked on mainnet."""
     try:
         from ..version_guard import assert_ccxt_ok
-    except ModuleNotFoundError as e:
-        if e.name in ("apex.version_guard", __package__.rsplit(".", 1)[0] + ".version_guard"):
-            return None                              # the module itself is not there yet (before lane E2 is merged)
-        return f"the ccxt check could not be loaded ({type(e).__name__}: {e.name})"
-    except Exception as e:                           # the module is there and broken: refuse rather than sign unchecked (review of lane E1)
-        return f"the ccxt check could not be loaded ({type(e).__name__})"
+    except Exception as e:                           # missing or broken version_guard MUST refuse rather than sign unchecked
+        return f"the ccxt check could not be loaded ({type(e).__name__}: {getattr(e, 'name', '') or str(e)[:120]})"
     try:
         assert_ccxt_ok()
         return None
