@@ -45,12 +45,27 @@ def switched_on(cfg: Optional[dict] = None) -> bool:
     return cfg.get(SWITCH) is True                   # only a real true: "yes" or 1 is off
 
 
+def _same(a: Optional[Path], b: Path) -> bool:
+    return a is not None and os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def _shared_or_none(cwd: Path) -> Optional[Path]:
+    """The main checkout a process's folder belongs to. A broken one is None: that loop's own lock raises SharedRootError and it never trades."""
+    try:
+        return singleton.shared_root(cwd).resolve()
+    except singleton.SharedRootError:
+        return None
+
+
 def loop_running(root: Optional[Path] = None) -> Optional[str]:
     """Why the mainnet loop counts as running, or None. Its OS lock first (the loop takes it at its first line); then, for the seconds
     before that, a python whose command line runs the loop from this checkout. A process whose folder cannot be read raises: unknown is
-    not "not running" (main exits 2 and keepalive starts nothing), as keepalive's Running refuses a duplicate launch."""
-    root = Path(root or singleton.ROOT).resolve()
-    if singleton.held("mainnet", root):
+    not "not running" (main exits 2 and keepalive starts nothing), as keepalive's Running refuses a duplicate launch. The default root is
+    singleton.shared_root(): from a linked worktree it is the main checkout's lock the loop takes (a broken .git file raises
+    SharedRootError, so main exits 2), and a loop starting from any worktree of that checkout counts too. An explicit root is used as given."""
+    explicit = root is not None
+    root = (Path(root) if explicit else singleton.shared_root()).resolve()
+    if singleton.held("mainnet", root if explicit else None):
         return "its loop holds state/locks/mainnet.lock"
     import psutil
     for p in psutil.process_iter(["pid", "cmdline"]):
@@ -61,7 +76,7 @@ def loop_running(root: Optional[Path] = None) -> Optional[str]:
             cwd = Path(p.cwd()).resolve()
         except psutil.NoSuchProcess:
             continue
-        if os.path.normcase(str(cwd)) == os.path.normcase(str(root)):
+        if _same(cwd, root) or (not explicit and _same(_shared_or_none(cwd), root)):
             return f"its loop is starting (PID {p.info['pid']})"
     return None
 
