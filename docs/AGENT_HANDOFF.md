@@ -238,3 +238,16 @@
 **Open (owner and main agent):**
 - Merge the two pending clusters into `HL_EDGE` (+29 and +36 judged variants). This is protected, so the main agent does it.
 - Optionally run the map loop on an always-on host for 14 days or more, then run `evaluate`.
+
+---
+
+## 2026-11-26 (Claude, Lane B sub-agent): mainnet HYPE spot leg, off by default
+
+**Branch:** `t3/mainnet-hype-spot-hedge`, base `feat/agent-desk`. Lane B only. Not merged, nothing armed, `state/mainnet/*` untouched.
+- Design note: `docs/design/mainnet_spot_leg.md`. Unified account; spot HYPE is not collateral there, so buys are sized from spot USDC to at most 50 % margin use after the short.
+- Code: `mainnet.MainnetSpot` through `hl_core_exec.cycle`'s hedge order; HYPE net-of-spot coin cap (cycle and gate); hedge short first (`Executioner`); naked-short backstop in `MainnetVenue.submit`; `stack_exec.hedge_due`; `NoSpot` hardened.
+- Switch: the owner adds `MAINNET_SPOT_HEDGE = True` to `apex/live/oms_switches.py` (read with `getattr`, absent means off) and sets `hedge_share` by hand in `state/mainnet/config.json`.
+
+**Verified (Windows, `-X specialize=0`, `--basetemp`, ten batches on the commit):** `tests/test_mainnet_spot_leg.py` 40 passed. Existing mainnet, OMS, testnet, stack and Fast Gate suites (51 files): 968 passed, 8 xfailed (pre-existing markers in `test_oms_review.py`). `security_audit` 7/7 PASS. `check_lane_guard` PASS_LANE_B.
+
+**Open:** owner review and merge; the switch and the share; equity readers outside the loop (ledger_recon, app) still read spot USDC only.
