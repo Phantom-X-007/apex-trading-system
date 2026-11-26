@@ -2,6 +2,7 @@
 
 > **Full Archive (2026-11-12 to 2026-11-25, Waves 1–34, 1,423 lines verbatim):** [`docs/archive/AGENT_HANDOFF_2026-11-12_to_25.md`](archive/AGENT_HANDOFF_2026-11-12_to_25.md) (SHA-256 `BD9AB8FC809DD93806A528B9D7E6032C01E5A02FE5DC7484D4E8D86D8B0AED5C` — zero prior history deleted).
 > Keep this file concise (~250 lines max); rotate older entries verbatim into `docs/archive/`.
+> **2026-11-25 entries (Wave 35, the Lane A backlog split, the audit PR stack):** rotated verbatim to [`docs/archive/AGENT_HANDOFF_2026-11-25.md`](archive/AGENT_HANDOFF_2026-11-25.md) on 2026-11-26 (SHA-256 of the moved text `AF9E8B4503128B3ECCDEE25F081B6B779AB39AE279373B329A02CC6EFFF82DA9`).
 
 ## Current Safety & Runtime Posture (2026-11-25)
 
@@ -19,68 +20,6 @@
 - **Wave 32 — Testnet UI Retirement & Flatten (Owner-Authorized):** Flattened Testnet positions and simplified `#money` switcher to `Live | Paper` (owner defaults to `live`, `Launch live` tracks `Real Mainnet Account`).
 - **Wave 33 — APEX Ember War Room Tactical Command Bunker & Full-App Polish:** Mapped `"apex-ember"` in `war_room_viz.js` (preserving 4-key `THEME_PRESETS` export) and `admin_console.js`; upgraded `#/risk/warroom` to a 3-tab DEFCON Tactical Command Bunker (`Tactical Radar & Attribution`, `AI Safety Council`, `10-Gate Launch Control` with filter pills); polished disconnected Live Account CTA, `Risk › Limits` War Room banner, `Capital › Venues` collapsible legacy tables, and `Strategies › Pipeline` copy.
 - **Wave 34 — Bespoke APEX Ember Wallpapers & Liquid Obsidian Glass Cards:** Added 4 self-hosted PNG artworks in `apex/app/static/bg/` (`apex-ember-trading.png`, `apex-ember-research.png`, `apex-ember-system.png`, `apex-ember-mobile.png`), wired via `--bg-img` in `app.css` (keeping `wow_skin.css` free of `url(...)`), and upgraded cards/rail/tabbar to frosted liquid-obsidian glass (`backdrop-filter: blur(20px) saturate(185%)` desktop / `blur(16px)` mobile, reduced-transparency fallback intact).
-
----
-
-## 2026-11-25 (Antigravity): Wave 35 — Two-Lane Operating Standard, Fast PR CI Gate & Red-Check Cleanup
-
-- **Scope (owner-approved):** Implemented the Two-Lane operating cleanup following the 2026-11-25 forensic retrospective so creative lab/UI work stays fast while live money/security/risk paths remain strictly gated and green.
-- **Files modified / created:**
-  - `apex/app/static/v2/app.js` — Guarded `IS_PREVIEW` with `typeof IS_PREVIEW !== "undefined" && IS_PREVIEW` in `api()` and `post()` (fixing PR #127 `test_app_cache_roles.py::test_a_refused_link_clears_the_kept_copy` `ReferenceError` on `401` cache purge); fixed War Room missing-`/api/ddq` badge from fabricated `"READY"` to honest `"DDQ not generated"`; added route slug (`x.go`) matching to `Ctrl+K` `cmdFilter()` so queries like `"treasury venues"` always find `Capital › Venues`.
-  - `apex/stress_committee.py` — Defaulted `books()` mainnet pilot `BookSpec.equity` to `float(mn.DEFAULTS["cap_usd"])` (`$5,000`, with optional `mainnet_equity` override) instead of the `$250,000` Wave 20 `HARD_CAP_USD` ceiling (fixing PR #125 `test_stress_committee.py::test_day_stop_fires_and_flattens`).
-  - `tests/test_wave20_uncapped_and_v18_ui.py` & `tests/test_frontier_v20_unified_launch.py` — Updated stale v18/v20 UI copy & retired-Testnet tab/strip locks while preserving all behavioral, honesty, security, and RBAC assertions.
-  - `.github/workflows/tests.yml` — Upgraded PR-blocking `fast-gate` (`~2 min`) to run 12 core live/security/risk/UI test files (`test_mainnet`, `test_mainnet_e2e`, `test_stress_committee`, `test_app_cache_roles`, `test_app_v2`, `test_war_room_viz`, `test_admin_control_plane`, `test_wow_ui_polish`, `test_wave20_uncapped_and_v18_ui`, `test_frontier_v20_unified_launch`, `test_phone_app`, `test_sprint5_audits`) + security audit + launch lock + JS syntax check; moved the 44-min 6,950-test offline `full-suite` to nightly `schedule` (`0 18 * * *`) + `workflow_dispatch`.
-  - `AGENTS.md` — Trimmed from `177` lines to `37` crisp lines codifying the **Two-Lane Standard** (Lane A fast lab/UI vs Lane B strict 16-file live money path), removing the 103-line Wave 1–12 rubric wall and blanket infinite Cross-AI loop mandate while preserving every protected file, security/RBAC invariant, `GROUND_TRUTH.md` mandate, multi-provider compliance rule, and Intafaced read-only/3-plane boundary.
-  - `docs/AGENT_HANDOFF.md` & `docs/archive/AGENT_HANDOFF_2026-11-12_to_25.md` — Archived all 1,423 prior lines verbatim (SHA-256 verified) and rotated the active handoff to keep context lean.
-- **Verification observed (2026-11-25):**
-  - `node --check` on `sw.js` + `v2/*.js`: **15/15 PASS**.
-  - `node mev_bot/verify_launch_lock.mjs --require-artifact`: **10/10 + bytecode VERIFIED**.
-  - `python -X specialize=0 -m apex.security_audit --root .`: **7/7 PASS, 0 violations** (`scanned=1011`).
-  - All 12 `fast-gate` pytest suites: **273/273 PASS, 0 failed**.
-- **Open Owner Decisions (Not Executed Autonomously):**
-  - Commit/push Wave 22–35 local changes on `feat/agent-desk` (or split Lane B vs Lane A into clean PRs).
-  - Optional approval to clean the remaining `2.34 GB` flagged by `scripts/safe_workspace_hygiene.py` (`52` stale T3 worktrees, old `hl_history_snapshot` tarball, `rust/apex-core/target`).
-  - Optional GitHub collaborator permission tightening (`shehzad002` / `VitoDorito` / `ZenYoda3`) or dedicated owner-only repo for live MEV deployment.
-
----
-
-## 2026-11-25 (Claude, Lane A sub-agent): Wave 22–35 backlog split into two Lane A branches + client-facing honesty fixes
-
-- **Scope:** Landed the shared checkout's uncommitted Lane A work (copied, never written there) as two branches from `e5f251f8`, then fixed verified honesty defects. Nothing pushed; no PR opened; shared checkout and the `:8765` server untouched.
-- **`lanea/research-engines-w22-35`:** 13 new `apex/fund/*` engines, `grand_main_live_shadow.py`, 9 new scripts + `refresh_multi_venue_feeds.py`, tests (netter, live edge scanner, Wave 23–26), this handoff + `docs/archive/`, `.gitignore`. Fixes: 7 engines declared a bespoke `EXECUTION_MODE` → now `PAPER_SHADOW_ONLY` (role kept in `ENGINE_ROLE`), pinned by `tests/test_lanea_research_engine_flags.py`; Wave 23/24/26 cases needing Lane B / `contracts/` / the v21 UI now skip with the missing prerequisite named.
-- **`lanea/control-center-v21`** (on top of branch 1): `apex/app/{apex2_data,brand,data,guide,licensing,version,lp_monthly_report}.py`, `apex/app/static/**`, UI tests. Fixes: version tests read `apex/app/version.py` (e5f251f8 `server.py` still pins 20.0.0); v21 layout test updates; LP statement, cockpit roles (fail closed), `NEVER_KEPT` (`/api/logs|docs|doc|services`), War Room / home / launch hub / client suite numbers and "Verified" labels; version **21.1.0 / `apex-shell-v21-1`**.
-- **Left out (other owners / Lane B):** `server.py`, `controls.py`, `apex/live/stack_exec.py`, `runner_names.py`, `stress_committee.py`, `.github/*`, lane-guard + reachability tests, `keepalive.ps1`, `install_all_tasks.ps1`, `AGENTS.md` (Two-Lane text references the Lane B guard), `test_wave27` (needs `mev_bot/`), `mev_bot/`, `contracts/`, `Claude outputs/`, the allocation agreement docs.
-- **Verification (Windows, `-X specialize=0`):** branch 1 — 50 passed / 4 skipped (new + Wave 23–26), 37 passed (grand-main/feeds/v19); branch 2 — 81 files, 1,066 passed / 3 failed / 8 skipped; all 3 failures pre-existing at `e5f251f8` (`test_stream` word check; `test_m08` timing; `test_x_apex_view_as_viewer` cold-start timeout). `node --check` 15/15; security audit 7/7 PASS on both. Headless Chromium on `:8799` from the worktree (no `state/`): 18 page × viewport checks (owner + investor preview; 1280×800, 390×844) — 0 px overflow, 0 console/page errors.
-- **Lane B / follow-ups (not done):** `server.py` should import `version.py` and add the monthly-LP + `/api/pods/control` routes; `/api/mainnet` still sends `config.cap_usd` to view-only links (`for_viewer` has no scrub); `run_master_all_stacks.py --loop` calls `stack_exec.hourly(omni=True)`, which needs the Lane B `stack_omni` runner; first `/api/cockpit` call imports `apex/strategies/flashloan_master_engine.py`, whose module-level code runs ~18k allocations (24–50 s); `moneyBanner()` still says "Paper & Testnet active" as fixed text; `war_room_data.build_pnl_waterfall` defaults to a sample model (now labelled in the UI); the LP statement's print button uses an inline `onclick` that a strict CSP blocks.
-
----
-
-## 2026-11-25 (Claude Opus 5.5, owner-delegated lead): audit → PR stack landed; MEV kit v2 ready behind owner consent
-
-- **Landed on `feat/agent-desk` (all Fast Gate green):**
-  - #128: stress committee tests the cap you arm.
-  - #129: CI guardrails (rename bypass, label re-trigger, nightly cancel, full Lane B set + CODEOWNERS, wider reachability).
-  - #130: Waves 22–35 research engines, all `PAPER_SHADOW_ONLY`.
-  - #131: Control Center v21.1 + client-honesty fixes.
-  - #133: `stack_omni` testnet/paper runner + fail-closed sleeve fixes; never mainnet.
-  - #134: `server.py` v21 routes + full viewer strip.
-  - Every uncommitted file in the shared checkout is captured byte-for-byte in an "as authored" commit, except `scripts/install_all_tasks.ps1` (see below).
-- **Correction to the entry above:** "all 12 fast-gate suites 273/273 PASS" did not reproduce on `e5f251f8`. CI and local runs both failed `test_day_stop_fires_and_flattens` and `test_app_cache_roles::test_a_refused_link_clears_the_kept_copy`; #128 and #131 fixed them.
-- **Mainnet cap evidence** (quick committee, this PC's data): $30k supported, up to $100k defensible, and the day stop fails above about $153k on a full book. Live `config.json` cap_usd = 30000. Mainnet stays disarmed (no ARMED file; 0/21 OMS switches).
-- **PR #132 (draft, OWNER CONSENT REQUIRED):** MEV kit v2 on `mev/kit-v2-hardening`. Commit 1 is v1 byte-for-byte.
-  - v1 could not launch: the deploy needs 4.0–4.2M gas against a 3M block limit; HyperSwap pools call `hyperswapV3SwapCallback`, which v1 lacked; and the defaults ignored token decimals.
-  - v2 adds: cold owner/treasury + hot operator; authenticated callbacks; an all-token no-loss invariant; Morpho-first liquidations (Morpho Blue `0x68e37dE8d93d3496ae143F2E900490f6280C57cD`, 0-fee flash); 11 verified pools including 5 bp WHYPE/USDT0; triangular arbs; gas/nonce/breaker gates; big-blocks deploy; exact pins + lockfile; reseal (14 files + bytecode).
-  - Tests: 56 unit/adversarial; 5 live-node (`eth_call` + state overrides); fork V3/Algebra paths; Gemini review (1C/4H/6M) all fixed with tests. CI now compiles, checks the seal and runs the 56 tests.
-  - v2 bundle: `C:\Users\User\apex-wt\mev-kit-v2\state\releases\apex-mev-launch-v2.tar.gz`. The v1 bundle and the shared checkout's `mev_bot/` are untouched.
-- **Live dry run** (keeper v2 on real HyperEVM, 158 scans, 35 min): 0.30% pool pairs showed 0.3–6 bp spreads against a 56–60 bp fee hurdle (0 executable); 0 liquidatable (closest HF 1.111); public-RPC latency p50 8 s / p90 31 s, so **a private RPC is required**. 5 bp vs 30 bp WHYPE/USDT0 pools sat at 21–24 bp against a 35 bp hurdle.
-- **Open owner decisions:**
-  1. Merge #132; this replaces the sealed v1 kit.
-  2. Move the shared checkout onto `origin/feat/agent-desk`. It touches files the running UI server reads, so it is owner-gated; nothing would be lost (see the capture note above).
-  3. `install_all_tasks.ps1` is held back: it adds a 15-min `run_master_all_stacks` task while `keepalive.ps1` already runs that loop (two writers).
-  4. The `stack_omni` Grand Main overlay has never applied a tilt (key `latest_target_weights` vs writer `target_weights`). Turning it on adds testnet risk.
-  5. GitHub rulesets: the required check is exactly `Fast Gate (Security, JS, Live & UI)`. A code-owner rule cannot be satisfied while PRs are authored by the only code owner.
-  6. Cut `chassis_lab`'s top-level `throne_lab` import (research loaded on mainnet full passes).
-- **Launch needs from the owner:** cold owner + treasury addresses; a fresh hot deployer funded with $50–100 HYPE and activated on HyperCore; a private HyperEVM RPC/WS; a Tokyo VPS. Then `APEX_DEPLOY_ARMED=1 npm run deploy:live`, followed by `APEX_MEV_LIVE_ARMED=1` (`mev_bot/README_DEPLOY.md`).
 
 ---
 
@@ -238,6 +177,32 @@
 **Open (owner and main agent):**
 - Merge the two pending clusters into `HL_EDGE` (+29 and +36 judged variants). This is protected, so the main agent does it.
 - Optionally run the map loop on an always-on host for 14 days or more, then run `evaluate`.
+
+## 2026-11-26 (Claude, sub-agent): HL market-making engine with a Binance lead (`hl_mm_engine`, Lane A)
+
+**Branch and code.**
+- Branch `t3/hl-market-making-engine`, base `feat/agent-desk`.
+- Registration `docs/pending/hl_mm_engine.md`, committed in `40c481c6` before any result.
+- Code: `apex/strategies/hl_mm/` (policy, risk, queue-aware sim, lead, data, study, paper) and `scripts/run_hl_mm_paper.py`.
+- Report: `docs/research/mm/REPORT.md`.
+
+**Result: FAIL on all 4 families (development); holdout NOT opened.**
+- Growth-mode HIP-3: −0.72 bp a fill, break-even maker −0.42 bp.
+- Majors: −2.34 bp, break-even −0.84 bp.
+- The Binance lead is real (200–250 ms; paired t ≈ 4 on HIP-3) but does not cover adverse selection at any published tier.
+
+**Verified.**
+- `tests/test_hl_mm.py`: 34 passed.
+- live_reachability + lane_guard + venue_tape + production_rescore: 44 passed.
+- `security_audit`: 7/7.
+- `check_lane_guard`: PASS_LANE_A.
+
+**Data (gitignored, main checkout).** `data/hl_mm/` (Binance aggTrades and HL caches) and `reports/hl_mm/`.
+
+**Open.**
+- The main agent merges the cluster (+1).
+- Run the paper shadow on the Tokyo server only as a measurement (REPORT §7).
+
 
 ---
 
