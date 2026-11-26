@@ -14,9 +14,12 @@ Pieces with no Python original (the L2 book replay and the matching-engine proto
 from __future__ import annotations
 
 import json
+import operator
 import os
+import re
 import sys
 import time
+from decimal import Context, Decimal, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -101,11 +104,80 @@ def amount_to_precision(sz: float, sz_decimals: int, reduce_only: bool = False) 
     return "0" if out in ("-0", "") else out
 
 
+_DECIMAL_TEXT = re.compile(r"[^\S\x1c-\x1f]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)[^\S\x1c-\x1f]*")
+# Dec allows a 36-digit coefficient and exponents from -400 to 400. Aligning
+# two such values for subtraction can require 836 digits.
+_DECIMAL_CONTEXT = Context(prec=836, rounding=ROUND_HALF_EVEN, Emin=-9999, Emax=9999, clamp=0, traps=[])
+
+
+def _parse_decimal_text(text: str) -> Decimal:
+    match = _DECIMAL_TEXT.fullmatch(text)
+    if match is None:
+        raise ValueError("expected finite decimal text")
+    value = Decimal(match[1], context=_DECIMAL_CONTEXT.copy())
+    _, digits, exponent = value.as_tuple()
+    if not value.is_finite() or len(digits) > 36 or not -400 <= exponent <= 400:
+        raise ValueError("decimal text out of range")
+    return value
+
+
+def _size_decimals(sz_decimals: int) -> int:
+    places = operator.index(sz_decimals)
+    if not 0 <= places <= 8:
+        raise ValueError("sz_decimals must be between 0 and 8")
+    return places
+
+
+def _plain_decimal(value: Decimal) -> str:
+    if value.is_zero():
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def price_to_precision_str(px: str, sz_decimals: int, spot: bool = False) -> str:
+    """Round exact decimal text to Hyperliquid's price precision."""
+    places = _size_decimals(sz_decimals)
+    if available() and hasattr(_core, "price_to_precision_str"):
+        return _core.price_to_precision_str(px, places, bool(spot))
+    price = _parse_decimal_text(px)
+    if price <= 0:
+        raise ValueError("price must be positive")
+    with localcontext(_DECIMAL_CONTEXT):
+        price = price.quantize(Decimal((0, (1,), min(0, price.adjusted() - 4))), rounding=ROUND_HALF_UP)
+        tick = Decimal((0, (1,), places - (8 if spot else 6)))
+        return _plain_decimal(price.quantize(tick, rounding=ROUND_HALF_UP))
+
+
+def amount_to_precision_str(sz: str, sz_decimals: int, reduce_only: bool = False) -> str:
+    """Round exact size text, cutting toward zero for reduce-only orders."""
+    places = _size_decimals(sz_decimals)
+    if available() and hasattr(_core, "amount_to_precision_str"):
+        return _core.amount_to_precision_str(sz, places, bool(reduce_only))
+    size = _parse_decimal_text(sz)
+    with localcontext(_DECIMAL_CONTEXT):
+        lot = Decimal((0, (1,), -places))
+        return _plain_decimal(size.quantize(lot, rounding=ROUND_DOWN if reduce_only else ROUND_HALF_UP))
+
+
+def margin_distance_sigma(mark: str, liq: str, sigma_1d: str, is_short: bool = True) -> str:
+    """Return signed liquidation distance in daily sigma units, rounded once to 28 significant digits (ties to even)."""
+    if available() and hasattr(_core, "margin_distance_sigma"):
+        return _core.margin_distance_sigma(mark, liq, sigma_1d, bool(is_short))
+    mark_px, liq_px, sigma = map(_parse_decimal_text, (mark, liq, sigma_1d))
+    if min(mark_px, liq_px, sigma) <= 0:
+        raise ValueError("mark, liquidation price and daily sigma must be positive")
+    with localcontext(_DECIMAL_CONTEXT) as ctx:
+        distance = liq_px - mark_px if is_short else mark_px - liq_px
+        denominator = mark_px * sigma
+        ctx.prec = 28
+        return _plain_decimal(distance / denominator)
+
+
 def notional_ok(px: str, sz: str, min_usd: int = 10) -> bool:
     """price * size >= the venue's $10 minimum, exactly (decimal strings, as the venue sends and takes them)."""
     if available():
         return _core.notional_ok(str(px), str(sz), int(min_usd))
-    from decimal import Decimal
     return Decimal(str(px)) * abs(Decimal(str(sz))) >= Decimal(int(min_usd))
 
 

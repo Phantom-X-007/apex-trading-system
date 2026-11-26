@@ -1,7 +1,21 @@
 //! Property tests for the Hyperliquid rounding: idempotent, valid by the venue's own rule, and a reduce-only size never grows.
 use apex_core::fixed::{Dec, Qty};
 use apex_core::hl::{is_valid_price, is_valid_size, reduce_only_size, round_price, round_price_dec, round_size, round_size_dec, MarketKind};
+use apex_core::hl::{amount_to_precision_str, margin_distance_sigma, price_to_precision_str};
 use proptest::prelude::*;
+
+#[test]
+fn decimal_text_keeps_digits_on_both_sides_of_rounding_boundaries() {
+    assert_eq!(price_to_precision_str("99999.499999999999999999", 0, MarketKind::Perp).unwrap(), "99999");
+    assert_eq!(price_to_precision_str("99999.5", 0, MarketKind::Perp).unwrap(), "100000");
+    assert_eq!(amount_to_precision_str("0.124999999999999999", 2, false).unwrap(), "0.12");
+    assert_eq!(amount_to_precision_str("-0.129", 2, true).unwrap(), "-0.12");
+    assert_eq!(margin_distance_sigma("3", "4", "1", true).unwrap(), "0.3333333333333333333333333333");
+    for bad in ["", "NaN", "Inf", "0", "-1"] {
+        assert!(price_to_precision_str(bad, 0, MarketKind::Perp).is_err());
+        assert!(margin_distance_sigma("1", bad, "1", true).is_err());
+    }
+}
 
 fn kind() -> impl Strategy<Value = MarketKind> {
     prop_oneof![Just(MarketKind::Perp), Just(MarketKind::Spot)]
@@ -14,6 +28,19 @@ fn price() -> impl Strategy<Value = f64> {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    #[test]
+    fn margin_distance_preserves_sign_and_exact_cancellation(mark in 1u32..1_000_000, delta in 0u32..1_000_000) {
+        let liq = (mark + delta).to_string();
+        let unit_liq = (mark + 1).to_string();
+        let sigma = delta.max(1).to_string();
+        let mark = mark.to_string();
+        let short = margin_distance_sigma(&mark, &liq, &sigma, true).unwrap();
+        let long = margin_distance_sigma(&mark, &liq, &sigma, false).unwrap();
+        let unit_delta = margin_distance_sigma(&mark, &unit_liq, "1", true).unwrap();
+        prop_assert_eq!(&short, if delta == 0 { "0" } else { unit_delta.as_str() });
+        prop_assert_eq!(long, if delta == 0 { "0".to_string() } else { format!("-{short}") });
+    }
 
     #[test]
     fn price_rounding_is_idempotent_and_valid(px in price(), szd in 0u32..=6, k in kind()) {
