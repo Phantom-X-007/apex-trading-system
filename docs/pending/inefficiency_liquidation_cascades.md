@@ -154,3 +154,16 @@ HL hourly funding is charged when a settlement falls in (fill, exit].
 - Passing earns a paper-shadow sleeve spec, not capital.
 
 Code: `apex/strategies/cascade_study.py` (pure), `apex/strategies/inefficiency_data.py` (I/O), `scripts/hl_liq_map.py`. Report: `docs/research/inefficiency/CASCADES.md`.
+
+## Result (appended after the run; the registration above is unchanged)
+
+- **Run:** development 2026-11-26. The holdout was opened once, recorded in `reports/inefficiency_holdouts_opened.txt` before it was read.
+- **H1:** failed, in the opposite direction. HL cascades *continue*: holdout fr 10 s +3.8 bp (t 3.9), fr 1 min +11.9 bp (t 2.7), event − C1 +10.6 bp (t 2.8). Binance is not significant.
+- **H2:** hit-side depth falls to 0.72–0.81 and is back to 80 % in about 45 s.
+- **H3:** failed.
+  - HL `k10_H60_armed` made 0 holdout fills.
+  - Binance `k3_H60_armed` made 57 fills at −48.5 bp each (−$2,751), with DSR 0.01 and development PBO 0.67.
+  - On the 1 m-bar long window, all 9 holdout cells are negative.
+- **H4:** undecided. The forward window was 0.5 h.
+- **Trial count:** this cluster adds 36 judged variants.
+- **Report:** `docs/research/inefficiency/CASCADES.md`.

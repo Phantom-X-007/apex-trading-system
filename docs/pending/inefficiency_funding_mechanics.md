@@ -131,3 +131,13 @@ HL perps are measured on the tape window at 1m from the `bbo` mid, and on the 15
 A component passes only on its own bar. Passing earns a paper-shadow sleeve spec, never capital (GROUND_TRUTH 5). One trial cluster: 27 + 2 judged variants. M1 and M2 are measurements.
 
 Code: `apex/strategies/funding_mechanics.py` (pure) and `apex/strategies/inefficiency_data.py` (I/O). Report: `docs/research/inefficiency/FUNDING.md`.
+
+## Result (appended after the run; the registration above is unchanged)
+
+- **Run:** development 2026-11-26. The holdout was opened once, recorded in `reports/inefficiency_holdouts_opened.txt` at commit `6b67df28`.
+- **M1:** confirmed and public. Binance MAE in the holdout was 0.15 bp, R² 0.76. HL MAE was 0.002 bp at T − 1 min.
+- **M2:** the Binance basis compresses into the settlement (holdout t −3.1 to −5.4), by 0.3–3 bp. Real, but not tradable.
+- **M3:** failed. Holdout captures: 0 (selected x30 y30 θ2.0; development PBO 0.68).
+- **M4:** failed. 3 holdout events (−126 bp at 8 h); there is no predictable funding spread after a cap.
+- **Trial count:** this cluster adds 29 judged variants.
+- **Report:** `docs/research/inefficiency/FUNDING.md`.

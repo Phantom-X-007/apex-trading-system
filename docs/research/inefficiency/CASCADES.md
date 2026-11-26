@@ -197,7 +197,23 @@ The opening is recorded in `reports/inefficiency_holdouts_opened.txt`.
 
 **Forward test.** The rule is a hit when price reaches the map level and travels 0.5 % further within 10 min. It is compared with the mirrored level and with a random empty bin, out of sample only.
 
-FORWARD_RESULTS_PLACEHOLDER
+**Forward result so far (`scripts/hl_liq_map.py evaluate`, 2026-11-26 07:24 UTC).**
+
+| | Value |
+|---|---|
+| Snapshots | 1 |
+| Forward window | **0.52 hours** |
+| Snapshot-coin-sides | 14 (registered minimum: 30, with ≥ 24 h horizons) |
+| Map levels reached | 0 of 14 |
+| Mirrored levels reached | 0 |
+| Random empty bins reached | 3 of 14 (21 %; random bins can sit next to the mark) |
+
+**Undecided, as registered.** Half an hour cannot test a 24-hour horizon. The loop keeps writing one snapshot an hour at HH:40 while it runs. Here it was a session background job, so it stops with the session.
+
+**To get a verdict:**
+- Run `python scripts/hl_liq_map.py snapshot --loop --hours 720` from an always-on host, with `APEX_RATELIMIT_DIR` on the live budget. Each snapshot costs about 4,000 weight over 5 minutes.
+- Run `evaluate` after at least 14 days: 10 coins × 2 sides × about 300 snapshots, well past the 30-row minimum.
+- Every snapshot is scored only on 1-minute bars that open after it.
 
 ## 7. What would be worth a registration next (not done here; Lane A only)
 

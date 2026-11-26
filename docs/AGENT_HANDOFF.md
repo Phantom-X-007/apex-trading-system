@@ -205,3 +205,36 @@
    - `setWhitelistedBatch` for the new pools.
 3. RedStone Atom onboarding (contacting a third party).
 4. The mainnet pilot cap and arming. The `hl_core` 12-week verdict is about 2027-01-28.
+
+## 2026-11-26 (Claude, research sub-agent): funding-settlement and liquidation-cascade inefficiency studies (Lane A)
+
+**Branch:** `research/inefficiency-funding-cascades`, base `feat/agent-desk`. Lane A only.
+- Both registrations (`docs/pending/inefficiency_{funding_mechanics,liquidation_cascades}.md`) were committed before any run, in `dc89bb4a`.
+- Reports: `docs/research/inefficiency/{FUNDING,CASCADES}.md`.
+
+**Study 1 (funding):** no sleeve.
+- Settlements are predictable on both venues, which makes the forecast public, not an edge.
+- The Binance basis compresses 0.3–3 bp into settlement (replicated). That is below one round trip.
+- The settlement capture made 0 holdout captures.
+- Cap events: 3 in the holdout, and there is no predictable spread after them.
+
+**Study 2 (cascades):** no sleeve.
+- HL cascades continue over 10–60 s (holdout t 2.7–3.9).
+- Resting limits into cascades lose: Binance −48.5 bp per fill, HL 0 fills.
+- The liquidation map (`scripts/hl_liq_map.py`) is built, but its forward window was 0.5 h, so it is undecided.
+
+**Data and state (main checkout, gitignored):**
+- `data/inefficiency/` (about 3 GB: Binance archives, HL funding and candles, the tape split per coin and day).
+- `state/liq_map/*.json.gz` (hourly snapshots; no addresses).
+- `reports/inefficiency/*.json`.
+- Both holdout openings are recorded in `reports/inefficiency_holdouts_opened.txt` and `holdout_openings.jsonl`.
+
+**Verified:**
+- `tests/test_inefficiency_studies.py`: 22 passed.
+- `test_live_reachability` and `test_lane_guard`: 21 passed.
+- `security_audit`: 7/7 PASS.
+- `check_lane_guard`: PASS_LANE_A.
+
+**Open (owner and main agent):**
+- Merge the two pending clusters into `HL_EDGE` (+29 and +36 judged variants). This is protected, so the main agent does it.
+- Optionally run the map loop on an always-on host for 14 days or more, then run `evaluate`.
