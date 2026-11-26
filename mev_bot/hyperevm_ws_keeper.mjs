@@ -1,6 +1,8 @@
 /**
- * APEX MEV kit v2 — HyperEVM (chain 999) keeper: cross-pool flash-swap arbitrage and zero-capital HyperLend
- * liquidations through the sealed ApexAtomicFlashExecutor v2. All logic lives in keeper_engine.mjs.
+ * APEX MEV kit v2.1 — HyperEVM (chain 999) keeper: cross-pool flash-swap arbitrage, zero-capital HyperLend
+ * liquidations and Morpho Blue liquidations (morpho_scanner.mjs) through the sealed ApexAtomicFlashExecutor v2. All
+ * logic lives in keeper_engine.mjs. APEX_HYPEREVM_INDEX_RPC_URL (optional) serves the Morpho log index: an endpoint that
+ * answers wide eth_getLogs ranges (rpc.hyperlend.finance serves 500k blocks) finishes the first index in minutes.
  *
  * Ships DRY_RUN (liveBroadcast: false). Without APEX_EXECUTOR_ADDRESS it prices every opportunity against a virtual
  * copy of the sealed bytecode (eth_call state overrides), so the dry run shows what the deployed contract would capture.
@@ -31,6 +33,7 @@ try {
 
 const RPC_URL = process.env.APEX_HYPEREVM_RPC_URL || PUBLIC_RPC;
 const WS_URL = process.env.APEX_HYPEREVM_WS_URL || "";
+const INDEX_RPC_URL = process.env.APEX_HYPEREVM_INDEX_RPC_URL || "";
 const STARTUP_EVENT = { mode: "DRY_RUN_WS_KEEPER", liveBroadcast: false };
 
 function operatorKey() {
@@ -72,10 +75,16 @@ async function main() {
     signer = new ethers.Wallet(key, provider);
   }
 
-  const keeper = createKeeper({ rpc, config, artifact, signer, provider, mids });
+  const indexRpc = INDEX_RPC_URL && INDEX_RPC_URL !== RPC_URL ? makeRpc(INDEX_RPC_URL, { timeoutMs: 30_000 }) : null;
+  const keeper = createKeeper({ rpc, indexRpc, config, artifact, signer, provider, mids });
   const info = await keeper.init();
   console.log(`[keeper v2] ${config.liveArmed ? "LIVE_ARMED" : STARTUP_EVENT.mode} executor=${info.executor}${info.virtual ? " (virtual: dry-run pricing of the sealed bytecode)" : ""} pools=${info.pools}`);
   for (const r of info.rejected) console.log(`[keeper v2] pool refused: ${r.label} — ${r.reasons.join("; ")}`);
+  const ms = info.morphoScanner;
+  if (ms) {
+    console.log(ms.error ? `[keeper v2.1] Morpho scanner off: ${ms.error}` : `[keeper v2.1] Morpho scanner: ${ms.markets} markets, multicall=${ms.multicall}, cursor=${ms.cursor ?? "none (indexing from the first market)"}, known=${ms.known}, oracle feeds watched=${ms.oracleWatch}`);
+    for (const d of ms.disabled || []) console.log(`[keeper v2.1] Morpho market off: ${d.label} — ${d.reason}`);
+  }
 
   const report = (ev) =>
     console.log(
@@ -83,6 +92,8 @@ async function main() {
         `spreads=${(ev.pairSpreads || []).map((s) => `${s.pair}:${s.spreadBp}bp`).join(" ") || "-"} ` +
         `arb=${ev.arbOpportunity ? `${ev.arbOpportunity.kind} net=$${ev.arbOpportunity.netUsd ?? "?"}` : "-"} ` +
         `borrowers=${ev.activeBorrowers} liq=${ev.liquidatableNow}` +
+        (ev.morphoScan ? ` morpho=${ev.morphoScan.positions}pos/${ev.morphoScan.atRisk}risk/${ev.morphoLiquidatableNow}liq${ev.morphoScan.index && !ev.morphoScan.index.complete ? ` idx-behind=${ev.morphoScan.index.behind}` : ""}` : "") +
+        (ev.morphoOpportunity?.netUsd != null ? ` morphoNet=$${ev.morphoOpportunity.netUsd}` : "") +
         (ev.executionResult ? ` exec=${ev.executionResult.status}` : "") +
         (ev.breaker !== "OK" ? ` BREAKER=${ev.breaker}` : "")
     );

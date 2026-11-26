@@ -35,12 +35,14 @@ import {
   TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE, ORACLE_ANCHOR_BAND,
   inspectPool, priceRequests, decodeSqrtPrice, ethCall, decodeResult, sleep, revertDataOf, IFACE, priceToken0InToken1,
 } from "./hyperevm_common.mjs";
+import { createMorphoScanner, MORPHO_MARKETS, MORPHO_START_BLOCK } from "./morpho_scanner.mjs";
 
 export const STEP_V3 = 1;
 export const STEP_ALGEBRA = 2;
 export const FLASH_MORPHO = 1;
 export const FLASH_AAVE = 2;
 const MAX = ethers.MaxUint256;
+const ERROR_STRING = new ethers.Interface(["error Error(string)"]);
 const VIRTUAL_EXECUTOR = "0x00000000000000000000000000000000a9e7c0de";
 const VIRTUAL_OPERATOR = "0x00000000000000000000000000000000a9e70001";
 const VIRTUAL_TREASURY = "0x00000000000000000000000000000000a9e70002";
@@ -83,6 +85,8 @@ export function loadConfig(env = process.env) {
   const fracs = list("APEX_LIQ_FRACTIONS", "1,0.5,0.2,0.1,0.05,0.02").filter((x) => x <= 1).sort((a, b) => b - a);
   if (fracs.length === 0) throw new Error("config APEX_LIQ_FRACTIONS has no valid fractions in (0, 1]");
   const priorityGwei = num("APEX_PRIORITY_GWEI", 0.01, { min: 0, max: 100 });
+  const mfracs = list("APEX_MORPHO_FRACTIONS", "1,0.5,0.2,0.05").filter((x) => x <= 1).sort((a, b) => b - a);
+  if (mfracs.length === 0) throw new Error("config APEX_MORPHO_FRACTIONS has no valid fractions in (0, 1]");
   const maxPriorityGwei = num("APEX_MAX_PRIORITY_GWEI", 50_000, { min: 0, max: 1_000_000 });
   if (priorityGwei > maxPriorityGwei) throw new Error("config APEX_PRIORITY_GWEI (the bid floor) is above APEX_MAX_PRIORITY_GWEI");
   return {
@@ -112,6 +116,18 @@ export function loadConfig(env = process.env) {
     logMaxBytes: num("APEX_LOG_MAX_BYTES", 50 * 1024 * 1024, { min: 1024 }),
     arbSizesUsd: sizes,
     liqFractions: fracs,
+    // Morpho Blue liquidation scanner (morpho_scanner.mjs); needs APEX_MORPHO_ADDRESS (the verified default) and
+    // APEX_MORPHO_SCAN != 0. Its log index is best served by APEX_HYPEREVM_INDEX_RPC_URL (wide eth_getLogs ranges).
+    morphoScan: env.APEX_MORPHO_SCAN !== "0",
+    morphoEveryN: num("APEX_MORPHO_EVERY_N", 1, { min: 1, max: 1000 }),
+    morphoAtRiskHf: num("APEX_MORPHO_AT_RISK_HF", 1.05, { min: 1, max: 2 }),
+    morphoReconcileMs: num("APEX_MORPHO_RECONCILE_MS", 600_000, { min: 10_000 }),
+    morphoStartBlock: num("APEX_MORPHO_START_BLOCK", MORPHO_START_BLOCK, { min: 0 }),
+    morphoLogChunkBlocks: num("APEX_MORPHO_LOG_CHUNK_BLOCKS", 200_000, { min: 500, max: 1_000_000 }),
+    morphoIndexReqsPerScan: num("APEX_MORPHO_INDEX_REQS_PER_SCAN", 4, { min: 1, max: 200 }),
+    morphoFractions: mfracs,
+    morphoBisectSteps: num("APEX_MORPHO_BISECT_STEPS", 3, { min: 0, max: 12 }),
+    morphoMaxRoutes: num("APEX_MORPHO_MAX_ROUTES", 3, { min: 1, max: 12 }),
   };
 }
 
@@ -477,6 +493,8 @@ export function createKeeper({
   rpc, config, artifact, signer = null, provider = null, mids, stateDir = path.join(ROOT, "state", "paper", "mev_bot"),
   borrowerCachePath = path.join(ROOT, "state", "paper", "hyperlend_keeper", "borrowers_cache.json"),
   now = () => Date.now(), log = console.log, poolsList = POOLS, extraOverrides = null,
+  indexRpc = null, morphoMarkets = MORPHO_MARKETS,
+  morphoCachePath = path.join(ROOT, "state", "paper", "morpho_keeper", "positions_cache.json"),
 }) {
   const iface = new ethers.Interface(artifact.abi);
   const state = {
@@ -505,8 +523,12 @@ export function createKeeper({
     tokenOracleAt: 0,
     hlOracle: null,
     totals: { executed: 0, reverted: 0, simulatedOpportunities: 0, wouldCaptureUsd: 0, capturedNetRaw: {} },
+    morphoInit: null,           // what the Morpho scanner's init reported (or its error)
     lastTx: null,
   };
+  const morpho = config.morpho && config.morphoScan
+    ? createMorphoScanner({ rpc, indexRpc, morpho: config.morpho, config, markets: morphoMarkets, cachePath: morphoCachePath, now, getPools: () => state.pools })
+    : null;
   const eventsLog = path.join(stateDir, "ws_events.jsonl");
   const statusPath = path.join(stateDir, "keeper_status.json");
 
@@ -545,7 +567,17 @@ export function createKeeper({
       state.exec = { ...v, overrides: { ...v.overrides, ...(extraOverrides || {}) }, virtual: true };
     }
     loadBorrowerCache();
-    return { pools: state.pools.length, rejected: state.rejectedPools, executor: state.exec.address, virtual: state.exec.virtual, armed: state.armed, morpho: config.morpho || null };
+    if (morpho) {
+      try {
+        state.morphoInit = await morpho.init();
+      } catch (err) {
+        state.morphoInit = { error: String(err?.message || err).slice(0, 160) };   // arbitrage and HyperLend keep running
+      }
+    }
+    return {
+      pools: state.pools.length, rejected: state.rejectedPools, executor: state.exec.address, virtual: state.exec.virtual, armed: state.armed,
+      morpho: config.morpho || null, morphoScanner: state.morphoInit,
+    };
   }
 
   // ---- simulation / execution -------------------------------------------------------------------------------
@@ -562,6 +594,7 @@ export function createKeeper({
         try {
           const p = iface.parseError(d);
           if (p?.name === "InsufficientProfit") return { ok: true, profit: BigInt(p.args[0]) };
+          if (!p && d.startsWith("0x08c379a0")) return { ok: false, reason: `REVERT: ${ERROR_STRING.parseError(d).args[0]}`.slice(0, 120) };
           return { ok: false, reason: p ? p.name : d.slice(0, 10) };
         } catch {
           return { ok: false, reason: d.slice(0, 10) };
@@ -588,6 +621,7 @@ export function createKeeper({
     const blockGasLimit = smallBlockLimit(blk?.gasLimit ? BigInt(blk.gasLimit) : 0n);
     return {
       blockNumber: blk?.number ? Number(BigInt(blk.number)) : 0,
+      timestamp: blk?.timestamp ? Number(BigInt(blk.timestamp)) : Math.floor(now() / 1000),
       baseFeeWei,
       blockGasLimit,
       fees: feePlan({ baseFeeWei, priorityWei: gweiToWei(config.priorityGwei), maxGasWei: gweiToWei(config.maxGasGwei) }),
@@ -1051,6 +1085,52 @@ export function createKeeper({
     return { calls: calls.slice(0, 36), reason: calls.length ? null : reasons.join("; ") || "NO_CANDIDATES" };
   }
 
+  // ---- Morpho Blue liquidations (path E) ------------------------------------------------------------------
+  async function scanMorpho(gctx, px) {
+    if (!state.morphoInit || state.morphoInit.error) {
+      // init failed (or never ran): retry at most once a minute; the rest of the scan is unaffected
+      if (now() - (state.morphoInitAt || 0) < 60_000) return { enabled: true, error: `not initialised: ${state.morphoInit?.error || "init pending"}`, opportunity: null, execution: null };
+      state.morphoInitAt = now();
+      try {
+        state.morphoInit = await morpho.init();
+      } catch (err) {
+        state.morphoInit = { error: String(err?.message || err).slice(0, 160) };
+        return { enabled: true, error: state.morphoInit.error, opportunity: null, execution: null };
+      }
+    }
+    const sum = await morpho.refresh({ head: gctx.blockNumber, timestamp: gctx.timestamp, px });
+    const out = { enabled: true, ...sum, targets: undefined, opportunity: null, execution: null };
+    if (!sum.targets.length) return out;
+    const considered = [];
+    for (const target of sum.targets.slice(0, config.liqMaxBorrowers)) {
+      const who = { market: target.market.label, borrower: target.pos.user, hf: +target.hf.toFixed(6), debtUsd: +target.debtUsd.toFixed(2) };
+      const plan = await morpho.plan(target, { simulate, poolStep });
+      if (!plan.calls.length) {
+        considered.push({ ...who, status: plan.reason, sizing: plan.sizing });
+        continue;
+      }
+      const { best, tried } = await chooseBest(plan.calls, gctx, px);
+      if (!best) {
+        considered.push({ ...who, status: "UNPROFITABLE", tried: tried.slice(0, 6), sizing: plan.sizing });
+        continue;
+      }
+      state.totals.simulatedOpportunities += 1;
+      if (best.fits && best.floorOk && best.bid?.ok && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
+      out.opportunity = {
+        kind: "MORPHO_LIQUIDATION", ...who, marketId: target.market.id, oracle: target.market.oracle, lif: Number(target.market.lif) / 1e18,
+        choice: best.label, route: best.route, fraction: best.fraction,
+        seizedCollateral: Number(best.seizedAssets) / 10 ** target.market.dec.col, repaidLoan: Number(best.repaidAssets) / 10 ** target.market.dec.loan,
+        profitUsd: +best.profitUsd.toFixed(4), gasCostUsd: best.gasCostUsd == null ? null : +best.gasCostUsd.toFixed(5),
+        netUsd: best.netUsd == null ? null : +best.netUsd.toFixed(4), gas: best.gasUnits.toString(), gasEstimated: best.gasEstimated,
+        fits: best.fits, floorOk: best.floorOk, bid: bidView(best), sizing: plan.sizing, considered,
+      };
+      out.execution = await maybeExecute(best, null);          // fresh gas context: sizing takes time
+      return out;
+    }
+    out.opportunity = { kind: "MORPHO_LIQUIDATION", status: "NONE_PROFITABLE", considered };
+    return out;
+  }
+
   // ---- one scan -----------------------------------------------------------------------------------------------
   async function scanOnce() {
     const t0 = now();
@@ -1070,7 +1150,15 @@ export function createKeeper({
       await refreshBorrowers(gctx.blockNumber);
       liq = await scanLiquidations(gctx, px);
     }
-    const execution = arb.execution?.txHash ? arb.execution : liq.execution?.txHash ? liq.execution : arb.execution || liq.execution;
+    let mo = { enabled: false, opportunity: null, execution: null };
+    if (morpho && state.scans % config.morphoEveryN === 0) {
+      try {
+        mo = await scanMorpho(gctx, px);
+      } catch (err) {
+        mo = { enabled: true, error: String(err?.message || err).slice(0, 160), opportunity: null, execution: null };
+      }
+    }
+    const execution = [arb.execution, liq.execution, mo.execution].find((x) => x?.txHash) || arb.execution || liq.execution || mo.execution;
     const gate = state.breaker.canBroadcast();
     const event = {
       asOfUtc: new Date(now()).toISOString(),
@@ -1091,6 +1179,13 @@ export function createKeeper({
       closestBorrower: liq.closest,
       liquidationOpportunity: liq.opportunity,
       usdPricesOk: Boolean(m.HYPE),
+      morphoScan: mo.enabled ? {
+        positions: mo.positions, known: mo.known, atRisk: mo.atRisk, liquidatableNow: mo.liquidatableNow, unrouted: mo.liquidatableUnrouted,
+        index: mo.index, triggers: mo.triggers, latencyMs: mo.latencyMs, error: mo.error || null,
+      } : null,
+      morphoLiquidatableNow: mo.liquidatableNow ?? 0,
+      morphoClosest: mo.closest ?? null,
+      morphoOpportunity: mo.opportunity ?? null,
     };
     appendEvent(event);
     writeStatus(event);
@@ -1118,6 +1213,7 @@ export function createKeeper({
       pools: state.pools.map((p) => ({ label: p.label, callback: p.callback, feePpm: p.feePpm })), rejectedPools: state.rejectedPools,
       morpho: config.morpho || null, borrowersTracked: state.borrowers.length, totals: state.totals, lastTx: state.lastTx,
       dailyGasHype: Number(state.breaker.dailyGasWei) / 1e18,
+      morphoScanner: morpho ? { init: state.morphoInit, ...morpho.status() } : null,
       dailyPriorityHype: Number(state.breaker.dailyPriorityWei) / 1e18,
       bidPolicy: {
         share: config.priorityBidShare, floorGwei: config.priorityGwei, maxPriorityGwei: config.maxPriorityGwei,
@@ -1135,7 +1231,7 @@ export function createKeeper({
     }
   }
 
-  return { init, scanOnce, state, simulate, refreshBorrowers, scanLiquidations, planLiquidation, chooseBest, maybeExecute, refreshTokenOracles, pricer };
+  return { init, scanOnce, state, simulate, refreshBorrowers, scanLiquidations, planLiquidation, chooseBest, maybeExecute, refreshTokenOracles, pricer, scanMorpho, morpho };
 }
 
 export { sleep };

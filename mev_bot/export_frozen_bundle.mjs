@@ -21,6 +21,7 @@ const EXTRA_CLEAN_FILES = [
   "mev_bot/README_DEPLOY.md",
   "mev_bot/artifacts/ApexAtomicFlashExecutor.json",
   "state/paper/hyperlend_keeper/borrowers_cache.json",
+  "state/paper/morpho_keeper/positions_cache.json",       // the Morpho log index (cursor + known positions), if built
 ];
 
 function copyFileClean(relPath, destRoot) {
