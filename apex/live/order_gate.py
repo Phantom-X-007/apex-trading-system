@@ -20,7 +20,8 @@ Any other order is blocked when:
              The hard limit, hl_core_exec.check_halt, still flattens the book at the full figure.
 
 Missing data blocks: no day start for today, an unreadable count (the rest of that day is then reductions only), equity that is not a finite
-positive number, no spot holding for the hedge (its sells are then not counted as reductions).
+positive number, no spot holding for the hedge (its sells are then not counted as reductions), a position that is not a finite number,
+and a limit (coin cap, day-loss limit or share, order size cap) that is not a finite number.
 
 Tickets: one plain-words line per order, PASS or BLOCK and why, appended to <state>/tickets.log before the first order goes. The orders
 that pass are added to the day's count at the same moment. Should either write fail, the Executioner sends reductions only.
@@ -222,6 +223,12 @@ class OrderGate:
         whole: List[str] = []                                  # reasons that hold every opening order in the cycle
         if not eq_ok:
             whole.append(f"equity: {equity!r} is not a finite positive number")
+        # A NaN limit compares False against everything, so `x > nan` would silently turn its check off: fail closed instead.
+        bad_limits = [f"{k} {v!r}" for k, v in (("coin cap", self.max_coin), ("day-loss limit", self.max_day),
+                                                ("order size cap", self.max_order_equity), ("day-loss soft share", self.day_loss_soft))
+                      if not math.isfinite(v)]
+        if bad_limits:
+            whole.append("limits: " + ", ".join(bad_limits) + " not a finite number")
         if planned_submissions > self.max_orders_cycle:
             whole.append(f"cycle: {planned_submissions} submissions planned, over the {self.max_orders_cycle} a cycle that no normal cycle comes near")
         if loss is None:
@@ -247,6 +254,8 @@ class OrderGate:
                 usd = o.qty * o.mid
                 if not reduces:
                     why.extend(whole)
+                    if not math.isfinite(cur):          # NaN failed `cur * side >= 0`, so the position check measured from flat
+                        why.append(f"position: {o.coin} held {cur!r}, not a finite number")
                     if before + reserved + counts[o.cloid] > self.max_orders_day:
                         why.append(f"day count: {before} submissions reserved on {self.day}, {reserved} passed in this cycle and "
                                    f"{counts[o.cloid]} needed for this order, the cap is {self.max_orders_day}")
@@ -258,7 +267,7 @@ class OrderGate:
                     if o.coin != self.hedge_coin and eq_ok and usd > self.max_order_equity * equity * (1 + TOL):
                         why.append(f"size: ${usd:,.2f} is {usd / equity:.1%} of equity, over the {self.max_order_equity:.0%} an order")
                 w = targets.get(o.coin)
-                if w is None or not isinstance(w, (int, float)) or not math.isfinite(w) or w == 0:
+                if w is None or isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w == 0:
                     why.append(f"target: {o.coin} has no approved target to open toward")
                 elif (w > 0) != (o.side > 0):
                     why.append(f"target: a {'buy' if o.side > 0 else 'sell'} against the target {w:+.4f}")
