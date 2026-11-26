@@ -108,6 +108,7 @@ class OrderGate:
         self._note = ""
         self.venue_skipped: Dict[str, str] = {}             # {coin: why}, orders the venue cannot take, set by the Executioner before check
         self._reserved = 0
+        self.net_spot = False                               # mainnet's spot leg (hl_core_exec.cycle): the hedge coin's cap is on perp plus spot
 
     # ------------------------------------------------------------------ the day's and minute's counts
     def _load_counts(self) -> None:
@@ -266,6 +267,8 @@ class OrderGate:
                     after = abs(base + o.side * o.qty) * o.mid / equity
                     if after > abs(w) * (1 + TOL) + 1e-9:
                         why.append(f"position: {o.coin} would be {after:.4f} of equity, past its target {abs(w):.4f}")
+                    if self.net_spot and o.coin == self.hedge_coin and _finite_pos(self.spot_qty):
+                        after = abs(base + o.side * o.qty + float(self.spot_qty)) * o.mid / equity     # the pair's net exposure
                     if after > self.max_coin * (1 + TOL) + 1e-9:
                         why.append(f"position: {o.coin} would be {after:.4f} of equity, past the coin cap {self.max_coin:.2f}")
             ok = not why

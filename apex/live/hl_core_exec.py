@@ -346,6 +346,19 @@ def set_aside_if_damaged(p: Path) -> Optional[Path]:
         return None
 
 
+def hedge_state(spot_qty: float, short_qty: float, target_qty: float, px: float, floor_usd: float) -> str:
+    """The spot leg's state from what is held (docs/design/mainnet_spot_leg.md section 3): flat, building, held, unwinding, or naked
+    (a short past the spot, which the rules never make). Quantities in HYPE; floor_usd is the band. Pure."""
+    band = floor_usd / px if px > 0 else 0.0
+    if short_qty - spot_qty > band:
+        return "naked"
+    if spot_qty <= band and short_qty <= band:
+        return "flat"
+    if spot_qty - target_qty > band:
+        return "unwinding"
+    return "building" if target_qty - spot_qty > band or spot_qty - short_qty > band else "held"
+
+
 def hedge_gap(targets: dict, spot_qty: float, perp_qty: float, px: float, equity: float) -> float:
     """Share of equity unhedged: spot, plus the short, less any HYPE the Binance sleeve means to hold. Zero is a true hedge."""
     if equity <= 0:
@@ -476,6 +489,8 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         rec.update(fault=fault, notes=[fault])
 
     hedge_only = exited = False
+    net = bool(getattr(spot, "nets_hedge", False))          # mainnet.MainnetSpot: the coin cap and gross see HYPE net of the spot held
+    spot_w = 0.0
     try:                                                    # orders may already be out: whatever happens next, the journal must say so
         if why:
             d = flatten_decision(why, cycle_id)
@@ -501,6 +516,11 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             if only is not None:                            # reductions only: a due coin towards its target if that takes risk off, the rest held
                 tgt = {c: (float(tgt.get(c, 0.0)) if c in only and _reduces(float(tgt.get(c, 0.0)), current.get(c, 0.0))
                            else current.get(c, 0.0)) for c in sorted(set(tgt) | set(current))}
+            held_w = spot.holding() * px_val / equity if net and equity > 0 else 0.0
+            spot_w = min(held_w, max(wanted_frac, 0.0))     # the spot this cycle leaves: any above the target is sold once the short allows
+            if held_w:                                      # reviewed as the pair's net HYPE; turned back into the perp's weight below
+                tgt = {**tgt, HEDGE_COIN: tgt.get(HEDGE_COIN, 0.0) + spot_w}
+                current = {**current, HEDGE_COIN: current.get(HEDGE_COIN, 0.0) + held_w}
             d = review(tgt, current, equity, age, cycle_id=cycle_id, limits=limits, paused=paused)
             if not d.approved and not paused and (age > limits.max_data_age_h or sw.TURNOVER_ALLOW_EXITS):      # stale targets (or M5 turnover hold) never block a due risk cut
                 orig_reason = d.reason
@@ -519,8 +539,11 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
                             exited = True
                             rec["notes"].append(f"{prefix}: closed {','.join(closing)}, which were due out, and left the rest alone")
 
+        if net and spot_w and d.approved and not why:
+            d = RiskDecision(True, {**d.targets, HEDGE_COIN: d.targets.get(HEDGE_COIN, 0.0) - spot_w}, d.reason, list(d.notes), d.cycle_id)
         rec.update({"approved": d.approved, "reason": d.reason, "risk_notes": list(d.notes), "flatten": bool(why)})
         if d.approved:
+            gate.net_spot = net
             try:
                 gate.spot_qty = spot.holding()              # the spot the hedge's short is set against, as the orders go
             except Exception:                               # unknown: the hedge's sells are then not counted as reductions
@@ -544,6 +567,13 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         held_after = venue.account()[1]
         gap = hedge_gap(targets, spot.holding(), held_after.get(HEDGE_COIN, 0.0), px_val, equity) if px_val > 0 else 0.0
         rec["hedge_gap"] = round(gap, 5)
+        if net and px_val > 0 and equity > 0:               # the spot leg's state, as the exchange now holds it
+            sleeve_q = 0.0 if why else float(targets["binance_sleeve_perps"].get(HEDGE_COIN, 0.0)) * equity / px_val
+            s_q, h_q = spot.holding(), max(sleeve_q - held_after.get(HEDGE_COIN, 0.0), 0.0)
+            state_ = hedge_state(s_q, h_q, wanted_frac * equity / px_val, px_val, max(BAND * equity, planner_min(venue)))
+            rec["hedge"] = {"state": state_, "spot": round(s_q, 6), "short": round(h_q, 6), "target": round(wanted_frac * equity / px_val, 6)}
+            if state_ == "naked":
+                rec["notes"].append(f"NAKED HEDGE SHORT: {h_q:.4f} HYPE short against {s_q:.4f} spot; the next pass cuts it to the spot")
         floor = planner_min(venue)                          # dust under the venue's minimum (SPX, $0.37) cannot be closed and is not a failed flatten
         left = sorted(c for c, q in held_after.items() if q and (not mids.get(c) or abs(q) * float(mids[c]) >= floor)) if why and d.approved else []
         if left:                                            # a venue skip is not a failed order, so "flattened" alone would read as flat
