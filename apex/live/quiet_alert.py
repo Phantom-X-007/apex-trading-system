@@ -46,7 +46,7 @@ from typing import Callable, Optional
 
 import pandas as pd
 
-from .. import alert_config
+from .. import alert_config, singleton
 from ..compact import _try_lock, _unlock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,7 +78,12 @@ def armed_elsewhere(env=os.environ) -> Optional[str]:
         return None
     here = str(env.get("APEX_HOST_ID") or "").strip() or socket.gethostname()
     return host if host and host != here else None
-LOCK = ROOT / "state" / "locks" / "quiet_alert.lock"
+LOCK: Optional[Path] = None      # None: the main checkout's state/locks/quiet_alert.lock (singleton.shared_root), from every worktree
+
+
+def lock_path() -> Path:
+    """LOCK when set (tests), else the path `apex.singleton held quiet_alert` reads. A worktree whose .git file is broken raises SharedRootError."""
+    return Path(LOCK) if LOCK is not None else singleton.shared_root(ROOT) / "state" / "locks" / "quiet_alert.lock"
 
 QUIET_MIN = 12.0                 # the loop watches every 5 minutes and a pass may wait 10 for the runners' lock (stack_exec.LOCK_WAIT_S)
 REMIND_MIN = 60.0                # the first reminder; each later gap doubles, up to REMIND_MAX_MIN
@@ -207,8 +212,9 @@ def hold() -> Optional[int]:
     """This loop's lock, taken the way apex.singleton takes a loop's (an operating-system lock that goes with the process) and at the
     path it would use, so `apex.singleton held quiet_alert` sees it once that module lists the name. The descriptor, or None when
     another copy holds it."""
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    lock = lock_path()                               # SharedRootError propagates: the loop does not start on a lonely lock
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         _try_lock(fd)
     except OSError:
@@ -218,8 +224,12 @@ def hold() -> Optional[int]:
 
 
 def running() -> bool:
-    """True while a quiet_alert loop holds the lock. Taking and dropping a free lock changes nothing."""
-    fd = hold()
+    """True while a quiet_alert loop holds the lock. Taking and dropping a free lock changes nothing. A lock that cannot be found
+    (SharedRootError) reads as not running, so the hourly backstop checks itself: a second alert, never a silent watcher."""
+    try:
+        fd = hold()
+    except singleton.SharedRootError:
+        return False
     if fd is None:
         return True
     try:
@@ -477,7 +487,7 @@ def main(argv=None) -> int:
         print("another copy of quiet_alert is running (it holds state/locks/quiet_alert.lock); this one exits", flush=True)
         return 3
     try:                                             # who holds it, for the keepalive's restart request; nothing depends on it
-        LOCK.with_suffix(".pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        lock_path().with_suffix(".pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
     except OSError as e:
         print(f"pid file not written: {type(e).__name__}", flush=True)
     last = None
