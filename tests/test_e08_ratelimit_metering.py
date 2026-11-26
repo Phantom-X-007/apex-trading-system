@@ -22,6 +22,12 @@ class _Resp:
     def json(self):
         return self._body
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
 
 @pytest.fixture
 def spy_rl(monkeypatch):
@@ -55,7 +61,7 @@ def test_e08_venue_recorder_post_meters_hyperliquid_only(monkeypatch, spy_rl):
     import requests
     from apex import venue_recorder as vr
 
-    monkeypatch.setattr(requests, "post", lambda url, json=None, timeout=15: _Resp([["BTC", []]]))
+    monkeypatch.setattr(requests, "post", lambda url, json=None, timeout=15, headers=None: _Resp([["BTC", []]]))
     vr._post(vr.HYPERLIQUID, {"type": "predictedFundings"})
     assert spy_rl["acquire"] == [(20, "research", "mainnet")]
 
