@@ -183,6 +183,7 @@ jobs:
             tests/test_tca_microstructure.py \
             tests/test_portfolio_risk_engine.py \
             tests/test_onchain_flow_engine.py \
+            tests/test_intel_aggregator.py \
             tests/test_fast_gate_coverage.py
 
   full-suite:

@@ -61,6 +61,7 @@ CORE_TESTS = {
     "apex/tca_microstructure.py": ["tests/test_tca_microstructure.py"],
     "apex/fund/portfolio_risk_engine.py": ["tests/test_portfolio_risk_engine.py"],
     "apex/onchain_flow_engine.py": ["tests/test_onchain_flow_engine.py"],
+    "apex/intel_aggregator.py": ["tests/test_intel_aggregator.py"],
 }
 
 
