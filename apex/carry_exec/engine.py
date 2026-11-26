@@ -29,6 +29,8 @@ OPEN, CLOSE, REPAIR = "OPEN", "CLOSE", "REPAIR"
 LEAD, HEDGE, UNWIND = "lead", "hedge", "unwind"
 FLAT, ENTERING, HELD, REBALANCING, EXITING, BROKEN = "FLAT", "ENTERING", "HELD", "REBALANCING", "EXITING", "BROKEN"
 SEND, WAIT, IDLE = "SEND", "WAIT", "IDLE"
+DEFENSE_GREEN, DEFENSE_AMBER, DEFENSE_RED, DEFENSE_BLACK = "GREEN", "AMBER", "RED", "BLACK"
+_DEFENSE_RANK = {DEFENSE_GREEN: 0, DEFENSE_AMBER: 1, DEFENSE_RED: 2, DEFENSE_BLACK: 3}
 HL_MIN_ORDER_USDC = Decimal(10)          # GROUND_TRUTH 1.1: $10 minimum order on Hyperliquid
 
 
@@ -94,6 +96,16 @@ class CoinView:
     bn_rules: Optional[Rules] = None
     hl_rules: Optional[Rules] = None
     errors: Tuple[str, ...] = ()
+    hl_liq_px: Optional[Decimal] = None             # Hyperliquid reported liquidationPx for this short perp
+    daily_sigma: Optional[Decimal] = None           # fractional 1-day vol (e.g. 0.06 = 6%/day)
+
+
+@dataclass(frozen=True)
+class MarginDefense:
+    state: str
+    d_sigma: Optional[Decimal] = None
+    coin: Optional[str] = None
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -140,6 +152,11 @@ class Config:
     lev_max_open: Decimal = Decimal("4.5")
     lev_trim: Decimal = Decimal("6")
     lev_target: Decimal = Decimal("3")
+    liq_amber_sigma: Decimal = Decimal("4")         # d < 4 sigma: block openings
+    liq_red_sigma: Decimal = Decimal("3")           # d < 3 sigma: proportionally trim both legs
+    liq_black_sigma: Decimal = Decimal("2")         # d < 2 sigma: emergency reduce-only IOC on HL short FIRST
+    liq_default_daily_sigma: Decimal = Decimal("0.06")
+    liq_red_trim_frac: Decimal = Decimal("0.5")     # proportional cut in RED state when lev_trim alone isn't tighter
     bn_fee_bp: Decimal = Decimal("10")
     allow_neutralize: bool = True
     lead_fail_limit: int = 3
@@ -427,7 +444,8 @@ def _resolve(p: Pair, cv: Optional[CoinView], mk: Market, fl: Flags, cfg: Config
         broken = True
         events.append({"event": "BROKEN", "coin": coin, "imbalance": cfb.S(imb),
                        "why": "legging window passed" if expired else "hedge refused too often"})
-    stressed = fl.halt or fl.flatten or fl.reduce_only or broken
+    md = coin_margin_defense(p, cv, mk, cfg)
+    stressed = fl.halt or fl.flatten or fl.reduce_only or broken or md.state in (DEFENSE_RED, DEFENSE_BLACK)
     completing = clip is not None and clip.kind == OPEN and not stressed
     if imb > 0:
         reduce_opt = (BN, SELL, floor_to(min(imb, bn_sellable(p, cv, mk)), cv.bn_rules.step))
@@ -436,6 +454,9 @@ def _resolve(p: Pair, cv: Optional[CoinView], mk: Market, fl: Flags, cfg: Config
         reduce_opt = (HL, BUY, floor_to(-imb, cv.hl_rules.step))
         complete_opt = (BN, BUY, floor_to(-imb, cv.bn_rules.step))
     order = [complete_opt, reduce_opt] if completing else [reduce_opt] + ([complete_opt] if cfg.allow_neutralize else [])
+    if md.state in (DEFENSE_RED, DEFENSE_BLACK):
+        # Under RED/BLACK margin defense, never increase HL short exposure via NEUTRALIZE_FALLBACK.
+        order = [opt for opt in order if not (opt[0] == HL and opt[1] == SELL)]
     why_not: List[str] = []
     for venue, side, qty in order:
         bad = _venue_ready(venue, cv, mk, cfg) or _order_ok(venue, side, qty, cv)
@@ -468,15 +489,65 @@ def _lev(mk: Market) -> Optional[Decimal]:
     return mk.hl_total_ntl / mk.hl_account_value
 
 
+def coin_margin_defense(p: Pair, cv: Optional[CoinView], mk: Market, cfg: Config) -> MarginDefense:
+    """Classify one pair's Hyperliquid short liquidation distance `d` in units of 1-day sigma.
+
+    States: GREEN (d >= amber), AMBER (red <= d < amber, or stale HL book with liquidationPx: block openings,
+    rely on exchange stop, never fire a blind trade), RED (black <= d < red: proportional two-leg clip trim),
+    BLACK (d < black: emergency reduce-only IOC on HL short FIRST).
+    """
+    if p.perp >= 0 or cv is None or cv.hl_liq_px is None:
+        return MarginDefense(DEFENSE_GREEN, None, p.coin, "")
+    if cv.hl is None or not fresh(cv.hl, mk.now_ms, cfg) or cv.hl.mid <= 0:
+        return MarginDefense(DEFENSE_AMBER, None, p.coin, f"{p.coin} stale HL book; holding on exchange stop")
+    sigma = cv.daily_sigma if (cv.daily_sigma is not None and cv.daily_sigma > ZERO) else cfg.liq_default_daily_sigma
+    if sigma <= 0:
+        return MarginDefense(DEFENSE_AMBER, None, p.coin, f"{p.coin} non-positive sigma")
+    dist_frac = max(ZERO, (cv.hl_liq_px - cv.hl.mid) / cv.hl.mid)
+    d_sigma = dist_frac / sigma
+    q_d = d_sigma.quantize(Decimal("0.01"))
+    if d_sigma < cfg.liq_black_sigma:
+        return MarginDefense(DEFENSE_BLACK, d_sigma, p.coin, f"{p.coin} liq distance {q_d}s < {cfg.liq_black_sigma}s")
+    if d_sigma < cfg.liq_red_sigma:
+        return MarginDefense(DEFENSE_RED, d_sigma, p.coin, f"{p.coin} liq distance {q_d}s < {cfg.liq_red_sigma}s")
+    if d_sigma < cfg.liq_amber_sigma:
+        return MarginDefense(DEFENSE_AMBER, d_sigma, p.coin, f"{p.coin} liq distance {q_d}s < {cfg.liq_amber_sigma}s")
+    return MarginDefense(DEFENSE_GREEN, d_sigma, p.coin, "")
+
+
+def book_margin_defense(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> Tuple[MarginDefense, Dict[str, MarginDefense]]:
+    """Return `(worst_book_defense, per_coin_defense)` across all pairs in deterministic coin order."""
+    worst = MarginDefense(DEFENSE_GREEN)
+    per: Dict[str, MarginDefense] = {}
+    for c in sorted(pairs):
+        md = coin_margin_defense(pairs[c], mk.coins.get(c), mk, cfg)
+        per[c] = md
+        if _DEFENSE_RANK[md.state] > _DEFENSE_RANK[worst.state]:
+            worst = md
+    return worst, per
+
+
 def desired_qty(coins: Sequence[str], pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config,
                 targets: Optional[Mapping[str, Decimal]]) -> Dict[str, Optional[Decimal]]:
-    """Base quantity each pair should hold now: 0 under FLATTEN; None (hold) without targets or prices; otherwise the target in USDC,
-    capped by pair_cap_usdc, scaled to total_cap_usdc, trimmed when HL leverage is past lev_trim, floored to the coarse lot."""
+    """Base quantity each pair should hold now: 0 under FLATTEN or BLACK margin defense; proportionally trimmed under
+    RED margin defense or HL leverage past lev_trim; None (hold) without targets or prices unless RED/BLACK overrides."""
     out: Dict[str, Optional[Decimal]] = {}
     if fl.flatten:
         return {c: ZERO for c in coins}
+    _, per_def = book_margin_defense(pairs, mk, cfg)
     if targets is None:
-        return {c: None for c in coins}
+        for c in coins:
+            md = per_def.get(c)
+            p, cv = pairs.get(c), mk.coins.get(c)
+            if md is None or p is None or cv is None or cv.bn_rules is None or cv.hl_rules is None:
+                out[c] = None
+            elif md.state == DEFENSE_BLACK:
+                out[c] = ZERO
+            elif md.state == DEFENSE_RED:
+                out[c] = floor_to(p.spot * max(ZERO, ONE - cfg.liq_red_trim_frac), coarse_lot(cv))
+            else:
+                out[c] = None
+        return out
     want_val, px_of = {}, {}
     for c in coins:
         cv = mk.coins.get(c)
@@ -495,13 +566,19 @@ def desired_qty(coins: Sequence[str], pairs: Mapping[str, Pair], mk: Market, fl:
     for c, v in want_val.items():
         cv, px = mk.coins[c], px_of[c]
         try:
-            q = floor_to(v * scale / px, coarse_lot(cv))
+            lot = coarse_lot(cv)
+            q = floor_to(v * scale / px, lot)
         except DataError:
             out[c] = None
             continue
+        p = pairs.get(c)
         if trim is not None:
-            p = pairs.get(c)
-            q = min(q, floor_to((p.spot if p else ZERO) * trim, coarse_lot(cv)))
+            q = min(q, floor_to((p.spot if p else ZERO) * trim, lot))
+        md = per_def.get(c)
+        if md is not None and md.state == DEFENSE_BLACK:
+            q = ZERO
+        elif md is not None and md.state == DEFENSE_RED and p is not None:
+            q = min(q, floor_to(p.spot * max(ZERO, ONE - cfg.liq_red_trim_frac), lot))
         out[c] = q
     return out
 
@@ -514,6 +591,9 @@ def open_blockers(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config,
         why.append("FLATTEN")
     if fl.reduce_only:
         why.append("reduce-only mode")
+    book_def, _ = book_margin_defense(pairs, mk, cfg)
+    if book_def.state != DEFENSE_GREEN:
+        why.append(f"margin_defense {book_def.state}: {book_def.reason}")
     if targets is None:
         why.append("targets unknown or stale")
     if mk.fx is None or mk.fx_errors:
@@ -569,7 +649,31 @@ def _lead_of(cfg: Config, avail_bn: Decimal, avail_hl: Decimal, qty: Decimal, sh
     return BN if avail_bn / qty < avail_hl / qty else HL
 
 
-def _close_clip(p: Pair, cv: CoinView, d: Decimal, mk: Market, cfg: Config, wall_ms: int) -> Optional[Decision]:
+def _close_clip(p: Pair, cv: CoinView, d: Decimal, mk: Market, cfg: Config, wall_ms: int,
+                defense: Optional[MarginDefense] = None) -> Optional[Decision]:
+    def_state = defense.state if defense is not None else DEFENSE_GREEN
+    if def_state == DEFENSE_BLACK:
+        hl_bad = _venue_ready(HL, cv, mk, cfg)
+        if hl_bad:
+            return Decision(WAIT, p.coin, reason=f"BLACK margin defense waits on HL: {hl_bad}")
+        hl_px = cv.hl.mid
+        lot = coarse_lot(cv) if cv.bn_rules is not None else cv.hl_rules.step
+        short_qty = max(-p.perp, ZERO)
+        if short_qty <= 0:
+            return None
+        q = floor_to(min(short_qty, cfg.clip_usdc / hl_px), lot)
+        whole = (short_qty - q) * hl_px < cfg.min_clip_usdc
+        perp_q = short_qty if whole else q
+        if perp_q <= 0:
+            return None
+        bad = _order_ok(HL, BUY, perp_q, cv, whole_close=whole)
+        if bad is not None:
+            return Decision(WAIT, p.coin, reason=f"BLACK margin defense HL order blocked: {bad}")
+        seq = p.seq + 1
+        clip = Clip(seq, CLOSE, HL, perp_q, wall_ms)
+        it = _intent(cfg, replace(p, clip=clip, attempts={}), cv, HL, BUY, perp_q, cfg.unwind_slip_bp, LEAD, CLOSE, seq)
+        ev = ({"event": "MARGIN_DEFENSE_BLACK", "coin": p.coin, "qty": cfb.S(perp_q), "reason": defense.reason if defense else ""},)
+        return Decision(SEND, p.coin, it, clip, reason=f"BLACK margin defense: reduce HL short first ({cfb.S(perp_q)})", events=ev)
     px = px_usdc(cv, mk.fx)
     lot = coarse_lot(cv)
     want = p.spot - d
@@ -588,6 +692,7 @@ def _close_clip(p: Pair, cv: CoinView, d: Decimal, mk: Market, cfg: Config, wall
     shrink = (BN if imb > 0 else HL) if abs(imb) >= lot else None       # spot excess: sell spot first; perp excess: buy perp first
     lead = _lead_of(cfg, avail_bn, avail_hl, max(spot_q, perp_q, lot), shrink)
     order = [lead, HL if lead == BN else BN]
+    ev = ({"event": "MARGIN_DEFENSE_RED", "coin": p.coin, "target": cfb.S(d), "reason": defense.reason if defense else ""},) if def_state == DEFENSE_RED else ()
     for v in order:
         qty = spot_q if v == BN else perp_q
         bad = _order_ok(v, SELL if v == BN else BUY, qty, cv, whole_close=whole and v == HL)
@@ -595,7 +700,7 @@ def _close_clip(p: Pair, cv: CoinView, d: Decimal, mk: Market, cfg: Config, wall
             seq = p.seq + 1
             clip = Clip(seq, CLOSE, v, qty, wall_ms)
             it = _intent(cfg, replace(p, clip=clip, attempts={}), cv, v, SELL if v == BN else BUY, qty, cfg.lead_slip_bp, LEAD, CLOSE, seq)
-            return Decision(SEND, p.coin, it, clip, reason=f"close toward {cfb.S(d)}")
+            return Decision(SEND, p.coin, it, clip, reason=f"close toward {cfb.S(d)}", events=ev)
     return Decision(WAIT, p.coin, reason="close size under both venues' minimums (dust)")
 
 
@@ -657,16 +762,23 @@ def decide(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config, target
             d = replace(d, events=d.events + ({"event": "I2_BREACH", "coins": unhedged},))
         return d
     want = desired_qty(coins, pairs, mk, fl, cfg, targets)
+    _, per_def = book_margin_defense(pairs, mk, cfg)
     for c in coins:                                           # (3) reductions are never blocked by what blocks openings
         p, d, cv = pairs.get(c), want.get(c), mk.coins.get(c)
         if p is None or d is None or cv is None or max(p.spot, -p.perp) <= 0:
             continue
+        md = per_def.get(c)
+        if md is not None and md.state == DEFENSE_BLACK and -p.perp > 0:
+            dec = _close_clip(p, cv, ZERO, mk, cfg, wall_ms, defense=md)
+            if dec is not None:
+                return dec
         px = px_usdc(cv, mk.fx)
         if px is None:
             continue
         big = max(p.spot, -p.perp)                            # either leg above dust keeps a flatten going (a dust spot can sit
-        if (d == 0 and big * px > cfg.dust_usdc) or (d > 0 and p.spot - d > _band(d, p.spot, px, cfg)):     # beside a real short)
-            dec = _close_clip(p, cv, d, mk, cfg, wall_ms)
+        stressed_red = md is not None and md.state == DEFENSE_RED and p.spot > d
+        if (d == 0 and big * px > cfg.dust_usdc) or (d > 0 and (stressed_red or p.spot - d > _band(d, p.spot, px, cfg))):
+            dec = _close_clip(p, cv, d, mk, cfg, wall_ms, defense=md)
             if dec is not None:
                 return dec
     blocked = open_blockers(pairs, mk, fl, cfg, targets)
@@ -745,7 +857,7 @@ def apply_outcome(pairs: Dict[str, Pair], it: Intent, out: Outcome, wall_ms: int
 
 
 def apply_event(pairs: Dict[str, Pair], ev: Mapping[str, Any]) -> None:
-    if ev.get("event") == "BROKEN":
+    if ev.get("event") in ("BROKEN", "MARGIN_DEFENSE_BLACK"):
         ensure(pairs, str(ev["coin"])).broken = True
 
 

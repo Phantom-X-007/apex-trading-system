@@ -373,13 +373,21 @@ class PairExecutor:
             self.log(f"[pair-exec] Binance balances unread: {type(e).__name__}")
         av = ntl = None
         hl_pos = None
+        hl_liqs: Dict[str, Decimal] = {}
         try:
             st = self.hl.state()
             hl_pos = self.hl.positions(st)
             av, ntl = self.hl.account(st)
+            liq_fn = getattr(self.hl, "liquidation_prices", None)
+            if callable(liq_fn):
+                hl_liqs = liq_fn(st) or {}
         except Exception as e:                             # unread HL account: no openings
             ok[E.HL] = False
             self.log(f"[pair-exec] Hyperliquid account unread: {type(e).__name__}")
+        if hl_liqs:
+            for c, cv in list(coins.items()):
+                if c in hl_liqs:
+                    coins[c] = replace(cv, hl_liq_px=hl_liqs[c])
         if (self.dir / REBASELINE).exists() and total is not None and hl_pos is not None:
             self._rebaseline(total, hl_pos)
         blockers: List[str] = []
@@ -623,8 +631,10 @@ class PairExecutor:
                         "value_gap_bp": ((sv / pv - 1) * E.BP).quantize(Decimal("0.1")) if sv and pv else None,
                         "broken": p.broken, "clip": p.clip.to_json() if p.clip else None, "pending": sorted(p.pending),
                         "orders": p.orders, "fees_usdt": p.fees_usdt, "fees_usdc": p.fees_usdc}
+        book_def, _ = E.book_margin_defense(self.pairs, mk, self.cfg)
         doc = {"env": self.cfg.env, "execution_mode": gate.EXECUTION_MODE, "live_order_capable": gate.LIVE_ORDER_CAPABLE,
                "wall_ms": self.wall_ms(), "flags": asdict(fl), "fx": mk.fx, "fx_errors": list(mk.fx_errors), "venue_ok": dict(mk.venue_ok),
+               "margin_defense": {"state": book_def.state, "coin": book_def.coin, "d_sigma": book_def.d_sigma, "reason": book_def.reason},
                "blockers": list(mk.blockers), "findings": list(self.findings), "pairs": pairs, "invariants": list(rep.get("invariants", ())),
                "last_decisions": list(rep.get("decisions", ()))[-5:], "orders_this_pass": len(rep.get("orders", ())),
                "user_stream": None if self.stream is None else {"up": self.stream.up, "reconnects": self.stream.reconnects}}

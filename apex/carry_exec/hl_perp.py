@@ -122,6 +122,24 @@ class HlPerp:
                 ntl += abs(E.D((ap.get("position") or {}).get("positionValue", "0")))
         return av, ntl
 
+    def liquidation_prices(self, st: Optional[Mapping[str, Any]] = None) -> Dict[str, Decimal]:
+        """Per-coin positive liquidationPx reported by clearinghouseState (empty when absent or unreadable)."""
+        st = st if st is not None else self.state()
+        out: Dict[str, Decimal] = {}
+        for ap in st.get("assetPositions") or ():
+            p = ap.get("position") or {}
+            coin = p.get("coin")
+            raw = p.get("liquidationPx")
+            if not coin or raw in (None, ""):
+                continue
+            try:
+                px = E.D(raw)
+            except E.DataError:
+                continue
+            if px > 0:
+                out[str(coin)] = px
+        return out
+
     # -- orders
     def _leg(self, it: E.Intent) -> X.BatchLeg:
         sym = X._symbol(it.coin)
