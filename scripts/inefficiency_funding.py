@@ -261,11 +261,21 @@ def m3_dev(coins: dict, P: dict) -> dict:
     return {"grid": grid, "selected": best, "pbo": pbo, "breakeven": be}
 
 
-def m3_hold(coins: dict, P: dict, key: str, seed: int = 0) -> dict:
+def m3_hold(coins: dict, P: dict, key: str, seed: int = 0, dev_tape_haircut_bp: float = 0.0) -> dict:
     x, y, th = int(key.split("_")[0][1:]), int(key.split("_")[1][1:]), float(key.split("_")[2][2:])
     tr = run_variant(coins, P, x, y, th, HOLD)
-    o = {"selected": key, "production": stats(tr, HOLD), "base": stats(run_variant(coins, P, x, y, th, HOLD, F.BASE), HOLD),
-         "double_cost": stats(run_variant(coins, P, x, y, th, HOLD, F.PRODUCTION, 2.0), HOLD)}
+    # Judged cost stresses keep the SAME trades (the selected rule's entries) and charge more; the re-thresholded runs, where the
+    # entry bar moves with the cost, are information only.
+    same_base = tr.assign(cost=[F.round_trip_cost(c, F.BASE) for c in tr["coin"]]) if len(tr) else tr
+    if len(tr):
+        same_base = same_base.assign(pnl=tr["pnl"] + tr["cost"] - same_base["cost"])
+    same_2x = tr.assign(pnl=tr["pnl"] - tr["cost"], cost=2 * tr["cost"]) if len(tr) else tr
+    o = {"selected": key, "production": stats(tr, HOLD), "base_same_trades": stats(same_base, HOLD),
+         "double_cost_same_trades": stats(same_2x, HOLD),
+         "base_rethresholded": stats(run_variant(coins, P, x, y, th, HOLD, F.BASE), HOLD),
+         "double_cost_rethresholded": stats(run_variant(coins, P, x, y, th, HOLD, F.PRODUCTION, 2.0), HOLD)}
+    hc = (dev_tape_haircut_bp or 0.0) * 1e-4
+    o["production_tape_haircut"] = stats(tr.assign(pnl=tr["pnl"] + hc), HOLD) if len(tr) else stats(tr, HOLD)
     r = F.daily_book(tr, days(HOLD))
     o["psr"] = probabilistic_sharpe(r)
     o["dsr"] = deflated_sharpe(r, REGISTRY_TRIALS + N_VARIANTS, FIRM_VAR_SR)
@@ -396,7 +406,7 @@ def m4(root: Path, w_list, cost_mult=1.0, fetch=True) -> dict:
             tt = float(dd.mean() / (dd.std(ddof=1) / np.sqrt(len(dd)))) if len(dd) > 1 and dd.std(ddof=1) > 0 else float("nan")
             out[f"{name}/H{H}"] = {"n": int(len(sub)), "days": int(len(dd)), "mean_pnl_bp": float(sub["pnl"].mean() * 1e4),
                                    "mean_funding_bp": float(sub["funding"].mean() * 1e4), "mean_price_bp": float(sub["price"].mean() * 1e4),
-                                   "t_days": tt, "sign_kept_8h": float((np.sign(sub["funding"]) > 0).mean()),
+                                   "t_days": tt, "funding_leg_positive_share": float((sub["funding"] > 0).mean()),
                                    "cost_bp": rt * 1e4}
     return out
 
@@ -435,7 +445,8 @@ def main(argv=None) -> int:
     open_once(HOLDOUT_NAME, rep / "inefficiency_holdouts_opened.txt", __file__)
     res = {"m1_binance": {k: v for k, v in m1(coins, P).items() if k.startswith("holdout")},
            "m2_binance_holdout": {k: v for k, v in m2_binance(coins, P).items() if "/holdout/" in k},
-           "m3_holdout": m3_hold(coins, P, dev["m3_dev"]["selected"]),
+           "m3_holdout": m3_hold(coins, P, dev["m3_dev"]["selected"], dev_tape_haircut_bp=min(
+               0.0, dev["m3_tape_terms"]["hl_prem"]["mean_bp"] + dev["m3_tape_terms"]["io"]["mean_bp"])),
            "m4": m4(root, [("dev", DEV), ("holdout", HOLD)])}
     (rep / "inefficiency" / "funding_holdout.json").write_text(json.dumps(res, indent=1, default=str))
     print(json.dumps(res["m3_holdout"], indent=1, default=str))
