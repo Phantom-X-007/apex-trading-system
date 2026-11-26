@@ -38,14 +38,55 @@ NAMES = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_recor
 ELSEWHERE = {"twin_exec": Path("state") / "twin_exec" / "loop.lock"}
 
 
+class SharedRootError(RuntimeError):
+    """The checkout says it is a linked git worktree but its main checkout cannot be found: no lock is safe to take."""
+
+
+def shared_root(root: Optional[Path] = None) -> Path:
+    """The checkout whose state/ every copy of the code shares: ROOT itself, or the main checkout when ROOT is a linked git worktree.
+
+    Each worktree used to take its own state/locks (audit 2026-11-26), so a testnet or mainnet loop started from a worktree held a
+    different lock from production and could trade the same account beside it. A worktree's .git is a file, "gitdir: <main>/.git/
+    worktrees/<wt>", and that folder's commondir names <main>/.git. ROOT/.git a folder, or no .git at all (a test's tmp_path), is
+    ROOT unchanged. A .git file that cannot be read or does not lead to a main checkout raises SharedRootError: never a lonely lock."""
+    base = Path(root if root is not None else ROOT)
+    dotgit = base / ".git"
+    if dotgit.is_dir() or not (dotgit.exists() or dotgit.is_symlink()):
+        return base
+    try:
+        line = dotgit.read_text(encoding="utf-8").strip()
+        if not line.startswith("gitdir:") or not line[7:].strip():
+            raise SharedRootError(f"{dotgit} does not name a gitdir")
+        gitdir = Path(line[7:].strip())
+        gitdir = (gitdir if gitdir.is_absolute() else base / gitdir).resolve(strict=True)
+        common_file = gitdir / "commondir"
+        if common_file.is_file():
+            common = Path(common_file.read_text(encoding="utf-8").strip())
+            common = (common if common.is_absolute() else gitdir / common).resolve(strict=True)
+        elif gitdir.parent.name == "worktrees":
+            common = gitdir.parent.parent.resolve(strict=True)
+        else:
+            raise SharedRootError(f"{gitdir} is not a linked worktree's gitdir (a submodule or a broken checkout)")
+    except SharedRootError:
+        raise
+    except (OSError, UnicodeError, ValueError) as e:
+        raise SharedRootError(f"cannot follow {dotgit} to the main checkout: {type(e).__name__}: {e}") from e
+    main = common.parent
+    if common.name != ".git" or not common.is_dir() or (main / ".git").resolve() != common:
+        raise SharedRootError(f"{dotgit} leads to {common}, which is not the .git folder of a main checkout (a bare repository?)")
+    return main
+
+
 def _path(name: str, root: Optional[Path] = None) -> Path:
+    """An explicit root is used as given; the default is shared_root(), the same file from every worktree of this repository."""
     if name not in NAMES:
         raise ValueError(f"unknown loop {name!r}; expected one of {', '.join(NAMES)}")
+    base = Path(root) if root is not None else shared_root()
     if name in ELSEWHERE:
-        path = Path(root or ROOT) / ELSEWHERE[name]
+        path = base / ELSEWHERE[name]
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
-    folder = Path(root or ROOT) / "state" / "locks"
+    folder = base / "state" / "locks"
     folder.mkdir(parents=True, exist_ok=True)
     return folder / f"{name}.lock"
 
@@ -98,7 +139,7 @@ def hold_or_exit(name: str) -> Held:
     """For a loop's start: the lock, or exit code 3 with a line saying another copy runs."""
     h = hold(name)
     if h is None:
-        print(f"another copy of {name} is running (it holds state/locks/{name}.lock); this one exits", flush=True)
+        print(f"another copy of {name} is running (it holds {_path(name)}); this one exits", flush=True)
         raise SystemExit(3)
     return h
 
