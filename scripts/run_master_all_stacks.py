@@ -82,20 +82,24 @@ def main() -> int:
         _run_once(offline=args.offline)
         return 0
 
+    from apex import singleton
+    _loop_lock = singleton.hold_or_exit("master_all_stacks")
     sleep_s = max(60.0, float(args.interval_min) * 60.0)
     cycle_i = 0
-    while True:
-        try:
-            _run_once(offline=args.offline)
-            # Tick stack_omni's paper twin hourly (every 4th 15-min cycle; strictly paper, never testnet!)
-            if cycle_i % 4 == 0:
-                import os
-                from apex.live import stack_exec as se
-                se.hourly(omni=True, env={})
-        except Exception as exc:
-            print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr, flush=True)
-        cycle_i += 1
-        time.sleep(sleep_s)
+    try:
+        while True:
+            try:
+                _run_once(offline=args.offline)
+                # Tick stack_omni's paper twin hourly (every 4th 15-min cycle; strictly paper, never testnet!)
+                if cycle_i % 4 == 0:
+                    from apex.live import stack_exec as se
+                    se.hourly(omni=True, env={})
+            except Exception as exc:
+                print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr, flush=True)
+            cycle_i += 1
+            time.sleep(sleep_s)
+    finally:
+        _loop_lock.release()
 
 
 if __name__ == "__main__":
