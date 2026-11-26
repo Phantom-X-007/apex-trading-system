@@ -791,20 +791,25 @@ def account_state(addr: str, testnet: bool, info) -> dict:
     spot_val, spot, usd_total, usd_hold, sp = 0.0, [], 0.0, 0.0, {}
     failed = None                                           # a read that failed: the account's value cannot be stated without it
     try:
+        from ..fund import nav as _nav
         sp = info({"type": "spotClearinghouseState", "user": addr}) or {}
-        for b in sp.get("balances") or []:
-            if b.get("coin") in ("USDC", "USDT", "USDH"):
-                usd_total += _f(b.get("total"))
-                usd_hold += _f(b.get("hold"))
+        balances = sp.get("balances") or []
+        usd_tot_d, usd_hold_d = _nav.spot_dollar_totals(balances, dollar_coins=_nav.ALL_DOLLAR_COINS)
+        usd_total, usd_hold = float(usd_tot_d), float(usd_hold_d)
         mids = {} if testnet else (info({"type": "allMids"}) or {})
-        for b in sp.get("balances") or []:
+        for b in balances:
             tot = _f(b.get("total"))
             if not tot:
                 continue
             coin = b.get("coin")
             if testnet and coin not in ("USDC", "USDT", "USDH"):   # testnet spot also holds faucet HYPE and test tokens the system never traded
                 continue
-            px = 1.0 if coin in ("USDC", "USDT", "USDH") else _f(mids.get(coin), 0.0)
+            if coin in ("USDC", "USDT", "USDH"):
+                px = 1.0
+            else:
+                px = _f(mids.get(coin), 0.0)
+                if coin == _nav.HEDGE_COIN and px <= 0.0:
+                    raise ValueError(f"missing {coin} mid price to value spot holding ({tot})")
             v = tot * px
             if v < 1.0:                                     # dust and unpriced tokens
                 continue
