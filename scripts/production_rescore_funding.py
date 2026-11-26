@@ -14,9 +14,15 @@ from __future__ import annotations
 import argparse
 import calendar
 import datetime as dt
+import hashlib
+import io
 import json
 import os
 import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
 
 import numpy as np
 
@@ -24,14 +30,91 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from apex.strategies.production_rescore.funding import (  # noqa: E402
     Costs,
-    _post,
     apr_from_bp,
-    fetch_binance_funding_month,
-    fetch_hl_funding,
     hl_to_binance,
+    parse_binance_funding_csv,
     persistence_strategy,
     window_spreads,
 )
+
+HL_INFO = "https://api.hyperliquid.xyz/info"
+BV = "https://data.binance.vision/data/futures/um/monthly/fundingRate"
+UA = {"User-Agent": "apex-research-fetch/1.0", "Content-Type": "application/json"}
+CACHE = os.path.join("data", "production", "funding")
+
+
+def _post(body: dict, retries: int = 6) -> object:
+    """POST to the HL info API; backs off hard on 429 (the PC shares one IP budget with the keeper)."""
+    data = json.dumps(body).encode()
+    for k in range(retries):
+        try:
+            req = urllib.request.Request(HL_INFO, data=data, headers=UA, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if k == retries - 1:
+                raise
+            time.sleep((20.0 if e.code == 429 else 3.0) * (k + 1))
+        except Exception:
+            if k == retries - 1:
+                raise
+            time.sleep(3.0 * (k + 1))
+    return None
+
+
+def _get(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": UA["User-Agent"]})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def fetch_hl_funding(coin: str, start_ms: int, end_ms: int, cache: str = CACHE) -> list[tuple[int, float]]:
+    """Hourly HL funding (time_ms, rate per hour) in [start, end), cached on disk."""
+    os.makedirs(cache, exist_ok=True)
+    p = os.path.join(cache, f"hl_{coin}_{start_ms}_{end_ms}.json")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            return [tuple(x) for x in json.load(f)]
+    out, t = [], start_ms
+    while t < end_ms:
+        rows = _post({"type": "fundingHistory", "coin": coin, "startTime": t, "endTime": end_ms}) or []
+        if not rows:
+            break
+        for r in rows:
+            out.append((int(r["time"]), float(r["fundingRate"])))
+        nt = int(rows[-1]["time"]) + 1
+        if nt <= t:
+            break
+        t = nt
+        time.sleep(1.5)  # polite: well under the 1,200 weight/min IP budget shared with other PC jobs
+    out = sorted({x[0]: x for x in out if start_ms <= x[0] < end_ms}.values())
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(out, f)
+    return out
+
+
+def fetch_binance_funding_month(symbol: str, month: str, cache: str = CACHE) -> list[tuple[int, float, int]] | None:
+    """Settled Binance UM funding (calc_time_ms, rate, interval_h) for one month 'YYYY-MM'; None if absent."""
+    os.makedirs(cache, exist_ok=True)
+    p = os.path.join(cache, f"bn_{symbol}_{month}.json")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            v = json.load(f)
+        return None if v is None else [tuple(x) for x in v]
+    name = f"{symbol}-fundingRate-{month}.zip"
+    try:
+        blob = _get(f"{BV}/{symbol}/{name}")
+        chk = _get(f"{BV}/{symbol}/{name}.CHECKSUM").decode().split()[0]
+    except Exception:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(None, f)
+        return None
+    if hashlib.sha256(blob).hexdigest() != chk:
+        raise ValueError(f"checksum mismatch for {name}")
+    rows = parse_binance_funding_csv(zipfile.ZipFile(io.BytesIO(blob)).read(zipfile.ZipFile(io.BytesIO(blob)).namelist()[0]))
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(rows, f)
+    return rows
 
 MONTHS = ("2026-09", "2026-10")
 # Per-crossing costs (one fill on each venue), bp. Taker tiers from fill_model.FEE_TIERS; the maker
