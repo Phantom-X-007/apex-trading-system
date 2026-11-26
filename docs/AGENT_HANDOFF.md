@@ -1,228 +1,46 @@
 # APEX Agent Handoff (Active)
 
-> **Full Archive (2026-11-12 to 2026-11-25, Waves 1–34, 1,423 lines verbatim):** [`docs/archive/AGENT_HANDOFF_2026-11-12_to_25.md`](archive/AGENT_HANDOFF_2026-11-12_to_25.md) (SHA-256 `BD9AB8FC809DD93806A528B9D7E6032C01E5A02FE5DC7484D4E8D86D8B0AED5C` — zero prior history deleted).
+> **Full Archives (zero prior history deleted):**
+> - **2026-11-12 to 2026-11-25 (Waves 1–34, 1,423 lines verbatim):** [`docs/archive/AGENT_HANDOFF_2026-11-12_to_25.md`](archive/AGENT_HANDOFF_2026-11-12_to_25.md) (SHA-256 `BD9AB8FC809DD93806A528B9D7E6032C01E5A02FE5DC7484D4E8D86D8B0AED5C`).
+> - **2026-11-25 (Wave 35, Lane A split, audit PR stack):** [`docs/archive/AGENT_HANDOFF_2026-11-25.md`](archive/AGENT_HANDOFF_2026-11-25.md) (SHA-256 `AF9E8B4503128B3ECCDEE25F081B6B779AB39AE279373B329A02CC6EFFF82DA9`).
+> - **2026-11-26 Morning (MEV v2/v2.1, carry book, stop-grid/gold-SAR/funding/cascade/HL-MM studies, HYPE spot leg, 228 lines verbatim):** [`docs/archive/AGENT_HANDOFF_2026-11-26_morning.md`](archive/AGENT_HANDOFF_2026-11-26_morning.md) (SHA-256 `2A00C7CFE9069D2F3DC9F66B7E71273B54C77DC7DC4C58E52E20E7E801963A06`).
 > Keep this file concise (~250 lines max); rotate older entries verbatim into `docs/archive/`.
-> **2026-11-25 entries (Wave 35, the Lane A backlog split, the audit PR stack):** rotated verbatim to [`docs/archive/AGENT_HANDOFF_2026-11-25.md`](archive/AGENT_HANDOFF_2026-11-25.md) on 2026-11-26 (SHA-256 of the moved text `AF9E8B4503128B3ECCDEE25F081B6B779AB39AE279373B329A02CC6EFFF82DA9`).
 
-## Current Safety & Runtime Posture (2026-11-25)
+## Current Safety, Governance & Runtime Posture (2026-11-26)
 
 - **Mainnet:** Strictly **DISARMED** (`state/mainnet/ARMED` absent), `0/21` live OMS switches enabled (`apex/live/oms_switches.py`), zero live orders submitted.
-- **Sealed Launch Kit (`mev_bot/`):** `ApexAtomicFlashExecutor.sol` compiled (`13,481` bytes), `mev_bot/launch_lock.json` **10/10 + bytecode VERIFIED**, frozen zero-git Tokyo release bundle at `state/releases/apex-mev-launch-v1.tar.gz`, `.github/CODEOWNERS` locked to `@Phantom-X-007`.
-- **Hyperliquid Testnet:** Retired from dashboard UI and flattened (`state/hl_core_exec/stack_omni/testnet/FLATTEN`) per owner authorization; code integration preserved for optional sandbox checks.
-- **Local Processes:** APEX Control Center UI (`http://127.0.0.1:8765/v2/`) and `scripts/run_master_all_stacks.py --loop --interval-min 15` (`PAPER_SHADOW_ONLY`, `live_order_capable = False`).
-- **Untouched / Protected:** `docs/HL_EDGE.md`, `apex/trials.py` (`REGISTRY_TRIALS = 320`), `tests/test_evidence_laneD.py`, `state/mainnet/ARMED`, `apex/live/oms_switches.py`, `Claude outputs/`.
+- **GitHub Ruleset Active:** Ruleset `#28159516` (`https://github.com/Phantom-X-007/apex-trading-system/rules/28159516`) is enforced on `feat/agent-desk` — requires PR + green **`Fast Gate (Security, JS, Live & UI)`**, blocks force-push and branch deletion (`0` approvals so single-owner workflow is never deadlocked).
+- **Sealed Launch Kit (`mev_bot/` v2.1):** Lock `15/15`, bytecode `776128b7…` verified, `87/87` tests; dry-run keeper processes (`mev_bot_run3` / `mev_bot_run5`) run detached on host — do not disturb.
+- **Control Center v2 (`v21.4.0` / `apex-shell-v21-4`):** Live read-only HUD snapshots refreshed on disk (`state/ops_sentinel.json`, `state/telemetry_spine.json`, `state/catalog.duckdb` + `state/catalog_manifest.json` indexing `1,984` views / `28,025` files / `15,927.6 MiB`).
+- **Protected / Untouched:** `docs/HL_EDGE.md`, `apex/trials.py` (`REGISTRY_TRIALS = 320`), `tests/test_evidence_laneD.py`, `state/mainnet/ARMED`, `apex/live/oms_switches.py`, `mev_bot/launch_lock.json`, `Claude outputs/`.
+
+## Locked Architecture — APEX Multi-Execution Layer above Intafaced Hybrid DEX & Exchange
+
+APEX is the proprietary **Market Making (MM) + Arbitrage (Arb) + Multi-Strategy Hedge Fund execution layer** sitting above the **Intafaced Hybrid DEX & Exchange**, Hyperliquid Core + HIP-3, CEX venues (Binance/OKX/Bybit), and HyperEVM MEV — with non-negotiable **Three-Plane Isolation**:
+1. **Plane 1 (Intafaced Hybrid DEX & Exchange):** Owned by Nino's factory (`INTAFACED/intafaced` is read-only; proposals go only via `ZenYoda3/intafaced-phantom` `from-phantom/`).
+2. **Plane 2 (Intafaced Builder-Fee Address):** Standard-mode HL address collecting builder/referral/copy fees — strictly disjoint from APEX's trading account.
+3. **Plane 3 (APEX Proprietary Engine):** Unified-mode HL + multi-venue proprietary account running all house MM (`intafaced_mm_engine`, `hl_mm`), cross-venue funding/basis/HIP-3 arb (`carry_exec`, `telemetry_spine`, `arb_router`), HyperEVM MEV (`mev_bot`), and hedge-fund portfolio sleeves (`hl_core_exec`, `stack_exec`, `portfolio_router`) strictly against public order books with our own proprietary capital (zero customer-order access, zero customer funds — enforced programmatically in `apex/fund/portfolio_router.py`).
 
 ---
 
-## Recent Waves (31–34 Summary)
+## 2026-11-26 (3-Model Tandem: Claude Opus 5.5 High + GPT 6.2 Sol High + Gemini 4 Neon xhigh): Waves 1–4 Engineering Sprint (`#159`–`#191` Merged)
 
-- **Wave 31 — Disk Hygiene & `$15k/mo` Institutional Client Licensing Suite:** Added `scripts/safe_workspace_hygiene.py` (`295.4 MB` freed reversibly into `state/cold_archive/`; `2.34 GB` more flagged for owner approval) and 5-tab boardroom Client Suite (`#/treasury/licensing`: ROI calculator, 7-crisis simulator, white-label studio, audit/data room, 2/20 modeler; strictly isolated from internal prop/MEV keys for `viewer`).
-- **Wave 32 — Testnet UI Retirement & Flatten (Owner-Authorized):** Flattened Testnet positions and simplified `#money` switcher to `Live | Paper` (owner defaults to `live`, `Launch live` tracks `Real Mainnet Account`).
-- **Wave 33 — APEX Ember War Room Tactical Command Bunker & Full-App Polish:** Mapped `"apex-ember"` in `war_room_viz.js` (preserving 4-key `THEME_PRESETS` export) and `admin_console.js`; upgraded `#/risk/warroom` to a 3-tab DEFCON Tactical Command Bunker (`Tactical Radar & Attribution`, `AI Safety Council`, `10-Gate Launch Control` with filter pills); polished disconnected Live Account CTA, `Risk › Limits` War Room banner, `Capital › Venues` collapsible legacy tables, and `Strategies › Pipeline` copy.
-- **Wave 34 — Bespoke APEX Ember Wallpapers & Liquid Obsidian Glass Cards:** Added 4 self-hosted PNG artworks in `apex/app/static/bg/` (`apex-ember-trading.png`, `apex-ember-research.png`, `apex-ember-system.png`, `apex-ember-mobile.png`), wired via `--bg-img` in `app.css` (keeping `wow_skin.css` free of `url(...)`), and upgraded cards/rail/tabbar to frosted liquid-obsidian glass (`backdrop-filter: blur(20px) saturate(185%)` desktop / `blur(16px)` mobile, reduced-transparency fallback intact).
+All PRs were built in isolated git worktrees (`1 task = 1 worktree = 1 small PR`), strictly separated into Pure Lane A vs Pure Lane B (`lane-b`), verified with `check_lane_guard.py`, `apex.security_audit` (`7/7 PASS`), and green Linux **`Fast Gate`**. All investor/allocation docs were removed from the repo (`"ONLY BUILDING CODE"`).
 
----
+| Wave | PRs (Merged) | Lane | Key Engineering Deliverables |
+|---|---|---|---|
+| **W1 Core Safety, NAV, Margin Defense & Catalog** | `#159`–`#166` | A / B | Pure-`Decimal` unified NAV (`apex/fund/nav.py`), safe replace-before-cancel `CCXTBroker.modify_sl`, 4-state `GREEN/AMBER/RED/BLACK` pre-liquidation margin defense (`apex/carry_exec/`), read-only `apex/ops_sentinel.py`, zero-copy DuckDB `apex/data_catalog.py`, `check_lane_guard.py` + `CODEOWNERS` coverage for `carry_exec/`/`rust/`/`singleton.py`/`core_bridge.py`, `EMERGENCY_RATE` lowered to `0.004` (`0.40%/h`). |
+| **W2 Live OMS Fail-Closed, Rust Precision, Singleton Locks & CI** | `#168`–`#175`, `#177`, `#179`, `#181`–`#187` | B / A | Fixed critical `FLATTEN`-on-`NaN` equity bug in `apex/desk/execution.py` + `order_gate.py`/`risk_guardrails.py` fail-closed guards (`#169`); exact string-`Decimal` Rust `apex-core` & `core_bridge.py` (`#175`); fail-closed `NaN`/`Inf`/`bool`/`1e400` in `mainnet.account_read` (`#173`), `controls.py` (`#177`), and exact-`Decimal` mainnet sizing + signed transfer direction (`#185`); weekend funding `WARN` notes (`#182`); machine-wide cross-worktree shared singleton locks (`singleton.shared_root()` in `#181`, `restart_on_boot.py` & `quiet_alert.py` in `#186`, runner lock names in `#171`/`#179`/`#183`); `.bat` CRLF renormalize (`#172`); `test_e08_ratelimit_metering` (`#174`) & `test_quiet_alert` (`#187`) fixes; Lane B core suites wired into `Fast Gate` (`#168`, `#184`, `#189`). |
+| **W3 Replay Causality, Multi-Venue Telemetry & HUD `v21.4.0`** | `#176`, `#178`, `#180`, `#188` | A | Causal `prefix_sha256` tick-to-fill replay & DSR/CSCV PBO harness (`apex/replay_harness.py`, `#176`); multi-venue funding spreads, HL `±0.50%/h` cap-pin detector, USDC/USDT basis neutralization & HIP-3 dislocation scanner (`apex/telemetry_spine.py`, `#178`); Control Center v2 **Ops Sentinel + Carry Margin Defense + Data Lake + Multi-Venue Funding/HIP-3 Spreads HUD** (`v21.4.0` / `apex-shell-v21-4`, `#180`, `#188`; Playwright desktop `1440x900` + mobile `390x844` `0px` overflow / `0` console errors). |
+| **W4 Multi-Execution Portfolio & Arb Layer** | `#190`, `#191` | A | **`apex/fund/portfolio_router.py` (`#190`, GPT 6.2 Sol):** Pure-`Decimal` multi-sleeve budgets (`prop_mm`, `cross_venue_arb`, `hip3_arb`, `hedge_fund_core`, `mev_evm`), reduction-first deterministic internal crossing/netting with exact conservation, per-venue independent margin gates, and executable Three-Plane Isolation guard (`58` router tests). **`apex/arb_router.py` (`#191`, Opus 5.5 High):** Pure-`Decimal` causal `telemetry_spine`-to-paired-intent router for funding carry/cap-pins, USDC/USDT-neutralized basis arb (fail-closed when peg missing), and HIP-3 dislocations with `leg_conflict` guard and `prove_causality` lookahead proof (`74` router tests). |
 
-## 2026-11-26 (Claude Opus 5.5, owner-delegated lead): owner said "yes do it all": MEV v2 merged, checkout updated, measured MEV panel
+### Live Read-Only Telemetry Observations (2026-11-26)
+- `ops_sentinel` + `telemetry_spine` detected live HL `-50.00 bp/h` cap-pins (`ME`, `MOVE`) and active HIP-3 mark-vs-oracle dislocations (`xyz:SOXS` `-76.0 bp`, `xyz:SOXL` `+72.3 bp` on `$82.3M` OI, `xyz:KORU` `+68.0 bp`).
+- Binance futures and Bybit public endpoints fail with `URLError` from this residential ISP (expected; never bypass); `telemetry_spine` cleanly isolates source errors into partial snapshots.
+- Windows Python 3.13 intermittent access violation on `tests/test_live_reachability.py`: run with `-X specialize=0`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, `--assert=plain`, and isolated `--basetemp`; Linux `Fast Gate` is authoritative.
 
-- **Merged (Fast Gate green on each):**
-  - #132: MEV kit v2. It replaces sealed v1, on the owner's yes.
-  - #136: `install_all_tasks.ps1` adds the read-only edge-scanner task. There is no second `run_master_all_stacks` scheduler, since keepalive owns it.
-  - #137: the `stack_omni` Grand Main overlay now reads `hl_only_snapshot.target_weights`, the producer's key, falling back to `latest_target_weights`. **Weights don't change today:** the real snapshot's 4 sleeves name no PAXG/BTC/ETH/SOL token; only the note became truthful.
-- **#138 (Lane A, merged):** the launch hub's hard-coded 12-month chart (`CURVE_DATA`/`stageMeta`: 1,070%/yr, $147k) is replaced by **measured MEV capture**.
-  - The data comes from `scripts/mev_measured_capture.py`, which reads keeper dry runs into `state/paper/mev_measured/sessions.json`.
-  - `apex2_data._load_measured_mev` gives no yearly figure under 24 h of coverage; after that it is $/day × 365 × 0.5.
-  - The dead `projected_stages` constants are removed. UI 21.2.0.
-- **Shared checkout fast-forwarded** to `origin/feat/agent-desk` (`e1a06695` plus later merges).
-  - Every prior uncommitted file was first verified present in git history, then copied to `C:\Users\User\apex-checkout-backup\2026-11-26\`. That folder holds the files, `git_diff_HEAD.patch` and the v1 `mev_bot/` and `contracts/` dirs.
-  - Left untouched: `Claude outputs/`, the allocation-agreement docs, and `tests/test_wave27_ws_mev_deploy_kit.py`. The last is Gemini-era, untracked and not in CI; it is **stale against v2** (expects `executeMorphoArb` and the old chart). Delete it with the owner's OK.
-- **Kit in the shared checkout:** `npm ci`, the pinned compile, lock 14/14 + bytecode `776128b7…` verified, 56/56 tests pass. The v2 bundle is exported at `state/releases/apex-mev-launch-v2.tar.gz` (SHA `29a730b5…`); v1 is kept.
-- **Measured MEV so far** (2 sessions, 0.87 h, public RPC):
-  - **$0 would-capture; 0 opportunities priced profitable** by the contract simulation.
-  - Run 2: 3 scans where the WHYPE/USDT0 5 bp vs 30 bp mid-gap beat fees by up to +32.9 bp; no size simulated profitable.
-  - The public RPC failed 81% of run 2's scans (p50 9.3 s, p90 42 s).
-- **Run 3 (running, detached):** 24 h keeper v2 dry run, `state/paper/mev_bot_run3/driver.mjs` (PID in `PID.txt`), started 2026-11-26 00:26 UTC. It uses 11 pools over 3 public RPCs (official, hyperlend, hypurrscan).
-  - drpc's free plan rejects batches over 3. The official RPC drops items inside batches; the driver fails those over, and init retries until all pools pass.
-  - It refreshes the ledger every 30 min; this needs #138 merged for `scripts/mev_measured_capture.py`.
-- **Verification on this PC:**
-  - Fast Gate files pass in batches: 21 + 136 + 100 + 42 + 72.
-  - Python 3.13 segfaulted twice in long single pytest processes, at different tests; each passes alone and CI is green. Use batches and `--basetemp`.
-  - Security audit 7/7.
-- **Still the owner's:**
-  - the mainnet cap number (evidence: $30k supported, ≤ $100k defensible, the day stop fails above ~$153k; `config.json` cap_usd = 30000);
-  - cold owner + treasury addresses; a hot deployer with $50–100 HYPE activated on HyperCore; a **private** HyperEVM RPC; a Tokyo VPS;
-  - GitHub rulesets (the required check is exactly `Fast Gate (Security, JS, Live & UI)`).
-  - Not done, by choice: lazy-loading `throne_lab` in `chassis_lab`. `ENTRIES`/`SEEN_2026` read `tl.NAMES` at import on a chain `meta_alloc` loads; it's a refactor with no tested benefit.
-  - MEV diagnostics gap: the keeper doesn't log a rejected candidate's `tried` sizes. That's a sealed file, so it needs owner consent.
-
----
-
-## 2026-11-26 (Claude, sub-agent): stop-grid EA study (thenovaquant USTEC clip), Lane A research PR
-
-- **Scope:** reverse-engineered the owner's 56 s MT5 clip and built a pure tick-level simulator plus a study across HL core, HL HIP-3 XYZ100/SP500, Binance UM and a CFD model. Research/paper only; zero Lane B files.
-- **Files:**
-  - `apex/strategies/stopgrid{,_data,_study,_report}.py`
-  - `scripts/stopgrid_run.py`, `scripts/stopgrid_fetch_binance.py`, `scripts/record_hip3_tape.py`
-  - `tests/test_stopgrid_{sim,causality,data}.py`
-  - `docs/research/stopgrid/{SPEC,REPORT,RESULTS}.md`, `docs/pending/stopgrid_trial.md`
-- **Verdict: no edge, no sleeve.**
-  - The clip's EA loses on every stream; on HL it loses before fees too.
-  - 314 of 7,938 tick runs were net-positive, and walk-forward lost out of sample everywhere.
-  - Bar and 1-second fallbacks overstate breakout pyramids. Documented with a same-window calibration.
-- **Data:** under the git-ignored `data/stopgrid/` and `reports/stopgrid/`.
-  - Binance aggTrades: 52 day-files, about 0.6 GB.
-  - HL tape extract: from the main checkout's `data/hl/tape`.
-- **Commands and results:**
-  - `pytest tests/test_stopgrid_*.py` 40 passed; `test_live_reachability` 12 passed; `test_lane_guard` 9 passed; `test_trial_count_lockstep` 3 passed (run file by file; one combined run hit the known Windows access violation).
-  - `check_lane_guard --files …` PASS_LANE_A.
-  - `security_audit` 7/7.
-- **Open for the main agent:**
-  - Merge the `docs/pending/stopgrid_trial.md` cluster (+1 → 321).
-  - Optionally run the frozen zero-capital XYZ100 forward replay at day 28/56.
-  - `scripts/record_hip3_tape.py` was not run or scheduled. The WebSocket recorder already captures XYZ100/SP500.
-
----
-
-## 2026-11-26 (Claude Opus 5.5, lead): extraction research, kit v2.1, carry book, two video EAs, MT5 guard
-
-**Merged (each with a green Fast Gate):**
-
-| PR | What |
-|---|---|
-| #141, #143 | Research `docs/research/mev/` A–G plus its index; a `docs/pending` note on the USDC/USDT basis rule |
-| #142 | Paper carry forward book (`apex/fund/carry_forward_book.py`) |
-| #144 (lane-b) | keepalive ticks the carry book with `--if-due` |
-| #145, #146 (lane-b) | **MEV kit v2.1** |
-| #147 | Stop-grid video EA study |
-| #148 | Gold SAR video EA study |
-| #149 | MT5 guard |
-
-**Kit v2.1:**
-- 13 verified pools: native USDC, the USDC/USDT0 bridges, kHYPE, and Ramses/KittenSwap through fail-closed lookups.
-- The owner's priority-bid rule: up to 30% of net, $250 per tx, a daily cap, and reverts charged.
-- `morpho_scanner.mjs`, sealed.
-- Lock 15/15; bytecode `776128b7…` unchanged; 87/87 tests.
-
-**Measured findings (research A–G):**
-- **HyperEVM arbitrage:** the whole market is about $0.8k/day net across 70 bots, and the top 3 take 79%.
-- **Morpho liquidations:**
-  - nothing liquidatable now; −20% HYPE opens $185k of bonus;
-  - the 80–90% liquidators are RedStone Atom OEV executors, and joining means contacting RedStone (owner's call).
-- **Dead:**
-  - CEX-DEX against HyperCore: $3/day at best;
-  - HL vs Binance dislocations: it's the USDC/USDT basis.
-- **Neutral carry:**
-  - HL HYPE carry: ~11%/yr;
-  - Binance spot vs HL perp: 8–10%;
-  - leveraged LST carry: 11–14%, ~$1M capacity.
-
-**Video EAs:**
-- **Stop grid:** no edge anywhere (HL majors −45 to −79%).
-- **Gold SAR:** no cell passes.
-  - Its apparent edge is the MT5 tester filling stops at the trigger tick: +$280k at 0 ms, −$73k at 50 ms.
-  - Before believing any tick-scale MT5 result, rerun it at a 10–50 ms fill delay.
-
-**#149:**
-- The `apex/cli.py` mt5 path could open orders on any logged-in account; `MT5Broker.market_order` now refuses unless the account is a demo.
-- The check is fail-closed, re-runs on every order, and only `APEX_MT5_ALLOW_LIVE=1` unlocks it.
-- Close and SL are never blocked.
-
-**Running (PC):**
-- Dry run 3 (v2 kit, 24 h): `state/paper/mev_bot_run3/driver.mjs`.
-- Dry run 5 (sealed v2.1 with the Morpho scanner, 24 h, from 03:38 UTC): `state/paper/mev_bot_run5/driver.mjs`.
-- Both feed `state/paper/mev_measured/sessions.json` (5 sessions, $0 would-capture so far).
-- Carry book: hourly through keepalive.
-
-**Open for the owner:**
-1. Trial registration (+2: stop grid and gold SAR, 320 → 322) touches the protected `apex/trials.py` and `docs/HL_EDGE.md`, so it needs an explicit yes.
-2. Kit deploy inputs:
-   - cold owner and treasury;
-   - a hot wallet funded with HYPE;
-   - a private RPC;
-   - a Tokyo VPS;
-   - raise `APEX_MAX_DAILY_GAS_HYPE` (0.5 binds before the bid cap; suggested 5);
-   - `setWhitelistedBatch` for the new pools.
-3. RedStone Atom onboarding (contacting a third party).
-4. The mainnet pilot cap and arming. The `hl_core` 12-week verdict is about 2027-01-28.
-
-## 2026-11-26 (Claude, research sub-agent): funding-settlement and liquidation-cascade inefficiency studies (Lane A)
-
-**Branch:** `research/inefficiency-funding-cascades`, base `feat/agent-desk`. Lane A only.
-- Both registrations (`docs/pending/inefficiency_{funding_mechanics,liquidation_cascades}.md`) were committed before any run, in `dc89bb4a`.
-- Reports: `docs/research/inefficiency/{FUNDING,CASCADES}.md`.
-
-**Study 1 (funding):** no sleeve.
-- Settlements are predictable on both venues, which makes the forecast public, not an edge.
-- The Binance basis compresses 0.3–3 bp into settlement (replicated). That is below one round trip.
-- The settlement capture made 0 holdout captures.
-- Cap events: 3 in the holdout, and there is no predictable spread after them.
-
-**Study 2 (cascades):** no sleeve.
-- HL cascades continue over 10–60 s (holdout t 2.7–3.9).
-- Resting limits into cascades lose: Binance −48.5 bp per fill, HL 0 fills.
-- The liquidation map (`scripts/hl_liq_map.py`) is built, but its forward window was 0.5 h, so it is undecided.
-
-**Data and state (main checkout, gitignored):**
-- `data/inefficiency/` (about 3 GB: Binance archives, HL funding and candles, the tape split per coin and day).
-- `state/liq_map/*.json.gz` (hourly snapshots; no addresses).
-- `reports/inefficiency/*.json`.
-- Both holdout openings are recorded in `reports/inefficiency_holdouts_opened.txt` and `holdout_openings.jsonl`.
-
-**Verified:**
-- `tests/test_inefficiency_studies.py`: 22 passed.
-- `test_live_reachability` and `test_lane_guard`: 21 passed.
-- `security_audit`: 7/7 PASS.
-- `check_lane_guard`: PASS_LANE_A.
-
-**Open (owner and main agent):**
-- Merge the two pending clusters into `HL_EDGE` (+29 and +36 judged variants). This is protected, so the main agent does it.
-- Optionally run the map loop on an always-on host for 14 days or more, then run `evaluate`.
-
-## 2026-11-26 (Claude, sub-agent): HL market-making engine with a Binance lead (`hl_mm_engine`, Lane A)
-
-**Branch and code.**
-- Branch `t3/hl-market-making-engine`, base `feat/agent-desk`.
-- Registration `docs/pending/hl_mm_engine.md`, committed in `40c481c6` before any result.
-- Code: `apex/strategies/hl_mm/` (policy, risk, queue-aware sim, lead, data, study, paper) and `scripts/run_hl_mm_paper.py`.
-- Report: `docs/research/mm/REPORT.md`.
-
-**Result: FAIL on all 4 families (development); holdout NOT opened.**
-- Growth-mode HIP-3: −0.72 bp a fill, break-even maker −0.42 bp.
-- Majors: −2.34 bp, break-even −0.84 bp.
-- The Binance lead is real (200–250 ms; paired t ≈ 4 on HIP-3) but does not cover adverse selection at any published tier.
-
-**Verified.**
-- `tests/test_hl_mm.py`: 34 passed.
-- live_reachability + lane_guard + venue_tape + production_rescore: 44 passed.
-- `security_audit`: 7/7.
-- `check_lane_guard`: PASS_LANE_A.
-
-**Data (gitignored, main checkout).** `data/hl_mm/` (Binance aggTrades and HL caches) and `reports/hl_mm/`.
-
-**Open.**
-- The main agent merges the cluster (+1).
-- Run the paper shadow on the Tokyo server only as a measurement (REPORT §7).
-
-## 2026-11-26 (Claude): Binance spot / HL perp pair executor, testnet only (Lane A, branch `t3/binance-hl-pair-executor`)
-
-- **Built:** `apex/carry_exec/` (pure engine, Binance spot REST client + WS user stream, HL leg on `desk/execution.send_batch`, executor with journal/replay/reconcile/HALT/FLATTEN/REBASELINE, deterministic two-venue sim), `scripts/run_bn_hl_pair.py`, design note `docs/design/bn_hl_pair_executor.md`.
-- **Gate:** `apex/carry_exec/gate.py` `LIVE_ORDER_CAPABLE = False`. No production host is reachable. Promotion is the owner's Lane B step (design note, section 9). No order was placed and no key was read.
-- **Verified:** `tests/test_carry_exec_{engine,binance,sim,hl}.py` (122 passed); `security_audit` 7/7 PASS; `check_lane_guard` PASS_LANE_A; fast-gate files 342 passed; local 300-seed x 60-pass sweep: 0 failures after fixing 3 bugs the tests found (dust-residual I1 bound, pass cap splitting a clip, FLATTEN leaving a short beside dust spot).
-- **Pre-existing, not from this change:** `tests/test_singleton.py::test_every_lock_name_a_loop_asks_for_is_one_the_module_knows` fails on base `58a02c82` (keepalive.ps1 has 9 `(Running "` lines vs 7 names).
-- **Owner:**
-  - Binance spot testnet keys, a dedicated HL testnet account (`APEX_PAIR_HL_TESTNET_*`), and a 7-day testnet run.
-  - Then the Lane B promotion PR.
-
-
----
-
-## 2026-11-26 (Claude, Lane B sub-agent): mainnet HYPE spot leg, off by default
-
-**Branch:** `t3/mainnet-hype-spot-hedge`, base `feat/agent-desk`. Lane B only. Not merged, nothing armed, `state/mainnet/*` untouched.
-- Design note: `docs/design/mainnet_spot_leg.md`. Unified account; spot HYPE is not collateral there, so buys are sized from spot USDC to at most 50 % margin use after the short.
-- Code: `mainnet.MainnetSpot` through `hl_core_exec.cycle`'s hedge order; HYPE net-of-spot coin cap (cycle and gate); hedge short first (`Executioner`); naked-short backstop in `MainnetVenue.submit`; `stack_exec.hedge_due`; `NoSpot` hardened.
-- Switch: the owner adds `MAINNET_SPOT_HEDGE = True` to `apex/live/oms_switches.py` (read with `getattr`, absent means off) and sets `hedge_share` by hand in `state/mainnet/config.json`.
-
-**Verified (Windows, `-X specialize=0`, `--basetemp`, ten batches on the commit):** `tests/test_mainnet_spot_leg.py` 40 passed. Existing mainnet, OMS, testnet, stack and Fast Gate suites (51 files): 968 passed, 8 xfailed (pre-existing markers in `test_oms_review.py`). `security_audit` 7/7 PASS. `check_lane_guard` PASS_LANE_B.
-
-**Open:** owner review and merge; the switch and the share; equity readers outside the loop (ledger_recon, app) still read spot USDC only.
+## Open Owner Decisions & Approvals
+1. **Draft PR `#167` (`laneb/schedule-cancel-deadmans-switch`, worktree `C:\Users\User\apex-wt\laneb-schedule-cancel`):** Held as **DO NOT MERGE** after Opus 5.5 High review found 6 blockers (unsigned `privatePostExchange`, unchecked HTTP 200 `$1M` volume error, IOC-only mainnet book). Recommend closing `#167` and building a clean, signed `scheduleCancel` dead-man's switch once resting MM quotes are promoted to live.
+2. **Trial Registry (`apex/trials.py` & `docs/HL_EDGE.md`, protected):** Explicit owner approval required to merge pending research trial clusters (`docs/pending/`).
+3. **Live Deployment Inputs (all remain DISARMED / OFF):** Mainnet pilot cap & arming; MEV v2.1 deploy addresses, private HyperEVM RPC & Tokyo VPS; RedStone Atom OEV onboarding; Binance/HL testnet credentials for 7-day `carry_exec` soak before Lane B promotion.
+4. **Open Intafaced PR (separate repo):** `ZenYoda3/intafaced-phantom#39` (`from-phantom/2026-11-26-competitor-revenue-playbook.md`) awaits owner/Nino review.
