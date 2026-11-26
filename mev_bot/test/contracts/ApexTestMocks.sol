@@ -356,3 +356,245 @@ contract RogueMorpho {
         SafeT.transferFrom(token, msg.sender, address(this), assets);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Kit v2.1 Morpho scanner mocks: a Morpho Blue subset with the real liquidate() math and interest accrual, a settable
+// MorphoChainlinkOracleV2-shaped oracle, a Chainlink-style feed, a fixed-rate IRM, and Multicall3 (aggregate3).
+// ---------------------------------------------------------------------------------------------------------------
+struct MbMarketParams {
+    address loanToken;
+    address collateralToken;
+    address oracle;
+    address irm;
+    uint256 lltv;
+}
+
+struct MbMarket {
+    uint128 totalSupplyAssets;
+    uint128 totalSupplyShares;
+    uint128 totalBorrowAssets;
+    uint128 totalBorrowShares;
+    uint128 lastUpdate;
+    uint128 fee;
+}
+
+interface IMbOracle {
+    function price() external view returns (uint256);
+}
+
+interface IMbIrm {
+    function borrowRate(MbMarketParams memory, MbMarket memory) external returns (uint256);
+}
+
+contract MockMorphoBlue {
+    struct Position {
+        uint256 supplyShares;
+        uint128 borrowShares;
+        uint128 collateral;
+    }
+
+    uint256 internal constant WAD = 1e18;
+    uint256 internal constant ORACLE_PRICE_SCALE = 1e36;
+    uint256 internal constant VIRTUAL_SHARES = 1e6;
+    uint256 internal constant VIRTUAL_ASSETS = 1;
+
+    mapping(bytes32 => MbMarketParams) public idToMarketParams;
+    mapping(bytes32 => MbMarket) public market;
+    mapping(bytes32 => mapping(address => Position)) public position;
+
+    event SupplyCollateral(bytes32 indexed id, address indexed caller, address indexed onBehalf, uint256 assets);
+    event Borrow(bytes32 indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets, uint256 shares);
+    event Repay(bytes32 indexed id, address indexed caller, address indexed onBehalf, uint256 assets, uint256 shares);
+    event Liquidate(
+        bytes32 indexed id, address indexed caller, address indexed borrower, uint256 repaidAssets, uint256 repaidShares,
+        uint256 seizedAssets, uint256 badDebtAssets, uint256 badDebtShares
+    );
+
+    function createMarket(MbMarketParams memory mp) external returns (bytes32 id) {
+        id = keccak256(abi.encode(mp));
+        idToMarketParams[id] = mp;
+        market[id].lastUpdate = uint128(block.timestamp);
+    }
+
+    /// Test setter: books a position (and the market totals it implies) and emits what an indexer reads.
+    function setPosition(bytes32 id, address user, uint128 borrowAssets, uint128 collateral) external {
+        _accrue(id);
+        MbMarket storage m = market[id];
+        uint256 shares = _toSharesUp(borrowAssets, m.totalBorrowAssets, m.totalBorrowShares);
+        position[id][user].collateral += collateral;
+        position[id][user].borrowShares += uint128(shares);
+        m.totalBorrowShares += uint128(shares);
+        m.totalBorrowAssets += borrowAssets;
+        m.totalSupplyAssets += borrowAssets;
+        emit SupplyCollateral(id, msg.sender, user, collateral);
+        emit Borrow(id, msg.sender, user, user, borrowAssets, shares);
+    }
+
+    function repayAll(bytes32 id, address user) external {
+        _accrue(id);
+        MbMarket storage m = market[id];
+        uint256 shares = position[id][user].borrowShares;
+        uint256 assets = _toAssetsUp(shares, m.totalBorrowAssets, m.totalBorrowShares);
+        position[id][user].borrowShares = 0;
+        m.totalBorrowShares -= uint128(shares);
+        m.totalBorrowAssets = m.totalBorrowAssets > assets ? uint128(m.totalBorrowAssets - assets) : 0;
+        emit Repay(id, msg.sender, user, assets, shares);
+    }
+
+    function liquidate(MbMarketParams memory mp, address borrower, uint256 seizedAssets, uint256 repaidShares, bytes memory data)
+        external
+        returns (uint256, uint256)
+    {
+        bytes32 id = keccak256(abi.encode(mp));
+        require(market[id].lastUpdate != 0, "market not created");
+        require((seizedAssets == 0) != (repaidShares == 0), "inconsistent input");
+        _accrue(id);
+        Liq memory l = _liqAmounts(id, mp, borrower, seizedAssets, repaidShares);
+        _book(id, borrower, l);
+        SafeT.transfer(mp.collateralToken, msg.sender, l.seized);
+        emit Liquidate(id, msg.sender, borrower, l.repaidAssets, l.repaidShares, l.seized, 0, 0);
+        if (data.length > 0) IMorphoCallbacks(msg.sender).onMorphoLiquidate(l.repaidAssets, data);
+        SafeT.transferFrom(mp.loanToken, msg.sender, address(this), l.repaidAssets);
+        return (l.seized, l.repaidAssets);
+    }
+
+    struct Liq {
+        uint256 seized;
+        uint256 repaidShares;
+        uint256 repaidAssets;
+    }
+
+    function _liqAmounts(bytes32 id, MbMarketParams memory mp, address borrower, uint256 seizedAssets, uint256 repaidShares)
+        internal
+        view
+        returns (Liq memory l)
+    {
+        MbMarket storage m = market[id];
+        Position storage p = position[id][borrower];
+        uint256 price = IMbOracle(mp.oracle).price();
+        uint256 borrowed = _toAssetsUp(p.borrowShares, m.totalBorrowAssets, m.totalBorrowShares);
+        require(_mulDivDown(p.collateral, price, ORACLE_PRICE_SCALE) * mp.lltv / WAD < borrowed, "position is healthy");
+        uint256 lif = WAD * WAD / (WAD - (3e17 * (WAD - mp.lltv)) / WAD);
+        if (lif > 1.15e18) lif = 1.15e18;
+        if (seizedAssets > 0) {
+            uint256 quoted = _mulDivUp(seizedAssets, price, ORACLE_PRICE_SCALE);
+            repaidShares = _toSharesUp(_mulDivUp(quoted, WAD, lif), m.totalBorrowAssets, m.totalBorrowShares);
+        } else {
+            seizedAssets = _mulDivDown(_toAssetsDown(repaidShares, m.totalBorrowAssets, m.totalBorrowShares) * lif / WAD, ORACLE_PRICE_SCALE, price);
+        }
+        l = Liq(seizedAssets, repaidShares, _toAssetsUp(repaidShares, m.totalBorrowAssets, m.totalBorrowShares));
+    }
+
+    function _book(bytes32 id, address borrower, Liq memory l) internal {
+        MbMarket storage m = market[id];
+        Position storage p = position[id][borrower];
+        p.borrowShares -= uint128(l.repaidShares);
+        m.totalBorrowShares -= uint128(l.repaidShares);
+        m.totalBorrowAssets = m.totalBorrowAssets > l.repaidAssets ? uint128(m.totalBorrowAssets - l.repaidAssets) : 0;
+        p.collateral -= uint128(l.seized);
+    }
+
+    function _accrue(bytes32 id) internal {
+        MbMarket storage m = market[id];
+        uint256 elapsed = block.timestamp - m.lastUpdate;
+        if (elapsed == 0) return;
+        MbMarketParams memory mp = idToMarketParams[id];
+        if (mp.irm != address(0)) {
+            uint256 rate = IMbIrm(mp.irm).borrowRate(mp, m);
+            uint256 x = rate * elapsed;
+            uint256 second = _mulDivDown(x, x, 2 * WAD);
+            uint256 third = _mulDivDown(second, x, 3 * WAD);
+            uint256 interest = uint256(m.totalBorrowAssets) * (x + second + third) / WAD;
+            m.totalBorrowAssets += uint128(interest);
+            m.totalSupplyAssets += uint128(interest);
+        }
+        m.lastUpdate = uint128(block.timestamp);
+    }
+
+    function _mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return x * y / d;
+    }
+
+    function _mulDivUp(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return (x * y + (d - 1)) / d;
+    }
+
+    function _toSharesUp(uint256 assets, uint256 totalAssets, uint256 totalShares) internal pure returns (uint256) {
+        return _mulDivUp(assets, totalShares + VIRTUAL_SHARES, totalAssets + VIRTUAL_ASSETS);
+    }
+
+    function _toAssetsUp(uint256 shares, uint256 totalAssets, uint256 totalShares) internal pure returns (uint256) {
+        return _mulDivUp(shares, totalAssets + VIRTUAL_ASSETS, totalShares + VIRTUAL_SHARES);
+    }
+
+    function _toAssetsDown(uint256 shares, uint256 totalAssets, uint256 totalShares) internal pure returns (uint256) {
+        return _mulDivDown(shares, totalAssets + VIRTUAL_ASSETS, totalShares + VIRTUAL_SHARES);
+    }
+}
+
+/// MorphoChainlinkOracleV2-shaped: price() plus the feed getters an oracle-update watcher reads.
+contract MockMorphoOracle {
+    uint256 public price;
+    address public BASE_FEED_1;
+    address public BASE_FEED_2;
+    address public QUOTE_FEED_1;
+    address public QUOTE_FEED_2;
+
+    constructor(uint256 p, address baseFeed) {
+        price = p;
+        BASE_FEED_1 = baseFeed;
+    }
+
+    function setPrice(uint256 p) external {
+        price = p;
+    }
+}
+
+/// Chainlink-style feed: push() emits AnswerUpdated as an aggregator does.
+contract MockFeed {
+    event AnswerUpdated(int256 indexed current, uint256 indexed roundId, uint256 updatedAt);
+    uint256 public round;
+
+    function push(int256 answer) external {
+        round += 1;
+        emit AnswerUpdated(answer, round, block.timestamp);
+    }
+}
+
+contract MockIrm {
+    uint256 public rate;   // per second, WAD
+
+    constructor(uint256 r) {
+        rate = r;
+    }
+
+    function borrowRate(MbMarketParams memory, MbMarket memory) external view returns (uint256) {
+        return rate;
+    }
+
+    function borrowRateView(MbMarketParams memory, MbMarket memory) external view returns (uint256) {
+        return rate;
+    }
+}
+
+contract MockMulticall3 {
+    struct Call3 {
+        address target;
+        bool allowFailure;
+        bytes callData;
+    }
+
+    struct Result {
+        bool success;
+        bytes returnData;
+    }
+
+    function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData) {
+        returnData = new Result[](calls.length);
+        for (uint256 i = 0; i < calls.length; i++) {
+            (bool ok, bytes memory ret) = calls[i].target.call(calls[i].callData);
+            require(ok || calls[i].allowFailure, "Multicall3: call failed");
+            returnData[i] = Result(ok, ret);
+        }
+    }
+}
