@@ -1,7 +1,9 @@
 """full_stack's paper runner: full size, funding charged, the weekend trade on and off at its hours, its own limits, and no way to anything but paper."""
 import json
+import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -362,6 +364,60 @@ def test_only_a_leg_paying_at_the_emergency_rate_is_closed(tmp_path):
     assert out == ["xyz:AAA", "xyz:BBB"] and kept == {"xyz:CCC": 0.1}
     assert json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["targets"] == {"xyz:CCC": 0.1}
     assert s.emergency_exits(tmp_path, {"xyz:AAA": -0.5}, {"xyz:AAA": 0.05}) == ({"xyz:AAA": -0.5}, [])      # a short is being paid
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), None, True, "unreadable"])
+def test_emergency_paying_requires_finite_numbers(bad):
+    assert s.paying(0.5, bad) is False
+    assert s.paying(bad, 0.005) is False
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None, True, "unreadable"])
+@pytest.mark.parametrize("limits_only", [False, True])
+def test_emergency_checks_warn_and_keep_unreadable_legs(tmp_path, caplog, bad, limits_only):
+    fade = {"xyz:AAA": -0.5, "xyz:BBB": 0.5, "xyz:CCC": 0.1}
+    rates = {"xyz:AAA": -0.004, "xyz:BBB": bad, "xyz:UNHELD": bad}
+    saved = tmp_path / "fade_legs.json"
+    hx._save(saved, {"sunday": "2026-11-08", "targets": fade})
+    kept = {"xyz:BBB": 0.5, "xyz:CCC": 0.1}
+    if limits_only:
+        venue = SimpleNamespace(account=lambda: (10_000.0, fade))
+        assert s.emergency_legs(tmp_path, venue, set(fade) | {"xyz:UNHELD"}, rates) == ["xyz:AAA"]
+    else:
+        assert s.emergency_exits(tmp_path, fade, rates) == (kept, ["xyz:AAA"])
+    assert hx._load(saved)["targets"] == kept
+    assert caplog.record_tuples == [
+        (s.__name__, logging.WARNING, "weekend funding emergency: missing or invalid rates for xyz:BBB, xyz:CCC"),
+    ]
+
+
+@pytest.mark.parametrize("raw", [True, "NaN", "Infinity", "unreadable"])
+def test_unreadable_venue_funding_rates_are_unknown(raw):
+    assert s._rate({"funding": raw}) is None
+    assert s._rate({"funding": "0.004"}) == 0.004
+
+
+@pytest.mark.parametrize("limits_only", [False, True])
+def test_emergency_warning_is_recorded_with_or_without_a_trade(tmp_path, limits_only):
+    u = Setup(tmp_path)
+    u.go(SUN + HOUR)
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    held = u.qty()
+    assert held["xyz:BBB"] > 0
+    rates = {c: 0.0 for c in held}
+    rates["xyz:BBB"] = float("nan")
+    result, _ = u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=30), limits_only=limits_only, rates=rates)
+    assert result["status"] == "watched"
+    assert u.qty() == held
+    warning = "weekend funding emergency: missing or invalid rates for xyz:BBB"
+    assert warning in result["notes"]
+    assert warning in hx._load(tmp_path / "last_watch.json")["notes"]
+
+    rates["xyz:AAA"] = -0.004
+    result, _ = u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=35), limits_only=limits_only, rates=rates)
+    assert "xyz:AAA" not in u.qty() and u.qty()["xyz:BBB"] > 0
+    assert warning in result["notes"]
+    assert warning in hx._load(tmp_path / "last_run.json")["notes"]
 
 
 def test_an_emergency_rate_closes_a_held_leg_and_it_stays_closed(tmp_path):

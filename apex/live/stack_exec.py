@@ -11,14 +11,16 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import logging
 import math
 import os
 import re
 import socket
 import time
 from contextlib import contextmanager
+from numbers import Real
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 import pandas as pd
 import requests
@@ -277,11 +279,14 @@ def all_mids(post: Callable = requests.post) -> Dict[str, float]:
 
 def _rate(c: dict) -> Optional[float]:
     """A market's funding from its asset context, or None when the venue gave none: unknown, never 0."""
-    try:
-        v = c.get("funding")
-        return float(v) if v is not None and v != "" else None
-    except (TypeError, ValueError):
+    v = c.get("funding")
+    if isinstance(v, bool):
         return None
+    try:
+        rate = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return rate if math.isfinite(rate) else None
 
 
 def hourly_rates(post: Callable = requests.post) -> Dict[str, float]:
@@ -622,16 +627,38 @@ def net_caps(extra: Dict[str, float], fade: Dict[str, float], fade_fixed: bool =
     return e, f, k
 
 
-def paying(w: float, rate: float) -> bool:
+def _finite_emergency_value(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def paying(w: Optional[float], rate: Optional[float]) -> bool:
     """A position of this sign pays funding at the emergency rate or more. A long pays a positive rate, and a short pays a negative one."""
-    return w * rate / abs(w or 1.0) >= EMERGENCY_RATE
+    if not _finite_emergency_value(w) or not _finite_emergency_value(rate) or w == 0:
+        return False
+    return bool(rate >= EMERGENCY_RATE if w > 0 else rate <= -EMERGENCY_RATE)
 
 
-def emergency_legs(state: Path, venue, held: set, rates: Dict[str, float]) -> List[str]:
+def _warn_bad_emergency_rates(legs: Iterable[str], rates: Mapping[str, float], notes: Optional[List[str]]) -> None:
+    bad = sorted(c for c in legs if not _finite_emergency_value(rates.get(c)))
+    if bad:
+        note = f"weekend funding emergency: missing or invalid rates for {', '.join(bad)}"
+        logging.getLogger(__name__).warning(note)
+        if notes is not None:
+            notes.append(note)
+
+
+def emergency_legs(state: Path, venue, held: set, rates: Dict[str, float], *, notes: Optional[List[str]] = None) -> List[str]:
     """For a limit pass given rates (the fast watch reads them): held weekend legs paying at the emergency rate, dropped from this weekend's
     saved legs as emergency_exits drops them, so the hourly pass does not open them again."""
     pos = venue.account()[1]
-    hot = sorted(c for c in held if pos.get(c) and paying(pos[c], rates.get(c, 0.0)))
+    legs = sorted(c for c in held if pos.get(c))
+    _warn_bad_emergency_rates(legs, rates, notes)
+    hot = [c for c in legs if paying(pos[c], rates.get(c))]
     p = Path(state) / "fade_legs.json"
     saved = hx._load(p)
     if hot and saved.get("targets"):
@@ -640,9 +667,10 @@ def emergency_legs(state: Path, venue, held: set, rates: Dict[str, float]) -> Li
     return hot
 
 
-def emergency_exits(state: Path, fade: Dict[str, float], rates: Dict[str, float]) -> Tuple[Dict[str, float], list]:
+def emergency_exits(state: Path, fade: Dict[str, float], rates: Dict[str, float], *, notes: Optional[List[str]] = None) -> Tuple[Dict[str, float], list]:
     """A weekend leg paying funding at the emergency rate is dropped for the rest of the weekend. A position long pays a positive rate, and a short pays a negative one."""
-    out = [c for c, w in fade.items() if paying(w, rates.get(c, 0.0))]
+    _warn_bad_emergency_rates((c for c, w in fade.items() if w), rates, notes)
+    out = [c for c, w in fade.items() if paying(w, rates.get(c))]
     if not out:
         return fade, []
     kept = {c: w for c, w in fade.items() if c not in out}
@@ -1213,7 +1241,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     stuck = sorted(c for c in venue.account()[1] if not venue.mids().get(c))      # a position with no price cannot be closed or valued
     modes = margin_modes()
     held_use = held_margin_use(venue, spot, px, modes) if hedge_share is None else 0.0
-    hx._save(state / "last_watch.json", {"ran": now.isoformat(), "no_price": stuck, "margin_use": round(held_use, 3) if held_use != float("inf") else None})
+    watch = {"ran": now.isoformat(), "no_price": stuck, "margin_use": round(held_use, 3) if held_use != float("inf") else None}
+    hx._save(state / "last_watch.json", watch)
     refresh_lock()
     if trigger and not trigger.startswith(hx.MOVE_PREFIX):  # a tripped limit (drawdown, day loss, the account's own) or an operator FLATTEN: flat
         return flatten_now(venue, spot, state, now, trigger, px, limits, max_dd, max_day, limits_only)     # at once, building no targets
@@ -1291,10 +1320,12 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         want = drop_stopped(want, stopped)
         older = sorted(c for c in stopped if c not in new_stops)
         extra_notes = extra_notes + [stop_note(c, stopped[c]) for c in new_stops] + ([f"{FUNDING_STOP_PREFIX} holds out {','.join(older)}"] if older else [])
+    emergency_notes: List[str] = []
+    hot: List[str] = []
     try:
-        hot = emergency_legs(state, venue, held, rates) if limits_only and rates and base is not None else []
+        if limits_only and rates is not None and base is not None:
+            hot = emergency_legs(state, venue, held, rates, notes=emergency_notes)
     except Exception as e:
-        hot = []
         fault.append(f"funding emergency: {type(e).__name__}: {str(e)[:160]}")
     if hot and not trigger:
         trigger = f"{EMERGENCY_PREFIX} {','.join(hot)}"
@@ -1318,14 +1349,23 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         note = why or note
         if fade:
             try:
-                rates_fn = getattr(venue, "rates_fn", None)       # a venue with no funding reader (none today) holds the legs: as no rates this hour
-                if fr is None and rates_fn is None:
-                    raise ValueError("this venue has no funding reader")
-                fade, closed = emergency_exits(state, fade, fr if fr is not None else rates_fn())
+                if fr is None:
+                    rates_fn = getattr(venue, "rates_fn", None)
+                    if rates_fn is None:
+                        raise ValueError("this venue has no funding reader")
+                    fr = rates_fn()
+                fade, closed = emergency_exits(state, fade, fr or {}, notes=emergency_notes)
                 if closed:
                     note = f"funding emergency: closed {','.join(closed)} for the rest of the weekend"
             except (requests.RequestException, ValueError, KeyError) as e:      # no rates this hour: the legs stay, and the next look tries again
                 note = f"could not read funding for the emergency check: {type(e).__name__}"
+                if fr is None:
+                    _warn_bad_emergency_rates(held & fade.keys(), {}, emergency_notes)
+    if emergency_notes:
+        try:
+            hx._save(state / "last_watch.json", {**watch, "notes": emergency_notes})
+        except OSError as e:
+            logging.getLogger(__name__).warning("could not save weekend funding warning to last_watch.json: %s", e)
     fade_due = not limits_only and base is not None and set(fade) - set(want) != held
     last = hx._load(state / "last_run.json")
     applied = last.get("extra_applied") or {}              # a runner that never saved one trades its sleeves now, not at the next schedule
@@ -1346,7 +1386,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     scheduled = new_targets if at_close else (not limits_only and hx.due(state, now))
     exit_only = bool(only_reduce_target) or (bool(exit_due) and not (force or trigger or fade_due or extra_due or scheduled))     # review of 2026-11-18: reductions only
     if not (force or trigger or fade_due or extra_due or exit_due or scheduled or fault or only_reduce_target):
-        return {"status": "watched"} if limits_only else settle_after(venue, now, {"status": "watched"})     # nothing to trade: still charged
+        watched = {"status": "watched", **({"notes": emergency_notes} if emergency_notes else {})}
+        return watched if limits_only else settle_after(venue, now, watched)     # nothing to trade: still charged
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
         try:
             fade = limit_fade(state, now, venue, max(hx._equity(venue, spot, px), 1e-9), want)
@@ -1443,6 +1484,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                   if conc_eq is not None and conc_info else [])
     for n in ([note] if note else []) + ([carry_note] if carry_note else []) + extra_notes + conc_notes + ([f"cut to fit the margin: {', '.join(cut)}"] if cut else []) + ([f"net direction capped: {', '.join(capped)}"] if capped else []):
         rec.setdefault("notes", []).append(n)
+    if emergency_notes:
+        rec.setdefault("notes", []).extend(emergency_notes)
     st = hx._load(state / "risk.json")
     if px and not rec.get("failed") and rec["status"] in ("traded", "resized", "flattened"):
         st["hedge_ref"] = px
