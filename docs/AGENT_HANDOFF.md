@@ -238,3 +238,13 @@
 **Open (owner and main agent):**
 - Merge the two pending clusters into `HL_EDGE` (+29 and +36 judged variants). This is protected, so the main agent does it.
 - Optionally run the map loop on an always-on host for 14 days or more, then run `evaluate`.
+
+## 2026-11-26 (Claude): Binance spot / HL perp pair executor, testnet only (Lane A, branch `t3/binance-hl-pair-executor`)
+
+- **Built:** `apex/carry_exec/` (pure engine, Binance spot REST client + WS user stream, HL leg on `desk/execution.send_batch`, executor with journal/replay/reconcile/HALT/FLATTEN/REBASELINE, deterministic two-venue sim), `scripts/run_bn_hl_pair.py`, design note `docs/design/bn_hl_pair_executor.md`.
+- **Gate:** `apex/carry_exec/gate.py` `LIVE_ORDER_CAPABLE = False`. No production host is reachable. Promotion is the owner's Lane B step (design note, section 9). No order was placed and no key was read.
+- **Verified:** `tests/test_carry_exec_{engine,binance,sim,hl}.py` (122 passed); `security_audit` 7/7 PASS; `check_lane_guard` PASS_LANE_A; fast-gate files 342 passed; 300-seed x 60-pass local sweep clean after fixing 3 bugs it found (dust-residual bound, FLATTEN leaving a short beside dust spot, pass cap splitting a clip).
+- **Pre-existing, not from this change:** `tests/test_singleton.py::test_every_lock_name_a_loop_asks_for_is_one_the_module_knows` fails on base `58a02c82` (keepalive.ps1 has 9 `(Running "` lines vs 7 names).
+- **Owner:**
+  - Binance spot testnet keys, a dedicated HL testnet account (`APEX_PAIR_HL_TESTNET_*`), and a 7-day testnet run.
+  - Then the Lane B promotion PR.
