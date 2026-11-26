@@ -227,7 +227,7 @@ def check_ledger_freshness(
         tail = json.loads(lines[-1])
     except ValueError:
         return [Alert("ledger_freshness", CRIT, str(p), "corrupt JSON on forward ledger tail line")]
-    ts_raw = tail.get("at") or tail.get("ts") or tail.get("ran")
+    ts_raw = tail.get("t") or tail.get("at") or tail.get("ts") or tail.get("ran")
     if not isinstance(ts_raw, str):
         return [Alert("ledger_freshness", WARN, str(p), "forward ledger tail missing timestamp")]
     try:
@@ -238,6 +238,8 @@ def check_ledger_freshness(
         return [Alert("ledger_freshness", WARN, str(p), f"unparseable ledger timestamp {ts_raw!r}")]
     age_h = (Decimal(str(now_s)) - Decimal(str(dt.timestamp()))) / Decimal("3600")
     q_age = age_h.quantize(Decimal("0.01"))
+    if age_h < Decimal("-0.25"):
+        return [Alert("ledger_freshness", WARN, "state/ledger", f"ledger tail timestamp is {-q_age}h in the future (clock skew)", str(q_age))]
     if age_h > max_age_h * Decimal("3"):
         return [Alert("ledger_freshness", CRIT, "state/ledger", f"ledger tail is {q_age}h old (> {max_age_h * 3}h)", str(q_age))]
     if age_h > max_age_h:
@@ -260,6 +262,8 @@ def check_recon_report(
         rep = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return [Alert("recon", CRIT, str(p), "reconciliation report unreadable or corrupt")]
+    if not isinstance(rep, Mapping):
+        return [Alert("recon", CRIT, str(p), "reconciliation report is not a JSON object")]
     alerts: List[Alert] = []
     status = str(rep.get("status") or "UNKNOWN")
     if status == "FLAG":
