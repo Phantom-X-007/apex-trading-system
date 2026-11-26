@@ -90,7 +90,7 @@
   - #132: MEV kit v2. It replaces sealed v1, on the owner's yes.
   - #136: `install_all_tasks.ps1` adds the read-only edge-scanner task. There is no second `run_master_all_stacks` scheduler, since keepalive owns it.
   - #137: the `stack_omni` Grand Main overlay now reads `hl_only_snapshot.target_weights`, the producer's key, falling back to `latest_target_weights`. **Weights don't change today:** the real snapshot's 4 sleeves name no PAXG/BTC/ETH/SOL token; only the note became truthful.
-- **#138 (Lane A):** the launch hub's hard-coded 12-month chart (`CURVE_DATA`/`stageMeta`: 1,070%/yr, $147k) is replaced by **measured MEV capture**.
+- **#138 (Lane A, merged):** the launch hub's hard-coded 12-month chart (`CURVE_DATA`/`stageMeta`: 1,070%/yr, $147k) is replaced by **measured MEV capture**.
   - The data comes from `scripts/mev_measured_capture.py`, which reads keeper dry runs into `state/paper/mev_measured/sessions.json`.
   - `apex2_data._load_measured_mev` gives no yearly figure under 24 h of coverage; after that it is $/day × 365 × 0.5.
   - The dead `projected_stages` constants are removed. UI 21.2.0.
@@ -102,7 +102,7 @@
   - **$0 would-capture; 0 opportunities priced profitable** by the contract simulation.
   - Run 2: 3 scans where the WHYPE/USDT0 5 bp vs 30 bp mid-gap beat fees by up to +32.9 bp; no size simulated profitable.
   - The public RPC failed 81% of run 2's scans (p50 9.3 s, p90 42 s).
-- **Run 3 (running, detached):** 24 h keeper v2 dry run, `state/paper/mev_bot_run3/driver.mjs` (PID in `PID.txt`), started 2026-11-26 00:19 UTC. It uses 11 pools over 3 public RPCs (official, hyperlend, hypurrscan).
+- **Run 3 (running, detached):** 24 h keeper v2 dry run, `state/paper/mev_bot_run3/driver.mjs` (PID in `PID.txt`), started 2026-11-26 00:26 UTC. It uses 11 pools over 3 public RPCs (official, hyperlend, hypurrscan).
   - drpc's free plan rejects batches over 3. The official RPC drops items inside batches; the driver fails those over, and init retries until all pools pass.
   - It refreshes the ledger every 30 min; this needs #138 merged for `scripts/mev_measured_capture.py`.
 - **Verification on this PC:**
