@@ -115,3 +115,29 @@
   - GitHub rulesets (the required check is exactly `Fast Gate (Security, JS, Live & UI)`).
   - Not done, by choice: lazy-loading `throne_lab` in `chassis_lab`. `ENTRIES`/`SEEN_2026` read `tl.NAMES` at import on a chain `meta_alloc` loads; it's a refactor with no tested benefit.
   - MEV diagnostics gap: the keeper doesn't log a rejected candidate's `tried` sizes. That's a sealed file, so it needs owner consent.
+
+---
+
+## 2026-11-26 (Claude, sub-agent): stop-grid EA study (thenovaquant USTEC clip), Lane A research PR
+
+- **Scope:** reverse-engineered the owner's 56 s MT5 clip and built a pure tick-level simulator plus a study across HL core, HL HIP-3 XYZ100/SP500, Binance UM and a CFD model. Research/paper only; zero Lane B files.
+- **Files:**
+  - `apex/strategies/stopgrid{,_data,_study,_report}.py`
+  - `scripts/stopgrid_run.py`, `scripts/stopgrid_fetch_binance.py`, `scripts/record_hip3_tape.py`
+  - `tests/test_stopgrid_{sim,causality,data}.py`
+  - `docs/research/stopgrid/{SPEC,REPORT,RESULTS}.md`, `docs/pending/stopgrid_trial.md`
+- **Verdict: no edge, no sleeve.**
+  - The clip's EA loses on every stream; on HL it loses before fees too.
+  - 314 of 7,938 tick runs were net-positive, and walk-forward lost out of sample everywhere.
+  - Bar and 1-second fallbacks overstate breakout pyramids. Documented with a same-window calibration.
+- **Data:** under the git-ignored `data/stopgrid/` and `reports/stopgrid/`.
+  - Binance aggTrades: 52 day-files, about 0.6 GB.
+  - HL tape extract: from the main checkout's `data/hl/tape`.
+- **Commands and results:**
+  - `pytest tests/test_stopgrid_*.py` 40 passed; `test_live_reachability` 12 passed; `test_lane_guard` 9 passed; `test_trial_count_lockstep` 3 passed (run file by file; one combined run hit the known Windows access violation).
+  - `check_lane_guard --files …` PASS_LANE_A.
+  - `security_audit` 7/7.
+- **Open for the main agent:**
+  - Merge the `docs/pending/stopgrid_trial.md` cluster (+1 → 321).
+  - Optionally run the frozen zero-capital XYZ100 forward replay at day 28/56.
+  - `scripts/record_hip3_tape.py` was not run or scheduled. The WebSocket recorder already captures XYZ100/SP500.
