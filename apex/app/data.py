@@ -5,6 +5,7 @@ system itself sees. A missing or unreadable file is reported as missing, never g
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -1708,9 +1709,7 @@ def services() -> dict:
     child = sorted((ROOT / "logs" / "child_errors").glob("*"), key=lambda p: mtime(p) or 0)[-15:][::-1]
     return {"loops": loops(), "tape": tape(), "tasks": scheduled_tasks(), "machine": machine(), "ticks": ticks(),
             "ops_audit": {"file": ops[-1].name, "data": jload(ops[-1])} if ops[-1].exists() else None,
-            "ops_sentinel": ops_sentinel_snapshot(),
-            "margin_defense": carry_margin_defense_snapshot(),
-            "data_lake": catalog_manifest_snapshot(),
+            **ops_telemetry(),
             "child_errors": [{"name": p.name, "age_s": age_s(p), "size": p.stat().st_size} for p in child if p.is_file()]}
 
 
@@ -1721,6 +1720,11 @@ _SENTINEL_CHECKS = ("agent_expiry", "funding_cap", "hip3_oracle", "ledger_freshn
 _SENTINEL_SEV_RANK = {"OK": 0, "WARN": 1, "CRIT": 2}
 _DEFENSE_STATES = frozenset({"GREEN", "AMBER", "RED", "BLACK"})
 _DEFENSE_RANK = {"GREEN": 0, "AMBER": 1, "UNKNOWN": 2, "RED": 3, "BLACK": 4}
+_SPINE_STALE_S = 900.0
+_SPINE_HL_PIN_1H = 0.0045
+_SPINE_HIP3_WARN_BP = 50.0
+_SPINE_HIP3_CRIT_BP = 150.0
+_SPINE_BASIS_WARN_BP = 15.0
 
 
 def _safe_num(val: Any) -> Optional[float]:
@@ -2059,12 +2063,255 @@ def catalog_manifest_snapshot(path: Optional[Path] = None) -> dict:
     }
 
 
+def telemetry_spine_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe snapshot of `state/telemetry_spine.json` (multi-venue funding, USDC/USDT basis & HIP-3)."""
+    p = Path(path) if path is not None else (STATE / "telemetry_spine.json")
+
+    def _empty(status: str, *, err: Optional[str] = None, file_age: Optional[float] = None) -> dict:
+        errs = [err] if err else []
+        return {
+            "available": False,
+            "schema": None,
+            "status": status,
+            "generated_ms": None,
+            "age_s": round(file_age, 1) if file_age is not None else None,
+            "stale": False,
+            "hashed": False,
+            "sha12": None,
+            "hash_verified": None,
+            "usdc_usdt_mid": None,
+            "usdc_usdt_basis_bp": None,
+            "cap_pin_count": 0,
+            "funding_count": 0,
+            "basis_count": 0,
+            "hip3_market_count": 0,
+            "dead_dexes": [],
+            "top_funding": None,
+            "funding_highlights": [],
+            "top_basis": None,
+            "basis_highlights": [],
+            "top_hip3": None,
+            "hip3_highlights": [],
+            "error_count": len(errs),
+            "errors": errs,
+            "error": err,
+            "source": "state/telemetry_spine.json",
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _empty("MISSING")
+    if kind == "corrupt":
+        return _empty("CRIT", err="state/telemetry_spine.json is unreadable or corrupt", file_age=age_s(p))
+
+    schema_raw = raw.get("schema")
+    if schema_raw is not None:
+        if not isinstance(schema_raw, str) or not schema_raw.strip().startswith("apex.telemetry_spine."):
+            return _empty("CRIT", err="unexpected telemetry_spine schema", file_age=age_s(p))
+    schema_str = _safe_telemetry_str(schema_raw or "apex.telemetry_spine.v1", 64)
+
+    gen_raw = _safe_num(raw.get("generated_ms"))
+    generated_ms = int(gen_raw) if (gen_raw is not None and gen_raw > 0) else None
+    snap_age = max(0.0, now_utc() - generated_ms / 1000.0) if generated_ms is not None else age_s(p)
+    if snap_age is not None:
+        snap_age = round(snap_age, 1)
+    stale = (generated_ms is None) or (snap_age is not None and snap_age > _SPINE_STALE_S)
+
+    sha_raw = raw.get("snapshot_sha256")
+    hashed = False
+    sha12: Optional[str] = None
+    hash_verified: Optional[bool] = None
+    integrity_err: Optional[str] = None
+    if sha_raw is not None:
+        if isinstance(sha_raw, str) and bool(_HEX64_RE.fullmatch(sha_raw.strip())):
+            sha_clean = sha_raw.strip()
+            hashed = True
+            sha12 = sha_clean[:12]
+            payload_no_sha = {k: v for k, v in raw.items() if k != "snapshot_sha256"}
+            try:
+                canon = json.dumps(payload_no_sha, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                hash_verified = hashlib.sha256(canon.encode("utf-8")).hexdigest() == sha_clean.lower()
+            except (TypeError, ValueError):
+                hash_verified = False
+            if not hash_verified:
+                integrity_err = "snapshot_sha256 mismatch"
+        else:
+            hash_verified = False
+            integrity_err = "snapshot_sha256 invalid"
+
+    mid_raw = _safe_num(raw.get("usdc_usdt_mid"))
+    usdc_usdt_mid = round(mid_raw, 5) if (mid_raw is not None and 0.90 <= mid_raw <= 1.10) else None
+    basis_raw = _safe_num(raw.get("usdc_usdt_basis_bp"))
+    usdc_usdt_basis_bp = round(basis_raw, 2) if (basis_raw is not None and abs(basis_raw) <= 1000.0) else None
+
+    raw_funding = raw.get("funding_spreads") if isinstance(raw.get("funding_spreads"), list) else []
+    funding_rows: List[dict] = []
+    for item in raw_funding:
+        if not isinstance(item, dict):
+            continue
+        coin = _safe_telemetry_str(item.get("coin") or "", 32)
+        if not coin:
+            continue
+        hl_rate_1h = _safe_num(item.get("hl_rate_1h"))
+        hl_ann = _safe_num(item.get("hl_rate_annualized"))
+        hl_bp_h = round(hl_rate_1h * 10000.0, 2) if hl_rate_1h is not None else None
+        hl_ann_pct = round(hl_ann * 100.0, 1) if hl_ann is not None else None
+        cap_pin = bool(item.get("hl_cap_pin")) or (hl_rate_1h is not None and abs(hl_rate_1h) >= _SPINE_HL_PIN_1H)
+
+        best_cex: Optional[Tuple[str, float, Optional[float], Optional[float]]] = None
+        for venue in ("binance", "bybit"):
+            v = item.get(venue)
+            if not isinstance(v, dict):
+                continue
+            sp_bp = _safe_num(v.get("spread_bp_h"))
+            if sp_bp is None:
+                continue
+            sp_ann = _safe_num(v.get("spread_annualized"))
+            cex_r1h = _safe_num(v.get("rate_1h"))
+            cand = (
+                venue,
+                round(sp_bp, 2),
+                round(sp_ann * 100.0, 1) if sp_ann is not None else None,
+                round(cex_r1h * 10000.0, 2) if cex_r1h is not None else None,
+            )
+            if best_cex is None or abs(cand[1]) > abs(best_cex[1]):
+                best_cex = cand
+
+        if not cap_pin and best_cex is None:
+            continue
+        funding_rows.append({
+            "coin": coin,
+            "hl_bp_h": hl_bp_h,
+            "hl_ann_pct": hl_ann_pct,
+            "hl_cap_pin": cap_pin,
+            "cex_venue": best_cex[0] if best_cex is not None else None,
+            "spread_bp_h": best_cex[1] if best_cex is not None else None,
+            "spread_ann_pct": best_cex[2] if best_cex is not None else None,
+            "cex_bp_h": best_cex[3] if best_cex is not None else None,
+        })
+
+    funding_rows.sort(
+        key=lambda r: (
+            0 if r["hl_cap_pin"] else 1,
+            0 if r["spread_bp_h"] is not None else 1,
+            -(abs(r["spread_bp_h"]) if r["spread_bp_h"] is not None else 0.0),
+            -(abs(r["hl_bp_h"]) if r["hl_bp_h"] is not None else 0.0),
+            r["coin"],
+        )
+    )
+    cap_pin_count = sum(1 for r in funding_rows if r["hl_cap_pin"])
+
+    raw_basis = raw.get("basis_adjusted_spreads") if isinstance(raw.get("basis_adjusted_spreads"), list) else []
+    basis_rows: List[dict] = []
+    for item in raw_basis:
+        if not isinstance(item, dict):
+            continue
+        coin = _safe_telemetry_str(item.get("coin") or "", 32)
+        adj = _safe_num(item.get("adjusted_bp"))
+        if not coin or adj is None:
+            continue
+        raw_bp = _safe_num(item.get("raw_bp"))
+        basis_rows.append({
+            "coin": coin,
+            "raw_bp": round(raw_bp, 2) if raw_bp is not None else None,
+            "adjusted_bp": round(adj, 2),
+        })
+    basis_rows.sort(key=lambda r: (-abs(r["adjusted_bp"]), r["coin"]))
+
+    hip3_raw = raw.get("hip3_dislocations") if isinstance(raw.get("hip3_dislocations"), dict) else {}
+    raw_hip3_markets = hip3_raw.get("markets") if isinstance(hip3_raw.get("markets"), list) else []
+    hip3_rows: List[dict] = []
+    for item in raw_hip3_markets:
+        if not isinstance(item, dict):
+            continue
+        coin = _safe_telemetry_str(item.get("coin") or "", 48)
+        disl = _safe_num(item.get("dislocation_bp"))
+        if not coin or disl is None:
+            continue
+        dex = _safe_telemetry_str(item.get("dex") or "", 24)
+        oi = _safe_num(item.get("oi_usd"))
+        hip3_rows.append({
+            "dex": dex,
+            "coin": coin,
+            "dislocation_bp": round(disl, 1),
+            "oi_usd": round(oi, 0) if (oi is not None and oi >= 0) else None,
+        })
+    hip3_rows.sort(key=lambda r: (-abs(r["dislocation_bp"]), r["dex"], r["coin"]))
+
+    raw_dead = hip3_raw.get("dead_dexes") if isinstance(hip3_raw.get("dead_dexes"), list) else []
+    dead_dexes = sorted({_safe_telemetry_str(d, 24) for d in raw_dead[:12] if str(d or "").strip()})
+
+    raw_errors = raw.get("errors") if isinstance(raw.get("errors"), list) else []
+    sanitized_errors: List[str] = []
+    for item in raw_errors[:12]:
+        if isinstance(item, dict):
+            src = _safe_telemetry_str(item.get("source") or "feed", 48)
+            err = _safe_telemetry_str(item.get("error") or "Error", 80)
+            coin = _safe_telemetry_str(item.get("coin") or "", 32)
+            msg = f"{src} ({coin}): {err}" if coin else f"{src}: {err}"
+            sanitized_errors.append(_safe_telemetry_str(msg, 160))
+        elif str(item or "").strip():
+            sanitized_errors.append(_safe_telemetry_str(item, 160))
+    if integrity_err:
+        sanitized_errors.append(integrity_err)
+    error_count = len(raw_errors) + (1 if integrity_err else 0)
+
+    top_funding = funding_rows[0] if funding_rows else None
+    top_basis = basis_rows[0] if basis_rows else None
+    top_hip3 = hip3_rows[0] if hip3_rows else None
+
+    hip3_max_bp = abs(top_hip3["dislocation_bp"]) if top_hip3 is not None else 0.0
+    basis_abs_bp = abs(usdc_usdt_basis_bp) if usdc_usdt_basis_bp is not None else 0.0
+    if hip3_max_bp >= _SPINE_HIP3_CRIT_BP:
+        status = "CRIT"
+    elif (
+        cap_pin_count > 0
+        or hip3_max_bp >= _SPINE_HIP3_WARN_BP
+        or basis_abs_bp >= _SPINE_BASIS_WARN_BP
+        or error_count > 0
+        or stale
+    ):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "available": True,
+        "schema": schema_str,
+        "status": status,
+        "generated_ms": generated_ms,
+        "age_s": snap_age,
+        "stale": stale,
+        "hashed": hashed,
+        "sha12": sha12,
+        "hash_verified": hash_verified,
+        "usdc_usdt_mid": usdc_usdt_mid,
+        "usdc_usdt_basis_bp": usdc_usdt_basis_bp,
+        "cap_pin_count": cap_pin_count,
+        "funding_count": len(funding_rows),
+        "basis_count": len(basis_rows),
+        "hip3_market_count": len(hip3_rows),
+        "dead_dexes": dead_dexes,
+        "top_funding": top_funding,
+        "funding_highlights": funding_rows[:5],
+        "top_basis": top_basis,
+        "basis_highlights": basis_rows[:3],
+        "top_hip3": top_hip3,
+        "hip3_highlights": hip3_rows[:5],
+        "error_count": error_count,
+        "errors": sanitized_errors[:12],
+        "error": None,
+        "source": "state/telemetry_spine.json",
+    }
+
+
 def ops_telemetry() -> dict:
-    """Combined viewer-safe operational telemetry bundle (sentinel, carry margin defense, data lake)."""
+    """Combined viewer-safe operational telemetry bundle (sentinel, carry margin defense, data lake, multi-venue telemetry spine)."""
     return {
         "ops_sentinel": ops_sentinel_snapshot(),
         "margin_defense": carry_margin_defense_snapshot(),
         "data_lake": catalog_manifest_snapshot(),
+        "telemetry_spine": telemetry_spine_snapshot(),
     }
 
 
@@ -2168,7 +2415,7 @@ def overview() -> dict:
     return {"now": iso_now(), "health": {"bad": h.get("bad"), "at": h.get("at"), "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
             "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
             "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief(),
-            "ops_sentinel": ops_sentinel_snapshot(), "margin_defense": carry_margin_defense_snapshot(), "data_lake": catalog_manifest_snapshot()}
+            **ops_telemetry()}
 
 
 def _notices_brief() -> List[dict]:

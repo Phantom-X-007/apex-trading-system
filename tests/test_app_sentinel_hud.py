@@ -4,6 +4,7 @@ and the Control Center v2 Ops Sentinel & Margin Defense Telemetry HUD.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 import shutil
@@ -15,6 +16,7 @@ from typing import List, Tuple
 
 import pytest
 
+from apex import telemetry_spine as SPINE
 from apex.app import data as D
 from apex.app import server as S
 from apex.app import version as V
@@ -289,6 +291,155 @@ def test_catalog_manifest_snapshot_omits_host_paths_and_full_64hex(tmp_path):
     assert sha not in dumped  # never expose raw 64-hex digests
 
 
+def test_telemetry_spine_snapshot_missing_corrupt_schema_and_real_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "now_utc", lambda: 1_800_000_060.0)
+
+    missing = D.telemetry_spine_snapshot(tmp_path / "telemetry_spine.json")
+    assert missing["available"] is False and missing["status"] == "MISSING" and missing["error"] is None
+
+    corrupt_p = tmp_path / "corrupt_spine.json"
+    corrupt_p.write_text("{broken", encoding="utf-8")
+    corrupt = D.telemetry_spine_snapshot(corrupt_p)
+    assert corrupt["available"] is False and corrupt["status"] == "CRIT" and corrupt["error_count"] == 1
+
+    bad_schema_p = tmp_path / "bad_schema.json"
+    bad_schema_p.write_text(json.dumps({"schema": "other.v9", "generated_ms": 1_800_000_000_000}), encoding="utf-8")
+    bad_schema = D.telemetry_spine_snapshot(bad_schema_p)
+    assert bad_schema["available"] is False and bad_schema["status"] == "CRIT"
+
+    # Build a canonical hash-stamped snapshot via apex.telemetry_spine.build_snapshot()
+    feeds = {
+        "hyperliquid": [{"universe": [{"name": "BTC"}, {"name": "ETH"}]}, [{"funding": "0.0045", "markPx": "100"}, {"funding": "0.0001", "markPx": "200"}]],
+        "xyz": [{"universe": [{"name": "xyz:NVDA"}]}, [{"markPx": "101.85", "oraclePx": "100", "openInterest": "12000"}]],
+        "io": [{"universe": [{"name": "io:IDLE"}]}, [{"openInterest": "0"}]],
+        "para": [{"universe": [{"name": "para:IDLE"}]}, [{"openInterest": "0"}]],
+        "premiumIndex": [
+            {"symbol": "BTCUSDT", "lastFundingRate": "0.024", "markPrice": "100.15"},
+            {"symbol": "ETHUSDT", "lastFundingRate": "0.0008", "markPrice": "200.40"},
+        ],
+        "fundingInfo": [{"symbol": "BTCUSDT", "fundingIntervalHours": 4}],
+        "bookTicker": {"symbol": "USDCUSDT", "bidPrice": "1.0014", "askPrice": "1.0016"},
+        "tickers": {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "fundingRate": "0.0008", "fundingIntervalHour": "4"}]}},
+    }
+
+    def fake_get(url, *, params, timeout):
+        key = url.rsplit("/", 1)[-1]
+        return feeds[key]
+
+    def fake_post(url, *, json, timeout):
+        return feeds[json.get("dex", "hyperliquid")]
+
+    built = SPINE.build_snapshot(get=fake_get, post=fake_post, now_ms=1_800_000_000_000)
+    sp_path = tmp_path / "telemetry_spine.json"
+    sp_path.write_text(json.dumps(built), encoding="utf-8")
+
+    snap = D.telemetry_spine_snapshot(sp_path)
+    dumped = json.dumps(snap, allow_nan=False, ensure_ascii=False)
+    assert snap["available"] is True
+    assert snap["status"] == "CRIT"  # xyz:NVDA dislocation is +185.0 bp >= 150 bp
+    assert snap["stale"] is False and snap["age_s"] == 60.0
+    assert snap["hashed"] is True and snap["hash_verified"] is True
+    assert snap["sha12"] == built["snapshot_sha256"][:12]
+    assert built["snapshot_sha256"] not in dumped  # never expose full 64-hex hash
+    assert snap["usdc_usdt_mid"] == 1.0015
+    assert snap["usdc_usdt_basis_bp"] == 15.0
+    assert snap["cap_pin_count"] == 1
+    assert snap["top_funding"]["coin"] == "BTC"
+    assert snap["top_funding"]["hl_cap_pin"] is True
+    assert snap["top_funding"]["cex_venue"] == "bybit"  # |+43 bp/h| > |-15 bp/h|
+    assert snap["top_funding"]["spread_bp_h"] == 43.0
+    assert snap["top_hip3"]["coin"] == "xyz:NVDA"
+    assert snap["top_hip3"]["dislocation_bp"] == 185.0
+    assert snap["dead_dexes"] == ["io", "para"]
+    assert snap["top_basis"]["coin"] == "ETH"
+    assert snap["top_basis"]["adjusted_bp"] == 5.0
+
+    # Calm fresh snapshot reports status OK
+    calm_payload = {
+        "schema": "apex.telemetry_spine.v1",
+        "generated_ms": 1_800_000_000_000,
+        "usdc_usdt_mid": "1.0002",
+        "usdc_usdt_basis_bp": "2.0",
+        "funding_spreads": [
+            {"coin": "ETH", "hl_rate_1h": "0.0001", "hl_rate_annualized": "0.876", "hl_cap_pin": False,
+             "binance": {"rate": "0.0008", "interval_hours": "8", "rate_1h": "0.0001", "rate_annualized": "0.876", "spread_bp_h": "0", "spread_annualized": "0"}},
+        ],
+        "basis_adjusted_spreads": [],
+        "hip3_dislocations": {"markets": [{"dex": "xyz", "coin": "xyz:NVDA", "oi_usd": "800000", "dislocation_bp": "12.5"}], "dead_dexes": []},
+        "errors": [],
+    }
+    calm_canon = json.dumps(calm_payload, sort_keys=True, separators=(",", ":"))
+    calm_payload["snapshot_sha256"] = hashlib.sha256(calm_canon.encode("utf-8")).hexdigest()
+    calm_p = tmp_path / "calm_spine.json"
+    calm_p.write_text(json.dumps(calm_payload), encoding="utf-8")
+    calm = D.telemetry_spine_snapshot(calm_p)
+    assert calm["status"] == "OK" and calm["stale"] is False and calm["hash_verified"] is True
+
+    # Stale snapshot upgrades fail-closed to WARN
+    monkeypatch.setattr(D, "now_utc", lambda: 1_800_003_600.0)  # +1h old
+    stale_snap = D.telemetry_spine_snapshot(calm_p)
+    assert stale_snap["stale"] is True and stale_snap["status"] == "WARN"
+
+
+def test_telemetry_spine_snapshot_redacts_secrets_and_fails_closed_on_bad_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "now_utc", lambda: 1_800_000_030.0)
+    raw_doc = {
+        "schema": "apex.telemetry_spine.v1",
+        "generated_ms": 1_800_000_000_000,
+        "usdc_usdt_mid": "1.50",        # outside [0.90, 1.10] -> rejected to None
+        "usdc_usdt_basis_bp": "NaN",    # non-finite -> rejected to None
+        "funding_spreads": [
+            {
+                "coin": f"MOVE {ADDR}",
+                "hl_rate_1h": "0.0046",  # >= 0.0045 -> fail-closed hl_cap_pin upgrade even if raw says False
+                "hl_rate_annualized": "Infinity",
+                "hl_cap_pin": False,
+                "binance": {"spread_bp_h": True, "spread_annualized": "NaN"},  # bool/NaN ignored
+            },
+        ],
+        "basis_adjusted_spreads": [
+            {"coin": "BTC", "raw_bp": "NaN", "adjusted_bp": "Inf"},
+        ],
+        "hip3_dislocations": {
+            "markets": [
+                {"dex": "xyz", "coin": "xyz:BAD", "dislocation_bp": "NaN", "oi_usd": "1000000"},
+                {"dex": "xyz", "coin": "xyz:GOOD", "dislocation_bp": "65.5", "oi_usd": "-5"},
+            ],
+            "dead_dexes": [f"para {ADDR}"],
+        },
+        "errors": [
+            {"source": "binance_spot", "coin": "BTC", "error": f"key {FAKE_PRIV} token {FAKE_SK} in C:\\Users\\alice\\secret.json"},
+        ],
+        "snapshot_sha256": "deadbeef" * 8,  # tampered 64-hex digest
+    }
+    p = tmp_path / "dirty_spine.json"
+    p.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    snap = D.telemetry_spine_snapshot(p)
+    dumped = json.dumps(snap, allow_nan=False, ensure_ascii=False)
+    assert snap["available"] is True
+    assert snap["status"] == "WARN"
+    assert snap["usdc_usdt_mid"] is None and snap["usdc_usdt_basis_bp"] is None
+    assert snap["cap_pin_count"] == 1
+    assert snap["top_funding"]["hl_cap_pin"] is True
+    assert snap["top_funding"]["hl_ann_pct"] is None
+    assert snap["top_funding"]["cex_venue"] is None
+    assert snap["basis_count"] == 0
+    assert snap["hip3_market_count"] == 1
+    assert snap["top_hip3"]["coin"] == "xyz:GOOD" and snap["top_hip3"]["oi_usd"] is None
+    assert snap["hash_verified"] is False
+    assert snap["sha12"] == "deadbeefdead"
+    assert ("deadbeef" * 8) not in dumped
+    assert ADDR not in dumped and f"{ADDR[:6]}…{ADDR[-4:]}" in dumped
+    assert FAKE_PRIV not in dumped and "ababab" not in dumped
+    assert FAKE_SK not in dumped
+    assert "alice" not in dumped
+
+    # ops_telemetry() bundles all 4 snapshots cleanly
+    bundle = D.ops_telemetry()
+    assert set(bundle.keys()) == {"ops_sentinel", "margin_defense", "data_lake", "telemetry_spine"}
+
+
 # ------------------------------------------------------------------ 3. HTTP /api/overview & viewer isolation
 def test_overview_and_services_expose_viewer_safe_telemetry_while_preserving_rbac(server, root, phones):
     _, _, vtok = phones
@@ -321,6 +472,26 @@ def test_overview_and_services_expose_viewer_safe_telemetry_while_preserving_rba
         "views_skipped": [],
         "datasets": [{"name": "funding", "fmt": "parquet", "file_count": 4, "total_bytes": 4096}],
     }), encoding="utf-8")
+    spine_doc = {
+        "schema": "apex.telemetry_spine.v1",
+        "generated_ms": 1_800_000_000_000,
+        "usdc_usdt_mid": "1.0012",
+        "usdc_usdt_basis_bp": "12.0",
+        "funding_spreads": [
+            {
+                "coin": "BTC",
+                "hl_rate_1h": "0.0045",
+                "hl_rate_annualized": "39.42",
+                "hl_cap_pin": True,
+                "binance": {"rate": "0.024", "interval_hours": "4", "rate_1h": "0.006", "rate_annualized": "52.56", "spread_bp_h": "-15", "spread_annualized": "-13.14"},
+            }
+        ],
+        "basis_adjusted_spreads": [{"coin": "BTC", "raw_bp": "15", "usdc_usdt_basis_bp": "12", "adjusted_bp": "3"}],
+        "hip3_dislocations": {"markets": [{"dex": "xyz", "coin": "xyz:NVDA", "oi_usd": "750000", "dislocation_bp": "62.5"}], "dead_dexes": ["para"]},
+        "errors": [{"source": "bybit", "error": f"wallet {ADDR} key {FAKE_PRIV} at {root / 'state' / 'secret.json'}"}],
+    }
+    spine_doc["snapshot_sha256"] = hashlib.sha256(json.dumps(spine_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    (st / "telemetry_spine.json").write_text(json.dumps(spine_doc), encoding="utf-8")
 
     # Viewer receives viewer-safe telemetry via /api/overview; /api/services stays 403 OWNER_ONLY.
     code_v, body_v, _ = _req(server, "/api/overview", headers={"X-APEX-Token": vtok})
@@ -330,6 +501,11 @@ def test_overview_and_services_expose_viewer_safe_telemetry_while_preserving_rba
     assert ov_v["ops_sentinel"]["status"] == "WARN"
     assert ov_v["margin_defense"]["state"] == "AMBER" and ov_v["margin_defense"]["coin"] == "ETH"
     assert ov_v["data_lake"]["dataset_count"] == 1
+    assert ov_v["telemetry_spine"]["available"] is True
+    assert ov_v["telemetry_spine"]["usdc_usdt_basis_bp"] == 12.0
+    assert ov_v["telemetry_spine"]["top_funding"]["coin"] == "BTC"
+    assert ov_v["telemetry_spine"]["top_hip3"]["coin"] == "xyz:NVDA"
+    assert spine_doc["snapshot_sha256"] not in txt_v
     assert ADDR not in txt_v and FAKE_PRIV not in txt_v and str(root) not in txt_v
 
     code_svc_v, _, _ = _req(server, "/api/services", headers={"X-APEX-Token": vtok})
@@ -341,6 +517,8 @@ def test_overview_and_services_expose_viewer_safe_telemetry_while_preserving_rba
     assert svc_o["ops_sentinel"]["status"] == "WARN"
     assert svc_o["margin_defense"]["state"] == "AMBER"
     assert svc_o["data_lake"]["total_files"] == 4
+    assert svc_o["telemetry_spine"]["usdc_usdt_basis_bp"] == 12.0
+    assert svc_o["telemetry_spine"]["cap_pin_count"] == 1
 
 
 # ------------------------------------------------------------------ 4. Node VM UI render & XSS safety
@@ -452,6 +630,37 @@ def test_v2_hud_renders_telemetry_in_risk_and_system_for_owner_and_viewer(tmp_pa
                 {"name": "funding", "fmt": "parquet", "file_count": 6, "total_bytes": 3 * 1024 * 1024, "hashed": True, "sha12": "deadbeef1234"},
             ],
         },
+        "telemetry_spine": {
+            "available": True,
+            "status": "CRIT",
+            "generated_ms": 1_800_000_000_000,
+            "age_s": 42.0,
+            "stale": False,
+            "hashed": True,
+            "sha12": "cafe1234babe",
+            "hash_verified": True,
+            "usdc_usdt_mid": 1.0015,
+            "usdc_usdt_basis_bp": 15.0,
+            "cap_pin_count": 1,
+            "funding_count": 2,
+            "basis_count": 2,
+            "hip3_market_count": 1,
+            "dead_dexes": ["para"],
+            "top_funding": {
+                "coin": "BTC",
+                "hl_bp_h": 45.0,
+                "hl_ann_pct": 3942.0,
+                "hl_cap_pin": True,
+                "cex_venue": "bybit",
+                "spread_bp_h": 43.0,
+                "spread_ann_pct": 3766.8,
+                "cex_bp_h": 2.0,
+            },
+            "top_basis": {"coin": "ETH", "raw_bp": 20.0, "adjusted_bp": 5.0},
+            "top_hip3": {"dex": "xyz", "coin": "xyz:NVDA", "dislocation_bp": 185.0, "oi_usd": 1_200_000.0},
+            "error_count": 0,
+            "errors": [],
+        },
     }
     fx = _base_fx(overview)
     owner = _render_hud(tmp_path, fx, role="owner")
@@ -459,17 +668,34 @@ def test_v2_hud_renders_telemetry_in_risk_and_system_for_owner_and_viewer(tmp_pa
 
     for html in (owner["risk"], owner["system"], viewer["risk"], viewer["system"]):
         assert 'data-ops-sentinel-hud="1"' in html
+        assert 'data-telemetry-spine-tile="1"' in html
         assert "Ops Sentinel &amp; Margin Defense" in html
+        assert "Multi-Venue Funding &amp; HIP-3 Spreads" in html
         assert "SENTINEL CRIT" in html
         assert "DEFENSE BLACK" in html
+        assert "SPINE CRIT" in html
         assert "1.42σ" in html and "SOL" in html
         assert "3 DS · 12 FILES" in html and "5.0 MiB" in html and "deadbeef1234" in html
         assert "HL agent expires in 1.20d" in html
+        assert "+15.0 bp" in html and "1.0015" in html
+        assert "CAP PIN" in html and "+43.00 bp/h" in html and "vs bybit" in html
+        assert "xyz:NVDA" in html and "+185.0 bp" in html and "$1.20M OI" in html
+        assert "cafe1234babe" in html and "Dead DEX: para" in html
         assert "NaN" not in html and "undefined" not in html
 
     # Viewer pages carry zero controls
     assert "data-act=" not in viewer["risk"]
     assert "data-act=" not in viewer["system"]
+
+    # Missing/stale states degrade cleanly without NaN or broken markup
+    missing_ov = {
+        "health": {"bad": []}, "loops": [], "flags": [], "notices": [],
+        "telemetry_spine": {"available": False, "status": "MISSING", "error": None},
+    }
+    miss_html = _render_hud(tmp_path, _base_fx(missing_ov), role="viewer")["hudDirect"]
+    assert "SPINE MISSING" in miss_html
+    assert "No state/telemetry_spine.json yet." in miss_html
+    assert "NaN" not in miss_html and "undefined" not in miss_html
 
 
 def test_v2_hud_escapes_hostile_xss_payloads_with_zero_unsafe_tags_or_handlers(tmp_path):
@@ -511,6 +737,25 @@ def test_v2_hud_escapes_hostile_xss_payloads_with_zero_unsafe_tags_or_handlers(t
             "formats": {xss: 1},
             "datasets": [{"name": xss, "fmt": xss, "file_count": 2, "total_bytes": 1024, "hashed": True, "sha12": xss}],
         },
+        "telemetry_spine": {
+            "available": True,
+            "status": f"WARN{xss}",
+            "generated_ms": 1_800_000_000_000,
+            "age_s": 1200.0,
+            "stale": True,
+            "hashed": True,
+            "sha12": xss,
+            "usdc_usdt_mid": 1.002,
+            "usdc_usdt_basis_bp": 20.0,
+            "cap_pin_count": 1,
+            "hip3_market_count": 1,
+            "dead_dexes": [xss],
+            "top_funding": {"coin": xss, "hl_bp_h": 46.0, "hl_cap_pin": True, "cex_venue": xss, "spread_bp_h": 18.5, "spread_ann_pct": 162.0},
+            "top_hip3": {"dex": xss, "coin": xss, "dislocation_bp": -175.0, "oi_usd": 900000.0},
+            "top_basis": {"coin": xss, "raw_bp": 25.0, "adjusted_bp": 5.0},
+            "error_count": 1,
+            "errors": [f"javascript:alert(7) {xss}"],
+        },
     }
     rendered = _render_hud(tmp_path, _base_fx(overview), role="viewer")
     hud_html = rendered["hudDirect"]
@@ -527,6 +772,6 @@ def test_v2_hud_escapes_hostile_xss_payloads_with_zero_unsafe_tags_or_handlers(t
 
 
 def test_version_and_sw_shell_are_bumped_together():
-    assert V.VERSION == "21.3.0"
-    assert V.SHELL == "apex-shell-v21-3"
+    assert V.VERSION == "21.4.0"
+    assert V.SHELL == "apex-shell-v21-4"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")

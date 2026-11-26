@@ -645,15 +645,15 @@ pre.block { font-size: 12px; }
   .kpi > .src { font-size: 11px; line-height: 1.35; }
   .kpi > .src::before { display: none; }
 }
-/* Ops Sentinel, Margin Defense & Data Lake compact telemetry HUD */
+/* Ops Sentinel, Margin Defense, Data Lake & Multi-Venue Spine compact telemetry HUD */
 .ops-hud-card { gap: 12px; }
-.ops-hud-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.ops-hud-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .ops-hud-tile { background: rgba(255,255,255,.028); box-shadow: inset 0 0 0 1px rgba(255,255,255,.05); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .ops-hud-tile-black { box-shadow: inset 0 0 0 1px var(--danger); background: var(--bad-bg); }
 .ops-hud-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .ops-hud-meta { font-size: 12.5px; color: var(--soft); line-height: 1.4; overflow-wrap: anywhere; }
 .ops-hud-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.ops-hud-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--muted-bg); color: var(--soft); }
+.ops-hud-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--muted-bg); color: var(--soft); max-width: 100%; overflow-wrap: anywhere; }
 .ops-hud-chip.ok { background: var(--ok-bg); color: var(--acid); }
 .ops-hud-chip.warn { background: var(--warn-bg); color: var(--warn); }
 .ops-hud-chip.bad { background: var(--bad-bg); color: var(--down); }
@@ -668,8 +668,9 @@ pre.block { font-size: 12px; }
 .ops-hud-list { display: flex; flex-direction: column; gap: 5px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.05); }
 .ops-hud-item { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; line-height: 1.35; min-width: 0; overflow-wrap: anywhere; }
 .ops-hud-ex { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.ops-hud-ex-r { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-@media (max-width: 1100px) {
+.ops-hud-ex-l { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.ops-hud-ex-r { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 900px) {
   .ops-hud-grid { grid-template-columns: 1fr; }
 }
 
