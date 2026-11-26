@@ -228,7 +228,8 @@ def test_it_reads_the_files_the_loop_writes_and_does_not_import_the_loop():
     from apex.live import mainnet
     assert REAL["ARMED"] == qa.ROOT / mainnet.ARMED and REAL["HALT"] == qa.ROOT / mainnet.HALT and REAL["HELD"] == qa.ROOT / mainnet.HELD
     assert REAL["WATCH"] == qa.ROOT / mainnet.ALIVE                     # written at the end of a completed pass (lane G), not stack_exec's last_watch
-    assert 'hx._save(state / "last_watch.json", {"ran": now.isoformat()' in (qa.ROOT / "apex" / "live" / "stack_exec.py").read_text(encoding="utf-8")
+    src = (qa.ROOT / "apex" / "live" / "stack_exec.py").read_text(encoding="utf-8")
+    assert 'watch = {"ran": now.isoformat()' in src and 'hx._save(state / "last_watch.json", watch)' in src
     code = "import sys; import apex.live.quiet_alert; print(sorted(m for m in sys.modules if m in ('apex.live.mainnet', 'apex.live.stack_exec', 'ccxt')))"
     assert subprocess.run([sys.executable, "-c", code], cwd=qa.ROOT, capture_output=True, text=True, check=True).stdout.strip() == "[]"
 
