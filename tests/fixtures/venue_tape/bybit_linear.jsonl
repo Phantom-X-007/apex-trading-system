@@ -1,0 +1,7 @@
+{"success":true,"ret_msg":"","conn_id":"fixture","op":"subscribe"}
+{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1795654993500,"data":{"s":"BTCUSDT","b":[["60719.90","1.204"],["60719.80","0.500"]],"a":[["60720.00","0.950"]],"u":18521288,"seq":7961638724},"cts":1795654993498}
+{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1795654993520,"data":{"s":"BTCUSDT","b":[["60719.80","0"]],"a":[["60720.10","0.300"]],"u":18521289,"seq":7961638730},"cts":1795654993518}
+{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1795654993540,"data":{"s":"BTCUSDT","b":[],"a":[["60720.10","0"]],"u":18521291,"seq":7961638741},"cts":1795654993539}
+{"topic":"orderbook.1.BTCUSDT","type":"snapshot","ts":1795654993541,"data":{"s":"BTCUSDT","b":[["60719.90","1.204"]],"a":[["60720.00","0.950"]],"u":2876301,"seq":7961638741},"cts":1795654993539}
+{"topic":"publicTrade.BTCUSDT","type":"snapshot","ts":1795654993600,"data":[{"T":1795654993598,"s":"BTCUSDT","S":"Buy","v":"0.010","p":"60720.00","L":"PlusTick","i":"20f43950-d8dd-5b31-9112-a178eb6023af","BT":false}]}
+{"success":true,"ret_msg":"pong","conn_id":"fixture","op":"ping"}
