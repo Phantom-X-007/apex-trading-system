@@ -37,7 +37,7 @@ jobs:
   fast-gate:
     name: Fast Gate (Security, JS, Live & UI)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
         with:
@@ -124,6 +124,40 @@ jobs:
             tests/test_frontier_v20_unified_launch.py \
             tests/test_phone_app.py \
             tests/test_sprint5_audits.py
+
+      # The 16 Lane B core money-path files (AGENTS.md) and their direct guards. Until this step a PR that changed stack_exec.py,
+      # exch_stops.py, the ledger or the carry executor went green without one of its own tests running (they ran nightly only).
+      # Pending, added by the PR that fixes each: tests/test_singleton.py (keepalive lock names), tests/test_e08_ratelimit_metering.py.
+      - name: Lane B core money-path suite (execution, stops, OMS, risk, ledger, carry)
+        run: |
+          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider \
+            tests/test_stack_exec.py \
+            tests/test_fast_watch.py \
+            tests/test_exch_stops.py \
+            tests/test_testnet_exch_stops.py \
+            tests/test_order_gate.py \
+            tests/test_inflight.py \
+            tests/test_reconcile.py \
+            tests/test_hl_core_exec.py \
+            tests/test_dynamic.py \
+            tests/test_restart_on_boot.py \
+            tests/test_twin_exec.py \
+            tests/test_testnet_check.py \
+            tests/test_risk_guardrails.py \
+            tests/test_fsutil.py \
+            tests/test_ledger.py \
+            tests/test_ledger_fills.py \
+            tests/test_carry_exec_engine.py \
+            tests/test_carry_exec_hl.py \
+            tests/test_carry_exec_binance.py \
+            tests/test_carry_exec_margin_defense.py \
+            tests/test_carry_exec_sim.py \
+            tests/test_core_bridge.py \
+            tests/test_runtime_controls.py \
+            tests/test_server_viewer_hardening.py \
+            tests/test_order_recovery_controls.py \
+            tests/test_unified_nav.py \
+            tests/test_fast_gate_coverage.py
 
   full-suite:
     name: Full Offline Research Suite (Nightly / Manual)
