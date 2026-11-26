@@ -1708,7 +1708,364 @@ def services() -> dict:
     child = sorted((ROOT / "logs" / "child_errors").glob("*"), key=lambda p: mtime(p) or 0)[-15:][::-1]
     return {"loops": loops(), "tape": tape(), "tasks": scheduled_tasks(), "machine": machine(), "ticks": ticks(),
             "ops_audit": {"file": ops[-1].name, "data": jload(ops[-1])} if ops[-1].exists() else None,
+            "ops_sentinel": ops_sentinel_snapshot(),
+            "margin_defense": carry_margin_defense_snapshot(),
+            "data_lake": catalog_manifest_snapshot(),
             "child_errors": [{"name": p.name, "age_s": age_s(p), "size": p.stat().st_size} for p in child if p.is_file()]}
+
+
+# ------------------------------------------------------------------------------------------------ ops sentinel, carry margin defense & data lake telemetry (viewer-safe)
+_ADDR_MASK_RE = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SENTINEL_CHECKS = ("agent_expiry", "funding_cap", "hip3_oracle", "ledger_freshness", "recon")
+_SENTINEL_SEV_RANK = {"OK": 0, "WARN": 1, "CRIT": 2}
+_DEFENSE_STATES = frozenset({"GREEN", "AMBER", "RED", "BLACK"})
+_DEFENSE_RANK = {"GREEN": 0, "AMBER": 1, "UNKNOWN": 2, "RED": 3, "BLACK": 4}
+
+
+def _safe_num(val: Any) -> Optional[float]:
+    """Finite float parser that rejects booleans, NaN, and Inf."""
+    if isinstance(val, bool) or val is None:
+        return None
+    return fnum(val)
+
+
+def _safe_telemetry_str(val: Any, limit: int = 240) -> str:
+    """Redact secrets, mask any 0x wallet address, and scrub local host paths for viewer-safe telemetry."""
+    s = redact(str(val or ""))
+    s = _ADDR_MASK_RE.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], s)
+    for root_variant in dict.fromkeys((str(ROOT), str(ROOT).replace("\\", "/"), str(ROOT).replace("/", "\\"))):
+        if root_variant and root_variant in s:
+            s = s.replace(root_variant, "<apex>")
+    # Preserve repo-relative state/... tails while stripping any host prefix before /state/.
+    s = re.sub(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root|tmp|var)/)[^\s\"'<>]*?[\\/]state[\\/]([^\s\"'<>]+)", lambda m: "state/" + m.group(1).replace("\\", "/"), s)
+    s = re.sub(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root)/)[^\s\"'<>]+", "<path>", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:limit]
+
+
+def _read_json_strict(path: Path) -> Tuple[str, Any]:
+    """Return ('missing', None), ('corrupt', None), or ('ok', parsed_obj) without raising."""
+    if not path.is_file():
+        return "missing", None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "corrupt", None
+    return ("ok", raw) if isinstance(raw, dict) else ("corrupt", None)
+
+
+def ops_sentinel_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe snapshot of `state/ops_sentinel.json` (zero secrets, masked 0x addresses)."""
+    p = Path(path) if path is not None else (STATE / "ops_sentinel.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return {
+            "available": False,
+            "schema": None,
+            "status": "MISSING",
+            "checked_at_ms": None,
+            "age_s": None,
+            "alert_count": 0,
+            "crit_count": 0,
+            "warn_count": 0,
+            "error_count": 0,
+            "checks": [],
+            "alerts": [],
+            "errors": [],
+            "source": "state/ops_sentinel.json",
+        }
+    if kind == "corrupt":
+        return {
+            "available": False,
+            "schema": None,
+            "status": "CRIT",
+            "checked_at_ms": None,
+            "age_s": age_s(p),
+            "alert_count": 0,
+            "crit_count": 0,
+            "warn_count": 0,
+            "error_count": 1,
+            "checks": [],
+            "alerts": [],
+            "errors": ["state/ops_sentinel.json is unreadable or corrupt"],
+            "source": "state/ops_sentinel.json",
+        }
+
+    checked_raw = _safe_num(raw.get("checked_at_ms"))
+    checked_at_ms = int(checked_raw) if (checked_raw is not None and checked_raw > 0) else None
+    snap_age = max(0.0, now_utc() - checked_at_ms / 1000.0) if checked_at_ms is not None else age_s(p)
+    if snap_age is not None:
+        snap_age = round(snap_age, 1)
+
+    raw_alerts = raw.get("alerts") if isinstance(raw.get("alerts"), list) else []
+    sanitized_alerts: List[dict] = []
+    for item in raw_alerts:
+        if not isinstance(item, dict):
+            continue
+        sev = str(item.get("severity") or "WARN").strip().upper()
+        if sev not in _SENTINEL_SEV_RANK:
+            sev = "WARN"
+        val_raw = item.get("value")
+        sanitized_alerts.append({
+            "check": _safe_telemetry_str(item.get("check") or "unknown", 48),
+            "severity": sev,
+            "subject": _safe_telemetry_str(item.get("subject") or "", 120),
+            "message": _safe_telemetry_str(item.get("message") or "", 240),
+            "value": _safe_telemetry_str(val_raw, 48) if val_raw is not None else None,
+        })
+
+    raw_errors = raw.get("errors") if isinstance(raw.get("errors"), list) else []
+    sanitized_errors = [_safe_telemetry_str(e, 200) for e in raw_errors[:20] if str(e or "").strip()]
+
+    crit_count = sum(1 for a in sanitized_alerts if a["severity"] == "CRIT")
+    warn_count = sum(1 for a in sanitized_alerts if a["severity"] == "WARN")
+    derived = "CRIT" if crit_count > 0 else ("WARN" if (warn_count > 0 or sanitized_errors) else "OK")
+    raw_status = str(raw.get("status") or "").strip().upper()
+    if raw_status in _SENTINEL_SEV_RANK:
+        status = raw_status if _SENTINEL_SEV_RANK[raw_status] >= _SENTINEL_SEV_RANK[derived] else derived
+    else:
+        status = derived if (crit_count or warn_count or sanitized_errors) else "UNKNOWN"
+
+    # Summarize the 5 canonical checks plus any extra check keys seen in alerts.
+    check_names: List[str] = list(_SENTINEL_CHECKS)
+    for a in sanitized_alerts:
+        if a["check"] and a["check"] not in check_names:
+            check_names.append(a["check"])
+    checks: List[dict] = []
+    for cname in check_names:
+        c_alerts = [a for a in sanitized_alerts if a["check"] == cname]
+        c_err = any(e.startswith(f"{cname}:") for e in sanitized_errors)
+        c_stat = "OK"
+        for a in c_alerts:
+            if _SENTINEL_SEV_RANK[a["severity"]] > _SENTINEL_SEV_RANK[c_stat]:
+                c_stat = a["severity"]
+        if c_err and c_stat == "OK":
+            c_stat = "WARN"
+        checks.append({"check": cname, "status": c_stat, "count": len(c_alerts) + (1 if c_err else 0)})
+
+    sanitized_alerts.sort(key=lambda a: (-_SENTINEL_SEV_RANK.get(a["severity"], 0), a["check"], a["subject"]))
+    return {
+        "available": True,
+        "schema": _safe_telemetry_str(raw.get("schema") or "apex.ops_sentinel.v1", 64),
+        "status": status,
+        "checked_at_ms": checked_at_ms,
+        "age_s": snap_age,
+        "alert_count": len(sanitized_alerts),
+        "crit_count": crit_count,
+        "warn_count": warn_count,
+        "error_count": len(raw_errors),
+        "checks": checks,
+        "alerts": sanitized_alerts[:25],
+        "errors": sanitized_errors,
+        "source": "state/ops_sentinel.json",
+    }
+
+
+def carry_margin_defense_snapshot(base_dir: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe snapshot of `state/carry_exec/*/status.json` 4-state margin defense badges."""
+    base = Path(base_dir) if base_dir is not None else (STATE / "carry_exec")
+    status_files: List[Tuple[str, Path]] = []
+    if base.is_dir():
+        try:
+            for sub in sorted(base.iterdir(), key=lambda x: x.name):
+                if not sub.is_dir() or sub.name.startswith((".", "_")):
+                    continue
+                sf = sub / "status.json"
+                if sf.is_file():
+                    status_files.append((sub.name, sf))
+        except OSError:
+            status_files = []
+
+    if not status_files:
+        return {
+            "available": False,
+            "state": "UNAVAILABLE",
+            "coin": None,
+            "d_sigma": None,
+            "reason": "",
+            "executor_count": 0,
+            "executors": [],
+            "source": "state/carry_exec/*/status.json",
+        }
+
+    executors: List[dict] = []
+    for sub_name, sf in status_files:
+        safe_name = _safe_telemetry_str(sub_name, 64)
+        kind, raw = _read_json_strict(sf)
+        if kind != "ok":
+            executors.append({
+                "name": safe_name,
+                "env": safe_name,
+                "state": "UNKNOWN",
+                "coin": None,
+                "d_sigma": None,
+                "reason": "unreadable status.json",
+                "wall_ms": None,
+                "age_s": round(age_s(sf), 1) if age_s(sf) is not None else None,
+                "flags": {"halt": False, "flatten": False, "reduce_only": False},
+                "pairs_total": 0,
+                "pairs_open": 0,
+                "broken_pairs": 0,
+                "blocker_count": 0,
+                "invariant_breaches": 0,
+                "venue_ok": {},
+            })
+            continue
+
+        md = raw.get("margin_defense") if isinstance(raw.get("margin_defense"), dict) else {}
+        st = str(md.get("state") or "UNKNOWN").strip().upper()
+        if st not in _DEFENSE_STATES:
+            st = "UNKNOWN"
+        ds = _safe_num(md.get("d_sigma"))
+        d_sigma = round(ds, 2) if ds is not None else None
+        coin_raw = md.get("coin")
+        coin = _safe_telemetry_str(coin_raw, 32) if coin_raw else None
+        reason = _safe_telemetry_str(md.get("reason") or "", 200)
+
+        w_raw = _safe_num(raw.get("wall_ms"))
+        wall_ms = int(w_raw) if (w_raw is not None and w_raw > 0) else None
+        ex_age = max(0.0, now_utc() - wall_ms / 1000.0) if wall_ms is not None else age_s(sf)
+        if ex_age is not None:
+            ex_age = round(ex_age, 1)
+
+        fl_raw = raw.get("flags") if isinstance(raw.get("flags"), dict) else {}
+        pairs_raw = raw.get("pairs") if isinstance(raw.get("pairs"), dict) else {}
+        pairs_open = sum(1 for v in pairs_raw.values() if isinstance(v, dict) and str(v.get("status") or "").upper() != "FLAT")
+        broken_pairs = sum(1 for v in pairs_raw.values() if isinstance(v, dict) and bool(v.get("broken")))
+        v_raw = raw.get("venue_ok") if isinstance(raw.get("venue_ok"), dict) else {}
+        venue_ok = {_safe_telemetry_str(k, 24): bool(v) for k, v in v_raw.items()}
+
+        executors.append({
+            "name": safe_name,
+            "env": _safe_telemetry_str(raw.get("env") or safe_name, 32),
+            "state": st,
+            "coin": coin,
+            "d_sigma": d_sigma,
+            "reason": reason,
+            "wall_ms": wall_ms,
+            "age_s": ex_age,
+            "flags": {
+                "halt": bool(fl_raw.get("halt")),
+                "flatten": bool(fl_raw.get("flatten")),
+                "reduce_only": bool(fl_raw.get("reduce_only")),
+            },
+            "pairs_total": len(pairs_raw),
+            "pairs_open": pairs_open,
+            "broken_pairs": broken_pairs,
+            "blocker_count": len(raw.get("blockers") or []) if isinstance(raw.get("blockers"), list) else 0,
+            "invariant_breaches": len(raw.get("invariants") or []) if isinstance(raw.get("invariants"), list) else 0,
+            "venue_ok": venue_ok,
+        })
+
+    def _severity_key(ex: dict) -> Tuple[int, float]:
+        rank = _DEFENSE_RANK.get(ex["state"], _DEFENSE_RANK["UNKNOWN"])
+        # Smaller liquidation distance d_sigma is worse; missing d_sigma on non-GREEN ranks conservatively high.
+        dist_tie = -ex["d_sigma"] if ex["d_sigma"] is not None else (1e9 if rank > 0 else -1e9)
+        return (rank, dist_tie)
+
+    worst = max(executors, key=_severity_key)
+    return {
+        "available": True,
+        "state": worst["state"],
+        "coin": worst["coin"],
+        "d_sigma": worst["d_sigma"],
+        "reason": worst["reason"],
+        "executor_count": len(executors),
+        "executors": executors,
+        "source": "state/carry_exec/*/status.json",
+    }
+
+
+def catalog_manifest_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe data lake stats from `state/catalog_manifest.json` (no local host paths)."""
+    p = Path(path) if path is not None else (STATE / "catalog_manifest.json")
+    kind, raw = _read_json_strict(p)
+    if kind != "ok":
+        return {
+            "available": False,
+            "schema": None,
+            "generated_utc": None,
+            "age_s": round(age_s(p), 1) if (kind == "corrupt" and age_s(p) is not None) else None,
+            "dataset_count": 0,
+            "total_files": 0,
+            "total_bytes": 0,
+            "total_mb": 0.0,
+            "views_created_count": 0,
+            "views_skipped_count": 0,
+            "hashed_datasets": 0,
+            "formats": {},
+            "datasets": [],
+            "error": "manifest unreadable or corrupt" if kind == "corrupt" else None,
+            "source": "state/catalog_manifest.json",
+        }
+
+    raw_datasets = raw.get("datasets") if isinstance(raw.get("datasets"), list) else []
+    formats: Dict[str, int] = {}
+    hashed_datasets = 0
+    ds_rows: List[dict] = []
+    sum_files = 0
+    sum_bytes = 0
+    for item in raw_datasets:
+        if not isinstance(item, dict):
+            continue
+        fmt = _safe_telemetry_str(item.get("fmt") or "unknown", 24)
+        fc = int(max(0.0, _safe_num(item.get("file_count")) or 0.0))
+        tb = int(max(0.0, _safe_num(item.get("total_bytes")) or 0.0))
+        sha_raw = item.get("dataset_sha256")
+        is_hashed = isinstance(sha_raw, str) and bool(_HEX64_RE.fullmatch(sha_raw.strip()))
+        if is_hashed:
+            hashed_datasets += 1
+        formats[fmt] = formats.get(fmt, 0) + 1
+        sum_files += fc
+        sum_bytes += tb
+        ds_rows.append({
+            "name": _safe_telemetry_str(item.get("name") or "dataset", 64),
+            "fmt": fmt,
+            "file_count": fc,
+            "total_bytes": tb,
+            "hive_partitioning": bool(item.get("hive_partitioning")),
+            "hashed": is_hashed,
+            "sha12": sha_raw.strip()[:12] if is_hashed else None,
+        })
+
+    ds_rows.sort(key=lambda d: (-d["total_bytes"], d["name"]))
+    ds_count = int(max(0.0, fnum(raw.get("dataset_count"), float(len(ds_rows))) or 0.0))
+    total_files = int(max(0.0, fnum(raw.get("total_files"), float(sum_files)) or 0.0))
+    total_bytes = int(max(0.0, fnum(raw.get("total_bytes"), float(sum_bytes)) or 0.0))
+    views_created = raw.get("views_created")
+    views_skipped = raw.get("views_skipped")
+    gen_utc = _safe_telemetry_str(raw.get("generated_utc"), 40) if raw.get("generated_utc") else None
+    gen_age = age_of(gen_utc) if gen_utc else age_s(p)
+    if gen_age is not None:
+        gen_age = round(max(0.0, gen_age), 1)
+
+    return {
+        "available": True,
+        "schema": _safe_telemetry_str(raw.get("schema") or "apex.data_catalog.manifest.v1", 64),
+        "generated_utc": gen_utc,
+        "age_s": gen_age,
+        "dataset_count": ds_count,
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "views_created_count": len(views_created) if isinstance(views_created, list) else ds_count,
+        "views_skipped_count": len(views_skipped) if isinstance(views_skipped, list) else 0,
+        "hashed_datasets": hashed_datasets,
+        "formats": formats,
+        "datasets": ds_rows[:24],
+        "error": None,
+        "source": "state/catalog_manifest.json",
+    }
+
+
+def ops_telemetry() -> dict:
+    """Combined viewer-safe operational telemetry bundle (sentinel, carry margin defense, data lake)."""
+    return {
+        "ops_sentinel": ops_sentinel_snapshot(),
+        "margin_defense": carry_margin_defense_snapshot(),
+        "data_lake": catalog_manifest_snapshot(),
+    }
 
 
 # ------------------------------------------------------------------------------------------------ logs, docs, reports
@@ -1810,7 +2167,8 @@ def overview() -> dict:
             flags.append({"runner": b, "flag": f"CIRCUIT L{c.get('level')}"})
     return {"now": iso_now(), "health": {"bad": h.get("bad"), "at": h.get("at"), "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
             "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
-            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief()}
+            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief(),
+            "ops_sentinel": ops_sentinel_snapshot(), "margin_defense": carry_margin_defense_snapshot(), "data_lake": catalog_manifest_snapshot()}
 
 
 def _notices_brief() -> List[dict]:
