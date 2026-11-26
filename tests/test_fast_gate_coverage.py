@@ -12,7 +12,12 @@ WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
 
 # Each Lane B core module and the test file(s) that must run in the fast-gate job.
 CORE_TESTS = {
-    "apex/live/mainnet.py": ["tests/test_mainnet.py", "tests/test_mainnet_e2e.py", "tests/test_mainnet_finite_reads.py"],
+    "apex/live/mainnet.py": [
+        "tests/test_mainnet.py",
+        "tests/test_mainnet_e2e.py",
+        "tests/test_mainnet_finite_reads.py",
+        "tests/test_mainnet_decimal_and_transfers.py",
+    ],
     "apex/live/stack_testnet.py": ["tests/test_testnet_exch_stops.py", "tests/test_testnet_check.py"],
     "apex/live/stack_exec.py": ["tests/test_stack_exec.py", "tests/test_fast_watch.py"],
     "apex/live/hl_core_exec.py": ["tests/test_hl_core_exec.py"],
@@ -21,10 +26,11 @@ CORE_TESTS = {
     "apex/live/reconcile.py": ["tests/test_reconcile.py"],
     "apex/live/exch_stops.py": ["tests/test_exch_stops.py"],
     "apex/live/dynamic.py": ["tests/test_dynamic.py"],
-    "apex/live/restart_on_boot.py": ["tests/test_restart_on_boot.py"],
+    "apex/live/restart_on_boot.py": ["tests/test_restart_on_boot.py", "tests/test_shared_root_loops.py"],
+    "apex/live/quiet_alert.py": ["tests/test_quiet_alert.py", "tests/test_shared_root_loops.py"],
     "apex/desk/execution.py": ["tests/test_oms_core_failclosed.py"],
     "apex/ratelimit.py": ["tests/test_e08_ratelimit_metering.py"],
-    "apex/risk_guardrails.py": ["tests/test_risk_guardrails.py"],
+    "apex/risk_guardrails.py": ["tests/test_risk_guardrails.py", "tests/test_mainnet_decimal_and_transfers.py"],
     "apex/fsutil.py": ["tests/test_fsutil.py"],
     "apex/fund/ledger.py": ["tests/test_ledger.py", "tests/test_ledger_fills.py"],
     "apex/carry_exec/engine.py": ["tests/test_carry_exec_engine.py", "tests/test_carry_exec_margin_defense.py"],
@@ -34,14 +40,19 @@ CORE_TESTS = {
     "apex/app/controls.py": [
         "tests/test_runtime_controls.py", "tests/test_order_recovery_controls.py", "tests/test_controls_hardening.py"],
     "apex/app/server.py": ["tests/test_server_viewer_hardening.py"],
-    # Wave 2 catch-up: direct guards around the money path (keepalive locks, Rust fallback, NAV, broker SL, ops, data).
-    "apex/singleton.py": ["tests/test_singleton.py"],
+    # Wave 2 & Wave 3 catch-up: direct guards around the money path, shared locks, installers, telemetry & HUD.
+    "apex/singleton.py": ["tests/test_singleton.py", "tests/test_script_singleton_locks.py"],
+    "scripts/keepalive.ps1": ["tests/test_installers.py"],
     "apex/core_bridge.py": ["tests/test_core_bridge.py"],
     "apex/fund/nav.py": ["tests/test_unified_nav.py"],
     "apex/execution/brokers.py": ["tests/test_ccxt_broker_modify_sl.py"],
     "apex/ops_sentinel.py": ["tests/test_ops_sentinel.py"],
+    "apex/telemetry_spine.py": ["tests/test_telemetry_spine.py"],
+    "apex/app/data.py": ["tests/test_app_sentinel_hud.py"],
     "apex/data_catalog.py": ["tests/test_data_catalog.py"],
     "apex/replay_harness.py": ["tests/test_replay_harness.py"],
+    "apex/fund/portfolio_router.py": ["tests/test_portfolio_router.py"],
+    "apex/arb_router.py": ["tests/test_arb_router.py"],
 }
 
 
