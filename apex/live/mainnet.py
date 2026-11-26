@@ -302,12 +302,14 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
         if "exch_stop_leg_loss" in updates:
             c["exch_stop_leg_loss"] = xs.leg_loss_of({"exch_stop_leg_loss": updates["exch_stop_leg_loss"]})
         if "cap_usd" in updates:
-            raw_cap = updates["cap_usd"]
-            if isinstance(raw_cap, bool):
-                raise ValueError(f"cap must be between ${MIN_EQUITY_USD:,.0f} and ${HARD_CAP_USD:,.0f}")
-            cap = float(raw_cap)
-            if not math.isfinite(cap) or not (MIN_EQUITY_USD <= cap <= HARD_CAP_USD):
-                raise ValueError(f"cap must be between ${MIN_EQUITY_USD:,.0f} and ${HARD_CAP_USD:,.0f}")
+            message = f"cap must be between ${MIN_EQUITY_USD:,.0f} and ${HARD_CAP_USD:,.0f}"
+            try:
+                cap_d = _finite_dec(updates["cap_usd"], "cap_usd")
+            except RuntimeError as e:
+                raise ValueError(message) from e
+            if not Decimal(MIN_EQUITY_USD) <= cap_d <= Decimal(HARD_CAP_USD):
+                raise ValueError(message)
+            cap = float(cap_d)
             if cap != float(c["cap_usd"]):
                 disarm("cap changed")
             c["cap_usd"] = cap
@@ -590,7 +592,7 @@ def _finite_dec(val, field: str, *, allow_empty: bool = False) -> Decimal:
         raise RuntimeError(f"unexpected type for {field}: {type(val).__name__}")
     if not d.is_finite():
         raise RuntimeError(f"non-finite {field}: {val!r}")
-    if abs(d) > _VENUE_MAX:
+    if d.copy_abs() > _VENUE_MAX:
         raise RuntimeError(f"out-of-range {field}: {val!r}")
     return d
 
@@ -1334,7 +1336,7 @@ class MainnetVenue(Venue):
     hedge = None                                     # MainnetSpot when the sleeve runs: its HYPE is valued in the book (account) and checked at submit
     first_open = None                                # set with it to the hedge coin: the short is the first opening of a pass (Executioner.plan)
     _acct: Optional[dict] = None                     # the last account_read, which the spot leg reads its balances from (one snapshot)
-    _hype_sent = 0.0                                 # HYPE perp filled since that read, so the naked-short check sees this pass's own fills
+    _hype_sent = Decimal(0)                          # HYPE perp filled since that read, so the naked-short check sees this pass's own fills
 
     def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post, builder: Optional[set] = None,
                  modes: Optional[Dict[str, dict]] = None):
@@ -1350,6 +1352,7 @@ class MainnetVenue(Venue):
         self.exit_slippage: Optional[str] = None      # a flatten's closes, set by stack_exec.flatten_now (oms_switches.EXIT_BAND)
         self._held: Dict[str, float] = {}
         self._use: Optional[float] = None            # margin in use over equity: the last reading plus what was sent since (MARGIN_TTL_S)
+        self._use_d = Decimal(0)
         self._use_at, self._use_eq = 0.0, 0.0
         self._lev: Dict[str, float] = {}             # each market's cross leverage on this account, read once per venue (per pass)
         self._lev_reads, self._lev_cache = 0, None
@@ -1490,7 +1493,7 @@ class MainnetVenue(Venue):
 
     def real_account(self) -> Tuple[float, Dict[str, float], float]:
         a = account_read(self.address, self._post)
-        self._acct, self._hype_sent = a, 0.0
+        self._acct, self._hype_sent = a, Decimal(0)
         if self.hedge is not None:                   # a fresh read is the spot leg's truth again (after a trade it may have held a lower bound)
             self.hedge.read_again()
         self.unread = list(a.get("unread") or [])    # oms_switches.PARTIAL_ACCOUNT_READ; always [] with it off
@@ -1525,11 +1528,16 @@ class MainnetVenue(Venue):
     def _naked(self, o: Order) -> str:
         """Why this HYPE perp sell would take the short past the spot leg's HYPE plus the carry book's own MAX_COIN, "" when it would not
         (invariant I1: a backstop; hl_core_exec.perp_targets already sizes the short to the spot held)."""
-        spot, px = self.hedge.holding(), float(o.mid)
-        short = max(0.0, float(o.qty) - float(self._held.get(o.coin, 0.0)) - self._hype_sent)
-        book = min(float((self._acct or {}).get("equity") or 0.0) + spot * px, self.cap)
-        room = spot + MAX_COIN * book / px
-        return "" if short <= room * (1 + 1e-6) else f"naked short refused: {o.coin} short {short:.4f} past spot {spot:.4f} plus the {MAX_COIN:.0%} coin cap"
+        spot = _finite_dec(self.hedge.holding(), "spot_hype")
+        px, qty = _finite_dec(o.mid, "mid"), _finite_dec(o.qty, "quantity")
+        if spot < 0 or px <= 0 or qty <= 0:
+            raise RuntimeError("invalid HYPE spot holding, mid or quantity")
+        held = _finite_dec(self._held.get(o.coin, 0), "HYPE position")
+        short = max(Decimal(0), qty - held - self._hype_sent)
+        equity = _finite_dec((self._acct or {}).get("equity", 0), "equity")
+        book = min(equity + spot * px, _finite_dec(self.cap, "cap"))
+        room = spot + Decimal(str(MAX_COIN)) * book / px
+        return "" if short <= room * Decimal("1.000001") else f"naked short refused: {o.coin} short {short:.4f} past spot {spot:.4f} plus the {MAX_COIN:.0%} coin cap"
 
     def recent_fills(self, since_ms: int) -> list:
         """The account's fills since since_ms, as the exchange lists them (public read). Raises when they cannot be read."""
@@ -1549,7 +1557,11 @@ class MainnetVenue(Venue):
         """Margin in use over equity for the check before an opening order: read from the exchange when the last reading is older than
         MARGIN_TTL_S, otherwise that reading plus every opening order sent since."""
         if self._use is None or time.monotonic() - self._use_at >= MARGIN_TTL_S:
+            prev = self._acct
             eq, _, use = self.real_account()
+            self._use_d = Decimal(str(use))
+            if self._acct is not None and self._acct is not prev and eq > 0:
+                self._use_d = _finite_dec(self._acct["margin_used"], "margin_used") / _finite_dec(eq, "equity")
             self._use, self._use_at, self._use_eq = use, time.monotonic(), eq
         return self._use
 
@@ -1621,6 +1633,7 @@ class MainnetVenue(Venue):
         slippage = self.exit_slippage if o.reduce_only and self.exit_slippage else MAX_SLIPPAGE
         from . import oms_switches as sw
         try:
+            qty_d, mid_d = _finite_dec(o.qty, "quantity"), _finite_dec(o.mid, "mid")
             if not o.reduce_only:
                 if o.coin not in self.openable():
                     return Fill(o.coin, False, error=NOT_OPENABLE + " (isolated-only, delisted or inactive)")
@@ -1629,28 +1642,36 @@ class MainnetVenue(Venue):
                     return Fill(o.coin, False, error=naked)
                 if not sw.MARGIN_INCLUDE_ORDER:
                     use = self.margin_use()
-                    if not math.isfinite(use) or use < 0 or use > MARGIN_MAX:
+                    if not self._use_d.is_finite() or not 0 <= self._use_d <= Decimal(str(MARGIN_MAX)):
                         return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {use:.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
                                                         "not sent, tried again at the next full pass")
-            amount = float(self.ex.amount_to_precision(sym, o.qty))
-            if amount <= 0 or amount * min(o.mid, planned) < MIN_ORDER_USD and not o.reduce_only:
-                if sw.SUBMIN_VENUE_SKIP and not o.reduce_only and amount > 0:
-                    return Fill(o.coin, False, error=f"{VENUE_SKIP}: ${amount * min(o.mid, planned):.2f} after the venue's rounding")
+            if qty_d <= 0 or mid_d <= 0:
                 return Fill(o.coin, False, error="below venue minimum 10")
+            amount_d = _finite_dec(self.ex.amount_to_precision(sym, o.qty), "rounded quantity")
+            amount = float(amount_d)
+            if amount <= 0:
+                return Fill(o.coin, False, error="below venue minimum 10")
+            if not o.reduce_only:
+                notional = amount_d * min(mid_d, _finite_dec(planned, "planned mid"))
+                if notional < Decimal(MIN_ORDER_USD):
+                    if sw.SUBMIN_VENUE_SKIP:
+                        return Fill(o.coin, False, error=f"{VENUE_SKIP}: ${notional:.2f} after the venue's rounding")
+                    return Fill(o.coin, False, error="below venue minimum 10")
             price = float(self.ex.price_to_precision(sym, o.mid))
             band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))
             if band:
                 return Fill(o.coin, False, error=band)
-            add_margin: Optional[float] = None
             if not o.reduce_only and sw.MARGIN_INCLUDE_ORDER:
-                lev = self.leverage(o.coin)
-                use = self.margin_use()
-                add_margin = amount * o.mid / lev / self._use_eq if self._use_eq > 0 else float("inf")
-                if not math.isfinite(use) or use < 0 or not math.isfinite(add_margin) or use + add_margin > MARGIN_MAX:
-                    return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {use:.0%} + order {add_margin:.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
-                                                    "not sent, tried again at the next full pass")
+                self.margin_use()
             if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
-                self._use += (add_margin if add_margin is not None else (amount * o.mid / self.leverage(o.coin) / self._use_eq if self._use_eq > 0 else float("inf")))
+                lev, eq = _finite_dec(self.leverage(o.coin), "leverage"), _finite_dec(self._use_eq, "equity")
+                add_margin = amount_d * mid_d / (lev * eq) if lev > 0 and eq > 0 else Decimal("Infinity")
+                valid_use = self._use_d.is_finite() and self._use_d >= 0
+                next_use = self._use_d + add_margin if valid_use else self._use_d
+                if sw.MARGIN_INCLUDE_ORDER and (not valid_use or next_use > Decimal(str(MARGIN_MAX))):
+                    return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {self._use:.0%} + order {float(add_margin):.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
+                                                    "not sent, tried again at the next full pass")
+                self._use_d, self._use = next_use, float(next_use)
             cid = order_cloid(o.cloid)
             try:
                 if not self.dry:                     # before it goes: a fill under it is never taken for another loop's, and the line is its
@@ -1669,13 +1690,14 @@ class MainnetVenue(Venue):
             return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
         if recorded:                                 # never raises; an answer that establishes nothing leaves the record open
             inflight.record_close(SENT, cid, inflight.outcome_of(r))
-        filled, avg = r.get("filled"), r.get("average")
         try:
-            ok = all(math.isfinite(float(v)) and float(v) > 0 for v in (filled, avg))
-        except (TypeError, ValueError):
+            filled = _finite_dec(r.get("filled"), "filled quantity")
+            avg = _finite_dec(r.get("average"), "average fill price")
+            ok = float(filled) > 0 and float(avg) > 0
+        except RuntimeError:
             ok = False
         if ok and o.coin == hx.HEDGE_COIN:
-            self._hype_sent += o.side * float(filled)
+            self._hype_sent += o.side * filled
         return Fill(o.coin, True, float(filled), float(avg)) if ok else Fill(o.coin, False, error="unconfirmed fill: reconcile before retry")
 
 
@@ -1775,8 +1797,8 @@ class MainnetSpot:
 
     def __init__(self, venue: "MainnetVenue", state: Path = BOOK):
         self.venue, self.path = venue, Path(state) / HEDGE_FILE
-        self._outside: Optional[float] = None
-        self._floor: Optional[float] = None          # after a trade, until a new read: the least the leg can hold (failure mode F5)
+        self._outside: Optional[Decimal] = None
+        self._floor: Optional[Decimal] = None        # after a trade, until a new read: the least the leg can hold (failure mode F5)
         venue.hedge, venue.first_open = self, hx.HEDGE_COIN
 
     def read_again(self) -> None:
@@ -1788,29 +1810,39 @@ class MainnetSpot:
         return self.venue._acct
 
     def holding(self) -> float:
+        return float(self._holding_dec())
+
+    def _holding_dec(self) -> Decimal:
         if self._floor is not None:                  # traded since the last read: read again, and keep the lower bound if that fails
             try:
                 self.venue.real_account()
             except Exception:                        # requests and ccxt raise many types
                 return self._floor
-        total = float(self._acct()["spot_hype"])     # None (not read) raises: no spot leg is sized on a balance nobody read
+        total = _finite_dec(self._acct()["spot_hype"], "spot_hype")
+        if total < 0:
+            raise RuntimeError("negative spot_hype")
         if self._outside is None:
             rec = _load(self.path)
             v = rec.get("outside")
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or v < 0:
-                rec = {"outside": total, "at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
+                rec = {"outside": float(total), "at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
                 _save(self.path, rec)
-            self._outside = float(rec["outside"])
-        return max(0.0, float(Decimal(str(total)) - Decimal(str(self._outside))))     # exact in the venue's decimals, so a whole sale leaves no dust
+            self._outside = _finite_dec(rec["outside"], "outside HYPE")
+        return max(Decimal(0), total - self._outside)
 
     def free_cash(self) -> float:
         """USDC a buy may spend: free USDC, at most HEDGE_BUY_MAX_USD, and no more than leaves margin use at HEDGE_BUILD_MARGIN of spot USDC
         once its short is on at the account's HYPE leverage (1x when unread: the most margin, the smallest buy). Design note section 2."""
         a = self._acct()
-        u, used = float(a.get("spot_usdc") or 0.0), float(a.get("margin_used") or 0.0)
-        lev = max(1.0, float(self.venue.leverage(hx.HEDGE_COIN)))
-        room = (HEDGE_BUILD_MARGIN * u - used) / (HEDGE_BUILD_MARGIN + 1.0 / lev)
-        return max(0.0, min(room, u - used, HEDGE_BUY_MAX_USD))
+        u = _finite_dec(a.get("spot_usdc"), "spot_usdc")
+        used = _finite_dec(a.get("margin_used"), "margin_used")
+        lev = _finite_dec(self.venue.leverage(hx.HEDGE_COIN), "leverage")
+        if min(u, used) < 0 or lev <= 0:
+            raise RuntimeError("negative spot USDC or margin used, or non-positive leverage")
+        margin = Decimal(str(HEDGE_BUILD_MARGIN))
+        lev = max(Decimal(1), lev)
+        room = (margin * u - used) * lev / (margin * lev + 1)
+        return float(max(Decimal(0), min(room, u - used, Decimal(str(HEDGE_BUY_MAX_USD)))))
 
     def net_value(self, px: float) -> float:
         return 0.0
@@ -1825,7 +1857,12 @@ class MainnetSpot:
             require_mainnet(v.ex)
             if not armed():
                 return False, "not armed"
-            held = self.holding()
+            held = self._holding_dec()
+            qty_d, px_d = _finite_dec(qty, "quantity"), _finite_dec(px, "mid")
+            if qty_d <= 0:
+                return False, "quantity rounds to zero"
+            if px_d <= 0:
+                raise RuntimeError("non-positive HYPE mid")
             if side > 0:
                 if HALT.exists() or v.close_only or getattr(v, "unread", None):
                     return False, "reductions only: no spot buy under HALT, close-only or a partial account read"
@@ -1834,21 +1871,22 @@ class MainnetSpot:
                 band = price_band_breach(px, sent_price(v.ex, sym, fresh, side)) if fresh else "stale: no new HYPE mid for the spot buy"
                 if band:
                     return False, band
-                px = float(fresh)
-            amount = float(v.ex.amount_to_precision(sym, qty if side > 0 else min(qty, held)))
-            if amount <= 0 or (side > 0 and amount * px < MIN_ORDER_USD):
+                px_d = _finite_dec(fresh, "fresh HYPE mid")
+            amount_d = _finite_dec(v.ex.amount_to_precision(sym, qty_d if side > 0 else min(qty_d, held)), "rounded quantity")
+            amount = float(amount_d)
+            if amount <= 0 or (side > 0 and amount_d * px_d < Decimal(MIN_ORDER_USD)):
                 return False, "below venue minimum 10" if amount > 0 else "quantity rounds to zero"
             cid = order_cloid(cloid)
             if cid.lower() in sent_ids(SENT):
                 return False, f"already sent under {cid}: reconcile before retry"
-            self._floor = max(0.0, float(Decimal(str(held)) - Decimal(str(amount if side < 0 else 0.0))))
+            self._floor = max(Decimal(0), held - amount_d) if side < 0 else held
             try:
                 record_sent(cid, order={"coin": sym, "side": side, "qty": amount, "pass": getattr(v, "pass_id", None)})
                 recorded = True
             except OSError:                          # as MainnetVenue.submit: a buy is refused, a sale (a reduction) still goes
                 if side > 0:
                     raise
-            r = v.ex.create_order(sym, "market", "buy" if side > 0 else "sell", amount, float(v.ex.price_to_precision(sym, px)),
+            r = v.ex.create_order(sym, "market", "buy" if side > 0 else "sell", amount, float(v.ex.price_to_precision(sym, float(px_d))),
                                   {"clientOrderId": cid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                       # ccxt raises many types; a failed spot order must not stop the cycle's checks
             if recorded and refused_by_exchange(e):
@@ -2069,8 +2107,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     try:
         with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
             _tell_once("locked", "", "")
-            transfer_delta = _adjust_risk_for_transfers(venue, cfg, now)
-            spot = spot_leg(venue, (r.get("account") or {}).get("mode"))      # NoSpot unless the owner's switch is on (design note)
+            mode = (r.get("account") or {}).get("mode")
+            transfer_delta = _adjust_risk_for_transfers(venue, cfg, now, mode=mode)
+            spot = spot_leg(venue, mode)      # NoSpot unless the owner's switch is on (design note)
             if foreign_reduce:
                 out = se.run(state=BOOK, now=now, limits_only=False, force=True, only_reduce_target=True,
                              built=(venue, spot), **run_kwargs(cfg), **sleeve_kwargs(cfg, spot))
@@ -2246,7 +2285,7 @@ def _day_start_ms(day_str, fallback_now: pd.Timestamp) -> int:
     return int(t.normalize().timestamp() * 1000)
 
 
-def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp) -> float:
+def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp, *, mode: Optional[str] = None) -> float:
     """Audit E09 (oms_switches.TRANSFER_ADJUST): adjust peak and day_start in risk.json (both capped and real sub-record)
     for external deposits/withdrawals via apex.risk_guardrails.adjust_risk_for_transfers so withdrawals never cause false
     drawdown flattens and deposits never mask real trading losses. Sticky tripped is never cleared. Never raises."""
@@ -2278,11 +2317,13 @@ def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp) -> float:
         st = _load(RISK)
         if not isinstance(st, dict) or not st or st.get("tripped") == RISK_UNREADABLE:
             return 0.0
+        transfer_args = {"last_transfer_ms": last_ms, "account_address": getattr(venue, "address", None) or cfg.get("address"),
+                         "unified": mode == UNIFIED}
         new_st, delta_cap, newest_ms = adjust_risk_for_transfers(
-            st, transfers, last_transfer_ms=last_ms, day_start_ms=_day_start_ms(st.get("day"), now)
+            st, transfers, day_start_ms=_day_start_ms(st.get("day"), now), **transfer_args
         )
         cap = float(cfg.get("cap_usd") or 0.0)
-        if cap > 0 and delta_cap != 0.0:
+        if cap > 0 and newest_ms > last_ms:
             if new_st.get("peak") is not None:
                 new_st["peak"] = min(float(new_st["peak"]), cap)
             if new_st.get("day_start") is not None:
@@ -2292,11 +2333,11 @@ def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp) -> float:
         delta_real = 0.0
         if isinstance(st.get("real"), dict):
             new_real, delta_real, newest_real_ms = adjust_risk_for_transfers(
-                st["real"], transfers, last_transfer_ms=last_ms, day_start_ms=_day_start_ms(st["real"].get("day"), now)
+                st["real"], transfers, day_start_ms=_day_start_ms(st["real"].get("day"), now), **transfer_args
             )
             new_st["real"] = new_real
             newest_ms = max(newest_ms, newest_real_ms)
-        if delta_cap != 0.0 or delta_real != 0.0:
+        if newest_ms > last_ms:
             _save(RISK, new_st)
         _save(TRANSFER_WATERMARK, {"last_ms": int(newest_ms), "at": now.isoformat(timespec="seconds")})
         return float(delta_real if isinstance(st.get("real"), dict) else delta_cap)
