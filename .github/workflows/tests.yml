@@ -127,7 +127,8 @@ jobs:
 
       # The 16 Lane B core money-path files (AGENTS.md) and their direct guards. Until this step a PR that changed stack_exec.py,
       # exch_stops.py, the ledger or the carry executor went green without one of its own tests running (they ran nightly only).
-      # Pending, added by the PR that fixes each: tests/test_singleton.py (keepalive lock names), tests/test_e08_ratelimit_metering.py.
+      # Wave 2 catch-up (after #165-#177): singleton locks, rate-limit metering, OMS fail-closed, NaN/Inf mainnet reads and controls,
+      # broker SL modify, ops sentinel, data catalog and replay harness. The duckdb cases importorskip (duckdb is not in requirements.lock).
       - name: Lane B core money-path suite (execution, stops, OMS, risk, ledger, carry)
         run: |
           .venv/bin/python -B -u -m pytest -q -p no:cacheprovider \
@@ -157,6 +158,15 @@ jobs:
             tests/test_server_viewer_hardening.py \
             tests/test_order_recovery_controls.py \
             tests/test_unified_nav.py \
+            tests/test_singleton.py \
+            tests/test_e08_ratelimit_metering.py \
+            tests/test_oms_core_failclosed.py \
+            tests/test_mainnet_finite_reads.py \
+            tests/test_controls_hardening.py \
+            tests/test_ccxt_broker_modify_sl.py \
+            tests/test_ops_sentinel.py \
+            tests/test_data_catalog.py \
+            tests/test_replay_harness.py \
             tests/test_fast_gate_coverage.py
 
   full-suite:
