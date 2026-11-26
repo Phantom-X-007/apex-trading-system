@@ -202,7 +202,7 @@ def stepped_reentry_weights(
 _TRANSFER_TYPES = frozenset({"deposit", "withdraw", "accountClassTransfer", "spotTransfer", "internalTransfer", "subAccountTransfer"})
 
 
-def _transfer_delta_usd(ev: Mapping[str, Any]) -> Optional[float]:
+def _transfer_delta_usd(ev: Mapping[str, Any], address: Optional[str], unified: bool) -> Optional[float]:
     """Signed USD equity delta for one Hyperliquid userNonFundingLedgerUpdates event, or None if not a capital flow."""
     delta = ev.get("delta") if isinstance(ev.get("delta"), Mapping) else ev
     kind = str(delta.get("type") or "")
@@ -216,6 +216,19 @@ def _transfer_delta_usd(ev: Mapping[str, Any]) -> Optional[float]:
         return -abs(amt)
     if kind == "deposit":
         return abs(amt)
+    if kind == "accountClassTransfer":
+        to_perp = delta.get("toPerp")
+        if unified or not isinstance(to_perp, bool):
+            return None
+        return abs(amt) if to_perp else -abs(amt)
+    if address:
+        user, destination = delta.get("user"), delta.get("destination")
+        if not isinstance(user, str) or not user or not isinstance(destination, str) or not destination:
+            return None
+        sent, received = user.lower() == address, destination.lower() == address
+        if sent == received:
+            return None
+        return -abs(amt) if sent else abs(amt)
     return amt
 
 
@@ -225,15 +238,20 @@ def adjust_risk_for_transfers(
     *,
     last_transfer_ms: int,
     day_start_ms: int,
+    account_address: Optional[str] = None,
+    unified: bool = False,
 ) -> Tuple[dict, float, int]:
     """Adjust peak and day_start in risk_state for external deposits/withdrawals (Audit E09).
 
     Prevents a withdrawal from registering as a drawdown/day-loss and flattening the book,
     and prevents a deposit from masking a real trading loss. Sticky `tripped` is never cleared here.
+    Addressed moves use the account's role when known. Class transfers move equity
+    between the spot and perp wallets within the same unified balance.
 
     Returns (updated_risk_state, total_net_delta_usd, new_last_transfer_ms).
     """
     out = dict(risk_state)
+    address = account_address.lower() if account_address else None
     seen_hashes = set(out.get("transfer_hashes") or [])
     net_all = 0.0
     net_today = 0.0
@@ -242,11 +260,13 @@ def adjust_risk_for_transfers(
     newest_ms = int(last_transfer_ms)
     for ev in sorted((x for x in transfers if isinstance(x, Mapping)), key=lambda x: int(_finite(x.get("time")) or 0)):
         t = int(_finite(ev.get("time")) or 0)
-        h = str(ev.get("hash") or f"{t}:{_transfer_delta_usd(ev)}")
-        if t <= last_transfer_ms or h in seen_hashes:
+        if t <= last_transfer_ms:
             continue
-        amt = _transfer_delta_usd(ev)
+        amt = _transfer_delta_usd(ev, address, unified)
         if amt is None or amt == 0.0:
+            continue
+        h = str(ev.get("hash") or f"{t}:{amt}")
+        if h in seen_hashes:
             continue
         seen_hashes.add(h)
         net_all += amt
