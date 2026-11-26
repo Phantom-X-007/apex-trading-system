@@ -81,3 +81,37 @@
   5. GitHub rulesets: the required check is exactly `Fast Gate (Security, JS, Live & UI)`. A code-owner rule cannot be satisfied while PRs are authored by the only code owner.
   6. Cut `chassis_lab`'s top-level `throne_lab` import (research loaded on mainnet full passes).
 - **Launch needs from the owner:** cold owner + treasury addresses; a fresh hot deployer funded with $50–100 HYPE and activated on HyperCore; a private HyperEVM RPC/WS; a Tokyo VPS. Then `APEX_DEPLOY_ARMED=1 npm run deploy:live`, followed by `APEX_MEV_LIVE_ARMED=1` (`mev_bot/README_DEPLOY.md`).
+
+---
+
+## 2026-11-26 (Claude Opus 5.5, owner-delegated lead): owner said "yes do it all": MEV v2 merged, checkout updated, measured MEV panel
+
+- **Merged (Fast Gate green on each):**
+  - #132: MEV kit v2. It replaces sealed v1, on the owner's yes.
+  - #136: `install_all_tasks.ps1` adds the read-only edge-scanner task. There is no second `run_master_all_stacks` scheduler, since keepalive owns it.
+  - #137: the `stack_omni` Grand Main overlay now reads `hl_only_snapshot.target_weights`, the producer's key, falling back to `latest_target_weights`. **Weights don't change today:** the real snapshot's 4 sleeves name no PAXG/BTC/ETH/SOL token; only the note became truthful.
+- **#138 (Lane A):** the launch hub's hard-coded 12-month chart (`CURVE_DATA`/`stageMeta`: 1,070%/yr, $147k) is replaced by **measured MEV capture**.
+  - The data comes from `scripts/mev_measured_capture.py`, which reads keeper dry runs into `state/paper/mev_measured/sessions.json`.
+  - `apex2_data._load_measured_mev` gives no yearly figure under 24 h of coverage; after that it is $/day × 365 × 0.5.
+  - The dead `projected_stages` constants are removed. UI 21.2.0.
+- **Shared checkout fast-forwarded** to `origin/feat/agent-desk` (`e1a06695` plus later merges).
+  - Every prior uncommitted file was first verified present in git history, then copied to `C:\Users\User\apex-checkout-backup\2026-11-26\`. That folder holds the files, `git_diff_HEAD.patch` and the v1 `mev_bot/` and `contracts/` dirs.
+  - Left untouched: `Claude outputs/`, the allocation-agreement docs, and `tests/test_wave27_ws_mev_deploy_kit.py`. The last is Gemini-era, untracked and not in CI; it is **stale against v2** (expects `executeMorphoArb` and the old chart). Delete it with the owner's OK.
+- **Kit in the shared checkout:** `npm ci`, the pinned compile, lock 14/14 + bytecode `776128b7…` verified, 56/56 tests pass. The v2 bundle is exported at `state/releases/apex-mev-launch-v2.tar.gz` (SHA `29a730b5…`); v1 is kept.
+- **Measured MEV so far** (2 sessions, 0.87 h, public RPC):
+  - **$0 would-capture; 0 opportunities priced profitable** by the contract simulation.
+  - Run 2: 3 scans where the WHYPE/USDT0 5 bp vs 30 bp mid-gap beat fees by up to +32.9 bp; no size simulated profitable.
+  - The public RPC failed 81% of run 2's scans (p50 9.3 s, p90 42 s).
+- **Run 3 (running, detached):** 24 h keeper v2 dry run, `state/paper/mev_bot_run3/driver.mjs` (PID in `PID.txt`), started 2026-11-26 00:19 UTC. It uses 11 pools over 3 public RPCs (official, hyperlend, hypurrscan).
+  - drpc's free plan rejects batches over 3. The official RPC drops items inside batches; the driver fails those over, and init retries until all pools pass.
+  - It refreshes the ledger every 30 min; this needs #138 merged for `scripts/mev_measured_capture.py`.
+- **Verification on this PC:**
+  - Fast Gate files pass in batches: 21 + 136 + 100 + 42 + 72.
+  - Python 3.13 segfaulted twice in long single pytest processes, at different tests; each passes alone and CI is green. Use batches and `--basetemp`.
+  - Security audit 7/7.
+- **Still the owner's:**
+  - the mainnet cap number (evidence: $30k supported, ≤ $100k defensible, the day stop fails above ~$153k; `config.json` cap_usd = 30000);
+  - cold owner + treasury addresses; a hot deployer with $50–100 HYPE activated on HyperCore; a **private** HyperEVM RPC; a Tokyo VPS;
+  - GitHub rulesets (the required check is exactly `Fast Gate (Security, JS, Live & UI)`).
+  - Not done, by choice: lazy-loading `throne_lab` in `chassis_lab`. `ENTRIES`/`SEEN_2026` read `tl.NAMES` at import on a chain `meta_alloc` loads; it's a refactor with no tested benefit.
+  - MEV diagnostics gap: the keeper doesn't log a rejected candidate's `tried` sizes. That's a sealed file, so it needs owner consent.
