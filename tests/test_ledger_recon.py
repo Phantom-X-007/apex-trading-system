@@ -35,7 +35,7 @@ def journal(tmp_path, rows):
     return p
 
 
-def fake(mode="default", fills=None, funding=None, ledger_updates=None, av_hist=None, spot_usdc=1000.0, perp=800.0, calls=None):
+def fake(mode="default", fills=None, funding=None, ledger_updates=None, av_hist=None, spot_usdc=1000.0, spot_hype=0.0, mids=None, perp=800.0, calls=None):
     def post(url, json=None, timeout=None):
         if calls is not None:
             calls.append((url, json["type"]))
@@ -53,7 +53,12 @@ def fake(mode="default", fills=None, funding=None, ledger_updates=None, av_hist=
         if t == "clearinghouseState":
             return Resp({"marginSummary": {"accountValue": str(perp), "totalMarginUsed": "0"}})
         if t == "spotClearinghouseState":
-            return Resp({"balances": [{"coin": "USDC", "total": str(spot_usdc), "hold": "0"}, {"coin": "PURR", "total": "99999"}]})
+            bals = [{"coin": "USDC", "total": str(spot_usdc), "hold": "0"}, {"coin": "PURR", "total": "99999"}]
+            if spot_hype:
+                bals.append({"coin": "HYPE", "total": str(spot_hype)})
+            return Resp({"balances": bals})
+        if t == "allMids":
+            return Resp(mids if mids is not None else {})
         raise AssertionError(t)
     return post
 
@@ -204,3 +209,27 @@ def test_run_writes_the_one_file(tmp_path):
 
 def test_status_line_not_run():
     assert R.status_line(None) == "ledger reconciliation: not run"
+
+
+def test_unified_account_with_hype_spot_hedge_values_sleeve_hype_strictly(tmp_path):
+    # Runner journal holds 30,000 total equity (20,000 USDC + 160 sleeve HYPE @ 62.50); owner had 10 HYPE outside.
+    j = journal(tmp_path, [
+        {"ran": iso(T0 - H), "equity": 30_000.0},
+        {"ran": iso(T0 + H), "equity": 30_000.0, "closed_pnl": 0.0, "fees": 0.0, "funding": 0.0},
+    ])
+    (tmp_path / "hedge.json").write_text(json.dumps({"outside": 10.0, "at": iso(T0 - H)}), encoding="utf-8")
+    calls = []
+    post = fake(mode=R.UNIFIED, spot_usdc=20_000.0, spot_hype=170.0, mids={"HYPE": "62.50"}, perp=4_000.0, calls=calls)
+    rep = R.reconcile(ADDR, j, T0, T0 + 2 * H, post=post, testnet=False, now_ms=T0 + 2 * H + 600_000)
+    by = {p["name"]: p for p in rep["parts"]}
+    assert by["equity_level"]["hl"] == pytest.approx(30_000.0)
+    assert by["equity_level"]["status"] == R.OK
+    assert "sleeve HYPE" in by["equity_level"]["note"]
+    assert any(t == "allMids" for _, t in calls)
+
+    # Missing HYPE mid fails closed (equity_level UNKNOWN with error, never silently drops HYPE to $0).
+    blind = fake(mode=R.UNIFIED, spot_usdc=20_000.0, spot_hype=170.0, mids={}, perp=4_000.0)
+    rep_blind = R.reconcile(ADDR, j, T0, T0 + 2 * H, post=blind, testnet=False, now_ms=T0 + 2 * H + 600_000)
+    by_blind = {p["name"]: p for p in rep_blind["parts"]}
+    assert by_blind["equity_level"]["status"] == R.UNKNOWN
+    assert any("HYPE mid price" in e for e in rep_blind["errors"])

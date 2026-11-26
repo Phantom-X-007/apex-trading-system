@@ -758,10 +758,12 @@ def live_testnet_account(post=None) -> dict:
                     return json.loads(r.read())
             mode = str(ask({"type": "userAbstraction", "user": addr})).strip('"')
             if mode == "unifiedAccount":
-                usd = [b for b in (ask({"type": "spotClearinghouseState", "user": addr}) or {}).get("balances") or [] if b.get("coin") in ("USDC", "USDT", "USDH")]
-                total, hold = sum(fnum(b.get("total")) or 0 for b in usd), sum(fnum(b.get("hold")) or 0 for b in usd)
+                from ..fund import nav as _nav
+                balances = (ask({"type": "spotClearinghouseState", "user": addr}) or {}).get("balances") or []
+                total_d, hold_d = _nav.spot_dollar_totals(balances, dollar_coins=_nav.ALL_DOLLAR_COINS)
+                total, hold = float(total_d), float(hold_d)
                 if total >= (value or 0):
-                    value, free = total, total - hold
+                    value, free = total, float(max(_nav.ZERO, total_d - hold_d))
         except Exception:
             pass
         used = fnum(ms.get("totalMarginUsed"))

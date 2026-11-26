@@ -36,6 +36,7 @@ import requests
 from ..desk.execution import HL_TESTNET_API
 from ..live.hl_core_exec import HL_MAINNET_INFO
 from ..fsutil import write_durable
+from . import nav as _nav
 
 OUT = Path("state/fund/ledger_verify.json")
 TESTNET_INFO = HL_TESTNET_API + "/info"
@@ -162,21 +163,38 @@ def account_mode(address: str, post: Callable, url: str) -> str:
     return str(_info(post, url, {"type": "userAbstraction", "user": address})).strip('"')
 
 
-def equity_now(address: str, post: Callable, url: str, mode: str) -> float:
-    """The account's equity as live.mainnet.account_read reads it: the perp accountValue, or under a unified account the spot USDC (never both).
-    Raises where the spot dollars do not cover the perp value, or the answer carries no accountValue."""
+def equity_now(
+    address: str,
+    post: Callable,
+    url: str,
+    mode: str,
+    *,
+    hedge_path: Optional[Path] = None,
+) -> float:
+    """The account's equity as live.mainnet.MainnetVenue.account reads it: the perp accountValue, or under a unified
+    account the spot USDC plus any active spot-hedge sleeve HYPE valued strictly at mid (never perp + spot USDC).
+    Raises where spot dollars do not cover the perp value, the answer carries no accountValue, or sleeve HYPE has no mid."""
     st = _info(post, url, {"type": "clearinghouseState", "user": address})
     ms = st.get("marginSummary") if isinstance(st, dict) else None
     if not isinstance(ms, dict) or ms.get("accountValue") in (None, ""):
         raise RuntimeError("the account's answer carried no accountValue: not reading an equity from it")
-    equity = float(ms["accountValue"])
-    if mode == UNIFIED:
-        spot = _info(post, url, {"type": "spotClearinghouseState", "user": address}) or {}
-        usdc = sum(float(b.get("total") or 0.0) for b in spot.get("balances") or [] if b.get("coin") in USDC)
-        if usdc + 1.0 < equity:
-            raise RuntimeError(f"unified account: spot USDC {usdc:.2f} below the perp value {equity:.2f}; not reading an equity from it")
-        equity = usdc
-    return equity
+    perp = _nav.to_decimal(ms["accountValue"], "accountValue")
+    if mode != UNIFIED:
+        return float(perp)
+    spot = _info(post, url, {"type": "spotClearinghouseState", "user": address}) or {}
+    balances = spot.get("balances") or []
+    outside = _nav.load_hedge_outside(hedge_path)
+    mids = None
+    if outside is not None and _nav.sleeve_spot_qty(balances, hedge_outside=outside) > _nav.ZERO:
+        mids = _info(post, url, {"type": "allMids"}) or {}
+    total, _, _ = _nav.unified_nav(
+        perp,
+        balances,
+        mids=mids,
+        hedge_outside=outside,
+        dollar_coins=USDC,
+    )
+    return float(total)
 
 
 # ------------------------------------------------------------------------------------------------ the runner's side
@@ -256,13 +274,20 @@ def reconcile(address: str, journal: Path, t0_ms: int, t1_ms: int, post: Callabl
     if mode == UNIFIED:
         parts.append(Part("equity_change", led["equity_change"], None, None, tolerance(scale), UNKNOWN,
                           "unified account: the exchange keeps no history of the spot USDC total, so its change cannot be read; see equity_level"))
-        now_eq = safe("equity_now", lambda: equity_now(address, post, url, mode))
+        hedge_path = Path(journal).parent / _nav.HEDGE_FILE if journal else None
+        has_hedge = _nav.load_hedge_outside(hedge_path) is not None
+        now_eq = safe("equity_now", lambda: equity_now(address, post, url, mode, hedge_path=hedge_path))
         recent = led["end_at"] is not None and 0 <= now_ms - led["end_at"] <= RECENT_S * 1000 and t1_ms >= led["end_at"]
         if now_eq is not None and not recent:
             parts.append(Part("equity_level", led["end_equity"], now_eq, None, tolerance(scale), UNKNOWN,
                               "the runner's last equity is not recent, so it is not comparable to the account now"))
         else:
-            parts.append(compare("equity_level", led["end_equity"], now_eq, scale, "spot USDC now against the runner's last equity"))
+            lvl_note = (
+                "spot USDC + sleeve HYPE now against the runner's last equity"
+                if has_hedge
+                else "spot USDC now against the runner's last equity"
+            )
+            parts.append(compare("equity_level", led["end_equity"], now_eq, scale, lvl_note))
     else:
         change = safe("portfolio", lambda: account_value_change(address, t0_ms, t1_ms, post, url)) if mode is not None else None
         net, other = (0.0, [])
