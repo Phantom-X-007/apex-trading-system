@@ -57,7 +57,7 @@ def _post_for(
     return post
 
 
-@pytest.mark.parametrize("bad", ["NaN", "nan", "Infinity", "-Infinity", "inf", "not-a-number", True])
+@pytest.mark.parametrize("bad", ["NaN", "nan", "Infinity", "-Infinity", "inf", "1e400", "-1e400", "not-a-number", True])
 def test_account_read_fails_closed_on_non_finite_account_value_or_margin(bad):
     p1 = _post_for(ch_state={"marginSummary": {"accountValue": bad, "totalMarginUsed": "10"}, "assetPositions": []})
     with pytest.raises(RuntimeError):
@@ -68,7 +68,7 @@ def test_account_read_fails_closed_on_non_finite_account_value_or_margin(bad):
         M.account_read(ADDR, post=p2)
 
 
-@pytest.mark.parametrize("bad", ["NaN", "Infinity", "-Infinity", "abc"])
+@pytest.mark.parametrize("bad", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400", "abc"])
 def test_account_read_fails_closed_on_non_finite_positions_and_spot_balances(bad):
     # Main perp szi NaN must never create a phantom position
     p_szi = _post_for(ch_state={
@@ -99,6 +99,23 @@ def test_account_read_fails_closed_on_non_finite_positions_and_spot_balances(bad
     p_hype = _post_for(spot={"balances": [{"coin": "USDC", "total": "1000", "hold": "0"}, {"coin": "HYPE", "total": bad}]})
     with pytest.raises(RuntimeError):
         M.account_read(ADDR, post=p_hype)
+
+
+@pytest.mark.parametrize("bad_entry", ["garbage", 42, {"position": "not-a-dict"}])
+def test_account_read_fails_closed_on_malformed_asset_position_entries(bad_entry):
+    p_core = _post_for(ch_state={
+        "marginSummary": {"accountValue": "1000", "totalMarginUsed": "10"},
+        "assetPositions": [bad_entry],
+    })
+    with pytest.raises(RuntimeError, match="malformed"):
+        M.account_read(ADDR, post=p_core)
+
+    p_bx = _post_for(builder_state={
+        "marginSummary": {"accountValue": "0", "totalMarginUsed": "0"},
+        "assetPositions": [bad_entry],
+    })
+    with pytest.raises(RuntimeError, match="malformed"):
+        M.account_read(ADDR, post=p_bx)
 
 
 def test_account_read_uses_exact_decimal_summation_for_unified_spot():

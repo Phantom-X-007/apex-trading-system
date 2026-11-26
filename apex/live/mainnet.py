@@ -562,8 +562,11 @@ LIQ_WARN = 0.20      # a held leg whose liquidation price is within this move of
 LIQ_FILE = STATE / "liq_watch.json"
 
 
+_VENUE_MAX = Decimal("1e15")
+
+
 def _finite_dec(val, field: str, *, allow_empty: bool = False) -> Decimal:
-    """Parse a venue numeric field into a finite Decimal; fail closed on NaN, Inf, bool, or malformed input."""
+    """Parse a venue numeric field into a finite, float-safe Decimal; fail closed on NaN, Inf, bool, overflow, or malformed input."""
     if isinstance(val, bool):
         raise RuntimeError(f"invalid boolean value for {field}: {val!r}")
     if val is None or (isinstance(val, str) and not val.strip()):
@@ -587,7 +590,19 @@ def _finite_dec(val, field: str, *, allow_empty: bool = False) -> Decimal:
         raise RuntimeError(f"unexpected type for {field}: {type(val).__name__}")
     if not d.is_finite():
         raise RuntimeError(f"non-finite {field}: {val!r}")
+    if abs(d) > _VENUE_MAX:
+        raise RuntimeError(f"out-of-range {field}: {val!r}")
     return d
+
+
+def _dec_to_float(d: Decimal, field: str) -> float:
+    """Convert a summed Decimal to a finite float, refusing overflow."""
+    if not d.is_finite() or abs(d) > _VENUE_MAX:
+        raise RuntimeError(f"out-of-range {field}: {d!r}")
+    f = float(d)
+    if not math.isfinite(f):
+        raise RuntimeError(f"non-finite {field}: {d!r}")
+    return f
 
 
 def _liq_of(position: dict, out: Dict[str, dict]) -> None:
@@ -637,10 +652,12 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
     used_d = _finite_dec(ms.get("totalMarginUsed"), "marginSummary.totalMarginUsed", allow_empty=True)
     pos, liq = {}, {}
     for p in st.get("assetPositions") or []:
-        pinfo = (p.get("position") or {}) if isinstance(p, dict) else {}
+        if not isinstance(p, dict) or not isinstance(p.get("position") or {}, dict):
+            raise RuntimeError(f"malformed assetPositions entry: {type(p).__name__}")
+        pinfo = p.get("position") or {}
         q_d = _finite_dec(pinfo.get("szi"), f"position[{pinfo.get('coin')}].szi", allow_empty=True)
         if q_d != 0:
-            pos[pinfo["coin"]] = float(q_d)
+            pos[pinfo["coin"]] = _dec_to_float(q_d, f"position[{pinfo.get('coin')}].szi")
             _liq_of(pinfo, liq)
     mode = str(info({"type": "userAbstraction", "user": address}, post)).strip('"')
     if partial and mode != UNIFIED:                  # outside a unified account the spot wallet is not in the equity: reported only
@@ -657,15 +674,17 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         # USDC total moved one for one with the perp P&L). So the account's equity is the spot USDC, never the two added. If the spot
         # dollars do not cover the perp value this is not that picture, and the account is not read at all.
         if usdc_d + Decimal("1") < equity_d:
-            raise RuntimeError(f"unified account: spot USDC {float(usdc_d):.2f} below the perp value {float(equity_d):.2f}; not reading an equity from it")
+            raise RuntimeError(f"unified account: spot USDC {_dec_to_float(usdc_d, 'spot.USDC.total'):.2f} below the perp value {_dec_to_float(equity_d, 'marginSummary.accountValue'):.2f}; not reading an equity from it")
         equity_d = usdc_d
     # Positions on the builder dex are read whatever the mode, so one that is there is never invisible to the book or to the flat-start check.
     bx = side("builder_dex", {"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, {}) or {}
     for p in bx.get("assetPositions") or []:
-        pinfo = (p.get("position") or {}) if isinstance(p, dict) else {}
+        if not isinstance(p, dict) or not isinstance(p.get("position") or {}, dict):
+            raise RuntimeError(f"malformed builder assetPositions entry: {type(p).__name__}")
+        pinfo = p.get("position") or {}
         q_d = _finite_dec(pinfo.get("szi"), f"builder.position[{pinfo.get('coin')}].szi", allow_empty=True)
         if q_d != 0:
-            pos[pinfo["coin"]] = float(q_d)
+            pos[pinfo["coin"]] = _dec_to_float(q_d, f"builder.position[{pinfo.get('coin')}].szi")
             _liq_of(pinfo, liq)
     used_d += _finite_dec((bx.get("marginSummary") or {}).get("totalMarginUsed"), "builder.marginSummary.totalMarginUsed", allow_empty=True)
     if mode == UNIFIED:                              # the margin posted from the one USDC balance, as the exchange holds it (hold 37,954 of
@@ -675,7 +694,7 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         )
         used_d = max(used_d, hold_d)
     if equity_d <= 0 and pos:                        # nothing of value behind positions held: a wrong reading, not an empty account
-        raise RuntimeError(f"equity {float(equity_d):.2f} read while {len(pos)} positions are held: not reading an equity from it")
+        raise RuntimeError(f"equity {_dec_to_float(equity_d, 'equity'):.2f} read while {len(pos)} positions are held: not reading an equity from it")
     agents = side("agents", {"type": "extraAgents", "user": address}, []) or []
     until = {}
     for a in agents:
@@ -688,8 +707,9 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         (_finite_dec(b.get("total"), f"spot.{hx.HEDGE_COIN}.total", allow_empty=True) for b in (spot or {}).get("balances") or [] if isinstance(b, dict) and b.get("coin") == hx.HEDGE_COIN),
         Decimal("0"),
     )
-    out = {"equity": float(equity_d), "margin_used": float(used_d), "positions": pos, "liq": liq, "mode": mode, "spot_usdc": float(usdc_d),
-           "spot_hype": float(hype_d),
+    out = {"equity": _dec_to_float(equity_d, "equity"), "margin_used": _dec_to_float(used_d, "margin_used"),
+           "positions": pos, "liq": liq, "mode": mode, "spot_usdc": _dec_to_float(usdc_d, "spot_usdc"),
+           "spot_hype": _dec_to_float(hype_d, "spot_hype"),
            "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
     if partial:
         if "spot" in unread:
