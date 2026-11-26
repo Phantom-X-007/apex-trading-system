@@ -1,0 +1,655 @@
+"""The pair executor's I/O around the pure engine: journal, replay, venue reads, reconcile, kill switches, the pass loop, status.
+
+Durability (docs/design/bn_hl_pair_executor.md section 5). journal.jsonl is the source of truth and is append-only:
+  {"k": "baseline"} holdings before the first trade   {"k": "clip"} a clip begins      {"k": "intent"} fsync'd BEFORE the send
+  {"k": "outcome"} fsync'd after an established answer {"k": "clip_end"}                {"k": "event"} BROKEN, reconcile, ...
+replay() rebuilds every pair from it through the same engine.apply_* functions the live pass uses, so a crash anywhere leaves a state
+the next start reconstructs exactly; an intent without an outcome is looked up by client id, never resent. status.json is a view.
+
+Kill switches in the state folder: HALT (no openings; an unhedged clip is unwound), FLATTEN (every target 0, held while the file exists).
+REBASELINE (the owner's answer to a reconcile mismatch): with nothing pending and no clip open, what the venues hold beyond the book's own
+pair becomes the new baseline (foreign, never traded), the file is removed, and openings may resume.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from apex.fund import carry_forward_book as cfb
+from apex.live import inflight
+
+from . import engine as E
+from . import gate
+
+JOURNAL, STATUS, CONFIG = "journal.jsonl", "status.json", "config.json"
+HALT, FLATTEN, REBASELINE = "HALT", "FLATTEN", "REBASELINE"
+CARRY_STATE = Path("state/paper/carry_book/book_state.json")
+
+
+@dataclass(frozen=True)
+class CoinSpec:
+    coin: str
+    bn_symbol: str
+    bn_base: str
+
+
+def specs_for(coins: Sequence[str]) -> Dict[str, CoinSpec]:
+    return {c: CoinSpec(c, f"{c}USDT", c) for c in coins}
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    coins: Tuple[str, ...] = tuple(cfb.PARAMS["universe"]["CC_BX"])
+    carry_scale: Decimal = Decimal("0.01")
+    max_target_age_h: Decimal = Decimal("3")
+    fx_fixed: Optional[Decimal] = None               # testnet only: a fixed USDCUSDT when the testnet lists no such pair
+    fx_band: Tuple[Decimal, Decimal] = (Decimal("0.95"), Decimal("1.05"))
+    fx_max_jump_bp: Decimal = Decimal("50")
+    max_fx_age_ms: int = 10000
+    max_clock_offset_ms: int = 2000
+    time_sync_every_s: int = 300
+    open_orders_every_s: int = 60
+    pass_interval_s: int = 20
+    inline_lookup_tries: int = 4
+    inline_lookup_wait_s: Decimal = Decimal("2")
+    lock_stale_ms: int = 120000
+    rules_every_s: int = 3600
+
+    @classmethod
+    def from_json(cls, raw: Mapping[str, Any]) -> "RunConfig":
+        base, kw = cls(), {}
+        for k, v in raw.items():
+            if not hasattr(base, k):
+                raise ValueError(f"unknown run config key {k!r}")
+            cur = getattr(base, k)
+            if k == "coins":
+                kw[k] = tuple(str(c) for c in v)
+            elif k == "fx_band":
+                kw[k] = (E.D(v[0]), E.D(v[1]))
+            elif isinstance(cur, Decimal) or k == "fx_fixed":
+                kw[k] = None if v is None else E.D(v)
+            elif isinstance(cur, int):
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"run config {k} must be an integer")
+                kw[k] = v
+        return replace(base, **kw)
+
+
+# The testnets' books are thin and unrelated to each other (and to mainnet): the basis check is off and spreads are wide there, and
+# sizes are small. Used when the testnet state folder has no config.json. Production has no defaults of this kind (check_caps).
+TESTNET_ENGINE = {"max_entry_abs_basis_bp": None, "max_spread_bp": "200", "clip_usdc": "50", "min_clip_usdc": "15",
+                  "pair_cap_usdc": "300", "total_cap_usdc": "600", "max_pairs": 2}
+
+
+def load_config(path: Path, env: str = gate.TESTNET) -> Tuple[E.Config, RunConfig]:
+    if not path.exists():
+        return (E.Config.from_json(TESTNET_ENGINE) if env == gate.TESTNET else E.Config()), RunConfig()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return E.Config.from_json(raw.get("engine") or {}), RunConfig.from_json(raw.get("run") or {})
+
+
+def check_caps(cfg: E.Config, grant: Optional[gate.Grant]) -> None:
+    hard = gate.TESTNET_HARD_CAP_USDC if cfg.env == gate.TESTNET else gate.PRODUCTION_HARD_CAP_USDC
+    if not (Decimal(0) < cfg.clip_usdc <= cfg.pair_cap_usdc <= cfg.total_cap_usdc <= hard):
+        raise gate.GateRefused(f"caps must satisfy 0 < clip_usdc <= pair_cap_usdc <= total_cap_usdc <= {hard}")
+    if cfg.env == gate.PRODUCTION:
+        if grant is None:
+            raise gate.GateRefused("production caps need the owner's grant")
+        if not grant.reduce_only and (cfg.total_cap_usdc > grant.cap_usdc or cfg.pair_cap_usdc > grant.pair_cap_usdc):
+            raise gate.GateRefused("config caps above the owner's ARMED caps")
+        if cfg.max_entry_abs_basis_bp is None or cfg.max_spread_bp is None:
+            raise gate.GateRefused("production keeps the basis and spread checks on")
+
+
+# ------------------------------------------------------------------------------------------------ journal and replay
+class Journal:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def append(self, rec: Mapping[str, Any], sync: bool = True) -> None:
+        """Raises OSError when it cannot be written: the caller then sends nothing."""
+        inflight.append_lines(self.path, [json.loads(E.dumps(rec))], sync=sync)
+
+    def read(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return out
+        for ln in raw.split(b"\n"):
+            if not ln.strip():
+                continue
+            try:
+                j = json.loads(ln.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue                                   # a torn last line: its intent was never sent (fsync precedes the send)
+            if isinstance(j, dict) and "k" in j:
+                out.append(j)
+        return out
+
+
+def replay(recs: Sequence[Mapping[str, Any]], cfg: E.Config) -> Tuple[Dict[str, E.Pair], Dict[str, Dict[str, Decimal]], set]:
+    """(pairs, baseline, every client id ever journaled) from the journal, through the engine's own apply functions."""
+    pairs: Dict[str, E.Pair] = {}
+    baseline: Dict[str, Dict[str, Decimal]] = {"bn": {}, "hl": {}}
+    intents: Dict[str, E.Intent] = {}
+    for r in recs:
+        k = r.get("k")
+        if k == "baseline":
+            baseline = {"bn": {a: E.D(v) for a, v in (r.get("bn") or {}).items()}, "hl": {c: E.D(v) for c, v in (r.get("hl") or {}).items()}}
+        elif k == "clip":
+            E.apply_clip(pairs, E.Clip.from_json(r), str(r["coin"]))
+        elif k == "intent":
+            it = E.Intent.from_json(r)
+            intents[it.cloid] = it
+            E.apply_intent(pairs, it)
+        elif k == "outcome":
+            it = intents.get(str(r.get("cloid")))
+            if it is not None:
+                E.apply_outcome(pairs, it, E.Outcome.from_json(r), int(r.get("wall") or 0), cfg)
+        elif k == "clip_end":
+            E.end_clip(pairs, str(r["coin"]), int(r.get("cooldown_until") or 0))
+        elif k == "event":
+            E.apply_event(pairs, r)
+    return pairs, baseline, set(intents)
+
+
+class StateLock:
+    """One executor per state folder. The holder rewrites its heartbeat every pass; a lock whose heartbeat is older than stale_ms
+    (a killed process) is taken over. Two hosts on one account are not covered: the single-writer rule (ARCHITECTURE 7) is."""
+
+    def __init__(self, path: Path, wall_ms: Callable[[], int], stale_ms: int):
+        self.path, self.wall_ms, self.stale_ms, self.held = Path(path), wall_ms, int(stale_ms), False
+        self.token = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w") as f:
+                    f.write(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}))
+                self.held = True
+                return
+            except FileExistsError:
+                try:
+                    beat = int(json.loads(self.path.read_text(encoding="utf-8")).get("beat_ms") or 0)
+                except (OSError, ValueError):
+                    beat = 0
+                if self.wall_ms() - beat < self.stale_ms:
+                    raise gate.GateRefused(f"another executor holds {self.path} (heartbeat {self.wall_ms() - beat} ms ago)")
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+        raise gate.GateRefused(f"could not take {self.path}")
+
+    def beat(self) -> None:
+        if self.held:
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps({"token": self.token, "pid": os.getpid(), "beat_ms": self.wall_ms()}), encoding="utf-8")
+            os.replace(tmp, self.path)
+
+    def release(self) -> None:
+        if self.held:
+            try:
+                if json.loads(self.path.read_text(encoding="utf-8")).get("token") == self.token:
+                    self.path.unlink()
+            except (OSError, ValueError):
+                pass
+            self.held = False
+
+
+# ------------------------------------------------------------------------------------------------ targets
+def carry_targets(path: Path, wall_ms: int, rc: RunConfig) -> Optional[Dict[str, Decimal]]:
+    """Targets from the paper carry book's CC_BX selection (its rule, not a copy): open positions at target_spot_usdc x carry_scale,
+    exiting ones at 0. None (hold) when the file is missing, unreadable or older than max_target_age_h. The book's tick time is HL
+    exchange time; comparing it with the wall clock is only a staleness check on the scale of hours."""
+    try:
+        st = cfb.load_state(Path(path).read_bytes())
+        sl = st["sleeves"]["CC_BX"]
+        last = int(sl["last_tick_ms"])
+    except (OSError, KeyError, TypeError, ValueError, cfb.DataError):
+        return None
+    if wall_ms - last > int(rc.max_target_age_h * 3_600_000):
+        return None
+    out: Dict[str, Decimal] = {}
+    for coin, p in (sl.get("positions") or {}).items():
+        if coin not in rc.coins:
+            continue
+        out[coin] = E.D(p["target_spot_usdc"]) * rc.carry_scale if p.get("status") == "open" else Decimal(0)
+    return out
+
+
+def fixed_targets(t: Mapping[str, Decimal]) -> Callable[[int], Optional[Dict[str, Decimal]]]:
+    frozen = {c: E.D(v) for c, v in t.items()}
+    return lambda wall_ms: dict(frozen)
+
+
+# ------------------------------------------------------------------------------------------------ the executor
+class PairExecutor:
+    def __init__(self, state_dir: Path, cfg: E.Config, rc: RunConfig, bn, hl, targets_fn: Callable[[int], Optional[Dict[str, Decimal]]],
+                 wall_ms: Callable[[], int], mono_ms: Callable[[], int], sleep: Callable[[float], None],
+                 grant: Optional[gate.Grant] = None, stream=None, log: Callable[[str], None] = print,
+                 hooks: Optional[Dict[str, Callable]] = None):
+        check_caps(cfg, grant)
+        if cfg.env == gate.PRODUCTION and rc.fx_fixed is not None:
+            raise gate.GateRefused("production values Binance legs at the live USDCUSDT book, never a fixed rate")
+        self.dir = Path(state_dir)
+        self.cfg, self.rc, self.bn, self.hl = cfg, rc, bn, hl
+        self.legs = {E.BN: bn, E.HL: hl}
+        self.targets_fn = targets_fn
+        self.wall_ms, self.mono_ms, self.sleep = wall_ms, mono_ms, sleep
+        self.grant, self.stream, self.log = grant, stream, log
+        self.hooks = hooks or {}
+        self.specs = specs_for(rc.coins)
+        self.journal = Journal(self.dir / JOURNAL)
+        self.lock = StateLock(self.dir / ".lock", wall_ms, rc.lock_stale_ms)
+        self.pairs: Dict[str, E.Pair] = {}
+        self.baseline: Dict[str, Dict[str, Decimal]] = {"bn": {}, "hl": {}}
+        self.cloids: set = set()
+        self.rules: Dict[Tuple[str, str], E.Rules] = {}
+        self.rules_at = -10**15
+        self.last_fx: Optional[Decimal] = None
+        self.findings: List[str] = []
+        self.foreign: List[str] = []
+        self.last_sync_ms = -10**15
+        self.last_open_orders_ms = -10**15
+        self.mk: Optional[E.Market] = None
+        self.started = False
+
+    # -- start
+    def start(self) -> None:
+        self.lock.acquire()
+        try:
+            recs = self.journal.read()
+            self.pairs, self.baseline, self.cloids = replay(recs, self.cfg)
+            if not any(r.get("k") == "baseline" for r in recs):
+                self._take_baseline()
+            for c, p in sorted(self.pairs.items()):         # a clip whose marker went down but whose order never did
+                if p.clip is not None and not p.pending and E.imbalance(p) == 0:
+                    self._journal({"k": "clip_end", "coin": c, "seq": p.clip.seq, "wall": self.wall_ms(), "why": "nothing open at start"})
+                    E.end_clip(self.pairs, c)
+            self._journal({"k": "start", "env": self.cfg.env, "wall": self.wall_ms(), "pid": os.getpid(),
+                           "cfg_sha": hashlib.sha256(E.dumps({"engine": self.cfg.to_json(), "run": asdict(self.rc)}).encode()).hexdigest(),
+                           "grant": None if self.grant is None else {"reduce_only": self.grant.reduce_only, "cap": self.grant.cap_usdc}})
+            self._sync_time()
+            self.started = True
+        except BaseException:
+            self.lock.release()
+            raise
+
+    def _take_baseline(self) -> None:
+        """First start on this account: record what it already holds. A Hyperliquid position in any coin of the universe refuses the start
+        (the account must be the executor's own); Binance coins already held are recorded and never sold."""
+        _, total = self.bn.balances()
+        pos = self.hl.positions()
+        clash = {c: q for c, q in pos.items() if c in self.specs and q != 0}
+        if clash:
+            raise gate.GateRefused(f"the Hyperliquid account already holds {clash}: use an account of the executor's own")
+        bases = {s.bn_base for s in self.specs.values()}
+        self._journal({"k": "baseline", "wall": self.wall_ms(), "bn": {a: total.get(a, Decimal(0)) for a in sorted(bases)},
+                       "hl": {c: Decimal(0) for c in sorted(self.specs)}})
+        self.baseline = {"bn": {a: total.get(a, Decimal(0)) for a in bases}, "hl": {c: Decimal(0) for c in self.specs}}
+
+    def stop(self) -> None:
+        self.lock.release()
+
+    # -- journal and hooks
+    def _journal(self, rec: Mapping[str, Any], sync: bool = True) -> None:
+        self.journal.append(rec, sync=sync)
+
+    def _hook(self, name: str, *a) -> None:
+        f = self.hooks.get(name)
+        if f is not None:
+            f(*a)
+
+    def _event(self, ev: Mapping[str, Any], rep: Dict[str, Any]) -> None:
+        rec = dict(ev)
+        rec.update(k="event", wall=self.wall_ms())
+        self._journal(rec)
+        E.apply_event(self.pairs, ev)
+        rep["events"].append(dict(ev))
+        self.log(f"[pair-exec] EVENT {E.dumps(ev)}")
+
+    # -- reads
+    def flags(self) -> E.Flags:
+        return E.Flags(halt=(self.dir / HALT).exists(), flatten=(self.dir / FLATTEN).exists(),
+                       reduce_only=bool(self.grant is not None and self.grant.reduce_only))
+
+    def _sync_time(self) -> None:
+        try:
+            self.bn.sync_time()
+            self.last_sync_ms = self.wall_ms()
+        except Exception as e:                             # a failed sync leaves the offset; openings check its bound
+            self.log(f"[pair-exec] Binance time sync failed: {type(e).__name__}")
+
+    def _coins_in_play(self, targets: Optional[Mapping[str, Decimal]]) -> List[str]:
+        live = {c for c, p in self.pairs.items() if p.spot or p.perp or p.pending or p.clip}
+        want = {c for c, v in (targets or {}).items() if v > 0}
+        return sorted((live | want) & set(self.specs) | live)
+
+    def _rules(self, venue: str, coin: str) -> E.Rules:
+        key = (venue, coin)
+        if key not in self.rules:
+            leg = self.legs[venue]
+            self.rules[key] = leg.rules(coin, self.specs[coin].bn_symbol if venue == E.BN else coin)
+        return self.rules[key]
+
+    def gather(self, targets: Optional[Mapping[str, Decimal]]) -> E.Market:
+        now = self.wall_ms()
+        if now - self.rules_at > self.rc.rules_every_s * 1000:
+            self.rules, self.rules_at = {}, now
+        if now - self.last_sync_ms > self.rc.time_sync_every_s * 1000 or getattr(self.bn, "need_resync", False):
+            self._sync_time()
+            if hasattr(self.bn, "need_resync"):
+                self.bn.need_resync = False
+        coins: Dict[str, E.CoinView] = {}
+        ok = {E.BN: bool(self.bn.healthy()), E.HL: bool(self.hl.healthy())}
+        for c in self._coins_in_play(targets):
+            s = self.specs.get(c) or CoinSpec(c, f"{c}USDT", c)
+            errs: List[str] = []
+            parts: Dict[str, Any] = {}
+            prev = self.mk.coins.get(c) if self.mk is not None else None
+            for name, fn in (("bn_rules", lambda: self._rules(E.BN, c)), ("hl_rules", lambda: self._rules(E.HL, c)),
+                             ("bn", lambda: self.bn.book(c, s.bn_symbol)), ("hl", lambda: self.hl.book(c, c))):
+                try:
+                    parts[name] = fn()
+                except Exception as e:                     # a failed read keeps the last book: it values the pair, and being stale
+                    errs.append(f"{name}: {type(e).__name__}: {str(e)[:80]}")     # it can price no order (engine.fresh)
+                    parts[name] = getattr(prev, name, None) if prev is not None else None
+            coins[c] = E.CoinView(c, s.bn_symbol, s.bn_base, parts["bn"], parts["hl"], parts["bn_rules"], parts["hl_rules"], tuple(errs))
+        fx, fx_errs = self._fx()
+        free = total = None
+        try:
+            free, total = self.bn.balances()
+        except Exception as e:                             # unread balances: no spot sells, no openings
+            ok[E.BN] = False
+            self.log(f"[pair-exec] Binance balances unread: {type(e).__name__}")
+        av = ntl = None
+        hl_pos = None
+        try:
+            st = self.hl.state()
+            hl_pos = self.hl.positions(st)
+            av, ntl = self.hl.account(st)
+        except Exception as e:                             # unread HL account: no openings
+            ok[E.HL] = False
+            self.log(f"[pair-exec] Hyperliquid account unread: {type(e).__name__}")
+        if (self.dir / REBASELINE).exists() and total is not None and hl_pos is not None:
+            self._rebaseline(total, hl_pos)
+        blockers: List[str] = []
+        off = getattr(self.bn, "offset_ms", 0)
+        if abs(int(off)) > self.rc.max_clock_offset_ms:
+            blockers.append(f"Binance clock offset {off} ms beyond {self.rc.max_clock_offset_ms}")
+        if total is not None and hl_pos is not None:
+            self._reconcile(total, hl_pos, coins, fx)
+        else:
+            self.findings = ["reconcile could not read both venues"]
+        if self.findings:
+            blockers.append("reconcile: " + "; ".join(self.findings[:3]))
+        self._open_orders_check(coins)
+        self._stream_check()
+        if self.foreign:
+            blockers.append("foreign orders: " + "; ".join(self.foreign[:3]))
+        self.mk = E.Market(now_ms=self.mono_ms(), coins=coins, fx=fx, fx_errors=tuple(fx_errs), bn_free=free,
+                           bn_baseline=dict(self.baseline["bn"]), hl_account_value=av, hl_total_ntl=ntl, venue_ok=ok,
+                           blockers=tuple(blockers))
+        return self.mk
+
+    def _fx(self) -> Tuple[Optional[Decimal], List[str]]:
+        if self.rc.fx_fixed is not None:
+            return self.rc.fx_fixed, []
+        try:
+            b = self.bn.book("USDC", "USDCUSDT")
+        except Exception as e:                             # no FX, no openings (docs/pending/hl_vs_cex_usdc_usdt_basis.md); the last
+            return self.last_fx, [f"USDCUSDT unread: {type(e).__name__}"]     # rate only values the book
+        x = b.mid
+        errs = []
+        lo, hi = self.rc.fx_band
+        if not lo <= x <= hi:
+            errs.append(f"USDCUSDT {x} outside {lo}..{hi}")
+        if self.last_fx is not None and abs(x / self.last_fx - 1) * E.BP > self.rc.fx_max_jump_bp:
+            errs.append(f"USDCUSDT jumped from {self.last_fx} to {x}")
+        if self.mono_ms() - b.recv_ms > self.rc.max_fx_age_ms:
+            errs.append("USDCUSDT book stale")
+        self.last_fx = x
+        return x, errs                                     # errors block openings; the rate still values the status view
+
+    def _reconcile(self, total: Mapping[str, Decimal], hl_pos: Mapping[str, Decimal], coins: Mapping[str, E.CoinView],
+                   fx: Optional[Decimal]) -> None:
+        found: List[str] = []
+        for c in sorted(set(self.specs) | set(self.pairs)):
+            p = self.pairs.get(c) or E.Pair(c)
+            if p.pending:
+                continue
+            s = self.specs.get(c) or CoinSpec(c, f"{c}USDT", c)
+            cv = coins.get(c)
+            bn_step = (cv.bn_rules.step if cv is not None and cv.bn_rules else None) or self.rules.get((E.BN, c), E.Rules(Decimal("1e-8"), 0, 0)).step
+            hl_step = (cv.hl_rules.step if cv is not None and cv.hl_rules else None) or self.rules.get((E.HL, c), E.Rules(Decimal("1e-8"), 0, 0)).step
+            px = E.px_usdc(cv, fx) if cv is not None else None
+            tol_bn = max(bn_step, self.cfg.dust_usdc / px) if px else bn_step
+            exp_bn = self.baseline["bn"].get(s.bn_base, Decimal(0)) + p.spot
+            got_bn = total.get(s.bn_base, Decimal(0))
+            if abs(got_bn - exp_bn) > tol_bn:
+                found.append(f"{c}: Binance holds {cfb.S(got_bn)} {s.bn_base}, the book expects {cfb.S(exp_bn)}")
+            exp_hl = self.baseline["hl"].get(c, Decimal(0)) + p.perp
+            got_hl = hl_pos.get(c, Decimal(0))
+            if abs(got_hl - exp_hl) >= hl_step:
+                found.append(f"{c}: Hyperliquid holds {cfb.S(got_hl)}, the book expects {cfb.S(exp_hl)}")
+        if found != self.findings and found:
+            self._journal({"k": "event", "event": "RECONCILE_MISMATCH", "findings": found, "wall": self.wall_ms()})
+            self.log("[pair-exec] RECONCILE " + "; ".join(found))
+        self.findings = found
+
+    def _rebaseline(self, total: Mapping[str, Decimal], hl_pos: Mapping[str, Decimal]) -> None:
+        """The owner's REBASELINE: only with nothing in flight, so no fill of ours can be mistaken for a foreign one."""
+        if any(p.pending or p.clip for p in self.pairs.values()):
+            self.log("[pair-exec] REBASELINE waits: an order or a clip is still open")
+            return
+        bn = {s.bn_base: total.get(s.bn_base, Decimal(0)) - (self.pairs.get(c) or E.Pair(c)).spot for c, s in self.specs.items()}
+        hl = {c: hl_pos.get(c, Decimal(0)) - (self.pairs.get(c) or E.Pair(c)).perp for c in self.specs}
+        self._journal({"k": "baseline", "wall": self.wall_ms(), "bn": bn, "hl": hl, "why": "owner REBASELINE"})
+        self.baseline = {"bn": bn, "hl": hl}
+        self.findings = []
+        (self.dir / REBASELINE).unlink()
+        self.log("[pair-exec] REBASELINE: venue holdings beyond the book are now the baseline")
+
+    def _open_orders_check(self, coins: Mapping[str, E.CoinView]) -> None:
+        now = self.wall_ms()
+        if now - self.last_open_orders_ms < self.rc.open_orders_every_s * 1000 or not hasattr(self.bn, "open_orders"):
+            return
+        self.last_open_orders_ms = now
+        foreign = []
+        for c in coins:
+            try:
+                for o in self.bn.open_orders(self.specs[c].bn_symbol if c in self.specs else f"{c}USDT"):
+                    foreign.append(f"{c}: open order {o.get('clientOrderId')} rests on Binance")
+            except Exception:                              # unread: the next check tries again
+                continue
+        self.foreign = [f for f in self.foreign if not f.endswith("rests on Binance")] + foreign
+
+    def _stream_check(self) -> None:
+        if self.stream is None:
+            return
+        for rep in self.stream.poll():
+            cid = rep.get("orig_cloid") or rep.get("cloid") or ""
+            if cid and cid not in self.cloids:
+                msg = f"executionReport for {rep.get('symbol')} under a client id this executor never sent"
+                if msg not in self.foreign:
+                    self.foreign.append(msg)
+                    self._journal({"k": "event", "event": "FOREIGN_ORDER", "symbol": rep.get("symbol"), "wall": self.wall_ms()})
+
+    # -- orders
+    def _resolve_pending(self, rep: Dict[str, Any]) -> None:
+        for p in list(self.pairs.values()):
+            for it in list(p.pending.values()):
+                out = self.legs[it.venue].lookup(it)
+                rep["lookups"].append({"cloid": it.cloid, "state": out.state, "via": out.via, "reason": out.reason[:120]})
+                if out.state != E.UNKNOWN:
+                    self._record(it, out)
+
+    def _record(self, it: E.Intent, out: E.Outcome) -> None:
+        wall = self.wall_ms()
+        rec = out.to_json()
+        rec.update(k="outcome", cloid=it.cloid, coin=it.coin, wall=wall)
+        self._journal(rec)
+        E.apply_outcome(self.pairs, it, out, wall, self.cfg)
+        p = self.pairs[it.coin]
+        cv = self.mk.coins.get(it.coin) if self.mk is not None else None
+        if E.clip_done(p, cv, self.mk.fx if self.mk else None, self.cfg):
+            cool = wall + self.cfg.broken_cooldown_ms if p.broken else 0          # a failing hedge venue must not churn the pair
+            self._journal({"k": "clip_end", "coin": it.coin, "seq": p.clip.seq, "wall": wall, "spot": p.spot, "perp": p.perp,
+                           "broken": p.broken, "cooldown_until": cool})
+            E.end_clip(self.pairs, it.coin, cool)
+
+    def _execute(self, d: E.Decision, rep: Dict[str, Any]) -> E.Outcome:
+        leg = self.legs[d.intent.venue]
+        if d.intent.cloid in self.cloids:                  # I6, defence in depth: an id is sent at most once, ever
+            ev = {"event": "DUPLICATE_ID_REFUSED", "coin": d.coin, "cloid": d.intent.cloid}
+            self._event(ev, rep)
+            raise RuntimeError(f"refusing to resend {d.intent.cloid}")
+        if d.new_clip is not None:
+            self._journal({"k": "clip", "coin": d.coin, "wall": self.wall_ms(), **d.new_clip.to_json()})
+            E.apply_clip(self.pairs, d.new_clip, d.coin)
+        it = replace(d.intent, ts_ms=int(leg.stamp()))
+        rec = it.to_json()
+        rec.update(k="intent", wall=self.wall_ms())
+        self._journal(rec)                                 # fsync'd before anything leaves this process
+        self.cloids.add(it.cloid)
+        E.apply_intent(self.pairs, it)
+        self._hook("after_intent", it)
+        out = leg.send(it)
+        self._hook("after_send", it, out)
+        tries = 0
+        while out.state == E.UNKNOWN and tries < self.rc.inline_lookup_tries:
+            self.sleep(float(self.rc.inline_lookup_wait_s))
+            out = leg.lookup(it)
+            tries += 1
+        if out.state != E.UNKNOWN:
+            self._record(it, out)
+        rep["orders"].append({"cloid": it.cloid, "venue": it.venue, "coin": it.coin, "side": it.side, "qty": cfb.S(it.qty),
+                              "role": it.role, "kind": it.kind, "state": out.state, "filled": cfb.S(out.filled), "reason": out.reason[:120]})
+        self.log(f"[pair-exec] {it.venue} {it.side} {cfb.S(it.qty)} {it.coin} ({it.role}/{it.kind} c{it.seq}#{it.attempt}): {out.state} "
+                 f"filled {cfb.S(out.filled)} {out.reason[:80]}")
+        return out
+
+    def _refresh_after(self, mk: E.Market, it: E.Intent, out: E.Outcome) -> E.Market:
+        """New books for the coin just traded (we consumed liquidity) and the balances moved by the fill, without an account read."""
+        cv = mk.coins.get(it.coin)
+        if cv is None:
+            return mk
+        s = self.specs.get(it.coin) or CoinSpec(it.coin, f"{it.coin}USDT", it.coin)
+        bn_b, hl_b, errs = cv.bn, cv.hl, list(cv.errors)
+        for v in (E.BN, E.HL):
+            try:
+                if v == E.BN:
+                    bn_b = self.bn.book(it.coin, s.bn_symbol)
+                else:
+                    hl_b = self.hl.book(it.coin, it.coin)
+            except Exception as e:                         # the old book stays and ages out of freshness
+                errs.append(f"{v} refresh: {type(e).__name__}")
+        free = dict(mk.bn_free) if mk.bn_free is not None else None
+        ntl = mk.hl_total_ntl
+        if out.state == E.DONE and out.filled > 0:
+            if it.venue == E.BN and free is not None:
+                free[s.bn_base] = free.get(s.bn_base, Decimal(0)) + E.fill_delta(it, out)
+                quote = out.filled * (out.avg_px or it.ref_px)
+                fee_q = out.fee if out.fee_ccy == "USDT" else Decimal(0)
+                free["USDT"] = free.get("USDT", Decimal(0)) + (-quote - fee_q if it.side == E.BUY else quote - fee_q)
+            elif it.venue == E.HL and ntl is not None:
+                ntl = ntl + (out.filled * it.ref_px if it.side == E.SELL else -out.filled * it.ref_px)
+        coins = dict(mk.coins)
+        coins[it.coin] = replace(cv, bn=bn_b, hl=hl_b, errors=tuple(errs))
+        self.mk = replace(mk, coins=coins, bn_free=free, hl_total_ntl=ntl, now_ms=self.mono_ms())
+        return self.mk
+
+    # -- one pass
+    def run_pass(self, send: bool = True) -> Dict[str, Any]:
+        if not self.started:
+            self.start()
+        self.lock.beat()
+        rep: Dict[str, Any] = {"wall_ms": self.wall_ms(), "orders": [], "events": [], "lookups": [], "decisions": []}
+        fl = self.flags()
+        rep["flags"] = asdict(fl)
+        targets = self.targets_fn(self.wall_ms())
+        rep["targets"] = None if targets is None else {c: cfb.S(v) for c, v in sorted(targets.items())}
+        self.gather(targets)
+        self._resolve_pending(rep)
+        mk = self.mk
+        leads = 0
+        # max_orders_per_pass caps the clips a pass STARTS; a started clip's hedges and unwinds follow at once (a pass must never end
+        # between a lead and its hedge), up to a hard backstop of three times the cap for a venue that keeps answering with nothing.
+        for _ in range(3 * self.cfg.max_orders_per_pass):
+            mk = replace(mk, now_ms=self.mono_ms())
+            d = E.decide(self.pairs, mk, fl, self.cfg, targets, self.wall_ms())
+            if d.kind == E.SEND and d.intent.role == E.LEAD and leads >= self.cfg.max_orders_per_pass:
+                rep["decisions"].append({"kind": E.IDLE, "coin": d.coin, "reason": "clip cap for this pass reached"})
+                break
+            rep["decisions"].append({"kind": d.kind, "coin": d.coin, "reason": d.reason[:200]})
+            for ev in d.events:
+                self._event(ev, rep)
+            if d.kind != E.SEND or not send:
+                break
+            leads += d.intent.role == E.LEAD
+            out = self._execute(d, rep)
+            mk = self._refresh_after(mk, d.intent, out)
+            if out.state == E.UNKNOWN:
+                break
+        rep["invariants"] = E.check_invariants(self.pairs, mk, self.cfg)
+        if rep["invariants"]:
+            self._journal({"k": "event", "event": "INVARIANT", "breaches": rep["invariants"], "wall": self.wall_ms()})
+            self.log("[pair-exec] INVARIANT " + "; ".join(rep["invariants"]))
+        self.write_status(mk, fl, targets, rep)
+        return rep
+
+    def write_status(self, mk: E.Market, fl: E.Flags, targets: Optional[Mapping[str, Decimal]], rep: Mapping[str, Any]) -> None:
+        coins = sorted(set(self.pairs) | set(targets or {}))
+        want = E.desired_qty(coins, self.pairs, mk, fl, self.cfg, targets)
+        pairs = {}
+        for c in coins:
+            p = self.pairs.get(c) or E.Pair(c)
+            cv = mk.coins.get(c)
+            px = E.px_usdc(cv, mk.fx) if cv is not None else None
+            hl_mid = cv.hl.mid if cv is not None and cv.hl is not None else None
+            sv = (p.spot * px).quantize(Decimal("0.01")) if px is not None else None
+            pv = (-p.perp * hl_mid).quantize(Decimal("0.01")) if hl_mid is not None else None
+            pairs[c] = {"status": E.status_of(p, want.get(c), cv, mk.fx, self.cfg), "spot": p.spot, "perp": p.perp,
+                        "imbalance": E.imbalance(p), "desired": want.get(c), "spot_usdc": sv, "perp_usdc": pv,
+                        "value_gap_bp": ((sv / pv - 1) * E.BP).quantize(Decimal("0.1")) if sv and pv else None,
+                        "broken": p.broken, "clip": p.clip.to_json() if p.clip else None, "pending": sorted(p.pending),
+                        "orders": p.orders, "fees_usdt": p.fees_usdt, "fees_usdc": p.fees_usdc}
+        doc = {"env": self.cfg.env, "execution_mode": gate.EXECUTION_MODE, "live_order_capable": gate.LIVE_ORDER_CAPABLE,
+               "wall_ms": self.wall_ms(), "flags": asdict(fl), "fx": mk.fx, "fx_errors": list(mk.fx_errors), "venue_ok": dict(mk.venue_ok),
+               "blockers": list(mk.blockers), "findings": list(self.findings), "pairs": pairs, "invariants": list(rep.get("invariants", ())),
+               "last_decisions": list(rep.get("decisions", ()))[-5:], "orders_this_pass": len(rep.get("orders", ())),
+               "user_stream": None if self.stream is None else {"up": self.stream.up, "reconnects": self.stream.reconnects}}
+        from apex import fsutil
+        fsutil.write_durable(self.dir / STATUS, json.loads(E.dumps(doc)), indent=1)
+
+    def run(self, passes: Optional[int] = None) -> None:
+        """The loop: one pass every pass_interval_s. An exception in a pass is logged and the loop goes on; a journal that cannot be
+        written stops it (nothing may be sent without its intent on disk)."""
+        n = 0
+        try:
+            while passes is None or n < passes:
+                try:
+                    self.run_pass()
+                except OSError as e:
+                    self.log(f"[pair-exec] STOP: state folder unwritable ({type(e).__name__}); no order goes without its journal line")
+                    raise
+                except gate.GateRefused:
+                    raise
+                except Exception as e:                     # one pass's fault; the next pass replays nothing, it starts from the book
+                    self.log(f"[pair-exec] pass failed: {type(e).__name__}: {str(e)[:200]}")
+                n += 1
+                if passes is None or n < passes:
+                    self.sleep(self.rc.pass_interval_s)
+        finally:
+            if self.stream is not None:
+                self.stream.stop()
+            self.stop()
