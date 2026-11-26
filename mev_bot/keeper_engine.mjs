@@ -1,5 +1,5 @@
 /**
- * APEX MEV kit v2 — keeper engine (HyperEVM chain 999). Pure planning + an injectable I/O shell, so the same code
+ * APEX MEV kit v2.1 — keeper engine (HyperEVM chain 999). Pure planning + an injectable I/O shell, so the same code
  * runs in unit tests, on a hardhat fork of the real chain, against the real node with state overrides, and on the VPS.
  *
  * Every opportunity is priced by the executor itself: an eth_call with minProfit = MaxUint256 always reverts
@@ -12,7 +12,13 @@
  *     == on-chain operator, executor not paused, launch lock intact
  *   - no HALT file; circuit breaker not tripped (consecutive on-chain reverts, a stuck or ambiguous transaction, the
  *     daily gas budget, persisted across restarts)
- *   - base fee <= APEX_MAX_GAS_GWEI and maxFeePerGas capped at it
+ *   - base fee <= APEX_MAX_GAS_GWEI; maxFeePerGas = min(2 x base fee, APEX_MAX_GAS_GWEI) + the priority fee
+ *   - priority fee (burned; HyperEVM orders blocks by it) = the bid rule in priorityBid(): up to APEX_PRIORITY_BID_SHARE
+ *     (default 0.30, hard max 0.50) of the simulated net profit, at least APEX_PRIORITY_GWEI, at most
+ *     APEX_MAX_PRIORITY_GWEI per gas and APEX_MAX_PRIORITY_SPEND_USD per transaction, and never so much that the net
+ *     after the bid falls to APEX_MIN_PROFIT_USD
+ *   - the transaction's worst case (gas limit x maxFeePerGas) fits what is left of the daily gas budget, and its
+ *     worst-case bid fits what is left of APEX_MAX_DAILY_PRIORITY_SPEND_USD; reverts are charged to both
  *   - gas limit <= APEX_MAX_TX_GAS and <= 90 % of the SMALL-block gas limit (min of the latest block and 3,000,000:
  *     a big block in "latest" never raises the cap), so a transaction can never get stuck behind a block it cannot fit
  *   - simulated profit after gas >= APEX_MIN_PROFIT_USD, and the on-chain minProfit floor (>= 1.2 x gas cost) is
@@ -26,7 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ethers } from "ethers";
 import {
-  TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE,
+  TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE, ORACLE_ANCHOR_BAND,
   inspectPool, priceRequests, decodeSqrtPrice, ethCall, decodeResult, sleep, revertDataOf, IFACE, priceToken0InToken1,
 } from "./hyperevm_common.mjs";
 
@@ -76,13 +82,21 @@ export function loadConfig(env = process.env) {
   if (sizes.length === 0) throw new Error("config APEX_ARB_SIZES_USD has no valid sizes");
   const fracs = list("APEX_LIQ_FRACTIONS", "1,0.5,0.2,0.1,0.05,0.02").filter((x) => x <= 1).sort((a, b) => b - a);
   if (fracs.length === 0) throw new Error("config APEX_LIQ_FRACTIONS has no valid fractions in (0, 1]");
+  const priorityGwei = num("APEX_PRIORITY_GWEI", 0.01, { min: 0, max: 100 });
+  const maxPriorityGwei = num("APEX_MAX_PRIORITY_GWEI", 50_000, { min: 0, max: 1_000_000 });
+  if (priorityGwei > maxPriorityGwei) throw new Error("config APEX_PRIORITY_GWEI (the bid floor) is above APEX_MAX_PRIORITY_GWEI");
   return {
     liveArmed: env.APEX_MEV_LIVE_ARMED === "1",
     executor: addr("APEX_EXECUTOR_ADDRESS"),
     morpho: addr("APEX_MORPHO_ADDRESS", ethers.getAddress(MORPHO_BLUE)),   // verified default; "none" disables
     minEdgeBp: num("APEX_MIN_EDGE_BP", 3, { min: 0, max: 1000 }),
     maxGasGwei: num("APEX_MAX_GAS_GWEI", 2, { min: 0.000001, max: 1000 }),
-    priorityGwei: num("APEX_PRIORITY_GWEI", 0.01, { min: 0, max: 100 }),
+    priorityGwei,                                                         // the bid floor, per gas
+    // Priority-fee bid (owner decision 2026-11-26): see priorityBid()
+    priorityBidShare: num("APEX_PRIORITY_BID_SHARE", 0.3, { min: 0, max: 0.5 }),
+    maxPriorityGwei,
+    maxPrioritySpendUsd: num("APEX_MAX_PRIORITY_SPEND_USD", 250, { min: 0 }),
+    maxDailyPrioritySpendUsd: num("APEX_MAX_DAILY_PRIORITY_SPEND_USD", 250, { min: 0 }),
     minProfitUsd: num("APEX_MIN_PROFIT_USD", 0.5, { min: 0.01 }),
     maxTxGas: num("APEX_MAX_TX_GAS", 2_500_000, { min: 100_000, max: SMALL_BLOCK_MAX_TX_GAS }),
     maxConsecutiveReverts: num("APEX_MAX_CONSECUTIVE_REVERTS", 3, { min: 1, max: 100 }),
@@ -107,12 +121,56 @@ const hypeToWei = (h) => ethers.parseEther(Number(h).toFixed(18));
 // -------------------------------------------------------------------------------------------------------------
 // Pure policy
 // -------------------------------------------------------------------------------------------------------------
+/**
+ * maxFeePerGas = min(2 x base fee, maxGasWei) + priorityWei. maxGasWei (APEX_MAX_GAS_GWEI) is the cap on the base-fee
+ * part: nothing is sent while the base fee is above it, and the allowance for a rising base fee never exceeds it. The
+ * priority fee (the bid) sits on top and is bounded by priorityBid()'s own caps. The allowance is >= the base fee, so
+ * the whole priority fee is always payable (effective priority = min(maxPriority, maxFee - base) = maxPriority).
+ */
 export function feePlan({ baseFeeWei, priorityWei, maxGasWei }) {
   if (baseFeeWei > maxGasWei) return { ok: false, reason: `base fee ${baseFeeWei} wei above cap ${maxGasWei}` };
-  const want = baseFeeWei * 2n + priorityWei;
-  const maxFeePerGas = want < maxGasWei ? want : maxGasWei;
-  const maxPriorityFeePerGas = priorityWei < maxFeePerGas ? priorityWei : maxFeePerGas;
-  return { ok: true, maxFeePerGas, maxPriorityFeePerGas };
+  if (priorityWei < 0n) return { ok: false, reason: "negative priority fee" };
+  const twice = baseFeeWei * 2n;
+  const baseAllowanceWei = twice < maxGasWei ? twice : maxGasWei;
+  return { ok: true, maxFeePerGas: baseAllowanceWei + priorityWei, maxPriorityFeePerGas: priorityWei, baseAllowanceWei };
+}
+
+/**
+ * Priority-fee bid (owner rule, 2026-11-26). HyperEVM orders each block by priority fee and burns it, so a contested
+ * opportunity goes to the highest bidder, and a reverted transaction still burns gasUsed x its bid.
+ *   perGas    = clamp(bidShare x netProfitWei / gasLimit, floorWei, capPerGas)
+ *   capPerGas = min(maxPerGasWei, maxSpendWei / gasLimit, budgetWei / gasLimit)
+ * netProfitWei: the simulated profit minus the transaction's base-fee gas cost, in HYPE wei. budgetWei: what today's
+ * budgets leave for this transaction's bid (null = no daily limit). If the bid would leave a net at or below
+ * minProfitWei it is lowered to keep the net above it; ok=false (no bid, nothing sent) when there is no net profit,
+ * when the caps leave less than the floor, or when even the floor leaves a net at or below minProfitWei.
+ */
+export function priorityBid({ netProfitWei, gasLimit, bidShare, floorWei, maxPerGasWei, maxSpendWei, budgetWei = null, minProfitWei = 0n }) {
+  const g = BigInt(gasLimit);
+  if (g <= 0n) return { ok: false, reason: "NO_GAS_LIMIT" };
+  if (netProfitWei <= minProfitWei) return { ok: false, reason: "NET_AT_OR_BELOW_MIN_PROFIT_BEFORE_BID", netAfterWei: netProfitWei };
+  const share = Math.min(Math.max(Number(bidShare) || 0, 0), 0.5);                // the 0.50 hard maximum holds here too
+  const shareBp = BigInt(Math.floor(share * 10_000 + 1e-9));                         // rounded down: never above the share
+  let cap = maxPerGasWei;
+  let capBy = "perGasCap";
+  if (maxSpendWei / g < cap) [cap, capBy] = [maxSpendWei / g, "perTxCap"];
+  if (budgetWei != null) {
+    const byDay = (budgetWei > 0n ? budgetWei : 0n) / g;
+    if (byDay < cap) [cap, capBy] = [byDay, "dailyBudget"];
+  }
+  if (cap < floorWei) return { ok: false, reason: `PRIORITY_CAP_BELOW_FLOOR (${capBy})`, limitedBy: capBy };
+  let perGas = (netProfitWei * shareBp) / 10_000n / g;
+  let limitedBy = "share";
+  if (perGas < floorWei) [perGas, limitedBy] = [floorWei, "floor"];
+  if (perGas > cap) [perGas, limitedBy] = [cap, capBy];
+  if (netProfitWei - perGas * g <= minProfitWei) {
+    const keep = (netProfitWei - minProfitWei - 1n) / g;                            // the largest bid that keeps the net above the floor
+    if (keep < floorWei) {
+      return { ok: false, reason: "NET_AFTER_BID_AT_OR_BELOW_MIN_PROFIT", perGasWei: floorWei, spendWei: floorWei * g, netAfterWei: netProfitWei - floorWei * g };
+    }
+    [perGas, limitedBy] = [keep, "minProfit"];
+  }
+  return { ok: true, perGasWei: perGas, spendWei: perGas * g, netAfterWei: netProfitWei - perGas * g, limitedBy, shareBp: Number(shareBp) };
 }
 
 /** On-chain minProfit: never below 1.2x the gas cost (in profit-token units), and within `slack` of the simulation. */
@@ -280,8 +338,9 @@ export function virtualExecutorOverrides(artifact, whitelist) {
 }
 
 // -------------------------------------------------------------------------------------------------------------
-// Circuit breaker: a trip writes a HALT file (deleting it is the owner's resume action); the revert streak and the
-// day's gas are persisted so a restart neither forgets them nor resets the budget.
+// Circuit breaker: a trip writes a HALT file (deleting it is the owner's resume action); the revert streak, the
+// day's gas and the day's priority (bid) spend are persisted so a restart neither forgets them nor resets a budget.
+// Every mined transaction is charged, reverted ones included: a revert burns gasUsed x (base fee + bid).
 // -------------------------------------------------------------------------------------------------------------
 export class Breaker {
   constructor({ maxConsecutiveReverts, maxDailyGasWei, haltFile, stateFile = null, now = () => Date.now() }) {
@@ -293,6 +352,7 @@ export class Breaker {
     this.consecutiveReverts = 0;
     this.day = this._day();
     this.dailyGasWei = 0n;
+    this.dailyPriorityWei = 0n;
     this.tripped = null;
     this._load();
   }
@@ -305,7 +365,10 @@ export class Breaker {
     if (!this.stateFile) return;
     try {
       const s = JSON.parse(fs.readFileSync(this.stateFile, "utf-8"));
-      if (s.day === this.day) this.dailyGasWei = BigInt(s.dailyGasWei || "0");
+      if (s.day === this.day) {
+        this.dailyGasWei = BigInt(s.dailyGasWei || "0");
+        this.dailyPriorityWei = BigInt(s.dailyPriorityWei || "0");
+      }
       this.consecutiveReverts = Number(s.consecutiveReverts || 0);
     } catch {
       // first run
@@ -317,7 +380,9 @@ export class Breaker {
     try {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
       const tmp = `${this.stateFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ day: this.day, dailyGasWei: this.dailyGasWei.toString(), consecutiveReverts: this.consecutiveReverts }) + "\n");
+      fs.writeFileSync(tmp, JSON.stringify({
+        day: this.day, dailyGasWei: this.dailyGasWei.toString(), dailyPriorityWei: this.dailyPriorityWei.toString(), consecutiveReverts: this.consecutiveReverts,
+      }) + "\n");
       fs.renameSync(tmp, this.stateFile);
     } catch {
       // the in-memory state still applies to this process
@@ -329,8 +394,26 @@ export class Breaker {
     if (d !== this.day) {
       this.day = d;
       this.dailyGasWei = 0n;
+      this.dailyPriorityWei = 0n;
       this._save();
     }
+  }
+
+  /** What today's budgets leave: gas (base fee + bid) and, given today's priority cap in wei, the bid alone. */
+  left(maxDailyPriorityWei = null) {
+    this._rollDay();
+    return {
+      gasWei: this.maxDailyGasWei - this.dailyGasWei,
+      priorityWei: maxDailyPriorityWei == null ? null : maxDailyPriorityWei - this.dailyPriorityWei,
+    };
+  }
+
+  /** Whether one more transaction whose worst case is gasWei (priorityWei of it the bid) stays within today's budgets. */
+  room({ gasWei, priorityWei = 0n, maxDailyPriorityWei = null }) {
+    const l = this.left(maxDailyPriorityWei);
+    if (gasWei > l.gasWei) return { ok: false, reason: `DAILY_GAS_BUDGET: worst case ${gasWei} wei > ${l.gasWei} left today` };
+    if (l.priorityWei != null && priorityWei > l.priorityWei) return { ok: false, reason: `DAILY_PRIORITY_BUDGET: worst-case bid ${priorityWei} wei > ${l.priorityWei} left today` };
+    return { ok: true };
   }
 
   canBroadcast() {
@@ -373,9 +456,10 @@ export class Breaker {
     this._save();
   }
 
-  record({ status, gasWei = 0n }) {
+  record({ status, gasWei = 0n, priorityWei = 0n }) {
     this._rollDay();
     this.dailyGasWei += gasWei;
+    this.dailyPriorityWei += priorityWei;
     if (status === "EXECUTED_PROFIT_CAPTURED") this.consecutiveReverts = 0;
     else if (status === "TX_REVERTED_ONCHAIN" || status === "BROADCAST_ERROR") {
       this.consecutiveReverts += 1;
@@ -417,6 +501,9 @@ export function createKeeper({
     oracle: null,
     decimals: new Map(),
     oraclePx: new Map(),        // reserve -> { usd, decimals } from HyperLend's oracle (refreshed per liquidation plan)
+    tokenOraclePx: new Map(),   // TOKENS priced by an oracle (kHYPE) -> { usd, decimals, sym }, only while inside the anchor band
+    tokenOracleAt: 0,
+    hlOracle: null,
     totals: { executed: 0, reverted: 0, simulatedOpportunities: 0, wouldCaptureUsd: 0, capturedNetRaw: {} },
     lastTx: null,
   };
@@ -514,12 +601,31 @@ export function createKeeper({
     return a;
   }
 
-  /** Price every candidate for free, then cost the most profitable ones and keep the best that fits every gate. */
+  /** The bid for one candidate (priorityBid), given today's budgets: the daily priority cap and what the daily gas budget
+   * leaves once this transaction's worst-case base-fee cost is paid. */
+  function planBid(profitUsd, gasLimit, baseAllowanceWei, hype) {
+    if (!hype) return { ok: false, reason: "NO_HYPE_PRICE" };
+    const left = state.breaker.left(usdToRaw(config.maxDailyPrioritySpendUsd, 18, hype.usd));
+    const gasLeftForBid = left.gasWei - gasLimit * baseAllowanceWei;
+    return priorityBid({
+      netProfitWei: usdToRaw(profitUsd, 18, hype.usd) - gasLimit * baseAllowanceWei,
+      gasLimit,
+      bidShare: config.priorityBidShare,
+      floorWei: gweiToWei(config.priorityGwei),
+      maxPerGasWei: gweiToWei(config.maxPriorityGwei),
+      maxSpendWei: usdToRaw(config.maxPrioritySpendUsd, 18, hype.usd),
+      budgetWei: left.priorityWei < gasLeftForBid ? left.priorityWei : gasLeftForBid,
+      minProfitWei: usdToRawCeil(config.minProfitUsd, 18, hype.usd),
+    });
+  }
+
+  /** Price every candidate for free, then cost the most profitable ones and keep the best that fits every gate. A call
+   * may carry `sim` (an executor simulation already made, e.g. by a sizing search) to skip pricing it again. */
   async function chooseBest(calls, gctx, px) {
     const priced = [];
     const tried = [];
     for (const c of calls) {
-      const s = await simulate(c.fn, withMinProfit(c, MAX));
+      const s = c.sim || (await simulate(c.fn, withMinProfit(c, MAX)));
       tried.push({ label: c.label, ok: s.ok, profit: s.ok ? s.profit.toString() : null, reason: s.ok ? null : s.reason });
       if (!s.ok || s.profit <= 0n) continue;
       const usd = px(c.profitToken);
@@ -528,26 +634,46 @@ export function createKeeper({
     }
     priced.sort((a, b) => b.profitUsd - a.profitUsd);
     const hype = px(TOKENS.WHYPE.address);
-    const feeWei = gctx.fees.ok ? gctx.fees.maxFeePerGas : gctx.baseFeeWei;
+    // base-fee part of maxFeePerGas (min(2 x base, APEX_MAX_GAS_GWEI)); each candidate's bid goes on top of it
+    const baseAllowanceWei = gctx.fees.ok ? gctx.fees.baseAllowanceWei : gctx.baseFeeWei;
+    const floorWei = gweiToWei(config.priorityGwei);
     const cap = (smallBlockLimit(gctx.blockGasLimit) * 9n) / 10n;
     let best = null;
     for (const c of priced.slice(0, 3)) {
       const est = await estimateGas(c.fn, withMinProfit(c, c.profitRaw / 2n > 0n ? c.profitRaw / 2n : 1n));
       const gasUnits = est.ok ? est.gas : 900_000n;
       const gasLimit = (gasUnits * 12n) / 10n;
+      const bid = planBid(c.profitUsd, gasLimit, baseAllowanceWei, hype);
+      const priorityWei = bid.ok ? bid.perGasWei : floorWei;
+      const feeWei = baseAllowanceWei + priorityWei;                        // worst-case price per gas, bid included
       const gasCostWei = gasLimit * feeWei;
       const gasCostUsd = hype ? (Number(gasCostWei) / 1e18) * hype.usd : null;
       const gasCostRaw = gasCostUsd != null ? usdToRawCeil(gasCostUsd, c.usd.decimals, c.usd.usd) : c.profitRaw;
       const minProfit = minProfitFloor({ simulatedProfitRaw: c.profitRaw, gasCostRaw, slack: config.profitSlack });
       const row = {
-        ...c, gasUnits, gasLimit, gasEstimated: est.ok, gasCostWei, gasCostUsd, gasCostRaw, minProfit,
+        ...c, gasUnits, gasLimit, gasEstimated: est.ok, gasCostWei, gasCostUsd, gasCostRaw, minProfit, bid, priorityWei,
+        hypeUsd: hype?.usd ?? null,
+        prioritySpendUsd: hype && bid.ok ? (Number(bid.spendWei) / 1e18) * hype.usd : null,
         netUsd: gasCostUsd != null ? c.profitUsd - gasCostUsd : null,
         fits: gasLimit <= BigInt(config.maxTxGas) && gasLimit <= cap,
         floorOk: minProfit <= c.profitRaw,
       };
-      if (!best || (row.fits && row.floorOk && (!best.fits || !best.floorOk || (row.netUsd ?? -1) > (best.netUsd ?? -1)))) best = row;
+      const good = (r) => r.fits && r.floorOk && r.bid.ok;
+      if (!best || (good(row) && (!good(best) || (row.netUsd ?? -1) > (best.netUsd ?? -1)))) best = row;
     }
     return { best, tried };
+  }
+
+  /** Telemetry view of a candidate's bid. */
+  function bidView(best) {
+    const b = best?.bid;
+    if (!b) return null;
+    return {
+      ok: b.ok, reason: b.ok ? null : b.reason, limitedBy: b.limitedBy ?? null,
+      priorityGwei: b.perGasWei != null ? +(Number(b.perGasWei) / 1e9).toFixed(4) : null,
+      spendUsd: best.prioritySpendUsd == null ? null : +best.prioritySpendUsd.toFixed(4),
+      share: config.priorityBidShare,
+    };
   }
 
   async function maybeExecute(best, gctxIn) {
@@ -561,13 +687,27 @@ export function createKeeper({
     if (!best.fits) return { status: "SKIP_GAS_TOO_HIGH", gas: best.gasLimit.toString() };
     if (!best.floorOk) return { status: "SKIP_MIN_PROFIT_EXCEEDS_SIM", minProfit: best.minProfit.toString(), simulated: best.profitRaw.toString() };
     if (best.netUsd == null || best.netUsd < config.minProfitUsd) return { status: "SKIP_BELOW_MIN_PROFIT", netUsd: best.netUsd };
+    if (!best.bid?.ok) return { status: "SKIP_NO_BID", reason: best.bid?.reason || "no bid plan" };
+    if (!(best.hypeUsd > 0)) return { status: "SKIP_NO_HYPE_PRICE" };
+    // The bid planned at pricing time, on top of the CURRENT base-fee allowance; the worst case must fit today's budgets.
+    const fees = feePlan({ baseFeeWei: gctx.baseFeeWei, priorityWei: best.bid.perGasWei, maxGasWei: gweiToWei(config.maxGasGwei) });
+    if (!fees.ok) return { status: "SKIP_GAS_CAP", reason: fees.reason };
+    const worstGasWei = best.gasLimit * fees.maxFeePerGas;
+    const room = state.breaker.room({
+      gasWei: worstGasWei,
+      priorityWei: best.gasLimit * fees.maxPriorityFeePerGas,
+      maxDailyPriorityWei: usdToRaw(config.maxDailyPrioritySpendUsd, 18, best.hypeUsd),
+    });
+    if (!room.ok) return { status: "SKIP_DAILY_BUDGET", reason: room.reason };
+    const worstNetUsd = best.profitUsd - (Number(worstGasWei) / 1e18) * best.hypeUsd;
+    if (worstNetUsd < config.minProfitUsd) return { status: "SKIP_BELOW_MIN_PROFIT", netUsd: worstNetUsd };
 
     state.txInFlight = true;
     const t0 = now();
     const prov = provider || signer.provider;
     const contract = new ethers.Contract(state.exec.address, artifact.abi, signer);
     const args = withMinProfit(best, best.minProfit);
-    const overrides = { gasLimit: best.gasLimit, maxFeePerGas: gctx.fees.maxFeePerGas, maxPriorityFeePerGas: gctx.fees.maxPriorityFeePerGas, type: 2 };
+    const overrides = { gasLimit: best.gasLimit, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas, type: 2 };
     let hash = null;
     try {
       const me = await signer.getAddress();
@@ -599,9 +739,13 @@ export function createKeeper({
         state.breaker.record({ status: "TX_TIMEOUT" });
         return { status: "TX_TIMEOUT", txHash: hash };
       }
-      const gasWei = BigInt(rc.gasUsed) * BigInt(rc.gasPrice ?? rc.effectiveGasPrice ?? 0n);
+      // Charged whether the transaction succeeded or reverted (a revert burns gasUsed x the bid too). Without an
+      // effective price in the receipt, the worst case is charged; the bid charged is min(bid, effective price).
+      const effPrice = BigInt(rc.gasPrice ?? rc.effectiveGasPrice ?? fees.maxFeePerGas);
+      const gasWei = BigInt(rc.gasUsed) * effPrice;
+      const priorityWei = BigInt(rc.gasUsed) * (fees.maxPriorityFeePerGas < effPrice ? fees.maxPriorityFeePerGas : effPrice);
       const status = rc.status === 1 ? "EXECUTED_PROFIT_CAPTURED" : "TX_REVERTED_ONCHAIN";
-      state.breaker.record({ status, gasWei });
+      state.breaker.record({ status, gasWei, priorityWei });
       let netProfit = null;
       if (rc.status === 1) {
         for (const lg of rc.logs || []) {
@@ -617,7 +761,7 @@ export function createKeeper({
         const k = String(best.profitToken).toLowerCase();
         state.totals.capturedNetRaw[k] = (BigInt(state.totals.capturedNetRaw[k] || "0") + BigInt(netProfit || "0")).toString();
       } else state.totals.reverted += 1;
-      return { status, txHash: hash, gasUsed: rc.gasUsed.toString(), gasWei: gasWei.toString(), netProfit, latencyMs: now() - t0 };
+      return { status, txHash: hash, gasUsed: rc.gasUsed.toString(), gasWei: gasWei.toString(), priorityWei: priorityWei.toString(), netProfit, latencyMs: now() - t0 };
     } catch (err) {
       if (hash) {
         state.breaker.record({ status: "AMBIGUOUS_SEND" });
@@ -639,8 +783,39 @@ export function createKeeper({
         const d = state.decimals.get(a);
         return d == null ? t : { ...t, decimals: d };
       }
+      if (tokenMeta(a)?.oracle) return state.tokenOraclePx.get(a) || null;   // banded oracle price, or none (fail closed)
       return state.oraclePx.get(a) || null;                      // HyperLend oracle price for any other reserve
     };
+  }
+
+  /** Oracle-priced TOKENS (kHYPE): HyperLend's oracle price, kept only while it sits within ORACLE_ANCHOR_BAND of the
+   * anchor's HyperCore mid. A failed read, a missing mid or an out-of-band price removes the price (nothing in that
+   * token is then priced or traded). Refreshed at most every 15 s. */
+  async function refreshTokenOracles(m) {
+    const toks = Object.entries(TOKENS).filter(([, t]) => t.oracle === "hyperlend");
+    if (!toks.length || now() - state.tokenOracleAt < 15_000) return;
+    state.tokenOracleAt = now();
+    try {
+      if (!state.hlOracle) {
+        const [r] = await rpc.batch([ethCall(HYPERLEND.addressesProvider, AAVE.provider, "getPriceOracle")]);
+        state.hlOracle = decodeResult(AAVE.provider, "getPriceOracle", r)?.[0] || null;
+      }
+      const res = state.hlOracle ? await rpc.batch(toks.map(([, t]) => ethCall(state.hlOracle, AAVE.oracle, "getAssetPrice", [t.address]))) : [];
+      toks.forEach(([sym, t], i) => {
+        const a = t.address.toLowerCase();
+        const raw = decodeResult(AAVE.oracle, "getAssetPrice", res[i])?.[0];
+        const usd = raw == null ? NaN : Number(raw) / 1e8;
+        const anchor = m?.[t.anchorCoin];
+        const ratio = Number.isFinite(anchor) && anchor > 0 ? usd / anchor : NaN;
+        if (Number.isFinite(usd) && usd > 0 && ratio >= ORACLE_ANCHOR_BAND.min && ratio <= ORACLE_ANCHOR_BAND.max) {
+          state.tokenOraclePx.set(a, { usd, decimals: t.decimals, sym, source: "hyperlend_oracle", anchorRatio: +ratio.toFixed(6) });
+        } else {
+          state.tokenOraclePx.delete(a);
+        }
+      });
+    } catch {
+      for (const [, t] of toks) state.tokenOraclePx.delete(t.address.toLowerCase());
+    }
   }
 
   // ---- arbitrage ----------------------------------------------------------------------------------------------
@@ -664,12 +839,12 @@ export function createKeeper({
       const { best, tried } = await chooseBest(calls, gctx, px);
       if (!best) continue;
       state.totals.simulatedOpportunities += 1;
-      if (best.fits && best.floorOk && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
+      if (best.fits && best.floorOk && best.bid?.ok && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
       const opportunity = {
         kind: "V3_FLASH_ARB", pair: label(cand), buy: cand.lo.label, sell: cand.hi.label, size: best.label,
         profitUsd: +best.profitUsd.toFixed(4), gasCostUsd: best.gasCostUsd == null ? null : +best.gasCostUsd.toFixed(5),
         netUsd: best.netUsd == null ? null : +best.netUsd.toFixed(4), gas: best.gasUnits.toString(), gasEstimated: best.gasEstimated,
-        fits: best.fits, floorOk: best.floorOk, tried,
+        fits: best.fits, floorOk: best.floorOk, bid: bidView(best), tried,
       };
       return { pairSpreads, opportunity, execution: await maybeExecute(best, gctx) };
     }
@@ -687,10 +862,10 @@ export function createKeeper({
         const { best, tried } = await chooseBest(calls, gctx, px);
         if (!best) continue;
         state.totals.simulatedOpportunities += 1;
-        if (best.fits && best.floorOk && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
+        if (best.fits && best.floorOk && best.bid?.ok && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
         const opportunity = {
           kind: "TRIANGLE_MORPHO_FLASH", route, midEdgeBp: cyc.edgeBp, size: best.label, profitUsd: +best.profitUsd.toFixed(4),
-          netUsd: best.netUsd == null ? null : +best.netUsd.toFixed(4), gas: best.gasUnits.toString(), fits: best.fits, floorOk: best.floorOk, tried,
+          netUsd: best.netUsd == null ? null : +best.netUsd.toFixed(4), gas: best.gasUnits.toString(), fits: best.fits, floorOk: best.floorOk, bid: bidView(best), tried,
         };
         return { pairSpreads, opportunity, execution: await maybeExecute(best, gctx) };
       }
@@ -808,10 +983,10 @@ export function createKeeper({
         continue;
       }
       state.totals.simulatedOpportunities += 1;
-      if (best.fits && best.floorOk && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
+      if (best.fits && best.floorOk && best.bid?.ok && best.netUsd > 0) state.totals.wouldCaptureUsd += best.netUsd;
       out.opportunity = {
         kind: "AAVE_LIQUIDATION", borrower: target.user, choice: best.label, profitUsd: +best.profitUsd.toFixed(4),
-        netUsd: best.netUsd == null ? null : +best.netUsd.toFixed(4), gas: best.gasUnits.toString(), fits: best.fits, floorOk: best.floorOk, considered,
+        netUsd: best.netUsd == null ? null : +best.netUsd.toFixed(4), gas: best.gasUnits.toString(), fits: best.fits, floorOk: best.floorOk, bid: bidView(best), considered,
       };
       out.execution = await maybeExecute(best, null);          // fresh gas context: borrower scans take time
       return out;
@@ -886,6 +1061,7 @@ export function createKeeper({
     } catch {
       m = {};
     }
+    await refreshTokenOracles(m);
     const px = pricer(m);
     const gctx = await gasContext();
     const arb = await scanArb(gctx, px);
@@ -899,7 +1075,7 @@ export function createKeeper({
     const event = {
       asOfUtc: new Date(now()).toISOString(),
       mode: state.armed ? "LIVE_ARMED_ATOMIC" : state.exec?.virtual ? "DRY_RUN_VIRTUAL_EXECUTOR" : "DRY_RUN_WS_KEEPER",
-      kitVersion: 2,
+      kitVersion: 2.1,
       liveBroadcast: Boolean(execution?.txHash),
       broadcastAttempted: Boolean(execution?.txHash),
       executionResult: execution || null,
@@ -937,11 +1113,17 @@ export function createKeeper({
 
   function writeStatus(ev) {
     const st = {
-      asOfUtc: ev.asOfUtc, mode: ev.mode, kitVersion: 2, executor: state.exec?.address, virtualExecutor: Boolean(state.exec?.virtual),
+      asOfUtc: ev.asOfUtc, mode: ev.mode, kitVersion: 2.1, executor: state.exec?.address, virtualExecutor: Boolean(state.exec?.virtual),
       armed: state.armed, breaker: ev.breaker, lastBlock: ev.blockNumber, latencyMs: ev.latencyMs, scans: state.scans,
       pools: state.pools.map((p) => ({ label: p.label, callback: p.callback, feePpm: p.feePpm })), rejectedPools: state.rejectedPools,
       morpho: config.morpho || null, borrowersTracked: state.borrowers.length, totals: state.totals, lastTx: state.lastTx,
       dailyGasHype: Number(state.breaker.dailyGasWei) / 1e18,
+      dailyPriorityHype: Number(state.breaker.dailyPriorityWei) / 1e18,
+      bidPolicy: {
+        share: config.priorityBidShare, floorGwei: config.priorityGwei, maxPriorityGwei: config.maxPriorityGwei,
+        maxPerTxUsd: config.maxPrioritySpendUsd, maxPerDayUsd: config.maxDailyPrioritySpendUsd, maxDailyGasHype: config.maxDailyGasHype,
+      },
+      oraclePrices: Object.fromEntries([...state.tokenOraclePx.entries()].map(([k, v]) => [v.sym, { usd: v.usd, anchorRatio: v.anchorRatio }])),
     };
     try {
       fs.mkdirSync(stateDir, { recursive: true });
@@ -953,7 +1135,7 @@ export function createKeeper({
     }
   }
 
-  return { init, scanOnce, state, simulate, refreshBorrowers, scanLiquidations, planLiquidation, chooseBest, maybeExecute };
+  return { init, scanOnce, state, simulate, refreshBorrowers, scanLiquidations, planLiquidation, chooseBest, maybeExecute, refreshTokenOracles, pricer };
 }
 
 export { sleep };

@@ -1,5 +1,5 @@
 /**
- * APEX MEV kit v2 — shared HyperEVM helpers: batched JSON-RPC with rate-limit retry, the verified address book,
+ * APEX MEV kit v2.1 — shared HyperEVM helpers: batched JSON-RPC with rate-limit retry, the verified address book,
  * pool introspection (tokens, decimals, factory round-trip, swap-callback name read from the pool's bytecode),
  * artifact loading, revert decoding, and Hyperliquid L1-action signing (for the one-time big-blocks toggle).
  * Pure Node built-ins + ethers. No keys are read here.
@@ -25,7 +25,16 @@ export const TOKENS = {
   UETH: { address: "0xBe6727B535545C67d5cAa73dEa54865B92CF7907", decimals: 18, hlCoin: "ETH" },
   // USD₮0, verified 2026-11-25 as the asset of the Felix USDT0 Morpho vault; valued at its 1.00 USD peg
   USDT0: { address: "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb", decimals: 6, hlCoin: null, usdPeg: 1 },
+  // Native USDC, verified 2026-11-26: symbol USDC, 6 decimals, a HyperLend reserve and the loan token of the largest
+  // Morpho markets; valued at its 1.00 USD peg
+  USDC: { address: "0xb88339CB7199b77E23DB6E890353E22632Ba630f", decimals: 6, hlCoin: null, usdPeg: 1 },
+  // kHYPE (Kinetiq staked HYPE), verified 2026-11-26: symbol kHYPE, 18 decimals, a HyperLend reserve. There is no
+  // HyperCore mid for it: it is priced from HyperLend's oracle and that price is used only while it stays within
+  // ORACLE_ANCHOR_BAND of the HYPE mid (fail closed: otherwise it has no price and nothing paid in it is traded)
+  kHYPE: { address: "0xfD739d4e423301CE9385c1fb8850539D657C296D", decimals: 18, hlCoin: null, oracle: "hyperlend", anchorCoin: "HYPE" },
 };
+// kHYPE / HYPE must sit in this band (NAV was 1.0288 on 2026-11-26) for the oracle price to be used
+export const ORACLE_ANCHOR_BAND = { min: 0.9, max: 1.2 };
 export const HYPERLEND = {
   pool: "0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b",
   addressesProvider: "0x72c98246a98bfe64022a3190e7710e157497170c",
@@ -35,10 +44,21 @@ export const HYPERLEND = {
 // flash loans are fee-free. Idle balances then: ~457k WHYPE, 45.6 UBTC, 37.3 UETH, ~1.82M USDT0.
 export const MORPHO_BLUE = "0x68e37dE8d93d3496ae143F2E900490f6280C57cD";
 export const USDT0 = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb";
+// How each factory is asked for a pool (the fail-closed round-trip in inspectPool):
+//   univ3              getPool(token0, token1, uint24 fee)
+//   univ3_tickspacing  getPool(token0, token1, int24 tickSpacing)   (Ramses V3: a pool's fee() is set per pool and can
+//                      change, so the tick spacing is the key; getPool with the fee reverts)
+//   algebra            poolByPair(token0, token1)
+//   algebra_integral   poolByPair(token0, token1), or customPoolByPair(deployer, token0, token1) for a custom pool whose
+//                      deployer is pinned on its POOLS entry (KittenSwap)
 export const FACTORIES = {
   projectx: { address: "0xff7b3e8c00e57ea31477c32a5b52a58eea47b072", kind: "univ3" },
   hyperswap: { address: "0xb1c0fa0b789320044a6f623cfe5ebda9562602e3", kind: "univ3" },
   nest: { address: "0xf77bd082c627aa54591cf2f2eaa811fd1ab3b1f3", kind: "algebra" },
+  // Verified 2026-11-26: getPool(t0, t1, tickSpacing) returns the Ramses pools below; 3,423 bytes of code
+  ramses: { address: "0x07e60782535752be279929e2dffdd136db2e6b45", kind: "univ3_tickspacing" },
+  // Verified 2026-11-26: Algebra Integral factory (poolByPair, customPoolByPair, createCustomPool); 10,699 bytes
+  kittenswap: { address: "0x5f95e92c338e6453111fc55ee66d4aafcce661a7", kind: "algebra_integral" },
 };
 export const POOLS = [
   { label: "prjx_WHYPE_UBTC", dex: "projectx", address: "0x0D6ECB912b6ee160e95Bc198b618Acc1bCb92525" },
@@ -54,6 +74,22 @@ export const POOLS = [
   { label: "hyperswap_WHYPE_UETH", dex: "hyperswap", address: "0x719D7F4388cb0eFb6A48F3c3266e443edCE6588a" },       // $77k
   { label: "prjx_WHYPE_USDT0", dex: "projectx", address: "0x161fB7d6c764f81DAE581E8a4981772750416727" },             // $69k
   { label: "hyperswap_WHYPE_USDT0", dex: "hyperswap", address: "0x56aBfaf40F5B7464e9cC8cFF1af13863D6914508" },      // $61k
+  // Added 2026-11-26 (kit v2.1): the swap-back legs of the Morpho markets the keeper liquidates (research F, section 6),
+  // each verified by inspectPool against the real chain (TVL at HYPE $61.6, BTC $60.9k, ETH $1.70k, kHYPE at NAV 1.0288).
+  { label: "prjx_WHYPE_USDC_500", dex: "projectx", address: "0x6c9a33e3b592c0d65b3ba59355d5be0d38259285" },        // $13.8M, 5 bp
+  { label: "prjx_WHYPE_USDC", dex: "projectx", address: "0x422e586c906eb241f784b4f5a633c2c7e59a2f54" },            // $4.84M, 30 bp
+  { label: "nest_WHYPE_USDC", dex: "nest", address: "0xbe512f5881b85c48d9c17bc5bb2be047d156d696" },                // $7.31M, dynamic ~29 bp
+  { label: "kitten_WHYPE_USDC", dex: "kittenswap", address: "0x65818645f86f5019680ad79ba7606943d672a5e9",          // $1.02M, custom pool
+    customDeployer: "0xba7e994915fa95a534905dc9e2067d08bb2b19e1" },  // from the factory's CustomPool event at block 32,395,758
+  { label: "ramses_USDC_USDT0", dex: "ramses", address: "0x46abbdfc675ffa9ddf032c64fee363745204e63e" },            // $352k, ts 1
+  { label: "nest_USDC_USDT0", dex: "nest", address: "0x613bc619741354a6171692b04228c9640373e54b" },                // $325k, 0.2 bp
+  { label: "prjx_USDC_USDT0", dex: "projectx", address: "0x94291bea4c3ac9dbe81615083bb9a028722eebec" },            // $114k, 1 bp
+  { label: "nest_kHYPE_WHYPE", dex: "nest", address: "0xa83d60b1a9ca6dd1d0d2d9275c700114f2f3a8d6" },               // $4.21M, 1 bp
+  { label: "prjx_kHYPE_WHYPE", dex: "projectx", address: "0xbe352daf66af94ccf2012a154a67daef95facb91" },           // $833k, 1 bp
+  { label: "ramses_kHYPE_WHYPE", dex: "ramses", address: "0x705D5dDa03D170384Eb43eB1aA692a6FC548306f" },           // $182k, ts 1
+  { label: "nest_UBTC_WHYPE", dex: "nest", address: "0xcd238eafadb112515910f8d09d94a90ac8c180fe" },                // $2.71M, dynamic ~29 bp
+  { label: "nest_UBTC_USDC", dex: "nest", address: "0x10e8c38bf10f80316603011444d9a1ddc45781f5" },                 // $235k, dynamic ~16 bp
+  { label: "ramses_UBTC_UETH", dex: "ramses", address: "0x21092837c89a1858aa7e6631fcf77a5f12c10218" },             // $497k, ts 10
 ];
 
 // The executor implements exactly these pool callbacks. A pool whose bytecode calls anything else is refused.
@@ -75,9 +111,15 @@ const IFACE = {
     "function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,uint8,bool)",
     "function globalState() view returns (uint160 price,int24 tick,uint16 lastFee,uint8 pluginConfig,uint16 communityFee,bool unlocked)",
     "function liquidity() view returns (uint128)",
+    "function tickSpacing() view returns (int24)",
   ]),
   univ3Factory: new ethers.Interface(["function getPool(address,address,uint24) view returns (address)"]),
+  tickSpacingFactory: new ethers.Interface(["function getPool(address,address,int24) view returns (address)"]),
   algebraFactory: new ethers.Interface(["function poolByPair(address,address) view returns (address)"]),
+  algebraIntegralFactory: new ethers.Interface([
+    "function poolByPair(address,address) view returns (address)",
+    "function customPoolByPair(address,address,address) view returns (address)",
+  ]),
 };
 export { IFACE };
 
@@ -211,17 +253,46 @@ export function push4Selectors(code) {
 }
 
 /**
+ * The factory call that must return `pool.address` for this pool (see FACTORIES), as { req, iface, fn }, or
+ * { error } when the factory kind is unknown or the lookup key (fee, tick spacing, deployer) is missing.
+ */
+export function factoryLookup(fac, pool, { token0, token1, fee, tickSpacing }) {
+  switch (fac?.kind) {
+    case "univ3":
+      if (fee == null) return { error: "fee unreadable: no factory lookup key" };
+      return { req: ethCall(fac.address, IFACE.univ3Factory, "getPool", [token0, token1, fee]), iface: IFACE.univ3Factory, fn: "getPool" };
+    case "univ3_tickspacing":
+      if (tickSpacing == null) return { error: "tickSpacing unreadable: no factory lookup key" };
+      return { req: ethCall(fac.address, IFACE.tickSpacingFactory, "getPool", [token0, token1, tickSpacing]), iface: IFACE.tickSpacingFactory, fn: "getPool" };
+    case "algebra":
+      return { req: ethCall(fac.address, IFACE.algebraFactory, "poolByPair", [token0, token1]), iface: IFACE.algebraFactory, fn: "poolByPair" };
+    case "algebra_integral":
+      if (pool.customDeployer) {
+        if (!ethers.isAddress(pool.customDeployer)) return { error: `customDeployer ${pool.customDeployer} is not an address` };
+        return {
+          req: ethCall(fac.address, IFACE.algebraIntegralFactory, "customPoolByPair", [pool.customDeployer, token0, token1]),
+          iface: IFACE.algebraIntegralFactory, fn: "customPoolByPair",
+        };
+      }
+      return { req: ethCall(fac.address, IFACE.algebraIntegralFactory, "poolByPair", [token0, token1]), iface: IFACE.algebraIntegralFactory, fn: "poolByPair" };
+    default:
+      return { error: `unknown factory kind ${fac?.kind}` };
+  }
+}
+
+/**
  * Introspect a pool: tokens, decimals, fee, factory round-trip and the swap-callback it calls.
  * Returns { ok, reasons[], ...meta }. ok=false pools must never be whitelisted or traded.
  */
 export async function inspectPool(rpc, pool) {
   const reasons = [];
-  const [code, t0, t1, fee, fac] = await rpc.batch([
+  const [code, t0, t1, fee, fac, ts] = await rpc.batch([
     ["eth_getCode", [pool.address, "latest"]],
     ethCall(pool.address, IFACE.pool, "token0"),
     ethCall(pool.address, IFACE.pool, "token1"),
     ethCall(pool.address, IFACE.pool, "fee"),
     ethCall(pool.address, IFACE.pool, "factory"),
+    ethCall(pool.address, IFACE.pool, "tickSpacing"),
   ]);
   const codeHex = code?.ok ? code.result : "0x";
   if (!codeHex || codeHex.length <= 4) reasons.push("no bytecode");
@@ -229,6 +300,7 @@ export async function inspectPool(rpc, pool) {
   const token1 = decodeResult(IFACE.pool, "token1", t1)?.[0];
   const feeVal = decodeResult(IFACE.pool, "fee", fee)?.[0];
   const factory = decodeResult(IFACE.pool, "factory", fac)?.[0];
+  const tickSpacing = decodeResult(IFACE.pool, "tickSpacing", ts)?.[0];
   if (!token0 || !token1) reasons.push("token0/token1 unreadable");
 
   const sels = push4Selectors(codeHex);
@@ -243,12 +315,14 @@ export async function inspectPool(rpc, pool) {
   }
   let roundTrip = null;
   if (expectFactory && token0 && token1) {
-    const req = expectFactory.kind === "algebra"
-      ? ethCall(expectFactory.address, IFACE.algebraFactory, "poolByPair", [token0, token1])
-      : ethCall(expectFactory.address, IFACE.univ3Factory, "getPool", [token0, token1, feeVal ?? 0]);
-    const [r] = await rpc.batch([req]);
-    roundTrip = decodeResult(expectFactory.kind === "algebra" ? IFACE.algebraFactory : IFACE.univ3Factory, expectFactory.kind === "algebra" ? "poolByPair" : "getPool", r)?.[0] || null;
-    if (!roundTrip || roundTrip.toLowerCase() !== pool.address.toLowerCase()) reasons.push("factory round-trip does not return this pool");
+    const look = factoryLookup(expectFactory, pool, { token0, token1, fee: feeVal, tickSpacing });
+    if (look.error) {
+      reasons.push(`factory round-trip impossible: ${look.error}`);
+    } else {
+      const [r] = await rpc.batch([look.req]);
+      roundTrip = decodeResult(look.iface, look.fn, r)?.[0] || null;
+      if (!roundTrip || roundTrip.toLowerCase() !== pool.address.toLowerCase()) reasons.push("factory round-trip does not return this pool");
+    }
   }
   let dec0 = null;
   let dec1 = null;
@@ -267,6 +341,7 @@ export async function inspectPool(rpc, pool) {
     decimals0: dec0 == null ? null : Number(dec0),
     decimals1: dec1 == null ? null : Number(dec1),
     feePpm: feeVal == null ? null : Number(feeVal),
+    tickSpacing: tickSpacing == null ? null : Number(tickSpacing),
     factory: factory || null,
     callback: callbacks[0] || null,
     isAlgebra,
