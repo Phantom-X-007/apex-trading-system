@@ -51,6 +51,8 @@ CORE_TESTS = {
     "apex/app/data.py": ["tests/test_app_sentinel_hud.py"],
     "apex/data_catalog.py": ["tests/test_data_catalog.py"],
     "apex/replay_harness.py": ["tests/test_replay_harness.py"],
+    "apex/fund/portfolio_router.py": ["tests/test_portfolio_router.py"],
+    "apex/arb_router.py": ["tests/test_arb_router.py"],
 }
 
 

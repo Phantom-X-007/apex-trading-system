@@ -174,6 +174,8 @@ jobs:
             tests/test_installers.py \
             tests/test_telemetry_spine.py \
             tests/test_app_sentinel_hud.py \
+            tests/test_portfolio_router.py \
+            tests/test_arb_router.py \
             tests/test_fast_gate_coverage.py
 
   full-suite:
