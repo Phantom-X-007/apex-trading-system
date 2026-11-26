@@ -321,11 +321,15 @@ def foreign_fills_watermark(
     for f in fills:
         if not isinstance(f, Mapping):
             continue
-        t = int(_finite(f.get("time")) or 0)
-        if t < cutoff:
-            continue
-        if t > max_t:
-            max_t = t
+        tv = _finite(f.get("time"))
+        t = int(tv) if tv is not None else 0
+        if tv is not None:
+            if t < cutoff:
+                continue
+            if t > max_t:
+                max_t = t
+        # A fill whose time cannot be read cannot be placed before the cutoff: it is classified, not skipped (it was read as t=0 and
+        # dropped as old, so a foreign fill with a garbled time passed as clean). It never advances the watermark.
         cid = str(f.get("cloid") or "").strip().lower()
         if not cid:
             if flag_missing_cloid:
@@ -355,9 +359,13 @@ def filter_canonical_spot_pairs(
       - either spot or perp mid is missing/non-positive
       - |spot_mid / perp_mid - 1| > max_basis_abs (active depeg or unit mismatch)
 
-    Returns (accepted_pairs, rejected_reasons).
+    Returns (accepted_pairs, rejected_reasons). Raises ValueError on a non-finite or negative `max_basis_abs`
+    (a NaN cap would make every `basis > cap` False and accept every depegged pair).
     """
-    tokens = {str(t.get("name")): t for t in (spot_meta.get("tokens") or []) if isinstance(t, Mapping) and t.get("name")}
+    cap = _finite(max_basis_abs)
+    if cap is None or cap < 0:
+        raise ValueError(f"max_basis_abs must be finite and >= 0, got {max_basis_abs!r}")
+    tokens ={str(t.get("name")): t for t in (spot_meta.get("tokens") or []) if isinstance(t, Mapping) and t.get("name")}
     accepted: Dict[str, str] = {}
     rejected: Dict[str, str] = {}
     for perp, spot_tok in pairs.items():
@@ -374,8 +382,8 @@ def filter_canonical_spot_pairs(
             rejected[perp] = f"{spot_tok}: missing or non-positive mid (spot={sm}, perp={pm})"
             continue
         basis = abs(sm / pm - 1.0)
-        if basis > max_basis_abs:
-            rejected[perp] = f"{spot_tok}: basis depeg {basis:.2%} > {max_basis_abs:.2%} (spot={sm:g}, perp={pm:g})"
+        if basis > cap:
+            rejected[perp] = f"{spot_tok}: basis depeg {basis:.2%} > {cap:.2%} (spot={sm:g}, perp={pm:g})"
             continue
         accepted[perp] = spot_tok
     return accepted, rejected

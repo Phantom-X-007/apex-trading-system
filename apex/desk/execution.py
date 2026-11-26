@@ -773,7 +773,15 @@ class Executioner:
             if not px or not math.isfinite(px) or px <= 0:
                 plan.skipped[c] = "no price"
                 continue
-            tgt = w * equity / px
+            if _num(cur) is None or not math.isfinite(float(cur)):
+                plan.skipped[c] = f"position {cur!r} is not a finite number"
+                continue
+            # A zero target is a close whatever equity reads: 0 * NaN or 0 * inf is NaN, which made a FLATTEN on a bad equity read
+            # plan a NaN-sized opening order (blocked by the gate) instead of the reduce-only close.
+            tgt = 0.0 if w == 0 else w * equity / px
+            if not math.isfinite(tgt):
+                plan.skipped[c] = f"target size not finite (weight {w!r}, equity {equity!r}): no order"
+                continue
             closing = tgt == 0.0 and cur != 0.0
             if abs(tgt - cur) * px <= self.band * equity and not closing:   # <= so that "at target" is never an order
                 continue
