@@ -5,6 +5,11 @@
 /mev_bot/                                       @Phantom-X-007
 /.github/                                       @Phantom-X-007
 /apex/live/                                     @Phantom-X-007
+/apex/carry_exec/                               @Phantom-X-007
+/apex/execution/brokers.py                      @Phantom-X-007
+/apex/singleton.py                              @Phantom-X-007
+/apex/core_bridge.py                            @Phantom-X-007
+/rust/                                          @Phantom-X-007
 /apex/desk/execution.py                         @Phantom-X-007
 /apex/risk_guardrails.py                        @Phantom-X-007
 /apex/ratelimit.py                              @Phantom-X-007
