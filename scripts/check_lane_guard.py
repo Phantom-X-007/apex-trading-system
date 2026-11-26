@@ -50,6 +50,9 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "apex/execution/brokers.py",       # CCXT/MT5 order & protective stop execution
     "apex/singleton.py",               # OS process locks for mainnet/testnet/keepalive loops
     "apex/core_bridge.py",             # FFI bridge to rust/apex-core rounding & order kernels
+    "apex/version_guard.py",           # refuses to sign with an untested ccxt (mainnet signer)
+    "apex/compact.py",                 # rewrites recorded tape/outcome data in place
+    "requirements.lock",               # pinned dependency supply chain (moves with TESTED_CCXT)
     "apex/runner_names.py",
     "apex/app/server.py",
     "apex/app/controls.py",            # arms mainnet, sets cap_usd, writes HALT/FLATTEN
