@@ -1728,9 +1728,15 @@ def _omni_live_edge_extras(
             notes.append(f"grand_main_hl: stale ({gm_age:.1f}h > {LIMITS_OMNI.max_data_age_h}h), adds nothing")
         else:
             hl_snap = gm.get("hl_only_snapshot") or {}
-            t_w = hl_snap.get("latest_target_weights") if isinstance(hl_snap, dict) else None
+            # grand_main_live_shadow writes hl_only_snapshot.target_weights. The authored reader asked only for latest_target_weights, a key the
+            # producer never wrote, so the overlay never applied (found 2026-11-25). The old key is still read when the new one is absent.
+            t_w = None
+            if isinstance(hl_snap, dict):
+                t_w = hl_snap.get("target_weights")
+                if not isinstance(t_w, dict):
+                    t_w = hl_snap.get("latest_target_weights")
             if not isinstance(t_w, dict):
-                notes.append("grand_main_hl: hl_only_snapshot has no latest_target_weights, adds nothing")
+                notes.append("grand_main_hl: hl_only_snapshot has no target_weights, adds nothing")
             else:
                 clamp = {c: k for c, _n, _m, k in OMNI_GM_TILTS}
                 mult = {c: m for c, _n, m, _k in OMNI_GM_TILTS}
@@ -1751,6 +1757,8 @@ def _omni_live_edge_extras(
                     out[c] = out.get(c, 0.0) + max(-clamp[c], min(clamp[c], v))
                 if gm_added:
                     notes.append(f"grand_main_hl: {gm_added} Real-PC pillar tilts applied")
+                else:
+                    notes.append(f"grand_main_hl: none of {len(t_w)} sleeves names a tilted coin (PAXG, BTC, ETH, SOL), adds nothing")
     except Exception as e:
         notes.append(f"grand_main_hl: unavailable ({type(e).__name__}), adds nothing")
 
