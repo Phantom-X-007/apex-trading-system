@@ -40,26 +40,22 @@ pub fn price_decimals(sz_decimals: u32, kind: MarketKind) -> i32 {
     kind.max_decimals() - sz_decimals as i32
 }
 
-/// Digits before the point as Python's `str(price)` prints them ("0" for prices under 1). ccxt counts these to allow integer
-/// prices of more than five figures. Prices from 1e15 up print in exponent form in Python and are refused here.
-fn integer_digits(px: Dec) -> Result<u32, FixedError> {
-    let adj = px.adjusted();
-    if adj >= 15 {
+/// ccxt hyperliquid `price_to_precision` in the legacy float path's range.
+pub fn round_price_dec(px: Dec, sz_decimals: u32, kind: MarketKind) -> Result<Dec, FixedError> {
+    if px.mant > 0 && px.adjusted() >= 15 {
         return Err(FixedError::OutOfRange(px.to_string()));
     }
-    Ok(if adj < 0 { 1 } else { adj as u32 + 1 })
+    round_price_places(px, sz_decimals, kind)
 }
 
-/// ccxt hyperliquid `price_to_precision` on an exact decimal.
-pub fn round_price_dec(px: Dec, sz_decimals: u32, kind: MarketKind) -> Result<Dec, FixedError> {
+fn round_price_places(px: Dec, sz_decimals: u32, kind: MarketKind) -> Result<Dec, FixedError> {
     if px.mant <= 0 {
         return Err(FixedError::NotPositive);
     }
     if sz_decimals > 8 {
         return Err(FixedError::OutOfRange(format!("szDecimals {sz_decimals}")));
     }
-    let sig = SIG_FIGS.max(integer_digits(px)?) as i32;
-    let q = sig - px.adjusted() - 1; // decimal places that keep `sig` figures; never negative, as sig >= integer digits
+    let q = (SIG_FIGS as i32 - px.adjusted() - 1).max(0); // Keep all integer digits.
     let first = px.round_places(q);
     Ok(first.round_places(price_decimals(sz_decimals, kind)).normalized())
 }
@@ -81,6 +77,77 @@ pub fn round_size_dec(sz: Dec, sz_decimals: u32, reduce_only: bool) -> Result<De
 
 pub fn round_size(sz: f64, sz_decimals: u32, reduce_only: bool) -> Result<Qty, FixedError> {
     Qty::from_dec(round_size_dec(Dec::from_f64(sz)?, sz_decimals, reduce_only)?)
+}
+
+pub fn price_to_precision_str(px: &str, sz_decimals: u32, kind: MarketKind) -> Result<String, FixedError> {
+    Ok(round_price_places(Dec::parse(px)?, sz_decimals, kind)?.to_string())
+}
+
+pub fn amount_to_precision_str(sz: &str, sz_decimals: u32, reduce_only: bool) -> Result<String, FixedError> {
+    Ok(round_size_dec(Dec::parse(sz)?, sz_decimals, reduce_only)?.to_string())
+}
+
+/// Signed liquidation distance, rounded once to 28 significant digits, ties to even.
+pub fn margin_distance_sigma(mark: &str, liq: &str, sigma_1d: &str, is_short: bool) -> Result<String, FixedError> {
+    const PRECISION: usize = 28;
+    let (mark, liq, sigma) = (Dec::parse(mark)?, Dec::parse(liq)?, Dec::parse(sigma_1d)?);
+    if mark.mant <= 0 || liq.mant <= 0 || sigma.mant <= 0 {
+        return Err(FixedError::NotPositive);
+    }
+
+    // Align and subtract in decimal digits to preserve the full Dec exponent range.
+    let exponent = mark.exp.min(liq.exp);
+    let digits = |d: Dec| {
+        let mut digits = vec![0; (d.exp - exponent) as usize];
+        digits.extend(d.mant.to_string().bytes().rev().map(|digit| digit - b'0'));
+        digits
+    };
+    let (mut numerator, mut subtrahend) = (digits(liq), digits(mark));
+    let ordering = numerator.len().cmp(&subtrahend.len())
+        .then_with(|| numerator.iter().rev().cmp(subtrahend.iter().rev()));
+    if ordering.is_eq() {
+        return Ok("0".to_owned());
+    }
+    if ordering.is_lt() {
+        std::mem::swap(&mut numerator, &mut subtrahend);
+    }
+    subtrahend.resize(numerator.len(), 0);
+    let mut borrow = 0;
+    for (digit, rhs) in numerator.iter_mut().zip(subtrahend) {
+        let difference = *digit as i8 - rhs as i8 - borrow;
+        borrow = i8::from(difference < 0);
+        *digit = difference.rem_euclid(10) as u8;
+    }
+    numerator.truncate(numerator.iter().rposition(|&digit| digit != 0).unwrap() + 1);
+
+    // Leave at least one guard digit. Dividing by each mantissa avoids an overflowing product.
+    let target = PRECISION + 1 + mark.mant.to_string().len() + sigma.mant.to_string().len();
+    let shift = target.saturating_sub(numerator.len());
+    numerator.resize(numerator.len() + shift, 0);
+    numerator.rotate_right(shift);
+    let mut sticky = false;
+    for divisor in [mark.mant, sigma.mant] {
+        let mut remainder = 0;
+        for digit in numerator.iter_mut().rev() {
+            let partial = remainder * 10 + i128::from(*digit);
+            *digit = (partial / divisor) as u8;
+            remainder = partial % divisor;
+        }
+        sticky |= remainder != 0;
+    }
+    numerator.truncate(numerator.iter().rposition(|&digit| digit != 0).unwrap() + 1);
+    let discarded = numerator.len() - PRECISION;
+    let mut mantissa = numerator[discarded..].iter().rev().fold(0, |n, &digit| n * 10 + i128::from(digit));
+    let guard = numerator[discarded - 1];
+    sticky |= numerator[..discarded - 1].iter().any(|&digit| digit != 0);
+    if guard > 5 || (guard == 5 && (sticky || mantissa % 2 != 0)) {
+        mantissa += 1;
+    }
+    if ordering.is_lt() == is_short {
+        mantissa = -mantissa;
+    }
+    let exp = exponent - mark.exp - sigma.exp + discarded as i32 - shift as i32;
+    Ok(Dec::new(mantissa, exp).to_string())
 }
 
 fn lot_units(sz_decimals: u32) -> i64 {

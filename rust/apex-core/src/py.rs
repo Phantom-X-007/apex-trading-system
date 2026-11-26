@@ -64,6 +64,24 @@ fn amount_to_precision(sz: f64, sz_decimals: u32, reduce_only: bool) -> PyResult
 }
 
 #[pyfunction]
+#[pyo3(signature = (px, sz_decimals, spot=false))]
+fn price_to_precision_str(px: &str, sz_decimals: u32, spot: bool) -> PyResult<String> {
+    val(hl::price_to_precision_str(px, sz_decimals, kind(spot)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (sz, sz_decimals, reduce_only=false))]
+fn amount_to_precision_str(sz: &str, sz_decimals: u32, reduce_only: bool) -> PyResult<String> {
+    val(hl::amount_to_precision_str(sz, sz_decimals, reduce_only))
+}
+
+#[pyfunction]
+#[pyo3(signature = (mark, liq, sigma_1d, is_short=true))]
+fn margin_distance_sigma(mark: &str, liq: &str, sigma_1d: &str, is_short: bool) -> PyResult<String> {
+    val(hl::margin_distance_sigma(mark, liq, sigma_1d, is_short))
+}
+
+#[pyfunction]
 fn reduce_only_size(want: &str, position: &str, sz_decimals: u32) -> PyResult<String> {
     let w = val(crate::fixed::Qty::parse(want))?;
     let p = val(crate::fixed::Qty::parse(position))?;
@@ -206,6 +224,9 @@ fn apex_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(price_to_precision, m)?)?;
     m.add_function(wrap_pyfunction!(amount_to_precision, m)?)?;
+    m.add_function(wrap_pyfunction!(price_to_precision_str, m)?)?;
+    m.add_function(wrap_pyfunction!(amount_to_precision_str, m)?)?;
+    m.add_function(wrap_pyfunction!(margin_distance_sigma, m)?)?;
     m.add_function(wrap_pyfunction!(reduce_only_size, m)?)?;
     m.add_function(wrap_pyfunction!(valid_price, m)?)?;
     m.add_function(wrap_pyfunction!(valid_size, m)?)?;

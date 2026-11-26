@@ -41,6 +41,75 @@ def day():
 
 
 # ------------------------------------------------------------------------------------------------ rounding
+@pytest.fixture(params=["fallback", "rust"])
+def decimal_oracle(request, monkeypatch):
+    if request.param == "rust" and not hasattr(CB._core, "margin_distance_sigma"):
+        pytest.skip("apex_core decimal oracle is not built here")
+    monkeypatch.setenv(CB.SWITCH, "1" if request.param == "rust" else "0")
+    return CB
+
+
+def test_decimal_rounding(decimal_oracle):
+    price = decimal_oracle.price_to_precision_str
+    amount = decimal_oracle.amount_to_precision_str
+    assert price("0.1", 0) == "0.1"
+    assert price("12345.6", 0) == "12346"
+    assert price("99999.5", 0) == "100000"
+    assert price("99999.499999999999999999", 0) == "99999"
+    assert price("0.0123449", 1) == "0.01235"
+    assert price("1.23456e-4", 0, spot=True) == "0.00012346"
+    assert price("1234567890123456.4", 0) == "1234567890123456"
+    assert amount("0.2", 8) == "0.2"
+    assert amount("0.124999999999999999", 2) == "0.12"
+    assert amount("0.125", 2) == "0.13"
+    assert amount("0.125", 2, reduce_only=True) == "0.12"
+    assert amount("-0.129", 2, reduce_only=True) == "-0.12"
+    assert amount("-0.000", 8) == "0"
+
+
+def test_signed_decimal_margin_distance(decimal_oracle):
+    distance = decimal_oracle.margin_distance_sigma
+    assert distance("0.1", "0.2", "0.2") == "5"
+    assert distance("0.1", "0.2", "0.2", is_short=False) == "-5"
+    assert distance("0.2", "0.1", "0.2") == "-2.5"
+    assert distance("0.2", "0.2", "0.1") == "0"
+    assert distance("3", "4", "1") == "0.3333333333333333333333333333"
+    assert distance("1", "1.00000000000000000000000000000000001", "2") == "0." + "0" * 35 + "5"
+    assert distance("1", "1e-400", "1e400") == "-0." + "0" * 399 + "1"
+    assert distance("1", "2.2345678901234567890123456785", "1") == "1.234567890123456789012345678"
+    assert distance("1", "2.23456789012345678901234567851", "1") == "1.234567890123456789012345679"
+
+
+@rust
+def test_margin_oracle_matches_decimal_over_wide_exponents(monkeypatch):
+    if not hasattr(CB._core, "margin_distance_sigma"):
+        pytest.skip("apex_core decimal oracle is not built here")
+    rng = random.Random(5)
+    monkeypatch.setenv(CB.SWITCH, "0")
+    for _ in range(400):
+        args = tuple(f"{rng.randrange(1, 10**36)}e{rng.randint(-400, 400)}" for _ in range(3))
+        assert CB.margin_distance_sigma(*args) == CB._core.margin_distance_sigma(*args), args
+
+
+@pytest.mark.parametrize("bad", ["", "NaN", "Inf", "-Infinity", "1_0", "１", "1e401", "1e-401", "9" * 37])
+def test_decimal_oracle_rejects_invalid_inputs(decimal_oracle, bad):
+    with pytest.raises(ValueError):
+        decimal_oracle.price_to_precision_str(bad, 0)
+    with pytest.raises(ValueError):
+        decimal_oracle.amount_to_precision_str(bad, 0)
+    with pytest.raises(ValueError):
+        decimal_oracle.margin_distance_sigma("1", "2", bad)
+
+
+@pytest.mark.parametrize("bad", ["0", "-0", "-1"])
+def test_decimal_oracle_requires_positive_telemetry(decimal_oracle, bad):
+    with pytest.raises(ValueError):
+        decimal_oracle.price_to_precision_str(bad, 0)
+    for args in [(bad, "1", "1"), ("1", bad, "1"), ("1", "1", bad)]:
+        with pytest.raises(ValueError):
+            decimal_oracle.margin_distance_sigma(*args)
+
+
 def _ccxt_exchange(szd: int, spot: bool):
     ccxt = pytest.importorskip("ccxt")
     ex = ccxt.hyperliquid()
