@@ -790,7 +790,8 @@ class Executioner:
                 plan.skipped[c] = NOT_OPENABLE
             else:
                 self._open(plan, d, c, tgt - cur, px, equity, "add")
-        plan.orders.sort(key=lambda o: not o.reduce_only)     # reductions first
+        first = getattr(self.venue, "first_open", None)      # mainnet's spot leg: the hedge short opens before the rest can take its margin
+        plan.orders.sort(key=lambda o: (not o.reduce_only, o.coin != first))     # reductions first
         return plan
 
     def _open(self, plan: Plan, d: RiskDecision, c: str, dq: float, px: float, equity: float, leg: str):

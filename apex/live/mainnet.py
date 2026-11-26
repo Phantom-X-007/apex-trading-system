@@ -6,7 +6,8 @@ What it is
     starts at DEFAULT_CAP_USD ($5,000, owner 2026-11-16). Raising it is the owner's decision in the app, up to HARD_CAP_USD ($250,000,
     owner 2026-11-24); above that it needs a code change. A cap change disarms.
   - shares: dynamic.mainnet_shares(): never above what the owner approved. A cut applies at once; an increase waits for the owner.
-  - hedge: off. A plain account cannot use spot HYPE as perp margin, so the HYPE spot-and-short sleeve stays on paper and testnet.
+  - hedge: off by default. The HYPE spot-and-short sleeve (MainnetSpot, docs/design/mainnet_spot_leg.md) runs only on a unified account,
+    with oms_switches.MAINNET_SPOT_HEDGE on and a hedge_share in config.json: spot bought first, the short never past the spot held.
   Its own limits: a 10 % drawdown from peak or a 3 % day flattens the book and holds it flat until the owner resets risk.json (owner,
   2026-11-16). Both are checked on the capped book and on the account's own value (limit_equity), so a withdrawal reads as a loss:
   reset risk.json after moving money out. The venue refuses any order that would take real margin use past MARGIN_MAX.
@@ -39,6 +40,7 @@ import os
 import secrets
 import shutil
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -92,6 +94,22 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             # never moves a stop away from the price; arm_signed (Y07) counts only an ARMED that arm() wrote as armed.
             "info_retry": False, "flatten_keeps_stops": False, "exch_stop_trail": False, "arm_signed": False}
 SWITCHES = ("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed")
+# The HYPE spot leg (docs/design/mainnet_spot_leg.md). config.json hedge_share is the owner's share of the book for it, set by hand (never by
+# set_config); spot HYPE is not collateral on a unified account, so each buy leaves the account at most HEDGE_BUILD_MARGIN margin use after its
+# short, 30 points under MARGIN_MAX for the rest of the book and a rally against the short. One buy a pass is at most one sweep (SLICE_USD).
+HEDGE_SHARE_MAX = 0.5
+HEDGE_BUILD_MARGIN = 0.50
+HEDGE_BUY_MAX_USD = hx.SLICE_USD
+HEDGE_FILE = "hedge.json"                        # in the book's folder: "outside", the spot HYPE the account held before the sleeve first ran
+
+
+def hedge_share(cfg: Mapping) -> float:
+    """The sleeve's share of the book: config hedge_share when it is a number in (0, HEDGE_SHARE_MAX], otherwise 0 (which unwinds it)."""
+    v = cfg.get("hedge_share")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return 0.0
+    v = float(v)
+    return v if math.isfinite(v) and 0.0 < v <= HEDGE_SHARE_MAX else 0.0
 # Builder markets (commodities, indices, FX on the xyz dex; owner, 2026-11-17: "should be in the pilot if it checks out"). Checked that day
 # against mainnet (trading.builder_check): all ten the stack holds are listed, quoted in USDC, with $63k to $6.8M resting within 0.5 % for
 # legs of $57 to $290, and the installed ccxt lists them. They are traded only
@@ -631,10 +649,11 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         except (TypeError, ValueError):
             pass
     out = {"equity": equity, "margin_used": used, "positions": pos, "liq": liq, "mode": mode, "spot_usdc": usdc,
+           "spot_hype": sum(float(b.get("total") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == hx.HEDGE_COIN),
            "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
     if partial:
         if "spot" in unread:
-            out["spot_usdc"] = None                  # not read is not $0
+            out["spot_usdc"] = out["spot_hype"] = None      # not read is not $0
         out["unread"] = unread
     return out
 
@@ -945,7 +964,8 @@ def no_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
 
 
 MAINNET_RUNNERS = ("stack_combo", "stack", "stack_core")
-# The stack runners never hedge on mainnet: the plain account holds no HYPE spot, and a hedge short opened there would be a naked short.
+# stack_exec's own hedge (hedge=True: one times equity, sized by a portfolio-margin model) never runs on mainnet: against NoSpot it would short
+# the perp with no spot behind it. The mainnet sleeve is MainnetSpot, given to stack_exec.run as hedge_share (sleeve_kwargs).
 
 
 def run_kwargs(cfg: dict, preview: bool = False) -> dict:
@@ -974,7 +994,12 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
     from ..desk.risk import RiskLimits
     limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
     return dict(targets_path=se.TARGETS_N, extras=extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
-                net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
+                net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=False, max_dd=cfg["max_dd"], max_day=cfg["max_day"])
+
+
+def sleeve_kwargs(cfg: Mapping, spot) -> dict:
+    """stack_exec.run's hedge_share when the pass's spot leg is the real one, {} otherwise (the default: nothing changes)."""
+    return {"hedge_share": hedge_share(cfg)} if isinstance(spot, MainnetSpot) else {}
 
 
 def _dry_exchange(factory: Optional[Callable] = None):
@@ -1066,7 +1091,11 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     _record_only(ex, sent)
     # Builder markets as a unified account would trade them; any other mode skips every builder market, as the live pass does.
     venue = _dry_venue_class()(ex, cfg.get("address") or "", eq, post, builder_markets(UNIFIED, cfg), equity=eq)
-    rec = se.run(state=tmp, now=now, force=True, built=(venue, NoSpot(tmp)), **run_kwargs(cfg, preview=preview))
+    share = hedge_share(cfg) if spot_on() else None    # the spot leg as a unified account runs it, on paper spot in the dry folder
+    if share is not None:
+        venue.first_open = hx.HEDGE_COIN
+    rec = se.run(state=tmp, now=now, force=True, built=(venue, NoSpot(tmp) if share is None else _DrySpot(tmp, eq)),
+                 **run_kwargs(cfg, preview=preview), **({} if share is None else {"hedge_share": share}))
     orders = rec.get("orders") or []
     builder = sorted(c for c, why in (rec.get("skipped") or {}).items() if ":" in c and "not listed" in str(why))
     small = [o["coin"] for o in orders if abs(float(o.get("qty", 0)) * float(o.get("mid", 0))) < MIN_ORDER_USD]
@@ -1083,7 +1112,7 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
         stops = {"on": xs.switched_on(cfg), "error": str(e), "stops": []}
     # Green only with orders to send and none held back at submit: under HALT, or with most openings over the margin ceiling, an
     # empty or cut first pass used to pass (review of lane E1).
-    ok = (rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + 1e-6 and not preview
+    ok = (rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + (share or 0.0) + 1e-6 and not preview
           and len(orders) >= 1 and not venue.held_back)
     notes = (rec.get("notes") or [])[-5:]
     if HALT.exists():
@@ -1093,7 +1122,8 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     out = {"ran": now.isoformat(timespec="seconds"), "ok": bool(ok), "preview": preview, "equity": eq, "cap_usd": float(cfg["cap_usd"]), "status": rec.get("status"), "orders": len(orders), "gross": round(gross, 3),
            "path": "the live venue, orders recorded and none sent", "sent": len(sent), "failed": rec.get("failed", 0), "held_back": sorted(set(venue.held_back)),
            "under_min": small, "builder_skipped": builder, "builder_traded": sorted({o["coin"] for o in orders if ":" in o["coin"]}), "margin_use_model": last.get("margin_use"), "notes": notes, "exch_stops": stops,
-           "legs": sorted(({"coin": o["coin"], "side": int(o["side"]), "usd": round(float(o["qty"]) * float(o["mid"]), 2)} for o in orders), key=lambda r: -r["usd"])}
+           "legs": sorted(({"coin": o["coin"], "side": int(o["side"]), "usd": round(float(o["qty"]) * float(o["mid"]), 2)} for o in orders), key=lambda r: -r["usd"]),
+           **({} if share is None else {"spot_leg": {"share": share, "spot_orders": rec.get("spot_orders") or [], "hedge": rec.get("hedge")}})}
     _save(DRY, out)
     return out
 
@@ -1245,6 +1275,10 @@ class MainnetVenue(Venue):
     name = "hyperliquid-mainnet"
     min_order_usd = MIN_ORDER_USD
     dry = False                                      # the dry run's subclass: no ARMED needed, no id recorded, the exchange records only
+    hedge = None                                     # MainnetSpot when the sleeve runs: its HYPE is valued in the book (account) and checked at submit
+    first_open = None                                # set with it to the hedge coin: the short is the first opening of a pass (Executioner.plan)
+    _acct: Optional[dict] = None                     # the last account_read, which the spot leg reads its balances from (one snapshot)
+    _hype_sent = 0.0                                 # HYPE perp filled since that read, so the naked-short check sees this pass's own fills
 
     def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post, builder: Optional[set] = None,
                  modes: Optional[Dict[str, dict]] = None):
@@ -1400,6 +1434,9 @@ class MainnetVenue(Venue):
 
     def real_account(self) -> Tuple[float, Dict[str, float], float]:
         a = account_read(self.address, self._post)
+        self._acct, self._hype_sent = a, 0.0
+        if self.hedge is not None:                   # a fresh read is the spot leg's truth again (after a trade it may have held a lower bound)
+            self.hedge.read_again()
         self.unread = list(a.get("unread") or [])    # oms_switches.PARTIAL_ACCOUNT_READ; always [] with it off
         try:                                         # the liquidation watch's picture, read by the owner notices and the app; never fails the read
             _save(LIQ_FILE, {"at": pd.Timestamp.now(tz="UTC").isoformat(), "liq": a.get("liq") or {}, "near": liq_near(a.get("liq") or {})})
@@ -1412,13 +1449,31 @@ class MainnetVenue(Venue):
 
     def account(self):
         eq, pos, _ = self.real_account()
-        return min(eq, self.cap), pos
+        return min(eq + self._hedge_value(), self.cap), pos
 
     def limit_equity(self) -> float:
         """The account's own value, not capped: hl_core_exec._account_halt checks the drawdown and day limits on it as well as on the
         capped book, so a loss in money above the cap is seen (review, 2026-11-18). A withdrawal reads as a loss too: after moving
-        money out, reset state/mainnet/book/risk.json."""
-        return self.real_account()[0]
+        money out, reset state/mainnet/book/risk.json. The spot leg's HYPE is in it: a buy turns USDC into HYPE, not into a loss."""
+        return self.real_account()[0] + self._hedge_value(strict=True)
+
+    def _hedge_value(self, strict: bool = False) -> float:
+        """The spot leg's HYPE at the HYPE mid (0 with no leg). With HYPE held and no price: 0, or raises when strict, so the account's own
+        limit check is skipped rather than tripped by a value read low (design note section 6)."""
+        q = self.hedge.holding() if self.hedge is not None else 0.0
+        px = self.mids().get(hx.HEDGE_COIN) if q > 0 else None
+        if q > 0 and not px and strict:
+            raise ValueError("no HYPE price to value the spot leg")
+        return q * float(px) if q > 0 and px else 0.0
+
+    def _naked(self, o: Order) -> str:
+        """Why this HYPE perp sell would take the short past the spot leg's HYPE plus the carry book's own MAX_COIN, "" when it would not
+        (invariant I1: a backstop; hl_core_exec.perp_targets already sizes the short to the spot held)."""
+        spot, px = self.hedge.holding(), float(o.mid)
+        short = max(0.0, float(o.qty) - float(self._held.get(o.coin, 0.0)) - self._hype_sent)
+        book = min(float((self._acct or {}).get("equity") or 0.0) + spot * px, self.cap)
+        room = spot + MAX_COIN * book / px
+        return "" if short <= room * (1 + 1e-6) else f"naked short refused: {o.coin} short {short:.4f} past spot {spot:.4f} plus the {MAX_COIN:.0%} coin cap"
 
     def recent_fills(self, since_ms: int) -> list:
         """The account's fills since since_ms, as the exchange lists them (public read). Raises when they cannot be read."""
@@ -1513,6 +1568,9 @@ class MainnetVenue(Venue):
             if not o.reduce_only:
                 if o.coin not in self.openable():
                     return Fill(o.coin, False, error=NOT_OPENABLE + " (isolated-only, delisted or inactive)")
+                naked = self._naked(o) if self.hedge is not None and o.coin == hx.HEDGE_COIN and o.side < 0 else ""
+                if naked:
+                    return Fill(o.coin, False, error=naked)
                 if not sw.MARGIN_INCLUDE_ORDER:
                     use = self.margin_use()
                     if not math.isfinite(use) or use < 0 or use > MARGIN_MAX:
@@ -1560,6 +1618,8 @@ class MainnetVenue(Venue):
             ok = all(math.isfinite(float(v)) and float(v) > 0 for v in (filled, avg))
         except (TypeError, ValueError):
             ok = False
+        if ok and o.coin == hx.HEDGE_COIN:
+            self._hype_sent += o.side * float(filled)
         return Fill(o.coin, True, float(filled), float(avg)) if ok else Fill(o.coin, False, error="unconfirmed fill: reconcile before retry")
 
 
@@ -1633,7 +1693,141 @@ def _builder_off(coin: str, e: Exception) -> None:
 
 
 class NoSpot(hx.PaperSpot):
-    """The hedge is off on mainnet: a spot leg that holds nothing and is never asked to trade."""
+    """No spot leg (the default): holds nothing and trades nothing. Until 2026-11-26 it inherited PaperSpot's paper trade, so a "hedge": true
+    set by hand in config.json would have shorted the real perp against paper spot (design note, invariant I6)."""
+
+    def holding(self) -> float:
+        return 0.0
+
+    def free_cash(self) -> float:
+        return 0.0
+
+    def net_value(self, px: float) -> float:
+        return 0.0
+
+    def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
+        return False, "no spot leg on this account"
+
+
+class MainnetSpot:
+    """The HYPE spot leg on mainnet (docs/design/mainnet_spot_leg.md), sent on the venue's own exchange object behind its signer and guards.
+    Its spot is the account's spot HYPE above "outside" (the balance when the sleeve first ran, kept in HEDGE_FILE: the owner's own, never
+    valued, shorted against or sold), from the venue's last account read, so equity and spot are one snapshot. hl_core_exec.cycle trades it:
+    the missing spot first, the short up to the spot held, a sale only once the short allows it. Its value is in the venue's equity
+    (MainnetVenue.account), so net_value is 0."""
+    nets_hedge = True                                # hl_core_exec.cycle: HYPE's coin cap and gross are judged net of this spot
+
+    def __init__(self, venue: "MainnetVenue", state: Path = BOOK):
+        self.venue, self.path = venue, Path(state) / HEDGE_FILE
+        self._outside: Optional[float] = None
+        self._floor: Optional[float] = None          # after a trade, until a new read: the least the leg can hold (failure mode F5)
+        venue.hedge, venue.first_open = self, hx.HEDGE_COIN
+
+    def read_again(self) -> None:
+        self._floor = None
+
+    def _acct(self) -> dict:
+        if self.venue._acct is None:
+            self.venue.real_account()
+        return self.venue._acct
+
+    def holding(self) -> float:
+        if self._floor is not None:                  # traded since the last read: read again, and keep the lower bound if that fails
+            try:
+                self.venue.real_account()
+            except Exception:                        # requests and ccxt raise many types
+                return self._floor
+        total = float(self._acct()["spot_hype"])     # None (not read) raises: no spot leg is sized on a balance nobody read
+        if self._outside is None:
+            rec = _load(self.path)
+            v = rec.get("outside")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or v < 0:
+                rec = {"outside": total, "at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
+                _save(self.path, rec)
+            self._outside = float(rec["outside"])
+        return max(0.0, float(Decimal(str(total)) - Decimal(str(self._outside))))     # exact in the venue's decimals, so a whole sale leaves no dust
+
+    def free_cash(self) -> float:
+        """USDC a buy may spend: free USDC, at most HEDGE_BUY_MAX_USD, and no more than leaves margin use at HEDGE_BUILD_MARGIN of spot USDC
+        once its short is on at the account's HYPE leverage (1x when unread: the most margin, the smallest buy). Design note section 2."""
+        a = self._acct()
+        u, used = float(a.get("spot_usdc") or 0.0), float(a.get("margin_used") or 0.0)
+        lev = max(1.0, float(self.venue.leverage(hx.HEDGE_COIN)))
+        room = (HEDGE_BUILD_MARGIN * u - used) / (HEDGE_BUILD_MARGIN + 1.0 / lev)
+        return max(0.0, min(room, u - used, HEDGE_BUY_MAX_USD))
+
+    def net_value(self, px: float) -> float:
+        return 0.0
+
+    def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
+        """One IOC spot order. A buy is new risk: refused under HALT, close-only or a partial read, priced from a mid read now and held to
+        the price band around the decision's. A sale is a reduction: never more than the leg holds, and it goes under HALT. Lookup first: an
+        id already in SENT is never sent again. The order's in-flight record is on disk before it goes."""
+        from .reconcile import sent_ids
+        v, sym, recorded = self.venue, hx.SPOT_SYMBOL, False
+        try:
+            require_mainnet(v.ex)
+            if not armed():
+                return False, "not armed"
+            held = self.holding()
+            if side > 0:
+                if HALT.exists() or v.close_only or getattr(v, "unread", None):
+                    return False, "reductions only: no spot buy under HALT, close-only or a partial account read"
+                v.refresh()
+                fresh = v.mids().get(hx.HEDGE_COIN)
+                band = price_band_breach(px, sent_price(v.ex, sym, fresh, side)) if fresh else "stale: no new HYPE mid for the spot buy"
+                if band:
+                    return False, band
+                px = float(fresh)
+            amount = float(v.ex.amount_to_precision(sym, qty if side > 0 else min(qty, held)))
+            if amount <= 0 or (side > 0 and amount * px < MIN_ORDER_USD):
+                return False, "below venue minimum 10" if amount > 0 else "quantity rounds to zero"
+            cid = order_cloid(cloid)
+            if cid.lower() in sent_ids(SENT):
+                return False, f"already sent under {cid}: reconcile before retry"
+            self._floor = max(0.0, float(Decimal(str(held)) - Decimal(str(amount if side < 0 else 0.0))))
+            try:
+                record_sent(cid, order={"coin": sym, "side": side, "qty": amount, "pass": getattr(v, "pass_id", None)})
+                recorded = True
+            except OSError:                          # as MainnetVenue.submit: a buy is refused, a sale (a reduction) still goes
+                if side > 0:
+                    raise
+            r = v.ex.create_order(sym, "market", "buy" if side > 0 else "sell", amount, float(v.ex.price_to_precision(sym, px)),
+                                  {"clientOrderId": cid, "slippage": MAX_SLIPPAGE})
+        except Exception as e:                       # ccxt raises many types; a failed spot order must not stop the cycle's checks
+            if recorded and refused_by_exchange(e):
+                inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
+            return False, f"{type(e).__name__}: {str(e)[:200]}"
+        if recorded:
+            inflight.record_close(SENT, cid, inflight.outcome_of(r))
+        try:
+            ok = all(math.isfinite(float(r.get(k))) and float(r.get(k)) > 0 for k in ("filled", "average"))
+        except (TypeError, ValueError, AttributeError):
+            ok = False
+        return (True, "") if ok else (False, "unconfirmed fill: reconcile before retry")
+
+
+class _DrySpot(hx.PaperSpot):
+    """The dry run's spot leg: paper fills in the dry folder, a buy sized as MainnetSpot sizes a flat account's first one (1x leverage)."""
+    nets_hedge = True
+
+    def __init__(self, state: Path, equity: float):
+        super().__init__(state, cost_bp=7.0)         # HL spot taker, base tier (GROUND_TRUTH 1.1)
+        self.budget = min(HEDGE_BUY_MAX_USD, HEDGE_BUILD_MARGIN * float(equity) / (HEDGE_BUILD_MARGIN + 1.0))
+
+    def free_cash(self) -> float:
+        return self.budget
+
+
+def spot_on() -> bool:
+    """oms_switches.MAINNET_SPOT_HEDGE, which the owner adds to that file (absent: off)."""
+    from . import oms_switches as sw
+    return getattr(sw, "MAINNET_SPOT_HEDGE", False) is True
+
+
+def spot_leg(venue, mode: Optional[str], state: Path = BOOK):
+    """The pass's spot leg: MainnetSpot with the switch on and a unified account (design note section 1), NoSpot otherwise, as before."""
+    return MainnetSpot(venue, state) if spot_on() and mode == UNIFIED else NoSpot(state)
 
 
 def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None) -> dict:
@@ -1820,11 +2014,12 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
             _tell_once("locked", "", "")
             transfer_delta = _adjust_risk_for_transfers(venue, cfg, now)
+            spot = spot_leg(venue, (r.get("account") or {}).get("mode"))      # NoSpot unless the owner's switch is on (design note)
             if foreign_reduce:
                 out = se.run(state=BOOK, now=now, limits_only=False, force=True, only_reduce_target=True,
-                             built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+                             built=(venue, spot), **run_kwargs(cfg), **sleeve_kwargs(cfg, spot))
             else:
-                out = se.run(state=BOOK, now=now, limits_only=lo, built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+                out = se.run(state=BOOK, now=now, limits_only=lo, built=(venue, spot), **run_kwargs(cfg), **sleeve_kwargs(cfg, spot))
     except se.Locked as e:                           # main() takes the lock over at start-up, so this is another process in this folder
         _tell_once("locked", "held", f"APEX MAINNET: the pass could not take state/mainnet/.lock ({str(e)[:120]}): no limit check runs while it "
                    "is held. Check that no second mainnet process runs, then restart the loop (it takes the lock over at start-up).")
@@ -2333,6 +2528,9 @@ def _tell_owner(out: dict) -> None:
                                               if out.get("status") == "error" else ""))[:200],
             # the liquidation watch: legs within LIQ_WARN of the exchange's liquidation price, by name (alert only; nothing is traded on it)
             "liq": ", ".join(c.split(" ")[0] for c in (_load(LIQ_FILE).get("near") or [])),
+            # the spot leg (design note): a short past its spot, or one leg filled and the other not by HEDGE_GAP_ALERT of equity or more
+            "hedge": ("naked" if (out.get("hedge") or {}).get("state") == "naked" else
+                      "gap" if out.get("hedge") and abs(out.get("hedge_gap") or 0.0) >= hx.HEDGE_GAP_ALERT else ""),
         }
         msgs = {
             "trip": lambda v: f"APEX MAINNET: a limit tripped ({v}). The loop is flattening the book and holds it flat until you reset state/mainnet/book/risk.json.",
@@ -2345,6 +2543,9 @@ def _tell_owner(out: dict) -> None:
                                  f"opening order(s) were held back: the account's real margin use would pass {MARGIN_MAX:.0%}. The book is smaller than planned; "
                                  "each full pass tries again. Nothing to do unless it lasts."),
             "error": lambda v: f"APEX MAINNET: the last pass did not complete ({v}); it may have stopped after some orders went: check the account. It is tried again at the next pass.",
+            "hedge": lambda v: ("APEX MAINNET: the HYPE hedge short is larger than its spot (a naked short). The next pass cuts it to the spot; check the account."
+                                if v == "naked" else "APEX mainnet: the HYPE spot and its short differ by 1% of equity or more (one leg filled, the other not "
+                                "yet). The next full pass evens them; the spot is never left short. Nothing to do unless it lasts."),
         }
         changed = False
         for k, v in now_.items():

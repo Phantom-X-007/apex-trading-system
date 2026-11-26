@@ -1163,12 +1163,35 @@ def _carry_kw(fn: Callable, equity: Callable[[], float], state: Path) -> dict:
     return {"equity": eq, "book": state}
 
 
+HEDGE_DUE_FRAC = 0.10          # mainnet's spot leg: a full pass is due when its spot is this far from its target (design note section 3)
+
+
+def hedge_due(venue, spot, px: float, share: float, max_coin: float) -> str:
+    """Mainnet's spot leg: why a full pass is due now, "" when it is in hand. Its spot more than HEDGE_DUE_FRAC from its target with a buy
+    affordable (a build over several passes, a new share) or above it (an unwind), or HYPE net of its spot past the coin cap (the short
+    taken by an exchange stop, a leg that did not fill): without this it waited for the day's scheduled pass."""
+    eq, pos = venue.account()
+    if not px or eq <= 0:
+        return ""
+    s, want = spot.holding(), share * eq / px
+    band = max(hx.BAND * eq, hx.MIN_NOTIONAL)
+    off = (s - want) * px
+    net = (s + pos.get(hx.HEDGE_COIN, 0.0)) * px / eq
+    if off > max(HEDGE_DUE_FRAC * want * px, band) or (-off > max(HEDGE_DUE_FRAC * want * px, band) and spot.free_cash() > band):
+        return f"spot leg: {s:.4f} HYPE held against a target of {want:.4f}"
+    return f"spot leg: HYPE {net:+.1%} net of its spot, past the {max_coin:.0%} coin cap" if abs(net) > max_coin + hx.BAND else ""
+
+
 def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False, limits_only: bool = False, built=None, targets_path: Path = hx.TARGETS, loader: Callable = x.load,
         extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None,
         cut_order: Tuple[str, ...] = ("fade", "extra", "carry"), rates: Optional[Dict[str, float]] = None,
         concentrate_equity: Union[None, float, str] = None, carry_scale: Optional[Callable] = None, hedge: bool = True,
-        max_dd: Optional[float] = None, max_day: Optional[float] = None, only_reduce_target: bool = False) -> dict:
+        max_dd: Optional[float] = None, max_day: Optional[float] = None, only_reduce_target: bool = False,
+        hedge_share: Optional[float] = None) -> dict:
     """hedge: False drops the HYPE spot-and-short hedge (the mainnet pilot, whose plain account cannot use spot HYPE as perp margin; section 78).
+    hedge_share: mainnet's spot leg (docs/design/mainnet_spot_leg.md). That share of the book is held as spot HYPE and shorted, whatever the
+    targets file says, in every pass but a flatten. The portfolio-margin model (margin_use, fit_margin) is not that account's: it is skipped,
+    and the venue's own margin ceiling on the real account governs. None: as before.
     max_dd, max_day: this book's own limits instead of the stack runners' MAX_DD and MAX_DAY_LOSS (the mainnet pilot's 10 % and 3 %).
     carry_scale: stack_dyn only. A function of the hour giving (multiplier, note) for the netted carry-and-unlock leg (HL_EDGE section 77).
     limits_only: act on a limit or a large move and leave trading alone, as in hl_core_exec. It runs before the hour's scoring, which can be slow.
@@ -1189,7 +1212,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     trigger, px = hx.watch(venue, spot, state, now, max_dd, max_day)
     stuck = sorted(c for c in venue.account()[1] if not venue.mids().get(c))      # a position with no price cannot be closed or valued
     modes = margin_modes()
-    held_use = held_margin_use(venue, spot, px, modes)
+    held_use = held_margin_use(venue, spot, px, modes) if hedge_share is None else 0.0
     hx._save(state / "last_watch.json", {"ran": now.isoformat(), "no_price": stuck, "margin_use": round(held_use, 3) if held_use != float("inf") else None})
     refresh_lock()
     if trigger and not trigger.startswith(hx.MOVE_PREFIX):  # a tripped limit (drawdown, day loss, the account's own) or an operator FLATTEN: flat
@@ -1275,6 +1298,11 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         fault.append(f"funding emergency: {type(e).__name__}: {str(e)[:160]}")
     if hot and not trigger:
         trigger = f"{EMERGENCY_PREFIX} {','.join(hot)}"
+    if hedge_share is not None and not trigger and not limits_only and base is not None and px:
+        try:
+            trigger = hedge_due(venue, spot, px, float(hedge_share), limits.max_coin) or None
+        except Exception as e:                              # unread: the schedule decides, as before
+            extra_notes = extra_notes + [f"spot leg not checked: {type(e).__name__}"]
     try:
         fade_fixed = limits_only or fade_sized(state, now)
     except Exception as e:                                  # its size record unreadable: nothing may resize the fade
@@ -1396,7 +1424,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         only = sorted(c for c in set(exits) | (set(only) if built_ok else set()) if pos_now.get(c) and not (no_fade and c in held))
         if built_ok and (margin_hit or moved):              # the margin cut or the HYPE resize: every held leg, the hedge too, may come down
             only = sorted(set(only) | {c for c, q in pos_now.items() if q and not (no_fade and c in held)} | {hx.HEDGE_COIN})
-    rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ("-exit" if exit_only else "")), limits=limits,
+    sent = targets if hedge_share is None else {**targets, "hype_sleeve": {"spot_HYPE": float(hedge_share), "perp_HYPE": -float(hedge_share)}}
+    rec = hx.cycle(venue, spot, sent, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ("-exit" if exit_only else "")), limits=limits,
                    max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits, only_reduce=only if exit_only else None,
                    fault=(f"TARGETS NOT BUILT, held with reductions only ({','.join(only) or 'none due'}): " + "; ".join(fault))[:600] if fault else None)
     refresh_lock()
