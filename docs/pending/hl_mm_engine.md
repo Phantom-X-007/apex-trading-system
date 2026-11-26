@@ -184,3 +184,30 @@ the base latency. The holdout runs only that configuration and its two controls.
 **What a pass earns.** A paper-shadow forward run of `scripts/run_hl_mm_paper.py` on the Tokyo server, scored at 28 days. Not capital.
 
 **Trial count.** Proposal: **+1 cluster** (`hl_mm_engine`, four readings). Inside the study, DSR is deflated by REGISTRY_TRIALS + 72.
+
+## Result (2026-11-26, development days; appended after the run, rules above unchanged)
+
+**FAIL on every family. The holdout was not opened.** Development fails bar item 1 everywhere, so the holdout stays clean for a
+re-registered variant. Full report: [docs/research/mm/REPORT.md](../research/mm/REPORT.md).
+
+**Changes made after the registration commit, before or while reading development.** None alters a registered rule:
+- The engine's own equity check used cash it had already updated against inventory it did not yet know of. It tripped the loss
+  limit on the first fill. Fixed before any reported run.
+- The engine now learns of a fill or a rejection `π_hl` later, as registered, instead of at once.
+- A missing Binance day skips the market-day, so a lead variant never runs silently without its lead. No day was missing.
+- The diagnostic queue models, extra edges and clock shift in REPORT §4 are post-hoc and never gate.
+
+| Family | Chosen (e, θ, W) | Net $ | t | bp/fill | Break-even maker | vs `no_lead` t | vs `random_pull` t | L = 300 ms | PBO | DSR |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A1 growth HIP-3 | 1.0, 1, 500 | −2,384 | −8.86 | −0.72 | −0.42 | **3.96** | **3.65** | −2,858 | 0.64 | 0 |
+| A2 gold | 1.0, 2, 500 | −413 | −3.92 | −4.15 | −1.15 | 0.34 | 0.31 | −417 | 0.90 | 0 |
+| A3 HL core | 1.0, 1, 500 | −3,878 | −7.85 | −2.34 | −0.84 | 0.79 | 0.76 | −3,874 | 0.37 | 0 |
+| B XYZ100/SP500 (1 s) | 1.0, 4, 500 | −2,918 | −12.45 | −0.70 | −0.40 | −0.81 | −0.80 | −2,947 | 0.01 | 0 |
+
+**The Binance lead is real.**
+- On venue clocks it leads by 200–250 ms (500 ms on BTC and GOLD).
+- On growth-mode HIP-3 it cuts adverse selection by about 0.33 bp a fill against both controls.
+- The remaining gross loss of −0.42 bp a fill on HIP-3 (−0.84 bp on the majors) is below any fee tier Hyperliquid publishes.
+- Being always first in line, and a 50 ms latency, also fail; see REPORT §4.
+
+**Trial count.** Proposal: **+1 cluster** (320 → 321). Inside the study, DSR was deflated by REGISTRY_TRIALS + 72.
