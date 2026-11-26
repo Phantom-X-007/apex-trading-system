@@ -183,3 +183,17 @@ Marketing clips show the best case. A tight trailing stop on tick data is the te
 
 One cluster, one firm trial (`REGISTRY_TRIALS` 320 at this writing; it goes up by one when merged). Inside the cluster every grid point of every cell deflates the
 result as stated above.
+
+## Addendum 1 (2026-11-26, before any MT5 tick was read): the MT5 source
+
+- The PC's terminal refused to log in without credentials (`MetaTrader5.initialize()`: "Authorization failed"), and the Strategy Tester cannot run offline: it
+  stops when it cannot synchronise history with a server. No IC Markets tick was read, so `mt5_icm_xauusd` stays registered and unrun.
+- The owner then supplied a **MetaQuotes-Demo demo account**. The study logs in with its **investor (read-only) password**, which cannot place, modify or
+  cancel an order. The password is held in T3's secret store and passed only to the export command; it is never written to the repo, a log or a report.
+- New MT5 cell `mt5_mqdemo_xauusd`: MetaQuotes-Demo XAUUSD real ticks (the server's bid and ask), development from the first tick the server returns (not
+  before 2025-01-01) to 2026-06-30, holdout as registered (2026-07-01 on, opened once, only after a development pass). Costs as registered for the ECN:
+  $3.50 a lot a side, spread from the ticks, the server's own stops and freeze levels and swaps. MetaQuotes-Demo is the platform vendor's demo feed, not an ECN
+  broker, so its spread and tick rate are not IC Markets'; the report states that. It counts as a cell in the trial count.
+- The broker's clock is checked before use: the offset of the server clock from UTC is measured month by month against Binance XAUUSDT's exchange clock
+  (minute returns, lags -4 h to +4 h), and the measured offset is used if it differs from the New York + 7 h rule.
+- The tester parity sample uses the same MetaQuotes-Demo week in the Strategy Tester and the simulator (the EA dumps the ticks it saw).
