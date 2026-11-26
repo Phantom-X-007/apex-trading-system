@@ -357,7 +357,8 @@ def test_ticks_run_it_with_limits_first_and_orders_after_scoring():
 def test_only_a_leg_paying_at_the_emergency_rate_is_closed(tmp_path):
     fade = {"xyz:AAA": -0.5, "xyz:BBB": 0.5, "xyz:CCC": 0.1}
     (tmp_path / "fade_legs.json").write_text(json.dumps({"sunday": "2026-11-08", "targets": fade}), encoding="utf-8")
-    kept, out = s.emergency_exits(tmp_path, fade, {"xyz:AAA": -0.02, "xyz:BBB": 0.02, "xyz:CCC": 0.0099})     # a short pays when negative, a long when positive
+    # 0.0040 (0.40%/h) catches HL's measured +/-0.50%/h funding cap; 0.0039 stays open.
+    kept, out = s.emergency_exits(tmp_path, fade, {"xyz:AAA": -0.005, "xyz:BBB": 0.004, "xyz:CCC": 0.0039})     # a short pays when negative, a long when positive
     assert out == ["xyz:AAA", "xyz:BBB"] and kept == {"xyz:CCC": 0.1}
     assert json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["targets"] == {"xyz:CCC": 0.1}
     assert s.emergency_exits(tmp_path, {"xyz:AAA": -0.5}, {"xyz:AAA": 0.05}) == ({"xyz:AAA": -0.5}, [])      # a short is being paid
