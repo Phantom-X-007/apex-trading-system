@@ -222,3 +222,18 @@ def test_packages_are_never_swapped_under_an_armed_pc_or_a_running_testnet_loop(
     assert '$args_ += @("--only-binary", $binary)' in DEPS and "No matching distribution" in DEPS and "Nothing was changed" in DEPS
     ka = Path("scripts/keepalive.ps1").read_text(encoding="utf-8")
     assert ka.index('state\\app\\INSTALLING') < ka.index('Launch "apex.live.fast_watch --loop"')
+
+
+def test_master_all_stacks_has_one_scheduler_only():
+    # keepalive.ps1 keeps `run_master_all_stacks.py --loop` alive; a scheduled 15-minute copy would run the same paper
+    # meta-executor twice and race on its state files (held back from the 2026-11-25 authored edit for that reason).
+    keepalive = Path("scripts/keepalive.ps1").read_text(encoding="utf-8")
+    assert "run_master_all_stacks.py --loop" in keepalive
+    assert 'Install-Task "APEX master all-stacks"' not in ALL
+    assert 'run_master_all_stacks.py`"' not in ALL                 # no scheduled action runs it
+
+
+def test_edge_scanner_task_is_read_only_and_bounded():
+    assert 'Install-Task "APEX edge scanner"' in ALL
+    assert "scan_edge_opportunities.py" in ALL
+    assert "-MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)" in ALL

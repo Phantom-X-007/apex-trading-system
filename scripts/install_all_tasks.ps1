@@ -14,6 +14,7 @@
 #           APEX crypto paper book  hourly at HH:01:30 (scripts\paper_tick.py), as before, now also logged off
 #           APEX grand paper        hourly at HH:35:00 (apex.fund.grand_main_live_shadow --if-due), paper shadow only, logged off
 #           APEX multi-venue feeds  daily at 00:25:00 UTC (scripts\refresh_multi_venue_feeds.py), public read-only REST, logged off
+#           APEX edge scanner       every 15 minutes (scripts\scan_edge_opportunities.py), public read-only REST/RPC, logged off
 #           APEX outcomes, APEX outcome trades, APEX fullrate: only if already installed, switched to run logged off
 #           APEX time sync          hourly clock resync (as SYSTEM)
 #   power   no sleep and no hibernate while on mains power; wake timers allowed, so an hourly task can wake a sleeping PC
@@ -172,6 +173,17 @@ $mvFeedsSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBa
     -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 5)
 Install-Task "APEX multi-venue feeds" "Daily 00:25 UTC read-only public REST closed-bar feed refresh into data\live_multi_venue and data\etf_live (zero keys, zero orders)." `
     $mvFeeds @(New-ScheduledTaskTrigger -Daily -At $utcFeedAt) $mvFeedsSet
+
+# Read-only public multi-chain & cross-venue edge opportunity scanner (zero API keys, zero orders): every 15 minutes.
+$edgeScan = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 `"$root\scripts\scan_edge_opportunities.py`" --root `"$root`"" -WorkingDirectory $root
+$edgeScanSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -RestartCount 1 -RestartInterval (New-TimeSpan -Minutes 2)
+Install-Task "APEX edge scanner" "Every-15-min read-only public REST/RPC edge scanner (Hyperliquid, HyperEVM, Solana DEX, Polymarket) into state\paper\edge_scanner\latest.json (zero keys, zero orders)." `
+    $edgeScan @(Every 15 $now.AddMinutes(2)) $edgeScanSet
+
+# No "APEX master all-stacks" task: scripts\keepalive.ps1 already keeps scripts\run_master_all_stacks.py --loop running (every 15 minutes
+# inside the loop). A second, scheduled copy would run the same paper meta-executor twice and race on its state files.
 
 
 # The Control Center, on its own: the owner's window onto the PC, and the phones' through Tailscale. No key. "Stop app" in its side bar
