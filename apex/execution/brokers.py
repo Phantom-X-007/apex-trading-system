@@ -7,6 +7,7 @@ broker on entry and every time it ratchets.
 """
 from __future__ import annotations
 
+import logging
 import os
 import time
 from abc import ABC, abstractmethod
@@ -17,6 +18,8 @@ import numpy as np
 import pandas as pd
 
 from ..core.types import SymbolSpec
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -398,17 +401,32 @@ class CCXTBroker(Broker):
         return OrderResult(True, float(o.get("average") or 0), min(lots, p.lots), 1)
 
     def modify_sl(self, symbol, ticket, sl, side: int = 0, lots: float = 0.0):
+        """Place the replacement reduce-only STOP_MARKET BEFORE cancelling the old stop so a failed
+        placement never leaves a live position naked."""
         if not side:
             ps = self.positions(symbol)
             if not ps:
                 return False
             side, lots = ps[0].side, ps[0].lots
-        if symbol in self._stops:
+        old_id = self._stops.get(symbol)
+        o = self.ex.create_order(
+            symbol,
+            "STOP_MARKET",
+            "sell" if side > 0 else "buy",
+            lots,
+            params={"stopPrice": self.ex.price_to_precision(symbol, sl), "reduceOnly": True},
+        )
+        new_id = o["id"]
+        self._stops[symbol] = new_id
+        if old_id and old_id != new_id:
             try:
-                self.ex.cancel_order(self._stops.pop(symbol), symbol)
-            except Exception:
-                pass
-        o = self.ex.create_order(symbol, "STOP_MARKET", "sell" if side > 0 else "buy", lots,
-                                 params={"stopPrice": self.ex.price_to_precision(symbol, sl), "reduceOnly": True})
-        self._stops[symbol] = o["id"]
+                self.ex.cancel_order(old_id, symbol)
+            except Exception as exc:
+                log.warning(
+                    "CCXTBroker.modify_sl: replacement stop %s placed for %s, failed to cancel old stop %s: %s",
+                    new_id,
+                    symbol,
+                    old_id,
+                    exc,
+                )
         return True
