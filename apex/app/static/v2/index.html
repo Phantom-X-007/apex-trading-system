@@ -47,7 +47,7 @@
       <div class="top-actions">
         <div class="money" role="group" aria-label="Which money" id="money"></div>
         <label class="book-pick" id="book-pick" hidden><span class="sr">Paper book</span><select id="book-select" aria-label="Paper book"></select></label>
-        <button class="ghost search-btn" id="btn-cmdk" title="Jump to a page, coin, strategy or job (Ctrl+K)" aria-label="Search (Ctrl+K)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="kbd">Ctrl K</span></button>
+        <button class="ghost search-btn" id="btn-cmdk" title="Bloomberg Command Bar — jump to a vertical, coin, strategy or theme (Ctrl+K, :, /)" aria-label="Command Bar (Ctrl+K, :, /)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="kbd">Ctrl K</span></button>
         <button class="ghost icon-btn" id="btn-hide" aria-pressed="false" title="Hide balance" aria-label="Hide or show the balance"></button>
         <button class="ghost help-btn" id="btn-help" title="What this page means (?)" aria-label="Help for this page (?)">?</button>
         <span id="golive-slot"></span>
@@ -67,9 +67,9 @@
 </aside>
 <div class="scrim" id="scrim" hidden></div>
 <dialog id="cmdk" class="cmdk" aria-label="Jump to">
-  <input id="cmdk-input" placeholder="Command or symbol (BTC, ARB, MM, LP, RISK, Go live)…" autocomplete="off" spellcheck="false" aria-label="Search">
+  <input id="cmdk-input" placeholder="Command or symbol (: / Ctrl+K — OEV, VOL, GEX, TCA, FLOW, VAR, CROSS, AMBER, BTC)…" autocomplete="off" spellcheck="false" aria-label="Search">
   <ul id="cmdk-list" role="listbox"></ul>
-  <div class="cmdk-foot">Enter opens · Esc closes · g then h p t m s r y x a jumps to a page · ? help · Space pauses live prices</div>
+  <div class="cmdk-foot">Enter opens · Esc closes · : or / opens bar · g then h p t m s r y x a jumps to a page · ? help · Space pauses live prices</div>
 </dialog>
 <div id="toasts" aria-live="assertive"></div>
 <dialog id="confirm">
@@ -97,6 +97,7 @@
 <script src="/v2/venue_hub.js"></script>
 <script src="/v2/predictions_viz.js"></script>
 <script src="/v2/frontier_viz.js"></script>
+<script src="/v2/intel_workbench.js"></script>
 <script src="/v2/app.js"></script>
 <script src="/v2/live.js"></script>
 </body>
