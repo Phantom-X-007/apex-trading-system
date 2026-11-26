@@ -3718,75 +3718,86 @@
     const state = {
       gm: gmPayload && typeof gmPayload === "object" ? gmPayload : {},
       opts: options && typeof options === "object" ? options : {},
-      stageId: "10k",
-      tierId: "base",
       subTab: "flows",
       destroyed: false,
     };
 
-    const CURVE_DATA = {
-      zero: {
-        conservative: { m1: 2000, m12: 2000, totalLbl: "$24k", pctLbl: "$0 capital", endAcct: 0, vault: 24000, pts: [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24], vPts: [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24] },
-        base: { m1: 8000, m12: 8000, totalLbl: "$96k", pctLbl: "$0 capital", endAcct: 0, vault: 96000, pts: [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96], vPts: [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96] },
-        max: { m1: 20000, m12: 20000, totalLbl: "$240k", pctLbl: "$0 capital", endAcct: 0, vault: 240000, pts: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240], vPts: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240] },
-      },
-      "10k": {
-        conservative: { m1: 2540, m12: 3600, totalLbl: "$45k", pctLbl: "+350%", endAcct: 34000, vault: 11000, pts: [12.5, 15.1, 17.8, 20.6, 23.5, 26.4, 29.4, 32.5, 35.6, 38.7, 41.8, 45.0], vPts: [0.8, 1.6, 2.5, 3.4, 4.3, 5.2, 6.2, 7.1, 8.1, 9.0, 10.0, 11.0] },
-        base: { m1: 8920, m12: 17600, totalLbl: "$147k", pctLbl: "+1,370%", endAcct: 105000, vault: 42000, pts: [18.9, 28.1, 37.8, 48.0, 58.7, 69.9, 81.6, 93.8, 106.5, 119.6, 133.1, 147.0], vPts: [2.7, 5.6, 8.7, 11.9, 15.3, 18.8, 22.5, 26.3, 30.1, 34.0, 38.0, 42.0] },
-        max: { m1: 21460, m12: 65000, totalLbl: "$440k", pctLbl: "+4,300%", endAcct: 310000, vault: 130000, pts: [31.5, 55.2, 81.8, 111.5, 144.4, 180.5, 219.8, 262.0, 306.5, 351.8, 396.2, 440.0], vPts: [6.4, 13.8, 22.2, 31.6, 42.0, 53.3, 65.4, 78.1, 91.1, 104.2, 117.1, 130.0] },
-      },
-      "200k": {
-        conservative: { m1: 22000, m12: 41000, totalLbl: "$615k", pctLbl: "+208%", endAcct: 490000, vault: 125000, pts: [222, 246, 272, 301, 332, 366, 402, 441, 482, 525, 569, 615], vPts: [6.6, 13.8, 21.8, 30.5, 40.0, 50.3, 61.3, 73.1, 85.6, 98.5, 111.7, 125.0] },
-        base: { m1: 47000, m12: 120000, totalLbl: "$1.29M", pctLbl: "+545%", endAcct: 960000, vault: 325000, pts: [247, 302, 366, 439, 521, 612, 712, 819, 932, 1049, 1169, 1290], vPts: [14.1, 30.6, 49.8, 71.7, 96.3, 123.6, 153.6, 185.7, 219.6, 254.7, 290.0, 325.0] },
-        max: { m1: 100000, m12: 280000, totalLbl: "$2.70M", pctLbl: "+1,250%", endAcct: 1950000, vault: 750000, pts: [300, 422, 566, 734, 926, 1141, 1378, 1633, 1898, 2167, 2435, 2700], vPts: [30, 66, 109, 160, 218, 283, 354, 430, 509, 589, 670, 750] },
-      },
-    };
+    // Measured MEV capture (real-chain dry runs of the v2 keeper, priced by the sealed contract's own simulation). Every figure is a sum
+    // over recorded sessions (state/paper/mev_measured/sessions.json); the yearly line stays empty until min_hours_for_projection.
+    // "hyperswap_WHYPE_USDT0_500 / prjx_WHYPE_USDT0" -> "HyperSwap 5bp vs ProjectX" (the pair is already in the row title)
+    function shortPools(pools) {
+      const dex = { prjx: "ProjectX", hyperswap: "HyperSwap", nest: "Nest" };
+      return String(pools || "").split(" / ").map(function (lbl) {
+        const parts = lbl.split("_");
+        const last = parts[parts.length - 1];
+        return (dex[parts[0]] || parts[0]) + (parts.length > 3 && /^[0-9]+$/.test(last) ? " " + (Number(last) / 100) + "bp" : "");
+      }).join(" vs ");
+    }
 
-    function buildGrowthSvg(curve) {
-      const W = 560, H = 152, PL = 10, PR = 12, PT = 14, PB = 22;
-      const pts = curve.pts || [1, 2];
-      const vPts = curve.vPts || [0, 0];
-      const maxY = Math.max.apply(null, pts.concat([1])) * 1.08;
-      const iw = W - PL - PR, ih = H - PT - PB;
-      const xOf = function (i) { return PL + (i / Math.max(1, pts.length - 1)) * iw; };
-      const yOf = function (v) { return PT + ih - (Math.max(0, v) / maxY) * ih; };
-
-      const linePath = pts.map(function (v, i) { return (i ? "L" : "M") + xOf(i).toFixed(1) + "," + yOf(v).toFixed(1); }).join("");
-      const areaPath = linePath + "L" + xOf(pts.length - 1).toFixed(1) + "," + (PT + ih).toFixed(1) + "L" + PL + "," + (PT + ih).toFixed(1) + "Z";
-
-      const vLine = vPts.map(function (v, i) { return (i ? "L" : "M") + xOf(i).toFixed(1) + "," + yOf(v).toFixed(1); }).join("");
-      const vArea = vLine + "L" + xOf(vPts.length - 1).toFixed(1) + "," + (PT + ih).toFixed(1) + "L" + PL + "," + (PT + ih).toFixed(1) + "Z";
-
-      const lastX = xOf(pts.length - 1), lastY = yOf(pts[pts.length - 1]);
-      const midY1 = (PT + ih * 0.33).toFixed(1), midY2 = (PT + ih * 0.66).toFixed(1);
-
-      const xLabels = [
-        { i: 0, t: "M1" }, { i: 2, t: "M3" }, { i: 5, t: "M6" }, { i: 8, t: "M9" }, { i: 11, t: "M12" },
-      ].map(function (m) {
-        return '<text x="' + xOf(m.i).toFixed(1) + '" y="' + (H - 5) + '" text-anchor="middle" fill="#7c8594" font-size="10" font-family="monospace">' + m.t + '</text>';
-      }).join("");
-
+    function buildMeasuredPanel(mm) {
+      const kicker = '<div class="lh-panel-kicker is-ember">MEASURED MEV CAPTURE · REAL-CHAIN DRY RUN · NO MONEY AT RISK</div>';
+      if (!mm || mm.available !== true) {
+        return (
+          '<section class="lh-panel lh-chart-panel lh-mm" data-measured-mev="0">' + kicker +
+            '<div class="lh-mm-empty"><b>No keeper dry run recorded yet.</b>' +
+            '<span>Figures appear here only from recorded scans of the live chain. Nothing on this panel is projected from constants.</span></div>' +
+          '</section>'
+        );
+      }
+      const lt = (mm.latest && typeof mm.latest === "object") ? mm.latest : {};
+      const cov = toNum(mm.coverage_hours, 0);
+      const would = toNum(mm.would_capture_usd, 0);
+      const perDay = toNum(mm.would_capture_usd_per_day, NaN);
+      const proj = toNum(mm.projected_12m_usd, NaN);
+      const minH = toNum(mm.min_hours_for_projection, 24);
+      const hair = toNum(mm.competition_haircut, NaN);
+      const priced = toNum(mm.opportunities_priced, 0);
+      const okScans = toNum(mm.scans_ok, 0), badScans = toNum(mm.scans_failed, 0);
+      const bestOver = toNum(mm.best_over_hurdle_bp, NaN);
+      const pairs = Array.isArray(mm.pairs) ? mm.pairs.slice(0, 6) : [];
+      const maxBp = Math.max.apply(null, pairs.map(function (q) { return Math.max(toNum(q.max_spread_bp, 0), toNum(q.fee_bp, 0)); }).concat([1])) * 1.1;
+      const bars = pairs.length
+        ? pairs.map(function (q) {
+            const sp = toNum(q.max_spread_bp, 0), fee = toNum(q.fee_bp, 0), beats = toNum(q.beats, 0), over = sp > fee;
+            const w = clamp((sp / maxBp) * 100, 2, 100).toFixed(1), f = clamp((fee / maxBp) * 100, 0, 100).toFixed(1);
+            return (
+              '<div class="lh-bar-row lh-mm-row">' +
+                '<div class="lh-bar-lbl"><b>' + esc(q.pair || "?") + '</b><span>' + esc(shortPools(q.pools)) + '</span></div>' +
+                '<div class="lh-bar-track lh-mm-track"><div class="lh-bar-fill lh-mm-fill' + (over ? " is-over" : "") + '" style="width:' + w + '%"></div>' +
+                  '<i class="lh-mm-fee" style="left:' + f + '%" aria-hidden="true"></i></div>' +
+                '<div class="lh-bar-val"><b class="' + (over ? "up" : "lh-mm-under") + '">' + esc(sp.toFixed(1)) + ' bp</b>' +
+                  '<span>fees ' + esc(fee.toFixed(0)) + ' bp' + (beats > 0 ? ' · over ' + esc(String(beats)) + '×' : '') + '</span></div>' +
+              '</div>'
+            );
+          }).join("")
+        : '<div class="small muted">No pool pair recorded.</div>';
+      const yearLine = isFiniteNum(proj)
+        ? '12 months at the measured rate, after a ' + Math.round(toNum(hair, 0) * 100) + '% haircut for competing bots: <b>' + esc(fmtUsd(proj, { decimals: 0 })) + '</b>'
+        : 'No yearly figure until <b>' + esc(String(minH)) + ' h</b> of clean scans (' + esc(cov.toFixed(1)) + ' h so far).';
+      const p50 = toNum(lt.latency_ms_p50, NaN), p90 = toNum(lt.latency_ms_p90, NaN);
+      const ltBad = toNum(lt.scans_failed, 0), ltOk = toNum(lt.scans_ok, 0);
+      const rpcNote = (String(lt.rpc || "") === "public" && ltBad > 0)
+        ? ' The public RPC failed ' + esc(String(Math.round((ltBad / Math.max(1, ltBad + ltOk)) * 100))) + '% of scans: live capture needs a private RPC.'
+        : "";
       return (
-        '<svg class="lh-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="12-month projected wealth and locked cash vault growth">' +
-          '<defs>' +
-            '<linearGradient id="lhTotalGrad" x1="0" y1="0" x2="0" y2="1">' +
-              '<stop offset="0%" stop-color="#ff6a2b" stop-opacity="0.34"/>' +
-              '<stop offset="100%" stop-color="#ff6a2b" stop-opacity="0.02"/>' +
-            '</linearGradient>' +
-            '<linearGradient id="lhVaultGrad" x1="0" y1="0" x2="0" y2="1">' +
-              '<stop offset="0%" stop-color="#34d399" stop-opacity="0.38"/>' +
-              '<stop offset="100%" stop-color="#34d399" stop-opacity="0.04"/>' +
-            '</linearGradient>' +
-          '</defs>' +
-          '<line x1="' + PL + '" x2="' + (W - PR) + '" y1="' + midY1 + '" y2="' + midY1 + '" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 4"/>' +
-          '<line x1="' + PL + '" x2="' + (W - PR) + '" y1="' + midY2 + '" y2="' + midY2 + '" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 4"/>' +
-          '<path d="' + areaPath + '" fill="url(#lhTotalGrad)"/>' +
-          '<path d="' + vArea + '" fill="url(#lhVaultGrad)"/>' +
-          '<path d="' + linePath + '" fill="none" stroke="#ff6a2b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>' +
-          '<path d="' + vLine + '" fill="none" stroke="#34d399" stroke-width="1.8" stroke-dasharray="4 3"/>' +
-          '<circle cx="' + lastX.toFixed(1) + '" cy="' + lastY.toFixed(1) + '" r="4.5" fill="#ff6a2b" stroke="#0b0d12" stroke-width="2"/>' +
-          xLabels +
-        '</svg>'
+        '<section class="lh-panel lh-chart-panel lh-mm" data-measured-mev="1">' +
+          '<div class="lh-chart-top"><div>' + kicker + '</div>' +
+            '<div class="lh-legend"><span><i class="c-ember"></i>Best spread seen</span><span><i class="c-fee"></i>Fee hurdle</span></div></div>' +
+          '<div class="lh-mm-sub">Largest price gap seen between two pools against the fees a round trip pays. A trade needs the bar past the marker, then the contract\'s own simulation to price it profitable at a real size.</div>' +
+          '<div class="lh-bars lh-mm-bars">' + bars + '</div>' +
+          '<div class="lh-chart-kpis">' +
+            '<div><span>Hours Observed</span><b>' + esc(cov.toFixed(1)) + ' h</b><small>' + esc(String(toNum(mm.sessions, 0))) + ' session(s) · ' +
+              esc(String(okScans)) + ' scans ok · ' + esc(String(badScans)) + ' failed</small></div>' +
+            '<div><span>Priced Profitable by the Contract</span><b>' + esc(String(priced)) + '</b><small>' +
+              (isFiniteNum(bestOver) ? (bestOver > 0 ? 'best gap +' : 'best gap ') + esc(bestOver.toFixed(1)) + ' bp vs fees' : 'no spread recorded') + '</small></div>' +
+            '<div><span>Would-Capture (Measured)</span><b class="' + (would > 0 ? "up" : "") + '">' + esc(fmtUsd(would, { decimals: 2 })) + '</b><small>' +
+              (isFiniteNum(perDay) ? esc(fmtUsd(perDay, { decimals: 2 })) + '/day at the measured rate' : '—') + '</small></div>' +
+          '</div>' +
+          '<div class="lh-saas-strip lh-mm-year"><span>Yearly:</span> ' + yearLine + '</div>' +
+          '<div class="lh-mm-foot">Latest: ' + esc(lt.label || "—") + ' · ' + esc(String(toNum(lt.pools, 0))) + ' pools · RPC ' + esc(lt.rpc || "unknown") +
+            (isFiniteNum(p50) ? ' · scan p50 ' + esc((p50 / 1000).toFixed(1)) + ' s' : '') + (isFiniteNum(p90) ? ' / p90 ' + esc((p90 / 1000).toFixed(1)) + ' s' : '') +
+            ' · ' + esc(String(toNum(lt.borrowers_tracked, 0))) + ' borrowers watched, ' + esc(String(toNum(lt.liquidatable_max, 0))) + ' liquidatable.' + rpcNote + '</div>' +
+        '</section>'
       );
     }
 
@@ -3871,14 +3882,7 @@
         return fmtUsd(v, { signed: !!signed, decimals: Math.abs(toNum(v, 0)) >= 1000 ? 0 : 2 });
       };
 
-      const stageMeta = {
-        zero: { label: "$0 Gas-Only", mevPct: 100, capPct: 0, ann: { conservative: "$24k/yr", base: "$96k/yr", max: "$240k/yr" } },
-        "10k": { label: "$10,000", mevPct: 90, capPct: 10, ann: { conservative: "305%/yr", base: "1,070%/yr", max: "2,575%/yr" } },
-        "200k": { label: "$200,000", mevPct: 17, capPct: 83, ann: { conservative: "132%/yr", base: "282%/yr", max: "600%/yr" } },
-      };
-      const curStage = stageMeta[state.stageId] || stageMeta["10k"];
-      const stageCurves = CURVE_DATA[state.stageId] || CURVE_DATA["10k"];
-      const curve = stageCurves[state.tierId] || stageCurves.base;
+      const mm = (hasBackendHub && hub.measured_mev && typeof hub.measured_mev === "object") ? hub.measured_mev : null;
 
       // Top live status dots (clean, ultra-scannable)
       const dot = function (txt, tone) {
@@ -3895,7 +3899,7 @@
 
       // Checklist progress calculation
       const stepsCheck = [
-        { done: Boolean(sec.contract_compiled && sec.lock_sealed), label: "Smart contract compiled & 10/10 tamper-locked", tag: "DONE" },
+        { done: Boolean(sec.contract_compiled && sec.lock_sealed), label: "Smart contract compiled & " + (isFiniteNum(toNum(sec.locked_file_count, NaN)) && toNum(sec.locked_file_count, 0) > 0 ? String(sec.locked_file_count) + " files tamper-locked" : "tamper lock pending"), tag: (sec.contract_compiled && sec.lock_sealed) ? "DONE" : "NEXT STEP" },
         { done: Boolean(sec.frozen_bundle_ready), label: "Frozen Tokyo archive packed (isolated from GitHub)", tag: "DONE" },
         { done: Boolean(sec.contract_deployed), label: "Fund fresh gas wallet ($50–$100 HYPE) + Chainstack RPC + Tokyo VPS", tag: sec.contract_deployed ? "DONE" : "NEXT STEP" },
         { done: Boolean(sec.contract_deployed), label: "Deploy flashloan contract on HyperEVM (~$0.014 gas)", tag: sec.contract_deployed ? "LIVE" : "WAITING" },
@@ -4052,36 +4056,7 @@
               '</div>' +
             '</section>' +
 
-            '<section class="lh-panel lh-chart-panel">' +
-              '<div class="lh-chart-top">' +
-                '<div>' +
-                  '<div class="lh-panel-kicker is-ember">HYPOTHETICAL 12-MONTH PROJECTION · NOT A RESULT · 30% BANKED / 70% COMPOUNDED</div>' +
-                '</div>' +
-                '<div class="lh-seg-group">' +
-                  '<button type="button" class="lh-seg' + (state.stageId === "zero" ? " is-on" : "") + '" data-lh-stage="zero">$0</button>' +
-                  '<button type="button" class="lh-seg' + (state.stageId === "10k" ? " is-on" : "") + '" data-lh-stage="10k">$10k</button>' +
-                  '<button type="button" class="lh-seg' + (state.stageId === "200k" ? " is-on" : "") + '" data-lh-stage="200k">$200k</button>' +
-                '</div>' +
-              '</div>' +
-
-              '<div class="lh-tier-row">' +
-                '<div class="lh-tier-pills">' +
-                  '<button type="button" class="lh-tpill' + (state.tierId === "conservative" ? " is-on" : "") + '" data-lh-tier="conservative">Conservative</button>' +
-                  '<button type="button" class="lh-tpill' + (state.tierId === "base" ? " is-on" : "") + '" data-lh-tier="base">Realistic Base</button>' +
-                  '<button type="button" class="lh-tpill' + (state.tierId === "max" ? " is-on" : "") + '" data-lh-tier="max">Max-Prop</button>' +
-                '</div>' +
-                '<div class="lh-legend"><span><i class="c-ember"></i>Total Wealth</span><span><i class="c-green"></i>30% Banked Cash</span></div>' +
-              '</div>' +
-
-              buildGrowthSvg(curve) +
-
-              '<div class="lh-chart-kpis">' +
-                '<div><span>Projected Month 1</span><b>' + esc(fmtUsd(curve.m1, { decimals: 0 })) + '/mo</b><small>Projection · ' + esc(curStage.ann[state.tierId] || "") + '</small></div>' +
-                '<div><span>Projected Month 12</span><b>' + esc(fmtUsd(curve.m12, { decimals: 0 })) + '/mo</b><small>' + esc(String(curStage.mevPct)) + '% MEV · ' + esc(String(curStage.capPct)) + '% Cap</small></div>' +
-                '<div><span>Projected 12-Mo Total</span><b class="up">' + esc(curve.totalLbl) + ' (' + esc(curve.pctLbl) + ')</b><small>scenario · ' + esc(fmtUsd(curve.vault, { compact: true })) + ' cash banked</small></div>' +
-              '</div>' +
-              '<div class="lh-saas-strip"><span>+ Hypothetical client licence revenue (scenario, $0 trading risk):</span><b>1 Client +$15k/mo</b> · <b>3 Clients +$45k/mo</b> · <b>5 Clients +$75k/mo</b></div>' +
-            '</section>' +
+            buildMeasuredPanel(mm) +
           '</div>' +
 
           '<div class="lh-subtabs" role="tablist">' +
@@ -4093,18 +4068,6 @@
           tabPanelHtml +
         '</div>';
 
-      hostEl.querySelectorAll("[data-lh-stage]").forEach(function (btn) {
-        btn.addEventListener("click", function () {
-          const v = btn.getAttribute("data-lh-stage");
-          if (v && v !== state.stageId) { state.stageId = v; render(); }
-        });
-      });
-      hostEl.querySelectorAll("[data-lh-tier]").forEach(function (btn) {
-        btn.addEventListener("click", function () {
-          const v = btn.getAttribute("data-lh-tier");
-          if (v && v !== state.tierId) { state.tierId = v; render(); }
-        });
-      });
       hostEl.querySelectorAll("[data-lh-tab]").forEach(function (btn) {
         btn.addEventListener("click", function () {
           const v = btn.getAttribute("data-lh-tab");
@@ -4123,7 +4086,7 @@
       setStage: function (id) { state.stageId = String(id || "10k"); render(); },
       setTier: function (id) { state.tierId = String(id || "base"); render(); },
       setTab: function (id) { state.subTab = String(id || "flows"); render(); },
-      getState: function () { return { stageId: state.stageId, tierId: state.tierId, subTab: state.subTab, hasHub: Boolean(state.gm && state.gm.live_launch_hub) }; },
+      getState: function () { return { subTab: state.subTab, hasHub: Boolean(state.gm && state.gm.live_launch_hub) }; },
       destroy: function () { state.destroyed = true; LAUNCH_MOUNTS.delete(hostEl); },
     };
     LAUNCH_MOUNTS.set(hostEl, controller);
@@ -4464,7 +4427,7 @@
 
   /* ------------------------------------------------------------------ Public Export */
   const ApexFrontier = Object.freeze({
-    version: "21.1.0",
+    version: "21.2.0",
     SLEEVE_DIRECTORY: SLEEVE_DIRECTORY,
     esc: esc,
     escapeHtml: esc,

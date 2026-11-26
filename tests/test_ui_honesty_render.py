@@ -126,10 +126,11 @@ process.stdout.write(JSON.stringify({ html: host.innerHTML }));
 
 
 @needs_node
-def test_launch_hub_labels_projections_and_claims_no_kit_without_data():
+def test_launch_hub_shows_no_projection_and_claims_no_kit_without_data():
     html = _node(LAUNCH_HARNESS, str(V2 / "frontier_viz.js"), "{}")["html"]
-    assert "HYPOTHETICAL 12-MONTH PROJECTION · NOT A RESULT" in html
-    assert "Projection · 1,070%/yr" in html and "Projected 12-Mo Total" in html and "$147k (+1,370%)" in html
+    assert "MEASURED MEV CAPTURE · REAL-CHAIN DRY RUN · NO MONEY AT RISK" in html and "No keeper dry run recorded yet." in html
+    for invented in ("1,070%", "$147k", "+1,370%", "HYPOTHETICAL 12-MONTH", "Projected Month", "+$15k/mo", "10/10 tamper"):
+        assert invented not in html, invented
     assert "Lock Pending" in html and "SEALED" not in html
     assert "pools not verified" in html and "~$0.002" not in html
     assert "Contract Not Compiled" in html and "13.5 KB" not in html and "Not frozen" in html
