@@ -313,15 +313,23 @@ class MT5Broker(Broker):
 
 # ============================================================================ ccxt
 class CCXTBroker(Broker):
-    """USDⓈ-M futures via ccxt, one-way mode. Protective stop = reduce-only STOP_MARKET order."""
+    """USDⓈ-M futures via ccxt, one-way mode. Protective stop = reduce-only STOP_MARKET order.
+
+    LEGACY, sandbox only (fenced 2026-11-26): market_order() sends a plain market order with no client order id, so a retry
+    after a lost acknowledgement can double a position. It therefore refuses to open anything outside ccxt sandbox mode unless
+    the owner sets APEX_CCXT_ALLOW_LIVE=1. close() and modify_sl() (reduce-only) are never blocked: risk reductions always go
+    through. Production Binance execution goes through the dedicated pair executor (docs/design/bn_hl_pair_executor.md).
+    """
 
     name = "ccxt"
+    LIVE_OVERRIDE_ENV = "APEX_CCXT_ALLOW_LIVE"
 
     def __init__(self, exchange: str = "binanceusdm", api_key: str = "", secret: str = "", sandbox: bool = True):
         import ccxt
 
         self.ex = getattr(ccxt, exchange)({"apiKey": api_key, "secret": secret, "enableRateLimit": True})
-        if sandbox:
+        self.sandbox = bool(sandbox)
+        if self.sandbox:
             self.ex.set_sandbox_mode(True)
         self.ex.load_markets()
         self._stops: Dict[str, str] = {}
@@ -357,7 +365,19 @@ class CCXTBroker(Broker):
                 out.append(BrokerPosition(1, symbol, 1 if p["side"] == "long" else -1, amt, float(p["entryPrice"])))
         return out
 
+    def open_block_reason(self) -> Optional[str]:
+        """Why opening a position is refused, or None in sandbox mode (or with the owner's explicit override)."""
+        if getattr(self, "sandbox", False):
+            return None
+        if os.environ.get(self.LIVE_OVERRIDE_ENV) == "1":
+            return None
+        return (f"legacy ccxt broker is sandbox-only (no idempotent client order id): opening refused on a live exchange; "
+                f"only the owner may set {self.LIVE_OVERRIDE_ENV}=1")
+
     def market_order(self, symbol, side, lots, sl, comment=""):
+        blocked = self.open_block_reason()
+        if blocked:
+            return OrderResult(False, error=blocked)
         o = self.ex.create_order(symbol, "market", "buy" if side > 0 else "sell", lots)
         px = float(o.get("average") or o.get("price") or self.quote(symbol)[0])
         if sl:
