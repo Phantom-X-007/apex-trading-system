@@ -53,6 +53,14 @@ CORE_TESTS = {
     "apex/replay_harness.py": ["tests/test_replay_harness.py"],
     "apex/fund/portfolio_router.py": ["tests/test_portfolio_router.py"],
     "apex/arb_router.py": ["tests/test_arb_router.py"],
+    # Wave 5 & Wave 6 catch-up: institutional engines (oracle/OEV, tenancy, multi-exec, vol, TCA, VaR, on-chain).
+    "apex/oev_oracle_engine.py": ["tests/test_oev_oracle_engine.py"],
+    "apex/app/tenant_entitlements.py": ["tests/test_tenant_entitlements.py"],
+    "apex/fund/multi_exec_orchestrator.py": ["tests/test_multi_exec_orchestrator.py"],
+    "apex/vol_surface_engine.py": ["tests/test_vol_surface_engine.py"],
+    "apex/tca_microstructure.py": ["tests/test_tca_microstructure.py"],
+    "apex/fund/portfolio_risk_engine.py": ["tests/test_portfolio_risk_engine.py"],
+    "apex/onchain_flow_engine.py": ["tests/test_onchain_flow_engine.py"],
 }
 
 
