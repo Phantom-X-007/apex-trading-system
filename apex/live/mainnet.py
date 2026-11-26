@@ -49,6 +49,7 @@ import requests
 
 from ..desk.execution import CCXT_QUIET, MARGIN_SKIP, MAX_SLIPPAGE, NOT_OPENABLE, VENUE_SKIP, Fill, Order, Venue, price_band_breach, sent_price
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
+from . import deadman as dm
 from . import exch_stops as xs
 from . import hl_core_exec as hx
 from . import inflight
@@ -88,6 +89,8 @@ DEFAULTS = {"cap_usd": DEFAULT_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner
             "builder": True,
             # Protective stops resting on the exchange (exch_stops.py). Off: no trigger order is built, and the signer refuses one.
             "exch_stops": False, "exch_stop_pct": xs.STOP_PCT,
+            # Hyperliquid scheduleCancel dead-man's switch (deadman.py). Mutually exclusive with exch_stops (cancels ALL open orders).
+            "schedule_cancel": False,
             # The audit's kill-path fixes (2026-11-21, docs/audit/pending_fixes). Each OFF until the owner sets it to the JSON value true:
             # info_retry (E02) asks a public read again when the venue did not answer; flatten_keeps_stops (E03, E04) leaves the reduce-only
             # stops resting while a flatten closes the book and when the loop disarms itself with positions open; exch_stop_trail (E05)
@@ -274,7 +277,7 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
     lock_path = Path(path).parent / ".cfg.lock"
     with se.state_lock(wait_s=10.0, path=lock_path):
         c = config(path)
-        allowed = {"address", "agent_address", "cap_usd", "exch_stops", "exch_stop_pct", "exch_stop_by_weight", "exch_stop_leg_loss", *SWITCHES}
+        allowed = {"address", "agent_address", "cap_usd", "exch_stops", "exch_stop_pct", "exch_stop_by_weight", "exch_stop_leg_loss", "schedule_cancel", *SWITCHES}
         bad = set(updates) - allowed
         if bad:
             raise ValueError(f"not settable here: {', '.join(sorted(bad))}")
@@ -288,6 +291,15 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
             if not isinstance(updates["exch_stops"], bool):
                 raise ValueError("exch_stops is true or false")
             c["exch_stops"] = updates["exch_stops"]
+        if "schedule_cancel" in updates:
+            if not isinstance(updates["schedule_cancel"], bool):
+                raise ValueError("schedule_cancel is true or false")
+            c["schedule_cancel"] = updates["schedule_cancel"]
+        if c.get("exch_stops") is True and c.get("schedule_cancel") is True:
+            raise ValueError(
+                "exch_stops and schedule_cancel are mutually exclusive: "
+                "Hyperliquid scheduleCancel cancels all open orders including resting protective stops"
+            )
         for k in SWITCHES:
             if k in updates:
                 if not isinstance(updates[k], bool):
@@ -1180,7 +1192,11 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None, ex
     def check(request) -> None:
         action = (request.get("action") or {}) if isinstance(request, dict) else {}
         kind = action.get("type")
-        if kind not in ALLOWED_ACTIONS:
+        if kind == "scheduleCancel":
+            why = dm.schedule_cancel_refusal(action, config(), request=request)
+            if why:
+                raise RuntimeError(f"refusing to send {why} on mainnet")
+        elif kind not in ALLOWED_ACTIONS:
             raise RuntimeError(f"refusing to send a {kind!r} action on mainnet")
         why = (trigger_refusal(action) or own_order_refusal(action, request)) if kind == "order" else None
         if why:
