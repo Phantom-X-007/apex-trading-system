@@ -194,3 +194,104 @@ def test_the_probe_run_as_a_program_exits_2_when_the_lock_cannot_be_read(tmp_pat
     assert r.returncode == 2 and r.stdout == "" and "could not read the lock" in r.stderr
     r = subprocess.run([sys.executable, "-m", "apex.singleton", "held", "nope"], cwd=REPO, capture_output=True, text=True, timeout=60)
     assert r.returncode == 2
+
+
+def _linked_worktree(tmp_path):
+    """A main checkout and a linked worktree laid out as `git worktree add` leaves them (no git needed)."""
+    primary, wt = tmp_path / "apex-trading-system", tmp_path / "worktrees" / "wt1"
+    gitdir = primary / ".git" / "worktrees" / "wt1"
+    gitdir.mkdir(parents=True)
+    wt.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text(f"{(wt / '.git').as_posix()}\n", encoding="utf-8")
+    (wt / ".git").write_text(f"gitdir: {gitdir.as_posix()}\n", encoding="utf-8")
+    return primary, wt
+
+
+def test_a_worktree_takes_the_main_checkouts_lock_so_two_copies_cannot_trade_one_account(tmp_path, monkeypatch):
+    """Audit 2026-11-26: each worktree had its own state/locks, so a mainnet or testnet loop started from one ran beside production."""
+    primary, wt = _linked_worktree(tmp_path)
+    assert singleton.shared_root(wt) == primary.resolve() and singleton.shared_root(primary) == primary
+    assert singleton.shared_root(tmp_path) == tmp_path                            # outside git: ROOT unchanged, as every test above relies on
+    for name in ("mainnet", "stack_testnet", "twin_exec"):
+        monkeypatch.setattr(singleton, "ROOT", wt)                                # the loop started from the worktree
+        h = singleton.hold(name)
+        assert h is not None and h.path.resolve().is_relative_to(primary.resolve())
+        assert not (wt / "state").exists()
+        monkeypatch.setattr(singleton, "ROOT", primary)                           # production's copy cannot start beside it
+        assert singleton.hold(name) is None and singleton.held(name) and singleton.main(["held", name]) == 0
+        h.release()
+        p = singleton.hold(name)                                                  # and the other way round
+        monkeypatch.setattr(singleton, "ROOT", wt)
+        assert p is not None and singleton.hold(name) is None and singleton.main(["held", name]) == 0
+        p.release()
+        assert singleton.main(["held", name]) == 1
+    assert singleton.hold("mainnet", wt) is not None                              # an explicit root is still used as given
+
+
+def test_a_relative_gitdir_and_a_missing_commondir_still_lead_to_the_main_checkout(tmp_path):
+    primary, wt = _linked_worktree(tmp_path)
+    (wt / ".git").write_text("gitdir: ../../apex-trading-system/.git/worktrees/wt1\n", encoding="utf-8")
+    assert singleton.shared_root(wt) == primary.resolve()
+    (primary / ".git" / "worktrees" / "wt1" / "commondir").unlink()
+    assert singleton.shared_root(wt) == primary.resolve()
+
+
+@pytest.mark.parametrize("text", ["", "garbage\n", "gitdir:\n", "gitdir: ../nowhere/.git/worktrees/x\n", b"\xff\xfe\x00bad"])
+def test_a_worktree_whose_git_file_is_broken_fails_closed_instead_of_taking_a_lonely_lock(tmp_path, monkeypatch, text):
+    _, wt = _linked_worktree(tmp_path)
+    (wt / ".git").write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    with pytest.raises(singleton.SharedRootError):
+        singleton.shared_root(wt)
+    monkeypatch.setattr(singleton, "ROOT", wt)
+    with pytest.raises(singleton.SharedRootError):
+        singleton.hold_or_exit("mainnet")                                         # the loop does not start
+    assert singleton.main(["held", "mainnet"]) == 2                                # and the keepalive reads "unknown", never "free"
+    assert not (wt / "state").exists()
+
+
+def test_a_gitdir_that_is_not_a_linked_worktree_fails_closed(tmp_path):
+    primary, wt = _linked_worktree(tmp_path)
+    module = primary / ".git" / "modules" / "sub"                                  # a submodule's gitdir: no main checkout to share
+    module.mkdir(parents=True)
+    (wt / ".git").write_text(f"gitdir: {module.as_posix()}\n", encoding="utf-8")
+    with pytest.raises(singleton.SharedRootError):
+        singleton.shared_root(wt)
+    bare = tmp_path / "bare.git"                                                   # a worktree of a bare repository: none either
+    (bare / "worktrees" / "wt1").mkdir(parents=True)
+    (bare / "worktrees" / "wt1" / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt / ".git").write_text(f"gitdir: {(bare / 'worktrees' / 'wt1').as_posix()}\n", encoding="utf-8")
+    with pytest.raises(singleton.SharedRootError):
+        singleton.shared_root(wt)
+
+
+def test_the_probe_run_from_a_worktree_sees_the_lock_the_main_checkout_holds(tmp_path):
+    """The keepalive's command line, run with the worktree as ROOT, while another process holds the lock from the main checkout."""
+    primary, wt = _linked_worktree(tmp_path)
+    code = ("import sys; from pathlib import Path; from apex import singleton; "
+            "h = singleton.hold('mainnet', Path(sys.argv[1])); print('held' if h else 'busy', flush=True); sys.stdin.read()")
+    probe = ("import sys; from pathlib import Path; import apex.singleton as s; s.ROOT = Path(sys.argv[1]); "
+             "sys.exit(s.main(['held', 'mainnet']))")
+    p = subprocess.Popen([sys.executable, "-c", code, str(primary)], cwd=REPO, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "held"
+        r = subprocess.run([sys.executable, "-c", probe, str(wt)], cwd=REPO, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and r.stdout.strip() == "held", r.stderr
+    finally:
+        p.stdin.close()
+        p.wait(timeout=30)
+    r = subprocess.run([sys.executable, "-c", probe, str(wt)], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and r.stdout.strip() == "free", r.stderr
+
+
+def test_this_checkout_resolves_to_the_same_main_checkout_git_names():
+    """Read only: no lock is taken. In a linked worktree the default root must be git's own common-dir parent."""
+    try:
+        out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=REPO, capture_output=True,
+                             text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("git is not available")
+    if out.returncode != 0 or not (REPO / ".git").exists():
+        pytest.skip("not a git checkout")
+    common = Path(out.stdout.strip()).resolve()
+    assert singleton.shared_root(REPO).resolve() == (common.parent if common.name == ".git" else REPO)
