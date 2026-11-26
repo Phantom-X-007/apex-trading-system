@@ -100,12 +100,35 @@ def a_runner_flatten(p: dict) -> dict:
     return _flag(d / "FLATTEN", _bool(p), "operator flatten from the Control Center")
 
 
-def a_testnet_gear(p: dict) -> dict:
+GEAR_MIN, GEAR_MAX = 1.0, 5.0
+
+
+def _finite(v: Any, what: str) -> float:
+    """A finite number from the page: never a bool (float(True) is 1.0), never NaN or Inf ('nan', 'inf' and 1e309 all parse)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        raise Refusal(f"{what} must be a number")
     try:
-        g = float(p.get("value"))
-    except (TypeError, ValueError):
-        raise Refusal("gear must be a number")
-    if not math.isfinite(g) or not 1.0 <= g <= 5.0:
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        raise Refusal(f"{what} must be a number")
+    if not math.isfinite(x):
+        raise Refusal(f"{what} must be a finite number")
+    return x
+
+
+def _read_gear(path: Path) -> Optional[float]:
+    """A gear read from a state file, or None when it is missing, unparsable, non-finite or outside 1..5. The glide used to step from
+    whatever parsed, so 'inf' or 'nan' in gear.txt was written back as 'inf'/'nan', and an out-of-range target walked the gear past 5."""
+    try:
+        g = float(D._first_line(path) or "")
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return g if math.isfinite(g) and GEAR_MIN <= g <= GEAR_MAX else None
+
+
+def a_testnet_gear(p: dict) -> dict:
+    g = _finite(p.get("value"), "gear")
+    if not GEAR_MIN <= g <= GEAR_MAX:
         raise Refusal("gear must be between 1 and 5 (the copy reads anything else as 1)")
     path = D.TESTNET / "gear.txt"
     before = D._first_line(path)
@@ -121,14 +144,15 @@ GLIDE_EVERY_MIN = 50.0
 
 
 def _glide_step(now: dt.datetime, target: float) -> Optional[dict]:
+    if isinstance(target, bool) or not isinstance(target, (int, float)) or not math.isfinite(target) or not GEAR_MIN <= target <= GEAR_MAX:
+        return None                                               # fail closed: no step toward a target the copy would not accept
     path = D.TESTNET / "gear.txt"
-    try:
-        cur = float(D._first_line(path) or 1.0)
-    except (TypeError, ValueError):
-        cur = 1.0
+    cur = _read_gear(path) or GEAR_MIN                            # the copy reads anything outside 1..5 as 1
     if abs(cur - target) < 1e-9:
         return None
-    nxt = cur + max(-GLIDE_STEP, min(GLIDE_STEP, target - cur))
+    nxt = min(GEAR_MAX, max(GEAR_MIN, cur + max(-GLIDE_STEP, min(GLIDE_STEP, target - cur))))
+    if not math.isfinite(nxt):
+        return None
     _atomic_write(path, f"{nxt:g}\n")
     _flag(D.TESTNET / "FORCE", True, f"gear glide step to {nxt:g}x")       # a new gear is traded only by a pass that trades: the next hourly one
     rec = {"at": now.isoformat(), "from": cur, "to": nxt, "target": target}
@@ -140,18 +164,12 @@ def _glide_step(now: dt.datetime, target: float) -> Optional[dict]:
 def a_testnet_gear_glide(p: dict) -> dict:
     """Move the gear to a target one step an hour, so each pass trades a fifth of the book or less and stays near the top of thin testnet
     books (2026-11-17: a single jump from 5x would sweep them). The first step is taken now; the app takes the rest (gear_glide_tick)."""
-    try:
-        g = float(p.get("value"))
-    except (TypeError, ValueError):
-        raise Refusal("the gear target must be a number")
-    if not math.isfinite(g) or not 1.0 <= g <= 5.0:
+    g = _finite(p.get("value"), "the gear target")
+    if not GEAR_MIN <= g <= GEAR_MAX:
         raise Refusal("the gear target must be between 1 and 5")
     _atomic_write(D.TESTNET / GEAR_TARGET, f"{g:g}\n")
     wait = D.glide_wait()
-    try:
-        at_target = abs(float(D._first_line(D.TESTNET / "gear.txt") or 1.0) - g) < 1e-9
-    except (TypeError, ValueError):
-        at_target = False
+    at_target = abs((_read_gear(D.TESTNET / "gear.txt") or GEAR_MIN) - g) < 1e-9
     if wait and not at_target:                                    # an earlier step is still untraded: this glide's first step follows that pass
         return {"file": "state/testnet/gear.txt", "note": f"moving to {g:g}x, one step after each ok pass; the first step waits: {wait}"}
     step = _glide_step(dt.datetime.now(dt.timezone.utc), g)
@@ -170,15 +188,11 @@ def gear_glide_tick(now: Optional[dt.datetime] = None) -> Optional[dict]:
     if not tp.exists():
         return None
     now = now or dt.datetime.now(dt.timezone.utc)
-    try:
-        target = float(D._first_line(tp))
-    except (TypeError, ValueError):
+    target = _read_gear(tp)
+    if target is None:                                            # unparsable, NaN/Inf or outside 1..5: drop it rather than step toward it
         tp.unlink(missing_ok=True)
         return None
-    try:
-        cur = float(D._first_line(D.TESTNET / "gear.txt") or 1.0)
-    except (TypeError, ValueError):
-        cur = 1.0
+    cur = _read_gear(D.TESTNET / "gear.txt") or GEAR_MIN
     if abs(cur - target) < 1e-9:
         tp.unlink(missing_ok=True)
         return None
@@ -288,11 +302,8 @@ def a_book_command(p: dict) -> dict:
         raise Refusal(f"command must be one of {', '.join(sorted(BOOK_CMDS))}")
     name, clean = cmd["cmd"], {"cmd": cmd["cmd"]}
     if name == "size_multiplier":
-        try:
-            v = float(cmd.get("value"))
-        except (TypeError, ValueError):
-            raise Refusal("size_multiplier needs a number")
-        if not math.isfinite(v) or not 0.0 <= v <= 2.0:
+        v = _finite(cmd.get("value"), "size_multiplier")
+        if not 0.0 <= v <= 2.0:
             raise Refusal("size_multiplier must be within 0..2")
         clean["value"] = v
     elif name in ("disable_strategy", "enable_strategy"):
@@ -307,10 +318,15 @@ def a_book_command(p: dict) -> dict:
     elif name == "circuit_level":
         lvl = cmd.get("level")
         if lvl is not None:
-            try:
-                lvl = int(lvl)
-            except (TypeError, ValueError):
+            if isinstance(lvl, bool):                             # int(True) is 1
                 raise Refusal("level must be 0..5 or null")
+            try:
+                n = int(lvl)                                      # int(inf) raises OverflowError, int(nan) ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise Refusal("level must be 0..5 or null")
+            if isinstance(lvl, float) and lvl != n:               # 2.7 was silently truncated to 2
+                raise Refusal("level must be 0..5 or null")
+            lvl = n
             if lvl not in range(6):
                 raise Refusal("level must be 0..5 or null")
         clean["level"] = lvl
