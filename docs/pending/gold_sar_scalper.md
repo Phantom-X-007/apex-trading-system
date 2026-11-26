@@ -197,3 +197,21 @@ result as stated above.
 - The broker's clock is checked before use: the offset of the server clock from UTC is measured month by month against Binance XAUUSDT's exchange clock
   (minute returns, lags -4 h to +4 h), and the measured offset is used if it differs from the New York + 7 h rule.
 - The tester parity sample uses the same MetaQuotes-Demo week in the Strategy Tester and the simulator (the EA dumps the ticks it saw).
+
+## Addendum 2 (2026-11-26, written after the parity week and before any full development grid on the MT5 cell or any holdout)
+
+What the parity work showed, on development data only (2026-02-02 to 2026-02-06, the video's default setting, gross of fees, 10 oz):
+- The Strategy Tester and the simulator agree fill for fill (376,049 fills). Both fill a triggered stop at the triggering tick.
+- On that rule both feeds show a large gross profit: MetaQuotes-Demo +$279,108 after spread, Binance XAUUSDT +$258,049 after spread (before fees).
+  The simulator shows no such profit on random walks, so this is not an engine bias.
+- The profit lives in the first milliseconds after a trigger. If a triggered stop fills at the first tick at least L ms later, MetaQuotes-Demo gives
+  +$10,012 at 1 ms, +$2,626 at 10 ms, -$67,155 at 50 ms and -$196,576 at 250 ms; Binance gives +$277,623, +$32,627, -$37,306 and -$97,883. A real
+  server-side stop is an order sent after the triggering print has finished matching, so it cannot fill at the triggering tick inside a sweep.
+
+Two changes, both stricter, fixed now:
+1. **Execution realism is part of both bars.** The development bar and the holdout pass bar also require the selected setting to be net positive with a
+   **50 ms fill latency** (`fill_latency_ms = 50`: a triggered stop or SL fills at the bid/ask of the first tick at least 50 ms after the trigger, with the
+   registered slippage model on top). 1, 10 and 250 ms are reported as well. The registered zero-latency rule stays the base case (it is the tester's rule).
+2. **Both stops on one tick.** When one tick triggers both resting stops (a spread wider than the two stops apart), a one-way venue (Binance, Hyperliquid)
+   fills both and ends flat; an MT5 hedging account fills both and the EA closes the leg with the smaller overshoot at market on the same tick (the EA does
+   exactly this). Earlier runs filled only one leg; every cell is rerun with this rule.
