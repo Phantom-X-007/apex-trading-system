@@ -4,6 +4,7 @@ import contextlib
 import json
 import math
 import random
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -21,9 +22,10 @@ def _book(tmp_path, positions, families=None, as_of=FRESH, nav="200000.00", name
     return p
 
 
-def _gm(tmp_path, weights, as_of=FRESH, name="gm.json"):
+def _gm(tmp_path, weights, as_of=FRESH, name="gm.json", key="target_weights"):
+    # The producer's shape: apex.fund.grand_main_live_shadow writes hl_only_snapshot.target_weights.
     p = tmp_path / name
-    p.write_text(json.dumps({"as_of_utc": as_of, "hl_only_snapshot": {"latest_target_weights": weights}}), encoding="utf-8")
+    p.write_text(json.dumps({"as_of_utc": as_of, "hl_only_snapshot": {key: weights}}), encoding="utf-8")
     return p
 
 
@@ -187,10 +189,10 @@ def test_grand_main_overlay_fails_closed_with_a_note(tmp_path):
     cases = {
         "stale": _gm(tmp_path, {"btc_trend": 0.4}, as_of="2026-11-23T02:00:00Z", name="stale.json"),
         "in the future": _gm(tmp_path, {"btc_trend": 0.4}, as_of="2026-11-25T05:00:00Z", name="future.json"),
-        "no latest_target_weights": tmp_path / "nokey.json",
+        "no target_weights": tmp_path / "nokey.json",
         "unavailable": tmp_path / "torn.json",
     }
-    (tmp_path / "nokey.json").write_text(json.dumps({"as_of_utc": FRESH, "hl_only_snapshot": {"target_weights": {"btc_trend": 0.4}}}), encoding="utf-8")
+    (tmp_path / "nokey.json").write_text(json.dumps({"as_of_utc": FRESH, "hl_only_snapshot": {"weights": {"btc_trend": 0.4}}}), encoding="utf-8")
     # Not a torn file: a torn file takes fsutil's corrupt-file path, which tells the owner through hl_status.popup.
     (tmp_path / "torn.json").write_text(json.dumps([{"as_of_utc": FRESH}]), encoding="utf-8")
     for why, path in cases.items():
@@ -222,3 +224,21 @@ def test_hourly_maps_omni_to_stack_omni(monkeypatch):
     monkeypatch.setattr(se, "state_lock", contextlib.nullcontext)
     se.hourly(omni=True, env={})
     assert seen["state"] == se.STATE_OMNI and seen["extras"] is se._omni_extras and seen["hedge"] is False
+
+
+def test_grand_main_overlay_reads_the_key_the_producer_writes(tmp_path):
+    # The producer (grand_main_live_shadow) writes hl_only_snapshot.target_weights; the reader once asked only for latest_target_weights.
+    src = Path("apex/fund/grand_main_live_shadow.py").read_text(encoding="utf-8")
+    assert '"hl_only_snapshot": hl_snapshot_box' in src and '"target_weights"' in src
+    new = se._omni_live_edge_extras(NOW, book_path=tmp_path / "none", gm_path=_gm(tmp_path, {"btc_trend": 0.4}, name="new.json"))
+    old = se._omni_live_edge_extras(NOW, book_path=tmp_path / "none", gm_path=_gm(tmp_path, {"btc_trend": 0.4}, name="old.json", key="latest_target_weights"))
+    assert new[0] == old[0] == {"BTC": pytest.approx(0.08)}
+
+
+def test_grand_main_sleeves_that_name_no_coin_add_nothing_and_say_so(tmp_path):
+    # Today's real Grand Main sleeves (2026-11-25 snapshot) are multi-coin books: none names PAXG/BTC/ETH/SOL, so no tilt.
+    real = {"core_hl_carry_binance_ranked": 0.579242, "core_ma50_trend_20coin": 0.11203,
+            "hl_native_carry_unlock_netted": 0.13504, "hl_native_pm_hype_hedge": 0.501303}
+    w, notes = se._omni_live_edge_extras(NOW, book_path=tmp_path / "none", gm_path=_gm(tmp_path, real))
+    assert w == {}
+    assert "grand_main_hl: none of 4 sleeves names a tilted coin (PAXG, BTC, ETH, SOL), adds nothing" in notes
