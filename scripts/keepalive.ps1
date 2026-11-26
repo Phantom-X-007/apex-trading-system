@@ -239,7 +239,7 @@ if ((Test-Path (Join-Path $root "state\twin_exec\RUN")) -and -not (Running "apex
 
 # Wave 23: Unified Master All-Stacks & 16-Family Live-Marked Paper Loop (zero keys, zero live orders; auto-heals after reboot).
 # Only once the script exists: it lands in a separate change, and without this every pass started a cmd.exe that failed at once.
-if ((Test-Path (Join-Path $root "scripts\run_master_all_stacks.py")) -and -not (Running "run_master_all_stacks.py --loop")) {
+if ((Test-Path (Join-Path $root "scripts\run_master_all_stacks.py")) -and -not (Running "run_master_all_stacks.py --loop" "master_all_stacks")) {
     $masLine = "`"$python`" -X specialize=0 scripts\run_master_all_stacks.py --loop --interval-min 15 >> logs\master_all_stacks.log 2>&1"
     Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $masLine
     Note "started scripts\run_master_all_stacks.py --loop"
@@ -281,7 +281,7 @@ if ($utc.Hour -ge 2 -and -not $handedOver) {
 # The direction-neutral carry forward book (paper only, no keys, no orders; owner approval 2026-11-26): every run hands it to the
 # script with --if-due, which ticks once per exchange hour and is silent otherwise (apex/fund/carry_forward_book.py). Its state is in
 # state\paper\carry_book. Not started while a previous tick still runs. Relative, unquoted output path, as for the evidence copy.
-if ((Test-Path (Join-Path $root "scripts\run_carry_book.py")) -and -not (Running "run_carry_book.py")) {
+if ((Test-Path (Join-Path $root "scripts\run_carry_book.py")) -and -not (Running "run_carry_book.py" "carry_book")) {
     $line = "`"$python`" -X specialize=0 scripts\run_carry_book.py --if-due >> logs\carry_book.log 2>&1"
     Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
 }
