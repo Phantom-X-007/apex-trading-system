@@ -3186,6 +3186,77 @@ def _read_jsonl_tail(path: Path, max_lines: int = 120) -> List[Dict[str, Any]]:
     return out
 
 
+MEV_MEASURED_MIN_HOURS = 24.0     # no yearly figure from less than a day of clean scan coverage
+MEV_COMPETITION_HAIRCUT = 0.5     # other searchers see the same gaps: assume we win half of what our own simulation priced
+
+
+def _load_measured_mev(base: Path) -> Dict[str, Any]:
+    """Measured MEV capture from real-chain dry runs (scripts/mev_measured_capture.py ledger). Nothing here is a constant or a model:
+    every figure is a sum over recorded keeper sessions, and the yearly line stays None until MEV_MEASURED_MIN_HOURS of coverage."""
+    empty: Dict[str, Any] = {"available": False, "provenance": "MEASURED_DRY_RUN_REAL_CHAIN", "sessions": 0,
+                             "min_hours_for_projection": MEV_MEASURED_MIN_HOURS, "competition_haircut": MEV_COMPETITION_HAIRCUT}
+    p = base / "state" / "paper" / "mev_measured" / "sessions.json"
+    try:
+        doc = _lh_strict_loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return empty
+    rows = [r for r in (doc.get("sessions") if isinstance(doc, dict) and isinstance(doc.get("sessions"), list) else []) if isinstance(r, dict)]
+    if not rows:
+        return empty
+    cov = sum(_lh_fnum(r.get("coverage_hours"), 6) or 0.0 for r in rows)
+    would = sum(_lh_fnum(r.get("would_capture_usd"), 6) or 0.0 for r in rows)
+    pairs: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        for q in r.get("pairs") if isinstance(r.get("pairs"), list) else []:
+            if not isinstance(q, dict):
+                continue
+            key = _lh_sval(q.get("pools"), 100)
+            mx, fee = _lh_fnum(q.get("max_spread_bp"), 2), _lh_fnum(q.get("fee_bp"), 2)
+            if not key or mx is None or fee is None or fee <= 0:
+                continue
+            cur = pairs.setdefault(key, {"pools": key, "pair": _lh_sval(q.get("pair"), 24) or "?", "fee_bp": fee, "max_spread_bp": mx, "scans": 0, "beats": 0})
+            cur["fee_bp"] = max(cur["fee_bp"], fee)
+            cur["max_spread_bp"] = max(cur["max_spread_bp"], mx)
+            cur["scans"] += _lh_inum(q.get("scans")) or 0
+            cur["beats"] += _lh_inum(q.get("beats")) or 0
+    pair_rows = sorted(pairs.values(), key=lambda q: (-q["max_spread_bp"] / q["fee_bp"], q["pools"]))[:8]
+    last = max(rows, key=lambda r: str(r.get("started_utc") or ""))
+    per_day = (would / cov * 24.0) if cov > 0 else None
+    enough = cov >= MEV_MEASURED_MIN_HOURS
+    bests = [b for b in (_lh_fnum(r.get("best_over_hurdle_bp"), 2) for r in rows) if b is not None]
+    return {
+        **empty,
+        "available": True,
+        "sessions": len(rows),
+        "coverage_hours": round(cov, 2),
+        "scans_ok": sum(_lh_inum(r.get("scans_ok")) or 0 for r in rows),
+        "scans_failed": sum(_lh_inum(r.get("scans_failed")) or 0 for r in rows),
+        "opportunities_priced": sum(_lh_inum(r.get("opportunities_priced")) or 0 for r in rows),
+        "executed": sum(_lh_inum(r.get("executed")) or 0 for r in rows),
+        "would_capture_usd": round(would, 2),
+        "would_capture_usd_per_day": None if per_day is None else round(per_day, 2),
+        "hurdle_beat_scans": sum(_lh_inum(r.get("hurdle_beat_scans")) or 0 for r in rows),
+        "best_over_hurdle_bp": max(bests) if bests else None,
+        "hours_short": round(max(0.0, MEV_MEASURED_MIN_HOURS - cov), 1),
+        "projected_12m_usd": round(per_day * 365.0 * MEV_COMPETITION_HAIRCUT, 0) if (enough and per_day is not None) else None,
+        "latest": {
+            "label": _lh_sval(last.get("label"), 80),
+            "started_utc": _lh_sval(last.get("started_utc"), 40),
+            "ended_utc": _lh_sval(last.get("ended_utc"), 40),
+            "rpc": _lh_sval(last.get("rpc"), 12) or "unknown",
+            "pools": _lh_inum(last.get("pools")) or 0,
+            "scans_ok": _lh_inum(last.get("scans_ok")) or 0,
+            "scans_failed": _lh_inum(last.get("scans_failed")) or 0,
+            "latency_ms_p50": _lh_inum(last.get("latency_ms_p50")),
+            "latency_ms_p90": _lh_inum(last.get("latency_ms_p90")),
+            "borrowers_tracked": _lh_inum(last.get("borrowers_tracked")) or 0,
+            "liquidatable_max": _lh_inum(last.get("liquidatable_max")) or 0,
+            "closest_hf_min": _lh_fnum(last.get("closest_hf_min"), 4),
+        },
+        "pairs": pair_rows,
+    }
+
+
 def _load_live_launch_hub(
     base: Path,
     *,
@@ -3204,7 +3275,9 @@ def _load_live_launch_hub(
     """
     lock_p = base / "mev_bot" / "launch_lock.json"
     art_p = base / "mev_bot" / "artifacts" / "ApexAtomicFlashExecutor.json"
-    bundle_p = base / "state" / "releases" / "apex-mev-launch-v1.tar.gz"
+    bundle_p = next((base / "state" / "releases" / f"apex-mev-launch-v{v}.tar.gz" for v in (2, 1)
+                     if (base / "state" / "releases" / f"apex-mev-launch-v{v}.tar.gz").is_file()),
+                    base / "state" / "releases" / "apex-mev-launch-v2.tar.gz")
     preflight_p = base / "state" / "paper" / "mev_bot" / "deploy_preflight.json"
     deployed_p = base / "state" / "paper" / "mev_bot" / "deployed_executor.json"
     ws_log_p = base / "state" / "paper" / "mev_bot" / "ws_events.jsonl"
@@ -3334,7 +3407,7 @@ def _load_live_launch_hub(
             "sealed_at_utc": _lh_sval(lock_d.get("sealedAtUtc"), 48),
             "frozen_bundle_ready": bundle_ready,
             "frozen_bundle_kb": bundle_kb,
-            "frozen_bundle_path": "state/releases/apex-mev-launch-v1.tar.gz",
+            "frozen_bundle_path": f"state/releases/{bundle_p.name}",
             "whitelist_verified": bool(pref_d.get("allTargetsHaveBytecode")),
             "whitelist_count": len(pref_d.get("verifiedWhitelist") or []),
             "est_deploy_gas_usd": _lh_fnum(pref_d.get("estDeployGasUsd"), 4),
@@ -3380,71 +3453,7 @@ def _load_live_launch_hub(
             "bubloo_launches_scanned": _lh_inum(bm_cnt.get("launches_scanned")) or 0,
             "bubloo_rug_vetoes": _lh_inum(bm_cnt.get("rug_vetoes")) or 0,
         },
-        "projected_stages": {
-            "provenance": "PROJECTED_HAIRCUTTED_LAUNCH_MODEL",
-            "note": "Haircutted projections (not guaranteed returns). Kept strictly separate from real live account fills.",
-            "stages": [
-                {
-                    "id": "zero",
-                    "label": "$0 Capital (Gas Only)",
-                    "capital_usd": 0,
-                    "setup_note": "~$150 gas-only wallet ($50–$100 HYPE + 0.5 SOL). Uses $500M+ protocol pools per block.",
-                    "mev_share_pct": 100,
-                    "capital_share_pct": 0,
-                    "month1": {
-                        "conservative_usd": 2000, "conservative_ann_label": "$24k/yr",
-                        "base_usd": 8000, "base_ann_label": "$96k/yr",
-                        "max_usd": 20000, "max_ann_label": "$240k/yr",
-                    },
-                    "year1_compounded": {
-                        "conservative_total": "$24k extracted", "conservative_detail": "Pure gas-only cash flow — $0 principal risk",
-                        "base_total": "$96k extracted", "base_detail": "Funds your $10k+ trading balance out of pure profit",
-                        "max_total": "$240k extracted", "max_detail": "High-volatility / liquidation cascade upside",
-                    },
-                },
-                {
-                    "id": "10k",
-                    "label": "$10,000 Live Balance",
-                    "capital_usd": 10000,
-                    "setup_note": "All $0-Capital MEV + $5k Zero-Delta Funding Arb + $3.5k Focused Perps + $1.5k Bubloo Ladders.",
-                    "mev_share_pct": 90,
-                    "capital_share_pct": 10,
-                    "month1": {
-                        "conservative_usd": 2540, "conservative_ann_label": "305%/yr",
-                        "base_usd": 8920, "base_ann_label": "1,070%/yr",
-                        "max_usd": 21460, "max_ann_label": "2,575%/yr",
-                    },
-                    "year1_compounded": {
-                        "conservative_total": "$45k (+350%)", "conservative_detail": "$34k account + $11k locked cash banked",
-                        "base_total": "$147k (+1,370%)", "base_detail": "$105k account + $42k locked cash · Month 12: ~$17.6k/mo",
-                        "max_total": "$440k (+4,300%)", "max_detail": "$310k account + $130k locked cash · Month 12: ~$65k/mo",
-                    },
-                },
-                {
-                    "id": "200k",
-                    "label": "$200,000 Live Balance",
-                    "capital_usd": 200000,
-                    "setup_note": "NO Split-Venue Dilution: 65% Hyperliquid + 35% Bybit/Binance + Crash Puts + all $0-Capital MEV on top.",
-                    "mev_share_pct": 17,
-                    "capital_share_pct": 83,
-                    "month1": {
-                        "conservative_usd": 22000, "conservative_ann_label": "132%/yr",
-                        "base_usd": 47000, "base_ann_label": "282%/yr",
-                        "max_usd": 100000, "max_ann_label": "600%/yr",
-                    },
-                    "year1_compounded": {
-                        "conservative_total": "$615k (+208%)", "conservative_detail": "$490k account + $125k locked cash · Month 12: ~$41k/mo",
-                        "base_total": "$1.29M (+545%)", "base_detail": "$960k account + $325k locked cash · Month 12: ~$120k/mo",
-                        "max_total": "$2.70M (+1,250%)", "max_detail": "$1.95M account + $750k locked cash · Month 12: ~$280k/mo",
-                    },
-                },
-            ],
-            "saas_track": [
-                {"clients": 1, "monthly_usd": 15000, "annual_usd": 180000},
-                {"clients": 3, "monthly_usd": 45000, "annual_usd": 540000},
-                {"clients": 5, "monthly_usd": 75000, "annual_usd": 900000},
-            ],
-        },
+        "measured_mev": _load_measured_mev(base),
     }
 
 

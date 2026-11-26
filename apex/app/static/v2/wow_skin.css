@@ -5136,6 +5136,21 @@ body[data-density="simple"] #rail-links {
 .lh-srow.is-next .lh-sico { background: rgba(255, 198, 92, 0.2); color: #ffc65c; }
 .lh-stxt { flex: 1 1 auto; font-size: 13px; color: #e2e8f0; }
 
+/* Launch hub: measured MEV capture panel (real-chain dry runs; no projected constants) */
+.lh-mm-sub { margin: 2px 0 10px; font-size: 11.5px; color: #94a3b8; line-height: 1.45; }
+.lh-mm-bars { display: flex; flex-direction: column; gap: 9px; }
+.lh-mm-row .lh-bar-lbl span { overflow-wrap: anywhere; }
+.lh-mm-track { position: relative; overflow: visible; }
+.lh-mm-fill { background: linear-gradient(90deg, rgba(255, 106, 43, 0.55), #ff6a2b); }
+.lh-mm-fill.is-over { background: linear-gradient(90deg, #ff6a2b, #34d399); }
+.lh-mm-fee { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: #ffc65c; }
+.lh-legend .c-fee { background: #ffc65c; }
+.lh-bar-val b.lh-mm-under { color: #f8fafc; }
+.lh-mm-year b { color: #f8fafc; }
+.lh-mm-foot { margin-top: 8px; font-size: 11px; color: #8e96a4; line-height: 1.45; overflow-wrap: anywhere; }
+.lh-mm-empty { display: flex; flex-direction: column; gap: 4px; padding: 18px 4px; font-size: 12.5px; color: #cbd5e1; }
+.lh-mm-empty span { color: #94a3b8; font-size: 11.5px; }
+
 @media (max-width: 980px) {
   .lh-hero-grid,
   .lh-live-grid {
