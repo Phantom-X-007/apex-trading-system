@@ -17,12 +17,15 @@ import { bigBlocksAction } from "../../hl_big_blocks.mjs";
 const gwei = (n) => ethers.parseUnits(String(n), "gwei");
 
 describe("fee and profit policy", () => {
-  test("fee plan caps maxFeePerGas and refuses when the base fee is above the cap", () => {
+  test("fee plan: the cap bounds the base-fee allowance, the priority fee sits on top, and a base fee above the cap refuses", () => {
     const ok = feePlan({ baseFeeWei: gwei(0.1), priorityWei: gwei(0.01), maxGasWei: gwei(2) });
     assert.equal(ok.ok, true);
     assert.equal(ok.maxFeePerGas, gwei(0.21));
+    assert.equal(ok.baseAllowanceWei, gwei(0.2));
     const capped = feePlan({ baseFeeWei: gwei(1.5), priorityWei: gwei(0.5), maxGasWei: gwei(2) });
-    assert.equal(capped.maxFeePerGas, gwei(2), "never above the configured cap");
+    assert.equal(capped.baseAllowanceWei, gwei(2), "the base-fee allowance never exceeds the configured cap");
+    assert.equal(capped.maxFeePerGas, gwei(2.5), "v2.1: the bid is added on top of the capped allowance");
+    assert.equal(capped.maxPriorityFeePerGas, gwei(0.5), "the whole bid stays payable (allowance >= base fee)");
     assert.equal(feePlan({ baseFeeWei: gwei(3), priorityWei: 0n, maxGasWei: gwei(2) }).ok, false);
   });
 
