@@ -141,3 +141,67 @@
   - Merge the `docs/pending/stopgrid_trial.md` cluster (+1 → 321).
   - Optionally run the frozen zero-capital XYZ100 forward replay at day 28/56.
   - `scripts/record_hip3_tape.py` was not run or scheduled. The WebSocket recorder already captures XYZ100/SP500.
+
+---
+
+## 2026-11-26 (Claude Opus 5.5, lead): extraction research, kit v2.1, carry book, two video EAs, MT5 guard
+
+**Merged (each with a green Fast Gate):**
+
+| PR | What |
+|---|---|
+| #141, #143 | Research `docs/research/mev/` A–G plus its index; a `docs/pending` note on the USDC/USDT basis rule |
+| #142 | Paper carry forward book (`apex/fund/carry_forward_book.py`) |
+| #144 (lane-b) | keepalive ticks the carry book with `--if-due` |
+| #145, #146 (lane-b) | **MEV kit v2.1** |
+| #147 | Stop-grid video EA study |
+| #148 | Gold SAR video EA study |
+| #149 | MT5 guard |
+
+**Kit v2.1:**
+- 13 verified pools: native USDC, the USDC/USDT0 bridges, kHYPE, and Ramses/KittenSwap through fail-closed lookups.
+- The owner's priority-bid rule: up to 30% of net, $250 per tx, a daily cap, and reverts charged.
+- `morpho_scanner.mjs`, sealed.
+- Lock 15/15; bytecode `776128b7…` unchanged; 87/87 tests.
+
+**Measured findings (research A–G):**
+- **HyperEVM arbitrage:** the whole market is about $0.8k/day net across 70 bots, and the top 3 take 79%.
+- **Morpho liquidations:**
+  - nothing liquidatable now; −20% HYPE opens $185k of bonus;
+  - the 80–90% liquidators are RedStone Atom OEV executors, and joining means contacting RedStone (owner's call).
+- **Dead:**
+  - CEX-DEX against HyperCore: $3/day at best;
+  - HL vs Binance dislocations: it's the USDC/USDT basis.
+- **Neutral carry:**
+  - HL HYPE carry: ~11%/yr;
+  - Binance spot vs HL perp: 8–10%;
+  - leveraged LST carry: 11–14%, ~$1M capacity.
+
+**Video EAs:**
+- **Stop grid:** no edge anywhere (HL majors −45 to −79%).
+- **Gold SAR:** no cell passes.
+  - Its apparent edge is the MT5 tester filling stops at the trigger tick: +$280k at 0 ms, −$73k at 50 ms.
+  - Before believing any tick-scale MT5 result, rerun it at a 10–50 ms fill delay.
+
+**#149:**
+- The `apex/cli.py` mt5 path could open orders on any logged-in account; `MT5Broker.market_order` now refuses unless the account is a demo.
+- The check is fail-closed, re-runs on every order, and only `APEX_MT5_ALLOW_LIVE=1` unlocks it.
+- Close and SL are never blocked.
+
+**Running (PC):**
+- Dry run 3 (v2 kit, 24 h): `state/paper/mev_bot_run3/driver.mjs`.
+- Dry run 5 (sealed v2.1 with the Morpho scanner, 24 h, from 03:38 UTC): `state/paper/mev_bot_run5/driver.mjs`.
+- Both feed `state/paper/mev_measured/sessions.json` (5 sessions, $0 would-capture so far).
+- Carry book: hourly through keepalive.
+
+**Open for the owner:**
+1. Trial registration (+2: stop grid and gold SAR, 320 → 322) touches the protected `apex/trials.py` and `docs/HL_EDGE.md`, so it needs an explicit yes.
+2. Kit deploy inputs:
+   - cold owner and treasury;
+   - a hot wallet funded with HYPE;
+   - a private RPC;
+   - a Tokyo VPS;
+   - raise `APEX_MAX_DAILY_GAS_HYPE` (0.5 binds before the bid cap; suggested 5);
+   - `setWhitelistedBatch` for the new pools.
+3. RedStone Atom onboarding (contacting a third party).
+4. The mainnet pilot cap and arming. The `hl_core` 12-week verdict is about 2027-01-28.
