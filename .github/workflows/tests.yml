@@ -176,6 +176,13 @@ jobs:
             tests/test_app_sentinel_hud.py \
             tests/test_portfolio_router.py \
             tests/test_arb_router.py \
+            tests/test_oev_oracle_engine.py \
+            tests/test_tenant_entitlements.py \
+            tests/test_multi_exec_orchestrator.py \
+            tests/test_vol_surface_engine.py \
+            tests/test_tca_microstructure.py \
+            tests/test_portfolio_risk_engine.py \
+            tests/test_onchain_flow_engine.py \
             tests/test_fast_gate_coverage.py
 
   full-suite:
