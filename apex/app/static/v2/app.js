@@ -427,6 +427,8 @@ const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "
   wrTab: "radar",
   wrOrient: "vertical",
   wrGateFilter: "ALL",
+  intelFilter: "ALL",
+  pendingFocusSel: null,
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 if (typeof document !== "undefined" && document.body && document.body.dataset) document.body.dataset.density = UI.density;
 const tnName = () => { const d = D("/api/desk"), o = D("/api/overview"); return (d && d.testnet_runner) || (o && o.testnet && o.testnet.runner) || null; };
@@ -1612,8 +1614,12 @@ PAGES.risk = {
       </div>
     </section></div>`;
     const opsHud = opsSentinelHudHtml(o, M("/api/overview"));
+    const svc = !VIEWER ? D("/api/services") : null;
+    const iwSrc = (svc && svc.intel_workbench) ? { ...o, intel_workbench: svc.intel_workbench } : o;
+    const iwPanel = intelWorkbenchHtml(iwSrc, M("/api/overview"));
     return `${wrBanner}<div class="row"><section class="card full"><h2>Emergency circuit breakers</h2>${stopAll}${flags}${killPanel}</section></div>
       ${opsHud}
+      ${iwPanel}
       <div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
       <div class="row"><section class="card"><h2>Protection when the machine is off</h2>${prot.join("")}</section><section class="card"><h2>Correlation &amp; clone guard</h2>${clones}</section></div>
       <div class="row pro-only"><section class="card full"><h2>${tip("Evidence-to-size governor", "Empirical Bayes + DSR shrinkage mapping dev, holdout and forward records into supported capital (read-only)")}</h2>${evPanel}</section></div>
@@ -1810,6 +1816,17 @@ function opsSentinelHudHtml(srcObj, metaObj) {
     </div>
     ${src("Read-only telemetry · ops_sentinel · carry_exec · catalog_manifest · telemetry_spine", stampAt, meta.cached)}
   </section></div>`;
+}
+
+function intelWorkbenchHtml(srcObj, metaObj) {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderWorkbenchHtml !== "function") return "";
+  return window.ApexIntelWorkbench.renderWorkbenchHtml(srcObj, {
+    meta: metaObj,
+    themeId: UI.themeId || "apex-ember",
+    filter: UI.intelFilter || "ALL",
+    isViewer: VIEWER,
+    hideBalance: HIDE,
+  });
 }
 
 function evidenceSizingHtml(a2, a2m) {
@@ -2039,20 +2056,21 @@ PAGES.system = {
         { h: "Value", f: (x) => `<span class="mono small">${esc(JSON.stringify((x.params || {}).value ?? ""))}</span>` }, { h: "Level", f: (x) => (x.level ? pill(x.level, x.level === "danger" ? "bad" : x.level === "caution" ? "warn" : "") : "") },
         { h: "Result", f: (x) => (x.ok ? pill("done", "ok") : pill("not done", "bad")) }, { h: "Detail", f: (x) => `<span class="small soft">${esc(x.error || (x.result && (x.result.note || x.result.file)) || "")}</span>` }, { h: "From", f: (x) => `<span class="small muted">${esc(x.client || "")}</span>` }], a.audit || [], { empty: "No controls used yet." })}</section></div>`;
     }
-    if (VIEWER) return `<div class="card"><h2>System overview</h2><p class="small soft">Operational machine diagnostics are restricted to the fund operator. Use <a href="#/system/guide">Guide ›</a> for methodology or <a href="#/home">Home ›</a> for live portfolio status.</p></div>${opsSentinelHudHtml(D("/api/overview"), M("/api/overview"))}`;
+    if (VIEWER) return `<div class="card"><h2>System overview</h2><p class="small soft">Operational machine diagnostics are restricted to the fund operator. Use <a href="#/system/guide">Guide ›</a> for methodology or <a href="#/home">Home ›</a> for live portfolio status.</p></div>${opsSentinelHudHtml(D("/api/overview"), M("/api/overview"))}${intelWorkbenchHtml(D("/api/overview"), M("/api/overview"))}`;
     const s = D("/api/services"), sm = M("/api/services"), h = D("/api/health"), o = D("/api/overview"), tn = D("/api/testnet");
     if (!s) return `<div class="card">${failNote("/api/services", null, "the services")}</div>`;
     const loops = s.loops || [], run = loops.filter((l) => l.running === true).length, optIn = loops.filter((l) => /opt-in/.test(l.note || "")).length;
     const fund = (s.ticks || {}).fund || {}, steps = (fund.last || {}).steps || [], m = s.machine || {};
     const bad = (h && h.bad) || [];
-    const opsHudSrc = (s.ops_sentinel || s.margin_defense || s.data_lake || s.telemetry_spine) ? s : o;
-    const opsHudMeta = (s.ops_sentinel || s.margin_defense || s.data_lake || s.telemetry_spine) ? sm : M("/api/overview");
+    const opsHudSrc = (s.ops_sentinel || s.margin_defense || s.data_lake || s.telemetry_spine || s.intel_workbench) ? s : o;
+    const opsHudMeta = (s.ops_sentinel || s.margin_defense || s.data_lake || s.telemetry_spine || s.intel_workbench) ? sm : M("/api/overview");
     return `<section class="kpis">
       ${kpi("Loops", `${run} of ${loops.length}`, `running${optIn ? `; ${optIn} opt-in` : ""}`, src("Session loops", sm.at, sm.cached))}
       ${kpi("Hourly run", `${steps.length} steps`, fund.last && fund.last.at ? `last ${esc(fund.last.at)}${fund.errors ? ` · ${fund.errors} errors in a row` : ""}` : "no tick on record", src("logs/fund_tick.log", sm.at, sm.cached))}
       ${kpi("Status check", bad.length ? `${bad.length} to look at` : "all clear", h ? `${h.took_s ?? "?"} s, ${(h.lines || []).length} lines` : "", h ? src("hl_status check", tms(h.at)) : "")}
       ${kpi("Machine", isNum(m.disk_free_gb) ? `${num(m.disk_free_gb, 0)} GB free` : esc(m.platform || "–"), `${isNum(m.mem_used_pct) ? `memory ${num(m.mem_used_pct, 0)}% used · ` : ""}Python ${esc(m.python || "?")}`, src("This PC", sm.at, sm.cached))}</section>
       ${opsSentinelHudHtml(opsHudSrc, opsHudMeta)}
+      ${intelWorkbenchHtml(opsHudSrc, opsHudMeta)}
       <div class="row"><section class="card wide"><h2>Always running</h2>${tbl([
         { h: "Loop", f: (l) => `<b>${esc(l.label)}</b>` }, { h: "State", f: (l) => (l.running === true ? pill("running", "ok") : l.running === false ? pill("stopped", "bad") : pill(/opt-in/.test(l.note || "") ? "off by design" : "unknown")) },
         { h: "Note", f: (l) => `<span class="small soft">${esc(l.note || "")}</span>` }], loops)}<span class="small muted">A stopped loop is restarted by the keepalive task within 15 minutes.</span></section>
@@ -3175,6 +3193,14 @@ PAGES.admin = {
   },
 };
 
+const _THEME_INLINE_KEYS = [];
+function applyTheme(themeId) {
+  if (typeof themeId === "string" && themeId.trim()) {
+    UI.themeId = themeId.trim();
+    store.set("themeId", UI.themeId);
+  }
+  applyBrand();
+}
 function applyBrand() {
   const a2 = D("/api/apex2"), br = a2 && a2.brand;
   if (typeof document === "undefined") return;
@@ -3188,11 +3214,20 @@ function applyBrand() {
     if (ed && br.edition) ed.textContent = `${br.short_name || "APEX"} · ${br.edition}`;
   }
   const themes = (a2 && Array.isArray(a2.themes)) ? a2.themes : [];
-  const chosen = themes.find((t) => t.id === activeTheme) || themes.find((t) => t.id === "apex-ember");
-  if (chosen && chosen.css_vars && document.documentElement && document.documentElement.style) {
-    for (const [k, v] of Object.entries(chosen.css_vars)) document.documentElement.style.setProperty(k, v);
-  } else if (br && br.custom_loaded && br.accent && document.documentElement && document.documentElement.style) {
-    document.documentElement.style.setProperty("--acid", br.accent);
+  const chosen = themes.find((t) => t.id === activeTheme);
+  if (document.documentElement && document.documentElement.style) {
+    while (_THEME_INLINE_KEYS.length) {
+      try { document.documentElement.style.removeProperty(_THEME_INLINE_KEYS.pop()); } catch (_) {}
+    }
+    if (chosen && chosen.css_vars) {
+      for (const [k, v] of Object.entries(chosen.css_vars)) {
+        document.documentElement.style.setProperty(k, v);
+        _THEME_INLINE_KEYS.push(k);
+      }
+    } else if (activeTheme === "apex-ember" && br && br.custom_loaded && br.accent) {
+      document.documentElement.style.setProperty("--acid", br.accent);
+      _THEME_INLINE_KEYS.push("--acid");
+    }
   }
 }
 function candleChart(rows, fills, o = {}) {
@@ -4544,42 +4579,80 @@ function guideHtml() {
 
 const logQ = () => ({ name: UI.logName, n: UI.logN, grep: UI.logGrep });
 
-/* ------------------------------------------------------------------------------------------ the command bar (Ctrl+K) */
+/* ------------------------------------------------------------------------------------------ the command bar (Ctrl+K / : / /) */
+function focusIntelTarget(sel) {
+  if (!sel || typeof document === "undefined") return false;
+  const target = $(sel, view) || $(sel);
+  if (!target) return false;
+  if (typeof target.scrollIntoView === "function") {
+    try { target.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) {}
+  }
+  if (typeof target.focus === "function") {
+    try { target.focus({ preventScroll: true }); } catch (_) {}
+  }
+  if (target.classList) {
+    target.classList.add("iw-focus-pulse");
+    setTimeout(() => { try { target.classList.remove("iw-focus-pulse"); } catch (_) {} }, 1600);
+  }
+  return true;
+}
 function cmdItems() {
   const out = [];
+  // First-class Bloomberg-style workstation mnemonics (searchable by code OR description)
+  out.push({ mnemonic: "OEV", label: "OEV & Multi-Oracle Radar (RedStone / Pyth)", hint: "OEV", go: "#/risk/limits", focusSel: '[data-intel-card="oev"]' });
+  out.push({ mnemonic: "VOL GEX", label: "Vol Surface, Dealer GEX & Zero-Gamma Flip", hint: "VOL · GEX", go: "#/risk/limits", focusSel: '[data-intel-card="vol"]' });
+  out.push({ mnemonic: "TCA", label: "Execution TCA, 30s Markout & L2 Slippage", hint: "TCA", go: "#/risk/limits", focusSel: '[data-intel-card="tca"]' });
+  out.push({ mnemonic: "FLOW DEPEG", label: "On-Chain Flow, Stablecoin Depeg & Bank-Run Radar", hint: "FLOW · DEPEG", go: "#/risk/limits", focusSel: '[data-intel-card="onchain"]' });
+  out.push({ mnemonic: "VAR STRESS", label: "Portfolio VaR/CVaR & 7-Crisis Stress Suite", hint: "VAR · STRESS", go: "#/risk/limits", focusSel: '[data-intel-card="risk"]' });
+  out.push({ mnemonic: "CROSS MM", label: "Portfolio Multi-Exec & Internal Crossing Router", hint: "CROSS · MM", go: "#/risk/limits", focusSel: '[data-intel-card="multi_exec"]' });
+  out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
+  out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
+  out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });
+  out.push({ mnemonic: "SIM", label: "Simulation & Strategy Studio (Stress Lab + SOR)", hint: "SIM", go: "#/strategies/studio" });
+  out.push({ mnemonic: "VENUES", label: "Multi-Venue Constellation & 4-Layer Connectivity Hub", hint: "VENUES", go: "#/treasury/venues" });
+  out.push({ mnemonic: "DATA", label: "Ops Sentinel & DuckDB Data Lake Status", hint: "DATA", go: "#/system/status" });
+  if (!VIEWER) out.push({ mnemonic: "ADMIN", label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
+  // Instant Theme Switch Mnemonics
+  out.push({ mnemonic: "AMBER", label: "Switch Theme → Bloomberg Amber", hint: "AMBER · THEME", theme: "bloomberg-amber" });
+  out.push({ mnemonic: "EMBER", label: "Switch Theme → APEX Ember (Default)", hint: "EMBER · THEME", theme: "apex-ember" });
+  out.push({ mnemonic: "OBSIDIAN", label: "Switch Theme → Obsidian Acid", hint: "OBSIDIAN · THEME", theme: "obsidian-acid" });
   for (const s of SECTIONS) {
     if (VIEWER && s.ownerOnly) continue;
     out.push({ label: s.label, hint: `${s.q} · g ${keyOfSection(s.id)}`, go: `#/${s.id}` });
     const tabs = tabsOf(s);
     for (const [k, t] of tabs) if (k !== tabs[0][0]) out.push({ label: `${s.label} › ${t}`, hint: "page", go: `#/${s.id}/${k}` });
   }
-  // Bloomberg-style quick institutional commands
+  // Additional institutional commands
   if (!VIEWER) out.push({ label: "NEW ACCOUNT SETUP & GO-LIVE WIZARD (Mainnet Launch Checklist)", hint: "SETUP · GOLIVE · ARM · g y", go: "#/treasury/golive" });
-  if (!VIEWER) out.push({ label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
   out.push({ label: "WAVE 20 UNCAPPED SUPER-STACK & 110-ENGINE ARSENAL", hint: "GRAND · W20 · uncapped · diamonds · 110 engines · g s", go: "#/strategies/arsenal" });
   out.push({ label: "LIVE PREDICTIONS, FORWARD DESK & EQUITY CURVES", hint: "PRED · 9 live feeds · 12x12 corr", go: "#/strategies/predictions" });
-  out.push({ label: "MULTI-VENUE CONSTELLATION & 4-LAYER CONNECTIVITY HUB", hint: "VENUES · 11 links · DATA/ADAPTER/AUTH/EXEC", go: "#/treasury/venues" });
   out.push({ label: "SVI OPTIONS VOL SURFACE & TAIL-CRASH INSURANCE", hint: "OPT · 30D/90D SVI · $0 principal", go: "#/markets/options" });
   out.push({ label: "PRO TERMINAL (Chart + Watchlist + Arb)", hint: "TERM · g p", go: "#/terminal" });
   out.push({ label: "VISUAL INTELLIGENCE COCKPIT (Constellation + Regime DNA)", hint: "COCKPIT · 5s brief", go: "#/home/cockpit" });
-  out.push({ label: "SIMULATION & STRATEGY STUDIO (7-Crisis Stress Lab + SOR)", hint: "SIM · offline sandbox", go: "#/strategies/studio" });
-  out.push({ label: "EXECUTIVE WAR ROOM (PnL Waterfall + AI Council + 10-Gate)", hint: "WAR · go-live board", go: "#/risk/warroom" });
   out.push({ label: "CROSS-VENUE ARB MATRIX", hint: "ARB · funding spreads", go: "#/markets/arb" });
   out.push({ label: "INTAFACED MARKET-MAKER DESK", hint: "MM · house liquidity", go: "#/treasury/desk" });
-  out.push({ label: "LP TEAR SHEET, AIMA DDQ & LICENSING", hint: "LP · DDQ · white-label", go: "#/treasury/licensing" });
   // "Where is…?": every page of the classic Control Center by the name its menu gave it, and its place here
   for (const [name, key] of OLD_NAMES) if (!(VIEWER && key === "phones")) out.push({ label: `Where is ${name}?`, hint: `classic page → ${OLD_PAGES[key][1]}`, go: OLD_PAGES[key][0] });
   for (const r of runnerRows()) if (!r.error) out.push({ label: `Runner ${runnerLabel(r.name)}`, hint: "Strategies › Runners", go: `#/strategies/runners/${encodeURIComponent(r.name)}` });
   out.push({ label: "Help for this page", hint: "?", help: true });
-  out.push({ label: "Keyboard shortcuts", hint: "g h t m s r y x · ? · Esc", keys: true });
+  out.push({ label: "Keyboard shortcuts", hint: ": / Ctrl+K · g h t m s r y x · ? · Esc", keys: true });
   for (const [k, t] of Object.entries(MONEY)) out.push({ label: `Show ${t} money`, hint: "switch", money: k });
   for (const b of paperBooks()) out.push({ label: `Paper book ${b}`, hint: "switch", money: "paper", paper: b });
-  const coins = new Set(), A = acc(), dk = D("/api/desk"), tm = D("/api/testnet/markets");
+  const coins = new Set(["BTC", "ETH", "SOL", "HYPE"]), A = acc(), dk = D("/api/desk"), tm = D("/api/testnet/markets"), ov = D("/api/overview");
   for (const p of (A.ok && A.open) || []) coins.add(String(p.coin).replace(/ spot$/, ""));
   for (const p of (dk && dk.open) || []) coins.add(String(p.coin).replace(/ spot$/, ""));
   for (const r of (tm && tm.rows) || []) coins.add(r.coin);
-  coins.add("BTC");
-  for (const c of [...coins].sort()) out.push({ label: c, hint: "coin", go: `#/coin/${encodeURIComponent(c)}` });
+  const sp = ov && ov.telemetry_spine;
+  if (sp) {
+    for (const h of (sp.hip3_highlights || [])) if (h && h.coin) coins.add(h.coin);
+    for (const f of (sp.funding_highlights || [])) if (f && f.coin) coins.add(f.coin);
+    if (sp.top_hip3 && sp.top_hip3.coin) coins.add(sp.top_hip3.coin);
+  }
+  const oev = ov && ov.intel_workbench && ov.intel_workbench.oev;
+  if (oev && Array.isArray(oev.highlights)) {
+    for (const h of oev.highlights) if (h && h.asset) coins.add(h.asset);
+  }
+  for (const c of [...coins].sort()) out.push({ label: c, hint: "SYMBOL", go: `#/coin/${encodeURIComponent(c)}` });
   const S = D("/api/strategies");
   for (const n of Object.keys((S && S.rows) || {}).sort()) out.push({ label: n, hint: "strategy", go: "#/strategies/pipeline", strategy: n });
   for (const j of ((D("/api/controls") || {}).jobs) || []) out.push({ label: j.title, hint: "job", go: "#/system/jobs", job: j });
@@ -4595,7 +4668,7 @@ function cmdOpen() {
   $("#cmdk-input").focus();
 }
 function cmdFilter() {
-  const q = $("#cmdk-input").value.trim().toLowerCase();
+  const q = $("#cmdk-input").value.trim().replace(/^[:/]+/, "").trim().toLowerCase();
   const all = cmdItems();
   if (!q) {
     CMD.items = all.slice(0, 60);
@@ -4606,9 +4679,18 @@ function cmdFilter() {
       const x = all[i];
       const lbl = x.label.toLowerCase();
       const hnt = x.hint.toLowerCase();
-      const hay = lbl + " " + hnt + " " + String(x.go || "").toLowerCase();
+      const mn = x.mnemonic ? x.mnemonic.toLowerCase() : "";
+      const hay = mn + " " + lbl + " " + hnt + " " + String(x.go || "").toLowerCase();
       if (!tokens.every((tk) => hay.includes(tk))) continue;
-      const score = (lbl === q ? 0 : lbl.startsWith(q) ? 1 : lbl.includes(q) ? 2 : hnt.includes(q) ? 3 : 4);
+      const mnCodes = mn ? mn.split(/\s+/) : [];
+      let score;
+      if (mnCodes.includes(q)) score = -2;
+      else if (mnCodes.some((c) => c.startsWith(q))) score = -1;
+      else if (lbl === q) score = 0;
+      else if (lbl.startsWith(q)) score = 1;
+      else if (lbl.includes(q)) score = 2;
+      else if (hnt.includes(q)) score = 3;
+      else score = 4;
       scored.push([score, i, x]);
     }
     scored.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
@@ -4620,10 +4702,19 @@ function cmdFilter() {
 function cmdRun(x) {
   $("#cmdk").close();
   if (!x) return;
+  if (x.theme) { applyTheme(x.theme); render(); toast("Theme switched", x.label); return; }
   if (x.help) { openHelp(); return; }
   if (x.keys) { openDrawer("keys", "Keyboard shortcuts"); return; }
   if (x.money) { setMoney(x.money); if (x.paper) { UI.paper = x.paper; store.set("paper", x.paper); } scheduleRender(); return; }
-  if (x.go) location.hash = x.go;
+  if (x.focusSel) UI.pendingFocusSel = x.focusSel;
+  if (x.go) {
+    if (location.hash === x.go && x.focusSel) {
+      UI.pendingFocusSel = null;
+      focusIntelTarget(x.focusSel);
+    } else {
+      location.hash = x.go;
+    }
+  }
   if (x.strategy) openDrawer("strategy", x.strategy);
   if (x.job && !VIEWER && x.job.available && !x.job.running) control("job.run", { target: x.job.id, _title: x.job.title, _desc: x.job.desc, _level: x.job.level });
 }
@@ -4730,6 +4821,11 @@ function render() {
   if (LAST_HTML !== html || !view.firstChild || UI.lastKey !== pageKey) { view.innerHTML = html; LAST_HTML = html; view.classList[R.sec + R.tab !== UI.lastPage ? "add" : "remove"]("enter"); UI.lastPage = R.sec + R.tab; UI.lastKey = pageKey; }
   mountCharts();
   mountWowWidgets(R);
+  if (UI.pendingFocusSel) {
+    const sel = UI.pendingFocusSel;
+    UI.pendingFocusSel = null;
+    focusIntelTarget(sel);
+  }
   if (UI.drawer) { if (UI.drawer.kind === "help") ensure("/api/guide"); renderDrawer(); }
   try { if (typeof CustomEvent === "function" && document.dispatchEvent) document.dispatchEvent(new CustomEvent("apex:render", { detail: { section: R.sec, tab: R.tab, money: UI.money } })); } catch (e) { }
   if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(markScrollers);
@@ -4854,7 +4950,24 @@ document.addEventListener("click", (e) => {
   const ov = e.target.closest("[data-ov]");
   if (ov) { const k = ov.dataset.ov; UI.overlays = { ...(UI.overlays || {}), [k]: !(UI.overlays && UI.overlays[k]) }; store.set("overlays", UI.overlays); scheduleRender(); return; }
   const th = e.target.closest("button[data-theme]");
-  if (th) { UI.themeId = th.dataset.theme; store.set("themeId", UI.themeId); applyBrand(); render(); return; }
+  if (th) { applyTheme(th.dataset.theme); render(); return; }
+  if (e.target.closest("[data-intel-open-cmdk]")) { cmdOpen(); return; }
+  const iwf = e.target.closest("[data-intel-filter]");
+  if (iwf) {
+    const cat = String(iwf.dataset.intelFilter || "ALL").toUpperCase();
+    if (["ALL", "OEV", "HIP-3", "DEPEG", "GEX", "CRISIS", "TCA"].includes(cat)) {
+      UI.intelFilter = cat;
+      render();
+    }
+    return;
+  }
+  const iwj = e.target.closest("[data-intel-jump-card]");
+  if (iwj && !e.target.closest("a,button")) {
+    const k = String(iwj.dataset.intelJumpCard || "");
+    const sel = k === "hip3" ? '[data-telemetry-spine-tile="1"]' : (k ? `[data-intel-card="${k}"]` : "");
+    if (sel) focusIntelTarget(sel);
+    return;
+  }
   const ws = e.target.closest("[data-workspace-id]");
   if (ws) {
     UI.workspace = ws.dataset.workspaceId;
@@ -4991,7 +5104,8 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); cmdOpen(); return; }
   if (e.key === "Escape" && UI.drawer) { closeDrawer(); return; }
   const t = e.target, typing = t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName || "")) || $("#cmdk").open || $("#confirm").open;
-  if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {                  // g then a letter jumps to a section; ? opens this page's help
+  if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {                  // g then a letter jumps to a section; : or / opens Bloomberg Command Bar; ? opens this page's help
+    if (e.key === ":" || e.key === "/") { e.preventDefault(); UI.goAt = 0; cmdOpen(); return; }
     const k = (e.key || "").toLowerCase();
     if (UI.goAt && Date.now() - UI.goAt < 2000 && GO_KEYS[k]) { e.preventDefault(); UI.goAt = 0; location.hash = `#/${GO_KEYS[k]}`; return; }
     if (k === "g" && e.key.length === 1) { UI.goAt = Date.now(); return; }
