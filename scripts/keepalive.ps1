@@ -278,6 +278,14 @@ if ($utc.Hour -ge 2 -and -not $handedOver) {
     Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
 }
 
+# The direction-neutral carry forward book (paper only, no keys, no orders; owner approval 2026-11-26): every run hands it to the
+# script with --if-due, which ticks once per exchange hour and is silent otherwise (apex/fund/carry_forward_book.py). Its state is in
+# state\paper\carry_book. Not started while a previous tick still runs. Relative, unquoted output path, as for the evidence copy.
+if ((Test-Path (Join-Path $root "scripts\run_carry_book.py")) -and -not (Running "run_carry_book.py")) {
+    $line = "`"$python`" -X specialize=0 scripts\run_carry_book.py --if-due >> logs\carry_book.log 2>&1"
+    Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
+}
+
 # The Control Center (2026-11-20): started here when it is not running, so a crash, a reboot or a restart for new code brings it back
 # within 15 minutes without anyone opening "APEX Control Center.bat". The owner's own "Stop app" writes state\app\APP_OFF and keeps it
 # off; the next double-click of the .bat clears it. It serves on 127.0.0.1 only, as when started by hand.
