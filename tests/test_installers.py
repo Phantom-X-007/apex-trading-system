@@ -243,7 +243,7 @@ def test_keepalive_ticks_the_paper_carry_book_hourly_without_overlap():
     ka = Path("scripts/keepalive.ps1").read_text(encoding="utf-8")
     i = ka.index("run_carry_book.py --if-due")
     block = ka[ka.rindex("if (", 0, i):i]
-    assert '-not (Running "run_carry_book.py")' in block                  # never two ticks at once
+    assert '-not (Running "run_carry_book.py" "carry_book")' in block                  # never two ticks at once
     assert "--if-due >> logs" in ka and "carry_book.log 2>&1" in ka      # the script decides when an hour is due
     src = Path("apex/fund/carry_forward_book.py").read_text(encoding="utf-8")
     assert 'EXECUTION_MODE = "PAPER_SHADOW_ONLY"' in src and "LIVE_ORDER_CAPABLE = False" in src
