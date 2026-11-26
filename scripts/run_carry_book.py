@@ -51,7 +51,15 @@ def main(argv=None) -> int:
         p = folder / "summary.json"
         print(p.read_text(encoding="utf-8") if p.exists() else "no summary yet")
         return 0
-    rep = cb.run_tick(root, if_due=args.if_due)
+    from apex import singleton
+    _tick_lock = singleton.hold("carry_book", root=root)
+    if _tick_lock is None:
+        print("[carry book] another tick holds state/locks/carry_book.lock; skipping")
+        return 0
+    try:
+        rep = cb.run_tick(root, if_due=args.if_due)
+    finally:
+        _tick_lock.release()
     if args.json:
         print(json.dumps(cb._plain(rep), indent=1, sort_keys=True))
     elif rep.get("status") == "NOT_DUE":
