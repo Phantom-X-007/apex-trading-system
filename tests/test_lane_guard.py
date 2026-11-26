@@ -148,6 +148,20 @@ def test_whole_live_folder_github_folder_controls_and_runners_are_lane_b():
     assert LG.is_lane_a_code("apex/app/licensing.py")
 
 
+
+def test_version_guard_compact_and_lock_are_lane_b_and_need_label():
+    # version_guard gates the mainnet signer's ccxt; requirements.lock pins that ccxt; compact rewrites recorded tape.
+    for path in ("apex/version_guard.py", "apex/compact.py", "requirements.lock"):
+        assert path in LG.LANE_B_EXACT, path
+        assert LG.is_lane_b(path) and not LG.is_neutral(path) and not LG.is_lane_a_code(path), path
+        res = LG.evaluate_paths([path], pr_labels=[], require_lane_b_label=True)
+        assert res["verdict"] == "FAIL_MISSING_LANE_B_LABEL", (path, res)
+        ok = LG.evaluate_paths([path], pr_labels=["lane-b"], require_lane_b_label=True)
+        assert ok["verdict"] == "PASS_LANE_B", (path, ok)
+    # Bundling any of them with Lane A code is a mixed PR.
+    mixed = LG.evaluate_paths(["requirements.lock", "apex/strategies/x.py"], pr_labels=["lane-b"], require_lane_b_label=True)
+    assert mixed["verdict"] == "FAIL_MIXED_A+B", mixed
+
 def test_gate_tests_are_lane_b_not_neutral():
     for gate in (
         "tests/test_lane_guard.py",

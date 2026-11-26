@@ -9,6 +9,9 @@
 /apex/execution/brokers.py                      @Phantom-X-007
 /apex/singleton.py                              @Phantom-X-007
 /apex/core_bridge.py                            @Phantom-X-007
+/apex/version_guard.py                          @Phantom-X-007
+/apex/compact.py                                @Phantom-X-007
+/requirements.lock                              @Phantom-X-007
 /rust/                                          @Phantom-X-007
 /apex/desk/execution.py                         @Phantom-X-007
 /apex/risk_guardrails.py                        @Phantom-X-007
