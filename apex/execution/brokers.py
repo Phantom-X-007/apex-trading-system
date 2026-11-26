@@ -7,6 +7,7 @@ broker on entry and every time it ratchets.
 """
 from __future__ import annotations
 
+import os
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -165,9 +166,18 @@ class PaperBroker(Broker):
 
 # ============================================================================ MetaTrader 5
 class MT5Broker(Broker):
-    """IC Markets MT5 via the MetaTrader5 package (terminal must be running and logged in)."""
+    """IC Markets MT5 via the MetaTrader5 package (terminal must be running and logged in).
+
+    Owner rule (2026-11-26): MT5 is Strategy Tester and DEMO only, never a live account. market_order() therefore refuses
+    to open a position unless the account the terminal is logged into right now reports ACCOUNT_TRADE_MODE_DEMO, checked
+    on every order (a re-login mid-session is caught). Unreadable account info refuses too (fail closed). The only way
+    past it is the owner's own act of setting APEX_MT5_ALLOW_LIVE=1. close() and modify_sl() are never blocked: risk
+    reductions must always go through (AGENTS.md), and with opening blocked APEX cannot hold a live MT5 position anyway.
+    Reads (bars, quotes, equity, positions) are unaffected.
+    """
 
     name = "mt5"
+    LIVE_OVERRIDE_ENV = "APEX_MT5_ALLOW_LIVE"
     RETRY_CODES = {10004, 10020, 10021, 10024}  # requote, price changed, no quotes, too many requests
 
     def __init__(self, magic: int = 2340919, deviation: int = 30, login: Optional[int] = None,
@@ -246,7 +256,26 @@ class MT5Broker(Broker):
             time.sleep(0.25 * (attempt + 1))
         return OrderResult(False, error="retries exhausted")
 
+    def open_block_reason(self) -> Optional[str]:
+        """Why opening a position is refused right now, or None when the account is a demo (or the owner override is set)."""
+        try:
+            ai = self.mt5.account_info()
+        except Exception as e:  # noqa: BLE001 - any failure to read the account refuses
+            return f"MT5 account_info failed ({type(e).__name__}): opening refused (fail closed)"
+        if ai is None:
+            return "MT5 account_info unavailable: opening refused (fail closed)"
+        demo_mode = getattr(self.mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)
+        if getattr(ai, "trade_mode", None) == demo_mode:
+            return None
+        if os.environ.get(self.LIVE_OVERRIDE_ENV) == "1":
+            return None
+        return (f"MT5 account is not a demo (trade_mode={getattr(ai, 'trade_mode', None)}): opening refused. Owner rule 2026-11-26: "
+                f"MT5 is Strategy Tester / demo only; only the owner may set {self.LIVE_OVERRIDE_ENV}=1")
+
     def market_order(self, symbol, side, lots, sl, comment=""):
+        blocked = self.open_block_reason()
+        if blocked:
+            return OrderResult(False, error=blocked)
         sp = self.spec(symbol)
         fills: List[OrderResult] = []
         for chunk in sp.split_volume(lots):  # algo.mqh: split orders above SYMBOL_VOLUME_MAX
