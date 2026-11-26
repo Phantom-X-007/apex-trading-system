@@ -1,0 +1,811 @@
+"""Pure core of the Binance spot / Hyperliquid perp pair executor (docs/design/bn_hl_pair_executor.md sections 2-4).
+
+decide() takes the book's confirmed position per coin, one pass's market view, the kill-switch flags, the config, the targets and the
+wall clock, and returns the ONE next order to send, or why nothing goes. It reads no clock, network or file: the same inputs give the
+same order and the same client id. The executor (executor.py) does the I/O and feeds every answer back through apply_intent() and
+apply_outcome(); replaying the journal through the same two functions rebuilds the state after a crash.
+
+Units: base quantities and USDC values are exact Decimal. imb = spot + perp (perp <= 0): positive means more spot than perp short.
+A Binance price x is USDT; its USDC value is x / fx, fx = USDCUSDT mid (USDT per USDC).
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field, replace
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from apex.desk.venue_spine import encode_client_id
+from apex.fund import carry_forward_book as cfb
+
+ZERO, ONE, BP = Decimal(0), Decimal(1), Decimal(10000)
+D = cfb.D
+DataError = cfb.DataError
+
+BN, HL = "binance", "hyperliquid"
+BUY, SELL = "BUY", "SELL"
+DONE, UNKNOWN, UNSENT = "DONE", "UNKNOWN", "UNSENT"
+OPEN, CLOSE, REPAIR = "OPEN", "CLOSE", "REPAIR"
+LEAD, HEDGE, UNWIND = "lead", "hedge", "unwind"
+FLAT, ENTERING, HELD, REBALANCING, EXITING, BROKEN = "FLAT", "ENTERING", "HELD", "REBALANCING", "EXITING", "BROKEN"
+SEND, WAIT, IDLE = "SEND", "WAIT", "IDLE"
+HL_MIN_ORDER_USDC = Decimal(10)          # GROUND_TRUTH 1.1: $10 minimum order on Hyperliquid
+
+
+def floor_to(x: Decimal, step: Decimal) -> Decimal:
+    if step <= 0:
+        raise DataError(f"step {step} is not positive")
+    return (x / step).to_integral_value(rounding=ROUND_FLOOR) * step
+
+
+def ceil_to(x: Decimal, step: Decimal) -> Decimal:
+    if step <= 0:
+        raise DataError(f"step {step} is not positive")
+    return (x / step).to_integral_value(rounding=ROUND_CEILING) * step
+
+
+def dec_or_none(x: Any) -> Optional[Decimal]:
+    return None if x is None else D(x)
+
+
+# ------------------------------------------------------------------------------------------------ market view
+@dataclass(frozen=True)
+class Rules:
+    """A venue's trading rules for one instrument. min_notional is in the venue's quote: USDT on Binance, USDC on Hyperliquid."""
+    step: Decimal
+    min_qty: Decimal
+    min_notional: Decimal
+    tick: Optional[Decimal] = None
+    max_qty: Optional[Decimal] = None
+
+
+@dataclass(frozen=True)
+class Book:
+    """Best-first levels (price, quantity). recv_ms: receipt on the local monotonic clock. exch_ms: the venue's own time, if it gives one."""
+    bids: Tuple[Tuple[Decimal, Decimal], ...]
+    asks: Tuple[Tuple[Decimal, Decimal], ...]
+    recv_ms: int
+    exch_ms: Optional[int] = None
+
+    @property
+    def mid(self) -> Decimal:
+        return (self.bids[0][0] + self.asks[0][0]) / 2
+
+    @property
+    def spread_bp(self) -> Decimal:
+        return (self.asks[0][0] - self.bids[0][0]) / self.mid * BP
+
+
+def make_book(bids: Sequence, asks: Sequence, recv_ms: int, exch_ms: Optional[int] = None) -> Book:
+    """A checked book: positive levels, sorted best first, not crossed (carry_forward_book.check_book). Raises DataError."""
+    b = [(D(p), D(q)) for p, q in bids]
+    a = [(D(p), D(q)) for p, q in asks]
+    cfb.check_book({"bids": b, "asks": a, "t": exch_ms}, "book")
+    return Book(tuple(b), tuple(a), int(recv_ms), None if exch_ms is None else int(exch_ms))
+
+
+@dataclass(frozen=True)
+class CoinView:
+    coin: str
+    bn_symbol: str
+    bn_base: str
+    bn: Optional[Book] = None
+    hl: Optional[Book] = None
+    bn_rules: Optional[Rules] = None
+    hl_rules: Optional[Rules] = None
+    errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Market:
+    now_ms: int                                     # receipt clock of this view (monotonic ms)
+    coins: Mapping[str, CoinView]
+    fx: Optional[Decimal] = None                    # USDCUSDT mid: USDT per USDC
+    fx_errors: Tuple[str, ...] = ()
+    bn_free: Optional[Mapping[str, Decimal]] = None  # Binance free balance per asset; None = unread
+    bn_baseline: Mapping[str, Decimal] = field(default_factory=dict)   # holdings before the executor's first trade: never sold
+    hl_account_value: Optional[Decimal] = None
+    hl_total_ntl: Optional[Decimal] = None
+    venue_ok: Mapping[str, bool] = field(default_factory=lambda: {BN: True, HL: True})
+    blockers: Tuple[str, ...] = ()                  # reasons no pair may open (reconcile, clock, foreign order, rate budget, ...)
+
+
+@dataclass(frozen=True)
+class Flags:
+    halt: bool = False
+    flatten: bool = False
+    reduce_only: bool = False
+
+
+@dataclass(frozen=True)
+class Config:
+    env: str = "testnet"
+    tag: str = "apex"
+    clip_usdc: Decimal = Decimal("200")
+    min_clip_usdc: Decimal = Decimal("30")
+    pair_cap_usdc: Decimal = Decimal("1000")
+    total_cap_usdc: Decimal = Decimal("3000")
+    max_pairs: int = 3
+    dust_usdc: Decimal = Decimal("20")
+    lead_slip_bp: Decimal = Decimal("10")
+    hedge_slip_bp: Decimal = Decimal("30")
+    unwind_slip_bp: Decimal = Decimal("50")         # at most the shared HL path's 0.5 % (desk/execution.MAX_SLIPPAGE)
+    max_legging_ms: int = 15000
+    max_hedge_attempts: int = 4
+    max_book_age_ms: int = 3000
+    max_spread_bp: Optional[Decimal] = Decimal("30")
+    max_entry_abs_basis_bp: Optional[Decimal] = Decimal("100")
+    depth_frac: Decimal = Decimal("0.5")
+    band_frac: Decimal = Decimal("0.10")
+    lev_max_open: Decimal = Decimal("4.5")
+    lev_trim: Decimal = Decimal("6")
+    lev_target: Decimal = Decimal("3")
+    bn_fee_bp: Decimal = Decimal("10")
+    allow_neutralize: bool = True
+    lead_fail_limit: int = 3
+    lead_cooldown_ms: int = 60000
+    broken_cooldown_ms: int = 300000                # no new clip on a coin for this long after a broken pair was unwound
+    first_leg: str = "auto"                         # auto | binance | hyperliquid
+    max_orders_per_pass: int = 6                    # clips started per pass (their hedges are not counted)
+
+    def to_json(self) -> Dict[str, Any]:
+        return {k: (str(v) if isinstance(v, Decimal) else v) for k, v in asdict(self).items()}
+
+    @classmethod
+    def from_json(cls, raw: Mapping[str, Any]) -> "Config":
+        base = cls()
+        kw: Dict[str, Any] = {}
+        for k, v in raw.items():
+            if not hasattr(base, k):
+                raise ValueError(f"unknown config key {k!r}")
+            cur = getattr(base, k)
+            if isinstance(cur, Decimal) or (cur is None and k in ("max_spread_bp", "max_entry_abs_basis_bp")):
+                kw[k] = None if v is None else D(v)
+            elif isinstance(cur, bool):
+                if not isinstance(v, bool):
+                    raise ValueError(f"config {k} must be true or false")
+                kw[k] = v
+            elif isinstance(cur, int):
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"config {k} must be an integer")
+                kw[k] = v
+            else:
+                kw[k] = str(v)
+        return replace(base, **kw)
+
+
+# ------------------------------------------------------------------------------------------------ orders and the book's pairs
+@dataclass(frozen=True)
+class Intent:
+    cloid: str
+    venue: str
+    coin: str
+    symbol: str
+    side: str
+    qty: Decimal
+    ref_px: Decimal              # the price it was sized from: Binance best ask/bid, HL mid
+    limit_px: Optional[Decimal]  # Binance IOC limit (tick-rounded); None on HL (the shared HL path prices from ref_px and slip)
+    slip_bp: Decimal
+    reduce_only: bool
+    role: str
+    kind: str
+    seq: int
+    attempt: int
+    ts_ms: int = 0               # venue stamp: Binance request timestamp; HL wall ms just before the send
+
+    def to_json(self) -> Dict[str, Any]:
+        return {k: (cfb.S(v) if isinstance(v, Decimal) else v) for k, v in asdict(self).items()}
+
+    @classmethod
+    def from_json(cls, j: Mapping[str, Any]) -> "Intent":
+        return cls(cloid=str(j["cloid"]), venue=str(j["venue"]), coin=str(j["coin"]), symbol=str(j["symbol"]), side=str(j["side"]),
+                   qty=D(j["qty"]), ref_px=D(j["ref_px"]), limit_px=dec_or_none(j.get("limit_px")), slip_bp=D(j["slip_bp"]),
+                   reduce_only=bool(j["reduce_only"]), role=str(j["role"]), kind=str(j["kind"]), seq=int(j["seq"]),
+                   attempt=int(j["attempt"]), ts_ms=int(j.get("ts_ms") or 0))
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What became of one order. DONE: terminal, with the quantity executed (0 when refused or an empty IOC). UNSENT: proven never
+    executable. UNKNOWN: not established; the same id is looked up, never resent."""
+    state: str
+    filled: Decimal = ZERO
+    avg_px: Optional[Decimal] = None
+    base_delta: Optional[Decimal] = None   # Binance: signed change of the base holding net of a commission paid in the base asset
+    fee: Decimal = ZERO
+    fee_ccy: str = ""
+    status: str = ""
+    via: str = "answer"
+    reason: str = ""
+    venue_order_id: Optional[str] = None
+
+    def to_json(self) -> Dict[str, Any]:
+        return {k: (cfb.S(v) if isinstance(v, Decimal) else v) for k, v in asdict(self).items()}
+
+    @classmethod
+    def from_json(cls, j: Mapping[str, Any]) -> "Outcome":
+        return cls(state=str(j["state"]), filled=D(j.get("filled") or "0"), avg_px=dec_or_none(j.get("avg_px")),
+                   base_delta=dec_or_none(j.get("base_delta")), fee=D(j.get("fee") or "0"), fee_ccy=str(j.get("fee_ccy") or ""),
+                   status=str(j.get("status") or ""), via=str(j.get("via") or ""), reason=str(j.get("reason") or ""),
+                   venue_order_id=None if j.get("venue_order_id") is None else str(j["venue_order_id"]))
+
+
+@dataclass(frozen=True)
+class Clip:
+    seq: int
+    kind: str
+    lead: str
+    qty: Decimal
+    started_wall_ms: int
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"seq": self.seq, "kind": self.kind, "lead": self.lead, "qty": cfb.S(self.qty), "started_wall_ms": self.started_wall_ms}
+
+    @classmethod
+    def from_json(cls, j: Mapping[str, Any]) -> "Clip":
+        return cls(int(j["seq"]), str(j["kind"]), str(j["lead"]), D(j["qty"]), int(j["started_wall_ms"]))
+
+
+@dataclass
+class Pair:
+    coin: str
+    spot: Decimal = ZERO
+    perp: Decimal = ZERO
+    seq: int = 0
+    clip: Optional[Clip] = None
+    attempts: Dict[str, int] = field(default_factory=dict)
+    pending: Dict[str, Intent] = field(default_factory=dict)
+    broken: bool = False
+    lead_fails: int = 0
+    cooldown_until_wall_ms: int = 0
+    fees_usdt: Decimal = ZERO
+    fees_usdc: Decimal = ZERO
+    orders: int = 0
+
+
+@dataclass(frozen=True)
+class Decision:
+    kind: str
+    coin: str = ""
+    intent: Optional[Intent] = None
+    new_clip: Optional[Clip] = None
+    reason: str = ""
+    events: Tuple[Dict[str, Any], ...] = ()
+
+
+def client_id(venue: str, cfg: Config, coin: str, seq: int, role: str, attempt: int) -> str:
+    """Deterministic per order: the same clip, role and attempt give the same id after a restart (and the venue's own alphabet)."""
+    return encode_client_id(venue, f"bnhl|{cfg.env}|{cfg.tag}|{coin}|c{seq}", coin, f"{role}{attempt}")
+
+
+# ------------------------------------------------------------------------------------------------ small pure helpers
+def imbalance(p: Pair) -> Decimal:
+    return p.spot + p.perp
+
+
+def coarse_lot(cv: CoinView) -> Decimal:
+    a, b = cv.bn_rules.step, cv.hl_rules.step
+    big, small = max(a, b), min(a, b)
+    if (big / small) != (big / small).to_integral_value():
+        raise DataError(f"{cv.coin}: lot steps {a} and {b} do not nest")
+    return big
+
+
+def px_usdc(cv: CoinView, fx: Optional[Decimal]) -> Optional[Decimal]:
+    """USDC value of one unit of the coin, from the Binance mid and the FX rate; the HL mid when Binance or FX is unreadable."""
+    if cv is not None and cv.bn is not None and fx:
+        return cv.bn.mid / fx
+    if cv is not None and cv.hl is not None:
+        return cv.hl.mid
+    return None
+
+
+def spot_value_usdc(qty: Decimal, cv: CoinView, fx: Decimal) -> Decimal:
+    return qty * cv.bn.mid / fx
+
+
+def basis_bp(cv: CoinView, fx: Decimal) -> Decimal:
+    """carry_forward_book._Ctx.basis_bp: HL perp mid over the Binance mid valued in USDC."""
+    return (cv.hl.mid / (cv.bn.mid / fx) - ONE) * BP
+
+
+def is_hedged(p: Pair, cv: Optional[CoinView], fx: Optional[Decimal], cfg: Config) -> bool:
+    imb = abs(imbalance(p))
+    if imb == 0:
+        return True
+    if cv is not None and cv.bn_rules is not None and cv.hl_rules is not None:
+        try:
+            if imb < coarse_lot(cv):
+                return True
+        except DataError:
+            pass
+    px = px_usdc(cv, fx) if cv is not None else None
+    return px is not None and imb * px <= cfg.dust_usdc
+
+
+def fresh(book: Optional[Book], now_ms: int, cfg: Config) -> bool:
+    return book is not None and 0 <= now_ms - book.recv_ms <= cfg.max_book_age_ms
+
+
+def depth_within(levels: Sequence[Tuple[Decimal, Decimal]], limit: Decimal, buying: bool) -> Decimal:
+    """Visible quantity at prices no worse than limit (asks <= limit when buying, bids >= limit when selling)."""
+    tot = ZERO
+    for px, sz in levels:
+        if (buying and px > limit) or (not buying and px < limit):
+            break
+        tot += sz
+    return tot
+
+
+def bn_limit(book: Book, side: str, slip_bp: Decimal, tick: Optional[Decimal]) -> Decimal:
+    """IOC limit on Binance: the touch moved slip_bp against us, rounded to the tick toward the touch, so it never passes the band."""
+    if side == BUY:
+        px = book.asks[0][0] * (ONE + slip_bp / BP)
+        return floor_to(px, tick) if tick else px
+    px = book.bids[0][0] * (ONE - slip_bp / BP)
+    return ceil_to(px, tick) if tick else px
+
+
+def bn_sellable(p: Pair, cv: CoinView, mk: Market) -> Decimal:
+    """I3: never more than the book bought, nor more than Binance shows free above the baseline (pre-existing coins are not ours)."""
+    if mk.bn_free is None:
+        return ZERO
+    free = mk.bn_free.get(cv.bn_base, ZERO) - mk.bn_baseline.get(cv.bn_base, ZERO)
+    return max(ZERO, min(p.spot, free))
+
+
+def dust_ok(cv: CoinView, fx: Decimal, cfg: Config) -> Optional[str]:
+    """Why dust_usdc cannot cover this coin's minimums and lot, or None. Any imbalance above dust must be tradable on either venue."""
+    need = max(HL_MIN_ORDER_USDC, cv.bn_rules.min_notional / fx) * Decimal("1.5")
+    if cfg.dust_usdc < need:
+        return f"dust_usdc {cfg.dust_usdc} below 1.5x the venues' minimum order ({need.quantize(Decimal('0.01'))})"
+    px = px_usdc(cv, fx)
+    if px is not None and coarse_lot(cv) * px > cfg.dust_usdc:
+        return "one coarse lot is worth more than dust_usdc"
+    return None
+
+
+# ------------------------------------------------------------------------------------------------ the decision
+def _intent(cfg: Config, p: Pair, cv: CoinView, venue: str, side: str, qty: Decimal, slip: Decimal, role: str, kind: str,
+            seq: int) -> Intent:
+    attempt = p.attempts.get(role, 0) if p.clip is not None and p.clip.seq == seq else 0
+    if venue == BN:
+        ref = cv.bn.asks[0][0] if side == BUY else cv.bn.bids[0][0]
+        lim = bn_limit(cv.bn, side, slip, cv.bn_rules.tick)
+        sym, ro = cv.bn_symbol, False
+    else:
+        ref, lim, sym = cv.hl.mid, None, cv.coin
+        ro = side == BUY                                     # I4: a perp buy only ever reduces the short
+    return Intent(client_id(venue, cfg, cv.coin, seq, role, attempt), venue, cv.coin, sym, side, qty, ref, lim, slip, ro, role, kind,
+                  seq, attempt)
+
+
+def _venue_ready(venue: str, cv: CoinView, mk: Market, cfg: Config) -> Optional[str]:
+    if not mk.venue_ok.get(venue, False):
+        return f"{venue} unhealthy"
+    book, rules = (cv.bn, cv.bn_rules) if venue == BN else (cv.hl, cv.hl_rules)
+    if rules is None:
+        return f"{venue} rules unread"
+    if not fresh(book, mk.now_ms, cfg):
+        return f"{venue} book stale"
+    if venue == BN and mk.bn_free is None:
+        return "binance balances unread"
+    return None
+
+
+def _order_ok(venue: str, side: str, qty: Decimal, cv: CoinView, whole_close: bool = False) -> Optional[str]:
+    """Why the venue would refuse this size, or None."""
+    if qty <= 0:
+        return "rounds to zero"
+    if venue == BN:
+        r, book = cv.bn_rules, cv.bn
+        px = book.asks[0][0] if side == BUY else book.bids[0][0]
+        if qty < r.min_qty:
+            return "below Binance minQty"
+        if r.max_qty is not None and qty > r.max_qty:
+            return "above Binance maxQty"
+        if qty * px < r.min_notional:
+            return "below Binance minNotional"
+        return None
+    if qty * cv.hl.mid < max(cv.hl_rules.min_notional, HL_MIN_ORDER_USDC) and not whole_close:
+        return "below the HL $10 minimum"
+    return None
+
+
+def _resolve(p: Pair, cv: Optional[CoinView], mk: Market, fl: Flags, cfg: Config, wall_ms: int) -> Decision:
+    """The one unhedged pair: complete the clip (OPEN, in time) or reduce the excess leg; never blocked, never more than the excess."""
+    coin = p.coin
+    if cv is None or cv.bn_rules is None or cv.hl_rules is None:
+        return Decision(WAIT, coin, reason="unhedged pair without market data or rules")
+    imb = imbalance(p)
+    clip = p.clip
+    expired = clip is not None and wall_ms - clip.started_wall_ms > cfg.max_legging_ms
+    exhausted = p.attempts.get(HEDGE, 0) >= cfg.max_hedge_attempts
+    events: List[Dict[str, Any]] = []
+    broken = p.broken
+    if (expired or exhausted) and not broken:
+        broken = True
+        events.append({"event": "BROKEN", "coin": coin, "imbalance": cfb.S(imb),
+                       "why": "legging window passed" if expired else "hedge refused too often"})
+    stressed = fl.halt or fl.flatten or fl.reduce_only or broken
+    completing = clip is not None and clip.kind == OPEN and not stressed
+    if imb > 0:
+        reduce_opt = (BN, SELL, floor_to(min(imb, bn_sellable(p, cv, mk)), cv.bn_rules.step))
+        complete_opt = (HL, SELL, floor_to(imb, cv.hl_rules.step))
+    else:
+        reduce_opt = (HL, BUY, floor_to(-imb, cv.hl_rules.step))
+        complete_opt = (BN, BUY, floor_to(-imb, cv.bn_rules.step))
+    order = [complete_opt, reduce_opt] if completing else [reduce_opt] + ([complete_opt] if cfg.allow_neutralize else [])
+    why_not: List[str] = []
+    for venue, side, qty in order:
+        bad = _venue_ready(venue, cv, mk, cfg) or _order_ok(venue, side, qty, cv)
+        if bad is None and venue == BN and side == BUY:
+            usdt = (mk.bn_free or {}).get("USDT", ZERO)
+            if qty * bn_limit(cv.bn, BUY, cfg.unwind_slip_bp, cv.bn_rules.tick) * (ONE + cfg.bn_fee_bp / BP) > usdt:
+                bad = "not enough USDT"
+        if bad:
+            why_not.append(f"{venue} {side}: {bad}")
+            continue
+        is_reduce = (venue, side, qty) == reduce_opt
+        role = UNWIND if (stressed or expired or exhausted) else HEDGE
+        slip = cfg.unwind_slip_bp if role == UNWIND else cfg.hedge_slip_bp
+        new_clip = None
+        seq = clip.seq if clip is not None else p.seq + 1
+        if clip is None:
+            new_clip = Clip(seq, REPAIR, venue, qty, wall_ms)
+        if not completing and not is_reduce:
+            events.append({"event": "NEUTRALIZE_FALLBACK", "coin": coin, "why": "; ".join(why_not)})
+        q = p if new_clip is None else replace(p, clip=new_clip, attempts={})
+        it = _intent(cfg, q, cv, venue, side, qty, slip, role, clip.kind if clip else REPAIR, seq)
+        return Decision(SEND, coin, it, new_clip, reason=("complete" if not is_reduce else "reduce") + f" imbalance {cfb.S(imb)}",
+                        events=tuple(events))
+    return Decision(WAIT, coin, reason="unhedged and no venue can take the order: " + "; ".join(why_not), events=tuple(events))
+
+
+def _lev(mk: Market) -> Optional[Decimal]:
+    if mk.hl_account_value is None or mk.hl_total_ntl is None or mk.hl_account_value <= 0:
+        return None
+    return mk.hl_total_ntl / mk.hl_account_value
+
+
+def desired_qty(coins: Sequence[str], pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config,
+                targets: Optional[Mapping[str, Decimal]]) -> Dict[str, Optional[Decimal]]:
+    """Base quantity each pair should hold now: 0 under FLATTEN; None (hold) without targets or prices; otherwise the target in USDC,
+    capped by pair_cap_usdc, scaled to total_cap_usdc, trimmed when HL leverage is past lev_trim, floored to the coarse lot."""
+    out: Dict[str, Optional[Decimal]] = {}
+    if fl.flatten:
+        return {c: ZERO for c in coins}
+    if targets is None:
+        return {c: None for c in coins}
+    want_val, px_of = {}, {}
+    for c in coins:
+        cv = mk.coins.get(c)
+        px = px_usdc(cv, mk.fx) if (cv is not None and mk.fx) else None
+        px_of[c] = px
+        if px is None or cv.bn_rules is None or cv.hl_rules is None:
+            out[c] = None
+            continue
+        want_val[c] = min(max(D(targets.get(c, ZERO)), ZERO), cfg.pair_cap_usdc)
+    tot = sum(want_val.values(), ZERO)
+    scale = min(ONE, cfg.total_cap_usdc / tot) if tot > 0 else ONE
+    lev = _lev(mk)
+    trim = None
+    if lev is not None and lev > cfg.lev_trim:
+        trim = cfg.lev_target / lev
+    for c, v in want_val.items():
+        cv, px = mk.coins[c], px_of[c]
+        try:
+            q = floor_to(v * scale / px, coarse_lot(cv))
+        except DataError:
+            out[c] = None
+            continue
+        if trim is not None:
+            p = pairs.get(c)
+            q = min(q, floor_to((p.spot if p else ZERO) * trim, coarse_lot(cv)))
+        out[c] = q
+    return out
+
+
+def open_blockers(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config, targets: Optional[Mapping[str, Decimal]]) -> List[str]:
+    why = list(mk.blockers)
+    if fl.halt:
+        why.append("HALT")
+    if fl.flatten:
+        why.append("FLATTEN")
+    if fl.reduce_only:
+        why.append("reduce-only mode")
+    if targets is None:
+        why.append("targets unknown or stale")
+    if mk.fx is None or mk.fx_errors:
+        why.append("fx: " + ("; ".join(mk.fx_errors) or "missing"))
+    for v in (BN, HL):
+        if not mk.venue_ok.get(v, False):
+            why.append(f"{v} unhealthy")
+    lev = _lev(mk)
+    if lev is None:
+        why.append("HL account unread")
+    elif lev > cfg.lev_max_open:
+        why.append(f"HL leverage {lev.quantize(Decimal('0.01'))} above lev_max_open")
+    if mk.bn_free is None:
+        why.append("binance balances unread")
+    return why
+
+
+def coin_open_reasons(p: Pair, cv: Optional[CoinView], mk: Market, cfg: Config, wall_ms: int) -> List[str]:
+    if cv is None:
+        return ["no market data"]
+    why = list(cv.errors)
+    if cv.bn_rules is None or cv.hl_rules is None:
+        return why + ["rules unread"]
+    for venue, book in ((BN, cv.bn), (HL, cv.hl)):
+        if not fresh(book, mk.now_ms, cfg):
+            why.append(f"{venue} book stale or missing")
+    if why or mk.fx is None:
+        return why or ["fx missing"]
+    try:
+        d = dust_ok(cv, mk.fx, cfg)
+    except DataError as e:
+        return [str(e)]
+    if d:
+        why.append(d)
+    if cfg.max_spread_bp is not None:
+        for venue, book in ((BN, cv.bn), (HL, cv.hl)):
+            if book.spread_bp > cfg.max_spread_bp:
+                why.append(f"{venue} spread {book.spread_bp.quantize(Decimal('0.1'))} bp")
+    if cfg.max_entry_abs_basis_bp is not None and abs(basis_bp(cv, mk.fx)) > cfg.max_entry_abs_basis_bp:
+        why.append(f"basis {basis_bp(cv, mk.fx).quantize(Decimal('0.1'))} bp")
+    if wall_ms < p.cooldown_until_wall_ms:
+        why.append("lead cooldown")
+    return why
+
+
+def _lead_of(cfg: Config, avail_bn: Decimal, avail_hl: Decimal, qty: Decimal, shrink: Optional[str] = None) -> str:
+    """The lead venue. Forced by first_leg; otherwise the leg that shrinks a dust residual carried in (so the clip's peak imbalance
+    falls, not grows); otherwise the less liquid leg; a tie goes to HL (the slower venue, so the hedge lands on the fast one)."""
+    if cfg.first_leg in (BN, HL):
+        return cfg.first_leg
+    if shrink is not None:
+        return shrink
+    return BN if avail_bn / qty < avail_hl / qty else HL
+
+
+def _close_clip(p: Pair, cv: CoinView, d: Decimal, mk: Market, cfg: Config, wall_ms: int) -> Optional[Decision]:
+    px = px_usdc(cv, mk.fx)
+    lot = coarse_lot(cv)
+    want = p.spot - d
+    q = floor_to(min(want, cfg.clip_usdc / px), lot)
+    whole = d == 0 and (p.spot - q) * px < cfg.min_clip_usdc
+    spot_q = floor_to(bn_sellable(p, cv, mk) if whole else min(q, bn_sellable(p, cv, mk)), cv.bn_rules.step)
+    perp_q = -p.perp if whole else q
+    if (spot_q <= 0 and perp_q <= 0) or (not whole and q <= 0):
+        return None
+    for v in (BN, HL):
+        if _venue_ready(v, cv, mk, cfg):
+            return Decision(WAIT, p.coin, reason=f"close waits: {_venue_ready(v, cv, mk, cfg)}")
+    avail_bn = depth_within(cv.bn.bids, bn_limit(cv.bn, SELL, cfg.hedge_slip_bp, cv.bn_rules.tick), False)
+    avail_hl = depth_within(cv.hl.asks, cv.hl.mid * (ONE + cfg.hedge_slip_bp / BP), True)
+    imb = imbalance(p)
+    shrink = (BN if imb > 0 else HL) if abs(imb) >= lot else None       # spot excess: sell spot first; perp excess: buy perp first
+    lead = _lead_of(cfg, avail_bn, avail_hl, max(spot_q, perp_q, lot), shrink)
+    order = [lead, HL if lead == BN else BN]
+    for v in order:
+        qty = spot_q if v == BN else perp_q
+        bad = _order_ok(v, SELL if v == BN else BUY, qty, cv, whole_close=whole and v == HL)
+        if bad is None:
+            seq = p.seq + 1
+            clip = Clip(seq, CLOSE, v, qty, wall_ms)
+            it = _intent(cfg, replace(p, clip=clip, attempts={}), cv, v, SELL if v == BN else BUY, qty, cfg.lead_slip_bp, LEAD, CLOSE, seq)
+            return Decision(SEND, p.coin, it, clip, reason=f"close toward {cfb.S(d)}")
+    return Decision(WAIT, p.coin, reason="close size under both venues' minimums (dust)")
+
+
+def _open_clip(p: Pair, cv: CoinView, d: Decimal, pairs: Mapping[str, Pair], mk: Market, cfg: Config, wall_ms: int) -> Tuple[Optional[Decision], str]:
+    fx = mk.fx
+    px = px_usdc(cv, fx)
+    lot = coarse_lot(cv)
+    cur_val = p.spot * px
+    all_val = sum((q.spot * px_usdc(mk.coins[c], fx) for c, q in pairs.items() if c in mk.coins and mk.coins[c].bn is not None), ZERO)
+    if p.spot * px <= cfg.dust_usdc:
+        held = sum(1 for c, q in pairs.items() if c != p.coin and c in mk.coins and is_hedged(q, mk.coins[c], fx, cfg)
+                   and q.spot * (px_usdc(mk.coins[c], fx) or ZERO) > cfg.dust_usdc)
+        if held >= cfg.max_pairs:
+            return None, "max_pairs reached"
+    room = min(cfg.clip_usdc, (d - p.spot) * px, cfg.pair_cap_usdc - cur_val, cfg.total_cap_usdc - all_val)
+    if room < cfg.min_clip_usdc:
+        return None, "no room under the caps"
+    q = floor_to(room / px, lot)
+    bn_lim = bn_limit(cv.bn, BUY, cfg.hedge_slip_bp, cv.bn_rules.tick)
+    avail_bn = depth_within(cv.bn.asks, bn_lim, True)
+    avail_hl = depth_within(cv.hl.bids, cv.hl.mid * (ONE - cfg.hedge_slip_bp / BP), False)
+    q = min(q, floor_to(avail_bn * cfg.depth_frac, lot), floor_to(avail_hl * cfg.depth_frac, lot))
+    usdt = (mk.bn_free or {}).get("USDT", ZERO)
+    q = min(q, floor_to(usdt / (bn_lim * (ONE + cfg.bn_fee_bp / BP)), lot))
+    lev_room = cfg.lev_max_open * mk.hl_account_value - mk.hl_total_ntl
+    q = min(q, floor_to(max(lev_room, ZERO) / cv.hl.mid, lot))
+    if q <= 0 or q * px < cfg.min_clip_usdc:
+        return None, "clip below min_clip_usdc after depth, USDT and leverage"
+    for v, side in ((BN, BUY), (HL, SELL)):
+        bad = _order_ok(v, side, q, cv)
+        if bad:
+            return None, bad
+    imb = imbalance(p)
+    shrink = (HL if imb > 0 else BN) if abs(imb) >= lot else None       # spot excess: sell perp first; perp excess: buy spot first
+    lead = _lead_of(cfg, avail_bn, avail_hl, q, shrink)
+    seq = p.seq + 1
+    clip = Clip(seq, OPEN, lead, q, wall_ms)
+    side = BUY if lead == BN else SELL
+    it = _intent(cfg, replace(p, clip=clip, attempts={}), cv, lead, side, q, cfg.lead_slip_bp, LEAD, OPEN, seq)
+    return Decision(SEND, p.coin, it, clip, reason=f"open toward {cfb.S(d)}"), ""
+
+
+def _band(d: Decimal, cur: Decimal, px: Decimal, cfg: Config) -> Decimal:
+    return max(cfg.band_frac * max(d, cur), cfg.min_clip_usdc / px)
+
+
+def decide(pairs: Mapping[str, Pair], mk: Market, fl: Flags, cfg: Config, targets: Optional[Mapping[str, Decimal]], wall_ms: int) -> Decision:
+    """The next single order, in priority: (1) nothing while any outcome is unknown; (2) the unhedged pair (I1, I2); (3) reductions
+    toward the desired sizes (FLATTEN, exits, cap and leverage trims); (4) one opening clip, only when nothing blocks openings."""
+    coins = sorted(set(pairs) | set(targets or {}))
+    for c in coins:
+        p = pairs.get(c)
+        if p is not None and p.pending:
+            return Decision(WAIT, c, reason="unknown outcome: lookup first, never resend")
+    unhedged = [c for c in coins if c in pairs and not is_hedged(pairs[c], mk.coins.get(c), mk.fx, cfg)]
+    if unhedged:
+        d = _resolve(pairs[unhedged[0]], mk.coins.get(unhedged[0]), mk, fl, cfg, wall_ms)
+        if len(unhedged) > 1:
+            d = replace(d, events=d.events + ({"event": "I2_BREACH", "coins": unhedged},))
+        return d
+    want = desired_qty(coins, pairs, mk, fl, cfg, targets)
+    for c in coins:                                           # (3) reductions are never blocked by what blocks openings
+        p, d, cv = pairs.get(c), want.get(c), mk.coins.get(c)
+        if p is None or d is None or cv is None or max(p.spot, -p.perp) <= 0:
+            continue
+        px = px_usdc(cv, mk.fx)
+        if px is None:
+            continue
+        big = max(p.spot, -p.perp)                            # either leg above dust keeps a flatten going (a dust spot can sit
+        if (d == 0 and big * px > cfg.dust_usdc) or (d > 0 and p.spot - d > _band(d, p.spot, px, cfg)):     # beside a real short)
+            dec = _close_clip(p, cv, d, mk, cfg, wall_ms)
+            if dec is not None:
+                return dec
+    blocked = open_blockers(pairs, mk, fl, cfg, targets)
+    if blocked:
+        return Decision(IDLE, reason="openings blocked: " + "; ".join(blocked))
+    skipped = []
+    for c in coins:                                           # (4) openings, deterministic order
+        p = pairs.get(c) or Pair(c)
+        d, cv = want.get(c), mk.coins.get(c)
+        if d is None or cv is None:
+            continue
+        why = coin_open_reasons(p, cv, mk, cfg, wall_ms)
+        px = px_usdc(cv, mk.fx)
+        if why or px is None:
+            if d > p.spot:
+                skipped.append(f"{c}: " + "; ".join(why))
+            continue
+        if d - p.spot > _band(d, p.spot, px, cfg):
+            dec, why1 = _open_clip(p, cv, d, pairs, mk, cfg, wall_ms)
+            if dec is not None:
+                return dec
+            skipped.append(f"{c}: {why1}")
+    return Decision(IDLE, reason="; ".join(skipped) or "at target")
+
+
+# ------------------------------------------------------------------------------------------------ applying what happened
+def ensure(pairs: Dict[str, Pair], coin: str) -> Pair:
+    if coin not in pairs:
+        pairs[coin] = Pair(coin)
+    return pairs[coin]
+
+
+def apply_clip(pairs: Dict[str, Pair], clip: Clip, coin: str) -> None:
+    p = ensure(pairs, coin)
+    p.clip, p.attempts, p.seq = clip, {}, max(p.seq, clip.seq)
+
+
+def apply_intent(pairs: Dict[str, Pair], it: Intent) -> None:
+    p = ensure(pairs, it.coin)
+    p.pending[it.cloid] = it
+    p.attempts[it.role] = max(p.attempts.get(it.role, 0), it.attempt + 1)
+    p.seq = max(p.seq, it.seq)
+    p.orders += 1
+
+
+def fill_delta(it: Intent, out: Outcome) -> Decimal:
+    """Signed change of the leg's base position from one DONE outcome."""
+    if it.venue == BN and out.base_delta is not None:
+        return out.base_delta
+    return out.filled if it.side == BUY else -out.filled
+
+
+def apply_outcome(pairs: Dict[str, Pair], it: Intent, out: Outcome, wall_ms: int, cfg: Config) -> None:
+    if out.state == UNKNOWN:
+        return
+    p = ensure(pairs, it.coin)
+    p.pending.pop(it.cloid, None)
+    if out.state != DONE:
+        return
+    delta = fill_delta(it, out)
+    if it.venue == BN:
+        p.spot += delta
+        if out.fee_ccy == "USDT":
+            p.fees_usdt += out.fee
+    else:
+        p.perp += delta
+        p.fees_usdc += out.fee
+    if it.role == LEAD:
+        if out.filled > 0:
+            p.lead_fails = 0
+        else:
+            p.lead_fails += 1
+            if p.lead_fails >= cfg.lead_fail_limit:
+                p.cooldown_until_wall_ms = wall_ms + cfg.lead_cooldown_ms
+                p.lead_fails = 0
+
+
+def apply_event(pairs: Dict[str, Pair], ev: Mapping[str, Any]) -> None:
+    if ev.get("event") == "BROKEN":
+        ensure(pairs, str(ev["coin"])).broken = True
+
+
+def end_clip(pairs: Dict[str, Pair], coin: str, cooldown_until_wall_ms: int = 0) -> None:
+    p = ensure(pairs, coin)
+    p.clip, p.attempts, p.broken = None, {}, False
+    p.cooldown_until_wall_ms = max(p.cooldown_until_wall_ms, int(cooldown_until_wall_ms or 0))
+
+
+def clip_done(p: Pair, cv: Optional[CoinView], fx: Optional[Decimal], cfg: Config) -> bool:
+    return p.clip is not None and not p.pending and is_hedged(p, cv, fx, cfg)
+
+
+# ------------------------------------------------------------------------------------------------ invariants and status
+def check_invariants(pairs: Mapping[str, Pair], mk: Market, cfg: Config) -> List[str]:
+    """I1-I4 on the book's state. Empty when all hold."""
+    bad: List[str] = []
+    open_risk = []
+    for c, p in sorted(pairs.items()):
+        cv = mk.coins.get(c)
+        if p.spot < 0:
+            bad.append(f"I3 {c}: spot {p.spot} is short")
+        if p.perp > 0:
+            bad.append(f"I4 {c}: perp {p.perp} is long")
+        hedged = is_hedged(p, cv, mk.fx, cfg)
+        if p.pending or not hedged:
+            open_risk.append(c)
+        if not hedged:
+            lot = coarse_lot(cv) if cv is not None and cv.bn_rules and cv.hl_rules else ZERO
+            px = px_usdc(cv, mk.fx) if cv is not None else None
+            dust_q = cfg.dust_usdc / px if px else ZERO                  # a clip may start from a residual up to dust (I1)
+            lim = (p.clip.qty + lot + dust_q) if p.clip is not None else None
+            if lim is None and not p.pending:
+                bad.append(f"I1 {c}: unhedged by {imbalance(p)} with no clip open")
+            elif lim is not None and abs(imbalance(p)) > lim:
+                bad.append(f"I1 {c}: imbalance {imbalance(p)} beyond one clip ({lim})")
+    if len(open_risk) > 1:
+        bad.append(f"I2: {len(open_risk)} pairs unhedged or unknown at once ({', '.join(open_risk)})")
+    return bad
+
+
+def status_of(p: Pair, d: Optional[Decimal], cv: Optional[CoinView], fx: Optional[Decimal], cfg: Config) -> str:
+    if p.broken:
+        return BROKEN
+    if not is_hedged(p, cv, fx, cfg) or p.pending:
+        return {OPEN: ENTERING, CLOSE: EXITING}.get(p.clip.kind if p.clip else "", REBALANCING)
+    px = px_usdc(cv, fx) if cv is not None else None
+    if p.spot == 0 and p.perp == 0 or (px is not None and p.spot * px <= cfg.dust_usdc and -p.perp * px <= cfg.dust_usdc):
+        return FLAT if not d else ENTERING
+    if p.clip is not None and p.clip.kind == REPAIR:
+        return REBALANCING
+    if d is None or px is None:
+        return HELD
+    band = _band(d, p.spot, px, cfg)
+    if d < p.spot - band:
+        return EXITING if d == 0 else REBALANCING
+    if d > p.spot + band:
+        return ENTERING
+    return HELD
+
+
+def dumps(obj: Any) -> str:
+    return json.dumps(cfb._plain(obj), sort_keys=True, separators=(",", ":"))
