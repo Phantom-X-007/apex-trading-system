@@ -215,3 +215,15 @@ Two changes, both stricter, fixed now:
 2. **Both stops on one tick.** When one tick triggers both resting stops (a spread wider than the two stops apart), a one-way venue (Binance, Hyperliquid)
    fills both and ends flat; an MT5 hedging account fills both and the EA closes the leg with the smaller overshoot at market on the same tick (the EA does
    exactly this). Earlier runs filled only one leg; every cell is rerun with this rule.
+
+## Addendum 3 (2026-11-26, before any of these symbols' ticks was read): more MT5 cells and the combined book
+
+The owner asked for the rule on everything MT5 can reach, one by one and combined. Added as cells, same rule, grid, controls and bars:
+`mt5_mqdemo_<sym>` for XAGUSD, XPTUSD, EURUSD, GBPUSD (commission $3.50 a lot a side, the lot from the symbol's contract size) and US500, USTEC, US30
+(index CFDs: no commission, spread only, as at an ECN broker). Only USD-quoted symbols, so P&L needs no currency conversion; MetaQuotes-Demo's names
+that look like stock tickers (BTC, ETH, SOL, CL, WTI) are not crypto or oil CFDs and are left out. Development from the first tick the server returns
+(not before 2025-01-01) to 2026-06-30. Price distances are scaled by k = sigma_inst / sigma_gold with **MetaQuotes-Demo XAUUSD** as the gold reference on
+the same dates (Binance gold starts only on 2025-12-11). Size about $40,000 notional, rounded to the symbol's volume step. Each counts in the trial count.
+
+**Combined book (descriptive):** the sum of every cell's daily P&L at its own selected setting, each cell on $10,000, reported with its Sharpe,
+drawdown and the cells' daily-P&L correlation. It is not a pass cell: a combination chosen after seeing the cells is selection.
