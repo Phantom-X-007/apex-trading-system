@@ -1611,13 +1611,125 @@ PAGES.risk = {
         </div>
       </div>
     </section></div>`;
+    const opsHud = opsSentinelHudHtml(o, M("/api/overview"));
     return `${wrBanner}<div class="row"><section class="card full"><h2>Emergency circuit breakers</h2>${stopAll}${flags}${killPanel}</section></div>
+      ${opsHud}
       <div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
       <div class="row"><section class="card"><h2>Protection when the machine is off</h2>${prot.join("")}</section><section class="card"><h2>Correlation &amp; clone guard</h2>${clones}</section></div>
       <div class="row pro-only"><section class="card full"><h2>${tip("Evidence-to-size governor", "Empirical Bayes + DSR shrinkage mapping dev, holdout and forward records into supported capital (read-only)")}</h2>${evPanel}</section></div>
       <div class="row pro-only"><section class="card full"><h2>Audit safety switches (read-only)</h2>${swPanel}</section></div><div class="pro-only">${deskRiskHtml()}</div>`;
   },
 };
+
+function fmtBytesCompact(bytes) {
+  if (!isNum(bytes) || bytes < 0) return "–";
+  if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MiB";
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KiB";
+  return Math.round(bytes) + " B";
+}
+
+function opsSentinelHudHtml(srcObj, metaObj) {
+  const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+  const meta = metaObj && typeof metaObj === "object" ? metaObj : {};
+  const sen = data.ops_sentinel && typeof data.ops_sentinel === "object" ? data.ops_sentinel : null;
+  const md = data.margin_defense && typeof data.margin_defense === "object" ? data.margin_defense : null;
+  const dl = data.data_lake && typeof data.data_lake === "object" ? data.data_lake : null;
+  if (!sen && !md && !dl && meta.body === undefined && !meta.err) {
+    return `<div class="row"><section class="card full ops-hud-card" data-ops-sentinel-hud="1">
+      <h2>Ops Sentinel &amp; Margin Defense <span class="aside">${pill("LOADING")}</span></h2>
+      <div class="small muted">Reading ops_sentinel, carry_exec margin defense, and catalog_manifest telemetry…</div>
+    </section></div>`;
+  }
+
+  // 1. Ops Sentinel tile
+  const senStatus = sen ? String(sen.status || "MISSING").toUpperCase() : "MISSING";
+  const senTone = senStatus === "OK" ? "ok" : senStatus === "WARN" ? "warn" : senStatus === "CRIT" ? "bad" : "";
+  const senChecks = sen && Array.isArray(sen.checks) ? sen.checks : [];
+  const senAlerts = sen && Array.isArray(sen.alerts) ? sen.alerts : [];
+  const senErrors = sen && Array.isArray(sen.errors) ? sen.errors : [];
+  const checkLabels = { agent_expiry: "Agent", funding_cap: "Funding", hip3_oracle: "HIP-3", ledger_freshness: "Ledger", recon: "Recon" };
+  const checkChips = senChecks.length
+    ? `<div class="ops-hud-chips">${senChecks.map((c) => {
+        const st = String((c && c.status) || "OK").toUpperCase();
+        const k = st === "OK" ? "ok" : st === "WARN" ? "warn" : "bad";
+        const lbl = checkLabels[c.check] || String(c.check || "check");
+        const cnt = isNum(c.count) && c.count > 0 ? ` (${c.count})` : "";
+        return `<span class="ops-hud-chip ${k}"><span class="dot ${k}"></span>${esc(lbl)}${esc(cnt)}</span>`;
+      }).join("")}</div>`
+    : "";
+  const alertRows = senAlerts.slice(0, 4).map((a) => {
+    const sev = String((a && a.severity) || "WARN").toUpperCase();
+    const k = sev === "CRIT" ? "bad" : sev === "WARN" ? "warn" : "ok";
+    return `<div class="ops-hud-item">${pill(sev, k)} <span class="mono small">${esc(a.check || "")}</span> <span class="small soft">${esc(a.subject ? a.subject + ": " : "")}${esc(a.message || "")}</span></div>`;
+  }).join("");
+  const errRows = senErrors.slice(0, 2).map((e) => `<div class="ops-hud-item">${pill("ERR", "warn")} <span class="small soft">${esc(e)}</span></div>`).join("");
+  const senAt = sen && isNum(sen.checked_at_ms) ? ago(tms(sen.checked_at_ms)) : (sen && isNum(sen.age_s) ? esc(Math.round(sen.age_s) + " s ago") : "not recorded");
+  const senBody = sen && sen.available
+    ? `<div class="ops-hud-meta"><span class="num">${esc(String(sen.alert_count || 0))} alert${(sen.alert_count || 0) === 1 ? "" : "s"}</span> · <span class="num">${esc(String(sen.crit_count || 0))} crit</span> · <span class="num">${esc(String(sen.warn_count || 0))} warn</span>${sen.error_count ? ` · <span class="warn-t num">${esc(String(sen.error_count))} err</span>` : ""} · ${senAt}</div>
+       ${checkChips}
+       ${alertRows || errRows ? `<div class="ops-hud-list">${alertRows}${errRows}</div>` : '<div class="small muted">All 5 deterministic checks clear (read-only, zero keys).</div>'}`
+    : `<div class="small muted">${sen && senErrors.length ? esc(senErrors[0]) : "No snapshot on disk yet. Run scripts/run_ops_sentinel.py to write state/ops_sentinel.json."}</div>`;
+
+  // 2. Margin Defense tile (4-state GREEN / AMBER / RED / BLACK)
+  const defState = md ? String(md.state || "UNAVAILABLE").toUpperCase() : "UNAVAILABLE";
+  const defTone = defState === "GREEN" ? "ok" : defState === "AMBER" ? "warn" : (defState === "RED" || defState === "BLACK") ? "bad" : "";
+  const defLadder = ["GREEN", "AMBER", "RED", "BLACK"].map((lvl) => {
+    const active = defState === lvl;
+    const cls = lvl === "GREEN" ? "ok" : lvl === "AMBER" ? "warn" : lvl === "BLACK" ? "black" : "bad";
+    return `<span class="ops-hud-step ${cls}${active ? " is-active" : ""}">${esc(lvl)}</span>`;
+  }).join("");
+  const defExs = md && Array.isArray(md.executors) ? md.executors : [];
+  const defSigma = md && isNum(md.d_sigma) ? `${num(md.d_sigma, 2)}σ` : "–";
+  const exRows = defExs.slice(0, 4).map((ex) => {
+    const st = String((ex && ex.state) || "UNKNOWN").toUpperCase();
+    const k = st === "GREEN" ? "ok" : st === "AMBER" ? "warn" : (st === "RED" || st === "BLACK") ? "bad" : "";
+    const fl = ex.flags || {};
+    const flBadge = fl.flatten ? ` ${pill("FLATTEN", "bad")}` : fl.halt ? ` ${pill("HALT", "warn")}` : fl.reduce_only ? ` ${pill("REDUCE", "warn")}` : "";
+    const sigTxt = isNum(ex.d_sigma) ? `${num(ex.d_sigma, 2)}σ` : "–";
+    return `<div class="ops-hud-ex"><span class="mono small">${esc(ex.env || ex.name || "exec")}</span><span class="ops-hud-ex-r">${pill(st, k)} <span class="num small soft">${esc(sigTxt)}</span> <span class="small muted">${esc(String(ex.pairs_open || 0))}/${esc(String(ex.pairs_total || 0))} pairs</span>${flBadge}</span></div>`;
+  }).join("");
+  const defBody = md && md.available
+    ? `<div class="ops-hud-ladder" aria-label="4-state margin defense ladder">${defLadder}</div>
+       <div class="ops-hud-meta">Worst distance <b class="num">${esc(defSigma)}</b>${md.coin ? ` on <b>${esc(md.coin)}</b>` : ""} · <span class="num">${esc(String(md.executor_count || defExs.length))}</span> executor${(md.executor_count || defExs.length) === 1 ? "" : "s"}</div>
+       ${md.reason ? `<div class="small ${defTone === "bad" ? "err" : "warn-t"}">${esc(md.reason)}</div>` : ""}
+       ${exRows ? `<div class="ops-hud-list">${exRows}</div>` : ""}`
+    : `<div class="ops-hud-ladder" aria-label="4-state margin defense ladder">${defLadder}</div>
+       <div class="small muted">No carry_exec status.json on disk (standby / paper).</div>`;
+
+  // 3. DuckDB Data Lake Catalog tile
+  const dlAvail = !!(dl && dl.available);
+  const dlPillText = dlAvail ? `${dl.dataset_count || 0} DS · ${dl.total_files || 0} FILES` : "UNINDEXED";
+  const dlPillTone = dlAvail ? ((dl.views_skipped_count || 0) > 0 ? "warn" : "info") : "";
+  const dlFormats = dl && dl.formats && typeof dl.formats === "object" ? Object.entries(dl.formats) : [];
+  const dlDatasets = dl && Array.isArray(dl.datasets) ? dl.datasets : [];
+  const dlBody = dlAvail
+    ? `<div class="ops-hud-meta"><b class="num">${esc(fmtBytesCompact(dl.total_bytes))}</b> · <span class="num">${esc(String(dl.views_created_count || 0))}</span> views${dl.views_skipped_count ? ` · <span class="warn-t num">${esc(String(dl.views_skipped_count))} skipped</span>` : ""} · <span class="num">${esc(String(dl.hashed_datasets || 0))}/${esc(String(dl.dataset_count || 0))}</span> SHA-256</div>
+       ${dlFormats.length ? `<div class="ops-hud-chips">${dlFormats.map(([k, v]) => `<span class="ops-hud-chip info">${esc(k)}: <b class="num">${esc(String(v))}</b></span>`).join("")}</div>` : ""}
+       ${dlDatasets.length ? `<div class="ops-hud-list">${dlDatasets.slice(0, 3).map((ds) => `<div class="ops-hud-ex"><span class="mono small">${esc(ds.name || "dataset")}</span><span class="ops-hud-ex-r"><span class="small muted">${esc(ds.fmt || "")}</span> <span class="num small">${esc(String(ds.file_count || 0))}f</span> <span class="num small soft">${esc(fmtBytesCompact(ds.total_bytes))}</span>${ds.hashed && ds.sha12 ? ` <span class="mono small muted" title="SHA-256 prefix">${esc(ds.sha12)}</span>` : ""}</span></div>`).join("")}</div>` : ""}`
+    : `<div class="small muted">${dl && dl.error ? esc(dl.error) : "No state/catalog_manifest.json yet. Build with python -m apex.data_catalog --manifest state/catalog_manifest.json."}</div>`;
+
+  const aside = `${pill("SENTINEL " + senStatus, senTone)}${pill("DEFENSE " + defState, defTone)}${pill("LAKE " + dlPillText, dlPillTone)}`;
+  const stampAt = (sen && isNum(sen.checked_at_ms)) ? tms(sen.checked_at_ms) : meta.at;
+  return `<div class="row"><section class="card full ops-hud-card" data-ops-sentinel-hud="1">
+    <h2>Ops Sentinel &amp; Margin Defense <span class="aside">${aside}</span></h2>
+    <div class="ops-hud-grid">
+      <div class="ops-hud-tile">
+        <div class="ops-hud-head"><span class="lbl">Ops Sentinel</span>${pill(senStatus, senTone)}</div>
+        ${senBody}
+      </div>
+      <div class="ops-hud-tile${defState === "BLACK" ? " ops-hud-tile-black" : ""}">
+        <div class="ops-hud-head"><span class="lbl">Carry Margin Defense</span>${pill(defState, defTone)}</div>
+        ${defBody}
+      </div>
+      <div class="ops-hud-tile">
+        <div class="ops-hud-head"><span class="lbl">Data Lake Catalog</span>${pill(dlPillText, dlPillTone)}</div>
+        ${dlBody}
+      </div>
+    </div>
+    ${src("Read-only telemetry · ops_sentinel · carry_exec · catalog_manifest", stampAt, meta.cached)}
+  </section></div>`;
+}
 
 function evidenceSizingHtml(a2, a2m) {
   if (!a2) return failNote("/api/apex2", null, "the evidence-to-size governor");
@@ -1846,17 +1958,20 @@ PAGES.system = {
         { h: "Value", f: (x) => `<span class="mono small">${esc(JSON.stringify((x.params || {}).value ?? ""))}</span>` }, { h: "Level", f: (x) => (x.level ? pill(x.level, x.level === "danger" ? "bad" : x.level === "caution" ? "warn" : "") : "") },
         { h: "Result", f: (x) => (x.ok ? pill("done", "ok") : pill("not done", "bad")) }, { h: "Detail", f: (x) => `<span class="small soft">${esc(x.error || (x.result && (x.result.note || x.result.file)) || "")}</span>` }, { h: "From", f: (x) => `<span class="small muted">${esc(x.client || "")}</span>` }], a.audit || [], { empty: "No controls used yet." })}</section></div>`;
     }
-    if (VIEWER) return `<div class="card"><h2>System overview</h2><p class="small soft">Operational machine diagnostics are restricted to the fund operator. Use <a href="#/system/guide">Guide ›</a> for methodology or <a href="#/home">Home ›</a> for live portfolio status.</p></div>`;
+    if (VIEWER) return `<div class="card"><h2>System overview</h2><p class="small soft">Operational machine diagnostics are restricted to the fund operator. Use <a href="#/system/guide">Guide ›</a> for methodology or <a href="#/home">Home ›</a> for live portfolio status.</p></div>${opsSentinelHudHtml(D("/api/overview"), M("/api/overview"))}`;
     const s = D("/api/services"), sm = M("/api/services"), h = D("/api/health"), o = D("/api/overview"), tn = D("/api/testnet");
     if (!s) return `<div class="card">${failNote("/api/services", null, "the services")}</div>`;
     const loops = s.loops || [], run = loops.filter((l) => l.running === true).length, optIn = loops.filter((l) => /opt-in/.test(l.note || "")).length;
     const fund = (s.ticks || {}).fund || {}, steps = (fund.last || {}).steps || [], m = s.machine || {};
     const bad = (h && h.bad) || [];
+    const opsHudSrc = (s.ops_sentinel || s.margin_defense || s.data_lake) ? s : o;
+    const opsHudMeta = (s.ops_sentinel || s.margin_defense || s.data_lake) ? sm : M("/api/overview");
     return `<section class="kpis">
       ${kpi("Loops", `${run} of ${loops.length}`, `running${optIn ? `; ${optIn} opt-in` : ""}`, src("Session loops", sm.at, sm.cached))}
       ${kpi("Hourly run", `${steps.length} steps`, fund.last && fund.last.at ? `last ${esc(fund.last.at)}${fund.errors ? ` · ${fund.errors} errors in a row` : ""}` : "no tick on record", src("logs/fund_tick.log", sm.at, sm.cached))}
       ${kpi("Status check", bad.length ? `${bad.length} to look at` : "all clear", h ? `${h.took_s ?? "?"} s, ${(h.lines || []).length} lines` : "", h ? src("hl_status check", tms(h.at)) : "")}
       ${kpi("Machine", isNum(m.disk_free_gb) ? `${num(m.disk_free_gb, 0)} GB free` : esc(m.platform || "–"), `${isNum(m.mem_used_pct) ? `memory ${num(m.mem_used_pct, 0)}% used · ` : ""}Python ${esc(m.python || "?")}`, src("This PC", sm.at, sm.cached))}</section>
+      ${opsSentinelHudHtml(opsHudSrc, opsHudMeta)}
       <div class="row"><section class="card wide"><h2>Always running</h2>${tbl([
         { h: "Loop", f: (l) => `<b>${esc(l.label)}</b>` }, { h: "State", f: (l) => (l.running === true ? pill("running", "ok") : l.running === false ? pill("stopped", "bad") : pill(/opt-in/.test(l.note || "") ? "off by design" : "unknown")) },
         { h: "Note", f: (l) => `<span class="small soft">${esc(l.note || "")}</span>` }], loops)}<span class="small muted">A stopped loop is restarted by the keepalive task within 15 minutes.</span></section>
