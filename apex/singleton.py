@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # the armed loop could not have started (found by two builders; tests/test_singleton.py now checks every literal against this list).
 # quiet_alert and fullrate take the same lock at the same path themselves (their own hold()), so listing them is what lets
 # `python -m apex.singleton held <name>`, and so the keepalive script, see them.
-NAMES = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "mainnet", "quiet_alert", "fullrate", "twin_exec")
+NAMES = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "mainnet", "quiet_alert", "fullrate", "twin_exec", "master_all_stacks", "carry_book")
 # A loop that keeps its lock in its own state folder: the twin executor's is one per state folder (twin_exec.hold_lock), and a second
 # lock beside it would be a second thing to get wrong. The name reads that same file.
 ELSEWHERE = {"twin_exec": Path("state") / "twin_exec" / "loop.lock"}
