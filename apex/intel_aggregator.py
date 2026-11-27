@@ -102,7 +102,30 @@ _FEEDS = {
     "options_hedger": _Feed("apex.options_hedger.v1", "now_ms", 15 * _MINUTE, critical=True,
                             hash_field="content_sha256", optional=True,
                             allowed_keys=frozenset({"client_order_id"})),
+    # Wave 12-16 zero-capital extraction engines (optional, $0 collateral)
+    "zero_cap_orchestrator": _Feed("apex.zero_cap_meta_orchestrator.v1", "evaluated_at_ms", _DAY,
+                                   critical=False, hash_field="report_sha256", optional=True),
+    "multichain_venue_scorer": _Feed("apex.multichain_mev_venue_scorer.v1", "now_ms", _DAY,
+                                     critical=False, hash_field="content_sha256", optional=True,
+                                     allowed_keys=frozenset({"seed"})),
+    "felix_cdp_watcher": _Feed("apex.felix_cdp_liquidation_watcher.v1", "now_ms", 15 * _MINUTE,
+                               critical=False, hash_field="report_sha256", optional=True),
+    "quiet_day_yield": _Feed("apex.quiet_day_yield_extractors.v1", "evaluated_at_ms", _HOUR,
+                             critical=False, hash_field="report_sha256", optional=True),
+    "sui_ptb_engine": _Feed("apex.sui_ptb_zero_contract_engine.v1", "evaluated_at_ms", 15 * _MINUTE,
+                            critical=False, hash_field="plan_sha256", optional=True),
+    "firepit_preliq_evc": _Feed("apex.firepit_preliq_evc_engine.v1", "evaluated_at_ms", _HOUR,
+                                critical=False, hash_field="report_sha256", optional=True),
 }
+
+_ZERO_CAP_FEEDS: tuple[str, ...] = (
+    "zero_cap_orchestrator",
+    "multichain_venue_scorer",
+    "felix_cdp_watcher",
+    "quiet_day_yield",
+    "sui_ptb_engine",
+    "firepit_preliq_evc",
+)
 
 
 class _Rejected(ValueError):
@@ -833,6 +856,377 @@ def _options_hedger(doc, flags, board, metrics):
     return "OK"
 
 
+def _reject_non_int_seed(value) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "seed" and type(item) is not int:
+                raise _Rejected("forbidden_key")
+            _reject_non_int_seed(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_non_int_seed(item)
+
+
+def _norm_chain_key(value) -> str:
+    if not isinstance(value, str):
+        raise _Rejected("payload")
+    raw = re.sub(r"[^a-z0-9]", "", value.casefold())
+    aliases = {
+        "hyperevm": "hyperevm",
+        "avalanche": "avalanche",
+        "avax": "avalanche",
+        "xlayer": "xlayer",
+        "sui": "sui",
+        "suiptb": "sui",
+        "flare": "flare",
+        "plasma": "plasma",
+        "robinhood": "robinhood",
+        "arc": "arc",
+    }
+    return aliases.get(raw, raw[:32])
+
+
+def _zero_cap_orchestrator(doc, flags, board, metrics, extra=None):
+    summary = _object(doc["summary"])
+    allocation = _object(doc["allocation"])
+    breaker = _object(doc["revert_breaker"])
+    collateral = _number(doc["collateral_budget_usd"])
+    if collateral != 0:
+        raise _Rejected("payload")
+    tier_label = _label(summary["tier_label"])
+    funded_count = _natural(summary["funded_venue_count"])
+    active_chains = _natural(summary["active_chain_count"])
+    halted_chains = _natural(summary["halted_chain_count"])
+    global_halt = _boolean(summary["global_halt_active"])
+    all_crash_ok = _boolean(summary["all_crash_reserves_ok"])
+    conservation_ok = _boolean(summary["conservation_ok"])
+    breaker_state = summary["global_breaker_state"]
+    if breaker_state not in ("RUNNING", "PARTIAL_CHAIN_HALT", "HALT_PORTFOLIO_24H_CAP"):
+        raise _Rejected("payload")
+    if _boolean(breaker["global_halt_active"]) != global_halt:
+        raise _Rejected("payload")
+    total_budget = _number(summary["total_budget_usd"])
+    alloc_infra = _number(summary["allocated_infra_usd"])
+    alloc_gas = _number(summary["allocated_gas_usd"])
+    unalloc = _number(summary["unallocated_reserve_usd"])
+    if alloc_infra + alloc_gas + unalloc != total_budget:
+        raise _Rejected("payload")
+    daily_net = _number(allocation["total_expected_daily_net_usd"])
+    tail_daily = _number(allocation["total_expected_tail_daily_ev_usd"])
+    risk_adj = _number(allocation["total_risk_adjusted_daily_ev_usd"])
+
+    funded_by_chain: dict[str, dict[str, str]] = {}
+    for row in _rows(allocation["funded_venues"]):
+        if _number(row["collateral_allocated_usd"]) != 0:
+            raise _Rejected("payload")
+        ckey = _norm_chain_key(row["chain"])
+        dnet = _number(row["expected_daily_net_usd"])
+        dtail = _number(row["expected_tail_daily_ev_usd"])
+        funded_by_chain[ckey] = {
+            "daily_net_usd": _text(dnet),
+            "tail_daily_ev_usd": _text(dtail),
+            "total_daily_ev_usd": _text(dnet + dtail),
+            "status": "FUNDED_PASSIVE" if _boolean(row.get("is_crash_watchdog", False)) else "FUNDED_ACTIVE",
+        }
+
+    metrics["zero_cap_tier_label"] = tier_label
+    metrics["zero_cap_funded_venues"] = funded_count
+    metrics["zero_cap_active_chains"] = active_chains
+    metrics["zero_cap_halted_chains"] = halted_chains
+    metrics["zero_cap_breaker_state"] = breaker_state
+    metrics["zero_cap_total_budget_usd"] = _text(total_budget)
+    metrics["zero_cap_allocated_infra_usd"] = _text(alloc_infra)
+    metrics["zero_cap_allocated_gas_usd"] = _text(alloc_gas)
+    metrics["zero_cap_expected_daily_net_usd"] = _text(daily_net)
+    metrics["zero_cap_expected_tail_daily_ev_usd"] = _text(tail_daily)
+    metrics["zero_cap_risk_adjusted_daily_ev_usd"] = _text(risk_adj)
+    metrics["zero_cap_crash_reserves_ok"] = all_crash_ok
+    if extra is not None:
+        extra["orchestrator_venues"] = funded_by_chain
+        extra["orchestrator_summary"] = {
+            "tier_label": tier_label,
+            "breaker_state": breaker_state,
+            "crash_reserves_ok": all_crash_ok,
+            "total_budget_usd": _text(total_budget),
+            "allocated_infra_usd": _text(alloc_infra),
+            "allocated_gas_usd": _text(alloc_gas),
+            "funded_venue_count": funded_count,
+            "active_chain_count": active_chains,
+            "halted_chain_count": halted_chains,
+            "expected_daily_net_usd": _text(daily_net),
+            "expected_tail_daily_ev_usd": _text(tail_daily),
+            "risk_adjusted_daily_ev_usd": _text(risk_adj),
+        }
+    if risk_adj > 0:
+        board.append(_opportunity("zero_cap_orchestrator", "ZERO_CAP_FLEET_EV", tier_label,
+                                  "risk_adjusted_daily_ev_usd", risk_adj, "500"))
+    if global_halt or breaker_state == "HALT_PORTFOLIO_24H_CAP" or not conservation_ok or not all_crash_ok:
+        flags.add("ZERO_CAP_BREAKER_HALT")
+        return "CRIT"
+    if halted_chains > 0 or breaker_state == "PARTIAL_CHAIN_HALT":
+        flags.add("ZERO_CAP_PARTIAL_HALT")
+        return "WARN"
+    return "OK"
+
+
+def _multichain_venue_scorer(doc, flags, board, metrics, extra=None):
+    _reject_non_int_seed(doc)
+    summary = _object(doc["summary"])
+    venues_eval = _natural(summary["venues_evaluated"])
+    chains_cov = _natural(summary["chains_covered"])
+    tier_counts = _object(summary["tier_counts"])
+    deploy_now_count = _natural(tier_counts.get("DEPLOY_NOW", 0))
+    deploy_now_ev = _number(summary["deploy_now_total_net_daily_usd"])
+    top_vid = _label(summary["top_venue_id"]) if summary.get("top_venue_id") is not None else "none"
+    top_ev = _number(summary["top_venue_net_daily_usd"]) if summary.get("top_venue_net_daily_usd") is not None else Decimal(0)
+    causality_ok = summary.get("causality_proof_passed")
+    if causality_ok is not None:
+        causality_ok = _boolean(causality_ok)
+
+    valid_tiers = {"DEPLOY_NOW", "NEXT_WAVE", "WATCHLIST", "AVOID_SATURATED"}
+    chain_ev: dict[str, Decimal] = {}
+    chain_tier: dict[str, str] = {}
+    tier_ord = {"DEPLOY_NOW": 0, "NEXT_WAVE": 1, "WATCHLIST": 2, "AVOID_SATURATED": 3}
+    for row in _rows(doc["rankings"]):
+        tier = row["tier"]
+        if tier not in valid_tiers:
+            raise _Rejected("payload")
+        coll = _number(row["collateral_required_usd"])
+        net_daily = _number(row["expected_net_daily_usd"])
+        ckey = _norm_chain_key(row["chain"])
+        if coll == 0:
+            if net_daily > 0:
+                chain_ev[ckey] = chain_ev.get(ckey, Decimal(0)) + net_daily
+            prev = chain_tier.get(ckey)
+            if prev is None or tier_ord[tier] < tier_ord[prev]:
+                chain_tier[ckey] = tier
+            if tier == "DEPLOY_NOW" and net_daily > 0:
+                board.append(_opportunity("multichain_venue_scorer", "MULTICHAIN_ZERO_CAP_VENUE",
+                                          row["venue_id"], "expected_net_daily_usd", net_daily, "50"))
+
+    metrics["multichain_venues_evaluated"] = venues_eval
+    metrics["multichain_chains_covered"] = chains_cov
+    metrics["multichain_deploy_now_count"] = deploy_now_count
+    metrics["multichain_deploy_now_daily_ev_usd"] = _text(deploy_now_ev)
+    metrics["multichain_top_venue_id"] = top_vid
+    metrics["multichain_top_venue_net_daily_usd"] = _text(top_ev)
+    if extra is not None:
+        extra["scorer_chain_ev"] = {k: _text(v) for k, v in chain_ev.items()}
+        extra["scorer_chain_tier"] = chain_tier
+        extra["scorer_summary"] = {
+            "venues_evaluated": venues_eval,
+            "chains_covered": chains_cov,
+            "deploy_now_count": deploy_now_count,
+            "deploy_now_total_net_daily_usd": _text(deploy_now_ev),
+            "top_venue_id": top_vid,
+        }
+    if causality_ok is False:
+        return "WARN"
+    if venues_eval > 0 and deploy_now_count == 0:
+        return "WARN"
+    return "OK"
+
+
+def _felix_cdp_watcher(doc, flags, board, metrics, extra=None):
+    zero_cap = _boolean(doc["zero_capital_required"])
+    flash_req = _boolean(doc["flash_loan_required"])
+    if not zero_cap or flash_req:
+        raise _Rejected("payload")
+    evaluation = _object(doc["evaluation"])
+    eval_status = _severity(evaluation["status"])
+    eval_fail_closed = _boolean(evaluation["fail_closed"])
+    summary = _object(evaluation["summary"])
+    cliff = _object(doc["cliff_ladder"])
+    cliff_fail_closed = _boolean(cliff["fail_closed"])
+
+    actionable = _natural(summary["actionable_troves"])
+    liquidatable = _natural(summary["liquidatable_troves"])
+    branches_fc = _natural(summary["branches_fail_closed"])
+    recovery_branches = _array(summary["branches_in_recovery_mode"])
+    liq_debt = _number(summary["liquidatable_debt_usd"])
+    exp_net = _number(summary["expected_net_profit_usd"])
+    risk_adj = _number(summary["risk_adjusted_net_profit_usd"])
+    gross_comp = _number(summary["gross_comp_usd"])
+
+    metrics["felix_cdp_actionable_troves"] = actionable
+    metrics["felix_cdp_liquidatable_troves"] = liquidatable
+    metrics["felix_cdp_liquidatable_debt_usd"] = _text(liq_debt)
+    metrics["felix_cdp_expected_net_ev_usd"] = _text(exp_net)
+    metrics["felix_cdp_risk_adjusted_ev_usd"] = _text(risk_adj)
+    metrics["felix_cdp_recovery_branches_count"] = len(recovery_branches)
+    if extra is not None:
+        extra["felix_cdp"] = {
+            "actionable_troves": actionable,
+            "liquidatable_troves": liquidatable,
+            "liquidatable_debt_usd": _text(liq_debt),
+            "gross_comp_usd": _text(gross_comp),
+            "expected_net_ev_usd": _text(exp_net),
+            "risk_adjusted_ev_usd": _text(risk_adj),
+            "recovery_branches_count": len(recovery_branches),
+            "flash_loan_required": False,
+        }
+    if risk_adj > 0:
+        board.append(_opportunity("felix_cdp_watcher", "FELIX_CDP_ZERO_CAP_LIQ", "felix_feusd",
+                                  "risk_adjusted_net_profit_usd", risk_adj, "250"))
+    if eval_fail_closed or cliff_fail_closed or eval_status == "CRIT":
+        flags.add("FELIX_CDP_FAIL_CLOSED")
+        return "CRIT"
+    if branches_fc > 0 or eval_status == "WARN":
+        return "WARN"
+    return "OK"
+
+
+def _quiet_day_yield(doc, flags, board, metrics, extra=None):
+    summary = _object(doc["summary"])
+    pnl_conserved = _boolean(summary["pnl_conserved"])
+    zero_coll = _boolean(summary["zero_collateral_verified"])
+    active_v = _natural(summary["active_verticals_count"])
+    exec_cnt = _natural(summary["total_executable_count"])
+    daily_ev = _number(summary["total_daily_expected_net_usd"])
+    proj_30d = _number(summary["projected_30d_quiet_day_net_usd"])
+    causality = summary.get("causality_passed")
+    if causality is not None:
+        causality = _boolean(causality)
+
+    breakdown = _object(doc["vertical_breakdown"])
+    vb_ev: dict[str, str] = {}
+    for vkey in ("llamma_band_arb", "avantis_keeper", "euler_feeflow", "pendle_parity"):
+        if vkey in breakdown:
+            vrow = _object(breakdown[vkey])
+            vb_ev[vkey] = _text(_number(vrow["daily_expected_net_usd"]))
+
+    metrics["quiet_day_active_verticals"] = active_v
+    metrics["quiet_day_executable_count"] = exec_cnt
+    metrics["quiet_day_daily_expected_net_usd"] = _text(daily_ev)
+    metrics["quiet_day_projected_30d_net_usd"] = _text(proj_30d)
+    if extra is not None:
+        extra["quiet_day"] = {
+            "active_verticals": active_v,
+            "executable_count": exec_cnt,
+            "daily_expected_net_usd": _text(daily_ev),
+            "projected_30d_net_usd": _text(proj_30d),
+            "llamma_daily_ev_usd": vb_ev.get("llamma_band_arb", "0"),
+            "avantis_daily_ev_usd": vb_ev.get("avantis_keeper", "0"),
+            "euler_feeflow_daily_ev_usd": vb_ev.get("euler_feeflow", "0"),
+            "pendle_daily_ev_usd": vb_ev.get("pendle_parity", "0"),
+        }
+    if daily_ev > 0:
+        board.append(_opportunity("quiet_day_yield", "QUIET_DAY_ZERO_CAP_YIELD", "quiet_day_suite",
+                                  "total_daily_expected_net_usd", daily_ev, "500"))
+    if not pnl_conserved or not zero_coll:
+        flags.add("QUIET_DAY_INVARIANT_BREACH")
+        return "CRIT"
+    if causality is False:
+        return "WARN"
+    return "OK"
+
+
+def _sui_ptb_engine(doc, flags, board, metrics, extra=None):
+    contracts_req = _natural(doc["contracts_deployed_required"])
+    if contracts_req != 0:
+        raise _Rejected("payload")
+    raw_status = doc["status"]
+    if not isinstance(raw_status, str) or raw_status not in ("OK", "WARN", "CRIT", "FAIL_CLOSED"):
+        raise _Rejected("payload")
+    fc_reasons = _array(doc["fail_closed_reasons"])
+    summary = _object(doc["summary"])
+    hot_potato_ok = _boolean(summary["all_hot_potato_invariants_valid"])
+    pnl_exact = _boolean(summary["pnl_conservation_exact"])
+    max_cmds = _natural(summary["max_ptb_commands_used"])
+    cmd_limit = _natural(summary["ptb_command_limit"])
+    if cmd_limit < 1 or max_cmds > cmd_limit:
+        raise _Rejected("payload")
+    exec_cnt = _natural(summary["executable_count"])
+    db_zero = _natural(summary["deepbook_zero_fee_plans"])
+    lst_cnt = _natural(summary["lst_executable_count"])
+    liq_cnt = _natural(summary["liquidation_executable_count"])
+    bucket_cnt = _natural(summary["bucket_usdb_executable_count"])
+    rej_cnt = _natural(summary["rejected_count"])
+    exp_ev = _number(summary["total_expected_net_ev_usd"])
+    net_profit = _number(summary["total_net_profit_usd"])
+
+    metrics["sui_ptb_contracts_required"] = 0
+    metrics["sui_ptb_executable_count"] = exec_cnt
+    metrics["sui_ptb_deepbook_zero_fee_plans"] = db_zero
+    metrics["sui_ptb_expected_net_ev_usd"] = _text(exp_ev)
+    metrics["sui_ptb_net_profit_usd"] = _text(net_profit)
+    if extra is not None:
+        extra["sui_ptb"] = {
+            "contracts_deployed_required": 0,
+            "executable_count": exec_cnt,
+            "deepbook_zero_fee_plans": db_zero,
+            "lst_executable_count": lst_cnt,
+            "liquidation_executable_count": liq_cnt,
+            "bucket_usdb_executable_count": bucket_cnt,
+            "expected_net_ev_usd": _text(exp_ev),
+            "net_profit_usd": _text(net_profit),
+            "hot_potato_valid": hot_potato_ok,
+        }
+    if exp_ev > 0:
+        board.append(_opportunity("sui_ptb_engine", "SUI_ZERO_CONTRACT_PTB", "sui_deepbook_ptb",
+                                  "total_expected_net_ev_usd", exp_ev, "500"))
+    if not hot_potato_ok or not pnl_exact or raw_status in ("FAIL_CLOSED", "CRIT") or fc_reasons:
+        flags.add("SUI_PTB_FAIL_CLOSED")
+        return "CRIT"
+    if rej_cnt > 0 or raw_status == "WARN":
+        return "WARN"
+    return "OK"
+
+
+def _firepit_preliq_evc(doc, flags, board, metrics, extra=None):
+    summary = _object(doc["summary"])
+    pnl_conserved = _boolean(summary["pnl_conserved"])
+    zero_coll = _boolean(summary["zero_collateral_verified"])
+    active_v = _natural(summary["active_verticals_count"])
+    exec_cnt = _natural(summary["total_executable_count"])
+    daily_ev = _number(summary["total_daily_expected_net_usd"])
+    fp_alpha = _number(summary["firepit_total_long_tail_alpha_usd"])
+    preliq_wins = _natural(summary["morpho_preliq_exclusive_wins"])
+    euler_wins = _natural(summary["euler_nonzero_subaccount_wins"])
+    alg_wins = _natural(summary["algebra_static_bot_blindspot_wins"])
+    causality = summary.get("causality_passed")
+    if causality is not None:
+        causality = _boolean(causality)
+
+    breakdown = _object(doc["vertical_breakdown"])
+    vb_ev: dict[str, str] = {}
+    for vkey in ("firepit_tokenjar_release", "morpho_preliq_irm", "euler_evc_liquidation", "keeper_and_algebra_decay"):
+        if vkey in breakdown:
+            vrow = _object(breakdown[vkey])
+            vb_ev[vkey] = _text(_number(vrow["daily_expected_net_usd"]))
+
+    metrics["firepit_preliq_active_verticals"] = active_v
+    metrics["firepit_preliq_executable_count"] = exec_cnt
+    metrics["firepit_preliq_daily_expected_net_usd"] = _text(daily_ev)
+    metrics["firepit_long_tail_alpha_usd"] = _text(fp_alpha)
+    metrics["morpho_preliq_exclusive_wins"] = preliq_wins
+    metrics["euler_evc_nonzero_wins"] = euler_wins
+    metrics["algebra_fee_decay_wins"] = alg_wins
+    if extra is not None:
+        extra["firepit_preliq_evc"] = {
+            "active_verticals": active_v,
+            "executable_count": exec_cnt,
+            "daily_expected_net_usd": _text(daily_ev),
+            "firepit_daily_ev_usd": vb_ev.get("firepit_tokenjar_release", "0"),
+            "morpho_preliq_daily_ev_usd": vb_ev.get("morpho_preliq_irm", "0"),
+            "euler_evc_daily_ev_usd": vb_ev.get("euler_evc_liquidation", "0"),
+            "keeper_algebra_daily_ev_usd": vb_ev.get("keeper_and_algebra_decay", "0"),
+            "firepit_long_tail_alpha_usd": _text(fp_alpha),
+            "morpho_preliq_exclusive_wins": preliq_wins,
+            "euler_nonzero_subaccount_wins": euler_wins,
+            "algebra_fee_decay_wins": alg_wins,
+        }
+    if daily_ev > 0:
+        board.append(_opportunity("firepit_preliq_evc", "FIREPIT_PRELIQ_EVC_GEMS", "hidden_gems_suite",
+                                  "total_daily_expected_net_usd", daily_ev, "500"))
+    if not pnl_conserved or not zero_coll:
+        flags.add("FIREPIT_PRELIQ_INVARIANT_BREACH")
+        return "CRIT"
+    if causality is False:
+        return "WARN"
+    return "OK"
+
+
 _INSPECT = {
     "ops_sentinel": _ops, "telemetry_spine": _telemetry, "oev_oracle": _oracle, "multi_exec": _multi_exec,
     "vol_surface": _vol, "tca_report": _tca, "portfolio_risk": _portfolio, "onchain_flow": _onchain,
@@ -843,10 +1237,240 @@ _INSPECT = {
     "treasury_yield": _treasury_yield, "funding_basis": _funding_basis, "mm_quoting": _mm_quoting,
     "margin_tier": _margin_tier, "factor_hedge": _factor_hedge, "venue_sla": _venue_sla,
     "counterparty_credit": _counterparty_credit, "options_hedger": _options_hedger,
+    "zero_cap_orchestrator": _zero_cap_orchestrator, "multichain_venue_scorer": _multichain_venue_scorer,
+    "felix_cdp_watcher": _felix_cdp_watcher, "quiet_day_yield": _quiet_day_yield,
+    "sui_ptb_engine": _sui_ptb_engine, "firepit_preliq_evc": _firepit_preliq_evc,
 }
 
 
-def _read(name, feed, value, now_ms, flags, board, metrics) -> dict:
+_EXPANSION_VENUE_CATALOG: tuple[dict, ...] = (
+    {
+        "venue_id": "hyperevm",
+        "name": "HyperEVM",
+        "chain_id": "999",
+        "daily_ev_range_usd": "$130-$262",
+        "contract_status": "MEV Kit v2.4 (Disarmed)",
+        "svr_status": "RedStone Atom / No SVR",
+        "capital_required_usd": "0",
+        "role": "Track 1 Primary",
+    },
+    {
+        "venue_id": "avalanche",
+        "name": "Avalanche",
+        "chain_id": "43114",
+        "daily_ev_range_usd": "$80-$163",
+        "contract_status": "Drop-In v2.4 Ready",
+        "svr_status": "No SVR (PGA + Aave V3)",
+        "capital_required_usd": "0",
+        "role": "Wave 2 Expansion",
+    },
+    {
+        "venue_id": "xlayer",
+        "name": "X Layer",
+        "chain_id": "196",
+        "daily_ev_range_usd": "$55-$112",
+        "contract_status": "Drop-In v2.4 Ready",
+        "svr_status": "No SVR (Morpho 0-bp)",
+        "capital_required_usd": "0",
+        "role": "Wave 2 Expansion",
+    },
+    {
+        "venue_id": "sui",
+        "name": "Sui",
+        "chain_id": "Zero-Contract PTB",
+        "daily_ev_range_usd": "$155-$254",
+        "contract_status": "0 Contracts (Move PTB)",
+        "svr_status": "Shio SIP-19 / No SVR",
+        "capital_required_usd": "0",
+        "role": "Zero-Contract PTB",
+    },
+    {
+        "venue_id": "flare",
+        "name": "Flare",
+        "chain_id": "14",
+        "daily_ev_range_usd": "$35-$90",
+        "contract_status": "FTSOv2 Adapter Ready",
+        "svr_status": "No SVR (FTSOv2 + SparkDEX)",
+        "capital_required_usd": "0",
+        "role": "Wave 2 Expansion",
+    },
+    {
+        "venue_id": "plasma",
+        "name": "Plasma",
+        "chain_id": "9745",
+        "daily_ev_range_usd": "$2 quiet / $90 tail",
+        "contract_status": "Passive Watchdog",
+        "svr_status": "No SVR ($425M Aave Crash)",
+        "capital_required_usd": "0",
+        "role": "Passive Crash Watchdog",
+    },
+    {
+        "venue_id": "robinhood",
+        "name": "Robinhood",
+        "chain_id": "4663",
+        "daily_ev_range_usd": "Watchlist ($0 burn)",
+        "contract_status": "L2 Adapter Staged",
+        "svr_status": "No SVR (Early L2 Watch)",
+        "capital_required_usd": "0",
+        "role": "Expansion Watchlist",
+    },
+    {
+        "venue_id": "arc",
+        "name": "Arc",
+        "chain_id": "5042",
+        "daily_ev_range_usd": "Watchlist ($0 burn)",
+        "contract_status": "L1 Adapter Staged",
+        "svr_status": "No SVR (Stablecoin L1)",
+        "capital_required_usd": "0",
+        "role": "Expansion Watchlist",
+    },
+)
+
+
+def _build_zero_capital_warroom(upstreams: dict, extra: dict) -> dict:
+    feed_statuses = {name: upstreams[name]["status"] for name in _ZERO_CAP_FEEDS}
+    active_count = sum(1 for st in feed_statuses.values() if st in _RANK)
+    healthy_count = sum(1 for st in feed_statuses.values() if st == "OK")
+    invalid_count = sum(1 for st in feed_statuses.values() if st == "INVALID")
+
+    orch = extra.get("orchestrator_summary")
+    orch_venues = extra.get("orchestrator_venues") or {}
+    scorer_ev = extra.get("scorer_chain_ev") or {}
+    scorer_tier = extra.get("scorer_chain_tier") or {}
+    scorer_sum = extra.get("scorer_summary")
+    felix = extra.get("felix_cdp")
+    quiet = extra.get("quiet_day")
+    sui = extra.get("sui_ptb")
+    gems = extra.get("firepit_preliq_evc")
+
+    if active_count == 0:
+        readiness_status = "INVALID_FEEDS" if invalid_count > 0 else "OFFLINE_NO_FEEDS"
+    elif invalid_count > 0 or any(st == "CRIT" for st in feed_statuses.values()):
+        readiness_status = "DEGRADED"
+    elif any(st == "WARN" for st in feed_statuses.values()):
+        readiness_status = "GUARDED_PREVIEW"
+    else:
+        readiness_status = "READY_PREVIEW"
+
+    top_venues = []
+    for base in _EXPANSION_VENUE_CATALOG:
+        vid = base["venue_id"]
+        ov = orch_venues.get(vid)
+        sev = scorer_ev.get(vid)
+        stier = scorer_tier.get(vid)
+        observed_ev = None
+        if ov is not None:
+            observed_ev = ov["total_daily_ev_usd"]
+        elif sev is not None:
+            observed_ev = sev
+        venue_status = (
+            ov["status"] if ov is not None
+            else (stier if stier is not None else ("WATCHDOG" if vid == "plasma" else "STAGED"))
+        )
+        top_venues.append({
+            **base,
+            "status": venue_status,
+            "observed_daily_ev_usd": observed_ev,
+            "feed_backed": observed_ev is not None,
+        })
+
+    combined_ev = Decimal(0)
+    if orch is not None:
+        combined_ev += Decimal(orch["risk_adjusted_daily_ev_usd"])
+    else:
+        if felix is not None:
+            combined_ev += Decimal(felix["risk_adjusted_ev_usd"])
+        if sui is not None:
+            combined_ev += Decimal(sui["expected_net_ev_usd"])
+    if quiet is not None:
+        combined_ev += Decimal(quiet["daily_expected_net_usd"])
+    if gems is not None:
+        combined_ev += Decimal(gems["daily_expected_net_usd"])
+
+    return {
+        "schema": "apex.zero_capital_warroom.v1",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "collateral_required_usd": "0",
+        "active_feeds_count": active_count,
+        "total_feeds_count": len(_ZERO_CAP_FEEDS),
+        "healthy_feeds_count": healthy_count,
+        "invalid_feeds_count": invalid_count,
+        "feed_statuses": feed_statuses,
+        "monday_hyperevm_readiness": {
+            "status": readiness_status,
+            "track1_label": "HyperEVM Zero-Capital MEV Kit v2.4 ($0 collateral, disarmed preview)",
+            "track2_label": "Mainnet Strategy-Ready (Disarmed Until Funded)",
+            "mainnet_armed": False,
+            "breaker_state": orch["breaker_state"] if orch else "UNKNOWN",
+            "crash_reserves_ok": orch["crash_reserves_ok"] if orch else None,
+            "tier_label": orch["tier_label"] if orch else "offline_preview",
+            "total_budget_usd": orch["total_budget_usd"] if orch else "0",
+            "allocated_infra_usd": orch["allocated_infra_usd"] if orch else "0",
+            "allocated_gas_usd": orch["allocated_gas_usd"] if orch else "0",
+            "funded_venue_count": orch["funded_venue_count"] if orch else 0,
+            "active_chain_count": orch["active_chain_count"] if orch else 0,
+            "halted_chain_count": orch["halted_chain_count"] if orch else 0,
+            "deploy_now_venues": scorer_sum["deploy_now_count"] if scorer_sum else 0,
+            "deploy_now_daily_ev_usd": scorer_sum["deploy_now_total_net_daily_usd"] if scorer_sum else "0",
+        },
+        "top_expansion_venues": top_venues,
+        "sleeves": {
+            "felix_cdp": {
+                "status": feed_statuses["felix_cdp_watcher"],
+                "actionable_troves": felix["actionable_troves"] if felix else 0,
+                "liquidatable_troves": felix["liquidatable_troves"] if felix else 0,
+                "liquidatable_debt_usd": felix["liquidatable_debt_usd"] if felix else "0",
+                "expected_net_ev_usd": felix["expected_net_ev_usd"] if felix else "0",
+                "risk_adjusted_ev_usd": felix["risk_adjusted_ev_usd"] if felix else "0",
+                "flash_loan_required": False,
+                "capital_required_usd": "0",
+            },
+            "sui_ptb": {
+                "status": feed_statuses["sui_ptb_engine"],
+                "contracts_deployed_required": 0,
+                "executable_count": sui["executable_count"] if sui else 0,
+                "deepbook_zero_fee_plans": sui["deepbook_zero_fee_plans"] if sui else 0,
+                "lst_executable_count": sui["lst_executable_count"] if sui else 0,
+                "liquidation_executable_count": sui["liquidation_executable_count"] if sui else 0,
+                "bucket_usdb_executable_count": sui["bucket_usdb_executable_count"] if sui else 0,
+                "expected_net_ev_usd": sui["expected_net_ev_usd"] if sui else "0",
+                "net_profit_usd": sui["net_profit_usd"] if sui else "0",
+                "capital_required_usd": "0",
+            },
+            "quiet_day_yield": {
+                "status": feed_statuses["quiet_day_yield"],
+                "active_verticals": quiet["active_verticals"] if quiet else 0,
+                "executable_count": quiet["executable_count"] if quiet else 0,
+                "daily_expected_net_usd": quiet["daily_expected_net_usd"] if quiet else "0",
+                "projected_30d_net_usd": quiet["projected_30d_net_usd"] if quiet else "0",
+                "llamma_daily_ev_usd": quiet["llamma_daily_ev_usd"] if quiet else "0",
+                "avantis_daily_ev_usd": quiet["avantis_daily_ev_usd"] if quiet else "0",
+                "euler_feeflow_daily_ev_usd": quiet["euler_feeflow_daily_ev_usd"] if quiet else "0",
+                "pendle_daily_ev_usd": quiet["pendle_daily_ev_usd"] if quiet else "0",
+                "capital_required_usd": "0",
+            },
+            "firepit_preliq_evc": {
+                "status": feed_statuses["firepit_preliq_evc"],
+                "active_verticals": gems["active_verticals"] if gems else 0,
+                "executable_count": gems["executable_count"] if gems else 0,
+                "daily_expected_net_usd": gems["daily_expected_net_usd"] if gems else "0",
+                "firepit_daily_ev_usd": gems["firepit_daily_ev_usd"] if gems else "0",
+                "morpho_preliq_daily_ev_usd": gems["morpho_preliq_daily_ev_usd"] if gems else "0",
+                "euler_evc_daily_ev_usd": gems["euler_evc_daily_ev_usd"] if gems else "0",
+                "keeper_algebra_daily_ev_usd": gems["keeper_algebra_daily_ev_usd"] if gems else "0",
+                "firepit_long_tail_alpha_usd": gems["firepit_long_tail_alpha_usd"] if gems else "0",
+                "morpho_preliq_exclusive_wins": gems["morpho_preliq_exclusive_wins"] if gems else 0,
+                "euler_nonzero_subaccount_wins": gems["euler_nonzero_subaccount_wins"] if gems else 0,
+                "algebra_fee_decay_wins": gems["algebra_fee_decay_wins"] if gems else 0,
+                "capital_required_usd": "0",
+            },
+        },
+        "combined_daily_ev_usd": _text(combined_ev),
+    }
+
+
+def _read(name, feed, value, now_ms, flags, board, metrics, extra=None) -> dict:
     row = {"status": "INVALID", "sha12": None, "integrity": None, "age_ms": None}
     try:
         doc = _object(value)
@@ -867,8 +1491,12 @@ def _read(name, feed, value, now_ms, flags, board, metrics) -> dict:
             raise _Rejected("future")
         if age > feed.max_age_ms:
             raise _Rejected("stale")
-        local_flags, local_board, local_metrics = set(), [], {}
-        row["status"] = _INSPECT[name](doc, local_flags, local_board, local_metrics)
+        local_flags, local_board, local_metrics, local_extra = set(), [], {}, {}
+        inspector = _INSPECT[name]
+        if name in _ZERO_CAP_FEEDS:
+            row["status"] = inspector(doc, local_flags, local_board, local_metrics, local_extra)
+        else:
+            row["status"] = inspector(doc, local_flags, local_board, local_metrics)
     except _Rejected as exc:
         return {**row, "reason": str(exc)}
     except (ValueError, TypeError, KeyError, DecimalException, RecursionError):
@@ -876,6 +1504,8 @@ def _read(name, feed, value, now_ms, flags, board, metrics) -> dict:
     flags.update(local_flags)
     board.extend(local_board)
     metrics.update(local_metrics)
+    if extra is not None:
+        extra.update(local_extra)
     return row
 
 
@@ -977,10 +1607,10 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
     if not isinstance(snapshots, Mapping) or input_mode not in ("saved", "offline-sample", "live-public"):
         raise ValueError("invalid aggregation input")
-    flags, board, metrics = set(), [], {}
+    flags, board, metrics, extra = set(), [], {}, {}
     with localcontext(_CONTEXT):
         upstreams = {
-            name: _read(name, feed, snapshots[name], now_ms, flags, board, metrics) if name in snapshots else
+            name: _read(name, feed, snapshots[name], now_ms, flags, board, metrics, extra) if name in snapshots else
             {"status": "MISSING", "sha12": None, "integrity": None, "age_ms": None, "reason": "absent"}
             for name, feed in _FEEDS.items()
         }
@@ -1001,11 +1631,13 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         metrics["risk_reductions_allowed"] = True
         metrics["evacuation_review_required"] = evacuation_required
         _crossing_opportunity(upstreams, metrics, board)
+        zero_cap_warroom = _build_zero_capital_warroom(upstreams, extra)
         summary = {
             "schema": SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
             "now_ms": now_ms, "input_mode": input_mode, "defcon": defcon, "risk_score": _text(score),
             "recommended_posture": posture, "compound_alerts": alerts, "risk_signals": sorted(flags),
             "upstreams": upstreams, "metrics": metrics, "opportunities": _rank_board(board),
+            "zero_capital_warroom": zero_cap_warroom,
         }
     return {**summary, "snapshot_sha256": _digest(summary)}
 

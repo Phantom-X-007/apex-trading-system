@@ -3035,6 +3035,137 @@ def tenant_entitlements_snapshot(path: Optional[Path] = None, *, include_owner_b
     }
 
 
+def _sanitize_zero_capital_warroom(raw_zc: object) -> Optional[dict]:
+    """Viewer-safe sanitizer for the `zero_capital_warroom` roll-up in `state/intel_summary.json`."""
+    if not isinstance(raw_zc, dict):
+        return None
+    raw_ready = raw_zc.get("monday_hyperevm_readiness") if isinstance(raw_zc.get("monday_hyperevm_readiness"), dict) else {}
+    raw_statuses = raw_zc.get("feed_statuses") if isinstance(raw_zc.get("feed_statuses"), dict) else {}
+    feed_statuses = {}
+    for fk in (
+        "zero_cap_orchestrator",
+        "multichain_venue_scorer",
+        "felix_cdp_watcher",
+        "quiet_day_yield",
+        "sui_ptb_engine",
+        "firepit_preliq_evc",
+    ):
+        if fk in raw_statuses:
+            feed_statuses[fk] = _safe_telemetry_str(str(raw_statuses[fk]).upper(), 24)
+
+    venues = []
+    raw_venues = raw_zc.get("top_expansion_venues") if isinstance(raw_zc.get("top_expansion_venues"), list) else []
+    for row in raw_venues[:16]:
+        if not isinstance(row, dict):
+            continue
+        obs = _safe_num(row.get("observed_daily_ev_usd"))
+        venues.append({
+            "venue_id": _safe_telemetry_str(row.get("venue_id") or "", 32),
+            "name": _safe_telemetry_str(row.get("name") or "", 40),
+            "chain_id": _safe_telemetry_str(row.get("chain_id") or "", 32),
+            "daily_ev_range_usd": _safe_telemetry_str(row.get("daily_ev_range_usd") or "", 48),
+            "observed_daily_ev_usd": round(obs, 2) if obs is not None else None,
+            "contract_status": _safe_telemetry_str(row.get("contract_status") or "", 48),
+            "svr_status": _safe_telemetry_str(row.get("svr_status") or "", 48),
+            "capital_required_usd": _safe_telemetry_str(row.get("capital_required_usd") or "0", 16),
+            "role": _safe_telemetry_str(row.get("role") or "", 40),
+            "status": _safe_telemetry_str(row.get("status") or "STAGED", 32),
+            "feed_backed": bool(row.get("feed_backed")),
+        })
+
+    raw_sleeves = raw_zc.get("sleeves") if isinstance(raw_zc.get("sleeves"), dict) else {}
+    raw_felix = raw_sleeves.get("felix_cdp") if isinstance(raw_sleeves.get("felix_cdp"), dict) else {}
+    raw_sui = raw_sleeves.get("sui_ptb") if isinstance(raw_sleeves.get("sui_ptb"), dict) else {}
+    raw_quiet = raw_sleeves.get("quiet_day_yield") if isinstance(raw_sleeves.get("quiet_day_yield"), dict) else {}
+    raw_gems = raw_sleeves.get("firepit_preliq_evc") if isinstance(raw_sleeves.get("firepit_preliq_evc"), dict) else {}
+
+    def _snum(val: object) -> Optional[float]:
+        n = _safe_num(val)
+        return round(n, 2) if n is not None else None
+
+    return {
+        "schema": "apex.zero_capital_warroom.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "collateral_required_usd": "0",
+        "active_feeds_count": _safe_int(raw_zc.get("active_feeds_count"), 0),
+        "total_feeds_count": _safe_int(raw_zc.get("total_feeds_count"), 6),
+        "healthy_feeds_count": _safe_int(raw_zc.get("healthy_feeds_count"), 0),
+        "invalid_feeds_count": _safe_int(raw_zc.get("invalid_feeds_count"), 0),
+        "feed_statuses": feed_statuses,
+        "combined_daily_ev_usd": _snum(raw_zc.get("combined_daily_ev_usd")),
+        "monday_hyperevm_readiness": {
+            "status": _safe_telemetry_str(raw_ready.get("status") or "OFFLINE_NO_FEEDS", 32),
+            "track1_label": _safe_telemetry_str(raw_ready.get("track1_label") or "HyperEVM Zero-Capital MEV Kit v2.4 ($0 collateral, disarmed preview)", 96),
+            "track2_label": _safe_telemetry_str(raw_ready.get("track2_label") or "Mainnet Strategy-Ready (Disarmed Until Funded)", 96),
+            "mainnet_armed": bool(raw_ready.get("mainnet_armed", False)),
+            "breaker_state": _safe_telemetry_str(raw_ready.get("breaker_state") or "UNKNOWN", 32),
+            "crash_reserves_ok": raw_ready.get("crash_reserves_ok") if isinstance(raw_ready.get("crash_reserves_ok"), bool) else None,
+            "tier_label": _safe_telemetry_str(raw_ready.get("tier_label") or "offline_preview", 32),
+            "total_budget_usd": _snum(raw_ready.get("total_budget_usd")),
+            "allocated_infra_usd": _snum(raw_ready.get("allocated_infra_usd")),
+            "allocated_gas_usd": _snum(raw_ready.get("allocated_gas_usd")),
+            "funded_venue_count": _safe_int(raw_ready.get("funded_venue_count"), 0),
+            "active_chain_count": _safe_int(raw_ready.get("active_chain_count"), 0),
+            "halted_chain_count": _safe_int(raw_ready.get("halted_chain_count"), 0),
+            "deploy_now_venues": _safe_int(raw_ready.get("deploy_now_venues"), 0),
+            "deploy_now_daily_ev_usd": _snum(raw_ready.get("deploy_now_daily_ev_usd")),
+        },
+        "top_expansion_venues": venues,
+        "sleeves": {
+            "felix_cdp": {
+                "status": _safe_telemetry_str(raw_felix.get("status") or "MISSING", 24),
+                "actionable_troves": _safe_int(raw_felix.get("actionable_troves"), 0),
+                "liquidatable_troves": _safe_int(raw_felix.get("liquidatable_troves"), 0),
+                "liquidatable_debt_usd": _snum(raw_felix.get("liquidatable_debt_usd")),
+                "expected_net_ev_usd": _snum(raw_felix.get("expected_net_ev_usd")),
+                "risk_adjusted_ev_usd": _snum(raw_felix.get("risk_adjusted_ev_usd")),
+                "flash_loan_required": False,
+                "capital_required_usd": "0",
+            },
+            "sui_ptb": {
+                "status": _safe_telemetry_str(raw_sui.get("status") or "MISSING", 24),
+                "contracts_deployed_required": 0,
+                "executable_count": _safe_int(raw_sui.get("executable_count"), 0),
+                "deepbook_zero_fee_plans": _safe_int(raw_sui.get("deepbook_zero_fee_plans"), 0),
+                "lst_executable_count": _safe_int(raw_sui.get("lst_executable_count"), 0),
+                "liquidation_executable_count": _safe_int(raw_sui.get("liquidation_executable_count"), 0),
+                "bucket_usdb_executable_count": _safe_int(raw_sui.get("bucket_usdb_executable_count"), 0),
+                "expected_net_ev_usd": _snum(raw_sui.get("expected_net_ev_usd")),
+                "net_profit_usd": _snum(raw_sui.get("net_profit_usd")),
+                "capital_required_usd": "0",
+            },
+            "quiet_day_yield": {
+                "status": _safe_telemetry_str(raw_quiet.get("status") or "MISSING", 24),
+                "active_verticals": _safe_int(raw_quiet.get("active_verticals"), 0),
+                "executable_count": _safe_int(raw_quiet.get("executable_count"), 0),
+                "daily_expected_net_usd": _snum(raw_quiet.get("daily_expected_net_usd")),
+                "projected_30d_net_usd": _snum(raw_quiet.get("projected_30d_net_usd")),
+                "llamma_daily_ev_usd": _snum(raw_quiet.get("llamma_daily_ev_usd")),
+                "avantis_daily_ev_usd": _snum(raw_quiet.get("avantis_daily_ev_usd")),
+                "euler_feeflow_daily_ev_usd": _snum(raw_quiet.get("euler_feeflow_daily_ev_usd")),
+                "pendle_daily_ev_usd": _snum(raw_quiet.get("pendle_daily_ev_usd")),
+                "capital_required_usd": "0",
+            },
+            "firepit_preliq_evc": {
+                "status": _safe_telemetry_str(raw_gems.get("status") or "MISSING", 24),
+                "active_verticals": _safe_int(raw_gems.get("active_verticals"), 0),
+                "executable_count": _safe_int(raw_gems.get("executable_count"), 0),
+                "daily_expected_net_usd": _snum(raw_gems.get("daily_expected_net_usd")),
+                "firepit_daily_ev_usd": _snum(raw_gems.get("firepit_daily_ev_usd")),
+                "morpho_preliq_daily_ev_usd": _snum(raw_gems.get("morpho_preliq_daily_ev_usd")),
+                "euler_evc_daily_ev_usd": _snum(raw_gems.get("euler_evc_daily_ev_usd")),
+                "keeper_algebra_daily_ev_usd": _snum(raw_gems.get("keeper_algebra_daily_ev_usd")),
+                "firepit_long_tail_alpha_usd": _snum(raw_gems.get("firepit_long_tail_alpha_usd")),
+                "morpho_preliq_exclusive_wins": _safe_int(raw_gems.get("morpho_preliq_exclusive_wins"), 0),
+                "euler_nonzero_subaccount_wins": _safe_int(raw_gems.get("euler_nonzero_subaccount_wins"), 0),
+                "algebra_fee_decay_wins": _safe_int(raw_gems.get("algebra_fee_decay_wins"), 0),
+                "capital_required_usd": "0",
+            },
+        },
+    }
+
+
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     """Optional viewer-safe loader for `state/intel_summary.json` (`apex.intel_summary.v1`)."""
     source = "state/intel_summary.json"
@@ -3043,13 +3174,29 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     if err is not None:
         return err
 
-    gen_num = _safe_num(raw.get("generated_ms"))
+    gen_num = _safe_num(raw.get("generated_ms") if raw.get("generated_ms") is not None else raw.get("now_ms"))
     generated_ms = int(gen_num) if (gen_num is not None and gen_num > 0) else None
     hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
-    raw_st = str(raw.get("status") or "OK").strip().upper()
-    status = raw_st if raw_st in _SENTINEL_SEV_RANK else "WARN"
+    defcon = _safe_telemetry_str(raw.get("defcon") or "", 32)
+    raw_st = str(raw.get("status") or "").strip().upper()
+    if raw_st in _SENTINEL_SEV_RANK:
+        status = raw_st
+    elif defcon in ("DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE"):
+        status = "CRIT"
+    elif defcon in ("DEFCON_3_ELEVATED", "DEFCON_4_GUARDED"):
+        status = "WARN"
+    elif defcon == "DEFCON_5_CALM" or not raw_st:
+        status = "OK"
+    else:
+        status = "WARN"
     headline = _safe_telemetry_str(raw.get("headline") or "", 180)
-    return {
+    if not headline and defcon:
+        posture = _safe_telemetry_str(raw.get("recommended_posture") or "NORMAL", 64)
+        headline = _safe_telemetry_str(f"{defcon} · {posture}", 180)
+    compound = raw.get("compound_alerts") if isinstance(raw.get("compound_alerts"), list) else []
+    alert_count = _safe_int(raw.get("alert_count"), len(compound))
+    zero_cap = _sanitize_zero_capital_warroom(raw.get("zero_capital_warroom"))
+    out = {
         "status": status,
         "present": True,
         "available": True,
@@ -3059,10 +3206,13 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
         "hashed": hashed,
         "sha12": sha12,
         "headline": headline,
-        "alert_count": _safe_int(raw.get("alert_count"), 0),
+        "alert_count": alert_count,
         "error": None,
         "source": source,
     }
+    if zero_cap is not None:
+        out["zero_capital_warroom"] = zero_cap
+    return out
 
 
 _PRIME_SERIES_RE = re.compile(r"^series_[a-z0-9_.]{1,57}$")

@@ -46,6 +46,13 @@ SNAPSHOT_FILES = {
     "venue_sla": "venue_sla.json",
     "counterparty_credit": "counterparty_credit.json",
     "options_hedger": "options_hedger.json",
+    # Wave 12-16 zero-capital extraction engines
+    "zero_cap_orchestrator": "zero_cap_meta_orchestrator.json",
+    "multichain_venue_scorer": "multichain_mev_venues.json",
+    "felix_cdp_watcher": "felix_cdp_watcher.json",
+    "quiet_day_yield": "quiet_day_yield_extractors.json",
+    "sui_ptb_engine": "sui_ptb_engine.json",
+    "firepit_preliq_evc": "firepit_preliq_evc.json",
 }
 
 _FLOAT_ALLOWED_SNAPSHOTS = frozenset({"sql_workbench"})
@@ -358,6 +365,38 @@ def _sample_wave7_11_snapshots(now_ms: int, manifest: dict, temp_dir: Path) -> d
     return result
 
 
+def _sample_wave12_16_zero_cap_snapshots(now_ms: int) -> dict:
+    """Build synthetic, fresh-as-of-now_ms snapshots for all 6 Wave 12-16 zero-capital engines."""
+    from apex import (
+        felix_cdp_liquidation_watcher as felix_cdp,
+        firepit_preliq_evc_engine as firepit_evc,
+        multichain_mev_venue_scorer as multichain_scorer,
+        quiet_day_yield_extractors as quiet_day,
+        sui_ptb_zero_contract_engine as sui_ptb,
+        zero_cap_meta_orchestrator as zero_cap_orch,
+    )
+
+    return {
+        "zero_cap_orchestrator": zero_cap_orch.run_meta_orchestrator(
+            **zero_cap_orch.build_offline_sample_inputs(now_ms=now_ms),
+        ),
+        "multichain_venue_scorer": multichain_scorer.build_venue_scoring_snapshot(now_ms=now_ms),
+        "felix_cdp_watcher": felix_cdp.build_offline_watcher_report(now_ms=now_ms),
+        "quiet_day_yield": quiet_day.evaluate_quiet_day_suite(
+            quiet_day.sample_quiet_day_snapshot(now_ms=now_ms),
+            now_ms=now_ms,
+        ),
+        "sui_ptb_engine": sui_ptb.evaluate_sui_ptb_suite(
+            sui_ptb.build_offline_sample_snapshot(now_ms=now_ms),
+            now_ms=now_ms,
+        ),
+        "firepit_preliq_evc": firepit_evc.evaluate_hidden_gems_suite(
+            firepit_evc.sample_hidden_gems_snapshot(now_ms=now_ms),
+            now_ms=now_ms,
+        ),
+    }
+
+
 def offline_snapshots(now_ms: int) -> dict:
     """Run all institutional producers using in-memory synthetic inputs and no network."""
     from apex import data_catalog, onchain_flow_engine as onchain, oev_oracle_engine as oev
@@ -414,6 +453,7 @@ def offline_snapshots(now_ms: int) -> dict:
         "catalog_manifest": manifest,
     }
     snapshots.update(wave7_11)
+    snapshots.update(_sample_wave12_16_zero_cap_snapshots(now_ms))
     return snapshots
 
 
@@ -477,7 +517,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=Path("state"))
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--offline-only", action="store_true", help="run synthetic generators without network")
+    mode.add_argument("--offline-only", "--sample", dest="offline_only", action="store_true",
+                      help="run synthetic generators without network")
     mode.add_argument("--live-public", action="store_true", help="refresh public feeds and read other saved snapshots")
     parser.add_argument("--out", type=Path, help="summary path (default: STATE_DIR/intel_summary.json)")
     parser.add_argument("--now-ms", type=int, help="evaluation watermark, defaulting to this machine's clock")

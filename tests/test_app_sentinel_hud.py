@@ -772,8 +772,8 @@ def test_v2_hud_escapes_hostile_xss_payloads_with_zero_unsafe_tags_or_handlers(t
 
 
 def test_version_and_sw_shell_are_bumped_together():
-    assert V.VERSION == "21.7.0"
-    assert V.SHELL == "apex-shell-v21-7"
+    assert V.VERSION == "21.8.0"
+    assert V.SHELL == "apex-shell-v21-8"
     sw_txt = SW_JS.read_text(encoding="utf-8")
     assert f'const SHELL = "{V.SHELL}";' in sw_txt
     assert "intel_workbench" in sw_txt
@@ -1531,7 +1531,7 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
     owner = _run_role("owner")
     viewer = _run_role("viewer")
 
-    assert owner["version"] == "21.7.0"
+    assert owner["version"] == "21.8.0"
     assert owner["openedByColon"] is True and owner["prevented"] is True
     assert owner["themeAfterAmber"] == "bloomberg-amber"
     assert owner["persistedTheme"] == '"bloomberg-amber"'

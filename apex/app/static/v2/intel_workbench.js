@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.7.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.8.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,18 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.7.0";
+  const VERSION = "21.8.0";
+  const ZERO_CAP_TABS = Object.freeze(["all", "venues", "sleeves"]);
+  const ZERO_CAP_DEFAULT_VENUES = Object.freeze([
+    Object.freeze({ venue_id: "hyperevm", name: "HyperEVM", chain_id: "999", daily_ev_range_usd: "$130-$262", observed_daily_ev_usd: null, contract_status: "MEV Kit v2.4 (Disarmed)", svr_status: "RedStone Atom / No SVR", capital_required_usd: "0", role: "Track 1 Primary", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "avalanche", name: "Avalanche", chain_id: "43114", daily_ev_range_usd: "$80-$163", observed_daily_ev_usd: null, contract_status: "Drop-In v2.4 Ready", svr_status: "No SVR (PGA + Aave V3)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "xlayer", name: "X Layer", chain_id: "196", daily_ev_range_usd: "$55-$112", observed_daily_ev_usd: null, contract_status: "Drop-In v2.4 Ready", svr_status: "No SVR (Morpho 0-bp)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "sui", name: "Sui", chain_id: "Zero-Contract PTB", daily_ev_range_usd: "$155-$254", observed_daily_ev_usd: null, contract_status: "0 Contracts (Move PTB)", svr_status: "Shio SIP-19 / No SVR", capital_required_usd: "0", role: "Zero-Contract PTB", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "flare", name: "Flare", chain_id: "14", daily_ev_range_usd: "$35-$90", observed_daily_ev_usd: null, contract_status: "FTSOv2 Adapter Ready", svr_status: "No SVR (FTSOv2 + SparkDEX)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "plasma", name: "Plasma", chain_id: "9745", daily_ev_range_usd: "$2 quiet / $90 tail", observed_daily_ev_usd: null, contract_status: "Passive Watchdog", svr_status: "No SVR ($425M Aave Crash)", capital_required_usd: "0", role: "Passive Crash Watchdog", status: "WATCHDOG", feed_backed: false }),
+    Object.freeze({ venue_id: "robinhood", name: "Robinhood", chain_id: "4663", daily_ev_range_usd: "Watchlist ($0 burn)", observed_daily_ev_usd: null, contract_status: "L2 Adapter Staged", svr_status: "No SVR (Early L2 Watch)", capital_required_usd: "0", role: "Expansion Watchlist", status: "STAGED", feed_backed: false }),
+    Object.freeze({ venue_id: "arc", name: "Arc", chain_id: "5042", daily_ev_range_usd: "Watchlist ($0 burn)", observed_daily_ev_usd: null, contract_status: "L1 Adapter Staged", svr_status: "No SVR (Stablecoin L1)", capital_required_usd: "0", role: "Expansion Watchlist", status: "STAGED", feed_backed: false }),
+  ]);
   const CATEGORIES = Object.freeze([
     "ALL",
     "OEV",
@@ -172,14 +183,16 @@
       s === "CLEAN" || s === "BALANCED" || s === "DEFCON_5_CALM" || s === "CLEAR" ||
       s === "TRENDING_CALM" || s === "MEAN_REVERTING_RANGE" || s === "BENIGN" || s === "SAFE" ||
       s === "PRIMARY" || s === "FORTRESS" || s === "RESILIENT" || s === "AAA" || s === "AA" || s === "A" ||
-      s === "GO" || s === "READY" || s === "PASS" || s === "PASSED" || s === "ALL_GREEN" || s === "GREEN"
+      s === "GO" || s === "READY" || s === "PASS" || s === "PASSED" || s === "ALL_GREEN" || s === "GREEN" ||
+      s === "READY_PREVIEW" || s === "FUNDED_ACTIVE" || s === "DEPLOY_NOW" || s === "RUNNING"
     ) return "ok";
     if (
       s === "WARN" || s === "AMBER" || s === "NEUTRAL_GAMMA" || s === "CROWDED_SHORT" || s === "CROWDED_LONG" ||
       s === "DEFCON_4_GUARDED" || s === "DEFCON_3_ELEVATED" || s === "REVIEW_REQUIRED" ||
       s === "VOL_EXPANSION" || s === "ELEVATED_FLOW" || s === "WATCH" || s === "REDUCE_CAPS" ||
       s === "DEGRADED" || s === "CONCENTRATED" || s === "BBB" || s === "BB" || s === "B" ||
-      s === "WATCH_PIN_RISK" || s === "HOLD" || s === "CONDITIONAL" || s === "PENDING" || s === "NEEDS_OWNER"
+      s === "WATCH_PIN_RISK" || s === "HOLD" || s === "CONDITIONAL" || s === "PENDING" || s === "NEEDS_OWNER" ||
+      s === "GUARDED_PREVIEW" || s === "FUNDED_PASSIVE" || s === "NEXT_WAVE" || s === "WATCHDOG" || s === "PARTIAL_CHAIN_HALT"
     ) return "warn";
     if (
       s === "CRIT" || s === "BAD" || s === "NEGATIVE_GAMMA_ACCEL" || s === "HOLD_BREAKS_OPEN" ||
@@ -189,9 +202,10 @@
       s === "TOXIC_ONE_SIDED" || s === "STALE_ORACLE_HAZARD" || s === "INVALID_TOXICITY" ||
       s === "EMERGENCY_DELEVERAGE" || s === "CIRCUIT_OPEN" || s === "REDUCE_ONLY" ||
       s === "CRITICAL_EXPOSURE" || s === "CCC" || s === "DEFAULT_WATCH" || s === "HIGH_PIN_RISK" ||
-      s === "NO_GO" || s === "BLOCK" || s === "BLOCKED" || s === "FAIL" || s === "FAILED" || s === "ABORT"
+      s === "NO_GO" || s === "BLOCK" || s === "BLOCKED" || s === "FAIL" || s === "FAILED" || s === "ABORT" ||
+      s === "INVALID" || s === "INVALID_FEEDS" || s === "HALT_PORTFOLIO_24H_CAP" || s === "AVOID_SATURATED"
     ) return "bad";
-    if (s === "INFO") return "info";
+    if (s === "INFO" || s === "STAGED" || s === "OFFLINE_NO_FEEDS" || s === "WATCHLIST") return "info";
     return "";
   }
 
@@ -1539,6 +1553,237 @@
     );
   }
 
+  function parseFiniteNum(v) {
+    if (typeof v === "number") return isFinite(v) ? v : null;
+    if (typeof v === "string" && v.trim() !== "") {
+      const n = Number(v);
+      return isFinite(n) ? n : null;
+    }
+    return null;
+  }
+
+  function fmtZeroCapUsd(v) {
+    const n = parseFiniteNum(v);
+    return n === null ? "–" : fmtCompactUsd(n, false);
+  }
+
+  function resolveZeroCapPayload(srcObj) {
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const iw = data.intel_workbench && typeof data.intel_workbench === "object" ? data.intel_workbench : {};
+    if (data.zero_capital_warroom && typeof data.zero_capital_warroom === "object") return data.zero_capital_warroom;
+    if (iw.intel_summary && typeof iw.intel_summary === "object" && iw.intel_summary.zero_capital_warroom && typeof iw.intel_summary.zero_capital_warroom === "object") {
+      return iw.intel_summary.zero_capital_warroom;
+    }
+    if (iw.zero_capital_warroom && typeof iw.zero_capital_warroom === "object") return iw.zero_capital_warroom;
+    return null;
+  }
+
+  function renderZeroCapWarRoomHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const rawTab = String(options.zcTab || "all").trim().toLowerCase();
+    const activeTab = ZERO_CAP_TABS.indexOf(rawTab) >= 0 ? rawTab : "all";
+    const zc = resolveZeroCapPayload(srcObj);
+    const activeFeeds = zc && isNum(zc.active_feeds_count) ? zc.active_feeds_count : 0;
+    const totalFeeds = zc && isNum(zc.total_feeds_count) && zc.total_feeds_count > 0 ? zc.total_feeds_count : 6;
+    const hasLiveFeeds = activeFeeds > 0;
+    const readiness = zc && zc.monday_hyperevm_readiness && typeof zc.monday_hyperevm_readiness === "object"
+      ? zc.monday_hyperevm_readiness
+      : {};
+    const venues = zc && Array.isArray(zc.top_expansion_venues) && zc.top_expansion_venues.length
+      ? zc.top_expansion_venues
+      : ZERO_CAP_DEFAULT_VENUES;
+    const sleeves = zc && zc.sleeves && typeof zc.sleeves === "object" ? zc.sleeves : {};
+    const felix = sleeves.felix_cdp && typeof sleeves.felix_cdp === "object" ? sleeves.felix_cdp : {};
+    const sui = sleeves.sui_ptb && typeof sleeves.sui_ptb === "object" ? sleeves.sui_ptb : {};
+    const quiet = sleeves.quiet_day_yield && typeof sleeves.quiet_day_yield === "object" ? sleeves.quiet_day_yield : {};
+    const gems = sleeves.firepit_preliq_evc && typeof sleeves.firepit_preliq_evc === "object" ? sleeves.firepit_preliq_evc : {};
+
+    const readyStatus = String(readiness.status || (hasLiveFeeds ? "READY_PREVIEW" : "OFFLINE_NO_FEEDS")).toUpperCase();
+    const readyLabel = hasLiveFeeds ? readyStatus : "OFFLINE FALLBACK";
+    const readyTone = hasLiveFeeds ? (statusTone(readyStatus) || "info") : "info";
+    const breakerState = String(readiness.breaker_state || (hasLiveFeeds ? "RUNNING" : "STANDBY")).toUpperCase();
+    const crashOk = readiness.crash_reserves_ok === true
+      ? "3× VERIFIED"
+      : readiness.crash_reserves_ok === false
+        ? "RESERVE BREACH"
+        : "STANDBY";
+    const crashCls = readiness.crash_reserves_ok === true ? "up" : readiness.crash_reserves_ok === false ? "down" : "soft";
+    const budgetN = parseFiniteNum(readiness.total_budget_usd);
+    const infraN = parseFiniteNum(readiness.allocated_infra_usd);
+    const gasN = parseFiniteNum(readiness.allocated_gas_usd);
+    const budgetTxt = hasLiveFeeds && budgetN !== null && budgetN > 0
+      ? fmtCompactUsd(budgetN, false) + " (" + fmtCompactUsd(infraN || 0, false) + " infra / " + fmtCompactUsd(gasN || 0, false) + " gas)"
+      : "$0 collateral · gas float only";
+    const combinedEvN = zc ? parseFiniteNum(zc.combined_daily_ev_usd) : null;
+    const combinedEvTxt = hasLiveFeeds && combinedEvN !== null
+      ? fmtCompactUsd(combinedEvN, false) + "/day (offline model)"
+      : "Offline preview · awaiting intel_summary.json";
+    const deployN = isNum(readiness.deploy_now_venues) ? readiness.deploy_now_venues : 0;
+    const deployEvN = parseFiniteNum(readiness.deploy_now_daily_ev_usd);
+    const deployTxt = hasLiveFeeds
+      ? String(deployN) + " venues" + (deployEvN !== null ? " · " + fmtCompactUsd(deployEvN, false) + "/d" : "")
+      : "Run refresh_all_intel.py --sample";
+
+    const tabDefs = [
+      { id: "all", label: "Full War-Room" },
+      { id: "venues", label: "Global Venue Matrix (" + String(venues.length) + ")" },
+      { id: "sleeves", label: "Strategy Sleeves (4)" },
+    ];
+    const tabBtns = tabDefs.map(function (t) {
+      const on = activeTab === t.id;
+      return (
+        '<button type="button" class="zc-tab-btn' +
+        (on ? " on" : "") +
+        '" data-zc-tab="' +
+        esc(t.id) +
+        '" aria-pressed="' +
+        (on ? "true" : "false") +
+        '">' +
+        esc(t.label) +
+        "</button>"
+      );
+    }).join("");
+
+    const dualTrackHtml =
+      '<div class="zc-dual-track" data-zc-dual-track="1" tabindex="-1">' +
+      '<div class="zc-track-card" data-zc-track="1">' +
+      '<div class="zc-track-head">' +
+      '<span class="iw-mnemonic">TRACK 1 · ZERO-CAP</span>' +
+      pill("DISARMED PREVIEW", readyTone === "bad" ? "bad" : "ok") +
+      "</div>" +
+      '<div class="zc-track-title">HyperEVM Zero-Capital MEV Kit v2.4 — $0 Collateral</div>' +
+      '<div class="iw-kv-grid">' +
+      kv("Revert Breaker", esc(breakerState), statusTone(breakerState) === "bad" ? "down" : statusTone(breakerState) === "warn" ? "warn-t" : "up") +
+      kv("Crash-Day Gas Reserve", esc(crashOk), crashCls) +
+      kv("Infra & Gas Float", esc(budgetTxt)) +
+      kv("Fleet Coverage", esc(hasLiveFeeds ? String(readiness.funded_venue_count || 0) + " funded · " + String(readiness.active_chain_count || 0) + " active" : "8 venues staged")) +
+      "</div>" +
+      "</div>" +
+      '<div class="zc-track-card" data-zc-track="2">' +
+      '<div class="zc-track-head">' +
+      '<span class="iw-mnemonic">TRACK 2 · MAINNET</span>' +
+      (readiness.mainnet_armed === true ? pill("MAINNET ARMED", "bad") : pill("DISARMED UNTIL FUNDED", "ok")) +
+      "</div>" +
+      '<div class="zc-track-title">Mainnet Strategy-Ready — Disarmed Until Funded</div>' +
+      '<div class="iw-kv-grid">' +
+      kv("Collateral Risk", esc("$0 live risk · owner arming required"), "up") +
+      kv("Combined Modeled EV", esc(combinedEvTxt), hasLiveFeeds && combinedEvN && combinedEvN > 0 ? "up" : "soft") +
+      kv("Deploy-Now Expansion", esc(deployTxt)) +
+      kv("Isolation & Safety", esc("3-Plane Isolated · Zero Keys"), "up") +
+      "</div>" +
+      "</div>" +
+      "</div>";
+
+    const venueRowsHtml = venues.map(function (v) {
+      const row = v && typeof v === "object" ? v : {};
+      const obsN = parseFiniteNum(row.observed_daily_ev_usd);
+      const evDisplay = row.feed_backed && obsN !== null
+        ? fmtCompactUsd(obsN, false) + "/d (" + String(row.daily_ev_range_usd || "–") + ")"
+        : String(row.daily_ev_range_usd || "–");
+      const capStr = String(row.capital_required_usd || "0");
+      const capLabel = capStr === "0" ? "$0" : fmtZeroCapUsd(capStr);
+      const st = String(row.status || "STAGED").toUpperCase();
+      return (
+        '<tr data-zc-venue="' + esc(row.venue_id || "") + '">' +
+        '<td><div class="zc-venue-name"><b>' + esc(row.name || "–") + '</b><span class="zc-venue-role">' + esc(row.role || "") + "</span></div></td>" +
+        '<td class="mono small">' + esc(row.chain_id || "–") + "</td>" +
+        '<td class="n ' + (row.feed_backed ? "up" : "soft") + '">' + esc(evDisplay) + "</td>" +
+        '<td class="small zc-wrap-cell">' + esc(row.contract_status || "–") + "</td>" +
+        '<td class="small zc-wrap-cell">' + esc(row.svr_status || "–") + "</td>" +
+        '<td class="n up"><b>' + esc(capLabel) + "</b></td>" +
+        "<td>" + pill(st, statusTone(st)) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const matrixHtml = (activeTab === "all" || activeTab === "venues")
+      ? '<div class="zc-matrix-wrap" data-zc-venue-matrix="1" tabindex="-1">' +
+        '<div class="zc-subhead">' +
+        '<b>Global Multi-Chain Expansion Venue Matrix</b>' +
+        '<span class="small muted">' + esc(hasLiveFeeds ? "Live offline-model feed telemetry · $0 collateral" : "Reference expansion matrix · $0 collateral") + "</span>" +
+        "</div>" +
+        '<div class="tw"><table class="iw-table zc-table"><thead><tr>' +
+        '<th>Venue</th><th>Chain ID</th><th class="n">Daily EV Range</th><th>Contract Status</th><th>SVR / OEV</th><th class="n">Capital</th><th>Posture</th>' +
+        "</tr></thead><tbody>" +
+        venueRowsHtml +
+        "</tbody></table></div>" +
+        "</div>"
+      : "";
+
+    const felixSt = String(felix.status || "MISSING").toUpperCase();
+    const suiSt = String(sui.status || "MISSING").toUpperCase();
+    const quietSt = String(quiet.status || "MISSING").toUpperCase();
+    const gemsSt = String(gems.status || "MISSING").toUpperCase();
+    const keeperEvTxt = gems.keeper_algebra_daily_ev_usd != null ? fmtZeroCapUsd(gems.keeper_algebra_daily_ev_usd) + "/d" : "–";
+
+    const sleevesHtml = (activeTab === "all" || activeTab === "sleeves")
+      ? '<div class="zc-sleeves-grid" data-zc-sleeves="1">' +
+        '<div class="zc-sleeve-card" data-zc-sleeve="felix" tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">FELIX</span>' + pill(felixSt, statusTone(felixSt)) + "</div>" +
+        '<div class="zc-sleeve-title">Felix CDP + Zombie Troves</div>' +
+        '<div class="iw-kv-grid">' +
+        kv("Actionable / Liq Troves", esc(felixSt !== "MISSING" ? String(felix.actionable_troves || 0) + " / " + String(felix.liquidatable_troves || 0) : "–")) +
+        kv("Risk-Adj Net EV", esc(felixSt !== "MISSING" ? fmtZeroCapUsd(felix.risk_adjusted_ev_usd) : "–"), felixSt === "OK" ? "up" : "") +
+        kv("Liq Debt Pool", esc(felixSt !== "MISSING" ? fmtZeroCapUsd(felix.liquidatable_debt_usd) : "–")) +
+        kv("Flash / Capital", esc("Direct EOA · $0")) +
+        "</div>" +
+        "</div>" +
+        '<div class="zc-sleeve-card" data-zc-sleeve="sui" tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">SUI</span>' + pill(suiSt, statusTone(suiSt)) + "</div>" +
+        '<div class="zc-sleeve-title">Sui DeepBook V3 + Instant-Unstake LST PTBs</div>' +
+        '<div class="iw-kv-grid">' +
+        kv("Move Contracts", esc("0 (Native PTB)"), "up") +
+        kv("Expected Net EV", esc(suiSt !== "MISSING" ? fmtZeroCapUsd(sui.expected_net_ev_usd) : "–"), suiSt === "OK" ? "up" : "") +
+        kv("DeepBook 0% / Exec", esc(suiSt !== "MISSING" ? String(sui.deepbook_zero_fee_plans || 0) + " / " + String(sui.executable_count || 0) : "–")) +
+        kv("LST / Liq / Bucket", esc(suiSt !== "MISSING" ? String(sui.lst_executable_count || 0) + " / " + String(sui.liquidation_executable_count || 0) + " / " + String(sui.bucket_usdb_executable_count || 0) : "–")) +
+        "</div>" +
+        "</div>" +
+        '<div class="zc-sleeve-card" data-zc-sleeve="quiet_day" tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">QUIET</span>' + pill(quietSt, statusTone(quietSt)) + "</div>" +
+        '<div class="zc-sleeve-title">Curve PegKeeperV2 / Sky bark &amp; redo / Avantis Keepers</div>' +
+        '<div class="iw-kv-grid">' +
+        kv("Quiet-Day Daily EV", esc(quietSt !== "MISSING" ? fmtZeroCapUsd(quiet.daily_expected_net_usd) + "/d" : "–"), quietSt === "OK" ? "up" : "") +
+        kv("PegKeeper / Sky EV", esc(gemsSt !== "MISSING" ? keeperEvTxt : "–")) +
+        kv("LLAMMA / Avantis", esc(quietSt !== "MISSING" ? fmtZeroCapUsd(quiet.llamma_daily_ev_usd) + " / " + fmtZeroCapUsd(quiet.avantis_daily_ev_usd) : "–")) +
+        kv("Executable Jobs", esc(quietSt !== "MISSING" ? String(quiet.executable_count || 0) + " · $0 cap" : "–")) +
+        "</div>" +
+        "</div>" +
+        '<div class="zc-sleeve-card" data-zc-sleeve="firepit" tabindex="-1">' +
+        '<div class="zc-sleeve-head"><span class="iw-mnemonic">GEMS</span>' + pill(gemsSt, statusTone(gemsSt)) + "</div>" +
+        '<div class="zc-sleeve-title">Uniswap Firepit / Morpho PreLiq / Algebra Fee Decay</div>' +
+        '<div class="iw-kv-grid">' +
+        kv("Hidden-Gems Daily EV", esc(gemsSt !== "MISSING" ? fmtZeroCapUsd(gems.daily_expected_net_usd) + "/d" : "–"), gemsSt === "OK" ? "up" : "") +
+        kv("Firepit Long-Tail", esc(gemsSt !== "MISSING" ? fmtZeroCapUsd(gems.firepit_long_tail_alpha_usd) : "–")) +
+        kv("PreLiq / EVC / Decay", esc(gemsSt !== "MISSING" ? String(gems.morpho_preliq_exclusive_wins || 0) + " / " + String(gems.euler_nonzero_subaccount_wins || 0) + " / " + String(gems.algebra_fee_decay_wins || 0) : "–")) +
+        kv("Executable / Cap", esc(gemsSt !== "MISSING" ? String(gems.executable_count || 0) + " · $0 cap" : "–")) +
+        "</div>" +
+        "</div>" +
+        "</div>"
+      : "";
+
+    return (
+      '<section class="zc-warroom" data-zero-cap-warroom="1" data-zc-active-tab="' + esc(activeTab) + '" tabindex="-1">' +
+      '<div class="zc-head">' +
+      '<div class="zc-head-l">' +
+      '<div class="iw-eyebrow">WAVE 12–16 ZERO-CAPITAL EXTRACTION WAR-ROOM · $0 COLLATERAL</div>' +
+      '<div class="zc-title-row"><h3>Zero-Capital Extraction War-Room &amp; Global Venue Matrix</h3>' +
+      pill(readyLabel, readyTone) +
+      pill(String(activeFeeds) + "/" + String(totalFeeds) + " FEEDS", hasLiveFeeds ? "ok" : "") +
+      pill("$0 COLLATERAL", "ok") +
+      pill("PAPER SHADOW", "info") +
+      "</div>" +
+      "</div>" +
+      '<div class="zc-tabs" role="group" aria-label="Zero-capital war-room views">' +
+      tabBtns +
+      "</div>" +
+      "</div>" +
+      dualTrackHtml +
+      matrixHtml +
+      sleevesHtml +
+      "</section>"
+    );
+  }
+
   function renderWorkbenchHtml(srcObj, opts) {
     const data = srcObj && typeof srcObj === "object" ? srcObj : {};
     const options = opts && typeof opts === "object" ? opts : {};
@@ -1616,6 +1861,8 @@
           "</div>"
         : "";
 
+    const zeroCapHtml = renderZeroCapWarRoomHtml(data, { zcTab: options.zcTab, hideBalance: hideBalance });
+
     const cardsHtml = activeLayout.cards
       .map(function (k) {
         return renderCardByKey(k, iw, isViewer, hideBalance);
@@ -1633,7 +1880,7 @@
       '">' +
       '<div class="iw-header">' +
       '<div class="iw-header-l">' +
-      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 23-VERTICAL MULTI-PANE TERMINAL</div>' +
+      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 23-VERTICAL + ZERO-CAP WAR-ROOM</div>' +
       '<h2>Institutional Multi-Vertical Intelligence Workbench <span class="aside">' +
       pill(overall, statusTone(overall)) +
       pill(String(presentCount) + "/" + String(totalVerticals) + " LIVE", presentCount === totalVerticals ? "ok" : presentCount > 0 ? "info" : "") +
@@ -1650,11 +1897,12 @@
       tuesdayBanner +
       layoutBar +
       summaryBar +
+      zeroCapHtml +
       '<div class="iw-grid">' +
       cardsHtml +
       "</div>" +
       screenerHtml +
-      '<span class="src">Read-only 23-vertical snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
+      '<span class="src">Read-only 23-vertical + Wave 12-16 zero-capital snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
       "</section></div>"
     );
   }
@@ -1666,10 +1914,13 @@
     ALL_CARDS: ALL_CARDS,
     DESK_LAYOUT_ORDER: DESK_LAYOUT_ORDER,
     DESK_LAYOUTS: DESK_LAYOUTS,
+    ZERO_CAP_TABS: ZERO_CAP_TABS,
+    ZERO_CAP_DEFAULT_VENUES: ZERO_CAP_DEFAULT_VENUES,
     resolveDeskLayout: resolveDeskLayout,
     esc: esc,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
+    renderZeroCapWarRoomHtml: renderZeroCapWarRoomHtml,
     renderWorkbenchHtml: renderWorkbenchHtml,
   });
 
