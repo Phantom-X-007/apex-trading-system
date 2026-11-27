@@ -31,8 +31,8 @@ function Running($what, $lockName = $null) {
         if ($code -eq 2) { Note "cannot tell whether $lockName is running (apex.singleton exit 2); not starting it this run"; return $true }
         if ($code -ne 1) { throw "Cannot read the $lockName lock (exit $code); refusing a duplicate launch" }
     }
-    $found =Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" |
-        Where-Object { $_.CommandLine -and $_.CommandLine -match ("(?<!\S)" + [regex]::Escape($what) + "(?!\S)") }
+    $found = Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" |
+        Where-Object { $_.CommandLine -and $_.CommandLine -match ("(?<![^\s\\/])" + [regex]::Escape($what) + "(?!\S)") }
     foreach ($candidate in $found) {
         $cwd = & $python -c "import psutil,sys; p=psutil.Process(int(sys.argv[1])); print(p.cwd())" $candidate.ProcessId 2>$null
         if ($LASTEXITCODE -ne 0) { throw "Cannot establish checkout identity for PID $($candidate.ProcessId); refusing a duplicate launch" }
@@ -289,14 +289,31 @@ if ((Test-Path (Join-Path $root "scripts\run_carry_book.py")) -and -not (Running
 # The Control Center (2026-11-20): started here when it is not running, so a crash, a reboot or a restart for new code brings it back
 # within 15 minutes without anyone opening "APEX Control Center.bat". The owner's own "Stop app" writes state\app\APP_OFF and keeps it
 # off; the next double-click of the .bat clears it. It serves on 127.0.0.1 only, as when started by hand.
-# Seen by its port, not a lock: the app holds none, and only one process can listen on 127.0.0.1:8765 (singleton test, 2026-11-20).
-$appUp = $false
-try {
-    $tcp = New-Object Net.Sockets.TcpClient
-    $wait = $tcp.BeginConnect("127.0.0.1", 8765, $null, $null)
-    $appUp = $wait.AsyncWaitHandle.WaitOne(2000) -and $tcp.Connected
-    $tcp.Close()
-} catch { $appUp = $false }
+# Verified via /api/ping JSON signature (matching apex/app/server.py _already_running), not a bare TCP connect on port 8765.
+function Test-ControlCenterUp([int]$Port = 8765) {
+    try {
+        $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/api/ping")
+        $req.Timeout = 1500; $req.ReadWriteTimeout = 1000; $req.AllowAutoRedirect = $false; $req.Proxy = $null
+        $resp = $req.GetResponse()
+        try {
+            if ([int]$resp.StatusCode -ne 200 -or $resp.ContentLength -lt 2 -or $resp.ContentLength -gt 16384) { $req.Abort(); return $false }
+            $stream = $resp.GetResponseStream(); $ms = New-Object IO.MemoryStream; $buf = New-Object byte[] 4096
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                    if (($ms.Length + $read) -gt 16384 -or $sw.ElapsedMilliseconds -gt 1500) { $req.Abort(); return $false }
+                    $ms.Write($buf, 0, $read)
+                }
+                if ($sw.ElapsedMilliseconds -gt 1500 -or $ms.Length -lt 2) { return $false }
+                $body = [Text.Encoding]::UTF8.GetString($ms.ToArray()).Trim()
+            } finally { $ms.Dispose(); $stream.Dispose() }
+        } finally { $resp.Close() }
+        if (-not ($body.StartsWith("{") -and $body.EndsWith("}"))) { return $false }
+        $ping = $body | ConvertFrom-Json
+        return (($ping -is [pscustomobject]) -and ($ping.app -ceq "apex-control-center"))
+    } catch { return $false }
+}
+$appUp = Test-ControlCenterUp 8765
 if (-not (Test-Path (Join-Path $root "state\app\APP_OFF")) -and -not $appUp) {
     Note "Control Center not running: starting it"
     Launch "apex.app" "logs\app.log"
