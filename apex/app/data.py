@@ -1762,8 +1762,16 @@ def _safe_telemetry_str(val: Any, limit: int = 240) -> str:
         if root_variant and root_variant in s:
             s = s.replace(root_variant, "<apex>")
     # Preserve repo-relative state/... tails while stripping any host prefix before /state/.
-    s = re.sub(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root|tmp|var)/)[^\s\"'<>]*?[\\/]state[\\/]([^\s\"'<>]+)", lambda m: "state/" + m.group(1).replace("\\", "/"), s)
-    s = re.sub(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root)/)[^\s\"'<>]+", "<path>", s)
+    s = re.sub(
+        r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_:])/(?:Users|home|root|tmp|var|etc|opt|srv|mnt|private|usr|proc|sys|run)/)[^\s\"'<>,;)}\]]*?[\\/]state[\\/]([^\s\"'<>,;)}\]]+)",
+        lambda m: "state/" + m.group(1).replace("\\", "/"),
+        s,
+    )
+    s = re.sub(
+        r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_:])/(?:Users|home|root|tmp|var|etc|opt|srv|mnt|private|usr|proc|sys|run)/)[^\s\"'<>,;)}\]]+",
+        "<path>",
+        s,
+    )
     s = re.sub(r"\s+", " ", s).strip()
     return s[:limit]
 
@@ -3057,7 +3065,720 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     }
 
 
-def _build_intel_screener(oev: dict, vol: dict, risk: dict, tca: dict, onchain: dict) -> List[dict]:
+_PRIME_SERIES_RE = re.compile(r"^series_[a-z0-9_.]{1,57}$")
+_PRIME_CLASS_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_ALPHA_DEFCON_LEVELS = frozenset({
+    "DEFCON_5_CALM",
+    "DEFCON_4_GUARDED",
+    "DEFCON_3_ELEVATED",
+    "DEFCON_2_SEVERE",
+    "DEFCON_1_EMERGENCY",
+})
+
+
+def sor_plan_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/sor_plan.json` (`apex.sor_plan.v1`)."""
+    source = "state/sor_plan.json"
+    p = Path(path) if path is not None else (STATE / "sor_plan.json")
+    raw, err = _load_intel_json(p, "apex.sor_plan.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("plan_sha256") or raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+
+    orders_planned = _safe_int(summary.get("orders_planned"), 0)
+    total_notional = _safe_num(summary.get("total_notional_usd"))
+    avg_cost_bp = _safe_num(summary.get("avg_all_in_cost_bp"))
+    total_sav_usd = _safe_num(summary.get("total_sor_savings_usd"))
+    avg_sav_bp = _safe_num(summary.get("avg_sor_savings_bp"))
+    unfilled_orders = _safe_int(summary.get("unfilled_order_count"), 0)
+
+    raw_mix = summary.get("recommended_algo_mix") if isinstance(summary.get("recommended_algo_mix"), dict) else {}
+    algo_mix: Dict[str, int] = {}
+    for k, v in sorted(raw_mix.items()):
+        ak = _safe_telemetry_str(k, 24).upper()
+        cnt = _safe_int(v, 0)
+        if ak and cnt > 0:
+            algo_mix[ak] = cnt
+
+    raw_plans = raw.get("plans") if isinstance(raw.get("plans"), list) else []
+    venues_used_set: set = set()
+    pov_capped_count = 0
+    highlights: List[dict] = []
+    for item in raw_plans:
+        if not isinstance(item, dict):
+            continue
+        sym = _safe_telemetry_str(item.get("symbol") or "", 32)
+        side_raw = str(item.get("side") or "").strip().lower()
+        side = side_raw if side_raw in ("buy", "sell") else ""
+        split = item.get("split") if isinstance(item.get("split"), dict) else {}
+        sched = item.get("schedule") if isinstance(item.get("schedule"), dict) else {}
+        algo = _safe_telemetry_str(sched.get("algo") or "", 24).upper()
+        pov_capped = bool(sched.get("pov_capped"))
+        if pov_capped:
+            pov_capped_count += 1
+        routes = split.get("routes") if isinstance(split.get("routes"), list) else []
+        plan_venues: List[str] = []
+        for rt in routes[:8]:
+            if isinstance(rt, dict):
+                vname = _safe_telemetry_str(rt.get("venue") or "", 32)
+                if vname:
+                    venues_used_set.add(vname)
+                    if vname not in plan_venues:
+                        plan_venues.append(vname)
+        sav_bp = _safe_num(split.get("sor_savings_bp"))
+        sav_usd = _safe_num(split.get("sor_savings_usd"))
+        cost_bp = _safe_num(split.get("all_in_cost_bp"))
+        unfilled_q = _safe_num(sched.get("unfilled_qty"))
+        single_v = _safe_telemetry_str(split.get("single_venue") or "", 32) or None
+        if sym:
+            highlights.append({
+                "symbol": sym,
+                "side": side,
+                "reduce_only": bool(item.get("reduce_only")),
+                "algo": algo or None,
+                "venues": plan_venues[:6],
+                "route_count": len(routes),
+                "single_venue": single_v,
+                "all_in_cost_bp": round(cost_bp, 2) if cost_bp is not None else None,
+                "sor_savings_bp": round(sav_bp, 2) if sav_bp is not None else None,
+                "sor_savings_usd": round(sav_usd, 2) if sav_usd is not None else None,
+                "unfilled": bool(unfilled_q is not None and unfilled_q > 0),
+                "pov_capped": pov_capped,
+            })
+
+    if orders_planned == 0 and highlights:
+        orders_planned = len(highlights)
+
+    raw_rej = raw.get("rejections") if isinstance(raw.get("rejections"), list) else []
+    rej_count = sum(_safe_int(r.get("count"), 1) for r in raw_rej if isinstance(r, dict))
+
+    if orders_planned == 0 and rej_count > 0:
+        status = "CRIT"
+    elif (
+        unfilled_orders > 0
+        or rej_count > 0
+        or pov_capped_count > 0
+        or orders_planned == 0
+        or (avg_cost_bp is not None and avg_cost_bp > 35.0)
+    ):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.sor_plan.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "orders_planned": orders_planned,
+        "total_notional_usd": round(total_notional, 2) if total_notional is not None else None,
+        "avg_all_in_cost_bp": round(avg_cost_bp, 2) if avg_cost_bp is not None else None,
+        "total_sor_savings_usd": round(total_sav_usd, 2) if total_sav_usd is not None else None,
+        "avg_sor_savings_bp": round(avg_sav_bp, 2) if avg_sav_bp is not None else None,
+        "unfilled_order_count": unfilled_orders,
+        "pov_capped_count": pov_capped_count,
+        "algo_mix": algo_mix,
+        "venues_used": sorted(venues_used_set)[:8],
+        "highlights": highlights[:8],
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def liq_squeeze_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/liq_squeeze_radar.json` (`apex.liq_squeeze_radar.v1`)."""
+    source = "state/liq_squeeze_radar.json"
+    p = Path(path) if path is not None else (STATE / "liq_squeeze_radar.json")
+    raw, err = _load_intel_json(p, "apex.liq_squeeze_radar.v1", source)
+    if err is not None:
+        return err
+
+    gen_num = _safe_num(raw.get("generated_ms"))
+    generated_ms = int(gen_num) if (gen_num is not None and gen_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+
+    raw_markets = raw.get("markets") if isinstance(raw.get("markets"), list) else []
+    highlights: List[dict] = []
+    imminent_n = 0
+    cascade_n = 0
+    crowded_n = 0
+    gamma_amp_n = 0
+    liq_5pct_sum = 0.0
+    has_liq_sum = False
+    for row in raw_markets:
+        if not isinstance(row, dict):
+            continue
+        coin = _safe_telemetry_str(row.get("coin") or "", 32)
+        venue = _safe_telemetry_str(row.get("venue") or "", 32)
+        if not coin:
+            continue
+        mark_px = _safe_num(row.get("mark_px"))
+        s_score = _safe_num(row.get("short_squeeze_score"))
+        l_score = _safe_num(row.get("long_cascade_score"))
+        s_mag = _safe_num(row.get("top_short_squeeze_magnet_px"))
+        l_mag = _safe_num(row.get("top_long_cascade_magnet_px"))
+        s_5 = _safe_num(row.get("short_liq_within_5pct_usd"))
+        l_5 = _safe_num(row.get("long_liq_within_5pct_usd"))
+        asym = _safe_num(row.get("asymmetry_ratio_5pct"))
+        vel = _safe_num(row.get("funding_velocity_bp_h"))
+        regime = _safe_telemetry_str(row.get("regime") or "INSUFFICIENT_DATA", 32).upper()
+        gamma_amp = bool(row.get("gamma_amplified"))
+        if regime == "SHORT_SQUEEZE_IMMINENT":
+            imminent_n += 1
+        elif regime == "LONG_CASCADE_RISK":
+            cascade_n += 1
+        elif regime in ("CROWDED_SHORT", "CROWDED_LONG"):
+            crowded_n += 1
+        if gamma_amp:
+            gamma_amp_n += 1
+        if s_5 is not None or l_5 is not None:
+            liq_5pct_sum += (s_5 or 0.0) + (l_5 or 0.0)
+            has_liq_sum = True
+
+        max_score: Optional[float] = None
+        direction = "BALANCED"
+        magnet_px = None
+        if s_score is not None and l_score is not None:
+            if s_score >= l_score:
+                max_score, direction, magnet_px = s_score, "SHORT_SQUEEZE", s_mag
+            else:
+                max_score, direction, magnet_px = l_score, "LONG_CASCADE", l_mag
+        elif s_score is not None:
+            max_score, direction, magnet_px = s_score, "SHORT_SQUEEZE", s_mag
+        elif l_score is not None:
+            max_score, direction, magnet_px = l_score, "LONG_CASCADE", l_mag
+
+        highlights.append({
+            "coin": coin,
+            "venue": venue,
+            "mark_px": round(mark_px, 4) if mark_px is not None else None,
+            "short_squeeze_score": round(s_score, 1) if s_score is not None else None,
+            "long_cascade_score": round(l_score, 1) if l_score is not None else None,
+            "max_score": round(max_score, 1) if max_score is not None else None,
+            "direction": direction,
+            "regime": regime,
+            "magnet_px": round(magnet_px, 4) if magnet_px is not None else None,
+            "top_short_squeeze_magnet_px": round(s_mag, 4) if s_mag is not None else None,
+            "top_long_cascade_magnet_px": round(l_mag, 4) if l_mag is not None else None,
+            "short_liq_within_5pct_usd": round(s_5, 2) if s_5 is not None else None,
+            "long_liq_within_5pct_usd": round(l_5, 2) if l_5 is not None else None,
+            "asymmetry_ratio_5pct": round(asym, 2) if asym is not None else None,
+            "funding_velocity_bp_h": round(vel, 2) if vel is not None else None,
+            "gamma_amplified": gamma_amp,
+        })
+
+    highlights.sort(key=lambda r: (-(r["max_score"] if r["max_score"] is not None else -1.0), r["coin"], r["venue"]))
+    imminent_count = max(imminent_n, _safe_int(summary.get("imminent_squeeze_count"), 0))
+    cascade_count = max(cascade_n, _safe_int(summary.get("long_cascade_count"), 0))
+    total_liq_5pct = _safe_num(summary.get("total_liq_within_5pct_usd"))
+    if total_liq_5pct is None and has_liq_sum:
+        total_liq_5pct = liq_5pct_sum
+    raw_rej = raw.get("rejections") if isinstance(raw.get("rejections"), list) else []
+    rej_count = max(_safe_int(summary.get("rejections"), 0), len(raw_rej))
+    sum_status = str(summary.get("status") or "").strip().upper()
+
+    if imminent_count > 0 or cascade_count > 0:
+        status = "CRIT"
+    elif crowded_n > 0 or rej_count > 0 or sum_status in ("PARTIAL", "NO_DATA") or not highlights:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    top = highlights[0] if highlights else None
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.liq_squeeze_radar.v1",
+        "generated_ms": generated_ms,
+        "age_s": _intel_age(generated_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "markets_monitored": _safe_int(summary.get("markets_monitored"), len(highlights)),
+        "markets_scored": _safe_int(summary.get("markets_scored"), sum(1 for h in highlights if h["max_score"] is not None)),
+        "imminent_squeeze_count": imminent_count,
+        "long_cascade_count": cascade_count,
+        "crowded_count": crowded_n,
+        "gamma_amplified_count": gamma_amp_n,
+        "top_short_squeeze_coin": _safe_telemetry_str(summary.get("top_short_squeeze_coin") or "", 32) or None,
+        "top_long_cascade_coin": _safe_telemetry_str(summary.get("top_long_cascade_coin") or "", 32) or None,
+        "top_coin": top["coin"] if top else None,
+        "top_venue": top["venue"] if top else None,
+        "top_regime": top["regime"] if top else None,
+        "top_score": top["max_score"] if top else None,
+        "top_magnet_px": top["magnet_px"] if top else None,
+        "top_mark_px": top["mark_px"] if top else None,
+        "total_liq_within_5pct_usd": round(total_liq_5pct, 2) if total_liq_5pct is not None else None,
+        "highlights": highlights[:8],
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def sql_workbench_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/sql_workbench.json` (`apex.sql_workbench.v1`)."""
+    source = "state/sql_workbench.json"
+    p = Path(path) if path is not None else (STATE / "sql_workbench.json")
+    raw, err = _load_intel_json(p, "apex.sql_workbench.v1", source)
+    if err is not None:
+        return err
+
+    gen_num = _safe_num(raw.get("generated_ms"))
+    generated_ms = int(gen_num) if (gen_num is not None and gen_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+
+    db_status = _safe_telemetry_str(raw.get("db_status") or "MISSING", 32).upper()
+    manifest_status = _safe_telemetry_str(raw.get("manifest_status") or "MISSING", 32).upper()
+    db_error = _safe_telemetry_str(raw.get("db_error") or "", 160) or None
+    view_count = _safe_int(raw.get("registered_view_count"), 0)
+    view_source = _safe_telemetry_str(raw.get("registered_view_source") or "none", 24)
+    dataset_count = _safe_int(raw.get("dataset_count"), 0)
+    total_files = _safe_int(raw.get("total_files"), 0)
+    total_bytes = _safe_int(raw.get("total_bytes"), 0)
+    total_mb = round(total_bytes / (1024 * 1024), 1)
+
+    raw_presets = raw.get("presets") if isinstance(raw.get("presets"), list) else []
+    presets: List[dict] = []
+    for item in raw_presets[:12]:
+        if not isinstance(item, dict):
+            continue
+        pid = _safe_telemetry_str(item.get("id") or "", 48)
+        if not pid:
+            continue
+        presets.append({
+            "id": pid,
+            "title": _safe_telemetry_str(item.get("title") or pid, 64),
+            "kind": _safe_telemetry_str(item.get("kind") or "sql", 16),
+            "available": bool(item.get("available")),
+            "resolved_view": _safe_telemetry_str(item.get("resolved_view") or "", 64) or None,
+        })
+    presets_avail = sum(1 for pr in presets if pr["available"])
+
+    raw_top_ds = raw.get("top_datasets") if isinstance(raw.get("top_datasets"), list) else []
+    top_datasets: List[dict] = []
+    for item in raw_top_ds[:6]:
+        if not isinstance(item, dict):
+            continue
+        dname = _safe_telemetry_str(item.get("name") or "", 64)
+        if not dname:
+            continue
+        mib = _safe_num(item.get("total_mib"))
+        top_datasets.append({
+            "name": dname,
+            "fmt": _safe_telemetry_str(item.get("fmt") or "other", 16),
+            "file_count": _safe_int(item.get("file_count"), 0),
+            "total_mib": round(mib, 2) if mib is not None else None,
+        })
+
+    policy = raw.get("sandbox_policy") if isinstance(raw.get("sandbox_policy"), dict) else {}
+    read_only = policy.get("read_only") is True
+    max_rows_cap = _safe_int(policy.get("max_rows_cap"), 500)
+    timeout_s = _safe_num(policy.get("timeout_s"))
+
+    sample = raw.get("sample_query_result") if isinstance(raw.get("sample_query_result"), dict) else None
+    sample_row_count = _safe_int(sample.get("row_count"), 0) if sample else None
+
+    raw_warnings = raw.get("warnings") if isinstance(raw.get("warnings"), list) else []
+    warnings = [_safe_telemetry_str(w, 120) for w in raw_warnings[:8] if str(w or "").strip()]
+
+    if db_status == "ERROR" or manifest_status == "INVALID" or (policy and not read_only):
+        status = "CRIT"
+    elif db_status != "OK" or manifest_status != "OK" or view_count == 0 or warnings:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.sql_workbench.v1",
+        "generated_ms": generated_ms,
+        "age_s": _intel_age(generated_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "db_status": db_status,
+        "manifest_status": manifest_status,
+        "db_error": db_error,
+        "registered_view_count": view_count,
+        "registered_view_source": view_source,
+        "dataset_count": dataset_count,
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "total_mb": total_mb,
+        "presets_available": presets_avail,
+        "presets_total": len(presets),
+        "presets": presets[:8],
+        "top_datasets": top_datasets,
+        "read_only_enforced": read_only,
+        "max_rows_cap": max_rows_cap,
+        "timeout_s": round(timeout_s, 1) if timeout_s is not None else None,
+        "sample_row_count": sample_row_count,
+        "warnings": warnings,
+        "error": None,
+        "source": source,
+    }
+
+
+def prediction_arb_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/prediction_arb.json` (`apex.prediction_arb.v1`)."""
+    source = "state/prediction_arb.json"
+    p = Path(path) if path is not None else (STATE / "prediction_arb.json")
+    raw, err = _load_intel_json(p, "apex.prediction_arb.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+
+    dutch_raw = raw.get("dutch_book_opps") if isinstance(raw.get("dutch_book_opps"), list) else []
+    cross_raw = raw.get("cross_venue_opps") if isinstance(raw.get("cross_venue_opps"), list) else []
+    hedges_raw = raw.get("event_hedges") if isinstance(raw.get("event_hedges"), list) else []
+
+    opps: List[dict] = []
+    for item in dutch_raw + cross_raw:
+        if not isinstance(item, dict):
+            continue
+        legs = item.get("legs") if isinstance(item.get("legs"), list) else []
+        venues = sorted({
+            _safe_telemetry_str(lg.get("venue") or "", 24)
+            for lg in legs[:8]
+            if isinstance(lg, dict) and str(lg.get("venue") or "").strip()
+        })
+        edge_bp = _safe_num(item.get("net_edge_bp"))
+        profit_usd = _safe_num(item.get("net_profit_usd"))
+        deploy_usd = _safe_num(item.get("max_deployable_usd"))
+        ann_pct = _safe_num(item.get("annualized_yield_pct"))
+        opps.append({
+            "kind": _safe_telemetry_str(item.get("kind") or "arb", 40),
+            "event_group": _safe_telemetry_str(item.get("event_group") or "event", 64),
+            "venues": venues[:4],
+            "net_edge_bp": round(edge_bp, 1) if edge_bp is not None else None,
+            "net_profit_usd": round(profit_usd, 2) if profit_usd is not None else None,
+            "max_deployable_usd": round(deploy_usd, 2) if deploy_usd is not None else None,
+            "annualized_yield_pct": round(ann_pct, 1) if ann_pct is not None else None,
+            "resolution_divergence_risk": bool(item.get("resolution_divergence_risk")),
+            "advisory_only": bool(item.get("advisory_only")),
+        })
+    opps.sort(key=lambda o: (o["advisory_only"], -(o["net_edge_bp"] if o["net_edge_bp"] is not None else -1.0), o["event_group"]))
+
+    hedges: List[dict] = []
+    for item in hedges_raw[:6]:
+        if not isinstance(item, dict):
+            continue
+        shock = _safe_num(item.get("conditional_tail_shock_usd"))
+        notional = _safe_num(item.get("recommended_perp_notional_usd"))
+        prob = _safe_num(item.get("implied_prob"))
+        hedges.append({
+            "underlying": _safe_telemetry_str(item.get("underlying") or "", 24),
+            "event_group": _safe_telemetry_str(item.get("event_group") or "", 64),
+            "venue": _safe_telemetry_str(item.get("venue") or "", 24),
+            "implied_prob": round(prob, 4) if prob is not None else None,
+            "conditional_tail_shock_usd": round(shock, 2) if shock is not None else None,
+            "recommended_perp_notional_usd": round(notional, 2) if notional is not None else None,
+        })
+
+    markets_monitored = _safe_int(summary.get("markets_monitored"), 0)
+    actionable_n = _safe_int(summary.get("actionable_arb_count"), sum(1 for o in opps if not o["advisory_only"]))
+    best_edge = _safe_num(summary.get("best_net_edge_bp"))
+    if best_edge is None:
+        act_edges = [o["net_edge_bp"] for o in opps if not o["advisory_only"] and o["net_edge_bp"] is not None]
+        best_edge = max(act_edges) if act_edges else 0.0
+    res_div = max(
+        _safe_int(summary.get("resolution_divergence_warnings"), 0),
+        sum(1 for o in opps if o["resolution_divergence_risk"]),
+    )
+    max_shock = _safe_num(summary.get("max_event_tail_shock_usd"))
+    raw_rej = summary.get("rejections") if isinstance(summary.get("rejections"), list) else []
+    rej_count = sum(_safe_int(r.get("count"), 1) for r in raw_rej if isinstance(r, dict))
+    sum_status = str(summary.get("status") or "").strip().lower()
+
+    if res_div > 0 or rej_count > 0 or sum_status != "ok" or markets_monitored == 0:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.prediction_arb.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "markets_monitored": markets_monitored,
+        "actionable_arb_count": actionable_n,
+        "dutch_book_count": len(dutch_raw),
+        "cross_venue_count": len(cross_raw),
+        "event_hedge_count": len(hedges_raw),
+        "best_net_edge_bp": round(best_edge, 1) if best_edge is not None else None,
+        "resolution_divergence_warnings": res_div,
+        "max_event_tail_shock_usd": round(max_shock, 2) if max_shock is not None else None,
+        "top_opps": opps[:8],
+        "top_hedges": hedges[:4],
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def prime_admin_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/prime_admin.json` (`apex.prime_admin.v1`).
+
+    Strictly enforces opaque `series_*` labels only — zero investor PII, emails, secrets, or raw 0x addresses.
+    """
+    source = "state/prime_admin.json"
+    p = Path(path) if path is not None else (STATE / "prime_admin.json")
+    raw, err = _load_intel_json(p, "apex.prime_admin.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+
+    verdict_raw = str(raw.get("signoff_verdict") or "HOLD_BREAKS_OPEN").strip().upper()
+    signoff_verdict = verdict_raw if verdict_raw in ("READY_FOR_SIGNOFF", "HOLD_BREAKS_OPEN") else "HOLD_BREAKS_OPEN"
+
+    nav = raw.get("nav_summary") if isinstance(raw.get("nav_summary"), dict) else None
+    recon = raw.get("reconciliation") if isinstance(raw.get("reconciliation"), dict) else None
+    raw_acct_err = raw.get("accounting_errors") if isinstance(raw.get("accounting_errors"), list) else []
+    acct_errors = [_safe_telemetry_str(e, 80) for e in raw_acct_err[:8] if str(e or "").strip()]
+    raw_rej = raw.get("rejections") if isinstance(raw.get("rejections"), list) else []
+    rej_count = len(raw_rej)
+
+    series_count = _safe_int(nav.get("series_count"), 0) if nav else 0
+    period_days = _safe_num(nav.get("period_days")) if nav else None
+    gross_ret = _safe_num(nav.get("gross_return_pct")) if nav else None
+    open_nav = _safe_num(nav.get("opening_fund_nav_usd")) if nav else None
+    gross_nav = _safe_num(nav.get("ending_fund_gross_nav_usd")) if nav else None
+    net_nav = _safe_num(nav.get("ending_fund_net_nav_usd")) if nav else None
+    mgmt_fees = _safe_num(nav.get("total_mgmt_fees_usd")) if nav else None
+    perf_fees = _safe_num(nav.get("total_perf_fees_usd")) if nav else None
+    conservation_holds = (nav.get("conservation_holds") is True) if nav else False
+    crystallize = (nav.get("crystallize") is True) if nav else False
+
+    raw_ledger = raw.get("series_ledger") if isinstance(raw.get("series_ledger"), list) else []
+    series_rows: List[dict] = []
+    for idx, item in enumerate(raw_ledger[:12]):
+        if not isinstance(item, dict):
+            continue
+        sid_raw = str(item.get("series_id") or "").strip()
+        sid = sid_raw if _PRIME_SERIES_RE.fullmatch(sid_raw) else f"series_redacted_{idx + 1}"
+        sc_raw = str(item.get("share_class") or "").strip()
+        sc = sc_raw if _PRIME_CLASS_RE.fullmatch(sc_raw) else "class_redacted"
+        nav_ps = _safe_num(item.get("ending_nav_per_share"))
+        hwm_ps = _safe_num(item.get("new_high_water_mark_per_share"))
+        end_usd = _safe_num(item.get("ending_net_nav_usd"))
+        series_rows.append({
+            "series_id": sid,
+            "share_class": sc,
+            "ending_nav_per_share": round(nav_ps, 4) if nav_ps is not None else None,
+            "new_high_water_mark_per_share": round(hwm_ps, 4) if hwm_ps is not None else None,
+            "underwater": bool(item.get("underwater")),
+            "ending_net_nav_usd": round(end_usd, 2) if end_usd is not None else None,
+        })
+    if series_count == 0 and series_rows:
+        series_count = len(series_rows)
+
+    recon_status = "MISSING"
+    crit_breaks = 0
+    warn_breaks = 0
+    recon_rows_n = 0
+    abs_cash_break: Optional[float] = None
+    abs_notional_break: Optional[float] = None
+    venues: List[str] = []
+    open_breaks: List[dict] = []
+    if recon is not None:
+        rs_raw = str(recon.get("recon_status") or "BREAK_CRIT").strip().upper()
+        recon_status = rs_raw if rs_raw in ("CLEAN", "WARN", "BREAK_CRIT") else "BREAK_CRIT"
+        crit_breaks = _safe_int(recon.get("crit_break_count"), 0)
+        warn_breaks = _safe_int(recon.get("warn_break_count"), 0)
+        recon_rows_n = _safe_int(recon.get("row_count"), 0)
+        abs_cash_break = _safe_num(recon.get("total_abs_cash_break_usd"))
+        abs_notional_break = _safe_num(recon.get("total_abs_notional_break_usd"))
+        raw_v = recon.get("venues") if isinstance(recon.get("venues"), list) else []
+        venues = sorted({_safe_telemetry_str(v, 32) for v in raw_v[:12] if str(v or "").strip()})
+        raw_rows = recon.get("rows") if isinstance(recon.get("rows"), list) else []
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            bst = _safe_telemetry_str(row.get("status") or "MATCHED", 32).upper()
+            sev = str(row.get("severity") or "OK").strip().upper()
+            if bst == "MATCHED" and sev == "OK":
+                continue
+            if sev not in _SENTINEL_SEV_RANK:
+                sev = "WARN"
+            nb = _safe_num(row.get("abs_notional_break_usd")) or 0.0
+            cb = _safe_num(row.get("abs_cash_break_usd")) or 0.0
+            px_bp = _safe_num(row.get("px_diff_bp"))
+            open_breaks.append({
+                "kind": _safe_telemetry_str(row.get("kind") or "position", 16),
+                "venue": _safe_telemetry_str(row.get("venue") or "", 32),
+                "subject": _safe_telemetry_str(row.get("symbol") or row.get("asset") or "", 48),
+                "status": bst,
+                "severity": sev,
+                "abs_notional_break_usd": round(nb, 2),
+                "abs_cash_break_usd": round(cb, 2),
+                "px_diff_bp": round(px_bp, 2) if px_bp is not None else None,
+            })
+        open_breaks.sort(key=lambda b: (-_SENTINEL_SEV_RANK.get(b["severity"], 0), -max(b["abs_notional_break_usd"], b["abs_cash_break_usd"]), b["venue"], b["subject"]))
+
+    if nav is None or recon is None or recon_status == "BREAK_CRIT" or crit_breaks > 0 or acct_errors or not conservation_holds:
+        status = "CRIT"
+    elif signoff_verdict != "READY_FOR_SIGNOFF" or recon_status == "WARN" or warn_breaks > 0 or rej_count > 0:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.prime_admin.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "signoff_verdict": signoff_verdict,
+        "recon_status": recon_status,
+        "conservation_holds": conservation_holds,
+        "crystallize": crystallize,
+        "series_count": series_count,
+        "period_days": round(period_days, 2) if period_days is not None else None,
+        "gross_return_pct": round(gross_ret, 3) if gross_ret is not None else None,
+        "opening_fund_nav_usd": round(open_nav, 2) if open_nav is not None else None,
+        "ending_fund_gross_nav_usd": round(gross_nav, 2) if gross_nav is not None else None,
+        "ending_fund_net_nav_usd": round(net_nav, 2) if net_nav is not None else None,
+        "total_mgmt_fees_usd": round(mgmt_fees, 2) if mgmt_fees is not None else None,
+        "total_perf_fees_usd": round(perf_fees, 2) if perf_fees is not None else None,
+        "crit_break_count": crit_breaks,
+        "warn_break_count": warn_breaks,
+        "recon_row_count": recon_rows_n,
+        "total_abs_cash_break_usd": round(abs_cash_break, 2) if abs_cash_break is not None else None,
+        "total_abs_notional_break_usd": round(abs_notional_break, 2) if abs_notional_break is not None else None,
+        "venues": venues,
+        "series": series_rows[:8],
+        "open_breaks": open_breaks[:10],
+        "accounting_errors": acct_errors,
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def alpha_combiner_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/alpha_combiner.json` (`apex.alpha_combiner.v1`)."""
+    source = "state/alpha_combiner.json"
+    p = Path(path) if path is not None else (STATE / "alpha_combiner.json")
+    raw, err = _load_intel_json(p, "apex.alpha_combiner.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+
+    defcon_raw = _safe_telemetry_str(raw.get("defcon_level") or "UNKNOWN", 32).upper()
+    defcon_level = defcon_raw if defcon_raw in _ALPHA_DEFCON_LEVELS else "UNKNOWN"
+    ortho = raw.get("orthogonality") if isinstance(raw.get("orthogonality"), dict) else {}
+    pm = raw.get("portfolio_metrics") if isinstance(raw.get("portfolio_metrics"), dict) else {}
+    ic = raw.get("ic_attribution") if isinstance(raw.get("ic_attribution"), dict) else None
+
+    raw_prio = ortho.get("priority_order") if isinstance(ortho.get("priority_order"), list) else []
+    priority_order = [_safe_telemetry_str(s, 40) for s in raw_prio[:16] if str(s or "").strip()]
+    raw_elim = ortho.get("eliminated_signals") if isinstance(ortho.get("eliminated_signals"), list) else []
+    eliminated = [_safe_telemetry_str(s, 40) for s in raw_elim[:16] if str(s or "").strip()]
+
+    corr_before = _safe_num(ortho.get("max_abs_corr_before"))
+    corr_after = _safe_num(ortho.get("max_abs_corr_after"))
+    defcon_mult = _safe_num(pm.get("defcon_multiplier"))
+    gross_lev = _safe_num(pm.get("gross_leverage"))
+    net_exp = _safe_num(pm.get("net_exposure"))
+    one_way_to = _safe_num(pm.get("one_way_turnover"))
+    to_cost_bp = _safe_num(pm.get("estimated_turnover_cost_bp"))
+    active_assets = _safe_int(pm.get("active_asset_count"), 0)
+    reduce_only = bool(pm.get("reduce_only_enforced"))
+    flatten = bool(pm.get("flatten_enforced"))
+
+    raw_tw = raw.get("target_weights") if isinstance(raw.get("target_weights"), dict) else {}
+    top_weights: List[dict] = []
+    for asset, w_raw in raw_tw.items():
+        clean_asset = _safe_telemetry_str(asset, 32)
+        w_val = _safe_num(w_raw)
+        if clean_asset and w_val is not None:
+            top_weights.append({"asset": clean_asset, "weight_pct": round(w_val * 100.0, 2)})
+    top_weights.sort(key=lambda r: (-abs(r["weight_pct"]), r["asset"]))
+
+    ic_pairs = _safe_int(ic.get("pairs_considered"), 0) if ic else 0
+    raw_rej = raw.get("rejections") if isinstance(raw.get("rejections"), list) else []
+    rej_count = len(raw_rej)
+
+    if defcon_level in ("DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE", "UNKNOWN") or flatten or reduce_only:
+        status = "CRIT"
+    elif defcon_level in ("DEFCON_3_ELEVATED", "DEFCON_4_GUARDED") or rej_count > 0 or (corr_after is not None and corr_after > 0.05):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.alpha_combiner.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "defcon_level": defcon_level,
+        "defcon_multiplier": round(defcon_mult, 2) if defcon_mult is not None else None,
+        "reduce_only_enforced": reduce_only,
+        "flatten_enforced": flatten,
+        "signal_count": len(priority_order),
+        "eliminated_signal_count": len(eliminated),
+        "eliminated_signals": eliminated[:8],
+        "priority_order": priority_order[:10],
+        "max_abs_corr_before": round(corr_before, 4) if corr_before is not None else None,
+        "max_abs_corr_after": round(corr_after, 4) if corr_after is not None else None,
+        "gross_leverage": round(gross_lev, 3) if gross_lev is not None else None,
+        "net_exposure": round(net_exp, 3) if net_exp is not None else None,
+        "one_way_turnover": round(one_way_to, 4) if one_way_to is not None else None,
+        "estimated_turnover_cost_bp": round(to_cost_bp, 2) if to_cost_bp is not None else None,
+        "active_asset_count": active_assets,
+        "ic_pairs_considered": ic_pairs,
+        "top_weights": top_weights[:6],
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def _build_intel_screener(
+    oev: dict,
+    vol: dict,
+    risk: dict,
+    tca: dict,
+    onchain: dict,
+    *,
+    sor: Optional[dict] = None,
+    liq_squeeze: Optional[dict] = None,
+    predictions: Optional[dict] = None,
+    prime_admin: Optional[dict] = None,
+) -> List[dict]:
     """Unified viewer-safe cross-vertical alert & dislocation rows sorted by severity & bps."""
     rows: List[dict] = []
 
@@ -3080,6 +3801,31 @@ def _build_intel_screener(oev: dict, vol: dict, risk: dict, tca: dict, onchain: 
                 "metric_label": f"{disp:+.1f} bp" if disp is not None else str(h.get("status") or "NO_QUORUM"),
                 "detail": _safe_telemetry_str(detail, 140),
                 "card": "oev",
+            })
+
+    if liq_squeeze and liq_squeeze.get("available"):
+        for m in liq_squeeze.get("highlights") or []:
+            regime = str(m.get("regime") or "").upper()
+            score = m.get("max_score")
+            if regime in ("SHORT_SQUEEZE_IMMINENT", "LONG_CASCADE_RISK"):
+                sev = "CRIT"
+            elif regime in ("CROWDED_SHORT", "CROWDED_LONG"):
+                sev = "WARN"
+            else:
+                continue
+            mag = m.get("magnet_px")
+            mag_txt = f" · ${mag:,.0f}" if mag is not None else ""
+            metric_lbl = f"{score:.0f}/100{mag_txt}" if score is not None else regime
+            gamma_txt = " · NEG-GEX 1.15x" if m.get("gamma_amplified") else ""
+            venue_txt = f" ({m['venue']})" if m.get("venue") else ""
+            rows.append({
+                "category": "SQUEEZE",
+                "severity": sev,
+                "subject": m.get("coin") or "PERP",
+                "metric_bp": score,
+                "metric_label": metric_lbl,
+                "detail": _safe_telemetry_str(f"{regime}{venue_txt}{gamma_txt}", 140),
+                "card": "liq_squeeze",
             })
 
     if onchain.get("available"):
@@ -3158,6 +3904,56 @@ def _build_intel_screener(oev: dict, vol: dict, risk: dict, tca: dict, onchain: 
                 "card": "risk",
             })
 
+    if predictions and predictions.get("available"):
+        for o in (predictions.get("top_opps") or [])[:6]:
+            if o.get("advisory_only") and not o.get("resolution_divergence_risk"):
+                continue
+            edge = o.get("net_edge_bp")
+            div = bool(o.get("resolution_divergence_risk"))
+            vtxt = "/".join(o.get("venues") or [])
+            kind_txt = o.get("kind") or "arb"
+            detail = f"{kind_txt} ({vtxt})" if vtxt else kind_txt
+            if div:
+                detail += " · RESOLUTION DIVERGENCE RISK"
+            rows.append({
+                "category": "PRED",
+                "severity": "WARN" if div else "INFO",
+                "subject": o.get("event_group") or "event",
+                "metric_bp": edge,
+                "metric_label": f"+{edge:.0f} bp" if edge is not None else "ARB",
+                "detail": _safe_telemetry_str(detail, 140),
+                "card": "predictions",
+            })
+
+    if prime_admin and prime_admin.get("available"):
+        verdict = prime_admin.get("signoff_verdict") or "HOLD_BREAKS_OPEN"
+        open_breaks = prime_admin.get("open_breaks") or []
+        for br in open_breaks[:6]:
+            amt = max(br.get("abs_notional_break_usd") or 0.0, br.get("abs_cash_break_usd") or 0.0)
+            subj = f"{br.get('venue', 'venue')} {br.get('subject', '')}".strip()
+            rows.append({
+                "category": "PRIME",
+                "severity": "CRIT" if br.get("severity") == "CRIT" else "WARN",
+                "subject": subj,
+                "metric_bp": round(amt, 2) if amt > 0 else br.get("px_diff_bp"),
+                "metric_label": f"${amt:,.0f} break" if amt > 0 else (f"{br['px_diff_bp']:.1f} bp px" if br.get("px_diff_bp") is not None else str(br.get("status") or "BREAK")),
+                "detail": _safe_telemetry_str(f"{br.get('status', 'BREAK')} · {verdict}", 140),
+                "card": "prime_admin",
+            })
+        if verdict != "READY_FOR_SIGNOFF" and not open_breaks:
+            rows.append({
+                "category": "PRIME",
+                "severity": "CRIT",
+                "subject": "Prime Sign-Off",
+                "metric_bp": None,
+                "metric_label": verdict,
+                "detail": _safe_telemetry_str(
+                    ", ".join(prime_admin.get("accounting_errors") or []) or "Hold pending fund-admin & prime break sign-off",
+                    140,
+                ),
+                "card": "prime_admin",
+            })
+
     if tca.get("available"):
         mk30 = tca.get("avg_markout_30s_bp")
         is_bp = tca.get("total_is_bp")
@@ -3190,13 +3986,34 @@ def _build_intel_screener(oev: dict, vol: dict, risk: dict, tca: dict, onchain: 
                 "card": "tca",
             })
 
+    if sor and sor.get("available"):
+        sav_bp = sor.get("avg_sor_savings_bp")
+        sav_usd = sor.get("total_sor_savings_usd")
+        cost_bp = sor.get("avg_all_in_cost_bp")
+        unfilled = sor.get("unfilled_order_count") or 0
+        orders_n = sor.get("orders_planned") or 0
+        if sav_bp is not None or cost_bp is not None:
+            sev = "WARN" if (unfilled > 0 or (sav_bp is not None and sav_bp <= -5.0)) else "INFO"
+            lbl = f"{sav_bp:+.2f} bp SOR" if sav_bp is not None else f"{cost_bp:+.2f} bp IS"
+            usd_txt = f" ({sav_usd:+.2f} USD)" if sav_usd is not None else ""
+            unfilled_txt = f" · {unfilled} unfilled" if unfilled > 0 else ""
+            rows.append({
+                "category": "TCA",
+                "severity": sev,
+                "subject": "Multi-Venue SOR",
+                "metric_bp": sav_bp if sav_bp is not None else cost_bp,
+                "metric_label": lbl,
+                "detail": _safe_telemetry_str(f"SOR savings vs single venue{usd_txt} · {orders_n} planned{unfilled_txt}", 140),
+                "card": "sor",
+            })
+
     sev_ord = {"CRIT": 3, "WARN": 2, "INFO": 1, "OK": 0}
     rows.sort(key=lambda r: (-sev_ord.get(r["severity"], 0), -(abs(r["metric_bp"]) if r["metric_bp"] is not None else -1.0), r["subject"]))
-    return rows[:32]
+    return rows[:48]
 
 
 def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_owner_billing: bool = False) -> dict:
-    """Combined viewer-safe fail-closed loader for all 7 institutional competitor verticals (+ optional intel_summary)."""
+    """Combined viewer-safe fail-closed loader for all 13 institutional competitor verticals (+ optional intel_summary)."""
     base = Path(state_dir) if state_dir is not None else STATE
     oev = oev_oracle_snapshot(base / "oev_oracle.json")
     multi_exec = portfolio_multi_exec_snapshot(base / "portfolio_multi_exec.json")
@@ -3205,9 +4022,18 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
     risk = portfolio_risk_snapshot(base / "portfolio_risk.json")
     onchain = onchain_flow_snapshot(base / "onchain_flow.json")
     licensing = tenant_entitlements_snapshot(base / "tenant_entitlements_snapshot.json", include_owner_billing=include_owner_billing)
+    sor = sor_plan_snapshot(base / "sor_plan.json")
+    liq_squeeze = liq_squeeze_snapshot(base / "liq_squeeze_radar.json")
+    sql_lake = sql_workbench_snapshot(base / "sql_workbench.json")
+    predictions = prediction_arb_snapshot(base / "prediction_arb.json")
+    prime_admin = prime_admin_snapshot(base / "prime_admin.json")
+    alpha_combiner = alpha_combiner_snapshot(base / "alpha_combiner.json")
     intel_sum = intel_summary_snapshot(base / "intel_summary.json")
 
-    verticals = (oev, multi_exec, vol, tca, risk, onchain, licensing)
+    verticals = (
+        oev, multi_exec, vol, tca, risk, onchain, licensing,
+        sor, liq_squeeze, sql_lake, predictions, prime_admin, alpha_combiner,
+    )
     present_count = sum(1 for v in verticals if v.get("present"))
     crit_count = sum(1 for v in verticals if v.get("status") == "CRIT")
     warn_count = sum(1 for v in verticals if v.get("status") == "WARN")
@@ -3224,7 +4050,7 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
         "schema": "apex.intel_workbench.v1",
         "overall_status": overall,
         "present_count": present_count,
-        "total_verticals": 7,
+        "total_verticals": 13,
         "crit_count": crit_count,
         "warn_count": warn_count,
         "oev": oev,
@@ -3234,8 +4060,24 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
         "risk": risk,
         "onchain": onchain,
         "licensing": licensing,
+        "sor": sor,
+        "liq_squeeze": liq_squeeze,
+        "sql_lake": sql_lake,
+        "predictions": predictions,
+        "prime_admin": prime_admin,
+        "alpha_combiner": alpha_combiner,
         "intel_summary": intel_sum,
-        "screener": _build_intel_screener(oev, vol, risk, tca, onchain),
+        "screener": _build_intel_screener(
+            oev,
+            vol,
+            risk,
+            tca,
+            onchain,
+            sor=sor,
+            liq_squeeze=liq_squeeze,
+            predictions=predictions,
+            prime_admin=prime_admin,
+        ),
     }
 
 
