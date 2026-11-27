@@ -1,0 +1,16 @@
+{
+  "name": "apex-sol-jito-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Wave 19-A standalone Solana Jito atomic zero-revert-burn flash-loan liquidation (Kamino/MarginFi/Save, Drift blocklisted) and Sanctum LST/CLMM arb scanner (Pure Lane A, zero external dependencies, strictly disarmed).",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:sol": "node sol_jito_runner.mjs --poll-ms 1000",
+    "watch:sol:once": "node sol_jito_runner.mjs --once",
+    "sample": "node sol_jito_runner.mjs --sample",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}
