@@ -428,6 +428,7 @@ const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "
   wrOrient: "vertical",
   wrGateFilter: "ALL",
   intelFilter: "ALL",
+  deskLayout: ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN"].includes(String(store.get("deskLayout", "ALL") || "ALL").toUpperCase()) ? String(store.get("deskLayout", "ALL") || "ALL").toUpperCase() : "ALL",
   pendingFocusSel: null,
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 if (typeof document !== "undefined" && document.body && document.body.dataset) document.body.dataset.density = UI.density;
@@ -1818,12 +1819,37 @@ function opsSentinelHudHtml(srcObj, metaObj) {
   </section></div>`;
 }
 
+function validDeskLayout(layoutId) {
+  const id = String(layoutId || "ALL").trim().toUpperCase();
+  const valid = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.DESK_LAYOUT_ORDER) || ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN"];
+  return valid.includes(id) ? id : "ALL";
+}
+
+function setDeskLayout(layoutId) {
+  const next = validDeskLayout(layoutId);
+  UI.deskLayout = next;
+  store.set("deskLayout", next);
+  return next;
+}
+
+function ensureCardVisibleInLayout(cardKey) {
+  if (!cardKey) return false;
+  const wb = typeof window !== "undefined" ? window.ApexIntelWorkbench : null;
+  const def = wb && wb.DESK_LAYOUTS ? wb.DESK_LAYOUTS[validDeskLayout(UI.deskLayout)] : null;
+  if (def && Array.isArray(def.cards) && !def.cards.includes(cardKey)) {
+    setDeskLayout("ALL");
+    return true;
+  }
+  return false;
+}
+
 function intelWorkbenchHtml(srcObj, metaObj) {
   if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderWorkbenchHtml !== "function") return "";
   return window.ApexIntelWorkbench.renderWorkbenchHtml(srcObj, {
     meta: metaObj,
     themeId: UI.themeId || "apex-ember",
     filter: UI.intelFilter || "ALL",
+    deskLayout: validDeskLayout(UI.deskLayout),
     isViewer: VIEWER,
     hideBalance: HIDE,
   });
@@ -4600,6 +4626,12 @@ function cmdItems() {
   const out = [];
   // First-class Bloomberg-style workstation mnemonics (searchable by code OR description)
   out.push({ mnemonic: "OEV", label: "OEV & Multi-Oracle Radar (RedStone / Pyth)", hint: "OEV", go: "#/risk/limits", focusSel: '[data-intel-card="oev"]' });
+  out.push({ mnemonic: "SOR", label: "Multi-Venue SOR & 5-Algo Execution Planner", hint: "SOR", go: "#/risk/limits", focusSel: '[data-intel-card="sor"]' });
+  out.push({ mnemonic: "LIQ SQUEEZE", label: "Perp Liquidation Heatmap & Squeeze Radar", hint: "LIQ · SQUEEZE", go: "#/risk/limits", focusSel: '[data-intel-card="liq_squeeze"]' });
+  out.push({ mnemonic: "SQL LAKE", label: "Zero-Trust DuckDB SQL Research Lake", hint: "SQL · LAKE", go: "#/risk/limits", focusSel: '[data-intel-card="sql_lake"]' });
+  out.push({ mnemonic: "PRED POLY", label: "Prediction-Market Dutch-Book Arb & Event Hedges", hint: "PRED · POLY", go: "#/risk/limits", focusSel: '[data-intel-card="predictions"]' });
+  out.push({ mnemonic: "PRIME NAV", label: "Fund-Admin HWM NAV & 6-Venue Prime Recon", hint: "PRIME · NAV", go: "#/risk/limits", focusSel: '[data-intel-card="prime_admin"]' });
+  out.push({ mnemonic: "ALPHA ORTHO", label: "Alpha Gram-Schmidt Orthogonalizer & DEFCON Allocator", hint: "ALPHA · ORTHO", go: "#/risk/limits", focusSel: '[data-intel-card="alpha_combiner"]' });
   out.push({ mnemonic: "VOL GEX", label: "Vol Surface, Dealer GEX & Zero-Gamma Flip", hint: "VOL · GEX", go: "#/risk/limits", focusSel: '[data-intel-card="vol"]' });
   out.push({ mnemonic: "TCA", label: "Execution TCA, 30s Markout & L2 Slippage", hint: "TCA", go: "#/risk/limits", focusSel: '[data-intel-card="tca"]' });
   out.push({ mnemonic: "FLOW DEPEG", label: "On-Chain Flow, Stablecoin Depeg & Bank-Run Radar", hint: "FLOW · DEPEG", go: "#/risk/limits", focusSel: '[data-intel-card="onchain"]' });
@@ -4612,6 +4644,12 @@ function cmdItems() {
   out.push({ mnemonic: "VENUES", label: "Multi-Venue Constellation & 4-Layer Connectivity Hub", hint: "VENUES", go: "#/treasury/venues" });
   out.push({ mnemonic: "DATA", label: "Ops Sentinel & DuckDB Data Lake Status", hint: "DATA", go: "#/system/status" });
   if (!VIEWER) out.push({ mnemonic: "ADMIN", label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
+  // Saved Bloomberg Desk Layout Switcher Mnemonics
+  out.push({ phrase: "layout all", label: "Desk Layout → Full 13-Vertical Institutional Terminal", hint: "LAYOUT ALL", deskLayout: "ALL", go: "#/risk/limits" });
+  out.push({ phrase: "layout trading", label: "Desk Layout → Trading & Execution Desk (6 panes)", hint: "LAYOUT TRADING", deskLayout: "TRADING", go: "#/risk/limits" });
+  out.push({ phrase: "layout risk", label: "Desk Layout → Risk & Survival War Room (6 panes)", hint: "LAYOUT RISK", deskLayout: "RISK_WAR", go: "#/risk/limits" });
+  out.push({ phrase: "layout arb", label: "Desk Layout → Arb, OEV & Event Radar (6 panes)", hint: "LAYOUT ARB", deskLayout: "ARB_OEV", go: "#/risk/limits" });
+  out.push({ phrase: "layout quant", label: "Desk Layout → Quant SQL Lake & Fund-Admin Boardroom (6 panes)", hint: "LAYOUT QUANT", deskLayout: "QUANT_ADMIN", go: "#/risk/limits" });
   // Instant Theme Switch Mnemonics
   out.push({ mnemonic: "AMBER", label: "Switch Theme → Bloomberg Amber", hint: "AMBER · THEME", theme: "bloomberg-amber" });
   out.push({ mnemonic: "EMBER", label: "Switch Theme → APEX Ember (Default)", hint: "EMBER · THEME", theme: "apex-ember" });
@@ -4648,9 +4686,18 @@ function cmdItems() {
     for (const f of (sp.funding_highlights || [])) if (f && f.coin) coins.add(f.coin);
     if (sp.top_hip3 && sp.top_hip3.coin) coins.add(sp.top_hip3.coin);
   }
-  const oev = ov && ov.intel_workbench && ov.intel_workbench.oev;
+  const iw = ov && ov.intel_workbench;
+  const oev = iw && iw.oev;
   if (oev && Array.isArray(oev.highlights)) {
     for (const h of oev.highlights) if (h && h.asset) coins.add(h.asset);
+  }
+  const lq = iw && iw.liq_squeeze;
+  if (lq && Array.isArray(lq.highlights)) {
+    for (const h of lq.highlights) if (h && h.coin) coins.add(h.coin);
+  }
+  const ac = iw && iw.alpha_combiner;
+  if (ac && Array.isArray(ac.top_weights)) {
+    for (const w of ac.top_weights) if (w && w.asset) coins.add(w.asset);
   }
   for (const c of [...coins].sort()) out.push({ label: c, hint: "SYMBOL", go: `#/coin/${encodeURIComponent(c)}` });
   const S = D("/api/strategies");
@@ -4680,12 +4727,13 @@ function cmdFilter() {
       const lbl = x.label.toLowerCase();
       const hnt = x.hint.toLowerCase();
       const mn = x.mnemonic ? x.mnemonic.toLowerCase() : "";
-      const hay = mn + " " + lbl + " " + hnt + " " + String(x.go || "").toLowerCase();
+      const phr = x.phrase ? x.phrase.toLowerCase() : "";
+      const hay = phr + " " + mn + " " + lbl + " " + hnt + " " + String(x.go || "").toLowerCase();
       if (!tokens.every((tk) => hay.includes(tk))) continue;
       const mnCodes = mn ? mn.split(/\s+/) : [];
       let score;
-      if (mnCodes.includes(q)) score = -2;
-      else if (mnCodes.some((c) => c.startsWith(q))) score = -1;
+      if ((phr && phr === q) || mnCodes.includes(q)) score = -2;
+      else if ((phr && phr.startsWith(q)) || mnCodes.some((c) => c.startsWith(q))) score = -1;
       else if (lbl === q) score = 0;
       else if (lbl.startsWith(q)) score = 1;
       else if (lbl.includes(q)) score = 2;
@@ -4703,13 +4751,24 @@ function cmdRun(x) {
   $("#cmdk").close();
   if (!x) return;
   if (x.theme) { applyTheme(x.theme); render(); toast("Theme switched", x.label); return; }
+  if (x.deskLayout) {
+    setDeskLayout(x.deskLayout);
+    const targetHash = x.go || "#/risk/limits";
+    if (location.hash === targetHash) render();
+    else location.hash = targetHash;
+    toast("Desk layout switched", x.label);
+    return;
+  }
   if (x.help) { openHelp(); return; }
   if (x.keys) { openDrawer("keys", "Keyboard shortcuts"); return; }
   if (x.money) { setMoney(x.money); if (x.paper) { UI.paper = x.paper; store.set("paper", x.paper); } scheduleRender(); return; }
+  const cardMatch = x.focusSel && String(x.focusSel).match(/^\[data-intel-card="([a-z0-9_]+)"\]$/);
+  const layoutExpanded = cardMatch ? ensureCardVisibleInLayout(cardMatch[1]) : false;
   if (x.focusSel) UI.pendingFocusSel = x.focusSel;
   if (x.go) {
     if (location.hash === x.go && x.focusSel) {
       UI.pendingFocusSel = null;
+      if (layoutExpanded) render();
       focusIntelTarget(x.focusSel);
     } else {
       location.hash = x.go;
@@ -4952,10 +5011,17 @@ document.addEventListener("click", (e) => {
   const th = e.target.closest("button[data-theme]");
   if (th) { applyTheme(th.dataset.theme); render(); return; }
   if (e.target.closest("[data-intel-open-cmdk]")) { cmdOpen(); return; }
+  const iwl = e.target.closest("[data-intel-layout]");
+  if (iwl) {
+    setDeskLayout(iwl.dataset.intelLayout);
+    render();
+    return;
+  }
   const iwf = e.target.closest("[data-intel-filter]");
   if (iwf) {
     const cat = String(iwf.dataset.intelFilter || "ALL").toUpperCase();
-    if (["ALL", "OEV", "HIP-3", "DEPEG", "GEX", "CRISIS", "TCA"].includes(cat)) {
+    const allowedCats = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.CATEGORIES) || ["ALL", "OEV", "HIP-3", "SQUEEZE", "DEPEG", "GEX", "CRISIS", "PRED", "PRIME", "TCA"];
+    if (allowedCats.includes(cat)) {
       UI.intelFilter = cat;
       render();
     }
@@ -4965,6 +5031,7 @@ document.addEventListener("click", (e) => {
   if (iwj && !e.target.closest("a,button")) {
     const k = String(iwj.dataset.intelJumpCard || "");
     const sel = k === "hip3" ? '[data-telemetry-spine-tile="1"]' : (k ? `[data-intel-card="${k}"]` : "");
+    if (k && k !== "hip3" && ensureCardVisibleInLayout(k)) render();
     if (sel) focusIntelTarget(sel);
     return;
   }

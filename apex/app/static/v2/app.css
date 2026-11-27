@@ -674,7 +674,7 @@ pre.block { font-size: 12px; }
   .ops-hud-grid { grid-template-columns: 1fr; }
 }
 
-/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.5.0) */
+/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.6.0) */
 .iw-shell { gap: 14px; }
 .iw-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .iw-header-l { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 280px; }
@@ -685,6 +685,15 @@ pre.block { font-size: 12px; }
 .iw-theme-btn:hover { color: var(--text); background: var(--hover); }
 .iw-theme-btn.on, .iw-theme-btn[aria-pressed="true"] { background: var(--acid); color: var(--bg); border-color: var(--acid); font-weight: 700; }
 .iw-cmd-btn { min-height: 36px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; font-size: 12.5px; white-space: nowrap; }
+.iw-layout-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding: 8px 10px; border-radius: 10px; background: var(--raise); border: 1px solid var(--line); min-width: 0; max-width: 100%; }
+.iw-layout-meta { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.iw-layout-lbl { font: 700 10.5px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+.iw-layout-desc { font-size: 12px; color: var(--soft); min-width: 0; overflow-wrap: anywhere; }
+.iw-layout-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.iw-layout-btn { min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: rgba(255,255,255,.025); color: var(--soft); font: 600 12px var(--sans); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.iw-layout-btn:hover { color: var(--text); border-color: var(--edge); background: var(--hover); }
+.iw-layout-btn.on, .iw-layout-btn[aria-pressed="true"] { background: var(--acid); color: var(--bg); border-color: var(--acid); font-weight: 700; }
+.iw-layout-btn .c { font-variant-numeric: tabular-nums; font-size: 11px; opacity: .8; }
 .iw-summary-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: 10px; background: var(--raise); border: 1px solid var(--line); }
 .iw-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .iw-card { background: rgba(255,255,255,.028); box-shadow: inset 0 0 0 1px rgba(255,255,255,.055); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; min-width: 0; overflow-wrap: anywhere; transition: box-shadow .18s var(--ease), border-color .18s var(--ease); }
@@ -720,11 +729,13 @@ pre.block { font-size: 12px; }
 }
 @media (max-width: 699px) {
   .iw-grid { grid-template-columns: 1fr; }
-  .iw-theme-btn, .iw-cmd-btn, .iw-chip { min-height: 44px; }
+  .iw-theme-btn, .iw-cmd-btn, .iw-chip, .iw-layout-btn { min-height: 44px; }
   .iw-header-r { width: 100%; }
   .iw-theme-switch { flex: 1 1 100%; }
   .iw-theme-btn { flex: 1 1 0; text-align: center; padding: 0 6px; font-size: 11.5px; }
   .iw-cmd-btn { width: 100%; justify-content: center; }
+  .iw-layout-btns { width: 100%; }
+  .iw-layout-btn { flex: 1 1 calc(50% - 6px); justify-content: center; padding: 0 8px; font-size: 11.5px; }
   .iw-table td, .iw-table th { padding: 8px 6px; font-size: 12px; }
 }
 
