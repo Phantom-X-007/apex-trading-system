@@ -1,7 +1,8 @@
-# APEX MEV kit v2 (`mev_bot/`)
+# APEX MEV kit v2.2 (`mev_bot/`)
 
-Zero-capital, direction-neutral extraction on HyperEVM (chain 999): cross-pool flash-swap arbitrage and HyperLend
-liquidations, through one audited contract that either makes money in a transaction or reverts it.
+Zero-capital, direction-neutral extraction on HyperEVM (chain 999): cross-pool flash-swap arbitrage (2-hop spreads and
+3-hop WHYPE triangles), HyperLend liquidations and Morpho Blue liquidations, through one audited contract that either
+makes money in a transaction or reverts it.
 
 ## What protects the money
 - **Atomic invariants** (`contracts/ApexAtomicFlashExecutor.sol`): every path repays the lender or pool, then requires
@@ -13,32 +14,55 @@ liquidations, through one audited contract that either makes money in a transact
 - **Callback authentication**: a callback is accepted only from the exact lender or pool the contract just called,
   only for the kind it expects, only with byte-identical data (keccak256), and at most once. A pool can never be paid
   more than the step's input amount.
-- **Keeper gates** (`keeper_engine.mjs`): the keeper prices every trade by simulation first, which is free. It also
-  enforces a gas-price cap, a per-transaction gas ceiling under the small-block limit, a minimum profit after gas, one
-  transaction in flight, and a 30 s mining timeout. A circuit breaker trips on 3 reverts in a row, a stuck transaction
-  or a daily gas budget. A HALT file stops all sending.
+- **Startup checks** (`keeper_engine.mjs`, fail closed): the executor's runtime bytecode equals the sealed artifact;
+  its `treasury()` equals `APEX_TREASURY_ADDRESS` when that is set; HyperLend's `AddressesProvider.getPool()` equals the
+  pool in the address book; armed, the key is the on-chain operator, the executor is unpaused, and
+  `eth_usingBigBlocks(operator)` is false (an RPC without that method is reported and tolerated).
+- **Keeper gates**: every trade is priced by simulation first, which is free. A scan keeps evaluating candidates until
+  one is executable (an unprofitable best-priced row never ends it). Before signing, the winner is re-simulated at
+  `latest` and dropped if its profit no longer clears the on-chain floor and `APEX_MIN_PROFIT_USD`, or if the head is
+  older than `APEX_MAX_BLOCK_AGE_S` or more than `APEX_MAX_BLOCK_LAG` blocks past the block it was priced at. The keeper
+  also enforces a gas-price cap, a per-transaction gas ceiling under the small-block limit, a minimum profit after gas,
+  one transaction in flight, a 30 s mining timeout, and an operator HYPE floor (`APEX_MIN_OPERATOR_HYPE`).
+- **Circuit breaker** (persisted across restarts; a trip writes `state/paper/mev_bot/HALT`, deleting it resumes):
+  hard halts on a stuck or ambiguous transaction, a pending nonce, the operator's HYPE below the floor, a corrupt
+  breaker state file, and the gas burned by reverted transactions reaching `APEX_MAX_ROLLING_REVERT_GAS_USD` ($5) in
+  `APEX_REVERT_WINDOW_S` (1 h). Competitive reverts are normal and cheap (~$0.002): `APEX_MAX_CONSECUTIVE_REVERTS` (3)
+  in a row only pause sending for `APEX_REVERT_COOLDOWN_S` (60 s). The daily gas budget blocks every send until UTC
+  midnight.
 - **Integrity**: the compiler is pinned (`solc 0.8.39`, paris), the lockfile is shipped, and `npm ci` installs it. The
   launch lock seals every runtime file plus the bytecode hash. The keeper refuses an executor whose on-chain runtime
   bytecode differs from the sealed artifact.
+- **Secrets in logs**: private RPC/WS URLs carry their API key in the path or query. Every console line,
+  `ws_events.jsonl` and `keeper_status.json` keep only `scheme://host` of any URL.
 
 ## Tests
-- `npm test`: contract unit and adversarial tests plus keeper tests on an in-process EVM.
-- `npm run test:fork`: the real v2 bytecode on a fork of live HyperEVM state. It covers ProjectX, HyperSwap and Nest
-  pools, real HyperLend flash loans, and an end-to-end HyperLend liquidation.
+- `npm test`: contract unit and adversarial tests plus keeper tests on an in-process EVM and fake RPCs (no network).
+- `npm run test:fork`: the real v2 bytecode on a hardhat fork of live HyperEVM state: deploy gas (needs big blocks),
+  ProjectX/HyperSwap V3 flash arbitrage (incl. `hyperswapV3SwapCallback`), an Algebra flash from the real Nest pool, and
+  role checks. The two HyperLend cases (flashLoanSimple arbitrage and the end-to-end liquidation) are **skipped on the
+  fork**: HyperLend uses MCOPY (Cancun) and hardhat/EDR forks of HyperEVM run Shanghai rules.
+- `npm run test:live`: read-only `eth_call`s with state overrides against the real node. This is where the HyperLend
+  flash loan round-trip, the Morpho flash loan round-trip and a zero-capital liquidation of a real HyperLend borrower
+  are verified. Nothing is signed or sent.
 
 ## Launch checklist
 1. **Wallets.** Choose a cold **owner** address and a cold **treasury** address; their keys never touch the server.
    Create a fresh hot **deployer/operator** wallet and fund it with $50–$100 of HYPE on HyperEVM.
 2. **Activate HyperCore for the hot wallet.** Move a small amount of HYPE from HyperEVM to HyperCore. The
    deployment needs the one-time "big blocks" switch, which is a HyperCore action.
-3. **Server.** Tokyo Ubuntu VPS plus a private HyperEVM RPC/WS, then `bash mev_bot/setup_tokyo_vps.sh`.
+3. **Server.** Tokyo Ubuntu VPS with Tailscale up, plus a private HyperEVM RPC/WS. As root, once:
+   `sudo bash mev_bot/setup_tokyo_vps.sh --bootstrap-system` (security upgrades, Node.js pinned by SHA-256, pm2, the
+   non-root `apex` user, SSH keys only and only on the tailnet). Then as `apex`, from its own checkout:
+   `bash mev_bot/setup_tokyo_vps.sh` (locked dependencies, sealed-bytecode check, `.env` mode 600, pre-flight).
 4. **Dry run first.** With `APEX_EXECUTOR_ADDRESS` empty, start the keeper:
    `pm2 start hyperevm_ws_keeper.mjs --name apex-hyperevm-mev -- --poll-ms 1000`.
    It prices a virtual copy of the sealed contract against live state and logs what it *would* capture
-   (`state/paper/mev_bot/keeper_status.json`). Nothing is sent.
+   (`state/paper/mev_bot/keeper_status.json`). Nothing is sent. Optional failover: `APEX_HYPEREVM_RPC_URLS`.
 5. **Deploy.** `APEX_DEPLOY_ARMED=1 npm run deploy:live`. This switches big blocks on for the deployer, deploys
    (about 4.0M gas, which does not fit a 3M small block), switches big blocks off, and then verifies the runtime
-   bytecode and every role on chain.
-6. **Arm.** Add `APEX_EXECUTOR_ADDRESS` and set `APEX_MEV_LIVE_ARMED=1` in `.env`, then `pm2 restart apex-hyperevm-mev`.
+   bytecode and every role on chain. Arming refuses to start while the operator is still on big blocks.
+6. **Arm.** Add `APEX_EXECUTOR_ADDRESS` (and keep `APEX_TREASURY_ADDRESS` set) and set `APEX_MEV_LIVE_ARMED=1` in
+   `.env`, then `pm2 restart apex-hyperevm-mev`.
 7. **Stop at any time.** `touch state/paper/mev_bot/HALT` stops sending immediately. From a cold wallet, the owner
    can also `pause()` the contract on chain.

@@ -1,7 +1,8 @@
 /**
- * APEX MEV kit v2.1 — shared HyperEVM helpers: batched JSON-RPC with rate-limit retry, the verified address book,
- * pool introspection (tokens, decimals, factory round-trip, swap-callback name read from the pool's bytecode),
- * artifact loading, revert decoding, and Hyperliquid L1-action signing (for the one-time big-blocks toggle).
+ * APEX MEV kit v2.2 — shared HyperEVM helpers: batched JSON-RPC with rate-limit retry and multi-endpoint failover,
+ * Multicall3 batched reads, URL redaction for every log line, the verified address book, pool introspection (tokens,
+ * decimals, factory round-trip, swap-callback name read from the pool's bytecode), artifact loading, revert decoding,
+ * and Hyperliquid L1-action signing (for the one-time big-blocks toggle).
  * Pure Node built-ins + ethers. No keys are read here.
  */
 
@@ -127,11 +128,125 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Redaction: private RPC endpoints carry their API key in the userinfo, the query string or the path
+// (Chainstack https://host/<key>, QuickNode https://name.quiknode.pro/<token>/, Alchemy https://host/v2/<key>), and
+// ethers / fetch errors embed the request URL in err.message. Every URL in a log line keeps only scheme://host.
+// ---------------------------------------------------------------------------------------------------------------
+const URL_TOKEN = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>\\]+/gi;
+
+function redactUrlToken(tok) {
+  const i = tok.indexOf("://");
+  const scheme = tok.slice(0, i).toLowerCase();
+  let rest = tok.slice(i + 3);
+  let stripped = false;
+  const at = rest.lastIndexOf("@");                      // the LAST @: a password may itself contain @ or /
+  if (at >= 0) {
+    rest = rest.slice(at + 1);
+    stripped = true;
+  }
+  const end = rest.search(/[/?#;]/);
+  const host = end < 0 ? rest : rest.slice(0, end);
+  const tail = end < 0 ? "" : rest.slice(end);
+  if (tail && tail !== "/") stripped = true;
+  return stripped ? `${scheme}://${host}/***` : `${scheme}://${host}`;
+}
+
+/**
+ * The text with every embedded URL reduced to scheme://host (userinfo, path, query and fragment become /***).
+ * Accepts a string, an Error (its shortMessage, else its message, as ethers v6 sets them) or any value.
+ * Never throws.
+ */
+export function redactUrl(text) {
+  try {
+    if (text == null) return "";
+    let s;
+    if (typeof text === "string") s = text;
+    else if (typeof text === "object" && (typeof text.shortMessage === "string" || typeof text.message === "string")) {
+      s = text.shortMessage || text.message;
+    } else s = String(text);
+    return s.replace(URL_TOKEN, redactUrlToken);
+  } catch {
+    return "[unprintable]";
+  }
+}
+
+/** Redacted, then truncated (never the other way round: a cut URL could keep part of its key). */
+export function errText(err, max = 160) {
+  return redactUrl(err).slice(0, max);
+}
+
+/** Run fn over items with at most `limit` in flight; results keep the input order. */
+export async function mapConcurrent(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const n = Math.max(1, Math.min(Math.floor(Number(limit)) || 1, items.length));
+  await Promise.all(Array.from({ length: n }, async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  }));
+  return out;
+}
+
+/**
+ * Coalesce triggers of an async task: a trigger while the task runs queues exactly one more run, started as soon as
+ * the current one finishes (a burst of new heads during a slow scan costs one rescan, and no head is silently dropped).
+ * The task's errors go to onError; trigger() returns a promise that settles when the queue drains.
+ */
+export function createCoalescedRunner(task, { onError = () => {} } = {}) {
+  let running = null;
+  let queued = false;
+  const stats = { runs: 0, coalesced: 0 };
+  async function loop() {
+    try {
+      do {
+        queued = false;
+        stats.runs += 1;
+        try {
+          await task();
+        } catch (err) {
+          try {
+            onError(err);
+          } catch {
+            // a failing logger must not stop the loop
+          }
+        }
+      } while (queued);
+    } finally {
+      running = null;
+    }
+  }
+  function trigger() {
+    if (running) {
+      if (!queued) stats.coalesced += 1;
+      queued = true;
+      return running;
+    }
+    running = loop();
+    return running;
+  }
+  return { trigger, isRunning: () => Boolean(running), stats: () => ({ ...stats }) };
+}
+
+/** A transport-level failure (network, timeout, non-JSON body, rate limit after every retry): another endpoint may
+ * answer. A JSON-RPC error (an execution revert, a bad parameter) is a real answer and is never failed over. */
+function transportError(message, { cause = null, network = false } = {}) {
+  const e = new Error(message);
+  e.transport = true;
+  e.network = network;                                // the endpoint did not answer at all (vs a malformed answer)
+  if (cause) e.cause = cause;
+  return e;
+}
+
 /**
  * JSON-RPC client. `call(method, params)` for one request; `batch([[method, params], ...])` sends one HTTP POST
  * (falls back to sequential calls if the endpoint refuses batches). Retries rate limits (-32005 / 429) with backoff.
+ * Transport failures carry err.transport = true (see makeFailoverRpc). `url` is the endpoint; log only `redacted`.
  */
-export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-MEV/2.0" } = {}) {
+export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-MEV/2.2" } = {}) {
   let id = 1;
   let batchOk = true;
   async function post(body) {
@@ -145,23 +260,31 @@ export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-
           signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (err) {
-        if (attempt === retries) throw err;
+        if (attempt === retries) throw transportError(`RPC transport error: ${errText(err, 120)}`, { cause: err, network: true });
         await sleep(200 * (attempt + 1));
         continue;
       }
-      const text = await res.text();
+      let text;
+      try {
+        text = await res.text();
+      } catch (err) {
+        if (attempt === retries) throw transportError(`RPC body read error: ${errText(err, 120)}`, { cause: err, network: true });
+        await sleep(200 * (attempt + 1));
+        continue;
+      }
       const limited = res.status === 429 || text.includes('"code":-32005') || text.includes("rate limited");
-      if (limited && attempt < retries) {
+      if (limited) {
+        if (attempt === retries) throw transportError(`RPC ${res.status}: rate limited after ${retries + 1} attempts`, { network: true });
         await sleep(250 * 2 ** attempt);
         continue;
       }
       try {
         return JSON.parse(text);
       } catch {
-        throw new Error(`RPC ${res.status}: ${text.slice(0, 120)}`);
+        throw transportError(`RPC ${res.status}: ${redactUrl(text.slice(0, 120))}`);
       }
     }
-    throw new Error("RPC retries exhausted");
+    throw transportError("RPC retries exhausted", { network: true });
   }
   async function call(method, params = []) {
     const out = await post({ jsonrpc: "2.0", id: id++, method, params });
@@ -187,8 +310,10 @@ export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-
           });
         }
         batchOk = false;                           // endpoint answered a batch with a single object: no batching
-      } catch {
-        // transient failure: fall back to single calls for this round only
+      } catch (err) {
+        // The endpoint did not answer at all: every request fails now (fast, so a failover can move on) rather than
+        // retrying each one in turn. A malformed answer (e.g. a batch too large) falls back to single calls this round.
+        if (err?.network) return reqs.map(() => ({ ok: false, error: { message: err.message, transport: true } }));
       }
     }
     const results = [];
@@ -196,12 +321,89 @@ export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-
       try {
         results.push({ ok: true, result: await call(m, p) });
       } catch (err) {
-        results.push({ ok: false, error: { message: err.message, code: err.code, data: err.data } });
+        results.push({ ok: false, error: { message: err.message, code: err.code, data: err.data, transport: Boolean(err.transport) } });
       }
     }
     return results;
   }
-  return { call, batch, url };
+  return { call, batch, url, redacted: redactUrl(url) };
+}
+
+/**
+ * Several JSON-RPC endpoints behind one rpc interface (APEX_HYPEREVM_RPC_URLS). Requests go to the active endpoint; a
+ * transport failure moves to the next one, and the primary (the first URL) is retried first again `primaryRetryMs`
+ * after a switch. A JSON-RPC error (a revert, an invalid parameter) is an answer, not an outage: it is returned as is.
+ * Read paths only: transactions are sent through the keeper's ethers provider (see hyperevm_ws_keeper.mjs).
+ */
+export function makeFailoverRpc(urls, { onSwitch = () => {}, now = () => Date.now(), primaryRetryMs = 60_000, clientFactory = makeRpc, ...opts } = {}) {
+  const list = [...new Set((urls || []).map((u) => String(u || "").trim()).filter(Boolean))];
+  if (!list.length) throw new Error("makeFailoverRpc needs at least one URL");
+  const clients = list.map((u) => clientFactory(u, opts));
+  let active = 0;
+  let switchedAt = 0;
+  function order() {
+    const start = active !== 0 && now() - switchedAt >= primaryRetryMs ? 0 : active;
+    return clients.map((_, i) => (start + i) % clients.length);
+  }
+  function settle(idx, err) {
+    if (idx === active) return;
+    const from = active;
+    active = idx;
+    switchedAt = now();
+    try {
+      onSwitch({ from: clients[from].redacted ?? redactUrl(list[from]), to: clients[idx].redacted ?? redactUrl(list[idx]), reason: err ? errText(err, 120) : "primary back" });
+    } catch {
+      // logging only
+    }
+  }
+  async function call(method, params = []) {
+    let lastErr = null;
+    for (const idx of order()) {
+      try {
+        const r = await clients[idx].call(method, params);
+        settle(idx, lastErr);
+        return r;
+      } catch (err) {
+        if (!err?.transport) {
+          settle(idx, lastErr);
+          throw err;                                  // a real JSON-RPC answer: never retried elsewhere
+        }
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  }
+  async function batch(reqs) {
+    if (!reqs.length) return [];
+    let last = null;
+    let lastErr = null;
+    for (const idx of order()) {
+      const res = await clients[idx].batch(reqs);
+      const down = res.length > 0 && res.every((r) => !r.ok && r.error?.transport);
+      if (!down) {
+        settle(idx, lastErr);
+        return res;
+      }
+      last = res;
+      lastErr = new Error(res[0]?.error?.message || "transport");
+    }
+    return last;
+  }
+  return {
+    call, batch, urls: list, redactedUrls: clients.map((c, i) => c.redacted ?? redactUrl(list[i])),
+    get url() { return list[active]; },
+    get redacted() { return clients[active].redacted ?? redactUrl(list[active]); },
+    activeIndex: () => active,
+  };
+}
+
+/** The ordered, de-duplicated endpoint list: APEX_HYPEREVM_RPC_URLS (comma-separated), else APEX_HYPEREVM_RPC_URL,
+ * else the public endpoint. */
+export function rpcUrlsFromEnv(env = process.env) {
+  const many = String(env.APEX_HYPEREVM_RPC_URLS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const one = String(env.APEX_HYPEREVM_RPC_URL || "").trim();
+  const urls = many.length ? many : one ? [one] : [PUBLIC_RPC];
+  return [...new Set(urls)];
 }
 
 /** An rpc-compatible adapter over any EIP-1193 provider (hardhat in tests). */
@@ -220,7 +422,7 @@ export function rpcFromEip1193(provider) {
     }
     return out;
   }
-  return { call, batch, url: "eip1193" };
+  return { call, batch, url: "eip1193", redacted: "eip1193" };
 }
 
 export function ethCall(to, iface, fn, args = []) {
@@ -234,6 +436,86 @@ export function decodeResult(iface, fn, r) {
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Multicall3 batched reads (canonical address; 3,808 bytes on HyperEVM, verified 2026-11-26 and 2026-11-27)
+// ---------------------------------------------------------------------------------------------------------------
+export const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
+const MC3 = new ethers.Interface([
+  "function aggregate3((address target,bool allowFailure,bytes callData)[] calls) payable returns ((bool success,bytes returnData)[] returnData)",
+]);
+const multicallProbe = new WeakMap();
+
+/** Whether Multicall3 has code on this rpc's chain. Cached per rpc object; a failed probe is not cached. */
+export async function hasMulticall3(rpc) {
+  if (multicallProbe.has(rpc)) return multicallProbe.get(rpc);
+  try {
+    const code = await rpc.call("eth_getCode", [MULTICALL3, "latest"]);
+    const ok = typeof code === "string" && code.length > 2;
+    multicallProbe.set(rpc, ok);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read many eth_calls ([method, params] requests as ethCall() builds them) with one aggregate3 eth_call per
+ * `chunkSize` reads (chunks in parallel), each read allowed to fail on its own. Returns results aligned with `calls`,
+ * in rpc.batch's { ok, result } / { ok: false, error } shape. Without Multicall3 (a mock or a bare test chain), or
+ * when an aggregate3 call itself fails, the reads go out as plain JSON-RPC batches instead. Requests that are not a
+ * plain eth_call (another method, or one carrying state overrides) always go through rpc.batch.
+ */
+export async function readManyMulticall(rpc, calls, { chunkSize = 200, batchChunk = 40, blockTag = "latest", useMulticall = null, gas = 25_000_000 } = {}) {
+  if (!calls.length) return [];
+  const out = new Array(calls.length);
+  const viaMc = [];
+  const other = [];
+  calls.forEach((c, i) => {
+    const tx = c?.[0] === "eth_call" ? c[1]?.[0] : null;
+    (tx?.to && typeof tx.data === "string" && c[1].length <= 2 ? viaMc : other).push(i);
+  });
+  async function batchInto(idx) {
+    for (let i = 0; i < idx.length; i += batchChunk) {
+      const part = idx.slice(i, i + batchChunk);
+      let res = [];
+      try {
+        res = await rpc.batch(part.map((k) => calls[k]));
+      } catch (err) {
+        res = part.map(() => ({ ok: false, error: { message: errText(err, 120) } }));
+      }
+      part.forEach((k, j) => {
+        out[k] = res?.[j] || { ok: false, error: { message: "missing" } };
+      });
+    }
+  }
+  const useMc = viaMc.length > 1 && (useMulticall ?? (await hasMulticall3(rpc)));
+  const tasks = [];
+  if (useMc) {
+    const size = Math.max(1, Math.floor(chunkSize));
+    for (let i = 0; i < viaMc.length; i += size) {
+      const idx = viaMc.slice(i, i + size);
+      tasks.push((async () => {
+        try {
+          const data = MC3.encodeFunctionData("aggregate3", [idx.map((k) => [calls[k][1][0].to, true, calls[k][1][0].data])]);
+          const res = await rpc.call("eth_call", [{ to: MULTICALL3, data, gas: ethers.toQuantity(gas) }, blockTag]);
+          const [rows] = MC3.decodeFunctionResult("aggregate3", res);
+          if (rows.length !== idx.length) throw new Error("aggregate3 returned a different number of results");
+          rows.forEach((r, j) => {
+            out[idx[j]] = r.success ? { ok: true, result: r.returnData } : { ok: false, error: { message: "revert", data: r.returnData } };
+          });
+        } catch {
+          await batchInto(idx);                      // the multicall itself failed: plain batches for this chunk
+        }
+      })());
+    }
+  } else {
+    other.push(...viaMc);
+  }
+  tasks.push(batchInto(other));
+  await Promise.all(tasks);
+  return out;
 }
 
 /** PUSH4 constants in runtime bytecode (selectors the code may call or dispatch on). */
@@ -400,7 +682,7 @@ export function decodeRevert(iface, err) {
     }
     e = e.error || e.info?.error || e.cause;
   }
-  return { name: "NO_DATA", args: [], data: null, message: String(err?.shortMessage || err?.message || err).slice(0, 160) };
+  return { name: "NO_DATA", args: [], data: null, message: errText(err, 160) };
 }
 
 export async function fetchHlMids({ fetchImpl = fetch, timeoutMs = 4000 } = {}) {

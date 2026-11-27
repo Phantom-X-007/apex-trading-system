@@ -1,5 +1,5 @@
 /**
- * APEX MEV kit v2.1 — HyperEVM (chain 999) keeper: cross-pool flash-swap arbitrage, zero-capital HyperLend
+ * APEX MEV kit v2.2 — HyperEVM (chain 999) keeper: cross-pool flash-swap arbitrage, zero-capital HyperLend
  * liquidations and Morpho Blue liquidations (morpho_scanner.mjs) through the sealed ApexAtomicFlashExecutor v2. All
  * logic lives in keeper_engine.mjs. APEX_HYPEREVM_INDEX_RPC_URL (optional) serves the Morpho log index: an endpoint that
  * answers wide eth_getLogs ranges (rpc.hyperlend.finance serves 500k blocks) finishes the first index in minutes.
@@ -9,6 +9,12 @@
  * It broadcasts only when APEX_MEV_LIVE_ARMED=1, the executor's runtime bytecode matches the sealed artifact, the key
  * is the executor's operator, and every gate in keeper_engine.mjs passes. Telemetry: state/paper/mev_bot/ws_events.jsonl
  * (rotated) and state/paper/mev_bot/keeper_status.json. Kill switch: create state/paper/mev_bot/HALT.
+ *
+ * RPC (v2.2): APEX_HYPEREVM_RPC_URLS is a comma-separated list (else APEX_HYPEREVM_RPC_URL, else the public endpoint).
+ * Every URL must answer chain 999 at startup or it is dropped; reads fail over between the rest on transport errors.
+ * Transactions (nonce, balance, broadcast, receipt) go through the first verified URL only. New heads that arrive during
+ * a scan queue exactly one rescan (none is silently dropped). Every log line passes through redactUrl(): private
+ * endpoints keep only scheme://host.
  *
  * Usage:
  *   node mev_bot/hyperevm_ws_keeper.mjs --once
@@ -20,7 +26,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { assertLaunchLockIntact } from "./verify_launch_lock.mjs";
-import { CHAIN_ID, PUBLIC_RPC, makeRpc, loadArtifact, fetchHlMids, sleep } from "./hyperevm_common.mjs";
+import {
+  CHAIN_ID, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, sleep, redactUrl, createCoalescedRunner,
+} from "./hyperevm_common.mjs";
 import { createKeeper, loadConfig } from "./keeper_engine.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,10 +39,23 @@ try {
   // dry run works without dotenv
 }
 
-const RPC_URL = process.env.APEX_HYPEREVM_RPC_URL || PUBLIC_RPC;
+const RPC_URLS = rpcUrlsFromEnv(process.env);
 const WS_URL = process.env.APEX_HYPEREVM_WS_URL || "";
 const INDEX_RPC_URL = process.env.APEX_HYPEREVM_INDEX_RPC_URL || "";
 const STARTUP_EVENT = { mode: "DRY_RUN_WS_KEEPER", liveBroadcast: false };
+
+// Every line this process prints goes through redactUrl (RPC/WS URLs carry API keys in their path or query).
+const say = (msg) => console.log(redactUrl(String(msg)));
+const warn = (msg) => console.error(redactUrl(String(msg)));
+const errLine = (err) => redactUrl(err?.shortMessage || err?.message ? err : String(err));
+process.on("unhandledRejection", (err) => {
+  warn(`[FATAL unhandled rejection] ${errLine(err)}`);
+  process.exit(1);
+});
+process.on("uncaughtException", (err) => {
+  warn(`[FATAL uncaught exception] ${errLine(err)}`);
+  process.exit(1);
+});
 
 function operatorKey() {
   // The operator is the hot key. APEX_SEARCHER_KEY is the v1 name; APEX_DEPLOYER_KEY works because the deployer
@@ -51,6 +72,21 @@ async function mids() {
   return midsCache.value;
 }
 
+/** The URLs that answer chain 999 now (fail closed: an unreachable or wrong-chain endpoint is not used). */
+async function verifiedEndpoints(urls) {
+  const ok = [];
+  for (const u of urls) {
+    try {
+      const id = Number(BigInt(await makeRpc(u, { retries: 1, timeoutMs: 6000 }).call("eth_chainId", [])));
+      if (id === CHAIN_ID) ok.push(u);
+      else say(`[keeper v2.2] RPC ${u} is chain ${id}, not ${CHAIN_ID}: not used`);
+    } catch (err) {
+      say(`[keeper v2.2] RPC ${u} did not answer eth_chainId (${errLine(err)}): not used`);
+    }
+  }
+  return ok;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const runOnce = args.includes("--once");
@@ -62,39 +98,53 @@ async function main() {
   if (!artifact) throw new Error("missing mev_bot/artifacts/ApexAtomicFlashExecutor.json (npm run compile)");
   if (config.liveArmed) assertLaunchLockIntact({ requireArtifact: true });
 
-  const rpc = makeRpc(RPC_URL);
-  const chainId = Number(BigInt(await rpc.call("eth_chainId", [])));
-  if (chainId !== CHAIN_ID) throw new Error(`RPC is chain ${chainId}, expected ${CHAIN_ID}`);
+  const urls = await verifiedEndpoints(RPC_URLS);
+  if (!urls.length) throw new Error(`no RPC endpoint answered chain ${CHAIN_ID} (${RPC_URLS.map(redactUrl).join(", ")})`);
+  const rpc = urls.length > 1
+    ? makeFailoverRpc(urls, { retries: 1, timeoutMs: 4000, onSwitch: (s) => say(`[keeper v2.2] RPC failover ${s.from} -> ${s.to} (${s.reason})`) })
+    : makeRpc(urls[0]);
+  say(`[keeper v2.2] RPC (chain ${CHAIN_ID} verified): ${urls.join(", ")}${urls.length > 1 ? " — reads fail over in this order" : ""}`);
 
   let signer = null;
   let provider = null;
   if (config.liveArmed) {
     const key = operatorKey();
     if (!key) throw new Error("LIVE_ARMED=1 requires APEX_OPERATOR_KEY (the executor's operator hot key)");
-    provider = new ethers.JsonRpcProvider(RPC_URL, CHAIN_ID, { staticNetwork: true, cacheTimeout: -1 });
+    provider = new ethers.JsonRpcProvider(urls[0], CHAIN_ID, { staticNetwork: true, cacheTimeout: -1 });
     signer = new ethers.Wallet(key, provider);
+    say(`[keeper v2.2] transactions go through ${urls[0]} only`);
   }
 
-  const indexRpc = INDEX_RPC_URL && INDEX_RPC_URL !== RPC_URL ? makeRpc(INDEX_RPC_URL, { timeoutMs: 30_000 }) : null;
-  const keeper = createKeeper({ rpc, indexRpc, config, artifact, signer, provider, mids });
+  let indexRpc = null;
+  if (INDEX_RPC_URL && !urls.includes(INDEX_RPC_URL)) {
+    const [idx] = await verifiedEndpoints([INDEX_RPC_URL]);
+    if (idx) indexRpc = makeRpc(idx, { timeoutMs: 30_000 });
+  }
+  const keeper = createKeeper({ rpc, indexRpc, config, artifact, signer, provider, mids, log: say });
   const info = await keeper.init();
-  console.log(`[keeper v2] ${config.liveArmed ? "LIVE_ARMED" : STARTUP_EVENT.mode} executor=${info.executor}${info.virtual ? " (virtual: dry-run pricing of the sealed bytecode)" : ""} pools=${info.pools}`);
-  for (const r of info.rejected) console.log(`[keeper v2] pool refused: ${r.label} — ${r.reasons.join("; ")}`);
+  say(`[keeper v2.2] ${config.liveArmed ? "LIVE_ARMED" : STARTUP_EVENT.mode} executor=${info.executor}${info.virtual ? " (virtual: dry-run pricing of the sealed bytecode)" : ""} pools=${info.pools}`);
+  say(`[keeper v2.2] HyperLend pool check: ${info.hyperlend?.ok ? "OK (AddressesProvider.getPool() matches)" : info.hyperlend?.reason}` +
+    (info.bigBlocks ? ` | big blocks: ${info.bigBlocks.checked ? "operator on small blocks" : info.bigBlocks.reason}` : "") +
+    (info.treasuryChecked ? " | treasury matches APEX_TREASURY_ADDRESS" : ""));
+  say(`[keeper v2.2] breaker: revert gas <= $${config.maxRollingRevertGasUsd} per ${config.revertWindowS} s (HALT), ${config.maxConsecutiveReverts} reverts in a row -> ` +
+    `${config.revertCooldownS > 0 ? `${config.revertCooldownS} s pause` : "HALT"}, operator HYPE floor ${config.minOperatorHype}, head age <= ${config.maxBlockAgeS} s, lag <= ${config.maxBlockLag} blocks`);
+  for (const r of info.rejected) say(`[keeper v2] pool refused: ${r.label} — ${r.reasons.join("; ")}`);
   const ms = info.morphoScanner;
   if (ms) {
-    console.log(ms.error ? `[keeper v2.1] Morpho scanner off: ${ms.error}` : `[keeper v2.1] Morpho scanner: ${ms.markets} markets, multicall=${ms.multicall}, cursor=${ms.cursor ?? "none (indexing from the first market)"}, known=${ms.known}, oracle feeds watched=${ms.oracleWatch}`);
-    for (const d of ms.disabled || []) console.log(`[keeper v2.1] Morpho market off: ${d.label} — ${d.reason}`);
+    say(ms.error ? `[keeper v2.1] Morpho scanner off: ${ms.error}` : `[keeper v2.1] Morpho scanner: ${ms.markets} markets, multicall=${ms.multicall}, cursor=${ms.cursor ?? "none (indexing from the first market)"}, known=${ms.known}, oracle feeds watched=${ms.oracleWatch}`);
+    for (const d of ms.disabled || []) say(`[keeper v2.1] Morpho market off: ${d.label} — ${d.reason}`);
   }
 
   const report = (ev) =>
-    console.log(
+    say(
       `[#${ev.blockNumber} ${ev.gasGwei} gwei ${ev.latencyMs}ms ${ev.mode}] ` +
         `spreads=${(ev.pairSpreads || []).map((s) => `${s.pair}:${s.spreadBp}bp`).join(" ") || "-"} ` +
-        `arb=${ev.arbOpportunity ? `${ev.arbOpportunity.kind} net=$${ev.arbOpportunity.netUsd ?? "?"}` : "-"} ` +
+        `arb=${ev.arbOpportunity ? `${ev.arbOpportunity.kind} net=$${ev.arbOpportunity.netUsd ?? "?"}${ev.arbOpportunity.executable ? "" : " (not executable)"}` : "-"} ` +
         `borrowers=${ev.activeBorrowers} liq=${ev.liquidatableNow}` +
         (ev.morphoScan ? ` morpho=${ev.morphoScan.positions}pos/${ev.morphoScan.atRisk}risk/${ev.morphoLiquidatableNow}liq${ev.morphoScan.index && !ev.morphoScan.index.complete ? ` idx-behind=${ev.morphoScan.index.behind}` : ""}` : "") +
         (ev.morphoOpportunity?.netUsd != null ? ` morphoNet=$${ev.morphoOpportunity.netUsd}` : "") +
         (ev.executionResult ? ` exec=${ev.executionResult.status}` : "") +
+        ((ev.stageErrors || []).length ? ` stageErr=${ev.stageErrors.map((e) => `${e.stage}:${e.error}`).join("|")}` : "") +
         (ev.breaker !== "OK" ? ` BREAKER=${ev.breaker}` : "")
     );
 
@@ -103,19 +153,11 @@ async function main() {
     return;
   }
 
-  let scanning = false;
+  // One scan at a time; heads that arrive meanwhile coalesce into exactly one immediate rescan.
+  const runner = createCoalescedRunner(async () => report(await keeper.scanOnce()), {
+    onError: (err) => warn(`[keeper v2 scan err] ${errLine(err)}`),
+  });
   let lastHeadAt = 0;
-  const scan = async () => {
-    if (scanning) return;
-    scanning = true;
-    try {
-      report(await keeper.scanOnce());
-    } catch (err) {
-      console.error("[keeper v2 scan err]", err?.message || err);
-    } finally {
-      scanning = false;
-    }
-  };
 
   if (WS_URL && typeof WebSocket === "function") {
     const connect = (backoff = 1000) => {
@@ -123,37 +165,40 @@ async function main() {
       ws.addEventListener("open", () => {
         backoff = 1000;
         ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
-        console.log(`[keeper v2] subscribed to newHeads on ${WS_URL.replace(/\/\/[^@/]+@/, "//***@").replace(/([?&](api[-_]?key|key|token)=)[^&]+/gi, "$1***")}`);
+        say(`[keeper v2] subscribed to newHeads on ${WS_URL}`);
       });
       ws.addEventListener("message", (msg) => {
         try {
           if (JSON.parse(String(msg.data))?.params?.result?.number) {
             lastHeadAt = Date.now();
-            scan();
+            runner.trigger();
           }
         } catch {
           // ignore non-JSON frames
         }
       });
-      ws.addEventListener("close", () => setTimeout(() => connect(Math.min(15_000, backoff * 2)), backoff));
+      ws.addEventListener("close", () => {
+        say(`[keeper v2] websocket ${WS_URL} closed; reconnecting in ${backoff} ms (HTTP polling covers the gap)`);
+        setTimeout(() => connect(Math.min(15_000, backoff * 2)), backoff);
+      });
       ws.addEventListener("error", () => {});
     };
     connect();
     // Heartbeat: a silent socket must not silently stop the keeper; fall back to polling while heads are missing.
     for (;;) {
       await sleep(pollMs);
-      if (Date.now() - lastHeadAt > Math.max(5_000, pollMs * 3)) await scan();
+      if (Date.now() - lastHeadAt > Math.max(5_000, pollMs * 3)) await runner.trigger();
     }
   }
 
-  console.log(`[keeper v2] HTTP poll every ${pollMs} ms`);
+  say(`[keeper v2] HTTP poll every ${pollMs} ms`);
   for (;;) {
-    await scan();
+    await runner.trigger();
     await sleep(pollMs);
   }
 }
 
 main().catch((err) => {
-  console.error("[FATAL]", err?.message || err);
+  warn(`[FATAL] ${errLine(err)}`);
   process.exit(1);
 });
