@@ -45,7 +45,7 @@ def live(tmp_path, monkeypatch):
     t = Path("state/hl_core_exec/stack_combo/testnet")
     t.mkdir(parents=True, exist_ok=True)
     (t / "testnet_status.json").write_text(json.dumps({"ran": now.isoformat(), "status": "ok"}))
-    (t / "journal.jsonl").write_text(json.dumps({"ran": now.isoformat(), "failed": 0}) + "\n")
+    (t / "journal.jsonl").write_text(json.dumps({"ran": now.isoformat(), "failed": 0, "fills": [{"coin": "BTC", "ok": True}]}) + "\n")
     p = Path("state/fund/hl_shadow/stack_n_targets.json")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"as_of": str((now - pd.Timedelta(days=1)).date()), "capital": 0, "binance_sleeve_perps": TARGET_W,
@@ -84,6 +84,28 @@ def test_the_first_full_pass_of_a_2x_book_trades_with_no_failed_order_and_writes
     assert M._load(M.TOLD).get("failed", "") == ""                             # told.json written, nothing to tell
     r = M.one_pass(env=env, limits_only=True)
     assert r["status"] == "watched"
+
+
+def test_the_dry_run_warms_every_planned_markets_leverage_and_the_first_full_pass_then_reads_none(live, monkeypatch):
+    """Track 2 P1: at 10 leverage reads a pass, the rest counted at 1x and were held back at the margin ceiling. With the per-pass cap at
+    0, the warm-up alone reads all 12 planned openings once (the dry run), and the live pass finds them in the 12-hour cache."""
+    w, M, env, said = live
+    monkeypatch.setattr(M, "LEV_READS_PER_PASS", 0)
+    reads = []
+    real = fakehl._send
+
+    def spy(self, req, **k):
+        body = json.loads(req.body) if req.body and req.url.endswith("/info") else {}
+        if isinstance(body, dict) and body.get("type") == "activeAssetData":
+            reads.append(body["coin"])
+        return real(self, req, **k)
+    monkeypatch.setattr(fakehl.HTTPAdapter, "send", spy)
+    d = M.dry_run()
+    assert d["ok"] and d["held_back"] == [] and d["orders"] == 12 and sorted(reads) == sorted(TARGET_W)
+    assert d["leverage_reads"] == {"cached": 0, "read": 12, "failed": 0, "skipped": 0}
+    r = M.one_pass(env=env)
+    assert r["status"] == "traded" and r["failed"] == 0 and len(r["orders"]) == 12 and len(reads) == 12
+    assert len(w.nets["main"].acct(MN_ADDR).fills) == 12 and said == []
 
 
 def test_the_dry_run_takes_the_live_path_and_sends_the_same_orders_as_the_first_pass(live):

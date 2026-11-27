@@ -553,7 +553,10 @@ def test_dst5_newline_guarded_journal_and_tolerant_testnet_health(tmp_path, monk
     flines = fills_p.read_text(encoding="utf-8").splitlines()
     assert len(flines) == 2 and json.loads(flines[1])["coin"] == "BTC"
 
-    # 3. mainnet.testnet_health skips torn line and stays healthy instead of blocking for 200 passes.
+    # 3. mainnet.testnet_health skips torn line and stays healthy instead of blocking for 200 passes. The cycle line is marked as the
+    #    testnet copy's own venue: a paper venue's fills are no testnet trade (Track 2 P1, PR #259 review).
+    rec = json.loads(lines[1])
+    (state / "journal.jsonl").write_text(lines[0] + "\n" + json.dumps({**rec, "venue": "hyperliquid-testnet"}) + "\n", encoding="utf-8")
     (state / "testnet_status.json").write_text(json.dumps({"ran": NOW.isoformat(), "status": "ok"}))
     ok, why = M.testnet_health(NOW, "stack_core", root=tmp_path / "state" / "hl_core_exec")
     assert ok and "1 torn line(s) skipped" in why, (ok, why)
