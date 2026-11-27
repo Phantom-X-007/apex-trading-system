@@ -1388,19 +1388,98 @@ def test_lookup_first_never_holds_a_reduction_over_an_unresolved_opening(monkeyp
     assert [(s[2], s[5]["reduceOnly"]) for s in v.ex.sent] == [("buy", False), ("sell", True), ("sell", True)]
 
 
-def test_lookup_first_an_unreadable_record_refuses_an_opening_and_lets_a_reduction_go(monkeypatch):
-    from apex.live import reconcile as rc
+def test_lookup_first_a_sent_that_is_not_a_file_refuses_openings_and_lets_closes_go(monkeypatch):
+    """Review of #244: sent_ids and inflight.read return nothing on an OSError, so a SENT that could not be read let openings go."""
     v = lookup_venue(monkeypatch)
-
-    def torn(path):
-        raise ValueError("torn record")
-    monkeypatch.setattr(M.inflight, "pending", torn)
+    M.SENT.mkdir(parents=True)                                             # a folder where the file should be: a real OSError
     f = v.submit(btc("0xc1"))
-    assert not f.ok and f.error.startswith("unresolved order on BTC: reconcile before retry") and "unreadable" in f.error
-    monkeypatch.setattr(rc, "sent_ids", torn)
-    assert v.submit(btc("0xc2", side=-1, reduce=True)).ok
-    assert not v.submit(btc("0xc3")).ok
-    assert [s[2] for s in v.ex.sent] == ["sell"]
+    assert not f.ok and f.error.startswith("unresolved order on BTC: reconcile before retry (SENT unreadable:"), f.error
+    assert v.submit(btc("0xc2", side=-1, reduce=True)).ok                  # its record cannot be written either: a close still goes
+    assert [(s[2], s[5]["reduceOnly"]) for s in v.ex.sent] == [("sell", True)]
+
+
+def test_lookup_first_a_locked_sent_refuses_openings_and_lets_closes_go(monkeypatch):
+    v = lookup_venue(monkeypatch)
+    assert v.submit(btc("0xc3")).ok
+    read = Path.read_text
+
+    def locked(self, *a, **k):                                             # another program holds the file (Windows sharing)
+        if Path(self) == M.SENT:
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return read(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", locked)
+    f = v.submit(eth("0xc4"))
+    assert not f.ok and "SENT unreadable: PermissionError" in f.error and f.error.startswith("unresolved order on ETH")
+    assert v.submit(btc("0xc5", side=-1, reduce=True)).ok
+    assert [s[2] for s in v.ex.sent] == ["buy", "sell"]
+
+
+@pytest.mark.parametrize("damage", [
+    b'{"c": "0xdead", "t": 1, "ev": "open", "coin": "BT',                 # torn by a power cut mid-append
+    b"\x00" * 64,                                                          # a block the disk left zeroed
+    b"\xff\xfe\xfd not utf-8",                                             # bytes that are not text
+    b'{"c": "0xbeef", "t": 1, "ev": "open"}',                              # an open record with no coin
+    b'{"t": 1, "ev": "open", "coin": "ETH"}',                              # and one with no id
+    b'["c", "0xfeed"]',                                                    # JSON that is not a record
+], ids=["torn", "nul", "not-utf8", "open-no-coin", "open-no-id", "not-a-record"])
+def test_lookup_first_a_damaged_line_in_sent_refuses_every_opening_and_lets_closes_go(monkeypatch, damage):
+    """Review of #244: sent_ids and inflight.read skip a line they cannot parse, so a damaged open record hid its coin's hold."""
+    v = lookup_venue(monkeypatch)
+    assert v.submit(btc("0xc6")).ok
+    with open(M.SENT, "ab") as fh:
+        fh.write(damage)                                                   # no line end: the next append adds one first
+    assert v.submit(btc("0xc7", side=-1, reduce=True)).ok                  # a close goes, and appends after the damage
+    for o in (btc("0xc8"), eth("0xc9")):
+        f = v.submit(o)
+        assert not f.ok and f.error == f"unresolved order on {o.coin}: reconcile before retry (SENT corrupt)", f.error
+    assert v.submit(btc("0xc6")).error == M.DUPLICATE_SKIP                 # the intact lines still catch a repeat, opening
+    assert v.submit(btc("0xc7", side=-1, reduce=True)).error == M.DUPLICATE_SKIP      # or close
+    assert [s[5]["clientOrderId"] for s in v.ex.sent] == [M.order_cloid("0xc6"), M.order_cloid("0xc7")]
+
+
+def test_lookup_first_a_resting_order_is_not_an_outcome_that_clears_the_hold(monkeypatch):
+    """Review of #244: REST (open, triggered, waiting for its trigger) is in inflight.OUTCOMES, but the order is still on the book."""
+    v = lookup_venue(monkeypatch)
+    v.ex.resp = {"status": "open", "filled": 0, "average": None}           # the venue says it rests
+    f = v.submit(btc("0xr1"))
+    assert not f.ok and "unconfirmed" in f.error
+    assert M.inflight.read(M.SENT)[M.order_cloid("0xr1").lower()]["outcome"] == M.inflight.REST     # closed as REST in SENT
+    v.ex.resp = {"filled": 1.0, "average": 100000.0}
+    assert v.submit(btc("0xr2")).error.startswith("unresolved order on BTC: reconcile before retry (in flight:")
+    reconciled("0xr1", outcome="rest")                                     # reconcile finds it still resting
+    assert not v.submit(btc("0xr2")).ok
+    reconciled("0xr1", outcome="cancel")                                   # then cancelled
+    assert v.submit(btc("0xr2")).ok
+    v.ex.timeout.add("ETH")
+    assert not v.submit(eth("0xr3")).ok                                    # no answer at all, then reconcile says it rests
+    v.ex.timeout.clear()
+    reconciled("0xr3", outcome="rest")
+    assert not v.submit(eth("0xr4")).ok
+    assert M.inflight.record_close(M.SENT, M.order_cloid("0xr3"), M.inflight.FILL)    # a terminal close in SENT clears it too
+    assert v.submit(eth("0xr4")).ok
+    assert v.submit(btc("0xr5", side=-1, reduce=True)).ok                  # a close never waited on any of it
+    assert [s[5]["clientOrderId"] for s in v.ex.sent] == [M.order_cloid(c) for c in ("0xr1", "0xr2", "0xr3", "0xr4", "0xr5")]
+
+
+def test_lookup_first_legacy_id_lines_catch_repeats_and_are_not_damage(monkeypatch):
+    """SENT's plain {"c", "t"} lines from before 2026-11-20, and its {"since"} start line, have no event or coin: still ids, not damage."""
+    v = lookup_venue(monkeypatch)
+    M.record_sent(M.order_cloid("0xl1"))                                   # the old plain line, as record_sent writes it with no order
+    M.inflight.append_lines(M.SENT, [{"c": M.order_cloid("0xl2").upper(), "t": 1}])
+    assert v.submit(btc("0xl1")).error == M.DUPLICATE_SKIP
+    assert v.submit(btc("0xl2", side=-1, reduce=True)).error == M.DUPLICATE_SKIP
+    assert v.submit(btc("0xl3")).ok and v.submit(eth("0xl4")).ok           # no false "SENT corrupt"
+    assert json.loads(M.SENT.read_text(encoding="utf-8").splitlines()[0]).keys() == {"since"}
+
+
+def test_lookup_first_perp_coin_names_compare_without_case_or_suffix_and_spot_stays_apart(monkeypatch):
+    v = lookup_venue(monkeypatch)
+    now = 1
+    M.inflight.append_lines(M.SENT, [M.inflight.open_line(M.order_cloid("0xn1"), "btc/USDC:USDC", 1, 0.1, "p", now),
+                                      M.inflight.open_line(M.order_cloid("0xn2"), "HYPE/USDC", 1, 1.0, "p", now)])
+    assert v.submit(btc("0xn3")).error.startswith("unresolved order on BTC")
+    assert M.lookup_first("HYPE", M.order_cloid("0xn4"), False) == ""      # a spot buy with no answer does not hold the perp's short
+    assert M.lookup_first("HYPE/USDC", M.order_cloid("0xn4"), False).startswith("unresolved order on HYPE/USDC")
 
 
 @pytest.mark.parametrize("outcome", ["fill", "cancel", "reject", "absent"])
