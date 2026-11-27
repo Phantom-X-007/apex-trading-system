@@ -1850,6 +1850,7 @@ function intelWorkbenchHtml(srcObj, metaObj) {
     themeId: UI.themeId || "apex-ember",
     filter: UI.intelFilter || "ALL",
     deskLayout: validDeskLayout(UI.deskLayout),
+    zcTab: UI.zcTab || "all",
     isViewer: VIEWER,
     hideBalance: HIDE,
   });
@@ -4648,6 +4649,12 @@ function cmdItems() {
   out.push({ mnemonic: "SLA FAILOVER", label: "Venue SLA Health & Auto-Failover Circuit Router", hint: "SLA · FAILOVER", go: "#/risk/limits", focusSel: '[data-intel-card="venue_sla"]' });
   out.push({ mnemonic: "CREDIT EVAC", label: "Counterparty Credit Ratings, ECL & Evacuation Radar", hint: "CREDIT · EVAC", go: "#/risk/limits", focusSel: '[data-intel-card="counterparty_credit"]' });
   out.push({ mnemonic: "OPT PIN", label: "Options Greeks Book, Pin-Risk Scan & Dry-Run Hedger", hint: "OPT · PIN", go: "#/risk/limits", focusSel: '[data-intel-card="options_hedger"]' });
+  // Wave 12–16 Zero-Capital Extraction War-Room Mnemonics
+  out.push({ mnemonic: "ZEROCAP", label: "Zero-Capital Extraction War-Room (Dual-Track + 8-Chain Matrix)", hint: "ZEROCAP · $0 CAP", go: "#/risk/limits", focusSel: '[data-zero-cap-warroom="1"]' });
+  out.push({ mnemonic: "MEV", label: "HyperEVM Zero-Capital MEV Kit v2.4 & Dual-Track Launch", hint: "MEV · TRACK 1", go: "#/risk/limits", focusSel: '[data-zc-dual-track="1"]' });
+  out.push({ mnemonic: "MULTICHAIN", label: "Global Multi-Chain Expansion Venue Matrix (8 Chains · $0 Cap)", hint: "MULTICHAIN · 8 CHAINS", go: "#/risk/limits", focusSel: '[data-zc-venue-matrix="1"]' });
+  out.push({ mnemonic: "FELIX", label: "Felix CDP & Zombie Troves Direct-EOA Liquidation Sleeve", hint: "FELIX · CDP", go: "#/risk/limits", focusSel: '[data-zc-sleeve="felix"]' });
+  out.push({ mnemonic: "SUI", label: "Sui Zero-Contract PTB Engine (DeepBook V3 + LSTs + Bucket V2)", hint: "SUI · 0-CONTRACT", go: "#/risk/limits", focusSel: '[data-zc-sleeve="sui"]' });
   out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
   out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
   out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });
@@ -4788,7 +4795,11 @@ function cmdRun(x) {
   if (x.keys) { openDrawer("keys", "Keyboard shortcuts"); return; }
   if (x.money) { setMoney(x.money); if (x.paper) { UI.paper = x.paper; store.set("paper", x.paper); } scheduleRender(); return; }
   const cardMatch = x.focusSel && String(x.focusSel).match(/^\[data-intel-card="([a-z0-9_]+)"\]$/);
-  const layoutExpanded = cardMatch ? ensureCardVisibleInLayout(cardMatch[1]) : false;
+  let layoutExpanded = cardMatch ? ensureCardVisibleInLayout(cardMatch[1]) : false;
+  if (x.focusSel && /^\[data-(?:zero-cap-|zc-)/.test(String(x.focusSel)) && UI.zcTab && UI.zcTab !== "all") {
+    UI.zcTab = "all";
+    layoutExpanded = true;
+  }
   if (x.focusSel) UI.pendingFocusSel = x.focusSel;
   if (x.go) {
     if (location.hash === x.go && x.focusSel) {
@@ -5040,6 +5051,15 @@ document.addEventListener("click", (e) => {
   if (iwl) {
     setDeskLayout(iwl.dataset.intelLayout);
     render();
+    return;
+  }
+  const zct = e.target.closest("[data-zc-tab]");
+  if (zct) {
+    const tab = String(zct.dataset.zcTab || "all").toLowerCase();
+    if (["all", "venues", "sleeves"].includes(tab)) {
+      UI.zcTab = tab;
+      render();
+    }
     return;
   }
   const iwf = e.target.closest("[data-intel-filter]");
