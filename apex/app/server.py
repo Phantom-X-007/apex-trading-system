@@ -58,6 +58,15 @@ OWNER_ONLY = (
 )   # raw logs, log/doc listings, host service diagnostics, the control audit trail, the exchange's raw answer,
     # owner-only super-admin multi-tenant control plane and exchange probes: never for view-only/licensee links
 MAX_CONCURRENT_REQUESTS = 64
+# Red-team finding #2 (slowloris on the kill switch): of those 64, a request without the owner's token keeps at most 48 once its headers are
+# in, so 16 stay the owner's; a connection still sending its request line and headers holds a slot for at most PREAUTH_DEADLINE_S and is
+# cut whenever a new connection needs its slot; and when every slot is busy with real work, KILL_SWITCH_OVERFLOW more connections are let in
+# that answer nothing but the owner's risk reductions (HALT, FLATTEN, disarm). Risk reductions are never blocked (AGENTS.md).
+OWNER_RESERVED_REQUESTS = 16
+KILL_SWITCH_OVERFLOW = 4
+PREAUTH_DEADLINE_S = 5.0
+RISK_REDUCTIONS = ("mainnet.halt", "mainnet.flatten", "runner.halt", "runner.flatten")     # with value true; mainnet.disarm always
+BUSY = b"server busy"
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _CSV_PURE_NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 # What a view-only (team) link is not shown of an account the desk reads: the exchange's raw answer, every closed position at original
@@ -436,46 +445,121 @@ V2_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=
 STATIC_SUFFIXES = frozenset({".js", ".css", ".html", ".svg", ".png", ".ico", ".woff2", ".webmanifest"})
 
 
+class _Conn:
+    """One accepted connection: still before its headers (pre: may be cut), on a kill-switch overflow slot, holding a shared slot."""
+    __slots__ = ("sock", "kill", "t0", "pre", "shared")
+
+    def __init__(self, sock, kill: bool):
+        self.sock, self.kill, self.t0, self.pre, self.shared = sock, kill, time.monotonic(), True, False
+
+
+def _risk_reduction(action: str, params) -> bool:
+    """HALT / FLATTEN switched on, or mainnet disarmed: what an overflow slot answers, and nothing else."""
+    if action == "mainnet.disarm":
+        return True
+    return action in RISK_REDUCTIONS and isinstance(params, dict) and params.get("value") is True
+
+
 class App(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = sys.platform != "win32"      # on Windows it would let a second server bind the same port
 
-    def __init__(self, addr, tok: str, max_concurrent: int = MAX_CONCURRENT_REQUESTS):
+    def __init__(self, addr, tok: str, max_concurrent: int = MAX_CONCURRENT_REQUESTS, owner_reserved: int = None,
+                 kill_overflow: int = KILL_SWITCH_OVERFLOW, preauth_s: float = PREAUTH_DEADLINE_S):
         super().__init__(addr, Handler)
         self.token = tok
         self.routes = routes()
         self.port = self.server_address[1]
-        self._req_sem = threading.BoundedSemaphore(max_concurrent)
+        self._req_sem = threading.BoundedSemaphore(max_concurrent)          # every connection holds one of these (or a kill-switch one)
+        if owner_reserved is None:
+            owner_reserved = OWNER_RESERVED_REQUESTS * max_concurrent // MAX_CONCURRENT_REQUESTS
+        owner_reserved = min(max(int(owner_reserved), 0), max_concurrent - 1)
+        self._shared_sem = threading.BoundedSemaphore(max_concurrent - owner_reserved)   # ...and a request without the owner's token this too
+        self._kill_sem = threading.BoundedSemaphore(max(int(kill_overflow), 1))
+        self.preauth_s = float(preauth_s)
+        self._conns, self._conns_lock = {}, threading.Lock()                # socket -> _Conn, while its thread runs
         _ACTIVE_SERVERS.append(self)
 
+    def _evict(self, c: "_Conn"):
+        """Under the lock: cut a connection that has not finished its headers, and hand its slot back now."""
+        self._conns.pop(c.sock, None)
+        (self._kill_sem if c.kill else self._req_sem).release()
+        try:
+            c.sock.shutdown(socket.SHUT_RDWR)                                # its thread reads end-of-stream and ends
+        except OSError:
+            pass
+
     def process_request(self, request, client_address):
-        if not self._req_sem.acquire(blocking=False):
-            try:
-                request.settimeout(2)
-                request.sendall(
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Type: text/plain\r\n"
-                    b"Content-Length: 11\r\n"
-                    b"Retry-After: 2\r\n"
-                    b"Connection: close\r\n\r\n"
-                    b"server busy"
-                )
-            except OSError:
-                pass
-            finally:
-                self.shutdown_request(request)
-            return
+        kill = False
+        with self._conns_lock:
+            now = time.monotonic()
+            for c in [c for c in self._conns.values() if c.pre and now - c.t0 > self.preauth_s]:
+                self._evict(c)                                               # a slow drip past the header deadline
+            admitted = self._req_sem.acquire(blocking=False)
+            if not admitted:
+                pre = [c for c in self._conns.values() if c.pre]
+                if pre:                                                      # full: the oldest unfinished request makes room
+                    self._evict(min(pre, key=lambda c: (c.kill, c.t0)))
+                admitted = self._req_sem.acquire(blocking=False)
+            if not admitted:
+                admitted = kill = self._kill_sem.acquire(blocking=False)
+            if admitted:
+                self._conns[request] = _Conn(request, kill)
+        if not admitted:
+            return self._busy(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._req_sem.release()
+            self._release(request)
             raise
+
+    def _busy(self, request):
+        try:
+            request.settimeout(2)
+            request.sendall(
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 11\r\n"
+                b"Retry-After: 2\r\n"
+                b"Connection: close\r\n\r\n" + BUSY
+            )
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def after_headers(self, sock, owner: bool, kill_ok: bool) -> str:
+        """The request's headers are in: 'ok', 'kill' (an overflow slot: only a risk reduction may pass), 'busy' or 'gone' (cut)."""
+        with self._conns_lock:
+            c = self._conns.get(sock)
+            if c is None:
+                return "gone"
+            c.pre = False                                                    # from here it is never cut
+            if c.kill:
+                return "kill" if kill_ok else "busy"
+            if owner or c.shared:
+                return "ok"
+            c.shared = self._shared_sem.acquire(blocking=False)
+            return "ok" if c.shared else "busy"
+
+    def _release(self, request):
+        with self._conns_lock:
+            c = self._conns.pop(request, None)
+            if c is None:                                                    # cut: its slot was handed back then
+                return
+            (self._kill_sem if c.kill else self._req_sem).release()
+            if c.shared:
+                self._shared_sem.release()
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._req_sem.release()
+            self._release(request)
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], OSError):                       # a cut or vanished client is not an error
+            super().handle_error(request, client_address)
 
     def server_close(self):
         try:
@@ -489,10 +573,51 @@ class Handler(BaseHTTPRequestHandler):
     server: App
     server_version = "APEX-CC/" + VERSION
     timeout = 15
+    _kill_only = False                                        # on a kill-switch overflow slot: /api/control answers risk reductions only
 
     # ------------------------------------------------------------------ plumbing
     def log_message(self, fmt, *args):
         pass
+
+    def setup(self):
+        super().setup()
+        pre = getattr(self.server, "preauth_s", None)
+        if pre:                                               # until the headers are in, every read waits at most this (finding #2)
+            self.connection.settimeout(pre)
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if not hasattr(self.server, "after_headers"):
+            return True
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        owner = any(self._ok(t) for t in (self.headers.get("X-APEX-Token", ""), self._cookie_token(), (q.get("t") or [""])[0]))
+        kill_ok = owner and self.command == "POST" and urllib.parse.urlparse(self.path).path == "/api/control"
+        slot = self.server.after_headers(self.connection, owner, kill_ok)
+        self.close_connection = self.close_connection or slot != "ok"
+        if slot == "gone":                                    # cut while its headers came in
+            return False
+        self.connection.settimeout(self.timeout)
+        if slot == "busy":
+            self._drain()
+            self._send(503, BUSY, "text/plain", {"Retry-After": "2"})
+            return False
+        self._kill_only = slot == "kill"
+        return True
+
+    def _drain(self):
+        """Read what body came (for at most about a second): answering over an unread body makes Windows abort the connection."""
+        try:
+            n = min(max(int(self.headers.get("Content-Length", "0")), 0), 65536)
+            end = time.monotonic() + 1.0
+            self.connection.settimeout(0.5)
+            while n > 0 and time.monotonic() < end:
+                b = self.rfile.read1(n)
+                if not b:
+                    break
+                n -= len(b)
+        except (OSError, ValueError):
+            pass
 
     def _send(self, code: int, body: bytes, ctype: str, extra: dict = None, cache: str = "no-store"):
         if len(body) > 1024 and ctype.split(";")[0] in ("text/javascript", "text/css", "text/html", "application/json", "image/svg+xml") \
@@ -534,8 +659,14 @@ class Handler(BaseHTTPRequestHandler):
         return R.role(tok, self.server.token)
 
     def _who(self) -> str:
-        login = self.headers.get("Tailscale-User-Login")         # set by tailscale serve: which tailnet member is asking
-        return f"{self.client_address[0]} {login}" if login else self.client_address[0]
+        """The audit's client. tailscale serve sets Tailscale-User-Login (which tailnet member is asking) on what it proxies, and that
+        reaches us under the tailnet name; a direct call to 127.0.0.1 or localhost did not come through it, so the header there is only
+        a claim and is audited as unverified (red-team finding #7). Kept to plain characters, so it cannot write a fake audit line."""
+        ip = self.client_address[0]
+        login = re.sub(r"[^\w.@+-]", "?", (self.headers.get("Tailscale-User-Login") or "").strip())[:120]
+        if not login:
+            return ip
+        return f"{ip} {login}" if (self._host_ok() and not self._local()) else f"{ip} unverified:{login}"
 
     def _cookie_token(self) -> str:
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -592,6 +723,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, LOCKED.encode(), "text/html; charset=utf-8")
             want_classic = (q.get("classic") or [""])[0] == "1"
             is_v2 = not want_classic
+            if role != "owner" and self._ok(self._cookie_token()):
+                # Red-team finding #6: a team link opened in the owner's browser (one sent mid-drawdown) never replaces the owner's
+                # session, which would leave HALT/FLATTEN refused. The owner sees that link's read-only view as the investor preview.
+                C.audit({"action": "viewer_link.owner_session_kept", "ok": True, "client": self._who()})
+                loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
+                return self._send(303, b"", "text/plain", {"Location": loc + ("&" if "?" in loc else "?") + "preview=investor"})
             want_preview = role == "owner" and self._view_as_viewer_requested(q)
             eff_role = "viewer" if want_preview else role
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
@@ -805,6 +942,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"ok": False, "error": "bad json"})
         if url.path == "/api/control":
             params = body.get("params")                      # anything but an object is refused there with 400 and an audit line
+            if self._kill_only and not _risk_reduction(str(body.get("action", "")), params):
+                return self._json(503, {"ok": False, "error": "server busy: only HALT, FLATTEN and disarm get through right now"})
             res = C.execute(str(body.get("action", "")), {} if params is None else params, client=self._who())
             return self._json(200 if res.get("ok") else 400, res)
         if url.path == "/api/pods/control":                  # Wave 23: owner-only independent pod pause/resume, allocation scaling & internal gate toggle (PAPER_SHADOW_ONLY)

@@ -223,3 +223,194 @@ def test_pods_control_works_for_the_owner_and_audits(server, root, fake_pods):
     assert code == 400 and json.loads(out) == {"ok": False, "error": "unknown stack"}
     tail = [e for e in C.audit_tail(10) if e.get("action") == "pod.control"]
     assert [e.get("ok") for e in tail] == [False, True]                    # newest first: the refused BAD, then the S1 halt
+
+
+# ------------------------------------------------------------------------------------------------ red-team #2: the kill switch under a slowloris
+import socket as _socket
+import threading as _threading
+import time as _time
+
+HALT = {"action": "runner.halt", "params": {"target": "paper", "value": True}}
+FLATTEN = {"action": "runner.flatten", "params": {"target": "paper", "value": True, "confirm": "FLATTEN paper"}}
+OWNER_POST = {"X-APEX-Token": TOKEN, "Content-Type": "application/json"}
+
+
+def _wait(pred, s=5.0):
+    end = _time.monotonic() + s
+    while _time.monotonic() < end:
+        if pred():
+            return True
+        _time.sleep(0.01)
+    return pred()
+
+
+def _open(srv, head: bytes, n: int):
+    socks = []
+    for _ in range(n):
+        s = _socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        s.sendall(head)
+        socks.append(s)
+    return socks
+
+
+def _cut(s, wait: float = 0.5) -> bool:
+    """The server closed this connection (end of stream or reset), rather than keeping it waiting."""
+    try:
+        s.settimeout(wait)
+        return s.recv(4096) == b""
+    except TimeoutError:
+        return False
+    except OSError:
+        return True
+
+
+def test_owner_halt_and_flatten_get_through_when_every_slot_is_held_by_unfinished_headers(server):
+    n = S.MAX_CONCURRENT_REQUESTS + S.KILL_SWITCH_OVERFLOW
+    drip = _open(server, b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Slow: " % server.port, n)   # never ends its headers
+    try:
+        extra = S.KILL_SWITCH_OVERFLOW
+        assert _wait(lambda: _cut(drip[extra - 1], 0.05))                 # more than the slots: the oldest unfinished ones were cut
+        assert all(_cut(s) for s in drip[:extra]) and not any(_cut(s, 0.05) for s in drip[extra:extra + 4])
+        assert len(server._conns) == S.MAX_CONCURRENT_REQUESTS and all(c.pre for c in server._conns.values())
+        assert not server._req_sem.acquire(blocking=False)               # really full, every slot on unfinished headers
+        code, out, _ = _req(server, "/api/control", "POST", HALT, OWNER_POST)
+        assert code == 200 and json.loads(out)["ok"] and (D.EXEC / "paper" / "HALT").exists()
+        code, out, _ = _req(server, "/api/control", "POST", FLATTEN, OWNER_POST)
+        assert code == 200 and json.loads(out)["ok"] and (D.EXEC / "paper" / "FLATTEN").exists()
+        assert _cut(drip[extra])                                        # the owner's request cut the next oldest to get in
+    finally:
+        for s in drip:
+            s.close()
+
+
+def test_a_header_drip_past_the_deadline_loses_its_slot(root):
+    srv = S.App(("127.0.0.1", 0), TOKEN, max_concurrent=2, owner_reserved=1, kill_overflow=1, preauth_s=0.2)
+    th = _threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    drip = _open(srv, b"GET / HTTP/1.1\r\n", 1)
+    try:
+        assert _wait(lambda: len(srv._conns) == 1)
+        _time.sleep(0.3)
+        assert _req(srv, "/api/ping")[0] == 200                         # the next connection reaps the stale one
+        assert _cut(drip[0]) and _wait(lambda: len(srv._conns) == 0)
+    finally:
+        drip[0].close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_non_owners_never_take_the_owner_slots_and_the_overflow_answers_risk_reductions_only(root, phones):
+    _, _, vtok = phones
+    srv = S.App(("127.0.0.1", 0), TOKEN, max_concurrent=4, owner_reserved=2, kill_overflow=1)
+    release = _threading.Event()
+    srv.routes["/api/_slow_test"] = lambda _q: (release.wait(timeout=10), {"ok": True})[1]
+    th = _threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    held = lambda: sum(1 for c in list(srv._conns.values()) if not c.pre)
+    # two requests without the owner's token, headers in, body never sent: they hold both shared slots
+    body_drip = _open(srv, b"POST /api/control HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n"
+                           b"Content-Length: 100\r\n\r\n" % srv.port, 2)
+    slow = []
+    def r(k, *a, **kw):                                                  # each answer's slot is back before the next connects
+        assert _wait(lambda: len(srv._conns) == k)
+        return _req(srv, *a, **kw)
+    try:
+        assert _wait(lambda: held() == 2)
+        code, body, _ = r(2, "/api/testnet", headers={"X-APEX-Token": vtok})
+        assert code == 503 and S.BUSY in body                            # a team link may not use an owner slot
+        assert r(2, "/api/ping")[0] == 503
+        assert r(2, "/api/ping", headers={"X-APEX-Token": TOKEN})[0] == 200                       # the owner's are free
+        assert r(2, "/api/testnet", headers={"Cookie": f"{S.COOKIE}={TOKEN}", "X-APEX-Token": TOKEN})[0] == 200
+        assert _wait(lambda: len(srv._conns) == 2)
+        for _ in range(2):                                               # the owner's own slow pages take the reserved two
+            t = _threading.Thread(target=lambda: _req(srv, "/api/_slow_test", headers={"X-APEX-Token": TOKEN}), daemon=True)
+            t.start()
+            slow.append(t)
+        assert _wait(lambda: held() == 4)
+        assert r(4, "/api/ping", headers={"X-APEX-Token": TOKEN})[0] == 503                       # overflow: not a risk reduction
+        unhalt = {"action": "runner.halt", "params": {"target": "paper", "value": False}}
+        code, out, _ = r(4, "/api/control", "POST", unhalt, OWNER_POST)
+        assert code == 503 and json.loads(out)["ok"] is False
+        assert r(4, "/api/control", "POST", HALT, {"X-APEX-Token": vtok, "Content-Type": "application/json"})[0] == 503
+        assert not (D.EXEC / "paper" / "HALT").exists()                  # nothing a team link or a busy server did changed anything
+        code, out, _ = r(4, "/api/control", "POST", HALT, OWNER_POST)
+        assert code == 200 and json.loads(out)["ok"] and (D.EXEC / "paper" / "HALT").exists()
+        code, out, _ = r(4, "/api/control", "POST", FLATTEN, OWNER_POST)
+        assert code == 200 and json.loads(out)["ok"] and (D.EXEC / "paper" / "FLATTEN").exists()
+    finally:
+        release.set()
+        for s in body_drip:
+            s.close()
+        for t in slow:
+            t.join(timeout=5)
+        srv.shutdown()
+        srv.server_close()
+    assert _wait(lambda: not srv._conns)                                 # every slot came back
+    for sem, n in ((srv._req_sem, 4), (srv._shared_sem, 2), (srv._kill_sem, 1)):
+        assert all(sem.acquire(blocking=False) for _ in range(n)) and not sem.acquire(blocking=False)
+
+
+def test_risk_reduction_names_only_switching_halt_flatten_on_or_disarming():
+    assert S._risk_reduction("mainnet.disarm", {})
+    for a in S.RISK_REDUCTIONS:
+        assert S._risk_reduction(a, {"value": True})
+        assert not S._risk_reduction(a, {"value": False}) and not S._risk_reduction(a, {"value": "true"})
+    assert not S._risk_reduction("mainnet.arm", {"value": True}) and not S._risk_reduction("runner.halt", [True])
+
+
+# ------------------------------------------------------------------------------------------------ red-team #6: a team link keeps the owner's session
+def test_a_team_link_opened_in_the_owners_browser_keeps_the_owner_cookie(server, phones):
+    _, _, vtok = phones
+    owner_ck = {"Cookie": f"{S.COOKIE}={TOKEN}"}
+    for path, where in (("/?t=", "/?preview=investor"), ("/v2/?t=", "/v2/?preview=investor"),
+                        ("/?classic=1&t=", "/?classic=1&preview=investor")):
+        code, _, h = _req(server, path + vtok, headers=owner_ck)
+        assert code == 303 and h.get("Set-Cookie") is None and h["Location"] == where
+    code, body, _ = _req(server, "/?preview=investor", headers=owner_ck)       # the read-only view of that link, the owner's cookie kept
+    assert code == 200 and b"viewer" in body
+    code, out, _ = _req(server, "/api/control", "POST", HALT, {**owner_ck, **OWNER_POST})
+    assert code == 200 and json.loads(out)["ok"]                                # the kill switch still works in that browser
+    assert any(e.get("action") == "viewer_link.owner_session_kept" for e in C.audit_tail(50))
+    code, _, h = _req(server, "/?t=" + vtok)                                     # a fresh browser still takes the team link
+    assert code == 303 and h["Set-Cookie"].startswith(f"{S.COOKIE}={vtok};")
+    code, _, h = _req(server, "/?t=" + vtok, headers={"Cookie": f"{S.COOKIE}=stale" + "x" * 36})
+    assert code == 303 and h["Set-Cookie"].startswith(f"{S.COOKIE}={vtok};")      # a dead cookie is no owner session
+    code, _, h = _req(server, "/?t=" + TOKEN, headers={"Cookie": f"{S.COOKIE}={vtok}"})
+    assert code == 303 and h["Set-Cookie"].startswith(f"{S.COOKIE}={TOKEN};")     # the owner's link still replaces a team cookie
+
+
+def test_team_links_stay_view_only_after_the_hardening(server, phones):
+    _, _, vtok = phones
+    vh = {"X-APEX-Token": vtok, "Cookie": f"{S.COOKIE}={vtok}"}
+    for path in S.OWNER_ONLY:
+        assert _req(server, path, headers=vh)[0] == 403, path
+    for body in (HALT, FLATTEN, {"action": "mainnet.disarm", "params": {}}):
+        assert _req(server, "/api/control", "POST", body, {**vh, "Content-Type": "application/json"})[0] == 403
+    assert not (D.EXEC / "paper" / "HALT").exists() and not (D.EXEC / "paper" / "FLATTEN").exists()
+
+
+# ------------------------------------------------------------------------------------------------ red-team #7: Tailscale-User-Login is a claim on loopback
+def _handler(host: str, login: str):
+    h = S.Handler.__new__(S.Handler)
+    h.client_address = ("127.0.0.1", 50000)
+    h.server = types.SimpleNamespace(port=8765)
+    h.headers = {"Host": host, "Tailscale-User-Login": login}
+    return h
+
+
+def test_who_trusts_the_tailscale_login_only_under_the_tailnet_name(monkeypatch):
+    monkeypatch.setattr(S.R, "hosts", lambda: ["apex-pc.tailtest.ts.net"])
+    assert _handler("apex-pc.tailtest.ts.net", "boss@example.com")._who() == "127.0.0.1 boss@example.com"
+    assert _handler("127.0.0.1:8765", "boss@example.com")._who() == "127.0.0.1 unverified:boss@example.com"
+    assert _handler("localhost:8765", "boss@example.com")._who() == "127.0.0.1 unverified:boss@example.com"
+    assert _handler("evil.example", "boss@example.com")._who() == "127.0.0.1 unverified:boss@example.com"
+    forged = _handler("127.0.0.1:8765", 'x"}\n{"action":"mainnet.arm","ok":true')._who()
+    assert "\n" not in forged and '"' not in forged and forged.startswith("127.0.0.1 unverified:")
+    assert _handler("127.0.0.1:8765", "")._who() == "127.0.0.1"
+
+
+def test_a_spoofed_tailscale_login_on_a_direct_call_is_audited_as_unverified(server):
+    code, _, _ = _req(server, "/api/control", "POST", HALT, {**OWNER_POST, "Tailscale-User-Login": "ceo@corp.example"})
+    assert code == 200
+    e = next(e for e in C.audit_tail(20) if e.get("action") == "runner.halt")
+    assert e["client"] == "127.0.0.1 unverified:ceo@corp.example"
