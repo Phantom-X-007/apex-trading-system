@@ -66,6 +66,45 @@ def test_hedge_gap_is_reported(tmp_path):
     assert "hedge gap" in _problems(tmp_path, gap=0.05)
 
 
+def test_hedge_gap_suppressed_when_hedge_sleeve_is_false(tmp_path):
+    """Unhedged books (e.g. stack_core, hedge=False) record hedge_sleeve=False and must not emit a false hedge gap alert."""
+    d_paper = tmp_path / "paper_case"
+    d_paper.mkdir()
+    kw = setup(d_paper, gap=0.05)
+    p = d_paper / "ex" / "paper" / "last_run.json"
+    rec = json.loads(p.read_text())
+    rec["hedge_sleeve"] = False
+    p.write_text(json.dumps(rec))
+    assert not any("hedge gap" in b for b in check(**kw, commit_gb=30.0)[1])
+
+    _, bad = _stack(tmp_path / "stack_case", {"hedge_gap": -0.05, "hedge_sleeve": False, "margin_use": 0.4})
+    assert not any("hedge gap" in b for b in bad)
+
+
+def test_hedge_gap_reported_when_hedge_sleeve_is_true(tmp_path):
+    d_paper = tmp_path / "paper_case"
+    d_paper.mkdir()
+    kw = setup(d_paper, gap=0.05)
+    p = d_paper / "ex" / "paper" / "last_run.json"
+    rec = json.loads(p.read_text())
+    rec["hedge_sleeve"] = True
+    p.write_text(json.dumps(rec))
+    bad_paper = check(**kw, commit_gb=30.0)[1]
+    assert any("paper hedge gap +5.00% of equity" in b for b in bad_paper)
+
+    _, bad_stack = _stack(tmp_path / "stack_case", {"hedge_gap": -0.05, "hedge_sleeve": True, "margin_use": 0.4})
+    assert any("stack_lab hedge gap -5.00% of equity" in b for b in bad_stack)
+
+
+def test_hedge_gap_reported_for_legacy_record_without_hedge_sleeve(tmp_path):
+    """Legacy last_run.json records without hedge_sleeve (or with null) keep the existing hedge gap warning."""
+    _, bad_missing = _stack(tmp_path / "missing_key", {"hedge_gap": 0.05, "margin_use": 0.4})
+    assert any("stack_lab hedge gap +5.00% of equity" in b for b in bad_missing)
+
+    _, bad_none = _stack(tmp_path / "none_val", {"hedge_gap": 0.05, "hedge_sleeve": None, "margin_use": 0.4})
+    assert any("stack_lab hedge gap +5.00% of equity" in b for b in bad_none)
+
+
 def test_stopped_recorder_is_reported(tmp_path):
     assert "recorder has stopped" in _problems(tmp_path, tape_age_s=3600)
 
