@@ -169,7 +169,7 @@ def test_the_book_is_sized_on_the_cap_and_orders_need_arming_and_margin_room(mon
     assert v.submit(Order("BTC", -1, 0.001, True, 100000.0, "0x2")).ok      # a reduction goes regardless
     bad = M.MainnetVenue(FakeEx(resp={"filled": None, "average": None}), ADDR, 5000.0, fake_post())
     monkeypatch.setattr(bad, "real_account", lambda: (1000.0, {}, 0.1))
-    f = bad.submit(o)
+    f = bad.submit(Order("BTC", 1, 0.001, False, 100000.0, "0x3"))       # a new id: 0x1 went above and is never sent again
     assert not f.ok and "unconfirmed" in f.error
     M.HALT.write_text("x")
     assert not v.submit(o).ok
@@ -185,18 +185,21 @@ def test_the_margin_reading_is_shared_for_a_few_seconds_and_can_only_run_high(mo
     v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, fake_post(equity=1000.0))
     reads = []
     monkeypatch.setattr(v, "real_account", lambda: reads.append(1) or (1000.0, {}, 0.30))
-    o = Order("BTC", 1, 0.002, False, 100000.0, "0x1")               # $200 on $1,000: counted as 20 % of equity until the next reading
-    assert v.submit(o).ok and len(reads) == 1 and v._use == pytest.approx(0.50)
-    assert v.submit(o).ok and len(reads) == 1 and v._use == pytest.approx(0.70)       # no second read inside the window
+    ids = iter(range(100, 200))
+
+    def o():                                                          # $200 on $1,000: counted as 20 % of equity until the next reading;
+        return Order("BTC", 1, 0.002, False, 100000.0, f"0x{next(ids)}")     # a new id each, as an id is only ever sent once
+    assert v.submit(o()).ok and len(reads) == 1 and v._use == pytest.approx(0.50)
+    assert v.submit(o()).ok and len(reads) == 1 and v._use == pytest.approx(0.70)       # no second read inside the window
     assert v.submit(Order("BTC", -1, 0.001, True, 100000.0, "0x2")).ok and v._use == pytest.approx(0.70)   # a reduction adds nothing
-    assert v.submit(o).ok and v._use == pytest.approx(0.90)
-    f = v.submit(o)
+    assert v.submit(o()).ok and v._use == pytest.approx(0.90)
+    f = v.submit(o())
     assert not f.ok and "margin" in f.error and len(reads) == 1      # the running figure passed 80 %: refused without waiting for a read
     clock[0] += M.MARGIN_TTL_S                                        # the window over: the exchange's own figure again
-    assert v.submit(o).ok and len(reads) == 2 and v._use == pytest.approx(0.50)
+    assert v.submit(o()).ok and len(reads) == 2 and v._use == pytest.approx(0.50)
     monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, float("nan")))
     clock[0] += M.MARGIN_TTL_S
-    assert not v.submit(o).ok                                         # an unreadable figure refuses, as before
+    assert not v.submit(o()).ok                                         # an unreadable figure refuses, as before
 
 
 def test_a_pass_does_nothing_unarmed_and_disarms_itself_when_readiness_fails(monkeypatch):
@@ -315,7 +318,9 @@ def test_builder_markets_open_only_under_a_unified_account_in_cross_margin_and_s
     for passing in (ccxt.RateLimitExceeded("429 Too Many Requests"), ccxt.RequestTimeout("timed out"), ccxt.NetworkError("connection reset"),
                     ccxt.ExchangeError("HTTP 502 Bad Gateway"), ValueError("bad precision"), OSError("socket")):
         flaky = M.MainnetVenue(BuilderEx(fail=passing), ADDR, 5000.0, post, {"xyz:CL"})
-        assert not flaky.submit(Order("xyz:CL", 1, 2.0, False, 60.0, "0x5")).ok and not M.BUILDER_OFF.exists(), passing
+        cid = f"0x5{type(passing).__name__}"
+        assert not flaky.submit(Order("xyz:CL", 1, 2.0, False, 60.0, cid)).ok and not M.BUILDER_OFF.exists(), passing
+        reconciled(cid)                              # its record stays open; the next opening in xyz:CL waits for reconcile's answer
     assert len(said) == 1
     bad.submit(Order("xyz:CL", 1, 2.0, False, 60.0, "0x6"))
     assert M.BUILDER_OFF.exists()
@@ -1301,3 +1306,259 @@ def test_opus_r5_partial_account_read_unread_builder_dex_keeps_close_only_retry_
     assert "close_only_retry" in res
     assert "disarmed_after_flatten" not in res
     assert M.armed() is not None and M.armed()["cap_usd"] == 5_000.0
+
+
+# ------------------------------------------------------------------------------------------------ lookup first, never blindly resend
+class TwoEx(FakeEx):
+    """BTC and ETH perps. timeout: coins whose orders time out after the exchange may have taken them (nothing established)."""
+
+    def __init__(self, **k):
+        super().__init__(**k)
+        self.markets = {f"{c}/USDC:USDC": {"swap": True, "quote": "USDC", "base": c} for c in ("BTC", "ETH")}
+        self.timeout = set()
+
+    def create_order(self, sym, *a, **k):
+        self.sent.append((sym,) + a)
+        if sym.split("/")[0] in self.timeout:
+            raise TimeoutError("reply lost after acceptance")
+        return self.resp
+
+
+def reconciled(*ids, outcome="fill"):
+    """What reconcile.mainnet_readiness leaves once the venue has answered for in-flight records: their outcome in reconcile.json's
+    "resolved", beside SENT (it never writes SENT itself)."""
+    p = M.SENT.parent / "reconcile.json"
+    d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    d.setdefault("resolved", {}).update({M.order_cloid(c).lower(): {"outcome": outcome, "t": 0} for c in ids})
+    p.write_text(json.dumps(d), encoding="utf-8")
+
+
+def lookup_venue(monkeypatch):
+    M._save(M.ARMED, {"at": "now"})
+    monkeypatch.setattr(M, "sent_price", lambda ex, sym, mid, side, slippage=None: mid)
+    monkeypatch.setattr(M, "MARGIN_TTL_S", 0.0)
+    v = M.MainnetVenue(TwoEx(), ADDR, 5000.0, fake_post(mids={"BTC": "100000", "ETH": "4000"}))
+    monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, 0.1))
+    return v
+
+
+def btc(cid, side=1, reduce=False):
+    return Order("BTC", side, 0.001, reduce, 100000.0, cid)
+
+
+def eth(cid, side=1, reduce=False):
+    return Order("ETH", side, 0.01, reduce, 4000.0, cid)
+
+
+def sent_ids():
+    from apex.live.reconcile import sent_ids as ids
+    return ids(M.SENT)
+
+
+def test_lookup_first_an_opening_that_timed_out_holds_new_openings_in_its_coin_until_reconciled(monkeypatch):
+    """Audit P1 (go-live, 2026-11-27): a timed-out opening left its record open, and the next pass (an hour later, a limit pass, a
+    CYCLE_ID_SUFFIX id) sent a second opening in the same coin under a new id while the first was still unknown."""
+    v = lookup_venue(monkeypatch)
+    v.ex.timeout.add("BTC")
+    f = v.submit(btc("0xa1"))
+    assert not f.ok and "TimeoutError" in f.error and len(v.ex.sent) == 1
+    assert [r["c"] for r in M.inflight.pending(M.SENT)] == [M.order_cloid("0xa1").lower()]     # the timeout left it open
+    v.ex.timeout.clear()
+    for cid in ("0xa2", "0xa3"):
+        f = v.submit(btc(cid))
+        assert not f.ok and f.error.startswith("unresolved order on BTC: reconcile before retry"), f.error
+        assert M.order_cloid(cid).lower() not in sent_ids()                 # refused before its record: never counted as sent
+    assert len(v.ex.sent) == 1
+    reconciled("0xa1", outcome="fill")                                     # the next readiness found its fill
+    assert v.submit(btc("0xa4")).ok and len(v.ex.sent) == 2
+    assert v.submit(btc("0xa2")).ok and len(v.ex.sent) == 3                # an id refused at lookup was never sent: it may go now
+
+
+def test_lookup_first_never_holds_a_reduction_over_an_unresolved_opening(monkeypatch):
+    """AGENTS.md: risk reductions are never blocked. A close, a trip's or a FLATTEN's under HALT, goes in a coin with an unknown opening."""
+    v = lookup_venue(monkeypatch)
+    v.ex.timeout.add("BTC")
+    assert not v.submit(btc("0xb1")).ok
+    v.ex.timeout.clear()
+    assert v.submit(btc("0xb2", side=-1, reduce=True)).ok
+    M.HALT.write_text("x")
+    v.exit_slippage = "0.05"                                               # a FLATTEN's closes (stack_exec.flatten_now)
+    assert v.submit(btc("0xb3", side=-1, reduce=True)).ok
+    assert not v.submit(btc("0xb4")).ok                                    # HALT still refuses an opening
+    assert [(s[2], s[5]["reduceOnly"]) for s in v.ex.sent] == [("buy", False), ("sell", True), ("sell", True)]
+
+
+def test_lookup_first_a_sent_that_is_not_a_file_refuses_openings_and_lets_closes_go(monkeypatch):
+    """Review of #244: sent_ids and inflight.read return nothing on an OSError, so a SENT that could not be read let openings go."""
+    v = lookup_venue(monkeypatch)
+    M.SENT.mkdir(parents=True)                                             # a folder where the file should be: a real OSError
+    f = v.submit(btc("0xc1"))
+    assert not f.ok and f.error.startswith("unresolved order on BTC: reconcile before retry (SENT unreadable:"), f.error
+    assert v.submit(btc("0xc2", side=-1, reduce=True)).ok                  # its record cannot be written either: a close still goes
+    assert [(s[2], s[5]["reduceOnly"]) for s in v.ex.sent] == [("sell", True)]
+
+
+def test_lookup_first_a_locked_sent_refuses_openings_and_lets_closes_go(monkeypatch):
+    v = lookup_venue(monkeypatch)
+    assert v.submit(btc("0xc3")).ok
+    read = Path.read_text
+
+    def locked(self, *a, **k):                                             # another program holds the file (Windows sharing)
+        if Path(self) == M.SENT:
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return read(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", locked)
+    f = v.submit(eth("0xc4"))
+    assert not f.ok and "SENT unreadable: PermissionError" in f.error and f.error.startswith("unresolved order on ETH")
+    assert v.submit(btc("0xc5", side=-1, reduce=True)).ok
+    assert [s[2] for s in v.ex.sent] == ["buy", "sell"]
+
+
+@pytest.mark.parametrize("damage", [
+    b'{"c": "0xdead", "t": 1, "ev": "open", "coin": "BT',                 # torn by a power cut mid-append
+    b"\x00" * 64,                                                          # a block the disk left zeroed
+    b"\xff\xfe\xfd not utf-8",                                             # bytes that are not text
+    b'{"c": "0xbeef", "t": 1, "ev": "open"}',                              # an open record with no coin
+    b'{"t": 1, "ev": "open", "coin": "ETH"}',                              # and one with no id
+    b'["c", "0xfeed"]',                                                    # JSON that is not a record
+], ids=["torn", "nul", "not-utf8", "open-no-coin", "open-no-id", "not-a-record"])
+def test_lookup_first_a_damaged_line_in_sent_refuses_every_opening_and_lets_closes_go(monkeypatch, damage):
+    """Review of #244: sent_ids and inflight.read skip a line they cannot parse, so a damaged open record hid its coin's hold."""
+    v = lookup_venue(monkeypatch)
+    assert v.submit(btc("0xc6")).ok
+    with open(M.SENT, "ab") as fh:
+        fh.write(damage)                                                   # no line end: the next append adds one first
+    assert v.submit(btc("0xc7", side=-1, reduce=True)).ok                  # a close goes, and appends after the damage
+    for o in (btc("0xc8"), eth("0xc9")):
+        f = v.submit(o)
+        assert not f.ok and f.error == f"unresolved order on {o.coin}: reconcile before retry (SENT corrupt)", f.error
+    assert v.submit(btc("0xc6")).error == M.DUPLICATE_SKIP                 # the intact lines still catch a repeat, opening
+    assert v.submit(btc("0xc7", side=-1, reduce=True)).error == M.DUPLICATE_SKIP      # or close
+    assert [s[5]["clientOrderId"] for s in v.ex.sent] == [M.order_cloid("0xc6"), M.order_cloid("0xc7")]
+
+
+def test_lookup_first_a_resting_order_is_not_an_outcome_that_clears_the_hold(monkeypatch):
+    """Review of #244: REST (open, triggered, waiting for its trigger) is in inflight.OUTCOMES, but the order is still on the book."""
+    v = lookup_venue(monkeypatch)
+    v.ex.resp = {"status": "open", "filled": 0, "average": None}           # the venue says it rests
+    f = v.submit(btc("0xr1"))
+    assert not f.ok and "unconfirmed" in f.error
+    assert M.inflight.read(M.SENT)[M.order_cloid("0xr1").lower()]["outcome"] == M.inflight.REST     # closed as REST in SENT
+    v.ex.resp = {"filled": 1.0, "average": 100000.0}
+    assert v.submit(btc("0xr2")).error.startswith("unresolved order on BTC: reconcile before retry (in flight:")
+    reconciled("0xr1", outcome="rest")                                     # reconcile finds it still resting
+    assert not v.submit(btc("0xr2")).ok
+    reconciled("0xr1", outcome="cancel")                                   # then cancelled
+    assert v.submit(btc("0xr2")).ok
+    v.ex.timeout.add("ETH")
+    assert not v.submit(eth("0xr3")).ok                                    # no answer at all, then reconcile says it rests
+    v.ex.timeout.clear()
+    reconciled("0xr3", outcome="rest")
+    assert not v.submit(eth("0xr4")).ok
+    assert M.inflight.record_close(M.SENT, M.order_cloid("0xr3"), M.inflight.FILL)    # a terminal close in SENT clears it too
+    assert v.submit(eth("0xr4")).ok
+    assert v.submit(btc("0xr5", side=-1, reduce=True)).ok                  # a close never waited on any of it
+    assert [s[5]["clientOrderId"] for s in v.ex.sent] == [M.order_cloid(c) for c in ("0xr1", "0xr2", "0xr3", "0xr4", "0xr5")]
+
+
+def test_lookup_first_legacy_id_lines_catch_repeats_and_are_not_damage(monkeypatch):
+    """SENT's plain {"c", "t"} lines from before 2026-11-20, and its {"since"} start line, have no event or coin: still ids, not damage."""
+    v = lookup_venue(monkeypatch)
+    M.record_sent(M.order_cloid("0xl1"))                                   # the old plain line, as record_sent writes it with no order
+    M.inflight.append_lines(M.SENT, [{"c": M.order_cloid("0xl2").upper(), "t": 1}])
+    assert v.submit(btc("0xl1")).error == M.DUPLICATE_SKIP
+    assert v.submit(btc("0xl2", side=-1, reduce=True)).error == M.DUPLICATE_SKIP
+    assert v.submit(btc("0xl3")).ok and v.submit(eth("0xl4")).ok           # no false "SENT corrupt"
+    assert json.loads(M.SENT.read_text(encoding="utf-8").splitlines()[0]).keys() == {"since"}
+
+
+def test_lookup_first_perp_coin_names_compare_without_case_or_suffix_and_spot_stays_apart(monkeypatch):
+    v = lookup_venue(monkeypatch)
+    now = 1
+    M.inflight.append_lines(M.SENT, [M.inflight.open_line(M.order_cloid("0xn1"), "btc/USDC:USDC", 1, 0.1, "p", now),
+                                      M.inflight.open_line(M.order_cloid("0xn2"), "HYPE/USDC", 1, 1.0, "p", now)])
+    assert v.submit(btc("0xn3")).error.startswith("unresolved order on BTC")
+    assert M.lookup_first("HYPE", M.order_cloid("0xn4"), False) == ""      # a spot buy with no answer does not hold the perp's short
+    assert M.lookup_first("HYPE/USDC", M.order_cloid("0xn4"), False).startswith("unresolved order on HYPE/USDC")
+
+
+@pytest.mark.parametrize("outcome", ["fill", "cancel", "reject", "absent"])
+def test_lookup_first_an_outcome_from_reconcile_or_a_close_in_sent_lets_the_coin_open_again(monkeypatch, outcome):
+    v = lookup_venue(monkeypatch)
+    v.ex.timeout.add("BTC")
+    assert not v.submit(btc("0xd1")).ok and not v.submit(btc("0xd2")).ok
+    v.ex.timeout.clear()
+    p = M.SENT.parent / "reconcile.json"
+    p.write_text('{"resolved": {', encoding="utf-8")                       # torn: nothing counts as resolved by it
+    assert not v.submit(btc("0xd3")).ok
+    p.write_text(json.dumps({"resolved": {M.order_cloid("0xd1").lower(): {"outcome": "recent"}}}), encoding="utf-8")
+    assert not v.submit(btc("0xd3")).ok                                    # not an outcome: still unknown
+    reconciled("0xd1", outcome=outcome)
+    assert v.submit(btc("0xd3")).ok and len(v.ex.sent) == 2
+    v.ex.timeout.add("BTC")
+    assert not v.submit(btc("0xd4")).ok
+    assert M.inflight.record_close(M.SENT, M.order_cloid("0xd4"), outcome)  # closed in SENT itself (the answer, a later close)
+    v.ex.timeout.clear()
+    assert v.submit(btc("0xd5")).ok and len(v.ex.sent) == 4
+
+
+def test_lookup_first_the_same_id_goes_to_the_exchange_once_opening_or_close(monkeypatch):
+    v = lookup_venue(monkeypatch)
+    assert v.submit(btc("0xe1")).ok
+    f = v.submit(btc("0xe1"))
+    assert not f.ok and f.error == M.DUPLICATE_SKIP
+    assert v.submit(btc("0xe2", side=-1, reduce=True)).ok
+    assert v.submit(btc("0xe2", side=-1, reduce=True)).error == M.DUPLICATE_SKIP
+    v.ex.timeout.add("BTC")
+    assert not v.submit(btc("0xe3", side=-1, reduce=True)).ok              # a close with no answer: its id is not sent again either
+    assert v.submit(btc("0xe3", side=-1, reduce=True)).error == M.DUPLICATE_SKIP
+    v.ex.timeout.clear()
+    again = lookup_venue(monkeypatch)                                       # the 5-minute retry or a restart reads the same SENT
+    assert again.submit(btc("0xe1")).error == M.DUPLICATE_SKIP and again.ex.sent == []
+    upper = M.order_cloid("0xe4").upper()                                  # a line written in capitals: the same id
+    M.inflight.append_lines(M.SENT, [{"c": upper, "t": 1}])
+    assert v.submit(btc("0xe4")).error == M.DUPLICATE_SKIP
+    assert [s[5]["clientOrderId"] for s in v.ex.sent] == [M.order_cloid(c) for c in ("0xe1", "0xe2", "0xe3")]
+
+
+def test_lookup_first_holds_only_the_coin_with_the_unresolved_order(monkeypatch):
+    v = lookup_venue(monkeypatch)
+    v.ex.timeout |= {"BTC", "ETH"}
+    assert not v.submit(btc("0xf1")).ok and not v.submit(eth("0xf2")).ok
+    v.ex.timeout.clear()
+    reconciled("0xf1", outcome="fill")                                     # BTC answered for, ETH not yet
+    assert v.submit(btc("0xf3")).ok
+    f = v.submit(eth("0xf4"))
+    assert not f.ok and f.error.startswith("unresolved order on ETH: reconcile before retry")
+    assert v.submit(eth("0xf5", side=-1, reduce=True)).ok                  # its close still goes
+    assert [s[0].split("/")[0] for s in v.ex.sent] == ["BTC", "ETH", "BTC", "ETH"]
+
+
+def test_lookup_first_the_readiness_reconcile_is_what_clears_the_hold(monkeypatch):
+    """End to end on the real reader: the next readiness asks the venue about the open record by its id and keeps the answer in
+    reconcile.json; the opening it held then goes."""
+    from apex.live import reconcile as rc
+    v = lookup_venue(monkeypatch)
+    v.ex.timeout.add("BTC")
+    assert not v.submit(btc("0x01")).ok
+    v.ex.timeout.clear()
+    cid = M.order_cloid("0x01").lower()
+    t = int(M.inflight.pending(M.SENT)[0]["t"])
+    asked = []
+
+    def post(url, json=None, timeout=None):
+        kind = json["type"]
+        if kind == "orderStatus":
+            asked.append(json["oid"])
+            return Resp({"status": "order", "order": {"status": "filled", "order": {"oid": 7, "cloid": cid}}})
+        if kind in ("userFillsByTime", "frontendOpenOrders"):
+            return Resp([])
+        if kind == "meta":
+            return Resp({"universe": []})
+        raise AssertionError(kind)
+    rc.mainnet_readiness(ADDR, post, {"BTC": 0.001}, now_ms=t + int(1000 * (rc.GRACE_S + 60)))
+    rep = json.loads((M.STATE / rc.FILE).read_text(encoding="utf-8"))
+    assert asked == [cid] and rep["resolved"][cid]["outcome"] == "fill", rep.get("findings")
+    assert not v.submit(btc("0x01")).ok                                    # its own id still never goes again
+    assert v.submit(btc("0x02")).ok and len(v.ex.sent) == 2
+    assert M.inflight.pending(M.SENT)[0]["c"] == cid                         # SENT is the loop's alone: reconcile never wrote it

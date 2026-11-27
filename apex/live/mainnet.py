@@ -1661,6 +1661,10 @@ class MainnetVenue(Venue):
             band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))
             if band:
                 return Fill(o.coin, False, error=band)
+            cid = order_cloid(o.cloid)
+            held = "" if self.dry else lookup_first(o.coin, cid, o.reduce_only)
+            if held:                                 # lookup first: never sent twice, and no new opening over one nothing has answered for
+                return Fill(o.coin, False, error=held)
             if not o.reduce_only and sw.MARGIN_INCLUDE_ORDER:
                 self.margin_use()
             if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
@@ -1672,7 +1676,6 @@ class MainnetVenue(Venue):
                     return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {self._use:.0%} + order {float(add_margin):.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
                                                     "not sent, tried again at the next full pass")
                 self._use_d, self._use = next_use, float(next_use)
-            cid = order_cloid(o.cloid)
             try:
                 if not self.dry:                     # before it goes: a fill under it is never taken for another loop's, and the line is its
                     record_sent(cid, order={"coin": o.coin, "side": o.side, "qty": amount, "pass": getattr(self, "pass_id", None)})
@@ -1702,6 +1705,79 @@ class MainnetVenue(Venue):
 
 
 TRANSIENT_WORDS = inflight.TRANSIENT_WORDS
+DUPLICATE_SKIP = "duplicate cloid in SENT: reconcile before retry"
+# Outcomes after which an order can trade no more. inflight.REST is not one: a resting order may still fill.
+_TERMINAL_OUTCOMES = frozenset({inflight.FILL, inflight.REJECT, inflight.CANCEL, inflight.UNSENT, inflight.ABSENT})
+
+
+def _coin_key(coin) -> str:
+    """A perp coin as SENT and the planner name it, compared without case or ccxt's perp suffix. A spot pair (HYPE/USDC) stays its own."""
+    c = str(coin or "").strip()
+    if c.upper().endswith("/USDC:USDC"):
+        c = c[:-len("/USDC:USDC")]
+    return c.upper()
+
+
+def lookup_first(coin: str, cid: str, reduce_only: bool, sent: Optional[Path] = None) -> str:
+    """Lookup first, never blindly resend: why an order must not go ("" when it may), from one read of SENT itself (not sent_ids or
+    inflight.read, which skip what they cannot read) and, only when needed, the reconcile.json beside it. Nothing is sent or written.
+    An id already in SENT never goes again, opening or close: the venue may hold its fill. A new opening is refused while its coin has
+    an order with no terminal outcome (none, or REST: still on the book) in SENT or in reconcile.json's "resolved" (reconcile never
+    writes SENT): an opening that timed out is not followed by a second one under a new id (the next hour, a limit pass, a
+    CYCLE_ID_SUFFIX id) until reconcile has said what became of it. A SENT that cannot be read, or with a line that does not parse (a
+    torn write, NUL bytes, an open line with no id or coin), refuses every opening: a record it hid could be the coin's. A reduction is
+    never held by another order's record or by a damaged file: a trip's or a FLATTEN's close under a new id always goes."""
+    from .reconcile import FILE
+    path = SENT if sent is None else Path(sent)
+    hold = f"unresolved order on {coin}: reconcile before retry"
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:                        # nothing sent from this machine yet
+        return ""
+    except OSError as e:                             # locked by another program, not a file: an opening waits, a close goes
+        return "" if reduce_only else f"{hold} (SENT unreadable: {type(e).__name__})"
+    ids, recs, corrupt = set(), {}, "�" in text     # bytes that are not UTF-8: some line is damaged
+    for ln in text.splitlines():
+        if not ln.strip():
+            continue
+        try:
+            j = json.loads(ln)
+        except (ValueError, RecursionError):
+            corrupt = True
+            continue
+        if not isinstance(j, dict):
+            corrupt = True
+            continue
+        c, ev = str(j.get("c") or "").strip().lower(), j.get("ev")
+        if ev == inflight.OPEN and (not c or not str(j.get("coin") or "").strip()):
+            corrupt = True
+            continue
+        if c:                                        # every id, the plain {"c", "t"} lines from before 2026-11-20 too
+            ids.add(c)
+        if ev == inflight.OPEN:                      # sent again under the same id: open again, as inflight.read
+            recs[c] = [_coin_key(j["coin"]), None]
+        elif ev == inflight.CLOSE and c in recs:
+            recs[c][1] = j.get("outcome")
+    if str(cid).strip().lower() in ids:
+        return DUPLICATE_SKIP
+    if reduce_only:
+        return ""
+    if corrupt:
+        return f"{hold} (SENT corrupt)"
+    live = [c for c, (k, out) in recs.items() if k == _coin_key(coin) and out not in _TERMINAL_OUTCOMES]
+    if not live:
+        return ""
+    try:
+        rep = json.loads((path.parent / FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):                    # no report yet, or a torn one: nothing counts as resolved by it
+        rep = {}
+    done = rep.get("resolved") if isinstance(rep, dict) else None
+    done = done if isinstance(done, dict) else {}
+    for c in live:
+        v = done.get(c)
+        if not (isinstance(v, dict) and v.get("outcome") in _TERMINAL_OUTCOMES):
+            return f"{hold} (in flight: {c})"
+    return ""
 
 
 def record_sent(cid: str, now_ms: Optional[int] = None, order: Optional[Mapping] = None) -> None:
