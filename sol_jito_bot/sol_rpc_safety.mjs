@@ -1,0 +1,1029 @@
+/**
+ * APEX Wave 19-A — Standalone Solana Jito Read-Only RPC Safety, URL/Secret Redaction,
+ * Disarmed Guard (SOL_JITO_LIVE_ARMED=0), Drift Protocol Blocklist, Exact BigInt Math,
+ * HALT Kill-Switch & Atomic Persisted Rolling-Failure Breaker.
+ *
+ * Pure Lane A standalone module:
+ *   - ZERO external runtime dependencies (Node 22 ESM built-ins + global fetch ONLY).
+ *   - STRICTLY DISARMED: SOL_JITO_LIVE_ARMED must be "0" (or unset -> disarmed); any other
+ *     value exits non-zero / throws LiveArmViolationError BEFORE any network I/O.
+ *   - STRICT READ-ONLY SOLANA JSON-RPC ALLOWLIST: ONLY getSlot, getBlockHeight,
+ *     getLatestBlockhash, getAccountInfo, getMultipleAccounts, getRecentPrioritizationFees,
+ *     simulateTransaction are permitted. sendTransaction / sendBundle throw ReadOnlyRpcError
+ *     BEFORE any network I/O.
+ *   - EXPLICIT PROTOCOL BLOCKLIST: Drift (drift / drift_v2 / program ID, $285M exploit)
+ *     is strictly excluded fail-closed across all scanners and planners.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export const REPO_ROOT = path.resolve(__dirname, "..");
+export const DEFAULT_STATE_DIR = path.join(REPO_ROOT, "state", "paper", "sol_jito_bot");
+export const DEFAULT_HALT_FILE = path.join(DEFAULT_STATE_DIR, "HALT");
+
+export const LIVE_BROADCAST_CAPABLE = false;
+export const ENV_LIVE_ARMED_KEY = "SOL_JITO_LIVE_ARMED";
+
+// -----------------------------------------------------------------------------
+// Exact Solana & Fixed-Point BigInt Constants
+// -----------------------------------------------------------------------------
+
+export const LAMPORTS_PER_SOL = 1_000_000_000n;
+export const MICRO_LAMPORTS_PER_LAMPORT = 1_000_000n;
+export const USD_MICROS = 1_000_000n;
+export const BPS = 10_000n;
+export const RATE_SCALE = 1_000_000_000n; // 1e9 (9-decimal SOL / LST rate precision)
+
+export const SOL_BASE_SIGNATURE_FEE_LAMPORTS = 5_000n;
+export const SOL_MAX_TX_COMPUTE_UNITS = 1_400_000n;
+export const DEFAULT_MAX_SLOT_LAG = 10n;
+
+const SIGNED_INT_STR_RE = /^[+-]?\d{1,78}$/;
+
+// -----------------------------------------------------------------------------
+// Typed Fail-Closed Safety Errors
+// -----------------------------------------------------------------------------
+
+export class LiveArmViolationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "LiveArmViolationError";
+    this.code = "LIVE_ARM_FORBIDDEN";
+  }
+}
+
+export class ReadOnlyRpcError extends Error {
+  constructor(method) {
+    super(
+      `Solana RPC method blocked by strict read-only allowlist: ${String(method ?? "<empty>").slice(0, 64)}`,
+    );
+    this.name = "ReadOnlyRpcError";
+    this.code = "READ_ONLY_RPC_VIOLATION";
+    this.method = String(method ?? "");
+  }
+}
+
+export class BlockedProtocolError extends Error {
+  constructor(protocol, context = "venue") {
+    super(
+      `Protocol explicitly blocked by APEX safety policy (Drift $285M exploit exclusion) in ${context}: ${String(protocol ?? "<empty>").slice(0, 64)}`,
+    );
+    this.name = "BlockedProtocolError";
+    this.code = "BLOCKED_PROTOCOL_DRIFT";
+    this.protocol = String(protocol ?? "");
+    this.context = String(context ?? "venue");
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Disarmed Mode Enforcement (SOL_JITO_LIVE_ARMED=0)
+// -----------------------------------------------------------------------------
+
+/**
+ * Strictly enforces Pure Lane A disarmed posture:
+ *   - If `SOL_JITO_LIVE_ARMED` is unset (`undefined`), defaults to disarmed ("0") unless
+ *     `requireExplicitZero` is true.
+ *   - Any set value strictly `!== "0"` (including `"1"`, `"true"`, `""`, `"0 "`, etc.)
+ *     throws `LiveArmViolationError` immediately before any network I/O.
+ */
+export function enforceDisarmedMode(env = process.env, { requireExplicitZero = false } = {}) {
+  if (env == null || typeof env !== "object") {
+    throw new LiveArmViolationError(
+      `Environment object missing; cannot verify ${ENV_LIVE_ARMED_KEY}=0`,
+    );
+  }
+  const raw = env[ENV_LIVE_ARMED_KEY];
+  if (raw === undefined) {
+    if (requireExplicitZero) {
+      throw new LiveArmViolationError(`${ENV_LIVE_ARMED_KEY} must be explicitly set to "0"`);
+    }
+    return {
+      armed: false,
+      value: "0",
+      mode: "DISARMED_DRY_RUN_ONLY",
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    };
+  }
+  if (raw !== "0") {
+    throw new LiveArmViolationError(
+      `${ENV_LIVE_ARMED_KEY} must be "0" in Pure Lane A dry-run mode (fail-closed exit before network I/O)`,
+    );
+  }
+  return {
+    armed: false,
+    value: "0",
+    mode: "DISARMED_DRY_RUN_ONLY",
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Strict Read-Only Solana JSON-RPC Allowlist
+// -----------------------------------------------------------------------------
+
+export const READ_ONLY_SOL_RPC_METHODS = Object.freeze(
+  new Set([
+    "getSlot",
+    "getBlockHeight",
+    "getLatestBlockhash",
+    "getAccountInfo",
+    "getMultipleAccounts",
+    "getRecentPrioritizationFees",
+    "simulateTransaction",
+  ]),
+);
+
+/** Throws ReadOnlyRpcError BEFORE any network I/O if method is not in the 7-method read-only allowlist. */
+export function assertReadOnlyRpcMethod(method) {
+  if (typeof method !== "string" || !READ_ONLY_SOL_RPC_METHODS.has(method)) {
+    throw new ReadOnlyRpcError(method);
+  }
+  return method;
+}
+
+// -----------------------------------------------------------------------------
+// Explicit Protocol Blocklist (Drift $285M Exploit — Non-Negotiable Fail-Closed)
+// -----------------------------------------------------------------------------
+
+export const DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH";
+
+export const BLOCKED_PROTOCOL_IDS = Object.freeze(
+  new Set([
+    "drift",
+    "drift_v2",
+    "driftv2",
+    "drift-v2",
+    "drift_protocol",
+    "drift-protocol",
+    "drift_lend",
+    "drift_perp",
+    "drift_spot",
+    DRIFT_PROGRAM_ID.toLowerCase(),
+  ]),
+);
+
+/**
+ * Returns true if the candidate venue/protocol/program identifier matches Drift.
+ * Fails closed on any variant containing "drift" or the Drift mainnet program ID.
+ */
+export function isBlockedProtocol(value) {
+  if (value == null) return false;
+  const raw = String(value).trim();
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+  if (BLOCKED_PROTOCOL_IDS.has(lower)) return true;
+  if (lower.includes(DRIFT_PROGRAM_ID.toLowerCase())) return true;
+  // Catch drift_v2, drift-amm, driftLend, etc. without false positives on unrelated IDs.
+  if (/(?:^|[^a-z0-9])drift(?:[^a-z0-9]|v\d|lend|perp|spot|amm|vault|protocol|$)/i.test(lower)) {
+    return true;
+  }
+  if (lower.startsWith("drift")) return true;
+  return false;
+}
+
+/** Throws BlockedProtocolError immediately if any supplied identifier touches Drift. */
+export function assertProtocolAllowed(value, context = "venue") {
+  if (isBlockedProtocol(value)) {
+    throw new BlockedProtocolError(value, context);
+  }
+  return value;
+}
+
+// -----------------------------------------------------------------------------
+// URL & Secret-Token Redaction (Never Throws)
+// -----------------------------------------------------------------------------
+
+const URL_TOKEN_RE = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>\\]+/gi;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const CREDENTIAL_KV_RE =
+  /(\b(?:api[-_]?key|apikey|(?:access[-_]?)?token|auth(?:orization)?|x[-_]jito[-_]auth|jito[-_]uuid|secret|password|private[-_]?key|mnemonic|seed[-_]?phrase)\s*[:=]\s*)(?!Bearer\s+\*\*\*)(?:"[^"]*"|'[^']*'|[^\s&#,;]+)/gi;
+const HEX64_RE = /\b0x[0-9a-fA-F]{64}\b/g;
+const SK_TOKEN_RE = /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g;
+const KEYPAIR_ARRAY_RE = /\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]/g;
+const SAFE_HOST_RE = /^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?$/;
+
+function redactCoreUrl(tok) {
+  const i = tok.indexOf("://");
+  const scheme = tok.slice(0, i).toLowerCase();
+  const rest = tok.slice(i + 3);
+  const end = rest.search(/[/?#;]/);
+  let authority = end < 0 ? rest : rest.slice(0, end);
+  const tail = end < 0 ? "" : rest.slice(end);
+  let stripped = Boolean(tail && tail !== "/");
+  const at = authority.lastIndexOf("@");
+  let ambiguous = false;
+  if (at >= 0) {
+    authority = authority.slice(at + 1);
+    stripped = true;
+    ambiguous = tail.split(/[?#]/)[0].includes("@");
+  }
+  const host = !ambiguous && SAFE_HOST_RE.test(authority) ? authority : "***";
+  if (host === "***") stripped = true;
+  return stripped ? `${scheme}://${host}/***` : `${scheme}://${host}`;
+}
+
+function redactUrlToken(token) {
+  const trailing = token.match(/[)\]}>,.!]+$/)?.[0] ?? "";
+  const tok = trailing ? token.slice(0, -trailing.length) : token;
+  if (trailing && /[/?#;]/.test(tok.slice(tok.indexOf("://") + 3))) {
+    return redactCoreUrl(token);
+  }
+  return redactCoreUrl(tok) + trailing;
+}
+
+/**
+ * Scrubs embedded URLs (Helius ?api-key=..., Triton/QuickNode path tokens, user:pass@host),
+ * Bearer tokens, Jito auth headers, key/secret/token KV pairs, 0x64 hex keys, sk- tokens,
+ * and 64-byte Solana JSON keypair arrays. Never throws.
+ */
+export function redactUrl(input) {
+  try {
+    if (input == null) return "";
+    let s;
+    if (typeof input === "string") {
+      s = input;
+    } else if (
+      typeof input === "object" &&
+      (typeof input.shortMessage === "string" || typeof input.message === "string")
+    ) {
+      s = input.shortMessage || input.message;
+    } else {
+      s = String(input);
+    }
+    return s
+      .replace(URL_TOKEN_RE, redactUrlToken)
+      .replace(BEARER_RE, "Bearer ***")
+      .replace(CREDENTIAL_KV_RE, "$1***")
+      .replace(HEX64_RE, "0x***")
+      .replace(SK_TOKEN_RE, "sk-***")
+      .replace(KEYPAIR_ARRAY_RE, "[***KEYPAIR_REDACTED***]");
+  } catch {
+    return "[unprintable]";
+  }
+}
+
+/** Redacts BEFORE slicing so truncated URLs/tokens can never leak trailing credentials. */
+export function errText(err, max = 220) {
+  return redactUrl(err).slice(0, max);
+}
+
+export function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// -----------------------------------------------------------------------------
+// Exact Fixed-Point BigInt Arithmetic & Slot Freshness Helpers
+// -----------------------------------------------------------------------------
+
+export function mulDivDown(a, b, d) {
+  if (typeof a !== "bigint" || typeof b !== "bigint" || typeof d !== "bigint") {
+    throw new TypeError("mulDivDown requires BigInt arguments");
+  }
+  if (a < 0n || b < 0n || d <= 0n) {
+    throw new RangeError("mulDivDown requires a >= 0, b >= 0, d > 0");
+  }
+  return (a * b) / d;
+}
+
+export function mulDivUp(a, b, d) {
+  if (typeof a !== "bigint" || typeof b !== "bigint" || typeof d !== "bigint") {
+    throw new TypeError("mulDivUp requires BigInt arguments");
+  }
+  if (a < 0n || b < 0n || d <= 0n) {
+    throw new RangeError("mulDivUp requires a >= 0, b >= 0, d > 0");
+  }
+  const prod = a * b;
+  if (prod === 0n) return 0n;
+  return (prod + d - 1n) / d;
+}
+
+export function minBigInt(...values) {
+  if (!values.length) throw new RangeError("minBigInt requires at least one argument");
+  let best = values[0];
+  if (typeof best !== "bigint") throw new TypeError("minBigInt requires BigInt arguments");
+  for (let i = 1; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v !== "bigint") throw new TypeError("minBigInt requires BigInt arguments");
+    if (v < best) best = v;
+  }
+  return best;
+}
+
+export function maxBigInt(...values) {
+  if (!values.length) throw new RangeError("maxBigInt requires at least one argument");
+  let best = values[0];
+  if (typeof best !== "bigint") throw new TypeError("maxBigInt requires BigInt arguments");
+  for (let i = 1; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v !== "bigint") throw new TypeError("maxBigInt requires BigInt arguments");
+    if (v > best) best = v;
+  }
+  return best;
+}
+
+/**
+ * Strictly parse an integer into BigInt (accepts BigInt, safe integer Number, or integer string).
+ * Fails closed on booleans, null, undefined, NaN, Infinity, floats, or out-of-range values.
+ */
+export function toStrictBigInt(value, label = "value", { min = null, max = null } = {}) {
+  let out;
+  if (typeof value === "bigint") {
+    out = value;
+  } else if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new RangeError(`${label} must be a safe integer, got ${value}`);
+    }
+    out = BigInt(value);
+  } else if (typeof value === "string") {
+    const s = value.trim();
+    if (!s || !SIGNED_INT_STR_RE.test(s)) {
+      throw new RangeError(`${label} is not a valid integer string: ${redactUrl(s).slice(0, 64)}`);
+    }
+    out = BigInt(s);
+  } else {
+    throw new TypeError(
+      `${label} must be BigInt, safe integer, or integer string (got ${typeof value})`,
+    );
+  }
+  if (min !== null && out < min) {
+    throw new RangeError(`${label} (${out}) must be >= ${min}`);
+  }
+  if (max !== null && out > max) {
+    throw new RangeError(`${label} (${out}) must be <= ${max}`);
+  }
+  return out;
+}
+
+export function formatBigIntDecimal(value, decimals = 9, maxFrac = 6) {
+  if (typeof value !== "bigint") throw new TypeError("formatBigIntDecimal requires BigInt");
+  const neg = value < 0n;
+  const abs = neg ? -value : value;
+  const scale = 10n ** BigInt(decimals);
+  const intPart = abs / scale;
+  if (decimals === 0 || maxFrac === 0) {
+    return `${neg && intPart > 0n ? "-" : ""}${intPart.toString()}`;
+  }
+  const fracRaw = (abs % scale).toString().padStart(decimals, "0");
+  const clipped = fracRaw.slice(0, Math.min(decimals, maxFrac)).replace(/0+$/, "");
+  if (!clipped) {
+    return `${neg && intPart > 0n ? "-" : ""}${intPart.toString()}`;
+  }
+  return `${neg ? "-" : ""}${intPart.toString()}.${clipped}`;
+}
+
+export function formatLamportsAsSol(lamports, maxFrac = 9) {
+  return formatBigIntDecimal(lamports, 9, maxFrac);
+}
+
+export function formatUsdMicros(usdMicros, maxFrac = 4) {
+  return formatBigIntDecimal(usdMicros, 6, maxFrac);
+}
+
+/** Exact conversion: USD-micros -> lamports (rounded DOWN for revenue conservatism). */
+export function usdMicrosToLamportsDown(usdMicros, solPriceUsdMicros) {
+  const usd = toStrictBigInt(usdMicros, "usdMicros", { min: 0n });
+  const px = toStrictBigInt(solPriceUsdMicros, "solPriceUsdMicros", { min: 1n });
+  return mulDivDown(usd, LAMPORTS_PER_SOL, px);
+}
+
+/** Exact conversion: USD-micros -> lamports (rounded UP for cost conservatism). */
+export function usdMicrosToLamportsUp(usdMicros, solPriceUsdMicros) {
+  const usd = toStrictBigInt(usdMicros, "usdMicros", { min: 0n });
+  const px = toStrictBigInt(solPriceUsdMicros, "solPriceUsdMicros", { min: 1n });
+  return mulDivUp(usd, LAMPORTS_PER_SOL, px);
+}
+
+/** Exact conversion: lamports -> USD-micros (rounded DOWN for profit reporting). */
+export function lamportsToUsdMicrosDown(lamports, solPriceUsdMicros) {
+  const lam = toStrictBigInt(lamports, "lamports", { min: 0n });
+  const px = toStrictBigInt(solPriceUsdMicros, "solPriceUsdMicros", { min: 1n });
+  return mulDivDown(lam, px, LAMPORTS_PER_SOL);
+}
+
+/**
+ * Exact BigInt slot-age freshness check. Fails closed on missing, negative, future-skewed,
+ * or stale (`currentSlot - dataSlot > maxSlotLag`) slots.
+ */
+export function checkSlotFreshness({
+  dataSlot,
+  currentSlot,
+  maxSlotLag = DEFAULT_MAX_SLOT_LAG,
+  label = "dataSlot",
+}) {
+  let dSlot;
+  let cSlot;
+  let maxLag;
+  try {
+    dSlot = toStrictBigInt(dataSlot, label, { min: 1n });
+    cSlot = toStrictBigInt(currentSlot, "currentSlot", { min: 1n });
+    maxLag = toStrictBigInt(maxSlotLag, "maxSlotLag", { min: 0n });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "INVALID_SLOT_INPUT",
+      detail: errText(err, 160),
+      slotLag: null,
+    };
+  }
+  if (dSlot > cSlot) {
+    return {
+      ok: false,
+      reason: "FUTURE_SLOT_SKEW",
+      detail: `${label} (${dSlot}) exceeds currentSlot (${cSlot})`,
+      slotLag: dSlot - cSlot,
+    };
+  }
+  const slotLag = cSlot - dSlot;
+  if (slotLag > maxLag) {
+    return {
+      ok: false,
+      reason: "STALE_SLOT",
+      detail: `${label} lag ${slotLag} slots exceeds maxSlotLag ${maxLag}`,
+      slotLag,
+    };
+  }
+  return {
+    ok: true,
+    reason: "OK",
+    slotLag,
+    dataSlot: dSlot,
+    currentSlot: cSlot,
+    maxSlotLag: maxLag,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// JSON Serialization (BigInt-Safe), Atomic Durable I/O & Log Rotation
+// -----------------------------------------------------------------------------
+
+export function serializeJsonSafe(value, indent = 2) {
+  return JSON.stringify(
+    value,
+    (_key, v) => (typeof v === "bigint" ? v.toString() : v),
+    indent,
+  );
+}
+
+export function ensureDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true });
+}
+
+/**
+ * Atomic write via temp-file + fsync + rename in the same directory.
+ * Retries transient Windows EPERM/EBUSY rename locks briefly before failing closed.
+ */
+export function atomicWriteFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  ensureDir(dir);
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const tmpPath = `${filePath}.${process.pid}.${nonce}.tmp`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, "w", 0o600);
+    fs.writeSync(fd, content, 0, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")) {
+          // Brief synchronous backoff for transient AV/indexer lock on Windows
+          const waitUntil = Date.now() + 15 * (attempt + 1);
+          while (Date.now() < waitUntil) {
+            // bounded tiny spin
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export function atomicWriteJson(filePath, data, indent = 2) {
+  const payload = `${redactUrl(serializeJsonSafe(data, indent))}\n`;
+  atomicWriteFile(filePath, payload);
+}
+
+export function appendRotatedEvent(
+  eventsPath,
+  eventObj,
+  { maxBytes = 2 * 1024 * 1024, maxFiles = 5 } = {},
+) {
+  const dir = path.dirname(eventsPath);
+  ensureDir(dir);
+  try {
+    if (fs.existsSync(eventsPath)) {
+      const stat = fs.statSync(eventsPath);
+      if (stat.size >= maxBytes) {
+        for (let i = maxFiles - 1; i >= 1; i--) {
+          const src = i === 1 ? eventsPath : `${eventsPath}.${i - 1}`;
+          const dst = `${eventsPath}.${i}`;
+          if (fs.existsSync(src)) {
+            fs.renameSync(src, dst);
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal rotation error; still attempt append below
+  }
+  const line = `${redactUrl(serializeJsonSafe(eventObj, 0))}\n`;
+  fs.appendFileSync(eventsPath, line, { encoding: "utf8", mode: 0o600 });
+}
+
+// -----------------------------------------------------------------------------
+// Read-Only Solana JSON-RPC Failover Client
+// -----------------------------------------------------------------------------
+
+function parseHttpEndpoints(urls) {
+  const list = Array.isArray(urls)
+    ? urls
+    : typeof urls === "string"
+      ? urls.split(/[,\s]+/)
+      : [];
+  const cleaned = [];
+  for (const raw of list) {
+    const s = String(raw || "").trim();
+    if (!s) continue;
+    let parsed;
+    try {
+      parsed = new URL(s);
+    } catch {
+      throw new RangeError(`Invalid Solana RPC URL: ${redactUrl(s)}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new RangeError(`Unsupported Solana RPC URL scheme: ${redactUrl(s)}`);
+    }
+    cleaned.push(s);
+  }
+  return cleaned;
+}
+
+/**
+ * Creates a strictly read-only Solana JSON-RPC failover client.
+ *   - Enforces `enforceDisarmedMode(env)` and `assertReadOnlyRpcMethod(method)` BEFORE any fetch().
+ *   - `sendTransaction` and `sendBundle` throw ReadOnlyRpcError before touching the network.
+ *   - Scrubs all URLs and tokens from every thrown error or status object.
+ */
+export function createSolanaReadOnlyRpcClient({
+  rpcUrls,
+  timeoutMs = 8000,
+  fetchImpl = globalThis.fetch,
+  env = process.env,
+} = {}) {
+  enforceDisarmedMode(env);
+  const endpoints = parseHttpEndpoints(rpcUrls);
+  if (!endpoints.length) {
+    throw new RangeError("At least one http(s) Solana RPC URL is required");
+  }
+  if (typeof fetchImpl !== "function") {
+    throw new TypeError("fetch implementation is required for Solana JSON-RPC client");
+  }
+  let reqId = 0;
+  let activeIndex = 0;
+  const redactedUrls = endpoints.map((u) => redactUrl(u));
+
+  async function call(method, params = []) {
+    enforceDisarmedMode(env);
+    assertReadOnlyRpcMethod(method);
+    const errors = [];
+
+    for (let offset = 0; offset < endpoints.length; offset++) {
+      const idx = (activeIndex + offset) % endpoints.length;
+      const endpoint = endpoints[idx];
+      const safeUrl = redactedUrls[idx];
+      const id = ++reqId;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method,
+            params,
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} from ${safeUrl}`);
+        }
+        const json = await res.json();
+        if (!json || typeof json !== "object") {
+          throw new Error(`Malformed JSON-RPC response from ${safeUrl}`);
+        }
+        if (json.error) {
+          const code = json.error.code ?? "UNKNOWN";
+          const msg = redactUrl(json.error.message ?? "RPC error");
+          throw new Error(`RPC error ${code} from ${safeUrl}: ${msg}`);
+        }
+        activeIndex = idx;
+        return json.result;
+      } catch (err) {
+        errors.push(`${safeUrl}: ${errText(err, 140)}`);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    throw new Error(
+      `All ${endpoints.length} Solana read-only RPC endpoint(s) failed for ${method}: ${errors.join(" | ")}`,
+    );
+  }
+
+  return {
+    redactedUrls,
+    call,
+    async getSlot(commitment = "confirmed") {
+      const raw = await call("getSlot", [{ commitment }]);
+      return toStrictBigInt(raw, "slot", { min: 0n });
+    },
+    async getBlockHeight(commitment = "confirmed") {
+      const raw = await call("getBlockHeight", [{ commitment }]);
+      return toStrictBigInt(raw, "blockHeight", { min: 0n });
+    },
+    async getLatestBlockhash(commitment = "confirmed") {
+      const res = await call("getLatestBlockhash", [{ commitment }]);
+      const val = res?.value ?? res;
+      if (!val || typeof val.blockhash !== "string") {
+        throw new Error("Malformed getLatestBlockhash response");
+      }
+      return {
+        blockhash: val.blockhash,
+        lastValidBlockHeight: toStrictBigInt(val.lastValidBlockHeight, "lastValidBlockHeight", {
+          min: 0n,
+        }),
+        contextSlot:
+          res?.context?.slot != null ? toStrictBigInt(res.context.slot, "contextSlot", { min: 0n }) : null,
+      };
+    },
+    async getAccountInfo(pubkey, opts = { encoding: "base64", commitment: "confirmed" }) {
+      return call("getAccountInfo", [String(pubkey), opts]);
+    },
+    async getMultipleAccounts(pubkeys, opts = { encoding: "base64", commitment: "confirmed" }) {
+      if (!Array.isArray(pubkeys)) throw new TypeError("pubkeys must be an array");
+      return call("getMultipleAccounts", [pubkeys.map(String), opts]);
+    },
+    async getRecentPrioritizationFees(accountKeys = []) {
+      const params = Array.isArray(accountKeys) && accountKeys.length ? [accountKeys.map(String)] : [];
+      const rows = await call("getRecentPrioritizationFees", params);
+      if (!Array.isArray(rows)) return [];
+      return rows.map((row) => ({
+        slot: toStrictBigInt(row.slot, "fee.slot", { min: 0n }),
+        prioritizationFee: toStrictBigInt(row.prioritizationFee, "fee.prioritizationFee", {
+          min: 0n,
+        }),
+      }));
+    },
+    async simulateTransaction(encodedTx, opts = { encoding: "base64", commitment: "processed" }) {
+      return call("simulateTransaction", [String(encodedTx), opts]);
+    },
+    async fetchChainHead(commitment = "confirmed") {
+      const [slot, blockHeight, latest, fees] = await Promise.all([
+        this.getSlot(commitment),
+        this.getBlockHeight(commitment),
+        this.getLatestBlockhash(commitment),
+        this.getRecentPrioritizationFees([]),
+      ]);
+      const sortedFees = fees
+        .map((f) => f.prioritizationFee)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const p50MicroLamportsPerCu = sortedFees.length
+        ? sortedFees[Math.floor((sortedFees.length - 1) * 0.5)]
+        : 0n;
+      const p75MicroLamportsPerCu = sortedFees.length
+        ? sortedFees[Math.floor((sortedFees.length - 1) * 0.75)]
+        : 0n;
+      return {
+        slot,
+        blockHeight,
+        blockhash: latest.blockhash,
+        lastValidBlockHeight: latest.lastValidBlockHeight,
+        recentFeeSamples: sortedFees.length,
+        p50MicroLamportsPerCu,
+        p75MicroLamportsPerCu,
+      };
+    },
+    // Defense-in-depth fail-closed traps
+    async sendTransaction() {
+      throw new ReadOnlyRpcError("sendTransaction");
+    },
+    async sendBundle() {
+      throw new ReadOnlyRpcError("sendBundle");
+    },
+  };
+}
+
+// -----------------------------------------------------------------------------
+// HALT Kill-Switch & Atomic Persisted Rolling-Failure Breaker
+// -----------------------------------------------------------------------------
+
+function defaultBreakerState() {
+  return {
+    schema: "apex.sol_jito.breaker.v1",
+    consecutiveFailures: 0,
+    events: [], // [{ tsMs, kind, detail, revertBurnLamports }]
+    totalRevertBurnLamports: "0",
+    updatedUtc: new Date(0).toISOString(),
+  };
+}
+
+/**
+ * Atomic persisted rolling-failure breaker + HALT file kill-switch.
+ *   - Fails closed if `haltPath` (`state/paper/sol_jito_bot/HALT`) exists.
+ *   - Fails closed if persisted state JSON is corrupt/unreadable.
+ *   - Fails closed if consecutive failures >= `maxConsecutiveFailures`,
+ *     rolling window failures >= `maxRollingFailures`, or ANY non-zero revert tip burn is observed
+ *     (breaching the Jito atomic zero-revert-burn invariant!).
+ */
+export function createSolanaSafetyBreaker({
+  statePath = path.join(DEFAULT_STATE_DIR, "breaker_state.json"),
+  haltPath = DEFAULT_HALT_FILE,
+  windowS = 3600,
+  maxRollingFailures = 10,
+  maxConsecutiveFailures = 4,
+  nowFn = () => Date.now(),
+} = {}) {
+  const windowMs = Math.max(1, Math.trunc(windowS)) * 1000;
+
+  function loadState() {
+    if (!fs.existsSync(statePath)) {
+      return { ok: true, state: defaultBreakerState() };
+    }
+    try {
+      const raw = fs.readFileSync(statePath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        !Array.isArray(parsed.events) ||
+        !Number.isInteger(parsed.consecutiveFailures) ||
+        parsed.consecutiveFailures < 0
+      ) {
+        return { ok: false, reason: "BREAKER_STATE_CORRUPT", state: null };
+      }
+      const totalRevertBurn = toStrictBigInt(parsed.totalRevertBurnLamports ?? "0", "burn", {
+        min: 0n,
+      });
+      return {
+        ok: true,
+        state: {
+          schema: "apex.sol_jito.breaker.v1",
+          consecutiveFailures: parsed.consecutiveFailures,
+          events: parsed.events.filter(
+            (e) => e && typeof e === "object" && Number.isFinite(e.tsMs),
+          ),
+          totalRevertBurnLamports: totalRevertBurn.toString(),
+          updatedUtc: typeof parsed.updatedUtc === "string" ? parsed.updatedUtc : new Date().toISOString(),
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: "BREAKER_STATE_CORRUPT",
+        detail: errText(err, 160),
+        state: null,
+      };
+    }
+  }
+
+  function pruneAndPersist(state, nowMs) {
+    const cutoff = nowMs - windowMs;
+    const kept = state.events.filter((e) => e.tsMs >= cutoff);
+    const next = {
+      schema: "apex.sol_jito.breaker.v1",
+      consecutiveFailures: state.consecutiveFailures,
+      events: kept,
+      totalRevertBurnLamports: state.totalRevertBurnLamports,
+      updatedUtc: new Date(nowMs).toISOString(),
+    };
+    atomicWriteJson(statePath, next, 2);
+    return next;
+  }
+
+  function check() {
+    const nowMs = nowFn();
+    if (fs.existsSync(haltPath)) {
+      return {
+        ok: false,
+        halted: true,
+        reason: "HALT_FILE_PRESENT",
+        haltPath,
+        consecutiveFailures: 0,
+        rollingFailures: 0,
+        totalRevertBurnLamports: "0",
+      };
+    }
+    const loaded = loadState();
+    if (!loaded.ok) {
+      return {
+        ok: false,
+        halted: true,
+        reason: loaded.reason,
+        detail: loaded.detail || "Breaker state file failed integrity check",
+        haltPath,
+        consecutiveFailures: 0,
+        rollingFailures: 0,
+        totalRevertBurnLamports: "0",
+      };
+    }
+    const state = loaded.state;
+    const cutoff = nowMs - windowMs;
+    const recent = state.events.filter((e) => e.tsMs >= cutoff);
+    const burnLamports = toStrictBigInt(state.totalRevertBurnLamports, "totalRevertBurnLamports", {
+      min: 0n,
+    });
+    if (burnLamports > 0n) {
+      return {
+        ok: false,
+        halted: true,
+        reason: "NON_ZERO_REVERT_BURN_INVARIANT_BREACH",
+        haltPath,
+        consecutiveFailures: state.consecutiveFailures,
+        rollingFailures: recent.length,
+        totalRevertBurnLamports: burnLamports.toString(),
+      };
+    }
+    if (state.consecutiveFailures >= maxConsecutiveFailures) {
+      return {
+        ok: false,
+        halted: true,
+        reason: "MAX_CONSECUTIVE_FAILURES_TRIPPED",
+        haltPath,
+        consecutiveFailures: state.consecutiveFailures,
+        rollingFailures: recent.length,
+        totalRevertBurnLamports: burnLamports.toString(),
+      };
+    }
+    if (recent.length >= maxRollingFailures) {
+      return {
+        ok: false,
+        halted: true,
+        reason: "MAX_ROLLING_FAILURES_TRIPPED",
+        haltPath,
+        consecutiveFailures: state.consecutiveFailures,
+        rollingFailures: recent.length,
+        totalRevertBurnLamports: burnLamports.toString(),
+      };
+    }
+    return {
+      ok: true,
+      halted: false,
+      reason: "OK",
+      haltPath,
+      consecutiveFailures: state.consecutiveFailures,
+      rollingFailures: recent.length,
+      maxRollingFailures,
+      maxConsecutiveFailures,
+      windowS,
+      totalRevertBurnLamports: burnLamports.toString(),
+    };
+  }
+
+  function recordFailure({ kind = "RPC_ERROR", detail = "", revertBurnLamports = 0n } = {}) {
+    const nowMs = nowFn();
+    const burn = toStrictBigInt(revertBurnLamports, "revertBurnLamports", { min: 0n });
+    const loaded = loadState();
+    const state = loaded.ok ? loaded.state : defaultBreakerState();
+    const prevBurn = toStrictBigInt(state.totalRevertBurnLamports, "prevBurn", { min: 0n });
+    state.consecutiveFailures += 1;
+    state.totalRevertBurnLamports = (prevBurn + burn).toString();
+    state.events.push({
+      tsMs: nowMs,
+      kind: String(kind).slice(0, 64),
+      detail: redactUrl(detail).slice(0, 160),
+      revertBurnLamports: burn.toString(),
+    });
+    pruneAndPersist(state, nowMs);
+    return check();
+  }
+
+  function recordSuccess() {
+    const nowMs = nowFn();
+    const loaded = loadState();
+    if (!loaded.ok) return check();
+    const state = loaded.state;
+    state.consecutiveFailures = 0;
+    pruneAndPersist(state, nowMs);
+    return check();
+  }
+
+  return {
+    statePath,
+    haltPath,
+    check,
+    recordFailure,
+    recordSuccess,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Coalesced Single-Flight Polling Loop & Dry-Run Guard
+// -----------------------------------------------------------------------------
+
+export function createCoalescedLoop(fn, { onError = null } = {}) {
+  let running = false;
+  let queued = false;
+
+  async function trigger() {
+    if (running) {
+      queued = true;
+      return;
+    }
+    running = true;
+    try {
+      do {
+        queued = false;
+        try {
+          await fn();
+        } catch (err) {
+          if (typeof onError === "function") {
+            onError(err);
+          }
+        }
+      } while (queued);
+    } finally {
+      running = false;
+    }
+  }
+
+  return {
+    trigger,
+    isRunning: () => running,
+  };
+}
+
+/**
+ * Pure Lane A dry-run guard: verifies disarmed posture, breaker status, Drift blocklist,
+ * and ensures zero bundles/transactions are ever broadcast.
+ */
+export function evaluateDryRunGuard({ opportunity, env = process.env, breaker = null } = {}) {
+  enforceDisarmedMode(env);
+  if (breaker) {
+    const status = breaker.check();
+    if (!status.ok) {
+      return {
+        allowedToBroadcast: false,
+        dryRunPlanned: false,
+        reason: status.reason,
+        broadcastsAttempted: 0,
+      };
+    }
+  }
+  const venueFields = [
+    opportunity?.protocol,
+    opportunity?.dexVenue,
+    opportunity?.flashProvider,
+    opportunity?.swapVenue,
+  ];
+  for (const v of venueFields) {
+    if (isBlockedProtocol(v)) {
+      return {
+        allowedToBroadcast: false,
+        dryRunPlanned: false,
+        reason: "BLOCKED_PROTOCOL_DRIFT",
+        broadcastsAttempted: 0,
+      };
+    }
+  }
+  return {
+    allowedToBroadcast: false,
+    dryRunPlanned: Boolean(opportunity?.executable),
+    reason: opportunity?.executable ? "DRY_RUN_BUNDLE_PLANNED_NOT_SENT" : opportunity?.reason || "NOT_EXECUTABLE",
+    broadcastsAttempted: 0,
+    revertTipBurnLamports: 0n,
+  };
+}
