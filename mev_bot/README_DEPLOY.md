@@ -51,9 +51,11 @@ makes money in a transaction or reverts it.
    Create a fresh hot **deployer/operator** wallet and fund it with $50–$100 of HYPE on HyperEVM.
 2. **Activate HyperCore for the hot wallet.** Move a small amount of HYPE from HyperEVM to HyperCore. The
    deployment needs the one-time "big blocks" switch, which is a HyperCore action.
-3. **Server.** Tokyo Ubuntu VPS with Tailscale up, plus a private HyperEVM RPC/WS. As root, once:
-   `sudo bash mev_bot/setup_tokyo_vps.sh --bootstrap-system` (security upgrades, Node.js pinned by SHA-256, pm2, the
-   non-root `apex` user, SSH keys only and only on the tailnet). Then as `apex`, from its own checkout:
+3. **Server.** Tokyo Ubuntu VPS with Tailscale up, plus a private HyperEVM RPC/WS. As root, once, over a tailnet SSH
+   session: `sudo --preserve-env=SSH_CONNECTION bash mev_bot/setup_tokyo_vps.sh --bootstrap-system` (from the
+   provider's console instead: `sudo bash mev_bot/setup_tokyo_vps.sh --bootstrap-system --console`). It installs
+   security upgrades, Node.js pinned by SHA-256, pm2, and the non-root `apex` user with your SSH keys (forced-command
+   lines dropped), then allows SSH by key only and only on the tailnet. Then as `apex`, from its own checkout:
    `bash mev_bot/setup_tokyo_vps.sh` (locked dependencies, sealed-bytecode check, `.env` mode 600, pre-flight).
 4. **Dry run first.** With `APEX_EXECUTOR_ADDRESS` empty, start the keeper:
    `pm2 start hyperevm_ws_keeper.mjs --name apex-hyperevm-mev -- --poll-ms 1000`.
