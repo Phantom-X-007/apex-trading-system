@@ -261,36 +261,60 @@ def test_keepalive_running_regex_matches_script_paths_and_rejects_partial_names(
 
 
 def test_keepalive_control_center_probe_verifies_apex_ping_signature():
-    import http.server, json, threading
+    import http.server, json, threading, time
     from apex.app import server as app_server
 
     ka = Path("scripts/keepalive.ps1").read_text(encoding="utf-8")
     expected_app = app_server.ping()["app"]
     assert expected_app == "apex-control-center" and "/api/ping" in ka and f'-ceq "{expected_app}"' in ka
     assert "Net.Sockets.TcpClient" not in ka and "AllowAutoRedirect = $false" in ka and "Proxy = $null" in ka
+    assert "ContentLength -lt 2" in ka and "Stopwatch" in ka
     shell = shutil.which("pwsh") or shutil.which("powershell.exe")
     if not shell:
-        return
+        pytest.skip("PowerShell not available for live Test-ControlCenterUp behavioral checks")
     fn_src = ka[ka.index("function Test-ControlCenterUp("):ka.index("\n$appUp = ")]
-    mode = {"code": 200, "body": b"{}"}
+    mode, stop = {"code": 200, "body": b"{}", "cl": True, "slow": False, "loc": None}, threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(mode["code"]); self.send_header("Content-Type", "application/json"); self.end_headers()
-            self.wfile.write(mode["body"])
+            self.send_response(mode["code"]); self.send_header("Content-Type", "application/json")
+            if mode["loc"]:
+                self.send_header("Location", mode["loc"])
+            if mode["cl"]:
+                self.send_header("Content-Length", str(len(mode["body"])))
+            self.end_headers()
+            try:
+                if mode["slow"]:
+                    for b in mode["body"]:
+                        self.wfile.write(bytes([b])); self.wfile.flush()
+                        if stop.wait(0.8):
+                            break
+                else:
+                    self.wfile.write(mode["body"])
+            except OSError:
+                pass
         def log_message(self, *args):
             pass
 
-    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        cases = [(200, json.dumps(app_server.ping()).encode(), "True"), (200, b'{"status":"ok"}', "False"),
-                 (200, b"<html>not apex</html>", "False"), (200, b'[{"app":"apex-control-center"}]', "False"),
-                 (302, b'{"app":"apex-control-center"}', "False")]
-        for code, body, want in cases:
-            mode["code"], mode["body"] = code, body
-            r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", f"{fn_src}\nTest-ControlCenterUp {port}"], capture_output=True, text=True, timeout=30)
-            assert r.returncode == 0 and r.stdout.strip() == want, (code, body, r.stdout, r.stderr)
+        cases = [(200, json.dumps(app_server.ping()).encode(), True, False, None, "True"),
+                 (200, b'{"status":"ok"}', True, False, None, "False"),
+                 (200, b"<html>not apex</html>", True, False, None, "False"),
+                 (200, b'[{"app":"apex-control-center"}]', True, False, None, "False"),
+                 (302, b'{"app":"apex-control-center"}', True, False, f"http://127.0.0.1:{port}/api/ping", "False"),
+                 (200, json.dumps(app_server.ping()).encode(), False, False, None, "False"),
+                 (200, b'{"app":"apex-control-center","pad":1}', True, True, None, "False")]
+        for code, body, cl, slow, loc, want in cases:
+            mode.update(code=code, body=body, cl=cl, slow=slow, loc=loc)
+            t0 = time.monotonic()
+            r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", f"{fn_src}\nTest-ControlCenterUp {port}"], capture_output=True, text=True, timeout=15)
+            elapsed = time.monotonic() - t0
+            assert r.returncode == 0 and r.stdout.strip() == want, (code, cl, slow, r.stdout, r.stderr)
+            if slow:
+                assert elapsed < 4.0, f"slow-drip probe took {elapsed:.2f}s (must abort in < 4s)"
     finally:
-        srv.shutdown(); srv.server_close()
+        stop.set(); srv.shutdown(); srv.server_close()

@@ -293,15 +293,21 @@ if ((Test-Path (Join-Path $root "scripts\run_carry_book.py")) -and -not (Running
 function Test-ControlCenterUp([int]$Port = 8765) {
     try {
         $req = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/api/ping")
-        $req.Timeout = 2000; $req.ReadWriteTimeout = 2000; $req.AllowAutoRedirect = $false; $req.Proxy = $null
+        $req.Timeout = 1500; $req.ReadWriteTimeout = 1000; $req.AllowAutoRedirect = $false; $req.Proxy = $null
         $resp = $req.GetResponse()
         try {
-            if ([int]$resp.StatusCode -ne 200) { return $false }
-            $reader = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
-            try { $buf = New-Object char[] 16384; $n = $reader.ReadBlock($buf, 0, $buf.Length) } finally { $reader.Dispose() }
+            if ([int]$resp.StatusCode -ne 200 -or $resp.ContentLength -lt 2 -or $resp.ContentLength -gt 16384) { $req.Abort(); return $false }
+            $stream = $resp.GetResponseStream(); $ms = New-Object IO.MemoryStream; $buf = New-Object byte[] 4096
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                    if (($ms.Length + $read) -gt 16384 -or $sw.ElapsedMilliseconds -gt 1500) { $req.Abort(); return $false }
+                    $ms.Write($buf, 0, $read)
+                }
+                if ($sw.ElapsedMilliseconds -gt 1500 -or $ms.Length -lt 2) { return $false }
+                $body = [Text.Encoding]::UTF8.GetString($ms.ToArray()).Trim()
+            } finally { $ms.Dispose(); $stream.Dispose() }
         } finally { $resp.Close() }
-        if ($n -le 0) { return $false }
-        $body = [string]::new($buf, 0, $n).Trim()
         if (-not ($body.StartsWith("{") -and $body.EndsWith("}"))) { return $false }
         $ping = $body | ConvertFrom-Json
         return (($ping -is [pscustomobject]) -and ($ping.app -ceq "apex-control-center"))
