@@ -1762,8 +1762,16 @@ def _safe_telemetry_str(val: Any, limit: int = 240) -> str:
         if root_variant and root_variant in s:
             s = s.replace(root_variant, "<apex>")
     # Preserve repo-relative state/... tails while stripping any host prefix before /state/.
-    s = re.sub(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root|tmp|var)/)[^\s\"'<>]*?[\\/]state[\\/]([^\s\"'<>]+)", lambda m: "state/" + m.group(1).replace("\\", "/"), s)
-    s = re.sub(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root)/)[^\s\"'<>]+", "<path>", s)
+    s = re.sub(
+        r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_:])/(?:Users|home|root|tmp|var|etc|opt|srv|mnt|private|usr|proc|sys|run)/)[^\s\"'<>,;)}\]]*?[\\/]state[\\/]([^\s\"'<>,;)}\]]+)",
+        lambda m: "state/" + m.group(1).replace("\\", "/"),
+        s,
+    )
+    s = re.sub(
+        r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_:])/(?:Users|home|root|tmp|var|etc|opt|srv|mnt|private|usr|proc|sys|run)/)[^\s\"'<>,;)}\]]+",
+        "<path>",
+        s,
+    )
     s = re.sub(r"\s+", " ", s).strip()
     return s[:limit]
 

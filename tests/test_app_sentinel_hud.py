@@ -1033,6 +1033,22 @@ def test_institutional_intel_snapshots_all_thirteen_real_roundtrip_and_fail_clos
     assert "ceo@fund.io" not in bad_dumped and "Alice" not in bad_dumped
     assert ADDR not in bad_dumped and str(tmp_path) not in bad_dumped
 
+    # Explicit cross-platform POSIX + Windows host-path scrubbing verification (runs on both Windows and Linux CI)
+    posix_err = (
+        "Failed opening /tmp/pytest-of-runner/pytest-1/popen-gw0/secret/catalog.duckdb "
+        "and /home/user/.apex/keys.json and /var/run/apex.sock and /etc/passwd "
+        "and C:\\Users\\Admin\\Desktop\\secret.key while keeping BTC/USD and #/risk/limits"
+    )
+    scrubbed = D._safe_telemetry_str(posix_err, 400)
+    assert "/tmp/pytest-of-runner" not in scrubbed
+    assert "/home/user" not in scrubbed
+    assert "/var/run" not in scrubbed
+    assert "/etc/passwd" not in scrubbed
+    assert "C:\\Users\\Admin" not in scrubbed
+    assert "<path>" in scrubbed
+    assert "BTC/USD" in scrubbed and "#/risk/limits" in scrubbed
+    assert D._safe_telemetry_str("/tmp/pytest-of-runner/work/state/ops_sentinel.json") == "state/ops_sentinel.json"
+
     # Full 13-vertical canonical roundtrip (with an open prime break to verify PRIME screener row)
     st = tmp_path / "live_state"
     docs = _write_all_thirteen_real_snapshots(st, with_prime_break=True)
