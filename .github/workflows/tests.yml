@@ -1,7 +1,7 @@
-# APEX CI workflow — fast PR feedback gate + nightly full offline suite.
+# APEX CI workflow — fast parallel PR feedback gate + weekly/manual full offline suite.
 # Preserves Python 3.13 + exact requirements.lock pins, read-only permissions on fast-gate,
-# no secrets, and offline fixtures. A new push to the same PR cancels superseded PR runs only;
-# push and nightly runs on the default branch are never cancelled by each other.
+# no secrets, and offline fixtures. Active Ruleset #28159516 already requires green fast-gate
+# on every PR before merge, so redundant post-merge push runs are omitted to preserve private CI minutes.
 name: tests
 
 on:
@@ -10,10 +10,8 @@ on:
     # labeled/unlabeled: adding or removing `lane-b` starts a fresh run with the current labels
     # ("Re-run" replays the original event payload, so it keeps the label list it started with).
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
-  push:
-    branches: [feat/agent-desk]
   schedule:
-    - cron: "0 18 * * *"   # nightly full offline research suite (non-blocking on PRs; opens issue on red)
+    - cron: "0 18 * * 0"   # weekly Sunday full offline research suite (manual workflow_dispatch anytime)
   workflow_dispatch:
 
 permissions:
@@ -54,6 +52,15 @@ jobs:
         run: |
           uv venv --python 3.13 .venv
           uv pip install --python .venv/bin/python -r requirements.lock
+
+      - name: Install pytest-xdist (optional parallel runner, locked deps preserved)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! .venv/bin/python -c "import xdist" 2>/dev/null; then
+            uv pip install --python .venv/bin/python --constraint requirements.lock pytest-xdist \
+              || echo "::warning::pytest-xdist unavailable under requirements.lock; falling back to sequential pytest"
+          fi
 
       - name: Two-Lane PR path guard (Lane A vs Lane B separation)
         if: github.event_name == 'pull_request'
@@ -108,8 +115,14 @@ jobs:
           echo "Checked ${#js_files[@]} JavaScript files cleanly."
 
       - name: Targeted live-path, reachability, lane-guard, risk & UI test suite
+        shell: bash
         run: |
-          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider \
+          set -euo pipefail
+          XDIST_ARGS=()
+          if .venv/bin/python -c "import xdist" 2>/dev/null; then
+            XDIST_ARGS=(-n auto --dist loadscope)
+          fi
+          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" \
             tests/test_lane_guard.py \
             tests/test_live_reachability.py \
             tests/test_mainnet.py \
@@ -130,8 +143,14 @@ jobs:
       # Wave 2 catch-up (after #165-#177): singleton locks, rate-limit metering, OMS fail-closed, NaN/Inf mainnet reads and controls,
       # broker SL modify, ops sentinel, data catalog and replay harness. The duckdb cases importorskip (duckdb is not in requirements.lock).
       - name: Lane B core money-path suite (execution, stops, OMS, risk, ledger, carry)
+        shell: bash
         run: |
-          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider \
+          set -euo pipefail
+          XDIST_ARGS=()
+          if .venv/bin/python -c "import xdist" 2>/dev/null; then
+            XDIST_ARGS=(-n auto --dist loadscope)
+          fi
+          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" \
             tests/test_stack_exec.py \
             tests/test_fast_watch.py \
             tests/test_exch_stops.py \
