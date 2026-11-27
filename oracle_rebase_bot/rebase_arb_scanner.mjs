@@ -1,0 +1,640 @@
+/**
+ * APEX LST & Yield-Bearing Token Rebase-Block Arb Scanner (Wave 18-B, Pure Lane A).
+ *
+ * Tracks on-chain `convertToAssets(1e18)` / `getPooledEthByShares(1e18)` / `getRate()` exchange rates
+ * for `wstETH`, `weETH`, `kHYPE`, `sUSDe`, `sUSDS` against lagging DEX pool spot ratios (`sqrtPriceX96`
+ * or V2 reserves). Detects exact rebase-block rate jumps (`deltaRateBp`) where DEX LPs lag the updated
+ * redemption rate and computes zero-capital concave optimal flash-swap arb size & exact BigInt net profit
+ * after flash fee, DEX fee, vault fee, quadratic price impact, and gas.
+ *
+ * Mirrors `apex/oracle_lag_and_rebase_arb_engine.py` Verticals 1 & 3 in pure exact BigInt.
+ * Strictly dry-run / read-only (`broadcast: false`).
+ */
+import {
+  WAD,
+  BPS,
+  USD_MICRO,
+  Q192,
+  BROADCAST_CAPABLE,
+  SafetyError,
+  FN_CONVERT_TO_ASSETS,
+  FN_GET_POOLED_ETH_BY_SHARES,
+  FN_GET_RATE,
+  FN_SLOT0,
+  FN_GET_RESERVES,
+  absBig,
+  minBig,
+  mulDivFloor,
+  mulDivCeil,
+  isqrt,
+  parseDecimalToScaled,
+  parseFlag01,
+  reqBig,
+  reqPos,
+  reqBps,
+  reqInt,
+  reqId,
+  reqAddress,
+  freshnessSkip,
+  callMany,
+  getHead,
+  readJsonFile,
+  splitList,
+  errText,
+} from "./rpc_safety.mjs";
+
+export const SCANNER_NAME = "rebase_arb";
+export const ACTION_EXECUTE = "EXECUTE";
+export const ACTION_SKIP = "SKIP";
+
+export const DIR_BUY_DEX_REDEEM_VAULT = "BUY_DEX_REDEEM_VAULT";
+export const DIR_DEPOSIT_VAULT_SELL_DEX = "DEPOSIT_VAULT_SELL_DEX";
+export const DIR_NO_DISLOCATION = "NO_DISLOCATION";
+
+const MAX_UINT160 = (1n << 160n) - 1n;
+
+/**
+ * Exact pure-BigInt conversion from Uniswap V3/V4 `sqrtPriceX96` to asset-per-vault-share WAD (1e18).
+ */
+export function poolRateWadFromSqrtPriceX96(
+  sqrtPriceX96,
+  { token0Decimals = 18, token1Decimals = 18, vaultIsToken0 = true } = {},
+) {
+  const sp = reqPos("sqrtPriceX96", sqrtPriceX96, MAX_UINT160);
+  const dec0 = reqInt("token0Decimals", token0Decimals, { min: 0, max: 36 });
+  const dec1 = reqInt("token1Decimals", token1Decimals, { min: 0, max: 36 });
+  const scale0 = 10n ** BigInt(dec0);
+  const scale1 = 10n ** BigInt(dec1);
+  const sp2 = sp * sp;
+  const rateWad = vaultIsToken0
+    ? (sp2 * WAD * scale0) / (Q192 * scale1)
+    : (Q192 * WAD * scale1) / (sp2 * scale0);
+  if (rateWad <= 0n) throw new SafetyError("INVALID_INPUT", "decoded pool rate is zero");
+  return rateWad;
+}
+
+/**
+ * Inverse helper: encode an asset-per-vault-share WAD rate into Uniswap V3/V4 integer Q64.96 `sqrtPriceX96`.
+ */
+export function sqrtPriceX96FromRateWad(
+  rateWad,
+  { token0Decimals = 18, token1Decimals = 18, vaultIsToken0 = true } = {},
+) {
+  const r = reqPos("rateWad", rateWad);
+  const dec0 = reqInt("token0Decimals", token0Decimals, { min: 0, max: 36 });
+  const dec1 = reqInt("token1Decimals", token1Decimals, { min: 0, max: 36 });
+  const scale0 = 10n ** BigInt(dec0);
+  const scale1 = 10n ** BigInt(dec1);
+  const sp2 = vaultIsToken0
+    ? (r * Q192 * scale1) / (WAD * scale0)
+    : (WAD * Q192 * scale1) / (r * scale0);
+  const sp = isqrt(sp2);
+  if (sp <= 0n || sp > MAX_UINT160) throw new SafetyError("INVALID_INPUT", "encoded sqrtPriceX96 out of range");
+  return sp;
+}
+
+/**
+ * Compute asset-per-vault-share WAD spot rate from constant-product V2 pool reserves.
+ */
+export function poolRateWadFromReserves(
+  reserveVaultRaw,
+  reserveAssetRaw,
+  { vaultDecimals = 18, assetDecimals = 18 } = {},
+) {
+  const rv = reqPos("reserveVaultRaw", reserveVaultRaw);
+  const ra = reqPos("reserveAssetRaw", reserveAssetRaw);
+  const vDec = reqInt("vaultDecimals", vaultDecimals, { min: 0, max: 36 });
+  const aDec = reqInt("assetDecimals", assetDecimals, { min: 0, max: 36 });
+  const rateWad = (ra * WAD * 10n ** BigInt(vDec)) / (rv * 10n ** BigInt(aDec));
+  if (rateWad <= 0n) throw new SafetyError("INVALID_INPUT", "decoded reserve rate is zero");
+  return rateWad;
+}
+
+/**
+ * Evaluate a single LST / ERC-4626 rebase-block jump vs lagging DEX pool spot ratio.
+ * All rates in WAD (1e18), all monetary amounts in USD micro-units (1e6).
+ */
+export function evaluateRebaseArb(input, cfg = {}) {
+  const minNetProfitUsdMicro = cfg.minNetProfitUsdMicro ?? 2n * USD_MICRO;
+  const minNetMarginBps = cfg.minNetMarginBps ?? 1n;
+  const maxTelemetryAgeMs = cfg.maxTelemetryAgeMs ?? 30_000n;
+  const maxRepricingWindowBlocks = cfg.maxRepricingWindowBlocks ?? 5n;
+  const minRebaseJumpBp = cfg.minRebaseJumpBp ?? 0n;
+
+  const opportunityId = reqId("opportunityId", input.opportunityId);
+  const chain = reqId("chain", input.chain).toLowerCase();
+  const vaultProtocol = reqId("vaultProtocol", input.vaultProtocol).toLowerCase();
+  const vaultSymbol = reqId("vaultSymbol", input.vaultSymbol);
+  const assetSymbol = reqId("assetSymbol", input.assetSymbol);
+
+  const base = {
+    scanner: SCANNER_NAME,
+    opportunityId,
+    chain,
+    vaultProtocol,
+    vaultSymbol,
+    assetSymbol,
+    rateMethod: String(input.rateMethod || "convertToAssets"),
+    accrualMechanic: String(input.accrualMechanic || "discrete_rebase"),
+    direction: DIR_NO_DISLOCATION,
+    action: ACTION_SKIP,
+    executable: false,
+    skipReason: null,
+    zeroCapitalRequired: true,
+    zeroExcessRevertGuaranteed: true,
+    bufferCapped: false,
+    dryRun: true,
+    broadcast: BROADCAST_CAPABLE,
+  };
+
+  // Fail-closed rate & telemetry validation
+  if (typeof input.prevRateWad !== "bigint" || input.prevRateWad <= 0n) {
+    return { ...base, skipReason: "INVALID_PREV_RATE" };
+  }
+  if (typeof input.newRateWad !== "bigint" || input.newRateWad <= 0n) {
+    return { ...base, skipReason: "INVALID_NEW_RATE" };
+  }
+
+  let poolRateWad;
+  try {
+    if (input.poolSqrtPriceX96 !== undefined && input.poolSqrtPriceX96 !== null) {
+      poolRateWad = poolRateWadFromSqrtPriceX96(input.poolSqrtPriceX96, {
+        token0Decimals: input.token0Decimals ?? 18,
+        token1Decimals: input.token1Decimals ?? 18,
+        vaultIsToken0: input.vaultIsToken0 ?? true,
+      });
+    } else if (typeof input.poolRateWad === "bigint" && input.poolRateWad > 0n) {
+      poolRateWad = input.poolRateWad;
+    } else {
+      return { ...base, skipReason: "INVALID_POOL_RATE" };
+    }
+  } catch {
+    return { ...base, skipReason: "INVALID_POOL_RATE" };
+  }
+
+  const prevRateWad = input.prevRateWad;
+  const newRateWad = input.newRateWad;
+  const deltaRateBp = ((newRateWad - prevRateWad) * BPS) / prevRateWad;
+  const rebaseJumpDetected = deltaRateBp > 0n && deltaRateBp >= (input.minRebaseJumpBp ?? minRebaseJumpBp);
+
+  let direction = DIR_NO_DISLOCATION;
+  let grossSpreadWad = 0n;
+  if (newRateWad > poolRateWad) {
+    direction = DIR_BUY_DEX_REDEEM_VAULT;
+    grossSpreadWad = mulDivFloor(newRateWad - poolRateWad, WAD, poolRateWad);
+  } else if (newRateWad < poolRateWad) {
+    direction = DIR_DEPOSIT_VAULT_SELL_DEX;
+    grossSpreadWad = mulDivFloor(poolRateWad - newRateWad, WAD, newRateWad);
+  }
+
+  const grossSpreadBp = mulDivFloor(grossSpreadWad, BPS, WAD);
+  const flashLoanFeeBps = reqBps("flashLoanFeeBps", input.flashLoanFeeBps ?? 0n);
+  const dexSwapFeeBps = reqBps("dexSwapFeeBps", input.dexSwapFeeBps ?? 1n);
+  const vaultFeeBps = reqBps("vaultFeeBps", input.vaultFeeBps ?? 0n);
+  const totalFeeBps = flashLoanFeeBps + dexSwapFeeBps + vaultFeeBps;
+  const totalFeeWad = mulDivCeil(totalFeeBps, WAD, BPS);
+  const netLinearEdgeWad = grossSpreadWad - totalFeeWad;
+  const netLinearEdgeBp = (netLinearEdgeWad * BPS) / WAD;
+
+  const dexPoolLiquidityUsdMicro = reqBig("dexPoolLiquidityUsdMicro", input.dexPoolLiquidityUsdMicro ?? 0n);
+  const vaultInstantCapacityUsdMicro = reqBig("vaultInstantCapacityUsdMicro", input.vaultInstantCapacityUsdMicro ?? 0n);
+  const maxFlashLoanUsdMicro = reqBig("maxFlashLoanUsdMicro", input.maxFlashLoanUsdMicro ?? 0n);
+  const gasCostUsdMicro = reqBig("gasCostUsdMicro", input.gasCostUsdMicro ?? 0n);
+  const impactCoeffWad = reqPos("impactCoeffWad", input.impactCoeffWad ?? WAD);
+  const blocksSinceRebase = reqBig("blocksSinceRebase", input.blocksSinceRebase ?? 0n, { min: 0n, max: 100_000n });
+  const repricingWindowBlocks = reqPos("repricingWindowBlocks", input.repricingWindowBlocks ?? maxRepricingWindowBlocks, 50n);
+  const effectiveWindowBlocks = minBig(repricingWindowBlocks, maxRepricingWindowBlocks);
+  const vaultPaused = Boolean(input.vaultPaused);
+  const allowNegativeRebase = Boolean(input.allowNegativeRebase);
+  const requireRebaseJump = Boolean(input.requireRebaseJump);
+
+  let skipReason = null;
+  if (input.timestampMs !== undefined && input.nowMs !== undefined) {
+    skipReason = freshnessSkip(input.timestampMs, input.nowMs, maxTelemetryAgeMs);
+  }
+  if (!skipReason && newRateWad < prevRateWad && !allowNegativeRebase) {
+    skipReason = "NEGATIVE_REBASE_RATE_ANOMALY";
+  }
+  if (!skipReason && vaultPaused) skipReason = "VAULT_OR_BUFFER_PAUSED";
+  if (!skipReason && blocksSinceRebase > effectiveWindowBlocks) skipReason = "REPRICING_WINDOW_EXPIRED";
+  if (!skipReason && requireRebaseJump && !rebaseJumpDetected) skipReason = "BELOW_MIN_REBASE_JUMP";
+  if (!skipReason && direction === DIR_NO_DISLOCATION) skipReason = "NO_RATE_DISLOCATION";
+  if (!skipReason && netLinearEdgeWad <= 0n) skipReason = "INSIDE_NO_ARB_FEE_BAND";
+  if (!skipReason && dexPoolLiquidityUsdMicro <= 0n) skipReason = "ZERO_DEX_LIQUIDITY";
+  if (!skipReason && vaultInstantCapacityUsdMicro <= 0n) skipReason = "ZERO_VAULT_CAPACITY";
+  if (!skipReason && maxFlashLoanUsdMicro <= 0n) skipReason = "ZERO_FLASH_LOAN_CAPACITY";
+
+  let unconstrainedOptimalUsdMicro = 0n;
+  let effectiveCapacityCapUsdMicro = 0n;
+  let optimalFlashLoanUsdMicro = 0n;
+  let bufferConsumedUsdMicro = 0n;
+  let bufferCapped = false;
+  let grossProfitUsdMicro = 0n;
+  let flashLoanFeeUsdMicro = 0n;
+  let dexFeeUsdMicro = 0n;
+  let vaultFeeUsdMicro = 0n;
+  let priceImpactUsdMicro = 0n;
+  let totalCostUsdMicro = 0n;
+  let netProfitUsdMicro = 0n;
+  let netMarginBps = 0n;
+
+  if (!skipReason) {
+    // Concave optimum: Pi(Q) = e*Q - (k / D) * Q^2 - gas  =>  Q* = (e * D) / (2 * k)
+    unconstrainedOptimalUsdMicro = mulDivFloor(netLinearEdgeWad, dexPoolLiquidityUsdMicro, 2n * impactCoeffWad);
+
+    // Zero-excess-revert buffer cap: buying discounted LST at poolRate and redeeming at newRate
+    // draws Q * (newRate / poolRate) from the instant buffer, so cap input Q <= floor(cap * poolRate / newRate).
+    effectiveCapacityCapUsdMicro =
+      direction === DIR_BUY_DEX_REDEEM_VAULT
+        ? mulDivFloor(vaultInstantCapacityUsdMicro, poolRateWad, newRateWad)
+        : vaultInstantCapacityUsdMicro;
+
+    optimalFlashLoanUsdMicro = minBig(unconstrainedOptimalUsdMicro, effectiveCapacityCapUsdMicro, maxFlashLoanUsdMicro);
+    bufferCapped =
+      optimalFlashLoanUsdMicro === effectiveCapacityCapUsdMicro &&
+      effectiveCapacityCapUsdMicro < unconstrainedOptimalUsdMicro;
+
+    if (optimalFlashLoanUsdMicro <= 0n) {
+      skipReason = "ZERO_OPTIMAL_SIZE";
+    } else {
+      bufferConsumedUsdMicro =
+        direction === DIR_BUY_DEX_REDEEM_VAULT
+          ? mulDivCeil(optimalFlashLoanUsdMicro, newRateWad, poolRateWad)
+          : optimalFlashLoanUsdMicro;
+      if (bufferConsumedUsdMicro > vaultInstantCapacityUsdMicro && optimalFlashLoanUsdMicro > 1n) {
+        optimalFlashLoanUsdMicro -= 1n;
+        bufferConsumedUsdMicro =
+          direction === DIR_BUY_DEX_REDEEM_VAULT
+            ? mulDivCeil(optimalFlashLoanUsdMicro, newRateWad, poolRateWad)
+            : optimalFlashLoanUsdMicro;
+      }
+
+      grossProfitUsdMicro = mulDivFloor(optimalFlashLoanUsdMicro, grossSpreadWad, WAD);
+      flashLoanFeeUsdMicro = mulDivCeil(optimalFlashLoanUsdMicro, flashLoanFeeBps, BPS);
+      dexFeeUsdMicro = mulDivCeil(optimalFlashLoanUsdMicro, dexSwapFeeBps, BPS);
+      vaultFeeUsdMicro = mulDivCeil(optimalFlashLoanUsdMicro, vaultFeeBps, BPS);
+      priceImpactUsdMicro = mulDivCeil(
+        optimalFlashLoanUsdMicro * optimalFlashLoanUsdMicro,
+        impactCoeffWad,
+        dexPoolLiquidityUsdMicro * WAD,
+      );
+      totalCostUsdMicro = flashLoanFeeUsdMicro + dexFeeUsdMicro + vaultFeeUsdMicro + priceImpactUsdMicro + gasCostUsdMicro;
+      netProfitUsdMicro = grossProfitUsdMicro - totalCostUsdMicro;
+      netMarginBps = (netProfitUsdMicro * BPS) / optimalFlashLoanUsdMicro;
+
+      if (netProfitUsdMicro <= 0n) skipReason = "NON_POSITIVE_NET_PROFIT";
+      else if (netProfitUsdMicro < minNetProfitUsdMicro) skipReason = "BELOW_MIN_NET_PROFIT_HURDLE";
+      else if (netMarginBps < minNetMarginBps) skipReason = "BELOW_MIN_NET_MARGIN_HURDLE";
+    }
+  }
+
+  const executable = skipReason === null;
+  const finalSize = executable ? optimalFlashLoanUsdMicro : 0n;
+  const finalBuf = executable ? bufferConsumedUsdMicro : 0n;
+
+  return {
+    ...base,
+    direction,
+    action: executable ? ACTION_EXECUTE : ACTION_SKIP,
+    executable,
+    skipReason,
+    zeroExcessRevertGuaranteed: finalBuf <= vaultInstantCapacityUsdMicro,
+    bufferCapped: executable ? bufferCapped : false,
+    prevRateWad,
+    newRateWad,
+    poolRateWad,
+    deltaRateBp,
+    rebaseJumpDetected,
+    grossSpreadBp,
+    totalFeeBps,
+    netLinearEdgeBp,
+    blocksSinceRebase,
+    effectiveWindowBlocks,
+    unconstrainedOptimalUsdMicro,
+    optimalFlashLoanUsdMicro: finalSize,
+    bufferConsumedUsdMicro: finalBuf,
+    grossProfitUsdMicro,
+    flashLoanFeeUsdMicro,
+    dexFeeUsdMicro,
+    vaultFeeUsdMicro,
+    priceImpactUsdMicro,
+    gasCostUsdMicro,
+    totalCostUsdMicro,
+    netProfitUsdMicro,
+    netMarginBps,
+  };
+}
+
+export function buildRebaseArbPlan(result) {
+  return {
+    kind: "LST_REBASE_ARB_PLAN",
+    scanner: SCANNER_NAME,
+    opportunityId: result.opportunityId,
+    chain: result.chain,
+    vaultSymbol: result.vaultSymbol,
+    assetSymbol: result.assetSymbol,
+    direction: result.direction,
+    deltaRateBp: result.deltaRateBp,
+    grossSpreadBp: result.grossSpreadBp,
+    optimalFlashLoanUsdMicro: result.optimalFlashLoanUsdMicro,
+    grossProfitUsdMicro: result.grossProfitUsdMicro,
+    totalCostUsdMicro: result.totalCostUsdMicro,
+    netProfitUsdMicro: result.netProfitUsdMicro,
+    netMarginBps: result.netMarginBps,
+    zeroExcessRevertGuaranteed: result.zeroExcessRevertGuaranteed,
+    level: result.rebaseJumpDetected ? "REBASE_BLOCK_JUMP" : "RATE_DISLOCATION",
+    dryRun: true,
+    broadcast: BROADCAST_CAPABLE,
+    steps:
+      result.direction === DIR_BUY_DEX_REDEEM_VAULT
+        ? [
+            `0bp flash borrow ${result.assetSymbol} (${result.optimalFlashLoanUsdMicro} usdMicro)`,
+            `buy lagging ${result.vaultSymbol} on DEX at ${result.poolRateWad} WAD`,
+            `redeem ${result.vaultSymbol} -> ${result.assetSymbol} via ${result.vaultProtocol} at ${result.newRateWad} WAD & repay flash loan`,
+          ]
+        : [
+            `0bp flash borrow ${result.assetSymbol} (${result.optimalFlashLoanUsdMicro} usdMicro)`,
+            `deposit/mint ${result.vaultSymbol} via ${result.vaultProtocol} at ${result.newRateWad} WAD`,
+            `sell ${result.vaultSymbol} on premium DEX at ${result.poolRateWad} WAD & repay flash loan`,
+          ],
+  };
+}
+
+export function rebaseArbConfigFromEnv(env = process.env) {
+  const enabled = parseFlag01("REBASE_ARB_ENABLED", env.REBASE_ARB_ENABLED, true);
+  const rpcUrls = splitList(env.REBASE_ARB_RPC_URLS || env.ORACLE_REBASE_RPC_URLS);
+  const chainId = reqInt("REBASE_ARB_CHAIN_ID", Number(env.REBASE_ARB_CHAIN_ID || 1), { min: 1 });
+  return {
+    enabled,
+    rpcUrls,
+    chainId,
+    chainName: String(env.REBASE_ARB_CHAIN_NAME || "ethereum").toLowerCase(),
+    vaultsFile: env.REBASE_ARB_VAULTS_FILE || "",
+    minNetProfitUsdMicro: parseDecimalToScaled("REBASE_ARB_MIN_NET_PROFIT_USD", env.REBASE_ARB_MIN_NET_PROFIT_USD || "2", 6),
+    minNetMarginBps: BigInt(reqInt("REBASE_ARB_MIN_NET_MARGIN_BPS", Number(env.REBASE_ARB_MIN_NET_MARGIN_BPS || 1), { min: 0 })),
+    maxTelemetryAgeMs: BigInt(reqInt("REBASE_ARB_MAX_TELEMETRY_AGE_MS", Number(env.REBASE_ARB_MAX_TELEMETRY_AGE_MS || 30_000), { min: 100 })),
+    maxRepricingWindowBlocks: BigInt(reqInt("REBASE_ARB_MAX_WINDOW_BLOCKS", Number(env.REBASE_ARB_MAX_WINDOW_BLOCKS || 5), { min: 1, max: 50 })),
+    minRebaseJumpBp: BigInt(reqInt("REBASE_ARB_MIN_JUMP_BP", Number(env.REBASE_ARB_MIN_JUMP_BP || 0), { min: 0 })),
+  };
+}
+
+export function sampleRebaseArbInputs(nowMs) {
+  const nowBig = BigInt(nowMs);
+  return [
+    // 1. Lido wstETH daily 12:00 UTC AccountingOracle rebase (+14 bp jump vs lagging UniV4/V3 pool)
+    {
+      opportunityId: "rebase-eth-wsteth-daily-01",
+      chain: "ethereum",
+      vaultProtocol: "lido_wsteth",
+      vaultSymbol: "wstETH",
+      assetSymbol: "WETH",
+      rateMethod: "getPooledEthByShares",
+      accrualMechanic: "discrete_rebase",
+      prevRateWad: 1_184_000_000_000_000_000n,
+      newRateWad: 1_185_657_600_000_000_000n, // +14 bp
+      poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_184_000_000_000_000_000n),
+      dexPoolLiquidityUsdMicro: 85_000_000n * USD_MICRO,
+      vaultInstantCapacityUsdMicro: 1_500_000n * USD_MICRO,
+      maxFlashLoanUsdMicro: 2_000_000n * USD_MICRO,
+      gasCostUsdMicro: 12n * USD_MICRO,
+      blocksSinceRebase: 1n,
+      flashLoanFeeBps: 0n,
+      dexSwapFeeBps: 1n,
+      vaultFeeBps: 0n,
+      timestampMs: nowBig - 1_000n,
+      nowMs: nowBig,
+    },
+    // 2. Sky sUSDS ERC-4626 convertToAssets(1e18) yield-drip step (+18 bp on Base)
+    {
+      opportunityId: "rebase-base-susds-drip-02",
+      chain: "base",
+      vaultProtocol: "sky_susds",
+      vaultSymbol: "sUSDS",
+      assetSymbol: "USDS",
+      rateMethod: "convertToAssets",
+      accrualMechanic: "discrete_rebase",
+      prevRateWad: 1_062_000_000_000_000_000n,
+      newRateWad: 1_063_911_600_000_000_000n, // +18 bp
+      poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_062_000_000_000_000_000n),
+      dexPoolLiquidityUsdMicro: 18_000_000n * USD_MICRO,
+      vaultInstantCapacityUsdMicro: 400_000n * USD_MICRO,
+      maxFlashLoanUsdMicro: 1_000_000n * USD_MICRO,
+      gasCostUsdMicro: 120_000n, // $0.12
+      blocksSinceRebase: 0n,
+      flashLoanFeeBps: 0n,
+      dexSwapFeeBps: 1n,
+      vaultFeeBps: 0n,
+      timestampMs: nowBig - 800n,
+      nowMs: nowBig,
+    },
+    // 3. HyperEVM kHYPE discrete staking-rate step (+22 bp vs lagging pool, instant buffer cap)
+    {
+      opportunityId: "rebase-hyperevm-khype-03",
+      chain: "hyperevm",
+      vaultProtocol: "kinetiq_khype",
+      vaultSymbol: "kHYPE",
+      assetSymbol: "WHYPE",
+      rateMethod: "convertToAssets",
+      accrualMechanic: "instant_buffer_step",
+      prevRateWad: 1_045_000_000_000_000_000n,
+      newRateWad: 1_047_299_000_000_000_000n, // +22 bp
+      poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_045_000_000_000_000_000n),
+      dexPoolLiquidityUsdMicro: 12_000_000n * USD_MICRO,
+      vaultInstantCapacityUsdMicro: 250_000n * USD_MICRO,
+      maxFlashLoanUsdMicro: 500_000n * USD_MICRO,
+      gasCostUsdMicro: 20_000n, // $0.02
+      blocksSinceRebase: 1n,
+      flashLoanFeeBps: 0n,
+      dexSwapFeeBps: 5n,
+      vaultFeeBps: 0n,
+      timestampMs: nowBig - 600n,
+      nowMs: nowBig,
+    },
+    // 4. Ethena sUSDe continuous linear vesting micro-tick (+2 bp < 5 bp DEX fee -> skipped cleanly)
+    {
+      opportunityId: "rebase-eth-susde-vesting-04",
+      chain: "ethereum",
+      vaultProtocol: "ethena_susde",
+      vaultSymbol: "sUSDe",
+      assetSymbol: "USDe",
+      rateMethod: "convertToAssets",
+      accrualMechanic: "streaming_vesting",
+      prevRateWad: 1_140_000_000_000_000_000n,
+      newRateWad: 1_140_228_000_000_000_000n, // +2 bp
+      poolSqrtPriceX96: sqrtPriceX96FromRateWad(1_140_000_000_000_000_000n),
+      dexPoolLiquidityUsdMicro: 40_000_000n * USD_MICRO,
+      vaultInstantCapacityUsdMicro: 500_000n * USD_MICRO,
+      maxFlashLoanUsdMicro: 1_000_000n * USD_MICRO,
+      gasCostUsdMicro: 8n * USD_MICRO,
+      blocksSinceRebase: 0n,
+      flashLoanFeeBps: 0n,
+      dexSwapFeeBps: 5n,
+      vaultFeeBps: 0n,
+      timestampMs: nowBig - 500n,
+      nowMs: nowBig,
+    },
+  ];
+}
+
+function rateFnForMethod(method) {
+  const m = String(method || "convertToAssets");
+  if (m === "getPooledEthByShares") return { fn: FN_GET_POOLED_ETH_BY_SHARES, args: [WAD] };
+  if (m === "getRate") return { fn: FN_GET_RATE, args: [] };
+  return { fn: FN_CONVERT_TO_ASSETS, args: [WAD] };
+}
+
+export async function scanRebaseArb({ cfg, rpc, nowMs = Date.now(), sample = false, rateHistory = new Map() } = {}) {
+  if (!cfg.enabled) {
+    return { scanner: SCANNER_NAME, status: "DISABLED", results: [], plans: [], summary: {} };
+  }
+  if (sample) {
+    const inputs = sampleRebaseArbInputs(nowMs);
+    const results = inputs.map((inp) => evaluateRebaseArb(inp, cfg));
+    const plans = results.filter((r) => r.executable).map(buildRebaseArbPlan);
+    return {
+      scanner: SCANNER_NAME,
+      status: "OK",
+      results,
+      plans,
+      summary: {
+        mode: "offline_sample",
+        vaultsEvaluated: results.length,
+        rebaseJumpsDetected: results.filter((r) => r.rebaseJumpDetected).length,
+        executableCount: plans.length,
+      },
+    };
+  }
+  if (!rpc || !cfg.vaultsFile) {
+    return { scanner: SCANNER_NAME, status: "UNCONFIGURED", results: [], plans: [], summary: {} };
+  }
+
+  try {
+    const vaults = readJsonFile("REBASE_ARB_VAULTS_FILE", cfg.vaultsFile);
+    if (!Array.isArray(vaults) || !vaults.length) {
+      throw new SafetyError("INPUT_FILE_INVALID", "vaults file must be a non-empty JSON array");
+    }
+    const head = await getHead(rpc);
+    const calls = [];
+    const callMeta = [];
+
+    for (let idx = 0; idx < vaults.length; idx++) {
+      const v = vaults[idx];
+      const vaultAddr = reqAddress(`vaults[${idx}].vaultAddress`, v.vaultAddress);
+      const poolAddr = reqAddress(`vaults[${idx}].poolAddress`, v.poolAddress);
+      const { fn, args } = rateFnForMethod(v.rateMethod);
+      calls.push({ target: vaultAddr, fn, args });
+      callMeta.push({ idx, role: "vaultRate" });
+
+      const poolKind = String(v.poolKind || "v3_slot0").toLowerCase();
+      if (poolKind === "v2_reserves") {
+        calls.push({ target: poolAddr, fn: FN_GET_RESERVES, args: [] });
+        callMeta.push({ idx, role: "v2Reserves" });
+      } else {
+        calls.push({ target: poolAddr, fn: FN_SLOT0, args: [] });
+        callMeta.push({ idx, role: "slot0" });
+      }
+    }
+
+    const replies = await callMany(rpc, calls, { blockTag: `0x${head.number.toString(16)}` });
+    const perVault = vaults.map(() => ({ rateWad: null, sqrtPriceX96: null, poolRateWad: null, error: null }));
+
+    for (let i = 0; i < replies.length; i++) {
+      const { idx, role } = callMeta[i];
+      const rep = replies[i];
+      if (!rep.ok) {
+        perVault[idx].error = rep.error;
+        continue;
+      }
+      if (role === "vaultRate") {
+        perVault[idx].rateWad = rep.value[0];
+      } else if (role === "slot0") {
+        perVault[idx].sqrtPriceX96 = rep.value[0];
+      } else if (role === "v2Reserves") {
+        const [r0, r1] = rep.value;
+        const v = vaults[idx];
+        const vaultIsToken0 = v.vaultIsToken0 ?? true;
+        perVault[idx].poolRateWad = poolRateWadFromReserves(
+          vaultIsToken0 ? r0 : r1,
+          vaultIsToken0 ? r1 : r0,
+          { vaultDecimals: v.token0Decimals ?? 18, assetDecimals: v.token1Decimals ?? 18 },
+        );
+      }
+    }
+
+    const nowBig = BigInt(nowMs);
+    const results = vaults.map((v, idx) => {
+      const pv = perVault[idx];
+      const id = v.opportunityId || `rebase-${cfg.chainName}-${String(v.vaultSymbol || idx).toLowerCase()}`;
+      const prevEntry = rateHistory.get(id);
+      let prevRateWad = prevEntry?.rateWad ?? pv.rateWad;
+      let blocksSinceRebase = 0n;
+
+      if (pv.rateWad !== null && pv.rateWad > 0n) {
+        if (!prevEntry) {
+          rateHistory.set(id, { rateWad: pv.rateWad, lastJumpBlock: head.number, lastJumpPrevRateWad: pv.rateWad });
+        } else if (pv.rateWad !== prevEntry.rateWad) {
+          prevRateWad = prevEntry.rateWad;
+          rateHistory.set(id, { rateWad: pv.rateWad, lastJumpBlock: head.number, lastJumpPrevRateWad: prevEntry.rateWad });
+          blocksSinceRebase = 0n;
+        } else {
+          prevRateWad = prevEntry.lastJumpPrevRateWad;
+          blocksSinceRebase = head.number >= prevEntry.lastJumpBlock ? head.number - prevEntry.lastJumpBlock : 0n;
+        }
+      }
+
+      return evaluateRebaseArb(
+        {
+          opportunityId: id,
+          chain: v.chain || cfg.chainName,
+          vaultProtocol: v.vaultProtocol || "erc4626_vault",
+          vaultSymbol: v.vaultSymbol || "VAULT",
+          assetSymbol: v.assetSymbol || "ASSET",
+          rateMethod: v.rateMethod || "convertToAssets",
+          accrualMechanic: v.accrualMechanic || "discrete_rebase",
+          prevRateWad,
+          newRateWad: pv.rateWad,
+          poolSqrtPriceX96: pv.sqrtPriceX96,
+          poolRateWad: pv.poolRateWad,
+          token0Decimals: v.token0Decimals ?? 18,
+          token1Decimals: v.token1Decimals ?? 18,
+          vaultIsToken0: v.vaultIsToken0 ?? true,
+          dexPoolLiquidityUsdMicro: parseDecimalToScaled("dexPoolLiquidityUsd", v.dexPoolLiquidityUsd ?? "10000000", 6),
+          vaultInstantCapacityUsdMicro: parseDecimalToScaled("vaultInstantCapacityUsd", v.vaultInstantCapacityUsd ?? "250000", 6),
+          maxFlashLoanUsdMicro: parseDecimalToScaled("maxFlashLoanUsd", v.maxFlashLoanUsd ?? "500000", 6),
+          gasCostUsdMicro: parseDecimalToScaled("gasCostUsd", v.gasCostUsd ?? "1", 6),
+          flashLoanFeeBps: BigInt(v.flashLoanFeeBps ?? 0),
+          dexSwapFeeBps: BigInt(v.dexSwapFeeBps ?? 1),
+          vaultFeeBps: BigInt(v.vaultFeeBps ?? 0),
+          blocksSinceRebase,
+          timestampMs: nowBig,
+          nowMs: nowBig,
+        },
+        cfg,
+      );
+    });
+
+    const plans = results.filter((r) => r.executable).map(buildRebaseArbPlan);
+    return {
+      scanner: SCANNER_NAME,
+      status: "OK",
+      results,
+      plans,
+      summary: {
+        blockNumber: head.number,
+        blockTimestampS: head.timestampS,
+        vaultsEvaluated: results.length,
+        rebaseJumpsDetected: results.filter((r) => r.rebaseJumpDetected).length,
+        executableCount: plans.length,
+      },
+    };
+  } catch (e) {
+    return {
+      scanner: SCANNER_NAME,
+      status: "ERROR",
+      error: e?.code || "SCAN_ERROR",
+      results: [],
+      plans: [],
+      summary: { detail: errText(e, 180) },
+    };
+  }
+}
