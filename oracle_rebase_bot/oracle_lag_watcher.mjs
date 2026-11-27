@@ -1,0 +1,721 @@
+/**
+ * APEX Oracle-Lag Deviation & Heartbeat Pre-Stager (Wave 18-B, Pure Lane A).
+ *
+ * Compares off-chain reference mid prices (CEX / Hyperliquid allMids) against on-chain push/pull oracle feeds
+ * (Chainlink / RedStone `latestRoundData()` or Pyth `getPriceUnsafe()`), computes exact BigInt `divergenceBp`,
+ * predicts imminent on-chain oracle pushes when:
+ *   |divergenceBp| >= deviationThresholdBp   OR   nowS - updatedAtS >= heartbeatS - preStageLeadS
+ * and pre-stages zero-capital liquidation backrun or PMM oracle-backrun bundles with exact BigInt profit math.
+ *
+ * Strictly dry-run / read-only: emits dryRun plans (`broadcast: false`), never signs or submits transactions.
+ */
+import {
+  WAD,
+  BPS,
+  USD_MICRO,
+  BROADCAST_CAPABLE,
+  SafetyError,
+  FN_LATEST_ROUND_DATA,
+  FN_DECIMALS,
+  FN_PYTH_GET_PRICE_UNSAFE,
+  absBig,
+  minBig,
+  mulDivFloor,
+  mulDivCeil,
+  scaleToWad,
+  parseDecimalToScaled,
+  parseFlag01,
+  reqBig,
+  reqPos,
+  reqBps,
+  reqInt,
+  reqId,
+  reqAddress,
+  reqBytes32,
+  freshnessSkip,
+  callMany,
+  getHead,
+  fetchPublicJson,
+  readJsonFile,
+  splitList,
+  errText,
+} from "./rpc_safety.mjs";
+
+export const SCANNER_NAME = "oracle_lag";
+export const ACTION_PRESTAGE = "PRESTAGE";
+export const ACTION_SKIP = "SKIP";
+
+export const TRIGGER_NONE = "NONE";
+export const TRIGGER_DEVIATION = "DEVIATION_THRESHOLD";
+export const TRIGGER_HEARTBEAT = "HEARTBEAT_IMMINENT";
+export const TRIGGER_BOTH = "DEVIATION_AND_HEARTBEAT";
+
+export const BUNDLE_LIQUIDATION_BACKRUN = "LIQUIDATION_BACKRUN";
+export const BUNDLE_PMM_BACKRUN = "PMM_ORACLE_BACKRUN";
+
+const PRICE_USD_SCALE = 10n ** 30n; // (qtyWad [1e18] * priceWad [1e18]) / 1e30 -> USD micro [1e6]
+
+/**
+ * Validate raw on-chain oracle round/price data and convert to WAD (1e18) price.
+ * Fails closed on zero, negative, stale, future-dated, incomplete-round, or wide-confidence data.
+ */
+export function normalizeOnChainOracle(oracle, { nowS, heartbeatS, maxStaleGraceS = 60n, maxOracleAgeS = null, maxConfidenceBp = 50n }) {
+  if (!oracle || typeof oracle !== "object") {
+    return { ok: false, skipReason: "MALFORMED_ORACLE_DATA" };
+  }
+  const kind = String(oracle.oracleKind || "chainlink").toLowerCase();
+  let priceWad;
+  let updatedAtS;
+  let confidenceBp = 0n;
+
+  if (kind === "pyth") {
+    if (
+      typeof oracle.price !== "bigint" ||
+      typeof oracle.conf !== "bigint" ||
+      !Number.isSafeInteger(oracle.expo) ||
+      typeof oracle.publishTimeS !== "bigint"
+    ) {
+      return { ok: false, skipReason: "MALFORMED_PYTH_DATA" };
+    }
+    if (oracle.price <= 0n) return { ok: false, skipReason: "NON_POSITIVE_ORACLE_ANSWER" };
+    if (oracle.conf < 0n) return { ok: false, skipReason: "NEGATIVE_ORACLE_CONFIDENCE" };
+    const shift = 18 + oracle.expo;
+    if (shift < -36 || shift > 36) return { ok: false, skipReason: "ORACLE_EXPO_OUT_OF_RANGE" };
+    priceWad = shift >= 0 ? oracle.price * 10n ** BigInt(shift) : oracle.price / 10n ** BigInt(-shift);
+    if (priceWad <= 0n) return { ok: false, skipReason: "NON_POSITIVE_ORACLE_ANSWER" };
+    confidenceBp = mulDivCeil(oracle.conf, BPS, oracle.price);
+    if (confidenceBp > maxConfidenceBp) return { ok: false, skipReason: "WIDE_ORACLE_CONFIDENCE" };
+    updatedAtS = oracle.publishTimeS;
+  } else {
+    // Chainlink / RedStone latestRoundData() -> (roundId, answer, startedAt, updatedAt, answeredInRound)
+    const { roundId, answer, updatedAtS: uAt, answeredInRound, decimals = 8 } = oracle;
+    if (typeof answer !== "bigint" || typeof uAt !== "bigint") {
+      return { ok: false, skipReason: "MALFORMED_ORACLE_DATA" };
+    }
+    if (!Number.isSafeInteger(decimals) || decimals < 0 || decimals > 36) {
+      return { ok: false, skipReason: "INVALID_ORACLE_DECIMALS" };
+    }
+    if (answer <= 0n) return { ok: false, skipReason: "NON_POSITIVE_ORACLE_ANSWER" };
+    if (roundId !== undefined && answeredInRound !== undefined) {
+      if (typeof roundId !== "bigint" || typeof answeredInRound !== "bigint") {
+        return { ok: false, skipReason: "MALFORMED_ORACLE_ROUND" };
+      }
+      if (roundId <= 0n || answeredInRound < roundId) {
+        return { ok: false, skipReason: "INCOMPLETE_ORACLE_ROUND" };
+      }
+    }
+    priceWad = scaleToWad(answer, decimals);
+    if (priceWad <= 0n) return { ok: false, skipReason: "NON_POSITIVE_ORACLE_ANSWER" };
+    updatedAtS = uAt;
+  }
+
+  if (updatedAtS <= 0n) return { ok: false, skipReason: "ZERO_ORACLE_TIMESTAMP" };
+  if (typeof nowS !== "bigint" || nowS <= 0n) return { ok: false, skipReason: "INVALID_CLOCK" };
+  if (updatedAtS > nowS) return { ok: false, skipReason: "FUTURE_ORACLE_TIMESTAMP" };
+
+  const ageS = nowS - updatedAtS;
+  const effectiveMaxAgeS = maxOracleAgeS !== null ? maxOracleAgeS : heartbeatS + maxStaleGraceS;
+  if (ageS > effectiveMaxAgeS) {
+    return { ok: false, skipReason: "STALE_ORACLE", ageS, priceWad, updatedAtS };
+  }
+
+  return {
+    ok: true,
+    oracleKind: kind,
+    priceWad,
+    updatedAtS,
+    ageS,
+    confidenceBp,
+  };
+}
+
+/**
+ * Evaluate a single feed for imminent oracle push (deviation threshold OR heartbeat countdown)
+ * and exact BigInt profitability of the pre-staged zero-capital bundle (liquidation or PMM backrun).
+ */
+export function evaluateOracleLagOpportunity(input, cfg = {}) {
+  const minNetProfitUsdMicro = cfg.minNetProfitUsdMicro ?? 5n * USD_MICRO;
+  const maxRefAgeMs = cfg.maxRefAgeMs ?? 15_000n;
+  const maxStaleGraceS = cfg.maxStaleGraceS ?? 60n;
+  const maxConfidenceBp = cfg.maxConfidenceBp ?? 50n;
+
+  const opportunityId = reqId("opportunityId", input.opportunityId);
+  const chain = reqId("chain", input.chain).toLowerCase();
+  const asset = reqId("asset", input.asset);
+  const deviationThresholdBp = reqPos("deviationThresholdBp", input.deviationThresholdBp, BPS);
+  const heartbeatS = reqPos("heartbeatS", input.heartbeatS, 86_400n * 30n);
+  const preStageLeadS = reqBig("preStageLeadS", input.preStageLeadS ?? 30n, { min: 0n, max: heartbeatS });
+  const nowS = reqPos("nowS", input.nowS);
+  const nowMs = input.nowMs !== undefined ? reqPos("nowMs", input.nowMs) : nowS * 1000n;
+
+  const base = {
+    scanner: SCANNER_NAME,
+    opportunityId,
+    chain,
+    asset,
+    oracleProvider: String(input.oracleProvider || input.oracle?.oracleKind || "chainlink").toLowerCase(),
+    refSource: String(input.refSource || "hyperliquid_allmids"),
+    action: ACTION_SKIP,
+    executable: false,
+    imminentPush: false,
+    triggerReason: TRIGGER_NONE,
+    pushDirection: "FLAT",
+    skipReason: null,
+    zeroCapitalRequired: true,
+    dryRun: true,
+    broadcast: BROADCAST_CAPABLE,
+  };
+
+  // 1. Fail-closed validation on off-chain reference mid price & freshness
+  if (typeof input.refMidWad !== "bigint" || input.refMidWad <= 0n) {
+    return { ...base, skipReason: "NON_POSITIVE_REFERENCE_PRICE" };
+  }
+  if (input.refTimestampMs !== undefined) {
+    if (typeof input.refTimestampMs !== "bigint") {
+      return { ...base, skipReason: "MALFORMED_REFERENCE_TIMESTAMP" };
+    }
+    const refFresh = freshnessSkip(input.refTimestampMs, nowMs, maxRefAgeMs);
+    if (refFresh) return { ...base, skipReason: `REF_${refFresh}` };
+  }
+
+  // 2. Fail-closed validation on on-chain oracle reading
+  const maxOracleAgeS = input.maxOracleAgeS !== undefined ? reqPos("maxOracleAgeS", input.maxOracleAgeS) : null;
+  const norm = normalizeOnChainOracle(input.oracle, {
+    nowS,
+    heartbeatS,
+    maxStaleGraceS,
+    maxOracleAgeS,
+    maxConfidenceBp,
+  });
+  if (!norm.ok) {
+    return {
+      ...base,
+      onChainPriceWad: norm.priceWad ?? 0n,
+      refMidWad: input.refMidWad,
+      oracleAgeS: norm.ageS ?? null,
+      skipReason: norm.skipReason,
+    };
+  }
+
+  const onChainPriceWad = norm.priceWad;
+  const refMidWad = input.refMidWad;
+  const oracleAgeS = norm.ageS;
+  const heartbeatRemainingS = heartbeatS - oracleAgeS;
+
+  // Exact signed & absolute divergence in bps and WAD
+  const priceDiffWad = refMidWad - onChainPriceWad;
+  const absPriceDiffWad = absBig(priceDiffWad);
+  const divergenceBp = (priceDiffWad * BPS) / onChainPriceWad;
+  const absDivergenceBp = absBig(divergenceBp);
+  const pushDirection = priceDiffWad > 0n ? "UP" : priceDiffWad < 0n ? "DOWN" : "FLAT";
+
+  const deviationTriggered = absDivergenceBp >= deviationThresholdBp;
+  const heartbeatTriggered = oracleAgeS >= heartbeatS - preStageLeadS;
+  const imminentPush = deviationTriggered || heartbeatTriggered;
+
+  let triggerReason = TRIGGER_NONE;
+  if (deviationTriggered && heartbeatTriggered) triggerReason = TRIGGER_BOTH;
+  else if (deviationTriggered) triggerReason = TRIGGER_DEVIATION;
+  else if (heartbeatTriggered) triggerReason = TRIGGER_HEARTBEAT;
+
+  const telemetry = {
+    ...base,
+    onChainPriceWad,
+    refMidWad,
+    divergenceBp,
+    absDivergenceBp,
+    deviationThresholdBp,
+    oracleUpdatedAtS: norm.updatedAtS,
+    oracleAgeS,
+    heartbeatS,
+    preStageLeadS,
+    heartbeatRemainingS,
+    deviationTriggered,
+    heartbeatTriggered,
+    imminentPush,
+    triggerReason,
+    pushDirection,
+  };
+
+  // 3. Evaluate pre-staged zero-capital bundle economics
+  const strategyKind = input.candidatePosition ? BUNDLE_LIQUIDATION_BACKRUN : BUNDLE_PMM_BACKRUN;
+
+  if (strategyKind === BUNDLE_LIQUIDATION_BACKRUN) {
+    const pos = input.candidatePosition;
+    const collateralQtyWad = reqPos("candidatePosition.collateralQtyWad", pos.collateralQtyWad);
+    const debtUsdMicro = reqPos("candidatePosition.debtUsdMicro", pos.debtUsdMicro);
+    const lltvWad = reqPos("candidatePosition.lltvWad", pos.lltvWad, WAD);
+    const liquidationBonusBps = reqBps("candidatePosition.liquidationBonusBps", pos.liquidationBonusBps);
+    const closeFactorWad = reqPos("candidatePosition.closeFactorWad", pos.closeFactorWad ?? WAD, WAD);
+    const flashLoanFeeBps = reqBps("candidatePosition.flashLoanFeeBps", pos.flashLoanFeeBps ?? 0n);
+    const dexSwapFeeBps = reqBps("candidatePosition.dexSwapFeeBps", pos.dexSwapFeeBps ?? 5n);
+    const dexSlippageBps = reqBps("candidatePosition.dexSlippageBps", pos.dexSlippageBps ?? 15n);
+    const priorityBidShareBps = reqBps("candidatePosition.priorityBidShareBps", pos.priorityBidShareBps ?? 3000n, { max: 5000n });
+    const gasCostUsdMicro = reqBig("candidatePosition.gasCostUsdMicro", pos.gasCostUsdMicro ?? 0n);
+    const maxFlashLoanUsdMicro = reqBig("candidatePosition.maxFlashLoanUsdMicro", pos.maxFlashLoanUsdMicro ?? 500_000n * USD_MICRO);
+
+    const currentCollUsdMicro = mulDivFloor(collateralQtyWad, onChainPriceWad, PRICE_USD_SCALE);
+    const projectedCollUsdMicro = mulDivFloor(collateralQtyWad, refMidWad, PRICE_USD_SCALE);
+    const currentHfWad = mulDivFloor(currentCollUsdMicro, lltvWad, debtUsdMicro);
+    const projectedHfWad = mulDivFloor(projectedCollUsdMicro, lltvWad, debtUsdMicro);
+    const alreadyLiquidatable = currentHfWad < WAD;
+    const oevUnlock = !alreadyLiquidatable && projectedHfWad < WAD;
+
+    const liqBase = {
+      ...telemetry,
+      bundleKind: BUNDLE_LIQUIDATION_BACKRUN,
+      lendingProtocol: String(pos.lendingProtocol || "morpho_blue"),
+      positionId: pos.positionId ? reqId("candidatePosition.positionId", pos.positionId) : `${opportunityId}-pos`,
+      currentHealthFactorWad: currentHfWad,
+      projectedHealthFactorWad: projectedHfWad,
+      alreadyLiquidatable,
+      oevUnlock,
+    };
+
+    if (!imminentPush && !alreadyLiquidatable) {
+      return { ...liqBase, skipReason: "NO_IMMINENT_ORACLE_PUSH" };
+    }
+    if (projectedHfWad >= WAD) {
+      return { ...liqBase, skipReason: "POSITION_HEALTHY_POST_PUSH" };
+    }
+    if (maxFlashLoanUsdMicro <= 0n) {
+      return { ...liqBase, skipReason: "ZERO_FLASH_LOAN_CAPACITY" };
+    }
+
+    const maxRepayClose = mulDivFloor(debtUsdMicro, closeFactorWad, WAD);
+    const maxRepayColl = mulDivFloor(projectedCollUsdMicro, BPS, BPS + liquidationBonusBps);
+    const repayUsdMicro = minBig(maxRepayClose, maxRepayColl, maxFlashLoanUsdMicro);
+    if (repayUsdMicro <= 0n) {
+      return { ...liqBase, skipReason: "ZERO_REPAY_SIZE" };
+    }
+
+    const grossBonusUsdMicro = mulDivFloor(repayUsdMicro, liquidationBonusBps, BPS);
+    const seizedUsdMicro = repayUsdMicro + grossBonusUsdMicro;
+    const flashFeeUsdMicro = mulDivCeil(repayUsdMicro, flashLoanFeeBps, BPS);
+    const dexCostUsdMicro = mulDivCeil(seizedUsdMicro, dexSwapFeeBps + dexSlippageBps, BPS);
+    const preBidCostUsdMicro = flashFeeUsdMicro + dexCostUsdMicro + gasCostUsdMicro;
+    const preBidNetUsdMicro = grossBonusUsdMicro - preBidCostUsdMicro;
+    const priorityBidUsdMicro = preBidNetUsdMicro > 0n ? mulDivCeil(preBidNetUsdMicro, priorityBidShareBps, BPS) : 0n;
+    const totalCostUsdMicro = preBidCostUsdMicro + priorityBidUsdMicro;
+    const netProfitUsdMicro = grossBonusUsdMicro - totalCostUsdMicro;
+    const netMarginBps = (netProfitUsdMicro * BPS) / repayUsdMicro;
+
+    let skipReason = null;
+    if (netProfitUsdMicro <= 0n) skipReason = "NON_POSITIVE_NET_PROFIT";
+    else if (netProfitUsdMicro < minNetProfitUsdMicro) skipReason = "BELOW_MIN_NET_PROFIT_HURDLE";
+
+    const executable = skipReason === null;
+    return {
+      ...liqBase,
+      action: executable ? ACTION_PRESTAGE : ACTION_SKIP,
+      executable,
+      skipReason,
+      repayUsdMicro: executable ? repayUsdMicro : 0n,
+      grossProfitUsdMicro: grossBonusUsdMicro,
+      flashFeeUsdMicro,
+      dexCostUsdMicro,
+      gasCostUsdMicro,
+      priorityBidUsdMicro,
+      totalCostUsdMicro,
+      netProfitUsdMicro,
+      netMarginBps,
+    };
+  }
+
+  // PMM / Oracle-backrun bundle
+  const pmm = input.pmmOpportunity || {};
+  const pmmMaxFillUsdMicro = reqBig("pmmOpportunity.maxFillUsdMicro", pmm.maxFillUsdMicro ?? 100_000n * USD_MICRO);
+  const maxFlashLoanUsdMicro = reqBig("pmmOpportunity.maxFlashLoanUsdMicro", pmm.maxFlashLoanUsdMicro ?? 250_000n * USD_MICRO);
+  const flashLoanFeeBps = reqBps("pmmOpportunity.flashLoanFeeBps", pmm.flashLoanFeeBps ?? 0n);
+  const dexSwapFeeBps = reqBps("pmmOpportunity.dexSwapFeeBps", pmm.dexSwapFeeBps ?? 5n);
+  const dexSlippageBps = reqBps("pmmOpportunity.dexSlippageBps", pmm.dexSlippageBps ?? 5n);
+  const gasCostUsdMicro = reqBig("pmmOpportunity.gasCostUsdMicro", pmm.gasCostUsdMicro ?? 0n);
+
+  const pmmBase = {
+    ...telemetry,
+    bundleKind: BUNDLE_PMM_BACKRUN,
+    venue: String(pmm.venue || "pmm_oracle_pool"),
+  };
+
+  if (!imminentPush) {
+    return { ...pmmBase, skipReason: "NO_IMMINENT_ORACLE_PUSH" };
+  }
+  if (absPriceDiffWad === 0n) {
+    return { ...pmmBase, skipReason: "ZERO_ORACLE_DIVERGENCE" };
+  }
+  const notionalUsdMicro = minBig(pmmMaxFillUsdMicro, maxFlashLoanUsdMicro);
+  if (notionalUsdMicro <= 0n) {
+    return { ...pmmBase, skipReason: "ZERO_FILL_CAPACITY" };
+  }
+
+  const grossProfitUsdMicro = mulDivFloor(notionalUsdMicro, absPriceDiffWad, onChainPriceWad);
+  const flashFeeUsdMicro = mulDivCeil(notionalUsdMicro, flashLoanFeeBps, BPS);
+  const dexCostUsdMicro = mulDivCeil(notionalUsdMicro, dexSwapFeeBps + dexSlippageBps, BPS);
+  const totalCostUsdMicro = flashFeeUsdMicro + dexCostUsdMicro + gasCostUsdMicro;
+  const netProfitUsdMicro = grossProfitUsdMicro - totalCostUsdMicro;
+  const netMarginBps = (netProfitUsdMicro * BPS) / notionalUsdMicro;
+
+  let skipReason = null;
+  if (netProfitUsdMicro <= 0n) skipReason = "NON_POSITIVE_NET_PROFIT";
+  else if (netProfitUsdMicro < minNetProfitUsdMicro) skipReason = "BELOW_MIN_NET_PROFIT_HURDLE";
+
+  const executable = skipReason === null;
+  return {
+    ...pmmBase,
+    action: executable ? ACTION_PRESTAGE : ACTION_SKIP,
+    executable,
+    skipReason,
+    notionalUsdMicro: executable ? notionalUsdMicro : 0n,
+    grossProfitUsdMicro,
+    flashFeeUsdMicro,
+    dexCostUsdMicro,
+    gasCostUsdMicro,
+    totalCostUsdMicro,
+    netProfitUsdMicro,
+    netMarginBps,
+  };
+}
+
+export function buildPreStagePlan(result) {
+  return {
+    kind: "ORACLE_LAG_PRESTAGE_PLAN",
+    scanner: SCANNER_NAME,
+    opportunityId: result.opportunityId,
+    chain: result.chain,
+    asset: result.asset,
+    bundleKind: result.bundleKind,
+    triggerReason: result.triggerReason,
+    pushDirection: result.pushDirection,
+    divergenceBp: result.divergenceBp,
+    heartbeatRemainingS: result.heartbeatRemainingS,
+    netProfitUsdMicro: result.netProfitUsdMicro,
+    grossProfitUsdMicro: result.grossProfitUsdMicro,
+    totalCostUsdMicro: result.totalCostUsdMicro,
+    level: result.deviationTriggered ? "IMMINENT_DEVIATION" : "IMMINENT_HEARTBEAT",
+    dryRun: true,
+    broadcast: BROADCAST_CAPABLE,
+    steps:
+      result.bundleKind === BUNDLE_LIQUIDATION_BACKRUN
+        ? [
+            `pre-stage 0bp flash borrow (${result.repayUsdMicro} usdMicro)`,
+            `backrun ${result.oracleProvider} push -> liquidate ${result.positionId} on ${result.lendingProtocol}`,
+            "unwind seized collateral on DEX & repay flash loan atomically",
+          ]
+        : [
+            `pre-stage 0bp flash borrow (${result.notionalUsdMicro} usdMicro)`,
+            `backrun ${result.oracleProvider} push (${result.pushDirection} ${result.divergenceBp} bp) on ${result.venue}`,
+            "hedge/unwind on liquid spot venue & repay flash loan atomically",
+          ],
+  };
+}
+
+export function oracleLagConfigFromEnv(env = process.env) {
+  const enabled = parseFlag01("ORACLE_LAG_ENABLED", env.ORACLE_LAG_ENABLED, true);
+  const rpcUrls = splitList(env.ORACLE_LAG_RPC_URLS || env.ORACLE_REBASE_RPC_URLS);
+  const chainId = reqInt("ORACLE_LAG_CHAIN_ID", Number(env.ORACLE_LAG_CHAIN_ID || 1), { min: 1 });
+  return {
+    enabled,
+    rpcUrls,
+    chainId,
+    chainName: String(env.ORACLE_LAG_CHAIN_NAME || "ethereum").toLowerCase(),
+    feedsFile: env.ORACLE_LAG_FEEDS_FILE || "",
+    refQuotesFile: env.ORACLE_LAG_REF_QUOTES_FILE || "",
+    hlInfoUrl: env.ORACLE_LAG_HL_INFO_URL || "",
+    minNetProfitUsdMicro: parseDecimalToScaled("ORACLE_LAG_MIN_NET_PROFIT_USD", env.ORACLE_LAG_MIN_NET_PROFIT_USD || "5", 6),
+    maxRefAgeMs: BigInt(reqInt("ORACLE_LAG_MAX_REF_AGE_MS", Number(env.ORACLE_LAG_MAX_REF_AGE_MS || 15_000), { min: 100 })),
+    maxStaleGraceS: BigInt(reqInt("ORACLE_LAG_MAX_STALE_GRACE_S", Number(env.ORACLE_LAG_MAX_STALE_GRACE_S || 60), { min: 0 })),
+  };
+}
+
+export function sampleOracleLagInputs(nowMs) {
+  const nowS = BigInt(Math.floor(nowMs / 1000));
+  const nowBigMs = BigInt(nowMs);
+  return [
+    // 1. Chainlink ETH/USD deviation-threshold breach (-65 bp vs 50 bp threshold) unlocking Morpho liquidation
+    {
+      opportunityId: "oracle-eth-chainlink-liq-01",
+      chain: "ethereum",
+      asset: "ETH",
+      oracleProvider: "chainlink",
+      refSource: "hyperliquid_allmids",
+      refMidWad: 3_179_200_000_000_000_000_000n, // $3,179.20
+      refTimestampMs: nowBigMs - 400n,
+      deviationThresholdBp: 50n,
+      heartbeatS: 3600n,
+      preStageLeadS: 30n,
+      nowS,
+      nowMs: nowBigMs,
+      oracle: {
+        oracleKind: "chainlink",
+        roundId: 110680464442257320001n,
+        answeredInRound: 110680464442257320001n,
+        answer: 320_000_000_000n, // $3,200.00 (8 decimals)
+        decimals: 8,
+        updatedAtS: nowS - 420n,
+      },
+      candidatePosition: {
+        positionId: "morpho-eth-usdc-borrower-01",
+        lendingProtocol: "morpho_blue",
+        collateralQtyWad: 40n * WAD, // 40 ETH
+        debtUsdMicro: 110_000n * USD_MICRO, // $110k debt
+        lltvWad: 860_000_000_000_000_000n, // 86% LLTV (HF at $3200 = 1.0007, at $3179.20 = 0.9942 -> OEV unlock!)
+        liquidationBonusBps: 450n,
+        closeFactorWad: WAD,
+        flashLoanFeeBps: 0n,
+        dexSwapFeeBps: 5n,
+        dexSlippageBps: 15n,
+        priorityBidShareBps: 3000n,
+        gasCostUsdMicro: 12n * USD_MICRO,
+        maxFlashLoanUsdMicro: 500_000n * USD_MICRO,
+      },
+    },
+    // 2. RedStone HYPE/USD heartbeat countdown (10s left before 180s heartbeat) with +35 bp divergence -> PMM backrun
+    {
+      opportunityId: "oracle-hyperevm-hype-hb-02",
+      chain: "hyperevm",
+      asset: "HYPE",
+      oracleProvider: "redstone",
+      refSource: "hyperliquid_allmids",
+      refMidWad: 28_600_000_000_000_000_000n, // $28.60 (+35 bp vs $28.50)
+      refTimestampMs: nowBigMs - 250n,
+      deviationThresholdBp: 50n,
+      heartbeatS: 180n,
+      preStageLeadS: 20n,
+      nowS,
+      nowMs: nowBigMs,
+      oracle: {
+        oracleKind: "redstone",
+        roundId: 90012n,
+        answeredInRound: 90012n,
+        answer: 2_850_000_000n, // $28.50 (8 decimals)
+        decimals: 8,
+        updatedAtS: nowS - 170n, // 10s until heartbeat!
+      },
+      pmmOpportunity: {
+        venue: "hyperevm_pmm_backrun",
+        maxFillUsdMicro: 80_000n * USD_MICRO,
+        maxFlashLoanUsdMicro: 250_000n * USD_MICRO,
+        flashLoanFeeBps: 0n,
+        dexSwapFeeBps: 5n,
+        dexSlippageBps: 8n,
+        gasCostUsdMicro: 50_000n, // $0.05
+      },
+    },
+    // 3. Calm BTC/USD feed (10 bp divergence < 50 bp threshold, 2000s until heartbeat) -> skipped cleanly
+    {
+      opportunityId: "oracle-arb-btc-calm-03",
+      chain: "arbitrum",
+      asset: "BTC",
+      oracleProvider: "chainlink",
+      refSource: "hyperliquid_allmids",
+      refMidWad: 95_095_000_000_000_000_000_000n, // $95,095 (+10 bp)
+      refTimestampMs: nowBigMs - 300n,
+      deviationThresholdBp: 50n,
+      heartbeatS: 3600n,
+      preStageLeadS: 30n,
+      nowS,
+      nowMs: nowBigMs,
+      oracle: {
+        oracleKind: "chainlink",
+        roundId: 50001n,
+        answeredInRound: 50001n,
+        answer: 9_500_000_000_000n, // $95,000
+        decimals: 8,
+        updatedAtS: nowS - 1600n,
+      },
+      pmmOpportunity: {
+        venue: "arb_pmm",
+        maxFillUsdMicro: 50_000n * USD_MICRO,
+        gasCostUsdMicro: 500_000n,
+      },
+    },
+  ];
+}
+
+async function fetchRefMids({ cfg, fetchImpl, nowMs }) {
+  if (cfg.refQuotesFile) {
+    const raw = readJsonFile("ORACLE_LAG_REF_QUOTES_FILE", cfg.refQuotesFile);
+    if (!raw || typeof raw !== "object" || !raw.mids || typeof raw.mids !== "object") {
+      throw new SafetyError("INPUT_FILE_INVALID", "ref quotes file requires { generatedAtMs, mids }");
+    }
+    const tsMs = BigInt(reqInt("refQuotes.generatedAtMs", raw.generatedAtMs, { min: 1 }));
+    const mids = {};
+    for (const [sym, px] of Object.entries(raw.mids)) {
+      mids[sym.toUpperCase()] = { priceWad: parseDecimalToScaled(`mids.${sym}`, px, 18), timestampMs: tsMs };
+    }
+    return { source: "ref_quotes_file", mids };
+  }
+  if (cfg.hlInfoUrl) {
+    const raw = await fetchPublicJson(cfg.hlInfoUrl, { method: "POST", body: { type: "allMids" }, fetchImpl });
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new SafetyError("FEED_MALFORMED", "Hyperliquid allMids response must be an object");
+    }
+    const tsMs = BigInt(nowMs);
+    const mids = {};
+    for (const [sym, px] of Object.entries(raw)) {
+      if (typeof px !== "string" || !/^\d+(\.\d+)?$/.test(px)) continue;
+      try {
+        mids[sym.toUpperCase()] = { priceWad: parseDecimalToScaled(`allMids.${sym}`, px, 18), timestampMs: tsMs };
+      } catch {
+        /* ignore overly precise / malformed exotic tickers */
+      }
+    }
+    return { source: "hyperliquid_allmids", mids };
+  }
+  return null;
+}
+
+export async function scanOracleLag({ cfg, rpc, fetchImpl = globalThis.fetch, nowMs = Date.now(), sample = false } = {}) {
+  if (!cfg.enabled) {
+    return { scanner: SCANNER_NAME, status: "DISABLED", results: [], plans: [], summary: {} };
+  }
+  if (sample) {
+    const inputs = sampleOracleLagInputs(nowMs);
+    const results = inputs.map((inp) => evaluateOracleLagOpportunity(inp, cfg));
+    const plans = results.filter((r) => r.executable).map(buildPreStagePlan);
+    return {
+      scanner: SCANNER_NAME,
+      status: "OK",
+      results,
+      plans,
+      summary: {
+        mode: "offline_sample",
+        feedsEvaluated: results.length,
+        imminentCount: results.filter((r) => r.imminentPush).length,
+        preStagedCount: plans.length,
+      },
+    };
+  }
+  if (!rpc || !cfg.feedsFile) {
+    return { scanner: SCANNER_NAME, status: "UNCONFIGURED", results: [], plans: [], summary: {} };
+  }
+
+  try {
+    const feeds = readJsonFile("ORACLE_LAG_FEEDS_FILE", cfg.feedsFile);
+    if (!Array.isArray(feeds) || !feeds.length) {
+      throw new SafetyError("INPUT_FILE_INVALID", "feeds file must be a non-empty JSON array");
+    }
+    const refData = await fetchRefMids({ cfg, fetchImpl, nowMs });
+    if (!refData) {
+      return {
+        scanner: SCANNER_NAME,
+        status: "UNCONFIGURED",
+        results: [],
+        plans: [],
+        summary: { detail: "no reference mid feed configured (set ORACLE_LAG_HL_INFO_URL or ORACLE_LAG_REF_QUOTES_FILE)" },
+      };
+    }
+
+    const head = await getHead(rpc);
+    const calls = [];
+    const callMeta = [];
+
+    for (let idx = 0; idx < feeds.length; idx++) {
+      const f = feeds[idx];
+      const kind = String(f.oracleKind || "chainlink").toLowerCase();
+      const addr = reqAddress(`feeds[${idx}].feedAddress`, f.feedAddress);
+      if (kind === "pyth") {
+        const priceId = reqBytes32(`feeds[${idx}].priceId`, f.priceId);
+        calls.push({ target: addr, fn: FN_PYTH_GET_PRICE_UNSAFE, args: [priceId] });
+        callMeta.push({ idx, role: "pyth" });
+      } else {
+        calls.push({ target: addr, fn: FN_LATEST_ROUND_DATA, args: [] });
+        callMeta.push({ idx, role: "round" });
+        if (f.decimals === undefined) {
+          calls.push({ target: addr, fn: FN_DECIMALS, args: [] });
+          callMeta.push({ idx, role: "decimals" });
+        }
+      }
+    }
+
+    const replies = await callMany(rpc, calls, { blockTag: `0x${head.number.toString(16)}` });
+    const perFeed = feeds.map((f) => ({
+      decimals: f.decimals !== undefined ? Number(f.decimals) : null,
+      oracle: null,
+      error: null,
+    }));
+
+    for (let i = 0; i < replies.length; i++) {
+      const { idx, role } = callMeta[i];
+      const rep = replies[i];
+      if (!rep.ok) {
+        perFeed[idx].error = rep.error;
+        continue;
+      }
+      if (role === "decimals") {
+        perFeed[idx].decimals = Number(rep.value[0]);
+      } else if (role === "round") {
+        const [roundId, answer, _startedAt, updatedAtS, answeredInRound] = rep.value;
+        perFeed[idx].oracle = { oracleKind: String(feeds[idx].oracleKind || "chainlink").toLowerCase(), roundId, answer, updatedAtS, answeredInRound };
+      } else if (role === "pyth") {
+        const [[price, conf, expo, publishTimeS]] = rep.value;
+        perFeed[idx].oracle = { oracleKind: "pyth", price, conf, expo: Number(expo), publishTimeS };
+      }
+    }
+
+    const nowBigMs = BigInt(nowMs);
+    const results = feeds.map((f, idx) => {
+      const assetKey = String(f.asset || "").toUpperCase();
+      const refEntry = refData.mids[assetKey];
+      const pf = perFeed[idx];
+      const oracle = pf.oracle
+        ? pf.oracle.oracleKind === "pyth"
+          ? pf.oracle
+          : { ...pf.oracle, decimals: pf.decimals ?? 8 }
+        : null;
+      return evaluateOracleLagOpportunity(
+        {
+          opportunityId: f.opportunityId || `oracle-${cfg.chainName}-${assetKey.toLowerCase()}-${idx}`,
+          chain: f.chain || cfg.chainName,
+          asset: f.asset,
+          oracleProvider: f.oracleKind || "chainlink",
+          refSource: refData.source,
+          refMidWad: refEntry ? refEntry.priceWad : 0n,
+          refTimestampMs: refEntry ? refEntry.timestampMs : undefined,
+          deviationThresholdBp: BigInt(f.deviationThresholdBp ?? 50),
+          heartbeatS: BigInt(f.heartbeatS ?? 3600),
+          preStageLeadS: BigInt(f.preStageLeadS ?? 30),
+          nowS: head.timestampS,
+          nowMs: nowBigMs,
+          oracle,
+          pmmOpportunity: f.pmmOpportunity
+            ? {
+                venue: f.pmmOpportunity.venue,
+                maxFillUsdMicro: parseDecimalToScaled("maxFillUsd", f.pmmOpportunity.maxFillUsd ?? "50000", 6),
+                maxFlashLoanUsdMicro: parseDecimalToScaled("maxFlashLoanUsd", f.pmmOpportunity.maxFlashLoanUsd ?? "250000", 6),
+                flashLoanFeeBps: BigInt(f.pmmOpportunity.flashLoanFeeBps ?? 0),
+                dexSwapFeeBps: BigInt(f.pmmOpportunity.dexSwapFeeBps ?? 5),
+                dexSlippageBps: BigInt(f.pmmOpportunity.dexSlippageBps ?? 5),
+                gasCostUsdMicro: parseDecimalToScaled("gasCostUsd", f.pmmOpportunity.gasCostUsd ?? "1", 6),
+              }
+            : undefined,
+        },
+        cfg,
+      );
+    });
+
+    const plans = results.filter((r) => r.executable).map(buildPreStagePlan);
+    return {
+      scanner: SCANNER_NAME,
+      status: "OK",
+      results,
+      plans,
+      summary: {
+        blockNumber: head.number,
+        blockTimestampS: head.timestampS,
+        feedsEvaluated: results.length,
+        imminentCount: results.filter((r) => r.imminentPush).length,
+        preStagedCount: plans.length,
+      },
+    };
+  } catch (e) {
+    return {
+      scanner: SCANNER_NAME,
+      status: "ERROR",
+      error: e?.code || "SCAN_ERROR",
+      results: [],
+      plans: [],
+      summary: { detail: errText(e, 180) },
+    };
+  }
+}

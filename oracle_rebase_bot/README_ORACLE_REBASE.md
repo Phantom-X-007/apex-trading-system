@@ -1,0 +1,89 @@
+# APEX Oracle-Lag, Rebase-Block & Pendle Bot (Wave 18-B, Pure Lane A)
+
+Standalone, **strictly disarmed, read-only** Node.js ESM watcher implementing three zero-capital deterministic
+state-transition scanners matching our verified Nov 2026 quant spec in
+[`apex/oracle_lag_and_rebase_arb_engine.py`](../apex/oracle_lag_and_rebase_arb_engine.py) and
+[`apex/oev_oracle_engine.py`](../apex/oev_oracle_engine.py) in pure exact `BigInt`:
+
+| Scanner | Module | What It Detects |
+|---|---|---|
+| **Oracle-Lag Deviation & Heartbeat Pre-Stager** | [`oracle_lag_watcher.mjs`](oracle_lag_watcher.mjs) | Compares off-chain reference mids (`CEX / Hyperliquid allMids`) vs on-chain feeds (`Chainlink` / `RedStone` `latestRoundData()` or `Pyth` `getPriceUnsafe()`). Computes exact `divergenceBp`, predicts imminent oracle pushes when `\|divergenceBp\| >= deviationThresholdBp` OR `nowS - updatedAtS >= heartbeatS - preStageLeadS`, and pre-stages zero-capital liquidation / PMM backrun bundles in exact `BigInt`. |
+| **LST & Yield-Token Rebase-Block Arb Scanner** | [`rebase_arb_scanner.mjs`](rebase_arb_scanner.mjs) | Tracks on-chain `convertToAssets(1e18)` / `getPooledEthByShares(1e18)` / `getRate()` for `wstETH`, `weETH`, `kHYPE`, `sUSDe`, `sUSDS` against lagging DEX `sqrtPriceX96` or reserve spot ratios. Detects exact rebase-block rate jumps (`deltaRateBp`) and sizes concave optimal zero-capital flash-swaps with buffer-capped zero-excess-revert protection. |
+| **Pendle `SY <-> PT + YT` Flash-Mint & Maturity Scanner** | [`pendle_arb_scanner.mjs`](pendle_arb_scanner.mjs) | Checks exact `PT + YT == 1.0 SY` parity (`FLASH_MINT_AND_SELL_PT_YT` when `pt + yt > 1`, `FLASH_BUY_PT_YT_AND_REDEEM` when `pt + yt < 1`) net of mint/redeem fee, swap fee, slippage, quadratic impact, and gas; plus near-maturity PT pull-to-par mispricing and post-maturity atomic 1:1 SY redemption. |
+
+[`oracle_rebase_runner.mjs`](oracle_rebase_runner.mjs) runs all three scanners in one coalesced dry-run loop.
+[`rpc_safety.mjs`](rpc_safety.mjs) provides the read-only JSON-RPC failover client, pure-`BigInt` Keccak-256 / ABI /
+Multicall3 helpers, `redactUrl()`, HALT kill switch, and persisted rolling revert-gas circuit breaker.
+
+---
+
+## Non-Negotiable Safety Posture
+
+1. **Strictly Disarmed (`ORACLE_REBASE_LIVE_ARMED=0`):** Any value other than `"0"` (e.g., `"1"`, `"true"`, `"yes"`)
+   is refused immediately with `SafetyError("LIVE_ARMED_REFUSED")` and exit code `2` before any network or disk I/O.
+2. **Read-Only RPC Allowlist:** Only read methods (`eth_call`, `eth_getBlockByNumber`, `eth_chainId`, `eth_gasPrice`,
+   `eth_getLogs`, etc.) are allowed. Any write/send method (`eth_sendRawTransaction`, `eth_sendTransaction`, `eth_sign`,
+   `mev_sendBundle`, ...) throws `SafetyError("RPC_METHOD_FORBIDDEN")` before touching the network.
+3. **Zero External Dependencies:** Pure Node `>=20` / Node 22 ESM built-ins only (`node:crypto`, `node:fs`, `node:path`,
+   `node:url`, `node:buffer`, `node:test`, `node:assert/strict`, global `fetch`). Never requires `npm install`.
+4. **Exact `BigInt` Arithmetic & Fail-Closed Guards:** All WAD (`1e18`), USD-micros (`1e6`), bps (`1e4`), Q64.96
+   `sqrtPriceX96`, and timestamps use exact `BigInt`. Proceeds round down (`mulDivFloor`), costs round up (`mulDivCeil`).
+   Stale, future-dated, zero, negative, incomplete-round, wide-confidence, or malformed data fails closed.
+5. **URL & Secret Redaction:** Every log line, error message, status JSON, and event entry passes through `redactUrl()`
+   (reducing embedded URLs to `scheme://host` or `scheme://host/***`). Zero keys or private tokens in tracked files.
+
+---
+
+## Quickstart & Dry-Run Commands
+
+```powershell
+# Run deterministic offline fixture cycle (zero network required)
+node oracle_rebase_bot/oracle_rebase_runner.mjs --once --offline-sample
+
+# Run full unit test suite (pure node:test, zero dependencies)
+node --test oracle_rebase_bot/test/unit/oracle_rebase.test.mjs
+
+# Syntax check all modules
+node --check oracle_rebase_bot/rpc_safety.mjs
+node --check oracle_rebase_bot/oracle_lag_watcher.mjs
+node --check oracle_rebase_bot/rebase_arb_scanner.mjs
+node --check oracle_rebase_bot/pendle_arb_scanner.mjs
+node --check oracle_rebase_bot/oracle_rebase_runner.mjs
+
+# Live read-only single cycle or coalesced loop (after copying env.example -> .env)
+cd oracle_rebase_bot
+copy env.example .env
+npm run watch:oracle:once
+npm run watch:oracle
+```
+
+Exit codes:
+- `0`: completed cleanly
+- `1`: unexpected internal runtime error
+- `2`: refused (`ORACLE_REBASE_LIVE_ARMED !== "0"`, invalid config, or invalid CLI flags)
+- `3`: halted (`HALT` file present or circuit breaker tripped under `--once`)
+
+---
+
+## State Layout & Kill Switch
+
+All runtime artifacts live under `state/paper/oracle_rebase_bot/` (git-ignored; override with `ORACLE_REBASE_STATE_DIR`
+or `--state-dir`):
+
+| File | Purpose |
+|---|---|
+| `keeper_status.json` | Atomically written per-cycle telemetry (`armed: false`, `dryRun: true`, `broadcastCapable: false`, per-scanner counts, breaker state). |
+| `events.jsonl` | Alert plans, halts, and scanner errors (size-rotated at 5 MB, keeping 3 archives). |
+| `HALT` | Operator kill switch. Create this file (any contents) to immediately pause all scanners; delete it to resume. |
+| `breaker_state.json` | Atomically persisted rolling revert-gas breaker. Trips and writes `HALT` if rolling revert gas exceeds `ORACLE_REBASE_MAX_REVERT_GAS_USD` within `ORACLE_REBASE_REVERT_WINDOW_S` or consecutive reverts hit `ORACLE_REBASE_MAX_CONSECUTIVE_REVERTS`. Corrupt/unreadable state fails closed (tripped). |
+
+---
+
+## Operator JSON Config Schemas (Read-Only Live Mode)
+
+- `ORACLE_LAG_FEEDS_FILE`: JSON array of `{ opportunityId, asset, chain?, oracleKind ("chainlink"|"redstone"|"pyth"), feedAddress, priceId? (pyth bytes32), decimals?, deviationThresholdBp, heartbeatS, preStageLeadS, pmmOpportunity? }`.
+- `REBASE_ARB_VAULTS_FILE`: JSON array of `{ opportunityId, vaultProtocol, vaultSymbol, assetSymbol, vaultAddress, rateMethod ("convertToAssets"|"getPooledEthByShares"|"getRate"), poolAddress, poolKind ("v3_slot0"|"v2_reserves"), token0Decimals?, token1Decimals?, vaultIsToken0?, dexPoolLiquidityUsd, vaultInstantCapacityUsd, maxFlashLoanUsd, gasCostUsd, flashLoanFeeBps?, dexSwapFeeBps?, vaultFeeBps? }`.
+- `PENDLE_ARB_MARKETS_FILE`: JSON array of `{ opportunityId, marketSymbol, sySymbol, marketAddress, oracleAddress?, twapDurationS?, ptPriceInSy?, ytPriceInSy?, syPriceUsd, ptAmmLiquidityUsd, ytAmmLiquidityUsd, maxFlashLoanUsd, gasCostUsd, mintRedeemFeeBps?, swapFeeBps?, swapSlippageBps?, benchmarkApyBps? }`.
+
+> Unconfigured scanners report `UNCONFIGURED` cleanly without crashing other scanners. Any future live-execution adapter
+> belongs in a separate small **Lane B** PR with explicit owner sign-off, never by flipping flags in this Lane A package.

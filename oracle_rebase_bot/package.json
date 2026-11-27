@@ -1,0 +1,15 @@
+{
+  "name": "apex-oracle-rebase-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "APEX Wave 18-B standalone read-only Oracle-Lag Pre-Stager, LST/ERC-4626 Rebase-Block Arb & Pendle PT/YT Flash-Mint Bot. Strictly disarmed (ORACLE_REBASE_LIVE_ARMED=0), zero npm dependencies.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:oracle": "node oracle_rebase_runner.mjs --poll-ms 3000",
+    "watch:oracle:once": "node oracle_rebase_runner.mjs --once",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}
