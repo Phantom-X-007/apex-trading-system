@@ -917,3 +917,348 @@ def test_cli_offline_sample_is_deterministic_and_verified(tmp_path: Path):
     assert parsed["overall_verdict"] == tgp.VERDICT_HOLD_OWNER_GATES
     assert parsed["system_blockers"] == []
     assert len(parsed["owner_checklist"]) > 0
+
+
+# ===========================================================================
+# 6. Wave 13-A: MEV Kit v2.2 Env Allowlist, Sealed Launch Lock, Tracks & ARMED
+# ===========================================================================
+
+def test_mev_env_allowlist_covers_all_v22_keys_and_excludes_secrets():
+    required_v22_keys = {
+        "APEX_HYPEREVM_RPC_URLS",
+        "APEX_MAX_ROLLING_REVERT_GAS_USD",
+        "APEX_REVERT_WINDOW_S",
+        "APEX_REVERT_COOLDOWN_S",
+        "APEX_MIN_OPERATOR_HYPE",
+        "APEX_MAX_BLOCK_AGE_S",
+        "APEX_MAX_BLOCK_LAG",
+        "APEX_SIM_CONCURRENCY",
+        "APEX_LIQ_AT_RISK_HF",
+        "APEX_LIQ_FULL_EVERY_MS",
+        "APEX_TREASURY_ADDRESS",
+    }
+    assert required_v22_keys <= tgp.MEV_ENV_ALLOWLIST
+    for forbidden in ("PRIVATE_KEY", "APEX_DEPLOYER_KEY", "APEX_OPERATOR_KEY", "APEX_SEARCHER_KEY"):
+        assert forbidden not in tgp.MEV_ENV_ALLOWLIST
+
+
+def test_mev_env_v22_rpc_urls_failover_overrides_single_url_without_leaking_secrets(tmp_path: Path):
+    root = _build_full_go_repo(tmp_path)
+    secret_a = "chainstack-secret-token-alpha123"
+    secret_b = "quicknode-secret-token-beta456"
+    _write(
+        root / "mev_bot" / ".env",
+        "\n".join([
+            "APEX_HYPEREVM_RPC_URL=https://rpc.hyperliquid.xyz/evm",
+            f"APEX_HYPEREVM_RPC_URLS=https://tokyo-primary.internal/{secret_a}/evm,https://tokyo-backup.internal/{secret_b}/evm",
+            "APEX_EXECUTOR_ADDRESS=0xAaBbCcDdEeFf0011223344556677889900aAbBcC",
+            "APEX_TREASURY_ADDRESS=0x2222222222222222222222222222222222222222",
+            "APEX_MAX_ROLLING_REVERT_GAS_USD=5.00",
+            "APEX_REVERT_WINDOW_S=3600",
+            "APEX_REVERT_COOLDOWN_S=60",
+            "APEX_MIN_OPERATOR_HYPE=0.15",
+            "APEX_MAX_BLOCK_AGE_S=8",
+            "APEX_MAX_BLOCK_LAG=2",
+            "APEX_SIM_CONCURRENCY=8",
+            "APEX_LIQ_AT_RISK_HF=1.15",
+            "APEX_LIQ_FULL_EVERY_MS=60000",
+            "APEX_MEV_LIVE_ARMED=1",
+        ]) + "\n",
+    )
+    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    assert snap["overall_verdict"] == tgp.VERDICT_GO
+    assert tgp.verify_tuesday_golive_snapshot(snap) is True
+    env_chk = snap["track1_flashloan_mev"]["env_checklist"]
+    assert env_chk["private_rpc_configured"] is True
+    assert env_chk["rpc_urls_configured"] is True
+    assert env_chk["rpc_urls_count"] == 2
+    assert env_chk["treasury_address_configured"] is True
+    assert env_chk["v22_profile_detected"] is True
+    assert env_chk["v22_config_valid"] is True
+    assert env_chk["invalid_keys"] == []
+    dumped = json.dumps(snap)
+    assert secret_a not in dumped
+    assert secret_b not in dumped
+
+
+def test_mev_env_v22_rpc_urls_public_only_or_malformed_fails_closed(tmp_path: Path):
+    root = _build_full_go_repo(tmp_path)
+    _write(
+        root / "mev_bot" / ".env",
+        "\n".join([
+            "APEX_HYPEREVM_RPC_URL=https://private-ignored.internal/evm",
+            "APEX_HYPEREVM_RPC_URLS=https://rpc.hyperliquid.xyz/evm",
+            "APEX_EXECUTOR_ADDRESS=0xAaBbCcDdEeFf0011223344556677889900aAbBcC",
+            "APEX_MEV_LIVE_ARMED=1",
+        ]) + "\n",
+    )
+    t1_pub = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert t1_pub["env_checklist"]["private_rpc_configured"] is False
+    assert _gate_map(t1_pub)["mev_private_rpc"]["category"] == tgp.CATEGORY_OWNER_ACTION
+
+    _write(
+        root / "mev_bot" / ".env",
+        "\n".join([
+            "APEX_HYPEREVM_RPC_URLS=https://private.internal/evm,not-a-valid-url",
+            "APEX_EXECUTOR_ADDRESS=0xAaBbCcDdEeFf0011223344556677889900aAbBcC",
+            "APEX_MEV_LIVE_ARMED=1",
+        ]) + "\n",
+    )
+    t1_bad = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert "APEX_HYPEREVM_RPC_URLS" in t1_bad["env_checklist"]["invalid_keys"]
+    assert _gate_map(t1_bad)["mev_env_v22_guardrails"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+
+
+def test_mev_env_example_supports_both_v21_and_v22_cleanly(tmp_path: Path):
+    root = _build_full_go_repo(tmp_path)
+    # 1. Real v2.1 env.example from repo
+    v21_example = (REPO_ROOT / "mev_bot" / "env.example").read_text(encoding="utf-8")
+    _write(root / "mev_bot" / "env.example", v21_example)
+    t1_v21 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert t1_v21["env_example"]["ok"] is True
+    assert t1_v21["env_example"]["ships_disarmed"] is True
+    assert _gate_map(t1_v21)["mev_env_v22_guardrails"]["category"] == tgp.CATEGORY_SYSTEM_OK
+    assert t1_v21["verdict"] == tgp.VERDICT_GO
+
+    # 2. v2.2 env.example (PR #246)
+    v22_example = "\n".join([
+        "APEX_HYPEREVM_RPC_URL=https://rpc.hyperliquid.xyz/evm",
+        "APEX_HYPEREVM_RPC_URLS=",
+        "APEX_OWNER_ADDRESS=",
+        "APEX_TREASURY_ADDRESS=",
+        "APEX_DEPLOY_ARMED=0",
+        "APEX_MEV_LIVE_ARMED=0",
+        "APEX_MAX_ROLLING_REVERT_GAS_USD=5.00",
+        "APEX_REVERT_WINDOW_S=3600",
+        "APEX_MAX_CONSECUTIVE_REVERTS=3",
+        "APEX_REVERT_COOLDOWN_S=60",
+        "APEX_MIN_OPERATOR_HYPE=0.15",
+        "APEX_MAX_BLOCK_AGE_S=8",
+        "APEX_MAX_BLOCK_LAG=2",
+        "APEX_SIM_CONCURRENCY=8",
+        "APEX_MULTICALL_CHUNK=200",
+        "APEX_LIQ_AT_RISK_HF=1.15",
+        "APEX_LIQ_FULL_EVERY_MS=60000",
+    ]) + "\n"
+    _write(root / "mev_bot" / "env.example", v22_example)
+    t1_v22 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert t1_v22["env_example"]["ok"] is True
+    assert t1_v22["env_example"]["version_profile"] == "v2.2"
+    assert t1_v22["env_example"]["ships_disarmed"] is True
+    assert t1_v22["env_example"]["invalid_keys"] == []
+    assert _gate_map(t1_v22)["mev_env_v22_guardrails"]["category"] == tgp.CATEGORY_SYSTEM_OK
+    assert t1_v22["verdict"] == tgp.VERDICT_GO
+
+    # 3. Armed env.example fails closed
+    _write(root / "mev_bot" / "env.example", v22_example.replace("APEX_MEV_LIVE_ARMED=0", "APEX_MEV_LIVE_ARMED=1"))
+    t1_armed_ex = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert t1_armed_ex["env_example"]["ok"] is False
+    assert _gate_map(t1_armed_ex)["mev_env_v22_guardrails"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+
+
+@pytest.mark.parametrize(
+    "bad_key,bad_val",
+    [
+        ("APEX_MAX_ROLLING_REVERT_GAS_USD", "-5"),
+        ("APEX_MAX_ROLLING_REVERT_GAS_USD", "NaN"),
+        ("APEX_REVERT_WINDOW_S", "30"),
+        ("APEX_REVERT_COOLDOWN_S", "-1"),
+        ("APEX_REVERT_COOLDOWN_S", "1.5"),
+        ("APEX_MIN_OPERATOR_HYPE", "-0.15"),
+        ("APEX_MAX_BLOCK_AGE_S", "0"),
+        ("APEX_MAX_BLOCK_LAG", "1.5"),
+        ("APEX_SIM_CONCURRENCY", "128"),
+        ("APEX_LIQ_AT_RISK_HF", "0.9"),
+        ("APEX_LIQ_FULL_EVERY_MS", "500"),
+        ("APEX_TREASURY_ADDRESS", "not-an-eth-address"),
+    ],
+)
+def test_mev_env_v22_invalid_guardrails_block_fail_closed(tmp_path: Path, bad_key: str, bad_val: str):
+    root = _build_full_go_repo(tmp_path)
+    _write(
+        root / "mev_bot" / ".env",
+        "\n".join([
+            "APEX_HYPEREVM_RPC_URL=https://tokyo-private-node.hyperevm.internal/v1/ok",
+            "APEX_EXECUTOR_ADDRESS=0xAaBbCcDdEeFf0011223344556677889900aAbBcC",
+            "APEX_MEV_LIVE_ARMED=1",
+            f"{bad_key}={bad_val}",
+        ]) + "\n",
+    )
+    t1 = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert bad_key in t1["env_checklist"]["invalid_keys"]
+    assert t1["env_checklist"]["v22_config_valid"] is False
+    assert _gate_map(t1)["mev_env_v22_guardrails"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    assert t1["verdict"] == tgp.VERDICT_BLOCKED_SYSTEM_FAULTS
+
+
+def test_mev_keeper_status_v22_breaker_detail_cooldown_and_corrupt(tmp_path: Path):
+    root = _build_full_go_repo(tmp_path)
+    kpath = root / "state" / "paper" / "mev_bot" / "keeper_status.json"
+
+    # Cooldown pause (v2.2): temporary WARN, NOT a permanent system blocker
+    _write_json(
+        kpath,
+        {
+            "asOfUtc": RECENT_ISO,
+            "kitVersion": 2.2,
+            "mode": "LIVE_ARMED_ATOMIC",
+            "executor": "0xAaBbCcDdEeFf0011223344556677889900aAbBcC",
+            "virtualExecutor": False,
+            "armed": True,
+            "breaker": "REVERT_COOLDOWN: 3 reverts in a row; sending resumes at 2026-11-27T02:36:00Z",
+            "breakerDetail": {
+                "consecutiveReverts": 3,
+                "cooldownUntilUtc": "2026-11-27T02:36:00Z",
+                "rollingRevertGasUsd": 0.006,
+                "tripped": None,
+                "corrupt": None,
+            },
+            "lastBlock": 9990001,
+            "scans": 120,
+            "pools": [{"label": "HYPE/USDC"}],
+        },
+    )
+    t1_cd = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert t1_cd["keeper_status"]["status"] == "BREAKER_COOLDOWN"
+    assert t1_cd["keeper_status"]["breaker_cooldown"] is True
+    assert t1_cd["keeper_status"]["breaker_tripped"] is False
+    assert _gate_map(t1_cd)["mev_keeper_status"]["category"] == tgp.CATEGORY_SYSTEM_OK
+    assert _gate_map(t1_cd)["mev_keeper_status"]["severity"] == tgp.SEVERITY_WARN
+
+    # Corrupt breaker_state.json reported in v2.2 breakerDetail -> SYSTEM_BLOCKER
+    _write_json(
+        kpath,
+        {
+            "asOfUtc": RECENT_ISO,
+            "kitVersion": 2.2,
+            "mode": "LIVE_ARMED_ATOMIC",
+            "executor": "0xAaBbCcDdEeFf0011223344556677889900aAbBcC",
+            "virtualExecutor": False,
+            "armed": True,
+            "breaker": "BREAKER_STATE_CORRUPT: breaker_state.json is not valid JSON",
+            "breakerDetail": {
+                "consecutiveReverts": 0,
+                "cooldownUntilUtc": None,
+                "tripped": None,
+                "corrupt": "BREAKER_STATE_CORRUPT: breaker_state.json is not valid JSON",
+            },
+            "lastBlock": 9990001,
+            "scans": 120,
+            "pools": [{"label": "HYPE/USDC"}],
+        },
+    )
+    t1_corrupt = tgp.evaluate_mev_track(root, now_ms=BASE_NOW_MS)
+    assert t1_corrupt["keeper_status"]["status"] == "BREAKER_CORRUPT"
+    assert t1_corrupt["keeper_status"]["breaker_corrupt"] is True
+    assert t1_corrupt["keeper_status"]["breaker_tripped"] is True
+    assert _gate_map(t1_corrupt)["mev_keeper_status"]["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+
+
+def test_tracks_breakdown_separates_monday_mev_from_tuesday_funded_and_preserves_legacy_keys(tmp_path: Path):
+    root = _build_full_go_repo(tmp_path)
+    # Disarm Tuesday mainnet only -> Monday MEV stays GO, Tuesday funded is HOLD_OWNER_GATES
+    (root / "state" / "mainnet" / "ARMED").unlink()
+    snap = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    assert tgp.verify_tuesday_golive_snapshot(snap) is True
+
+    # 100% of legacy top-level keys preserved
+    legacy_keys = {
+        "schema",
+        "paper_shadow_only",
+        "live_order_capable",
+        "three_plane_isolated",
+        "now_ms",
+        "now_utc",
+        "overall_verdict",
+        "summary",
+        "track1_flashloan_mev",
+        "track2_funded_mainnet",
+        "system_blockers",
+        "owner_checklist",
+        "content_sha256",
+    }
+    assert legacy_keys <= set(snap.keys())
+    assert "tracks" in snap
+
+    monday = snap["tracks"]["monday_zero_capital_mev"]
+    tuesday = snap["tracks"]["tuesday_funded_hl_strategies"]
+    assert monday["verdict"] == tgp.VERDICT_GO
+    assert monday["ready"] is True
+    assert monday["capital_posture"] == "ZERO_COLLATERAL_FLASH_LOAN"
+    assert monday["readiness_pct"] == "100"
+    assert monday["system_blocker_ids"] == []
+    assert monday["owner_action_ids"] == []
+
+    assert tuesday["verdict"] == tgp.VERDICT_HOLD_OWNER_GATES
+    assert tuesday["ready"] is False
+    assert tuesday["capital_posture"] == "FUNDED_MAINNET_CAPITAL"
+    assert tuesday["owner_action_ids"] == ["mainnet_armed"]
+    assert tuesday["mainnet_armed_non_empty"] is False
+
+    # Tampering tracks verdict/ready even with recomputed SHA-256 is rejected
+    forged = copy.deepcopy(snap)
+    forged["tracks"]["tuesday_funded_hl_strategies"]["verdict"] = tgp.VERDICT_GO
+    forged["tracks"]["tuesday_funded_hl_strategies"]["ready"] = True
+    raw = {k: v for k, v in forged.items() if k != "content_sha256"}
+    forged["content_sha256"] = hashlib.sha256(tgp._canonical_json(raw)).hexdigest()
+    assert tgp.verify_tuesday_golive_snapshot(forged) is False
+
+
+def test_check_mev_launch_lock_validates_sealed_bytecode_sha256_on_real_repo_and_rejects_drift(tmp_path: Path):
+    expected = "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
+    assert tgp.SEALED_EXECUTOR_BYTECODE_SHA256 == expected
+
+    real_lock = tgp.check_mev_launch_lock(REPO_ROOT)
+    assert real_lock["ok"] is True
+    assert real_lock["expected_bytecode_sha256"] == expected
+    assert real_lock["matches_sealed_bytecode"] is True
+    assert real_lock["expected_file_count"] == 15
+    assert real_lock["verified_file_count"] == 15
+
+    # Synthetic fixture with non-sealed bytecode SHA fails strict check_mev_launch_lock()
+    root = _build_full_go_repo(tmp_path)
+    drifted = tgp.check_mev_launch_lock(root)
+    assert drifted["ok"] is False
+    assert drifted["matches_sealed_bytecode"] is False
+    assert any("BYTECODE_SEAL_MISMATCH" in err for err in drifted["errors"])
+
+    # Updating launch_lock.json to the sealed SHA makes check_mev_launch_lock pass
+    lock_path = root / "mev_bot" / "launch_lock.json"
+    doc = json.loads(lock_path.read_text(encoding="utf-8"))
+    doc["expectedBytecodeSha256"] = expected
+    _write_json(lock_path, doc)
+    sealed = tgp.check_mev_launch_lock(root)
+    assert sealed["ok"] is True
+    assert sealed["matches_sealed_bytecode"] is True
+
+
+def test_mainnet_armed_honestly_flags_absent_empty_and_non_empty(tmp_path: Path):
+    root = _build_full_go_repo(tmp_path)
+    armed_file = root / "state" / "mainnet" / "ARMED"
+
+    # 1. Non-empty ARMED -> honestly flagged as present & non-empty
+    snap_armed = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    assert snap_armed["track2_funded_mainnet"]["flags"]["armed_present"] is True
+    assert snap_armed["track2_funded_mainnet"]["flags"]["armed_non_empty"] is True
+    assert snap_armed["tracks"]["tuesday_funded_hl_strategies"]["mainnet_armed_non_empty"] is True
+    armed_gate = _gate_map(snap_armed["track2_funded_mainnet"])["mainnet_armed"]
+    assert armed_gate["category"] == tgp.CATEGORY_SYSTEM_OK
+    assert "non-empty" in armed_gate["detail"].lower()
+
+    # 2. Empty (0-byte or whitespace) ARMED -> fails closed as SYSTEM_BLOCKER
+    _write(armed_file, "   \n")
+    snap_empty = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    assert snap_empty["track2_funded_mainnet"]["flags"]["armed_present"] is True
+    assert snap_empty["track2_funded_mainnet"]["flags"]["armed_non_empty"] is False
+    assert snap_empty["tracks"]["tuesday_funded_hl_strategies"]["mainnet_armed_non_empty"] is False
+    empty_gate = _gate_map(snap_empty["track2_funded_mainnet"])["mainnet_armed"]
+    assert empty_gate["category"] == tgp.CATEGORY_SYSTEM_BLOCKER
+    assert snap_empty["track2_funded_mainnet"]["verdict"] == tgp.VERDICT_BLOCKED_SYSTEM_FAULTS
+
+    # 3. Absent ARMED -> OWNER_ACTION (ships disarmed)
+    armed_file.unlink()
+    snap_absent = tgp.build_tuesday_golive_snapshot(root, now_ms=BASE_NOW_MS)
+    assert snap_absent["track2_funded_mainnet"]["flags"]["armed_present"] is False
+    assert snap_absent["track2_funded_mainnet"]["flags"]["armed_non_empty"] is False
+    assert snap_absent["tracks"]["tuesday_funded_hl_strategies"]["mainnet_armed_non_empty"] is False
+    assert _gate_map(snap_absent["track2_funded_mainnet"])["mainnet_armed"]["category"] == tgp.CATEGORY_OWNER_ACTION

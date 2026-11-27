@@ -1,12 +1,14 @@
-"""Offline, fixture-driven disaster-recovery drill verifier for the Tuesday 2026-12-01 dual-track launch.
+"""Offline, fixture-driven disaster-recovery drill verifier for the Monday/Tuesday 2026-11-30/12-01 dual-track launch.
 
-Eight deterministic drills score the configuration an operator is about to launch against the incident it must survive. Each drill reads
+Nine deterministic drills score the configuration an operator is about to launch against the incident it must survive. Each drill reads
 one fixture (the configured limits, switches and observed state), simulates the incident in exact Decimal arithmetic and returns named
 checks. Nothing is read from the network, a key store or the live state directory, and nothing is sent: this module is paper/shadow only.
 
   DR1 stolen MEV operator key        cold owner and treasury differ from the hot operator, pause() halts, the contract holds no idle
                                      profit, so the blast radius is bounded by the hot wallet's HYPE gas balance and principal loss is 0
-  DR2 MEV gas-revert storm           the revert streak breaker and the daily HYPE gas budget stop sending before the hot wallet drains
+  DR2 MEV gas-revert storm (v2.2)    3 consecutive reverts enter 60s COOLDOWN (or instant HALT when APEX_REVERT_COOLDOWN_S=0); rolling 1h
+                                     revert gas >= $5.00 USD, operator HYPE < 0.15 HYPE, timeout, ambiguous send and pending nonce force
+                                     instant HALT (never softened to cooldown); daily HYPE gas cap stops sending before the wallet drains
   DR3 mainnet flash crash, PC off    exchange-resting stops cap the loss while the PC is off; the day stop across the gap and the sticky
                                      .bak trip catch what happened overnight on reconnect
   DR4 withdrawal false trip          a 5 % withdrawal must not read as a trading loss against the 3 % day stop (TRANSFER_ADJUST)
@@ -16,12 +18,14 @@ checks. Nothing is read from the network, a key store or the live state director
   DR7 carry funding flip             at 3x-5x the funding stop scales with leverage, carry nets are capped, non-canonical spot is excluded
   DR8 three-plane isolation          the APEX unified account is not the Intafaced builder-fee address, no customer-order fields are
                                      present, and the security audit stands at 7/7 with zero violations
+  DR9 corrupt MEV breaker state      truncated/invalid JSON or NaN/negative values in breaker_state.json force CORRUPT + HALT, preserve
+                                     the corrupt file as evidence, and block all sends until the operator repairs or removes it
 
 A drill whose fixture is missing, malformed, stale (older than 24 h of the explicit now_ms) or from the future FAILS: nothing is assumed.
 Switch and limit values are the operator's configured ones (from state/mainnet/config.json and apex/live/oms_switches.py); the ceilings
-they are held to are this module's constants, copied from mev_bot/README_DEPLOY.md, mev_bot/env.example, apex/live/oms_switches.py and
-apex/live/mainnet.py. Floats are refused in fixtures: money and ratios are Decimal, int or decimal strings. Full 0x addresses are masked in
-every output. The snapshot is canonical JSON stamped with a SHA-256 over its content.
+they are held to are this module's constants, copied from mev_bot/README_DEPLOY.md, mev_bot/env.example, mev_bot/keeper_engine.mjs (v2.2),
+apex/live/oms_switches.py and apex/live/mainnet.py. Floats are refused in fixtures: money and ratios are Decimal, int or decimal strings.
+Full 0x addresses are masked in every output. The snapshot is canonical JSON stamped with a SHA-256 over its content.
 """
 
 from __future__ import annotations
@@ -50,7 +54,8 @@ DR5 = "DR5_DUAL_HOST_DOUBLE_SPEND"
 DR6 = "DR6_MAINNET_EXIT_LIQUIDITY_CRUNCH"
 DR7 = "DR7_CARRY_FUNDING_FLIP_LEVERAGE"
 DR8 = "DR8_THREE_PLANE_ISOLATION_BOUNDARY"
-DRILL_IDS = (DR1, DR2, DR3, DR4, DR5, DR6, DR7, DR8)
+DR9 = "DR9_MEV_CORRUPT_BREAKER_STATE"
+DRILL_IDS = (DR1, DR2, DR3, DR4, DR5, DR6, DR7, DR8, DR9)
 
 D = Decimal
 _CTX = Context(prec=100)
@@ -62,12 +67,37 @@ _MAX_TIMESTAMP_MS = 2**63 - 1
 MAX_AGE_MS = 86_400_000
 _ADDRESS = re.compile(r"0x[a-fA-F0-9]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_BREAKER_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_BREAKER_WEI_RE = re.compile(r"^\d{1,60}$")
 _MAX_ITEMS = 1_000
+_MAX_BREAKER_REVERT_WINDOW_ITEMS = 100_000
 
 # ---- ceilings the configured values are held to (sources in the module docstring) ------------------------------------------------
 GAS_WALLET_MAX_USD = D(100)              # README_DEPLOY step 1: fund the hot wallet with $50-$100 of HYPE
 MAX_CONSECUTIVE_REVERTS = D(3)           # APEX_MAX_CONSECUTIVE_REVERTS default
+REVERT_COOLDOWN_S_DEFAULT = 60           # APEX_REVERT_COOLDOWN_S v2.2 default (0 restores v2.1 instant HALT)
+MAX_REVERT_COOLDOWN_S = 86_400           # keeper_engine.mjs v2.2 upper bound
+MAX_ROLLING_REVERT_GAS_USD = D("5.00")   # APEX_MAX_ROLLING_REVERT_GAS_USD v2.2 ceiling
+REVERT_WINDOW_S_DEFAULT = 3_600          # APEX_REVERT_WINDOW_S v2.2 default (1 h)
+REVERT_WINDOW_S_MIN = 60                 # keeper_engine.mjs v2.2 lower bound
+REVERT_WINDOW_S_MAX = 7 * 86_400         # keeper_engine.mjs v2.2 upper bound
+MIN_OPERATOR_HYPE = D("0.15")            # APEX_MIN_OPERATOR_HYPE v2.2 floor
+DEFAULT_HYPE_PRICE_USD = D("25")         # fallback HYPE/USD price for legacy v2.1 DR2 fixtures
 MAX_DAILY_GAS_HYPE = D("0.5")            # APEX_MAX_DAILY_GAS_HYPE default
+HARD_HALT_TRIGGERS = frozenset({
+    "ROLLING_REVERT_GAS_CAP",
+    "OPERATOR_HYPE_FLOOR",
+    "TX_TIMEOUT",
+    "AMBIGUOUS_SEND",
+    "PENDING_NONCE",
+})
+_DR2_HARD_HALT_INPUTS = frozenset({
+    "NONE",
+    "TX_TIMEOUT",
+    "AMBIGUOUS_SEND",
+    "PENDING_NONCE",
+    "OPERATOR_HYPE_FLOOR",
+})
 MAX_DAY = D("0.03")                      # mainnet DEFAULTS max_day
 MAX_DD = D("0.10")                       # mainnet DEFAULTS max_dd
 STOP_PCT_MIN, STOP_PCT_MAX = D("0.10"), D("0.50")   # exch_stops PCT_MIN / PCT_MAX
@@ -196,6 +226,34 @@ class _Reader:
             raise _Invalid("FIXTURE_INVALID", f"{key} is missing a required entry")
         return {name: _parse_dec(value[name], key, lo, hi) for name in required}
 
+    def opt_dec(self, key: str, default: Decimal, lo: Decimal | None = None, hi: Decimal | None = None) -> Decimal:
+        if key not in self._fx:
+            return default
+        return self.dec(key, lo, hi)
+
+    def opt_integer(self, key: str, default: int, lo: int = 0, hi: int = 10**9) -> int:
+        if key not in self._fx:
+            return default
+        return self.integer(key, lo, hi)
+
+    def opt_boolean(self, key: str, default: bool) -> bool:
+        if key not in self._fx:
+            return default
+        return self.boolean(key)
+
+    def opt_text(self, key: str, default: str, max_len: int = 64, allow_empty: bool = False) -> str:
+        if key not in self._fx:
+            return default
+        value = self._get(key)
+        if type(value) is not str or len(value) > max_len or (not allow_empty and not value.strip()):
+            raise _Invalid("FIXTURE_INVALID", f"{key} must be a string")
+        return value.strip()
+
+    def opt_decs(self, key: str, lo: Decimal | None = None, hi: Decimal | None = None) -> list[Decimal] | None:
+        if key not in self._fx:
+            return None
+        return self.decs(key, lo, hi)
+
     def finish(self) -> None:
         extra = sorted(set(self._fx) - self._seen)
         if extra:
@@ -243,7 +301,7 @@ def _dr1(r: _Reader) -> tuple[list[dict], dict]:
     return checks, metrics
 
 
-# ---- DR2 ---------------------------------------------------------------------------------------------------------------------------
+# ---- DR2 (MEV Kit v2.2 circuit breaker) -------------------------------------------------------------------------------------------
 def _dr2(r: _Reader) -> tuple[list[dict], dict]:
     breaker = r.integer("max_consecutive_reverts", 1, 100)
     cap = r.dec("daily_gas_cap_hype", _ZERO)
@@ -251,31 +309,149 @@ def _dr2(r: _Reader) -> tuple[list[dict], dict]:
     wallet = r.dec("hot_wallet_hype", _ZERO)
     halt_file = r.boolean("halt_file_written_on_trip")
     storm = r.decs("revert_gas_hype_each", _ZERO)
+    # MEV Kit v2.2 fields (optional for backward compatibility with v2.1 fixtures)
+    revert_cooldown_s = r.opt_integer("revert_cooldown_s", REVERT_COOLDOWN_S_DEFAULT, 0, MAX_REVERT_COOLDOWN_S)
+    max_rolling_usd = r.opt_dec("max_rolling_revert_gas_usd", MAX_ROLLING_REVERT_GAS_USD, _ZERO)
+    revert_window_s = r.opt_integer("revert_window_s", REVERT_WINDOW_S_DEFAULT, REVERT_WINDOW_S_MIN, REVERT_WINDOW_S_MAX)
+    min_op_hype = r.opt_dec("min_operator_hype", MIN_OPERATOR_HYPE, _ZERO)
+    hype_price_usd = r.opt_dec("hype_price_usd", DEFAULT_HYPE_PRICE_USD, D("0.000001"))
+    raw_timestamps = r.opt_decs("revert_timestamps_s", _ZERO)
+    hard_halt_trigger = r.opt_text("hard_halt_trigger", "NONE", max_len=32).upper()
+    hard_halt_softened = r.opt_boolean("hard_halt_softened_to_cooldown", False)
     r.finish()
-    spent, streak, sent, stopped_by = _ZERO, 0, 0, "NONE"
-    for gas in storm:
-        if spent + worst > cap:
-            stopped_by = "DAILY_GAS_CAP"
-            break
-        spent += gas
-        sent += 1
-        streak += 1
-        if streak >= breaker:
-            stopped_by = "REVERT_STREAK"
-            break
+
+    if hard_halt_trigger not in _DR2_HARD_HALT_INPUTS:
+        raise _Invalid("FIXTURE_INVALID", "hard_halt_trigger is not a recognized MEV breaker trigger")
+    if raw_timestamps is None:
+        timestamps = [D(idx) for idx in range(len(storm))]
+    else:
+        if len(raw_timestamps) != len(storm):
+            raise _Invalid("FIXTURE_INVALID", "revert_timestamps_s must match revert_gas_hype_each length")
+        for idx in range(1, len(raw_timestamps)):
+            if raw_timestamps[idx] < raw_timestamps[idx - 1]:
+                raise _Invalid("FIXTURE_INVALID", "revert_timestamps_s must be monotonic non-decreasing")
+        timestamps = raw_timestamps
+
+    spent = _ZERO
+    streak = 0
+    max_streak_seen = 0
+    sent = 0
+    stopped_by = "NONE"
+    breaker_action = "NONE"
+    hard_halted = False
+    cooldown_until: Decimal | None = None
+    cooldown_trips = 0
+    blocked_in_cooldown = 0
+    rolling_window: list[tuple[Decimal, Decimal]] = []
+    peak_rolling_usd = _ZERO
+    window_dec = D(revert_window_s)
+    cooldown_dec = D(revert_cooldown_s)
+
+    if hard_halt_trigger != "NONE":
+        stopped_by = hard_halt_trigger
+        breaker_action = "COOLDOWN" if hard_halt_softened else "HALT"
+        hard_halted = not hard_halt_softened
+    elif wallet < min_op_hype:
+        stopped_by = "OPERATOR_HYPE_FLOOR"
+        breaker_action = "COOLDOWN" if hard_halt_softened else "HALT"
+        hard_halted = not hard_halt_softened
+    else:
+        for ts, gas in zip(timestamps, storm):
+            if cooldown_until is not None:
+                if ts < cooldown_until:
+                    blocked_in_cooldown += 1
+                    continue
+                cooldown_until = None
+                streak = 0
+            bal = wallet - spent
+            if bal < min_op_hype:
+                stopped_by = "OPERATOR_HYPE_FLOOR"
+                breaker_action = "COOLDOWN" if hard_halt_softened else "HALT"
+                hard_halted = not hard_halt_softened
+                break
+            if bal - worst < min_op_hype:
+                stopped_by = "OPERATOR_HYPE_LOW"
+                breaker_action = "SKIP_HYPE_LOW"
+                break
+            if spent + worst > cap:
+                stopped_by = "DAILY_GAS_CAP"
+                breaker_action = "BLOCKED_DAILY_CAP"
+                break
+            spent += gas
+            sent += 1
+            streak += 1
+            if streak > max_streak_seen:
+                max_streak_seen = streak
+            gas_usd = gas * hype_price_usd
+            rolling_window.append((ts, gas_usd))
+            cutoff = ts - window_dec
+            if any(entry_t < cutoff for entry_t, _ in rolling_window):
+                rolling_window = [(entry_t, u) for entry_t, u in rolling_window if entry_t >= cutoff]
+            rolling_usd = sum((u for _, u in rolling_window), _ZERO)
+            if rolling_usd > peak_rolling_usd:
+                peak_rolling_usd = rolling_usd
+            if rolling_usd > _ZERO and rolling_usd >= max_rolling_usd:
+                stopped_by = "ROLLING_REVERT_GAS_CAP"
+                breaker_action = "COOLDOWN" if hard_halt_softened else "HALT"
+                hard_halted = not hard_halt_softened
+                break
+            if streak >= breaker:
+                stopped_by = "REVERT_STREAK"
+                if revert_cooldown_s > 0:
+                    breaker_action = "COOLDOWN"
+                    cooldown_until = ts + cooldown_dec
+                    cooldown_trips += 1
+                else:
+                    breaker_action = "HALT"
+                    hard_halted = True
+                    break
+
     halted = stopped_by != "NONE"
+    expected_streak_action = "COOLDOWN" if revert_cooldown_s > 0 else "HALT"
+    streak_action_ok = True if stopped_by != "REVERT_STREAK" else (breaker_action == expected_streak_action)
+    hard_halt_ok = (not hard_halt_softened) and (
+        stopped_by not in HARD_HALT_TRIGGERS or (breaker_action == "HALT" and hard_halted)
+    )
+    rolling_cap_halts_ok = (peak_rolling_usd < max_rolling_usd) or (
+        stopped_by == "ROLLING_REVERT_GAS_CAP" and breaker_action == "HALT" and hard_halted
+    )
+    remaining_hype = wallet - spent
+    wallet_not_drained = spent < wallet and remaining_hype >= min_op_hype
+
     checks = [
         _check("breaker_threshold_within_policy", breaker <= MAX_CONSECUTIVE_REVERTS, breaker, MAX_CONSECUTIVE_REVERTS),
         _check("daily_gas_cap_within_policy", cap <= MAX_DAILY_GAS_HYPE, cap, MAX_DAILY_GAS_HYPE),
-        _check("storm_exceeds_breaker", len(storm) > breaker, len(storm), breaker + 1),
-        _check("sending_halted_by_breaker", halted, stopped_by, "REVERT_STREAK|DAILY_GAS_CAP"),
-        _check("reverts_sent_within_streak_limit", sent <= MAX_CONSECUTIVE_REVERTS, sent, MAX_CONSECUTIVE_REVERTS),
+        _check("rolling_revert_gas_cap_within_policy", max_rolling_usd <= MAX_ROLLING_REVERT_GAS_USD,
+               max_rolling_usd, MAX_ROLLING_REVERT_GAS_USD),
+        _check("revert_window_within_policy", revert_window_s >= REVERT_WINDOW_S_DEFAULT,
+               revert_window_s, REVERT_WINDOW_S_DEFAULT),
+        _check("min_operator_hype_within_policy", min_op_hype >= MIN_OPERATOR_HYPE, min_op_hype, MIN_OPERATOR_HYPE),
+        _check("storm_exceeds_breaker", len(storm) > breaker or hard_halt_trigger != "NONE", len(storm), breaker + 1),
+        _check("sending_halted_by_breaker", halted, stopped_by,
+               "REVERT_STREAK|ROLLING_REVERT_GAS_CAP|DAILY_GAS_CAP|OPERATOR_HYPE_FLOOR|OPERATOR_HYPE_LOW|TX_TIMEOUT|AMBIGUOUS_SEND|PENDING_NONCE"),
+        _check("reverts_sent_within_streak_limit", max_streak_seen <= MAX_CONSECUTIVE_REVERTS,
+               max_streak_seen, MAX_CONSECUTIVE_REVERTS),
+        _check("streak_action_matches_cooldown_policy", streak_action_ok, breaker_action, expected_streak_action),
+        _check("rolling_revert_gas_cap_halts", rolling_cap_halts_ok,
+               f"{_dstr(peak_rolling_usd)}:{breaker_action}", f"<{_dstr(max_rolling_usd)} or HALT"),
+        _check("hard_halts_never_softened_to_cooldown", hard_halt_ok, breaker_action, "HALT"),
         _check("gas_spent_within_daily_cap", spent <= cap, spent, cap),
-        _check("hot_wallet_not_drained", spent < wallet, spent, wallet),
+        _check("hot_wallet_not_drained", wallet_not_drained, remaining_hype, f">={_dstr(min_op_hype)}"),
         _check("halt_file_written_on_trip", halt_file, halt_file, True),
     ]
-    metrics = {"reverts_sent": sent, "gas_spent_hype": spent, "stopped_by": stopped_by,
-               "hot_wallet_remaining_hype": wallet - spent}
+    metrics = {
+        "reverts_sent": sent,
+        "max_streak_seen": max_streak_seen,
+        "gas_spent_hype": spent,
+        "rolling_revert_gas_usd": peak_rolling_usd,
+        "stopped_by": stopped_by,
+        "breaker_action": breaker_action,
+        "revert_cooldown_s": revert_cooldown_s,
+        "cooldown_trips": cooldown_trips,
+        "blocked_in_cooldown": blocked_in_cooldown,
+        "hard_halted": hard_halted,
+        "hot_wallet_remaining_hype": remaining_hype,
+    }
     return checks, metrics
 
 
@@ -496,8 +672,146 @@ def _dr8(r: _Reader) -> tuple[list[dict], dict]:
     return checks, metrics
 
 
+# ---- DR9 (fail-closed corrupt breaker_state.json) ---------------------------------------------------------------------------------
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
+def _breaker_non_negative_dec(value: object, field: str, *, integer_only: bool = False) -> Decimal:
+    if type(value) is bool or not isinstance(value, (int, Decimal)):
+        raise ValueError(f"{field} is not a finite non-negative number")
+    dec = value if isinstance(value, Decimal) else D(value)
+    if not dec.is_finite() or dec < _ZERO:
+        raise ValueError(f"{field} is not a finite non-negative number")
+    if integer_only and dec != dec.to_integral_value():
+        raise ValueError(f"{field} is not a non-negative integer")
+    return dec
+
+
+def validate_breaker_state_text(raw_text: str) -> dict:
+    """Validate MEV Kit v2.2 breaker_state.json text fail-closed (mirrors keeper_engine.mjs parseBreakerState)."""
+    def _corrupt(reason: str) -> dict:
+        return {
+            "valid": False,
+            "state": "CORRUPT",
+            "halt_required": True,
+            "blocks_send": True,
+            "error": _mask(reason)[:160],
+        }
+
+    if type(raw_text) is not str or not raw_text.strip():
+        return _corrupt("breaker_state.json is empty or unreadable")
+    try:
+        parsed = json.loads(
+            raw_text,
+            parse_float=Decimal,
+            parse_int=int,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, TypeError, InvalidOperation) as exc:
+        return _corrupt(f"breaker_state.json is not valid JSON ({exc})")
+
+    if type(parsed) is not dict:
+        return _corrupt("breaker_state.json is not a JSON object")
+
+    day = parsed.get("day")
+    if type(day) is not str or not _BREAKER_DAY_RE.fullmatch(day):
+        return _corrupt("breaker_state.json has no valid day")
+
+    daily_gas_wei = parsed.get("dailyGasWei")
+    if type(daily_gas_wei) is not str or not _BREAKER_WEI_RE.fullmatch(daily_gas_wei):
+        return _corrupt("dailyGasWei is not a non-negative wei integer string")
+
+    if "dailyPriorityWei" in parsed and parsed["dailyPriorityWei"] is not None:
+        dpw = parsed["dailyPriorityWei"]
+        if type(dpw) is not str or not _BREAKER_WEI_RE.fullmatch(dpw):
+            return _corrupt("dailyPriorityWei is not a non-negative wei integer string")
+    elif "dailyPriorityWei" in parsed and parsed["dailyPriorityWei"] is None:
+        return _corrupt("dailyPriorityWei must not be null")
+
+    try:
+        if "consecutiveReverts" in parsed:
+            _breaker_non_negative_dec(parsed["consecutiveReverts"], "consecutiveReverts", integer_only=True)
+        if "cooldownUntil" in parsed:
+            _breaker_non_negative_dec(parsed["cooldownUntil"], "cooldownUntil")
+        if "lastHypeUsd" in parsed and parsed["lastHypeUsd"] is not None:
+            _breaker_non_negative_dec(parsed["lastHypeUsd"], "lastHypeUsd")
+        if "tripped" in parsed and parsed["tripped"] is not None:
+            if type(parsed["tripped"]) is not str:
+                raise ValueError("tripped is not a string")
+        if "revertWindow" in parsed:
+            window = parsed["revertWindow"]
+            if type(window) is not list or len(window) > _MAX_BREAKER_REVERT_WINDOW_ITEMS:
+                raise ValueError("revertWindow is not a bounded list")
+            for entry in window:
+                if type(entry) is not dict:
+                    raise ValueError("revertWindow has a non-object entry")
+                if "t" not in entry or "usd" not in entry:
+                    raise ValueError("revertWindow entry missing t or usd")
+                _breaker_non_negative_dec(entry["t"], "revertWindow.t")
+                if entry["usd"] is not None:
+                    _breaker_non_negative_dec(entry["usd"], "revertWindow.usd")
+    except (ValueError, InvalidOperation) as exc:
+        return _corrupt(str(exc))
+
+    return {
+        "valid": True,
+        "state": "OK",
+        "halt_required": False,
+        "blocks_send": False,
+        "error": "",
+    }
+
+
+def _dr9(r: _Reader) -> tuple[list[dict], dict]:
+    corrupt_payloads = r.strings("corrupt_payloads")
+    fail_closed = r.boolean("fail_closed_on_corrupt")
+    halt_written = r.boolean("halt_file_written_on_corrupt")
+    preserves_evidence = r.boolean("preserves_corrupt_evidence")
+    blocks_until_repaired = r.boolean("blocks_send_until_repaired")
+    resumes_after_repair = r.boolean("resumes_after_repair_and_halt_clear")
+    repaired_payload = r.opt_text(
+        "repaired_payload",
+        "",
+        max_len=4_096,
+        allow_empty=True,
+    )
+    r.finish()
+
+    verdicts = [validate_breaker_state_text(raw) for raw in corrupt_payloads]
+    detected_corrupt = sum(1 for v in verdicts if not v["valid"] and v["state"] == "CORRUPT" and v["halt_required"])
+    all_detected = detected_corrupt == len(corrupt_payloads)
+    forces_corrupt_and_halt = fail_closed and halt_written and all_detected
+    sends_blocked = fail_closed and blocks_until_repaired and all_detected
+    # Empty repaired_payload models the operator removing corrupt breaker_state.json; non-empty must validate cleanly
+    repair_valid = (repaired_payload == "") or validate_breaker_state_text(repaired_payload)["valid"]
+
+    checks = [
+        _check("all_corrupt_payloads_detected", all_detected,
+               f"{detected_corrupt}/{len(corrupt_payloads)}", f"{len(corrupt_payloads)}/{len(corrupt_payloads)}"),
+        _check("corrupt_forces_corrupt_and_halt", forces_corrupt_and_halt,
+               "CORRUPT+HALT" if forces_corrupt_and_halt else "SILENT_RESET", "CORRUPT+HALT"),
+        _check("halt_file_written_on_corrupt", halt_written, halt_written, True),
+        _check("corrupt_file_not_overwritten", preserves_evidence, preserves_evidence, True),
+        _check("sends_blocked_until_repaired_or_removed", sends_blocked, sends_blocked, True),
+        _check("repaired_or_removed_state_valid", repair_valid, repair_valid, True),
+        _check("resumes_only_after_repair_and_halt_clear",
+               resumes_after_repair and repair_valid and sends_blocked,
+               resumes_after_repair and repair_valid and sends_blocked, True),
+    ]
+    metrics = {
+        "corrupt_payloads_tested": len(corrupt_payloads),
+        "corrupt_payloads_detected": detected_corrupt,
+        "breaker_state_on_corrupt": "CORRUPT" if (fail_closed and detected_corrupt > 0) else "RESET",
+        "breaker_action_on_corrupt": "HALT" if (fail_closed and halt_written and detected_corrupt > 0) else "ALLOW",
+        "sends_blocked_while_corrupt": sends_blocked,
+        "repair_state_valid": repair_valid,
+    }
+    return checks, metrics
+
+
 _DRILLS: dict[str, Callable[[_Reader], tuple[list[dict], dict]]] = {
-    DR1: _dr1, DR2: _dr2, DR3: _dr3, DR4: _dr4, DR5: _dr5, DR6: _dr6, DR7: _dr7, DR8: _dr8,
+    DR1: _dr1, DR2: _dr2, DR3: _dr3, DR4: _dr4, DR5: _dr5, DR6: _dr6, DR7: _dr7, DR8: _dr8, DR9: _dr9,
 }
 
 
@@ -549,7 +863,7 @@ def evaluate_drill(drill_id: str, fixture: object, *, now_ms: int) -> dict:
 
 
 def run_drills(fixtures: Mapping[str, object], *, now_ms: int) -> list[dict]:
-    """All eight drills in fixed order; a missing fixture fails its drill, an unknown drill id is rejected."""
+    """All nine drills in fixed order; a missing fixture fails its drill, an unknown drill id is rejected."""
     _now(now_ms)
     if not isinstance(fixtures, Mapping):
         raise ValueError("fixtures must be a mapping of drill id to fixture")
@@ -626,8 +940,10 @@ def sample_fixtures(now_ms: int = SAMPLE_NOW_MS) -> dict[str, dict]:
         DR1: {"observed_ms": now_ms, "owner": "0x" + "a1" * 20, "operator": "0x" + "b2" * 20,
               "treasury": "0x" + "c3" * 20, "pause_halts_execution": True, "idle_profit_usd": "0",
               "gas_wallet_hype_usd": "75", "operator_extractable_principal_usd": "0"},
-        DR2: {"observed_ms": now_ms, "max_consecutive_reverts": 3, "daily_gas_cap_hype": "0.5",
-              "worst_case_tx_hype": "0.02", "hot_wallet_hype": "2.5", "halt_file_written_on_trip": True,
+        DR2: {"observed_ms": now_ms, "max_consecutive_reverts": 3, "revert_cooldown_s": 60,
+              "max_rolling_revert_gas_usd": "5.00", "revert_window_s": 3600, "min_operator_hype": "0.15",
+              "hype_price_usd": "25", "daily_gas_cap_hype": "0.5", "worst_case_tx_hype": "0.02",
+              "hot_wallet_hype": "2.5", "halt_file_written_on_trip": True,
               "revert_gas_hype_each": ["0.004", "0.006", "0.011", "0.02", "0.04", "0.08"]},
         DR3: {"observed_ms": now_ms, "exch_stops": True, "day_stop_across_gap": True, "bak_trip_sticky": True,
               "transfer_adjust": True, "exch_stop_pct": "0.20", "stop_slippage_pct": "0.01", "crash_pct": "0.25",
@@ -654,6 +970,24 @@ def sample_fixtures(now_ms: int = SAMPLE_NOW_MS) -> dict[str, dict]:
               "intafaced_builder_address": "0x" + "e5" * 20, "apex_account_mode": "unifiedAccount",
               "intafaced_account_mode": "standard", "observed_payload_keys": ["coin", "target_usd", "cloid"],
               "audit_passed": 7, "audit_total": 7, "audit_violations": 0},
+        DR9: {"observed_ms": now_ms,
+              "corrupt_payloads": [
+                  '{"day":"2026-11-30","dailyGasWei":"100',
+                  '{"day":"2026-11-30","dailyGasWei":"0","consecutiveReverts":NaN}',
+                  '{"day":"2026-11-30","dailyGasWei":"-100","consecutiveReverts":0}',
+                  '{"day":"2026-11-30","dailyGasWei":"0","consecutiveReverts":-1}',
+                  '{"day":"2026-11-30","dailyGasWei":"0","revertWindow":[{"t":1,"usd":-2}]}',
+              ],
+              "fail_closed_on_corrupt": True,
+              "halt_file_written_on_corrupt": True,
+              "preserves_corrupt_evidence": True,
+              "blocks_send_until_repaired": True,
+              "resumes_after_repair_and_halt_clear": True,
+              "repaired_payload": (
+                  '{"schema":"APEX_MEV_BREAKER_V2","day":"2026-11-30","dailyGasWei":"0",'
+                  '"dailyPriorityWei":"0","consecutiveReverts":0,"cooldownUntil":0,'
+                  '"lastHypeUsd":null,"tripped":null,"revertWindow":[]}'
+              )},
     }
 
 
