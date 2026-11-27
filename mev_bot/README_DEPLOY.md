@@ -1,4 +1,4 @@
-# APEX MEV kit v2.2 (`mev_bot/`)
+# APEX MEV kit v2.4 (`mev_bot/`)
 
 Zero-capital, direction-neutral extraction on HyperEVM (chain 999): cross-pool flash-swap arbitrage (2-hop spreads and
 3-hop WHYPE triangles), HyperLend liquidations and Morpho Blue liquidations, through one audited contract that either
@@ -68,3 +68,22 @@ makes money in a transaction or reverts it.
    `.env`, then `pm2 restart apex-hyperevm-mev`.
 7. **Stop at any time.** `touch state/paper/mev_bot/HALT` stops sending immediately. From a cold wallet, the owner
    can also `pause()` the contract on chain.
+
+## Felix CDP keeper (kit v2.4, `felix_cdp_keeper.mjs`)
+
+A separate process that liquidates Felix (feUSD, a Liquity V2 fork) troves straight from its own EOA with
+`TroveManager.batchLiquidateTroves(uint256[])`: no flash loan, no collateral and no contract (the sealed executor is
+not used). It reads every trove id from the TroveManager's id array, so zombie troves (status 4, left below
+`MIN_DEBT` by a redemption, hidden by frontends) are found too. The reward per trove is the gas compensation plus
+0.5 % of the collateral; a batch is sent only if that minus the worst-case gas clears `APEX_FELIX_MIN_PROFIT_USD` and
+its gas fits the 2,500,000 small-block cap.
+
+1. **Address book.** It ships with the HYPE / UBTC / kHYPE branches and **no addresses**: every branch is skipped until
+   you set `APEX_FELIX_TROVE_MANAGERS` to addresses you verified on chain. Check `APEX_FELIX_GAS_COMP_WEI` and
+   `APEX_FELIX_MIN_DEBT_FEUSD` against the deployed contracts at the same time.
+2. **Dry run.** `npm run watch:felix` (or `pm2 start felix_cdp_keeper.mjs --name apex-felix -- --poll-ms 1000`) with
+   `APEX_FELIX_LIVE_ARMED=0`: it simulates and gas-estimates every profitable batch and writes
+   `state/paper/mev_bot/felix_keeper_status.json` and `felix_events.jsonl`. Nothing is signed.
+3. **Arm.** Fund a separate fresh hot wallet (`APEX_FELIX_KEEPER_KEY`, at least `APEX_FELIX_MIN_OPERATOR_HYPE`),
+   keep it on small blocks, then set `APEX_FELIX_LIVE_ARMED=1`. It shares the kill switch: `state/paper/mev_bot/HALT`
+   stops both keepers, and a trip of its breaker (`felix_breaker_state.json`) writes that same HALT.

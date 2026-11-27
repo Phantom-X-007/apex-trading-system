@@ -1,8 +1,8 @@
 {
   "schema": "APEX_MEV_LAUNCH_LOCK_V2",
   "owner": "Phantom-X-007",
-  "sealedAtUtc": "2026-11-27T05:16:10.732Z",
-  "lockedFileCount": 15,
+  "sealedAtUtc": "2026-11-27T06:48:06.789Z",
+  "lockedFileCount": 16,
   "expectedBytecodeSha256": "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642",
   "files": {
     "contracts/ApexAtomicFlashExecutor.sol": "83718c4da2b6530e0a7f1d04522e84f5c161d619242812c637e98c3f99fb2e79",
@@ -10,15 +10,16 @@
     "mev_bot/deploy_executor.mjs": "47811b7ba6e6a8e019f538b88381c5af1d6d84635d316d2ba61cf02f5dffad32",
     "mev_bot/hl_big_blocks.mjs": "975131ae2388c270497af9b868b65711c73d6fd19092c0d859efe805d26676e5",
     "mev_bot/hyperevm_common.mjs": "b5c2cb9b5c5bab87bd32bbe068f63a11a8a3c7334e9044d004284736dc34d464",
-    "mev_bot/keeper_engine.mjs": "323614051b5975ec9776736434b838d317ecced7b17453e1d820874ccd2cbf0c",
+    "mev_bot/keeper_engine.mjs": "5729fc02d7acb7142ceaf22dfd1270ab985a1d4530cf5d4ad208004cda9e36cf",
     "mev_bot/morpho_scanner.mjs": "75529e66c6697c7b90acb92aa1d350f1945feb63c1afb59336b34c72cee428c4",
-    "mev_bot/hyperevm_ws_keeper.mjs": "d04cd10a8ef29af0dfd7aa1e1cf24f5904c63195ff61857b80c50c76ab744818",
+    "mev_bot/felix_cdp_keeper.mjs": "9aacdb816ae999d0ffb95d09e5faa1728d4834c0b589e8ffe0e3313f8043daa0",
+    "mev_bot/hyperevm_ws_keeper.mjs": "1f798ac95a9fff512bfd67f6da4d32151d1f3f4e05bc38851938109b53513b7b",
     "mev_bot/solana_jito_fast_watcher.mjs": "b0fc6bc659bf79a1ffa1f80b359c893175c492fdf6ee1a8dc9aea90c1afa0e2f",
-    "mev_bot/verify_launch_lock.mjs": "363611571251403b68ffab80de67ff9bd3fa72b0fce2bc2521e7035771378add",
+    "mev_bot/verify_launch_lock.mjs": "67d9694d7a40b7429768ee2e9d0a52634188404c15836e3ec49e60a17d8ec278",
     "mev_bot/export_frozen_bundle.mjs": "94ec23b6865f3332caa8646dc03ba6aefb7f5ff91ec200458954aa8d5832a663",
-    "mev_bot/package.json": "10fde45f56be3a589e528ec60ea6b7ccb43a1c0e45fad138807fb9331c891e14",
+    "mev_bot/package.json": "494f835ea430d1a9420388a35c60c4a6288795781874a94839cbbf6842f94c7a",
     "mev_bot/package-lock.json": "f546e76a5486818e4f1e98762a56606bd9706633a2cd3db0b547e2f8c747a92e",
-    "mev_bot/env.example": "b1cd054c8be5be05c070498823321bf62f9b64b69fcc3d8f43678a650421b4ad",
+    "mev_bot/env.example": "6c71bf541377bccb51de609399a56de87f76d1125a5a61944ad3b3f63a69f123",
     "mev_bot/setup_tokyo_vps.sh": "bf1e7058b02cc7079593495d6497ed78a72ec89b0315790e289625acec581418"
   }
 }

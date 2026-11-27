@@ -686,11 +686,16 @@ def test_gate5_real_repo_launch_lock_passes_verification(tmp_path: Path):
     d = _write_dir(tmp_path, b)
     real_lock = ROOT / "mev_bot" / "launch_lock.json"
     assert real_lock.is_file()
-    r = verify_mev_dir(d, launch_lock_path=real_lock, now_utc=NOW_UTC)
+    # Kit v2.4 sealed felix_cdp_keeper.mjs (16 files). The real lock is checked at its own sealed file count until the
+    # Lane A module constant EXPECTED_LOCKED_FILE_COUNT catches up in its own lane-a PR.
+    sealed_count = len(json.loads(real_lock.read_text(encoding="utf-8"))["files"])
+    assert sealed_count >= 16
+    cfg = TelemetryGateConfig(expected_locked_file_count=sealed_count)
+    r = verify_mev_dir(d, launch_lock_path=real_lock, now_utc=NOW_UTC, config=cfg)
     g5 = r["gates"]["breaker_gas_runway"]
     assert g5["launch_lock_intact"] is True
     assert g5["observed_bytecode_sha256"] == EXPECTED_BYTECODE_SHA256
-    assert g5["locked_file_count"] == 15
+    assert g5["locked_file_count"] == sealed_count
     assert r["verdict"] == VERDICT_GO_LIVE_READY
 
 

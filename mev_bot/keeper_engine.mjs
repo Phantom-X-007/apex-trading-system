@@ -29,6 +29,17 @@
  *     (adaptive range halving, cursor + borrowers persisted atomically); liquidation exits route up to 3 hops
  *   - a startup warning when the daily gas budget in USD is below the daily priority budget
  *
+ * PR-M3 / kit v2.4 (no contract change; the Felix CDP keeper lives in felix_cdp_keeper.mjs):
+ *   - Algebra dynamic-fee decay telemetry: every Algebra pool's lastFee (globalState's third word, from the SAME
+ *     per-block Multicall3 read: zero extra round trips) is tracked per block against its rolling-minimum base fee
+ *     (nextAlgebraFeeState: BASE -> SPIKE -> DECAYING -> BASE, feeDropBp) and reported per pool next to the widest
+ *     same-pair spread and the fee that spread unlocks at (algebraDecayView), in the scan event and the status file
+ *   - APEX_HYPEREVM_INDEX_RPC_URL is used even when the same URL is also a scan endpoint (makeIndexRpc)
+ *   - without an index RPC the Borrow-log index starts and stays at APEX_LOG_CHUNK_BLOCKS; a failing range near the
+ *     head halves the range it actually asked for; a cache with a negative block cursor is rejected
+ *   - Error(string) revert reasons are redacted before they are truncated
+ *   - a verified WOOFi is re-verified hourly (router.wooPool(), paused, the executor whitelist): fail closed
+ *
  * Startup checks (fail closed): HyperLend's AddressesProvider.getPool() == the pool in the address book; with an
  * executor, its runtime bytecode == the sealed artifact and treasury() == APEX_TREASURY_ADDRESS (when set); armed, the
  * key is the on-chain operator, the executor is unpaused, and eth_usingBigBlocks(operator) is false (when the RPC
@@ -68,7 +79,7 @@ import { ethers } from "ethers";
 import {
   TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE, ORACLE_ANCHOR_BAND, WOOFI, WOOFI_PAIRS,
   inspectPool, priceRequests, liquidityRequests, decodePoolHead, decodeLiquidity, abiWord, ethCall, decodeResult, sleep,
-  revertDataOf, IFACE, priceToken0InToken1, redactUrl, errText, readManyMulticall, mapConcurrent, verifyWoofi,
+  revertDataOf, IFACE, priceToken0InToken1, redactUrl, errText, readManyMulticall, mapConcurrent, verifyWoofi, makeRpc,
 } from "./hyperevm_common.mjs";
 import { createMorphoScanner, findRoutesMulti, MORPHO_MARKETS, MORPHO_START_BLOCK } from "./morpho_scanner.mjs";
 
@@ -101,6 +112,10 @@ const HL_BORROWERS_SCHEMA = "APEX_HYPERLEND_BORROWERS_V2";
 const HL_REQS_PER_RUN_INDEX = 64;              // eth_getLogs per background run on APEX_HYPEREVM_INDEX_RPC_URL
 const HL_REQS_PER_RUN_PRIMARY = 20;            // ... and on the scan RPC (no index endpoint): the v2.2 pace
 const HL_SAVE_EVERY_CHUNKS = 8;
+// PR-M3
+export const WOOFI_REVERIFY_MS = 3_600_000;    // a verified WOOFi is re-checked (router.wooPool(), paused, whitelist) hourly
+export const INDEX_RPC_TIMEOUT_MS = 30_000;    // the index endpoint's client: wide eth_getLogs ranges take time
+export const ALGEBRA_REGIMES = Object.freeze({ SPIKE: "SPIKE", DECAYING: "DECAYING", BASE: "BASE" });
 
 const AAVE = {
   provider: new ethers.Interface([
@@ -205,7 +220,127 @@ export function loadConfig(env = process.env) {
     morphoFractions: mfracs,
     morphoBisectSteps: num("APEX_MORPHO_BISECT_STEPS", 3, { min: 0, max: 12 }),
     morphoMaxRoutes: num("APEX_MORPHO_MAX_ROUTES", 3, { min: 1, max: 12 }),
+    // PR-M3: Algebra dynamic-fee decay telemetry (nextAlgebraFeeState). A fee is a SPIKE when it sits at least
+    // max(APEX_ALGEBRA_SPIKE_MIN_PPM, base x (APEX_ALGEBRA_SPIKE_RATIO - 1)) above the pool's base fee (the lowest fee
+    // of its last APEX_ALGEBRA_FEE_WINDOW observed blocks); within APEX_ALGEBRA_BASE_BAND_PPM of the base it is BASE.
+    algebraSpikeRatio: num("APEX_ALGEBRA_SPIKE_RATIO", 1.5, { min: 1.01, max: 100 }),
+    algebraSpikeMinPpm: num("APEX_ALGEBRA_SPIKE_MIN_PPM", 50, { min: 1, max: 100_000 }),
+    algebraBaseBandPpm: num("APEX_ALGEBRA_BASE_BAND_PPM", 10, { min: 0, max: 100_000 }),
+    algebraFeeWindow: Math.floor(num("APEX_ALGEBRA_FEE_WINDOW", 600, { min: 2, max: 100_000 })),
   };
+}
+
+/**
+ * The index RPC client (APEX_HYPEREVM_INDEX_RPC_URL): built whenever the URL is set and answers chain 999, EVEN WHEN
+ * the same URL is also one of the scan endpoints (APEX_HYPEREVM_RPC_URLS). The scan client keeps short timeouts and
+ * the v2.2 log pace; this one has the 30 s timeout and the wide-range backfill (64 requests a run, 200k-block ranges).
+ * `verify(urls)` returns the URLs that answered chain 999 (the ws keeper's verifiedEndpoints). null = no index RPC.
+ */
+export async function makeIndexRpc(indexUrl, { verify, factory = makeRpc, timeoutMs = INDEX_RPC_TIMEOUT_MS } = {}) {
+  const url = String(indexUrl || "").trim();
+  if (!url || typeof verify !== "function") return null;
+  let ok = [];
+  try {
+    ok = (await verify([url])) || [];
+  } catch {
+    ok = [];
+  }
+  return ok[0] ? factory(ok[0], { timeoutMs }) : null;
+}
+
+// -------------------------------------------------------------------------------------------------------------
+// Algebra dynamic-fee decay (PR-M3): pure, per pool, one observation per block
+// -------------------------------------------------------------------------------------------------------------
+/**
+ * The next fee state of one Algebra pool given this block's lastFee (ppm = hundredths of a basis point, as Algebra /
+ * KittenSwap globalState() reports it). Transitions:
+ *   - base fee = the lowest fee of the last `window` observed blocks (the current one included)
+ *   - elevated = fee - base >= max(spikeMinPpm, base x (spikeRatio - 1))
+ *   - elevated and (rising, flat, or not yet in a spike) -> SPIKE; elevated and falling after a SPIKE / DECAYING -> DECAYING
+ *   - not elevated: still more than baseBandPpm above the base after a SPIKE / DECAYING -> DECAYING, otherwise BASE
+ * A second read in the same block replaces that block's fee (prevFee is the fee of the previous BLOCK). feeDropBp is
+ * (prevFee - lastFee) / 100 when the fee fell, else 0. An unusable fee (null, negative, >= 2^16) keeps the state.
+ */
+export function nextAlgebraFeeState(prev, { feePpm, blockNumber = null } = {}, { spikeRatio = 1.5, spikeMinPpm = 50, baseBandPpm = 10, window = 600 } = {}) {
+  const fee = typeof feePpm === "bigint" ? Number(feePpm) : feePpm;
+  if (!Number.isInteger(fee) || fee < 0 || fee >= 65_536) return prev || null;
+  const sameBlock = Boolean(prev) && blockNumber != null && prev.blockNumber === blockNumber;
+  const hist = prev?.window ? [...prev.window] : [];
+  if (sameBlock && hist.length) hist[hist.length - 1] = fee;
+  else hist.push(fee);
+  const w = Math.max(2, Math.floor(window) || 600);
+  while (hist.length > w) hist.shift();
+  const prevFee = sameBlock ? (prev.prevFeePpm ?? null) : (prev?.lastFeePpm ?? null);
+  const beforeRegime = sameBlock ? (prev.priorRegime ?? ALGEBRA_REGIMES.BASE) : (prev?.regime ?? ALGEBRA_REGIMES.BASE);
+  const base = Math.min(...hist);
+  const above = fee - base;
+  const elevated = above >= Math.max(spikeMinPpm, base * (spikeRatio - 1));
+  const inEpisode = beforeRegime === ALGEBRA_REGIMES.SPIKE || beforeRegime === ALGEBRA_REGIMES.DECAYING;
+  const falling = prevFee != null && fee < prevFee;
+  let regime;
+  if (elevated) regime = inEpisode && falling ? ALGEBRA_REGIMES.DECAYING : ALGEBRA_REGIMES.SPIKE;
+  else regime = inEpisode && above > baseBandPpm ? ALGEBRA_REGIMES.DECAYING : ALGEBRA_REGIMES.BASE;
+  // the peak of the current episode: reset when a new spike starts from BASE, cleared back at BASE
+  let peakFeePpm = null;
+  let peakBlock = null;
+  if (regime !== ALGEBRA_REGIMES.BASE) {
+    const prior = inEpisode ? { fee: sameBlock ? prev.priorPeakFeePpm : prev?.peakFeePpm, block: sameBlock ? prev.priorPeakBlock : prev?.peakBlock } : { fee: null, block: null };
+    if (prior.fee == null || fee > prior.fee) {                     // the peak's block is the FIRST block at that fee
+      peakFeePpm = fee;
+      peakBlock = blockNumber;
+    } else {
+      peakFeePpm = prior.fee;
+      peakBlock = prior.block ?? null;
+    }
+  }
+  return {
+    lastFeePpm: fee,
+    prevFeePpm: prevFee,
+    baseFeePpm: base,
+    regime,
+    feeDropBp: falling ? (prevFee - fee) / 100 : 0,
+    peakFeePpm,
+    peakBlock,
+    decayFromPeakBp: peakFeePpm != null ? (peakFeePpm - fee) / 100 : 0,
+    blockNumber,
+    observations: (sameBlock ? prev.observations : (prev?.observations ?? 0) + 1),
+    window: hist,
+    // what this block started from, so a same-block re-read recomputes from the same prior state
+    priorRegime: beforeRegime,
+    priorPeakFeePpm: sameBlock ? prev.priorPeakFeePpm : (prev?.peakFeePpm ?? null),
+    priorPeakBlock: sameBlock ? prev.priorPeakBlock : (prev?.peakBlock ?? null),
+  };
+}
+
+/**
+ * Compact per-pool telemetry (no RPC): each tracked Algebra pool's fee state next to the widest same-pair spread from
+ * findSpreads' `all` rows. unlockFeeBp is the Algebra fee at or below which that spread clears the neighbour's fee and
+ * APEX_MIN_EDGE_BP (null without a neighbour); unlocked = the live fee is already below it. Sorted DECAYING first, then
+ * SPIKE, then BASE, larger fee drops first.
+ */
+export function algebraDecayView(fees, spreadRows = [], minEdgeBp = 0) {
+  const rank = { DECAYING: 0, SPIKE: 1, BASE: 2 };
+  const out = [];
+  for (const [addr, s] of fees || []) {
+    if (!s) continue;
+    let best = null;
+    for (const r of spreadRows || []) {
+      const lo = String(r?.lo?.address || "").toLowerCase();
+      const hi = String(r?.hi?.address || "").toLowerCase();
+      if (lo !== addr && hi !== addr) continue;
+      if (!best || r.spreadBp > best.spreadBp) best = r;
+    }
+    const neighbour = best ? (String(best.lo.address).toLowerCase() === addr ? best.hi : best.lo) : null;
+    const neighbourFeeBp = neighbour?.feePpm != null ? neighbour.feePpm / 100 : null;
+    const unlockFeeBp = best && neighbourFeeBp != null ? +(best.spreadBp - neighbourFeeBp - minEdgeBp).toFixed(2) : null;
+    out.push({
+      pool: s.label ?? addr, feePpm: s.lastFeePpm, prevFeePpm: s.prevFeePpm, baseFeePpm: s.baseFeePpm, regime: s.regime,
+      feeDropBp: s.feeDropBp, peakFeePpm: s.peakFeePpm, decayFromPeakBp: s.decayFromPeakBp, block: s.blockNumber,
+      spreadBp: best ? best.spreadBp : null, neighbour: neighbour?.label ?? null, neighbourFeeBp, unlockFeeBp,
+      unlocked: unlockFeeBp != null ? s.lastFeePpm / 100 < unlockFeeBp : false,
+    });
+  }
+  return out.sort((a, b) => (rank[a.regime] ?? 3) - (rank[b.regime] ?? 3) || b.feeDropBp - a.feeDropBp);
 }
 
 const gweiToWei = (g) => ethers.parseUnits(Number(g).toFixed(9), "gwei");
@@ -1010,6 +1145,9 @@ export function createKeeper({
     hlIndexContinue: false,     // behind the head after a run that made progress: the next run starts right away
     hlIndexErrors: 0,
     hlCacheNote: null,
+    // PR-M3
+    algebraFees: new Map(),     // Algebra pool address -> nextAlgebraFeeState() (+ label), one observation per block
+    algebraFeesView: [],        // algebraDecayView() of the last scan (scan event + status file)
   };
   const morpho = config.morpho && config.morphoScan
     ? createMorphoScanner({ rpc, indexRpc, morpho: config.morpho, config, markets: morphoMarkets, cachePath: morphoCachePath, now, getPools: () => state.pools })
@@ -1083,15 +1221,24 @@ export function createKeeper({
         v = { ok: false, retry: true, reason: `WOOFI_WHITELIST_UNREADABLE: ${errText(err, 100)}` };
       }
     }
+    const wasOk = Boolean(state.woofi?.ok);
     state.woofi = { ...v, checkedAt: now() };
-    if (v.ok && state.exec?.virtual) setVirtualExecutor();
+    // the virtual whitelist carries the router only while WOOFi verifies: rebuilt when it verifies AND when it stops
+    if ((v.ok || wasOk) && state.exec?.virtual) setVirtualExecutor();
     return state.woofi;
   }
 
+  /**
+   * WOOFi re-checks: a failed (retryable) check at most once a minute; a VERIFIED WOOFi once an hour (WOOFI_REVERIFY_MS):
+   * router.wooPool() must still be the address book's pool, the pool unpaused and, with a deployed executor, the router
+   * still whitelisted. Any failure turns every WOOFi leg off (a wooPool() mismatch for good). A mismatch or
+   * APEX_WOOFI_SCAN=0 is never re-checked.
+   */
   async function recheckWoofi() {
     const w = state.woofi;
-    if (!config.woofiScan || w?.ok || w?.mismatch || w?.disabled || !state.exec) return;
-    if (now() - (w?.checkedAt || 0) < 60_000) return;
+    if (!config.woofiScan || w?.mismatch || w?.disabled || !state.exec) return;
+    const age = now() - (w?.checkedAt || 0);
+    if (age < (w?.ok ? WOOFI_REVERIFY_MS : 60_000)) return;
     await checkWoofi();
   }
 
@@ -1183,7 +1330,8 @@ export function createKeeper({
           // ethers v6 parses the built-in Error(string) itself (p.name === "Error"): keep its message, e.g. Morpho's
           // "transferFrom reverted" (the route cannot repay) or "position is healthy" (the Morpho sizer aborts on it)
           if (p?.name === "Error" || (!p && d.startsWith("0x08c379a0"))) {
-            return { ok: false, reason: `REVERT: ${p ? p.args[0] : ERROR_STRING.parseError(d).args[0]}`.slice(0, 120) };
+            // redacted BEFORE the cut: a revert string can embed an RPC URL, and a cut URL could keep part of its key
+            return { ok: false, reason: redactUrl(`REVERT: ${p ? p.args[0] : ERROR_STRING.parseError(d).args[0]}`).slice(0, 120) };
           }
           if (p?.name === "Panic") return { ok: false, reason: `PANIC: 0x${BigInt(p.args[0]).toString(16)}` };
           return { ok: false, reason: p ? p.name : d.slice(0, 10) };
@@ -1593,9 +1741,11 @@ export function createKeeper({
   /**
    * One Multicall3 pass per block: slot0 / globalState and liquidity() of every pool, plus the WOOFi probes while WOOFi
    * is verified. Prices decode word by word (7- and 6-word slot0 alike); Algebra's dynamic fee is refreshed from
-   * globalState's third word. Returns { sqrtBy, liqBy, tickBy, woofi }.
+   * globalState's third word and fed to that pool's fee-decay state (nextAlgebraFeeState) from the SAME answer: the
+   * decay telemetry costs no extra read. `blockNumber` (the scan's block) keys one observation per block.
+   * Returns { sqrtBy, liqBy, tickBy, woofi }.
    */
-  async function readPoolPrices(px = () => null) {
+  async function readPoolPrices(px = () => null, blockNumber = null) {
     const pools = state.pools;
     const n = pools.length;
     const reqs = [...priceRequests(pools), ...liquidityRequests(pools)];
@@ -1613,7 +1763,14 @@ export function createKeeper({
       liqBy.set(a, decodeLiquidity(res[n + i]));
       if (p.isAlgebra) {
         const fee = abiWord(res[i]?.ok ? res[i].result : null, 2);
-        if (fee != null && fee < 65_536n) p.feePpm = Number(fee);     // Algebra fees are dynamic: lastFee each scan
+        if (fee != null && fee < 65_536n) {
+          p.feePpm = Number(fee);                                       // Algebra fees are dynamic: lastFee each scan
+          const next = nextAlgebraFeeState(state.algebraFees.get(a), { feePpm: p.feePpm, blockNumber }, {
+            spikeRatio: config.algebraSpikeRatio ?? 1.5, spikeMinPpm: config.algebraSpikeMinPpm ?? 50,
+            baseBandPpm: config.algebraBaseBandPpm ?? 10, window: config.algebraFeeWindow ?? 600,
+          });
+          if (next) state.algebraFees.set(a, { ...next, label: p.label });
+        }
       }
     });
     const woofi = plan
@@ -1633,7 +1790,7 @@ export function createKeeper({
    */
   async function scanArb(gctx, px) {
     await recheckWoofi();
-    const read = await readPoolPrices(px);
+    const read = await readPoolPrices(px, gctx?.blockNumber ?? null);
     const { sqrtBy, liqBy } = read;
     const depthBy = new Map();
     for (const p of state.pools) {
@@ -1644,6 +1801,7 @@ export function createKeeper({
     const depthOf = (p) => depthBy.get(p.address.toLowerCase()) ?? null;
     const sym = (a) => tokenMeta(a)?.sym || String(a).slice(0, 8);
     const { candidates, all } = findSpreads(state.pools, sqrtBy, config.minEdgeBp);
+    state.algebraFeesView = algebraDecayView(state.algebraFees, all, config.minEdgeBp);   // telemetry, no RPC
     const label = (r) => `${tokenMeta(r.lo.token0)?.sym || "?"}/${tokenMeta(r.lo.token1)?.sym || "?"}`;
     const pairSpreads = all.map((r) => ({ pair: label(r), buy: r.lo.label, sell: r.hi.label, spreadBp: r.spreadBp, feeBp: r.feeBp, executableNow: r.executableNow }));
     const woofi = { live: read.woofi.live, reason: read.woofi.reason ?? null, quotes: read.woofi.quotes.length, routes: 0 };
@@ -1757,12 +1915,18 @@ export function createKeeper({
   // hlChunk (the adaptive range). Transitions:
   //   fresh / legacy cache --first run--> cursor = start - 1 (start = APEX_HYPERLEND_START_BLOCK through the index RPC;
   //     head - APEX_INDEX_BACKFILL_BLOCKS on the scan RPC alone, which cannot serve the whole history)
-  //   eth_getLogs ok --> cursor = to, borrowers merged into the LIVE list, range doubles after 4 clean ranges
-  //   eth_getLogs error (or a non-list answer) --> range halves (down to APEX_LOG_CHUNK_BLOCKS); at the floor the run ends
+  //   eth_getLogs ok --> cursor = to, borrowers merged into the LIVE list, range doubles after 4 clean ranges (up to
+  //     hlChunkCap: APEX_HYPERLEND_LOG_CHUNK_BLOCKS through the index RPC, APEX_LOG_CHUNK_BLOCKS on the scan RPC alone)
+  //   eth_getLogs error (or a non-list answer) --> the range ASKED FOR (clipped at the head) halves, down to
+  //     APEX_LOG_CHUNK_BLOCKS; a failing range already at that floor ends the run
   //   run ends behind the head after progress (index RPC) --> the next run starts on the next scan, not a minute later
   //   crash / restart --> resumes from the persisted cursor (saved atomically every few ranges and at the end of a run)
   const hlMaxChunk = () => Math.max(10, Number(config.hyperlendLogChunkBlocks ?? 200_000));
   const hlMinChunk = () => Math.max(10, Math.min(Number(config.logChunkBlocks ?? 500), hlMaxChunk()));
+  // PR-M3: the scan RPC alone (no index RPC) never asks for more than APEX_LOG_CHUNK_BLOCKS per eth_getLogs, so it does
+  // not burn its 20 requests a run halving down from 200k-block ranges it cannot serve
+  const hlChunkCap = () => (indexRpc ? hlMaxChunk() : hlMinChunk());
+  const clampChunk = (c) => Math.min(hlChunkCap(), Math.max(hlMinChunk(), Number(c) || hlChunkCap()));
   const hlStartBlock = () => Number(config.hyperlendStartBlock ?? HYPERLEND_START_BLOCK);
   const ADDRESS_RE = /^0x[0-9a-f]{40}$/;
 
@@ -1776,14 +1940,16 @@ export function createKeeper({
     }
     const list = Array.isArray(raw?.borrowers) ? raw.borrowers.map((b) => String(b).toLowerCase()).filter((b) => ADDRESS_RE.test(b)) : [];
     state.borrowers = [...new Set(list)];
+    // a negative block cursor is malformed (no chain has block -1): rejected like any other bad cursor (re-indexed)
     const v2 = raw?.schema === HL_BORROWERS_SCHEMA && String(raw.pool || "").toLowerCase() === HYPERLEND.pool.toLowerCase()
-      && Number.isInteger(raw.start_block) && Number.isInteger(raw.last_block) && raw.last_block >= raw.start_block - 1;
+      && Number.isInteger(raw.start_block) && Number.isInteger(raw.last_block) && raw.start_block >= 0 && raw.last_block >= 0
+      && raw.last_block >= raw.start_block - 1;
     // a cursor that began after the configured start (the scan-RPC-only backfill) is resumed only while there is no
     // index RPC to backfill the rest; otherwise the full history is indexed once (the borrower list is kept either way)
     if (v2 && (raw.start_block <= hlStartBlock() || !indexRpc)) {
       state.lastBlockIndexed = raw.last_block;
       state.hlIndexStart = raw.start_block;
-      state.hlChunk = Math.min(hlMaxChunk(), Math.max(hlMinChunk(), Number(raw.chunk) || hlMaxChunk()));
+      state.hlChunk = clampChunk(raw.chunk);
       state.hlCacheNote = null;
     } else {
       state.lastBlockIndexed = 0;
@@ -1828,7 +1994,7 @@ export function createKeeper({
       state.lastBlockIndexed = Math.max(0, start - 1);
       state.hlCacheNote = null;
     }
-    let chunk = Math.min(hlMaxChunk(), Math.max(hlMinChunk(), Number(state.hlChunk) || hlMaxChunk()));
+    let chunk = clampChunk(state.hlChunk);
     let requests = 0;
     let errors = 0;
     let added = 0;
@@ -1849,11 +2015,14 @@ export function createKeeper({
         state.hlIndexErrors += 1;
         state.hlOkStreak = 0;
         lastError = errText(err, 120);
-        if (chunk <= hlMinChunk()) {
+        // Near the head the range asked for is clipped (to - from + 1 < chunk): halve THAT span, so every retry asks
+        // for a smaller window (halving a 200k chunk that was clipped to 8k would ask for the same 8k again)
+        const effectiveSpan = Math.min(chunk, to - from + 1);
+        if (effectiveSpan <= hlMinChunk()) {
           stoppedOnError = true;                        // the smallest range failed too (outage, rate limit): next round
           break;
         }
-        chunk = Math.max(hlMinChunk(), Math.floor(chunk / 2));
+        chunk = Math.max(hlMinChunk(), Math.floor(effectiveSpan / 2));
         continue;
       }
       const found = new Set();
@@ -1865,8 +2034,8 @@ export function createKeeper({
       added += n;
       state.lastBlockIndexed = to;
       state.hlOkStreak += 1;
-      if (state.hlOkStreak >= 4 && chunk < hlMaxChunk()) {
-        chunk = Math.min(hlMaxChunk(), chunk * 2);
+      if (state.hlOkStreak >= 4 && chunk < hlChunkCap()) {
+        chunk = Math.min(hlChunkCap(), chunk * 2);
         state.hlOkStreak = 0;
       }
       sinceSave += 1;
@@ -2204,6 +2373,9 @@ export function createKeeper({
       morphoClosest: mo.closest ?? null,
       morphoOpportunity: mo.opportunity ?? null,
       woofi: arb.woofi ?? null,
+      // PR-M3: Algebra dynamic-fee decay, per pool (from this scan's pool read: no extra RPC)
+      algebraFees: state.algebraFeesView,
+      algebraDecaying: state.algebraFeesView.filter((r) => r.regime === ALGEBRA_REGIMES.DECAYING).map((r) => r.pool),
       warnings: state.warnings,
     };
     appendEvent(event);
@@ -2252,6 +2424,11 @@ export function createKeeper({
       },
       woofi: { check: state.woofi, lastProbe: state.woofiLast },
       arbSizing: { minUsd: config.arbMinUsd, maxUsd: config.arbMaxUsd, bracket: ARB_BRACKET, golden: GOLDEN },
+      algebraFees: state.algebraFeesView,
+      algebraFeePolicy: {
+        spikeRatio: config.algebraSpikeRatio, spikeMinPpm: config.algebraSpikeMinPpm, baseBandPpm: config.algebraBaseBandPpm, window: config.algebraFeeWindow,
+      },
+      woofiReverifyMs: WOOFI_REVERIFY_MS,
       warnings: state.warnings,
     };
     try {
