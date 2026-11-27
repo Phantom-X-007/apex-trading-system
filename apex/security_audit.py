@@ -39,6 +39,7 @@ EXCLUDED_DIR_NAMES = frozenset({
     "dist",
     "build",
     "tests",
+    "test", "artifacts", "cache", "out",
 })
 
 EXCLUDED_FILE_NAMES = frozenset({
@@ -47,9 +48,11 @@ EXCLUDED_FILE_NAMES = frozenset({
     "run.ps1",
     "mainnet.env",
     "testnet.env",
+    "package-lock.json",
 })
 
 EXCLUDED_SUFFIXES = frozenset({
+    ".lock",
     ".key",
     ".pem",
     ".p12",
@@ -89,9 +92,10 @@ EXCLUDED_SUFFIXES = frozenset({
     ".exe",
 })
 
-SOURCE_DIRS = ("apex", "scripts", "deploy")
+SOURCE_DIRS = ("apex", "scripts", "deploy", "mev_bot", "contracts")
 TEXT_SOURCE_SUFFIXES = frozenset({
     ".py",
+    ".sol",
     ".js",
     ".mjs",
     ".cjs",
@@ -113,6 +117,7 @@ TEXT_SOURCE_SUFFIXES = frozenset({
     ".cmd",
     ".txt",
     ".template",
+    ".example",
     ".webmanifest",
     "",  # e.g. Dockerfile
 })
@@ -132,6 +137,23 @@ V2_WEB_ASSET_SUFFIXES = frozenset({
 ALLOWED_V2_HOSTS = frozenset({"tailscale.com", "hc-ping.com"})
 
 # --------------------------------------------------------------------------- detection rules
+_KEY_VAR_NAMES = (
+    r"HL_MAINNET_AGENT_KEY|HL_TESTNET_KEY|APEX_TOKEN|"
+    r"APEX_DEPLOYER_KEY|APEX_OPERATOR_KEY|APEX_SEARCHER_KEY|PRIVATE_KEY"
+)
+_KEY_VAR_RE = re.compile(rf"\b(?:{_KEY_VAR_NAMES})\b")
+
+# Reviewed public on-chain bytes32 digests in mev_bot/ (Aave V3 Borrow topic0 + 12 Morpho Blue market IDs).
+KNOWN_PUBLIC_EVM_BYTES32 = frozenset({
+    "0xb3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0", "0xd7d38220652d19c87099c3b23de9a70a1893620a050c635d1a94bd947c9c59a8",
+    "0x96c47d3797394dd25e33f814216793a89d2e6edcc54d1dac3ab4c2b2d82a73b9", "0xe7aa046832007a975d4619260d221229e99cc27da2e6ef162881202b4cd2349b",
+    "0xace279b5c6eff0a1ce7287249369fa6f4d3d32225e1629b04ef308e0eb568fb0", "0x78f6b57d825ef01a5dc496ad1f426a6375c685047d07a30cd07ac5107ffc7976",
+    "0x64e7db7f042812d4335947a7cdf6af1093d29478aff5f1ccd93cc67f8aadfddc", "0xd13b1bad542045a8dc729fa0ffcc4f538b9771592c2666e1f09667dcf85804fc",
+    "0xd2e8f6fd195556222d7a0314d4fb93fdf84ae920faaebba6dbcf584ac865e1f5", "0xf1c3d487f417d00952e037e551fa01ec663092139d90e31fc901b3cd83f84ebb",
+    "0xd5a9fba2309a0b85972a96f2cc45f9784e786d712944d8fc0b31a6d9cb4f21d3", "0x45af9c72aa97978e143a646498c8922058b7c6f18b6f7b05d7316c8cf7ab942f",
+    "0x707dddc200e95dc984feb185abf1321cabec8486dca5a9a96fb5202184106e54",
+})
+
 SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     (
         "hex64_key",
@@ -165,14 +187,25 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "env_secret_literal",
-        re.compile(
-            r"""\b(?:HL_MAINNET_AGENT_KEY|HL_TESTNET_KEY|APEX_TOKEN|PRIVATE_KEY)\s*=\s*['"]([A-Za-z0-9_+/=-]{16,})['"]"""
-        ),
+        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"]?\s*[:=]\s*['"]([A-Za-z0-9_+/=-]{{16,}})['"]"""),
         "Hardcoded secret credential assigned to key variable",
+    ),
+    (
+        "bare_hex64_key",
+        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"]?\s*[:=]\s*['"]?([0-9a-fA-F]{{64}})(?![0-9a-fA-F])"""),
+        "Hardcoded bare 64-hex private key assigned to key variable",
+    ),
+    (
+        "private_rpc_url",
+        re.compile(
+            r"""(?:https?|wss?)://(?:[A-Za-z0-9._-]+\.)?(?:quiknode\.pro/([A-Za-z0-9_-]{12,})|(?:alchemy\.com|alchemyapi\.io)/v2/([A-Za-z0-9_-]{12,})|infura\.io/(?:ws/)?v3/([A-Za-z0-9_-]{12,})|p2pify\.com/([A-Za-z0-9_-]{12,})|helius-rpc\.com/\?(?:[^'"\s]*&)?api-key=([A-Za-z0-9_-]{12,})|blastapi\.io/([A-Za-z0-9_-]{12,})|nodereal\.io/v1/([A-Za-z0-9_-]{12,})|ankr\.com/[A-Za-z0-9_-]+/([0-9a-fA-F]{32,}))""",
+            re.IGNORECASE,
+        ),
+        "Hardcoded private RPC URL containing literal API/path token",
     ),
 )
 
-_PLACEHOLDER_MARKERS = ("YOUR_", "REPLACE_ME", "CHANGE_ME", "CHANGEME", "PLACEHOLDER", "EXAMPLE", "DUMMY", "REDACTED")
+_PLACEHOLDER_MARKERS = ("YOUR_", "YOUR-", "REPLACE_ME", "CHANGE_ME", "CHANGEME", "PLACEHOLDER", "EXAMPLE", "DUMMY", "REDACTED", "XXXX")
 
 HTTP_URL_RE = re.compile(r"https?://[^\s'\"`<>)]+")
 PROTO_REL_LOAD_RE = re.compile(
@@ -193,14 +226,22 @@ JS_UNSAFE_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 
-REQUIRED_SERVER_MARKERS: Tuple[Tuple[str, str], ...] = (
-    ("Content-Security-Policy", "Missing Content-Security-Policy header in apex/app/server.py"),
-    ("X-Frame-Options", "Missing X-Frame-Options header in apex/app/server.py"),
-    ("X-Content-Type-Options", "Missing X-Content-Type-Options header in apex/app/server.py"),
-    ("Referrer-Policy", "Missing Referrer-Policy header in apex/app/server.py"),
-    ("HttpOnly", "Missing HttpOnly cookie attribute in apex/app/server.py"),
-    ("hmac.compare_digest", "Missing constant-time hmac.compare_digest token check in apex/app/server.py"),
-)
+# Reviewed GET /api/* routes explicitly classified as viewer-safe (every non-ping
+# route still runs through for_viewer() or role-scoped handlers in server.py).
+VIEWER_SAFE_API_ROUTES: frozenset[str] = frozenset({
+    "/api/ping", "/api/overview", "/api/health", "/api/runners", "/api/runner",
+    "/api/testnet", "/api/testnet/live", "/api/book", "/api/papers", "/api/estate",
+    "/api/statarb", "/api/attention", "/api/research", "/api/strategies", "/api/desk",
+    "/api/desk/timings", "/api/liquidity", "/api/mainnet/liquidity", "/api/testnet/markets",
+    "/api/builder/check", "/api/portfolio", "/api/mainnet", "/api/controls", "/api/apex2",
+    "/api/candles", "/api/depth", "/api/ideas", "/api/shocks", "/api/guide",
+    "/api/kill_status", "/api/stream", "/api/cockpit", "/api/sim-studio", "/api/war-room",
+    "/api/ddq", "/api/arsenal", "/api/options", "/api/venues/connectivity", "/api/predictions",
+})
+
+_COOKIE_HTTPONLY_RE = re.compile(r"(?:^|;\s*)httponly(?:\s*;|$)", re.IGNORECASE)
+_COOKIE_SAMESITE_RE = re.compile(r"(?:^|;\s*)samesite=(?:strict|lax)(?:\s*;|$)", re.IGNORECASE)
+_COOKIE_SECURE_RE = re.compile(r"(?:^|;\s*)secure(?:\s*;|$)", re.IGNORECASE)
 
 STRATEGY_FORBIDDEN_MODULES = frozenset({
     "eth_account",
@@ -313,9 +354,12 @@ def check_hardcoded_secrets(root: Path) -> Tuple[List[Finding], int]:
             for rule_id, pat, msg in SECRET_PATTERNS:
                 m = pat.search(line)
                 if m:
-                    if rule_id == "env_secret_literal":
-                        val = (m.group(1) if m.lastindex else m.group(0)).upper()
-                        if any(marker in val for marker in _PLACEHOLDER_MARKERS):
+                    if rule_id == "hex64_key":
+                        if m.group(0).lower() in KNOWN_PUBLIC_EVM_BYTES32 and not _KEY_VAR_RE.search(line):
+                            continue
+                    elif rule_id in {"env_secret_literal", "private_rpc_url"}:
+                        token_val = next((g for g in m.groups() if g), m.group(0)).upper()
+                        if any(marker in token_val for marker in _PLACEHOLDER_MARKERS):
                             continue
                     findings.append(
                         Finding(
@@ -664,65 +708,135 @@ def check_unsafe_python_calls(root: Path) -> Tuple[List[Finding], int]:
     return findings, len(targets)
 
 
-# --------------------------------------------------------------------------- check 5: server security headers & auth
+# --------------------------------------------------------------------------- check 5: server security headers & auth (AST)
+def _static_str(node: ast.AST) -> Optional[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "{}" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        l, r = _static_str(node.left), _static_str(node.right)
+        return (l + r) if (l is not None and r is not None) else None
+    return None
+
+
+def _local_ctx(test: ast.AST, fallback: str) -> Tuple[str, str]:
+    neg = False
+    while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        neg, test = not neg, test.operand
+    fn = test.func if isinstance(test, ast.Call) else None
+    if (isinstance(fn, ast.Attribute) and fn.attr == "_local") or (isinstance(fn, ast.Name) and fn.id == "_local"):
+        return ("remote", "local") if neg else ("local", "remote")
+    return fallback, fallback
+
+
+def _resolve_str_branches(expr: ast.AST, env: Dict[str, List[Tuple[str, ast.AST]]], ctx: str = "any", seen: frozenset[str] = frozenset()) -> List[Tuple[str, str]]:
+    if isinstance(expr, ast.Name) and expr.id in env and expr.id not in seen:
+        return [x for b, rhs in env[expr.id] for x in _resolve_str_branches(rhs, env, b if b != "any" else ctx, seen | {expr.id})]
+    if isinstance(expr, ast.IfExp):
+        bc, ec = _local_ctx(expr.test, ctx)
+        return _resolve_str_branches(expr.body, env, bc, seen) + _resolve_str_branches(expr.orelse, env, ec, seen)
+    val = _static_str(expr)
+    return [(ctx, val)] if val is not None else []
+
+
+def _collect_server_header_ast(tree: ast.Module) -> Tuple[Dict[str, List[Tuple[int, str]]], List[Tuple[int, str, str]], bool]:
+    hdrs: Dict[str, List[Tuple[int, str]]] = {}
+    cookies: List[Tuple[int, str, str]] = []
+    tracked = {"content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy"}
+    cd_aliases = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "hmac" for a in n.names if a.name == "compare_digest"}
+    has_cd = any(isinstance(n, ast.Call) and ((isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id == "hmac" and n.func.attr == "compare_digest") or (isinstance(n.func, ast.Name) and n.func.id in cd_aliases)) for n in ast.walk(tree))
+
+    def _scan_expr(node: ast.AST, env: Dict[str, List[Tuple[str, ast.AST]]], ctx: str) -> None:
+        for sub in ast.walk(node):
+            pairs = [(sub.args[0], sub.args[1])] if isinstance(sub, ast.Call) and len(sub.args) >= 2 else [(k, v) for k, v in zip(sub.keys, sub.values) if k is not None and v is not None] if isinstance(sub, ast.Dict) else []
+            ln = getattr(sub, "lineno", 1)
+            for k_node, v_node in pairs:
+                key = (_static_str(k_node) or "").strip().lower()
+                if key == "set-cookie":
+                    cookies.extend((ln, b, v) for b, v in _resolve_str_branches(v_node, env, ctx))
+                elif key in tracked:
+                    hdrs.setdefault(key, []).extend((ln, v) for _, v in _resolve_str_branches(v_node, env, ctx))
+
+    def _walk(stmts: Sequence[ast.stmt], env: Dict[str, List[Tuple[str, ast.AST]]], ctx: str = "any") -> None:
+        for s in stmts:
+            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
+                continue  # Ignore docstrings and bare string expressions
+            if isinstance(s, ast.Assign) or (isinstance(s, ast.AnnAssign) and s.value is not None):
+                for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
+                    if isinstance(t, ast.Name):
+                        env.setdefault(t.id, []).append((ctx, s.value))
+                _scan_expr(s.value, env, ctx)
+            elif isinstance(s, ast.If):
+                bc, ec = _local_ctx(s.test, ctx)
+                _scan_expr(s.test, env, ctx)
+                _walk(s.body, env, bc)
+                _walk(s.orelse, env, ec)
+            elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _walk(s.body, {k: list(v) for k, v in env.items()} if not isinstance(s, ast.ClassDef) else env, "any")
+            else:
+                for ch in ast.iter_child_nodes(s):
+                    _walk([ch], env, ctx) if isinstance(ch, ast.stmt) else _scan_expr(ch, env, ctx)
+
+    _walk(tree.body, {}, "any")
+    return hdrs, cookies, has_cd
+
+
 def check_server_security_headers(root: Path) -> Tuple[List[Finding], int]:
-    findings: List[Finding] = []
     server_path = root / "apex" / "app" / "server.py"
     if not server_path.is_file():
-        findings.append(
-            Finding(
-                check_id="server_security_headers.missing_file",
-                severity="CRITICAL",
-                file="apex/app/server.py",
-                line=1,
-                message="apex/app/server.py not found",
-            )
-        )
-        return findings, 0
-
+        return [Finding("server_security_headers.missing_file", "CRITICAL", "apex/app/server.py", 1, "apex/app/server.py not found")], 0
     rel = _rel_posix(server_path, root)
-    text = _read_text_safe(server_path)
-    for marker, msg in REQUIRED_SERVER_MARKERS:
-        if marker not in text:
-            findings.append(
-                Finding(
-                    check_id=f"server_security_headers.{marker.lower().replace('-', '_').replace('.', '_')}",
-                    severity="CRITICAL",
-                    file=rel,
-                    line=1,
-                    message=msg,
-                )
-            )
+    try:
+        tree = ast.parse(_read_text_safe(server_path), filename=rel)
+    except SyntaxError as exc:
+        return [Finding("server_security_headers.syntax_error", "CRITICAL", rel, exc.lineno or 1, f"Could not parse apex/app/server.py: {exc.msg}")], 1
 
-    # Check CSP header line does not permit unsafe-eval or script-src 'unsafe-inline'
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if "Content-Security-Policy" in line:
-            if "unsafe-eval" in line:
-                findings.append(
-                    Finding(
-                        check_id="server_security_headers.csp_unsafe_eval",
-                        severity="CRITICAL",
-                        file=rel,
-                        line=lineno,
-                        message="CSP permits 'unsafe-eval'",
-                        snippet=line.strip()[:120],
-                    )
-                )
-            if re.search(r"script-src[^;'\"]*unsafe-inline", line):
-                findings.append(
-                    Finding(
-                        check_id="server_security_headers.csp_script_unsafe_inline",
-                        severity="CRITICAL",
-                        file=rel,
-                        line=lineno,
-                        message="CSP script-src permits 'unsafe-inline'",
-                        snippet=line.strip()[:120],
-                    )
-                )
+    findings: List[Finding] = []
+    add = lambda cid, msg, ln=1, sn="": findings.append(Finding(f"server_security_headers.{cid}", "CRITICAL", rel, ln, msg, sn))
+    hdrs, cookies, has_cd = _collect_server_header_ast(tree)
+    csp_vals = hdrs.get("content-security-policy", [])
+    if not any(v.strip() for _, v in csp_vals):
+        add("content_security_policy", "Missing executable Content-Security-Policy header in apex/app/server.py")
+    for ln, csp in csp_vals:
+        if "unsafe-eval" in csp:
+            add("csp_unsafe_eval", "CSP permits 'unsafe-eval'", ln, csp[:120])
+        if re.search(r"script-src[^;]*unsafe-inline", csp, re.IGNORECASE):
+            add("csp_script_unsafe_inline", "CSP script-src permits 'unsafe-inline'", ln, csp[:120])
+    for cid, key, pred, msg in (
+        ("x_frame_options", "x-frame-options", lambda v: v.strip().upper() in {"DENY", "SAMEORIGIN"}, "Missing executable X-Frame-Options (DENY/SAMEORIGIN) header in apex/app/server.py"),
+        ("x_content_type_options", "x-content-type-options", lambda v: "nosniff" in v.lower(), "Missing executable X-Content-Type-Options: nosniff header in apex/app/server.py"),
+        ("referrer_policy", "referrer-policy", lambda v: bool(v.strip()), "Missing executable Referrer-Policy header in apex/app/server.py"),
+    ):
+        if not any(pred(v) for _, v in hdrs.get(key, [])):
+            add(cid, msg)
+    for cid, pat, msg in (
+        ("httponly", _COOKIE_HTTPONLY_RE, "Missing executable HttpOnly attribute on Set-Cookie in apex/app/server.py"),
+        ("samesite", _COOKIE_SAMESITE_RE, "Missing executable SameSite=Strict/Lax attribute on Set-Cookie in apex/app/server.py"),
+    ):
+        if not cookies or not all(pat.search(v) for _, _, v in cookies):
+            add(cid, msg)
+    non_local = [v for _, kind, v in cookies if kind != "local"]
+    if not cookies or not any(_COOKIE_SECURE_RE.search(v) for _, _, v in cookies) or not all(_COOKIE_SECURE_RE.search(v) for v in non_local):
+        add("secure", "Missing executable Secure attribute on remote/HTTPS Set-Cookie in apex/app/server.py")
+    if not has_cd:
+        add("hmac_compare_digest", "Missing executable hmac.compare_digest() call in apex/app/server.py")
     return findings, 1
 
 
 # --------------------------------------------------------------------------- check 6: viewer isolation invariants
+def _has_owner_neq_403(if_node: ast.If, *, require_owner_only: bool = False) -> bool:
+    has_neq = any(isinstance(n, ast.Compare) and any(isinstance(op, ast.NotEq) for op in n.ops) and any(isinstance(c, ast.Constant) and c.value == "owner" for c in (n.left, *n.comparators)) for n in ast.walk(if_node.test))
+    has_403 = any(isinstance(n, ast.Return) and any(isinstance(s, ast.Constant) and s.value == 403 for s in ast.walk(n)) for n in ast.walk(ast.Module(body=if_node.body, type_ignores=[])))
+    if not (has_neq and has_403):
+        return False
+    return (not require_owner_only) or any(isinstance(n, ast.Compare) and any(isinstance(op, ast.In) for op in n.ops) and any(isinstance(c, ast.Name) and c.id == "OWNER_ONLY" for c in n.comparators) for n in ast.walk(if_node.test))
+
+
+def _api_literals(node: ast.AST, default_ln: int = 1) -> List[Tuple[int, str]]:
+    return [(getattr(c, "lineno", default_ln), c.value) for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.startswith("/api/") and c.value != "/api/"]
+
+
 def check_viewer_isolation(root: Path) -> Tuple[List[Finding], int]:
     findings: List[Finding] = []
     files_checked = 0
@@ -740,11 +854,25 @@ def check_viewer_isolation(root: Path) -> Tuple[List[Finding], int]:
         has_for_viewer_def = False
         has_for_viewer_call = False
         owner_only_values: Optional[List[str]] = None
+        discovered_routes: List[Tuple[int, str]] = []
+        get_fn: Optional[ast.FunctionDef] = None
+        post_fn: Optional[ast.FunctionDef] = None
 
         if tree is not None:
             for node in ast.walk(tree):
-                if isinstance(node, ast.FunctionDef) and node.name == "for_viewer":
-                    has_for_viewer_def = True
+                if isinstance(node, ast.FunctionDef):
+                    if node.name == "for_viewer":
+                        has_for_viewer_def = True
+                    elif node.name == "routes":
+                        for sub in ast.walk(node):
+                            if isinstance(sub, ast.Dict):
+                                for k in sub.keys:
+                                    if k is not None:
+                                        discovered_routes.extend(_api_literals(k, getattr(sub, "lineno", 1)))
+                    elif node.name == "_get":
+                        get_fn = node
+                    elif node.name == "_post":
+                        post_fn = node
                 elif isinstance(node, ast.Call):
                     if isinstance(node.func, ast.Name) and node.func.id == "for_viewer":
                         has_for_viewer_call = True
@@ -764,6 +892,21 @@ def check_viewer_isolation(root: Path) -> Tuple[List[Finding], int]:
                                         for elt in node.value.args[0].elts
                                         if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                                     ]
+
+            if get_fn is not None:
+                if not any(isinstance(n, ast.If) and _has_owner_neq_403(n, require_owner_only=True) for n in ast.walk(get_fn)):
+                    findings.append(Finding("viewer_isolation.owner_only_enforcement", "CRITICAL", rel, get_fn.lineno, "Handler._get() must enforce OWNER_ONLY with HTTP 403 for non-owners"))
+                for sub in ast.walk(get_fn):
+                    if isinstance(sub, ast.If):
+                        pre_ret = []
+                        for st in sub.body:
+                            if isinstance(st, ast.Return):
+                                break
+                            pre_ret.append(st)
+                        if not any(isinstance(st, ast.If) and _has_owner_neq_403(st) for st in pre_ret):
+                            discovered_routes.extend(_api_literals(sub.test, sub.lineno))
+            if post_fn is not None and not any(isinstance(n, ast.If) and _has_owner_neq_403(n) for n in ast.walk(post_fn)):
+                findings.append(Finding("viewer_isolation.post_owner_only", "CRITICAL", rel, post_fn.lineno, "Handler._post() must reject non-owners with HTTP 403"))
 
         if not has_for_viewer_def or not has_for_viewer_call:
             findings.append(
@@ -785,6 +928,12 @@ def check_viewer_isolation(root: Path) -> Tuple[List[Finding], int]:
                     message="Viewer isolation invariant broken: OWNER_ONLY must block /api/log and /api/audit in apex/app/server.py",
                 )
             )
+
+        classified, seen_unclassified = set(owner_only_values or ()) | VIEWER_SAFE_API_ROUTES, set()
+        for lineno, route in discovered_routes:
+            if route not in classified and route not in seen_unclassified:
+                seen_unclassified.add(route)
+                findings.append(Finding("viewer_isolation.unclassified_route", "CRITICAL", rel, lineno, f"Unclassified API route '{route}' is neither in OWNER_ONLY nor VIEWER_SAFE_API_ROUTES", route))
     else:
         findings.append(
             Finding(
