@@ -84,7 +84,9 @@ small-block cap.
    you set `APEX_FELIX_TROVE_MANAGERS` to addresses you verified on chain (and `APEX_FELIX_MIN_DEBT_FEUSD`).
    The token each branch pays out in is read from the chain (`activePool().collToken()`, else
    `addressesRegistry().collToken()`) with its `decimals()`; the UBTC branch pays the 18-decimal feUBTC wrapper, so its
-   descriptor says 18. A mismatch with what you configured, or a branch whose `shutdownTime()` is not 0, stays off.
+   descriptor says 18. A mismatch with what you configured stays off, and so does a branch that is not provably live:
+   `shutdownTime()` must be 0, `BorrowerOperations.isTemporaryShutdown()` false, and the feed enabled
+   (`priceSource()` 0 on an LST feed, `priceFeedDisabled()` false on a legacy one), at every scan and before signing.
 2. **Dry run.** `npm run watch:felix` (or `pm2 start felix_cdp_keeper.mjs --name apex-felix -- --poll-ms 1000`) with
    `APEX_FELIX_LIVE_ARMED=0`: it simulates, gas-estimates and probes every profitable batch and writes
    `state/paper/mev_bot/felix_keeper_status.json` and `felix_events.jsonl`. Nothing is signed.
@@ -96,3 +98,5 @@ small-block cap.
    broadcast. If the broadcast fails and the endpoint cannot show the transaction, or no receipt arrives in time, the
    keeper halts and sends nothing more until that record reconciles on chain (its receipt, or a later nonce mined). A
    corrupt record blocks too: check the wallet, then remove it.
+   A mined transaction is charged to the breaker once, by its hash, and its record is removed only after that charge
+   is on disk: if `felix_breaker_state.json` cannot be saved, the keeper halts and keeps the record for a restart.

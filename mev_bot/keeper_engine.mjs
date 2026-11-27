@@ -772,6 +772,8 @@ export function virtualExecutorOverrides(artifact, whitelist) {
 const BREAKER_SCHEMA = "APEX_MEV_BREAKER_V2";
 const MAX_DATE_MS = 8.64e15;                    // the largest valid JS Date
 const WEI_RE = /^\d{1,60}$/;
+const TX_HASH_RE = /^0x[0-9a-f]{64}$/;
+export const MAX_CHARGED_TX = 2_000;              // the tx hashes already charged (record({ txHash })), newest kept
 
 /** Validate a persisted breaker state; { error } on anything malformed (fail closed: nothing is silently reset). */
 export function parseBreakerState(s) {
@@ -801,6 +803,7 @@ export function parseBreakerState(s) {
       tripped: null,
       haltWritten: false,
       revertWindow: [],
+      chargedTx: [],
     };
     if (s.haltWritten !== undefined) {
       if (typeof s.haltWritten !== "boolean") throw new Error("haltWritten is not a boolean");
@@ -817,6 +820,13 @@ export function parseBreakerState(s) {
         const ok = r && typeof r === "object" && Number.isFinite(r.t) && r.t >= 0 && r.t <= MAX_DATE_MS && (r.usd === null || (Number.isFinite(r.usd) && r.usd >= 0));
         if (!ok) throw new Error("revertWindow has an invalid entry");
         out.revertWindow.push({ t: r.t, usd: r.usd });
+      }
+    }
+    if (s.chargedTx !== undefined) {
+      if (!Array.isArray(s.chargedTx) || s.chargedTx.length > 10 * MAX_CHARGED_TX) throw new Error("chargedTx is not a list");
+      for (const h of s.chargedTx) {
+        if (typeof h !== "string" || !TX_HASH_RE.test(h)) throw new Error("chargedTx has an invalid entry");
+        out.chargedTx.push(h);
       }
     }
     return out;
@@ -843,6 +853,7 @@ export class Breaker {
     this.dailyGasWei = 0n;
     this.dailyPriorityWei = 0n;
     this.revertWindow = [];        // [{ t: ms, usd: number | null (unknown price: counted as unbounded) }]
+    this.chargedTx = [];           // tx hashes already charged by record({ txHash }): a retry never charges twice
     this.cooldownUntil = 0;
     this.lastHypeUsd = null;
     this.tripped = null;
@@ -890,6 +901,7 @@ export class Breaker {
     this.cooldownUntil = s.cooldownUntil;
     this.lastHypeUsd = s.lastHypeUsd;
     this.revertWindow = s.revertWindow;
+    this.chargedTx = s.chargedTx;
     if (s.tripped) {
       this.tripped = s.tripped;
       // a trip whose HALT was never written cannot have been resumed by the owner: it is re-written and stays in force
@@ -942,7 +954,7 @@ export class Breaker {
       fs.writeFileSync(tmp, JSON.stringify({
         schema: BREAKER_SCHEMA, day: this.day, dailyGasWei: this.dailyGasWei.toString(), dailyPriorityWei: this.dailyPriorityWei.toString(),
         consecutiveReverts: this.consecutiveReverts, cooldownUntil: this.cooldownUntil, lastHypeUsd: this.lastHypeUsd,
-        tripped: this.tripped, haltWritten: this.haltWritten, revertWindow: this.revertWindow,
+        tripped: this.tripped, haltWritten: this.haltWritten, revertWindow: this.revertWindow, chargedTx: this.chargedTx,
       }) + "\n");
       fs.renameSync(tmp, this.stateFile);
       this.persistError = null;
@@ -1104,9 +1116,19 @@ export class Breaker {
   /**
    * Charge one send's outcome. hypeUsd (the HYPE price the send was planned at) values a revert's gas for the rolling
    * budget; without it the last known price is used, and with no price at all the revert counts as unbounded (a trip).
+   * With txHash (kit v2.4) the charge is idempotent: a hash already charged is not charged again (only re-saved), and
+   * the hash is persisted with the charge. Returns { ok } = whether breaker_state.json is on disk with this charge (a
+   * caller must not forget the transaction, e.g. clear its pending record, unless ok), and { duplicate }.
    */
-  record({ status, gasWei = 0n, priorityWei = 0n, hypeUsd = null }) {
+  record({ status, gasWei = 0n, priorityWei = 0n, hypeUsd = null, txHash = null }) {
+    const h = txHash == null ? null : String(txHash).toLowerCase();
+    if (h != null && !TX_HASH_RE.test(h)) return { ok: false, duplicate: false, reason: "BAD_TX_HASH" };
+    if (h != null && this.chargedTx.includes(h)) return { ok: this._save(), duplicate: true };
     this._rollDay();
+    if (h != null) {
+      this.chargedTx.push(h);
+      if (this.chargedTx.length > MAX_CHARGED_TX) this.chargedTx = this.chargedTx.slice(-MAX_CHARGED_TX);
+    }
     if (Number.isFinite(hypeUsd) && hypeUsd > 0) this.lastHypeUsd = hypeUsd;
     this.dailyGasWei += gasWei;
     this.dailyPriorityWei += priorityWei;
@@ -1127,7 +1149,7 @@ export class Breaker {
       }
     } else if (status === "TX_TIMEOUT") this.trip("BREAKER: transaction not mined in time (possible stuck nonce); check the wallet before resuming");
     else if (status === "AMBIGUOUS_SEND") this.trip("BREAKER: send result unknown (transaction may be pending); check the wallet before resuming");
-    this._save();
+    return { ok: this._save(), duplicate: false };
   }
 }
 

@@ -12,12 +12,15 @@
  * (getTroveIdsCount / getTroveFromTroveIdsArray), so zombies are read like every other trove.
  *
  * Per scan (Multicall3 aggregate3 through readManyMulticall):
- *   round A  every verified branch: PriceFeed.fetchPrice(), TroveManager.shutdownTime(), PriceFeed.priceSource() (when
- *            the feed has it) and TroveManager.getTroveIdsCount(), in one pass. ONLY a fresh, positive, healthy
- *            fetchPrice() on a branch whose shutdownTime() reads exactly 0 is used: a shut-down branch (Felix's
- *            MainnetPriceFeedBase then answers (lastGoodPrice, false)), a feed on its lastGoodPrice source, a failing or
- *            zero oracle, or an unreadable shutdownTime() skips the branch (BRANCH_SHUTDOWN / PRICE_FEED_DISABLED /
- *            PRICE_UNAVAILABLE); the id list is re-enumerated when the count changes and every APEX_FELIX_IDS_EVERY_MS
+ *   round A  every verified branch, in one pass: PriceFeed.fetchPrice(), then three POSITIVE proofs that the branch and
+ *            its oracle are live: TroveManager.shutdownTime() == 0, BorrowerOperations.isTemporaryShutdown() == false
+ *            (an oracle failure sets it while shutdownTime stays 0), and the feed's own state (an LST feed's
+ *            priceSource() == 0 = primary; a legacy feed's priceFeedDisabled() == false), plus getTroveIdsCount(). A
+ *            disabled Felix feed answers fetchPrice() with (lastGoodPrice, false), so the failure flag alone proves
+ *            nothing: any failed proof or unreadable answer skips the branch (BRANCH_SHUTDOWN /
+ *            BRANCH_TEMPORARY_SHUTDOWN / PRICE_FEED_DISABLED / PRICE_UNAVAILABLE); there is no lastGoodPrice fallback.
+ *            The same four reads run at verification and on the broadcast endpoint right before signing. The id list
+ *            is re-enumerated when the count changes and every APEX_FELIX_IDS_EVERY_MS
  *   round B  getCurrentICR(id, price) + getLatestTroveData(id) (the deployed Felix ABI: entireDebt / entireColl from the
  *            LatestTroveData tuple) + getTroveStatus(id): every trove every APEX_FELIX_FULL_EVERY_MS, the at-risk ones
  *            (ICR < MCR + APEX_FELIX_AT_RISK_MARGIN_BP, or never read) every scan
@@ -42,6 +45,8 @@
  *   - kill switch state/paper/mev_bot/HALT (shared with the arbitrage keeper) and the kit's Breaker
  *     (felix_breaker_state.json: rolling revert gas, consecutive reverts, daily gas). The HALT file AND the persisted
  *     breaker state (re-read and validated from disk) are checked again AFTER signing, right before the broadcast
+ *   - every mined (or reconciled) transaction is charged to the breaker exactly once by its hash, and its pending
+ *     record is removed only once that charge is on disk (otherwise: HALT, record kept, charged on recovery)
  *   - durable pending lock: the signed transaction's hash, nonce, branch and troves are written atomically to
  *     felix_pending_tx.json BEFORE eth_sendRawTransaction. A send error whose lookup does not find the transaction, a
  *     failed lookup, or no receipt in time is AMBIGUOUS_SEND / TX_TIMEOUT: the breaker writes the HALT and the record
@@ -119,19 +124,28 @@ export const FELIX_IFACE = Object.freeze({
   ]),
   priceFeed: new ethers.Interface([
     "function fetchPrice() returns (uint256 price, bool newOracleFailureDetected)",
-    "function priceSource() view returns (uint8)",
+    "function priceSource() view returns (uint8)",              // LST feeds (RedStonePriceFeedBaseLst): 0 = primary
+    "function priceFeedDisabled() view returns (bool)",         // legacy feeds (MainnetPriceFeedBase)
   ]),
   // ActivePool and AddressesRegistry: the branch's collateral (payout) token
   collSource: new ethers.Interface(["function collToken() view returns (address)"]),
+  addressesRegistry: new ethers.Interface(["function collToken() view returns (address)", "function borrowerOperations() view returns (address)"]),
+  borrowerOperations: new ethers.Interface(["function isTemporaryShutdown() view returns (bool)"]),
   multicall3: new ethers.Interface([
     "function aggregate3((address target,bool allowFailure,bytes callData)[] calls) payable returns ((bool success,bytes returnData)[] returnData)",
     "function getEthBalance(address addr) view returns (uint256 balance)",
   ]),
   erc20: new ethers.Interface(["function balanceOf(address owner) view returns (uint256)", "function decimals() view returns (uint8)"]),
 });
-// Liquity V2 MainnetPriceFeedBase.PriceSource: { primary, ETHUSDxCanonical, lastGoodPrice }. A feed on lastGoodPrice has
-// been disabled (and its branch shut down): its fetchPrice() answers (lastGoodPrice, false).
-export const PRICE_SOURCE_LAST_GOOD = 2;
+// Felix feed kinds, told apart at verification: an LST feed (RedStonePriceFeedBaseLst) answers priceSource()
+// (0 = primary, 1 = canonical fallback, 2 = lastGoodPrice: only 0 is usable); a legacy feed (MainnetPriceFeedBase)
+// reverts priceSource() and answers priceFeedDisabled() (only false is usable). A disabled feed's fetchPrice() answers
+// (lastGoodPrice, false), so the failure flag alone never proves a healthy price.
+export const FEED_KIND = Object.freeze({ LST: "LST", LEGACY: "LEGACY" });
+export const PRICE_SOURCE_PRIMARY = 0n;
+// The standard Solidity Panic(uint256) codes; any other argument is reported as REVERT_PANIC_UNKNOWN (never echoed)
+export const STANDARD_PANIC_CODES = Object.freeze([0x00, 0x01, 0x11, 0x12, 0x21, 0x22, 0x31, 0x32, 0x41, 0x51]);
+const STANDARD_PANICS = new Set(STANDARD_PANIC_CODES.map((c) => BigInt(c)));
 const ERROR_STRING = new ethers.Interface(["error Error(string)", "error Panic(uint256)"]);
 
 // Felix HyperEVM branches (research: apex/felix_cdp_liquidation_watcher.py). Addresses are left UNSET on purpose: a
@@ -192,7 +206,7 @@ function structuredRevertData(err) {
 
 /**
  * The reason of a reverted eth_call / eth_estimateGas, as an allowlisted code only: REVERT_<name> for an error of this
- * ABI, REVERT_PANIC_0x<code>, REVERT_ERROR_STRING (the string itself is untrusted and dropped), REVERT_SELECTOR_0x<4
+ * ABI, REVERT_PANIC_0x<one of the 10 standard codes> (else REVERT_PANIC_UNKNOWN), REVERT_ERROR_STRING (the string itself is untrusted and dropped), REVERT_SELECTOR_0x<4
  * bytes> for anything else, RPC_CALL_REVERTED / an RPC code without revert data.
  */
 export function felixRevertReason(err) {
@@ -206,11 +220,14 @@ export function felixRevertReason(err) {
     }
     if (p?.name === "Error") return "REVERT_ERROR_STRING";
     if (p?.name === "Panic") {
+      let code = null;
       try {
-        return `REVERT_PANIC_0x${BigInt(p.args[0]).toString(16)}`;
+        code = BigInt(p.args[0]);
       } catch {
-        return "REVERT_PANIC";
+        code = null;
       }
+      // only the 10 standard codes are named: any other 32-byte argument could carry data, so it is never echoed
+      return code != null && STANDARD_PANICS.has(code) ? `REVERT_PANIC_0x${code.toString(16).padStart(2, "0")}` : "REVERT_PANIC_UNKNOWN";
     }
     if (p && OWN_ERRORS.has(p.name)) return `REVERT_${p.name}`;
     return `REVERT_SELECTOR_${d.slice(0, 10).toLowerCase()}`;
@@ -386,28 +403,49 @@ export function pickPrice(fetchRes) {
   return { priceE18: price, source: "fetchPrice" };
 }
 
-/** The branch-head reads, in this order inside ONE Multicall3 pass: fetchPrice() first (it may itself shut the branch
- * down), then shutdownTime(), then priceSource() (optional: a feed without it answers nothing). */
+/**
+ * The branch-head reads, in this order inside ONE Multicall3 pass: fetchPrice() first (it may itself shut the branch
+ * down), then TroveManager.shutdownTime(), BorrowerOperations.isTemporaryShutdown() and the feed's own state
+ * (priceSource() for an LST feed, priceFeedDisabled() for a legacy one). Needs a VERIFIED branch (feed kind and
+ * borrowerOperations resolved by verifyBranch).
+ */
 export function branchHeadCalls(b) {
+  const pf = FELIX_IFACE.priceFeed;
+  const kindCall = b?.feedKind === FEED_KIND.LST ? ethCall(b.priceFeed, pf, "priceSource")
+    : b?.feedKind === FEED_KIND.LEGACY ? ethCall(b.priceFeed, pf, "priceFeedDisabled") : null;
+  if (!kindCall || !b?.borrowerOperations) throw Object.assign(new Error("PRICE_FEED_UNVERIFIED"), { felixCode: "PRICE_FEED_UNVERIFIED" });
   return [
-    ethCall(b.priceFeed, FELIX_IFACE.priceFeed, "fetchPrice"),
+    ethCall(b.priceFeed, pf, "fetchPrice"),
     ethCall(b.troveManager, FELIX_IFACE.troveManager, "shutdownTime"),
-    ethCall(b.priceFeed, FELIX_IFACE.priceFeed, "priceSource"),
+    ethCall(b.borrowerOperations, FELIX_IFACE.borrowerOperations, "isTemporaryShutdown"),
+    kindCall,
   ];
 }
-export const BRANCH_HEAD_READS = 3;
+export const BRANCH_HEAD_READS = 4;
 
 /**
- * The branch state a liquidation may use: shutdownTime() must read exactly 0 (unreadable or non-zero: BRANCH_SHUTDOWN;
- * a shut-down Felix branch's feed answers (lastGoodPrice, false), which pickPrice alone would accept), priceSource()
- * must not be lastGoodPrice when the feed answers it (PRICE_FEED_DISABLED), and fetchPrice() must be fresh, positive
- * and healthy (PRICE_UNAVAILABLE). { ok, priceE18 } or { ok: false, reason }.
+ * The branch state a liquidation may use, from the branchHeadCalls() answers: ALL of
+ *   - TroveManager.shutdownTime() reads exactly 0 (unreadable or non-zero: BRANCH_SHUTDOWN)
+ *   - BorrowerOperations.isTemporaryShutdown() reads exactly false (an oracle failure sets it while shutdownTime stays
+ *     0 and fetchPrice() answers (lastGoodPrice, false); unreadable or true: BRANCH_TEMPORARY_SHUTDOWN)
+ *   - LST feed: priceSource() reads exactly 0 (primary); legacy feed: priceFeedDisabled() reads exactly false
+ *     (anything else, or unreadable: PRICE_FEED_DISABLED; an unknown feed kind: PRICE_FEED_UNVERIFIED)
+ *   - fetchPrice() fresh, positive and healthy (PRICE_UNAVAILABLE)
+ * { ok, priceE18 } or { ok: false, reason }.
  */
-export function pickBranchHead(fetchRes, shutdownRes, sourceRes = null) {
+export function pickBranchHead(feedKind, rows = []) {
+  const [fetchRes, shutdownRes, tempRes, kindRes] = rows || [];
   const sd = decodeResult(FELIX_IFACE.troveManager, "shutdownTime", shutdownRes);
   if (!sd || BigInt(sd[0]) !== 0n) return { ok: false, reason: "BRANCH_SHUTDOWN" };
-  const src = sourceRes ? decodeResult(FELIX_IFACE.priceFeed, "priceSource", sourceRes) : null;
-  if (src && Number(src[0]) === PRICE_SOURCE_LAST_GOOD) return { ok: false, reason: "PRICE_FEED_DISABLED" };
+  const ts = decodeResult(FELIX_IFACE.borrowerOperations, "isTemporaryShutdown", tempRes);
+  if (!ts || ts[0] !== false) return { ok: false, reason: "BRANCH_TEMPORARY_SHUTDOWN" };
+  if (feedKind === FEED_KIND.LST) {
+    const v = decodeResult(FELIX_IFACE.priceFeed, "priceSource", kindRes);
+    if (!v || BigInt(v[0]) !== PRICE_SOURCE_PRIMARY) return { ok: false, reason: "PRICE_FEED_DISABLED" };
+  } else if (feedKind === FEED_KIND.LEGACY) {
+    const v = decodeResult(FELIX_IFACE.priceFeed, "priceFeedDisabled", kindRes);
+    if (!v || v[0] !== false) return { ok: false, reason: "PRICE_FEED_DISABLED" };
+  } else return { ok: false, reason: "PRICE_FEED_UNVERIFIED" };
   const px = pickPrice(fetchRes);
   if (!px) return { ok: false, reason: "PRICE_UNAVAILABLE" };
   return { ok: true, ...px };
@@ -735,6 +773,17 @@ export function createFelixKeeper({
   }
 
   /**
+   * Charge a transaction to the breaker exactly once (Breaker.record with its txHash: a retry after a crash or a failed
+   * save never charges it twice). { ok } only when breaker_state.json holds the charge on disk: otherwise the breaker
+   * is tripped (the HALT written) and the caller must keep the pending record, so a restarted keeper still charges it.
+   */
+  function chargeOnce(rec, { status, gasWei, priorityWei = 0n }) {
+    const r = state.breaker.record({ status, gasWei, priorityWei, hypeUsd: rec.hypeUsd ?? null, txHash: rec.hash });
+    if (!r.ok) state.breaker.trip(`BREAKER: the gas of ${rec.hash} could not be recorded durably (breaker_state.json); its pending record is kept`);
+    return r;
+  }
+
+  /**
    * Reconcile the pending record on chain: a VALID mined receipt for its hash (isValidMinedReceipt), or a mined nonce
    * strictly above its nonce, clears it (the receipt's gas is charged to the breaker, at the worst-case maxFeePerGas
    * when the receipt has no clean gas price). null, {}, another hash or a malformed receipt is unresolved: the record is
@@ -772,14 +821,19 @@ export function createFelixKeeper({
     if (rc) {
       const gasWei = BigInt(rc.gasUsed) * receiptGasPrice(rc, rec.maxFeePerGas);
       const success = rc.status === "0x1";
-      if (!rec.charged) state.breaker.record({ status: success ? "RECONCILED_SUCCESS" : "TX_REVERTED_ONCHAIN", gasWei, hypeUsd: rec.hypeUsd ?? null });
-      clearPending();
+      const charged = chargeOnce(rec, { status: success ? "RECONCILED_SUCCESS" : "TX_REVERTED_ONCHAIN", gasWei });
+      if (!charged.ok) return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: "PENDING_TX_UNRECONCILED: CHARGE_NOT_PERSISTED (breaker_state.json could not be saved); the record is kept" };
+      if (!clearPending()) return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: "PENDING_TX_UNRECONCILED: the record could not be removed (charged once; the next reconciliation will not charge again)" };
       state.pending = null;
       state.totals.reconciled += 1;
-      return { ok: true, pending: false, resolved: "RECEIPT", hash: rec.hash, success };
+      return { ok: true, pending: false, resolved: "RECEIPT", hash: rec.hash, success, duplicate: charged.duplicate };
     }
     if (mined > rec.nonce) {
-      clearPending();
+      // the nonce was consumed (by this transaction or a replacement) but no receipt shows it: charged at its worst case
+      const worst = BigInt(rec.gasLimit ?? 0) * BigInt(rec.maxFeePerGas ?? 0);
+      const charged = chargeOnce(rec, { status: "RECONCILED_NONCE_ADVANCED", gasWei: worst });
+      if (!charged.ok) return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: "PENDING_TX_UNRECONCILED: CHARGE_NOT_PERSISTED (breaker_state.json could not be saved); the record is kept" };
+      if (!clearPending()) return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: "PENDING_TX_UNRECONCILED: the record could not be removed" };
       state.pending = null;
       state.totals.reconciled += 1;
       return { ok: true, pending: false, resolved: "NONCE_ADVANCED", hash: rec.hash, minedNonce: mined };
@@ -802,49 +856,69 @@ export function createFelixKeeper({
   }
 
   /**
-   * A set branch must answer: code at the TroveManager and the PriceFeed, getTroveIdsCount(), a usable branch head
-   * (pickBranchHead: not shut down, feed not disabled, healthy price), and a PAYOUT token resolved on chain:
-   * TroveManager.activePool().collToken(), else TroveManager.addressesRegistry().collToken() (both, when both answer,
-   * must agree), a non-zero address whose decimals() is an integer in [1, 18] equal to the configured decimals, and
-   * equal to the configured collToken when one is set. Anything else keeps the branch off (re-checked every minute).
+   * A set branch must answer, or it stays off (re-checked every minute):
+   *   - code at the TroveManager and the PriceFeed; getTroveIdsCount()
+   *   - TroveManager.addressesRegistry() (non-zero) and AddressesRegistry.borrowerOperations() (non-zero, with code)
+   *   - the feed kind: priceSource() answers -> LST, else priceFeedDisabled() answers -> legacy, else
+   *     PRICE_FEED_UNVERIFIED
+   *   - the PAYOUT token: AddressesRegistry.collToken() and TroveManager.activePool().collToken() (when both answer they
+   *     must agree), non-zero, decimals() an integer in [1, 18] equal to the configured decimals, and equal to the
+   *     configured collToken when one is set
+   *   - a usable branch head (pickBranchHead: not shut down, not temporarily shut down, feed enabled, healthy price)
    */
   async function verifyBranch(b) {
     b.checkedAt = now();
     if (b.unset) return b;
     const fail = (code) => Object.assign(new Error(code), { felixCode: code });
+    const tm = FELIX_IFACE.troveManager;
+    const pf = FELIX_IFACE.priceFeed;
+    const reg = FELIX_IFACE.addressesRegistry;
+    const addrOf = (iface, fn, r) => {
+      const a = decodeResult(iface, fn, r)?.[0];
+      return a && a !== ethers.ZeroAddress ? ethers.getAddress(a) : null;
+    };
     try {
       const [tmCode, pfCode] = await Promise.all([rpc.call("eth_getCode", [b.troveManager, "latest"]), rpc.call("eth_getCode", [b.priceFeed, "latest"])]);
       if (!tmCode || tmCode === "0x") throw fail("NO_CODE_AT_TROVE_MANAGER");
       if (!pfCode || pfCode === "0x") throw fail("NO_CODE_AT_PRICE_FEED");
       const res = await readManyMulticall(rpc, [
-        ethCall(b.troveManager, FELIX_IFACE.troveManager, "getTroveIdsCount"),
-        ...branchHeadCalls(b),
-        ethCall(b.troveManager, FELIX_IFACE.troveManager, "activePool"),
-        ethCall(b.troveManager, FELIX_IFACE.troveManager, "addressesRegistry"),
+        ethCall(b.troveManager, tm, "getTroveIdsCount"),
+        ethCall(b.troveManager, tm, "activePool"),
+        ethCall(b.troveManager, tm, "addressesRegistry"),
+        ethCall(b.priceFeed, pf, "priceSource"),
+        ethCall(b.priceFeed, pf, "priceFeedDisabled"),
       ], { chunkSize: config.multicallChunk });
-      if (decodeResult(FELIX_IFACE.troveManager, "getTroveIdsCount", res[0])?.[0] == null) throw fail("TROVE_MANAGER_ABI_MISMATCH");
-      const head = pickBranchHead(res[1], res[2], res[3]);
-      if (!head.ok) throw fail(head.reason);
-      const addrOf = (r, fn) => {
-        const a = decodeResult(FELIX_IFACE.troveManager, fn, r)?.[0];
-        return a && a !== ethers.ZeroAddress ? ethers.getAddress(a) : null;
-      };
-      const sources = [addrOf(res[4], "activePool"), addrOf(res[5], "addressesRegistry")].filter(Boolean);
-      if (!sources.length) throw fail("COLL_TOKEN_UNVERIFIED");
-      const tokRes = await readManyMulticall(rpc, sources.map((s) => ethCall(s, FELIX_IFACE.collSource, "collToken")), { chunkSize: config.multicallChunk });
-      const tokens = [...new Set(tokRes.map((r) => decodeResult(FELIX_IFACE.collSource, "collToken", r)?.[0])
-        .filter((t) => t && t !== ethers.ZeroAddress).map((t) => ethers.getAddress(t)))];
+      if (decodeResult(tm, "getTroveIdsCount", res[0])?.[0] == null) throw fail("TROVE_MANAGER_ABI_MISMATCH");
+      const activePool = addrOf(tm, "activePool", res[1]);
+      const registry = addrOf(tm, "addressesRegistry", res[2]);
+      if (!registry) throw fail("ADDRESSES_REGISTRY_UNVERIFIED");
+      const feedKind = decodeResult(pf, "priceSource", res[3]) ? FEED_KIND.LST
+        : decodeResult(pf, "priceFeedDisabled", res[4]) ? FEED_KIND.LEGACY : null;
+      if (!feedKind) throw fail("PRICE_FEED_UNVERIFIED");
+      const res2 = await readManyMulticall(rpc, [
+        ethCall(registry, reg, "collToken"),
+        ethCall(registry, reg, "borrowerOperations"),
+        ...(activePool ? [ethCall(activePool, FELIX_IFACE.collSource, "collToken")] : []),
+      ], { chunkSize: config.multicallChunk });
+      const tokens = [...new Set([addrOf(reg, "collToken", res2[0]), activePool ? addrOf(FELIX_IFACE.collSource, "collToken", res2[2]) : null].filter(Boolean))];
       if (tokens.length !== 1) throw fail("COLL_TOKEN_UNVERIFIED");                 // none, or the two sources disagree
       const payoutToken = tokens[0];
       if (b.collToken && ethers.getAddress(b.collToken) !== payoutToken) throw fail("COLL_TOKEN_MISMATCH");
-      const [decRes] = await readManyMulticall(rpc, [ethCall(payoutToken, FELIX_IFACE.erc20, "decimals")], { chunkSize: config.multicallChunk });
-      const dec = decodeResult(FELIX_IFACE.erc20, "decimals", decRes)?.[0];
+      const borrowerOperations = addrOf(reg, "borrowerOperations", res2[1]);
+      if (!borrowerOperations) throw fail("BORROWER_OPERATIONS_UNVERIFIED");
+      const boCode = await rpc.call("eth_getCode", [borrowerOperations, "latest"]);
+      if (!boCode || boCode === "0x") throw fail("BORROWER_OPERATIONS_UNVERIFIED");
+      const probe = { ...b, feedKind, borrowerOperations };
+      const res3 = await readManyMulticall(rpc, [ethCall(payoutToken, FELIX_IFACE.erc20, "decimals"), ...branchHeadCalls(probe)], { chunkSize: config.multicallChunk });
+      const dec = decodeResult(FELIX_IFACE.erc20, "decimals", res3[0])?.[0];
       const payoutDecimals = dec == null ? NaN : Number(dec);
       if (!Number.isInteger(payoutDecimals) || payoutDecimals < 1 || payoutDecimals > 18) throw fail("COLL_TOKEN_UNVERIFIED");
       if (payoutDecimals !== b.collDecimals) throw fail("COLL_DECIMALS_MISMATCH");
-      Object.assign(b, { ok: true, reason: null, payoutToken, payoutDecimals });
+      const head = pickBranchHead(feedKind, res3.slice(1));
+      if (!head.ok) throw fail(head.reason);
+      Object.assign(b, { ok: true, reason: null, payoutToken, payoutDecimals, feedKind, borrowerOperations });
     } catch (err) {
-      Object.assign(b, { ok: false, reason: `UNVERIFIED: ${err?.felixCode || felixErr(err)}`, payoutToken: null, payoutDecimals: null });
+      Object.assign(b, { ok: false, reason: `UNVERIFIED: ${err?.felixCode || felixErr(err)}`, payoutToken: null, payoutDecimals: null, feedKind: null, borrowerOperations: null });
     }
     return b;
   }
@@ -1020,7 +1094,7 @@ export function createFelixKeeper({
       const ageS = fresh.headTimestamp == null ? null : Math.floor(now() / 1000) - fresh.headTimestamp;
       if (ageS == null || ageS > config.maxBlockAgeS) return { status: "SKIP_STALE_BLOCK", blockNumber: fresh.blockNumber, ageS };
       if (!fresh.fees.ok) return { status: "SKIP_GAS_CAP" };
-      const px = pickBranchHead(head[0], head[1], head[2]);
+      const px = pickBranchHead(branch.feedKind, head);
       if (!px.ok) return { status: `SKIP_${px.reason}`, reason: `${px.reason} on the broadcast endpoint` };
       // every batch trove must still be liquidatable at the fresh price, read on the broadcast endpoint
       const reads = await readManyMulticall(bcast, encodeTroveReadCalls(plan.troveManager, plan.troveIds, px.priceE18), { chunkSize: config.multicallChunk });
@@ -1098,9 +1172,12 @@ export function createFelixKeeper({
       const priorityWei = gasUsed * (fees.maxPriorityFeePerGas < effPrice ? fees.maxPriorityFeePerGas : effPrice);
       const ok = rc.status === "0x1";
       const status = ok ? "EXECUTED_PROFIT_CAPTURED" : "TX_REVERTED_ONCHAIN";
-      state.breaker.record({ status, gasWei, priorityWei, hypeUsd });
-      if (!clearPending()) writePending({ ...record, charged: true });   // a stale record reconciles without re-charging
-      else state.pending = null;
+      // durable and idempotent BEFORE the pending record is removed: an unsaved charge keeps the record (and the HALT)
+      const charged = chargeOnce(record, { status, gasWei, priorityWei });
+      if (!charged.ok) {
+        return { status: "CHARGE_NOT_PERSISTED", txHash: hash, outcome: status, reason: "breaker_state.json could not be saved: HALT written, pending record kept" };
+      }
+      if (clearPending()) state.pending = null;                          // a leftover record reconciles without re-charging
       if (ok) {
         state.totals.executed += 1;
         state.totals.liquidatedTroves += plan.troveIds.length;
@@ -1180,7 +1257,7 @@ export function createFelixKeeper({
     const ready = [];
     for (const [i, b] of live.entries()) {
       const at = (BRANCH_HEAD_READS + 1) * i;
-      const px = pickBranchHead(head[at], head[at + 1], head[at + 2]);
+      const px = pickBranchHead(b.feedKind, head.slice(at, at + BRANCH_HEAD_READS));
       const count = decodeResult(FELIX_IFACE.troveManager, "getTroveIdsCount", head[at + BRANCH_HEAD_READS])?.[0];
       b.priceE18 = px.ok ? px.priceE18 : null;
       b.priceSource = px.ok ? px.source : null;
