@@ -1,0 +1,16 @@
+{
+  "name": "apex-hypercore-evm-arb",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "APEX Wave 20-B standalone HyperCore <-> HyperEVM native read precompile (0x0807/0x0808/0x0809/0x080e) & cross-pool lead-lag arb radar. Strictly disarmed (HYPERCORE_ARB_LIVE_ARMED=0), read-only RPC allowlist, pure BigInt math, zero external dependencies.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:hypercore": "node hypercore_arb_runner.mjs --poll-ms 1000",
+    "watch:hypercore:once": "node hypercore_arb_runner.mjs --once",
+    "sample": "node hypercore_arb_runner.mjs --sample",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}
