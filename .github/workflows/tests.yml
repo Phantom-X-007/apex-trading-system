@@ -142,6 +142,7 @@ jobs:
       # exch_stops.py, the ledger or the carry executor went green without one of its own tests running (they ran nightly only).
       # Wave 2 catch-up (after #165-#177): singleton locks, rate-limit metering, OMS fail-closed, NaN/Inf mainnet reads and controls,
       # broker SL modify, ops sentinel, data catalog and replay harness. The duckdb cases importorskip (duckdb is not in requirements.lock).
+      # Wave 12-CI: the 17 Wave 7-11 institutional engine suites are pinned here and mirrored in tests/test_fast_gate_coverage.py.
       - name: Lane B core money-path suite (execution, stops, OMS, risk, ledger, carry)
         shell: bash
         run: |
@@ -203,6 +204,23 @@ jobs:
             tests/test_portfolio_risk_engine.py \
             tests/test_onchain_flow_engine.py \
             tests/test_intel_aggregator.py \
+            tests/test_live_public_feeds.py \
+            tests/test_sor_planner.py \
+            tests/test_sql_workbench.py \
+            tests/test_liq_squeeze_radar.py \
+            tests/test_prediction_arb_engine.py \
+            tests/test_prime_admin_suite.py \
+            tests/test_alpha_combiner_engine.py \
+            tests/test_regime_detector_engine.py \
+            tests/test_compliance_surveillance.py \
+            tests/test_treasury_yield_engine.py \
+            tests/test_funding_basis_engine.py \
+            tests/test_mm_quoting_engine.py \
+            tests/test_margin_tier_engine.py \
+            tests/test_factor_hedge_engine.py \
+            tests/test_venue_sla_engine.py \
+            tests/test_counterparty_credit_engine.py \
+            tests/test_options_hedger_engine.py \
             tests/test_fast_gate_coverage.py
 
   full-suite:
