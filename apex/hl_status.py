@@ -973,7 +973,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         if held_flags:                                        # the check above reads the runner's folder only; the copy's own flags went unreported
             lines.append(f"  {mode} testnet copy has an operator {' and '.join(held_flags)} file in place ({d / 'testnet'}), so it sends no new orders")
         gap = run.get("hedge_gap")
-        if gap is not None and abs(float(gap)) >= HEDGE_GAP_ALERT and not risk.get("tripped"):
+        if run.get("hedge_sleeve") is not False and gap is not None and abs(float(gap)) >= HEDGE_GAP_ALERT and not risk.get("tripped"):
             bad.append(f"{mode} hedge gap {float(gap):+.2%} of equity")
         if mode.startswith("stack"):
             l, b = testnet_lines(mode, d, now)
