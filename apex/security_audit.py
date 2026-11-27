@@ -39,8 +39,10 @@ EXCLUDED_DIR_NAMES = frozenset({
     "dist",
     "build",
     "tests",
-    "test", "artifacts", "cache", "out",
 })
+
+# Build/test directories excluded strictly under mev_bot/ and contracts/ (never apex/scripts/deploy).
+MEV_EXCLUDED_DIR_NAMES = frozenset({"test", "artifacts", "cache", "out"})
 
 EXCLUDED_FILE_NAMES = frozenset({
     "viewers.json",
@@ -138,8 +140,8 @@ ALLOWED_V2_HOSTS = frozenset({"tailscale.com", "hc-ping.com"})
 
 # --------------------------------------------------------------------------- detection rules
 _KEY_VAR_NAMES = (
-    r"HL_MAINNET_AGENT_KEY|HL_TESTNET_KEY|APEX_TOKEN|"
-    r"APEX_DEPLOYER_KEY|APEX_OPERATOR_KEY|APEX_SEARCHER_KEY|PRIVATE_KEY"
+    r"(?:[A-Za-z0-9_]+_)?PRIVATE_KEY|APEX_[A-Za-z0-9_]+_KEY|"
+    r"HL_MAINNET_AGENT_KEY|HL_TESTNET_KEY|APEX_TOKEN"
 )
 _KEY_VAR_RE = re.compile(rf"\b(?:{_KEY_VAR_NAMES})\b")
 
@@ -187,12 +189,12 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "env_secret_literal",
-        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"]?\s*[:=]\s*['"]([A-Za-z0-9_+/=-]{{16,}})['"]"""),
+        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?)\s*['"]([A-Za-z0-9_+/=-]{{16,}})['"]"""),
         "Hardcoded secret credential assigned to key variable",
     ),
     (
         "bare_hex64_key",
-        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"]?\s*[:=]\s*['"]?([0-9a-fA-F]{{64}})(?![0-9a-fA-F])"""),
+        re.compile(rf"""\b(?:{_KEY_VAR_NAMES})\b['"\)\]]*\s*(?:[:=]|\|\||\?\?|\bor\b|,)\s*['"]?([0-9a-fA-F]{{64}})(?![0-9a-fA-F])"""),
         "Hardcoded bare 64-hex private key assigned to key variable",
     ),
     (
@@ -289,6 +291,8 @@ def is_excluded_path(rel_path: Path) -> bool:
     """Return True if rel_path points to any secret, runtime state, or non-source asset."""
     parts = [p.lower() for p in rel_path.parts]
     if any(part in EXCLUDED_DIR_NAMES for part in parts[:-1]):
+        return True
+    if parts and parts[0] in {"mev_bot", "contracts"} and any(part in MEV_EXCLUDED_DIR_NAMES for part in parts[1:-1]):
         return True
     name = rel_path.name.lower()
     if name in EXCLUDED_FILE_NAMES:
@@ -720,6 +724,21 @@ def _static_str(node: ast.AST) -> Optional[str]:
     return None
 
 
+def _const_bool(node: ast.AST) -> Optional[bool]:
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _const_bool(node.operand)
+        return None if inner is None else (not inner)
+    if isinstance(node, ast.BoolOp):
+        vals = [_const_bool(v) for v in node.values]
+        if isinstance(node.op, ast.And) and False in vals:
+            return False
+        if isinstance(node.op, ast.Or) and True in vals:
+            return True
+    return None
+
+
 def _local_ctx(test: ast.AST, fallback: str) -> Tuple[str, str]:
     neg = False
     while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
@@ -734,6 +753,11 @@ def _resolve_str_branches(expr: ast.AST, env: Dict[str, List[Tuple[str, ast.AST]
     if isinstance(expr, ast.Name) and expr.id in env and expr.id not in seen:
         return [x for b, rhs in env[expr.id] for x in _resolve_str_branches(rhs, env, b if b != "any" else ctx, seen | {expr.id})]
     if isinstance(expr, ast.IfExp):
+        cb = _const_bool(expr.test)
+        if cb is True:
+            return _resolve_str_branches(expr.body, env, ctx, seen)
+        if cb is False:
+            return _resolve_str_branches(expr.orelse, env, ctx, seen)
         bc, ec = _local_ctx(expr.test, ctx)
         return _resolve_str_branches(expr.body, env, bc, seen) + _resolve_str_branches(expr.orelse, env, ec, seen)
     val = _static_str(expr)
@@ -745,40 +769,136 @@ def _collect_server_header_ast(tree: ast.Module) -> Tuple[Dict[str, List[Tuple[i
     cookies: List[Tuple[int, str, str]] = []
     tracked = {"content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy"}
     cd_aliases = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "hmac" for a in n.names if a.name == "compare_digest"}
-    has_cd = any(isinstance(n, ast.Call) and ((isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id == "hmac" and n.func.attr == "compare_digest") or (isinstance(n.func, ast.Name) and n.func.id in cd_aliases)) for n in ast.walk(tree))
+    mod_env: Dict[str, List[Tuple[str, ast.AST]]] = {}
+    top_fns: Dict[str, ast.AST] = {}
+    handler_methods: Dict[str, ast.AST] = {}
+    for s in tree.body:
+        if isinstance(s, ast.Assign) or (isinstance(s, ast.AnnAssign) and s.value is not None):
+            for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
+                if isinstance(t, ast.Name):
+                    mod_env.setdefault(t.id, []).append(("any", s.value))
+        elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_fns[s.name] = s
+        elif isinstance(s, ast.ClassDef) and s.name == "Handler":
+            for m in s.body:
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    handler_methods[m.name] = m
 
-    def _scan_expr(node: ast.AST, env: Dict[str, List[Tuple[str, ast.AST]]], ctx: str) -> None:
-        for sub in ast.walk(node):
-            pairs = [(sub.args[0], sub.args[1])] if isinstance(sub, ast.Call) and len(sub.args) >= 2 else [(k, v) for k, v in zip(sub.keys, sub.values) if k is not None and v is not None] if isinstance(sub, ast.Dict) else []
-            ln = getattr(sub, "lineno", 1)
-            for k_node, v_node in pairs:
-                key = (_static_str(k_node) or "").strip().lower()
-                if key == "set-cookie":
-                    cookies.extend((ln, b, v) for b, v in _resolve_str_branches(v_node, env, ctx))
-                elif key in tracked:
-                    hdrs.setdefault(key, []).extend((ln, v) for _, v in _resolve_str_branches(v_node, env, ctx))
+    has_cd = False
 
-    def _walk(stmts: Sequence[ast.stmt], env: Dict[str, List[Tuple[str, ast.AST]]], ctx: str = "any") -> None:
-        for s in stmts:
-            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
-                continue  # Ignore docstrings and bare string expressions
-            if isinstance(s, ast.Assign) or (isinstance(s, ast.AnnAssign) and s.value is not None):
-                for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
-                    if isinstance(t, ast.Name):
-                        env.setdefault(t.id, []).append((ctx, s.value))
-                _scan_expr(s.value, env, ctx)
-            elif isinstance(s, ast.If):
-                bc, ec = _local_ctx(s.test, ctx)
-                _scan_expr(s.test, env, ctx)
-                _walk(s.body, env, bc)
-                _walk(s.orelse, env, ec)
-            elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                _walk(s.body, {k: list(v) for k, v in env.items()} if not isinstance(s, ast.ClassDef) else env, "any")
-            else:
-                for ch in ast.iter_child_nodes(s):
-                    _walk([ch], env, ctx) if isinstance(ch, ast.stmt) else _scan_expr(ch, env, ctx)
+    def _walk_fn(fn_node: ast.AST, is_handler: bool, collect_hdrs: bool, collect_cd: bool, queue: List[Tuple[bool, str]]) -> None:
+        nonlocal has_cd
 
-    _walk(tree.body, {}, "any")
+        def _scan_expr(node: ast.AST, env: Dict[str, List[Tuple[str, ast.AST]]], ctx: str) -> None:
+            nonlocal has_cd
+            if isinstance(node, ast.BoolOp):
+                stop = False if isinstance(node.op, ast.And) else True
+                for v in node.values:
+                    _scan_expr(v, env, ctx)
+                    if _const_bool(v) is stop:
+                        break
+                return
+            if isinstance(node, ast.IfExp):
+                cb = _const_bool(node.test)
+                if cb is True:
+                    _scan_expr(node.body, env, ctx)
+                elif cb is False:
+                    _scan_expr(node.orelse, env, ctx)
+                else:
+                    _scan_expr(node.test, env, ctx)
+                    _scan_expr(node.body, env, ctx)
+                    _scan_expr(node.orelse, env, ctx)
+                return
+            if isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                    if fn.value.id == "hmac" and fn.attr == "compare_digest" and collect_cd:
+                        has_cd = True
+                    elif is_handler and fn.value.id == "self" and fn.attr in handler_methods:
+                        queue.append((True, fn.attr))
+                elif isinstance(fn, ast.Name):
+                    if fn.id in cd_aliases and collect_cd:
+                        has_cd = True
+                    if fn.id in top_fns:
+                        queue.append((False, fn.id))
+                if collect_hdrs and len(node.args) >= 2:
+                    key = (_static_str(node.args[0]) or "").strip().lower()
+                    ln = getattr(node, "lineno", 1)
+                    if key == "set-cookie":
+                        cookies.extend((ln, b, v) for b, v in _resolve_str_branches(node.args[1], env, ctx))
+                    elif key in tracked:
+                        hdrs.setdefault(key, []).extend((ln, v) for _, v in _resolve_str_branches(node.args[1], env, ctx))
+            elif isinstance(node, ast.Dict) and collect_hdrs:
+                ln = getattr(node, "lineno", 1)
+                for k_node, v_node in zip(node.keys, node.values):
+                    if k_node is None or v_node is None:
+                        continue
+                    key = (_static_str(k_node) or "").strip().lower()
+                    if key == "set-cookie":
+                        cookies.extend((ln, b, v) for b, v in _resolve_str_branches(v_node, env, ctx))
+                    elif key in tracked:
+                        hdrs.setdefault(key, []).extend((ln, v) for _, v in _resolve_str_branches(v_node, env, ctx))
+            for ch in ast.iter_child_nodes(node):
+                _scan_expr(ch, env, ctx)
+
+        def _walk(stmts: Sequence[ast.stmt], env: Dict[str, List[Tuple[str, ast.AST]]], ctx: str = "any") -> None:
+            for s in stmts:
+                if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str):
+                    continue
+                if isinstance(s, ast.Assign) or (isinstance(s, ast.AnnAssign) and s.value is not None):
+                    for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
+                        if isinstance(t, ast.Name):
+                            env.setdefault(t.id, []).append((ctx, s.value))
+                    _scan_expr(s.value, env, ctx)
+                elif isinstance(s, ast.If):
+                    cb = _const_bool(s.test)
+                    if cb is True:
+                        _walk(s.body, env, ctx)
+                    elif cb is False:
+                        _walk(s.orelse, env, ctx)
+                    else:
+                        bc, ec = _local_ctx(s.test, ctx)
+                        _scan_expr(s.test, env, ctx)
+                        _walk(s.body, env, bc)
+                        _walk(s.orelse, env, ec)
+                elif isinstance(s, ast.While) and _const_bool(s.test) is False:
+                    _walk(s.orelse, env, ctx)
+                elif isinstance(s, (ast.Return, ast.Raise)):
+                    for ch in ast.iter_child_nodes(s):
+                        _scan_expr(ch, env, ctx)
+                    break  # Statements after return/raise are unreachable dead code
+                elif not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    for ch in ast.iter_child_nodes(s):
+                        if isinstance(ch, ast.stmt):
+                            _walk([ch], env, ctx)
+                        elif isinstance(ch, ast.ExceptHandler):
+                            _walk(ch.body, env, ctx)
+                        else:
+                            _scan_expr(ch, env, ctx)
+
+        _walk(getattr(fn_node, "body", ()), {k: list(v) for k, v in mod_env.items()}, "any")
+
+    def _run_reach(roots: List[Tuple[bool, str]], collect_hdrs: bool, collect_cd: bool) -> None:
+        seen: set[Tuple[bool, str]] = set()
+        queue = list(roots)
+        while queue:
+            item = queue.pop()
+            if item in seen:
+                continue
+            seen.add(item)
+            is_h, name = item
+            fn_node = handler_methods.get(name) if is_h else top_fns.get(name)
+            if fn_node is not None:
+                _walk_fn(fn_node, is_h, collect_hdrs, collect_cd, queue)
+
+    if handler_methods:
+        resp_roots = [(True, m) for m in ("_send", "_get", "_post", "do_GET", "do_POST", "do_HEAD") if m in handler_methods]
+        auth_roots = [(True, m) for m in ("_get", "_post", "do_GET", "do_POST", "_ok", "_same_session") if m in handler_methods]
+        _run_reach(resp_roots, collect_hdrs=True, collect_cd=False)
+        _run_reach(auth_roots, collect_hdrs=False, collect_cd=True)
+    else:
+        pub_roots = [(False, n) for n in top_fns if not n.startswith("_")]
+        _run_reach(pub_roots, collect_hdrs=True, collect_cd=True)
     return hdrs, cookies, has_cd
 
 
@@ -825,12 +945,33 @@ def check_server_security_headers(root: Path) -> Tuple[List[Finding], int]:
 
 
 # --------------------------------------------------------------------------- check 6: viewer isolation invariants
+_POST_MUTATION_FUNCS = frozenset({"execute", "update_pod_control", "write_text", "write_bytes", "unlink", "shutdown"})
+
+
 def _has_owner_neq_403(if_node: ast.If, *, require_owner_only: bool = False) -> bool:
+    if _const_bool(if_node.test) is False:
+        return False
     has_neq = any(isinstance(n, ast.Compare) and any(isinstance(op, ast.NotEq) for op in n.ops) and any(isinstance(c, ast.Constant) and c.value == "owner" for c in (n.left, *n.comparators)) for n in ast.walk(if_node.test))
-    has_403 = any(isinstance(n, ast.Return) and any(isinstance(s, ast.Constant) and s.value == 403 for s in ast.walk(n)) for n in ast.walk(ast.Module(body=if_node.body, type_ignores=[])))
+    has_403 = any(isinstance(s, ast.Return) and any(isinstance(c, ast.Constant) and c.value == 403 for c in ast.walk(s)) for s in if_node.body)
     if not (has_neq and has_403):
         return False
     return (not require_owner_only) or any(isinstance(n, ast.Compare) and any(isinstance(op, ast.In) for op in n.ops) and any(isinstance(c, ast.Name) and c.id == "OWNER_ONLY" for c in n.comparators) for n in ast.walk(if_node.test))
+
+
+def _has_top_level_post_owner_guard(post_fn: ast.FunctionDef) -> bool:
+    """Require a top-level `if <role> != 'owner': return ... 403` before route dispatch or state mutation."""
+    for stmt in post_fn.body:
+        if isinstance(stmt, ast.If) and _has_owner_neq_403(stmt):
+            return True
+        if _api_literals(stmt):
+            return False
+        for n in ast.walk(stmt):
+            if isinstance(n, ast.Call):
+                fn = n.func
+                attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                if attr in _POST_MUTATION_FUNCS:
+                    return False
+    return False
 
 
 def _api_literals(node: ast.AST, default_ln: int = 1) -> List[Tuple[int, str]]:
@@ -905,8 +1046,8 @@ def check_viewer_isolation(root: Path) -> Tuple[List[Finding], int]:
                             pre_ret.append(st)
                         if not any(isinstance(st, ast.If) and _has_owner_neq_403(st) for st in pre_ret):
                             discovered_routes.extend(_api_literals(sub.test, sub.lineno))
-            if post_fn is not None and not any(isinstance(n, ast.If) and _has_owner_neq_403(n) for n in ast.walk(post_fn)):
-                findings.append(Finding("viewer_isolation.post_owner_only", "CRITICAL", rel, post_fn.lineno, "Handler._post() must reject non-owners with HTTP 403"))
+            if post_fn is not None and not _has_top_level_post_owner_guard(post_fn):
+                findings.append(Finding("viewer_isolation.post_owner_only", "CRITICAL", rel, post_fn.lineno, "Handler._post() must enforce top-level non-owner HTTP 403 guard before dispatch/mutation"))
 
         if not has_for_viewer_def or not has_for_viewer_call:
             findings.append(

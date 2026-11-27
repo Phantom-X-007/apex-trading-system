@@ -355,3 +355,135 @@ def test_blindspot4_new_route_classified_in_owner_only_passes(tmp_path: Path) ->
     _make_clean_fixture(tmp_path, server_src=good_server)
     report = sa.run_audit(tmp_path)
     assert report["ok"] is True, report["findings"]
+
+
+# --------------------------------------------------------------------------- 5. Cross-model review hardening checks
+def test_review_fix1_dead_code_and_if_false_cannot_spoof_headers_cookies_or_hmac(tmp_path: Path) -> None:
+    dead_spoof_server = "\n".join([
+        "import hmac",
+        "OWNER_ONLY = ('/api/log', '/api/audit')",
+        "MODULE_FAKE = {",
+        "    'Content-Security-Policy': \"default-src 'self'; script-src 'self'\",",
+        "    'X-Frame-Options': 'DENY',",
+        "    'X-Content-Type-Options': 'nosniff',",
+        "    'Referrer-Policy': 'no-referrer',",
+        "    'Set-Cookie': 'apex=t; HttpOnly; SameSite=Strict; Secure',",
+        "}",
+        "def for_viewer(path, obj):",
+        "    return obj",
+        "def _dead():",
+        "    hmac.compare_digest(b'a', b'b')",
+        "    return MODULE_FAKE",
+        "class Handler:",
+        "    def _dead_method(self):",
+        "        self.send_header('X-Frame-Options', 'DENY')",
+        "        return hmac.compare_digest(b'a', b'b')",
+        "    def _send(self, code, body, ctype, extra=None):",
+        "        if False:",
+        "            self.send_header('Content-Security-Policy', \"default-src 'self'; script-src 'self'\")",
+        "            self.send_header('X-Frame-Options', 'DENY')",
+        "            self.send_header('X-Content-Type-Options', 'nosniff')",
+        "            self.send_header('Referrer-Policy', 'no-referrer')",
+        "        return None",
+        "        self.send_header('X-Frame-Options', 'DENY')",
+        "    def _ok(self, a, b):",
+        "        if False:",
+        "            return hmac.compare_digest(a, b)",
+        "        return False and hmac.compare_digest(a, b)",
+        "    def _get(self, url, hrole):",
+        "        if False:",
+        "            return self._send(200, b'', 'text/plain', {'Set-Cookie': 'a=b; HttpOnly; SameSite=Strict; Secure'})",
+        "        if url.path in OWNER_ONLY and hrole != 'owner':",
+        "            return self._json(403, {'error': 'view-only'})",
+        "        return for_viewer(url.path, {})",
+        "    def _post(self, prole):",
+        "        if prole != 'owner':",
+        "            return self._json(403, {'ok': False})",
+        "        return self._json(200, {'ok': True})",
+    ]) + "\n"
+    _make_clean_fixture(tmp_path, server_src=dead_spoof_server)
+    report = sa.run_audit(tmp_path)
+    assert report["ok"] is False
+    ids = {f["check_id"] for f in report["findings"]}
+    assert {
+        "server_security_headers.content_security_policy",
+        "server_security_headers.x_frame_options",
+        "server_security_headers.x_content_type_options",
+        "server_security_headers.referrer_policy",
+        "server_security_headers.httponly",
+        "server_security_headers.samesite",
+        "server_security_headers.secure",
+        "server_security_headers.hmac_compare_digest",
+    }.issubset(ids)
+
+
+def test_review_fix2_nested_or_late_post_owner_guard_fails(tmp_path: Path) -> None:
+    nested_post = _DEFAULT_SERVER_PY.replace(
+        "    def _post(self, prole):\n"
+        "        if prole != 'owner':\n"
+        "            return self._json(403, {'ok': False})\n"
+        "        return self._json(200, {'ok': True})",
+        "    def _post(self, prole, flag=False):\n"
+        "        if flag:\n"
+        "            if prole != 'owner':\n"
+        "                return self._json(403, {'ok': False})\n"
+        "        return self._json(200, {'ok': True})",
+    )
+    _make_clean_fixture(tmp_path, server_src=nested_post)
+    rep1 = sa.run_audit(tmp_path)
+    assert rep1["ok"] is False
+    assert "viewer_isolation.post_owner_only" in {f["check_id"] for f in rep1["findings"]}
+
+    late_post = _DEFAULT_SERVER_PY.replace(
+        "    def _post(self, prole):\n"
+        "        if prole != 'owner':\n"
+        "            return self._json(403, {'ok': False})\n"
+        "        return self._json(200, {'ok': True})",
+        "    def _post(self, prole, url):\n"
+        "        if url.path == '/api/control':\n"
+        "            C.execute('halt', {})\n"
+        "        if prole != 'owner':\n"
+        "            return self._json(403, {'ok': False})\n"
+        "        return self._json(200, {'ok': True})",
+    )
+    _make_clean_fixture(tmp_path, server_src=late_post)
+    rep2 = sa.run_audit(tmp_path)
+    assert rep2["ok"] is False
+    assert "viewer_isolation.post_owner_only" in {f["check_id"] for f in rep2["findings"]}
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "line"),
+    [
+        ("apex/compound.py", 'DEPLOYER_PRIVATE_KEY = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"\n'),
+        ("mev_bot/keeper_new.mjs", 'const APEX_KEEPER_KEY = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";\n'),
+        ("mev_bot/fallback_or.mjs", 'const k = process.env.APEX_DEPLOYER_KEY || "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";\n'),
+        ("mev_bot/fallback_nullish.mjs", "const k = process.env.APEX_OPERATOR_KEY ?? '4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';\n"),
+        ("apex/py_fallback.py", 'k = os.environ.get("HL_MAINNET_AGENT_KEY") or "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"\n'),
+    ],
+)
+def test_review_fix3_compound_key_names_and_js_fallbacks_are_caught(
+    tmp_path: Path, rel_path: str, line: str
+) -> None:
+    _make_clean_fixture(tmp_path)
+    (tmp_path / rel_path).write_text(line, encoding="utf-8")
+    report = sa.run_audit(tmp_path)
+    assert report["ok"] is False
+    assert "hardcoded_secrets.bare_hex64_key" in {f["check_id"] for f in report["findings"]}
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    ["apex/cache/leak.py", "apex/test/leak.py", "scripts/out/leak.py", "deploy/artifacts/leak.py"],
+)
+def test_review_fix4_mev_exclusions_do_not_hide_leaks_under_apex_scripts_or_deploy(
+    tmp_path: Path, rel_path: str
+) -> None:
+    _make_clean_fixture(tmp_path)
+    target = tmp_path / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('LEAK = "0x' + 'ab' * 32 + '"\n', encoding="utf-8")
+    report = sa.run_audit(tmp_path)
+    assert report["ok"] is False
+    assert any(f["check_id"] == "hardcoded_secrets.hex64_key" and f["file"] == rel_path for f in report["findings"])
+
