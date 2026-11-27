@@ -265,11 +265,19 @@ def _cut(s, wait: float = 0.5) -> bool:
 
 
 def test_owner_halt_and_flatten_get_through_when_every_slot_is_held_by_unfinished_headers(server):
-    n = S.MAX_CONCURRENT_REQUESTS + S.KILL_SWITCH_OVERFLOW
-    drip = _open(server, b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Slow: " % server.port, n)   # never ends its headers
+    extra = S.KILL_SWITCH_OVERFLOW
+    head = b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Slow: " % server.port   # never ends its headers
+    prev_preauth = server.preauth_s
+    server.preauth_s = 30.0
+    drip = []
     try:
-        extra = S.KILL_SWITCH_OVERFLOW
-        assert _wait(lambda: _cut(drip[extra - 1], 0.05))                 # more than the slots: the oldest unfinished ones were cut
+        for i in range(S.MAX_CONCURRENT_REQUESTS):
+            drip.extend(_open(server, head, 1))
+            assert _wait(lambda target=i + 1: len(server._conns) == target)
+        for k in range(extra):
+            drip.extend(_open(server, head, 1))
+            assert _wait(lambda sock=drip[k]: _cut(sock, 0.05))          # more than the slots: the oldest unfinished ones were cut
+        assert _wait(lambda: _cut(drip[extra - 1], 0.05))
         assert all(_cut(s) for s in drip[:extra]) and not any(_cut(s, 0.05) for s in drip[extra:extra + 4])
         assert len(server._conns) == S.MAX_CONCURRENT_REQUESTS and all(c.pre for c in server._conns.values())
         assert not server._req_sem.acquire(blocking=False)               # really full, every slot on unfinished headers
@@ -279,6 +287,7 @@ def test_owner_halt_and_flatten_get_through_when_every_slot_is_held_by_unfinishe
         assert code == 200 and json.loads(out)["ok"] and (D.EXEC / "paper" / "FLATTEN").exists()
         assert _cut(drip[extra])                                        # the owner's request cut the next oldest to get in
     finally:
+        server.preauth_s = prev_preauth
         for s in drip:
             s.close()
 
