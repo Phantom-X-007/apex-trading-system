@@ -1,0 +1,15 @@
+{
+  "name": "apex-univ4-fluid-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Wave 18-A standalone Uniswap V4 Singleton flash-accounting, Fluid DEX/Vault liquidation, and RedStone Atom OEV bid calibrator (Pure Lane A, zero external dependencies, strictly disarmed by default).",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:univ4": "node univ4_fluid_runner.mjs --poll-ms 3000",
+    "watch:univ4:once": "node univ4_fluid_runner.mjs --once",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}
