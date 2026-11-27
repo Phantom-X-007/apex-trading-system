@@ -4,7 +4,9 @@
  *
  * Default (`node mev_bot/deploy_executor.mjs`): READ-ONLY DRY RUN (liveBroadcast: false). Checks chain id 999, the
  * launch lock, every pool (bytecode, factory round-trip, decimals, and the swap callback it calls), HyperLend's pool
- * against its addresses provider, the deployment's gas against the live block gas limit, and the roles.
+ * against its addresses provider, the deployment's gas against the live block gas limit, and the roles. PR-M2: the
+ * WOOFi router joins the initial whitelist only when verifyWoofi() passes (router.wooPool() == the address book, pool
+ * not paused); a failed WOOFi check leaves it out and never blocks the deployment.
  *
  * Live (`--broadcast`) refuses unless ALL hold:
  *   1. APEX_DEPLOY_ARMED=1
@@ -25,8 +27,8 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { verifyLaunchLock } from "./verify_launch_lock.mjs";
 import {
-  CHAIN_ID, PUBLIC_RPC, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE,
-  makeRpc, inspectPool, loadArtifact, sleep, fetchHlMids,
+  CHAIN_ID, PUBLIC_RPC, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE, WOOFI,
+  makeRpc, inspectPool, loadArtifact, sleep, fetchHlMids, verifyWoofi,
 } from "./hyperevm_common.mjs";
 import { setBigBlocks } from "./hl_big_blocks.mjs";
 
@@ -75,6 +77,9 @@ export async function preflight({ rpc = makeRpc(RPC_URL), deployer = null, owner
     morphoOk = typeof code === "string" && code.length > 4;
     if (morphoOk) whitelist.push(morpho);
   }
+  // WOOFi (STEP_ROUTER_CALL target): whitelisted only when its startup check passes (fail closed, never a blocker)
+  const woofi = process.env.APEX_WOOFI_SCAN === "0" ? { ok: false, reason: "APEX_WOOFI_SCAN=0" } : await verifyWoofi(rpc);
+  if (woofi.ok) whitelist.push(ethers.getAddress(WOOFI.router));
 
   let deployGas = null;
   let deployGasError = null;
@@ -110,6 +115,9 @@ export async function preflight({ rpc = makeRpc(RPC_URL), deployer = null, owner
     morpho,
     morphoOk,
     morphoConfigError,
+    woofiRouter: WOOFI.router,
+    woofiOk: woofi.ok,
+    woofiReason: woofi.ok ? null : woofi.reason,
     whitelist,
     deployGas: deployGas == null ? null : Number(deployGas),
     deployGasLimit: deployGasLimit == null ? null : Number(deployGasLimit),
@@ -188,6 +196,7 @@ async function main() {
   console.log(`HyperLend pool matches its addresses provider: ${pf.hyperlendOk}`);
   for (const p of pf.pools) console.log(`  [${p.ok ? "OK  " : "FAIL"}] ${p.label.padEnd(24)} ${p.address} callback=${p.callback || "-"}${p.ok ? "" : " — " + p.reasons.join("; ")}`);
   if (pf.morpho) console.log(`Morpho ${pf.morpho}: ${pf.morphoOk ? "bytecode present (whitelisted)" : "NO BYTECODE (not whitelisted)"}`);
+  console.log(`WOOFi router ${pf.woofiRouter}: ${pf.woofiOk ? "wooPool() matches, pool not paused (whitelisted)" : `NOT whitelisted — ${pf.woofiReason}`}`);
   console.log(`Deploy gas ${pf.deployGas?.toLocaleString() ?? "n/a"}${pf.deployGasError ? " (" + pf.deployGasError + ")" : ""} -> ${pf.needsBigBlocks ? "NEEDS BIG BLOCKS (handled automatically on --broadcast)" : "fits a small block"}; est cost ${pf.estDeployCostHype ?? "n/a"} HYPE`);
   console.log(`Roles: owner=${owner || "UNSET"} treasury=${treasury || "UNSET"} operator=${operator || "UNSET (= deployer)"}`);
   for (const r of roleProblems) console.log(`  ROLE PROBLEM: ${r}`);

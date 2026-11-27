@@ -15,6 +15,20 @@
  * HyperLend borrowers below APEX_LIQ_AT_RISK_HF are re-read every scan, the full list every APEX_LIQ_FULL_EVERY_MS,
  * and the Borrow-log index runs in the background so it never delays a scan.
  *
+ * PR-M2 (no contract change: the sealed bytecode is unchanged):
+ *   - one Multicall3 read per block carries slot0 / globalState AND liquidity() of every pool, plus the WOOFi probes
+ *     (WooPPV2.paused(), poolSize(token), WooRouterV2.querySwap) when WOOFi passed its startup check
+ *   - WOOFi PMM legs through the executor's existing STEP_ROUTER_CALL (= 3): Morpho flash `from` -> WOOFi swap of the
+ *     exact borrowed amount -> best DEX pool back to `from`; sized at most 50 % of WooPPV2.poolSize(to); off (fail
+ *     closed) while the check fails, the pool is paused or poolSize is unreadable. V3 / Algebra scans never depend on it
+ *   - continuous sizing in [APEX_ARB_MIN_USD, APEX_ARB_MAX_USD] for every 2-hop, WOOFi and 3-hop route: an analytical
+ *     seed from the legs' liquidity depth and the net edge, 5 bracket points priced concurrently (1 round trip), then 2
+ *     golden-section points around the best one (1 more); chooseBest then costs the sized calls as before
+ *   - 3-hop cycles rooted in WHYPE, USDC and USD₮0, de-duplicated across rotations, ranked by edge x shallowest leg
+ *   - HyperLend: the Borrow-log index backfills from the v3.6 pool's first block through APEX_HYPEREVM_INDEX_RPC_URL
+ *     (adaptive range halving, cursor + borrowers persisted atomically); liquidation exits route up to 3 hops
+ *   - a startup warning when the daily gas budget in USD is below the daily priority budget
+ *
  * Startup checks (fail closed): HyperLend's AddressesProvider.getPool() == the pool in the address book; with an
  * executor, its runtime bytecode == the sealed artifact and treasury() == APEX_TREASURY_ADDRESS (when set); armed, the
  * key is the on-chain operator, the executor is unpaused, and eth_usingBigBlocks(operator) is false (when the RPC
@@ -52,14 +66,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { ethers } from "ethers";
 import {
-  TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE, ORACLE_ANCHOR_BAND,
-  inspectPool, priceRequests, decodeSqrtPrice, ethCall, decodeResult, sleep, revertDataOf, IFACE, priceToken0InToken1,
-  redactUrl, errText, readManyMulticall, mapConcurrent,
+  TOKENS, HYPERLEND, POOLS, ROOT, SMALL_BLOCK_GAS_FALLBACK, MORPHO_BLUE, ORACLE_ANCHOR_BAND, WOOFI, WOOFI_PAIRS,
+  inspectPool, priceRequests, liquidityRequests, decodePoolHead, decodeLiquidity, abiWord, ethCall, decodeResult, sleep,
+  revertDataOf, IFACE, priceToken0InToken1, redactUrl, errText, readManyMulticall, mapConcurrent, verifyWoofi,
 } from "./hyperevm_common.mjs";
-import { createMorphoScanner, MORPHO_MARKETS, MORPHO_START_BLOCK } from "./morpho_scanner.mjs";
+import { createMorphoScanner, findRoutesMulti, MORPHO_MARKETS, MORPHO_START_BLOCK } from "./morpho_scanner.mjs";
 
 export const STEP_V3 = 1;
 export const STEP_ALGEBRA = 2;
+export const STEP_ROUTER = 3;                  // the sealed executor's STEP_ROUTER_CALL
 export const FLASH_MORPHO = 1;
 export const FLASH_AAVE = 2;
 const MAX = ethers.MaxUint256;
@@ -70,6 +85,22 @@ const VIRTUAL_TREASURY = "0x00000000000000000000000000000000a9e70002";
 const BORROW_TOPIC = "0xb3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0";
 const SMALL_BLOCK_MAX_TX_GAS = 2_900_000;
 const GAS_ESTIMATE_TOP_N = 3;                 // only the most profitable priced candidates are gas-estimated
+// PR-M2
+export const HYPERLEND_START_BLOCK = 779_363;  // the HyperLend v3.6 pool's first block
+export const CYCLE_HUBS = [TOKENS.WHYPE.address, TOKENS.USDC.address, TOKENS.USDT0.address];
+// A directed cycle reachable from several hubs is kept once, rooted (borrowed and measured) in the first hub of this
+// list it passes through: a USD-pegged root needs no mid to value its profit, and Morpho holds deep USDC / USD₮0
+export const CYCLE_ROOT_PREFERENCE = [TOKENS.USDC.address, TOKENS.USDT0.address, TOKENS.WHYPE.address];
+export const ARB_BRACKET = [0.25, 0.6, 1, 1.8, 3.5];   // round 1: multiples of the analytical seed
+export const GOLDEN = [0.382, 0.618];                   // round 2: golden-section points of the best bracket interval
+const CYCLES_TESTED = 4;                       // distinct 3-hop routes sized per scan
+const WOOFI_ROUTES_TESTED = 2;
+const WOOFI_PROBE_USD = 1_000;                 // the querySwap notional of the per-block WOOFi quote
+const WOOFI_MAX_POOL_SHARE_BP = 5_000n;        // a WOOFi leg never asks for more than 50 % of poolSize(toToken)
+const HL_BORROWERS_SCHEMA = "APEX_HYPERLEND_BORROWERS_V2";
+const HL_REQS_PER_RUN_INDEX = 64;              // eth_getLogs per background run on APEX_HYPEREVM_INDEX_RPC_URL
+const HL_REQS_PER_RUN_PRIMARY = 20;            // ... and on the scan RPC (no index endpoint): the v2.2 pace
+const HL_SAVE_EVERY_CHUNKS = 8;
 
 const AAVE = {
   provider: new ethers.Interface([
@@ -113,6 +144,9 @@ export function loadConfig(env = process.env) {
   if (mfracs.length === 0) throw new Error("config APEX_MORPHO_FRACTIONS has no valid fractions in (0, 1]");
   const maxPriorityGwei = num("APEX_MAX_PRIORITY_GWEI", 50_000, { min: 0, max: 1_000_000 });
   if (priorityGwei > maxPriorityGwei) throw new Error("config APEX_PRIORITY_GWEI (the bid floor) is above APEX_MAX_PRIORITY_GWEI");
+  const arbMinUsd = num("APEX_ARB_MIN_USD", 25, { min: 1, max: 10_000_000 });
+  const arbMaxUsd = num("APEX_ARB_MAX_USD", 250_000, { min: 1, max: 10_000_000 });
+  if (arbMinUsd >= arbMaxUsd) throw new Error("config APEX_ARB_MIN_USD must be below APEX_ARB_MAX_USD");
   return {
     liveArmed: env.APEX_MEV_LIVE_ARMED === "1",
     executor: addr("APEX_EXECUTOR_ADDRESS"),
@@ -151,7 +185,13 @@ export function loadConfig(env = process.env) {
     indexBackfillBlocks: num("APEX_INDEX_BACKFILL_BLOCKS", 300_000, { min: 1_000 }),
     logChunkBlocks: num("APEX_LOG_CHUNK_BLOCKS", 500, { min: 10, max: 100_000 }),
     logMaxBytes: num("APEX_LOG_MAX_BYTES", 50 * 1024 * 1024, { min: 1024 }),
-    arbSizesUsd: sizes,
+    arbSizesUsd: sizes,                       // the v2.2 fixed ladder: no longer used for arbitrage (see sizeArbBySimulation)
+    // PR-M2: continuous arbitrage sizing bounds, the WOOFi leg switch, the HyperLend full backfill
+    arbMinUsd,
+    arbMaxUsd,
+    woofiScan: env.APEX_WOOFI_SCAN !== "0",
+    hyperlendStartBlock: num("APEX_HYPERLEND_START_BLOCK", HYPERLEND_START_BLOCK, { min: 0 }),
+    hyperlendLogChunkBlocks: num("APEX_HYPERLEND_LOG_CHUNK_BLOCKS", 200_000, { min: 10, max: 1_000_000 }),
     liqFractions: fracs,
     // Morpho Blue liquidation scanner (morpho_scanner.mjs); needs APEX_MORPHO_ADDRESS (the verified default) and
     // APEX_MORPHO_SCAN != 0. Its log index is best served by APEX_HYPEREVM_INDEX_RPC_URL (wide eth_getLogs ranges).
@@ -301,10 +341,19 @@ export function findSpreads(pools, sqrtByAddr, minEdgeBp) {
 }
 
 /**
- * Three-pool cycles start -> a -> b -> start whose mid-price product, after each pool's fee, beats 1 + minEdgeBp.
- * Mid prices ignore price impact: this is only a prefilter; the executor's own simulation decides.
+ * Three-pool cycles root -> a -> b -> root whose mid-price product, after each pool's fee, beats 1 + minEdgeBp, for
+ * every root in `roots` (one address, or a list such as CYCLE_HUBS). Mid prices ignore price impact: this is only a
+ * prefilter; the executor's own simulation decides.
+ *
+ * With several roots, a directed cycle reachable from more than one of them (the rotations A>B>C>A and B>C>A>B) is
+ * kept ONCE, rooted in the first token of `rootPreference` (then of `roots`) it passes through; the reverse direction
+ * is a different trade and is kept on its own. Ranked by liquidity-weighted edge, edgeBp x minLegDepthUsd (the
+ * shallowest leg's USD depth, when `depthByAddr` knows every leg; otherwise the score is 0), then by edgeBp.
  */
-export function findCycles(pools, sqrtByAddr, startToken, minEdgeBp) {
+export function findCycles(pools, sqrtByAddr, roots, minEdgeBp, { depthByAddr = null, rootPreference = CYCLE_ROOT_PREFERENCE } = {}) {
+  const rootList = [...new Set((Array.isArray(roots) ? roots : [roots]).map((r) => String(r).toLowerCase()))];
+  const rootSet = new Set(rootList);
+  const order = [...new Set([...(rootPreference || []).map((r) => String(r).toLowerCase()).filter((r) => rootSet.has(r)), ...rootList])];
   const edges = [];
   for (const p of pools) {
     const s = sqrtByAddr.get(p.address.toLowerCase());
@@ -315,17 +364,194 @@ export function findCycles(pools, sqrtByAddr, startToken, minEdgeBp) {
     edges.push({ pool: p, from: p.token0, to: p.token1, rate: px * f });
     edges.push({ pool: p, from: p.token1, to: p.token0, rate: (1 / px) * f });
   }
-  const start = startToken.toLowerCase();
   const out = [];
-  for (const e1 of edges.filter((e) => e.from === start)) {
-    for (const e2 of edges.filter((e) => e.from === e1.to && e.to !== start && e.pool !== e1.pool)) {
-      for (const e3 of edges.filter((e) => e.from === e2.to && e.to === start && e.pool !== e1.pool && e.pool !== e2.pool)) {
-        const edgeBp = (e1.rate * e2.rate * e3.rate - 1) * 10_000;
-        if (edgeBp > minEdgeBp) out.push({ legs: [e1, e2, e3], edgeBp: +edgeBp.toFixed(2) });
+  const keys = new Set();
+  for (const start of rootList) {
+    for (const e1 of edges.filter((e) => e.from === start)) {
+      for (const e2 of edges.filter((e) => e.from === e1.to && e.to !== start && e.pool !== e1.pool)) {
+        for (const e3 of edges.filter((e) => e.from === e2.to && e.to === start && e.pool !== e1.pool && e.pool !== e2.pool)) {
+          const edgeBp = (e1.rate * e2.rate * e3.rate - 1) * 10_000;
+          if (!(edgeBp > minEdgeBp)) continue;
+          const legs = [e1, e2, e3];
+          // the rotation of this directed cycle that starts at its preferred hub is the one kept
+          const preferred = order.find((h) => legs.some((l) => l.from === h));
+          if (preferred !== start) continue;
+          const first = legs.reduce((m, l, i) => (l.pool.address.toLowerCase() < legs[m].pool.address.toLowerCase() ? i : m), 0);
+          const key = [0, 1, 2].map((j) => legs[(first + j) % 3]).map((l) => `${l.pool.address.toLowerCase()}:${l.from}`).join(">");
+          if (keys.has(key)) continue;
+          keys.add(key);
+          const depths = depthByAddr ? legs.map((l) => depthByAddr.get(l.pool.address.toLowerCase())) : [];
+          const minLegDepthUsd = depthByAddr && depths.every((d) => Number.isFinite(d) && d > 0) ? Math.min(...depths) : null;
+          out.push({ legs, edgeBp: +edgeBp.toFixed(2), root: start, key, minLegDepthUsd, score: minLegDepthUsd == null ? 0 : edgeBp * minLegDepthUsd });
+        }
       }
     }
   }
-  return out.sort((a, b) => b.edgeBp - a.edgeBp);
+  return out.sort((a, b) => b.score - a.score || b.edgeBp - a.edgeBp);
+}
+
+const Q96 = 2n ** 96n;
+
+/**
+ * USD value depth of a concentrated-liquidity pool at its current price: within the active range its virtual reserves
+ * are x = L / sqrtP (token0) and y = L x sqrtP (token1), of equal value, so the depth is y valued at token1's price
+ * (or x at token0's). null when the liquidity, the price or both tokens' prices are unknown.
+ */
+export function poolDepthUsd(pool, sqrtP, liquidity, px) {
+  if (!sqrtP || sqrtP <= 0n || liquidity == null || liquidity <= 0n) return null;
+  const u1 = px?.(pool.token1);
+  if (u1 && pool.decimals1 != null) return (Number((liquidity * sqrtP) / Q96) / 10 ** pool.decimals1) * u1.usd;
+  const u0 = px?.(pool.token0);
+  if (u0 && pool.decimals0 != null) return (Number((liquidity * Q96) / sqrtP) / 10 ** pool.decimals0) * u0.usd;
+  return null;
+}
+
+/**
+ * Analytical size seed. Through legs of value depth D_i a trade of x loses about x / D_i on each leg (the average
+ * slippage of a constant-product range), so its profit is about x (e - sum x / D_i) for a net edge e (fraction, after
+ * fees), maximal at x* = e / (2 sum 1 / D_i). Clamped to [minUsd, maxUsd]; an unknown depth or no edge seeds the
+ * geometric middle of the range (the simulation decides either way).
+ */
+export function analyticSeedUsd(edgeBp, depthsUsd, { minUsd, maxUsd }) {
+  const clampU = (x) => Math.min(maxUsd, Math.max(minUsd, x));
+  const e = Number(edgeBp) / 10_000;
+  const inv = (depthsUsd || []).reduce((s, d) => s + (Number.isFinite(d) && d > 0 ? 1 / d : NaN), 0);
+  if (!(e > 0) || !(inv > 0) || !Number.isFinite(inv) || !depthsUsd?.length) return clampU(Math.sqrt(minUsd * maxUsd));
+  return clampU(e / (2 * inv));
+}
+
+/**
+ * Continuous arbitrage sizing in two round trips. `build(usd)` returns the call for a notional (or null); `simulate(call)`
+ * prices it on the (virtual) executor ({ ok, profit } | { ok: false, reason }).
+ *   round 1  the analytical seed x0 times ARB_BRACKET (0.25, 0.6, 1, 1.8, 3.5), clamped to [minUsd, maxUsd], all at once
+ *   round 2  two golden-section points (0.382, 0.618, in log space: sizes are a scale) of the interval between the best
+ *            profitable bracket point's neighbours (the range bounds stand in for a missing neighbour). With nothing
+ *            profitable but a size that failed outright (a too-shallow leg reverts instead of reporting a loss), the
+ *            interval below the smallest point is probed instead; with only losses there is no round 2.
+ * With APEX_SIM_CONCURRENCY >= 5 (default 8) each round is one round trip. Every evaluated call carries its simulation
+ * (`sim`), so chooseBest costs them without pricing again. Profits compare in the route's own profit token.
+ */
+export async function sizeArbBySimulation({ build, simulate, x0Usd, minUsd, maxUsd, concurrency = 8, bracket = ARB_BRACKET, golden = GOLDEN }) {
+  const lo = Math.min(minUsd, maxUsd);
+  const hi = Math.max(minUsd, maxUsd);
+  if (!(lo > 0) || !Number.isFinite(hi)) throw new Error("sizeArbBySimulation needs 0 < minUsd <= maxUsd");
+  const clampU = (u) => Math.min(hi, Math.max(lo, u));
+  const x0 = clampU(Number.isFinite(x0Usd) && x0Usd > 0 ? x0Usd : Math.sqrt(lo * hi));
+  const seen = new Map();
+  const tried = [];
+  const evalRound = async (points, round) => {
+    const fresh = [...new Set(points.map((u) => Number(clampU(u).toPrecision(10))))].filter((u) => !seen.has(u));
+    const res = await mapConcurrent(fresh, concurrency, async (usd) => {
+      const call = build(usd);
+      if (!call) return { usd, round, call: null, sim: { ok: false, reason: "SIZE_UNBUILDABLE" } };
+      let sim;
+      try {
+        sim = await simulate(call);
+      } catch (err) {
+        sim = { ok: false, reason: `SIM_ERROR ${errText(err, 60)}` };
+      }
+      return { usd, round, call: { ...call, sim, sizeUsd: usd }, sim };
+    });
+    for (const r of res) {
+      seen.set(r.usd, r);
+      tried.push(r);
+    }
+  };
+  const profitOf = (t) => (t?.sim?.ok && t.sim.profit > 0n ? t.sim.profit : null);
+  await evalRound(bracket.map((m) => m * x0), 1);
+  const pts = [...seen.values()].sort((a, b) => a.usd - b.usd);
+  let bi = -1;
+  pts.forEach((t, i) => {
+    const p = profitOf(t);
+    if (p != null && (bi < 0 || p > profitOf(pts[bi]))) bi = i;
+  });
+  let interval = null;
+  if (bi >= 0) interval = [bi > 0 ? pts[bi - 1].usd : lo, bi < pts.length - 1 ? pts[bi + 1].usd : hi];
+  else if (pts.length && pts[0].usd > lo && pts.some((t) => !t.sim?.ok)) interval = [lo, pts[0].usd];
+  let rounds = 1;
+  if (interval && interval[1] > interval[0]) {
+    rounds = 2;
+    const [a, b] = interval;
+    await evalRound(golden.map((g) => a * (b / a) ** g), 2);
+  }
+  const best = tried.reduce((m, t) => {
+    const p = profitOf(t);
+    return p != null && (!m || p > profitOf(m)) ? t : m;
+  }, null);
+  return { best, tried, rounds, x0Usd: x0, interval, calls: tried.filter((t) => t.call).map((t) => t.call) };
+}
+
+/** Telemetry view of a sizing search (JSON-safe). */
+export function sizingView(s) {
+  if (!s) return null;
+  return {
+    x0Usd: +s.x0Usd.toFixed(2), bestUsd: s.best ? +s.best.usd.toFixed(2) : null, rounds: s.rounds,
+    interval: s.interval ? s.interval.map((u) => +u.toFixed(2)) : null,
+    points: s.tried.map((t) => ({ usd: +t.usd.toFixed(2), round: t.round, ok: Boolean(t.sim?.ok), profit: t.sim?.ok ? t.sim.profit.toString() : null, reason: t.sim?.ok ? null : t.sim?.reason ?? null })),
+  };
+}
+
+/**
+ * WOOFi round trips. `quotes` are the per-block WooRouterV2.querySwap probes: { from, to, inRaw, outRaw, decFrom,
+ * decTo, poolSizeTo } (lowercase addresses, raw BigInts). Buying `to` with `from` on WOOFi at its quoted rate (net of
+ * WOOFi's own spread and fee), then selling it back on a DEX pool at the pool's mid after the pool's fee, is a row when
+ * that round trip beats 1 + minEdgeBp. Fail closed: a quote without output or without a readable poolSize(to) yields no
+ * row. capInRaw: the most `from` a leg may send, 50 % of poolSize(to) at the quoted rate.
+ */
+export function findWoofiArbs(pools, sqrtByAddr, quotes, minEdgeBp) {
+  const rows = [];
+  for (const q of quotes || []) {
+    if (q?.inRaw == null || q.outRaw == null || q.poolSizeTo == null || !(q.inRaw > 0n) || !(q.outRaw > 0n) || !(q.poolSizeTo > 0n)) continue;
+    const rateW = Number(q.outRaw) / 10 ** q.decTo / (Number(q.inRaw) / 10 ** q.decFrom);   // `to` per `from`
+    if (!Number.isFinite(rateW) || rateW <= 0) continue;
+    const capInRaw = (q.poolSizeTo * q.inRaw * WOOFI_MAX_POOL_SHARE_BP) / q.outRaw / 10_000n;
+    for (const p of pools) {
+      const pair = (p.token0 === q.from && p.token1 === q.to) || (p.token0 === q.to && p.token1 === q.from);
+      if (!pair || p.feePpm == null || p.decimals0 == null || p.decimals1 == null) continue;
+      const s = sqrtByAddr.get(p.address.toLowerCase());
+      if (!s || s <= 0n) continue;
+      const px01 = priceToken0InToken1(s, p.decimals0, p.decimals1);
+      const back = q.to === p.token0 ? px01 : 1 / px01;                                    // `from` per `to` on the pool
+      const edgeBp = (rateW * back * (1 - p.feePpm / 1e6) - 1) * 10_000;
+      if (Number.isFinite(edgeBp) && edgeBp > minEdgeBp) {
+        rows.push({ from: q.from, to: q.to, exit: p, edgeBp: +edgeBp.toFixed(2), rateW, capInRaw, poolSizeTo: q.poolSizeTo, decFrom: q.decFrom, decTo: q.decTo });
+      }
+    }
+  }
+  return rows.sort((a, b) => b.edgeBp - a.edgeBp);
+}
+
+/**
+ * A WOOFi -> DEX round trip on a Morpho flash loan (path A, no contract change):
+ *   step 0  STEP_ROUTER_CALL on WooRouterV2: swap(from, to, amountIn, 0, executor, executor). amountIn is exactly the
+ *           flash-borrowed amount, which is exactly what the executor approves for this step (and resets after), so the
+ *           approval and the router's pull always match. minToAmount 0: the executor's profit floor is the guard.
+ *   step 1  the exit pool, to -> from, consuming whatever step 0 delivered.
+ * `executor` is the address that will run it (the virtual executor in a dry run): WOOFi pays it the output.
+ */
+export function woofiArbCall({ from, to, exitPool, amountIn, executor, morpho, minProfit = 1n, router = WOOFI.router }) {
+  const callData = IFACE.wooRouter.encodeFunctionData("swap", [from, to, amountIn, 0n, executor, executor]);
+  const steps = [
+    { kind: STEP_ROUTER, target: router, tokenIn: from, tokenOut: to, zeroForOne: false, sqrtPriceLimitX96: 0n, callData },
+    poolStep(exitPool, to, from),
+  ];
+  return { fn: "executeMorphoFlashArb", args: [morpho, from, amountIn, { minProfit, steps }], profitToken: from, borrowToken: from };
+}
+
+/**
+ * The startup budget check: APEX_MAX_DAILY_GAS_HYPE pays base fee AND bid, so when it is worth less than
+ * APEX_MAX_DAILY_PRIORITY_SPEND_USD the gas budget binds first and large bids can never go out. A warning string, or
+ * null (calibrated, or no HYPE price to judge by).
+ */
+export function budgetCalibrationWarning(config, hypeUsd) {
+  const px = Number(hypeUsd);
+  if (!Number.isFinite(px) || px <= 0) return null;
+  const gasUsd = Number(config.maxDailyGasHype) * px;
+  const prio = Number(config.maxDailyPrioritySpendUsd);
+  if (!(gasUsd < prio)) return null;
+  const need = Math.ceil((prio / px) * 100) / 100;
+  return `BUDGET_CALIBRATION: APEX_MAX_DAILY_GAS_HYPE=${config.maxDailyGasHype} is ~$${gasUsd.toFixed(2)}/day at HYPE $${px.toFixed(2)}, below APEX_MAX_DAILY_PRIORITY_SPEND_USD=$${prio}: ` +
+    `the gas budget (base fee + bid) binds first, so no more than ~$${gasUsd.toFixed(2)} of bids can go out per day. Raise APEX_MAX_DAILY_GAS_HYPE to >= ${need} to let the priority budget bind`;
 }
 
 export function poolStep(pool, tokenIn, tokenOut) {
@@ -773,6 +999,17 @@ export function createKeeper({
     totals: { executed: 0, reverted: 0, simulatedOpportunities: 0, wouldCaptureUsd: 0, capturedNetRaw: {} },
     morphoInit: null,           // what the Morpho scanner's init reported (or its error)
     lastTx: null,
+    // PR-M2
+    woofi: { ok: false, reason: "not verified yet", checkedAt: 0 },
+    woofiLast: null,            // the last per-block WOOFi probe (live or why not)
+    whitelistBase: [],          // the virtual executor's whitelist without WOOFi (rebuilt when WOOFi verifies later)
+    warnings: [],
+    hlIndexStart: null,         // first block of the HyperLend Borrow-log index (the cache's start_block)
+    hlChunk: null,              // the current adaptive eth_getLogs range
+    hlOkStreak: 0,
+    hlIndexContinue: false,     // behind the head after a run that made progress: the next run starts right away
+    hlIndexErrors: 0,
+    hlCacheNote: null,
   };
   const morpho = config.morpho && config.morphoScan
     ? createMorphoScanner({ rpc, indexRpc, morpho: config.morpho, config, markets: morphoMarkets, cachePath: morphoCachePath, now, getPools: () => state.pools })
@@ -819,6 +1056,51 @@ export function createKeeper({
     throw new Error(`eth_usingBigBlocks(${address}) returned ${errText(JSON.stringify(r), 60)}: refusing to arm`);
   }
 
+  /**
+   * WOOFi gate (fail closed, never throws, never affects the V3 / Algebra scans): verifyWoofi() (router code,
+   * router.wooPool() == the address book, pool not paused); with a deployed executor the router must also be on its
+   * whitelist; with the virtual executor the router is added to the virtual whitelist. A mismatch is final; anything
+   * else is re-checked at most once a minute by the scan.
+   */
+  async function checkWoofi() {
+    if (!config.woofiScan) {
+      state.woofi = { ok: false, disabled: true, reason: "APEX_WOOFI_SCAN=0", checkedAt: now() };
+      return state.woofi;
+    }
+    let v;
+    try {
+      v = await verifyWoofi(rpc);
+    } catch (err) {
+      v = { ok: false, retry: true, reason: `WOOFI_UNREADABLE: ${errText(err, 100)}` };
+    }
+    if (v.ok && state.exec && !state.exec.virtual) {
+      try {
+        const raw = await rpc.call("eth_call", [{ to: state.exec.address, data: iface.encodeFunctionData("whitelistedTarget", [WOOFI.router]) }, "latest"]);
+        if (!iface.decodeFunctionResult("whitelistedTarget", raw)[0]) {
+          v = { ok: false, retry: true, reason: "WOOFI_ROUTER_NOT_WHITELISTED on the executor (owner: setWhitelisted(router, true))" };
+        }
+      } catch (err) {
+        v = { ok: false, retry: true, reason: `WOOFI_WHITELIST_UNREADABLE: ${errText(err, 100)}` };
+      }
+    }
+    state.woofi = { ...v, checkedAt: now() };
+    if (v.ok && state.exec?.virtual) setVirtualExecutor();
+    return state.woofi;
+  }
+
+  async function recheckWoofi() {
+    const w = state.woofi;
+    if (!config.woofiScan || w?.ok || w?.mismatch || w?.disabled || !state.exec) return;
+    if (now() - (w?.checkedAt || 0) < 60_000) return;
+    await checkWoofi();
+  }
+
+  /** The virtual executor's state overrides over the verified whitelist (WOOFi's router only while it verifies). */
+  function setVirtualExecutor() {
+    const v = virtualExecutorOverrides(artifact, [...state.whitelistBase, ...(state.woofi?.ok ? [WOOFI.router] : [])]);
+    state.exec = { ...v, overrides: { ...v.overrides, ...(extraOverrides || {}) }, virtual: true };
+  }
+
   async function init() {
     const inspected = await mapConcurrent(poolsList, 6, (p) => inspectPool(rpc, p));
     await verifyHyperlendPool();
@@ -829,6 +1111,7 @@ export function createKeeper({
       state.decimals.set(p.token1, p.decimals1);
     }
     const whitelist = [HYPERLEND.pool, ...state.pools.map((p) => p.address), ...(config.morpho ? [config.morpho] : [])];
+    state.whitelistBase = whitelist;
 
     if (config.executor) {
       const code = await rpc.call("eth_getCode", [config.executor, "latest"]);
@@ -854,9 +1137,18 @@ export function createKeeper({
       }
     } else {
       if (config.liveArmed) throw new Error("LIVE_ARMED=1 requires APEX_EXECUTOR_ADDRESS");
-      const v = virtualExecutorOverrides(artifact, whitelist);
-      state.exec = { ...v, overrides: { ...v.overrides, ...(extraOverrides || {}) }, virtual: true };
+      setVirtualExecutor();
     }
+    await checkWoofi();
+    let m = {};
+    try {
+      m = (await mids()) || {};
+    } catch {
+      m = {};
+    }
+    const budget = budgetCalibrationWarning(config, m.HYPE);
+    state.warnings = budget ? [budget] : [];
+    for (const w of state.warnings) log(`[keeper] WARNING ${w}`);
     loadBorrowerCache();
     if (morpho) {
       try {
@@ -869,6 +1161,7 @@ export function createKeeper({
       pools: state.pools.length, rejected: state.rejectedPools, executor: state.exec.address, virtual: state.exec.virtual, armed: state.armed,
       morpho: config.morpho || null, morphoScanner: state.morphoInit, hyperlend: state.hyperlend, bigBlocks: state.bigBlocks,
       treasuryChecked: Boolean(config.executor && config.treasury),
+      woofi: state.woofi, warnings: state.warnings, borrowerIndex: { start: state.hlIndexStart, lastBlock: state.lastBlockIndexed, note: state.hlCacheNote },
     };
   }
 
@@ -887,7 +1180,12 @@ export function createKeeper({
         try {
           const p = iface.parseError(d);
           if (p?.name === "InsufficientProfit") return { ok: true, profit: BigInt(p.args[0]) };
-          if (!p && d.startsWith("0x08c379a0")) return { ok: false, reason: `REVERT: ${ERROR_STRING.parseError(d).args[0]}`.slice(0, 120) };
+          // ethers v6 parses the built-in Error(string) itself (p.name === "Error"): keep its message, e.g. Morpho's
+          // "transferFrom reverted" (the route cannot repay) or "position is healthy" (the Morpho sizer aborts on it)
+          if (p?.name === "Error" || (!p && d.startsWith("0x08c379a0"))) {
+            return { ok: false, reason: `REVERT: ${p ? p.args[0] : ERROR_STRING.parseError(d).args[0]}`.slice(0, 120) };
+          }
+          if (p?.name === "Panic") return { ok: false, reason: `PANIC: 0x${BigInt(p.args[0]).toString(16)}` };
           return { ok: false, reason: p ? p.name : d.slice(0, 10) };
         } catch {
           return { ok: false, reason: d.slice(0, 10) };
@@ -1249,38 +1547,119 @@ export function createKeeper({
 
   const byNetDesc = (a, b) => (b.row.netUsd ?? -Infinity) - (a.row.netUsd ?? -Infinity);
 
-  // ---- arbitrage ----------------------------------------------------------------------------------------------
+  // ---- per-block reads ----------------------------------------------------------------------------------------
+  /** The WOOFi probes of one block: paused(), poolSize(token) of every probed token, querySwap of every priced direction. */
+  function woofiProbePlan(px) {
+    const tokens = [...new Set(WOOFI_PAIRS.flat())].map((s) => TOKENS[s].address.toLowerCase());
+    const reqs = [ethCall(WOOFI.pool, IFACE.wooPool, "paused"), ...tokens.map((t) => ethCall(WOOFI.pool, IFACE.wooPool, "poolSize", [t]))];
+    const quotes = [];
+    for (const [a, b] of WOOFI_PAIRS) {
+      for (const [f, t] of [[a, b], [b, a]]) {
+        const from = TOKENS[f].address.toLowerCase();
+        const to = TOKENS[t].address.toLowerCase();
+        const u = px(from);
+        if (!u) continue;                                          // unpriced: no probe size, no WOOFi leg from it
+        const decFrom = state.decimals.get(from) ?? TOKENS[f].decimals;
+        const decTo = state.decimals.get(to) ?? TOKENS[t].decimals;
+        const inRaw = usdToRaw(WOOFI_PROBE_USD, decFrom, u.usd);
+        if (inRaw <= 0n) continue;
+        quotes.push({ from, to, inRaw, decFrom, decTo });
+        reqs.push(ethCall(WOOFI.router, IFACE.wooRouter, "querySwap", [from, to, inRaw]));
+      }
+    }
+    return { reqs, tokens, quotes };
+  }
+
+  /** Decoded WOOFi probes. Fail closed: paused (or unreadable) -> not live this block; unreadable poolSize -> no quote. */
+  function decodeWoofiProbe(plan, res) {
+    const paused = decodeResult(IFACE.wooPool, "paused", res[0])?.[0];
+    if (paused !== false) return { live: false, reason: paused === true ? "WOOFI_PAUSED (this block)" : "WOOFI_PAUSED_UNREADABLE (this block)", quotes: [] };
+    const size = new Map();
+    plan.tokens.forEach((t, i) => {
+      const v = decodeResult(IFACE.wooPool, "poolSize", res[1 + i])?.[0];
+      size.set(t, v == null ? null : BigInt(v));
+    });
+    const quotes = plan.quotes.map((q, j) => {
+      const out = decodeResult(IFACE.wooRouter, "querySwap", res[1 + plan.tokens.length + j])?.[0];
+      return { ...q, outRaw: out == null ? null : BigInt(out), poolSizeTo: size.get(q.to) ?? null };
+    });
+    const usable = quotes.filter((q) => q.outRaw != null && q.outRaw > 0n && q.poolSizeTo != null && q.poolSizeTo > 0n);
+    return {
+      live: true, quotes: usable, unusable: quotes.length - usable.length,
+      poolSize: Object.fromEntries(plan.tokens.map((t) => [tokenMeta(t)?.sym || t, size.get(t) == null ? null : size.get(t).toString()])),
+    };
+  }
+
   /**
-   * 2-hop spreads first (the top 3, priced concurrently), then 3-hop WHYPE triangles (the top 2, concurrently). The
-   * best EXECUTABLE candidate of a stage is sent; an unprofitable best-priced row never stops the search. With nothing
-   * executable, the best-priced row across both stages is reported (telemetry) and nothing is sent.
+   * One Multicall3 pass per block: slot0 / globalState and liquidity() of every pool, plus the WOOFi probes while WOOFi
+   * is verified. Prices decode word by word (7- and 6-word slot0 alike); Algebra's dynamic fee is refreshed from
+   * globalState's third word. Returns { sqrtBy, liqBy, tickBy, woofi }.
    */
-  async function scanArb(gctx, px) {
-    const results = await readManyMulticall(rpc, priceRequests(state.pools), { chunkSize: config.multicallChunk ?? 200 });
+  async function readPoolPrices(px = () => null) {
+    const pools = state.pools;
+    const n = pools.length;
+    const reqs = [...priceRequests(pools), ...liquidityRequests(pools)];
+    const plan = config.woofiScan && state.woofi?.ok ? woofiProbePlan(px) : null;
+    if (plan) reqs.push(...plan.reqs);
+    const res = reqs.length ? await readManyMulticall(rpc, reqs, { chunkSize: config.multicallChunk ?? 200 }) : [];
     const sqrtBy = new Map();
-    state.pools.forEach((p, i) => {
-      sqrtBy.set(p.address.toLowerCase(), decodeSqrtPrice(p, results[i]));
+    const liqBy = new Map();
+    const tickBy = new Map();
+    pools.forEach((p, i) => {
+      const a = p.address.toLowerCase();
+      const head = decodePoolHead(res[i]);
+      sqrtBy.set(a, head?.sqrtPriceX96 ?? 0n);
+      if (head?.tick != null) tickBy.set(a, head.tick);
+      liqBy.set(a, decodeLiquidity(res[n + i]));
       if (p.isAlgebra) {
-        const g = decodeResult(IFACE.pool, "globalState", results[i]);
-        if (g) p.feePpm = Number(g[2]);                           // Algebra fees are dynamic: read lastFee each scan
+        const fee = abiWord(res[i]?.ok ? res[i].result : null, 2);
+        if (fee != null && fee < 65_536n) p.feePpm = Number(fee);     // Algebra fees are dynamic: lastFee each scan
       }
     });
+    const woofi = plan
+      ? decodeWoofiProbe(plan, res.slice(2 * n))
+      : { live: false, reason: state.woofi?.reason || "WOOFI_OFF", quotes: [] };
+    state.woofiLast = { live: woofi.live, reason: woofi.reason ?? null, quotes: woofi.quotes.length, unusable: woofi.unusable ?? 0, poolSize: woofi.poolSize ?? null };
+    return { sqrtBy, liqBy, tickBy, woofi };
+  }
+
+  // ---- arbitrage ----------------------------------------------------------------------------------------------
+  /**
+   * Stage 1, 2-leg routes: the top 3 V3 / Algebra spreads (pool flash swap) and the top 2 WOOFi round trips (Morpho
+   * flash), all concurrently. Stage 2: the top 4 distinct 3-hop cycles rooted in WHYPE / USDC / USD₮0 (Morpho flash).
+   * Every route is sized continuously (sizeArbBySimulation, 2 round trips) and its sized calls are costed by chooseBest.
+   * The best EXECUTABLE candidate of a stage is sent; an unprofitable best-priced row never stops the search. With
+   * nothing executable, the best-priced row across both stages is reported (telemetry) and nothing is sent.
+   */
+  async function scanArb(gctx, px) {
+    await recheckWoofi();
+    const read = await readPoolPrices(px);
+    const { sqrtBy, liqBy } = read;
+    const depthBy = new Map();
+    for (const p of state.pools) {
+      const a = p.address.toLowerCase();
+      const d = poolDepthUsd(p, sqrtBy.get(a), liqBy.get(a), px);
+      if (Number.isFinite(d) && d > 0) depthBy.set(a, d);
+    }
+    const depthOf = (p) => depthBy.get(p.address.toLowerCase()) ?? null;
+    const sym = (a) => tokenMeta(a)?.sym || String(a).slice(0, 8);
     const { candidates, all } = findSpreads(state.pools, sqrtBy, config.minEdgeBp);
     const label = (r) => `${tokenMeta(r.lo.token0)?.sym || "?"}/${tokenMeta(r.lo.token1)?.sym || "?"}`;
     const pairSpreads = all.map((r) => ({ pair: label(r), buy: r.lo.label, sell: r.hi.label, spreadBp: r.spreadBp, feeBp: r.feeBp, executableNow: r.executableNow }));
+    const woofi = { live: read.woofi.live, reason: read.woofi.reason ?? null, quotes: read.woofi.quotes.length, routes: 0 };
     const considered = [];
     const seen = [];
 
     const view = (e) => {
       const b = e.row;
-      const base = e.kind === "V3_FLASH_ARB"
-        ? { kind: e.kind, pair: e.pair, buy: e.buy, sell: e.sell }
-        : { kind: e.kind, route: e.route, midEdgeBp: e.midEdgeBp };
+      const base = e.kind === "TRIANGLE_MORPHO_FLASH"
+        ? { kind: e.kind, route: e.route, root: e.root, midEdgeBp: e.midEdgeBp }
+        : { kind: e.kind, pair: e.pair, buy: e.buy, sell: e.sell, midEdgeBp: e.midEdgeBp };
       return {
         ...base, size: b.label, profitUsd: +b.profitUsd.toFixed(4), gasCostUsd: b.gasCostUsd == null ? null : +b.gasCostUsd.toFixed(5),
         netUsd: b.netUsd == null ? null : +b.netUsd.toFixed(4), gas: b.gasUnits.toString(), gasEstimated: b.gasEstimated,
         fits: b.fits, floorOk: b.floorOk, bid: bidView(b), executable: b.executable, notExecutable: b.notExecutable, tried: e.tried,
-        considered: considered.slice(0, 8),
+        sizing: e.sizing ?? null, considered: considered.slice(0, 8),
       };
     };
     const settle = async (evals) => {
@@ -1293,31 +1672,74 @@ export function createKeeper({
       if (!win) return null;
       win.row = win.exec;
       countOpportunity(win.row);
-      return { pairSpreads, opportunity: view(win), execution: await maybeExecute(win.row, gctx) };
+      return { pairSpreads, woofi, opportunity: view(win), execution: await maybeExecute(win.row, gctx) };
     };
 
-    // stage 1: 2-hop spreads
-    const twoHop = await Promise.all(candidates.slice(0, 3).map(async (cand) => {
+    const minUsd = config.arbMinUsd ?? 25;
+    const maxUsdAll = config.arbMaxUsd ?? 250_000;
+    const usdLabel = (u) => `$${u >= 100 ? Math.round(u) : u.toFixed(2)}`;
+    /** Size one route (analytical seed + 2 rounds), then cost its sized calls (gas, bid, floor, minProfit gates). */
+    const sizeAndCost = async (build, edgeBp, depths, maxUsd = maxUsdAll) => {
+      const s = await sizeArbBySimulation({
+        build, simulate: (c) => simulate(c.fn, withMinProfit(c, MAX)), x0Usd: analyticSeedUsd(edgeBp, depths, { minUsd, maxUsd }),
+        minUsd, maxUsd, concurrency: config.simConcurrency ?? 8,
+      });
+      const { bestExecutable, bestPriced, tried } = await chooseBest(s.calls, gctx, px);
+      return { bestExecutable, bestPriced, tried, sizing: sizingView(s) };
+    };
+
+    // stage 1: 2-leg routes. V3 / Algebra spreads: borrow token0 from the cheap pool, sell it on the dear one.
+    const twoHop = candidates.slice(0, 3).map(async (cand) => {
       const usd0 = px(cand.lo.token0);
       if (!usd0) return null;
-      const calls = config.arbSizesUsd.map((sz) => ({ label: `$${sz}`, ...v3ArbCall(cand, usdToRaw(sz, usd0.decimals, usd0.usd), 1n) }));
-      const { bestExecutable, bestPriced, tried } = await chooseBest(calls, gctx, px);
-      return { kind: "V3_FLASH_ARB", pair: label(cand), buy: cand.lo.label, sell: cand.hi.label, row: bestPriced, exec: bestExecutable, tried };
-    }));
-    const won2 = await settle(twoHop);
+      const build = (usd) => {
+        const raw = usdToRaw(usd, usd0.decimals, usd0.usd);
+        return raw > 0n ? { label: usdLabel(usd), ...v3ArbCall(cand, raw, 1n) } : null;
+      };
+      const edge = cand.spreadBp - cand.feeBp;
+      const r = await sizeAndCost(build, edge, [depthOf(cand.lo), depthOf(cand.hi)]);
+      return { kind: "V3_FLASH_ARB", pair: label(cand), buy: cand.lo.label, sell: cand.hi.label, midEdgeBp: +edge.toFixed(2), row: r.bestPriced, exec: r.bestExecutable, tried: r.tried, sizing: r.sizing };
+    });
+    // WOOFi round trips: Morpho flash `from` -> WOOFi (STEP_ROUTER_CALL) -> the exit pool back to `from`
+    const woofiRows = config.morpho && read.woofi.live ? findWoofiArbs(state.pools, sqrtBy, read.woofi.quotes, config.minEdgeBp).slice(0, WOOFI_ROUTES_TESTED) : [];
+    woofi.routes = woofiRows.length;
+    const woofiEvals = woofiRows.map(async (row) => {
+      const usdF = px(row.from);
+      if (!usdF) return null;
+      const capUsd = rawToUsd(row.capInRaw, usdF.decimals, usdF.usd);
+      const maxUsd = Math.min(maxUsdAll, capUsd);
+      if (!(maxUsd >= minUsd)) return null;                           // 50 % of WOOFi's poolSize is below the smallest size
+      const build = (usd) => {
+        let raw = usdToRaw(usd, usdF.decimals, usdF.usd);
+        if (raw > row.capInRaw) raw = row.capInRaw;                    // never more than 50 % of poolSize(to)
+        return raw > 0n
+          ? { label: usdLabel(usd), ...woofiArbCall({ from: row.from, to: row.to, exitPool: row.exit, amountIn: raw, executor: state.exec.address, morpho: config.morpho }) }
+          : null;
+      };
+      // WOOFi's sPMM quotes are anchored to its oracle with a small, linear impact: the seed counts the exit pool's
+      // depth only, and the 50 % poolSize cap (maxUsd) bounds the size
+      const r = await sizeAndCost(build, row.edgeBp, [depthOf(row.exit)], maxUsd);
+      return { kind: "WOOFI_MORPHO_FLASH", pair: `${sym(row.from)}>${sym(row.to)}`, buy: "woofi", sell: row.exit.label, midEdgeBp: row.edgeBp, row: r.bestPriced, exec: r.bestExecutable, tried: r.tried, sizing: r.sizing };
+    });
+    const won2 = await settle(await Promise.all([...twoHop, ...woofiEvals]));
     if (won2) return won2;
 
-    // stage 2: triangular cycles through WHYPE, funded by a Morpho flash loan (0 fee): one atomic multi-step plan
-    const W = TOKENS.WHYPE.address;
-    const usdW = px(W);
-    if (config.morpho && usdW) {
-      const tri = await Promise.all(findCycles(state.pools, sqrtBy, W, config.minEdgeBp).slice(0, 2).map(async (cyc) => {
+    // stage 2: 3-hop cycles rooted in WHYPE / USDC / USD₮0, funded by a Morpho flash loan (0 fee) of the root token
+    if (config.morpho) {
+      const cycles = findCycles(state.pools, sqrtBy, CYCLE_HUBS, config.minEdgeBp, { depthByAddr: depthBy }).slice(0, CYCLES_TESTED);
+      const tri = await Promise.all(cycles.map(async (cyc) => {
+        const usdR = px(cyc.root);
+        if (!usdR) return null;
         const steps = cyc.legs.map((l) => poolStep(l.pool, l.from, l.to));
-        const calls = config.arbSizesUsd.map((sz) => ({
-          label: `$${sz}`, fn: "executeMorphoFlashArb", args: [config.morpho, W, usdToRaw(sz, usdW.decimals, usdW.usd), { minProfit: 1n, steps }], profitToken: W,
-        }));
-        const { bestExecutable, bestPriced, tried } = await chooseBest(calls, gctx, px);
-        return { kind: "TRIANGLE_MORPHO_FLASH", route: cyc.legs.map((l) => l.pool.label).join(">"), midEdgeBp: cyc.edgeBp, row: bestPriced, exec: bestExecutable, tried };
+        const build = (usd) => {
+          const raw = usdToRaw(usd, usdR.decimals, usdR.usd);
+          return raw > 0n ? { label: usdLabel(usd), fn: "executeMorphoFlashArb", args: [config.morpho, cyc.root, raw, { minProfit: 1n, steps }], profitToken: cyc.root } : null;
+        };
+        const r = await sizeAndCost(build, cyc.edgeBp, cyc.legs.map((l) => depthOf(l.pool)));
+        return {
+          kind: "TRIANGLE_MORPHO_FLASH", route: cyc.legs.map((l) => l.pool.label).join(">"), root: sym(cyc.root), midEdgeBp: cyc.edgeBp,
+          row: r.bestPriced, exec: r.bestExecutable, tried: r.tried, sizing: r.sizing,
+        };
       }));
       const won3 = await settle(tri);
       if (won3) return won3;
@@ -1325,19 +1747,48 @@ export function createKeeper({
 
     // nothing executable: report the best-priced row (telemetry), send nothing
     const top = [...seen].sort(byNetDesc)[0];
-    if (!top) return { pairSpreads, opportunity: null, execution: null };
+    if (!top) return { pairSpreads, woofi, opportunity: null, execution: null };
     countOpportunity(top.row);
-    return { pairSpreads, opportunity: view(top), execution: notExecutedView(top.row) };
+    return { pairSpreads, woofi, opportunity: view(top), execution: notExecutedView(top.row) };
   }
 
   // ---- liquidations -------------------------------------------------------------------------------------------
+  // The Borrow-log index (PR-M2). Cursor state: lastBlockIndexed (0 = not started), hlIndexStart (its first block),
+  // hlChunk (the adaptive range). Transitions:
+  //   fresh / legacy cache --first run--> cursor = start - 1 (start = APEX_HYPERLEND_START_BLOCK through the index RPC;
+  //     head - APEX_INDEX_BACKFILL_BLOCKS on the scan RPC alone, which cannot serve the whole history)
+  //   eth_getLogs ok --> cursor = to, borrowers merged into the LIVE list, range doubles after 4 clean ranges
+  //   eth_getLogs error (or a non-list answer) --> range halves (down to APEX_LOG_CHUNK_BLOCKS); at the floor the run ends
+  //   run ends behind the head after progress (index RPC) --> the next run starts on the next scan, not a minute later
+  //   crash / restart --> resumes from the persisted cursor (saved atomically every few ranges and at the end of a run)
+  const hlMaxChunk = () => Math.max(10, Number(config.hyperlendLogChunkBlocks ?? 200_000));
+  const hlMinChunk = () => Math.max(10, Math.min(Number(config.logChunkBlocks ?? 500), hlMaxChunk()));
+  const hlStartBlock = () => Number(config.hyperlendStartBlock ?? HYPERLEND_START_BLOCK);
+  const ADDRESS_RE = /^0x[0-9a-f]{40}$/;
+
   function loadBorrowerCache() {
+    let raw;
     try {
-      const raw = JSON.parse(fs.readFileSync(borrowerCachePath, "utf-8"));
-      state.borrowers = Array.isArray(raw.borrowers) ? [...new Set(raw.borrowers.map((b) => String(b).toLowerCase()))] : [];
-      state.lastBlockIndexed = Number(raw.last_block || 0);
+      raw = JSON.parse(fs.readFileSync(borrowerCachePath, "utf-8"));
     } catch {
       state.borrowers = [];
+      return;
+    }
+    const list = Array.isArray(raw?.borrowers) ? raw.borrowers.map((b) => String(b).toLowerCase()).filter((b) => ADDRESS_RE.test(b)) : [];
+    state.borrowers = [...new Set(list)];
+    const v2 = raw?.schema === HL_BORROWERS_SCHEMA && String(raw.pool || "").toLowerCase() === HYPERLEND.pool.toLowerCase()
+      && Number.isInteger(raw.start_block) && Number.isInteger(raw.last_block) && raw.last_block >= raw.start_block - 1;
+    // a cursor that began after the configured start (the scan-RPC-only backfill) is resumed only while there is no
+    // index RPC to backfill the rest; otherwise the full history is indexed once (the borrower list is kept either way)
+    if (v2 && (raw.start_block <= hlStartBlock() || !indexRpc)) {
+      state.lastBlockIndexed = raw.last_block;
+      state.hlIndexStart = raw.start_block;
+      state.hlChunk = Math.min(hlMaxChunk(), Math.max(hlMinChunk(), Number(raw.chunk) || hlMaxChunk()));
+      state.hlCacheNote = null;
+    } else {
+      state.lastBlockIndexed = 0;
+      state.hlIndexStart = null;
+      state.hlCacheNote = v2 ? "PARTIAL_HISTORY: re-indexing from the start block (borrowers kept)" : "LEGACY_CACHE: re-indexing from the start block (borrowers kept)";
     }
   }
 
@@ -1345,45 +1796,101 @@ export function createKeeper({
     try {
       fs.mkdirSync(path.dirname(borrowerCachePath), { recursive: true });
       const tmp = `${borrowerCachePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ borrowers: state.borrowers, last_block: state.lastBlockIndexed, updated_utc: new Date(now()).toISOString() }) + "\n");
-      fs.renameSync(tmp, borrowerCachePath);
+      fs.writeFileSync(tmp, JSON.stringify({
+        schema: HL_BORROWERS_SCHEMA, pool: HYPERLEND.pool, start_block: state.hlIndexStart, last_block: state.lastBlockIndexed,
+        chunk: state.hlChunk, borrowers: state.borrowers, updated_utc: new Date(now()).toISOString(),
+      }) + "\n");
+      fs.renameSync(tmp, borrowerCachePath);       // atomic: a crash leaves the previous cache, never half a file
     } catch {
       // cache is an optimisation
     }
   }
 
-  async function refreshBorrowers(headBlock) {
-    if (now() - state.lastIndexAt < config.indexEveryMs || !headBlock) return { indexed: false };
-    state.lastIndexAt = now();
-    let from = state.lastBlockIndexed ? state.lastBlockIndexed + 1 : Math.max(0, headBlock - config.indexBackfillBlocks);
-    const found = new Set();
-    let chunks = 0;
-    while (from <= headBlock && chunks < 20) {
-      const to = Math.min(headBlock, from + config.logChunkBlocks - 1);
-      try {
-        const logs = await rpc.call("eth_getLogs", [{ address: HYPERLEND.pool, fromBlock: ethers.toQuantity(from), toBlock: ethers.toQuantity(to), topics: [BORROW_TOPIC] }]);
-        for (const lg of logs || []) if (lg.topics?.[2]) found.add(("0x" + lg.topics[2].slice(26)).toLowerCase());
-        state.lastBlockIndexed = to;
-        from = to + 1;
-        chunks += 1;
-      } catch {
-        break;                                         // rate limited or range too wide: resume next round
-      }
-    }
-    // merged into the live list (never a stale copy written back): scans prune repaid borrowers while this runs, and a
-    // pruned borrower that borrowed again is in `found`
-    if (found.size) {
-      const known = new Set(state.borrowers);
-      const added = [...found].filter((b) => !known.has(b));
-      if (added.length) state.borrowers = [...state.borrowers, ...added];
-    }
-    saveBorrowerCache();
-    return { indexed: true, borrowers: state.borrowers.length, lastBlock: state.lastBlockIndexed };
+  /** Borrowers in `found` that the live list lacks are appended (never a stale copy written back: scans prune repaid
+   * borrowers while the index runs, and a pruned borrower that borrowed again is in `found`). Returns how many. */
+  function mergeBorrowers(found) {
+    if (!found.size) return 0;
+    const known = new Set(state.borrowers);
+    const added = [...found].filter((b) => !known.has(b));
+    if (added.length) state.borrowers = [...state.borrowers, ...added];
+    return added.length;
   }
 
-  /** Start the Borrow-log index in the background when it is due; a scan never waits for it. */
+  async function refreshBorrowers(headBlock) {
+    const continuing = Boolean(indexRpc && state.hlIndexContinue);
+    if (!headBlock || (!continuing && now() - state.lastIndexAt < config.indexEveryMs)) return { indexed: false };
+    state.lastIndexAt = now();
+    const logs = indexRpc || rpc;                        // the index endpoint: wide ranges never stall the scan RPC
+    const maxReqs = indexRpc ? HL_REQS_PER_RUN_INDEX : HL_REQS_PER_RUN_PRIMARY;
+    if (!state.lastBlockIndexed) {
+      const start = indexRpc ? hlStartBlock() : Math.max(hlStartBlock(), headBlock - config.indexBackfillBlocks);
+      state.hlIndexStart = start;
+      state.lastBlockIndexed = Math.max(0, start - 1);
+      state.hlCacheNote = null;
+    }
+    let chunk = Math.min(hlMaxChunk(), Math.max(hlMinChunk(), Number(state.hlChunk) || hlMaxChunk()));
+    let requests = 0;
+    let errors = 0;
+    let added = 0;
+    let sinceSave = 0;
+    let stoppedOnError = false;
+    let lastError = null;
+    const startCursor = state.lastBlockIndexed;
+    while (state.lastBlockIndexed < headBlock && requests < maxReqs) {
+      const from = state.lastBlockIndexed + 1;
+      const to = Math.min(headBlock, from + chunk - 1);
+      requests += 1;
+      let res;
+      try {
+        res = await logs.call("eth_getLogs", [{ address: HYPERLEND.pool, fromBlock: ethers.toQuantity(from), toBlock: ethers.toQuantity(to), topics: [BORROW_TOPIC] }]);
+        if (!Array.isArray(res)) throw new Error("eth_getLogs answered without a list");
+      } catch (err) {
+        errors += 1;
+        state.hlIndexErrors += 1;
+        state.hlOkStreak = 0;
+        lastError = errText(err, 120);
+        if (chunk <= hlMinChunk()) {
+          stoppedOnError = true;                        // the smallest range failed too (outage, rate limit): next round
+          break;
+        }
+        chunk = Math.max(hlMinChunk(), Math.floor(chunk / 2));
+        continue;
+      }
+      const found = new Set();
+      for (const lg of res) {
+        const t = String(lg?.topics?.[2] || "");
+        if (/^0x[0-9a-fA-F]{64}$/.test(t)) found.add(`0x${t.slice(26)}`.toLowerCase());   // onBehalfOf
+      }
+      const n = mergeBorrowers(found);
+      added += n;
+      state.lastBlockIndexed = to;
+      state.hlOkStreak += 1;
+      if (state.hlOkStreak >= 4 && chunk < hlMaxChunk()) {
+        chunk = Math.min(hlMaxChunk(), chunk * 2);
+        state.hlOkStreak = 0;
+      }
+      sinceSave += 1;
+      state.hlChunk = chunk;
+      if (n > 0 || sinceSave >= HL_SAVE_EVERY_CHUNKS) {
+        saveBorrowerCache();
+        sinceSave = 0;
+      }
+    }
+    state.hlChunk = chunk;
+    const behind = Math.max(0, headBlock - state.lastBlockIndexed);
+    state.hlIndexContinue = behind > 0 && !stoppedOnError && state.lastBlockIndexed > startCursor;
+    saveBorrowerCache();
+    return {
+      indexed: true, borrowers: state.borrowers.length, added, lastBlock: state.lastBlockIndexed, start: state.hlIndexStart,
+      requests, errors, chunk, behind, complete: behind === 0, via: indexRpc ? "indexRpc" : "rpc", lastError,
+    };
+  }
+
+  /** Start the Borrow-log index in the background when it is due (or right away while a backfill through the index RPC
+   * is still catching up); a scan never waits for it. */
   function kickBorrowerIndex(headBlock) {
-    if (state.borrowerIndexing || !headBlock || now() - state.lastIndexAt < config.indexEveryMs) return false;
+    const due = now() - state.lastIndexAt >= config.indexEveryMs || Boolean(indexRpc && state.hlIndexContinue);
+    if (state.borrowerIndexing || !headBlock || !due) return false;
     state.borrowerIndexing = refreshBorrowers(headBlock)
       .then((r) => (state.lastBorrowerIndex = r))
       .catch((err) => (state.lastBorrowerIndex = { indexed: false, error: errText(err, 120) }))
@@ -1545,7 +2052,10 @@ export function createKeeper({
     for (const debtRow of debts) {
       for (const colRow of cols) {
         const same = colRow.asset.toLowerCase() === debtRow.asset.toLowerCase();
-        const routes = same ? [[]] : findRoute(state.pools, colRow.asset, debtRow.asset);
+        // up to 3 hops through WHYPE / USDC / USD₮0 (e.g. kHYPE -> WHYPE -> USDC -> USD₮0), cheapest total fee first
+        const routes = same
+          ? [[]]
+          : findRoutesMulti(state.pools, colRow.asset, debtRow.asset, { maxHops: 3, limit: 3 }).map((legs) => legs.map((l) => poolStep(l.pool, l.from, l.to)));
         if (!routes.length) {
           reasons.push(`NO_ROUTE ${colRow.asset}->${debtRow.asset}`);
           continue;
@@ -1693,6 +2203,8 @@ export function createKeeper({
       morphoLiquidatableNow: mo.liquidatableNow ?? 0,
       morphoClosest: mo.closest ?? null,
       morphoOpportunity: mo.opportunity ?? null,
+      woofi: arb.woofi ?? null,
+      warnings: state.warnings,
     };
     appendEvent(event);
     writeStatus(event);
@@ -1734,7 +2246,13 @@ export function createKeeper({
         maxConsecutiveReverts: config.maxConsecutiveReverts, minOperatorHype: config.minOperatorHype, maxBlockAgeS: config.maxBlockAgeS, maxBlockLag: config.maxBlockLag,
       },
       hyperlend: state.hyperlend, bigBlocks: state.bigBlocks,
-      borrowerIndex: { running: Boolean(state.borrowerIndexing), last: state.lastBorrowerIndex, lastBlock: state.lastBlockIndexed },
+      borrowerIndex: {
+        running: Boolean(state.borrowerIndexing), last: state.lastBorrowerIndex, lastBlock: state.lastBlockIndexed, start: state.hlIndexStart,
+        chunk: state.hlChunk, errors: state.hlIndexErrors, via: indexRpc ? "indexRpc" : "rpc", note: state.hlCacheNote,
+      },
+      woofi: { check: state.woofi, lastProbe: state.woofiLast },
+      arbSizing: { minUsd: config.arbMinUsd, maxUsd: config.arbMaxUsd, bracket: ARB_BRACKET, golden: GOLDEN },
+      warnings: state.warnings,
     };
     try {
       fs.mkdirSync(stateDir, { recursive: true });
@@ -1749,6 +2267,7 @@ export function createKeeper({
   return {
     init, scanOnce, state, simulate, refreshBorrowers, kickBorrowerIndex, scanLiquidations, planLiquidation, chooseBest, maybeExecute,
     refreshTokenOracles, pricer, scanMorpho, scanArb, morpho, verifyHyperlendPool, checkBigBlocks, notExecutableReason,
+    readPoolPrices, checkWoofi, recheckWoofi, loadBorrowerCache,
   };
 }
 
