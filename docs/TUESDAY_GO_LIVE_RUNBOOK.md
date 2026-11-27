@@ -1,0 +1,132 @@
+# Tuesday 2026-12-01 Dual-Track Launch Runbook
+
+Operator handbook for launch day. Two independent tracks, one drill verifier. Nothing here arms capital by itself: every arming step is the owner's, typed by the owner, on the trading host.
+
+- Track 1: zero-capital flash-loan MEV on HyperEVM (`mev_bot/`, sealed by `mev_bot/launch_lock.json`), Tokyo VPS.
+- Track 2: funded Hyperliquid mainnet account (`apex/live/mainnet.py`), unified account, API (agent) wallet only.
+- The two tracks share no keys, no wallets and no state. A problem in one never needs the other stopped.
+
+Sources of truth: `mev_bot/README_DEPLOY.md`, `mev_bot/env.example`, `apex/live/oms_switches.py`, `apex/live/mainnet.py` (`DEFAULTS`, `HARD_CAP_USD`), `docs/GO_LIVE_READINESS_PLAYBOOK.md`, `AGENTS.md` (approval boundaries). If this page disagrees with the code, the code wins; fix this page.
+
+## 0. Gate: drills first (T-24h and T-0h)
+
+```powershell
+python -X specialize=0 -m apex.dr_drill_verifier --offline-sample --out state/dr_drill.json   # shape check of the verifier itself
+python -X specialize=0 -m apex.dr_drill_verifier --fixtures state/dr_fixtures.json --now-ms <utc ms> --out state/dr_drill.json
+python -X specialize=0 -m apex.ops_go_live --json
+python -X specialize=0 -m apex.security_audit --root .          # must read 7/7 PASS, 0 violations
+```
+
+`state/dr_fixtures.json` is written by the owner from the real configuration (numbers as strings, `observed_ms` inside the last 24 h, no keys, no secrets; addresses are masked in the output). Exit code `0` = all eight drills PASS; `2` = at least one FAIL, listed in `failed_drills`. A missing, stale or malformed fixture FAILS its drill. The sample run only proves the verifier works; it is not launch evidence.
+
+| Drill | Incident | PASS means |
+|---|---|---|
+| DR1 | Stolen MEV operator key | owner and treasury are not the operator; `pause()` halts; contract holds no idle profit; blast radius = hot-wallet gas only (<= $100) |
+| DR2 | Gas-revert storm | breaker <= 3 reverts, daily gas <= 0.5 HYPE, sending halts before the hot wallet drains, HALT file written |
+| DR3 | 25 % crash, PC off | `exch_stops` on at 10-50 % (20 % default); worst case <= 10 % drawdown; `DAY_STOP_ACROSS_GAP`, `TRANSFER_ADJUST`, `BAK_TRIP_STICKY` on |
+| DR4 | 5 % withdrawal | `TRANSFER_ADJUST` on, so no false 3 % day-stop flatten |
+| DR5 | Second machine running | unique `APEX_HOST_ID`; `FOREIGN_WATERMARK` and `FOREIGN_HALT_REDUCE` on; doubled legs reduce to target, nothing opens |
+| DR6 | Quotes pulled > 50 bp during FLATTEN | `FRESH_MID`, `EXIT_BAND` (0.5 % -> 2 % -> 5 %), `FLATTEN_WITHOUT_HYPE`, `PARTIAL_ACCOUNT_READ` on; flat inside 2 h |
+| DR7 | Funding flip at 3x-5x | `FUNDING_STOP_BY_LEVERAGE`, `CARRY_NET_CAPS`, `CANONICAL_SPOT_ONLY` on; bleed <= 2 % of equity |
+| DR8 | Plane isolation | APEX unified address differs from the Intafaced builder-fee address; no customer-order fields; audit 7/7 |
+
+Do not launch either track with a FAIL on a drill that covers it (Track 1: DR1, DR2. Track 2: DR3-DR7. Both: DR8).
+
+## Track 1: zero-capital flash-loan MEV (HyperEVM, Tokyo VPS)
+
+Worst case is gas. Atomic invariants revert any trade that does not profit; the owner and treasury are cold; the contract holds nothing between trades.
+
+1. **Wallets.** Choose cold `owner` and cold `treasury` addresses (keys never touch the server). Create a fresh hot deployer/operator wallet. Fund it with $50-$100 of HYPE on HyperEVM, no more (DR1 limit).
+2. **Activate HyperCore for the hot wallet.** Move a small amount of HYPE from HyperEVM to HyperCore. Deployment needs the one-time big-blocks switch, which is a HyperCore action.
+3. **Server.** Tokyo Ubuntu VPS plus a private HyperEVM RPC/WS. Then `bash mev_bot/setup_tokyo_vps.sh`. Copy `mev_bot/env.example` to `mev_bot/.env`, `chmod 600`, never commit it. Keep `APEX_DEPLOY_ARMED=0`, `APEX_MEV_LIVE_ARMED=0`, `APEX_EXECUTOR_ADDRESS` empty. Confirm the guardrails: `APEX_MAX_CONSECUTIVE_REVERTS=3`, `APEX_MAX_DAILY_GAS_HYPE=0.5`, `APEX_MAX_GAS_GWEI=2.0`.
+4. **Seal check.** `cd mev_bot && npm ci && npm run verify-lock` (launch lock V2, 15 files, expected bytecode SHA-256 `776128b7...2875642`). Any mismatch: stop. Do not edit or reseal without the owner and evidence.
+5. **Dry run.** `pm2 start hyperevm_ws_keeper.mjs --name apex-hyperevm-mev -- --poll-ms 1000`. It prices a virtual copy of the sealed contract and sends nothing; read `state/paper/mev_bot/keeper_status.json`. Run it clean for as long as the owner chooses, and run DR1 and DR2 against the real values, before step 6.
+6. **Deploy (owner go).** `APEX_DEPLOY_ARMED=1 npm run deploy:live`. This turns big blocks on, deploys (~4.0M gas, does not fit a 3M small block), turns big blocks off, then verifies the runtime bytecode and every role on chain.
+7. **Bytecode and roles.** Confirm the script's on-chain bytecode hash equals the sealed one, `owner` and `treasury` are the cold addresses, and `operator` is the hot wallet. If big blocks stayed on after a failed deploy, run `npm run big-blocks:off`.
+8. **Arm (owner go).** Add `APEX_EXECUTOR_ADDRESS` and `APEX_MEV_LIVE_ARMED=1` to `.env`, then `pm2 restart apex-hyperevm-mev`. The keeper refuses an executor whose on-chain bytecode differs from the sealed artifact.
+9. **Watch.** First hour: `pm2 logs apex-hyperevm-mev`, `keeper_status.json`, hot-wallet HYPE balance every 15 minutes.
+
+**Stop (any time):**
+- Instant: `touch state/paper/mev_bot/HALT` on the VPS. All sending stops. The breaker writes the same file on 3 reverts, a stuck transaction (30 s) or the 0.5 HYPE daily gas budget; deleting it is the owner's resume action. Do not resume after a trip without finding the cause.
+- On chain: from the cold owner wallet, `pause()` the executor. Use this on any suspicion that the operator key is exposed, then rotate the operator.
+- Stolen operator key: `pause()` first, then rotate. Exposure is the hot wallet's HYPE only.
+
+## Track 2: funded Hyperliquid mainnet account
+
+Pilot size is `$30,000` (`cap_usd` in `state/mainnet/config.json`; code ceiling `HARD_CAP_USD = $250,000`; stops default `max_dd 10 %`, `max_day 3 %`).
+
+### 2.1 Twenty-one switch sign-off
+
+All 21 switches in `apex/live/oms_switches.py` ship `False`. `oms_switches.py` is a protected file: the owner changes it (or approves the exact change), never an agent. Sign every row ON or OFF, with initials and date, before arming. "Drill" is the drill that fails if the switch stays off.
+
+| # | Switch | Guards against | Drill | Launch sign-off |
+|---|---|---|---|---|
+| 1 | `FRESH_MID` | order priced from a ~2 min old mid | DR6 | ON |
+| 2 | `EXIT_BAND` | FLATTEN fills nothing when MMs pull quotes | DR6 | ON |
+| 3 | `FUNDING_STOP_BY_LEVERAGE` | funding bleed at 3x-5x carry | DR7 | ON |
+| 4 | `TRANSFER_ADJUST` | withdrawal read as loss; deposit masking loss | DR3, DR4 | ON |
+| 5 | `FOREIGN_WATERMARK` | foreign fills unseen after >6 h PC outage | DR5 | ON |
+| 6 | `MARGIN_INCLUDE_ORDER` | margin ceiling ignoring the order's own margin | n/a | owner call |
+| 7 | `SUBMIN_VENUE_SKIP` | sub-$10 rounded order counted as failure | n/a | owner call |
+| 8 | `FOREIGN_HALT_REDUCE` | HALT freezing a doubled book | DR5 | ON |
+| 9 | `STAGGER_FULL_PASS` | two hosts passing in the same minute | n/a | owner call |
+| 10 | `OWNED_RETRY` | late testnet fills marking a pass unsnapshotted | n/a | testnet only |
+| 11 | `PRUNE_ACCOUNTED_FILLS` | `owned.json` growth | n/a | owner call |
+| 12 | `TESTNET_HALT_PER_ORDER` | testnet HALT not checked per order | n/a | testnet only |
+| 13 | `CYCLE_ID_SUFFIX` | second pass in an hour reusing cloids | n/a | owner call |
+| 14 | `TURNOVER_ALLOW_EXITS` | turnover hold blocking due exits | n/a | owner call |
+| 15 | `FLATTEN_WITHOUT_HYPE` | FLATTEN blocked when HYPE is missing from mids | DR6 | ON |
+| 16 | `BAK_TRIP_STICKY` | a trip surviving only in `risk.json.bak` lost | DR3 | ON |
+| 17 | `DAY_STOP_ACROSS_GAP` | overnight PC-off loss never judged (needs #4) | DR3 | ON |
+| 18 | `CARRY_NET_CAPS` | uncapped carry net dollar / alt exposure | DR7 | ON |
+| 19 | `STEPPED_REENTRY` | flat book stuck under turnover cap | n/a | owner call |
+| 20 | `CANONICAL_SPOT_ONLY` | depegged non-canonical spot pairs | DR7 | ON |
+| 21 | `PARTIAL_ACCOUNT_READ` | one failed side read blocking FLATTEN | DR6 | ON |
+
+Rows marked ON are what the drills require; the rest are the owner's reviewed call (`docs/OMS_REVIEW_2026-11-20.md`, `docs/DST_FINDINGS_2026-11-20.md`). `exch_stops` (config.json, JSON `true`; 20 % reduce-only stops resting on the exchange) is also required for DR3 and is set by the owner in Go live.
+
+### 2.2 Pre-arm checklist
+
+1. **Testnet soak.** The twin runs 24 h with no failed orders; the `testnet` readiness item turns green by itself after a clean hourly pass with none in the last 24 h. No green, no arming.
+2. **Windows clock sync.** Settings, Time and language, Sync now (or `w32tm /resync`). The `clock` readiness item must agree with Hyperliquid's; skew corrupts the foreign-fill watermark and the day stop.
+3. **Wallet and agent.** On `app.hyperliquid.xyz`: unified account, then More, API, generate an API wallet and approve it. The API wallet can place and cancel only; never put the main wallet key anywhere. Exactly one approved agent.
+4. **Launcher.** Copy `scripts/mainnet_run.ps1.template` to `state/mainnet/run.ps1`; set `HL_MAINNET_ADDRESS` and `HL_MAINNET_AGENT_KEY` (agent key only). The file stays on this PC, never in git. Keep the window open: closing it stops the loop (positions stay; exchange stops keep resting).
+5. **Config.** In Control Center, Go live: both addresses, `cap_usd = 30000`, `exch_stops` on. Never raise past the owner-approved cap.
+6. **Fresh dry run (< 24 h).** `python -m apex.live.mainnet --dry-run`, or Dry run in Go live. It simulates and sends nothing. The `dry_run` item goes red after 24 h; repeat it.
+7. **Readiness all green.** `python -m apex.live.mainnet --check` and `python -m apex.ops_go_live --json`: gate 10 stays `WARN` until the owner signs.
+8. **DR gate.** Section 0, all eight PASS.
+9. **Arm (owner types it).** In the app: `ARM MAINNET $30,000`. `state/mainnet/ARMED` records who and when. Then `APEX Mainnet.bat` (`python -m apex.live.mainnet --loop`).
+10. **First 24 h.** Watch the first full pass, confirm exchange stops are resting for every position, confirm `HALT` and `FLATTEN` are clear and `risk.json` is untripped.
+
+### 2.3 Capital scaling (owner approves each step)
+
+Proposed ladder; each step needs the owner's explicit approval naming the new `cap_usd`. Nothing above `$250,000`.
+
+| Step | `cap_usd` | Earn it with |
+|---|---|---|
+| Pilot | $30,000 | everything above |
+| Tier 2 | $60,000 | 7 clean days: no HALT/FLATTEN trip, ledger verifies, live fills within the TCA tolerance of paper, exchange stops reconciled |
+| Tier 3 | $100,000 | 14 more clean days, DR1-DR8 re-run and PASS on the new numbers, a rehearsed FLATTEN |
+| Tier 4 | up to $250,000 | owner decision with the multi-venue and counterparty plan (`docs/GO_LIVE_READINESS_PLAYBOOK.md`) |
+
+Before each step: re-run the drills with the new equity, take a fresh dry run, and type the new arm phrase (`ARM MAINNET $<new cap>`). Do not raise the cap during a trip, a HALT or a stale clock.
+
+### 2.4 Emergency procedures
+
+| Situation | Action | Effect |
+|---|---|---|
+| Anything looks wrong | Control Center HALT, or create `state/mainnet/HALT` | No new openings. Reductions and exchange stops are never blocked; resting stops stay as they are |
+| Get flat now | Control Center FLATTEN, or create `state/mainnet/book/FLATTEN` | Closes everything reduce-only and holds it flat. With `EXIT_BAND` on, the close band widens 0.5 % -> 2 % -> 5 % when less than half fills in 15 minutes |
+| Loop window closed or PC off | Nothing to do for safety: resting stops cap the loss. Restart `APEX Mainnet.bat` | On reconnect the gap loss is judged against the 3 % day stop |
+| Suspected second host | HALT on both; keep only one `APEX_HOST_ID`; foreign-fill reduce brings the book to target | Doubled legs reduced, nothing opened |
+| Withdrawal made | Do it normally; with `TRANSFER_ADJUST` on it is not a loss | No false day-stop flatten |
+| Suspected API-wallet leak | HALT, then FLATTEN, then revoke the agent on `app.hyperliquid.xyz` and approve a new one | The agent could only trade; funds cannot be moved by it |
+| Tripped stop | Do not clear it to resume. Find the cause, then the owner decides | Trips are sticky, including a trip found only in `risk.json.bak` |
+
+HALT and FLATTEN are file flags the owner can create by hand even if the app is down. Never delete `HALT` or a trip to "see if it works".
+
+## After the launch
+
+- T+24h: ledger verifies (`state/ledger`), exec meter and TCA read, drills re-run against the live configuration.
+- Record the day in `docs/AGENT_HANDOFF.md`: switches signed, cap, dry-run time, DR result, any trips. No keys, no full logs.
+- Anything this page got wrong: fix the page in the same PR as the fix.
