@@ -1,0 +1,16 @@
+{
+  "name": "apex-pga-gas-optimizer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "APEX Wave 18-C: read-only multi-chain PGA gas-auction Nash-equilibrium tip calibrator and multi-RPC head-race monitor (advisory only, ships disarmed, zero dependencies)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:pga": "node pga_runner.mjs --poll-ms 1000",
+    "watch:pga:once": "node pga_runner.mjs --once",
+    "sample": "node pga_runner.mjs --sample",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}
