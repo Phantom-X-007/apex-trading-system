@@ -385,12 +385,21 @@ describe("the bid inside the keeper", () => {
     const effPrice = gwei(0.1) + gwei(1000);
     const provider = {
       getTransactionCount: async () => 7,
+      getBalance: async () => 10n * E18,                                         // v2.2: the operator HYPE floor is checked
       broadcastTransaction: async (raw) => { sent = ethers.Transaction.from(raw); },
       getTransaction: async () => ({}),
       waitForTransaction: async () => ({ status: 0, gasUsed: 400_000n, gasPrice: effPrice, logs: [] }),
     };
     const signer = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
-    const k = createKeeper({ rpc: { batch: async () => [], call: async () => { throw new Error("offline"); } }, config, artifact: art, signer, provider, mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json") });
+    // v2.2: the send path reads a fresh head and re-simulates at "latest" right before signing (the profit is still there)
+    const sim = simRpc(art, { profitByAmount: (amt) => amt });
+    const rpc = {
+      batch: async () => [],
+      call: async (method, params) => (method === "eth_getBlockByNumber"
+        ? { number: "0x10", timestamp: ethers.toQuantity(Math.floor(Date.now() / 1000)), baseFeePerGas: ethers.toQuantity(gwei(0.1)), gasLimit: "0x2dc6c0" }
+        : sim.call(method, params)),
+    };
+    const k = createKeeper({ rpc, config, artifact: art, signer, provider, mids: async () => ({}), stateDir: dir, borrowerCachePath: path.join(dir, "b.json") });
     k.state.exec = { address: ethers.Wallet.createRandom().address, from: signer.address, overrides: null, virtual: false };
     k.state.armed = true;
     const best = {
