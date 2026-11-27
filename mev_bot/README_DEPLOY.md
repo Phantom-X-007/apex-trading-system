@@ -74,16 +74,22 @@ makes money in a transaction or reverts it.
 A separate process that liquidates Felix (feUSD, a Liquity V2 fork) troves straight from its own EOA with
 `TroveManager.batchLiquidateTroves(uint256[])`: no flash loan, no collateral and no contract (the sealed executor is
 not used). It reads every trove id from the TroveManager's id array, so zombie troves (status 4, left below
-`MIN_DEBT` by a redemption, hidden by frontends) are found too. The reward per trove is the gas compensation plus
-0.5 % of the collateral; a batch is sent only if that minus the worst-case gas clears `APEX_FELIX_MIN_PROFIT_USD` and
-its gas fits the 2,500,000 small-block cap.
+`MIN_DEBT` by a redemption, hidden by frontends) are found too. Trove state comes from `getLatestTroveData`, the price
+only from a healthy `fetchPrice()`. Felix pays no ETH gas compensation (`ETH_GAS_COMPENSATION = 0`), so the reward is
+the 0.5 % collateral compensation; every batch is priced by a Multicall3 probe of what the chain actually pays, and is
+sent only if that minus the worst-case gas clears `APEX_FELIX_MIN_PROFIT_USD` and its gas fits the 2,500,000
+small-block cap.
 
 1. **Address book.** It ships with the HYPE / UBTC / kHYPE branches and **no addresses**: every branch is skipped until
-   you set `APEX_FELIX_TROVE_MANAGERS` to addresses you verified on chain. Check `APEX_FELIX_GAS_COMP_WEI` and
-   `APEX_FELIX_MIN_DEBT_FEUSD` against the deployed contracts at the same time.
+   you set `APEX_FELIX_TROVE_MANAGERS` to addresses you verified on chain (and `APEX_FELIX_MIN_DEBT_FEUSD`).
 2. **Dry run.** `npm run watch:felix` (or `pm2 start felix_cdp_keeper.mjs --name apex-felix -- --poll-ms 1000`) with
-   `APEX_FELIX_LIVE_ARMED=0`: it simulates and gas-estimates every profitable batch and writes
+   `APEX_FELIX_LIVE_ARMED=0`: it simulates, gas-estimates and probes every profitable batch and writes
    `state/paper/mev_bot/felix_keeper_status.json` and `felix_events.jsonl`. Nothing is signed.
-3. **Arm.** Fund a separate fresh hot wallet (`APEX_FELIX_KEEPER_KEY`, at least `APEX_FELIX_MIN_OPERATOR_HYPE`),
-   keep it on small blocks, then set `APEX_FELIX_LIVE_ARMED=1`. It shares the kill switch: `state/paper/mev_bot/HALT`
-   stops both keepers, and a trip of its breaker (`felix_breaker_state.json`) writes that same HALT.
+3. **Arm.** Fund a separate fresh hot wallet (`APEX_FELIX_KEEPER_KEY`, at least 0.15 HYPE: no setting lowers that
+   floor), keep it on small blocks (`eth_usingBigBlocks` must answer `false` at startup and before every send), then
+   set `APEX_FELIX_LIVE_ARMED=1`. It shares the kill switch: `state/paper/mev_bot/HALT` stops both keepers, and a trip
+   of its breaker (`felix_breaker_state.json`) writes that same HALT.
+4. **An unclear send.** Each signed transaction is recorded in `state/paper/mev_bot/felix_pending_tx.json` before it is
+   broadcast. If the broadcast fails and the endpoint cannot show the transaction, or no receipt arrives in time, the
+   keeper halts and sends nothing more until that record reconciles on chain (its receipt, or a later nonce mined). A
+   corrupt record blocks too: check the wallet, then remove it.

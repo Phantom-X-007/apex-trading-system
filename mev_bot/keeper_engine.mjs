@@ -997,6 +997,38 @@ export class Breaker {
     return { ok: true };
   }
 
+  /**
+   * Re-read and validate the persisted state (kit v2.4). A breaker_state.json that became unreadable, truncated or
+   * invalid AFTER a clean start fails closed at once (BREAKER_STATE_CORRUPT: a trip, the HALT written, the file kept as
+   * evidence); a missing one is re-written from memory (nothing is reset by deleting it). Called by canBroadcast(), so
+   * every send gate (and the Felix keeper's post-signing re-check) sees the file as it is on disk now.
+   */
+  verifyPersisted() {
+    if (!this.stateFile) return { ok: true };
+    if (this.corrupt) return { ok: false, reason: this.corrupt };
+    let raw;
+    try {
+      raw = fs.readFileSync(this.stateFile, "utf-8");
+    } catch (err) {
+      if (err?.code === "ENOENT") return this._save() ? { ok: true } : { ok: false, reason: this.persistError };
+      this._markCorrupt(`is unreadable (${err?.code || "error"})`);
+      return { ok: false, reason: this.corrupt };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      this._markCorrupt("is not valid JSON");
+      return { ok: false, reason: this.corrupt };
+    }
+    const s = parseBreakerState(parsed);
+    if (s.error) {
+      this._markCorrupt(s.error);
+      return { ok: false, reason: this.corrupt };
+    }
+    return { ok: true };
+  }
+
   canBroadcast() {
     this._rollDay();
     if (this.corrupt) {
@@ -1004,6 +1036,8 @@ export class Breaker {
       if (this.corrupt) return { ok: false, reason: this.corrupt };
     }
     if (this.persistError && !this._save()) return { ok: false, reason: this.persistError };
+    const persisted = this.verifyPersisted();
+    if (!persisted.ok) return { ok: false, reason: persisted.reason };
     const haltPresent = this.haltFile && fs.existsSync(this.haltFile);
     if (haltPresent) {
       let why = "HALT file present";
