@@ -16,6 +16,7 @@ docs/HL_EDGE.md assumes: a 25 % move in HYPE from its reference runs a cycle at 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -28,7 +29,7 @@ from typing import Callable, Dict, Iterable, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import (MARGIN_SKIP, MAX_SLIPPAGE, STALE_SKIP, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach,
+from ..desk.execution import (MARGIN_SKIP, MAX_SLICES, MAX_SLIPPAGE, STALE_SKIP, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach,
                               read_book, sent_price, write_book)
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
@@ -367,6 +368,20 @@ def hedge_gap(targets: dict, spot_qty: float, perp_qty: float, px: float, equity
     return (spot_qty + perp_qty - sleeve) * px / equity
 
 
+def has_hedge_sleeve(targets: dict, spot_qty: float, px: float, floor_usd: float) -> bool:
+    """Whether a pass has a hedge for hedge_gap to measure: its targets want spot HYPE or the short against it, or spot HYPE over the
+    band (floor_usd, hedge_state's) is still held. A book run without the hedge (stack_exec.run hedge=False: stack_core, mainnet with no
+    spot leg) has none: its HYPE perp is a sleeve leg like any other, and its distance from the uncapped target is the coin cap (mainnet's
+    5 %), not an unhedged short (Track 2 audit, 2026-11-27: that false gap kept stack_core from ever counting as done, so it traded every
+    hour). Anything unreadable counts as a hedge, so the check stays. Pure."""
+    try:
+        h = targets["hype_sleeve"]
+        vals = (abs(float(h.get("spot_HYPE") or 0.0)) + abs(float(h.get("perp_HYPE") or 0.0)), float(spot_qty) * float(px), float(floor_usd))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return True
+    return not all(math.isfinite(v) for v in vals) or vals[0] > 0 or vals[1] > vals[2]
+
+
 def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
     """Paid over the mid at submission, in bp. This is what the backtest's cost assumption gets compared with."""
     out = {}
@@ -380,9 +395,18 @@ _CLOSED_OUTCOMES = frozenset({"fill", "rest", "reject", "cancel"})
 _CLOID_LEGS = ("close", "open", "reduce", "add", "spot-buy", "spot-sell")
 
 
-def _next_cycle_id(base_id: str, coins: Iterable[str], state: Path, venue: Venue) -> str:
+def _slice_ids(parent: str) -> Tuple[str, ...]:
+    """The ids execution.slices gives the children of a sliced order: "0x" + sha256("<parent id>|<k>")[:32], k below MAX_SLICES."""
+    return tuple("0x" + hashlib.sha256(f"{parent}|{k}".encode()).hexdigest()[:32] for k in range(MAX_SLICES))
+
+
+def _next_cycle_id(base_id: str, coins: Iterable[str], state: Path, venue: Venue, flatten: bool = False) -> str:
     """DST-4 (oms_switches.CYCLE_ID_SUFFIX): keep base_id for crash-restart dedupe when prior cloids have no outcome yet,
-    but suffix (-2, -3, ...) when any planned cloid is already closed (fill/rest/reject/cancel) in inflight/SENT."""
+    but suffix (-2, -3, ...) when any planned cloid is already closed (fill/rest/reject/cancel) in inflight/SENT.
+    An id is passed over only when one of its planned cloids (a sliced order's children too) is closed and none is still open, with
+    no outcome yet: an open one keeps its id, so the venue still drops a repeat of it (Track 2 audit, 2026-11-27: BTC's filled order
+    gave ETH's unresolved one a new id). A flatten is exempt: its orders are reduce-only closes sized from a fresh read, so a new id
+    cannot add exposure, and the venue's repeat check must never hold a reduction back."""
     from . import inflight
     from . import oms_switches as sw
     if not sw.CYCLE_ID_SUFFIX:
@@ -398,6 +422,7 @@ def _next_cycle_id(base_id: str, coins: Iterable[str], state: Path, venue: Venue
     closed = {c for c, r in recs.items() if r.get("outcome") in _CLOSED_OUTCOMES}
     if not closed:
         return base_id
+    unresolved = set() if flatten else {c for c, r in recs.items() if not r.get("outcome")}
     check_coins = {str(c) for c in coins if c} | {str(r.get("coin")) for r in recs.values() if r.get("coin")}
     if not check_coins:
         return base_id
@@ -406,19 +431,20 @@ def _next_cycle_id(base_id: str, coins: Iterable[str], state: Path, venue: Venue
         from . import mainnet as _mn
         wrap = lambda cid: _mn.order_cloid(cid).lower()
 
-    def collides(cid_base: str) -> bool:
+    def ids(cid_base: str) -> set:
+        out = set()
         for coin in check_coins:
             for leg in _CLOID_LEGS:
                 raw_cid = _cloid(cid_base, coin, leg).lower()
-                if raw_cid in closed or (wrap is not None and wrap(raw_cid) in closed):
-                    return True
-        return False
+                for cid in (raw_cid,) + _slice_ids(raw_cid):
+                    out.add(cid)
+                    if wrap is not None:
+                        out.add(wrap(cid))
+        return out
 
-    if not collides(base_id):
-        return base_id
-    for seq in range(2, 100):
-        cand = f"{base_id}-{seq}"
-        if not collides(cand):
+    for cand in [base_id] + [f"{base_id}-{seq}" for seq in range(2, 100)]:
+        planned = ids(cand)
+        if planned & unresolved or not planned & closed:
             return cand
     return f"{base_id}-{secrets.token_hex(2)}"
 
@@ -478,7 +504,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         why = "operator flatten"
     if why or tag.startswith("-limit"):                     # retried every few minutes: one set of ids a minute, not one an hour
         cycle_id = f"{hour_id}{tag or '-flatten'}-{now.strftime('%M')}"
-    cycle_id = _next_cycle_id(cycle_id, set(targets.get("binance_sleeve_perps") or {}) | set(pos) | {HEDGE_COIN}, state, venue)
+    cycle_id = _next_cycle_id(cycle_id, set(targets.get("binance_sleeve_perps") or {}) | set(pos) | {HEDGE_COIN}, state, venue, flatten=bool(why))
     today = str(now.date())
     gate = OrderGate(state, now, limits.max_coin, float(st["day_start"]) if st.get("day") == today and st.get("day_start") is not None else None,
                      MAX_DAY_LOSS if max_day is None else max_day, HEDGE_COIN, label=str(state), venue=venue.name)     # can only take orders away
@@ -565,8 +591,10 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
                     ok, err = spot.trade(-1, excess, px_val, _cloid(cycle_id, HEDGE_COIN, "spot-sell"))
                     rec["spot_orders"].append({"side": -1, "qty": excess, "ok": ok, "error": err})
         held_after = venue.account()[1]
-        gap = hedge_gap(targets, spot.holding(), held_after.get(HEDGE_COIN, 0.0), px_val, equity) if px_val > 0 else 0.0
+        spot_after = spot.holding() if px_val > 0 else 0.0
+        gap = hedge_gap(targets, spot_after, held_after.get(HEDGE_COIN, 0.0), px_val, equity) if px_val > 0 else 0.0
         rec["hedge_gap"] = round(gap, 5)
+        rec["hedge_sleeve"] = px_val <= 0 or has_hedge_sleeve(targets, spot_after, px_val, max(BAND * equity, planner_min(venue)))
         if net and px_val > 0 and equity > 0:               # the spot leg's state, as the exchange now holds it
             sleeve_q = 0.0 if why else float(targets["binance_sleeve_perps"].get(HEDGE_COIN, 0.0)) * equity / px_val
             s_q, h_q = spot.holding(), max(sleeve_q - held_after.get(HEDGE_COIN, 0.0), 0.0)
@@ -580,7 +608,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             rec["flatten_left"] = left
             rec["notes"].append(f"FLATTEN INCOMPLETE: {','.join(left)} still held after the flatten (" +
                                 "; ".join(f"{c}: {str((rec.get('skipped') or {}).get(c) or 'no fill')[:80]}" for c in left[:6]) + ")")
-        if abs(gap) >= HEDGE_GAP_ALERT and not why:
+        if abs(gap) >= HEDGE_GAP_ALERT and not why and rec["hedge_sleeve"]:
             rec["notes"].append(f"HEDGE GAP: {gap:+.2%} of equity unhedged")
         rec["status"] = "flattened" if why else ("resized" if hedge_only else ("exited" if exited or (only is not None and d.approved) else ("traded" if d.approved else "held")))
         if left:                                            # any venue: a flatten that left positions open is not "flattened"
@@ -664,10 +692,11 @@ def due(state: Path, now: pd.Timestamp) -> bool:
 
 def did_its_job(rec: dict) -> bool:
     """Traded in full. A gate that failed (rec["gate"]["error"]: its record could not be written) let only reductions go, and an
-    opening held back at the margin ceiling (MARGIN_SKIP) or for want of a fresh price (STALE_SKIP) leaves the book short: neither is the day's trade, so the next hour tries again."""
+    opening held back at the margin ceiling (MARGIN_SKIP) or for want of a fresh price (STALE_SKIP) leaves the book short: neither is the day's trade, so the next hour tries again.
+    The hedge gap counts unless the pass had no hedge sleeve (rec["hedge_sleeve"] False, has_hedge_sleeve); a record without the key keeps it."""
     held_back = any(isinstance(f, dict) and str(f.get("error") or "").startswith((MARGIN_SKIP, STALE_SKIP)) for f in rec.get("fills") or [])
-    return (rec["status"] == "traded" and not rec.get("failed") and not held_back and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
-            and not (rec.get("gate") or {}).get("error"))
+    gap_ok = rec.get("hedge_sleeve") is False or abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
+    return rec["status"] == "traded" and not rec.get("failed") and not held_back and gap_ok and not (rec.get("gate") or {}).get("error")
 
 
 def flat_targets(now: pd.Timestamp) -> dict:
