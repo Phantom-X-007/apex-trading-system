@@ -10,12 +10,11 @@ cookie or signature, and places no order. Every network call goes through an inj
 An unreachable or blocked endpoint (an ISP reset, a 401, a 5xx) is isolated into `errors[]`
 and never retried around: there is no proxy, mirror or alternate host.
 
-Clock domain. Every record is stamped with the RECEIPT clock: the injected `clock()` read right
-after its reply arrived. Each adapter reads `now_ms` from the same clock after its own fetches
-finish, so `ts_ms <= now_ms` holds and engine staleness limits measure receipt age. Venue
-timestamps (Deribit `creation_timestamp`, Hyperliquid book `time`, Coinbase `time`, Pyth
-`publish_time`) are a different clock and are never compared with it (docs/GROUND_TRUTH.md 0.2).
-No core function defaults to the wall clock; only scripts/run_live_intel_feeds.py supplies one.
+Clock domain. Each adapter reads `now_ms` from its injected clock after fetching. The original
+four adapters use receipt timestamps. The institutional adapters also check public snapshot
+event times when present. Untimestamped responses use receipt time for availability, and
+historical funding and trade prints need both a valid event time and a completed receipt.
+Only scripts/run_live_intel_feeds.py supplies a wall clock.
 
 Parsing (exact Decimal; JSON floats decode as Decimal, NaN/Infinity and duplicate keys reject the
 whole reply; bool, float, non-finite or out-of-range numbers reject the record):
@@ -57,17 +56,22 @@ import urllib.error
 import urllib.request
 import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Context, Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from apex import funding_basis_engine as funding
+from apex import liq_squeeze_radar as squeeze
+from apex import mm_quoting_engine as mm
 from apex import oev_oracle_engine as oev
 from apex import onchain_flow_engine as onchain
 from apex import tca_microstructure as tca
 from apex import vol_surface_engine as vol
+from apex import venue_sla_engine as sla
+from apex.execution import sor_planner as sor
 
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
@@ -81,10 +85,6 @@ MAX_RECORDS = 100_000
 MAX_BOOK_LEVELS = 200
 DEFAULT_TIMEOUT_S = 8.0
 
-SOURCES = (
-    "deribit_options", "defillama_stablecoins", "defillama_tvl", "hyperliquid_l2",
-    "hyperliquid_meta", "pyth_hermes", "coinbase_spot", "kraken_spot",
-)
 SOURCE_HOSTS = {
     "deribit_options": "www.deribit.com",
     "defillama_stablecoins": "stablecoins.llama.fi",
@@ -94,14 +94,31 @@ SOURCE_HOSTS = {
     "pyth_hermes": "hermes.pyth.network",
     "coinbase_spot": "api.exchange.coinbase.com",
     "kraken_spot": "api.kraken.com",
+    "coinbase_l2": "api.exchange.coinbase.com",
+    "kraken_l2": "api.kraken.com",
+    "hyperliquid_funding": "api.hyperliquid.xyz",
+    "hyperliquid_trades": "api.hyperliquid.xyz",
+    "defillama_quote": "coins.llama.fi",
 }
+SOURCES = tuple(SOURCE_HOSTS)
 PUBLIC_HOSTS = frozenset(SOURCE_HOSTS.values())
 
-FEEDS = ("vol", "onchain", "tca", "oev")
 STATE_FILES = {
     "vol": "vol_surface.json", "onchain": "onchain_flow.json", "tca": "tca_report.json", "oev": "oev_oracle.json",
+    "funding_basis": "funding_basis.json", "liq_squeeze": "liq_squeeze_radar.json", "mm_quoting": "mm_quoting.json",
+    "sor": "sor_plan.json", "venue_sla": "venue_sla.json",
 }
-ENGINE_SCHEMAS = {"vol": vol.SCHEMA, "onchain": onchain.SCHEMA, "tca": tca.SCHEMA, "oev": oev.SCHEMA}
+FEEDS = tuple(STATE_FILES)
+ENGINE_SCHEMAS = {
+    "vol": vol.SCHEMA, "onchain": onchain.SCHEMA, "tca": tca.SCHEMA, "oev": oev.SCHEMA,
+    "funding_basis": funding.SCHEMA, "liq_squeeze": squeeze.SCHEMA, "mm_quoting": mm.SCHEMA,
+    "sor": sor.SCHEMA, "venue_sla": sla.SCHEMA,
+}
+ENGINE_VERIFIERS = {
+    "oev": oev.verify_snapshot, "funding_basis": funding.verify_funding_basis_snapshot,
+    "liq_squeeze": squeeze.verify_liq_squeeze_snapshot, "mm_quoting": mm.verify_mm_quoting_snapshot,
+    "sor": sor.verify_sor_plan, "venue_sla": sla.verify_venue_sla_snapshot,
+}
 STATUS_FILE = "live_public_feeds_status.json"
 BREAKER_FILE = "live_public_feeds_breaker.json"
 
@@ -115,6 +132,19 @@ DEFAULT_REQUIRED_STABLECOINS = ("USDC", "USDT")
 # DefiLlama slugs for the protocols the OEV and lending desks watch (morpho, hyperlend, felix, aave, HLP).
 DEFAULT_PROTOCOLS = ("aave-v3", "morpho-blue", "hyperlend-pooled", "felix-cdp", "felix-vaults", "hyperliquid-hlp")
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
+HL_PUBLIC_INFO_FIELDS = {
+    "metaAndAssetCtxs": {"type", "dex"}, "l2Book": {"type", "coin"},
+    "fundingHistory": {"type", "coin", "startTime"}, "recentTrades": {"type", "coin"},
+}
+_PUBLIC_GET_PATHS = {
+    "www.deribit.com": r"/api/v2/public/(get_book_summary_by_currency|get_index_price)",
+    "stablecoins.llama.fi": r"/stablecoins",
+    "api.llama.fi": r"/protocols",
+    "coins.llama.fi": r"/prices/current/coingecko:bitcoin",
+    "hermes.pyth.network": r"/v2/updates/price/latest",
+    "api.exchange.coinbase.com": r"/products/[A-Z0-9]+-USD(/ticker|/book)?",
+    "api.kraken.com": r"/0/public/(Ticker|Depth|AssetPairs)",
+}
 DEFAULT_L2_COINS = ("BTC", "ETH", "SOL", "HYPE")
 DEFAULT_HIP3_L2_COINS = ("xyz:XYZ100", "xyz:SP500")
 DEFAULT_ORACLE_ASSETS = ("BTC", "ETH", "SOL", "HYPE")
@@ -160,6 +190,7 @@ _SECRET_WORDS = re.compile(
     re.IGNORECASE,
 )
 _HEX_SECRET = re.compile(r"0[xX][0-9a-fA-F]{64}")
+_WALLET_ADDRESS = re.compile(r"0x[0-9a-f]{40}", re.IGNORECASE)
 _SECRET_TEXT = (_HEX_SECRET, re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
                 re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"))
 
@@ -207,7 +238,7 @@ def _dec(value, *, positive: bool = False, nonnegative: bool = False) -> Decimal
 
 def _label(value) -> str | None:
     """A short ASCII label (asset, coin, slug); anything else (markup, long hex, spaces) is None."""
-    if isinstance(value, str) and _LABEL.fullmatch(value) and not _HEX_SECRET.search(value):
+    if isinstance(value, str) and _LABEL.fullmatch(value) and not _WALLET_ADDRESS.search(value):
         return value
     return None
 
@@ -295,7 +326,7 @@ def check_public_request(url, method: str = "GET", payload=None, *, host: str | 
             or parts.fragment or hostname not in PUBLIC_HOSTS or (host is not None and hostname != host)):
         raise FeedError("refused_url")
     target = unquote(f"{parts.path}?{parts.query}")
-    if _SECRET_WORDS.search(target) or _HEX_SECRET.search(target):
+    if _SECRET_WORDS.search(target) or _WALLET_ADDRESS.search(target):
         raise FeedError("refused_secret_like_request")
     if payload is not None:
         if method != "POST" or not isinstance(payload, Mapping):
@@ -304,8 +335,21 @@ def check_public_request(url, method: str = "GET", payload=None, *, host: str | 
             text = json.dumps(payload, sort_keys=True, allow_nan=False)
         except (TypeError, ValueError):
             raise FeedError("refused_payload") from None
-        if len(text) > 1024 or _HEX_SECRET.search(text) or any(_SECRET_WORDS.search(k) for k in _payload_keys(payload)):
+        if (len(text) > 1024 or _WALLET_ADDRESS.search(text)
+                or any(_SECRET_WORDS.search(k) for k in _payload_keys(payload))):
             raise FeedError("refused_secret_like_request")
+    if method == "POST":
+        kind = payload.get("type") if payload is not None else None
+        if (url != HL_INFO_URL or not isinstance(kind, str) or kind not in HL_PUBLIC_INFO_FIELDS
+                or set(payload) - HL_PUBLIC_INFO_FIELDS[kind]
+                or any(type(value) not in (str, int) for value in payload.values())):
+            raise FeedError("refused_public_route")
+    else:
+        allowed_path = _PUBLIC_GET_PATHS.get(hostname)
+        if allowed_path is None or not re.fullmatch(allowed_path, parts.path):
+            raise FeedError("refused_public_route")
+        if hostname == SOURCE_HOSTS["coinbase_l2"] and parts.path.endswith("/book") and parts.query != "level=2":
+            raise FeedError("refused_public_route")
 
 
 class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
@@ -531,7 +575,8 @@ class FeedResult:
     extra: Mapping = field(default_factory=dict)
 
     def status(self) -> dict:
-        sha = self.snapshot.get("snapshot_sha256") if isinstance(self.snapshot, Mapping) else None
+        sha = next((self.snapshot[key] for key in ("snapshot_sha256", "content_sha256", "plan_sha256")
+                    if key in self.snapshot), None) if isinstance(self.snapshot, Mapping) else None
         return {"feed": self.feed, "engine_schema": self.engine_schema, "now_ms": self.now_ms, "valid": self.valid,
                 "snapshot_sha256": sha if isinstance(sha, str) else None, "error_count": len(self.errors),
                 "errors": [dict(row) for row in self.errors], "sources": {k: dict(v) for k, v in self.sources.items()},
@@ -570,7 +615,7 @@ class _Run:
 
 
 def _fetch(run: _Run, source: str, url: str, parse: Callable, *, method: str = "GET", payload=None,
-           ref: str | None = None):
+           ref: str | None = None, observe: Callable | None = None):
     """Guard, breaker, transport, strict decode and parse for one call; every failure lands in errors[]."""
     try:
         check_public_request(url, method, payload, host=SOURCE_HOSTS[source])
@@ -583,6 +628,7 @@ def _fetch(run: _Run, source: str, url: str, parse: Callable, *, method: str = "
         run.count(source, "skipped")
         return None
     run.count(source, "attempted")
+    started = run.receipt_ms() if observe is not None else None
     try:
         reply = run.transport(url, method=method, payload=payload, timeout_s=run.timeout_s)
     except Exception as exc:  # isolate every transport failure (ISP reset, 401, 5xx, timeout) into errors[]
@@ -596,6 +642,8 @@ def _fetch(run: _Run, source: str, url: str, parse: Callable, *, method: str = "
             value = parse(doc, received)
         except Exception as exc:  # a malformed reply is a source failure, never a crash
             failure = failure_reason(exc)
+    if observe is not None:
+        observe(started, received, failure)
     if failure is not None:
         if run.breaker is not None:
             run.breaker.record_failure(source, run.receipt_ms(), failure)
@@ -888,19 +936,21 @@ def parse_hl_l2_book(doc, coin: str, received_ms: int) -> tca.L2Book:
 
 def parse_hl_contexts(doc, _received_ms: int = 0) -> list[tuple[str, Mapping]]:
     """`metaAndAssetCtxs` -> [(name, ctx)] for listed, non-delisted markets with a valid label."""
+    return [(market["name"], ctx) for market, ctx in _hl_context_rows(doc)]
+
+
+def _hl_context_rows(doc):
     if not isinstance(doc, list) or len(doc) != 2 or not isinstance(doc[0], Mapping):
         raise FeedError("unexpected_payload_shape")
     universe, contexts = _records(doc[0], "universe"), _records(doc[1])
     if len(universe) != len(contexts):
         raise FeedError("universe_context_mismatch")
-    rows = []
     for market, ctx in zip(universe, contexts):
         if not isinstance(market, Mapping) or not isinstance(ctx, Mapping) or market.get("isDelisted") is True:
             continue
         name = _label(market.get("name"))
         if name is not None:
-            rows.append((name, ctx))
-    return rows
+            yield market, ctx
 
 
 def _hl_contexts_payload(dex: str | None) -> dict:
@@ -1115,11 +1165,497 @@ def fetch_multi_oracle_oev(*, transport: Callable, clock: Callable[[], int],
                    {"quorum_coverage": _coverage(snapshot)})
 
 
+# --- shared public books and perpetual context --------------------------------------------------------
+
+_BOOK_AGE_MS = 5_000
+_CARRY_RADAR_BATCH_AGE_MS = 30_000
+_HOUR_MS = 3_600_000
+_MILLISECOND = timedelta(milliseconds=1)
+_SOR_COINS = DEFAULT_L2_COINS[:3]
+_COINBASE_ROOT = "https://api.exchange.coinbase.com/products"
+_KRAKEN_ROOT = "https://api.kraken.com/0/public"
+_LLAMA_BTC = "https://coins.llama.fi/prices/current/coingecko:bitcoin"
+# Published base fee tiers in bp, independent of account tier, rebates and builder fees.
+_HL_MAKER_BP, _HL_TAKER_BP = Decimal("1.5"), Decimal("4.5")
+_CB_MAKER_BP, _CB_TAKER_BP = Decimal(40), Decimal(60)
+_KRAKEN_TAKER_BP = Decimal(40)
+
+
+@dataclass(frozen=True)
+class _PerpContext:
+    mark: Decimal
+    oracle: Decimal
+    open_interest: Decimal
+    funding: Decimal
+    volume: Decimal
+    size_decimals: int
+    max_leverage: Decimal
+    received_ms: int
+
+    def grid(self, book):
+        # Native perps allow five significant figures, a size-dependent
+        # decimal cap, and all integer prices. Use the coarser touch grid.
+        size = Decimal(10) ** -self.size_decimals
+        touch = book.asks[0][0]
+        exponent = min(0, max(touch.adjusted() - 4, self.size_decimals - 6))
+        return Decimal(10) ** exponent, size
+
+
+def _perp_contexts(run):
+    def parse(doc, received_ms):
+        rows = {}
+        seen = set()
+        for market, ctx in _hl_context_rows(doc):
+            coin = market["name"]
+            if coin not in DEFAULT_L2_COINS:
+                continue
+            if coin in seen:
+                raise FeedError("duplicate_market_context")
+            seen.add(coin)
+            try:
+                places = _clock_ms(market.get("szDecimals"), "szDecimals")
+                if places > 6:
+                    raise FeedError("invalid_market_grid")
+                rows[coin] = _PerpContext(
+                    _dec(ctx.get("markPx"), positive=True), _dec(ctx.get("oraclePx"), positive=True),
+                    _dec(ctx.get("openInterest"), nonnegative=True), _dec(ctx.get("funding")),
+                    _dec(ctx.get("dayNtlVlm"), nonnegative=True), places,
+                    _dec(market.get("maxLeverage"), positive=True), received_ms,
+                )
+            except (FeedError, ValueError) as exc:
+                run.reject("hyperliquid_meta", failure_reason(exc), coin)
+        if not rows:
+            raise FeedError("no_perp_contexts")
+        return rows
+
+    return _fetch(run, "hyperliquid_meta", HL_INFO_URL, parse, method="POST",
+                  payload=_hl_contexts_payload(None)) or {}
+
+
+def _event_age(event, received_ms, max_age_ms=None):
+    if type(event) is not int or event <= 0:
+        raise FeedError("invalid_quote_time")
+    if event > received_ms:
+        raise FeedError("future_quote")
+    age = received_ms - event
+    if max_age_ms is not None and age > max_age_ms:
+        raise FeedError("stale_quote")
+    return age
+
+
+def _hl_book(doc, coin, received_ms, max_age_ms):
+    book = parse_hl_l2_book(doc, coin, received_ms)
+    event = doc.get("time")
+    _event_age(event, received_ms, max_age_ms)
+    return replace(book, ts_ms=event)
+
+
+def _fetch_hl_book(run, coin):
+    return _fetch(run, "hyperliquid_l2", HL_INFO_URL,
+                  lambda doc, ms: _hl_book(doc, coin, ms, _BOOK_AGE_MS),
+                  method="POST", payload={"type": "l2Book", "coin": coin}, ref=coin)
+
+
+def _kraken_result(doc):
+    if not isinstance(doc, Mapping) or doc.get("error") != [] or not isinstance(doc.get("result"), Mapping):
+        raise FeedError("venue_error")
+    return doc["result"]
+
+
+def _kraken_depth(doc, coin):
+    matches = [value for pair, value in _kraken_result(doc).items() if KRAKEN_RESULT_KEYS.get(pair) == coin]
+    if len(matches) != 1 or not isinstance(matches[0], Mapping):
+        raise FeedError("pair_mismatch")
+    return matches[0]
+
+
+def _coinbase_event(doc):
+    value = doc.get("time")
+    if not isinstance(value, str) or len(value) > 40:
+        raise FeedError("invalid_quote_time")
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.utcoffset() is not None:
+            delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            return delta // _MILLISECOND
+    except (ValueError, OverflowError):
+        pass
+    raise FeedError("invalid_quote_time")
+
+
+def _cex_book(doc, venue, coin, received_ms, max_age_ms):
+    if venue == "kraken":
+        doc = _kraken_depth(doc, coin)
+        # Kraken Depth timestamps describe individual levels, not the snapshot.
+        event = received_ms
+    elif isinstance(doc, Mapping) and not doc.get("auction_mode"):
+        event = _coinbase_event(doc)
+        _event_age(event, received_ms, max_age_ms)
+    else:
+        raise FeedError("venue_error")
+    sides = []
+    for name in ("bids", "asks"):
+        levels = []
+        for row in _records(doc, name)[:MAX_BOOK_LEVELS]:
+            if not isinstance(row, list) or len(row) < 2:
+                raise FeedError("malformed_level")
+            levels.append({"px": row[0], "sz": row[1]})
+        sides.append(_side(levels, descending=name == "bids"))
+    bids, asks = sides
+    _mid(bids[0][0], asks[0][0])
+    return tca.L2Book(f"{venue}-spot", coin, bids, asks, event)
+
+
+def _depth_url(venue, coin):
+    if venue == "kraken":
+        return f"{_KRAKEN_ROOT}/Depth?pair={KRAKEN_PAIRS[coin]}&count=20"
+    return f"{_COINBASE_ROOT}/{COINBASE_PRODUCTS[coin]}/book?level=2"
+
+
+def _fetch_spot_book(run, venue, coin):
+    return _fetch(run, f"{venue}_l2", _depth_url(venue, coin),
+                  lambda doc, ms: _cex_book(doc, venue, coin, ms, _BOOK_AGE_MS), ref=coin)
+
+
+def _book_mid(book):
+    return _mid(book.bids[0][0], book.asks[0][0])
+
+
+def _near_depth(book):
+    """Conservative two-sided 10 bp depth: the smaller executable side."""
+    mid = _book_mid(book)
+    return min(sum((px * qty for px, qty in side if abs(px - mid) * 1000 <= mid), _ZERO)
+               for side in (book.bids, book.asks))
+
+
+def _fresh_book(run, book, now_ms, max_age_ms=_BOOK_AGE_MS):
+    source = book.venue.removesuffix("-spot").removesuffix("-perp") + "_l2"
+    try:
+        _event_age(book.ts_ms, now_ms, max_age_ms)
+    except FeedError as exc:
+        run.reject(source, exc.reason, book.symbol)
+        return False
+    return True
+
+
+# --- institutional snapshots -------------------------------------------------------------------------
+
+
+def fetch_funding_basis_snapshot(*, transport, clock, breaker=None, timeout_s=DEFAULT_TIMEOUT_S) -> FeedResult:
+    run = _run(transport, clock, breaker, timeout_s)
+    contexts = _perp_contexts(run)
+    inputs = []
+    for coin, ctx in contexts.items():
+        book = _fetch_hl_book(run, coin)
+        if book is not None:
+            spots = [_fetch_spot_book(run, venue, coin) for venue in ("kraken", "coinbase")]
+            inputs.append((coin, ctx, book, spots))
+    now_ms = run.receipt_ms()
+    quotes, coverage = [], {}
+    with localcontext(_CTX):
+        for coin, ctx, book, spots in inputs:
+            if not _fresh_book(run, book, now_ms, _CARRY_RADAR_BATCH_AGE_MS):
+                continue
+            healthy = [spot for spot in spots
+                       if spot is not None and _fresh_book(run, spot, now_ms, _CARRY_RADAR_BATCH_AGE_MS)]
+            if not healthy:
+                run.reject("funding_basis", "missing_spot_reference", coin)
+                continue
+            spot = max(healthy, key=_near_depth)
+            fee = _KRAKEN_TAKER_BP if spot.venue == "kraken-spot" else _CB_TAKER_BP
+            quotes.append(funding.VenueFundingQuote(
+                "hyperliquid", coin, 1, ctx.funding, ctx.mark, ctx.oracle, _book_mid(spot),
+                ctx.open_interest * ctx.mark, _near_depth(book), _HL_MAKER_BP, _HL_TAKER_BP, _ZERO, _ZERO,
+                min(ctx.received_ms, book.ts_ms, spot.ts_ms), spot_l2_depth_10bps_usd=_near_depth(spot),
+                spot_taker_fee_bps=fee,
+            ))
+            coverage[coin] = {"spot_venue": spot.venue, "perp_day_volume_usd": str(ctx.volume)}
+    snapshot = _engine(run, lambda: funding.build_funding_basis_snapshot(quotes, now_ms=now_ms))
+    valid = snapshot is not None and bool(snapshot["surfaces"])
+    return _verified_result("funding_basis", run, now_ms, snapshot, valid,
+                            ("borrow_apr_pct", "adl_quantile", "account_fee_tier"),
+                            {"spot_reference": coverage})
+
+
+def _recent_funding(doc, coin, received_ms):
+    rates = {}
+    for row in _records(doc):
+        if not isinstance(row, Mapping) or row.get("coin") != coin:
+            raise FeedError("coin_mismatch")
+        event = row.get("time")
+        _event_age(event, received_ms)
+        rate = _dec(row.get("fundingRate"))
+        if received_ms - event <= 2 * _HOUR_MS:
+            if rates.setdefault(event, rate) != rate:
+                raise FeedError("conflicting_funding_history")
+    if not rates:
+        raise FeedError("stale_funding_history")
+    return rates[max(rates)]
+
+
+def fetch_liq_squeeze_snapshot(*, transport, clock, breaker=None, timeout_s=DEFAULT_TIMEOUT_S) -> FeedResult:
+    run = _run(transport, clock, breaker, timeout_s)
+    contexts = _perp_contexts(run)
+    start_ms = max(0, run.receipt_ms() - 2 * _HOUR_MS)
+    inputs = []
+    for coin, ctx in contexts.items():
+        previous = _fetch(run, "hyperliquid_funding", HL_INFO_URL, lambda doc, ms: _recent_funding(doc, coin, ms),
+                          method="POST", payload={"type": "fundingHistory", "coin": coin, "startTime": start_ms},
+                          ref=coin)
+        book = _fetch_hl_book(run, coin)
+        if book is not None:
+            inputs.append((coin, ctx, previous, book))
+    now_ms = run.receipt_ms()
+    markets, walls = [], {}
+    with localcontext(_CTX):
+        for coin, ctx, previous, book in inputs:
+            if not _fresh_book(run, book, now_ms, _CARRY_RADAR_BATCH_AGE_MS):
+                continue
+            markets.append(squeeze.PerpMarketState(
+                coin, "hyperliquid", ctx.mark, ctx.open_interest * ctx.mark, ctx.volume or None, ctx.funding,
+                previous, ts_ms=min(ctx.received_ms, book.ts_ms), max_leverage=ctx.max_leverage,
+            ))
+            # The radar schema has no L2 or oracle fields. Publish them in feed status.
+            walls[coin] = {"oracle_price": str(ctx.oracle), "book_timestamp_ms": book.ts_ms}
+            for name, side in (("bid_wall", book.bids), ("ask_wall", book.asks)):
+                px, qty = max(side, key=lambda level: level[0] * level[1])
+                walls[coin][name] = {"price": str(px), "size": str(qty), "notional_usd": str(px * qty)}
+    snapshot = _engine(run, lambda: squeeze.build_liq_squeeze_snapshot(markets, now_ms))
+    return _verified_result("liq_squeeze", run, now_ms, snapshot, snapshot is not None and bool(snapshot["markets"]),
+                            ("long_share_pct", "gex_fusion", "oev_fusion"), {"public_books": walls})
+
+
+def _public_trade_bars(doc, coin, received_ms):
+    bars, prices, seen = {}, [], set()
+    with localcontext(_CTX):
+        for row in _records(doc):
+            if not isinstance(row, Mapping) or row.get("coin") != coin:
+                raise FeedError("coin_mismatch")
+            event, direction, trade_id = row.get("time"), row.get("side"), row.get("tid")
+            age = _event_age(event, received_ms)
+            identity = (event, trade_id)
+            if direction not in ("B", "A") or type(trade_id) is not int or identity in seen:
+                raise FeedError("invalid_trade_print")
+            seen.add(identity)
+            # Only public print fields are projected. No participants or other identifiers
+            # leave this parser. A full second must have elapsed before closing a bar.
+            close = (event // 1000 + 1) * 1000
+            if close > received_ms or age >= 60_000:
+                continue
+            px, qty = _dec(row.get("px"), positive=True), _dec(row.get("sz"), positive=True)
+            prices.append(px)
+            totals = bars.setdefault(close, [_ZERO, _ZERO])
+            totals[direction == "A"] += px * qty
+        if not bars:
+            raise FeedError("missing_closed_public_trades")
+        mean = sum(prices) / len(prices)
+        volatility = (sum((price - mean) ** 2 for price in prices) / len(prices)).sqrt()
+    return [mm.PublicTradeBar(coin, "hyperliquid", close, buy, sell, received_ms)
+            for close, (buy, sell) in sorted(bars.items())], volatility
+
+
+def fetch_mm_quoting_snapshot(*, transport, clock, breaker=None, timeout_s=DEFAULT_TIMEOUT_S) -> FeedResult:
+    run = _run(transport, clock, breaker, timeout_s)
+    inputs = []
+    for coin, ctx in _perp_contexts(run).items():
+        tape = _fetch(run, "hyperliquid_trades", HL_INFO_URL, lambda doc, ms: _public_trade_bars(doc, coin, ms),
+                      method="POST", payload={"type": "recentTrades", "coin": coin}, ref=coin)
+        book = _fetch_hl_book(run, coin)
+        if book is not None:
+            inputs.append((coin, ctx, tape, book))
+    now_ms = run.receipt_ms()
+    inventory = mm.InventoryState(_ZERO, _ZERO, Decimal(10_000), Decimal("0.8"))
+    with localcontext(_CTX):
+        frames = [{
+            "book": mm.PublicBookState(
+                coin, "hyperliquid", book.bids[0][0], book.asks[0][0],
+                sum(px * size for px, size in book.bids), sum(px * size for px, size in book.asks),
+                *ctx.grid(book), ctx.oracle, tape[1] if tape is not None else _ZERO,
+                book.ts_ms, ctx.received_ms, oracle_available_ms=ctx.received_ms,
+            ),
+            "inventory": inventory, "trades": tape[0] if tape is not None else (),
+        } for coin, ctx, tape, book in inputs]
+    snapshot = _engine(run, lambda: mm.build_mm_quoting_snapshot(
+        frames, now_ms=now_ms, quote_options={"maker_fee_bps": _HL_MAKER_BP},
+        metadata={"inventory_mode": "flat_paper", "volatility_input": "public_print_price_stddev_60s"},
+    ))
+    # Missing tape leaves valid book/drift telemetry and the engine explicitly pulls quotes.
+    valid = snapshot is not None and any(row["oracle_drift_bps"] is not None for row in snapshot["toxicity"])
+    return _verified_result("mm_quoting", run, now_ms, snapshot, valid, ("own_fills", "own_markouts"))
+
+
+@dataclass(frozen=True)
+class _SpotGrid:
+    tick: Decimal
+    lot: Decimal
+    min_notional: Decimal
+    min_qty: Decimal
+    maker_bp: Decimal
+    taker_bp: Decimal
+
+
+def _kraken_grids(doc, _received_ms):
+    grids = {}
+    for key, row in _kraken_result(doc).items():
+        coin = KRAKEN_RESULT_KEYS.get(key)
+        if coin not in _SOR_COINS or not isinstance(row, Mapping) or row.get("status") != "online":
+            continue
+        places = _clock_ms(row.get("lot_decimals"), "lot_decimals")
+        if places > 18 or coin in grids or row.get("altname") != KRAKEN_PAIRS[coin]:
+            raise FeedError("invalid_market_grid")
+        with localcontext(_CTX):
+            grids[coin] = _SpotGrid(
+                _dec(row.get("tick_size"), positive=True),
+                _dec(row.get("lot_multiplier"), positive=True) * Decimal(10) ** -places,
+                _dec(row.get("costmin"), positive=True), _dec(row.get("ordermin"), positive=True),
+                _dec(row["fees_maker"][0][1]) * _HUNDRED, _dec(row["fees"][0][1], nonnegative=True) * _HUNDRED,
+            )
+    if not grids:
+        raise FeedError("no_spot_grids")
+    return grids
+
+
+def _coinbase_grid(doc, coin):
+    if (not isinstance(doc, Mapping) or doc.get("id") != COINBASE_PRODUCTS[coin] or doc.get("status") != "online"
+            or any(doc.get(key) for key in ("auction_mode", "cancel_only", "post_only", "limit_only",
+                                           "trading_disabled"))):
+        raise FeedError("market_not_open")
+    return _SpotGrid(_dec(doc.get("quote_increment"), positive=True), _dec(doc.get("base_increment"), positive=True),
+                     _dec(doc.get("min_market_funds"), positive=True), _ZERO, _CB_MAKER_BP, _CB_TAKER_BP)
+
+
+def fetch_sor_plan_snapshot(*, transport, clock, breaker=None, timeout_s=DEFAULT_TIMEOUT_S) -> FeedResult:
+    """Compare paper clips in base units, identifying each perp and spot leg by instrument type."""
+    run = _run(transport, clock, breaker, timeout_s)
+    contexts = _perp_contexts(run)
+    pairs = ",".join(KRAKEN_PAIRS[coin] for coin in _SOR_COINS)
+    kraken = _fetch(run, "kraken_l2", f"{_KRAKEN_ROOT}/AssetPairs?pair={pairs}", _kraken_grids) or {}
+    coinbase = {}
+    for coin in _SOR_COINS:
+        grid = _fetch(run, "coinbase_l2", f"{_COINBASE_ROOT}/{COINBASE_PRODUCTS[coin]}",
+                      lambda doc, _ms: _coinbase_grid(doc, coin), ref=coin)
+        if grid is not None:
+            coinbase[coin] = grid
+
+    books = []
+    with localcontext(_CTX):
+        for coin in _SOR_COINS:
+            if coin in contexts:
+                perp = _fetch_hl_book(run, coin)
+                if perp is not None:
+                    tick, lot = contexts[coin].grid(perp)
+                    books.append(sor.VenueQuoteBook(
+                        "hyperliquid-perp", coin, perp.bids, perp.asks, perp.ts_ms, _HL_TAKER_BP, _HL_MAKER_BP,
+                        lot, tick, Decimal(10), adv_usd=contexts[coin].volume,
+                    ))
+            for venue, grids in (("kraken", kraken), ("coinbase", coinbase)):
+                if coin not in grids:
+                    continue
+                book = _fetch_spot_book(run, venue, coin)
+                if book is not None:
+                    grid = grids[coin]
+                    minimum = max(grid.min_notional, grid.min_qty * book.asks[0][0])
+                    books.append(sor.VenueQuoteBook(
+                        book.venue, coin, book.bids, book.asks, book.ts_ms, grid.taker_bp, grid.maker_bp,
+                        grid.lot, grid.tick, minimum,
+                    ))
+        now_ms = run.receipt_ms()
+        books = [book for book in books if _fresh_book(run, book, now_ms)]
+        orders = []
+        for coin in _SOR_COINS:
+            mids = sorted(_book_mid(book) for book in books if book.symbol == coin)
+            if mids:
+                mid = (mids[len(mids) // 2] + mids[(len(mids) - 1) // 2]) / 2
+                qty = (Decimal(1000) / mid).quantize(Decimal("0.00000001"))
+                orders.append(sor.ParentOrder(
+                    f"paper-{coin}", coin, "buy", qty, max_slippage_bp=Decimal(100),
+                    max_venue_share_pct=Decimal(100 if len(mids) == 1 else 70),
+                ))
+    snapshot = _engine(run, lambda: sor.build_sor_plan(orders, books, now_ms))
+    venues = sorted({book.venue for book in books})
+    valid = snapshot is not None and bool(venues and snapshot["plans"])
+    return _verified_result("sor", run, now_ms, snapshot, valid, ("spot_adv_usd", "account_fee_tier"),
+                            {"healthy_venues": venues, "scenario": "paper_spot_perp_liquidity_comparison"})
+
+
+def _probe_quote_age(doc, venue, received_ms):
+    if venue == "hyperliquid":
+        event = _hl_book(doc, "BTC", received_ms, None).ts_ms
+    elif venue in ("kraken", "coinbase"):
+        book = _cex_book(doc, venue, "BTC", received_ms, None)
+        event = book.ts_ms
+        if venue == "kraken":
+            depth = _kraken_depth(doc, "BTC")
+            times = [depth[side][0][2] for side in ("bids", "asks")]
+            if any(type(value) is not int for value in times):
+                raise FeedError("invalid_quote_time")
+            for value in times:
+                _event_age(value * 1000, received_ms)
+            event = min(times) * 1000
+    else:
+        row = doc["coins"]["coingecko:bitcoin"]
+        _dec(row.get("price"), positive=True)
+        seconds = row.get("timestamp")
+        if type(seconds) is not int:
+            raise FeedError("invalid_quote_time")
+        event = seconds * 1000
+    return _event_age(event, received_ms)
+
+
+def fetch_venue_sla_snapshot(*, transport, clock, breaker=None, timeout_s=DEFAULT_TIMEOUT_S) -> FeedResult:
+    run = _run(transport, clock, breaker, timeout_s)
+    samples, probes, unobserved = [], {}, []
+    for venue, source, url, payload in (
+        ("hyperliquid", "hyperliquid_l2", HL_INFO_URL, {"type": "l2Book", "coin": "BTC"}),
+        ("kraken", "kraken_l2", _depth_url("kraken", "BTC"), None),
+        ("coinbase", "coinbase_l2", _depth_url("coinbase", "BTC"), None),
+        ("defillama", "defillama_quote", _LLAMA_BTC, None),
+    ):
+        measured = []
+        age = _fetch(run, source, url, lambda doc, ms: _probe_quote_age(doc, venue, ms),
+                     method="POST" if payload else "GET", payload=payload, ref="BTC",
+                     observe=lambda start, end, reason: measured.append((start, end, reason)))
+        if not measured:
+            unobserved.append(venue)
+            probes[venue] = {"attempted": 0, "rest_rtt_ms": None, "quote_age_ms": None,
+                             "success_rate_pct": None, "error_rate_pct": None, "reason": run.errors[-1]["reason"]}
+            continue
+        start, end, reason = measured[0]
+        rtt = end - start if end >= start else None
+        if rtt is None:
+            run.reject(source, "receipt_clock_reversed", "BTC")
+            reason, age = "receipt_clock_reversed", None
+        if reason is not None:
+            unobserved.append(venue)
+        else:
+            # REST-only observations cannot establish websocket or order-path health.
+            samples.append(sla.VenueProbeSample(
+                venue, end, rtt, 0, 0, age, 0, 0, 0, 0, 0, False,
+            ))
+        probes[venue] = {"attempted": 1, "rest_rtt_ms": rtt, "quote_age_ms": age,
+                         "success_rate_pct": 100 if reason is None else 0,
+                         "error_rate_pct": 0 if reason is None else 100, "reason": reason}
+    now_ms = run.receipt_ms()
+    # Expected venues with failed or skipped probes are represented without
+    # latency or freshness samples. Their measured outcomes stay in feed status.
+    prior = {venue: sla.PriorVenueState(sla.CIRCUIT_OPEN, now_ms) for venue in unobserved}
+    snapshot = _engine(run, lambda: sla.build_venue_sla_snapshot(samples, now_ms=now_ms, prior_venue_states=prior))
+    valid = snapshot is not None and any(probe["success_rate_pct"] == 100 for probe in probes.values())
+    return _verified_result("venue_sla", run, now_ms, snapshot, valid,
+                            ("websocket", "order_ack", "clock_skew", "sequence_gaps", "rate_limit_usage"),
+                            {"rest_probes": probes})
+
+
 ADAPTERS = {
     "vol": fetch_deribit_vol_surface,
     "onchain": fetch_defillama_onchain_flow,
     "tca": fetch_hl_l2_tca,
     "oev": fetch_multi_oracle_oev,
+    "funding_basis": fetch_funding_basis_snapshot,
+    "liq_squeeze": fetch_liq_squeeze_snapshot,
+    "mm_quoting": fetch_mm_quoting_snapshot,
+    "sor": fetch_sor_plan_snapshot,
+    "venue_sla": fetch_venue_sla_snapshot,
 }
 
 
@@ -1137,6 +1673,29 @@ def snapshot_text(feed: str, snapshot: Mapping) -> str:
     if feed == "onchain":
         return onchain.canonical_json(snapshot)
     return _plain_json(snapshot)
+
+
+def _snapshot_verified(feed, snapshot):
+    if (not isinstance(snapshot, Mapping) or snapshot.get("schema") != ENGINE_SCHEMAS[feed]
+            or snapshot.get("paper_shadow_only") is not PAPER_SHADOW_ONLY
+            or snapshot.get("live_order_capable") is not LIVE_ORDER_CAPABLE):
+        return False
+    verify = ENGINE_VERIFIERS.get(feed)
+    try:
+        if verify is not None:
+            return verify(snapshot)
+        body = dict(snapshot)
+        expected = body.pop("snapshot_sha256", None)
+        return expected == sha256(snapshot_text(feed, body).encode("utf-8")).hexdigest()
+    except (ValueError, TypeError, ArithmeticError, RecursionError):
+        return False
+
+
+def _verified_result(feed, run, now_ms, snapshot, valid, unmeasured=(), extra=None):
+    if snapshot is not None and not _snapshot_verified(feed, snapshot):
+        run.reject("engine", "snapshot_verification_failed")
+        snapshot = None
+    return _result(feed, run, now_ms, snapshot, valid, unmeasured, extra)
 
 
 def secret_like(text: str) -> bool:
@@ -1213,19 +1772,32 @@ def run_live_feeds(*, state_dir: Path, feeds: Sequence[str] = FEEDS, transport: 
         except Exception as exc:  # one adapter's crash never stops the others
             result = _crashed(feed, _clock_ms(clock(), "clock()"), exc)
         path = state_dir / STATE_FILES[feed]
+        body, refused = None, False
+        if result.valid or (write_on_error and result.snapshot is not None):
+            try:
+                body = snapshot_text(feed, result.snapshot)
+            except (ValueError, TypeError, ArithmeticError, RecursionError):
+                verified = False
+            else:
+                refused = secret_like(body)
+                verified = not refused and _snapshot_verified(feed, result.snapshot)
+            if not verified:
+                reason = "refused_secret_like_output" if refused else "snapshot_verification_failed"
+                result = replace(result, valid=False, snapshot=None,
+                                 errors=(*result.errors, {"source": "engine", "reason": reason}))
+                body = None
         row = result.status()
         row["path"] = path.as_posix()
-        body = None
-        if result.valid:
-            body, action = snapshot_text(feed, result.snapshot), "written"
-        elif write_on_error and result.snapshot is not None:
-            body, action = snapshot_text(feed, result.snapshot), "written_fail_closed"
+        if refused:
+            action = "refused_secret_like_output"
+        elif result.valid:
+            action = "written"
+        elif body is not None:
+            action = "written_fail_closed"
         elif write_on_error:
             body, action = _plain_json(error_envelope(result)), "written_error_envelope"
         else:
             action = "kept_previous" if path.exists() else "not_written"
-        if body is not None and secret_like(body):
-            body, action = None, "refused_secret_like_output"
         if body is not None and dry_run:
             action = "dry_run"
         elif body is not None:
@@ -1260,7 +1832,9 @@ def summary_line(status: Mapping) -> dict:
         sha = row.get("snapshot_sha256")
         feeds[feed] = {"valid": row["valid"], "action": row["action"], "path": row["path"],
                        "sha12": sha[:12] if isinstance(sha, str) else None, "error_count": row["error_count"],
-                       "errors": row["errors"][:5]}
+                       "errors": row["errors"][:5], "sources": row["sources"]}
+        if "rest_probes" in row:
+            feeds[feed]["rest_probes"] = row["rest_probes"]
         if "quorum_coverage" in row:  # core assets only on the console; HIP-3 markets stay in the status file
             feeds[feed]["quorum_coverage"] = {asset: cov["independent_providers"]
                                               for asset, cov in row["quorum_coverage"].items() if ":" not in asset}
