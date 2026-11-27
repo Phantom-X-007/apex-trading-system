@@ -12,8 +12,11 @@
  * (getTroveIdsCount / getTroveFromTroveIdsArray), so zombies are read like every other trove.
  *
  * Per scan (Multicall3 aggregate3 through readManyMulticall):
- *   round A  every verified branch: PriceFeed.fetchPrice() and TroveManager.getTroveIdsCount(). ONLY a fresh, positive,
- *            healthy fetchPrice() is used (never lastGoodPrice: a failing or zero oracle skips the branch:
+ *   round A  every verified branch: PriceFeed.fetchPrice(), TroveManager.shutdownTime(), PriceFeed.priceSource() (when
+ *            the feed has it) and TroveManager.getTroveIdsCount(), in one pass. ONLY a fresh, positive, healthy
+ *            fetchPrice() on a branch whose shutdownTime() reads exactly 0 is used: a shut-down branch (Felix's
+ *            MainnetPriceFeedBase then answers (lastGoodPrice, false)), a feed on its lastGoodPrice source, a failing or
+ *            zero oracle, or an unreadable shutdownTime() skips the branch (BRANCH_SHUTDOWN / PRICE_FEED_DISABLED /
  *            PRICE_UNAVAILABLE); the id list is re-enumerated when the count changes and every APEX_FELIX_IDS_EVERY_MS
  *   round B  getCurrentICR(id, price) + getLatestTroveData(id) (the deployed Felix ABI: entireDebt / entireColl from the
  *            LatestTroveData tuple) + getTroveStatus(id): every trove every APEX_FELIX_FULL_EVERY_MS, the at-risk ones
@@ -54,7 +57,15 @@
  * Branches: APEX_FELIX_TROVE_MANAGERS, a JSON array of { branch, troveManager, priceFeed, collDecimals, mcrBp,
  * collToken? } or a comma-separated list of branch:troveManager:priceFeed:decimals:mcrBp[:collToken]. Default: the
  * HYPE, UBTC and kHYPE descriptors with NO addresses (each is skipped, fail closed, until the owner sets verified
- * addresses). A branch without a known collateral token is simulated but never sent (its proceeds cannot be probed).
+ * addresses). The PAYOUT token (what the liquidator is paid in) is resolved on chain at verification:
+ * TroveManager.activePool().collToken(), else TroveManager.addressesRegistry().collToken() (Felix's UBTC branch pays
+ * the 18-decimal feUBTC wrapper, not 8-decimal UBTC), with its decimals(). Unresolved, a zero address, decimals outside
+ * [1, 18], or a disagreement with the configured collToken / decimals keeps the branch off (COLL_TOKEN_UNVERIFIED /
+ * COLL_TOKEN_MISMATCH / COLL_DECIMALS_MISMATCH). The verified token and decimals drive the proceeds probe and the cap.
+ *
+ * Untrusted text is never persisted: RPC failures and reverts are recorded as allowlisted codes only (RPC_*,
+ * REVERT_ERROR_STRING, REVERT_PANIC_0x.., REVERT_SELECTOR_0x........, REVERT_<an error of this ABI>), and a HALT file's
+ * text is reported as HALT_FILE_PRESENT.
  *
  * Usage:
  *   node mev_bot/felix_cdp_keeper.mjs --once
@@ -67,7 +78,7 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import {
   CHAIN_ID, ROOT, TOKENS, MULTICALL3, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, redactUrl, sanitizeLogText, createCoalescedRunner,
-  sleep, fetchHlMids, readManyMulticall, hasMulticall3, ethCall, decodeResult, revertDataOf,
+  sleep, fetchHlMids, readManyMulticall, hasMulticall3, ethCall, decodeResult,
 } from "./hyperevm_common.mjs";
 import { Breaker, feePlan, smallBlockLimit } from "./keeper_engine.mjs";
 import { assertLaunchLockIntact } from "./verify_launch_lock.mjs";
@@ -99,73 +110,124 @@ export const FELIX_IFACE = Object.freeze({
     "function getCurrentICR(uint256 _troveId, uint256 _price) view returns (uint256)",
     "function getLatestTroveData(uint256 _troveId) view returns ((uint256 entireDebt,uint256 entireColl,uint256 redistDebtGain,uint256 redistCollGain,uint256 accruedInterest,uint256 recordedDebt,uint256 annualInterestRate,uint256 weightedRecordedDebt,uint256 accruedBatchManagementFee,uint256 lastInterestRateAdjTime) trove)",
     "function getTroveStatus(uint256 _troveId) view returns (uint8)",
+    "function shutdownTime() view returns (uint256)",
+    "function activePool() view returns (address)",
+    "function addressesRegistry() view returns (address)",
     "function batchLiquidateTroves(uint256[] _troveArray)",
     "error NothingToLiquidate()",
     "error EmptyData()",
   ]),
   priceFeed: new ethers.Interface([
     "function fetchPrice() returns (uint256 price, bool newOracleFailureDetected)",
+    "function priceSource() view returns (uint8)",
   ]),
+  // ActivePool and AddressesRegistry: the branch's collateral (payout) token
+  collSource: new ethers.Interface(["function collToken() view returns (address)"]),
   multicall3: new ethers.Interface([
     "function aggregate3((address target,bool allowFailure,bytes callData)[] calls) payable returns ((bool success,bytes returnData)[] returnData)",
     "function getEthBalance(address addr) view returns (uint256 balance)",
   ]),
-  erc20: new ethers.Interface(["function balanceOf(address owner) view returns (uint256)"]),
+  erc20: new ethers.Interface(["function balanceOf(address owner) view returns (uint256)", "function decimals() view returns (uint8)"]),
 });
+// Liquity V2 MainnetPriceFeedBase.PriceSource: { primary, ETHUSDxCanonical, lastGoodPrice }. A feed on lastGoodPrice has
+// been disabled (and its branch shut down): its fetchPrice() answers (lastGoodPrice, false).
+export const PRICE_SOURCE_LAST_GOOD = 2;
 const ERROR_STRING = new ethers.Interface(["error Error(string)", "error Panic(uint256)"]);
 
 // Felix HyperEVM branches (research: apex/felix_cdp_liquidation_watcher.py). Addresses are left UNSET on purpose: a
-// branch is scanned only once the owner sets addresses verified on chain (APEX_FELIX_TROVE_MANAGERS).
+// branch is scanned only once the owner sets addresses verified on chain (APEX_FELIX_TROVE_MANAGERS). Every branch's
+// payout token is resolved on chain (collToken null here): Liquity V2 collateral is 18-decimal, so the UBTC branch pays
+// the 18-decimal feUBTC wrapper, and all three descriptors say 18.
 export const DEFAULT_FELIX_BRANCHES = Object.freeze([
-  Object.freeze({ branch: "HYPE", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: TOKENS.WHYPE.address }),
-  Object.freeze({ branch: "UBTC", troveManager: "", priceFeed: "", collDecimals: 8, mcrBp: 11_000, collToken: TOKENS.UBTC.address }),
-  Object.freeze({ branch: "kHYPE", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: TOKENS.kHYPE.address }),
+  Object.freeze({ branch: "HYPE", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: null }),
+  Object.freeze({ branch: "UBTC", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 11_000, collToken: null }),
+  Object.freeze({ branch: "kHYPE", troveManager: "", priceFeed: "", collDecimals: 18, mcrBp: 12_000, collToken: null }),
 ]);
-const COLL_TOKEN_BY_BRANCH = { HYPE: TOKENS.WHYPE.address, WHYPE: TOKENS.WHYPE.address, UBTC: TOKENS.UBTC.address, KHYPE: TOKENS.kHYPE.address, UETH: TOKENS.UETH.address };
 
 // -------------------------------------------------------------------------------------------------------------
-// Untrusted text: structured codes + sanitized detail
+// Untrusted text: allowlisted codes only
 // -------------------------------------------------------------------------------------------------------------
-/** A short, scrubbed detail of untrusted text: sanitizeLogText (URLs, tokens, key=value credentials, 64-hex), then every
- * run of 20+ token characters (an unknown-format API key looks like one) masked, then cut. */
+/** A short, scrubbed form of untrusted text for diagnostics that are NOT persisted (sanitizeLogText, then every run of
+ * 20+ token characters masked, then cut). The keeper's logs, events and status never carry untrusted text at all. */
 export function safeDetail(text, max = 60) {
   const s = sanitizeLogText(typeof text === "string" ? text : (text?.shortMessage || text?.message || String(text ?? "")));
   return s.replace(/[A-Za-z0-9+/=_-]{20,}/g, "***").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
-/** A structured code for an RPC / transport failure (persisted instead of the raw message). */
+// Every code an untrusted RPC failure can become (nothing else from an RPC message is ever recorded)
+export const RPC_ERROR_CODES = Object.freeze([
+  "RPC_TRANSPORT_ERROR", "RPC_BAD_RESPONSE", "RPC_METHOD_NOT_FOUND", "RPC_RATE_LIMITED", "RPC_CALL_REVERTED", "RPC_TIMEOUT", "RPC_ERROR",
+]);
+
+/** An allowlisted code for an RPC / transport failure: the message is only classified, never copied. */
 export function felixErrorCode(err) {
   const msg = String(err?.shortMessage || err?.message || err || "");
-  if (err?.transport) return err.network ? "RPC_UNREACHABLE" : "RPC_BAD_RESPONSE";
+  if (err?.transport) return err.network ? "RPC_TRANSPORT_ERROR" : "RPC_BAD_RESPONSE";
   if (err?.code === -32601 || /method not found|not supported|unsupported method|does not exist/i.test(msg)) return "RPC_METHOD_NOT_FOUND";
   if (err?.code === -32005 || err?.code === 429 || /rate limit/i.test(msg)) return "RPC_RATE_LIMITED";
-  if (err?.code === 3 || /revert/i.test(msg)) return "EXECUTION_REVERTED";
+  if (err?.code === 3 || /revert/i.test(msg)) return "RPC_CALL_REVERTED";
   if (/timeout|timed out|abort/i.test(msg)) return "RPC_TIMEOUT";
-  if (/ECONNREFUSED|ENOTFOUND|ECONNRESET|EAI_AGAIN|socket|network|fetch failed/i.test(msg)) return "RPC_UNREACHABLE";
+  if (/ECONNREFUSED|ENOTFOUND|ECONNRESET|EAI_AGAIN|socket|network|fetch failed/i.test(msg)) return "RPC_TRANSPORT_ERROR";
   return "RPC_ERROR";
 }
 
-/** code (sanitized detail): the only form an untrusted error takes in this keeper's logs, events and status. */
-export function felixErr(err, max = 60) {
-  return `${felixErrorCode(err)} (${safeDetail(err, max)})`;
+/** The only form an untrusted error takes in this keeper's logs, events and status: its allowlisted code. */
+export function felixErr(err) {
+  return felixErrorCode(err);
 }
 
-/** The decoded reason of a reverted eth_call / eth_estimateGas: our ABI's error names and Panic codes as they are, an
- * Error(string) as REVERT_STRING plus a sanitized detail, anything else as its 4-byte selector. */
-export function felixRevertReason(err) {
-  const d = revertDataOf(err);
-  if (d) {
-    try {
-      const p = FELIX_IFACE.troveManager.parseError(d) || ERROR_STRING.parseError(d);
-      if (p?.name === "Error") return `REVERT_STRING: ${safeDetail(String(p.args[0]), 80)}`;
-      if (p?.name === "Panic") return `PANIC: 0x${BigInt(p.args[0]).toString(16)}`;
-      if (p) return p.name;
-    } catch {
-      // undecodable: the selector below
+const OWN_ERRORS = new Set(FELIX_IFACE.troveManager.fragments.filter((f) => f.type === "error").map((f) => f.name));
+
+/** Revert data from the error's structured fields only (never hex scraped out of a message string). */
+function structuredRevertData(err) {
+  let e = err;
+  for (let i = 0; i < 6 && e; i++) {
+    for (const d of [e.data, e?.data?.data, e?.info?.error?.data, e?.error?.data]) {
+      if (typeof d === "string" && /^0x[0-9a-fA-F]{8,}$/.test(d)) return d;
     }
-    return /^0x[0-9a-fA-F]{8}/.test(d) ? d.slice(0, 10) : "REVERT_UNDECODABLE";
+    e = e.error || e.info?.error || e.cause;
   }
-  return `NO_REVERT_DATA ${felixErr(err, 40)}`;
+  return null;
+}
+
+/**
+ * The reason of a reverted eth_call / eth_estimateGas, as an allowlisted code only: REVERT_<name> for an error of this
+ * ABI, REVERT_PANIC_0x<code>, REVERT_ERROR_STRING (the string itself is untrusted and dropped), REVERT_SELECTOR_0x<4
+ * bytes> for anything else, RPC_CALL_REVERTED / an RPC code without revert data.
+ */
+export function felixRevertReason(err) {
+  const d = structuredRevertData(err);
+  if (d) {
+    let p = null;
+    try {
+      p = FELIX_IFACE.troveManager.parseError(d) || ERROR_STRING.parseError(d);
+    } catch {
+      p = null;
+    }
+    if (p?.name === "Error") return "REVERT_ERROR_STRING";
+    if (p?.name === "Panic") {
+      try {
+        return `REVERT_PANIC_0x${BigInt(p.args[0]).toString(16)}`;
+      } catch {
+        return "REVERT_PANIC";
+      }
+    }
+    if (p && OWN_ERRORS.has(p.name)) return `REVERT_${p.name}`;
+    return `REVERT_SELECTOR_${d.slice(0, 10).toLowerCase()}`;
+  }
+  const code = felixErrorCode(err);
+  return code === "RPC_ERROR" && err?.code === 3 ? "RPC_CALL_REVERTED" : code;
+}
+
+/** A breaker gate reason for the record: the breaker's own messages as they are, a HALT file's text (written by
+ * anyone) as HALT_FILE_PRESENT. */
+function gateReason(reason) {
+  return /^HALT file/.test(String(reason || "")) ? "HALT_FILE_PRESENT" : String(reason || "").slice(0, 300);
+}
+
+/** An Error whose message this keeper wrote itself (config, arming): safe to print as is. */
+function ownError(message) {
+  return Object.assign(new Error(message), { felixOwn: true });
 }
 
 // -------------------------------------------------------------------------------------------------------------
@@ -181,22 +243,23 @@ function strictInt(v) {
 function branchAddress(value, what, branch) {
   const s = String(value ?? "").trim();
   if (!s || s.toLowerCase() === "none") return "";
-  if (!ethers.isAddress(s)) throw new Error(`config APEX_FELIX_TROVE_MANAGERS: ${what} of branch ${branch} is not an address`);
+  if (!ethers.isAddress(s)) throw ownError(`config APEX_FELIX_TROVE_MANAGERS: ${what} of branch ${branch} is not an address`);
   return ethers.getAddress(s);
 }
 
 function validateBranch(row, i) {
   const branch = String(row?.branch ?? "").trim();
-  if (!/^[A-Za-z0-9_]{1,16}$/.test(branch)) throw new Error(`config APEX_FELIX_TROVE_MANAGERS entry ${i + 1}: branch name must be 1-16 letters, digits or _`);
+  if (!/^[A-Za-z0-9_]{1,16}$/.test(branch)) throw ownError(`config APEX_FELIX_TROVE_MANAGERS entry ${i + 1}: branch name must be 1-16 letters, digits or _`);
   const collDecimals = strictInt(row?.collDecimals);
   // a missing / blank / non-integer value never becomes 0: collateral decimals must be an integer in [1, 18]
-  if (!Number.isInteger(collDecimals) || collDecimals < 1 || collDecimals > 18) throw new Error(`config APEX_FELIX_TROVE_MANAGERS: decimals of branch ${branch} must be an integer in [1, 18]`);
+  if (!Number.isInteger(collDecimals) || collDecimals < 1 || collDecimals > 18) throw ownError(`config APEX_FELIX_TROVE_MANAGERS: decimals of branch ${branch} must be an integer in [1, 18]`);
   const mcrBp = strictInt(row?.mcrBp);
   // MCR is a ratio above 100 %: 10,001 bp at least (an MCR at or below 100 % would liquidate solvent troves)
-  if (!Number.isInteger(mcrBp) || mcrBp <= 10_000 || mcrBp > 50_000) throw new Error(`config APEX_FELIX_TROVE_MANAGERS: mcrBp of branch ${branch} must be an integer in (10000, 50000]`);
+  if (!Number.isInteger(mcrBp) || mcrBp <= 10_000 || mcrBp > 50_000) throw ownError(`config APEX_FELIX_TROVE_MANAGERS: mcrBp of branch ${branch} must be an integer in (10000, 50000]`);
   const troveManager = branchAddress(row?.troveManager, "troveManager", branch);
   const priceFeed = branchAddress(row?.priceFeed, "priceFeed", branch);
-  const collToken = branchAddress(row?.collToken, "collToken", branch) || COLL_TOKEN_BY_BRANCH[branch.toUpperCase()] || null;
+  // an EXPECTED payout token only when configured: the payout token itself is always resolved on chain (verifyBranch)
+  const collToken = branchAddress(row?.collToken, "collToken", branch) || null;
   return { branch, troveManager, priceFeed, collDecimals, mcrBp, collToken };
 }
 
@@ -215,24 +278,24 @@ export function parseFelixBranches(raw) {
     try {
       j = JSON.parse(s);
     } catch {
-      throw new Error("config APEX_FELIX_TROVE_MANAGERS is not valid JSON");
+      throw ownError("config APEX_FELIX_TROVE_MANAGERS is not valid JSON");
     }
-    if (!Array.isArray(j)) throw new Error("config APEX_FELIX_TROVE_MANAGERS JSON must be an array");
+    if (!Array.isArray(j)) throw ownError("config APEX_FELIX_TROVE_MANAGERS JSON must be an array");
     rows = j.map((o) => ({ branch: o?.branch, troveManager: o?.troveManager, priceFeed: o?.priceFeed, collDecimals: o?.collDecimals ?? o?.decimals, mcrBp: o?.mcrBp, collToken: o?.collToken }));
   } else {
     rows = s.split(",").map((x) => x.trim()).filter(Boolean).map((d, i) => {
       const parts = d.split(":").map((x) => x.trim());
-      if (parts.length !== 5 && parts.length !== 6) throw new Error(`config APEX_FELIX_TROVE_MANAGERS entry ${i + 1} is not branch:troveManager:priceFeed:decimals:mcrBp[:collToken]`);
+      if (parts.length !== 5 && parts.length !== 6) throw ownError(`config APEX_FELIX_TROVE_MANAGERS entry ${i + 1} is not branch:troveManager:priceFeed:decimals:mcrBp[:collToken]`);
       const [branch, troveManager, priceFeed, collDecimals, mcrBp, collToken] = parts;
       return { branch, troveManager, priceFeed, collDecimals, mcrBp, collToken };
     });
   }
-  if (!rows.length) throw new Error("config APEX_FELIX_TROVE_MANAGERS lists no branch");
+  if (!rows.length) throw ownError("config APEX_FELIX_TROVE_MANAGERS lists no branch");
   const out = rows.map(validateBranch);
   const names = new Set();
   for (const b of out) {
     const k = b.branch.toLowerCase();
-    if (names.has(k)) throw new Error(`config APEX_FELIX_TROVE_MANAGERS lists branch ${b.branch} twice`);
+    if (names.has(k)) throw ownError(`config APEX_FELIX_TROVE_MANAGERS lists branch ${b.branch} twice`);
     names.add(k);
   }
   return out;
@@ -249,18 +312,18 @@ export function loadFelixConfig(env = process.env) {
     const raw = env[k];
     const v = raw === undefined || raw === "" ? d : Number(raw);
     // the value itself is never echoed (a mistyped secret must not land in a log)
-    if (!Number.isFinite(v) || v < min || v > max || (integer && !Number.isInteger(v))) throw new Error(`config ${k} is not a${integer ? "n integer" : " number"} in [${min}, ${max}]`);
+    if (!Number.isFinite(v) || v < min || v > max || (integer && !Number.isInteger(v))) throw ownError(`config ${k} is not a${integer ? "n integer" : " number"} in [${min}, ${max}]`);
     return v;
   };
   const wei = (k, d) => {
     const s = String(env[k] ?? "").trim() || d;
-    if (!/^\d{1,40}$/.test(s)) throw new Error(`config ${k} must be a wei integer`);
+    if (!/^\d{1,40}$/.test(s)) throw ownError(`config ${k} must be a wei integer`);
     return BigInt(s);
   };
   const addr = (k) => {
     const s = String(env[k] ?? "").trim();
     if (!s) return "";
-    if (!ethers.isAddress(s)) throw new Error(`config ${k} is not an address`);
+    if (!ethers.isAddress(s)) throw ownError(`config ${k} is not an address`);
     return ethers.getAddress(s);
   };
   const minOperatorHype = num("APEX_FELIX_MIN_OPERATOR_HYPE", 0.15, { min: 0, max: 1_000_000 });
@@ -321,6 +384,56 @@ export function pickPrice(fetchRes) {
   const price = BigInt(f[0]);
   if (f[1] !== false || price <= 0n) return null;
   return { priceE18: price, source: "fetchPrice" };
+}
+
+/** The branch-head reads, in this order inside ONE Multicall3 pass: fetchPrice() first (it may itself shut the branch
+ * down), then shutdownTime(), then priceSource() (optional: a feed without it answers nothing). */
+export function branchHeadCalls(b) {
+  return [
+    ethCall(b.priceFeed, FELIX_IFACE.priceFeed, "fetchPrice"),
+    ethCall(b.troveManager, FELIX_IFACE.troveManager, "shutdownTime"),
+    ethCall(b.priceFeed, FELIX_IFACE.priceFeed, "priceSource"),
+  ];
+}
+export const BRANCH_HEAD_READS = 3;
+
+/**
+ * The branch state a liquidation may use: shutdownTime() must read exactly 0 (unreadable or non-zero: BRANCH_SHUTDOWN;
+ * a shut-down Felix branch's feed answers (lastGoodPrice, false), which pickPrice alone would accept), priceSource()
+ * must not be lastGoodPrice when the feed answers it (PRICE_FEED_DISABLED), and fetchPrice() must be fresh, positive
+ * and healthy (PRICE_UNAVAILABLE). { ok, priceE18 } or { ok: false, reason }.
+ */
+export function pickBranchHead(fetchRes, shutdownRes, sourceRes = null) {
+  const sd = decodeResult(FELIX_IFACE.troveManager, "shutdownTime", shutdownRes);
+  if (!sd || BigInt(sd[0]) !== 0n) return { ok: false, reason: "BRANCH_SHUTDOWN" };
+  const src = sourceRes ? decodeResult(FELIX_IFACE.priceFeed, "priceSource", sourceRes) : null;
+  if (src && Number(src[0]) === PRICE_SOURCE_LAST_GOOD) return { ok: false, reason: "PRICE_FEED_DISABLED" };
+  const px = pickPrice(fetchRes);
+  if (!px) return { ok: false, reason: "PRICE_UNAVAILABLE" };
+  return { ok: true, ...px };
+}
+
+const HEX_QTY = /^0x[0-9a-fA-F]{1,64}$/;
+
+/**
+ * A mined receipt for exactly this transaction, as eth_getTransactionReceipt returns it: an object whose
+ * transactionHash is expectedHash, whose blockNumber and gasUsed are positive hex quantities, and whose status is
+ * "0x1" or "0x0". Anything else ({}, null, another hash, a partial or malformed object) is NOT a receipt: the send
+ * stays unresolved (its pending record is kept and no gas is charged on it).
+ */
+export function isValidMinedReceipt(receipt, expectedHash) {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
+  if (typeof expectedHash !== "string" || typeof receipt.transactionHash !== "string") return false;
+  if (receipt.transactionHash.toLowerCase() !== expectedHash.toLowerCase()) return false;
+  if (typeof receipt.blockNumber !== "string" || !HEX_QTY.test(receipt.blockNumber) || BigInt(receipt.blockNumber) <= 0n) return false;
+  if (typeof receipt.gasUsed !== "string" || !HEX_QTY.test(receipt.gasUsed) || BigInt(receipt.gasUsed) <= 0n) return false;
+  return receipt.status === "0x1" || receipt.status === "0x0";
+}
+
+/** The receipt's effective gas price when it is a clean hex quantity, else `fallback` (the worst case). */
+function receiptGasPrice(rc, fallback) {
+  for (const v of [rc?.effectiveGasPrice, rc?.gasPrice]) if (typeof v === "string" && HEX_QTY.test(v)) return BigInt(v);
+  return BigInt(fallback ?? 0);
 }
 
 /** The three reads of every trove, in order: getCurrentICR(id, price), getLatestTroveData(id), getTroveStatus(id)
@@ -574,7 +687,7 @@ export function createFelixKeeper({
             try {
               out.push({ ok: true, result: await provider.send(m, p) });
             } catch (err) {
-              out.push({ ok: false, error: { message: felixErr(err), data: revertDataOf(err) } });
+              out.push({ ok: false, error: { message: felixErr(err), data: structuredRevertData(err) } });
             }
           }
           return out;
@@ -622,8 +735,10 @@ export function createFelixKeeper({
   }
 
   /**
-   * Reconcile the pending record on chain: a receipt for its hash, or a mined nonce strictly above its nonce, clears it
-   * (the receipt's gas is charged to the breaker). Anything else keeps it, and every send stays refused.
+   * Reconcile the pending record on chain: a VALID mined receipt for its hash (isValidMinedReceipt), or a mined nonce
+   * strictly above its nonce, clears it (the receipt's gas is charged to the breaker, at the worst-case maxFeePerGas
+   * when the receipt has no clean gas price). null, {}, another hash or a malformed receipt is unresolved: the record is
+   * kept, nothing is charged, every send stays refused.
    */
   async function reconcilePending(via) {
     const p = readPending();
@@ -641,13 +756,22 @@ export function createFelixKeeper({
     let mined = null;
     try {
       rc = await via.call("eth_getTransactionReceipt", [rec.hash]);
-      if (!rc) mined = Number(BigInt(await via.call("eth_getTransactionCount", [rec.from, "latest"])));
+      if (rc != null && !isValidMinedReceipt(rc, rec.hash)) {
+        return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: "PENDING_TX_UNRECONCILED: RECEIPT_MALFORMED (not a mined receipt for this hash); every send stays refused" };
+      }
+      if (rc == null) {
+        const n = await via.call("eth_getTransactionCount", [rec.from, "latest"]);
+        if (typeof n !== "string" || !HEX_QTY.test(n)) {
+          return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: "PENDING_TX_UNRECONCILED: NONCE_MALFORMED; every send stays refused" };
+        }
+        mined = Number(BigInt(n));
+      }
     } catch (err) {
-      return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: `PENDING_TX_UNRECONCILED: lookup failed (${felixErr(err, 40)})` };
+      return { ok: false, pending: true, hash: rec.hash, nonce: rec.nonce, reason: `PENDING_TX_UNRECONCILED: lookup failed (${felixErr(err)})` };
     }
     if (rc) {
-      const gasWei = BigInt(rc.gasUsed ?? 0) * BigInt(rc.effectiveGasPrice ?? rc.gasPrice ?? 0);
-      const success = Number(BigInt(rc.status ?? 0)) === 1;
+      const gasWei = BigInt(rc.gasUsed) * receiptGasPrice(rc, rec.maxFeePerGas);
+      const success = rc.status === "0x1";
       if (!rec.charged) state.breaker.record({ status: success ? "RECONCILED_SUCCESS" : "TX_REVERTED_ONCHAIN", gasWei, hypeUsd: rec.hypeUsd ?? null });
       clearPending();
       state.pending = null;
@@ -670,31 +794,57 @@ export function createFelixKeeper({
     try {
       r = await via.call("eth_usingBigBlocks", [address]);
     } catch (err) {
-      return { ok: false, reason: `BIG_BLOCKS_UNVERIFIED: eth_usingBigBlocks failed (${felixErr(err, 40)})` };
+      return { ok: false, reason: `BIG_BLOCKS_UNVERIFIED: eth_usingBigBlocks failed (${felixErr(err)})` };
     }
     if (r === false) return { ok: true, usingBigBlocks: false };
     if (r === true) return { ok: false, bigBlocks: true, reason: "BIG_BLOCKS: the liquidator is on big blocks (switch it off with hl_big_blocks.mjs --off)" };
     return { ok: false, reason: "BIG_BLOCKS_UNVERIFIED: eth_usingBigBlocks did not answer a boolean false" };
   }
 
-  /** A set branch must answer: code at the TroveManager and the PriceFeed, getTroveIdsCount() and a healthy price. */
+  /**
+   * A set branch must answer: code at the TroveManager and the PriceFeed, getTroveIdsCount(), a usable branch head
+   * (pickBranchHead: not shut down, feed not disabled, healthy price), and a PAYOUT token resolved on chain:
+   * TroveManager.activePool().collToken(), else TroveManager.addressesRegistry().collToken() (both, when both answer,
+   * must agree), a non-zero address whose decimals() is an integer in [1, 18] equal to the configured decimals, and
+   * equal to the configured collToken when one is set. Anything else keeps the branch off (re-checked every minute).
+   */
   async function verifyBranch(b) {
     b.checkedAt = now();
     if (b.unset) return b;
+    const fail = (code) => Object.assign(new Error(code), { felixCode: code });
     try {
       const [tmCode, pfCode] = await Promise.all([rpc.call("eth_getCode", [b.troveManager, "latest"]), rpc.call("eth_getCode", [b.priceFeed, "latest"])]);
-      if (!tmCode || tmCode === "0x") throw new Error("NO_CODE_AT_TROVE_MANAGER");
-      if (!pfCode || pfCode === "0x") throw new Error("NO_CODE_AT_PRICE_FEED");
+      if (!tmCode || tmCode === "0x") throw fail("NO_CODE_AT_TROVE_MANAGER");
+      if (!pfCode || pfCode === "0x") throw fail("NO_CODE_AT_PRICE_FEED");
       const res = await readManyMulticall(rpc, [
         ethCall(b.troveManager, FELIX_IFACE.troveManager, "getTroveIdsCount"),
-        ethCall(b.priceFeed, FELIX_IFACE.priceFeed, "fetchPrice"),
+        ...branchHeadCalls(b),
+        ethCall(b.troveManager, FELIX_IFACE.troveManager, "activePool"),
+        ethCall(b.troveManager, FELIX_IFACE.troveManager, "addressesRegistry"),
       ], { chunkSize: config.multicallChunk });
-      if (decodeResult(FELIX_IFACE.troveManager, "getTroveIdsCount", res[0])?.[0] == null) throw new Error("TROVE_MANAGER_ABI_MISMATCH");
-      if (!pickPrice(res[1])) throw new Error("PRICE_UNAVAILABLE");
-      Object.assign(b, { ok: true, reason: null });
+      if (decodeResult(FELIX_IFACE.troveManager, "getTroveIdsCount", res[0])?.[0] == null) throw fail("TROVE_MANAGER_ABI_MISMATCH");
+      const head = pickBranchHead(res[1], res[2], res[3]);
+      if (!head.ok) throw fail(head.reason);
+      const addrOf = (r, fn) => {
+        const a = decodeResult(FELIX_IFACE.troveManager, fn, r)?.[0];
+        return a && a !== ethers.ZeroAddress ? ethers.getAddress(a) : null;
+      };
+      const sources = [addrOf(res[4], "activePool"), addrOf(res[5], "addressesRegistry")].filter(Boolean);
+      if (!sources.length) throw fail("COLL_TOKEN_UNVERIFIED");
+      const tokRes = await readManyMulticall(rpc, sources.map((s) => ethCall(s, FELIX_IFACE.collSource, "collToken")), { chunkSize: config.multicallChunk });
+      const tokens = [...new Set(tokRes.map((r) => decodeResult(FELIX_IFACE.collSource, "collToken", r)?.[0])
+        .filter((t) => t && t !== ethers.ZeroAddress).map((t) => ethers.getAddress(t)))];
+      if (tokens.length !== 1) throw fail("COLL_TOKEN_UNVERIFIED");                 // none, or the two sources disagree
+      const payoutToken = tokens[0];
+      if (b.collToken && ethers.getAddress(b.collToken) !== payoutToken) throw fail("COLL_TOKEN_MISMATCH");
+      const [decRes] = await readManyMulticall(rpc, [ethCall(payoutToken, FELIX_IFACE.erc20, "decimals")], { chunkSize: config.multicallChunk });
+      const dec = decodeResult(FELIX_IFACE.erc20, "decimals", decRes)?.[0];
+      const payoutDecimals = dec == null ? NaN : Number(dec);
+      if (!Number.isInteger(payoutDecimals) || payoutDecimals < 1 || payoutDecimals > 18) throw fail("COLL_TOKEN_UNVERIFIED");
+      if (payoutDecimals !== b.collDecimals) throw fail("COLL_DECIMALS_MISMATCH");
+      Object.assign(b, { ok: true, reason: null, payoutToken, payoutDecimals });
     } catch (err) {
-      const code = /^[A-Z_]+$/.test(String(err?.message)) ? err.message : felixErr(err);
-      Object.assign(b, { ok: false, reason: `UNVERIFIED: ${code}` });
+      Object.assign(b, { ok: false, reason: `UNVERIFIED: ${err?.felixCode || felixErr(err)}`, payoutToken: null, payoutDecimals: null });
     }
     return b;
   }
@@ -702,12 +852,12 @@ export function createFelixKeeper({
   async function init() {
     if (config.liveArmed) {
       if (!signer || typeof signer.signTransaction !== "function" || typeof signer.getAddress !== "function") {
-        throw new Error("APEX_FELIX_LIVE_ARMED=1 requires a local signing key (APEX_FELIX_KEEPER_KEY)");
+        throw ownError("APEX_FELIX_LIVE_ARMED=1 requires a local signing key (APEX_FELIX_KEEPER_KEY)");
       }
-      if (!bcast) throw new Error("APEX_FELIX_LIVE_ARMED=1 requires the broadcasting provider (send)");
+      if (!bcast) throw ownError("APEX_FELIX_LIVE_ARMED=1 requires the broadcasting provider (send)");
       const me = ethers.getAddress(await signer.getAddress());
       const sb = await checkSmallBlocks(me, bcast);
-      if (!sb.ok) throw new Error(`refusing to arm: ${sb.reason}`);
+      if (!sb.ok) throw ownError(`refusing to arm: ${sb.reason}`);
       state.bigBlocks = sb;
       state.from = me;
       state.armed = true;
@@ -753,16 +903,16 @@ export function createFelixKeeper({
 
   /** The proceeds probe (buildProceedsProbe) through `via` at "latest". */
   async function simulateProceeds(plan, branch, via, priceE18, hypeUsdE18) {
-    if (!branch?.collToken) return { ok: false, reason: "NO_COLL_TOKEN: the proceeds cannot be probed" };
+    if (!branch?.payoutToken) return { ok: false, reason: "NO_COLL_TOKEN: the payout token is not verified" };
     if (!(await hasMulticall3(via))) return { ok: false, reason: "NO_MULTICALL3: the proceeds cannot be probed" };
-    const probe = buildProceedsProbe({ troveManager: plan.troveManager, troveIds: plan.troveIds, collToken: branch.collToken });
+    const probe = buildProceedsProbe({ troveManager: plan.troveManager, troveIds: plan.troveIds, collToken: branch.payoutToken });
     let res;
     try {
       res = await via.call("eth_call", [{ to: MULTICALL3, data: probe.data, gas: ethers.toQuantity(PROBE_GAS) }, "latest"]);
     } catch (err) {
       return { ok: false, reason: `PROCEEDS_PROBE_FAILED: ${felixRevertReason(err)}` };
     }
-    return decodeProceedsProbe(probe, res, { collToken: branch.collToken, priceE18, hypeUsdE18 });
+    return decodeProceedsProbe(probe, res, { collToken: branch.payoutToken, priceE18, hypeUsdE18 });
   }
 
   /**
@@ -804,6 +954,8 @@ export function createFelixKeeper({
     };
   }
 
+  /** Poll the broadcast endpoint for a VALID mined receipt of `hash` (isValidMinedReceipt) until APEX_FELIX_TX_TIMEOUT_MS;
+   * null, {}, another hash or a malformed receipt never counts. null = no receipt in time (TX_TIMEOUT). */
   async function waitReceipt(hash) {
     const deadline = now() + config.txTimeoutMs;
     for (;;) {
@@ -813,7 +965,7 @@ export function createFelixKeeper({
       } catch {
         rc = null;
       }
-      if (rc) return rc;
+      if (isValidMinedReceipt(rc, hash)) return rc;
       if (now() >= deadline) return null;
       await sleepFn(receiptPollMs);
     }
@@ -824,7 +976,7 @@ export function createFelixKeeper({
     if (!state.armed) return { status: "DRY_RUN_NOT_ARMED" };
     if (!bcast) return { status: "SKIP_NO_BROADCAST_ENDPOINT" };
     const gate = state.breaker.canBroadcast();
-    if (!gate.ok) return { status: "BREAKER_BLOCKED", reason: gate.reason };
+    if (!gate.ok) return { status: "BREAKER_BLOCKED", reason: gateReason(gate.reason) };
     if (state.txInFlight) return { status: "SKIP_TX_IN_FLIGHT" };
     const pend = readPending();
     if (!pend.none) return { status: "SKIP_PENDING_TX_UNRECONCILED", reason: pend.corrupt ? `felix_pending_tx.json is ${pend.corrupt}` : `pending ${pend.record.hash} nonce ${pend.record.nonce}` };
@@ -845,7 +997,7 @@ export function createFelixKeeper({
           bcast.call("eth_getTransactionCount", [me, "latest"]),
           bcast.call("eth_getBalance", [me, "latest"]),
           checkSmallBlocks(me, bcast),
-          readManyMulticall(bcast, [ethCall(branch.priceFeed, FELIX_IFACE.priceFeed, "fetchPrice")], { chunkSize: config.multicallChunk }),
+          readManyMulticall(bcast, branchHeadCalls(branch), { chunkSize: config.multicallChunk }),
         ]);
       } catch (err) {
         return { status: "SKIP_PRESEND_READ_ERROR", reason: felixErr(err) };     // nothing sent, nothing charged
@@ -868,13 +1020,13 @@ export function createFelixKeeper({
       const ageS = fresh.headTimestamp == null ? null : Math.floor(now() / 1000) - fresh.headTimestamp;
       if (ageS == null || ageS > config.maxBlockAgeS) return { status: "SKIP_STALE_BLOCK", blockNumber: fresh.blockNumber, ageS };
       if (!fresh.fees.ok) return { status: "SKIP_GAS_CAP" };
-      const px = pickPrice(head[0]);
-      if (!px) return { status: "SKIP_PRICE_UNAVAILABLE", reason: "fetchPrice() is not fresh, positive and healthy on the broadcast endpoint" };
+      const px = pickBranchHead(head[0], head[1], head[2]);
+      if (!px.ok) return { status: `SKIP_${px.reason}`, reason: `${px.reason} on the broadcast endpoint` };
       // every batch trove must still be liquidatable at the fresh price, read on the broadcast endpoint
       const reads = await readManyMulticall(bcast, encodeTroveReadCalls(plan.troveManager, plan.troveIds, px.priceE18), { chunkSize: config.multicallChunk });
       const ctx = {
         priceE18: px.priceE18, hypeUsdE18, minDebtWei, gasCompWei: config.gasCompWei, collCompBp: config.collCompBp,
-        collCompCapRaw: collCompCapRaw(config.collCompCapUnits, branch.collDecimals), atRiskMarginBp: config.atRiskMarginBp,
+        collCompCapRaw: collCompCapRaw(config.collCompCapUnits, branch.payoutDecimals), atRiskMarginBp: config.atRiskMarginBp,
       };
       const now0 = decodeTroveReads(plan.troveIds, reads).map((r) => evaluateTroveCandidate(r, branch, ctx));
       const gone = now0.filter((e) => !e.liquidatable);
@@ -898,7 +1050,7 @@ export function createFelixKeeper({
       const room = state.breaker.room({ gasWei: worstGasWei, priorityWei: gasLimit * fees.maxPriorityFeePerGas });
       if (!room.ok) return { status: "SKIP_DAILY_BUDGET", reason: room.reason };
       const gateNow = state.breaker.canBroadcast();
-      if (!gateNow.ok) return { status: "BREAKER_BLOCKED", reason: gateNow.reason };
+      if (!gateNow.ok) return { status: "BREAKER_BLOCKED", reason: gateReason(gateNow.reason) };
       signing = true;
       const req = {
         type: 2, chainId: CHAIN_ID, to: plan.troveManager, data: resim.data, value: 0n, nonce: latestN, gasLimit,
@@ -909,11 +1061,11 @@ export function createFelixKeeper({
       // AFTER signing, BEFORE the broadcast: the HALT file and the persisted breaker state (re-read from disk) again,
       // and no other pending record; then the durable record of this one. No await sits between these and the send.
       const gateSigned = state.breaker.canBroadcast();
-      if (!gateSigned.ok) return { status: "BREAKER_BLOCKED_AFTER_SIGN", reason: gateSigned.reason };
+      if (!gateSigned.ok) return { status: "BREAKER_BLOCKED_AFTER_SIGN", reason: gateReason(gateSigned.reason) };
       if (!readPending().none) return { status: "SKIP_PENDING_TX_UNRECONCILED", reason: "a pending record appeared while signing" };
       const record = {
         hash: signedHash, nonce: latestN, from: me, branch: plan.branch, troveManager: plan.troveManager, troveIds: plan.troveIds.map(String),
-        signedAtUtc: new Date(now()).toISOString(), hypeUsd,
+        signedAtUtc: new Date(now()).toISOString(), hypeUsd, maxFeePerGas: fees.maxFeePerGas.toString(), gasLimit: gasLimit.toString(),
       };
       if (!writePending(record)) return { status: "SKIP_PENDING_RECORD_UNWRITABLE", reason: "felix_pending_tx.json could not be written durably: nothing was sent" };
       hash = signedHash;
@@ -931,7 +1083,7 @@ export function createFelixKeeper({
         }
         if (!seen) {
           state.breaker.record({ status: "AMBIGUOUS_SEND", hypeUsd });
-          return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `broadcast failed (${felixErr(err, 40)}) and the transaction is not visible; pending record kept` };
+          return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `broadcast failed (${felixErr(err)}) and the transaction is not visible; pending record kept` };
         }
       }
       state.lastTx = { hash, sentAt: new Date(t0).toISOString(), branch: plan.branch, troves: plan.troveIds.length };
@@ -940,11 +1092,11 @@ export function createFelixKeeper({
         state.breaker.record({ status: "TX_TIMEOUT", hypeUsd });
         return { status: "TX_TIMEOUT", txHash: hash, reason: "no receipt in time; pending record kept" };
       }
-      const effPrice = BigInt(rc.effectiveGasPrice ?? rc.gasPrice ?? fees.maxFeePerGas);
-      const gasUsed = BigInt(rc.gasUsed ?? 0);
+      const effPrice = receiptGasPrice(rc, fees.maxFeePerGas);         // no clean gas price: the worst case is charged
+      const gasUsed = BigInt(rc.gasUsed);                               // a positive hex quantity (isValidMinedReceipt)
       const gasWei = gasUsed * effPrice;
       const priorityWei = gasUsed * (fees.maxPriorityFeePerGas < effPrice ? fees.maxPriorityFeePerGas : effPrice);
-      const ok = Number(BigInt(rc.status ?? 0)) === 1;
+      const ok = rc.status === "0x1";
       const status = ok ? "EXECUTED_PROFIT_CAPTURED" : "TX_REVERTED_ONCHAIN";
       state.breaker.record({ status, gasWei, priorityWei, hypeUsd });
       if (!clearPending()) writePending({ ...record, charged: true });   // a stale record reconciles without re-charging
@@ -957,7 +1109,7 @@ export function createFelixKeeper({
     } catch (err) {
       if (hash) {
         state.breaker.record({ status: "AMBIGUOUS_SEND", hypeUsd });
-        return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `${felixErr(err, 40)}; pending record kept` };
+        return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `${felixErr(err)}; pending record kept` };
       }
       return { status: signing ? "SIGN_OR_RECORD_ERROR" : "SKIP_PRESEND_READ_ERROR", reason: felixErr(err) };   // nothing was sent
     } finally {
@@ -1014,7 +1166,7 @@ export function createFelixKeeper({
       try {
         state.pendingCheck = await reconcilePending(bcast || rpc);
       } catch (err) {
-        state.pendingCheck = { ok: false, pending: true, reason: `PENDING_TX_UNRECONCILED: ${felixErr(err, 40)}` };
+        state.pendingCheck = { ok: false, pending: true, reason: `PENDING_TX_UNRECONCILED: ${felixErr(err)}` };
       }
     }
     // unverified (set) branches are re-checked at most once a minute; unset ones never
@@ -1023,19 +1175,17 @@ export function createFelixKeeper({
     const live = state.branches.filter((b) => b.ok);
 
     // round A: price + trove count of every verified branch, one Multicall3 pass
-    const headReqs = live.flatMap((b) => [
-      ethCall(b.priceFeed, FELIX_IFACE.priceFeed, "fetchPrice"),
-      ethCall(b.troveManager, FELIX_IFACE.troveManager, "getTroveIdsCount"),
-    ]);
+    const headReqs = live.flatMap((b) => [...branchHeadCalls(b), ethCall(b.troveManager, FELIX_IFACE.troveManager, "getTroveIdsCount")]);
     const head = headReqs.length ? await readManyMulticall(rpc, headReqs, { chunkSize: config.multicallChunk }) : [];
     const ready = [];
     for (const [i, b] of live.entries()) {
-      const px = pickPrice(head[2 * i]);
-      const count = decodeResult(FELIX_IFACE.troveManager, "getTroveIdsCount", head[2 * i + 1])?.[0];
-      b.priceE18 = px?.priceE18 ?? null;
-      b.priceSource = px?.source ?? null;
-      if (!px || count == null) {
-        b.lastScan = { skipped: !px ? "PRICE_UNAVAILABLE" : "TROVE_COUNT_UNREADABLE" };
+      const at = (BRANCH_HEAD_READS + 1) * i;
+      const px = pickBranchHead(head[at], head[at + 1], head[at + 2]);
+      const count = decodeResult(FELIX_IFACE.troveManager, "getTroveIdsCount", head[at + BRANCH_HEAD_READS])?.[0];
+      b.priceE18 = px.ok ? px.priceE18 : null;
+      b.priceSource = px.ok ? px.source : null;
+      if (!px.ok || count == null) {
+        b.lastScan = { skipped: !px.ok ? px.reason : "TROVE_COUNT_UNREADABLE" };
         continue;
       }
       if (b.count !== Number(count) || now() - b.idsAt >= config.idsEveryMs) {
@@ -1073,7 +1223,7 @@ export function createFelixKeeper({
       offset += ids.length * TROVE_READS_PER_TROVE;
       const ctx = {
         priceE18: b.priceE18, hypeUsdE18, minDebtWei, gasCompWei: config.gasCompWei, collCompBp: config.collCompBp,
-        collCompCapRaw: collCompCapRaw(config.collCompCapUnits, b.collDecimals), atRiskMarginBp: config.atRiskMarginBp,
+        collCompCapRaw: collCompCapRaw(config.collCompCapUnits, b.payoutDecimals), atRiskMarginBp: config.atRiskMarginBp,
       };
       const evals = rows.map((r) => evaluateTroveCandidate(r, b, ctx));
       for (const e of evals) b.troves.set(String(e.troveId), { atRisk: Boolean(e.atRisk), liquidatable: e.liquidatable, reason: e.reason, icrBp: e.icrBp ?? null, zombie: e.zombie });
@@ -1141,7 +1291,7 @@ export function createFelixKeeper({
       tried,
       executionResult: execution,
       pendingTx: state.pendingCheck?.pending ? state.pendingCheck : null,
-      breaker: gate.ok ? "OK" : gate.reason,
+      breaker: gate.ok ? "OK" : gateReason(gate.reason),
       breakerDetail: state.breaker.snapshot(),
       stageErrors,
     };
@@ -1173,7 +1323,7 @@ export function createFelixKeeper({
       asOfUtc: ev.asOfUtc, mode: ev.mode, kitVersion: FELIX_KIT_VERSION, armed: state.armed, liquidator: state.from, liveBroadcast: ev.liveBroadcast,
       lastBlock: ev.blockNumber, latencyMs: ev.latencyMs, scans: state.scans, breaker: ev.breaker, breakerDetail: state.breaker.snapshot(),
       branches: state.branches.map((b) => ({
-        branch: b.branch, troveManager: b.troveManager || null, priceFeed: b.priceFeed || null, collToken: b.collToken || null, mcrBp: b.mcrBp,
+        branch: b.branch, troveManager: b.troveManager || null, priceFeed: b.priceFeed || null, collToken: b.collToken || null, payoutToken: b.payoutToken || null, payoutDecimals: b.payoutDecimals ?? null, mcrBp: b.mcrBp,
         collDecimals: b.collDecimals, ok: b.ok, reason: b.reason, troves: b.troveIds.length, priceUsd: e18ToUsd(b.priceE18), priceSource: b.priceSource,
         lastScan: b.lastScan,
       })),
@@ -1231,7 +1381,7 @@ async function main() {
   const say = (msg) => console.log(sanitizeLogText(String(msg)));
   const warn = (msg) => console.error(sanitizeLogText(String(msg)));
   process.on("unhandledRejection", (err) => {
-    warn(`[FATAL unhandled rejection] ${felixErr(err, 120)}`);
+    warn(`[FATAL unhandled rejection] ${felixErr(err)}`);
     process.exit(1);
   });
   try {
@@ -1249,7 +1399,7 @@ async function main() {
   if (config.liveArmed) assertLaunchLockIntact({ requireArtifact: false });
   const rpcUrls = rpcUrlsFromEnv(process.env);
   const urls = await verifiedEndpoints(rpcUrls, say);
-  if (!urls.length) throw new Error(`no RPC endpoint answered chain ${CHAIN_ID} (${rpcUrls.map(redactUrl).join(", ")})`);
+  if (!urls.length) throw ownError(`no RPC endpoint answered chain ${CHAIN_ID} (${rpcUrls.map(redactUrl).join(", ")})`);
   const rpc = urls.length > 1
     ? makeFailoverRpc(urls, { retries: 1, timeoutMs: 4000, onSwitch: (s) => say(`[felix v2.4] RPC failover ${s.from} -> ${s.to}`) })
     : makeRpc(urls[0]);
@@ -1258,7 +1408,7 @@ async function main() {
   let provider = null;
   if (config.liveArmed) {
     const key = felixKey(process.env);
-    if (!key) throw new Error("APEX_FELIX_LIVE_ARMED=1 requires APEX_FELIX_KEEPER_KEY (a fresh gas-only hot wallet)");
+    if (!key) throw ownError("APEX_FELIX_LIVE_ARMED=1 requires APEX_FELIX_KEEPER_KEY (a fresh gas-only hot wallet)");
     // batchMaxCount 1: every request (the broadcast above all) goes out at once, never parked in a 10 ms batch window
     // after the post-signing HALT / breaker re-check
     provider = new ethers.JsonRpcProvider(urls[0], CHAIN_ID, { staticNetwork: true, cacheTimeout: -1, batchMaxCount: 1 });
@@ -1288,7 +1438,7 @@ async function main() {
     report(await keeper.scanOnce());
     return;
   }
-  const runner = createCoalescedRunner(async () => report(await keeper.scanOnce()), { onError: (err) => warn(`[felix scan err] ${felixErr(err, 120)}`) });
+  const runner = createCoalescedRunner(async () => report(await keeper.scanOnce()), { onError: (err) => warn(`[felix scan err] ${felixErr(err)}`) });
   say(`[felix v2.4] HTTP poll every ${pollMs} ms`);
   for (;;) {
     await runner.trigger();
@@ -1298,7 +1448,8 @@ async function main() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
-    console.error(sanitizeLogText(`[FATAL] ${felixErr(err, 200)}`));
+    // only this keeper's own messages are printed as they are; anything else is its allowlisted code
+    console.error(sanitizeLogText(`[FATAL] ${err?.felixOwn ? err.message : felixErr(err)}`));
     process.exit(1);
   });
 }

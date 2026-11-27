@@ -250,6 +250,8 @@ const SECRET_TEXT_PATTERNS = [
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "AKIA***"],
   [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, "xox-***"],
   [/\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|passwd|private[_-]?key)\s*[:=]\s*)[^\s"'`,;&)]+/gi, "$1***"],
+  // quoted JSON pairs ({"apiKey":"..."}): exact credential key names only, so a field such as "collToken" is never touched
+  [/("(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|password|passwd|authorization|auth|private[_-]?key|mnemonic|seed)"\s*:\s*)"[^"]*"/gi, "$1\"***\""],
 ];
 const HEX64_TEXT = /\b(?:0x)?[0-9a-fA-F]{64}\b/g;
 

@@ -908,10 +908,34 @@ export class Breaker {
     }
   }
 
-  /** Persist the state; false (and persistError latched, which blocks sending) when it cannot be written. */
+  /** Why the state file ON DISK is not a valid breaker state: null (valid), "ENOENT" (absent), or the reason. Read only. */
+  _diskStateError() {
+    let raw;
+    try {
+      raw = fs.readFileSync(this.stateFile, "utf-8");
+    } catch (err) {
+      return err?.code === "ENOENT" ? "ENOENT" : `is unreadable (${err?.code || "error"})`;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return "is not valid JSON";
+    }
+    return parseBreakerState(parsed).error || null;
+  }
+
+  /** Persist the state; false (and persistError latched, which blocks sending) when it cannot be written. A file that
+   * became corrupt on disk since the last read is never overwritten by any save (a UTC rollover, a record, a trip):
+   * it is marked corrupt (fail closed, HALT written) and kept as evidence. */
   _save() {
     if (!this.stateFile) return true;
     if (this.corrupt) return false;                // a corrupt file is evidence: it is never overwritten
+    const onDisk = this._diskStateError();
+    if (onDisk && onDisk !== "ENOENT") {
+      this._markCorrupt(onDisk);
+      return false;
+    }
     try {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
       const tmp = `${this.stateFile}.tmp`;
@@ -1005,39 +1029,26 @@ export class Breaker {
    */
   verifyPersisted() {
     if (!this.stateFile) return { ok: true };
-    if (this.corrupt) return { ok: false, reason: this.corrupt };
-    let raw;
-    try {
-      raw = fs.readFileSync(this.stateFile, "utf-8");
-    } catch (err) {
-      if (err?.code === "ENOENT") return this._save() ? { ok: true } : { ok: false, reason: this.persistError };
-      this._markCorrupt(`is unreadable (${err?.code || "error"})`);
-      return { ok: false, reason: this.corrupt };
+    if (this.corrupt) {
+      this._load();                                // read only: the owner may have fixed or removed the file
+      return this.corrupt ? { ok: false, reason: this.corrupt } : { ok: true };
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      this._markCorrupt("is not valid JSON");
-      return { ok: false, reason: this.corrupt };
-    }
-    const s = parseBreakerState(parsed);
-    if (s.error) {
-      this._markCorrupt(s.error);
+    const why = this._diskStateError();
+    if (why === "ENOENT") return this._save() ? { ok: true } : { ok: false, reason: this.persistError };
+    if (why) {
+      this._markCorrupt(why);
       return { ok: false, reason: this.corrupt };
     }
     return { ok: true };
   }
 
   canBroadcast() {
-    this._rollDay();
-    if (this.corrupt) {
-      this._load();                                // the owner may have fixed or removed the file
-      if (this.corrupt) return { ok: false, reason: this.corrupt };
-    }
-    if (this.persistError && !this._save()) return { ok: false, reason: this.persistError };
+    // FIRST, before the UTC-day rollover or any recovery write can save over it: the state file as it is on disk now
     const persisted = this.verifyPersisted();
     if (!persisted.ok) return { ok: false, reason: persisted.reason };
+    this._rollDay();
+    if (this.corrupt) return { ok: false, reason: this.corrupt };
+    if (this.persistError && !this._save()) return { ok: false, reason: this.persistError };
     const haltPresent = this.haltFile && fs.existsSync(this.haltFile);
     if (haltPresent) {
       let why = "HALT file present";

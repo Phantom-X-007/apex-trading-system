@@ -18,7 +18,8 @@ import {
   loadFelixConfig, parseFelixBranches, encodeTroveReadCalls, decodeTroveReads, evaluateTroveCandidate, buildBatchLiquidationPlan, felixProfitCheck,
   createFelixKeeper, collCompCapRaw, usdToE18, felixRevertReason, FELIX_IFACE, TROVE_STATUS, FELIX_SMALL_BLOCK_GAS_CAP, FELIX_MODE_DRY_RUN,
   FELIX_MODE_ARMED, DEFAULT_FELIX_BRANCHES, VIRTUAL_LIQUIDATOR, TROVE_READS_PER_TROVE, FELIX_MIN_OPERATOR_FLOOR_WEI, pickPrice, safeDetail,
-  buildProceedsProbe, decodeProceedsProbe, PENDING_TX_SCHEMA,
+  buildProceedsProbe, decodeProceedsProbe, PENDING_TX_SCHEMA, pickBranchHead, BRANCH_HEAD_READS, PRICE_SOURCE_LAST_GOOD,
+  isValidMinedReceipt, RPC_ERROR_CODES, felixErr,
 } from "../../felix_cdp_keeper.mjs";
 import { SEALED_FILES, verifyLaunchLock } from "../../verify_launch_lock.mjs";
 import { executorArtifact } from "../helpers.mjs";
@@ -538,22 +539,32 @@ const LEGACY = new ethers.Interface([
   "function getTroveEntireColl(uint256 _troveId) view returns (uint256)",
 ]);
 
+const AP = rand();                                                    // the branch ActivePool
+const REG = rand();                                                   // the branch AddressesRegistry
+
 /**
  * A mock Felix chain shaped like the DEPLOYED contracts: the TroveManager answers getLatestTroveData (the 10-field
- * LatestTroveData tuple, its tail non-zero so decoding by position is proven) and REVERTS getTroveEntireDebt /
- * getTroveEntireColl (legacyAbi: the other way round); the PriceFeed answers fetchPrice only. Multicall3 aggregate3
- * runs its calls in order against a fresh per-call balance ledger, so a batchLiquidateTroves inside it credits
- * Multicall3 (msg.sender) with what this chain pays: the 0.5 % collateral bonus x payoutBp for every liquidatable trove
- * not in `skip`, plus gasCompPaid per trove (Felix: 0).
+ * LatestTroveData tuple, its tail non-zero so decoding by position is proven), shutdownTime(), activePool() and
+ * addressesRegistry(), and REVERTS getTroveEntireDebt / getTroveEntireColl (legacyAbi: the other way round); the
+ * PriceFeed answers fetchPrice() and priceSource(); ActivePool / AddressesRegistry answer collToken(); the payout
+ * token answers decimals(). Multicall3 aggregate3 runs its calls in order against a fresh per-call balance ledger, so a
+ * batchLiquidateTroves inside it credits Multicall3 (msg.sender) in the PAYOUT token with what this chain pays: the
+ * 0.5 % collateral bonus x payoutBp for every liquidatable trove not in `skip`, plus gasCompPaid (WHYPE) per trove.
+ * `ctl` holds live switches a test may flip mid-run: shutdownTime, priceSource, oracleFailure, disabled.
  */
 function felixChain({
   troves = TROVES(), price = PRICE, oracleFailure = false, multicall = true, est = (ids) => 150_000n + 320_000n * BigInt(ids.length),
   failReads = new Set(), skip = new Set(), payoutBp = 10_000n, gasCompPaid = 0n, legacyAbi = false, stats = {}, extra = {}, block = null,
+  payoutToken = WHYPE, payoutDecimals = 18, registryToken = undefined, activePoolAnswers = true, registryAnswers = true,
+  shutdownTime = 0n, priceSource = 0, ctl = {}, batchRevert = null,
 } = {}) {
   const tmI = FELIX_IFACE.troveManager;
   const pfI = FELIX_IFACE.priceFeed;
   const mcI = FELIX_IFACE.multicall3;
+  const csI = FELIX_IFACE.collSource;
+  const erc = FELIX_IFACE.erc20;
   const sel = (i, f) => i.getFunction(f).selector;
+  const live = (k, d) => (ctl[k] !== undefined ? ctl[k] : d);
   const ids = () => [...troves.keys()];
   const icrOf = (t, p) => (t.debt === 0n ? ethers.MaxUint256 : (t.coll * p) / t.debt);
   const liquidatable = (id) => {
@@ -565,12 +576,26 @@ function felixChain({
     if (b > 2n * E18) b = 2n * E18;
     return (b * payoutBp) / 10_000n;
   };
+  const regToken = registryToken === undefined ? payoutToken : registryToken;
   const codes = { [lc(TM)]: "0x6080", [lc(PF)]: "0x6080", ...(multicall ? { [lc(MULTICALL3)]: "0x6080604052" } : {}) };
   function inner(to, data, ledger) {
     const s = data.slice(0, 10);
-    if (to === lc(PF)) return s === sel(pfI, "fetchPrice") ? pfI.encodeFunctionResult("fetchPrice", [price, oracleFailure]) : null;
+    if (to === lc(PF)) {
+      if (s === sel(pfI, "fetchPrice")) {
+        // a disabled Felix feed (its branch shut down) answers (lastGoodPrice, false): it does NOT flag a failure
+        return pfI.encodeFunctionResult("fetchPrice", [price, live("disabled", false) ? false : live("oracleFailure", oracleFailure)]);
+      }
+      if (s === sel(pfI, "priceSource")) {
+        const v = live("priceSource", priceSource);
+        return v == null ? null : pfI.encodeFunctionResult("priceSource", [v]);
+      }
+      return null;
+    }
+    if (to === lc(AP) && s === sel(csI, "collToken")) return activePoolAnswers ? csI.encodeFunctionResult("collToken", [payoutToken]) : null;
+    if (to === lc(REG) && s === sel(csI, "collToken")) return registryAnswers ? csI.encodeFunctionResult("collToken", [regToken]) : null;
+    if (to === lc(payoutToken) && s === sel(erc, "decimals")) return payoutDecimals == null ? null : word(BigInt(payoutDecimals));
     if (ledger && to === lc(MULTICALL3) && s === sel(mcI, "getEthBalance")) return word(ledger.native);
-    if (ledger && s === sel(FELIX_IFACE.erc20, "balanceOf")) return word(ledger[to] ?? 0n);
+    if (ledger && s === sel(erc, "balanceOf")) return word(ledger[to] ?? 0n);
     if (to !== lc(TM)) return null;
     if (s === sel(LEGACY, "getTroveEntireDebt") || s === sel(LEGACY, "getTroveEntireColl")) {
       stats.legacyCalls = (stats.legacyCalls || 0) + 1;
@@ -591,13 +616,23 @@ function felixChain({
         if (legacyAbi || failReads.has(id)) return null;
         return tmI.encodeFunctionResult(tx.name, [[t.debt, t.coll, 11n, 12n, 13n, 14n, 15n, 16n, 17n, 18n]]);
       case "getTroveStatus": return tmI.encodeFunctionResult(tx.name, [t.status]);
+      case "shutdownTime": {
+        const v = live("disabled", false) ? 1_795_000_000n : live("shutdownTime", shutdownTime);
+        return v == null ? null : tmI.encodeFunctionResult(tx.name, [v]);
+      }
+      case "activePool": return tmI.encodeFunctionResult(tx.name, [AP]);
+      case "addressesRegistry": return tmI.encodeFunctionResult(tx.name, [REG]);
       case "batchLiquidateTroves": {
+        if (batchRevert) return batchRevert;
         const paid = [...tx.args[0]].filter((x) => liquidatable(x) && !skip.has(BigInt(x)));
         if (ledger) stats.probes = (stats.probes || 0) + 1;
         else stats.liquidationSims = (stats.liquidationSims || 0) + 1;
         if (!paid.length) return Object.assign(new Error("execution reverted"), { data: tmI.encodeErrorResult("NothingToLiquidate", []) });
         if (ledger) {
-          for (const x of paid) ledger[lc(WHYPE)] = (ledger[lc(WHYPE)] ?? 0n) + bonus(troves.get(BigInt(x))) + gasCompPaid;
+          for (const x of paid) {
+            ledger[lc(payoutToken)] = (ledger[lc(payoutToken)] ?? 0n) + bonus(troves.get(BigInt(x)));
+            ledger[lc(WHYPE)] = (ledger[lc(WHYPE)] ?? 0n) + gasCompPaid;
+          }
         }
         return "0x";
       }
@@ -623,7 +658,7 @@ function felixChain({
         if (multicall && lc(tx.to) === lc(MULTICALL3)) {
           stats.aggregate3 = (stats.aggregate3 || 0) + 1;
           const [calls] = mcI.decodeFunctionData("aggregate3", tx.data);
-          const ledger = { [lc(WHYPE)]: 1000n * E18, native: 5n * E18 };          // Multicall3's balances before the call
+          const ledger = { [lc(WHYPE)]: 1000n * E18, [lc(payoutToken)]: 1000n * E18, native: 5n * E18 };   // Multicall3's balances before
           const rows = calls.map((c) => {
             stats.inner = (stats.inner || 0) + 1;
             try {
@@ -660,7 +695,7 @@ function felixChain({
 }
 
 const felixEnv = (o = {}) => ({ APEX_FELIX_TROVE_MANAGERS: `HYPE:${TM}:${PF}:18:${MCR_BP}`, ...o });
-const okReceipt = () => ({ status: "0x1", gasUsed: q(700_000), effectiveGasPrice: q(gwei(0.2)) });
+const okReceipt = (h) => ({ transactionHash: h, blockNumber: "0x65", status: "0x1", gasUsed: q(700_000), effectiveGasPrice: q(gwei(0.2)) });
 
 /** The broadcasting provider: ONLY `send` (as an ethers JsonRpcProvider exposes it). Nonces, balance, big blocks, the
  * broadcast, the lookup and the receipt are answered here (mutable through .st); everything else goes to `chainRpc`. */
@@ -727,6 +762,7 @@ describe("Felix CDP keeper: config and address book", () => {
     assert.deepEqual(c.branches.map((b) => b.branch), ["HYPE", "UBTC", "kHYPE"]);
     assert.ok(c.branches.every((b) => b.troveManager === "" && b.priceFeed === ""), "no unverified address ships");
     assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => b.mcrBp), [12_000, 11_000, 12_000]);
+    assert.deepEqual(DEFAULT_FELIX_BRANCHES.map((b) => [b.collDecimals, b.collToken]), [[18, null], [18, null], [18, null]], "UBTC pays 18-decimal feUBTC");
     assert.equal(c.maxTxGas, 2_500_000);
     assert.equal(FELIX_SMALL_BLOCK_GAS_CAP, 2_500_000);
     assert.equal(c.collCompBp, 50, "0.5 % of the collateral");
@@ -742,13 +778,13 @@ describe("Felix CDP keeper: config and address book", () => {
     const c = parseFelixBranches(`HYPE:${a}:${b}:18:12000,UBTC::none:8:11000,XYZ:${a}:${b}:18:13000:${ct}`);
     assert.equal(c[0].troveManager, a);
     assert.equal(c[0].priceFeed, b);
-    assert.equal(c[0].collToken, WHYPE);
+    assert.equal(c[0].collToken, null, "the payout token is resolved on chain unless one is configured");
     assert.equal(c[1].troveManager, "", "an empty or 'none' address is unset (skipped)");
-    assert.equal(c[2].collToken, ct);
-    assert.equal(parseFelixBranches(`ABC:${a}:${b}:18:12000`)[0].collToken, null, "no known collateral token");
+    assert.equal(c[2].collToken, ct, "a configured collToken is the EXPECTED payout token");
+    assert.equal(parseFelixBranches(`ABC:${a}:${b}:18:12000`)[0].collToken, null);
     const j = parseFelixBranches(JSON.stringify([{ branch: "kHYPE", troveManager: a, priceFeed: b, collDecimals: 18, mcrBp: 12000 }]));
     assert.equal(j[0].branch, "kHYPE");
-    assert.equal(j[0].collToken, TOKENS.kHYPE.address);
+    assert.equal(j[0].collToken, null);
     for (const bad of [
       `HYPE:${a}:${b}:18`, `HYPE:0x1234:${b}:18:12000`, `HYPE:${a}:${b}:18:10000`, `HYPE:${a}:${b}:18:12000.5`,
       `HY-PE:${a}:${b}:18:12000`, `HYPE:${a}:${b}:18:12000,hype:${a}:${b}:18:12000`, "[not json", "{}", `HYPE:${a}:${b}:18:12000:0xnope`,
@@ -1110,7 +1146,7 @@ describe("review fix 4: durable pending lock, AMBIGUOUS_SEND never downgraded", 
   });
 
   test("armed: the rolling revert-gas budget trips the HALT; consecutive reverts pause; a pending nonce halts; a stale head is not sent", async () => {
-    const reverted = () => ({ status: "0x0", gasUsed: q(500_000), effectiveGasPrice: q(gwei(0.2)) });   // 0.0001 HYPE = $0.004
+    const reverted = (h) => ({ transactionHash: h, blockNumber: "0x65", status: "0x0", gasUsed: q(500_000), effectiveGasPrice: q(gwei(0.2)) });   // 0.0001 HYPE = $0.004
     const r = await armed({ env: { APEX_FELIX_MAX_ROLLING_REVERT_GAS_USD: "0.006" }, prov: { receipt: reverted } });
     assert.equal((await r.k.scanOnce()).executionResult.status, "TX_REVERTED_ONCHAIN");
     assert.equal(r.k.state.breaker.tripped, null, "$0.004 is inside the $0.006 budget");
@@ -1189,11 +1225,9 @@ describe("review fix 5: fresh healthy price only, no phantom gas compensation, s
     assert.equal(ev.executionResult.status, "SKIP_TROVE_STATE_CHANGED");
     assert.equal(ev.executionResult.troves[0].troveId, "13");
     assert.equal(a.pstats.signs, undefined);
-    const x = mkFelix({ rpc: felixChain(), env: { APEX_FELIX_TROVE_MANAGERS: `XYZ:${TM}:${PF}:18:${MCR_BP}` } }).k;
+    const x = mkFelix({ rpc: felixChain({ activePoolAnswers: false, registryAnswers: false }) }).k;
     await x.init();
-    const xe = await x.scanOnce();
-    assert.equal(xe.opportunity, null);
-    assert.match(xe.tried[0].reason, /PROCEEDS_UNVERIFIED: NO_COLL_TOKEN/);
+    assert.equal(x.state.branches[0].reason, "UNVERIFIED: COLL_TOKEN_UNVERIFIED", "no payout token: never planned, never sent");
   });
 
   test("collateral decimals: blank, missing, null, 0, 19, fractional or non-numeric refuse to start; 1..18 load", () => {
@@ -1247,14 +1281,13 @@ describe("review fix 6: tokens, keys and 64-hex never reach logs, events or stat
 
   test("revert strings and RPC errors become codes + sanitized detail; no secret reaches the branch reason, events, status or logs", async () => {
     const r = felixRevertReason(Object.assign(new Error("execution reverted"), { data: STR.encodeErrorResult("Error", [`auth failed ${bearer} ${hex}`]) }));
-    assert.match(r, /^REVERT_STRING: /);
-    assert.ok(!r.includes("toktok") && !r.includes("abab"), r);
-    assert.equal(felixRevertReason(Object.assign(new Error("execution reverted"), { data: FELIX_IFACE.troveManager.encodeErrorResult("NothingToLiquidate", []) })), "NothingToLiquidate");
+    assert.equal(r, "REVERT_ERROR_STRING", "the string itself is never kept");
+    assert.equal(felixRevertReason(Object.assign(new Error("execution reverted"), { data: FELIX_IFACE.troveManager.encodeErrorResult("NothingToLiquidate", []) })), "REVERT_NothingToLiquidate");
     const logs = [];
     const msg = `connect ECONNREFUSED https://private.example.net/v1/SUPERSECRETKEY42 ${bearer} ${skKey} ${hex}`;
     const { k, dir } = mkFelix({ rpc: felixChain({ extra: { eth_getCode: () => { throw new Error(msg); } } }), logs });
     await k.init();
-    assert.match(k.state.branches[0].reason, /^UNVERIFIED: RPC_UNREACHABLE \(/);
+    assert.equal(k.state.branches[0].reason, "UNVERIFIED: RPC_TRANSPORT_ERROR", "a code, no message text");
     k.say(`probe ${msg}`);
     await k.scanOnce();
     const files = ["felix_keeper_status.json", "felix_events.jsonl"].map((f) => fs.readFileSync(path.join(dir, f), "utf-8"));
@@ -1296,6 +1329,243 @@ describe("review fix 6: tokens, keys and 64-hex never reach logs, events or stat
       const src = fs.readFileSync(path.join(KIT, f), "utf-8");
       assert.ok(!/\b0x[0-9a-fA-F]{64}\b/.test(src), `${f} has a raw 64-hex literal`);
     }
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// Verification-pass findings (bed2c80c): 5 more fail-closed edges
+// -----------------------------------------------------------------------------------------------------------------
+describe("verify fix 1: a shut-down branch (or a feed on lastGoodPrice) is never priced, even when fetchPrice says healthy", () => {
+  const tm = FELIX_IFACE.troveManager;
+  const pf = FELIX_IFACE.priceFeed;
+  const ok = (iface, fn, v) => ({ ok: true, result: iface.encodeFunctionResult(fn, v) });
+  const price = ok(pf, "fetchPrice", [PRICE, false]);
+
+  test("pickBranchHead: shutdownTime must read exactly 0; priceSource lastGoodPrice is disabled; an absent priceSource is tolerated", () => {
+    assert.deepEqual(pickBranchHead(price, ok(tm, "shutdownTime", [0n]), ok(pf, "priceSource", [0])), { ok: true, priceE18: PRICE, source: "fetchPrice" });
+    assert.equal(pickBranchHead(price, ok(tm, "shutdownTime", [0n]), { ok: false }).ok, true, "a feed without priceSource()");
+    assert.equal(pickBranchHead(price, ok(tm, "shutdownTime", [1_795_000_000n]), ok(pf, "priceSource", [0])).reason, "BRANCH_SHUTDOWN",
+      "(lastGoodPrice, false) from a shut-down branch is rejected");
+    assert.equal(pickBranchHead(price, { ok: false }, null).reason, "BRANCH_SHUTDOWN", "an unreadable shutdownTime() fails closed");
+    assert.equal(pickBranchHead(price, { ok: true, result: "0x" }, null).reason, "BRANCH_SHUTDOWN");
+    assert.equal(pickBranchHead(price, ok(tm, "shutdownTime", [0n]), ok(pf, "priceSource", [PRICE_SOURCE_LAST_GOOD])).reason, "PRICE_FEED_DISABLED");
+    assert.equal(pickBranchHead(ok(pf, "fetchPrice", [PRICE, true]), ok(tm, "shutdownTime", [0n]), null).reason, "PRICE_UNAVAILABLE");
+    assert.equal(BRANCH_HEAD_READS, 3);
+  });
+
+  test("a branch shut down at verification, mid-run (scan time) or only on the broadcast endpoint is skipped / refused", async () => {
+    const dead = mkFelix({ rpc: felixChain({ ctl: { disabled: true } }) }).k;
+    await dead.init();
+    assert.equal(dead.state.branches[0].reason, "UNVERIFIED: BRANCH_SHUTDOWN", "the disabled feed's (lastGoodPrice, false) did not pass");
+    const src = mkFelix({ rpc: felixChain({ priceSource: PRICE_SOURCE_LAST_GOOD }) }).k;
+    await src.init();
+    assert.equal(src.state.branches[0].reason, "UNVERIFIED: PRICE_FEED_DISABLED");
+
+    const ctl = {};
+    const stats = {};
+    const mid = mkFelix({ rpc: felixChain({ ctl, stats }) }).k;
+    await mid.init();
+    assert.equal(mid.state.branches[0].ok, true);
+    ctl.shutdownTime = 1_795_000_000n;                                   // shut down after a clean start
+    const ev = await mid.scanOnce();
+    assert.equal(ev.opportunity, null);
+    assert.deepEqual(ev.skippedBranches, [{ branch: "HYPE", reason: "BRANCH_SHUTDOWN" }]);
+    assert.equal(stats.liquidationSims, undefined, "nothing simulated on a shut-down branch");
+
+    const a = await armed({ bcastRpc: felixChain({ ctl: { disabled: true } }) });
+    const e2 = await a.k.scanOnce();
+    assert.equal(e2.executionResult.status, "SKIP_BRANCH_SHUTDOWN");
+    assert.equal(a.pstats.signs, undefined);
+  });
+});
+
+describe("verify fix 2: only a valid mined receipt for the exact hash resolves a send", () => {
+  const H = `0x${"12".repeat(32)}`;
+  const good = { transactionHash: H, blockNumber: "0x10", gasUsed: "0x5208", status: "0x1" };
+
+  test("isValidMinedReceipt rejects {}, null, another hash, a missing / zero block or gas, and any status but 0x1 / 0x0", () => {
+    assert.equal(isValidMinedReceipt(good, H), true);
+    assert.equal(isValidMinedReceipt({ ...good, status: "0x0" }, H.toUpperCase().replace("0X", "0x")), true, "hash compared case-insensitively");
+    for (const bad of [
+      null, undefined, {}, [], "0x1", { ...good, transactionHash: `0x${"34".repeat(32)}` }, { ...good, transactionHash: undefined },
+      { ...good, blockNumber: undefined }, { ...good, blockNumber: "0x0" }, { ...good, blockNumber: 16 }, { ...good, blockNumber: "pending" },
+      { ...good, gasUsed: "0x0" }, { ...good, gasUsed: undefined }, { ...good, gasUsed: "21000" }, { ...good, status: "0x2" }, { ...good, status: 1 },
+      { ...good, status: undefined },
+    ]) assert.equal(isValidMinedReceipt(bad, H), false, js(bad));
+  });
+
+  test("while waiting: {} or another hash's receipt is no receipt -> TX_TIMEOUT, HALT, record kept, no gas charged", async () => {
+    for (const receipt of [() => ({}), () => ({ ...good }), (h) => ({ ...okReceipt(h), blockNumber: "0x0" })]) {
+      let t = Date.now();
+      const a = await armed({ env: { APEX_FELIX_TX_TIMEOUT_MS: "2000" }, prov: { receipt }, now: () => t, sleepFn: async (ms) => { t += ms; } });
+      const ev = await a.k.scanOnce();
+      assert.equal(ev.executionResult.status, "TX_TIMEOUT", js(ev.executionResult));
+      assert.ok(fs.existsSync(path.join(a.dir, "felix_pending_tx.json")), "the record is kept");
+      assert.ok(fs.existsSync(path.join(a.dir, "HALT")));
+      assert.equal(a.k.state.breaker.dailyGasWei, 0n, "no gas recorded from a non-receipt");
+    }
+  });
+
+  test("reconciliation: a malformed receipt keeps the record (even with the nonce advanced); a valid one clears it and charges its gas", async () => {
+    let t = Date.now();
+    const a = await armed({ env: { APEX_FELIX_TX_TIMEOUT_MS: "2000" }, prov: { receipt: () => null }, now: () => t, sleepFn: async (ms) => { t += ms; } });
+    assert.equal((await a.k.scanOnce()).executionResult.status, "TX_TIMEOUT");
+    const rec = JSON.parse(fs.readFileSync(path.join(a.dir, "felix_pending_tx.json"), "utf-8"));
+    assert.ok(BigInt(rec.maxFeePerGas) > 0n, "the worst-case fee is recorded for a later charge");
+    a.provider.st.receipt = () => ({});
+    a.provider.st.latest = 8;                                            // even with the nonce consumed
+    a.provider.st.pending = 8;
+    const e2 = await a.k.scanOnce();
+    assert.match(e2.pendingTx.reason, /RECEIPT_MALFORMED/);
+    assert.ok(fs.existsSync(path.join(a.dir, "felix_pending_tx.json")));
+    assert.equal(a.k.state.breaker.dailyGasWei, 0n);
+    a.provider.st.receipt = (h) => ({ ...okReceipt(h), effectiveGasPrice: undefined });   // valid, no gas price
+    const e3 = await a.k.scanOnce();
+    assert.equal(e3.pendingTx, null);
+    assert.ok(!fs.existsSync(path.join(a.dir, "felix_pending_tx.json")));
+    assert.equal(a.k.state.breaker.dailyGasWei, 700_000n * BigInt(rec.maxFeePerGas), "charged at the worst case without a clean gas price");
+  });
+});
+
+describe("verify fix 3: a corrupt breaker state is caught before the UTC-midnight rollover can save over it", () => {
+  test("canBroadcast across midnight: BREAKER_STATE_CORRUPT, HALT written, the corrupt file untouched; a record() after midnight never overwrites it", () => {
+    const dir = tmp("midnight");
+    const state = path.join(dir, "breaker_state.json");
+    const halt = path.join(dir, "HALT");
+    let t = Date.parse("2026-11-27T23:59:30Z");
+    const b = new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: E18, haltFile: halt, stateFile: state, now: () => t });
+    b.record({ status: "EXECUTED_PROFIT_CAPTURED", gasWei: 99n });
+    assert.equal(b.canBroadcast().ok, true);
+    const bad = "{\"day\":\"2026-11-2";
+    fs.writeFileSync(state, bad);
+    t = Date.parse("2026-11-28T00:00:05Z");                              // the rollover would save a fresh day
+    const g = b.canBroadcast();
+    assert.equal(g.ok, false);
+    assert.match(g.reason, /BREAKER_STATE_CORRUPT/);
+    assert.equal(fs.readFileSync(state, "utf-8"), bad, "the evidence survived the rollover");
+    assert.ok(fs.existsSync(halt));
+
+    const dir2 = tmp("midnight2");
+    const state2 = path.join(dir2, "breaker_state.json");
+    let t2 = Date.parse("2026-11-27T23:59:30Z");
+    const b2 = new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: E18, haltFile: path.join(dir2, "HALT"), stateFile: state2, now: () => t2 });
+    b2.record({ status: "EXECUTED_PROFIT_CAPTURED", gasWei: 1n });
+    fs.writeFileSync(state2, "[]");
+    t2 = Date.parse("2026-11-28T00:00:05Z");
+    b2.record({ status: "EXECUTED_PROFIT_CAPTURED", gasWei: 2n });      // _rollDay + save: both refuse
+    assert.equal(fs.readFileSync(state2, "utf-8"), "[]", "no save overwrote the corrupt file");
+    assert.match(b2.canBroadcast().reason, /BREAKER_STATE_CORRUPT/);
+    assert.ok(fs.existsSync(path.join(dir2, "HALT")));
+    fs.rmSync(state2);                                                   // the owner removes the bad file...
+    assert.equal(b2.canBroadcast().ok, false, "...and must still delete HALT");
+    fs.rmSync(path.join(dir2, "HALT"));
+    assert.equal(b2.canBroadcast().ok, true);
+  });
+});
+
+describe("verify fix 4: the payout token and its decimals are resolved and verified on chain (feUBTC, 18 decimals)", () => {
+  const FEUBTC = rand();
+  const ubtcEnv = (dec = 18, extra = "") => ({ APEX_FELIX_TROVE_MANAGERS: `UBTC:${TM}:${PF}:${dec}:${MCR_BP}${extra}` });
+
+  test("the UBTC branch resolves feUBTC (18 dec) through activePool().collToken(); the probe measures feUBTC, not WHYPE or UBTC", async () => {
+    const stats = {};
+    const { k } = mkFelix({ rpc: felixChain({ payoutToken: FEUBTC, payoutDecimals: 18, stats }), env: ubtcEnv(18) });
+    await k.init();
+    const b = k.state.branches[0];
+    assert.equal(b.ok, true, b.reason);
+    assert.equal(b.payoutToken, ethers.getAddress(FEUBTC));
+    assert.equal(b.payoutDecimals, 18);
+    assert.notEqual(lc(b.payoutToken), lc(TOKENS.UBTC.address), "not the 8-decimal underlying");
+    const ev = await k.scanOnce();
+    assert.equal(ev.opportunity.probedUsd, 26, "the bonus is paid (and measured) in feUBTC");
+    const status = JSON.parse(fs.readFileSync(path.join(k.state.breaker.stateFile, "..", "felix_keeper_status.json"), "utf-8"));
+    assert.equal(lc(status.branches[0].payoutToken), lc(FEUBTC));
+    assert.equal(status.branches[0].payoutDecimals, 18);
+    const probe = buildProceedsProbe({ troveManager: TM, troveIds: [11n], collToken: FEUBTC });
+    assert.deepEqual(probe.tokens.map(lc), [lc(FEUBTC), lc(WHYPE)], "feUBTC and the gas token, each read before and after");
+  });
+
+  test("fail closed: configured decimals 8 vs on-chain 18, a configured collToken that is not the payout token, no source, disagreeing sources, bad decimals", async () => {
+    const reason = async (chainOpts, env) => {
+      const { k } = mkFelix({ rpc: felixChain({ payoutToken: FEUBTC, ...chainOpts }), env });
+      await k.init();
+      return k.state.branches[0].reason;
+    };
+    assert.equal(await reason({}, ubtcEnv(8)), "UNVERIFIED: COLL_DECIMALS_MISMATCH", "the old 8-decimal UBTC descriptor");
+    assert.equal(await reason({}, ubtcEnv(18, `:${TOKENS.UBTC.address}`)), "UNVERIFIED: COLL_TOKEN_MISMATCH");
+    const same = mkFelix({ rpc: felixChain({ payoutToken: FEUBTC }), env: ubtcEnv(18, `:${FEUBTC}`) }).k;
+    await same.init();
+    assert.equal(same.state.branches[0].ok, true, "a configured collToken equal to the on-chain payout token verifies");
+    assert.equal(await reason({ activePoolAnswers: false, registryAnswers: false }, ubtcEnv(18)), "UNVERIFIED: COLL_TOKEN_UNVERIFIED");
+    assert.equal(await reason({ registryToken: rand() }, ubtcEnv(18)), "UNVERIFIED: COLL_TOKEN_UNVERIFIED", "activePool and registry disagree");
+    assert.equal(await reason({ payoutToken: ethers.ZeroAddress, registryToken: ethers.ZeroAddress }, ubtcEnv(18)), "UNVERIFIED: COLL_TOKEN_UNVERIFIED");
+    for (const d of [0, 19, 255, null]) assert.equal(await reason({ payoutDecimals: d }, ubtcEnv(18)), "UNVERIFIED: COLL_TOKEN_UNVERIFIED", `decimals ${d}`);
+    const onlyReg = mkFelix({ rpc: felixChain({ payoutToken: FEUBTC, activePoolAnswers: false }), env: ubtcEnv(18) }).k;
+    await onlyReg.init();
+    assert.equal(onlyReg.state.branches[0].ok, true, "the AddressesRegistry alone is a valid source");
+    assert.equal(onlyReg.state.branches[0].payoutToken, ethers.getAddress(FEUBTC));
+  });
+
+  test("the cap is scaled by the VERIFIED payout decimals", () => {
+    assert.equal(collCompCapRaw(2, 18), 2n * E18);
+    assert.equal(collCompCapRaw(2, 8), 2n * 10n ** 8n);
+  });
+});
+
+describe("verify fix 5: no untrusted RPC / revert text is ever persisted", () => {
+  const leak = "sampleKey9";
+  const juicy = `upstream said {"apiKey":"${leak}","note":"plain words survive regexes"}`;
+
+  test("revert reasons and RPC errors are allowlisted codes only", () => {
+    const rev = (data, extra = {}) => Object.assign(new Error("execution reverted"), { data, ...extra });
+    assert.equal(felixRevertReason(rev(STR.encodeErrorResult("Error", [juicy]))), "REVERT_ERROR_STRING");
+    const PANIC = new ethers.Interface(["error Panic(uint256)"]);
+    assert.equal(felixRevertReason(rev(PANIC.encodeErrorResult("Panic", [0x11]))), "REVERT_PANIC_0x11");
+    assert.equal(felixRevertReason(rev("0x12345678deadbeef")), "REVERT_SELECTOR_0x12345678");
+    assert.equal(felixRevertReason(rev(FELIX_IFACE.troveManager.encodeErrorResult("NothingToLiquidate", []))), "REVERT_NothingToLiquidate");
+    assert.equal(felixRevertReason(Object.assign(new Error(juicy), { code: 3, data: "0x" })), "RPC_CALL_REVERTED");
+    assert.equal(felixRevertReason(Object.assign(new Error(juicy), { transport: true, network: true })), "RPC_TRANSPORT_ERROR");
+    assert.equal(felixRevertReason(new Error(`boom 0xabcdef0123456789 ${juicy}`)), "RPC_ERROR", "hex in a message is never scraped as revert data");
+    for (const e of [new Error(juicy), new Error("socket hang up"), Object.assign(new Error("x"), { code: -32005 })]) {
+      assert.ok(RPC_ERROR_CODES.includes(felixErr(e)), felixErr(e));
+    }
+  });
+
+  test("an RPC failure or a reverting simulation carrying a JSON secret leaves no trace of it in reasons, events, status or logs", async () => {
+    const logs = [];
+    const { k, dir } = mkFelix({ rpc: felixChain({ extra: { eth_getCode: () => { throw new Error(juicy); } } }), logs });
+    await k.init();
+    assert.equal(k.state.branches[0].reason, "UNVERIFIED: RPC_ERROR");
+    await k.scanOnce();
+    const sim = mkFelix({ rpc: felixChain({ batchRevert: Object.assign(new Error(juicy), { data: STR.encodeErrorResult("Error", [juicy]) }) }), logs });
+    await sim.k.init();
+    const ev = await sim.k.scanOnce();
+    assert.equal(ev.tried[0].reason, "SIM_REVERT: REVERT_ERROR_STRING");
+    for (const d of [dir, sim.dir]) {
+      for (const f of ["felix_keeper_status.json", "felix_events.jsonl"]) {
+        const text = fs.readFileSync(path.join(d, f), "utf-8");
+        assert.ok(!text.includes(leak) && !text.includes("plain words survive"), `${f}: untrusted text persisted`);
+      }
+    }
+    assert.ok(logs.every((l) => !l.includes(leak)));
+  });
+
+  test("a HALT file's own text is reported as HALT_FILE_PRESENT, never copied into events or status", async () => {
+    const dir = tmp("halttext");
+    const a = await armed({ dir });
+    fs.writeFileSync(path.join(dir, "HALT"), juicy);
+    const ev = await a.k.scanOnce();
+    assert.equal(ev.executionResult.status, "BREAKER_BLOCKED");
+    assert.equal(ev.executionResult.reason, "HALT_FILE_PRESENT");
+    assert.equal(ev.breaker, "HALT_FILE_PRESENT");
+    for (const f of ["felix_keeper_status.json", "felix_events.jsonl"]) assert.ok(!fs.readFileSync(path.join(dir, f), "utf-8").includes(leak), f);
+  });
+
+  test("sanitizeLogText also scrubs quoted JSON credential pairs, and leaves fields such as collToken / payoutToken alone", () => {
+    const s = sanitizeLogText(`{"apiKey":"${leak}","token": "abc123","password":"pw","authorization":"Basic x","collToken":"${WHYPE}","payoutToken":"${WHYPE}"}`);
+    assert.ok(!s.includes(leak) && !s.includes("abc123") && !s.includes("\"pw\""), s);
+    assert.match(s, /"apiKey":"\*\*\*"/);
+    assert.ok(s.includes(`"collToken":"${WHYPE}"`) && s.includes(`"payoutToken":"${WHYPE}"`), s);
   });
 });
 

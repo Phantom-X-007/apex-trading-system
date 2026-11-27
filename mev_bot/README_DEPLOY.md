@@ -82,6 +82,9 @@ small-block cap.
 
 1. **Address book.** It ships with the HYPE / UBTC / kHYPE branches and **no addresses**: every branch is skipped until
    you set `APEX_FELIX_TROVE_MANAGERS` to addresses you verified on chain (and `APEX_FELIX_MIN_DEBT_FEUSD`).
+   The token each branch pays out in is read from the chain (`activePool().collToken()`, else
+   `addressesRegistry().collToken()`) with its `decimals()`; the UBTC branch pays the 18-decimal feUBTC wrapper, so its
+   descriptor says 18. A mismatch with what you configured, or a branch whose `shutdownTime()` is not 0, stays off.
 2. **Dry run.** `npm run watch:felix` (or `pm2 start felix_cdp_keeper.mjs --name apex-felix -- --poll-ms 1000`) with
    `APEX_FELIX_LIVE_ARMED=0`: it simulates, gas-estimates and probes every profitable batch and writes
    `state/paper/mev_bot/felix_keeper_status.json` and `felix_events.jsonl`. Nothing is signed.
