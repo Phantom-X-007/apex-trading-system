@@ -65,6 +65,28 @@ CORE_TESTS = {
 }
 
 
+# Wave 12-CI: the 17 institutional engine suites merged in Waves 7-11 stay regression-gated in Fast Gate.
+WAVE_7_11_TESTS = [
+    "tests/test_live_public_feeds.py",
+    "tests/test_sor_planner.py",
+    "tests/test_sql_workbench.py",
+    "tests/test_liq_squeeze_radar.py",
+    "tests/test_prediction_arb_engine.py",
+    "tests/test_prime_admin_suite.py",
+    "tests/test_alpha_combiner_engine.py",
+    "tests/test_regime_detector_engine.py",
+    "tests/test_compliance_surveillance.py",
+    "tests/test_treasury_yield_engine.py",
+    "tests/test_funding_basis_engine.py",
+    "tests/test_mm_quoting_engine.py",
+    "tests/test_margin_tier_engine.py",
+    "tests/test_factor_hedge_engine.py",
+    "tests/test_venue_sla_engine.py",
+    "tests/test_counterparty_credit_engine.py",
+    "tests/test_options_hedger_engine.py",
+]
+
+
 def _fast_gate_text() -> str:
     text = WORKFLOW.read_text(encoding="utf-8")
     start = text.index("  fast-gate:")
@@ -75,9 +97,11 @@ def _fast_gate_text() -> str:
 def test_every_lane_b_core_file_has_its_tests_in_the_fast_gate_job():
     gate = _fast_gate_text()
     missing = [t for tests in CORE_TESTS.values() for t in tests if t not in gate]
+    missing += [t for t in WAVE_7_11_TESTS if t not in gate]
     assert not missing, f"Fast Gate does not run: {', '.join(missing)}"
 
 
 def test_every_pinned_module_and_test_file_exists():
     absent = [p for mod, tests in CORE_TESTS.items() for p in (mod, *tests) if not (ROOT / p).exists()]
+    absent += [t for t in WAVE_7_11_TESTS if not (ROOT / t).exists()]
     assert not absent, f"pinned but not in the repo: {', '.join(absent)}"
