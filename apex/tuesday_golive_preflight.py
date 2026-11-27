@@ -91,6 +91,9 @@ CLOCK_SKEW_SOFT_S: Decimal = Decimal("5")
 CLOCK_SKEW_HARD_S: Decimal = Decimal("10")
 
 LAUNCH_LOCK_SCHEMA: str = "APEX_MEV_LAUNCH_LOCK_V2"
+SEALED_EXECUTOR_BYTECODE_SHA256: str = (
+    "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
+)
 OFFLINE_SAMPLE_NOW_MS: int = 1_795_747_200_000          # 2026-11-27T02:40:00Z
 
 # All 21 OMS switches in apex/live/oms_switches.py
@@ -170,7 +173,33 @@ _TESTNET_THIN_BOOK_MARKERS: tuple[str, ...] = (
     "exceed maximum position size",
 )
 
-# Non-secret env variable allowlist for mev_bot/.env (all other keys are skipped unread)
+# Non-secret env variable allowlist for mev_bot/.env & mev_bot/env.example (all other keys, incl. *_KEY, skipped unread)
+MEV_V22_ENV_KEYS: frozenset[str] = frozenset({
+    "APEX_HYPEREVM_RPC_URLS",
+    "APEX_MAX_ROLLING_REVERT_GAS_USD",
+    "APEX_REVERT_WINDOW_S",
+    "APEX_REVERT_COOLDOWN_S",
+    "APEX_MIN_OPERATOR_HYPE",
+    "APEX_MAX_BLOCK_AGE_S",
+    "APEX_MAX_BLOCK_LAG",
+    "APEX_SIM_CONCURRENCY",
+    "APEX_MULTICALL_CHUNK",
+    "APEX_LIQ_AT_RISK_HF",
+    "APEX_LIQ_FULL_EVERY_MS",
+})
+_MEV_V22_NUMERIC_BOUNDS: dict[str, tuple[Decimal, Decimal, bool]] = {
+    # key: (min_value, max_value, integer_only) — aligned with mev_bot/keeper_engine.mjs v2.2 loadConfig()
+    "APEX_MAX_ROLLING_REVERT_GAS_USD": (Decimal("0"), Decimal("100000"), False),
+    "APEX_REVERT_WINDOW_S": (Decimal("60"), Decimal("604800"), True),
+    "APEX_REVERT_COOLDOWN_S": (Decimal("0"), Decimal("86400"), True),
+    "APEX_MIN_OPERATOR_HYPE": (Decimal("0"), Decimal("1000000"), False),
+    "APEX_MAX_BLOCK_AGE_S": (Decimal("1"), Decimal("600"), True),
+    "APEX_MAX_BLOCK_LAG": (Decimal("0"), Decimal("100"), True),
+    "APEX_SIM_CONCURRENCY": (Decimal("1"), Decimal("64"), True),
+    "APEX_MULTICALL_CHUNK": (Decimal("10"), Decimal("1000"), True),
+    "APEX_LIQ_AT_RISK_HF": (Decimal("1"), Decimal("3"), False),
+    "APEX_LIQ_FULL_EVERY_MS": (Decimal("1000"), Decimal("3600000"), True),
+}
 _MEV_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "APEX_HYPEREVM_RPC_URL",
     "APEX_EXECUTOR_ADDRESS",
@@ -178,7 +207,8 @@ _MEV_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "APEX_OWNER_ADDRESS",
     "APEX_TREASURY_ADDRESS",
     "APEX_DEPLOY_ARMED",
-})
+}) | MEV_V22_ENV_KEYS
+MEV_ENV_ALLOWLIST: frozenset[str] = _MEV_ENV_ALLOWLIST
 _PUBLIC_HYPEREVM_RPC_HOSTS: frozenset[str] = frozenset({
     "rpc.hyperliquid.xyz",
     "api.hyperliquid.xyz",
@@ -235,6 +265,7 @@ _SNAPSHOT_FIELDS: frozenset[str] = frozenset({
     "summary",
     "track1_flashloan_mev",
     "track2_funded_mainnet",
+    "tracks",
     "system_blockers",
     "owner_checklist",
     "content_sha256",
@@ -441,36 +472,76 @@ def _is_non_zero_eth_addr(value: str) -> bool:
     return bool(_ETH_ADDR_EXACT_RE.fullmatch(value)) and value.lower() != _ZERO_ETH_ADDR
 
 
-def _is_private_rpc_url(value: str) -> bool:
+def _is_valid_rpc_url(value: str) -> bool:
     if not value or _PLACEHOLDER_RE.search(value):
         return False
     match = _RPC_SCHEME_RE.match(value)
     if not match:
         return False
     host = match.group(1).lower().rstrip(".")
+    return bool(host)
+
+
+def _is_private_rpc_url(value: str) -> bool:
+    if not _is_valid_rpc_url(value):
+        return False
+    match = _RPC_SCHEME_RE.match(value)
+    assert match is not None
+    host = match.group(1).lower().rstrip(".")
     if not host or host in _PUBLIC_HYPEREVM_RPC_HOSTS:
         return False
     return True
 
 
-def _check_mev_env_booleans(env_path: Path) -> dict[str, bool]:
-    """Inspect mev_bot/.env for non-secret boolean readiness flags without storing any values."""
-    result: dict[str, bool] = {
+def _validate_v22_numeric(key: str, val: str) -> bool:
+    if not val:
+        return True
+    if _PLACEHOLDER_RE.search(val):
+        return False
+    dec = _to_finite_decimal(val)
+    if dec is None:
+        return False
+    lo, hi, integer_only = _MEV_V22_NUMERIC_BOUNDS[key]
+    if not (lo <= dec <= hi):
+        return False
+    if integer_only and dec != dec.to_integral_value():
+        return False
+    return True
+
+
+def validate_mev_env_file(env_path: Path | str) -> dict[str, Any]:
+    """Inspect a MEV .env or env.example file for non-secret v2.1/v2.2 readiness without storing any values."""
+    path = Path(env_path)
+    result: dict[str, Any] = {
         "env_exists": False,
         "private_rpc_configured": False,
+        "rpc_urls_configured": False,
+        "rpc_urls_count": 0,
         "executor_address_configured": False,
         "live_armed_flag": False,
         "owner_address_configured": False,
         "treasury_address_configured": False,
         "deploy_armed_flag": False,
+        "v22_keys_present": [],
+        "v22_profile_detected": False,
+        "invalid_keys": [],
+        "v22_config_valid": True,
     }
-    if not env_path.is_file():
+    if not path.is_file():
         return result
     result["env_exists"] = True
     try:
-        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return result
+
+    single_rpc_private = False
+    rpc_urls_seen_nonempty = False
+    rpc_urls_valid_all = False
+    rpc_urls_primary_private = False
+    rpc_urls_count = 0
+    v22_present: set[str] = set()
+    invalid_keys: set[str] = set()
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -486,8 +557,28 @@ def _check_mev_env_booleans(env_path: Path) -> dict[str, bool]:
         if key not in _MEV_ENV_ALLOWLIST:
             continue
         val = _unquote_env_value(rhs)
+        if key in MEV_V22_ENV_KEYS:
+            v22_present.add(key)
         if key == "APEX_HYPEREVM_RPC_URL":
-            result["private_rpc_configured"] = _is_private_rpc_url(val)
+            single_rpc_private = _is_private_rpc_url(val)
+        elif key == "APEX_HYPEREVM_RPC_URLS":
+            parts = [p.strip() for p in val.split(",") if p.strip()]
+            if parts:
+                rpc_urls_seen_nonempty = True
+                rpc_urls_count = len(parts)
+                rpc_urls_valid_all = all(_is_valid_rpc_url(u) for u in parts)
+                if not rpc_urls_valid_all:
+                    invalid_keys.add(key)
+                    rpc_urls_primary_private = False
+                else:
+                    invalid_keys.discard(key)
+                    rpc_urls_primary_private = _is_private_rpc_url(parts[0])
+            else:
+                rpc_urls_seen_nonempty = False
+                rpc_urls_count = 0
+                rpc_urls_valid_all = False
+                rpc_urls_primary_private = False
+                invalid_keys.discard(key)
         elif key == "APEX_EXECUTOR_ADDRESS":
             result["executor_address_configured"] = _is_non_zero_eth_addr(val)
         elif key == "APEX_MEV_LIVE_ARMED":
@@ -495,10 +586,64 @@ def _check_mev_env_booleans(env_path: Path) -> dict[str, bool]:
         elif key == "APEX_OWNER_ADDRESS":
             result["owner_address_configured"] = _is_non_zero_eth_addr(val)
         elif key == "APEX_TREASURY_ADDRESS":
-            result["treasury_address_configured"] = _is_non_zero_eth_addr(val)
+            if not val:
+                result["treasury_address_configured"] = False
+                invalid_keys.discard(key)
+            elif _is_non_zero_eth_addr(val):
+                result["treasury_address_configured"] = True
+                invalid_keys.discard(key)
+            else:
+                result["treasury_address_configured"] = False
+                invalid_keys.add(key)
         elif key == "APEX_DEPLOY_ARMED":
             result["deploy_armed_flag"] = val.lower() in ("1", "true", "yes")
+        elif key in _MEV_V22_NUMERIC_BOUNDS:
+            if _validate_v22_numeric(key, val):
+                invalid_keys.discard(key)
+            else:
+                invalid_keys.add(key)
+
+    if rpc_urls_seen_nonempty:
+        result["rpc_urls_count"] = rpc_urls_count
+        result["rpc_urls_configured"] = rpc_urls_valid_all and rpc_urls_primary_private
+        result["private_rpc_configured"] = result["rpc_urls_configured"]
+    else:
+        result["private_rpc_configured"] = single_rpc_private
+
+    result["v22_keys_present"] = sorted(v22_present)
+    result["v22_profile_detected"] = bool(v22_present)
+    result["invalid_keys"] = sorted(invalid_keys)
+    result["v22_config_valid"] = len(invalid_keys) == 0
     return result
+
+
+def validate_mev_env_example(env_example_path: Path | str) -> dict[str, Any]:
+    """Validate mev_bot/env.example (supports both v2.1 and v2.2 templates cleanly; ships disarmed)."""
+    parsed = validate_mev_env_file(env_example_path)
+    if not parsed["env_exists"]:
+        return {
+            "present": False,
+            "version_profile": "missing",
+            "ships_disarmed": True,
+            "v22_keys_present": [],
+            "invalid_keys": [],
+            "ok": True,
+        }
+    ships_disarmed = (not parsed["live_armed_flag"]) and (not parsed["deploy_armed_flag"])
+    ok = ships_disarmed and parsed["v22_config_valid"]
+    return {
+        "present": True,
+        "version_profile": "v2.2" if parsed["v22_profile_detected"] else "v2.1",
+        "ships_disarmed": ships_disarmed,
+        "v22_keys_present": parsed["v22_keys_present"],
+        "invalid_keys": parsed["invalid_keys"],
+        "ok": ok,
+    }
+
+
+def _check_mev_env_booleans(env_path: Path) -> dict[str, Any]:
+    """Inspect mev_bot/.env for non-secret boolean readiness flags & v2.2 validation without storing values."""
+    return validate_mev_env_file(env_path)
 
 
 def _check_launcher_ps1_booleans(launcher_path: Path) -> dict[str, bool]:
@@ -703,25 +848,22 @@ def _check_unpinned_mev_deps(pkg_path: Path) -> list[str]:
     return bad
 
 
-def evaluate_mev_track(
+def check_mev_launch_lock(
     repo_root: Path | str,
     *,
-    now_ms: int,
-    keeper_max_age_ms: int = DEFAULT_KEEPER_MAX_AGE_MS,
+    expected_sealed_bytecode_sha256: str | None = SEALED_EXECUTOR_BYTECODE_SHA256,
 ) -> dict[str, Any]:
-    """Evaluate Track 1 (Zero-Capital Flash-Loan MEV Kit) readiness fail-closed."""
+    """Independently verify mev_bot/launch_lock.json integrity and expectedBytecodeSha256 seal.
+
+    By default validates `expectedBytecodeSha256 == SEALED_EXECUTOR_BYTECODE_SHA256`
+    (`776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642`). Pass
+    `expected_sealed_bytecode_sha256=None` only for synthetic test fixtures that compile
+    placeholder bytecode; `matches_sealed_bytecode` always reports equality against the
+    sealed production hash.
+    """
     root = Path(repo_root).resolve()
-    now_ms = _validate_clock(now_ms, "now_ms")
-    keeper_max_age_ms = _validate_clock(keeper_max_age_ms, "keeper_max_age_ms", minimum=1)
-
-    gates: list[dict[str, Any]] = []
     lock_path = root / "mev_bot" / "launch_lock.json"
-    artifact_path = root / "mev_bot" / "artifacts" / "ApexAtomicFlashExecutor.json"
-    halt_path = root / "state" / "paper" / "mev_bot" / "HALT"
-    keeper_path = root / "state" / "paper" / "mev_bot" / "keeper_status.json"
-    env_path = root / "mev_bot" / ".env"
 
-    # 1. Launch lock manifest + independent SHA-256 verification of every listed file
     lock_errors: list[str] = []
     missing_files: list[str] = []
     mismatched_files: list[str] = []
@@ -745,6 +887,13 @@ def evaluate_mev_track(
         raw_bc = lock_data.get("expectedBytecodeSha256")
         if isinstance(raw_bc, str) and _SHA256_HEX_RE.fullmatch(raw_bc.lower()):
             expected_bytecode_sha256 = raw_bc.lower()
+            if expected_sealed_bytecode_sha256 is not None:
+                pinned = expected_sealed_bytecode_sha256.strip().lower()
+                if not hmac.compare_digest(expected_bytecode_sha256, pinned):
+                    lock_errors.append(
+                        f"BYTECODE_SEAL_MISMATCH: expectedBytecodeSha256 ({expected_bytecode_sha256[:12]}) "
+                        f"!= pinned ({pinned[:12]})"
+                    )
         else:
             lock_errors.append("launch_lock.json missing valid 64-hex expectedBytecodeSha256")
 
@@ -792,7 +941,57 @@ def evaluate_mev_track(
                 if unpinned:
                     lock_errors.append(f"UNPINNED_DEPENDENCIES: {', '.join(unpinned)}")
 
+    matches_sealed = bool(
+        expected_bytecode_sha256 is not None
+        and hmac.compare_digest(expected_bytecode_sha256, SEALED_EXECUTOR_BYTECODE_SHA256)
+    )
     lock_ok = len(lock_errors) == 0 and expected_file_count > 0
+    return {
+        "present": lock_path.is_file(),
+        "schema": lock_schema,
+        "owner": lock_owner,
+        "sealed_at_utc": sealed_at_utc,
+        "expected_file_count": expected_file_count,
+        "verified_file_count": verified_file_count,
+        "missing_files": sorted(missing_files),
+        "mismatched_files": sorted(mismatched_files),
+        "expected_bytecode_sha256": expected_bytecode_sha256,
+        "matches_sealed_bytecode": matches_sealed,
+        "ok": lock_ok,
+        "errors": [sanitize_text(e) for e in lock_errors],
+    }
+
+
+def evaluate_mev_track(
+    repo_root: Path | str,
+    *,
+    now_ms: int,
+    keeper_max_age_ms: int = DEFAULT_KEEPER_MAX_AGE_MS,
+    expected_sealed_bytecode_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate Track 1 (Zero-Capital Flash-Loan MEV Kit) readiness fail-closed."""
+    root = Path(repo_root).resolve()
+    now_ms = _validate_clock(now_ms, "now_ms")
+    keeper_max_age_ms = _validate_clock(keeper_max_age_ms, "keeper_max_age_ms", minimum=1)
+
+    gates: list[dict[str, Any]] = []
+    artifact_path = root / "mev_bot" / "artifacts" / "ApexAtomicFlashExecutor.json"
+    halt_path = root / "state" / "paper" / "mev_bot" / "HALT"
+    keeper_path = root / "state" / "paper" / "mev_bot" / "keeper_status.json"
+    env_path = root / "mev_bot" / ".env"
+    env_example_path = root / "mev_bot" / "env.example"
+
+    # 1. Launch lock manifest + independent SHA-256 verification of every listed file
+    launch_lock = check_mev_launch_lock(
+        root,
+        expected_sealed_bytecode_sha256=expected_sealed_bytecode_sha256,
+    )
+    lock_ok = bool(launch_lock["ok"])
+    lock_errors = launch_lock["errors"]
+    expected_bytecode_sha256 = launch_lock["expected_bytecode_sha256"]
+    expected_file_count = launch_lock["expected_file_count"]
+    verified_file_count = launch_lock["verified_file_count"]
+
     gates.append(
         _make_gate(
             gate_id="mev_launch_lock_integrity",
@@ -905,6 +1104,8 @@ def evaluate_mev_track(
         "virtual_executor": None,
         "armed": None,
         "breaker_tripped": False,
+        "breaker_corrupt": False,
+        "breaker_cooldown": False,
         "last_block": None,
         "scans": None,
         "pools_count": None,
@@ -944,8 +1145,31 @@ def evaluate_mev_track(
             ts_ms = _parse_iso_to_ms(kdata.get("asOfUtc"))
             if ts_ms is None:
                 ts_ms = _parse_iso_to_ms(kdata.get("timestamp_ms"))
-            breaker = kdata.get("breaker") if isinstance(kdata.get("breaker"), dict) else {}
-            breaker_tripped = bool(breaker.get("tripped") or breaker.get("halted"))
+            raw_breaker = kdata.get("breaker")
+            breaker = raw_breaker if isinstance(raw_breaker, dict) else {}
+            breaker_detail = kdata.get("breakerDetail") if isinstance(kdata.get("breakerDetail"), dict) else {}
+            breaker_str = raw_breaker.strip() if isinstance(raw_breaker, str) else ""
+            breaker_cooldown = (
+                bool(breaker_detail.get("cooldownUntilUtc"))
+                or breaker_str.upper().startswith("REVERT_COOLDOWN")
+            )
+            breaker_corrupt = bool(
+                breaker.get("corrupt")
+                or breaker_detail.get("corrupt")
+                or breaker_str.upper().startswith("BREAKER_STATE_CORRUPT")
+            )
+            breaker_str_tripped = bool(
+                breaker_str
+                and breaker_str.upper() != "OK"
+                and not breaker_str.upper().startswith("REVERT_COOLDOWN")
+            )
+            breaker_tripped = bool(
+                breaker.get("tripped")
+                or breaker.get("halted")
+                or breaker_detail.get("tripped")
+                or breaker_corrupt
+                or breaker_str_tripped
+            )
             totals = kdata.get("totals") if isinstance(kdata.get("totals"), dict) else {}
             daily_gas = _to_finite_decimal(kdata.get("dailyGasHype"))
             would_cap = _to_finite_decimal(totals.get("wouldCaptureUsd"))
@@ -958,6 +1182,8 @@ def evaluate_mev_track(
                 "virtual_executor": bool(kdata.get("virtualExecutor")) if "virtualExecutor" in kdata else None,
                 "armed": bool(kdata.get("armed")) if "armed" in kdata else None,
                 "breaker_tripped": breaker_tripped,
+                "breaker_corrupt": breaker_corrupt,
+                "breaker_cooldown": breaker_cooldown,
                 "last_block": kdata["lastBlock"] if type(kdata.get("lastBlock")) is int else None,
                 "scans": kdata["scans"] if type(kdata.get("scans")) is int else None,
                 "pools_count": len(pools) if isinstance(pools, list) else None,
@@ -988,7 +1214,7 @@ def evaluate_mev_track(
                 keeper_summary["stale"] = stale
 
                 if breaker_tripped:
-                    keeper_summary["status"] = "BREAKER_TRIPPED"
+                    keeper_summary["status"] = "BREAKER_CORRUPT" if breaker_corrupt else "BREAKER_TRIPPED"
                     gates.append(
                         _make_gate(
                             gate_id="mev_keeper_status",
@@ -997,8 +1223,16 @@ def evaluate_mev_track(
                             category=CATEGORY_SYSTEM_BLOCKER,
                             severity=SEVERITY_CRIT,
                             ok=False,
-                            detail="MEV keeper circuit breaker reports tripped state",
-                            remediation="Resolve on-chain revert/gas breaker trip before arming.",
+                            detail=(
+                                "MEV keeper reports CORRUPT breaker_state.json (fail-closed HALT)"
+                                if breaker_corrupt
+                                else "MEV keeper circuit breaker reports tripped state"
+                            ),
+                            remediation=(
+                                "Inspect/repair or remove state/paper/mev_bot/breaker_state.json and delete HALT before resuming."
+                                if breaker_corrupt
+                                else "Resolve on-chain revert/gas breaker trip before arming."
+                            ),
                         )
                     )
                 elif stale:
@@ -1013,6 +1247,23 @@ def evaluate_mev_track(
                             ok=True,
                             detail=f"keeper_status.json is stale ({_dec_str(age_s, 1)}s old > {keeper_max_age_ms // 1000}s)",
                             remediation="Run a fresh dry-run keeper pass before Tuesday go-live.",
+                        )
+                    )
+                elif breaker_cooldown:
+                    keeper_summary["status"] = "BREAKER_COOLDOWN"
+                    gates.append(
+                        _make_gate(
+                            gate_id="mev_keeper_status",
+                            track="track1_flashloan_mev",
+                            title="MEV keeper telemetry status",
+                            category=CATEGORY_SYSTEM_OK,
+                            severity=SEVERITY_WARN,
+                            ok=True,
+                            detail=(
+                                f"Fresh keeper status ({_dec_str(age_s, 1)}s old); "
+                                "MEV breaker in temporary revert COOLDOWN pause"
+                            ),
+                            remediation="Wait for revert cooldown to expire and verify rolling 1h revert gas remains below cap.",
                         )
                     )
                 else:
@@ -1032,8 +1283,9 @@ def evaluate_mev_track(
                         )
                     )
 
-    # 5. mev_bot/.env existence & non-secret boolean checklist (NEVER emits secret values)
+    # 5. mev_bot/.env & mev_bot/env.example existence, v2.1/v2.2 guardrails & non-secret checklist
     env_checklist = _check_mev_env_booleans(env_path)
+    env_example = validate_mev_env_example(env_example_path)
     gates.append(
         _make_gate(
             gate_id="mev_env_file",
@@ -1046,6 +1298,31 @@ def evaluate_mev_track(
             remediation="" if env_checklist["env_exists"] else "Copy mev_bot/env.example to mev_bot/.env (chmod 600) and populate owner values.",
         )
     )
+    env_guardrail_issues: list[str] = []
+    if env_checklist["invalid_keys"]:
+        env_guardrail_issues.append(f"invalid mev_bot/.env key(s): {', '.join(env_checklist['invalid_keys'])}")
+    if env_example["present"] and not env_example["ships_disarmed"]:
+        env_guardrail_issues.append("mev_bot/env.example does not ship disarmed")
+    if env_example["present"] and env_example["invalid_keys"]:
+        env_guardrail_issues.append(f"invalid mev_bot/env.example key(s): {', '.join(env_example['invalid_keys'])}")
+    env_guardrails_ok = len(env_guardrail_issues) == 0
+    gates.append(
+        _make_gate(
+            gate_id="mev_env_v22_guardrails",
+            track="track1_flashloan_mev",
+            title="MEV Kit v2.1/v2.2 env guardrail keys valid",
+            category=CATEGORY_SYSTEM_OK if env_guardrails_ok else CATEGORY_SYSTEM_BLOCKER,
+            severity=SEVERITY_OK if env_guardrails_ok else SEVERITY_CRIT,
+            ok=env_guardrails_ok,
+            detail=(
+                f"MEV env guardrails valid (env v2.2 keys={len(env_checklist['v22_keys_present'])}, "
+                f"env.example={env_example['version_profile']})"
+                if env_guardrails_ok
+                else f"MEV env guardrail validation failed: {'; '.join(env_guardrail_issues)}"
+            ),
+            remediation="" if env_guardrails_ok else "Fix invalid or out-of-range MEV v2.2 guardrail values in mev_bot/.env / env.example.",
+        )
+    )
     gates.append(
         _make_gate(
             gate_id="mev_private_rpc",
@@ -1055,11 +1332,15 @@ def evaluate_mev_track(
             severity=SEVERITY_OK if env_checklist["private_rpc_configured"] else SEVERITY_WARN,
             ok=env_checklist["private_rpc_configured"],
             detail=(
-                "Private HyperEVM RPC URL configured in mev_bot/.env"
-                if env_checklist["private_rpc_configured"]
-                else "Private HyperEVM RPC URL not configured (missing, placeholder, or default public endpoint)"
+                f"Private HyperEVM RPC failover list configured ({env_checklist['rpc_urls_count']} endpoint(s)) in mev_bot/.env"
+                if env_checklist["rpc_urls_configured"]
+                else (
+                    "Private HyperEVM RPC URL configured in mev_bot/.env"
+                    if env_checklist["private_rpc_configured"]
+                    else "Private HyperEVM RPC URL not configured (missing, placeholder, or default public endpoint)"
+                )
             ),
-            remediation="" if env_checklist["private_rpc_configured"] else "Set APEX_HYPEREVM_RPC_URL to a dedicated private HyperEVM endpoint in mev_bot/.env.",
+            remediation="" if env_checklist["private_rpc_configured"] else "Set APEX_HYPEREVM_RPC_URLS or APEX_HYPEREVM_RPC_URL to a dedicated private HyperEVM endpoint in mev_bot/.env.",
         )
     )
     gates.append(
@@ -1113,19 +1394,7 @@ def evaluate_mev_track(
     return {
         "track": "track1_flashloan_mev",
         "verdict": _verdict_from_gates(gates),
-        "launch_lock": {
-            "present": lock_path.is_file(),
-            "schema": lock_schema,
-            "owner": lock_owner,
-            "sealed_at_utc": sealed_at_utc,
-            "expected_file_count": expected_file_count,
-            "verified_file_count": verified_file_count,
-            "missing_files": sorted(missing_files),
-            "mismatched_files": sorted(mismatched_files),
-            "expected_bytecode_sha256": expected_bytecode_sha256,
-            "ok": lock_ok,
-            "errors": [sanitize_text(e) for e in lock_errors],
-        },
+        "launch_lock": launch_lock,
         "bytecode": {
             "artifact_present": artifact_present,
             "expected_sha256": expected_bytecode_sha256,
@@ -1138,6 +1407,7 @@ def evaluate_mev_track(
         "halt_present": halt_present,
         "keeper_status": keeper_summary,
         "env_checklist": env_checklist,
+        "env_example": env_example,
         "gates": gates,
     }
 
@@ -1876,30 +2146,52 @@ def evaluate_live_account_track(
         )
     )
 
-    # 9. state/mainnet/ARMED presence (boolean only)
+    # 9. state/mainnet/ARMED presence & non-empty integrity (never emits raw file contents)
     armed_present = armed_path.is_file()
-    gates.append(
-        _make_gate(
-            gate_id="mainnet_armed",
-            track="track2_funded_mainnet",
-            title="Mainnet explicitly ARMED by owner",
-            category=CATEGORY_SYSTEM_OK if armed_present else CATEGORY_OWNER_ACTION,
-            severity=SEVERITY_OK if armed_present else SEVERITY_WARN,
-            ok=armed_present,
-            detail=(
-                "state/mainnet/ARMED present"
-                if armed_present
-                else "state/mainnet/ARMED absent (mainnet ships disarmed)"
-            ),
-            remediation="" if armed_present else "Owner explicitly arms last (`ARM MAINNET $<cap>`) once all other gates are green.",
+    armed_non_empty = False
+    if armed_present:
+        try:
+            armed_non_empty = bool(armed_path.read_text(encoding="utf-8", errors="replace").strip())
+        except OSError:
+            armed_non_empty = False
+
+    if armed_present and not armed_non_empty:
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_armed",
+                track="track2_funded_mainnet",
+                title="Mainnet explicitly ARMED by owner",
+                category=CATEGORY_SYSTEM_BLOCKER,
+                severity=SEVERITY_CRIT,
+                ok=False,
+                detail="state/mainnet/ARMED exists but is empty (invalid arming record)",
+                remediation="Remove empty state/mainnet/ARMED and arm via explicit owner command (`ARM MAINNET $<cap>`).",
+            )
         )
-    )
+    else:
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_armed",
+                track="track2_funded_mainnet",
+                title="Mainnet explicitly ARMED by owner",
+                category=CATEGORY_SYSTEM_OK if armed_non_empty else CATEGORY_OWNER_ACTION,
+                severity=SEVERITY_OK if armed_non_empty else SEVERITY_WARN,
+                ok=armed_non_empty,
+                detail=(
+                    "state/mainnet/ARMED present and non-empty (mainnet ARMED)"
+                    if armed_non_empty
+                    else "state/mainnet/ARMED absent (mainnet ships disarmed)"
+                ),
+                remediation="" if armed_non_empty else "Owner explicitly arms last (`ARM MAINNET $<cap>`) once all other gates are green.",
+            )
+        )
 
     return {
         "track": "track2_funded_mainnet",
         "verdict": _verdict_from_gates(gates),
         "flags": {
             "armed_present": armed_present,
+            "armed_non_empty": armed_non_empty,
             "halt_present": halt_present,
             "flatten_present": flatten_present,
             "risk_tripped": risk_tripped,
@@ -1919,6 +2211,48 @@ def evaluate_live_account_track(
 # Combined Dual-Track Snapshot Builder & Tamper-Evident Verifier
 # ---------------------------------------------------------------------------
 
+def _summarize_track_breakdown(
+    *,
+    track_key: str,
+    legacy_track: str,
+    launch_day: str,
+    capital_posture: str,
+    track_payload: Mapping[str, Any],
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    gates = list(track_payload["gates"])
+    blockers = [g for g in gates if g["category"] == CATEGORY_SYSTEM_BLOCKER]
+    owners = [g for g in gates if g["category"] == CATEGORY_OWNER_ACTION]
+    ok_count = sum(1 for g in gates if g["category"] == CATEGORY_SYSTEM_OK)
+    warn_count = sum(1 for g in gates if g["severity"] == SEVERITY_WARN)
+    total = len(gates)
+    pct = (
+        (Decimal(ok_count) * Decimal("100") / Decimal(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if total > 0
+        else Decimal("0.00")
+    )
+    verdict = str(track_payload["verdict"])
+    summary: dict[str, Any] = {
+        "track_key": track_key,
+        "legacy_track": legacy_track,
+        "launch_day": launch_day,
+        "capital_posture": capital_posture,
+        "verdict": verdict,
+        "ready": verdict == VERDICT_GO,
+        "total_gates": total,
+        "system_ok_count": ok_count,
+        "system_blocker_count": len(blockers),
+        "owner_action_count": len(owners),
+        "warn_count": warn_count,
+        "readiness_pct": _dec_str(pct, 2),
+        "system_blocker_ids": [g["gate_id"] for g in blockers],
+        "owner_action_ids": [g["gate_id"] for g in owners],
+    }
+    if extra:
+        summary.update(extra)
+    return summary
+
+
 def build_tuesday_golive_snapshot(
     repo_root: Path | str,
     now_ms: int,
@@ -1929,7 +2263,7 @@ def build_tuesday_golive_snapshot(
     testnet_max_age_ms: int = DEFAULT_TESTNET_MAX_AGE_MS,
     clock_max_age_ms: int = DEFAULT_CLOCK_MAX_AGE_MS,
 ) -> dict[str, Any]:
-    """Build canonical dual-track Tuesday Go-Live preflight snapshot sealed with SHA-256."""
+    """Build canonical dual-track Monday/Tuesday Go-Live preflight snapshot sealed with SHA-256."""
     now_ms = _validate_clock(now_ms, "now_ms")
     track1 = evaluate_mev_track(repo_root, now_ms=now_ms, keeper_max_age_ms=keeper_max_age_ms)
     track2 = evaluate_live_account_track(
@@ -1953,6 +2287,29 @@ def build_tuesday_golive_snapshot(
         else Decimal("0.00")
     )
 
+    tracks = {
+        "monday_zero_capital_mev": _summarize_track_breakdown(
+            track_key="monday_zero_capital_mev",
+            legacy_track="track1_flashloan_mev",
+            launch_day="Monday",
+            capital_posture="ZERO_COLLATERAL_FLASH_LOAN",
+            track_payload=track1,
+            extra={
+                "sealed_bytecode_matches": bool(track1["launch_lock"]["matches_sealed_bytecode"]),
+            },
+        ),
+        "tuesday_funded_hl_strategies": _summarize_track_breakdown(
+            track_key="tuesday_funded_hl_strategies",
+            legacy_track="track2_funded_mainnet",
+            launch_day="Tuesday",
+            capital_posture="FUNDED_MAINNET_CAPITAL",
+            track_payload=track2,
+            extra={
+                "mainnet_armed_non_empty": bool(track2["flags"]["armed_non_empty"]),
+            },
+        ),
+    }
+
     overall_verdict = _verdict_from_gates(all_gates)
     payload: dict[str, Any] = {
         "schema": SCHEMA,
@@ -1975,6 +2332,7 @@ def build_tuesday_golive_snapshot(
         },
         "track1_flashloan_mev": track1,
         "track2_funded_mainnet": track2,
+        "tracks": tracks,
         "system_blockers": system_blockers,
         "owner_checklist": owner_checklist,
     }
@@ -2042,6 +2400,26 @@ def verify_tuesday_golive_snapshot(snapshot: Mapping[str, Any]) -> bool:
         )
         if verdict != expected_verdict:
             return False
+
+        tracks = payload["tracks"]
+        if type(tracks) is not dict:
+            return False
+        t1 = payload["track1_flashloan_mev"]
+        t2 = payload["track2_funded_mainnet"]
+        if type(t1) is not dict or type(t2) is not dict:
+            return False
+        for tkey, expected_t in (
+            ("monday_zero_capital_mev", t1),
+            ("tuesday_funded_hl_strategies", t2),
+        ):
+            tb = tracks.get(tkey)
+            if type(tb) is not dict:
+                return False
+            tb_verdict = tb.get("verdict")
+            if tb_verdict not in VALID_VERDICTS or tb_verdict != expected_t.get("verdict"):
+                return False
+            if tb.get("ready") is not (tb_verdict == VERDICT_GO):
+                return False
 
         _check_snapshot_json(payload)
         recomputed = hashlib.sha256(_canonical_json(payload)).hexdigest()

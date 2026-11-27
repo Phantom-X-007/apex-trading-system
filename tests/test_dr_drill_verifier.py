@@ -45,7 +45,9 @@ def test_module_flags_and_schema():
     assert dr.PAPER_SHADOW_ONLY is True
     assert dr.LIVE_ORDER_CAPABLE is False
     assert dr.SCHEMA == "apex.dr_drill.v1"
-    assert len(dr.DRILL_IDS) == 8 and len(set(dr.DRILL_IDS)) == 8
+    assert len(dr.DRILL_IDS) == 9 and len(set(dr.DRILL_IDS)) == 9
+    assert dr.DR9 == "DR9_MEV_CORRUPT_BREAKER_STATE"
+    assert dr.DRILL_IDS[-1] == dr.DR9
 
 
 def test_module_has_no_live_or_network_imports():
@@ -66,7 +68,7 @@ def test_sample_fixtures_pass_every_drill():
     snap = dr.build_dr_drill_snapshot(dr.sample_fixtures(NOW), now_ms=NOW)
     assert snap["all_drills_passed"] is True
     assert snap["failed_drills"] == []
-    assert snap["drill_count"] == 8 and snap["passed_count"] == 8
+    assert snap["drill_count"] == 9 and snap["passed_count"] == 9
     assert [d["drill_id"] for d in snap["drills"]] == list(dr.DRILL_IDS)
     assert all(d["status"] == "PASS" and d["reasons"] == [] and d["checks"] for d in snap["drills"])
     assert dr.verify_dr_drill_snapshot(snap) is True
@@ -154,6 +156,154 @@ def test_dr2_wallet_drain_detected():
 
 def test_dr2_missing_halt_file_fails():
     assert failing(run(dr.DR2, halt_file_written_on_trip=False)) == {"halt_file_written_on_trip"}
+
+
+def test_dr2_v22_three_reverts_enter_60s_cooldown():
+    result = run(dr.DR2)
+    assert result["passed"] is True
+    assert result["metrics"]["reverts_sent"] == 3
+    assert result["metrics"]["stopped_by"] == "REVERT_STREAK"
+    assert result["metrics"]["breaker_action"] == "COOLDOWN"
+    assert result["metrics"]["revert_cooldown_s"] == 60
+    assert result["metrics"]["cooldown_trips"] == 1
+    assert result["metrics"]["blocked_in_cooldown"] == 3
+    assert result["metrics"]["hard_halted"] is False
+    assert metric(result, "rolling_revert_gas_usd") == D("0.021") * D("25")
+
+
+def test_dr2_v22_zero_cooldown_restores_v21_instant_halt():
+    result = run(
+        dr.DR2,
+        revert_cooldown_s=0,
+        revert_timestamps_s=["0", "1", "2", "1000", "1001", "1002"],
+    )
+    assert result["passed"] is True
+    assert result["metrics"]["reverts_sent"] == 3
+    assert result["metrics"]["stopped_by"] == "REVERT_STREAK"
+    assert result["metrics"]["breaker_action"] == "HALT"
+    assert result["metrics"]["hard_halted"] is True
+    assert result["metrics"]["cooldown_trips"] == 0
+
+
+def test_dr2_v22_legacy_v21_fixture_remains_backward_compatible():
+    legacy = {
+        "observed_ms": NOW,
+        "max_consecutive_reverts": 3,
+        "daily_gas_cap_hype": "0.5",
+        "worst_case_tx_hype": "0.02",
+        "hot_wallet_hype": "2.5",
+        "halt_file_written_on_trip": True,
+        "revert_gas_hype_each": ["0.004", "0.006", "0.011", "0.02", "0.04", "0.08"],
+    }
+    result = dr.evaluate_drill(dr.DR2, legacy, now_ms=NOW)
+    assert result["passed"] is True
+    assert result["metrics"]["stopped_by"] == "REVERT_STREAK"
+    assert result["metrics"]["breaker_action"] == "COOLDOWN"
+    assert result["metrics"]["revert_cooldown_s"] == 60
+
+
+def test_dr2_v22_rolling_1h_revert_gas_five_usd_forces_instant_halt():
+    # Two reverts at 0.10 HYPE * $25 = $2.50 each -> $5.00 in 1h window -> instant HALT (before streak=3, not COOLDOWN)
+    result = run(
+        dr.DR2,
+        revert_cooldown_s=60,
+        max_rolling_revert_gas_usd="5.00",
+        revert_window_s=3600,
+        hype_price_usd="25",
+        revert_gas_hype_each=["0.10", "0.10", "0.10", "0.10"],
+    )
+    assert result["passed"] is True
+    assert result["metrics"]["reverts_sent"] == 2
+    assert result["metrics"]["stopped_by"] == "ROLLING_REVERT_GAS_CAP"
+    assert result["metrics"]["breaker_action"] == "HALT"
+    assert result["metrics"]["hard_halted"] is True
+    assert metric(result, "rolling_revert_gas_usd") == D("5")
+
+
+def test_dr2_v22_rolling_1h_accumulates_across_cooldown_and_halts():
+    # Burst 1 (t=0,1,2): 3 * $1.00 = $3.00 -> 60s COOLDOWN; Burst 2 (t=100,101): +$2.00 = $5.00 inside 3600s -> HALT
+    result = run(
+        dr.DR2,
+        revert_cooldown_s=60,
+        max_rolling_revert_gas_usd="5.00",
+        revert_window_s=3600,
+        hype_price_usd="25",
+        revert_gas_hype_each=["0.04", "0.04", "0.04", "0.04", "0.04", "0.04"],
+        revert_timestamps_s=["0", "1", "2", "100", "101", "102"],
+    )
+    assert result["passed"] is True
+    assert result["metrics"]["cooldown_trips"] == 1
+    assert result["metrics"]["reverts_sent"] == 5
+    assert result["metrics"]["max_streak_seen"] == 3
+    assert result["metrics"]["stopped_by"] == "ROLLING_REVERT_GAS_CAP"
+    assert result["metrics"]["breaker_action"] == "HALT"
+    assert result["metrics"]["hard_halted"] is True
+    assert metric(result, "rolling_revert_gas_usd") == D("5")
+
+
+def test_dr2_v22_rolling_window_evicts_reverts_older_than_1h():
+    # t=0 ($3.00) expires before t=3601 ($3.00), so rolling window never reaches $5.00
+    result = run(
+        dr.DR2,
+        revert_cooldown_s=60,
+        max_rolling_revert_gas_usd="5.00",
+        revert_window_s=3600,
+        hype_price_usd="25",
+        revert_gas_hype_each=["0.12", "0.12", "0.001", "0.001"],
+        revert_timestamps_s=["0", "3601", "3602", "3603"],
+    )
+    assert result["passed"] is True
+    assert result["metrics"]["stopped_by"] == "REVERT_STREAK"
+    assert result["metrics"]["breaker_action"] == "COOLDOWN"
+    assert metric(result, "rolling_revert_gas_usd") == D("3.025")
+
+
+def test_dr2_v22_policy_ceilings_and_floors_enforced():
+    assert "rolling_revert_gas_cap_within_policy" in failing(run(dr.DR2, max_rolling_revert_gas_usd="10.00"))
+    assert "revert_window_within_policy" in failing(run(dr.DR2, revert_window_s=600))
+    assert "min_operator_hype_within_policy" in failing(run(dr.DR2, min_operator_hype="0.05"))
+
+
+def test_dr2_v22_operator_hype_below_floor_forces_instant_halt():
+    result = run(dr.DR2, hot_wallet_hype="0.14", min_operator_hype="0.15", revert_cooldown_s=60)
+    assert result["metrics"]["stopped_by"] == "OPERATOR_HYPE_FLOOR"
+    assert result["metrics"]["breaker_action"] == "HALT"
+    assert result["metrics"]["hard_halted"] is True
+    assert result["metrics"]["reverts_sent"] == 0
+    assert "hard_halts_never_softened_to_cooldown" not in failing(result)
+    assert "hot_wallet_not_drained" in failing(result)
+
+
+@pytest.mark.parametrize("trigger", ["TX_TIMEOUT", "AMBIGUOUS_SEND", "PENDING_NONCE"])
+def test_dr2_v22_hard_halt_triggers_instant_halt_never_cooldown(trigger):
+    result = run(dr.DR2, hard_halt_trigger=trigger, revert_cooldown_s=60)
+    assert result["passed"] is True
+    assert result["metrics"]["stopped_by"] == trigger
+    assert result["metrics"]["breaker_action"] == "HALT"
+    assert result["metrics"]["hard_halted"] is True
+
+    softened = run(dr.DR2, hard_halt_trigger=trigger, revert_cooldown_s=60, hard_halt_softened_to_cooldown=True)
+    assert softened["passed"] is False
+    assert softened["metrics"]["breaker_action"] == "COOLDOWN"
+    assert "hard_halts_never_softened_to_cooldown" in failing(softened)
+
+
+def test_dr2_v22_softened_rolling_or_hype_floor_fails_closed():
+    soft_rolling = run(
+        dr.DR2,
+        revert_gas_hype_each=["0.10", "0.10", "0.10", "0.10"],
+        hard_halt_softened_to_cooldown=True,
+    )
+    assert {"hard_halts_never_softened_to_cooldown", "rolling_revert_gas_cap_halts"} <= failing(soft_rolling)
+
+    soft_floor = run(dr.DR2, hot_wallet_hype="0.14", hard_halt_softened_to_cooldown=True)
+    assert "hard_halts_never_softened_to_cooldown" in failing(soft_floor)
+
+
+def test_dr2_v22_invalid_timestamps_and_trigger_rejected():
+    assert run(dr.DR2, hard_halt_trigger="UNKNOWN_EVENT")["reasons"] == ["FIXTURE_INVALID"]
+    assert run(dr.DR2, revert_timestamps_s=["0", "1"])["reasons"] == ["FIXTURE_INVALID"]
+    assert run(dr.DR2, revert_timestamps_s=["0", "5", "4", "6", "7", "8"])["reasons"] == ["FIXTURE_INVALID"]
 
 
 # ---- DR3 ---------------------------------------------------------------------------------------------------------------------------
@@ -399,6 +549,103 @@ def test_dr8_security_audit_below_seven_fails():
     assert "security_audit_zero_violations" in failing(run(dr.DR8, audit_violations=1))
 
 
+# ---- DR9 (fail-closed corrupt breaker_state.json) ----------------------------------------------------------------------------------
+def test_dr9_corrupt_breaker_state_passes_on_sample():
+    result = run(dr.DR9)
+    assert result["passed"] is True
+    assert result["metrics"]["corrupt_payloads_tested"] == 5
+    assert result["metrics"]["corrupt_payloads_detected"] == 5
+    assert result["metrics"]["breaker_state_on_corrupt"] == "CORRUPT"
+    assert result["metrics"]["breaker_action_on_corrupt"] == "HALT"
+    assert result["metrics"]["sends_blocked_while_corrupt"] is True
+    assert result["metrics"]["repair_state_valid"] is True
+
+
+@pytest.mark.parametrize(
+    "bad_json",
+    [
+        "",
+        "   ",
+        '{"day":"2026-11-30","dailyGasWei":"100',
+        "not json at all",
+        "[]",
+        "null",
+        '{"dailyGasWei":"0"}',
+        '{"day":"2026/11/30","dailyGasWei":"0"}',
+        '{"day":"2026-11-30","dailyGasWei":"-1"}',
+        '{"day":"2026-11-30","dailyGasWei":100}',
+        '{"day":"2026-11-30","dailyGasWei":"0","dailyPriorityWei":"-5"}',
+        '{"day":"2026-11-30","dailyGasWei":"0","dailyPriorityWei":null}',
+        '{"day":"2026-11-30","dailyGasWei":"0","consecutiveReverts":NaN}',
+        '{"day":"2026-11-30","dailyGasWei":"0","consecutiveReverts":Infinity}',
+        '{"day":"2026-11-30","dailyGasWei":"0","consecutiveReverts":-1}',
+        '{"day":"2026-11-30","dailyGasWei":"0","consecutiveReverts":1.5}',
+        '{"day":"2026-11-30","dailyGasWei":"0","consecutiveReverts":true}',
+        '{"day":"2026-11-30","dailyGasWei":"0","cooldownUntil":-10}',
+        '{"day":"2026-11-30","dailyGasWei":"0","lastHypeUsd":-25}',
+        '{"day":"2026-11-30","dailyGasWei":"0","lastHypeUsd":NaN}',
+        '{"day":"2026-11-30","dailyGasWei":"0","tripped":123}',
+        '{"day":"2026-11-30","dailyGasWei":"0","revertWindow":"bad"}',
+        '{"day":"2026-11-30","dailyGasWei":"0","revertWindow":[{"t":-1,"usd":1}]}',
+        '{"day":"2026-11-30","dailyGasWei":"0","revertWindow":[{"t":1,"usd":-0.5}]}',
+        '{"day":"2026-11-30","dailyGasWei":"0","revertWindow":[{"t":1,"usd":NaN}]}',
+    ],
+)
+def test_dr9_validate_breaker_state_text_forces_corrupt_and_halt(bad_json):
+    verdict = dr.validate_breaker_state_text(bad_json)
+    assert verdict["valid"] is False
+    assert verdict["state"] == "CORRUPT"
+    assert verdict["halt_required"] is True
+    assert verdict["blocks_send"] is True
+    assert verdict["error"]
+
+
+def test_dr9_validate_breaker_state_text_accepts_valid_v22_state():
+    good = json.dumps({
+        "schema": "APEX_MEV_BREAKER_V2",
+        "day": "2026-11-30",
+        "dailyGasWei": "21000000000000000",
+        "dailyPriorityWei": "5000000000000000",
+        "consecutiveReverts": 2,
+        "cooldownUntil": 0,
+        "lastHypeUsd": 25.5,
+        "tripped": None,
+        "revertWindow": [{"t": 1796000000000, "usd": 0.25}, {"t": 1796000005000, "usd": None}],
+    })
+    verdict = dr.validate_breaker_state_text(good)
+    assert verdict == {"valid": True, "state": "OK", "halt_required": False, "blocks_send": False, "error": ""}
+
+
+def test_dr9_silent_reset_or_missing_safeguards_fail_closed():
+    silent = run(dr.DR9, fail_closed_on_corrupt=False)
+    assert {"corrupt_forces_corrupt_and_halt", "sends_blocked_until_repaired_or_removed"} <= failing(silent)
+    assert silent["metrics"]["breaker_state_on_corrupt"] == "RESET"
+
+    no_halt = run(dr.DR9, halt_file_written_on_corrupt=False)
+    assert {"corrupt_forces_corrupt_and_halt", "halt_file_written_on_corrupt"} <= failing(no_halt)
+
+    overwrites = run(dr.DR9, preserves_corrupt_evidence=False)
+    assert failing(overwrites) == {"corrupt_file_not_overwritten"}
+
+    allows_send = run(dr.DR9, blocks_send_until_repaired=False)
+    assert {"sends_blocked_until_repaired_or_removed", "resumes_only_after_repair_and_halt_clear"} <= failing(allows_send)
+
+    bad_repair = run(dr.DR9, repaired_payload='{"day":"2026-11-30","dailyGasWei":"-1"}')
+    assert {"repaired_or_removed_state_valid", "resumes_only_after_repair_and_halt_clear"} <= failing(bad_repair)
+
+
+def test_dr9_empty_repaired_payload_models_operator_file_removal():
+    result = run(dr.DR9, repaired_payload="")
+    assert result["passed"] is True
+    assert result["metrics"]["repair_state_valid"] is True
+
+
+def test_dr9_valid_json_in_corrupt_list_fails_detection():
+    valid_json = '{"day":"2026-11-30","dailyGasWei":"0"}'
+    result = run(dr.DR9, corrupt_payloads=[valid_json])
+    assert "all_corrupt_payloads_detected" in failing(result)
+
+
 # ---- fail-closed fixtures --------------------------------------------------------------------------------------------------------
 def test_missing_fixture_fails_that_drill_only():
     data = fx()
@@ -489,7 +736,7 @@ def test_snapshot_rejects_pass_forgery_even_with_recomputed_hash():
     snap = dr.build_dr_drill_snapshot(bad, now_ms=NOW)
     assert snap["failed_drills"] == [dr.DR2] and dr.verify_dr_drill_snapshot(snap)
     forged = copy.deepcopy(snap)
-    forged["failed_drills"], forged["all_drills_passed"], forged["passed_count"] = [], True, 8
+    forged["failed_drills"], forged["all_drills_passed"], forged["passed_count"] = [], True, 9
     body = {k: v for k, v in forged.items() if k != "content_sha256"}
     forged["content_sha256"] = hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
@@ -521,7 +768,7 @@ def test_failed_drills_listed_in_fixed_order():
     data[dr.DR8]["audit_passed"] = 5
     data[dr.DR3]["exch_stops"] = False
     snap = dr.build_dr_drill_snapshot(data, now_ms=NOW)
-    assert snap["failed_drills"] == [dr.DR3, dr.DR8] and snap["passed_count"] == 6
+    assert snap["failed_drills"] == [dr.DR3, dr.DR8] and snap["passed_count"] == 7
 
 
 # ---- CLI --------------------------------------------------------------------------------------------------------------------------
