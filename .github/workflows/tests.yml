@@ -35,7 +35,7 @@ jobs:
   fast-gate:
     name: Fast Gate (Security, JS, Live & UI)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
         with:
@@ -143,6 +143,7 @@ jobs:
       # Wave 2 catch-up (after #165-#177): singleton locks, rate-limit metering, OMS fail-closed, NaN/Inf mainnet reads and controls,
       # broker SL modify, ops sentinel, data catalog and replay harness. The duckdb cases importorskip (duckdb is not in requirements.lock).
       # Wave 12-CI: the 17 Wave 7-11 institutional engine suites are pinned here and mirrored in tests/test_fast_gate_coverage.py.
+      # Wave 12-16 CI Lock #2: the 27 mainnet-readiness, live-security, Monday MEV & zero-capital extraction suites are pinned here too.
       - name: Lane B core money-path suite (execution, stops, OMS, risk, ledger, carry)
         shell: bash
         run: |
@@ -221,6 +222,33 @@ jobs:
             tests/test_venue_sla_engine.py \
             tests/test_counterparty_credit_engine.py \
             tests/test_options_hedger_engine.py \
+            tests/test_mainnet_warmup_and_testnet_gate.py \
+            tests/test_security_audit_hardening.py \
+            tests/test_dr_drill_verifier.py \
+            tests/test_tuesday_golive_preflight.py \
+            tests/test_mev_liquidation_queue.py \
+            tests/test_capital_scaling_engine.py \
+            tests/test_infra_resilience_monitor.py \
+            tests/test_mev_profit_optimizer.py \
+            tests/test_redstone_atom_oev_sim.py \
+            tests/test_execution_alpha_optimizer.py \
+            tests/test_live_edge_validator.py \
+            tests/test_zero_capital_orchestrator.py \
+            tests/test_redstone_atom_bid_optimizer.py \
+            tests/test_mev_ops_telemetry.py \
+            tests/test_tuesday_strategy_certifier.py \
+            tests/test_multichain_mev_venue_scorer.py \
+            tests/test_felix_cdp_liquidation_watcher.py \
+            tests/test_hyperevm_arb_telemetry.py \
+            tests/test_multichain_dropin_pack.py \
+            tests/test_quiet_day_yield_extractors.py \
+            tests/test_avalanche_xlayer_scanner.py \
+            tests/test_mev_gas_and_pga_game_theory.py \
+            tests/test_zero_cap_meta_orchestrator.py \
+            tests/test_univ4_and_fluid_flash_engine.py \
+            tests/test_oracle_lag_and_rebase_arb_engine.py \
+            tests/test_sui_ptb_zero_contract_engine.py \
+            tests/test_firepit_preliq_evc_engine.py \
             tests/test_fast_gate_coverage.py
 
   full-suite:

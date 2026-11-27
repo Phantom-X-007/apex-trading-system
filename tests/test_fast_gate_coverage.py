@@ -17,6 +17,7 @@ CORE_TESTS = {
         "tests/test_mainnet_e2e.py",
         "tests/test_mainnet_finite_reads.py",
         "tests/test_mainnet_decimal_and_transfers.py",
+        "tests/test_mainnet_warmup_and_testnet_gate.py",
     ],
     "apex/live/stack_testnet.py": ["tests/test_testnet_exch_stops.py", "tests/test_testnet_check.py"],
     "apex/live/stack_exec.py": ["tests/test_stack_exec.py", "tests/test_fast_watch.py"],
@@ -40,6 +41,7 @@ CORE_TESTS = {
     "apex/app/controls.py": [
         "tests/test_runtime_controls.py", "tests/test_order_recovery_controls.py", "tests/test_controls_hardening.py"],
     "apex/app/server.py": ["tests/test_server_viewer_hardening.py"],
+    "apex/security_audit.py": ["tests/test_security_audit_hardening.py"],
     # Wave 2 & Wave 3 catch-up: direct guards around the money path, shared locks, installers, telemetry & HUD.
     "apex/singleton.py": ["tests/test_singleton.py", "tests/test_script_singleton_locks.py"],
     "scripts/keepalive.ps1": ["tests/test_installers.py"],
@@ -87,6 +89,36 @@ WAVE_7_11_TESTS = [
 ]
 
 
+# Wave 12-16 CI Lock #2: mainnet readiness, Monday MEV, and zero-capital extraction suites stay regression-gated in Fast Gate.
+WAVE_12_16_TESTS = [
+    "tests/test_dr_drill_verifier.py",
+    "tests/test_tuesday_golive_preflight.py",
+    "tests/test_mev_liquidation_queue.py",
+    "tests/test_capital_scaling_engine.py",
+    "tests/test_infra_resilience_monitor.py",
+    "tests/test_mev_profit_optimizer.py",
+    "tests/test_redstone_atom_oev_sim.py",
+    "tests/test_execution_alpha_optimizer.py",
+    "tests/test_live_edge_validator.py",
+    "tests/test_zero_capital_orchestrator.py",
+    "tests/test_redstone_atom_bid_optimizer.py",
+    "tests/test_mev_ops_telemetry.py",
+    "tests/test_tuesday_strategy_certifier.py",
+    "tests/test_multichain_mev_venue_scorer.py",
+    "tests/test_felix_cdp_liquidation_watcher.py",
+    "tests/test_hyperevm_arb_telemetry.py",
+    "tests/test_multichain_dropin_pack.py",
+    "tests/test_quiet_day_yield_extractors.py",
+    "tests/test_avalanche_xlayer_scanner.py",
+    "tests/test_mev_gas_and_pga_game_theory.py",
+    "tests/test_zero_cap_meta_orchestrator.py",
+    "tests/test_univ4_and_fluid_flash_engine.py",
+    "tests/test_oracle_lag_and_rebase_arb_engine.py",
+    "tests/test_sui_ptb_zero_contract_engine.py",
+    "tests/test_firepit_preliq_evc_engine.py",
+]
+
+
 def _fast_gate_text() -> str:
     text = WORKFLOW.read_text(encoding="utf-8")
     start = text.index("  fast-gate:")
@@ -98,10 +130,12 @@ def test_every_lane_b_core_file_has_its_tests_in_the_fast_gate_job():
     gate = _fast_gate_text()
     missing = [t for tests in CORE_TESTS.values() for t in tests if t not in gate]
     missing += [t for t in WAVE_7_11_TESTS if t not in gate]
+    missing += [t for t in WAVE_12_16_TESTS if t not in gate]
     assert not missing, f"Fast Gate does not run: {', '.join(missing)}"
 
 
 def test_every_pinned_module_and_test_file_exists():
     absent = [p for mod, tests in CORE_TESTS.items() for p in (mod, *tests) if not (ROOT / p).exists()]
     absent += [t for t in WAVE_7_11_TESTS if not (ROOT / t).exists()]
+    absent += [t for t in WAVE_12_16_TESTS if not (ROOT / t).exists()]
     assert not absent, f"pinned but not in the repo: {', '.join(absent)}"
