@@ -1,0 +1,15 @@
+{
+  "name": "apex-evm-hidden-edges-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "APEX standalone hidden institutional EVM edges bot: Uniswap Firepit basket, Morpho PreLiquidation + AdaptiveCurveIRM, Euler V2 EVC batch liquidation. Dry-run only, zero npm dependencies.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:hidden": "node hidden_edges_runner.mjs --poll-ms 3000",
+    "watch:hidden:once": "node hidden_edges_runner.mjs --once",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}
