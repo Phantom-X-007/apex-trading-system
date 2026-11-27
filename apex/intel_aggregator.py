@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -49,10 +50,17 @@ class _Feed:
     max_age_ms: int
     critical: bool = True
     stamped: bool = True
+    hash_field: str = "snapshot_sha256"
+    optional: bool = False
+    clock_in_summary: bool = False
+    allow_finite_floats: bool = False
+    allowed_keys: frozenset[str] = frozenset()
 
 
 # Fast market reads expire in minutes. Risk reports and commercial/catalog
-# rollups are allowed their slower reporting cadence.
+# rollups are allowed their slower reporting cadence. Wave 7-11 feeds are
+# marked optional so existing 10-feed callers degrade cleanly when absent,
+# while any supplied corrupt/stale snapshot still fails closed as INVALID.
 _FEEDS = {
     "ops_sentinel": _Feed("apex.ops_sentinel.v1", "checked_at_ms", 15 * _MINUTE, stamped=False),
     "telemetry_spine": _Feed("apex.telemetry_spine.v1", "generated_ms", 5 * _MINUTE),
@@ -65,6 +73,35 @@ _FEEDS = {
     "tenant_entitlements": _Feed("apex.tenant_entitlements.v1", "generated_ms", _DAY, critical=False),
     "catalog_manifest": _Feed("apex.data_catalog.manifest.v1", "generated_utc", _DAY,
                               critical=False, stamped=False),
+    # Wave 7-11 institutional engines
+    "sor_plan": _Feed("apex.sor_plan.v1", "now_ms", 15 * _MINUTE, critical=False,
+                      hash_field="plan_sha256", optional=True),
+    "liq_squeeze_radar": _Feed("apex.liq_squeeze_radar.v1", "generated_ms", 15 * _MINUTE,
+                               critical=True, optional=True),
+    "sql_workbench": _Feed("apex.sql_workbench.v1", "generated_ms", _DAY, critical=False,
+                           optional=True, allow_finite_floats=True),
+    "prediction_arb": _Feed("apex.prediction_arb.v1", "now_ms", _HOUR, critical=False, optional=True),
+    "prime_admin": _Feed("apex.prime_admin.v1", "now_ms", _DAY, critical=False, optional=True),
+    "alpha_combiner": _Feed("apex.alpha_combiner.v1", "now_ms", _HOUR, critical=False, optional=True),
+    "regime_detector": _Feed("apex.regime_detector.v1", "now_ms", _HOUR, critical=True, optional=True),
+    "compliance_surveillance": _Feed("apex.compliance_surveillance.v1", "now_ms", _HOUR,
+                                     critical=True, optional=True),
+    "treasury_yield": _Feed("apex.treasury_yield.v1", "generated_ms", _DAY, critical=True, optional=True),
+    "funding_basis": _Feed("apex.funding_basis.v1", "now_ms", _HOUR, critical=False,
+                           hash_field="content_sha256", optional=True),
+    "mm_quoting": _Feed("apex.mm_quoting.v1", "now_ms", 15 * _MINUTE, critical=False,
+                        hash_field="content_sha256", optional=True),
+    "margin_tier": _Feed("apex.margin_tier.v1", "now_ms", _HOUR, critical=True,
+                         hash_field="content_sha256", optional=True),
+    "factor_hedge": _Feed("apex.factor_hedge.v1", "now_ms", _DAY, critical=False,
+                          hash_field="content_sha256", optional=True),
+    "venue_sla": _Feed("apex.venue_sla.v1", "now_ms", 15 * _MINUTE, critical=True,
+                       hash_field="content_sha256", optional=True),
+    "counterparty_credit": _Feed("apex.counterparty_credit.v1", "now_ms", _DAY, critical=True,
+                                 hash_field="content_sha256", optional=True, clock_in_summary=True),
+    "options_hedger": _Feed("apex.options_hedger.v1", "now_ms", 15 * _MINUTE, critical=True,
+                            hash_field="content_sha256", optional=True,
+                            allowed_keys=frozenset({"client_order_id"})),
 }
 
 
@@ -124,21 +161,41 @@ def _private_key(key: str) -> bool:
     return normalized in _FORBIDDEN or bool(_KEY_SUFFIX.search(normalized) or _PRIVATE_ORDER.search(normalized))
 
 
-def _validate_tree(value) -> None:
+def _validate_tree(
+    value,
+    *,
+    allow_finite_floats: bool = False,
+    allowed_keys: frozenset[str] = frozenset(),
+) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             if type(key) is not str:
                 raise _Rejected("payload")
-            if _private_key(key):
+            if key not in allowed_keys and _private_key(key):
                 raise _Rejected("forbidden_key")
-            _validate_tree(item)
+            _validate_tree(item, allow_finite_floats=allow_finite_floats, allowed_keys=allowed_keys)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _validate_tree(item)
+            _validate_tree(item, allow_finite_floats=allow_finite_floats, allowed_keys=allowed_keys)
     elif isinstance(value, Decimal):
         _number(value)
+    elif allow_finite_floats and type(value) is float:
+        if not math.isfinite(value):
+            raise _Rejected("payload")
     elif value is not None and not isinstance(value, (str, bool, int)):
         raise _Rejected("payload")
+
+
+def _strip_sql_volatile(value):
+    if isinstance(value, dict):
+        return {
+            key: _strip_sql_volatile(item)
+            for key, item in value.items()
+            if key not in {"elapsed_ms", "snapshot_sha256"}
+        }
+    if isinstance(value, list):
+        return [_strip_sql_volatile(item) for item in value]
+    return value
 
 
 def _label(value) -> str:
@@ -165,10 +222,13 @@ def _wire_integrity(name: str, feed: _Feed, doc: dict) -> tuple[str, str, dict]:
         doc = json.loads(vol_snapshot_json(doc))
     if not feed.stamped:
         return _digest(doc), "FINGERPRINTED", doc
-    claimed = doc.get("snapshot_sha256")
+    claimed = doc.get(feed.hash_field)
     if not isinstance(claimed, str) or not _HASH.fullmatch(claimed):
         raise _Rejected("integrity")
-    body = {key: value for key, value in doc.items() if key != "snapshot_sha256"}
+    if name == "sql_workbench":
+        body = _strip_sql_volatile(doc)
+    else:
+        body = {key: value for key, value in doc.items() if key != feed.hash_field}
     if name == "portfolio_risk":
         summary = _object(body["summary"])
         if summary.get("snapshot_sha256") != claimed:
@@ -181,7 +241,8 @@ def _wire_integrity(name: str, feed: _Feed, doc: dict) -> tuple[str, str, dict]:
 
 
 def _timestamp(doc: dict, feed: _Feed) -> int:
-    value = doc[feed.clock]
+    container = _object(doc["summary"]) if feed.clock_in_summary else doc
+    value = container[feed.clock]
     if feed.clock == "generated_utc":
         if not isinstance(value, str):
             raise _Rejected("payload")
@@ -387,10 +448,401 @@ def _catalog(doc, flags, board, metrics):
     return "OK"
 
 
+def _sor_plan(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    orders_planned = _natural(summary["orders_planned"])
+    unfilled = _natural(summary["unfilled_order_count"])
+    savings_usd = _number(summary["total_sor_savings_usd"])
+    avg_cost_bp = _number(summary["avg_all_in_cost_bp"])
+    rejections = _array(doc["rejections"])
+    metrics["sor_orders_planned"] = orders_planned
+    metrics["sor_unfilled_orders"] = unfilled
+    metrics["sor_savings_usd"] = _text(savings_usd)
+    metrics["sor_avg_all_in_cost_bp"] = _text(avg_cost_bp)
+    if savings_usd > 0:
+        board.append(_opportunity("sor_plan", "SOR_EXECUTION_SAVINGS", "portfolio",
+                                  "total_sor_savings_usd", savings_usd, "100"))
+    return "WARN" if unfilled > 0 or rejections else "OK"
+
+
+def _liq_squeeze_radar(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    raw_status = summary["status"]
+    if raw_status == "NO_DATA":
+        raise _Rejected("upstream_unavailable")
+    if raw_status in _RANK:
+        status = raw_status
+    elif raw_status in ("PARTIAL", "INSUFFICIENT_DATA"):
+        status = "WARN"
+    else:
+        raise _Rejected("payload")
+    imminent = _natural(summary["imminent_squeeze_count"])
+    long_cascade = _natural(summary["long_cascade_count"])
+    total_liq_5pct = _number(summary["total_liq_within_5pct_usd"])
+    metrics["liq_imminent_squeeze_count"] = imminent
+    metrics["liq_long_cascade_count"] = long_cascade
+    metrics["liq_within_5pct_usd"] = _text(total_liq_5pct)
+    valid_regimes = {
+        "BALANCED", "CROWDED_LONG", "CROWDED_SHORT",
+        "SHORT_SQUEEZE_IMMINENT", "LONG_CASCADE_RISK", "INSUFFICIENT_DATA",
+    }
+    for row in _rows(doc["markets"]):
+        regime = row["regime"]
+        if regime not in valid_regimes:
+            raise _Rejected("payload")
+        if regime == "SHORT_SQUEEZE_IMMINENT":
+            flags.add("SHORT_SQUEEZE_IMMINENT")
+            status = _worst(status, "WARN")
+            squeeze_score = _number(row["short_squeeze_score"])
+            if squeeze_score > 0:
+                board.append(_opportunity("liq_squeeze_radar", "SHORT_SQUEEZE_RADAR", row["coin"],
+                                          "squeeze_score", squeeze_score, "50"))
+        elif regime == "LONG_CASCADE_RISK":
+            flags.add("LONG_CASCADE_RISK")
+            status = _worst(status, "WARN")
+            cascade_score = _number(row["long_cascade_score"])
+            if cascade_score > 0:
+                board.append(_opportunity("liq_squeeze_radar", "LONG_CASCADE_RADAR", row["coin"],
+                                          "cascade_score", cascade_score, "50"))
+    if imminent > 0:
+        flags.add("SHORT_SQUEEZE_IMMINENT")
+        status = _worst(status, "WARN")
+    if long_cascade > 0:
+        flags.add("LONG_CASCADE_RISK")
+        status = _worst(status, "WARN")
+    return _worst(status, "WARN" if _array(doc["rejections"]) else "OK")
+
+
+def _sql_workbench(doc, flags, board, metrics):
+    db_status = doc["db_status"]
+    manifest_status = doc["manifest_status"]
+    if db_status not in ("OK", "MISSING", "DUCKDB_UNAVAILABLE", "ERROR"):
+        raise _Rejected("payload")
+    if manifest_status not in ("OK", "MISSING", "ERROR"):
+        raise _Rejected("payload")
+    views = _natural(doc["registered_view_count"])
+    warnings = _array(doc["warnings"])
+    metrics["sql_workbench_views"] = views
+    metrics["sql_workbench_db_status"] = db_status
+    return "WARN" if db_status == "ERROR" or manifest_status == "ERROR" or warnings else "OK"
+
+
+def _prediction_arb(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    raw_status = summary["status"]
+    if not isinstance(raw_status, str):
+        raise _Rejected("payload")
+    status_norm = raw_status.upper()
+    if status_norm in ("OK", "NO_USABLE_MARKETS"):
+        status = "OK"
+    elif status_norm in _RANK:
+        status = status_norm
+    else:
+        raise _Rejected("payload")
+    actionable = _natural(summary["actionable_arb_count"])
+    best_edge = summary.get("best_net_edge_bp")
+    rejections = _array(summary["rejections"])
+    metrics["prediction_actionable_arbs"] = actionable
+    if best_edge is not None:
+        metrics["prediction_best_net_edge_bp"] = _text(_number(best_edge))
+    for opp in _rows(doc["cross_venue_opps"]) + _rows(doc["dutch_book_opps"]):
+        edge_bp = _number(opp["net_edge_bp"])
+        if edge_bp > 0 and not _boolean(opp.get("advisory_only", False)):
+            board.append(_opportunity("prediction_arb", "PREDICTION_MARKET_ARB", opp["event_group"],
+                                      "net_edge_bp", edge_bp, "200"))
+    return _worst(status, "WARN" if rejections else "OK")
+
+
+def _prime_admin(doc, flags, board, metrics):
+    verdict = doc["signoff_verdict"]
+    if verdict not in ("READY_FOR_SIGNOFF", "HOLD_BREAKS_OPEN"):
+        raise _Rejected("payload")
+    recon = _object(doc["reconciliation"])
+    recon_status = recon["recon_status"]
+    if not isinstance(recon_status, str):
+        raise _Rejected("payload")
+    crit_breaks = _natural(recon["crit_break_count"])
+    acct_errors = _array(doc["accounting_errors"])
+    rejections = _array(doc["rejections"])
+    metrics["prime_admin_signoff"] = verdict
+    metrics["prime_admin_crit_breaks"] = crit_breaks
+    nav = doc.get("nav_summary")
+    if nav is not None:
+        metrics["prime_admin_net_nav_usd"] = _text(_number(_object(nav)["ending_fund_net_nav_usd"]))
+    if crit_breaks > 0 or acct_errors:
+        flags.add("PRIME_RECON_BREAK")
+        return "CRIT"
+    if verdict != "READY_FOR_SIGNOFF" or recon_status != "CLEAN" or rejections:
+        return "WARN"
+    return "OK"
+
+
+def _alpha_combiner(doc, flags, board, metrics):
+    pm = _object(doc["portfolio_metrics"])
+    active = _natural(pm["active_asset_count"])
+    gross = _number(pm["gross_leverage"])
+    net = _number(pm["net_exposure"])
+    flatten = _boolean(pm["flatten_enforced"])
+    reduce_only = _boolean(pm["reduce_only_enforced"])
+    rejections = _array(doc["rejections"])
+    metrics["alpha_active_assets"] = active
+    metrics["alpha_gross_leverage"] = _text(gross)
+    metrics["alpha_net_exposure"] = _text(net)
+    for asset, score_val in _object(doc["combined_scores"]).items():
+        score = _number(score_val)
+        if score != 0:
+            board.append(_opportunity("alpha_combiner", "COMBINED_ALPHA_SIGNAL", asset,
+                                      "combined_score", score, "0.5", bidirectional=True))
+    return "WARN" if flatten or reduce_only or rejections else "OK"
+
+
+def _regime_detector(doc, flags, board, metrics):
+    regime = doc["regime"]
+    valid_regimes = {
+        "LIQUIDITY_CRUNCH", "CORRELATION_BREAKDOWN_CRISIS",
+        "VOL_EXPANSION", "TRENDING_CALM", "MEAN_REVERTING_RANGE", "UNDETERMINED",
+    }
+    if regime not in valid_regimes:
+        raise _Rejected("payload")
+    fail_closed = _boolean(doc["fail_closed"])
+    turb_spike = _boolean(doc["turbulence_spike"])
+    ar = doc.get("absorption_ratio")
+    turb = doc.get("turbulence_index")
+    rejections = _array(doc["rejections"])
+    metrics["regime_current"] = regime
+    if ar is not None:
+        metrics["regime_absorption_ratio"] = _text(_number(ar))
+    if turb is not None:
+        metrics["regime_turbulence_index"] = _text(_number(turb))
+    if regime == "CORRELATION_BREAKDOWN_CRISIS":
+        flags.add("REGIME_CORRELATION_BREAKDOWN_CRISIS")
+        return "CRIT"
+    if regime == "LIQUIDITY_CRUNCH":
+        flags.add("REGIME_LIQUIDITY_CRUNCH")
+        return "CRIT"
+    if regime in ("VOL_EXPANSION", "UNDETERMINED") or fail_closed or turb_spike or rejections:
+        return "WARN"
+    return "OK"
+
+
+def _compliance_surveillance(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    verdict = summary["compliance_verdict"]
+    if verdict not in ("CLEAR", "REVIEW_REQUIRED", "ESCALATE_CRIT"):
+        raise _Rejected("payload")
+    wash = _natural(summary["wash_alerts"])
+    spoof = _natural(summary["spoofing_alerts"])
+    mark_close = _natural(summary["marking_close_alerts"])
+    three_plane = _natural(summary["three_plane_breaches"])
+    blocked_openings = _natural(summary["blocked_openings"])
+    alerts = _rows(doc["surveillance_alerts"])
+    rejections = _array(doc["rejections"])
+    metrics["compliance_verdict"] = verdict
+    metrics["compliance_three_plane_breaches"] = three_plane
+    metrics["compliance_blocked_openings"] = blocked_openings
+    critical_alert = any(
+        row.get("severity") == "CRIT"
+        or row.get("code") in {"THREE_PLANE_BREACH", "THREE_PLANE_AUDIT_BREACH"}
+        for row in alerts
+    )
+    if verdict == "ESCALATE_CRIT" or three_plane > 0 or critical_alert:
+        flags.add("COMPLIANCE_CRITICAL_BREACH")
+        return "CRIT"
+    if verdict == "REVIEW_REQUIRED" or wash > 0 or spoof > 0 or mark_close > 0 or blocked_openings > 0 or rejections:
+        flags.add("COMPLIANCE_REVIEW")
+        return "WARN"
+    return "OK"
+
+
+def _treasury_yield(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    floor_met = _boolean(summary["liquidity_floor_met"])
+    curr_floor_met = _boolean(summary["current_liquidity_floor_met"])
+    t0_share = _number(summary["t0_instant_share_pct"])
+    curr_t0_share = _number(summary["current_t0_instant_share_pct"])
+    pickup = _number(summary["annual_yield_pickup_usd"])
+    stressed = _array(summary["stressed_venues"])
+    rejections = _array(doc["rejections"])
+    metrics["treasury_t0_instant_share_pct"] = _text(curr_t0_share)
+    metrics["treasury_target_t0_share_pct"] = _text(t0_share)
+    metrics["treasury_annual_yield_pickup_usd"] = _text(pickup)
+    metrics["treasury_liquidity_floor_met"] = floor_met and curr_floor_met
+    if pickup > 0:
+        board.append(_opportunity("treasury_yield", "TREASURY_YIELD_PICKUP", "treasury",
+                                  "annual_yield_pickup_usd", pickup, "25000"))
+    if not floor_met or not curr_floor_met:
+        flags.add("TREASURY_LIQUIDITY_CRUNCH")
+        return "CRIT"
+    if stressed or rejections:
+        return "WARN"
+    return "OK"
+
+
+def _funding_basis(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    eligible = _natural(summary["eligible_count"])
+    _natural(summary["opportunity_count"])
+    gross_target = _number(summary["gross_target_usd"])
+    warnings = _array(doc["risk_warnings"])
+    metrics["funding_basis_eligible_count"] = eligible
+    metrics["funding_basis_gross_target_usd"] = _text(gross_target)
+    for opp in _rows(doc["opportunities"]):
+        if _boolean(opp["eligible"]):
+            net_apr = _number(opp["net_apr_pct"])
+            if net_apr > 0:
+                board.append(_opportunity("funding_basis", "FUNDING_BASIS_CARRY", opp["symbol"],
+                                          "net_apr_pct", net_apr, "25"))
+    return "WARN" if warnings else "OK"
+
+
+def _mm_quoting(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    market_count = _natural(summary["market_count"])
+    quoted = _natural(summary["quoted_markets"])
+    reduce_only = _natural(summary["reduce_only_markets"])
+    warn_count = _natural(summary["risk_warning_count"])
+    warnings = _array(doc["risk_warnings"])
+    if warn_count != len(warnings):
+        raise _Rejected("payload")
+    metrics["mm_quoted_markets"] = quoted
+    metrics["mm_reduce_only_markets"] = reduce_only
+    if market_count > 0 and quoted == 0:
+        flags.add("MM_QUOTES_HALTED")
+        return "CRIT"
+    if reduce_only > 0 or warnings:
+        flags.add("MM_TOXIC_PULL")
+        return "WARN"
+    return "OK"
+
+
+def _margin_tier(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    grade = summary["worst_survival_grade"]
+    if grade not in ("SAFE", "WATCH", "REDUCE_CAPS", "EMERGENCY_DELEVERAGE"):
+        raise _Rejected("payload")
+    oi_util = _number(summary["oi_utilization"])
+    max_bad_debt = _number(summary["max_gross_bad_debt_usd"])
+    cascade = _object(doc["cascade_stress"])
+    scenarios = _rows(cascade["scenarios"])
+    adl_any = any(_boolean(row["adl_triggered"]) for row in scenarios)
+    warnings = _array(doc["risk_warnings"])
+    metrics["margin_worst_survival_grade"] = grade
+    metrics["margin_oi_utilization"] = _text(oi_util)
+    metrics["margin_max_bad_debt_usd"] = _text(max_bad_debt)
+    metrics["margin_adl_triggered"] = adl_any
+    if grade == "EMERGENCY_DELEVERAGE":
+        flags.add("MARGIN_EMERGENCY_DELEVERAGE")
+    if adl_any:
+        flags.add("MARGIN_ADL_TRIGGERED")
+    if grade == "EMERGENCY_DELEVERAGE" or adl_any:
+        return "CRIT"
+    if grade in ("WATCH", "REDUCE_CAPS") or warnings:
+        return "WARN"
+    return "OK"
+
+
+def _factor_hedge(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    gross = _number(summary["gross_notional_usd"])
+    breaches = _rows(doc["mandate_breaches"])
+    warnings = _array(doc["risk_warnings"])
+    metrics["factor_gross_notional_usd"] = _text(gross)
+    metrics["factor_mandate_breaches"] = len(breaches)
+    if breaches:
+        flags.add("FACTOR_MANDATE_BREACH")
+        return "WARN"
+    return "WARN" if warnings else "OK"
+
+
+def _venue_sla(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    state_counts = _object(summary["state_counts"])
+    circuit_open = _natural(state_counts["CIRCUIT_OPEN"])
+    reduce_only = _natural(state_counts["REDUCE_ONLY"])
+    degraded = _natural(state_counts["DEGRADED"])
+    failover = _object(doc["failover_plan"])
+    global_halt = _boolean(failover["global_routing_halt"])
+    plan_venues = _rows(failover["venues"])
+    alerts = _rows(doc["alerts"])
+    has_circuit_open = circuit_open > 0 or any(row["state"] == "CIRCUIT_OPEN" for row in plan_venues)
+    metrics["venue_sla_global_halt"] = global_halt
+    metrics["venue_sla_circuit_open"] = circuit_open
+    metrics["venue_sla_degraded"] = degraded
+    if global_halt:
+        flags.add("VENUE_SLA_GLOBAL_HALT")
+    if has_circuit_open:
+        flags.add("VENUE_SLA_CIRCUIT_OPEN")
+    if global_halt or has_circuit_open:
+        return "CRIT"
+    if reduce_only > 0 or degraded > 0 or alerts:
+        return "WARN"
+    return "OK"
+
+
+def _counterparty_credit(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    total_ecl = _number(summary["total_expected_credit_loss_usd"])
+    total_exp = _number(summary["total_exposure_usd"])
+    counterparties = _rows(doc["counterparties"])
+    alerts = _rows(doc["alerts"])
+    actions = _rows(_object(doc["rebalance_plan"])["actions"])
+    default_watch = any(row["credit_rating"] == "DEFAULT_WATCH" for row in counterparties)
+    evacuate = any(row["action"] == "EVACUATE_IMMEDIATELY" for row in actions)
+    withdrawals_halted = any(_boolean(row["withdrawals_halted"]) for row in counterparties)
+    metrics["counterparty_expected_credit_loss_usd"] = _text(total_ecl)
+    metrics["counterparty_total_exposure_usd"] = _text(total_exp)
+    metrics["counterparty_evacuation_required"] = default_watch or evacuate
+    if default_watch:
+        flags.add("COUNTERPARTY_DEFAULT_WATCH")
+    if evacuate:
+        flags.add("COUNTERPARTY_EVACUATE_IMMEDIATELY")
+    if default_watch or evacuate or withdrawals_halted:
+        return "CRIT"
+    if alerts or any(row["action"] == "TRIM_TO_CAP" for row in actions):
+        return "WARN"
+    return "OK"
+
+
+def _options_hedger(doc, flags, board, metrics):
+    summary = _object(doc["summary"])
+    if not _boolean(summary["telemetry_valid"]):
+        raise _Rejected("upstream_unavailable")
+    short_gamma_flag = _boolean(summary["short_gamma_convexity_flag"])
+    high_pin = _natural(summary["high_pin_risk_count"])
+    watch_pin = _natural(summary["watch_pin_risk_count"])
+    warnings = _array(doc["risk_warnings"])
+    pin_alerts = _rows(doc["pin_risk_alerts"])
+    has_high_pin = (
+        high_pin > 0
+        or "HIGH_PIN_RISK" in warnings
+        or any(row.get("severity") == "HIGH_PIN_RISK" for row in pin_alerts)
+    )
+    totals = _object(summary["totals"])
+    metrics["options_dollar_delta_usd"] = _text(_number(totals["dollar_delta_usd"]))
+    metrics["options_dollar_gamma_1pct_usd"] = _text(_number(totals["dollar_gamma_1pct_usd"]))
+    metrics["options_high_pin_risk_count"] = high_pin
+    metrics["options_short_gamma_convexity_flag"] = short_gamma_flag
+    if short_gamma_flag:
+        flags.add("SHORT_GAMMA_CONVEXITY")
+    if has_high_pin:
+        flags.add("HIGH_PIN_RISK")
+    if short_gamma_flag and has_high_pin:
+        return "CRIT"
+    if short_gamma_flag or has_high_pin or watch_pin > 0 or warnings:
+        return "WARN"
+    return "OK"
+
+
 _INSPECT = {
     "ops_sentinel": _ops, "telemetry_spine": _telemetry, "oev_oracle": _oracle, "multi_exec": _multi_exec,
     "vol_surface": _vol, "tca_report": _tca, "portfolio_risk": _portfolio, "onchain_flow": _onchain,
     "tenant_entitlements": _tenant, "catalog_manifest": _catalog,
+    "sor_plan": _sor_plan, "liq_squeeze_radar": _liq_squeeze_radar, "sql_workbench": _sql_workbench,
+    "prediction_arb": _prediction_arb, "prime_admin": _prime_admin, "alpha_combiner": _alpha_combiner,
+    "regime_detector": _regime_detector, "compliance_surveillance": _compliance_surveillance,
+    "treasury_yield": _treasury_yield, "funding_basis": _funding_basis, "mm_quoting": _mm_quoting,
+    "margin_tier": _margin_tier, "factor_hedge": _factor_hedge, "venue_sla": _venue_sla,
+    "counterparty_credit": _counterparty_credit, "options_hedger": _options_hedger,
 }
 
 
@@ -400,7 +852,11 @@ def _read(name, feed, value, now_ms, flags, board, metrics) -> dict:
         doc = _object(value)
         if doc.get("schema") != feed.schema:
             raise _Rejected("schema")
-        _validate_tree(doc)
+        _validate_tree(
+            doc,
+            allow_finite_floats=feed.allow_finite_floats,
+            allowed_keys=feed.allowed_keys,
+        )
         digest, integrity, doc = _wire_integrity(name, feed, doc)
         row.update(sha12=digest[:12], integrity=integrity)
         if doc.get("live_order_capable", False) is not False or doc.get("paper_shadow_only", True) is not True:
@@ -459,7 +915,8 @@ def _rank_board(board: list[dict]) -> list[dict]:
 def _risk(upstreams, flags) -> tuple[Decimal, list[str]]:
     weights = {"OK": Decimal(0), "WARN": Decimal(12), "CRIT": Decimal(30)}
     unavailable = {
-        name for name, row in upstreams.items() if row["status"] in ("MISSING", "INVALID")
+        name for name, row in upstreams.items()
+        if row["status"] == "INVALID" or (row["status"] == "MISSING" and not _FEEDS[name].optional)
     }
     blind = sum(_FEEDS[name].critical for name in unavailable)
     score = sum((weights[row["status"]] for row in upstreams.values() if row["status"] in weights), Decimal(0))
@@ -472,11 +929,29 @@ def _risk(upstreams, flags) -> tuple[Decimal, list[str]]:
         ("COMPOUND_EXECUTION_TOXICITY", "TCA_TOXICITY" in flags and
          bool(flags & {"HL_CAP_PIN", "ORACLE_DISPERSION"})),
         ("COMPOUND_BLIND_TELEMETRY", blind >= 3),
+        ("REGIME_CORRELATION_SHORT_GAMMA_TRAP",
+         bool(flags & {"REGIME_CORRELATION_BREAKDOWN_CRISIS", "REGIME_LIQUIDITY_CRUNCH"}) and
+         bool(flags & {"SHORT_GAMMA_CONVEXITY", "HIGH_PIN_RISK"})),
+        ("COUNTERPARTY_SOLVENCY_EVACUATION",
+         bool(flags & {"COUNTERPARTY_DEFAULT_WATCH", "COUNTERPARTY_EVACUATE_IMMEDIATELY"}) or
+         ("BANK_RUN" in flags and "TREASURY_LIQUIDITY_CRUNCH" in flags)),
+        ("EXECUTION_SLA_COMPLIANCE_FREEZE",
+         bool(flags & {"VENUE_SLA_GLOBAL_HALT", "VENUE_SLA_CIRCUIT_OPEN", "COMPLIANCE_CRITICAL_BREACH"})),
+        ("MARGIN_CASCADE_SQUEEZE_CONTAGION",
+         bool(flags & {"MARGIN_EMERGENCY_DELEVERAGE", "MARGIN_ADL_TRIGGERED"}) and
+         bool(flags & {"SHORT_SQUEEZE_IMMINENT", "LONG_CASCADE_RISK"})),
     )
     alerts = [code for code, triggered in rules if triggered]
     # Coverage loss alone reaches severe. Reserve the emergency band for
     # corroborated hazards or more extensive losses.
     score += Decimal(25) * (len(alerts) - int(blind >= 3))
+    if set(alerts) & {
+        "REGIME_CORRELATION_SHORT_GAMMA_TRAP",
+        "COUNTERPARTY_SOLVENCY_EVACUATION",
+        "EXECUTION_SLA_COMPLIANCE_FREEZE",
+        "MARGIN_CASCADE_SQUEEZE_CONTAGION",
+    }:
+        score = max(score, Decimal(60))
     return min(_HUNDRED, score), alerts
 
 
@@ -490,11 +965,13 @@ _DEFCON = (
 
 
 def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode: str = "saved") -> dict:
-    """Classify the ten named snapshots at an explicit, inclusive watermark.
+    """Classify all institutional snapshots at an explicit, inclusive watermark.
 
-    Omit absent feeds. Supply malformed, unreadable or refused feeds as an
-    invalid value (for example None). Only valid and fresh evidence contributes
-    to cascade signals, aggregate metrics and the opportunity board.
+    Omit absent feeds. Missing newer Wave 7-11 feeds degrade cleanly without
+    penalizing legacy 10-feed callers; supply malformed, unreadable or refused
+    feeds as an invalid value (for example None) to fail closed. Only valid and
+    fresh evidence contributes to cascade signals, aggregate metrics and the
+    opportunity board.
     """
     if type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS:
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
@@ -509,6 +986,20 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         }
         score, alerts = _risk(upstreams, flags)
         _, defcon, posture = next(level for level in _DEFCON if score >= level[0])
+        evacuation_required = "COUNTERPARTY_SOLVENCY_EVACUATION" in alerts
+        if evacuation_required:
+            posture = (
+                "EMERGENCY_HALT_OPENINGS_AND_EVACUATION_REVIEW"
+                if defcon == "DEFCON_1_EMERGENCY"
+                else "REDUCE_ONLY_AND_EVACUATION_REVIEW"
+            )
+        metrics["new_risk_entries_blocked"] = (
+            defcon in {"DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE"}
+            or "EXECUTION_SLA_COMPLIANCE_FREEZE" in alerts
+            or evacuation_required
+        )
+        metrics["risk_reductions_allowed"] = True
+        metrics["evacuation_review_required"] = evacuation_required
         _crossing_opportunity(upstreams, metrics, board)
         summary = {
             "schema": SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
