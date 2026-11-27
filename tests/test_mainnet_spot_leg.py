@@ -554,17 +554,22 @@ def test_e2e_legging_leaves_a_plain_long_the_owner_hears_of_and_the_next_pass_sh
     assert spot > 20 and short == 0.0 and last_journal()["hedge"]["state"] == "building"     # long only: never short without spot
     assert any("differ by 1%" in m for m in said)
     block[0] = False
+    n = len(ac.fills)
+    M.one_pass(env=env)                                         # the same hour's pass: the refused short's id is in SENT, never sent again
+    assert len(ac.fills) == n and legs(ac)[1] == 0.0
+    monkeypatch.setattr(sw, "CYCLE_ID_SUFFIX", True)            # a new id for it (DST-4); with the switch off, the next hour's
     r = M.one_pass(env=env)
     spot2, short2 = legs(ac)
     assert r["trigger"].startswith("spot leg") and spot2 == spot and 0 < short2 <= spot2 and last_journal()["hedge"]["state"] == "held"
 
 
-def test_e2e_a_short_taken_by_an_exchange_stop_is_hedged_again_at_the_next_full_pass(live):
+def test_e2e_a_short_taken_by_an_exchange_stop_is_hedged_again_at_the_next_full_pass(live, monkeypatch):
     w, ac, env, said = live
     M.one_pass(env=env)
     spot, _ = legs(ac)
     ac.pos.pop("HYPE")                                          # what a filled reduce-only stop leaves: the spot, no short
     assert M.one_pass(env=env, limits_only=True)["status"] == "watched"     # limits passes do not build
+    monkeypatch.setattr(sw, "CYCLE_ID_SUFFIX", True)            # the same hour: the first short's id never goes again, so a new one (DST-4)
     r = M.one_pass(env=env)
     assert "net of its spot" in r["trigger"] and 0 < legs(ac)[1] <= spot
 

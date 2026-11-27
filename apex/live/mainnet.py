@@ -1661,6 +1661,10 @@ class MainnetVenue(Venue):
             band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))
             if band:
                 return Fill(o.coin, False, error=band)
+            cid = order_cloid(o.cloid)
+            held = "" if self.dry else lookup_first(o.coin, cid, o.reduce_only)
+            if held:                                 # lookup first: never sent twice, and no new opening over one nothing has answered for
+                return Fill(o.coin, False, error=held)
             if not o.reduce_only and sw.MARGIN_INCLUDE_ORDER:
                 self.margin_use()
             if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
@@ -1672,7 +1676,6 @@ class MainnetVenue(Venue):
                     return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {self._use:.0%} + order {float(add_margin):.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
                                                     "not sent, tried again at the next full pass")
                 self._use_d, self._use = next_use, float(next_use)
-            cid = order_cloid(o.cloid)
             try:
                 if not self.dry:                     # before it goes: a fill under it is never taken for another loop's, and the line is its
                     record_sent(cid, order={"coin": o.coin, "side": o.side, "qty": amount, "pass": getattr(self, "pass_id", None)})
@@ -1702,6 +1705,38 @@ class MainnetVenue(Venue):
 
 
 TRANSIENT_WORDS = inflight.TRANSIENT_WORDS
+DUPLICATE_SKIP = "duplicate cloid in SENT: reconcile before retry"
+
+
+def lookup_first(coin: str, cid: str, reduce_only: bool, sent: Optional[Path] = None) -> str:
+    """Lookup first, never blindly resend: why an order must not go ("" when it may), read from SENT and the reconcile.json beside it
+    before the order's own record is written. Nothing is sent or written.
+    An id already in SENT never goes again, opening or close: the venue may hold its fill. A new opening is refused while its coin has
+    an order with no established outcome, closed neither in SENT (inflight.pending) nor by reconcile (reconcile.mainnet_readiness keeps
+    what it finds in reconcile.json's "resolved", as it never writes SENT): an opening that timed out is not followed by a second one
+    under a new id (the next hour, a limit pass, a CYCLE_ID_SUFFIX id) until reconcile has said what became of it. A reduction is never
+    held by another order's record, so a trip's or a FLATTEN's close under a new id always goes. A record that cannot be read refuses an
+    opening and lets a reduction go."""
+    from .reconcile import FILE, sent_ids
+    path = SENT if sent is None else Path(sent)
+    try:
+        if str(cid).lower() in sent_ids(path):
+            return DUPLICATE_SKIP
+        if reduce_only:
+            return ""
+        try:
+            rep = json.loads((path.parent / FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):                # no report yet, or a torn one: nothing counts as resolved by it
+            rep = {}
+        done = rep.get("resolved") if isinstance(rep, dict) else None
+        done = done if isinstance(done, dict) else {}
+        for r in inflight.pending(path):
+            v = done.get(str(r.get("c") or "").lower())
+            if str(r.get("coin") or "") == str(coin) and not (isinstance(v, dict) and v.get("outcome") in inflight.OUTCOMES):
+                return f"unresolved order on {coin}: reconcile before retry (in flight: {r.get('c')})"
+    except Exception as e:                           # a record that cannot be read: an opening waits, a close goes
+        return "" if reduce_only else f"unresolved order on {coin}: reconcile before retry (SENT unreadable: {type(e).__name__})"
+    return ""
 
 
 def record_sent(cid: str, now_ms: Optional[int] = None, order: Optional[Mapping] = None) -> None:
