@@ -7,6 +7,7 @@ from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 import pandas as pd
@@ -131,24 +132,73 @@ def test_solidity_flash_executor_contract_security_invariants():
     assert sol_path.is_file()
     src = sol_path.read_text(encoding="utf-8")
     for required in (
+        # Compiler & contract
         "pragma solidity ^0.8.24;",
+        "contract ApexAtomicFlashExecutor {",
+        # Role separation, modifiers & governance
         "modifier onlyOwner()",
+        "modifier onlyExecutor()",
         "modifier whenNotPaused()",
         "modifier nonReentrant()",
+        "function pause() external onlyExecutor",
+        "function unpause() external onlyOwner",
+        "function setOperator(",
+        "function setTreasury(",
+        "function setWhitelisted(",
+        "function setWhitelistedBatch(",
+        "function transferOwnership(",
+        "function acceptOwnership(",
+        "function rescueToken(",
+        "function rescueNative(",
+        # Profit, balance, whitelist & step-chain invariants
         "error InsufficientProfit(",
-        "function executeMorphoArb(",
-        "function onMorphoFlashLoan(",
-        "function executeAaveArb(",
+        "error ZeroMinProfit()",
+        "error BalanceDecreased(",
+        "error TargetNotWhitelisted(",
+        "error BadStepChain(",
+        "error InvalidCallback(",
+        "error OverPayRequested(",
+        "function _settle(",
+        "function _requireChain(",
+        "function _requireWhitelisted(",
+        "function _requireMinProfit(",
+        "event AtomicProfitCaptured(",
+        # Sealed v2.1 execution entrypoints (Paths A-E)
+        "function executeMorphoFlashArb(",
+        "function executeAaveFlashArb(",
         "function executeAaveLiquidation(",
+        "function executeV3FlashArb(",
+        "function executeMorphoLiquidation(",
+        # Callbacks & single-use context binding protections
+        "function onMorphoFlashLoan(",
         "function executeOperation(",
-        "function executeV3FlashSwap(",
+        "function onMorphoLiquidate(",
         "function uniswapV3SwapCallback(",
         "function algebraSwapCallback(",
+        "function pancakeV3SwapCallback(",
+        "function hyperswapV3SwapCallback(",
         "liquidationCall(",
-        "function rescueToken(",
-        "function setWhitelisted(",
+        "function _enterCallback(",
+        "keccak256(data) != _ctxDataHash",
+        "_ctxKind = CTX_BUSY;",
+        "initiator != address(this)",
     ):
         assert required in src, f"Missing required Solidity invariant: {required}"
+
+    # Every v2.1 execution entrypoint must be guarded by onlyExecutor, whenNotPaused, and nonReentrant
+    for fn in (
+        "executeMorphoFlashArb",
+        "executeAaveFlashArb",
+        "executeAaveLiquidation",
+        "executeV3FlashArb",
+        "executeMorphoLiquidation",
+    ):
+        sig_pat = re.compile(
+            rf"function\s+{fn}\s*\([^)]*\)\s*external\s+onlyExecutor\s+whenNotPaused\s+nonReentrant\s*\{{",
+            re.DOTALL,
+        )
+        assert sig_pat.search(src), f"Entrypoint {fn} missing required external/role/pause/reentrancy guards"
+
     # Zero private keys / mnemonics
     assert "privateKey" not in src and "mnemonic" not in src
 

@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.6.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.7.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,8 +8,26 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.6.0";
-  const CATEGORIES = Object.freeze(["ALL", "OEV", "HIP-3", "SQUEEZE", "DEPEG", "GEX", "CRISIS", "PRED", "PRIME", "TCA"]);
+  const VERSION = "21.7.0";
+  const CATEGORIES = Object.freeze([
+    "ALL",
+    "OEV",
+    "HIP-3",
+    "SQUEEZE",
+    "DEPEG",
+    "GEX",
+    "CRISIS",
+    "PRED",
+    "PRIME",
+    "TCA",
+    "REGIME",
+    "COMP",
+    "MARGIN",
+    "CREDIT",
+    "OPT",
+    "SLA",
+    "CARRY",
+  ]);
   const SEV_RANK = Object.freeze({ CRIT: 3, WARN: 2, INFO: 1, OK: 0 });
   const THEME_OPTIONS = Object.freeze([
     { id: "apex-ember", label: "Ember", short: "EMBER" },
@@ -30,13 +48,31 @@
     "alpha_combiner",
     "prime_admin",
     "licensing",
+    "regime",
+    "compliance",
+    "treasury",
+    "funding_basis",
+    "mm_quoting",
+    "margin_tier",
+    "factor_hedge",
+    "venue_sla",
+    "counterparty_credit",
+    "options_hedger",
   ]);
-  const DESK_LAYOUT_ORDER = Object.freeze(["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN"]);
+  const DESK_LAYOUT_ORDER = Object.freeze([
+    "ALL",
+    "TRADING",
+    "RISK_WAR",
+    "ARB_OEV",
+    "QUANT_ADMIN",
+    "OPTIONS_MM",
+    "TREASURY_CREDIT",
+  ]);
   const DESK_LAYOUTS = Object.freeze({
     ALL: Object.freeze({
       id: "ALL",
-      label: "All 13",
-      title: "Full 13-Vertical Institutional Terminal",
+      label: "All 23",
+      title: "Full 23-Vertical Institutional Terminal",
       cards: ALL_CARDS,
     }),
     TRADING: Object.freeze({
@@ -62,6 +98,18 @@
       label: "Quant & Admin",
       title: "Quant SQL Lake & Fund-Admin Boardroom",
       cards: Object.freeze(["sql_lake", "alpha_combiner", "prime_admin", "licensing", "tca", "risk"]),
+    }),
+    OPTIONS_MM: Object.freeze({
+      id: "OPTIONS_MM",
+      label: "Options & MM",
+      title: "Options Greeks, Vol Surface, MM & Carry Desk",
+      cards: Object.freeze(["vol", "options_hedger", "mm_quoting", "funding_basis", "sor", "tca"]),
+    }),
+    TREASURY_CREDIT: Object.freeze({
+      id: "TREASURY_CREDIT",
+      label: "Treasury & Credit",
+      title: "Treasury Yield, Credit, Margin & Compliance Desk",
+      cards: Object.freeze(["treasury", "counterparty_credit", "margin_tier", "compliance", "venue_sla", "prime_admin"]),
     }),
   });
 
@@ -119,9 +167,30 @@
 
   function statusTone(status) {
     const s = String(status || "MISSING").toUpperCase();
-    if (s === "OK" || s === "VERIFIED" || s === "POSITIVE_GAMMA_PIN" || s === "READY_FOR_SIGNOFF" || s === "CLEAN" || s === "BALANCED" || s === "DEFCON_5_CALM") return "ok";
-    if (s === "WARN" || s === "AMBER" || s === "NEUTRAL_GAMMA" || s === "CROWDED_SHORT" || s === "CROWDED_LONG" || s === "DEFCON_4_GUARDED" || s === "DEFCON_3_ELEVATED") return "warn";
-    if (s === "CRIT" || s === "BAD" || s === "NEGATIVE_GAMMA_ACCEL" || s === "HOLD_BREAKS_OPEN" || s === "BREAK_CRIT" || s === "SHORT_SQUEEZE_IMMINENT" || s === "LONG_CASCADE_RISK" || s === "DEFCON_2_SEVERE" || s === "DEFCON_1_EMERGENCY") return "bad";
+    if (
+      s === "OK" || s === "VERIFIED" || s === "POSITIVE_GAMMA_PIN" || s === "READY_FOR_SIGNOFF" ||
+      s === "CLEAN" || s === "BALANCED" || s === "DEFCON_5_CALM" || s === "CLEAR" ||
+      s === "TRENDING_CALM" || s === "MEAN_REVERTING_RANGE" || s === "BENIGN" || s === "SAFE" ||
+      s === "PRIMARY" || s === "FORTRESS" || s === "RESILIENT" || s === "AAA" || s === "AA" || s === "A" ||
+      s === "GO" || s === "READY" || s === "PASS" || s === "PASSED" || s === "ALL_GREEN" || s === "GREEN"
+    ) return "ok";
+    if (
+      s === "WARN" || s === "AMBER" || s === "NEUTRAL_GAMMA" || s === "CROWDED_SHORT" || s === "CROWDED_LONG" ||
+      s === "DEFCON_4_GUARDED" || s === "DEFCON_3_ELEVATED" || s === "REVIEW_REQUIRED" ||
+      s === "VOL_EXPANSION" || s === "ELEVATED_FLOW" || s === "WATCH" || s === "REDUCE_CAPS" ||
+      s === "DEGRADED" || s === "CONCENTRATED" || s === "BBB" || s === "BB" || s === "B" ||
+      s === "WATCH_PIN_RISK" || s === "HOLD" || s === "CONDITIONAL" || s === "PENDING" || s === "NEEDS_OWNER"
+    ) return "warn";
+    if (
+      s === "CRIT" || s === "BAD" || s === "NEGATIVE_GAMMA_ACCEL" || s === "HOLD_BREAKS_OPEN" ||
+      s === "BREAK_CRIT" || s === "SHORT_SQUEEZE_IMMINENT" || s === "LONG_CASCADE_RISK" ||
+      s === "DEFCON_2_SEVERE" || s === "DEFCON_1_EMERGENCY" || s === "ESCALATE_CRIT" ||
+      s === "LIQUIDITY_CRUNCH" || s === "CORRELATION_BREAKDOWN_CRISIS" || s === "UNDETERMINED" ||
+      s === "TOXIC_ONE_SIDED" || s === "STALE_ORACLE_HAZARD" || s === "INVALID_TOXICITY" ||
+      s === "EMERGENCY_DELEVERAGE" || s === "CIRCUIT_OPEN" || s === "REDUCE_ONLY" ||
+      s === "CRITICAL_EXPOSURE" || s === "CCC" || s === "DEFAULT_WATCH" || s === "HIGH_PIN_RISK" ||
+      s === "NO_GO" || s === "BLOCK" || s === "BLOCKED" || s === "FAIL" || s === "FAILED" || s === "ABORT"
+    ) return "bad";
     if (s === "INFO") return "info";
     return "";
   }
@@ -863,6 +932,498 @@
     );
   }
 
+  function renderRegimeCard(rg) {
+    const st = rg ? String(rg.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (rg && rg.available) {
+      const reg = String(rg.regime || "UNDETERMINED");
+      const shock = String(rg.shock_type || "NONE");
+      const capTxt = isNum(rg.recommended_gross_cap_multiplier) ? rg.recommended_gross_cap_multiplier.toFixed(2) + "×" : "–";
+      const capCls = isNum(rg.recommended_gross_cap_multiplier)
+        ? (rg.recommended_gross_cap_multiplier <= 0.5 ? "down" : rg.recommended_gross_cap_multiplier < 1 ? "warn-t" : "up")
+        : "";
+      const turbCls = rg.turbulence_spike ? "down" : (isNum(rg.turbulence_index) && rg.turbulence_index >= 3 ? "warn-t" : "up");
+      const arCls = isNum(rg.absorption_ratio) ? (rg.absorption_ratio >= 0.85 ? "down" : rg.absorption_ratio >= 0.75 ? "warn-t" : "") : "";
+      const triggers = Array.isArray(rg.triggers) ? rg.triggers.slice(0, 4) : [];
+      const chips = triggers.length
+        ? '<div class="iw-mini-chips">' +
+          triggers.map(function (t) { return '<span class="ops-hud-chip warn">' + esc(String(t).replace(/_/g, " ")) + "</span>"; }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(reg, statusTone(reg)) +
+        (shock !== "NONE" ? pill(shock, "warn") : pill("NO SHOCK", "ok")) +
+        (rg.fail_closed ? pill("FAIL-CLOSED", "bad") : "") +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Absorption Ratio", esc(isNum(rg.absorption_ratio) ? num(rg.absorption_ratio, 3) : "–"), arCls) +
+        kv("Turbulence Index", esc(isNum(rg.turbulence_index) ? num(rg.turbulence_index, 2) : "–"), turbCls) +
+        kv("Shock Type", esc(shock)) +
+        kv("Gross Cap Mult", esc(capTxt), capCls) +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(rg, "python -m apex.regime_detector_engine --offline-sample --out state/regime_detector.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="regime" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">REGIME</span><h3>Causal Regime &amp; Turbulence Detector</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(rg, "state/regime_detector.json") +
+      "</article>"
+    );
+  }
+
+  function renderComplianceCard(cm) {
+    const st = cm ? String(cm.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (cm && cm.available) {
+      const verdict = String(cm.verdict || "ESCALATE_CRIT");
+      const iso = cm.three_plane_isolated === true;
+      const washN = cm.wash_alerts || 0;
+      const spoofN = cm.spoofing_alerts || 0;
+      const settleN = cm.settlement_alerts != null ? cm.settlement_alerts : (cm.marking_close_alerts || 0);
+      const alerts = Array.isArray(cm.alerts) ? cm.alerts.slice(0, 3) : [];
+      const chips = alerts.length
+        ? '<div class="iw-mini-chips">' +
+          alerts.map(function (a) {
+            return '<span class="ops-hud-chip ' + esc(statusTone(a.severity)) + '">' + esc((a.symbol ? a.symbol + " · " : "") + a.code) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(verdict, statusTone(verdict)) +
+        (iso ? pill("3-PLANE ISOLATED", "ok") : pill("3-PLANE BREACH", "bad")) +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Wash Alerts", esc(String(washN)), washN > 0 ? "warn-t" : "up") +
+        kv("Spoofing Alerts", esc(String(spoofN)), spoofN > 0 ? "down" : "up") +
+        kv("Settlement Alerts", esc(String(settleN)), settleN > 0 ? "warn-t" : "up") +
+        kv("Blocked Openings", esc(String(cm.blocked_openings || 0)), (cm.blocked_openings || 0) > 0 ? "warn-t" : "") +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(cm, "python -m apex.compliance_surveillance --offline-sample --out state/compliance_surveillance.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="compliance" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">COMP</span><h3>Compliance &amp; Market-Abuse Surveillance</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(cm, "state/compliance_surveillance.json") +
+      "</article>"
+    );
+  }
+
+  function renderTreasuryCard(tr, hideBalance) {
+    const st = tr ? String(tr.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (tr && tr.available) {
+      const defcon = String(tr.defcon_level || "UNKNOWN");
+      const floorMet = tr.liquidity_floor_met === true;
+      const t0Txt = isNum(tr.t0_liquid_reserve_pct)
+        ? fmtPct(tr.t0_liquid_reserve_pct, 1, false) + (isNum(tr.min_t0_reserve_pct) ? " (min " + num(tr.min_t0_reserve_pct, 0) + "%)" : "")
+        : "–";
+      const pickupTxt = hideBalance ? "$••••/yr" : fmtCompactUsd(tr.annual_yield_pickup_usd, true) + "/yr";
+      const stressed = Array.isArray(tr.stressed_venues) ? tr.stressed_venues.slice(0, 4) : [];
+      const chips = stressed.length
+        ? '<div class="iw-mini-chips">' +
+          stressed.map(function (v) { return '<span class="ops-hud-chip warn">stressed: ' + esc(v) + "</span>"; }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(defcon, statusTone(defcon)) +
+        (floorMet ? pill("DEFCON FLOOR MET", "ok") : pill("FLOOR BREACH", "bad")) +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Blended Net APY", esc(fmtPct(tr.blended_net_apy_pct, 2, false)), isNum(tr.blended_net_apy_pct) && tr.blended_net_apy_pct > 0 ? "up" : "") +
+        kv("T+0 Liquid Reserve", esc(t0Txt), floorMet ? "up" : "down") +
+        kv("Dry-Run Transfers", esc(String(tr.dry_run_transfer_count || 0))) +
+        kv("Est. Yield Pickup", esc(pickupTxt), isNum(tr.annual_yield_pickup_usd) && tr.annual_yield_pickup_usd > 0 ? "up" : "") +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(tr, "python -m apex.treasury_yield_engine --offline-sample --out state/treasury_yield.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="treasury" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">YIELD</span><h3>Treasury Yield &amp; Liquidity Ladder</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(tr, "state/treasury_yield.json") +
+      "</article>"
+    );
+  }
+
+  function renderFundingBasisCard(fb) {
+    const st = fb ? String(fb.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (fb && fb.available) {
+      const defcon = String(fb.defcon || "UNKNOWN");
+      const topTxt = (fb.top_symbol ? fb.top_symbol + " · " : "") + fmtPct(fb.top_carry_net_apr_pct, 1, true);
+      const beTxt = isNum(fb.top_breakeven_hours) ? num(fb.top_breakeven_hours, 1) + "h" : "–";
+      const eligTxt = String(fb.eligible_count || 0) + " / " + String(fb.opportunity_count || 0);
+      const opps = Array.isArray(fb.top_opps) ? fb.top_opps.slice(0, 3) : [];
+      const chips = opps.length
+        ? '<div class="iw-mini-chips">' +
+          opps.map(function (o) {
+            const cls = o.eligible ? "ok" : "warn";
+            const apr = isNum(o.net_apr_pct) ? " " + o.net_apr_pct.toFixed(0) + "%" : "";
+            return '<span class="ops-hud-chip ' + cls + '">' + esc(o.symbol) + esc(apr) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(defcon, statusTone(defcon)) +
+        (fb.top_archetype ? pill(fb.top_archetype, "info") : "") +
+        ((fb.carry_hazard_count || 0) > 0 ? pill("HAZARD ×" + String(fb.carry_hazard_count), "warn") : "") +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Top Carry Net APR", esc(topTxt), isNum(fb.top_carry_net_apr_pct) && fb.top_carry_net_apr_pct > 0 ? "up" : "") +
+        kv("Breakeven Hours", esc(beTxt)) +
+        kv("Eligible Opps", esc(eligTxt), (fb.eligible_count || 0) > 0 ? "up" : "warn-t") +
+        kv("DEFCON Gross Cap", esc(fmtCompactUsd(fb.defcon_gross_cap_usd, false))) +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(fb, "python -m apex.funding_basis_engine --offline-sample --out state/funding_basis.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="funding_basis" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">CARRY</span><h3>Funding &amp; Basis Carry Optimizer</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(fb, "state/funding_basis.json") +
+      "</article>"
+    );
+  }
+
+  function renderMmQuotingCard(mm) {
+    const st = mm ? String(mm.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (mm && mm.available) {
+      const tox = String(mm.toxicity_regime || "UNKNOWN");
+      const iso = mm.three_plane_isolated === true;
+      const ro = mm.reduce_only_active === true;
+      const mktTxt = String(mm.quoted_markets || 0) + " / " + String(mm.market_count || 0);
+      const edgeCls = isNum(mm.net_edge_bps) ? (mm.net_edge_bps > 0 ? "up" : mm.net_edge_bps < 0 ? "down" : "") : "";
+      const mkts = Array.isArray(mm.markets) ? mm.markets.slice(0, 4) : [];
+      const chips = mkts.length
+        ? '<div class="iw-mini-chips">' +
+          mkts.map(function (m) {
+            return '<span class="ops-hud-chip info">' + esc(m.symbol + (m.venue ? " · " + m.venue : "")) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(tox, statusTone(tox)) +
+        (iso ? pill("3-PLANE ISOLATED", "ok") : pill("3-PLANE BREACH", "bad")) +
+        (ro ? pill("REDUCE-ONLY", "warn") : "") +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Flow Toxicity", esc(tox), statusTone(tox) === "bad" ? "down" : statusTone(tox) === "warn" ? "warn-t" : "up") +
+        kv("Markets Quoted", esc(mktTxt)) +
+        kv("Net MM Edge", esc(fmtBp(mm.net_edge_bps, 2)), edgeCls) +
+        kv("Max VPIN / Pulls", esc((isNum(mm.max_vpin_score) ? num(mm.max_vpin_score, 3) : "–") + " · " + String(mm.pulled_sides_count || 0))) +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(mm, "python -m apex.mm_quoting_engine --offline-sample --out state/mm_quoting.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="mm_quoting" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">MM</span><h3>Market-Making Quoting &amp; Flow Toxicity</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(mm, "state/mm_quoting.json") +
+      "</article>"
+    );
+  }
+
+  function renderMarginTierCard(mt) {
+    const st = mt ? String(mt.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (mt && mt.available) {
+      const grade = String(mt.worst_survival_grade || "UNKNOWN");
+      const adl = mt.adl_triggered === true;
+      const hcs = Array.isArray(mt.collateral_haircuts) ? mt.collateral_haircuts.slice(0, 4) : [];
+      const chips = hcs.length
+        ? '<div class="iw-mini-chips">' +
+          hcs.map(function (h) {
+            const p = isNum(h.total_haircut_pct) ? " " + num(h.total_haircut_pct, 1) + "%" : "";
+            return '<span class="ops-hud-chip ' + esc(statusTone(h.status)) + '">' + esc(h.asset + p) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(grade, statusTone(grade)) +
+        (adl ? pill("ADL TRIGGERED", "bad") : pill("NO ADL", "ok")) +
+        (mt.symbol ? pill(mt.symbol, "info") : "") +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Survival Grade", esc(grade), statusTone(grade) === "bad" ? "down" : statusTone(grade) === "warn" ? "warn-t" : "up") +
+        kv("ADL Status", esc(adl ? "TRIGGERED" : "CLEAR"), adl ? "down" : "up") +
+        kv("Insurance Drawdown", esc(fmtCompactUsd(mt.insurance_drawdown_usd, false)), isNum(mt.insurance_drawdown_usd) && mt.insurance_drawdown_usd > 0 ? "warn-t" : "") +
+        kv("Collateral Haircuts", esc(String(mt.collateral_haircut_count || 0) + " assets · " + String(mt.tier_count || 0) + " tiers")) +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(mt, "python -m apex.margin_tier_engine --offline-sample --out state/margin_tier.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="margin_tier" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">MARGIN</span><h3>Margin-Tier &amp; Cascade Bad-Debt Stress</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(mt, "state/margin_tier.json") +
+      "</article>"
+    );
+  }
+
+  function renderFactorHedgeCard(fh) {
+    const st = fh ? String(fh.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (fh && fh.available) {
+      const defcon = String(fh.defcon_level || "UNKNOWN");
+      const breaches = fh.mandate_breach_count || 0;
+      const shareTxt =
+        fmtPct(fh.factor_var_before_pct, 1, false) +
+        " → " +
+        fmtPct(fh.factor_var_after_pct, 1, false);
+      const factors = Array.isArray(fh.top_factors) ? fh.top_factors.slice(0, 4) : [];
+      const chips = factors.length
+        ? '<div class="iw-mini-chips">' +
+          factors.map(function (f) {
+            const b = isNum(f.beta) ? " β=" + num(f.beta, 2) : "";
+            return '<span class="ops-hud-chip info">' + esc(f.factor + b) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(defcon, statusTone(defcon)) +
+        (fh.factor_bounds_met ? pill("BOUNDS MET", "ok") : pill("BREACHES ×" + String(breaches), breaches > 0 ? "bad" : "warn")) +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Factor Var Share", esc(shareTxt)) +
+        kv("Variance Reduction", esc(fmtPct(fh.variance_reduction_pct, 1, false)), isNum(fh.variance_reduction_pct) && fh.variance_reduction_pct > 0 ? "up" : "") +
+        kv("Mandate Breaches", esc(String(breaches)), breaches > 0 ? "down" : "up") +
+        kv("Hedge Basket / Cost", esc(String(fh.hedge_trade_count || 0) + " legs · " + fmtCompactUsd(fh.estimated_hedge_cost_usd, false))) +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(fh, "python -m apex.factor_hedge_engine --offline-sample --out state/factor_hedge.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="factor_hedge" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">HEDGE</span><h3>Multi-Factor Neutralizer &amp; Hedge Basket</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(fh, "state/factor_hedge.json") +
+      "</article>"
+    );
+  }
+
+  function renderVenueSlaCard(vs) {
+    const st = vs ? String(vs.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (vs && vs.available) {
+      const halt = vs.global_routing_halt === true;
+      const hdTxt = String(vs.healthy_count || 0) + " OK / " + String(vs.degraded_or_open_count || 0) + " DEG";
+      const topTxt = (vs.top_venue ? vs.top_venue + " · " : "") + (isNum(vs.top_venue_sla_score) ? num(vs.top_venue_sla_score, 1) + "/100" : "–");
+      const venues = Array.isArray(vs.venues) ? vs.venues.slice(0, 4) : [];
+      const chips = venues.length
+        ? '<div class="iw-mini-chips">' +
+          venues.map(function (v) {
+            const sc = isNum(v.score) ? " " + num(v.score, 0) : "";
+            return '<span class="ops-hud-chip ' + esc(statusTone(v.state)) + '">' + esc(v.venue + sc) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        (halt ? pill("GLOBAL ROUTING HALT", "bad") : pill("ROUTING ACTIVE", "ok")) +
+        ((vs.circuit_open_count || 0) > 0 ? pill("CIRCUIT OPEN ×" + String(vs.circuit_open_count), "bad") : "") +
+        ((vs.asymmetric_exec_degradation_count || 0) > 0 ? pill("ASYM EXEC LAG", "warn") : "") +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Healthy / Degraded", esc(hdTxt), (vs.degraded_or_open_count || 0) > 0 ? "warn-t" : "up") +
+        kv("Global Routing Halt", esc(halt ? "HALTED" : "OPEN"), halt ? "down" : "up") +
+        kv("Top Venue SLA", esc(topTxt), "up") +
+        kv("Circuit-Open / RO", esc(String(vs.circuit_open_count || 0) + " / " + String(vs.reduce_only_count || 0)), (vs.circuit_open_count || 0) + (vs.reduce_only_count || 0) > 0 ? "down" : "up") +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(vs, "python -m apex.venue_sla_engine --offline-sample --out state/venue_sla.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="venue_sla" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">SLA</span><h3>Venue SLA &amp; Auto-Failover Router</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(vs, "state/venue_sla.json") +
+      "</article>"
+    );
+  }
+
+  function renderCounterpartyCreditCard(cc) {
+    const st = cc ? String(cc.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (cc && cc.available) {
+      const sgrade = String(cc.solvency_grade || "UNKNOWN");
+      const wr = String(cc.worst_rating || "UNKNOWN");
+      const evacN = cc.evacuation_alert_count || 0;
+      const cps = Array.isArray(cc.counterparties) ? cc.counterparties.slice(0, 3) : [];
+      const chips = cps.length
+        ? '<div class="iw-mini-chips">' +
+          cps.map(function (c) {
+            return '<span class="ops-hud-chip ' + esc(statusTone(c.credit_rating)) + '">' + esc(c.venue + " · " + c.credit_rating) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        pill(sgrade, statusTone(sgrade)) +
+        pill("WORST " + wr, statusTone(wr)) +
+        (evacN > 0 ? pill("EVACUATE ×" + String(evacN), "bad") : "") +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("Solvency Grade", esc(sgrade), statusTone(sgrade) === "bad" ? "down" : statusTone(sgrade) === "warn" ? "warn-t" : "up") +
+        kv("Worst-Case Rating", esc(wr), statusTone(wr) === "bad" ? "down" : statusTone(wr) === "warn" ? "warn-t" : "up") +
+        kv("Evacuation Alerts", esc(String(evacN)), evacN > 0 ? "down" : "up") +
+        kv("Expected Credit Loss", esc(fmtCompactUsd(cc.expected_credit_loss_usd, false)), isNum(cc.expected_credit_loss_usd) && cc.expected_credit_loss_usd > 0 ? "down" : "up") +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(cc, "python -m apex.counterparty_credit_engine --offline-sample --out state/counterparty_credit.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="counterparty_credit" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">CREDIT</span><h3>Counterparty Credit &amp; Evacuation Radar</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(cc, "state/counterparty_credit.json") +
+      "</article>"
+    );
+  }
+
+  function renderOptionsHedgerCard(op) {
+    const st = op ? String(op.status || "MISSING").toUpperCase() : "MISSING";
+    const tone = statusTone(st);
+    let body;
+    if (op && op.available) {
+      const sg = op.short_gamma_convexity_flag === true;
+      const pinN = op.pin_risk_alert_count || 0;
+      const dgTxt = fmtCompactUsd(op.dollar_delta_usd, true) + " / " + fmtCompactUsd(op.dollar_gamma_1pct_usd, true);
+      const unds = Array.isArray(op.underlyings) ? op.underlyings.slice(0, 4) : [];
+      const chips = unds.length
+        ? '<div class="iw-mini-chips">' +
+          unds.map(function (u) {
+            return '<span class="ops-hud-chip info">' + esc(u.underlying + " Δ " + fmtCompactUsd(u.dollar_delta_usd, true)) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+      body =
+        '<div class="iw-badge-row">' +
+        (sg ? pill("SHORT-GAMMA CONVEXITY", "bad") : pill("GAMMA CONTAINED", "ok")) +
+        (pinN > 0 ? pill("PIN RISK ×" + String(pinN), (op.high_pin_risk_count || 0) > 0 ? "bad" : "warn") : pill("NO PIN RISK", "ok")) +
+        (op.defcon ? pill(op.defcon, statusTone(op.defcon)) : "") +
+        "</div>" +
+        '<div class="iw-kv-grid">' +
+        kv("$Delta / $Gamma (1%)", esc(dgTxt)) +
+        kv("$Vega (1v)", esc(fmtCompactUsd(op.dollar_vega_1vol_usd, true))) +
+        kv("Worst 2D Stress PnL", esc(fmtCompactUsd(op.worst_stress_pnl_usd, true)), isNum(op.worst_stress_pnl_usd) && op.worst_stress_pnl_usd < 0 ? "down" : "up") +
+        kv("Pin Alerts / Dry Hedges", esc(String(pinN) + " / " + String(op.hedge_order_count || 0)), pinN > 0 ? "down" : "up") +
+        "</div>" +
+        chips;
+    } else {
+      body = emptyState(op, "python -m apex.options_hedger_engine --offline-sample --out state/options_hedger.json");
+    }
+    return (
+      '<article class="iw-card" data-intel-card="options_hedger" tabindex="-1">' +
+      '<div class="iw-card-head"><div class="iw-title-wrap"><span class="iw-mnemonic">OPT</span><h3>Options Greeks, Pin-Risk &amp; Dry-Run Hedger</h3></div>' +
+      pill(st, tone) +
+      "</div>" +
+      body +
+      cardFooter(op, "state/options_hedger.json") +
+      "</article>"
+    );
+  }
+
+  function renderTuesdayGoliveBanner(tg) {
+    if (!tg || !tg.present) return "";
+    const st = String(tg.status || "WARN").toUpperCase();
+    const tone = statusTone(st);
+    if (!tg.available) {
+      return (
+        '<div class="iw-golive-banner bad" data-tuesday-golive="1" data-golive-status="' + esc(st) + '">' +
+        '<div class="iw-golive-head">' +
+        '<div class="iw-golive-title"><span class="iw-mnemonic">GO-LIVE</span><b>Tuesday Go-Live Readiness Banner</b> ' +
+        pill("UNREADABLE", "bad") +
+        '</div><div class="iw-golive-meta"><span class="mono">state/tuesday_golive.json</span></div></div>' +
+        '<div class="small err">' + esc(tg.error || "state/tuesday_golive.json failed validation (fail-closed)") + "</div>" +
+        "</div>"
+      );
+    }
+    const verdict = String(tg.verdict || st);
+    const total = isNum(tg.checks_total) ? tg.checks_total : 0;
+    const pass = isNum(tg.checks_pass) ? tg.checks_pass : 0;
+    const fail = isNum(tg.checks_fail) ? tg.checks_fail : 0;
+    const armedPill = tg.mainnet_armed ? pill("MAINNET ARMED", "bad") : pill("MAINNET DISARMED", "ok");
+    const checksPill = total > 0
+      ? pill(String(pass) + "/" + String(total) + " CHECKS PASS", fail > 0 ? "bad" : pass === total ? "ok" : "warn")
+      : "";
+    const blockers = Array.isArray(tg.blockers) ? tg.blockers.slice(0, 4) : [];
+    const blockerHtml = blockers.length
+      ? '<div class="iw-mini-chips">' +
+        blockers.map(function (b) { return '<span class="ops-hud-chip bad">' + esc(b) + "</span>"; }).join("") +
+        "</div>"
+      : "";
+    const metaParts = ['<span class="mono">state/tuesday_golive.json</span>', "<span>" + esc(ageLabel(tg)) + "</span>"];
+    if (tg.target_date) metaParts.unshift("<span>Target: " + esc(tg.target_date) + "</span>");
+    if (tg.sha12) metaParts.push('<span class="mono">#' + esc(String(tg.sha12).slice(0, 12)) + "</span>");
+    return (
+      '<div class="iw-golive-banner ' + esc(tone || "info") + '" data-tuesday-golive="1" data-golive-status="' + esc(st) + '">' +
+      '<div class="iw-golive-head">' +
+      '<div class="iw-golive-title"><span class="iw-mnemonic">GO-LIVE</span><b>Tuesday Go-Live Readiness</b> ' +
+      pill(verdict, statusTone(verdict) || tone) +
+      checksPill +
+      armedPill +
+      pill("READ-ONLY", "info") +
+      "</div>" +
+      '<div class="iw-golive-meta">' + metaParts.join(" · ") + "</div>" +
+      "</div>" +
+      (tg.headline ? '<div class="small soft">' + esc(tg.headline) + "</div>" : "") +
+      blockerHtml +
+      "</div>"
+    );
+  }
+
   function renderCardByKey(key, iw, isViewer, hideBalance) {
     if (key === "oev") return renderOevCard(iw.oev);
     if (key === "multi_exec") return renderMultiExecCard(iw.multi_exec);
@@ -877,6 +1438,16 @@
     if (key === "alpha_combiner") return renderAlphaCombinerCard(iw.alpha_combiner);
     if (key === "prime_admin") return renderPrimeAdminCard(iw.prime_admin, hideBalance);
     if (key === "licensing") return renderLicensingCard(iw.licensing, isViewer, hideBalance);
+    if (key === "regime") return renderRegimeCard(iw.regime);
+    if (key === "compliance") return renderComplianceCard(iw.compliance);
+    if (key === "treasury") return renderTreasuryCard(iw.treasury, hideBalance);
+    if (key === "funding_basis") return renderFundingBasisCard(iw.funding_basis);
+    if (key === "mm_quoting") return renderMmQuotingCard(iw.mm_quoting);
+    if (key === "margin_tier") return renderMarginTierCard(iw.margin_tier);
+    if (key === "factor_hedge") return renderFactorHedgeCard(iw.factor_hedge);
+    if (key === "venue_sla") return renderVenueSlaCard(iw.venue_sla);
+    if (key === "counterparty_credit") return renderCounterpartyCreditCard(iw.counterparty_credit);
+    if (key === "options_hedger") return renderOptionsHedgerCard(iw.options_hedger);
     return "";
   }
 
@@ -1032,6 +1603,8 @@
       "</div>" +
       "</div>";
 
+    const tuesdayBanner = renderTuesdayGoliveBanner(iw.tuesday_golive);
+
     const summaryBar =
       iw.intel_summary && iw.intel_summary.available
         ? '<div class="iw-summary-bar">' +
@@ -1060,7 +1633,7 @@
       '">' +
       '<div class="iw-header">' +
       '<div class="iw-header-l">' +
-      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 13-VERTICAL MULTI-PANE TERMINAL</div>' +
+      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 23-VERTICAL MULTI-PANE TERMINAL</div>' +
       '<h2>Institutional Multi-Vertical Intelligence Workbench <span class="aside">' +
       pill(overall, statusTone(overall)) +
       pill(String(presentCount) + "/" + String(totalVerticals) + " LIVE", presentCount === totalVerticals ? "ok" : presentCount > 0 ? "info" : "") +
@@ -1074,13 +1647,14 @@
       '<button type="button" class="iw-cmd-btn ghost small" data-intel-open-cmdk="1" title="Open Bloomberg Command Bar (Ctrl+K, :, /)"><span>Command</span> <span class="kbd">Ctrl+K / :</span></button>' +
       "</div>" +
       "</div>" +
+      tuesdayBanner +
       layoutBar +
       summaryBar +
       '<div class="iw-grid">' +
       cardsHtml +
       "</div>" +
       screenerHtml +
-      '<span class="src">Read-only 13-vertical snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
+      '<span class="src">Read-only 23-vertical snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
       "</section></div>"
     );
   }

@@ -1,0 +1,2265 @@
+"""Unified Dual-Track Tuesday Go-Live Mission-Control Preflight & Readiness Certifier.
+
+Pure Lane A offline, read-only, deterministic preflight certifier covering:
+  - Track 1: Zero-Capital Flash-Loan MEV Kit (`mev_bot/launch_lock.json`, compiled
+    bytecode SHA-256 in `mev_bot/artifacts/ApexAtomicFlashExecutor.json`,
+    `state/paper/mev_bot/HALT`, `state/paper/mev_bot/keeper_status.json`, and
+    non-secret boolean presence checklist for `mev_bot/.env`).
+  - Track 2: Funded Live Mainnet Account & OMS Readiness (`state/mainnet/readiness.json`,
+    `state/mainnet/config.json`, `state/mainnet/dry_run.json`, `state/mainnet/ARMED`,
+    `state/mainnet/HALT`, `state/mainnet/FLATTEN` / `state/mainnet/book/FLATTEN`,
+    `state/mainnet/book/risk.json`, `state/mainnet/run.ps1`, `state/fund/health.json`,
+    testnet soak health, and pure-AST inspection of `apex/live/oms_switches.py`).
+
+Safety & Lane A invariants:
+  - `PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`, `THREE_PLANE_ISOLATED = True`.
+  - Pure Python standard library only; ZERO imports from `apex.live.*`, execution,
+    ledger, risk, rate-limit, or network libraries.
+  - `apex/live/oms_switches.py` is audited exclusively via `ast.parse` on source text.
+  - NEVER reads, stores, logs, prints, or emits secret/private-key values.
+  - Masks every `0x` 40-hex Ethereum address and redacts any accidental secret pattern.
+  - Exact `decimal.Decimal` arithmetic, explicit `now_ms: int` (no hidden wall-clock
+    calls in core evaluators), fail-closed verdicts, and canonical SHA-256 integrity seal.
+
+CLI:
+  python -m apex.tuesday_golive_preflight --root . --out state/tuesday_golive.json
+  python -m apex.tuesday_golive_preflight --offline-sample --out state/tuesday_golive.sample.json
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Lane A & Schema Invariants
+# ---------------------------------------------------------------------------
+
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+THREE_PLANE_ISOLATED: bool = True
+SCHEMA: str = "apex.tuesday_golive.v1"
+
+VERDICT_GO: str = "GO"
+VERDICT_HOLD_OWNER_GATES: str = "HOLD_OWNER_GATES"
+VERDICT_BLOCKED_SYSTEM_FAULTS: str = "BLOCKED_SYSTEM_FAULTS"
+VALID_VERDICTS: frozenset[str] = frozenset({
+    VERDICT_GO,
+    VERDICT_HOLD_OWNER_GATES,
+    VERDICT_BLOCKED_SYSTEM_FAULTS,
+})
+
+CATEGORY_SYSTEM_OK: str = "SYSTEM_OK"
+CATEGORY_SYSTEM_BLOCKER: str = "SYSTEM_BLOCKER"
+CATEGORY_OWNER_ACTION: str = "OWNER_ACTION_REQUIRED"
+VALID_CATEGORIES: frozenset[str] = frozenset({
+    CATEGORY_SYSTEM_OK,
+    CATEGORY_SYSTEM_BLOCKER,
+    CATEGORY_OWNER_ACTION,
+})
+
+SEVERITY_OK: str = "OK"
+SEVERITY_WARN: str = "WARN"
+SEVERITY_CRIT: str = "CRIT"
+
+# Freshness & limit policy constants (aligned with apex/live/mainnet.py & apex/hl_status.py)
+DEFAULT_KEEPER_MAX_AGE_MS: int = 15 * 60 * 1000         # 15 minutes
+DEFAULT_READINESS_MAX_AGE_MS: int = 2 * 3_600 * 1000    # 2 hours
+DEFAULT_DRY_RUN_MAX_AGE_MS: int = 24 * 3_600 * 1000     # 24 hours
+DEFAULT_TESTNET_MAX_AGE_MS: int = 2 * 3_600 * 1000      # 2 hours
+DEFAULT_TESTNET_CLEAN_WINDOW_MS: int = 24 * 3_600 * 1000
+DEFAULT_CLOCK_MAX_AGE_MS: int = 3 * 3_600 * 1000        # 3 hours
+DEFAULT_FUTURE_TOLERANCE_MS: int = 60 * 1000            # 60 seconds
+
+MIN_CAP_USD: Decimal = Decimal("100")
+HARD_CAP_USD: Decimal = Decimal("250000")
+MAX_DD_LIMIT: Decimal = Decimal("0.10")
+MAX_DAY_LIMIT: Decimal = Decimal("0.03")
+CAP_MATCH_TOL: Decimal = Decimal("0.000001")
+CLOCK_SKEW_SOFT_S: Decimal = Decimal("5")
+CLOCK_SKEW_HARD_S: Decimal = Decimal("10")
+
+LAUNCH_LOCK_SCHEMA: str = "APEX_MEV_LAUNCH_LOCK_V2"
+OFFLINE_SAMPLE_NOW_MS: int = 1_795_747_200_000          # 2026-11-27T02:40:00Z
+
+# All 21 OMS switches in apex/live/oms_switches.py
+ALL_OMS_SWITCHES: tuple[str, ...] = (
+    "FRESH_MID",
+    "EXIT_BAND",
+    "FUNDING_STOP_BY_LEVERAGE",
+    "TRANSFER_ADJUST",
+    "FOREIGN_WATERMARK",
+    "MARGIN_INCLUDE_ORDER",
+    "SUBMIN_VENUE_SKIP",
+    "FOREIGN_HALT_REDUCE",
+    "STAGGER_FULL_PASS",
+    "OWNED_RETRY",
+    "PRUNE_ACCOUNTED_FILLS",
+    "TESTNET_HALT_PER_ORDER",
+    "CYCLE_ID_SUFFIX",
+    "TURNOVER_ALLOW_EXITS",
+    "FLATTEN_WITHOUT_HYPE",
+    "BAK_TRIP_STICKY",
+    "DAY_STOP_ACROSS_GAP",
+    "CARRY_NET_CAPS",
+    "STEPPED_REENTRY",
+    "CANONICAL_SPOT_ONLY",
+    "PARTIAL_ACCOUNT_READ",
+)
+
+# 18 critical production OMS switches required for Tuesday go-live sign-off
+CRITICAL_OMS_SWITCHES: tuple[str, ...] = (
+    "FRESH_MID",
+    "EXIT_BAND",
+    "FUNDING_STOP_BY_LEVERAGE",
+    "TRANSFER_ADJUST",
+    "FOREIGN_WATERMARK",
+    "MARGIN_INCLUDE_ORDER",
+    "SUBMIN_VENUE_SKIP",
+    "OWNED_RETRY",
+    "PRUNE_ACCOUNTED_FILLS",
+    "CYCLE_ID_SUFFIX",
+    "TURNOVER_ALLOW_EXITS",
+    "FLATTEN_WITHOUT_HYPE",
+    "BAK_TRIP_STICKY",
+    "DAY_STOP_ACROSS_GAP",
+    "CARRY_NET_CAPS",
+    "STEPPED_REENTRY",
+    "CANONICAL_SPOT_ONLY",
+    "PARTIAL_ACCOUNT_READ",
+)
+
+OPTIONAL_OMS_SWITCHES: tuple[str, ...] = tuple(
+    name for name in ALL_OMS_SWITCHES if name not in CRITICAL_OMS_SWITCHES
+)
+
+PROTECTED_SWITCHES_NOTICE: str = (
+    "apex/live/oms_switches.py is a protected Lane B file (all 21 switches ship OFF); "
+    "enabling any switch requires explicit owner sign-off."
+)
+
+# Readiness items already evaluated by dedicated gates in Track 2
+_DEDICATED_READINESS_KEYS: frozenset[str] = frozenset({
+    "limits",
+    "launcher",
+    "dry_run",
+    "testnet",
+    "clock",
+    "armed",
+    "halt",
+    "exch_stops",
+})
+_SYSTEM_READINESS_KEYS: frozenset[str] = frozenset({
+    "account",
+    "account_partial",
+    "open_orders",
+})
+_TESTNET_THIN_BOOK_MARKERS: tuple[str, ...] = (
+    "could not immediately match",
+    "exceed maximum position size",
+)
+
+# Non-secret env variable allowlist for mev_bot/.env (all other keys are skipped unread)
+_MEV_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    "APEX_HYPEREVM_RPC_URL",
+    "APEX_EXECUTOR_ADDRESS",
+    "APEX_MEV_LIVE_ARMED",
+    "APEX_OWNER_ADDRESS",
+    "APEX_TREASURY_ADDRESS",
+    "APEX_DEPLOY_ARMED",
+})
+_PUBLIC_HYPEREVM_RPC_HOSTS: frozenset[str] = frozenset({
+    "rpc.hyperliquid.xyz",
+    "api.hyperliquid.xyz",
+})
+
+# Regex & validation guards
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MAX_TIMESTAMP_MS: int = 2**63 - 1
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_ETH_ADDR_EXACT_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_ZERO_ETH_ADDR = "0x" + ("0" * 40)
+_ETH_ADDR_ANY_RE = re.compile(r"(?<![0-9a-fA-F])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+_HEX64_LITERAL_RE = re.compile(r"(?<![0-9a-fA-F])0x[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+_SECRET_LEAK_RES: tuple[re.Pattern[str], ...] = (
+    _HEX64_LITERAL_RE,
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+)
+_PLACEHOLDER_RE = re.compile(
+    r"(?:0xYOUR_[A-Z0-9_]*|\bYOUR_[A-Z0-9_]+|\bREPLACE_ME\b|\bCHANGE_?ME\b|\bPLACEHOLDER\b|\bDUMMY\b|\bREDACTED\b|<[A-Z0-9_ -]{3,}>)",
+    re.IGNORECASE,
+)
+_PS1_ENV_ASSIGN_RE = re.compile(r"^\s*\$env:([A-Za-z0-9_]+)\s*=\s*(.*)$")
+_PS1_GUARD_LINE_RE = re.compile(r"^\s*if\s*\(", re.IGNORECASE)
+_RPC_SCHEME_RE = re.compile(r"^(?:https?|wss?)://([^/\s:?#]+)", re.IGNORECASE)
+
+_FORBIDDEN_LOCK_NAMES: frozenset[str] = frozenset({
+    ".env",
+    "run.ps1",
+    "arm.key",
+    "viewers.json",
+    "remote.json",
+})
+_FORBIDDEN_LOCK_SUFFIXES: frozenset[str] = frozenset({
+    ".env",
+    ".key",
+    ".pem",
+    ".p12",
+    ".pfx",
+})
+
+_SNAPSHOT_FIELDS: frozenset[str] = frozenset({
+    "schema",
+    "paper_shadow_only",
+    "live_order_capable",
+    "three_plane_isolated",
+    "now_ms",
+    "now_utc",
+    "overall_verdict",
+    "summary",
+    "track1_flashloan_mev",
+    "track2_funded_mainnet",
+    "system_blockers",
+    "owner_checklist",
+    "content_sha256",
+})
+
+
+# ---------------------------------------------------------------------------
+# Low-Level Deterministic Helpers (Decimal, Time, JSON, Privacy)
+# ---------------------------------------------------------------------------
+
+def _validate_clock(value: object, field_name: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or not (minimum <= value <= _MAX_TIMESTAMP_MS):
+        raise ValueError(f"{field_name} must be an integer in [{minimum}, {_MAX_TIMESTAMP_MS}]")
+    return value
+
+
+def _ms_to_iso_utc(ms: int) -> str:
+    dt = _EPOCH_UTC + timedelta(milliseconds=ms)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_to_ms(value: object) -> int | None:
+    if type(value) is int:
+        if 0 <= value <= _MAX_TIMESTAMP_MS:
+            return value
+        return None
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z") or raw.endswith("z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    delta = dt - _EPOCH_UTC
+    ms = delta // timedelta(milliseconds=1)
+    if not (0 <= ms <= _MAX_TIMESTAMP_MS):
+        return None
+    return int(ms)
+
+
+def _to_finite_decimal(value: object) -> Decimal | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if not isinstance(value, (Decimal, int, float, str)):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite():
+        return None
+    return dec
+
+
+def _json_decimal(value: object) -> str:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise TypeError(f"expected finite Decimal, got {type(value).__name__}")
+    if value == 0:
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _dec_str(value: Decimal, places: int | None = None) -> str:
+    if not value.is_finite():
+        raise ValueError("non-finite Decimal")
+    if places is not None:
+        q = Decimal(10) ** (-places)
+        value = value.quantize(q, rounding=ROUND_HALF_UP)
+    return _json_decimal(value)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
+def _read_json_strict(path: Path) -> tuple[Any, str | None]:
+    """Read JSON strictly rejecting NaN/Infinity constants and non-UTF8/corrupt payloads."""
+    if not path.is_file():
+        return None, "missing"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"unreadable ({type(exc).__name__})"
+    try:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except (ValueError, TypeError) as exc:
+        return None, f"corrupt JSON ({str(exc)[:100]})"
+    return parsed, None
+
+
+def mask_eth_address(address: str) -> str:
+    """Mask a 0x 40-hex address to 0x1234...abcd; returns empty string for empty input."""
+    cleaned = str(address or "").strip()
+    if not cleaned:
+        return ""
+    if _ETH_ADDR_EXACT_RE.fullmatch(cleaned):
+        low = cleaned.lower()
+        return f"{low[:6]}...{low[-4:]}"
+    return sanitize_text(cleaned)
+
+
+def sanitize_text(text: str, *, max_len: int = 320) -> str:
+    """Mask any 0x40 addresses and redact accidental secret patterns in free text."""
+    out = str(text or "")
+    for pat in _SECRET_LEAK_RES:
+        out = pat.sub("[REDACTED_SECRET]", out)
+    out = _ETH_ADDR_ANY_RE.sub(lambda m: f"{m.group(0)[:6].lower()}...{m.group(0)[-4:].lower()}", out)
+    if len(out) > max_len:
+        out = out[: max_len - 3] + "..."
+    return out
+
+
+def _canonical_json(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+        default=_json_decimal,
+    ).encode("ascii")
+
+
+def _make_gate(
+    *,
+    gate_id: str,
+    track: str,
+    title: str,
+    category: str,
+    severity: str,
+    ok: bool,
+    detail: str,
+    remediation: str = "",
+) -> dict[str, Any]:
+    if category not in VALID_CATEGORIES:
+        raise ValueError(f"invalid gate category: {category}")
+    return {
+        "gate_id": gate_id,
+        "track": track,
+        "title": title,
+        "category": category,
+        "severity": severity,
+        "ok": bool(ok),
+        "detail": sanitize_text(detail),
+        "remediation": sanitize_text(remediation),
+    }
+
+
+def _verdict_from_gates(gates: Sequence[Mapping[str, Any]]) -> str:
+    if any(g["category"] == CATEGORY_SYSTEM_BLOCKER for g in gates):
+        return VERDICT_BLOCKED_SYSTEM_FAULTS
+    if any(g["category"] == CATEGORY_OWNER_ACTION for g in gates):
+        return VERDICT_HOLD_OWNER_GATES
+    return VERDICT_GO
+
+
+def _safe_rel_path(repo_root: Path, rel: str) -> Path | None:
+    if not isinstance(rel, str) or not rel.strip():
+        return None
+    norm = rel.strip()
+    if "\\" in norm or norm.startswith("/") or ":" in norm:
+        return None
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    leaf = parts[-1].lower()
+    if leaf in _FORBIDDEN_LOCK_NAMES or leaf.startswith(".env") or any(leaf.endswith(s) for s in _FORBIDDEN_LOCK_SUFFIXES):
+        return None
+    candidate = (repo_root / norm).resolve()
+    try:
+        candidate.relative_to(repo_root)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _sha256_text_lf(path: Path) -> str:
+    """SHA-256 of UTF-8 file with CRLF normalized to LF (matches mev_bot/verify_launch_lock.mjs)."""
+    raw = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _unquote_env_value(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1].strip()
+    if " #" in val:
+        val = val.split(" #", 1)[0].strip()
+    return val
+
+
+def _is_non_zero_eth_addr(value: str) -> bool:
+    return bool(_ETH_ADDR_EXACT_RE.fullmatch(value)) and value.lower() != _ZERO_ETH_ADDR
+
+
+def _is_private_rpc_url(value: str) -> bool:
+    if not value or _PLACEHOLDER_RE.search(value):
+        return False
+    match = _RPC_SCHEME_RE.match(value)
+    if not match:
+        return False
+    host = match.group(1).lower().rstrip(".")
+    if not host or host in _PUBLIC_HYPEREVM_RPC_HOSTS:
+        return False
+    return True
+
+
+def _check_mev_env_booleans(env_path: Path) -> dict[str, bool]:
+    """Inspect mev_bot/.env for non-secret boolean readiness flags without storing any values."""
+    result: dict[str, bool] = {
+        "env_exists": False,
+        "private_rpc_configured": False,
+        "executor_address_configured": False,
+        "live_armed_flag": False,
+        "owner_address_configured": False,
+        "treasury_address_configured": False,
+        "deploy_armed_flag": False,
+    }
+    if not env_path.is_file():
+        return result
+    result["env_exists"] = True
+    try:
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, rhs = line.split("=", 1)
+        key = key.strip()
+        # Strictly ignore any key outside the non-secret allowlist (never inspect PRIVATE_KEY, *_KEY, etc.)
+        if key not in _MEV_ENV_ALLOWLIST:
+            continue
+        val = _unquote_env_value(rhs)
+        if key == "APEX_HYPEREVM_RPC_URL":
+            result["private_rpc_configured"] = _is_private_rpc_url(val)
+        elif key == "APEX_EXECUTOR_ADDRESS":
+            result["executor_address_configured"] = _is_non_zero_eth_addr(val)
+        elif key == "APEX_MEV_LIVE_ARMED":
+            result["live_armed_flag"] = val.lower() in ("1", "true", "yes")
+        elif key == "APEX_OWNER_ADDRESS":
+            result["owner_address_configured"] = _is_non_zero_eth_addr(val)
+        elif key == "APEX_TREASURY_ADDRESS":
+            result["treasury_address_configured"] = _is_non_zero_eth_addr(val)
+        elif key == "APEX_DEPLOY_ARMED":
+            result["deploy_armed_flag"] = val.lower() in ("1", "true", "yes")
+    return result
+
+
+def _check_launcher_ps1_booleans(launcher_path: Path) -> dict[str, bool]:
+    """Check state/mainnet/run.ps1 existence & placeholder status (booleans only, never stores values)."""
+    result: dict[str, bool] = {
+        "exists": False,
+        "has_placeholder": False,
+        "address_configured": False,
+        "agent_key_configured": False,
+        "configured": False,
+    }
+    if not launcher_path.is_file():
+        return result
+    result["exists"] = True
+    try:
+        lines = launcher_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+
+    non_empty_code_lines = 0
+    saw_address_assign = False
+    saw_key_assign = False
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        non_empty_code_lines += 1
+        # Template guard line (`if ($env:HL_MAINNET_AGENT_KEY -like "*YOUR_*")`) is expected even when configured
+        if _PS1_GUARD_LINE_RE.match(stripped) and "-like" in stripped.lower():
+            continue
+        assign_match = _PS1_ENV_ASSIGN_RE.match(stripped)
+        if assign_match:
+            var_name = assign_match.group(1).upper()
+            val = _unquote_env_value(assign_match.group(2))
+            has_ph = bool(_PLACEHOLDER_RE.search(val))
+            if has_ph:
+                result["has_placeholder"] = True
+            if var_name == "HL_MAINNET_ADDRESS":
+                saw_address_assign = True
+                result["address_configured"] = bool(val) and not has_ph and _is_non_zero_eth_addr(val)
+            elif var_name == "HL_MAINNET_AGENT_KEY":
+                saw_key_assign = True
+                # Only evaluate boolean presence & non-placeholder; NEVER inspect or store key text
+                result["agent_key_configured"] = bool(val) and not has_ph
+            continue
+        if _PLACEHOLDER_RE.search(stripped):
+            result["has_placeholder"] = True
+
+    if non_empty_code_lines == 0:
+        return result
+    if result["has_placeholder"]:
+        return result
+    if saw_key_assign:
+        address_ok = result["address_configured"] if saw_address_assign else True
+        result["configured"] = result["agent_key_configured"] and address_ok
+    else:
+        result["configured"] = False
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Pure AST OMS Switches Auditor (ZERO Runtime Import of apex.live)
+# ---------------------------------------------------------------------------
+
+def audit_oms_switches_ast(oms_switches_path: Path | str) -> dict[str, Any]:
+    """Audit all 21 switches in `apex/live/oms_switches.py` using pure `ast.parse` only."""
+    path = Path(oms_switches_path)
+    if not path.is_file():
+        return {
+            "ok": False,
+            "file_present": False,
+            "parse_error": "apex/live/oms_switches.py not found",
+            "total_expected": len(ALL_OMS_SWITCHES),
+            "total_found": 0,
+            "switches": {},
+            "missing_switches": list(ALL_OMS_SWITCHES),
+            "invalid_type_switches": [],
+            "extra_switches": [],
+            "critical_enabled": [],
+            "critical_disabled": list(CRITICAL_OMS_SWITCHES),
+            "optional_enabled": [],
+            "optional_disabled": list(OPTIONAL_OMS_SWITCHES),
+            "dependency_violations": [],
+            "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
+        }
+
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "ok": False,
+            "file_present": True,
+            "parse_error": f"unreadable ({type(exc).__name__})",
+            "total_expected": len(ALL_OMS_SWITCHES),
+            "total_found": 0,
+            "switches": {},
+            "missing_switches": list(ALL_OMS_SWITCHES),
+            "invalid_type_switches": [],
+            "extra_switches": [],
+            "critical_enabled": [],
+            "critical_disabled": list(CRITICAL_OMS_SWITCHES),
+            "optional_enabled": [],
+            "optional_disabled": list(OPTIONAL_OMS_SWITCHES),
+            "dependency_violations": [],
+            "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
+        }
+
+    try:
+        tree = ast.parse(source, filename="apex/live/oms_switches.py")
+    except SyntaxError as exc:
+        return {
+            "ok": False,
+            "file_present": True,
+            "parse_error": f"syntax error at line {exc.lineno or 0}: {exc.msg}",
+            "total_expected": len(ALL_OMS_SWITCHES),
+            "total_found": 0,
+            "switches": {},
+            "missing_switches": list(ALL_OMS_SWITCHES),
+            "invalid_type_switches": [],
+            "extra_switches": [],
+            "critical_enabled": [],
+            "critical_disabled": list(CRITICAL_OMS_SWITCHES),
+            "optional_enabled": [],
+            "optional_disabled": list(OPTIONAL_OMS_SWITCHES),
+            "dependency_violations": [],
+            "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
+        }
+
+    expected_set = set(ALL_OMS_SWITCHES)
+    bool_assignments: dict[str, bool] = {}
+    invalid_type_switches: list[str] = []
+
+    for stmt in tree.body:
+        names: list[str] = []
+        val_node: ast.AST | None = None
+        if isinstance(stmt, ast.Assign):
+            names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            val_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            names = [stmt.target.id]
+            val_node = stmt.value
+        for name in names:
+            is_bool_const = isinstance(val_node, ast.Constant) and type(val_node.value) is bool
+            if is_bool_const:
+                bool_assignments[name] = bool(val_node.value)  # type: ignore[union-attr]
+            elif name in expected_set:
+                invalid_type_switches.append(name)
+
+    invalid_sorted = sorted(set(invalid_type_switches))
+    missing = [name for name in ALL_OMS_SWITCHES if name not in bool_assignments and name not in invalid_sorted]
+    extra = sorted(name for name in bool_assignments if name not in expected_set)
+
+    ordered_switches = {name: bool_assignments[name] for name in ALL_OMS_SWITCHES if name in bool_assignments}
+    critical_enabled = [name for name in CRITICAL_OMS_SWITCHES if ordered_switches.get(name) is True]
+    critical_disabled = [name for name in CRITICAL_OMS_SWITCHES if ordered_switches.get(name) is not True]
+    optional_enabled = [name for name in OPTIONAL_OMS_SWITCHES if ordered_switches.get(name) is True]
+    optional_disabled = [name for name in OPTIONAL_OMS_SWITCHES if ordered_switches.get(name) is not True]
+
+    dependency_violations: list[str] = []
+    if ordered_switches.get("DAY_STOP_ACROSS_GAP") is True and ordered_switches.get("TRANSFER_ADJUST") is not True:
+        dependency_violations.append(
+            "DAY_STOP_ACROSS_GAP is enabled while TRANSFER_ADJUST is disabled (withdrawals across gaps would falsely trip day stop)"
+        )
+
+    structural_ok = not missing and not invalid_sorted and not dependency_violations
+    return {
+        "ok": structural_ok,
+        "file_present": True,
+        "parse_error": None,
+        "total_expected": len(ALL_OMS_SWITCHES),
+        "total_found": len(ordered_switches),
+        "switches": ordered_switches,
+        "missing_switches": missing,
+        "invalid_type_switches": invalid_sorted,
+        "extra_switches": extra,
+        "critical_enabled": critical_enabled,
+        "critical_disabled": critical_disabled,
+        "optional_enabled": optional_enabled,
+        "optional_disabled": optional_disabled,
+        "dependency_violations": dependency_violations,
+        "protected_file_notice": PROTECTED_SWITCHES_NOTICE,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Track 1: Zero-Capital Flash-Loan MEV Kit Verifier
+# ---------------------------------------------------------------------------
+
+def _check_unpinned_mev_deps(pkg_path: Path) -> list[str]:
+    parsed, err = _read_json_strict(pkg_path)
+    if err or not isinstance(parsed, dict):
+        return [f"package.json unreadable: {err}"]
+    bad: list[str] = []
+    for section in ("dependencies", "devDependencies"):
+        deps = parsed.get(section)
+        if not isinstance(deps, dict):
+            continue
+        for name, spec in sorted(deps.items()):
+            if not _EXACT_SEMVER_RE.fullmatch(str(spec)):
+                bad.append(f"{name}@{spec}")
+    return bad
+
+
+def evaluate_mev_track(
+    repo_root: Path | str,
+    *,
+    now_ms: int,
+    keeper_max_age_ms: int = DEFAULT_KEEPER_MAX_AGE_MS,
+) -> dict[str, Any]:
+    """Evaluate Track 1 (Zero-Capital Flash-Loan MEV Kit) readiness fail-closed."""
+    root = Path(repo_root).resolve()
+    now_ms = _validate_clock(now_ms, "now_ms")
+    keeper_max_age_ms = _validate_clock(keeper_max_age_ms, "keeper_max_age_ms", minimum=1)
+
+    gates: list[dict[str, Any]] = []
+    lock_path = root / "mev_bot" / "launch_lock.json"
+    artifact_path = root / "mev_bot" / "artifacts" / "ApexAtomicFlashExecutor.json"
+    halt_path = root / "state" / "paper" / "mev_bot" / "HALT"
+    keeper_path = root / "state" / "paper" / "mev_bot" / "keeper_status.json"
+    env_path = root / "mev_bot" / ".env"
+
+    # 1. Launch lock manifest + independent SHA-256 verification of every listed file
+    lock_errors: list[str] = []
+    missing_files: list[str] = []
+    mismatched_files: list[str] = []
+    expected_bytecode_sha256: str | None = None
+    lock_schema: str | None = None
+    lock_owner: str | None = None
+    sealed_at_utc: str | None = None
+    expected_file_count = 0
+    verified_file_count = 0
+
+    lock_data, lock_err = _read_json_strict(lock_path)
+    if lock_err is not None or not isinstance(lock_data, dict):
+        lock_errors.append(f"mev_bot/launch_lock.json {lock_err or 'is not a JSON object'}")
+    else:
+        lock_schema = str(lock_data.get("schema") or "")
+        lock_owner = str(lock_data.get("owner") or "")
+        sealed_at_utc = str(lock_data.get("sealedAtUtc") or "") or None
+        if lock_schema != LAUNCH_LOCK_SCHEMA:
+            lock_errors.append(f"unexpected launch lock schema: {lock_schema!r} (expected {LAUNCH_LOCK_SCHEMA!r})")
+
+        raw_bc = lock_data.get("expectedBytecodeSha256")
+        if isinstance(raw_bc, str) and _SHA256_HEX_RE.fullmatch(raw_bc.lower()):
+            expected_bytecode_sha256 = raw_bc.lower()
+        else:
+            lock_errors.append("launch_lock.json missing valid 64-hex expectedBytecodeSha256")
+
+        files_map = lock_data.get("files")
+        if not isinstance(files_map, dict) or not files_map:
+            lock_errors.append("launch_lock.json contains zero locked files")
+        else:
+            expected_file_count = len(files_map)
+            declared_count = lock_data.get("lockedFileCount")
+            if declared_count is not None and (type(declared_count) is not int or declared_count != expected_file_count):
+                lock_errors.append(
+                    f"lockedFileCount ({declared_count}) does not match files count ({expected_file_count})"
+                )
+
+            for rel, expected_hash in sorted(files_map.items()):
+                if not isinstance(expected_hash, str) or not _SHA256_HEX_RE.fullmatch(expected_hash.lower()):
+                    lock_errors.append(f"INVALID_HASH_FORMAT: {rel}")
+                    mismatched_files.append(str(rel))
+                    continue
+                target = _safe_rel_path(root, str(rel))
+                if target is None:
+                    lock_errors.append(f"UNSAFE_PATH: {rel}")
+                    mismatched_files.append(str(rel))
+                    continue
+                if not target.is_file():
+                    missing_files.append(str(rel))
+                    lock_errors.append(f"MISSING: {rel}")
+                    continue
+                try:
+                    actual_hash = _sha256_text_lf(target)
+                except (OSError, UnicodeDecodeError) as exc:
+                    mismatched_files.append(str(rel))
+                    lock_errors.append(f"UNREADABLE: {rel} ({type(exc).__name__})")
+                    continue
+                if not hmac.compare_digest(actual_hash, expected_hash.lower()):
+                    mismatched_files.append(str(rel))
+                    lock_errors.append(
+                        f"HASH_MISMATCH: {rel} (expected {expected_hash.lower()[:12]}, got {actual_hash[:12]})"
+                    )
+                else:
+                    verified_file_count += 1
+
+            if "mev_bot/package.json" in files_map and (root / "mev_bot" / "package.json").is_file():
+                unpinned = _check_unpinned_mev_deps(root / "mev_bot" / "package.json")
+                if unpinned:
+                    lock_errors.append(f"UNPINNED_DEPENDENCIES: {', '.join(unpinned)}")
+
+    lock_ok = len(lock_errors) == 0 and expected_file_count > 0
+    gates.append(
+        _make_gate(
+            gate_id="mev_launch_lock_integrity",
+            track="track1_flashloan_mev",
+            title="MEV launch_lock.json source integrity",
+            category=CATEGORY_SYSTEM_OK if lock_ok else CATEGORY_SYSTEM_BLOCKER,
+            severity=SEVERITY_OK if lock_ok else SEVERITY_CRIT,
+            ok=lock_ok,
+            detail=(
+                f"{verified_file_count}/{expected_file_count} sealed MEV files verified"
+                if lock_ok
+                else f"Launch lock verification failed ({len(lock_errors)} error(s)): {'; '.join(lock_errors[:3])}"
+            ),
+            remediation="" if lock_ok else "Restore tampered/missing MEV kit files or obtain explicit owner reseal.",
+        )
+    )
+
+    # 2. Compiled bytecode SHA-256 verification (fail-closed CRIT on missing or mismatch)
+    artifact_present = artifact_path.is_file()
+    actual_bytecode_sha256: str | None = None
+    compiler_version: str | None = None
+    deployed_bytecode_bytes: int | None = None
+    bytecode_error: str | None = None
+
+    if not expected_bytecode_sha256:
+        bytecode_error = "expectedBytecodeSha256 missing from mev_bot/launch_lock.json"
+    elif not artifact_present:
+        bytecode_error = "missing compiled artifact mev_bot/artifacts/ApexAtomicFlashExecutor.json"
+    else:
+        art_data, art_err = _read_json_strict(artifact_path)
+        if art_err is not None or not isinstance(art_data, dict):
+            bytecode_error = f"compiled artifact {art_err or 'is not a JSON object'}"
+        else:
+            raw_bytecode = art_data.get("bytecode")
+            compiler_version = str(art_data.get("compilerVersion") or "") or None
+            if type(art_data.get("deployedBytecodeBytes")) is int:
+                deployed_bytecode_bytes = art_data["deployedBytecodeBytes"]
+            if not isinstance(raw_bytecode, str) or not raw_bytecode.startswith("0x") or len(raw_bytecode) <= 2:
+                bytecode_error = "compiled artifact missing valid 0x bytecode string"
+            else:
+                actual_bytecode_sha256 = hashlib.sha256(raw_bytecode.encode("utf-8")).hexdigest()
+                declared_art_sha = art_data.get("bytecodeSha256")
+                if (
+                    isinstance(declared_art_sha, str)
+                    and declared_art_sha.strip()
+                    and not hmac.compare_digest(actual_bytecode_sha256, declared_art_sha.strip().lower())
+                ):
+                    bytecode_error = "artifact self-reported bytecodeSha256 disagrees with computed bytecode hash"
+                elif not hmac.compare_digest(actual_bytecode_sha256, expected_bytecode_sha256):
+                    bytecode_error = (
+                        f"bytecode SHA-256 mismatch (expected {expected_bytecode_sha256[:12]}, "
+                        f"got {actual_bytecode_sha256[:12]})"
+                    )
+
+    bytecode_ok = bytecode_error is None
+    gates.append(
+        _make_gate(
+            gate_id="mev_compiled_bytecode_integrity",
+            track="track1_flashloan_mev",
+            title="ApexAtomicFlashExecutor compiled bytecode SHA-256",
+            category=CATEGORY_SYSTEM_OK if bytecode_ok else CATEGORY_SYSTEM_BLOCKER,
+            severity=SEVERITY_OK if bytecode_ok else SEVERITY_CRIT,
+            ok=bytecode_ok,
+            detail=(
+                f"Compiled bytecode matches launch_lock.json ({actual_bytecode_sha256[:16]}...)"
+                if bytecode_ok and actual_bytecode_sha256
+                else f"Bytecode integrity failure: {bytecode_error}"
+            ),
+            remediation=(
+                ""
+                if bytecode_ok
+                else "Compile with pinned solc (`npm run compile` in mev_bot/) and verify against mev_bot/launch_lock.json."
+            ),
+        )
+    )
+
+    # 3. MEV circuit-breaker HALT flag presence
+    halt_present = halt_path.exists()
+    gates.append(
+        _make_gate(
+            gate_id="mev_halt_flag",
+            track="track1_flashloan_mev",
+            title="MEV circuit-breaker HALT clear",
+            category=CATEGORY_SYSTEM_BLOCKER if halt_present else CATEGORY_SYSTEM_OK,
+            severity=SEVERITY_CRIT if halt_present else SEVERITY_OK,
+            ok=not halt_present,
+            detail=(
+                "state/paper/mev_bot/HALT is present (circuit breaker tripped or manual halt active)"
+                if halt_present
+                else "No state/paper/mev_bot/HALT file present"
+            ),
+            remediation=(
+                "Investigate revert/gas cause in state/paper/mev_bot/ and remove HALT only after owner approval."
+                if halt_present
+                else ""
+            ),
+        )
+    )
+
+    # 4. Keeper status freshness & metrics (gracefully MISSING/WARN if not yet run)
+    keeper_summary: dict[str, Any] = {
+        "present": keeper_path.is_file(),
+        "status": "MISSING",
+        "as_of_utc": None,
+        "age_ms": None,
+        "age_s": None,
+        "stale": None,
+        "mode": None,
+        "executor_masked": None,
+        "virtual_executor": None,
+        "armed": None,
+        "breaker_tripped": False,
+        "last_block": None,
+        "scans": None,
+        "pools_count": None,
+        "daily_gas_hype": None,
+        "would_capture_usd": None,
+    }
+    if not keeper_path.is_file():
+        gates.append(
+            _make_gate(
+                gate_id="mev_keeper_status",
+                track="track1_flashloan_mev",
+                title="MEV keeper telemetry status",
+                category=CATEGORY_SYSTEM_OK,
+                severity=SEVERITY_WARN,
+                ok=True,
+                detail="state/paper/mev_bot/keeper_status.json MISSING (keeper has not run yet)",
+                remediation="Run dry-run keeper soak to populate keeper_status.json before live arming.",
+            )
+        )
+    else:
+        kdata, kerr = _read_json_strict(keeper_path)
+        if kerr is not None or not isinstance(kdata, dict):
+            keeper_summary["status"] = "CORRUPT"
+            gates.append(
+                _make_gate(
+                    gate_id="mev_keeper_status",
+                    track="track1_flashloan_mev",
+                    title="MEV keeper telemetry status",
+                    category=CATEGORY_SYSTEM_BLOCKER,
+                    severity=SEVERITY_CRIT,
+                    ok=False,
+                    detail=f"state/paper/mev_bot/keeper_status.json {kerr or 'is not a JSON object'}",
+                    remediation="Inspect or regenerate state/paper/mev_bot/keeper_status.json.",
+                )
+            )
+        else:
+            ts_ms = _parse_iso_to_ms(kdata.get("asOfUtc"))
+            if ts_ms is None:
+                ts_ms = _parse_iso_to_ms(kdata.get("timestamp_ms"))
+            breaker = kdata.get("breaker") if isinstance(kdata.get("breaker"), dict) else {}
+            breaker_tripped = bool(breaker.get("tripped") or breaker.get("halted"))
+            totals = kdata.get("totals") if isinstance(kdata.get("totals"), dict) else {}
+            daily_gas = _to_finite_decimal(kdata.get("dailyGasHype"))
+            would_cap = _to_finite_decimal(totals.get("wouldCaptureUsd"))
+            pools = kdata.get("pools")
+
+            keeper_summary.update({
+                "as_of_utc": sanitize_text(str(kdata.get("asOfUtc") or ""), max_len=64) or None,
+                "mode": sanitize_text(str(kdata.get("mode") or ""), max_len=64) or None,
+                "executor_masked": mask_eth_address(str(kdata.get("executor") or "")) or None,
+                "virtual_executor": bool(kdata.get("virtualExecutor")) if "virtualExecutor" in kdata else None,
+                "armed": bool(kdata.get("armed")) if "armed" in kdata else None,
+                "breaker_tripped": breaker_tripped,
+                "last_block": kdata["lastBlock"] if type(kdata.get("lastBlock")) is int else None,
+                "scans": kdata["scans"] if type(kdata.get("scans")) is int else None,
+                "pools_count": len(pools) if isinstance(pools, list) else None,
+                "daily_gas_hype": _dec_str(daily_gas, 6) if daily_gas is not None else None,
+                "would_capture_usd": _dec_str(would_cap, 2) if would_cap is not None else None,
+            })
+
+            if ts_ms is None or ts_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+                keeper_summary["status"] = "INVALID_TIMESTAMP"
+                gates.append(
+                    _make_gate(
+                        gate_id="mev_keeper_status",
+                        track="track1_flashloan_mev",
+                        title="MEV keeper telemetry status",
+                        category=CATEGORY_SYSTEM_BLOCKER,
+                        severity=SEVERITY_CRIT,
+                        ok=False,
+                        detail="keeper_status.json has missing or future timestamp",
+                        remediation="Verify host clock and restart dry-run keeper.",
+                    )
+                )
+            else:
+                age_ms = max(0, now_ms - ts_ms)
+                stale = age_ms > keeper_max_age_ms
+                age_s = Decimal(age_ms) / Decimal("1000")
+                keeper_summary["age_ms"] = age_ms
+                keeper_summary["age_s"] = _dec_str(age_s, 1)
+                keeper_summary["stale"] = stale
+
+                if breaker_tripped:
+                    keeper_summary["status"] = "BREAKER_TRIPPED"
+                    gates.append(
+                        _make_gate(
+                            gate_id="mev_keeper_status",
+                            track="track1_flashloan_mev",
+                            title="MEV keeper telemetry status",
+                            category=CATEGORY_SYSTEM_BLOCKER,
+                            severity=SEVERITY_CRIT,
+                            ok=False,
+                            detail="MEV keeper circuit breaker reports tripped state",
+                            remediation="Resolve on-chain revert/gas breaker trip before arming.",
+                        )
+                    )
+                elif stale:
+                    keeper_summary["status"] = "STALE"
+                    gates.append(
+                        _make_gate(
+                            gate_id="mev_keeper_status",
+                            track="track1_flashloan_mev",
+                            title="MEV keeper telemetry status",
+                            category=CATEGORY_SYSTEM_OK,
+                            severity=SEVERITY_WARN,
+                            ok=True,
+                            detail=f"keeper_status.json is stale ({_dec_str(age_s, 1)}s old > {keeper_max_age_ms // 1000}s)",
+                            remediation="Run a fresh dry-run keeper pass before Tuesday go-live.",
+                        )
+                    )
+                else:
+                    keeper_summary["status"] = "FRESH"
+                    gates.append(
+                        _make_gate(
+                            gate_id="mev_keeper_status",
+                            track="track1_flashloan_mev",
+                            title="MEV keeper telemetry status",
+                            category=CATEGORY_SYSTEM_OK,
+                            severity=SEVERITY_OK,
+                            ok=True,
+                            detail=(
+                                f"Fresh keeper status ({_dec_str(age_s, 1)}s old, "
+                                f"scans={keeper_summary['scans']}, pools={keeper_summary['pools_count']})"
+                            ),
+                        )
+                    )
+
+    # 5. mev_bot/.env existence & non-secret boolean checklist (NEVER emits secret values)
+    env_checklist = _check_mev_env_booleans(env_path)
+    gates.append(
+        _make_gate(
+            gate_id="mev_env_file",
+            track="track1_flashloan_mev",
+            title="mev_bot/.env file present",
+            category=CATEGORY_SYSTEM_OK if env_checklist["env_exists"] else CATEGORY_OWNER_ACTION,
+            severity=SEVERITY_OK if env_checklist["env_exists"] else SEVERITY_WARN,
+            ok=env_checklist["env_exists"],
+            detail="mev_bot/.env present" if env_checklist["env_exists"] else "mev_bot/.env not found",
+            remediation="" if env_checklist["env_exists"] else "Copy mev_bot/env.example to mev_bot/.env (chmod 600) and populate owner values.",
+        )
+    )
+    gates.append(
+        _make_gate(
+            gate_id="mev_private_rpc",
+            track="track1_flashloan_mev",
+            title="Private HyperEVM RPC configured",
+            category=CATEGORY_SYSTEM_OK if env_checklist["private_rpc_configured"] else CATEGORY_OWNER_ACTION,
+            severity=SEVERITY_OK if env_checklist["private_rpc_configured"] else SEVERITY_WARN,
+            ok=env_checklist["private_rpc_configured"],
+            detail=(
+                "Private HyperEVM RPC URL configured in mev_bot/.env"
+                if env_checklist["private_rpc_configured"]
+                else "Private HyperEVM RPC URL not configured (missing, placeholder, or default public endpoint)"
+            ),
+            remediation="" if env_checklist["private_rpc_configured"] else "Set APEX_HYPEREVM_RPC_URL to a dedicated private HyperEVM endpoint in mev_bot/.env.",
+        )
+    )
+    gates.append(
+        _make_gate(
+            gate_id="mev_executor_address",
+            track="track1_flashloan_mev",
+            title="Deployed executor address configured",
+            category=CATEGORY_SYSTEM_OK if env_checklist["executor_address_configured"] else CATEGORY_OWNER_ACTION,
+            severity=SEVERITY_OK if env_checklist["executor_address_configured"] else SEVERITY_WARN,
+            ok=env_checklist["executor_address_configured"],
+            detail=(
+                "APEX_EXECUTOR_ADDRESS configured in mev_bot/.env"
+                if env_checklist["executor_address_configured"]
+                else "APEX_EXECUTOR_ADDRESS not yet configured in mev_bot/.env"
+            ),
+            remediation="" if env_checklist["executor_address_configured"] else "Deploy ApexAtomicFlashExecutor and set APEX_EXECUTOR_ADDRESS in mev_bot/.env.",
+        )
+    )
+
+    if env_checklist["live_armed_flag"] and not env_checklist["executor_address_configured"]:
+        gates.append(
+            _make_gate(
+                gate_id="mev_live_armed",
+                track="track1_flashloan_mev",
+                title="MEV live armed switch",
+                category=CATEGORY_SYSTEM_BLOCKER,
+                severity=SEVERITY_CRIT,
+                ok=False,
+                detail="APEX_MEV_LIVE_ARMED=1 is set without a configured APEX_EXECUTOR_ADDRESS",
+                remediation="Disarm APEX_MEV_LIVE_ARMED=0 until APEX_EXECUTOR_ADDRESS is deployed and verified.",
+            )
+        )
+    else:
+        gates.append(
+            _make_gate(
+                gate_id="mev_live_armed",
+                track="track1_flashloan_mev",
+                title="MEV live armed switch",
+                category=CATEGORY_SYSTEM_OK if env_checklist["live_armed_flag"] else CATEGORY_OWNER_ACTION,
+                severity=SEVERITY_OK if env_checklist["live_armed_flag"] else SEVERITY_WARN,
+                ok=env_checklist["live_armed_flag"],
+                detail=(
+                    "APEX_MEV_LIVE_ARMED enabled by owner"
+                    if env_checklist["live_armed_flag"]
+                    else "APEX_MEV_LIVE_ARMED is disarmed (ships OFF)"
+                ),
+                remediation="" if env_checklist["live_armed_flag"] else "Owner sets APEX_MEV_LIVE_ARMED=1 in mev_bot/.env as final launch step.",
+            )
+        )
+
+    return {
+        "track": "track1_flashloan_mev",
+        "verdict": _verdict_from_gates(gates),
+        "launch_lock": {
+            "present": lock_path.is_file(),
+            "schema": lock_schema,
+            "owner": lock_owner,
+            "sealed_at_utc": sealed_at_utc,
+            "expected_file_count": expected_file_count,
+            "verified_file_count": verified_file_count,
+            "missing_files": sorted(missing_files),
+            "mismatched_files": sorted(mismatched_files),
+            "expected_bytecode_sha256": expected_bytecode_sha256,
+            "ok": lock_ok,
+            "errors": [sanitize_text(e) for e in lock_errors],
+        },
+        "bytecode": {
+            "artifact_present": artifact_present,
+            "expected_sha256": expected_bytecode_sha256,
+            "actual_sha256": actual_bytecode_sha256,
+            "matches": bytecode_ok,
+            "compiler_version": compiler_version,
+            "deployed_bytecode_bytes": deployed_bytecode_bytes,
+            "error": sanitize_text(bytecode_error) if bytecode_error else None,
+        },
+        "halt_present": halt_present,
+        "keeper_status": keeper_summary,
+        "env_checklist": env_checklist,
+        "gates": gates,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Track 2: Funded Live Account & OMS Readiness Verifier
+# ---------------------------------------------------------------------------
+
+def _evaluate_testnet_soak_files(
+    root: Path,
+    runner: str,
+    now_ms: int,
+    testnet_max_age_ms: int,
+) -> tuple[bool | None, str, dict[str, Any]]:
+    """Inspect state/hl_core_exec/<runner>/testnet files if present.
+
+    Returns (ok_or_none_if_absent, detail, summary_dict).
+    """
+    tdir = root / "state" / "hl_core_exec" / runner / "testnet"
+    status_path = tdir / "testnet_status.json"
+    refused_path = tdir / "REFUSED"
+    journal_path = tdir / "journal.jsonl"
+    summary: dict[str, Any] = {
+        "source": "none",
+        "runner": runner,
+        "status_present": status_path.is_file(),
+        "refused_present": refused_path.exists(),
+        "status": None,
+        "age_h": None,
+        "failed_orders_24h": 0,
+    }
+    if not status_path.is_file() and not refused_path.exists():
+        return None, "no direct testnet_status.json on disk", summary
+
+    summary["source"] = "testnet_files"
+    if refused_path.exists():
+        return False, f"testnet runner {runner!r} has REFUSED flag present", summary
+
+    st, err = _read_json_strict(status_path)
+    if err is not None or not isinstance(st, dict):
+        return False, f"testnet_status.json {err or 'is not a JSON object'}", summary
+
+    summary["status"] = sanitize_text(str(st.get("status") or ""), max_len=32) or None
+    ran_ms = _parse_iso_to_ms(st.get("ran"))
+    if ran_ms is None or ran_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+        return False, "testnet_status.json missing or future ran timestamp", summary
+
+    age_ms = max(0, now_ms - ran_ms)
+    age_h = Decimal(age_ms) / Decimal("3600000")
+    summary["age_h"] = _dec_str(age_h, 2)
+    if st.get("status") != "ok" or age_ms > testnet_max_age_ms:
+        return (
+            False,
+            f"testnet copy status={summary['status']!r}, age={summary['age_h']}h (max {_dec_str(Decimal(testnet_max_age_ms) / Decimal('3600000'), 2)}h)",
+            summary,
+        )
+
+    if journal_path.is_file():
+        try:
+            raw_lines = [ln for ln in journal_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:] if ln.strip()]
+        except OSError as exc:
+            return False, f"testnet journal unreadable ({type(exc).__name__})", summary
+        failed_24h = 0
+        parsed_count = 0
+        for ln in raw_lines:
+            try:
+                row = json.loads(ln, parse_constant=_reject_json_constant)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(row, dict) or "ran" not in row:
+                continue
+            row_ms = _parse_iso_to_ms(row.get("ran"))
+            if row_ms is None:
+                continue
+            parsed_count += 1
+            if 0 <= now_ms - row_ms <= DEFAULT_TESTNET_CLEAN_WINDOW_MS:
+                n_fail = row.get("failed")
+                if type(n_fail) is int and n_fail > 0:
+                    fills = row.get("fills") if isinstance(row.get("fills"), list) else []
+                    thin_skips = sum(
+                        1
+                        for f in fills
+                        if isinstance(f, dict)
+                        and not f.get("ok")
+                        and any(marker in str(f.get("error") or "").lower() for marker in _TESTNET_THIN_BOOK_MARKERS)
+                    )
+                    failed_24h += max(0, n_fail - thin_skips)
+        if raw_lines and parsed_count == 0:
+            return False, "testnet journal contains no parseable entries", summary
+        summary["failed_orders_24h"] = failed_24h
+        if failed_24h > 0:
+            return False, f"{failed_24h} non-thin failed testnet order(s) in last 24h", summary
+
+    return True, f"testnet {runner} healthy (age {summary['age_h']}h, 0 failed orders in 24h)", summary
+
+
+def _evaluate_clock_file(
+    health_path: Path,
+    now_ms: int,
+    clock_max_age_ms: int,
+) -> tuple[bool | None, str, dict[str, Any]]:
+    """Inspect state/fund/health.json clock telemetry if present."""
+    summary: dict[str, Any] = {
+        "source": "none",
+        "skew_s": None,
+        "prev_skew_s": None,
+        "age_h": None,
+    }
+    if not health_path.is_file():
+        return None, "state/fund/health.json not found", summary
+
+    hdata, herr = _read_json_strict(health_path)
+    if herr is not None or not isinstance(hdata, dict):
+        summary["source"] = "health_json"
+        return False, f"state/fund/health.json {herr or 'is not a JSON object'}", summary
+
+    clock = hdata.get("clock")
+    if clock is None:
+        return None, "state/fund/health.json has no clock block", summary
+    summary["source"] = "health_json"
+    if not isinstance(clock, dict):
+        return False, "clock entry in state/fund/health.json is malformed", summary
+
+    skew = _to_finite_decimal(clock.get("skew_s"))
+    if skew is None:
+        return False, "clock skew_s is missing or non-finite", summary
+    summary["skew_s"] = _dec_str(skew, 2)
+
+    prev_raw = clock.get("prev_skew_s")
+    prev_skew: Decimal | None = None
+    if prev_raw is not None:
+        prev_skew = _to_finite_decimal(prev_raw)
+        if prev_skew is None:
+            return False, "clock prev_skew_s is non-finite", summary
+        summary["prev_skew_s"] = _dec_str(prev_skew, 2)
+
+    at_ms = _parse_iso_to_ms(clock.get("at"))
+    if at_ms is None or at_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+        return False, "clock timestamp is missing or in the future", summary
+
+    age_ms = max(0, now_ms - at_ms)
+    age_h = Decimal(age_ms) / Decimal("3600000")
+    summary["age_h"] = _dec_str(age_h, 2)
+    if age_ms > clock_max_age_ms:
+        return (
+            False,
+            f"clock telemetry stale ({summary['age_h']}h > {_dec_str(Decimal(clock_max_age_ms) / Decimal('3600000'), 2)}h)",
+            summary,
+        )
+
+    hard_off = abs(skew) > CLOCK_SKEW_HARD_S
+    sustained_off = abs(skew) > CLOCK_SKEW_SOFT_S and prev_skew is not None and abs(prev_skew) > CLOCK_SKEW_SOFT_S
+    if hard_off or sustained_off:
+        return False, f"PC clock skew out of bounds ({summary['skew_s']}s vs Hyperliquid)", summary
+
+    return True, f"PC clock fresh ({summary['age_h']}h old, skew {summary['skew_s']}s)", summary
+
+
+def evaluate_live_account_track(
+    repo_root: Path | str,
+    *,
+    now_ms: int,
+    readiness_max_age_ms: int = DEFAULT_READINESS_MAX_AGE_MS,
+    dry_run_max_age_ms: int = DEFAULT_DRY_RUN_MAX_AGE_MS,
+    testnet_max_age_ms: int = DEFAULT_TESTNET_MAX_AGE_MS,
+    clock_max_age_ms: int = DEFAULT_CLOCK_MAX_AGE_MS,
+) -> dict[str, Any]:
+    """Evaluate Track 2 (Funded Live Account & OMS Readiness) fail-closed."""
+    root = Path(repo_root).resolve()
+    now_ms = _validate_clock(now_ms, "now_ms")
+    readiness_max_age_ms = _validate_clock(readiness_max_age_ms, "readiness_max_age_ms", minimum=1)
+    dry_run_max_age_ms = _validate_clock(dry_run_max_age_ms, "dry_run_max_age_ms", minimum=1)
+    testnet_max_age_ms = _validate_clock(testnet_max_age_ms, "testnet_max_age_ms", minimum=1)
+    clock_max_age_ms = _validate_clock(clock_max_age_ms, "clock_max_age_ms", minimum=1)
+
+    mainnet_dir = root / "state" / "mainnet"
+    readiness_path = mainnet_dir / "readiness.json"
+    config_path = mainnet_dir / "config.json"
+    dry_run_path = mainnet_dir / "dry_run.json"
+    armed_path = mainnet_dir / "ARMED"
+    halt_path = mainnet_dir / "HALT"
+    flatten_root_path = mainnet_dir / "FLATTEN"
+    flatten_book_path = mainnet_dir / "book" / "FLATTEN"
+    risk_path = mainnet_dir / "book" / "risk.json"
+    launcher_path = mainnet_dir / "run.ps1"
+    health_path = root / "state" / "fund" / "health.json"
+    oms_switches_path = root / "apex" / "live" / "oms_switches.py"
+
+    gates: list[dict[str, Any]] = []
+
+    # 1. Pure AST audit of apex/live/oms_switches.py (ZERO runtime import)
+    oms_audit = audit_oms_switches_ast(oms_switches_path)
+    if not oms_audit["ok"]:
+        err_bits: list[str] = []
+        if oms_audit["parse_error"]:
+            err_bits.append(oms_audit["parse_error"])
+        if oms_audit["missing_switches"]:
+            err_bits.append(f"missing={len(oms_audit['missing_switches'])}")
+        if oms_audit["invalid_type_switches"]:
+            err_bits.append(f"invalid_type={','.join(oms_audit['invalid_type_switches'])}")
+        if oms_audit["dependency_violations"]:
+            err_bits.extend(oms_audit["dependency_violations"])
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_oms_switches",
+                track="track2_funded_mainnet",
+                title="OMS 21-switch AST safety audit",
+                category=CATEGORY_SYSTEM_BLOCKER,
+                severity=SEVERITY_CRIT,
+                ok=False,
+                detail=f"OMS switches structural audit failed: {'; '.join(err_bits)}",
+                remediation="Fix apex/live/oms_switches.py integrity or switch dependency violation under Lane B review.",
+            )
+        )
+    elif oms_audit["critical_disabled"]:
+        n_en = len(oms_audit["critical_enabled"])
+        n_tot = len(CRITICAL_OMS_SWITCHES)
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_oms_switches",
+                track="track2_funded_mainnet",
+                title="OMS critical production switches sign-off",
+                category=CATEGORY_OWNER_ACTION,
+                severity=SEVERITY_WARN,
+                ok=False,
+                detail=(
+                    f"{n_en}/{n_tot} critical OMS switches enabled ({len(oms_audit['critical_disabled'])} disabled). "
+                    f"{PROTECTED_SWITCHES_NOTICE}"
+                ),
+                remediation=(
+                    "Owner explicit sign-off required before enabling protected critical switches in "
+                    "apex/live/oms_switches.py via a dedicated Lane B PR."
+                ),
+            )
+        )
+    else:
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_oms_switches",
+                track="track2_funded_mainnet",
+                title="OMS critical production switches sign-off",
+                category=CATEGORY_SYSTEM_OK,
+                severity=SEVERITY_OK,
+                ok=True,
+                detail=(
+                    f"All {len(CRITICAL_OMS_SWITCHES)}/{len(CRITICAL_OMS_SWITCHES)} critical OMS switches enabled "
+                    f"({oms_audit['total_found']}/{oms_audit['total_expected']} total switches parsed via AST)"
+                ),
+            )
+        )
+
+    # 2. Emergency flags (HALT, FLATTEN, book/FLATTEN, book/risk.json tripped)
+    halt_present = halt_path.exists()
+    flatten_present = flatten_root_path.exists() or flatten_book_path.exists()
+    risk_tripped = False
+    risk_reason: str | None = None
+    if risk_path.exists():
+        rdata, rerr = _read_json_strict(risk_path)
+        if rerr is not None or not isinstance(rdata, dict):
+            risk_tripped = True
+            risk_reason = f"state/mainnet/book/risk.json {rerr or 'malformed'} (fail-closed tripped)"
+        elif rdata.get("tripped"):
+            risk_tripped = True
+            risk_reason = f"risk.json tripped: {sanitize_text(str(rdata.get('tripped')), max_len=120)}"
+
+    emergency_active = halt_present or flatten_present or risk_tripped
+    emergency_parts: list[str] = []
+    if halt_present:
+        emergency_parts.append("state/mainnet/HALT present")
+    if flatten_present:
+        emergency_parts.append("FLATTEN flag present")
+    if risk_tripped and risk_reason:
+        emergency_parts.append(risk_reason)
+    gates.append(
+        _make_gate(
+            gate_id="mainnet_emergency_flags",
+            track="track2_funded_mainnet",
+            title="Mainnet HALT / FLATTEN / risk trip clear",
+            category=CATEGORY_SYSTEM_BLOCKER if emergency_active else CATEGORY_SYSTEM_OK,
+            severity=SEVERITY_CRIT if emergency_active else SEVERITY_OK,
+            ok=not emergency_active,
+            detail="; ".join(emergency_parts) if emergency_active else "No HALT, FLATTEN, or risk trip active",
+            remediation=(
+                "Resolve root cause and obtain explicit owner approval before clearing HALT/FLATTEN/risk.json."
+                if emergency_active
+                else ""
+            ),
+        )
+    )
+
+    # 3. Config bounds (cap_usd, max_dd <= 0.10, max_day <= 0.03, distinct agent) + exch_stops
+    cfg_data, cfg_err = _read_json_strict(config_path)
+    cfg_valid = cfg_err is None and isinstance(cfg_data, dict)
+    cfg_cap_dec: Decimal | None = None
+    runner_name = "stack_combo"
+    config_summary: dict[str, Any] = {
+        "present": config_path.is_file(),
+        "valid_json": cfg_valid,
+        "runner": None,
+        "cap_usd": None,
+        "max_dd": None,
+        "max_day": None,
+        "exch_stops": None,
+        "address_masked": None,
+        "agent_address_masked": None,
+    }
+    config_errors: list[str] = []
+
+    if not cfg_valid:
+        config_errors.append(f"state/mainnet/config.json {cfg_err or 'is not a JSON object'}")
+    else:
+        assert isinstance(cfg_data, dict)
+        runner_raw = str(cfg_data.get("runner") or "stack_combo").strip()
+        if runner_raw:
+            runner_name = runner_raw
+        config_summary["runner"] = sanitize_text(runner_name, max_len=64)
+
+        cap_dec = _to_finite_decimal(cfg_data.get("cap_usd"))
+        dd_dec = _to_finite_decimal(cfg_data.get("max_dd"))
+        day_dec = _to_finite_decimal(cfg_data.get("max_day"))
+        config_summary["cap_usd"] = _dec_str(cap_dec, 2) if cap_dec is not None else None
+        config_summary["max_dd"] = _dec_str(dd_dec, 4) if dd_dec is not None else None
+        config_summary["max_day"] = _dec_str(day_dec, 4) if day_dec is not None else None
+        config_summary["exch_stops"] = cfg_data.get("exch_stops") if type(cfg_data.get("exch_stops")) is bool else None
+
+        addr_raw = str(cfg_data.get("address") or "").strip()
+        agent_raw = str(cfg_data.get("agent_address") or "").strip()
+        config_summary["address_masked"] = mask_eth_address(addr_raw) or None
+        config_summary["agent_address_masked"] = mask_eth_address(agent_raw) or None
+
+        if cap_dec is None or not (MIN_CAP_USD <= cap_dec <= HARD_CAP_USD):
+            config_errors.append(
+                f"cap_usd out of allowed range [${MIN_CAP_USD}, ${HARD_CAP_USD}]"
+            )
+        else:
+            cfg_cap_dec = cap_dec
+
+        if dd_dec is None or not (Decimal("0") < dd_dec <= MAX_DD_LIMIT):
+            config_errors.append(f"max_dd must be in (0, {MAX_DD_LIMIT}]")
+
+        if day_dec is None or not (Decimal("0") < day_dec <= MAX_DAY_LIMIT):
+            config_errors.append(f"max_day must be in (0, {MAX_DAY_LIMIT}]")
+
+        if addr_raw and agent_raw and addr_raw.lower() == agent_raw.lower():
+            config_errors.append("agent_address must not equal main account address")
+
+    limits_ok = len(config_errors) == 0
+    gates.append(
+        _make_gate(
+            gate_id="mainnet_config_limits",
+            track="track2_funded_mainnet",
+            title="Mainnet capital cap & loss-stop bounds",
+            category=CATEGORY_SYSTEM_OK if limits_ok else CATEGORY_SYSTEM_BLOCKER,
+            severity=SEVERITY_OK if limits_ok else SEVERITY_CRIT,
+            ok=limits_ok,
+            detail=(
+                f"cap_usd=${config_summary['cap_usd']}, max_dd={config_summary['max_dd']}, max_day={config_summary['max_day']}"
+                if limits_ok
+                else f"Config limit check failed: {'; '.join(config_errors)}"
+            ),
+            remediation="" if limits_ok else "Fix state/mainnet/config.json bounds (cap <= $250k, max_dd <= 0.10, max_day <= 0.03).",
+        )
+    )
+
+    if not cfg_valid:
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_exch_stops",
+                track="track2_funded_mainnet",
+                title="Exchange-side protective stops enabled",
+                category=CATEGORY_SYSTEM_BLOCKER,
+                severity=SEVERITY_CRIT,
+                ok=False,
+                detail="Cannot verify exch_stops because state/mainnet/config.json is missing or corrupt",
+                remediation="Restore state/mainnet/config.json and set exch_stops=true.",
+            )
+        )
+    else:
+        exch_stops_on = config_summary["exch_stops"] is True
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_exch_stops",
+                track="track2_funded_mainnet",
+                title="Exchange-side protective stops enabled",
+                category=CATEGORY_SYSTEM_OK if exch_stops_on else CATEGORY_OWNER_ACTION,
+                severity=SEVERITY_OK if exch_stops_on else SEVERITY_WARN,
+                ok=exch_stops_on,
+                detail=(
+                    "exch_stops=True in state/mainnet/config.json"
+                    if exch_stops_on
+                    else "exch_stops is not enabled in state/mainnet/config.json"
+                ),
+                remediation="" if exch_stops_on else "Enable exch_stops=true in state/mainnet/config.json before live launch.",
+            )
+        )
+
+    # 4. Readiness snapshot freshness & item classification
+    ready_data, ready_err = _read_json_strict(readiness_path)
+    ready_items_by_key: dict[str, dict[str, Any]] = {}
+    ready_fresh = False
+    readiness_summary: dict[str, Any] = {
+        "present": readiness_path.is_file(),
+        "valid_json": ready_err is None and isinstance(ready_data, dict),
+        "ran": None,
+        "age_h": None,
+        "fresh": False,
+        "reported_ready": None,
+        "system_failed_items": [],
+        "owner_failed_items": [],
+    }
+
+    if ready_err is not None or not isinstance(ready_data, dict):
+        gates.append(
+            _make_gate(
+                gate_id="mainnet_readiness",
+                track="track2_funded_mainnet",
+                title="Mainnet readiness.json freshness & system checks",
+                category=CATEGORY_SYSTEM_BLOCKER,
+                severity=SEVERITY_CRIT,
+                ok=False,
+                detail=f"state/mainnet/readiness.json {ready_err or 'is not a JSON object'}",
+                remediation="Run `python -m apex.live.mainnet --check` to refresh state/mainnet/readiness.json.",
+            )
+        )
+    else:
+        readiness_summary["ran"] = sanitize_text(str(ready_data.get("ran") or ""), max_len=64) or None
+        readiness_summary["reported_ready"] = bool(ready_data.get("ready")) if "ready" in ready_data else None
+        ran_ms = _parse_iso_to_ms(ready_data.get("ran"))
+        items_raw = ready_data.get("items")
+
+        if ran_ms is None or ran_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+            gates.append(
+                _make_gate(
+                    gate_id="mainnet_readiness",
+                    track="track2_funded_mainnet",
+                    title="Mainnet readiness.json freshness & system checks",
+                    category=CATEGORY_SYSTEM_BLOCKER,
+                    severity=SEVERITY_CRIT,
+                    ok=False,
+                    detail="state/mainnet/readiness.json has missing or future ran timestamp",
+                    remediation="Verify host clock and re-run `python -m apex.live.mainnet --check`.",
+                )
+            )
+        else:
+            age_ms = max(0, now_ms - ran_ms)
+            age_h = Decimal(age_ms) / Decimal("3600000")
+            readiness_summary["age_h"] = _dec_str(age_h, 2)
+            ready_fresh = age_ms <= readiness_max_age_ms
+            readiness_summary["fresh"] = ready_fresh
+
+            if isinstance(items_raw, list):
+                for item in items_raw:
+                    if isinstance(item, dict) and isinstance(item.get("key"), str):
+                        ready_items_by_key[item["key"]] = item
+
+            sys_failed: list[str] = []
+            owner_failed: list[str] = []
+            if not isinstance(items_raw, list):
+                sys_failed.append("items_missing")
+            else:
+                for key, item in sorted(ready_items_by_key.items()):
+                    if key in _DEDICATED_READINESS_KEYS:
+                        continue
+                    if item.get("ok") is True:
+                        continue
+                    who = str(item.get("who") or "").lower()
+                    if who == "system" or key in _SYSTEM_READINESS_KEYS:
+                        sys_failed.append(key)
+                    else:
+                        owner_failed.append(key)
+
+            readiness_summary["system_failed_items"] = sys_failed
+            readiness_summary["owner_failed_items"] = owner_failed
+
+            if not ready_fresh:
+                gates.append(
+                    _make_gate(
+                        gate_id="mainnet_readiness",
+                        track="track2_funded_mainnet",
+                        title="Mainnet readiness.json freshness & system checks",
+                        category=CATEGORY_SYSTEM_BLOCKER,
+                        severity=SEVERITY_CRIT,
+                        ok=False,
+                        detail=(
+                            f"state/mainnet/readiness.json is stale ({readiness_summary['age_h']}h > "
+                            f"{_dec_str(Decimal(readiness_max_age_ms) / Decimal('3600000'), 2)}h)"
+                        ),
+                        remediation="Run `python -m apex.live.mainnet --check` to refresh readiness telemetry.",
+                    )
+                )
+            elif sys_failed:
+                gates.append(
+                    _make_gate(
+                        gate_id="mainnet_readiness",
+                        track="track2_funded_mainnet",
+                        title="Mainnet readiness.json freshness & system checks",
+                        category=CATEGORY_SYSTEM_BLOCKER,
+                        severity=SEVERITY_CRIT,
+                        ok=False,
+                        detail=f"Readiness system check(s) failing: {', '.join(sys_failed)}",
+                        remediation="Restore Hyperliquid public API connectivity and re-run mainnet readiness check.",
+                    )
+                )
+            else:
+                gates.append(
+                    _make_gate(
+                        gate_id="mainnet_readiness",
+                        track="track2_funded_mainnet",
+                        title="Mainnet readiness.json freshness & system checks",
+                        category=CATEGORY_SYSTEM_OK,
+                        severity=SEVERITY_OK,
+                        ok=True,
+                        detail=f"Fresh readiness.json ({readiness_summary['age_h']}h old, 0 system failures)",
+                    )
+                )
+
+            if owner_failed:
+                gates.append(
+                    _make_gate(
+                        gate_id="mainnet_account_owner_gates",
+                        track="track2_funded_mainnet",
+                        title="Mainnet account owner readiness items",
+                        category=CATEGORY_OWNER_ACTION,
+                        severity=SEVERITY_WARN,
+                        ok=False,
+                        detail=f"Pending owner readiness item(s): {', '.join(owner_failed)}",
+                        remediation="Complete pending account/approval/funding items in Go Live panel and re-run --check.",
+                    )
+                )
+            else:
+                gates.append(
+                    _make_gate(
+                        gate_id="mainnet_account_owner_gates",
+                        track="track2_funded_mainnet",
+                        title="Mainnet account owner readiness items",
+                        category=CATEGORY_SYSTEM_OK,
+                        severity=SEVERITY_OK,
+                        ok=True,
+                        detail="All account-level owner readiness items green",
+                    )
+                )
+
+    # 5. Dry-run freshness (<= 24h), pass status, non-preview, orders >= 1, cap match
+    dry_data, dry_err = _read_json_strict(dry_run_path)
+    dry_summary: dict[str, Any] = {
+        "present": dry_run_path.is_file(),
+        "valid_json": dry_err is None and isinstance(dry_data, dict),
+        "ran": None,
+        "age_h": None,
+        "ok": False,
+        "preview": None,
+        "orders": None,
+        "failed": None,
+        "cap_usd": None,
+        "cap_matches_config": None,
+    }
+    dry_errors: list[str] = []
+    if dry_err is not None or not isinstance(dry_data, dict):
+        dry_errors.append(f"state/mainnet/dry_run.json {dry_err or 'is not a JSON object'}")
+    else:
+        dry_summary["ran"] = sanitize_text(str(dry_data.get("ran") or ""), max_len=64) or None
+        dry_summary["preview"] = bool(dry_data.get("preview"))
+        dry_summary["orders"] = dry_data["orders"] if type(dry_data.get("orders")) is int else None
+        dry_summary["failed"] = dry_data["failed"] if type(dry_data.get("failed")) is int else None
+
+        ran_ms = _parse_iso_to_ms(dry_data.get("ran"))
+        if ran_ms is None or ran_ms > now_ms + DEFAULT_FUTURE_TOLERANCE_MS:
+            dry_errors.append("dry_run.json missing or future ran timestamp")
+        else:
+            age_ms = max(0, now_ms - ran_ms)
+            age_h = Decimal(age_ms) / Decimal("3600000")
+            dry_summary["age_h"] = _dec_str(age_h, 2)
+            if age_ms > dry_run_max_age_ms:
+                dry_errors.append(
+                    f"dry_run.json stale ({dry_summary['age_h']}h > {_dec_str(Decimal(dry_run_max_age_ms) / Decimal('3600000'), 2)}h)"
+                )
+
+        if dry_data.get("ok") is not True:
+            dry_errors.append("dry_run.json ok is not true")
+        if dry_data.get("preview") is True:
+            dry_errors.append("dry_run.json is preview-only (shares not approved)")
+        if dry_summary["orders"] is None or dry_summary["orders"] < 1:
+            dry_errors.append("dry_run.json recorded zero orders")
+        if dry_summary["failed"] is not None and dry_summary["failed"] > 0:
+            dry_errors.append(f"dry_run.json recorded {dry_summary['failed']} failed order(s)")
+        held_back = dry_data.get("held_back")
+        if isinstance(held_back, list) and held_back:
+            dry_errors.append(f"dry_run.json has {len(held_back)} held-back order(s)")
+
+        raw_dcap = dry_data.get("cap_usd") if dry_data.get("cap_usd") is not None else dry_data.get("equity")
+        dcap_dec = _to_finite_decimal(raw_dcap)
+        dry_summary["cap_usd"] = _dec_str(dcap_dec, 2) if dcap_dec is not None else None
+        if cfg_cap_dec is not None:
+            cap_matches = dcap_dec is not None and abs(dcap_dec - cfg_cap_dec) <= CAP_MATCH_TOL
+            dry_summary["cap_matches_config"] = cap_matches
+            if not cap_matches:
+                dry_errors.append(
+                    f"dry_run cap (${dry_summary['cap_usd']}) does not match config cap (${_dec_str(cfg_cap_dec, 2)})"
+                )
+
+    dry_ok = len(dry_errors) == 0
+    dry_summary["ok"] = dry_ok
+    gates.append(
+        _make_gate(
+            gate_id="mainnet_dry_run",
+            track="track2_funded_mainnet",
+            title="Mainnet dry_run.json fresh (<=24h) & passed",
+            category=CATEGORY_SYSTEM_OK if dry_ok else CATEGORY_SYSTEM_BLOCKER,
+            severity=SEVERITY_OK if dry_ok else SEVERITY_CRIT,
+            ok=dry_ok,
+            detail=(
+                f"Dry run passed {dry_summary['age_h']}h ago ({dry_summary['orders']} orders at ${dry_summary['cap_usd']} cap)"
+                if dry_ok
+                else f"Dry run check failed: {'; '.join(dry_errors)}"
+            ),
+            remediation="" if dry_ok else "Run `python -m apex.live.mainnet --dry-run` with approved shares at current cap_usd.",
+        )
+    )
+
+    # 6. Testnet soak health (direct testnet_status.json + readiness testnet item, fail-closed)
+    tn_file_ok, tn_file_detail, tn_summary = _evaluate_testnet_soak_files(root, runner_name, now_ms, testnet_max_age_ms)
+    tn_ready_item = ready_items_by_key.get("testnet") if ready_fresh else None
+    tn_ready_ok = (tn_ready_item.get("ok") is True) if isinstance(tn_ready_item, dict) else None
+
+    if tn_file_ok is not None and tn_ready_ok is not None:
+        testnet_ok = tn_file_ok and tn_ready_ok
+        testnet_detail = (
+            tn_file_detail
+            if testnet_ok
+            else (
+                tn_file_detail
+                if not tn_file_ok
+                else f"readiness.json testnet item failed: {sanitize_text(str(tn_ready_item.get('detail') or ''))}"
+            )
+        )
+        tn_summary["source"] = "testnet_files+readiness"
+    elif tn_file_ok is not None:
+        testnet_ok = tn_file_ok
+        testnet_detail = tn_file_detail
+    elif tn_ready_ok is not None:
+        testnet_ok = tn_ready_ok
+        tn_summary["source"] = "readiness_json"
+        testnet_detail = (
+            f"readiness.json testnet healthy: {sanitize_text(str(tn_ready_item.get('detail') or 'ok'))}"
+            if testnet_ok
+            else f"readiness.json testnet unhealthy: {sanitize_text(str(tn_ready_item.get('detail') or 'failed'))}"
+        )
+    else:
+        testnet_ok = False
+        testnet_detail = "Missing fresh testnet soak telemetry (no testnet_status.json and no fresh readiness testnet item)"
+
+    tn_summary["ok"] = testnet_ok
+    gates.append(
+        _make_gate(
+            gate_id="mainnet_testnet_soak",
+            track="track2_funded_mainnet",
+            title="Testnet soak healthy",
+            category=CATEGORY_SYSTEM_OK if testnet_ok else CATEGORY_SYSTEM_BLOCKER,
+            severity=SEVERITY_OK if testnet_ok else SEVERITY_CRIT,
+            ok=testnet_ok,
+            detail=testnet_detail,
+            remediation="" if testnet_ok else "Ensure testnet runner completes clean hourly passes with 0 non-thin failed orders in 24h.",
+        )
+    )
+
+    # 7. Clock health freshness & skew (direct state/fund/health.json + readiness clock item, fail-closed)
+    clk_file_ok, clk_file_detail, clk_summary = _evaluate_clock_file(health_path, now_ms, clock_max_age_ms)
+    clk_ready_item = ready_items_by_key.get("clock") if ready_fresh else None
+    clk_ready_ok = (clk_ready_item.get("ok") is True) if isinstance(clk_ready_item, dict) else None
+
+    if clk_file_ok is not None and clk_ready_ok is not None:
+        clock_ok = clk_file_ok and clk_ready_ok
+        clock_detail = (
+            clk_file_detail
+            if clock_ok
+            else (
+                clk_file_detail
+                if not clk_file_ok
+                else f"readiness.json clock item failed: {sanitize_text(str(clk_ready_item.get('detail') or ''))}"
+            )
+        )
+        clk_summary["source"] = "health_json+readiness"
+    elif clk_file_ok is not None:
+        clock_ok = clk_file_ok
+        clock_detail = clk_file_detail
+    elif clk_ready_ok is not None:
+        clock_ok = clk_ready_ok
+        clk_summary["source"] = "readiness_json"
+        clock_detail = (
+            f"readiness.json clock healthy: {sanitize_text(str(clk_ready_item.get('detail') or 'ok'))}"
+            if clock_ok
+            else f"readiness.json clock failed: {sanitize_text(str(clk_ready_item.get('detail') or 'skew/stale'))}"
+        )
+    else:
+        clock_ok = False
+        clock_detail = "Missing fresh PC clock telemetry (no state/fund/health.json clock and no fresh readiness clock item)"
+
+    clk_summary["ok"] = clock_ok
+    gates.append(
+        _make_gate(
+            gate_id="mainnet_clock_health",
+            track="track2_funded_mainnet",
+            title="Host clock sync freshness & skew",
+            category=CATEGORY_SYSTEM_OK if clock_ok else CATEGORY_SYSTEM_BLOCKER,
+            severity=SEVERITY_OK if clock_ok else SEVERITY_CRIT,
+            ok=clock_ok,
+            detail=clock_detail,
+            remediation="" if clock_ok else "Sync host time with NTP/Windows Time and refresh clock measurement.",
+        )
+    )
+
+    # 8. state/mainnet/run.ps1 existence & placeholder check (booleans only, NEVER reading key material)
+    launcher_status = _check_launcher_ps1_booleans(launcher_path)
+    if not launcher_status["exists"]:
+        launcher_detail = "state/mainnet/run.ps1 not found"
+    elif launcher_status["has_placeholder"]:
+        launcher_detail = "state/mainnet/run.ps1 still contains placeholder text"
+    elif not launcher_status["configured"]:
+        launcher_detail = "state/mainnet/run.ps1 missing required non-placeholder environment assignments"
+    else:
+        launcher_detail = "state/mainnet/run.ps1 present with non-placeholder assignments"
+    gates.append(
+        _make_gate(
+            gate_id="mainnet_launcher_ps1",
+            track="track2_funded_mainnet",
+            title="Mainnet launcher state/mainnet/run.ps1 configured",
+            category=CATEGORY_SYSTEM_OK if launcher_status["configured"] else CATEGORY_OWNER_ACTION,
+            severity=SEVERITY_OK if launcher_status["configured"] else SEVERITY_WARN,
+            ok=launcher_status["configured"],
+            detail=launcher_detail,
+            remediation=(
+                ""
+                if launcher_status["configured"]
+                else "Copy scripts/mainnet_run.ps1.template to state/mainnet/run.ps1 and fill in owner address + API wallet key."
+            ),
+        )
+    )
+
+    # 9. state/mainnet/ARMED presence (boolean only)
+    armed_present = armed_path.is_file()
+    gates.append(
+        _make_gate(
+            gate_id="mainnet_armed",
+            track="track2_funded_mainnet",
+            title="Mainnet explicitly ARMED by owner",
+            category=CATEGORY_SYSTEM_OK if armed_present else CATEGORY_OWNER_ACTION,
+            severity=SEVERITY_OK if armed_present else SEVERITY_WARN,
+            ok=armed_present,
+            detail=(
+                "state/mainnet/ARMED present"
+                if armed_present
+                else "state/mainnet/ARMED absent (mainnet ships disarmed)"
+            ),
+            remediation="" if armed_present else "Owner explicitly arms last (`ARM MAINNET $<cap>`) once all other gates are green.",
+        )
+    )
+
+    return {
+        "track": "track2_funded_mainnet",
+        "verdict": _verdict_from_gates(gates),
+        "flags": {
+            "armed_present": armed_present,
+            "halt_present": halt_present,
+            "flatten_present": flatten_present,
+            "risk_tripped": risk_tripped,
+        },
+        "config": config_summary,
+        "readiness": readiness_summary,
+        "dry_run": dry_summary,
+        "testnet_soak": tn_summary,
+        "clock_health": clk_summary,
+        "launcher_ps1": launcher_status,
+        "oms_switches": oms_audit,
+        "gates": gates,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Combined Dual-Track Snapshot Builder & Tamper-Evident Verifier
+# ---------------------------------------------------------------------------
+
+def build_tuesday_golive_snapshot(
+    repo_root: Path | str,
+    now_ms: int,
+    *,
+    keeper_max_age_ms: int = DEFAULT_KEEPER_MAX_AGE_MS,
+    readiness_max_age_ms: int = DEFAULT_READINESS_MAX_AGE_MS,
+    dry_run_max_age_ms: int = DEFAULT_DRY_RUN_MAX_AGE_MS,
+    testnet_max_age_ms: int = DEFAULT_TESTNET_MAX_AGE_MS,
+    clock_max_age_ms: int = DEFAULT_CLOCK_MAX_AGE_MS,
+) -> dict[str, Any]:
+    """Build canonical dual-track Tuesday Go-Live preflight snapshot sealed with SHA-256."""
+    now_ms = _validate_clock(now_ms, "now_ms")
+    track1 = evaluate_mev_track(repo_root, now_ms=now_ms, keeper_max_age_ms=keeper_max_age_ms)
+    track2 = evaluate_live_account_track(
+        repo_root,
+        now_ms=now_ms,
+        readiness_max_age_ms=readiness_max_age_ms,
+        dry_run_max_age_ms=dry_run_max_age_ms,
+        testnet_max_age_ms=testnet_max_age_ms,
+        clock_max_age_ms=clock_max_age_ms,
+    )
+
+    all_gates = list(track1["gates"]) + list(track2["gates"])
+    system_blockers = [g for g in all_gates if g["category"] == CATEGORY_SYSTEM_BLOCKER]
+    owner_checklist = [g for g in all_gates if g["category"] == CATEGORY_OWNER_ACTION]
+    ok_count = sum(1 for g in all_gates if g["category"] == CATEGORY_SYSTEM_OK)
+    warn_count = sum(1 for g in all_gates if g["severity"] == SEVERITY_WARN)
+    total_gates = len(all_gates)
+    readiness_pct = (
+        (Decimal(ok_count) * Decimal("100") / Decimal(total_gates)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if total_gates > 0
+        else Decimal("0.00")
+    )
+
+    overall_verdict = _verdict_from_gates(all_gates)
+    payload: dict[str, Any] = {
+        "schema": SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "three_plane_isolated": THREE_PLANE_ISOLATED,
+        "now_ms": now_ms,
+        "now_utc": _ms_to_iso_utc(now_ms),
+        "overall_verdict": overall_verdict,
+        "summary": {
+            "overall_verdict": overall_verdict,
+            "track1_verdict": track1["verdict"],
+            "track2_verdict": track2["verdict"],
+            "total_gates": total_gates,
+            "system_ok_count": ok_count,
+            "system_blocker_count": len(system_blockers),
+            "owner_action_count": len(owner_checklist),
+            "warn_count": warn_count,
+            "readiness_pct": _dec_str(readiness_pct, 2),
+        },
+        "track1_flashloan_mev": track1,
+        "track2_funded_mainnet": track2,
+        "system_blockers": system_blockers,
+        "owner_checklist": owner_checklist,
+    }
+    canonical = _canonical_json(payload)
+    digest = hashlib.sha256(canonical).hexdigest()
+    result = json.loads(canonical.decode("ascii"))
+    result["content_sha256"] = digest
+    return result
+
+
+def _check_snapshot_json(value: object) -> None:
+    if type(value) is dict:
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError("non-string JSON key")
+            if _ETH_ADDR_ANY_RE.search(k):
+                raise ValueError("unmasked address in key")
+            _check_snapshot_json(v)
+    elif type(value) is list:
+        for item in value:
+            _check_snapshot_json(item)
+    elif type(value) is str:
+        if _ETH_ADDR_ANY_RE.search(value):
+            raise ValueError("snapshot contains unmasked 0x address")
+        for pat in _SECRET_LEAK_RES:
+            if pat.search(value):
+                raise ValueError("snapshot contains forbidden secret literal")
+    elif value is not None and type(value) not in (bool, int):
+        raise ValueError(f"non-canonical JSON primitive type: {type(value).__name__}")
+
+
+def verify_tuesday_golive_snapshot(snapshot: Mapping[str, Any]) -> bool:
+    """Verify schema, Lane A safety flags, zero secret/address leaks, verdict consistency, and SHA-256."""
+    try:
+        if not isinstance(snapshot, Mapping):
+            return False
+        if set(snapshot.keys()) != _SNAPSHOT_FIELDS:
+            return False
+        payload = dict(snapshot)
+        claimed = payload.pop("content_sha256")
+        if not isinstance(claimed, str) or not _SHA256_HEX_RE.fullmatch(claimed):
+            return False
+        if (
+            payload["schema"] != SCHEMA
+            or payload["paper_shadow_only"] is not True
+            or payload["live_order_capable"] is not False
+            or payload["three_plane_isolated"] is not True
+        ):
+            return False
+        _validate_clock(payload["now_ms"], "now_ms")
+        verdict = payload["overall_verdict"]
+        if verdict not in VALID_VERDICTS:
+            return False
+
+        blockers = payload["system_blockers"]
+        owners = payload["owner_checklist"]
+        if type(blockers) is not list or type(owners) is not list:
+            return False
+        expected_verdict = (
+            VERDICT_BLOCKED_SYSTEM_FAULTS
+            if blockers
+            else VERDICT_HOLD_OWNER_GATES
+            if owners
+            else VERDICT_GO
+        )
+        if verdict != expected_verdict:
+            return False
+
+        _check_snapshot_json(payload)
+        recomputed = hashlib.sha256(_canonical_json(payload)).hexdigest()
+        return hmac.compare_digest(claimed, recomputed)
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Offline Sample Builder & Atomic Snapshot Writer
+# ---------------------------------------------------------------------------
+
+def _write_snapshot_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            tmp_path = Path(stream.name)
+            stream.write(_canonical_json(payload) + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def build_offline_sample_snapshot(*, now_ms: int = OFFLINE_SAMPLE_NOW_MS) -> dict[str, Any]:
+    """Build a deterministic self-contained offline sample snapshot (HOLD_OWNER_GATES)."""
+    now_ms = _validate_clock(now_ms, "now_ms")
+    now_iso = _ms_to_iso_utc(now_ms)
+    recent_iso = _ms_to_iso_utc(max(0, now_ms - 300_000))
+
+    with TemporaryDirectory(prefix="apex_tuesday_sample_") as tmp_dir:
+        root = Path(tmp_dir)
+        # Track 1 fixture: sealed contract + matching bytecode + fresh keeper, owner .env disarmed
+        sol_rel = "contracts/ApexAtomicFlashExecutor.sol"
+        sol_text = "// SPDX-License-Identifier: MIT\npragma solidity 0.8.39;\ncontract ApexAtomicFlashExecutor {}\n"
+        pkg_rel = "mev_bot/package.json"
+        pkg_text = json.dumps({"name": "apex-mev-kit", "dependencies": {"ethers": "6.16.0"}}, indent=2) + "\n"
+        for rel, content in ((sol_rel, sol_text), (pkg_rel, pkg_text)):
+            fp = root / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+
+        sample_bytecode = "0x6080604052"
+        bc_sha = hashlib.sha256(sample_bytecode.encode("utf-8")).hexdigest()
+        lock_doc = {
+            "schema": LAUNCH_LOCK_SCHEMA,
+            "owner": "Phantom-X-007",
+            "sealedAtUtc": "2026-11-26T03:21:55.915Z",
+            "lockedFileCount": 2,
+            "expectedBytecodeSha256": bc_sha,
+            "files": {
+                sol_rel: hashlib.sha256(sol_text.encode("utf-8")).hexdigest(),
+                pkg_rel: hashlib.sha256(pkg_text.encode("utf-8")).hexdigest(),
+            },
+        }
+        (root / "mev_bot" / "launch_lock.json").write_text(json.dumps(lock_doc, indent=2), encoding="utf-8")
+
+        art_path = root / "mev_bot" / "artifacts" / "ApexAtomicFlashExecutor.json"
+        art_path.parent.mkdir(parents=True, exist_ok=True)
+        art_path.write_text(
+            json.dumps({
+                "contractName": "ApexAtomicFlashExecutor",
+                "compilerVersion": "0.8.39+commit.sample",
+                "bytecodeSha256": bc_sha,
+                "deployedBytecodeBytes": 4096,
+                "bytecode": sample_bytecode,
+            }),
+            encoding="utf-8",
+        )
+
+        keeper_path = root / "state" / "paper" / "mev_bot" / "keeper_status.json"
+        keeper_path.parent.mkdir(parents=True, exist_ok=True)
+        keeper_path.write_text(
+            json.dumps({
+                "asOfUtc": recent_iso,
+                "mode": "dry_run",
+                "executor": "0x1111111111111111111111111111111111111111",
+                "virtualExecutor": True,
+                "armed": False,
+                "breaker": {"tripped": False},
+                "lastBlock": 12345678,
+                "scans": 42,
+                "pools": [{"label": "HYPE/USDC"}],
+                "dailyGasHype": "0.0",
+                "totals": {"wouldCaptureUsd": "12.50"},
+            }),
+            encoding="utf-8",
+        )
+
+        # Track 2 fixture: all system checks green, protected OMS switches OFF & disarmed (owner gates)
+        oms_path = root / "apex" / "live" / "oms_switches.py"
+        oms_path.parent.mkdir(parents=True, exist_ok=True)
+        oms_path.write_text(
+            "\n".join(f"{name} = False" for name in ALL_OMS_SWITCHES) + "\n",
+            encoding="utf-8",
+        )
+
+        mainnet_dir = root / "state" / "mainnet"
+        mainnet_dir.mkdir(parents=True, exist_ok=True)
+        (mainnet_dir / "config.json").write_text(
+            json.dumps({
+                "cap_usd": 5000,
+                "max_dd": 0.10,
+                "max_day": 0.03,
+                "runner": "stack_combo",
+                "exch_stops": True,
+                "address": "0x2222222222222222222222222222222222222222",
+                "agent_address": "0x3333333333333333333333333333333333333333",
+            }),
+            encoding="utf-8",
+        )
+        (mainnet_dir / "readiness.json").write_text(
+            json.dumps({
+                "ran": recent_iso,
+                "ready": False,
+                "cap_usd": 5000,
+                "items": [
+                    {"key": "account", "ok": True, "who": "system", "detail": "equity $5,000.00"},
+                    {"key": "mode", "ok": True, "who": "owner", "detail": "unifiedAccount"},
+                    {"key": "agent_approved", "ok": True, "who": "owner", "detail": "approved"},
+                    {"key": "funds", "ok": True, "who": "owner", "detail": "$5,000.00"},
+                    {"key": "within_cap", "ok": True, "who": "owner", "detail": "within cap"},
+                    {"key": "flat_start", "ok": True, "who": "owner", "detail": "flat"},
+                    {"key": "approved", "ok": True, "who": "owner", "detail": "approved"},
+                    {"key": "testnet", "ok": True, "who": "system", "detail": "ran 0.2 h ago, no failed orders in 24 h"},
+                    {"key": "clock", "ok": True, "who": "owner", "detail": "PC clock: +0.2 s"},
+                    {"key": "armed", "ok": False, "who": "owner", "detail": "disarmed"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        (mainnet_dir / "dry_run.json").write_text(
+            json.dumps({
+                "ran": recent_iso,
+                "ok": True,
+                "preview": False,
+                "cap_usd": 5000,
+                "orders": 12,
+                "failed": 0,
+                "held_back": [],
+            }),
+            encoding="utf-8",
+        )
+        health_path = root / "state" / "fund" / "health.json"
+        health_path.parent.mkdir(parents=True, exist_ok=True)
+        health_path.write_text(
+            json.dumps({"clock": {"skew_s": "0.2", "prev_skew_s": "0.1", "at": now_iso}}),
+            encoding="utf-8",
+        )
+
+        snap = build_tuesday_golive_snapshot(root, now_ms=now_ms)
+        if not verify_tuesday_golive_snapshot(snap):
+            raise RuntimeError("offline sample snapshot failed self-verification")
+        return snap
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m apex.tuesday_golive_preflight",
+        description="Unified Dual-Track Tuesday Go-Live Mission-Control Preflight & Readiness Certifier (Lane A).",
+    )
+    parser.add_argument("--root", type=Path, default=Path("."), help="Repository root directory to audit.")
+    parser.add_argument("--out", type=Path, default=None, help="Atomic JSON output path.")
+    parser.add_argument(
+        "--offline-sample",
+        action="store_true",
+        help="Generate a deterministic offline sample preflight snapshot instead of scanning --root.",
+    )
+    parser.add_argument(
+        "--now-ms",
+        type=int,
+        default=None,
+        help="Explicit UTC timestamp in epoch milliseconds (defaults to current UTC time for --root, fixed constant for --offline-sample).",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print canonical snapshot JSON to stdout.")
+    args = parser.parse_args(argv)
+
+    if args.offline_sample:
+        now_ms = OFFLINE_SAMPLE_NOW_MS if args.now_ms is None else args.now_ms
+        snapshot = build_offline_sample_snapshot(now_ms=now_ms)
+    else:
+        now_ms = (
+            int((datetime.now(timezone.utc) - _EPOCH_UTC) // timedelta(milliseconds=1))
+            if args.now_ms is None
+            else args.now_ms
+        )
+        snapshot = build_tuesday_golive_snapshot(args.root, now_ms=now_ms)
+
+    if args.out is not None:
+        _write_snapshot_atomic(args.out, snapshot)
+
+    if args.as_json or args.out is None:
+        print(_canonical_json(snapshot).decode("ascii"))
+    else:
+        s = snapshot["summary"]
+        print(
+            f"[TUESDAY_GOLIVE] verdict={s['overall_verdict']} "
+            f"track1={s['track1_verdict']} track2={s['track2_verdict']} "
+            f"ok={s['system_ok_count']}/{s['total_gates']} "
+            f"blockers={s['system_blocker_count']} owner_gates={s['owner_action_count']} "
+            f"sha256={snapshot['content_sha256'][:16]}..."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
