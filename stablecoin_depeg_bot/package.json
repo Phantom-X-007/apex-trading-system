@@ -1,0 +1,16 @@
+{
+  "name": "apex-stablecoin-depeg-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "APEX Wave 19-B standalone multi-chain stablecoin depeg, exact BigInt Curve StableSwap-NG invariant & Protocol PSM atomic flash-swap scanner. Strictly disarmed (STABLE_DEPEG_LIVE_ARMED=0), read-only RPC allowlist, zero npm dependencies.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:depeg": "node depeg_runner.mjs --poll-ms 3000",
+    "watch:depeg:once": "node depeg_runner.mjs --once",
+    "sample": "node depeg_runner.mjs --sample",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}

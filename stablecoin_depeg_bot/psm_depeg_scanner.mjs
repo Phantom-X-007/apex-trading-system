@@ -1,0 +1,1586 @@
+/**
+ * Multi-Chain Protocol PSM & 1bp CLMM / Curve StableSwap-NG Depeg Arb Scanner (Wave 19-B, Pure Lane A).
+ *
+ * Scans stablecoin venues across 6 chains:
+ *   - Ethereum  (chainId 1):     USDC, USDT, USDS, DAI, crvUSD, USDe, GHO, BOLD
+ *   - HyperEVM  (chainId 999):   USDC, USDT0, feUSD, USDH
+ *   - Avalanche (chainId 43114): USDC, USDt, AUSD
+ *   - X Layer   (chainId 196):   USDC, USDT
+ *   - Base      (chainId 8453):  USDC, USDbC, crvUSD
+ *   - Plasma    (chainId 9745):  USDT0, USDe
+ *
+ * Evaluates 3 zero-capital (0bp flash loan via Morpho / UniV4 / Balancer / V3 flash-swap) components:
+ *   1. Curve StableSwap-NG <-> UniV3/V4 1bp CLMM Pool Arb (`CURVE_CLMM_ARB`):
+ *      Captures quiet-day 1.5-8 bp micro-depegs at $50k-$2M optimal concave flash size.
+ *   2. Protocol PSM <-> DEX Depeg Arb (`PSM_DEX_ARB`):
+ *      Sky LitePSM, Aave GHO GSM, Bucket/Felix PSM with strict `tin`/`tout` fee + liquidity/mint cap enforcement.
+ *   3. Depeg Stress Classifier & Hard Circuit Breaker:
+ *      Tags "QUIET_MICRO_ARB" | "MODERATE_DISLOCATION" | "DEPEG_PANIC_ALERT" | "BROKEN_PEG_BLOCKED".
+ *      Fails closed when depeg exceeds `hardDepegCircuitBreakerBp` (default > 1000 bp / > 10%) where collateral
+ *      backing may be impaired.
+ *
+ * ZERO floating-point money math: 100% exact BigInt throughout.
+ */
+import {
+  A_PRECISION,
+  BPS,
+  FEE_DENOMINATOR,
+  FN_BALANCE_OF,
+  FN_CURVE_A_PRECISE,
+  FN_CURVE_FEE,
+  FN_CURVE_GET_BALANCES,
+  FN_CURVE_OFFPEG_FEE_MULT,
+  FN_CURVE_STORED_RATES,
+  FN_FEE,
+  FN_GSM_AVAILABLE_UNDERLYING,
+  FN_GSM_EXPOSURE_CAP,
+  FN_GSM_IS_FROZEN,
+  FN_GSM_IS_SEIZED,
+  FN_LIQUIDITY,
+  FN_PSM_TIN,
+  FN_PSM_TOUT,
+  FN_SLOT0,
+  Q192,
+  Q96,
+  SafetyError,
+  USD_MICRO,
+  WAD,
+  absBig,
+  callMany,
+  ceilDiv,
+  computeEip1559GasCostUsdMicro,
+  errText,
+  formatScaled,
+  freshnessSkip,
+  getEip1559FeeWei,
+  isqrt,
+  maxBig,
+  minBig,
+  parseDecimalToScaled,
+  reqAddress,
+  reqBig,
+  reqBool,
+  reqBps,
+  reqId,
+  reqInt,
+  reqPos,
+  scaleTokenAmount,
+} from "./rpc_safety.mjs";
+import {
+  ampFromA,
+  computeD,
+  findOptimalFlashSize,
+  getDyDetailed,
+  getSpotPriceWad,
+} from "./stableswap_math.mjs";
+
+export const CLMM_FEE_DENOMINATOR = 1_000_000n; // UniV3/V4 fee pips (100n = 1 bp)
+const WAD_TO_USD_MICRO = 10n ** 12n; // 1e18 / 1e6
+
+export const FLASH_LOAN_SOURCES = Object.freeze([
+  "MORPHO_BLUE_0BP",
+  "UNIV4_SINGLETON_0BP",
+  "BALANCER_VAULT_0BP",
+  "UNIV3_FLASH_SWAP",
+]);
+
+export const DEPEG_REGIMES = Object.freeze({
+  QUIET_MICRO_ARB: "QUIET_MICRO_ARB",
+  MODERATE_DISLOCATION: "MODERATE_DISLOCATION",
+  DEPEG_PANIC_ALERT: "DEPEG_PANIC_ALERT",
+  BROKEN_PEG_BLOCKED: "BROKEN_PEG_BLOCKED",
+});
+
+export const DEFAULT_STRESS_THRESHOLDS = Object.freeze({
+  moderateDislocationBp: 15n,       // >= 15 bp -> MODERATE_DISLOCATION
+  depegPanicBp: 100n,               // >= 100 bp (1%) -> DEPEG_PANIC_ALERT
+  hardDepegCircuitBreakerBp: 1000n, // > 1000 bp (10%) -> BROKEN_PEG_BLOCKED (fail-closed!)
+});
+
+export const SUPPORTED_CHAINS = Object.freeze({
+  ethereum: Object.freeze({
+    chainId: 1,
+    chainName: "ethereum",
+    nativeSymbol: "ETH",
+    stablecoins: Object.freeze(["USDC", "USDT", "USDS", "DAI", "crvUSD", "USDe", "GHO", "BOLD"]),
+    flashLoanSource: "MORPHO_BLUE_0BP",
+    defaultGasUnits: 320_000n,
+    defaultBaseFeeWei: 15_000_000_000n, // 15 gwei
+    defaultPriorityFeeWei: 1_000_000_000n, // 1 gwei
+    defaultNativeUsdMicro: 3_200n * USD_MICRO,
+  }),
+  hyperevm: Object.freeze({
+    chainId: 999,
+    chainName: "hyperevm",
+    nativeSymbol: "HYPE",
+    stablecoins: Object.freeze(["USDC", "USDT0", "feUSD", "USDH"]),
+    flashLoanSource: "UNIV4_SINGLETON_0BP",
+    defaultGasUnits: 350_000n,
+    defaultBaseFeeWei: 200_000_000n, // 0.2 gwei
+    defaultPriorityFeeWei: 50_000_000n,
+    defaultNativeUsdMicro: 28n * USD_MICRO,
+  }),
+  avalanche: Object.freeze({
+    chainId: 43114,
+    chainName: "avalanche",
+    nativeSymbol: "AVAX",
+    stablecoins: Object.freeze(["USDC", "USDt", "AUSD"]),
+    flashLoanSource: "BALANCER_VAULT_0BP",
+    defaultGasUnits: 340_000n,
+    defaultBaseFeeWei: 25_000_000_000n, // 25 nAVAX
+    defaultPriorityFeeWei: 1_000_000_000n,
+    defaultNativeUsdMicro: 36n * USD_MICRO,
+  }),
+  xlayer: Object.freeze({
+    chainId: 196,
+    chainName: "xlayer",
+    nativeSymbol: "OKB",
+    stablecoins: Object.freeze(["USDC", "USDT"]),
+    flashLoanSource: "UNIV3_FLASH_SWAP",
+    defaultGasUnits: 300_000n,
+    defaultBaseFeeWei: 1_500_000_000n, // 1.5 gwei
+    defaultPriorityFeeWei: 100_000_000n,
+    defaultNativeUsdMicro: 52n * USD_MICRO,
+  }),
+  base: Object.freeze({
+    chainId: 8453,
+    chainName: "base",
+    nativeSymbol: "ETH",
+    stablecoins: Object.freeze(["USDC", "USDbC", "crvUSD"]),
+    flashLoanSource: "MORPHO_BLUE_0BP",
+    defaultGasUnits: 330_000n,
+    defaultBaseFeeWei: 40_000_000n, // 0.04 gwei
+    defaultPriorityFeeWei: 10_000_000n,
+    defaultNativeUsdMicro: 3_200n * USD_MICRO,
+  }),
+  plasma: Object.freeze({
+    chainId: 9745,
+    chainName: "plasma",
+    nativeSymbol: "XPL",
+    stablecoins: Object.freeze(["USDT0", "USDe"]),
+    flashLoanSource: "UNIV4_SINGLETON_0BP",
+    defaultGasUnits: 300_000n,
+    defaultBaseFeeWei: 100_000_000n,
+    defaultPriorityFeeWei: 20_000_000n,
+    defaultNativeUsdMicro: 2n * USD_MICRO,
+  }),
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1. Exact BigInt CLMM 1bp Swap Math, PSM Fee Math & Depeg Stress Classifier
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * Exact BigInt UniV3/V4 spot price (token0 priced in token1, scaled to 1e18 WAD) from sqrtPriceX96.
+ * price0In1Wad = (sqrtPriceX96^2 * 10^(18 + dec0 - dec1)) / 2^192
+ */
+export function clmmSpotPriceFromSqrtX96(sqrtPriceX96, decimals0 = 6, decimals1 = 6) {
+  reqPos("sqrtPriceX96", sqrtPriceX96, (1n << 160n) - 1n);
+  reqInt("decimals0", decimals0, { min: 0, max: 36 });
+  reqInt("decimals1", decimals1, { min: 0, max: 36 });
+  const sq = sqrtPriceX96 * sqrtPriceX96;
+  const shift = 18 + decimals0 - decimals1;
+  if (shift >= 0) {
+    return (sq * 10n ** BigInt(shift)) / Q192;
+  }
+  return sq / (Q192 * 10n ** BigInt(-shift));
+}
+
+/**
+ * Exact BigInt single-active-band UniV3/V4 CLMM swap output (normalized 1e18 WAD units).
+ *
+ * Uses exact virtual reserves derived from active in-range liquidity L and spot price P = price0In1Wad:
+ *   sqrtP = isqrt(P * WAD)      (1e18 WAD)
+ *   x_v   = (L * WAD) / sqrtP   (virtual token0 reserve)
+ *   y_v   = (L * sqrtP) / WAD   (virtual token1 reserve)
+ *   For token0 -> token1 (zeroForOne=true):  dy = (y_v * dx_eff) / (x_v + dx_eff)
+ *   For token1 -> token0 (zeroForOne=false): dx = (x_v * dy_eff) / (y_v + dy_eff)
+ * where dx_eff = dx * (1_000_000 - feePips) / 1_000_000 (feePips = 100n for 1bp CLMM pools).
+ */
+export function clmmSwapOutWad({
+  amountInWad,
+  price0In1Wad,
+  activeLiquidityWad,
+  feePips = 100n,
+  zeroForOne = true,
+}) {
+  reqBig("amountInWad", amountInWad);
+  reqPos("price0In1Wad", price0In1Wad);
+  reqPos("activeLiquidityWad", activeLiquidityWad);
+  reqBig("feePips", feePips, { min: 0n, max: CLMM_FEE_DENOMINATOR - 1n });
+  reqBool("zeroForOne", zeroForOne);
+
+  if (amountInWad === 0n) return 0n;
+  const effIn = (amountInWad * (CLMM_FEE_DENOMINATOR - feePips)) / CLMM_FEE_DENOMINATOR;
+  if (effIn === 0n) return 0n;
+
+  const sqrtPWad = isqrt(price0In1Wad * WAD);
+  if (sqrtPWad <= 0n) throw new SafetyError("INVALID_INPUT", "sqrtPrice derived as zero");
+
+  const xVirtual = (activeLiquidityWad * WAD) / sqrtPWad;
+  const yVirtual = (activeLiquidityWad * sqrtPWad) / WAD;
+  if (xVirtual <= 0n || yVirtual <= 0n) throw new SafetyError("INVALID_INPUT", "CLMM virtual reserve underflow");
+
+  if (zeroForOne) {
+    return (yVirtual * effIn) / (xVirtual + effIn);
+  }
+  return (xVirtual * effIn) / (yVirtual + effIn);
+}
+
+/** Compute exact BigInt deviation from $1.000000 peg in basis points (1e4 = 100%). */
+export function computeDepegBp(priceWad) {
+  reqPos("priceWad", priceWad);
+  return (absBig(priceWad - WAD) * BPS) / WAD;
+}
+
+/**
+ * Exact BigInt Depeg Stress Classifier with fail-closed hard circuit breaker.
+ *
+ * Regimes:
+ *   - "QUIET_MICRO_ARB":      depegBp < moderateDislocationBp (default < 15 bp)
+ *   - "MODERATE_DISLOCATION": moderateDislocationBp <= depegBp < depegPanicBp (default 15..99 bp)
+ *   - "DEPEG_PANIC_ALERT":    depegPanicBp <= depegBp <= hardDepegCircuitBreakerBp (default 100..1000 bp)
+ *   - "BROKEN_PEG_BLOCKED":   depegBp > hardDepegCircuitBreakerBp (default > 1000 bp / > 10% -> FAIL CLOSED!)
+ */
+export function classifyDepegStress(depegBp, thresholds = {}) {
+  reqBig("depegBp", depegBp);
+  const moderateDislocationBp = thresholds.moderateDislocationBp ?? DEFAULT_STRESS_THRESHOLDS.moderateDislocationBp;
+  const depegPanicBp = thresholds.depegPanicBp ?? DEFAULT_STRESS_THRESHOLDS.depegPanicBp;
+  const hardDepegCircuitBreakerBp = thresholds.hardDepegCircuitBreakerBp ?? DEFAULT_STRESS_THRESHOLDS.hardDepegCircuitBreakerBp;
+
+  reqBig("moderateDislocationBp", moderateDislocationBp, { min: 1n, max: BPS });
+  reqBig("depegPanicBp", depegPanicBp, { min: moderateDislocationBp, max: BPS });
+  reqBig("hardDepegCircuitBreakerBp", hardDepegCircuitBreakerBp, { min: depegPanicBp, max: BPS });
+
+  if (depegBp > hardDepegCircuitBreakerBp) {
+    return {
+      regime: DEPEG_REGIMES.BROKEN_PEG_BLOCKED,
+      depegBp,
+      blocked: true,
+      severity: "CRITICAL",
+      reason: `depeg ${depegBp}bp exceeds hard circuit breaker ${hardDepegCircuitBreakerBp}bp (possible insolvent/unbacked collateral)`,
+    };
+  }
+  if (depegBp >= depegPanicBp) {
+    return {
+      regime: DEPEG_REGIMES.DEPEG_PANIC_ALERT,
+      depegBp,
+      blocked: false,
+      severity: "HIGH",
+      reason: `depeg ${depegBp}bp in panic alert band [${depegPanicBp}bp, ${hardDepegCircuitBreakerBp}bp]`,
+    };
+  }
+  if (depegBp >= moderateDislocationBp) {
+    return {
+      regime: DEPEG_REGIMES.MODERATE_DISLOCATION,
+      depegBp,
+      blocked: false,
+      severity: "MEDIUM",
+      reason: `depeg ${depegBp}bp in moderate dislocation band [${moderateDislocationBp}bp, ${depegPanicBp}bp)`,
+    };
+  }
+  return {
+    regime: DEPEG_REGIMES.QUIET_MICRO_ARB,
+    depegBp,
+    blocked: false,
+    severity: "LOW",
+    reason: `quiet-day micro-depeg ${depegBp}bp (< ${moderateDislocationBp}bp)`,
+  };
+}
+
+/**
+ * Exact BigInt Protocol PSM swap calculation (1:1 par minus tin or tout fee in bps).
+ *   - direction === "MINT_STABLE" (sell reserve gem -> mint protocol stablecoin): fee = tinBps
+ *   - direction === "REDEEM_GEM"  (sell protocol stablecoin -> redeem reserve gem): fee = toutBps
+ */
+export function computePsmOutWad({ amountInWad, feeBps }) {
+  reqBig("amountInWad", amountInWad);
+  reqBps("feeBps", feeBps);
+  const feeWad = ceilDiv(amountInWad * feeBps, BPS);
+  const amountOutWad = amountInWad > feeWad ? amountInWad - feeWad : 0n;
+  return { amountOutWad, feeWad };
+}
+
+function toBigField(name, v, def = undefined) {
+  if (v === undefined || v === null) {
+    if (def !== undefined) return def;
+    throw new SafetyError("INVALID_INPUT", `${name} is required`);
+  }
+  if (typeof v === "bigint") return v;
+  if (typeof v === "string" && /^-?\d+$/.test(v.trim())) return BigInt(v.trim());
+  throw new SafetyError("INVALID_INPUT", `${name} must be a BigInt or integer string`);
+}
+
+function resolveGasUsdMicro(opp) {
+  if (opp.gasCostUsdMicro !== undefined && opp.gasCostUsdMicro !== null) {
+    return reqBig("gasCostUsdMicro", toBigField("gasCostUsdMicro", opp.gasCostUsdMicro));
+  }
+  const chainMeta = SUPPORTED_CHAINS[opp.chainName] ?? SUPPORTED_CHAINS.ethereum;
+  return computeEip1559GasCostUsdMicro({
+    gasUnits: toBigField("gasUnits", opp.gasUnits, chainMeta.defaultGasUnits),
+    baseFeeWei: toBigField("baseFeeWei", opp.baseFeeWei, chainMeta.defaultBaseFeeWei),
+    priorityFeeWei: toBigField("priorityFeeWei", opp.priorityFeeWei, chainMeta.defaultPriorityFeeWei),
+    nativeTokenUsdMicro: toBigField("nativeTokenUsdMicro", opp.nativeTokenUsdMicro, chainMeta.defaultNativeUsdMicro),
+    l1DataFeeUsdMicro: toBigField("l1DataFeeUsdMicro", opp.l1DataFeeUsdMicro, 0n),
+  });
+}
+
+function flashFeeWad(sizeWad, flashLoanFeeBps) {
+  if (flashLoanFeeBps === 0n) return 0n;
+  return ceilDiv(sizeWad * flashLoanFeeBps, BPS);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2. Route A Evaluator: Curve StableSwap-NG <-> UniV3/V4 1bp CLMM Cross-Venue Arb
+// ---------------------------------------------------------------------------------------------------------------
+/**
+ * Evaluate a zero-capital Curve StableSwap-NG <-> 1bp CLMM arbitrage opportunity in exact BigInt.
+ * Automatically evaluates both swap directions (CURVE_TO_CLMM and CLMM_TO_CURVE) and finds the global
+ * concave optimal flash-loan size via exact BigInt golden-section/ternary search.
+ */
+export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
+  const opportunityId = reqId("opportunityId", opp.opportunityId);
+  const chainName = reqId("chainName", opp.chainName);
+  const chainId = reqInt("chainId", opp.chainId, { min: 1 });
+  const pairLabel = reqId("pair", opp.pair);
+  const tokenA = reqId("tokenA", opp.tokenA);
+  const tokenB = reqId("tokenB", opp.tokenB);
+
+  const maxAgeMs = cfg.maxTelemetryAgeMs ?? 30_000;
+  const stale = freshnessSkip(opp.timestampMs, nowMs, maxAgeMs);
+  if (stale) {
+    return {
+      opportunityId,
+      routeKind: "CURVE_CLMM_ARB",
+      chainName,
+      chainId,
+      pair: pairLabel,
+      status: "SKIPPED",
+      actionable: false,
+      regime: null,
+      depegBp: null,
+      skipReason: stale,
+      plan: null,
+    };
+  }
+
+  // Validate Curve StableSwap-NG inputs
+  const curve = opp.curve;
+  if (!curve || !Array.isArray(curve.xp)) {
+    throw new SafetyError("INVALID_INPUT", `${opportunityId}: curve.xp is required`);
+  }
+  const xp = curve.xp.map((v, k) => reqPos(`curve.xp[${k}]`, toBigField(`curve.xp[${k}]`, v)));
+  const amp = toBigField("curve.amp", curve.amp);
+  const fee1e10 = toBigField("curve.fee1e10", curve.fee1e10, 1_000_000n);
+  const offpegFeeMultiplier = toBigField("curve.offpegFeeMultiplier", curve.offpegFeeMultiplier, 0n);
+  const idxA = reqInt("curve.idxA", curve.idxA ?? 0, { min: 0, max: xp.length - 1 });
+  const idxB = reqInt("curve.idxB", curve.idxB ?? 1, { min: 0, max: xp.length - 1 });
+
+  // Validate CLMM 1bp inputs
+  const clmm = opp.clmm;
+  if (!clmm) throw new SafetyError("INVALID_INPUT", `${opportunityId}: clmm params required`);
+  const clmmPriceAInBWad = clmm.sqrtPriceX96 != null
+    ? clmmSpotPriceFromSqrtX96(
+        toBigField("clmm.sqrtPriceX96", clmm.sqrtPriceX96),
+        clmm.decimalsA ?? 6,
+        clmm.decimalsB ?? 6,
+      )
+    : reqPos("clmm.priceAInBWad", toBigField("clmm.priceAInBWad", clmm.priceAInBWad));
+  const activeLiquidityWad = reqPos("clmm.activeLiquidityWad", toBigField("clmm.activeLiquidityWad", clmm.activeLiquidityWad));
+  const clmmFeePips = reqBig("clmm.feePips", toBigField("clmm.feePips", clmm.feePips, 100n), {
+    min: 0n,
+    max: CLMM_FEE_DENOMINATOR - 1n,
+  });
+
+  // Compute exact StableSwap-NG invariant D and spot price
+  const D = computeD(xp, amp);
+  const curveSpotAInBWad = getSpotPriceWad(idxA, idxB, xp, amp, { D });
+
+  // Worst depeg across venue quotes & optional external oracle reference peg prices (fail-closed)
+  const depegCandidates = [
+    computeDepegBp(curveSpotAInBWad),
+    computeDepegBp(clmmPriceAInBWad),
+  ];
+  if (opp.tokenAPegPriceWad != null) depegCandidates.push(computeDepegBp(toBigField("tokenAPegPriceWad", opp.tokenAPegPriceWad)));
+  if (opp.tokenBPegPriceWad != null) depegCandidates.push(computeDepegBp(toBigField("tokenBPegPriceWad", opp.tokenBPegPriceWad)));
+  const worstDepegBp = maxBig(...depegCandidates);
+
+  const stress = classifyDepegStress(worstDepegBp, cfg.stressThresholds);
+  if (stress.blocked) {
+    return {
+      opportunityId,
+      routeKind: "CURVE_CLMM_ARB",
+      chainName,
+      chainId,
+      pair: pairLabel,
+      status: "BLOCKED",
+      actionable: false,
+      regime: stress.regime,
+      depegBp: worstDepegBp,
+      skipReason: "BROKEN_PEG_CIRCUIT_BREAKER",
+      stressReason: stress.reason,
+      diagnostics: { curveSpotAInBWad, clmmPriceAInBWad, invariantD: D },
+      plan: null,
+    };
+  }
+
+  const minFlashUsdMicro = reqPos("minFlashUsdMicro", toBigField("minFlashUsdMicro", opp.minFlashUsdMicro, 10_000n * USD_MICRO));
+  const maxFlashUsdMicro = reqPos("maxFlashUsdMicro", toBigField("maxFlashUsdMicro", opp.maxFlashUsdMicro, 2_000_000n * USD_MICRO));
+  const flashLoanFeeBps = reqBps("flashLoanFeeBps", toBigField("flashLoanFeeBps", opp.flashLoanFeeBps, 0n));
+  const flashLoanSource = opp.flashLoanSource ?? (SUPPORTED_CHAINS[chainName]?.flashLoanSource ?? "MORPHO_BLUE_0BP");
+
+  // Cap search size so we never ask Curve for > 60% of its token reserve or > 50% of CLMM virtual depth
+  const curveReserveCapWad = (minBig(xp[idxA], xp[idxB]) * 60n) / 100n;
+  const clmmDepthCapWad = activeLiquidityWad / 2n;
+  const maxSearchWad = minBig(maxFlashUsdMicro * WAD_TO_USD_MICRO, curveReserveCapWad, clmmDepthCapWad);
+  const minSearchWad = minBig(minFlashUsdMicro * WAD_TO_USD_MICRO, maxSearchWad);
+  const stepWad = maxBig(100n * WAD, (maxSearchWad - minSearchWad) / 10_000n);
+
+  // Direction 1: Flash-borrow tokenA -> Curve (A->B) -> CLMM (B->A) -> repay tokenA
+  const evalCurveToClmm = (sizeWad) => {
+    const leg1 = getDyDetailed(idxA, idxB, sizeWad, xp, amp, fee1e10, offpegFeeMultiplier, { D });
+    if (leg1.dy <= 0n) return -sizeWad;
+    const leg2Out = clmmSwapOutWad({
+      amountInWad: leg1.dy,
+      price0In1Wad: clmmPriceAInBWad,
+      activeLiquidityWad,
+      feePips: clmmFeePips,
+      zeroForOne: false,
+    });
+    return leg2Out - sizeWad - flashFeeWad(sizeWad, flashLoanFeeBps);
+  };
+
+  // Direction 2: Flash-borrow tokenA -> CLMM (A->B) -> Curve (B->A) -> repay tokenA
+  const evalClmmToCurve = (sizeWad) => {
+    const leg1Out = clmmSwapOutWad({
+      amountInWad: sizeWad,
+      price0In1Wad: clmmPriceAInBWad,
+      activeLiquidityWad,
+      feePips: clmmFeePips,
+      zeroForOne: true,
+    });
+    if (leg1Out <= 0n) return -sizeWad;
+    const leg2 = getDyDetailed(idxB, idxA, leg1Out, xp, amp, fee1e10, offpegFeeMultiplier, { D });
+    return leg2.dy - sizeWad - flashFeeWad(sizeWad, flashLoanFeeBps);
+  };
+
+  const opt1 = findOptimalFlashSize(evalCurveToClmm, {
+    minSize: minSearchWad,
+    maxSize: maxSearchWad,
+    stepSize: stepWad,
+  });
+  const opt2 = findOptimalFlashSize(evalClmmToCurve, {
+    minSize: minSearchWad,
+    maxSize: maxSearchWad,
+    stepSize: stepWad,
+  });
+
+  const bestDir = opt1.maxProfit >= opt2.maxProfit ? "CURVE_TO_CLMM" : "CLMM_TO_CURVE";
+  const best = opt1.maxProfit >= opt2.maxProfit ? opt1 : opt2;
+
+  const grossProfitUsdMicro = best.maxProfit > 0n ? best.maxProfit / WAD_TO_USD_MICRO : 0n;
+  const optimalFlashUsdMicro = best.optimalSize / WAD_TO_USD_MICRO;
+  const gasCostUsdMicro = resolveGasUsdMicro(opp);
+  const netProfitUsdMicro = grossProfitUsdMicro - gasCostUsdMicro;
+
+  // Dynamic Curve fee diagnostic at optimal flash size
+  let dynamicCurveFee1e10 = fee1e10;
+  if (bestDir === "CURVE_TO_CLMM") {
+    dynamicCurveFee1e10 = getDyDetailed(idxA, idxB, best.optimalSize, xp, amp, fee1e10, offpegFeeMultiplier, { D }).dynamicFee1e10;
+  } else {
+    const leg1Out = clmmSwapOutWad({
+      amountInWad: best.optimalSize,
+      price0In1Wad: clmmPriceAInBWad,
+      activeLiquidityWad,
+      feePips: clmmFeePips,
+      zeroForOne: true,
+    });
+    dynamicCurveFee1e10 = getDyDetailed(idxB, idxA, leg1Out, xp, amp, fee1e10, offpegFeeMultiplier, { D }).dynamicFee1e10;
+  }
+
+  const venueSpreadBp = (absBig(curveSpotAInBWad - clmmPriceAInBWad) * BPS) / WAD;
+  const netMarginBps = optimalFlashUsdMicro > 0n && netProfitUsdMicro > 0n
+    ? (netProfitUsdMicro * BPS) / optimalFlashUsdMicro
+    : 0n;
+
+  const minNetProfitUsdMicro = cfg.minNetProfitUsdMicro ?? 2n * USD_MICRO;
+  const minNetMarginBps = cfg.minNetMarginBps ?? 0n;
+
+  let skipReason = null;
+  if (best.maxProfit <= 0n) skipReason = "NO_POSITIVE_SPREAD";
+  else if (netProfitUsdMicro < minNetProfitUsdMicro) skipReason = "NET_PROFIT_BELOW_MIN";
+  else if (netMarginBps < minNetMarginBps) skipReason = "NET_MARGIN_BELOW_MIN";
+
+  const actionable = skipReason === null;
+  const plan = actionable
+    ? {
+        kind: "ATOMIC_FLASH_ARB_PLAN",
+        routeKind: "CURVE_CLMM_ARB",
+        dryRunOnly: true,
+        opportunityId,
+        chainName,
+        chainId,
+        pair: pairLabel,
+        direction: bestDir,
+        borrowToken: tokenA,
+        intermediateToken: tokenB,
+        flashLoanSource,
+        flashLoanFeeBps,
+        regime: stress.regime,
+        severity: stress.severity,
+        depegBp: worstDepegBp,
+        venueSpreadBp,
+        optimalFlashUsdMicro,
+        optimalFlashUsd: formatScaled(optimalFlashUsdMicro, 6),
+        grossProfitUsdMicro,
+        gasCostUsdMicro,
+        netProfitUsdMicro,
+        netProfitUsd: formatScaled(netProfitUsdMicro, 6),
+        netMarginBps,
+        dynamicCurveFee1e10,
+        curveSpotAInBWad,
+        clmmPriceAInBWad,
+      }
+    : null;
+
+  return {
+    opportunityId,
+    routeKind: "CURVE_CLMM_ARB",
+    chainName,
+    chainId,
+    pair: pairLabel,
+    status: actionable ? "ACTIONABLE" : "SKIPPED",
+    actionable,
+    regime: stress.regime,
+    depegBp: worstDepegBp,
+    venueSpreadBp,
+    skipReason,
+    diagnostics: {
+      bestDirection: bestDir,
+      invariantD: D,
+      curveSpotAInBWad,
+      clmmPriceAInBWad,
+      dynamicCurveFee1e10,
+      optimalFlashUsdMicro,
+      grossProfitUsdMicro,
+      gasCostUsdMicro,
+      netProfitUsdMicro,
+      optimizerEvaluations: opt1.evaluations + opt2.evaluations,
+    },
+    plan,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 3. Route B Evaluator: Protocol PSM <-> DEX Depeg Arb (Sky LitePSM, GHO GSM, Bucket/Felix PSM)
+// ---------------------------------------------------------------------------------------------------------------
+/**
+ * Evaluate a zero-capital Protocol PSM <-> DEX arbitrage opportunity in exact BigInt.
+ *
+ * Strictly enforces:
+ *   - Broken-peg circuit breaker (> hardDepegCircuitBreakerBp, default 1000 bp) -> BLOCKED fail-closed
+ *   - PSM frozen / seized state -> SKIPPED fail-closed (`PSM_PAUSED_OR_FROZEN`)
+ *   - Direction-specific PSM cap:
+ *       * REDEEM_VIA_PSM (buy discounted stable on DEX, redeem 1:1 - tout at PSM):
+ *         hard-capped by min(psm.reserveAvailableUsdMicro, psm.redeemCapRemainingUsdMicro)
+ *       * MINT_VIA_PSM (mint stable at PSM at 1:1 - tin, sell premium stable on DEX):
+ *         hard-capped by psm.mintCapRemainingUsdMicro
+ *   - Supports both Curve StableSwap-NG (`dex.kind === "curve_stableswap_ng"`) and UniV3/V4 CLMM (`dex.kind === "clmm_1bp"`) DEX legs!
+ */
+export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
+  const opportunityId = reqId("opportunityId", opp.opportunityId);
+  const chainName = reqId("chainName", opp.chainName);
+  const chainId = reqInt("chainId", opp.chainId, { min: 1 });
+  const pairLabel = reqId("pair", opp.pair);
+  const protocolStable = reqId("protocolStable", opp.protocolStable);
+  const reserveGem = reqId("reserveGem", opp.reserveGem);
+
+  const maxAgeMs = cfg.maxTelemetryAgeMs ?? 30_000;
+  const stale = freshnessSkip(opp.timestampMs, nowMs, maxAgeMs);
+  if (stale) {
+    return {
+      opportunityId,
+      routeKind: "PSM_DEX_ARB",
+      chainName,
+      chainId,
+      pair: pairLabel,
+      status: "SKIPPED",
+      actionable: false,
+      regime: null,
+      depegBp: null,
+      skipReason: stale,
+      plan: null,
+    };
+  }
+
+  const psm = opp.psm;
+  const dex = opp.dex;
+  if (!psm || !dex) throw new SafetyError("INVALID_INPUT", `${opportunityId}: both psm and dex configs are required`);
+
+  const psmProtocol = reqId("psm.protocol", psm.protocol);
+  const tinBps = reqBps("psm.tinBps", toBigField("psm.tinBps", psm.tinBps, 0n));
+  const toutBps = reqBps("psm.toutBps", toBigField("psm.toutBps", psm.toutBps, 0n));
+  const reserveAvailableUsdMicro = reqBig(
+    "psm.reserveAvailableUsdMicro",
+    toBigField("psm.reserveAvailableUsdMicro", psm.reserveAvailableUsdMicro),
+  );
+  const redeemCapRemainingUsdMicro = reqBig(
+    "psm.redeemCapRemainingUsdMicro",
+    toBigField("psm.redeemCapRemainingUsdMicro", psm.redeemCapRemainingUsdMicro, reserveAvailableUsdMicro),
+  );
+  const mintCapRemainingUsdMicro = reqBig(
+    "psm.mintCapRemainingUsdMicro",
+    toBigField("psm.mintCapRemainingUsdMicro", psm.mintCapRemainingUsdMicro, 0n),
+  );
+  const psmFrozen = Boolean(psm.frozen || psm.seized);
+
+  // Build exact BigInt DEX quote closures:
+  //   gemToStable(gemInWad) -> protocolStableOutWad
+  //   stableToGem(stableInWad) -> reserveGemOutWad
+  let dexStablePriceInGemWad;
+  let dexLiquidityCapWad;
+  let dexGemToStable;
+  let dexStableToGem;
+  let dexInvariantD = null;
+
+  if (dex.kind === "curve_stableswap_ng") {
+    const xp = dex.xp.map((v, k) => reqPos(`dex.xp[${k}]`, toBigField(`dex.xp[${k}]`, v)));
+    const amp = toBigField("dex.amp", dex.amp);
+    const fee1e10 = toBigField("dex.fee1e10", dex.fee1e10, 1_000_000n);
+    const offpegFeeMultiplier = toBigField("dex.offpegFeeMultiplier", dex.offpegFeeMultiplier, 0n);
+    const idxStable = reqInt("dex.idxStable", dex.idxStable ?? 0, { min: 0, max: xp.length - 1 });
+    const idxGem = reqInt("dex.idxGem", dex.idxGem ?? 1, { min: 0, max: xp.length - 1 });
+    dexInvariantD = computeD(xp, amp);
+    dexStablePriceInGemWad = getSpotPriceWad(idxStable, idxGem, xp, amp, { D: dexInvariantD });
+    dexLiquidityCapWad = (minBig(xp[idxStable], xp[idxGem]) * 60n) / 100n;
+    dexGemToStable = (gemInWad) =>
+      getDyDetailed(idxGem, idxStable, gemInWad, xp, amp, fee1e10, offpegFeeMultiplier, { D: dexInvariantD }).dy;
+    dexStableToGem = (stableInWad) =>
+      getDyDetailed(idxStable, idxGem, stableInWad, xp, amp, fee1e10, offpegFeeMultiplier, { D: dexInvariantD }).dy;
+  } else if (dex.kind === "clmm_1bp") {
+    // priceStableInGemWad = price of 1 protocolStable in reserveGem (e.g. 0.995e18 when stable trades at 50bp discount)
+    dexStablePriceInGemWad = dex.sqrtPriceX96 != null
+      ? clmmSpotPriceFromSqrtX96(
+          toBigField("dex.sqrtPriceX96", dex.sqrtPriceX96),
+          dex.decimalsStable ?? 18,
+          dex.decimalsGem ?? 6,
+        )
+      : reqPos("dex.priceStableInGemWad", toBigField("dex.priceStableInGemWad", dex.priceStableInGemWad));
+    const activeLiquidityWad = reqPos("dex.activeLiquidityWad", toBigField("dex.activeLiquidityWad", dex.activeLiquidityWad));
+    const feePips = reqBig("dex.feePips", toBigField("dex.feePips", dex.feePips, 100n), {
+      min: 0n,
+      max: CLMM_FEE_DENOMINATOR - 1n,
+    });
+    dexLiquidityCapWad = activeLiquidityWad / 2n;
+    // token0 = protocolStable, token1 = reserveGem -> gemToStable is zeroForOne=false; stableToGem is zeroForOne=true
+    dexGemToStable = (gemInWad) =>
+      clmmSwapOutWad({
+        amountInWad: gemInWad,
+        price0In1Wad: dexStablePriceInGemWad,
+        activeLiquidityWad,
+        feePips,
+        zeroForOne: false,
+      });
+    dexStableToGem = (stableInWad) =>
+      clmmSwapOutWad({
+        amountInWad: stableInWad,
+        price0In1Wad: dexStablePriceInGemWad,
+        activeLiquidityWad,
+        feePips,
+        zeroForOne: true,
+      });
+  } else {
+    throw new SafetyError("INVALID_INPUT", `${opportunityId}: unsupported dex.kind '${String(dex.kind)}'`);
+  }
+
+  // Depeg classification & hard broken-peg circuit breaker (fail-closed BEFORE any sizing!)
+  const depegCandidates = [computeDepegBp(dexStablePriceInGemWad)];
+  if (opp.oracleStablePriceWad != null) {
+    depegCandidates.push(computeDepegBp(toBigField("oracleStablePriceWad", opp.oracleStablePriceWad)));
+  }
+  const worstDepegBp = maxBig(...depegCandidates);
+  const stress = classifyDepegStress(worstDepegBp, cfg.stressThresholds);
+
+  if (stress.blocked) {
+    return {
+      opportunityId,
+      routeKind: "PSM_DEX_ARB",
+      chainName,
+      chainId,
+      pair: pairLabel,
+      psmProtocol,
+      status: "BLOCKED",
+      actionable: false,
+      regime: stress.regime,
+      depegBp: worstDepegBp,
+      skipReason: "BROKEN_PEG_CIRCUIT_BREAKER",
+      stressReason: stress.reason,
+      diagnostics: { dexStablePriceInGemWad, psmFrozen },
+      plan: null,
+    };
+  }
+
+  if (psmFrozen) {
+    return {
+      opportunityId,
+      routeKind: "PSM_DEX_ARB",
+      chainName,
+      chainId,
+      pair: pairLabel,
+      psmProtocol,
+      status: "SKIPPED",
+      actionable: false,
+      regime: stress.regime,
+      depegBp: worstDepegBp,
+      skipReason: "PSM_PAUSED_OR_FROZEN",
+      diagnostics: { dexStablePriceInGemWad, psmFrozen },
+      plan: null,
+    };
+  }
+
+  const minFlashUsdMicro = reqPos("minFlashUsdMicro", toBigField("minFlashUsdMicro", opp.minFlashUsdMicro, 5_000n * USD_MICRO));
+  const maxFlashUsdMicro = reqPos("maxFlashUsdMicro", toBigField("maxFlashUsdMicro", opp.maxFlashUsdMicro, 2_000_000n * USD_MICRO));
+  const flashLoanFeeBps = reqBps("flashLoanFeeBps", toBigField("flashLoanFeeBps", opp.flashLoanFeeBps, 0n));
+  const flashLoanSource = opp.flashLoanSource ?? (SUPPORTED_CHAINS[chainName]?.flashLoanSource ?? "MORPHO_BLUE_0BP");
+
+  // Determine direction from DEX spot price vs $1.00 par:
+  //   - dexStablePriceInGemWad < WAD: protocolStable trades at DISCOUNT -> REDEEM_VIA_PSM
+  //     (Flash-borrow reserveGem -> buy cheap protocolStable on DEX -> redeem at PSM for reserveGem minus tout -> repay)
+  //   - dexStablePriceInGemWad > WAD: protocolStable trades at PREMIUM -> MINT_VIA_PSM
+  //     (Flash-borrow reserveGem -> mint protocolStable at PSM minus tin -> sell expensive protocolStable on DEX -> repay)
+  const isDiscount = dexStablePriceInGemWad < WAD;
+  const direction = isDiscount ? "REDEEM_VIA_PSM" : "MINT_VIA_PSM";
+
+  // Hard PSM cap enforcement!
+  const effectivePsmCapUsdMicro = isDiscount
+    ? minBig(reserveAvailableUsdMicro, redeemCapRemainingUsdMicro)
+    : mintCapRemainingUsdMicro;
+
+  if (effectivePsmCapUsdMicro === 0n) {
+    return {
+      opportunityId,
+      routeKind: "PSM_DEX_ARB",
+      chainName,
+      chainId,
+      pair: pairLabel,
+      psmProtocol,
+      status: "SKIPPED",
+      actionable: false,
+      regime: stress.regime,
+      depegBp: worstDepegBp,
+      skipReason: isDiscount ? "PSM_RESERVE_EXHAUSTED" : "PSM_MINT_CAP_EXHAUSTED",
+      diagnostics: {
+        direction,
+        dexStablePriceInGemWad,
+        effectivePsmCapUsdMicro,
+      },
+      plan: null,
+    };
+  }
+
+  // Note: for REDEEM_VIA_PSM, the PSM pays out `gemOut <= effectivePsmCap`. Since stable trades near $1 (within 10%),
+  // we also enforce the exact output cap INSIDE the profit closure so output NEVER exceeds effectivePsmCapWad!
+  const effectivePsmCapWad = effectivePsmCapUsdMicro * WAD_TO_USD_MICRO;
+  const maxSearchWad = minBig(maxFlashUsdMicro * WAD_TO_USD_MICRO, effectivePsmCapWad, dexLiquidityCapWad);
+  const minSearchWad = minBig(minFlashUsdMicro * WAD_TO_USD_MICRO, maxSearchWad);
+  const stepWad = maxBig(100n * WAD, (maxSearchWad - minSearchWad) / 10_000n);
+
+  const evalPsmArb = (sizeWad) => {
+    if (isDiscount) {
+      // Flash-borrow `sizeWad` of reserveGem -> buy discounted protocolStable on DEX -> redeem at PSM for reserveGem
+      const stableBoughtWad = dexGemToStable(sizeWad);
+      if (stableBoughtWad <= 0n) return -sizeWad;
+      const { amountOutWad: uncappedGemOutWad } = computePsmOutWad({ amountInWad: stableBoughtWad, feeBps: toutBps });
+      // Hard PSM liquidity cap: if redeeming this much stable exceeds PSM pocket liquidity, penalize/cap strictly!
+      if (uncappedGemOutWad > effectivePsmCapWad) {
+        // Return a strictly decreasing penalty above the cap so concave search backs off to exact cap boundary!
+        const excess = uncappedGemOutWad - effectivePsmCapWad;
+        return effectivePsmCapWad - sizeWad - flashFeeWad(sizeWad, flashLoanFeeBps) - excess * 2n;
+      }
+      return uncappedGemOutWad - sizeWad - flashFeeWad(sizeWad, flashLoanFeeBps);
+    }
+    // MINT_VIA_PSM: Flash-borrow `sizeWad` of reserveGem (<= mintCap) -> mint stable via PSM -> sell on DEX
+    if (sizeWad > effectivePsmCapWad) {
+      return -sizeWad;
+    }
+    const { amountOutWad: mintedStableWad } = computePsmOutWad({ amountInWad: sizeWad, feeBps: tinBps });
+    if (mintedStableWad <= 0n) return -sizeWad;
+    const gemSoldWad = dexStableToGem(mintedStableWad);
+    return gemSoldWad - sizeWad - flashFeeWad(sizeWad, flashLoanFeeBps);
+  };
+
+  // Seed cap-aware boundary probes (especially for REDEEM_VIA_PSM where gemOut = stableBought * (1-tout) <= cap)
+  const capBoundaryInputWad = isDiscount
+    ? (effectivePsmCapWad * dexStablePriceInGemWad) / WAD
+    : effectivePsmCapWad;
+  const opt = findOptimalFlashSize(evalPsmArb, {
+    minSize: minSearchWad,
+    maxSize: maxSearchWad,
+    stepSize: stepWad,
+    probePoints: [capBoundaryInputWad, (capBoundaryInputWad * 99n) / 100n, effectivePsmCapWad],
+  });
+
+  // Verify final optimal size strictly respects PSM cap with zero overflow
+  let optimalFlashWad = opt.optimalSize;
+  let grossProfitWad = opt.maxProfit;
+  let psmVolumeUsedWad = optimalFlashWad;
+  if (isDiscount) {
+    const stableBought = dexGemToStable(optimalFlashWad);
+    const { amountOutWad } = computePsmOutWad({ amountInWad: stableBought, feeBps: toutBps });
+    psmVolumeUsedWad = amountOutWad;
+    if (amountOutWad > effectivePsmCapWad) {
+      // Scale back strictly below cap
+      optimalFlashWad = (optimalFlashWad * effectivePsmCapWad) / amountOutWad;
+      if (optimalFlashWad > 0n) {
+        const sb2 = dexGemToStable(optimalFlashWad);
+        const { amountOutWad: out2 } = computePsmOutWad({ amountInWad: sb2, feeBps: toutBps });
+        psmVolumeUsedWad = out2;
+        grossProfitWad = out2 - optimalFlashWad - flashFeeWad(optimalFlashWad, flashLoanFeeBps);
+      } else {
+        grossProfitWad = 0n;
+        psmVolumeUsedWad = 0n;
+      }
+    }
+  }
+
+  const optimalFlashUsdMicro = optimalFlashWad / WAD_TO_USD_MICRO;
+  const psmVolumeUsedUsdMicro = psmVolumeUsedWad / WAD_TO_USD_MICRO;
+  const psmCapClamped = psmVolumeUsedUsdMicro >= (effectivePsmCapUsdMicro * 98n) / 100n;
+  const grossProfitUsdMicro = grossProfitWad > 0n ? grossProfitWad / WAD_TO_USD_MICRO : 0n;
+  const gasCostUsdMicro = resolveGasUsdMicro(opp);
+  const netProfitUsdMicro = grossProfitUsdMicro - gasCostUsdMicro;
+
+  const netMarginBps = optimalFlashUsdMicro > 0n && netProfitUsdMicro > 0n
+    ? (netProfitUsdMicro * BPS) / optimalFlashUsdMicro
+    : 0n;
+
+  const minNetProfitUsdMicro = cfg.minNetProfitUsdMicro ?? 2n * USD_MICRO;
+  const minNetMarginBps = cfg.minNetMarginBps ?? 0n;
+
+  let skipReason = null;
+  if (grossProfitWad <= 0n) skipReason = "NO_POSITIVE_SPREAD";
+  else if (netProfitUsdMicro < minNetProfitUsdMicro) skipReason = "NET_PROFIT_BELOW_MIN";
+  else if (netMarginBps < minNetMarginBps) skipReason = "NET_MARGIN_BELOW_MIN";
+
+  const actionable = skipReason === null;
+  const plan = actionable
+    ? {
+        kind: "ATOMIC_FLASH_PSM_PLAN",
+        routeKind: "PSM_DEX_ARB",
+        dryRunOnly: true,
+        opportunityId,
+        chainName,
+        chainId,
+        pair: pairLabel,
+        psmProtocol,
+        direction,
+        borrowToken: reserveGem,
+        protocolStable,
+        dexKind: dex.kind,
+        flashLoanSource,
+        flashLoanFeeBps,
+        psmFeeBps: isDiscount ? toutBps : tinBps,
+        psmCapUsdMicro: effectivePsmCapUsdMicro,
+        psmVolumeUsedUsdMicro,
+        psmCapClamped,
+        regime: stress.regime,
+        severity: stress.severity,
+        depegBp: worstDepegBp,
+        dexStablePriceInGemWad,
+        optimalFlashUsdMicro,
+        optimalFlashUsd: formatScaled(optimalFlashUsdMicro, 6),
+        grossProfitUsdMicro,
+        gasCostUsdMicro,
+        netProfitUsdMicro,
+        netProfitUsd: formatScaled(netProfitUsdMicro, 6),
+        netMarginBps,
+      }
+    : null;
+
+  return {
+    opportunityId,
+    routeKind: "PSM_DEX_ARB",
+    chainName,
+    chainId,
+    pair: pairLabel,
+    psmProtocol,
+    status: actionable ? "ACTIONABLE" : "SKIPPED",
+    actionable,
+    regime: stress.regime,
+    depegBp: worstDepegBp,
+    skipReason,
+    diagnostics: {
+      direction,
+      dexKind: dex.kind,
+      dexStablePriceInGemWad,
+      dexInvariantD,
+      psmFeeBps: isDiscount ? toutBps : tinBps,
+      effectivePsmCapUsdMicro,
+      psmVolumeUsedUsdMicro,
+      psmCapClamped,
+      optimalFlashUsdMicro,
+      grossProfitUsdMicro,
+      gasCostUsdMicro,
+      netProfitUsdMicro,
+      optimizerEvaluations: opt.evaluations,
+    },
+    plan,
+  };
+}
+
+/** Dispatch evaluator by `routeKind` ("CURVE_CLMM_ARB" | "PSM_DEX_ARB"). */
+export function evaluateOpportunity(opp, cfg = {}, nowMs = null) {
+  if (!opp || typeof opp !== "object") throw new SafetyError("INVALID_INPUT", "opportunity must be an object");
+  if (opp.routeKind === "CURVE_CLMM_ARB") return evaluateCurveClmmArb(opp, cfg, nowMs);
+  if (opp.routeKind === "PSM_DEX_ARB") return evaluatePsmDexArb(opp, cfg, nowMs);
+  throw new SafetyError("INVALID_INPUT", `unknown routeKind '${String(opp.routeKind)}'`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4. Read-only On-Chain Multicall3 Fetchers (Curve StableSwap-NG, UniV3/V4 CLMM, Protocol PSM)
+// ---------------------------------------------------------------------------------------------------------------
+export async function fetchCurvePoolOnChain(rpc, poolCfg) {
+  const addr = reqAddress("curve.poolAddress", poolCfg.poolAddress);
+  const res = await callMany(rpc, [
+    { target: addr, fn: FN_CURVE_A_PRECISE },
+    { target: addr, fn: FN_CURVE_FEE },
+    { target: addr, fn: FN_CURVE_OFFPEG_FEE_MULT },
+    { target: addr, fn: FN_CURVE_GET_BALANCES },
+    { target: addr, fn: FN_CURVE_STORED_RATES },
+  ]);
+  if (!res[0].ok || !res[1].ok || !res[3].ok) {
+    throw new SafetyError("RPC_POOL_READ_FAILED", `Curve StableSwap-NG read failed for ${addr}`);
+  }
+  const amp = res[0].value[0];
+  const fee1e10 = res[1].value[0];
+  const offpegFeeMultiplier = res[2].ok ? res[2].value[0] : 0n;
+  const rawBalances = res[3].value[0];
+  const storedRates = res[4].ok ? res[4].value[0] : null;
+  const decimals = poolCfg.decimals ?? rawBalances.map(() => 18);
+  const xp = rawBalances.map((b, k) => {
+    if (storedRates && storedRates[k] > 0n) return (b * storedRates[k]) / WAD;
+    return scaleTokenAmount(b, decimals[k], 18);
+  });
+  return { xp, amp, fee1e10, offpegFeeMultiplier };
+}
+
+export async function fetchClmmPoolOnChain(rpc, poolCfg) {
+  const addr = reqAddress("clmm.poolAddress", poolCfg.poolAddress);
+  const res = await callMany(rpc, [
+    { target: addr, fn: FN_SLOT0 },
+    { target: addr, fn: FN_LIQUIDITY },
+    { target: addr, fn: FN_FEE },
+  ]);
+  if (!res[0].ok || !res[1].ok) {
+    throw new SafetyError("RPC_POOL_READ_FAILED", `CLMM pool read failed for ${addr}`);
+  }
+  const sqrtPriceX96 = res[0].value[0];
+  const rawLiquidity = res[1].value[0];
+  const feePips = res[2].ok ? res[2].value[0] : BigInt(poolCfg.feePips ?? 100);
+  const dec0 = poolCfg.decimals0 ?? 6;
+  const dec1 = poolCfg.decimals1 ?? 6;
+  // Normalize active liquidity L into 1e18 WAD: L_wad = L * 10^(18 - (dec0 + dec1)/2)
+  const avgDec = Math.floor((dec0 + dec1) / 2);
+  const activeLiquidityWad = scaleTokenAmount(rawLiquidity, avgDec, 18);
+  return { sqrtPriceX96, activeLiquidityWad, feePips, decimalsA: dec0, decimalsB: dec1 };
+}
+
+export async function fetchPsmOnChain(rpc, psmCfg) {
+  const addr = reqAddress("psm.address", psmCfg.address);
+  if (psmCfg.psmType === "gho_gsm") {
+    const res = await callMany(rpc, [
+      { target: addr, fn: FN_GSM_EXPOSURE_CAP },
+      { target: addr, fn: FN_GSM_AVAILABLE_UNDERLYING },
+      { target: addr, fn: FN_GSM_IS_FROZEN },
+      { target: addr, fn: FN_GSM_IS_SEIZED },
+    ]);
+    if (!res[0].ok || !res[1].ok) throw new SafetyError("RPC_PSM_READ_FAILED", `GHO GSM read failed for ${addr}`);
+    const dec = psmCfg.gemDecimals ?? 6;
+    const cap = scaleTokenAmount(res[0].value[0], dec, 6);
+    const availMint = scaleTokenAmount(res[1].value[0], dec, 6);
+    const usedExposure = cap > availMint ? cap - availMint : 0n;
+    return {
+      protocol: psmCfg.protocol ?? "AAVE_GHO_GSM",
+      tinBps: BigInt(psmCfg.tinBps ?? 10),
+      toutBps: BigInt(psmCfg.toutBps ?? 10),
+      reserveAvailableUsdMicro: usedExposure,
+      redeemCapRemainingUsdMicro: usedExposure,
+      mintCapRemainingUsdMicro: availMint,
+      frozen: res[2].ok ? Boolean(res[2].value[0]) : false,
+      seized: res[3].ok ? Boolean(res[3].value[0]) : false,
+    };
+  }
+  // Sky LitePSM / Maker / Bucket / Felix PSM layout
+  const items = [
+    { target: addr, fn: FN_PSM_TIN },
+    { target: addr, fn: FN_PSM_TOUT },
+  ];
+  if (psmCfg.gemAddress && psmCfg.pocketAddress) {
+    items.push({ target: reqAddress("psm.gemAddress", psmCfg.gemAddress), fn: FN_BALANCE_OF, args: [reqAddress("psm.pocketAddress", psmCfg.pocketAddress)] });
+  }
+  const res = await callMany(rpc, items);
+  const tinWad = res[0]?.ok ? res[0].value[0] : 0n;
+  const toutWad = res[1]?.ok ? res[1].value[0] : 0n;
+  const dec = psmCfg.gemDecimals ?? 6;
+  const reserveUsdMicro = res[2]?.ok
+    ? scaleTokenAmount(res[2].value[0], dec, 6)
+    : toBigField("psm.reserveAvailableUsdMicro", psmCfg.reserveAvailableUsdMicro, 0n);
+  return {
+    protocol: psmCfg.protocol ?? "SKY_LITE_PSM",
+    tinBps: (tinWad * BPS) / WAD,
+    toutBps: (toutWad * BPS) / WAD,
+    reserveAvailableUsdMicro: reserveUsdMicro,
+    redeemCapRemainingUsdMicro: reserveUsdMicro,
+    mintCapRemainingUsdMicro: toBigField("psm.mintCapRemainingUsdMicro", psmCfg.mintCapRemainingUsdMicro, 0n),
+    frozen: Boolean(psmCfg.frozen),
+    seized: Boolean(psmCfg.seized),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. Offline Multi-Chain Deterministic Sample Fixtures (6 chains, 3 routes, all 4 stress regimes)
+// ---------------------------------------------------------------------------------------------------------------
+export function buildSampleScenarios(nowMs = Date.now()) {
+  const ts = Number(nowMs);
+  return [
+    // 1. Ethereum: USDC/USDT Curve StableSwap-NG <-> UniV4 1bp CLMM (Quiet-day 5bp micro-arb, ~$500k-$1.5M flash)
+    {
+      opportunityId: "eth-usdc-usdt-curve-univ4-1bp",
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "ethereum",
+      chainId: 1,
+      pair: "USDC/USDT",
+      tokenA: "USDC",
+      tokenB: "USDT",
+      timestampMs: ts - 1200,
+      flashLoanSource: "UNIV4_SINGLETON_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 50_000n * USD_MICRO,
+      maxFlashUsdMicro: 2_000_000n * USD_MICRO,
+      curve: {
+        xp: [95_000_000n * WAD, 95_000_000n * WAD],
+        amp: ampFromA(2000n),
+        fee1e10: 1_000_000n, // 1 bp
+        offpegFeeMultiplier: 20_000_000_000n, // 2x off-peg scaling
+        idxA: 0,
+        idxB: 1,
+      },
+      clmm: {
+        // 1 USDC buys 0.99950 USDT on UniV4 -> 1 USDT buys ~1.00050 USDC (+5bp micro-depeg!)
+        // Concentrated 1bp stablecoin CLMM virtual L = $6B (~$30M TVL in +/-25bp active tick band)
+        priceAInBWad: 999_500_000_000_000_000n,
+        activeLiquidityWad: 6_000_000_000n * WAD,
+        feePips: 100n, // 1 bp
+      },
+    },
+    // 2. Ethereum: USDS/USDC Sky LitePSM (0bp tin/tout) <-> Curve StableSwap-NG (Moderate 38bp dislocation)
+    {
+      opportunityId: "eth-usds-usdc-sky-litepsm",
+      routeKind: "PSM_DEX_ARB",
+      chainName: "ethereum",
+      chainId: 1,
+      pair: "USDS/USDC",
+      protocolStable: "USDS",
+      reserveGem: "USDC",
+      timestampMs: ts - 1500,
+      flashLoanSource: "MORPHO_BLUE_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 25_000n * USD_MICRO,
+      maxFlashUsdMicro: 2_000_000n * USD_MICRO,
+      psm: {
+        protocol: "SKY_LITE_PSM",
+        tinBps: 0n,
+        toutBps: 0n,
+        reserveAvailableUsdMicro: 1_500_000n * USD_MICRO,
+        redeemCapRemainingUsdMicro: 1_500_000n * USD_MICRO,
+        mintCapRemainingUsdMicro: 5_000_000n * USD_MICRO,
+        frozen: false,
+      },
+      dex: {
+        kind: "clmm_1bp",
+        // USDS trades at $0.9962 (38 bp discount) on DEX
+        priceStableInGemWad: 996_200_000_000_000_000n,
+        activeLiquidityWad: 120_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 3. Ethereum: GHO/USDC Aave GSM (10bp fee, strict cap) <-> UniV3 1bp CLMM (Moderate 48bp dislocation)
+    {
+      opportunityId: "eth-gho-usdc-aave-gsm",
+      routeKind: "PSM_DEX_ARB",
+      chainName: "ethereum",
+      chainId: 1,
+      pair: "GHO/USDC",
+      protocolStable: "GHO",
+      reserveGem: "USDC",
+      timestampMs: ts - 1600,
+      flashLoanSource: "MORPHO_BLUE_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 20_000n * USD_MICRO,
+      maxFlashUsdMicro: 1_000_000n * USD_MICRO,
+      psm: {
+        protocol: "AAVE_GHO_GSM",
+        tinBps: 10n,
+        toutBps: 10n,
+        reserveAvailableUsdMicro: 420_000n * USD_MICRO, // Hard PSM liquidity cap!
+        redeemCapRemainingUsdMicro: 420_000n * USD_MICRO,
+        mintCapRemainingUsdMicro: 800_000n * USD_MICRO,
+        frozen: false,
+      },
+      dex: {
+        kind: "clmm_1bp",
+        // GHO trades at $0.9952 (48 bp discount)
+        priceStableInGemWad: 995_200_000_000_000_000n,
+        activeLiquidityWad: 85_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 4. Ethereum: BOLD/USDC Curve StableSwap-NG <-> PSM (Stress event 180bp depeg -> DEPEG_PANIC_ALERT!)
+    {
+      opportunityId: "eth-bold-usdc-stress-psm",
+      routeKind: "PSM_DEX_ARB",
+      chainName: "ethereum",
+      chainId: 1,
+      pair: "BOLD/USDC",
+      protocolStable: "BOLD",
+      reserveGem: "USDC",
+      timestampMs: ts - 900,
+      flashLoanSource: "BALANCER_VAULT_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 25_000n * USD_MICRO,
+      maxFlashUsdMicro: 1_500_000n * USD_MICRO,
+      psm: {
+        protocol: "LIQUITY_BOLD_PSM",
+        tinBps: 15n,
+        toutBps: 15n,
+        reserveAvailableUsdMicro: 650_000n * USD_MICRO,
+        redeemCapRemainingUsdMicro: 650_000n * USD_MICRO,
+        mintCapRemainingUsdMicro: 1_000_000n * USD_MICRO,
+        frozen: false,
+      },
+      dex: {
+        kind: "clmm_1bp",
+        // BOLD drops to $0.9820 (180 bp stress dislocation, well inside 1000 bp hard breaker)
+        priceStableInGemWad: 982_000_000_000_000_000n,
+        activeLiquidityWad: 45_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 5. Ethereum: DAI/crvUSD/USDe Curve StableSwap-NG 3-pool <-> 1bp CLMM (Quiet 6bp micro-arb)
+    {
+      opportunityId: "eth-crvusd-usde-curve-ng",
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "ethereum",
+      chainId: 1,
+      pair: "crvUSD/USDe",
+      tokenA: "crvUSD",
+      tokenB: "USDe",
+      timestampMs: ts - 1800,
+      flashLoanSource: "MORPHO_BLUE_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 50_000n * USD_MICRO,
+      maxFlashUsdMicro: 1_200_000n * USD_MICRO,
+      curve: {
+        xp: [48_000_000n * WAD, 46_000_000n * WAD, 44_000_000n * WAD], // [crvUSD, USDe, DAI]
+        amp: ampFromA(1500n),
+        fee1e10: 1_000_000n,
+        offpegFeeMultiplier: 30_000_000_000n, // 3x off-peg scaling
+        idxA: 0,
+        idxB: 1,
+      },
+      clmm: {
+        priceAInBWad: 999_400_000_000_000_000n, // 6 bp dislocation
+        activeLiquidityWad: 3_500_000_000n * WAD, // Concentrated 1bp CLMM virtual L
+        feePips: 100n,
+      },
+    },
+    // 6. HyperEVM: feUSD/USDC Felix PSM <-> HyperEVM 1bp CLMM (Moderate 55bp dislocation)
+    {
+      opportunityId: "hyperevm-feusd-usdc-felix-psm",
+      routeKind: "PSM_DEX_ARB",
+      chainName: "hyperevm",
+      chainId: 999,
+      pair: "feUSD/USDC",
+      protocolStable: "feUSD",
+      reserveGem: "USDC",
+      timestampMs: ts - 1100,
+      flashLoanSource: "UNIV4_SINGLETON_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 10_000n * USD_MICRO,
+      maxFlashUsdMicro: 800_000n * USD_MICRO,
+      psm: {
+        protocol: "FELIX_PSM",
+        tinBps: 10n,
+        toutBps: 12n,
+        reserveAvailableUsdMicro: 350_000n * USD_MICRO,
+        redeemCapRemainingUsdMicro: 350_000n * USD_MICRO,
+        mintCapRemainingUsdMicro: 500_000n * USD_MICRO,
+        frozen: false,
+      },
+      dex: {
+        kind: "clmm_1bp",
+        priceStableInGemWad: 994_500_000_000_000_000n, // 55 bp discount
+        activeLiquidityWad: 25_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 7. HyperEVM: USDH/USDT0 Curve StableSwap-NG <-> 1bp CLMM (Quiet 7bp micro-arb)
+    {
+      opportunityId: "hyperevm-usdh-usdt0-curve-clmm",
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "hyperevm",
+      chainId: 999,
+      pair: "USDH/USDT0",
+      tokenA: "USDH",
+      tokenB: "USDT0",
+      timestampMs: ts - 1300,
+      flashLoanSource: "UNIV4_SINGLETON_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 15_000n * USD_MICRO,
+      maxFlashUsdMicro: 600_000n * USD_MICRO,
+      curve: {
+        xp: [24_000_000n * WAD, 24_000_000n * WAD],
+        amp: ampFromA(1000n),
+        fee1e10: 1_000_000n,
+        offpegFeeMultiplier: 20_000_000_000n,
+        idxA: 0,
+        idxB: 1,
+      },
+      clmm: {
+        priceAInBWad: 1_000_700_000_000_000_000n, // 7 bp micro-premium on CLMM
+        activeLiquidityWad: 1_800_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 8. Avalanche: AUSD/USDC/USDt Curve StableSwap-NG <-> 1bp CLMM (Quiet 5.5bp micro-arb)
+    {
+      opportunityId: "avax-ausd-usdc-curve-clmm",
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "avalanche",
+      chainId: 43114,
+      pair: "AUSD/USDC",
+      tokenA: "AUSD",
+      tokenB: "USDC",
+      timestampMs: ts - 1400,
+      flashLoanSource: "BALANCER_VAULT_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 20_000n * USD_MICRO,
+      maxFlashUsdMicro: 900_000n * USD_MICRO,
+      curve: {
+        xp: [30_000_000n * WAD, 30_000_000n * WAD, 28_000_000n * WAD], // [AUSD, USDC, USDt]
+        amp: ampFromA(1200n),
+        fee1e10: 1_000_000n,
+        offpegFeeMultiplier: 20_000_000_000n,
+        idxA: 0,
+        idxB: 1,
+      },
+      clmm: {
+        priceAInBWad: 999_450_000_000_000_000n, // 5.5 bp micro-depeg
+        activeLiquidityWad: 2_500_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 9. X Layer: USDC/USDT Curve StableSwap-NG <-> 1bp CLMM (Quiet 6.5bp micro-arb)
+    {
+      opportunityId: "xlayer-usdc-usdt-curve-clmm",
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "xlayer",
+      chainId: 196,
+      pair: "USDC/USDT",
+      tokenA: "USDC",
+      tokenB: "USDT",
+      timestampMs: ts - 1700,
+      flashLoanSource: "UNIV3_FLASH_SWAP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 15_000n * USD_MICRO,
+      maxFlashUsdMicro: 500_000n * USD_MICRO,
+      curve: {
+        xp: [18_000_000n * WAD, 18_000_000n * WAD],
+        amp: ampFromA(1500n),
+        fee1e10: 1_000_000n,
+        offpegFeeMultiplier: 20_000_000_000n,
+        idxA: 0,
+        idxB: 1,
+      },
+      clmm: {
+        priceAInBWad: 999_350_000_000_000_000n, // 6.5 bp micro-depeg
+        activeLiquidityWad: 1_600_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 10. Base: crvUSD/USDC/USDbC Curve StableSwap-NG <-> UniV4 1bp CLMM (Moderate 24bp dislocation)
+    {
+      opportunityId: "base-crvusd-usdc-curve-univ4",
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "base",
+      chainId: 8453,
+      pair: "crvUSD/USDC",
+      tokenA: "crvUSD",
+      tokenB: "USDC",
+      timestampMs: ts - 1000,
+      flashLoanSource: "MORPHO_BLUE_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 25_000n * USD_MICRO,
+      maxFlashUsdMicro: 1_200_000n * USD_MICRO,
+      l1DataFeeUsdMicro: 80_000n, // $0.08 L1 blob fee
+      curve: {
+        xp: [35_000_000n * WAD, 35_000_000n * WAD, 12_000_000n * WAD], // [crvUSD, USDC, USDbC]
+        amp: ampFromA(1500n),
+        fee1e10: 1_000_000n,
+        offpegFeeMultiplier: 25_000_000_000n,
+        idxA: 0,
+        idxB: 1,
+      },
+      clmm: {
+        priceAInBWad: 997_600_000_000_000_000n, // 24 bp dislocation
+        activeLiquidityWad: 90_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 11. Plasma: USDT0/USDe Curve StableSwap-NG <-> 1bp CLMM (Stress 135bp dislocation -> DEPEG_PANIC_ALERT)
+    {
+      opportunityId: "plasma-usdt0-usde-stress-arb",
+      routeKind: "CURVE_CLMM_ARB",
+      chainName: "plasma",
+      chainId: 9745,
+      pair: "USDT0/USDe",
+      tokenA: "USDT0",
+      tokenB: "USDe",
+      timestampMs: ts - 1250,
+      flashLoanSource: "UNIV4_SINGLETON_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 20_000n * USD_MICRO,
+      maxFlashUsdMicro: 800_000n * USD_MICRO,
+      curve: {
+        xp: [22_000_000n * WAD, 22_000_000n * WAD],
+        amp: ampFromA(1000n),
+        fee1e10: 1_000_000n,
+        offpegFeeMultiplier: 30_000_000_000n,
+        idxA: 0,
+        idxB: 1,
+      },
+      clmm: {
+        priceAInBWad: 1_013_500_000_000_000_000n, // 135 bp USDe discount / USDT0 premium
+        activeLiquidityWad: 32_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+    // 12. Broken-Peg Fail-Closed Guardrail Scenario: Unbacked stable drops 1600bp ($0.84) > 1000bp -> BROKEN_PEG_BLOCKED!
+    {
+      opportunityId: "eth-unbacked-usdx-broken-peg-blocked",
+      routeKind: "PSM_DEX_ARB",
+      chainName: "ethereum",
+      chainId: 1,
+      pair: "USDX/USDC",
+      protocolStable: "USDX",
+      reserveGem: "USDC",
+      timestampMs: ts - 800,
+      flashLoanSource: "MORPHO_BLUE_0BP",
+      flashLoanFeeBps: 0n,
+      minFlashUsdMicro: 10_000n * USD_MICRO,
+      maxFlashUsdMicro: 1_000_000n * USD_MICRO,
+      psm: {
+        protocol: "BUCKET_PSM",
+        tinBps: 10n,
+        toutBps: 10n,
+        reserveAvailableUsdMicro: 500_000n * USD_MICRO,
+        redeemCapRemainingUsdMicro: 500_000n * USD_MICRO,
+        mintCapRemainingUsdMicro: 500_000n * USD_MICRO,
+        frozen: false,
+      },
+      dex: {
+        kind: "clmm_1bp",
+        // $0.8400 -> 1600 bp depeg > 1000 bp hard circuit breaker -> MUST FAIL CLOSED!
+        priceStableInGemWad: 840_000_000_000_000_000n,
+        activeLiquidityWad: 40_000_000n * WAD,
+        feePips: 100n,
+      },
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. Multi-Chain Orchestrated Scanner Entry Point
+// ---------------------------------------------------------------------------------------------------------------
+async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs) {
+  const feeData = await getEip1559FeeWei(rpc);
+  const blockTimestampMs = Number(feeData.blockTimestampS) * 1000;
+  const hydrated = {
+    ...rawOpp,
+    timestampMs: blockTimestampMs > 0 ? blockTimestampMs : nowMs,
+    baseFeeWei: feeData.baseFeeWei,
+    priorityFeeWei: feeData.priorityFeeWei,
+  };
+  if (rawOpp.routeKind === "CURVE_CLMM_ARB") {
+    const [curveState, clmmState] = await Promise.all([
+      fetchCurvePoolOnChain(rpc, rawOpp.curve),
+      fetchClmmPoolOnChain(rpc, rawOpp.clmm),
+    ]);
+    hydrated.curve = { ...rawOpp.curve, ...curveState };
+    hydrated.clmm = { ...rawOpp.clmm, ...clmmState };
+  } else if (rawOpp.routeKind === "PSM_DEX_ARB") {
+    const psmState = await fetchPsmOnChain(rpc, rawOpp.psm);
+    const dexState = rawOpp.dex.kind === "curve_stableswap_ng"
+      ? await fetchCurvePoolOnChain(rpc, rawOpp.dex)
+      : await fetchClmmPoolOnChain(rpc, rawOpp.dex);
+    hydrated.psm = { ...rawOpp.psm, ...psmState };
+    hydrated.dex = { ...rawOpp.dex, ...dexState };
+  }
+  return hydrated;
+}
+
+export async function scanStableDepegs({
+  cfg = {},
+  rpcByChain = new Map(),
+  opportunities = null,
+  nowMs = Date.now(),
+  sample = false,
+} = {}) {
+  const scanner = "stablecoin_depeg_psm";
+  try {
+    const sourceList = sample
+      ? buildSampleScenarios(nowMs)
+      : Array.isArray(opportunities)
+        ? opportunities
+        : [];
+
+    if (!sample && !sourceList.length) {
+      return {
+        scanner,
+        status: "IDLE_NO_CONFIG",
+        error: null,
+        results: [],
+        plans: [],
+        byChain: {},
+        byRegime: {},
+        summary: {
+          evaluated: 0,
+          actionable: 0,
+          blocked: 0,
+          skipped: 0,
+          totalNetProfitUsdMicro: 0n,
+          detail: "No STABLE_DEPEG_POOLS_FILE configured; run with --sample for offline multi-chain verification",
+        },
+      };
+    }
+
+    const evalCfg = {
+      minNetProfitUsdMicro: cfg.minNetProfitUsdMicro ?? 2n * USD_MICRO,
+      minNetMarginBps: cfg.minNetMarginBps ?? 0n,
+      maxTelemetryAgeMs: cfg.maxTelemetryAgeMs ?? 30_000,
+      stressThresholds: cfg.stressThresholds ?? DEFAULT_STRESS_THRESHOLDS,
+    };
+
+    const results = [];
+    const plans = [];
+    const byChain = {};
+    const byRegime = {
+      [DEPEG_REGIMES.QUIET_MICRO_ARB]: 0,
+      [DEPEG_REGIMES.MODERATE_DISLOCATION]: 0,
+      [DEPEG_REGIMES.DEPEG_PANIC_ALERT]: 0,
+      [DEPEG_REGIMES.BROKEN_PEG_BLOCKED]: 0,
+    };
+
+    for (const raw of sourceList) {
+      try {
+        let item = raw;
+        if (!sample && raw.onChain) {
+          const rpc = rpcByChain.get(raw.chainName);
+          if (!rpc) {
+            results.push({
+              opportunityId: raw.opportunityId ?? "unknown",
+              routeKind: raw.routeKind ?? "UNKNOWN",
+              chainName: raw.chainName ?? "unknown",
+              chainId: raw.chainId ?? 0,
+              pair: raw.pair ?? "unknown",
+              status: "SKIPPED",
+              actionable: false,
+              regime: null,
+              depegBp: null,
+              skipReason: "NO_RPC_FOR_CHAIN",
+              plan: null,
+            });
+            continue;
+          }
+          item = await hydrateOnChainOpportunity(raw, rpc, nowMs);
+        }
+        const ev = evaluateOpportunity(item, evalCfg, nowMs);
+        results.push(ev);
+        if (ev.regime && ev.regime in byRegime) byRegime[ev.regime]++;
+        if (!byChain[ev.chainName]) {
+          byChain[ev.chainName] = { evaluated: 0, actionable: 0, blocked: 0, skipped: 0, netProfitUsdMicro: 0n };
+        }
+        const cb = byChain[ev.chainName];
+        cb.evaluated++;
+        if (ev.status === "ACTIONABLE" && ev.plan) {
+          cb.actionable++;
+          cb.netProfitUsdMicro += ev.plan.netProfitUsdMicro;
+          plans.push(ev.plan);
+        } else if (ev.status === "BLOCKED") {
+          cb.blocked++;
+        } else {
+          cb.skipped++;
+        }
+      } catch (e) {
+        results.push({
+          opportunityId: raw?.opportunityId ?? "unknown",
+          routeKind: raw?.routeKind ?? "UNKNOWN",
+          chainName: raw?.chainName ?? "unknown",
+          chainId: raw?.chainId ?? 0,
+          pair: raw?.pair ?? "unknown",
+          status: "ERROR",
+          actionable: false,
+          regime: null,
+          depegBp: null,
+          skipReason: e instanceof SafetyError ? e.code : "EVAL_ERROR",
+          error: errText(e, 160),
+          plan: null,
+        });
+      }
+    }
+
+    plans.sort((a, b) => (a.netProfitUsdMicro > b.netProfitUsdMicro ? -1 : a.netProfitUsdMicro < b.netProfitUsdMicro ? 1 : 0));
+
+    const blockedCount = results.filter((r) => r.status === "BLOCKED").length;
+    const skippedCount = results.filter((r) => r.status === "SKIPPED").length;
+    const errorCount = results.filter((r) => r.status === "ERROR").length;
+    const totalNetProfitUsdMicro = plans.reduce((s, p) => s + p.netProfitUsdMicro, 0n);
+
+    return {
+      scanner,
+      status: errorCount > 0 && plans.length === 0 ? "ERROR" : "OK",
+      error: errorCount > 0 ? `${errorCount} evaluation error(s)` : null,
+      results,
+      plans,
+      byChain,
+      byRegime,
+      summary: {
+        evaluated: results.length,
+        actionable: plans.length,
+        blocked: blockedCount,
+        skipped: skippedCount,
+        errors: errorCount,
+        chainsCovered: Object.keys(byChain).sort(),
+        totalNetProfitUsdMicro,
+        totalNetProfitUsd: formatScaled(totalNetProfitUsdMicro, 6),
+        topOpportunityId: plans[0]?.opportunityId ?? null,
+        topNetProfitUsdMicro: plans[0]?.netProfitUsdMicro ?? 0n,
+      },
+    };
+  } catch (e) {
+    return {
+      scanner,
+      status: "ERROR",
+      error: e instanceof SafetyError ? e.code : "SCAN_ERROR",
+      results: [],
+      plans: [],
+      byChain: {},
+      byRegime: {},
+      summary: { detail: errText(e, 180) },
+    };
+  }
+}
+
+export function parseDecimalUsdMicro(name, val) {
+  return parseDecimalToScaled(name, val, 6);
+}
