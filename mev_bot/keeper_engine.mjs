@@ -400,12 +400,16 @@ export function virtualExecutorOverrides(artifact, whitelist) {
 //   OK --revert--> OK (streak + 1, its gas into the rolling window)
 //   OK --APEX_MAX_CONSECUTIVE_REVERTS in a row--> COOLDOWN (APEX_REVERT_COOLDOWN_S; 0 = TRIPPED) --time--> OK, streak 0
 //   any --rolling revert gas >= budget | timeout | ambiguous send | pending nonce | operator HYPE floor--> TRIPPED
-//   TRIPPED --owner deletes HALT--> OK (streak, cooldown and rolling window cleared: the owner's explicit decision)
+//   TRIPPED --owner deletes HALT--> OK (streak, cooldown and rolling window cleared: the owner's explicit decision).
+//            Only a HALT this breaker actually WROTE can be "deleted by the owner": if writing it failed (disk full,
+//            read-only, permissions) the trip stays in force and the write is retried on every check.
+//   any --breaker_state.json cannot be written--> BLOCKED until a save succeeds again (never resumes on stale state)
 //   any --day's gas >= APEX_MAX_DAILY_GAS_HYPE--> BLOCKED until UTC midnight
 //   load: state file unreadable / not JSON / invalid field --> CORRUPT (HALT written, the file is never overwritten);
 //         sends stay refused until the file parses again or is removed (and HALT is deleted)
 // -------------------------------------------------------------------------------------------------------------
 const BREAKER_SCHEMA = "APEX_MEV_BREAKER_V2";
+const MAX_DATE_MS = 8.64e15;                    // the largest valid JS Date
 const WEI_RE = /^\d{1,60}$/;
 
 /** Validate a persisted breaker state; { error } on anything malformed (fail closed: nothing is silently reset). */
@@ -418,11 +422,11 @@ export function parseBreakerState(s) {
     if (typeof v !== "string" || !WEI_RE.test(v)) throw new Error(`${k} is not a wei integer string`);
     return BigInt(v);
   };
-  const finite = (k, dflt, { min = 0, nullable = false } = {}) => {
+  const finite = (k, dflt, { min = 0, max = Number.MAX_VALUE, nullable = false } = {}) => {
     const v = s[k];
     if (v === undefined) return dflt;
     if (v === null && nullable) return null;
-    if (typeof v !== "number" || !Number.isFinite(v) || v < min) throw new Error(`${k} is not a finite number >= ${min}`);
+    if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) throw new Error(`${k} is not a finite number in [${min}, ${max}]`);
     return v;
   };
   try {
@@ -431,11 +435,16 @@ export function parseBreakerState(s) {
       dailyGasWei: wei("dailyGasWei", true),
       dailyPriorityWei: wei("dailyPriorityWei", false),
       consecutiveReverts: finite("consecutiveReverts", 0),
-      cooldownUntil: finite("cooldownUntil", 0),
+      cooldownUntil: finite("cooldownUntil", 0, { max: MAX_DATE_MS }),   // a valid Date: toISOString() cannot throw
       lastHypeUsd: finite("lastHypeUsd", null, { nullable: true, min: 0 }),
       tripped: null,
+      haltWritten: false,
       revertWindow: [],
     };
+    if (s.haltWritten !== undefined) {
+      if (typeof s.haltWritten !== "boolean") throw new Error("haltWritten is not a boolean");
+      out.haltWritten = s.haltWritten;
+    }
     if (!Number.isInteger(out.consecutiveReverts)) throw new Error("consecutiveReverts is not an integer");
     if (s.tripped !== undefined && s.tripped !== null) {
       if (typeof s.tripped !== "string") throw new Error("tripped is not a string");
@@ -444,7 +453,7 @@ export function parseBreakerState(s) {
     if (s.revertWindow !== undefined) {
       if (!Array.isArray(s.revertWindow) || s.revertWindow.length > 100_000) throw new Error("revertWindow is not a list");
       for (const r of s.revertWindow) {
-        const ok = r && typeof r === "object" && Number.isFinite(r.t) && r.t >= 0 && (r.usd === null || (Number.isFinite(r.usd) && r.usd >= 0));
+        const ok = r && typeof r === "object" && Number.isFinite(r.t) && r.t >= 0 && r.t <= MAX_DATE_MS && (r.usd === null || (Number.isFinite(r.usd) && r.usd >= 0));
         if (!ok) throw new Error("revertWindow has an invalid entry");
         out.revertWindow.push({ t: r.t, usd: r.usd });
       }
@@ -476,6 +485,8 @@ export class Breaker {
     this.cooldownUntil = 0;
     this.lastHypeUsd = null;
     this.tripped = null;
+    this.haltWritten = false;      // true only once THIS breaker wrote the HALT file for the current trip
+    this.persistError = null;      // set while breaker_state.json cannot be written: sends stay blocked
     this.corrupt = null;
     this._load();
   }
@@ -518,39 +529,54 @@ export class Breaker {
     this.cooldownUntil = s.cooldownUntil;
     this.lastHypeUsd = s.lastHypeUsd;
     this.revertWindow = s.revertWindow;
-    if (s.tripped) this.tripped = s.tripped;
+    if (s.tripped) {
+      this.tripped = s.tripped;
+      // a trip whose HALT was never written cannot have been resumed by the owner: it is re-written and stays in force
+      this.haltWritten = s.haltWritten === true;
+    }
   }
 
   _markCorrupt(why) {
     const reason = `BREAKER_STATE_CORRUPT: ${path.basename(this.stateFile)} ${why}; fix or remove it, then delete HALT, to resume`;
     const first = !this.corrupt;
     this.corrupt = reason;
-    if (first) this._writeHalt(reason);
+    if (first) {
+      // also a trip: once the file is fixed or removed, sending still waits for the owner to delete the HALT
+      if (!this.tripped) this.tripped = reason;
+      this.haltWritten = this._writeHalt(reason);
+    }
   }
 
+  /** Persist the state; false (and persistError latched, which blocks sending) when it cannot be written. */
   _save() {
-    if (!this.stateFile || this.corrupt) return;   // a corrupt file is evidence: it is never overwritten
+    if (!this.stateFile) return true;
+    if (this.corrupt) return false;                // a corrupt file is evidence: it is never overwritten
     try {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
       const tmp = `${this.stateFile}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({
         schema: BREAKER_SCHEMA, day: this.day, dailyGasWei: this.dailyGasWei.toString(), dailyPriorityWei: this.dailyPriorityWei.toString(),
         consecutiveReverts: this.consecutiveReverts, cooldownUntil: this.cooldownUntil, lastHypeUsd: this.lastHypeUsd,
-        tripped: this.tripped, revertWindow: this.revertWindow,
+        tripped: this.tripped, haltWritten: this.haltWritten, revertWindow: this.revertWindow,
       }) + "\n");
       fs.renameSync(tmp, this.stateFile);
-    } catch {
-      // the in-memory state still applies to this process
+      this.persistError = null;
+      return true;
+    } catch (err) {
+      this.persistError = `BREAKER_STATE_UNWRITABLE: ${path.basename(this.stateFile)} could not be saved (${err?.code || "error"}); sending stays blocked until it can`;
+      return false;
     }
   }
 
+  /** Write the HALT file; true only when it is on disk (a failed write never counts as written). */
   _writeHalt(reason) {
-    if (!this.haltFile) return;
+    if (!this.haltFile) return false;
     try {
       fs.mkdirSync(path.dirname(this.haltFile), { recursive: true });
       fs.writeFileSync(this.haltFile, `${new Date(this.now()).toISOString()} ${reason}\nDelete this file to resume broadcasting (the running keeper picks it up).\n`, "utf-8");
+      return fs.existsSync(this.haltFile);
     } catch {
-      // the in-memory trip still blocks this process
+      return false;                                // the in-memory trip still blocks this process
     }
   }
 
@@ -577,7 +603,9 @@ export class Breaker {
       maxRollingRevertGasUsd: Number.isFinite(this.maxRollingRevertGasUsd) ? this.maxRollingRevertGasUsd : null,
       revertWindowS: this.revertWindowMs / 1000,
       tripped: this.tripped,
+      haltWritten: this.haltWritten,
       corrupt: this.corrupt,
+      persistError: this.persistError,
     };
   }
 
@@ -614,6 +642,7 @@ export class Breaker {
       this._load();                                // the owner may have fixed or removed the file
       if (this.corrupt) return { ok: false, reason: this.corrupt };
     }
+    if (this.persistError && !this._save()) return { ok: false, reason: this.persistError };
     const haltPresent = this.haltFile && fs.existsSync(this.haltFile);
     if (haltPresent) {
       let why = "HALT file present";
@@ -625,15 +654,24 @@ export class Breaker {
       return { ok: false, reason: why };
     }
     if (this.tripped) {
-      if (this.haltFile) {
-        // The trip wrote the HALT file; the owner deleting it is the explicit decision to resume.
-        this.tripped = null;
-        this.consecutiveReverts = 0;
-        this.cooldownUntil = 0;
-        this.revertWindow = [];
+      if (!this.haltFile) return { ok: false, reason: this.tripped };
+      if (!this.haltWritten) {
+        // The HALT was never written: no owner can have deleted it. Retry the write and stay halted either way; the
+        // owner deleting the HALT once it exists is the decision to resume.
+        this.haltWritten = this._writeHalt(this.tripped);
         this._save();
-      } else {
-        return { ok: false, reason: this.tripped };
+        return { ok: false, reason: this.haltWritten ? this.tripped : `${this.tripped} (HALT file could not be written; still halted)` };
+      }
+      // The trip wrote the HALT file and it is gone: the owner's explicit decision to resume.
+      const before = { tripped: this.tripped, consecutiveReverts: this.consecutiveReverts, cooldownUntil: this.cooldownUntil, revertWindow: this.revertWindow };
+      this.tripped = null;
+      this.haltWritten = false;
+      this.consecutiveReverts = 0;
+      this.cooldownUntil = 0;
+      this.revertWindow = [];
+      if (!this._save()) {
+        Object.assign(this, before, { haltWritten: true });   // the resume is not durable yet: keep the trip until it is
+        return { ok: false, reason: this.persistError };
       }
     }
     if (this.cooldownUntil) {
@@ -642,7 +680,7 @@ export class Breaker {
       }
       this.cooldownUntil = 0;
       this.consecutiveReverts = 0;
-      this._save();
+      if (!this._save()) return { ok: false, reason: this.persistError };
     }
     const rolling = this._rollingBreached();
     if (rolling != null) return { ok: false, reason: `ROLLING_REVERT_GAS_BUDGET: $${Number.isFinite(rolling) ? rolling.toFixed(4) : "unbounded"} of revert gas in the last ${this.revertWindowMs / 1000} s` };
@@ -653,7 +691,7 @@ export class Breaker {
 
   trip(reason) {
     this.tripped = String(reason).slice(0, 400);
-    this._writeHalt(this.tripped);
+    this.haltWritten = this._writeHalt(this.tripped);
     this._save();
   }
 
@@ -777,7 +815,7 @@ export function createKeeper({
       throw new Error(`eth_usingBigBlocks(${address}) failed (${errText(err, 120)}): refusing to arm without knowing the operator's block size`);
     }
     if (r === false) return { checked: true, usingBigBlocks: false };
-    if (r === true) throw new Error(`operator ${address} is on BIG blocks (eth_usingBigBlocks = true): run npm run big-blocks:off before arming`);
+    if (r === true) throw new Error(`operator ${address} is on BIG blocks (eth_usingBigBlocks = true): switch it off first with APEX_DEPLOY_ARMED=1 node mev_bot/hl_big_blocks.mjs --off --broadcast (npm run big-blocks:off is a dry run)`);
     throw new Error(`eth_usingBigBlocks(${address}) returned ${errText(JSON.stringify(r), 60)}: refusing to arm`);
   }
 
@@ -835,12 +873,13 @@ export function createKeeper({
   }
 
   // ---- simulation / execution -------------------------------------------------------------------------------
-  async function simulate(fn, args) {
+  /** Price a call on the (virtual) executor at "latest". `via` (default: the scan rpc) is the endpoint asked. */
+  async function simulate(fn, args, via = rpc) {
     const data = iface.encodeFunctionData(fn, args);
     const params = [{ from: state.exec.from, to: state.exec.address, data, gas: ethers.toQuantity(config.maxTxGas * 4) }, "latest"];
     if (state.exec.overrides) params.push(state.exec.overrides);
     try {
-      await rpc.call("eth_call", params);
+      await via.call("eth_call", params);
       return { ok: false, reason: "DID_NOT_REVERT" };
     } catch (err) {
       const d = revertDataOf(err);
@@ -869,9 +908,9 @@ export function createKeeper({
     }
   }
 
-  async function gasContext() {
-    const blk = await rpc.call("eth_getBlockByNumber", ["latest", false]);
-    const baseFeeWei = blk?.baseFeePerGas ? BigInt(blk.baseFeePerGas) : BigInt(await rpc.call("eth_gasPrice", []));
+  async function gasContext(via = rpc) {
+    const blk = await via.call("eth_getBlockByNumber", ["latest", false]);
+    const baseFeeWei = blk?.baseFeePerGas ? BigInt(blk.baseFeePerGas) : BigInt(await via.call("eth_gasPrice", []));
     const blockGasLimit = smallBlockLimit(blk?.gasLimit ? BigInt(blk.gasLimit) : 0n);
     const headTimestamp = blk?.timestamp ? Number(BigInt(blk.timestamp)) : null;     // null: unknown (stale for sends)
     return {
@@ -1036,14 +1075,17 @@ export function createKeeper({
 
       const prov = provider || signer.provider;
       const me = await signer.getAddress();
+      // The fresh head and the re-simulation come from the SAME endpoint that will broadcast (the provider), so the
+      // state checked before signing is the state the transaction is sent into (no split brain across failover RPCs).
+      const presend = typeof prov?.send === "function" ? { call: (m, p) => prov.send(m, p) } : rpc;
       let fresh, pending, latest, balance, resim;
       try {
         [fresh, pending, latest, balance, resim] = await Promise.all([
-          gasContext(),
+          gasContext(presend),
           prov.getTransactionCount(me, "pending"),
           prov.getTransactionCount(me, "latest"),
           prov.getBalance(me),
-          simulate(best.fn, withMinProfit(best, MAX)),         // re-priced at "latest", immediately before signing
+          simulate(best.fn, withMinProfit(best, MAX), presend),   // re-priced at "latest", immediately before signing
         ]);
       } catch (err) {
         return { status: "SKIP_PRESEND_READ_ERROR", reason: errText(err, 160) };   // nothing sent, nothing charged
@@ -1060,7 +1102,8 @@ export function createKeeper({
       }
       const ageS = fresh.headTimestamp == null ? null : Math.floor(now() / 1000) - fresh.headTimestamp;
       if (ageS == null || ageS > (config.maxBlockAgeS ?? 8)) return { status: "SKIP_STALE_BLOCK", blockNumber: fresh.blockNumber, ageS };
-      if (best.pricedAtBlock != null && fresh.blockNumber - best.pricedAtBlock > (config.maxBlockLag ?? 2)) {
+      // a head BEHIND the pricing block (a lagging or different node) is as stale as one too far ahead
+      if (best.pricedAtBlock != null && (fresh.blockNumber < best.pricedAtBlock || fresh.blockNumber - best.pricedAtBlock > (config.maxBlockLag ?? 2))) {
         return { status: "SKIP_BLOCK_MOVED", pricedAt: best.pricedAtBlock, head: fresh.blockNumber };
       }
       const cost = sendCost(best, fresh.baseFeeWei);
@@ -1090,7 +1133,15 @@ export function createKeeper({
         try {
           await prov.broadcastTransaction(signed);
         } catch (err) {
-          const seen = await prov.getTransaction(hash).catch(() => null);
+          // "lookup first, never blindly resend": only a lookup that ANSWERS "not known" makes this a plain failed
+          // send; a lookup that fails leaves the transaction's fate unknown, which is a hard halt
+          let seen;
+          try {
+            seen = await prov.getTransaction(hash);
+          } catch (lookupErr) {
+            state.breaker.record({ status: "AMBIGUOUS_SEND", hypeUsd: best.hypeUsd });
+            return { status: "AMBIGUOUS_SEND", txHash: hash, reason: `broadcast failed (${errText(err, 80)}) and the lookup failed (${errText(lookupErr, 60)})` };
+          }
           if (!seen) {
             state.breaker.record({ status: "BROADCAST_ERROR", hypeUsd: best.hypeUsd });
             return { status: "BROADCAST_ERROR", reason: errText(err, 160) };

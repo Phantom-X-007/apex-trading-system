@@ -135,20 +135,40 @@ export function sleep(ms) {
 // ---------------------------------------------------------------------------------------------------------------
 const URL_TOKEN = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'`<>\\]+/gi;
 
-function redactUrlToken(tok) {
+// A host the redacted line may show: a DNS name or IP literal with an optional numeric port. Anything else in the
+// authority slot (e.g. "user:pass" of a malformed URL) is masked as well.
+const SAFE_HOST = /^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?$/;
+
+function redactUrlToken(token) {
+  // Sentence punctuation right after a bare host, as in "(https://host)" or "https://host.", stays outside the parsed
+  // URL. Only for a bare host: after a path, query or fragment everything up to the token's end is masked.
+  const trailing = token.match(/[)\]}>,.!]+$/)?.[0] ?? "";
+  const tok = trailing ? token.slice(0, -trailing.length) : token;
+  if (trailing && /[/?#;]/.test(tok.slice(tok.indexOf("://") + 3))) return redactCore(token);
+  return redactCore(tok) + trailing;
+}
+
+function redactCore(tok) {
   const i = tok.indexOf("://");
   const scheme = tok.slice(0, i).toLowerCase();
-  let rest = tok.slice(i + 3);
-  let stripped = false;
-  const at = rest.lastIndexOf("@");                      // the LAST @: a password may itself contain @ or /
-  if (at >= 0) {
-    rest = rest.slice(at + 1);
-    stripped = true;
-  }
+  const rest = tok.slice(i + 3);
+  // The authority ends at the FIRST / ? # ; (as a URL parser reads it), so nothing in the path, query or fragment
+  // can ever be taken for the host; userinfo is whatever precedes the last @ INSIDE the authority.
   const end = rest.search(/[/?#;]/);
-  const host = end < 0 ? rest : rest.slice(0, end);
+  let authority = end < 0 ? rest : rest.slice(0, end);
   const tail = end < 0 ? "" : rest.slice(end);
-  if (tail && tail !== "/") stripped = true;
+  let stripped = Boolean(tail && tail !== "/");
+  const at = authority.lastIndexOf("@");
+  let ambiguous = false;
+  if (at >= 0) {
+    authority = authority.slice(at + 1);
+    stripped = true;
+    // userinfo AND another @ in the path: a password with an unencoded "/" split it, so what follows the first @ may be
+    // part of the password, not a host. Show no host at all.
+    ambiguous = tail.split(/[?#]/)[0].includes("@");
+  }
+  const host = !ambiguous && SAFE_HOST.test(authority) ? authority : "***";
+  if (host === "***") stripped = true;
   return stripped ? `${scheme}://${host}/***` : `${scheme}://${host}`;
 }
 
@@ -281,7 +301,8 @@ export function makeRpc(url, { timeoutMs = 8000, retries = 6, userAgent = "APEX-
       try {
         return JSON.parse(text);
       } catch {
-        throw transportError(`RPC ${res.status}: ${redactUrl(text.slice(0, 120))}`);
+        // an HTML 5xx from a proxy or load balancer means the node is down: fail fast (network) so failover moves on
+        throw transportError(`RPC ${res.status}: ${redactUrl(text).slice(0, 120)}`, { network: res.status >= 500 });
       }
     }
     throw transportError("RPC retries exhausted", { network: true });
@@ -340,16 +361,22 @@ export function makeFailoverRpc(urls, { onSwitch = () => {}, now = () => Date.no
   if (!list.length) throw new Error("makeFailoverRpc needs at least one URL");
   const clients = list.map((u) => clientFactory(u, opts));
   let active = 0;
-  let switchedAt = 0;
+  let lastPrimaryProbeAt = 0;
   function order() {
-    const start = active !== 0 && now() - switchedAt >= primaryRetryMs ? 0 : active;
+    let start = active;
+    if (active !== 0 && now() - lastPrimaryProbeAt >= primaryRetryMs) {
+      // at most ONE primary probe per window: stamped the moment it is chosen, so concurrent requests and a primary
+      // that stays down never turn into a probe on every request
+      lastPrimaryProbeAt = now();
+      start = 0;
+    }
     return clients.map((_, i) => (start + i) % clients.length);
   }
   function settle(idx, err) {
     if (idx === active) return;
     const from = active;
     active = idx;
-    switchedAt = now();
+    if (idx !== 0) lastPrimaryProbeAt = now();          // the first probe of the primary is one window after the switch
     try {
       onSwitch({ from: clients[from].redacted ?? redactUrl(list[from]), to: clients[idx].redacted ?? redactUrl(list[idx]), reason: err ? errText(err, 120) : "primary back" });
     } catch {

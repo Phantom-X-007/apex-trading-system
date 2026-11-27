@@ -2,11 +2,18 @@
 # APEX MEV kit v2.2 — Tokyo Ubuntu VPS setup (Ubuntu 22.04 / 24.04, x86_64 or arm64).
 #
 # Two steps, never one root run of the app:
-#   1. As root, once:   sudo bash mev_bot/setup_tokyo_vps.sh --bootstrap-system
+#   1. As root, once, over a TAILNET SSH session:
+#        sudo --preserve-env=SSH_CONNECTION bash mev_bot/setup_tokyo_vps.sh --bootstrap-system
+#      or from the provider's out-of-band console:
+#        sudo bash mev_bot/setup_tokyo_vps.sh --bootstrap-system --console
+#        (sudo's env_reset drops SSH_CONNECTION: without it the script cannot tell a public SSH session from the
+#        console, so it refuses rather than guess.)
 #        Unattended security upgrades; Node.js from the official tarball pinned by SHA-256 (no piped installers);
-#        pm2 pinned; a non-root `apex` user (APEX_USER overrides the name) with root's SSH keys copied if it has none;
-#        then, only when Tailscale is up: an sshd drop-in (keys only, no root login) and ufw (deny incoming, SSH only
-#        on tailscale0). It refuses to touch sshd/ufw from a non-tailnet SSH session (no lockout).
+#        pm2 pinned; a non-root `apex` user (APEX_USER overrides the name) given the invoking admin's SSH keys
+#        ($SUDO_USER's, else root's; forced-command lines such as a cloud image's "Please login as ubuntu" are
+#        dropped); then, only when Tailscale is up: an sshd drop-in (keys only, no root login) and ufw (deny
+#        incoming, SSH only on tailscale0, added before any public SSH rule is removed). It refuses to touch
+#        sshd/ufw from a session it cannot place on the tailnet or console (no lockout).
 #   2. As `apex`, from its own checkout:   bash mev_bot/setup_tokyo_vps.sh
 #        Exactly the locked dependencies (npm ci, no dev tools), a recompile with the pinned solc that must match the
 #        sealed launch lock, mev_bot/.env created with mode 600, ~/.pm2 mode 700, then the read-only pre-flight.
@@ -23,19 +30,44 @@ PM2_VERSION="5.4.3"
 APEX_USER="${APEX_USER:-apex}"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/00-apex-hardening.conf"
 
+CONSOLE_ASSERTED=0
+
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-in_tailnet_session() {
-  # true when this shell is the console (no SSH) or an SSH session from a Tailscale address (100.64.0.0/10, fd7a:115c:a1e0::/48)
-  local client="${SSH_CONNECTION:-}"
-  [ -z "$client" ] && return 0
-  client="${client%% *}"
-  case "$client" in
+is_tailnet_ip() {
+  # 100.64.0.0/10 (Tailscale IPv4) or fd7a:115c:a1e0::/48 (Tailscale IPv6)
+  local ip="${1:-}" a b
+  case "$ip" in
     fd7a:115c:a1e0:*) return 0 ;;
   esac
-  local a b
-  IFS=. read -r a b _ _ <<<"$client" || return 1
+  IFS=. read -r a b _ _ <<<"$ip" || return 1
   [[ "$a" == 100 && "$b" =~ ^[0-9]+$ && "$b" -ge 64 && "$b" -le 127 ]]
+}
+
+in_tailnet_session() {
+  # True only for a session we can PLACE: an SSH session from a Tailscale address, a real console terminal, or an
+  # explicit --console. An empty SSH_CONNECTION alone proves nothing (sudo's env_reset strips it), so: fail closed.
+  local client="${SSH_CONNECTION:-}"
+  if [ -n "$client" ]; then
+    is_tailnet_ip "${client%% *}"
+    return
+  fi
+  [ "$CONSOLE_ASSERTED" = 1 ] && return 0
+  local t peer
+  t="$(tty 2>/dev/null || true)"
+  case "$t" in
+    /dev/tty[0-9]*|/dev/ttyS*|/dev/hvc*) return 0 ;;   # a real (virtual/serial/hypervisor) console
+  esac
+  # a pseudo-terminal: who -m names the login's remote peer, e.g. "admin pts/0 2026-11-27 10:00 (100.101.2.3)"
+  peer="$(who -m 2>/dev/null | sed -n 's/.*(\([^)]*\)).*/\1/p' | head -1)"
+  [ -n "$peer" ] && is_tailnet_ip "$peer"
+}
+
+usable_keys() {
+  # authorized_keys lines that can log in: no comments, no blanks, no forced-command wrappers
+  # (cloud images put 'command="echo Please login as the user ubuntu ..."' on root's keys)
+  [ -f "$1" ] || return 0
+  grep -Ev '^[[:space:]]*(#|$)' "$1" | grep -v 'command="' || true
 }
 
 install_node() {
@@ -46,7 +78,7 @@ install_node() {
     *) die "unsupported CPU $(uname -m) (x86_64 or arm64 only)" ;;
   esac
   if command -v node >/dev/null 2>&1 && [ "$(node -v)" = "$NODE_VERSION" ]; then
-    echo "Node.js $NODE_VERSION already installed"
+    echo "Node.js $NODE_VERSION already installed at $(command -v node)"
     return 0
   fi
   tarball="node-${NODE_VERSION}-linux-${arch}.tar.xz"
@@ -67,7 +99,7 @@ install_node() {
 }
 
 bootstrap_system() {
-  [ "${EUID}" -eq 0 ] || die "--bootstrap-system must run as root (sudo bash $0 --bootstrap-system)"
+  [ "${EUID}" -eq 0 ] || die "--bootstrap-system must run as root (sudo --preserve-env=SSH_CONNECTION bash $0 --bootstrap-system)"
   export DEBIAN_FRONTEND=noninteractive
 
   echo "=== [1/6] Packages + unattended security upgrades ==="
@@ -84,22 +116,37 @@ APT
 
   echo "=== [2/6] Node.js ${NODE_VERSION} (pinned tarball, SHA-256 verified) + pm2 ${PM2_VERSION} ==="
   install_node
-  if ! command -v pm2 >/dev/null 2>&1 || [ "$(pm2 -v 2>/dev/null || true)" != "$PM2_VERSION" ]; then
-    ( umask 022; /usr/local/bin/npm install -g --no-audit --no-fund "pm2@${PM2_VERSION}" )
-    ln -sf /opt/node/current/bin/pm2 /usr/local/bin/pm2
+  local npm_bin pm2_bin
+  npm_bin="$(command -v npm)" || die "npm not found next to Node.js"
+  if ! command -v pm2 >/dev/null 2>&1 || [ "$(pm2 --version 2>/dev/null || true)" != "$PM2_VERSION" ]; then
+    ( umask 022; "$npm_bin" install -g --no-audit --no-fund "pm2@${PM2_VERSION}" )
+    # wherever this Node.js lives (/opt/node or a Node installed before this script), link ITS global pm2
+    pm2_bin="$("$npm_bin" prefix -g)/bin/pm2"
+    [ -x "$pm2_bin" ] || die "pm2 ${PM2_VERSION} did not install at $pm2_bin"
+    [ "$pm2_bin" = /usr/local/bin/pm2 ] || ln -sf "$pm2_bin" /usr/local/bin/pm2
   fi
 
   echo "=== [3/6] Non-root '${APEX_USER}' user ==="
   if ! id -u "$APEX_USER" >/dev/null 2>&1; then
     adduser --disabled-password --gecos "" "$APEX_USER"
   fi
-  local home keys
+  local home keys src filtered
   home="$(getent passwd "$APEX_USER" | cut -d: -f6)"
   keys="$home/.ssh/authorized_keys"
-  if [ ! -s "$keys" ] && [ -s /root/.ssh/authorized_keys ]; then
-    install -d -m 700 -o "$APEX_USER" -g "$APEX_USER" "$home/.ssh"
-    install -m 600 -o "$APEX_USER" -g "$APEX_USER" /root/.ssh/authorized_keys "$keys"
-    echo "Copied root's SSH public keys to $keys"
+  if [ -z "$(usable_keys "$keys")" ]; then
+    # the keys of the admin who ran sudo, else root's; forced-command wrapper lines are never copied
+    src="/root/.ssh/authorized_keys"
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+      src="$(getent passwd "$SUDO_USER" | cut -d: -f6)/.ssh/authorized_keys"
+    fi
+    filtered="$(usable_keys "$src")"
+    if [ -n "$filtered" ]; then
+      install -d -m 700 -o "$APEX_USER" -g "$APEX_USER" "$home/.ssh"
+      printf '%s\n' "$filtered" >"$keys"
+      chown "$APEX_USER:$APEX_USER" "$keys"
+      chmod 600 "$keys"
+      echo "Copied $(printf '%s\n' "$filtered" | wc -l) usable SSH public key(s) from $src to $keys"
+    fi
   fi
 
   echo "=== [4/6] Tailscale must be up before SSH is locked to it ==="
@@ -110,8 +157,8 @@ Tailscale is not up (no tailscale0 interface). Install it from Tailscale's signe
 TS
     exit 2
   fi
-  in_tailnet_session || die "this SSH session does not come from your tailnet: reconnect as ssh root@$(tailscale ip -4 | head -1) (or use the provider console) and rerun, so the firewall cannot lock you out"
-  [ -s "$keys" ] || die "$APEX_USER has no SSH key in $keys: add one before root login and passwords are disabled"
+  in_tailnet_session || die "cannot place this session on the tailnet or console, so sshd/ufw were NOT changed. Reconnect with ssh <admin>@$(tailscale ip -4 | head -1) and run: sudo --preserve-env=SSH_CONNECTION bash $0 --bootstrap-system (from the provider console: add --console)"
+  [ -n "$(usable_keys "$keys")" ] || die "$APEX_USER has no usable SSH key in $keys (forced-command lines do not count): add one before root login and passwords are disabled"
 
   echo "=== [5/6] sshd hardening drop-in (keys only, no root login) ==="
   grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config \
@@ -135,12 +182,13 @@ SSHD
   systemctl reload-or-restart ssh 2>/dev/null || systemctl reload-or-restart sshd
 
   echo "=== [6/6] Firewall: deny incoming, SSH only on tailscale0 ==="
-  ufw delete allow OpenSSH >/dev/null 2>&1 || true
-  ufw delete allow 22/tcp >/dev/null 2>&1 || true
-  ufw default deny incoming
-  ufw default allow outgoing
+  # the tailnet SSH rule goes in FIRST, so no moment exists with SSH reachable on neither path
   ufw allow in on tailscale0 to any port 22 proto tcp
   ufw allow 41641/udp comment 'tailscale direct (WireGuard)'
+  ufw default deny incoming
+  ufw default allow outgoing
+  ufw delete allow OpenSSH >/dev/null 2>&1 || true
+  ufw delete allow 22/tcp >/dev/null 2>&1 || true
   ufw --force enable
   ufw status verbose
 
@@ -155,7 +203,7 @@ NEXT
 
 setup_app() {
   if [ "${EUID}" -eq 0 ]; then
-    die "refusing to set up or run the keeper as root. Run 'sudo bash $0 --bootstrap-system' once (it creates the non-root '${APEX_USER}' user), then rerun this script as ${APEX_USER}"
+    die "refusing to set up or run the keeper as root. Run 'sudo --preserve-env=SSH_CONNECTION bash $0 --bootstrap-system' once (it creates the non-root '${APEX_USER}' user), then rerun this script as ${APEX_USER}"
   fi
   command -v node >/dev/null 2>&1 || die "Node.js is missing: run the --bootstrap-system step as root first"
   [ "$(node -v | cut -d. -f1 | tr -d v)" -ge 20 ] || die "Node.js $(node -v) is older than 20: run the --bootstrap-system step"
@@ -197,8 +245,16 @@ Setup complete. Next steps (see README_DEPLOY.md):
 NEXT
 }
 
+usage="usage: sudo --preserve-env=SSH_CONNECTION bash $0 --bootstrap-system [--console]   |   bash $0   (as the non-root ${APEX_USER} user)"
 case "${1:-}" in
-  --bootstrap-system) bootstrap_system ;;
+  --bootstrap-system)
+    case "${2:-}" in
+      "") ;;
+      --console) CONSOLE_ASSERTED=1 ;;
+      *) die "$usage" ;;
+    esac
+    bootstrap_system
+    ;;
   "") setup_app ;;
-  *) die "usage: sudo bash $0 --bootstrap-system   |   bash $0   (as the non-root ${APEX_USER} user)" ;;
+  *) die "$usage" ;;
 esac

@@ -6,6 +6,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +16,7 @@ import {
   Breaker, loadConfig, createKeeper, feePlan, parseBreakerState,
 } from "../../keeper_engine.mjs";
 import {
-  redactUrl, errText, readManyMulticall, hasMulticall3, MULTICALL3, makeFailoverRpc, rpcUrlsFromEnv, createCoalescedRunner,
+  redactUrl, errText, readManyMulticall, hasMulticall3, MULTICALL3, makeFailoverRpc, makeRpc, rpcUrlsFromEnv, createCoalescedRunner,
   mapConcurrent, rpcFromEip1193, ethCall, IFACE, TOKENS, HYPERLEND, PUBLIC_RPC,
 } from "../../hyperevm_common.mjs";
 
@@ -52,7 +53,8 @@ describe("redactUrl", () => {
       ["https://polished-dawn-1234.hype-mainnet.quiknode.pro/0a1b2c3d4e5f60718293a4b5c6d7e8f9/evm", "https://polished-dawn-1234.hype-mainnet.quiknode.pro/***"],
       ["https://hyperliquid-mainnet.g.alchemy.com/v2/AbCdEf_secret-KEY", "https://hyperliquid-mainnet.g.alchemy.com/***"],
       ["https://user:s3cr3t@node.example.com:8545/", "https://node.example.com:8545/***"],
-      ["https://u:p@ss/w0rd@node.example.com/rpc", "https://node.example.com/***"],
+      ["https://u:p%40ss%2Fw0rd@node.example.com/rpc", "https://node.example.com/***"],     // an encoded password
+      ["https://u:p@ss/w0rd@node.example.com/rpc", "https://***/***"],                      // malformed: never a partial host
       ["https://rpc.example.com/?apikey=TOPSECRET&x=1", "https://rpc.example.com/***"],
       ["https://rpc.example.com#frag-secret", "https://rpc.example.com/***"],
       ["https://rpc.hyperliquid.xyz", "https://rpc.hyperliquid.xyz"],
@@ -64,6 +66,46 @@ describe("redactUrl", () => {
     assert.equal(redactUrl("no url here: reverted 0x08c379a0"), "no url here: reverted 0x08c379a0");
     assert.equal(redactUrl(null), "");
     assert.equal(redactUrl(undefined), "");
+  });
+
+  test("review fix 4: an @ in the path, query or fragment is never parsed as the host (no secret after it can leak)", () => {
+    const cases = [
+      ["https://rpc.example.com/v2/acct@SECRET123", "https://rpc.example.com/***"],
+      ["https://rpc.example.com/?key=a@SECRET123", "https://rpc.example.com/***"],
+      ["https://rpc.example.com?x=1@SECRET123", "https://rpc.example.com/***"],
+      ["https://rpc.example.com#frag@SECRET123", "https://rpc.example.com/***"],
+      ["wss://ws.example.com/path@SECRET123?k=@SECRET123", "wss://ws.example.com/***"],
+      ["wss://user:pw@ws.example.com/path@SECRET123", "wss://***/***"],           // userinfo + path @: ambiguous, no host shown
+      ["https://u:SECRET123/rest@host.example/x", "https://***/***"],
+      ["(https://rpc.hyperliquid.xyz).", "(https://rpc.hyperliquid.xyz)."],
+      ["https://[::1]:8545/SECRET123", "https://[::1]:8545/***"],
+    ];
+    for (const [raw, want] of cases) {
+      const got = redactUrl(raw);
+      assert.equal(got, want, raw);
+      assert.ok(!got.includes("SECRET123"), raw);
+    }
+  });
+
+  test("review fix 2/4: an HTML 5xx fails fast as a network error, and its body is redacted BEFORE it is truncated", async () => {
+    let hits = 0;
+    const secretUrl = "https://upstream.example/SECRETKEY0123456789abcdef/evm";
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      req.resume();
+      res.writeHead(502, { "Content-Type": "text/html" });
+      res.end(`<html>${"x".repeat(100)} bad gateway from ${secretUrl}</html>`);   // the URL straddles character 120
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const rpc = makeRpc(`http://127.0.0.1:${server.address().port}/`, { retries: 0, timeoutMs: 3000 });
+      const res = await rpc.batch([["eth_blockNumber", []], ["eth_chainId", []], ["eth_gasPrice", []]]);
+      assert.equal(hits, 1, "one POST for the whole batch: no sequential retry per request against a dead node");
+      assert.ok(res.every((r) => !r.ok && r.error.transport), "every result is a transport failure, so a failover moves on");
+      await assert.rejects(rpc.call("eth_blockNumber"), (e) => e.transport === true && e.network === true && !e.message.includes("SECRETKEY") && !e.message.includes("SECRE"));
+    } finally {
+      server.close();
+    }
   });
 
   test("masks the URL inside ethers v6 errors (message and shortMessage), before truncating", () => {
@@ -230,6 +272,42 @@ describe("RPC failover and scheduling", () => {
     assert.equal(all[0].ok, false);
   });
 
+  test("review fix 2: a primary that stays down is probed at most once per window, even under concurrent requests", async () => {
+    const hits = { a: 0, b: 0 };
+    const factory = (url) => ({
+      redacted: redactUrl(url),
+      async call() {
+        const k = url.includes("a.example") ? "a" : "b";
+        hits[k] += 1;
+        if (k === "a") throw transport("ECONNREFUSED");
+        return "ok";
+      },
+      async batch(reqs) {
+        const k = url.includes("a.example") ? "a" : "b";
+        hits[k] += 1;
+        return reqs.map(() => (k === "a" ? { ok: false, error: { message: "down", transport: true } } : { ok: true, result: "ok" }));
+      },
+    });
+    let t = 1_000_000;
+    const rpc = makeFailoverRpc(["https://a.example/K", "https://b.example/K"], { clientFactory: factory, now: () => t, primaryRetryMs: 60_000 });
+    await rpc.call("eth_blockNumber");
+    assert.equal(rpc.activeIndex(), 1);
+    assert.deepEqual(hits, { a: 1, b: 1 });
+    for (let i = 0; i < 5; i++) await rpc.call("eth_blockNumber");
+    assert.equal(hits.a, 1, "no probe inside the window");
+    t += 61_000;
+    await Promise.all(Array.from({ length: 10 }, () => rpc.call("eth_blockNumber")));
+    await rpc.batch([["eth_chainId", []]]);
+    assert.equal(hits.a, 2, "exactly one probe for 10 concurrent calls and a batch past the window");
+    t += 30_000;
+    for (let i = 0; i < 5; i++) await rpc.call("eth_blockNumber");
+    assert.equal(hits.a, 2, "the primary is still down and still not hammered");
+    t += 31_000;
+    await rpc.call("eth_blockNumber");
+    assert.equal(hits.a, 3, "the next window probes once more");
+    assert.equal(rpc.activeIndex(), 1);
+  });
+
   test("endpoint lists: APEX_HYPEREVM_RPC_URLS (comma-separated) wins, then APEX_HYPEREVM_RPC_URL, then the public node", () => {
     assert.deepEqual(rpcUrlsFromEnv({ APEX_HYPEREVM_RPC_URLS: " https://a/x , https://b/y,https://a/x,", APEX_HYPEREVM_RPC_URL: "https://c" }), ["https://a/x", "https://b/y"]);
     assert.deepEqual(rpcUrlsFromEnv({ APEX_HYPEREVM_RPC_URL: "https://c" }), ["https://c"]);
@@ -353,6 +431,85 @@ describe("rolling revert-gas breaker", () => {
     }
     assert.match(parseBreakerState({ day: "2026-11-30", dailyGasWei: "-5" }).error, /dailyGasWei/);
     assert.equal(parseBreakerState({ day: "2026-11-30", dailyGasWei: "12" }).dailyGasWei, 12n, "a v2.1 file loads as is");
+  });
+
+  test("review fix 1: a trip whose HALT file cannot be written stays in force (never mistaken for the owner deleting it)", () => {
+    const dir = tmp("nohalt");
+    const blocker = path.join(dir, "blocker");
+    fs.writeFileSync(blocker, "a FILE where the HALT directory should be: every HALT write fails");
+    const halt = path.join(blocker, "HALT");
+    const state = path.join(dir, "breaker_state.json");
+    const t = { v: Date.parse("2026-11-30T04:00:00Z") };
+    const mkb = () => new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: E18, haltFile: halt, stateFile: state, now: () => t.v, maxRollingRevertGasUsd: 5, revertCooldownS: 60 });
+    const b = mkb();
+    b.record({ status: "TX_TIMEOUT" });
+    assert.equal(fs.existsSync(halt), false);
+    assert.equal(b.haltWritten, false);
+    for (let i = 0; i < 5; i++) {
+      t.v += 1_000;
+      const g = b.canBroadcast();
+      assert.equal(g.ok, false, `check ${i}`);
+      assert.match(g.reason, /not mined in time/);
+    }
+    assert.ok(b.tripped, "the trip was not wiped");
+    assert.equal(mkb().canBroadcast().ok, false, "a restart keeps the trip whose HALT never reached the disk");
+    fs.rmSync(blocker);                                                    // the disk recovers
+    assert.equal(b.canBroadcast().ok, false, "the HALT is written now; still halted");
+    assert.ok(fs.existsSync(halt));
+    assert.equal(b.canBroadcast().ok, false, "the HALT file blocks until the owner deletes it");
+    fs.rmSync(halt);
+    assert.equal(b.canBroadcast().ok, true, "only an owner-deleted HALT this breaker wrote resumes");
+  });
+
+  test("review fix 1: an unwritable breaker_state.json fails closed until a save succeeds again", () => {
+    const dir = tmp("nostate");
+    const state = path.join(dir, "breaker_state.json");
+    fs.mkdirSync(`${state}.tmp`);                                          // a directory where the temp file goes: every save fails
+    const t = { v: Date.parse("2026-11-30T04:30:00Z") };
+    const b = new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: E18, haltFile: path.join(dir, "HALT"), stateFile: state, now: () => t.v, maxRollingRevertGasUsd: 5, revertCooldownS: 60 });
+    b.record({ status: "EXECUTED_PROFIT_CAPTURED", gasWei: 123n });
+    assert.match(b.persistError, /BREAKER_STATE_UNWRITABLE/);
+    for (let i = 0; i < 3; i++) {
+      const g = b.canBroadcast();
+      assert.equal(g.ok, false);
+      assert.match(g.reason, /BREAKER_STATE_UNWRITABLE/);
+    }
+    fs.rmdirSync(`${state}.tmp`);
+    assert.equal(b.canBroadcast().ok, true, "the next successful save lifts the block");
+    assert.equal(b.persistError, null);
+    assert.equal(JSON.parse(fs.readFileSync(state, "utf-8")).dailyGasWei, "123", "and the spend was persisted");
+  });
+
+  test("review fix 1: an owner-deleted HALT still resumes across a restart; a persisted trip with no HALT on disk does not", () => {
+    const dir = tmp("resume");
+    const halt = path.join(dir, "HALT");
+    const state = path.join(dir, "breaker_state.json");
+    const t = { v: Date.parse("2026-11-30T05:00:00Z") };
+    const mkb = () => new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: E18, haltFile: halt, stateFile: state, now: () => t.v });
+    mkb().record({ status: "AMBIGUOUS_SEND" });
+    assert.ok(fs.existsSync(halt));
+    fs.rmSync(halt);                                                       // deleted while the keeper is stopped
+    assert.equal(mkb().canBroadcast().ok, true, "the owner's resume works whether or not the keeper is running");
+    fs.writeFileSync(state, JSON.stringify({ schema: "APEX_MEV_BREAKER_V2", day: "2026-11-30", dailyGasWei: "0", tripped: "BREAKER: earlier trip", haltWritten: false }));
+    const b = mkb();
+    assert.equal(b.canBroadcast().ok, false, "a trip whose HALT never reached the disk is not a resume");
+    assert.ok(fs.existsSync(halt), "the missing HALT is written");
+    fs.rmSync(halt);
+    assert.equal(b.canBroadcast().ok, true);
+  });
+
+  test("cleanup: an out-of-range cooldownUntil in a tampered state file is corrupt (fails closed), never a RangeError", () => {
+    const dir = tmp("range");
+    const state = path.join(dir, "breaker_state.json");
+    fs.writeFileSync(state, JSON.stringify({ day: "2026-11-30", dailyGasWei: "0", cooldownUntil: 9e15 }));
+    let b;
+    assert.doesNotThrow(() => { b = new Breaker({ maxConsecutiveReverts: 3, maxDailyGasWei: E18, haltFile: path.join(dir, "HALT"), stateFile: state }); });
+    const g = b.canBroadcast();
+    assert.equal(g.ok, false);
+    assert.match(g.reason, /BREAKER_STATE_CORRUPT.*cooldownUntil/);
+    assert.doesNotThrow(() => JSON.stringify(b.snapshot()));
+    assert.match(parseBreakerState({ day: "2026-11-30", dailyGasWei: "0", revertWindow: [{ t: 9e15, usd: 1 }] }).error, /revertWindow/);
+    assert.equal(parseBreakerState({ day: "2026-11-30", dailyGasWei: "0", cooldownUntil: 8.64e15 }).cooldownUntil, 8.64e15);
   });
 
   test("timeouts and ambiguous sends stay hard instant halts; the daily gas budget still blocks until UTC midnight", () => {
@@ -593,7 +750,7 @@ describe("pre-sign guards", () => {
     profitRaw: E18, gasLimit: 500_000n, bid: { ok: true, perGasWei: gwei(1) }, pricedAtBlock: 16, ...extra,
   });
 
-  function armed({ profit = E18, head = () => ({ number: 16 }), balance = 10n * E18, receipt = { status: 1, gasUsed: 300_000n, gasPrice: gwei(1.1), logs: [] }, nonce = [7, 7], env = {}, now } = {}) {
+  function armed({ profit = E18, head = () => ({ number: 16 }), balance = 10n * E18, receipt = { status: 1, gasUsed: 300_000n, gasPrice: gwei(1.1), logs: [] }, nonce = [7, 7], env = {}, now, providerExtra = {} } = {}) {
     const sent = [];
     const provider = {
       getTransactionCount: async (_, tag) => (tag === "pending" ? nonce[0] : nonce[1]),
@@ -601,13 +758,15 @@ describe("pre-sign guards", () => {
       broadcastTransaction: async (raw) => { sent.push(ethers.Transaction.from(raw)); },
       getTransaction: async () => ({}),
       waitForTransaction: async () => (typeof receipt === "function" ? receipt() : receipt),
+      ...providerExtra,
     };
     const signer = new ethers.Wallet(ethers.Wallet.createRandom().privateKey);
-    const rpc = chainRpc({ exec: EXEC, block: head, sims: () => (typeof profit === "function" ? profit() : profit) });
+    const scanStats = {};
+    const rpc = chainRpc({ exec: EXEC, block: head, sims: () => (typeof profit === "function" ? profit() : profit), stats: scanStats });
     const { k, dir } = scanKeeper({ rpc, signer, provider, env: { APEX_MAX_DAILY_GAS_HYPE: "5", ...env }, now });
     k.state.exec = { address: EXEC, from: signer.address, overrides: null, virtual: false };
     k.state.armed = true;
-    return { k, dir, sent };
+    return { k, dir, sent, scanStats };
   }
 
   test("the winner is re-simulated at latest immediately before signing; a vanished profit aborts cleanly", async () => {
@@ -652,6 +811,51 @@ describe("pre-sign guards", () => {
     assert.equal(r.status, "BREAKER_BLOCKED");
     assert.match(r.reason, /owner stop/);
     assert.equal(h.sent.length, 0);
+  });
+
+  test("review fix 5: a head BEHIND the pricing block (a lagging or different node) is dropped as SKIP_BLOCK_MOVED", async () => {
+    const behind = armed({ head: () => ({ number: 15 }) });
+    const r = await behind.k.maybeExecute(plan(), gctx(16));
+    assert.equal(r.status, "SKIP_BLOCK_MOVED");
+    assert.equal(r.head, 15);
+    assert.equal(behind.sent.length, 0);
+  });
+
+  test("review fix 5: the pre-sign head and re-simulation come from the broadcasting endpoint, not the scan RPC", async () => {
+    const provStats = {};
+    const provRpc = chainRpc({ exec: EXEC, block: () => ({ number: 16 }), sims: () => 10n ** 15n, stats: provStats });   // profit gone HERE
+    const via = armed({ profit: E18, providerExtra: { send: (m, p) => provRpc.call(m, p) } });                              // the scan RPC still shows it
+    const r = await via.k.maybeExecute(plan(), gctx(16));
+    assert.equal(r.status, "SKIP_RESIM_PROFIT_VANISHED", "the broadcast endpoint's state decides");
+    assert.equal(provStats.eth_getBlockByNumber, 1);
+    assert.equal(provStats.sims, 1);
+    assert.equal(via.scanStats.eth_getBlockByNumber, undefined, "the scan RPC was not asked for the pre-sign head");
+    assert.equal(via.scanStats.sims, undefined, "nor for the pre-sign re-simulation");
+    assert.equal(via.sent.length, 0);
+  });
+
+  test("review fix 6: a failed broadcast whose lookup ALSO fails is an AMBIGUOUS_SEND hard halt; a lookup that answers 'unknown' is a plain failed send", async () => {
+    const amb = armed({
+      providerExtra: {
+        broadcastTransaction: async () => { throw new Error("socket hang up"); },
+        getTransaction: async () => { throw new Error("lookup timed out https://n.example/KEY9"); },
+      },
+    });
+    const r = await amb.k.maybeExecute(plan(), gctx(16));
+    assert.equal(r.status, "AMBIGUOUS_SEND");
+    assert.ok(r.txHash);
+    assert.ok(!r.reason.includes("KEY9"), "redacted");
+    assert.ok(fs.existsSync(path.join(amb.dir, "HALT")), "hard halt");
+    assert.match(amb.k.state.breaker.canBroadcast().reason, /HALT file/);
+    const unknown = armed({
+      providerExtra: {
+        broadcastTransaction: async () => { throw new Error("nonce too low"); },
+        getTransaction: async () => null,
+      },
+    });
+    assert.equal((await unknown.k.maybeExecute(plan(), gctx(16))).status, "BROADCAST_ERROR");
+    assert.equal(fs.existsSync(path.join(unknown.dir, "HALT")), false, "not a halt: counted in the revert streak");
+    assert.equal(unknown.k.state.breaker.consecutiveReverts, 1);
   });
 
   test("a pending nonce still trips the breaker", async () => {
@@ -724,7 +928,7 @@ describe("startup checks", () => {
     assert.deepEqual(ok.bigBlocks, { checked: true, usingBigBlocks: false });
     assert.equal(ok.hyperlend.ok, true);
     assert.equal(ok.treasuryChecked, true);
-    await assert.rejects(initKeeper({ bigBlocks: true }).init(), /BIG blocks/);
+    await assert.rejects(initKeeper({ bigBlocks: true }).init(), (e) => /BIG blocks/.test(e.message) && /APEX_DEPLOY_ARMED=1 node mev_bot\/hl_big_blocks\.mjs --off --broadcast/.test(e.message));
     const unsupported = await initKeeper({ bigBlocks: Object.assign(new Error("Method not found"), { code: -32601 }) }).init();
     assert.equal(unsupported.armed, true);
     assert.equal(unsupported.bigBlocks.checked, false);
@@ -862,5 +1066,22 @@ describe("telemetry and shipped files", () => {
     assert.doesNotMatch(sh, /curl[^\n|]*\|\s*(sudo\s+(-E\s+)?)?(ba)?sh\b/, "no piping a download into a shell");
     assert.doesNotMatch(sh, /deb\.nodesource\.com/);
     assert.match(sh, /EUID/, "refuses to run the app setup as root");
+  });
+
+  test("review fix 3: VPS script survives sudo env_reset, cloud forced-command keys and ufw ordering; LF only", () => {
+    const sh = fs.readFileSync(path.join(KIT, "setup_tokyo_vps.sh"), "utf-8");
+    assert.ok(!sh.includes("\r"), "LF line endings only");
+    assert.match(sh, /sudo --preserve-env=SSH_CONNECTION bash/, "tells the operator to keep SSH_CONNECTION through sudo");
+    assert.match(sh, /--console\) CONSOLE_ASSERTED=1/, "an explicit --console for the out-of-band console");
+    assert.match(sh, /\/dev\/tty\[0-9\]\*\|\/dev\/ttyS\*\|\/dev\/hvc\*\) return 0/, "only a real console tty counts as local");
+    assert.match(sh, /who -m/, "a pseudo-terminal is placed by its login peer");
+    assert.doesNotMatch(sh, /\[ -z "\$client" \] && return 0/, "an empty SSH_CONNECTION is never taken for the console");
+    assert.match(sh, /grep -v 'command="'/, "forced-command authorized_keys lines are dropped");
+    assert.match(sh, /SUDO_USER/, "the invoking admin's keys are preferred over root's");
+    const allow = sh.indexOf("ufw allow in on tailscale0 to any port 22 proto tcp");
+    const del = sh.indexOf("ufw delete allow OpenSSH");
+    assert.ok(allow > 0 && del > allow, "the tailnet SSH rule is added before any public SSH rule is deleted");
+    assert.match(sh, /prefix -g\)\/bin\/pm2/, "pm2 is linked from the Node.js actually installed");
+    assert.doesNotMatch(sh, /ln -sf \/opt\/node\/current\/bin\/pm2/);
   });
 });
