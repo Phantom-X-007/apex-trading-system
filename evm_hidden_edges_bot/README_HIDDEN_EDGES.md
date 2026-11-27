@@ -1,0 +1,82 @@
+# APEX EVM Hidden Edges Bot (Wave 17-G, Lane A)
+
+Standalone, **dry-run-only** watcher for three institutional zero-capital EVM mechanisms documented in
+[`docs/HIDDEN_ZERO_CAPITAL_EDGES_2026.md`](../docs/HIDDEN_ZERO_CAPITAL_EDGES_2026.md) (edges #5, #7, #8). Its math mirrors the
+offline Python spec in [`apex/firepit_preliq_evc_engine.py`](../apex/firepit_preliq_evc_engine.py), redone in exact `BigInt`.
+
+| Scanner | File | What it finds |
+|---|---|---|
+| Uniswap `UNIfication` `TokenJar` / `Firepit.release()` | `firepit_basket_scanner.mjs` | Prices the whole long-tail ERC-20 basket (Multicall3 balances), drops fee-on-transfer / illiquid / blocked / dust tokens, picks the optimal capped subset where `token_net_unwind > marginal_swap_gas`, and shows how much earlier than a top-4 bot the release clears the fixed UNI burn (`breakevenEarlierPct`, the 5-15 % edge). |
+| Morpho Blue `PreLiquidation` + `AdaptiveCurveIRM` | `morpho_preliq_watcher.mjs` | Predicts the **exact block** where interest accrual pushes a borrower's LTV past `preLltv` (and the block where the bonus first clears gas), long before the hard `LLTV` standard-liquidation block. Emits READY (ready `preLiquidate` calldata) and WATCH alerts. |
+| Euler V2 `EVC.batch()` | `euler_evc_scanner.mjs` | Expands every owner into all 256 virtual sub-accounts (`owner XOR id`), prices multi-collateral reverse-Dutch liquidations leg by leg (cheapest unwind first), enforces the cool-off and the liquidator sub-account post-check. |
+
+`hidden_edges_runner.mjs` runs all three in one coalesced loop. `rpc_and_safety.mjs` holds the read-only RPC client, ABI /
+Multicall3 helpers, `redactUrl`, the HALT switch and the revert-gas circuit breaker.
+
+## Safety posture (read this first)
+
+- **Dry run only.** `HIDDEN_EDGES_LIVE_ARMED=0` is the default and the only value this build runs with. `=1` (or any malformed
+  value) is **refused with exit 2**. There is no signer, no key handling, and the RPC client has a **read-only method allowlist**
+  (`eth_call`, `eth_getLogs`, `eth_getBlockByNumber`, ...); `eth_sendRawTransaction` and every other write method throw before any
+  network I/O. Going live is a separate Lane B PR with owner approval, never a flag flip here.
+- **Zero dependencies.** Node >= 20 built-ins only. No `npm install`, no `node_modules`.
+- **Fail closed.** Missing, stale (`maxTelemetryAgeMs`), future-dated, negative, `NaN`, overflowing or malformed data skips the
+  opportunity; a corrupt breaker file or unreadable HALT counts as tripped / halted.
+- **No leaks.** Every log line, error and status/event file goes through `redactUrl()` (URLs shrink to `scheme://host`).
+- **Exact math.** All token / wei / USD amounts are `BigInt` (USD micro-units `1e6`, ratios WAD `1e18`, `exp`/`ln` in RAY `1e27`).
+  Costs round up, proceeds round down.
+- **Clock domains stay separate.** Telemetry freshness uses the receipt clock vs the PC clock; Morpho `lastUpdate` and the Euler
+  cool-off use chain time vs chain time. The only cross-domain check is a coarse head-lag guard (`*_MAX_HEAD_LAG_S`, default 90 s).
+
+## Run it
+
+```powershell
+cd evm_hidden_edges_bot
+copy env.example .env           # .env is git-ignored; fill in RPC URLs and contract addresses
+node hidden_edges_runner.mjs --once --offline-sample   # deterministic fixtures, no network (try this first)
+node hidden_edges_runner.mjs --once                    # one live read-only cycle
+node hidden_edges_runner.mjs --poll-ms 3000            # coalesced loop (also: npm run watch:hidden)
+node --test test/unit/hidden_edges.test.mjs            # offline unit suite
+```
+
+Exit codes: `0` ok, `1` internal error, `2` refused (armed flag, bad config, bad usage), `3` HALT or breaker tripped (`--once`).
+
+## State and kill switch
+
+Everything lives under `state/paper/evm_hidden_edges_bot/` (git-ignored; override with `HIDDEN_EDGES_STATE_DIR` or `--state-dir`):
+
+| File | Purpose |
+|---|---|
+| `keeper_status.json` | Atomic per-cycle status: `armed:false`, `dryRun:true`, per-scanner status, breaker, alert count. |
+| `events.jsonl` | Alerts (full dry-run plans), halts, scanner errors; rotated at 5 MB, 3 files kept. |
+| `HALT` | **Kill switch.** Create the file (any content) and the next cycle scans nothing. Delete it to resume. |
+| `breaker_state.json` | Rolling revert-gas ledger. Trips -> writes `HALT` when gas in the window exceeds `HIDDEN_EDGES_MAX_REVERT_GAS_USD` or reverts come `HIDDEN_EDGES_MAX_CONSECUTIVE_REVERTS` in a row. |
+
+Scanners that are not configured report `UNCONFIGURED` (never a crash). Run one instance per chain (separate env and state dir).
+
+## Configuration
+
+`env.example` lists every variable with placeholders only. Operator-supplied inputs are strict-schema JSON files:
+
+- **Firepit:** `FIREPIT_TOKEN_LIST_FILE` (`[{address, symbol, decimals, feeOnTransfer?, illiquid?, blocked?}]`) and
+  `FIREPIT_QUOTES_FILE` (your off-chain pricer: UNI price, buy slippage, gas, and per-token `priceUsd`, `unwindSlippageBps`,
+  `swapFeeBps`, `marginalGasUsd`; stale quotes fail the scan, a token without a quote is treated as illiquid, never guessed).
+- **Morpho:** `MORPHO_TARGETS_FILE` (`{targets:[{marketId, borrower, preLiquidation, loanPriceUsd}]}`, e.g. an indexer export;
+  optional `MORPHO_DISCOVERY_BLOCKS` adds borrowers seen in recent `Borrow` logs) plus `MORPHO_NATIVE_PRICE_USD` for gas in USD.
+- **Euler:** `EULER_EVC`, `EULER_VAULTS`, and owners via `EULER_OWNERS` / `EULER_OWNERS_FILE`; `EULER_LIQUIDATOR_OWNER` is an
+  address only (never a key).
+
+## Reading an alert
+
+Alerts are `FIREPIT_RELEASE_PLAN`, `MORPHO_PRELIQ_ALERT` (`READY` or `WATCH`) and `EULER_EVC_BATCH_PLAN`. Each carries
+`dryRun:true`, `broadcast:false`, the expected net in USD micro-units (`1000000` = $1), and the plan steps. Morpho's forecast
+block fields (`preLltvBreachBlock`, `profitOpenBlock`, `hardLltvBreachBlock`) are exact under three stated assumptions: constant
+utilization, constant oracle price (interest-only breach) and constant block time. An oracle move changes them; the next poll
+re-predicts.
+
+## Before trusting a live read
+
+The contract function signatures are pinned in each scanner's `ABI` table (Multicall3 `aggregate3`, ERC-20, Morpho Blue,
+PreLiquidation, `AdaptiveCurveIrm`, EVC, EVault). They were written from the documented interfaces and exercised only against an
+in-repo mock chain. **Verify them against the deployed contracts with `--once` on a read-only RPC before relying on any output**; a
+wrong signature fails closed (the call reverts or fails to decode and the position is skipped, never priced).
