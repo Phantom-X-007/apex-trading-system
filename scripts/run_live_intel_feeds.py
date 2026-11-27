@@ -1,14 +1,19 @@
 """One-shot, read-only refresh of the intel engines from public market data.
 
-    python scripts/run_live_intel_feeds.py [--state-dir state] [--sources all|vol,onchain,tca,oev]
+    python scripts/run_live_intel_feeds.py [--state-dir state] [--sources all|<comma-list>]
                                            [--timeout-s 8] [--dry-run] [--write-on-error]
 
 Feeds: vol = Deribit option chains -> state/vol_surface.json; onchain = DefiLlama stablecoins and
 protocol TVL -> state/onchain_flow.json; tca = Hyperliquid L2 books -> state/tca_report.json;
-oev = Hyperliquid + Coinbase + Kraken + Pyth quotes -> state/oev_oracle.json.
+oev = Hyperliquid + Coinbase + Kraken + Pyth quotes -> state/oev_oracle.json;
+funding_basis = perpetual funding and spot basis -> state/funding_basis.json;
+liq_squeeze = public perpetual liquidation estimates -> state/liq_squeeze_radar.json;
+mm_quoting = paper quote ladders -> state/mm_quoting.json;
+sor = paper spot/perpetual liquidity comparison -> state/sor_plan.json;
+venue_sla = REST probe telemetry -> state/venue_sla.json.
 
 Write rules: a feed's file is replaced (atomically: temp file, fsync, os.replace) only when its
-refresh is valid. A failed or empty refresh keeps the previous file untouched. `--write-on-error`
+refresh is valid and hash-verified. A failed or empty refresh keeps the previous file untouched. `--write-on-error`
 instead writes the engine's own fail-closed snapshot, or an `apex.live_public_feeds.error.v1`
 envelope when no snapshot could be built, so loaders show an error rather than stale data.
 `--dry-run` writes nothing (no snapshots, no status, no breaker state) and only prints.
@@ -63,7 +68,8 @@ def parse_timeout(text: str) -> float:
 def main(argv=None, *, transport=feeds.urllib_transport, clock=wall_clock_ms) -> int:
     parser = argparse.ArgumentParser(description="Read-only public feed refresh for the paper-only intel engines.")
     parser.add_argument("--state-dir", type=Path, default=Path("state"), help="where snapshots are written")
-    parser.add_argument("--sources", type=parse_sources, default=feeds.FEEDS, help="all, or e.g. vol,onchain,tca,oev")
+    parser.add_argument("--sources", type=parse_sources, default=feeds.FEEDS,
+                        help=f"all, or a comma list from {','.join(feeds.FEEDS)}")
     parser.add_argument("--timeout-s", type=parse_timeout, default=feeds.DEFAULT_TIMEOUT_S, help="per request")
     parser.add_argument("--dry-run", action="store_true", help="fetch and print the summary; write nothing")
     parser.add_argument("--write-on-error", action="store_true",

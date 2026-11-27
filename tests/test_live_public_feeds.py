@@ -12,11 +12,16 @@ from pathlib import Path
 
 import pytest
 
+from apex import funding_basis_engine as funding
+from apex import liq_squeeze_radar as squeeze
 from apex import live_public_feeds as lpf
+from apex import mm_quoting_engine as mm
 from apex import oev_oracle_engine as oev
 from apex import onchain_flow_engine as onchain
 from apex import tca_microstructure as tca
 from apex import vol_surface_engine as vol
+from apex import venue_sla_engine as sla
+from apex.execution import sor_planner as sor
 from scripts import run_live_intel_feeds as runner
 
 D = Decimal
@@ -256,7 +261,187 @@ def oracle_routes():
 
 
 def full_routes():
-    return {**deribit_routes(), **llama_routes(), **oracle_routes()}
+    return {**deribit_routes(), **llama_routes(), **oracle_routes(), **institutional_routes()}
+
+
+INSTITUTIONAL = ("funding_basis", "liq_squeeze", "mm_quoting", "sor", "venue_sla")
+COINS = ("BTC", "ETH", "SOL", "HYPE")
+PRICES = {"BTC": 100_000, "ETH": 3_000, "SOL": 100, "HYPE": 40}
+COINBASE_ROOT = "https://api.exchange.coinbase.com/products"
+KRAKEN_ROOT = "https://api.kraken.com/0/public"
+LLAMA_BTC = "https://coins.llama.fi/prices/current/coingecko:bitcoin"
+
+
+def institutional_routes(at=NOW):
+    meta = [{"universe": [{"name": c, "szDecimals": 4 if c == "BTC" else 2, "maxLeverage": 10}
+                          for c in COINS]},
+            [{"oraclePx": str(p), "markPx": str(p), "funding": "0.0001", "openInterest": "50000",
+              "dayNtlVlm": "123000000"} for p in PRICES.values()]]
+    routes = {
+        hl({"type": "metaAndAssetCtxs"}): raw(meta),
+        LLAMA_BTC: raw({"coins": {"coingecko:bitcoin": {"price": 100_000, "timestamp": at // 1000 - 2}}}),
+    }
+    for coin, price in PRICES.items():
+        step = D("1") if coin == "BTC" else D("0.01")
+        bids, asks = [[(str(price + sign * step * n), "500") for n in (1, 2)] for sign in (-1, 1)]
+        routes[hl({"type": "l2Book", "coin": coin})] = raw({
+            "coin": coin, "time": at - 100,
+            "levels": [[{"px": p, "sz": q, "n": 2} for p, q in side] for side in (bids, asks)],
+        })
+        routes[hl({"type": "fundingHistory", "coin": coin, "startTime": at - 2 * 3_600_000})] = raw([
+            {"coin": coin, "time": at - 3_599_950, "fundingRate": "0.00003", "premium": "0.00004"},
+        ])
+        routes[hl({"type": "recentTrades", "coin": coin})] = raw([
+            {"coin": coin, "px": str(price + (i % 2) * step), "sz": "500", "side": side,
+             "time": at - 2_000 + i, "tid": 100 + i, "users": [FAKE_KEY, "0x" + "ab" * 20]}
+            for i, side in enumerate("BABABA")
+        ])
+        pair = lpf.KRAKEN_PAIRS[coin]
+        routes[f"{KRAKEN_ROOT}/Depth?pair={pair}&count=20"] = raw({"error": [], "result": {
+            pair: {k: [[p, q, at // 1000 - 1] for p, q in rows]
+                   for k, rows in (("bids", bids), ("asks", asks))}}})
+        cb = f"{COINBASE_ROOT}/{coin}-USD"
+        routes[f"{cb}/book?level=2"] = raw({
+            "time": datetime.fromtimestamp((at - 200) / 1000, tz=timezone.utc).isoformat(),
+            "bids": [[str(D(p) + step * 3), q, 2] for p, q in bids],
+            "asks": [[str(D(p) + step * 3), q, 2] for p, q in asks],
+        })
+        routes[cb] = raw({"id": f"{coin}-USD", "status": "online", "quote_increment": "0.01",
+                          "base_increment": "0.00000001", "min_market_funds": "10"})
+    pairs = [lpf.KRAKEN_PAIRS[c] for c in COINS[:3]]
+    routes[f"{KRAKEN_ROOT}/AssetPairs?pair={','.join(pairs)}"] = raw({"error": [], "result": {
+        pair: {"altname": pair, "status": "online", "tick_size": "0.01", "lot_decimals": 8,
+               "lot_multiplier": 1, "costmin": "0.5", "ordermin": "0.0001", "fees": [[0, 0.4]],
+               "fees_maker": [[0, 0.25]]} for pair in pairs}})
+    return routes
+
+
+def test_institutional_engines_receive_live_values_and_verify():
+    net = FakeNet(institutional_routes())
+    kw = {"transport": net, "clock": Clock()}
+    carry = lpf.fetch_funding_basis_snapshot(**kw)
+    assert carry.valid and funding.verify_funding_basis_snapshot(carry.snapshot)
+    quotes = {row["quote"]["symbol"]: row["quote"] for row in carry.snapshot["surfaces"]}
+    assert set(quotes) == set(COINS)
+    assert D(quotes["BTC"]["funding_rate_per_period"]) == D("0.0001")
+    assert D(quotes["BTC"]["spot_price"]) != D(quotes["BTC"]["index_price"])
+    assert D(quotes["BTC"]["open_interest_usd"]) == D(5_000_000_000)
+    assert D(quotes["BTC"]["l2_depth_10bps_usd"]) == D(99_998_500)
+
+    radar = lpf.fetch_liq_squeeze_snapshot(**kw)
+    assert radar.valid and squeeze.verify_liq_squeeze_snapshot(radar.snapshot)
+    assert radar.snapshot["summary"]["markets_scored"] == 4
+    assert all(D(row["funding_velocity_bp_h"]) == D("0.7") for row in radar.snapshot["markets"])
+    assert radar.extra["public_books"]["BTC"]["bid_wall"]["price"] == "99999"
+
+    quoting = lpf.fetch_mm_quoting_snapshot(**kw)
+    assert quoting.valid and mm.verify_mm_quoting_snapshot(quoting.snapshot)
+    assert quoting.snapshot["summary"]["quoted_markets"] == 4
+    assert all(row["oracle_drift_bps"] is not None for row in quoting.snapshot["toxicity"])
+    assert all(quote["post_only"] for row in quoting.snapshot["ladders"] for quote in row["bids"] + row["asks"])
+    assert all(D(row["inventory_usd"]) == 0 for row in quoting.snapshot["ladders"])
+    assert all(FAKE_KEY not in json.dumps(doc) for doc in (quoting.snapshot, quoting.status()))
+
+    routing = lpf.fetch_sor_plan_snapshot(**kw)
+    assert routing.valid and sor.verify_sor_plan(routing.snapshot)
+    assert routing.snapshot["summary"]["orders_planned"] == 3
+    assert all(len(plan["split"]["routes"]) >= 2 for plan in routing.snapshot["plans"])
+    assert all("/private/" not in url and "clearinghouseState" not in url and "/exchange#" not in url
+               for url in net.calls)
+
+
+def test_sor_single_venue_recovers_after_breaker_cooldown():
+    routes = institutional_routes()
+    cb_eth = f"{COINBASE_ROOT}/ETH-USD/book?level=2"
+    routes = {url: (ConnectionResetError("reset at C:/private/secret") if url.startswith(COINBASE_ROOT)
+                    or url.startswith(lpf.HL_INFO_URL) else reply) for url, reply in routes.items()}
+    net, clock = FakeNet(routes), Clock()
+    breaker = lpf.FeedCircuitBreaker(max_failures=1, cooldown_ms=1_000)
+    kw = {"transport": net, "clock": clock, "breaker": breaker}
+    first = lpf.fetch_sor_plan_snapshot(**kw)
+    assert first.valid and sor.verify_sor_plan(first.snapshot)
+    assert first.extra["healthy_venues"] == ["kraken-spot"]
+    assert any(row["reason"] == "connection_reset" for row in first.errors)
+    assert "C:/private/secret" not in json.dumps(first.status())
+    second = lpf.fetch_sor_plan_snapshot(**kw)
+    assert second.valid and any(row["reason"] == "circuit_open" for row in second.errors)
+    assert cb_eth not in net.calls
+    clock.t += 1_000
+    net.routes.update(institutional_routes(clock.t))
+    third = lpf.fetch_sor_plan_snapshot(**kw)
+    assert third.valid and len(third.extra["healthy_venues"]) == 3
+    assert cb_eth in net.calls
+
+
+def test_sla_measures_real_outcomes_and_marks_unknown_freshness():
+    routes = institutional_routes()
+    coinbase = f"{COINBASE_ROOT}/BTC-USD/book?level=2"
+    kraken = f"{KRAKEN_ROOT}/Depth?pair=XBTUSD&count=20"
+    routes[coinbase] = TimeoutError("blocked")
+    routes[kraken] = urllib.error.HTTPError(kraken, 503, "unavailable", None, None)
+    clock = Clock()
+    net = FakeNet(routes)
+
+    def measured(*args, **kwargs):
+        clock.t += 37
+        return net(*args, **kwargs)
+
+    result = lpf.fetch_venue_sla_snapshot(transport=measured, clock=clock)
+    assert result.valid and sla.verify_venue_sla_snapshot(result.snapshot)
+    assert result.snapshot["summary"]["venue_count"] == 4
+    probes = result.extra["rest_probes"]
+    for venue in ("hyperliquid", "kraken", "coinbase", "defillama"):
+        assert probes[venue]["rest_rtt_ms"] == 37
+    assert probes["hyperliquid"]["success_rate_pct"] == 100
+    assert probes["defillama"]["quote_age_ms"] >= 2_000
+    assert probes["coinbase"]["quote_age_ms"] is None and probes["coinbase"]["error_rate_pct"] == 100
+    assert probes["kraken"]["reason"] == "http_503"
+    reports = {row["venue"]: row for row in result.snapshot["venues"]}
+    assert D(reports["hyperliquid"]["rest_rtt_p95_ms"]) == 37
+    assert reports["coinbase"]["sample_count"] == reports["kraken"]["sample_count"] == 0
+    assert all(route["state"] == sla.CIRCUIT_OPEN for route in result.snapshot["failover_plan"]["venues"])
+
+
+@pytest.mark.parametrize("bad_book,reason", [
+    (b'{"time":NaN}', "non_finite_json"), (b'{"time":Infinity}', "non_finite_json"),
+    (None, "stale_quote"),
+])
+def test_v2_rejects_nonfinite_or_stale_books(bad_book, reason):
+    routes = institutional_routes()
+    for coin in COINS:
+        key = hl({"type": "l2Book", "coin": coin})
+        doc = json.loads(routes[key])
+        doc["time"] = NOW - 60_000
+        routes[key] = raw(doc) if bad_book is None else bad_book
+    for fetch in (lpf.fetch_funding_basis_snapshot, lpf.fetch_liq_squeeze_snapshot, lpf.fetch_mm_quoting_snapshot):
+        result = fetch(transport=FakeNet(routes), clock=Clock())
+        assert not result.valid and ("hyperliquid_l2", reason, "BTC") in by_reason(result)
+
+
+def test_cli_runs_institutional_sources_and_refuses_tampered_snapshot(tmp_path, capsys, monkeypatch):
+    argv = ["--sources", ",".join(INSTITUTIONAL), "--state-dir", str(tmp_path)]
+    kw = {"transport": FakeNet(institutional_routes()), "clock": Clock()}
+    assert runner.parse_sources("all") == ("vol", "onchain", "tca", "oev", *INSTITUTIONAL)
+    assert runner.main([*argv, "--dry-run"], **kw) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["succeeded"] == list(INSTITUTIONAL) and not list(tmp_path.iterdir())
+    assert all(status["feeds"][key]["sha12"] for key in INSTITUTIONAL)
+    assert runner.main(argv, **kw) == 0
+    capsys.readouterr()
+    verifiers = (funding.verify_funding_basis_snapshot, squeeze.verify_liq_squeeze_snapshot,
+                 mm.verify_mm_quoting_snapshot, sor.verify_sor_plan, sla.verify_venue_sla_snapshot)
+    filenames = ("funding_basis.json", "liq_squeeze_radar.json", "mm_quoting.json", "sor_plan.json", "venue_sla.json")
+    for name, verify in zip(filenames, verifiers):
+        assert verify(json.loads((tmp_path / name).read_bytes()))
+    path = tmp_path / filenames[0]
+    previous = path.read_bytes()
+    tampered = lpf.fetch_funding_basis_snapshot(**kw)
+    tampered.snapshot["summary"]["surface_count"] = 42
+    monkeypatch.setitem(lpf.ADAPTERS, "funding_basis", lambda **_kwargs: tampered)
+    assert runner.main(argv, **kw) == 1
+    assert path.read_bytes() == previous
+    assert runner.main([*argv, "--write-on-error"], **kw) == 1
+    assert json.loads(path.read_bytes())["schema"] == lpf.ERROR_SCHEMA
 
 
 # --- module safety ---------------------------------------------------------------------------------------
@@ -286,7 +471,9 @@ def test_module_is_paper_only_stdlib_plus_engines_and_never_touches_live_code_en
     assert lpf.PAPER_SHADOW_ONLY is True and lpf.LIVE_ORDER_CAPABLE is False
     assert lpf.SCHEMA == "apex.live_public_feeds.v1"
     tree, names = _imports(SOURCE)
-    engines = {"apex.oev_oracle_engine", "apex.onchain_flow_engine", "apex.tca_microstructure", "apex.vol_surface_engine"}
+    engines = {"apex.oev_oracle_engine", "apex.onchain_flow_engine", "apex.tca_microstructure", "apex.vol_surface_engine",
+               "apex.funding_basis_engine", "apex.liq_squeeze_radar", "apex.mm_quoting_engine", "apex.venue_sla_engine",
+               "apex.execution"}
     allowed = {"__future__", "json", "os", "re", "tempfile", "urllib.error", "urllib.request", "urllib.parse", "zlib",
                "collections.abc", "dataclasses", "datetime", "decimal", "hashlib", "pathlib", "apex"} | engines
     assert names <= allowed, names - allowed
@@ -684,7 +871,7 @@ def test_breaker_requires_explicit_integer_clocks_and_known_sources():
                    {"sources": ()}, {"sources": ("<x>",)}):
         with pytest.raises(ValueError):
             lpf.FeedCircuitBreaker(**kwargs)
-    assert set(b.snapshot(NOW)) == set(lpf.SOURCES) and len(lpf.SOURCES) == 8
+    assert set(b.snapshot(NOW)) == set(lpf.SOURCES) == set(lpf.SOURCE_HOSTS)
 
 
 def test_breaker_survives_a_clock_step_back_without_blocking_forever():
@@ -753,6 +940,9 @@ def test_an_open_circuit_stops_hammering_a_dead_host_and_recovers_after_cooldown
      "refused_secret_like_request"),
     ("https://api.hyperliquid.xyz/info", "POST", {"type": "clearinghouseState", "user": FAKE_KEY},
      "refused_secret_like_request"),
+    ("https://api.hyperliquid.xyz/info", "POST", {"type": "openOrders", "user": "alice"}, "refused_public_route"),
+    ("https://api.hyperliquid.xyz/exchange", "POST", {"type": "l2Book", "coin": "BTC"}, "refused_public_route"),
+    ("https://api.exchange.coinbase.com/products/BTC-USD/book?level=3", "GET", None, "refused_public_route"),
     ("https://api.hyperliquid.xyz/info", "DELETE", None, "refused_method"),
     ("https://api.hyperliquid.xyz/info", "GET", {"type": "l2Book"}, "refused_payload"),
 ])
@@ -855,7 +1045,8 @@ def test_one_dead_source_never_breaks_the_other_three(tmp_path):
     routes[lpf.deribit_index_url("BTC")] = ConnectionResetError("ISP reset")
     previous = tmp_path / "vol_surface.json"
     previous.write_text("PREVIOUS GOOD SNAPSHOT\n", encoding="utf-8")
-    status = lpf.run_live_feeds(state_dir=tmp_path, transport=FakeNet(routes), clock=Clock())
+    status = lpf.run_live_feeds(state_dir=tmp_path, feeds=("vol", "onchain", "tca", "oev"),
+                                transport=FakeNet(routes), clock=Clock())
     assert status["succeeded"] == ["onchain", "tca", "oev"] and status["failed"] == ["vol"]
     assert status["feeds"]["vol"]["action"] == "kept_previous"
     assert previous.read_text(encoding="utf-8") == "PREVIOUS GOOD SNAPSHOT\n"
