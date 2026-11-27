@@ -428,7 +428,7 @@ const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "
   wrOrient: "vertical",
   wrGateFilter: "ALL",
   intelFilter: "ALL",
-  deskLayout: ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN"].includes(String(store.get("deskLayout", "ALL") || "ALL").toUpperCase()) ? String(store.get("deskLayout", "ALL") || "ALL").toUpperCase() : "ALL",
+  deskLayout: ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN", "OPTIONS_MM", "TREASURY_CREDIT"].includes(String(store.get("deskLayout", "ALL") || "ALL").toUpperCase()) ? String(store.get("deskLayout", "ALL") || "ALL").toUpperCase() : "ALL",
   pendingFocusSel: null,
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 if (typeof document !== "undefined" && document.body && document.body.dataset) document.body.dataset.density = UI.density;
@@ -1821,7 +1821,7 @@ function opsSentinelHudHtml(srcObj, metaObj) {
 
 function validDeskLayout(layoutId) {
   const id = String(layoutId || "ALL").trim().toUpperCase();
-  const valid = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.DESK_LAYOUT_ORDER) || ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN"];
+  const valid = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.DESK_LAYOUT_ORDER) || ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN", "OPTIONS_MM", "TREASURY_CREDIT"];
   return valid.includes(id) ? id : "ALL";
 }
 
@@ -4636,7 +4636,18 @@ function cmdItems() {
   out.push({ mnemonic: "TCA", label: "Execution TCA, 30s Markout & L2 Slippage", hint: "TCA", go: "#/risk/limits", focusSel: '[data-intel-card="tca"]' });
   out.push({ mnemonic: "FLOW DEPEG", label: "On-Chain Flow, Stablecoin Depeg & Bank-Run Radar", hint: "FLOW · DEPEG", go: "#/risk/limits", focusSel: '[data-intel-card="onchain"]' });
   out.push({ mnemonic: "VAR STRESS", label: "Portfolio VaR/CVaR & 7-Crisis Stress Suite", hint: "VAR · STRESS", go: "#/risk/limits", focusSel: '[data-intel-card="risk"]' });
-  out.push({ mnemonic: "CROSS MM", label: "Portfolio Multi-Exec & Internal Crossing Router", hint: "CROSS · MM", go: "#/risk/limits", focusSel: '[data-intel-card="multi_exec"]' });
+  out.push({ mnemonic: "CROSS", label: "Portfolio Multi-Exec & Internal Crossing Router", hint: "CROSS", go: "#/risk/limits", focusSel: '[data-intel-card="multi_exec"]' });
+  // Wave 9–11 Institutional Verticals (10 new Bloomberg mnemonics)
+  out.push({ mnemonic: "REGIME TURB", label: "Causal Regime, Absorption Ratio & Turbulence Detector", hint: "REGIME · TURB", go: "#/risk/limits", focusSel: '[data-intel-card="regime"]' });
+  out.push({ mnemonic: "COMP ABUSE", label: "Compliance Mandate & Market-Abuse Surveillance", hint: "COMP · ABUSE", go: "#/risk/limits", focusSel: '[data-intel-card="compliance"]' });
+  out.push({ mnemonic: "YIELD TREAS", label: "Treasury Yield & T+0 Liquidity Ladder Optimizer", hint: "YIELD · TREAS", go: "#/risk/limits", focusSel: '[data-intel-card="treasury"]' });
+  out.push({ mnemonic: "CARRY BASIS", label: "Cross-Venue Funding & Calendar Basis Carry Optimizer", hint: "CARRY · BASIS", go: "#/risk/limits", focusSel: '[data-intel-card="funding_basis"]' });
+  out.push({ mnemonic: "MM QUOTE", label: "Market-Making Quoting Ladder & Flow Toxicity Radar", hint: "MM · QUOTE", go: "#/risk/limits", focusSel: '[data-intel-card="mm_quoting"]' });
+  out.push({ mnemonic: "MARGIN ADL", label: "Margin-Tier Calibrator, Cascade Stress & Collateral Haircuts", hint: "MARGIN · ADL", go: "#/risk/limits", focusSel: '[data-intel-card="margin_tier"]' });
+  out.push({ mnemonic: "HEDGE FACTOR", label: "Multi-Factor Risk Neutralizer & Hedge Basket", hint: "HEDGE · FACTOR", go: "#/risk/limits", focusSel: '[data-intel-card="factor_hedge"]' });
+  out.push({ mnemonic: "SLA FAILOVER", label: "Venue SLA Health & Auto-Failover Circuit Router", hint: "SLA · FAILOVER", go: "#/risk/limits", focusSel: '[data-intel-card="venue_sla"]' });
+  out.push({ mnemonic: "CREDIT EVAC", label: "Counterparty Credit Ratings, ECL & Evacuation Radar", hint: "CREDIT · EVAC", go: "#/risk/limits", focusSel: '[data-intel-card="counterparty_credit"]' });
+  out.push({ mnemonic: "OPT PIN", label: "Options Greeks Book, Pin-Risk Scan & Dry-Run Hedger", hint: "OPT · PIN", go: "#/risk/limits", focusSel: '[data-intel-card="options_hedger"]' });
   out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
   out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
   out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });
@@ -4644,12 +4655,14 @@ function cmdItems() {
   out.push({ mnemonic: "VENUES", label: "Multi-Venue Constellation & 4-Layer Connectivity Hub", hint: "VENUES", go: "#/treasury/venues" });
   out.push({ mnemonic: "DATA", label: "Ops Sentinel & DuckDB Data Lake Status", hint: "DATA", go: "#/system/status" });
   if (!VIEWER) out.push({ mnemonic: "ADMIN", label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
-  // Saved Bloomberg Desk Layout Switcher Mnemonics
-  out.push({ phrase: "layout all", label: "Desk Layout → Full 13-Vertical Institutional Terminal", hint: "LAYOUT ALL", deskLayout: "ALL", go: "#/risk/limits" });
+  // Saved Bloomberg Desk Layout Switcher Mnemonics (7 presets)
+  out.push({ phrase: "layout all", label: "Desk Layout → Full 23-Vertical Institutional Terminal", hint: "LAYOUT ALL", deskLayout: "ALL", go: "#/risk/limits" });
   out.push({ phrase: "layout trading", label: "Desk Layout → Trading & Execution Desk (6 panes)", hint: "LAYOUT TRADING", deskLayout: "TRADING", go: "#/risk/limits" });
   out.push({ phrase: "layout risk", label: "Desk Layout → Risk & Survival War Room (6 panes)", hint: "LAYOUT RISK", deskLayout: "RISK_WAR", go: "#/risk/limits" });
   out.push({ phrase: "layout arb", label: "Desk Layout → Arb, OEV & Event Radar (6 panes)", hint: "LAYOUT ARB", deskLayout: "ARB_OEV", go: "#/risk/limits" });
   out.push({ phrase: "layout quant", label: "Desk Layout → Quant SQL Lake & Fund-Admin Boardroom (6 panes)", hint: "LAYOUT QUANT", deskLayout: "QUANT_ADMIN", go: "#/risk/limits" });
+  out.push({ phrase: "layout options", label: "Desk Layout → Options Greeks, Vol Surface, MM & Carry Desk (6 panes)", hint: "LAYOUT OPTIONS", deskLayout: "OPTIONS_MM", go: "#/risk/limits" });
+  out.push({ phrase: "layout treasury", label: "Desk Layout → Treasury Yield, Credit, Margin & Compliance Desk (6 panes)", hint: "LAYOUT TREASURY", deskLayout: "TREASURY_CREDIT", go: "#/risk/limits" });
   // Instant Theme Switch Mnemonics
   out.push({ mnemonic: "AMBER", label: "Switch Theme → Bloomberg Amber", hint: "AMBER · THEME", theme: "bloomberg-amber" });
   out.push({ mnemonic: "EMBER", label: "Switch Theme → APEX Ember (Default)", hint: "EMBER · THEME", theme: "apex-ember" });
@@ -4698,6 +4711,18 @@ function cmdItems() {
   const ac = iw && iw.alpha_combiner;
   if (ac && Array.isArray(ac.top_weights)) {
     for (const w of ac.top_weights) if (w && w.asset) coins.add(w.asset);
+  }
+  const fb = iw && iw.funding_basis;
+  if (fb && Array.isArray(fb.top_opps)) {
+    for (const o of fb.top_opps) if (o && o.symbol) coins.add(o.symbol);
+  }
+  const mm = iw && iw.mm_quoting;
+  if (mm && Array.isArray(mm.markets)) {
+    for (const m of mm.markets) if (m && m.symbol) coins.add(m.symbol);
+  }
+  const oh = iw && iw.options_hedger;
+  if (oh && Array.isArray(oh.underlyings)) {
+    for (const u of oh.underlyings) if (u && u.underlying) coins.add(u.underlying);
   }
   for (const c of [...coins].sort()) out.push({ label: c, hint: "SYMBOL", go: `#/coin/${encodeURIComponent(c)}` });
   const S = D("/api/strategies");
@@ -5020,7 +5045,7 @@ document.addEventListener("click", (e) => {
   const iwf = e.target.closest("[data-intel-filter]");
   if (iwf) {
     const cat = String(iwf.dataset.intelFilter || "ALL").toUpperCase();
-    const allowedCats = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.CATEGORIES) || ["ALL", "OEV", "HIP-3", "SQUEEZE", "DEPEG", "GEX", "CRISIS", "PRED", "PRIME", "TCA"];
+    const allowedCats = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.CATEGORIES) || ["ALL", "OEV", "HIP-3", "SQUEEZE", "DEPEG", "GEX", "CRISIS", "PRED", "PRIME", "TCA", "REGIME", "COMP", "MARGIN", "CREDIT", "OPT", "SLA", "CARRY"];
     if (allowedCats.includes(cat)) {
       UI.intelFilter = cat;
       render();

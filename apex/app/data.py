@@ -3767,6 +3767,1102 @@ def alpha_combiner_snapshot(path: Optional[Path] = None) -> dict:
     }
 
 
+_REGIME_LABELS = frozenset({
+    "LIQUIDITY_CRUNCH",
+    "CORRELATION_BREAKDOWN_CRISIS",
+    "VOL_EXPANSION",
+    "TRENDING_CALM",
+    "MEAN_REVERTING_RANGE",
+    "UNDETERMINED",
+})
+_COMPLIANCE_VERDICTS = frozenset({"CLEAR", "REVIEW_REQUIRED", "ESCALATE_CRIT"})
+_MM_TOXICITY_RANK = {
+    "BENIGN": 0,
+    "ELEVATED_FLOW": 1,
+    "TOXIC_ONE_SIDED": 2,
+    "STALE_ORACLE_HAZARD": 3,
+    "INVALID_TOXICITY": 4,
+}
+_MARGIN_SURVIVAL_GRADES = frozenset({"SAFE", "WATCH", "REDUCE_CAPS", "EMERGENCY_DELEVERAGE"})
+_CREDIT_SOLVENCY_GRADES = frozenset({"FORTRESS", "RESILIENT", "CONCENTRATED", "CRITICAL_EXPOSURE"})
+_CREDIT_RATING_RANK = {
+    "AAA": 0,
+    "AA": 1,
+    "A": 2,
+    "BBB": 3,
+    "BB": 4,
+    "B": 5,
+    "CCC": 6,
+    "DEFAULT_WATCH": 7,
+}
+_DEFCON_SEVERITY_RANK = {
+    "DEFCON_5_CALM": 0,
+    "DEFCON_4_GUARDED": 1,
+    "DEFCON_3_ELEVATED": 2,
+    "DEFCON_2_SEVERE": 3,
+    "DEFCON_1_EMERGENCY": 4,
+}
+
+
+def regime_detector_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/regime_detector.json` (`apex.regime_detector.v1`)."""
+    source = "state/regime_detector.json"
+    p = Path(path) if path is not None else (STATE / "regime_detector.json")
+    raw, err = _load_intel_json(p, "apex.regime_detector.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256") or raw.get("content_sha256"))
+
+    reg_raw = _safe_telemetry_str(raw.get("regime") or "UNDETERMINED", 40).upper()
+    regime = reg_raw if reg_raw in _REGIME_LABELS else "UNDETERMINED"
+    diag = raw.get("diagnostics") if isinstance(raw.get("diagnostics"), dict) else {}
+    win = raw.get("window") if isinstance(raw.get("window"), dict) else {}
+
+    ar = _safe_num(raw.get("absorption_ratio"))
+    ar_z = _safe_num(raw.get("ar_shift_z"))
+    turb = _safe_num(raw.get("turbulence_index"))
+    turb_spike = bool(raw.get("turbulence_spike"))
+    gross_cap = _safe_num(raw.get("recommended_gross_cap_multiplier"))
+    conf = _safe_num(raw.get("confidence_pct"))
+    vol_ratio = _safe_num(raw.get("vol_ratio"))
+    trend_str = _safe_num(raw.get("trend_strength"))
+    fund_disp = _safe_num(raw.get("funding_dispersion_bp"))
+    spread_mult = _safe_num(raw.get("spread_mult"))
+    fail_closed = bool(raw.get("fail_closed"))
+    shock_raw = _safe_telemetry_str(diag.get("shock_type") or raw.get("shock_type") or "NONE", 32).upper()
+    shock_type = shock_raw if shock_raw in ("NONE", "MAGNITUDE", "CORRELATION_INVERSION") else "NONE"
+    raw_triggers = raw.get("triggers") if isinstance(raw.get("triggers"), list) else []
+    triggers = [_safe_telemetry_str(t, 40) for t in raw_triggers[:6] if str(t or "").strip()]
+    n_assets = _safe_int(win.get("n_assets"), 0)
+    rej_count = len(raw.get("rejections")) if isinstance(raw.get("rejections"), list) else 0
+
+    if fail_closed or regime in ("LIQUIDITY_CRUNCH", "CORRELATION_BREAKDOWN_CRISIS", "UNDETERMINED") or (gross_cap is not None and gross_cap <= 0.50):
+        status = "CRIT"
+    elif regime == "VOL_EXPANSION" or turb_spike or rej_count > 0 or (gross_cap is not None and gross_cap < 1.0):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.regime_detector.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "regime": regime,
+        "absorption_ratio": round(ar, 4) if ar is not None else None,
+        "ar_shift_z": round(ar_z, 2) if ar_z is not None else None,
+        "turbulence_index": round(turb, 2) if turb is not None else None,
+        "turbulence_spike": turb_spike,
+        "shock_type": shock_type,
+        "recommended_gross_cap_multiplier": round(gross_cap, 2) if gross_cap is not None else None,
+        "confidence_pct": round(conf, 1) if conf is not None else None,
+        "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
+        "trend_strength": round(trend_str, 3) if trend_str is not None else None,
+        "funding_dispersion_bp": round(fund_disp, 1) if fund_disp is not None else None,
+        "spread_mult": round(spread_mult, 2) if spread_mult is not None else None,
+        "fail_closed": fail_closed,
+        "triggers": triggers,
+        "n_assets": n_assets,
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def compliance_surveillance_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/compliance_surveillance.json` (`apex.compliance_surveillance.v1`)."""
+    source = "state/compliance_surveillance.json"
+    p = Path(path) if path is not None else (STATE / "compliance_surveillance.json")
+    raw, err = _load_intel_json(p, "apex.compliance_surveillance.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256") or raw.get("content_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+
+    v_raw = _safe_telemetry_str(summary.get("compliance_verdict") or "ESCALATE_CRIT", 32).upper()
+    verdict = v_raw if v_raw in _COMPLIANCE_VERDICTS else "ESCALATE_CRIT"
+    wash_n = _safe_int(summary.get("wash_alerts"), 0)
+    spoof_n = _safe_int(summary.get("spoofing_alerts"), 0)
+    settle_n = _safe_int(summary.get("marking_close_alerts"), 0)
+    blocked_n = _safe_int(summary.get("blocked_openings"), 0)
+    breaches_n = _safe_int(summary.get("three_plane_breaches"), 0)
+    iso_raw = raw.get("three_plane_isolated")
+    three_plane_isolated = (breaches_n == 0) and (iso_raw is not False)
+    ctf = _safe_num(summary.get("cancel_to_fill_ratio"))
+    raw_rej = raw.get("rejections") if isinstance(raw.get("rejections"), list) else []
+    rej_count = max(_safe_int(summary.get("rejections"), 0), len(raw_rej))
+
+    raw_alerts = raw.get("surveillance_alerts") if isinstance(raw.get("surveillance_alerts"), list) else []
+    alerts: List[dict] = []
+    has_crit_alert = False
+    for item in raw_alerts[:8]:
+        if not isinstance(item, dict):
+            continue
+        code = _safe_telemetry_str(item.get("code") or "ALERT", 48).upper()
+        sev_raw = _safe_telemetry_str(item.get("severity") or "WARN", 16).upper()
+        sev = "CRIT" if sev_raw == "CRIT" else ("WARN" if sev_raw in ("WARN", "REVIEW") else "INFO")
+        if sev == "CRIT":
+            has_crit_alert = True
+        alerts.append({
+            "code": code,
+            "severity": sev,
+            "symbol": _safe_telemetry_str(item.get("symbol") or "", 32),
+            "venue": _safe_telemetry_str(item.get("venue") or "", 32),
+        })
+
+    if not three_plane_isolated or verdict == "ESCALATE_CRIT" or has_crit_alert:
+        status = "CRIT"
+    elif verdict != "CLEAR" or (wash_n + spoof_n + settle_n + blocked_n + rej_count) > 0:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.compliance_surveillance.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "verdict": verdict,
+        "wash_alerts": wash_n,
+        "spoofing_alerts": spoof_n,
+        "marking_close_alerts": settle_n,
+        "settlement_alerts": settle_n,
+        "blocked_openings": blocked_n,
+        "three_plane_breaches": breaches_n,
+        "three_plane_isolated": three_plane_isolated,
+        "cancel_to_fill_ratio": round(ctf, 2) if ctf is not None else None,
+        "surveillance_alert_count": len(raw_alerts),
+        "alerts": alerts[:6],
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def treasury_yield_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/treasury_yield.json` (`apex.treasury_yield.v1`)."""
+    source = "state/treasury_yield.json"
+    p = Path(path) if path is not None else (STATE / "treasury_yield.json")
+    raw, err = _load_intel_json(p, "apex.treasury_yield.v1", source)
+    if err is not None:
+        return err
+
+    gen_num = _safe_num(raw.get("generated_ms") or raw.get("now_ms"))
+    generated_ms = int(gen_num) if (gen_num is not None and gen_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256") or raw.get("content_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    ladder = raw.get("liquidity_ladder") if isinstance(raw.get("liquidity_ladder"), dict) else {}
+    t0_bucket = ladder.get("T0_INSTANT") if isinstance(ladder.get("T0_INSTANT"), dict) else {}
+
+    defcon_raw = _safe_telemetry_str(raw.get("defcon_level") or "UNKNOWN", 32).upper()
+    defcon_level = defcon_raw if defcon_raw in _ALPHA_DEFCON_LEVELS else "UNKNOWN"
+
+    blended_apy = _safe_num(summary.get("target_weighted_apy_pct"))
+    cur_apy = _safe_num(summary.get("current_weighted_apy_pct"))
+    if blended_apy is None:
+        blended_apy = cur_apy
+    pickup_usd = _safe_num(summary.get("annual_yield_pickup_usd"))
+    t0_share = _safe_num(summary.get("t0_instant_share_pct"))
+    if t0_share is None:
+        t0_share = _safe_num(t0_bucket.get("target_share_pct"))
+    cur_t0_share = _safe_num(summary.get("current_t0_instant_share_pct"))
+    min_t0 = _safe_num(summary.get("min_t0_reserve_pct"))
+    floor_met = summary.get("liquidity_floor_met") is True
+    cur_floor_met = summary.get("current_liquidity_floor_met") is True
+    total_usd = _safe_num(summary.get("total_treasury_usd"))
+    est_fee = _safe_num(summary.get("est_fee_usd"))
+
+    raw_transfers = raw.get("planned_transfers") if isinstance(raw.get("planned_transfers"), list) else []
+    dry_run_n = len(raw_transfers)
+    raw_stressed = summary.get("stressed_venues") if isinstance(summary.get("stressed_venues"), list) else []
+    stressed = sorted({_safe_telemetry_str(v, 32) for v in raw_stressed[:12] if str(v or "").strip()})
+    raw_venues = raw.get("venues") if isinstance(raw.get("venues"), list) else []
+    rej_count = len(raw.get("rejections")) if isinstance(raw.get("rejections"), list) else 0
+
+    if not floor_met or defcon_level in ("DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE", "UNKNOWN"):
+        status = "CRIT"
+    elif not cur_floor_met or stressed or defcon_level in ("DEFCON_3_ELEVATED", "DEFCON_4_GUARDED") or rej_count > 0:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.treasury_yield.v1",
+        "generated_ms": generated_ms,
+        "age_s": _intel_age(generated_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "defcon_level": defcon_level,
+        "blended_net_apy_pct": round(blended_apy, 2) if blended_apy is not None else None,
+        "current_weighted_apy_pct": round(cur_apy, 2) if cur_apy is not None else None,
+        "annual_yield_pickup_usd": round(pickup_usd, 2) if pickup_usd is not None else None,
+        "t0_liquid_reserve_pct": round(t0_share, 1) if t0_share is not None else None,
+        "current_t0_reserve_pct": round(cur_t0_share, 1) if cur_t0_share is not None else None,
+        "min_t0_reserve_pct": round(min_t0, 1) if min_t0 is not None else None,
+        "liquidity_floor_met": floor_met,
+        "current_liquidity_floor_met": cur_floor_met,
+        "dry_run_transfer_count": dry_run_n,
+        "total_treasury_usd": round(total_usd, 2) if total_usd is not None else None,
+        "est_fee_usd": round(est_fee, 2) if est_fee is not None else None,
+        "stressed_venues": stressed[:6],
+        "venue_count": len(raw_venues),
+        "rejection_count": rej_count,
+        "error": None,
+        "source": source,
+    }
+
+
+def funding_basis_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/funding_basis.json` (`apex.funding_basis.v1`)."""
+    source = "state/funding_basis.json"
+    p = Path(path) if path is not None else (STATE / "funding_basis.json")
+    raw, err = _load_intel_json(p, "apex.funding_basis.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("content_sha256") or raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    alloc = raw.get("allocations") if isinstance(raw.get("allocations"), dict) else {}
+
+    defcon_raw = _safe_telemetry_str(alloc.get("defcon") or "UNKNOWN", 32).upper()
+    defcon = defcon_raw if defcon_raw in _ALPHA_DEFCON_LEVELS else "UNKNOWN"
+    gross_cap = _safe_num(alloc.get("gross_budget_usd"))
+    gross_target = _safe_num(alloc.get("gross_target_usd") or summary.get("gross_target_usd"))
+
+    raw_opps = raw.get("opportunities") if isinstance(raw.get("opportunities"), list) else []
+    opps: List[dict] = []
+    for item in raw_opps:
+        if not isinstance(item, dict):
+            continue
+        sym = _safe_telemetry_str(item.get("symbol") or "", 32)
+        if not sym:
+            continue
+        net_apr = _safe_num(item.get("net_apr_pct"))
+        be_h = _safe_num(item.get("breakeven_hours"))
+        ctv = _safe_num(item.get("carry_to_vol_ratio"))
+        opps.append({
+            "symbol": sym,
+            "archetype": _safe_telemetry_str(item.get("archetype") or "CARRY", 32).upper(),
+            "net_apr_pct": round(net_apr, 2) if net_apr is not None else None,
+            "breakeven_hours": round(be_h, 1) if be_h is not None else None,
+            "carry_to_vol_ratio": round(ctv, 2) if ctv is not None else None,
+            "eligible": bool(item.get("eligible")),
+        })
+    opps.sort(key=lambda o: (not o["eligible"], -(o["net_apr_pct"] if o["net_apr_pct"] is not None else -1e9), o["symbol"]))
+
+    elig_opps = [o for o in opps if o["eligible"]]
+    top_opp = elig_opps[0] if elig_opps else (opps[0] if opps else None)
+    eligible_n = _safe_int(summary.get("eligible_count"), len(elig_opps))
+    opp_n = _safe_int(summary.get("opportunity_count"), len(opps))
+
+    raw_surfaces = raw.get("surfaces") if isinstance(raw.get("surfaces"), list) else []
+    surface_n = _safe_int(summary.get("surface_count"), len(raw_surfaces))
+    hazard_n = sum(
+        1 for s in raw_surfaces
+        if isinstance(s, dict) and (bool(s.get("carry_hazard")) or bool(s.get("adl_high")))
+    )
+
+    rw1 = raw.get("risk_warnings") if isinstance(raw.get("risk_warnings"), list) else []
+    rw2 = alloc.get("risk_warnings") if isinstance(alloc.get("risk_warnings"), list) else []
+    warnings = sorted({_safe_telemetry_str(w, 64) for w in (rw1 + rw2)[:12] if str(w or "").strip()})
+
+    if defcon in ("DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE", "UNKNOWN"):
+        status = "CRIT"
+    elif warnings or hazard_n > 0 or eligible_n == 0 or defcon in ("DEFCON_3_ELEVATED", "DEFCON_4_GUARDED"):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.funding_basis.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "defcon": defcon,
+        "defcon_gross_cap_usd": round(gross_cap, 2) if gross_cap is not None else None,
+        "gross_target_usd": round(gross_target, 2) if gross_target is not None else None,
+        "eligible_count": eligible_n,
+        "opportunity_count": opp_n,
+        "surface_count": surface_n,
+        "carry_hazard_count": hazard_n,
+        "top_symbol": top_opp["symbol"] if top_opp else None,
+        "top_archetype": top_opp["archetype"] if top_opp else None,
+        "top_carry_net_apr_pct": top_opp["net_apr_pct"] if top_opp else None,
+        "top_breakeven_hours": top_opp["breakeven_hours"] if top_opp else None,
+        "top_opps": opps[:5],
+        "risk_warnings": warnings[:6],
+        "error": None,
+        "source": source,
+    }
+
+
+def mm_quoting_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/mm_quoting.json` (`apex.mm_quoting.v1`)."""
+    source = "state/mm_quoting.json"
+    p = Path(path) if path is not None else (STATE / "mm_quoting.json")
+    raw, err = _load_intel_json(p, "apex.mm_quoting.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("content_sha256") or raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    three_plane_isolated = raw.get("three_plane_isolated") is True
+
+    raw_markets = raw.get("markets") if isinstance(raw.get("markets"), list) else []
+    markets: List[dict] = []
+    for item in raw_markets[:8]:
+        if not isinstance(item, dict):
+            continue
+        sym = _safe_telemetry_str(item.get("symbol") or "", 32)
+        if sym:
+            markets.append({
+                "symbol": sym,
+                "venue": _safe_telemetry_str(item.get("venue") or "", 32),
+            })
+
+    market_count = _safe_int(summary.get("market_count"), len(markets))
+    quoted_markets = _safe_int(summary.get("quoted_markets"), 0)
+    reduce_only_markets = _safe_int(summary.get("reduce_only_markets"), 0)
+
+    raw_ladders = raw.get("ladders") if isinstance(raw.get("ladders"), list) else []
+    worst_defcon = "DEFCON_5_CALM"
+    pulled_sides = 0
+    ladder_ro = 0
+    for ld in raw_ladders:
+        if not isinstance(ld, dict):
+            continue
+        if bool(ld.get("reduce_only")):
+            ladder_ro += 1
+        if ld.get("pull_reason"):
+            pulled_sides += 1
+        dc = _safe_telemetry_str(ld.get("defcon") or "", 32).upper()
+        if dc in _DEFCON_SEVERITY_RANK and _DEFCON_SEVERITY_RANK[dc] > _DEFCON_SEVERITY_RANK.get(worst_defcon, -1):
+            worst_defcon = dc
+    reduce_only_markets = max(reduce_only_markets, ladder_ro)
+    reduce_only_active = reduce_only_markets > 0
+
+    raw_tox = raw.get("toxicity") if isinstance(raw.get("toxicity"), list) else []
+    worst_tox = "UNKNOWN"
+    worst_tox_rank = -1
+    max_vpin: Optional[float] = None
+    for tx in raw_tox:
+        if not isinstance(tx, dict):
+            continue
+        reg = _safe_telemetry_str(tx.get("regime") or "INVALID_TOXICITY", 32).upper()
+        rk = _MM_TOXICITY_RANK.get(reg, 4)
+        if rk > worst_tox_rank:
+            worst_tox_rank = rk
+            worst_tox = reg if reg in _MM_TOXICITY_RANK else "INVALID_TOXICITY"
+        vp = _safe_num(tx.get("vpin_score"))
+        if vp is not None:
+            max_vpin = vp if max_vpin is None else max(max_vpin, vp)
+        if bool(tx.get("pull_bid")) or bool(tx.get("pull_ask")):
+            pulled_sides += 1
+
+    raw_pnl = raw.get("pnl_attribution") if isinstance(raw.get("pnl_attribution"), list) else []
+    w_edge_num = 0.0
+    w_edge_den = 0.0
+    edge_vals: List[float] = []
+    total_pnl_usd = 0.0
+    has_pnl = False
+    total_fills = 0
+    for row in raw_pnl:
+        if not isinstance(row, dict):
+            continue
+        eb = _safe_num(row.get("net_edge_bps"))
+        nt = _safe_num(row.get("executed_notional_usd"))
+        npnl = _safe_num(row.get("net_pnl_usd"))
+        total_fills += _safe_int(row.get("fill_count"), 0)
+        if eb is not None:
+            edge_vals.append(eb)
+            if nt is not None and nt > 0:
+                w_edge_num += eb * nt
+                w_edge_den += nt
+        if npnl is not None:
+            total_pnl_usd += npnl
+            has_pnl = True
+    net_edge_bps = (w_edge_num / w_edge_den) if w_edge_den > 0 else ((sum(edge_vals) / len(edge_vals)) if edge_vals else None)
+
+    raw_warn = raw.get("risk_warnings") if isinstance(raw.get("risk_warnings"), list) else []
+    warnings = [_safe_telemetry_str(w, 64) for w in raw_warn[:6] if str(w or "").strip()]
+
+    if (
+        not three_plane_isolated
+        or worst_tox in ("TOXIC_ONE_SIDED", "STALE_ORACLE_HAZARD", "INVALID_TOXICITY")
+        or worst_defcon in ("DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE")
+    ):
+        status = "CRIT"
+    elif (
+        worst_tox in ("ELEVATED_FLOW", "UNKNOWN")
+        or reduce_only_active
+        or pulled_sides > 0
+        or warnings
+        or (market_count > 0 and quoted_markets < market_count)
+    ):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.mm_quoting.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "toxicity_regime": worst_tox,
+        "max_vpin_score": round(max_vpin, 3) if max_vpin is not None else None,
+        "market_count": market_count,
+        "quoted_markets": quoted_markets,
+        "reduce_only_markets": reduce_only_markets,
+        "reduce_only_active": reduce_only_active,
+        "three_plane_isolated": three_plane_isolated,
+        "defcon": worst_defcon,
+        "net_edge_bps": round(net_edge_bps, 2) if net_edge_bps is not None else None,
+        "total_net_pnl_usd": round(total_pnl_usd, 2) if has_pnl else None,
+        "fill_count": total_fills,
+        "pulled_sides_count": pulled_sides,
+        "markets": markets[:6],
+        "risk_warnings": warnings,
+        "error": None,
+        "source": source,
+    }
+
+
+def margin_tier_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/margin_tier.json` (`apex.margin_tier.v1`)."""
+    source = "state/margin_tier.json"
+    p = Path(path) if path is not None else (STATE / "margin_tier.json")
+    raw, err = _load_intel_json(p, "apex.margin_tier.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("content_sha256") or raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    cascade = raw.get("cascade_stress") if isinstance(raw.get("cascade_stress"), dict) else {}
+    tiers_obj = raw.get("margin_tiers") if isinstance(raw.get("margin_tiers"), dict) else {}
+    three_plane_isolated = raw.get("three_plane_isolated") is True
+
+    symbol = _safe_telemetry_str(summary.get("symbol") or cascade.get("symbol") or "BTC", 24)
+    grade_raw = _safe_telemetry_str(summary.get("worst_survival_grade") or cascade.get("worst_survival_grade") or "UNKNOWN", 32).upper()
+    worst_grade = grade_raw if grade_raw in _MARGIN_SURVIVAL_GRADES else "UNKNOWN"
+
+    raw_scens = cascade.get("scenarios") if isinstance(cascade.get("scenarios"), list) else []
+    adl_triggered = False
+    max_ins_dd: Optional[float] = None
+    for sc in raw_scens:
+        if not isinstance(sc, dict):
+            continue
+        if bool(sc.get("adl_triggered")):
+            adl_triggered = True
+        dd = _safe_num(sc.get("insurance_fund_drawdown_usd"))
+        if dd is not None:
+            max_ins_dd = dd if max_ins_dd is None else max(max_ins_dd, dd)
+
+    ins_fund = _safe_num(cascade.get("insurance_fund_usd"))
+    max_bad_debt = _safe_num(summary.get("max_gross_bad_debt_usd") or cascade.get("max_gross_bad_debt_usd"))
+    oi_util = _safe_num(summary.get("oi_utilization"))
+    binding = _safe_telemetry_str(summary.get("binding_constraint") or tiers_obj.get("binding_constraint") or "", 40)
+    tier_n = _safe_int(summary.get("tier_count"), len(tiers_obj.get("tiers") or []) if isinstance(tiers_obj.get("tiers"), list) else 0)
+
+    raw_hc = raw.get("collateral_haircuts") if isinstance(raw.get("collateral_haircuts"), list) else []
+    haircut_assets: List[dict] = []
+    zero_w = 0
+    for hc in raw_hc[:8]:
+        if not isinstance(hc, dict):
+            continue
+        asset = _safe_telemetry_str(hc.get("asset") or "", 24)
+        thc = _safe_num(hc.get("total_haircut"))
+        cw = _safe_num(hc.get("collateral_weight"))
+        if cw is not None and cw <= 0:
+            zero_w += 1
+        if asset:
+            haircut_assets.append({
+                "asset": asset,
+                "status": _safe_telemetry_str(hc.get("status") or "OK", 16).upper(),
+                "total_haircut_pct": round(thc * 100.0, 2) if thc is not None else None,
+            })
+    zero_weight_n = max(_safe_int(summary.get("zero_weight_collateral"), 0), zero_w)
+    raw_warn = raw.get("risk_warnings") if isinstance(raw.get("risk_warnings"), list) else []
+    warnings = [_safe_telemetry_str(w, 64) for w in raw_warn[:6] if str(w or "").strip()]
+
+    if not three_plane_isolated or worst_grade == "EMERGENCY_DELEVERAGE" or adl_triggered or zero_weight_n > 0:
+        status = "CRIT"
+    elif worst_grade in ("REDUCE_CAPS", "WATCH", "UNKNOWN") or warnings or (oi_util is not None and oi_util > 1.0):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.margin_tier.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "symbol": symbol,
+        "worst_survival_grade": worst_grade,
+        "adl_triggered": adl_triggered,
+        "insurance_drawdown_usd": round(max_ins_dd, 2) if max_ins_dd is not None else None,
+        "insurance_fund_usd": round(ins_fund, 2) if ins_fund is not None else None,
+        "max_gross_bad_debt_usd": round(max_bad_debt, 2) if max_bad_debt is not None else None,
+        "collateral_haircut_count": len(raw_hc),
+        "zero_weight_collateral": zero_weight_n,
+        "tier_count": tier_n,
+        "oi_utilization": round(oi_util, 3) if oi_util is not None else None,
+        "binding_constraint": binding or None,
+        "three_plane_isolated": three_plane_isolated,
+        "collateral_haircuts": haircut_assets[:6],
+        "risk_warnings": warnings,
+        "error": None,
+        "source": source,
+    }
+
+
+def factor_hedge_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/factor_hedge.json` (`apex.factor_hedge.v1`)."""
+    source = "state/factor_hedge.json"
+    p = Path(path) if path is not None else (STATE / "factor_hedge.json")
+    raw, err = _load_intel_json(p, "apex.factor_hedge.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("content_sha256") or raw.get("snapshot_sha256"))
+    hb = raw.get("hedge_basket") if isinstance(raw.get("hedge_basket"), dict) else {}
+    vd = raw.get("variance_decomposition") if isinstance(raw.get("variance_decomposition"), dict) else {}
+    three_plane_isolated = raw.get("three_plane_isolated") is True
+
+    defcon_raw = _safe_telemetry_str(hb.get("defcon_level") or "UNKNOWN", 32).upper()
+    defcon_level = defcon_raw if defcon_raw in _ALPHA_DEFCON_LEVELS else "UNKNOWN"
+    var_before = _safe_num(hb.get("pre_hedge_factor_share_pct"))
+    if var_before is None:
+        var_before = _safe_num(vd.get("factor_variance_share_pct"))
+    var_after = _safe_num(hb.get("post_hedge_factor_share_pct"))
+    var_red = _safe_num(hb.get("variance_reduction_pct"))
+    bounds_met = hb.get("factor_bounds_met") is True
+    hedge_cost = _safe_num(hb.get("estimated_hedge_cost_usd"))
+    hedge_trades = hb.get("hedge_trades") if isinstance(hb.get("hedge_trades"), list) else []
+    raw_breaches = raw.get("mandate_breaches") if isinstance(raw.get("mandate_breaches"), list) else []
+    breach_count = len(raw_breaches)
+
+    raw_exp = raw.get("factor_exposures") if isinstance(raw.get("factor_exposures"), dict) else {}
+    top_factors: List[dict] = []
+    for fname, beta_raw in raw_exp.items():
+        clean_f = _safe_telemetry_str(fname, 32)
+        bval = _safe_num(beta_raw)
+        if clean_f and bval is not None:
+            top_factors.append({"factor": clean_f, "beta": round(bval, 2)})
+    top_factors.sort(key=lambda r: (-abs(r["beta"]), r["factor"]))
+
+    raw_warn = raw.get("risk_warnings") if isinstance(raw.get("risk_warnings"), list) else []
+    warnings = [_safe_telemetry_str(w, 64) for w in raw_warn[:6] if str(w or "").strip()]
+
+    if not three_plane_isolated or defcon_level in ("DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE") or (breach_count > 0 and not bounds_met):
+        status = "CRIT"
+    elif breach_count > 0 or not bounds_met or warnings or defcon_level in ("DEFCON_3_ELEVATED", "DEFCON_4_GUARDED"):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.factor_hedge.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "defcon_level": defcon_level,
+        "three_plane_isolated": three_plane_isolated,
+        "factor_var_before_pct": round(var_before, 2) if var_before is not None else None,
+        "factor_var_after_pct": round(var_after, 2) if var_after is not None else None,
+        "variance_reduction_pct": round(var_red, 2) if var_red is not None else None,
+        "mandate_breach_count": breach_count,
+        "factor_bounds_met": bounds_met,
+        "hedge_trade_count": len(hedge_trades),
+        "estimated_hedge_cost_usd": round(hedge_cost, 2) if hedge_cost is not None else None,
+        "top_factors": top_factors[:4],
+        "risk_warnings": warnings,
+        "error": None,
+        "source": source,
+    }
+
+
+def venue_sla_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/venue_sla.json` (`apex.venue_sla.v1`)."""
+    source = "state/venue_sla.json"
+    p = Path(path) if path is not None else (STATE / "venue_sla.json")
+    raw, err = _load_intel_json(p, "apex.venue_sla.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("content_sha256") or raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    fp = raw.get("failover_plan") if isinstance(raw.get("failover_plan"), dict) else {}
+    sc = summary.get("state_counts") if isinstance(summary.get("state_counts"), dict) else {}
+
+    global_halt = bool(fp.get("global_routing_halt"))
+    weight_infeasible = bool(fp.get("weight_cap_infeasible"))
+    asym_n = _safe_int(summary.get("asymmetric_exec_degradation_count"), 0)
+
+    state_by_venue: Dict[str, str] = {}
+    fp_venues = fp.get("venues") if isinstance(fp.get("venues"), list) else []
+    for fv in fp_venues:
+        if not isinstance(fv, dict):
+            continue
+        vname = _safe_telemetry_str(fv.get("venue") or "", 32)
+        vst = _safe_telemetry_str(fv.get("state") or "DEGRADED", 24).upper()
+        if vname:
+            state_by_venue[vname] = vst
+
+    raw_venues = raw.get("venues") if isinstance(raw.get("venues"), list) else []
+    venues_rows: List[dict] = []
+    for item in raw_venues:
+        if not isinstance(item, dict):
+            continue
+        vname = _safe_telemetry_str(item.get("venue") or "", 32)
+        if not vname:
+            continue
+        score = _safe_num(item.get("score"))
+        ack_p95 = _safe_num(item.get("order_ack_p95_ms"))
+        vst = state_by_venue.get(vname, "PRIMARY" if (score is not None and score >= 80.0) else "DEGRADED")
+        venues_rows.append({
+            "venue": vname,
+            "score": round(score, 1) if score is not None else None,
+            "state": vst,
+            "ack_p95_ms": round(ack_p95, 1) if ack_p95 is not None else None,
+            "asymmetric_exec_degradation": bool(item.get("asymmetric_exec_degradation")),
+        })
+    venues_rows.sort(key=lambda r: (-(r["score"] if r["score"] is not None else -1.0), r["venue"]))
+
+    healthy_n = _safe_int(sc.get("PRIMARY"), sum(1 for v in venues_rows if v["state"] == "PRIMARY"))
+    degraded_n = _safe_int(sc.get("DEGRADED"), sum(1 for v in venues_rows if v["state"] == "DEGRADED"))
+    reduce_n = _safe_int(sc.get("REDUCE_ONLY"), sum(1 for v in venues_rows if v["state"] == "REDUCE_ONLY"))
+    open_n = _safe_int(sc.get("CIRCUIT_OPEN"), sum(1 for v in venues_rows if v["state"] == "CIRCUIT_OPEN"))
+    venue_n = _safe_int(summary.get("venue_count"), len(venues_rows))
+    degraded_or_open = degraded_n + reduce_n + open_n
+
+    scored = [v for v in venues_rows if v["score"] is not None]
+    top_v = scored[0] if scored else None
+    worst_v = scored[-1] if scored else None
+
+    raw_alerts = raw.get("alerts") if isinstance(raw.get("alerts"), list) else []
+    alerts: List[dict] = []
+    for a in raw_alerts[:8]:
+        if isinstance(a, dict):
+            alerts.append({
+                "venue": _safe_telemetry_str(a.get("venue") or "", 32),
+                "code": _safe_telemetry_str(a.get("code") or "alert", 48),
+            })
+
+    if global_halt or open_n > 0 or reduce_n > 0 or weight_infeasible:
+        status = "CRIT"
+    elif degraded_n > 0 or asym_n > 0 or alerts or venue_n == 0:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.venue_sla.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "venue_count": venue_n,
+        "healthy_count": healthy_n,
+        "degraded_count": degraded_n,
+        "reduce_only_count": reduce_n,
+        "circuit_open_count": open_n,
+        "degraded_or_open_count": degraded_or_open,
+        "global_routing_halt": global_halt,
+        "weight_cap_infeasible": weight_infeasible,
+        "asymmetric_exec_degradation_count": asym_n,
+        "top_venue": top_v["venue"] if top_v else None,
+        "top_venue_sla_score": top_v["score"] if top_v else None,
+        "worst_venue": worst_v["venue"] if worst_v else None,
+        "worst_venue_sla_score": worst_v["score"] if worst_v else None,
+        "venues": venues_rows[:6],
+        "alerts": alerts[:6],
+        "error": None,
+        "source": source,
+    }
+
+
+def counterparty_credit_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/counterparty_credit.json` (`apex.counterparty_credit.v1`)."""
+    source = "state/counterparty_credit.json"
+    p = Path(path) if path is not None else (STATE / "counterparty_credit.json")
+    raw, err = _load_intel_json(p, "apex.counterparty_credit.v1", source)
+    if err is not None:
+        return err
+
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    cs = raw.get("contagion_stress") if isinstance(raw.get("contagion_stress"), dict) else {}
+    rp = raw.get("rebalance_plan") if isinstance(raw.get("rebalance_plan"), dict) else {}
+    three_plane_isolated = raw.get("three_plane_isolated") is True
+
+    now_num = _safe_num(raw.get("now_ms") or summary.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("content_sha256") or raw.get("snapshot_sha256"))
+
+    sg_raw = _safe_telemetry_str(cs.get("solvency_grade") or "UNKNOWN", 32).upper()
+    solvency_grade = sg_raw if sg_raw in _CREDIT_SOLVENCY_GRADES else "UNKNOWN"
+    defcon_raw = _safe_telemetry_str(rp.get("defcon") or "UNKNOWN", 32).upper()
+    defcon = defcon_raw if defcon_raw in _ALPHA_DEFCON_LEVELS else "UNKNOWN"
+
+    raw_cps = raw.get("counterparties") if isinstance(raw.get("counterparties"), list) else []
+    cps: List[dict] = []
+    worst_rating = "UNKNOWN"
+    worst_rank = -1
+    any_halted = False
+    for cp in raw_cps:
+        if not isinstance(cp, dict):
+            continue
+        vname = _safe_telemetry_str(cp.get("venue") or "", 48)
+        if not vname:
+            continue
+        rt = _safe_telemetry_str(cp.get("credit_rating") or "DEFAULT_WATCH", 24).upper()
+        rk = _CREDIT_RATING_RANK.get(rt, 7)
+        if rk > worst_rank:
+            worst_rank = rk
+            worst_rating = rt if rt in _CREDIT_RATING_RANK else "DEFAULT_WATCH"
+        halted = bool(cp.get("withdrawals_halted"))
+        if halted:
+            any_halted = True
+        score = _safe_num(cp.get("credit_score"))
+        ecl = _safe_num(cp.get("expected_credit_loss_usd"))
+        exp = _safe_num(cp.get("nav_exposure_usd"))
+        cps.append({
+            "venue": vname,
+            "credit_rating": rt if rt in _CREDIT_RATING_RANK else "DEFAULT_WATCH",
+            "credit_score": round(score, 1) if score is not None else None,
+            "expected_credit_loss_usd": round(ecl, 2) if ecl is not None else None,
+            "nav_exposure_usd": round(exp, 2) if exp is not None else None,
+            "withdrawals_halted": halted,
+        })
+    cps.sort(key=lambda r: (-_CREDIT_RATING_RANK.get(r["credit_rating"], 7), -(r["expected_credit_loss_usd"] or 0.0), r["venue"]))
+
+    evac_map = rp.get("evacuation_outflows") if isinstance(rp.get("evacuation_outflows"), dict) else {}
+    raw_actions = rp.get("actions") if isinstance(rp.get("actions"), list) else []
+    evac_action_n = sum(
+        1 for a in raw_actions
+        if isinstance(a, dict) and str(a.get("action") or "").strip().upper() == "EVACUATE_IMMEDIATELY"
+    )
+    evacuation_n = max(len(evac_map), evac_action_n)
+    raw_alerts = raw.get("alerts") if isinstance(raw.get("alerts"), list) else []
+    total_ecl = _safe_num(summary.get("total_expected_credit_loss_usd"))
+    total_exp = _safe_num(summary.get("total_exposure_usd"))
+    post_joint_nav = _safe_num(cs.get("post_joint_default_nav_pct"))
+    worst_venue = _safe_telemetry_str(cs.get("worst_single_venue") or (cps[0]["venue"] if cps else ""), 48) or None
+
+    if (
+        not three_plane_isolated
+        or solvency_grade == "CRITICAL_EXPOSURE"
+        or worst_rating == "DEFAULT_WATCH"
+        or evacuation_n > 0
+        or any_halted
+    ):
+        status = "CRIT"
+    elif solvency_grade in ("CONCENTRATED", "UNKNOWN") or worst_rating in ("CCC", "B", "BB") or raw_alerts:
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.counterparty_credit.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "solvency_grade": solvency_grade,
+        "worst_rating": worst_rating,
+        "worst_venue": worst_venue,
+        "evacuation_alert_count": evacuation_n,
+        "alert_count": len(raw_alerts),
+        "expected_credit_loss_usd": round(total_ecl, 2) if total_ecl is not None else None,
+        "total_exposure_usd": round(total_exp, 2) if total_exp is not None else None,
+        "post_joint_default_nav_pct": round(post_joint_nav, 2) if post_joint_nav is not None else None,
+        "counterparty_count": _safe_int(summary.get("counterparty_count"), len(cps)),
+        "defcon": defcon,
+        "three_plane_isolated": three_plane_isolated,
+        "counterparties": cps[:6],
+        "error": None,
+        "source": source,
+    }
+
+
+def options_hedger_snapshot(path: Optional[Path] = None) -> dict:
+    """Read-only viewer-safe loader for `state/options_hedger.json` (`apex.options_hedger.v1`)."""
+    source = "state/options_hedger.json"
+    p = Path(path) if path is not None else (STATE / "options_hedger.json")
+    raw, err = _load_intel_json(p, "apex.options_hedger.v1", source)
+    if err is not None:
+        return err
+
+    now_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(now_num) if (now_num is not None and now_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("content_sha256") or raw.get("snapshot_sha256"))
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    totals = summary.get("totals") if isinstance(summary.get("totals"), dict) else {}
+    svm = raw.get("spot_vol_matrix") if isinstance(raw.get("spot_vol_matrix"), dict) else {}
+    hp = raw.get("hedge_plan") if isinstance(raw.get("hedge_plan"), dict) else {}
+    three_plane_isolated = raw.get("three_plane_isolated") is True
+
+    defcon_raw = _safe_telemetry_str(raw.get("defcon") or hp.get("defcon") or "UNKNOWN", 32).upper()
+    defcon = defcon_raw if defcon_raw in _ALPHA_DEFCON_LEVELS else "UNKNOWN"
+
+    d_delta = _safe_num(totals.get("dollar_delta_usd"))
+    d_gamma = _safe_num(totals.get("dollar_gamma_1pct_usd"))
+    d_vega = _safe_num(totals.get("dollar_vega_1vol_usd"))
+    d_theta = _safe_num(totals.get("daily_theta_usd"))
+    worst_stress = _safe_num(summary.get("worst_case_pnl_usd") or svm.get("worst_case_pnl_usd"))
+    short_gamma_flag = bool(summary.get("short_gamma_convexity_flag") or svm.get("short_gamma_convexity_flag"))
+
+    raw_pins = raw.get("pin_risk_alerts") if isinstance(raw.get("pin_risk_alerts"), list) else []
+    pin_alerts: List[dict] = []
+    high_pins = 0
+    watch_pins = 0
+    for item in raw_pins[:8]:
+        if not isinstance(item, dict):
+            continue
+        sev = _safe_telemetry_str(item.get("severity") or "WATCH_PIN_RISK", 24).upper()
+        if sev == "HIGH_PIN_RISK":
+            high_pins += 1
+        else:
+            watch_pins += 1
+        strike = _safe_num(item.get("strike"))
+        dte_h = _safe_num(item.get("dte_hours"))
+        nar = _safe_num(item.get("notional_at_risk_usd"))
+        pin_alerts.append({
+            "underlying": _safe_telemetry_str(item.get("underlying") or "", 24),
+            "option_type": _safe_telemetry_str(item.get("option_type") or "", 8).upper(),
+            "strike": round(strike, 2) if strike is not None else None,
+            "severity": sev,
+            "dte_hours": round(dte_h, 1) if dte_h is not None else None,
+            "notional_at_risk_usd": round(nar, 2) if nar is not None else None,
+        })
+    high_pin_n = max(_safe_int(summary.get("high_pin_risk_count"), 0), high_pins)
+    watch_pin_n = max(_safe_int(summary.get("watch_pin_risk_count"), 0), watch_pins)
+    pin_total = max(len(raw_pins), high_pin_n + watch_pin_n)
+
+    hedge_orders_n = _safe_int(summary.get("hedge_order_count"), len(hp.get("orders") or []) if isinstance(hp.get("orders"), list) else 0)
+    unwind_n = _safe_int(summary.get("unwind_flag_count"), len(hp.get("unwind_flags") or []) if isinstance(hp.get("unwind_flags"), list) else 0)
+
+    raw_unds = raw.get("underlyings") if isinstance(raw.get("underlyings"), list) else []
+    underlyings: List[dict] = []
+    for u in raw_unds[:6]:
+        if not isinstance(u, dict):
+            continue
+        uname = _safe_telemetry_str(u.get("underlying") or "", 24)
+        if not uname:
+            continue
+        ud = _safe_num(u.get("dollar_delta_usd"))
+        ug = _safe_num(u.get("dollar_gamma_1pct_usd"))
+        underlyings.append({
+            "underlying": uname,
+            "dollar_delta_usd": round(ud, 2) if ud is not None else None,
+            "dollar_gamma_1pct_usd": round(ug, 2) if ug is not None else None,
+        })
+
+    if not three_plane_isolated or high_pin_n > 0 or unwind_n > 0 or defcon in ("DEFCON_1_EMERGENCY", "DEFCON_2_SEVERE"):
+        status = "CRIT"
+    elif short_gamma_flag or watch_pin_n > 0 or hedge_orders_n > 0 or defcon in ("DEFCON_3_ELEVATED", "DEFCON_4_GUARDED"):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": "apex.options_hedger.v1",
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "defcon": defcon,
+        "three_plane_isolated": three_plane_isolated,
+        "dollar_delta_usd": round(d_delta, 2) if d_delta is not None else None,
+        "dollar_gamma_1pct_usd": round(d_gamma, 2) if d_gamma is not None else None,
+        "dollar_vega_1vol_usd": round(d_vega, 2) if d_vega is not None else None,
+        "daily_theta_usd": round(d_theta, 2) if d_theta is not None else None,
+        "worst_stress_pnl_usd": round(worst_stress, 2) if worst_stress is not None else None,
+        "pin_risk_alert_count": pin_total,
+        "high_pin_risk_count": high_pin_n,
+        "watch_pin_risk_count": watch_pin_n,
+        "short_gamma_convexity_flag": short_gamma_flag,
+        "hedge_order_count": hedge_orders_n,
+        "unwind_flag_count": unwind_n,
+        "pin_alerts": pin_alerts[:6],
+        "underlyings": underlyings,
+        "error": None,
+        "source": source,
+    }
+
+
+def tuesday_golive_snapshot(path: Optional[Path] = None) -> dict:
+    """Optional read-only viewer-safe loader for `state/tuesday_golive.json` (Tuesday Go-Live Readiness Banner)."""
+    source = "state/tuesday_golive.json"
+    p = Path(path) if path is not None else (STATE / "tuesday_golive.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _intel_empty(source, "MISSING", present=False)
+    if kind == "corrupt":
+        return _intel_empty(source, "CRIT", present=True, error=f"{source} is unreadable or corrupt", file_age=age_s(p))
+
+    schema_raw = raw.get("schema")
+    if schema_raw is not None:
+        if not isinstance(schema_raw, str) or not (
+            schema_raw.strip().startswith("apex.tuesday_golive.")
+            or schema_raw.strip().startswith("apex.golive")
+        ):
+            return _intel_empty(source, "CRIT", present=True, error=f"unexpected schema in {source}", file_age=age_s(p))
+        schema_str = _safe_telemetry_str(schema_raw, 64)
+    else:
+        if not any(k in raw for k in ("verdict", "overall_verdict", "status", "checks", "gates", "summary")):
+            return _intel_empty(source, "CRIT", present=True, error=f"unrecognized payload in {source}", file_age=age_s(p))
+        schema_str = "apex.tuesday_golive.v1"
+
+    summary = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    ts_num = _safe_num(raw.get("generated_ms") or raw.get("now_ms") or raw.get("checked_at_ms") or summary.get("now_ms"))
+    ts_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256") or raw.get("content_sha256"))
+
+    raw_checks = raw.get("checks") if isinstance(raw.get("checks"), (list, dict)) else (raw.get("gates") if isinstance(raw.get("gates"), (list, dict)) else [])
+    check_items: List[dict] = []
+    if isinstance(raw_checks, dict):
+        for k, v in sorted(raw_checks.items()):
+            if isinstance(v, dict):
+                st = _safe_telemetry_str(v.get("status") or ("PASS" if v.get("ok") else "FAIL"), 24).upper()
+                detail = _safe_telemetry_str(v.get("detail") or v.get("message") or v.get("reason") or "", 120)
+            else:
+                st = "PASS" if v is True else ("FAIL" if v is False else _safe_telemetry_str(v, 24).upper())
+                detail = ""
+            check_items.append({"name": _safe_telemetry_str(k, 48), "status": st, "detail": detail})
+    elif isinstance(raw_checks, list):
+        for idx, item in enumerate(raw_checks[:32]):
+            if not isinstance(item, dict):
+                continue
+            cname = _safe_telemetry_str(item.get("name") or item.get("check") or item.get("id") or f"check_{idx + 1}", 48)
+            st_raw = item.get("status")
+            if st_raw is None and isinstance(item.get("ok"), bool):
+                st_raw = "PASS" if item.get("ok") else "FAIL"
+            elif st_raw is None and isinstance(item.get("passed"), bool):
+                st_raw = "PASS" if item.get("passed") else "FAIL"
+            st = _safe_telemetry_str(st_raw or "WARN", 24).upper()
+            detail = _safe_telemetry_str(item.get("detail") or item.get("message") or item.get("reason") or "", 120)
+            check_items.append({"name": cname, "status": st, "detail": detail})
+
+    pass_states = {"OK", "PASS", "PASSED", "GREEN", "GO", "READY", "CLEAR"}
+    fail_states = {"CRIT", "FAIL", "FAILED", "RED", "NO_GO", "BLOCK", "BLOCKED", "ERROR", "ABORT"}
+    checks_pass = sum(1 for c in check_items if c["status"] in pass_states)
+    checks_fail = sum(1 for c in check_items if c["status"] in fail_states)
+    checks_warn = len(check_items) - checks_pass - checks_fail
+    checks_total = len(check_items)
+    if checks_total == 0:
+        checks_pass = _safe_int(summary.get("checks_pass") or summary.get("passed_count") or summary.get("pass_count") or summary.get("green_count"), 0)
+        checks_fail = _safe_int(summary.get("checks_fail") or summary.get("failed_count") or summary.get("fail_count") or summary.get("blocker_count"), 0)
+        checks_warn = _safe_int(summary.get("checks_warn") or summary.get("warn_count"), 0)
+        checks_total = _safe_int(summary.get("checks_total") or summary.get("total_count"), checks_pass + checks_fail + checks_warn)
+
+    raw_blockers = raw.get("blockers") if isinstance(raw.get("blockers"), list) else (summary.get("blockers") if isinstance(summary.get("blockers"), list) else [])
+    blockers: List[str] = [_safe_telemetry_str(b, 120) for b in raw_blockers[:6] if str(b or "").strip()]
+    if not blockers:
+        for c in check_items:
+            if c["status"] in fail_states:
+                blockers.append(_safe_telemetry_str(f"{c['name']}: {c['detail']}" if c["detail"] else c["name"], 120))
+            if len(blockers) >= 6:
+                break
+
+    verdict_raw = _safe_telemetry_str(
+        raw.get("verdict")
+        or raw.get("overall_verdict")
+        or summary.get("verdict")
+        or summary.get("overall_verdict")
+        or raw.get("status")
+        or summary.get("status")
+        or ("NO_GO" if checks_fail > 0 else ("HOLD" if checks_warn > 0 else "GO")),
+        32,
+    ).upper()
+    if verdict_raw in fail_states or checks_fail > 0 or blockers:
+        status = "CRIT"
+    elif verdict_raw in ("WARN", "AMBER", "HOLD", "CONDITIONAL", "REVIEW_REQUIRED", "PENDING", "NEEDS_OWNER") or checks_warn > 0:
+        status = "WARN"
+    elif verdict_raw in pass_states:
+        status = "OK"
+    else:
+        status = "WARN"
+
+    headline = _safe_telemetry_str(raw.get("headline") or summary.get("headline") or raw.get("message") or "", 180)
+    target_date = _safe_telemetry_str(raw.get("target_date") or summary.get("target_date") or "", 32) or None
+    mainnet_armed = bool(raw.get("mainnet_armed") if "mainnet_armed" in raw else summary.get("mainnet_armed"))
+
+    return {
+        "status": status,
+        "present": True,
+        "available": True,
+        "schema": schema_str,
+        "generated_ms": ts_ms,
+        "age_s": _intel_age(ts_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "verdict": verdict_raw,
+        "headline": headline,
+        "target_date": target_date,
+        "mainnet_armed": mainnet_armed,
+        "checks_total": checks_total,
+        "checks_pass": checks_pass,
+        "checks_warn": checks_warn,
+        "checks_fail": checks_fail,
+        "blockers": blockers[:6],
+        "checks": check_items[:8],
+        "error": None,
+        "source": source,
+    }
+
+
 def _build_intel_screener(
     oev: dict,
     vol: dict,
@@ -3778,6 +4874,13 @@ def _build_intel_screener(
     liq_squeeze: Optional[dict] = None,
     predictions: Optional[dict] = None,
     prime_admin: Optional[dict] = None,
+    regime: Optional[dict] = None,
+    compliance: Optional[dict] = None,
+    margin_tier: Optional[dict] = None,
+    counterparty_credit: Optional[dict] = None,
+    options_hedger: Optional[dict] = None,
+    venue_sla: Optional[dict] = None,
+    funding_basis: Optional[dict] = None,
 ) -> List[dict]:
     """Unified viewer-safe cross-vertical alert & dislocation rows sorted by severity & bps."""
     rows: List[dict] = []
@@ -3805,17 +4908,17 @@ def _build_intel_screener(
 
     if liq_squeeze and liq_squeeze.get("available"):
         for m in liq_squeeze.get("highlights") or []:
-            regime = str(m.get("regime") or "").upper()
+            liq_regime = str(m.get("regime") or "").upper()
             score = m.get("max_score")
-            if regime in ("SHORT_SQUEEZE_IMMINENT", "LONG_CASCADE_RISK"):
+            if liq_regime in ("SHORT_SQUEEZE_IMMINENT", "LONG_CASCADE_RISK"):
                 sev = "CRIT"
-            elif regime in ("CROWDED_SHORT", "CROWDED_LONG"):
+            elif liq_regime in ("CROWDED_SHORT", "CROWDED_LONG"):
                 sev = "WARN"
             else:
                 continue
             mag = m.get("magnet_px")
             mag_txt = f" · ${mag:,.0f}" if mag is not None else ""
-            metric_lbl = f"{score:.0f}/100{mag_txt}" if score is not None else regime
+            metric_lbl = f"{score:.0f}/100{mag_txt}" if score is not None else liq_regime
             gamma_txt = " · NEG-GEX 1.15x" if m.get("gamma_amplified") else ""
             venue_txt = f" ({m['venue']})" if m.get("venue") else ""
             rows.append({
@@ -3824,7 +4927,7 @@ def _build_intel_screener(
                 "subject": m.get("coin") or "PERP",
                 "metric_bp": score,
                 "metric_label": metric_lbl,
-                "detail": _safe_telemetry_str(f"{regime}{venue_txt}{gamma_txt}", 140),
+                "detail": _safe_telemetry_str(f"{liq_regime}{venue_txt}{gamma_txt}", 140),
                 "card": "liq_squeeze",
             })
 
@@ -4007,13 +5110,210 @@ def _build_intel_screener(
                 "card": "sor",
             })
 
+    if regime and regime.get("available"):
+        r_lbl = str(regime.get("regime") or "UNDETERMINED").upper()
+        turb = regime.get("turbulence_index")
+        ar = regime.get("absorption_ratio")
+        cap = regime.get("recommended_gross_cap_multiplier")
+        if regime.get("status") in ("CRIT", "WARN") or regime.get("turbulence_spike"):
+            sev = "CRIT" if regime.get("status") == "CRIT" else "WARN"
+            shock = regime.get("shock_type") or "NONE"
+            detail_parts = [f"shock {shock}"]
+            if ar is not None:
+                detail_parts.append(f"AR {ar:.3f}")
+            if cap is not None:
+                detail_parts.append(f"cap {cap:.2f}x")
+            rows.append({
+                "category": "REGIME",
+                "severity": sev,
+                "subject": r_lbl,
+                "metric_bp": round(turb * 10.0, 1) if turb is not None else None,
+                "metric_label": f"Turb {turb:.2f}" if turb is not None else r_lbl,
+                "detail": _safe_telemetry_str(" · ".join(detail_parts), 140),
+                "card": "regime",
+            })
+
+    if compliance and compliance.get("available"):
+        verdict = str(compliance.get("verdict") or "ESCALATE_CRIT").upper()
+        iso = bool(compliance.get("three_plane_isolated"))
+        c_alerts = compliance.get("alerts") or []
+        for ca in c_alerts[:4]:
+            subj = f"{ca.get('symbol') or ca.get('venue') or 'COMP'}".strip()
+            rows.append({
+                "category": "COMP",
+                "severity": "CRIT" if (ca.get("severity") == "CRIT" or not iso) else "WARN",
+                "subject": subj,
+                "metric_bp": None,
+                "metric_label": str(ca.get("code") or verdict),
+                "detail": _safe_telemetry_str(
+                    f"{verdict} · {ca.get('venue') or 'fund'} · 3-plane {'isolated' if iso else 'BREACH'}",
+                    140,
+                ),
+                "card": "compliance",
+            })
+        if (verdict != "CLEAR" or not iso) and not c_alerts:
+            total_a = (compliance.get("wash_alerts") or 0) + (compliance.get("spoofing_alerts") or 0) + (compliance.get("settlement_alerts") or 0)
+            rows.append({
+                "category": "COMP",
+                "severity": "CRIT" if (verdict == "ESCALATE_CRIT" or not iso) else "WARN",
+                "subject": "Compliance Surveillance",
+                "metric_bp": float(total_a) if total_a > 0 else None,
+                "metric_label": verdict,
+                "detail": _safe_telemetry_str(
+                    f"{total_a} alerts · {compliance.get('blocked_openings') or 0} blocked · 3-plane {'isolated' if iso else 'BREACH'}",
+                    140,
+                ),
+                "card": "compliance",
+            })
+
+    if margin_tier and margin_tier.get("available"):
+        grade = str(margin_tier.get("worst_survival_grade") or "UNKNOWN").upper()
+        adl = bool(margin_tier.get("adl_triggered"))
+        ins_dd = margin_tier.get("insurance_drawdown_usd")
+        if grade != "SAFE" or adl or margin_tier.get("risk_warnings"):
+            sev = "CRIT" if (grade == "EMERGENCY_DELEVERAGE" or adl or margin_tier.get("status") == "CRIT") else "WARN"
+            lbl = f"${ins_dd / 1e6:.2f}M ins DD" if (ins_dd is not None and abs(ins_dd) >= 1e6) else (f"${ins_dd:,.0f} ins DD" if ins_dd is not None else grade)
+            detail_parts = [grade]
+            if adl:
+                detail_parts.append("ADL TRIGGERED")
+            if margin_tier.get("binding_constraint"):
+                detail_parts.append(f"cap: {margin_tier['binding_constraint']}")
+            rows.append({
+                "category": "MARGIN",
+                "severity": sev,
+                "subject": f"{margin_tier.get('symbol') or 'BTC'} Margin Tier",
+                "metric_bp": round(ins_dd / 1000.0, 1) if ins_dd is not None else None,
+                "metric_label": lbl,
+                "detail": _safe_telemetry_str(" · ".join(detail_parts), 140),
+                "card": "margin_tier",
+            })
+
+    if counterparty_credit and counterparty_credit.get("available"):
+        sgrade = str(counterparty_credit.get("solvency_grade") or "UNKNOWN").upper()
+        evac_n = counterparty_credit.get("evacuation_alert_count") or 0
+        cps = counterparty_credit.get("counterparties") or []
+        flagged_cps = [
+            cp for cp in cps
+            if cp.get("credit_rating") in ("DEFAULT_WATCH", "CCC", "B") or cp.get("withdrawals_halted")
+        ]
+        for cp in flagged_cps[:4]:
+            ecl = cp.get("expected_credit_loss_usd")
+            rt = str(cp.get("credit_rating") or "DEFAULT_WATCH")
+            sev = "CRIT" if (rt == "DEFAULT_WATCH" or cp.get("withdrawals_halted")) else "WARN"
+            det = f"{rt} · solvency {sgrade}" + (" · WITHDRAWALS HALTED" if cp.get("withdrawals_halted") else "")
+            rows.append({
+                "category": "CREDIT",
+                "severity": sev,
+                "subject": cp.get("venue") or "Counterparty",
+                "metric_bp": round(ecl, 1) if ecl is not None else None,
+                "metric_label": f"${ecl:,.0f} ECL" if ecl is not None else rt,
+                "detail": _safe_telemetry_str(det, 140),
+                "card": "counterparty_credit",
+            })
+        if (sgrade in ("CONCENTRATED", "CRITICAL_EXPOSURE") or evac_n > 0) and not flagged_cps:
+            tot_ecl = counterparty_credit.get("expected_credit_loss_usd")
+            rows.append({
+                "category": "CREDIT",
+                "severity": "CRIT" if (sgrade == "CRITICAL_EXPOSURE" or evac_n > 0) else "WARN",
+                "subject": "Counterparty Credit",
+                "metric_bp": round(tot_ecl, 1) if tot_ecl is not None else None,
+                "metric_label": f"${tot_ecl:,.0f} ECL" if tot_ecl is not None else sgrade,
+                "detail": _safe_telemetry_str(f"Solvency {sgrade} · {evac_n} evacuation alert(s)", 140),
+                "card": "counterparty_credit",
+            })
+
+    if options_hedger and options_hedger.get("available"):
+        pins = options_hedger.get("pin_alerts") or []
+        for pa in pins[:4]:
+            sev = "CRIT" if pa.get("severity") == "HIGH_PIN_RISK" else "WARN"
+            nar = pa.get("notional_at_risk_usd")
+            dte = pa.get("dte_hours")
+            strike = pa.get("strike")
+            subj = f"{pa.get('underlying') or 'OPT'} {pa.get('option_type') or ''}".strip()
+            lbl = f"${nar / 1e3:,.0f}k pin" if (nar is not None and abs(nar) >= 1e3) else str(pa.get("severity") or "PIN_RISK")
+            det = f"{pa.get('severity') or 'PIN'}" + (f" · K=${strike:,.0f}" if strike is not None else "") + (f" · {dte:.0f}h DTE" if dte is not None else "")
+            rows.append({
+                "category": "OPT",
+                "severity": sev,
+                "subject": subj,
+                "metric_bp": round(nar / 1000.0, 1) if nar is not None else None,
+                "metric_label": lbl,
+                "detail": _safe_telemetry_str(det, 140),
+                "card": "options_hedger",
+            })
+        if options_hedger.get("short_gamma_convexity_flag"):
+            ws = options_hedger.get("worst_stress_pnl_usd")
+            dg = options_hedger.get("dollar_gamma_1pct_usd")
+            rows.append({
+                "category": "OPT",
+                "severity": "WARN",
+                "subject": "Options Short-Gamma",
+                "metric_bp": round(abs(ws) / 1000.0, 1) if ws is not None else None,
+                "metric_label": f"${ws:,.0f} stress" if ws is not None else "SHORT GAMMA",
+                "detail": _safe_telemetry_str(
+                    "Short-gamma convexity flag active" + (f" · $Gamma {dg:+,.0f}/1%" if dg is not None else ""),
+                    140,
+                ),
+                "card": "options_hedger",
+            })
+
+    if venue_sla and venue_sla.get("available"):
+        if venue_sla.get("global_routing_halt"):
+            rows.append({
+                "category": "SLA",
+                "severity": "CRIT",
+                "subject": "Global Routing Halt",
+                "metric_bp": 1000.0,
+                "metric_label": "ROUTING HALT",
+                "detail": _safe_telemetry_str(
+                    f"{venue_sla.get('healthy_count') or 0}/{venue_sla.get('venue_count') or 0} PRIMARY · {venue_sla.get('circuit_open_count') or 0} CIRCUIT_OPEN",
+                    140,
+                ),
+                "card": "venue_sla",
+            })
+        for vr in (venue_sla.get("venues") or [])[:6]:
+            vst = str(vr.get("state") or "PRIMARY").upper()
+            if vst == "PRIMARY" and not vr.get("asymmetric_exec_degradation"):
+                continue
+            sc_v = vr.get("score")
+            sev = "CRIT" if vst in ("CIRCUIT_OPEN", "REDUCE_ONLY") else "WARN"
+            ack = vr.get("ack_p95_ms")
+            det = f"SLA state {vst}" + (f" · p95 ack {ack:.0f}ms" if ack is not None else "") + (" · asymmetric exec lag" if vr.get("asymmetric_exec_degradation") else "")
+            rows.append({
+                "category": "SLA",
+                "severity": sev,
+                "subject": vr.get("venue") or "Venue",
+                "metric_bp": round(100.0 - sc_v, 1) if sc_v is not None else None,
+                "metric_label": f"{sc_v:.1f}/100" if sc_v is not None else vst,
+                "detail": _safe_telemetry_str(det, 140),
+                "card": "venue_sla",
+            })
+
+    if funding_basis and funding_basis.get("available"):
+        top_apr = funding_basis.get("top_carry_net_apr_pct")
+        top_sym = funding_basis.get("top_symbol")
+        top_be = funding_basis.get("top_breakeven_hours")
+        if top_sym and top_apr is not None:
+            sev = "CRIT" if funding_basis.get("status") == "CRIT" else ("WARN" if (funding_basis.get("carry_hazard_count") or 0) > 0 else "INFO")
+            arch = funding_basis.get("top_archetype") or "CARRY"
+            be_txt = f" · BE {top_be:.1f}h" if top_be is not None else ""
+            rows.append({
+                "category": "CARRY",
+                "severity": sev,
+                "subject": f"{top_sym} Carry",
+                "metric_bp": round(top_apr * 10.0, 1),
+                "metric_label": f"{top_apr:+.1f}% APR",
+                "detail": _safe_telemetry_str(f"{arch}{be_txt} · {funding_basis.get('eligible_count') or 0} eligible", 140),
+                "card": "funding_basis",
+            })
+
     sev_ord = {"CRIT": 3, "WARN": 2, "INFO": 1, "OK": 0}
     rows.sort(key=lambda r: (-sev_ord.get(r["severity"], 0), -(abs(r["metric_bp"]) if r["metric_bp"] is not None else -1.0), r["subject"]))
-    return rows[:48]
+    return rows[:64]
 
 
 def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_owner_billing: bool = False) -> dict:
-    """Combined viewer-safe fail-closed loader for all 13 institutional competitor verticals (+ optional intel_summary)."""
+    """Combined viewer-safe fail-closed loader for all 23 institutional competitor verticals (+ optional intel_summary & tuesday_golive)."""
     base = Path(state_dir) if state_dir is not None else STATE
     oev = oev_oracle_snapshot(base / "oev_oracle.json")
     multi_exec = portfolio_multi_exec_snapshot(base / "portfolio_multi_exec.json")
@@ -4028,11 +5328,25 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
     predictions = prediction_arb_snapshot(base / "prediction_arb.json")
     prime_admin = prime_admin_snapshot(base / "prime_admin.json")
     alpha_combiner = alpha_combiner_snapshot(base / "alpha_combiner.json")
+    # Wave 9–11 institutional verticals (10 new)
+    regime = regime_detector_snapshot(base / "regime_detector.json")
+    compliance = compliance_surveillance_snapshot(base / "compliance_surveillance.json")
+    treasury = treasury_yield_snapshot(base / "treasury_yield.json")
+    funding_basis = funding_basis_snapshot(base / "funding_basis.json")
+    mm_quoting = mm_quoting_snapshot(base / "mm_quoting.json")
+    margin_tier = margin_tier_snapshot(base / "margin_tier.json")
+    factor_hedge = factor_hedge_snapshot(base / "factor_hedge.json")
+    venue_sla = venue_sla_snapshot(base / "venue_sla.json")
+    counterparty_credit = counterparty_credit_snapshot(base / "counterparty_credit.json")
+    options_hedger = options_hedger_snapshot(base / "options_hedger.json")
     intel_sum = intel_summary_snapshot(base / "intel_summary.json")
+    tuesday_golive = tuesday_golive_snapshot(base / "tuesday_golive.json")
 
     verticals = (
         oev, multi_exec, vol, tca, risk, onchain, licensing,
         sor, liq_squeeze, sql_lake, predictions, prime_admin, alpha_combiner,
+        regime, compliance, treasury, funding_basis, mm_quoting,
+        margin_tier, factor_hedge, venue_sla, counterparty_credit, options_hedger,
     )
     present_count = sum(1 for v in verticals if v.get("present"))
     crit_count = sum(1 for v in verticals if v.get("status") == "CRIT")
@@ -4050,7 +5364,7 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
         "schema": "apex.intel_workbench.v1",
         "overall_status": overall,
         "present_count": present_count,
-        "total_verticals": 13,
+        "total_verticals": 23,
         "crit_count": crit_count,
         "warn_count": warn_count,
         "oev": oev,
@@ -4066,7 +5380,18 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
         "predictions": predictions,
         "prime_admin": prime_admin,
         "alpha_combiner": alpha_combiner,
+        "regime": regime,
+        "compliance": compliance,
+        "treasury": treasury,
+        "funding_basis": funding_basis,
+        "mm_quoting": mm_quoting,
+        "margin_tier": margin_tier,
+        "factor_hedge": factor_hedge,
+        "venue_sla": venue_sla,
+        "counterparty_credit": counterparty_credit,
+        "options_hedger": options_hedger,
         "intel_summary": intel_sum,
+        "tuesday_golive": tuesday_golive,
         "screener": _build_intel_screener(
             oev,
             vol,
@@ -4077,6 +5402,13 @@ def institutional_intel_snapshots(state_dir: Optional[Path] = None, *, include_o
             liq_squeeze=liq_squeeze,
             predictions=predictions,
             prime_admin=prime_admin,
+            regime=regime,
+            compliance=compliance,
+            margin_tier=margin_tier,
+            counterparty_credit=counterparty_credit,
+            options_hedger=options_hedger,
+            venue_sla=venue_sla,
+            funding_basis=funding_basis,
         ),
     }
 
