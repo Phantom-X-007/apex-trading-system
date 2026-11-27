@@ -129,6 +129,9 @@ async function main() {
   say(`[keeper v2.2] breaker: revert gas <= $${config.maxRollingRevertGasUsd} per ${config.revertWindowS} s (HALT), ${config.maxConsecutiveReverts} reverts in a row -> ` +
     `${config.revertCooldownS > 0 ? `${config.revertCooldownS} s pause` : "HALT"}, operator HYPE floor ${config.minOperatorHype}, head age <= ${config.maxBlockAgeS} s, lag <= ${config.maxBlockLag} blocks`);
   for (const r of info.rejected) say(`[keeper v2] pool refused: ${r.label} — ${r.reasons.join("; ")}`);
+  say(`[keeper v2.2] WOOFi PMM legs: ${info.woofi?.ok ? "ON (router.wooPool() matches, pool not paused)" : `off — ${info.woofi?.reason || "not verified"}`}` +
+    ` | arb sizing $${config.arbMinUsd}-$${config.arbMaxUsd} | HyperLend index from block ${config.hyperlendStartBlock}` +
+    `${indexRpc ? " via the index RPC" : " (no index RPC: last APEX_INDEX_BACKFILL_BLOCKS only)"}${info.borrowerIndex?.note ? ` — ${info.borrowerIndex.note}` : ""}`);
   const ms = info.morphoScanner;
   if (ms) {
     say(ms.error ? `[keeper v2.1] Morpho scanner off: ${ms.error}` : `[keeper v2.1] Morpho scanner: ${ms.markets} markets, multicall=${ms.multicall}, cursor=${ms.cursor ?? "none (indexing from the first market)"}, known=${ms.known}, oracle feeds watched=${ms.oracleWatch}`);

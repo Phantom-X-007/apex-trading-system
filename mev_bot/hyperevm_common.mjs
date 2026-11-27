@@ -3,6 +3,9 @@
  * Multicall3 batched reads, URL redaction for every log line, the verified address book, pool introspection (tokens,
  * decimals, factory round-trip, swap-callback name read from the pool's bytecode), artifact loading, revert decoding,
  * and Hyperliquid L1-action signing (for the one-time big-blocks toggle).
+ * PR-M2: EIP-1167 minimal-proxy pools (the callback is read from the implementation's bytecode), word-level slot0 /
+ * globalState decoding (7-word Uniswap V3 and 6-word Slipstream / Hybra V4 slot0 alike), the Hybra V4 and Upheaval
+ * factories, KNTQ, 7 more pools (31), and the WOOFi PMM address book with its fail-closed startup check.
  * Pure Node built-ins + ethers. No keys are read here.
  */
 
@@ -33,6 +36,9 @@ export const TOKENS = {
   // HyperCore mid for it: it is priced from HyperLend's oracle and that price is used only while it stays within
   // ORACLE_ANCHOR_BAND of the HYPE mid (fail closed: otherwise it has no price and nothing paid in it is traded)
   kHYPE: { address: "0xfD739d4e423301CE9385c1fb8850539D657C296D", decimals: 18, hlCoin: null, oracle: "hyperlend", anchorCoin: "HYPE" },
+  // KNTQ (Kinetiq), verified at HyperEVM block 52,351,320: 18 decimals, in the Nest KNTQ/USDC and Project X KNTQ/WHYPE
+  // pools below. No HyperCore mid, no peg, no oracle: it is never a profit or borrow token, only a 3-hop intermediate
+  KNTQ: { address: "0x000000000000780555bD0BCA3791f89f9542c2d6", decimals: 18, hlCoin: null },
 };
 // kHYPE / HYPE must sit in this band (NAV was 1.0288 on 2026-11-26) for the oracle price to be used
 export const ORACLE_ANCHOR_BAND = { min: 0.9, max: 1.2 };
@@ -60,6 +66,10 @@ export const FACTORIES = {
   ramses: { address: "0x07e60782535752be279929e2dffdd136db2e6b45", kind: "univ3_tickspacing" },
   // Verified 2026-11-26: Algebra Integral factory (poolByPair, customPoolByPair, createCustomPool); 10,699 bytes
   kittenswap: { address: "0x5f95e92c338e6453111fc55ee66d4aafcce661a7", kind: "algebra_integral" },
+  // PR-M2, verified at block 52,351,320. Hybra V4: a Slipstream-style factory keyed by tick spacing whose pools are
+  // EIP-1167 clones with a 6-word slot0; Upheaval: a Uniswap V3 factory (getPool by fee)
+  hybra4: { address: "0x32b9dA73215255d50D84FeB51540B75acC1324c2", kind: "univ3_tickspacing" },
+  upheaval: { address: "0x2566163ea012C9E67c1C7080e0a073f20B548030", kind: "univ3" },
 };
 export const POOLS = [
   { label: "prjx_WHYPE_UBTC", dex: "projectx", address: "0x0D6ECB912b6ee160e95Bc198b618Acc1bCb92525" },
@@ -91,7 +101,29 @@ export const POOLS = [
   { label: "nest_UBTC_WHYPE", dex: "nest", address: "0xcd238eafadb112515910f8d09d94a90ac8c180fe" },                // $2.71M, dynamic ~29 bp
   { label: "nest_UBTC_USDC", dex: "nest", address: "0x10e8c38bf10f80316603011444d9a1ddc45781f5" },                 // $235k, dynamic ~16 bp
   { label: "ramses_UBTC_UETH", dex: "ramses", address: "0x21092837c89a1858aa7e6631fcf77a5f12c10218" },             // $497k, ts 10
+  // Added PR-M2, each verified live at block 52,351,320 (bytecode or EIP-1167 implementation calls a supported callback,
+  // factory round-trip, decimals). `fee` / `tickSpacing` here are pins: inspectPool refuses the pool if the chain differs.
+  { label: "hybra4_WHYPE_USDC", dex: "hybra4", address: "0x4c3078122fe4f946a6dd3bff487c19661dea9314", tickSpacing: 50 },
+  { label: "upheaval_WHYPE_USDT0_500", dex: "upheaval", address: "0x6df19a40aaf19d01c2616a1765d4d2a4842bffaf", fee: 500 },
+  // the KittenSwap BASE pool of the pair (poolByPair, no customDeployer), next to the custom kitten_WHYPE_USDC above
+  { label: "kitten_WHYPE_USDC_base", dex: "kittenswap", address: "0x12df9913e9e08453440e3c4b1ae73819160b513e" },
+  { label: "hyperswap_WHYPE_USDC_3000", dex: "hyperswap", address: "0xe712d505572b3f84c1b4deb99e1beab9dd0e23c9", fee: 3000 },
+  { label: "hybra4_WHYPE_USDT0", dex: "hybra4", address: "0xc22fad66665343d385608cc45d2e1484f9ba8d6b", tickSpacing: 50 },
+  { label: "nest_KNTQ_USDC", dex: "nest", address: "0xf4106e8f30bfec809ac92c2508a363cb8fb90556" },
+  { label: "prjx_KNTQ_WHYPE_10000", dex: "projectx", address: "0xd19a88824a363e9291a6d0fc3baafa93aafc12c5", fee: 10000 },
 ];
+
+// WOOFi PMM on HyperEVM (PR-M2): WooRouterV2 and its WooPPV2. The executor reaches it through the sealed
+// STEP_ROUTER_CALL step (exact approval, reset after). verifyWoofi() must pass at startup (router.wooPool() == pool,
+// pool not paused) or every WOOFi leg stays off; V3 / Algebra scanning never depends on it.
+export const WOOFI = {
+  router: "0x4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7",
+  pool: "0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4",
+};
+// The pairs probed every block through Multicall3 (both directions)
+export const WOOFI_PAIRS = [["WHYPE", "USDC"], ["UBTC", "USDC"], ["USDT0", "USDC"]];
+// EIP-1167 minimal proxy runtime (45 bytes): delegates every call to the 20-byte implementation address
+export const EIP1167_RUNTIME = /^0x363d3d373d3d3d363d73([0-9a-f]{40})5af43d82803e903d91602b57fd5bf3$/i;
 
 // The executor implements exactly these pool callbacks. A pool whose bytecode calls anything else is refused.
 export const SUPPORTED_CALLBACKS = {
@@ -120,6 +152,18 @@ const IFACE = {
   algebraIntegralFactory: new ethers.Interface([
     "function poolByPair(address,address) view returns (address)",
     "function customPoolByPair(address,address,address) view returns (address)",
+  ]),
+  // Slipstream / Hybra V4 slot0 has 6 words (no feeProtocol); used by tests and tooling, the scan decodes by word
+  slot0Slipstream: new ethers.Interface(["function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,bool)"]),
+  wooRouter: new ethers.Interface([
+    "function wooPool() view returns (address)",
+    "function querySwap(address fromToken,address toToken,uint256 fromAmount) view returns (uint256 toAmount)",
+    "function swap(address fromToken,address toToken,uint256 fromAmount,uint256 minToAmount,address to,address rebateTo) payable returns (uint256 realToAmount)",
+  ]),
+  wooPool: new ethers.Interface([
+    "function paused() view returns (bool)",
+    "function poolSize(address token) view returns (uint256)",
+    "function query(address fromToken,address toToken,uint256 fromAmount) view returns (uint256 toAmount)",
   ]),
 };
 export { IFACE };
@@ -611,8 +655,34 @@ export async function inspectPool(rpc, pool) {
   const factory = decodeResult(IFACE.pool, "factory", fac)?.[0];
   const tickSpacing = decodeResult(IFACE.pool, "tickSpacing", ts)?.[0];
   if (!token0 || !token1) reasons.push("token0/token1 unreadable");
+  // Pins on the address-book entry (PR-M2): a fee or tick spacing other than the verified one is refused
+  if (pool.fee != null && (feeVal == null || Number(feeVal) !== Number(pool.fee))) reasons.push(`fee ${feeVal ?? "unreadable"} is not the pinned ${pool.fee}`);
+  if (pool.tickSpacing != null && (tickSpacing == null || Number(tickSpacing) !== Number(pool.tickSpacing))) {
+    reasons.push(`tickSpacing ${tickSpacing ?? "unreadable"} is not the pinned ${pool.tickSpacing}`);
+  }
 
-  const sels = push4Selectors(codeHex);
+  // EIP-1167 minimal proxy (Hybra V4 clones): its own 45 bytes call nothing, so the callback the pool will make is
+  // read from the implementation's bytecode. No implementation code, or a proxy of a proxy, fails closed.
+  let callbackCode = codeHex;
+  let proxyImpl = null;
+  const clone = EIP1167_RUNTIME.exec(String(codeHex || ""));
+  if (clone) {
+    proxyImpl = ethers.getAddress(`0x${clone[1]}`);
+    let impl = null;
+    try {
+      [impl] = await rpc.batch([["eth_getCode", [proxyImpl, "latest"]]]);
+    } catch {
+      impl = null;
+    }
+    callbackCode = impl?.ok && typeof impl.result === "string" ? impl.result : "0x";
+    if (!callbackCode || callbackCode.length <= 4) reasons.push(`EIP-1167 implementation ${proxyImpl} has no bytecode`);
+    else if (EIP1167_RUNTIME.test(callbackCode)) {
+      reasons.push(`EIP-1167 implementation ${proxyImpl} is itself a proxy`);
+      callbackCode = "0x";
+    }
+  }
+
+  const sels = push4Selectors(callbackCode);
   const callbacks = [...sels].filter((s) => SUPPORTED_CALLBACKS[s]).map((s) => SUPPORTED_CALLBACKS[s]);
   if (callbacks.length !== 1) reasons.push(callbacks.length === 0 ? "pool calls no swap callback the executor implements" : `ambiguous callbacks ${callbacks.join(",")}`);
   const isAlgebra = callbacks[0] === "algebraSwapCallback";
@@ -654,6 +724,7 @@ export async function inspectPool(rpc, pool) {
     factory: factory || null,
     callback: callbacks[0] || null,
     isAlgebra,
+    proxyImpl,
   };
 }
 
@@ -662,9 +733,72 @@ export function priceRequests(pools) {
   return pools.map((p) => (p.isAlgebra ? ethCall(p.address, IFACE.pool, "globalState") : ethCall(p.address, IFACE.pool, "slot0")));
 }
 
+/** liquidity() requests (in-range liquidity, the same uint128 on V3, Slipstream and Algebra pools). */
+export function liquidityRequests(pools) {
+  return pools.map((p) => ethCall(p.address, IFACE.pool, "liquidity"));
+}
+
+/** The i-th 32-byte word of ABI-encoded return data as a BigInt, or null when the data is too short or not hex. */
+export function abiWord(hex, i) {
+  if (typeof hex !== "string" || !/^0x[0-9a-fA-F]*$/.test(hex) || hex.length < 2 + 64 * (i + 1)) return null;
+  return BigInt(`0x${hex.slice(2 + 64 * i, 2 + 64 * (i + 1))}`);
+}
+
+/**
+ * The head of slot0() / globalState(): { sqrtPriceX96, tick }, read word by word, so the 7-word Uniswap V3 slot0
+ * (224 bytes), the 6-word Slipstream / Hybra V4 slot0 (192 bytes) and Algebra's globalState all decode the same way
+ * (a whole-tuple decode of a 6-word slot0 as the 7-word one fails with BUFFER_OVERRUN). A first word that is not a
+ * clean uint160 (high bits set) is no price (fail closed); a tick that is not a clean int24 is null.
+ */
+export function decodePoolHead(r) {
+  const hex = r?.ok ? r.result : null;
+  const w0 = abiWord(hex, 0);
+  if (w0 == null || w0 >> 160n !== 0n || w0 === 0n) return null;
+  const w1 = abiWord(hex, 1);
+  let tick = null;
+  if (w1 != null) {
+    const t = BigInt.asIntN(256, w1);
+    if (t >= -(2n ** 23n) && t < 2n ** 23n) tick = Number(t);
+  }
+  return { sqrtPriceX96: w0, tick };
+}
+
 export function decodeSqrtPrice(pool, r) {
-  const d = decodeResult(IFACE.pool, pool.isAlgebra ? "globalState" : "slot0", r);
-  return d ? BigInt(d[0]) : 0n;
+  return decodePoolHead(r)?.sqrtPriceX96 ?? 0n;
+}
+
+/** liquidity() as a BigInt, or null (unreadable, or not a clean uint128). */
+export function decodeLiquidity(r) {
+  const w = r?.ok ? abiWord(r.result, 0) : null;
+  return w == null || w >> 128n !== 0n ? null : w;
+}
+
+/**
+ * WOOFi startup check (fail closed, never throws): the router has code, router.wooPool() is the pool in the address
+ * book and the pool is not paused. { ok: true } or { ok: false, reason, mismatch?, retry? }. A mismatch means the
+ * address book is wrong (never retried); anything unreadable or a paused pool is retried later.
+ */
+export async function verifyWoofi(rpc, woofi = WOOFI) {
+  let res;
+  try {
+    res = await rpc.batch([
+      ["eth_getCode", [woofi.router, "latest"]],
+      ethCall(woofi.router, IFACE.wooRouter, "wooPool"),
+      ethCall(woofi.pool, IFACE.wooPool, "paused"),
+    ]);
+  } catch (err) {
+    return { ok: false, retry: true, reason: `WOOFI_UNREADABLE: ${errText(err, 100)}` };
+  }
+  const code = res?.[0]?.ok ? res[0].result : "0x";
+  if (typeof code !== "string" || code.length <= 4) return { ok: false, retry: true, reason: "WOOFI_ROUTER_NO_BYTECODE" };
+  const onchainPool = decodeResult(IFACE.wooRouter, "wooPool", res[1])?.[0] || null;
+  if (!onchainPool) return { ok: false, retry: true, reason: "WOOFI_POOL_UNREADABLE: router.wooPool() did not answer" };
+  if (onchainPool.toLowerCase() !== woofi.pool.toLowerCase()) {
+    return { ok: false, mismatch: true, reason: `WOOFI_POOL_MISMATCH: router.wooPool() is ${onchainPool}, address book has ${woofi.pool}` };
+  }
+  const paused = decodeResult(IFACE.wooPool, "paused", res[2])?.[0];
+  if (paused !== false) return { ok: false, retry: true, paused: paused === true, reason: paused === true ? "WOOFI_PAUSED" : "WOOFI_PAUSED_UNREADABLE" };
+  return { ok: true, router: ethers.getAddress(woofi.router), pool: ethers.getAddress(onchainPool) };
 }
 
 /** Human price of token0 in token1 from sqrtPriceX96 (float, for ranking and USD conversion only). */
