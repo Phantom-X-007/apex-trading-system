@@ -674,8 +674,15 @@ pre.block { font-size: 12px; }
   .ops-hud-grid { grid-template-columns: 1fr; }
 }
 
-/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.6.0) */
+/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.7.0) */
 .iw-shell { gap: 14px; }
+.iw-golive-banner { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; border-radius: 10px; background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--acid); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.iw-golive-banner.ok { border-left-color: var(--ok); }
+.iw-golive-banner.warn { border-left-color: var(--warn); }
+.iw-golive-banner.bad { border-left-color: var(--loss); }
+.iw-golive-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.iw-golive-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-size: 13px; color: var(--text); }
+.iw-golive-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
 .iw-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .iw-header-l { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 280px; }
 .iw-eyebrow { font: 700 10.5px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--acid); }

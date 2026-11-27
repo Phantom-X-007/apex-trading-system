@@ -772,22 +772,23 @@ def test_v2_hud_escapes_hostile_xss_payloads_with_zero_unsafe_tags_or_handlers(t
 
 
 def test_version_and_sw_shell_are_bumped_together():
-    assert V.VERSION == "21.6.0"
-    assert V.SHELL == "apex-shell-v21-6"
+    assert V.VERSION == "21.7.0"
+    assert V.SHELL == "apex-shell-v21-7"
     sw_txt = SW_JS.read_text(encoding="utf-8")
     assert f'const SHELL = "{V.SHELL}";' in sw_txt
     assert "intel_workbench" in sw_txt
     assert '<script src="/v2/intel_workbench.js"></script>' in (V2 / "index.html").read_text(encoding="utf-8")
 
 
-# ------------------------------------------------------------------ 5. v21.6.0 Bloomberg Competitor Workstation (13 verticals + 5 desk layouts)
-def _write_all_thirteen_real_snapshots(
+# ------------------------------------------------------------------ 5. v21.7.0 Bloomberg Competitor Workstation (23 verticals + 7 desk layouts + Tuesday Go-Live)
+def _write_all_twenty_three_real_snapshots(
     state_dir: Path,
     now_ms: int = 1_795_737_600_000,
     *,
     with_prime_break: bool = False,
+    with_tuesday_golive: bool = False,
 ) -> dict:
-    """Build real canonical snapshots using all 13 institutional competitor engines (zero network)."""
+    """Build real canonical snapshots using all 23 institutional competitor engines (zero network)."""
     from decimal import Decimal
     from apex import oev_oracle_engine as OEV
     from apex import vol_surface_engine as VOL
@@ -797,6 +798,16 @@ def _write_all_thirteen_real_snapshots(
     from apex import sql_workbench as SQLW
     from apex import prediction_arb_engine as PRED
     from apex import alpha_combiner_engine as AC
+    from apex import regime_detector_engine as REG
+    from apex import compliance_surveillance as COMP
+    from apex import treasury_yield_engine as TREAS
+    from apex import funding_basis_engine as FBAS
+    from apex import mm_quoting_engine as MMQ
+    from apex import margin_tier_engine as MTIR
+    from apex import factor_hedge_engine as FHED
+    from apex import venue_sla_engine as VSLA
+    from apex import counterparty_credit_engine as CCRED
+    from apex import options_hedger_engine as OPHD
     from apex.execution import sor_planner as SOR
     from apex.fund import portfolio_risk_engine as PR
     from apex.fund import multi_exec_orchestrator as MX
@@ -970,33 +981,89 @@ def _write_all_thirteen_real_snapshots(
     ac_doc = AC.offline_sample_snapshot()
     (state_dir / "alpha_combiner.json").write_text(json.dumps(ac_doc), encoding="utf-8")
     out["alpha_combiner"] = ac_doc
+
+    # 14–23. Wave 9–11 Institutional Verticals (10 new engines, real canonical snapshots)
+    wave9_11 = (
+        ("regime", REG, "regime_detector.json"),
+        ("compliance", COMP, "compliance_surveillance.json"),
+        ("treasury", TREAS, "treasury_yield.json"),
+        ("funding_basis", FBAS, "funding_basis.json"),
+        ("mm_quoting", MMQ, "mm_quoting.json"),
+        ("margin_tier", MTIR, "margin_tier.json"),
+        ("factor_hedge", FHED, "factor_hedge.json"),
+        ("venue_sla", VSLA, "venue_sla.json"),
+        ("counterparty_credit", CCRED, "counterparty_credit.json"),
+        ("options_hedger", OPHD, "options_hedger.json"),
+    )
+    for key, mod, fname in wave9_11:
+        fp = state_dir / fname
+        assert mod.main(["--offline-sample", "--out", str(fp)]) == 0
+        out[key] = json.loads(fp.read_text(encoding="utf-8"))
+
+    if with_tuesday_golive:
+        tg_doc = {
+            "schema": "apex.tuesday_golive.v1",
+            "generated_ms": now_ms,
+            "target_date": "2026-12-01",
+            "verdict": "HOLD",
+            "mainnet_armed": False,
+            "headline": f"Tuesday preflight 9/10 green · awaiting owner arming ({ADDR})",
+            "checks": [
+                {"name": "security_audit", "status": "PASS", "detail": "7/7 PASS"},
+                {"name": "lane_guard", "status": "PASS", "detail": "0 mixed files"},
+                {"name": "owner_arm_signoff", "status": "WARN", "detail": "Mainnet disarmed awaiting Tuesday sign-off"},
+            ],
+            "snapshot_sha256": "abcdef123456" + "9" * 52,
+        }
+        (state_dir / "tuesday_golive.json").write_text(json.dumps(tg_doc), encoding="utf-8")
+        out["tuesday_golive"] = tg_doc
+
     return out
 
 
-def test_institutional_intel_snapshots_all_thirteen_real_roundtrip_and_fail_closed(tmp_path, monkeypatch):
+def test_institutional_intel_snapshots_all_twenty_three_real_roundtrip_and_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "now_utc", lambda: 1_795_737_660.0)
 
     all_keys = (
         "oev", "multi_exec", "vol", "tca", "risk", "onchain", "licensing",
         "sor", "liq_squeeze", "sql_lake", "predictions", "prime_admin", "alpha_combiner",
+        "regime", "compliance", "treasury", "funding_basis", "mm_quoting",
+        "margin_tier", "factor_hedge", "venue_sla", "counterparty_credit", "options_hedger",
     )
 
     # Empty state dir -> every vertical gracefully reports MISSING & present=False
     empty = D.institutional_intel_snapshots(tmp_path / "empty_state")
     assert empty["overall_status"] == "MISSING"
-    assert empty["present_count"] == 0 and empty["total_verticals"] == 13
-    for key in (*all_keys, "intel_summary"):
+    assert empty["present_count"] == 0 and empty["total_verticals"] == 23
+    for key in (*all_keys, "intel_summary", "tuesday_golive"):
         assert empty[key]["status"] == "MISSING"
         assert empty[key]["present"] is False
         assert empty[key]["available"] is False
 
-    # Corrupt JSON, schema mismatch, NaN/Inf/bool & PII tamper fail closed
+    # Corrupt JSON, schema mismatch, NaN/Inf/bool & PII tamper fail closed across original + Wave 9–11 + tuesday_golive
     bad_dir = tmp_path / "bad_state"
     bad_dir.mkdir()
     (bad_dir / "oev_oracle.json").write_text("{corrupt", encoding="utf-8")
     (bad_dir / "vol_surface.json").write_text(json.dumps({"schema": "wrong.v99"}), encoding="utf-8")
     (bad_dir / "tca_report.json").write_text(json.dumps({"schema": "apex.tca_report.v1", "now_ms": True, "summary": {"total_is_bp": "NaN", "maker_fill_ratio_pct": "Infinity"}}), encoding="utf-8")
     (bad_dir / "sor_plan.json").write_text("{broken", encoding="utf-8")
+    (bad_dir / "regime_detector.json").write_text(json.dumps({
+        "schema": "apex.regime_detector.v1",
+        "now_ms": True,
+        "regime": "INVALID_REGIME",
+        "absorption_ratio": "NaN",
+        "turbulence_index": "Infinity",
+        "recommended_gross_cap_multiplier": False,
+        "fail_closed": True,
+    }), encoding="utf-8")
+    (bad_dir / "compliance_surveillance.json").write_text(json.dumps({
+        "schema": "apex.compliance_surveillance.v1",
+        "now_ms": 1_795_737_600_000,
+        "summary": {"compliance_verdict": "ESCALATE_CRIT", "three_plane_breaches": 2, "wash_alerts": "NaN"},
+        "surveillance_alerts": [{"code": f"LEAK {ADDR}", "severity": "CRIT", "symbol": "BTC", "venue": f"ceo@fund.io {tmp_path}/key"}],
+    }), encoding="utf-8")
+    (bad_dir / "options_hedger.json").write_text(json.dumps({"schema": "wrong.options.v99"}), encoding="utf-8")
+    (bad_dir / "tuesday_golive.json").write_text("{broken", encoding="utf-8")
     (bad_dir / "prime_admin.json").write_text(json.dumps({
         "schema": "apex.prime_admin.v1",
         "now_ms": 1_795_737_600_000,
@@ -1025,6 +1092,12 @@ def test_institutional_intel_snapshots_all_thirteen_real_roundtrip_and_fail_clos
     assert bad["oev"]["status"] == "CRIT" and bad["oev"]["present"] is True and bad["oev"]["available"] is False
     assert bad["vol"]["status"] == "CRIT" and bad["vol"]["present"] is True and bad["vol"]["available"] is False
     assert bad["sor"]["status"] == "CRIT" and bad["sor"]["present"] is True and bad["sor"]["available"] is False
+    assert bad["options_hedger"]["status"] == "CRIT" and bad["options_hedger"]["available"] is False
+    assert bad["tuesday_golive"]["status"] == "CRIT" and bad["tuesday_golive"]["present"] is True and bad["tuesday_golive"]["available"] is False
+    assert bad["regime"]["status"] == "CRIT" and bad["regime"]["regime"] == "UNDETERMINED"
+    assert bad["regime"]["absorption_ratio"] is None and bad["regime"]["turbulence_index"] is None
+    assert bad["regime"]["recommended_gross_cap_multiplier"] is None
+    assert bad["compliance"]["status"] == "CRIT" and bad["compliance"]["three_plane_isolated"] is False and bad["compliance"]["wash_alerts"] == 0
     assert bad["tca"]["available"] is True and bad["tca"]["total_is_bp"] is None and bad["tca"]["maker_fill_ratio_pct"] is None
     assert bad["prime_admin"]["status"] == "CRIT" and bad["prime_admin"]["ending_fund_net_nav_usd"] is None
     assert bad["prime_admin"]["series"][0]["series_id"] == "series_redacted_1"
@@ -1049,9 +1122,9 @@ def test_institutional_intel_snapshots_all_thirteen_real_roundtrip_and_fail_clos
     assert "BTC/USD" in scrubbed and "#/risk/limits" in scrubbed
     assert D._safe_telemetry_str("/tmp/pytest-of-runner/work/state/ops_sentinel.json") == "state/ops_sentinel.json"
 
-    # Full 13-vertical canonical roundtrip (with an open prime break to verify PRIME screener row)
+    # Full 23-vertical canonical roundtrip + tuesday_golive.json
     st = tmp_path / "live_state"
-    docs = _write_all_thirteen_real_snapshots(st, with_prime_break=True)
+    docs = _write_all_twenty_three_real_snapshots(st, with_prime_break=True, with_tuesday_golive=True)
     isum = {"schema": "apex.intel_summary.v1", "generated_ms": 1_795_737_600_000, "status": "WARN", "headline": f"Cross-vertical desk alert {ADDR}", "alert_count": 5, "snapshot_sha256": "1234567890ab" + "f" * 52}
     (st / "intel_summary.json").write_text(json.dumps(isum), encoding="utf-8")
 
@@ -1060,7 +1133,7 @@ def test_institutional_intel_snapshots_all_thirteen_real_roundtrip_and_fail_clos
     dumped_v = json.dumps(viewer_snap, allow_nan=False, ensure_ascii=False)
     dumped_o = json.dumps(owner_snap, allow_nan=False, ensure_ascii=False)
 
-    assert viewer_snap["present_count"] == 13 and viewer_snap["total_verticals"] == 13
+    assert viewer_snap["present_count"] == 23 and viewer_snap["total_verticals"] == 23
     assert viewer_snap["oev"]["available"] is True and viewer_snap["oev"]["assets_monitored"] == 5
     assert viewer_snap["multi_exec"]["available"] is True and viewer_snap["multi_exec"]["three_plane_isolated"] is True
     assert viewer_snap["vol"]["available"] is True and viewer_snap["vol"]["top_asset"] == "BTC"
@@ -1068,31 +1141,69 @@ def test_institutional_intel_snapshots_all_thirteen_real_roundtrip_and_fail_clos
     assert viewer_snap["risk"]["available"] is True and viewer_snap["risk"]["crises_total"] == 7
     assert viewer_snap["onchain"]["available"] is True and viewer_snap["onchain"]["depeg_alert_count"] >= 1
     assert viewer_snap["intel_summary"]["available"] is True and viewer_snap["intel_summary"]["sha12"] == "1234567890ab"
+    assert viewer_snap["tuesday_golive"]["available"] is True and viewer_snap["tuesday_golive"]["verdict"] == "HOLD"
+    assert viewer_snap["tuesday_golive"]["checks_pass"] == 2 and viewer_snap["tuesday_golive"]["checks_total"] == 3
+    assert viewer_snap["tuesday_golive"]["mainnet_armed"] is False
 
-    # Verify all 6 new Wave 7-8 verticals
+    # Verify all 6 Wave 7–8 verticals
     assert viewer_snap["sor"]["available"] is True and viewer_snap["sor"]["orders_planned"] == 1
     assert viewer_snap["sor"]["avg_sor_savings_bp"] is not None and viewer_snap["sor"]["avg_sor_savings_bp"] > 0
     assert "IS_MIN" in viewer_snap["sor"]["algo_mix"]
     assert set(viewer_snap["sor"]["venues_used"]) >= {"hyperliquid", "binance"}
-
     assert viewer_snap["liq_squeeze"]["available"] is True and viewer_snap["liq_squeeze"]["status"] == "CRIT"
     assert viewer_snap["liq_squeeze"]["imminent_squeeze_count"] == 1 and viewer_snap["liq_squeeze"]["long_cascade_count"] == 1
     assert viewer_snap["liq_squeeze"]["top_coin"] == "BTC" and viewer_snap["liq_squeeze"]["top_magnet_px"] is not None
-
     assert viewer_snap["sql_lake"]["available"] is True and viewer_snap["sql_lake"]["registered_view_count"] == 1984
     assert viewer_snap["sql_lake"]["presets_total"] == 6 and viewer_snap["sql_lake"]["read_only_enforced"] is True
-
     assert viewer_snap["predictions"]["available"] is True and viewer_snap["predictions"]["actionable_arb_count"] >= 2
     assert viewer_snap["predictions"]["best_net_edge_bp"] > 1000.0 and viewer_snap["predictions"]["resolution_divergence_warnings"] >= 1
-
     assert viewer_snap["prime_admin"]["available"] is True and viewer_snap["prime_admin"]["signoff_verdict"] == "HOLD_BREAKS_OPEN"
     assert viewer_snap["prime_admin"]["crit_break_count"] == 1 and viewer_snap["prime_admin"]["series_count"] == 3
     assert all(s["series_id"].startswith("series_") for s in viewer_snap["prime_admin"]["series"])
-
     assert viewer_snap["alpha_combiner"]["available"] is True and viewer_snap["alpha_combiner"]["defcon_level"] == "DEFCON_5_CALM"
     assert viewer_snap["alpha_combiner"]["defcon_multiplier"] == 1.0
     assert viewer_snap["alpha_combiner"]["max_abs_corr_before"] > 0.9
     assert viewer_snap["alpha_combiner"]["max_abs_corr_after"] == 0.0
+
+    # Verify all 10 new Wave 9–11 verticals
+    assert viewer_snap["regime"]["available"] is True and viewer_snap["regime"]["regime"] == "CORRELATION_BREAKDOWN_CRISIS"
+    assert viewer_snap["regime"]["shock_type"] == "CORRELATION_INVERSION"
+    assert viewer_snap["regime"]["recommended_gross_cap_multiplier"] == 0.5
+    assert viewer_snap["regime"]["absorption_ratio"] is not None and viewer_snap["regime"]["turbulence_index"] > 5.0
+
+    assert viewer_snap["compliance"]["available"] is True and viewer_snap["compliance"]["verdict"] == "REVIEW_REQUIRED"
+    assert viewer_snap["compliance"]["wash_alerts"] == 1 and viewer_snap["compliance"]["three_plane_isolated"] is True
+
+    assert viewer_snap["treasury"]["available"] is True and viewer_snap["treasury"]["liquidity_floor_met"] is True
+    assert viewer_snap["treasury"]["blended_net_apy_pct"] > 3.0 and viewer_snap["treasury"]["dry_run_transfer_count"] == 2
+    assert viewer_snap["treasury"]["t0_liquid_reserve_pct"] >= 40.0
+
+    assert viewer_snap["funding_basis"]["available"] is True and viewer_snap["funding_basis"]["eligible_count"] == 7
+    assert viewer_snap["funding_basis"]["top_carry_net_apr_pct"] > 100.0 and viewer_snap["funding_basis"]["top_breakeven_hours"] is not None
+    assert viewer_snap["funding_basis"]["defcon_gross_cap_usd"] == 10000.0
+
+    assert viewer_snap["mm_quoting"]["available"] is True and viewer_snap["mm_quoting"]["toxicity_regime"] == "BENIGN"
+    assert viewer_snap["mm_quoting"]["quoted_markets"] == 1 and viewer_snap["mm_quoting"]["three_plane_isolated"] is True
+    assert viewer_snap["mm_quoting"]["reduce_only_active"] is False
+
+    assert viewer_snap["margin_tier"]["available"] is True and viewer_snap["margin_tier"]["worst_survival_grade"] == "EMERGENCY_DELEVERAGE"
+    assert viewer_snap["margin_tier"]["adl_triggered"] is True and viewer_snap["margin_tier"]["collateral_haircut_count"] == 3
+    assert viewer_snap["margin_tier"]["insurance_drawdown_usd"] is not None and viewer_snap["margin_tier"]["insurance_drawdown_usd"] > 0
+
+    assert viewer_snap["factor_hedge"]["available"] is True and viewer_snap["factor_hedge"]["variance_reduction_pct"] > 50.0
+    assert viewer_snap["factor_hedge"]["mandate_breach_count"] >= 1 and viewer_snap["factor_hedge"]["factor_var_before_pct"] is not None
+
+    assert viewer_snap["venue_sla"]["available"] is True and viewer_snap["venue_sla"]["healthy_count"] == 1
+    assert viewer_snap["venue_sla"]["degraded_or_open_count"] == 2 and viewer_snap["venue_sla"]["global_routing_halt"] is False
+    assert viewer_snap["venue_sla"]["top_venue_sla_score"] == 100.0
+
+    assert viewer_snap["counterparty_credit"]["available"] is True and viewer_snap["counterparty_credit"]["solvency_grade"] == "CONCENTRATED"
+    assert viewer_snap["counterparty_credit"]["worst_rating"] == "DEFAULT_WATCH"
+    assert viewer_snap["counterparty_credit"]["evacuation_alert_count"] == 1 and viewer_snap["counterparty_credit"]["expected_credit_loss_usd"] > 10000.0
+
+    assert viewer_snap["options_hedger"]["available"] is True and viewer_snap["options_hedger"]["short_gamma_convexity_flag"] is True
+    assert viewer_snap["options_hedger"]["pin_risk_alert_count"] == 1 and viewer_snap["options_hedger"]["worst_stress_pnl_usd"] < 0
+    assert viewer_snap["options_hedger"]["dollar_delta_usd"] is not None and viewer_snap["options_hedger"]["dollar_vega_1vol_usd"] is not None
 
     # Licensing: viewer sees aggregate tier counts & 14 modules, NO billing or tenant identities; owner sees ARR/MRR
     assert viewer_snap["licensing"]["available"] is True
@@ -1102,27 +1213,33 @@ def test_institutional_intel_snapshots_all_thirteen_real_roundtrip_and_fail_clos
     assert owner_snap["licensing"]["billing_visible"] is True
     assert owner_snap["licensing"]["total_mrr_usd"] == 15000.0 and owner_snap["licensing"]["total_arr_usd"] == 180000.0
 
-    # Zero full 64-hex digests (snapshot_sha256, plan_sha256, order_ref), zero raw 0x addresses, zero host paths
+    # Zero full 64-hex digests across ALL 23 engines + tuesday_golive + intel_summary, zero raw 0x addresses, zero host paths
     for key, doc in docs.items():
-        full_sha = doc.get("snapshot_sha256") or doc.get("plan_sha256")
+        full_sha = doc.get("snapshot_sha256") or doc.get("content_sha256") or doc.get("plan_sha256")
         assert full_sha not in dumped_v, f"raw 64-hex leaked for {key}"
         assert full_sha not in dumped_o, f"raw 64-hex leaked for {key}"
         assert viewer_snap[key]["sha12"] == full_sha[:12]
     assert docs["sor"]["plans"][0]["order_ref"] not in dumped_v
+    assert docs["funding_basis"]["opportunities"][0]["opportunity_id"] not in dumped_v
+    assert docs["mm_quoting"]["toxicity"][0]["book_sha256"] not in dumped_v
+    assert docs["mm_quoting"]["toxicity"][0]["telemetry_sha256"] not in dumped_v
     assert isum["snapshot_sha256"] not in dumped_v
     assert ADDR not in dumped_v and ADDR not in dumped_o
     assert str(tmp_path) not in dumped_v
 
-    # Unified screener populated with all new verticals & sorted by severity
+    # Unified screener populated with ALL original + 7 new Wave 9–11 categories & sorted by severity
     cats = {r["category"] for r in viewer_snap["screener"]}
-    assert {"OEV", "SQUEEZE", "DEPEG", "GEX", "PRED", "PRIME", "TCA"} <= cats
+    assert {
+        "OEV", "SQUEEZE", "DEPEG", "GEX", "PRED", "PRIME", "TCA",
+        "REGIME", "COMP", "MARGIN", "CREDIT", "OPT", "SLA", "CARRY",
+    } <= cats
     assert any(r["card"] == "sor" and r["category"] == "TCA" for r in viewer_snap["screener"])
 
 
 def test_intel_workbench_http_rbac_and_pii_redaction(server, root, phones):
     _, _, vtok = phones
     st = root / "state"
-    docs = _write_all_thirteen_real_snapshots(st)
+    docs = _write_all_twenty_three_real_snapshots(st, with_tuesday_golive=True)
     # Inject hostile email + secret + 0x address inside licensing snapshot to prove viewer safety
     lic_p = st / "tenant_entitlements_snapshot.json"
     lic_raw = json.loads(lic_p.read_text(encoding="utf-8"))
@@ -1134,14 +1251,15 @@ def test_intel_workbench_http_rbac_and_pii_redaction(server, root, phones):
     txt_v = body_v.decode("utf-8")
     ov_v = json.loads(txt_v)
     iw_v = ov_v["intel_workbench"]
-    assert iw_v["present_count"] == 13 and iw_v["total_verticals"] == 13
+    assert iw_v["present_count"] == 23 and iw_v["total_verticals"] == 23
+    assert iw_v["tuesday_golive"]["available"] is True and iw_v["tuesday_golive"]["verdict"] == "HOLD"
     assert iw_v["licensing"]["billing_visible"] is False
     assert iw_v["licensing"]["total_arr_usd"] is None
     assert "ceo@secretfund.io" not in txt_v
     assert "Secret Fund" not in txt_v
     assert ADDR not in txt_v and FAKE_PRIV not in txt_v
     for doc in docs.values():
-        full_sha = doc.get("snapshot_sha256") or doc.get("plan_sha256")
+        full_sha = doc.get("snapshot_sha256") or doc.get("content_sha256") or doc.get("plan_sha256")
         assert full_sha not in txt_v
 
     # /api/services stays 403 for viewer and delivers owner billing for owner
@@ -1149,7 +1267,7 @@ def test_intel_workbench_http_rbac_and_pii_redaction(server, root, phones):
     code_o, body_o, _ = _req(server, "/api/services", headers={"X-APEX-Token": TOKEN})
     assert code_o == 200
     svc_o = json.loads(body_o)
-    assert svc_o["intel_workbench"]["present_count"] == 13
+    assert svc_o["intel_workbench"]["present_count"] == 23
     assert svc_o["intel_workbench"]["licensing"]["billing_visible"] is True
     assert svc_o["intel_workbench"]["licensing"]["total_arr_usd"] == 180000.0
 
@@ -1199,30 +1317,41 @@ const T = ctx.__T, now = Date.now(), fx = JSON.parse(fs.readFileSync(process.arg
 for (const [k, v] of Object.entries(fx)) T.DATA[k] = { body: v, at: now };
 T.UI.money = "testnet";
 
-// Render risk & system pages with full 13-vertical ALL layout
+// Render risk & system pages with full 23-vertical ALL layout
 const riskHtml = T.PAGES.risk.render({ sec: "risk", tab: "limits" });
 const systemHtml = T.PAGES.system.render({ sec: "system", tab: "status" });
 
-// Switch desk layouts & verify persistence
+// Switch all 7 desk layouts & verify persistence
 T.setDeskLayout("TRADING");
 const tradingHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
 const persistedTrading = store["apex2.deskLayout"];
 T.setDeskLayout("QUANT_ADMIN");
 const quantHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
+T.setDeskLayout("OPTIONS_MM");
+const optionsMmHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
+T.setDeskLayout("TREASURY_CREDIT");
+const treasuryCreditHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
 T.setDeskLayout("ALL");
 
-// Filter screener across verticals (OEV, HIP-3, SQUEEZE, PRED, PRIME)
-T.UI.intelFilter = "OEV";
-const oevFilteredHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
-T.UI.intelFilter = "HIP-3";
-const hip3FilteredHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
-T.UI.intelFilter = "SQUEEZE";
-const squeezeFilteredHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
-T.UI.intelFilter = "PRED";
-const predFilteredHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
-T.UI.intelFilter = "PRIME";
-const primeFilteredHtml = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
-T.UI.intelFilter = "ALL";
+// Filter screener across original & new Wave 9–11 verticals
+const filterHtml = (cat) => {
+  T.UI.intelFilter = cat;
+  const h = T.intelWorkbenchHtml(fx["/api/overview"], { at: now, cached: false });
+  T.UI.intelFilter = "ALL";
+  return h;
+};
+const oevFilteredHtml = filterHtml("OEV");
+const hip3FilteredHtml = filterHtml("HIP-3");
+const squeezeFilteredHtml = filterHtml("SQUEEZE");
+const predFilteredHtml = filterHtml("PRED");
+const primeFilteredHtml = filterHtml("PRIME");
+const regimeFilteredHtml = filterHtml("REGIME");
+const compFilteredHtml = filterHtml("COMP");
+const marginFilteredHtml = filterHtml("MARGIN");
+const creditFilteredHtml = filterHtml("CREDIT");
+const optFilteredHtml = filterHtml("OPT");
+const slaFilteredHtml = filterHtml("SLA");
+const carryFilteredHtml = filterHtml("CARRY");
 
 // Test ':' hotkey opens #cmdk
 const kdFns = docListeners.keydown || [];
@@ -1230,7 +1359,7 @@ let prevented = false;
 for (const fn of kdFns) fn({ key: ":", target: document.body, ctrlKey: false, metaKey: false, altKey: false, preventDefault() { prevented = true; } });
 const openedByColon = !!document.querySelector("#cmdk").open;
 
-// Test Bloomberg mnemonic search & layout / theme commands
+// Test Bloomberg mnemonic search & all 7 layout / theme commands
 const queryTop = (q) => {
   document.querySelector("#cmdk-input").value = q;
   T.CMD.sel = 0;
@@ -1249,11 +1378,23 @@ const topPrime = queryTop("PRIME");
 const topNav = queryTop("NAV");
 const topAlpha = queryTop("ALPHA");
 const topOrtho = queryTop("ORTHO");
+const topRegime = queryTop("REGIME");
+const topComp = queryTop("COMP");
+const topYield = queryTop("YIELD");
+const topCarry = queryTop("CARRY");
+const topMm = queryTop("MM");
+const topMargin = queryTop("MARGIN");
+const topHedge = queryTop("HEDGE");
+const topSla = queryTop("SLA");
+const topCredit = queryTop("CREDIT");
+const topOpt = queryTop("OPT");
 const topLayoutAll = queryTop("LAYOUT ALL");
 const topLayoutTrading = queryTop("LAYOUT TRADING");
 const topLayoutRisk = queryTop("LAYOUT RISK");
 const topLayoutArb = queryTop("LAYOUT ARB");
 const topLayoutQuant = queryTop("LAYOUT QUANT");
+const topLayoutOptions = queryTop("LAYOUT OPTIONS");
+const topLayoutTreasury = queryTop("LAYOUT TREASURY");
 const topGex = queryTop("GEX");
 const topTca = queryTop("TCA");
 const topDepeg = queryTop("DEPEG");
@@ -1271,11 +1412,11 @@ const topSym = queryTop("xyz:XYZ100");
 if (topAmber) T.cmdRun(topAmber);
 const themeAfterAmber = docEl.getAttribute("data-theme");
 const persistedTheme = store["apex2.themeId"];
-if (topLayoutArb) T.cmdRun(topLayoutArb);
+if (topLayoutOptions) T.cmdRun(topLayoutOptions);
 const layoutAfterCmd = T.UI.deskLayout;
 const persistedLayoutCmd = store["apex2.deskLayout"];
-// Focusing a card hidden in ARB_OEV (prime_admin) auto-expands to ALL
-if (topPrime) T.cmdRun(topPrime);
+// Focusing a card hidden in OPTIONS_MM (counterparty_credit) auto-expands to ALL
+if (topCredit) T.cmdRun(topCredit);
 const layoutAfterAutoExpand = T.UI.deskLayout;
 
 process.stdout.write(JSON.stringify({
@@ -1284,12 +1425,21 @@ process.stdout.write(JSON.stringify({
   systemHtml,
   tradingHtml,
   quantHtml,
+  optionsMmHtml,
+  treasuryCreditHtml,
   persistedTrading,
   oevFilteredHtml,
   hip3FilteredHtml,
   squeezeFilteredHtml,
   predFilteredHtml,
   primeFilteredHtml,
+  regimeFilteredHtml,
+  compFilteredHtml,
+  marginFilteredHtml,
+  creditFilteredHtml,
+  optFilteredHtml,
+  slaFilteredHtml,
+  carryFilteredHtml,
   openedByColon,
   prevented,
   topOev,
@@ -1304,11 +1454,23 @@ process.stdout.write(JSON.stringify({
   topNav,
   topAlpha,
   topOrtho,
+  topRegime,
+  topComp,
+  topYield,
+  topCarry,
+  topMm,
+  topMargin,
+  topHedge,
+  topSla,
+  topCredit,
+  topOpt,
   topLayoutAll,
   topLayoutTrading,
   topLayoutRisk,
   topLayoutArb,
   topLayoutQuant,
+  topLayoutOptions,
+  topLayoutTreasury,
   topGex,
   topTca,
   topDepeg,
@@ -1338,7 +1500,7 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
         pytest.skip("node is not installed")
 
     st = tmp_path / "vm_state"
-    _write_all_thirteen_real_snapshots(st, with_prime_break=True)
+    _write_all_twenty_three_real_snapshots(st, with_prime_break=True, with_tuesday_golive=True)
     iw_viewer = D.institutional_intel_snapshots(st, include_owner_billing=False)
     iw_owner = D.institutional_intel_snapshots(st, include_owner_billing=True)
     spine = {
@@ -1369,16 +1531,16 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
     owner = _run_role("owner")
     viewer = _run_role("viewer")
 
-    assert owner["version"] == "21.6.0"
+    assert owner["version"] == "21.7.0"
     assert owner["openedByColon"] is True and owner["prevented"] is True
     assert owner["themeAfterAmber"] == "bloomberg-amber"
     assert owner["persistedTheme"] == '"bloomberg-amber"'
     assert owner["persistedTrading"] == '"TRADING"'
-    assert owner["layoutAfterCmd"] == "ARB_OEV"
-    assert owner["persistedLayoutCmd"] == '"ARB_OEV"'
+    assert owner["layoutAfterCmd"] == "OPTIONS_MM"
+    assert owner["persistedLayoutCmd"] == '"OPTIONS_MM"'
     assert owner["layoutAfterAutoExpand"] == "ALL"
 
-    # Verify all Bloomberg mnemonics (existing + 6 new verticals + 5 desk layouts)
+    # Verify ALL Bloomberg mnemonics (13 original + 10 new Wave 9–11 + 7 desk layouts)
     assert owner["topOev"]["focusSel"] == '[data-intel-card="oev"]'
     assert owner["topSor"]["focusSel"] == '[data-intel-card="sor"]'
     assert owner["topLiq"]["focusSel"] == '[data-intel-card="liq_squeeze"]'
@@ -1391,11 +1553,23 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
     assert owner["topNav"]["focusSel"] == '[data-intel-card="prime_admin"]'
     assert owner["topAlpha"]["focusSel"] == '[data-intel-card="alpha_combiner"]'
     assert owner["topOrtho"]["focusSel"] == '[data-intel-card="alpha_combiner"]'
+    assert owner["topRegime"]["focusSel"] == '[data-intel-card="regime"]'
+    assert owner["topComp"]["focusSel"] == '[data-intel-card="compliance"]'
+    assert owner["topYield"]["focusSel"] == '[data-intel-card="treasury"]'
+    assert owner["topCarry"]["focusSel"] == '[data-intel-card="funding_basis"]'
+    assert owner["topMm"]["focusSel"] == '[data-intel-card="mm_quoting"]'
+    assert owner["topMargin"]["focusSel"] == '[data-intel-card="margin_tier"]'
+    assert owner["topHedge"]["focusSel"] == '[data-intel-card="factor_hedge"]'
+    assert owner["topSla"]["focusSel"] == '[data-intel-card="venue_sla"]'
+    assert owner["topCredit"]["focusSel"] == '[data-intel-card="counterparty_credit"]'
+    assert owner["topOpt"]["focusSel"] == '[data-intel-card="options_hedger"]'
     assert owner["topLayoutAll"]["deskLayout"] == "ALL"
     assert owner["topLayoutTrading"]["deskLayout"] == "TRADING"
     assert owner["topLayoutRisk"]["deskLayout"] == "RISK_WAR"
     assert owner["topLayoutArb"]["deskLayout"] == "ARB_OEV"
     assert owner["topLayoutQuant"]["deskLayout"] == "QUANT_ADMIN"
+    assert owner["topLayoutOptions"]["deskLayout"] == "OPTIONS_MM"
+    assert owner["topLayoutTreasury"]["deskLayout"] == "TREASURY_CREDIT"
     assert owner["topGex"]["focusSel"] == '[data-intel-card="vol"]'
     assert owner["topTca"]["focusSel"] == '[data-intel-card="tca"]'
     assert owner["topDepeg"]["focusSel"] == '[data-intel-card="onchain"]'
@@ -1411,17 +1585,23 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
     assert viewer["topAdmin"] is None or viewer["topAdmin"].get("go") != "#/admin"  # ADMIN hidden for viewer!
     assert owner["topSym"]["go"] == "#/coin/xyz%3AXYZ100"
 
-    all_13 = (
+    all_23 = (
         "oev", "multi_exec", "sor", "liq_squeeze", "vol", "risk", "tca",
         "onchain", "predictions", "sql_lake", "alpha_combiner", "prime_admin", "licensing",
+        "regime", "compliance", "treasury", "funding_basis", "mm_quoting",
+        "margin_tier", "factor_hedge", "venue_sla", "counterparty_credit", "options_hedger",
     )
-    # All 13 vertical cards + layout bar + screener rendered in both #/risk and #/system/status for both roles
+    # All 23 vertical cards + Tuesday Go-Live Banner + 7-preset layout bar + screener rendered for both roles
     for html in (owner["riskHtml"], owner["systemHtml"], viewer["riskHtml"], viewer["systemHtml"]):
         assert 'data-intel-workbench="1"' in html
+        assert 'data-tuesday-golive="1"' in html
         assert 'data-intel-layout-bar="1"' in html
         assert 'data-intel-screener="1"' in html
-        assert "13/13 LIVE" in html
-        for card in all_13:
+        assert "23/23 LIVE" in html
+        assert "Tuesday Go-Live Readiness" in html
+        assert "2/3 CHECKS PASS" in html
+        assert "MAINNET DISARMED" in html
+        for card in all_23:
             assert f'data-intel-card="{card}"' in html
         assert "3-PLANE ISOLATED" in html
         assert "OWNER_ONLY 403" in html
@@ -1430,17 +1610,30 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
         assert "1,984" in html
         assert "0.999 → 0.000" in html
         assert "HOLD_BREAKS_OPEN" in html
+        assert "CORRELATION_BREAKDOWN_CRISIS" in html
+        assert "REVIEW_REQUIRED" in html
+        assert "DEFCON FLOOR MET" in html
+        assert "EMERGENCY_DELEVERAGE" in html
+        assert "SHORT-GAMMA CONVEXITY" in html
         assert "NaN" not in html and "undefined" not in html
 
-    # Saved multi-pane layouts render exact expected 6-card subsets
+    # Saved multi-pane layouts render exact expected 6-card subsets across original + 2 new presets
     trading_cards = {"multi_exec", "sor", "tca", "liq_squeeze", "alpha_combiner", "vol"}
     assert 'data-desk-layout="TRADING"' in owner["tradingHtml"]
-    for card in all_13:
+    for card in all_23:
         assert (f'data-intel-card="{card}"' in owner["tradingHtml"]) is (card in trading_cards)
     quant_cards = {"sql_lake", "alpha_combiner", "prime_admin", "licensing", "tca", "risk"}
     assert 'data-desk-layout="QUANT_ADMIN"' in owner["quantHtml"]
-    for card in all_13:
+    for card in all_23:
         assert (f'data-intel-card="{card}"' in owner["quantHtml"]) is (card in quant_cards)
+    options_mm_cards = {"vol", "options_hedger", "mm_quoting", "funding_basis", "sor", "tca"}
+    assert 'data-desk-layout="OPTIONS_MM"' in owner["optionsMmHtml"]
+    for card in all_23:
+        assert (f'data-intel-card="{card}"' in owner["optionsMmHtml"]) is (card in options_mm_cards)
+    treasury_credit_cards = {"treasury", "counterparty_credit", "margin_tier", "compliance", "venue_sla", "prime_admin"}
+    assert 'data-desk-layout="TREASURY_CREDIT"' in owner["treasuryCreditHtml"]
+    for card in all_23:
+        assert (f'data-intel-card="{card}"' in owner["treasuryCreditHtml"]) is (card in treasury_credit_cards)
 
     # Owner sees ARR/MRR, viewer sees masked 403 badge & zero data-act controls
     assert "$180.0k ARR" in owner["systemHtml"]
@@ -1448,8 +1641,12 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
     assert "Owner-only · 403 locked" in viewer["riskHtml"]
     assert "data-act=" not in viewer["riskHtml"] and "data-act=" not in viewer["systemHtml"]
 
-    # Screener filter chips narrow rows accurately across all 10 chips
-    for chip in ("ALL", "OEV", "HIP-3", "SQUEEZE", "DEPEG", "GEX", "CRISIS", "PRED", "PRIME", "TCA"):
+    # Screener filter chips narrow rows accurately across all 17 chips
+    all_chips = (
+        "ALL", "OEV", "HIP-3", "SQUEEZE", "DEPEG", "GEX", "CRISIS", "PRED", "PRIME", "TCA",
+        "REGIME", "COMP", "MARGIN", "CREDIT", "OPT", "SLA", "CARRY",
+    )
+    for chip in all_chips:
         assert f'data-intel-filter="{chip}"' in owner["riskHtml"]
     assert 'data-active-filter="OEV"' in owner["oevFilteredHtml"]
     assert "xyz:NVDA" not in owner["oevFilteredHtml"]
@@ -1461,13 +1658,27 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
     assert "sample-policy" in owner["predFilteredHtml"]
     assert 'data-active-filter="PRIME"' in owner["primeFilteredHtml"]
     assert "intafaced USDC" in owner["primeFilteredHtml"]
+    assert 'data-active-filter="REGIME"' in owner["regimeFilteredHtml"]
+    assert "CORRELATION_BREAKDOWN_CRISIS" in owner["regimeFilteredHtml"]
+    assert 'data-active-filter="COMP"' in owner["compFilteredHtml"]
+    assert "WASH_TRADE_ALERT" in owner["compFilteredHtml"]
+    assert 'data-active-filter="MARGIN"' in owner["marginFilteredHtml"]
+    assert "EMERGENCY_DELEVERAGE" in owner["marginFilteredHtml"]
+    assert 'data-active-filter="CREDIT"' in owner["creditFilteredHtml"]
+    assert "Sample stressed CEX" in owner["creditFilteredHtml"]
+    assert 'data-active-filter="OPT"' in owner["optFilteredHtml"]
+    assert "HIGH_PIN_RISK" in owner["optFilteredHtml"]
+    assert 'data-active-filter="SLA"' in owner["slaFilteredHtml"]
+    assert "SLA state" in owner["slaFilteredHtml"]
+    assert 'data-active-filter="CARRY"' in owner["carryFilteredHtml"]
+    assert "CALENDAR_BASIS" in owner["carryFilteredHtml"]
 
-    # Strict XSS audit on rendered workbench HTML with hostile payloads across all 13 verticals
+    # Strict XSS audit on rendered workbench HTML with hostile payloads across ALL 23 verticals + tuesday_golive
     xss = '<script>alert(1)</script><img src=x onerror=alert(2)>" onclick="alert(3)'
     dirty_iw = {
         "overall_status": f"CRIT{xss}",
-        "present_count": 13,
-        "total_verticals": 13,
+        "present_count": 23,
+        "total_verticals": 23,
         "oev": {"available": True, "present": True, "status": "CRIT", "assets_monitored": 1, "max_dispersion_bp": 99.0, "crit_count": 1, "warn_count": 0, "cliff_20pct_bonus_usd": 1000.0, "top_oev_ev_usd": 50.0, "highlights": [{"asset": xss, "severity": "CRIT", "dispersion_bp": 99.0}], "sha12": xss},
         "multi_exec": {"available": True, "present": True, "status": "OK", "three_plane_isolated": True, "crossing_efficiency_pct": 50.0, "estimated_fee_savings_usd": 12.0, "accepted_intent_count": 2, "rejected_count": 0, "active_sleeves": [xss], "sha12": xss},
         "sor": {"available": True, "present": True, "status": "OK", "orders_planned": 1, "unfilled_order_count": 0, "avg_sor_savings_bp": 3.5, "total_sor_savings_usd": 45.0, "avg_all_in_cost_bp": 4.2, "algo_mix": {xss: 1}, "venues_used": [xss], "sha12": xss},
@@ -1481,8 +1692,19 @@ def test_intel_workbench_node_vm_render_mnemonics_theme_and_xss(tmp_path):
         "alpha_combiner": {"available": True, "present": True, "status": "OK", "defcon_level": xss, "defcon_multiplier": 1.0, "signal_count": 7, "max_abs_corr_before": 0.99, "max_abs_corr_after": 0.0, "gross_leverage": 0.25, "net_exposure": 0.04, "one_way_turnover": 0.07, "estimated_turnover_cost_bp": 1.5, "top_weights": [{"asset": xss, "weight_pct": 4.5}], "sha12": xss},
         "prime_admin": {"available": True, "present": True, "status": "WARN", "signoff_verdict": xss, "recon_status": xss, "conservation_holds": True, "ending_fund_net_nav_usd": 45000000.0, "total_mgmt_fees_usd": 35000.0, "total_perf_fees_usd": 29000.0, "crit_break_count": 0, "warn_break_count": 1, "series_count": 1, "venues": [xss], "series": [{"series_id": xss, "underwater": False}], "sha12": xss},
         "licensing": {"available": True, "present": True, "status": "OK", "active_tenants": 1, "trial_tenants": 1, "licensable_modules_count": 14, "isolation_badge": xss, "tier_counts": {xss: 1}, "billing_visible": True, "total_mrr_usd": 9999.0, "total_arr_usd": 119988.0, "sha12": xss},
+        "regime": {"available": True, "present": True, "status": "CRIT", "regime": xss, "shock_type": xss, "absorption_ratio": 0.88, "turbulence_index": 9.5, "recommended_gross_cap_multiplier": 0.25, "triggers": [xss], "sha12": xss},
+        "compliance": {"available": True, "present": True, "status": "WARN", "verdict": xss, "wash_alerts": 1, "spoofing_alerts": 0, "settlement_alerts": 0, "blocked_openings": 1, "three_plane_isolated": True, "alerts": [{"code": xss, "severity": "WARN", "symbol": xss}], "sha12": xss},
+        "treasury": {"available": True, "present": True, "status": "WARN", "defcon_level": xss, "liquidity_floor_met": True, "blended_net_apy_pct": 4.2, "t0_liquid_reserve_pct": 45.0, "min_t0_reserve_pct": 40.0, "dry_run_transfer_count": 2, "annual_yield_pickup_usd": 25000.0, "stressed_venues": [xss], "sha12": xss},
+        "funding_basis": {"available": True, "present": True, "status": "OK", "defcon": xss, "top_symbol": xss, "top_archetype": xss, "top_carry_net_apr_pct": 45.0, "top_breakeven_hours": 12.0, "eligible_count": 3, "opportunity_count": 5, "defcon_gross_cap_usd": 10000.0, "top_opps": [{"symbol": xss, "net_apr_pct": 45.0, "eligible": True}], "sha12": xss},
+        "mm_quoting": {"available": True, "present": True, "status": "WARN", "toxicity_regime": xss, "three_plane_isolated": True, "reduce_only_active": True, "quoted_markets": 1, "market_count": 2, "net_edge_bps": 1.2, "max_vpin_score": 0.4, "pulled_sides_count": 1, "markets": [{"symbol": xss, "venue": xss}], "sha12": xss},
+        "margin_tier": {"available": True, "present": True, "status": "CRIT", "symbol": xss, "worst_survival_grade": xss, "adl_triggered": True, "insurance_drawdown_usd": 5000000.0, "collateral_haircut_count": 2, "tier_count": 5, "collateral_haircuts": [{"asset": xss, "status": "WARN", "total_haircut_pct": 5.0}], "sha12": xss},
+        "factor_hedge": {"available": True, "present": True, "status": "WARN", "defcon_level": xss, "factor_bounds_met": False, "factor_var_before_pct": 90.0, "factor_var_after_pct": 30.0, "variance_reduction_pct": 66.7, "mandate_breach_count": 2, "hedge_trade_count": 1, "estimated_hedge_cost_usd": 25.0, "top_factors": [{"factor": xss, "beta": 1.5}], "sha12": xss},
+        "venue_sla": {"available": True, "present": True, "status": "CRIT", "global_routing_halt": True, "healthy_count": 1, "degraded_or_open_count": 2, "circuit_open_count": 1, "reduce_only_count": 1, "top_venue": xss, "top_venue_sla_score": 95.0, "venues": [{"venue": xss, "score": 40.0, "state": "CIRCUIT_OPEN"}], "sha12": xss},
+        "counterparty_credit": {"available": True, "present": True, "status": "CRIT", "solvency_grade": xss, "worst_rating": xss, "evacuation_alert_count": 1, "expected_credit_loss_usd": 10000.0, "counterparties": [{"venue": xss, "credit_rating": xss}], "sha12": xss},
+        "options_hedger": {"available": True, "present": True, "status": "CRIT", "defcon": xss, "short_gamma_convexity_flag": True, "pin_risk_alert_count": 1, "high_pin_risk_count": 1, "dollar_delta_usd": -50000.0, "dollar_gamma_1pct_usd": -20000.0, "dollar_vega_1vol_usd": -500.0, "worst_stress_pnl_usd": -100000.0, "hedge_order_count": 2, "underlyings": [{"underlying": xss, "dollar_delta_usd": -50000.0}], "sha12": xss},
         "intel_summary": {"available": True, "present": True, "status": "WARN", "headline": f"javascript:alert(9) {xss}", "sha12": xss},
-        "screener": [{"category": "SQUEEZE", "severity": "CRIT", "subject": xss, "metric_bp": 90.0, "metric_label": xss, "detail": f"javascript:alert(8) {xss}", "card": "liq_squeeze"}],
+        "tuesday_golive": {"available": True, "present": True, "status": "WARN", "verdict": xss, "headline": f"javascript:alert(7) {xss}", "target_date": xss, "mainnet_armed": False, "checks_total": 3, "checks_pass": 2, "checks_fail": 0, "blockers": [xss], "sha12": xss},
+        "screener": [{"category": "OPT", "severity": "CRIT", "subject": xss, "metric_bp": 90.0, "metric_label": xss, "detail": f"javascript:alert(8) {xss}", "card": "options_hedger"}],
     }
     dirty_fx = _base_fx({"health": {"bad": []}, "loops": [], "flags": [], "notices": [], "intel_workbench": dirty_iw})
     dirty_p = tmp_path / "wb_dirty.json"
