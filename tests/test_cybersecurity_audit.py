@@ -38,7 +38,7 @@ def _make_clean_repo(root: Path) -> None:
             "    h('X-Frame-Options', 'DENY')",
             "    h('X-Content-Type-Options', 'nosniff')",
             "    h('Referrer-Policy', 'no-referrer')",
-            "    h('Set-Cookie', 'apex=tok; HttpOnly; SameSite=Strict')",
+            "    h('Set-Cookie', 'apex=tok; HttpOnly; SameSite=Strict; Secure')",
             "def check(a, b):",
             "    return hmac.compare_digest(a, b)",
             "def handle(p, o):",
