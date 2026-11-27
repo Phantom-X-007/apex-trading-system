@@ -81,12 +81,16 @@ sent only if that minus the worst-case gas clears `APEX_FELIX_MIN_PROFIT_USD` an
 small-block cap.
 
 1. **Address book.** It ships with the HYPE / UBTC / kHYPE branches and **no addresses**: every branch is skipped until
-   you set `APEX_FELIX_TROVE_MANAGERS` to addresses you verified on chain (and `APEX_FELIX_MIN_DEBT_FEUSD`).
-   The token each branch pays out in is read from the chain (`activePool().collToken()`, else
-   `addressesRegistry().collToken()`) with its `decimals()`; the UBTC branch pays the 18-decimal feUBTC wrapper, so its
-   descriptor says 18. A mismatch with what you configured stays off, and so does a branch that is not provably live:
-   `shutdownTime()` must be 0, `BorrowerOperations.isTemporaryShutdown()` false, and the feed enabled
-   (`priceSource()` 0 on an LST feed, `priceFeedDisabled()` false on a legacy one), at every scan and before signing.
+   you set each branch's Felix `AddressesRegistry` in `APEX_FELIX_TROVE_MANAGERS`
+   (`branch:addressesRegistry:decimals:mcrBp[:troveManager:priceFeed:collToken]`, or JSON with an `addressesRegistry`
+   key), and check `APEX_FELIX_MIN_DEBT_FEUSD`. The keeper reads the branch's `troveManager()`, `borrowerOperations()`,
+   `activePool()`, `priceFeed()` and `collToken()` from that registry (each must have code); any troveManager / priceFeed
+   / collToken you also configure must match them, and `ActivePool.collToken()` must equal the registry's. The payout
+   token's `decimals()` must match the descriptor: the UBTC branch pays the 18-decimal feUBTC wrapper, so it says 18.
+   A branch that is not provably live stays off: `shutdownTime()` must be 0 and `BorrowerOperations.isTemporaryShutdown()`
+   false, at every scan and before signing; an LST feed's `priceSource()` must be 0, a legacy feed's
+   `priceFeedDisabled()` false where the feed exposes it. Felix's deployed WHYPE / UBTC legacy feeds expose neither, so
+   those branches are scanned and simulated in the dry run but **never sent** (`LEGACY_FEED_ENABLED_UNVERIFIABLE`).
 2. **Dry run.** `npm run watch:felix` (or `pm2 start felix_cdp_keeper.mjs --name apex-felix -- --poll-ms 1000`) with
    `APEX_FELIX_LIVE_ARMED=0`: it simulates, gas-estimates and probes every profitable batch and writes
    `state/paper/mev_bot/felix_keeper_status.json` and `felix_events.jsonl`. Nothing is signed.
