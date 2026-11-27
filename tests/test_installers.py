@@ -247,3 +247,50 @@ def test_keepalive_ticks_the_paper_carry_book_hourly_without_overlap():
     assert "--if-due >> logs" in ka and "carry_book.log 2>&1" in ka      # the script decides when an hour is due
     src = Path("apex/fund/carry_forward_book.py").read_text(encoding="utf-8")
     assert 'EXECUTION_MODE = "PAPER_SHADOW_ONLY"' in src and "LIVE_ORDER_CAPABLE = False" in src
+
+
+def test_keepalive_running_regex_matches_script_paths_and_rejects_partial_names():
+    ka = Path("scripts/keepalive.ps1").read_text(encoding="utf-8")
+    m = re.search(r'-match\s*\("([^"]+)"\s*\+\s*\[regex\]::Escape\(\$what\)\s*\+\s*"([^"]+)"\)', ka)
+    assert m is not None
+    pat = re.compile(m.group(1) + re.escape("run_master_all_stacks.py --loop") + m.group(2))
+    for good in (r"pythonw.exe C:\repo\scripts\run_master_all_stacks.py --loop", "python scripts/run_master_all_stacks.py --loop", "run_master_all_stacks.py --loop"):
+        assert pat.search(good), good
+    for bad in (r"pythonw.exe C:\repo\scripts\foo_run_master_all_stacks.py --loop", "python scripts/run_master_all_stacks.py --loop2"):
+        assert not pat.search(bad), bad
+
+
+def test_keepalive_control_center_probe_verifies_apex_ping_signature():
+    import http.server, json, threading
+    from apex.app import server as app_server
+
+    ka = Path("scripts/keepalive.ps1").read_text(encoding="utf-8")
+    expected_app = app_server.ping()["app"]
+    assert expected_app == "apex-control-center" and "/api/ping" in ka and f'-ceq "{expected_app}"' in ka
+    assert "Net.Sockets.TcpClient" not in ka and "AllowAutoRedirect = $false" in ka and "Proxy = $null" in ka
+    shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+    if not shell:
+        return
+    fn_src = ka[ka.index("function Test-ControlCenterUp("):ka.index("\n$appUp = ")]
+    mode = {"code": 200, "body": b"{}"}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(mode["code"]); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(mode["body"])
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cases = [(200, json.dumps(app_server.ping()).encode(), "True"), (200, b'{"status":"ok"}', "False"),
+                 (200, b"<html>not apex</html>", "False"), (200, b'[{"app":"apex-control-center"}]', "False"),
+                 (302, b'{"app":"apex-control-center"}', "False")]
+        for code, body, want in cases:
+            mode["code"], mode["body"] = code, body
+            r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", f"{fn_src}\nTest-ControlCenterUp {port}"], capture_output=True, text=True, timeout=30)
+            assert r.returncode == 0 and r.stdout.strip() == want, (code, body, r.stdout, r.stderr)
+    finally:
+        srv.shutdown(); srv.server_close()
