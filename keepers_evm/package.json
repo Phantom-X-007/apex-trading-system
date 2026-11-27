@@ -1,0 +1,15 @@
+{
+  "name": "apex-evm-protocol-keepers",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Wave 17-C standalone zero-collateral permissionless EOA EVM protocol keepers (Curve PegKeeperV2, Sky Dog.bark/Clipper.redo, Avantis Base). Pure Node 22 ESM, zero external dependencies, disarmed by default.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "watch:keepers": "node keeper_runner.mjs --poll-ms 3000",
+    "watch:keepers:once": "node keeper_runner.mjs --once",
+    "test": "node --test \"test/unit/*.test.mjs\""
+  }
+}
