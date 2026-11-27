@@ -185,7 +185,7 @@ LEV_READS_PER_PASS = 10                          # the reads leverage() makes a 
 # The warm-up (Track 2 P1, 2026-11-27: at 10 reads a pass, a fresh 42-order pass held up to half back at the margin ceiling). Before a
 # pass's first opening (its reductions sort first and have gone), every planned opening's market not in LEV_CACHE is read, paced as a read
 # that yields to orders (ratelimit "research"), until LEV_WARM_MAX reads, LEV_WARM_S or LEV_WARM_FAILS failures in a row; the rest at 1x.
-LEV_WARM_MAX = 60                                # 1,200 weight: one minute of Hyperliquid's whole budget at most
+LEV_WARM_MAX = 45                                # 900 weight: ratelimit's CAPACITY less its trade RESERVE, never the whole minute
 LEV_WARM_S = 30.0
 LEV_WARM_FAILS = 3
 LEV_READ_TIMEOUT_S = 5.0
@@ -204,30 +204,40 @@ def _lev_of(entry) -> Optional[float]:
     """A LEV_CACHE entry's leverage while it is good: younger than LEV_TTL_H, finite and at least 1. None otherwise."""
     if not isinstance(entry, dict):
         return None
-    age = _hours_since(entry.get("at"))
+    age, v = _hours_since(entry.get("at")), _lev_num(entry.get("lev"))
+    return v if age is not None and 0 <= age <= LEV_TTL_H and v is not None else None
+
+
+def _lev_num(v) -> Optional[float]:
+    """v as a leverage: a finite number of at least 1 (never a bool), else None."""
     try:
-        v = float(entry.get("lev"))
-    except (TypeError, ValueError):
+        x = None if isinstance(v, bool) else float(v)
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if age is not None and 0 <= age <= LEV_TTL_H and math.isfinite(v) and v >= 1.0 else None
+    return x if x is not None and math.isfinite(x) and x >= 1.0 else None
 
 
-def _lev_read(address: str, coin: str, post: Callable) -> Optional[float]:
-    """One activeAssetData read (LEV_READ_TIMEOUT_S): the market's cross leverage, None when not cross, not a number of at least 1, or not read."""
+def _lev_read(address: str, coin: str, post: Callable) -> Tuple[Optional[float], bool]:
+    """One activeAssetData read (LEV_READ_TIMEOUT_S): (the market's cross leverage or None, whether the read itself failed). An answer
+    that is not cross or not a leverage is None but no failure: an isolated market must not end the warm-up for the markets after it."""
     try:
         r = post(MAINNET_API + "/info", json={"type": "activeAssetData", "user": address, "coin": coin}, timeout=LEV_READ_TIMEOUT_S)
         r.raise_for_status()
-        lev = r.json().get("leverage") or {}
-        v = float(lev.get("value"))
-        return v if lev.get("type") == "cross" and math.isfinite(v) and v >= 1.0 else None
+        lev = r.json()["leverage"]
+        if not isinstance(lev, dict):
+            raise TypeError("leverage is not an object")
     except Exception:                                # requests and JSON raise many types: not read is 1x, the high side
-        return None
+        return None, True
+    return (_lev_num(lev.get("value")) if lev.get("type") == "cross" else None), False
 
 
 def warm_leverage(address: str, coins, post: Callable = requests.post, known: Optional[Mapping[str, float]] = None,
                   clock: Callable[[], float] = time.monotonic, sleep: Optional[Callable] = None) -> dict:
     """Each coin's leverage for the margin check before an opening order (see LEV_WARM_MAX): from known (this pass's own), LEV_CACHE, or
     a paced read. {"lev": every coin, 1.0 where not read, "cached", "read", "failed", "skipped"}. Writes the cache once. Never raises."""
+    coins = sorted({str(x) for x in coins if x})
+    if not address:                                  # no account: nothing to read, and a cached figure is no account's
+        return {"lev": dict.fromkeys(coins, 1.0), "cached": 0, "read": 0, "failed": 0, "skipped": len(coins)}
     known, cache = known or {}, _load(LEV_CACHE)     # _load: {} when there is no cache or it does not read
     out: dict = {"lev": {}, "cached": 0, "read": 0, "failed": 0, "skipped": 0}
     try:
@@ -236,23 +246,23 @@ def warm_leverage(address: str, coins, post: Callable = requests.post, known: Op
         ratelimit = None
     fresh: Dict[str, dict] = {}
     start, fails = clock(), 0
-    for c in sorted({str(x) for x in coins if x}):
+    for c in coins:
         v = known.get(c) if c in known else _lev_of(cache.get(c))
         if v is not None:
             out["lev"][c], out["cached"] = v, out["cached"] + 1
             continue
         left = LEV_WARM_S - (clock() - start)
-        go = bool(address) and fails < LEV_WARM_FAILS and out["read"] + out["failed"] < LEV_WARM_MAX and left > 0
+        go = fails < LEV_WARM_FAILS and out["read"] + out["failed"] < LEV_WARM_MAX and left > 0
         if go and ratelimit is not None:
             try:
                 go = ratelimit.acquire(20, "research", max_wait=left, sleep=sleep)
             except Exception:                        # the budget is bookkeeping: its own fault never stops the read
                 go = True
-        x = _lev_read(address, c, post) if go else None
+        x, hard = _lev_read(address, c, post) if go else (None, False)
         if not go:
             out["skipped"] += 1
-        elif x is None:
-            fails, out["failed"] = fails + 1, out["failed"] + 1
+        elif x is None:                              # only a failed read counts towards LEV_WARM_FAILS, not an isolated answer
+            fails, out["failed"] = (fails + 1 if hard else 0), out["failed"] + 1
         else:
             fails, out["read"] = 0, out["read"] + 1
             fresh[c] = {"lev": x, "at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
@@ -852,16 +862,19 @@ TESTNET_LIMITS = (THIN_BOOK, "exceed maximum position size")
 TESTNET_FUTURE_H = 0.1                           # a time more than 6 minutes ahead of this clock is from a wrong clock: not a fresh pass
 
 
-def _age_h(now: pd.Timestamp, iso) -> float:
-    """Hours from iso to now (naive UTC), NaN when iso is not a time."""
-    t = pd.Timestamp(str(iso))
-    return float((now - (t.tz_convert(None) if t.tzinfo else t)) / pd.Timedelta(hours=1))
+TESTNET_TRADE_MAX_H = 26.0                       # a daily runner trades about every 24 h (00:20, then 00:25 the next day): 2 h of headroom
+
+
+def _age_h(now, iso) -> float:
+    """Hours from iso to now, both read as naive UTC; NaN when iso is not a time (NaT, "")."""
+    n, t = pd.Timestamp(now), pd.Timestamp(str(iso))
+    n, t = (x.tz_convert(None) if x.tzinfo else x for x in (n, t))
+    return float((n - t) / pd.Timedelta(hours=1))
 
 
 def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_core_exec")) -> Tuple[bool, str]:
-    """Green only for an active testnet copy of runner: an ok pass within TESTNET_MAX_AGE_H, no FLATTEN or HALT and not flattening, not
-    handed over to another runner, and at least one trade and no failed order in TESTNET_CLEAN_H. FAILS CLOSED on telemetry that is
-    missing, damaged, undated or dated ahead (Track 2 P1, 2026-11-27: green under a testnet FLATTEN, after a handover, with no trade in a day)."""
+    """Green only for an active copy: an ok pass in TESTNET_MAX_AGE_H, no FLATTEN, HALT, flatten, error or handover, a testnet (not paper)
+    trade in TESTNET_TRADE_MAX_H, no failed order in TESTNET_CLEAN_H. FAILS CLOSED on missing, damaged, undated or future telemetry."""
     from . import stack_testnet as tn
     t = root / runner / tn.SUB
     for f in (tn.STATUS, "last_run.json"):
@@ -885,7 +898,7 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
     for flag in ("FLATTEN", "HALT"):
         if (t / flag).exists():
             return False, f"testnet copy is under {flag}: it is not trading"
-    if str(st.get("cycle") or "").startswith("flatten"):
+    if str(st.get("cycle") or "").startswith("flatten") or st.get("cycle") == "error":
         return False, f"testnet copy's last pass {st['cycle']}"
     failed, torn, parsed, trades, last = 0, 0, 0, 0, None
     try:
@@ -899,9 +912,13 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
                 torn += 1
                 continue
             h = _age_h(now, j["ran"])
+            if not math.isfinite(h):                 # undated (NaT, ""): a torn line, never one that hides a failure or a flatten
+                torn += 1
+                continue
             parsed += 1
             flat = bool(j.get("flatten")) or str(j.get("status") or "").startswith("flatten")
-            last = (flat, j.get("status"))
+            if h >= -TESTNET_FUTURE_H:               # a line dated ahead (a wrong clock) never stands for the latest cycle
+                last = (flat, j.get("status"))
             if h <= TESTNET_CLEAN_H:
                 n = int(j.get("failed") or 0)
                 # An order that found nobody on a thin testnet book, or met the testnet's position-size tier, says nothing about the system or about mainnet (owner,
@@ -909,8 +926,9 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
                 thin = sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and not f.get("ok")
                            and any(x in str(f.get("error") or "").lower() for x in TESTNET_LIMITS))
                 failed += max(0, n - thin)
-            if -TESTNET_FUTURE_H <= h <= TESTNET_CLEAN_H and not flat:      # a trade: a filled order of a pass that was not a flatten
-                trades += sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and f.get("ok"))
+            live = not flat and j.get("status") != "error" and not str(j.get("venue") or "").lower().startswith("paper")
+            if -TESTNET_FUTURE_H <= h <= TESTNET_TRADE_MAX_H and live:     # a trade: a filled order on the testnet itself, in a pass
+                trades += sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and f.get("ok"))     # that was no flatten or error
         except (ValueError, KeyError, TypeError):
             torn += 1
     if raw_lines and parsed == 0:
@@ -921,14 +939,13 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
     if last is not None and last[0]:
         return False, f"testnet copy's last cycle was a flatten ({last[1]}): it is not trading{torn_note}"
     if not trades:
-        return False, f"no testnet trade in the last {TESTNET_CLEAN_H:.0f} h{torn_note}: the copy is not trading"
-    return True, f"ran {age:.1f} h ago, {trades} trade(s) and no failed orders in {TESTNET_CLEAN_H:.0f} h{torn_note}"
+        return False, f"no testnet trade in the last {TESTNET_TRADE_MAX_H:.0f} h{torn_note}: the copy is not trading"
+    return True, f"ran {age:.1f} h ago, {trades} trade(s) in {TESTNET_TRADE_MAX_H:.0f} h, no failed orders in {TESTNET_CLEAN_H:.0f} h{torn_note}"
 
 
 def approved_detail(cfg: Mapping, ms: Mapping) -> str:
-    """The "approved" line for the runner the config names (run_kwargs): what it trades of the owner's shares, at the book's drawdown
-    throttle. stack_combo: the approved carry and sleeves. stack: the approved carry alone, as it adds no sleeve. stack_core: its own
-    carry and bayes_band, whatever is approved; the approval still gates the dry run (a preview until something is approved)."""
+    """The "approved" line for the config's runner (run_kwargs), at the drawdown throttle: stack_combo the approved carry and sleeves,
+    stack the approved carry alone (no sleeve), stack_core its own carry and bayes_band (approval still gates its dry run)."""
     from . import dynamic
     runner = str(cfg.get("runner") or "stack_combo")
     on = sorted(k for k, v in ms["sleeves"].items() if v > 0)
@@ -1059,7 +1076,7 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     items.append(_item("exch_stops", True, "Stops resting on the exchange", stops_line(cfg)))      # for information: always green, never blocks arming or a pass
     lev = None                                       # disarmed only (the hourly tick, the app): LEV_CACHE warm for the first live pass's
     if save and a is None and acct is not None and not acct.get("unread"):     # openings. Armed, the venue warms after its reductions
-        legs = [x.get("coin") for x in (d.get("legs") or []) if isinstance(x, dict)]
+        legs = [x["coin"] for x in d["legs"] if isinstance(x, dict) and x.get("coin")] if isinstance(d.get("legs"), list) else []
         lev = {k: v for k, v in warm_leverage(cfg["address"], legs, post).items() if k != "lev"} if legs else None
     for i in items:                                  # who acts when it is red, and what to do: wording for the owner, saved with the check
         i.update(ready_who(i["key"], cfg))
@@ -1724,8 +1741,8 @@ class MainnetVenue(Venue):
                 if ratelimit is not None:
                     ratelimit.acquire(20, "trade")
                 lev = (info({"type": "activeAssetData", "user": self.address, "coin": coin}, self._post) or {}).get("leverage") or {}
-                v = float(lev.get("value"))
-                if lev.get("type") == "cross" and math.isfinite(v) and v >= 1.0:
+                v = _lev_num(lev.get("value"))
+                if lev.get("type") == "cross" and v is not None:
                     x, read = v, True
             except Exception:
                 pass

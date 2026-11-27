@@ -100,7 +100,7 @@ def test_the_warm_up_stops_at_its_read_cap_its_time_budget_a_short_rate_budget_o
     monkeypatch.setattr(M, "LEV_WARM_MAX", 5)
     w = M.warm_leverage(ADDR, COINS, lev_post(reads))
     assert w["read"] == 5 and w["skipped"] == 37 and sorted(w["lev"].values()) == [1.0] * 37 + [5.0] * 5
-    monkeypatch.setattr(M, "LEV_WARM_MAX", 60)
+    monkeypatch.setattr(M, "LEV_WARM_MAX", 45)
     M.LEV_CACHE.unlink()
     clock = [0.0]
     w = M.warm_leverage(ADDR, COINS, lev_post(reads, on_read=lambda: clock.__setitem__(0, clock[0] + 12.0)), clock=lambda: clock[0])
@@ -185,7 +185,7 @@ def _copy(runner: str = "stack_combo", status: dict = None, journal=(TRADE,)) ->
 def test_testnet_health_is_green_for_an_active_copy_with_a_recent_trade():
     _copy()
     ok, why = M.testnet_health(NOW, "stack_combo")
-    assert ok and "1 trade(s) and no failed orders in 24 h" in why, why
+    assert ok and "1 trade(s) in 26 h, no failed orders in 24 h" in why, why
 
 
 def _stamp(h: float) -> str:
@@ -200,7 +200,10 @@ CASES = {
     "journal_flatten_incomplete": (lambda t: _copy(journal=(TRADE, {**TRADE, "status": "flatten_incomplete", "flatten": True})), "flatten_incomplete"),
     "handed_over_status": (lambda t: M._save(t / "testnet_status.json", {"ran": RAN, "status": "handed_over", "to": "stack_omni"}), "handed over to stack_omni"),
     "handed_over_file": (lambda t: (t / "owned.handed_over.json").write_text("{}"), "handed over"),
-    "no_trade": (lambda t: _copy(journal=({**TRADE, "fills": []},)), "no testnet trade in the last 24 h"),
+    "no_trade": (lambda t: _copy(journal=({**TRADE, "fills": []},)), "no testnet trade in the last 26 h"),
+    "status_cycle_error": (lambda t: M._save(t / "testnet_status.json", {"ran": RAN, "status": "ok", "cycle": "error"}), "last pass error"),
+    "error_pass_trades_only": (lambda t: _copy(journal=({**TRADE, "status": "error"},)), "no testnet trade"),
+    "paper_shadow_trades_only": (lambda t: _copy(journal=({**TRADE, "venue": "paper shadow only"},)), "no testnet trade"),
     "thin_book_only": (lambda t: _copy(journal=({**TRADE, "failed": 1, "fills": [{"ok": False, "error": "could not immediately match"}]},)), "no testnet trade"),
     "only_flatten_trades": (lambda t: _copy(journal=({**TRADE, "flatten": True, "status": "flattened"}, {**TRADE, "fills": [], "status": "held"})), "no testnet trade"),
     "trade_too_old": (lambda t: _copy(journal=({**TRADE, "ran": _stamp(-30)},)), "no testnet trade"),
@@ -236,6 +239,87 @@ def test_the_readiness_testnet_item_goes_red_under_a_testnet_flatten_and_the_loo
     (t / "FLATTEN").write_text("x")
     item = {i["key"]: i for i in M.readiness(NOW, fake_post(), save=False)["items"]}["testnet"]
     assert not item["ok"] and "FLATTEN" in item["detail"] and M.is_soft(item) and "FLATTEN" in item["todo"]
+
+
+# ------------------------------------------------------------------------------------------------ 3 the review of 915c270e (six fixes)
+def test_testnet_health_reads_a_timezone_aware_now_and_timezone_stamps_as_utc():
+    _copy()
+    for now in (NOW.tz_localize("UTC"), NOW.tz_localize("UTC").tz_convert("Asia/Jakarta")):
+        ok, why = M.testnet_health(now, "stack_combo")
+        assert ok, why                                                          # was TypeError: "is not a time in the past"
+    _copy(status={"ran": RAN + "+00:00", "status": "ok", "cycle": "traded"}, journal=({**TRADE, "ran": RAN + "Z"},))
+    assert M.testnet_health(NOW.tz_localize("UTC"), "stack_combo")[0] and M.testnet_health(NOW, "stack_combo")[0]
+
+
+@pytest.mark.parametrize("ran", ["NaT", "", "nat"])
+def test_an_undated_or_future_journal_line_never_hides_a_flatten_and_is_no_trade(ran):
+    flat = {**TRADE, "status": "flattened", "flatten": True}
+    _copy(journal=(TRADE, flat, {**TRADE, "ran": ran, "failed": 5}))
+    ok, why = M.testnet_health(NOW, "stack_combo")
+    assert not ok and "last cycle was a flatten" in why and "1 torn line(s) skipped" in why, why
+    _copy(journal=(TRADE, flat, {**TRADE, "ran": _stamp(3)}))                 # dated ahead: never the latest cycle either
+    ok, why = M.testnet_health(NOW, "stack_combo")
+    assert not ok and "last cycle was a flatten" in why, why
+    _copy(journal=({**TRADE, "ran": ran},))                                     # an undated trade alone: nothing readable
+    ok, why = M.testnet_health(NOW, "stack_combo")
+    assert not ok and "journal unreadable" in why, why
+
+
+def test_paper_shadow_fills_and_error_passes_are_no_testnet_trade_but_the_testnets_own_fills_are():
+    _copy(journal=({**TRADE, "venue": "paper shadow only"}, {**TRADE, "status": "error"}))
+    ok, why = M.testnet_health(NOW, "stack_combo")
+    assert not ok and "no testnet trade" in why, why
+    _copy(journal=({**TRADE, "venue": "paper shadow only"}, {**TRADE, "venue": "hyperliquid-testnet"}))      # as the real journal names it
+    assert M.testnet_health(NOW, "stack_combo")[0]
+    _copy(status={"ran": RAN, "status": "ok", "cycle": "error"})
+    ok, why = M.testnet_health(NOW, "stack_combo")
+    assert not ok and "last pass error" in why, why
+
+
+@pytest.mark.parametrize("gap_h, green", [(24 + 5 / 60, True), (25.9, True), (26.5, False), (30.0, False)])
+def test_a_daily_runners_24h05m_trade_gap_stays_green_and_past_26h_goes_red(gap_h, green):
+    _copy(journal=({**TRADE, "ran": _stamp(-gap_h)},))                         # 00:20 one day, 00:25 the next: 24 h 05 min
+    ok, why = M.testnet_health(NOW, "stack_combo")
+    assert ok is green, (gap_h, why)
+    _copy(journal=({**TRADE, "ran": _stamp(-gap_h)}, {**TRADE, "ran": _stamp(-23.9), "failed": 1, "fills": []}))
+    assert not M.testnet_health(NOW, "stack_combo")[0]                          # a failed order in 24 h still blocks
+
+
+def test_isolated_answers_never_end_the_warm_up_for_the_cross_markets_after_them(paced):
+    reads = []
+    iso = {c: {"type": "isolated", "value": 20} for c in ("A1", "A2", "A3")}
+    w = M.warm_leverage(ADDR, ["SOL", "A1", "ETH", "A2", "A3", "BTC"], lev_post(reads, answers=iso))
+    assert [c for c, _ in reads] == ["A1", "A2", "A3", "BTC", "ETH", "SOL"] and w["skipped"] == 0
+    assert w["lev"] == {"A1": 1.0, "A2": 1.0, "A3": 1.0, "BTC": 5.0, "ETH": 5.0, "SOL": 5.0} and w["read"] == 3 and w["failed"] == 3
+    assert set(json.loads(M.LEV_CACHE.read_text())) == {"BTC", "ETH", "SOL"}     # 1x is never cached
+
+
+def test_bools_and_huge_numbers_never_read_as_a_leverage_and_no_address_ignores_the_cache(paced):
+    at = pd.Timestamp.now(tz="UTC").isoformat()
+    M._save(M.LEV_CACHE, {"T": {"lev": True, "at": at}, "H": {"lev": 10 ** 400, "at": at}, "OK": {"lev": 7, "at": at}})
+    reads = []
+    w = M.warm_leverage(ADDR, ["T", "H", "OK"], lev_post(reads, answers={"T": {"type": "cross", "value": True}, "H": {"type": "cross", "value": 10 ** 400}}))
+    assert sorted(c for c, _ in reads) == ["H", "T"] and w["lev"] == {"H": 1.0, "OK": 7.0, "T": 1.0} and w["cached"] == 1
+    assert M.warm_leverage("", ["OK", "T"], lev_post(reads)) == {"lev": {"OK": 1.0, "T": 1.0}, "cached": 0, "read": 0, "failed": 0, "skipped": 2}
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("legs", [123, "BTC", {"coin": "BTC"}, None, [1, "x", {"coin": None}, {"side": 1}]])
+def test_readiness_and_arm_never_crash_on_malformed_dry_run_legs(paced, legs):
+    ready_cfg()
+    M._save(M.DRY, {"ran": NOW.isoformat(), "legs": legs})
+    reads = []
+    r = M.readiness(NOW, lev_post(reads))
+    assert r["items"] and "leverage_reads" not in r and reads == []
+
+
+def test_a_cold_warm_up_from_a_full_shared_budget_never_waits_and_leaves_the_trade_reserve():
+    """apex.ratelimit unmocked, on this test's own bucket (conftest): LEV_WARM_MAX reads take CAPACITY less RESERVE and stop there."""
+    slept, reads = [], []
+    w = M.warm_leverage(ADDR, [f"W{i:02d}" for i in range(50)], lev_post(reads), sleep=slept.append)
+    assert M.LEV_WARM_MAX * 20 == ratelimit.CAPACITY - ratelimit.RESERVE == 900
+    assert w["read"] == len(reads) == M.LEV_WARM_MAX and w["skipped"] == 5 and slept == []
+    assert ratelimit.RESERVE <= ratelimit.level() < ratelimit.RESERVE + 60      # the reserve is untouched; refill is ~17 a second
 
 
 # ------------------------------------------------------------------------------------------------ 2b the approved line
