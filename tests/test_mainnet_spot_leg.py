@@ -504,7 +504,7 @@ def live(here, monkeypatch):
     t = Path("state/hl_core_exec/stack_combo/testnet")
     t.mkdir(parents=True, exist_ok=True)
     (t / "testnet_status.json").write_text(json.dumps({"ran": now.isoformat(), "status": "ok"}))
-    (t / "journal.jsonl").write_text(json.dumps({"ran": now.isoformat(), "failed": 0}) + "\n")
+    (t / "journal.jsonl").write_text(json.dumps({"ran": now.isoformat(), "failed": 0, "fills": [{"coin": "BTC", "ok": True}]}) + "\n")
     p = Path("state/fund/hl_shadow/stack_n_targets.json")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"as_of": str((now - pd.Timedelta(days=1)).date()), "binance_sleeve_perps": {"BTC": 0.10, "ETH": -0.10},

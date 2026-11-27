@@ -181,7 +181,14 @@ OUTBOX_KEEP_D = 7.0
 RISK = BOOK / "risk.json"
 LEV_CACHE = STATE / "leverage.json"              # each market's leverage on the account, as activeAssetData last said (weight 20 a read)
 LEV_TTL_H = 12.0
-LEV_READS_PER_PASS = 10
+LEV_READS_PER_PASS = 10                          # the reads leverage() makes a pass by itself, outside the warm-up below
+# The warm-up (Track 2 P1, 2026-11-27: at 10 reads a pass, a fresh 42-order pass held up to half back at the margin ceiling). Before a
+# pass's first opening (its reductions sort first and have gone), every planned opening's market not in LEV_CACHE is read, paced as a read
+# that yields to orders (ratelimit "research"), until LEV_WARM_MAX reads, LEV_WARM_S or LEV_WARM_FAILS failures in a row; the rest at 1x.
+LEV_WARM_MAX = 60                                # 1,200 weight: one minute of Hyperliquid's whole budget at most
+LEV_WARM_S = 30.0
+LEV_WARM_FAILS = 3
+LEV_READ_TIMEOUT_S = 5.0
 
 
 def _hours_since(iso) -> Optional[float]:
@@ -191,6 +198,71 @@ def _hours_since(iso) -> Optional[float]:
         return float((pd.Timestamp.now(tz="UTC") - t) / pd.Timedelta(hours=1))
     except (ValueError, TypeError):
         return None
+
+
+def _lev_of(entry) -> Optional[float]:
+    """A LEV_CACHE entry's leverage while it is good: younger than LEV_TTL_H, finite and at least 1. None otherwise."""
+    if not isinstance(entry, dict):
+        return None
+    age = _hours_since(entry.get("at"))
+    try:
+        v = float(entry.get("lev"))
+    except (TypeError, ValueError):
+        return None
+    return v if age is not None and 0 <= age <= LEV_TTL_H and math.isfinite(v) and v >= 1.0 else None
+
+
+def _lev_read(address: str, coin: str, post: Callable) -> Optional[float]:
+    """One activeAssetData read (LEV_READ_TIMEOUT_S): the market's cross leverage, None when not cross, not a number of at least 1, or not read."""
+    try:
+        r = post(MAINNET_API + "/info", json={"type": "activeAssetData", "user": address, "coin": coin}, timeout=LEV_READ_TIMEOUT_S)
+        r.raise_for_status()
+        lev = r.json().get("leverage") or {}
+        v = float(lev.get("value"))
+        return v if lev.get("type") == "cross" and math.isfinite(v) and v >= 1.0 else None
+    except Exception:                                # requests and JSON raise many types: not read is 1x, the high side
+        return None
+
+
+def warm_leverage(address: str, coins, post: Callable = requests.post, known: Optional[Mapping[str, float]] = None,
+                  clock: Callable[[], float] = time.monotonic, sleep: Optional[Callable] = None) -> dict:
+    """Each coin's leverage for the margin check before an opening order (see LEV_WARM_MAX): from known (this pass's own), LEV_CACHE, or
+    a paced read. {"lev": every coin, 1.0 where not read, "cached", "read", "failed", "skipped"}. Writes the cache once. Never raises."""
+    known, cache = known or {}, _load(LEV_CACHE)     # _load: {} when there is no cache or it does not read
+    out: dict = {"lev": {}, "cached": 0, "read": 0, "failed": 0, "skipped": 0}
+    try:
+        from .. import ratelimit
+    except ImportError:
+        ratelimit = None
+    fresh: Dict[str, dict] = {}
+    start, fails = clock(), 0
+    for c in sorted({str(x) for x in coins if x}):
+        v = known.get(c) if c in known else _lev_of(cache.get(c))
+        if v is not None:
+            out["lev"][c], out["cached"] = v, out["cached"] + 1
+            continue
+        left = LEV_WARM_S - (clock() - start)
+        go = bool(address) and fails < LEV_WARM_FAILS and out["read"] + out["failed"] < LEV_WARM_MAX and left > 0
+        if go and ratelimit is not None:
+            try:
+                go = ratelimit.acquire(20, "research", max_wait=left, sleep=sleep)
+            except Exception:                        # the budget is bookkeeping: its own fault never stops the read
+                go = True
+        x = _lev_read(address, c, post) if go else None
+        if not go:
+            out["skipped"] += 1
+        elif x is None:
+            fails, out["failed"] = fails + 1, out["failed"] + 1
+        else:
+            fails, out["read"] = 0, out["read"] + 1
+            fresh[c] = {"lev": x, "at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
+        out["lev"][c] = 1.0 if x is None else x
+    if fresh:
+        try:
+            _save(LEV_CACHE, {**_load(LEV_CACHE), **fresh})
+        except OSError:
+            pass
+    return out
 # The loop's sign of life for apex/live/quiet_alert.py, written at the END of every pass whose limit check completed. stack_exec.run's own
 # book/last_watch.json is written before the pass trades, so a pass that crashed after its orders still looked alive (lane G, 2026-11-18).
 ALIVE = STATE / "alive.json"
@@ -745,7 +817,8 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "funds": {"who": "owner", "todo": "Send between ${min} and ${cap} in USDC to the mainnet account."},
     "within_cap": {"who": "owner", "todo": "Move everything above ${cap} out of the mainnet account; the stops only watch up to the cap."},
     "flat_start": {"who": "owner", "todo": "Close the open positions on app.hyperliquid.xyz yourself; the app only manages positions it opened."},
-    "testnet": {"who": "system", "todo": "Nothing to do: it turns green by itself after a clean hourly testnet pass with no failed orders in the last 24 hours."},
+    "testnet": {"who": "system", "todo": "Usually nothing to do: it turns green by itself after a clean hourly testnet pass, with a trade and no failed orders in the last 24 hours. "
+                "If it names a FLATTEN, a HALT or a handover, lift it on the testnet or set the mainnet runner to the one the testnet copy runs."},
     "approved": {"who": "owner", "todo": "Approve the strategy shares for real money on Go live, under Shares (Approve, or Approve all)."},
     "dry_run": {"who": "owner", "todo": "Press Dry run at the top of Go live once shares are approved; it only simulates and sends nothing. Repeat it if the last one is over 24 hours old."},
     "armed": {"who": "owner", "todo": "Arming is yours alone and comes last: when every other check is green, type {phrase} in the Arm box on Go live. The app never arms itself."},
@@ -776,18 +849,45 @@ THIN_BOOK = "could not immediately match"      # Hyperliquid's answer when no re
 TESTNET_LIMITS = (THIN_BOOK, "exceed maximum position size")
 
 
+TESTNET_FUTURE_H = 0.1                           # a time more than 6 minutes ahead of this clock is from a wrong clock: not a fresh pass
+
+
+def _age_h(now: pd.Timestamp, iso) -> float:
+    """Hours from iso to now (naive UTC), NaN when iso is not a time."""
+    t = pd.Timestamp(str(iso))
+    return float((now - (t.tz_convert(None) if t.tzinfo else t)) / pd.Timedelta(hours=1))
+
+
 def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_core_exec")) -> Tuple[bool, str]:
-    t = root / runner / "testnet"
-    st = _load(t / "testnet_status.json")
+    """Green only for an active testnet copy of runner: an ok pass within TESTNET_MAX_AGE_H, no FLATTEN or HALT and not flattening, not
+    handed over to another runner, and at least one trade and no failed order in TESTNET_CLEAN_H. FAILS CLOSED on telemetry that is
+    missing, damaged, undated or dated ahead (Track 2 P1, 2026-11-27: green under a testnet FLATTEN, after a handover, with no trade in a day)."""
+    from . import stack_testnet as tn
+    t = root / runner / tn.SUB
+    for f in (tn.STATUS, "last_run.json"):
+        if is_corrupt(t / f):
+            return False, f"testnet {f} unreadable"
+    st = _load(t / tn.STATUS)
     if not st.get("ran"):
         return False, f"{runner} has no testnet copy yet"
-    ran = pd.Timestamp(st["ran"])
-    age = (now - (ran.tz_convert(None) if ran.tzinfo else ran)) / pd.Timedelta(hours=1)
+    try:
+        age = _age_h(now, st["ran"])
+    except (ValueError, TypeError):
+        age = float("nan")
+    if not math.isfinite(age) or age < -TESTNET_FUTURE_H:
+        return False, f"testnet status time {str(st['ran'])[:40]!r} is not a time in the past"
+    if st.get("status") == "handed_over" or ((t / tn.HANDED_OVER).exists() and not (t / tn.OWNED).exists()):
+        return False, f"{runner}'s testnet copy was handed over to {st.get('to') or 'another runner'}: it no longer runs {runner}"
     if st.get("status") not in ("ok",) or age > TESTNET_MAX_AGE_H:
         return False, f"testnet copy {st.get('status')} {age:.1f} h ago"
     if (t / "REFUSED").exists():
         return False, "testnet copy is refused"
-    failed, torn, parsed = 0, 0, 0
+    for flag in ("FLATTEN", "HALT"):
+        if (t / flag).exists():
+            return False, f"testnet copy is under {flag}: it is not trading"
+    if str(st.get("cycle") or "").startswith("flatten"):
+        return False, f"testnet copy's last pass {st['cycle']}"
+    failed, torn, parsed, trades, last = 0, 0, 0, 0, None
     try:
         raw_lines = [ln for ln in (t / "journal.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()[-200:] if ln.strip()]
     except OSError:
@@ -798,15 +898,19 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
             if not isinstance(j, dict) or "ran" not in j:
                 torn += 1
                 continue
-            jr = pd.Timestamp(j["ran"])
+            h = _age_h(now, j["ran"])
             parsed += 1
-            if (now - (jr.tz_convert(None) if jr.tzinfo else jr)) / pd.Timedelta(hours=1) <= TESTNET_CLEAN_H:
+            flat = bool(j.get("flatten")) or str(j.get("status") or "").startswith("flatten")
+            last = (flat, j.get("status"))
+            if h <= TESTNET_CLEAN_H:
                 n = int(j.get("failed") or 0)
                 # An order that found nobody on a thin testnet book, or met the testnet's position-size tier, says nothing about the system or about mainnet (owner,
                 # 2026-11-17: "failures shouldn't block go live"). Any other failed order (rejected, unconfirmed, an error) still counts.
                 thin = sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and not f.get("ok")
                            and any(x in str(f.get("error") or "").lower() for x in TESTNET_LIMITS))
                 failed += max(0, n - thin)
+            if -TESTNET_FUTURE_H <= h <= TESTNET_CLEAN_H and not flat:      # a trade: a filled order of a pass that was not a flatten
+                trades += sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and f.get("ok"))
         except (ValueError, KeyError, TypeError):
             torn += 1
     if raw_lines and parsed == 0:
@@ -814,7 +918,33 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
     torn_note = f" ({torn} torn line(s) skipped)" if torn else ""
     if failed:
         return False, f"{failed} failed testnet orders in the last {TESTNET_CLEAN_H:.0f} h{torn_note}"
-    return True, f"ran {age:.1f} h ago, no failed orders in {TESTNET_CLEAN_H:.0f} h{torn_note}"
+    if last is not None and last[0]:
+        return False, f"testnet copy's last cycle was a flatten ({last[1]}): it is not trading{torn_note}"
+    if not trades:
+        return False, f"no testnet trade in the last {TESTNET_CLEAN_H:.0f} h{torn_note}: the copy is not trading"
+    return True, f"ran {age:.1f} h ago, {trades} trade(s) and no failed orders in {TESTNET_CLEAN_H:.0f} h{torn_note}"
+
+
+def approved_detail(cfg: Mapping, ms: Mapping) -> str:
+    """The "approved" line for the runner the config names (run_kwargs): what it trades of the owner's shares, at the book's drawdown
+    throttle. stack_combo: the approved carry and sleeves. stack: the approved carry alone, as it adds no sleeve. stack_core: its own
+    carry and bayes_band, whatever is approved; the approval still gates the dry run (a preview until something is approved)."""
+    from . import dynamic
+    runner = str(cfg.get("runner") or "stack_combo")
+    on = sorted(k for k, v in ms["sleeves"].items() if v > 0)
+    try:
+        t = float(dynamic.throttle(BOOK))
+    except Exception:                                # a line for the owner: no throttle read is no throttle shown
+        t = 1.0
+    at = lambda m: f"{m:.2f}x" + (f", throttled to {m * t:.2f}x by the drawdown" if 0 <= t < 1 else "")
+    waiting = f"; {len(ms['proposals'])} waiting"
+    if runner == "stack_core":
+        from . import stack_exec as se
+        return (f"stack_core: carry at {at(MAINNET_CORE_CARRY_MULT)} and bayes_band at {se.CORE_BAND_WEIGHT:.2f}, the runner's own; "
+                f"approved: carry {float(ms['carry']):.2f}x, {len(on)} sleeve(s)" + waiting)
+    if runner == "stack":
+        return f"stack: carry at {at(float(ms['carry']))} (owner-approved); the runner adds no sleeve" + (f", so {len(on)} approved are not traded" if on else "") + waiting
+    return f"{runner}: carry at {at(float(ms['carry']))} (owner-approved), {len(on)} sleeve(s) approved" + (f" ({', '.join(on)})"[:200] if on else "") + waiting
 
 
 def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post, cfg: Optional[dict] = None, save: bool = True) -> dict:
@@ -891,7 +1021,7 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     try:
         ms = dynamic.mainnet_shares()
         n = sum(1 for v in ms["sleeves"].values() if v > 0)
-        items.append(_item("approved", n > 0 or ms["carry"] > 0, "Owner-approved shares", f"{n} sleeves approved, carry at {ms['carry']:.2f}x, {len(ms['proposals'])} waiting"))
+        items.append(_item("approved", n > 0 or ms["carry"] > 0, "Owner-approved shares", approved_detail(cfg, ms)))
     except Exception as e:                           # the shares could not be read: hold, as for an unread account; never disarm on it
         items.append(_item("approved", False, "Owner-approved shares", f"could not be read ({type(e).__name__})", soft=True))
     d = _load(DRY)
@@ -927,6 +1057,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     hp = host_problem()
     items.append(_item("host", hp is None, "This machine has a name of its own", hp or f"{host_id()}: its orders and stops carry this name"))
     items.append(_item("exch_stops", True, "Stops resting on the exchange", stops_line(cfg)))      # for information: always green, never blocks arming or a pass
+    lev = None                                       # disarmed only (the hourly tick, the app): LEV_CACHE warm for the first live pass's
+    if save and a is None and acct is not None and not acct.get("unread"):     # openings. Armed, the venue warms after its reductions
+        legs = [x.get("coin") for x in (d.get("legs") or []) if isinstance(x, dict)]
+        lev = {k: v for k, v in warm_leverage(cfg["address"], legs, post).items() if k != "lev"} if legs else None
     for i in items:                                  # who acts when it is red, and what to do: wording for the owner, saved with the check
         i.update(ready_who(i["key"], cfg))
     if save and acct is not None and not acct.get("unread"):     # a partial read is no picture to reconcile against
@@ -935,7 +1069,8 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
             reconcile.mainnet_readiness(cfg["address"], post, acct["positions"])
         except Exception:                            # a report: it must never stop the readiness check
             pass
-    out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"]}
+    out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"],
+          **({"leverage_reads": lev} if lev else {})}
     if save:
         _save(READY, out)
     return out
@@ -1184,6 +1319,7 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     out = {"ran": now.isoformat(timespec="seconds"), "ok": bool(ok), "preview": preview, "equity": eq, "cap_usd": float(cfg["cap_usd"]), "status": rec.get("status"), "orders": len(orders), "gross": round(gross, 3),
            "path": "the live venue, orders recorded and none sent", "sent": len(sent), "failed": rec.get("failed", 0), "held_back": sorted(set(venue.held_back)),
            "under_min": small, "builder_skipped": builder, "builder_traded": sorted({o["coin"] for o in orders if ":" in o["coin"]}), "margin_use_model": last.get("margin_use"), "notes": notes, "exch_stops": stops,
+           "leverage_reads": venue.lev_warm,       # the warm-up before the first opening: cached, read, failed, skipped (at 1x)
            "legs": sorted(({"coin": o["coin"], "side": int(o["side"]), "usd": round(float(o["qty"]) * float(o["mid"]), 2)} for o in orders), key=lambda r: -r["usd"]),
            **({} if share is None else {"spot_leg": {"share": share, "spot_orders": rec.get("spot_orders") or [], "hedge": rec.get("hedge")}})}
     _save(DRY, out)
@@ -1356,6 +1492,8 @@ class MainnetVenue(Venue):
         self._use_at, self._use_eq = 0.0, 0.0
         self._lev: Dict[str, float] = {}             # each market's cross leverage on this account, read once per venue (per pass)
         self._lev_reads, self._lev_cache = 0, None
+        self._planned: set = set()                   # this pass's planned openings (venue_order), whose leverage warm() reads at once
+        self.lev_warm: Optional[dict] = None         # what the last warm-up read: cached, read, failed, skipped
         self._modes = modes                          # each market's margin mode and delisting (stack_exec.margin_modes), read on first use
         from .stack_testnet import market_symbol
         self.builder = {c for c in (builder or set()) if market_symbol(ex, c) in ex.markets}      # see builder_markets: only those ccxt lists
@@ -1571,17 +1709,10 @@ class MainnetVenue(Venue):
         cross, 1.0: the most margin an order can take, so the margin figure runs high, never low (review of lane E1)."""
         if coin in self._lev:
             return self._lev[coin]
-        cache = self._lev_disk()
-        c = cache.get(coin) if isinstance(cache.get(coin), dict) else None
-        if c is not None:
-            age = _hours_since(c.get("at"))
-            try:
-                v = float(c.get("lev"))
-            except (TypeError, ValueError):
-                v = float("nan")
-            if age is not None and age <= LEV_TTL_H and math.isfinite(v) and v >= 1.0:
-                self._lev[coin] = v
-                return v
+        v = _lev_of(self._lev_disk().get(coin))
+        if v is not None:
+            self._lev[coin] = v
+            return v
         x, read = 1.0, False
         if self._lev_reads < LEV_READS_PER_PASS:
             self._lev_reads += 1
@@ -1613,6 +1744,21 @@ class MainnetVenue(Venue):
             self._lev_cache = _load(LEV_CACHE)
         return self._lev_cache
 
+    def venue_order(self, o: Order, pos: Mapping[str, float]) -> Tuple[Optional[Order], str]:
+        """The Executioner's look at each planned order before the gate (execution._venue_checked). Nothing is read or changed here: an
+        opening is noted, so the pass's first opening order reads every planned market's leverage at once (warm), after the reductions."""
+        if not o.reduce_only:
+            self._planned.add(o.coin)
+        return o, ""
+
+    def warm(self) -> None:
+        """warm_leverage for the planned openings this venue has no leverage for yet. A reduction never calls it, so never waits on it."""
+        todo = self._planned - set(self._lev)
+        if todo:
+            w = warm_leverage(self.address, todo, self._post, known=self._lev, clock=self.clock)
+            self._lev.update(w.pop("lev"))
+            self.lev_warm, self._lev_cache = w, None     # the file changed: leverage()'s own write must start from it, not from a stale copy
+
     def submit(self, o: Order) -> Fill:
         require_mainnet(self.ex)
         if not armed() and not self.dry:
@@ -1623,6 +1769,11 @@ class MainnetVenue(Venue):
             return Fill(o.coin, False, error="close_only: cap-mismatch pass refuses opening orders, reductions only")
         if getattr(self, "unread", None) and not o.reduce_only:     # oms_switches.PARTIAL_ACCOUNT_READ: part of the account went unread this
             return Fill(o.coin, False, error="partial account read: " + ", ".join(self.unread) + " not read; reductions only")    # pass
+        if not o.reduce_only:                        # the first opening of a pass reads every planned market's leverage (LEV_WARM_MAX);
+            try:                                     # the reductions sort first and have gone. A fault leaves leverage() as before
+                self.warm()
+            except Exception:
+                pass
         from .stack_testnet import market_symbol
         sym = market_symbol(self.ex, o.coin)
         cid, recorded = None, False
