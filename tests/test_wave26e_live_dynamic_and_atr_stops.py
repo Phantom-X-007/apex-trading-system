@@ -381,13 +381,13 @@ def test_codex_4_a_mode_switch_carries_no_admission_across_midnight(tmp_path, mo
 def test_codex_5_booleans_nan_and_strings_refuse_tight_admission_and_never_crash(tmp_path, monkeypatch):
     idx = _days(120)
     bools = pd.Series([True, True, False] * 40, index=idx)
-    assert _lab(bools)["share"] == 0.0 and _lab(bools)["why"] == "cut: its record cannot be read"            # never read as 1.0 / 0.0
+    assert _lab(bools)["share"] == 0.0 and _lab(bools)["why"] == "cut: its record cannot be read (booleans are not returns)"   # never 1.0 / 0.0
     with_nan = rec(121, 0.003)
     with_nan.iloc[60] = float("nan")
-    assert _lab(with_nan)["share"] == 0.0 and "finite number" in _lab(with_nan)["why"]
+    assert _lab(with_nan)["share"] == 0.0 and _lab(with_nan)["why"] == f"cut: its record cannot be read ({D.NOT_A_RETURN})"   # not dropped
     bad = pd.Series([0.003] * 119 + ["bad"], index=idx, dtype=object)
-    row = _lab(bad)                                                                        # stats() cannot read it: cut, not a TypeError
-    assert row["share"] == 0.0 and row["why"] == "cut: its record cannot be read"
+    row = _lab(bad)                                                                        # never reaches stats(): cut, not a TypeError
+    assert row["share"] == 0.0 and row["why"] == f"cut: its record cannot be read ({D.NOT_A_RETURN})"
     with pytest.raises(TypeError):
         D.decide({}, DAY, {"lab_super_volume": bad}, {}, none(), none())                   # legacy: raises, as it always did
     monkeypatch.setattr(D, "CARRY_RECORD", tmp_path / "none.parquet")
@@ -399,7 +399,7 @@ def test_codex_5_booleans_nan_and_strings_refuse_tight_admission_and_never_crash
         pd.DataFrame({"net": col}, index=idx).to_parquet(path)
         out = D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / name, records={"lab_super_volume": path}, admission_mode="tight")
         row = out["sleeves"]["lab_super_volume"]
-        assert row["share"] == 0.0 and why in row["why"], (name, row)
+        assert row["share"] == 0.0 and row["why"].startswith("cut: its record cannot be read") and why in row["why"], (name, row)
     with pytest.raises(ValueError):
         D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / "legacy", records={"lab_super_volume": tmp_path / "bad.parquet"})
 
@@ -462,3 +462,93 @@ def test_codex_9b_a_resting_stop_farther_than_todays_distance_is_tightened_even_
     flat = V()                                                                                           # the flat distance keeps its quarter
     xs.sync(flat, {"BTC": 0.01}, {"BTC": 100000.0}, ON, state="f", now=NOW)
     assert xs.sync(flat, {"BTC": 0.01}, {"BTC": 104000.0}, ON, state="f", now=NOW)["kept"] == ["BTC"]
+
+
+# ------------------------------------------------------------------------------------------------ Gemini review of PR #306: each repro
+def test_gemini_1_a_zero_or_non_number_journal_equity_or_day_start_never_reads_as_calm(tmp_path):
+    calm = {"btc_above_ma200": True, "box_stress_bp": 35}
+
+    def book(name, risk, journal=None):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "risk.json").write_text(json.dumps(risk))
+        if journal is not None:
+            (d / "journal.jsonl").write_text(json.dumps({"equity": journal}) + "\n")
+        return d
+    full = {"peak": 100.0, "day_start": 100.0}
+    cases = {"j0": book("j0", full, 0.0), "jtrue": book("jtrue", full, True), "jnan": book("jnan", full, "NaN"),
+             "d0": book("d0", {"peak": 100.0, "day_start": 0.0}), "dnan": book("dnan", {"peak": 100.0, "day_start": "NaN"}),
+             "dtrue": book("dtrue", {"peak": 100.0, "day_start": True}), "none": book("none", {"peak": 100.0})}
+    for name, d in cases.items():
+        assert D.throttle(d, None, "regime", calm) == 0.0, name                            # never the peak's 1.0
+    assert {k: D.throttle(d) for k, d in cases.items()} == {"j0": 1.0, "jtrue": 0.0, "jnan": 1.0, "d0": 1.0, "dnan": 1.0, "dtrue": 0.0,
+                                                           "none": 1.0}                    # legacy: what it always gave, unchanged
+    assert D.throttle(book("j95", full, 95.0), None, "regime", calm) == 1.0                # a real equity 5 % down: calm
+    assert D.throttle(book("d90", {"peak": 100.0, "day_start": 90.0}), None, "regime", calm) == 1.0
+    assert D.throttle(book("d70", {"peak": 100.0, "day_start": 70.0}), None, "regime", calm) == 0.0
+
+
+def test_gemini_2_an_admitted_sleeve_whose_record_turns_malformed_is_cut_not_tilted_or_held(tmp_path, monkeypatch):
+    import shutil
+    monkeypatch.setattr(D, "CARRY_RECORD", tmp_path / "none.parquet")
+    monkeypatch.setattr(D, "TURBO_RECORD", tmp_path / "none.parquet")
+    path = tmp_path / "lab.parquet"
+    recs = {"lab_super_volume": path}
+    pd.DataFrame({"net": rec(120, 0.003, end=DAY - pd.Timedelta(days=2))}).to_parquet(path)
+    first = D.allocate(DAY - pd.Timedelta(hours=20), state=tmp_path / "in", records=recs, admission_mode="tight")
+    assert first["sleeves"]["lab_super_volume"]["share"] == D.ADMIT_SHARE
+    for name, col in (("good", list(rec(120, 0.003))), ("bools", [True, True, False] * 40), ("bad", ["bad"] * 120)):
+        shutil.copytree(tmp_path / "in", tmp_path / name)
+        pd.DataFrame({"net": col}, index=_days(120)).to_parquet(path)
+        row = D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / name, records=recs, admission_mode="tight")["sleeves"]["lab_super_volume"]
+        if name == "good":
+            assert row["share"] > D.ADMIT_SHARE                                            # the control: a sound record tilts on
+        else:
+            assert row["share"] == 0.0 and row["why"].startswith("cut: its record cannot be read"), (name, row)
+
+
+def test_gemini_3_a_tz_aware_record_keeps_its_future_out_and_a_nat_row_is_refused():
+    strong = rec(120, 0.003)
+    aware = strong.copy()
+    aware.index = aware.index.tz_localize("UTC")
+    leaky = pd.concat([aware, pd.Series([-0.9, -0.9], index=pd.date_range(DAY, periods=2, freq="D", tz="UTC"))])
+    assert _lab(leaky) == _lab(aware) == _lab(strong) and _lab(leaky)["share"] == D.ADMIT_SHARE      # the future crash is not read
+    nat = strong.copy()
+    nat.index = nat.index[:-1].append(pd.DatetimeIndex([pd.NaT]))
+    row = _lab(nat)
+    assert row["share"] == 0.0 and row["why"] == "cut: its record cannot be read (two rows on one date, or a row with no date)"
+
+
+def test_gemini_4_the_calendar_span_counts_dates_not_hours():
+    vals = rec(90, 0.003).to_numpy()
+    days = pd.date_range(end=DAY - pd.Timedelta(days=1), periods=90, freq="D")
+    late = pd.Series(vals, index=pd.DatetimeIndex([d + pd.Timedelta(hours=23) for d in days[:-1]] + [days[-1] + pd.Timedelta(hours=1)]))
+    assert _lab(late)["share"] == D.ADMIT_SHARE                                            # 90 dates in 90 days: fully covered
+    wide = pd.date_range(end=DAY - pd.Timedelta(days=1), periods=101, freq="D")
+    picked = wide[:40].append(wide[51:])                                                   # 90 dates over 101 days: 89.1 %
+    sparse = pd.Series(vals, index=pd.DatetimeIndex([picked[0] + pd.Timedelta(hours=23)] + list(picked[1:-1]) + [picked[-1] + pd.Timedelta(hours=1)]))
+    assert _lab(sparse)["share"] == 0.0 and "90 scored days over 101" in _lab(sparse)["why"]
+
+
+def test_gemini_5_a_tz_aware_or_unreadable_scorer_stamp_fails_closed():
+    strong = rec(120, 0.003)
+    ahead = _lab(strong, ran={"lab_super_volume": pd.Timestamp("2026-12-26", tz="UTC")})
+    assert ahead["share"] == 0.0 and "after the decision day" in ahead["why"]
+    assert _lab(strong, ran={"lab_super_volume": pd.Timestamp("2026-12-15 20:00", tz="UTC")})["share"] == D.ADMIT_SHARE
+    for junk in ("not-a-date", [1, 2], object()):
+        row = _lab(strong, ran={"lab_super_volume": junk})
+        assert row["share"] == 0.0 and "cannot be read" in row["why"], junk
+    held = D.decide({"sleeves": {"lab_super_volume": {"share": 0.15}}}, DAY, {"lab_super_volume": strong}, {}, none(), none(),
+                    admission_mode="tight", ran={"lab_super_volume": "not-a-date"})["sleeves"]["lab_super_volume"]
+    assert held["share"] == pytest.approx(0.12) and held["why"].startswith("stale: last scored at a time that cannot be read")
+    with pytest.raises(TypeError):
+        D.decide({}, DAY, {"lab_super_volume": strong}, {}, none(), none(), ran={"lab_super_volume": pd.Timestamp("2026-12-15", tz="UTC")})
+
+
+def test_gemini_6_an_exact_twenty_percent_drawdown_passes_the_bar_and_is_not_cut():
+    r = pd.Series([0.17, 0.07, -0.20] + [0.006, 0.008] * 59, index=_days(121))
+    assert D.stats(r)["dd"] > 0.2                                                          # float64 reads 20.000000000000007 %
+    assert D.tight_admission_passes(r.to_numpy())
+    assert _lab(r)["share"] == D.ADMIT_SHARE and _lab(r)["why"] == "admitted on its record (tight bar)"
+    over = pd.Series([0.17, 0.07, -0.2001] + [0.006, 0.008] * 59, index=_days(121))
+    assert _lab(over)["share"] == 0.0 and _lab(over)["why"].startswith("cut: 20.0")
