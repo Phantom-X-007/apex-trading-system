@@ -121,7 +121,7 @@ test("CLI exits non-zero before network I/O or file writes when SOL_JITO_LIVE_AR
 // 2. Strict Read-Only Solana JSON-RPC Allowlist, Failover & URL Redaction
 // =============================================================================
 
-test("Read-only Solana JSON-RPC allowlist permits exact 7 methods and blocks broadcast methods BEFORE fetch()", async () => {
+test("Read-only Solana JSON-RPC allowlist permits exact 8 methods and blocks broadcast methods BEFORE fetch()", async () => {
   const expectedAllowed = [
     "getSlot",
     "getBlockHeight",
@@ -129,9 +129,11 @@ test("Read-only Solana JSON-RPC allowlist permits exact 7 methods and blocks bro
     "getAccountInfo",
     "getMultipleAccounts",
     "getRecentPrioritizationFees",
+    "getGenesisHash",
     "simulateTransaction",
   ];
-  assert.equal(READ_ONLY_SOL_RPC_METHODS.size, 7);
+  assert.equal(READ_ONLY_SOL_RPC_METHODS.size, 8);
+  assert.deepEqual([...READ_ONLY_SOL_RPC_METHODS].sort(), [...expectedAllowed].sort());
   for (const m of expectedAllowed) {
     assert.equal(assertReadOnlyRpcMethod(m), m);
   }
@@ -178,6 +180,90 @@ test("Read-only Solana JSON-RPC allowlist permits exact 7 methods and blocks bro
   assert.equal(fetchCalls, 1);
   assert.equal(client.redactedUrls[0], "https://mainnet.helius-rpc.com/***");
   assert.doesNotMatch(client.redactedUrls[0], /PLACEHOLDER_KEY/);
+});
+
+test("getGenesisHash is a read-only allowlisted call while every signing, broadcast and mutating method stays blocked", async () => {
+  const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+  assert.equal(READ_ONLY_SOL_RPC_METHODS.has("getGenesisHash"), true);
+  assert.equal(assertReadOnlyRpcMethod("getGenesisHash"), "getGenesisHash");
+
+  // The allowlist is exact-match: near-misses of the new method are still refused.
+  for (const near of [
+    "getgenesishash",
+    "GetGenesisHash",
+    "getGenesisHash ",
+    " getGenesisHash",
+    "getGenesisHash\n",
+    "getGenesisHash2",
+    "setGenesisHash",
+    "getGenesis",
+  ]) {
+    assert.throws(() => assertReadOnlyRpcMethod(near), ReadOnlyRpcError, `near-miss ${JSON.stringify(near)} must be blocked`);
+  }
+
+  // Every signing, broadcast, airdrop or otherwise state-changing method is blocked before any network I/O.
+  const mutating = [
+    "sendTransaction",
+    "sendRawTransaction",
+    "sendBundle",
+    "simulateBundle",
+    "requestAirdrop",
+    "signTransaction",
+    "signAllTransactions",
+    "signMessage",
+    "signAndSendTransaction",
+    "addSignature",
+    "setAuthority",
+    "createAccount",
+    "transfer",
+    "minimumLedgerSlot",
+    "__proto__",
+    "constructor",
+    "toString",
+  ];
+  let fetchCalls = 0;
+  const bodies = [];
+  const client = createSolanaReadOnlyRpcClient({
+    rpcUrls: ["https://mainnet.helius-rpc.com/?api-key=PLACEHOLDER_KEY_GENESIS"],
+    fetchImpl: async (_url, init) => {
+      fetchCalls += 1;
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return {
+        ok: true,
+        async json() {
+          return { jsonrpc: "2.0", id: body.id, result: MAINNET_GENESIS };
+        },
+      };
+    },
+    env: { SOL_JITO_LIVE_ARMED: "0" },
+  });
+  for (const m of mutating) {
+    assert.throws(() => assertReadOnlyRpcMethod(m), ReadOnlyRpcError, `${m} must be blocked`);
+    await assert.rejects(() => client.call(m, []), ReadOnlyRpcError, `${m} must reject on the client`);
+  }
+  assert.equal(fetchCalls, 0, "blocked methods must never reach fetch()");
+
+  // getGenesisHash goes out exactly once, as a parameterless JSON-RPC read, and the mainnet hash comes back.
+  const genesis = await client.call("getGenesisHash");
+  assert.equal(genesis, MAINNET_GENESIS);
+  assert.equal(fetchCalls, 1);
+  assert.equal(bodies[0].method, "getGenesisHash");
+  assert.deepEqual(bodies[0].params, []);
+
+  // The disarm guard still wins over the new method: an armed environment throws before any fetch.
+  const armedClientEnv = { SOL_JITO_LIVE_ARMED: "0" };
+  const guarded = createSolanaReadOnlyRpcClient({
+    rpcUrls: ["https://mainnet.helius-rpc.com/?api-key=PLACEHOLDER_KEY_GENESIS"],
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return { ok: true, async json() { return { jsonrpc: "2.0", id: 1, result: MAINNET_GENESIS }; } };
+    },
+    env: armedClientEnv,
+  });
+  armedClientEnv.SOL_JITO_LIVE_ARMED = "1";
+  await assert.rejects(() => guarded.call("getGenesisHash"), LiveArmViolationError);
+  assert.equal(fetchCalls, 1, "an armed environment must not reach fetch() even for the new read");
 });
 
 test("Solana read-only RPC client fails over cleanly and scrubs URL secrets in errors", async () => {

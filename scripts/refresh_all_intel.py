@@ -60,6 +60,8 @@ SNAPSHOT_FILES = {
     "liq_oracle_desk": "liq_oracle_desk.json",
     "ground_truth_desk": "ground_truth_desk.json",
     "weather_markets": "weather_markets.json",
+    # Wave 27 Solana speed stack / LaserStream relay telemetry
+    "solana_speed_stack": "solana_speed_stack.json",
 }
 
 _FLOAT_ALLOWED_SNAPSHOTS = frozenset({"sql_workbench"})
@@ -553,6 +555,42 @@ def _sample_master_strategy_snapshots(now_ms: int) -> dict:
     }
 
 
+def _sample_solana_speed_stack(now_ms: int) -> dict:
+    """Deterministic, synthetic Solana speed-stack snapshot (apex.solana_speed_stack.v1).
+
+    Every value is a placeholder shaped like a healthy relay: nothing here is measured. It carries no RPC URL,
+    API key or wallet address and both zero-invariants (golden replay, Drift executions) hold.
+    """
+    body = {
+        "schema": "apex.solana_speed_stack.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "now_ms": now_ms,
+        "relay": {
+            "p50_ms": "11.4",
+            "p95_ms": "23.9",
+            "p99_ms": "38.2",
+            "peak_rss_mb": "312.5",
+            "queue_depth_slope": "-0.02",
+            "exact_quote_cache_hit_rate_pct": "91.7",
+        },
+        "thirty_min_benchmark_gate": {"verdict": "GO", "blockers": []},
+        "golden_replay_mismatches": 0,
+        "kamino_real_flash_fee_bps": "0.1",
+        "unsigned_sim_pass_rate_pct": "97.5",
+        "drift_blocked_count": 4,
+        "drift_executed_count": 0,
+        "rust_hot_path_status": {
+            "meme_shield": "RUST_ACTIVE",
+            "jito_ev": "RUST_ACTIVE",
+            "hl_alo": "PYTHON_FALLBACK",
+            "solana_amm": "RUST_ACTIVE",
+        },
+    }
+    body["content_sha256"] = sha256(canonical_json(body).encode("utf-8")).hexdigest()
+    return body
+
+
 def offline_snapshots(now_ms: int) -> dict:
     """Run all institutional producers using in-memory synthetic inputs and no network."""
     from apex import data_catalog, onchain_flow_engine as onchain, oev_oracle_engine as oev
@@ -611,6 +649,7 @@ def offline_snapshots(now_ms: int) -> dict:
     snapshots.update(wave7_11)
     snapshots.update(_sample_wave12_16_zero_cap_snapshots(now_ms))
     snapshots.update(_sample_master_strategy_snapshots(now_ms))
+    snapshots["solana_speed_stack"] = _sample_solana_speed_stack(now_ms)
     return snapshots
 
 

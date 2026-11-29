@@ -19,6 +19,7 @@ from apex.app import version as V
 from apex.intel_aggregator import (
     _FEEDS,
     _MASTER_STRATEGY_FEEDS,
+    _SOLANA_SPEED_FEEDS,
     _ZERO_CAP_FEEDS,
     aggregate_institutional_intel,
     verify_intel_summary,
@@ -35,7 +36,9 @@ LEGACY_10_FEEDS = frozenset({
     "ops_sentinel", "telemetry_spine", "oev_oracle", "multi_exec", "vol_surface",
     "tca_report", "portfolio_risk", "onchain_flow", "tenant_entitlements", "catalog_manifest",
 })
-WAVE11_26_FEEDS = frozenset(_FEEDS) - frozenset(_ZERO_CAP_FEEDS) - frozenset(_MASTER_STRATEGY_FEEDS)
+WAVE11_26_FEEDS = (
+    frozenset(_FEEDS) - frozenset(_ZERO_CAP_FEEDS) - frozenset(_MASTER_STRATEGY_FEEDS) - frozenset(_SOLANA_SPEED_FEEDS)
+)
 
 
 def _resign_zero_cap(name: str, doc: dict) -> None:
@@ -139,7 +142,7 @@ def calm_26(full_sample):
 
 # ------------------------------------------------------------------ 1. Intel Aggregator Wave 12-16 Feeds
 def test_all_six_zero_cap_feeds_valid_fresh_and_warroom_rollup(calm_26, full_sample):
-    assert len(_FEEDS) == 37
+    assert len(_FEEDS) == 38
     assert len(_ZERO_CAP_FEEDS) == 6
     assert all(_FEEDS[name].optional is True for name in _ZERO_CAP_FEEDS)
 
@@ -310,7 +313,7 @@ def test_refresh_sample_cli_and_data_loader_roundtrip(tmp_path):
     summary_path = tmp_path / "intel_summary.json"
     doc = json.loads(summary_path.read_text(encoding="utf-8"))
     assert verify_intel_summary(doc)
-    assert len(doc["upstreams"]) == 37
+    assert len(doc["upstreams"]) == 38
     assert doc["zero_capital_warroom"]["active_feeds_count"] == 6
     assert doc["zero_capital_warroom"]["monday_hyperevm_readiness"]["status"] == "READY_PREVIEW"
 
@@ -327,11 +330,11 @@ def test_refresh_sample_cli_and_data_loader_roundtrip(tmp_path):
 
 # ------------------------------------------------------------------ 3. Version sync, CSP 'self', JS syntax
 def test_version_sync_csp_self_and_js_syntax():
-    assert V.VERSION == "21.9.0"
-    assert V.SHELL == "apex-shell-v21-9"
+    assert V.VERSION == "21.10.0"
+    assert V.SHELL == "apex-shell-v21-10"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "21.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "21.9.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "21.10.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "21.10.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     # Strict CSP 'self' audit on modified static files
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
@@ -490,7 +493,7 @@ def test_zero_cap_warroom_ui_render_fallback_cmdk_and_xss(tmp_path, full_sample)
         capture_output=True, text=True, encoding="utf-8", timeout=60, check=True,
     )
     out = json.loads(proc.stdout)
-    assert out["version"] == "21.9.0"
+    assert out["version"] == "21.10.0"
 
     # Live feed-backed render
     live_html = out["liveHtml"]

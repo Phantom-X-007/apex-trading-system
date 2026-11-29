@@ -124,6 +124,9 @@ _FEEDS = {
     "ground_truth_desk": _Feed("apex.ground_truth.thermal_and_onchain.v1", "decision_ts_ms", _DAY,
                                critical=False, optional=True, allowed_keys=frozenset({"token"})),
     "weather_markets": _Feed("apex.weather_markets.i2.v1", "decision_ts_ms", _HOUR, critical=False, optional=True),
+    # Wave 27 Solana speed-stack / LaserStream relay telemetry (optional, viewer-safe, paper/shadow only)
+    "solana_speed_stack": _Feed("apex.solana_speed_stack.v1", "now_ms", 15 * _MINUTE, critical=False,
+                                hash_field="content_sha256", optional=True),
 }
 
 _ZERO_CAP_FEEDS: tuple[str, ...] = (
@@ -142,6 +145,29 @@ _MASTER_STRATEGY_FEEDS: tuple[str, ...] = (
     "ground_truth_desk",
     "weather_markets",
 )
+
+_SOLANA_SPEED_FEEDS: tuple[str, ...] = (
+    "solana_speed_stack",
+)
+
+# Solana speed-stack invariants and guards (Wave 27). The RSS guard is the relay's own memory budget;
+# MarginFi v2 flash loans are fee-free, so the Kamino premium is measured against exactly 0 bp.
+SOLANA_RSS_GUARD_MB = Decimal(500)
+SOLANA_MARGINFI_V2_FLASH_FEE_BPS = Decimal(0)
+_SOLANA_RUST_ENGINES: tuple[str, ...] = ("meme_shield", "jito_ev", "hl_alo", "solana_amm")
+_SOLANA_RUST_STATES = frozenset({"RUST_ACTIVE", "PYTHON_FALLBACK", "DISABLED", "PARITY_MISMATCH"})
+_SOLANA_BENCH_VERDICTS = frozenset({"GO", "NO_GO"})
+_SOLANA_MAX_BLOCKERS = 16
+# The relay snapshot is published to viewers, so anything that could name an endpoint, a key or a wallet is
+# refused outright (the whole feed becomes INVALID) rather than scrubbed and trusted.
+_SOLANA_BASE58 = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,}")
+_SOLANA_URL = re.compile(
+    r"(?i)[a-z][a-z0-9+.-]*://|\bwss?:|\bhttps?:|\bwww\.|"
+    r"\b[a-z0-9-]+\.(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool)\b|"
+    r"[?&;](?:api[-_]?key|token|secret|x-token)="
+)
+_SOLANA_BLOCKER = re.compile(r"[A-Za-z0-9_:-]{1,64}")
+_SOLANA_PRIVATE_KEY_PARTS = ("url", "endpoint", "wallet", "address", "pubkey", "keypair", "hostname")
 
 _DECIMAL_CANONICAL_FEEDS: frozenset[str] = frozenset({
     "liq_oracle_desk",
@@ -1745,6 +1771,131 @@ def _weather_markets(doc, flags, board, metrics, extra=None):
     return "OK"
 
 
+def _solana_scan_text(text: str) -> None:
+    if _PRIVATE_VALUE.search(text) or _ADDRESS.search(text) or _SOLANA_BASE58.search(text) or _SOLANA_URL.search(text):
+        raise _Rejected("forbidden_value")
+
+
+def _solana_reject_private(value, *, top: bool = True) -> None:
+    """Refuse any key or string that could carry an RPC URL, an API key or a wallet/signature."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if top and key == "content_sha256":
+                continue
+            normalized = re.sub(r"[^a-z0-9]", "", key.casefold())
+            if any(part in normalized for part in _SOLANA_PRIVATE_KEY_PARTS):
+                raise _Rejected("forbidden_key")
+            _solana_scan_text(key)
+            _solana_reject_private(item, top=False)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _solana_reject_private(item, top=False)
+    elif isinstance(value, str):
+        _solana_scan_text(value)
+
+
+def _solana_speed_stack(doc, flags, board, metrics, extra=None):
+    """Wave 27 Solana speed stack: LaserStream relay latency, benchmark gate, replay and Drift invariants.
+
+    Only explicitly selected numeric/enumerated fields reach the summary. Two invariants must hold at exactly
+    zero: ``golden_replay_mismatches`` (the Rust kernels disagree with the golden Python replay) and
+    ``drift_executed_count`` (a Drift order was executed rather than blocked). Either breach is CRIT and
+    raises a compound alert that floors the risk score at DEFCON 2.
+    """
+    _solana_reject_private(doc)
+    relay = _object(doc["relay"])
+    p50, p95, p99 = (_number(relay[key]) for key in ("p50_ms", "p95_ms", "p99_ms"))
+    if not Decimal(0) <= p50 <= p95 <= p99:
+        raise _Rejected("payload")
+    rss = _number(relay["peak_rss_mb"])
+    slope = _number(relay["queue_depth_slope"])
+    cache_hit = _number(relay["exact_quote_cache_hit_rate_pct"])
+    if rss < 0 or not Decimal(0) <= cache_hit <= _HUNDRED:
+        raise _Rejected("payload")
+
+    gate = _object(doc["thirty_min_benchmark_gate"])
+    verdict = gate["verdict"]
+    if type(verdict) is not str or verdict not in _SOLANA_BENCH_VERDICTS:
+        raise _Rejected("payload")
+    raw_blockers = _array(gate["blockers"])
+    if len(raw_blockers) > _SOLANA_MAX_BLOCKERS:
+        raise _Rejected("payload")
+    # Blockers are short snake_case identifiers (no dots, so no hostnames) and are never rewritten or redacted.
+    if not all(isinstance(item, str) and _SOLANA_BLOCKER.fullmatch(item) for item in raw_blockers):
+        raise _Rejected("payload")
+    blockers = list(raw_blockers)
+    if verdict == "GO" and blockers:
+        raise _Rejected("payload")
+
+    mismatches = _natural(doc["golden_replay_mismatches"])
+    kamino_fee = _number(doc["kamino_real_flash_fee_bps"])
+    sim_pass = _number(doc["unsigned_sim_pass_rate_pct"])
+    if kamino_fee < 0 or not Decimal(0) <= sim_pass <= _HUNDRED:
+        raise _Rejected("payload")
+    drift_blocked = _natural(doc["drift_blocked_count"])
+    drift_executed = _natural(doc["drift_executed_count"])
+
+    raw_rust = _object(doc["rust_hot_path_status"])
+    if set(raw_rust) != set(_SOLANA_RUST_ENGINES):
+        raise _Rejected("payload")
+    rust: dict[str, str] = {}
+    for engine in _SOLANA_RUST_ENGINES:
+        state = raw_rust[engine]
+        if type(state) is not str or state not in _SOLANA_RUST_STATES:
+            raise _Rejected("payload")
+        rust[engine] = state
+
+    rss_breached = rss > SOLANA_RSS_GUARD_MB
+    invariant_flags = []
+    if drift_executed > 0:
+        invariant_flags.append("SOLANA_DRIFT_EXECUTED")
+    if mismatches > 0:
+        invariant_flags.append("SOLANA_GOLDEN_REPLAY_MISMATCH")
+    warn_flags = []
+    if verdict == "NO_GO":
+        warn_flags.append("SOLANA_BENCH_NO_GO")
+    if rss_breached:
+        warn_flags.append("SOLANA_RSS_GUARD_BREACH")
+    if "PARITY_MISMATCH" in rust.values():
+        warn_flags.append("SOLANA_RUST_PARITY_MISMATCH")
+
+    metrics["solana_relay_p99_ms"] = _text(p99)
+    metrics["solana_peak_rss_mb"] = _text(rss)
+    metrics["solana_bench_gate"] = verdict
+    metrics["solana_golden_replay_mismatches"] = mismatches
+    metrics["solana_drift_blocked_count"] = drift_blocked
+    metrics["solana_drift_executed_count"] = drift_executed
+    if extra is not None:
+        extra["solana_speed_stack"] = {
+            "relay_p50_ms": _text(p50),
+            "relay_p95_ms": _text(p95),
+            "relay_p99_ms": _text(p99),
+            "peak_rss_mb": _text(rss),
+            "rss_guard_mb": _text(SOLANA_RSS_GUARD_MB),
+            "rss_guard_breached": rss_breached,
+            "queue_depth_slope": _text(slope),
+            "exact_quote_cache_hit_rate_pct": _text(cache_hit),
+            "thirty_min_benchmark_gate": verdict,
+            "benchmark_blockers": blockers,
+            "golden_replay_mismatches": mismatches,
+            "kamino_real_flash_fee_bps": _text(kamino_fee),
+            "marginfi_v2_flash_fee_bps": _text(SOLANA_MARGINFI_V2_FLASH_FEE_BPS),
+            "kamino_fee_premium_bps": _text(kamino_fee - SOLANA_MARGINFI_V2_FLASH_FEE_BPS),
+            "unsigned_sim_pass_rate_pct": _text(sim_pass),
+            "drift_blocked_count": drift_blocked,
+            "drift_executed_count": drift_executed,
+            "invariant_flags": sorted(invariant_flags),
+            "invariants_breached": bool(invariant_flags),
+            "rust_hot_path_status": rust,
+            "rust_engines_active": sum(1 for state in rust.values() if state == "RUST_ACTIVE"),
+        }
+    flags.update(invariant_flags)
+    flags.update(warn_flags)
+    if invariant_flags:
+        return "CRIT"
+    return "WARN" if warn_flags else "OK"
+
+
 _INSPECT = {
     "ops_sentinel": _ops, "telemetry_spine": _telemetry, "oev_oracle": _oracle, "multi_exec": _multi_exec,
     "vol_surface": _vol, "tca_report": _tca, "portfolio_risk": _portfolio, "onchain_flow": _onchain,
@@ -1761,6 +1912,7 @@ _INSPECT = {
     "usd_rate_map": _usd_rate_map, "meme_shield_desk": _meme_shield_desk,
     "liq_oracle_desk": _liq_oracle_desk, "ground_truth_desk": _ground_truth_desk,
     "weather_markets": _weather_markets,
+    "solana_speed_stack": _solana_speed_stack,
 }
 
 
@@ -2262,6 +2414,35 @@ def _build_master_desks_board(upstreams: dict, metrics: dict, extra: dict) -> di
     }
 
 
+def _build_solana_speed_board(upstreams: dict, extra: dict) -> dict:
+    row = upstreams["solana_speed_stack"]
+    snap = extra.get("solana_speed_stack")
+    base = {
+        "schema": "apex.solana_speed_stack_board.v1",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "status": row["status"],
+        "feed_backed": snap is not None,
+    }
+    if snap is not None:
+        return {**base, **snap}
+    return {
+        **base,
+        "relay_p50_ms": None, "relay_p95_ms": None, "relay_p99_ms": None,
+        "peak_rss_mb": None, "rss_guard_mb": _text(SOLANA_RSS_GUARD_MB), "rss_guard_breached": None,
+        "queue_depth_slope": None, "exact_quote_cache_hit_rate_pct": None,
+        "thirty_min_benchmark_gate": None, "benchmark_blockers": [],
+        "golden_replay_mismatches": None,
+        "kamino_real_flash_fee_bps": None,
+        "marginfi_v2_flash_fee_bps": _text(SOLANA_MARGINFI_V2_FLASH_FEE_BPS),
+        "kamino_fee_premium_bps": None,
+        "unsigned_sim_pass_rate_pct": None,
+        "drift_blocked_count": None, "drift_executed_count": None,
+        "invariant_flags": [], "invariants_breached": False,
+        "rust_hot_path_status": {}, "rust_engines_active": 0,
+    }
+
+
 def _read(name, feed, value, now_ms, flags, board, metrics, extra=None) -> dict:
     row = {"status": "INVALID", "sha12": None, "integrity": None, "age_ms": None}
     try:
@@ -2285,7 +2466,7 @@ def _read(name, feed, value, now_ms, flags, board, metrics, extra=None) -> dict:
             raise _Rejected("stale")
         local_flags, local_board, local_metrics, local_extra = set(), [], {}, {}
         inspector = _INSPECT[name]
-        if name in _ZERO_CAP_FEEDS or name in _MASTER_STRATEGY_FEEDS:
+        if name in _ZERO_CAP_FEEDS or name in _MASTER_STRATEGY_FEEDS or name in _SOLANA_SPEED_FEEDS:
             row["status"] = inspector(doc, local_flags, local_board, local_metrics, local_extra)
         else:
             row["status"] = inspector(doc, local_flags, local_board, local_metrics)
@@ -2362,6 +2543,8 @@ def _risk(upstreams, flags) -> tuple[Decimal, list[str]]:
         ("MARGIN_CASCADE_SQUEEZE_CONTAGION",
          bool(flags & {"MARGIN_EMERGENCY_DELEVERAGE", "MARGIN_ADL_TRIGGERED"}) and
          bool(flags & {"SHORT_SQUEEZE_IMMINENT", "LONG_CASCADE_RISK"})),
+        ("SOLANA_SPEED_STACK_INVARIANT_BREACH",
+         bool(flags & {"SOLANA_DRIFT_EXECUTED", "SOLANA_GOLDEN_REPLAY_MISMATCH"})),
     )
     alerts = [code for code, triggered in rules if triggered]
     # Coverage loss alone reaches severe. Reserve the emergency band for
@@ -2372,6 +2555,7 @@ def _risk(upstreams, flags) -> tuple[Decimal, list[str]]:
         "COUNTERPARTY_SOLVENCY_EVACUATION",
         "EXECUTION_SLA_COMPLIANCE_FREEZE",
         "MARGIN_CASCADE_SQUEEZE_CONTAGION",
+        "SOLANA_SPEED_STACK_INVARIANT_BREACH",
     }:
         score = max(score, Decimal(60))
     return min(_HUNDRED, score), alerts
@@ -2425,6 +2609,7 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         _crossing_opportunity(upstreams, metrics, board)
         zero_cap_warroom = _build_zero_capital_warroom(upstreams, extra)
         master_desks_board = _build_master_desks_board(upstreams, metrics, extra)
+        solana_speed_stack = _build_solana_speed_board(upstreams, extra)
         summary = {
             "schema": SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
             "now_ms": now_ms, "input_mode": input_mode, "defcon": defcon, "risk_score": _text(score),
@@ -2432,6 +2617,7 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
             "upstreams": upstreams, "metrics": metrics, "opportunities": _rank_board(board),
             "zero_capital_warroom": zero_cap_warroom,
             "master_desks_board": master_desks_board,
+            "solana_speed_stack": solana_speed_stack,
         }
     return {**summary, "snapshot_sha256": _digest(summary)}
 

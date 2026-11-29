@@ -4664,6 +4664,10 @@ function cmdItems() {
   out.push({ mnemonic: "WEATHER", label: "Prediction & Weather Desk (I2 NOAA/ECMWF Ensemble Pricer)", hint: "WEATHER · I2", go: "#/risk/limits", focusSel: '[data-md-desk="prediction_weather"]' });
   out.push({ mnemonic: "GROUND", label: "Ground-Truth Desk (G1–G3 AI Thermal & On-Chain Camera)", hint: "GROUND · G1–G3", go: "#/risk/limits", focusSel: '[data-md-desk="ground_truth"]' });
   out.push({ mnemonic: "SESSIONS", label: "Session Desk (S1–S3 HL xyz Overnight & Maker-Only hour_season)", hint: "SESSIONS · S1–S3", go: "#/risk/limits", focusSel: '[data-md-desk="session"]' });
+  // Wave 27 Solana speed-stack & LaserStream relay telemetry
+  out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
+  out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
+  out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
   out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
   out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
   out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });
