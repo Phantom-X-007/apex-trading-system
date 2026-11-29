@@ -86,6 +86,114 @@ export const VERIFIED_UNWIND_DEX_VENUES = Object.freeze(
 
 export const VERIFIED_FLASH_PROVIDERS = Object.freeze(new Set(["klend", "marginfi", "save"]));
 
+// -----------------------------------------------------------------------------
+// Kamino Lend (klend) reserve flash-loan fee accounting (Wave 27 PR 1)
+//
+// 0 bp is reserved STRICTLY for verified MarginFi V2 native flash loans. A Kamino flash loan always
+// pays the reserve's own `flashLoanFeeSf` (a u64 fixed-point fraction with 60 fractional bits, i.e.
+// fee_rate = flashLoanFeeSf / 2^60) plus, where a referrer applies, a `referralFeeBps` share of that
+// fee. Every division here is a CEILING (`mulDivUp`) so cost is never under-estimated.
+//
+// Conservative modelling choices (documented, deliberate):
+//   - referral fee is ADDED on top of the protocol fee (an upper bound; klend carves the referral
+//     share out of the borrow fee, so real cost <= this model, never above);
+//   - a non-zero fee is charged at least 1 raw unit (the klend minimum), 2 with a referral;
+//   - `flashLoanFeeSf === u64::MAX` is klend's "flash loans disabled" sentinel -> fail closed;
+//   - when the reserve fee has NOT been decoded, the assumed fee is KAMINO_ASSUMED_FLASH_FEE_BP and
+//     is NEVER 0. A decoded `flashLoanFeeSf` of exactly 0 is accepted as verified on-chain fact.
+// Decoding the raw reserve account bytes is the caller's job; this module takes the decoded values.
+// -----------------------------------------------------------------------------
+
+export const KAMINO_MAIN_MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
+export const KAMINO_FRACTION_BITS = 60n;
+export const KAMINO_FRACTION_ONE = 1n << KAMINO_FRACTION_BITS;
+export const KAMINO_U64_MAX = (1n << 64n) - 1n;
+export const KAMINO_FLASH_LOANS_DISABLED_SF = KAMINO_U64_MAX;
+/** Conservative stand-in used only when the reserve's flashLoanFeeSf has not been decoded. */
+export const KAMINO_ASSUMED_FLASH_FEE_BP = 1n;
+
+/** Converts a decoded `flashLoanFeeSf` to its exact basis-point CEILING (diagnostics only). */
+export function kaminoFlashFeeSfToBpCeil(flashLoanFeeSf) {
+  const sf = toStrictBigInt(flashLoanFeeSf, "flashLoanFeeSf", { min: 0n, max: KAMINO_U64_MAX });
+  return mulDivUp(sf, BPS, KAMINO_FRACTION_ONE);
+}
+
+/** Smallest `flashLoanFeeSf` whose rate is >= `bp` basis points (test / fixture helper). */
+export function kaminoFlashFeeSfFromBp(bp) {
+  const b = toStrictBigInt(bp, "bp", { min: 0n, max: BPS });
+  return mulDivUp(b, KAMINO_FRACTION_ONE, BPS);
+}
+
+/**
+ * Exact BigInt Kamino flash-loan fee in raw units of the borrowed asset.
+ *
+ * @param {object} p
+ * @param {bigint|number|string} p.amount           borrowed raw units (> 0)
+ * @param {bigint|number|string|null} [p.flashLoanFeeSf] decoded reserve fee (u64, 2^60 scale); null = not decoded
+ * @param {bigint|number|string} [p.referralFeeBps]     decoded referral share of the fee in bp (0..10000)
+ * @param {bigint|number|string} [p.assumedFeeBp]       fallback bp (1..500) used ONLY when flashLoanFeeSf is null
+ * @returns {{ok:true, protocolFee:bigint, referralFee:bigint, totalFee:bigint, effectiveFeeBpCeil:bigint,
+ *            source:string, flashLoanFeeSf:(bigint|null), referralFeeBps:bigint}
+ *          | {ok:false, reason:string, detail:string}}
+ */
+export function computeKaminoFlashFee({
+  amount,
+  flashLoanFeeSf = null,
+  referralFeeBps = 0n,
+  assumedFeeBp = KAMINO_ASSUMED_FLASH_FEE_BP,
+} = {}) {
+  let amt;
+  let referral;
+  let assumedBp;
+  let sf = null;
+  try {
+    amt = toStrictBigInt(amount, "amount", { min: 1n });
+    // The undecoded fallback can never be 0 bp: Kamino is not a 0 bp venue.
+    assumedBp = toStrictBigInt(assumedFeeBp, "assumedFeeBp", { min: 1n, max: 500n });
+    referral = toStrictBigInt(referralFeeBps ?? 0n, "referralFeeBps", { min: 0n, max: BPS });
+    if (flashLoanFeeSf !== null && flashLoanFeeSf !== undefined) {
+      sf = toStrictBigInt(flashLoanFeeSf, "flashLoanFeeSf", { min: 0n, max: KAMINO_U64_MAX });
+    }
+  } catch (err) {
+    return { ok: false, reason: "INVALID_KAMINO_FEE_INPUT", detail: errText(err, 160) };
+  }
+
+  let protocolFee;
+  let source;
+  if (sf === null) {
+    protocolFee = maxOne(mulDivUp(amt, assumedBp, BPS));
+    source = "ASSUMED_CONSERVATIVE_BP";
+  } else if (sf === KAMINO_FLASH_LOANS_DISABLED_SF) {
+    return {
+      ok: false,
+      reason: "KAMINO_FLASH_LOANS_DISABLED",
+      detail: "reserve flashLoanFeeSf is the u64::MAX disabled sentinel",
+    };
+  } else if (sf === 0n) {
+    protocolFee = 0n;
+    source = "DECODED_RESERVE_ZERO";
+  } else {
+    protocolFee = maxOne(mulDivUp(amt, sf, KAMINO_FRACTION_ONE));
+    source = "DECODED_RESERVE";
+  }
+  const referralFee = protocolFee === 0n || referral === 0n ? 0n : maxOne(mulDivUp(protocolFee, referral, BPS));
+  const totalFee = protocolFee + referralFee;
+  return {
+    ok: true,
+    protocolFee,
+    referralFee,
+    totalFee,
+    effectiveFeeBpCeil: mulDivUp(totalFee, BPS, amt),
+    source,
+    flashLoanFeeSf: sf,
+    referralFeeBps: referral,
+  };
+}
+
+function maxOne(v) {
+  return v < 1n ? 1n : v;
+}
+
 /**
  * Evaluates a single Solana lending liquidation candidate using exact BigInt arithmetic.
  * Fails closed on Drift venues, unverified protocols, stale slots, healthy obligations,
@@ -173,6 +281,7 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
   let liqBonusBp;
   let protocolFeeBp;
   let flashFeeBp;
+  let kaminoReserve = null;
   let swapFeeBp;
   let priceImpactBp;
   let slippageBufferBp;
@@ -207,11 +316,32 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
       "protocolLiqFeeBp",
       { min: 0n, max: BPS },
     );
+    // The default flash fee belongs to the FLASH provider, not to the protocol being liquidated
+    // (a MarginFi liquidation funded by a Kamino flash loan must not inherit MarginFi's 0 bp).
     flashFeeBp = toStrictBigInt(
-      obligation?.flashFeeBp ?? protoMeta.defaultFlashFeeBp,
+      obligation?.flashFeeBp ?? VERIFIED_LENDING_PROTOCOLS[flashProvider].defaultFlashFeeBp,
       "flashFeeBp",
       { min: 0n, max: 500n },
     );
+    if (flashProvider === "klend" && obligation?.kaminoReserve != null) {
+      const kr = obligation.kaminoReserve;
+      if (kr.lendingMarket != null && String(kr.lendingMarket) !== KAMINO_MAIN_MARKET) {
+        return reject(
+          "UNVERIFIED_KAMINO_MARKET",
+          `Kamino reserve market '${String(kr.lendingMarket).slice(0, 48)}' is not the verified Main Market`,
+        );
+      }
+      kaminoReserve = {
+        flashLoanFeeSf: toStrictBigInt(kr.flashLoanFeeSf, "kaminoReserve.flashLoanFeeSf", {
+          min: 0n,
+          max: KAMINO_U64_MAX,
+        }),
+        referralFeeBps: toStrictBigInt(kr.referralFeeBps ?? 0n, "kaminoReserve.referralFeeBps", {
+          min: 0n,
+          max: BPS,
+        }),
+      };
+    }
     swapFeeBp = toStrictBigInt(obligation?.swapFeeBp ?? 25n, "swapFeeBp", { min: 0n, max: 500n });
     priceImpactBp = toStrictBigInt(obligation?.priceImpactBp ?? 20n, "priceImpactBp", {
       min: 0n,
@@ -290,7 +420,28 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
   }
 
   const swapOutputUsdMicros = mulDivDown(swapInputUsdMicros, BPS - totalSwapFrictionBp, BPS);
-  const flashFeeUsdMicros = mulDivUp(repayUsdMicros, flashFeeBp, BPS);
+  let flashFeeUsdMicros;
+  let kaminoFlash = null;
+  if (flashProvider === "klend") {
+    if (kaminoReserve === null && flashFeeBp === 0n) {
+      return reject(
+        "KAMINO_ZERO_FLASH_FEE_UNVERIFIED",
+        "Kamino flash loans are never assumed 0 bp; supply the decoded reserve flashLoanFeeSf (0 bp is reserved for MarginFi V2)",
+      );
+    }
+    kaminoFlash = computeKaminoFlashFee({
+      amount: repayUsdMicros,
+      flashLoanFeeSf: kaminoReserve?.flashLoanFeeSf ?? null,
+      referralFeeBps: kaminoReserve?.referralFeeBps ?? 0n,
+      assumedFeeBp: flashFeeBp > 0n ? flashFeeBp : KAMINO_ASSUMED_FLASH_FEE_BP,
+    });
+    if (!kaminoFlash.ok) {
+      return reject(kaminoFlash.reason, kaminoFlash.detail, { slotLag: slotCheck.slotLag });
+    }
+    flashFeeUsdMicros = kaminoFlash.totalFee;
+  } else {
+    flashFeeUsdMicros = mulDivUp(repayUsdMicros, flashFeeBp, BPS);
+  }
   const flashRepayTotalUsdMicros = repayUsdMicros + flashFeeUsdMicros;
   const grossProfitUsdMicros = swapOutputUsdMicros - flashRepayTotalUsdMicros;
 
@@ -387,6 +538,8 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
     seizedCollateralUsdMicros,
     protocolCutUsdMicros,
     flashFeeUsdMicros,
+    flashFeeSource: kaminoFlash ? kaminoFlash.source : "PROVIDER_BP_PARAM",
+    kaminoFlash,
     swapOutputUsdMicros,
     grossProfitUsdMicros,
     grossProfitUsd: formatUsdMicros(grossProfitUsdMicros),

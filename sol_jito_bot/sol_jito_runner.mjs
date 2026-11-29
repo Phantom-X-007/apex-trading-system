@@ -8,6 +8,9 @@
  *     never signs, never calls `sendTransaction` / `sendBundle` (`broadcastsAttempted === 0`).
  *   - DRIFT STRICTLY BLOCKED: Kamino Lend (`klend`), MarginFi (`marginfi`), Save (`save`),
  *     Sanctum Infinity (`JitoSOL`/`mSOL`/`bSOL`/`INF`/`dSOL`) + Orca/Raydium/Meteora/Phoenix ONLY.
+ *   - OPT-IN `--live-catalog` (Wave 27 PR 1): read-only pool discovery + account hydration + 2-4 hop
+ *     route-graph pre-screen. Never combined with `--sample`; off by default so `--sample`, `--once`
+ *     and every existing test stay deterministic. Adds a `liveCatalog` block to the status only when on.
  *   - ATOMIC STATE: writes `state/paper/sol_jito_bot/keeper_status.json`,
  *     `state/paper/sol_jito_bot/keeper_status.sample.json` (in `--sample` mode), and rotated
  *     `state/paper/sol_jito_bot/events.jsonl`.
@@ -53,6 +56,12 @@ import {
   VERIFIED_CLMM_VENUES,
   scanLstClmmOpportunities,
 } from "./lst_clmm_scanner.mjs";
+import {
+  USDC_MINT,
+  WSOL_MINT,
+  createPoolDiscoveryFeeder,
+} from "./pool_discovery_feeder.mjs";
+import { RouteGraph } from "./route_graph.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -64,6 +73,7 @@ export const DEFAULT_PUBLIC_SOL_RPC_URL = "https://api.mainnet-beta.solana.com";
 export function parseCliArgs(argv = []) {
   let once = false;
   let useSample = false;
+  let liveCatalog = false;
   let pollMs = null;
   let stateDir = null;
 
@@ -71,6 +81,8 @@ export function parseCliArgs(argv = []) {
     const arg = String(argv[i]);
     if (arg === "--once") {
       once = true;
+    } else if (arg === "--live-catalog") {
+      liveCatalog = true;
     } else if (arg === "--sample") {
       useSample = true;
       once = true;
@@ -100,7 +112,12 @@ export function parseCliArgs(argv = []) {
     }
   }
 
-  return { once, useSample, pollMs, stateDir };
+  if (liveCatalog && useSample) {
+    throw new RangeError("--live-catalog cannot be combined with --sample (sample mode is offline)");
+  }
+
+  // `liveCatalog` is only present when requested so the default parse shape is unchanged.
+  return { once, useSample, pollMs, stateDir, ...(liveCatalog ? { liveCatalog: true } : {}) };
 }
 
 function parseOptionalBigIntEnv(env, key, fallback, bounds = {}) {
@@ -160,6 +177,7 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
     rpcUrls,
     jitoBlockEngineUrl,
     useSample: Boolean(overrides.useSample),
+    liveCatalog: Boolean(overrides.liveCatalog),
     maxLogBytes: parseOptionalPositiveIntEnv(env, "SOL_JITO_MAX_LOG_BYTES", 2 * 1024 * 1024, 1024),
     maxLogFiles: parseOptionalPositiveIntEnv(env, "SOL_JITO_MAX_LOG_FILES", 5, 1),
     breakerWindowS: parseOptionalPositiveIntEnv(env, "SOL_JITO_BREAKER_WINDOW_S", 3600, 10),
@@ -218,6 +236,86 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
   };
 }
 
+export const LIVE_CATALOG_GRAPH_BASES = Object.freeze([WSOL_MINT, USDC_MINT]);
+/**
+ * Live-data ceiling on a cycle's fee-adjusted SPOT edge (10%, in route_graph SCORE_SCALE = 1e12). A real
+ * read-only run showed 199 of 569 quotable cycles above 10% on thin / stale catalog prices; anything above
+ * the ceiling is treated as bad data (IMPLAUSIBLE), consistent with "high Sharpe is a bug until proven".
+ */
+export const LIVE_CATALOG_MAX_PLAUSIBLE_SCORE = 100_000_000_000n;
+
+/**
+ * Wave 27 PR 1 read-only stage: discovery feeder -> on-chain hydration -> 2-4 hop route graph
+ * pre-screen. Pure reporting: it never plans, signs or sends anything.
+ */
+export async function runLiveCatalogStage({
+  feeder,
+  rpc,
+  headSlot,
+  graphBases = LIVE_CATALOG_GRAPH_BASES,
+  maxPlausibleScoreScaled = LIVE_CATALOG_MAX_PLAUSIBLE_SCORE,
+  force = false,
+} = {}) {
+  const refreshed = await feeder.refresh({
+    headSlot,
+    getHeadSlot: () => rpc.getSlot("confirmed"),
+    force,
+  });
+  const venues = {};
+  const unpricedByVenue = {};
+  for (const p of refreshed.pools) {
+    venues[p.venue] = (venues[p.venue] ?? 0) + 1;
+    if (!p.priced) unpricedByVenue[p.venue] = (unpricedByVenue[p.venue] ?? 0) + 1;
+  }
+  // Fail closed: pools without a verifiable price never enter route enumeration (they would also crowd
+  // priced routes out of the per-first-mint caps, since their TVL sorts first).
+  const pricedPools = refreshed.pools.filter((p) => p.priced);
+  const graphs = {};
+  const topCandidates = [];
+  for (const base of graphBases) {
+    const graph = new RouteGraph(pricedPools, {
+      baseMint: base,
+      mintTransferFeePpm: refreshed.mintTransferFeePpm,
+      maxPlausibleScoreScaled,
+    });
+    graphs[base] = graph.summary();
+    for (const route of graph.quotable(5)) {
+      topCandidates.push({
+        baseMint: base,
+        routeId: route.id,
+        hopCount: route.hopCount,
+        scoreScaled: route.scoreScaled,
+      });
+    }
+  }
+  return {
+    enabled: true,
+    ok: refreshed.ok,
+    readOnly: true,
+    wallClockTtlUsed: false,
+    headSlot: refreshed.headSlot,
+    catalogSlot: refreshed.catalogSlot,
+    catalogRefetched: refreshed.catalogRefetched,
+    sources: refreshed.sources,
+    verifiedPoolCount: refreshed.pools.length,
+    verifiedPoolsByVenue: venues,
+    pricedPoolCount: pricedPools.length,
+    unpricedPoolsByVenue: unpricedByVenue,
+    rejections: {
+      counts: refreshed.rejections.counts,
+      samples: refreshed.rejections.samples.slice(0, 10),
+    },
+    hydration: refreshed.hydration,
+    graphs,
+    // Coarse catalog-price screen output, ordered best-first. NOT an executable edge: no depth, impact,
+    // tick-liquidity or on-chain state has been quoted yet.
+    topCandidates: topCandidates.slice(0, 10),
+    notice: "prescreen-only: catalog spot prices; no depth/impact/on-chain quote; not executable",
+    maxPlausibleScoreScaled,
+    error: refreshed.error,
+  };
+}
+
 /**
  * Executes a single strictly disarmed, read-only Solana Jito scan cycle.
  */
@@ -228,6 +326,8 @@ export async function runScanOnce({
   rpcClient = null,
   obligations = null,
   lstOpportunities = null,
+  catalogFeeder = null,
+  fetchImpl = globalThis.fetch,
   nowFn = () => Date.now(),
 } = {}) {
   // 1. Hard fail-closed disarmed guard BEFORE any I/O
@@ -283,6 +383,34 @@ export async function runScanOnce({
       p75MicroLamportsPerCu: 25_000n,
       syntheticSample: true,
     };
+  }
+
+  // 2b. Opt-in read-only live catalog (never in --sample; advisory: never fails the main scan)
+  let liveCatalog = null;
+  if (cfg.liveCatalog && !cfg.useSample) {
+    if (!breakerStatus.ok || rpcError || !rpcHead || !activeRpc) {
+      liveCatalog = {
+        enabled: true,
+        ok: false,
+        skipped: breakerStatus.ok ? "NO_RPC_HEAD" : "BREAKER_HALTED",
+      };
+    } else {
+      try {
+        const feeder =
+          catalogFeeder ||
+          createPoolDiscoveryFeeder({
+            rpc: activeRpc,
+            fetchImpl,
+            env,
+            solPriceUsdMicros: cfg.jitoConfig.solPriceUsdMicros,
+          });
+        liveCatalog = await runLiveCatalogStage({ feeder, rpc: activeRpc, headSlot: rpcHead.slot });
+      } catch (err) {
+        // Advisory stage: report, but never let a flaky catalog feed trip the breaker that guards the
+        // lending / LST engines (chain-head failures above are what feed the breaker).
+        liveCatalog = { enabled: true, ok: false, error: errText(err, 200) };
+      }
+    }
   }
 
   // 3. Build scan context
@@ -408,6 +536,7 @@ export async function runScanOnce({
     aggregateExecutableNetProfitSol: formatLamportsAsSol(totalExecutableNetLamports),
     dryRunGuardDecisionsCount: guardDecisions.length,
     broadcastsAttempted: 0,
+    ...(liveCatalog ? { liveCatalog } : {}),
   };
 
   atomicWriteJson(cfg.statusPath, statusPayload, 2);
@@ -431,6 +560,12 @@ export async function runScanOnce({
       aggregateNetProfitLamports: totalExecutableNetLamports.toString(),
       revertTipBurnLamports: "0",
       broadcastsAttempted: 0,
+      ...(liveCatalog
+        ? {
+            liveCatalogOk: Boolean(liveCatalog.ok),
+            liveCatalogVerifiedPools: liveCatalog.verifiedPoolCount ?? 0,
+          }
+        : {}),
     },
     { maxBytes: cfg.maxLogBytes, maxFiles: cfg.maxLogFiles },
   );
@@ -458,6 +593,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       pollMs: cli.pollMs,
       stateDir: cli.stateDir,
       useSample: cli.useSample,
+      liveCatalog: Boolean(cli.liveCatalog),
     });
   } catch (err) {
     const code = err instanceof LiveArmViolationError ? 2 : 1;
@@ -474,15 +610,39 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     maxConsecutiveFailures: cfg.maxConsecutiveFailures,
   });
 
+  // The live catalog keeps ONE read-only RPC client + feeder across loop iterations so the slot-keyed
+  // static snapshot cache survives (no per-poll re-hydration of mints / pool owners).
+  let sharedRpc = null;
+  let sharedFeeder = null;
+  if (cfg.liveCatalog) {
+    try {
+      sharedRpc = createSolanaReadOnlyRpcClient({
+        rpcUrls: cfg.rpcUrls,
+        timeoutMs: cfg.rpcTimeoutMs,
+        env,
+      });
+      sharedFeeder = createPoolDiscoveryFeeder({
+        rpc: sharedRpc,
+        env,
+        solPriceUsdMicros: cfg.jitoConfig.solPriceUsdMicros,
+      });
+    } catch (err) {
+      process.stderr.write(`[sol_jito_runner] FATAL: ${errText(err, 240)}\n`);
+      process.exitCode = 1;
+      return { ok: false, exitCode: 1, error: errText(err, 240) };
+    }
+  }
+  const scanArgs = { env, config: cfg, breaker, rpcClient: sharedRpc, catalogFeeder: sharedFeeder };
+
   if (cli.once) {
-    const res = await runScanOnce({ env, config: cfg, breaker });
+    const res = await runScanOnce(scanArgs);
     process.stdout.write(`${redactUrl(serializeJsonSafe(res.status, 0))}\n`);
     return { ok: true, exitCode: 0, status: res.status };
   }
 
   const loop = createCoalescedLoop(
     async () => {
-      await runScanOnce({ env, config: cfg, breaker });
+      await runScanOnce(scanArgs);
     },
     {
       onError: (err) => {
