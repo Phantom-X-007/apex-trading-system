@@ -1,0 +1,2192 @@
+#!/usr/bin/env node
+/**
+ * APEX Wave 27 — PR 5: Dedicated Read-Only Solana LaserStream / Yellowstone Decoding Relay
+ * (Pure Lane A, `deploy/`, zero external npm dependencies, pure Node 22 ESM, zero ts-node overhead).
+ *
+ * Architectural goals:
+ *   1. Single shared account-state cache (`SharedAccountStateCache`) eliminating 3x worker duplication:
+ *      - Computes and caches `dataSha256` ONCE on write (never re-hashing unchanged buffers on read or
+ *        slot-only metadata refreshes).
+ *      - Assigns compact globally monotonic `versionId` (`BigInt`) per accepted account update plus
+ *        `contentVersionId` (`BigInt`) per content/owner mutation.
+ *      - Strictly enforces monotonic slot ordering per account (never regresses an account to an older slot).
+ *      - Tracks chain slot-liveness heartbeat (`checkSlotLiveness`) separately from host wall-clock receipt time.
+ *   2. Fail-closed safety & zero-trust invariants:
+ *      - Strictly disarmed read-only (`LIVE_BROADCAST_CAPABLE = false`; refuses any non-"0" arming flag).
+ *      - Strictly drops Drift (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH` / `drift*`) fail-closed.
+ *      - Strict secret redaction on all URLs, gRPC `x-token`/API keys, Bearer tokens, keypairs, and hex/base58 keys.
+ *      - Fail-closed `GLOBAL_HALT` shutdown (`<root>/state/paper/GLOBAL_HALT` and optional local `HALT`).
+ *   3. Dual-bot fan-out from one decoded stream:
+ *      - `sol_jito_bot/`: ordered decoded CLMM/DLMM/CLOB/LST/lending account deltas + shared snapshot reads.
+ *      - `meme_jito_bot/`: exact schema-compatible `feed.jsonl` frames via atomic append + fsync.
+ *   4. Bounded queue coalescing/backpressure metrics and injectable transport so live LaserStream /
+ *      Yellowstone streaming and deterministic offline replays share the exact same hot path.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  atomicWriteFileSync,
+  probeFile,
+  redactUrl as fleetRedactUrl,
+  scrubDeep as fleetScrubDeep,
+  scrubSecrets as fleetScrubSecrets,
+} from "./fleet_supervisor.mjs";
+import {
+  BlockedProtocolError,
+  DEFAULT_MAX_SLOT_LAG,
+  DRIFT_PROGRAM_ID,
+  LIVE_BROADCAST_CAPABLE,
+  LiveArmViolationError,
+  ReadOnlyRpcError,
+  assertReadOnlyRpcMethod,
+  enforceDisarmedMode,
+  isBlockedProtocol,
+  redactUrl as solRedactUrl,
+  serializeJsonSafe,
+  toStrictBigInt,
+} from "../sol_jito_bot/sol_rpc_safety.mjs";
+import {
+  assertDisarmed as assertMemeDisarmed,
+  availableBy,
+  counter,
+  jsonExact,
+  normalizeEventFrame,
+  parseFeedJson,
+  scrubSecrets as memeScrubSecrets,
+  stamp,
+  stampOrder,
+} from "../meme_jito_bot/meme_rpc_jito.mjs";
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_ROOT = path.resolve(MODULE_DIR, "..");
+
+export const RELAY_VERSION = "w27pr5.1";
+export const RELAY_SCHEMA = "apex.solana_laserstream_relay.v1";
+export const RELAY_STATUS_SCHEMA = "apex.solana_laserstream_relay.status.v1";
+export const SOL_DELTA_SCHEMA = "apex.sol_jito.account_delta.v1";
+export const RELAY_ARM_ENV = "SOL_RELAY_LIVE_ARMED";
+export const SYSVAR_CLOCK_PUBKEY = "SysvarC1ock11111111111111111111111111111111";
+
+export const EXIT = Object.freeze({ OK: 0, FAILED: 1, USAGE: 2, GLOBAL_HALT: 3 });
+
+export {
+  BlockedProtocolError,
+  DRIFT_PROGRAM_ID,
+  LIVE_BROADCAST_CAPABLE,
+  LiveArmViolationError,
+  ReadOnlyRpcError,
+  assertReadOnlyRpcMethod,
+  isBlockedProtocol,
+};
+
+// ------------------------------------------------------------------------------------------------------------------
+// Verified Solana Program Registry (Drift explicitly excluded fail-closed)
+// ------------------------------------------------------------------------------------------------------------------
+export const VERIFIED_SOLANA_PROGRAMS = Object.freeze({
+  whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc: Object.freeze({
+    venue: "orca_whirlpool",
+    category: "clmm",
+    target: "sol_jito_bot",
+  }),
+  CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK: Object.freeze({
+    venue: "raydium_clmm",
+    category: "clmm",
+    target: "sol_jito_bot",
+  }),
+  LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo: Object.freeze({
+    venue: "meteora_dlmm",
+    category: "dlmm",
+    target: "sol_jito_bot",
+  }),
+  PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY: Object.freeze({
+    venue: "phoenix",
+    category: "clob",
+    target: "sol_jito_bot",
+  }),
+  "5ocnV1qiCgaQR8Jb8xWnVbApfaygJ8tNoZfgPwsgx9kx": Object.freeze({
+    venue: "sanctum_infinity",
+    category: "lst",
+    target: "sol_jito_bot",
+  }),
+  KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD: Object.freeze({
+    venue: "klend",
+    category: "lending",
+    target: "sol_jito_bot",
+  }),
+  MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA: Object.freeze({
+    venue: "marginfi",
+    category: "lending",
+    target: "sol_jito_bot",
+  }),
+  So1endDq2YkqhipRh3WViPa8hdiSpxWy6z3Z6tMCpAo: Object.freeze({
+    venue: "save",
+    category: "lending",
+    target: "sol_jito_bot",
+  }),
+  "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P": Object.freeze({
+    venue: "pump.fun",
+    category: "meme_launch",
+    target: "meme_jito_bot",
+  }),
+  pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA: Object.freeze({
+    venue: "pumpswap",
+    category: "meme_amm",
+    target: "meme_jito_bot",
+  }),
+  LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj: Object.freeze({
+    venue: "letsbonk",
+    category: "meme_launch",
+    target: "meme_jito_bot",
+  }),
+  [SYSVAR_CLOCK_PUBKEY]: Object.freeze({
+    venue: "sysvar_clock",
+    category: "clock",
+    target: "shared",
+  }),
+});
+
+export const SUPPORTED_STREAM_PROVIDERS = Object.freeze(
+  new Set(["helius-laserstream", "yellowstone", "relay"]),
+);
+
+// ------------------------------------------------------------------------------------------------------------------
+// Disarmed Read-Only Enforcement
+// ------------------------------------------------------------------------------------------------------------------
+export function enforceRelayDisarmed(env = process.env) {
+  enforceDisarmedMode(env);
+  try {
+    assertMemeDisarmed(env);
+  } catch (err) {
+    throw new LiveArmViolationError(redactRelaySecrets(err?.message ?? "MEME_JITO_LIVE_ARMED must be 0"));
+  }
+  const raw = env?.[RELAY_ARM_ENV];
+  if (raw !== undefined && raw !== "0") {
+    throw new LiveArmViolationError(
+      `${RELAY_ARM_ENV} must be "0" in read-only relay mode (fail-closed before transport/I/O)`,
+    );
+  }
+  return Object.freeze({
+    armed: false,
+    mode: "DISARMED_READ_ONLY_RELAY",
+    liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+  });
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Strict Secret & Credential Redaction (Never Throws)
+// ------------------------------------------------------------------------------------------------------------------
+const GRPC_KV_SECRET_RE =
+  /(\b(?:x[-_]?token|grpc[-_]?token|laserstream[-_]?(?:api[-_]?)?key|yellowstone[-_]?token|helius[-_]?(?:api[-_]?)?key|api[-_]?key|apikey|authorization|x[-_]?jito[-_]?auth|jito[-_]?uuid|access[-_]?token|secret|password|passphrase|private[-_]?key|mnemonic|seed[-_]?phrase)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|\[[^\]]*\]|[^\s&#,;}\]]+)/gi;
+const BEARER_AUTH_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const BASIC_AUTH_RE = /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi;
+const BASE58_SECRET_RE = /(?<![A-Za-z0-9])[1-9A-HJ-NP-Za-km-z]{64,}(?![A-Za-z0-9])/g;
+const BARE_HEX64_RE = /(?<![A-Za-z0-9])[0-9a-fA-F]{64,}(?![A-Za-z0-9])/g;
+const KEYPAIR_ARRAY_RE = /\[\s*(?:\d{1,3}\s*,\s*){31,63}\d{1,3}\s*\]/g;
+const SENSITIVE_KEY_RE =
+  /(secret|token|x[-_]?token|password|passphrase|private[-_]?key|api[-_]?key|authorization|mnemonic|seed[-_]?phrase|credential|keypair|jito[-_]?auth|laserstream[-_]?key)/i;
+const SAFE_HASH_KEY_RE = /^(?:dataSha256|snapshotSha256|sha256|hash|digest|engineSha256)$/i;
+
+/** Scrubs URLs (http/ws/grpc), x-token/API keys, Bearer/Basic headers, hex/base58 keys & keypair arrays. */
+export function redactRelaySecrets(input) {
+  try {
+    if (input == null) return "";
+    let s;
+    if (typeof input === "string") {
+      s = input;
+    } else if (
+      typeof input === "object" &&
+      (typeof input.shortMessage === "string" || typeof input.message === "string")
+    ) {
+      s = input.shortMessage || input.message;
+    } else {
+      s = String(input);
+    }
+    // Scrub multi-token auth schemes BEFORE generic key=value redactors can eat only the scheme word.
+    s = s
+      .replace(BEARER_AUTH_RE, "Bearer [REDACTED]")
+      .replace(BASIC_AUTH_RE, "Basic [REDACTED]");
+    s = fleetScrubSecrets(s);
+    s = solRedactUrl(s);
+    s = memeScrubSecrets(s);
+    s = s
+      .replace(GRPC_KV_SECRET_RE, "$1[REDACTED]")
+      .replace(KEYPAIR_ARRAY_RE, "[REDACTED_KEYPAIR]")
+      .replace(BASE58_SECRET_RE, "[REDACTED_BASE58]")
+      .replace(BARE_HEX64_RE, "[REDACTED_HEX64]");
+    return s;
+  } catch {
+    return "[unprintable]";
+  }
+}
+
+export function redactEndpoint(url) {
+  if (url == null || url === "") return null;
+  return fleetRedactUrl(String(url));
+}
+
+export function safeRelayError(err, maxLen = 220) {
+  return redactRelaySecrets(err).slice(0, Math.max(0, Math.trunc(maxLen)));
+}
+
+/** Deep JSON-safe secret scrubber that preserves SHA-256 content hashes under explicitly safe hash keys. */
+export function scrubRelayDeep(value, depth = 0) {
+  if (depth > 8) return "[TRUNCATED]";
+  if (value === null || value === undefined) return null;
+  switch (typeof value) {
+    case "string":
+      return redactRelaySecrets(value);
+    case "number":
+      return Number.isFinite(value) ? value : null;
+    case "boolean":
+      return value;
+    case "bigint":
+      return value.toString();
+    case "object": {
+      if (value instanceof Error) return safeRelayError(value, 240);
+      if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+      if (Buffer.isBuffer(value) || value instanceof Uint8Array) return `[Buffer:${value.byteLength}]`;
+      if (Array.isArray(value)) return value.slice(0, 250).map((v) => scrubRelayDeep(v, depth + 1));
+      const out = {};
+      for (const [k, v] of Object.entries(value).slice(0, 250)) {
+        if (SENSITIVE_KEY_RE.test(k) && v !== null && v !== undefined) {
+          out[k] = "[REDACTED]";
+        } else if (SAFE_HASH_KEY_RE.test(k) && typeof v === "string" && /^[0-9a-f]{64}$/i.test(v)) {
+          out[k] = v.toLowerCase();
+        } else {
+          out[k] = scrubRelayDeep(v, depth + 1);
+        }
+      }
+      return out;
+    }
+    default:
+      return null;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Fail-Closed Drift Exclusion Guard
+// ------------------------------------------------------------------------------------------------------------------
+export function inspectDriftBlock(candidate) {
+  if (!candidate || typeof candidate !== "object") return { blocked: false, field: null, value: null };
+  const checks = [
+    ["address", candidate.address],
+    ["pubkey", candidate.pubkey],
+    ["owner", candidate.owner],
+    ["programId", candidate.programId],
+    ["protocol", candidate.protocol],
+    ["venue", candidate.venue],
+    ["flashProvider", candidate.flashProvider],
+    ["swapVenue", candidate.swapVenue],
+    ["dexVenue", candidate.dexVenue],
+    ["sanctumVenue", candidate.sanctumVenue],
+    ["decoded.protocol", candidate.decoded?.protocol],
+    ["decoded.programId", candidate.decoded?.programId],
+    ["decoded.venue", candidate.decoded?.venue],
+    ["decoded.flashProvider", candidate.decoded?.flashProvider],
+    ["decoded.swapVenue", candidate.decoded?.swapVenue],
+    ["launch.venue", candidate.launch?.venue],
+    ["launch.asset", candidate.launch?.asset],
+    ["launch.deployer", candidate.launch?.deployer],
+  ];
+  for (const [field, val] of checks) {
+    if (val !== undefined && val !== null && isBlockedProtocol(val)) {
+      return { blocked: true, field, value: redactRelaySecrets(String(val)).slice(0, 64) };
+    }
+  }
+  return { blocked: false, field: null, value: null };
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Pure Node 22 Binary & Structured Solana Account Decoders (Zero External Deps)
+// ------------------------------------------------------------------------------------------------------------------
+function readUint128LE(buf, offset) {
+  const lo = buf.readBigUInt64LE(offset);
+  const hi = buf.readBigUInt64LE(offset + 8);
+  return (hi << 64n) | lo;
+}
+
+export function normalizeAccountBuffer(data) {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof Uint8Array) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (typeof data === "string") return Buffer.from(data, "base64");
+  if (Array.isArray(data)) return Buffer.from(data);
+  throw new TypeError("Account data must be a Buffer, Uint8Array, byte array, or base64 string");
+}
+
+function defaultSha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+/**
+ * Decodes known Solana program account bytes into canonical read-only structures.
+ * Fails closed on Drift program/account identifiers. Never throws uncaught exceptions.
+ */
+export function decodeSolanaAccount({ address, owner, data, decodedHint = null, customDecoders = null }) {
+  const drift = inspectDriftBlock({ address, owner, decoded: decodedHint });
+  if (drift.blocked) {
+    throw new BlockedProtocolError(drift.value, drift.field);
+  }
+  const meta = VERIFIED_SOLANA_PROGRAMS[owner] || VERIFIED_SOLANA_PROGRAMS[address] || {
+    venue: "unknown",
+    category: "unknown",
+    target: "sol_jito_bot",
+  };
+  const buf = normalizeAccountBuffer(data);
+
+  try {
+    if (customDecoders && typeof customDecoders.get === "function" && customDecoders.has(owner)) {
+      const fn = customDecoders.get(owner);
+      const custom = fn({ address, owner, data: buf, meta, decodedHint });
+      return { venue: meta.venue, category: meta.category, target: meta.target, decoded: custom, decodeError: null };
+    }
+
+    if (address === SYSVAR_CLOCK_PUBKEY || meta.venue === "sysvar_clock") {
+      if (buf.byteLength >= 40) {
+        return {
+          venue: "sysvar_clock",
+          category: "clock",
+          target: "shared",
+          decoded: Object.freeze({
+            kind: "sysvar_clock",
+            slot: buf.readBigUInt64LE(0),
+            epochStartTimestamp: buf.readBigInt64LE(8),
+            epoch: buf.readBigUInt64LE(16),
+            leaderScheduleEpoch: buf.readBigUInt64LE(24),
+            unixTimestamp: buf.readBigInt64LE(32),
+          }),
+          decodeError: null,
+        };
+      }
+    }
+
+    if (meta.venue === "orca_whirlpool" && buf.byteLength >= 85) {
+      const tickSpacing = buf.readUInt16LE(41);
+      const feeRatePpm = buf.readUInt16LE(45);
+      const protocolFeeRate = buf.readUInt16LE(47);
+      const liquidity = readUint128LE(buf, 49);
+      const sqrtPriceX64 = readUint128LE(buf, 65);
+      const tickCurrentIndex = buf.readInt32LE(81);
+      return {
+        venue: meta.venue,
+        category: meta.category,
+        target: meta.target,
+        decoded: Object.freeze({
+          kind: "orca_whirlpool",
+          tickSpacing,
+          feeRatePpm,
+          protocolFeeRate,
+          liquidity,
+          sqrtPriceX64,
+          tickCurrentIndex,
+          ...(decodedHint && typeof decodedHint === "object" ? decodedHint : {}),
+        }),
+        decodeError: null,
+      };
+    }
+
+    if (meta.venue === "raydium_clmm" && buf.byteLength >= 273) {
+      const mintDecimals0 = buf.readUInt8(233);
+      const mintDecimals1 = buf.readUInt8(234);
+      const tickSpacing = buf.readUInt16LE(235);
+      const liquidity = readUint128LE(buf, 237);
+      const sqrtPriceX64 = readUint128LE(buf, 253);
+      const tickCurrent = buf.readInt32LE(269);
+      return {
+        venue: meta.venue,
+        category: meta.category,
+        target: meta.target,
+        decoded: Object.freeze({
+          kind: "raydium_clmm",
+          mintDecimals0,
+          mintDecimals1,
+          tickSpacing,
+          liquidity,
+          sqrtPriceX64,
+          tickCurrent,
+          ...(decodedHint && typeof decodedHint === "object" ? decodedHint : {}),
+        }),
+        decodeError: null,
+      };
+    }
+
+    if (meta.venue === "meteora_dlmm" && buf.byteLength >= 82) {
+      const baseFactor = buf.readUInt16LE(8);
+      const volatilityAccumulator = buf.readUInt32LE(40);
+      const activeId = buf.readInt32LE(76);
+      const binStep = buf.readUInt16LE(80);
+      return {
+        venue: meta.venue,
+        category: meta.category,
+        target: meta.target,
+        decoded: Object.freeze({
+          kind: "meteora_dlmm",
+          baseFactor,
+          volatilityAccumulator,
+          activeId,
+          binStep,
+          ...(decodedHint && typeof decodedHint === "object" ? decodedHint : {}),
+        }),
+        decodeError: null,
+      };
+    }
+
+    if (decodedHint && typeof decodedHint === "object") {
+      return {
+        venue: meta.venue,
+        category: meta.category,
+        target: meta.target,
+        decoded: Object.freeze({ kind: meta.venue, ...decodedHint }),
+        decodeError: null,
+      };
+    }
+
+    return {
+      venue: meta.venue,
+      category: meta.category,
+      target: meta.target,
+      decoded: Object.freeze({ kind: meta.venue, rawBytes: buf.byteLength }),
+      decodeError: null,
+    };
+  } catch (err) {
+    return {
+      venue: meta.venue,
+      category: meta.category,
+      target: meta.target,
+      decoded: null,
+      decodeError: safeRelayError(err, 180),
+    };
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Standalone Slot-Liveness Heartbeat Evaluator (Separated from Wall-Clock Receipt Time)
+// ------------------------------------------------------------------------------------------------------------------
+/**
+ * Evaluates chain slot-liveness strictly separate from host wall-clock receipt time:
+ *   - `wallReceiptAgeMs = nowMs - lastReceiptAtMs` (whether transport bytes are arriving)
+ *   - `slotAdvanceAgeMs = nowMs - lastSlotAdvanceAtMs` (whether on-chain slot actually progressed)
+ * A live transport emitting heartbeats/frames at a frozen slot will have small `wallReceiptAgeMs`
+ * yet fail closed with `SLOT_STALLED` once `slotAdvanceAgeMs > maxSlotSilenceMs`.
+ */
+export function checkSlotLiveness(
+  state,
+  {
+    nowMs = Date.now(),
+    referenceSlot = null,
+    maxSlotLag = DEFAULT_MAX_SLOT_LAG,
+    maxSlotSilenceMs = 15_000,
+    maxWallSilenceMs = 15_000,
+    futureToleranceMs = 5_000,
+    account = null,
+    clockMaxAgeMs = 2_500,
+    requireAccountWithinSlotLag = false,
+  } = {},
+) {
+  const base = {
+    clockSeparated: true,
+    headSlot: state?.headSlot ?? null,
+    referenceSlot: null,
+    slotLag: null,
+    slotAdvanceAgeMs: null,
+    wallReceiptAgeMs: null,
+    streamAlive: false,
+    slotAdvancing: false,
+  };
+
+  if (
+    !state ||
+    state.headSlot === null ||
+    state.headSlot === undefined ||
+    !Number.isFinite(state.lastSlotAdvanceAtMs) ||
+    !Number.isFinite(state.lastReceiptAtMs)
+  ) {
+    return { ok: false, reason: "NO_SLOT_OBSERVED", detail: "No chain slot observed yet", ...base };
+  }
+
+  let headSlot;
+  let maxLag;
+  let refSlot = null;
+  try {
+    headSlot = toStrictBigInt(state.headSlot, "headSlot", { min: 1n });
+    maxLag = toStrictBigInt(maxSlotLag, "maxSlotLag", { min: 0n });
+    if (referenceSlot !== null && referenceSlot !== undefined) {
+      refSlot = toStrictBigInt(referenceSlot, "referenceSlot", { min: 1n });
+    }
+  } catch (err) {
+    return { ok: false, reason: "INVALID_SLOT_INPUT", detail: safeRelayError(err, 160), ...base };
+  }
+
+  if (!Number.isFinite(nowMs)) {
+    return { ok: false, reason: "INVALID_CLOCK", detail: "nowMs must be finite", ...base, headSlot };
+  }
+
+  const rawWallAge = nowMs - state.lastReceiptAtMs;
+  const rawSlotAge = nowMs - state.lastSlotAdvanceAtMs;
+  const wallReceiptAgeMs = Math.max(0, rawWallAge);
+  const slotAdvanceAgeMs = Math.max(0, rawSlotAge);
+
+  if (rawWallAge < -futureToleranceMs || rawSlotAge < -futureToleranceMs) {
+    return {
+      ok: false,
+      reason: "FUTURE_CLOCK_SKEW",
+      detail: `Local wall clock regressed (wallAge=${rawWallAge}ms, slotAge=${rawSlotAge}ms)`,
+      ...base,
+      headSlot,
+      referenceSlot: refSlot,
+      wallReceiptAgeMs: rawWallAge,
+      slotAdvanceAgeMs: rawSlotAge,
+    };
+  }
+
+  const streamAlive = wallReceiptAgeMs <= maxWallSilenceMs;
+  const slotAdvancing = slotAdvanceAgeMs <= maxSlotSilenceMs;
+
+  if (!streamAlive) {
+    return {
+      ok: false,
+      reason: "STREAM_SILENT",
+      detail: `No stream message received for ${wallReceiptAgeMs}ms (limit ${maxWallSilenceMs}ms)`,
+      ...base,
+      headSlot,
+      referenceSlot: refSlot,
+      wallReceiptAgeMs,
+      slotAdvanceAgeMs,
+      streamAlive: false,
+      slotAdvancing,
+    };
+  }
+
+  if (!slotAdvancing) {
+    return {
+      ok: false,
+      reason: "SLOT_STALLED",
+      detail: `Chain headSlot ${headSlot} has not advanced for ${slotAdvanceAgeMs}ms despite receipt ${wallReceiptAgeMs}ms ago`,
+      ...base,
+      headSlot,
+      referenceSlot: refSlot,
+      wallReceiptAgeMs,
+      slotAdvanceAgeMs,
+      streamAlive: true,
+      slotAdvancing: false,
+    };
+  }
+
+  let slotLag = 0n;
+  if (refSlot !== null) {
+    if (headSlot > refSlot) {
+      return {
+        ok: false,
+        reason: "FUTURE_SLOT_SKEW",
+        detail: `Stream headSlot (${headSlot}) exceeds referenceSlot (${refSlot})`,
+        ...base,
+        headSlot,
+        referenceSlot: refSlot,
+        slotLag: headSlot - refSlot,
+        wallReceiptAgeMs,
+        slotAdvanceAgeMs,
+        streamAlive: true,
+        slotAdvancing: true,
+      };
+    }
+    slotLag = refSlot - headSlot;
+    if (slotLag > maxLag) {
+      return {
+        ok: false,
+        reason: "SLOT_LAG_EXCEEDED",
+        detail: `Stream headSlot lag ${slotLag} exceeds maxSlotLag ${maxLag}`,
+        ...base,
+        headSlot,
+        referenceSlot: refSlot,
+        slotLag,
+        wallReceiptAgeMs,
+        slotAdvanceAgeMs,
+        streamAlive: true,
+        slotAdvancing: true,
+      };
+    }
+  }
+
+  let accountInfo = {};
+  if (account !== null && account !== undefined) {
+    const accountAgeMs = Math.max(0, nowMs - account.updatedAtMs);
+    const accountSlotLag = headSlot >= account.slot ? headSlot - account.slot : 0n;
+    accountInfo = {
+      accountAddress: account.address,
+      accountSlot: account.slot,
+      accountVersionId: account.versionId,
+      accountSlotLag,
+      accountReceiptAgeMs: accountAgeMs,
+    };
+    if (account.address === SYSVAR_CLOCK_PUBKEY && accountAgeMs > clockMaxAgeMs) {
+      return {
+        ok: false,
+        reason: "CLOCK_STALE",
+        detail: `SysvarClock age ${accountAgeMs}ms exceeds strict ${clockMaxAgeMs}ms budget`,
+        ...base,
+        headSlot,
+        referenceSlot: refSlot,
+        slotLag,
+        wallReceiptAgeMs,
+        slotAdvanceAgeMs,
+        streamAlive: true,
+        slotAdvancing: true,
+        ...accountInfo,
+      };
+    }
+    if (requireAccountWithinSlotLag && accountSlotLag > maxLag) {
+      return {
+        ok: false,
+        reason: "ACCOUNT_SLOT_LAG_EXCEEDED",
+        detail: `Account ${account.address} slot lag ${accountSlotLag} exceeds ${maxLag}`,
+        ...base,
+        headSlot,
+        referenceSlot: refSlot,
+        slotLag,
+        wallReceiptAgeMs,
+        slotAdvanceAgeMs,
+        streamAlive: true,
+        slotAdvancing: true,
+        ...accountInfo,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    reason: "OK",
+    detail: "Chain slot heartbeat advancing within liveness and lag budgets",
+    ...base,
+    headSlot,
+    referenceSlot: refSlot,
+    slotLag,
+    wallReceiptAgeMs,
+    slotAdvanceAgeMs,
+    streamAlive: true,
+    slotAdvancing: true,
+    ...accountInfo,
+  };
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Single Shared Account-State Cache (Zero 3x Duplication, Single Hash on Write, Monotonic Slot & VersionId)
+// ------------------------------------------------------------------------------------------------------------------
+export class SharedAccountStateCache {
+  constructor({
+    maxAccounts = 50_000,
+    maxBytes = 128 * 1024 * 1024,
+    maxSlotLag = DEFAULT_MAX_SLOT_LAG,
+    maxSlotSilenceMs = 15_000,
+    maxWallSilenceMs = 15_000,
+    clockMaxAgeMs = 2_500,
+    hashFn = defaultSha256Hex,
+    nowFn = () => Date.now(),
+    customDecoders = null,
+  } = {}) {
+    if (!Number.isSafeInteger(maxAccounts) || maxAccounts < 1) {
+      throw new RangeError("maxAccounts must be a positive safe integer");
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1024) {
+      throw new RangeError("maxBytes must be a safe integer >= 1024");
+    }
+    if (typeof hashFn !== "function") {
+      throw new TypeError("hashFn must be a function");
+    }
+    this.maxAccounts = maxAccounts;
+    this.maxBytes = maxBytes;
+    this.maxSlotLag = toStrictBigInt(maxSlotLag, "maxSlotLag", { min: 0n });
+    this.maxSlotSilenceMs = maxSlotSilenceMs;
+    this.maxWallSilenceMs = maxWallSilenceMs;
+    this.clockMaxAgeMs = clockMaxAgeMs;
+    this._hashFn = hashFn;
+    this._nowFn = nowFn;
+    this._customDecoders = customDecoders;
+
+    this._entries = new Map();
+    this._totalDataBytes = 0;
+    this._nextVersionId = 0n;
+    this._nextContentVersionId = 0n;
+
+    // Chain slot progression (strictly separate from wall-clock receipt time)
+    this._headSlot = null;
+    this._lastSlotAdvanceAtMs = null;
+    this._lastReceiptAtMs = null;
+    this._lastHeartbeatSlot = null;
+
+    this._stats = {
+      writesAccepted: 0,
+      writesNew: 0,
+      writesContentChanged: 0,
+      writesMetadataRefresh: 0,
+      writesDuplicateSameSlot: 0,
+      slotRegressionsRejected: 0,
+      writeVersionRegressionsRejected: 0,
+      driftRejected: 0,
+      invalidInputsRejected: 0,
+      hashComputations: 0,
+      hashCacheHits: 0,
+      evictions: 0,
+      heartbeatsRecorded: 0,
+      heartbeatSlotRegressions: 0,
+      slotAdvances: 0,
+    };
+  }
+
+  get size() {
+    return this._entries.size;
+  }
+
+  get totalDataBytes() {
+    return this._totalDataBytes;
+  }
+
+  get headSlot() {
+    return this._headSlot;
+  }
+
+  get latestVersionId() {
+    return this._nextVersionId;
+  }
+
+  _recordSlotObservation(slot, receivedAtMs) {
+    this._lastReceiptAtMs = receivedAtMs;
+    if (this._headSlot === null || slot > this._headSlot) {
+      this._headSlot = slot;
+      this._lastSlotAdvanceAtMs = receivedAtMs;
+      this._stats.slotAdvances++;
+      return true;
+    }
+    return false;
+  }
+
+  _touchLru(address, entry) {
+    this._entries.delete(address);
+    this._entries.set(address, entry);
+  }
+
+  _evictIfNeeded() {
+    while (this._entries.size > this.maxAccounts || this._totalDataBytes > this.maxBytes) {
+      const oldest = this._entries.entries().next().value;
+      if (!oldest) break;
+      const [addr, entry] = oldest;
+      this._entries.delete(addr);
+      this._totalDataBytes -= entry.dataLength;
+      this._stats.evictions++;
+    }
+  }
+
+  _publicView(entry) {
+    if (!entry) return null;
+    return Object.freeze({
+      address: entry.address,
+      owner: entry.owner,
+      venue: entry.venue,
+      category: entry.category,
+      target: entry.target,
+      slot: entry.slot,
+      writeVersion: entry.writeVersion,
+      lamports: entry.lamports,
+      executable: entry.executable,
+      data: entry.data,
+      dataLength: entry.dataLength,
+      dataSha256: entry.dataSha256,
+      versionId: entry.versionId,
+      contentVersionId: entry.contentVersionId,
+      updatedAtMs: entry.updatedAtMs,
+      providerTimestampMs: entry.providerTimestampMs,
+      decoded: entry.decoded,
+      decodeError: entry.decodeError,
+    });
+  }
+
+  /**
+   * Records a chain slot heartbeat independently of account writes.
+   * Updates wall-clock receipt time on every call, but advances `headSlot` / `lastSlotAdvanceAtMs`
+   * ONLY when `slot` strictly increases (so frozen-slot heartbeats trip `SLOT_STALLED`).
+   */
+  recordHeartbeat({ slot, receivedAtMs = this._nowFn(), providerTimestampMs = null } = {}) {
+    let parsedSlot;
+    try {
+      parsedSlot = toStrictBigInt(slot, "heartbeat.slot", { min: 1n });
+    } catch (err) {
+      this._stats.invalidInputsRejected++;
+      return { ok: false, reason: "INVALID_HEARTBEAT_SLOT", detail: safeRelayError(err, 160) };
+    }
+    if (!Number.isFinite(receivedAtMs)) {
+      this._stats.invalidInputsRejected++;
+      return { ok: false, reason: "INVALID_RECEIPT_TIME", detail: "receivedAtMs must be finite" };
+    }
+    this._stats.heartbeatsRecorded++;
+    const regressed = this._headSlot !== null && parsedSlot < this._headSlot;
+    if (regressed) this._stats.heartbeatSlotRegressions++;
+    this._lastHeartbeatSlot = parsedSlot;
+    const slotAdvanced = this._recordSlotObservation(parsedSlot, receivedAtMs);
+    return {
+      ok: !regressed,
+      reason: regressed ? "HEARTBEAT_SLOT_REGRESSION" : "OK",
+      slot: parsedSlot,
+      headSlot: this._headSlot,
+      slotAdvanced,
+      receivedAtMs,
+      providerTimestampMs: Number.isFinite(providerTimestampMs) ? providerTimestampMs : null,
+    };
+  }
+
+  /**
+   * Upserts one account snapshot into the single shared cache.
+   * - Rejects Drift accounts/owners fail-closed.
+   * - Enforces strict per-account monotonic slot ordering (rejects older slots).
+   * - Computes `dataSha256` ONCE on new/mutated data; reuses cached hash & Buffer on unchanged refreshes.
+   * - Assigns globally monotonic `versionId` (`BigInt`) on every accepted update.
+   */
+  upsert(update) {
+    if (!update || typeof update !== "object") {
+      this._stats.invalidInputsRejected++;
+      return { accepted: false, blocked: false, reason: "INVALID_UPDATE_OBJECT" };
+    }
+
+    const address = typeof update.address === "string"
+      ? update.address.trim()
+      : typeof update.pubkey === "string"
+        ? update.pubkey.trim()
+        : "";
+    const owner = typeof update.owner === "string" ? update.owner.trim() : "";
+
+    const drift = inspectDriftBlock({ ...update, address, owner });
+    if (drift.blocked) {
+      this._stats.driftRejected++;
+      return {
+        accepted: false,
+        blocked: true,
+        reason: "BLOCKED_PROTOCOL_DRIFT",
+        blockedField: drift.field,
+        detail: `Rejected Drift update fail-closed (${drift.field})`,
+      };
+    }
+
+    if (!address || !owner) {
+      this._stats.invalidInputsRejected++;
+      return {
+        accepted: false,
+        blocked: false,
+        reason: "MISSING_ADDRESS_OR_OWNER",
+        detail: "Account update requires non-empty address and owner",
+      };
+    }
+
+    let slot;
+    let lamports;
+    let writeVersion = null;
+    let buf;
+    try {
+      slot = toStrictBigInt(update.slot, "account.slot", { min: 1n });
+      lamports = toStrictBigInt(update.lamports ?? 0n, "account.lamports", { min: 0n });
+      if (update.writeVersion !== undefined && update.writeVersion !== null) {
+        writeVersion = toStrictBigInt(update.writeVersion, "account.writeVersion", { min: 0n });
+      }
+      buf = normalizeAccountBuffer(update.data ?? Buffer.alloc(0));
+    } catch (err) {
+      this._stats.invalidInputsRejected++;
+      return {
+        accepted: false,
+        blocked: false,
+        reason: "INVALID_ACCOUNT_FIELDS",
+        detail: safeRelayError(err, 180),
+      };
+    }
+
+    const receivedAtMs = Number.isFinite(update.receivedAtMs) ? update.receivedAtMs : this._nowFn();
+    const providerTimestampMs = Number.isFinite(update.providerTimestampMs) ? update.providerTimestampMs : null;
+    const executable = Boolean(update.executable);
+    const previous = this._entries.get(address);
+
+    // 1. Strict monotonic slot ordering: NEVER regress an account to an older slot!
+    if (previous && slot < previous.slot) {
+      this._stats.slotRegressionsRejected++;
+      return {
+        accepted: false,
+        blocked: false,
+        reason: "SLOT_REGRESSION",
+        address,
+        currentSlot: previous.slot,
+        rejectedSlot: slot,
+        versionId: previous.versionId,
+        dataSha256: previous.dataSha256,
+      };
+    }
+
+    // 2. Same-slot writeVersion ordering guard (if writeVersion supplied)
+    if (
+      previous &&
+      slot === previous.slot &&
+      writeVersion !== null &&
+      previous.writeVersion !== null &&
+      writeVersion < previous.writeVersion
+    ) {
+      this._stats.writeVersionRegressionsRejected++;
+      return {
+        accepted: false,
+        blocked: false,
+        reason: "WRITE_VERSION_REGRESSION",
+        address,
+        currentSlot: previous.slot,
+        currentWriteVersion: previous.writeVersion,
+        rejectedWriteVersion: writeVersion,
+      };
+    }
+
+    const bytesEqual = Boolean(previous && previous.owner === owner && previous.data.equals(buf));
+    const hasExplicitDecodedOverride =
+      update.decoded !== undefined && update.decoded !== null && !bytesEqual;
+
+    // 3. Idempotent same-slot identical-content delivery (zero re-hash, no version churn)
+    if (
+      previous &&
+      slot === previous.slot &&
+      bytesEqual &&
+      (writeVersion === null || previous.writeVersion === null || writeVersion === previous.writeVersion)
+    ) {
+      this._recordSlotObservation(slot, receivedAtMs);
+      this._stats.writesDuplicateSameSlot++;
+      this._stats.hashCacheHits++;
+      return {
+        accepted: true,
+        duplicate: true,
+        contentChanged: false,
+        entry: this._publicView(previous),
+      };
+    }
+
+    // 4. Compute SHA-256 ONCE on write ONLY when content/owner actually changed (or new account)
+    let dataRef;
+    let dataSha256;
+    let contentVersionId;
+    let decodedResult;
+    const contentChanged = !bytesEqual || hasExplicitDecodedOverride;
+
+    if (!contentChanged && previous) {
+      dataRef = previous.data;
+      dataSha256 = previous.dataSha256;
+      contentVersionId = previous.contentVersionId;
+      decodedResult = {
+        venue: previous.venue,
+        category: previous.category,
+        target: previous.target,
+        decoded: previous.decoded,
+        decodeError: previous.decodeError,
+      };
+      this._stats.hashCacheHits++;
+      this._stats.writesMetadataRefresh++;
+    } else {
+      dataRef = buf;
+      dataSha256 = String(this._hashFn(dataRef));
+      this._stats.hashComputations++;
+      contentVersionId = ++this._nextContentVersionId;
+      decodedResult = decodeSolanaAccount({
+        address,
+        owner,
+        data: dataRef,
+        decodedHint: update.decoded ?? null,
+        customDecoders: this._customDecoders,
+      });
+      if (previous) {
+        this._totalDataBytes -= previous.dataLength;
+        this._stats.writesContentChanged++;
+      } else {
+        this._stats.writesNew++;
+      }
+      this._totalDataBytes += dataRef.byteLength;
+    }
+
+    const versionId = ++this._nextVersionId;
+    const entry = {
+      address,
+      owner,
+      venue: decodedResult.venue,
+      category: decodedResult.category,
+      target: decodedResult.target,
+      slot,
+      writeVersion,
+      lamports,
+      executable,
+      data: dataRef,
+      dataLength: dataRef.byteLength,
+      dataSha256,
+      versionId,
+      contentVersionId,
+      updatedAtMs: receivedAtMs,
+      providerTimestampMs,
+      decoded: decodedResult.decoded,
+      decodeError: decodedResult.decodeError,
+    };
+
+    this._touchLru(address, entry);
+    this._evictIfNeeded();
+    this._recordSlotObservation(slot, receivedAtMs);
+    this._stats.writesAccepted++;
+
+    return {
+      accepted: true,
+      duplicate: false,
+      contentChanged,
+      entry: this._publicView(entry),
+    };
+  }
+
+  /** Zero-copy, zero-rehash read of a cached account snapshot. */
+  get(address) {
+    const entry = this._entries.get(address);
+    if (!entry) return null;
+    this._stats.hashCacheHits++;
+    return this._publicView(entry);
+  }
+
+  /** Alias matching snapshot naming used by subscribers. */
+  getSnapshot(address) {
+    return this.get(address);
+  }
+
+  /** Zero-rehash cached SHA-256 lookup. */
+  getDataSha256(address) {
+    const entry = this._entries.get(address);
+    if (!entry) return null;
+    this._stats.hashCacheHits++;
+    return entry.dataSha256;
+  }
+
+  getSlot(address) {
+    return this._entries.get(address)?.slot ?? null;
+  }
+
+  has(address) {
+    return this._entries.has(address);
+  }
+
+  getMultiple(addresses = null) {
+    const out = [];
+    if (addresses === null) {
+      for (const entry of this._entries.values()) {
+        this._stats.hashCacheHits++;
+        out.push(this._publicView(entry));
+      }
+      return out;
+    }
+    for (const addr of addresses) {
+      const entry = this._entries.get(addr);
+      if (entry) {
+        this._stats.hashCacheHits++;
+        out.push(this._publicView(entry));
+      }
+    }
+    return out;
+  }
+
+  checkSlotLiveness({
+    nowMs = this._nowFn(),
+    referenceSlot = null,
+    maxSlotLag = this.maxSlotLag,
+    maxSlotSilenceMs = this.maxSlotSilenceMs,
+    maxWallSilenceMs = this.maxWallSilenceMs,
+    address = null,
+    requireAccountWithinSlotLag = false,
+  } = {}) {
+    let account = null;
+    if (address !== null && address !== undefined) {
+      account = this._entries.get(address) ?? null;
+      if (!account) {
+        return {
+          ok: false,
+          reason: "ACCOUNT_NOT_FOUND",
+          detail: `Account ${redactRelaySecrets(String(address)).slice(0, 64)} not in shared cache`,
+          clockSeparated: true,
+          headSlot: this._headSlot,
+          referenceSlot,
+          slotLag: null,
+          slotAdvanceAgeMs:
+            this._lastSlotAdvanceAtMs !== null ? Math.max(0, nowMs - this._lastSlotAdvanceAtMs) : null,
+          wallReceiptAgeMs:
+            this._lastReceiptAtMs !== null ? Math.max(0, nowMs - this._lastReceiptAtMs) : null,
+          streamAlive:
+            this._lastReceiptAtMs !== null && nowMs - this._lastReceiptAtMs <= maxWallSilenceMs,
+          slotAdvancing:
+            this._lastSlotAdvanceAtMs !== null && nowMs - this._lastSlotAdvanceAtMs <= maxSlotSilenceMs,
+        };
+      }
+    }
+    return checkSlotLiveness(
+      {
+        headSlot: this._headSlot,
+        lastSlotAdvanceAtMs: this._lastSlotAdvanceAtMs,
+        lastReceiptAtMs: this._lastReceiptAtMs,
+      },
+      {
+        nowMs,
+        referenceSlot,
+        maxSlotLag,
+        maxSlotSilenceMs,
+        maxWallSilenceMs,
+        account,
+        clockMaxAgeMs: this.clockMaxAgeMs,
+        requireAccountWithinSlotLag,
+      },
+    );
+  }
+
+  getStats() {
+    const totalHashLookups = this._stats.hashComputations + this._stats.hashCacheHits;
+    return {
+      accounts: this._entries.size,
+      maxAccounts: this.maxAccounts,
+      totalDataBytes: this._totalDataBytes,
+      maxBytes: this.maxBytes,
+      headSlot: this._headSlot,
+      lastHeartbeatSlot: this._lastHeartbeatSlot,
+      latestVersionId: this._nextVersionId,
+      latestContentVersionId: this._nextContentVersionId,
+      ...this._stats,
+      hashCacheHitRate: totalHashLookups > 0 ? this._stats.hashCacheHits / totalHashLookups : 1,
+    };
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Atomic Meme Feed Emitter (Exact `meme_jito_bot` `feed.jsonl` Contract)
+// ------------------------------------------------------------------------------------------------------------------
+const MARKET_KEY = (launch) => [launch.chain, launch.venue, launch.asset].join("|");
+
+function cleanFeedJsonLine(frame) {
+  const raw = jsonExact(frame);
+  return raw.replace(/"(?:[^"\\]|\\.)*"/g, (token) => JSON.stringify(redactRelaySecrets(JSON.parse(token))));
+}
+
+function validateAndNormalizeMemeFrame(input, defaultProvider = "helius-laserstream") {
+  if (!input || typeof input !== "object") {
+    throw new Error("Meme feed frame must be an object");
+  }
+  const drift = inspectDriftBlock(input);
+  if (drift.blocked) {
+    throw new BlockedProtocolError(drift.value, drift.field);
+  }
+
+  const provider = SUPPORTED_STREAM_PROVIDERS.has(input.provider) ? input.provider : defaultProvider;
+  const wrapNorm = (item) =>
+    normalizeEventFrame(item?.provider ? item : { provider, event: item });
+
+  const launch = wrapNorm(input.launch);
+  const decision = stamp(input.decision);
+  if (!Array.isArray(input.events)) {
+    throw new Error("Meme feed frame requires events array");
+  }
+  const events = input.events.map((ev) => {
+    const evDrift = inspectDriftBlock(ev);
+    if (evDrift.blocked) throw new BlockedProtocolError(evDrift.value, evDrift.field);
+    return wrapNorm(ev);
+  });
+
+  // Causal verification: every event receipt must be <= decision watermark
+  if (!availableBy(launch.seen ?? launch.at, decision)) {
+    throw new Error("Launch observation exceeds frame decision watermark");
+  }
+  for (const ev of events) {
+    if (!availableBy(ev.seen ?? ev.at, decision)) {
+      throw new Error("Future event observation exceeds frame decision watermark");
+    }
+  }
+
+  let quote = undefined;
+  if (input.quote !== undefined && input.quote !== null) {
+    const qAt = stamp(input.quote.at);
+    if (!availableBy(qAt, decision)) {
+      throw new Error("Executable quote exceeds frame decision watermark");
+    }
+    if (!availableBy(launch.at, qAt)) {
+      throw new Error("Executable quote predates launch");
+    }
+    const qFields = [
+      "askLamports",
+      "bidLamports",
+      "priceUnits",
+      "lotUnits",
+      "askDepthUnits",
+      "bidDepthUnits",
+      "feeBps",
+      "networkFeeLamports",
+      "tipLamports",
+    ];
+    const normalizedQuote = { ref: String(input.quote.ref), at: qAt };
+    for (let i = 0; i < qFields.length; i++) {
+      const k = qFields[i];
+      const v = toStrictBigInt(input.quote[k], `quote.${k}`, { min: i < 4 ? 1n : 0n });
+      normalizedQuote[k] = v.toString();
+    }
+    if (BigInt(normalizedQuote.bidLamports) > BigInt(normalizedQuote.askLamports)) {
+      throw new Error("Quote bidLamports exceeds askLamports");
+    }
+    if (BigInt(normalizedQuote.feeBps) > 10_000n) {
+      throw new Error("Quote feeBps exceeds 10000");
+    }
+    quote = normalizedQuote;
+  }
+
+  // Convert BigInt fields in launch & events to exact decimal strings per `feed.jsonl` contract
+  const frameOut = {
+    ...input,
+    provider,
+    launch: {
+      ...launch,
+      supply: toStrictBigInt(launch.supply, "launch.supply", { min: 1n }).toString(),
+      metadataBps: toStrictBigInt(launch.metadataBps, "launch.metadataBps", { min: 0n, max: 10_000n }).toString(),
+    },
+    decision,
+    events,
+    complete: Boolean(input.complete),
+  };
+  if (quote !== undefined) frameOut.quote = quote;
+  else delete frameOut.quote;
+
+  const line = cleanFeedJsonLine(frameOut);
+  // Mechanical self-check using meme_jito_bot's exact parser (rejects floats & unsafe ints!)
+  const parsed = parseFeedJson(line);
+  return { frame: parsed, line, marketKey: MARKET_KEY(launch), decision };
+}
+
+export class MemeFeedEmitter {
+  constructor({ feedPath = null, defaultProvider = "helius-laserstream" } = {}) {
+    this.feedPath = feedPath ? path.resolve(feedPath) : null;
+    this.defaultProvider = SUPPORTED_STREAM_PROVIDERS.has(defaultProvider)
+      ? defaultProvider
+      : "helius-laserstream";
+    this._lastDecisionMs = -1;
+    this._marketWatermarks = new Map();
+    this._emittedCount = 0;
+    this._rejectedCount = 0;
+    this._driftRejectedCount = 0;
+    this._bytesAppended = 0;
+  }
+
+  emit(rawFrame) {
+    let validated;
+    try {
+      validated = validateAndNormalizeMemeFrame(rawFrame, this.defaultProvider);
+    } catch (err) {
+      this._rejectedCount++;
+      if (err instanceof BlockedProtocolError) this._driftRejectedCount++;
+      return {
+        ok: false,
+        blocked: err instanceof BlockedProtocolError,
+        reason: err instanceof BlockedProtocolError ? "BLOCKED_PROTOCOL_DRIFT" : "INVALID_MEME_FRAME",
+        detail: safeRelayError(err, 180),
+      };
+    }
+
+    const { frame, line, marketKey, decision } = validated;
+
+    // Enforce meme_jito_runner nondecreasing global decision.ms & strictly increasing per-market watermark
+    if (decision.ms < this._lastDecisionMs) {
+      this._rejectedCount++;
+      return {
+        ok: false,
+        blocked: false,
+        reason: "DECISION_TIME_REGRESSION",
+        detail: `decision.ms (${decision.ms}) < lastDecisionMs (${this._lastDecisionMs})`,
+      };
+    }
+    const prevMarket = this._marketWatermarks.get(marketKey);
+    if (prevMarket && (!availableBy(prevMarket, decision) || stampOrder(prevMarket, decision) >= 0)) {
+      this._rejectedCount++;
+      return {
+        ok: false,
+        blocked: false,
+        reason: "MARKET_WATERMARK_REGRESSION",
+        detail: `Market ${marketKey} watermark did not strictly advance`,
+      };
+    }
+
+    // Atomic complete-line append + fsync (never truncates or replaces inode; never writes partial JSONL)
+    if (this.feedPath) {
+      fs.mkdirSync(path.dirname(this.feedPath), { recursive: true });
+      const buf = Buffer.from(`${line}\n`, "utf8");
+      const fd = fs.openSync(this.feedPath, "a", 0o600);
+      try {
+        let offset = 0;
+        while (offset < buf.length) {
+          const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+          if (!written) throw new Error("Atomic feed.jsonl append made no progress");
+          offset += written;
+        }
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      this._bytesAppended += buf.byteLength;
+    }
+
+    this._lastDecisionMs = decision.ms;
+    this._marketWatermarks.set(marketKey, decision);
+    this._emittedCount++;
+    return { ok: true, frame, line, marketKey, decision };
+  }
+
+  getStats() {
+    return {
+      feedPath: this.feedPath,
+      emittedCount: this._emittedCount,
+      rejectedCount: this._rejectedCount,
+      driftRejectedCount: this._driftRejectedCount,
+      trackedMarkets: this._marketWatermarks.size,
+      lastDecisionMs: this._lastDecisionMs >= 0 ? this._lastDecisionMs : null,
+      bytesAppended: this._bytesAppended,
+    };
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Injectable Transports (Offline Replay & LaserStream / Yellowstone Stream Adapter)
+// ------------------------------------------------------------------------------------------------------------------
+/**
+ * Deterministic replay transport sharing the exact same hot path as live streaming.
+ * Each item in `frames` has `{ kind: "account" | "meme" | "heartbeat", payload }`.
+ */
+export function createReplayTransport({ frames = [], paceMs = 0 } = {}) {
+  let stopped = false;
+  let timer = null;
+
+  return {
+    name: "offline-replay",
+    async connect(handlers) {
+      stopped = false;
+      for (let i = 0; i < frames.length; i++) {
+        if (stopped) break;
+        const item = frames[i];
+        if (!item || typeof item !== "object") continue;
+        if (item.kind === "account") {
+          handlers.onAccount(item.payload);
+        } else if (item.kind === "meme") {
+          handlers.onMemeFrame(item.payload);
+        } else if (item.kind === "heartbeat") {
+          handlers.onHeartbeat(item.payload);
+        }
+        if (paceMs > 0 && i + 1 < frames.length && !stopped) {
+          await new Promise((resolve) => {
+            timer = setTimeout(resolve, paceMs);
+          });
+        }
+      }
+      if (!stopped && typeof handlers.onEnd === "function") {
+        handlers.onEnd();
+      }
+    },
+    async disconnect() {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
+/**
+ * Injectable LaserStream / Yellowstone gRPC stream transport wrapper.
+ * Never logs or exposes `xToken` / `apiKey` or endpoint query/path tokens in errors or status.
+ */
+export function createYellowstoneStreamTransport({
+  endpoint,
+  xToken = null,
+  provider = "helius-laserstream",
+  subscribeRequest = null,
+  streamFactory,
+} = {}) {
+  if (typeof streamFactory !== "function") {
+    throw new TypeError("createYellowstoneStreamTransport requires an injectable streamFactory");
+  }
+  const safeEndpoint = redactEndpoint(endpoint);
+  let activeStream = null;
+  let closed = false;
+
+  return {
+    name: provider,
+    safeEndpoint,
+    async connect(handlers) {
+      closed = false;
+      try {
+        activeStream = await streamFactory({
+          endpoint,
+          xToken,
+          provider,
+          subscribeRequest,
+          onData(msg) {
+            if (closed || !msg || typeof msg !== "object") return;
+            if (msg.slot != null && !msg.account && !msg.memeFrame) {
+              handlers.onHeartbeat({
+                slot: msg.slot,
+                receivedAtMs: msg.receivedAtMs,
+                providerTimestampMs: msg.providerTimestampMs,
+              });
+              return;
+            }
+            if (msg.account) {
+              handlers.onAccount({ ...msg.account, slot: msg.account.slot ?? msg.slot });
+            }
+            if (msg.memeFrame) {
+              handlers.onMemeFrame(msg.memeFrame);
+            }
+          },
+          onError(err) {
+            if (!closed && typeof handlers.onError === "function") {
+              handlers.onError(new Error(safeRelayError(err, 220)));
+            }
+          },
+        });
+      } catch (err) {
+        throw new Error(`Stream connect failed for ${safeEndpoint || "relay"}: ${safeRelayError(err, 180)}`);
+      }
+    },
+    async disconnect() {
+      closed = true;
+      if (activeStream) {
+        const handle = activeStream;
+        activeStream = null;
+        try {
+          if (typeof handle.cancel === "function") await handle.cancel();
+          else if (typeof handle.close === "function") await handle.close();
+          else if (typeof handle.disconnect === "function") await handle.disconnect();
+        } catch {
+          /* best effort clean shutdown */
+        }
+      }
+    },
+  };
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Main Relay Orchestrator (Shared Cache + Dual Fan-Out + Bounded Queue + GLOBAL_HALT)
+// ------------------------------------------------------------------------------------------------------------------
+export class SolanaLaserstreamRelay {
+  constructor({
+    root = DEFAULT_ROOT,
+    stateRoot = null,
+    relayStateDir = null,
+    globalHaltPath = null,
+    relayHaltPath = null,
+    memeFeedPath = null,
+    provider = "helius-laserstream",
+    endpoint = null,
+    transport = null,
+    cache = null,
+    maxQueueDepth = 4_096,
+    maxDepthSamples = 2_048,
+    haltPollMs = 250,
+    haltProbeMinIntervalMs = 0,
+    probe = probeFile,
+    nowFn = () => Date.now(),
+    env = process.env,
+    persistStatus = false,
+    onEvent = null,
+  } = {}) {
+    // Hard fail-closed disarmed guard BEFORE any I/O or subscription setup
+    enforceRelayDisarmed(env);
+
+    if (!Number.isSafeInteger(maxQueueDepth) || maxQueueDepth < 1) {
+      throw new RangeError("maxQueueDepth must be a positive safe integer");
+    }
+
+    this.root = path.resolve(root);
+    this.stateRoot = path.resolve(stateRoot ?? path.join(this.root, "state", "paper"));
+    this.relayStateDir = path.resolve(relayStateDir ?? path.join(this.stateRoot, "sol_laserstream_relay"));
+    this.globalHaltPath = path.resolve(globalHaltPath ?? path.join(this.stateRoot, "GLOBAL_HALT"));
+    this.relayHaltPath = path.resolve(relayHaltPath ?? path.join(this.relayStateDir, "HALT"));
+    this.statusPath = path.join(this.relayStateDir, "relay_status.json");
+    this.provider = SUPPORTED_STREAM_PROVIDERS.has(provider) ? provider : "helius-laserstream";
+    this.endpoint = redactEndpoint(endpoint);
+    this.transport = transport;
+    this.probe = probe;
+    this.nowFn = nowFn;
+    this.env = env;
+    this.persistStatus = Boolean(persistStatus);
+    this.onEvent = typeof onEvent === "function" ? onEvent : null;
+    this.haltPollMs = Math.max(10, Math.trunc(haltPollMs));
+    this.haltProbeMinIntervalMs = Math.max(0, Math.trunc(haltProbeMinIntervalMs));
+    this._lastHaltProbeAtMs = -Infinity;
+    this.maxQueueDepth = maxQueueDepth;
+    this.maxDepthSamples = maxDepthSamples;
+
+    this.cache = cache ?? new SharedAccountStateCache({ nowFn });
+    this.memeEmitter = new MemeFeedEmitter({ feedPath: memeFeedPath, defaultProvider: this.provider });
+
+    this.state = "INIT";
+    this.startedAtMs = null;
+    this.stoppedAtMs = null;
+    this.haltReason = null;
+    this.haltError = null;
+    this._haltTimer = null;
+    this._solSubscribers = new Set();
+    this._memeSubscribers = new Set();
+    this._deltaSeq = 0n;
+
+    // Bounded coalescing queue for backpressure tracking
+    this._pendingAccounts = new Map(); // address -> latest monotonic update
+    this._pendingMemeFrames = [];
+    this._queueDepthSamples = [];
+    this._backpressure = {
+      capacity: maxQueueDepth,
+      enqueuedTotal: 0,
+      processedTotal: 0,
+      coalescedTotal: 0,
+      droppedBackpressureTotal: 0,
+      maxQueueDepthObserved: 0,
+      overflowPolicy: "coalesce_accounts_drop_oldest",
+    };
+
+    this._fanOut = {
+      solDeltasDelivered: 0,
+      solSubscriberErrors: 0,
+      memeFramesEmitted: 0,
+      memeDeltasDelivered: 0,
+      memeSubscriberErrors: 0,
+      driftDroppedTotal: 0,
+      transportErrors: 0,
+    };
+  }
+
+  get currentQueueDepth() {
+    return this._pendingAccounts.size + this._pendingMemeFrames.length;
+  }
+
+  _recordQueueSample() {
+    const depth = this.currentQueueDepth;
+    if (depth > this._backpressure.maxQueueDepthObserved) {
+      this._backpressure.maxQueueDepthObserved = depth;
+    }
+    if (this._queueDepthSamples.length < this.maxDepthSamples) {
+      this._queueDepthSamples.push({ tsMs: this.nowFn(), depth });
+    }
+  }
+
+  _emitEvent(type, fields = {}) {
+    if (!this.onEvent) return;
+    try {
+      this.onEvent(
+        scrubRelayDeep({
+          schema: RELAY_SCHEMA,
+          tsMs: this.nowFn(),
+          type,
+          state: this.state,
+          ...fields,
+        }),
+      );
+    } catch {
+      /* observer failure must never break relay */
+    }
+  }
+
+  _writeStatusIfEnabled() {
+    if (!this.persistStatus) return;
+    try {
+      const payload = `${serializeJsonSafe(this.getStatus(), 2)}\n`;
+      atomicWriteFileSync(this.statusPath, payload, 0o600);
+    } catch {
+      /* non-fatal status write error */
+    }
+  }
+
+  /**
+   * Fail-closed probe for GLOBAL_HALT or local relay HALT.
+   * Only ENOENT means absent; any other filesystem error fails closed as halted.
+   */
+  checkGlobalHalt({ force = true } = {}) {
+    if (this.state === "GLOBAL_HALTED") {
+      return { halted: true, reason: this.haltReason || "GLOBAL_HALT", error: this.haltError, path: this.globalHaltPath };
+    }
+    const now = this.nowFn();
+    if (!force && this.haltProbeMinIntervalMs > 0 && now - this._lastHaltProbeAtMs < this.haltProbeMinIntervalMs) {
+      return { halted: false, reason: null, error: null, path: null };
+    }
+    this._lastHaltProbeAtMs = now;
+    const g = this.probe(this.globalHaltPath);
+    if (g.present) {
+      return {
+        halted: true,
+        reason: g.error ? `GLOBAL_HALT_PROBE_${g.error}` : "GLOBAL_HALT",
+        error: g.error,
+        path: this.globalHaltPath,
+      };
+    }
+    const local = this.probe(this.relayHaltPath);
+    if (local.present) {
+      return {
+        halted: true,
+        reason: local.error ? `RELAY_HALT_PROBE_${local.error}` : "RELAY_HALT",
+        error: local.error,
+        path: this.relayHaltPath,
+      };
+    }
+    return { halted: false, reason: null, error: null, path: null };
+  }
+
+  /** Subscribe a `sol_jito_bot` consumer to ordered account deltas backed by the single shared cache. */
+  subscribeSolJito(handler, filter = {}) {
+    if (typeof handler !== "function") throw new TypeError("sol_jito subscriber must be a function");
+    const sub = {
+      handler,
+      categories: Array.isArray(filter.categories) ? new Set(filter.categories) : null,
+      venues: Array.isArray(filter.venues) ? new Set(filter.venues) : null,
+      addresses: Array.isArray(filter.addresses) ? new Set(filter.addresses) : null,
+    };
+    this._solSubscribers.add(sub);
+    return () => this._solSubscribers.delete(sub);
+  }
+
+  /** Subscribe a `meme_jito_bot` consumer to validated `feed.jsonl`-schema frames. */
+  subscribeMemeJito(handler) {
+    if (typeof handler !== "function") throw new TypeError("meme_jito subscriber must be a function");
+    this._memeSubscribers.add(handler);
+    return () => this._memeSubscribers.delete(handler);
+  }
+
+  /** Direct zero-copy, zero-rehash snapshot read for `sol_jito_bot` consumers. */
+  getSolJitoSnapshot(addresses = null) {
+    return this.cache.getMultiple(addresses);
+  }
+
+  checkSlotLiveness(opts = {}) {
+    return this.cache.checkSlotLiveness(opts);
+  }
+
+  recordHeartbeat(heartbeat) {
+    const halt = this.checkGlobalHalt({ force: false });
+    if (halt.halted) {
+      void this._triggerHalt(halt.reason, halt.error);
+      return { ok: false, reason: halt.reason };
+    }
+    return this.cache.recordHeartbeat(heartbeat);
+  }
+
+  /**
+   * Enqueues an account update into the bounded coalescing queue (keeping highest monotonic slot).
+   * Rejects Drift immediately before queueing.
+   */
+  enqueueAccountUpdate(update) {
+    const halt = this.checkGlobalHalt({ force: false });
+    if (halt.halted) {
+      void this._triggerHalt(halt.reason, halt.error);
+      return { enqueued: false, reason: halt.reason };
+    }
+    const drift = inspectDriftBlock(update);
+    if (drift.blocked) {
+      this._fanOut.driftDroppedTotal++;
+      this.cache._stats.driftRejected++;
+      this._emitEvent("DRIFT_BLOCKED", { field: drift.field, value: drift.value });
+      return { enqueued: false, blocked: true, reason: "BLOCKED_PROTOCOL_DRIFT" };
+    }
+
+    const address = typeof update?.address === "string"
+      ? update.address.trim()
+      : typeof update?.pubkey === "string"
+        ? update.pubkey.trim()
+        : "";
+    if (!address) return { enqueued: false, reason: "MISSING_ADDRESS" };
+
+    let nextSlot;
+    try {
+      nextSlot = toStrictBigInt(update.slot, "account.slot", { min: 1n });
+    } catch {
+      return { enqueued: false, reason: "INVALID_SLOT" };
+    }
+
+    const queued = this._pendingAccounts.get(address);
+    if (queued) {
+      if (nextSlot < queued._parsedSlot) {
+        this.cache._stats.slotRegressionsRejected++;
+        return { enqueued: false, reason: "SLOT_REGRESSION" };
+      }
+      this._pendingAccounts.set(address, { ...update, address, _parsedSlot: nextSlot });
+      this._backpressure.coalescedTotal++;
+      this._backpressure.enqueuedTotal++;
+      this._recordQueueSample();
+      return { enqueued: true, coalesced: true, queueDepth: this.currentQueueDepth };
+    }
+
+    if (this.currentQueueDepth >= this.maxQueueDepth) {
+      const oldestKey = this._pendingAccounts.keys().next().value;
+      if (oldestKey !== undefined) {
+        this._pendingAccounts.delete(oldestKey);
+        this._backpressure.droppedBackpressureTotal++;
+      } else if (this._pendingMemeFrames.length > 0) {
+        this._pendingMemeFrames.shift();
+        this._backpressure.droppedBackpressureTotal++;
+      }
+    }
+
+    this._pendingAccounts.set(address, { ...update, address, _parsedSlot: nextSlot });
+    this._backpressure.enqueuedTotal++;
+    this._recordQueueSample();
+    return { enqueued: true, coalesced: false, queueDepth: this.currentQueueDepth };
+  }
+
+  enqueueMemeFrame(frame) {
+    const halt = this.checkGlobalHalt({ force: false });
+    if (halt.halted) {
+      void this._triggerHalt(halt.reason, halt.error);
+      return { enqueued: false, reason: halt.reason };
+    }
+    const drift = inspectDriftBlock(frame);
+    if (drift.blocked) {
+      this._fanOut.driftDroppedTotal++;
+      this._emitEvent("DRIFT_BLOCKED", { field: drift.field, value: drift.value });
+      return { enqueued: false, blocked: true, reason: "BLOCKED_PROTOCOL_DRIFT" };
+    }
+    if (this.currentQueueDepth >= this.maxQueueDepth) {
+      if (this._pendingMemeFrames.length > 0) {
+        this._pendingMemeFrames.shift();
+      } else {
+        const oldestKey = this._pendingAccounts.keys().next().value;
+        if (oldestKey !== undefined) this._pendingAccounts.delete(oldestKey);
+      }
+      this._backpressure.droppedBackpressureTotal++;
+    }
+    this._pendingMemeFrames.push(frame);
+    this._backpressure.enqueuedTotal++;
+    this._recordQueueSample();
+    return { enqueued: true, queueDepth: this.currentQueueDepth };
+  }
+
+  /** Drains up to `maxBatch` queued account updates and meme frames through the shared hot path. */
+  drainQueue(maxBatch = 256) {
+    const limit = Math.max(1, Math.trunc(maxBatch));
+    let processed = 0;
+    const results = [];
+
+    while (processed < limit && this._pendingAccounts.size > 0) {
+      const first = this._pendingAccounts.entries().next().value;
+      if (!first) break;
+      const [addr, update] = first;
+      this._pendingAccounts.delete(addr);
+      const res = this.ingestAccountUpdate(update);
+      results.push({ kind: "account", result: res });
+      this._backpressure.processedTotal++;
+      processed++;
+    }
+
+    while (processed < limit && this._pendingMemeFrames.length > 0) {
+      const frame = this._pendingMemeFrames.shift();
+      const res = this.ingestMemeFrame(frame);
+      results.push({ kind: "meme", result: res });
+      this._backpressure.processedTotal++;
+      processed++;
+    }
+
+    this._recordQueueSample();
+    return { processed, remaining: this.currentQueueDepth, results };
+  }
+
+  /**
+   * Synchronously ingests one decoded account update into the single shared cache and fans out
+   * ordered delta events to matching `sol_jito_bot` subscribers.
+   */
+  ingestAccountUpdate(update) {
+    if (this.state === "GLOBAL_HALTED" || this.state === "STOPPED") {
+      return { accepted: false, reason: this.haltReason || "RELAY_STOPPED" };
+    }
+    const halt = this.checkGlobalHalt({ force: false });
+    if (halt.halted) {
+      void this._triggerHalt(halt.reason, halt.error);
+      return { accepted: false, reason: halt.reason };
+    }
+
+    const res = this.cache.upsert(update);
+    if (!res.accepted) {
+      if (res.reason === "BLOCKED_PROTOCOL_DRIFT") {
+        this._fanOut.driftDroppedTotal++;
+        this._emitEvent("DRIFT_BLOCKED", { field: res.blockedField, detail: res.detail });
+      }
+      return res;
+    }
+
+    if (res.duplicate) {
+      return res;
+    }
+
+    const entry = res.entry;
+    const delta = Object.freeze({
+      schema: SOL_DELTA_SCHEMA,
+      seq: ++this._deltaSeq,
+      provider: this.provider,
+      address: entry.address,
+      owner: entry.owner,
+      venue: entry.venue,
+      category: entry.category,
+      slot: entry.slot,
+      versionId: entry.versionId,
+      contentVersionId: entry.contentVersionId,
+      dataSha256: entry.dataSha256,
+      contentChanged: res.contentChanged,
+      lamports: entry.lamports,
+      dataLength: entry.dataLength,
+      data: entry.data,
+      receivedAtMs: entry.updatedAtMs,
+      providerTimestampMs: entry.providerTimestampMs,
+      decoded: entry.decoded,
+    });
+
+    for (const sub of this._solSubscribers) {
+      if (sub.categories && !sub.categories.has(entry.category)) continue;
+      if (sub.venues && !sub.venues.has(entry.venue)) continue;
+      if (sub.addresses && !sub.addresses.has(entry.address)) continue;
+      try {
+        sub.handler(delta);
+        this._fanOut.solDeltasDelivered++;
+      } catch (err) {
+        this._fanOut.solSubscriberErrors++;
+        this._emitEvent("SOL_SUBSCRIBER_ERROR", { error: safeRelayError(err, 180) });
+      }
+    }
+
+    return { ...res, delta };
+  }
+
+  /**
+   * Validates, atomically appends to `feed.jsonl` (if configured), and fans out one launch/trade
+   * event frame to `meme_jito_bot` subscribers.
+   */
+  ingestMemeFrame(rawFrame) {
+    if (this.state === "GLOBAL_HALTED" || this.state === "STOPPED") {
+      return { ok: false, reason: this.haltReason || "RELAY_STOPPED" };
+    }
+    const halt = this.checkGlobalHalt({ force: false });
+    if (halt.halted) {
+      void this._triggerHalt(halt.reason, halt.error);
+      return { ok: false, reason: halt.reason };
+    }
+
+    const res = this.memeEmitter.emit(rawFrame);
+    if (!res.ok) {
+      if (res.reason === "BLOCKED_PROTOCOL_DRIFT") {
+        this._fanOut.driftDroppedTotal++;
+        this._emitEvent("DRIFT_BLOCKED", { detail: res.detail });
+      }
+      return res;
+    }
+
+    this._fanOut.memeFramesEmitted++;
+    for (const handler of this._memeSubscribers) {
+      try {
+        handler(res.frame, res.line);
+        this._fanOut.memeDeltasDelivered++;
+      } catch (err) {
+        this._fanOut.memeSubscriberErrors++;
+        this._emitEvent("MEME_SUBSCRIBER_ERROR", { error: safeRelayError(err, 180) });
+      }
+    }
+    return res;
+  }
+
+  async _triggerHalt(reason, error = null) {
+    if (this.state === "GLOBAL_HALTED") return;
+    this.state = "GLOBAL_HALTED";
+    this.haltReason = reason;
+    this.haltError = error;
+    this.stoppedAtMs = this.nowFn();
+    this._pendingAccounts.clear();
+    this._pendingMemeFrames.length = 0;
+    if (this._haltTimer) {
+      clearInterval(this._haltTimer);
+      this._haltTimer = null;
+    }
+    if (this.transport && typeof this.transport.disconnect === "function") {
+      try {
+        await this.transport.disconnect();
+      } catch {
+        /* best effort disconnect */
+      }
+    }
+    this._emitEvent("GLOBAL_HALT_SHUTDOWN", { reason, error });
+    this._writeStatusIfEnabled();
+  }
+
+  async start() {
+    enforceRelayDisarmed(this.env);
+    const halt = this.checkGlobalHalt();
+    if (halt.halted) {
+      await this._triggerHalt(halt.reason, halt.error);
+      return { ok: false, halted: true, reason: halt.reason, exitCode: EXIT.GLOBAL_HALT };
+    }
+
+    this.state = "RUNNING";
+    this.startedAtMs = this.nowFn();
+    this._emitEvent("RELAY_STARTED", { provider: this.provider, endpoint: this.endpoint });
+    this._writeStatusIfEnabled();
+
+    this._haltTimer = setInterval(() => {
+      const check = this.checkGlobalHalt();
+      if (check.halted) {
+        void this._triggerHalt(check.reason, check.error);
+      }
+    }, this.haltPollMs);
+    if (typeof this._haltTimer.unref === "function") {
+      this._haltTimer.unref();
+    }
+
+    if (this.transport && typeof this.transport.connect === "function") {
+      await this.transport.connect({
+        onAccount: (update) => {
+          this.enqueueAccountUpdate(update);
+          this.drainQueue(64);
+        },
+        onMemeFrame: (frame) => {
+          this.enqueueMemeFrame(frame);
+          this.drainQueue(64);
+        },
+        onHeartbeat: (hb) => {
+          this.recordHeartbeat(hb);
+        },
+        onError: (err) => {
+          this._fanOut.transportErrors++;
+          this._emitEvent("TRANSPORT_ERROR", { error: safeRelayError(err, 220) });
+        },
+        onEnd: () => {
+          this._emitEvent("TRANSPORT_ENDED", {});
+        },
+      });
+    }
+
+    this._writeStatusIfEnabled();
+    return {
+      ok: this.state !== "GLOBAL_HALTED",
+      halted: this.state === "GLOBAL_HALTED",
+      reason: this.haltReason,
+      exitCode: this.state === "GLOBAL_HALTED" ? EXIT.GLOBAL_HALT : EXIT.OK,
+    };
+  }
+
+  async stop(reason = "shutdown") {
+    if (this._haltTimer) {
+      clearInterval(this._haltTimer);
+      this._haltTimer = null;
+    }
+    if (this.transport && typeof this.transport.disconnect === "function") {
+      try {
+        await this.transport.disconnect();
+      } catch {
+        /* best effort */
+      }
+    }
+    if (this.state !== "GLOBAL_HALTED") {
+      this.state = "STOPPED";
+      this.stoppedAtMs = this.nowFn();
+    }
+    this._emitEvent("RELAY_STOPPED", { reason });
+    this._writeStatusIfEnabled();
+    return this.getStatus();
+  }
+
+  getQueueDepthSamples() {
+    return this._queueDepthSamples.slice();
+  }
+
+  getStatus() {
+    const liveness = this.cache.checkSlotLiveness({ nowMs: this.nowFn() });
+    const rssBytes = process.memoryUsage().rss;
+    return scrubRelayDeep({
+      schema: RELAY_STATUS_SCHEMA,
+      version: RELAY_VERSION,
+      state: this.state,
+      mode: "DISARMED_READ_ONLY_RELAY",
+      disarmed: true,
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+      provider: this.provider,
+      endpoint: this.endpoint,
+      startedAtMs: this.startedAtMs,
+      stoppedAtMs: this.stoppedAtMs,
+      halt: {
+        halted: this.state === "GLOBAL_HALTED",
+        reason: this.haltReason,
+        error: this.haltError,
+      },
+      liveness,
+      cache: this.cache.getStats(),
+      backpressure: {
+        ...this._backpressure,
+        currentQueueDepth: this.currentQueueDepth,
+        sampleCount: this._queueDepthSamples.length,
+      },
+      fanOut: {
+        solSubscribers: this._solSubscribers.size,
+        memeSubscribers: this._memeSubscribers.size,
+        ...this._fanOut,
+        memeFeed: this.memeEmitter.getStats(),
+      },
+      memory: {
+        rssBytes,
+        rssMb: Number((rssBytes / (1024 * 1024)).toFixed(2)),
+      },
+    });
+  }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Sample Fixture Builder (for `--sample` / `--once` smoke verification)
+// ------------------------------------------------------------------------------------------------------------------
+export function buildSampleRelayFrames(baseSlot = 310_000_100n, epochMs = 1_800_000_000_000) {
+  const clockBuf = Buffer.alloc(40);
+  clockBuf.writeBigUInt64LE(baseSlot, 0);
+  clockBuf.writeBigInt64LE(BigInt(Math.floor(epochMs / 1000)) - 10_000n, 8);
+  clockBuf.writeBigUInt64LE(715n, 16);
+  clockBuf.writeBigUInt64LE(716n, 24);
+  clockBuf.writeBigInt64LE(BigInt(Math.floor(epochMs / 1000)), 32);
+
+  const orcaBuf = Buffer.alloc(128);
+  orcaBuf.writeUInt16LE(64, 41);
+  orcaBuf.writeUInt16LE(400, 45);
+  orcaBuf.writeUInt16LE(1300, 47);
+  orcaBuf.writeBigUInt64LE(5_000_000_000_000n, 49);
+  orcaBuf.writeBigUInt64LE(0n, 57);
+  orcaBuf.writeBigUInt64LE(0n, 65);
+  orcaBuf.writeBigUInt64LE(1n, 73);
+  orcaBuf.writeInt32LE(120, 81);
+
+  const at = (slot, offsetMs, index = 0) => ({ slot: Number(slot), ms: epochMs + offsetMs, index });
+  const launch = {
+    kind: "launch",
+    ref: "relay-sample-launch",
+    at: at(baseSlot, 0),
+    chain: "solana",
+    venue: "pump.fun",
+    asset: "SampleMintRelay1111111111111111111111111111",
+    deployer: "SampleDevRelay11111111111111111111111111111",
+    supply: "1000000000",
+    earlierSuccess: true,
+    socialsPresent: true,
+    metadataBps: "9200",
+  };
+  const auth = {
+    kind: "authority",
+    ref: "relay-sample-auth",
+    at: at(baseSlot, 0, 1),
+    mintLive: false,
+    freezeLive: false,
+    lpLocked: true,
+  };
+
+  return [
+    {
+      kind: "account",
+      payload: {
+        address: SYSVAR_CLOCK_PUBKEY,
+        owner: SYSVAR_CLOCK_PUBKEY,
+        slot: baseSlot,
+        lamports: 1_169_280n,
+        data: clockBuf,
+        receivedAtMs: epochMs,
+      },
+    },
+    {
+      kind: "account",
+      payload: {
+        address: "OrcaPoolJitoSol11111111111111111111111111111",
+        owner: "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+        slot: baseSlot + 1n,
+        lamports: 5_000_000n,
+        data: orcaBuf,
+        receivedAtMs: epochMs + 400,
+        decoded: { lstSymbol: "JitoSOL", dexSpotSolPerLst: "1157800000" },
+      },
+    },
+    {
+      kind: "meme",
+      payload: {
+        provider: "helius-laserstream",
+        launch,
+        decision: at(baseSlot + 1n, 415),
+        events: [auth],
+        complete: true,
+      },
+    },
+  ];
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// CLI Entrypoint
+// ------------------------------------------------------------------------------------------------------------------
+export function parseRelayCliArgs(argv = []) {
+  const opts = {
+    once: false,
+    sample: false,
+    json: false,
+    root: DEFAULT_ROOT,
+    stateDir: null,
+    memeFeed: null,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i]);
+    if (arg === "--once") opts.once = true;
+    else if (arg === "--sample") {
+      opts.sample = true;
+      opts.once = true;
+    } else if (arg === "--json") opts.json = true;
+    else if (arg === "--help" || arg === "-h") opts.help = true;
+    else if (arg === "--root") {
+      const v = argv[++i];
+      if (!v) throw new RangeError("--root requires a directory");
+      opts.root = path.resolve(v);
+    } else if (arg === "--state-dir") {
+      const v = argv[++i];
+      if (!v) throw new RangeError("--state-dir requires a directory");
+      opts.stateDir = path.resolve(v);
+    } else if (arg === "--meme-feed") {
+      const v = argv[++i];
+      if (!v) throw new RangeError("--meme-feed requires a file path");
+      opts.memeFeed = path.resolve(v);
+    } else {
+      throw new RangeError(`Unknown option: ${redactRelaySecrets(arg).slice(0, 64)}`);
+    }
+  }
+  return opts;
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  let opts;
+  try {
+    enforceRelayDisarmed(env);
+    opts = parseRelayCliArgs(argv);
+  } catch (err) {
+    process.stderr.write(`[solana_laserstream_relay] ${safeRelayError(err, 220)}\n`);
+    return EXIT.USAGE;
+  }
+
+  if (opts.help) {
+    process.stdout.write(
+      "Usage: node deploy/solana_laserstream_relay.mjs [--sample] [--once] [--root DIR] [--state-dir DIR] [--meme-feed FILE] [--json]\n",
+    );
+    return EXIT.OK;
+  }
+
+  const frames = opts.sample ? buildSampleRelayFrames() : [];
+  const transport = createReplayTransport({ frames });
+  const relay = new SolanaLaserstreamRelay({
+    root: opts.root,
+    relayStateDir: opts.stateDir,
+    memeFeedPath: opts.memeFeed,
+    transport,
+    env,
+    persistStatus: Boolean(opts.stateDir),
+  });
+
+  const startRes = await relay.start();
+  const status = await relay.stop(startRes.halted ? "global_halt" : "once_complete");
+  if (opts.json || opts.once) {
+    process.stdout.write(`${serializeJsonSafe(status, opts.json ? 0 : 2)}\n`);
+  }
+  return startRes.exitCode;
+}
+
+const isMain =
+  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isMain) {
+  const code = await main();
+  process.exitCode = code;
+}
