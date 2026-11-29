@@ -37,6 +37,7 @@ import math
 import os
 import secrets
 from datetime import date
+from decimal import Context, Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -52,6 +53,9 @@ MAX_ORDERS_DAY = 1200         # 392 orders in one UTC day (the stack_max testnet
 MAX_ORDER_EQUITY = 0.40       # 0.148 of equity in one order on any coin but the hedge (stack_max paper); hl_core's coin cap is 0.40
 DAY_LOSS_SOFT = 0.5           # of the runner's day-loss limit: 4 % for the stacks (limit 8 %), 1.5 % for hl_core (3 %). Worst day seen 0.9 %
 TOL = 1e-6
+O4_MAX_ALERT_AGE_MS = 30_000
+APEX_SELF_DEFENCE_NO_HOLD = "APEX_SELF_DEFENCE_NO_HOLD"
+APEX_MANIPULATION_ALERT_INVALID = "APEX_MANIPULATION_ALERT_INVALID"
 
 
 def _now_epoch_s(now) -> float:
@@ -85,16 +89,66 @@ def _sides(q: float) -> str:
     return "long" if q > 0 else "short"
 
 
+def _unique_object(pairs) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate manipulation alert key")
+        result[key] = value
+    return result
+
+
+def _validate_alert_numbers(value) -> None:
+    if isinstance(value, Mapping):
+        for child in value.values():
+            _validate_alert_numbers(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _validate_alert_numbers(child)
+    elif ((isinstance(value, Decimal) and not value.is_finite()) or
+          (isinstance(value, float) and not math.isfinite(value))):
+        raise ValueError("non-finite manipulation alert data")
+
+
+def _alert_tokens(alert, now_s: float) -> frozenset[str]:
+    if not isinstance(alert, Mapping):
+        raise ValueError("manipulation alert must be an object")
+    stamp = alert.get("now_ms")
+    if (type(stamp) is not int or stamp <= 0 or
+            not 0 <= Decimal(str(now_s)) * 1000 - stamp <= O4_MAX_ALERT_AGE_MS):
+        raise ValueError("manipulation alert is stale or has an invalid timestamp")
+    _validate_alert_numbers(alert)
+    clear = False
+    if "o4_vetoed_tokens" in alert:
+        tokens = alert["o4_vetoed_tokens"]
+    else:
+        defence = alert["self_defence"]
+        verdict = defence["verdict"]
+        if verdict not in (APEX_SELF_DEFENCE_NO_HOLD, "CLEAR"):
+            raise ValueError("unrecognized O4 verdict")
+        active = verdict == APEX_SELF_DEFENCE_NO_HOLD
+        if defence.get("apex_self_defence_no_hold", active) is not active:
+            raise ValueError("conflicting O4 verdict")
+        clear = not active
+        tokens = [alert["token"]]
+    if not isinstance(tokens, list) or any(not isinstance(t, str) or not t or t != t.strip() for t in tokens):
+        raise ValueError("invalid O4 token list")
+    return frozenset() if clear else frozenset(t.upper() for t in tokens)
+
+
 class OrderGate:
     """One cycle's gate. state: the runner's folder. now: the cycle's naive UTC time. max_coin: the Risk Officer's coin cap.
     day_start: the equity the UTC day started at (risk.json), None when unknown. max_day: the runner's day-loss limit, as a share.
-    spot_qty: the hedge coin's spot held when the orders go, None when it could not be read. The caller sets it just before execute."""
+    spot_qty: the hedge coin's spot held when the orders go, None when it could not be read. The caller sets it just before execute.
+    O4 is opt-in via an alert object or path (also APEX_MANIPULATION_ALERT_PATH). A configured file must contain
+    a fresh O4 snapshot, with an empty o4_vetoed_tokens list for a clear snapshot."""
 
     def __init__(self, state: Path, now, max_coin: float, day_start: Optional[float], max_day: float, hedge_coin: str = "HYPE",
                  spot_qty: Optional[float] = 0.0, label: str = "", venue: str = "",
                  max_orders_cycle: Optional[int] = None, max_orders_day: Optional[int] = None,
                  max_order_equity: Optional[float] = None, day_loss_soft: Optional[float] = None,
-                 max_orders_minute: Optional[int] = None):
+                 max_orders_minute: Optional[int] = None, *, manipulation_alert_path: str | Path | None = None,
+                 manipulation_alert: Optional[Mapping] = None):
         self.state, self.now, self.max_coin, self.day_start, self.max_day = Path(state), now, float(max_coin), day_start, float(max_day)
         self.hedge_coin, self.spot_qty, self.label, self.venue = hedge_coin, spot_qty, label or str(state), venue
         self.max_orders_cycle = int(MAX_ORDERS_CYCLE if max_orders_cycle is None else max_orders_cycle)      # the module's figures, read now
@@ -104,6 +158,10 @@ class OrderGate:
         self.day_loss_soft = float(DAY_LOSS_SOFT if day_loss_soft is None else day_loss_soft)
         self.day = str(now.date())
         self._now_s = _now_epoch_s(now)
+        self.manipulation_alert_path = manipulation_alert_path
+        if manipulation_alert_path is None:
+            self.manipulation_alert_path = os.getenv("APEX_MANIPULATION_ALERT_PATH") or None
+        self.manipulation_alert = manipulation_alert
         self._count: Optional[int] = None
         self._recent: Optional[List[List[float]]] = None
         self._note = ""
@@ -191,6 +249,44 @@ class OrderGate:
         return n2
 
     # ------------------------------------------------------------------ the checks
+    def _read_manipulation_alert(self) -> frozenset[str] | None:
+        try:
+            tokens = frozenset()
+            if self.manipulation_alert_path is not None:
+                # A previous valid .bak cannot clear a damaged or missing current snapshot.
+                raw = Path(self.manipulation_alert_path).read_text(encoding="utf-8")
+                alert = json.loads(raw, object_pairs_hook=_unique_object, parse_float=Decimal, parse_constant=Decimal)
+                tokens = _alert_tokens(alert, self._now_s)
+            if self.manipulation_alert is not None:
+                tokens |= _alert_tokens(self.manipulation_alert, self._now_s)
+            return tokens
+        except (OSError, ValueError, TypeError, KeyError, DecimalException, RecursionError):
+            return None
+
+    def check_manipulation_veto(self, order, pos: Mapping[str, float], passed: List,
+                                tokens: frozenset[str] | None) -> Optional[str]:
+        if order.reduce_only:
+            return None
+        if tokens is not None and order.coin.upper() not in tokens:
+            return None
+        try:
+            current = Decimal(str(pos.get(order.coin, 0)))
+            if current.is_finite():
+                with localcontext(Context(prec=50)) as ctx:
+                    ctx.traps[Inexact] = True
+                    reducible = -order.side * current
+                    if order.coin == self.hedge_coin and order.side == -1 and self.spot_qty is not None:
+                        spot = Decimal(str(self.spot_qty))
+                        if spot.is_finite() and spot > 0:
+                            reducible = current + spot
+                    # A same-side order could already have filled, so count it against the exit capacity.
+                    reserved = sum(Decimal(str(o.qty)) for o in passed if o.coin == order.coin and o.side == order.side)
+                    if reserved + Decimal(str(order.qty)) <= reducible:
+                        return None
+        except DecimalException:
+            pass
+        return APEX_MANIPULATION_ALERT_INVALID if tokens is None else APEX_SELF_DEFENCE_NO_HOLD
+
     def _reduces(self, o, pos: Mapping[str, float]) -> bool:
         if o.reduce_only:
             return True
@@ -239,6 +335,9 @@ class OrderGate:
         if self._note:
             whole.append(self._note)
         passed, blocked, lines = [], {}, []
+        blocked_codes = {}
+        alert_pending = self.manipulation_alert_path is not None or self.manipulation_alert is not None
+        alert_tokens = frozenset()
         reserved = 0
         cloids, opened = set(), set()
         for i, o in enumerate(orders, 1):
@@ -250,6 +349,14 @@ class OrderGate:
                 why.append(f"duplicate: client id {o.cloid} already in this cycle")
             reduces = fmt_ok and self._reduces(o, pos)
             if fmt_ok and not o.reduce_only:
+                if alert_pending:
+                    alert_tokens = self._read_manipulation_alert()
+                    alert_pending = False
+                if alert_tokens is None or alert_tokens:
+                    code = self.check_manipulation_veto(o, pos, passed, alert_tokens)
+                    if code is not None:
+                        why.append(code)
+                        blocked_codes[o.coin] = code
                 cur = float(pos.get(o.coin, 0.0))
                 usd = o.qty * o.mid
                 if not reduces:
@@ -306,6 +413,8 @@ class OrderGate:
                    "sent_minute_before": before_min, "sent_minute": self.sent_minute(),
                    "submissions_planned": planned_submissions, "submissions_reserved": reserved,
                    "day_loss": None if loss is None else round(loss, 5), "day_loss_soft": round(soft, 5)}
+        if blocked_codes:
+            summary["blocked_codes"] = blocked_codes
         return passed, blocked, summary
 
     def _ticket(self, i: int, n: int, o, ok: bool, why: List[str], equity: float, pos: Mapping[str, float], targets: dict, reduces: bool) -> str:
