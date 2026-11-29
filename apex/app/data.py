@@ -3428,6 +3428,25 @@ _FLEET_LOCK_STATES = frozenset({"VERIFIED", "INVALID", "MISSING", "UNCHECKED"})
 _FLEET_BOT_POSTURES = frozenset({"DISARMED_BOT_READY", "MISSING_OR_UNSAFE", "UNKNOWN"})
 _FLEET_LANES = frozenset({"LANE_A", "LANE_B"})
 _FLEET_RUST_KERNELS = ("meme_shield", "jito_ev", "hl_alo")
+_FLEET_SOLANA_AMM_KERNELS = (
+    "solana_clmm_quote",
+    "solana_dlmm_quote",
+    "solana_cpmm_quote",
+    "solana_cycle_prescreen",
+    "solana_cycle_borrow",
+)
+_FLEET_MULTICHAIN_AMM_KERNELS = (
+    "mc_evm_v3_v4",
+    "mc_curve_stableswap",
+    "mc_woofi_pmm",
+    "mc_sui_deepbook_clob",
+    "mc_cycle_borrow",
+)
+_FLEET_ALL_RUST_KERNELS = (
+    *_FLEET_RUST_KERNELS,
+    *_FLEET_SOLANA_AMM_KERNELS,
+    *_FLEET_MULTICHAIN_AMM_KERNELS,
+)
 _FLEET_RUST_KERNEL_STATES = frozenset({"rust", "python", "disabled", "unknown"})
 _PINNED_MEV_BYTECODE_DIGEST = "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
 _COUNTDOWN_STATES = frozenset({"COUNTDOWN", "WINDOW_OPEN", "MATURED"})
@@ -3707,8 +3726,13 @@ def _load_fleet_live_audit(path: Optional[Path] = None) -> Optional[dict]:
                 "rust_enabled": False,
                 "rust_version": None,
                 "kernels": {},
+                "all_kernels": {},
+                "kernel_groups": {"speed_stack": {}, "solana_amm": {}, "multichain_amm": {}},
                 "active_rust_kernels_count": 0,
-                "total_kernels_count": len(_FLEET_RUST_KERNELS),
+                "total_kernels_count": len(_FLEET_ALL_RUST_KERNELS),
+                "speed_stack_active_count": 0,
+                "solana_amm_active_count": 0,
+                "multichain_amm_active_count": 0,
                 "speed_stack_registered": False,
                 "speed_stack_wheel_active": False,
                 "hot_path_wired": False,
@@ -3804,13 +3828,44 @@ def _load_fleet_live_audit(path: Optional[Path] = None) -> Optional[dict]:
 
     raw_rust = raw.get("rust_hot_path") if isinstance(raw.get("rust_hot_path"), dict) else {}
     raw_kernels = raw_rust.get("kernels") if isinstance(raw_rust.get("kernels"), dict) else {}
-    kernels: Dict[str, str] = {}
-    for k in _FLEET_RUST_KERNELS:
-        st_k = str(raw_kernels.get(k) or "unknown").strip().lower()
-        kernels[k] = st_k if st_k in _FLEET_RUST_KERNEL_STATES else "unknown"
+    raw_all_kernels = raw_rust.get("all_kernels") if isinstance(raw_rust.get("all_kernels"), dict) else {}
+    raw_groups = raw_rust.get("kernel_groups") if isinstance(raw_rust.get("kernel_groups"), dict) else {}
+    raw_ss = raw_groups.get("speed_stack") if isinstance(raw_groups.get("speed_stack"), dict) else {}
+    raw_sol = raw_groups.get("solana_amm") if isinstance(raw_groups.get("solana_amm"), dict) else {}
+    raw_mc = raw_groups.get("multichain_amm") if isinstance(raw_groups.get("multichain_amm"), dict) else {}
+
+    def _clean_kernel_state(val: object) -> str:
+        st_k = str(val or "unknown").strip().lower()
+        return st_k if st_k in _FLEET_RUST_KERNEL_STATES else "unknown"
+
+    kernels: Dict[str, str] = {
+        k: _clean_kernel_state(raw_kernels.get(k) or raw_all_kernels.get(k) or raw_ss.get(k))
+        for k in _FLEET_RUST_KERNELS
+    }
+    solana_amm_kernels: Dict[str, str] = {
+        k: _clean_kernel_state(raw_all_kernels.get(k) or raw_kernels.get(k) or raw_sol.get(k))
+        for k in _FLEET_SOLANA_AMM_KERNELS
+    }
+    multichain_amm_kernels: Dict[str, str] = {
+        k: _clean_kernel_state(raw_all_kernels.get(k) or raw_kernels.get(k) or raw_mc.get(k))
+        for k in _FLEET_MULTICHAIN_AMM_KERNELS
+    }
+    all_kernels: Dict[str, str] = {
+        **kernels,
+        **solana_amm_kernels,
+        **multichain_amm_kernels,
+    }
+    has_extended_kernels = (
+        isinstance(raw_rust.get("kernel_groups"), dict)
+        or any(k in raw_all_kernels or k in raw_kernels for k in (*_FLEET_SOLANA_AMM_KERNELS, *_FLEET_MULTICHAIN_AMM_KERNELS))
+    )
     rver_raw = str(raw_rust.get("rust_version") or "").strip()
     rust_version = rver_raw if _LIVE_TRACK_SEMVER_RE.fullmatch(rver_raw) else None
-    active_rust = sum(1 for v in kernels.values() if v == "rust")
+    speed_stack_active = sum(1 for v in kernels.values() if v == "rust")
+    solana_amm_active = sum(1 for v in solana_amm_kernels.values() if v == "rust")
+    multichain_amm_active = sum(1 for v in multichain_amm_kernels.values() if v == "rust")
+    active_rust = speed_stack_active + solana_amm_active + multichain_amm_active
+    total_kernels = len(_FLEET_ALL_RUST_KERNELS) if has_extended_kernels else len(_FLEET_RUST_KERNELS)
 
     raw_stance = raw.get("operating_stance_summary") if isinstance(raw.get("operating_stance_summary"), dict) else {}
     cc_raw = str(raw_stance.get("control_center_version") or "").strip()
@@ -3859,8 +3914,17 @@ def _load_fleet_live_audit(path: Optional[Path] = None) -> Optional[dict]:
             "rust_enabled": raw_rust.get("rust_enabled") is True,
             "rust_version": rust_version,
             "kernels": kernels,
+            "all_kernels": all_kernels,
+            "kernel_groups": {
+                "speed_stack": kernels,
+                "solana_amm": solana_amm_kernels,
+                "multichain_amm": multichain_amm_kernels,
+            },
             "active_rust_kernels_count": active_rust,
-            "total_kernels_count": len(_FLEET_RUST_KERNELS),
+            "total_kernels_count": total_kernels,
+            "speed_stack_active_count": speed_stack_active,
+            "solana_amm_active_count": solana_amm_active,
+            "multichain_amm_active_count": multichain_amm_active,
             "speed_stack_registered": raw_rust.get("speed_stack_registered") is True,
             "speed_stack_wheel_active": raw_rust.get("speed_stack_wheel_active") is True,
             "hot_path_wired": raw_rust.get("hot_path_wired") is True,
