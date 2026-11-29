@@ -21,6 +21,20 @@ LTV = 0.65
 MAINT = 0.05                 # HYPE's 10x perp maintenance margin is half its initial margin
 LIQ_AT = 0.95                # the published portfolio margin ratio
 
+# B2 representatives fixed from the original low-leverage PM and diversified multi records.
+CANONICAL_PM_VARIANTS = frozenset({"pm_core_10", "multi_10"})
+ARCHIVED_NOISY_PM_VARIANTS = frozenset({
+    "pm_core_15", "pm_core_20", "multi_20", "multi_30", "pm_core_7", "pm_core_w",
+    "pm_core_c2", "pm_core_c", "pm_core_n", "pm_core_m", "pm_core_b", "pm_core_90",
+    "pm_core_band", "pm_core_slow",
+})
+
+
+def select_pm_variants(results: dict, *, canonical_only: bool = False) -> dict:
+    """Select the PM/multi family for reporting without ranking on observed scores."""
+    names = CANONICAL_PM_VARIANTS if canonical_only else CANONICAL_PM_VARIANTS | ARCHIVED_NOISY_PM_VARIANTS
+    return {name: row for name, row in results.items() if name in names}
+
 
 def liq_rise(units: float) -> float:
     """The rise from the last reference at which the published formula liquidates, with b borrowed per unit. Our reading, and unconfirmed."""
@@ -50,7 +64,7 @@ def legacy(d: pd.DataFrame) -> pd.Series:
     return pm_hype(d, 1 / ROT_CAPITAL, borrow=0.0, rise=LIQ_RISE)[0]
 
 
-def run() -> None:
+def run(*, canonical_only: bool = False) -> None:
     from .broad import load_universe, run as broad_run, sleeves as broad_sleeves
     from .hl_multi import TOP, throttled
     from .hl_search2 import fixed_with_margin
@@ -70,7 +84,7 @@ def run() -> None:
     def book(h: pd.Series) -> pd.Series:
         return (0.5 * bc + 0.5 * h).dropna()[start:HOLD_END]
 
-    for units in LEVELS:
+    for units in LEVELS[:1] if canonical_only else LEVELS:
         h, _, c = pm_hype(d, units)
         r = book(h)
         print(f"L {units}: liquidation level +{liq_rise(units):.0%}, resizes {c['resizes']}, liquidations {c['liquidations']}, sleeve Sharpe {sharpe(h[start:HOLD_END], 365):.2f}, sleeve trailing 12m {(1 + h[:HOLD_END].iloc[-365:]).prod() - 1:+.2%}", flush=True)
@@ -87,4 +101,8 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    run()
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--canonical-only", action="store_true")
+    run(canonical_only=parser.parse_args().canonical_only)

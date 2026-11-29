@@ -68,6 +68,21 @@ USDC_TOKEN = 0
 ML_SCALE = 2.82                    # the median vol scale of xs_ml_net over its record, until it has 30 live days
 PM_LEVELS = (("pm_core_10", 1.0), ("pm_core_15", 1.5), ("pm_core_20", 2.0))
 
+# The original registered stack and its capped counterpart. stack_guard is the
+# guarded comparator recorded alongside this family by xyz_shadow.
+CANONICAL_FULL_STACK_VARIANTS = frozenset({"full_stack", "full_stack_c"})
+ARCHIVED_NOISY_FULL_STACK_VARIANTS = frozenset({
+    "full_stack_7", "full_stack_w", "full_stack_c2", "full_stack_u", "full_stack_u30",
+    "full_stack_n", "full_stack_m", "full_stack_b", "full_stack_90", "full_stack_max", "stack_guard",
+})
+ROTATION_RESTATEMENT = "rotation_calm_restatement_seen_dates_NOT_EVIDENCE.parquet"
+
+
+def select_full_stack_variants(results: dict, *, canonical_only: bool = False) -> dict:
+    """Select comparable rows from the full-stack family (including xyz_shadow reports)."""
+    names = CANONICAL_FULL_STACK_VARIANTS if canonical_only else CANONICAL_FULL_STACK_VARIANTS | ARCHIVED_NOISY_FULL_STACK_VARIANTS
+    return {name: row for name, row in results.items() if name in names}
+
 
 def rebuild_funding(premium: pd.Series) -> pd.Series:
     """Binance's published formula on hourly premium closes, as a rate per day. Uses the 8-hour form for every coin, since a coin's interval
@@ -392,7 +407,8 @@ def canonical_spot_filter(
     return accepted, rejected, market
 
 
-def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> Dict[str, pd.DataFrame]:
+def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs", *,
+                  require_canonical_spot: bool = False) -> Dict[str, pd.DataFrame]:
     """The research files extended with recent days, so positions on the first forward day are what the rules would really hold."""
     from ..live import oms_switches as sw
     base = load_pairs(quiet=True)
@@ -408,7 +424,7 @@ def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> 
     pair_map = {perp: PAIRS[perp] for perp in base if perp in PAIRS}
     spot_meta, spot_ctx = once({"type": "spotMetaAndAssetCtxs"})
     blocking, _ = verify_spot_pairs(pair_map, spot_meta, spot_ctx, root, now_ms)     # audit S10, any switch: a changed or unresolvable instrument is not priced
-    if sw.CANONICAL_SPOT_ONLY:
+    if sw.CANONICAL_SPOT_ONLY or require_canonical_spot:
         accepted, _, market = canonical_spot_filter(pair_map, once, base)
         allowed = set(accepted)
     else:
@@ -967,13 +983,43 @@ def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     return (now - pd.Timestamp(json.loads(p.read_text(encoding="utf-8"))["ran"])) >= pd.Timedelta(hours=RUN_EVERY_H)
 
 
-def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional[Callable] = None, get: Callable = keepalive.get) -> dict:
+def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional[Callable] = None,
+        get: Callable = keepalive.get, *, canonical_only: bool = False) -> dict:
     """get: requests.get on a kept-alive connection (http_keepalive) for Binance's premium files; fetch: hl_data.post, which is too."""
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
     fetch = fetch or (lambda body: post(body, pause=1.5))
     state.mkdir(parents=True, exist_ok=True)
     with close_timing.building(state, now):                # switch on only: the loops wait for this build instead of trading the old file
-        return _run(state, now, fetch, get)
+        out = _run(state, now, fetch, get)
+    if canonical_only:
+        from ..hl_pm import ARCHIVED_NOISY_PM_VARIANTS
+        archives = ARCHIVED_NOISY_PM_VARIANTS | ARCHIVED_NOISY_FULL_STACK_VARIANTS
+        return {name: row for name, row in out.items() if name not in archives}
+    return out
+
+
+def restate_rotation_calm(now: Optional[pd.Timestamp] = None, fetch: Optional[Callable] = None) -> Path:
+    """Owner-run retrospective comparison with today's canonical universe, written to a separate record."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    fetch = fetch or (lambda body: post(body, pause=1.5))
+    dest = STATE / ROTATION_RESTATEMENT
+    with tempfile.TemporaryDirectory() as scratch:
+        pairs = refresh_pairs(int(now.timestamp() * 1000), fetch, Path(scratch), require_canonical_spot=True)
+        if not pairs or "XMR" in pairs:
+            raise ValueError("Expected a populated canonical universe without the historical XMR1 pair")
+        net = rotation_book(pairs, margin=True, max_rise=MAX_RISE, live=True)[0]
+        net = net[net.index >= START]
+        if pd.Timestamp("2026-11-20") not in net.index or not np.isfinite(net).all():
+            raise ValueError("Canonical restatement is missing the anomaly day or has invalid returns")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".parquet", delete=False) as handle:
+            tmp = Path(handle.name)
+        try:
+            net.to_frame("net").assign(classification="SEEN_DATES_NOT_EVIDENCE").to_parquet(tmp)
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return dest
 
 
 def _run(state: Path, now: pd.Timestamp, fetch: Callable, get: Callable) -> dict:
@@ -1052,4 +1098,15 @@ def _run(state: Path, now: pd.Timestamp, fetch: Callable, get: Callable) -> dict
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(), indent=1))
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--canonical-only", action="store_true", help="Show canonical family rows in the report.")
+    mode.add_argument("--restate-rotation-calm", action="store_true",
+                      help="Owner action. Write a separate canonical seen-dates restatement.")
+    args = parser.parse_args()
+    if args.restate_rotation_calm:
+        print(restate_rotation_calm())
+    else:
+        print(json.dumps(run(canonical_only=args.canonical_only), indent=1))

@@ -15,9 +15,11 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -96,6 +98,87 @@ BANNED = re.compile(r"spoof|wash[ -]?trad|paint(ing)? the|pump[ -]and|sybil|mart
 FRONT_RUN = re.compile(r"front[ -]?run", re.I)
 UNREADABLE = re.compile(r"\b(okx|coinbase|kraken|bitfinex|bybit|bithumb|mexc|polymarket|kalshi|nansen|glassnode|kaiko|tardis|deribit)\b", re.I)
 
+# Supplemental settled studies from the Track F #9 retriage. The directional
+# Binance family is closed as a proposal. Basis remains an input to other desks.
+CLOSED_RETRIAGE = (
+    "roc_reset", "buy_the_breakers", "lead_lag", "lead_lag_maker_c243", "hour_season",
+    "volume_jam", "traffic_density", "traffic_bottleneck", "silence_duration_long",
+    "higher_moments", "seismic_stress", "kurtosis_shock", "skew_collapse",
+    "contract_spec_changes", "tick_size_widen", "tick_step_signal", "tick_vol_ratio",
+    "contract_basis_drift", "contract_spec_fade", "quote_swap", "trading_fee_hike",
+    "delist_last_minutes", "delisting_liquidation_recovery", "aftershock_decay", "omori_tail", "omori_decay",
+    "binance_spot_basis", "directional_binance_spot_basis", "basis_flip_signal", "spot_perp_depth",
+)
+
+# Track F #9 routes, including the queued names listed under each family.
+TARGET_FAMILIES = {
+    ("H13", "DESK_10_FLOW_DETECTIVE"): ("kimchi_arb_upbit", "upbit_premium_revert", "korea_night_isolation",
+        "krw_parity_spread", "upbit_settle", "basis_vol_regime", "listing_kimchi_delay", "upbit_q4_tax"),
+    ("R2", "DESK_06_RATE"): ("product_yield_hedged", "stable_earn_hedge", "supply_yield_spike",
+        "launchpool_hedge", "lp_staking_yield", "rate_arb"),
+    ("H10", "DESK_10_FLOW_DETECTIVE"): ("delist_basis_binance", "delist_basis_drift", "spot_delist_spread",
+        "delist_spot_drift", "future_delist_convergence", "delist_peers"),
+    ("I2", "DESK_10_FLOW_DETECTIVE"): ("stable_peg", "stable_spread_hedge", "stable_gap", "stable_basis_roll",
+        "staked_discount", "staked_premium", "depeg_with_redemption"),
+    ("H15", "DESK_10_FLOW_DETECTIVE"): ("token_migration", "token_swap_arb", "contract_swap_basis",
+        "okx_binance_gap", "binance_okx_fade"),
+    ("S3", "DESK_08_SESSION"): ("cme_settlement", "cme_settlement_convergence", "crypto_sessions"),
+    ("O2", "DESK_05_LIQ_ORACLE"): ("round_numbers", "round_number_trap", "round_anchor_fade",
+        "round_oi_revert", "market_cap_rounding", "cascade_follow"),
+    ("MT5_DEMO", "DESK_08_SESSION"): ("cfd_triple_swap", "ic_swap_wed", "mt5_demo"),
+}
+
+# llm_desk imports this module for its provider key in the fund tick. Keep that
+# shared entry point free of the research-only guard by running the guard in a
+# separate interpreter. Only proposal fields or the public routing brief cross
+# the process boundary. The worker never invokes a provider or an order path.
+_GUARD_WORKER = """
+import json
+import sys
+from apex import idea_generator_guard as guard
+
+request = json.load(sys.stdin)
+if request["mode"] == "brief":
+    result = {
+        "closed": [name for study in guard.CLOSED_STUDIES for name in (study.study_id, *study.aliases)],
+        "desks": [desk.name for desk in guard.MASTER_STRATEGY_DESKS],
+        "levers": sorted(guard.PUSH_FURTHER_LEVERS),
+    }
+else:
+    fields = request["fields"]
+    raw = fields.get("push_further")
+    try:
+        fields["push_further"] = guard.PushFurtherJustification(**raw) if raw is not None else None
+        decision = guard.evaluate_proposal(guard.ResearchProposal(**fields),
+                                           extra_closed_names=request["extra_closed_names"])
+        result = decision.to_dict()
+    except (ValueError, TypeError):
+        result = {"error": "invalid guard fields or Push-Further justification"}
+json.dump(result, sys.stdout, ensure_ascii=True)
+"""
+
+
+def _run_guard(request: dict) -> dict:
+    try:
+        worker = subprocess.run([sys.executable, "-c", _GUARD_WORKER], cwd=ROOT, input=json.dumps(request),
+                                capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        return json.loads(worker.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ValueError("closed-study guard unavailable") from None
+
+
+@lru_cache(maxsize=1)
+def _guard_brief() -> str:
+    info = _run_guard({"mode": "brief"})
+    closed = sorted({name for name in (*CLOSED_RETRIAGE, *info["closed"])
+                     if not re.search(r"sharpe|holdout|abliteration", name, re.I)})
+    desks = ", ".join(info["desks"])
+    targets = ", ".join(f"{names[0]} to {target}" for (target, _), names in TARGET_FAMILIES.items())
+    return (f"Target a Master Strategy desk: {desks}. Specific routes: {targets}.\n"
+            f"Closed studies and aliases: {', '.join(closed)}. A distinct follow-up requires a push_further "
+            "object with lever, distinct_delta and unopened_data_plan. Allowed levers: "
+            f"{', '.join(info['levers'])}.")
+
 
 def tried_names(log_text: str) -> list[str]:
     """Every registered cluster's name, with no result attached. A backticked name on a line about a cluster, or in a results table's first column."""
@@ -110,7 +193,8 @@ def build_brief(lens: str, per_lens: int, tried: Iterable[str], notes: str = "")
     desk = f"Desk notes:\n{notes}\n\n" if notes else ""
     return (f"Lens for this batch: {LENSES[lens]}\n\nPropose {per_lens} ideas.\n\n{DATA}\n\n{CONSTRAINTS}\n\n{desk}"
             f"Already registered here, so do not repeat these or light variations of them:\n{', '.join(tried)}\n\n"
-            "Also already tried and failed: ICT and smart money concepts, pyramiding, minute-level deep learning, positioning from open interest and long/short ratios, sector momentum, hash ribbon, fear and greed timing.")
+            "Also already tried and failed: ICT and smart money concepts, pyramiding, minute-level deep learning, positioning from open interest and long/short ratios, sector momentum, hash ribbon, fear and greed timing.\n\n"
+            + _guard_brief())
 
 
 def parse_ideas(text: str) -> list[dict]:
@@ -128,10 +212,10 @@ def _tokens(name: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", name.lower()) if t}
 
 
-def screen(idea: dict, tried: Iterable[str]) -> list[str]:
-    """Why an idea cannot enter the queue, empty if it can. Screens form only: whether an idea is any good is for the test."""
-    why = [f"missing {f}" for f in REQUIRED if not str(idea.get(f, "")).strip()]
-    body = " ".join(str(idea.get(f, "")) for f in REQUIRED)
+def _screen(idea: dict, tried: Iterable[str]) -> tuple[list[str], dict]:
+    fields = {f: str(idea[f]).strip() if idea.get(f) is not None else "" for f in REQUIRED}
+    why = [f"missing {f}" for f, value in fields.items() if not value]
+    body = " ".join(fields.values())
     # Others front-running is a mechanism to describe. Only our own signal doing it is banned.
     hit = BANNED.search(FRONT_RUN.sub(" ", body)) or FRONT_RUN.search(str(idea.get("signal", "")))
     if hit:
@@ -139,13 +223,43 @@ def screen(idea: dict, tried: Iterable[str]) -> list[str]:
     src = UNREADABLE.search(" ".join(str(idea.get(f, "")) for f in ("inputs", "signal", "universe")))
     if src:
         why.append(f"unreadable source: {src.group(0)}")
-    mine = _tokens(str(idea.get("name", "")))
+    mine = _tokens(fields["name"])
     for t in tried:
         other = _tokens(t)
         if mine and other and len(mine & other) / len(mine | other) >= 0.6:
             why.append(f"repeats {t}")
             break
-    return why
+    if any(not value for value in fields.values()):
+        return why, {}
+
+    slug = "_".join(re.findall(r"[a-z0-9]+", fields["name"].lower()))
+    target, desk = next((route for route, names in TARGET_FAMILIES.items()
+                         if any(f"_{name}_" in f"_{slug}_" for name in names)), (None, None))
+    try:
+        decision = _run_guard({"mode": "screen", "extra_closed_names": CLOSED_RETRIAGE, "fields": {
+            "name": fields["name"], "mechanism": fields["mechanism"], "signal": fields["signal"],
+            "universe": fields["universe"], "venue": str(idea.get("venue") or fields["inputs"]),
+            "horizon": fields["horizon"], "cost_model": fields["cost_estimate"],
+            "requested_desk_id": desk, "push_further": idea.get("push_further"),
+        }})
+    except ValueError as exc:
+        return why + [str(exc)], {}
+    if "error" in decision:
+        return why + [decision["error"]], {}
+    if not decision["accepted"]:
+        why.append(f"{decision['verdict_code']}: {decision['reason']}")
+    desk = decision["desk_id"]
+    target = target or {
+        "DESK_05_LIQ_ORACLE": "O2", "DESK_06_RATE": "R2",
+        "DESK_08_SESSION": "S3", "DESK_09_WEATHER": "I2",
+    }.get(desk, desk)
+    return why, {"target_desk": target, "desk_id": desk,
+                 "guard_verdict": decision["verdict_code"], "next_prereg_file": decision["next_prereg_file"]}
+
+
+def screen(idea: dict, tried: Iterable[str]) -> list[str]:
+    """Why an idea cannot enter the queue, empty if it passes the form and registry checks."""
+    return _screen(idea, tried)[0]
 
 
 def run_lens(client, lens: str, per_lens: int, tried: list[str], notes: str = "") -> dict:
@@ -164,8 +278,8 @@ def mill(client, per_lens: int = 5, lenses: Iterable[str] = LENSES, workers: int
     queue, rejected, seen = [], [], list(tried)
     for b in batches:
         for idea in b["ideas"]:
-            why = screen(idea, seen)
-            row = {**idea, "lens": b["lens"]}
+            why, tags = _screen(idea, seen)
+            row = {**idea, **tags, "lens": b["lens"]}
             if why:
                 rejected.append({**row, "why": why})
             else:
@@ -219,7 +333,8 @@ def attack(client, ideas: list[dict], batch: int = 8, workers: int = 3) -> tuple
 def breed(client, reviewed: list[dict], n: int, notes: str, tried: list[str]) -> tuple[list[dict], int, str | None]:
     """New ideas from reviewed ones and a human or Claude's notes. `notes` is sent as written, so it must hold no results."""
     user = (f"Propose {n} new ideas.\n\n{DATA}\n\n{CONSTRAINTS}\n\nReviewed ideas:\n{json.dumps(reviewed, ensure_ascii=False)}\n\n"
-            f"Desk notes:\n{notes or 'none'}\n\nAlready registered, do not repeat:\n{', '.join(tried)}")
+            f"Desk notes:\n{notes or 'none'}\n\nAlready registered, do not repeat:\n{', '.join(tried)}\n\n"
+            + _guard_brief())
     try:
         r = client.complete(BREED_SYSTEM, user)
         return parse_ideas(r.text), int(r.usage.get("total_tokens", 0) or 0), None
@@ -230,24 +345,30 @@ def breed(client, reviewed: list[dict], n: int, notes: str, tried: list[str]) ->
 def tandem(client, start: dict, n_breed: int = 15, notes: str = "", top: int = 12, tried: list[str] | None = None) -> dict:
     """Attack a queue, breed from its best, attack the offspring. Returns the whole queue ordered for reading, highest reviewer score first."""
     tried = tried_names(EDGE_LOG.read_text(encoding="utf-8")) if tried is None else tried
-    queue = [dict(q) for q in start["queue"]]
+    queue, rejected = [], list(start.get("rejected", []))
+    seen = list(tried)
+    for old in start["queue"]:
+        why, tags = _screen(old, seen)
+        if why:
+            rejected.append({**old, **tags, "why": why})
+        else:
+            queue.append({**old, **tags})
+            seen.append(str(old["name"]))
     verdicts, tokens, errors = attack(client, queue)
     for q in queue:
         q["review"] = verdicts.get(str(q.get("name")))
     ranked = sorted(queue, key=lambda q: -(q["review"] or {}).get("survival", -1))
-    rejected = list(start.get("rejected", []))
     if n_breed > 0:
         kids, t, err = breed(client, ranked[:top], n_breed, notes, tried)
         tokens += t
         errors += [err] if err else []
-        seen = list(tried) + [str(q.get("name")) for q in queue]
         fresh = []
         for k in kids:
-            why = screen(k, seen)
+            why, tags = _screen(k, seen)
             if why:
-                rejected.append({**k, "lens": "breed", "why": why})
+                rejected.append({**k, **tags, "lens": "breed", "why": why})
             else:
-                fresh.append({**k, "lens": "breed"})
+                fresh.append({**k, **tags, "lens": "breed"})
                 seen.append(str(k["name"]))
         kv, t, errs = attack(client, fresh)
         tokens += t
