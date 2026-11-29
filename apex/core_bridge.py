@@ -548,11 +548,15 @@ def _amm_flag(value, what: str) -> bool:
     return bool(value)
 
 
-def _amm_items(value, what: str, n: Optional[int] = None) -> tuple:
+def _amm_items(value, what: str, n: Optional[int] = None, max_len: Optional[int] = None) -> tuple:
+    """A tuple or a list (nothing else: not bytes, a numpy array or a range), of exactly n items or at most max_len, its length
+    checked before any item is read."""
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"{what} must be a tuple or list")
     if n is not None and len(value) != n:
         raise ValueError(f"{what} has {n} fields")
+    if max_len is not None and len(value) > max_len:
+        raise ValueError(f"{what}: {len(value)} items, at most {max_len}")
     return tuple(value)
 
 
@@ -572,8 +576,8 @@ def _cpmm_pool(reserve_in, reserve_out, fee_num, fee_den, *, fee_on_output=False
 def _clmm_pool(sqrt_price_x64, liquidity, ticks, a_to_b, fee_ppm, sqrt_price_limit_x64, *, segment_fee_ppm=(), transfer_fee_in_bps=0,
                transfer_fee_in_max=_U64_MAX, transfer_fee_out_bps=0, transfer_fee_out_max=_U64_MAX) -> tuple:
     ticks = tuple((_amm_int(t[0], "tick sqrt_price_x64", 0, _U128_MAX), _amm_int(t[1], "tick liquidity_net", _I128_MIN, _I128_MAX))
-                  for t in (_amm_items(t, "a tick", 2) for t in _amm_items(ticks, "ticks")))
-    segments = tuple(_amm_int(f, "segment fee_ppm", 0, _U32_MAX) for f in _amm_items(segment_fee_ppm, "segment_fee_ppm"))
+                  for t in (_amm_items(t, "a tick", 2) for t in _amm_items(ticks, "ticks", max_len=MAX_TICKS)))
+    segments = tuple(_amm_int(f, "segment fee_ppm", 0, _U32_MAX) for f in _amm_items(segment_fee_ppm, "segment_fee_ppm", max_len=MAX_TICKS + 1))
     return (_amm_int(sqrt_price_x64, "sqrt_price_x64", 0, _U128_MAX), _amm_int(liquidity, "liquidity", 0, _U128_MAX), ticks,
             _amm_flag(a_to_b, "a_to_b"), _amm_int(fee_ppm, "fee_ppm", 0, _U32_MAX),
             _amm_int(sqrt_price_limit_x64, "sqrt_price_limit_x64", 0, _U128_MAX), segments,
@@ -586,7 +590,7 @@ def _dlmm_pool(active_id, bin_step, bins, swap_for_y, clock_unix_ts, *, base_fac
                transfer_fee_out_max=_U64_MAX) -> tuple:
     bins = tuple((_amm_int(b[0], "bin_id", _I32_MIN, _I32_MAX), _amm_int(b[1], "bin price_x64", 0, _U128_MAX),
                   _amm_int(b[2], "bin reserve_x", 0, _U64_MAX), _amm_int(b[3], "bin reserve_y", 0, _U64_MAX))
-                 for b in (_amm_items(b, "a bin", 4) for b in _amm_items(bins, "bins")))
+                 for b in (_amm_items(b, "a bin", 4) for b in _amm_items(bins, "bins", max_len=MAX_BINS)))
     return (_amm_int(active_id, "active_id", _I32_MIN, _I32_MAX), _amm_int(bin_step, "bin_step", 0, _U16_MAX), bins,
             _amm_flag(swap_for_y, "swap_for_y"), _amm_int(clock_unix_ts, "clock_unix_ts", _I64_MIN, _I64_MAX),
             _amm_int(base_factor, "base_factor", 0, _U16_MAX), _amm_int(filter_period, "filter_period", 0, _U16_MAX),
@@ -719,9 +723,11 @@ def _clmm_run(amount: int, pool) -> tuple:
     while remaining > 0 and s != limit:
         tick = ticks[i] if i < len(ticks) and (ticks[i][0] >= limit if a_to_b else ticks[i][0] <= limit) else None
         target = limit if tick is None else tick[0]
-        if target != s:
-            if liquidity == 0:
+        if target != s and liquidity == 0:               # a stretch with no liquidity: crossed for free if a tick ahead restores some
+            if tick is None:
                 raise ValueError("zero liquidity where input remains")
+            s = target
+        elif target != s:
             nxt, step_in, step_out, step_fee = _clmm_step(s, target, liquidity, remaining, segment_fees[i] if segment_fees else fee_ppm, a_to_b)
             remaining -= step_in + step_fee
             used += step_in + step_fee
@@ -931,9 +937,12 @@ def _optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, referral_bp
     def better(p, q) -> bool:
         return p is not None and (q is None or p[0] > q[0])
 
+    def central(r: int, lo: int, hi: int) -> bool:           # a kept probe in the middle half of [lo, hi] may be reused
+        return 4 * (r - lo) >= hi - lo and 4 * (r - lo) <= 3 * (hi - lo)
+
     step = lambda w: w * GOLDEN_NUM // GOLDEN_DEN       # noqa: E731
     a, b = borrow_min, borrow_max
-    if b - a > SEARCH_BRUTE_WIDTH:
+    if b - a > SEARCH_BRUTE_WIDTH:                       # solana_amm.rs: a drifted kept probe re-seeds both, so every step cuts to 3/4
         x1, x2 = b - step(b - a), a + step(b - a)
         f1, f2 = price(x1), price(x2)
         while b - a > SEARCH_BRUTE_WIDTH:
@@ -941,25 +950,34 @@ def _optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, referral_bp
                 a, x1, f1 = x1, x2, f2
                 if b - a <= SEARCH_BRUTE_WIDTH:
                     break
-                x2 = max(a + step(b - a), x1 + 1)
-                if x2 >= b:
-                    break
+                x2 = a + step(b - a)
+                if not (x1 < x2 and central(x1, a, b)):
+                    x1 = b - step(b - a)
+                    f1 = price(x1)
                 f2 = price(x2)
             else:
                 b, x2, f2 = x2, x1, f1
                 if b - a <= SEARCH_BRUTE_WIDTH:
                     break
-                x1 = min(b - step(b - a), x2 - 1)
-                if x1 <= a:
-                    break
+                x1 = b - step(b - a)
+                if not (x1 < x2 and central(x2, a, b)):
+                    x2 = a + step(b - a)
+                    f2 = price(x2)
                 f1 = price(x1)
     closed = _closed_form_borrow(hops, flash_fee_num, flash_fee_den, referral_bps)
     closed = None if closed is None else min(max(closed, borrow_min), borrow_max)
     best = None
-    for x in [*range(a, b + 1), *([] if closed is None else [closed])]:
+
+    def consider(x: int) -> None:
+        nonlocal best
         r = price(x)
         if r is not None and (best is None or r[0] > best[1][0] or (r[0] == best[1][0] and x < best[0])):
             best = (x, r)
+
+    for x in range(a, b + 1):                            # at most SEARCH_BRUTE_WIDTH + 1 borrows, never a list of them
+        consider(x)
+    if closed is not None:
+        consider(closed)
     if best is None:
         raise ValueError("no borrow in the range can be filled in full")
     borrow, (profit, out, fee) = best
@@ -1024,10 +1042,8 @@ def fast_cycle_fee_prescreen(hops) -> Dict[str, object]:
     and the product of every price and every (1 - fee) is taken in Q64.64, rounded down at each step, so it never overstates the
     cycle. Returns passed (the product is strictly above one) and product_q64. Raises ValueError for a zero price, a fee of 100 % or
     more, fewer than 2 or more than 4 hops, or a product beyond u128."""
-    rows = tuple(_amm_items(h, "a prescreen hop", 3) for h in _amm_items(hops, "hops"))
+    rows = tuple(_amm_items(h, "a prescreen hop", 3) for h in _amm_items(hops, "hops", max_len=MAX_HOPS))
     canon = tuple((_amm_int(p, "price_q64", 0, _U128_MAX), _amm_int(n, "fee_num", 0, _U64_MAX), _amm_int(d, "fee_den", 0, _U64_MAX)) for p, n, d in rows)
-    if len(canon) > MAX_HOPS:
-        raise ValueError("a cycle has 2 to 4 hops")
     return _amm_call("cycle_prescreen", _PRESCREEN_FIELDS, _prescreen_py, canon)
 
 
@@ -1055,9 +1071,7 @@ def fast_optimal_cycle_borrow(hops, flash_fee_num, flash_fee_den, borrow_max, *,
     without transfer fees (closed_form_borrow, else None). Returns borrow, amount_out, flash_fee, profit, evaluations,
     closed_form_borrow and profitable (profit > 0). Raises ValueError for an invalid hop, a flash fee above 100 %, an empty range, or a
     range with no feasible borrow."""
-    canon = tuple(_hop(h) for h in _amm_items(hops, "hops"))
-    if len(canon) > MAX_HOPS:
-        raise ValueError("a cycle has 2 to 4 hops")
+    canon = tuple(_hop(h) for h in _amm_items(hops, "hops", max_len=MAX_HOPS))
     args = (canon, _amm_int(flash_fee_num, "flash_fee_num", 0, _U64_MAX), _amm_int(flash_fee_den, "flash_fee_den", 0, _U64_MAX),
             _amm_int(flash_referral_bps, "flash_referral_bps", 0, _U16_MAX), _amm_int(borrow_min, "borrow_min", 0, _U64_MAX),
             _amm_int(borrow_max, "borrow_max", 0, _U64_MAX))

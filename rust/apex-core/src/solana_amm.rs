@@ -408,7 +408,8 @@ pub struct Tick {
 
 /// A concentrated-liquidity pool in a swap's view. `a_to_b` sells token A (the price falls); otherwise token B is sold (it rises).
 /// `ticks` are the initialised ticks the swap may cross, nearest first, strictly in the swap's direction (one at the current price
-/// may lead an `a_to_b` list), and must include every one between the current price and `sqrt_price_limit_x64`. The fee for the
+/// may lead an `a_to_b` list), and must include every one between the current price and `sqrt_price_limit_x64`. A stretch with no
+/// liquidity before a listed tick is crossed for free, as on chain; one with no tick left before the limit is a refusal. The fee for the
 /// stretch before the k-th crossing is `segment_fee_ppm[k]` when given (an adaptive-fee schedule, one entry per stretch), else
 /// `fee_ppm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,10 +579,14 @@ fn clmm_run(p: &ClmmPool, amount_in: u64) -> Result<ClmmQuote, AmmError> {
     while remaining > 0 && s != limit {
         let tick = p.ticks.get(i).filter(|t| if p.a_to_b { t.sqrt_price_x64 >= limit } else { t.sqrt_price_x64 <= limit });
         let target = tick.map_or(limit, |t| t.sqrt_price_x64);
-        if target != s {
-            if liquidity == 0 {
+        if target != s && liquidity == 0 {
+            // No liquidity between here and the next tick: the venue's step moves the price there for nothing (no input, no
+            // output, no fee) and crosses it. With no tick left before the limit, the input could only buy nothing: refused.
+            if tick.is_none() {
                 return Err(AmmError::ZeroLiquidity);
             }
+            s = target;
+        } else if target != s {
             let fee_ppm = if p.segment_fee_ppm.is_empty() { p.fee_ppm } else { p.segment_fee_ppm[i] };
             let step = clmm_step(s, target, liquidity, remaining, fee_ppm, p.a_to_b)?;
             let spent = step.amount_in + step.fee;
@@ -952,7 +957,8 @@ fn better(p: &Priced, q: &Priced) -> bool {
 /// The borrow in [borrow_min, borrow_max] that maximises the cycle's exact net, out - borrow - flash_fee(borrow, flash_fee_num,
 /// flash_fee_den, flash_referral_bps) (Kamino's fee, rounded up; the caller gives the reserve's rate, nothing is assumed). Each borrow is priced end
 /// to end through the hops' exact quotes; one that a hop refuses or cannot fill in full is infeasible. The search is a discrete
-/// golden section (exact for a unimodal net), narrowed to SEARCH_BRUTE_WIDTH and then tried point by point, beside the closed
+/// golden section (exact for a unimodal net) that always narrows to SEARCH_BRUTE_WIDTH in O(log width) prices, and then tries
+/// the at most SEARCH_BRUTE_WIDTH + 1 borrows left point by point, beside the closed
 /// form for two constant-product hops. The best net wins, the smaller borrow on a tie. A hop that is invalid in itself refuses the
 /// whole call, as does a range with no feasible borrow.
 pub fn optimal_cycle_borrow(
@@ -986,7 +992,16 @@ pub fn optimal_cycle_borrow(
         let fee = flash_fee(x, flash_fee_num, flash_fee_den, flash_referral_bps);
         Some((amount as i128 - x as i128 - fee as i128, amount, fee))
     };
+    // Integer probes cannot sit exactly at the golden ratio, and a kept probe's error grows by phi^2 relative to the interval
+    // each step (the review's [0, 8_088_119_724_573_015_171] drifted out after a few dozen steps). A kept probe is reused only
+    // while it lies in the middle half of the new interval and before the new probe; otherwise both are placed afresh. Every
+    // compared pair then lies in that middle half, so each step cuts the interval to at most 3/4 and the loop always narrows to
+    // SEARCH_BRUTE_WIDTH: at most ~154 steps of at most two prices each over the whole u64 range, ~1 price a step in practice.
     let step = |w: u64| (w as u128 * GOLDEN_NUM / GOLDEN_DEN) as u64;
+    let central = |r: u64, a: u64, b: u64| {
+        let (off, w) = ((r - a) as u128, (b - a) as u128);
+        4 * off >= w && 4 * off <= 3 * w
+    };
     let (mut a, mut b) = (borrow_min, borrow_max);
     if b - a > SEARCH_BRUTE_WIDTH {
         let (mut x1, mut x2) = (b - step(b - a), a + step(b - a));
@@ -997,9 +1012,10 @@ pub fn optimal_cycle_borrow(
                 if b - a <= SEARCH_BRUTE_WIDTH {
                     break;
                 }
-                x2 = (a + step(b - a)).max(x1 + 1);
-                if x2 >= b {
-                    break;
+                x2 = a + step(b - a);
+                if !(x1 < x2 && central(x1, a, b)) {
+                    x1 = b - step(b - a);
+                    f1 = price(x1);
                 }
                 f2 = price(x2);
             } else {
@@ -1007,9 +1023,10 @@ pub fn optimal_cycle_borrow(
                 if b - a <= SEARCH_BRUTE_WIDTH {
                     break;
                 }
-                x1 = (b - step(b - a)).min(x2 - 1);
-                if x1 <= a {
-                    break;
+                x1 = b - step(b - a);
+                if !(x1 < x2 && central(x2, a, b)) {
+                    x2 = a + step(b - a);
+                    f2 = price(x2);
                 }
                 f1 = price(x1);
             }
@@ -1076,7 +1093,7 @@ pub fn contract() -> String {
 pub mod pybind {
     use pyo3::exceptions::{PyTypeError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::PyBool;
+    use pyo3::types::{PyBool, PyList, PyTuple};
 
     use super::{AmmError, Bin, ClmmPool, CpmmPool, DlmmFeeParams, DlmmPool, Hop, Tick, TransferFee, MAX_BINS, MAX_HOPS, MAX_TICKS};
 
@@ -1128,13 +1145,24 @@ pub mod pybind {
         value.extract::<i128>()
     }
 
-    /// The items of a tuple or list (any sequence but a str), at most `max` of them.
+    /// The items of a tuple or a list, at most `max` of them. Nothing else is taken: not bytes, bytearray or memoryview (which
+    /// would read as small ints), not a numpy array, not a range or any other lazy sequence. The length is checked before a single
+    /// item is read, so an oversized input costs nothing.
     fn items<'py>(value: &Bound<'py, PyAny>, what: &str, max: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        let v = value.extract::<Vec<Bound<'py, PyAny>>>().map_err(|_| PyTypeError::new_err(format!("{what} must be a tuple or list")))?;
-        if v.len() > max {
-            return Err(PyValueError::new_err(format!("{what}: more than {max} items")));
+        let too_many = |n: usize| PyValueError::new_err(format!("{what}: {n} items, at most {max}"));
+        if let Ok(t) = value.cast::<PyTuple>() {
+            if t.len() > max {
+                return Err(too_many(t.len()));
+            }
+            return Ok(t.iter().collect());
         }
-        Ok(v)
+        if let Ok(l) = value.cast::<PyList>() {
+            if l.len() > max {
+                return Err(too_many(l.len()));
+            }
+            return Ok(l.iter().collect());
+        }
+        Err(PyTypeError::new_err(format!("{what} must be a tuple or list")))
     }
 
     fn fields<'py>(value: &Bound<'py, PyAny>, what: &str, n: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
@@ -1327,7 +1355,8 @@ mod tests {
 
     const Q: u128 = 1 << 64;
     /// How far below the brute-force best the search may land on a range where rounding noise (a unit per floor or ceiling,
-    /// through slopes near one) is as large as the signal: measured, not assumed (tests/test_wave27_rust_solana_amm.py).
+    /// through hop prices between 1/2 and 2) is as large as the signal: measured over 5,000 such cycles (max 4, exact in 74 %),
+    /// not assumed (tests/test_wave27_rust_solana_amm.py).
     const SEARCH_NOISE: i128 = 4;
 
     fn u(hi: u128, lo: u128) -> U256 {
@@ -1514,6 +1543,37 @@ mod tests {
     }
 
     #[test]
+    fn clmm_crosses_a_stretch_with_no_liquidity_for_free() {
+        // Review finding: a gap with no liquidity before another tick was refused; the venue moves through it for nothing.
+        // Buying A: 100 B reaches Q + 100 (99 out), the gap to Q + 200 costs nothing, the last 900 B swap from there.
+        let gap_up = cl(Q, Q, &[(Q + 100, -(Q as i128)), (Q + 200, Q as i128)], false, 0, MAX_SQRT_PRICE_X64);
+        let q = clmm_quote(&gap_up, 1_000).unwrap();
+        let tail = clmm_quote(&cl(Q + 200, Q, &[], false, 0, MAX_SQRT_PRICE_X64), 900).unwrap();
+        assert_eq!((q.amount_in_used, q.ticks_crossed, q.liquidity_end, q.sqrt_price_end_x64, q.exhausted), (1_000, 2, Q, Q + 1_100, false));
+        assert_eq!(q.amount_out, 99 + tail.amount_out);
+        // Selling A, the same gap the other way
+        let gap_down = cl(Q, Q, &[(Q - 100, Q as i128), (Q - 200, -(Q as i128))], true, 0, MIN_SQRT_PRICE_X64);
+        let q = clmm_quote(&gap_down, 1_000).unwrap();
+        let first = clmm_quote(&cl(Q, Q, &[(Q - 100, 0)], true, 0, Q - 100), 1_000).unwrap();
+        let tail = clmm_quote(&cl(Q - 200, Q, &[], true, 0, MIN_SQRT_PRICE_X64), 1_000 - first.amount_in_used).unwrap();
+        assert_eq!((q.ticks_crossed, q.liquidity_end, q.exhausted), (2, Q, false));
+        assert_eq!((q.amount_out, q.sqrt_price_end_x64), (first.amount_out + tail.amount_out, tail.sqrt_price_end_x64));
+        // Starting inside a gap with a tick ahead is the same swap as starting at that tick
+        for (a_to_b, t, limit) in [(false, Q + 100, MAX_SQRT_PRICE_X64), (true, Q - 100, MIN_SQRT_PRICE_X64)] {
+            let from_gap = clmm_quote(&cl(Q, 0, &[(t, if a_to_b { -(Q as i128) } else { Q as i128 })], a_to_b, 3_000, limit), 5_000).unwrap();
+            let from_tick = clmm_quote(&cl(t, Q, &[], a_to_b, 3_000, limit), 5_000).unwrap();
+            assert_eq!((from_gap.amount_out, from_gap.fee, from_gap.sqrt_price_end_x64), (from_tick.amount_out, from_tick.fee, from_tick.sqrt_price_end_x64));
+            assert_eq!((from_gap.ticks_crossed, from_gap.liquidity_end), (1, Q));
+        }
+        // a gap that ends at the limit tick: crossed for free and reported as the end of the band
+        let q = clmm_quote(&cl(Q, 0, &[(Q + 100, 5)], false, 0, Q + 100), 1_000).unwrap();
+        assert_eq!((q.amount_out, q.amount_in_used, q.exhausted, q.liquidity_end), (0, 0, true, 5));
+        // no tick left before the limit: an empty tail is still refused, as is a tick past the limit
+        assert_eq!(clmm_quote(&cl(Q, 0, &[(Q + 200, 5)], false, 0, Q + 100), 1), Err(AmmError::ZeroLiquidity));
+        assert_eq!(clmm_quote(&cl(Q, Q, &[(Q + 10, -(Q as i128))], false, 0, MAX_SQRT_PRICE_X64), 1_000), Err(AmmError::ZeroLiquidity));
+    }
+
+    #[test]
     fn clmm_band_exhaustion_is_reported_not_extrapolated() {
         // the limit sits 100 units up: at most delta_b(Q, Q + 100) = 100 B can go in
         let q = clmm_quote(&cl(Q, Q, &[], false, 0, Q + 100), 1_000).unwrap();
@@ -1551,6 +1611,7 @@ mod tests {
         assert!(clmm_quote(&many, 1).is_err());
         // no liquidity where input remains; a crossing that drives liquidity negative
         assert_eq!(clmm_quote(&cl(Q, 0, &[], false, 0, MAX_SQRT_PRICE_X64), 1), Err(AmmError::ZeroLiquidity));
+        assert_eq!(clmm_quote(&cl(Q, 0, &[], true, 0, MIN_SQRT_PRICE_X64), 1), Err(AmmError::ZeroLiquidity));
         assert_eq!(clmm_quote(&cl(Q, Q, &[(Q + 10, -(Q as i128) - 1)], false, 0, MAX_SQRT_PRICE_X64), 1_000), Err(AmmError::LiquidityOutOfRange));
         assert_eq!(clmm_quote(&cl(Q, Q, &[(Q + 10, -(Q as i128))], false, 0, MAX_SQRT_PRICE_X64), 1_000), Err(AmmError::ZeroLiquidity));
         // at the top of the range a unit of sqrt price costs one unit of A even at u128::MAX liquidity, so the crossing is reached
@@ -1891,6 +1952,28 @@ mod tests {
         assert!(dear.closed_form_borrow.unwrap() < cf);
     }
 
+    /// Review finding: on [0, R] for these R the kept probe drifted out and the search fell into a brute force over millions of
+    /// borrows. Every objective shape (rising, falling, peaked, plateau) must narrow in O(log width) prices.
+    #[test]
+    fn search_narrows_in_logarithmic_prices_on_any_range() {
+        let edge = [Hop::Cpmm(cp(1_000_000_000_000, 2_000_000_000_000, 25, 10_000)), Hop::Cpmm(cp(1_000_000_000_000, 550_000_000_000, 25, 10_000))];
+        let flat = [Hop::Cpmm(cp(1_000_000, 1_000_000, 25, 10_000)), Hop::Cpmm(cp(1_000_000, 1_000_000, 25, 10_000))];
+        let rich = [Hop::Cpmm(cp(1_000, u64::MAX, 0, 1)), Hop::Cpmm(cp(u64::MAX, u64::MAX, 0, 1))];
+        // optima deep inside the range, so the search turns both ways for dozens of steps: here the old loop gave up with
+        // hundreds to thousands of borrows still to try one by one
+        let deep = [Hop::Cpmm(cp(4_000_000_000_000_000_000, 6_000_000_000_000_000_000, 25, 10_000)), Hop::Cpmm(cp(6_000_000_000_000_000_000, 4_800_000_000_000_000_000, 25, 10_000))];
+        let deep2 = [Hop::Cpmm(cp(9_000_000_000_000_000_000, 18_000_000_000_000_000_000, 25, 10_000)), Hop::Cpmm(cp(9_000_000_000_000_000_000, 5_000_000_000_000_000_000, 25, 10_000))];
+        for r in [8_088_119_724_573_015_171u64, 3_181_180_923_264_648_635, u64::MAX, 1_000_000_000_000, 5, 6, 7, 8, 9, 100] {
+            for (lo, hi) in [(0, r), (r / 3, r), (1, r)] {
+                for hops in [&edge[..], &flat[..], &rich[..], &deep[..], &deep2[..]] {
+                    let out = optimal_cycle_borrow(hops, 9, 10_000, 0, lo, hi).unwrap();
+                    assert!(out.evaluations < 200, "{} prices on [{lo}, {hi}]", out.evaluations);
+                    assert!((lo..=hi).contains(&out.borrow));
+                }
+            }
+        }
+    }
+
     #[test]
     fn mixed_cycle_search_finds_the_brute_force_optimum() {
         // CPMM -> CLMM -> DLMM, small enough to price every borrow
@@ -1906,12 +1989,17 @@ mod tests {
         assert!(r.evaluations < 40, "{}", r.evaluations);
     }
 
+    /// Two constant-product hops whose prices are each between 1/2 and 2 and whose cycle is within 2 % below to 8 % above one: an
+    /// arbitrage cycle's shape. (A hop paying k units per unit amplifies every rounding step k times, and the noise bound with it:
+    /// that is a property of the integer profit, not of the search.)
     fn cpmm_cycle() -> impl Strategy<Value = (Vec<Hop>, u64, u64, u64)> {
-        (1_000u64..1u64 << 40, 1_000u64..1u64 << 40, 1_000u64..1u64 << 40, 1_000u64..1u64 << 40, 0u64..100, 0u64..50, any::<bool>(), 0u64..3_000)
-            .prop_map(|(a1, b1, b2, a2, f, ff, on_out, hi)| {
+        (1_000u64..10_000_000, 1_000u64..10_000_000, 500u64..=2_000, 980u64..=1_080, 0u64..100, 0u64..50, any::<bool>(), 0u64..3_000)
+            .prop_map(|(a1, b2, price_milli, edge_milli, f, ff, on_out, hi)| {
+                let b1 = a1 * price_milli / 1_000;
+                let a2 = b2 * 1_000 / price_milli * edge_milli / 1_000 + 1;
                 let mut p2 = cp(b2, a2, f, 10_000);
                 p2.fee_on_output = on_out;
-                (vec![Hop::Cpmm(cp(a1, b1, f, 10_000)), Hop::Cpmm(p2)], ff, 10_000, hi)
+                (vec![Hop::Cpmm(cp(a1, b1.max(1), f, 10_000)), Hop::Cpmm(p2)], ff, 10_000, hi)
             })
     }
 

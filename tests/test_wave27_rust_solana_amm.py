@@ -222,6 +222,39 @@ def test_clmm_golden_vectors(engine):
     assert (q["amount_in_pool"], q["amount_out"], q["amount_out_net"]) == (995, 994, 985)
 
 
+def test_clmm_crosses_a_stretch_with_no_liquidity_for_free(engine):
+    """Review finding: a gap with no liquidity before another initialised tick was refused; on chain the price moves through it
+    for nothing (no input, no output, no fee) and the tick ahead restores liquidity. Only an empty tail is still a refusal."""
+    # buying A: 100 B to Q + 100 (99 out), the gap to Q + 200 is free, the last 900 B swap from there
+    q = clmm(1_000, ticks=[(Q + 100, -Q), (Q + 200, Q)])
+    tail = clmm(900, s=Q + 200)
+    assert (q["amount_in_used"], q["ticks_crossed"], q["liquidity_end"], q["sqrt_price_end_x64"], q["exhausted"]) == (1_000, 2, Q, Q + 1_100, False)
+    assert q["amount_out"] == 99 + tail["amount_out"] and q["fee"] == 0
+    # selling A: the same gap downward
+    q = clmm(1_000, ticks=[(Q - 100, Q), (Q - 200, -Q)], a_to_b=True)
+    first = clmm(1_000, ticks=[(Q - 100, 0)], a_to_b=True, limit=Q - 100)
+    tail = clmm(1_000 - first["amount_in_used"], s=Q - 200, a_to_b=True)
+    assert (q["ticks_crossed"], q["liquidity_end"], q["exhausted"]) == (2, Q, False)
+    assert (q["amount_out"], q["sqrt_price_end_x64"]) == (first["amount_out"] + tail["amount_out"], tail["sqrt_price_end_x64"])
+    # starting inside a gap with a tick ahead is exactly the swap that starts at that tick (fees and adaptive schedule included)
+    for a_to_b, tick in ((False, Q + 100), (True, Q - 100)):
+        from_gap = clmm(5_000, liquidity=0, ticks=[(tick, -Q if a_to_b else Q)], a_to_b=a_to_b, fee=3_000)
+        from_tick = clmm(5_000, s=tick, a_to_b=a_to_b, fee=3_000)
+        assert {k: from_gap[k] for k in ("amount_out", "fee", "sqrt_price_end_x64", "amount_in_used")} == {
+            k: from_tick[k] for k in ("amount_out", "fee", "sqrt_price_end_x64", "amount_in_used")}
+        assert (from_gap["ticks_crossed"], from_gap["liquidity_end"]) == (1, Q)
+        staged = clmm(5_000, liquidity=0, ticks=[(tick, -Q if a_to_b else Q)], a_to_b=a_to_b, segment_fee_ppm=[999_999, 3_000])
+        assert staged["fee"] == from_tick["fee"]                     # the gap's own fee is never charged: nothing swaps there
+    # a gap that ends on the limit tick: crossed for free, and the band is spent
+    q = clmm(1_000, liquidity=0, ticks=[(Q + 100, 5)], limit=Q + 100)
+    assert (q["amount_out"], q["amount_in_used"], q["exhausted"], q["liquidity_end"]) == (0, 0, True, 5)
+    # an empty tail stays a refusal: no tick at all, a tick past the limit, or a crossing that leaves nothing
+    for kwargs in (dict(liquidity=0), dict(liquidity=0, a_to_b=True), dict(liquidity=0, ticks=[(Q + 200, 5)], limit=Q + 100),
+                   dict(ticks=[(Q + 10, -Q)])):
+        with pytest.raises(ValueError):
+            clmm(1_000, **kwargs)
+
+
 def test_clmm_band_exhaustion_reports_the_partial_fill(engine):
     q = clmm(1_000, limit=Q + 100)
     assert (q["exhausted"], q["amount_in_used"], q["sqrt_price_end_x64"], q["amount_out"]) == (True, 100, Q + 100, 99)
@@ -354,6 +387,27 @@ def _mixed_hops():
              "sqrt_price_limit_x64": MIN_S},
             {"kind": "dlmm", "active_id": 0, "bin_step": 1, "bins": [(0, Q, 0, 3 * 10**5), (-1, Q - Q // 100, 0, 3 * 10**5)],
              "swap_for_y": True, "clock_unix_ts": 1_000, **DLMM_PARAMS}]
+
+
+DEEP_CYCLES = {
+    "deep": [cpmm_hop(4 * 10**18, 6 * 10**18), cpmm_hop(6 * 10**18, 48 * 10**17)],
+    "deep2": [cpmm_hop(9 * 10**18, 18 * 10**18), cpmm_hop(9 * 10**18, 5 * 10**18)],
+    "edge": [cpmm_hop(10**12, 2 * 10**12), cpmm_hop(10**12, 55 * 10**10)],
+    "flat": [cpmm_hop(10**6, 10**6), cpmm_hop(10**6, 10**6)],
+}
+
+
+@pytest.mark.parametrize("hi", [8_088_119_724_573_015_171, 3_181_180_923_264_648_635, U64, 10**12, 5, 6, 7, 8, 9])
+@pytest.mark.parametrize("name", sorted(DEEP_CYCLES))
+def test_search_narrows_in_logarithmic_prices_on_any_range(engine, name, hi):
+    """Review finding: integer probes drift from the golden ratio, and the old loop gave up with hundreds to millions of borrows
+    still to try one by one (on these cycles, 593 to 1,998 left on [0, R]). A drifted kept probe now re-seeds both, so the search
+    narrows in O(log width) prices on any range, whichever way it turns."""
+    for lo in (hi // 3, 0):
+        r = CB.fast_optimal_cycle_borrow(DEEP_CYCLES[name], 9, 10_000, hi, borrow_min=lo)
+        assert r["evaluations"] < 200 and lo <= r["borrow"] <= hi, r
+    if name.startswith("deep") and hi > 10**18:                     # the optimum itself (lo = 0), about 1.5e17 to 1.9e17
+        assert r["profitable"] and 10**17 < r["borrow"] < 2 * 10**17, r
 
 
 def test_mixed_cycle_search_finds_the_brute_force_optimum(engine):
@@ -594,6 +648,58 @@ def test_flags_must_be_bools(engine, bad):
         dlmm(10, [(0, Q, 0, 1)], swap_for_y=bad)
     with pytest.raises(ValueError):
         cpmm(10, fee_on_output=bad)
+
+
+@pytest.mark.parametrize("bad", [b"\x01\x00\x01", bytearray(b"\x01\x00\x01"), memoryview(b"\x01\x00\x01"), np.array([1, 0, 1]),
+                                 np.array([[1, 0, 1], [1, 0, 1]]), range(3), range(5_000_000), iter([(Q, 0, 1)])], ids=repr)
+def test_only_tuples_and_lists_are_read_as_sequences(engine, bad):
+    """Review finding: the Rust read any sequence (bytes, bytearray, memoryview, numpy arrays, ranges) as a list of items."""
+    with pytest.raises(ValueError):
+        CB.fast_cycle_fee_prescreen(bad)
+    with pytest.raises(ValueError):
+        CB.fast_cycle_fee_prescreen([bad, (Q, 0, 1)])
+    with pytest.raises(ValueError):
+        clmm(1_000, ticks=bad)
+    with pytest.raises(ValueError):
+        clmm(1_000, ticks=[bad])
+    with pytest.raises(ValueError):
+        dlmm(10, bad)
+    with pytest.raises(ValueError):
+        CB.fast_optimal_cycle_borrow(bad, 0, 1, 10)
+
+
+class _PoisonTuple(tuple):
+    """A tuple that fails the test the moment anything looks inside it."""
+
+    def _read(self, *_):
+        raise AssertionError("an item was read before the length check")
+
+    __len__ = __iter__ = __getitem__ = _read
+
+
+def test_an_oversized_list_is_refused_before_any_item_is_read(engine):
+    """Review finding: the length was checked only after every item had been converted (seconds for these lists before the fix).
+    Each list is refused in O(1), and a list of items that fail the test if read is refused without reading one."""
+    hop = cpmm_hop(10**6, 10**6)
+    big = {"prescreen": [(Q, 0, 1)] * 500_000, "hops": [hop] * 500_000, "ticks": [(Q + 1, 0)] * 5_000_000, "segments": [0] * 5_000_000,
+           "bins": [(0, Q, 0, 1)] * 5_000_000, "poison_hops": [_PoisonTuple()] * (CB.MAX_HOPS + 1),
+           "poison_ticks": [_PoisonTuple()] * (CB.MAX_TICKS + 1), "poison_bins": [_PoisonTuple()] * (CB.MAX_BINS + 1)}
+    cases = [
+        lambda: CB.fast_cycle_fee_prescreen(big["prescreen"]),
+        lambda: CB.fast_cycle_fee_prescreen(big["poison_hops"]),
+        lambda: CB.fast_optimal_cycle_borrow(big["hops"], 0, 1, 10),
+        lambda: CB.fast_optimal_cycle_borrow(big["poison_hops"], 0, 1, 10),
+        lambda: clmm(1_000, ticks=big["ticks"]),
+        lambda: clmm(1_000, ticks=big["poison_ticks"]),
+        lambda: clmm(1_000, ticks=[], segment_fee_ppm=big["segments"]),
+        lambda: dlmm(10, big["bins"]),
+        lambda: dlmm(10, big["poison_bins"]),
+    ]
+    for case in cases:
+        t0 = time.perf_counter()
+        with pytest.raises(ValueError):
+            case()
+        assert time.perf_counter() - t0 < 0.05
 
 
 @pytest.mark.parametrize("bad", ["ticks", b"ab", 5, None, {(Q + 1, 0)}, [(Q + 1,)], [(Q + 1, 0, 0)], [Q + 1]])
@@ -930,6 +1036,50 @@ def test_the_compiled_kernels_take_flags_only_as_bools():
     with pytest.raises(ValueError):
         core.solana_optimal_cycle_borrow([("orca", cp), ("cpmm", cp)], 0, 1, 0, 0, 1)
     assert core.solana_amm_contract() == CB.solana_amm_contract()
+
+
+@rust
+def test_the_compiled_kernels_read_only_tuples_and_lists_and_check_the_length_first():
+    """Review finding: pybind `items` extracted any sequence into a Vec before checking its length."""
+    core = CB._core
+    cl = (Q, Q, (), False, 0, MAX_S, (), 0, U64, 0, U64)
+    for bad in (b"\x01\x00\x01", bytearray(b"\x01\x00\x01"), memoryview(b"\x01\x00\x01"), np.array([1, 0, 1]), range(3), "abc", None, 5):
+        with pytest.raises(TypeError):
+            core.solana_cycle_prescreen(bad)
+        with pytest.raises(TypeError):
+            core.solana_cycle_prescreen([bad, (Q, 0, 1)])
+        with pytest.raises(TypeError):
+            core.solana_clmm_quote(1_000, cl[:2] + (bad,) + cl[3:])
+        with pytest.raises(TypeError):
+            core.solana_clmm_quote(1_000, bad)
+    big = [(Q, 0, 1)] * 500_000
+    for call in (lambda: core.solana_cycle_prescreen(big), lambda: core.solana_clmm_quote(1_000, cl[:2] + (big,) + cl[3:]),
+                 lambda: core.solana_optimal_cycle_borrow(big, 0, 1, 0, 0, 10), lambda: core.solana_clmm_quote(1_000, cl + (0,) * 500_000)):
+        t0 = time.perf_counter()
+        with pytest.raises(ValueError):
+            call()
+        assert time.perf_counter() - t0 < 0.01
+    # a tuple subclass is still a tuple (as for the bridge's isinstance check)
+    from collections import namedtuple
+    Hop = namedtuple("Hop", "price fee_num fee_den")
+    assert core.solana_cycle_prescreen([Hop(Q, 0, 1), Hop(Q, 0, 1)]) == (False, Q)
+
+
+@rust
+def test_rust_and_python_agree_on_gaps_and_on_drifting_searches():
+    core = CB._core
+    for a_to_b in (False, True):
+        sign = -1 if a_to_b else 1
+        for ticks in ([(Q + sign * 100, -sign * Q), (Q + sign * 200, sign * Q)], [(Q + sign * 100, sign * Q)], [(Q + sign * 100, 5)]):
+            for liquidity in (0, Q):
+                pool = CB._clmm_pool(Q, liquidity, ticks, a_to_b, 3_000, MIN_S if a_to_b else MAX_S, segment_fee_ppm=[500, 999_999, 3_000][:len(ticks) + 1])
+                for amount in (0, 1, 1_000, 10**9):
+                    _same(core.solana_clmm_quote, CB._clmm_quote_py, amount, pool)
+    for name, hops in DEEP_CYCLES.items():
+        canon = tuple(CB._hop(h) for h in hops)
+        for hi in (8_088_119_724_573_015_171, 3_181_180_923_264_648_635, U64):
+            got = core.solana_optimal_cycle_borrow(canon, 9, 10_000, 0, 0, hi)
+            assert got == CB._optimal_borrow_py(canon, 9, 10_000, 0, 0, hi) and got[4] < 200, (name, hi, got)
 
 
 def _four_hop_cycle():
