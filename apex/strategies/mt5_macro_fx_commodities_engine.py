@@ -3886,3 +3886,211 @@ def build_mt5_macro_summary(
     report_sha256 = hashlib.sha256(dumps_strict_json(payload_no_hash).encode("utf-8")).hexdigest()
     payload_no_hash["report_sha256"] = report_sha256
     return payload_no_hash
+
+
+# ---------------------------------------------------------------------------
+# Wave 30-B Opt-In Cross-Asset Mesh Hook (MT5 DEMO-ONLY / LIVE MT5 HARD-BLOCKED)
+# ---------------------------------------------------------------------------
+MT5_DEMO_ONLY: bool = True
+LIVE_MT5_FORBIDDEN: bool = True
+
+_MT5_VALID_ACTION_MODES: Tuple[str, ...] = ("NORMAL", "REDUCE_ONLY", "HALT", "FLATTEN")
+_MT5_VALID_BOX_REGIMES: Tuple[str, ...] = (
+    "NORMAL", "ELEVATED", "STRESS", "CRISIS", "UNKNOWN_FAIL_CLOSED",
+)
+_MT5_DEMO_REGIONS: Tuple[str, ...] = ("", "sc", "eu", "au", "global")
+
+
+def _strict_mesh_decimal(val: Any, name: str) -> Decimal:
+    """Reject raw float, bool, None, NaN, and Inf for exact-Decimal mesh governance."""
+    if isinstance(val, (bool, float)) or val is None:
+        raise ValueError(f"{name} must be exact Decimal, int, or decimal string (got {type(val).__name__})")
+    return _to_decimal(val, name)
+
+
+def _is_icmarkets_demo_server(server: Any) -> bool:
+    """Pure stdlib check matching IC Markets demo server naming (no `re` import needed)."""
+    if not isinstance(server, str):
+        return False
+    if not server or server != server.strip() or len(server) > 64:
+        return False
+    low = server.lower()
+    if "live" in low or "real" in low or "contest" in low:
+        return False
+    if low.startswith("icmarkets"):
+        rest = low[len("icmarkets"):]
+    elif low.startswith("ic markets"):
+        rest = low[len("ic markets"):]
+    else:
+        return False
+    for region in _MT5_DEMO_REGIONS:
+        if rest.startswith(region):
+            tail = rest[len(region):]
+            if tail.startswith(("-demo", " demo")):
+                suffix = tail[5:]
+                if suffix == "" or suffix.isdigit():
+                    return True
+    return False
+
+
+def assert_mt5_demo_governance(
+    *,
+    account_mode: Union[str, int] = "DEMO",
+    server: str = "ICMarketsSC-Demo01",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Fail-closed MT5 DEMO-ONLY governance guard; live/real MT5 accounts are hard-blocked."""
+    assert_paper_shadow_only(live=live)
+    is_demo_mode = (type(account_mode) is int and account_mode == 0) or (
+        type(account_mode) is str and account_mode == "DEMO"
+    )
+    if not is_demo_mode:
+        raise PermissionError(
+            "LIVE MT5 HARD-BLOCKED: MT5 macro/FX/commodities engine permits DEMO accounts only "
+            f"(account_mode={account_mode!r} rejected)."
+        )
+    if not _is_icmarkets_demo_server(server):
+        raise PermissionError(
+            "LIVE MT5 HARD-BLOCKED: unambiguous IC Markets demo server required "
+            f"(server={server!r} rejected)."
+        )
+    return {
+        "demo_verified": True,
+        "mt5_demo_only": MT5_DEMO_ONLY,
+        "live_mt5_forbidden": LIVE_MT5_FORBIDDEN,
+        "account_mode": "DEMO",
+        "server": server,
+    }
+
+
+def condition_mt5_demo_sessions_and_triple_swap(
+    *,
+    event_entropy_score: Union[Decimal, int, str],
+    central_bank_shock_active: bool = False,
+    pre_event_tail_alert: bool = False,
+    yield_diff_bp: Union[Decimal, int, str] = Decimal("0"),
+    box_stress_regime: str = "NORMAL",
+    box_stress_mult: Union[Decimal, int, str] = Decimal("1"),
+    weekday_utc: int = TRIPLE_SWAP_WEEKDAY,
+    account_mode: Union[str, int] = "DEMO",
+    server: str = "ICMarketsSC-Demo01",
+    action_mode: str = "NORMAL",
+    current_exposure_scale: Union[Decimal, int, str] = Decimal("1"),
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 30-B hook: condition MT5 demo S1/S2 sessions & cfd_triple_swap scales.
+
+    - Strictly enforces MT5 DEMO-ONLY / LIVE MT5 HARD-BLOCKED governance.
+    - Scales S1/S2 sessions and triple-swap carry DOWN ahead of binary central-bank/macro shocks
+      and R1 box-stress spikes, and scales UP (bounded) in calm high-carry regimes.
+    - Risk reductions (`REDUCE_ONLY`, `HALT`, `FLATTEN`) are NEVER blocked.
+    """
+    gov = assert_mt5_demo_governance(account_mode=account_mode, server=server, live=live)
+    if not isinstance(central_bank_shock_active, bool) or not isinstance(pre_event_tail_alert, bool):
+        raise ValueError("central_bank_shock_active and pre_event_tail_alert must be bool")
+    if action_mode not in _MT5_VALID_ACTION_MODES:
+        raise ValueError(f"Unsupported action_mode: {action_mode!r}")
+    if box_stress_regime not in _MT5_VALID_BOX_REGIMES:
+        raise ValueError(f"Unsupported box_stress_regime: {box_stress_regime!r}")
+    if isinstance(weekday_utc, bool) or not isinstance(weekday_utc, int) or not (0 <= weekday_utc <= 6):
+        raise ValueError(f"weekday_utc must be int in 0..6, got {weekday_utc!r}")
+
+    entropy = _strict_mesh_decimal(event_entropy_score, "event_entropy_score")
+    if entropy < Decimal("0") or entropy > Decimal("1"):
+        raise ValueError(f"event_entropy_score must lie in [0, 1], got {entropy}")
+    yd_bp = _strict_mesh_decimal(yield_diff_bp, "yield_diff_bp")
+    b_mult = _strict_mesh_decimal(box_stress_mult, "box_stress_mult")
+    if b_mult < Decimal("0") or b_mult > Decimal("1"):
+        raise ValueError(f"box_stress_mult must lie in [0, 1], got {b_mult}")
+    cur_scale = _strict_mesh_decimal(current_exposure_scale, "current_exposure_scale")
+    if cur_scale < Decimal("0"):
+        raise ValueError(f"current_exposure_scale must be >= 0, got {cur_scale}")
+
+    swap_nights = 3 if weekday_utc == TRIPLE_SWAP_WEEKDAY else (0 if weekday_utc >= 5 else 1)
+    is_weekend = weekday_utc >= 5
+    q4 = Decimal("0.0001")
+
+    if action_mode in ("HALT", "FLATTEN"):
+        s1_scale = Decimal("0.0000")
+        s2_scale = Decimal("0.0000")
+        ts_scale = Decimal("0.0000")
+        allow_new = False
+        regime_tag = f"MT5_DEMO_{action_mode}_EXEMPT_REDUCTION"
+    elif is_weekend:
+        s1_scale = Decimal("0.0000")
+        s2_scale = Decimal("0.0000")
+        ts_scale = Decimal("0.0000")
+        allow_new = False
+        regime_tag = "WEEKEND_ENTRY_FREEZE"
+    elif box_stress_regime in ("CRISIS", "UNKNOWN_FAIL_CLOSED"):
+        s1_scale = (Decimal("0.25") * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        s2_scale = (Decimal("0.25") * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        ts_scale = Decimal("0.0000")
+        allow_new = False
+        regime_tag = f"BOX_STRESS_{box_stress_regime}_DERISK"
+    elif central_bank_shock_active or pre_event_tail_alert or entropy >= Decimal("0.70"):
+        base_s = Decimal("0.25") if central_bank_shock_active else Decimal("0.40")
+        s1_scale = (base_s * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        s2_scale = (base_s * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        ts_base = Decimal("0.00") if central_bank_shock_active else Decimal("0.25")
+        ts_scale = (ts_base * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        allow_new = False if central_bank_shock_active else True
+        regime_tag = "PRE_EVENT_CENTRAL_BANK_DERISK" if central_bank_shock_active else "PRE_EVENT_TAIL_DERISK"
+    elif box_stress_regime == "STRESS":
+        s1_scale = (Decimal("0.50") * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        s2_scale = (Decimal("0.50") * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        ts_scale = (Decimal("0.25") * b_mult).quantize(q4, rounding=ROUND_HALF_UP)
+        allow_new = True
+        regime_tag = "BOX_STRESS_DERISK"
+    elif (
+        box_stress_regime == "NORMAL"
+        and b_mult == Decimal("1")
+        and entropy <= Decimal("0.40")
+        and yd_bp >= Decimal("50")
+    ):
+        carry_tilt = min(Decimal("0.25"), yd_bp / Decimal("800"))
+        s1_scale = min(Decimal("1.25"), Decimal("1") + carry_tilt).quantize(q4, rounding=ROUND_HALF_UP)
+        s2_scale = min(Decimal("1.25"), Decimal("1") + carry_tilt).quantize(q4, rounding=ROUND_HALF_UP)
+        ts_boost = Decimal("1.40") if weekday_utc == TRIPLE_SWAP_WEEKDAY else Decimal("1.00")
+        ts_scale = min(Decimal("1.35"), Decimal("1") + carry_tilt * ts_boost).quantize(q4, rounding=ROUND_HALF_UP)
+        allow_new = True
+        regime_tag = "CALM_HIGH_CARRY_SCALE_UP"
+    else:
+        taper = Decimal("1") - Decimal("0.50") * max(Decimal("0"), entropy - Decimal("0.40"))
+        eff = max(Decimal("0.25"), min(Decimal("1"), taper * b_mult))
+        s1_scale = eff.quantize(q4, rounding=ROUND_HALF_UP)
+        s2_scale = eff.quantize(q4, rounding=ROUND_HALF_UP)
+        ts_scale = eff.quantize(q4, rounding=ROUND_HALF_UP)
+        allow_new = True
+        regime_tag = "ELEVATED_CAUTIOUS" if box_stress_regime == "ELEVATED" else "NORMAL_BALANCED"
+
+    if action_mode == "REDUCE_ONLY":
+        s1_scale = min(s1_scale, cur_scale).quantize(q4, rounding=ROUND_HALF_UP)
+        s2_scale = min(s2_scale, cur_scale).quantize(q4, rounding=ROUND_HALF_UP)
+        ts_scale = min(ts_scale, cur_scale).quantize(q4, rounding=ROUND_HALF_UP)
+        allow_new = False
+        regime_tag = "MT5_DEMO_REDUCE_ONLY_EXEMPT"
+
+    return {
+        "engine_id": ENGINE_ID,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "mt5_demo_only": MT5_DEMO_ONLY,
+        "live_mt5_forbidden": LIVE_MT5_FORBIDDEN,
+        "demo_governance": gov,
+        "action_mode": action_mode,
+        "weekday_utc": weekday_utc,
+        "swap_nights": swap_nights,
+        "is_triple_swap_wednesday": weekday_utc == TRIPLE_SWAP_WEEKDAY,
+        "event_entropy_score": str(entropy),
+        "yield_diff_bp": str(yd_bp),
+        "box_stress_regime": box_stress_regime,
+        "s1_session_scale": str(s1_scale),
+        "s2_session_scale": str(s2_scale),
+        "cfd_triple_swap_scale": str(ts_scale),
+        "allow_new_entries": allow_new,
+        "allow_risk_reduction": True,
+        "reduce_only_exempt": True,
+        "regime_tag": regime_tag,
+    }

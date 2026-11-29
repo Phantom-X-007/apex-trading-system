@@ -1586,3 +1586,168 @@ def simulate_macro_cross_asset(
         "session_attribution": _sanitize_json_value(session_attribution),
         "summary": _sanitize_json_value(raw_summary),
     }
+
+
+# ------------------------------------------------------------------------------------------------ Wave 30-B Mesh Hooks
+_VALID_MESH_ACTION_MODES: Tuple[str, ...] = ("NORMAL", "REDUCE_ONLY", "HALT", "FLATTEN")
+
+
+def condition_macro_risk_scale_with_mesh(
+    macro_regime_df: pd.DataFrame,
+    *,
+    event_entropy_score: float = 0.0,
+    pre_event_tail_alert: bool = False,
+    yield_diff_bp: float = 0.0,
+    box_stress_mult: float = 1.0,
+    action_mode: str = "NORMAL",
+    event_entropy_series: Optional[pd.Series] = None,
+) -> pd.DataFrame:
+    """Opt-in Wave 30-B causal hook: condition macro `risk_scale` with event entropy & rate differentials.
+
+    Strictly causal bar-by-bar transformation (reads ONLY current bar `t`, zero lookahead).
+    `REDUCE_ONLY`, `HALT`, and `FLATTEN` always flag `reduce_only_exempt=True` so risk
+    reductions are never blocked.
+    """
+    if action_mode not in _VALID_MESH_ACTION_MODES:
+        raise ValueError(f"Unsupported action_mode: {action_mode!r}")
+    if not isinstance(pre_event_tail_alert, bool):
+        raise ValueError("pre_event_tail_alert must be bool")
+    if isinstance(event_entropy_score, bool) or not math.isfinite(float(event_entropy_score)):
+        raise ValueError("event_entropy_score must be finite")
+    if isinstance(yield_diff_bp, bool) or not math.isfinite(float(yield_diff_bp)):
+        raise ValueError("yield_diff_bp must be finite")
+    if isinstance(box_stress_mult, bool) or not math.isfinite(float(box_stress_mult)):
+        raise ValueError("box_stress_mult must be finite")
+
+    ent_scalar = float(event_entropy_score)
+    if not (0.0 <= ent_scalar <= 1.0):
+        raise ValueError(f"event_entropy_score must be in [0, 1], got {ent_scalar!r}")
+    b_mult = max(0.0, min(1.0, float(box_stress_mult)))
+    yd_bp = float(yield_diff_bp)
+
+    if "risk_scale" not in macro_regime_df.columns:
+        raise ValueError("macro_regime_df must include 'risk_scale'")
+    _assert_monotonic_index(macro_regime_df.index, "macro_regime_df")
+
+    out = macro_regime_df.copy()
+    n = len(out)
+    if n == 0:
+        out["mesh_multiplier"] = pd.Series(dtype=float, index=out.index)
+        out["conditioned_risk_scale"] = pd.Series(dtype=float, index=out.index)
+        out["mesh_regime"] = pd.Series(dtype="object", index=out.index)
+        out["reduce_only_exempt"] = pd.Series(dtype=bool, index=out.index)
+        return out
+
+    base_rs = np.clip(
+        out["risk_scale"].fillna(0.625).to_numpy(dtype=float),
+        DEFAULT_RISK_SCALE_MIN,
+        DEFAULT_RISK_SCALE_MAX,
+    )
+    if event_entropy_series is not None:
+        ent_s = event_entropy_series.reindex(out.index).ffill().fillna(ent_scalar).to_numpy(dtype=float)
+        if not np.all(np.isfinite(ent_s)):
+            raise ValueError("event_entropy_series contains non-finite values")
+        ent_arr = np.clip(ent_s, 0.0, 1.0)
+    else:
+        ent_arr = np.full(n, ent_scalar, dtype=float)
+
+    mult_arr = np.ones(n, dtype=float)
+    cond_arr = np.zeros(n, dtype=float)
+    reg_labels: List[str] = []
+
+    for i in range(n):
+        e_i = float(ent_arr[i])
+        alert_i = pre_event_tail_alert or (e_i >= 0.65)
+        if action_mode in ("HALT", "FLATTEN"):
+            mult_arr[i] = 0.0
+            cond_arr[i] = 0.0
+            reg_labels.append(f"MESH_{action_mode}")
+            continue
+        if alert_i:
+            ev_damp = 0.50
+            carry_tilt = 1.0
+            lbl = "MESH_PRE_EVENT_DERISK"
+        elif b_mult < 0.999:
+            ev_damp = max(0.55, 1.0 - 0.35 * e_i)
+            carry_tilt = 1.0
+            lbl = "MESH_BOX_STRESS_DERISK"
+        else:
+            ev_damp = max(0.65, 1.0 - 0.35 * e_i)
+            if e_i < 0.45 and yd_bp >= 50.0:
+                carry_tilt = 1.0 + min(0.15, yd_bp / 1000.0)
+                lbl = "MESH_CALM_HIGH_CARRY"
+            elif yd_bp < -100.0:
+                carry_tilt = max(0.75, 1.0 + yd_bp / 1000.0)
+                lbl = "MESH_ADVERSE_CARRY_DAMPEN"
+            else:
+                carry_tilt = 1.0
+                lbl = "MESH_NORMAL"
+        m_i = max(0.0, min(1.15, ev_damp * b_mult * carry_tilt))
+        mult_arr[i] = m_i
+        cond_arr[i] = max(0.0, min(DEFAULT_RISK_SCALE_MAX, float(base_rs[i]) * m_i))
+        reg_labels.append(lbl)
+
+    out["mesh_multiplier"] = mult_arr
+    out["conditioned_risk_scale"] = cond_arr
+    out["mesh_regime"] = reg_labels
+    out["reduce_only_exempt"] = True
+    return out
+
+
+def apply_mesh_conditioning_to_weights(
+    weights_df: pd.DataFrame,
+    conditioned_scale: Union[float, pd.Series],
+    *,
+    max_coin: float = DEFAULT_MAX_COIN,
+    max_gross: float = DEFAULT_MAX_GROSS,
+    dollar_neutral: bool = True,
+    current_weights: Optional[pd.DataFrame] = None,
+    action_mode: str = "NORMAL",
+) -> pd.DataFrame:
+    """Opt-in Wave 30-B weight conditioner preserving neutrality, caps, and reduce-only exemptions."""
+    if action_mode not in _VALID_MESH_ACTION_MODES:
+        raise ValueError(f"Unsupported action_mode: {action_mode!r}")
+    _assert_monotonic_index(weights_df.index, "weights_df")
+    if len(weights_df) == 0 or weights_df.shape[1] == 0:
+        return weights_df.copy()
+
+    if action_mode == "FLATTEN":
+        return pd.DataFrame(0.0, index=weights_df.index, columns=weights_df.columns, dtype=float)
+
+    if isinstance(conditioned_scale, pd.Series):
+        sc = conditioned_scale.reindex(weights_df.index).ffill().fillna(0.0).to_numpy(dtype=float)
+        if not np.all(np.isfinite(sc)):
+            raise ValueError("conditioned_scale contains non-finite values")
+        sc = np.clip(sc, 0.0, 1.0)
+    else:
+        if isinstance(conditioned_scale, bool) or not math.isfinite(float(conditioned_scale)):
+            raise ValueError("conditioned_scale must be finite")
+        sc = np.full(len(weights_df), max(0.0, min(1.0, float(conditioned_scale))), dtype=float)
+
+    w_arr = weights_df.to_numpy(dtype=float) * sc[:, None]
+    if action_mode in ("REDUCE_ONLY", "HALT"):
+        if current_weights is None:
+            w_arr = np.zeros_like(w_arr)
+        else:
+            cur = current_weights.reindex(index=weights_df.index, columns=weights_df.columns).fillna(0.0).to_numpy(dtype=float)
+            if action_mode == "HALT":
+                # Risk reductions toward 0 are always permitted; block any risk addition.
+                w_arr = np.where(
+                    (np.sign(w_arr) == np.sign(cur)) & (np.abs(w_arr) <= np.abs(cur)),
+                    w_arr,
+                    0.0,
+                )
+            else:
+                w_arr = np.where(
+                    (w_arr == 0.0) | ((np.sign(w_arr) == np.sign(cur)) & (np.abs(w_arr) <= np.abs(cur))),
+                    w_arr,
+                    cur,
+                )
+
+    scaled_df = pd.DataFrame(w_arr, index=weights_df.index, columns=weights_df.columns, dtype=float)
+    return _enforce_combined_portfolio_caps(
+        scaled_df,
+        max_coin=max_coin,
+        max_gross=max_gross,
+        dollar_neutral=dollar_neutral,
+    )

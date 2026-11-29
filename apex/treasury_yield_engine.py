@@ -571,6 +571,237 @@ def treasury_digest_series(frames, cfg=None) -> list[int]:
     return digests
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-B opt-in Treasury <-> R1 Box Spread yield-arbitrage hook
+# ---------------------------------------------------------------------------
+
+_DEFCON_SEVERITY_ORDER = {
+    CALM: 5,
+    "DEFCON_4_GUARDED": 4,
+    "DEFCON_3_ELEVATED": 3,
+    "DEFCON_2_SEVERE": 2,
+    "DEFCON_1_EMERGENCY": 1,
+}
+
+
+def _signed_rate_decimal(value, *, maximum=Decimal("1000")) -> Decimal:
+    """Validate an exact finite signed percentage rate (rejects bool, float, NaN, Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (Decimal, str, int)):
+        raise _InvalidInput("invalid_rate_decimal")
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        raise _InvalidInput("invalid_rate_decimal") from None
+    if not number.is_finite() or abs(number) > maximum:
+        raise _InvalidInput("invalid_rate_decimal")
+    if not number:
+        return Decimal(0)
+    if len(number.as_tuple().digits) > 60 or number.adjusted() < -24:
+        raise _InvalidInput("invalid_rate_decimal")
+    number = number.normalize()
+    if number.as_tuple().exponent < -24:
+        raise _InvalidInput("invalid_rate_decimal")
+    return number
+
+
+def _more_severe_treasury_defcon(left: str, right: str) -> str:
+    return left if _DEFCON_SEVERITY_ORDER[left] <= _DEFCON_SEVERITY_ORDER[right] else right
+
+
+def evaluate_treasury_vs_box_spread(
+    venues,
+    now_ms: int,
+    *,
+    box_mid_apr_pct=None,
+    box_lend_apr_pct=None,
+    box_borrow_apr_pct=None,
+    tbill_benchmark_apr_pct=None,
+    sofr_apr_pct=None,
+    depeg_haircuts_pct_by_asset=None,
+    defcon_level: str = CALM,
+    cfg: TreasuryYieldConfig | None = None,
+    elevated_threshold_bp: Decimal = Decimal("60"),
+    stress_threshold_bp: Decimal = Decimal("100"),
+    crisis_threshold_bp: Decimal = Decimal("130"),
+) -> dict:
+    """Opt-in Wave 30-B hook: compare exact Decimal T-bill/SOFR yield curve vs R1 Box implied rate.
+
+    Quantifies `net_treasury_vs_box_bp` (net idle-cash pickup in basis points) and triggers
+    R1 box-stress de-leveraging + elevated T0 instant liquidity reserve floors whenever
+    `box_over_tbill_bp >= stress_threshold_bp` (default 100 bp) or on missing/invalid inputs.
+    """
+    with localcontext(_CONTEXT):
+        try:
+            _integer(now_ms)
+            elev_bp = _decimal(elevated_threshold_bp, Decimal("10000"))
+            stress_bp = _decimal(stress_threshold_bp, Decimal("10000"))
+            crisis_bp = _decimal(crisis_threshold_bp, Decimal("10000"))
+            if not (elev_bp < stress_bp < crisis_bp):
+                raise _InvalidInput("invalid_stress_thresholds")
+            _, _, _, max_age = _config(cfg, defcon_level)
+            scores = _score(venues, now_ms, _haircuts(depeg_haircuts_pct_by_asset), max_age)
+
+            box_mid = _signed_rate_decimal(box_mid_apr_pct) if box_mid_apr_pct is not None else None
+            box_lend = (
+                _signed_rate_decimal(box_lend_apr_pct)
+                if box_lend_apr_pct is not None
+                else box_mid
+            )
+            box_borrow = (
+                _signed_rate_decimal(box_borrow_apr_pct)
+                if box_borrow_apr_pct is not None
+                else box_mid
+            )
+            sofr = _signed_rate_decimal(sofr_apr_pct) if sofr_apr_pct is not None else None
+
+            healthy = [s for s in scores if not s.stress_reasons]
+            total_healthy_bal = sum((s.venue.current_balance_usd for s in healthy), _ZERO)
+            if total_healthy_bal > _ZERO:
+                weighted_apy = sum(
+                    (s.venue.current_balance_usd * s.net_risk_adj_apy_pct for s in healthy),
+                    _ZERO,
+                ) / total_healthy_bal
+            elif healthy:
+                weighted_apy = sum((s.net_risk_adj_apy_pct for s in healthy), _ZERO) / Decimal(len(healthy))
+            else:
+                weighted_apy = None
+
+            if tbill_benchmark_apr_pct is not None:
+                tbill = _signed_rate_decimal(tbill_benchmark_apr_pct)
+            else:
+                bill_candidates = [
+                    s.net_risk_adj_apy_pct
+                    for s in healthy
+                    if s.venue.asset in ("USYC", "TBILL", "USTB", "OUSG", "SGOV")
+                    or s.venue.liquidity_tier == "T24_DAY"
+                ]
+                tbill = max(bill_candidates) if bill_candidates else weighted_apy
+
+            t0_healthy = [s.net_risk_adj_apy_pct for s in healthy if s.venue.liquidity_tier == T0]
+            best_t0 = max(t0_healthy) if t0_healthy else None
+            idle_baseline = tbill if tbill is not None else best_t0
+
+            if box_mid is None or tbill is None:
+                regime = "UNKNOWN_FAIL_CLOSED"
+                triggered = True
+                mult = Decimal("0.50")
+                allow_borrow = False
+                lend_spike = False
+                eff_defcon = _more_severe_treasury_defcon(defcon_level, "DEFCON_2_SEVERE")
+                box_over_tbill_bp = None
+                box_over_sofr_bp = None
+                net_pickup_bp = None
+                action = "FAIL_CLOSED_HOLD_T0_RESERVE"
+            else:
+                box_over_tbill_bp = (box_mid - tbill) * Decimal("100")
+                box_over_sofr_bp = (box_mid - sofr) * Decimal("100") if sofr is not None else None
+                net_pickup_bp = (
+                    (box_lend - idle_baseline) * Decimal("100")
+                    if (box_lend is not None and idle_baseline is not None)
+                    else None
+                )
+                if box_over_tbill_bp >= crisis_bp:
+                    regime = "CRISIS"
+                    triggered = True
+                    mult = Decimal("0.25")
+                    allow_borrow = False
+                    lend_spike = bool(box_lend is not None and box_lend > tbill)
+                    eff_defcon = "DEFCON_1_EMERGENCY"
+                    action = "CRISIS_DELEVERAGE_AND_LEND_INTO_BOX_SPIKE" if lend_spike else "CRISIS_DELEVERAGE_TO_T0"
+                elif box_over_tbill_bp >= stress_bp:
+                    regime = "STRESS"
+                    triggered = True
+                    mult = Decimal("0.50")
+                    allow_borrow = False
+                    lend_spike = bool(box_lend is not None and box_lend > tbill)
+                    eff_defcon = _more_severe_treasury_defcon(defcon_level, "DEFCON_2_SEVERE")
+                    action = "BOX_STRESS_DELEVERAGE_AND_LEND_INTO_SPIKE" if lend_spike else "BOX_STRESS_DELEVERAGE"
+                elif box_over_tbill_bp >= elev_bp:
+                    regime = "ELEVATED"
+                    triggered = False
+                    mult = Decimal("0.75")
+                    allow_borrow = True
+                    lend_spike = False
+                    eff_defcon = _more_severe_treasury_defcon(defcon_level, "DEFCON_3_ELEVATED")
+                    action = "ELEVATED_TRIM_AND_MONITOR_BOX_SPREAD"
+                else:
+                    regime = "NORMAL"
+                    triggered = False
+                    mult = Decimal("1.00")
+                    allow_borrow = True
+                    lend_spike = False
+                    eff_defcon = defcon_level
+                    if net_pickup_bp is not None and net_pickup_bp > _ZERO:
+                        action = "DEPLOY_IDLE_CASH_TO_R1_BOX_LEND"
+                    else:
+                        action = "HOLD_TREASURY_TBILL_LADDER"
+
+            allocation = optimize_treasury_allocation(
+                venues, now_ms, depeg_haircuts_pct_by_asset, eff_defcon, cfg,
+            )
+            return {
+                "schema": SCHEMA,
+                "paper_shadow_only": PAPER_SHADOW_ONLY,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+                "execution_mode": EXECUTION_MODE,
+                "telemetry_valid": box_mid is not None and tbill is not None and len(scores) > 0,
+                "weighted_treasury_apy_pct": weighted_apy,
+                "tbill_benchmark_apr_pct": tbill,
+                "sofr_apr_pct": sofr,
+                "box_mid_apr_pct": box_mid,
+                "box_lend_apr_pct": box_lend,
+                "box_borrow_apr_pct": box_borrow,
+                "box_over_tbill_bp": box_over_tbill_bp,
+                "box_over_sofr_bp": box_over_sofr_bp,
+                "net_treasury_vs_box_bp": net_pickup_bp,
+                "box_stress_regime": regime,
+                "box_stress_triggered": triggered,
+                "deleverage_multiplier": mult,
+                "lend_into_box_spike": lend_spike,
+                "allow_new_borrowing": allow_borrow,
+                "effective_defcon": eff_defcon,
+                "recommended_idle_cash_action": action,
+                "stressed_venues": [s.venue.venue_id for s in scores if s.stress_reasons],
+                "stale_venues": [s.venue.venue_id for s in scores if "stale_quote" in s.stress_reasons],
+                "min_t0_reserve_pct": allocation.min_t0_reserve_pct,
+                "max_t7_pct": allocation.max_t7_pct,
+                "planned_transfer_count": len(allocation.planned_transfers),
+                "rejections": list(allocation.rejections),
+                "allocation": allocation,
+            }
+        except _InvalidInput as exc:
+            return {
+                "schema": SCHEMA,
+                "paper_shadow_only": PAPER_SHADOW_ONLY,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+                "execution_mode": EXECUTION_MODE,
+                "telemetry_valid": False,
+                "weighted_treasury_apy_pct": None,
+                "tbill_benchmark_apr_pct": None,
+                "sofr_apr_pct": None,
+                "box_mid_apr_pct": None,
+                "box_lend_apr_pct": None,
+                "box_borrow_apr_pct": None,
+                "box_over_tbill_bp": None,
+                "box_over_sofr_bp": None,
+                "net_treasury_vs_box_bp": None,
+                "box_stress_regime": "UNKNOWN_FAIL_CLOSED",
+                "box_stress_triggered": True,
+                "deleverage_multiplier": Decimal("0.50"),
+                "lend_into_box_spike": False,
+                "allow_new_borrowing": False,
+                "effective_defcon": "DEFCON_2_SEVERE",
+                "recommended_idle_cash_action": "FAIL_CLOSED_INVALID_TREASURY_OR_BOX_TELEMETRY",
+                "stressed_venues": [],
+                "stale_venues": [],
+                "min_t0_reserve_pct": Decimal("80"),
+                "max_t7_pct": Decimal("0"),
+                "planned_transfer_count": 0,
+                "rejections": [str(exc)],
+                "allocation": None,
+            }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Build a synthetic dry-run treasury snapshot.")
     parser.add_argument("--offline-sample", action="store_true", required=True)
