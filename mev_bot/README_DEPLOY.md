@@ -1,4 +1,4 @@
-# APEX MEV kit v2.2 (`mev_bot/`)
+# APEX MEV kit v2.4 (`mev_bot/`)
 
 Zero-capital, direction-neutral extraction on HyperEVM (chain 999): cross-pool flash-swap arbitrage (2-hop spreads and
 3-hop WHYPE triangles), HyperLend liquidations and Morpho Blue liquidations, through one audited contract that either
@@ -68,3 +68,39 @@ makes money in a transaction or reverts it.
    `.env`, then `pm2 restart apex-hyperevm-mev`.
 7. **Stop at any time.** `touch state/paper/mev_bot/HALT` stops sending immediately. From a cold wallet, the owner
    can also `pause()` the contract on chain.
+
+## Felix CDP keeper (kit v2.4, `felix_cdp_keeper.mjs`)
+
+A separate process that liquidates Felix (feUSD, a Liquity V2 fork) troves straight from its own EOA with
+`TroveManager.batchLiquidateTroves(uint256[])`: no flash loan, no collateral and no contract (the sealed executor is
+not used). It reads every trove id from the TroveManager's id array, so zombie troves (status 4, left below
+`MIN_DEBT` by a redemption, hidden by frontends) are found too. Trove state comes from `getLatestTroveData`, the price
+only from a healthy `fetchPrice()`. Felix pays no ETH gas compensation (`ETH_GAS_COMPENSATION = 0`), so the reward is
+the 0.5 % collateral compensation; every batch is priced by a Multicall3 probe of what the chain actually pays, and is
+sent only if that minus the worst-case gas clears `APEX_FELIX_MIN_PROFIT_USD` and its gas fits the 2,500,000
+small-block cap.
+
+1. **Address book.** It ships with the HYPE / UBTC / kHYPE branches and **no addresses**: every branch is skipped until
+   you set each branch's Felix `AddressesRegistry` in `APEX_FELIX_TROVE_MANAGERS`
+   (`branch:addressesRegistry:decimals:mcrBp[:troveManager:priceFeed:collToken]`, or JSON with an `addressesRegistry`
+   key), and check `APEX_FELIX_MIN_DEBT_FEUSD`. The keeper reads the branch's `troveManager()`, `borrowerOperations()`,
+   `activePool()`, `priceFeed()` and `collToken()` from that registry (each must have code); any troveManager / priceFeed
+   / collToken you also configure must match them, and `ActivePool.collToken()` must equal the registry's. The payout
+   token's `decimals()` must match the descriptor: the UBTC branch pays the 18-decimal feUBTC wrapper, so it says 18.
+   A branch that is not provably live stays off: `shutdownTime()` must be 0 and `BorrowerOperations.isTemporaryShutdown()`
+   false, at every scan and before signing; an LST feed's `priceSource()` must be 0, a legacy feed's
+   `priceFeedDisabled()` false where the feed exposes it. Felix's deployed WHYPE / UBTC legacy feeds expose neither, so
+   those branches are scanned and simulated in the dry run but **never sent** (`LEGACY_FEED_ENABLED_UNVERIFIABLE`).
+2. **Dry run.** `npm run watch:felix` (or `pm2 start felix_cdp_keeper.mjs --name apex-felix -- --poll-ms 1000`) with
+   `APEX_FELIX_LIVE_ARMED=0`: it simulates, gas-estimates and probes every profitable batch and writes
+   `state/paper/mev_bot/felix_keeper_status.json` and `felix_events.jsonl`. Nothing is signed.
+3. **Arm.** Fund a separate fresh hot wallet (`APEX_FELIX_KEEPER_KEY`, at least 0.15 HYPE: no setting lowers that
+   floor), keep it on small blocks (`eth_usingBigBlocks` must answer `false` at startup and before every send), then
+   set `APEX_FELIX_LIVE_ARMED=1`. It shares the kill switch: `state/paper/mev_bot/HALT` stops both keepers, and a trip
+   of its breaker (`felix_breaker_state.json`) writes that same HALT.
+4. **An unclear send.** Each signed transaction is recorded in `state/paper/mev_bot/felix_pending_tx.json` before it is
+   broadcast. If the broadcast fails and the endpoint cannot show the transaction, or no receipt arrives in time, the
+   keeper halts and sends nothing more until that record reconciles on chain (its receipt, or a later nonce mined). A
+   corrupt record blocks too: check the wallet, then remove it.
+   A mined transaction is charged to the breaker once, by its hash, and its record is removed only after that charge
+   is on disk: if `felix_breaker_state.json` cannot be saved, the keeper halts and keeps the record for a restart.

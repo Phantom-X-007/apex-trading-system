@@ -17,6 +17,8 @@
     "big-blocks:off": "node hl_big_blocks.mjs --off",
     "watch:hyperevm": "node hyperevm_ws_keeper.mjs --poll-ms 1000",
     "watch:hyperevm:once": "node hyperevm_ws_keeper.mjs --once",
+    "watch:felix": "node felix_cdp_keeper.mjs --poll-ms 1000",
+    "watch:felix:once": "node felix_cdp_keeper.mjs --once",
     "watch:solana": "node solana_jito_fast_watcher.mjs --interval-ms 1500",
     "watch:solana:once": "node solana_jito_fast_watcher.mjs --once",
     "test": "node --test \"test/unit/*.test.mjs\"",

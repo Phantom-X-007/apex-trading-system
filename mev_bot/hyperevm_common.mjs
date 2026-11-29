@@ -240,6 +240,37 @@ export function errText(err, max = 160) {
   return redactUrl(err).slice(0, max);
 }
 
+// v2.4: secrets that are NOT URLs. redactUrl() only reduces URLs, but an untrusted RPC or revert message can also carry
+// a bearer token, a provider API key, a key=value credential or a bare 64-hex secret on its own.
+const SECRET_TEXT_PATTERNS = [
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer ***"],
+  [/\bBasic\s+[A-Za-z0-9+/=]{8,}/g, "Basic ***"],
+  [/\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}/g, "sk-***"],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "gh_***"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "AKIA***"],
+  [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, "xox-***"],
+  [/\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|passwd|private[_-]?key)\s*[:=]\s*)[^\s"'`,;&)]+/gi, "$1***"],
+  // quoted JSON pairs ({"apiKey":"..."}): exact credential key names only, so a field such as "collToken" is never touched
+  [/("(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|password|passwd|authorization|auth|private[_-]?key|mnemonic|seed)"\s*:\s*)"[^"]*"/gi, "$1\"***\""],
+];
+const HEX64_TEXT = /\b(?:0x)?[0-9a-fA-F]{64}\b/g;
+
+/**
+ * redactUrl() plus the non-URL secret shapes above: bearer / basic credentials, sk- / gh*_ / AKIA / xox tokens,
+ * key=value credentials, and (unless hex64 is false) every 64-hex literal (a private key looks exactly like one). For
+ * untrusted text (RPC and revert messages) before it reaches a log line, an event or a status file. Never throws.
+ */
+export function sanitizeLogText(text, { hex64 = true } = {}) {
+  try {
+    let s = redactUrl(text);
+    for (const [re, rep] of SECRET_TEXT_PATTERNS) s = s.replace(re, rep);
+    if (hex64) s = s.replace(HEX64_TEXT, "0x<64hex>");
+    return s;
+  } catch {
+    return "[unprintable]";
+  }
+}
+
 /** Run fn over items with at most `limit` in flight; results keep the input order. */
 export async function mapConcurrent(items, limit, fn) {
   const out = new Array(items.length);

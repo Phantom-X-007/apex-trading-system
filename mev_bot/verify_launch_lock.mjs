@@ -31,6 +31,7 @@ export const SEALED_FILES = [
   "mev_bot/hyperevm_common.mjs",
   "mev_bot/keeper_engine.mjs",
   "mev_bot/morpho_scanner.mjs",
+  "mev_bot/felix_cdp_keeper.mjs",
   "mev_bot/hyperevm_ws_keeper.mjs",
   "mev_bot/solana_jito_fast_watcher.mjs",
   "mev_bot/verify_launch_lock.mjs",

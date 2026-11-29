@@ -871,11 +871,13 @@ def test_real_repo_readonly_scan():
     snap = tgp.build_tuesday_golive_snapshot(REPO_ROOT, now_ms=BASE_NOW_MS)
     assert tgp.verify_tuesday_golive_snapshot(snap) is True
 
-    # All 15 sealed MEV files on disk match mev_bot/launch_lock.json
+    # Every sealed MEV file on disk (16+ since kit v2.4 sealed felix_cdp_keeper.mjs) matches mev_bot/launch_lock.json
     lock = snap["track1_flashloan_mev"]["launch_lock"]
+    sealed_count = len(json.loads((REPO_ROOT / "mev_bot" / "launch_lock.json").read_text(encoding="utf-8"))["files"])
     assert lock["ok"] is True
-    assert lock["expected_file_count"] == 15
-    assert lock["verified_file_count"] == 15
+    assert lock["expected_file_count"] >= 16
+    assert lock["verified_file_count"] == lock["expected_file_count"]
+    assert lock["expected_file_count"] == sealed_count
     assert lock["missing_files"] == []
     assert lock["mismatched_files"] == []
 
@@ -1212,8 +1214,10 @@ def test_check_mev_launch_lock_validates_sealed_bytecode_sha256_on_real_repo_and
     assert real_lock["ok"] is True
     assert real_lock["expected_bytecode_sha256"] == expected
     assert real_lock["matches_sealed_bytecode"] is True
-    assert real_lock["expected_file_count"] == 15
-    assert real_lock["verified_file_count"] == 15
+    sealed_count = len(json.loads((REPO_ROOT / "mev_bot" / "launch_lock.json").read_text(encoding="utf-8"))["files"])
+    assert real_lock["expected_file_count"] >= 16
+    assert real_lock["verified_file_count"] == real_lock["expected_file_count"]
+    assert real_lock["expected_file_count"] == sealed_count
 
     # Synthetic fixture with non-sealed bytecode SHA fails strict check_mev_launch_lock()
     root = _build_full_go_repo(tmp_path)

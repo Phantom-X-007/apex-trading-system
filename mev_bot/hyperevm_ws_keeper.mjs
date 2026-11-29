@@ -3,6 +3,8 @@
  * liquidations and Morpho Blue liquidations (morpho_scanner.mjs) through the sealed ApexAtomicFlashExecutor v2. All
  * logic lives in keeper_engine.mjs. APEX_HYPEREVM_INDEX_RPC_URL (optional) serves the Morpho log index: an endpoint that
  * answers wide eth_getLogs ranges (rpc.hyperlend.finance serves 500k blocks) finishes the first index in minutes.
+ * PR-M3: it is used even when the same URL is also listed in APEX_HYPEREVM_RPC_URLS (its own client keeps the 30 s
+ * timeout and the wide-range index pace; the scan client keeps its short timeouts).
  *
  * Ships DRY_RUN (liveBroadcast: false). Without APEX_EXECUTOR_ADDRESS it prices every opportunity against a virtual
  * copy of the sealed bytecode (eth_call state overrides), so the dry run shows what the deployed contract would capture.
@@ -29,7 +31,7 @@ import { assertLaunchLockIntact } from "./verify_launch_lock.mjs";
 import {
   CHAIN_ID, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, sleep, redactUrl, createCoalescedRunner,
 } from "./hyperevm_common.mjs";
-import { createKeeper, loadConfig } from "./keeper_engine.mjs";
+import { createKeeper, loadConfig, makeIndexRpc } from "./keeper_engine.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 try {
@@ -115,11 +117,10 @@ async function main() {
     say(`[keeper v2.2] transactions go through ${urls[0]} only`);
   }
 
-  let indexRpc = null;
-  if (INDEX_RPC_URL && !urls.includes(INDEX_RPC_URL)) {
-    const [idx] = await verifiedEndpoints([INDEX_RPC_URL]);
-    if (idx) indexRpc = makeRpc(idx, { timeoutMs: 30_000 });
-  }
+  // The index endpoint gets its own client even when it is also a scan endpoint (makeIndexRpc): an operator who lists
+  // the archive node in both still gets the 30 s timeout and the wide-chunk Borrow-log / Morpho index path.
+  const indexRpc = await makeIndexRpc(INDEX_RPC_URL, { verify: verifiedEndpoints });
+  if (INDEX_RPC_URL) say(`[keeper v2.2] index RPC ${indexRpc ? `${INDEX_RPC_URL} (30 s timeout, wide eth_getLogs ranges)` : `${INDEX_RPC_URL} did not answer chain ${CHAIN_ID}: not used`}`);
   const keeper = createKeeper({ rpc, indexRpc, config, artifact, signer, provider, mids, log: say });
   const info = await keeper.init();
   say(`[keeper v2.2] ${config.liveArmed ? "LIVE_ARMED" : STARTUP_EVENT.mode} executor=${info.executor}${info.virtual ? " (virtual: dry-run pricing of the sealed bytecode)" : ""} pools=${info.pools}`);
