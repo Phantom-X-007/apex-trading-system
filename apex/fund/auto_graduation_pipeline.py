@@ -145,12 +145,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP
 from enum import Enum
 import hashlib
+import hmac
 import json
 import math
 import random
+import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from apex.trials import REGISTRY_TRIALS
 
@@ -2867,8 +2869,603 @@ def build_graduation_pipeline_summary(
     return _sanitize_json(payload)
 
 
+# ---------------------------------------------------------------------------
+# Wave 29-C: Strict Graduation V2 (Tight <5% FP Bar, prefix_sha256 Causality,
+# Closed-Failure Blocklist, Drift Hard-Blocklist & O4 Self-Defence Freeze)
+# ---------------------------------------------------------------------------
+SCHEMA_VERSION_V2: str = "APEX_WAVE29C_AUTO_GRADUATION_V2"
+
+TIGHT_MIN_OBS: int = 90
+TIGHT_MIN_ACTIVE_OBS: int = 60
+TIGHT_MIN_COVERAGE_RATIO: Decimal = Decimal("0.90")
+TIGHT_MIN_SHARPE: Decimal = Decimal("0.75")
+TIGHT_MIN_T_STAT: Decimal = Decimal("1.80")
+TIGHT_MIN_DSR: Decimal = Decimal("0.50")
+TIGHT_MAX_DRAWDOWN: Decimal = Decimal("0.20")
+TIGHT_MIN_NET_RETURN: Decimal = Decimal("0")
+TIGHT_CANDIDATE_POOL_SR_SD: Decimal = Decimal("0.25")
+_TIGHT_Q6: Decimal = Decimal("0.000001")
+_TIGHT_EULER_GAMMA: float = 0.5772156649015329
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+CLOSED_FAILURE_FAMILIES: frozenset[str] = frozenset(
+    {
+        "roc_reset",
+        "buy_the_breakers",
+        "lead_lag",
+        "hour_season",
+        "round_numbers",
+        "stopgrid",
+        "xyz_mom",
+        "cascade_fade",
+        "futures_delist",
+    }
+)
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+DRIFT_HARD_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+
+def _v2_norm_cdf(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _v2_norm_ppf(p: float) -> float:
+    p_c = max(1e-12, min(1.0 - 1e-12, float(p)))
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    plow = 0.02425
+    phigh = 1.0 - plow
+    if p_c < plow:
+        q = math.sqrt(-2.0 * math.log(p_c))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        )
+    if p_c > phigh:
+        q = math.sqrt(-2.0 * math.log(1.0 - p_c))
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        )
+    q = p_c - 0.5
+    r = q * q
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+        (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+    )
+
+
+def _v2_slug(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
+
+
+def match_closed_failure_family(*values: Any) -> Optional[str]:
+    """Return canonical closed-failure family name if any identifier matches the blocklist."""
+    for val in values:
+        if isinstance(val, (list, tuple, set, frozenset)):
+            hit = match_closed_failure_family(*val)
+            if hit is not None:
+                return hit
+            continue
+        slug = _v2_slug(val)
+        if not slug:
+            continue
+        padded = f"_{slug}_"
+        for fam in sorted(CLOSED_FAILURE_FAMILIES):
+            if slug == fam or f"_{fam}_" in padded or slug.startswith(f"{fam}_") or slug.endswith(f"_{fam}"):
+                return fam
+            compact = fam.replace("_", "")
+            if compact in slug.replace("_", "") and len(compact) >= 6:
+                return fam
+    return None
+
+
+def is_drift_blocked(*values: Any) -> bool:
+    """Return True if any venue/strategy/module/program identifier references blocked Drift."""
+    for val in values:
+        if isinstance(val, (list, tuple, set, frozenset)):
+            if any(is_drift_blocked(item) for item in val):
+                return True
+            continue
+        if not isinstance(val, str):
+            continue
+        raw = val.strip().lower()
+        if not raw:
+            continue
+        if raw in DRIFT_HARD_BLOCKLIST or DRIFT_PROGRAM_ID.lower() in raw:
+            return True
+        tokens = [tok for tok in re.split(r"[^a-z0-9]+", raw) if tok]
+        if any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens):
+            return True
+    return False
+
+
+def _v2_parse_return_decimal(val: Any) -> Optional[Decimal]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        if isinstance(val, Decimal):
+            d = val
+        elif isinstance(val, int):
+            d = Decimal(val)
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                return None
+            d = Decimal(str(val))
+        elif isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            d = Decimal(s)
+        else:
+            return None
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite() or d <= Decimal("-1"):
+        return None
+    return d
+
+
+def _v2_q6(val: Decimal) -> Decimal:
+    q = val.quantize(_TIGHT_Q6, rounding=ROUND_HALF_EVEN)
+    return Decimal("0.000000") if q == Decimal("0") else q
+
+
+def compute_tight_admission_metrics(
+    daily_returns: Sequence[Any],
+    *,
+    calendar_span_days: Optional[int] = None,
+    n_trials: int = REGISTRY_TRIALS,
+    pool_sr_sd: Decimal = TIGHT_CANDIDATE_POOL_SR_SD,
+    firm_sr_sd: Decimal = Decimal(str(FIRM_SR_SD)),
+    periods_per_year: int = 365,
+    prefix_cutoff: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Strictly causal exact-Decimal tight (<5% FP) admission metrics + prefix_sha256.
+
+    Bar enforced (Audit S07 / Wave 26-E):
+      - n_obs >= 90
+      - active_obs >= 60
+      - coverage_ratio >= 0.90
+      - annualized_sharpe >= 0.75
+      - t_stat >= 1.80
+      - dsr >= 0.50 @ REGISTRY_TRIALS (320)
+      - max_drawdown <= 0.20
+      - net_return > 0
+    """
+    if not _is_strict_int(n_trials) or n_trials < 1:
+        raise ValueError(f"n_trials must be int >= 1, got {n_trials!r}")
+    if not _is_strict_int(periods_per_year) or periods_per_year < 1:
+        raise ValueError(f"periods_per_year must be int >= 1, got {periods_per_year!r}")
+
+    returns_seq = tuple(daily_returns) if daily_returns is not None else ()
+    failed_checks: List[str] = []
+    invalid_telemetry = False
+
+    equity = Decimal("1")
+    peak = Decimal("1")
+    max_dd = Decimal("0")
+    active_obs = 0
+    f_vals: List[float] = []
+    step_rows: List[Dict[str, Any]] = []
+
+    for idx, raw_r in enumerate(returns_seq):
+        d_r = _v2_parse_return_decimal(raw_r)
+        if d_r is None:
+            invalid_telemetry = True
+            failed_checks.append(f"NON_FINITE_OR_INVALID_RETURN_BAR_{idx}")
+            step_rows.append({"idx": idx, "invalid": True})
+            break
+        if d_r != Decimal("0"):
+            active_obs += 1
+        equity = equity * (Decimal("1") + d_r)
+        if equity > peak:
+            peak = equity
+        dd = (peak - equity) / peak if peak > Decimal("0") else Decimal("1")
+        if dd > max_dd:
+            max_dd = dd
+        f_vals.append(float(d_r))
+        step_rows.append(
+            {
+                "idx": idx,
+                "r": str(_v2_q6(d_r)),
+                "eq": str(_v2_q6(equity)),
+                "dd": str(_v2_q6(dd)),
+                "max_dd": str(_v2_q6(max_dd)),
+            }
+        )
+
+    n_obs = len(f_vals)
+    if calendar_span_days is None:
+        cal_span = n_obs
+    elif not _is_strict_int(calendar_span_days) or calendar_span_days < n_obs or calendar_span_days < 0:
+        invalid_telemetry = True
+        failed_checks.append("INVALID_CALENDAR_SPAN_DAYS")
+        cal_span = max(n_obs, 0)
+    else:
+        cal_span = int(calendar_span_days)
+
+    coverage_ratio = (
+        _v2_q6(Decimal(n_obs) / Decimal(cal_span)) if cal_span > 0 else Decimal("0.000000")
+    )
+    net_return = _v2_q6(equity - Decimal("1"))
+    max_dd_q = _v2_q6(max_dd)
+
+    sr_ann = Decimal("0.000000")
+    t_stat = Decimal("0.000000")
+    psr_dec = Decimal("0.000000")
+    dsr_dec = Decimal("0.000000")
+    dsr_firm_dec = Decimal("0.000000")
+    daily_vol = Decimal("0.000000")
+
+    if not invalid_telemetry and n_obs >= 2:
+        mean_r = math.fsum(f_vals) / float(n_obs)
+        var_r = math.fsum((x - mean_r) ** 2 for x in f_vals) / float(n_obs - 1)
+        sd_r = math.sqrt(var_r) if var_r > 0.0 else 0.0
+        if sd_r > 0.0 and math.isfinite(sd_r):
+            daily_vol = _v2_q6(Decimal(str(round(sd_r, 12))))
+            sr_period = mean_r / sd_r
+            sr_ann_f = sr_period * math.sqrt(float(periods_per_year))
+            t_f = sr_period * math.sqrt(float(n_obs))
+            sr_ann = _v2_q6(Decimal(str(round(sr_ann_f, 12))))
+            t_stat = _v2_q6(Decimal(str(round(t_f, 12))))
+            if n_obs >= 10:
+                m2 = math.fsum((x - mean_r) ** 2 for x in f_vals) / float(n_obs)
+                m3 = math.fsum((x - mean_r) ** 3 for x in f_vals) / float(n_obs)
+                m4 = math.fsum((x - mean_r) ** 4 for x in f_vals) / float(n_obs)
+                g3 = m3 / (m2 ** 1.5) if m2 > 0.0 else 0.0
+                g4 = m4 / (m2 ** 2) if m2 > 0.0 else 3.0
+                denom = math.sqrt(max(1.0 - g3 * sr_period + ((g4 - 1.0) / 4.0) * (sr_period ** 2), 1e-12))
+                psr_f = _v2_norm_cdf(sr_period * math.sqrt(float(n_obs - 1)) / denom)
+                if n_trials <= 1:
+                    sr0_pool = 0.0
+                    sr0_firm = 0.0
+                else:
+                    z1 = _v2_norm_ppf(1.0 - 1.0 / float(n_trials))
+                    z2 = _v2_norm_ppf(1.0 - 1.0 / (float(n_trials) * math.e))
+                    e_max_z = (1.0 - _TIGHT_EULER_GAMMA) * z1 + _TIGHT_EULER_GAMMA * z2
+                    sr0_pool = (float(pool_sr_sd) / math.sqrt(float(periods_per_year))) * e_max_z
+                    sr0_firm = (float(firm_sr_sd) / math.sqrt(float(periods_per_year))) * e_max_z
+                dsr_f = _v2_norm_cdf((sr_period - sr0_pool) * math.sqrt(float(n_obs - 1)) / denom)
+                dsr_firm_f = _v2_norm_cdf((sr_period - sr0_firm) * math.sqrt(float(n_obs - 1)) / denom)
+                psr_dec = _v2_q6(Decimal(str(round(psr_f, 12))))
+                dsr_dec = _v2_q6(Decimal(str(round(dsr_f, 12))))
+                dsr_firm_dec = _v2_q6(Decimal(str(round(dsr_firm_f, 12))))
+
+    if n_obs < TIGHT_MIN_OBS:
+        failed_checks.append(f"TIGHT_MIN_OBS({n_obs}<{TIGHT_MIN_OBS})")
+    if active_obs < TIGHT_MIN_ACTIVE_OBS:
+        failed_checks.append(f"TIGHT_MIN_ACTIVE_OBS({active_obs}<{TIGHT_MIN_ACTIVE_OBS})")
+    if coverage_ratio < TIGHT_MIN_COVERAGE_RATIO:
+        failed_checks.append(f"TIGHT_MIN_COVERAGE({coverage_ratio}<{TIGHT_MIN_COVERAGE_RATIO})")
+    if sr_ann < TIGHT_MIN_SHARPE:
+        failed_checks.append(f"TIGHT_MIN_SHARPE({sr_ann}<{TIGHT_MIN_SHARPE})")
+    if t_stat < TIGHT_MIN_T_STAT:
+        failed_checks.append(f"TIGHT_MIN_T_STAT({t_stat}<{TIGHT_MIN_T_STAT})")
+    if dsr_dec < TIGHT_MIN_DSR:
+        failed_checks.append(f"TIGHT_MIN_DSR({dsr_dec}<{TIGHT_MIN_DSR}@{n_trials})")
+    if max_dd_q > TIGHT_MAX_DRAWDOWN:
+        failed_checks.append(f"TIGHT_MAX_DD({max_dd_q}>{TIGHT_MAX_DRAWDOWN})")
+    if net_return <= TIGHT_MIN_NET_RETURN:
+        failed_checks.append(f"TIGHT_NET_RETURN_NON_POSITIVE({net_return}<=0)")
+
+    prefix_payload = {
+        "domain": f"{DOMAIN_TAG}:TIGHT_V2_PREFIX",
+        "n_obs": n_obs,
+        "steps": step_rows,
+    }
+    prefix_sha256 = hashlib.sha256(
+        json.dumps(prefix_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+    if prefix_cutoff is not None:
+        if not _is_strict_int(prefix_cutoff) or prefix_cutoff < 0:
+            raise ValueError(f"prefix_cutoff must be int >= 0, got {prefix_cutoff!r}")
+        cut_rows = step_rows[: prefix_cutoff + 1]
+    else:
+        cut_rows = step_rows
+    cutoff_payload = {
+        "domain": f"{DOMAIN_TAG}:TIGHT_V2_PREFIX",
+        "n_obs": len(cut_rows),
+        "steps": cut_rows,
+    }
+    cutoff_prefix_sha256 = hashlib.sha256(
+        json.dumps(cutoff_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "n_obs": n_obs,
+        "active_obs": active_obs,
+        "calendar_span_days": cal_span,
+        "coverage_ratio": str(coverage_ratio),
+        "net_return": str(net_return),
+        "annualized_sharpe": str(sr_ann),
+        "t_stat": str(t_stat),
+        "psr": str(psr_dec),
+        "dsr": str(dsr_dec),
+        "dsr_firm": str(dsr_firm_dec),
+        "max_drawdown": str(max_dd_q),
+        "daily_vol": str(daily_vol),
+        "n_trials": int(n_trials),
+        "invalid_telemetry": bool(invalid_telemetry),
+        "tight_bar_passed": bool((not invalid_telemetry) and (len(failed_checks) == 0)),
+        "failed_checks": list(failed_checks),
+        "prefix_sha256": prefix_sha256,
+        "cutoff_prefix_sha256": cutoff_prefix_sha256,
+    }
+
+
+def evaluate_graduation_v2(
+    record: StrategyGraduationRecord,
+    *,
+    as_of_utc: Optional[str] = None,
+    daily_returns: Optional[Sequence[Any]] = None,
+    calendar_span_days: Optional[int] = None,
+    family: str = "",
+    extra_venues: Sequence[str] = (),
+    causality_prefix_sha256: Optional[str] = None,
+    causality_verified: Optional[bool] = None,
+    o4_manipulation_freeze: bool = False,
+    o4_attack_reasons: Sequence[str] = (),
+    total_capital_usd: Optional[DecimalLike] = None,
+    max_single_sleeve_weight: DecimalLike = DEFAULT_MAX_SINGLE_SLEEVE_WEIGHT,
+    n_trials: int = REGISTRY_TRIALS,
+    prefix_cutoff: Optional[int] = None,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 29-C strict graduation evaluator enforcing tight <5% FP bar, prefix_sha256 causality,
+    closed-failure blocklist, Drift hard-blocklist, and O4 manipulation self-defence freeze.
+
+    Strictly `PAPER_SHADOW_ONLY` (`LIVE_ORDER_CAPABLE = False`). 100% backwards-compatible
+    addition alongside `evaluate_strategy_graduation`.
+    """
+    assert_paper_shadow_only(live=live)
+    if not isinstance(record, StrategyGraduationRecord):
+        raise TypeError(f"record must be StrategyGraduationRecord, got {type(record).__name__}")
+    if not isinstance(o4_manipulation_freeze, bool):
+        o4_frozen = True
+        o4_reasons = ["O4_FREEZE_NON_BOOL_FAIL_CLOSED"]
+    else:
+        o4_frozen = bool(o4_manipulation_freeze)
+        o4_reasons = [str(r) for r in o4_attack_reasons]
+
+    legacy_eval = evaluate_strategy_graduation(
+        record,
+        total_capital_usd=total_capital_usd,
+        max_single_sleeve_weight=max_single_sleeve_weight,
+        as_of_utc=as_of_utc,
+        live=False,
+    )
+
+    series = record.daily_returns if daily_returns is None else tuple(daily_returns)
+    tight = compute_tight_admission_metrics(
+        series,
+        calendar_span_days=calendar_span_days,
+        n_trials=n_trials,
+        prefix_cutoff=prefix_cutoff,
+    )
+    computed_prefix = str(tight["prefix_sha256"])
+
+    v2_blocks: List[str] = []
+
+    # 1. Closed-Failure Blocklist (mechanically rejects all 9 dead families)
+    closed_match = match_closed_failure_family(
+        record.strategy_id,
+        record.display_name,
+        record.source_module,
+        record.pillar,
+        family,
+    )
+    closed_blocked = closed_match is not None
+    if closed_blocked:
+        v2_blocks.append(f"CLOSED_FAILURE_BLOCKLIST:{closed_match}")
+
+    # 2. Drift Hard-Blocklist
+    drift_blocked = is_drift_blocked(
+        record.venue,
+        record.strategy_id,
+        record.display_name,
+        record.source_module,
+        record.account,
+        family,
+        extra_venues,
+    )
+    if drift_blocked:
+        v2_blocks.append("DRIFT_PROTOCOL_HARD_BLOCKED")
+
+    # 3. O4 Manipulation Self-Defence Freeze
+    if o4_frozen:
+        v2_blocks.append("O4_MANIPULATION_SELF_DEFENCE_FREEZE")
+        for r in o4_reasons:
+            if r:
+                v2_blocks.append(f"O4_REASON:{r}")
+
+    # 4. Mandatory prefix_sha256 causality verification
+    causality_ok = True
+    if record.lookahead_shuffling_passed is not True:
+        causality_ok = False
+        v2_blocks.append("CAUSALITY_LOOKAHEAD_PROOF_MISSING")
+    if causality_verified is False or (causality_verified is not None and not isinstance(causality_verified, bool)):
+        causality_ok = False
+        v2_blocks.append("CAUSALITY_EXPLICITLY_FAILED")
+    if causality_prefix_sha256 is not None:
+        if not isinstance(causality_prefix_sha256, str) or not _HEX64_RE.match(causality_prefix_sha256.strip().lower()):
+            causality_ok = False
+            v2_blocks.append("CAUSALITY_PREFIX_SHA256_MALFORMED")
+        elif not hmac.compare_digest(causality_prefix_sha256.strip().lower(), computed_prefix):
+            causality_ok = False
+            v2_blocks.append("CAUSALITY_PREFIX_SHA256_MISMATCH")
+
+    # 5. Tight <5% FP admission bar
+    if not tight["tight_bar_passed"]:
+        v2_blocks.extend(tight["failed_checks"])
+
+    hard_quarantine = closed_blocked or drift_blocked or o4_frozen
+    all_v2_passed = (not hard_quarantine) and causality_ok and bool(tight["tight_bar_passed"])
+
+    if hard_quarantine:
+        v2_decision = GraduationDecision.DEMOTE_QUARANTINE.value
+        v2_next_stage = GraduationStage.DECAY_QUARANTINED.value
+        v2_live_cap = _ZERO
+        v2_weight_cap = Decimal("0.000000")
+        admitted = False
+    elif not all_v2_passed:
+        if legacy_eval.decision == GraduationDecision.DEMOTE_QUARANTINE:
+            v2_decision = GraduationDecision.DEMOTE_QUARANTINE.value
+            v2_next_stage = GraduationStage.DECAY_QUARANTINED.value
+        else:
+            v2_decision = GraduationDecision.HOLD.value
+            v2_next_stage = record.current_stage.value
+        v2_live_cap = _ZERO
+        v2_weight_cap = Decimal("0.000000")
+        admitted = False
+    else:
+        v2_decision = legacy_eval.decision.value
+        v2_next_stage = legacy_eval.next_stage.value
+        v2_live_cap = legacy_eval.live_capital_usd
+        v2_weight_cap = _v2_q6(Decimal(str(round(legacy_eval.recommended_weight_cap, 8))))
+        admitted = legacy_eval.decision != GraduationDecision.DEMOTE_QUARANTINE and len(legacy_eval.blocking_gates) == 0
+
+    merged_blocks = list(dict.fromkeys(list(v2_blocks) + list(legacy_eval.blocking_gates)))
+
+    out: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "strategy_id": record.strategy_id,
+        "current_stage": record.current_stage.value,
+        "next_stage": v2_next_stage,
+        "decision": v2_decision,
+        "admitted": bool(admitted),
+        "tight_admission_passed": bool(tight["tight_bar_passed"]),
+        "tight_admission_metrics": tight,
+        "causality_verified": bool(causality_ok),
+        "prefix_sha256": computed_prefix,
+        "closed_failure_blocked": bool(closed_blocked),
+        "closed_failure_family": closed_match,
+        "drift_blocked": bool(drift_blocked),
+        "o4_manipulation_freeze": bool(o4_frozen),
+        "apex_self_defence_no_hold": bool(o4_frozen),
+        "live_capital_usd": _fmt_usd(v2_live_cap),
+        "recommended_weight_cap": str(v2_weight_cap),
+        "blocking_gates": merged_blocks,
+        "v2_blocking_gates": list(v2_blocks),
+        "legacy_evaluation": legacy_eval.to_dict(include_series=False),
+    }
+    out["evaluation_sha256"] = compute_payload_sha256(out, domain=f"{DOMAIN_TAG}:EVAL_V2")
+    _canonical_json_dumps(out)
+    return _sanitize_json(out)
+
+
+def verify_graduation_v2_causality(
+    record: StrategyGraduationRecord,
+    daily_returns: Sequence[Any],
+    *,
+    cutoff_idx: Optional[int] = None,
+    seed: int = 20261129,
+    as_of_utc: Optional[str] = None,
+    family: str = "",
+    o4_manipulation_freeze: bool = False,
+    n_trials: int = REGISTRY_TRIALS,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Prove bit-for-bit prefix_sha256 invariance for `evaluate_graduation_v2` under future-bar mutation."""
+    assert_paper_shadow_only(live=live)
+    seq = list(daily_returns)
+    if len(seq) < 6:
+        raise ValueError("daily_returns must contain at least 6 observations for causality proof")
+    cut = (len(seq) // 2) if cutoff_idx is None else int(cutoff_idx)
+    if isinstance(cut, bool) or not (1 <= cut < len(seq) - 1):
+        raise ValueError(f"cutoff_idx must lie in [1, {len(seq) - 2}], got {cutoff_idx!r}")
+
+    rng = random.Random(int(seed))
+    tail = list(seq[cut + 1 :])
+    rng.shuffle(tail)
+    mutated = list(seq[: cut + 1]) + [
+        str(_v2_q6(Decimal(str(round(rng.uniform(-0.08, 0.08), 6))))) for _ in tail
+    ]
+
+    full_orig = evaluate_graduation_v2(
+        record,
+        as_of_utc=as_of_utc,
+        daily_returns=seq,
+        family=family,
+        o4_manipulation_freeze=o4_manipulation_freeze,
+        n_trials=n_trials,
+        prefix_cutoff=cut,
+        live=False,
+    )
+    full_mut = evaluate_graduation_v2(
+        record,
+        as_of_utc=as_of_utc,
+        daily_returns=mutated,
+        family=family,
+        o4_manipulation_freeze=o4_manipulation_freeze,
+        n_trials=n_trials,
+        prefix_cutoff=cut,
+        live=False,
+    )
+
+    h_before = str(full_orig["tight_admission_metrics"]["cutoff_prefix_sha256"])
+    h_after = str(full_mut["tight_admission_metrics"]["cutoff_prefix_sha256"])
+    passed = hmac.compare_digest(h_before, h_after)
+    return _sanitize_json(
+        {
+            "passed": bool(passed),
+            "cutoff_idx": int(cut),
+            "checked_prefix_bars": int(cut + 1),
+            "prefix_sha256_before": h_before,
+            "prefix_sha256_after": h_after,
+            "full_sha256_before": str(full_orig["prefix_sha256"]),
+            "full_sha256_after": str(full_mut["prefix_sha256"]),
+            "future_mutation_detected": not hmac.compare_digest(
+                str(full_orig["prefix_sha256"]), str(full_mut["prefix_sha256"])
+            ),
+        }
+    )
+
+
 __all__ = [
     "ACTIVE_FORWARD_STAGES",
+    "CLOSED_FAILURE_FAMILIES",
     "DAYS_PER_YEAR",
     "DEFAULT_CUSUM_SLACK",
     "DEFAULT_CUSUM_THRESHOLD",
@@ -2879,6 +3476,8 @@ __all__ = [
     "DEFAULT_ROLLING_WINDOW",
     "DEFAULT_TOTAL_CAPITAL_USD",
     "DOMAIN_TAG",
+    "DRIFT_HARD_BLOCKLIST",
+    "DRIFT_PROGRAM_ID",
     "EXECUTION_MODE",
     "FIRM_REGISTRY_TRIALS",
     "FIRM_SR_SD",
@@ -2909,9 +3508,19 @@ __all__ = [
     "PROVENANCE_TESTNET_DEMO",
     "REQUIRED_CRISES_SURVIVED",
     "SCHEMA_VERSION",
+    "SCHEMA_VERSION_V2",
     "STAGED_RAMP_TIERS",
     "STAGE_PROVENANCE_TIER",
     "STAGE_SHADOW_WEIGHT_CAPS",
+    "TIGHT_CANDIDATE_POOL_SR_SD",
+    "TIGHT_MAX_DRAWDOWN",
+    "TIGHT_MIN_ACTIVE_OBS",
+    "TIGHT_MIN_COVERAGE_RATIO",
+    "TIGHT_MIN_DSR",
+    "TIGHT_MIN_NET_RETURN",
+    "TIGHT_MIN_OBS",
+    "TIGHT_MIN_SHARPE",
+    "TIGHT_MIN_T_STAT",
     "DecaySentinelResult",
     "GraduationBoardResult",
     "GraduationDecision",
@@ -2924,9 +3533,14 @@ __all__ = [
     "build_representative_fleet",
     "compute_payload_sha256",
     "compute_staged_ramp_cap_usd",
+    "compute_tight_admission_metrics",
     "evaluate_decay_sentinel_causal",
+    "evaluate_graduation_v2",
     "evaluate_strategy_graduation",
+    "is_drift_blocked",
     "live_order_capable",
+    "match_closed_failure_family",
     "run_graduation_board",
     "verify_decay_sentinel_no_lookahead",
+    "verify_graduation_v2_causality",
 ]

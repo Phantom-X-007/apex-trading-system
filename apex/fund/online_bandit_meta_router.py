@@ -142,12 +142,14 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §2, §4, §5, §6)
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP
 import hashlib
+import hmac
 import itertools
 import json
 import math
 import random
+import re
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union, overload
 from apex.trials import REGISTRY_TRIALS
@@ -156,6 +158,7 @@ from apex.trials import REGISTRY_TRIALS
 # Constitutional Safety & Research Constants
 # ---------------------------------------------------------------------------
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 live_order_capable: bool = False
 CANDIDATE_STATUS: str = "UNREGISTERED_RESEARCH_CANDIDATE"
@@ -3154,8 +3157,478 @@ def build_bandit_router_summary(
     return to_json_safe(payload)
 
 
+# ---------------------------------------------------------------------------
+# Wave 29-C: Bandit Meta-Router with Safety Overlays (O4 Zero-Allocation Veto,
+# R1 Box-Stress De-Risking, Closed-Failure & Drift Exclusion, Exact Decimal
+# Conservation sum <= 1, Fail-Closed NaN/Stale Telemetry & prefix_sha256 Proof)
+# ---------------------------------------------------------------------------
+SCHEMA_VERSION_V2: str = "apex.wave29c.online_bandit_meta_router.v2"
+
+BANDIT_CLOSED_FAILURE_FAMILIES: frozenset[str] = frozenset(
+    {
+        "roc_reset",
+        "buy_the_breakers",
+        "lead_lag",
+        "hour_season",
+        "round_numbers",
+        "stopgrid",
+        "xyz_mom",
+        "cascade_fade",
+        "futures_delist",
+    }
+)
+BANDIT_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+BANDIT_DRIFT_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        BANDIT_DRIFT_PROGRAM_ID.lower(),
+    }
+)
+BANDIT_BOX_STRESS_CUT_BP: Decimal = Decimal("100")
+BANDIT_BOX_STRESS_CRISIS_BP: Decimal = Decimal("130")
+BANDIT_DD_HALT_PCT: Decimal = Decimal("0.25")
+_B_Q6 = Decimal("0.000001")
+_B_ZERO = Decimal("0")
+_B_ONE = Decimal("1")
+_BANDIT_RISK_REDUCTION_ACTIONS = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY"})
+
+
+def _b_try_dec(val: Any) -> Optional[Decimal]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        if isinstance(val, Decimal):
+            d = val
+        elif isinstance(val, int):
+            d = Decimal(val)
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                return None
+            d = Decimal(str(val))
+        elif isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            d = Decimal(s)
+        else:
+            return None
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    return _B_ZERO if d == _B_ZERO else d
+
+
+def _b_match_closed_failure(*values: Any) -> Optional[str]:
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "_", val.strip().lower()).strip("_")
+        if not slug:
+            continue
+        padded = f"_{slug}_"
+        for fam in sorted(BANDIT_CLOSED_FAILURE_FAMILIES):
+            if slug == fam or f"_{fam}_" in padded or slug.startswith(f"{fam}_") or slug.endswith(f"_{fam}"):
+                return fam
+            compact = fam.replace("_", "")
+            if compact in slug.replace("_", "") and len(compact) >= 6:
+                return fam
+    return None
+
+
+def _b_is_drift_blocked(*values: Any) -> bool:
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        low = val.strip().lower()
+        if not low:
+            continue
+        if low in BANDIT_DRIFT_BLOCKLIST or BANDIT_DRIFT_PROGRAM_ID.lower() in low:
+            return True
+        toks = [t for t in re.split(r"[^a-z0-9]+", low) if t]
+        if any(t in ("drift", "driftv2", "driftprotocol") for t in toks):
+            return True
+    return False
+
+
+def route_bandit_with_safety_overlays(
+    *,
+    sleeve_returns: Mapping[str, Any],
+    regime: Optional[str],
+    bar_ts_ms: Optional[int],
+    router: Optional[OnlineBanditMetaRouter] = None,
+    sleeve_vols: Optional[Mapping[str, Any]] = None,
+    sleeve_drawdowns: Optional[Mapping[str, Any]] = None,
+    sleeve_health: Optional[Mapping[str, Any]] = None,
+    sleeve_families: Optional[Mapping[str, str]] = None,
+    sleeve_venues: Optional[Mapping[str, str]] = None,
+    arrival_ts_ms: Optional[int] = None,
+    decision_ts_ms: Optional[int] = None,
+    bar_duration_ms: int = 0,
+    max_staleness_ms: int = 48 * 3_600_000,
+    o4_vetoed_sleeves: Sequence[str] = (),
+    o4_global_freeze: bool = False,
+    box_stress_bp: Any = Decimal("35"),
+    btc_below_ma200: bool = False,
+    portfolio_drawdown_pct: Any = Decimal("0"),
+    reduce_only: bool = False,
+    action: str = "ROUTE",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 29-C Bandit Meta-Router with institutional safety overlays:
+      - O4 manipulation zero-allocation veto (per-sleeve & global freeze),
+      - R1 box-stress de-risking (`1.0 / 0.5 / 0.25 / 0.0` at `>= 25%` DD; `>= 100 bp` / `>= 130 bp`),
+      - Closed-failure & Drift hard-blocklist exclusion,
+      - Exact `Decimal` weight conservation (`sum(w) <= 1.000000`, `sum(w) + cash == 1.000000`),
+      - Fail-closed `NaN` / Inf / bool / stale / future telemetry handling,
+      - Risk-reduction (`reduce_only` / `HALT` / `FLATTEN`) exemption,
+      - Deterministic causal `prefix_sha256` digest.
+    """
+    enforce_paper_shadow_only(live=live)
+    if not isinstance(sleeve_returns, Mapping) or not sleeve_returns:
+        raise ValueError("sleeve_returns must be a non-empty Mapping")
+
+    if router is None:
+        sleeve_names = tuple(str(k).strip() for k in sleeve_returns.keys())
+        n_s = len(sleeve_names)
+        w_min = min(0.02, 0.5 / max(n_s, 1))
+        w_max = max(0.25, 1.0 / max(n_s, 1))
+        min_enb = min(5.0, float(n_s))
+        eff_router = OnlineBanditMetaRouter(
+            sleeve_names=sleeve_names,
+            config=BanditRouterConfig(
+                w_min=w_min,
+                w_max=w_max,
+                min_enb=min_enb,
+                max_staleness_ms=max_staleness_ms if isinstance(max_staleness_ms, int) and max_staleness_ms >= 0 else 48 * 3_600_000,
+            ),
+        )
+    else:
+        eff_router = router
+        sleeve_names = eff_router.sleeve_names
+
+    act_u = str(action or "ROUTE").strip().upper()
+    is_risk_reduction = (reduce_only is True) or (act_u in _BANDIT_RISK_REDUCTION_ACTIONS)
+
+    # Validate global clock & telemetry fail-closed
+    fail_closed_reasons: List[str] = []
+    if isinstance(bar_duration_ms, bool) or not isinstance(bar_duration_ms, int) or bar_duration_ms < 0:
+        fail_closed_reasons.append("INVALID_BAR_DURATION")
+    if isinstance(max_staleness_ms, bool) or not isinstance(max_staleness_ms, int) or max_staleness_ms < 0:
+        fail_closed_reasons.append("INVALID_MAX_STALENESS")
+    if bar_ts_ms is None or isinstance(bar_ts_ms, bool) or not isinstance(bar_ts_ms, int) or bar_ts_ms <= 0:
+        fail_closed_reasons.append("MISSING_OR_INVALID_BAR_TS")
+
+    eff_arrival = (bar_ts_ms + bar_duration_ms) if (arrival_ts_ms is None and not fail_closed_reasons and bar_ts_ms is not None) else arrival_ts_ms
+    eff_decision = eff_arrival if (decision_ts_ms is None and eff_arrival is not None) else decision_ts_ms
+
+    if not fail_closed_reasons:
+        assert bar_ts_ms is not None
+        if eff_arrival is None or isinstance(eff_arrival, bool) or not isinstance(eff_arrival, int) or eff_arrival <= 0:
+            fail_closed_reasons.append("INVALID_ARRIVAL_TS")
+        elif eff_decision is None or isinstance(eff_decision, bool) or not isinstance(eff_decision, int) or eff_decision <= 0:
+            fail_closed_reasons.append("INVALID_DECISION_TS")
+        else:
+            bar_avail = bar_ts_ms + bar_duration_ms
+            if eff_arrival < bar_avail:
+                fail_closed_reasons.append("INVALID_ARRIVAL_BEFORE_CLOSE")
+            elif max(bar_avail, eff_arrival) > eff_decision:
+                fail_closed_reasons.append("FUTURE_UNARRIVED_TELEMETRY")
+            elif (eff_decision - bar_avail) > max_staleness_ms:
+                fail_closed_reasons.append("STALE_TELEMETRY")
+
+    if not isinstance(o4_global_freeze, bool):
+        o4_freeze = True
+        fail_closed_reasons.append("O4_FREEZE_NON_BOOL_FAIL_CLOSED")
+    else:
+        o4_freeze = bool(o4_global_freeze)
+
+    if not isinstance(btc_below_ma200, bool):
+        fail_closed_reasons.append("BTC_MA200_FLAG_NON_BOOL_FAIL_CLOSED")
+        btc_below = True
+    else:
+        btc_below = bool(btc_below_ma200)
+
+    dd_dec = _b_try_dec(portfolio_drawdown_pct)
+    if dd_dec is None or dd_dec < _B_ZERO:
+        fail_closed_reasons.append("INVALID_OR_NAN_DRAWDOWN_FAIL_CLOSED")
+    stress_dec = _b_try_dec(box_stress_bp)
+    if stress_dec is None:
+        fail_closed_reasons.append("INVALID_OR_NAN_BOX_STRESS_FAIL_CLOSED")
+
+    # Determine R1 box-stress + DD de-risking scale in exact Decimal
+    if is_risk_reduction:
+        r1_scale = Decimal("1.00")
+        r1_regime = "RISK_REDUCTION_EXEMPT"
+    elif fail_closed_reasons:
+        r1_scale = Decimal("0.00")
+        r1_regime = "FAIL_CLOSED_HALT"
+    elif dd_dec is not None and dd_dec >= BANDIT_DD_HALT_PCT:
+        r1_scale = Decimal("0.00")
+        r1_regime = "DD_HARD_HALT_25PCT"
+    elif stress_dec is not None and (
+        stress_dec >= BANDIT_BOX_STRESS_CRISIS_BP
+        or (btc_below and stress_dec >= BANDIT_BOX_STRESS_CUT_BP)
+    ):
+        r1_scale = Decimal("0.25")
+        r1_regime = "R1_BOX_CRISIS_0_25X"
+    elif (stress_dec is not None and stress_dec >= BANDIT_BOX_STRESS_CUT_BP) or btc_below:
+        r1_scale = Decimal("0.50")
+        r1_regime = "R1_BOX_STRESS_0_50X"
+    else:
+        r1_scale = Decimal("1.00")
+        r1_regime = "R1_CALM_1_00X"
+
+    # Build per-sleeve safety health map (O4 veto, Closed-Failure, Drift, NaN/Inf returns)
+    o4_veto_set = frozenset(str(s).strip() for s in o4_vetoed_sleeves if isinstance(s, str) and s.strip())
+    fam_map = sleeve_families or {}
+    ven_map = sleeve_venues or {}
+    base_health = sleeve_health or {}
+
+    o4_vetoed_applied: List[str] = []
+    closed_failure_excluded: Dict[str, str] = {}
+    drift_excluded: List[str] = []
+    invalid_sleeve_telemetry: List[str] = []
+    eff_health: Dict[str, Any] = {}
+    clean_returns_f: Dict[str, float] = {}
+    clean_vols_f: Dict[str, float] = {}
+    clean_dds_f: Dict[str, float] = {}
+
+    for sid in sleeve_names:
+        cf = _b_match_closed_failure(sid, fam_map.get(sid, ""))
+        drift_hit = _b_is_drift_blocked(sid, fam_map.get(sid, ""), ven_map.get(sid, ""))
+        o4_hit = o4_freeze or (sid in o4_veto_set)
+
+        r_dec = _b_try_dec(sleeve_returns.get(sid))
+        v_raw = sleeve_vols.get(sid) if sleeve_vols is not None else Decimal("0.02")
+        v_dec = _b_try_dec(v_raw)
+        d_raw = sleeve_drawdowns.get(sid) if sleeve_drawdowns is not None else Decimal("0.0")
+        d_dec = _b_try_dec(d_raw)
+
+        bad_tel = (
+            r_dec is None
+            or r_dec <= Decimal("-1")
+            or v_dec is None
+            or v_dec <= _B_ZERO
+            or d_dec is None
+        )
+        if bad_tel:
+            invalid_sleeve_telemetry.append(sid)
+
+        if cf is not None:
+            closed_failure_excluded[sid] = cf
+            eff_health[sid] = "QUARANTINED"
+        elif drift_hit:
+            drift_excluded.append(sid)
+            eff_health[sid] = "QUARANTINED"
+        elif o4_hit:
+            o4_vetoed_applied.append(sid)
+            eff_health[sid] = "QUARANTINED"
+        elif bad_tel:
+            eff_health[sid] = "QUARANTINED"
+        else:
+            eff_health[sid] = base_health.get(sid, True)
+
+        clean_returns_f[sid] = float(r_dec) if (r_dec is not None and r_dec > Decimal("-1")) else float("nan")
+        clean_vols_f[sid] = float(v_dec) if (v_dec is not None and v_dec > _B_ZERO) else float("nan")
+        clean_dds_f[sid] = float(d_dec) if d_dec is not None else float("nan")
+
+    # If global fail-closed or O4 global freeze triggered (and not risk reduction), zero all weights without corrupting router state
+    if (fail_closed_reasons or o4_freeze) and not is_risk_reduction:
+        final_w_dec: Dict[str, Decimal] = {sid: Decimal("0.000000") for sid in sleeve_names}
+        halted = True
+        halt_reason = (
+            "O4_MANIPULATION_GLOBAL_FREEZE"
+            if o4_freeze
+            else fail_closed_reasons[0]
+        )
+        step_dict: Optional[Dict[str, Any]] = None
+    else:
+        step_res = eff_router.step(
+            sleeve_returns=clean_returns_f,
+            sleeve_vols=clean_vols_f,
+            sleeve_drawdowns=clean_dds_f,
+            regime_label=regime,
+            sleeve_health=eff_health,
+            bar_ts_ms=bar_ts_ms,
+            arrival_ts_ms=eff_arrival,
+            decision_ts_ms=eff_decision,
+            bar_duration_ms=bar_duration_ms,
+            live=False,
+        )
+        step_dict = step_res.to_dict()
+        halted = bool(step_res.halted or r1_scale == Decimal("0.00"))
+        halt_reason = step_res.halt_reason if step_res.halted else (r1_regime if r1_scale == Decimal("0.00") else None)
+        final_w_dec = {}
+        for sid in sleeve_names:
+            if (
+                sid in closed_failure_excluded
+                or sid in drift_excluded
+                or sid in o4_vetoed_applied
+                or sid in invalid_sleeve_telemetry
+                or halted
+            ):
+                final_w_dec[sid] = Decimal("0.000000")
+            else:
+                w_raw = Decimal(str(max(0.0, float(step_res.weights.get(sid, 0.0))))).quantize(
+                    _B_Q6, rounding=ROUND_DOWN
+                )
+                final_w_dec[sid] = (w_raw * r1_scale).quantize(_B_Q6, rounding=ROUND_DOWN)
+
+    # Exact Decimal weight conservation guarantee: sum(w_i) <= 1.000000
+    gross_w = sum(final_w_dec.values(), _B_ZERO)
+    if gross_w > _B_ONE:
+        scale_down = _B_ONE / gross_w
+        for sid in sleeve_names:
+            final_w_dec[sid] = (final_w_dec[sid] * scale_down).quantize(_B_Q6, rounding=ROUND_DOWN)
+        gross_w = sum(final_w_dec.values(), _B_ZERO)
+    cash_w = (_B_ONE - gross_w).quantize(_B_Q6, rounding=ROUND_HALF_EVEN)
+
+    prefix_body = {
+        "domain": f"{SCHEMA_VERSION_V2}:PREFIX",
+        "bar_ts_ms": bar_ts_ms if isinstance(bar_ts_ms, int) and not isinstance(bar_ts_ms, bool) else None,
+        "regime": str(regime) if regime is not None else None,
+        "r1_regime": r1_regime,
+        "r1_scale": format(r1_scale, ".2f"),
+        "halted": bool(halted),
+        "weights": {sid: str(final_w_dec[sid]) for sid in sorted(sleeve_names)},
+        "cash_reserve_weight": str(cash_w),
+    }
+    prefix_sha256 = hashlib.sha256(
+        json.dumps(prefix_body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+    out: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "halted": bool(halted),
+        "halt_reason": halt_reason,
+        "fail_closed_triggered": bool(len(fail_closed_reasons) > 0),
+        "fail_closed_reasons": list(fail_closed_reasons),
+        "risk_reduction_exempt": bool(is_risk_reduction),
+        "risk_reduction_allowed": True,
+        "o4_global_freeze": bool(o4_freeze),
+        "apex_self_defence_no_hold": bool(o4_freeze or len(o4_vetoed_applied) > 0),
+        "o4_vetoed_sleeves": list(o4_vetoed_applied),
+        "closed_failure_excluded": dict(closed_failure_excluded),
+        "drift_excluded": list(drift_excluded),
+        "invalid_sleeve_telemetry": list(invalid_sleeve_telemetry),
+        "r1_box_stress_regime": r1_regime,
+        "r1_box_stress_scale": format(r1_scale, ".2f"),
+        "box_stress_bp": str(stress_dec) if stress_dec is not None else None,
+        "weights": {sid: str(final_w_dec[sid]) for sid in sleeve_names},
+        "gross_weight": str(gross_w.quantize(_B_Q6, rounding=ROUND_HALF_EVEN)),
+        "cash_reserve_weight": str(cash_w),
+        "weight_conserved": bool(gross_w <= _B_ONE and (gross_w + cash_w) == _B_ONE),
+        "bandit_step": step_dict,
+        "prefix_sha256": prefix_sha256,
+    }
+    out["snapshot_sha256"] = hashlib.sha256(
+        json.dumps(out, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    json.dumps(out, allow_nan=False)
+    return out
+
+
+def prove_bandit_safety_overlays_causality(
+    step_stream: Sequence[Mapping[str, Any]],
+    *,
+    cutoff_idx: Optional[int] = None,
+    seed: int = 20261129,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Prove bit-for-bit prefix_sha256 invariance of stateful `route_bandit_with_safety_overlays`
+    when all bars strictly > cutoff_idx are mutated and shuffled."""
+    enforce_paper_shadow_only(live=live)
+    steps = [dict(s) for s in step_stream]
+    if len(steps) < 4:
+        raise ValueError("Need at least 4 steps in step_stream for causality proof")
+    cut = (len(steps) // 2) if cutoff_idx is None else int(cutoff_idx)
+    if isinstance(cut, bool) or not (1 <= cut < len(steps) - 1):
+        raise ValueError(f"cutoff_idx must lie in [1, {len(steps) - 2}], got {cutoff_idx!r}")
+
+    sleeve_names = tuple(str(k).strip() for k in steps[0]["sleeve_returns"].keys())
+    rng = random.Random(int(seed))
+    mutated = list(steps[: cut + 1])
+    for row in steps[cut + 1 :]:
+        m = dict(row)
+        m["sleeve_returns"] = {
+            sid: round(rng.uniform(-0.04, 0.04), 6) for sid in sleeve_names
+        }
+        m["box_stress_bp"] = Decimal(str(round(rng.uniform(20.0, 160.0), 2)))
+        mutated.append(m)
+
+    def _run_stream(seq: Sequence[Mapping[str, Any]]) -> Tuple[str, str]:
+        n_s = len(sleeve_names)
+        rtr = OnlineBanditMetaRouter(
+            sleeve_names=sleeve_names,
+            config=BanditRouterConfig(
+                w_min=min(0.02, 0.5 / max(n_s, 1)),
+                w_max=max(0.25, 1.0 / max(n_s, 1)),
+                min_enb=min(5.0, float(n_s)),
+            ),
+        )
+        hashes: List[str] = []
+        for row in seq:
+            res = route_bandit_with_safety_overlays(
+                router=rtr,
+                sleeve_returns=row["sleeve_returns"],
+                regime=row.get("regime", REGIME_CALM_CARRY),
+                bar_ts_ms=row["bar_ts_ms"],
+                arrival_ts_ms=row.get("arrival_ts_ms"),
+                decision_ts_ms=row.get("decision_ts_ms"),
+                sleeve_vols=row.get("sleeve_vols"),
+                sleeve_drawdowns=row.get("sleeve_drawdowns"),
+                sleeve_health=row.get("sleeve_health"),
+                sleeve_families=row.get("sleeve_families"),
+                sleeve_venues=row.get("sleeve_venues"),
+                o4_vetoed_sleeves=row.get("o4_vetoed_sleeves", ()),
+                o4_global_freeze=bool(row.get("o4_global_freeze", False)),
+                box_stress_bp=row.get("box_stress_bp", Decimal("35")),
+                btc_below_ma200=bool(row.get("btc_below_ma200", False)),
+                portfolio_drawdown_pct=row.get("portfolio_drawdown_pct", Decimal("0")),
+                live=False,
+            )
+            hashes.append(str(res["prefix_sha256"]))
+        pref_h = hashlib.sha256(
+            json.dumps(hashes[: cut + 1], separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        full_h = hashlib.sha256(
+            json.dumps(hashes, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        return pref_h, full_h
+
+    pref_before, full_before = _run_stream(steps)
+    pref_after, full_after = _run_stream(mutated)
+    out = {
+        "passed": bool(hmac.compare_digest(pref_before, pref_after)),
+        "cutoff_idx": int(cut),
+        "checked_prefix_steps": int(cut + 1),
+        "prefix_sha256_before": pref_before,
+        "prefix_sha256_after": pref_after,
+        "full_sha256_before": full_before,
+        "full_sha256_after": full_after,
+        "future_mutation_detected": not hmac.compare_digest(full_before, full_after),
+    }
+    json.dumps(out, allow_nan=False)
+    return out
+
+
 __all__ = [
     "ADVISORY_ONLY",
+    "BANDIT_BOX_STRESS_CRISIS_BP",
+    "BANDIT_BOX_STRESS_CUT_BP",
+    "BANDIT_CLOSED_FAILURE_FAMILIES",
+    "BANDIT_DD_HALT_PCT",
+    "BANDIT_DRIFT_BLOCKLIST",
+    "BANDIT_DRIFT_PROGRAM_ID",
     "BanditRouterConfig",
     "BanditSleeveSpec",
     "BanditStepResult",
@@ -3172,11 +3645,13 @@ __all__ = [
     "FIRM_SR_SD",
     "LIVE_ORDER_CAPABLE",
     "OnlineBanditMetaRouter",
+    "PAPER_SHADOW_ONLY",
     "REGIME_CALM_CARRY",
     "REGIME_CRISIS_CONTAGION",
     "REGIME_FAIL_CLOSED_HALT",
     "REGIME_HIGH_VOL_STRESS",
     "REGIME_TRENDING_MOMENTUM",
+    "SCHEMA_VERSION_V2",
     "SEVEN_CRISIS_SCENARIOS",
     "SUPPORTED_REGIMES",
     "build_bandit_router_summary",
@@ -3191,6 +3666,8 @@ __all__ = [
     "enforce_paper_shadow_only",
     "live_order_capable",
     "project_simplex_bounded",
+    "prove_bandit_safety_overlays_causality",
+    "route_bandit_with_safety_overlays",
     "run_cost_stress_ladder",
     "run_lookahead_shuffling_test",
     "run_purged_walk_forward_oos",

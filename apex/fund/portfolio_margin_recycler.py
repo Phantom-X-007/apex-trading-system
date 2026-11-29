@@ -126,7 +126,7 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP
 import hashlib
 import itertools
 import json
@@ -140,6 +140,7 @@ from apex.trials import REGISTRY_TRIALS
 # Constitutional Safety Constants
 # ---------------------------------------------------------------------------
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 CANDIDATE_STATUS: str = "UNREGISTERED_RESEARCH_CANDIDATE"
 ADVISORY_ONLY: bool = True
@@ -3778,3 +3779,687 @@ def build_recycler_summary(
     # Verify strict RFC-8259 serialization with allow_nan=False before returning
     _ = dumps_strict_json(payload)
     return to_json_safe(payload)
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-C: R1-R3 USD Box Rate Map Margin Recycling & 4x ATR + BTC-MA200/Box
+# Regime Throttle (1.0 / 0.5 / 0.25 / 0.0 at >= 25% DD; reduce_only/HALT/FLATTEN exempt)
+# ---------------------------------------------------------------------------
+SCHEMA_VERSION_V2: str = "apex.wave29c.portfolio_margin_recycler.v2"
+
+R1_MAX_BORROW_TO_EQUITY: Decimal = Decimal("0.50")
+R1_AUTO_CUT_MIN_SPREAD_PCT: Decimal = Decimal("2.00")
+R1_OFFSHORE_MAX_SHARE: Decimal = Decimal("0.25")
+R1_MIN_COLLATERAL_COVERAGE: Decimal = Decimal("1.50")
+R1_BOX_STRESS_CUT_BP: Decimal = Decimal("100")
+R1_BOX_STRESS_CRISIS_BP: Decimal = Decimal("130")
+
+REGIME_THROTTLE_DD_HALT: Decimal = Decimal("0.25")
+REGIME_THROTTLE_CALM: Decimal = Decimal("1.00")
+REGIME_THROTTLE_STRESS: Decimal = Decimal("0.50")
+REGIME_THROTTLE_CRISIS: Decimal = Decimal("0.25")
+REGIME_THROTTLE_HALT: Decimal = Decimal("0.00")
+
+ATR4X_MULTIPLIER: Decimal = Decimal("4.0")
+ATR4X_STOP_FLOOR: Decimal = Decimal("0.10")
+ATR4X_STOP_CAP: Decimal = Decimal("0.50")
+
+_RISK_REDUCTION_ACTIONS: frozenset[str] = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY"})
+_R1_CLOSED_FAILURE_FAMILIES: frozenset[str] = frozenset(
+    {
+        "roc_reset",
+        "buy_the_breakers",
+        "lead_lag",
+        "hour_season",
+        "round_numbers",
+        "stopgrid",
+        "xyz_mom",
+        "cascade_fade",
+        "futures_delist",
+    }
+)
+_R1_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_R1_DRIFT_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        _R1_DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+
+def _r1_try_decimal(val: Any) -> Optional[Decimal]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        if isinstance(val, Decimal):
+            d = val
+        elif isinstance(val, int):
+            d = Decimal(val)
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                return None
+            d = Decimal(str(val))
+        elif isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            d = Decimal(s)
+        else:
+            return None
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    return Decimal("0") if d == Decimal("0") else d
+
+
+def _r1_q2_down(val: Decimal) -> Decimal:
+    q = val.quantize(_DEC_CENT, rounding=ROUND_DOWN)
+    return Decimal("0.00") if q == Decimal("0") else q
+
+
+def _r1_q4(val: Decimal) -> Decimal:
+    q = val.quantize(_DEC_Q4, rounding=ROUND_HALF_EVEN)
+    return Decimal("0.0000") if q == Decimal("0") else q
+
+
+def _r1_tokenize(text: str) -> List[str]:
+    toks: List[str] = []
+    buf: List[str] = []
+    for ch in text.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        else:
+            if buf:
+                toks.append("".join(buf))
+                buf.clear()
+    if buf:
+        toks.append("".join(buf))
+    return toks
+
+
+def _r1_const_eq(a: str, b: str) -> bool:
+    if len(a) != len(b):
+        return False
+    acc = 0
+    for x, y in zip(a, b):
+        acc |= ord(x) ^ ord(y)
+    return acc == 0
+
+
+def _r1_is_drift_blocked(*values: Any) -> bool:
+    for val in values:
+        if isinstance(val, (list, tuple, set, frozenset)):
+            if any(_r1_is_drift_blocked(x) for x in val):
+                return True
+            continue
+        if not isinstance(val, str):
+            continue
+        low = val.strip().lower()
+        if not low:
+            continue
+        if low in _R1_DRIFT_BLOCKLIST or _R1_DRIFT_PROGRAM_ID.lower() in low:
+            return True
+        toks = _r1_tokenize(low)
+        if any(t in ("drift", "driftv2", "driftprotocol") for t in toks):
+            return True
+    return False
+
+
+def _r1_match_closed_failure(*values: Any) -> Optional[str]:
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        slug = "_".join(_r1_tokenize(val))
+        if not slug:
+            continue
+        padded = f"_{slug}_"
+        for fam in sorted(_R1_CLOSED_FAILURE_FAMILIES):
+            if slug == fam or f"_{fam}_" in padded or slug.startswith(f"{fam}_") or slug.endswith(f"_{fam}"):
+                return fam
+            compact = fam.replace("_", "")
+            if compact in slug.replace("_", "") and len(compact) >= 6:
+                return fam
+    return None
+
+
+def compute_atr4x_stop_pct(atr_20: Any, close_price: Any) -> Decimal:
+    """Exact Decimal 4x ATR(20)/close stop distance clamped to [10%, 50%].
+
+    Fail-closed: NaN/Inf/bool/None/non-positive ATR or close falls back to the 10% floor
+    and NEVER drops a protective exchange stop.
+    """
+    atr_d = _r1_try_decimal(atr_20)
+    px_d = _r1_try_decimal(close_price)
+    if atr_d is None or px_d is None or atr_d <= _DEC_ZERO or px_d <= _DEC_ZERO:
+        return ATR4X_STOP_FLOOR
+    try:
+        ratio = atr_d / px_d
+        if not ratio.is_finite() or ratio <= _DEC_ZERO:
+            return ATR4X_STOP_FLOOR
+        # Clamp before multiplying by 4.0 to prevent Decimal Overflow on huge inputs
+        if ratio >= ATR4X_STOP_CAP / ATR4X_MULTIPLIER:
+            return ATR4X_STOP_CAP
+        dist = ATR4X_MULTIPLIER * ratio
+        if dist < ATR4X_STOP_FLOOR:
+            return ATR4X_STOP_FLOOR
+        if dist > ATR4X_STOP_CAP:
+            return ATR4X_STOP_CAP
+        return _r1_q4(dist)
+    except ArithmeticError:
+        return ATR4X_STOP_FLOOR
+
+
+def compute_regime_throttle_4x_atr(
+    *,
+    btc_price: Any,
+    btc_ma200: Any,
+    box_stress_bp: Any,
+    current_drawdown_pct: Any,
+    atr_20: Any = None,
+    close_price: Any = None,
+    reduce_only: bool = False,
+    action: str = "REBALANCE",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Exact Decimal Wave 26-E 4x ATR(20) + BTC-MA200/Box regime throttle.
+
+    Scale ladder:
+      - reduce_only=True or action in {HALT, FLATTEN, REDUCE_ONLY} -> ALWAYS 1.00 (exempt!)
+      - drawdown missing/invalid/negative/NaN/Inf or >= 25% -> 0.00 (HARD HALT)
+      - box_stress >= 130 bp OR (BTC < MA200 AND box_stress >= 100 bp) -> 0.25 (CRISIS)
+      - missing/NaN/Inf btc_price/btc_ma200/box_stress_bp -> 0.25 (FAIL_CLOSED_FLOOR)
+      - box_stress >= 100 bp OR BTC < MA200 -> 0.50 (STRESS)
+      - calm (BTC >= MA200 AND box_stress < 100 bp AND DD < 25%) -> 1.00 (CALM)
+    """
+    _assert_paper_shadow_only(live)
+    act_u = str(action or "REBALANCE").strip().upper()
+    is_risk_reduction = (reduce_only is True) or (act_u in _RISK_REDUCTION_ACTIONS)
+    atr_stop_pct = compute_atr4x_stop_pct(atr_20, close_price)
+
+    if is_risk_reduction:
+        return {
+            "multiplier": format(REGIME_THROTTLE_CALM, ".2f"),
+            "regime": "RISK_REDUCTION_EXEMPT",
+            "risk_reduction_exempt": True,
+            "allow_execution": True,
+            "allow_new_borrowing": False,
+            "deleveraging_required": False,
+            "atr4x_stop_pct": str(atr_stop_pct),
+            "reason": f"Risk reduction ({act_u}, reduce_only={reduce_only}) is ALWAYS exempt from throttle.",
+        }
+
+    dd = _r1_try_decimal(current_drawdown_pct)
+    if dd is None or dd < _DEC_ZERO:
+        return {
+            "multiplier": format(REGIME_THROTTLE_HALT, ".2f"),
+            "regime": "INVALID_DRAWDOWN_FAIL_CLOSED",
+            "risk_reduction_exempt": False,
+            "allow_execution": False,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "atr4x_stop_pct": str(atr_stop_pct),
+            "reason": "Missing, negative, or non-finite drawdown telemetry -> fail closed 0.00x.",
+        }
+    if dd >= REGIME_THROTTLE_DD_HALT:
+        return {
+            "multiplier": format(REGIME_THROTTLE_HALT, ".2f"),
+            "regime": "DD_HARD_HALT_25PCT",
+            "risk_reduction_exempt": False,
+            "allow_execution": False,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "atr4x_stop_pct": str(atr_stop_pct),
+            "reason": f"Drawdown {dd} >= {REGIME_THROTTLE_DD_HALT} -> hard 0.00x halt.",
+        }
+
+    btc_px = _r1_try_decimal(btc_price)
+    ma200 = _r1_try_decimal(btc_ma200)
+    stress_bp = _r1_try_decimal(box_stress_bp)
+
+    if btc_px is None or ma200 is None or stress_bp is None or btc_px <= _DEC_ZERO or ma200 <= _DEC_ZERO:
+        return {
+            "multiplier": format(REGIME_THROTTLE_CRISIS, ".2f"),
+            "regime": "MISSING_TELEMETRY_FLOOR_0_25X",
+            "risk_reduction_exempt": False,
+            "allow_execution": True,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "atr4x_stop_pct": str(atr_stop_pct),
+            "reason": "Missing or non-finite BTC-MA200 / box-stress telemetry -> fail closed 0.25x floor.",
+        }
+
+    btc_below = btc_px < ma200
+    if stress_bp >= R1_BOX_STRESS_CRISIS_BP or (btc_below and stress_bp >= R1_BOX_STRESS_CUT_BP):
+        return {
+            "multiplier": format(REGIME_THROTTLE_CRISIS, ".2f"),
+            "regime": "CRISIS_0_25X",
+            "risk_reduction_exempt": False,
+            "allow_execution": True,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "btc_below_ma200": btc_below,
+            "box_stress_bp": str(_r1_q4(stress_bp)),
+            "atr4x_stop_pct": str(atr_stop_pct),
+            "reason": f"Crisis regime (box_stress={stress_bp}bp, btc_below_ma200={btc_below}) -> 0.25x & 0 borrow.",
+        }
+    if stress_bp >= R1_BOX_STRESS_CUT_BP or btc_below:
+        return {
+            "multiplier": format(REGIME_THROTTLE_STRESS, ".2f"),
+            "regime": "STRESS_0_50X",
+            "risk_reduction_exempt": False,
+            "allow_execution": True,
+            "allow_new_borrowing": bool(stress_bp < R1_BOX_STRESS_CUT_BP),
+            "deleveraging_required": True,
+            "btc_below_ma200": btc_below,
+            "box_stress_bp": str(_r1_q4(stress_bp)),
+            "atr4x_stop_pct": str(atr_stop_pct),
+            "reason": f"Stress regime (box_stress={stress_bp}bp, btc_below_ma200={btc_below}) -> 0.50x.",
+        }
+    return {
+        "multiplier": format(REGIME_THROTTLE_CALM, ".2f"),
+        "regime": "CALM_1_00X",
+        "risk_reduction_exempt": False,
+        "allow_execution": True,
+        "allow_new_borrowing": True,
+        "deleveraging_required": False,
+        "btc_below_ma200": False,
+        "box_stress_bp": str(_r1_q4(stress_bp)),
+        "atr4x_stop_pct": str(atr_stop_pct),
+        "reason": f"Calm regime (BTC >= MA200, box_stress={stress_bp}bp < 100bp, DD={dd} < 0.25) -> 1.00x.",
+    }
+
+
+def recycle_margin_with_r1_box_map(
+    *,
+    pool_equity_usd: Any,
+    idle_collateral_usd: Any,
+    rate_map_venues: Sequence[Mapping[str, Any]],
+    sleeve_requests: Sequence[Mapping[str, Any]],
+    box_spread_apr_pct: Any,
+    tbill_apr_pct: Any,
+    btc_price: Any = None,
+    btc_ma200: Any = None,
+    current_drawdown_pct: Any = Decimal("0"),
+    atr_20: Any = None,
+    close_price: Any = None,
+    reduce_only: bool = False,
+    action: str = "REBALANCE",
+    max_borrow_to_equity: Any = R1_MAX_BORROW_TO_EQUITY,
+    min_collateral_coverage: Any = R1_MIN_COLLATERAL_COVERAGE,
+    now_ms: Optional[int] = None,
+    max_quote_age_ms: int = 3_600_000,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 29-C R1-R3 USD Box Rate Map Margin Recycler + 4x ATR/BTC-MA200/Box Regime Throttle.
+
+    - Routes `idle_collateral_usd` to highest safe net USD yield venues (European boxes, T-bills,
+      safe DeFi lending; rejects American options, stale/future quotes, depegged assets, paused
+      venues, and Drift hard-blocked protocols; exact Decimal USD conservation to $0.00).
+    - Finances passed sleeves strictly under `<= 50%` borrow-to-equity cap (`carry - box >= 2%/yr`,
+      excludes closed-failure/Drift/O4-frozen sleeves, enforces `>= 1.50x` collateral coverage).
+    - De-leverages immediately on `box_stress >= 100 bp` (0.50x, block new borrow) and
+      `box_stress >= 130 bp` (0.25x, cut ALL financed borrowing to $0.00).
+    - Integrates exact Decimal 4x ATR(20) + BTC-MA200/Box throttle (`1.0 / 0.5 / 0.25 / 0.0` at
+      `>= 25%` DD), with `reduce_only` / `HALT` / `FLATTEN` ALWAYS exempt!
+    """
+    _assert_paper_shadow_only(live)
+
+    eq_d = _r1_try_decimal(pool_equity_usd)
+    idle_d = _r1_try_decimal(idle_collateral_usd)
+    cap_ratio = _r1_try_decimal(max_borrow_to_equity)
+    min_cov = _r1_try_decimal(min_collateral_coverage)
+    if eq_d is None or eq_d <= _DEC_ZERO:
+        raise ValueError(f"pool_equity_usd must be finite > 0, got {pool_equity_usd!r}")
+    if idle_d is None or idle_d < _DEC_ZERO or idle_d > eq_d:
+        raise ValueError(f"idle_collateral_usd must be finite in [0, pool_equity_usd], got {idle_collateral_usd!r}")
+    if cap_ratio is None or cap_ratio <= _DEC_ZERO or cap_ratio > R1_MAX_BORROW_TO_EQUITY:
+        raise ValueError(
+            f"max_borrow_to_equity must be in (0, {R1_MAX_BORROW_TO_EQUITY}], got {max_borrow_to_equity!r}"
+        )
+    if min_cov is None or min_cov <= _DEC_ZERO:
+        raise ValueError(f"min_collateral_coverage must be > 0, got {min_collateral_coverage!r}")
+    if now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0):
+        raise ValueError(f"now_ms must be positive int or None, got {now_ms!r}")
+    if isinstance(max_quote_age_ms, bool) or not isinstance(max_quote_age_ms, int) or max_quote_age_ms < 0:
+        raise ValueError(f"max_quote_age_ms must be int >= 0, got {max_quote_age_ms!r}")
+
+    eq_q = _q_usd(eq_d)
+    idle_q = _q_usd(idle_d)
+
+    box_apr = _r1_try_decimal(box_spread_apr_pct)
+    tbill_apr = _r1_try_decimal(tbill_apr_pct)
+    if box_apr is not None and tbill_apr is not None:
+        box_stress_bp: Optional[Decimal] = _r1_q4((box_apr - tbill_apr) * Decimal("100"))
+    else:
+        box_stress_bp = None
+
+    throttle = compute_regime_throttle_4x_atr(
+        btc_price=btc_price,
+        btc_ma200=btc_ma200,
+        box_stress_bp=box_stress_bp,
+        current_drawdown_pct=current_drawdown_pct,
+        atr_20=atr_20,
+        close_price=close_price,
+        reduce_only=reduce_only,
+        action=action,
+        live=False,
+    )
+    throttle_mult = Decimal(throttle["multiplier"])
+
+    if box_stress_bp is None:
+        box_stress_regime = "UNKNOWN_FAIL_CLOSED"
+        lend_into_spike = False
+    elif box_stress_bp >= R1_BOX_STRESS_CRISIS_BP:
+        box_stress_regime = "CRISIS"
+        lend_into_spike = True
+    elif box_stress_bp >= R1_BOX_STRESS_CUT_BP:
+        box_stress_regime = "STRESS"
+        lend_into_spike = True
+    else:
+        box_stress_regime = "NORMAL"
+        lend_into_spike = False
+
+    # 1. R1 Idle Collateral Routing to highest safe net USD yield
+    eligible_venues: List[Dict[str, Any]] = []
+    rejected_venues: List[Dict[str, str]] = []
+    for idx, v in enumerate(rate_map_venues):
+        if not isinstance(v, Mapping):
+            rejected_venues.append({"quote_id": f"venue_{idx}", "reason": "INVALID_VENUE_MAPPING"})
+            continue
+        qid = str(v.get("quote_id") or v.get("venue") or f"venue_{idx}").strip()
+        venue_name = str(v.get("venue") or qid).strip()
+        if _r1_is_drift_blocked(qid, venue_name, v.get("protocol"), v.get("program_id")):
+            rejected_venues.append({"quote_id": qid, "reason": "DRIFT_PROTOCOL_HARD_BLOCKED"})
+            continue
+        if v.get("paused") is True:
+            rejected_venues.append({"quote_id": qid, "reason": "VENUE_PAUSED"})
+            continue
+        if v.get("is_safe") is False:
+            rejected_venues.append({"quote_id": qid, "reason": "UNSAFE_VENUE_REJECTED"})
+            continue
+        ex_style = v.get("exercise_style")
+        if ex_style is not None and str(ex_style).strip().upper() != "EUROPEAN":
+            rejected_venues.append({"quote_id": qid, "reason": "AMERICAN_OPTION_REJECTED"})
+            continue
+        ts_v = v.get("ts_ms")
+        if now_ms is not None and ts_v is not None:
+            if isinstance(ts_v, bool) or not isinstance(ts_v, int) or ts_v <= 0:
+                rejected_venues.append({"quote_id": qid, "reason": "INVALID_TIMESTAMP"})
+                continue
+            if ts_v > now_ms:
+                rejected_venues.append({"quote_id": qid, "reason": "FUTURE_TIMESTAMP"})
+                continue
+            if now_ms - ts_v > max_quote_age_ms:
+                rejected_venues.append({"quote_id": qid, "reason": "STALE_QUOTE"})
+                continue
+        peg = _r1_try_decimal(v.get("peg_price", Decimal("1.0")))
+        depeg_stop = _r1_try_decimal(v.get("depeg_stop", Decimal("0.985")))
+        if peg is None or depeg_stop is None or peg < depeg_stop:
+            rejected_venues.append({"quote_id": qid, "reason": "DEPEG_GUARD_REJECTED"})
+            continue
+        gross_lend = _r1_try_decimal(v.get("lend_apr_pct"))
+        exec_cost = _r1_try_decimal(v.get("exec_cost_apr_pct", Decimal("0")))
+        avail_liq = _r1_try_decimal(v.get("available_liquidity_usd", idle_q))
+        if gross_lend is None or exec_cost is None or exec_cost < _DEC_ZERO or avail_liq is None or avail_liq <= _DEC_ZERO:
+            rejected_venues.append({"quote_id": qid, "reason": "INVALID_RATE_OR_LIQUIDITY"})
+            continue
+        net_lend = _r1_q4(gross_lend - exec_cost)
+        if net_lend <= _DEC_ZERO:
+            rejected_venues.append({"quote_id": qid, "reason": "NON_POSITIVE_NET_YIELD"})
+            continue
+        is_offshore = bool(v.get("is_offshore") is True) or (venue_name.lower() == "deribit")
+        max_share_raw = _r1_try_decimal(
+            v.get("max_allocation_share", R1_OFFSHORE_MAX_SHARE if is_offshore else Decimal("1.0"))
+        )
+        if max_share_raw is None or max_share_raw <= _DEC_ZERO or max_share_raw > _DEC_ONE:
+            rejected_venues.append({"quote_id": qid, "reason": "INVALID_MAX_SHARE"})
+            continue
+        eff_share = min(max_share_raw, R1_OFFSHORE_MAX_SHARE) if is_offshore else max_share_raw
+        eligible_venues.append(
+            {
+                "quote_id": qid,
+                "venue": venue_name,
+                "net_lend_apr_pct": net_lend,
+                "gross_lend_apr_pct": _r1_q4(gross_lend),
+                "exec_cost_apr_pct": _r1_q4(exec_cost),
+                "available_liquidity_usd": _r1_q2_down(avail_liq),
+                "is_offshore": is_offshore,
+                "max_allocation_share": eff_share,
+            }
+        )
+
+    eligible_venues.sort(key=lambda r: (-r["net_lend_apr_pct"], r["quote_id"]))
+
+    remaining_idle = idle_q
+    idle_allocations: List[Dict[str, Any]] = []
+    weighted_idle_yield_num = _DEC_ZERO
+    for ven in eligible_venues:
+        if remaining_idle <= _DEC_ZERO:
+            break
+        share_cap_usd = _r1_q2_down(idle_q * ven["max_allocation_share"])
+        alloc_usd = _r1_q2_down(min(remaining_idle, ven["available_liquidity_usd"], share_cap_usd))
+        if alloc_usd <= _DEC_ZERO:
+            continue
+        remaining_idle -= alloc_usd
+        weighted_idle_yield_num += alloc_usd * ven["net_lend_apr_pct"]
+        idle_allocations.append(
+            {
+                "quote_id": ven["quote_id"],
+                "venue": ven["venue"],
+                "allocated_usd": format(alloc_usd, ".2f"),
+                "net_lend_apr_pct": str(ven["net_lend_apr_pct"]),
+                "is_offshore": ven["is_offshore"],
+            }
+        )
+
+    usdc_reserve_usd = _q_usd(remaining_idle)
+    total_routed_usd = sum((Decimal(a["allocated_usd"]) for a in idle_allocations), _DEC_ZERO)
+    idle_conserved = (total_routed_usd + usdc_reserve_usd) == idle_q
+    blended_idle_apy = _r1_q4(weighted_idle_yield_num / idle_q) if idle_q > _DEC_ZERO else Decimal("0.0000")
+
+    # 2. R3 Proven-Sleeve Financing (strict <= 50% borrow cap, immediate stress/crisis de-leverage)
+    eff_borrow_apr = box_apr if box_apr is not None else Decimal("999.0000")
+    sleeve_plans: List[Dict[str, Any]] = []
+    total_approved_borrow = _DEC_ZERO
+    for idx, req in enumerate(sleeve_requests):
+        if not isinstance(req, Mapping):
+            continue
+        sid = str(req.get("sleeve_id") or f"sleeve_{idx}").strip()
+        family = str(req.get("family") or "").strip()
+        venue_s = str(req.get("venue") or "").strip()
+        s_eq = _r1_try_decimal(req.get("equity_usd", Decimal("0")))
+        s_carry = _r1_try_decimal(req.get("expected_carry_apr_pct", Decimal("0")))
+        s_req_b = _r1_try_decimal(req.get("requested_borrow_usd", Decimal("0")))
+        s_cur_b = _r1_try_decimal(req.get("current_borrow_usd", Decimal("0")))
+        passed_flag = (req.get("passed_admission") is True) or (req.get("is_proven") is True)
+        o4_frozen = req.get("o4_manipulation_freeze") is True
+
+        cf_hit = _r1_match_closed_failure(sid, family)
+        drift_hit = _r1_is_drift_blocked(sid, family, venue_s)
+
+        if s_eq is None or s_carry is None or s_req_b is None or s_cur_b is None or s_eq < _DEC_ZERO or s_req_b < _DEC_ZERO or s_cur_b < _DEC_ZERO:
+            approved_b = Decimal("0.00")
+            status = "INVALID_TELEMETRY_FAIL_CLOSED"
+            spread_pct = Decimal("0.0000")
+        elif cf_hit is not None:
+            approved_b = Decimal("0.00")
+            status = f"BLOCKED_CLOSED_FAILURE:{cf_hit}"
+            spread_pct = _r1_q4(s_carry - eff_borrow_apr)
+        elif drift_hit:
+            approved_b = Decimal("0.00")
+            status = "BLOCKED_DRIFT_PROTOCOL"
+            spread_pct = _r1_q4(s_carry - eff_borrow_apr)
+        elif o4_frozen:
+            approved_b = Decimal("0.00")
+            status = "FROZEN_O4_SELF_DEFENCE"
+            spread_pct = _r1_q4(s_carry - eff_borrow_apr)
+        elif not passed_flag:
+            approved_b = Decimal("0.00")
+            status = "UNPROVEN_SLEEVE_REJECTED"
+            spread_pct = _r1_q4(s_carry - eff_borrow_apr)
+        elif box_stress_regime in {"CRISIS", "UNKNOWN_FAIL_CLOSED"} or throttle_mult == REGIME_THROTTLE_HALT:
+            approved_b = Decimal("0.00")
+            status = "DELEVERAGED_CRISIS_OR_HALT"
+            spread_pct = _r1_q4(s_carry - eff_borrow_apr)
+        else:
+            spread_pct = _r1_q4(s_carry - eff_borrow_apr)
+            if spread_pct < R1_AUTO_CUT_MIN_SPREAD_PCT:
+                approved_b = Decimal("0.00")
+                status = "AUTO_CUT_SPREAD_BELOW_2PCT"
+            else:
+                hard_cap = _r1_q2_down(s_eq * cap_ratio)
+                regime_cap = _r1_q2_down(hard_cap * throttle_mult)
+                target = _r1_q2_down(min(s_req_b, regime_cap))
+                if not throttle["allow_new_borrowing"]:
+                    # Box stress >= 100 bp: block new borrow and immediately de-leverage existing down to regime_cap
+                    approved_b = _r1_q2_down(min(s_cur_b, regime_cap))
+                    status = "DELEVERAGED_BOX_STRESS_100BP"
+                else:
+                    approved_b = target
+                    status = "APPROVED" if target == _r1_q2_down(s_req_b) else "CAPPED_BORROW_LIMIT"
+
+        total_approved_borrow += approved_b
+        sleeve_plans.append(
+            {
+                "sleeve_id": sid,
+                "status": status,
+                "approved_borrow_usd": format(approved_b, ".2f"),
+                "current_borrow_usd": format(_r1_q2_down(s_cur_b), ".2f") if s_cur_b is not None and s_cur_b >= _DEC_ZERO else "0.00",
+                "equity_usd": format(_r1_q2_down(s_eq), ".2f") if s_eq is not None and s_eq >= _DEC_ZERO else "0.00",
+                "carry_minus_box_spread_pct": str(spread_pct),
+            }
+        )
+
+    # Enforce portfolio-level collateral coverage buffer: pool_equity / total_borrow >= min_collateral_coverage
+    max_cov_borrow = _r1_q2_down(eq_q / min_cov)
+    coverage_scaled = False
+    if total_approved_borrow > max_cov_borrow and total_approved_borrow > _DEC_ZERO:
+        scale_f = max_cov_borrow / total_approved_borrow
+        total_approved_borrow = _DEC_ZERO
+        for plan in sleeve_plans:
+            b_old = Decimal(plan["approved_borrow_usd"])
+            b_new = _r1_q2_down(b_old * scale_f)
+            plan["approved_borrow_usd"] = format(b_new, ".2f")
+            if b_new < b_old:
+                plan["status"] = "CAPPED_COLLATERAL_COVERAGE"
+            total_approved_borrow += b_new
+        coverage_scaled = True
+
+    prefix_body = {
+        "domain": f"{SCHEMA_VERSION_V2}:PREFIX",
+        "pool_equity_usd": format(eq_q, ".2f"),
+        "idle_collateral_usd": format(idle_q, ".2f"),
+        "box_stress_bp": str(box_stress_bp) if box_stress_bp is not None else None,
+        "throttle_multiplier": throttle["multiplier"],
+        "idle_allocations": idle_allocations,
+        "sleeve_plans": sleeve_plans,
+    }
+    prefix_sha256 = hashlib.sha256(
+        json.dumps(prefix_body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+    out: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "pool_equity_usd": format(eq_q, ".2f"),
+        "idle_collateral_usd": format(idle_q, ".2f"),
+        "routed_idle_usd": format(total_routed_usd, ".2f"),
+        "usdc_reserve_usd": format(usdc_reserve_usd, ".2f"),
+        "idle_capital_conserved": bool(idle_conserved),
+        "blended_idle_net_apy_pct": str(blended_idle_apy),
+        "box_stress_bp": str(box_stress_bp) if box_stress_bp is not None else None,
+        "box_stress_regime": box_stress_regime,
+        "lend_into_box_spike": bool(lend_into_spike),
+        "max_borrow_to_equity_cap": str(cap_ratio),
+        "total_approved_borrow_usd": format(total_approved_borrow, ".2f"),
+        "collateral_coverage_scaled": bool(coverage_scaled),
+        "regime_throttle": throttle,
+        "idle_allocations": idle_allocations,
+        "rejected_venues": rejected_venues,
+        "sleeve_financing_plans": sleeve_plans,
+        "prefix_sha256": prefix_sha256,
+    }
+    out["snapshot_sha256"] = hashlib.sha256(
+        json.dumps(out, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    json.dumps(out, allow_nan=False)
+    return out
+
+
+def prove_r1_margin_recycler_causality(
+    step_snapshots: Sequence[Mapping[str, Any]],
+    *,
+    cutoff_idx: Optional[int] = None,
+    seed: int = 20261129,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Prove bit-for-bit prefix_sha256 invariance across chronological R1 margin-recycling steps."""
+    _assert_paper_shadow_only(live)
+    steps = [dict(s) for s in step_snapshots]
+    if len(steps) < 4:
+        raise ValueError("Need at least 4 chronological step snapshots for causality proof")
+    cut = (len(steps) // 2) if cutoff_idx is None else _ensure_int(cutoff_idx, "cutoff_idx")
+    if not (1 <= cut < len(steps) - 1):
+        raise ValueError(f"cutoff_idx must lie in [1, {len(steps) - 2}], got {cut}")
+
+    rng = random.Random(int(seed))
+    mutated = list(steps[: cut + 1])
+    tail = list(steps[cut + 1 :])
+    rng.shuffle(tail)
+    for row in tail:
+        m = dict(row)
+        m["box_spread_apr_pct"] = Decimal(str(round(rng.uniform(4.5, 9.5), 4)))
+        m["current_drawdown_pct"] = Decimal(str(round(rng.uniform(0.0, 0.30), 4)))
+        mutated.append(m)
+
+    def _run_sequence(seq: Sequence[Mapping[str, Any]]) -> Tuple[str, str]:
+        step_hashes: List[str] = []
+        for row in seq:
+            res = recycle_margin_with_r1_box_map(
+                pool_equity_usd=row["pool_equity_usd"],
+                idle_collateral_usd=row["idle_collateral_usd"],
+                rate_map_venues=row["rate_map_venues"],
+                sleeve_requests=row["sleeve_requests"],
+                box_spread_apr_pct=row["box_spread_apr_pct"],
+                tbill_apr_pct=row["tbill_apr_pct"],
+                btc_price=row.get("btc_price"),
+                btc_ma200=row.get("btc_ma200"),
+                current_drawdown_pct=row.get("current_drawdown_pct", Decimal("0")),
+                atr_20=row.get("atr_20"),
+                close_price=row.get("close_price"),
+                reduce_only=bool(row.get("reduce_only", False)),
+                action=str(row.get("action", "REBALANCE")),
+                now_ms=row.get("now_ms"),
+                live=False,
+            )
+            step_hashes.append(str(res["prefix_sha256"]))
+        pref_h = hashlib.sha256(
+            json.dumps(step_hashes[: cut + 1], separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        full_h = hashlib.sha256(
+            json.dumps(step_hashes, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        return pref_h, full_h
+
+    pref_before, full_before = _run_sequence(steps)
+    pref_after, full_after = _run_sequence(mutated)
+    out = {
+        "passed": bool(_r1_const_eq(pref_before, pref_after)),
+        "cutoff_idx": int(cut),
+        "checked_prefix_steps": int(cut + 1),
+        "prefix_sha256_before": pref_before,
+        "prefix_sha256_after": pref_after,
+        "full_sha256_before": full_before,
+        "full_sha256_after": full_after,
+        "future_mutation_detected": not _r1_const_eq(full_before, full_after),
+    }
+    json.dumps(out, allow_nan=False)
+    return out
