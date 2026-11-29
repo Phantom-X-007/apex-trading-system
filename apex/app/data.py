@@ -3369,6 +3369,7 @@ _LIVE_TRACK_ORIGINS = frozenset({"live_public", "local_verified", "offline_sampl
 _LIVE_TRACK_INPUT_ORIGINS = frozenset({"desk_snapshot", "live_public", "local_verified", "offline_sample"})
 _LIVE_TRACK_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$")
 _LIVE_TRACK_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.:/()+\-]{0,79}$")
+_LIVE_TRACK_TEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.,:/()+\-%$×·&]{0,139}$")
 _LIVE_TRACK_SECTION_RE = re.compile(r"^S[0-9]{1,2}#[0-9]{1,2}$")
 _LIVE_TRACK_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LIVE_TRACK_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$")
@@ -3471,6 +3472,25 @@ def _lt_clean_label(val: object, *, max_len: int = 72, default: str = "") -> str
     if _safe_telemetry_str(s, max_len) != s:
         return default
     return s
+
+
+def _lt_clean_text(val: object, *, max_len: int = 120, default: str = "") -> str:
+    if not isinstance(val, str):
+        return default
+    s = val.replace("\u2013", "-").replace("\u2014", "-").replace("\u2194", "-").strip()
+    s = re.sub(r"\s+", " ", s)
+    if not s or len(s) > max_len or not _LIVE_TRACK_TEXT_RE.fullmatch(s) or _lt_has_forbidden_text(s):
+        return default
+    if _safe_telemetry_str(s, max_len) != s:
+        return default
+    return s
+
+
+def _lt_clean_sha12(val: object) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lower()
+    return s if _LIVE_TRACK_SHA12_RE.fullmatch(s) else None
 
 
 def _lt_origin(val: object, default: str = "offline_sample") -> str:
@@ -4008,6 +4028,1048 @@ def _load_venue_measurements_live(path: Optional[Path] = None) -> Optional[dict]
     }
 
 
+_ESTATE_DOMAIN_KEYS = (
+    "strategies",
+    "fund",
+    "alpha",
+    "micro",
+    "options",
+    "rates",
+    "sessions",
+    "liq_desk",
+    "meme_desk",
+    "ground_truth",
+    "risk",
+    "execution",
+    "live_lane_b_readonly_count",
+    "standalone_bots",
+    "rust_speed_stack",
+    "core_platform",
+)
+_ESTATE_BOOK_STATES = frozenset({"LIVE_FRESH", "FRESH", "STALE", "EMPTY_OR_OFFLINE", "DATA_CORRUPT", "OFFLINE", "UNKNOWN"})
+_RADAR_POSTURES = frozenset({"ACTIONABLE_SHADOW", "WATCH", "NEGATIVE_EDGE", "VETOED", "CLOSED_FAILED_SAVED_MONEY"})
+_POD_EXEC_MODES = frozenset({"STANDALONE", "STACKED_FEDERATED"})
+_POD_SELF_STATES = frozenset({"HEALTHY", "THROTTLED", "SELF_STOPPED_DD", "REDUCE_ONLY_EXIT", "UNKNOWN"})
+_EXCHANGE_VENUE_STATES = frozenset({"LIVE_PUBLIC_READY", "DEMO_READY", "ZERO_CAP_WALLET_ONLY", "ACCOUNT_SETUP_NEEDED", "UNKNOWN"})
+_EXCHANGE_VERDICTS = frozenset({"ACTIONABLE_SHADOW", "WAIT_FOR_SETUP", "BELOW_COST_HURDLE", "VETOED", "UNKNOWN"})
+_EXCHANGE_CAP_TIERS = frozenset({"ZERO_CAP_FLASH", "STACKED_COLLATERAL", "CROSS_MARGIN", "DIRECTIONAL", "UNKNOWN"})
+
+
+def _load_total_estate_catalog(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/total_estate_catalog.json` (`apex.total_estate_catalog.v1`)."""
+    p = Path(path) if path is not None else (STATE / "total_estate_catalog.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.total_estate_catalog.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "summary": {},
+            "domain_counts": {},
+            "paper_books": [],
+            "orchestrator_matrix": {"system_readiness_status": "INVALID", "blind_spot_count": 0, "blind_spots": []},
+            "source": "state/total_estate_catalog.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.total_estate_catalog.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "local_verified")
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    summary = {
+        "total_modules_cataloged": _safe_int(raw_sum.get("total_modules_cataloged"), 0),
+        "apex_python_modules": _safe_int(raw_sum.get("apex_python_modules"), 0),
+        "standalone_bot_files": _safe_int(raw_sum.get("standalone_bot_files"), 0),
+        "rust_speed_stack_files": _safe_int(raw_sum.get("rust_speed_stack_files"), 0),
+        "lane_a_modules": _safe_int(raw_sum.get("lane_a_modules"), 0),
+        "lane_b_readonly_modules": _safe_int(raw_sum.get("lane_b_readonly_modules"), 0),
+        "paper_shadow_flagged_modules": _safe_int(raw_sum.get("paper_shadow_flagged_modules"), 0),
+        "decimal_enabled_modules": _safe_int(raw_sum.get("decimal_enabled_modules"), 0),
+        "cross_domain_connectivity_index": _lt_snum(raw_sum.get("cross_domain_connectivity_index"), 4),
+        "connected_module_ratio": _lt_snum(raw_sum.get("connected_module_ratio"), 4),
+        "live_paper_books_expected": _safe_int(raw_sum.get("live_paper_books_expected"), 22),
+        "live_paper_books_discovered": _safe_int(raw_sum.get("live_paper_books_discovered"), 0),
+        "live_paper_books_fresh": _safe_int(raw_sum.get("live_paper_books_fresh"), 0),
+        "live_paper_books_stale": _safe_int(raw_sum.get("live_paper_books_stale"), 0),
+        "live_paper_books_empty_or_offline": _safe_int(raw_sum.get("live_paper_books_empty_or_offline"), 0),
+        "live_paper_books_corrupt": _safe_int(raw_sum.get("live_paper_books_corrupt"), 0),
+        "total_paper_equity_usd": _lt_snum(raw_sum.get("total_paper_equity_usd"), 2),
+        "total_paper_pnl_usd": _lt_snum(raw_sum.get("total_paper_pnl_usd"), 2),
+        "total_paper_open_positions": _safe_int(raw_sum.get("total_paper_open_positions"), 0),
+        "degraded_clean_ci": raw_sum.get("degraded_clean_ci") is True,
+    }
+
+    raw_domains = raw.get("domain_counts") if isinstance(raw.get("domain_counts"), dict) else {}
+    domain_counts = {dk: _safe_int(raw_domains.get(dk), 0) for dk in _ESTATE_DOMAIN_KEYS if dk in raw_domains}
+
+    raw_books = raw.get("paper_books") if isinstance(raw.get("paper_books"), list) else []
+    paper_books: List[dict] = []
+    seen_books: set = set()
+    for row in raw_books[:32]:
+        if not isinstance(row, dict):
+            continue
+        bid = _lt_clean_code(row.get("book_id"), max_len=48, default="")
+        if not bid or bid == "redacted" or bid in seen_books:
+            continue
+        seen_books.add(bid)
+        st_raw = str(row.get("status") or "EMPTY_OR_OFFLINE").strip().upper()
+        st = st_raw if st_raw in _ESTATE_BOOK_STATES else "UNKNOWN"
+        paper_books.append({
+            "book_id": bid,
+            "canonical": row.get("canonical") is True,
+            "status": st,
+            "equity_usd": _lt_snum(row.get("equity_usd"), 2),
+            "pnl_usd": _lt_snum(row.get("pnl_usd"), 2),
+            "open_positions": _safe_int(row.get("open_positions"), 0),
+            "age_minutes": _lt_snum(row.get("age_minutes"), 2),
+            "halted": row.get("halted") is True,
+        })
+
+    raw_orch = raw.get("orchestrator_matrix") if isinstance(raw.get("orchestrator_matrix"), dict) else {}
+    readiness = _lt_clean_code(raw_orch.get("system_readiness_status"), max_len=48, upper=True, default="UNKNOWN")
+    raw_spots = raw_orch.get("blind_spots") if isinstance(raw_orch.get("blind_spots"), list) else []
+    blind_spots = [
+        {
+            "code": _lt_clean_code(s.get("code"), max_len=48, upper=True, default="REDACTED"),
+            "severity": _lt_clean_code(s.get("severity"), max_len=16, upper=True, default="INFO"),
+            "scope": _lt_clean_code(s.get("scope"), max_len=48, upper=True, default="ESTATE"),
+        }
+        for s in raw_spots[:10]
+        if isinstance(s, dict)
+    ]
+
+    status = "WARN" if (summary["live_paper_books_corrupt"] > 0 or summary["total_modules_cataloged"] < 500) else "OK"
+    return {
+        "schema": "apex.total_estate_catalog.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "summary": summary,
+        "domain_counts": domain_counts,
+        "paper_books": paper_books,
+        "orchestrator_matrix": {
+            "system_readiness_status": readiness,
+            "blind_spot_count": _safe_int(raw_orch.get("blind_spot_count"), len(blind_spots)),
+            "blind_spots": blind_spots,
+            "estate_sha12": _lt_clean_sha12(raw_orch.get("estate_sha12")),
+            "matrix_sha12": _lt_clean_sha12(raw_orch.get("matrix_sha12")),
+        },
+        "source": "state/total_estate_catalog.json",
+    }
+
+
+def _load_unified_opportunity_radar(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/unified_opportunity_radar.json` (`apex.unified_opportunity_radar.v1`)."""
+    p = Path(path) if path is not None else (STATE / "unified_opportunity_radar.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.unified_opportunity_radar.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "as_of_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "summary": {},
+            "top_opportunities": [],
+            "source": "state/unified_opportunity_radar.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.unified_opportunity_radar.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("as_of_ms"))
+    as_of_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "offline_sample")
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    drift_exec = _safe_int(raw_sum.get("drift_executable_count"), 0)
+    summary = {
+        "candidate_count": _safe_int(raw_sum.get("candidate_count"), 0),
+        "actionable_count": _safe_int(raw_sum.get("actionable_count"), 0),
+        "desks_total": _safe_int(raw_sum.get("desks_total"), 10),
+        "desks_covered": _safe_int(raw_sum.get("desks_covered"), 0),
+        "bots_total": _safe_int(raw_sum.get("bots_total"), 11),
+        "bots_covered": _safe_int(raw_sum.get("bots_covered"), 0),
+        "couplings_total": _safe_int(raw_sum.get("couplings_total"), 15),
+        "couplings_evaluated": _safe_int(raw_sum.get("couplings_evaluated"), 0),
+        "drift_blocked_count": _safe_int(raw_sum.get("drift_blocked_count"), 0),
+        "drift_executable_count": drift_exec,
+        "closed_failed_suppressed_count": _safe_int(raw_sum.get("closed_failed_suppressed_count"), 0),
+        "top_opportunity_id": _lt_clean_code(raw_sum.get("top_opportunity_id"), max_len=48, default=""),
+        "top_net_edge_bp": _lt_snum(raw_sum.get("top_net_edge_bp"), 2),
+        "total_expected_net_usd": _lt_snum(raw_sum.get("total_expected_net_usd"), 2),
+    }
+
+    raw_opps = raw.get("opportunities") if isinstance(raw.get("opportunities"), list) else []
+    top_opps: List[dict] = []
+    for row in raw_opps:
+        if not isinstance(row, dict):
+            continue
+        posture_raw = str(row.get("posture") or "").strip().upper()
+        if posture_raw not in _RADAR_POSTURES:
+            continue
+        if posture_raw != "ACTIONABLE_SHADOW":
+            continue
+        top_opps.append({
+            "rank": _safe_int(row.get("rank"), 0),
+            "opportunity_id": _lt_clean_code(row.get("opportunity_id"), max_len=48, default="redacted"),
+            "source_id": _lt_clean_code(row.get("source_id") or row.get("desk_id") or row.get("bot_id"), max_len=32, default="unknown"),
+            "symbol": _lt_clean_code(row.get("symbol"), max_len=32, default="redacted"),
+            "venue": _lt_clean_code(row.get("venue"), max_len=32, default="unknown"),
+            "net_edge_bp": _lt_snum(row.get("net_edge_bp"), 2),
+            "expected_net_usd": _lt_snum(row.get("expected_net_usd"), 2),
+            "risk_adjusted_score": _lt_snum(row.get("risk_adjusted_score"), 2),
+            "posture": posture_raw,
+        })
+        if len(top_opps) >= 10:
+            break
+
+    status = "CRIT" if drift_exec > 0 else ("OK" if summary["actionable_count"] > 0 else "WARN")
+    return {
+        "schema": "apex.unified_opportunity_radar.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "as_of_ms": as_of_ms,
+        "age_s": _intel_age(as_of_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "summary": summary,
+        "top_opportunities": top_opps,
+        "source": "state/unified_opportunity_radar.json",
+    }
+
+
+def _load_master_fund_ab(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/master_fund_ab.json` (`apex.master_fund_ab.v1`)."""
+    p = Path(path) if path is not None else (STATE / "master_fund_ab.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.master_fund_ab.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "registry_trials": 320,
+            "study_1_summary": {},
+            "study_2_summary": {},
+            "study_3_meta": {},
+            "source": "state/master_fund_ab.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.master_fund_ab.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "offline_sample")
+
+    def _clean_m(blk: object) -> dict:
+        d = blk if isinstance(blk, dict) else {}
+        return {
+            "sharpe": _lt_snum(d.get("sharpe"), 4),
+            "cagr_pct": _lt_snum(d.get("cagr_pct"), 2),
+            "calmar": _lt_snum(d.get("calmar"), 4),
+            "max_dd_pct": _lt_snum(d.get("max_dd_pct"), 2),
+            "stop_fires": _safe_int(d.get("stop_fires"), 0),
+            "fee_drag_bps": _lt_snum(d.get("fee_drag_bps"), 2),
+            "psr": _lt_snum(d.get("psr"), 4),
+            "dsr": _lt_snum(d.get("dsr"), 4),
+        }
+
+    s1 = raw.get("study_1_summary") if isinstance(raw.get("study_1_summary"), dict) else {}
+    s2 = raw.get("study_2_summary") if isinstance(raw.get("study_2_summary"), dict) else {}
+    s3 = raw.get("study_3_meta") if isinstance(raw.get("study_3_meta"), dict) else {}
+    pd_full = s3.get("paired_delta_full_1x") if isinstance(s3.get("paired_delta_full_1x"), dict) else {}
+    pd_oos = s3.get("paired_delta_oos_1x") if isinstance(s3.get("paired_delta_oos_1x"), dict) else {}
+
+    v_raw = str(s3.get("overall_verdict") or "FAIL").strip().upper()
+    verdict = v_raw if v_raw in ("PASS", "FAIL") else "FAIL"
+    causal_ok = s3.get("all_causal_invariant") is True
+    status = "OK" if (causal_ok and s3.get("ab_superiority_confirmed") is True) else "WARN"
+
+    return {
+        "schema": "apex.master_fund_ab.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "registry_trials": _safe_int(raw.get("registry_trials"), 320),
+        "study_1_summary": {
+            "verdict": "PASS" if str(s1.get("verdict") or "").upper() == "PASS" else "FAIL",
+            "bars_passed": _safe_int(s1.get("bars_passed"), 0),
+            "bars_total": _safe_int(s1.get("bars_total"), 6),
+            "paired_t_full_1x": _lt_snum(s1.get("paired_t_full_1x"), 4),
+            "paired_spread_ann_bps": _lt_snum(s1.get("paired_spread_ann_bps"), 2),
+            "stop_fires_reduction_pct": _lt_snum(s1.get("stop_fires_reduction_pct"), 2),
+        },
+        "study_2_summary": {
+            "verdict": "PASS" if str(s2.get("verdict") or "").upper() == "PASS" else "FAIL",
+            "bars_passed": _safe_int(s2.get("bars_passed"), 0),
+            "bars_total": _safe_int(s2.get("bars_total"), 6),
+            "unfiltered_full_sharpe": _lt_snum(s2.get("unfiltered_full_sharpe"), 4),
+            "filtered_full_sharpe": _lt_snum(s2.get("filtered_full_sharpe"), 4),
+            "unfiltered_oos_sharpe": _lt_snum(s2.get("unfiltered_oos_sharpe"), 4),
+            "filtered_oos_sharpe": _lt_snum(s2.get("filtered_oos_sharpe"), 4),
+        },
+        "study_3_meta": {
+            "legacy_full_1x": _clean_m(s3.get("legacy_full_1x")),
+            "legacy_oos_1x": _clean_m(s3.get("legacy_oos_1x")),
+            "legacy_full_2x": _clean_m(s3.get("legacy_full_2x")),
+            "upgraded_full_1x": _clean_m(s3.get("upgraded_full_1x")),
+            "upgraded_oos_1x": _clean_m(s3.get("upgraded_oos_1x")),
+            "upgraded_full_2x": _clean_m(s3.get("upgraded_full_2x")),
+            "upgraded_oos_2x": _clean_m(s3.get("upgraded_oos_2x")),
+            "paired_delta_full_1x": {
+                "sharpe_delta": _lt_snum(pd_full.get("sharpe_delta"), 4),
+                "paired_spread_ann_bps": _lt_snum(pd_full.get("paired_spread_ann_bps"), 2),
+                "paired_t_stat": _lt_snum(pd_full.get("paired_t_stat"), 4),
+            },
+            "paired_delta_oos_1x": {
+                "sharpe_delta": _lt_snum(pd_oos.get("sharpe_delta"), 4),
+                "paired_spread_ann_bps": _lt_snum(pd_oos.get("paired_spread_ann_bps"), 2),
+                "paired_t_stat": _lt_snum(pd_oos.get("paired_t_stat"), 4),
+            },
+            "cscv_pbo_full_1x": _lt_snum(s3.get("cscv_pbo_full_1x"), 4),
+            "cscv_pbo_oos_1x": _lt_snum(s3.get("cscv_pbo_oos_1x"), 4),
+            "all_causal_invariant": causal_ok,
+            "overall_verdict": verdict,
+            "bars_passed": _safe_int(s3.get("bars_passed"), 0),
+            "bars_total": _safe_int(s3.get("bars_total"), 10),
+            "ab_superiority_confirmed": s3.get("ab_superiority_confirmed") is True,
+            "engine_sha12": _lt_clean_sha12(s3.get("engine_sha12")),
+        },
+        "source": "state/master_fund_ab.json",
+    }
+
+
+def _load_neural_meshes_live(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/neural_meshes_live.json` (`apex.neural_meshes_live.v1`)."""
+    p = Path(path) if path is not None else (STATE / "neural_meshes_live.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.neural_meshes_live.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "meshes_verified_count": 0,
+            "meshes_total": 5,
+            "meshes": {},
+            "source": "state/neural_meshes_live.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.neural_meshes_live.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "offline_sample")
+
+    raw_m = raw.get("meshes") if isinstance(raw.get("meshes"), dict) else {}
+    m1 = raw_m.get("signal_fusion") if isinstance(raw_m.get("signal_fusion"), dict) else {}
+    m2 = raw_m.get("exec_fusion") if isinstance(raw_m.get("exec_fusion"), dict) else {}
+    m3 = raw_m.get("risk_credit") if isinstance(raw_m.get("risk_credit"), dict) else {}
+    m4 = raw_m.get("macro_vol_treasury") if isinstance(raw_m.get("macro_vol_treasury"), dict) else {}
+    m5 = raw_m.get("orthogonal_alpha_exec") if isinstance(raw_m.get("orthogonal_alpha_exec"), dict) else {}
+
+    m2_mkts = []
+    for row in (m2.get("markets") if isinstance(m2.get("markets"), list) else [])[:8]:
+        if not isinstance(row, dict):
+            continue
+        m2_mkts.append({
+            "symbol": _lt_clean_code(row.get("symbol"), max_len=24, upper=True, default="REDACTED"),
+            "regime": _lt_clean_code(row.get("regime"), max_len=40, upper=True, default="UNKNOWN"),
+            "optimal_order_type": _lt_clean_code(row.get("optimal_order_type"), max_len=32, upper=True, default="UNKNOWN"),
+            "spread_multiplier": _lt_snum(row.get("spread_multiplier"), 4),
+            "clip_size_multiplier": _lt_snum(row.get("clip_size_multiplier"), 4),
+            "internal_cross_ratio": _lt_snum(row.get("internal_cross_ratio"), 4),
+            "venue_routing_score": _lt_snum(row.get("venue_routing_score"), 2),
+        })
+
+    meshes = {
+        "signal_fusion": {
+            "verified": m1.get("verified") is True,
+            "desk_count": _safe_int(m1.get("desk_count"), 10),
+            "triggered_coupling_count": _safe_int(m1.get("triggered_coupling_count"), 0),
+            "fused_symbol_count": _safe_int(m1.get("fused_symbol_count"), 0),
+            "box_stress_tier": _lt_clean_code(m1.get("box_stress_tier"), max_len=24, upper=True, default="NORMAL"),
+            "box_stress_bp": _lt_snum(m1.get("box_stress_bp"), 2),
+            "btc_regime": _lt_clean_code(m1.get("btc_regime"), max_len=32, upper=True, default="UNKNOWN"),
+            "current_session": _lt_clean_code(m1.get("current_session"), max_len=32, upper=True, default="UNKNOWN"),
+            "cheapest_borrow_venue": _lt_clean_code(m1.get("cheapest_borrow_venue"), max_len=32, default="unknown"),
+            "cheapest_borrow_rate_ann_pct": _lt_snum(m1.get("cheapest_borrow_rate_ann_pct"), 2),
+            "routed_out_of_stasis_usd": _lt_snum(m1.get("routed_out_of_stasis_usd"), 2),
+            "annualized_stasis_recovery_usd": _lt_snum(m1.get("annualized_stasis_recovery_usd"), 2),
+            "drift_blocked_count": _safe_int(m1.get("drift_blocked_count"), 0),
+            "drift_executed_count": _safe_int(m1.get("drift_executed_count"), 0),
+            "sha12": _lt_clean_sha12(m1.get("sha12")),
+        },
+        "exec_fusion": {
+            "verified": m2.get("verified") is True,
+            "market_count": _safe_int(m2.get("market_count"), len(m2_mkts)),
+            "fresh_open_blocked_markets": _safe_int(m2.get("fresh_open_blocked_markets"), 0),
+            "passive_alo_markets": _safe_int(m2.get("passive_alo_markets"), 0),
+            "risk_reduction_override_markets": _safe_int(m2.get("risk_reduction_override_markets"), 0),
+            "markets": m2_mkts,
+            "sha12": _lt_clean_sha12(m2.get("sha12")),
+        },
+        "risk_credit": {
+            "verified": m3.get("verified") is True,
+            "mesh_defcon": _lt_clean_code(m3.get("mesh_defcon"), max_len=32, upper=True, default="UNKNOWN"),
+            "global_gross_cap_multiplier": _lt_snum(m3.get("global_gross_cap_multiplier"), 4),
+            "effective_leverage_haircut": _lt_snum(m3.get("effective_leverage_haircut"), 4),
+            "new_risk_allowed": m3.get("new_risk_allowed") is True,
+            "reduce_only_always_allowed": m3.get("reduce_only_always_allowed") is True,
+            "quarantined_venue_count": _safe_int(m3.get("quarantined_venue_count"), 0),
+            "fail_closed_pillar_count": _safe_int(m3.get("fail_closed_pillar_count"), 0),
+            "cross_pillar_trigger_count": _safe_int(m3.get("cross_pillar_trigger_count"), 0),
+            "drift_hard_blocked_count": _safe_int(m3.get("drift_hard_blocked_count"), 0),
+            "hedge_required": m3.get("hedge_required") is True,
+            "sha12": _lt_clean_sha12(m3.get("sha12")),
+        },
+        "macro_vol_treasury": {
+            "verified": m4.get("verified") is True,
+            "mesh_status": _lt_clean_code(m4.get("mesh_status"), max_len=24, upper=True, default="UNKNOWN"),
+            "action_mode": _lt_clean_code(m4.get("action_mode"), max_len=32, upper=True, default="NORMAL"),
+            "macro_mesh_multiplier": _lt_snum(m4.get("macro_mesh_multiplier"), 4),
+            "r1_box_stress_regime": _lt_clean_code(m4.get("r1_box_stress_regime"), max_len=24, upper=True, default="NORMAL"),
+            "box_over_tbill_bp": _lt_snum(m4.get("box_over_tbill_bp"), 2),
+            "net_treasury_vs_box_bp": _lt_snum(m4.get("net_treasury_vs_box_bp"), 2),
+            "event_entropy_score": _lt_snum(m4.get("event_entropy_score"), 4),
+            "vrp_status": _lt_clean_code(m4.get("vrp_status"), max_len=40, upper=True, default="UNKNOWN"),
+            "mt5_regime_tag": _lt_clean_code(m4.get("mt5_regime_tag"), max_len=40, upper=True, default="UNKNOWN"),
+            "mt5_demo_only": m4.get("mt5_demo_only") is True,
+            "live_mt5_forbidden": m4.get("live_mt5_forbidden") is True,
+            "weather_extreme_tail_prob": _lt_snum(m4.get("weather_extreme_tail_prob"), 4),
+            "sha12": _lt_clean_sha12(m4.get("sha12")),
+        },
+        "orthogonal_alpha_exec": {
+            "verified": m5.get("verified") is True,
+            "regime": _lt_clean_code(m5.get("regime"), max_len=32, upper=True, default="UNKNOWN"),
+            "effective_defcon": _lt_clean_code(m5.get("effective_defcon"), max_len=32, upper=True, default="UNKNOWN"),
+            "box_stress_state": _lt_clean_code(m5.get("box_stress_state"), max_len=24, upper=True, default="NORMAL"),
+            "asset_count": _safe_int(m5.get("asset_count"), 0),
+            "approved_order_count": _safe_int(m5.get("approved_order_count"), 0),
+            "eliminated_collinear_signal_count": _safe_int(m5.get("eliminated_collinear_signal_count"), 0),
+            "rejected_closed_family_count": _safe_int(m5.get("rejected_closed_family_count"), 0),
+            "rejected_cost_gate_count": _safe_int(m5.get("rejected_cost_gate_count"), 0),
+            "risk_reduction_bypass_count": _safe_int(m5.get("risk_reduction_bypass_count"), 0),
+            "final_gross_leverage": _lt_snum(m5.get("final_gross_leverage"), 4),
+            "final_net_exposure": _lt_snum(m5.get("final_net_exposure"), 4),
+            "total_net_alpha_usd": _lt_snum(m5.get("total_net_alpha_usd"), 4),
+            "total_fee_bleed_avoided_usd": _lt_snum(m5.get("total_fee_bleed_avoided_usd"), 4),
+            "total_savings_vs_ioc_usd": _lt_snum(m5.get("total_savings_vs_ioc_usd"), 4),
+            "sha12": _lt_clean_sha12(m5.get("sha12")),
+        },
+    }
+
+    verified_n = sum(1 for blk in meshes.values() if blk["verified"])
+    drift_exec = meshes["signal_fusion"]["drift_executed_count"]
+    status = "CRIT" if drift_exec > 0 else ("OK" if verified_n == 5 else "WARN")
+
+    return {
+        "schema": "apex.neural_meshes_live.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "meshes_verified_count": verified_n,
+        "meshes_total": 5,
+        "meshes": meshes,
+        "source": "state/neural_meshes_live.json",
+    }
+
+
+def _load_secrets_frontier_live(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/secrets_frontier_live.json` (`apex.secrets_frontier_live.v1`)."""
+    p = Path(path) if path is not None else (STATE / "secrets_frontier_live.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.secrets_frontier_live.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "engines_verified_count": 0,
+            "engines_total": 6,
+            "engines": {},
+            "source": "state/secrets_frontier_live.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.secrets_frontier_live.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "local_verified")
+
+    raw_e = raw.get("engines") if isinstance(raw.get("engines"), dict) else {}
+    e1 = raw_e.get("bocpd_conformal") if isinstance(raw_e.get("bocpd_conformal"), dict) else {}
+    e2 = raw_e.get("center_book") if isinstance(raw_e.get("center_book"), dict) else {}
+    e3 = raw_e.get("microstructure_clock") if isinstance(raw_e.get("microstructure_clock"), dict) else {}
+    e4 = raw_e.get("solana_bam_ofa") if isinstance(raw_e.get("solana_bam_ofa"), dict) else {}
+    e5 = raw_e.get("alpha_genesis") if isinstance(raw_e.get("alpha_genesis"), dict) else {}
+    e6 = raw_e.get("collateral_stacking") if isinstance(raw_e.get("collateral_stacking"), dict) else {}
+
+    discoveries = []
+    for opp in (e5.get("top_discoveries") if isinstance(e5.get("top_discoveries"), list) else [])[:6]:
+        if not isinstance(opp, dict):
+            continue
+        discoveries.append({
+            "candidate_id": _lt_clean_code(opp.get("candidate_id"), max_len=64, default="redacted"),
+            "title": _lt_clean_text(opp.get("title"), max_len=110, default="Discovery"),
+            "operator": _lt_clean_code(opp.get("operator"), max_len=48, upper=True, default="UNKNOWN"),
+            "target_desk_name": _lt_clean_text(opp.get("target_desk_name"), max_len=40, default="Desk"),
+            "net_edge_bps_rt": _lt_snum(opp.get("net_edge_bps_rt"), 2),
+            "coupled_sharpe": _lt_snum(opp.get("coupled_sharpe"), 4),
+            "edge_survival_score": _lt_snum(opp.get("edge_survival_score"), 2),
+            "verdict": _lt_clean_code(opp.get("verdict"), max_len=40, upper=True, default="UNKNOWN"),
+            "recommended_route": _lt_clean_code(opp.get("recommended_route"), max_len=48, upper=True, default="UNKNOWN"),
+            "hard_line_1_blocked": opp.get("hard_line_1_blocked") is True,
+        })
+
+    raw_verd = e5.get("verdict_summary") if isinstance(e5.get("verdict_summary"), dict) else {}
+    verdict_summary = {
+        _lt_clean_code(k, max_len=40, upper=True, default="OTHER"): _safe_int(v, 0)
+        for k, v in list(raw_verd.items())[:8]
+    }
+
+    top_romc = []
+    for r in (e6.get("top_romc_units") if isinstance(e6.get("top_romc_units"), list) else [])[:5]:
+        if not isinstance(r, dict):
+            continue
+        top_romc.append({
+            "rank": _safe_int(r.get("rank"), 0),
+            "unit_id": _lt_clean_code(r.get("unit_id"), max_len=48, default="redacted"),
+            "unit_type": _lt_clean_code(r.get("unit_type"), max_len=32, upper=True, default="UNIT"),
+            "capital_model": _lt_clean_code(r.get("capital_model"), max_len=36, upper=True, default="MARGIN"),
+            "risk_adjusted_romc": _lt_snum(r.get("risk_adjusted_romc"), 2),
+        })
+
+    engines = {
+        "bocpd_conformal": {
+            "verified": e1.get("verified") is True,
+            "severity": _lt_clean_code(e1.get("severity"), max_len=16, upper=True, default="OK"),
+            "joint_regime_state": _lt_clean_code(e1.get("joint_regime_state"), max_len=40, upper=True, default="UNKNOWN"),
+            "joint_early_warning_index": _lt_snum(e1.get("joint_early_warning_index"), 4),
+            "recommended_size_multiplier": _lt_snum(e1.get("recommended_size_multiplier"), 4),
+            "bars_processed": _safe_int(e1.get("bars_processed"), 0),
+            "alert_streams_count": _safe_int(e1.get("alert_streams_count"), 0),
+            "trigger_streams_count": _safe_int(e1.get("trigger_streams_count"), 0),
+            "fail_closed": e1.get("fail_closed") is True,
+            "halt_flatten_always_allowed": e1.get("halt_flatten_always_allowed") is True,
+            "sha12": _lt_clean_sha12(e1.get("sha12")),
+        },
+        "center_book": {
+            "verified": e2.get("verified") is True,
+            "data_source": _lt_clean_code(e2.get("data_source"), max_len=32, default="offline_fixture"),
+            "pods_count": _safe_int(e2.get("pods_count"), 0),
+            "desks_count": _safe_int(e2.get("desks_count"), 0),
+            "assets_count": _safe_int(e2.get("assets_count"), 0),
+            "internal_matches_count": _safe_int(e2.get("internal_matches_count"), 0),
+            "external_residual_orders_count": _safe_int(e2.get("external_residual_orders_count"), 0),
+            "gross_desired_notional_usd": _lt_snum(e2.get("gross_desired_notional_usd"), 2),
+            "internally_crossed_notional_usd": _lt_snum(e2.get("internally_crossed_notional_usd"), 2),
+            "net_external_residual_notional_usd": _lt_snum(e2.get("net_external_residual_notional_usd"), 2),
+            "crossing_efficiency_pct": _lt_snum(e2.get("crossing_efficiency_pct"), 2),
+            "savings_total_usd": _lt_snum(e2.get("savings_total_usd"), 2),
+            "savings_bps_crossed": _lt_snum(e2.get("savings_bps_crossed"), 2),
+            "crowding_alert": _lt_clean_code(e2.get("crowding_alert"), max_len=32, upper=True, default="NORMAL"),
+            "gross_to_net_ratio": _lt_snum(e2.get("gross_to_net_ratio"), 2),
+            "effective_rank": _lt_snum(e2.get("effective_rank"), 2),
+            "factor_drift_reduction_pct": _lt_snum(e2.get("factor_drift_reduction_pct"), 2),
+            "risk_reduction_bypass_count": _safe_int(e2.get("risk_reduction_bypass_count"), 0),
+            "sha12": _lt_clean_sha12(e2.get("sha12")),
+        },
+        "microstructure_clock": {
+            "verified": e3.get("verified") is True,
+            "symbol": _lt_clean_code(e3.get("symbol"), max_len=24, upper=True, default="BTC"),
+            "ticks_processed": _safe_int(e3.get("ticks_processed"), 0),
+            "fills_analyzed": _safe_int(e3.get("fills_analyzed"), 0),
+            "dollar_vpin": _lt_snum(e3.get("dollar_vpin"), 4),
+            "dollar_signed_ofi": _lt_snum(e3.get("dollar_signed_ofi"), 4),
+            "dollar_kyle_lambda_bp_per_musd": _lt_snum(e3.get("dollar_kyle_lambda_bp_per_musd"), 4),
+            "flow_regime": _lt_clean_code(e3.get("flow_regime"), max_len=36, upper=True, default="NORMAL"),
+            "quote_action": _lt_clean_code(e3.get("quote_action"), max_len=40, upper=True, default="QUOTE_NORMAL"),
+            "feed_o2_cascade_follow": e3.get("feed_o2_cascade_follow") is True,
+            "free_cancel_option_bp": _lt_snum(e3.get("free_cancel_option_bp"), 4),
+            "cancel_priority_edge_vs_fifo_bp": _lt_snum(e3.get("cancel_priority_edge_vs_fifo_bp"), 4),
+            "hip3_growth_maker_bp": _lt_snum(e3.get("hip3_growth_maker_bp"), 4),
+            "causality_passed": e3.get("causality_passed") is True,
+            "all_markout_identities_exact": e3.get("all_markout_identities_exact") is True,
+            "sha12": _lt_clean_sha12(e3.get("sha12")),
+        },
+        "solana_bam_ofa": {
+            "verified": e4.get("verified") is True,
+            "probe_mode": _lt_clean_code(e4.get("probe_mode"), max_len=32, default="structured_summary"),
+            "armed": e4.get("armed") is True,
+            "live_broadcast_capable": e4.get("live_broadcast_capable") is True,
+            "drift_blocked": e4.get("drift_blocked") is True,
+            "hard_line_1_clean_only_enforced": e4.get("hard_line_1_clean_only_enforced") is True,
+            "sandwich_frontrun_hard_banned": e4.get("sandwich_frontrun_hard_banned") is True,
+            "slot_duration_ms": _safe_int(e4.get("slot_duration_ms"), 400),
+            "bam_auction_window_ms": _safe_int(e4.get("bam_auction_window_ms"), 20),
+            "jito_bam_leader_count": _safe_int(e4.get("jito_bam_leader_count"), 0),
+            "sol_executable": e4.get("sol_executable") is True,
+            "optimal_tip_lamports": _safe_int(e4.get("optimal_tip_lamports"), 0),
+            "landing_prob_bps": _safe_int(e4.get("landing_prob_bps"), 0),
+            "expected_value_lamports": _safe_int(e4.get("expected_value_lamports"), 0),
+            "min_mev_share_rebate_bps": _safe_int(e4.get("min_mev_share_rebate_bps"), 5000),
+            "hyperevm_chain_id": _safe_int(e4.get("hyperevm_chain_id"), 999),
+            "corewriter_executable": e4.get("corewriter_executable") is True,
+            "corewriter_delay_buffer_bps": _safe_int(e4.get("corewriter_delay_buffer_bps"), 0),
+            "corewriter_net_profit_quote": _safe_int(e4.get("corewriter_net_profit_quote"), 0),
+            "precompile_verified": e4.get("precompile_verified") is True,
+            "corewriter_verified": e4.get("corewriter_verified") is True,
+        },
+        "alpha_genesis": {
+            "verified": e5.get("verified") is True,
+            "registry_trials": _safe_int(e5.get("registry_trials"), 320),
+            "hard_lines_enforced": e5.get("hard_lines_enforced") is True,
+            "total_scanned_items": _safe_int(e5.get("total_scanned_items"), 0),
+            "strategy_module_count": _safe_int(e5.get("strategy_module_count"), 0),
+            "fund_module_count": _safe_int(e5.get("fund_module_count"), 0),
+            "pending_doc_count": _safe_int(e5.get("pending_doc_count"), 0),
+            "verdict_summary": verdict_summary,
+            "top_discoveries": discoveries,
+            "sha12": _lt_clean_sha12(e5.get("sha12")),
+        },
+        "collateral_stacking": {
+            "verified": e6.get("verified") is True,
+            "regime": _lt_clean_code(e6.get("regime"), max_len=32, upper=True, default="CALM_RISK_ON"),
+            "total_equity_usd": _lt_snum(e6.get("total_equity_usd"), 2),
+            "drift_hard_blocked": e6.get("drift_hard_blocked") is True,
+            "effective_usable_margin_usd": _lt_snum(e6.get("effective_usable_margin_usd"), 2),
+            "portfolio_weighted_haircut": _lt_snum(e6.get("portfolio_weighted_haircut"), 4),
+            "incremental_yield_boost_bps": _lt_snum(e6.get("incremental_yield_boost_bps"), 2),
+            "incremental_annualized_yield_usd": _lt_snum(e6.get("incremental_annualized_yield_usd"), 2),
+            "directional_delta_added": _lt_snum(e6.get("directional_delta_added"), 4),
+            "base_desk_bot_romc_bps": _lt_snum(e6.get("base_desk_bot_romc_bps"), 2),
+            "funding_clock_h5_h6_h7_boost_bps": _lt_snum(e6.get("funding_clock_h5_h6_h7_boost_bps"), 2),
+            "combined_effective_romc_bps": _lt_snum(e6.get("combined_effective_romc_bps"), 2),
+            "combined_expected_annual_usd": _lt_snum(e6.get("combined_expected_annual_usd"), 2),
+            "capital_efficiency_multiplier": _lt_snum(e6.get("capital_efficiency_multiplier"), 4),
+            "total_units_ranked": _safe_int(e6.get("total_units_ranked"), 0),
+            "top_romc_units": top_romc,
+            "sha12": _lt_clean_sha12(e6.get("sha12")),
+        },
+    }
+
+    verified_n = sum(1 for blk in engines.values() if blk["verified"])
+    unsafe_31d = engines["solana_bam_ofa"]["armed"] or engines["solana_bam_ofa"]["live_broadcast_capable"]
+    status = "CRIT" if unsafe_31d else ("OK" if verified_n == 6 else "WARN")
+
+    return {
+        "schema": "apex.secrets_frontier_live.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "engines_verified_count": verified_n,
+        "engines_total": 6,
+        "engines": engines,
+        "source": "state/secrets_frontier_live.json",
+    }
+
+
+def _load_composable_pod_stack(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/composable_pod_stack.json` (`apex.composable_pod_stack.v1`)."""
+    p = Path(path) if path is not None else (STATE / "composable_pod_stack.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.composable_pod_stack.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "selected_preset": None,
+            "comparison": {},
+            "preset_comparisons": [],
+            "pod_ledgers": [],
+            "source": "state/composable_pod_stack.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.composable_pod_stack.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "local_verified")
+
+    raw_comp = raw.get("standalone_vs_federated_comparison") if isinstance(raw.get("standalone_vs_federated_comparison"), dict) else {}
+    raw_sa = raw_comp.get("all_standalone") if isinstance(raw_comp.get("all_standalone"), dict) else {}
+    raw_fed = raw_comp.get("stacked_federated") if isinstance(raw_comp.get("stacked_federated"), dict) else {}
+    raw_delta = raw_comp.get("delta_benefits") if isinstance(raw_comp.get("delta_benefits"), dict) else {}
+
+    comparison = {
+        "preset": _lt_clean_code(raw_comp.get("preset") or raw.get("selected_preset"), max_len=48, upper=True, default="FULL_10_DESK_MASTER_FUND"),
+        "standalone_pod_count": _safe_int(raw_sa.get("pod_count"), 0),
+        "standalone_external_cost_usd": _lt_snum(raw_sa.get("external_cost_usd"), 2),
+        "standalone_gross_leverage": _lt_snum(raw_sa.get("gross_leverage"), 4),
+        "standalone_margin_required_usd": _lt_snum(raw_sa.get("margin_required_usd"), 2),
+        "federated_pod_count": _safe_int(raw_fed.get("pod_count"), 0),
+        "federated_crossed_gross_usd": _lt_snum(raw_fed.get("internal_crossed_gross_usd"), 2),
+        "federated_external_cost_usd": _lt_snum(raw_fed.get("external_cost_usd"), 2),
+        "federated_crossing_efficiency_ratio": _lt_snum(raw_fed.get("crossing_efficiency_ratio"), 4),
+        "federated_net_leverage": _lt_snum(raw_fed.get("net_leverage"), 4),
+        "federated_margin_required_usd": _lt_snum(raw_fed.get("margin_required_usd"), 2),
+        "fee_spread_saved_usd": _lt_snum(raw_delta.get("fee_spread_saved_usd"), 2),
+        "fee_spread_reduction_pct": _lt_snum(raw_delta.get("fee_spread_reduction_pct"), 2),
+        "net_leverage_reduction_pct": _lt_snum(raw_delta.get("net_leverage_reduction_pct"), 2),
+        "collateral_recycled_usd": _lt_snum(raw_delta.get("collateral_recycled_usd"), 2),
+        "collateral_recycling_ratio": _lt_snum(raw_delta.get("collateral_recycling_ratio"), 4),
+        "diversification_multiplier": _lt_snum(raw_delta.get("diversification_multiplier"), 4),
+    }
+
+    presets: List[dict] = []
+    for row in (raw.get("preset_comparisons") if isinstance(raw.get("preset_comparisons"), list) else [])[:8]:
+        if not isinstance(row, dict):
+            continue
+        em_raw = str(row.get("default_execution_mode") or "STACKED_FEDERATED").strip().upper()
+        presets.append({
+            "preset_id": _lt_clean_code(row.get("preset_id"), max_len=48, upper=True, default="PRESET"),
+            "title": _lt_clean_text(row.get("title"), max_len=80, default="Preset"),
+            "default_execution_mode": em_raw if em_raw in _POD_EXEC_MODES else "STACKED_FEDERATED",
+            "pod_count": _safe_int(row.get("pod_count"), 0),
+            "crossing_efficiency_ratio": _lt_snum(row.get("crossing_efficiency_ratio"), 4),
+            "fee_spread_saved_usd": _lt_snum(row.get("fee_spread_saved_usd"), 2),
+            "fee_spread_reduction_pct": _lt_snum(row.get("fee_spread_reduction_pct"), 2),
+            "net_leverage_reduction_pct": _lt_snum(row.get("net_leverage_reduction_pct"), 2),
+            "collateral_recycled_usd": _lt_snum(row.get("collateral_recycled_usd"), 2),
+            "diversification_multiplier": _lt_snum(row.get("diversification_multiplier"), 4),
+        })
+
+    raw_cycle = raw.get("active_cycle") if isinstance(raw.get("active_cycle"), dict) else {}
+    ledgers: List[dict] = []
+    for row in (raw_cycle.get("pod_ledgers") if isinstance(raw_cycle.get("pod_ledgers"), list) else [])[:16]:
+        if not isinstance(row, dict):
+            continue
+        em_raw = str(row.get("execution_mode") or "STACKED_FEDERATED").strip().upper()
+        ss_raw = str(row.get("self_state") or "HEALTHY").strip().upper()
+        ledgers.append({
+            "pod_id": _lt_clean_code(row.get("pod_id"), max_len=48, default="pod"),
+            "display_name": _lt_clean_text(row.get("display_name"), max_len=80, default="Pod"),
+            "category": _lt_clean_code(row.get("category"), max_len=24, default="desk"),
+            "execution_mode": em_raw if em_raw in _POD_EXEC_MODES else "STACKED_FEDERATED",
+            "self_state": ss_raw if ss_raw in _POD_SELF_STATES else "UNKNOWN",
+            "self_risk_scale": _lt_snum(row.get("self_risk_scale"), 4),
+            "allocated_capital_usd": _lt_snum(row.get("allocated_capital_usd"), 2),
+            "internal_crossed_usd": _lt_snum(row.get("internal_crossed_usd"), 2),
+            "external_residual_usd": _lt_snum(row.get("external_residual_usd"), 2),
+            "total_cost_saved_usd": _lt_snum(row.get("total_cost_saved_usd"), 2),
+            "per_pod_quantity_conservation_ok": row.get("per_pod_quantity_conservation_ok") is True,
+        })
+
+    all_cons_ok = all(l["per_pod_quantity_conservation_ok"] for l in ledgers) if ledgers else True
+    status = "OK" if (all_cons_ok and len(ledgers) > 0) else "WARN"
+
+    return {
+        "schema": "apex.composable_pod_stack.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "selected_preset": _lt_clean_code(raw.get("selected_preset"), max_len=48, upper=True, default="FULL_10_DESK_MASTER_FUND"),
+        "comparison": comparison,
+        "preset_comparisons": presets,
+        "pod_ledgers": ledgers,
+        "source": "state/composable_pod_stack.json",
+    }
+
+
+def _load_cross_exchange_edge_matrix(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/cross_exchange_edge_matrix.json` (`apex.cross_exchange_edge_matrix.v1`)."""
+    p = Path(path) if path is not None else (STATE / "cross_exchange_edge_matrix.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.cross_exchange_edge_matrix.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "venue_count": 0,
+            "edge_count": 0,
+            "legal_hard_line_1_verified": False,
+            "mt5_live_forbidden": True,
+            "drift_permanently_blocked": True,
+            "summary": {},
+            "venues": [],
+            "edges": [],
+            "setup_phases": [],
+            "source": "state/cross_exchange_edge_matrix.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.cross_exchange_edge_matrix.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "local_verified")
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    vc_raw = raw_sum.get("verdict_counts") if isinstance(raw_sum.get("verdict_counts"), dict) else {}
+    vs_raw = raw_sum.get("venue_status_counts") if isinstance(raw_sum.get("venue_status_counts"), dict) else {}
+    summary = {
+        "actionable_shadow_count": _safe_int(vc_raw.get("ACTIONABLE_SHADOW"), 0),
+        "wait_for_setup_count": _safe_int(vc_raw.get("WAIT_FOR_SETUP"), 0),
+        "vetoed_count": _safe_int(vc_raw.get("VETOED"), 0),
+        "live_public_ready_venues": _safe_int(vs_raw.get("LIVE_PUBLIC_READY"), 0),
+        "demo_ready_venues": _safe_int(vs_raw.get("DEMO_READY"), 0),
+        "zero_cap_wallet_venues": _safe_int(vs_raw.get("ZERO_CAP_WALLET_ONLY"), 0),
+        "account_setup_needed_venues": _safe_int(vs_raw.get("ACCOUNT_SETUP_NEEDED"), 0),
+        "actionable_shadow_ann_net_bps": _lt_snum(raw_sum.get("actionable_shadow_ann_net_bps"), 2),
+        "wait_for_setup_ann_net_bps": _lt_snum(raw_sum.get("wait_for_setup_ann_net_bps"), 2),
+        "total_unlockable_ann_net_bps": _lt_snum(raw_sum.get("total_unlockable_ann_net_bps"), 2),
+        "top_edge_id": _lt_clean_code(raw_sum.get("top_edge_id"), max_len=64, upper=True, default=""),
+        "top_edge_ann_net_bps": _lt_snum(raw_sum.get("top_edge_ann_net_bps"), 2),
+        "top_phase1_action_id": _lt_clean_code(raw_sum.get("top_phase1_action_id"), max_len=48, upper=True, default=""),
+        "top_phase1_action_net_bps_yr": _lt_snum(raw_sum.get("top_phase1_action_net_bps_yr"), 2),
+    }
+
+    venues: List[dict] = []
+    for row in (raw.get("venues") if isinstance(raw.get("venues"), list) else [])[:20]:
+        if not isinstance(row, dict):
+            continue
+        st_raw = str(row.get("status") or "UNKNOWN").strip().upper()
+        venues.append({
+            "rank_index": _safe_int(row.get("rank_index"), 0),
+            "venue_id": _lt_clean_code(row.get("venue_id"), max_len=36, default="venue"),
+            "display_name": _lt_clean_text(row.get("display_name"), max_len=64, default="Venue"),
+            "venue_category": _lt_clean_code(row.get("venue_category"), max_len=32, upper=True, default="VENUE"),
+            "maker_fee_bps": _lt_snum(row.get("maker_fee_bps"), 2),
+            "taker_fee_bps": _lt_snum(row.get("taker_fee_bps"), 2),
+            "best_rebate_tier_bps": _lt_snum(row.get("best_rebate_tier_bps"), 2),
+            "funding_interval_hours": _safe_int(row.get("funding_interval_hours"), 0) if row.get("funding_interval_hours") is not None else None,
+            "colocation_region": _lt_clean_text(row.get("colocation_region"), max_len=40, default="Global"),
+            "setup_phase": _safe_int(row.get("setup_phase"), 1),
+            "status": st_raw if st_raw in _EXCHANGE_VENUE_STATES else "UNKNOWN",
+            "hard_line_1_compliant": row.get("hard_line_1_compliant") is True,
+        })
+
+    edges: List[dict] = []
+    for row in (raw.get("edges") if isinstance(raw.get("edges"), list) else [])[:16]:
+        if not isinstance(row, dict):
+            continue
+        v_raw = str(row.get("verdict") or "UNKNOWN").strip().upper()
+        t_raw = str(row.get("capital_efficiency_tier") or "UNKNOWN").strip().upper()
+        vp_raw = row.get("venue_pair") if isinstance(row.get("venue_pair"), list) else []
+        vp = [_lt_clean_code(v, max_len=32, default="venue") for v in vp_raw[:3]]
+        edges.append({
+            "edge_id": _lt_clean_code(row.get("edge_id"), max_len=64, upper=True, default="EDGE"),
+            "edge_code": _lt_clean_code(row.get("edge_code"), max_len=24, default="E"),
+            "title": _lt_clean_text(row.get("title"), max_len=96, default="Structural Edge"),
+            "venue_pair": vp,
+            "gross_edge_bps": _lt_snum(row.get("gross_edge_bps"), 2),
+            "all_in_cost_bps": _lt_snum(row.get("all_in_cost_bps"), 2),
+            "net_edge_bps": _lt_snum(row.get("net_edge_bps"), 2),
+            "annualized_net_bps": _lt_snum(row.get("annualized_net_bps"), 2),
+            "capital_efficiency_tier": t_raw if t_raw in _EXCHANGE_CAP_TIERS else "UNKNOWN",
+            "verdict": v_raw if v_raw in _EXCHANGE_VERDICTS else "UNKNOWN",
+            "legal_hard_line_1_verified": row.get("legal_hard_line_1_verified") is True,
+        })
+
+    raw_bp = raw.get("setup_blueprint") if isinstance(raw.get("setup_blueprint"), dict) else {}
+    raw_phases = raw_bp.get("phases") if isinstance(raw_bp.get("phases"), dict) else {}
+    setup_phases: List[dict] = []
+    for pkey in ("phase_1", "phase_2", "phase_3"):
+        ph = raw_phases.get(pkey)
+        if not isinstance(ph, dict):
+            continue
+        acts = []
+        for a in (ph.get("actions") if isinstance(ph.get("actions"), list) else [])[:6]:
+            if not isinstance(a, dict):
+                continue
+            acts.append({
+                "action_id": _lt_clean_code(a.get("action_id"), max_len=48, upper=True, default="ACTION"),
+                "roi_rank": _safe_int(a.get("roi_rank"), 0),
+                "title": _lt_clean_text(a.get("title"), max_len=96, default="Setup Action"),
+                "colocation_region": _lt_clean_text(a.get("colocation_region"), max_len=40, default="Global"),
+                "cumulative_net_bps_yr": _lt_snum(a.get("cumulative_net_bps_yr"), 2),
+                "setup_effort_hours": _safe_int(a.get("setup_effort_hours"), 0),
+                "net_bps_yr_per_effort_hour": _lt_snum(a.get("net_bps_yr_per_effort_hour"), 2),
+                "owner_approval_required": a.get("owner_approval_required") is True,
+            })
+        setup_phases.append({
+            "phase_key": pkey,
+            "phase": _safe_int(ph.get("phase"), 1),
+            "label": _lt_clean_text(ph.get("label"), max_len=110, default=pkey.upper()),
+            "phase_net_bps_yr": _lt_snum(ph.get("phase_net_bps_yr"), 2),
+            "actions": acts,
+        })
+
+    hl1_ok = raw.get("legal_hard_line_1_verified") is True
+    drift_ok = raw.get("drift_permanently_blocked") is True
+    mt5_ok = raw.get("mt5_live_forbidden") is True
+    status = "OK" if (hl1_ok and drift_ok and mt5_ok and len(venues) == 15 and len(edges) == 12) else "WARN"
+
+    return {
+        "schema": "apex.cross_exchange_edge_matrix.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "venue_count": len(venues),
+        "edge_count": len(edges),
+        "legal_hard_line_1_verified": hl1_ok,
+        "mt5_live_forbidden": mt5_ok,
+        "drift_permanently_blocked": drift_ok,
+        "summary": summary,
+        "venues": venues,
+        "edges": edges,
+        "setup_phases": setup_phases,
+        "source": "state/cross_exchange_edge_matrix.json",
+    }
+
+
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     """Optional viewer-safe loader for `state/intel_summary.json` (`apex.intel_summary.v1`)."""
     source = "state/intel_summary.json"
@@ -4044,6 +5106,13 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     couplings_live = _load_master_couplings_live(base_dir / "master_couplings.json")
     fleet_live = _load_fleet_live_audit(base_dir / "fleet_live_audit.json")
     venue_live = _load_venue_measurements_live(base_dir / "venue_measurements.json")
+    total_estate = _load_total_estate_catalog(base_dir / "total_estate_catalog.json")
+    opp_radar = _load_unified_opportunity_radar(base_dir / "unified_opportunity_radar.json")
+    master_ab = _load_master_fund_ab(base_dir / "master_fund_ab.json")
+    neural_meshes = _load_neural_meshes_live(base_dir / "neural_meshes_live.json")
+    secrets_frontier = _load_secrets_frontier_live(base_dir / "secrets_frontier_live.json")
+    pod_stack = _load_composable_pod_stack(base_dir / "composable_pod_stack.json")
+    exchange_matrix = _load_cross_exchange_edge_matrix(base_dir / "cross_exchange_edge_matrix.json")
     out = {
         "status": status,
         "present": True,
@@ -4070,6 +5139,20 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
         out["fleet_live_audit"] = fleet_live
     if venue_live is not None:
         out["venue_measurements_live"] = venue_live
+    if total_estate is not None:
+        out["total_estate_catalog"] = total_estate
+    if opp_radar is not None:
+        out["unified_opportunity_radar"] = opp_radar
+    if master_ab is not None:
+        out["master_fund_ab"] = master_ab
+    if neural_meshes is not None:
+        out["neural_meshes_live"] = neural_meshes
+    if secrets_frontier is not None:
+        out["secrets_frontier_live"] = secrets_frontier
+    if pod_stack is not None:
+        out["composable_pod_stack"] = pod_stack
+    if exchange_matrix is not None:
+        out["cross_exchange_edge_matrix"] = exchange_matrix
     return out
 
 

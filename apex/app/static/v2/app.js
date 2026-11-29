@@ -4669,10 +4669,15 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27 PR 13 Live All-Desks Tracking (15 Couplings, 11-Bot Fleet, Venue Recorders)
+  // Wave 27 PR 13 + Wave 30-D v21.12.0 Live All-Desks Tracking, Neural Mesh, Estate, Wave 31 Secrets & Wave 32 Pods / Exchanges
   out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/risk/limits", focusSel: '[data-lt-couplings="1"]' });
   out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/risk/limits", focusSel: '[data-lt-fleet="1"]' });
   out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/risk/limits", focusSel: '[data-lt-venues="1"]' });
+  out.push({ mnemonic: "NEURAL", label: "5 Cross-Domain Neural Meshes, Master Fund A/B Comparator & Unified Opportunity Radar", hint: "NEURAL · 5 MESHES", go: "#/risk/limits", focusSel: '[data-lt-neural="1"]' });
+  out.push({ mnemonic: "ESTATE", label: "661+ Module AST Estate Catalog & Live 22 state/paper/* Paper Books Explorer", hint: "ESTATE · 661+ / 22", go: "#/risk/limits", focusSel: '[data-lt-estate="1"]' });
+  out.push({ mnemonic: "SECRETS", label: "Wave 31 Secrets of the Secret Cockpit (BOCPD, Center Book, VPIN, BAM/OFA, Alpha-Genesis, +602bp Collateral)", hint: "SECRETS · WAVE 31", go: "#/risk/limits", focusSel: '[data-lt-secrets="1"]' });
+  out.push({ mnemonic: "PODS", label: "Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer (6 Presets)", hint: "PODS · WAVE 32-A", go: "#/risk/limits", focusSel: '[data-lt-pods="1"]' });
+  out.push({ mnemonic: "EXCHANGES", label: "Wave 32-B 15-Venue Global Matrix, 12 Legal Loopholes & 3-Phase Co-Location Blueprint", hint: "EXCHANGES · 15 VENUES", go: "#/risk/limits", focusSel: '[data-lt-exchanges="1"]' });
   out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
   out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
   out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });
@@ -5100,7 +5105,10 @@ document.addEventListener("click", (e) => {
   const ltt = e.target.closest("[data-lt-tab]");
   if (ltt) {
     const tab = String(ltt.dataset.ltTab || "all").toLowerCase();
-    if (["all", "couplings", "fleet", "venues"].includes(tab)) {
+    const allowedLt = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.LIVE_TRACK_TABS) || [
+      "all", "couplings", "fleet", "venues", "neural", "estate", "secrets", "pods", "exchanges",
+    ];
+    if (allowedLt.includes(tab)) {
       UI.ltTab = tab;
       render();
     }
