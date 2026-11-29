@@ -108,6 +108,17 @@ hold, delay or venue is tried on these dates.
 
 `REGISTRY_TRIALS` is 320 at this writing; it goes up by one when the main agent merges this draft.
 
+## Build notes (2026-11-29, written with the code, before any holdout return was read; clarifications only)
+
+- **Causality proof twice (clarification).** On 141's development panel (seen) with the cut at the middle of development, **before** the
+  holdout is opened: a failure refuses and the holdout stays locked. Again on the holdout panel after it is opened, cut at its middle; a
+  failure there gives no verdict.
+- **Holdout panel (clarification, 141's rule).** `data/lab/build` and `data/lab/y2026` joined per coin, the period ending at their last
+  bar. A coin needs a first bar 30 days before the shock, so a shock in the first 30 days of 2024 has no universe and is skipped and
+  counted, as 141's rule reads. BTC's hourly closes (`data/hourly/hours`) end where that file ends, which bounds the last shock hour.
+- **Controls (clarification).** Control 1's coins come from 141's own permutation draw under this file's seed, then the sign is flipped;
+  control 2 draws its calm hours by 141's rule and books the inverse at them.
+
 ## Results
 
 Appended after the run, below this line, with the time of the run. Nothing above this line is edited after the run.

@@ -173,6 +173,23 @@ Two trials (crypto book, ETF book). `REGISTRY_TRIALS` is 320 at this writing; th
 `data/universe/*.parquet` (close, qvol, funding; 2022-01-01..2026-09-30), `data/universe_ohlcv/*.parquet` (open, high, low, close),
 `data/etf_live/*_D1.csv` (2007-01-03..2026-11-27), `data/lab/{test,build}` and `data/funding*` for the bayes_band replay.
 
+## Build notes (2026-11-29, written with the code, before any real-data run; clarifications and tightenings only)
+
+- **Exit, fail closed (tightening).** An exit input that is not finite on a bar that has a close (MA200, ROC50, and ATR20 in a trailing
+  cell) exits the position (`not_finite`), so a position is never held blind.
+- **Entry (tightening).** An entry also needs the sizing volatility (the 90-bar sd of returns) above zero and, in a trailing cell, a
+  finite ATR20, so every exit can be evaluated from the first bar.
+- **Control spells inside the period (clarification).** A random spell's last held row is at most the period's last row, so a spell is
+  never cut short at the edge; a spell with no valid start is left out. Spells are the round trips holding inside the period, clipped to it.
+- **Fill (clarification, as written above).** The weight filled at the open of `t` earns `(open/close[t-1]) * (close/open - 1)`; a
+  constant weight earns exactly `close/close[t-1] - 1`. The open is taken as the previous close where missing.
+- **What each period reads (clarification).** Development runs on the panel cut at development's last day: nothing later exists. The
+  holdout runs on the panel through the holdout's last day with development as warm-up; positions carried in from development count in the
+  holdout record, and the holdout's control uses the round trips holding inside the holdout.
+- **Causality proof on real data (clarification).** Run on the development panel with the cut at the middle of development, before any
+  figure is scored; the run refuses if the hashes differ.
+- **Reported only.** The block-bootstrap 95th-percentile drawdown is of the blend's daily record at its own size.
+
 ## Results
 
 Appended after the run, below this line, with the time of the run. Nothing above this line is edited after the run.
