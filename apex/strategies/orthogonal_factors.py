@@ -235,3 +235,241 @@ def backtest_orthogonal(
         "net_exposure": held.sum(axis=1),
         "turnover": turnover.sum(axis=1),
     }, index=P.index)
+
+
+# ---------------------------------------------------------------------------
+# Wave 30-C opt-in mesh hooks (100% backwards-compatible, strictly causal)
+# ---------------------------------------------------------------------------
+
+_VALID_MESH_ACTION_MODES = frozenset({"NORMAL", "REDUCE_ONLY", "HALT", "FLATTEN"})
+
+
+def estimate_ledoit_wolf_covariance(
+    returns_matrix: np.ndarray,
+    *,
+    min_obs: int = 8,
+    ridge_floor: float = 1e-12,
+) -> Dict[str, object]:
+    """Deterministic causal Ledoit-Wolf shrinkage covariance toward scaled identity.
+
+    Computes Sigma_LW = (1 - delta) * S + delta * mu * I where S is the centered
+    sample covariance (1/T sum x_t x_t^T), mu = trace(S) / p, and delta in [0, 1]
+    is the analytical Ledoit-Wolf (2004) optimal shrinkage intensity. Zero RNG,
+    zero future peek, fail-closed on non-finite inputs.
+    """
+    arr = np.asarray(returns_matrix, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"returns_matrix must be 2D, got {arr.ndim}D")
+    t_obs, n_assets = arr.shape
+    if t_obs < int(min_obs) or n_assets < 2:
+        raise ValueError(f"Ledoit-Wolf requires T >= {min_obs} and N >= 2, got ({t_obs}, {n_assets})")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("returns_matrix contains non-finite values")
+    if not (math.isfinite(ridge_floor) and ridge_floor > 0.0):
+        raise ValueError("ridge_floor must be finite and > 0")
+
+    centered = arr - np.mean(arr, axis=0, keepdims=True)
+    sample_cov = (centered.T @ centered) / float(t_obs)
+    sample_cov = 0.5 * (sample_cov + sample_cov.T)
+
+    mu = float(np.trace(sample_cov)) / float(n_assets)
+    if not math.isfinite(mu) or mu <= ridge_floor:
+        shrunk = np.eye(n_assets, dtype=np.float64) * ridge_floor
+        return {
+            "sample_cov": sample_cov,
+            "shrunk_cov": shrunk,
+            "shrinkage_intensity": 1.0,
+            "target_mu": float(max(mu, 0.0)),
+            "condition_number_before": 1.0,
+            "condition_number_after": 1.0,
+            "effective_rank": float(n_assets),
+        }
+
+    target = mu * np.eye(n_assets, dtype=np.float64)
+    diff = sample_cov - target
+    delta_sq = float(np.sum(diff * diff)) / float(n_assets)
+
+    # Analytical Ledoit-Wolf (2004) beta_hat^2 = min(delta^2, mean_t ||x_t x_t^T - S||_F^2 / (T * N))
+    row_norm2 = np.sum(centered * centered, axis=1)
+    # ||x_t x_t^T - S||_F^2 = ||x_t||^4 - 2 x_t^T S x_t + ||S||_F^2
+    s_frob2 = float(np.sum(sample_cov * sample_cov))
+    quad = np.einsum("ti,ij,tj->t", centered, sample_cov, centered)
+    per_bar_sq = row_norm2 * row_norm2 - 2.0 * quad + s_frob2
+    beta_sq_raw = float(np.mean(np.maximum(per_bar_sq, 0.0))) / float(t_obs * n_assets)
+
+    if delta_sq <= 1e-30:
+        shrinkage = 1.0
+    else:
+        shrinkage = float(min(1.0, max(0.0, beta_sq_raw / delta_sq)))
+
+    shrunk = (1.0 - shrinkage) * sample_cov + shrinkage * target
+    shrunk = 0.5 * (shrunk + shrunk.T)
+
+    eig_before = np.sort(np.maximum(np.linalg.eigvalsh(sample_cov), 0.0))[::-1]
+    eig_after = np.sort(np.maximum(np.linalg.eigvalsh(shrunk), 0.0))[::-1]
+    cond_before = float(eig_before[0] / max(float(eig_before[-1]), ridge_floor))
+    cond_after = float(eig_after[0] / max(float(eig_after[-1]), ridge_floor))
+
+    total_eig = float(np.sum(eig_after))
+    if total_eig > ridge_floor:
+        p_eig = eig_after / total_eig
+        p_pos = p_eig[p_eig > 1e-18]
+        eff_rank = float(math.exp(-float(np.sum(p_pos * np.log(p_pos)))))
+    else:
+        eff_rank = 0.0
+
+    return {
+        "sample_cov": sample_cov,
+        "shrunk_cov": shrunk,
+        "shrinkage_intensity": shrinkage,
+        "target_mu": mu,
+        "condition_number_before": min(cond_before, 1e12),
+        "condition_number_after": min(cond_after, 1e12),
+        "effective_rank": eff_rank,
+    }
+
+
+def extract_orthogonal_factor_signals(
+    returns_df: pd.DataFrame,
+    *,
+    f1: str = "BTC",
+    f2: str = "ETH",
+    beta_window: int = 60,
+    beta_min_periods: int = 20,
+    mom_window: int = 28,
+    vol_window: int = 30,
+    w_mom: float = 0.50,
+    ridge: float = 1e-6,
+    ledoit_wolf_shrinkage: bool = True,
+) -> Dict[str, object]:
+    """Opt-in Wave 30-C hook: strictly causal 2-factor residuals + Ledoit-Wolf shrinkage diagnostics.
+
+    Evaluates ONLY closed-bar history present in `returns_df` up to its final row (zero lookahead).
+    Returns latest-bar cross-sectional residual momentum (`rmom_scores`), idiosyncratic low-vol
+    (`ilv_scores`), composite orthogonal score (`composite_scores`), and Ledoit-Wolf shrinkage stats.
+    """
+    if not isinstance(returns_df, pd.DataFrame):
+        raise TypeError("returns_df must be a pandas DataFrame")
+    if len(returns_df) > 1 and not returns_df.index.is_monotonic_increasing:
+        raise ValueError("returns_df index must be monotonic increasing for strict causality")
+    if returns_df.shape[0] < 8 or returns_df.shape[1] < 2:
+        raise ValueError("returns_df requires at least 8 bars and 2 assets")
+
+    vals = returns_df.to_numpy(dtype=np.float64)
+    if not np.all(np.isfinite(vals)):
+        raise ValueError("returns_df contains non-finite return values")
+
+    eff_beta_min = min(int(beta_min_periods), max(4, len(returns_df) - 1))
+    eff_beta_win = min(int(beta_window), len(returns_df))
+    eff_mom_win = min(int(mom_window), max(4, len(returns_df) - eff_beta_min))
+    eff_vol_win = min(int(vol_window), max(4, len(returns_df) - eff_beta_min))
+    min_stat_p = min(4, eff_mom_win, eff_vol_win)
+
+    resid = causal_two_factor_residuals(
+        returns_df,
+        f1=f1,
+        f2=f2,
+        window=eff_beta_win,
+        min_periods=eff_beta_min,
+        ridge=ridge,
+    )
+    rmom_sum = resid.rolling(eff_mom_win, min_periods=min_stat_p).sum()
+    rmom_sd = resid.rolling(eff_mom_win, min_periods=min_stat_p).std() * math.sqrt(eff_mom_win) + 1e-6
+    rmom_df = rmom_sum / rmom_sd
+
+    rvol_df = resid.rolling(eff_vol_win, min_periods=min_stat_p).std()
+    ilv_df = -np.log(rvol_df.where(rvol_df > 0.0) + 1e-6)
+
+    last_idx = returns_df.index[-1]
+    z_m = _cs_zscore(rmom_df.loc[last_idx])
+    z_v = _cs_zscore(ilv_df.loc[last_idx])
+    comp = w_mom * z_m.fillna(0.0) + (1.0 - w_mom) * z_v.fillna(0.0)
+
+    assets = [str(c) for c in returns_df.columns]
+    rmom_scores = {a: (0.0 if not math.isfinite(float(z_m[a])) else float(z_m[a])) for a in assets}
+    ilv_scores = {a: (0.0 if not math.isfinite(float(z_v[a])) else float(z_v[a])) for a in assets}
+    composite_scores = {a: (0.0 if not math.isfinite(float(comp[a])) else float(comp[a])) for a in assets}
+
+    lw_window = vals[-eff_beta_win:]
+    if ledoit_wolf_shrinkage:
+        lw = estimate_ledoit_wolf_covariance(lw_window, min_obs=min(8, len(lw_window)))
+    else:
+        centered = lw_window - np.mean(lw_window, axis=0, keepdims=True)
+        scov = (centered.T @ centered) / float(len(lw_window))
+        eig = np.sort(np.maximum(np.linalg.eigvalsh(scov), 0.0))[::-1]
+        cond = float(eig[0] / max(float(eig[-1]), 1e-12))
+        tot = float(np.sum(eig))
+        p_e = eig / tot if tot > 1e-12 else np.zeros_like(eig)
+        p_pos = p_e[p_e > 1e-18]
+        lw = {
+            "shrinkage_intensity": 0.0,
+            "condition_number_before": min(cond, 1e12),
+            "condition_number_after": min(cond, 1e12),
+            "effective_rank": float(math.exp(-float(np.sum(p_pos * np.log(p_pos))))) if len(p_pos) else 0.0,
+        }
+
+    return {
+        "assets": assets,
+        "causal_bars_used": int(len(returns_df)),
+        "factor_cols_present": [c for c in (f1, f2) if c in returns_df.columns],
+        "rmom_scores": rmom_scores,
+        "ilv_scores": ilv_scores,
+        "composite_scores": composite_scores,
+        "ledoit_wolf_enabled": bool(ledoit_wolf_shrinkage),
+        "shrinkage_intensity": float(lw["shrinkage_intensity"]),
+        "condition_number_before": float(lw["condition_number_before"]),
+        "condition_number_after": float(lw["condition_number_after"]),
+        "effective_rank": float(lw["effective_rank"]),
+    }
+
+
+def condition_orthogonal_weights_with_mesh(
+    weights_df: pd.DataFrame,
+    *,
+    regime_scale: float = 1.0,
+    meta_size_series: pd.Series | None = None,
+    current_weights: pd.DataFrame | None = None,
+    action_mode: str = "NORMAL",
+    max_coin: float = 0.05,
+) -> pd.DataFrame:
+    """Opt-in Wave 30-C weight conditioner preserving caps and reduce-only/HALT/FLATTEN immunity."""
+    if action_mode not in _VALID_MESH_ACTION_MODES:
+        raise ValueError(f"Unsupported action_mode: {action_mode!r}")
+    if isinstance(regime_scale, bool) or not math.isfinite(float(regime_scale)) or float(regime_scale) < 0.0:
+        raise ValueError("regime_scale must be finite and >= 0")
+    if isinstance(max_coin, bool) or not math.isfinite(float(max_coin)) or float(max_coin) <= 0.0:
+        raise ValueError("max_coin must be finite and > 0")
+    if len(weights_df) > 1 and not weights_df.index.is_monotonic_increasing:
+        raise ValueError("weights_df index must be monotonic increasing")
+    if weights_df.empty:
+        return weights_df.copy()
+
+    if action_mode == "FLATTEN":
+        return pd.DataFrame(0.0, index=weights_df.index, columns=weights_df.columns, dtype=float)
+
+    n = len(weights_df)
+    if meta_size_series is not None:
+        ms = meta_size_series.reindex(weights_df.index).ffill().fillna(0.0).to_numpy(dtype=float)
+        if not np.all(np.isfinite(ms)):
+            raise ValueError("meta_size_series contains non-finite values")
+        ms = np.clip(ms, 0.0, 1.0)
+    else:
+        ms = np.ones(n, dtype=float)
+
+    eff_scale = np.clip(float(regime_scale) * ms, 0.0, 1.0)
+    w_arr = weights_df.fillna(0.0).to_numpy(dtype=float) * eff_scale[:, None]
+    w_arr = np.clip(w_arr, -float(max_coin), float(max_coin))
+
+    if action_mode in ("REDUCE_ONLY", "HALT"):
+        if current_weights is None:
+            w_arr = np.zeros_like(w_arr)
+        else:
+            cur = current_weights.reindex(index=weights_df.index, columns=weights_df.columns).fillna(0.0).to_numpy(dtype=float)
+            same_sign_reducing = (np.sign(w_arr) == np.sign(cur)) & (np.abs(w_arr) <= np.abs(cur))
+            if action_mode == "HALT":
+                # Risk reductions toward 0 are always permitted; block any new risk.
+                w_arr = np.where((w_arr == 0.0) | same_sign_reducing, w_arr, 0.0)
+            else:
+                w_arr = np.where((w_arr == 0.0) | same_sign_reducing, w_arr, cur)
+
+    return pd.DataFrame(w_arr, index=weights_df.index, columns=weights_df.columns, dtype=float)
