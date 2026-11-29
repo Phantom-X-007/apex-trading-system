@@ -11,23 +11,27 @@ taker + slippage on every rebalance. A rebalance is skipped when the change is u
 Operator control (apex.live.control): pause = no trades; disable_symbol = that coin to zero;
 disable_strategy = that sleeve out of the book; size_multiplier and the circuit level scale the whole book;
 flatten_all / kill = go flat (kill also stops the loop). Live order routing is not wired: paper only.
+APEX_CRYPTO_BOOK_CARRY_RANK_SOURCE=binance opts into the Binance settlement cache. Set
+APEX_CRYPTO_BOOK_BINANCE_FUNDING_DIR to override the collector's default cache directory.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from decimal import Context, Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, Optional, Tuple
+from typing import Dict, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 from ..data.funding import _get
-from ..edges import COINS, EDGES, fresh_coins, hourly_vol, run_edge
+from ..edges import COINS, EDGES, _norm, fresh_coins, hourly_vol, run_edge
 from ..fsutil import write_parquet
 from .control import Control
 from .runner import Journal
@@ -37,6 +41,9 @@ MAX_MID_JUMP = 0.20          # a mid more than 20 % away from the last closed ba
 MAX_BAR_AGE_H = 3.0          # newest closed bar older than this -> data stale, no trades this cycle
 MIN_COVERAGE = 0.8           # fewer than 80 % of coins priced -> no trades this cycle
 BACKUPS_KEPT = 30
+BINANCE_FUNDING_DIR = "data/live_multi_venue/binance/funding"
+BINANCE_MAX_FUNDING_AGE = pd.Timedelta(hours=8, minutes=1)  # 8h settlement cadence plus timestamp jitter
+BINANCE_MAX_ABS_FUNDING_RATE = Decimal("0.20")  # per 8h settlement plausibility bound
 
 
 def sanitize_mids(mids: Dict[str, float], last_close: pd.Series) -> Tuple[Dict[str, float], Dict[str, str]]:
@@ -155,29 +162,132 @@ class HyperliquidFeed:
         return P, V, F
 
 
+def _normalize_carry_rank_source(source) -> str:
+    return source.strip().lower() if isinstance(source, str) else ""
+
+
+def _funding_rate(value) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except DecimalException:
+        return Decimal("NaN")
+
+
+def _binance_carry(P, hvol, funding: Mapping[str, pd.Series] | None, as_of) -> Tuple[pd.DataFrame, bool]:
+    """Weekly carry rank from seven days of settled Binance funding. Size with the book's existing risk model."""
+    flat = pd.DataFrame(0.0, index=P.index, columns=P.columns)
+    if not len(P) or not isinstance(funding, Mapping) or not funding or len(P.columns) < 6:
+        return flat, False
+    utc = pd.to_datetime(P.index, utc=True)
+    monday = np.flatnonzero((utc.dayofweek == 0) & (utc.hour == 0))
+    if not len(monday):
+        return flat, False
+    sides = flat.iloc[monday].copy()
+    signals = {i: {} for i in monday}
+    closes = utc + pd.Timedelta(hours=1)
+    checks = closes if as_of is None else closes.append(pd.DatetimeIndex([pd.to_datetime(as_of, utc=True)]))
+    available = np.ones(len(checks), dtype=bool)
+    for coin in P.columns:
+        history = funding.get(coin)
+        if (not isinstance(history, pd.Series) or history.empty
+                or not isinstance(history.index, pd.DatetimeIndex) or history.index.hasnans):
+            return flat, False
+        history = history.sort_index()
+        stamps = pd.to_datetime(history.index, utc=True)
+        rates = [_funding_rate(value) for value in history]
+        starts = stamps.searchsorted(checks - pd.Timedelta(days=7), side="right")
+        ends = stamps.searchsorted(checks, side="right")
+        invalid = stamps.duplicated(keep=False) | np.array([
+            (not rate.is_finite()) or rate.copy_abs() > BINANCE_MAX_ABS_FUNDING_RATE
+            for rate in rates
+        ])
+        bad = np.r_[0, invalid.cumsum()]  # Prefix counts make each trailing window check constant-time.
+        gaps = np.r_[False, (stamps[1:] - stamps[:-1]) > BINANCE_MAX_FUNDING_AGE]
+        missing = np.r_[0, gaps.cumsum()]
+        fresh = ((ends > starts) & (checks - stamps.take(np.maximum(ends - 1, 0)) <= BINANCE_MAX_FUNDING_AGE)
+                 & (bad[ends] == bad[starts]) & (missing[ends] == missing[np.minimum(starts + 1, ends)]))
+        available &= fresh
+        days = stamps.round("h").normalize()
+        for i in monday:
+            lo, hi = starts[i], ends[i]
+            vol = hvol[coin].iat[i]
+            if fresh[i] and days[lo:hi].nunique() >= 5 and np.isfinite(vol) and vol > 0 and pd.notna(P[coin].iat[i]):
+                try:
+                    with localcontext(Context(prec=50)) as ctx:
+                        ctx.traps[Inexact] = True
+                        signals[i][coin] = sum(rates[lo:hi], Decimal(0))
+                except DecimalException:
+                    available[i] = False
+
+    rebalance_ok = False
+    for i, score in signals.items():
+        if available[i] and len(score) >= 6:
+            groups: Dict[Decimal, list[str]] = {}
+            for coin, total in score.items():
+                groups.setdefault(total, []).append(coin)
+            m = len(score)
+            gt = 0
+            for total in sorted(groups, reverse=True):
+                coins = groups[total]
+                twice_rank = 2 * gt + len(coins) + 1
+                if 3 * twice_rank <= 2 * m:
+                    sides.loc[P.index[i], coins] = -1.0
+                elif 3 * twice_rank > 4 * m:
+                    sides.loc[P.index[i], coins] = 1.0
+                gt += len(coins)
+            if i == monday[-1]:
+                rebalance_ok = True
+    available[len(P) - 1] &= available[-1]
+    usable = pd.Series(available[:len(P)], index=P.index)
+    risk_at_rebalance = hvol.iloc[monday]
+    weekly = _norm(sides.div(risk_at_rebalance), risk_at_rebalance).fillna(0.0)
+    ready = bool(rebalance_ok and available[len(P) - 1])
+    return weekly.reindex(P.index).ffill().fillna(0.0).where(usable, 0.0, axis=0), ready
+
+
 def target_weights(P, V, F, target_vol: float = 0.10, max_gross: float = 3.0, sleeves=SLEEVES,
-                   cost_bp: float = HL_TAKER_BP + SLIP_BP) -> Tuple[pd.Series, dict]:
-    """Coin weights (notional / equity) for the next hour, and diagnostics."""
+                   cost_bp: float = HL_TAKER_BP + SLIP_BP, *, carry_rank_source: str = "hl",
+                   binance_funding: Mapping[str, pd.Series] | None = None, as_of=None) -> Tuple[pd.Series, dict]:
+    """Coin weights for the next hour. Binance input maps coins to rates indexed by UTC settlement time."""
     h = hourly_vol(P)
     W, R = {}, {}
+    source = _normalize_carry_rank_source(carry_rank_source)
+    carry_status = "disabled" if "xs_carry" not in sleeves else "ready"
     for name in sleeves:
-        W[name] = EDGES[name](P, V, F, h).reindex_like(P).fillna(0.0).where(P.notna(), 0.0).iloc[-1]
-        d = run_edge(name, P, V, F, h, cost_bp=cost_bp)["daily"]
+        if name == "xs_carry" and source != "hl":
+            if source == "binance":
+                carry, ready = _binance_carry(P, h, binance_funding, as_of)
+            else:
+                carry, ready = None, False
+            if carry is None or not ready:
+                carry_status = "unavailable"
+                continue
+            w = carry
+        else:
+            w = EDGES[name](P, V, F, h)
+        W[name] = w.reindex_like(P).fillna(0.0).where(P.notna(), 0.0).iloc[-1]
+        # Binance supplies the rank only. Hyperliquid's funding still settles simulated holdings.
+        d = run_edge(name, P, V, F, h, fn=lambda *_: w, cost_bp=cost_bp)["daily"]
         R[name] = d.iloc[:-1]                                # drop the unfinished UTC day
     R = pd.DataFrame(R)
     sv = R.rolling(90, min_periods=30).std().iloc[-1] if len(R) else pd.Series(dtype=float)
     inv = (1.0 / sv.replace(0, np.nan)).dropna()
-    sw = inv / inv.sum() if len(inv) else pd.Series(1.0 / len(sleeves), index=list(sleeves))
+    sw = pd.Series(dtype=float)
+    if len(inv):
+        sw = inv / inv.sum()
+    elif W:
+        sw = pd.Series(1.0 / len(W), index=list(W))
     book = (R[sw.index] * sw).sum(axis=1)
     rv = book.rolling(90, min_periods=30).std().iloc[-1] * math.sqrt(365) if len(book) else float("nan")
     lev = float(min(target_vol / rv, 25.0)) if rv and np.isfinite(rv) and rv > 0 else 1.0
-    w = sum(sw[k] * W[k] for k in sw.index) * lev
+    w = sum((sw[k] * W[k] for k in sw.index), start=pd.Series(0.0, index=P.columns)) * lev
     gross = float(w.abs().sum())
     if gross > max_gross:
         w *= max_gross / gross
     diag = {"sleeve_w": sw.round(4).to_dict(), "book_vol_unlevered": None if not np.isfinite(rv) else round(rv, 5),
             "lev": round(lev, 3), "gross": round(float(w.abs().sum()), 3), "net": round(float(w.sum()), 3),
-            "last_bar": str(P.index[-1]), "sleeve_days": int(len(R))}
+            "last_bar": str(P.index[-1]), "sleeve_days": int(len(R)),
+            "carry_rank_source": source, "carry_rank_status": carry_status}
     return w.fillna(0.0), diag
 
 
@@ -273,6 +383,8 @@ class CryptoBookRunner:
     def __init__(self, feed: HyperliquidFeed, book: PaperBook, target_vol: float = 0.10, max_gross: float = 3.0):
         self.feed, self.book = feed, book
         self.target_vol, self.max_gross = target_vol, max_gross
+        self.carry_rank_source = _normalize_carry_rank_source(os.getenv("APEX_CRYPTO_BOOK_CARRY_RANK_SOURCE", "hl"))
+        self.binance_funding_dir = Path(os.getenv("APEX_CRYPTO_BOOK_BINANCE_FUNDING_DIR", BINANCE_FUNDING_DIR))
         self.journal = Journal(book.dir / "journal.jsonl")
         self.control = Control(book.dir / "control", SimpleNamespace())
         self.flat_reason: Optional[str] = None
@@ -336,7 +448,17 @@ class CryptoBookRunner:
                 self.flat_reason = "circuit_level_5"
         cs = self.control.state
         sleeves = [k for k in SLEEVES if k not in cs.disabled_strategies]
-        w, diag = target_weights(P, V, F, self.target_vol, self.max_gross, sleeves) if sleeves else (pd.Series(dtype=float), {})
+        binance_funding = {}
+        if self.carry_rank_source == "binance" and "xs_carry" in sleeves:
+            binance_funding = {c: frame["fundingRate"] for c in P.columns
+                               if (frame := read_parquet_safe(self.binance_funding_dir / f"{c}USDT.parquet", warnings))
+                               is not None and "fundingRate" in frame}
+        if sleeves:
+            w, diag = target_weights(P, V, F, self.target_vol, self.max_gross, sleeves,
+                                     carry_rank_source=self.carry_rank_source, binance_funding=binance_funding, as_of=now_ts)
+        else:
+            w = pd.Series(dtype=float)
+            diag = {"carry_rank_source": self.carry_rank_source, "carry_rank_status": "disabled"}
         for c in cs.disabled_symbols:
             if c in w.index:
                 w[c] = 0.0
