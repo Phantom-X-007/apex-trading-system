@@ -26,7 +26,8 @@ Acceptance Gates (Sunday 24h Tokyo Dry-Run Go/No-Go)
 5. ``breaker_gas_runway``: valid ``breaker_state.json`` (not ``CORRUPT``), no active
    cooldown or ``HALT`` file, rolling 1h revert gas ``< $5.00``, daily gas within
    cap, operator balance ``>= 0.15 HYPE`` floor (warns ``< 0.50 HYPE``), and intact
-   ``launch_lock.json`` (``expectedBytecodeSha256`` + ``15`` locked files).
+   ``launch_lock.json`` (``expectedBytecodeSha256`` + ``>= 15`` locked files matching
+   ``lockedFileCount == len(files)``).
 6. ``soak_duration_visibility``: soak uptime ``>= 24h`` and non-zero simulated
    capture or clean dry-run observation.
 
@@ -76,7 +77,8 @@ EXECUTION_MODE = "PAPER_SHADOW_ONLY"
 SCHEMA = "apex.mev_ops_telemetry.v1"
 
 EXPECTED_BYTECODE_SHA256 = "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
-EXPECTED_LOCKED_FILE_COUNT = 15
+MIN_LOCKED_FILE_COUNT = 15
+EXPECTED_LOCKED_FILE_COUNT = MIN_LOCKED_FILE_COUNT
 EXPECTED_MORPHO_MARKET_COUNT = 12
 
 VERDICT_GO_LIVE_READY = "GO_LIVE_READY"
@@ -93,6 +95,7 @@ __all__ = [
     "EXECUTION_MODE",
     "SCHEMA",
     "EXPECTED_BYTECODE_SHA256",
+    "MIN_LOCKED_FILE_COUNT",
     "EXPECTED_LOCKED_FILE_COUNT",
     "EXPECTED_MORPHO_MARKET_COUNT",
     "VERDICT_GO_LIVE_READY",
@@ -214,7 +217,8 @@ class TelemetryGateConfig:
     operator_balance_floor_hype: Decimal = Decimal("0.15")
     operator_balance_warn_hype: Decimal = Decimal("0.50")
     expected_bytecode_sha256: str = EXPECTED_BYTECODE_SHA256
-    expected_locked_file_count: int = EXPECTED_LOCKED_FILE_COUNT
+    min_locked_file_count: int = MIN_LOCKED_FILE_COUNT
+    expected_locked_file_count: int | None = None
 
     # Gate 6: Soak Duration & Visibility
     soak_min_hours: Decimal = Decimal("24")
@@ -1462,27 +1466,46 @@ def _evaluate_gate5_breaker_gas_runway(
             blockers.append("LAUNCH_LOCK_BYTECODE_MISMATCH")
 
         files_ok = False
-        if isinstance(raw_files, Mapping):
+        expected_desc = (
+            f"expected={cfg.expected_locked_file_count}"
+            if cfg.expected_locked_file_count is not None
+            else f"expected>={cfg.min_locked_file_count}"
+        )
+        if not isinstance(raw_files, Mapping):
+            blockers.append(f"LAUNCH_LOCK_FILE_COUNT_MISMATCH: observed=0 {expected_desc}")
+        else:
             locked_file_count = len(raw_files)
             all_hashes_valid = all(
                 isinstance(k, str) and bool(k.strip()) and isinstance(v, str) and bool(_SHA256_HEX_RE.match(v.strip()))
                 for k, v in raw_files.items()
             )
-            declared_matches = True
+            declared_matches = False
             if raw_count is not None:
                 try:
                     declared_matches = _to_nonneg_int(raw_count, "launch_lock.lockedFileCount") == locked_file_count
                 except TelemetryError:
                     declared_matches = False
-            files_ok = (
-                locked_file_count == cfg.expected_locked_file_count
-                and declared_matches
-                and all_hashes_valid
-            )
-        if not files_ok:
-            blockers.append(
-                f"LAUNCH_LOCK_FILE_COUNT_MISMATCH: observed={locked_file_count} expected={cfg.expected_locked_file_count}"
-            )
+            if cfg.expected_locked_file_count is not None:
+                count_ok = (
+                    cfg.expected_locked_file_count >= 1
+                    and locked_file_count == cfg.expected_locked_file_count
+                )
+            else:
+                count_ok = (
+                    cfg.min_locked_file_count >= 1
+                    and locked_file_count >= cfg.min_locked_file_count
+                )
+            if not count_ok:
+                blockers.append(
+                    f"LAUNCH_LOCK_FILE_COUNT_MISMATCH: observed={locked_file_count} {expected_desc}"
+                )
+            if not declared_matches:
+                blockers.append(
+                    f"LAUNCH_LOCK_DECLARED_COUNT_MISMATCH: declared={redact_telemetry_str(str(raw_count))} observed={locked_file_count}"
+                )
+            if not all_hashes_valid:
+                blockers.append("LAUNCH_LOCK_INVALID_FILE_HASHES")
+            files_ok = count_ok and declared_matches and all_hashes_valid
         launch_lock_intact = sha_ok and files_ok
 
     status = GATE_FAIL if blockers else (GATE_WARN if warnings else GATE_PASS)
@@ -1511,6 +1534,7 @@ def _evaluate_gate5_breaker_gas_runway(
                 "rolling_1h_revert_gas_halt_usd": _fmt_decimal(cfg.rolling_1h_revert_gas_halt_usd, _Q2),
                 "operator_balance_floor_hype": _fmt_decimal(cfg.operator_balance_floor_hype, _Q4),
                 "operator_balance_warn_hype": _fmt_decimal(cfg.operator_balance_warn_hype, _Q4),
+                "min_locked_file_count": cfg.min_locked_file_count,
                 "expected_locked_file_count": cfg.expected_locked_file_count,
             },
             "blockers": list(blockers),

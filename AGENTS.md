@@ -1,5 +1,9 @@
 # APEX agent instructions
 
+## Master Strategy & Build Tracks (`docs/APEX_MASTER_STRATEGY.md`)
+
+- **Strategy & operating stance:** Read `docs/APEX_MASTER_STRATEGY.md` for the **Operating Stance** (build legal/clean edges, push one level further, never water down strategies, keep Hard Lines 1–5 intact), **Desk Map** (§9), **Section 14C full-app sweep**, and parallel **Build Tracks A–F** (§15), alongside the live post-Nov-21 delta in `docs/SWEEP_14C_LIVE_DELTA_2026-11-29.md`. All Two-Lane boundaries, protected-file locks, and owner-approval rules below remain binding without exception.
+
 ## Live money-path map (16 core files — Lane B)
 
 Only **16 core files** sit on the live/testnet money, execution, risk, and ledger path:
