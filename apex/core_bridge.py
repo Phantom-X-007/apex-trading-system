@@ -1733,8 +1733,8 @@ def _mc_deepbook_run(amount: int, pool) -> tuple:
             last_price = price
             break
     book_exhausted = (not stopped_on_partial) and remaining > 0
-    if not book_exhausted and base_filled_total < min_size:
-        raise ValueError("below min_size: order cannot fill DeepBook V3 minimum base size")
+    if base_filled_total < min_size and (not book_exhausted or not sell_base):
+        raise ValueError("DeepBook fill below min_size")
     return used, fee, out, levels_used, last_price, book_exhausted
 
 

@@ -616,6 +616,12 @@ def test_sui_deepbook_clob_lot_size_min_size_ordering_and_exhaustion(engine):
     assert (q_ml["amount_in_used"], q_ml["amount_out"], q_ml["levels_used"], q_ml["exhausted"]) == (20, 10, 1, False)
     with pytest.raises(ValueError, match="min_size"):
         clob(25, levels=((2 * Q64, 10), (4 * Q64, 10)), sell_base=False, taker_fee_ppm=0, lot_size=10, min_size=20)
+    # Buy side (sell_base=False) exhausting a thin book below min_size fails closed (DeepBook V3 pool.move::swap_exact_quantity)
+    with pytest.raises(ValueError, match="min_size"):
+        CB.fast_sui_deepbook_clob_quote(10**15, ((1 << 64, 3_000),), False, 0, lot_size=1_000, min_size=100_000)
+    # Sell side (sell_base=True) exhausting a thin book when order met min_size still succeeds as exhausted partial fill
+    q_ex_sell = CB.fast_sui_deepbook_clob_quote(200_000, ((1 << 64, 3_000),), True, 0, lot_size=1_000, min_size=100_000)
+    assert (q_ex_sell["amount_in_used"], q_ex_sell["fee"], q_ex_sell["amount_out"], q_ex_sell["exhausted"]) == (3_000, 0, 3_000, True)
 
     # Fee rounded up (1000 ppm) + book exhaustion
     q_part = clob(100, levels=((Q64, 100),), sell_base=True, taker_fee_ppm=1_000)

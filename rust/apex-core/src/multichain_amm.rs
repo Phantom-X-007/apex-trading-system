@@ -1362,7 +1362,7 @@ fn deepbook_run(p: &DeepBookClobPool, amount_in: u128) -> Result<DeepBookQuote, 
         }
     }
     let book_exhausted = !stopped_on_partial && remaining > 0;
-    if !book_exhausted && base_filled_total < p.min_size {
+    if base_filled_total < p.min_size && (!book_exhausted || !p.sell_base) {
         return Err(AmmError::BelowMinSize);
     }
     Ok(DeepBookQuote {
@@ -2133,6 +2133,14 @@ mod tests {
         assert_eq!((qa.amount_in_used, qa.amount_out, qa.levels_used, qa.exhausted), (100, 50, 1, false));
         // Quote too small to buy min_size (35 quote @ price 2 -> raw 17 -> floors to 10 < 20) fails closed!
         assert_eq!(sui_deepbook_clob_quote(&clob(&[(2 * Q64, 100)], false, 0, 10, 20), 35), Err(AmmError::BelowMinSize));
+        // Buy side (sell_base=false) exhausting a thin book below min_size MUST fail closed (DeepBook V3 pool.move::swap_exact_quantity)
+        assert_eq!(
+            sui_deepbook_clob_quote(&clob(&[(Q64, 3_000)], false, 0, 1_000, 100_000), 1_000_000_000_000_000),
+            Err(AmmError::BelowMinSize)
+        );
+        // Sell side (sell_base=true) exhausting a thin book when order met min_size still succeeds as exhausted partial fill
+        let q_ex_sell = sui_deepbook_clob_quote(&clob(&[(Q64, 3_000)], true, 0, 1_000, 100_000), 200_000).unwrap();
+        assert_eq!((q_ex_sell.amount_in_used, q_ex_sell.fee, q_ex_sell.amount_out, q_ex_sell.exhausted), (3_000, 0, 3_000, true));
         // Level qty not multiple of lot_size refused
         assert!(matches!(sui_deepbook_clob_quote(&clob(&[(Q64, 15)], true, 0, 10, 10), 20), Err(AmmError::Invalid(_))));
         // Exhaust book: sell 200 base into 100 @ 1.0 with 1000 ppm -> max_fee = 1, used = 101, out = 100, exhausted = true
