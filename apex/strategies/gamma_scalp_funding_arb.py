@@ -41,6 +41,22 @@ DAYS_PER_YEAR: float = 365.0
 HOURS_PER_YEAR: float = 365.0 * 24.0
 BP_PER_UNIT: float = 10_000.0
 
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+
+# Wave 29-B R2 Box-Rate Stress & Long-Wing Tail-Hedge Overlay Constants
+BOX_STRESS_ELEVATED_BP: float = 60.0
+BOX_STRESS_CUT_BP: float = 100.0
+BOX_STRESS_CRISIS_BP: float = 130.0
+BOX_STRESS_NORMAL_SCALE: float = 1.00
+BOX_STRESS_ELEVATED_SCALE: float = 0.75
+BOX_STRESS_CUT_SCALE: float = 0.50
+BOX_STRESS_CRISIS_SCALE: float = 0.25
+WING_MONETIZE_ABS_DELTA: float = 0.45
+RISK_REDUCTION_INTENTS: frozenset[str] = frozenset({"REDUCE_ONLY", "HALT", "FLATTEN"})
+
 _SQRT_2: float = math.sqrt(2.0)
 _INV_SQRT_2PI: float = 1.0 / math.sqrt(2.0 * math.pi)
 _EXPIRY_EPS: float = 1.0e-12
@@ -1756,3 +1772,451 @@ def simulate_gamma_scalp_stream_causal(
             "steps": steps,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 29-B Opt-In Cross-Fusion: Long-Wing Tail-Hedge Overlay +
+#    R2 Box-Rate Stress Leverage Scaling (>=100bp stress cut, >=130bp crisis)
+# ---------------------------------------------------------------------------
+
+
+def _assert_paper_shadow_only(*, live: bool = False) -> None:
+    if live is not False:
+        raise PermissionError(
+            "Fail-closed: gamma_scalp_funding_arb is strictly PAPER_SHADOW_ONLY "
+            "(LIVE_ORDER_CAPABLE=False); live=True is unconditionally prohibited."
+        )
+
+
+def _coerce_finite_real(value: Any, name: str) -> float:
+    """Validate finite int/float/Decimal/str without adding non-whitelisted imports."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    if hasattr(value, "is_finite") and callable(value.is_finite):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite (NaN/Inf rejected), got {value!r}")
+        out = float(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty string")
+        try:
+            out = float(s)
+        except ValueError as exc:
+            raise ValueError(f"{name} is not a valid real number: {value!r}") from exc
+    elif isinstance(value, (int, float, np.integer, np.floating)):
+        out = float(value)
+    else:
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return 0.0 if abs(out) < 1.0e-18 else out
+
+
+def _classify_box_stress_regime(
+    box_spread_over_tbill_bp: Any,
+    *,
+    telemetry_ts_ms: int | None = None,
+    now_ms: int | None = None,
+    max_age_ms: int = 3_600_000,
+) -> tuple[str, float, bool, bool, float | None, str]:
+    """Classify R2 box-spread stress regime with exact threshold boundary preservation.
+
+    When a Decimal object is passed for ``box_spread_over_tbill_bp``, threshold
+    comparisons (``>= 130``, ``>= 100``, ``>= 60``) execute directly on the Decimal
+    instance so exact boundary values never suffer float rounding drift.
+    """
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be a non-negative int, got {max_age_ms!r}")
+
+    if telemetry_ts_ms is not None or now_ms is not None:
+        if telemetry_ts_ms is None or now_ms is None:
+            return (
+                "STALE_FAIL_CLOSED",
+                BOX_STRESS_CRISIS_SCALE,
+                False,
+                True,
+                None,
+                "Incomplete box-stress telemetry clock; fail-closed defensive mode",
+            )
+        if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+            raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+        if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+            raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+        age_ms = now_ms - telemetry_ts_ms
+        if age_ms < 0:
+            return (
+                "FUTURE_TELEMETRY_FAIL_CLOSED",
+                BOX_STRESS_CRISIS_SCALE,
+                False,
+                True,
+                None,
+                "Future box-stress timestamp rejected; fail-closed defensive mode",
+            )
+        if age_ms > max_age_ms:
+            return (
+                "STALE_FAIL_CLOSED",
+                BOX_STRESS_CRISIS_SCALE,
+                False,
+                True,
+                None,
+                f"Stale box-stress telemetry ({age_ms}ms > {max_age_ms}ms); fail-closed defensive mode",
+            )
+
+    if box_spread_over_tbill_bp is None:
+        return (
+            "MISSING_FAIL_CLOSED",
+            BOX_STRESS_CUT_SCALE,
+            False,
+            True,
+            None,
+            "Missing R2 box-spread over T-bill; fail-closed 0.50x defensive lock",
+        )
+
+    box_float = _coerce_finite_real(box_spread_over_tbill_bp, "box_spread_over_tbill_bp")
+    is_exact_dec = hasattr(box_spread_over_tbill_bp, "is_finite") and callable(box_spread_over_tbill_bp.is_finite)
+    cmp_val: Any = box_spread_over_tbill_bp if is_exact_dec else box_float
+
+    if cmp_val >= 130:
+        return (
+            "CRISIS",
+            BOX_STRESS_CRISIS_SCALE,
+            False,
+            True,
+            box_float,
+            "R2 box spread >= 130 bp crisis threshold: 0.25x defensive long-wings-only mode",
+        )
+    if cmp_val >= 100:
+        return (
+            "STRESS",
+            BOX_STRESS_CUT_SCALE,
+            False,
+            True,
+            box_float,
+            "R2 box spread >= 100 bp stress threshold: 0.50x stress cut, short-vol blocked",
+        )
+    if cmp_val >= 60:
+        return (
+            "ELEVATED",
+            BOX_STRESS_ELEVATED_SCALE,
+            True,
+            False,
+            box_float,
+            "R2 box spread >= 60 bp elevated band: 0.75x wing-hedged leverage scale",
+        )
+    return (
+        "NORMAL",
+        BOX_STRESS_NORMAL_SCALE,
+        True,
+        False,
+        box_float,
+        "R2 box spread < 60 bp normal band: 1.00x wing-hedged leverage scale",
+    )
+
+
+def evaluate_wing_overlay_and_box_stress(
+    *,
+    spot: Any,
+    atm_iv: Any,
+    base_target_exposure: str,
+    base_notional_usd: Any,
+    box_spread_over_tbill_bp: Any = None,
+    iv_7d: Any = None,
+    tte_years: Any = 30.0 / DAYS_PER_YEAR,
+    wing_put_delta: Any = 0.12,
+    wing_call_delta: Any = 0.12,
+    wing_put_ratio_calm: Any = 1.25,
+    wing_put_ratio_stress: Any = 2.00,
+    wing_call_ratio: Any = 1.00,
+    wing_iv_offset: Any = 0.05,
+    rate: Any = 0.0,
+    black76: bool = True,
+    exercise_style: str = "EUROPEAN",
+    existing_long_put_abs_delta: Any = None,
+    telemetry_ts_ms: int | None = None,
+    now_ms: int | None = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> dict[str, Any]:
+    """Opt-in Wave 29-B long-wing tail-hedge overlay + R2 box-rate stress leverage scaler.
+
+    Connects `apex/strategies/vol_tail_overlay.py`, `apex/vol_premium_catbond.py`, and
+    `apex/rates/usd_rate_map.py` (R2 Box-Spread Stress Regime Gate):
+      - Enforces European-style options ONLY (rejects American early-assignment risk).
+      - Scales exposure by R2 box spread over T-bill:
+          * `< 60 bp`: `NORMAL` (`1.00x`)
+          * `[60, 100) bp`: `ELEVATED` (`0.75x`)
+          * `[100, 130) bp`: `STRESS` (`0.50x` stress cut, blocks short-VRP, long wings only)
+          * `>= 130 bp`: `CRISIS` (`0.25x` crisis defensive mode, zero short-vol, long crash puts only)
+      - Prices explicit OTM long put & call wings via Black-Scholes/Black-76 and computes
+        a strict finite defined max-loss bound (never naked short gamma).
+      - Risk reductions (`reduce_only=True` or `order_intent in {"REDUCE_ONLY", "HALT", "FLATTEN"}`)
+        are NEVER blocked.
+    """
+    _assert_paper_shadow_only(live=live)
+    if not isinstance(reduce_only, bool):
+        raise ValueError(f"reduce_only must be bool, got {reduce_only!r}")
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in RISK_REDUCTION_INTENTS)
+
+    style_norm = str(exercise_style or "").strip().upper()
+    if style_norm != "EUROPEAN":
+        raise ValueError(f"AMERICAN_OPTION_ASSIGNMENT_RISK: exercise_style={exercise_style!r} rejected; EUROPEAN only")
+
+    s = _coerce_finite_real(spot, "spot")
+    if s <= 0.0:
+        raise ValueError(f"spot must be > 0, got {s!r}")
+    iv = _coerce_finite_real(atm_iv, "atm_iv")
+    if iv <= 0.0:
+        raise ValueError(f"atm_iv must be > 0, got {iv!r}")
+    base_ntl = _coerce_finite_real(base_notional_usd, "base_notional_usd")
+    if base_ntl < 0.0:
+        raise ValueError(f"base_notional_usd must be >= 0, got {base_ntl!r}")
+    tau = _coerce_finite_real(tte_years, "tte_years")
+    if tau <= 0.0:
+        raise ValueError(f"tte_years must be > 0, got {tau!r}")
+    wp_d = _coerce_finite_real(wing_put_delta, "wing_put_delta")
+    wc_d = _coerce_finite_real(wing_call_delta, "wing_call_delta")
+    if not (0.01 <= wp_d <= 0.45) or not (0.01 <= wc_d <= 0.45):
+        raise ValueError("wing_put_delta and wing_call_delta must lie in [0.01, 0.45]")
+    wp_calm = _coerce_finite_real(wing_put_ratio_calm, "wing_put_ratio_calm")
+    wp_stress = _coerce_finite_real(wing_put_ratio_stress, "wing_put_ratio_stress")
+    wc_ratio = _coerce_finite_real(wing_call_ratio, "wing_call_ratio")
+    if wp_calm <= 0.0 or wp_stress <= 0.0 or wc_ratio <= 0.0:
+        raise ValueError("wing ratios must be strictly positive")
+    w_iv_off = _coerce_finite_real(wing_iv_offset, "wing_iv_offset")
+    r_val = _coerce_finite_real(rate, "rate")
+
+    term_backwardation = False
+    iv_slope = 0.0
+    if iv_7d is not None:
+        iv7 = _coerce_finite_real(iv_7d, "iv_7d")
+        if iv7 <= 0.0:
+            raise ValueError(f"iv_7d must be > 0, got {iv7!r}")
+        iv_slope = (iv / iv7) - 1.0
+        term_backwardation = iv_slope <= 0.0
+
+    monetize_long_put = False
+    if existing_long_put_abs_delta is not None:
+        cur_put_d = abs(_coerce_finite_real(existing_long_put_abs_delta, "existing_long_put_abs_delta"))
+        monetize_long_put = cur_put_d >= WING_MONETIZE_ABS_DELTA
+
+    regime, lev_scale, allow_short_vol, defensive_mode, box_bp_f, regime_reason = _classify_box_stress_regime(
+        box_spread_over_tbill_bp,
+        telemetry_ts_ms=telemetry_ts_ms,
+        now_ms=now_ms,
+        max_age_ms=max_age_ms,
+    )
+    if term_backwardation:
+        allow_short_vol = False
+        defensive_mode = True
+
+    base_exp = str(base_target_exposure or "FLAT").strip().upper()
+    iv_wing = max(0.05, iv + w_iv_off)
+    k_put = _strike_for_abs_delta(s, tau, iv_wing, wp_d, False, r_val, bool(black76))
+    k_call = _strike_for_abs_delta(s, tau, iv_wing, wc_d, True, r_val, bool(black76))
+    g_put = bs_greeks(spot=s, strike=k_put, tte_years=tau, iv=iv_wing, is_call=False, rate=r_val, black76=bool(black76))
+    g_call = bs_greeks(spot=s, strike=k_call, tte_years=tau, iv=iv_wing, is_call=True, rate=r_val, black76=bool(black76))
+
+    if risk_red:
+        allowed = True
+        eff_scale = 1.0
+        eff_notional = base_ntl
+        eff_exposure = f"ALLOW_{intent}"
+        short_vol_contracts = 0.0
+        long_put_contracts = 0.0
+        long_call_contracts = 0.0
+        wing_hedge_required = False
+        defined_max_loss_usd = 0.0
+        wing_tcost_usd = 0.0
+        action_reason = "RISK_REDUCTION_NEVER_BLOCKED"
+    else:
+        stale_or_future = regime in {"STALE_FAIL_CLOSED", "FUTURE_TELEMETRY_FAIL_CLOSED"}
+        eff_scale = lev_scale
+        eff_notional = base_ntl * eff_scale
+        base_contracts = eff_notional / s if s > 0.0 else 0.0
+
+        if stale_or_future:
+            allowed = False
+            eff_exposure = "DEFENSIVE_LONG_WINGS_ONLY"
+            short_vol_contracts = 0.0
+            long_put_contracts = base_contracts * wp_stress if base_contracts > 0.0 else 0.0
+            long_call_contracts = 0.0
+            wing_hedge_required = True
+            action_reason = regime_reason
+        elif base_exp == "SHORT_VRP_CAPPED" and not allow_short_vol:
+            # Stress/Crisis or IV backwardation: zero short-vol immediately, switch to long crash wings only!
+            allowed = True
+            eff_exposure = "DEFENSIVE_LONG_WINGS_ONLY"
+            short_vol_contracts = 0.0
+            long_put_contracts = base_contracts * wp_stress
+            long_call_contracts = 0.0
+            wing_hedge_required = True
+            action_reason = (
+                "CRISIS_DEFENSIVE_LONG_WINGS_ONLY"
+                if regime == "CRISIS"
+                else ("TERM_BACKWARDATION_LONG_WINGS_ONLY" if term_backwardation else "STRESS_CUT_LONG_WINGS_ONLY")
+            )
+        elif base_exp == "SHORT_VRP_CAPPED":
+            allowed = True
+            eff_exposure = "SHORT_VRP_CAPPED"
+            short_vol_contracts = base_contracts
+            long_put_contracts = base_contracts * wp_calm
+            long_call_contracts = base_contracts * wc_ratio
+            wing_hedge_required = True
+            action_reason = regime_reason
+        elif base_exp == "LONG_GAMMA":
+            allowed = True
+            eff_exposure = "LONG_GAMMA_CRISIS_SCALED" if regime == "CRISIS" else "LONG_GAMMA"
+            short_vol_contracts = 0.0
+            long_put_contracts = base_contracts * (wp_stress if defensive_mode else 1.0)
+            long_call_contracts = base_contracts * (0.0 if regime == "CRISIS" else 1.0)
+            wing_hedge_required = defensive_mode
+            action_reason = regime_reason
+        else:
+            allowed = True
+            eff_exposure = "DEFENSIVE_LONG_WINGS_ONLY" if defensive_mode and base_contracts > 0.0 else "FLAT"
+            short_vol_contracts = 0.0
+            long_put_contracts = base_contracts * wp_stress if (defensive_mode and base_contracts > 0.0) else 0.0
+            long_call_contracts = 0.0
+            wing_hedge_required = defensive_mode
+            action_reason = regime_reason
+
+        wing_legs: list[_OptionLeg] = []
+        if long_put_contracts > 0.0:
+            wing_legs.append(_OptionLeg(long_put_contracts, k_put, False, w_iv_off))
+        if long_call_contracts > 0.0:
+            wing_legs.append(_OptionLeg(long_call_contracts, k_call, True, w_iv_off))
+        wing_tcost_usd = _estimate_option_legs_tcost(wing_legs, s, iv, tau, r_val, bool(black76)) if wing_legs else 0.0
+
+        # Exact mathematical worst-case single-expiry loss bound for wing-capped short straddle/strangle
+        if short_vol_contracts > 0.0:
+            g_atm_c = bs_greeks(spot=s, strike=s, tte_years=tau, iv=iv, is_call=True, rate=r_val, black76=bool(black76))
+            g_atm_p = bs_greeks(spot=s, strike=s, tte_years=tau, iv=iv, is_call=False, rate=r_val, black76=bool(black76))
+            net_credit_usd = (
+                short_vol_contracts * (float(g_atm_c["price"]) + float(g_atm_p["price"]))
+                - long_put_contracts * float(g_put["price"])
+                - long_call_contracts * float(g_call["price"])
+            )
+            downside_width = max(0.0, s - k_put) * short_vol_contracts
+            upside_width = max(0.0, k_call - s) * short_vol_contracts
+            defined_max_loss_usd = max(0.0, max(downside_width, upside_width) - net_credit_usd) + wing_tcost_usd
+        else:
+            # Long-wings-only risk is strictly bounded by premium paid + execution cost
+            defined_max_loss_usd = (
+                long_put_contracts * float(g_put["price"])
+                + long_call_contracts * float(g_call["price"])
+                + wing_tcost_usd
+            )
+
+    return _to_json_safe(
+        {
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "exercise_style": style_norm,
+            "order_intent": intent,
+            "reduce_only": bool(risk_red),
+            "risk_reduction_bypass": bool(risk_red),
+            "allowed": bool(allowed),
+            "stress_regime": regime,
+            "box_spread_over_tbill_bp": box_bp_f,
+            "leverage_scale": eff_scale,
+            "allow_short_vol": bool(allow_short_vol and not risk_red),
+            "defensive_long_wings_only": bool(defensive_mode and not risk_red),
+            "term_backwardation": bool(term_backwardation),
+            "iv_term_slope": iv_slope,
+            "monetize_itm_long_put": bool(monetize_long_put),
+            "base_target_exposure": base_exp,
+            "effective_exposure": eff_exposure,
+            "base_notional_usd": base_ntl,
+            "scaled_notional_usd": eff_notional,
+            "short_vol_contracts": short_vol_contracts,
+            "long_put_wing_contracts": long_put_contracts,
+            "long_call_wing_contracts": long_call_contracts,
+            "wing_hedge_required": bool(wing_hedge_required),
+            "wing_put_strike": k_put,
+            "wing_call_strike": k_call,
+            "wing_put_price": float(g_put["price"]),
+            "wing_call_price": float(g_call["price"]),
+            "wing_put_delta": float(g_put["delta"]),
+            "wing_call_delta": float(g_call["delta"]),
+            "wing_tcost_usd": wing_tcost_usd,
+            "defined_max_loss_usd": defined_max_loss_usd,
+            "reason": action_reason,
+        }
+    )
+
+
+def score_vol_skew_with_wing_and_box_stress_causal(
+    history: Sequence[Mapping[str, Any]],
+    config: GammaScalpSignalConfig | Mapping[str, Any] | None = None,
+    *,
+    box_stress_key: str = "box_spread_over_tbill_bp",
+    iv_7d_key: str = "iv_7d",
+    tenor_days: float = 30.0,
+    live: bool = False,
+) -> list[dict[str, Any]]:
+    """Strictly causal wrapper over `score_vol_skew_and_carry_signal_causal` adding wing overlay & R2 box stress."""
+    _assert_paper_shadow_only(live=live)
+    base_signals = score_vol_skew_and_carry_signal_causal(history, config=config)
+    tau = _require_positive(tenor_days, "tenor_days") / DAYS_PER_YEAR
+    cfg = _coerce_signal_config(config)
+
+    fused: list[dict[str, Any]] = []
+    for obs, sig in zip(history, base_signals):
+        if not sig["is_valid"]:
+            fused.append(
+                _to_json_safe(
+                    {
+                        **sig,
+                        "stress_regime": "INVALID_OR_STALE",
+                        "leverage_scale": 0.0,
+                        "effective_exposure": "FLAT",
+                        "scaled_notional_usd": 0.0,
+                        "defensive_long_wings_only": False,
+                        "defined_max_loss_usd": 0.0,
+                    }
+                )
+            )
+            continue
+
+        box_bp = obs.get(box_stress_key)
+        iv7 = obs.get(iv_7d_key)
+        ov = evaluate_wing_overlay_and_box_stress(
+            spot=sig["spot"],
+            atm_iv=sig["atm_iv"],
+            base_target_exposure=sig["target_exposure"],
+            base_notional_usd=sig["target_notional_usd"],
+            box_spread_over_tbill_bp=box_bp,
+            iv_7d=iv7,
+            tte_years=tau,
+            wing_put_delta=cfg.wing_put_delta,
+            wing_call_delta=cfg.wing_call_delta,
+            wing_put_ratio_calm=cfg.wing_put_ratio_base,
+            wing_call_ratio=cfg.wing_call_ratio,
+            live=False,
+        )
+        fused.append(
+            _to_json_safe(
+                {
+                    **sig,
+                    "stress_regime": ov["stress_regime"],
+                    "box_spread_over_tbill_bp": ov["box_spread_over_tbill_bp"],
+                    "leverage_scale": ov["leverage_scale"],
+                    "effective_exposure": ov["effective_exposure"],
+                    "scaled_notional_usd": ov["scaled_notional_usd"],
+                    "allow_short_vol": ov["allow_short_vol"],
+                    "defensive_long_wings_only": ov["defensive_long_wings_only"],
+                    "long_put_wing_contracts": ov["long_put_wing_contracts"],
+                    "long_call_wing_contracts": ov["long_call_wing_contracts"],
+                    "wing_put_strike": ov["wing_put_strike"],
+                    "wing_call_strike": ov["wing_call_strike"],
+                    "defined_max_loss_usd": ov["defined_max_loss_usd"],
+                    "fusion_reason": ov["reason"],
+                }
+            )
+        )
+    return fused

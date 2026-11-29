@@ -171,7 +171,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 import hashlib
 import itertools
 import json
@@ -3464,6 +3464,621 @@ def build_hlp_oi_flow_summary(
     return payload
 
 
+# ---------------------------------------------------------------------------
+# Wave 29-B Opt-In Cross-Fusion: O2 Cascade-Follow Direction (Inverse C244)
+# & Coupling #11 Exact `weekend_fade_cascade_veto` Signal Export
+# ---------------------------------------------------------------------------
+PROHIBITS_PRICE_PUSHING: bool = True
+_O2_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_OD0 = Decimal("0")
+_OD1 = Decimal("1")
+_OD2 = Decimal("2")
+_ODBPS = Decimal("10000")
+_OQ4 = Decimal("0.0001")
+_OQ6 = Decimal("0.000001")
+_ODENSITY_EPS = Decimal("0.0025")
+
+O2_MIN_CLUSTER_NOTIONAL_USD: Decimal = Decimal("250000")
+O2_MIN_CLUSTER_OI_SHARE: Decimal = Decimal("0.015")
+O2_MIN_CLUSTER_DEPTH_RATIO: Decimal = Decimal("1.50")
+O2_MAGNET_MIN_DISTANCE_PCT: Decimal = Decimal("0.002")
+O2_MAGNET_MAX_DISTANCE_PCT: Decimal = Decimal("0.03")
+O2_MIN_MOMENTUM_PCT: Decimal = Decimal("0.003")
+O2_STOP_DISTANCE_MULT: Decimal = Decimal("1.5")
+O2_VETO_DISTANCE_PCT: Decimal = Decimal("0.035")
+O2_VETO_MIN_CLUSTER_NOTIONAL_USD: Decimal = Decimal("200000")
+O2_CHAIN_WINDOW_MS: int = 300_000
+O2_MAX_TELEMETRY_AGE_MS: int = 30_000
+O2_HL_TAKER_FEE_BPS: Decimal = Decimal("4.5")
+O2_HL_SLIPPAGE_BPS: Decimal = Decimal("4.0")
+HLP_RISK_REDUCTION_INTENTS: frozenset[str] = frozenset({"REDUCE_ONLY", "HALT", "FLATTEN"})
+
+
+def _o2_dec(
+    val: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+) -> Decimal:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {val!r}")
+    if isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, int):
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        d = Decimal(str(val))
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty string")
+        try:
+            d = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {val!r}") from exc
+    else:
+        raise ValueError(f"{name} has unsupported type {type(val).__name__}")
+    if not d.is_finite():
+        raise ValueError(f"{name} must be finite (NaN/sNaN/Inf rejected), got {val!r}")
+    if not allow_negative and d < _OD0:
+        raise ValueError(f"{name} must be non-negative, got {d}")
+    if not allow_zero and d == _OD0:
+        raise ValueError(f"{name} must be non-zero, got 0")
+    return _OD0 if d == _OD0 else d
+
+
+def _o2_dec_str(val: Decimal) -> str:
+    if val == _OD0:
+        return "0"
+    rendered = format(val.normalize(), "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return "0" if rendered in ("", "-0") else rendered
+
+
+def _o2_sha256(obj: Any) -> str:
+    def _norm(x: Any) -> Any:
+        if isinstance(x, Decimal):
+            if not x.is_finite():
+                raise ValueError(f"Non-finite Decimal in hash payload: {x!r}")
+            return _o2_dec_str(x)
+        if isinstance(x, float):
+            if not math.isfinite(x):
+                raise ValueError(f"Non-finite float in hash payload: {x!r}")
+            return 0.0 if x == 0.0 else x
+        if isinstance(x, Mapping):
+            return {str(k): _norm(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(x, (list, tuple)):
+            return [_norm(v) for v in x]
+        return x
+
+    raw = json.dumps(_norm(obj), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _normalize_o2_clusters(
+    clusters: Sequence[Mapping[str, Any]],
+    *,
+    mark_px: Decimal,
+    oi_usd: Optional[Decimal],
+    bid_depth_1pct_usd: Optional[Decimal],
+    ask_depth_1pct_usd: Optional[Decimal],
+    min_cluster_notional_usd: Decimal,
+    min_cluster_oi_share: Decimal,
+    min_cluster_depth_ratio: Decimal,
+) -> List[Dict[str, Any]]:
+    """Validate and normalize public liquidation clusters with exact survival-side invariants."""
+    normalized: List[Dict[str, Any]] = []
+    with localcontext(_O2_CTX):
+        for idx, raw in enumerate(clusters):
+            if not isinstance(raw, Mapping):
+                raise TypeError(f"clusters[{idx}] must be a Mapping")
+            side = str(raw.get("side") or "").strip().upper()
+            if side not in {"LONG", "SHORT"}:
+                raise ValueError(f"clusters[{idx}].side must be 'LONG' or 'SHORT', got {side!r}")
+            center_px = _o2_dec(
+                raw.get("center_px", raw.get("price_mid", raw.get("liq_px"))),
+                f"clusters[{idx}].center_px",
+                allow_zero=False,
+                allow_negative=False,
+            )
+            notional = _o2_dec(
+                raw.get("total_notional_usd", raw.get("notional_usd")),
+                f"clusters[{idx}].total_notional_usd",
+                allow_negative=False,
+            )
+            # Enforce mark-side survival invariant: LONG clusters strictly < mark, SHORT strictly > mark
+            if side == "LONG" and center_px >= mark_px:
+                continue
+            if side == "SHORT" and center_px <= mark_px:
+                continue
+
+            dist_pct = (
+                _o2_dec(raw["distance_pct"], f"clusters[{idx}].distance_pct", allow_negative=False)
+                if raw.get("distance_pct") is not None
+                else abs(center_px - mark_px) / mark_px
+            )
+            if raw.get("oi_share") is not None:
+                oi_share = _o2_dec(raw["oi_share"], f"clusters[{idx}].oi_share", allow_negative=False)
+            elif oi_usd is not None and oi_usd > _OD0:
+                oi_share = notional / oi_usd
+            else:
+                oi_share = _OD1
+
+            if raw.get("depth_ratio") is not None:
+                depth_ratio = _o2_dec(raw["depth_ratio"], f"clusters[{idx}].depth_ratio", allow_negative=False)
+            else:
+                rel_depth = bid_depth_1pct_usd if side == "LONG" else ask_depth_1pct_usd
+                depth_ratio = (notional / rel_depth) if (rel_depth is not None and rel_depth > _OD0) else min_cluster_depth_ratio
+
+            if "is_dense" in raw and isinstance(raw["is_dense"], bool):
+                is_dense = bool(raw["is_dense"])
+            else:
+                is_dense = bool(
+                    notional >= min_cluster_notional_usd
+                    and oi_share >= min_cluster_oi_share
+                    and depth_ratio >= min_cluster_depth_ratio
+                )
+            density_score = notional / (dist_pct + _ODENSITY_EPS)
+            normalized.append(
+                {
+                    "side": side,
+                    "center_px": center_px,
+                    "total_notional_usd": notional,
+                    "distance_pct": dist_pct,
+                    "oi_share": oi_share,
+                    "depth_ratio": depth_ratio,
+                    "density_score": density_score,
+                    "is_dense": is_dense,
+                }
+            )
+    return normalized
+
+
+def _cluster_to_json(cl: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "side": str(cl["side"]),
+        "center_px_str": _o2_dec_str(cl["center_px"].quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "total_notional_usd_str": _o2_dec_str(cl["total_notional_usd"].quantize(_CENT, rounding=ROUND_HALF_UP)),
+        "distance_pct_str": _o2_dec_str(cl["distance_pct"].quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "oi_share_str": _o2_dec_str(cl["oi_share"].quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "depth_ratio_str": _o2_dec_str(cl["depth_ratio"].quantize(_OQ4, rounding=ROUND_HALF_EVEN)),
+        "density_score_str": _o2_dec_str(cl["density_score"].quantize(_OQ4, rounding=ROUND_HALF_EVEN)),
+        "is_dense": bool(cl["is_dense"]),
+    }
+
+
+def evaluate_o2_cascade_follow_signal(
+    *,
+    coin: str,
+    mark_px: Any,
+    prev_mark_px: Any,
+    clusters: Sequence[Mapping[str, Any]],
+    now_ms: int,
+    telemetry_ts_ms: int,
+    oi_usd: Any = None,
+    bid_depth_1pct_usd: Any = None,
+    ask_depth_1pct_usd: Any = None,
+    min_cluster_notional_usd: Any = O2_MIN_CLUSTER_NOTIONAL_USD,
+    min_cluster_oi_share: Any = O2_MIN_CLUSTER_OI_SHARE,
+    min_cluster_depth_ratio: Any = O2_MIN_CLUSTER_DEPTH_RATIO,
+    magnet_min_distance_pct: Any = O2_MAGNET_MIN_DISTANCE_PCT,
+    magnet_max_distance_pct: Any = O2_MAGNET_MAX_DISTANCE_PCT,
+    min_momentum_pct: Any = O2_MIN_MOMENTUM_PCT,
+    stop_distance_mult: Any = O2_STOP_DISTANCE_MULT,
+    hl_taker_fee_bps: Any = O2_HL_TAKER_FEE_BPS,
+    hl_slippage_bps: Any = O2_HL_SLIPPAGE_BPS,
+    max_age_ms: int = O2_MAX_TELEMETRY_AGE_MS,
+    o4_self_defence_veto: bool = False,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29-B O2 cascade-follow signal ("cascades continue", inverse C244).
+
+    Hard Line 1 compliant (`PROHIBITS_PRICE_PUSHING = True`, `never_fades_cascade = True`):
+      - Trades strictly WITH confirming momentum INTO a nearby dense public liquidation
+        cluster (SHORT into dense LONG cluster on downward momentum; LONG into dense SHORT
+        cluster on upward momentum) and covers AT the cluster, net of Hyperliquid taker+slip.
+      - Fails closed on stale/future telemetry, NaN/Inf, or O4 self-defence veto.
+      - Risk reductions (`reduce_only=True` or `order_intent in {"REDUCE_ONLY", "HALT", "FLATTEN"}`)
+        are NEVER blocked.
+    """
+    assert_paper_shadow_only(live=live)
+    if not isinstance(o4_self_defence_veto, bool) or not isinstance(reduce_only, bool):
+        raise ValueError("o4_self_defence_veto and reduce_only must be bool")
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in HLP_RISK_REDUCTION_INTENTS)
+
+    sym = str(coin or "").strip().upper()
+    if not sym:
+        raise ValueError("coin must be a non-empty string")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0:
+        raise ValueError(f"now_ms must be positive int, got {now_ms!r}")
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms <= 0:
+        raise ValueError(f"telemetry_ts_ms must be positive int, got {telemetry_ts_ms!r}")
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+
+    m_px = _o2_dec(mark_px, "mark_px", allow_zero=False, allow_negative=False)
+    pm_px = _o2_dec(prev_mark_px, "prev_mark_px", allow_zero=False, allow_negative=False)
+    oi_d = None if oi_usd is None else _o2_dec(oi_usd, "oi_usd", allow_zero=False, allow_negative=False)
+    bid_d = None if bid_depth_1pct_usd is None else _o2_dec(bid_depth_1pct_usd, "bid_depth_1pct_usd", allow_zero=False, allow_negative=False)
+    ask_d = None if ask_depth_1pct_usd is None else _o2_dec(ask_depth_1pct_usd, "ask_depth_1pct_usd", allow_zero=False, allow_negative=False)
+    min_ntl = _o2_dec(min_cluster_notional_usd, "min_cluster_notional_usd", allow_zero=False, allow_negative=False)
+    min_oi = _o2_dec(min_cluster_oi_share, "min_cluster_oi_share", allow_negative=False)
+    min_dr = _o2_dec(min_cluster_depth_ratio, "min_cluster_depth_ratio", allow_zero=False, allow_negative=False)
+    mag_min = _o2_dec(magnet_min_distance_pct, "magnet_min_distance_pct", allow_negative=False)
+    mag_max = _o2_dec(magnet_max_distance_pct, "magnet_max_distance_pct", allow_zero=False, allow_negative=False)
+    if mag_min >= mag_max:
+        raise ValueError("magnet_min_distance_pct must be < magnet_max_distance_pct")
+    min_mom = _o2_dec(min_momentum_pct, "min_momentum_pct", allow_zero=False, allow_negative=False)
+    stop_mult = _o2_dec(stop_distance_mult, "stop_distance_mult", allow_zero=False, allow_negative=False)
+    fee_bp = _o2_dec(hl_taker_fee_bps, "hl_taker_fee_bps", allow_negative=False)
+    slip_bp = _o2_dec(hl_slippage_bps, "hl_slippage_bps", allow_negative=False)
+
+    age_ms = now_ms - telemetry_ts_ms
+    is_fresh = 0 <= age_ms <= max_age_ms
+    clock_status = "FRESH" if is_fresh else ("FUTURE_TELEMETRY" if age_ms < 0 else "STALE_TELEMETRY")
+
+    norm_clusters = _normalize_o2_clusters(
+        clusters,
+        mark_px=m_px,
+        oi_usd=oi_d,
+        bid_depth_1pct_usd=bid_d,
+        ask_depth_1pct_usd=ask_d,
+        min_cluster_notional_usd=min_ntl,
+        min_cluster_oi_share=min_oi,
+        min_cluster_depth_ratio=min_dr,
+    )
+
+    with localcontext(_O2_CTX):
+        momentum_pct = (m_px - pm_px) / pm_px
+        rt_cost_pct = (_OD2 * (fee_bp + slip_bp)) / _ODBPS
+
+        active = False
+        direction = 0
+        side_str = "FLAT"
+        action = "FLAT"
+        reason = "NO_SIGNAL"
+        target_cl: Optional[Dict[str, Any]] = None
+        gross_move_pct = _OD0
+        expected_net_pct = _OD0
+        cover_target_px: Optional[Decimal] = None
+        stop_px: Optional[Decimal] = None
+
+        if risk_red:
+            active = True
+            action = f"ALLOW_{intent}"
+            side_str = intent
+            reason = "RISK_REDUCTION_NEVER_BLOCKED"
+        elif o4_self_defence_veto:
+            action = "BLOCKED_O4_SELF_DEFENCE"
+            reason = "APEX_SELF_DEFENCE_NO_HOLD"
+        elif not is_fresh:
+            action = "STALE_TELEMETRY_FAIL_CLOSED"
+            reason = clock_status
+        elif abs(momentum_pct) < min_mom:
+            action = "FLAT"
+            reason = "MOMENTUM_BELOW_THRESHOLD"
+        else:
+            if momentum_pct <= -min_mom:
+                target_side = "LONG"
+                cand_dir = -1
+                cand_side = "SHORT"
+                cand_action = "SHORT_INTO_LONG_CLUSTER"
+            else:
+                target_side = "SHORT"
+                cand_dir = 1
+                cand_side = "LONG"
+                cand_action = "LONG_INTO_SHORT_CLUSTER"
+
+            eligible = [
+                cl
+                for cl in norm_clusters
+                if cl["side"] == target_side
+                and cl["is_dense"]
+                and mag_min <= cl["distance_pct"] <= mag_max
+            ]
+            if not eligible:
+                action = "FLAT"
+                reason = f"NO_ELIGIBLE_DENSE_{target_side}_CLUSTER_IN_MAGNET_RANGE"
+            else:
+                target_cl = min(eligible, key=lambda cl: (cl["distance_pct"], -cl["density_score"]))
+                gross_move_pct = target_cl["distance_pct"]
+                expected_net_pct = gross_move_pct - rt_cost_pct
+                if expected_net_pct <= _OD0:
+                    action = "FLAT"
+                    reason = "EDGE_BELOW_ROUND_TRIP_FRICTION"
+                else:
+                    active = True
+                    direction = cand_dir
+                    side_str = cand_side
+                    action = cand_action
+                    cover_target_px = target_cl["center_px"]
+                    stop_offset = stop_mult * gross_move_pct
+                    stop_px = m_px * (_OD1 + stop_offset) if cand_dir < 0 else m_px * (_OD1 - stop_offset)
+                    reason = "O2_CASCADE_CONTINUATION_CONFIRMED"
+
+    payload: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "prohibits_price_pushing": PROHIBITS_PRICE_PUSHING,
+        "never_fades_cascade": True,
+        "strategy": "o2_cascade_follow_inverse_c244",
+        "coin": sym,
+        "now_ms": int(now_ms),
+        "telemetry_ts_ms": int(telemetry_ts_ms),
+        "telemetry_fresh": bool(is_fresh),
+        "clock_status": clock_status,
+        "order_intent": intent,
+        "reduce_only": bool(risk_red),
+        "allowed": True if risk_red else bool(active),
+        "active": bool(active),
+        "direction": int(direction),
+        "side": side_str,
+        "action": action,
+        "mark_px_str": _o2_dec_str(m_px.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "momentum_pct_str": _o2_dec_str(momentum_pct.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "gross_move_pct_str": _o2_dec_str(gross_move_pct.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "round_trip_cost_pct_str": _o2_dec_str(rt_cost_pct.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "expected_net_pct_str": _o2_dec_str(expected_net_pct.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "cover_target_px_str": None if cover_target_px is None else _o2_dec_str(cover_target_px.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "stop_px_str": None if stop_px is None else _o2_dec_str(stop_px.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "target_cluster": None if target_cl is None else _cluster_to_json(target_cl),
+        "reason": reason,
+    }
+    payload["snapshot_sha256"] = _o2_sha256(payload)
+    return to_json_safe(payload)
+
+
+def weekend_fade_cascade_veto(
+    *,
+    coin: str,
+    proposed_fade_side: Union[str, int],
+    mark_px: Any,
+    prev_mark_px: Any,
+    clusters: Sequence[Mapping[str, Any]],
+    now_ms: int,
+    telemetry_ts_ms: int,
+    oi_usd: Any = None,
+    bid_depth_1pct_usd: Any = None,
+    ask_depth_1pct_usd: Any = None,
+    recently_fired_cluster_side: Optional[str] = None,
+    recently_fired_notional_usd: Any = _OD0,
+    recently_fired_ts_ms: Optional[int] = None,
+    veto_distance_pct: Any = O2_VETO_DISTANCE_PCT,
+    veto_min_cluster_notional_usd: Any = O2_VETO_MIN_CLUSTER_NOTIONAL_USD,
+    min_cluster_oi_share: Any = O2_MIN_CLUSTER_OI_SHARE,
+    min_cluster_depth_ratio: Any = O2_MIN_CLUSTER_DEPTH_RATIO,
+    chain_window_ms: int = O2_CHAIN_WINDOW_MS,
+    max_age_ms: int = O2_MAX_TELEMETRY_AGE_MS,
+    o4_self_defence_veto: bool = False,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Coupling #11: Export exact `weekend_fade_cascade_veto` signal when price runs into dense clusters.
+
+    Blocks contrarian weekend fade entries running head-first into a dense liquidation magnet
+    (inverse C244: cascades continue). Risk reductions (`reduce_only=True` / `HALT` / `FLATTEN`)
+    are NEVER blocked.
+    """
+    assert_paper_shadow_only(live=live)
+    if not isinstance(o4_self_defence_veto, bool) or not isinstance(reduce_only, bool):
+        raise ValueError("o4_self_defence_veto and reduce_only must be bool")
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in HLP_RISK_REDUCTION_INTENTS)
+
+    sym = str(coin or "").strip().upper()
+    if not sym:
+        raise ValueError("coin must be a non-empty string")
+    if isinstance(proposed_fade_side, int) and not isinstance(proposed_fade_side, bool):
+        if proposed_fade_side == 1:
+            fade_side = "LONG"
+        elif proposed_fade_side == -1:
+            fade_side = "SHORT"
+        else:
+            raise ValueError(f"proposed_fade_side int must be +1 or -1, got {proposed_fade_side!r}")
+    else:
+        fade_side = str(proposed_fade_side or "").strip().upper()
+        if fade_side not in {"LONG", "SHORT"}:
+            raise ValueError(f"proposed_fade_side must be 'LONG', 'SHORT', +1, or -1, got {proposed_fade_side!r}")
+
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0:
+        raise ValueError(f"now_ms must be positive int, got {now_ms!r}")
+    if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms <= 0:
+        raise ValueError(f"telemetry_ts_ms must be positive int, got {telemetry_ts_ms!r}")
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    if isinstance(chain_window_ms, bool) or not isinstance(chain_window_ms, int) or chain_window_ms <= 0:
+        raise ValueError(f"chain_window_ms must be positive int, got {chain_window_ms!r}")
+
+    m_px = _o2_dec(mark_px, "mark_px", allow_zero=False, allow_negative=False)
+    pm_px = _o2_dec(prev_mark_px, "prev_mark_px", allow_zero=False, allow_negative=False)
+    oi_d = None if oi_usd is None else _o2_dec(oi_usd, "oi_usd", allow_zero=False, allow_negative=False)
+    bid_d = None if bid_depth_1pct_usd is None else _o2_dec(bid_depth_1pct_usd, "bid_depth_1pct_usd", allow_zero=False, allow_negative=False)
+    ask_d = None if ask_depth_1pct_usd is None else _o2_dec(ask_depth_1pct_usd, "ask_depth_1pct_usd", allow_zero=False, allow_negative=False)
+    v_dist = _o2_dec(veto_distance_pct, "veto_distance_pct", allow_zero=False, allow_negative=False)
+    v_ntl = _o2_dec(veto_min_cluster_notional_usd, "veto_min_cluster_notional_usd", allow_zero=False, allow_negative=False)
+    min_oi = _o2_dec(min_cluster_oi_share, "min_cluster_oi_share", allow_negative=False)
+    min_dr = _o2_dec(min_cluster_depth_ratio, "min_cluster_depth_ratio", allow_zero=False, allow_negative=False)
+    fired_ntl = _o2_dec(recently_fired_notional_usd, "recently_fired_notional_usd", allow_negative=False)
+    fired_side = None if recently_fired_cluster_side is None else str(recently_fired_cluster_side).strip().upper()
+    if fired_side is not None and fired_side not in {"LONG", "SHORT"}:
+        raise ValueError(f"recently_fired_cluster_side must be 'LONG' or 'SHORT', got {fired_side!r}")
+    if recently_fired_ts_ms is not None and (isinstance(recently_fired_ts_ms, bool) or not isinstance(recently_fired_ts_ms, int)):
+        raise ValueError(f"recently_fired_ts_ms must be int or None, got {recently_fired_ts_ms!r}")
+
+    age_ms = now_ms - telemetry_ts_ms
+    is_fresh = 0 <= age_ms <= max_age_ms
+    clock_status = "FRESH" if is_fresh else ("FUTURE_TELEMETRY" if age_ms < 0 else "STALE_TELEMETRY")
+
+    norm_clusters = _normalize_o2_clusters(
+        clusters,
+        mark_px=m_px,
+        oi_usd=oi_d,
+        bid_depth_1pct_usd=bid_d,
+        ask_depth_1pct_usd=ask_d,
+        min_cluster_notional_usd=v_ntl,
+        min_cluster_oi_share=min_oi,
+        min_cluster_depth_ratio=min_dr,
+    )
+
+    with localcontext(_O2_CTX):
+        momentum_pct = (m_px - pm_px) / pm_px
+        recent_fire_active = bool(
+            recently_fired_ts_ms is not None
+            and 0 <= (now_ms - recently_fired_ts_ms) <= chain_window_ms
+            and fired_ntl >= v_ntl
+        )
+
+        veto = False
+        reason = "CLEAR"
+        blocking: Optional[Dict[str, Any]] = None
+
+        if risk_red:
+            veto = False
+            reason = "RISK_REDUCTION_NEVER_BLOCKED"
+        elif o4_self_defence_veto:
+            veto = True
+            reason = "O4_APEX_SELF_DEFENCE_NO_HOLD"
+        elif not is_fresh:
+            veto = True
+            reason = f"{clock_status}_FAIL_CLOSED"
+        elif fade_side == "LONG":
+            # Fading a drop is vetoed if falling into a dense LONG liquidation cluster
+            running_into_drop = (momentum_pct < _OD0) or (recent_fire_active and fired_side == "LONG")
+            blockers = [
+                cl
+                for cl in norm_clusters
+                if cl["side"] == "LONG"
+                and cl["is_dense"]
+                and cl["distance_pct"] <= v_dist
+                and cl["total_notional_usd"] >= v_ntl
+            ]
+            if running_into_drop and blockers:
+                blocking = min(blockers, key=lambda cl: cl["distance_pct"])
+                veto = True
+                reason = "C244_RUNNING_INTO_DENSE_LONG_LIQ_CLUSTER"
+        else:
+            # Fading a rally is vetoed if ripping into a dense SHORT liquidation cluster
+            running_into_rally = (momentum_pct > _OD0) or (recent_fire_active and fired_side == "SHORT")
+            blockers = [
+                cl
+                for cl in norm_clusters
+                if cl["side"] == "SHORT"
+                and cl["is_dense"]
+                and cl["distance_pct"] <= v_dist
+                and cl["total_notional_usd"] >= v_ntl
+            ]
+            if running_into_rally and blockers:
+                blocking = min(blockers, key=lambda cl: cl["distance_pct"])
+                veto = True
+                reason = "C244_RUNNING_INTO_DENSE_SHORT_LIQ_CLUSTER"
+
+    payload: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "prohibits_price_pushing": PROHIBITS_PRICE_PUSHING,
+        "coupling": "COUPLING_11_O2_WEEKEND_FADE_VETO",
+        "coin": sym,
+        "proposed_fade_side": fade_side,
+        "order_intent": intent,
+        "reduce_only": bool(risk_red),
+        "now_ms": int(now_ms),
+        "telemetry_ts_ms": int(telemetry_ts_ms),
+        "telemetry_fresh": bool(is_fresh),
+        "clock_status": clock_status,
+        "momentum_pct_str": _o2_dec_str(momentum_pct.quantize(_OQ6, rounding=ROUND_HALF_EVEN)),
+        "veto": bool(veto),
+        "weekend_fade_cascade_veto": bool(veto),
+        "blocking_cluster": None if blocking is None else _cluster_to_json(blocking),
+        "reason": reason,
+    }
+    payload["snapshot_sha256"] = _o2_sha256(payload)
+    return to_json_safe(payload)
+
+
+export_weekend_fade_cascade_veto = weekend_fade_cascade_veto
+
+
+def evaluate_o2_cascade_series_causal(
+    snapshots: Sequence[Mapping[str, Any]],
+    *,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal bar-by-bar O2 cascade-follow + `weekend_fade_cascade_veto` series with `prefix_sha256`."""
+    assert_paper_shadow_only(live=live)
+    rows: List[Dict[str, Any]] = []
+    prev_ts: Optional[int] = None
+    for idx, snap in enumerate(snapshots):
+        if not isinstance(snap, Mapping):
+            raise TypeError(f"snapshots[{idx}] must be Mapping")
+        now_ms = int(snap["now_ms"])
+        if prev_ts is not None and now_ms < prev_ts:
+            raise ValueError(f"snapshots must be chronologically non-decreasing at index {idx}")
+        prev_ts = now_ms
+
+        follow = evaluate_o2_cascade_follow_signal(
+            coin=str(snap["coin"]),
+            mark_px=snap["mark_px"],
+            prev_mark_px=snap["prev_mark_px"],
+            clusters=snap.get("clusters", ()),
+            now_ms=now_ms,
+            telemetry_ts_ms=int(snap.get("telemetry_ts_ms", now_ms)),
+            oi_usd=snap.get("oi_usd"),
+            bid_depth_1pct_usd=snap.get("bid_depth_1pct_usd"),
+            ask_depth_1pct_usd=snap.get("ask_depth_1pct_usd"),
+            o4_self_defence_veto=bool(snap.get("o4_self_defence_veto", False)),
+            reduce_only=bool(snap.get("reduce_only", False)),
+            order_intent=str(snap.get("order_intent", "ENTRY")),
+            live=False,
+        )
+        proposed_fade = snap.get("proposed_fade_side")
+        if proposed_fade is None:
+            proposed_fade = "LONG" if Decimal(follow["momentum_pct_str"]) < _OD0 else "SHORT"
+        veto_sig = weekend_fade_cascade_veto(
+            coin=str(snap["coin"]),
+            proposed_fade_side=proposed_fade,
+            mark_px=snap["mark_px"],
+            prev_mark_px=snap["prev_mark_px"],
+            clusters=snap.get("clusters", ()),
+            now_ms=now_ms,
+            telemetry_ts_ms=int(snap.get("telemetry_ts_ms", now_ms)),
+            oi_usd=snap.get("oi_usd"),
+            bid_depth_1pct_usd=snap.get("bid_depth_1pct_usd"),
+            ask_depth_1pct_usd=snap.get("ask_depth_1pct_usd"),
+            o4_self_defence_veto=bool(snap.get("o4_self_defence_veto", False)),
+            reduce_only=bool(snap.get("reduce_only", False)),
+            order_intent=str(snap.get("order_intent", "ENTRY")),
+            live=False,
+        )
+        rows.append(
+            {
+                "index": idx,
+                "now_ms": now_ms,
+                "cascade_follow": follow,
+                "weekend_fade_cascade_veto": veto_sig,
+            }
+        )
+
+    return to_json_safe(
+        {
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "rows": rows,
+            "prefix_sha256": _o2_sha256(rows),
+        }
+    )
+
+
 __all__ = [
     "EXECUTION_MODE",
     "PAPER_SHADOW_ONLY",
@@ -3472,6 +4087,7 @@ __all__ = [
     "FEE_SCHEDULE_VERIFIED",
     "CANDIDATE_STATUS",
     "ADVISORY_ONLY",
+    "PROHIBITS_PRICE_PUSHING",
     "ENGINE_ID",
     "WAVE_ID",
     "SUMMARY_DOMAIN_TAG",
@@ -3511,4 +4127,8 @@ __all__ = [
     "build_hlp_oi_fixture_panel",
     "load_hlp_oi_panel_from_disk",
     "build_hlp_oi_flow_summary",
+    "evaluate_o2_cascade_follow_signal",
+    "weekend_fade_cascade_veto",
+    "export_weekend_fade_cascade_veto",
+    "evaluate_o2_cascade_series_causal",
 ]
