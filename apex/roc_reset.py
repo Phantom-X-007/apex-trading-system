@@ -610,6 +610,25 @@ def correlations(blend: pd.Series, refs: Dict[str, pd.Series]) -> Dict[str, obje
     return out
 
 
+# ------------------------------------------------------------------------------------------------ bar hygiene (pure; amendment 2026-11-29)
+BAR_RANGE_TOL = 0.005                        # a close or open more than 0.5 % outside its own bar's [low, high] is a corrupted row
+
+
+def clean_bars(O: pd.DataFrame, H: pd.DataFrame, L: pd.DataFrame, C: pd.DataFrame, V: Optional[pd.DataFrame]):
+    """Amendment 2026-11-29, after the first development read found data/etf_live/GLD_D1.csv's 2010-04-15 row with its volume written into
+    the close (1.095e7 against a high of 113.71) and CPER's zero-volume stale prints (13.05 between trades near 19.5): a bar whose close
+    or open lies outside its own [low, high] by more than BAR_RANGE_TOL, or whose traded volume is zero, is no bar (every field NaN), so
+    the rule treats it as missing (no entry, a forced exit). Applied identically to both books. Returns the cleaned frames and counts."""
+    with np.errstate(invalid="ignore"):
+        hi, lo = H * (1 + BAR_RANGE_TOL), L * (1 - BAR_RANGE_TOL)
+        known = H.notna() & L.notna()
+        corrupt = known & ((C > hi) | (C < lo) | (O.notna() & ((O > hi) | (O < lo))))
+        idle = (V.reindex_like(C) <= 0) & C.notna() if V is not None else pd.DataFrame(False, index=C.index, columns=C.columns)
+    bad = (corrupt | idle).fillna(False)
+    m = lambda X: X.mask(bad)
+    return m(O), m(H), m(L), m(C), {"corrupt_rows": int(corrupt.to_numpy().sum()), "zero_volume_rows": int(idle.to_numpy().sum())}
+
+
 # ------------------------------------------------------------------------------------------------ data (I/O only below this line)
 def slip_bp_from_rank(rank: pd.DataFrame) -> pd.DataFrame:
     """hl_multi._net's tiers on broad.eligible's rank; no rank pays the top tier."""
@@ -633,14 +652,18 @@ def load_crypto(cache: Path = Path("data/universe"), ohlcv: Path = Path("data/un
             d = pd.read_parquet(f)
             d = d[~d.index.duplicated(keep="last")]
             O[c], Hh[c], Ll[c] = d["open"], d["high"], d["low"]
-    rf = lambda D: pd.concat(D, axis=1).reindex(index=P.index, columns=P.columns) if D else None
+    rf = lambda D: (pd.concat(D, axis=1).reindex(index=P.index, columns=P.columns) if D
+                    else pd.DataFrame(np.nan, index=P.index, columns=P.columns))
     O, Hh, Ll = rf(O), rf(Hh), rf(Ll)
-    elig, _ = eligible(P, Q.reindex_like(P), TOP)
-    _, rank = eligible(P, Q.reindex_like(P), 10_000)
+    Q = Q.reindex_like(P)
+    elig, _ = eligible(P, Q, TOP)                                             # eligibility on the files as they are (volume ranks)
+    _, rank = eligible(P, Q, 10_000)
     cost = slip_bp_from_rank(rank) + PERP_TAKER_BP
-    p = make_panel(O, Hh, Ll, P, elig.fillna(False), cost, F.reindex_like(P), CRYPTO, fund_doubles=False)
+    O, Hh, Ll, Cc, hyg = clean_bars(O, Hh, Ll, P, Q)
+    p = make_panel(O, Hh, Ll, Cc, elig.fillna(False), cost, F.reindex_like(P), CRYPTO, fund_doubles=False)
     p.extra["source"] = {"closes": str(cache), "ohlc": str(ohlcv), "instruments": len(P.columns),
-                         "with_ohlc": int(0 if O is None else O.notna().any().sum()), "first": str(P.index[0].date()), "last": str(P.index[-1].date())}
+                         "with_ohlc": int(O.notna().any().sum()), "first": str(P.index[0].date()), "last": str(P.index[-1].date()),
+                         "bar_hygiene": hyg}
     return p
 
 
@@ -651,12 +674,12 @@ def load_etf(root: Path = Path("data/etf_live"), names: Sequence[str] = ETF_NAME
         frames[n] = d[~d.index.duplicated(keep="last")]
     idx = pd.DatetimeIndex(sorted(set().union(*[set(d.index) for d in frames.values()])))
     g = lambda col: pd.DataFrame({n: d[col] for n, d in frames.items()}).reindex(idx)
-    C = g("close")
+    O, Hh, Ll, C, hyg = clean_bars(g("open"), g("high"), g("low"), g("close"), g("volume"))
     days = pd.Series(idx, index=idx).diff().dt.days.fillna(1.0)
     fund = pd.DataFrame(np.repeat((ETF_FUNDING * days.to_numpy() / 365.0)[:, None], len(names), axis=1), index=idx, columns=list(names))
     cost = pd.DataFrame(ETF_SIDE_BP, index=idx, columns=list(names))
-    p = make_panel(g("open"), g("high"), g("low"), C, C.notna(), cost, fund, ETF, fund_doubles=True)
-    p.extra["source"] = {"root": str(root), "names": list(names), "first": str(idx[0].date()), "last": str(idx[-1].date())}
+    p = make_panel(O, Hh, Ll, C, C.notna(), cost, fund, ETF, fund_doubles=True)
+    p.extra["source"] = {"root": str(root), "names": list(names), "first": str(idx[0].date()), "last": str(idx[-1].date()), "bar_hygiene": hyg}
     return p
 
 

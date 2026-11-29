@@ -644,6 +644,35 @@ def test_infinite_costs_or_funding_refuse():
         make(C, cost=pd.DataFrame(-np.inf, index=C.index, columns=C.columns))
 
 
+# ================================================================================================ roc_reset: bar hygiene (amendment)
+def test_a_close_written_from_the_volume_column_is_no_bar():
+    idx = pd.date_range("2010-04-13", periods=4, freq="D")
+    C = pd.DataFrame({"GLD": [112.0, 113.0, 1.09521e7, 111.24]}, index=idx)
+    H, L, O = C.clip(upper=114.0) + 0.5, C.clip(upper=114.0) - 1.0, C.clip(upper=114.0)
+    O2, H2, L2, C2, n = rr.clean_bars(O, H, L, C, pd.DataFrame({"GLD": [1e6, 1e6, 1.09521e7, 2e7]}, index=idx))
+    assert np.isnan(C2.iloc[2, 0]) and np.isnan(O2.iloc[2, 0]) and n == {"corrupt_rows": 1, "zero_volume_rows": 0}
+    assert C2.iloc[[0, 1, 3], 0].tolist() == [112.0, 113.0, 111.24]
+
+
+def test_a_bar_with_no_traded_volume_is_no_bar_and_good_bars_are_untouched():
+    idx = pd.date_range("2014-12-03", periods=3, freq="D")
+    C = pd.DataFrame({"CPER": [19.5, 13.05, 19.56]}, index=idx)
+    V = pd.DataFrame({"CPER": [300.0, 0.0, 200.0]}, index=idx)
+    O2, H2, L2, C2, n = rr.clean_bars(C, C * 1.01, C * 0.99, C, V)
+    assert np.isnan(C2.iloc[1, 0]) and C2.iloc[[0, 2], 0].tolist() == [19.5, 19.56] and n["zero_volume_rows"] == 1
+    O3, H3, L3, C3, n3 = rr.clean_bars(C, C * 1.01, C * 0.99, C, None)
+    pd.testing.assert_frame_equal(C3, C) and None
+    assert n3 == {"corrupt_rows": 0, "zero_volume_rows": 0}
+
+
+def test_a_bar_without_a_high_or_low_is_kept():
+    idx = pd.date_range("2022-01-01", periods=2, freq="D")
+    C = pd.DataFrame({"X": [10.0, 11.0]}, index=idx)
+    nan = pd.DataFrame(np.nan, index=idx, columns=["X"])
+    *_, C2, n = rr.clean_bars(nan, nan, nan, C, None)
+    pd.testing.assert_frame_equal(C2, C)
+
+
 # ================================================================================================ roc_reset: the bars
 def _m(**over):
     m = {"blend": {"sharpe": 1.0, "max_dd": 0.10}, "late_sharpe": 0.5, "double_cost_sharpe": 0.4, "control": {"mean": 0.3, "sd": 0.2},

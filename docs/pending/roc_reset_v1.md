@@ -193,3 +193,21 @@ Two trials (crypto book, ETF book). `REGISTRY_TRIALS` is 320 at this writing; th
 ## Results
 
 Appended after the run, below this line, with the time of the run. Nothing above this line is edited after the run.
+
+### First development read, 2026-11-29 12:05 UTC (code 476ad4e6): crypto PASSES; the ETF figure is a data bug, not a result
+
+- **Crypto** (`data/universe`, 900 files; record 2022-09-07..2024-12-31, 847 days): blend Sharpe **1.059**, one day late **1.037**,
+  double cost **0.995**; spell-matched control mean **0.817**, sd **0.086** (mean + 2 sd 0.989, p95 0.935); max drawdown **10.99 %**;
+  trades (median cell) **285** (cells 164..542). Passes every development condition. Causality proof (cut 2023-08-01): prefix hashes equal.
+- **ETF** (record 2007-11-15..2018-12-31): blend Sharpe 0.30, "annual return" 2,371x, seven cells at an identical 0.30. **Invalid**:
+  `data/etf_live/GLD_D1.csv` row 2010-04-15 carries the day's volume (10,952,100) in its close column (high 113.71), a +9.7 million % bar,
+  and CPER has 329 zero-volume stale prints (2014-12-04 at 13.05 between trades near 19.5; 2015-02-02 at 11.90 between ~17.3). No verdict
+  is drawn from this read. Saved as `reports/roc_reset_first_read_2026-11-29.json` on the PC.
+
+**Amendment 2026-11-29 (after this read, before any holdout): bar hygiene, one rule for both books** (`roc_reset.clean_bars`). A bar
+whose close or open lies more than 0.5 % outside its own [low, high], or whose traded volume is zero (crypto: Binance quote volume in
+`data/universe`), is no bar: every field NaN, so the rule treats it as missing (no entry; a held position exits at its last close). No
+rule constant, grid value, cost, control or date changes. Measured before re-running: crypto development has 0 corrupted rows and
+10,729 zero-volume coin-days (halted or delisted coins: BTCST, FTT, CVC, BTS, ...); the ETFs have 1 corrupted row (GLD 2010-04-15)
+and 329 zero-volume bars (all CPER). Both books are re-run on development under the amendment; the crypto holdout is opened only if the
+crypto book still passes, and both reads are reported.
