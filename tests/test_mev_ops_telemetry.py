@@ -18,6 +18,7 @@ from apex.mev_ops_telemetry import (
     GATE_PASS,
     GATE_WARN,
     LIVE_ORDER_CAPABLE,
+    MIN_LOCKED_FILE_COUNT,
     PAPER_SHADOW_ONLY,
     SCHEMA,
     VERDICT_BLOCKED,
@@ -72,6 +73,7 @@ def test_module_flags_and_constants():
     assert LIVE_ORDER_CAPABLE is False
     assert mot.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
     assert SCHEMA == "apex.mev_ops_telemetry.v1"
+    assert MIN_LOCKED_FILE_COUNT == 15
     assert EXPECTED_LOCKED_FILE_COUNT == 15
     assert EXPECTED_MORPHO_MARKET_COUNT == 12
     assert len(EXPECTED_BYTECODE_SHA256) == 64
@@ -686,17 +688,91 @@ def test_gate5_real_repo_launch_lock_passes_verification(tmp_path: Path):
     d = _write_dir(tmp_path, b)
     real_lock = ROOT / "mev_bot" / "launch_lock.json"
     assert real_lock.is_file()
-    # Kit v2.4 sealed felix_cdp_keeper.mjs (16 files). The real lock is checked at its own sealed file count until the
-    # Lane A module constant EXPECTED_LOCKED_FILE_COUNT catches up in its own lane-a PR.
-    sealed_count = len(json.loads(real_lock.read_text(encoding="utf-8"))["files"])
+    real_lock_data = json.loads(real_lock.read_text(encoding="utf-8"))
+    sealed_count = len(real_lock_data["files"])
     assert sealed_count >= 16
-    cfg = TelemetryGateConfig(expected_locked_file_count=sealed_count)
-    r = verify_mev_dir(d, launch_lock_path=real_lock, now_utc=NOW_UTC, config=cfg)
+    r = verify_mev_dir(d, launch_lock_path=real_lock, now_utc=NOW_UTC)
     g5 = r["gates"]["breaker_gas_runway"]
     assert g5["launch_lock_intact"] is True
     assert g5["observed_bytecode_sha256"] == EXPECTED_BYTECODE_SHA256
     assert g5["locked_file_count"] == sealed_count
+    assert g5["locked_file_count"] >= MIN_LOCKED_FILE_COUNT
     assert r["verdict"] == VERDICT_GO_LIVE_READY
+
+
+def test_gate5_launch_lock_15_and_16_files_pass_by_default():
+    # 15-file pre-PR-M3 lock passes by default
+    b15 = _sample()
+    assert len(b15["launch_lock"]["files"]) == 15
+    r15 = evaluate_mev_ops_telemetry(b15, now_utc=NOW_UTC)
+    g5_15 = r15["gates"]["breaker_gas_runway"]
+    assert g5_15["status"] == GATE_PASS
+    assert g5_15["launch_lock_intact"] is True
+    assert g5_15["locked_file_count"] == 15
+    assert r15["verdict"] == VERDICT_GO_LIVE_READY
+
+    # 16-file post-PR-M3 (PR #275) lock passes by default when lockedFileCount matches len(files)
+    b16 = _sample()
+    b16["launch_lock"]["files"]["mev_bot/felix_cdp_scanner.mjs"] = "a" * 64
+    b16["launch_lock"]["lockedFileCount"] = 16
+    r16 = evaluate_mev_ops_telemetry(b16, now_utc=NOW_UTC)
+    g5_16 = r16["gates"]["breaker_gas_runway"]
+    assert g5_16["status"] == GATE_PASS
+    assert g5_16["launch_lock_intact"] is True
+    assert g5_16["locked_file_count"] == 16
+    assert r16["verdict"] == VERDICT_GO_LIVE_READY
+
+
+def test_gate5_launch_lock_declared_count_mismatch_fails_closed():
+    b = _sample()
+    b["launch_lock"]["files"]["mev_bot/felix_cdp_scanner.mjs"] = "a" * 64
+    # Declared count left at 15 while files has 16 entries -> must fail closed
+    b["launch_lock"]["lockedFileCount"] = 15
+    r = evaluate_mev_ops_telemetry(b, now_utc=NOW_UTC)
+    g5 = r["gates"]["breaker_gas_runway"]
+    assert g5["status"] == GATE_FAIL
+    assert g5["launch_lock_intact"] is False
+    assert any("LAUNCH_LOCK_DECLARED_COUNT_MISMATCH" in x for x in r["blockers"])
+    assert r["verdict"] == VERDICT_BLOCKED
+
+    # Missing lockedFileCount also fails closed
+    b_missing = _sample()
+    b_missing["launch_lock"].pop("lockedFileCount")
+    r_missing = evaluate_mev_ops_telemetry(b_missing, now_utc=NOW_UTC)
+    assert r_missing["gates"]["breaker_gas_runway"]["launch_lock_intact"] is False
+    assert r_missing["verdict"] == VERDICT_BLOCKED
+
+
+def test_gate5_launch_lock_tampered_file_hash_fails_closed():
+    b = _sample()
+    first_key = next(iter(b["launch_lock"]["files"]))
+    b["launch_lock"]["files"][first_key] = "not-a-valid-sha256"
+    r = evaluate_mev_ops_telemetry(b, now_utc=NOW_UTC)
+    g5 = r["gates"]["breaker_gas_runway"]
+    assert g5["status"] == GATE_FAIL
+    assert g5["launch_lock_intact"] is False
+    assert "LAUNCH_LOCK_INVALID_FILE_HASHES" in r["blockers"]
+    assert r["verdict"] == VERDICT_BLOCKED
+
+
+def test_gate5_explicit_expected_locked_file_count_enforces_exact_match():
+    cfg_exact_15 = TelemetryGateConfig(expected_locked_file_count=15)
+
+    # 15-file lock passes with exact=15
+    r15 = evaluate_mev_ops_telemetry(_sample(), now_utc=NOW_UTC, config=cfg_exact_15)
+    assert r15["gates"]["breaker_gas_runway"]["launch_lock_intact"] is True
+    assert r15["verdict"] == VERDICT_GO_LIVE_READY
+
+    # 16-file lock is rejected when explicit expected_locked_file_count=15 is configured
+    b16 = _sample()
+    b16["launch_lock"]["files"]["mev_bot/felix_cdp_scanner.mjs"] = "b" * 64
+    b16["launch_lock"]["lockedFileCount"] = 16
+    r16 = evaluate_mev_ops_telemetry(b16, now_utc=NOW_UTC, config=cfg_exact_15)
+    g5 = r16["gates"]["breaker_gas_runway"]
+    assert g5["status"] == GATE_FAIL
+    assert g5["launch_lock_intact"] is False
+    assert any("LAUNCH_LOCK_FILE_COUNT_MISMATCH: observed=16 expected=15" in x for x in r16["blockers"])
+    assert r16["verdict"] == VERDICT_BLOCKED
 
 
 # ===========================================================================
