@@ -940,7 +940,7 @@ def _optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, referral_bp
     def central(r: int, lo: int, hi: int) -> bool:           # a kept probe in the middle half of [lo, hi] may be reused
         return 4 * (r - lo) >= hi - lo and 4 * (r - lo) <= 3 * (hi - lo)
 
-    step = lambda w: w * GOLDEN_NUM // GOLDEN_DEN       # noqa: E731
+    step = lambda w: max(w * GOLDEN_NUM // GOLDEN_DEN, w // 2 + 1)       # noqa: E731
     a, b = borrow_min, borrow_max
     if b - a > SEARCH_BRUTE_WIDTH:                       # solana_amm.rs: a drifted kept probe re-seeds both, so every step cuts to 3/4
         x1, x2 = b - step(b - a), a + step(b - a)

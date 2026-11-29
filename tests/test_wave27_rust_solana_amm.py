@@ -410,6 +410,57 @@ def test_search_narrows_in_logarithmic_prices_on_any_range(engine, name, hi):
         assert r["profitable"] and 10**17 < r["borrow"] < 2 * 10**17, r
 
 
+def _dlmm_cpmm_interior_hops(peak: int):
+    return [
+        {"kind": "dlmm", "active_id": 0, "bin_step": 1, "bins": [(0, 2 * Q, 0, 2 * peak), (-1, Q // 1_000, 0, 2_000_000)],
+         "swap_for_y": True, "clock_unix_ts": 1_000, **{**DLMM_PARAMS, "base_factor": 0}},
+        cpmm_hop(10**15, 10**15, 0, 1),
+    ]
+
+
+def _dlmm_cpmm_exhaustion_hops(peak: int):
+    return [
+        {"kind": "dlmm", "active_id": 0, "bin_step": 1, "bins": [(0, 1_000 * Q, 0, 1_000 * peak)],
+         "swap_for_y": True, "clock_unix_ts": 1_000, **{**DLMM_PARAMS, "base_factor": 0}},
+        cpmm_hop(10**15, 10**15, 0, 1),
+    ]
+
+
+def test_search_step_clamp_finds_exact_optima_without_closed_form(engine):
+    """Regression: without max(w * GOLDEN_NUM // GOLDEN_DEN, w // 2 + 1), widths 6 and 8 placed x1 == x2 and discarded the upper
+    half whenever closed_form_borrow was absent (transfer fees or non-CPMM hops)."""
+    step = lambda w: max(w * CB.GOLDEN_NUM // CB.GOLDEN_DEN, w // 2 + 1)   # noqa: E731
+    for w in (*range(CB.SEARCH_BRUTE_WIDTH + 1, 1_001), U64 // 2, U64 - 1, U64):
+        s = step(w)
+        x1, x2 = w - s, s
+        assert 0 < x1 < x2 < w and 4 * x1 >= w and 4 * x2 <= 3 * w, (w, x1, x2)
+    # 2-hop CPMM with transfer_fee_in_bps = 1 (closed_form_borrow is None) on hi = 6, 8, 11
+    transfer_hops = [cpmm_hop(10**12, 10**15, 0, 1, transfer_fee_in_bps=1), cpmm_hop(10**12, 10**12, 0, 1)]
+    canon = [CB._hop(h) for h in transfer_hops]
+    for hi in (6, 8, 11):
+        r = CB.fast_optimal_cycle_borrow(transfer_hops, 0, 1, hi)
+        bx, bp = max(((x, CB._optimal_borrow_py(canon, 0, 1, 0, x, x)[3]) for x in range(hi + 1)), key=lambda t: (t[1], -t[0]))
+        assert r["closed_form_borrow"] is None
+        assert (bx, r["borrow"], r["profit"]) == (hi, hi, bp), (hi, r, (bx, bp))
+    # DLMM -> CPMM on [0, 1_000_000]: interior peaks (571_411, 571_412, 571_415) and band-exhaustion peaks (8, 11)
+    for peak in (571_411, 571_412, 571_415):
+        hops = _dlmm_cpmm_interior_hops(peak)
+        canon = [CB._hop(h) for h in hops]
+        r = CB.fast_optimal_cycle_borrow(hops, 0, 1, 1_000_000)
+        bx, bp = max(((x, CB._optimal_borrow_py(canon, 0, 1, 0, x, x)[3]) for x in range(peak - 10, peak + 11)), key=lambda t: (t[1], -t[0]))
+        assert r["closed_form_borrow"] is None and r["evaluations"] < 80
+        assert (bx, r["borrow"], r["profit"]) == (peak, peak, bp), (peak, r, (bx, bp))
+    for peak in (8, 11):
+        hops = _dlmm_cpmm_exhaustion_hops(peak)
+        canon = [CB._hop(h) for h in hops]
+        r = CB.fast_optimal_cycle_borrow(hops, 0, 1, 1_000_000)
+        bx, bp = max(((x, CB._optimal_borrow_py(canon, 0, 1, 0, x, x)[3]) for x in range(peak + 1)), key=lambda t: (t[1], -t[0]))
+        assert r["closed_form_borrow"] is None and r["evaluations"] < 80
+        assert (bx, r["borrow"], r["profit"]) == (peak, peak, bp), (peak, r, (bx, bp))
+        with pytest.raises(ValueError):
+            CB.fast_optimal_cycle_borrow(hops, 0, 1, peak + 1, borrow_min=peak + 1)
+
+
 def test_mixed_cycle_search_finds_the_brute_force_optimum(engine):
     hops = _mixed_hops()
     r = CB.fast_optimal_cycle_borrow(hops, 9, 10_000, 6_000)
@@ -1080,6 +1131,23 @@ def test_rust_and_python_agree_on_gaps_and_on_drifting_searches():
         for hi in (8_088_119_724_573_015_171, 3_181_180_923_264_648_635, U64):
             got = core.solana_optimal_cycle_borrow(canon, 9, 10_000, 0, 0, hi)
             assert got == CB._optimal_borrow_py(canon, 9, 10_000, 0, 0, hi) and got[4] < 200, (name, hi, got)
+
+
+@rust
+def test_rust_and_python_agree_on_step_clamp_regressions():
+    core = CB._core
+    transfer = tuple(CB._hop(h) for h in (cpmm_hop(10**12, 10**15, 0, 1, transfer_fee_in_bps=1), cpmm_hop(10**12, 10**12, 0, 1)))
+    for hi in (6, 8, 11):
+        got = core.solana_optimal_cycle_borrow(transfer, 0, 1, 0, 0, hi)
+        assert got == CB._optimal_borrow_py(transfer, 0, 1, 0, 0, hi) and got[0] == hi and got[5] is None
+    for peak in (571_411, 571_412, 571_415):
+        canon = tuple(CB._hop(h) for h in _dlmm_cpmm_interior_hops(peak))
+        got = core.solana_optimal_cycle_borrow(canon, 0, 1, 0, 0, 1_000_000)
+        assert got == CB._optimal_borrow_py(canon, 0, 1, 0, 0, 1_000_000) and got[0] == peak and got[5] is None
+    for peak in (8, 11):
+        canon = tuple(CB._hop(h) for h in _dlmm_cpmm_exhaustion_hops(peak))
+        got = core.solana_optimal_cycle_borrow(canon, 0, 1, 0, 0, 1_000_000)
+        assert got == CB._optimal_borrow_py(canon, 0, 1, 0, 0, 1_000_000) and got[0] == peak and got[5] is None
 
 
 def _four_hop_cycle():

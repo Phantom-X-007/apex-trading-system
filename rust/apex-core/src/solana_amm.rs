@@ -997,7 +997,7 @@ pub fn optimal_cycle_borrow(
     // while it lies in the middle half of the new interval and before the new probe; otherwise both are placed afresh. Every
     // compared pair then lies in that middle half, so each step cuts the interval to at most 3/4 and the loop always narrows to
     // SEARCH_BRUTE_WIDTH: at most ~154 steps of at most two prices each over the whole u64 range, ~1 price a step in practice.
-    let step = |w: u64| (w as u128 * GOLDEN_NUM / GOLDEN_DEN) as u64;
+    let step = |w: u64| ((w as u128 * GOLDEN_NUM / GOLDEN_DEN) as u64).max(w / 2 + 1);
     let central = |r: u64, a: u64, b: u64| {
         let (off, w) = ((r - a) as u128, (b - a) as u128);
         4 * off >= w && 4 * off <= 3 * w
@@ -1971,6 +1971,55 @@ mod tests {
                     assert!((lo..=hi).contains(&out.borrow));
                 }
             }
+        }
+    }
+
+    /// Regression: without clamping step(w) >= w / 2 + 1, widths 6 and 8 collapsed x1 == x2 (step(6) = 3, step(8) = 4),
+    /// causing better(&f2, &f1) to be false and discarding the upper half whenever closed_form_borrow was absent.
+    #[test]
+    fn search_step_clamp_preserves_distinct_probes_and_exact_optima() {
+        let step = |w: u64| ((w as u128 * GOLDEN_NUM / GOLDEN_DEN) as u64).max(w / 2 + 1);
+        for w in (SEARCH_BRUTE_WIDTH + 1..=1_000).chain([u64::MAX / 2, u64::MAX - 1, u64::MAX]) {
+            let s = step(w);
+            let (x1, x2) = (w - s, s);
+            assert!(0 < x1 && x1 < x2 && x2 < w, "w={w}, x1={x1}, x2={x2}");
+            assert!(4 * x1 as u128 >= w as u128 && 4 * x2 as u128 <= 3 * w as u128, "w={w}, x1={x1}, x2={x2}");
+        }
+        // 2-hop CPMM with Token-2022 transfer_fee_in_bps = 1 (no closed_form_borrow) on hi = 6, 8, 11
+        let mut p1 = cp(1_000_000_000_000, 1_000_000_000_000_000, 0, 1);
+        p1.transfer_in.bps = 1;
+        let transfer_hops = [Hop::Cpmm(p1), Hop::Cpmm(cp(1_000_000_000_000, 1_000_000_000_000, 0, 1))];
+        for hi in [6u64, 8, 11] {
+            let r = optimal_cycle_borrow(&transfer_hops, 0, 1, 0, 0, hi).unwrap();
+            let (bx, bp) = brute(&transfer_hops, 0, 1, 0, hi).unwrap();
+            assert_eq!(r.closed_form_borrow, None);
+            assert_eq!((bx, r.borrow, r.profit), (hi, hi, bp), "hi={hi}");
+        }
+        // DLMM -> CPMM on [0, 1_000_000] (no closed_form_borrow): interior peaks that previously hit width 8,
+        // and band-exhaustion peaks that previously hit width 6.
+        let deep_cpmm = Hop::Cpmm(cp(1_000_000_000_000_000, 1_000_000_000_000_000, 0, 1));
+        for peak in [571_411u64, 571_412, 571_415] {
+            let hops = [
+                Hop::Dlmm(dl(0, &[(0, 2 * Q, 0, 2 * peak), (-1, Q / 1_000, 0, 2_000_000)], true, params(0, 0), 1_000)),
+                deep_cpmm.clone(),
+            ];
+            let r = optimal_cycle_borrow(&hops, 0, 1, 0, 0, 1_000_000).unwrap();
+            let (bx, bp) = brute(&hops, 0, 1, peak - 10, peak + 10).unwrap();
+            assert_eq!(r.closed_form_borrow, None);
+            assert_eq!((bx, r.borrow, r.profit), (peak, peak, bp), "interior peak={peak}");
+            assert!(r.evaluations < 80, "{}", r.evaluations);
+        }
+        for peak in [8u64, 11] {
+            let hops = [
+                Hop::Dlmm(dl(0, &[(0, 1_000 * Q, 0, 1_000 * peak)], true, params(0, 0), 1_000)),
+                deep_cpmm.clone(),
+            ];
+            let r = optimal_cycle_borrow(&hops, 0, 1, 0, 0, 1_000_000).unwrap();
+            let (bx, bp) = brute(&hops, 0, 1, 0, peak + 5).unwrap();
+            assert_eq!(r.closed_form_borrow, None);
+            assert_eq!((bx, r.borrow, r.profit), (peak, peak, bp), "exhaustion peak={peak}");
+            assert!(optimal_cycle_borrow(&hops, 0, 1, 0, peak + 1, peak + 1).is_err());
+            assert!(r.evaluations < 80, "{}", r.evaluations);
         }
     }
 
