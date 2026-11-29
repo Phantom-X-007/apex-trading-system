@@ -1270,7 +1270,11 @@ def compute_causal_ic(
                 if k >= 2:
                     var_s = sum(((x - mean_s) * (x - mean_s) for x in spearman_list), _ZERO) / Decimal(k - 1)
                     std_s = var_s.sqrt() if var_s > _ZERO else _ZERO
-                    ir_s = (mean_s / std_s) if std_s > _ZERO else _ZERO
+                    if std_s <= Decimal("1e-24"):
+                        std_s = _ZERO
+                        ir_s = _ZERO
+                    else:
+                        ir_s = mean_s / std_s
                 else:
                     std_s = _ZERO
                     ir_s = _ZERO
@@ -1685,6 +1689,174 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_atomic(args.out, payload + "\n")
     print(payload)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Wave 30-C opt-in closed-family & IC-weighted turnover-penalized hook (100% backwards-compatible)
+# ---------------------------------------------------------------------------
+
+
+def combine_ic_weighted_alpha_with_family_gate(
+    observations: Iterable[SignalObservation | Mapping],
+    now_ms: int,
+    *,
+    closed_families: Iterable[str] = (),
+    ic_attribution: Mapping[str, object] | None = None,
+    signal_weights: Mapping[str, Decimal | int | float | str] | None = None,
+    priority_order: Sequence[str] | None = None,
+    min_ic_floor: Decimal | int | str = _ZERO,
+    turnover_penalty_by_family: Mapping[str, Decimal | int | float | str] | None = None,
+    cfg: AlphaCombinerConfig | Mapping | None = None,
+) -> dict:
+    """Opt-in Wave 30-C hook: reject closed families, weight by causal IC with turnover penalty, and orthogonalize.
+
+    Strictly causal, exact-Decimal, fail-closed on forbidden keys or invalid thresholds.
+    """
+    now_ms = _check_now_ms(now_ms)
+    config = _resolve_config(cfg)
+    ic_floor = _parse_decimal_strict(min_ic_floor, "min_ic_floor")
+    if isinstance(observations, (str, bytes, Mapping)):
+        raise ValueError("observations must be an iterable of SignalObservation or mapping records")
+    if isinstance(closed_families, (str, bytes, Mapping)):
+        raise ValueError("closed_families must be an iterable of family names")
+
+    with localcontext(_CALC_CONTEXT):
+        closed_set: set[str] = set()
+        for raw_fam in closed_families:
+            try:
+                closed_set.add(_validate_ident(raw_fam, "closed_family"))
+            except _Reject as exc:
+                raise ValueError(f"closed_families: {exc.reason}") from None
+
+        tp_map: dict[str, Decimal] = {}
+        if turnover_penalty_by_family is not None:
+            if not isinstance(turnover_penalty_by_family, Mapping) or _has_forbidden_keys(turnover_penalty_by_family):
+                raise ValueError("invalid turnover_penalty_by_family")
+            for raw_k, raw_v in turnover_penalty_by_family.items():
+                try:
+                    fam = _validate_ident(raw_k, "signal_name")
+                except _Reject as exc:
+                    raise ValueError(f"turnover_penalty_by_family key: {exc.reason}") from None
+                tp_map[fam] = _parse_decimal_strict(raw_v, f"turnover_penalty_by_family[{fam}]", nonnegative=True)
+
+        base_weights: dict[str, Decimal] | None = None
+        if signal_weights is not None:
+            if not isinstance(signal_weights, Mapping) or _has_forbidden_keys(signal_weights):
+                raise ValueError("invalid signal_weights")
+            base_weights = {}
+            for raw_k, raw_v in signal_weights.items():
+                try:
+                    fam = _validate_ident(raw_k, "signal_name")
+                except _Reject as exc:
+                    raise ValueError(f"signal_weights key: {exc.reason}") from None
+                base_weights[fam] = _parse_decimal_strict(raw_v, f"signal_weights[{fam}]", nonnegative=True)
+
+        # Extract causal Spearman IC per family if `ic_attribution` is provided (accepts compute_causal_ic output or flat map).
+        ic_scores: dict[str, Decimal] = {}
+        if ic_attribution is not None:
+            if not isinstance(ic_attribution, Mapping) or _has_forbidden_keys(ic_attribution):
+                raise ValueError("invalid ic_attribution")
+            by_sig = ic_attribution.get("by_signal")
+            if isinstance(by_sig, Mapping):
+                for raw_fam, row in by_sig.items():
+                    try:
+                        fam = _validate_ident(raw_fam, "signal_name")
+                    except _Reject as exc:
+                        raise ValueError(f"ic_attribution key: {exc.reason}") from None
+                    if isinstance(row, Mapping) and "mean_spearman_ic" in row:
+                        ic_scores[fam] = _parse_decimal_strict(row["mean_spearman_ic"], f"ic[{fam}]")
+            else:
+                for raw_fam, raw_ic in ic_attribution.items():
+                    try:
+                        fam = _validate_ident(raw_fam, "signal_name")
+                    except _Reject as exc:
+                        raise ValueError(f"ic_attribution key: {exc.reason}") from None
+                    ic_scores[fam] = _parse_decimal_strict(raw_ic, f"ic[{fam}]")
+
+        # Filter closed families deterministically before normalization & orthogonalization.
+        gate_rejections: list[dict] = []
+        rejected_closed: set[str] = set()
+        surviving_obs: list[SignalObservation | Mapping] = []
+        present_families: set[str] = set()
+        for raw in observations:
+            if isinstance(raw, SignalObservation):
+                sig_raw = raw.signal_name
+            elif isinstance(raw, Mapping):
+                if _has_forbidden_keys(raw):
+                    surviving_obs.append(raw)
+                    continue
+                sig_raw = raw.get("signal_name")
+            else:
+                surviving_obs.append(raw)
+                continue
+
+            sig_clean: str | None = None
+            if isinstance(sig_raw, str):
+                try:
+                    sig_clean = _validate_ident(sig_raw, "signal_name")
+                except _Reject:
+                    sig_clean = None
+            if sig_clean is not None and sig_clean in closed_set:
+                rejected_closed.add(sig_clean)
+                _, asset_lbl = _obs_label(raw)
+                rej_row = {"kind": "signal", "signal_name": sig_clean, "reason": "closed_signal_family"}
+                if asset_lbl is not None:
+                    rej_row["asset"] = asset_lbl
+                gate_rejections.append(rej_row)
+                continue
+            if sig_clean is not None:
+                present_families.add(sig_clean)
+            surviving_obs.append(raw)
+
+        # Build causal IC-weighted, turnover-penalized weights across surviving families.
+        ic_gated: list[str] = []
+        computed_weights: dict[str, Decimal] | None = None
+        if ic_scores or tp_map or base_weights is not None:
+            computed_weights = {}
+            all_fams = sorted(present_families | set(ic_scores) | set(base_weights or {}))
+            for fam in all_fams:
+                if fam in closed_set:
+                    continue
+                prior_w = _ONE if base_weights is None else base_weights.get(fam, _ZERO)
+                if fam in ic_scores:
+                    fam_ic = ic_scores[fam]
+                    if fam_ic <= ic_floor:
+                        computed_weights[fam] = _ZERO
+                        if fam in present_families:
+                            ic_gated.append(fam)
+                            gate_rejections.append({
+                                "kind": "signal",
+                                "signal_name": fam,
+                                "reason": "ic_below_floor",
+                            })
+                        continue
+                    raw_w = prior_w * (fam_ic - ic_floor if ic_floor > _ZERO else fam_ic)
+                else:
+                    raw_w = prior_w
+                tp_bp = tp_map.get(fam, _ZERO)
+                denom = _ONE + tp_bp / Decimal("100")
+                computed_weights[fam] = _q(max(_ZERO, raw_w / denom), _SCORE_QUANT)
+
+        combined = combine_alpha_signals(
+            surviving_obs,
+            now_ms,
+            signal_weights=computed_weights,
+            priority_order=priority_order,
+            cfg=config,
+        )
+        all_rejections = _sort_rejections(list(combined["rejections"]) + gate_rejections)
+        return {
+            **combined,
+            "rejections": all_rejections,
+            "rejected_closed_families": sorted(rejected_closed),
+            "ic_gated_families": sorted(ic_gated),
+            "turnover_penalties_bp": {k: _q(v, _SCORE_QUANT) for k, v in sorted(tp_map.items())},
+            "ic_weights_used": (
+                {}
+                if computed_weights is None
+                else {k: _q(v, _SCORE_QUANT) for k, v in sorted(computed_weights.items())}
+            ),
+        }
 
 
 if __name__ == "__main__":

@@ -1503,5 +1503,209 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-C opt-in alpha-conditioning & box-stress hooks (100% backwards-compatible)
+# ---------------------------------------------------------------------------
+
+_BOX_STRESS_START_BP = Decimal("100")
+_BOX_STRESS_CRISIS_BP = Decimal("180")
+_BOX_STRESS_BASE_MULT = Decimal("0.75")
+_BOX_STRESS_SLOPE_PER_BP = Decimal("0.005")
+_BOX_STRESS_FLOOR_MULT = Decimal("0.20")
+_VALID_MESH_ACTION_MODES: frozenset[str] = frozenset({"NORMAL", "REDUCE_ONLY", "HALT", "FLATTEN"})
+_VALID_SLEEVE_ARCHETYPES: frozenset[str] = frozenset({"balanced", "trend", "mean_reversion", "carry"})
+
+_REGIME_ARCHETYPE_MULTIPLIERS: dict[str, dict[str, Decimal]] = {
+    REGIME_TRENDING_CALM: {
+        "balanced": Decimal("1.00"),
+        "trend": Decimal("1.10"),
+        "mean_reversion": Decimal("0.85"),
+        "carry": Decimal("0.95"),
+    },
+    REGIME_MEAN_REVERTING: {
+        "balanced": Decimal("1.00"),
+        "trend": Decimal("0.85"),
+        "mean_reversion": Decimal("1.05"),
+        "carry": Decimal("1.05"),
+    },
+    REGIME_VOL_EXPANSION: {
+        "balanced": Decimal("0.75"),
+        "trend": Decimal("0.80"),
+        "mean_reversion": Decimal("0.65"),
+        "carry": Decimal("0.70"),
+    },
+    REGIME_CORRELATION_CRISIS: {
+        "balanced": Decimal("0.45"),
+        "trend": Decimal("0.40"),
+        "mean_reversion": Decimal("0.35"),
+        "carry": Decimal("0.50"),
+    },
+    REGIME_LIQUIDITY_CRUNCH: {
+        "balanced": Decimal("0.25"),
+        "trend": Decimal("0.20"),
+        "mean_reversion": Decimal("0.15"),
+        "carry": Decimal("0.25"),
+    },
+    REGIME_UNDETERMINED: {
+        "balanced": Decimal("0.00"),
+        "trend": Decimal("0.00"),
+        "mean_reversion": Decimal("0.00"),
+        "carry": Decimal("0.00"),
+    },
+}
+
+
+def compute_box_stress_multiplier(box_stress_bp: object = None) -> dict:
+    """Exact-Decimal C10 box-spread stress throttle (>= 100 bp over T-bill smoothly cuts leverage)."""
+    with localcontext(_CALC_CONTEXT):
+        if box_stress_bp is None:
+            return {
+                "box_stress_bp": None,
+                "box_stress_state": "NORMAL",
+                "box_stress_multiplier": Decimal("1.0000"),
+            }
+        bp = _parse_decimal(box_stress_bp, "box_stress_bp", nonnegative=True)
+        if bp < _BOX_STRESS_START_BP:
+            return {
+                "box_stress_bp": _q(bp, _Q4),
+                "box_stress_state": "NORMAL",
+                "box_stress_multiplier": Decimal("1.0000"),
+            }
+        excess = bp - _BOX_STRESS_START_BP
+        raw_mult = _BOX_STRESS_BASE_MULT - _BOX_STRESS_SLOPE_PER_BP * excess
+        mult = max(_BOX_STRESS_FLOOR_MULT, min(_ONE, raw_mult))
+        state = "CRISIS" if bp >= _BOX_STRESS_CRISIS_BP else "STRESS"
+        return {
+            "box_stress_bp": _q(bp, _Q4),
+            "box_stress_state": state,
+            "box_stress_multiplier": _q(mult, _Q4),
+        }
+
+
+def regime_to_defcon_level(
+    regime: str,
+    *,
+    box_stress_bp: object = None,
+    fail_closed: bool = False,
+) -> str:
+    """Deterministically map regime + box-spread stress + fail-closed state to APEX DEFCON level."""
+    if type(fail_closed) is not bool:
+        raise RegimeInputError("invalid_bool", "fail_closed")
+    if not isinstance(regime, str) or regime not in (*REGIMES, REGIME_UNDETERMINED):
+        raise RegimeInputError("invalid_regime", "regime")
+    box_info = compute_box_stress_multiplier(box_stress_bp)
+    box_state = box_info["box_stress_state"]
+
+    # Severe / fail-closed conditions map to DEFCON_2_SEVERE (reduce-only defensive floor; never blocks exits).
+    if fail_closed or regime in (REGIME_UNDETERMINED, REGIME_LIQUIDITY_CRUNCH) or box_state == "CRISIS":
+        return "DEFCON_2_SEVERE"
+    if regime == REGIME_CORRELATION_CRISIS or box_state == "STRESS":
+        return "DEFCON_3_ELEVATED"
+    if regime == REGIME_VOL_EXPANSION:
+        return "DEFCON_4_GUARDED"
+    return "DEFCON_5_CALM"
+
+
+def condition_alpha_for_regime(
+    scores_by_asset: Mapping[str, object],
+    *,
+    regime: str,
+    confidence_pct: object = Decimal("100.00"),
+    recommended_gross_cap_multiplier: object | None = None,
+    box_stress_bp: object = None,
+    sleeve_archetype: str = "balanced",
+    action_mode: str = "NORMAL",
+    current_weights: Mapping[str, object] | None = None,
+) -> dict:
+    """Opt-in Wave 30-C hook: condition cross-sectional alpha scores by regime & box stress.
+
+    Exact Decimal, strictly causal, fail-closed on invalid regime/numbers, and NEVER blocks
+    risk-reducing signals (`REDUCE_ONLY`, `HALT`, `FLATTEN` always remain risk-reduction exempt).
+    """
+    if not isinstance(scores_by_asset, Mapping) or _has_forbidden_keys(scores_by_asset):
+        raise RegimeInputError("invalid_scores", "scores_by_asset")
+    if current_weights is not None and (not isinstance(current_weights, Mapping) or _has_forbidden_keys(current_weights)):
+        raise RegimeInputError("invalid_current_weights", "current_weights")
+    if not isinstance(regime, str) or regime not in (*REGIMES, REGIME_UNDETERMINED):
+        raise RegimeInputError("invalid_regime", "regime")
+    if not isinstance(sleeve_archetype, str) or sleeve_archetype not in _VALID_SLEEVE_ARCHETYPES:
+        raise RegimeInputError("invalid_sleeve_archetype", "sleeve_archetype")
+    if not isinstance(action_mode, str) or action_mode not in _VALID_MESH_ACTION_MODES:
+        raise RegimeInputError("invalid_action_mode", "action_mode")
+
+    with localcontext(_CALC_CONTEXT):
+        conf = _parse_decimal(confidence_pct, "confidence_pct", nonnegative=True)
+        if conf > _HUNDRED:
+            raise RegimeInputError("out_of_range", "confidence_pct")
+        default_cap = FAIL_CLOSED_GROSS_CAP if regime == REGIME_UNDETERMINED else REGIME_GROSS_CAP[regime]
+        gross_cap = (
+            default_cap
+            if recommended_gross_cap_multiplier is None
+            else _parse_decimal(recommended_gross_cap_multiplier, "recommended_gross_cap_multiplier", nonnegative=True)
+        )
+        if gross_cap > _ONE:
+            raise RegimeInputError("out_of_range", "recommended_gross_cap_multiplier")
+
+        box_info = compute_box_stress_multiplier(box_stress_bp)
+        box_mult: Decimal = box_info["box_stress_multiplier"]
+        arch_target = _REGIME_ARCHETYPE_MULTIPLIERS[regime][sleeve_archetype]
+
+        # Blend smoothly from neutral 1.00 toward the regime multiplier using decision conviction (conf in [50, 100]).
+        # For UNDETERMINED (fail-closed) or gross_cap == 0, keep exact 0.00 new-risk multiplier.
+        if regime == REGIME_UNDETERMINED or gross_cap == _ZERO:
+            alpha_mult = _ZERO
+            eff_gross_cap = _ZERO
+        else:
+            tilt_weight = max(_ZERO, min(_ONE, (conf - _FIFTY) / _FIFTY))
+            blended_arch = _ONE + tilt_weight * (arch_target - _ONE)
+            raw_mult = blended_arch * box_mult
+            eff_gross_cap = min(gross_cap, box_mult)
+            if regime in (REGIME_VOL_EXPANSION, REGIME_CORRELATION_CRISIS, REGIME_LIQUIDITY_CRUNCH) or box_mult < _ONE:
+                alpha_mult = min(raw_mult, eff_gross_cap)
+            else:
+                alpha_mult = min(Decimal("1.15"), raw_mult)
+
+        alpha_mult = _q(alpha_mult, _Q6)
+        eff_gross_cap = _q(eff_gross_cap, _Q4)
+
+        parsed_curr: dict[str, Decimal] = {}
+        for raw_a, raw_w in (current_weights or {}).items():
+            asset = _validate_ident(raw_a, "current_weights.asset")
+            parsed_curr[asset] = _parse_decimal(raw_w, f"current_weights.{asset}")
+
+        conditioned: dict[str, Decimal] = {}
+        for raw_a, raw_s in sorted(scores_by_asset.items()):
+            asset = _validate_ident(raw_a, "scores_by_asset.asset")
+            score = _parse_decimal(raw_s, f"scores_by_asset.{asset}")
+            if action_mode == "FLATTEN":
+                conditioned[asset] = _ZERO.quantize(_Q8)
+                continue
+            scaled = score * alpha_mult
+            if action_mode in ("REDUCE_ONLY", "HALT"):
+                cur_w = parsed_curr.get(asset, _ZERO)
+                # Preserve risk-reducing direction only (score opposing current weight); zero any risk addition.
+                if cur_w == _ZERO or (scaled * cur_w > _ZERO):
+                    scaled = _ZERO
+            conditioned[asset] = _q(scaled, _Q8)
+
+        return {
+            "regime": regime,
+            "sleeve_archetype": sleeve_archetype,
+            "action_mode": action_mode,
+            "reduce_only_exempt": True,
+            "box_stress_bp": box_info["box_stress_bp"],
+            "box_stress_state": box_info["box_stress_state"],
+            "box_stress_multiplier": box_mult,
+            "regime_alpha_multiplier": alpha_mult,
+            "effective_gross_cap_multiplier": eff_gross_cap,
+            "effective_defcon": regime_to_defcon_level(
+                regime,
+                box_stress_bp=box_stress_bp,
+                fail_closed=(regime == REGIME_UNDETERMINED),
+            ),
+            "conditioned_scores": conditioned,
+        }
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

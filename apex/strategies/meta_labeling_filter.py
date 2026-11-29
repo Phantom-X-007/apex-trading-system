@@ -1538,3 +1538,215 @@ def result_to_json_dict(
             records.append(rec)
         out["timeseries"] = records
     return out
+
+
+# ------------------------------------------------------------------------------------------------ 8. Wave 30-C Opt-In Hooks
+_VALID_MESH_ACTION_MODES = frozenset({"NORMAL", "REDUCE_ONLY", "HALT", "FLATTEN"})
+
+
+def _logit_clipped(p: np.ndarray) -> np.ndarray:
+    p_clip = np.clip(np.asarray(p, dtype=np.float64), _PROB_CLIP_EPS, 1.0 - _PROB_CLIP_EPS)
+    return np.log(p_clip / (1.0 - p_clip))
+
+
+def calibrate_meta_probabilities_oos(
+    historical_raw_probs: Sequence[float],
+    historical_labels: Sequence[int],
+    *,
+    candidate_probs_by_asset: Mapping[str, float],
+    min_events: int = 10,
+    min_prob: float = 0.52,
+    max_prob: float = 0.80,
+    power: float = 1.0,
+    sizing_method: Literal["power", "smoothstep"] = "power",
+    shrinkage_prior: float = 0.50,
+    l2_reg: float = 1.0,
+) -> Dict[str, Any]:
+    """Opt-in Wave 30-C hook: strictly causal OOS Platt/L2 probability calibration & bet sizing.
+
+    Calibrates candidate asset probabilities strictly from resolved historical `(raw_prob, label)`
+    events that have already cleared barrier resolution + embargo before `now_ms`.
+    When fewer than `min_events` resolved outcomes exist, shrinks candidate probabilities
+    conservatively toward `shrinkage_prior` (default 0.50) so uncalibrated noise is cut cleanly.
+    """
+    if isinstance(min_events, bool) or int(min_events) < 2:
+        raise ValueError(f"min_events must be an integer >= 2, got {min_events!r}")
+    if not (math.isfinite(shrinkage_prior) and 0.0 < shrinkage_prior < 1.0):
+        raise ValueError(f"shrinkage_prior must be finite in (0, 1), got {shrinkage_prior!r}")
+    if not (math.isfinite(l2_reg) and l2_reg >= 0.0):
+        raise ValueError(f"l2_reg must be finite and >= 0.0, got {l2_reg!r}")
+    if not (math.isfinite(min_prob) and math.isfinite(max_prob) and 0.0 <= min_prob < max_prob <= 1.0):
+        raise ValueError(f"Require 0.0 <= min_prob < max_prob <= 1.0, got ({min_prob!r}, {max_prob!r})")
+    if not (math.isfinite(power) and power > 0.0):
+        raise ValueError(f"power must be finite and > 0.0, got {power!r}")
+    if sizing_method not in ("power", "smoothstep"):
+        raise ValueError(f"sizing_method must be 'power' or 'smoothstep', got {sizing_method!r}")
+    if not isinstance(candidate_probs_by_asset, Mapping):
+        raise TypeError("candidate_probs_by_asset must be a Mapping")
+
+    hist_p = np.asarray(list(historical_raw_probs), dtype=np.float64).reshape(-1)
+    hist_y = np.asarray(list(historical_labels), dtype=np.float64).reshape(-1)
+    if len(hist_p) != len(hist_y):
+        raise ValueError(f"Length mismatch: historical_raw_probs ({len(hist_p)}) != historical_labels ({len(hist_y)})")
+    if len(hist_p) > 0:
+        if not np.all(np.isfinite(hist_p)) or np.any((hist_p < 0.0) | (hist_p > 1.0)):
+            raise ValueError("historical_raw_probs must be finite and in [0, 1]")
+        if not np.all(np.isfinite(hist_y)) or not np.all((hist_y == 0.0) | (hist_y == 1.0)):
+            raise ValueError("historical_labels must be binary finite labels strictly in {0, 1}")
+
+    clean_candidates: Dict[str, float] = {}
+    for asset, raw_val in sorted(candidate_probs_by_asset.items()):
+        if isinstance(raw_val, bool):
+            raise ValueError(f"candidate probability for {asset!r} must not be bool")
+        val = float(raw_val)
+        if not math.isfinite(val) or val < 0.0 or val > 1.0:
+            raise ValueError(f"candidate probability for {asset!r} must be finite in [0, 1], got {raw_val!r}")
+        clean_candidates[str(asset)] = val
+
+    n_hist = int(len(hist_p))
+    if n_hist > 0:
+        base_rate = float(np.mean(hist_y))
+        brier_raw = float(np.mean((hist_p - hist_y) ** 2))
+        pred_pos = hist_p >= float(min_prob)
+        n_pos_pred = int(np.sum(pred_pos))
+        empirical_precision = float(np.mean(hist_y[pred_pos])) if n_pos_pred > 0 else base_rate
+    else:
+        base_rate = float(shrinkage_prior)
+        brier_raw = 0.25
+        empirical_precision = float(shrinkage_prior)
+
+    calibrated: Dict[str, float] = {}
+    sizes: Dict[str, float] = {}
+    passed: Dict[str, bool] = {}
+
+    if n_hist >= int(min_events):
+        # Strictly causal Platt-style L2 logistic recalibration on historical logit(p) -> y.
+        x_hist = _logit_clipped(hist_p).reshape(-1, 1)
+        fit = _fit_l2_logistic_internal(x_hist, hist_y, l2_reg=float(l2_reg))
+        cal_hist = np.array([_predict_proba_from_fit(x_hist[i], fit) for i in range(n_hist)], dtype=np.float64)
+        brier_cal = float(np.mean((cal_hist - hist_y) ** 2))
+        # Enforce non-negative monotonic slope: if uninformative/inverted history yields negative slope, shrink to base_rate.
+        monotonic = bool(float(fit.coef[0]) >= 0.0)
+        method_used = "platt_l2_logistic" if monotonic else "base_rate_fallback_negative_slope"
+        for asset, p_raw in clean_candidates.items():
+            if monotonic:
+                x_row = _logit_clipped(np.array([p_raw], dtype=np.float64))
+                p_cal = float(_predict_proba_from_fit(x_row, fit))
+            else:
+                p_cal = float(base_rate)
+            p_cal = float(min(1.0 - _PROB_CLIP_EPS, max(_PROB_CLIP_EPS, p_cal)))
+            sz = float(meta_probability_to_size(p_cal, min_prob=min_prob, max_prob=max_prob, power=power, method=sizing_method))
+            calibrated[asset] = _safe_float(p_cal)
+            sizes[asset] = _safe_float(sz)
+            passed[asset] = bool(sz > 0.0)
+    else:
+        # Warm-up conservative shrinkage toward prior (default 0.50 -> cuts low-conviction noise).
+        weight = float(n_hist) / float(min_events)
+        method_used = "conservative_prior_shrinkage"
+        brier_cal = brier_raw
+        for asset, p_raw in clean_candidates.items():
+            p_cal = float(shrinkage_prior + weight * (p_raw - shrinkage_prior))
+            p_cal = float(min(1.0 - _PROB_CLIP_EPS, max(_PROB_CLIP_EPS, p_cal)))
+            sz = float(meta_probability_to_size(p_cal, min_prob=min_prob, max_prob=max_prob, power=power, method=sizing_method))
+            calibrated[asset] = _safe_float(p_cal)
+            sizes[asset] = _safe_float(sz)
+            passed[asset] = bool(sz > 0.0)
+
+    filtered_assets = [a for a, ok in sorted(passed.items()) if not ok]
+    return _sanitize_json({
+        "n_train_events": n_hist,
+        "min_events_required": int(min_events),
+        "calibration_method": method_used,
+        "base_rate": _safe_float(base_rate),
+        "empirical_precision": _safe_float(empirical_precision),
+        "oos_brier_score": _safe_float(brier_cal),
+        "raw_brier_score": _safe_float(brier_raw),
+        "calibrated_probs": calibrated,
+        "meta_sizes": sizes,
+        "conviction_passed": passed,
+        "filtered_assets": filtered_assets,
+        "filtered_count": len(filtered_assets),
+    })
+
+
+def apply_meta_sizing_to_cross_section(
+    alpha_by_asset: Mapping[str, float],
+    calibrated_probs_by_asset: Mapping[str, float],
+    *,
+    min_prob: float = 0.52,
+    max_prob: float = 0.80,
+    power: float = 1.0,
+    sizing_method: Literal["power", "smoothstep"] = "power",
+    current_weights_by_asset: Optional[Mapping[str, float]] = None,
+    action_mode: str = "NORMAL",
+    reduce_only_assets: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Opt-in Wave 30-C hook: size cross-sectional alpha by calibrated probability with risk-reduction immunity.
+
+    Low-conviction new entries (`p_hat <= min_prob`) are cut cleanly to `0.0`, while risk reductions,
+    `reduce_only_assets`, `HALT`, and `FLATTEN` are strictly exempt from meta-labeling suppression.
+    """
+    if action_mode not in _VALID_MESH_ACTION_MODES:
+        raise ValueError(f"Unsupported action_mode: {action_mode!r}")
+    if not isinstance(alpha_by_asset, Mapping) or not isinstance(calibrated_probs_by_asset, Mapping):
+        raise TypeError("alpha_by_asset and calibrated_probs_by_asset must be Mappings")
+
+    curr_map = current_weights_by_asset or {}
+    ro_set = {str(a) for a in reduce_only_assets}
+
+    sized_alpha: Dict[str, float] = {}
+    meta_sizes: Dict[str, float] = {}
+    exempt_assets: List[str] = []
+    cut_assets: List[str] = []
+
+    for asset in sorted(set(alpha_by_asset.keys()) | set(curr_map.keys())):
+        raw_alpha = alpha_by_asset.get(asset, 0.0)
+        if isinstance(raw_alpha, bool) or not math.isfinite(float(raw_alpha)):
+            raise ValueError(f"alpha_by_asset[{asset!r}] must be finite")
+        a_val = float(raw_alpha)
+        cur_w = float(curr_map.get(asset, 0.0))
+        if not math.isfinite(cur_w):
+            raise ValueError(f"current_weights_by_asset[{asset!r}] must be finite")
+
+        if action_mode == "FLATTEN":
+            sized_alpha[asset] = 0.0
+            meta_sizes[asset] = 1.0 if cur_w != 0.0 else 0.0
+            if cur_w != 0.0:
+                exempt_assets.append(asset)
+            continue
+
+        is_reducing = (cur_w != 0.0) and (a_val * cur_w < 0.0)
+        is_ro = (asset in ro_set) or is_reducing
+
+        if is_ro:
+            # Risk reductions are NEVER suppressed by low meta-probability.
+            sized_alpha[asset] = a_val if is_reducing else 0.0
+            meta_sizes[asset] = 1.0
+            exempt_assets.append(asset)
+            continue
+
+        if action_mode in ("REDUCE_ONLY", "HALT"):
+            sized_alpha[asset] = 0.0
+            meta_sizes[asset] = 0.0
+            cut_assets.append(asset)
+            continue
+
+        p_raw = calibrated_probs_by_asset.get(asset, 0.0)
+        if isinstance(p_raw, bool) or not math.isfinite(float(p_raw)):
+            sz = 0.0
+        else:
+            sz = float(meta_probability_to_size(float(p_raw), min_prob=min_prob, max_prob=max_prob, power=power, method=sizing_method))
+
+        meta_sizes[asset] = _safe_float(sz)
+        sized_alpha[asset] = _safe_float(a_val * sz)
+        if sz <= 0.0 and a_val != 0.0:
+            cut_assets.append(asset)
+
+    return _sanitize_json({
+        "action_mode": action_mode,
+        "reduce_only_exempt": True,
+        "meta_sizes": meta_sizes,
+        "sized_alpha": sized_alpha,
+        "exempt_assets": exempt_assets,
+        "cut_low_conviction_assets": cut_assets,
+    })

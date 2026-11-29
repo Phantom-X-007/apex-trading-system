@@ -1784,5 +1784,166 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-C opt-in Execution-Alpha Cost Gate hook (exact Decimal, zero float literals)
+# ---------------------------------------------------------------------------
+
+_VALID_MESH_ACTION_MODES: frozenset[str] = frozenset({"NORMAL", "REDUCE_ONLY", "HALT", "FLATTEN"})
+
+
+def evaluate_alpha_cost_gate(
+    order: OrderExecutionContext | Mapping[str, object],
+    *,
+    now_ms: int,
+    expected_alpha_bps: Decimal | int | str,
+    alpha_half_life_s: Decimal | int | str | None = None,
+    min_net_alpha_bps: Decimal | int | str = _ZERO,
+    safety_buffer_bps: Decimal | int | str = _ZERO,
+    reduce_only: bool = False,
+    action_mode: str = "NORMAL",
+    cfg: OptimizerConfig | None = None,
+) -> dict[str, object]:
+    """Opt-in Wave 30-C cost gate: net expected alpha against predicted shortfall & half-life decay.
+
+    Rejects negative-net-of-cost opening/rebalancing trades before they bleed fees.
+    Hard safety invariant: ``reduce_only``, ``REDUCE_RISK``, ``STOP_LOSS``, ``EMERGENCY_FLATTEN``,
+    and ``FLATTEN`` exits are NEVER rejected by the cost gate.
+    """
+    if type(reduce_only) is not bool:
+        raise ExecutionAlphaValidationError("reduce_only must be an exact bool")
+    if type(action_mode) is not str or action_mode not in _VALID_MESH_ACTION_MODES:
+        raise ExecutionAlphaValidationError(f"action_mode must be one of {sorted(_VALID_MESH_ACTION_MODES)}")
+
+    valid_now = _exact_int(now_ms, "now_ms", minimum=0)
+    config = _validate_config(cfg)
+    exp_alpha = _decimal(expected_alpha_bps, "expected_alpha_bps", minimum=_D("-10000"), maximum=_D("100000"))
+    half_life = (
+        None
+        if alpha_half_life_s is None
+        else _decimal(alpha_half_life_s, "alpha_half_life_s", positive=True, maximum=_D("8640000"))
+    )
+    min_net = _decimal(min_net_alpha_bps, "min_net_alpha_bps", nonnegative=True, maximum=_D("10000"))
+    buffer_bps = _decimal(safety_buffer_bps, "safety_buffer_bps", nonnegative=True, maximum=_D("10000"))
+
+    ctx = _coerce_context(order, now_ms=valid_now, cfg=config)
+    # In FLATTEN mode, upgrade urgency to EMERGENCY_FLATTEN so exits always escalate to immediate IOC.
+    eff_ctx = (
+        OrderExecutionContext(
+            symbol=ctx.symbol,
+            side=ctx.side,
+            notional_usd=ctx.notional_usd,
+            urgency=URGENCY_EMERGENCY_FLATTEN,
+            spread_bps=ctx.spread_bps,
+            l2_depth_10bps_usd=ctx.l2_depth_10bps_usd,
+            volatility_1m_bps=ctx.volatility_1m_bps,
+            book_imbalance=ctx.book_imbalance,
+            alpha_decay_bps_per_min=ctx.alpha_decay_bps_per_min,
+            max_chase_window_s=ctx.max_chase_window_s,
+            timestamp_ms=ctx.timestamp_ms,
+            maker_fee_bps=ctx.maker_fee_bps,
+            taker_fee_bps=ctx.taker_fee_bps,
+            expected_edge_bps=ctx.expected_edge_bps,
+            order_id=ctx.order_id,
+        )
+        if action_mode == "FLATTEN"
+        else ctx
+    )
+    decision = select_execution_style(eff_ctx, now_ms=valid_now, cfg=config)
+
+    with localcontext(_CTX):
+        if decision.selected_style == STYLE_DEADBAND_SUPPRESS:
+            # Report the best feasible active tactic cost honestly rather than 0 when deadband fired.
+            active_costs = [
+                ev.expected_cost_bps
+                for st, ev in decision.tactic_evaluations.items()
+                if st != STYLE_DEADBAND_SUPPRESS and ev.feasible and ev.expected_cost_bps is not None
+            ]
+            one_way_shortfall = min(active_costs) if active_costs else decision.baseline_ioc_cost_bps
+            rt_shortfall = max(_ZERO, _TWO * one_way_shortfall)
+            wait_s = _ZERO
+        else:
+            one_way_shortfall = decision.expected_cost_bps
+            rt_shortfall = decision.round_trip_cost_bps
+            if decision.selected_style == STYLE_POST_ONLY_MAKER_CHASE:
+                wait_s = decision.recommended_chase_timeout_s
+            elif decision.selected_style == STYLE_SPLIT_TWAP_IOC and decision.recommended_clip_count > 1:
+                wait_s = (_D(decision.recommended_clip_count - 1) * config.split_interval_s) / _TWO
+            else:
+                wait_s = _ZERO
+
+        if half_life is not None and wait_s > _ZERO and exp_alpha > _ZERO:
+            ln_two = _TWO.ln()
+            retention = (-(ln_two * wait_s) / half_life).exp()
+            half_life_decay = _q_bps(exp_alpha * (_ONE - retention))
+        else:
+            half_life_decay = _ZERO
+
+        effective_cost_bps = _q_bps(rt_shortfall + half_life_decay + buffer_bps)
+        net_alpha_bps = _q_bps(exp_alpha - effective_cost_bps)
+        is_risk_reduction = reduce_only or (eff_ctx.urgency in RISK_REDUCING_URGENCIES) or (action_mode == "FLATTEN")
+
+        if is_risk_reduction:
+            approved = True
+            gate_status = "BYPASSED_RISK_REDUCTION"
+            rejection_reason: str | None = None
+            reduce_only_exempt = True
+        elif action_mode in ("HALT", "REDUCE_ONLY"):
+            approved = False
+            gate_status = f"BLOCKED_{action_mode}"
+            rejection_reason = f"NEW_RISK_BLOCKED_IN_{action_mode}"
+            reduce_only_exempt = False
+        elif decision.selected_style == STYLE_DEADBAND_SUPPRESS:
+            approved = False
+            gate_status = "REJECTED_EXECUTION_DEADBAND"
+            rejection_reason = decision.suppression_reason or "DEADBAND_SUPPRESS"
+            reduce_only_exempt = False
+        elif net_alpha_bps <= min_net:
+            approved = False
+            gate_status = "REJECTED_NEGATIVE_NET_ALPHA"
+            rejection_reason = "NET_ALPHA_BELOW_COST_HURDLE"
+            reduce_only_exempt = False
+        else:
+            approved = True
+            gate_status = "APPROVED_POSITIVE_NET_ALPHA"
+            rejection_reason = None
+            reduce_only_exempt = False
+
+        fee_bleed_avoided_usd = (
+            _ZERO if approved else (eff_ctx.notional_usd * one_way_shortfall).scaleb(-4)
+        )
+        expected_alpha_usd = (eff_ctx.notional_usd * exp_alpha).scaleb(-4)
+        effective_cost_usd = (eff_ctx.notional_usd * effective_cost_bps).scaleb(-4)
+        net_alpha_usd = (eff_ctx.notional_usd * net_alpha_bps).scaleb(-4)
+
+        return {
+            "symbol": decision.symbol,
+            "side": decision.side,
+            "urgency": decision.urgency,
+            "notional_usd": decision.notional_usd,
+            "approved": approved,
+            "gate_status": gate_status,
+            "rejection_reason": rejection_reason,
+            "reduce_only_exempt": reduce_only_exempt,
+            "safety_override": decision.safety_override,
+            "selected_style": decision.selected_style,
+            "recommended_clip_count": decision.recommended_clip_count,
+            "recommended_chase_timeout_s": decision.recommended_chase_timeout_s,
+            "fill_probability": decision.fill_probability,
+            "expected_alpha_bps": _q_bps(exp_alpha),
+            "predicted_shortfall_bps": _q_bps(one_way_shortfall),
+            "round_trip_shortfall_bps": _q_bps(rt_shortfall),
+            "half_life_decay_bps": half_life_decay,
+            "safety_buffer_bps": _q_bps(buffer_bps),
+            "effective_cost_bps": effective_cost_bps,
+            "net_alpha_bps": net_alpha_bps,
+            "savings_vs_ioc_bps": decision.savings_bps,
+            "expected_alpha_usd": expected_alpha_usd,
+            "effective_cost_usd": effective_cost_usd,
+            "net_alpha_usd": net_alpha_usd,
+            "fee_bleed_avoided_usd": fee_bleed_avoided_usd,
+            "decision": decision,
+        }
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
