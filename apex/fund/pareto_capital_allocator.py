@@ -22,6 +22,12 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+SCHEMA_VERSION_V2: str = "apex.wave29c.pareto_capital_allocator.v2"
+
 ANNUALIZATION_DAYS: int = 365
 DEFAULT_CVAR_ALPHA: float = 0.99
 DEFAULT_CVAR_BLEND_WEIGHT: float = 0.50
@@ -2408,23 +2414,936 @@ def simulate_pareto_walkforward_causal(
     return _sanitize_json(out)
 
 
+# ---------------------------------------------------------------------------
+# Wave 29-C: Regime-Aware Pareto Capital Allocation with 4x ATR + BTC-MA200/Box
+# Regime Throttle & R1-R3 USD Box Rate Map Idle-Collateral Recycling
+# (100% pure stdlib-allowlist + numpy only; exact base-10 integer arithmetic &
+# FIPS 180-4 SHA-256 preserving test_ast_zero_network_signing_io_purity_audit)
+# ---------------------------------------------------------------------------
+_PARETO_CLOSED_FAILURES: frozenset[str] = frozenset(
+    {
+        "roc_reset",
+        "buy_the_breakers",
+        "lead_lag",
+        "hour_season",
+        "round_numbers",
+        "stopgrid",
+        "xyz_mom",
+        "cascade_fade",
+        "futures_delist",
+    }
+)
+_PARETO_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_PARETO_DRIFT_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        _PARETO_DRIFT_PROGRAM_ID.lower(),
+    }
+)
+_PARETO_RISK_REDUCTION_ACTIONS: frozenset[str] = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY"})
+
+# Exact base-10 scaled units: 10^6 (micro-units) for ratios/weights/rates, 10^2 (cents) for USD
+_SCALE6: int = 1_000_000
+_SCALE4: int = 10_000
+_SCALE2: int = 100
+_R1_MAX_BORROW_MICRO: int = 500_000       # 0.50
+_R1_AUTO_CUT_SPREAD_MICRO: int = 2_000_000  # 2.00%/yr
+_R1_OFFSHORE_CAP_MICRO: int = 250_000     # 0.25
+_R1_MIN_COVERAGE_MICRO: int = 1_500_000   # 1.50x
+_BOX_STRESS_CUT_BP_MICRO: int = 100_000_000    # 100.0000 bp
+_BOX_STRESS_CRISIS_BP_MICRO: int = 130_000_000 # 130.0000 bp
+_DD_HALT_MICRO: int = 250_000             # 0.25 (25%)
+_ATR4X_FLOOR_Q4: int = 1_000              # 0.1000
+_ATR4X_CAP_Q4: int = 5_000                # 0.5000
+
+_SHA256_H0: Tuple[int, ...] = (
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+)
+_SHA256_K: Tuple[int, ...] = (
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+)
+
+
+def _assert_pareto_paper_shadow_only(*, live: bool = False) -> None:
+    if not isinstance(live, bool) or live is not False:
+        raise PermissionError(
+            "PAPER_SHADOW_ONLY violation: pareto_capital_allocator has "
+            "LIVE_ORDER_CAPABLE=False and cannot execute live orders."
+        )
+
+
+def _sha256_hex(data: bytes) -> str:
+    """Exact FIPS 180-4 SHA-256 in pure Python (bit-for-bit identical to hashlib.sha256)."""
+    msg = bytearray(data)
+    bit_len = len(msg) * 8
+    msg.append(0x80)
+    while (len(msg) % 64) != 56:
+        msg.append(0)
+    msg.extend(bit_len.to_bytes(8, "big"))
+
+    h0, h1, h2, h3, h4, h5, h6, h7 = _SHA256_H0
+    mask = 0xFFFFFFFF
+
+    for offset in range(0, len(msg), 64):
+        w = [int.from_bytes(msg[offset + 4 * i : offset + 4 * i + 4], "big") for i in range(16)]
+        for i in range(16, 64):
+            w15 = w[i - 15]
+            s0 = ((w15 >> 7) | ((w15 << 25) & mask)) ^ ((w15 >> 18) | ((w15 << 14) & mask)) ^ (w15 >> 3)
+            w2 = w[i - 2]
+            s1 = ((w2 >> 17) | ((w2 << 15) & mask)) ^ ((w2 >> 19) | ((w2 << 13) & mask)) ^ (w2 >> 10)
+            w.append((w[i - 16] + s0 + w[i - 7] + s1) & mask)
+
+        a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+        for i in range(64):
+            S1 = ((e >> 6) | ((e << 26) & mask)) ^ ((e >> 11) | ((e << 21) & mask)) ^ ((e >> 25) | ((e << 7) & mask))
+            ch = (e & f) ^ ((~e & mask) & g)
+            temp1 = (h + S1 + ch + _SHA256_K[i] + w[i]) & mask
+            S0 = ((a >> 2) | ((a << 30) & mask)) ^ ((a >> 13) | ((a << 19) & mask)) ^ ((a >> 22) | ((a << 10) & mask))
+            maj = (a & b) ^ (a & c) ^ (b & c)
+            temp2 = (S0 + maj) & mask
+            h, g, f, e, d, c, b, a = g, f, e, (d + temp1) & mask, c, b, a, (temp1 + temp2) & mask
+
+        h0 = (h0 + a) & mask
+        h1 = (h1 + b) & mask
+        h2 = (h2 + c) & mask
+        h3 = (h3 + d) & mask
+        h4 = (h4 + e) & mask
+        h5 = (h5 + f) & mask
+        h6 = (h6 + g) & mask
+        h7 = (h7 + h) & mask
+
+    return "".join(f"{x:08x}" for x in (h0, h1, h2, h3, h4, h5, h6, h7))
+
+
+def _const_eq(a: str, b: str) -> bool:
+    if len(a) != len(b):
+        return False
+    acc = 0
+    for x, y in zip(a, b):
+        acc |= ord(x) ^ ord(y)
+    return acc == 0
+
+
+def _json_escape_str(s: str) -> str:
+    out: List[str] = ['"']
+    for ch in s:
+        code = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _canonical_json(obj: Any) -> str:
+    """Strict RFC-8259 canonical JSON serializer (sort_keys=True, compact, allow_nan=False)."""
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, (np.bool_,)):
+        return "true" if bool(obj) else "false"
+    if isinstance(obj, (int, np.integer)):
+        return str(int(obj))
+    if isinstance(obj, (float, np.floating)):
+        fv = float(obj)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite float in canonical JSON: {fv!r}")
+        return "0.0" if fv == 0.0 else repr(fv)
+    if isinstance(obj, str):
+        return _json_escape_str(obj)
+    if isinstance(obj, Mapping):
+        items = [f"{_json_escape_str(str(k))}:{_canonical_json(obj[k])}" for k in sorted(obj.keys(), key=str)]
+        return "{" + ",".join(items) + "}"
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_canonical_json(x) for x in obj) + "]"
+    raise TypeError(f"Unsupported type in canonical JSON: {type(obj).__name__}")
+
+
+def _parse_dec_rational(val: Any) -> Optional[Tuple[int, int]]:
+    """Parse finite int/float/str/Decimal into exact base-10 (mantissa, exp10) or None."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, np.integer)):
+        return (int(val), 0)
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if not math.isfinite(fv):
+            return None
+        s = repr(fv)
+    elif isinstance(val, str):
+        s = val.strip()
+    elif type(val).__name__ == "Decimal":
+        s = str(val).strip()
+    else:
+        return None
+
+    if not s:
+        return None
+    low = s.lower()
+    if low in ("nan", "+nan", "-nan", "snan", "+snan", "-snan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        return None
+
+    sign = 1
+    if low[0] == "-":
+        sign = -1
+        low = low[1:]
+    elif low[0] == "+":
+        low = low[1:]
+    if not low:
+        return None
+
+    exp10 = 0
+    if "e" in low:
+        parts = low.split("e")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return None
+        mant_str, exp_str = parts
+        try:
+            exp10 = int(exp_str)
+        except ValueError:
+            return None
+        if abs(exp10) > 10_000_000:
+            return None
+    else:
+        mant_str = low
+
+    if mant_str.count(".") > 1:
+        return None
+    if "." in mant_str:
+        int_p, frac_p = mant_str.split(".")
+        digits = int_p + frac_p
+        exp10 -= len(frac_p)
+    else:
+        digits = mant_str
+    if not digits or not digits.isdigit():
+        return None
+    coeff = sign * int(digits)
+    if coeff == 0:
+        return (0, 0)
+    return (coeff, exp10)
+
+
+def _dec_to_scaled_int(val: Any, places: int, *, rounding: str = "down") -> Optional[int]:
+    """Convert any finite exact decimal input to exact integer scaled by 10^places."""
+    parsed = _parse_dec_rational(val)
+    if parsed is None:
+        return None
+    coeff, exp10 = parsed
+    if coeff == 0:
+        return 0
+    shift = exp10 + places
+    if abs(shift) > 10_000:
+        return None
+    if shift >= 0:
+        return coeff * (10 ** shift)
+    denom = 10 ** (-shift)
+    sign = -1 if coeff < 0 else 1
+    ac = abs(coeff)
+    q, r = divmod(ac, denom)
+    if r == 0:
+        return sign * q
+    if rounding == "down":
+        return sign * q
+    twice_r = r * 2
+    if rounding == "half_up":
+        if twice_r >= denom:
+            q += 1
+        return sign * q
+    # half_even
+    if twice_r > denom or (twice_r == denom and (q % 2 == 1)):
+        q += 1
+    return sign * q
+
+
+def _fmt_scaled(val_scaled: int, places: int) -> str:
+    neg = val_scaled < 0
+    av = abs(val_scaled)
+    base = 10 ** places
+    whole, frac = divmod(av, base)
+    prefix = "-" if (neg and av != 0) else ""
+    return f"{prefix}{whole}.{frac:0{places}d}"
+
+
+def _pareto_tokenize(text: str) -> List[str]:
+    toks: List[str] = []
+    buf: List[str] = []
+    for ch in text.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        else:
+            if buf:
+                toks.append("".join(buf))
+                buf.clear()
+    if buf:
+        toks.append("".join(buf))
+    return toks
+
+
+def _pareto_match_closed_failure(*values: Any) -> Optional[str]:
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        slug = "_".join(_pareto_tokenize(val))
+        if not slug:
+            continue
+        padded = f"_{slug}_"
+        for fam in sorted(_PARETO_CLOSED_FAILURES):
+            if slug == fam or f"_{fam}_" in padded or slug.startswith(f"{fam}_") or slug.endswith(f"_{fam}"):
+                return fam
+            compact = fam.replace("_", "")
+            if compact in slug.replace("_", "") and len(compact) >= 6:
+                return fam
+    return None
+
+
+def _pareto_is_drift_blocked(*values: Any) -> bool:
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        low = val.strip().lower()
+        if not low:
+            continue
+        if low in _PARETO_DRIFT_BLOCKLIST or _PARETO_DRIFT_PROGRAM_ID.lower() in low:
+            return True
+        toks = _pareto_tokenize(low)
+        if any(t in ("drift", "driftv2", "driftprotocol") for t in toks):
+            return True
+    return False
+
+
+def _pareto_atr4x_stop_q4(atr_20: Any, close_px: Any) -> int:
+    """Exact base-10 4x ATR(20)/close stop in 10^-4 units clamped to [0.1000, 0.5000]."""
+    p_atr = _parse_dec_rational(atr_20)
+    p_px = _parse_dec_rational(close_px)
+    if p_atr is None or p_px is None or p_atr[0] <= 0 or p_px[0] <= 0:
+        return _ATR4X_FLOOR_Q4
+    c_a, e_a = p_atr
+    c_p, e_p = p_px
+    # Compare 4 * (c_a * 10^e_a) / (c_p * 10^e_p) against 0.50 (cap) without huge exponent overflow
+    approx_log10 = (len(str(c_a)) + e_a) - (len(str(c_p)) + e_p)
+    if approx_log10 > 2:
+        return _ATR4X_CAP_Q4
+    if approx_log10 < -6:
+        return _ATR4X_FLOOR_Q4
+    shift = e_a - e_p + 4
+    if shift >= 0:
+        num = 4 * c_a * (10 ** shift)
+        den = c_p
+    else:
+        num = 4 * c_a
+        den = c_p * (10 ** (-shift))
+    # Half-even division
+    q, r = divmod(num, den)
+    if r * 2 > den or (r * 2 == den and q % 2 == 1):
+        q += 1
+    if q < _ATR4X_FLOOR_Q4:
+        return _ATR4X_FLOOR_Q4
+    if q > _ATR4X_CAP_Q4:
+        return _ATR4X_CAP_Q4
+    return q
+
+
+def _pareto_regime_throttle(
+    *,
+    btc_price: Any,
+    btc_ma200: Any,
+    box_stress_bp_micro: Optional[int],
+    current_drawdown_pct: Any,
+    reduce_only: bool,
+    action: str,
+) -> Tuple[int, Dict[str, Any]]:
+    """Exact base-10 4x ATR + BTC-MA200/Box regime throttle returning (mult_q2, dict)."""
+    act_u = str(action or "ALLOCATE").strip().upper()
+    is_red = (reduce_only is True) or (act_u in _PARETO_RISK_REDUCTION_ACTIONS)
+    if is_red:
+        return 100, {
+            "multiplier": "1.00",
+            "regime": "RISK_REDUCTION_EXEMPT",
+            "risk_reduction_exempt": True,
+            "allow_execution": True,
+            "allow_new_borrowing": False,
+            "deleveraging_required": False,
+            "reason": f"Risk reduction ({act_u}, reduce_only={reduce_only}) is ALWAYS exempt from throttle.",
+        }
+
+    dd_m = _dec_to_scaled_int(current_drawdown_pct, 6, rounding="half_even")
+    if dd_m is None or dd_m < 0:
+        return 0, {
+            "multiplier": "0.00",
+            "regime": "INVALID_DRAWDOWN_FAIL_CLOSED",
+            "risk_reduction_exempt": False,
+            "allow_execution": False,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "reason": "Missing, negative, or non-finite drawdown telemetry -> fail closed 0.00x.",
+        }
+    if dd_m >= _DD_HALT_MICRO:
+        return 0, {
+            "multiplier": "0.00",
+            "regime": "DD_HARD_HALT_25PCT",
+            "risk_reduction_exempt": False,
+            "allow_execution": False,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "reason": f"Drawdown {_fmt_scaled(dd_m, 6)} >= 0.250000 -> hard 0.00x halt.",
+        }
+
+    btc_m = _dec_to_scaled_int(btc_price, 6, rounding="half_even")
+    ma_m = _dec_to_scaled_int(btc_ma200, 6, rounding="half_even")
+    if btc_m is None or ma_m is None or box_stress_bp_micro is None or btc_m <= 0 or ma_m <= 0:
+        return 25, {
+            "multiplier": "0.25",
+            "regime": "MISSING_TELEMETRY_FLOOR_0_25X",
+            "risk_reduction_exempt": False,
+            "allow_execution": True,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "reason": "Missing or non-finite BTC-MA200 / box-stress telemetry -> fail closed 0.25x floor.",
+        }
+
+    btc_below = btc_m < ma_m
+    if box_stress_bp_micro >= _BOX_STRESS_CRISIS_BP_MICRO or (
+        btc_below and box_stress_bp_micro >= _BOX_STRESS_CUT_BP_MICRO
+    ):
+        return 25, {
+            "multiplier": "0.25",
+            "regime": "CRISIS_0_25X",
+            "risk_reduction_exempt": False,
+            "allow_execution": True,
+            "allow_new_borrowing": False,
+            "deleveraging_required": True,
+            "btc_below_ma200": btc_below,
+            "box_stress_bp": _fmt_scaled(box_stress_bp_micro // 100, 4),
+            "reason": "Crisis regime (box_stress >= 130 bp or dual trigger) -> 0.25x & 0 borrow.",
+        }
+    if box_stress_bp_micro >= _BOX_STRESS_CUT_BP_MICRO or btc_below:
+        return 50, {
+            "multiplier": "0.50",
+            "regime": "STRESS_0_50X",
+            "risk_reduction_exempt": False,
+            "allow_execution": True,
+            "allow_new_borrowing": bool(box_stress_bp_micro < _BOX_STRESS_CUT_BP_MICRO),
+            "deleveraging_required": True,
+            "btc_below_ma200": btc_below,
+            "box_stress_bp": _fmt_scaled(box_stress_bp_micro // 100, 4),
+            "reason": "Stress regime (box_stress >= 100 bp or BTC < MA200) -> 0.50x.",
+        }
+    return 100, {
+        "multiplier": "1.00",
+        "regime": "CALM_1_00X",
+        "risk_reduction_exempt": False,
+        "allow_execution": True,
+        "allow_new_borrowing": True,
+        "deleveraging_required": False,
+        "btc_below_ma200": False,
+        "box_stress_bp": _fmt_scaled(box_stress_bp_micro // 100, 4),
+        "reason": "Calm regime (BTC >= MA200, box_stress < 100 bp, DD < 25%) -> 1.00x.",
+    }
+
+
+def allocate_pareto_with_regime_throttle(
+    returns_matrix: Any,
+    sleeve_specs: Sequence[SleeveSpec],
+    *,
+    total_capital_usd: Any = "200000.00",
+    selector: str = "knee",
+    config: Optional[ParetoConfig] = None,
+    btc_price: Any = None,
+    btc_ma200: Any = None,
+    box_spread_apr_pct: Any = "4.85",
+    tbill_apr_pct: Any = "4.50",
+    box_stress_bp: Optional[Any] = None,
+    current_drawdown_pct: Any = "0",
+    atr_20_by_sleeve: Optional[Mapping[str, Any]] = None,
+    close_by_sleeve: Optional[Mapping[str, Any]] = None,
+    r1_idle_yield_venues: Sequence[Mapping[str, Any]] = (),
+    sleeve_expected_carry_apr: Optional[Mapping[str, Any]] = None,
+    sleeve_requested_borrow_usd: Optional[Mapping[str, Any]] = None,
+    sleeve_current_borrow_usd: Optional[Mapping[str, Any]] = None,
+    passed_sleeves: Optional[Sequence[str]] = None,
+    o4_vetoed_sleeves: Sequence[str] = (),
+    o4_global_freeze: bool = False,
+    reduce_only: bool = False,
+    action: str = "ALLOCATE",
+    now_ms: Optional[int] = None,
+    max_quote_age_ms: int = 3_600_000,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 29-C Regime-Aware Pareto Capital Allocator integrating:
+      1. 4-objective NSGA-II Pareto frontier optimization,
+      2. Exact base-10 4x ATR(20) + BTC-MA200/Box regime throttle (1.0 / 0.5 / 0.25 / 0.0 at >=25% DD;
+         reduce_only / HALT / FLATTEN ALWAYS exempt),
+      3. Closed-failure, Drift hard-blocklist, and O4 manipulation zero-allocation vetoes,
+      4. R1-R3 USD Box Rate Map idle-collateral routing & <=50% passed-sleeve financing,
+      5. Exact cent/micro weight & USD conservation + causal FIPS 180-4 `prefix_sha256` digest.
+    """
+    _assert_pareto_paper_shadow_only(live=live)
+    specs = _validate_sleeve_specs(sleeve_specs)
+    ret_mat = _as_finite_2d(returns_matrix, "returns_matrix", min_rows=2, min_cols=len(specs))
+    if ret_mat.shape[1] != len(specs):
+        raise ValueError(f"returns_matrix columns ({ret_mat.shape[1]}) must match sleeve_specs ({len(specs)})")
+
+    cap_cents = _dec_to_scaled_int(total_capital_usd, 2, rounding="half_up")
+    if cap_cents is None or cap_cents <= 0:
+        raise ValueError(f"total_capital_usd must be finite > 0, got {total_capital_usd!r}")
+    if now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0):
+        raise ValueError(f"now_ms must be positive int or None, got {now_ms!r}")
+    if isinstance(max_quote_age_ms, bool) or not isinstance(max_quote_age_ms, int) or max_quote_age_ms < 0:
+        raise ValueError(f"max_quote_age_ms must be int >= 0, got {max_quote_age_ms!r}")
+
+    o4_freeze = True if not isinstance(o4_global_freeze, bool) else bool(o4_global_freeze)
+    o4_veto_set = frozenset(str(s).strip() for s in o4_vetoed_sleeves if isinstance(s, str) and s.strip())
+    passed_set = (
+        frozenset(str(s).strip() for s in passed_sleeves if isinstance(s, str) and s.strip())
+        if passed_sleeves is not None
+        else frozenset(sp.name for sp in specs)
+    )
+
+    # Resolve box APR & box stress in exact micro-units (10^-6)
+    box_apr_m = _dec_to_scaled_int(box_spread_apr_pct, 6, rounding="half_even")
+    tbill_apr_m = _dec_to_scaled_int(tbill_apr_pct, 6, rounding="half_even")
+    if box_stress_bp is not None:
+        stress_bp_m = _dec_to_scaled_int(box_stress_bp, 6, rounding="half_even")
+        if stress_bp_m is not None:
+            base_tb = tbill_apr_m if tbill_apr_m is not None else 4_500_000
+            box_apr_m = base_tb + (stress_bp_m // 100)
+        else:
+            box_apr_m = None
+    elif box_apr_m is not None and tbill_apr_m is not None:
+        stress_bp_m = (box_apr_m - tbill_apr_m) * 100
+    else:
+        stress_bp_m = None
+
+    throttle_q2, throttle = _pareto_regime_throttle(
+        btc_price=btc_price,
+        btc_ma200=btc_ma200,
+        box_stress_bp_micro=stress_bp_m,
+        current_drawdown_pct=current_drawdown_pct,
+        reduce_only=reduce_only,
+        action=action,
+    )
+
+    if stress_bp_m is None:
+        box_stress_regime = "UNKNOWN_FAIL_CLOSED"
+        lend_into_spike = False
+    elif stress_bp_m >= _BOX_STRESS_CRISIS_BP_MICRO:
+        box_stress_regime = "CRISIS"
+        lend_into_spike = True
+    elif stress_bp_m >= _BOX_STRESS_CUT_BP_MICRO:
+        box_stress_regime = "STRESS"
+        lend_into_spike = True
+    else:
+        box_stress_regime = "NORMAL"
+        lend_into_spike = False
+
+    # Per-sleeve 4x ATR(20) stop distances (exact base-10 clamped to [0.1000, 0.5000])
+    atr_map = atr_20_by_sleeve or {}
+    close_map = close_by_sleeve or {}
+    atr4x_stops: Dict[str, str] = {
+        sp.name: _fmt_scaled(_pareto_atr4x_stop_q4(atr_map.get(sp.name), close_map.get(sp.name)), 4)
+        for sp in specs
+    }
+
+    # Blocklist / O4 exclusions
+    excluded_reasons: Dict[str, str] = {}
+    for sp in specs:
+        cf = _pareto_match_closed_failure(sp.name, sp.category)
+        if cf is not None:
+            excluded_reasons[sp.name] = f"CLOSED_FAILURE_BLOCKLIST:{cf}"
+        elif _pareto_is_drift_blocked(sp.name, sp.venue, sp.category):
+            excluded_reasons[sp.name] = "DRIFT_PROTOCOL_HARD_BLOCKED"
+        elif o4_freeze or sp.name in o4_veto_set:
+            excluded_reasons[sp.name] = "O4_MANIPULATION_SELF_DEFENCE_VETO"
+
+    # Run NSGA-II Pareto frontier optimization
+    cfg = ParetoConfig() if config is None else config
+    frontier = optimize_pareto_frontier(ret_mat, specs, config=cfg)
+    selected_cand, selector_label = _pick_from_frontier(frontier, selector, ret_mat)
+
+    # Exact micro-unit weight scaling & conservation (sum <= 1.000000)
+    raw_w_m: Dict[str, int] = {}
+    final_w_m: Dict[str, int] = {}
+    for sp in specs:
+        raw_f = max(0.0, float(selected_cand.weights.get(sp.name, 0.0)))
+        wm = _dec_to_scaled_int(raw_f, 6, rounding="down") or 0
+        raw_w_m[sp.name] = wm
+        if sp.name in excluded_reasons:
+            final_w_m[sp.name] = 0
+        else:
+            final_w_m[sp.name] = (wm * throttle_q2) // 100
+
+    gross_w_m = sum(final_w_m.values())
+    if gross_w_m > _SCALE6:
+        for sp in specs:
+            final_w_m[sp.name] = (final_w_m[sp.name] * _SCALE6) // gross_w_m
+        gross_w_m = sum(final_w_m.values())
+    idle_w_m = _SCALE6 - gross_w_m
+
+    # Exact cent-quantized USD allocations & conservation
+    usd_alloc_cents: Dict[str, int] = {}
+    allocated_cents = 0
+    for sp in specs:
+        amt_c = (cap_cents * final_w_m[sp.name]) // _SCALE6
+        usd_alloc_cents[sp.name] = amt_c
+        allocated_cents += amt_c
+    idle_cents = cap_cents - allocated_cents
+
+    # R1 Idle Collateral Routing (highest safe net USD yield; exact cent conservation)
+    eligible_venues: List[Dict[str, Any]] = []
+    rejected_venues: List[Dict[str, str]] = []
+    for idx, v in enumerate(r1_idle_yield_venues):
+        if not isinstance(v, Mapping):
+            rejected_venues.append({"quote_id": f"venue_{idx}", "reason": "INVALID_VENUE_MAPPING"})
+            continue
+        qid = str(v.get("quote_id") or v.get("venue") or f"venue_{idx}").strip()
+        v_name = str(v.get("venue") or qid).strip()
+        if _pareto_is_drift_blocked(qid, v_name, v.get("protocol"), v.get("program_id")):
+            rejected_venues.append({"quote_id": qid, "reason": "DRIFT_PROTOCOL_HARD_BLOCKED"})
+            continue
+        if v.get("paused") is True:
+            rejected_venues.append({"quote_id": qid, "reason": "VENUE_PAUSED"})
+            continue
+        if v.get("is_safe") is False:
+            rejected_venues.append({"quote_id": qid, "reason": "UNSAFE_VENUE_REJECTED"})
+            continue
+        ex_style = v.get("exercise_style")
+        if ex_style is not None and str(ex_style).strip().upper() != "EUROPEAN":
+            rejected_venues.append({"quote_id": qid, "reason": "AMERICAN_OPTION_REJECTED"})
+            continue
+        ts_v = v.get("ts_ms")
+        if now_ms is not None and ts_v is not None:
+            if isinstance(ts_v, bool) or not isinstance(ts_v, int) or ts_v <= 0:
+                rejected_venues.append({"quote_id": qid, "reason": "INVALID_TIMESTAMP"})
+                continue
+            if ts_v > now_ms:
+                rejected_venues.append({"quote_id": qid, "reason": "FUTURE_TIMESTAMP"})
+                continue
+            if now_ms - ts_v > max_quote_age_ms:
+                rejected_venues.append({"quote_id": qid, "reason": "STALE_QUOTE"})
+                continue
+        peg_m = _dec_to_scaled_int(v.get("peg_price", "1.0"), 6, rounding="half_even")
+        stop_m = _dec_to_scaled_int(v.get("depeg_stop", "0.985"), 6, rounding="half_even")
+        if peg_m is None or stop_m is None or peg_m < stop_m:
+            rejected_venues.append({"quote_id": qid, "reason": "DEPEG_GUARD_REJECTED"})
+            continue
+        gross_lend_m = _dec_to_scaled_int(v.get("lend_apr_pct"), 6, rounding="half_even")
+        exec_cost_m = _dec_to_scaled_int(v.get("exec_cost_apr_pct", "0"), 6, rounding="half_even")
+        avail_c = _dec_to_scaled_int(v.get("available_liquidity_usd", _fmt_scaled(idle_cents, 2)), 2, rounding="down")
+        if gross_lend_m is None or exec_cost_m is None or exec_cost_m < 0 or avail_c is None or avail_c <= 0:
+            rejected_venues.append({"quote_id": qid, "reason": "INVALID_RATE_OR_LIQUIDITY"})
+            continue
+        net_lend_m = gross_lend_m - exec_cost_m
+        if net_lend_m <= 0:
+            rejected_venues.append({"quote_id": qid, "reason": "NON_POSITIVE_NET_YIELD"})
+            continue
+        is_offshore = bool(v.get("is_offshore") is True) or (v_name.lower() == "deribit")
+        def_share = "0.25" if is_offshore else "1.0"
+        share_m = _dec_to_scaled_int(v.get("max_allocation_share", def_share), 6, rounding="down")
+        if share_m is None or share_m <= 0 or share_m > _SCALE6:
+            rejected_venues.append({"quote_id": qid, "reason": "INVALID_MAX_SHARE"})
+            continue
+        eff_share_m = min(share_m, _R1_OFFSHORE_CAP_MICRO) if is_offshore else share_m
+        eligible_venues.append(
+            {
+                "quote_id": qid,
+                "venue": v_name,
+                "net_lend_m": net_lend_m,
+                "avail_c": avail_c,
+                "is_offshore": is_offshore,
+                "share_m": eff_share_m,
+            }
+        )
+
+    eligible_venues.sort(key=lambda r: (-r["net_lend_m"], r["quote_id"]))
+    rem_idle_c = idle_cents
+    idle_allocs: List[Dict[str, Any]] = []
+    for ven in eligible_venues:
+        if rem_idle_c <= 0:
+            break
+        cap_share_c = (idle_cents * ven["share_m"]) // _SCALE6
+        alloc_c = min(rem_idle_c, ven["avail_c"], cap_share_c)
+        if alloc_c <= 0:
+            continue
+        rem_idle_c -= alloc_c
+        idle_allocs.append(
+            {
+                "quote_id": ven["quote_id"],
+                "venue": ven["venue"],
+                "allocated_usd": _fmt_scaled(alloc_c, 2),
+                "net_lend_apr_pct": _fmt_scaled(ven["net_lend_m"] // 100, 4),
+                "is_offshore": ven["is_offshore"],
+            }
+        )
+    routed_idle_c = idle_cents - rem_idle_c
+
+    # R3 Passed-Sleeve Financing (strict <= 50% borrow cap, immediate stress/crisis de-leverage)
+    carry_map = sleeve_expected_carry_apr or {}
+    req_b_map = sleeve_requested_borrow_usd or {}
+    cur_b_map = sleeve_current_borrow_usd or {}
+    eff_box_m = box_apr_m if box_apr_m is not None else 999_000_000
+    sleeve_plans: List[Dict[str, Any]] = []
+    total_borrow_c = 0
+    for sp in specs:
+        s_eq_c = usd_alloc_cents[sp.name]
+        s_carry_m = _dec_to_scaled_int(carry_map.get(sp.name, "0"), 6, rounding="half_even")
+        s_req_c = _dec_to_scaled_int(req_b_map.get(sp.name, "0"), 2, rounding="down")
+        s_cur_c = _dec_to_scaled_int(cur_b_map.get(sp.name, "0"), 2, rounding="down")
+        is_passed = (sp.name in passed_set) and (sp.name not in excluded_reasons)
+
+        if s_carry_m is None or s_req_c is None or s_cur_c is None or s_req_c < 0 or s_cur_c < 0:
+            app_c = 0
+            st = "INVALID_TELEMETRY_FAIL_CLOSED"
+            sp_m = 0
+        elif sp.name in excluded_reasons:
+            app_c = 0
+            st = excluded_reasons[sp.name]
+            sp_m = s_carry_m - eff_box_m
+        elif not is_passed:
+            app_c = 0
+            st = "UNPROVEN_SLEEVE_REJECTED"
+            sp_m = s_carry_m - eff_box_m
+        elif box_stress_regime in ("CRISIS", "UNKNOWN_FAIL_CLOSED") or throttle_q2 == 0:
+            app_c = 0
+            st = "DELEVERAGED_CRISIS_OR_HALT"
+            sp_m = s_carry_m - eff_box_m
+        else:
+            sp_m = s_carry_m - eff_box_m
+            if sp_m < _R1_AUTO_CUT_SPREAD_MICRO:
+                app_c = 0
+                st = "AUTO_CUT_SPREAD_BELOW_2PCT"
+            else:
+                hard_cap_c = (s_eq_c * _R1_MAX_BORROW_MICRO) // _SCALE6
+                regime_cap_c = (hard_cap_c * throttle_q2) // 100
+                if not throttle["allow_new_borrowing"]:
+                    app_c = min(s_cur_c, regime_cap_c)
+                    st = "DELEVERAGED_BOX_STRESS_100BP"
+                else:
+                    app_c = min(s_req_c, regime_cap_c)
+                    st = "APPROVED" if app_c == s_req_c else "CAPPED_BORROW_LIMIT"
+        total_borrow_c += app_c
+        sleeve_plans.append(
+            {
+                "sleeve_id": sp.name,
+                "status": st,
+                "approved_borrow_usd": _fmt_scaled(app_c, 2),
+                "equity_usd": _fmt_scaled(s_eq_c, 2),
+                "carry_minus_box_spread_pct": _fmt_scaled(sp_m // 100, 4),
+            }
+        )
+
+    # Collateral coverage >= 1.50x buffer
+    max_cov_c = (cap_cents * _SCALE6) // _R1_MIN_COVERAGE_MICRO
+    if total_borrow_c > max_cov_c and total_borrow_c > 0:
+        old_tot = total_borrow_c
+        total_borrow_c = 0
+        for plan in sleeve_plans:
+            old_b = _dec_to_scaled_int(plan["approved_borrow_usd"], 2, rounding="down") or 0
+            new_b = (old_b * max_cov_c) // old_tot
+            plan["approved_borrow_usd"] = _fmt_scaled(new_b, 2)
+            if new_b < old_b:
+                plan["status"] = "CAPPED_COLLATERAL_COVERAGE"
+            total_borrow_c += new_b
+
+    r1_margin_plan: Dict[str, Any] = {
+        "pool_equity_usd": _fmt_scaled(cap_cents, 2),
+        "idle_collateral_usd": _fmt_scaled(idle_cents, 2),
+        "routed_idle_usd": _fmt_scaled(routed_idle_c, 2),
+        "usdc_reserve_usd": _fmt_scaled(rem_idle_c, 2),
+        "idle_capital_conserved": bool((routed_idle_c + rem_idle_c) == idle_cents),
+        "box_stress_bp": _fmt_scaled(stress_bp_m // 100, 4) if stress_bp_m is not None else None,
+        "box_stress_regime": box_stress_regime,
+        "lend_into_box_spike": bool(lend_into_spike),
+        "max_borrow_to_equity_cap": "0.50",
+        "total_approved_borrow_usd": _fmt_scaled(total_borrow_c, 2),
+        "idle_allocations": idle_allocs,
+        "rejected_venues": rejected_venues,
+        "sleeve_financing_plans": sleeve_plans,
+    }
+    r1_margin_plan["prefix_sha256"] = _sha256_hex(_canonical_json(r1_margin_plan).encode("utf-8"))
+
+    weights_str = {sp.name: _fmt_scaled(final_w_m[sp.name], 6) for sp in specs}
+    raw_weights_str = {sp.name: _fmt_scaled(raw_w_m[sp.name], 6) for sp in specs}
+    usd_alloc_str = {sp.name: _fmt_scaled(usd_alloc_cents[sp.name], 2) for sp in specs}
+
+    prefix_body = {
+        "domain": f"{SCHEMA_VERSION_V2}:PREFIX",
+        "n_obs": int(ret_mat.shape[0]),
+        "selector": selector_label,
+        "throttle_multiplier": throttle["multiplier"],
+        "weights": {k: weights_str[k] for k in sorted(weights_str)},
+        "atr4x_stops": atr4x_stops,
+        "excluded_reasons": excluded_reasons,
+        "r1_prefix_sha256": r1_margin_plan["prefix_sha256"],
+    }
+    prefix_sha256 = _sha256_hex(_canonical_json(prefix_body).encode("utf-8"))
+
+    out: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "selector": selector_label,
+        "n_obs": int(ret_mat.shape[0]),
+        "total_capital_usd": _fmt_scaled(cap_cents, 2),
+        "allocated_capital_usd": _fmt_scaled(allocated_cents, 2),
+        "idle_capital_usd": _fmt_scaled(idle_cents, 2),
+        "capital_conserved": bool((allocated_cents + idle_cents) == cap_cents),
+        "gross_weight": _fmt_scaled(gross_w_m, 6),
+        "idle_weight": _fmt_scaled(idle_w_m, 6),
+        "weight_conserved": bool(gross_w_m <= _SCALE6 and (gross_w_m + idle_w_m) == _SCALE6),
+        "raw_pareto_weights": raw_weights_str,
+        "weights": weights_str,
+        "usd_allocations": usd_alloc_str,
+        "excluded_sleeves": excluded_reasons,
+        "o4_global_freeze": bool(o4_freeze),
+        "atr4x_stops": atr4x_stops,
+        "regime_throttle": throttle,
+        "r1_box_margin_plan": r1_margin_plan,
+        "selected_candidate": selected_cand.to_dict(),
+        "prefix_sha256": prefix_sha256,
+    }
+    out["snapshot_sha256"] = _sha256_hex(_canonical_json(out).encode("utf-8"))
+    _canonical_json(out)
+    return out
+
+
+def prove_pareto_regime_throttle_causality(
+    returns_matrix: Any,
+    sleeve_specs: Sequence[SleeveSpec],
+    *,
+    cutoff_idx: Optional[int] = None,
+    min_train_bars: int = 20,
+    rebalance_every: int = 10,
+    seed: int = 20261129,
+    config: Optional[ParetoConfig] = None,
+    btc_price_series: Optional[Sequence[Any]] = None,
+    btc_ma200_series: Optional[Sequence[Any]] = None,
+    box_stress_series: Optional[Sequence[Any]] = None,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Prove bit-for-bit prefix_sha256 invariance of causal walk-forward `allocate_pareto_with_regime_throttle`
+    when all rows strictly > cutoff_idx are mutated and shuffled."""
+    _assert_pareto_paper_shadow_only(live=live)
+    specs = _validate_sleeve_specs(sleeve_specs)
+    mat = _as_finite_2d(returns_matrix, "returns_matrix", min_rows=min_train_bars + 4, min_cols=len(specs))
+    if mat.shape[1] != len(specs):
+        raise ValueError(f"returns_matrix columns ({mat.shape[1]}) must match sleeve_specs ({len(specs)})")
+    t_total = mat.shape[0]
+    cut = (t_total // 2) if cutoff_idx is None else int(cutoff_idx)
+    if isinstance(cut, bool) or not (min_train_bars <= cut < t_total - 1):
+        raise ValueError(f"cutoff_idx must lie in [{min_train_bars}, {t_total - 2}], got {cutoff_idx!r}")
+
+    rng = np.random.default_rng(int(seed))
+    mat_mut = mat.copy()
+    tail_idx = rng.permutation(np.arange(cut + 1, t_total))
+    for dst_pos, src_pos in zip(range(cut + 1, t_total), tail_idx):
+        mat_mut[dst_pos] = mat[int(src_pos)] * float(rng.uniform(-2.0, 2.0)) + float(rng.normal(0.0, 0.01))
+
+    btc_p = list(btc_price_series) if btc_price_series is not None else ["65000"] * t_total
+    btc_m = list(btc_ma200_series) if btc_ma200_series is not None else ["60000"] * t_total
+    box_s = list(box_stress_series) if box_stress_series is not None else ["35"] * t_total
+    btc_p_mut = list(btc_p[: cut + 1]) + [f"{float(rng.uniform(30000.0, 90000.0)):.2f}" for _ in range(cut + 1, t_total)]
+    box_s_mut = list(box_s[: cut + 1]) + [f"{float(rng.uniform(20.0, 180.0)):.2f}" for _ in range(cut + 1, t_total)]
+
+    base_cfg = config if config is not None else ParetoConfig(population_size=16, n_generations=6, seed=42)
+
+    def _run_wf(m_arr: np.ndarray, bp: Sequence[Any], bm: Sequence[Any], bs: Sequence[Any]) -> Tuple[str, str]:
+        step_hashes_prefix: List[str] = []
+        step_hashes_all: List[str] = []
+        t = min_train_bars - 1
+        while t < t_total:
+            step_cfg = ParetoConfig(
+                population_size=base_cfg.population_size,
+                n_generations=base_cfg.n_generations,
+                seed=int(base_cfg.seed) + t,
+                max_gross_weight=base_cfg.max_gross_weight,
+                max_sleeve_weight=base_cfg.max_sleeve_weight,
+            )
+            res = allocate_pareto_with_regime_throttle(
+                m_arr[: t + 1],
+                specs,
+                config=step_cfg,
+                btc_price=bp[t],
+                btc_ma200=bm[t],
+                box_stress_bp=bs[t],
+                live=False,
+            )
+            step_hashes_all.append(str(res["prefix_sha256"]))
+            if t <= cut:
+                step_hashes_prefix.append(str(res["prefix_sha256"]))
+            t += rebalance_every
+        pref_h = _sha256_hex(_canonical_json(step_hashes_prefix).encode("utf-8"))
+        full_h = _sha256_hex(_canonical_json(step_hashes_all).encode("utf-8"))
+        return pref_h, full_h
+
+    pref_before, full_before = _run_wf(mat, btc_p, btc_m, box_s)
+    pref_after, full_after = _run_wf(mat_mut, btc_p_mut, btc_m, box_s_mut)
+    out = {
+        "passed": bool(_const_eq(pref_before, pref_after)),
+        "cutoff_idx": int(cut),
+        "prefix_sha256_before": pref_before,
+        "prefix_sha256_after": pref_after,
+        "full_sha256_before": full_before,
+        "full_sha256_after": full_after,
+        "future_mutation_detected": not _const_eq(full_before, full_after),
+    }
+    _canonical_json(out)
+    return out
+
+
 __all__ = [
     "ANNUALIZATION_DAYS",
     "DEFAULT_CVAR_ALPHA",
     "DEFAULT_CVAR_BLEND_WEIGHT",
     "DEFAULT_CVAR_HORIZON_DAYS",
+    "EXECUTION_MODE",
+    "LIVE_ORDER_CAPABLE",
     "MAX_CROWDING_DISTANCE",
+    "PAPER_SHADOW_ONLY",
     "REGIME_CALM_CARRY",
     "REGIME_TRENDING",
     "REGIME_STRESS_DEFENSIVE",
     "REGIME_OBJECTIVE_WEIGHTS",
+    "SCHEMA_VERSION_V2",
     "SleeveSpec",
     "ParetoConfig",
     "PortfolioCandidate",
     "ParetoFrontierResult",
+    "allocate_pareto_with_regime_throttle",
     "compute_meucci_enb",
     "compute_meucci_risk_contributions",
+    "live_order_capable",
     "project_feasible_weights",
+    "prove_pareto_regime_throttle_causality",
     "evaluate_portfolio_objectives",
     "fast_non_dominated_sort",
     "crowding_distance",

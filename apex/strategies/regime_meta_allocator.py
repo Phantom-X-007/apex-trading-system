@@ -18,7 +18,13 @@ Adheres strictly to `docs/GROUND_TRUTH.md` sections 0, 4, 5, and 6:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN
+import hashlib
+import hmac
+import json
 import math
+import random
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -27,8 +33,13 @@ from apex.trials import REGISTRY_TRIALS
 
 
 # ---------------------------------------------------------------------------
-# Constants & Pre-Registered Regime Archetype Tables
+# Constitutional Safety Posture & Pre-Registered Regime Archetype Tables
 # ---------------------------------------------------------------------------
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+SCHEMA_VERSION_V2: str = "apex.wave29c.regime_meta_allocator.v2"
 
 REGIME_CALM_CARRY = "CALM_CARRY"
 REGIME_TRENDING_MOMENTUM = "TRENDING_MOMENTUM"
@@ -1524,3 +1535,496 @@ def simulate_meta_portfolio(
         },
         "comparison_vs_equal_weight": comparison,
     }
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-C: Regime Meta-Allocator V2 (O4 Zero-Allocation Veto, R1 Box-Stress
+# De-Risking, Closed-Failure & Drift Exclusion, Exact Decimal Conservation
+# sum <= 1, Fail-Closed NaN/Stale Telemetry & prefix_sha256 Proof)
+# ---------------------------------------------------------------------------
+REGIME_META_CLOSED_FAILURES: frozenset[str] = frozenset(
+    {
+        "roc_reset",
+        "buy_the_breakers",
+        "lead_lag",
+        "hour_season",
+        "round_numbers",
+        "stopgrid",
+        "xyz_mom",
+        "cascade_fade",
+        "futures_delist",
+    }
+)
+REGIME_META_DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+REGIME_META_DRIFT_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        REGIME_META_DRIFT_PROGRAM_ID.lower(),
+    }
+)
+REGIME_META_BOX_STRESS_CUT_BP: Decimal = Decimal("100")
+REGIME_META_BOX_STRESS_CRISIS_BP: Decimal = Decimal("130")
+REGIME_META_DD_HALT_PCT: Decimal = Decimal("0.25")
+_RM_Q6 = Decimal("0.000001")
+_RM_ZERO = Decimal("0")
+_RM_ONE = Decimal("1")
+_RM_RISK_REDUCTION_ACTIONS = frozenset({"HALT", "FLATTEN", "REDUCE_ONLY"})
+
+
+def _assert_regime_meta_paper_shadow_only(*, live: bool = False) -> None:
+    if not isinstance(live, bool) or live is not False:
+        raise PermissionError(
+            "PAPER_SHADOW_ONLY violation: apex.strategies.regime_meta_allocator has "
+            "LIVE_ORDER_CAPABLE=False and cannot execute live orders."
+        )
+
+
+def _rm_try_dec(val: Any) -> Optional[Decimal]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        if isinstance(val, Decimal):
+            d = val
+        elif isinstance(val, (int, np.integer)):
+            d = Decimal(int(val))
+        elif isinstance(val, (float, np.floating)):
+            fv = float(val)
+            if not math.isfinite(fv):
+                return None
+            d = Decimal(str(fv))
+        elif isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            d = Decimal(s)
+        else:
+            return None
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    return _RM_ZERO if d == _RM_ZERO else d
+
+
+def _rm_match_closed_failure(*values: Any) -> Optional[str]:
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "_", val.strip().lower()).strip("_")
+        if not slug:
+            continue
+        padded = f"_{slug}_"
+        for fam in sorted(REGIME_META_CLOSED_FAILURES):
+            if slug == fam or f"_{fam}_" in padded or slug.startswith(f"{fam}_") or slug.endswith(f"_{fam}"):
+                return fam
+            compact = fam.replace("_", "")
+            if compact in slug.replace("_", "") and len(compact) >= 6:
+                return fam
+    return None
+
+
+def _rm_is_drift_blocked(*values: Any) -> bool:
+    for val in values:
+        if not isinstance(val, str):
+            continue
+        low = val.strip().lower()
+        if not low:
+            continue
+        if low in REGIME_META_DRIFT_BLOCKLIST or REGIME_META_DRIFT_PROGRAM_ID.lower() in low:
+            return True
+        toks = [t for t in re.split(r"[^a-z0-9]+", low) if t]
+        if any(t in ("drift", "driftv2", "driftprotocol") for t in toks):
+            return True
+    return False
+
+
+def allocate_regime_meta_v2(
+    sleeve_returns_df: pd.DataFrame,
+    market_returns: pd.Series,
+    *,
+    prior_weights: Optional[Union[Mapping[str, float], Sequence[float], pd.Series]] = None,
+    config: Optional[Union[MetaAllocatorConfig, Mapping[str, Any]]] = None,
+    box_stress_series: Optional[Sequence[Any]] = None,
+    btc_price_series: Optional[Sequence[Any]] = None,
+    btc_ma200_series: Optional[Sequence[Any]] = None,
+    o4_vetoed_sleeves: Sequence[str] = (),
+    o4_veto_by_bar: Optional[Sequence[Sequence[str]]] = None,
+    o4_global_freeze: bool = False,
+    sleeve_venues: Optional[Mapping[str, str]] = None,
+    sleeve_families: Optional[Mapping[str, str]] = None,
+    timestamps_ms: Optional[Sequence[int]] = None,
+    max_staleness_ms: int = 48 * 3_600_000,
+    decision_ts_ms: Optional[int] = None,
+    reduce_only: bool = False,
+    action: str = "ALLOCATE",
+    prefix_cutoff: Optional[int] = None,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Wave 29-C Strictly Causal Regime Meta-Allocator V2 with institutional safety overlays:
+      - O4 manipulation zero-allocation veto (global, per-sleeve, and per-bar),
+      - R1 box-stress & BTC-MA200/DD de-risking (`1.00 / 0.50 / 0.25 / 0.00` at `>= 25%` DD),
+      - Closed-failure & Drift hard-blocklist exclusion,
+      - Exact `Decimal` weight conservation (`sum(w) <= 1.000000`, `sum(w) + cash == 1.000000`),
+      - Fail-closed `NaN` / Inf / stale / future / non-monotonic telemetry handling,
+      - Risk-reduction (`reduce_only` / `HALT` / `FLATTEN`) exemption,
+      - Deterministic causal `prefix_sha256` and `cutoff_prefix_sha256`.
+    """
+    _assert_regime_meta_paper_shadow_only(live=live)
+    if not isinstance(sleeve_returns_df, pd.DataFrame) or sleeve_returns_df.empty:
+        raise ValueError("sleeve_returns_df must be a non-empty pandas DataFrame")
+
+    all_sleeves = [str(c) for c in sleeve_returns_df.columns]
+    n_bars = len(sleeve_returns_df)
+    if len(market_returns) != n_bars:
+        raise ValueError(f"market_returns length ({len(market_returns)}) != sleeve_returns_df ({n_bars})")
+
+    for seq_name, seq_val in (
+        ("box_stress_series", box_stress_series),
+        ("btc_price_series", btc_price_series),
+        ("btc_ma200_series", btc_ma200_series),
+        ("o4_veto_by_bar", o4_veto_by_bar),
+        ("timestamps_ms", timestamps_ms),
+    ):
+        if seq_val is not None and len(seq_val) != n_bars:
+            raise ValueError(f"{seq_name} length ({len(seq_val)}) must equal n_bars ({n_bars})")
+
+    if isinstance(max_staleness_ms, bool) or not isinstance(max_staleness_ms, int) or max_staleness_ms < 0:
+        raise ValueError(f"max_staleness_ms must be int >= 0, got {max_staleness_ms!r}")
+    if decision_ts_ms is not None and (isinstance(decision_ts_ms, bool) or not isinstance(decision_ts_ms, int) or decision_ts_ms <= 0):
+        raise ValueError(f"decision_ts_ms must be positive int or None, got {decision_ts_ms!r}")
+
+    cfg = _parse_config(config)
+    act_u = str(action or "ALLOCATE").strip().upper()
+    is_risk_reduction = (reduce_only is True) or (act_u in _RM_RISK_REDUCTION_ACTIONS)
+    o4_freeze = True if not isinstance(o4_global_freeze, bool) else bool(o4_global_freeze)
+    o4_static_set = frozenset(str(s).strip() for s in o4_vetoed_sleeves if isinstance(s, str) and s.strip())
+    fam_map = sleeve_families or {}
+    ven_map = sleeve_venues or {}
+
+    closed_failure_excluded: Dict[str, str] = {}
+    drift_excluded: List[str] = []
+    eligible_sleeves: List[str] = []
+    for sid in all_sleeves:
+        cf = _rm_match_closed_failure(sid, fam_map.get(sid, ""))
+        if cf is not None:
+            closed_failure_excluded[sid] = cf
+        elif _rm_is_drift_blocked(sid, fam_map.get(sid, ""), ven_map.get(sid, "")):
+            drift_excluded.append(sid)
+        elif o4_freeze or sid in o4_static_set:
+            continue
+        else:
+            eligible_sleeves.append(sid)
+
+    # Run causal legacy core strictly on eligible sleeves (if any remain)
+    if eligible_sleeves:
+        sub_df = sleeve_returns_df[eligible_sleeves]
+        sub_prior: Optional[Dict[str, float]] = None
+        if prior_weights is not None:
+            full_prior = _resolve_base_prior(all_sleeves, prior_weights)
+            p_map = {all_sleeves[i]: float(full_prior[i]) for i in range(len(all_sleeves))}
+            sub_sum = math.fsum(p_map[s] for s in eligible_sleeves)
+            if sub_sum > 1e-15:
+                sub_prior = {s: p_map[s] / sub_sum for s in eligible_sleeves}
+        core_w_df, regime_df, _, _ = _compute_meta_allocation_core(
+            sub_df, market_returns, sub_prior, cfg
+        )
+        regimes_list = [str(x) for x in regime_df["regime"].tolist()]
+    else:
+        core_w_df = pd.DataFrame(index=sleeve_returns_df.index)
+        regime_df = classify_market_regime_causal(
+            market_returns,
+            realized_vol_window=cfg.realized_vol_window,
+            trend_window=cfg.trend_window,
+            stress_vol_z=cfg.stress_vol_z,
+            vol_baseline_window=cfg.vol_baseline_window,
+            prob_ema_alpha=cfg.regime_prob_ema_alpha,
+        )
+        regimes_list = [str(x) for x in regime_df["regime"].tolist()]
+
+    mkt_raw = market_returns.to_numpy(copy=False)
+    sleeve_raw_map = {sid: sleeve_returns_df[sid].to_numpy(copy=False) for sid in all_sleeves}
+
+    weights_by_sleeve: Dict[str, List[str]] = {sid: [] for sid in all_sleeves}
+    gross_weight_series: List[str] = []
+    cash_weight_series: List[str] = []
+    scale_series: List[str] = []
+    fail_closed_bars: List[int] = []
+    fail_closed_reasons_by_bar: Dict[str, List[str]] = {}
+    o4_vetoed_bars: List[int] = []
+    step_records: List[Dict[str, Any]] = []
+
+    eq = Decimal("1")
+    peak = Decimal("1")
+    prev_held: Dict[str, Decimal] = {sid: Decimal("0.000000") for sid in all_sleeves}
+    prev_ts: Optional[int] = None
+
+    for t in range(n_bars):
+        bar_reasons: List[str] = []
+
+        # 1. Causal realization of bar t return using lagged weights decided at t - 1
+        if t > 0:
+            bar_r = _RM_ZERO
+            for sid in all_sleeves:
+                w_prev = prev_held[sid]
+                if w_prev > _RM_ZERO:
+                    r_dec = _rm_try_dec(sleeve_raw_map[sid][t])
+                    if r_dec is not None and r_dec > Decimal("-1"):
+                        bar_r += w_prev * r_dec
+            eq = max(Decimal("0.000001"), eq * (_RM_ONE + bar_r))
+            if eq > peak:
+                peak = eq
+        dd_t = (peak - eq) / peak if peak > _RM_ZERO else _RM_ONE
+
+        # 2. Fail-closed telemetry validation at bar t
+        mkt_d = _rm_try_dec(mkt_raw[t])
+        if mkt_d is None:
+            bar_reasons.append("NAN_OR_INVALID_MARKET_RETURN")
+
+        stress_d: Optional[Decimal] = Decimal("35")
+        if box_stress_series is not None:
+            stress_d = _rm_try_dec(box_stress_series[t])
+            if stress_d is None:
+                bar_reasons.append("NAN_OR_INVALID_BOX_STRESS")
+
+        btc_below = False
+        if btc_price_series is not None or btc_ma200_series is not None:
+            bp_d = _rm_try_dec(btc_price_series[t]) if btc_price_series is not None else None
+            bm_d = _rm_try_dec(btc_ma200_series[t]) if btc_ma200_series is not None else None
+            if bp_d is None or bm_d is None or bp_d <= _RM_ZERO or bm_d <= _RM_ZERO:
+                bar_reasons.append("NAN_OR_INVALID_BTC_MA200")
+            else:
+                btc_below = bp_d < bm_d
+
+        if timestamps_ms is not None:
+            ts_val = timestamps_ms[t]
+            if isinstance(ts_val, bool) or not isinstance(ts_val, int) or ts_val <= 0:
+                bar_reasons.append("INVALID_TIMESTAMP")
+            else:
+                if prev_ts is not None:
+                    if ts_val <= prev_ts:
+                        bar_reasons.append("NON_MONOTONIC_TIMESTAMP")
+                    elif (ts_val - prev_ts) > max_staleness_ms:
+                        bar_reasons.append("STALE_GAP_TIMESTAMP")
+                if decision_ts_ms is not None:
+                    if ts_val > decision_ts_ms:
+                        bar_reasons.append("FUTURE_TIMESTAMP")
+                    elif t == n_bars - 1 and (decision_ts_ms - ts_val) > max_staleness_ms:
+                        bar_reasons.append("STALE_FINAL_TIMESTAMP")
+                prev_ts = ts_val
+
+        # 3. Per-bar O4 veto set
+        bar_o4_set = set(o4_static_set)
+        if o4_veto_by_bar is not None and o4_veto_by_bar[t]:
+            for s in o4_veto_by_bar[t]:
+                if isinstance(s, str) and s.strip():
+                    bar_o4_set.add(s.strip())
+        if o4_freeze or bar_o4_set:
+            o4_vetoed_bars.append(t)
+
+        # 4. R1 box-stress + BTC-MA200 + DD scale (exact Decimal)
+        if is_risk_reduction:
+            scale_t = Decimal("1.00")
+        elif bar_reasons or o4_freeze:
+            scale_t = Decimal("0.00")
+        elif dd_t >= REGIME_META_DD_HALT_PCT:
+            scale_t = Decimal("0.00")
+            bar_reasons.append("DD_HARD_HALT_25PCT")
+        elif stress_d is not None and (
+            stress_d >= REGIME_META_BOX_STRESS_CRISIS_BP
+            or (btc_below and stress_d >= REGIME_META_BOX_STRESS_CUT_BP)
+        ):
+            scale_t = Decimal("0.25")
+        elif (stress_d is not None and stress_d >= REGIME_META_BOX_STRESS_CUT_BP) or btc_below:
+            scale_t = Decimal("0.50")
+        else:
+            scale_t = Decimal("1.00")
+
+        if bar_reasons:
+            fail_closed_bars.append(t)
+            fail_closed_reasons_by_bar[str(t)] = list(bar_reasons)
+
+        # 5. Compute exact Decimal weights for bar t (sum <= 1.000000 guaranteed)
+        w_bar: Dict[str, Decimal] = {}
+        for sid in all_sleeves:
+            s_ret = _rm_try_dec(sleeve_raw_map[sid][t])
+            if (
+                sid in closed_failure_excluded
+                or sid in drift_excluded
+                or o4_freeze
+                or sid in bar_o4_set
+                or s_ret is None
+                or s_ret <= Decimal("-1")
+                or scale_t == Decimal("0.00")
+                or (bar_reasons and not is_risk_reduction)
+                or sid not in eligible_sleeves
+            ):
+                w_bar[sid] = Decimal("0.000000")
+            else:
+                raw_w_f = float(core_w_df[sid].iloc[t])
+                if not math.isfinite(raw_w_f) or raw_w_f <= 0.0:
+                    w_bar[sid] = Decimal("0.000000")
+                else:
+                    w_raw = Decimal(str(raw_w_f)).quantize(_RM_Q6, rounding=ROUND_DOWN)
+                    w_bar[sid] = (w_raw * scale_t).quantize(_RM_Q6, rounding=ROUND_DOWN)
+
+        gross_t = sum(w_bar.values(), _RM_ZERO)
+        if gross_t > _RM_ONE:
+            shrink = _RM_ONE / gross_t
+            for sid in all_sleeves:
+                w_bar[sid] = (w_bar[sid] * shrink).quantize(_RM_Q6, rounding=ROUND_DOWN)
+            gross_t = sum(w_bar.values(), _RM_ZERO)
+        cash_t = (_RM_ONE - gross_t).quantize(_RM_Q6, rounding=ROUND_HALF_EVEN)
+
+        for sid in all_sleeves:
+            weights_by_sleeve[sid].append(str(w_bar[sid]))
+        gross_weight_series.append(str(gross_t.quantize(_RM_Q6, rounding=ROUND_HALF_EVEN)))
+        cash_weight_series.append(str(cash_t))
+        scale_series.append(format(scale_t, ".2f"))
+        prev_held = w_bar
+
+        step_records.append(
+            {
+                "t": t,
+                "regime": regimes_list[t],
+                "scale": format(scale_t, ".2f"),
+                "gross": str(gross_t.quantize(_RM_Q6, rounding=ROUND_HALF_EVEN)),
+                "cash": str(cash_t),
+                "weights": {sid: str(w_bar[sid]) for sid in sorted(all_sleeves)},
+                "reasons": list(bar_reasons),
+            }
+        )
+
+    prefix_sha256 = hashlib.sha256(
+        json.dumps(
+            {"domain": f"{SCHEMA_VERSION_V2}:PREFIX", "steps": step_records},
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    if prefix_cutoff is not None:
+        if isinstance(prefix_cutoff, bool) or not isinstance(prefix_cutoff, int) or prefix_cutoff < 0:
+            raise ValueError(f"prefix_cutoff must be int >= 0, got {prefix_cutoff!r}")
+        cut_steps = step_records[: prefix_cutoff + 1]
+    else:
+        cut_steps = step_records
+    cutoff_prefix_sha256 = hashlib.sha256(
+        json.dumps(
+            {"domain": f"{SCHEMA_VERSION_V2}:PREFIX", "steps": cut_steps},
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    all_conserved = all(
+        (Decimal(gross_weight_series[t]) <= _RM_ONE)
+        and (Decimal(gross_weight_series[t]) + Decimal(cash_weight_series[t]) == _RM_ONE)
+        for t in range(n_bars)
+    )
+
+    out: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "n_bars": int(n_bars),
+        "sleeves": all_sleeves,
+        "eligible_sleeves": eligible_sleeves,
+        "closed_failure_excluded": closed_failure_excluded,
+        "drift_excluded": drift_excluded,
+        "o4_global_freeze": bool(o4_freeze),
+        "o4_static_vetoed_sleeves": sorted(o4_static_set),
+        "o4_vetoed_bars": o4_vetoed_bars,
+        "risk_reduction_exempt": bool(is_risk_reduction),
+        "risk_reduction_allowed": True,
+        "fail_closed_bars": fail_closed_bars,
+        "fail_closed_reasons_by_bar": fail_closed_reasons_by_bar,
+        "regimes": regimes_list,
+        "scales": scale_series,
+        "weights": weights_by_sleeve,
+        "latest_weights": {sid: weights_by_sleeve[sid][-1] for sid in all_sleeves},
+        "gross_weight_series": gross_weight_series,
+        "cash_weight_series": cash_weight_series,
+        "weight_conserved_all_bars": bool(all_conserved),
+        "prefix_sha256": prefix_sha256,
+        "cutoff_prefix_sha256": cutoff_prefix_sha256,
+    }
+    out["snapshot_sha256"] = hashlib.sha256(
+        json.dumps(out, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    json.dumps(out, allow_nan=False)
+    return out
+
+
+def prove_regime_meta_v2_causality(
+    sleeve_returns_df: pd.DataFrame,
+    market_returns: pd.Series,
+    *,
+    cutoff_idx: Optional[int] = None,
+    seed: int = 20261129,
+    box_stress_series: Optional[Sequence[Any]] = None,
+    config: Optional[Union[MetaAllocatorConfig, Mapping[str, Any]]] = None,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Prove bit-for-bit prefix_sha256 invariance of `allocate_regime_meta_v2` when all bars
+    strictly > cutoff_idx are mutated and shuffled."""
+    _assert_regime_meta_paper_shadow_only(live=live)
+    n = len(sleeve_returns_df)
+    if n < 8:
+        raise ValueError("Need at least 8 bars for regime_meta_v2 causality proof")
+    cut = (n // 2) if cutoff_idx is None else int(cutoff_idx)
+    if isinstance(cut, bool) or not (2 <= cut < n - 1):
+        raise ValueError(f"cutoff_idx must lie in [2, {n - 2}], got {cutoff_idx!r}")
+
+    rng = random.Random(int(seed))
+    df_mut = sleeve_returns_df.copy()
+    mkt_mut = market_returns.copy()
+    tail_rows = list(range(cut + 1, n))
+    rng.shuffle(tail_rows)
+    for dst_r, src_r in zip(range(cut + 1, n), tail_rows):
+        for col in df_mut.columns:
+            df_mut.iloc[dst_r, df_mut.columns.get_loc(col)] = float(sleeve_returns_df.iloc[src_r][col]) * rng.uniform(-2.0, 2.0) + rng.gauss(0.0, 0.01)
+        mkt_mut.iloc[dst_r] = float(market_returns.iloc[src_r]) * rng.uniform(-2.0, 2.0) + rng.gauss(0.0, 0.01)
+
+    bs_orig = list(box_stress_series) if box_stress_series is not None else [Decimal("35")] * n
+    bs_mut = list(bs_orig[: cut + 1]) + [Decimal(str(round(rng.uniform(20.0, 175.0), 2))) for _ in range(cut + 1, n)]
+
+    res_orig = allocate_regime_meta_v2(
+        sleeve_returns_df,
+        market_returns,
+        config=config,
+        box_stress_series=bs_orig,
+        prefix_cutoff=cut,
+        live=False,
+    )
+    res_mut = allocate_regime_meta_v2(
+        df_mut,
+        mkt_mut,
+        config=config,
+        box_stress_series=bs_mut,
+        prefix_cutoff=cut,
+        live=False,
+    )
+    h_before = str(res_orig["cutoff_prefix_sha256"])
+    h_after = str(res_mut["cutoff_prefix_sha256"])
+    full_before = str(res_orig["prefix_sha256"])
+    full_after = str(res_mut["prefix_sha256"])
+    out = {
+        "passed": bool(hmac.compare_digest(h_before, h_after)),
+        "cutoff_idx": int(cut),
+        "checked_prefix_bars": int(cut + 1),
+        "prefix_sha256_before": h_before,
+        "prefix_sha256_after": h_after,
+        "full_sha256_before": full_before,
+        "full_sha256_after": full_after,
+        "future_mutation_detected": not hmac.compare_digest(full_before, full_after),
+    }
+    json.dumps(out, allow_nan=False)
+    return out
