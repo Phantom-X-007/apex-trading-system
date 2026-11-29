@@ -6,8 +6,9 @@ Verifies:
 - AST & filesystem scanning on isolated synthetic fixture repositories
 - Exact posture, lane, OMS switch, MEV launch lock, Rust hot-path & armed-default detection
 - Deterministic `snapshot_sha256` and zero secret / zero raw-host-path leakage
-- Live repository audit across all 26 scopes, 10 standalone bots, 10 Master Strategy desks,
-  5 finding categories, and Top-15 profit-per-hour execution queue
+- Live repository audit across all 27 scopes, 11 standalone bots (including `meme_jito_bot`),
+  10 Master Strategy desks, 5 finding categories, Wave 26-F Rust speed-stack registration &
+  live `core_bridge.hot_path_status()`, and Top-15 profit-per-hour execution queue
 - CLI human summary, `--json`, `--out` atomic write, and `--top` modes
 """
 from __future__ import annotations
@@ -220,6 +221,8 @@ def test_classify_lane_exact_and_prefix_rules():
         "apex/ground_truth/thermal_and_onchain.py",
         "apex/meme_desk/sniper_engine.py",
         "sol_jito_bot/sol_jito_runner.mjs",
+        "meme_jito_bot/meme_jito_runner.mjs",
+        "meme_jito_bot/meme_shadow_telemetry.mjs",
         "deploy/fleet_supervisor.mjs",
     ):
         assert asa.classify_lane(p) == asa.LANE_A, p
@@ -313,6 +316,8 @@ def test_synthetic_rust_hot_path_unwired_then_wired(tmp_path: Path):
     repo = _make_synthetic_repo(tmp_path)
     rep1 = asa.audit_repository(repo)
     assert rep1["repo_summary"]["rust_hot_path_wired"] is False
+    assert rep1["repo_summary"]["rust_speed_stack_registered"] is False
+    assert rep1["repo_summary"]["rust_speed_stack_wheel_active"] is False
     mods1 = {m["path"]: m for m in rep1["modules"]}
     assert asa.FINDING_MISSING_WIRING in mods1["rust/apex-core/src/hl.rs"]["finding_categories"]
 
@@ -320,6 +325,101 @@ def test_synthetic_rust_hot_path_unwired_then_wired(tmp_path: Path):
     _write(repo, "apex/meme_shield.py", "import apex.core_bridge\nPAPER_SHADOW_ONLY = True\n")
     rep2 = asa.audit_repository(repo)
     assert rep2["repo_summary"]["rust_hot_path_wired"] is True
+
+
+def test_synthetic_rust_speed_stack_registration_and_honest_wheel_status(tmp_path: Path, monkeypatch):
+    repo = _make_synthetic_repo(tmp_path)
+    # Commented-out registration must NOT spoof speed_stack_registered.
+    _write(repo, "rust/apex-core/src/lib.rs", "// pub mod speed_stack;\n")
+    _write(repo, "rust/apex-core/src/py.rs", "// crate::speed_stack::pybind::register(m)?;\n")
+    _write(repo, "rust/apex-core/src/speed_stack.rs", "// wrap_pyfunction!(eval_meme_shield_bitmask, m)\n")
+    rep_commented = asa.audit_repository(repo)
+    rc_commented = rep_commented["subsystems"]["E_core_systems_and_infra"]["rust_core"]
+    assert rc_commented["speed_stack_registered"] is False
+    assert rc_commented["py_rs_registers_speed_stack"] is False
+    assert rc_commented["lib_rs_exposes_speed_stack"] is False
+    assert rc_commented["speed_stack_wheel_active"] is False
+
+    # Real Wave 26-F source registration + core_bridge speed-stack functions.
+    _write(repo, "rust/apex-core/src/lib.rs", "pub mod hl;\npub mod speed_stack;\n")
+    _write(
+        repo,
+        "rust/apex-core/src/py.rs",
+        "fn apex_core(m: &Bound<'_, PyModule>) -> PyResult<()> {\n    crate::speed_stack::pybind::register(m)?;\n    Ok(())\n}\n",
+    )
+    _write(
+        repo,
+        "rust/apex-core/src/speed_stack.rs",
+        (
+            "pub mod pybind {\n"
+            "  pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+            "    m.add_function(wrap_pyfunction!(eval_meme_shield_bitmask, m)?)?;\n"
+            "    m.add_function(wrap_pyfunction!(eval_jito_ev_lamports, m)?)?;\n"
+            "    m.add_function(wrap_pyfunction!(hl_alo_maker_price_str, m)?)?;\n"
+            "    m.add_function(wrap_pyfunction!(speed_stack_contract, m)?)?;\n"
+            "    Ok(())\n"
+            "  }\n"
+            "}\n"
+        ),
+    )
+    _write(
+        repo,
+        "apex/core_bridge.py",
+        (
+            "def speed_stack_contract(): return 'speed_stack/2'\n"
+            "def hot_path_status(): return {}\n"
+            "def fast_meme_shield_eval(): return (True, 0)\n"
+            "def fast_jito_ev_lamports(): return (True, 1)\n"
+            "def fast_hl_alo_maker_price(): return '1'\n"
+        ),
+    )
+
+    # Case A: wheel is built (stale 0.1.0) -> kernels stay on python -> must NOT fake activation!
+    monkeypatch.setattr(
+        asa,
+        "_probe_core_bridge_hot_path_status",
+        lambda _root, _has: {
+            "rust_built": True,
+            "rust_enabled": True,
+            "rust_version": "0.1.0",
+            "kernels": {"hl_alo": "python", "jito_ev": "python", "meme_shield": "python"},
+            "reasons": {
+                "hl_alo": "python: this build does not register the kernel",
+                "jito_ev": "python: this build does not register the kernel",
+                "meme_shield": "python: this build does not register the kernel",
+            },
+            "contract": "speed_stack/2",
+        },
+    )
+    rep_stale = asa.audit_repository(repo)
+    rc_stale = rep_stale["subsystems"]["E_core_systems_and_infra"]["rust_core"]
+    assert rc_stale["speed_stack_registered"] is True
+    assert rc_stale["py_rs_registers_speed_stack"] is True
+    assert rc_stale["speed_stack_wheel_active"] is False
+    assert rc_stale["speed_stack_active_rust_kernels"] == []
+    assert rep_stale["repo_summary"]["rust_speed_stack_registered"] is True
+    assert rep_stale["repo_summary"]["rust_speed_stack_wheel_active"] is False
+
+    # Case B: rebuilt wheel activates all three Rust speed-stack kernels.
+    monkeypatch.setattr(
+        asa,
+        "_probe_core_bridge_hot_path_status",
+        lambda _root, _has: {
+            "rust_built": True,
+            "rust_enabled": True,
+            "rust_version": "0.2.0",
+            "kernels": {"hl_alo": "rust", "jito_ev": "rust", "meme_shield": "rust"},
+            "reasons": {"hl_alo": "rust", "jito_ev": "rust", "meme_shield": "rust"},
+            "contract": "speed_stack/2",
+        },
+    )
+    rep_active = asa.audit_repository(repo)
+    rc_active = rep_active["subsystems"]["E_core_systems_and_infra"]["rust_core"]
+    assert rc_active["speed_stack_registered"] is True
+    assert rc_active["speed_stack_wheel_active"] is True
+    assert rc_active["speed_stack_active_rust_kernels"] == ["hl_alo", "jito_ev", "meme_shield"]
+    assert rep_active["repo_summary"]["rust_speed_stack_wheel_active"] is True
+    assert rep_stale["snapshot_sha256"] != rep_active["snapshot_sha256"]
 
 
 def test_synthetic_deploy_readme_stale_hypercore_detected(tmp_path: Path):
@@ -358,12 +458,18 @@ def test_check_armed_default_safe_shell_and_env_templates():
 def test_synthetic_bot_unsafe_env_example_marks_bot_unsafe(tmp_path: Path):
     repo = _make_synthetic_repo(tmp_path)
     _write(repo, "mev_bot/env.example", "APEX_MEV_LIVE_ARMED=1\n")
+    _write(repo, "meme_jito_bot/meme_jito_runner.mjs", "const armed = process.env.MEME_JITO_LIVE_ARMED === '1';\n")
+    _write(repo, "meme_jito_bot/env.example", "MEME_JITO_LIVE_ARMED=1\n")
     rep = asa.audit_repository(repo)
-    mev_entry = next(
-        b for b in rep["subsystems"]["C_standalone_zero_capital_bots"]["fleet"] if b["bot_id"] == "mev_bot"
-    )
+    fleet = {b["bot_id"]: b for b in rep["subsystems"]["C_standalone_zero_capital_bots"]["fleet"]}
+    mev_entry = fleet["mev_bot"]
     assert mev_entry["armed_default_safe"] is False
     assert mev_entry["posture"] == "MISSING_OR_UNSAFE"
+    meme_entry = fleet["meme_jito_bot"]
+    assert meme_entry["present"] is True
+    assert meme_entry["runner_present"] is True
+    assert meme_entry["armed_default_safe"] is False
+    assert meme_entry["posture"] == "MISSING_OR_UNSAFE"
 
 
 def test_synthetic_repo_excludes_secrets_state_node_modules_target(tmp_path: Path):
@@ -448,7 +554,7 @@ def test_live_repo_zero_secrets_or_host_paths_leaked(live_report: Dict[str, obje
     assert str(REPO_ROOT) not in raw
 
 
-def test_live_repo_all_26_target_scopes_scanned(live_report: Dict[str, object]):
+def test_live_repo_all_27_target_scopes_scanned(live_report: Dict[str, object]):
     scopes = live_report["repo_summary"]["scope_counts"]
     expected_scopes = {
         "apex",
@@ -474,6 +580,7 @@ def test_live_repo_all_26_target_scopes_scanned(live_report: Dict[str, object]):
         "oracle_rebase_bot",
         "pga_gas_optimizer",
         "sol_jito_bot",
+        "meme_jito_bot",
         "stablecoin_depeg_bot",
         "hypercore_evm_arb",
         "deploy",
@@ -525,6 +632,13 @@ def test_live_repo_key_module_lanes_and_postures(live_report: Dict[str, object])
     assert mods["sol_jito_bot/sol_jito_runner.mjs"]["lane"] == asa.LANE_A
     assert mods["sol_jito_bot/sol_jito_runner.mjs"]["posture"] == asa.POSTURE_DISARMED_BOT_READY
 
+    assert mods["meme_jito_bot/meme_jito_runner.mjs"]["lane"] == asa.LANE_A
+    assert mods["meme_jito_bot/meme_jito_runner.mjs"]["posture"] == asa.POSTURE_DISARMED_BOT_READY
+    assert mods["meme_jito_bot/meme_jito_runner.mjs"]["armed_default_safe"] is True
+    assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["lane"] == asa.LANE_A
+    assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["posture"] == asa.POSTURE_DISARMED_BOT_READY
+    assert mods["meme_jito_bot/meme_shadow_telemetry.mjs"]["armed_default_safe"] is True
+
 
 def test_live_repo_oms_switches_all_ship_off(live_report: Dict[str, object]):
     oms = live_report["repo_summary"]["oms_switches_status"]
@@ -542,12 +656,14 @@ def test_live_repo_mev_launch_lock_verified(live_report: Dict[str, object]):
     assert lock["expected_bytecode_sha256"] == "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
 
 
-def test_live_repo_all_10_standalone_bots_disarmed_ready(live_report: Dict[str, object]):
+def test_live_repo_all_11_standalone_bots_disarmed_ready(live_report: Dict[str, object]):
     s = live_report["repo_summary"]
-    assert s["standalone_bot_count"] == 10
-    assert s["disarmed_bots_verified"] == 10
+    assert s["standalone_bot_count"] == 11
+    assert s["disarmed_bots_verified"] == 11
     fleet = live_report["subsystems"]["C_standalone_zero_capital_bots"]["fleet"]
-    assert len(fleet) == 10
+    assert len(fleet) == 11
+    bot_ids = {b["bot_id"] for b in fleet}
+    assert "meme_jito_bot" in bot_ids
     for bot in fleet:
         assert bot["present"] is True, bot["bot_id"]
         assert bot["runner_present"] is True, bot["expected_runner"]
@@ -622,6 +738,7 @@ def test_live_repo_blocked_by_owner_infra_verified(live_report: Dict[str, object
         "apex/weather_markets.py",
         "mev_bot/hyperevm_ws_keeper.mjs",
         "sol_jito_bot/sol_jito_runner.mjs",
+        "meme_jito_bot/meme_jito_runner.mjs",
     ):
         assert expected in blocked, expected
         assert blocked[expected]["owner_unblock"], expected
@@ -636,6 +753,41 @@ def test_live_repo_duplicate_and_missing_wiring_verified(live_report: Dict[str, 
     for expected in ("rust/apex-core/src/hl.rs", "apex/core_bridge.py", "deploy/fleet_supervisor.mjs"):
         assert expected in wiring, expected
     assert live_report["repo_summary"]["rust_hot_path_wired"] is False
+
+
+def test_live_repo_rust_speed_stack_registration_and_honest_core_bridge_status(live_report: Dict[str, object]):
+    from apex import core_bridge as cb
+
+    rust_core = live_report["subsystems"]["E_core_systems_and_infra"]["rust_core"]
+    assert rust_core["speed_stack_rs_present"] is True
+    assert rust_core["lib_rs_exposes_speed_stack"] is True
+    assert rust_core["py_rs_registers_speed_stack"] is True
+    assert rust_core["core_bridge_has_hot_path_status"] is True
+    assert rust_core["speed_stack_registered"] is True
+    assert rust_core["speed_stack_pyfunctions"] == [
+        "eval_jito_ev_lamports",
+        "eval_meme_shield_bitmask",
+        "hl_alo_maker_price_str",
+        "speed_stack_contract",
+    ]
+    assert live_report["repo_summary"]["rust_speed_stack_registered"] is True
+
+    # Honest parity with live `core_bridge.hot_path_status()` — never fakes compiled wheel activation.
+    live_cb = cb.hot_path_status()
+    reported_cb = rust_core["core_bridge_hot_path_status"]
+    assert reported_cb is not None
+    assert reported_cb["rust_built"] == bool(live_cb["rust_built"])
+    assert reported_cb["rust_enabled"] == bool(live_cb["rust_enabled"])
+    assert reported_cb["kernels"] == dict(sorted(live_cb["kernels"].items()))
+    assert reported_cb["contract"] == live_cb["contract"]
+    expected_wheel_active = (
+        bool(live_cb["rust_built"])
+        and bool(live_cb["rust_enabled"])
+        and bool(live_cb["kernels"])
+        and all(eng == "rust" for eng in live_cb["kernels"].values())
+    )
+    assert rust_core["speed_stack_wheel_active"] is expected_wheel_active
+    assert live_report["repo_summary"]["rust_speed_stack_wheel_active"] is expected_wheel_active
 
 
 def test_live_repo_top_15_actions_structure_and_coverage(live_report: Dict[str, object]):

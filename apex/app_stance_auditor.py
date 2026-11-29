@@ -186,8 +186,24 @@ STANDALONE_BOT_DIRS: Tuple[str, ...] = (
     "oracle_rebase_bot",
     "pga_gas_optimizer",
     "sol_jito_bot",
+    "meme_jito_bot",
     "stablecoin_depeg_bot",
     "hypercore_evm_arb",
+)
+
+SPEED_STACK_PYFUNCTIONS: Tuple[str, ...] = (
+    "eval_jito_ev_lamports",
+    "eval_meme_shield_bitmask",
+    "hl_alo_maker_price_str",
+    "speed_stack_contract",
+)
+
+CORE_BRIDGE_SPEED_STACK_FUNCS: Tuple[str, ...] = (
+    "fast_hl_alo_maker_price",
+    "fast_jito_ev_lamports",
+    "fast_meme_shield_eval",
+    "hot_path_status",
+    "speed_stack_contract",
 )
 
 PYTHON_PACKAGE_SCOPES: Tuple[str, ...] = (
@@ -731,20 +747,20 @@ MODULE_STANCE_RULES: Dict[str, StanceRule] = {
     "apex/core_bridge.py": StanceRule(
         categories=(FINDING_MISSING_WIRING,),
         levers=(LEVER_5,),
-        owner_unblock="Lane B PR: promote compiled apex_core Rust kernels from optional APEX_RUST_CORE fallback onto mandatory HL live rounding/book hot path & build Solana gRPC speed-stack crate",
-        notes="Exact Decimal Rust HL rounding oracle wired optionally via core_bridge.py; flow_mm (30x) and _depth_imbalance (700x) stay research-only and Solana speed stack is not yet in Rust.",
+        owner_unblock="Lane B / Ops: run python -m apex.rust_build to activate compiled Wave 26-F speed_stack.rs wheel kernels and wire core_bridge calls into live HL/Meme Shield hot paths",
+        notes="Wave 26-F (#305) merged rust/apex-core/src/speed_stack.rs + py.rs registration + core_bridge.hot_path_status() with exact Python twins; compiled wheel rebuild & live caller wiring remain pending.",
         subsystem="E_core_systems_and_infra",
     ),
     "deploy/fleet_supervisor.mjs": StanceRule(
         categories=(FINDING_BLOCKED_INFRA, FINDING_MISSING_WIRING),
         levers=(LEVER_3, LEVER_5),
-        owner_unblock="Owner: provision Tokyo VPS + Frankfurt/AMS/NY VPS and install systemd unit; Agent: update stale deploy/README_VPS_FLEET.md (hypercore_evm_arb is already built) & wire phone Telegram kill-switch",
-        notes="Wave 21-E (#287) hardened Node 22 supervisor ready for all 10 bots with GLOBAL_HALT, deadman watchdogs, crash-loop quarantine, and triple-lock arming.",
+        owner_unblock="Owner: provision Tokyo VPS + Frankfurt/AMS/NY VPS and install systemd unit; Agent: wire phone Telegram kill-switch to Control Center & GLOBAL_HALT",
+        notes="Wave 21-E (#287) + Wave 26-C (#309) hardened Node 22 supervisor ready for all 11 bots (including meme_jito_bot) with GLOBAL_HALT, deadman watchdogs, soak harness, and triple-lock arming.",
         subsystem="E_core_systems_and_infra",
     ),
 }
 
-# Standalone bot curated metadata (all 10 zero-capital bots)
+# Standalone bot curated metadata (all 11 standalone bots: 10 zero-capital + meme_jito_bot)
 @dataclass(frozen=True)
 class BotSpec:
     bot_id: str
@@ -802,6 +818,17 @@ STANDALONE_BOT_SPECS: Dict[str, BotSpec] = {
         master_mapping="Track C (O1) + Track B Shared Speed Stack",
         owner_unblock="Owner: Frankfurt/AMS/NY VPS + Helius Business or Triton Yellowstone gRPC + Jito Block Engine access + capped Solana hot wallet (after 7d shadow soak)",
         expected_runner="sol_jito_bot/sol_jito_runner.mjs",
+    ),
+    "meme_jito_bot": BotSpec(
+        bot_id="meme_jito_bot",
+        lane=LANE_A,
+        rollout_stage="WEEK_1_2_SOLANA_SPEED_STACK",
+        collateral_model="CAPPED_SOL_HOT_WALLET_SHADOW_FIRST",
+        host_region="Frankfurt / Amsterdam / New York (NOT Tokyo)",
+        venues="Solana (pump.fun, letsbonk/bonk.fun) + Base (zora, clanker) + BSC (four.meme): Meme Shield (<50 ms) + M1-M4/M7-M9/H1-H2/H14 shadow runner",
+        master_mapping="Track B (Meme Desk M1-M10) + Shared EU/US Speed Stack",
+        owner_unblock="Owner: Frankfurt/AMS/NY VPS + Helius LaserStream / Triton Yellowstone gRPC relay + Jito Block Engine -> pass 30m shadow gate & 3-5d live slot shadow -> owner micro-live go with capped Solana hot wallet",
+        expected_runner="meme_jito_bot/meme_jito_runner.mjs",
     ),
     "sui_mev_bot": BotSpec(
         bot_id="sui_mev_bot",
@@ -1170,7 +1197,7 @@ def discover_audit_targets(root: Path) -> List[Tuple[str, str, str]]:
         for p in sorted(rust_dir.rglob("*.rs")):
             _add(p, "rust", "rust")
 
-    # 4. All 10 standalone Node bots
+    # 4. All 11 standalone Node bots
     for bot_dir_name in STANDALONE_BOT_DIRS:
         bot_dir = root / bot_dir_name
         if not bot_dir.is_dir():
@@ -1282,8 +1309,60 @@ def _audit_mev_launch_lock(root: Path) -> Dict[str, Any]:
     }
 
 
+def _strip_rust_comments(src: str) -> str:
+    """Strip Rust string literals and block/line comments before static symbol detection."""
+    no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
+    no_block = _JS_BLOCK_COMMENT_RE.sub("", no_strings)
+    return _JS_LINE_COMMENT_RE.sub("", no_block)
+
+
+def _probe_core_bridge_hot_path_status(
+    root: Path,
+    core_bridge_has_speed_stack: bool,
+) -> Optional[Dict[str, Any]]:
+    """Query live `apex.core_bridge.hot_path_status()` when auditing the active checkout.
+
+    Returns a viewer-safe, sorted dictionary without faking compiled-wheel activation, or
+    `None` when auditing an external/synthetic repo or if `core_bridge` is unavailable.
+    """
+    if not core_bridge_has_speed_stack:
+        return None
+    target_bridge = root / "apex" / "core_bridge.py"
+    if not target_bridge.is_file():
+        return None
+    try:
+        from apex import core_bridge as _cb
+    except Exception:
+        return None
+    cb_file = getattr(_cb, "__file__", None)
+    if not cb_file:
+        return None
+    try:
+        if Path(cb_file).resolve() != target_bridge.resolve():
+            return None
+        status_fn = getattr(_cb, "hot_path_status", None)
+        if not callable(status_fn):
+            return None
+        raw = status_fn()
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    raw_kernels = raw.get("kernels") if isinstance(raw.get("kernels"), dict) else {}
+    raw_reasons = raw.get("reasons") if isinstance(raw.get("reasons"), dict) else {}
+    rust_ver = raw.get("rust_version")
+    return {
+        "rust_built": bool(raw.get("rust_built", False)),
+        "rust_enabled": bool(raw.get("rust_enabled", False)),
+        "rust_version": str(rust_ver) if rust_ver is not None else None,
+        "kernels": {str(k): str(v) for k, v in sorted(raw_kernels.items())},
+        "reasons": {str(k): str(v) for k, v in sorted(raw_reasons.items())},
+        "contract": str(raw.get("contract", "")),
+    }
+
+
 def _check_rust_hot_path_wired(root: Path, live_reachable: Set[str]) -> Dict[str, Any]:
-    """Verify whether rust/apex-core is wired onto live execution & Solana speed stack."""
+    """Verify rust/apex-core Wave 26-F speed-stack registration, wheel status, and live caller wiring."""
     rust_files = sorted(
         p.relative_to(root).as_posix()
         for p in (root / "rust").rglob("*.rs")
@@ -1306,7 +1385,65 @@ def _check_rust_hot_path_wired(root: Path, live_reachable: Set[str]) -> Dict[str
             if facts["imports_apex_core"]:
                 solana_speed_stack_uses_rust = True
 
-    has_core_bridge = (root / "apex" / "core_bridge.py").is_file()
+    speed_stack_rs = root / "rust" / "apex-core" / "src" / "speed_stack.rs"
+    lib_rs = root / "rust" / "apex-core" / "src" / "lib.rs"
+    py_rs = root / "rust" / "apex-core" / "src" / "py.rs"
+
+    speed_stack_rs_present = speed_stack_rs.is_file()
+    speed_stack_pyfunctions: List[str] = []
+    if speed_stack_rs_present:
+        ss_code = _strip_rust_comments(_read_text(speed_stack_rs))
+        for fn_name in SPEED_STACK_PYFUNCTIONS:
+            if re.search(rf"\bwrap_pyfunction!\s*\(\s*{re.escape(fn_name)}\s*,\s*m\s*\)", ss_code):
+                speed_stack_pyfunctions.append(fn_name)
+    speed_stack_pyfunctions.sort()
+
+    lib_rs_exposes_speed_stack = False
+    if lib_rs.is_file():
+        lib_code = _strip_rust_comments(_read_text(lib_rs))
+        lib_rs_exposes_speed_stack = bool(re.search(r"^\s*pub\s+mod\s+speed_stack\s*;", lib_code, re.M))
+
+    py_rs_registers_speed_stack = False
+    if py_rs.is_file():
+        py_code = _strip_rust_comments(_read_text(py_rs))
+        py_rs_registers_speed_stack = bool(
+            re.search(r"\bcrate::speed_stack::pybind::register\s*\(\s*m\s*\)", py_code)
+        )
+
+    core_bridge_path = root / "apex" / "core_bridge.py"
+    has_core_bridge = core_bridge_path.is_file()
+    core_bridge_has_speed_stack = False
+    if has_core_bridge:
+        try:
+            cb_tree = ast.parse(_read_text(core_bridge_path), filename="apex/core_bridge.py")
+            top_fns = {
+                stmt.name
+                for stmt in cb_tree.body
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            core_bridge_has_speed_stack = all(fn in top_fns for fn in CORE_BRIDGE_SPEED_STACK_FUNCS)
+        except SyntaxError:
+            core_bridge_has_speed_stack = False
+
+    speed_stack_registered = bool(
+        speed_stack_rs_present
+        and lib_rs_exposes_speed_stack
+        and py_rs_registers_speed_stack
+        and len(speed_stack_pyfunctions) == len(SPEED_STACK_PYFUNCTIONS)
+        and core_bridge_has_speed_stack
+    )
+
+    live_hot_path = _probe_core_bridge_hot_path_status(root, core_bridge_has_speed_stack)
+    kernels_map = live_hot_path["kernels"] if isinstance(live_hot_path, dict) else {}
+    active_rust_kernels = sorted(k for k, eng in kernels_map.items() if eng == "rust")
+    speed_stack_wheel_active = bool(
+        live_hot_path is not None
+        and live_hot_path.get("rust_built") is True
+        and live_hot_path.get("rust_enabled") is True
+        and len(kernels_map) > 0
+        and len(active_rust_kernels) == len(kernels_map)
+    )
+
     return {
         "rust_source_files": len(rust_files),
         "core_bridge_present": has_core_bridge,
@@ -1314,6 +1451,15 @@ def _check_rust_hot_path_wired(root: Path, live_reachable: Set[str]) -> Dict[str
         "hl_live_uses_bridge": hl_live_uses_bridge,
         "solana_speed_stack_uses_rust": solana_speed_stack_uses_rust,
         "hot_path_wired": hl_live_uses_bridge and solana_speed_stack_uses_rust,
+        "speed_stack_rs_present": speed_stack_rs_present,
+        "lib_rs_exposes_speed_stack": lib_rs_exposes_speed_stack,
+        "py_rs_registers_speed_stack": py_rs_registers_speed_stack,
+        "speed_stack_pyfunctions": speed_stack_pyfunctions,
+        "core_bridge_has_hot_path_status": core_bridge_has_speed_stack,
+        "speed_stack_registered": speed_stack_registered,
+        "speed_stack_wheel_active": speed_stack_wheel_active,
+        "speed_stack_active_rust_kernels": active_rust_kernels,
+        "core_bridge_hot_path_status": live_hot_path,
     }
 
 
@@ -1414,6 +1560,8 @@ def _audit_single_module(
                 notes_parts.append("Includes PASSIVE_CRASH_WATCHDOG chain profile (e.g. Plasma 9745).")
             if _SENDBUNDLE_BLOCK_RE.search(src) and scope == "sol_jito_bot":
                 notes_parts.append("Dry-run scanner; sendBundle hard-blocked until owner micro-live promotion.")
+            if scope == "meme_jito_bot" and ("MEME_JITO_LIVE_ARMED" in src or "LIVE_ORDER_CAPABLE = false" in src):
+                notes_parts.append("Shadow-only Meme Shield & Jito telemetry module (MEME_JITO_LIVE_ARMED=0 enforced).")
             if not armed_default_safe:
                 categories.append(FINDING_MISSING_WIRING)
                 notes_parts.append("WARNING: detected non-zero *_ARMED default assignment in bot source.")
@@ -1422,7 +1570,16 @@ def _audit_single_module(
         posture = POSTURE_PAPER_SHADOW_ONLY
         has_causality_proof = "sha256" in src.lower() or "hash" in src.lower()
         uses_decimal = "Dec" in src or "i64" in src or "i128" in src
-        if not rust_status["hot_path_wired"]:
+        if rel_path in {"rust/apex-core/src/speed_stack.rs", "rust/apex-core/src/py.rs"} and rust_status["speed_stack_registered"]:
+            if not rust_status["speed_stack_wheel_active"] or not rust_status["hot_path_wired"]:
+                categories.append(FINDING_MISSING_WIRING)
+                levers.append(LEVER_5)
+                owner_unblock = "Lane B / Ops: rebuild apex_core wheel (python -m apex.rust_build) to activate compiled speed-stack kernels and wire live HL/Meme Shield callers"
+                if not rust_status["speed_stack_wheel_active"]:
+                    notes_parts.append("Wave 26-F speed_stack.rs registered in py.rs & core_bridge.py (exact Python twin active); installed apex_core wheel does not yet activate Rust speed-stack kernels.")
+                else:
+                    notes_parts.append("Wave 26-F compiled Rust speed-stack wheel active in core_bridge.py; live HL/Solana caller wiring remains pending.")
+        elif not rust_status["hot_path_wired"]:
             categories.append(FINDING_MISSING_WIRING)
             levers.append(LEVER_5)
             owner_unblock = "Lane B PR: wire rust/apex-core onto live HL rounding/book hot path and extend into Solana gRPC speed stack"
@@ -1521,11 +1678,11 @@ def _build_master_desks_summary(root: Path) -> List[Dict[str, Any]]:
         },
         {
             "desk": "4. Meme Desk (M1-M10 + H1-H2)",
-            "modules": ["apex/meme_shield.py", "apex/meme_desk/recorder.py", "apex/meme_desk/sniper_engine.py", "apex/meme_desk/copy_grad_rot.py", "apex/meme_desk/shadow_runner.py"],
+            "modules": ["apex/meme_shield.py", "apex/meme_desk/recorder.py", "apex/meme_desk/sniper_engine.py", "apex/meme_desk/copy_grad_rot.py", "apex/meme_desk/shadow_runner.py", "meme_jito_bot/meme_jito_runner.mjs", "meme_jito_bot/meme_shadow_telemetry.mjs"],
             "present": _exists("apex/meme_shield.py") and _exists("apex/meme_desk/sniper_engine.py"),
             "status": "BUILT_READY_FOR_SHADOW",
-            "verified_evidence": "Wave 21-B (#283) causal 12-check Meme Shield (3.88 ms median / 4.30 ms p95 synthetic fast gate, <50 ms target) + M1-M10 & H1-H2 paper engines tested (136 tests).",
-            "next_step": "Owner: provision Frankfurt/AMS/NY VPS + Helius/Triton Yellowstone gRPC + Jito access -> run 3-5d live slot shadow -> request owner micro-live go with capped Solana hot wallet.",
+            "verified_evidence": "Wave 21-B (#283) causal 12-check Meme Shield (3.88 ms median / 4.30 ms p95 synthetic fast gate, <50 ms target) + Wave 23-A/27-PR10 meme_jito_bot shadow runner & arb-ath telemetry gate built.",
+            "next_step": "Owner: provision Frankfurt/AMS/NY VPS + Helius/Triton Yellowstone gRPC + Jito access -> pass 30m shadow gate & 3-5d live slot shadow -> request owner micro-live go with capped Solana hot wallet.",
         },
         {
             "desk": "5. Liquidation & Oracle Desk (O1-O4)",
@@ -1649,7 +1806,7 @@ def _build_top_15_actions(root: Path) -> List[Dict[str, Any]]:
             "lever": LEVER_3,
             "owner_type": "OWNER_ACTION",
             "exact_unblock": "Owner: open Frankfurt/Amsterdam/NY VPS (NOT Tokyo) + Helius Business or Triton Yellowstone gRPC + Jito Block Engine access -> run 3-5d live slot shadow on Meme Desk M1-M5 & 7d shadow on sol_jito_bot -> fund capped Solana hot wallet for micro-live.",
-            "target_paths": ["sol_jito_bot/sol_jito_runner.mjs", "apex/meme_shield.py", "apex/meme_desk/sniper_engine.py"],
+            "target_paths": ["sol_jito_bot/sol_jito_runner.mjs", "meme_jito_bot/meme_jito_runner.mjs", "meme_jito_bot/meme_shadow_telemetry.mjs", "apex/meme_shield.py", "apex/meme_desk/sniper_engine.py"],
             "expected_impact": "One shared EU/US speed stack unlocks $0-collateral Solana lending flash-liquidations (Kamino/MarginFi/Save/Drift + Sanctum) AND aggressive Meme Desk M1-M5 (3.88 ms synthetic fast gate).",
             "hard_line_guard": "HL1 & HL2: strictly trading/shielding against factories (never launching hidden bundles); owner holds capped Solana hot wallet.",
         },
@@ -1733,7 +1890,7 @@ def _build_top_15_actions(root: Path) -> List[Dict[str, Any]]:
             "lever": LEVER_5,
             "owner_type": "AGENT_LANE_B_PLUS_OWNER",
             "exact_unblock": "Agent (Lane B PR): run python -m apex.rust_build on Tokyo/EU VPS, verify Windows/Linux parity bench, wire apex_core hl.rs/book.rs into hot loops, and extend crate for Yellowstone gRPC -> Meme Shield -> Jito signing.",
-            "target_paths": ["apex/core_bridge.py", "rust/apex-core/src/hl.rs", "rust/apex-core/src/book.rs"],
+            "target_paths": ["apex/core_bridge.py", "rust/apex-core/src/speed_stack.rs", "rust/apex-core/src/hl.rs", "rust/apex-core/src/book.rs"],
             "expected_impact": "Turns built 30x-700x Rust kernels from idle research prototypes into a real sub-50ms execution edge shared by Meme Desk (M1-M10), Liquidations (O1-O3), and Backruns (H14).",
             "hard_line_guard": "HL2 & HL5: rust/apex-core holds zero keys directly; Lane B PR gated by Fast Gate & proptest parity.",
         },
@@ -1985,6 +2142,8 @@ def audit_repository(root: Path | str = ".") -> Dict[str, Any]:
             "standalone_bot_count": present_bots,
             "disarmed_bots_verified": disarmed_bots,
             "rust_hot_path_wired": rust_status["hot_path_wired"],
+            "rust_speed_stack_registered": rust_status["speed_stack_registered"],
+            "rust_speed_stack_wheel_active": rust_status["speed_stack_wheel_active"],
             "control_center_version": cc_version,
             "pending_registrations_md": pending_count,
             "causality_proof_coverage": {
@@ -2046,7 +2205,7 @@ def _format_human_summary(report: Dict[str, Any], top_n: int = 15) -> str:
         f"  mev_launch_lock : {s['mev_launch_lock_status']['locked_file_count']} files sealed "
         f"(consistent={s['mev_launch_lock_status']['count_consistent']})",
         f"  standalone_bots : {s['disarmed_bots_verified']}/{s['standalone_bot_count']} disarmed-ready",
-        f"  rust_hot_path   : wired={s['rust_hot_path_wired']} | control_center=v{s['control_center_version']} | pending_docs={s['pending_registrations_md']}",
+        f"  rust_hot_path   : wired={s['rust_hot_path_wired']} (speed_stack_registered={s['rust_speed_stack_registered']}, wheel_active={s['rust_speed_stack_wheel_active']}) | control_center=v{s['control_center_version']} | pending_docs={s['pending_registrations_md']}",
         "  findings_by_category:",
     ]
     for cat in ALL_FINDING_CATEGORIES:
