@@ -296,6 +296,10 @@ export function exactHopQuoteKey(descriptor) {
  *     the key, so a stale quote can never be served;
  *   - when a lane (hopId, direction, amountIn) is re-quoted under a NEW key, its superseded
  *     entry is purged immediately so dead versions never occupy capacity.
+ *
+ * Use ONE instance per consistent view of the world (e.g. per worker): two views that disagree
+ * on content or freshness for the same lane would purge each other's entries (still correct,
+ * just a lower hit rate).
  */
 export class ExactHopQuoteCache {
   #lru = new Map(); // key -> { value, lane }
@@ -509,7 +513,9 @@ function dependencyAddress(dep) {
  */
 export function hasRelevantDependencyUpdate(dependencies, updates) {
   if (updates == null) return false;
-  const changed = updates instanceof Set ? updates : new Set(updates);
+  // A bare string is ONE address, never an iterable of characters.
+  const changed =
+    updates instanceof Set ? updates : new Set(typeof updates === "string" ? [updates] : updates);
   if (changed.size === 0) return false;
   for (const dep of dependencies ?? []) {
     const address = dependencyAddress(dep);
@@ -569,7 +575,8 @@ export class RouteDependencyIndex {
   routesAffectedBy(updatedAddresses) {
     const affected = new Set();
     if (updatedAddresses == null) return affected;
-    for (const address of updatedAddresses) {
+    const addresses = typeof updatedAddresses === "string" ? [updatedAddresses] : updatedAddresses;
+    for (const address of addresses) {
       const routes = this.#byAddress.get(address);
       if (!routes) continue;
       for (const routeId of routes) affected.add(routeId);

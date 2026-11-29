@@ -411,6 +411,8 @@ test("hasRelevantDependencyUpdate: only routes depending on the updated account 
   assert.equal(hasRelevantDependencyUpdate([], ["PoolA"]), false);
   assert.equal(hasRelevantDependencyUpdate([{ address: "PoolA" }], (function* () { yield "PoolA"; })()), true);
   assert.equal(hasRelevantDependencyUpdate(deps, ["poola"]), false, "addresses are case-sensitive");
+  assert.equal(hasRelevantDependencyUpdate(["P", "o"], "PoolA"), false, "a bare string is one address, not characters");
+  assert.equal(hasRelevantDependencyUpdate(deps, "TickA"), true);
 });
 
 test("RouteDependencyIndex: unrelated updates never touch unaffected routes", () => {
@@ -424,6 +426,8 @@ test("RouteDependencyIndex: unrelated updates never touch unaffected routes", ()
   assert.deepEqual([...index.routesAffectedBy(["PoolC"])], ["r3"]);
   assert.equal(index.routesAffectedBy(["Unrelated1", "Unrelated2"]).size, 0, "unrelated accounts affect nothing");
   assert.equal(index.routesAffectedBy(null).size, 0);
+  assert.deepEqual([...index.routesAffectedBy("PoolC")], ["r3"], "a bare string is one address");
+  assert.equal(index.routesAffectedBy("P").size, 0, "not split into characters");
 
   index.register("r1", ["PoolZ"]); // re-register replaces old dependencies
   assert.deepEqual([...index.routesAffectedBy(["TickA"])], ["r2"]);
