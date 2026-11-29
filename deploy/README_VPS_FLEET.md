@@ -1,4 +1,4 @@
-# VPS fleet supervisor (Wave 21-E, extended in Wave 26-C)
+# VPS fleet supervisor (Wave 21-E, extended in Wave 26-C; Solana speed stack documented from Wave 27)
 
 `deploy/fleet_supervisor.mjs` keeps the **eleven** zero-capital bots alive on a Linux VPS and gives you one emergency stop. It is dependency-free Node (22), spawns only the repository's own bot entry points, and never signs or holds a key. Everything runs **disarmed**: it forces every `*_ARMED` key in each bot's environment to `"0"`.
 
@@ -97,6 +97,43 @@ Dependency-free Node 22; exit `0` all checks passed, `1` something failed, `2` u
 - **`--run-tests`:** runs each bot's suite in a hermetic environment (every RPC / URL / key / token variable removed, every arming key forced to `0`), at most `--jobs` (default 4) at a time, and reports exact `tests / pass / fail` counts. A suite with no tests, no TAP summary or a timeout (`--timeout-ms`, default 300000; the whole process tree is killed) is a failure, never a pass.
 - **`--live-rpc`:** probes only the variables **you** exported in this shell (never the `env.example` placeholders): `eth_chainId` + `eth_blockNumber` for EVM bots (the chain is checked where it is known: `hypercore_evm_arb` must be 999, `PGA_RPC_URLS_<id>` must be `<id>`, `STABLE_DEPEG_<CHAIN>_RPC_URLS` and `KEEPER_ETH_` / `KEEPER_BASE_` likewise), `getSlot` for `sol_jito_bot` and `meme_jito_bot`, and `sui_getLatestCheckpointSequenceNumber` (or a GraphQL `checkpoint` query for a `/graphql` URL) for `sui_mev_bot`. It issues **only those four read methods**: it cannot sign or send, does not follow redirects, never reads a key, and applies `validateArmedRpcUrl()` to every URL first. Nothing configured means a warning, not a failure.
 - **Report:** `--json` prints one `apex.bot_soak_report.v1` document. It has no timestamps, durations or PIDs, so the same checkout and environment give a byte-identical report. Endpoints appear only as `scheme://host/***`; the report is also scanned for every probed URL's path and query material and the harness refuses to print it if any survives.
+
+## Solana speed stack (Wave 27): relay, benchmark, route cache, Go/No-Go
+
+Everything here is read-only and disarmed, dependency-free Node 22, and none of it signs or broadcasts. It targets the Frankfurt / Amsterdam / New York host (the `sol_jito_bot` + `meme_jito_bot` pair); the relay and benchmark are not among the eleven supervised bots.
+
+| File | Role |
+| --- | --- |
+| `deploy/solana_laserstream_relay.mjs` | Dedicated LaserStream / Yellowstone decode relay. One `SharedAccountStateCache` (hash computed once on write, strictly monotonic slot per account, global `versionId`) replaces three per-worker copies and fans one decoded stream out to `sol_jito_bot` (ordered account deltas + shared snapshot reads) and `meme_jito_bot` (`feed.jsonl` frames, atomic append + fsync). Bounded queue with coalescing and backpressure counters, Drift dropped, every URL / `x-token` / Bearer / key shape redacted, stops on `<root>/state/paper/GLOBAL_HALT`. Any non-`0` `SOL_RELAY_LIVE_ARMED` (or other arming key) exits `2` before any I/O. CLI: `node deploy/solana_laserstream_relay.mjs --sample [--root DIR] [--state-dir DIR] [--meme-feed FILE] [--json]`; the CLI drives the replay transport only, a live stream is wired in code with `createYellowstoneStreamTransport` and an endpoint / token the operator supplies from the environment (never committed). |
+| `deploy/benchmark_solana_relay.mjs` | Controlled shadow benchmark (`apex.solana_relay_benchmark.v1`): decision latency p50/p95/p99 on `process.hrtime.bigint()`, queue-depth slope, pool coverage across the verified venues (Drift probes blocked, `driftExecutedCount` fixed at `0`), peak RSS against a `500 MB` ceiling, gross-vs-net opportunity waterfall after exact `mulDivUp` Kamino fees and the Jito tip floor, and the unsigned `simulateTransaction` pass rate. Flags: `--duration-sec`, `--mode offline-bench\|live-shadow`, `--region local\|eu\|ny\|tokyo`, `--pools`, `--seed`, `--rate-hz`, `--rss-limit-mb`, `--output FILE`, `--json`, **`--emit-intel-snapshot FILE`**. Exit `0` ok, `1` failed (RSS over target, queue unstable, unexpected error), `2` usage / armed, `3` `GLOBAL_HALT`. |
+| `deploy/multichain_route_cache_engine.mjs` | Cross-chain route-cache **library** (no CLI, zero I/O, zero signing) built to be reused by the Sui, Uniswap V4 / Fluid, HyperCore / HyperEVM and Curve StableSwap-NG / PSM fleets: bounded decode LRU (`4,096` entries / `96 MiB`), content-keyed exact hop-quote LRU (`50,000`), deterministic-failure cache, selective dependency invalidation, fairness-rotating indexed heap, fee-adjusted `2-4` hop cycle pre-screen, bounded beam search (width `1-16`, default `4`, `<= 8` hops), worker secret-env stripping, monotonic latest-event latency. Exact `BigInt` money math throughout. |
+
+Tests: `node --test deploy/test/solana_laserstream_relay.test.mjs deploy/test/multichain_route_cache_engine.test.mjs`.
+
+### `--emit-intel-snapshot FILE`: the real producer for the `SOLMEV` card
+
+```bash
+node deploy/benchmark_solana_relay.mjs --duration-sec 60 --mode offline-bench --emit-intel-snapshot state/solana_speed_stack.json
+python scripts/refresh_all_intel.py --state-dir state      # saved mode: reads state/*.json, writes state/intel_summary.json
+```
+
+- Writes one strictly schema-valid **`apex.solana_speed_stack.v1`** document, atomically (temp file + rename, mode `0600`), in the same canonical form the aggregator hashes: integers and exact decimal strings only (no JSON floats), no URL / key / wallet / address anywhere (checked before the write; the whole feed would be `INVALID` otherwise), `paper_shadow_only: true`, `live_order_capable: false`, stamped with `content_sha256`. `apex/intel_aggregator.py` verifies it and the Control Center (`v21.10.0`) shows it on the `SOLMEV` card. The feed expires after **15 minutes**, so re-emit on a timer.
+- **Measured, not assumed.** `golden_replay_mismatches` comes from replaying the golden pool fixture (`verifyGoldenReplayFixture`); if it cannot run, nothing is written (a missing invariant is never published as `0`). `drift_executed_count` is the benchmark's own counter. `kamino_real_flash_fee_bps` is the fee the run charged (`1` bp, the conservative ceiling used until a reserve is decoded) and is refused at `0` (that is reserved for MarginFi V2). `rust_hot_path_status` is `DISABLED` for all four engines because this Node producer never loads the Rust kernels.
+- **Verdict.** `thirty_min_benchmark_gate` is `evaluateThirtyMinBenchmarkGate()` (see `sol_jito_bot/README_SOL_JITO.md`) over this run's queue-depth series, golden-replay parity, stale-slot discard probe, peak RSS and zero broadcasts, plus `bench_not_pass` when the run itself did not finish `PASS`. `GO` means every check passed; any failed check is a lower-case blocker and the verdict is `NO_GO` (shown as a warning, never as `GO`). A halted run (`GLOBAL_HALT`) writes no snapshot.
+
+### Runbook: `$1` canary cap and the 30-minute shadow benchmark Go/No-Go
+
+Nothing in this runbook signs, sends or arms anything. A real-money canary trade is a **separate owner decision** and is not part of it.
+
+1. **Pre-flight (disarmed).** `node deploy/soak_all_bots.mjs --run-tests`, and confirm `SOL_JITO_LIVE_ARMED`, `MEME_JITO_LIVE_ARMED` and `SOL_RELAY_LIVE_ARMED` are `0` or unset (any other value exits `2` before I/O).
+2. **Derive the `$1` canary cap (one read-only GET).** The cap is the worst-case WSOL out (`otherAmountThreshold`) of a fresh exact 1 USDC -> WSOL quote, in exact lamports, refused if it exceeds `1 SOL`:
+   ```bash
+   node -e 'import("./sol_jito_bot/quote_parity_and_canary.mjs").then(async (m) => { const r = await m.computeOneUsdcCanaryCap(); console.log(r.capSol, String(r.slippageBps), r.broadcastsAttempted, r.signed); })'
+   ```
+   A Jupiter API key is optional (sent as `x-api-key`): pass it as `apiKey` from your shell environment and never put it in a file.
+3. **Go/No-Go gate on the target host.** Run the benchmark with `--emit-intel-snapshot` on that VPS (`--region eu` or `--region ny`, a `60` s canary pass first) and refresh the intel summary. `GO` on the `SOLMEV` card authorises **starting** the read-only 30-minute shadow run; `NO_GO` lists exactly which check failed. Do not start the soak on `NO_GO`.
+4. **30-minute read-only shadow benchmark.** The soak preset is `--duration-sec 1800` in `--mode live-shadow`. **Limitation:** the CLI has no flag that opens a network stream, so by itself it replays a finite deterministic workload through the same hot path and ends after a few seconds (`elapsedSec` far below `durationSecRequested`). A true 1800 s soak needs a live `createYellowstoneStreamTransport` passed to `runSolanaRelayBenchmark({ transport })` in code, with the provider endpoint supplied through your environment. Until that is wired, treat CLI results as harness and hot-path evidence, not as a measured network soak.
+5. **Decide the region from numbers, not names.** Compare p99 decision latency, peak RSS, queue slope and simulation pass rate between `eu` and `ny` (and measure RTT to your RPC and the Jito Block Engine from each candidate, as in "Where to run it"). Record the result and any approvals in `docs/AGENT_HANDOFF.md`; keep every key and URL out of that note.
 
 ## Operator Runbook: Orphaned `pending_tx.json` Recovery & HTTPS-Only Armed RPC Policy
 

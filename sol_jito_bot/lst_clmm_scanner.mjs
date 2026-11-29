@@ -42,7 +42,14 @@ import {
   calibrateJitoBundleBid,
   verifyBundleEv,
 } from "./jito_tip_engine.mjs";
-import { VERIFIED_FLASH_PROVIDERS, VERIFIED_LENDING_PROTOCOLS } from "./lending_liq_scanner.mjs";
+import {
+  KAMINO_ASSUMED_FLASH_FEE_BP,
+  KAMINO_MAIN_MARKET,
+  KAMINO_U64_MAX,
+  VERIFIED_FLASH_PROVIDERS,
+  VERIFIED_LENDING_PROTOCOLS,
+  computeKaminoFlashFee,
+} from "./lending_liq_scanner.mjs";
 
 export const SANCTUM_INFINITY_PROGRAM_ID = "5ocnV1qiCgaQR8Jb8xWnVbApfaygJ8tNoZfgPwsgx9kx";
 
@@ -224,6 +231,7 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
   let priceImpactBp;
   let slippageBufferBp;
   let flashFeeBp;
+  let kaminoReserve = null;
   let poolDepthSolLamports;
   let sanctumReserveSolLamports;
   let computeUnits;
@@ -258,6 +266,27 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
       "flashFeeBp",
       { min: 0n, max: 500n },
     );
+    // Wave 27 PR 11: 0 bp is reserved STRICTLY for verified MarginFi V2. A Kamino (klend) flash loan pays the
+    // reserve's own flashLoanFeeSf (decoded by the caller); without it the fee is a conservative, never-zero bp.
+    if (flashProvider === "klend" && opportunity?.kaminoReserve != null) {
+      const kr = opportunity.kaminoReserve;
+      if (kr.lendingMarket != null && String(kr.lendingMarket) !== KAMINO_MAIN_MARKET) {
+        return reject(
+          "UNVERIFIED_KAMINO_MARKET",
+          `Kamino reserve market '${String(kr.lendingMarket).slice(0, 48)}' is not the verified Main Market`,
+        );
+      }
+      kaminoReserve = {
+        flashLoanFeeSf: toStrictBigInt(kr.flashLoanFeeSf, "kaminoReserve.flashLoanFeeSf", {
+          min: 0n,
+          max: KAMINO_U64_MAX,
+        }),
+        referralFeeBps: toStrictBigInt(kr.referralFeeBps ?? 0n, "kaminoReserve.referralFeeBps", {
+          min: 0n,
+          max: BPS,
+        }),
+      };
+    }
     poolDepthSolLamports =
       opportunity?.poolDepthSolLamports != null
         ? toStrictBigInt(opportunity.poolDepthSolLamports, "poolDepthSolLamports", { min: 1n })
@@ -349,8 +378,30 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     });
   }
 
-  // 6. Flash-loan repay + gross profit in exact lamports
-  const flashFeeLamports = mulDivUp(borrowSolLamports, flashFeeBp, BPS);
+  // 6. Flash-loan repay + gross profit in exact lamports (every fee division is a CEILING)
+  let flashFeeLamports;
+  let kaminoFlash = null;
+  if (flashProvider === "klend") {
+    if (kaminoReserve === null && flashFeeBp === 0n) {
+      return reject(
+        "KAMINO_ZERO_FLASH_FEE_UNVERIFIED",
+        "Kamino flash loans are never assumed 0 bp; supply the decoded reserve flashLoanFeeSf (0 bp is reserved for MarginFi V2)",
+        { slotLag: worstSlotLag },
+      );
+    }
+    kaminoFlash = computeKaminoFlashFee({
+      amount: borrowSolLamports,
+      flashLoanFeeSf: kaminoReserve?.flashLoanFeeSf ?? null,
+      referralFeeBps: kaminoReserve?.referralFeeBps ?? 0n,
+      assumedFeeBp: flashFeeBp > 0n ? flashFeeBp : KAMINO_ASSUMED_FLASH_FEE_BP,
+    });
+    if (!kaminoFlash.ok) {
+      return reject(kaminoFlash.reason, kaminoFlash.detail, { slotLag: worstSlotLag });
+    }
+    flashFeeLamports = kaminoFlash.totalFee;
+  } else {
+    flashFeeLamports = mulDivUp(borrowSolLamports, flashFeeBp, BPS);
+  }
   const flashRepayTotalLamports = borrowSolLamports + flashFeeLamports;
   const grossProfitLamports = returnedSolLamports - flashRepayTotalLamports;
 
@@ -445,6 +496,8 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     lstIntermediateRaw,
     returnedSolLamports,
     flashFeeLamports,
+    flashFeeSource: kaminoFlash ? kaminoFlash.source : "PROVIDER_BP_PARAM",
+    kaminoFlash,
     grossProfitLamports,
     grossProfitSol: formatLamportsAsSol(grossProfitLamports),
     netProfitLamports: jito.netProfitLamports,
