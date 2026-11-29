@@ -1092,28 +1092,38 @@ def fast_optimal_cycle_borrow(hops, flash_fee_num, flash_fee_den, borrow_max, *,
 
 
 # ------------------------------------------------------------------------------------------------ Multi-Chain AMM kernels (Wave 28-E)
-# Exact integer quotes for HyperEVM / EVM (Uniswap V3/V4 & Algebra Q96, Curve StableSwap-NG, WOOFi sPMM v2) and Sui
+# Exact integer quotes for HyperEVM / EVM (Uniswap V3/V4 & Algebra Q96, Curve StableSwap-NG, WOOFi WooPPV2 sPMM v2) and Sui
 # (DeepBook V3 CLOB), plus the unified 2-4 hop mixed multi-chain cycle optimal flash-borrow solver. Each kernel has a compiled
 # Rust implementation (rust/apex-core/src/multichain_amm.rs) and the exact plain-int Python twin below; Rust is dispatched only
-# when registered AND its contract() matches multichain_amm_contract() verbatim. Nothing here sends a transaction or reads a clock.
-Q96_SHIFT = 96
-MIN_SQRT_PRICE_X96 = 4_295_128_739
-MAX_SQRT_PRICE_X96 = 170_141_183_460_469_231_731_687_303_715_884_105_727
-FEE_PPM_DENOM = 1_000_000
-MIN_COINS = 2
-MAX_COINS = 4
-CURVE_MAX_AMP = 1_000_000
-CURVE_MAX_ITERATIONS = 255
-CURVE_MAX_OFFPEG_MULTIPLIER_PPM = 100_000_000
-WOOFI_SCALE = 1_000_000_000_000_000_000
-WOOFI_BPS_DENOM = 10_000
-MAX_LEVELS = 1_024
-MULTICHAIN_AMM_CONTRACT_VERSION = 1
+# when registered AND its contract() matches multichain_amm_contract() verbatim. All contract constants are strictly isolated
+# in the MC_* namespace (zero shared constants with Solana AMM). Nothing here sends a transaction or reads a clock.
+MC_Q64_SHIFT = 64
+MC_Q96_SHIFT = 96
+MC_MIN_SQRT_PRICE_X96 = 4_295_128_739
+MC_MAX_SQRT_PRICE_X96 = 170_141_183_460_469_231_731_687_303_715_884_105_727
+MC_FEE_PPM_DENOM = 1_000_000
+MC_MIN_COINS = 2
+MC_MAX_COINS = 4
+MC_CURVE_A_PRECISION = 100
+MC_CURVE_MAX_A_PRECISE = 100_000_000
+MC_CURVE_MAX_ITERATIONS = 255
+MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM = 100_000_000
+MC_WOOFI_SCALE = 1_000_000_000_000_000_000
+MC_WOOFI_FEE_RATE_DENOM = 100_000
+MC_MAX_TICKS = 1_024
+MC_MAX_LEVELS = 1_024
+MC_MIN_HOPS = 2
+MC_MAX_HOPS = 4
+MC_GOLDEN_NUM = 618_033_988_749
+MC_GOLDEN_DEN = 1_000_000_000_000
+MC_SEARCH_BRUTE_WIDTH = 4
+MULTICHAIN_AMM_CONTRACT_VERSION = 2
 _MC_CONTRACT_FIELDS = (
-    "Q64_SHIFT", "Q96_SHIFT", "MIN_SQRT_PRICE_X96", "MAX_SQRT_PRICE_X96", "FEE_PPM_DENOM",
-    "MIN_COINS", "MAX_COINS", "CURVE_MAX_AMP", "CURVE_MAX_ITERATIONS", "CURVE_MAX_OFFPEG_MULTIPLIER_PPM",
-    "WOOFI_SCALE", "WOOFI_BPS_DENOM", "MAX_TICKS", "MAX_LEVELS", "MIN_HOPS", "MAX_HOPS",
-    "GOLDEN_NUM", "GOLDEN_DEN", "SEARCH_BRUTE_WIDTH",
+    "MC_Q64_SHIFT", "MC_Q96_SHIFT", "MC_MIN_SQRT_PRICE_X96", "MC_MAX_SQRT_PRICE_X96", "MC_FEE_PPM_DENOM",
+    "MC_MIN_COINS", "MC_MAX_COINS", "MC_CURVE_A_PRECISION", "MC_CURVE_MAX_A_PRECISE", "MC_CURVE_MAX_ITERATIONS",
+    "MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM", "MC_WOOFI_SCALE", "MC_WOOFI_FEE_RATE_DENOM",
+    "MC_MAX_TICKS", "MC_MAX_LEVELS", "MC_MIN_HOPS", "MC_MAX_HOPS",
+    "MC_GOLDEN_NUM", "MC_GOLDEN_DEN", "MC_SEARCH_BRUTE_WIDTH",
 )
 MULTICHAIN_AMM_KERNELS = {
     "evm_v3_v4": "mc_evm_v3_v4_quote",
@@ -1126,7 +1136,7 @@ _U256_MAX = (1 << 256) - 1
 _U512_MAX = (1 << 512) - 1
 _MC_EVM_FIELDS = ("amount_in_used", "fee", "hook_fee", "amount_out", "sqrt_price_end_x96", "liquidity_end", "ticks_crossed", "exhausted")
 _MC_CURVE_FIELDS = ("amount_out", "fee", "effective_fee_ppm", "d_invariant", "iterations_d", "iterations_y")
-_MC_WOOFI_FIELDS = ("amount_in_net", "fee", "amount_out", "slippage_e18", "effective_factor_e18")
+_MC_WOOFI_FIELDS = ("quote_notional", "fee", "amount_out", "gamma_e18", "effective_factor_e18")
 _MC_DEEPBOOK_FIELDS = ("amount_in_used", "fee", "amount_out", "levels_used", "last_price_q64", "exhausted")
 _MC_BORROW_FIELDS = ("borrow", "amount_out", "flash_fee", "profit", "evaluations")
 _mc_contract_seen: list = [None, None, False]
@@ -1175,11 +1185,22 @@ def _mc_call(kernel: str, fields: Tuple[str, ...], twin, *args) -> Dict[str, obj
     return dict(zip(fields, twin(*args)))
 
 
-# canonical pool tuple builders (O(1) max_len checked before any item is read; strict tuple/list; bool/numpy.bool_ rejected)
+def _mc_items(value, what: str, n: Optional[int] = None, max_len: Optional[int] = None):
+    """Exact tuple or list check (rejects subclasses such as LiarList) with O(1) length bound checked before reading items."""
+    if type(value) not in (list, tuple):
+        raise ValueError(f"{what} must be an exact tuple or list")
+    if n is not None and len(value) != n:
+        raise ValueError(f"{what} has {n} fields")
+    if max_len is not None and len(value) > max_len:
+        raise ValueError(f"{what}: {len(value)} items, at most {max_len}")
+    return value
+
+
+# canonical pool tuple builders (O(1) max_len checked before any item is read; strict exact tuple/list; bool/numpy.bool_ rejected)
 def _mc_evm_pool(sqrt_price_x96, liquidity, ticks, zero_for_one, fee_ppm, sqrt_price_limit_x96, *, hook_fee_ppm=0) -> tuple:
     canon_ticks = tuple(
         (_amm_int(t[0], "tick sqrt_price_x96", 0, _U128_MAX), _amm_int(t[1], "tick liquidity_net", _I128_MIN, _I128_MAX))
-        for t in (_amm_items(t, "a tick", 2) for t in _amm_items(ticks, "ticks", max_len=MAX_TICKS))
+        for t in (_mc_items(t, "a tick", 2) for t in _mc_items(ticks, "ticks", max_len=MC_MAX_TICKS))
     )
     return (
         _amm_int(sqrt_price_x96, "sqrt_price_x96", 0, _U128_MAX),
@@ -1192,36 +1213,38 @@ def _mc_evm_pool(sqrt_price_x96, liquidity, ticks, zero_for_one, fee_ppm, sqrt_p
     )
 
 
-def _mc_curve_pool(balances, coin_in, coin_out, amp, fee_ppm, *, offpeg_fee_multiplier_ppm=0, precision_multipliers=None,
-                   max_iterations=CURVE_MAX_ITERATIONS) -> tuple:
-    bal_items = _amm_items(balances, "balances", max_len=MAX_COINS)
+def _mc_curve_pool(balances, coin_in, coin_out, a_precise, fee_ppm, *, offpeg_fee_multiplier_ppm=0, precision_multipliers=None,
+                   max_iterations=MC_CURVE_MAX_ITERATIONS) -> tuple:
+    bal_items = _mc_items(balances, "balances", max_len=MC_MAX_COINS)
     canon_bals = tuple(_amm_int(b, "balance", 0, _U128_MAX) for b in bal_items)
     if precision_multipliers is None:
         canon_muls = (1,) * len(canon_bals)
     else:
-        mul_items = _amm_items(precision_multipliers, "precision_multipliers", max_len=MAX_COINS)
+        mul_items = _mc_items(precision_multipliers, "precision_multipliers", max_len=MC_MAX_COINS)
         canon_muls = tuple(_amm_int(m, "precision_multiplier", 0, _U128_MAX) for m in mul_items)
     return (
         canon_bals,
         canon_muls,
         _amm_int(coin_in, "coin_in", 0, _U32_MAX),
         _amm_int(coin_out, "coin_out", 0, _U32_MAX),
-        _amm_int(amp, "amp", 0, _U64_MAX),
+        _amm_int(a_precise, "a_precise", 0, _U64_MAX),
         _amm_int(fee_ppm, "fee_ppm", 0, _U32_MAX),
         _amm_int(offpeg_fee_multiplier_ppm, "offpeg_fee_multiplier_ppm", 0, _U32_MAX),
         _amm_int(max_iterations, "max_iterations", 0, _U32_MAX),
     )
 
 
-def _mc_woofi_pool(oracle_price_e18, spread_bps, coeff_k_e18, base_reserve, quote_reserve, fee_bps, sell_base, clock_unix_ts,
-                   oracle_timestamp, max_oracle_age_secs) -> tuple:
+def _mc_woofi_pool(oracle_price_e18, spread_e18, coeff_e18, max_gamma_e18, max_notional_swap, base_reserve, quote_reserve,
+                   fee_rate_1e5, sell_base, clock_unix_ts, oracle_timestamp, max_oracle_age_secs) -> tuple:
     return (
         _amm_int(oracle_price_e18, "oracle_price_e18", 0, _U128_MAX),
-        _amm_int(spread_bps, "spread_bps", 0, _U32_MAX),
-        _amm_int(coeff_k_e18, "coeff_k_e18", 0, _U128_MAX),
+        _amm_int(spread_e18, "spread_e18", 0, _U128_MAX),
+        _amm_int(coeff_e18, "coeff_e18", 0, _U128_MAX),
+        _amm_int(max_gamma_e18, "max_gamma_e18", 0, _U128_MAX),
+        _amm_int(max_notional_swap, "max_notional_swap", 0, _U128_MAX),
         _amm_int(base_reserve, "base_reserve", 0, _U128_MAX),
         _amm_int(quote_reserve, "quote_reserve", 0, _U128_MAX),
-        _amm_int(fee_bps, "fee_bps", 0, _U32_MAX),
+        _amm_int(fee_rate_1e5, "fee_rate_1e5", 0, _U32_MAX),
         _amm_flag(sell_base, "sell_base"),
         _amm_int(clock_unix_ts, "clock_unix_ts", _I64_MIN, _I64_MAX),
         _amm_int(oracle_timestamp, "oracle_timestamp", _I64_MIN, _I64_MAX),
@@ -1229,21 +1252,23 @@ def _mc_woofi_pool(oracle_price_e18, spread_bps, coeff_k_e18, base_reserve, quot
     )
 
 
-def _mc_deepbook_pool(levels, sell_base, taker_fee_ppm) -> tuple:
+def _mc_deepbook_pool(levels, sell_base, taker_fee_ppm, *, lot_size=1, min_size=1) -> tuple:
     canon_levels = tuple(
         (_amm_int(l[0], "level price_q64", 0, _U128_MAX), _amm_int(l[1], "level qty", 0, _U128_MAX))
-        for l in (_amm_items(l, "a level", 2) for l in _amm_items(levels, "levels", max_len=MAX_LEVELS))
+        for l in (_mc_items(l, "a level", 2) for l in _mc_items(levels, "levels", max_len=MC_MAX_LEVELS))
     )
     return (
         canon_levels,
         _amm_flag(sell_base, "sell_base"),
         _amm_int(taker_fee_ppm, "taker_fee_ppm", 0, _U32_MAX),
+        _amm_int(lot_size, "lot_size", 0, _U128_MAX),
+        _amm_int(min_size, "min_size", 0, _U128_MAX),
     )
 
 
 # exact plain-int Python twins (line for line with multichain_amm.rs)
 def _mc_sqrt_x96_in_range(v: int) -> bool:
-    return MIN_SQRT_PRICE_X96 <= v <= MAX_SQRT_PRICE_X96
+    return MC_MIN_SQRT_PRICE_X96 <= v <= MC_MAX_SQRT_PRICE_X96
 
 
 def _mc_evm_v3_v4_check(pool) -> int:
@@ -1253,9 +1278,9 @@ def _mc_evm_v3_v4_check(pool) -> int:
     if not _mc_sqrt_x96_in_range(limit) or (limit >= s if zero_for_one else limit <= s):
         raise ValueError("sqrt_price_limit_x96 must lie in range, beyond sqrt_price_x96 in the swap's direction")
     total_fee = fee_ppm + hook_fee_ppm
-    if total_fee >= FEE_PPM_DENOM:
+    if total_fee >= MC_FEE_PPM_DENOM:
         raise ValueError("total fee (fee_ppm + hook_fee_ppm) must be below 1,000,000")
-    if len(ticks) > MAX_TICKS:
+    if len(ticks) > MC_MAX_TICKS:
         raise ValueError("too many ticks")
     prev = s
     for i, (tick_px, _) in enumerate(ticks):
@@ -1270,7 +1295,7 @@ def _mc_evm_v3_v4_check(pool) -> int:
 def _mc_delta_0_x96(lo: int, hi: int, liquidity: int, up: bool) -> Optional[int]:
     if lo == hi:
         return 0
-    num, den = (liquidity * (hi - lo)) << Q96_SHIFT, lo * hi
+    num, den = (liquidity * (hi - lo)) << MC_Q96_SHIFT, lo * hi
     q = _ceil_div(num, den) if up else num // den
     return None if q > _U128_MAX else q
 
@@ -1279,7 +1304,7 @@ def _mc_delta_1_x96(lo: int, hi: int, liquidity: int, up: bool) -> Optional[int]
     if lo == hi:
         return 0
     num = liquidity * (hi - lo)
-    q = _ceil_div(num, 1 << Q96_SHIFT) if up else num >> Q96_SHIFT
+    q = _ceil_div(num, 1 << MC_Q96_SHIFT) if up else num >> MC_Q96_SHIFT
     return None if q > _U128_MAX else q
 
 
@@ -1287,14 +1312,14 @@ def _mc_next_sqrt_x96(s: int, liquidity: int, amount: int, zero_for_one: bool) -
     if amount == 0:
         return s
     if zero_for_one:
-        q = _ceil_div((liquidity * s) << Q96_SHIFT, (liquidity << Q96_SHIFT) + amount * s)
+        q = _ceil_div((liquidity * s) << MC_Q96_SHIFT, (liquidity << MC_Q96_SHIFT) + amount * s)
     else:
-        q = s + ((amount << Q96_SHIFT) // liquidity)
+        q = s + ((amount << MC_Q96_SHIFT) // liquidity)
     return None if q > _U128_MAX else q
 
 
 def _mc_evm_step(s: int, target: int, liquidity: int, remaining: int, total_fee_ppm: int, hook_fee_ppm: int, zero_for_one: bool) -> tuple:
-    less_fee = remaining * (FEE_PPM_DENOM - total_fee_ppm) // FEE_PPM_DENOM
+    less_fee = remaining * (MC_FEE_PPM_DENOM - total_fee_ppm) // MC_FEE_PPM_DENOM
     to_target = _mc_delta_0_x96(target, s, liquidity, True) if zero_for_one else _mc_delta_1_x96(s, target, liquidity, True)
     reached = to_target is not None and to_target <= less_fee
     if reached:
@@ -1319,7 +1344,7 @@ def _mc_evm_step(s: int, target: int, liquidity: int, remaining: int, total_fee_
     if nxt != target:
         fee = remaining - amount_in
     else:
-        fee = _ceil_div(amount_in * total_fee_ppm, FEE_PPM_DENOM - total_fee_ppm)
+        fee = _ceil_div(amount_in * total_fee_ppm, MC_FEE_PPM_DENOM - total_fee_ppm)
         if fee > _U128_MAX:
             raise ValueError("internal: a proved invariant failed")
     if amount_in + fee > remaining:
@@ -1362,26 +1387,36 @@ def _mc_evm_v3_v4_quote_py(amount: int, pool) -> tuple:
     return _mc_evm_v3_v4_run(amount, pool, _mc_evm_v3_v4_check(pool))
 
 
-def _mc_curve_get_d(xp: tuple, amp: int, max_iterations: int) -> Tuple[int, int]:
+def _mc_curve_get_d(xp: tuple, a_precise: int, max_iterations: int) -> Tuple[int, int]:
+    """Exact Curve StableSwap-NG Vyper `get_D`: original coin order `D_P = D_P * D // x`, then `D_P //= N^N`, A_PRECISION=100."""
     n = len(xp)
+    n_pow_n = 4 if n == 2 else (27 if n == 3 else 256)
+    ann = a_precise * n
     s = sum(xp)
     if s > _U128_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
-    xs = sorted(xp)
-    ann = amp * n
     d = s
-    ann_s = ann * s
+    ann_s_div = (ann * s) // MC_CURVE_A_PRECISION
+    ann_minus_ap = ann - MC_CURVE_A_PRECISION
     for it in range(1, max_iterations + 1):
         d_p = d
-        for x in xs:
-            d_p = (d_p * d) // (x * n)
+        for x in xp:
+            d_p = (d_p * d) // x
             if d_p > _U256_MAX:
                 raise ValueError("overflow: a value does not fit its integer type")
+        d_p //= n_pow_n
         d_prev = d
-        num_left = ann_s + d_p * n
-        den = (ann - 1) * d + (n + 1) * d_p
-        if num_left > _U256_MAX or den > _U256_MAX:
+        n_dp = d_p * n
+        num_left = ann_s_div + n_dp
+        t1_mul = d * ann_minus_ap
+        t2 = d_p * (n + 1)
+        if n_dp > _U256_MAX or num_left > _U256_MAX or t1_mul > _U256_MAX or t2 > _U256_MAX:
             raise ValueError("overflow: a value does not fit its integer type")
+        den = (t1_mul // MC_CURVE_A_PRECISION) + t2
+        if den > _U256_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        if den == 0:
+            raise ValueError("internal: a proved invariant failed")
         d = (num_left * d) // den
         if d > _U256_MAX:
             raise ValueError("overflow: a value does not fit its integer type")
@@ -1392,22 +1427,27 @@ def _mc_curve_get_d(xp: tuple, amp: int, max_iterations: int) -> Tuple[int, int]
     raise ValueError("newton solver failed to converge within max_iterations")
 
 
-def _mc_curve_get_y(i: int, j: int, x_new: int, xp: tuple, amp: int, d: int, max_iterations: int) -> Tuple[int, int]:
+def _mc_curve_get_y(i: int, j: int, x_new: int, xp: tuple, a_precise: int, d: int, max_iterations: int) -> Tuple[int, int]:
+    """Curve StableSwap-NG `get_y` in original coin order with A_PRECISION=100 and ceil-rounded c (0 over-quotes vs NG)."""
     n = len(xp)
-    ann = amp * n
-    others = sorted(x_new if k == i else xp[k] for k in range(n) if k != j)
-    s_prime = sum(others)
-    if s_prime > _U256_MAX:
-        raise ValueError("overflow: a value does not fit its integer type")
+    ann = a_precise * n
+    s_prime = 0
     c = d
-    for xk in others:
+    for k, x in enumerate(xp):
+        if k == j:
+            continue
+        xk = x_new if k == i else x
+        s_prime += xk
+        if s_prime > _U256_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
         c = _ceil_div(c * d, xk * n)
         if c > _U256_MAX:
             raise ValueError("overflow: a value does not fit its integer type")
-    c = _ceil_div(c * d, ann * n)
+    d_ap = d * MC_CURVE_A_PRECISION
+    c = _ceil_div(c * d_ap, ann * n)
     if c > _U256_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
-    b = s_prime + d // ann
+    b = s_prime + (d_ap // ann)
     if b > _U256_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
     y = d
@@ -1431,37 +1471,37 @@ def _mc_curve_get_y(i: int, j: int, x_new: int, xp: tuple, amp: int, d: int, max
 
 
 def _mc_curve_dynamic_fee_ppm(xpi: int, xpj: int, base_fee_ppm: int, offpeg_multiplier_ppm: int) -> int:
-    if offpeg_multiplier_ppm <= FEE_PPM_DENOM or base_fee_ppm == 0:
+    if offpeg_multiplier_ppm <= MC_FEE_PPM_DENOM or base_fee_ppm == 0:
         return base_fee_ppm
     s_xy = xpi + xpj
     if s_xy == 0:
         return base_fee_ppm
     if s_xy > _U256_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
-    term = (4 * xpi * xpj * (offpeg_multiplier_ppm - FEE_PPM_DENOM)) // (s_xy * s_xy)
-    denom = term + FEE_PPM_DENOM
+    term = (4 * xpi * xpj * (offpeg_multiplier_ppm - MC_FEE_PPM_DENOM)) // (s_xy * s_xy)
+    denom = term + MC_FEE_PPM_DENOM
     dyn_fee = _ceil_div(offpeg_multiplier_ppm * base_fee_ppm, denom)
-    if dyn_fee >= FEE_PPM_DENOM:
+    if dyn_fee >= MC_FEE_PPM_DENOM:
         raise ValueError("effective dynamic fee reaches or exceeds 100 %")
     return dyn_fee
 
 
 def _mc_curve_ready(pool) -> Tuple[tuple, int, int]:
-    balances, muls, coin_in, coin_out, amp, fee_ppm, offpeg, max_iter = pool
+    balances, muls, coin_in, coin_out, a_precise, fee_ppm, offpeg, max_iter = pool
     n = len(balances)
-    if not MIN_COINS <= n <= MAX_COINS:
+    if not MC_MIN_COINS <= n <= MC_MAX_COINS:
         raise ValueError("Curve StableSwap-NG requires 2 to 4 coins")
     if len(muls) != n:
         raise ValueError("precision_multipliers length must match balances length")
     if coin_in >= n or coin_out >= n or coin_in == coin_out:
         raise ValueError("coin_in and coin_out must be distinct valid coin indices")
-    if not 1 <= amp <= CURVE_MAX_AMP:
-        raise ValueError("amp must be between 1 and CURVE_MAX_AMP")
-    if fee_ppm >= FEE_PPM_DENOM:
+    if a_precise == 0 or a_precise > MC_CURVE_MAX_A_PRECISE or a_precise * n < MC_CURVE_A_PRECISION:
+        raise ValueError("a_precise must be in 1..=MC_CURVE_MAX_A_PRECISE with a_precise * n >= MC_CURVE_A_PRECISION")
+    if fee_ppm >= MC_FEE_PPM_DENOM:
         raise ValueError("fee_ppm must be below 1,000,000")
-    if offpeg > CURVE_MAX_OFFPEG_MULTIPLIER_PPM:
+    if offpeg > MC_CURVE_MAX_OFFPEG_MULTIPLIER_PPM:
         raise ValueError("offpeg_fee_multiplier_ppm exceeds maximum")
-    if not 1 <= max_iter <= CURVE_MAX_ITERATIONS:
+    if not 1 <= max_iter <= MC_CURVE_MAX_ITERATIONS:
         raise ValueError("max_iterations must be between 1 and 255")
     xp = []
     for b, m in zip(balances, muls):
@@ -1474,12 +1514,12 @@ def _mc_curve_ready(pool) -> Tuple[tuple, int, int]:
             raise ValueError("overflow: a value does not fit its integer type")
         xp.append(scaled)
     xp_t = tuple(xp)
-    d_inv, it_d = _mc_curve_get_d(xp_t, amp, max_iter)
+    d_inv, it_d = _mc_curve_get_d(xp_t, a_precise, max_iter)
     return xp_t, d_inv, it_d
 
 
 def _mc_curve_run(amount: int, pool, ready: Tuple[tuple, int, int]) -> tuple:
-    _, muls, coin_in, coin_out, amp, fee_ppm, offpeg, max_iter = pool
+    _, muls, coin_in, coin_out, a_precise, fee_ppm, offpeg, max_iter = pool
     xp, d_inv, it_d = ready
     if amount == 0:
         eff_fee = _mc_curve_dynamic_fee_ppm(xp[coin_in], xp[coin_out], fee_ppm, offpeg)
@@ -1488,13 +1528,13 @@ def _mc_curve_run(amount: int, pool, ready: Tuple[tuple, int, int]) -> tuple:
     if dx_scaled > _U128_MAX or xp[coin_in] + dx_scaled > _U128_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
     x_new = xp[coin_in] + dx_scaled
-    y, it_y = _mc_curve_get_y(coin_in, coin_out, x_new, xp, amp, d_inv, max_iter)
+    y, it_y = _mc_curve_get_y(coin_in, coin_out, x_new, xp, a_precise, d_inv, max_iter)
     dy_scaled = xp[coin_out] - y - 1 if xp[coin_out] > y + 1 else 0
     xpi = xp[coin_in] + (dx_scaled // 2)
     xpj = min(xp[coin_out], y) + (abs(xp[coin_out] - y) // 2)
     eff_fee = _mc_curve_dynamic_fee_ppm(xpi, xpj, fee_ppm, offpeg)
     dy_gross_native = dy_scaled // muls[coin_out]
-    fee = _ceil_div(dy_gross_native * eff_fee, FEE_PPM_DENOM)
+    fee = _ceil_div(dy_gross_native * eff_fee, MC_FEE_PPM_DENOM)
     if fee > _U128_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
     return max(0, dy_gross_native - fee), fee, eff_fee, d_inv, it_d, it_y
@@ -1505,15 +1545,22 @@ def _mc_curve_stableswap_quote_py(amount: int, pool) -> tuple:
 
 
 def _mc_woofi_check(pool) -> None:
-    oracle_px, spread_bps, coeff_k, base_r, quote_r, fee_bps, _, clock_ts, oracle_ts, max_age = pool
+    (
+        oracle_px, spread_e18, coeff_e18, max_gamma_e18, max_notional_swap,
+        base_r, quote_r, fee_rate_1e5, _, clock_ts, oracle_ts, max_age,
+    ) = pool
     if oracle_px == 0:
         raise ValueError("oracle_price_e18 must be positive")
-    if spread_bps >= WOOFI_BPS_DENOM:
-        raise ValueError("spread_bps must be below 10,000")
-    if fee_bps >= WOOFI_BPS_DENOM:
-        raise ValueError("fee_bps must be below 10,000")
-    if coeff_k > WOOFI_SCALE:
-        raise ValueError("coeff_k_e18 must be at most 1e18")
+    if spread_e18 >= MC_WOOFI_SCALE:
+        raise ValueError("spread_e18 must be below 1e18")
+    if coeff_e18 > MC_WOOFI_SCALE:
+        raise ValueError("coeff_e18 must be at most 1e18")
+    if max_gamma_e18 == 0 or max_gamma_e18 >= MC_WOOFI_SCALE:
+        raise ValueError("max_gamma_e18 must be between 1 and 1e18 - 1")
+    if max_notional_swap == 0:
+        raise ValueError("max_notional_swap must be positive")
+    if fee_rate_1e5 >= MC_WOOFI_FEE_RATE_DENOM:
+        raise ValueError("fee_rate_1e5 must be below 100,000")
     if base_r == 0 or quote_r == 0:
         raise ValueError("zero liquidity where input remains")
     elapsed = clock_ts - oracle_ts
@@ -1524,35 +1571,62 @@ def _mc_woofi_check(pool) -> None:
 
 
 def _mc_woofi_run(amount: int, pool) -> tuple:
-    oracle_px, spread_bps, coeff_k, base_r, quote_r, fee_bps, sell_base, _, _, _ = pool
-    spread_e18 = spread_bps * (WOOFI_SCALE // WOOFI_BPS_DENOM)
+    (
+        oracle_px, spread_e18, coeff_e18, max_gamma_e18, max_notional_swap,
+        base_r, quote_r, fee_rate_1e5, sell_base, _, _, _,
+    ) = pool
     if amount == 0:
-        return 0, 0, 0, 0, WOOFI_SCALE - spread_e18
-    fee = _ceil_div(amount * fee_bps, WOOFI_BPS_DENOM)
+        return 0, 0, 0, 0, MC_WOOFI_SCALE - spread_e18
+    if sell_base:
+        quote_notional = (amount * oracle_px) // MC_WOOFI_SCALE
+        if quote_notional > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        if quote_notional > max_notional_swap:
+            raise ValueError("notional cap exceeded: quote notional exceeds max_notional_swap")
+        gamma_e18 = _ceil_div(coeff_e18 * quote_notional, MC_WOOFI_SCALE)
+        if gamma_e18 > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        if gamma_e18 > max_gamma_e18:
+            raise ValueError("max gamma exceeded: sPMM gamma exceeds max_gamma_e18")
+        total_drag = spread_e18 + gamma_e18
+        if total_drag >= MC_WOOFI_SCALE:
+            raise ValueError("excessive impact: spread plus gamma reaches or exceeds 100 %")
+        factor_e18 = MC_WOOFI_SCALE - total_drag
+        quote_gross = (quote_notional * factor_e18) // MC_WOOFI_SCALE
+        if quote_gross > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        if quote_gross > quote_r:
+            raise ValueError("insufficient reserve: quote exceeds pool inventory")
+        fee = _ceil_div(quote_gross * fee_rate_1e5, MC_WOOFI_FEE_RATE_DENOM)
+        if fee > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        return quote_notional, fee, quote_gross - fee, gamma_e18, factor_e18
+    fee = _ceil_div(amount * fee_rate_1e5, MC_WOOFI_FEE_RATE_DENOM)
     if fee > _U128_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
-    amount_net = amount - fee
-    if amount_net == 0:
-        return 0, fee, 0, 0, WOOFI_SCALE - spread_e18
-    notional_quote = (amount_net * oracle_px) // WOOFI_SCALE if sell_base else amount_net
-    if notional_quote > _U128_MAX:
+    quote_notional = amount - fee
+    if quote_notional == 0:
+        return 0, fee, 0, 0, MC_WOOFI_SCALE - spread_e18
+    if quote_notional > max_notional_swap:
+        raise ValueError("notional cap exceeded: quote notional exceeds max_notional_swap")
+    gamma_e18 = _ceil_div(coeff_e18 * quote_notional, MC_WOOFI_SCALE)
+    if gamma_e18 > _U128_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
-    slippage_e18 = _ceil_div(coeff_k * notional_quote, quote_r)
-    if slippage_e18 > _U128_MAX:
+    if gamma_e18 > max_gamma_e18:
+        raise ValueError("max gamma exceeded: sPMM gamma exceeds max_gamma_e18")
+    total_drag = spread_e18 + gamma_e18
+    if total_drag >= MC_WOOFI_SCALE:
+        raise ValueError("excessive impact: spread plus gamma reaches or exceeds 100 %")
+    factor_e18 = MC_WOOFI_SCALE - total_drag
+    base_gross = (quote_notional * MC_WOOFI_SCALE) // oracle_px
+    if base_gross > _U128_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
-    total_drag = spread_e18 + slippage_e18
-    if total_drag >= WOOFI_SCALE:
-        raise ValueError("excessive impact: spread plus slippage reaches or exceeds 100 %")
-    factor_e18 = WOOFI_SCALE - total_drag
-    gross_out = notional_quote if sell_base else (amount_net * WOOFI_SCALE) // oracle_px
-    if gross_out > _U128_MAX:
-        raise ValueError("overflow: a value does not fit its integer type")
-    amount_out = (gross_out * factor_e18) // WOOFI_SCALE
+    amount_out = (base_gross * factor_e18) // MC_WOOFI_SCALE
     if amount_out > _U128_MAX:
         raise ValueError("overflow: a value does not fit its integer type")
-    if amount_out > (quote_r if sell_base else base_r):
+    if amount_out > base_r:
         raise ValueError("insufficient reserve: quote exceeds pool inventory")
-    return amount_net, fee, amount_out, slippage_e18, factor_e18
+    return quote_notional, fee, amount_out, gamma_e18, factor_e18
 
 
 def _mc_woofi_pmm_quote_py(amount: int, pool) -> tuple:
@@ -1561,17 +1635,21 @@ def _mc_woofi_pmm_quote_py(amount: int, pool) -> tuple:
 
 
 def _mc_deepbook_check(pool) -> None:
-    levels, sell_base, taker_fee_ppm = pool
-    if taker_fee_ppm >= FEE_PPM_DENOM:
+    levels, sell_base, taker_fee_ppm, lot_size, min_size = pool
+    if taker_fee_ppm >= MC_FEE_PPM_DENOM:
         raise ValueError("taker_fee_ppm must be below 1,000,000")
-    if len(levels) > MAX_LEVELS:
+    if lot_size == 0:
+        raise ValueError("lot_size must be positive")
+    if min_size == 0 or min_size < lot_size or min_size % lot_size != 0:
+        raise ValueError("min_size must be a positive multiple of lot_size")
+    if len(levels) > MC_MAX_LEVELS:
         raise ValueError("too many book levels")
     prev = None
     for price, qty in levels:
         if price == 0:
             raise ValueError("level price_q64 must be positive")
-        if qty == 0:
-            raise ValueError("level qty must be positive")
+        if qty == 0 or qty % lot_size != 0:
+            raise ValueError("level qty must be a positive multiple of lot_size")
         if prev is not None:
             ordered = price < prev if sell_base else price > prev
             if not ordered:
@@ -1580,43 +1658,84 @@ def _mc_deepbook_check(pool) -> None:
 
 
 def _mc_deepbook_run(amount: int, pool) -> tuple:
-    levels, sell_base, fee_rate = pool
-    one = 1 << Q64_SHIFT
-    remaining, used, fee, out, levels_used, last_price = amount, 0, 0, 0, 0, 0
-    if remaining > 0:
-        for price, qty in levels:
-            max_in_net = qty if sell_base else _ceil_div(qty * price, one)
-            if max_in_net > _U128_MAX:
+    levels, sell_base, fee_rate, lot_size, min_size = pool
+    one = 1 << MC_Q64_SHIFT
+    if amount == 0:
+        return 0, 0, 0, 0, 0, False
+    if sell_base:
+        total_raw_fee = _ceil_div(amount * fee_rate, MC_FEE_PPM_DENOM)
+        if total_raw_fee > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        total_raw_base = amount - total_raw_fee
+        if (total_raw_base // lot_size) * lot_size < min_size:
+            raise ValueError("below min_size: order cannot fill DeepBook V3 minimum base size")
+    remaining, used, fee, out, levels_used, last_price, base_filled_total = amount, 0, 0, 0, 0, 0, 0
+    stopped_on_partial = False
+    for price, qty in levels:
+        max_in_net = qty if sell_base else _ceil_div(qty * price, one)
+        if max_in_net > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        max_fee = _ceil_div(max_in_net * fee_rate, MC_FEE_PPM_DENOM - fee_rate)
+        if max_fee > _U128_MAX or max_in_net + max_fee > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        with_fee = max_in_net + max_fee
+        if remaining >= with_fee:
+            step_out = (qty * price) >> MC_Q64_SHIFT if sell_base else qty
+            if step_out > _U128_MAX:
                 raise ValueError("overflow: a value does not fit its integer type")
-            max_fee = _ceil_div(max_in_net * fee_rate, FEE_PPM_DENOM - fee_rate)
-            if max_fee > _U128_MAX or max_in_net + max_fee > _U128_MAX:
-                raise ValueError("overflow: a value does not fit its integer type")
-            with_fee = max_in_net + max_fee
-            if remaining >= with_fee:
-                step_out = (qty * price) >> Q64_SHIFT if sell_base else qty
-                if step_out > _U128_MAX:
-                    raise ValueError("overflow: a value does not fit its integer type")
-                step_used, step_fee = with_fee, max_fee
-            else:
-                step_fee = _ceil_div(remaining * fee_rate, FEE_PPM_DENOM)
-                if step_fee > _U128_MAX:
-                    raise ValueError("overflow: a value does not fit its integer type")
-                net_in = remaining - step_fee
-                step_out = (net_in * price) >> Q64_SHIFT if sell_base else min((net_in << Q64_SHIFT) // price, qty)
-                if step_out > _U128_MAX:
-                    raise ValueError("overflow: a value does not fit its integer type")
-                step_used = remaining
-            remaining -= step_used
-            used += step_used
-            fee += step_fee
+            remaining -= with_fee
+            used += with_fee
+            fee += max_fee
             out += step_out
-            if out > _U128_MAX:
+            base_filled_total += qty
+            if out > _U128_MAX or base_filled_total > _U128_MAX:
                 raise ValueError("overflow: a value does not fit its integer type")
             levels_used += 1
             last_price = price
             if remaining == 0:
                 break
-    return used, fee, out, levels_used, last_price, remaining > 0
+        else:
+            raw_fee = _ceil_div(remaining * fee_rate, MC_FEE_PPM_DENOM)
+            if raw_fee > _U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            net_in = remaining - raw_fee
+            if sell_base:
+                raw_base = min(net_in, qty)
+            else:
+                q_base = (net_in << MC_Q64_SHIFT) // price
+                if q_base > _U128_MAX:
+                    raise ValueError("overflow: a value does not fit its integer type")
+                raw_base = min(q_base, qty)
+            base_filled = (raw_base // lot_size) * lot_size
+            stopped_on_partial = True
+            if base_filled == 0:
+                break
+            req_net = base_filled if sell_base else _ceil_div(base_filled * price, one)
+            if req_net > _U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            step_fee = _ceil_div(req_net * fee_rate, MC_FEE_PPM_DENOM - fee_rate)
+            if step_fee > _U128_MAX or req_net + step_fee > _U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            step_used = req_net + step_fee
+            if step_used > remaining:
+                raise ValueError("internal: a proved invariant failed")
+            step_out = (base_filled * price) >> MC_Q64_SHIFT if sell_base else base_filled
+            if step_out > _U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            remaining -= step_used
+            used += step_used
+            fee += step_fee
+            out += step_out
+            base_filled_total += base_filled
+            if out > _U128_MAX or base_filled_total > _U128_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            levels_used += 1
+            last_price = price
+            break
+    book_exhausted = (not stopped_on_partial) and remaining > 0
+    if not book_exhausted and base_filled_total < min_size:
+        raise ValueError("below min_size: order cannot fill DeepBook V3 minimum base size")
+    return used, fee, out, levels_used, last_price, book_exhausted
 
 
 def _mc_sui_deepbook_clob_quote_py(amount: int, pool) -> tuple:
@@ -1669,7 +1788,7 @@ def _mc_hop_ready(hop):
 
 def _mc_optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, borrow_min: int, borrow_max: int) -> tuple:
     """multichain_amm.rs `optimal_multichain_cycle_borrow`, step for step (exact same probes and evaluation count)."""
-    if not MIN_HOPS <= len(hops) <= MAX_HOPS:
+    if not MC_MIN_HOPS <= len(hops) <= MC_MAX_HOPS:
         raise ValueError("a cycle has 2 to 4 hops")
     if flash_fee_den == 0 or flash_fee_num > flash_fee_den:
         raise ValueError("the flash fee must be at most 100 % (flash_fee_num <= flash_fee_den)")
@@ -1701,15 +1820,15 @@ def _mc_optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, borrow_m
     def central(r: int, lo: int, hi: int) -> bool:
         return 4 * (r - lo) >= hi - lo and 4 * (r - lo) <= 3 * (hi - lo)
 
-    step = lambda w: max(w * GOLDEN_NUM // GOLDEN_DEN, w // 2 + 1)       # noqa: E731
+    step = lambda w: max(w * MC_GOLDEN_NUM // MC_GOLDEN_DEN, w // 2 + 1)    # noqa: E731
     a, b = borrow_min, borrow_max
-    if b - a > SEARCH_BRUTE_WIDTH:
+    if b - a > MC_SEARCH_BRUTE_WIDTH:
         x1, x2 = b - step(b - a), a + step(b - a)
         f1, f2 = price(x1), price(x2)
-        while b - a > SEARCH_BRUTE_WIDTH:
+        while b - a > MC_SEARCH_BRUTE_WIDTH:
             if better(f2, f1):
                 a, x1, f1 = x1, x2, f2
-                if b - a <= SEARCH_BRUTE_WIDTH:
+                if b - a <= MC_SEARCH_BRUTE_WIDTH:
                     break
                 x2 = a + step(b - a)
                 if not (x1 < x2 and central(x1, a, b)):
@@ -1718,7 +1837,7 @@ def _mc_optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, borrow_m
                 f2 = price(x2)
             else:
                 b, x2, f2 = x2, x1, f1
-                if b - a <= SEARCH_BRUTE_WIDTH:
+                if b - a <= MC_SEARCH_BRUTE_WIDTH:
                     break
                 x1 = b - step(b - a)
                 if not (x1 < x2 and central(x2, a, b)):
@@ -1740,20 +1859,25 @@ def _mc_optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, borrow_m
 def fast_evm_v3_v4_quote(amount_in, sqrt_price_x96, liquidity, ticks, zero_for_one, fee_ppm, sqrt_price_limit_x96, *,
                          hook_fee_ppm=0) -> Dict[str, object]:
     """Exact-input Q64.96 (sqrtPriceX96) multi-tick quote for EVM/HyperEVM Uniswap V3/V4 and Algebra pools.
-    Supports dynamic hook fee (fee_ppm + hook_fee_ppm < 1,000,000), free crossing of zero-liquidity gaps to restoring
-    ticks (refusing empty tails), strict directional tick ordering, and exhausted flag on price limit."""
+
+    CALLER CONTRACT: Callers MUST supply the complete sorted list of ALL initialized ticks between `sqrt_price_x96`
+    and `sqrt_price_limit_x96` in the swap direction (nearest first; one at `sqrt_price_x96` may lead a `zero_for_one`
+    list). Omitting an intermediate initialized tick causes liquidity over that stretch to be mispriced. Zero-liquidity
+    gaps before a listed tick are crossed for free; an empty tail with input remaining is refused fail-closed.
+    """
     amount = _amm_int(amount_in, "amount_in", 0, _U128_MAX)
     pool = _mc_evm_pool(sqrt_price_x96, liquidity, ticks, zero_for_one, fee_ppm, sqrt_price_limit_x96, hook_fee_ppm=hook_fee_ppm)
     return _mc_call("evm_v3_v4", _MC_EVM_FIELDS, _mc_evm_v3_v4_quote_py, amount, pool)
 
 
-def fast_curve_stableswap_quote(amount_in, balances, coin_in, coin_out, amp, fee_ppm, *, offpeg_fee_multiplier_ppm=0,
-                                precision_multipliers=None, max_iterations=CURVE_MAX_ITERATIONS) -> Dict[str, object]:
-    """Exact-input Curve StableSwap-NG quote (n_coins 2..=4) using exact integer Newton-Raphson invariant D and get_y
-    bounded by max_iterations <= 255, fail-closed non-convergence, fee_ppm rounded up, and dynamic offpeg_fee_multiplier_ppm."""
+def fast_curve_stableswap_quote(amount_in, balances, coin_in, coin_out, a_precise, fee_ppm, *, offpeg_fee_multiplier_ppm=0,
+                                precision_multipliers=None, max_iterations=MC_CURVE_MAX_ITERATIONS) -> Dict[str, object]:
+    """Exact-input Curve StableSwap-NG quote (n_coins 2..=4) using explicit `a_precise` (`A * A_PRECISION`, `A_PRECISION=100`),
+    original coin order `D_P / N^N` Newton-Raphson invariant `D` & `get_y` bounded by `max_iterations <= 255`, fail-closed
+    non-convergence, `fee_ppm` rounded up, and dynamic `offpeg_fee_multiplier_ppm`."""
     amount = _amm_int(amount_in, "amount_in", 0, _U128_MAX)
     pool = _mc_curve_pool(
-        balances, coin_in, coin_out, amp, fee_ppm,
+        balances, coin_in, coin_out, a_precise, fee_ppm,
         offpeg_fee_multiplier_ppm=offpeg_fee_multiplier_ppm,
         precision_multipliers=precision_multipliers,
         max_iterations=max_iterations,
@@ -1761,23 +1885,37 @@ def fast_curve_stableswap_quote(amount_in, balances, coin_in, coin_out, amp, fee
     return _mc_call("curve_stableswap", _MC_CURVE_FIELDS, _mc_curve_stableswap_quote_py, amount, pool)
 
 
-def fast_woofi_pmm_quote(amount_in, oracle_price_e18, spread_bps, coeff_k_e18, base_reserve, quote_reserve, fee_bps, sell_base,
-                         clock_unix_ts, oracle_timestamp, max_oracle_age_secs) -> Dict[str, object]:
-    """Exact-input WOOFi sPMM v2 fixed-point quote (1e18 scale) with spread_bps, reserve-normalized coeff_k_e18, fee_bps rounded
-    up, base/quote reserve bounds, and deterministic fail-closed stale/zero oracle validation."""
+def fast_woofi_pmm_quote(amount_in, oracle_price_e18, spread_e18, coeff_e18, max_gamma_e18, max_notional_swap, base_reserve,
+                         quote_reserve, fee_rate_1e5, sell_base, clock_unix_ts, oracle_timestamp,
+                         max_oracle_age_secs) -> Dict[str, object]:
+    """Exact-input WOOFi WooPPV2 sPMM v2 fixed-point quote (1e18 scale, 1e5 quote-leg fee, explicit clock).
+
+    PARAMETER UNITS & BOUNDS (matching on-chain `WooPPV2.sol`):
+      - `oracle_price_e18`: quote per base scaled by `1e18` (`> 0`).
+      - `spread_e18`: half-spread `s` scaled by `1e18` (`0 <= spread_e18 < 1e18`; 10 bps = `1_000_000_000_000_000`).
+      - `coeff_e18`: slippage coefficient `k` scaled by `1e18` (`0 <= coeff_e18 <= 1e18`); slippage is
+        `gamma_e18 = ceil(coeff_e18 * quote_notional / 1e18)` (NO division by `quote_reserve`).
+      - `max_gamma_e18`: fail-closed ceiling on `gamma_e18` (`1 <= max_gamma_e18 < 1e18`).
+      - `max_notional_swap`: fail-closed ceiling on quote-side notional in raw quote units (`> 0`).
+      - `base_reserve`, `quote_reserve`: pool inventory in raw token units (`> 0`).
+      - `fee_rate_1e5`: quote-leg fee in parts per `100_000` (`0 <= fee_rate_1e5 < 100_000`), rounded UP on gross quote
+        output (`sell_base=True`) or quote input (`sell_base=False`).
+      - `clock_unix_ts`, `oracle_timestamp`, `max_oracle_age_secs`: deterministic freshness guard (fails closed on skew/stale).
+    """
     amount = _amm_int(amount_in, "amount_in", 0, _U128_MAX)
     pool = _mc_woofi_pool(
-        oracle_price_e18, spread_bps, coeff_k_e18, base_reserve, quote_reserve, fee_bps, sell_base,
-        clock_unix_ts, oracle_timestamp, max_oracle_age_secs,
+        oracle_price_e18, spread_e18, coeff_e18, max_gamma_e18, max_notional_swap, base_reserve, quote_reserve,
+        fee_rate_1e5, sell_base, clock_unix_ts, oracle_timestamp, max_oracle_age_secs,
     )
     return _mc_call("woofi_pmm", _MC_WOOFI_FIELDS, _mc_woofi_pmm_quote_py, amount, pool)
 
 
-def fast_sui_deepbook_clob_quote(amount_in, levels, sell_base, taker_fee_ppm) -> Dict[str, object]:
-    """Exact-input Sui DeepBook V3 / CLOB level-walking quote across strictly monotonic (price_q64, qty) book levels
-    with taker_fee_ppm rounded up and partial-fill exhausted flag when the book is consumed."""
+def fast_sui_deepbook_clob_quote(amount_in, levels, sell_base, taker_fee_ppm, *, lot_size=1, min_size=1) -> Dict[str, object]:
+    """Exact-input Sui DeepBook V3 / CLOB level-walking quote across strictly monotonic `(price_q64, qty)` book levels
+    with exact `lot_size` partial-fill flooring, fail-closed `min_size` enforcement, `taker_fee_ppm` rounded up, and
+    partial-fill `exhausted` flag when the book is consumed."""
     amount = _amm_int(amount_in, "amount_in", 0, _U128_MAX)
-    pool = _mc_deepbook_pool(levels, sell_base, taker_fee_ppm)
+    pool = _mc_deepbook_pool(levels, sell_base, taker_fee_ppm, lot_size=lot_size, min_size=min_size)
     return _mc_call("sui_deepbook_clob", _MC_DEEPBOOK_FIELDS, _mc_sui_deepbook_clob_quote_py, amount, pool)
 
 
@@ -1790,20 +1928,23 @@ _MC_HOP_BUILDERS = {
 
 
 def _mc_hop(spec) -> tuple:
-    if not isinstance(spec, dict) or spec.get("kind") not in _MC_HOP_BUILDERS:
+    if not isinstance(spec, dict):
+        raise ValueError("a hop is a dict with kind 'evm_v3_v4', 'curve_stableswap', 'woofi_pmm' or 'sui_deepbook_clob'")
+    kind = spec.get("kind")
+    if type(kind) is not str or kind not in _MC_HOP_BUILDERS:
         raise ValueError("a hop is a dict with kind 'evm_v3_v4', 'curve_stableswap', 'woofi_pmm' or 'sui_deepbook_clob'")
     args = {k: v for k, v in spec.items() if k != "kind"}
     try:
-        return spec["kind"], _MC_HOP_BUILDERS[spec["kind"]](**args)
+        return kind, _MC_HOP_BUILDERS[kind](**args)
     except TypeError as e:
-        raise ValueError(f"a {spec['kind']} hop: {e}") from None
+        raise ValueError(f"a {kind} hop: {e}") from None
 
 
 def fast_optimal_multichain_cycle_borrow(hops, flash_fee_num, flash_fee_den, borrow_max, *, borrow_min=0) -> Dict[str, object]:
     """Optimal flash borrow in [borrow_min, borrow_max] across a 2-4 hop mixed multi-chain cycle (evm_v3_v4, curve_stableswap,
     woofi_pmm, sui_deepbook_clob) with exact flash-loan fee ceil(borrow * flash_fee_num / flash_fee_den) (no silent default)
     and PR #320's middle-half re-seeded golden-section search."""
-    canon = tuple(_mc_hop(h) for h in _amm_items(hops, "hops", max_len=MAX_HOPS))
+    canon = tuple(_mc_hop(h) for h in _mc_items(hops, "hops", max_len=MC_MAX_HOPS))
     args = (
         canon,
         _amm_int(flash_fee_num, "flash_fee_num", 0, _U64_MAX),
