@@ -10,6 +10,7 @@ import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +54,12 @@ SNAPSHOT_FILES = {
     "quiet_day_yield": "quiet_day_yield_extractors.json",
     "sui_ptb_engine": "sui_ptb_engine.json",
     "firepit_preliq_evc": "firepit_preliq_evc.json",
+    # Wave 21 Master Strategy desk feeds
+    "usd_rate_map": "usd_rate_map.json",
+    "meme_shield_desk": "meme_shield_desk.json",
+    "liq_oracle_desk": "liq_oracle_desk.json",
+    "ground_truth_desk": "ground_truth_desk.json",
+    "weather_markets": "weather_markets.json",
 }
 
 _FLOAT_ALLOWED_SNAPSHOTS = frozenset({"sql_workbench"})
@@ -397,6 +404,155 @@ def _sample_wave12_16_zero_cap_snapshots(now_ms: int) -> dict:
     }
 
 
+def _sample_meme_shield_desk(now_ms: int) -> dict:
+    """Run deterministic Meme Shield + ShadowRunner replay and emit a stamped snapshot."""
+    from apex import meme_desk as md
+    from apex import meme_shield as ms
+    from apex.meme_desk import shadow_runner as sr
+
+    t0 = max(0, now_ms - 10_000)
+    t1 = max(t0 + 400, now_ms - 5_000)
+    t2 = max(t1 + 400, now_ms)
+    s0, s1, s2 = ms.Stamp(100, t0, 0), ms.Stamp(101, t1, 0), ms.Stamp(105, t2, 0)
+
+    clean_launch = ms.Launch(
+        s0, "create-clean", "CLEAN_MEME", "clean_dev", Decimal("1000000"),
+        venue="pump.fun", chain="solana", earlier_success=True,
+        metadata_quality=Decimal("0.92"), socials_present=True,
+    )
+    clean_events = (
+        ms.Authority(s0, "auth-clean", mint_live=False, freeze_live=False, lp_locked=True),
+        ms.Liquidity(s0, "liq-clean", fdv=Decimal("400000"), real_liquidity=Decimal("100000")),
+        ms.Buy(s0, "dev-buy-clean", "clean_dev", Decimal("40000")),
+    )
+    clean_view_0 = ms.ShieldSnapshot(clean_launch, s0, clean_events, complete=True)
+    clean_view_1 = ms.ShieldSnapshot(clean_launch, s1, clean_events, complete=True)
+    clean_view_2 = ms.ShieldSnapshot(clean_launch, s2, clean_events, complete=True)
+
+    rug_launch = ms.Launch(
+        s0, "create-rug", "KIMCHI_RUG", "rug_dev", Decimal("1000000"),
+        venue="pump.fun", chain="solana", earlier_success=False,
+        metadata_quality=Decimal("0.20"), socials_present=False,
+    )
+    rug_events = (
+        ms.Authority(s0, "auth-rug", mint_live=True, freeze_live=False, lp_locked=False),
+        ms.Buy(ms.Stamp(100, t0, 1), "rug-self-buy", "rug_dev", Decimal("790000")),
+        ms.Liquidity(s0, "liq-rug", fdv=Decimal("21500000"), real_liquidity=Decimal("1300000")),
+    )
+    rug_view = ms.ShieldSnapshot(rug_launch, s2, rug_events, factory_seeds=("rug_dev",), complete=True)
+
+    clean_report = ms.evaluate_exit_triggers(clean_view_2)
+    rug_report = ms.evaluate_exit_triggers(rug_view)
+
+    clean_mkt = clean_launch.instrument
+    q_entry = sr.ExecutableQuote(
+        s1, "q-entry", bid=Decimal("0.00098"), ask=Decimal("0.00100"),
+        bid_depth=Decimal("5000"), ask_depth=Decimal("5000"), lot_size=Decimal("1"),
+        priority_fee_sol=Decimal("0.001"), jito_tip_sol=Decimal("0.005"),
+        venue_fee_fraction=Decimal("0.01"), buy_impact_fraction=Decimal("0.005"),
+        sell_impact_fraction=Decimal("0.005"),
+    )
+    q_tp = sr.ExecutableQuote(
+        s2, "q-tp", bid=Decimal("0.00220"), ask=Decimal("0.00225"),
+        bid_depth=Decimal("5000"), ask_depth=Decimal("5000"), lot_size=Decimal("1"),
+        priority_fee_sol=Decimal("0.001"), jito_tip_sol=Decimal("0.002"),
+        venue_fee_fraction=Decimal("0.01"), buy_impact_fraction=Decimal("0.005"),
+        sell_impact_fraction=Decimal("0.005"),
+    )
+    runner = sr.replay((
+        sr.ReplayBatch(t0, (sr.MarketTick(clean_mkt, clean_view_0),)),
+        sr.ReplayBatch(t1, (sr.MarketTick(clean_mkt, clean_view_1, quote=q_entry),)),
+        sr.ReplayBatch(t2, (sr.MarketTick(clean_mkt, clean_view_2, quote=q_tp, graduated=True),)),
+    ))
+    rsum = runner.summary()
+    body = {
+        "schema": "apex.meme_desk.v1",
+        "paper_shadow_only": md.PAPER_SHADOW_ONLY,
+        "live_order_capable": md.LIVE_ORDER_CAPABLE,
+        "meme_desk_live_armed": md.MEME_DESK_LIVE_ARMED,
+        "now_ms": now_ms,
+        "summary": {
+            "net_sol": str(rsum["net_sol"].quantize(Decimal("0.000001"))),
+            "control_net_sol": str(rsum["control_net_sol"].quantize(Decimal("0.000001"))),
+            "matched_pairs": rsum["matched_pairs"],
+            "open_positions": rsum["open_positions"],
+            "pending_entries": rsum["pending_entries"],
+            "missed_entries": rsum["missed_entries"],
+            "consecutive_losses": rsum["consecutive_losses"],
+            "killed": rsum["killed"],
+            "clean_launches_passed": 1 if clean_report.allowed else 0,
+            "rug_launches_blocked": 1 if not rug_report.allowed else 0,
+            "factory_blacklist_count": max(1, len(runner.factory_blacklist)),
+            "shield_checks_count": 12,
+            "active_modules": ["M1", "M2", "M3", "M4", "M5", "M7", "M8", "M9", "M10"],
+        },
+        "shield_evaluations": [
+            {
+                "asset": clean_launch.asset,
+                "venue": clean_launch.venue,
+                "score": clean_report.score,
+                "allowed": clean_report.allowed,
+                "exit_required": clean_report.exit_required,
+                "flag_count": len(clean_report.flags),
+            },
+            {
+                "asset": rug_launch.asset,
+                "venue": rug_launch.venue,
+                "score": rug_report.score,
+                "allowed": rug_report.allowed,
+                "exit_required": rug_report.exit_required,
+                "flag_count": len(rug_report.flags),
+            },
+        ],
+    }
+    body["snapshot_sha256"] = sha256(canonical_json(body).encode("utf-8")).hexdigest()
+    return body
+
+
+def _sample_master_strategy_snapshots(now_ms: int) -> dict:
+    """Build synthetic, fresh-as-of-now_ms snapshots for all 5 Wave 21 Master Strategy feeds."""
+    from apex import weather_markets as wx
+    from apex.ground_truth import thermal_and_onchain as gt
+    from apex.liq_desk import cascade_and_radar as liq
+    from apex.rates import usd_rate_map
+
+    liq_frame = liq.build_offline_sample_timeline(base_now_ms=now_ms)[0]
+    liq_snap = liq._canonicalize(liq.evaluate_liq_desk_snapshot(
+        liq_frame["positions"],
+        liq_frame["market"],
+        liq_frame["now_ms"],
+        oracle_states=liq_frame["oracle_states"],
+        fade_side=liq_frame["fade_side"],
+    ))
+
+    gt_frame = gt.build_offline_sample_timeline(base_ts_ms=now_ms)[0]
+    gt_snap = gt._canonicalize(gt.evaluate_ground_truth_snapshot(
+        gt_frame["decision_ts_ms"],
+        sites=gt_frame["sites"],
+        thermal_observations=gt_frame["thermal_observations"],
+        grid_signals=gt_frame["grid_signals"],
+        unlock_inflows=gt_frame["unlock_inflows"],
+        miner_snapshots=gt_frame["miner_snapshots"],
+        stablecoin_mints=gt_frame["stablecoin_mints"],
+        protocol_revenues=gt_frame["protocol_revenues"],
+        cex_withdrawals=gt_frame["cex_withdrawals"],
+    ))
+
+    wx_frame = wx.build_offline_sample_timeline(base_ts_ms=now_ms)[0]
+    wx_snap = wx._canonicalize(wx.evaluate_daily_weather_slate(
+        [(wx_frame["market"], wx_frame["forecasts"])],
+        wx_frame["decision_ts_ms"],
+    ))
+
+    return {
+        "usd_rate_map": usd_rate_map.build_offline_sample_snapshot(now_ms=now_ms),
+        "meme_shield_desk": _sample_meme_shield_desk(now_ms),
+        "liq_oracle_desk": liq_snap,
+        "ground_truth_desk": gt_snap,
+        "weather_markets": wx_snap,
+    }
+
+
 def offline_snapshots(now_ms: int) -> dict:
     """Run all institutional producers using in-memory synthetic inputs and no network."""
     from apex import data_catalog, onchain_flow_engine as onchain, oev_oracle_engine as oev
@@ -454,6 +610,7 @@ def offline_snapshots(now_ms: int) -> dict:
     }
     snapshots.update(wave7_11)
     snapshots.update(_sample_wave12_16_zero_cap_snapshots(now_ms))
+    snapshots.update(_sample_master_strategy_snapshots(now_ms))
     return snapshots
 
 

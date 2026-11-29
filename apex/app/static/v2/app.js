@@ -1851,6 +1851,7 @@ function intelWorkbenchHtml(srcObj, metaObj) {
     filter: UI.intelFilter || "ALL",
     deskLayout: validDeskLayout(UI.deskLayout),
     zcTab: UI.zcTab || "all",
+    mdTab: UI.mdTab || "all",
     isViewer: VIEWER,
     hideBalance: HIDE,
   });
@@ -4655,6 +4656,14 @@ function cmdItems() {
   out.push({ mnemonic: "MULTICHAIN", label: "Global Multi-Chain Expansion Venue Matrix (8 Chains · $0 Cap)", hint: "MULTICHAIN · 8 CHAINS", go: "#/risk/limits", focusSel: '[data-zc-venue-matrix="1"]' });
   out.push({ mnemonic: "FELIX", label: "Felix CDP & Zombie Troves Direct-EOA Liquidation Sleeve", hint: "FELIX · CDP", go: "#/risk/limits", focusSel: '[data-zc-sleeve="felix"]' });
   out.push({ mnemonic: "SUI", label: "Sui Zero-Contract PTB Engine (DeepBook V3 + LSTs + Bucket V2)", hint: "SUI · 0-CONTRACT", go: "#/risk/limits", focusSel: '[data-zc-sleeve="sui"]' });
+  // Wave 23-E 10-Desk Master Strategy Board & Live R1 USD Rate Map Mnemonics
+  out.push({ mnemonic: "DESKS", label: "10-Desk Master Strategy Command Board (Section 9 Matrix)", hint: "DESKS · 10 DESKS", go: "#/risk/limits", focusSel: '[data-master-desks-board="1"]' });
+  out.push({ mnemonic: "RATES", label: "Live R1 USD Rate Map (Cheapest Money vs Most Expensive Money)", hint: "RATES · R1–R3", go: "#/risk/limits", focusSel: '[data-md-rate-map="1"]' });
+  out.push({ mnemonic: "BOX", label: "SPX & Deribit European Box Spread Ladder & Stress Gate", hint: "BOX · EURO BOX", go: "#/risk/limits", focusSel: '[data-md-rate-table="1"]' });
+  out.push({ mnemonic: "MEME", label: "Meme Desk (M1–M10) & 12-Check Meme Shield Shadow Board", hint: "MEME · M1–M10", go: "#/risk/limits", focusSel: '[data-md-desk="meme"]' });
+  out.push({ mnemonic: "WEATHER", label: "Prediction & Weather Desk (I2 NOAA/ECMWF Ensemble Pricer)", hint: "WEATHER · I2", go: "#/risk/limits", focusSel: '[data-md-desk="prediction_weather"]' });
+  out.push({ mnemonic: "GROUND", label: "Ground-Truth Desk (G1–G3 AI Thermal & On-Chain Camera)", hint: "GROUND · G1–G3", go: "#/risk/limits", focusSel: '[data-md-desk="ground_truth"]' });
+  out.push({ mnemonic: "SESSIONS", label: "Session Desk (S1–S3 HL xyz Overnight & Maker-Only hour_season)", hint: "SESSIONS · S1–S3", go: "#/risk/limits", focusSel: '[data-md-desk="session"]' });
   out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
   out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
   out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });
@@ -4798,6 +4807,10 @@ function cmdRun(x) {
   let layoutExpanded = cardMatch ? ensureCardVisibleInLayout(cardMatch[1]) : false;
   if (x.focusSel && /^\[data-(?:zero-cap-|zc-)/.test(String(x.focusSel)) && UI.zcTab && UI.zcTab !== "all") {
     UI.zcTab = "all";
+    layoutExpanded = true;
+  }
+  if (x.focusSel && /^\[data-(?:master-desks-|md-)/.test(String(x.focusSel)) && UI.mdTab && UI.mdTab !== "all") {
+    UI.mdTab = "all";
     layoutExpanded = true;
   }
   if (x.focusSel) UI.pendingFocusSel = x.focusSel;
@@ -5058,6 +5071,15 @@ document.addEventListener("click", (e) => {
     const tab = String(zct.dataset.zcTab || "all").toLowerCase();
     if (["all", "venues", "sleeves"].includes(tab)) {
       UI.zcTab = tab;
+      render();
+    }
+    return;
+  }
+  const mdt = e.target.closest("[data-md-tab]");
+  if (mdt) {
+    const tab = String(mdt.dataset.mdTab || "all").toLowerCase();
+    if (["all", "rates", "desks"].includes(tab)) {
+      UI.mdTab = tab;
       render();
     }
     return;

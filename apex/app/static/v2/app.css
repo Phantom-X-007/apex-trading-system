@@ -674,8 +674,28 @@ pre.block { font-size: 12px; }
   .ops-hud-grid { grid-template-columns: 1fr; }
 }
 
-/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.8.0) */
+/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.9.0) */
 .iw-shell { gap: 14px; }
+.md-board { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 12px; background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--acid); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.md-board:focus, .md-rate-wrap:focus, .md-desks-wrap:focus, .md-desk-card:focus { outline: none; }
+.md-board.iw-focus-pulse, .md-rate-wrap.iw-focus-pulse, .md-desks-wrap.iw-focus-pulse, .md-desk-card.iw-focus-pulse, [data-md-rate-table="1"].iw-focus-pulse { box-shadow: inset 0 0 0 1px var(--acid), 0 0 0 2px var(--acid); }
+.md-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 12px; flex-wrap: wrap; min-width: 0; }
+.md-tabs { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 3px; border-radius: 10px; background: rgba(255,255,255,.025); border: 1px solid var(--line); max-width: 100%; }
+.md-tab-btn { min-height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--soft); font: 600 12px var(--sans); white-space: nowrap; }
+.md-tab-btn:hover { color: var(--text); background: var(--hover); }
+.md-tab-btn.on, .md-tab-btn[aria-pressed="true"] { background: var(--acid); color: var(--bg); border-color: var(--acid); font-weight: 700; }
+.md-rate-wrap, .md-desks-wrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; }
+.md-rate-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.md-kpi-card { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,.025); box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); min-width: 0; overflow-wrap: anywhere; }
+.md-kpi-val { font-size: 16px; font-weight: 700; line-height: 1.2; }
+.md-desks-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.md-desk-card { display: flex; flex-direction: column; gap: 8px; padding: 11px 13px; border-radius: 10px; background: rgba(255,255,255,.025); box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); min-width: 0; overflow-wrap: anywhere; }
+.md-desk-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.md-desk-head h4 { font-size: 13px; font-weight: 650; color: var(--text); margin: 0; line-height: 1.25; }
+.md-desk-pills { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.md-desk-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.md-desk-line { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+[data-theme="bloomberg-amber"] .md-kpi-card, [data-theme="bloomberg-amber"] .md-desk-card { background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
 .zc-warroom { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 12px; background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--acid); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .zc-warroom:focus { outline: none; }
 .zc-warroom.iw-focus-pulse, .zc-dual-track.iw-focus-pulse, .zc-matrix-wrap.iw-focus-pulse, .zc-sleeve-card.iw-focus-pulse { box-shadow: inset 0 0 0 1px var(--acid), 0 0 0 2px var(--acid); }
@@ -760,14 +780,14 @@ pre.block { font-size: 12px; }
 [data-theme="bloomberg-amber"] .iw-mnemonic { background: var(--warn-bg); color: var(--acid); border-color: var(--edge); }
 @media (max-width: 1200px) {
   .iw-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .zc-sleeves-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .zc-sleeves-grid, .md-rate-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 699px) {
   .iw-grid { grid-template-columns: 1fr; }
-  .zc-dual-track, .zc-sleeves-grid { grid-template-columns: 1fr; }
-  .zc-warroom { padding: 11px; }
-  .zc-tabs { width: 100%; }
-  .zc-tab-btn { flex: 1 1 0; min-height: 44px; text-align: center; padding: 0 6px; font-size: 11.5px; }
+  .zc-dual-track, .zc-sleeves-grid, .md-rate-kpis, .md-desks-grid { grid-template-columns: 1fr; }
+  .zc-warroom, .md-board { padding: 11px; }
+  .zc-tabs, .md-tabs { width: 100%; }
+  .zc-tab-btn, .md-tab-btn { flex: 1 1 0; min-height: 44px; text-align: center; padding: 0 6px; font-size: 11.5px; }
   .iw-theme-btn, .iw-cmd-btn, .iw-chip, .iw-layout-btn { min-height: 44px; }
   .iw-header-r { width: 100%; }
   .iw-theme-switch { flex: 1 1 100%; }
