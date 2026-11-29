@@ -154,9 +154,12 @@ def test_a_malformed_weekend_is_step_0(rec):
 
 
 @pytest.mark.parametrize("body", [
-    "{ damaged", "", "[]", '{"weekends": {}}', '{"weekends": [{"sunday": "2026-11-29", "pnl": NaN}]}',
+    "{ damaged", "", "[]", "{}", '{"max_step": 1}', '{"weekends": {}}', '{"weekends": null}', '{"weekends": [{"sunday": "2026-11-29", "pnl": NaN}]}',
     '{"weekends": [{"sunday": "2026-11-29", "pnl": Infinity}]}', '{"weekends": [{"sunday": "2026-11-29", "pnl": 0.01}, {"sunday": "2026-11-29", "pnl": 0.01}]}',
-    '{"max_step": 4}', '{"max_step": -1}', '{"max_step": "3"}', '{"max_step": 1.0}', '{"max_step": true}', '{"max_step": null}',
+    '{"weekends": [{"sunday": "2027-08", "pnl": 0.01}]}', '{"weekends": [{"sunday": "2026-11-29T00:00:00", "pnl": 0.01}]}',
+    '{"weekends": [{"sunday": 20261129, "pnl": 0.01}]}', '{"weekends": [{"sunday": "2026-11-29", "pnl": 0.01, "traded": "yes"}]}',
+    '{"weekends": [], "max_step": 4}', '{"weekends": [], "max_step": -1}', '{"weekends": [], "max_step": "3"}', '{"weekends": [], "max_step": 1.0}',
+    '{"weekends": [], "max_step": true}', '{"weekends": [], "max_step": null}',
 ])
 def test_an_unreadable_ramp_file_is_step_0(tmp_path, body):
     write(tmp_path, body)
@@ -226,7 +229,7 @@ class Setup:
         self.path, self.mids, self.rate, self.sun = path, dict(MIDS), 0.0, sun
         self.targets = path / "targets.json"
         path.mkdir(parents=True, exist_ok=True)
-        self.targets.write_text(json.dumps(BASE), encoding="utf-8")
+        self.targets.write_text(json.dumps({**BASE, "as_of": str((sun - pd.Timedelta(days=1)).date())}), encoding="utf-8")
 
     def go(self, now, **k):
         v = s.FundedPaperVenue(self.path, lambda: self.mids, lambda: {c: self.rate for c in self.mids}, now)
@@ -238,22 +241,32 @@ class Setup:
         return {c: n * self.mids[c] / 10_000 for c, n in q.items() if c in ("xyz:AAA", "xyz:BBB", "xyz:CCC")}
 
 
-def maxed(tmp_path, sun):
+def maxed(tmp_path, sun, capped=True):
     u, want = Setup(tmp_path, sun), {"BTC": 0.05, "xyz:SP500": -0.3}
     ex = lambda now: (dict(want), [])
-    kw = dict(extras=ex, limits=s.LIMITS_MAX, net_cap=(s.NET_CRYPTO_CAP, s.NET_XYZ_CAP), cut_order=s.MAX_CUT_ORDER)
+    kw = dict(extras=ex, limits=s.LIMITS_MAX, cut_order=s.MAX_CUT_ORDER, **({"net_cap": (s.NET_CRYPTO_CAP, s.NET_XYZ_CAP)} if capped else {}))
     u.go(sun + 1 * H, **kw)
     return u, want, kw
 
 
-def test_the_net_cap_no_longer_cuts_a_ramped_fade_and_the_sleeves_give_way(tmp_path):
+def test_the_registered_net_cap_still_binds_a_ramped_entry(tmp_path):
+    """Review of PR 292: the 0.10 net builder cap binds every fresh entry. A one-way fade at its full 25 % in a net-capped runner needs the
+    owner's sign-off on a revised NET_XYZ_CAP; the ramp alone never breaches it."""
     u, want, kw = maxed(tmp_path, START)
     u.go(ENTRY, **kw)
     legs, run = u.fade(), json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))
-    assert gross(legs) == pytest.approx(0.25, rel=0.02) and run["margin_fit"]["fade"] == 1.0          # 25 % of scored size, all of it short
     q = json.loads((tmp_path / "paper_venue.json").read_text(encoding="utf-8"))["qty"]
-    assert run["net_cap"]["xyz"] == 0.0 and not q.get("xyz:SP500")                                    # the short sleeve on the same side gave way
+    net = sum(legs.values()) + q.get("xyz:SP500", 0.0) * MIDS["xyz:SP500"] / 10_000
+    assert legs and abs(net) <= s.NET_XYZ_CAP + 1e-3 and gross(legs) < 0.25 and run["net_cap"]["xyz"] < 1.0
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert (saved["ramp_step"], saved["ramp_scale"]) == (1, 0.25) and gross(saved["entry_targets"]) == pytest.approx(0.25, abs=1e-4)
     assert s.fade_sized(tmp_path, START + 23 * H)
+
+
+def test_an_uncapped_runner_reaches_the_full_25_pct(tmp_path):
+    u, want, kw = maxed(tmp_path, START, capped=False)
+    u.go(ENTRY, **kw)
+    assert gross(u.fade()) == pytest.approx(0.25, rel=0.02) and json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["margin_fit"]["fade"] == 1.0
 
 
 def test_before_the_start_the_net_cap_still_cuts_the_fade(tmp_path):
@@ -270,7 +283,7 @@ def test_the_fixed_size_holds_to_the_exit_and_the_margin_fit_still_cuts_the_entr
     want["xyz:SP500"] = 3.0                                                                            # a sleeve that would need the fade's margin
     u.go(START + 23 * H, **kw)
     assert u.fade() == pytest.approx(held)                                                             # fade_sized: nothing resizes it mid-weekend
-    v, w2, kw2 = maxed(tmp_path / "tight", START)
+    v, w2, kw2 = maxed(tmp_path / "tight", START, capped=False)
     v.go(ENTRY, **{**kw2, "margin_target": 0.05})
     fit = json.loads((tmp_path / "tight" / "last_run.json").read_text(encoding="utf-8"))["margin_fit"]["fade"]
     assert fit < 1.0 and gross(v.fade()) == pytest.approx(0.25 * fit, rel=0.05)
@@ -288,3 +301,137 @@ def test_the_emergency_exit_and_the_drawdown_kill_still_close_a_ramped_fade(tmp_
     p.write_text(json.dumps(j), encoding="utf-8")
     u.go(START + 23 * H, **kw)
     assert hx._load(tmp_path / "risk.json").get("tripped") and u.fade() == {}
+
+
+# ================================================================================================ review of PR 292: the six findings
+def _halted_step3_entry(path):
+    """A step-3 entry (12 good weekends on record) that a HALT held: sized at 100 % of scored size, nothing open."""
+    sun = START + pd.Timedelta(weeks=12)
+    u = Setup(path, sun)
+    write(path, {"weekends": recs([0.01] * 12)})
+    u.go(sun + 1 * H)
+    (path / "HALT").write_text("owner", encoding="utf-8")
+    r, _ = u.go(sun + 20 * H + pd.Timedelta(minutes=6))
+    saved = json.loads((path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert r["status"] == "held" and u.fade() == {} and saved["sized"] and saved["entry_scale"] == 1.0
+    (path / "HALT").unlink()
+    return u, sun
+
+
+def test_2_a_halted_unfilled_entry_is_sized_again_and_a_ramp_record_damaged_since_is_step_0(tmp_path):
+    u, sun = _halted_step3_entry(tmp_path)
+    write(tmp_path, "{ damaged")                                                      # HALT -> the record is damaged -> HALT lifted, in the window
+    assert not s.fade_sized(tmp_path, sun + 21 * H, held=set())                       # unfilled inside the window: not locked
+    u.go(sun + 21 * H + pd.Timedelta(minutes=6))
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert gross(u.fade()) == pytest.approx(0.07, rel=0.02) and saved["ramp_step"] == 0 and saved["sized"]
+    assert s.fade_sized(tmp_path, sun + 23 * H, held=set(u.fade()))                   # open now, so locked to the exit
+
+
+def test_2_a_halted_entry_reopens_at_no_more_than_the_share_it_was_set_at(tmp_path):
+    u, sun = _halted_step3_entry(tmp_path)
+    u.go(sun + 21 * H + pd.Timedelta(minutes=6))                                      # the record still says step 3
+    assert gross(u.fade()) == pytest.approx(1.0, rel=0.02)
+    u2, sun2 = _halted_step3_entry(tmp_path / "b")
+    write(tmp_path / "b", {"weekends": recs([0.01] * 12), "max_step": 1})             # lowered since: the entry comes down with it
+    u2.go(sun2 + 21 * H + pd.Timedelta(minutes=6))
+    assert gross(u2.fade()) == pytest.approx(0.25, rel=0.02)
+
+
+def test_2_the_lock_holds_once_a_leg_is_open_past_the_window_and_before_the_ramp(tmp_path):
+    now = ENTRY + pd.Timedelta(weeks=1)
+    s.fade_targets(tmp_path, now, dict(MIDS), lambda n: world(s.weekend_of(now)[0]))
+    s.fix_fade(tmp_path, now, {"xyz:AAA": -0.08, "xyz:BBB": -0.08})
+    assert not s.fade_sized(tmp_path, now, held=set()) and s.fade_sized(tmp_path, now, held={"xyz:AAA"}) and s.fade_sized(tmp_path, now)
+    assert s.fade_sized(tmp_path, now + 3 * H, held=set())                            # past the entry window: never chased, still locked
+    before = ENTRY - pd.Timedelta(weeks=1)
+    s.fade_targets(tmp_path / "p", before, dict(MIDS), lambda n: world(s.weekend_of(before)[0]))
+    s.fix_fade(tmp_path / "p", before, {"xyz:AAA": -0.08})
+    assert s.fade_sized(tmp_path / "p", before, held=set())                           # weekends before the ramp: as before
+
+
+def test_3_the_file_is_read_with_exact_decimals(tmp_path):
+    two = lambda v: '{"weekends": [{"sunday": "2026-11-29", "pnl": %s}, {"sunday": "2026-12-06", "pnl": %s}]}' % (v, v)
+    write(tmp_path, two("-0.020000000000000001"))
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=2))[0] == 0        # as floats both would be -0.02 exactly: no step down
+    write(tmp_path, two("-0.02"))
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=2))[0] == 1
+    write(tmp_path, '{"weekends": [{"sunday": "2026-11-29", "pnl": -0.100000000000000001}]}')
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=1))[0] == 0        # a drawdown just past 10 %
+    write(tmp_path, '{"weekends": [{"sunday": "2026-11-29", "pnl": -0.1}]}')
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=1))[0] == 1
+    assert stats([Decimal("-0.100000000000000001")])[3] == Decimal("0.100000000000000001")
+
+
+def test_3_a_record_gone_while_its_backup_is_not_is_step_0(tmp_path):
+    hx._save(tmp_path / s.FADE_RAMP, {"weekends": recs([0.01] * 3)})
+    (tmp_path / s.FADE_RAMP).unlink()
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=3))[:2] == (0, 0.07)
+
+
+def test_4_max_step_holds_at_every_move_so_a_demotion_counts_from_the_step_run(tmp_path):
+    write(tmp_path, {"weekends": recs([0.01] * 6 + [-0.021, -0.021]), "max_step": 1})
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=6))[0] == 1
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=8))[:2] == (0, 0.07)   # 1 -> 0, never a virtual 2 -> 1
+    write(tmp_path, {"weekends": recs([0.01] * 6 + [-0.021, -0.021])})
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=8))[0] == 1             # without the hold: 2 -> 1
+
+
+def test_5_step_3_does_not_ping_pong_back_on_the_lifetime_record(tmp_path):
+    write(tmp_path, {"weekends": recs([0.03] * 12 + [-0.001] * 15)})
+    got = {w: s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=w))[0] for w in range(11, 28)}
+    assert got[11] == 2 and got[12] == 3 and got[23] == 3 and got[24] == 2
+    assert all(got[w] == 2 for w in range(24, 28))                                       # the lifetime bar still passes; the last 12 do not
+
+
+def _no_trade(vals):
+    return [{"sunday": r["sunday"], "pnl": 0, "traded": False} if r["pnl"] is None else r for r in recs(vals)]
+
+
+@pytest.mark.parametrize("vals, step, want", [
+    ([0.01, None, 0.01, None, 0.01, 0.01, None, 0.01], 1, 1),    # 5 traded weekends among 8: not yet
+    ([0.01, None, 0.01, None, 0.01, 0.01, None, 0.01, 0.01], 1, 2),
+    ([-0.021, None, -0.021], 2, 1),                               # two traded weekends in a row, a weekend without a trade between
+    ([0.01] * 11 + [None], 2, 2),                                 # 11 traded: the window is of traded weekends
+])
+def test_6_a_weekend_without_a_trade_counts_for_nothing(vals, step, want):
+    assert s.evaluate_fade_ramp_step(step, _no_trade(vals))[0] == want
+
+
+def test_6_a_weekend_without_a_trade_moves_nothing_after_a_step_down(tmp_path):
+    write(tmp_path, {"weekends": _no_trade([0.01] * 6 + [-0.021, -0.021, None])})
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=9))[0] == 1             # 2, then 1; not 0 again on the same two weekends
+
+
+@pytest.mark.parametrize("rec", [{"pnl": 0.01, "traded": False}, {"pnl": 0, "traded": 1}, {"pnl": 0, "traded": None}])
+def test_6_a_bad_traded_flag_is_step_0(rec):
+    assert s.evaluate_fade_ramp_step(1, recs([0.01] * 5) + [{"sunday": "2027-01-03", **rec}])[0] == 0
+
+
+def test_6_the_forward_record_is_fade_forwards_own():
+    from apex import fade_forward as ff
+    from tests.test_fade_forward import world as ff_world
+    assert ff.FORWARD_FROM == START
+    d = ff_world()
+    d["Q"].loc["2027-01-01":"2027-02-28"] = 1e5                                          # thin weeks: weekends that trade nothing
+    before = pd.Timestamp("2027-06-27")
+    book = ff.run_book(d, ff.weekend, ff.FORWARD_FROM)
+    ref = [{"sunday": str((m - pd.Timedelta(days=1)).date()), "pnl": float(v), "traded": bool(book["traded"][m])}
+           for m, v in book["weekly"].items() if m - pd.Timedelta(days=1) < before]
+    got = s.fade_forward_record(d, before)
+    assert got == ref and len(got) > 20 and any(not r["traded"] for r in got) and any(r["traded"] for r in got)
+    assert not any(pd.Timestamp(r["sunday"]) >= before for r in got)
+
+
+def test_6_with_no_ramp_file_the_forward_record_demotes_on_its_own(tmp_path, monkeypatch):
+    now = ENTRY + pd.Timedelta(weeks=2)
+    sun = s.weekend_of(now)[0]
+    seen = []
+    monkeypatch.setattr(s, "fade_forward_record", lambda d, before: seen.append(before) or recs([-0.021, -0.021]))
+    legs, why = s.fade_targets(tmp_path, now, dict(MIDS), lambda n: world(sun))
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert seen == [sun] and saved["ramp_step"] == 0 and gross(legs) == pytest.approx(0.07, abs=1e-4) and "forward record" in why
+
+    def broken():
+        raise KeyError("H")                                                              # the bar store cannot give the record
+    assert s.fade_ramp_scale(tmp_path / "x", now, forward=broken)[:2] == (0, 0.07)
