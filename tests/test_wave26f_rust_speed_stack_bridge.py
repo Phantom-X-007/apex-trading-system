@@ -6,8 +6,9 @@ What is proved, and where:
     (always runs: no compiled module needed);
   * the Rust and the Python cannot drift: every threshold in speed_stack.rs is read out of the source here and compared with the
     bridge's, and the Rust source holds no floating-point type (always runs);
-  * the bridge dispatches to a kernel only when the build registers it, carries the same thresholds, and is not switched off, and
-    falls back to the Python on any failure of the Rust (a stand-in module, so it always runs);
+  * the bridge dispatches to a kernel only when the build registers it, carries the same whole contract (thresholds, bits, ALO
+    precision limits, version), and is not switched off, and falls back to the Python on any failure of the Rust (a stand-in
+    module, so it always runs);
   * with a compiled apex_core that registers the kernels, the Rust gives the Python's answer on random and hostile inputs (skipped
     otherwise, as in tests/test_core_bridge.py: `cargo test` in rust/apex-core carries the same golden vectors).
 Nothing here sends an order, reads a key or opens a connection.
@@ -76,17 +77,23 @@ def _rust_consts() -> dict:
     return out
 
 
+def _rust_contract_fields() -> list:
+    """The field names speed_stack.rs `contract()` lists, in its order (read with the strings kept)."""
+    text = re.sub(r"//[^\n]*", "", RUST_SRC.read_text(encoding="utf-8"))
+    body = text[text.index("pub fn contract() -> String {"):]
+    return re.findall(r'\("([A-Z0-9_]+)", [^)]*\)', body[:body.index("];")])
+
+
 def test_every_threshold_and_bit_matches_the_rust_source():
     consts = _rust_consts()
-    for name in ("MAX_TOP10_BPS", "MAX_DEV_HOLD_BPS", "MAX_BUNDLER_BPS", "MIN_LIQUIDITY_USD_CENTS", "MAX_TAX_BPS", "BPS_DENOM", "MAX_SIG_FIGS",
-                 "MAX_PRICE_DECIMALS", "FAIL_MINT_AUTHORITY_LIVE", "FAIL_FREEZE_AUTHORITY_LIVE", "FAIL_LP_UNSECURED", "FAIL_TOP10_CONCENTRATION",
-                 "FAIL_DEV_HOLD", "FAIL_BUNDLER_SHARE", "FAIL_LIQUIDITY_LOW", "FAIL_TAX_HIGH", "FAIL_HONEYPOT", "FAIL_WASH", "FAIL_INVALID_INPUT"):
-        assert consts[name] == getattr(CB, name), name
-    assert consts["JITO_EV_INVALID"] == "i128::MIN" and CB.JITO_EV_INVALID == I128_MIN
-    assert CB.SPEED_STACK_CONTRACT == tuple(getattr(CB, n) for n in ("MAX_TOP10_BPS", "MAX_DEV_HOLD_BPS", "MAX_BUNDLER_BPS",
-                                                                      "MIN_LIQUIDITY_USD_CENTS", "MAX_TAX_BPS"))
-    assert re.search(r"fn contract\(\) -> \(u32, u32, u32, u64, u32\) \{\s*\(MAX_TOP10_BPS, MAX_DEV_HOLD_BPS, MAX_BUNDLER_BPS, "
-                     r"MIN_LIQUIDITY_USD_CENTS, MAX_TAX_BPS\)", _rust_code())
+    listed = _rust_contract_fields()
+    assert listed == list(CB._CONTRACT_FIELDS) and len(listed) == 20
+    for name in listed:
+        want = I128_MIN if consts[name] == "i128::MIN" else consts[name]
+        assert want == getattr(CB, name), name
+    assert consts["CONTRACT_VERSION"] == CB.SPEED_STACK_CONTRACT_VERSION
+    assert CB.speed_stack_contract().startswith(f"speed_stack/{consts['CONTRACT_VERSION']};MAX_TOP10_BPS=3000;")
+    assert CB._I64_DIGITS == len(str(2**63 - 1)) and re.search(r"const MAX_PRICE_DIGITS: u32 = 19;", _rust_code())
 
 
 def test_rust_kernels_hold_no_floating_point_and_are_exported():
@@ -118,7 +125,7 @@ def test_bridge_stays_stdlib_numpy_pandas_at_module_level():
             imported.add((node.module or "").split(".")[0])
         elif isinstance(node, ast.Try):                      # the optional apex_core import
             imported |= {a.name.split(".")[0] for n in node.body if isinstance(n, ast.Import) for a in n.names}
-    assert imported <= {"__future__", "json", "operator", "os", "re", "sys", "time", "decimal", "pathlib", "typing", "numpy", "pandas", "apex_core"}, imported
+    assert imported <= {"__future__", "json", "math", "operator", "os", "re", "sys", "time", "decimal", "pathlib", "typing", "numpy", "pandas", "apex_core"}, imported
     assert "ccxt" not in imported and "requests" not in imported
 
 
@@ -255,6 +262,14 @@ ALO_GOLDEN = [
     ("100.3", "100.9", False, "0.5", 5, 6, "101"),
     ("10.3", "10.9", True, "0.25", 5, 1, "10"),
     ("10.3", "10.9", False, "0.25", 5, 1, "11"),
+    # review finding: a tick of 0.99 with whole-number prices means multiples of 99, a hundred ticks below the touch
+    ("197.5", "198", True, "0.99", 5, 0, "99"),
+    ("197.5", "198", False, "0.99", 5, 0, "198"),
+    ("500.2", "500.5", True, "0.97", 5, 0, "485"),
+    ("500.2", "500.5", False, "0.97", 5, 0, "582"),
+    ("1.5", "2", False, "0.99", 5, 0, "99"),
+    ("99", "99.5", False, "7", 5, 6, "105"),                  # the next valid price above is a digit longer
+    ("99", "99.5", True, "7", 5, 6, "98"),
 ]
 
 
@@ -325,7 +340,7 @@ def test_alo_random_books_never_cross_sit_on_every_grid_and_are_stable(engine):
     answered = 0
     for _ in range(4000):
         decimals = rng.randint(0, 8)
-        tick = Decimal(rng.randint(1, 9)) * Decimal(10) ** -rng.randint(0, 8)
+        tick = Decimal(rng.randint(1, 99)) * Decimal(10) ** -rng.randint(0, 8)
         bid = Decimal(rng.randint(1, 10**rng.randint(1, 12))) / Decimal(10**rng.randint(0, 8))
         ask = bid + Decimal(rng.randint(1, 10**rng.randint(0, 4))) / Decimal(10**8)
         if not (0 < bid < ask < Decimal(10) ** 11) or bid.as_tuple().exponent < -8 or ask.as_tuple().exponent < -8:
@@ -371,7 +386,7 @@ class FakeCore:
 
     def __init__(self, contract=None, register=("eval_meme_shield_bitmask", "eval_jito_ev_lamports", "hl_alo_maker_price_str"), explode=False):
         self.calls, self._explode = [], explode
-        self._contract = CB.SPEED_STACK_CONTRACT if contract is None else contract
+        self._contract = CB.speed_stack_contract() if contract is None else contract
         for name in register:
             setattr(self, name, getattr(self, "_" + name))
         if contract != "none":
@@ -421,8 +436,10 @@ def test_dispatch_goes_to_rust_only_when_registered_matching_and_switched_on(mon
 
 
 @pytest.mark.parametrize("fake, why", [
-    (FakeCore(contract=(1, 2, 3, 4, 5)), "thresholds differ"),
-    (FakeCore(contract="none"), "thresholds differ"),                           # an older build has no speed_stack_contract
+    (FakeCore(contract=(3000, 2000, 1000, 100000, 500)), "differ"),            # the first W26-F wheel: a bare tuple of thresholds
+    (FakeCore(contract="none"), "differ"),                                      # an older build has no speed_stack_contract
+    (FakeCore(contract=CB.speed_stack_contract().replace("MAX_SIG_FIGS=36", "MAX_SIG_FIGS=5")), "differ"),
+    (FakeCore(contract=CB.speed_stack_contract().replace("speed_stack/2;", "speed_stack/1;")), "differ"),
     (FakeCore(register=()), "does not register"),
 ])
 def test_dispatch_never_trusts_a_stale_or_unregistered_build(monkeypatch, fake, why):
@@ -464,7 +481,7 @@ def test_status_with_no_module_and_the_installed_one(monkeypatch):
     monkeypatch.setenv(CB.SWITCH, "1")
     status = CB.hot_path_status()
     assert status["rust_built"] is False and status["rust_version"] is None and set(status["kernels"].values()) == {"python"}
-    assert status["contract"] == list(CB.SPEED_STACK_CONTRACT) and "not built" in status["reasons"]["hl_alo"]
+    assert status["contract"] == CB.speed_stack_contract() and "not built" in status["reasons"]["hl_alo"]
     assert CB.fast_meme_shield_eval(*MEME_ARGS) == (False, CB.FAIL_LP_UNSECURED)
 
 
@@ -472,6 +489,168 @@ def test_status_command_prints_json(capsys):
     assert CB.main(["status"]) == 0
     import json
     assert set(json.loads(capsys.readouterr().out)["kernels"]) == set(CB.SPEED_STACK_KERNELS)
+
+
+class BrokenIndex:
+    """An 'integer' whose conversion fails: a bad feed object, a half-built value."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __index__(self):
+        raise self.error
+
+
+class HostileInt(int):
+    """An int subclass whose comparisons raise: only its value may be read, never its hooks."""
+
+    def __le__(self, other):
+        raise RuntimeError("hostile")
+
+    __ge__ = __lt__ = __gt__ = __le__
+
+
+BROKEN = [ValueError("unavailable"), OverflowError("too big"), RuntimeError("boom"), TypeError("no")]
+
+
+@pytest.mark.parametrize("error", BROKEN, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("field", ["top10", "dev", "bundler", "tax", "liq"])
+def test_meme_shield_refuses_an_integer_that_will_not_convert(engine, field, error):
+    """Review finding: a raising __index__ escaped the documented refusal as an exception."""
+    assert meme(**{field: BrokenIndex(error)}) == (False, CB.FAIL_INVALID_INPUT)
+
+
+@pytest.mark.parametrize("error", BROKEN, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("position", range(5))
+def test_jito_ev_refuses_an_integer_that_will_not_convert(engine, position, error):
+    args = [1_000, 1, 1, 1, 0]
+    args[position] = BrokenIndex(error)
+    assert CB.fast_jito_ev_lamports(*args) == (False, INVALID)
+
+
+def test_alo_refuses_a_precision_that_will_not_convert(engine):
+    for field in (4, 5):
+        args = ["1", "2", True, "1", 5, 6]
+        args[field] = BrokenIndex(ValueError("unavailable"))
+        with pytest.raises(ValueError):
+            CB.fast_hl_alo_maker_price(*args)
+
+
+def test_only_the_value_of_an_int_subclass_is_read(engine):
+    assert meme(top10=HostileInt(1_200), dev=HostileInt(500), liq=HostileInt(5_000_000)) == (True, 0)
+    assert meme(top10=HostileInt(3_001)) == (False, CB.FAIL_TOP10_CONCENTRATION)
+    assert CB.fast_jito_ev_lamports(HostileInt(1_000), HostileInt(1), HostileInt(1), HostileInt(1), HostileInt(0)) == (True, 997)
+    assert alo("1", "2", True, "1", HostileInt(5), HostileInt(6)) == "1"
+
+
+def _valid_units(v: int, tick: int, sig: int, dec: int) -> bool:
+    """The venue's price rule on units of 10^-8, written out without the kernel's digit-class idea."""
+    return v > 0 and v % tick == 0 and v % 10 ** (8 - dec) == 0 and (v % 10**8 == 0 or len(str(v).rstrip("0")) <= sig)
+
+
+def test_alo_is_the_closest_valid_price_by_brute_force(engine):
+    """Nothing valid lies between the answer and the touch, and it refuses only where no valid price exists on our side."""
+    rng = random.Random(2626)
+    for _ in range(400):
+        bid = rng.randint(1, 40_000)
+        ask, tick = bid + rng.randint(1, 400), rng.randint(1, 20)
+        sig, dec, buy = rng.randint(2, 6), rng.randint(6, 8), rng.random() < 0.5
+        args = (CB._units_text(bid), CB._units_text(ask), buy, CB._units_text(tick), sig, dec)
+        try:
+            price = CB.fast_hl_alo_maker_price(*args)
+        except ValueError:
+            assert buy and not any(_valid_units(v, tick, sig, dec) for v in range(1, bid + 1)), args
+            continue
+        got = int(Decimal(price) * 10**8)
+        assert _valid_units(got, tick, sig, dec), (args, price)
+        if buy:
+            assert got <= bid and not any(_valid_units(v, tick, sig, dec) for v in range(got + 1, bid + 1)), (args, price)
+        else:
+            assert got >= ask and not any(_valid_units(v, tick, sig, dec) for v in range(ask, got)), (args, price)
+
+
+def test_alo_settles_at_once_however_far_the_grids_disagree(engine):
+    """Review finding: a one-step-at-a-time search gave up after 64 steps on a tick of 0.99 with whole-number prices."""
+    assert alo("197.5", "198", True, "0.99", 5, 0) == "99"
+    for tick in ("0.99", "0.97", "7", "123456.789", "0.00000003", "92233720368.54775806"):
+        for buy in (True, False):
+            for sig, dec in ((1, 0), (5, 0), (5, 8), (36, 8)):
+                try:
+                    alo("1234.5", "1235", buy, tick, sig, dec)
+                except ValueError as e:
+                    assert "settle" not in str(e), (tick, buy, sig, dec)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("MAX_SIG_FIGS", 5), ("MAX_PRICE_DECIMALS", 6), ("BPS_DENOM", 9_999), ("MAX_TOP10_BPS", 2_999), ("MIN_LIQUIDITY_USD_CENTS", 1),
+    ("FAIL_WASH", 1 << 12), ("JITO_EV_INVALID", -1), ("SPEED_STACK_CONTRACT_VERSION", 3),
+])
+def test_a_rule_changed_in_the_python_retires_a_wheel_built_with_the_old_one(monkeypatch, name, value):
+    """Review finding: the guard checked five thresholds, so changing MAX_SIG_FIGS here still left the Rust deciding."""
+    fake = FakeCore()                                                           # built, and its contract read, before the change
+    monkeypatch.setattr(CB, "_core", fake)
+    monkeypatch.setenv(CB.SWITCH, "1")
+    assert CB.hot_path_status()["kernels"] == {"meme_shield": "rust", "jito_ev": "rust", "hl_alo": "rust"}
+    monkeypatch.setattr(CB, name, value)
+    status = CB.hot_path_status()
+    assert set(status["kernels"].values()) == {"python"} and "differ" in status["reasons"]["hl_alo"]
+    CB.fast_meme_shield_eval(*MEME_ARGS)
+    CB.fast_jito_ev_lamports(1_000, 1, 1, 1, 0)
+    CB.fast_hl_alo_maker_price("97123.5", "97124", True, "0.1", 5, 1)
+    assert fake.calls == []                                                     # the Python decided all three
+    monkeypatch.undo()                                                          # and a build that matches again is trusted again
+    monkeypatch.setattr(CB, "_core", fake)
+    monkeypatch.setenv(CB.SWITCH, "1")
+    assert set(CB.hot_path_status()["kernels"].values()) == {"rust"}
+
+
+def test_pyo3_wrappers_take_no_integer_by_value_and_refuse_bools():
+    """Review finding: PyO3 reads a Python bool as an int, so True slipped past the bridge's own check on a direct call. The wrappers
+    must take every integer as a Python object, and every integer extraction must sit directly behind a bool refusal."""
+    code = _rust_code()
+    wrappers = code[code.index("pub mod pybind {"):code.index("#[cfg(test)]")]
+    assert "is_instance_of::<PyBool>()" in wrappers and "PyTypeError" in wrappers
+    for fn in re.finditer(r"pub fn (eval_\w+|hl_alo_\w+)\((.*?)\) ->", wrappers, flags=re.S):
+        assert not re.search(r":\s*(u32|u64|i64|i128|usize)", fn[2]), f"{fn[1]} takes an integer by value"
+    guarded = re.findall(r"no_bool\(value, what\)\?;\s*value\.extract::<(\w+)>\(\)", wrappers)
+    assert sorted(guarded) == ["i128", "u32", "u64"], guarded
+    assert wrappers.count(".extract::<") == len(guarded), "an integer is extracted without the bool refusal in front of it"
+
+
+@rust
+def test_the_compiled_kernels_refuse_a_bool_where_an_integer_belongs():
+    """The same refusal, on the compiled functions called directly (a bool for a share, an amount, a precision)."""
+    core = CB._core
+    meme_args = [True, True, True, 1_200, 500, 0, 5_000_000, 0, False, False]
+    for position in (3, 4, 5, 6, 7):
+        for flag in (True, False):
+            args = list(meme_args)
+            args[position] = flag
+            with pytest.raises(TypeError):
+                core.eval_meme_shield_bitmask(*args)
+    for position in range(5):
+        for flag in (True, False):
+            args = [1_000, 1, 1, 1, 0]
+            args[position] = flag
+            with pytest.raises(TypeError):
+                core.eval_jito_ev_lamports(*args)
+    for position in (4, 5):
+        for flag in (True, False):
+            args = ["1", "2", True, "1", 5, 6]
+            args[position] = flag
+            with pytest.raises(TypeError):
+                core.hl_alo_maker_price_str(*args)
+    # the flags stay flags, a float is no int, and ordinary ints (numpy's too) still work
+    with pytest.raises(TypeError):
+        core.eval_meme_shield_bitmask(1, *meme_args[1:])
+    with pytest.raises(TypeError):
+        core.eval_jito_ev_lamports(1.0, 1, 1, 1, 0)
+    assert core.eval_meme_shield_bitmask(*meme_args) == (True, 0)
+    assert core.eval_jito_ev_lamports(1_000, 1, 1, 1, 0) == (True, 997)
+    assert core.hl_alo_maker_price_str("97123.5", "97124", True, "0.1", 5, 1) == "97123"
+    np = pytest.importorskip("numpy")
+    assert core.eval_jito_ev_lamports(np.int64(1_000), 1, 1, 1, 0) == (True, 997)
+    assert core.speed_stack_contract() == CB.speed_stack_contract()
 
 
 # ------------------------------------------------------------------------------------------------ Rust against Python
@@ -513,7 +692,7 @@ def test_rust_and_python_agree_on_alo_prices_and_refusals():
         return rng.choice([format(v, "f"), format(v, "e"), f" {v:f} ", f"{v:f}0"])
     agree = 0
     for _ in range(6000):
-        bid, ask, tick = text(), text(), rng.choice(["1", "0.1", "0.01", "0.5", "0.25", "0.00001", "0.000001", "1e-8", text()])
+        bid, ask, tick = text(), text(), rng.choice(["1", "0.1", "0.01", "0.5", "0.25", "0.00001", "0.000001", "1e-8", "0.99", "0.97", "0.3", "7", "0.07", "0.000003", text()])
         buy, sig, dec = rng.random() < .5, rng.choice([5, 5, 5, 1, 2, 3, 8, 36, 0, 37]), rng.choice([0, 1, 2, 4, 6, 8, 8, 9])
         if rng.random() < .5:                                         # make the book plausible so most cases reach the snapping
             try:

@@ -6,7 +6,8 @@
 //!
 //! Integers only: no f32, no f64, no rounding mode to disagree about. Prices go through the same `Dec`/`Price` fixed point as
 //! `hl` (i64 at 10^-8, text with more decimals is an error, never rounded silently). The first two kernels do not allocate; the
-//! third allocates only the returned text (`hl_alo_maker_price_units` does not). Every kernel fails closed: a violation, an
+//! third allocates only the returned text (`hl_alo_maker_price_units` does not, and settles in at most 19 steps whatever the tick).
+//! Every kernel fails closed: a violation, an
 //! out-of-range or negative input, an overflow or a book that cannot be quoted is a refusal, never a best guess.
 //!
 //! apex/core_bridge.py carries a bit-for-bit Python twin of each (plain `int` and `Decimal`-free fixed point) and runs it whenever
@@ -18,6 +19,10 @@
 use std::fmt;
 
 use crate::fixed::{Dec, FixedError};
+
+/// Bumped whenever any rule below changes. The Python twin carries the same number, and the bridge hands a call to this build only
+/// when the whole `contract()` text matches (see apex/core_bridge.py).
+pub const CONTRACT_VERSION: u32 = 2;
 
 // ------------------------------------------------------------------------------------------------ Meme Shield
 // Defaults for the instant checks. The first three are the "Default fail threshold" column of docs/APEX_MASTER_STRATEGY.md's
@@ -113,9 +118,8 @@ pub fn eval_jito_ev_lamports(
 pub const MAX_SIG_FIGS: u32 = 36;
 /// Most decimals a price can carry in the i64-at-10^-8 fixed point.
 pub const MAX_PRICE_DECIMALS: u32 = 8;
-/// Snapping moves the price one way until nothing moves it; three rules that interact settle in a pass or two. If they have not
-/// settled after this many, the answer is a refusal.
-const MAX_SNAP_PASSES: u32 = 64;
+/// Digits of i64::MAX: a price with more cannot be held.
+const MAX_PRICE_DIGITS: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpeedStackError {
@@ -129,8 +133,6 @@ pub enum SpeedStackError {
     Param(&'static str),
     /// The snapped price does not fit the fixed point.
     OutOfRange,
-    /// The rules did not settle on one price within `MAX_SNAP_PASSES`.
-    NoFixedPoint,
 }
 
 impl fmt::Display for SpeedStackError {
@@ -141,7 +143,6 @@ impl fmt::Display for SpeedStackError {
             SpeedStackError::BookNotPassive => write!(f, "best ask is not above best bid: no passive side to post on"),
             SpeedStackError::Param(what) => write!(f, "{what}"),
             SpeedStackError::OutOfRange => write!(f, "snapped price is out of range"),
-            SpeedStackError::NoFixedPoint => write!(f, "price rules did not settle"),
         }
     }
 }
@@ -167,23 +168,22 @@ fn digits(mut v: i128) -> u32 {
     n
 }
 
-/// Down (toward the book's far side for a buy) or up (for a sell) to a multiple of `step`; `p` and `step` are positive.
-fn snap_to(p: i128, step: i128, up: bool) -> i128 {
-    let r = p % step;
-    if r == 0 {
-        p
-    } else if up {
-        p + (step - r)
-    } else {
-        p - r
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
+    a
 }
 
-/// The finest step a price of this size may have: at most `sig_figs` significant figures, but a whole number is always allowed
-/// (Hyperliquid's rule, hl.rs `is_valid_price`). In units of 10^-8; always between 1 and 10^8.
-fn sig_step(p: i128, sig_figs: u32) -> i128 {
-    let finest = digits(p) as i64 - sig_figs as i64;
-    pow10(finest.clamp(0, MAX_PRICE_DECIMALS as i64) as u32)
+/// Every price of exactly `d` digits (in units of 10^-8) that the venue takes is a multiple of this step, and every multiple of it
+/// is one: the tick, the decimals cap and the significant-figures rule are each "a multiple of a step". At most `sig_figs` figures,
+/// with a whole number always allowed, is a step of 10^clamp(d - sig_figs, 0, 8) (Hyperliquid's rule, hl.rs `is_valid_price`). The
+/// decimals step and the figures step are both powers of ten, so the larger is a multiple of the smaller, and the common step is the
+/// tick's lcm with the larger: at most i64::MAX * 10^8, which fits an i128.
+fn class_step(tick: i128, decimals_step: i128, sig_figs: u32, d: u32) -> i128 {
+    let figures_step = pow10((d as i64 - sig_figs as i64).clamp(0, MAX_PRICE_DECIMALS as i64) as u32);
+    let finest = decimals_step.max(figures_step);
+    tick / gcd(tick, finest) * finest
 }
 
 fn price_units(text: &str, what: &'static str) -> Result<i64, SpeedStackError> {
@@ -197,8 +197,9 @@ fn price_units(text: &str, what: &'static str) -> Result<i64, SpeedStackError> {
 /// The ALO price, in units of 10^-8. A buy posts at the best bid and a sell at the best ask (the passive touch), moved only as far
 /// as needed to be a price the venue takes: a multiple of `tick`, with at most `max_decimals` decimals and `sig_figs` significant
 /// figures (a whole number always allowed). A buy is moved down and a sell up, i.e. away from the spread, so a buy never exceeds the
-/// best bid and a sell is never below the best ask, and neither can cross. Hyperliquid's own BBO is already valid, so in practice
-/// the answer is the touch itself.
+/// best bid and a sell is never below the best ask, and neither can cross. It is the closest such price: the largest valid price at
+/// or below the bid, the smallest at or above the ask. Hyperliquid's own BBO is already valid, so in practice the answer is the
+/// touch itself. Refuses when no positive valid price is at or below the bid, or none that fits the fixed point at or above the ask.
 pub fn hl_alo_maker_price_units(best_bid: i64, best_ask: i64, is_buy: bool, tick: i64, sig_figs: u32, max_decimals: u32) -> Result<i64, SpeedStackError> {
     if best_bid <= 0 {
         return Err(SpeedStackError::NotPositive("best bid"));
@@ -218,27 +219,33 @@ pub fn hl_alo_maker_price_units(best_bid: i64, best_ask: i64, is_buy: bool, tick
     if max_decimals > MAX_PRICE_DECIMALS {
         return Err(SpeedStackError::Param("max_decimals must be between 0 and 8"));
     }
-    let (tick, decimals_step) = (tick as i128, pow10(MAX_PRICE_DECIMALS - max_decimals));
-    let up = !is_buy;
-    let mut p = if is_buy { best_bid } else { best_ask } as i128;
-    for _ in 0..MAX_SNAP_PASSES {
-        let mut q = snap_to(p, tick, up);
-        if q <= 0 {
-            return Err(SpeedStackError::NotPositive("snapped price"));
-        }
-        q = snap_to(q, decimals_step, up);
-        if q <= 0 {
-            return Err(SpeedStackError::NotPositive("snapped price"));
-        }
-        q = snap_to(q, sig_step(q, sig_figs), up);
-        if q == p {
-            let units = i64::try_from(q).map_err(|_| SpeedStackError::OutOfRange)?;
-            debug_assert!(if is_buy { units <= best_bid } else { units >= best_ask });
-            return Ok(units);
-        }
-        p = q;
-    }
-    Err(SpeedStackError::NoFixedPoint)
+    let (tick, decimals_step, p) = (tick as i128, pow10(MAX_PRICE_DECIMALS - max_decimals), if is_buy { best_bid } else { best_ask } as i128);
+    // Prices of d digits are the multiples of class_step(d) from 10^(d-1) to 10^d - 1, so the closest valid price on our side is
+    // found digit count by digit count, nearest first: no walking the grid one step at a time.
+    let units = if is_buy {
+        // the largest valid price at or below the bid: its own digit count first, then fewer
+        (1..=digits(p))
+            .rev()
+            .find_map(|d| {
+                let top = p.min(pow10(d) - 1);
+                let q = top - top % class_step(tick, decimals_step, sig_figs, d);
+                (q >= pow10(d - 1)).then_some(q)
+            })
+            .ok_or(SpeedStackError::NotPositive("snapped price"))?
+    } else {
+        // the smallest valid price at or above the ask: its own digit count first, then more, as far as the fixed point goes
+        (digits(p)..=MAX_PRICE_DIGITS)
+            .find_map(|d| {
+                let bottom = p.max(pow10(d - 1));
+                let step = class_step(tick, decimals_step, sig_figs, d);
+                let q = bottom + (step - bottom % step) % step;
+                (q < pow10(d)).then_some(q)
+            })
+            .ok_or(SpeedStackError::OutOfRange)?
+    };
+    let units = i64::try_from(units).map_err(|_| SpeedStackError::OutOfRange)?;
+    debug_assert!(if is_buy { units <= best_bid } else { units >= best_ask });
+    Ok(units)
 }
 
 /// `hl_alo_maker_price_units` on decimal text, answering as decimal text (plain notation, no trailing zeros: "97123.5").
@@ -249,17 +256,71 @@ pub fn hl_alo_maker_price_str(best_bid_str: &str, best_ask_str: &str, is_buy: bo
     Ok(Dec::from_units(hl_alo_maker_price_units(bid, ask, is_buy, tick, sig_figs, max_decimals)?).to_string())
 }
 
-/// The numbers the Python twin must agree with before it hands a call to this build: top-10, dev, bundler, liquidity floor, tax.
-pub fn contract() -> (u32, u32, u32, u64, u32) {
-    (MAX_TOP10_BPS, MAX_DEV_HOLD_BPS, MAX_BUNDLER_BPS, MIN_LIQUIDITY_USD_CENTS, MAX_TAX_BPS)
+/// Every rule and number the Python twin must share with this build before it hands a call here, as one line of text: the contract
+/// version, the Meme Shield thresholds and bit assignments, the share ceiling, the Jito refusal value and the ALO precision limits.
+/// apex/core_bridge.py builds the same text from its own constants, field for field and in this order, and a stale or different
+/// build is refused on any difference.
+pub fn contract() -> String {
+    let fields: [(&str, i128); 20] = [
+        ("MAX_TOP10_BPS", MAX_TOP10_BPS as i128),
+        ("MAX_DEV_HOLD_BPS", MAX_DEV_HOLD_BPS as i128),
+        ("MAX_BUNDLER_BPS", MAX_BUNDLER_BPS as i128),
+        ("MIN_LIQUIDITY_USD_CENTS", MIN_LIQUIDITY_USD_CENTS as i128),
+        ("MAX_TAX_BPS", MAX_TAX_BPS as i128),
+        ("BPS_DENOM", BPS_DENOM as i128),
+        ("FAIL_MINT_AUTHORITY_LIVE", FAIL_MINT_AUTHORITY_LIVE as i128),
+        ("FAIL_FREEZE_AUTHORITY_LIVE", FAIL_FREEZE_AUTHORITY_LIVE as i128),
+        ("FAIL_LP_UNSECURED", FAIL_LP_UNSECURED as i128),
+        ("FAIL_TOP10_CONCENTRATION", FAIL_TOP10_CONCENTRATION as i128),
+        ("FAIL_DEV_HOLD", FAIL_DEV_HOLD as i128),
+        ("FAIL_BUNDLER_SHARE", FAIL_BUNDLER_SHARE as i128),
+        ("FAIL_LIQUIDITY_LOW", FAIL_LIQUIDITY_LOW as i128),
+        ("FAIL_TAX_HIGH", FAIL_TAX_HIGH as i128),
+        ("FAIL_HONEYPOT", FAIL_HONEYPOT as i128),
+        ("FAIL_WASH", FAIL_WASH as i128),
+        ("FAIL_INVALID_INPUT", FAIL_INVALID_INPUT as i128),
+        ("JITO_EV_INVALID", JITO_EV_INVALID),
+        ("MAX_SIG_FIGS", MAX_SIG_FIGS as i128),
+        ("MAX_PRICE_DECIMALS", MAX_PRICE_DECIMALS as i128),
+    ];
+    let mut text = format!("speed_stack/{CONTRACT_VERSION}");
+    for (name, value) in fields {
+        text.push_str(&format!(";{name}={value}"));
+    }
+    text
 }
 
 /// The Python functions, registered into `apex_core` by `register` (feature "python"). Plain wrappers: the kernels above hold all
 /// the logic. A refusal that is a value (`eval_*`) is returned as one; one that is an error (`hl_alo_maker_price_str`) is a ValueError.
 #[cfg(feature = "python")]
 pub mod pybind {
-    use pyo3::exceptions::PyValueError;
+    use pyo3::exceptions::{PyTypeError, PyValueError};
     use pyo3::prelude::*;
+    use pyo3::types::PyBool;
+
+    /// To PyO3's extractors a Python bool is an int (True is 1), so `True` would pass as a share, an amount or a precision. It is
+    /// refused here, exactly as the bridge refuses it, so a direct caller cannot get a different answer from the bridge's.
+    fn no_bool(value: &Bound<'_, PyAny>, what: &str) -> PyResult<()> {
+        if value.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(format!("{what} must be an int, not a bool")));
+        }
+        Ok(())
+    }
+
+    fn int_u32(value: &Bound<'_, PyAny>, what: &str) -> PyResult<u32> {
+        no_bool(value, what)?;
+        value.extract::<u32>()
+    }
+
+    fn int_u64(value: &Bound<'_, PyAny>, what: &str) -> PyResult<u64> {
+        no_bool(value, what)?;
+        value.extract::<u64>()
+    }
+
+    fn int_i128(value: &Bound<'_, PyAny>, what: &str) -> PyResult<i128> {
+        no_bool(value, what)?;
+        value.extract::<i128>()
+    }
 
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
@@ -267,32 +328,61 @@ pub mod pybind {
         mint_auth_revoked: bool,
         freeze_auth_revoked: bool,
         lp_burned_or_locked: bool,
-        top10_bps: u32,
-        dev_hold_bps: u32,
-        bundler_bps: u32,
-        liquidity_usd_cents: u64,
-        tax_bps: u32,
+        top10_bps: &Bound<'_, PyAny>,
+        dev_hold_bps: &Bound<'_, PyAny>,
+        bundler_bps: &Bound<'_, PyAny>,
+        liquidity_usd_cents: &Bound<'_, PyAny>,
+        tax_bps: &Bound<'_, PyAny>,
         honeypot_flag: bool,
         wash_flag: bool,
-    ) -> (bool, u32) {
-        super::eval_meme_shield_bitmask(
-            mint_auth_revoked, freeze_auth_revoked, lp_burned_or_locked, top10_bps, dev_hold_bps, bundler_bps, liquidity_usd_cents, tax_bps,
-            honeypot_flag, wash_flag,
-        )
+    ) -> PyResult<(bool, u32)> {
+        Ok(super::eval_meme_shield_bitmask(
+            mint_auth_revoked,
+            freeze_auth_revoked,
+            lp_burned_or_locked,
+            int_u32(top10_bps, "top10_bps")?,
+            int_u32(dev_hold_bps, "dev_hold_bps")?,
+            int_u32(bundler_bps, "bundler_bps")?,
+            int_u64(liquidity_usd_cents, "liquidity_usd_cents")?,
+            int_u32(tax_bps, "tax_bps")?,
+            honeypot_flag,
+            wash_flag,
+        ))
     }
 
     #[pyfunction]
-    pub fn eval_jito_ev_lamports(gross_edge_lamports: i128, jito_tip_lamports: i128, priority_fee_lamports: i128, base_fee_lamports: i128, min_net_lamports: i128) -> (bool, i128) {
-        super::eval_jito_ev_lamports(gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports, min_net_lamports)
+    pub fn eval_jito_ev_lamports(
+        gross_edge_lamports: &Bound<'_, PyAny>,
+        jito_tip_lamports: &Bound<'_, PyAny>,
+        priority_fee_lamports: &Bound<'_, PyAny>,
+        base_fee_lamports: &Bound<'_, PyAny>,
+        min_net_lamports: &Bound<'_, PyAny>,
+    ) -> PyResult<(bool, i128)> {
+        Ok(super::eval_jito_ev_lamports(
+            int_i128(gross_edge_lamports, "gross_edge_lamports")?,
+            int_i128(jito_tip_lamports, "jito_tip_lamports")?,
+            int_i128(priority_fee_lamports, "priority_fee_lamports")?,
+            int_i128(base_fee_lamports, "base_fee_lamports")?,
+            int_i128(min_net_lamports, "min_net_lamports")?,
+        ))
     }
 
     #[pyfunction]
-    pub fn hl_alo_maker_price_str(best_bid_str: &str, best_ask_str: &str, is_buy: bool, tick_str: &str, sig_figs: u32, max_decimals: u32) -> PyResult<String> {
-        super::hl_alo_maker_price_str(best_bid_str, best_ask_str, is_buy, tick_str, sig_figs, max_decimals).map_err(|e| PyValueError::new_err(e.to_string()))
+    pub fn hl_alo_maker_price_str(
+        best_bid_str: &str,
+        best_ask_str: &str,
+        is_buy: bool,
+        tick_str: &str,
+        sig_figs: &Bound<'_, PyAny>,
+        max_decimals: &Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        let (sig_figs, max_decimals) = (int_u32(sig_figs, "sig_figs")?, int_u32(max_decimals, "max_decimals")?);
+        super::hl_alo_maker_price_str(best_bid_str, best_ask_str, is_buy, tick_str, sig_figs, max_decimals)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     #[pyfunction]
-    pub fn speed_stack_contract() -> (u32, u32, u32, u64, u32) {
+    pub fn speed_stack_contract() -> String {
         super::contract()
     }
 
@@ -466,6 +556,67 @@ mod tests {
     #[test]
     fn alo_units_agree_with_text() {
         assert_eq!(hl_alo_maker_price_units(9_712_300_000_000, 9_712_400_000_000, true, 100_000_000, 5, 1).unwrap(), 9_712_300_000_000);
+    }
+
+    #[test]
+    fn alo_finds_a_valid_price_however_far_the_grids_disagree() {
+        // Review finding: a tick of 0.99 with whole-number prices means multiples of 99, a hundred ticks below 197.5. Walking the
+        // grid one step at a time ran out of passes there; the answer is found directly.
+        assert_eq!(alo("197.5", "198", true, "0.99", 5, 0).unwrap(), "99");
+        assert_eq!(alo("197.5", "198", false, "0.99", 5, 0).unwrap(), "198");
+        assert_eq!(alo("500.2", "500.5", true, "0.97", 5, 0).unwrap(), "485");
+        assert_eq!(alo("500.2", "500.5", false, "0.97", 5, 0).unwrap(), "582");
+        // below the first multiple of 99 there is nothing positive to post on; above the last a sell has no room left
+        assert_eq!(alo("1.5", "2", true, "0.99", 5, 0), Err(SpeedStackError::NotPositive("snapped price")));
+        assert_eq!(alo("1.5", "2", false, "0.99", 5, 0).unwrap(), "99");
+        // a coarse tick that crosses a digit boundary: the next valid price above 99.5 is a multiple of 7 with three figures
+        assert_eq!(alo("99", "99.5", false, "7", 5, 6).unwrap(), "105");
+        assert_eq!(alo("99", "99.5", true, "7", 5, 6).unwrap(), "98");
+        // the worst case of every rule at once still answers (or refuses) at once
+        for buy in [true, false] {
+            for tick in [1, 3, 97, 99_000_000, 123_456_789, i64::MAX / 3] {
+                let _ = hl_alo_maker_price_units(1_234_567_890, 1_234_567_891, buy, tick, 1, 0);
+                let _ = hl_alo_maker_price_units(i64::MAX - 1, i64::MAX, buy, tick, 36, 8);
+            }
+        }
+    }
+
+    #[test]
+    fn contract_text_carries_every_rule() {
+        let text = contract();
+        assert!(text.starts_with(&format!("speed_stack/{CONTRACT_VERSION};MAX_TOP10_BPS=3000;")), "{text}");
+        for part in ["MIN_LIQUIDITY_USD_CENTS=100000", "MAX_TAX_BPS=500", "BPS_DENOM=10000", "FAIL_WASH=512", "FAIL_INVALID_INPUT=2147483648",
+                     "JITO_EV_INVALID=-170141183460469231731687303715884105728", "MAX_SIG_FIGS=36", "MAX_PRICE_DECIMALS=8"] {
+            assert!(text.contains(&format!(";{part}")), "{part} in {text}");
+        }
+        assert_eq!(text.matches(';').count(), 20);
+    }
+
+    /// The venue's price rule, written out independently of the kernel: positive, a multiple of the tick and of the decimals step,
+    /// and a whole number or at most `sig` significant figures (hl.rs `is_valid_price`).
+    fn valid(v: i64, tick: i64, sig: u32, dec: u32) -> bool {
+        v > 0 && v % tick == 0 && v % 10i64.pow(8 - dec) == 0 && (v % SCALE == 0 || Dec::from_units(v).sig_figs() <= sig)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        // The answer is the closest valid price on our side of the book: nothing valid lies between it and the touch, and it
+        // refuses only when no valid price exists on that side.
+        #[test]
+        fn alo_is_the_closest_valid_price(
+            bid in 1i64..50_000, gap in 1i64..500, tick in 1i64..20, sig in 2u32..7, dec in 6u32..9, buy in any::<bool>(),
+        ) {
+            let ask = bid + gap;
+            match hl_alo_maker_price_units(bid, ask, buy, tick, sig, dec) {
+                Ok(p) => {
+                    prop_assert!(valid(p, tick, sig, dec), "{p} is not a valid price");
+                    if buy { prop_assert!(p <= bid && !(p + 1..=bid).any(|v| valid(v, tick, sig, dec))) }
+                    else { prop_assert!(p >= ask && !(ask..p).any(|v| valid(v, tick, sig, dec))) }
+                }
+                Err(_) => prop_assert!(buy && !(1..=bid).any(|v| valid(v, tick, sig, dec))),
+            }
+        }
     }
 
     proptest! {

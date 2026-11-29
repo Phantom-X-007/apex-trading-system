@@ -19,6 +19,7 @@ same either way. They fail closed and send nothing.
 from __future__ import annotations
 
 import json
+import math
 import operator
 import os
 import re
@@ -188,8 +189,9 @@ def notional_ok(px: str, sz: str, min_usd: int = 10) -> bool:
 
 # ------------------------------------------------------------------------------------------------ speed stack (Wave 26-F)
 # Three hot-path decisions, each with a Rust kernel (rust/apex-core/src/speed_stack.rs) and the Python below as its exact twin: the
-# same integers, the same refusals, the same text. The Rust runs only when the build has the kernel AND carries the same thresholds
-# as the numbers here (speed_stack_contract), so a stale wheel can never decide differently from this file. The names and values
+# same integers, the same refusals, the same text. The Rust runs only when the build has the kernel AND its whole contract (the
+# version, every threshold and bit below, the Jito refusal value and the ALO precision limits) is the same text as speed_stack_contract()
+# builds from the numbers here, so a stale or different wheel can never decide differently from this file. The names and values
 # below are the Rust constants' own; tests/test_wave26f_rust_speed_stack_bridge.py reads speed_stack.rs and fails on any drift.
 MAX_TOP10_BPS = 3_000                                 # Meme Shield: top-10 holders over 30 % of supply
 MAX_DEV_HOLD_BPS = 2_000                              # deployer and cluster over 20 %
@@ -211,22 +213,35 @@ FAIL_INVALID_INPUT = 1 << 31
 JITO_EV_INVALID = -(1 << 127)                         # the net reported with a refusal: no real net can take it
 MAX_SIG_FIGS = 36
 MAX_PRICE_DECIMALS = 8
-SPEED_STACK_CONTRACT = (MAX_TOP10_BPS, MAX_DEV_HOLD_BPS, MAX_BUNDLER_BPS, MIN_LIQUIDITY_USD_CENTS, MAX_TAX_BPS)
+SPEED_STACK_CONTRACT_VERSION = 2                      # speed_stack.rs CONTRACT_VERSION: bumped with any change to a kernel's rules
+_CONTRACT_FIELDS = ("MAX_TOP10_BPS", "MAX_DEV_HOLD_BPS", "MAX_BUNDLER_BPS", "MIN_LIQUIDITY_USD_CENTS", "MAX_TAX_BPS", "BPS_DENOM",
+                    "FAIL_MINT_AUTHORITY_LIVE", "FAIL_FREEZE_AUTHORITY_LIVE", "FAIL_LP_UNSECURED", "FAIL_TOP10_CONCENTRATION", "FAIL_DEV_HOLD",
+                    "FAIL_BUNDLER_SHARE", "FAIL_LIQUIDITY_LOW", "FAIL_TAX_HIGH", "FAIL_HONEYPOT", "FAIL_WASH", "FAIL_INVALID_INPUT",
+                    "JITO_EV_INVALID", "MAX_SIG_FIGS", "MAX_PRICE_DECIMALS")        # speed_stack.rs `contract()`, in its order
 SPEED_STACK_KERNELS = {"meme_shield": "eval_meme_shield_bitmask", "jito_ev": "eval_jito_ev_lamports", "hl_alo": "hl_alo_maker_price_str"}
-_MAX_SNAP_PASSES = 64
+_I64_DIGITS = 19                                      # digits of the largest price the fixed point holds
 _U32_MAX, _U64_MAX, _I64_MAX, _I128_MAX = (1 << 32) - 1, (1 << 64) - 1, (1 << 63) - 1, (1 << 127) - 1
-_contract_seen: list = [None, False]                  # [the module last checked, whether its thresholds match]
+_contract_seen: list = [None, None, False]            # [the module last checked, the rule values it was checked against, whether they matched]
+
+
+def speed_stack_contract() -> str:
+    """Every rule the Rust kernels and these twins must share, as one line: the text speed_stack.rs `contract()` builds from its own
+    constants. Read from this module's live values, so changing a rule here (a threshold, a bit, a precision limit) makes any build
+    compiled with the old rule a mismatch."""
+    values = globals()
+    return f"speed_stack/{SPEED_STACK_CONTRACT_VERSION}" + "".join(f";{name}={values[name]}" for name in _CONTRACT_FIELDS)
 
 
 def _contract_matches(core) -> bool:
-    if _contract_seen[0] is core:
-        return _contract_seen[1]
+    rules = (SPEED_STACK_CONTRACT_VERSION, *map(globals().__getitem__, _CONTRACT_FIELDS))
+    if _contract_seen[0] is core and _contract_seen[1] == rules:
+        return _contract_seen[2]
     try:
         contract = getattr(core, "speed_stack_contract", None)
-        ok = contract is not None and tuple(contract()) == SPEED_STACK_CONTRACT
+        ok = contract is not None and contract() == speed_stack_contract()
     except Exception:
         ok = False
-    _contract_seen[:] = [core, ok]
+    _contract_seen[:] = [core, rules, ok]
     return ok
 
 
@@ -240,7 +255,7 @@ def _speed_route(kernel: str):
     if fn is None:
         return None, "python: this build does not register the kernel"
     if not _contract_matches(_core):
-        return None, "python: this build's thresholds differ from the Python's"
+        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
     return fn, "rust"
 
 
@@ -260,7 +275,7 @@ def hot_path_status() -> Dict[str, object]:
         "rust_version": _safe_version(),
         "kernels": {k: ("rust" if r[0] is not None else "python") for k, r in routes.items()},
         "reasons": {k: r[1] for k, r in routes.items()},
-        "contract": list(SPEED_STACK_CONTRACT),
+        "contract": speed_stack_contract(),
     }
 
 
@@ -269,14 +284,16 @@ def _is_flag(x) -> bool:
 
 
 def _as_int(x, lo: int, hi: int) -> Optional[int]:
-    """An int within [lo, hi], or None. A bool is not a number here, and neither is a float: an amount is exact or it is refused."""
+    """An int within [lo, hi], or None. A bool is not a number here, and neither is a float: an amount is exact or it is refused. Anything
+    that will not hand over a plain int without raising (a broken __index__, an int subclass with hostile comparisons) is refused too:
+    the callers that promise never to raise rely on this."""
     if _is_flag(x):
         return None
     try:
-        v = operator.index(x)
-    except TypeError:
+        v = int.__index__(operator.index(x))              # an exact int, whatever operator.index handed back
+        return v if lo <= v <= hi else None
+    except Exception:
         return None
-    return v if lo <= v <= hi else None
 
 
 def _meme_shield_py(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, liquidity, tax, honeypot, wash) -> Tuple[bool, int]:
@@ -351,9 +368,11 @@ def _price_units(value, what: str) -> int:
     return units
 
 
-def _snap_to(p: int, step: int, up: bool) -> int:
-    r = p % step
-    return p if r == 0 else (p + step - r if up else p - r)
+def _class_step(tick: int, decimals_step: int, sig_figs: int, digits: int) -> int:
+    """The step every valid price of exactly `digits` digits (units of 10^-8) is a multiple of (speed_stack.rs `class_step`): the tick,
+    the decimals cap and the figures rule, the last being 10^clamp(digits - sig_figs, 0, 8) so that a whole number is always allowed."""
+    figures_step = 10 ** min(max(digits - sig_figs, 0), MAX_PRICE_DECIMALS)
+    return math.lcm(tick, max(decimals_step, figures_step))
 
 
 def _alo_units_py(bid: int, ask: int, is_buy: bool, tick: int, sig_figs: int, max_decimals: int) -> int:
@@ -363,22 +382,23 @@ def _alo_units_py(bid: int, ask: int, is_buy: bool, tick: int, sig_figs: int, ma
         raise ValueError(f"sig_figs must be between 1 and {MAX_SIG_FIGS}")
     if not 0 <= max_decimals <= MAX_PRICE_DECIMALS:
         raise ValueError(f"max_decimals must be between 0 and {MAX_PRICE_DECIMALS}")
-    up = not is_buy
     decimals_step = 10 ** (MAX_PRICE_DECIMALS - max_decimals)
-    p = bid if is_buy else ask
-    for _ in range(_MAX_SNAP_PASSES):
-        q = _snap_to(p, tick, up)
-        if q > 0:
-            q = _snap_to(q, decimals_step, up)
-        if q <= 0:
-            raise ValueError("snapped price must be positive")
-        q = _snap_to(q, 10 ** min(max(len(str(q)) - sig_figs, 0), MAX_PRICE_DECIMALS), up)
-        if q == p:
+    if is_buy:                                            # the largest valid price at or below the bid: its own digit count, then fewer
+        for digits in range(len(str(bid)), 0, -1):
+            top = min(bid, 10 ** digits - 1)
+            q = top - top % _class_step(tick, decimals_step, sig_figs, digits)
+            if q >= 10 ** (digits - 1):
+                return q
+        raise ValueError("snapped price must be positive")
+    for digits in range(len(str(ask)), _I64_DIGITS + 1):  # the smallest valid price at or above the ask: its digit count, then more
+        bottom = max(ask, 10 ** (digits - 1))
+        step = _class_step(tick, decimals_step, sig_figs, digits)
+        q = bottom + (-bottom) % step
+        if q < 10 ** digits:
             if q > _I64_MAX:
                 raise ValueError("snapped price is out of range")
             return q
-        p = q
-    raise ValueError("price rules did not settle")
+    raise ValueError("snapped price is out of range")
 
 
 def _units_text(units: int) -> str:
@@ -390,7 +410,7 @@ def fast_hl_alo_maker_price(best_bid, best_ask, is_buy, tick, sig_figs, max_deci
     """The post-only (ALO) price for a maker order, as exact decimal text. A buy joins the best bid and a sell the best ask, moved
     only as far as the venue's rules need: a multiple of `tick`, at most `max_decimals` decimals (6 - szDecimals for a perp, 8 - for
     spot), at most `sig_figs` figures (5; a whole number is always allowed). A buy moves down and a sell up, away from the spread, so
-    neither can cross. Prices are decimal text (or Decimal / int), exact to 8 decimals. Raises ValueError for a book it cannot quote
+    neither can cross, and the price is the closest valid one: the largest at or below the bid, the smallest at or above the ask. Prices are decimal text (or Decimal / int), exact to 8 decimals. Raises ValueError for a book it cannot quote
     (locked, crossed, not positive), text that is not a finite exact decimal, or parameters out of range; never rounds an input."""
     if not _is_flag(is_buy):
         raise ValueError("is_buy must be a bool")
