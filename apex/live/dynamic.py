@@ -17,6 +17,10 @@ its provisional mark (estate_shadow.provisional: the open trades closed at the l
 is not a record, it is not read for a sleeve that stores days, and it feeds no admission, tilt or statistic. allocate() also carries the
 decision the rule would have made without marks and holds every share at or under it, so marks can lower a share and never raise one.
 Removing the flag returns to that decision the next day.
+
+Wave 26-E (opt-in, off by default): decide/allocate(admission_mode="tight") admit a zero-share sleeve on Audit S07's calibrated bar
+(tight_admission); throttle/carry_scale/combo_carry(throttle_mode="regime") use regime_throttle_scale in place of the drawdown throttle.
+Neither is selected by any runner here: switching one on changes live risk limits and is the owner's decision.
 """
 from __future__ import annotations
 
@@ -24,8 +28,10 @@ import json
 import math
 import os
 import secrets
+from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -88,13 +94,14 @@ MARK_MAX_AGE_H = 6.0                          # the scorer runs hourly; a mark o
 
 
 # ------------------------------------------------------------------------------------------------ records
-def record(path: Path) -> pd.Series:
+def record(path: Path, raw: bool = False) -> pd.Series:
+    """raw: the column as stored, nothing cast, dropped or sorted: what the tight bar reads, and refuses when it cannot (Wave 26-E)."""
     try:
         d = pd.read_parquet(path)
     except (OSError, ValueError):
         return pd.Series(dtype=float)
     r = d["net"] if "net" in d else d.iloc[:, 0]
-    return r.astype(float).dropna().sort_index()
+    return r if raw else r.astype(float).dropna().sort_index()
 
 
 def stats(r: pd.Series) -> dict:
@@ -144,6 +151,187 @@ def verdicts(paths=VERDICTS) -> Dict[str, str]:
             got = [out[n] for n in names if n in out]
             if got:
                 out[sleeve] = "FAILED" if "FAILED" in got else got[0]
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ Wave 26-E: opt-in tight admission, regime throttle
+# Both are off unless a caller selects them (admission_mode="tight", throttle_mode="regime"). The defaults are the rule as it was, so no live
+# risk limit changes without the owner. The thresholds were pre-registered offline (apex/stack_admission_calibrator.py TightAdmissionConfig,
+# docs/pending/stack_dyn_tight_admission.md; apex/stop_throttle_study.py, docs/pending/stop_throttle_regime_study.md). They are copied here,
+# not imported, so no offline module is reachable from the live path. Exact Decimal throughout.
+ADMISSION_MODES, THROTTLE_MODES = ("legacy", "tight"), ("legacy", "regime")
+TIGHT_MIN_OBS, TIGHT_MIN_ACTIVE, TIGHT_MIN_COVERAGE = 90, 60, Decimal("0.90")
+TIGHT_MIN_SHARPE, TIGHT_MIN_T, TIGHT_MAX_DD = Decimal("0.75"), Decimal("1.80"), Decimal("0.20")
+# DSR >= 0.5 on the candidate pool is exactly a daily Sharpe at or above the expected maximum of REGISTRY_TRIALS = 320 zero-edge trials with
+# an annual Sharpe spread of 0.25 (Bailey and Lopez de Prado 2014): the calibrator's expected_max_sharpe_per_period(), held here as a constant.
+TIGHT_SR0_DAILY = Decimal("0.038154165079358496")
+TIGHT_MAX_PLACES = 60                # a return with more decimal places, or of 10^7 or more, is refused: the exact sums below stay bounded
+NOT_A_RETURN = f"a return that is not a finite number above -100 % and under 10^7, with at most {TIGHT_MAX_PLACES} decimal places"
+REGIME_CALM, REGIME_STRESS, REGIME_CRISIS = Decimal("1"), Decimal("0.50"), Decimal("0.25")
+BOX_STRESS_BP, BOX_CRISIS_BP = Decimal("100"), Decimal("130")
+REGIME_FLOOR = REGIME_CRISIS         # missing, NaN or Inf BTC or box telemetry: the most defensive scale short of the drawdown's zero
+_EXACT = Context(prec=120)
+
+
+def _dec(x) -> Optional[Decimal]:
+    """x as a finite Decimal, or None: a bool, None, NaN, Inf or anything that is not a number is no number here."""
+    if x is None or isinstance(x, (bool, np.bool_)):
+        return None
+    try:
+        d = x if isinstance(x, Decimal) else Decimal(str(x)) if isinstance(x, (int, float, str, np.integer, np.floating)) else None
+    except ArithmeticError:
+        return None
+    return d if d is not None and d.is_finite() else None
+
+
+def _units(r: Decimal, places: int) -> int:
+    """r as an exact integer count of 10^-places (places at least r's own decimal places)."""
+    sign, digits, exp = r.as_tuple()
+    m = int("".join(map(str, digits))) * 10 ** (exp + places)
+    return -m if sign else m
+
+
+def _returns(values) -> Optional[List[Decimal]]:
+    """Every value as a finite Decimal above -100 % and under 10^7 with at most TIGHT_MAX_PLACES decimal places; None when any is not
+    (a str, a bool, NaN, Inf, None, anything else)."""
+    rs = [None if isinstance(x, str) else _dec(x) for x in values]
+    return None if any(r is None or r <= -1 or r.adjusted() > 6 or r.as_tuple().exponent < -TIGHT_MAX_PLACES for r in rs) else rs
+
+
+def _exact(rs: List[Decimal]) -> Tuple[List[int], int, int, bool]:
+    """The returns as integers of 10^-places and the equity curve on them, without rounding: (the integers, the final equity, its unit,
+    whether the drawdown ever went over TIGHT_MAX_DD). The tight bar and the tight cut both read this (exactly 20 % is not over)."""
+    places = max([0] + [-r.as_tuple().exponent for r in rs])
+    one, m = 10 ** places, [_units(r, places) for r in rs]
+    unit = eq = peak = 1                             # in units of 10^-(places x days so far)
+    cap, deep = Fraction(TIGHT_MAX_DD), False
+    for x in m:
+        unit, eq = unit * one, eq * (one + x)
+        peak = max(peak * one, eq)
+        deep = deep or (peak - eq) * cap.denominator > cap.numerator * peak
+    return m, eq, unit, deep
+
+
+def tight_admission(returns, span_days: Optional[int] = None, stale: bool = False) -> Tuple[bool, str]:
+    """Audit S07's calibrated bar for a sleeve admitted only by evidence: under 5 % of zero-edge sleeves pass it, against 39.75 % on the
+    legacy bar. Causal: it reads only the returns it is given, the record to today (decide passes _tight_window's). span_days: the calendar
+    days the record covers (None: as many as it has days). Fails closed: a stale scorer, a return that is not a finite number (a string, a
+    bool, NaN, Inf) above -100 %, too few days or active days, a span shorter than the record or under 90 % covered, a net return not above
+    zero, a drawdown over 20 %, no variance, a Sharpe under the bar. Exact: the returns are read as integers of 10^-places, so the equity
+    curve, the variance and every test against the bar are computed without rounding (Codex review of PR #306: a constant record of
+    49-digit returns had a rounded mean, a made-up variance and a Sharpe over 10^49)."""
+    if stale:
+        return False, "the scorer is stale"
+    rs = _returns(returns)
+    if rs is None:
+        return False, NOT_A_RETURN
+    n = len(rs)
+    span = n if span_days is None else span_days
+    if isinstance(span, bool) or not isinstance(span, int) or span < n:
+        return False, f"a calendar span of {span_days!r} days for {n} scored days"
+    if n < TIGHT_MIN_OBS:
+        return False, f"{n} of {TIGHT_MIN_OBS} days"
+    active = sum(1 for r in rs if r != 0)
+    if active < TIGHT_MIN_ACTIVE:
+        return False, f"{active} days with a position, {TIGHT_MIN_ACTIVE} needed"
+    if Fraction(n, span) < Fraction(TIGHT_MIN_COVERAGE):
+        return False, f"{n} scored days over {span}: under {TIGHT_MIN_COVERAGE:.0%} covered"
+    m, eq, unit, deep = _exact(rs)
+    with localcontext(_EXACT):                       # Decimal here only for the words; every decision is on integers and fractions
+        if eq <= unit:
+            return False, f"net return {Decimal(eq) / Decimal(unit) - 1:.4%}, not above zero"
+        if deep:
+            return False, f"drawdown over {TIGHT_MAX_DD:.0%}"
+        if min(m) == max(m):
+            return False, "no variance"
+        s1 = sum(m)
+        num = n * sum(x * x for x in m) - s1 * s1    # n (n - 1) x the variance, exact: zero only when every return is the same
+        bar2 = max(Fraction(TIGHT_MIN_SHARPE) ** 2 / 365, Fraction(TIGHT_MIN_T) ** 2 / n, Fraction(TIGHT_SR0_DAILY) ** 2)
+        sr = Decimal(s1) / n / (Decimal(num) / (n * (n - 1))).sqrt()
+        bar = (Decimal(bar2.numerator) / Decimal(bar2.denominator)).sqrt()
+        if not (s1 > 0 and s1 * s1 * (n - 1) >= bar2 * n * num):          # daily Sharpe squared against the bar squared
+            return False, f"daily Sharpe {sr:.4f} under the bar {bar:.4f} (annual {TIGHT_MIN_SHARPE}, t {TIGHT_MIN_T}, DSR 0.5 over 320 trials)"
+    return True, f"passed the tight bar: {n} days, {active} with a position, daily Sharpe {sr:.4f} >= {bar:.4f}"
+
+
+def tight_admission_passes(returns, span_days: Optional[int] = None, stale: bool = False) -> bool:
+    return tight_admission(returns, span_days, stale)[0]
+
+
+def _tight_window(r, day: pd.Timestamp) -> Tuple[list, pd.DatetimeIndex, str]:
+    """The record a tight sleeve is judged on, on `day`: its values on the days closed by then (a daily row is labelled by the day it
+    opens and closes 24 h later, GROUND_TRUTH's open-label rule) in date order, nothing cast or dropped, and those dates (UTC, at
+    midnight). A reason instead when it cannot be read: booleans, an index that is not dates, a row with no date or two on one date.
+    An empty record is no fault: nothing stored yet (Codex and Gemini reviews of PR #306)."""
+    none = pd.DatetimeIndex([])
+    if not isinstance(r, pd.Series):
+        return [], none, "no record"
+    if not len(r):
+        return [], none, ""
+    vals = r.to_numpy(dtype=object)
+    if r.dtype == bool or any(isinstance(v, (bool, np.bool_)) for v in vals):
+        return [], none, "booleans are not returns"
+    if not isinstance(r.index, pd.DatetimeIndex):
+        return [], none, "a record not stamped by date"
+    idx = r.index.tz_convert("UTC").tz_localize(None) if r.index.tz is not None else r.index
+    dates = idx.normalize()
+    if idx.hasnans or dates.has_duplicates:
+        return [], none, "two rows on one date, or a row with no date"
+    keep = np.asarray(dates + pd.Timedelta(days=1) <= day)
+    order = np.argsort(dates[keep].to_numpy())
+    return list(vals[keep][order]), dates[keep][order], ""
+
+
+def _span(dates: pd.DatetimeIndex) -> int:
+    """The calendar days from the first date to the last, both counted (dates at midnight)."""
+    return int((dates.max() - dates.min()).days) + 1 if len(dates) else 0
+
+
+def _scorer_age(last, rec: pd.Series, day: pd.Timestamp) -> Tuple[bool, bool, Optional[pd.Timestamp]]:
+    """(stale, dated after the decision day, the stamp as naive UTC) for a tight sleeve's scorer stamp. A tz-aware stamp is read in UTC;
+    one that cannot be read at all, or reads as no time ("", "NaT", NaN, [None]), is both stale and in the future, and no stamp. Only
+    scorer_ran's own sentinel, pd.NaT itself, falls back to the record's last day, and None is unknown, as decide has them (Gemini
+    review of PR #306)."""
+    try:
+        if last is pd.NaT:                            # its scoring failed and only the record can say how old it is
+            last = rec.index.max() if len(rec) else None
+        t = None if last is None else pd.Timestamp(last)
+        if t is not None and pd.isna(t):
+            return True, True, None
+        if t is not None and t.tzinfo is not None:
+            t = t.tz_convert("UTC").tz_localize(None)
+        return t is not None and day - t > pd.Timedelta(days=STALE_DAYS), t is not None and t >= day + pd.Timedelta(days=1), t
+    except (TypeError, ValueError):
+        return True, True, None
+
+
+def regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown, *, reduce_only: bool = False, action: str = "") -> Decimal:
+    """Wave 22-B's regime throttle (stop_throttle_study's REGIME_GATE): a multiplier in [0, 1] on exposure that adds risk. Calm, BTC above
+    its MA200 and box-spread stress under 100 bp: 1. One trigger (BTC under its MA200, or stress at 100 bp or more): 0.5. Both, or stress at
+    130 bp or more: 0.25. Missing, NaN or Inf BTC or box telemetry: REGIME_FLOOR. A drawdown at TURBO_DD or deeper (where the legacy
+    throttle is 0 too), negative, or not a finite number: 0, checked first (Codex review of PR #306). A reduction (reduce_only, HALT,
+    FLATTEN) is never scaled or blocked: 1."""
+    if reduce_only or str(action or "").strip().upper() in ("HALT", "FLATTEN"):
+        return Decimal(1)
+    dd, box = _dec(drawdown), _dec(box_stress_bp)
+    if dd is None or dd < 0 or dd >= Decimal(str(TURBO_DD)):
+        return Decimal(0)
+    if box is None or not isinstance(btc_above_ma200, (bool, np.bool_)):
+        return REGIME_FLOOR
+    bear, stress = not bool(btc_above_ma200), box >= BOX_STRESS_BP
+    if box >= BOX_CRISIS_BP or (bear and stress):
+        return REGIME_CRISIS
+    return REGIME_STRESS if (bear or stress) else REGIME_CALM
+
+
+def _readmit(prev: dict) -> dict:
+    """Yesterday's decision with every sleeve that only evidence admits back at zero, so each is judged again on today's bar: a decision
+    made under another admission_mode carries none of its admissions into this one (Codex review of PR #306). A cut stands."""
+    def zero(d: dict) -> dict:
+        return {**d, "sleeves": {k: ({**v, "share": 0.0} if START.get(k) == 0.0 else v) for k, v in (d.get("sleeves") or {}).items()}}
+    out = zero(prev)
+    if isinstance(prev.get("unmarked"), dict):
+        out["unmarked"] = zero(prev["unmarked"])
     return out
 
 
@@ -255,37 +443,66 @@ def scorer_ran(name: str, record_path: Optional[Path] = None, summaries: Optiona
 
 def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series,
            ml_mult: Optional[Dict[str, float]] = None, over: Optional[Dict[str, str]] = None, confirm: bool = False,
-           marks: Optional[Dict[str, pd.Series]] = None, ran: Optional[Dict[str, Optional[pd.Timestamp]]] = None) -> dict:
+           marks: Optional[Dict[str, pd.Series]] = None, ran: Optional[Dict[str, Optional[pd.Timestamp]]] = None,
+           admission_mode: str = "legacy", raw: Optional[Dict[str, pd.Series]] = None) -> dict:
     """One day's decision from yesterday's. Pure: every input is passed in. over: the owner's switches; confirm: admission waits for the owner.
-    marks: provisional marks by sleeve (see the module's note). Read in one place, the cut, and only for a sleeve whose record has no day."""
+    marks: provisional marks by sleeve (see the module's note). Read in one place, the cut, and only for a sleeve whose record has no day.
+    admission_mode: "legacy" (the default, the bar as it was) or "tight" (Wave 26-E). Tight changes only the sleeves that evidence admits
+    (START 0): they are read off the closed days of their record as stored (raw, recs where absent), a record that cannot be read cuts
+    them, their admission is tight_admission, and their cut is at the tight bar's exact 20 % drawdown, so a sleeve the bar admits is not
+    cut the same day by the 10 % rule (Codex and Gemini reviews of PR #306)."""
+    if admission_mode not in ADMISSION_MODES:
+        raise ValueError(f"admission_mode is one of {ADMISSION_MODES}, not {admission_mode!r}")
     over = over or {}
     sleeves: Dict[str, dict] = {}
     for name, start in START.items():
         p = (prev.get("sleeves") or {}).get(name, {})
         cur = float(p.get("share", start))
         rec = recs.get(name, pd.Series(dtype=float))
-        st = stats(rec)
         last = (ran or {}).get(name)                       # HL_EDGE 95: when its scorer last ran and scored it; unknown is not stale
-        if last is not None and pd.isna(last):            # its scoring failed and only the record can say how old it is
-            last = rec.index.max() if len(rec) else None
-        stale = last is not None and (day - pd.Timestamp(last)) > pd.Timedelta(days=STALE_DAYS)
+        tight_lab, unreadable, rs, dates, future = admission_mode == "tight" and not start, "", [], pd.DatetimeIndex([]), False
+        if tight_lab:
+            # Wave 26-E: a sleeve only evidence admits is judged, in or out of the stack, on one reading of its record as stored (raw):
+            # the closed days, every value a finite number. Its statistics, its cut and its admission all come from that reading, and
+            # a record that cannot be read cuts it (Gemini review of PR #306: a corrupt record of an admitted sleeve tilted it up).
+            vals, dates, unreadable = _tight_window(raw.get(name, rec) if raw is not None else rec, day)
+            rs = _returns(vals) if not unreadable else []
+            if rs is None:
+                rs, dates, unreadable = [], pd.DatetimeIndex([]), NOT_A_RETURN
+            rec = pd.Series([float(r) for r in rs], index=dates, dtype=float)
+            stale, future, last = _scorer_age(last, rec, day)
+        st = stats(rec)
+        if not tight_lab:
+            if last is not None and pd.isna(last):        # its scoring failed and only the record can say how old it is
+                last = rec.index.max() if len(rec) else None
+            stale = last is not None and (day - pd.Timestamp(last)) > pd.Timedelta(days=STALE_DAYS)
         m = (marks or {}).get(name)
         mark_dd = stats(m)["dd"] if m is not None and len(m) and not st["days"] else None      # only where no day is stored; used below and nowhere else
+        if tight_lab:                                      # at the tight bar's 20 %, exact as the bar is: exactly 20 % passes and is not cut
+            deep = (bool(rs) and _exact(rs)[3]) or (mark_dd is not None and mark_dd > float(TIGHT_MAX_DD))
+        else:
+            deep = (st["days"] and st["dd"] >= CUT_DD) or (mark_dd is not None and mark_dd >= CUT_DD)
         cut_until = p.get("cut_until")
         why: str
         if cut_until and pd.Timestamp(cut_until) > day:
             share, why = 0.0, f"cut until {cut_until}"
-        elif verd.get(name) == "FAILED" or (st["days"] and st["dd"] >= CUT_DD) or (mark_dd is not None and mark_dd >= CUT_DD):
+        elif unreadable or verd.get(name) == "FAILED" or deep:
             share, cut_until = 0.0, str((day + pd.Timedelta(days=CUT_DAYS)).date())
-            why = ("cut: verdict FAILED" if verd.get(name) == "FAILED" else f"cut: {st['dd']:.1%} from its peak" if st["days"]
-                   else f"cut: {mark_dd:.1%} down with its open trades marked (provisional: no day stored yet)")
+            why = (f"cut: its record cannot be read ({unreadable})" if unreadable else "cut: verdict FAILED" if verd.get(name) == "FAILED"
+                   else f"cut: {st['dd']:.1%} from its peak" if st["days"] else f"cut: {mark_dd:.1%} down with its open trades marked (provisional: no day stored yet)")
         elif over.get(name) == "out":
             share, why, cut_until = 0.0, "switched out by the owner", None
         elif start == 0.0 and cur == 0.0 and over.get(name) != "in":
-            ok = (st["days"] >= MIN_DAYS and st.get("active", st["days"]) >= ADMIT_ACTIVE and st["sharpe"] >= ADMIT_SHARPE
-                  and st["total"] > 0 and st["dd"] < ADMIT_DD and not stale)                  # a stale record admits nothing (HL_EDGE 95)
+            if admission_mode == "tight":
+                ok, tight_why = ((False, "its scorer's last run is dated after the decision day, or cannot be read") if future
+                                 else tight_admission(rs, _span(dates), stale))
+            else:
+                ok = (st["days"] >= MIN_DAYS and st.get("active", st["days"]) >= ADMIT_ACTIVE and st["sharpe"] >= ADMIT_SHARPE
+                      and st["total"] > 0 and st["dd"] < ADMIT_DD and not stale)                  # a stale record admits nothing (HL_EDGE 95)
             if ok and confirm:
                 share, why = 0.0, "READY: earned admission, waiting for the owner (confirm mode)"
+            elif admission_mode == "tight":
+                share, why = (ADMIT_SHARE if ok else 0.0), ("admitted on its record (tight bar)" if ok else f"waiting (tight bar): {tight_why}")
             else:
                 share = ADMIT_SHARE if ok else 0.0
                 why = "admitted on its record" if ok else (f"waiting: {st['days']} days ({st.get('active', st['days'])} with a position, {ADMIT_ACTIVE} needed), "
@@ -301,7 +518,8 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
             if stale:                                             # HL_EDGE 95: no fresh evidence, so back towards the start and never up
                 step = DAY_STEP * base
                 share = cur + float(np.clip(base - cur, -step, 0.0))
-                why = f"stale: last scored {pd.Timestamp(last):%Y-%m-%d %H:%M}, over {STALE_DAYS} days ago; back towards its start, never up"
+                when = f"{pd.Timestamp(last):%Y-%m-%d %H:%M}" if last is not None else "at a time that cannot be read"
+                why = f"stale: last scored {when}, over {STALE_DAYS} days ago; back towards its start, never up"
             elif ml_mult is not None and name in ml_mult:          # the ML allocator, once its own record earned it (section 79)
                 goal = base * float(ml_mult[name])
                 step = DAY_STEP * base
@@ -439,23 +657,39 @@ def _sticky_cuts(out: dict, earlier: dict) -> None:
             out["sleeves"][k] = {**out["sleeves"][k], "share": 0.0, "cut_until": until, "why": v.get("why", "cut")}
 
 
-def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: Optional[Dict[str, Path]] = None) -> dict:
+def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: Optional[Dict[str, Path]] = None,
+             admission_mode: str = "legacy") -> dict:
+    """admission_mode: decide's. Today's decision is reused only when it was made under the same mode; otherwise made again from yesterday's.
+    When yesterday's was made under another mode, its admissions are not carried over (_readmit). In tight mode a sleeve that evidence
+    admits is read as stored too (record(raw=True)), and a record of one that cannot be read refuses it instead of failing the day."""
+    if admission_mode not in ADMISSION_MODES:
+        raise ValueError(f"admission_mode is one of {ADMISSION_MODES}, not {admission_mode!r}")
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     day = now.floor("D")
     p = Path(state) / "allocation.json"
     cur = _load(p)
-    recs = {n: record(path) for n, path in (records or RECORDS).items()}
+    paths = records or RECORDS
+    recs: Dict[str, pd.Series] = {}
+    for n, path in paths.items():
+        try:
+            recs[n] = record(path)
+        except (TypeError, ValueError):
+            if admission_mode == "legacy" or START.get(n, 1.0):
+                raise
+            recs[n] = pd.Series(dtype=float)
+    raw = {n: record(path, raw=True) for n, path in paths.items() if START.get(n, 1.0) == 0.0} if admission_mode == "tight" else None
     seen = _last_days(recs)
     earlier: dict = {}
     if cur.get("day") == str(day.date()):
-        if cur.get("inputs") is None or not _advanced(cur["inputs"], seen):
+        if cur.get("admission_mode", "legacy") == admission_mode and (cur.get("inputs") is None or not _advanced(cur["inputs"], seen)):
             return cur
         # A record scored a new day after today's decision (the scorers run through the day): decided again from yesterday's, so a
         # share still moves by one step or glide a day at most, and a cut made earlier today stands. It used to stand until midnight
         # on whatever the first call saw.
         prev = cur.get("prev") if cur.get("prev") is not None else {}
         earlier = cur
-        seen = {k: max([d for d in (cur["inputs"].get(k), seen.get(k)) if d], default=None) for k in sorted(set(cur["inputs"]) | set(seen))}
+        old = cur.get("inputs") or {}
+        seen = {k: max([d for d in (old.get(k), seen.get(k)) if d], default=None) for k in sorted(set(old) | set(seen))}
     else:
         prev = cur.get("prev") if cur.get("day") is None and cur.get("prev") is not None else cur      # a re-decision starts from yesterday's
     try:
@@ -465,12 +699,14 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
     except Exception as e:                                   # the ML allocator's fault never stops the day's decision
         sugg, ml_info, shadow, on, why = None, {"status": f"error: {type(e).__name__}"}, pd.Series(dtype=float), False, "error"
     kw = dict(day=day, recs=recs, verd=verdicts(), carry=record(CARRY_RECORD), turbo=record(TURBO_RECORD), ml_mult=sugg if on else None,
-              over=overrides(), confirm=mode() == "confirm", ran={n: scorer_ran(n, path) for n, path in (records or RECORDS).items()})
+              over=overrides(), confirm=mode() == "confirm", ran={n: scorer_ran(n, path) for n, path in (records or RECORDS).items()},
+              admission_mode=admission_mode, raw=raw)
+    base = prev if prev.get("admission_mode", "legacy") == admission_mode else _readmit(prev)
     # The day as the rule has always decided it. "unmarked" is that chain of days, kept apart while marks are in use, so removing the flag
     # returns to exactly where the rule would have stood had marks never been read. With no flag ever set this is prev itself, as before.
-    out = decide(prev.get("unmarked") or prev, **kw)
+    out = decide(base.get("unmarked") or base, **kw)
     if (Path(state) / MARK_CUTS.name).exists():
-        plain, out = out, decide(prev, marks={n: mark(MARKS / f"{n}.json", now) for n in START}, **kw)
+        plain, out = out, decide(base, marks={n: mark(MARKS / f"{n}.json", now) for n in START}, **kw)
         for k, v in out["sleeves"].items():         # the lower of the two, every day: a mark can take a share down and can never leave one higher
             lo = float(plain["sleeves"][k]["share"])
             if lo < float(v["share"]):
@@ -482,6 +718,8 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
             _sticky_cuts({**out["unmarked"], "day": out["day"]}, earlier["unmarked"])
     out["prev"] = {k: v for k, v in prev.items() if k != "prev"}
     out["mode"] = mode()
+    if admission_mode != "legacy":                 # the legacy decision's file is as it was
+        out["admission_mode"] = admission_mode
     out["changes"] = [{"sleeve": k, "from": float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])), "to": v["share"], "why": v["why"]}
                       for k, v in out["sleeves"].items() if abs(float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])) - v["share"]) > 1e-9]
     out["ml"] = {**ml_info, "suggested": sugg, "applied": bool(on and sugg), "switch": why,
@@ -570,7 +808,8 @@ def dyn_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     return out, notes
 
 
-def _last_equity(path: Path) -> Optional[float]:
+def _last_equity(path: Path, raw: bool = False):
+    """The journal's last equity, as float; raw: as the JSON holds it, nothing cast (the regime throttle refuses true, "NaN" and the like)."""
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -584,16 +823,22 @@ def _last_equity(path: Path) -> Optional[float]:
         except ValueError:
             continue
         if e is not None:
-            return float(e)
+            return e if raw else float(e)
     return None
 
 
-def throttle(state: Path = RUNNER_STATE, equity: Optional[float] = None) -> float:
+def throttle(state: Path = RUNNER_STATE, equity: Optional[float] = None, throttle_mode: str = "legacy",
+             regime: Optional[Mapping] = None) -> float:
     """Cluster 54: x max(0, 1 - drawdown / 25 %), the stack's drawdown from its peak.
     equity: the book's equity now, as the pass that asks has just read it (stack_exec.run). The peak in risk.json is updated by every
     hourly watch, while the journal's last equity is written only when a cycle runs, so the two could be up to a day apart: a book at a
-    new high read as 5 % down. Without equity, the journal's last line, as before."""
+    new high read as 5 % down. Without equity, the journal's last line, as before.
+    throttle_mode "regime" (opt-in, Wave 26-E; the default "legacy" is the above): _regime_throttle."""
+    if throttle_mode not in THROTTLE_MODES:
+        raise ValueError(f"throttle_mode is one of {THROTTLE_MODES}, not {throttle_mode!r}")
     r = _load(Path(state) / "risk.json")
+    if throttle_mode == "regime":
+        return _regime_throttle(r if isinstance(r, dict) else {}, Path(state), equity, regime)
     try:
         peak = float(r["peak"])
         if equity is not None and math.isfinite(float(equity)) and float(equity) > 0:
@@ -606,17 +851,47 @@ def throttle(state: Path = RUNNER_STATE, equity: Optional[float] = None) -> floa
     return max(0.0, 1 - dd / TURBO_DD)
 
 
+def _regime_throttle(r: dict, state: Path, equity, regime) -> float:
+    """throttle's regime mode: regime_throttle_scale on regime's "btc_above_ma200" and "box_stress_bp" and the drawdown from risk.json's
+    peak, exact in Decimal (75.075 on a peak of 100.1 is 25 % down, not a hair under). The equity is the first of these that is there:
+    the one passed in, the journal's last, risk.json's day_start; whichever it is, it is used as it is and never replaced by the next
+    (Codex and Gemini reviews of PR #306: a journal equity of 0 or a day_start of 0 or "NaN" fell through to the peak and read as calm).
+    Not a finite number above zero (true, "NaN", 0, -1), none of the three, or no readable peak: 0. Above the stored peak: no drawdown."""
+    peak = _dec(r.get("peak"))
+    if equity is not None:
+        eq = _dec(equity)
+    else:
+        try:
+            j = _last_equity(state / "journal.jsonl", raw=True)
+        except (TypeError, ValueError, AttributeError):          # a journal line it cannot read
+            return 0.0
+        eq = _dec(j) if j is not None else _dec(r.get("day_start"))
+    if peak is None or peak <= 0 or eq is None or eq <= 0:
+        return 0.0
+    try:
+        with localcontext(_EXACT):
+            if peak - eq >= peak * Decimal(str(TURBO_DD)):
+                return 0.0
+            dd = max(Decimal(0), (peak - eq) / peak)
+    except ArithmeticError:
+        return 0.0
+    g = regime if isinstance(regime, Mapping) else {}
+    return float(regime_throttle_scale(g.get("btc_above_ma200"), g.get("box_stress_bp"), dd))
+
+
 def _same_book(a: Path, b: Optional[Path]) -> bool:
     return b is None or os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE, equity: Optional[float] = None, book: Optional[Path] = None) -> Tuple[float, str]:
+def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE, equity: Optional[float] = None, book: Optional[Path] = None,
+                throttle_mode: str = "legacy", regime: Optional[Mapping] = None) -> Tuple[float, str]:
     """equity, book: the asking pass's equity now and its folder (stack_exec.run). The equity is used against state's peak only when it
-    was read for that same book; the testnet copy follows its paper runner's throttle as before."""
+    was read for that same book; the testnet copy follows its paper runner's throttle as before. throttle_mode, regime: throttle's."""
     alloc = allocate(now)
     m = float(alloc["carry"]["mult"])
-    t = throttle(state, equity if _same_book(Path(state), book) else None)
-    return m * t, f"carry at {m:.2f}x" + (f", throttled to {m * t:.2f}x by the drawdown" if t < 1 else "")
+    t = throttle(state, equity if _same_book(Path(state), book) else None, throttle_mode, regime)
+    by = "the regime throttle" if throttle_mode == "regime" else "the drawdown"
+    return m * t, f"carry at {m:.2f}x" + (f", throttled to {m * t:.2f}x by {by}" if t < 1 else "")
 
 
 # ------------------------------------------------------------------------------------------------ stack_combo (section 80): half fixed, half dynamic
@@ -645,9 +920,10 @@ def combo_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     return _extras_at(now, combo_shares(allocate(now))[0])
 
 
-def combo_carry(now: pd.Timestamp, state: Path = COMBO_STATE, equity: Optional[float] = None, book: Optional[Path] = None) -> Tuple[float, str]:
+def combo_carry(now: pd.Timestamp, state: Path = COMBO_STATE, equity: Optional[float] = None, book: Optional[Path] = None,
+                throttle_mode: str = "legacy", regime: Optional[Mapping] = None) -> Tuple[float, str]:
     m = combo_shares(allocate(now))[1]
-    t = throttle(state, equity if _same_book(Path(state), book) else None)
+    t = throttle(state, equity if _same_book(Path(state), book) else None, throttle_mode, regime)
     return m * t, f"carry at {m:.2f}x (half fixed 1x, half governed)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
 
 

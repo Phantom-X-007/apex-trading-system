@@ -44,6 +44,7 @@ import os
 import secrets
 import socket
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -170,6 +171,42 @@ def leg_loss_of(cfg: Mapping) -> float:
     if isinstance(raw, bool) or not (math.isfinite(v) and LEG_LOSS_MIN <= v <= LEG_LOSS_MAX):
         raise ValueError(f"exch_stop_leg_loss {raw!r} is outside {LEG_LOSS_MIN:.1%} to {LEG_LOSS_MAX:.0%}")
     return v
+
+
+# Stops by volatility (Wave 26-E, opt-in; the owner's switch after holdout verification): with "exch_stop_mode": "atr4x" each leg's distance
+# is ATR_MULT x its causal ATR(20) as a share of the close (sync's atr_pcts, given by the caller), inside [PCT_MIN, PCT_MAX]: the study's
+# WIDER_ATR_STOP_4X_REGIME_THROTTLE (apex/stop_throttle_study.py, docs/pending/stop_throttle_regime_study.md). A missing, NaN, Inf or
+# non-positive ATR never leaves a leg without a stop: it gets the floor, PCT_MIN, the nearest distance allowed. Any other value of the key
+# is the flat distance, as before. With stops by weight on as well, each leg takes the nearer of the two (the flat distance when no
+# equity was read). In this mode a resting stop farther from the price than today's distance is always replaced (sync).
+ATR_MULT = Decimal("4")
+STOP_MODES = ("legacy", "atr4x")
+
+
+def atr_mode_on(cfg) -> bool:
+    """Only the exact string "atr4x", as switched_on takes only true."""
+    return isinstance(cfg, dict) and cfg.get("exch_stop_mode") == "atr4x"
+
+
+def compute_atr_stop_pct(atr_pct, mult: Decimal = ATR_MULT, min_pct: Decimal = Decimal(str(PCT_MIN)),
+                         max_pct: Decimal = Decimal(str(PCT_MAX))) -> Decimal:
+    """mult x atr_pct inside [min_pct, max_pct], exact in Decimal; min_pct (the floor) when atr_pct is not a finite number above zero.
+    Bounds outside [PCT_MIN, PCT_MAX] are refused: nearer than 10 % breaks the hedge on a normal move, as for exch_stop_pct."""
+    for name, v in (("mult", mult), ("min_pct", min_pct), ("max_pct", max_pct)):
+        if not isinstance(v, Decimal) or not v.is_finite() or v <= 0:
+            raise ValueError(f"{name} {v!r} is not a finite Decimal above zero")
+    if not Decimal(str(PCT_MIN)) <= min_pct <= max_pct <= Decimal(str(PCT_MAX)):
+        raise ValueError(f"stop bounds {min_pct} to {max_pct} are outside {PCT_MIN:.0%} to {PCT_MAX:.0%}")
+    try:
+        a = (atr_pct if isinstance(atr_pct, Decimal) else Decimal(str(atr_pct))
+             if isinstance(atr_pct, (int, float, str)) and not isinstance(atr_pct, bool) else None)
+        if a is None or not a.is_finite() or a <= 0:
+            return min_pct
+        if a >= max_pct / mult:                      # before multiplying: an ATR of 1e1000000 is the cap, not decimal.Overflow (Codex, PR #306)
+            return max_pct
+        return max(min_pct, min(max_pct, mult * a))
+    except ArithmeticError:                          # never raises, never drops a stop
+        return min_pct
 
 
 def weighted_pcts(positions: Mapping[str, float], mids: Mapping[str, float], equity: float, pct: float,
@@ -356,10 +393,12 @@ def _rounded(ex, coin: str, q: float, mid: float, pct: float) -> Optional[Stop]:
 
 
 def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: Mapping, *, guard: Optional[Callable] = None,
-         state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, equity: Optional[float] = None) -> dict:
+         state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, equity: Optional[float] = None,
+         atr_pcts: Optional[Mapping[str, object]] = None) -> dict:
     """Bring the stops resting on the exchange into line with the positions held. Call it after a pass, with the account's real positions.
 
     venue: anything with .ex, a ccxt hyperliquid object (create_order, cancel_orders, fetch_open_orders, the precision helpers).
+    atr_pcts: each market's causal ATR(20) / close, read only with "exch_stop_mode": "atr4x" (compute_atr_stop_pct).
     cfg: exch_stops (bool, default off) and exch_stop_pct. guard: the venue's own check, called before every order and cancel
     (the mainnet loop: mainnet URL, armed, no HALT; the testnet copy: testnet URL). state: where the record is kept.
     Off, and nothing recorded as resting: returns at once, nothing read, nothing sent. Off with stops recorded: they are cancelled.
@@ -390,6 +429,16 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
                 out["by_weight"] = {"leg_loss": leg_loss_of(cfg), "pcts": {c: round(v, 4) for c, v in sorted(pcts.items())}}
             else:                                      # no equity read: the flat distance, said so
                 out["notes"].append("stops by weight are on but no equity was given: the flat distance is used this pass")
+        if on and atr_mode_on(cfg):                    # opt-in: never no stop. With stops by weight on, the nearer of the two, and with
+            src = atr_pcts if isinstance(atr_pcts, Mapping) else {}          # no equity never wider than the flat distance it reports (Codex, PR #306)
+            atr = {c: compute_atr_stop_pct(src.get(c)) for c, q in positions.items() if q}
+            capped = by_weight_on(cfg)
+            pcts = {c: min(float(a), pcts.get(c, pct)) if capped else float(a) for c, a in atr.items()}
+            out["atr"] = {"mult": str(ATR_MULT), "pcts": {c: str(a) for c, a in sorted(atr.items())}}
+            if not src:
+                out["notes"].append(f"stops by ATR are on but no ATR was given: every leg gets the floor, {PCT_MIN:.0%}")
+        elif on and cfg.get("exch_stop_mode", "legacy") != "legacy":
+            out["notes"].append(f"exch_stop_mode {cfg.get('exch_stop_mode')!r} is not one of {STOP_MODES}: the flat distance is used")
     except ValueError as e:                            # a config nobody should trade on: what rests stays, nothing new is placed
         out["error"] = f"{e}: no stop placed or changed"
         return done()
@@ -431,8 +480,11 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
         if w is None:
             out["notes"].append(f"{coin}: no price or a size that rounds to zero; what rests is left as it is")
             continue
-        trail = on and trail_on(cfg)
-        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), cp, trail) and not is_legacy_stop(r["cloid"])]     # a legacy stop is replaced, then cancelled
+        trail, atr_on = on and trail_on(cfg), on and atr_mode_on(cfg)
+        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), cp, trail) and not is_legacy_stop(r["cloid"])     # a legacy stop is replaced, then cancelled
+                and not (atr_on and tighter(w.side, float(r["trigger"]), w.trigger) != float(r["trigger"]))]
+        # ATR mode (Codex, PR #306): a resting stop farther from the price than today's distance is never kept; the reanchor tolerance spares
+        # only one that is nearer. The distance itself moves with the ATR and its fallback, so a looser stop may not stand inside the quarter.
         if good:
             out["kept"].append(coin)
             rej.pop(coin, None)
