@@ -26,6 +26,7 @@ import {
 } from "./rpc_race_monitor.mjs";
 
 export const ADVISORY_SCHEMA = "apex.pga_gas_optimizer.fee_advisory.v1";
+export const PGA_SHADOW_READINESS_SCHEMA = "apex.pga_gas_optimizer.shadow_readiness.v1";
 export const PGA_LIVE_CAPABLE = false;
 export const SAMPLE_NOW_MS = 1_795_737_600_000; // 2026-11-27T00:00:00Z (same fixed clock as the Python spec)
 
@@ -456,7 +457,7 @@ export function haltedResult({ mode, nowMs, ttlMs, haltFile }) {
 }
 
 /** One full cycle for every chain. Returns { advisory, events, exitCode, anyAdvice }. */
-export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, fsImpl = fs, rounds = 1 }) {
+export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, fsImpl = fs, rounds = 1, telemetryGuard = null }) {
   const halt = haltFilePresent(cfg.haltFiles, fsImpl);
   if (halt !== null) return haltedResult({ mode, nowMs: nowMsFn(), ttlMs, haltFile: halt });
   const outcomes = outcomesFile ? loadOutcomes(outcomesFile, fsImpl) : { ok: true, chains: {} };
@@ -466,6 +467,7 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
       const { chain, monitor, clients } = cc;
       if (!monitor) return { chainId: chain.chainId, name: chain.name, status: "NO_ADVICE", error: "NO_RPC_ENDPOINTS", rpcRanking: [], rejectedEndpoints: cc.rejected.map((r) => ({ ...r })) };
       let round;
+      const roundStartNs = telemetryGuard ? process.hrtime.bigint() : null;
       try {
         for (let r = 0; r < rounds; r++) {
           if (mode === "sample") ctx.state.round = r;
@@ -475,9 +477,27 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
         if (err instanceof HaltError) throw err;
         return { chainId: chain.chainId, name: chain.name, status: "NO_ADVICE", error: `POLL_FAILED: ${redactUrl(err && err.message).slice(0, 120)}`, rpcRanking: [] };
       }
+      const roundEndNs = telemetryGuard ? process.hrtime.bigint() : null;
       const nowMs = nowMsFn();
       const observedMs = mode === "sample" ? nowMs - 120 : nowMs;
       const adv = buildChainAdvisory({ chain, cfg, monitor, round, nowMs, observedMs, outcomes });
+      if (telemetryGuard && typeof telemetryGuard.recordRaceRound === "function" && roundStartNs !== null) {
+        const snap = monitor.snapshot();
+        const bestId = adv.bestRpc?.id ?? null;
+        telemetryGuard.recordRaceRound({
+          chainId: chain.chainId,
+          roundStartNs,
+          roundEndNs,
+          results: snap.map((row) => ({
+            endpointId: row.id,
+            ok: row.healthy && round.blocks.has(row.id),
+            rttUs: row.ewmaRttUs ?? 0,
+            blockNumber: round.blocks.get(row.id)?.number ?? null,
+            lagBlocks: row.lagBlocks,
+            headWin: bestId !== null && row.id === bestId,
+          })),
+        });
+      }
       if (cc.rejected.length) adv.rejectedEndpoints = cc.rejected.map((r) => ({ ...r }));
       for (const [id, msg] of round.errors) events.push({ type: "RPC_ERROR", chainId: chain.chainId, endpoint: id, error: msg });
       return adv;
@@ -497,6 +517,443 @@ export async function runCycle({ ctx, cfg, mode, nowMsFn, ttlMs, outcomesFile, f
       : { status: "NO_ADVICE", error: c.error }])),
   });
   return { advisory, events, exitCode: anyAdvice ? 0 : 1, anyAdvice };
+}
+
+// --------------------------------------------------------------------------- Wave 27 PR 12: PGA Race Telemetry Guard
+//
+// Wires `stripSensitiveWorkerEnv`, monotonic `process.hrtime.bigint()` multi-RPC head-race latency breakdown
+// (p50/p95/p99), and a deterministic SHA-256 sealed shadow readiness summary (zero RPC URLs/keys leaked).
+// Accepts optional `engine` (from `deploy/multichain_route_cache_engine.mjs`) or runs 100% standalone with
+// exact-parity built-ins so pga_gas_optimizer preserves hermetic package isolation.
+
+const PGA_SENSITIVE_ENV_RE = /(PRIVATE|SECRET|AUTH|API_KEY|RPC_URL|WALLET|JITO_AUTH|NODE_OPTIONS)/i;
+const PGA_EXTRA_SENSITIVE_ENV_RE = /(TOKEN|PASSWORD|PASSPHRASE|MNEMONIC|SEED_PHRASE|KEYPAIR|CREDENTIAL)/i;
+const PGA_SAFE_ENDPOINT_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const PGA_LEAK_AUDIT_RULES = Object.freeze([
+  ["RAW_URL", /\b(?:https?|wss?|grpcs?|postgres(?:ql)?|redis|mongodb|ftp|socks5?):\/\//i],
+  ["PEM_KEY", /-----BEGIN [A-Z0-9 ]*KEY-----/i],
+  ["HEX64_SECRET", /\b0x[0-9a-fA-F]{64}\b/],
+  ["SK_TOKEN", /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/],
+  ["GITHUB_TOKEN", /\bgh[pousr]_[A-Za-z0-9]{20,}\b/],
+  ["AWS_KEY", /\bAKIA[0-9A-Z]{16}\b/],
+  ["BEARER_OR_BASIC", /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/i],
+  ["RAW_HOST_PATH", /(?:[A-Za-z]:\\{1,2}Users\\{1,2}|[A-Za-z]:\/Users\/|\/Users\/[^/\s]+\/|\/home\/[^/\s]+\/)/],
+]);
+
+function pgaStripSensitiveWorkerEnv(env = process.env, { extraPatterns = [] } = {}) {
+  if (env == null || typeof env !== "object") throw new TypeError("env must be an object");
+  const safeExtras = (Array.isArray(extraPatterns) ? extraPatterns : []).map((p) => {
+    if (!(p instanceof RegExp)) throw new TypeError("extraPatterns must contain RegExp instances");
+    return new RegExp(p.source, p.flags.replace(/[gy]/g, ""));
+  });
+  const out = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== "string") continue;
+    if (PGA_SENSITIVE_ENV_RE.test(key) || PGA_EXTRA_SENSITIVE_ENV_RE.test(key)) continue;
+    if (safeExtras.some((re) => re.test(key))) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function pgaComputeMonotonicLatencyBreakdown(obs) {
+  if (!obs || typeof obs !== "object") return { ok: false, reason: "OBSERVATION_MISSING" };
+  const fields = ["latestLocalEventNs", "calcStartNs", "calcEndNs", "decisionNs", "snapshotInsertedNs"];
+  for (const f of fields) {
+    if (typeof obs[f] !== "bigint" || obs[f] < 0n) return { ok: false, reason: `INVALID_${f}` };
+  }
+  if (
+    obs.latestLocalEventNs > obs.calcStartNs ||
+    obs.calcStartNs > obs.calcEndNs ||
+    obs.calcEndNs > obs.decisionNs ||
+    obs.snapshotInsertedNs > obs.decisionNs
+  ) {
+    return { ok: false, reason: "NON_MONOTONIC_ORDER" };
+  }
+  const queueWaitNs = obs.calcStartNs - obs.latestLocalEventNs;
+  const calcNs = obs.calcEndNs - obs.calcStartNs;
+  const decisionLatencyNs = obs.decisionNs - obs.latestLocalEventNs;
+  const latestSnapshotAgeNs = obs.decisionNs - obs.snapshotInsertedNs;
+  const hasWall =
+    typeof obs.providerCreatedAtWallMs === "number" &&
+    Number.isFinite(obs.providerCreatedAtWallMs) &&
+    typeof obs.localReceiptWallMs === "number" &&
+    Number.isFinite(obs.localReceiptWallMs);
+  return {
+    ok: true,
+    clock: "MONOTONIC_HRTIME_BIGINT",
+    queueWaitNs,
+    calcNs,
+    decisionLatencyNs,
+    latestSnapshotAgeNs,
+    queueWaitUs: queueWaitNs / 1_000n,
+    calcUs: calcNs / 1_000n,
+    decisionLatencyUs: decisionLatencyNs / 1_000n,
+    latestSnapshotAgeUs: latestSnapshotAgeNs / 1_000n,
+    uncalibratedProviderDelivery: hasWall
+      ? { calibrated: false, usedForGate: false, providerDeliveryEstimateMs: obs.localReceiptWallMs - obs.providerCreatedAtWallMs }
+      : null,
+  };
+}
+
+function sanitizeOpaqueEndpointId(rawId) {
+  const s = String(rawId ?? "").trim();
+  const hasSecretOrUrl = PGA_LEAK_AUDIT_RULES.some(([, re]) => re.test(s));
+  if (s && PGA_SAFE_ENDPOINT_ID_RE.test(s) && !hasSecretOrUrl && !s.includes("://")) {
+    return s;
+  }
+  const digest = crypto.createHash("sha256").update(s || "unknown-endpoint").digest("hex").slice(0, 10);
+  return `ep_${digest}`;
+}
+
+function summarizeNsPercentiles(valuesNs) {
+  const count = valuesNs.length;
+  if (count === 0) {
+    return { count: 0, minUs: null, p50Us: null, p95Us: null, p99Us: null, maxUs: null, p50Ms: null, p95Ms: null, p99Ms: null };
+  }
+  const sorted = [...valuesNs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const atPct = (p) => {
+    const idx = Math.min(count - 1, Math.max(0, Math.ceil((p / 100) * count) - 1));
+    return sorted[idx];
+  };
+  const toUs = (ns) => Number(ns / 1_000n);
+  const toMs = (ns) => Number(ns / 1_000n) / 1_000;
+  const p50 = atPct(50);
+  const p95 = atPct(95);
+  const p99 = atPct(99);
+  return {
+    count,
+    minUs: toUs(sorted[0]),
+    p50Us: toUs(p50),
+    p95Us: toUs(p95),
+    p99Us: toUs(p99),
+    maxUs: toUs(sorted[count - 1]),
+    p50Ms: toMs(p50),
+    p95Ms: toMs(p95),
+    p99Ms: toMs(p99),
+  };
+}
+
+function assertZeroLeakPayload(serialized) {
+  for (const [rule, re] of PGA_LEAK_AUDIT_RULES) {
+    if (re.test(serialized)) {
+      throw new ConfigError(`SHADOW_SUMMARY_LEAK_BLOCKED: ${rule}`);
+    }
+  }
+}
+
+export function verifyShadowReadinessSummary(summary) {
+  return verifyAdvisory(summary);
+}
+
+/**
+ * Creates a strictly disarmed (`PGA_LIVE_ARMED=0`) multi-RPC head-race telemetry guard wiring:
+ *   - `stripSensitiveWorkerEnv` (strips all RPC URLs, API keys, secrets, and `NODE_OPTIONS`),
+ *   - monotonic `process.hrtime.bigint()` multi-RPC head-race latency breakdown (`p50`/`p95`/`p99`)
+ *     with strict quarantine of uncalibrated wall-clock provider timestamps, and
+ *   - a deterministic, SHA-256 sealed shadow readiness summary audited fail-closed for zero URL/key leaks.
+ */
+export function createPgaRaceTelemetryGuard({
+  env = process.env,
+  engine = null,
+  stripEnv = null,
+  computeLatency = null,
+  clockNs = null,
+  maxSamples = 4_096,
+  slaP95Ms = 250,
+  minRaceSamples = 1,
+  maxErrorRateBps = 2_000,
+  maxStaleLagBlocks = 2,
+} = {}) {
+  assertDisarmed(env);
+  if (!Number.isSafeInteger(maxSamples) || maxSamples < 1) throw new ConfigError("maxSamples must be a positive safe integer");
+  if (typeof slaP95Ms !== "number" || !Number.isFinite(slaP95Ms) || slaP95Ms <= 0) throw new ConfigError("slaP95Ms must be positive");
+  if (!Number.isSafeInteger(minRaceSamples) || minRaceSamples < 1) throw new ConfigError("minRaceSamples must be >= 1");
+  if (!Number.isSafeInteger(maxErrorRateBps) || maxErrorRateBps < 0 || maxErrorRateBps > 10_000) throw new ConfigError("maxErrorRateBps must be in 0..10000");
+  if (!Number.isSafeInteger(maxStaleLagBlocks) || maxStaleLagBlocks < 1) throw new ConfigError("maxStaleLagBlocks must be >= 1");
+
+  const activeStripEnv = stripEnv ?? engine?.stripSensitiveWorkerEnv ?? pgaStripSensitiveWorkerEnv;
+  const activeComputeLatency = computeLatency ?? engine?.computeMonotonicLatencyBreakdown ?? pgaComputeMonotonicLatencyBreakdown;
+  const activeClockNs = clockNs ?? engine?.readMonotonicNs ?? (() => process.hrtime.bigint());
+  if (typeof activeClockNs !== "function") throw new ConfigError("clockNs must be a function returning BigInt nanoseconds");
+
+  const allSamples = []; // bounded array of { chainId, endpointId, ok, lagBlocks, headWin, breakdown }
+  const chainStats = new Map(); // chainId (number) -> { samples, okSamples, errorSamples, staleSamples, headWins, decisionNs: [], endpoints: Map }
+  let totalSamples = 0;
+  let okSamples = 0;
+  let errorSamples = 0;
+  let staleSamples = 0;
+  let headWins = 0;
+  let nonMonotonicRejected = 0;
+  let uncalibratedWallSamplesQuarantined = 0;
+
+  function ensureChainBucket(chainId) {
+    const cid = Number(chainId);
+    if (!Number.isSafeInteger(cid) || cid < 1) throw new ConfigError(`invalid chainId: ${redactUrl(String(chainId)).slice(0, 24)}`);
+    let bucket = chainStats.get(cid);
+    if (!bucket) {
+      bucket = {
+        chainId: cid,
+        samples: 0,
+        okSamples: 0,
+        errorSamples: 0,
+        staleSamples: 0,
+        headWins: 0,
+        decisionNs: [],
+        endpoints: new Map(),
+      };
+      chainStats.set(cid, bucket);
+    }
+    return bucket;
+  }
+
+  function ensureEndpointBucket(chainBucket, safeEndpointId) {
+    let ep = chainBucket.endpoints.get(safeEndpointId);
+    if (!ep) {
+      ep = {
+        endpointId: safeEndpointId,
+        samples: 0,
+        okSamples: 0,
+        errorSamples: 0,
+        staleSamples: 0,
+        headWins: 0,
+        decisionNs: [],
+      };
+      chainBucket.endpoints.set(safeEndpointId, ep);
+    }
+    return ep;
+  }
+
+  function pushBounded(arr, val) {
+    arr.push(val);
+    if (arr.length > maxSamples) arr.splice(0, arr.length - maxSamples);
+  }
+
+  function recordRaceSample({
+    chainId,
+    endpointId,
+    ok = true,
+    lagBlocks = 0,
+    headWin = false,
+    latestLocalEventNs,
+    calcStartNs,
+    calcEndNs,
+    decisionNs,
+    snapshotInsertedNs,
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const breakdown = activeComputeLatency({
+      latestLocalEventNs,
+      calcStartNs,
+      calcEndNs,
+      decisionNs,
+      snapshotInsertedNs,
+      providerCreatedAtWallMs,
+      localReceiptWallMs,
+    });
+    if (!breakdown || breakdown.ok !== true) {
+      nonMonotonicRejected += 1;
+      return { ok: false, reason: breakdown?.reason ?? "INVALID_MONOTONIC_SAMPLE", breakdown };
+    }
+
+    const bucket = ensureChainBucket(chainId);
+    const safeEpId = sanitizeOpaqueEndpointId(endpointId);
+    const ep = ensureEndpointBucket(bucket, safeEpId);
+    const safeLag = Number.isSafeInteger(lagBlocks) && lagBlocks >= 0 ? lagBlocks : 0;
+    const isStale = safeLag >= maxStaleLagBlocks;
+    const isOk = ok === true;
+    const isWin = isOk && headWin === true;
+
+    totalSamples += 1;
+    bucket.samples += 1;
+    ep.samples += 1;
+
+    if (isOk) {
+      okSamples += 1;
+      bucket.okSamples += 1;
+      ep.okSamples += 1;
+    } else {
+      errorSamples += 1;
+      bucket.errorSamples += 1;
+      ep.errorSamples += 1;
+    }
+    if (isStale) {
+      staleSamples += 1;
+      bucket.staleSamples += 1;
+      ep.staleSamples += 1;
+    }
+    if (isWin) {
+      headWins += 1;
+      bucket.headWins += 1;
+      ep.headWins += 1;
+    }
+    if (breakdown.uncalibratedProviderDelivery !== null) {
+      uncalibratedWallSamplesQuarantined += 1;
+    }
+
+    pushBounded(allSamples, { chainId: bucket.chainId, endpointId: safeEpId, ok: isOk, lagBlocks: safeLag, headWin: isWin, breakdown });
+    pushBounded(bucket.decisionNs, breakdown.decisionLatencyNs);
+    pushBounded(ep.decisionNs, breakdown.decisionLatencyNs);
+
+    return { ok: true, chainId: bucket.chainId, endpointId: safeEpId, breakdown };
+  }
+
+  function recordRaceRound({
+    chainId,
+    roundStartNs = null,
+    roundEndNs = null,
+    results = [],
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const startNs = roundStartNs !== null ? roundStartNs : activeClockNs();
+    if (typeof startNs !== "bigint" || startNs < 0n) {
+      nonMonotonicRejected += 1;
+      return { ok: false, reason: "INVALID_roundStartNs", recorded: 0, rejected: results.length };
+    }
+    if (roundEndNs !== null && (typeof roundEndNs !== "bigint" || roundEndNs < startNs)) {
+      nonMonotonicRejected += 1;
+      return { ok: false, reason: "NON_MONOTONIC_ROUND_END", recorded: 0, rejected: results.length };
+    }
+    let recorded = 0;
+    let rejected = 0;
+    const entries = [];
+    for (const r of results) {
+      let rttNs;
+      if (typeof r?.rttNs === "bigint") rttNs = r.rttNs;
+      else if (typeof r?.rttUs === "number" && Number.isSafeInteger(r.rttUs)) rttNs = BigInt(r.rttUs) * 1_000n;
+      else if (typeof r?.rttUs === "bigint") rttNs = r.rttUs * 1_000n;
+      else rttNs = 0n;
+
+      const calcEndNs = startNs + rttNs;
+      const decisionNs = roundEndNs !== null ? (roundEndNs >= calcEndNs ? roundEndNs : calcEndNs) : calcEndNs;
+      const res = recordRaceSample({
+        chainId,
+        endpointId: r?.endpointId ?? r?.id ?? "ep",
+        ok: r?.ok !== false,
+        lagBlocks: r?.lagBlocks ?? 0,
+        headWin: r?.headWin === true,
+        latestLocalEventNs: startNs,
+        calcStartNs: startNs,
+        calcEndNs,
+        decisionNs,
+        snapshotInsertedNs: calcEndNs,
+        providerCreatedAtWallMs,
+        localReceiptWallMs,
+      });
+      if (res.ok) recorded += 1;
+      else rejected += 1;
+      entries.push(res);
+    }
+    return { ok: rejected === 0, recorded, rejected, entries };
+  }
+
+  function sanitizeWorkerEnv(rawEnv = env, opts = {}) {
+    return activeStripEnv(rawEnv, opts);
+  }
+
+  function buildShadowReadinessSummary({ halted = false } = {}) {
+    const decisionSummary = summarizeNsPercentiles(allSamples.map((s) => s.breakdown.decisionLatencyNs));
+    const queueWaitSummary = summarizeNsPercentiles(allSamples.map((s) => s.breakdown.queueWaitNs));
+    const calcSummary = summarizeNsPercentiles(allSamples.map((s) => s.breakdown.calcNs));
+    const snapshotAgeSummary = summarizeNsPercentiles(allSamples.map((s) => s.breakdown.latestSnapshotAgeNs));
+    const errorRateBps = totalSamples === 0 ? 0 : Math.floor((errorSamples * 10_000) / totalSamples);
+
+    const blockers = [];
+    if (halted === true) blockers.push("HALTED");
+    if (okSamples < minRaceSamples) blockers.push("INSUFFICIENT_RACE_SAMPLES");
+    if (nonMonotonicRejected > 0) blockers.push("NON_MONOTONIC_CLOCK_SAMPLES");
+    if (totalSamples > 0 && errorRateBps > maxErrorRateBps) blockers.push("ERROR_RATE_EXCEEDS_CAP");
+    if (decisionSummary.p95Ms !== null && decisionSummary.p95Ms > slaP95Ms) blockers.push("P95_LATENCY_EXCEEDS_SLA");
+    blockers.sort();
+
+    const chains = [...chainStats.values()]
+      .sort((a, b) => a.chainId - b.chainId)
+      .map((cb) => ({
+        chainId: cb.chainId,
+        samples: cb.samples,
+        okSamples: cb.okSamples,
+        errorSamples: cb.errorSamples,
+        staleSamples: cb.staleSamples,
+        headWins: cb.headWins,
+        decisionLatency: summarizeNsPercentiles(cb.decisionNs),
+        endpoints: [...cb.endpoints.values()]
+          .sort((a, b) => (a.endpointId < b.endpointId ? -1 : a.endpointId > b.endpointId ? 1 : 0))
+          .map((ep) => ({
+            endpointId: ep.endpointId,
+            samples: ep.samples,
+            okSamples: ep.okSamples,
+            errorSamples: ep.errorSamples,
+            staleSamples: ep.staleSamples,
+            headWins: ep.headWins,
+            decisionLatency: summarizeNsPercentiles(ep.decisionNs),
+          })),
+      }));
+
+    const body = {
+      schema: PGA_SHADOW_READINESS_SCHEMA,
+      mode: "SHADOW_ADVISORY_ONLY",
+      armed: false,
+      liveOrderCapable: false,
+      liveBroadcastCapable: PGA_LIVE_CAPABLE,
+      clock: "MONOTONIC_HRTIME_BIGINT",
+      engineMode: engine ? "injected_multichain_engine" : "standalone_parity",
+      halted: halted === true,
+      verdict: blockers.length === 0 ? "READY" : "NOT_READY",
+      blockers,
+      sla: {
+        maxP95Ms: slaP95Ms,
+        minRaceSamples,
+        maxErrorRateBps,
+        maxStaleLagBlocks,
+      },
+      totals: {
+        totalSamples,
+        okSamples,
+        errorSamples,
+        errorRateBps,
+        staleSamples,
+        headWins,
+        nonMonotonicRejected,
+        uncalibratedWallSamplesQuarantined,
+      },
+      latency: {
+        decision: decisionSummary,
+        queueWait: queueWaitSummary,
+        calc: calcSummary,
+        snapshotAge: snapshotAgeSummary,
+      },
+      chains,
+    };
+
+    const sealed = sealAdvisory(body);
+    assertZeroLeakPayload(canonicalJson(sealed));
+    return sealed;
+  }
+
+  return Object.freeze({
+    engineMode: engine ? "injected_multichain_engine" : "standalone_parity",
+    sanitizeWorkerEnv,
+    sanitizeEndpointId: sanitizeOpaqueEndpointId,
+    recordRaceSample,
+    recordRaceRound,
+    buildShadowReadinessSummary,
+    stats: () => ({
+      dryRunOnly: true,
+      armed: false,
+      liveBroadcastCapable: PGA_LIVE_CAPABLE,
+      engineMode: engine ? "injected_multichain_engine" : "standalone_parity",
+      totalSamples,
+      okSamples,
+      errorSamples,
+      staleSamples,
+      headWins,
+      nonMonotonicRejected,
+      uncalibratedWallSamplesQuarantined,
+      trackedChains: chainStats.size,
+    }),
+  });
 }
 
 function writeOutputs({ outDir, mode, advisory, events, cfg, fsImpl }) {

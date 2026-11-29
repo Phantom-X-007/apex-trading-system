@@ -11,6 +11,7 @@
  *
  * STRICTLY DISARMED: `ORACLE_REBASE_LIVE_ARMED=0` enforced; any value !== "0" exits non-zero (exit 2).
  */
+import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -35,6 +36,18 @@ import {
 import { oracleLagConfigFromEnv, scanOracleLag } from "./oracle_lag_watcher.mjs";
 import { rebaseArbConfigFromEnv, scanRebaseArb } from "./rebase_arb_scanner.mjs";
 import { pendleArbConfigFromEnv, scanPendleArb } from "./pendle_arb_scanner.mjs";
+import {
+  DETERMINISTIC_FAILURE_CACHE_MAX_ENTRIES,
+  DeterministicFailureCache,
+  EXACT_HOP_QUOTE_CACHE_MAX_ENTRIES,
+  ExactHopQuoteCache,
+  RouteDependencyIndex,
+  canonicalDependencyContentDigest,
+  computeMonotonicLatencyBreakdown,
+  hasRelevantDependencyUpdate,
+  readMonotonicNs,
+  stripSensitiveWorkerEnv,
+} from "../deploy/multichain_route_cache_engine.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REALERT_EVERY_CYCLES = 30;
@@ -131,8 +144,9 @@ function alertKey(plan) {
 
 /** Execute one cycle and atomically write `keeper_status.json` + rotated `events.jsonl`. */
 export async function runCycle(ctx) {
-  const { cfg, now, cycle, sample, breaker, rpcFor, fetchImpl, lastAlerts, rateHistory, say } = ctx;
+  const { cfg, now, cycle, sample, breaker, rpcFor, fetchImpl, lastAlerts, rateHistory, say, accelerator = null } = ctx;
   const nowMs = now();
+  const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
   const halt = checkHalt(cfg.stateDir);
   const brk = breaker.status();
   const statusFile = path.join(cfg.stateDir, "keeper_status.json");
@@ -213,10 +227,428 @@ export async function runCycle(ctx) {
     }
   }
 
-  const doc = { ...base, halted: false, haltReason: null, breaker: brk, scanners, alerts };
+  let acceleratorTelemetry = null;
+  if (accelerator && typeof accelerator.recordCycleLatency === "function" && cycleMonoStartNs !== null) {
+    const cycleMonoEndNs = readMonotonicNs();
+    const cycleLatency = accelerator.recordCycleLatency({
+      latestLocalEventNs: cycleMonoStartNs,
+      calcStartNs: cycleMonoStartNs,
+      calcEndNs: cycleMonoEndNs,
+      decisionNs: cycleMonoEndNs,
+      snapshotInsertedNs: cycleMonoStartNs,
+    });
+    acceleratorTelemetry = {
+      cycleLatency,
+      stats: typeof accelerator.stats === "function" ? accelerator.stats() : null,
+    };
+  }
+
+  const doc = {
+    ...base,
+    halted: false,
+    haltReason: null,
+    breaker: brk,
+    scanners,
+    alerts,
+    ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
+  };
   atomicWriteFileSync(statusFile, safeJson(doc));
   say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}`);
   return doc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 27 PR 12: Oracle-Lag / ERC-4626 Rebase / Pendle Accelerator & O3 Monotonic Latency Separator
+// ---------------------------------------------------------------------------------------------------------------
+
+const ORACLE_REBASE_SCANNERS = Object.freeze(new Set(["oracle_lag", "rebase_arb", "pendle_arb"]));
+
+/**
+ * Creates a strictly disarmed (`ORACLE_REBASE_LIVE_ARMED=0`) accelerator wiring
+ * `deploy/multichain_route_cache_engine.mjs` directly into `oracle_rebase_bot`:
+ *   - `ExactHopQuoteCache` (50k content-versioned LRU, 43-char base64url digest) + `DeterministicFailureCache`
+ *   - `RouteDependencyIndex` selective invalidation across Pyth/Chainlink feeds, ERC-4626/LST vaults,
+ *     and Pendle SY/PT/YT markets (unchanged refreshes preserve 100% of cache hits)
+ *   - Monotonic `process.hrtime.bigint()` latest-event latency separation strictly isolating uncalibrated
+ *     provider wall-clock timestamps (Pyth publishTime / CEX server time / RPC headers) from O3 oracle-lag
+ *     decision measurements
+ *   - `stripSensitiveWorkerEnv` credential & RPC URL isolation for worker threads
+ */
+export function createOracleRebaseAccelerator({
+  env = process.env,
+  quoteCache = null,
+  failureCache = null,
+  depIndex = null,
+  maxQuoteEntries = EXACT_HOP_QUOTE_CACHE_MAX_ENTRIES,
+  maxFailureEntries = DETERMINISTIC_FAILURE_CACHE_MAX_ENTRIES,
+  maxLatencySamples = 2_048,
+  clockNs = readMonotonicNs,
+} = {}) {
+  assertDisarmed(env);
+  if (typeof clockNs !== "function") {
+    throw new SafetyError("INVALID_CLOCK", "clockNs must be a function returning BigInt nanoseconds");
+  }
+  reqInt("maxLatencySamples", maxLatencySamples, { min: 1 });
+
+  const activeQuoteCache =
+    quoteCache instanceof ExactHopQuoteCache ? quoteCache : new ExactHopQuoteCache({ maxEntries: maxQuoteEntries });
+  const activeFailureCache =
+    failureCache instanceof DeterministicFailureCache
+      ? failureCache
+      : new DeterministicFailureCache({ maxEntries: maxFailureEntries });
+  const activeDepIndex = depIndex instanceof RouteDependencyIndex ? depIndex : new RouteDependencyIndex();
+
+  const depSnapshots = new Map(); // depId -> { depId, contentHash, dep, kind, blockNumber, lastRefreshedBlock, insertedMonoNs, providerPublishWallMs }
+  const strategyMeta = new Map(); // strategyId -> { strategyId, scanner, deps: Set<string> }
+  const latencyLog = [];
+  let currentBlockNumber = null;
+  let latestLocalEventNs = null;
+  let maxDecisionLatencyNs = 0n;
+  let uncalibratedWallSamplesQuarantined = 0;
+
+  function readClockStrict() {
+    const t = clockNs();
+    if (typeof t !== "bigint" || t < 0n) {
+      throw new SafetyError("INVALID_CLOCK", "clockNs() must return a non-negative BigInt");
+    }
+    return t;
+  }
+
+  function assertScanner(scanner) {
+    const s = String(scanner || "").toLowerCase();
+    if (!ORACLE_REBASE_SCANNERS.has(s)) {
+      throw new SafetyError(
+        "INVALID_SCANNER",
+        `unsupported scanner "${redactUrl(s).slice(0, 32)}" (expected oracle_lag, rebase_arb, or pendle_arb)`,
+      );
+    }
+    return s;
+  }
+
+  function recordLatency(breakdown) {
+    latencyLog.push(breakdown);
+    if (latencyLog.length > maxLatencySamples) {
+      latencyLog.splice(0, latencyLog.length - maxLatencySamples);
+    }
+    if (breakdown?.ok === true) {
+      if (breakdown.decisionLatencyNs > maxDecisionLatencyNs) {
+        maxDecisionLatencyNs = breakdown.decisionLatencyNs;
+      }
+      if (breakdown.uncalibratedProviderDelivery !== null) {
+        uncalibratedWallSamplesQuarantined += 1;
+      }
+    }
+    return breakdown;
+  }
+
+  function resolveSnapshotDeps(dependencies, depIds, fallbackId) {
+    if (Array.isArray(dependencies) && dependencies.length > 0) return dependencies;
+    const ids = Array.isArray(depIds) && depIds.length > 0 ? depIds : [fallbackId];
+    const resolved = [];
+    for (const id of ids) {
+      const snap = depSnapshots.get(id);
+      if (!snap) {
+        throw new SafetyError("DEPENDENCY_SNAPSHOT_MISSING", `no snapshot registered for dependency ${redactUrl(String(id)).slice(0, 64)}`);
+      }
+      resolved.push(snap.dep);
+    }
+    return resolved;
+  }
+
+  function latestSnapshotStampFor(deps, fallbackNs) {
+    let newest = null;
+    for (const d of deps) {
+      const id = d?.address ?? d?.objectId ?? d?.poolId ?? d?.id;
+      const snap = id ? depSnapshots.get(id) : null;
+      if (snap && (newest === null || snap.insertedMonoNs > newest)) {
+        newest = snap.insertedMonoNs;
+      }
+    }
+    return newest ?? fallbackNs;
+  }
+
+  function registerStrategy(strategyId, dependencies, { scanner = "oracle_lag" } = {}) {
+    const s = assertScanner(scanner);
+    activeDepIndex.register(strategyId, dependencies);
+    const deps = activeDepIndex.dependenciesOf(strategyId);
+    strategyMeta.set(strategyId, { strategyId, scanner: s, deps });
+    return deps;
+  }
+
+  function unregisterStrategy(strategyId) {
+    activeDepIndex.unregister(strategyId);
+    activeFailureCache.forget(strategyId);
+    return strategyMeta.delete(strategyId);
+  }
+
+  function ingestFeedOrStateUpdate({
+    blockNumber = null,
+    updates = [],
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const eventMonoNs = readClockStrict();
+    const contentChangedDeps = [];
+    let unchangedRefreshes = 0;
+
+    for (const u of updates) {
+      if (!u || typeof u !== "object") continue;
+      const depId = u.depId ?? u.feedId ?? u.vaultId ?? u.marketId ?? u.poolId ?? u.address ?? u.id;
+      if (typeof depId !== "string" || depId.length === 0) {
+        throw new SafetyError("INVALID_UPDATE", "feed/state update requires depId / feedId / vaultId / marketId / address");
+      }
+      const prev = depSnapshots.get(depId);
+      let dataSha256 = u.dataSha256;
+      if (dataSha256 === undefined && u.contentHash === undefined && u.stateHash === undefined && u.digest === undefined) {
+        if (u.rawBytes instanceof Uint8Array) {
+          dataSha256 = crypto.createHash("sha256").update(u.rawBytes).digest("hex");
+        }
+      }
+      const kind = String(u.kind ?? u.owner ?? prev?.kind ?? "oracle_rebase").toLowerCase();
+      const dep = {
+        address: depId,
+        dataSha256,
+        contentHash: u.contentHash ?? u.stateHash ?? u.digest,
+        owner: kind,
+        missing: u.missing === true,
+      };
+      const contentHash = canonicalDependencyContentDigest([dep]);
+
+      if (prev && prev.contentHash === contentHash) {
+        prev.lastRefreshedBlock = blockNumber;
+        unchangedRefreshes += 1;
+      } else {
+        contentChangedDeps.push(depId);
+        depSnapshots.set(depId, {
+          depId,
+          kind,
+          contentHash,
+          dep,
+          blockNumber,
+          lastRefreshedBlock: blockNumber,
+          insertedMonoNs: eventMonoNs,
+          // Strictly quarantined wall-clock metadata: NEVER used in monotonic O3 latency arithmetic.
+          providerPublishWallMs:
+            typeof u.providerPublishWallMs === "number" && Number.isFinite(u.providerPublishWallMs)
+              ? u.providerPublishWallMs
+              : null,
+        });
+      }
+    }
+
+    if (blockNumber !== null) currentBlockNumber = blockNumber;
+    latestLocalEventNs = eventMonoNs;
+
+    const affected = activeDepIndex.routesAffectedBy(contentChangedDeps);
+    const affectedStrategies = [...affected]
+      .filter((sid) => hasRelevantDependencyUpdate(strategyMeta.get(sid)?.deps ?? [], contentChangedDeps))
+      .sort();
+
+    const hasWall =
+      typeof providerCreatedAtWallMs === "number" &&
+      Number.isFinite(providerCreatedAtWallMs) &&
+      typeof localReceiptWallMs === "number" &&
+      Number.isFinite(localReceiptWallMs);
+
+    return {
+      blockNumber: currentBlockNumber,
+      eventMonoNs,
+      totalUpdates: updates.length,
+      contentChangedDeps,
+      unchangedRefreshes,
+      affectedStrategies,
+      unaffectedStrategiesCount: strategyMeta.size - affectedStrategies.length,
+      uncalibratedProviderDelivery: hasWall
+        ? {
+            calibrated: false,
+            usedForGate: false,
+            providerDeliveryEstimateMs: localReceiptWallMs - providerCreatedAtWallMs,
+          }
+        : null,
+    };
+  }
+
+  function evaluateCachedQuote({
+    scanner = "rebase_arb",
+    strategyId,
+    direction = "QUOTE",
+    amountIn,
+    dependencies = null,
+    depIds = null,
+    freshnessState = "fresh",
+    useFailureCache = false,
+    compute,
+    eventMonoNs = null,
+    snapshotInsertedNs = null,
+    providerCreatedAtWallMs = null,
+    providerPublishWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const s = assertScanner(scanner);
+    if (typeof strategyId !== "string" || strategyId.length === 0) {
+      throw new SafetyError("INVALID_INPUT", "strategyId must be a non-empty string");
+    }
+    const resolvedDeps = resolveSnapshotDeps(
+      dependencies,
+      depIds ?? (strategyMeta.has(strategyId) ? [...strategyMeta.get(strategyId).deps] : null),
+      strategyId,
+    );
+    const contentDigest = canonicalDependencyContentDigest(resolvedDeps);
+    const effectiveProviderWallMs = providerCreatedAtWallMs ?? providerPublishWallMs;
+
+    if (useFailureCache && activeFailureCache.shouldSkip(strategyId, contentDigest)) {
+      const calcStartNs = readClockStrict();
+      const calcEndNs = readClockStrict();
+      const decisionNs = readClockStrict();
+      const effectiveEventNs = eventMonoNs !== null ? eventMonoNs : (latestLocalEventNs ?? calcStartNs);
+      const effectiveSnapNs =
+        snapshotInsertedNs !== null ? snapshotInsertedNs : latestSnapshotStampFor(resolvedDeps, effectiveEventNs);
+      const latency = recordLatency(
+        computeMonotonicLatencyBreakdown({
+          latestLocalEventNs: effectiveEventNs,
+          calcStartNs,
+          calcEndNs,
+          decisionNs,
+          snapshotInsertedNs: effectiveSnapNs,
+          providerCreatedAtWallMs: effectiveProviderWallMs,
+          localReceiptWallMs,
+        }),
+      );
+      return {
+        dryRunOnly: true,
+        armed: false,
+        broadcastCapable: BROADCAST_CAPABLE,
+        scanner: s,
+        strategyId,
+        skippedByFailureCache: true,
+        hit: false,
+        value: null,
+        key: null,
+        blockNumber: currentBlockNumber,
+        latency,
+      };
+    }
+
+    const calcStartNs = readClockStrict();
+    const res = activeQuoteCache.getOrCompute(
+      { hopId: `${s}:${strategyId}`, direction, amountIn, dependencies: resolvedDeps, freshnessState },
+      compute,
+    );
+    if (useFailureCache && res.value === null) {
+      activeFailureCache.record(strategyId, contentDigest, { reason: "NO_EXECUTABLE_EDGE" });
+    }
+    const calcEndNs = readClockStrict();
+    const decisionNs = readClockStrict();
+
+    const effectiveEventNs = eventMonoNs !== null ? eventMonoNs : (latestLocalEventNs ?? calcStartNs);
+    const effectiveSnapNs =
+      snapshotInsertedNs !== null ? snapshotInsertedNs : latestSnapshotStampFor(resolvedDeps, effectiveEventNs);
+
+    const latency = recordLatency(
+      computeMonotonicLatencyBreakdown({
+        latestLocalEventNs: effectiveEventNs,
+        calcStartNs,
+        calcEndNs,
+        decisionNs,
+        snapshotInsertedNs: effectiveSnapNs,
+        providerCreatedAtWallMs: effectiveProviderWallMs,
+        localReceiptWallMs,
+      }),
+    );
+
+    return {
+      dryRunOnly: true,
+      armed: false,
+      broadcastCapable: BROADCAST_CAPABLE,
+      scanner: s,
+      strategyId,
+      skippedByFailureCache: false,
+      hit: res.hit,
+      value: res.value,
+      key: res.key,
+      blockNumber: currentBlockNumber,
+      latency,
+    };
+  }
+
+  /**
+   * O3 Oracle-Lag evaluation wrapper enforcing strict monotonic `process.hrtime.bigint()` latency
+   * measurement completely isolated from uncalibrated Pyth/Chainlink/CEX wall-clock timestamps.
+   */
+  function evaluateO3OracleLag({
+    strategyId,
+    feedId = null,
+    direction = "O3_ORACLE_LAG",
+    amountIn,
+    dependencies = null,
+    depIds = null,
+    freshnessState = "fresh",
+    useFailureCache = true,
+    compute,
+    eventMonoNs = null,
+    snapshotInsertedNs = null,
+    providerCreatedAtWallMs = null,
+    providerPublishWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const fallbackDeps = depIds ?? (feedId ? [feedId] : null);
+    const snapWallMs =
+      providerCreatedAtWallMs ??
+      providerPublishWallMs ??
+      (feedId ? depSnapshots.get(feedId)?.providerPublishWallMs ?? null : null);
+    return evaluateCachedQuote({
+      scanner: "oracle_lag",
+      strategyId,
+      direction,
+      amountIn,
+      dependencies,
+      depIds: fallbackDeps,
+      freshnessState,
+      useFailureCache,
+      compute,
+      eventMonoNs,
+      snapshotInsertedNs,
+      providerCreatedAtWallMs: snapWallMs,
+      localReceiptWallMs,
+    });
+  }
+
+  function recordCycleLatency(obs) {
+    return recordLatency(computeMonotonicLatencyBreakdown(obs));
+  }
+
+  function sanitizeWorkerEnv(rawEnv = env, opts = {}) {
+    return stripSensitiveWorkerEnv(rawEnv, opts);
+  }
+
+  return Object.freeze({
+    quoteCache: activeQuoteCache,
+    failureCache: activeFailureCache,
+    depIndex: activeDepIndex,
+    registerStrategy,
+    unregisterStrategy,
+    ingestFeedOrStateUpdate,
+    evaluateO3OracleLag,
+    evaluateCachedQuote,
+    recordCycleLatency,
+    sanitizeWorkerEnv,
+    getDependencySnapshot: (depId) => depSnapshots.get(depId) ?? null,
+    stats: () => ({
+      dryRunOnly: true,
+      armed: false,
+      broadcastCapable: BROADCAST_CAPABLE,
+      blockNumber: currentBlockNumber,
+      trackedDependencies: depSnapshots.size,
+      registeredStrategies: strategyMeta.size,
+      depIndexSize: activeDepIndex.size,
+      quoteCache: activeQuoteCache.stats(),
+      failureCache: activeFailureCache.stats(),
+      latencyCount: latencyLog.length,
+      latestLatency: latencyLog.at(-1) ?? null,
+      maxDecisionLatencyNs,
+      uncalibratedWallSamplesQuarantined,
+    }),
+  });
 }
 
 /**
