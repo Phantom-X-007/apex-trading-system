@@ -1,0 +1,532 @@
+import {
+  closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  BPS, DAY_MS, ReadOnlyRpc, assertDisarmed, atomicJson, availableBy, breakerReason,
+  breakerTotals, canonicalHash, ceilDiv, counter, exact, fetchTipFloor, haltPresent, initialBreaker, jsonExact,
+  minBig, normalizeEventFrame, parseFeedJson, pathPresent, readState, receipt, recordCashflow, recordOutcome, requireCausal,
+  scrubSecrets, stamp, stampOrder,
+} from './meme_rpc_jito.mjs';
+import { bundlerOverhang, exitTriggers, fastShield, washVolumeRadar } from './fast_shield.mjs';
+import { exitLadder, planStrategies } from './snipe_and_copy.mjs';
+
+const DEFAULT_DIR = fileURLToPath(new URL('../state/paper/meme_jito_bot/', import.meta.url));
+const READ_BYTES = 1_048_576;
+const ROTATE_BYTES = 4_194_304;
+const TICK_LIMIT = 32;
+const marketKey = ({ chain, venue, asset }) => [chain, venue, asset].join('|');
+const cleanJson = (value) => jsonExact(value).replace(/"(?:[^"\\]|\\.)*"/g, (token) =>
+  JSON.stringify(scrubSecrets(JSON.parse(token))));
+
+function config(env) {
+  const dailyLossCap = exact(env.MEME_JITO_DAILY_LOSS_LAMPORTS ?? '1000000000', 'daily loss cap', 1n);
+  return {
+    dailyLossCap,
+    rollingLossCap: exact(env.MEME_JITO_ROLLING_LOSS_LAMPORTS ?? String(dailyLossCap), 'rolling loss cap', 1n),
+    maxConcurrent: counter(env.MEME_JITO_MAX_CONCURRENT ?? '3', 'concurrent cap'),
+    stakeLamports: exact(env.MEME_JITO_STAKE_LAMPORTS ?? '200000000', 'stake', 200_000_000n),
+    maxTipLamports: exact(env.MEME_JITO_MAX_TIP_LAMPORTS ?? '20000000', 'tip ceiling'),
+  };
+}
+
+function fresh() {
+  return {
+    version: 1, sequence: 0, offset: 0, feedId: null, anchor: null, lastMs: 0, tapeBytes: 0, eventBytes: 0,
+    markets: {}, factoryBlacklist: [], washBlacklist: [], breaker: initialBreaker(), outbox: null,
+  };
+}
+
+function save(path, book) {
+  atomicJson(path, { book, sha256: canonicalHash(book) });
+}
+
+function load(dir, path) {
+  if (!pathPresent(path)) {
+    if (['tape.jsonl', 'events.jsonl', 'keeper_status.json'].some((name) => pathPresent(join(dir, name)))) {
+      throw new Error('Runner state missing beside existing output');
+    }
+    return fresh();
+  }
+  const state = readState(path);
+  const book = state?.book;
+  if (!book || book.version !== 1 || canonicalHash(book) !== state.sha256) throw new Error('Invalid runner state checksum');
+  breakerTotals(book.breaker, book.lastMs);
+  return book;
+}
+
+function size(path) {
+  return pathPresent(path) ? statSync(path).size : 0;
+}
+
+function readAt(fd, length, position) {
+  const buffer = Buffer.alloc(length);
+  let count = 0;
+  while (count < length) {
+    const read = readSync(fd, buffer, count, length - count, position + count);
+    if (!read) break;
+    count += read;
+  }
+  return buffer.subarray(0, count);
+}
+
+// A checkpoint publishes the exact bytes and positions before any append. After
+// interruption, finish a partial append or recognize the already written bytes.
+function appendExactly(path, offset, text) {
+  const data = Buffer.from(text);
+  const fd = openSync(path, 'a+', 0o600);
+  try {
+    const written = fstatSync(fd).size - offset;
+    if (written < 0 || written > data.length ||
+        !readAt(fd, written, offset).equals(data.subarray(0, written))) {
+      throw new Error('Runner journal diverges from checkpoint');
+    }
+    let position = written;
+    while (position < data.length) {
+      const count = writeSync(fd, data, position, data.length - position);
+      if (!count) throw new Error('Runner journal write made no progress');
+      position += count;
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function flush(dir, path, book) {
+  const tape = join(dir, 'tape.jsonl');
+  const events = join(dir, 'events.jsonl');
+  if (!book.outbox) {
+    if (size(tape) !== book.tapeBytes || size(events) !== book.eventBytes) throw new Error('Runner journal size disagrees with checkpoint');
+    return;
+  }
+  const { tapeText, eventText, rotateAt } = book.outbox;
+  appendExactly(tape, book.tapeBytes, tapeText);
+  let offset = book.eventBytes;
+  if (rotateAt !== null) {
+    const archive = join(dir, 'events.' + rotateAt + '.jsonl');
+    if (!pathPresent(archive)) {
+      if (size(events) !== offset) throw new Error('Runner event rotation size mismatch');
+      renameSync(events, archive);
+    } else if (size(archive) !== offset) {
+      throw new Error('Runner event archive size mismatch');
+    }
+    offset = 0;
+  }
+  appendExactly(events, offset, eventText);
+  book.tapeBytes += Buffer.byteLength(tapeText);
+  book.eventBytes = offset + Buffer.byteLength(eventText);
+  book.outbox = null;
+  save(path, book);
+}
+
+function readFeed(path, book) {
+  if (!pathPresent(path)) {
+    if (book.feedId) throw new Error('Runner feed missing after checkpoint');
+    return null;
+  }
+  const fd = openSync(path, 'r');
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    const feedId = [path, String(stat.dev), String(stat.ino)].join('|');
+    if (!stat.isFile() || stat.size < BigInt(book.offset) || (book.feedId && book.feedId !== feedId)) {
+      throw new Error('Runner feed replaced or truncated');
+    }
+    if (book.anchor) {
+      const { length, hash } = book.anchor;
+      if (canonicalHash(readAt(fd, length, book.offset - length).toString('base64')) !== hash) {
+        throw new Error('Runner feed changed before the cursor');
+      }
+    }
+    const bytes = readAt(fd, Number(minBig(stat.size - BigInt(book.offset), BigInt(READ_BYTES))), book.offset);
+    const ticks = [];
+    let start = 0;
+    let offset = book.offset;
+    while (ticks.length < TICK_LIMIT) {
+      const newline = bytes.indexOf(10, start);
+      if (newline < 0) break;
+      const raw = bytes.subarray(start, newline + 1);
+      offset += raw.length;
+      ticks.push({ raw, offset });
+      start = newline + 1;
+    }
+    if (!ticks.length && bytes.length === READ_BYTES) throw new Error('Decoded feed frame exceeds byte limit');
+    return { ticks, feedId };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function normalizeTick({ provider = 'relay', launch, decision, events, quote, ...rest }) {
+  const normalize = (value) => normalizeEventFrame(value.provider ? value : { provider, event: value });
+  const view = { ...rest, launch: normalize(launch), decision: stamp(decision), events: events.map(normalize) };
+  if (!quote) return { view, quote: null };
+  requireCausal(view.decision, [quote]);
+  if (!availableBy(view.launch.at, stamp(quote.at))) throw new Error('Executable quote predates launch');
+  const fields = [
+    'askLamports', 'bidLamports', 'priceUnits', 'lotUnits', 'askDepthUnits', 'bidDepthUnits',
+    'feeBps', 'networkFeeLamports', 'tipLamports',
+  ];
+  const amounts = Object.fromEntries(fields.map((name, index) => [name, exact(quote[name], 'quote ' + name, index < 4 ? 1n : 0n)]));
+  if (amounts.bidLamports > amounts.askLamports || amounts.feeBps > BPS ||
+      (view.launch.chain !== 'solana' && amounts.tipLamports !== 0n)) throw new Error('Invalid executable quote');
+  return { view, quote: { ...amounts, at: stamp(quote.at), ref: quote.ref } };
+}
+
+function exposure(book) {
+  let reserved = 0n;
+  let count = 0;
+  for (const row of Object.values(book.markets)) {
+    if (row.position || row.pending) {
+      count++;
+      reserved += exact(row.position?.remainingCost ?? row.pending.budgetLamports, 'reserved lamports');
+    }
+  }
+  return { reserved, count };
+}
+
+function capReason(book, atMs, limits, halt, budget = 0n) {
+  const blocked = halt ? 'halt' : breakerReason(book.breaker, atMs, limits);
+  if (blocked) return blocked;
+  const { reserved, count } = exposure(book);
+  const { dailyPnl, rollingPnl } = breakerTotals(book.breaker, atMs);
+  if (budget && count >= limits.maxConcurrent) return 'max_concurrent';
+  if (reserved + budget - minBig(0n, dailyPnl) > limits.dailyLossCap) return 'daily_reserve_cap';
+  if (reserved + budget - minBig(0n, rollingPnl) > limits.rollingLossCap) return 'rolling_reserve_cap';
+  return null;
+}
+
+const lotFloor = (qty, lot) => qty / lot * lot;
+const fixedCosts = (quote) => quote.networkFeeLamports + quote.tipLamports;
+const fee = (gross, quote) => ceilDiv(gross * quote.feeBps, BPS) + fixedCosts(quote);
+const ask = (quote) => ({ lamports: quote.askLamports, units: quote.priceUnits });
+const bid = (quote) => ({ lamports: quote.bidLamports, units: quote.priceUnits });
+
+function settleEntry(row, view, quote, tipCeiling) {
+  const signal = row.pending;
+  if (!quote || !availableBy(signal.decision, quote.at) || stampOrder(signal.decision, quote.at) >= 0 ||
+      quote.tipLamports > tipCeiling) return null;
+  const available = exact(signal.budgetLamports) - fixedCosts(quote);
+  if (available <= 0n) return null;
+  const maxGross = available * BPS / (BPS + quote.feeBps);
+  const qty = lotFloor(maxGross * quote.priceUnits / quote.askLamports, quote.lotUnits);
+  if (!qty || qty > quote.askDepthUnits || qty > exact(view.launch.supply, 'supply', 1n)) return null;
+  const gross = ceilDiv(qty * quote.askLamports, quote.priceUnits);
+  const transactFee = fee(gross, quote);
+  row.position = {
+    signal, entered: view.decision, entryPrice: ask(quote), peak: ask(quote), remaining: qty,
+    remainingCost: gross + transactFee, pnl: 0n, halfRemaining: lotFloor(qty / 2n, quote.lotUnits),
+    graduated: Boolean(row.graduated), exitReason: null, halfTriggered: false, lastQuote: quote.at, lastQuoteRef: quote.ref,
+  };
+  row.pending = null;
+  return { kind: 'entry_fill', strategy: signal.strategy, quoteRef: quote.ref, quantity: qty, grossLamports: gross, feeLamports: transactFee };
+}
+
+function settleExit(book, row, view, quote, report, forceExit, limits) {
+  const position = row.position;
+  if (!position) return null;
+  const { remaining, remainingCost } = position;
+  position.graduated ||= row.graduated;
+  const freshQuote = quote && quote.ref !== position.lastQuoteRef && availableBy(position.lastQuote, quote.at) &&
+    stampOrder(position.lastQuote, quote.at) < 0;
+  const action = exitLadder(view, { ...position, halfTaken: exact(position.halfRemaining) === 0n }, freshQuote ? bid(quote) : null, { report, forceExit });
+  position.peak = action.peak;
+  if (action.action === 'full' && !position.exitReason) {
+    position.exitReason = action.reason;
+    position.exitDecision = view.decision;
+  }
+  if (action.action === 'half' && !position.halfTriggered) {
+    position.halfTriggered = true;
+    position.halfDecision = view.decision;
+  }
+  if (!freshQuote) return null;
+  position.lastQuote = quote.at;
+  position.lastQuoteRef = quote.ref;
+  const reason = position.exitReason ?? (position.halfTriggered ? 'take_profit' : null);
+  if (!reason) return null;
+  const trigger = position.exitReason ? position.exitDecision : position.halfDecision;
+  if (!availableBy(trigger, quote.at)) return null;
+  const held = exact(remaining);
+  const qty = lotFloor(minBig(position.exitReason ? held : exact(position.halfRemaining), quote.bidDepthUnits), quote.lotUnits);
+  if (!qty) return null;
+  const cost = exact(remainingCost);
+  const basis = qty === held ? cost : cost * qty / held;
+  const gross = qty * quote.bidLamports / quote.priceUnits;
+  const transactFee = fee(gross, quote);
+  const delta = gross - transactFee - basis;
+  position.pnl = exact(position.pnl, 'position P&L', null) + delta;
+  position.remaining = held - qty;
+  position.remainingCost = cost - basis;
+  if (!position.exitReason) position.halfRemaining = exact(position.halfRemaining) - qty;
+  book.breaker = recordCashflow(book.breaker, view.decision.ms, delta, limits.dailyLossCap);
+  if (!position.remaining) {
+    book.breaker = recordOutcome(book.breaker, position.pnl);
+    row.position = null;
+  }
+  return { kind: 'exit_fill', strategy: position.signal.strategy, reason, quoteRef: quote.ref, quantity: qty,
+    grossLamports: gross, feeLamports: transactFee, pnlLamports: delta, closed: !row.position };
+}
+
+function prune(book, atMs) {
+  for (const [key, row] of Object.entries(book.markets)) {
+    if (!row.pending && !row.position && row.last.ms <= atMs - DAY_MS) delete book.markets[key];
+  }
+}
+
+function tick(book, input, limits, halted) {
+  const start = performance.now();
+  const { view, quote } = normalizeTick(input);
+  const now = view.decision;
+  if (now.ms < book.lastMs) throw new Error('Runner frame timestamp regressed');
+  const fast = fastShield(view);
+  const plan = planStrategies(view, { ...limits, fastReport: fast, factoryBlacklist: book.factoryBlacklist });
+  const decisionMs = performance.now() - start;
+  const market = { chain: view.launch.chain, venue: view.launch.venue, asset: view.launch.asset };
+  const key = marketKey(market);
+  const row = book.markets[key] ?? { position: null, pending: null, fired: [], last: null, graduated: false };
+  const actions = [];
+  if (row.last && (!availableBy(row.last, now) || stampOrder(row.last, now) === 0)) {
+    if (stampOrder(row.last, now) === 0 && row.lastHash === canonicalHash(input)) return null;
+    throw new Error('Duplicate or regressing market watermark');
+  }
+  const report = exitTriggers(view);
+  const wash = view.wash ? washVolumeRadar(now, view.wash.previous, view.wash.current, {
+    funding: view.events.filter((item) => item.kind === 'funding'), status: view.wash.status, perpListed: view.perpListed,
+  }) : null;
+  const evaluateOverhang = view.bundlerProjection || fast.bundlerWallets.size && view.events.some((item) => item.kind === 'holders');
+  const overhang = evaluateOverhang ? bundlerOverhang(view, view.bundlerProjection, { perpListed: view.perpListed }) : null;
+  book.lastMs = now.ms;
+  book.markets[key] = row;
+  row.last = now;
+  row.lastHash = canonicalHash(input);
+  if (plan.factory.blacklist.size) book.factoryBlacklist = [...new Set([...book.factoryBlacklist, ...plan.factory.blacklist])].sort();
+  if (wash?.blacklist && !book.washBlacklist.includes(key)) book.washBlacklist.push(key);
+  const washBlocked = book.washBlacklist.includes(key);
+  if (view.migration && ['pumpswap', 'raydium'].includes(String(view.migration.pool).toLowerCase()) &&
+      availableBy(view.launch.at, stamp(view.migration.at)) && market.chain === 'solana') row.graduated = true;
+  const forceExit = view.liquidityDrained === true ? 'liquidity_drained' : washBlocked ? 'wash_blacklist' :
+    row.position?.signal.strategy === 'M2' && !plan.factory.speedQualified ? 'factory_latency' : null;
+  const exit = settleExit(book, row, view, quote, report, forceExit, limits);
+  if (exit) actions.push(exit);
+  for (const [otherKey, other] of Object.entries(book.markets)) {
+    if (key === otherKey || !other.pending) continue;
+    const reason = halted ? 'halt' : now.ms > other.pending.expiresMs ? 'expired' : null;
+    if (!reason) continue;
+    actions.push({ kind: 'entry_miss', strategy: other.pending.strategy, market: other.pending.market, reason });
+    other.pending = null;
+  }
+
+  if (row.pending) {
+    const pending = row.pending;
+    const blocked = capReason(book, now.ms, limits, halted);
+    const risk = !report.ready || washBlocked || view.liquidityDrained === true ||
+      report.risks.some((name) => !pending.shieldExemptions?.includes(name)) ||
+      (pending.strategy === 'M2' ? !plan.factory.speedQualified : book.factoryBlacklist.includes(view.launch.deployer)) ||
+      (pending.wallet && (book.factoryBlacklist.includes(pending.wallet) || report.factoryWallets.has(pending.wallet) ||
+        view.bundlerWallets?.includes(pending.wallet) || view.events.some((item) =>
+          item.kind === 'sell' && item.seller === pending.wallet && !availableBy(receipt(item), pending.decision))));
+    const expired = now.ms > pending.expiresMs || (pending.lastEntrySlot !== null && now.slot > pending.lastEntrySlot);
+    if (blocked || risk || expired) {
+      row.pending = null;
+      actions.push({ kind: 'entry_miss', strategy: pending.strategy, reason: blocked ?? (risk ? 'risk' : 'expired') });
+    } else {
+      const fill = settleEntry(row, view, quote, minBig(exact(pending.tipBudgetLamports), limits.maxTipLamports));
+      if (fill) actions.push(fill);
+    }
+  }
+
+  const candidates = plan.signals.map(({ strategy, budgetLamports, announcementLagMs }) => ({ strategy, budgetLamports, announcementLagMs }));
+  for (const signal of plan.signals) {
+    if (row.position || row.pending || exit) break;
+    const key = signal.strategy + ':' + signal.triggerRef;
+    if (row.fired.includes(key)) continue;
+    const blocked = capReason(book, now.ms, limits, halted, signal.budgetLamports);
+    const risk = !report.ready || washBlocked || view.liquidityDrained === true ||
+      report.risks.some((name) => !signal.shieldExemptions?.includes(name));
+    row.fired.push(key);
+    if (blocked || risk) {
+      actions.push({ kind: 'entry_blocked', strategy: signal.strategy, reason: blocked ?? 'risk' });
+      continue;
+    }
+    row.pending = signal;
+    actions.push({ kind: 'entry_intent', strategy: signal.strategy, budgetLamports: signal.budgetLamports, triggerRef: signal.triggerRef });
+  }
+  if (plan.backrun && !row.fired.includes('H14:' + plan.backrun.afterSwapRef)) {
+    row.fired.push('H14:' + plan.backrun.afterSwapRef);
+    actions.push({ kind: 'backrun_opportunity', ...plan.backrun });
+  }
+  return {
+    market, decision: now, launchRef: view.launch.ref, decisionMs,
+    createToDecisionFeedMs: now.ms - view.launch.at.ms,
+    shield: { flags: report.flags, evidence: report.evidence, metrics: report.metrics, snapshotSha256: fast.snapshotSha256 },
+    factory: { speedQualified: plan.factory.speedQualified, blacklistAdded: plan.factory.blacklist.size,
+      medianExitMsTwice: plan.factory.medianExitMsTwice, medianFactoryDumpMsTwice: plan.factory.medianFactoryDumpMsTwice },
+    wash, overhang, candidates, actions, pendingExit: row.position?.exitReason ?? null,
+  };
+}
+
+function status(book, limits, halted, mode, telemetry) {
+  const totals = breakerTotals(book.breaker, book.lastMs);
+  const rows = Object.values(book.markets);
+  return {
+    mode, liveOrderCapable: false, liveArmed: false, sequence: book.sequence, lastDecisionMs: book.lastMs || null,
+    blocked: capReason(book, book.lastMs, limits, halted),
+    consecutiveLosses: book.breaker.losses, ...totals,
+    openCount: rows.filter((row) => row.position).length, pendingCount: rows.filter((row) => row.pending).length,
+    ...telemetry,
+  };
+}
+
+function publishStatus(path, result) {
+  const previous = pathPresent(path) ? readFileSync(path, 'utf8') : null;
+  if (previous !== jsonExact(result) + '\n') atomicJson(path, result);
+}
+
+async function probeNetwork(env, fetcher) {
+  const rpcUrls = env.MEME_JITO_RPC_URLS?.split(',').map((value) => value.trim()).filter(Boolean);
+  const work = [];
+  if (rpcUrls?.length) {
+    const rpc = new ReadOnlyRpc(rpcUrls, { env, fetcher });
+    work.push(rpc.call('getSlot').then((slot) => ['rpcSlot', counter(slot, 'RPC slot')]).catch(() => ['rpcStatus', 'unavailable']));
+  }
+  if (env.MEME_JITO_READ_TIP_FLOOR === '1') {
+    work.push(fetchTipFloor({ env, fetcher }).then((floor) => ['jitoTipFloorLamports', floor])
+      .catch(() => ['jitoTipStatus', 'unavailable']));
+  }
+  return Object.fromEntries(await Promise.all(work));
+}
+
+export function sampleFrames() {
+  const epoch = 1_800_000_000_000;
+  const at = (slot, ms, index = 0) => ({ slot, ms: epoch + ms, index });
+  const launch = { kind: 'launch', ref: 'sample-launch', at: at(100, 0), chain: 'solana', venue: 'pump.fun',
+    asset: 'sample-mint', deployer: 'sample-dev', supply: 1_000_000_000n, earlierSuccess: true, socialsPresent: true, metadataBps: 9200n };
+  const auth = { kind: 'authority', ref: 'sample-auth', at: at(100, 0, 1), mintLive: false, freezeLive: false, lpLocked: true };
+  const frame = (decision, options = {}) => ({ launch, decision, events: [auth], complete: true, ...options });
+  const quote = (observed, ask, bid) => ({ ref: 'quote-' + observed.slot, at: observed, askLamports: ask,
+    bidLamports: bid, priceUnits: 1n, lotUnits: 1n, askDepthUnits: 1_000_000_000n, bidDepthUnits: 1_000_000_000n,
+    feeBps: 30n, networkFeeLamports: 5000n, tipLamports: 1000n });
+  return [
+    frame(at(100, 15)),
+    frame(at(101, 400), { quote: quote(at(101, 400), 100n, 99n) }),
+    frame(at(102, 800), { quote: quote(at(102, 800), 201n, 200n) }),
+    frame(at(103, 1200, 1), { quote: quote(at(103, 1200, 1), 121n, 120n), events: [
+      auth, { kind: 'sell', ref: 'sample-dev-sell', seller: launch.deployer, quantity: 1n, at: at(103, 1200) },
+    ] }),
+  ];
+}
+
+export async function runOnce({
+  stateDir = DEFAULT_DIR, feedPath, sample = false, env = process.env, fetcher = fetch, probe = false,
+} = {}) {
+  assertDisarmed(env);
+  const limits = config(env);
+  if (limits.stakeLamports > 500_000_000n) throw new Error('Stake exceeds 0.5 SOL before confluence');
+  mkdirSync(stateDir, { recursive: true });
+  if (sample) {
+    const book = fresh();
+    const halted = haltPresent(stateDir);
+    const records = sampleFrames().map((frame) => tick(book, frame, limits, halted));
+    book.sequence = records.length;
+    const result = status(book, limits, halted, 'sample', {
+      sampleMaxDecisionMs: Math.max(...records.map((row) => row.decisionMs)),
+      sampleActions: records.flatMap((row) => row.actions),
+    });
+    publishStatus(join(stateDir, 'keeper_status.sample.json'), result);
+    return result;
+  }
+
+  const lock = join(stateDir, 'runner.lock');
+  const path = join(stateDir, 'checkpoint.json');
+  let fd;
+  try {
+    fd = openSync(lock, 'wx', 0o600);
+  } catch {
+    throw new Error('Cannot acquire runner state lock');
+  }
+  try {
+    const book = load(stateDir, path);
+    flush(stateDir, path, book);
+    const source = resolve(feedPath ?? env.MEME_JITO_FEED_PATH ?? join(stateDir, 'feed.jsonl'));
+    const feed = readFeed(source, book);
+    const previous = book.sequence;
+    const records = [];
+    for (const { raw, offset } of feed?.ticks ?? []) {
+      let frame;
+      try { frame = parseFeedJson(raw.toString('utf8')); } catch { throw new Error('Malformed or inexact decoded feed JSON'); }
+      const record = tick(book, frame, limits, haltPresent(stateDir));
+      book.offset = offset;
+      book.anchor = { length: raw.length, hash: canonicalHash(raw.toString('base64')) };
+      if (record) records.push({ sequence: ++book.sequence, ...record });
+    }
+    book.feedId = feed?.feedId ?? book.feedId;
+    if (feed?.ticks.length) prune(book, book.lastMs);
+    if (records.length) {
+      const tapeText = records.map(cleanJson).join('\n') + '\n';
+      const eventText = records.map(({ sequence, decision, market, actions, shield }) =>
+        cleanJson({ sequence, decision, market, actions, flags: shield.flags })).join('\n') + '\n';
+      const rotateAt = book.eventBytes && book.eventBytes + Buffer.byteLength(eventText) > ROTATE_BYTES ? previous : null;
+      book.outbox = { tapeText, eventText, rotateAt };
+    }
+    if (feed?.ticks.length || !pathPresent(path)) save(path, book);
+    flush(stateDir, path, book);
+    const halted = haltPresent(stateDir);
+    const telemetry = probe && !halted ? await probeNetwork(env, fetcher) : {};
+    const result = status(book, limits, halted, 'shadow', telemetry);
+    publishStatus(join(stateDir, 'keeper_status.json'), result);
+    return result;
+  } finally {
+    closeSync(fd);
+    unlinkSync(lock);
+  }
+}
+
+function argumentsFor(args) {
+  const options = { pollMs: 25 };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--once') options.once = true;
+    else if (arg === '--sample') options.sample = true;
+    else if (arg === '--poll-ms' || arg === '--state-dir') {
+      const value = args[++i];
+      if (!value || value.startsWith('--')) throw new Error('Missing runner option value');
+      if (arg === '--poll-ms') {
+        options.pollMs = counter(value, 'poll interval');
+        if (options.pollMs < 1 || options.pollMs > 60_000) throw new Error('Poll interval must be 1–60000 ms');
+      } else options.stateDir = resolve(value);
+    } else throw new Error('Unknown runner option');
+  }
+  return options;
+}
+
+export async function main(args, { env = process.env, log = console.log } = {}) {
+  const print = (message) => log(scrubSecrets(message));
+  try {
+    assertDisarmed(env);
+  } catch (error) {
+    print(error.message);
+    return 2;
+  }
+  try {
+    const { pollMs, once, sample, stateDir } = argumentsFor(args);
+    let probe = true;
+    let lastSequence = null;
+    do {
+      const result = await runOnce({ stateDir, sample, env, probe });
+      if (result.sequence !== lastSequence || once || sample) print(cleanJson(result));
+      probe = false;
+      lastSequence = result.sequence;
+      if (once || sample) break;
+      await new Promise((wake) => setTimeout(wake, pollMs));
+    } while (true);
+    return 0;
+  } catch (error) {
+    print('Meme Jito runner stopped. ' + error.message);
+    return 1;
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}

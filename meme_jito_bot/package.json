@@ -1,0 +1,12 @@
+{
+  "name": "apex-meme-jito-bot",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "watch:meme": "node meme_jito_runner.mjs",
+    "watch:meme:once": "node meme_jito_runner.mjs --once",
+    "sample": "node meme_jito_runner.mjs --sample",
+    "test": "node --test test/unit/meme_jito.test.mjs"
+  }
+}
