@@ -10,6 +10,20 @@ import {
   buildDeepBookLstArbPtb, buildLendingLiquidationPtb, encodePtb, epochMs, evaluatePtbProfitability,
   exactUint, normalizeAddress, suiGasMist,
 } from './ptb_builder.mjs';
+import {
+  BPS as MC_BPS,
+  DeterministicFailureCache,
+  ExactHopQuoteCache,
+  FEE_PPM as MC_FEE_PPM,
+  RouteDependencyIndex,
+  RoutePriorityQueue,
+  WAD as MC_WAD,
+  canonicalDependencyContentDigest,
+  feeAdjustedCyclePrescreen,
+  newBeamSearchStats,
+  searchLiquidityAwareRoute,
+  toStrictBigInt,
+} from '../deploy/multichain_route_cache_engine.mjs';
 
 const DRY_RUN = 'DRY_RUN_SUI_PTB_KEEPER';
 const SUI_TYPE = '0x2::sui::SUI';
@@ -349,6 +363,401 @@ export function createSuiKeeper({
       return inFlight;
     },
   });
+}
+
+const SUI_BEAM_VENUES = Object.freeze(
+  new Set(['deepbook_v3', 'cetus', 'turbos', 'aftermath', 'bluefin', 'momentum', 'spring_sui', 'haedal', 'alphafi', 'volo']),
+);
+
+function extractSuiHopDependencies(hop) {
+  const poolId = hop?.poolId ?? hop?.pool?.id ?? hop?.objectId ?? hop?.id;
+  if (Array.isArray(hop?.dependencies) && hop.dependencies.length > 0) {
+    return hop.dependencies.map((dep) => ({
+      address: dep.objectId ?? dep.address ?? dep.poolId ?? dep.id ?? poolId,
+      digest: dep.digest ?? dep.objectDigest ?? dep.contentHash ?? dep.stateHash,
+      dataSha256: dep.dataSha256,
+      owner: dep.owner ?? hop.venue,
+      missing: dep.missing === true,
+      missingAt: dep.missingAt,
+    }));
+  }
+  const digest = hop?.objectDigest ?? hop?.digest ?? hop?.contentHash;
+  if (hop?.dataSha256 !== undefined || digest !== undefined) {
+    return [{
+      address: hop?.objectId ?? poolId,
+      digest,
+      dataSha256: hop?.dataSha256,
+      owner: hop?.venue,
+    }];
+  }
+  throw error('Sui hop requires native objectDigest/digest or dependencies for versioned caching');
+}
+
+function defaultSuiHopQuote(hop, amountIn) {
+  const spotPriceWad = toStrictBigInt(hop.spotPriceWad ?? hop.priceWad, 'hop.spotPriceWad', { min: 1n });
+  const feePpm = hop.feePpm !== undefined && hop.feePpm !== null
+    ? toStrictBigInt(hop.feePpm, 'hop.feePpm', { min: 0n, max: MC_FEE_PPM - 1n })
+    : hop.feeBps !== undefined && hop.feeBps !== null
+      ? toStrictBigInt(hop.feeBps, 'hop.feeBps', { min: 0n, max: MC_BPS - 1n }) * 100n
+      : 0n;
+  const liquidity = toStrictBigInt(
+    hop.liquidityMist ?? hop.liquidity ?? hop.pool?.liquidity ?? 0n,
+    'hop.liquidity',
+    { min: 0n },
+  );
+  const impactCoeffWad = hop.impactCoeffWad !== undefined
+    ? toStrictBigInt(hop.impactCoeffWad, 'hop.impactCoeffWad', { min: 0n })
+    : MC_WAD;
+  const effIn = (amountIn * (MC_FEE_PPM - feePpm)) / MC_FEE_PPM;
+  if (effIn <= 0n) return 0n;
+  if (impactCoeffWad === 0n) return (effIn * spotPriceWad) / MC_WAD;
+  if (liquidity <= 0n) return null;
+  const impactTermWad = (impactCoeffWad * effIn + liquidity - 1n) / liquidity;
+  return (effIn * spotPriceWad) / (MC_WAD + impactTermWad);
+}
+
+function hopNetSpotScore(hop) {
+  const spot = hop.spotPriceWad ?? hop.priceWad;
+  if (spot === undefined || spot === null) return null;
+  try {
+    const s = toStrictBigInt(spot, 'spotPriceWad', { min: 1n });
+    const feePpm = hop.feePpm !== undefined && hop.feePpm !== null
+      ? toStrictBigInt(hop.feePpm, 'feePpm', { min: 0n, max: MC_FEE_PPM - 1n })
+      : hop.feeBps !== undefined && hop.feeBps !== null
+        ? toStrictBigInt(hop.feeBps, 'feeBps', { min: 0n, max: MC_BPS - 1n }) * 100n
+        : 0n;
+    return (s * (MC_FEE_PPM - feePpm)) / MC_FEE_PPM;
+  } catch {
+    return null;
+  }
+}
+
+function buildUpperBoundPrescreenHops(optionsByHop) {
+  const best = [];
+  for (const legOptions of optionsByHop) {
+    if (!Array.isArray(legOptions) || legOptions.length === 0) return null;
+    let bestHop = null;
+    let bestScore = -1n;
+    for (const hop of legOptions) {
+      if (!hop || typeof hop !== 'object') continue;
+      if (!SUI_BEAM_VENUES.has(String(hop.venue || '').toLowerCase())) continue;
+      const score = hopNetSpotScore(hop);
+      if (score === null) return null;
+      if (score > bestScore) {
+        bestScore = score;
+        bestHop = hop;
+      }
+    }
+    if (!bestHop) return null;
+    best.push(bestHop);
+  }
+  return best;
+}
+
+/**
+ * Multi-hop (2-4 distinct pools) Sui route scanner across DeepBook V3, Cetus, Turbos & LST pools.
+ * Uses Sui native object digests inside `ExactHopQuoteCache` (checkpoint-only refreshes preserve
+ * hits; object digest mutations invalidate immediately), `feeAdjustedCyclePrescreen`,
+ * `RouteDependencyIndex`, `RoutePriorityQueue`, `DeterministicFailureCache`, and bounded
+ * `searchLiquidityAwareRoute`. Strictly disarmed dry-run planning (`SUI_MEV_LIVE_ARMED=0`).
+ */
+export function scanMultiHopSuiBeamRoutes({
+  routes = null,
+  optionsByHop = null,
+  routeId = 'sui-beam-route-0',
+  inputMist = null,
+  quoteHop = null,
+  quoteCache = new ExactHopQuoteCache(),
+  failureCache = new DeterministicFailureCache(),
+  depIndex = new RouteDependencyIndex(),
+  priorityQueue = new RoutePriorityQueue(),
+  updatedObjectIds = null,
+  checkpoint = null,
+  nowMs = Date.now(),
+  maxAgeMs = 5_000,
+  beamWidth = 4,
+  slippageBps = 2n,
+  gasCostMist = 0n,
+  flashFeeBps = 0n,
+  minNetProfitMist = 1n,
+  minHops = 2,
+  maxHops = 4,
+  env = process.env,
+} = {}) {
+  const armed = env?.SUI_MEV_LIVE_ARMED ?? '0';
+  if (armed !== '0') {
+    throw error('SUI_MEV_LIVE_ARMED must be 0 for dry-run multi-hop Sui beam scanning');
+  }
+
+  const normalizedRoutes = Array.isArray(routes)
+    ? routes
+    : Array.isArray(optionsByHop)
+      ? [{
+        id: routeId,
+        optionsByHop,
+        inputMist,
+        gasCostMist,
+        flashFeeBps,
+        checkpoint,
+        timestampMs: nowMs,
+      }]
+      : [];
+
+  const minNet = toStrictBigInt(minNetProfitMist, 'minNetProfitMist', { min: 1n });
+  const defaultGas = toStrictBigInt(gasCostMist, 'gasCostMist', { min: 0n });
+  const defaultFlashBps = toStrictBigInt(flashFeeBps, 'flashFeeBps', { min: 0n, max: MC_BPS - 1n });
+  const nowEpoch = epochMs(nowMs);
+  const maxAge = epochMs(maxAgeMs);
+
+  const routeMap = new Map();
+  for (let i = 0; i < normalizedRoutes.length; i += 1) {
+    const r = normalizedRoutes[i];
+    if (!r || typeof r !== 'object') continue;
+    const id = typeof r.id === 'string' && r.id.length > 0 ? r.id : `sui-route-${i}`;
+    const legs = r.optionsByHop;
+    if (!Array.isArray(legs)) continue;
+    const depIds = new Set();
+    for (const leg of legs) {
+      if (!Array.isArray(leg)) continue;
+      for (const hop of leg) {
+        const pid = hop?.objectId ?? hop?.poolId ?? hop?.pool?.id ?? hop?.id;
+        if (typeof pid === 'string' && pid.length > 0) depIds.add(pid);
+        for (const d of hop?.dependencies ?? []) {
+          const did = d?.objectId ?? d?.address ?? d?.poolId ?? d?.id;
+          if (typeof did === 'string' && did.length > 0) depIds.add(did);
+        }
+      }
+    }
+    depIndex.register(id, depIds);
+    routeMap.set(id, { ...r, id });
+    priorityQueue.set({
+      id,
+      hydration: r.hydration ?? 1,
+      executable: r.executable !== false,
+      lastServed: r.lastServed ?? 0,
+      liquidity: r.liquidity ?? 0n,
+      effectiveSpot: r.effectiveSpot ?? r.spot ?? 0,
+      receivedAt: r.receivedAt ?? i,
+    });
+  }
+
+  const affectedSet = updatedObjectIds !== null ? depIndex.routesAffectedBy(updatedObjectIds) : null;
+  let unaffectedSkipped = 0;
+  let prescreenedOut = 0;
+  let skippedDeterministicFailures = 0;
+  let staleSkipped = 0;
+  const results = [];
+  const profitableRoutes = [];
+  const beamStats = newBeamSearchStats();
+
+  const orderedIds = [];
+  const drained = [];
+  while (priorityQueue.size > 0) {
+    const item = priorityQueue.pop();
+    if (!item) break;
+    drained.push(item);
+    if (routeMap.has(item.id)) orderedIds.push(item.id);
+  }
+  for (const item of drained) priorityQueue.set(item);
+
+  for (const id of orderedIds) {
+    if (affectedSet !== null && !affectedSet.has(id)) {
+      unaffectedSkipped += 1;
+      continue;
+    }
+    const route = routeMap.get(id);
+    const legs = route.optionsByHop;
+    if (!Array.isArray(legs) || legs.length < minHops || legs.length > maxHops) {
+      results.push({ routeId: id, status: 'REJECTED', reason: 'HOP_COUNT_OUT_OF_RANGE', profitable: false });
+      continue;
+    }
+
+    const routeTs = route.timestampMs ?? nowEpoch;
+    let ageMs;
+    try {
+      ageMs = nowEpoch - epochMs(routeTs);
+    } catch {
+      staleSkipped += 1;
+      results.push({ routeId: id, status: 'SKIPPED', reason: 'INVALID_TIMESTAMP', profitable: false });
+      continue;
+    }
+    const isFresh = ageMs >= 0 && ageMs <= maxAge;
+    const freshnessState = isFresh ? 'fresh' : 'stale';
+    if (!isFresh) {
+      staleSkipped += 1;
+      results.push({ routeId: id, status: 'SKIPPED', reason: 'STALE_TELEMETRY', profitable: false });
+      continue;
+    }
+
+    let routeDeps;
+    try {
+      routeDeps = [];
+      for (const leg of legs) {
+        for (const hop of leg) {
+          if (SUI_BEAM_VENUES.has(String(hop?.venue || '').toLowerCase())) {
+            routeDeps.push(...extractSuiHopDependencies(hop));
+          }
+        }
+      }
+    } catch {
+      results.push({ routeId: id, status: 'REJECTED', reason: 'MISSING_SUI_OBJECT_DIGEST', profitable: false });
+      continue;
+    }
+
+    let routeDepDigest;
+    try {
+      routeDepDigest = canonicalDependencyContentDigest(routeDeps);
+    } catch {
+      results.push({ routeId: id, status: 'REJECTED', reason: 'CONFLICTING_OBJECT_DIGESTS', profitable: false });
+      continue;
+    }
+
+    if (failureCache.shouldSkip(id, routeDepDigest)) {
+      skippedDeterministicFailures += 1;
+      results.push({ routeId: id, status: 'SKIPPED', reason: 'DETERMINISTIC_FAILURE_CACHED', profitable: false });
+      continue;
+    }
+
+    const routeFlashBps = route.flashFeeBps !== undefined
+      ? toStrictBigInt(route.flashFeeBps, 'route.flashFeeBps', { min: 0n, max: MC_BPS - 1n })
+      : defaultFlashBps;
+    const upperBoundHops = buildUpperBoundPrescreenHops(legs);
+    let prescreen = null;
+    if (upperBoundHops !== null) {
+      const singlePath = legs.every((leg) => leg.length === 1);
+      prescreen = feeAdjustedCyclePrescreen(upperBoundHops, {
+        minHops,
+        maxHops,
+        flashFeeBps: routeFlashBps,
+        requireDistinctPools: singlePath,
+        requireClosedCycle: true,
+      });
+      if (!prescreen.passed) {
+        prescreenedOut += 1;
+        failureCache.record(id, routeDepDigest, { reason: prescreen.reason });
+        results.push({
+          routeId: id,
+          status: 'PRUNED',
+          reason: prescreen.reason,
+          prescreen,
+          profitable: false,
+        });
+        continue;
+      }
+    }
+
+    const routeInput = toStrictBigInt(route.inputMist ?? inputMist, 'inputMist', { min: 1n });
+    const routeGas = route.gasCostMist !== undefined
+      ? toStrictBigInt(route.gasCostMist, 'route.gasCostMist', { min: 0n })
+      : defaultGas;
+
+    let quoteHits = 0;
+    let quoteMisses = 0;
+    const cachedQuoter = (hop, amt) => {
+      const deps = extractSuiHopDependencies(hop);
+      const direction = hop.direction || `${hop.tokenIn ?? hop.from ?? 'IN'}->${hop.tokenOut ?? hop.to ?? 'OUT'}`;
+      const hopId = hop.poolId ?? hop.pool?.id ?? hop.id;
+      const entry = quoteCache.getOrCompute(
+        { hopId, direction, amountIn: amt, dependencies: deps, freshnessState },
+        () => (typeof quoteHop === 'function' ? quoteHop(hop, amt) : defaultSuiHopQuote(hop, amt)),
+      );
+      if (entry.hit) quoteHits += 1;
+      else quoteMisses += 1;
+      return entry.value;
+    };
+
+    const bestPath = searchLiquidityAwareRoute(legs, routeInput, cachedQuoter, {
+      beamWidth,
+      slippageBps,
+      requireClosedCycle: true,
+      filterHop: (hop) => SUI_BEAM_VENUES.has(String(hop?.venue || '').toLowerCase()),
+      stats: beamStats,
+    });
+
+    if (!bestPath) {
+      failureCache.record(id, routeDepDigest, { reason: 'NO_VIABLE_BEAM_ROUTE' });
+      results.push({
+        routeId: id,
+        status: 'REJECTED',
+        reason: 'NO_VIABLE_BEAM_ROUTE',
+        prescreen,
+        quoteHits,
+        quoteMisses,
+        profitable: false,
+      });
+      continue;
+    }
+
+    const flashFeeMist = routeFlashBps > 0n
+      ? (routeInput * routeFlashBps + MC_BPS - 1n) / MC_BPS
+      : 0n;
+    const grossProfitMist = bestPath.expectedOut - routeInput - flashFeeMist;
+    const netProfitMist = grossProfitMist - routeGas;
+    const profitable = netProfitMist >= minNet;
+    const winnerPrescreen = bestPath.hops.every((h) => (h.spotPriceWad ?? h.priceWad) !== undefined)
+      ? feeAdjustedCyclePrescreen(bestPath.hops, {
+        minHops,
+        maxHops,
+        flashFeeBps: routeFlashBps,
+        requireDistinctPools: true,
+        requireClosedCycle: true,
+      })
+      : prescreen;
+
+    const record = {
+      routeId: id,
+      status: profitable ? 'PROFITABLE' : 'UNPROFITABLE',
+      reason: profitable ? 'OK' : 'NET_PROFIT_BELOW_MINIMUM',
+      profitable,
+      dryRunOnly: true,
+      checkpoint: route.checkpoint ?? checkpoint,
+      inputMist: routeInput,
+      expectedOutMist: bestPath.expectedOut,
+      flashFeeMist,
+      gasCostMist: routeGas,
+      grossProfitMist,
+      netProfitMist,
+      poolIds: bestPath.poolIds,
+      venues: bestPath.hops.map((h) => h.venue),
+      hops: bestPath.hops,
+      hopOutputs: bestPath.hopOutputs,
+      bottleneckLiquidity: bestPath.bottleneckLiquidity,
+      prescreen: winnerPrescreen,
+      quoteHits,
+      quoteMisses,
+    };
+    results.push(record);
+    if (profitable) profitableRoutes.push(record);
+  }
+
+  profitableRoutes.sort((a, b) => {
+    if (a.netProfitMist !== b.netProfitMist) return a.netProfitMist > b.netProfitMist ? -1 : 1;
+    if (a.bottleneckLiquidity !== b.bottleneckLiquidity) {
+      return (a.bottleneckLiquidity ?? 0n) > (b.bottleneckLiquidity ?? 0n) ? -1 : 1;
+    }
+    return a.routeId < b.routeId ? -1 : a.routeId > b.routeId ? 1 : 0;
+  });
+
+  return {
+    dryRunOnly: true,
+    liveArmed: false,
+    liveBroadcastCapable: false,
+    broadcastsAttempted: 0,
+    checkpoint,
+    scannedRoutes: orderedIds.length - unaffectedSkipped,
+    unaffectedSkipped,
+    prescreenedOut,
+    skippedDeterministicFailures,
+    staleSkipped,
+    profitableCount: profitableRoutes.length,
+    best: profitableRoutes[0] ?? null,
+    profitableRoutes,
+    results,
+    cacheStats: quoteCache.stats(),
+    failureStats: failureCache.stats(),
+    beamStats,
+    depIndexSize: depIndex.size,
+  };
 }
 
 async function main(args) {
