@@ -86,8 +86,20 @@ def _sr(r: pd.Series, a: str, b: str) -> float:
     return float(sharpe(r[a:b], 365))
 
 
+def trades_in(w: pd.DataFrame, a: str, b: str) -> int:
+    """Position changes of the book `w` inside a..b only, counted as hl_multi._net counts them (a coin's weight changing on a day). `_net` counts
+    the whole panel, so a period report that used its count showed the same number for development and holdout (audit S20)."""
+    return int((w.diff().abs().fillna(0.0)[a:b] > 0).sum().sum())
+
+
 def judge(s, P, Q, F, a: str, b: str, controls: int = CONTROL_RUNS) -> dict:
-    r, n, w = book(s, P, Q, F)
+    """Every number is read on a..b. `controls` random-side draws are run for ANY period this is called for, development or holdout, and the
+    result says how many ran (`controls_run`) so a report whose controls never ran (audit S20: the holdout was once judged with 0) cannot pass
+    for one whose controls did."""
+    if controls < 0:
+        raise ValueError(f"controls must be >= 0, got {controls}")
+    r, n_all, w = book(s, P, Q, F)
+    n = trades_in(w, a, b)
     base, late = _sr(r, a, b), _sr(book(s, P, Q, F, delay=1)[0], a, b)
     double, free = _sr(book(s, P, Q, F, cost_mult=2.0)[0], a, b), _sr(book(s, P, Q, F, cost_mult=0.0)[0], a, b)
     glide = book(s, P, Q, F, banded=False)
@@ -96,7 +108,8 @@ def judge(s, P, Q, F, a: str, b: str, controls: int = CONTROL_RUNS) -> dict:
     traded = w.diff().abs().fillna(0.0)[a:b].sum(axis=1).mean() * 365
     traded_glide = glide[2].diff().abs().fillna(0.0)[a:b].sum(axis=1).mean() * 365
     rep = report(r[a:b].dropna(), n) if len(r[a:b].dropna()) > 2 else {}
-    return {"sharpe": base, "late": late, "double_cost": double, "before_cost": free, "trades": n,
+    return {"sharpe": base, "late": late, "double_cost": double, "before_cost": free, "trades": n, "trades_whole_sample": int(n_all),
+            "controls_run": len(sims), "control_seed": CONTROL_SEED,
             "control_mean": float(np.mean(sims)) if sims else 0.0, "control_sd": float(np.std(sims)) if sims else 0.0,
             "control_best": float(np.max(sims)) if sims else 0.0, "glide_no_band_sharpe": _sr(glide[0], a, b),
             "recorded_87_sharpe": _sr(recorded_87(s, P, Q, F), a, b), "traded_x_a_year": float(traded), "traded_glide_x_a_year": float(traded_glide),
@@ -121,7 +134,7 @@ def _note_opened(name: str = NAME, path: Optional[Path] = None) -> None:
 
 def _show(label: str, m: dict) -> None:
     print(f"{label:22s} SR {m['sharpe']:5.2f} (before costs {m['before_cost']:.2f}), late {m['late']:.2f}, double cost {m['double_cost']:.2f}, "
-          f"random side mean {m['control_mean']:.2f} best {m['control_best']:.2f}; glide without the band {m['glide_no_band_sharpe']:.2f}, "
+          f"random side mean {m['control_mean']:.2f} best {m['control_best']:.2f} ({m.get('controls_run', '?')} runs); glide without the band {m['glide_no_band_sharpe']:.2f}, "
           f"87 as recorded {m['recorded_87_sharpe']:.2f}; traded {m['traded_x_a_year']:.0f}x a year against {m['traded_glide_x_a_year']:.0f}x", flush=True)
 
 
@@ -139,12 +152,16 @@ def run(open_holdout: bool = False, loader: Optional[Callable] = None, scores_fn
         out["holdout"] = {"refused": "development did not pass, so the holdout stays locked"}
         print("the holdout is opened only after a development pass, so it stays locked", flush=True)
     elif open_holdout:
+        if controls < 1:       # the holdout is opened once; opening it with no control would burn it on a report that cannot be read (S20)
+            raise ValueError("the holdout is opened once and needs its random-side controls: controls must be >= 1")
         _note_opened(path=opened)
         h = judge(s, P, Q, F, HOLD_START, HOLD_END, controls)
         hok = passes_hold(h)
         out["holdout"] = {**h, "dates": [HOLD_START, HOLD_END], "passes": hok}
         _show(f"{NAME} HOLDOUT", h)
         print("SURVIVES the holdout: a forward paper book beside the others may be registered" if hok else "fails its holdout", flush=True)
+    hold = out["holdout"] if isinstance(out["holdout"], dict) else {}
+    out["controls_run"] = {"development": dev.get("controls_run"), "holdout": hold.get("controls_run")}     # None: that period was not judged
     out["verdict"] = final_verdict(ok, out["holdout"])
     return out
 
