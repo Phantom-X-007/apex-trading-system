@@ -49,6 +49,11 @@ import numpy as np
 import pandas as pd
 
 # Hyperliquid venue, friction, and risk constants (docs/GROUND_TRUTH.md §1.1 & §4)
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
+
 PERP_TAKER_BP: float = 4.5
 PERP_MAKER_BP: float = 1.5
 SLIP_LARGE_BP: float = 2.0
@@ -62,6 +67,20 @@ EULER_GAMMA: float = 0.5772156649015329
 KNOWN_HLP_VAULT_ADDRESSES = frozenset({"0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"})
 MAX_FINITE_PF: float = 10.0
 MAX_FINITE_BT_PF: float = 999.0
+
+# Wave 29-B G2 On-Chain Thermal Camera + M3/M9 Smart-Wallet Hit-Rate Decay Constants
+G2_VALID_WALLET_ROLES = frozenset({"TEAM", "VC", "FOUNDATION", "TREASURY"})
+G2_UNLOCK_MIN_INFLOW_USD: float = 500_000.0
+G2_UNLOCK_MIN_VOL_RATIO: float = 0.05
+G2_UNLOCK_NEAR_HOURS: float = 168.0
+G2_UNLOCK_IMMINENT_HOURS: float = 24.0
+G2_UNLOCK_MIN_SUPPLY_PCT: float = 0.02
+G2_UNLOCK_MAX_AGE_MS: int = 24 * 3_600_000
+M3_M9_MIN_HIT_RATE: float = 0.45
+M3_M9_DEFAULT_DECAY_HALFLIFE_DAYS: float = 14.0
+M3_M9_MAX_WALLET_STALENESS_DAYS: float = 7.0
+M3_M9_KOL_TIER_MULT: float = 1.15
+WHALE_RISK_REDUCTION_INTENTS = frozenset({"REDUCE_ONLY", "HALT", "FLATTEN"})
 
 # Standard APEX portfolio gates (apex/portfolio.py:26)
 PORTFOLIO_GATES: Dict[str, float] = {
@@ -1966,3 +1985,461 @@ def shuffled_label_null_control(
             "sharpes": [round(float(x), 4) for x in arr],
         }
     )
+
+
+# -------------------------------------------------------------------------------------- 5. Wave 29-B Opt-In Cross-Fusion
+#   - G2 On-Chain Thermal Camera (team/VC CEX inflows, unlock shock timing, cold-roof confluence)
+#   - M3/M9 Smart-Wallet Hit-Rate Decay Weighting (follow-delay & recency/hit-rate decay)
+def _assert_whale_paper_shadow_only(*, live: bool = False) -> None:
+    if live is not False:
+        raise PermissionError(
+            "Fail-closed: whale_vault_flow_alpha is strictly PAPER_SHADOW_ONLY "
+            "(LIVE_ORDER_CAPABLE=False); live=True is unconditionally prohibited."
+        )
+
+
+def _require_finite_num(value: Any, name: str, *, allow_zero: bool = True, allow_negative: bool = True) -> float:
+    """Strict numeric parser supporting int/float/Decimal/str; fails closed on bool/None/NaN/Inf."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    if hasattr(value, "is_finite") and callable(value.is_finite):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite (NaN/Inf rejected), got {value!r}")
+        out = float(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty string")
+        try:
+            out = float(s)
+        except ValueError as exc:
+            raise ValueError(f"{name} is not numeric: {value!r}") from exc
+    elif isinstance(value, (int, float, np.integer, np.floating)):
+        out = float(value)
+    else:
+        raise ValueError(f"{name} has unsupported type {type(value).__name__}")
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and out < 0.0:
+        raise ValueError(f"{name} must be non-negative, got {out!r}")
+    if not allow_zero and out == 0.0:
+        raise ValueError(f"{name} must be non-zero, got 0.0")
+    return 0.0 if abs(out) < 1e-18 else out
+
+
+def _require_epoch_ms(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer UTC epoch ms, got {value!r}")
+    iv = int(value)
+    if iv <= 0:
+        raise ValueError(f"{name} must be strictly positive, got {iv}")
+    return iv
+
+
+def score_g2_thermal_unlock_overlay(
+    unlock_events: Sequence[Mapping[str, Any]],
+    *,
+    decision_ts_ms: int,
+    max_age_ms: int = G2_UNLOCK_MAX_AGE_MS,
+    min_inflow_usd: Any = G2_UNLOCK_MIN_INFLOW_USD,
+    min_vol_ratio: Any = G2_UNLOCK_MIN_VOL_RATIO,
+    near_hours: Any = G2_UNLOCK_NEAR_HOURS,
+    imminent_hours: Any = G2_UNLOCK_IMMINENT_HOURS,
+    min_supply_pct: Any = G2_UNLOCK_MIN_SUPPLY_PCT,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29-B G2 on-chain thermal camera overlay (team/VC CEX inflows & unlock shock timing).
+
+    Connects `apex/ground_truth/thermal_and_onchain.py` Stream (a) & Coupling #12 (`G2 x M5`):
+      - Enforces strict point-in-time causality (`event_ts_ms <= decision_ts_ms`).
+      - Quarantines stale events (`decision_ts_ms - event_ts_ms > max_age_ms`).
+      - Flags active team/VC/foundation/treasury exchange inflows and imminent unlock shocks
+        (`hours_to_unlock <= 24h / 72h / 168h`), vetoing new LONG whale-copy entries into active
+        insider distribution and scoring high-conviction short pressure.
+      - Risk reductions (`reduce_only=True` or `order_intent in {"REDUCE_ONLY", "HALT", "FLATTEN"}`)
+        are NEVER blocked.
+    """
+    _assert_whale_paper_shadow_only(live=live)
+    if not isinstance(reduce_only, bool):
+        raise ValueError(f"reduce_only must be bool, got {reduce_only!r}")
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in WHALE_RISK_REDUCTION_INTENTS)
+
+    dec_ts = _require_epoch_ms(decision_ts_ms, "decision_ts_ms")
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    min_inflow = _require_finite_num(min_inflow_usd, "min_inflow_usd", allow_zero=False, allow_negative=False)
+    min_vr = _require_finite_num(min_vol_ratio, "min_vol_ratio", allow_zero=False, allow_negative=False)
+    near_h = _require_finite_num(near_hours, "near_hours", allow_zero=False, allow_negative=False)
+    imm_h = _require_finite_num(imminent_hours, "imminent_hours", allow_zero=False, allow_negative=False)
+    min_sup = _require_finite_num(min_supply_pct, "min_supply_pct", allow_zero=False, allow_negative=False)
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    stale_ids: List[str] = []
+    seen_ids: set[str] = set()
+
+    for idx, raw in enumerate(unlock_events):
+        if not isinstance(raw, Mapping):
+            raise TypeError(f"unlock_events[{idx}] must be a Mapping")
+        ev_id = str(raw.get("event_id") or f"g2_{idx}").strip()
+        if ev_id in seen_ids:
+            raise ValueError(f"Duplicate G2 unlock event_id: {ev_id!r}")
+        seen_ids.add(ev_id)
+
+        ev_ts = _require_epoch_ms(raw.get("event_ts_ms"), f"unlock_events[{idx}].event_ts_ms")
+        if ev_ts > dec_ts:
+            raise ValueError(
+                f"POINT_IN_TIME_VIOLATION: future G2 event {ev_id!r} event_ts_ms={ev_ts} > decision_ts_ms={dec_ts}"
+            )
+        if dec_ts - ev_ts > max_age_ms:
+            stale_ids.append(ev_id)
+            continue
+
+        coin = str(raw.get("coin") or raw.get("token") or "").strip().upper()
+        if not coin:
+            raise ValueError(f"unlock_events[{idx}] missing coin/token")
+        role = str(raw.get("wallet_role") or "TEAM").strip().upper()
+        if role not in G2_VALID_WALLET_ROLES:
+            raise ValueError(f"unlock_events[{idx}].wallet_role must be in {sorted(G2_VALID_WALLET_ROLES)}, got {role!r}")
+
+        inflow = _require_finite_num(raw.get("inflow_usd"), f"unlock_events[{idx}].inflow_usd", allow_negative=False)
+        vol = _require_finite_num(raw.get("daily_volume_usd"), f"unlock_events[{idx}].daily_volume_usd", allow_zero=False, allow_negative=False)
+        mcap = _require_finite_num(raw.get("circulating_mcap_usd"), f"unlock_events[{idx}].circulating_mcap_usd", allow_zero=False, allow_negative=False)
+        sup_pct = _require_finite_num(raw.get("upcoming_unlock_pct_supply", 0.0), f"unlock_events[{idx}].upcoming_unlock_pct_supply", allow_negative=False)
+        hrs_unlock = _require_finite_num(raw.get("hours_to_unlock", 9999.0), f"unlock_events[{idx}].hours_to_unlock", allow_negative=False)
+        rev_drop = (
+            _require_finite_num(raw["defi_revenue_drop_pct"], f"unlock_events[{idx}].defi_revenue_drop_pct")
+            if raw.get("defi_revenue_drop_pct") is not None
+            else 0.0
+        )
+        px_7d = (
+            _require_finite_num(raw["price_7d_return_pct"], f"unlock_events[{idx}].price_7d_return_pct")
+            if raw.get("price_7d_return_pct") is not None
+            else 0.0
+        )
+        grouped.setdefault(coin, []).append(
+            {
+                "event_id": ev_id,
+                "wallet_role": role,
+                "inflow_usd": inflow,
+                "daily_volume_usd": vol,
+                "circulating_mcap_usd": mcap,
+                "upcoming_unlock_pct_supply": sup_pct,
+                "hours_to_unlock": hrs_unlock,
+                "defi_revenue_drop_pct": rev_drop,
+                "price_7d_return_pct": px_7d,
+                "event_ts_ms": ev_ts,
+            }
+        )
+
+    per_coin: Dict[str, Dict[str, Any]] = {}
+    for coin in sorted(grouped.keys()):
+        evs = grouped[coin]
+        total_inflow = sum(e["inflow_usd"] for e in evs)
+        ref_vol = max(e["daily_volume_usd"] for e in evs)
+        ref_mcap = max(e["circulating_mcap_usd"] for e in evs)
+        min_hrs = min(e["hours_to_unlock"] for e in evs)
+        max_sup = max(e["upcoming_unlock_pct_supply"] for e in evs)
+        worst_rev_drop = min(e["defi_revenue_drop_pct"] for e in evs)
+        max_px_7d = max(e["price_7d_return_pct"] for e in evs)
+
+        vol_ratio = total_inflow / ref_vol
+        mcap_ratio = total_inflow / ref_mcap
+        inflow_triggered = bool(total_inflow >= min_inflow and vol_ratio >= min_vr)
+        unlock_shock = bool(0.0 < min_hrs <= near_h and max_sup >= min_sup)
+        imminent_unlock = bool(0.0 < min_hrs <= imm_h and max_sup >= min_sup)
+        cold_roof_confluence = bool(worst_rev_drop <= -0.25 and max_px_7d >= 0.15)
+
+        if imminent_unlock:
+            timing_mult = 1.50
+            timing_band = "IMMINENT_24H"
+        elif 0.0 < min_hrs <= 72.0 and max_sup >= min_sup:
+            timing_mult = 1.25
+            timing_band = "NEAR_72H"
+        elif unlock_shock:
+            timing_mult = 1.00
+            timing_band = "WINDOW_168H"
+        else:
+            timing_mult = 0.50
+            timing_band = "DISTANT"
+
+        base_intensity = min(1.0, (vol_ratio / max(min_vr, 1e-6)) * 0.45 + (max_sup / max(min_sup, 1e-6)) * 0.35)
+        if cold_roof_confluence:
+            base_intensity = min(1.0, base_intensity + 0.25)
+        short_pressure = min(1.0, base_intensity * timing_mult) if (inflow_triggered or unlock_shock) else 0.0
+        long_entry_veto = bool((inflow_triggered or unlock_shock) and not risk_red)
+        high_conv_short = bool(inflow_triggered and (unlock_shock or cold_roof_confluence))
+
+        per_coin[coin] = {
+            "coin": coin,
+            "event_count": len(evs),
+            "roles": sorted({e["wallet_role"] for e in evs}),
+            "total_inflow_usd": round(total_inflow, 2),
+            "inflow_to_daily_vol_ratio": round(vol_ratio, 6),
+            "inflow_to_mcap_ratio": round(mcap_ratio, 6),
+            "min_hours_to_unlock": round(min_hrs, 2),
+            "max_upcoming_unlock_pct_supply": round(max_sup, 6),
+            "unlock_timing_band": timing_band,
+            "inflow_triggered": inflow_triggered,
+            "unlock_shock_triggered": unlock_shock,
+            "imminent_unlock_24h": imminent_unlock,
+            "cold_roof_confluence_c12": cold_roof_confluence,
+            "short_pressure_score": round(short_pressure, 6),
+            "g2_short_bias": round(-short_pressure, 6),
+            "long_entry_veto": long_entry_veto,
+            "high_conviction_short": high_conv_short,
+            "risk_reduction_bypass": bool(risk_red),
+        }
+
+    return _json_safe(
+        {
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "decision_ts_ms": int(dec_ts),
+            "order_intent": intent,
+            "reduce_only": bool(risk_red),
+            "fresh_coin_count": len(per_coin),
+            "stale_event_ids": sorted(stale_ids),
+            "coins": per_coin,
+        }
+    )
+
+
+def compute_m3_m9_hit_rate_decay_weights(
+    wallet_metrics: Union[pd.DataFrame, Sequence[Mapping[str, Any]]],
+    *,
+    decision_ts_ms: int,
+    decay_halflife_days: Any = M3_M9_DEFAULT_DECAY_HALFLIFE_DAYS,
+    min_hit_rate: Any = M3_M9_MIN_HIT_RATE,
+    max_staleness_days: Any = M3_M9_MAX_WALLET_STALENESS_DAYS,
+    kol_tier_mult: Any = M3_M9_KOL_TIER_MULT,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29-B M3/M9 smart-wallet hit-rate decay weighting.
+
+    Connects `apex/meme_desk/copy_grad_rot.py` (M3 smart-wallet / M9 KOL copy) and
+    `apex/wallet_vetting_unified.py`:
+      - Enforces strict point-in-time causality (`last_trade_ts_ms <= decision_ts_ms`).
+      - Hard-excludes factory deployers, bundlers, circular wash-traders, HFT/MM/HLP wallets,
+        wallets failing follow-delay survivability, stale wallets (`> max_staleness_days`),
+        and wallets with negative 30d/90d net PnL or below-floor hit rate.
+      - Applies exponential recency decay (`2 ** (-age_days / decay_halflife_days)`) AND
+        hit-rate momentum decay (`hit_rate_30d / max(hit_rate_90d, 0.25)`) so decaying
+        wallets smoothly lose copy weight before dragging down performance.
+    """
+    _assert_whale_paper_shadow_only(live=live)
+    dec_ts = _require_epoch_ms(decision_ts_ms, "decision_ts_ms")
+    hl_days = _require_finite_num(decay_halflife_days, "decay_halflife_days", allow_zero=False, allow_negative=False)
+    min_hr = _require_finite_num(min_hit_rate, "min_hit_rate", allow_negative=False)
+    if min_hr >= 1.0:
+        raise ValueError(f"min_hit_rate must be < 1.0, got {min_hr!r}")
+    max_stale_d = _require_finite_num(max_staleness_days, "max_staleness_days", allow_zero=False, allow_negative=False)
+    kol_mult = _require_finite_num(kol_tier_mult, "kol_tier_mult", allow_zero=False, allow_negative=False)
+
+    if isinstance(wallet_metrics, pd.DataFrame):
+        rows = wallet_metrics.reset_index().to_dict(orient="records")
+    else:
+        rows = [dict(r) for r in wallet_metrics]
+
+    raw_weights: Dict[str, float] = {}
+    per_wallet: Dict[str, Dict[str, Any]] = {}
+    excluded: Dict[str, List[str]] = {}
+
+    for idx, row in enumerate(rows):
+        wallet = str(row.get("wallet") or row.get("address") or "").strip()
+        if not wallet:
+            raise ValueError(f"wallet_metrics[{idx}] missing wallet identifier")
+
+        last_ts = _require_epoch_ms(row.get("last_trade_ts_ms"), f"wallet[{wallet}].last_trade_ts_ms")
+        if last_ts > dec_ts:
+            raise ValueError(
+                f"POINT_IN_TIME_VIOLATION: wallet {wallet!r} last_trade_ts_ms={last_ts} > decision_ts_ms={dec_ts}"
+            )
+        hr_30 = _require_finite_num(row.get("hit_rate_30d", row.get("win_rate")), f"wallet[{wallet}].hit_rate_30d", allow_negative=False)
+        hr_90 = _require_finite_num(row.get("hit_rate_90d", hr_30), f"wallet[{wallet}].hit_rate_90d", allow_negative=False)
+        if hr_30 > 1.0 or hr_90 > 1.0:
+            raise ValueError(f"wallet[{wallet}] hit rates must lie in [0, 1]")
+        net_30 = _require_finite_num(row.get("net_30d", row.get("total_pnl_usd", 0.0)), f"wallet[{wallet}].net_30d")
+        net_90 = _require_finite_num(row.get("net_90d", net_30), f"wallet[{wallet}].net_90d")
+
+        is_factory = bool(row.get("is_factory", False))
+        is_bundler = bool(row.get("is_bundler", False))
+        is_wash = bool(row.get("is_wash", False))
+        is_mm = bool(row.get("is_hft_or_mm", False)) or (wallet.lower() in KNOWN_HLP_VAULT_ADDRESSES)
+        follow_ok = bool(row.get("follow_delay_ok", True))
+        is_kol = bool(row.get("is_kol", False))
+
+        age_days = float(dec_ts - last_ts) / 86_400_000.0
+        reasons: List[str] = []
+        if is_factory:
+            reasons.append("FACTORY_BLACKLIST")
+        if is_bundler:
+            reasons.append("BUNDLER_EXCLUDED")
+        if is_wash:
+            reasons.append("WASH_EXCLUDED")
+        if is_mm:
+            reasons.append("HFT_MM_HLP_EXCLUDED")
+        if not follow_ok:
+            reasons.append("FOLLOW_DELAY_FAILED")
+        if age_days > max_stale_d:
+            reasons.append("STALE_WALLET_EXCEEDED_ROTATION")
+        if net_30 <= 0.0 or net_90 <= 0.0:
+            reasons.append("NON_POSITIVE_PNL")
+        if hr_30 < min_hr:
+            reasons.append("HIT_RATE_BELOW_FLOOR")
+
+        recency_decay = 2.0 ** (-age_days / hl_days)
+        hr_momentum = max(0.25, min(1.50, hr_30 / max(hr_90, 0.25)))
+        tier = "M9_KOL" if is_kol else "M3_SMART"
+        tier_mult = kol_mult if is_kol else 1.0
+
+        if reasons:
+            excluded[wallet] = reasons
+            w_raw = 0.0
+        else:
+            edge_hr = max(0.0, hr_30 - min_hr)
+            w_raw = edge_hr * recency_decay * hr_momentum * tier_mult
+            if w_raw > 0.0:
+                raw_weights[wallet] = w_raw
+            else:
+                excluded[wallet] = ["ZERO_EDGE_WEIGHT"]
+
+        per_wallet[wallet] = {
+            "wallet": wallet,
+            "tier": tier,
+            "age_days": round(age_days, 4),
+            "hit_rate_30d": round(hr_30, 6),
+            "hit_rate_90d": round(hr_90, 6),
+            "recency_decay": round(recency_decay, 6),
+            "hit_rate_momentum": round(hr_momentum, 6),
+            "raw_weight": round(w_raw, 6),
+            "normalized_weight": 0.0,
+            "eligible": len(reasons) == 0 and w_raw > 0.0,
+            "exclude_reasons": reasons,
+        }
+
+    tot_raw = sum(raw_weights.values())
+    norm_weights: Dict[str, float] = {}
+    if tot_raw > 0.0:
+        for w in sorted(raw_weights.keys()):
+            nw = raw_weights[w] / tot_raw
+            norm_weights[w] = round(nw, 8)
+            per_wallet[w]["normalized_weight"] = round(nw, 8)
+        hhi = sum((v * v) for v in norm_weights.values())
+        eff_n = (1.0 / hhi) if hhi > 0.0 else 0.0
+        # Portfolio decay scale tracks mean recency * momentum across active wallets in [0, 1]
+        active_decays = [
+            min(1.0, per_wallet[w]["recency_decay"] * min(1.0, per_wallet[w]["hit_rate_momentum"]))
+            for w in norm_weights
+        ]
+        portfolio_decay_scale = sum(active_decays) / len(active_decays)
+    else:
+        eff_n = 0.0
+        portfolio_decay_scale = 0.0
+
+    return _json_safe(
+        {
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "decision_ts_ms": int(dec_ts),
+            "active_wallet_count": len(norm_weights),
+            "excluded_wallet_count": len(excluded),
+            "effective_wallet_count": round(eff_n, 4),
+            "portfolio_decay_scale": round(max(0.0, min(1.0, portfolio_decay_scale)), 6),
+            "weights": norm_weights,
+            "excluded_wallets": excluded,
+            "per_wallet": per_wallet,
+        }
+    )
+
+
+def apply_g2_and_m3_m9_fusion_causal(
+    base_weights_df: pd.DataFrame,
+    *,
+    g2_events: Sequence[Mapping[str, Any]] = (),
+    wallet_metrics_by_bar: Optional[Mapping[int, Sequence[Mapping[str, Any]]]] = None,
+    max_coin: float = 0.05,
+    max_gross: float = 2.0,
+    g2_short_tilt_weight: float = 0.02,
+    reduce_only_coins: Iterable[str] = (),
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> pd.DataFrame:
+    """Strictly causal bar-by-bar overlay fusing G2 thermal inflows & M3/M9 hit-rate decay onto whale flow weights.
+
+    At bar timestamp ``t``, ONLY G2 events with ``event_ts_ms <= t`` and wallet metrics at ``<= t``
+    are visible. Modifying or appending events strictly after ``t0`` leaves rows ``<= t0``
+    bit-for-bit identical. Risk reductions (`reduce_only_coins` / `HALT` / `FLATTEN`) are NEVER blocked.
+    """
+    _assert_whale_paper_shadow_only(live=live)
+    mc = _require_finite_num(max_coin, "max_coin", allow_zero=False, allow_negative=False)
+    mg = _require_finite_num(max_gross, "max_gross", allow_zero=False, allow_negative=False)
+    tilt = _require_finite_num(g2_short_tilt_weight, "g2_short_tilt_weight", allow_negative=False)
+    intent = str(order_intent or "ENTRY").strip().upper()
+    global_risk_red = intent in WHALE_RISK_REDUCTION_INTENTS
+    ro_set = {str(c).strip().upper() for c in reduce_only_coins}
+
+    if base_weights_df.empty:
+        return base_weights_df.copy()
+
+    out = pd.DataFrame(0.0, index=base_weights_df.index, columns=base_weights_df.columns, dtype=float)
+    utc_idx = _to_utc_naive_index(base_weights_df.index)
+    bar_ts_ms = (utc_idx.astype("int64") // 1_000_000).tolist()
+
+    for i, ts_ms in enumerate(bar_ts_ms):
+        if global_risk_red:
+            # HALT / FLATTEN / REDUCE_ONLY: immediately zero all positions, never blocked
+            out.iloc[i] = 0.0
+            continue
+
+        row_base = base_weights_df.iloc[i]
+        # Strictly causal slice: only G2 events with event_ts_ms <= ts_ms
+        causal_events = [ev for ev in g2_events if _require_epoch_ms(ev.get("event_ts_ms"), "event_ts_ms") <= ts_ms]
+        g2_rep = score_g2_thermal_unlock_overlay(causal_events, decision_ts_ms=ts_ms, live=False)
+        g2_coins = g2_rep["coins"]
+
+        decay_scale = 1.0
+        if wallet_metrics_by_bar is not None:
+            # Strictly causal lookup: latest wallet metrics key <= ts_ms
+            past_keys = [k for k in wallet_metrics_by_bar.keys() if int(k) <= ts_ms]
+            if past_keys:
+                latest_k = max(past_keys)
+                m3_rep = compute_m3_m9_hit_rate_decay_weights(
+                    wallet_metrics_by_bar[latest_k],
+                    decision_ts_ms=ts_ms,
+                    live=False,
+                )
+                decay_scale = float(m3_rep["portfolio_decay_scale"])
+
+        new_row: Dict[str, float] = {}
+        for col in base_weights_df.columns:
+            coin_u = str(col).strip().upper()
+            w_raw = float(row_base[col])
+            if not math.isfinite(w_raw):
+                w_raw = 0.0
+            if coin_u in ro_set:
+                new_row[col] = 0.0
+                continue
+            w = w_raw * decay_scale
+            g2_info = g2_coins.get(coin_u)
+            if g2_info is not None:
+                if g2_info["long_entry_veto"] and w > 0.0:
+                    w = 0.0
+                if g2_info["high_conviction_short"]:
+                    w = min(w, -min(mc, tilt * float(g2_info["short_pressure_score"])))
+            new_row[col] = max(-mc, min(mc, w))
+
+        gross = sum(abs(v) for v in new_row.values())
+        if gross > mg and gross > 0.0:
+            shrink = mg / gross
+            for col in new_row:
+                new_row[col] *= shrink
+
+        for col in base_weights_df.columns:
+            out.iat[i, out.columns.get_loc(col)] = round(new_row[col], 10)
+
+    return out

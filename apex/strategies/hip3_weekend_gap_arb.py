@@ -134,7 +134,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 import hashlib
 import itertools
 import json
@@ -4102,3 +4102,629 @@ def build_hip3_weekend_arb_summary(
     report_sha256 = hashlib.sha256(dumps_strict_json(payload_no_hash).encode("utf-8")).hexdigest()
     payload_no_hash["report_sha256"] = report_sha256
     return payload_no_hash
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-B Opt-In Deep Quant Cross-Fusion Helpers (Pure Stdlib / Exact Decimal)
+#   1) S1 overnight/weekend drift conditioning (`apex/sessions/session_desk.py`)
+#   2) O2 liquidation-cluster veto (Coupling #11, inverse C244)
+#   3) HIP-3 Growth Mode (90% fee discount) exact-Decimal net breakeven pricing
+# ---------------------------------------------------------------------------
+_HIP3_FUSION_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_HD0 = Decimal("0")
+_HD1 = Decimal("1")
+_HD2 = Decimal("2")
+_HD100 = Decimal("100")
+_HDBPS = Decimal("10000")
+_HQ4 = Decimal("0.0001")
+_HQ6 = Decimal("0.000001")
+
+HIP3_STANDARD_TAKER_BP_DEC: Decimal = Decimal("9.0")
+HIP3_STANDARD_MAKER_BP_DEC: Decimal = Decimal("3.0")
+HIP3_GROWTH_DISCOUNT_FRAC: Decimal = Decimal("0.90")   # 90% fee discount in HIP-3 Growth Mode
+HIP3_GROWTH_TAKER_BP_DEC: Decimal = Decimal("0.9")     # 9.0 * (1 - 0.90)
+HIP3_GROWTH_MAKER_BP_DEC: Decimal = Decimal("0.3")     # 3.0 * (1 - 0.90)
+
+S1_MIN_DRIFT_T_STAT: Decimal = Decimal("1.50")
+S1_MAX_DRIFT_BOOST: Decimal = Decimal("1.25")
+S1_MIN_DRIFT_DAMPEN: Decimal = Decimal("0.50")
+S1_COUNTER_HURDLE_MULT_MAX: Decimal = Decimal("1.35")
+
+O2_HIP3_VETO_DISTANCE_PCT: Decimal = Decimal("0.035")
+O2_HIP3_VETO_MIN_CLUSTER_USD: Decimal = Decimal("200000")
+HIP3_RISK_REDUCTION_INTENTS: frozenset[str] = frozenset({"REDUCE_ONLY", "HALT", "FLATTEN"})
+
+
+def _h_dec(
+    val: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+) -> Decimal:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {val!r}")
+    if isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, int):
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        d = Decimal(str(val))
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty string")
+        try:
+            d = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {val!r}") from exc
+    else:
+        raise ValueError(f"{name} has unsupported type {type(val).__name__}")
+    if not d.is_finite():
+        raise ValueError(f"{name} must be finite (NaN/sNaN/Inf rejected), got {val!r}")
+    if not allow_negative and d < _HD0:
+        raise ValueError(f"{name} must be non-negative, got {d}")
+    if not allow_zero and d == _HD0:
+        raise ValueError(f"{name} must be non-zero, got 0")
+    return _HD0 if d == _HD0 else d
+
+
+def _h_dec_str(val: Decimal) -> str:
+    if val == _HD0:
+        return "0"
+    rendered = format(val.normalize(), "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return "0" if rendered in ("", "-0") else rendered
+
+
+def _hip3_fusion_sha256(obj: Any) -> str:
+    def _norm(x: Any) -> Any:
+        if isinstance(x, Decimal):
+            if not x.is_finite():
+                raise ValueError(f"Non-finite Decimal in hash payload: {x!r}")
+            return _h_dec_str(x)
+        if isinstance(x, float):
+            if not math.isfinite(x):
+                raise ValueError(f"Non-finite float in hash payload: {x!r}")
+            return 0.0 if x == 0.0 else x
+        if isinstance(x, Mapping):
+            return {str(k): _norm(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(x, (list, tuple)):
+            return [_norm(v) for v in x]
+        return x
+
+    raw = json.dumps(_norm(obj), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def price_hip3_growth_mode_breakeven(
+    *,
+    ticker: str,
+    ts_ms: Optional[int] = None,
+    session_state: Optional[str] = None,
+    observed_half_spread_bp: Any = None,
+    use_maker: bool = False,
+    growth_mode: bool = True,
+    growth_discount_frac: Any = HIP3_GROWTH_DISCOUNT_FRAC,
+    expected_hold_hours: Any = Decimal("24"),
+    funding_rate_1h: Any = Decimal("0.00000625"),
+    xyz_funding_multiplier: Any = Decimal("0.5"),
+    btc_hedge_beta: Any = Decimal("0"),
+    dislocation_bp: Any = None,
+    capture_frac: Any = Decimal("0.55"),
+    safety_mult: Any = Decimal("2.15"),
+    cost_mult: Any = Decimal("1.0"),
+    fee_schedule: Optional[Hip3FeeSchedule] = None,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Exact-Decimal HIP-3 Growth Mode (90% fee discount) vs Standard Mode net breakeven pricing.
+
+    Computes exact round-trip execution cost (session-widened half-spread + fee + slippage +
+    optional BTC beta hedge leg + hourly funding drag) under Standard Mode (`9.0 bp` taker /
+    `3.0 bp` maker) and Growth Mode (`90%` discount: `0.9 bp` taker / `0.3 bp` maker), along
+    with exact breakeven dislocation thresholds.
+    """
+    assert_paper_shadow_only(live=live)
+    if not isinstance(use_maker, bool) or not isinstance(growth_mode, bool):
+        raise ValueError("use_maker and growth_mode must be bool")
+    sym = normalize_hip3_ticker(ticker)
+    sched = fee_schedule or Hip3FeeSchedule()
+
+    if session_state is not None:
+        sess = str(session_state).strip().upper()
+        if sess not in VALID_SESSIONS:
+            raise ValueError(f"session_state must be in {sorted(VALID_SESSIONS)}, got {session_state!r}")
+    elif ts_ms is not None:
+        sess = classify_hip3_session(ts_ms, sym)
+    else:
+        sess = SESSION_WEEKEND_CLOSED
+
+    disc = _h_dec(growth_discount_frac, "growth_discount_frac", allow_negative=False)
+    if disc < _HD0 or disc > _HD1:
+        raise ValueError(f"growth_discount_frac must lie in [0, 1], got {disc}")
+    hold_h = _h_dec(expected_hold_hours, "expected_hold_hours", allow_negative=False)
+    f_1h = _h_dec(funding_rate_1h, "funding_rate_1h")
+    xyz_mult = _h_dec(xyz_funding_multiplier, "xyz_funding_multiplier", allow_negative=False)
+    beta_abs = abs(_h_dec(btc_hedge_beta, "btc_hedge_beta"))
+    cap_f = _h_dec(capture_frac, "capture_frac", allow_zero=False, allow_negative=False)
+    if cap_f > _HD1:
+        raise ValueError(f"capture_frac must be <= 1, got {cap_f}")
+    s_mult = _h_dec(safety_mult, "safety_mult", allow_zero=False, allow_negative=False)
+    c_mult = _h_dec(cost_mult, "cost_mult", allow_zero=False, allow_negative=False)
+    obs_hs = (
+        None
+        if observed_half_spread_bp is None
+        else _h_dec(observed_half_spread_bp, "observed_half_spread_bp", allow_negative=False)
+    )
+    disloc_d = None if dislocation_bp is None else _h_dec(dislocation_bp, "dislocation_bp")
+
+    with localcontext(_HIP3_FUSION_CTX):
+        model_hs = _h_dec(sched.session_half_spread_bp(sess, sym), "model_hs", allow_negative=False)
+        eff_hs = max(model_hs, obs_hs) if obs_hs is not None else model_hs
+        eff_slip = _h_dec(sched.session_slippage_bp(sess), "session_slippage_bp", allow_negative=False)
+
+        std_fee_side = HIP3_STANDARD_MAKER_BP_DEC if use_maker else HIP3_STANDARD_TAKER_BP_DEC
+        growth_fee_side = std_fee_side * (_HD1 - disc)
+
+        btc_oneway = _HD0
+        if beta_abs > _HD0:
+            btc_fee = _h_dec(sched.btc_perp_maker_bp if use_maker else sched.btc_perp_taker_bp, "btc_fee", allow_negative=False)
+            btc_hs = _h_dec(sched.btc_half_spread_bp, "btc_hs", allow_negative=False)
+            btc_sl = _h_dec(sched.btc_slippage_bp, "btc_slip", allow_negative=False)
+            btc_oneway = beta_abs * (btc_hs + btc_fee + btc_sl)
+
+        # Round-trip execution cost (2 sides) scaled by cost_mult + conservative funding drag
+        funding_drag_bp = abs(f_1h) * xyz_mult * hold_h * _HDBPS
+        std_rt_exec_bp = _HD2 * (eff_hs + std_fee_side + eff_slip + btc_oneway) * c_mult
+        growth_rt_exec_bp = _HD2 * (eff_hs + growth_fee_side + eff_slip + btc_oneway) * c_mult
+        fee_savings_rt_bp = std_rt_exec_bp - growth_rt_exec_bp
+
+        std_total_cost_bp = std_rt_exec_bp + funding_drag_bp
+        growth_total_cost_bp = growth_rt_exec_bp + funding_drag_bp
+
+        std_breakeven_bp = ((s_mult * std_rt_exec_bp) + funding_drag_bp) / cap_f
+        growth_breakeven_bp = ((s_mult * growth_rt_exec_bp) + funding_drag_bp) / cap_f
+        breakeven_reduction_bp = std_breakeven_bp - growth_breakeven_bp
+
+        active_rt_bp = growth_rt_exec_bp if growth_mode else std_rt_exec_bp
+        active_total_cost_bp = growth_total_cost_bp if growth_mode else std_total_cost_bp
+        active_breakeven_bp = growth_breakeven_bp if growth_mode else std_breakeven_bp
+
+        if disloc_d is not None:
+            exp_gross_bp = cap_f * abs(disloc_d)
+            net_std_bp = exp_gross_bp - std_total_cost_bp
+            net_growth_bp = exp_gross_bp - growth_total_cost_bp
+            clears_std = abs(disloc_d) >= std_breakeven_bp and net_std_bp > _HD0
+            clears_growth = abs(disloc_d) >= growth_breakeven_bp and net_growth_bp > _HD0
+            clears_active = clears_growth if growth_mode else clears_std
+        else:
+            exp_gross_bp = None
+            net_std_bp = None
+            net_growth_bp = None
+            clears_std = None
+            clears_growth = None
+            clears_active = None
+
+    payload: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "ticker": sym,
+        "session_state": sess,
+        "use_maker": bool(use_maker),
+        "growth_mode": bool(growth_mode),
+        "growth_discount_frac_str": _h_dec_str(disc.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "effective_half_spread_bp_str": _h_dec_str(eff_hs.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "effective_slippage_bp_str": _h_dec_str(eff_slip.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "standard_fee_side_bp_str": _h_dec_str(std_fee_side.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "growth_fee_side_bp_str": _h_dec_str(growth_fee_side.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "funding_drag_bp_str": _h_dec_str(funding_drag_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "standard_rt_exec_cost_bp_str": _h_dec_str(std_rt_exec_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "growth_rt_exec_cost_bp_str": _h_dec_str(growth_rt_exec_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "fee_savings_rt_bp_str": _h_dec_str(fee_savings_rt_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "active_rt_exec_cost_bp_str": _h_dec_str(active_rt_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "active_total_cost_bp_str": _h_dec_str(active_total_cost_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "standard_breakeven_dislocation_bp_str": _h_dec_str(std_breakeven_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "growth_breakeven_dislocation_bp_str": _h_dec_str(growth_breakeven_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "active_breakeven_dislocation_bp_str": _h_dec_str(active_breakeven_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "breakeven_reduction_bp_str": _h_dec_str(breakeven_reduction_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "dislocation_bp_str": None if disloc_d is None else _h_dec_str(disloc_d.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "expected_gross_capture_bp_str": None if exp_gross_bp is None else _h_dec_str(exp_gross_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "net_edge_standard_bp_str": None if net_std_bp is None else _h_dec_str(net_std_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "net_edge_growth_bp_str": None if net_growth_bp is None else _h_dec_str(net_growth_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "clears_standard_breakeven": clears_std,
+        "clears_growth_breakeven": clears_growth,
+        "clears_active_breakeven": clears_active,
+    }
+    payload["snapshot_sha256"] = _hip3_fusion_sha256(payload)
+    return to_json_safe(payload)
+
+
+def evaluate_s1_overnight_weekend_drift_conditioning(
+    *,
+    ticker: str,
+    ts_ms: int,
+    proposed_side: int,
+    prior_overnight_returns_bp: Optional[Sequence[Any]] = None,
+    causal_overnight_drift_bp: Any = None,
+    causal_drift_t_stat: Any = None,
+    min_drift_t_stat: Any = S1_MIN_DRIFT_T_STAT,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal S1 overnight/weekend drift conditioning for HIP-3 `xyz:` perps.
+
+    Uses strictly prior closed overnight/weekend return prints (`<= t`) to modulate
+    contrarian fade sizing & z-score hurdle:
+      - Aligned with statistically significant S1 drift -> bounded boost up to `1.25x`.
+      - Fighting statistically significant S1 drift -> dampened down to `0.50x` + stricter hurdle.
+      - During `CASH_OPEN` or insignificant drift -> neutral `1.00x`.
+    """
+    assert_paper_shadow_only(live=live)
+    sym = normalize_hip3_ticker(ticker)
+    if proposed_side not in (1, -1):
+        raise ValueError(f"proposed_side must be +1 or -1, got {proposed_side!r}")
+    sess = classify_hip3_session(ts_ms, sym)
+    min_t = _h_dec(min_drift_t_stat, "min_drift_t_stat", allow_zero=False, allow_negative=False)
+
+    with localcontext(_HIP3_FUSION_CTX):
+        n_obs = 0
+        if prior_overnight_returns_bp is not None and len(prior_overnight_returns_bp) > 0:
+            vals = [_h_dec(v, f"prior_overnight_returns_bp[{i}]") for i, v in enumerate(prior_overnight_returns_bp)]
+            n_obs = len(vals)
+            mean_bp = sum(vals, _HD0) / Decimal(n_obs)
+            if n_obs >= 2:
+                var_bp = sum(((x - mean_bp) * (x - mean_bp) for x in vals), _HD0) / Decimal(n_obs - 1)
+                if var_bp > _HD0:
+                    se_bp = (var_bp / Decimal(n_obs)).sqrt()
+                    t_stat = mean_bp / se_bp
+                else:
+                    t_stat = _HD0
+            else:
+                t_stat = _HD0
+        else:
+            mean_bp = _HD0 if causal_overnight_drift_bp is None else _h_dec(causal_overnight_drift_bp, "causal_overnight_drift_bp")
+            t_stat = _HD0 if causal_drift_t_stat is None else _h_dec(causal_drift_t_stat, "causal_drift_t_stat")
+
+        in_offhours = sess in {SESSION_OVERNIGHT_CLOSED, SESSION_WEEKEND_CLOSED, SESSION_SUNDAY_REOPEN_CONVERGENCE}
+        significant = abs(t_stat) >= min_t and mean_bp != _HD0
+
+        if not in_offhours or not significant:
+            size_mult = _HD1
+            z_hurdle_mult = _HD1
+            alignment = "NEUTRAL"
+        else:
+            side_dec = Decimal(proposed_side)
+            strength = min(_HD1, (abs(t_stat) - min_t) / Decimal("2.0") + Decimal("0.25"))
+            if side_dec * mean_bp > _HD0:
+                size_mult = _HD1 + (S1_MAX_DRIFT_BOOST - _HD1) * strength
+                z_hurdle_mult = _HD1
+                alignment = "S1_DRIFT_ALIGNED_BOOST"
+            else:
+                size_mult = _HD1 - (_HD1 - S1_MIN_DRIFT_DAMPEN) * strength
+                z_hurdle_mult = _HD1 + (S1_COUNTER_HURDLE_MULT_MAX - _HD1) * strength
+                alignment = "S1_COUNTER_DRIFT_DAMPEN"
+
+    payload: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "ticker": sym,
+        "ts_ms": int(ts_ms),
+        "session_state": sess,
+        "proposed_side": int(proposed_side),
+        "n_prior_obs": int(n_obs),
+        "causal_overnight_drift_bp_str": _h_dec_str(mean_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "causal_drift_t_stat_str": _h_dec_str(t_stat.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "drift_significant": bool(significant and in_offhours),
+        "alignment": alignment,
+        "drift_size_mult_str": _h_dec_str(size_mult.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "z_hurdle_mult_str": _h_dec_str(z_hurdle_mult.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+    }
+    payload["snapshot_sha256"] = _hip3_fusion_sha256(payload)
+    return to_json_safe(payload)
+
+
+def _eval_hip3_o2_veto(
+    *,
+    proposed_side: int,
+    o2_veto_signal: Optional[Mapping[str, Any]],
+    mark_px: Any,
+    prev_mark_px: Any,
+    clusters: Optional[Sequence[Mapping[str, Any]]],
+    veto_distance_pct: Decimal,
+    veto_min_cluster_usd: Decimal,
+) -> Tuple[bool, str]:
+    """Evaluate O2 liquidation-cluster veto from either an exported O2 signal or raw clusters."""
+    if o2_veto_signal is not None:
+        if not isinstance(o2_veto_signal, Mapping):
+            raise TypeError(f"o2_veto_signal must be Mapping, got {type(o2_veto_signal).__name__}")
+        flag = bool(o2_veto_signal.get("weekend_fade_cascade_veto", o2_veto_signal.get("veto", False)))
+        if flag:
+            return True, str(o2_veto_signal.get("reason") or "O2_LIQUIDATION_CLUSTER_VETO")
+        return False, str(o2_veto_signal.get("reason") or "CLEAR")
+
+    if not clusters or mark_px is None or prev_mark_px is None:
+        return False, "NO_O2_CLUSTER_DATA"
+
+    m_px = _h_dec(mark_px, "mark_px", allow_zero=False, allow_negative=False)
+    pm_px = _h_dec(prev_mark_px, "prev_mark_px", allow_zero=False, allow_negative=False)
+    with localcontext(_HIP3_FUSION_CTX):
+        mom = (m_px - pm_px) / pm_px
+        target_side = "LONG" if proposed_side > 0 else "SHORT"
+        running_into = (mom < _HD0) if proposed_side > 0 else (mom > _HD0)
+        if not running_into:
+            return False, "CLEAR"
+        for idx, cl in enumerate(clusters):
+            if not isinstance(cl, Mapping):
+                raise TypeError(f"clusters[{idx}] must be Mapping")
+            c_side = str(cl.get("side") or "").strip().upper()
+            if c_side != target_side:
+                continue
+            is_dense = bool(cl.get("is_dense", True))
+            if not is_dense:
+                continue
+            c_ntl = _h_dec(cl.get("total_notional_usd", cl.get("notional_usd", 0)), f"clusters[{idx}].notional_usd", allow_negative=False)
+            if cl.get("distance_pct") is not None:
+                c_dist = _h_dec(cl["distance_pct"], f"clusters[{idx}].distance_pct", allow_negative=False)
+            else:
+                c_px = _h_dec(cl.get("center_px", cl.get("liq_px")), f"clusters[{idx}].center_px", allow_zero=False, allow_negative=False)
+                c_dist = abs(c_px - m_px) / m_px
+            if c_ntl >= veto_min_cluster_usd and c_dist <= veto_distance_pct:
+                return True, f"C244_RUNNING_INTO_DENSE_{target_side}_LIQ_CLUSTER"
+    return False, "CLEAR"
+
+
+def evaluate_hip3_weekend_fusion_gate(
+    *,
+    ticker: str,
+    ts_ms: int,
+    proposed_side: int,
+    dislocation_bp: Any,
+    observed_half_spread_bp: Any = None,
+    prior_overnight_returns_bp: Optional[Sequence[Any]] = None,
+    causal_overnight_drift_bp: Any = None,
+    causal_drift_t_stat: Any = None,
+    o2_veto_signal: Optional[Mapping[str, Any]] = None,
+    mark_px: Any = None,
+    prev_mark_px: Any = None,
+    clusters: Optional[Sequence[Mapping[str, Any]]] = None,
+    growth_mode: bool = True,
+    use_maker: bool = False,
+    expected_hold_hours: Any = Decimal("24"),
+    funding_rate_1h: Any = Decimal("0.00000625"),
+    btc_hedge_beta: Any = Decimal("0"),
+    earnings_blackout: bool = False,
+    macro_event_blackout: bool = False,
+    max_half_spread_bp: Any = Decimal("35.0"),
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 300_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29-B unified gate for HIP-3 `xyz:` weekend-gap & proxy-parity arbitrage.
+
+    Wires:
+      1. S1 overnight/weekend drift conditioning,
+      2. O2 liquidation-cluster veto (Coupling #11, inverse C244),
+      3. HIP-3 Growth Mode (90% fee discount) exact-Decimal net breakeven pricing.
+
+    Invariant: Risk reductions (`reduce_only=True` or `order_intent in {"REDUCE_ONLY", "HALT", "FLATTEN"}`)
+    are NEVER blocked — even under O2 cascade veto, blackout, or stale telemetry.
+    """
+    assert_paper_shadow_only(live=live)
+    if not isinstance(reduce_only, bool) or not isinstance(earnings_blackout, bool) or not isinstance(macro_event_blackout, bool):
+        raise ValueError("reduce_only, earnings_blackout, and macro_event_blackout must be bool")
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in HIP3_RISK_REDUCTION_INTENTS)
+    max_hs = _h_dec(max_half_spread_bp, "max_half_spread_bp", allow_zero=False, allow_negative=False)
+
+    # Freshness gate
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    telemetry_fresh = True
+    clock_status = "NO_CLOCK_GIVEN"
+    age_ms: Optional[int] = None
+    if telemetry_ts_ms is not None or now_ms is not None:
+        if telemetry_ts_ms is None or now_ms is None:
+            telemetry_fresh = False
+            clock_status = "INCOMPLETE_TELEMETRY_CLOCK"
+        else:
+            if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms <= 0:
+                raise ValueError(f"telemetry_ts_ms must be positive int, got {telemetry_ts_ms!r}")
+            if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0:
+                raise ValueError(f"now_ms must be positive int, got {now_ms!r}")
+            age_ms = now_ms - telemetry_ts_ms
+            if age_ms < 0:
+                telemetry_fresh = False
+                clock_status = "FUTURE_TELEMETRY"
+            elif age_ms > max_age_ms:
+                telemetry_fresh = False
+                clock_status = "STALE_TELEMETRY"
+            else:
+                clock_status = "FRESH"
+
+    # 1. S1 overnight/weekend drift conditioning
+    s1 = evaluate_s1_overnight_weekend_drift_conditioning(
+        ticker=ticker,
+        ts_ms=ts_ms,
+        proposed_side=proposed_side,
+        prior_overnight_returns_bp=prior_overnight_returns_bp,
+        causal_overnight_drift_bp=causal_overnight_drift_bp,
+        causal_drift_t_stat=causal_drift_t_stat,
+        live=False,
+    )
+
+    # 2. HIP-3 Growth Mode exact net breakeven pricing
+    pricing = price_hip3_growth_mode_breakeven(
+        ticker=ticker,
+        ts_ms=ts_ms,
+        observed_half_spread_bp=observed_half_spread_bp,
+        use_maker=use_maker,
+        growth_mode=growth_mode,
+        expected_hold_hours=expected_hold_hours,
+        funding_rate_1h=funding_rate_1h,
+        btc_hedge_beta=btc_hedge_beta,
+        dislocation_bp=dislocation_bp,
+        live=False,
+    )
+
+    # 3. O2 liquidation-cluster veto
+    o2_veto, o2_reason = _eval_hip3_o2_veto(
+        proposed_side=proposed_side,
+        o2_veto_signal=o2_veto_signal,
+        mark_px=mark_px,
+        prev_mark_px=prev_mark_px,
+        clusters=clusters,
+        veto_distance_pct=O2_HIP3_VETO_DISTANCE_PCT,
+        veto_min_cluster_usd=O2_HIP3_VETO_MIN_CLUSTER_USD,
+    )
+
+    eff_hs = Decimal(pricing["effective_half_spread_bp_str"])
+    s1_mult = Decimal(s1["drift_size_mult_str"])
+    z_h_mult = Decimal(s1["z_hurdle_mult_str"])
+    active_be = Decimal(pricing["active_breakeven_dislocation_bp_str"])
+    with localcontext(_HIP3_FUSION_CTX):
+        conditioned_be = (active_be * z_h_mult).quantize(_HQ4, rounding=ROUND_HALF_EVEN)
+    abs_disloc = abs(_h_dec(dislocation_bp, "dislocation_bp"))
+
+    reject_reasons: List[str] = []
+    if risk_red:
+        allowed = True
+        action = f"ALLOW_{intent}"
+        eff_weight_mult = _HD1
+    else:
+        if not telemetry_fresh:
+            reject_reasons.append(clock_status)
+        if earnings_blackout:
+            reject_reasons.append("EARNINGS_BLACKOUT")
+        if macro_event_blackout:
+            reject_reasons.append("MACRO_EVENT_BLACKOUT")
+        if eff_hs > max_hs:
+            reject_reasons.append("HALF_SPREAD_EXCEEDS_MAX")
+        if o2_veto:
+            reject_reasons.append(f"O2_CASCADE_VETO:{o2_reason}")
+        if not pricing["clears_active_breakeven"] or abs_disloc < conditioned_be:
+            reject_reasons.append("DISLOCATION_BELOW_GROWTH_NET_BREAKEVEN")
+        allowed = len(reject_reasons) == 0
+        action = "ENTER_HIP3_FUSED_FADE" if allowed else ("VETOED_O2_CASCADE" if o2_veto else "REJECTED_HIP3_FUSION")
+        eff_weight_mult = s1_mult if allowed else _HD0
+
+    payload: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "ticker": pricing["ticker"],
+        "ts_ms": int(ts_ms),
+        "session_state": pricing["session_state"],
+        "proposed_side": int(proposed_side),
+        "order_intent": intent,
+        "reduce_only": bool(risk_red),
+        "risk_reduction_bypass": bool(risk_red),
+        "allowed": bool(allowed),
+        "action": action,
+        "effective_weight_mult_str": _h_dec_str(eff_weight_mult.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+        "telemetry_fresh": bool(telemetry_fresh),
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "o2_cascade_veto": bool(o2_veto),
+        "o2_veto_reason": o2_reason,
+        "s1_conditioning": s1,
+        "growth_pricing": pricing,
+        "conditioned_breakeven_dislocation_bp_str": _h_dec_str(conditioned_be),
+        "reject_reasons": reject_reasons,
+    }
+    payload["snapshot_sha256"] = _hip3_fusion_sha256(payload)
+    return to_json_safe(payload)
+
+
+def evaluate_hip3_fusion_series_causal(
+    bars: Sequence[Hip3MarketBar],
+    *,
+    growth_mode: bool = True,
+    use_maker: bool = False,
+    o2_veto_by_ts: Optional[Mapping[int, Mapping[str, Any]]] = None,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal chronological HIP-3 fusion evaluator with deterministic `prefix_sha256`."""
+    assert_paper_shadow_only(live=live)
+    prior_offhours_rets_bp: List[Decimal] = []
+    last_cash_ref_px: Optional[Decimal] = None
+    prev_px: Optional[Decimal] = None
+    prev_ts: Optional[int] = None
+    rows: List[Dict[str, Any]] = []
+    o2_map = dict(o2_veto_by_ts or {})
+
+    with localcontext(_HIP3_FUSION_CTX):
+        for idx, bar in enumerate(bars):
+            close_ms = bar.bar_close_ms
+            if prev_ts is not None and close_ms < prev_ts:
+                raise ValueError(f"Non-monotonic bar_close_ms at index {idx}")
+            prev_ts = close_ms
+
+            sym = normalize_hip3_ticker(bar.ticker)
+            sess = bar.session_override or classify_hip3_session(close_ms, sym)
+            mid_d = _h_dec(bar.perp_mid, f"bars[{idx}].perp_mid", allow_zero=False, allow_negative=False)
+
+            if last_cash_ref_px is None or sess == SESSION_CASH_OPEN:
+                last_cash_ref_px = mid_d
+
+            disloc_bp = ((mid_d / last_cash_ref_px) - _HD1) * _HDBPS
+            proposed_side = -1 if disloc_bp >= _HD0 else 1
+
+            obs_hs_bp: Optional[Decimal] = None
+            if bar.perp_bid is not None and bar.perp_ask is not None:
+                b_d = _h_dec(bar.perp_bid, f"bars[{idx}].perp_bid", allow_zero=False, allow_negative=False)
+                a_d = _h_dec(bar.perp_ask, f"bars[{idx}].perp_ask", allow_zero=False, allow_negative=False)
+                if a_d > b_d:
+                    obs_hs_bp = ((a_d - b_d) / (_HD2 * mid_d)) * _HDBPS
+
+            gate = evaluate_hip3_weekend_fusion_gate(
+                ticker=sym,
+                ts_ms=close_ms,
+                proposed_side=proposed_side,
+                dislocation_bp=disloc_bp,
+                observed_half_spread_bp=obs_hs_bp,
+                prior_overnight_returns_bp=prior_offhours_rets_bp,
+                o2_veto_signal=o2_map.get(close_ms),
+                growth_mode=growth_mode,
+                use_maker=use_maker,
+                funding_rate_1h=bar.funding_rate_1h,
+                earnings_blackout=bar.earnings_blackout,
+                macro_event_blackout=bar.macro_event_blackout,
+                telemetry_ts_ms=close_ms,
+                now_ms=bar.arrival_ts_ms,
+                live=False,
+            )
+            rows.append(
+                {
+                    "index": idx,
+                    "bar_close_ms": int(close_ms),
+                    "ticker": sym,
+                    "session_state": sess,
+                    "dislocation_bp_str": _h_dec_str(disloc_bp.quantize(_HQ4, rounding=ROUND_HALF_EVEN)),
+                    "gate": gate,
+                }
+            )
+
+            # Strictly causal update AFTER scoring bar `idx` so bar `idx` never peeks at its own return
+            if prev_px is not None and sess in {SESSION_OVERNIGHT_CLOSED, SESSION_WEEKEND_CLOSED, SESSION_SUNDAY_REOPEN_CONVERGENCE}:
+                ret_bp = ((mid_d / prev_px) - _HD1) * _HDBPS
+                prior_offhours_rets_bp.append(ret_bp)
+            prev_px = mid_d
+
+    return to_json_safe(
+        {
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "rows": rows,
+            "prefix_sha256": _hip3_fusion_sha256(rows),
+        }
+    )

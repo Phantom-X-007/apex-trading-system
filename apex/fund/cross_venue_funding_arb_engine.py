@@ -29,7 +29,7 @@ Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP
+from decimal import Context, Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 import hashlib
 import hmac
 import json
@@ -48,10 +48,12 @@ SCHEMA_VERSION: str = "APEX_CROSS_VENUE_XARB_ENGINE_V1"
 ENGINE_ID: str = "cross_venue_funding_arb_engine"
 ENGINE_VERSION: str = "25.2.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
 # What this engine does inside the paper/shadow tier (it never sends orders).
 ENGINE_ROLE: str = "DRY_RUN_DELTA_NEUTRAL_PLANNER"
 PROVENANCE_TIER: str = "LIVE_PUBLIC_XARB_PLAN"
 LIVE_ORDER_CAPABLE: bool = False
+live_order_capable: bool = False
 API_KEYS_USED: bool = False
 DEFAULT_SUBDIR: str = "state/paper/xarb_engine"
 USER_AGENT: str = "APEX-XArbEngine/1.0"
@@ -502,3 +504,565 @@ def run_xarb_engine_tick(
             except OSError:
                 pass
     return plan
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-B Opt-In Deep Quant Cross-Fusion Helpers (Pure Lane A / Exact Decimal)
+#   1) R1/R2 USD rate-map financing floor (spread > 200 bp net of cheapest financing)
+#   2) O4 manipulation-radar veto (APEX_SELF_DEFENCE_NO_HOLD)
+#   3) H5/H6/H7 venue settlement-clock awareness (HL 1h vs Binance/Bybit/OKX 4h/8h
+#      + funding-cap dislocation)
+# ---------------------------------------------------------------------------
+_XARB_FUSION_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_XD0 = Decimal("0")
+_XD1 = Decimal("1")
+_XD2 = Decimal("2")
+_XD24 = Decimal("24")
+_XD100 = Decimal("100")
+_XD365 = Decimal("365")
+_XDBPS = Decimal("10000")
+_XQ4 = Decimal("0.0001")
+_XHOUR_MS = 3_600_000
+
+MIN_NET_SPREAD_OVER_FINANCING_BP: Decimal = Decimal("200")   # Strict > 200 bp (2.00%/yr) net of cheapest financing
+XARB_BOX_STRESS_BLOCK_BP: Decimal = Decimal("100")
+XARB_BOX_STRESS_CRISIS_BP: Decimal = Decimal("130")
+HL_FUNDING_CAP_1H_DEC: Decimal = Decimal("0.005")            # +/- 0.50%/h HL native cap
+H7_CAP_PIN_UTIL_THRESHOLD: Decimal = Decimal("0.90")
+H7_MIN_CONVERGENCE_PREMIUM_DEC: Decimal = Decimal("0.0025")  # 25 bp residual premium
+O4_THIN_DEPTH_MAX_USD: Decimal = Decimal("250000")
+O4_PUMP_PCT_ALERT: Decimal = Decimal("0.50")
+O4_SINGLE_ACCOUNT_OI_SHARE_ALERT: Decimal = Decimal("0.30")
+O4_LOW_CAP_MAX_MCAP_USD: Decimal = Decimal("150000000")
+O4_BAD_DEBT_MIN_USD: Decimal = Decimal("100000")
+SUPPORTED_CEX_VENUES: frozenset[str] = frozenset({"binance", "bybit", "okx"})
+SUPPORTED_SETTLEMENT_INTERVALS_H: Tuple[int, ...] = (1, 4, 8)
+XARB_RISK_REDUCTION_INTENTS: frozenset[str] = frozenset({"REDUCE_ONLY", "HALT", "FLATTEN"})
+
+
+def _dec_strict(
+    val: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+) -> Decimal:
+    """Strictly parse Decimal/int/str/finite-float; fail closed on bool, None, NaN, sNaN, Inf."""
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {val!r}")
+    if isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, int):
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        d = Decimal(str(val))
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty string")
+        try:
+            d = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid decimal: {val!r}") from exc
+    else:
+        raise ValueError(f"{name} has unsupported type {type(val).__name__}")
+    if not d.is_finite():
+        raise ValueError(f"{name} must be finite (NaN/Inf rejected), got {val!r}")
+    if not allow_negative and d < _XD0:
+        raise ValueError(f"{name} must be non-negative, got {d}")
+    if not allow_zero and d == _XD0:
+        raise ValueError(f"{name} must be non-zero, got 0")
+    return _XD0 if d == _XD0 else d
+
+
+def _dec_canon(val: Decimal) -> str:
+    if val == _XD0:
+        return "0"
+    rendered = format(val.normalize(), "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return "0" if rendered in ("", "-0") else rendered
+
+
+def _xarb_sha256(obj: Any) -> str:
+    def _clean(x: Any) -> Any:
+        if isinstance(x, Decimal):
+            if not x.is_finite():
+                raise ValueError(f"Non-finite Decimal in hash payload: {x!r}")
+            return _dec_canon(x)
+        if isinstance(x, float):
+            if not math.isfinite(x):
+                raise ValueError(f"Non-finite float in hash payload: {x!r}")
+            return 0.0 if x == 0.0 else x
+        if isinstance(x, Mapping):
+            return {str(k): _clean(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(x, (list, tuple)):
+            return [_clean(v) for v in x]
+        return x
+
+    raw = json.dumps(_clean(obj), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _count_settlements_utc(entry_ms: int, exit_ms: int, interval_h: int) -> int:
+    if exit_ms <= entry_ms:
+        return 0
+    step_ms = interval_h * _XHOUR_MS
+    k_first = (entry_ms // step_ms) + 1
+    first_settle = k_first * step_ms
+    if first_settle > exit_ms:
+        return 0
+    return ((exit_ms - first_settle) // step_ms) + 1
+
+
+def _evaluate_o4_veto_input(o4_radar: Optional[Mapping[str, Any]]) -> Tuple[bool, str, bool]:
+    """Parse an O4 manipulation-radar payload or raw oracle metrics into (veto, reason, force_flatten)."""
+    if o4_radar is None:
+        return False, "NO_O4_ALERT", False
+    if not isinstance(o4_radar, Mapping):
+        raise TypeError(f"o4_radar must be a Mapping or None, got {type(o4_radar).__name__}")
+
+    # Direct verdict from apex.liq_desk.cascade_and_radar.evaluate_o4_manipulation_radar
+    self_def = o4_radar.get("self_defence")
+    if isinstance(self_def, Mapping):
+        if bool(self_def.get("apex_self_defence_no_hold")) or str(self_def.get("verdict", "")).upper() == "APEX_SELF_DEFENCE_NO_HOLD":
+            return True, str(self_def.get("reason") or "APEX_SELF_DEFENCE_NO_HOLD"), True
+    if bool(o4_radar.get("attack_detected")) or bool(o4_radar.get("apex_self_defence_no_hold")):
+        types = o4_radar.get("attack_types") or ["MANIPULATION_DETECTED"]
+        return True, f"APEX_SELF_DEFENCE_NO_HOLD:{','.join(str(t) for t in types)}", True
+
+    # Raw detector metrics fallback (Mango / JELLY signature)
+    reasons: List[str] = []
+    if "spot_pump_pct" in o4_radar and "spot_depth_2pct_usd" in o4_radar:
+        pump = _dec_strict(o4_radar["spot_pump_pct"], "o4_radar.spot_pump_pct")
+        depth = _dec_strict(o4_radar["spot_depth_2pct_usd"], "o4_radar.spot_depth_2pct_usd", allow_zero=False, allow_negative=False)
+        if pump >= O4_PUMP_PCT_ALERT and depth <= O4_THIN_DEPTH_MAX_USD:
+            reasons.append("THIN_SPOT_ORACLE_PUMP")
+    if "top_account_oi_share" in o4_radar and "perp_market_cap_usd" in o4_radar:
+        oi_share = _dec_strict(o4_radar["top_account_oi_share"], "o4_radar.top_account_oi_share", allow_negative=False)
+        mcap = _dec_strict(o4_radar["perp_market_cap_usd"], "o4_radar.perp_market_cap_usd", allow_zero=False, allow_negative=False)
+        if oi_share >= O4_SINGLE_ACCOUNT_OI_SHARE_ALERT and mcap <= O4_LOW_CAP_MAX_MCAP_USD:
+            reasons.append("SINGLE_ACCOUNT_LOW_CAP_OI_CONCENTRATION")
+    if "bad_debt_usd" in o4_radar:
+        bad_debt = _dec_strict(o4_radar["bad_debt_usd"], "o4_radar.bad_debt_usd", allow_negative=False)
+        if bad_debt >= O4_BAD_DEBT_MIN_USD:
+            reasons.append("BAD_DEBT_PRINTED")
+    if reasons:
+        return True, f"APEX_SELF_DEFENCE_NO_HOLD:{','.join(reasons)}", True
+    return False, "CLEAR", False
+
+
+def evaluate_xarb_pair_fusion(
+    *,
+    coin: str,
+    hl_funding_rate_1h: Any,
+    cex_venue: str,
+    cex_funding_rate: Any,
+    cex_interval_h: int = 8,
+    now_ms: int,
+    telemetry_ts_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    rate_map: Optional[Mapping[str, Any]] = None,
+    cheapest_financing_apr_pct: Any = None,
+    box_spread_over_tbill_bp: Any = None,
+    o4_radar: Optional[Mapping[str, Any]] = None,
+    expected_hold_days: Any = Decimal("7"),
+    rt_cost_bp: Any = None,
+    min_net_spread_over_financing_bp: Any = MIN_NET_SPREAD_OVER_FINANCING_BP,
+    hl_cap_hourly: Any = HL_FUNDING_CAP_1H_DEC,
+    perp_spot_premium: Any = None,
+    prev_perp_spot_premium: Any = None,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29-B cross-fusion gate for delta-neutral cross-venue funding arbitrage.
+
+    Wires:
+      1. R1/R2 USD rate-map financing floor (strictly requires net carry spread > 200 bp/yr
+         over cheapest USD financing and blocks new leveraged entries under box stress >= 100 bp),
+      2. O4 manipulation-radar veto (immediate APEX_SELF_DEFENCE_NO_HOLD zero-size protection),
+      3. H5/H6/H7 venue settlement-clock awareness (HL 1h vs Binance/Bybit/OKX 4h/8h/dynamic-1h
+         clock normalization, settlement-window phase, settlement count mismatch, and H7 funding-cap
+         dislocation pinning guard).
+
+    Risk reductions (`reduce_only=True` or `order_intent` in `{"REDUCE_ONLY", "HALT", "FLATTEN"}`)
+    are NEVER blocked.
+    """
+    if live is not False:
+        raise PermissionError(
+            "CONSTITUTIONAL_GUARD: cross_venue_funding_arb_engine ships DRY_RUN (LIVE_ORDER_CAPABLE=False)."
+        )
+    if not isinstance(reduce_only, bool):
+        raise ValueError(f"reduce_only must be bool, got {reduce_only!r}")
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in XARB_RISK_REDUCTION_INTENTS)
+
+    sym = str(coin or "").strip().upper()
+    if not sym:
+        raise ValueError("coin must be a non-empty string")
+    venue = str(cex_venue or "").strip().lower()
+    if venue not in SUPPORTED_CEX_VENUES:
+        raise ValueError(f"cex_venue must be one of {sorted(SUPPORTED_CEX_VENUES)}, got {cex_venue!r}")
+    if isinstance(cex_interval_h, bool) or not isinstance(cex_interval_h, int) or cex_interval_h not in SUPPORTED_SETTLEMENT_INTERVALS_H:
+        raise ValueError(f"cex_interval_h must be in {SUPPORTED_SETTLEMENT_INTERVALS_H}, got {cex_interval_h!r}")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0:
+        raise ValueError(f"now_ms must be a positive int, got {now_ms!r}")
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be a non-negative int, got {max_age_ms!r}")
+
+    hl_r = _dec_strict(hl_funding_rate_1h, "hl_funding_rate_1h")
+    cex_r = _dec_strict(cex_funding_rate, "cex_funding_rate")
+    hold_d = _dec_strict(expected_hold_days, "expected_hold_days", allow_zero=False, allow_negative=False)
+    rt_bp = (
+        ROUND_TRIP_COST_BP.get(venue, Decimal("27.0"))
+        if rt_cost_bp is None
+        else _dec_strict(rt_cost_bp, "rt_cost_bp", allow_negative=False)
+    )
+    min_floor_bp = _dec_strict(min_net_spread_over_financing_bp, "min_net_spread_over_financing_bp", allow_negative=False)
+    hl_cap = _dec_strict(hl_cap_hourly, "hl_cap_hourly", allow_zero=False, allow_negative=False)
+
+    # Freshness check
+    ts_eff = now_ms if telemetry_ts_ms is None else telemetry_ts_ms
+    if isinstance(ts_eff, bool) or not isinstance(ts_eff, int) or ts_eff <= 0:
+        raise ValueError(f"telemetry_ts_ms must be a positive int, got {ts_eff!r}")
+    age_ms = now_ms - ts_eff
+    telemetry_fresh = 0 <= age_ms <= max_age_ms
+    clock_status = "FRESH" if telemetry_fresh else ("FUTURE_TELEMETRY" if age_ms < 0 else "STALE_TELEMETRY")
+
+    # 1. Resolve R1/R2 financing cost & box-stress gate
+    borrow_apr_pct: Optional[Decimal] = None
+    borrow_source: Optional[str] = None
+    box_bp: Optional[Decimal] = None
+    stress_allow_borrow: bool = True
+    stress_regime: str = "NORMAL"
+
+    if rate_map is not None:
+        if not isinstance(rate_map, Mapping):
+            raise TypeError(f"rate_map must be a Mapping, got {type(rate_map).__name__}")
+        ladder = rate_map.get("borrow_ladder") or []
+        if ladder and isinstance(ladder[0], Mapping) and ladder[0].get("effective_borrow_apr_pct") is not None:
+            borrow_apr_pct = _dec_strict(ladder[0]["effective_borrow_apr_pct"], "rate_map.effective_borrow_apr_pct", allow_negative=False)
+            borrow_source = str(ladder[0].get("quote_id") or ladder[0].get("venue") or "rate_map")
+        sg = rate_map.get("stress_gate")
+        if isinstance(sg, Mapping):
+            stress_regime = str(sg.get("regime") or "UNKNOWN_FAIL_CLOSED").upper()
+            stress_allow_borrow = bool(sg.get("allow_new_borrowing", False))
+            if sg.get("box_over_tbill_bp") is not None:
+                box_bp = _dec_strict(sg["box_over_tbill_bp"], "stress_gate.box_over_tbill_bp")
+
+    if cheapest_financing_apr_pct is not None:
+        borrow_apr_pct = _dec_strict(cheapest_financing_apr_pct, "cheapest_financing_apr_pct", allow_negative=False)
+        borrow_source = borrow_source or "explicit_financing_floor"
+
+    if box_spread_over_tbill_bp is not None:
+        box_bp = _dec_strict(box_spread_over_tbill_bp, "box_spread_over_tbill_bp")
+        if box_bp >= XARB_BOX_STRESS_CRISIS_BP:
+            stress_regime = "CRISIS"
+            stress_allow_borrow = False
+        elif box_bp >= XARB_BOX_STRESS_BLOCK_BP:
+            stress_regime = "STRESS"
+            stress_allow_borrow = False
+        elif box_bp >= Decimal("60"):
+            stress_regime = "ELEVATED"
+            stress_allow_borrow = True
+        else:
+            stress_regime = "NORMAL"
+            stress_allow_borrow = True
+
+    # 2. Exact H5/H6/H7 settlement-clock normalization & cap dislocation check
+    with localcontext(_XARB_FUSION_CTX):
+        hl_ann_pct = (hl_r * _XD24 * _XD365 * _XD100).quantize(_XQ4, rounding=ROUND_HALF_EVEN)
+        cex_ann_pct = (cex_r * (_XD24 / Decimal(cex_interval_h)) * _XD365 * _XD100).quantize(_XQ4, rounding=ROUND_HALF_EVEN)
+        signed_spread_ann_pct = (hl_ann_pct - cex_ann_pct).quantize(_XQ4, rounding=ROUND_HALF_EVEN)
+        gross_spread_ann_pct = abs(signed_spread_ann_pct)
+        amort_cost_ann_pct = ((rt_bp / _XD100) * (_XD365 / hold_d)).quantize(_XQ4, rounding=ROUND_HALF_EVEN)
+
+        if borrow_apr_pct is not None:
+            net_over_fin_apr_pct = (gross_spread_ann_pct - amort_cost_ann_pct - borrow_apr_pct).quantize(_XQ4, rounding=ROUND_HALF_EVEN)
+            net_over_fin_bp = (net_over_fin_apr_pct * _XD100).quantize(_XQ4, rounding=ROUND_HALF_EVEN)
+        else:
+            net_over_fin_apr_pct = None
+            net_over_fin_bp = None
+
+        # H5 settlement-window phase on CEX discrete clock
+        step_ms = cex_interval_h * _XHOUR_MS
+        prev_settle_ms = (now_ms // step_ms) * step_ms
+        next_settle_ms = prev_settle_ms + step_ms
+        if now_ms - prev_settle_ms < _XHOUR_MS:
+            h5_phase = "POST_SETTLEMENT"
+            h5_anchor_settle_ms = prev_settle_ms
+        elif next_settle_ms - now_ms <= _XHOUR_MS:
+            h5_phase = "PRE_SETTLEMENT"
+            h5_anchor_settle_ms = next_settle_ms
+        else:
+            h5_phase = "OFF_WINDOW"
+            h5_anchor_settle_ms = next_settle_ms
+
+        # H6 schedule-mismatch settlement counts over next 24h window
+        window_end_ms = now_ms + (24 * _XHOUR_MS)
+        hl_settlements_24h = _count_settlements_utc(now_ms, window_end_ms, 1)
+        cex_settlements_24h = _count_settlements_utc(now_ms, window_end_ms, cex_interval_h)
+        h6_interval_shortened = cex_interval_h < 8
+        h6_shortening_label = f"8h->{cex_interval_h}h" if h6_interval_shortened else "STANDARD_8H"
+
+        # H7 funding-cap dislocation check
+        hl_cap_util = (abs(hl_r) / hl_cap).quantize(_XQ4, rounding=ROUND_HALF_EVEN)
+        prem_cur = None if perp_spot_premium is None else _dec_strict(perp_spot_premium, "perp_spot_premium")
+        prem_prev = None if prev_perp_spot_premium is None else _dec_strict(prev_perp_spot_premium, "prev_perp_spot_premium")
+        h7_cap_pinned_block = False
+        if hl_cap_util >= H7_CAP_PIN_UTIL_THRESHOLD:
+            if prem_cur is not None and prem_prev is not None and abs(prem_cur) < abs(prem_prev) and abs(prem_cur) >= H7_MIN_CONVERGENCE_PREMIUM_DEC:
+                h7_regime = "CAP_RELEASE_CONVERGENCE"
+            else:
+                h7_regime = "CAP_PINNED_WAIT"
+                h7_cap_pinned_block = True
+        else:
+            h7_regime = "NORMAL"
+
+    # 3. O4 manipulation-radar veto
+    o4_veto, o4_reason, o4_force_flatten = _evaluate_o4_veto_input(o4_radar)
+
+    # 4. Final gate verdict (risk reductions NEVER blocked!)
+    hl_side = "short" if signed_spread_ann_pct > _XD0 else "long"
+    cex_side = "long" if hl_side == "short" else "short"
+    clears_financing_floor = bool(net_over_fin_bp is not None and net_over_fin_bp > min_floor_bp)
+
+    reject_reasons: List[str] = []
+    if risk_red:
+        allowed = True
+        action = f"ALLOW_{intent}"
+    else:
+        if not telemetry_fresh:
+            reject_reasons.append(clock_status)
+        if o4_veto:
+            reject_reasons.append(f"O4_MANIPULATION_VETO:{o4_reason}")
+        if borrow_apr_pct is None:
+            reject_reasons.append("MISSING_R1_FINANCING_RATE")
+        elif not clears_financing_floor:
+            reject_reasons.append("NET_SPREAD_BELOW_FINANCING_FLOOR_200BP")
+        if not stress_allow_borrow:
+            reject_reasons.append(f"R2_BOX_STRESS_BLOCK:{stress_regime}")
+        if h7_cap_pinned_block:
+            reject_reasons.append("H7_FUNDING_CAP_PINNED_WAIT")
+
+        allowed = len(reject_reasons) == 0
+        if allowed:
+            action = "APPROVE_DELTA_NEUTRAL_PAIR"
+        elif o4_veto:
+            action = "VETOED_O4_MANIPULATION_RADAR"
+        else:
+            action = "REJECTED_FUSION_GATE"
+
+    payload: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "coin": sym,
+        "cex_venue": venue,
+        "hl_side": hl_side,
+        "cex_side": cex_side,
+        "order_intent": intent,
+        "reduce_only": bool(risk_red),
+        "allowed": bool(allowed),
+        "action": action,
+        "telemetry_fresh": bool(telemetry_fresh),
+        "telemetry_age_ms": int(age_ms),
+        "clock_status": clock_status,
+        "hl_interval_h": 1,
+        "cex_interval_h": int(cex_interval_h),
+        "hl_ann_pct": _dec_canon(hl_ann_pct),
+        "cex_ann_pct": _dec_canon(cex_ann_pct),
+        "signed_spread_ann_pct": _dec_canon(signed_spread_ann_pct),
+        "gross_spread_ann_pct": _dec_canon(gross_spread_ann_pct),
+        "rt_cost_bp": _dec_canon(rt_bp),
+        "amortized_rt_cost_apr_pct": _dec_canon(amort_cost_ann_pct),
+        "cheapest_financing_apr_pct": None if borrow_apr_pct is None else _dec_canon(borrow_apr_pct),
+        "financing_source": borrow_source,
+        "net_spread_over_financing_apr_pct": None if net_over_fin_apr_pct is None else _dec_canon(net_over_fin_apr_pct),
+        "net_spread_over_financing_bp": None if net_over_fin_bp is None else _dec_canon(net_over_fin_bp),
+        "min_net_spread_over_financing_bp": _dec_canon(min_floor_bp),
+        "clears_financing_floor": bool(clears_financing_floor),
+        "box_stress_regime": stress_regime,
+        "box_spread_over_tbill_bp": None if box_bp is None else _dec_canon(box_bp),
+        "stress_allow_new_borrowing": bool(stress_allow_borrow),
+        "o4_veto": bool(o4_veto),
+        "o4_reason": o4_reason,
+        "o4_force_flatten_existing": bool(o4_force_flatten),
+        "h5_settlement_phase": h5_phase,
+        "h5_anchor_settle_ms": int(h5_anchor_settle_ms),
+        "h6_hl_settlements_24h": int(hl_settlements_24h),
+        "h6_cex_settlements_24h": int(cex_settlements_24h),
+        "h6_interval_shortened": bool(h6_interval_shortened),
+        "h6_shortening_transition": h6_shortening_label,
+        "h7_hl_cap_utilization": _dec_canon(hl_cap_util),
+        "h7_regime": h7_regime,
+        "reject_reasons": reject_reasons,
+    }
+    payload["snapshot_sha256"] = _xarb_sha256(payload)
+    return payload
+
+
+def build_delta_neutral_xarb_plan_fused(
+    *,
+    hl_meta_ctxs: Any,
+    hl_predicted_fundings: Any,
+    now_ms: int,
+    telemetry_ts_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    rate_map: Optional[Mapping[str, Any]] = None,
+    cheapest_financing_apr_pct: Any = None,
+    box_spread_over_tbill_bp: Any = None,
+    o4_radar_by_coin: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    h7_dislocation_by_coin: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    total_capital_usd: Decimal = Decimal("100000.00"),
+    target_leverage_per_venue: Decimal = Decimal("1.50"),
+    min_spread_ann_pct: Decimal = Decimal("40.0"),
+    max_breakeven_days: Decimal = Decimal("2.5"),
+    min_hl_day_vol_usd: Decimal = Decimal("1500000.00"),
+    max_pairs: int = 8,
+    expected_hold_days: Decimal = Decimal("7"),
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29-B fused wrapper over `build_delta_neutral_xarb_plan` (100% backwards-compatible)."""
+    if live is not False:
+        raise PermissionError(
+            "CONSTITUTIONAL_GUARD: cross_venue_funding_arb_engine ships DRY_RUN (LIVE_ORDER_CAPABLE=False)."
+        )
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0:
+        raise ValueError(f"now_ms must be a positive int, got {now_ms!r}")
+
+    now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+    base_plan = build_delta_neutral_xarb_plan(
+        hl_meta_ctxs=hl_meta_ctxs,
+        hl_predicted_fundings=hl_predicted_fundings,
+        total_capital_usd=total_capital_usd,
+        target_leverage_per_venue=target_leverage_per_venue,
+        min_spread_ann_pct=min_spread_ann_pct,
+        max_breakeven_days=max_breakeven_days,
+        min_hl_day_vol_usd=min_hl_day_vol_usd,
+        max_pairs=max_pairs,
+        now_utc=now_dt,
+    )
+
+    o4_map = {str(k).upper(): v for k, v in (o4_radar_by_coin or {}).items()}
+    h7_map = {str(k).upper(): v for k, v in (h7_dislocation_by_coin or {}).items()}
+    approved_pairs: List[Dict[str, Any]] = []
+    vetoed_pairs: List[Dict[str, Any]] = []
+
+    for pair in base_plan.get("pairs", []):
+        sym = str(pair["symbol"]).upper()
+        cex_iv = int(round(float(pair["cex_interval_h"])))
+        if cex_iv not in SUPPORTED_SETTLEMENT_INTERVALS_H:
+            cex_iv = 8
+        with localcontext(_XARB_FUSION_CTX):
+            hl_r_1h = Decimal(str(pair["hl_ann_pct"])) / (_XD24 * _XD365 * _XD100)
+            cex_r = Decimal(str(pair["cex_ann_pct"])) / ((_XD24 / Decimal(cex_iv)) * _XD365 * _XD100)
+        h7_info = h7_map.get(sym, {})
+        verdict = evaluate_xarb_pair_fusion(
+            coin=sym,
+            hl_funding_rate_1h=hl_r_1h,
+            cex_venue=str(pair["cex_venue"]),
+            cex_funding_rate=cex_r,
+            cex_interval_h=cex_iv,
+            now_ms=now_ms,
+            telemetry_ts_ms=telemetry_ts_ms,
+            max_age_ms=max_age_ms,
+            rate_map=rate_map,
+            cheapest_financing_apr_pct=cheapest_financing_apr_pct,
+            box_spread_over_tbill_bp=box_spread_over_tbill_bp,
+            o4_radar=o4_map.get(sym),
+            expected_hold_days=expected_hold_days,
+            perp_spot_premium=h7_info.get("perp_spot_premium"),
+            prev_perp_spot_premium=h7_info.get("prev_perp_spot_premium"),
+            live=False,
+        )
+        enriched = {**pair, "fusion_gate": verdict}
+        if verdict["allowed"]:
+            approved_pairs.append(enriched)
+        else:
+            vetoed_pairs.append(enriched)
+
+    out = {
+        **base_plan,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "pairs": approved_pairs,
+        "vetoed_pairs": vetoed_pairs,
+        "fusion_summary": {
+            "candidate_pairs": len(base_plan.get("pairs", [])),
+            "approved_pairs": len(approved_pairs),
+            "vetoed_pairs": len(vetoed_pairs),
+        },
+    }
+    out["fusion_sha256"] = _xarb_sha256({"pairs": approved_pairs, "vetoed_pairs": vetoed_pairs})
+    return out
+
+
+def evaluate_xarb_fusion_series_causal(
+    snapshots: Sequence[Mapping[str, Any]],
+    *,
+    ewma_alpha: Any = Decimal("0.25"),
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal bar-by-bar cross-venue fusion evaluator with `prefix_sha256`."""
+    if live is not False:
+        raise PermissionError(
+            "CONSTITUTIONAL_GUARD: cross_venue_funding_arb_engine ships DRY_RUN (LIVE_ORDER_CAPABLE=False)."
+        )
+    alpha = _dec_strict(ewma_alpha, "ewma_alpha", allow_zero=False, allow_negative=False)
+    if alpha > _XD1:
+        raise ValueError(f"ewma_alpha must lie in (0, 1], got {alpha}")
+
+    ewma_spread: Dict[str, Decimal] = {}
+    rows: List[Dict[str, Any]] = []
+    prev_ts: Optional[int] = None
+
+    with localcontext(_XARB_FUSION_CTX):
+        for idx, snap in enumerate(snapshots):
+            if not isinstance(snap, Mapping):
+                raise TypeError(f"snapshots[{idx}] must be a Mapping")
+            now_ms = int(snap["now_ms"])
+            if prev_ts is not None and now_ms < prev_ts:
+                raise ValueError(f"snapshots must be chronologically non-decreasing at index {idx}")
+            prev_ts = now_ms
+
+            ev = evaluate_xarb_pair_fusion(
+                coin=str(snap["coin"]),
+                hl_funding_rate_1h=snap["hl_funding_rate_1h"],
+                cex_venue=str(snap.get("cex_venue", "binance")),
+                cex_funding_rate=snap["cex_funding_rate"],
+                cex_interval_h=int(snap.get("cex_interval_h", 8)),
+                now_ms=now_ms,
+                telemetry_ts_ms=snap.get("telemetry_ts_ms"),
+                max_age_ms=int(snap.get("max_age_ms", 3_600_000)),
+                rate_map=snap.get("rate_map"),
+                cheapest_financing_apr_pct=snap.get("cheapest_financing_apr_pct"),
+                box_spread_over_tbill_bp=snap.get("box_spread_over_tbill_bp"),
+                o4_radar=snap.get("o4_radar"),
+                expected_hold_days=snap.get("expected_hold_days", Decimal("7")),
+                perp_spot_premium=snap.get("perp_spot_premium"),
+                prev_perp_spot_premium=snap.get("prev_perp_spot_premium"),
+                reduce_only=bool(snap.get("reduce_only", False)),
+                order_intent=str(snap.get("order_intent", "ENTRY")),
+                live=False,
+            )
+            sym = ev["coin"]
+            cur_sp = Decimal(ev["gross_spread_ann_pct"])
+            if sym not in ewma_spread:
+                ewma_spread[sym] = cur_sp
+            else:
+                ewma_spread[sym] = (alpha * cur_sp + (_XD1 - alpha) * ewma_spread[sym]).quantize(
+                    _XQ4, rounding=ROUND_HALF_EVEN
+                )
+            rows.append({**ev, "causal_ewma_gross_spread_ann_pct": _dec_canon(ewma_spread[sym])})
+
+    return {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "rows": rows,
+        "prefix_sha256": _xarb_sha256(rows),
+    }

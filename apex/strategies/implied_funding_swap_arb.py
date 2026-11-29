@@ -132,7 +132,7 @@ Using strictly closed hourly prints ``r_0, ..., r_t`` annualized to ``x_i``:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 import hashlib
 import itertools
 import json
@@ -3185,3 +3185,519 @@ def build_implied_funding_arb_summary(
     }
     summary_body["summary_sha256_16"] = _sha256_16(summary_body)
     return to_json_safe(summary_body)
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 29-B Opt-In Cross-Fusion: R1 Box-Spread Financing Arbitrage Hurdle
+#     & Exact-Decimal Net-of-Fee / Borrow-Cost Viability Gate
+# ---------------------------------------------------------------------------
+_BOX_DEC_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_BD0 = Decimal("0")
+_BD1 = Decimal("1")
+_BD2 = Decimal("2")
+_BD24 = Decimal("24")
+_BD100 = Decimal("100")
+_BD365 = Decimal("365")
+_BDBPS = Decimal("10000")
+_BQ4 = Decimal("0.0001")
+_BQ6 = Decimal("0.000001")
+_BQ2 = Decimal("0.01")
+
+R1_BOX_MIN_SPREAD_OVER_BORROW_APR: Decimal = Decimal("0.02")     # 200 bp/yr over R1 box borrow cost
+R2_RATE_EDGE_MIN_APR: Decimal = Decimal("0.04")                  # 400 bp/yr R2 rate-arb threshold
+R2_BOX_STRESS_BLOCK_BP: Decimal = Decimal("100")                 # >= 100 bp blocks new leveraged financing
+R2_BOX_STRESS_CRISIS_BP: Decimal = Decimal("130")                # >= 130 bp crisis defensive lock
+SWAP_RISK_REDUCTION_INTENTS: frozenset[str] = frozenset({"REDUCE_ONLY", "HALT", "FLATTEN"})
+
+
+def _strict_dec_swap(
+    val: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+) -> Decimal:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {val!r}")
+    if isinstance(val, Decimal):
+        d = val
+    elif isinstance(val, int):
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        d = Decimal(str(val))
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty string")
+        try:
+            d = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {val!r}") from exc
+    else:
+        raise ValueError(f"{name} has unsupported type {type(val).__name__}")
+    if not d.is_finite():
+        raise ValueError(f"{name} must be finite (NaN/sNaN/Inf rejected), got {val!r}")
+    if not allow_negative and d < _BD0:
+        raise ValueError(f"{name} must be non-negative, got {d}")
+    if not allow_zero and d == _BD0:
+        raise ValueError(f"{name} must be non-zero, got 0")
+    return _BD0 if d == _BD0 else d
+
+
+def _dec_str_swap(val: Decimal) -> str:
+    if val == _BD0:
+        return "0"
+    rendered = format(val.normalize(), "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return "0" if rendered in ("", "-0") else rendered
+
+
+def _swap_fusion_sha256(obj: Any) -> str:
+    def _norm(x: Any) -> Any:
+        if isinstance(x, Decimal):
+            if not x.is_finite():
+                raise ValueError(f"Non-finite Decimal in hash payload: {x!r}")
+            return _dec_str_swap(x)
+        if isinstance(x, float):
+            if not math.isfinite(x):
+                raise ValueError(f"Non-finite float in hash payload: {x!r}")
+            return 0.0 if x == 0.0 else x
+        if isinstance(x, Mapping):
+            return {str(k): _norm(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(x, (list, tuple)):
+            return [_norm(v) for v in x]
+        return x
+
+    raw = json.dumps(_norm(obj), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_r1_european_box_borrow_apr(
+    *,
+    k1: Any,
+    k2: Any,
+    dte_days: Any,
+    call_k1_bid: Any,
+    call_k1_ask: Any,
+    put_k1_bid: Any,
+    put_k1_ask: Any,
+    call_k2_bid: Any,
+    call_k2_ask: Any,
+    put_k2_bid: Any,
+    put_k2_ask: Any,
+    four_leg_fee_per_unit: Any = Decimal("0"),
+    exercise_style: str = "EUROPEAN",
+    settlement_currency: str = "USD",
+    is_linear: bool = True,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Exact-Decimal 4-leg European linear USD/USDC box-spread borrow APR (R1 Rate Desk parity).
+
+    Fails closed on American/non-European options, inverse coin settlement, crossed option legs,
+    or non-positive executable box proceeds (`B_sell_net = C_bid(K1) - P_ask(K1) - C_ask(K2) + P_bid(K2) - fees`).
+    """
+    assert_paper_shadow_only(live=live)
+    style_u = str(exercise_style or "").strip().upper()
+    if style_u != "EUROPEAN":
+        raise ValueError(
+            f"AMERICAN_OPTION_ASSIGNMENT_RISK: exercise_style={exercise_style!r} rejected; EUROPEAN only"
+        )
+    if not isinstance(is_linear, bool) or not is_linear:
+        raise ValueError("NON_LINEAR_OR_NON_USD_BOX: inverse coin-margined box spreads are rejected")
+    ccy_u = str(settlement_currency or "").strip().upper()
+    if ccy_u not in {"USD", "USDC"}:
+        raise ValueError(f"NON_LINEAR_OR_NON_USD_BOX: settlement_currency={settlement_currency!r} not in USD/USDC")
+
+    k1_d = _strict_dec_swap(k1, "k1", allow_zero=False, allow_negative=False)
+    k2_d = _strict_dec_swap(k2, "k2", allow_zero=False, allow_negative=False)
+    if k1_d >= k2_d:
+        raise ValueError(f"INVALID_STRIKE_ORDER: require k1 < k2, got k1={k1_d}, k2={k2_d}")
+    dte_d = _strict_dec_swap(dte_days, "dte_days", allow_zero=False, allow_negative=False)
+    c1_b = _strict_dec_swap(call_k1_bid, "call_k1_bid", allow_negative=False)
+    c1_a = _strict_dec_swap(call_k1_ask, "call_k1_ask", allow_zero=False, allow_negative=False)
+    p1_b = _strict_dec_swap(put_k1_bid, "put_k1_bid", allow_negative=False)
+    p1_a = _strict_dec_swap(put_k1_ask, "put_k1_ask", allow_zero=False, allow_negative=False)
+    c2_b = _strict_dec_swap(call_k2_bid, "call_k2_bid", allow_negative=False)
+    c2_a = _strict_dec_swap(call_k2_ask, "call_k2_ask", allow_zero=False, allow_negative=False)
+    p2_b = _strict_dec_swap(put_k2_bid, "put_k2_bid", allow_negative=False)
+    p2_a = _strict_dec_swap(put_k2_ask, "put_k2_ask", allow_zero=False, allow_negative=False)
+    if c1_b > c1_a or p1_b > p1_a or c2_b > c2_a or p2_b > p2_a:
+        raise ValueError("CROSSED_QUOTE: option bid cannot exceed ask on any box leg")
+    fee_d = _strict_dec_swap(four_leg_fee_per_unit, "four_leg_fee_per_unit", allow_negative=False)
+
+    with localcontext(_BOX_DEC_CTX):
+        width = k2_d - k1_d
+        mid_px = ((c1_b + c1_a) - (p1_b + p1_a) - (c2_b + c2_a) + (p2_b + p2_a)) / _BD2
+        sell_gross = c1_b - p1_a - c2_a + p2_b
+        buy_gross = c1_a - p1_b - c2_b + p2_a
+        borrow_net = sell_gross - fee_d
+        lend_net = buy_gross + fee_d
+        if mid_px <= _BD0 or borrow_net <= _BD0 or lend_net <= _BD0:
+            raise ValueError(
+                f"NON_POSITIVE_BOX_PRICE: mid={mid_px}, borrow_net={borrow_net}, lend_net={lend_net}"
+            )
+        ann = _BD365 / dte_d
+        mid_apr = ((width / mid_px) - _BD1) * ann
+        borrow_apr = ((width / borrow_net) - _BD1) * ann
+        lend_apr = ((width / lend_net) - _BD1) * ann
+        borrow_drag_apr = borrow_apr - mid_apr
+
+    out: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "exercise_style": style_u,
+        "settlement_currency": ccy_u,
+        "box_width": _dec_str_swap(width.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "mid_price": _dec_str_swap(mid_px.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "borrow_price_net": _dec_str_swap(borrow_net.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "lend_price_net": _dec_str_swap(lend_net.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "mid_apr_str": _dec_str_swap(mid_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "borrow_apr_str": _dec_str_swap(borrow_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "lend_apr_str": _dec_str_swap(lend_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "borrow_drag_apr_str": _dec_str_swap(borrow_drag_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "borrow_apr": float(borrow_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "lend_apr": float(lend_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+    }
+    out["snapshot_sha256"] = _swap_fusion_sha256(out)
+    return out
+
+
+def evaluate_box_financed_swap_viability(
+    *,
+    implied_apr: Any,
+    expected_realized_apr: Any,
+    days_to_maturity: Any,
+    notional_usd: Any,
+    receive_fixed: bool = True,
+    box_borrow_apr: Any = None,
+    rate_map: Optional[Mapping[str, Any]] = None,
+    box_quote: Optional[Mapping[str, Any]] = None,
+    box_spread_over_tbill_bp: Any = None,
+    amm_half_spread_bp: Any = Decimal("7.0"),
+    amm_fee_bp: Any = Decimal("5.0"),
+    amm_impact_bp: Any = Decimal("3.5"),
+    perp_fee_bp: Any = Decimal("4.5"),
+    perp_slippage_bp: Any = Decimal("2.0"),
+    gas_usd: Any = Decimal("3.0"),
+    protocol_risk_haircut_apr: Any = Decimal("0.015"),
+    cost_mult: Any = Decimal("1.0"),
+    min_net_spread_over_box_apr: Any = R1_BOX_MIN_SPREAD_OVER_BORROW_APR,
+    min_net_edge_apr: Any = Decimal("0.015"),
+    maturity_roll_buffer_hours: Any = Decimal("24"),
+    protocol_paused: bool = False,
+    smart_contract_alert: bool = False,
+    underlying_peg_deviation_bp: Any = Decimal("0"),
+    max_depeg_bp: Any = Decimal("100"),
+    telemetry_ts_ms: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    max_age_ms: int = 3_600_000,
+    reduce_only: bool = False,
+    order_intent: str = "ENTRY",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29-B R1 box-spread financing arbitrage hurdle & exact-Decimal viability gate.
+
+    Evaluates a Pendle PT/YT or Boros implied-vs-realized funding swap in 50-digit exact Decimal
+    arithmetic net of AMM spread/fee/impact, perp hedge fee/slippage, gas, protocol risk haircut,
+    and R1 European box-spread USD financing cost.
+
+    Invariant: Risk reductions (`reduce_only=True` or `order_intent in {"REDUCE_ONLY", "HALT", "FLATTEN"}`)
+    are NEVER blocked.
+    """
+    assert_paper_shadow_only(live=live)
+    if not isinstance(receive_fixed, bool):
+        raise ValueError(f"receive_fixed must be bool, got {receive_fixed!r}")
+    if not isinstance(reduce_only, bool):
+        raise ValueError(f"reduce_only must be bool, got {reduce_only!r}")
+    if not isinstance(protocol_paused, bool) or not isinstance(smart_contract_alert, bool):
+        raise ValueError("protocol_paused and smart_contract_alert must be bool")
+    intent = str(order_intent or "ENTRY").strip().upper()
+    risk_red = bool(reduce_only or intent in SWAP_RISK_REDUCTION_INTENTS)
+
+    r_imp = _strict_dec_swap(implied_apr, "implied_apr")
+    if r_imp <= Decimal("-1"):
+        raise ValueError(f"implied_apr must be > -1, got {r_imp}")
+    r_real = _strict_dec_swap(expected_realized_apr, "expected_realized_apr")
+    dtm = _strict_dec_swap(days_to_maturity, "days_to_maturity", allow_zero=False, allow_negative=False)
+    ntl = _strict_dec_swap(notional_usd, "notional_usd", allow_zero=False, allow_negative=False)
+    hs_bp = _strict_dec_swap(amm_half_spread_bp, "amm_half_spread_bp", allow_negative=False)
+    af_bp = _strict_dec_swap(amm_fee_bp, "amm_fee_bp", allow_negative=False)
+    ai_bp = _strict_dec_swap(amm_impact_bp, "amm_impact_bp", allow_negative=False)
+    pf_bp = _strict_dec_swap(perp_fee_bp, "perp_fee_bp", allow_negative=False)
+    ps_bp = _strict_dec_swap(perp_slippage_bp, "perp_slippage_bp", allow_negative=False)
+    gas = _strict_dec_swap(gas_usd, "gas_usd", allow_negative=False)
+    haircut = _strict_dec_swap(protocol_risk_haircut_apr, "protocol_risk_haircut_apr", allow_negative=False)
+    cm = _strict_dec_swap(cost_mult, "cost_mult", allow_zero=False, allow_negative=False)
+    min_box_sp = _strict_dec_swap(min_net_spread_over_box_apr, "min_net_spread_over_box_apr", allow_negative=False)
+    min_edge = _strict_dec_swap(min_net_edge_apr, "min_net_edge_apr", allow_negative=False)
+    roll_buf_h = _strict_dec_swap(maturity_roll_buffer_hours, "maturity_roll_buffer_hours", allow_negative=False)
+    depeg_bp = _strict_dec_swap(underlying_peg_deviation_bp, "underlying_peg_deviation_bp", allow_negative=False)
+    max_dep = _strict_dec_swap(max_depeg_bp, "max_depeg_bp", allow_negative=False)
+
+    # Freshness gate
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms < 0:
+        raise ValueError(f"max_age_ms must be non-negative int, got {max_age_ms!r}")
+    telemetry_fresh = True
+    clock_status = "NO_CLOCK_GIVEN"
+    age_ms: Optional[int] = None
+    if telemetry_ts_ms is not None or now_ms is not None:
+        if telemetry_ts_ms is None or now_ms is None:
+            telemetry_fresh = False
+            clock_status = "INCOMPLETE_TELEMETRY_CLOCK"
+        else:
+            if isinstance(telemetry_ts_ms, bool) or not isinstance(telemetry_ts_ms, int) or telemetry_ts_ms < 0:
+                raise ValueError(f"telemetry_ts_ms must be non-negative int, got {telemetry_ts_ms!r}")
+            if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+                raise ValueError(f"now_ms must be non-negative int, got {now_ms!r}")
+            age_ms = now_ms - telemetry_ts_ms
+            if age_ms < 0:
+                telemetry_fresh = False
+                clock_status = "FUTURE_TELEMETRY"
+            elif age_ms > max_age_ms:
+                telemetry_fresh = False
+                clock_status = "STALE_TELEMETRY"
+            else:
+                clock_status = "FRESH"
+
+    # Resolve R1 box borrow cost + R2 box stress
+    borrow_apr: Optional[Decimal] = None
+    borrow_source: Optional[str] = None
+    box_bp: Optional[Decimal] = None
+    stress_allow_borrow = True
+    stress_regime = "NORMAL"
+
+    if box_quote is not None:
+        if not isinstance(box_quote, Mapping):
+            raise TypeError(f"box_quote must be Mapping, got {type(box_quote).__name__}")
+        box_priced = compute_r1_european_box_borrow_apr(**dict(box_quote), live=False)
+        borrow_apr = Decimal(box_priced["borrow_apr_str"])
+        borrow_source = "R1_EUROPEAN_BOX_QUOTE"
+
+    if rate_map is not None:
+        if not isinstance(rate_map, Mapping):
+            raise TypeError(f"rate_map must be Mapping, got {type(rate_map).__name__}")
+        ladder = rate_map.get("borrow_ladder") or []
+        if borrow_apr is None and ladder and isinstance(ladder[0], Mapping) and ladder[0].get("effective_borrow_apr_pct") is not None:
+            with localcontext(_BOX_DEC_CTX):
+                borrow_apr = _strict_dec_swap(ladder[0]["effective_borrow_apr_pct"], "rate_map.effective_borrow_apr_pct", allow_negative=False) / _BD100
+            borrow_source = str(ladder[0].get("quote_id") or "R1_USD_RATE_MAP")
+        sg = rate_map.get("stress_gate")
+        if isinstance(sg, Mapping):
+            stress_regime = str(sg.get("regime") or "UNKNOWN_FAIL_CLOSED").upper()
+            stress_allow_borrow = bool(sg.get("allow_new_borrowing", False))
+            if sg.get("box_over_tbill_bp") is not None:
+                box_bp = _strict_dec_swap(sg["box_over_tbill_bp"], "stress_gate.box_over_tbill_bp")
+
+    if box_borrow_apr is not None:
+        borrow_apr = _strict_dec_swap(box_borrow_apr, "box_borrow_apr", allow_negative=False)
+        borrow_source = borrow_source or "EXPLICIT_BOX_BORROW_APR"
+
+    if box_spread_over_tbill_bp is not None:
+        box_bp = _strict_dec_swap(box_spread_over_tbill_bp, "box_spread_over_tbill_bp")
+        if box_bp >= R2_BOX_STRESS_CRISIS_BP:
+            stress_regime = "CRISIS"
+            stress_allow_borrow = False
+        elif box_bp >= R2_BOX_STRESS_BLOCK_BP:
+            stress_regime = "STRESS"
+            stress_allow_borrow = False
+        elif box_bp >= Decimal("60"):
+            stress_regime = "ELEVATED"
+            stress_allow_borrow = True
+        else:
+            stress_regime = "NORMAL"
+            stress_allow_borrow = True
+
+    with localcontext(_BOX_DEC_CTX):
+        tau = dtm / _BD365
+        hours_to_mat = dtm * _BD24
+        oneway_bp = (hs_bp + af_bp + ai_bp + pf_bp + ps_bp) * cm
+        rt_bp = _BD2 * oneway_bp
+        gas_frac = (gas * cm) / ntl
+        rt_cost_frac = (rt_bp / _BDBPS) + gas_frac
+        ann_exec_cost_apr = rt_cost_frac / tau
+        total_cost_hurdle_apr = ann_exec_cost_apr + haircut
+
+        if receive_fixed:
+            gross_vs_realized_apr = r_imp - r_real
+            gross_lock_yield_apr = r_imp
+        else:
+            gross_vs_realized_apr = r_real - r_imp
+            gross_lock_yield_apr = r_real - r_imp
+
+        net_vs_realized_apr = gross_vs_realized_apr - total_cost_hurdle_apr
+        if borrow_apr is not None:
+            net_over_box_apr = gross_lock_yield_apr - borrow_apr - total_cost_hurdle_apr
+            net_over_box_bp = net_over_box_apr * _BDBPS
+            expected_net_profit_usd = (ntl * net_over_box_apr * tau).quantize(_BQ2, rounding=ROUND_HALF_UP)
+        else:
+            net_over_box_apr = None
+            net_over_box_bp = None
+            expected_net_profit_usd = None
+
+        breakeven_borrow_apr = gross_lock_yield_apr - total_cost_hurdle_apr - min_box_sp
+
+    reject_reasons: List[str] = []
+    if risk_red:
+        viable = True
+        allowed = True
+        action = f"ALLOW_{intent}"
+    else:
+        if not telemetry_fresh:
+            reject_reasons.append(clock_status)
+        if protocol_paused:
+            reject_reasons.append("PROTOCOL_PAUSED")
+        if smart_contract_alert:
+            reject_reasons.append("SMART_CONTRACT_ALERT")
+        if depeg_bp > max_dep:
+            reject_reasons.append("COLLATERAL_DEPEG_EXCEEDED")
+        if hours_to_mat <= roll_buf_h:
+            reject_reasons.append("MATURITY_CLIFF_BLOCK")
+        if not stress_allow_borrow:
+            reject_reasons.append(f"R2_BOX_STRESS_BLOCK:{stress_regime}")
+        if borrow_apr is None:
+            reject_reasons.append("MISSING_R1_BOX_BORROW_APR")
+        else:
+            if net_over_box_apr is None or net_over_box_apr < min_box_sp:
+                reject_reasons.append("BELOW_R1_BOX_FINANCING_HURDLE")
+        if net_vs_realized_apr < min_edge:
+            reject_reasons.append("BELOW_NET_REALIZED_EDGE_HURDLE")
+
+        viable = len(reject_reasons) == 0
+        allowed = viable
+        action = ("ENTER_RECEIVE_FIXED_BOX_FINANCED" if receive_fixed else "ENTER_PAY_FIXED_BOX_FINANCED") if viable else "REJECTED_VIABILITY_GATE"
+
+    payload: Dict[str, Any] = {
+        "execution_mode": EXECUTION_MODE,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+        "receive_fixed": bool(receive_fixed),
+        "direction": 1 if receive_fixed else -1,
+        "order_intent": intent,
+        "reduce_only": bool(risk_red),
+        "risk_reduction_bypass": bool(risk_red),
+        "viable": bool(viable),
+        "allowed": bool(allowed),
+        "action": action,
+        "telemetry_fresh": bool(telemetry_fresh),
+        "telemetry_age_ms": age_ms,
+        "clock_status": clock_status,
+        "implied_apr_str": _dec_str_swap(r_imp.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "expected_realized_apr_str": _dec_str_swap(r_real.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "days_to_maturity_str": _dec_str_swap(dtm.quantize(_BQ4, rounding=ROUND_HALF_EVEN)),
+        "notional_usd_str": _dec_str_swap(ntl.quantize(_BQ2, rounding=ROUND_HALF_UP)),
+        "round_trip_cost_bp_str": _dec_str_swap(rt_bp.quantize(_BQ4, rounding=ROUND_HALF_EVEN)),
+        "annualized_exec_cost_apr_str": _dec_str_swap(ann_exec_cost_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "total_cost_hurdle_apr_str": _dec_str_swap(total_cost_hurdle_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "box_borrow_apr_str": None if borrow_apr is None else _dec_str_swap(borrow_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "borrow_source": borrow_source,
+        "box_stress_regime": stress_regime,
+        "box_spread_over_tbill_bp_str": None if box_bp is None else _dec_str_swap(box_bp.quantize(_BQ4, rounding=ROUND_HALF_EVEN)),
+        "net_vs_realized_apr_str": _dec_str_swap(net_vs_realized_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "net_over_box_financing_apr_str": None if net_over_box_apr is None else _dec_str_swap(net_over_box_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "net_over_box_financing_bp_str": None if net_over_box_bp is None else _dec_str_swap(net_over_box_bp.quantize(_BQ4, rounding=ROUND_HALF_EVEN)),
+        "breakeven_borrow_apr_str": _dec_str_swap(breakeven_borrow_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "expected_net_profit_usd_str": None if expected_net_profit_usd is None else _dec_str_swap(expected_net_profit_usd),
+        "net_vs_realized_apr": float(net_vs_realized_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "net_over_box_financing_apr": None if net_over_box_apr is None else float(net_over_box_apr.quantize(_BQ6, rounding=ROUND_HALF_EVEN)),
+        "reject_reasons": reject_reasons,
+    }
+    payload["snapshot_sha256"] = _swap_fusion_sha256(payload)
+    return to_json_safe(payload)
+
+
+def score_implied_funding_with_box_hurdle_causal(
+    observations: Sequence[Union[ImpliedFundingBar, Mapping[str, Any]]],
+    *,
+    box_borrow_apr_series: Sequence[Any],
+    box_stress_bp_series: Optional[Sequence[Any]] = None,
+    cfg: Optional[ImpliedFundingArbConfig] = None,
+    min_net_spread_over_box_apr: Any = R1_BOX_MIN_SPREAD_OVER_BORROW_APR,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Strictly causal bar-by-bar implied-swap + R1 box-financing hurdle evaluator with `prefix_sha256`."""
+    assert_paper_shadow_only(live=live)
+    config = cfg or ImpliedFundingArbConfig()
+    if len(observations) != len(box_borrow_apr_series):
+        raise ValueError("observations and box_borrow_apr_series must have identical length")
+    if box_stress_bp_series is not None and len(box_stress_bp_series) != len(observations):
+        raise ValueError("box_stress_bp_series length must match observations length")
+
+    state = _CausalFundingState(
+        fast_halflife_h=config.fast_halflife_h,
+        slow_halflife_h=config.slow_halflife_h,
+    )
+    rows: List[Dict[str, Any]] = []
+    prev_ts: Optional[int] = None
+
+    for idx, raw_bar in enumerate(observations):
+        bar = _coerce_bar(raw_bar)
+        if prev_ts is not None and bar.event_ts_ms < prev_ts:
+            raise ValueError(f"Non-monotonic bar event_ts_ms at index {idx}")
+        prev_ts = bar.event_ts_ms
+
+        r_ann = annualize_funding_rate(bar.realized_funding_1h, bar.funding_interval_hours)
+        state.update(r_ann)
+        fc = state.evaluate(
+            oi_zscore=bar.oi_zscore,
+            basis_ann=bar.basis_ann,
+            horizon_days=bar.days_to_maturity,
+            funding_interval_hours=bar.funding_interval_hours,
+            mean_reversion_halflife_days=config.mean_reversion_halflife_days,
+            structural_anchor_apr=config.structural_anchor_apr,
+            oi_beta_apr=config.oi_beta_apr,
+            basis_beta=config.basis_beta,
+            min_uncertainty_apr=config.min_uncertainty_apr,
+        )
+        receive_fixed = bar.implied_apr >= float(fc["forecast_apr"])
+        gate = evaluate_box_financed_swap_viability(
+            implied_apr=bar.implied_apr,
+            expected_realized_apr=fc["forecast_apr"],
+            days_to_maturity=bar.days_to_maturity,
+            notional_usd=config.reference_notional_usd,
+            receive_fixed=receive_fixed,
+            box_borrow_apr=box_borrow_apr_series[idx],
+            box_spread_over_tbill_bp=None if box_stress_bp_series is None else box_stress_bp_series[idx],
+            amm_half_spread_bp=bar.amm_half_spread_bp,
+            amm_fee_bp=bar.amm_fee_bp,
+            amm_impact_bp=bar.amm_impact_bp,
+            perp_fee_bp=bar.perp_fee_bp,
+            perp_slippage_bp=bar.perp_slippage_bp,
+            gas_usd=bar.gas_usd,
+            protocol_risk_haircut_apr=config.base_protocol_risk_haircut_apr,
+            cost_mult=config.cost_mult,
+            min_net_spread_over_box_apr=min_net_spread_over_box_apr,
+            min_net_edge_apr=config.min_net_edge_apr,
+            maturity_roll_buffer_hours=config.maturity_roll_buffer_hours,
+            protocol_paused=bar.protocol_paused,
+            smart_contract_alert=bar.smart_contract_alert,
+            underlying_peg_deviation_bp=bar.underlying_peg_deviation_bp,
+            max_depeg_bp=config.max_depeg_bp,
+            telemetry_ts_ms=bar.event_ts_ms,
+            now_ms=bar.arrival_ts_ms,
+            max_age_ms=config.max_staleness_ms,
+            live=False,
+        )
+        rows.append(
+            {
+                "index": idx,
+                "event_ts_ms": int(bar.event_ts_ms),
+                "market_id": bar.market_id,
+                "forecast_realized_apr": fc["forecast_apr"],
+                "gate": gate,
+            }
+        )
+
+    return to_json_safe(
+        {
+            "execution_mode": EXECUTION_MODE,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "rows": rows,
+            "prefix_sha256": _swap_fusion_sha256(rows),
+        }
+    )
