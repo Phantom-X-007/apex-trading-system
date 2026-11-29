@@ -245,6 +245,106 @@ def spot_markets(fetch: Callable) -> Dict[str, str]:
     return _spot_markets_from(spot, sctx)[0]
 
 
+# ------------------------------------------------------------------------------------------------ audit S10: spot identity
+SPOT_IDENTITY_FILE = "spot_identity.json"
+SPOT_IDENTITY_VERSION = 1
+
+
+def spot_identity_snapshot(pairs: Dict[str, str], spot: dict, sctx: list) -> Dict[str, dict]:
+    """Pure. Who each (perp -> spot token name) pair resolves to in this spotMetaAndAssetCtxs, in the venue's own identifiers, not just a name:
+    token index and tokenId, fullName, isCanonical, the USDC market chosen (`@N`, as _spot_markets_from picks it: the most traded) and every USDC
+    market the token has. `same_name_tokens` > 1 means a name no longer names one token. A pair that cannot be resolved has None fields."""
+    toks = [t for t in (spot.get("tokens") or []) if isinstance(t, dict)]
+    usdc = {t.get("index") for t in toks if t.get("name") == "USDC"}
+    market, _ = _spot_markets_from(spot, sctx)
+    snap: Dict[str, dict] = {}
+    for perp, name in pairs.items():
+        same = [t for t in toks if t.get("name") == name]
+        t = same[0] if len(same) == 1 else None
+        idx = t.get("index") if t else None
+        usdc_markets = sorted(u["name"] for u in spot.get("universe") or []
+                              if idx is not None and len(u.get("tokens", ())) == 2 and u["tokens"][0] == idx and u["tokens"][1] in usdc)
+        snap[perp] = {"token": name, "token_index": idx, "token_id": t.get("tokenId") if t else None,
+                      "full_name": t.get("fullName") if t else None, "is_canonical": (bool(t.get("isCanonical")) if t else None),
+                      "market": market.get(name) if t else None, "usdc_markets": usdc_markets, "same_name_tokens": len(same)}
+    return snap
+
+
+def check_spot_identity(snapshot: Dict[str, dict], pinned: Dict[str, dict]) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """Pure. (blocking, advisory) reasons per perp. BLOCKING, whatever the switch: the pair cannot be priced from one instrument (token absent,
+    name shared by several tokens, no USDC market) or is no longer the instrument it was first priced from (token index/tokenId or the chosen
+    market differs from the pin), which would splice two instruments' candles into one series. ADVISORY: a token that is not canonical
+    (`CANONICAL_SPOT_ONLY` is what rejects those) or whose fullName changed. A pair without a pin yet has nothing to differ from."""
+    blocking: Dict[str, List[str]] = {}
+    advisory: Dict[str, List[str]] = {}
+    for perp, now in snapshot.items():
+        bad: List[str] = []
+        note: List[str] = []
+        if now["same_name_tokens"] == 0:
+            bad.append(f"{now['token']}: absent from spotMeta")
+        elif now["same_name_tokens"] > 1:
+            bad.append(f"{now['token']}: {now['same_name_tokens']} spot tokens share this name")
+        elif not now["usdc_markets"] or not now["market"]:
+            bad.append(f"{now['token']}: no USDC market")
+        else:
+            was = pinned.get(perp) if isinstance(pinned, dict) else None
+            if isinstance(was, dict):
+                if was.get("token_index") is not None and was["token_index"] != now["token_index"]:
+                    bad.append(f"{now['token']}: token index changed {was['token_index']} -> {now['token_index']}")
+                if was.get("token_id") and now["token_id"] and was["token_id"] != now["token_id"]:
+                    bad.append(f"{now['token']}: tokenId changed {was['token_id']} -> {now['token_id']}")
+                if was.get("market") and was["market"] != now["market"]:
+                    bad.append(f"{now['token']}: priced market changed {was['market']} -> {now['market']}")
+                if was.get("full_name") and now["full_name"] and was["full_name"] != now["full_name"]:
+                    note.append(f"{now['token']}: fullName changed {was['full_name']!r} -> {now['full_name']!r}")
+            if now["is_canonical"] is not True:
+                note.append(f"{now['token']}: non-canonical spot token ({now['full_name'] or 'third-party bridge'})")
+        if bad:
+            blocking[perp] = bad
+        if note:
+            advisory[perp] = note
+    return blocking, advisory
+
+
+def verify_spot_pairs(pairs: Dict[str, str], spot: dict, sctx: list, root: Path, now_ms: int = 0) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """snapshot -> check against <root>/spot_identity.json -> pin what is seen for the first time (and is not blocked) -> record the result in
+    the file as `last`. Returns (blocking, advisory). A pin is never moved by a refresh: a pair whose identity changed stays blocked until
+    `repin_spot_identity` is called on purpose. An unreadable file falls back to its .bak, then to no pins (everything re-pinned)."""
+    from ..fsutil import read_json_safe, write_durable
+    path = Path(root) / SPOT_IDENTITY_FILE
+    rec = read_json_safe(path, default={})
+    pinned = rec.get("pinned") if isinstance(rec, dict) and isinstance(rec.get("pinned"), dict) else {}
+    snap = spot_identity_snapshot(pairs, spot, sctx)
+    blocking, advisory = check_spot_identity(snap, pinned)
+    pins = dict(pinned)
+    for perp, now in snap.items():
+        if perp not in blocking and perp not in pins:
+            pins[perp] = {k: now[k] for k in ("token", "token_index", "token_id", "full_name", "market")}
+    out = {"version": SPOT_IDENTITY_VERSION, "pinned": pins,
+           "last": {"as_of_ms": int(now_ms), "blocking": blocking, "advisory": advisory}}
+    if out != rec:
+        try:
+            Path(root).mkdir(parents=True, exist_ok=True)
+            write_durable(path, out)
+        except OSError:
+            pass                       # the check still stands for this run; the pin is made on the next
+    return blocking, advisory
+
+
+def repin_spot_identity(root: Path, perps: Optional[List[str]] = None) -> List[str]:
+    """Owner action: forget the pin of `perps` (all when None) so the next refresh pins what the venue lists now. Returns the perps forgotten."""
+    from ..fsutil import read_json_safe, write_durable
+    path = Path(root) / SPOT_IDENTITY_FILE
+    rec = read_json_safe(path, default={})
+    pinned = dict(rec.get("pinned") or {}) if isinstance(rec, dict) else {}
+    gone = [p for p in (list(pinned) if perps is None else perps) if p in pinned]
+    for p in gone:
+        del pinned[p]
+    if gone:
+        write_durable(path, {**rec, "pinned": pinned})
+    return gone
+
+
 def canonical_spot_filter(
     pairs: Dict[str, str],
     fetch: Callable,
@@ -296,13 +396,25 @@ def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> 
     """The research files extended with recent days, so positions on the first forward day are what the rules would really hold."""
     from ..live import oms_switches as sw
     base = load_pairs(quiet=True)
+    meta: dict = {}
+
+    def once(body: dict):                  # one spotMetaAndAssetCtxs read serves the identity check, the filter and the market map
+        if body.get("type") != "spotMetaAndAssetCtxs":
+            return fetch(body)
+        if "m" not in meta:
+            meta["m"] = fetch(body)
+        return meta["m"]
+
+    pair_map = {perp: PAIRS[perp] for perp in base if perp in PAIRS}
+    spot_meta, spot_ctx = once({"type": "spotMetaAndAssetCtxs"})
+    blocking, _ = verify_spot_pairs(pair_map, spot_meta, spot_ctx, root, now_ms)     # audit S10, any switch: a changed or unresolvable instrument is not priced
     if sw.CANONICAL_SPOT_ONLY:
-        pair_map = {perp: PAIRS[perp] for perp in base if perp in PAIRS}
-        accepted, _, market = canonical_spot_filter(pair_map, fetch, base)
+        accepted, _, market = canonical_spot_filter(pair_map, once, base)
         allowed = set(accepted)
     else:
-        market = spot_markets(fetch)
+        market = spot_markets(once)
         allowed = set(base)
+    allowed -= set(blocking)
     start = int((pd.Timestamp(now_ms, unit="ms") - pd.Timedelta(days=30)).timestamp() * 1000)
     out = {}
     for perp, old in base.items():
