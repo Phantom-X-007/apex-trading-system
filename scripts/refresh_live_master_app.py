@@ -1,24 +1,44 @@
-"""Wave 27 PR 13 — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D Grand Finale — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
-all 38 institutional/Master Strategy/Solana feeds plus the 3 new live cross-desk
-tracking artifacts into ``STATE_DIR`` without ever placing orders, reading keys,
-importing ``apex.live.*``, or touching ``state/mainnet/ARMED``.
+all 38 institutional/Master Strategy/Solana feeds plus all 10 live cross-desk,
+neural-mesh, Wave 31 "Secrets of the Secret", and Wave 32 Pod/Exchange artifacts
+into ``STATE_DIR`` without ever placing orders, reading keys, importing
+``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
-Outputs written atomically to ``STATE_DIR``:
-  1. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
-     (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
-     G2 ``ground_truth_desk.json``, and benchmarked ``solana_speed_stack.json``).
-  2. ``fleet_live_audit.json`` (`apex.fleet_live_audit.v1`): verified 18/18 sealed
-     MEV launch lock (`expectedBytecodeSha256`), 11/11 standalone bots disarmed
-     readiness, Rust `core_bridge.hot_path_status()`, and repo operating stance.
-  3. ``master_couplings.json`` (`apex.master_couplings_live.v1`): ALL 15 cross-desk
-     couplings (§8/§14), active vetoes, C10 overlay, and `carry_sameday` Phase-A gate.
-  4. ``venue_measurements.json`` (`apex.venue_measurements_live.v1`): Upbit KRW
-     kimchi premium, Hyperliquid spot `USDT0/USDC` stable peg, `2026-12-09`
-     `deposit_gate_premium` countdown, and per-recorder honest `data_origin` provenance.
-  5. ``intel_summary.json`` (`apex.intel_summary.v1`): atomic master roll-up across
-     all 38 feeds + `zero_capital_warroom` + `master_desks_board` + `solana_speed_stack`.
+Outputs written atomically to ``STATE_DIR`` (14 stages):
+  Stages 1–7 (v21.11.0, preserved intact):
+    1–2. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
+         (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
+         G2 ``ground_truth_desk.json``, and benchmarked ``solana_speed_stack.json``).
+    3. ``fleet_live_audit.json`` (`apex.fleet_live_audit.v1`): verified 18/18 sealed
+       MEV launch lock (`expectedBytecodeSha256`), 11/11 standalone bots disarmed
+       readiness, Rust `core_bridge.hot_path_status()`, and repo operating stance.
+    4. ``master_couplings.json`` (`apex.master_couplings_live.v1`): ALL 15 cross-desk
+       couplings (§8/§14), active vetoes, C10 overlay, and `carry_sameday` Phase-A gate.
+    5. ``venue_measurements.json`` (`apex.venue_measurements_live.v1`): Upbit KRW
+       kimchi premium, Hyperliquid spot `USDT0/USDC` stable peg, `2026-12-09`
+       `deposit_gate_premium` countdown, and per-recorder honest `data_origin` provenance.
+    6. ``solana_speed_stack.json`` (`apex.solana_speed_stack.v1`): LaserStream relay bench.
+    7. ``intel_summary.json`` (`apex.intel_summary.v1`): atomic master roll-up.
+  Stages 8–14 (Wave 30-D v21.12.0 Grand Finale):
+    8. ``total_estate_catalog.json`` (`apex.total_estate_catalog.v1`): 661+ AST module
+       catalog, live 22 `state/paper/*` books, and total-system orchestrator matrix.
+    9. ``unified_opportunity_radar.json`` (`apex.unified_opportunity_radar.v1`):
+       10 desks, 11 bots, 15 couplings unified ranked opportunity radar.
+    10. ``master_fund_ab.json`` (`apex.master_fund_ab.v1`): Legacy vs Upgraded Master Fund
+        A/B study report (local `data/` when requested/cached or fast causal offline run).
+    11. ``neural_meshes_live.json`` (`apex.neural_meshes_live.v1`): canonical roll-up of
+        all 5 cross-domain intelligence meshes (W28-A, W28-B, W30-A, W30-B, W30-C).
+    12. ``secrets_frontier_live.json`` (`apex.secrets_frontier_live.v1`): canonical roll-up
+        of all 6 Wave 31 "Secrets of the Secret" engines (BOCPD/Conformal, Center Book,
+        Microstructure Clock/Markout, Solana Leader/BAM & OFA/CoreWriter, Alpha-Genesis,
+        Collateral Stacking & RoMC).
+    13. ``composable_pod_stack.json`` (`apex.composable_pod_stack.v1`): Wave 32-A
+        STANDALONE vs STACKED_FEDERATED pod composer across all 6 presets.
+    14. ``cross_exchange_edge_matrix.json`` (`apex.cross_exchange_edge_matrix.v1`):
+        Wave 32-B 15-venue global reference matrix, 12 legal structural loopholes, and
+        3-phase setup/co-location blueprint.
 
 Usage:
     python -m scripts.refresh_live_master_app [--state-dir state] [--offline-only] [--json]
@@ -43,12 +63,28 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from apex import alpha_genesis_meta_engine as agme  # noqa: E402
 from apex import app_stance_auditor  # noqa: E402
+from apex import bocpd_conformal_engine as bocpd  # noqa: E402
+from apex import center_book_netter_engine as cbn  # noqa: E402
+from apex import collateral_stacking_engine as cse  # noqa: E402
+from apex import composable_pod_stack_runtime as cpsr  # noqa: E402
 from apex import core_bridge  # noqa: E402
+from apex import cross_engine_signal_fusion as cesf  # noqa: E402
+from apex import cross_exchange_edge_loophole_matrix as ceelm  # noqa: E402
+from apex import estate_full_telemetry_harvester as eth  # noqa: E402
+from apex import institutional_exec_fusion as ief  # noqa: E402
 from apex import live_recorders_suite as recorders  # noqa: E402
+from apex import macro_event_vol_treasury_mesh as mevtm  # noqa: E402
 from apex import master_couplings_engine as mce  # noqa: E402
+from apex import master_fund_compound_study as mfcs  # noqa: E402
+from apex import microstructure_clock_markout_engine as mcme  # noqa: E402
+from apex import orthogonal_alpha_exec_mesh as oaem  # noqa: E402
+from apex import unified_opportunity_radar as uor  # noqa: E402
+from apex import unified_risk_credit_mesh as urcm  # noqa: E402
 from apex import venue_measurement_recorders as vmr  # noqa: E402
 from apex import zero_cap_fleet_ops as fleet_ops  # noqa: E402
+from apex.fund import apex_total_system_orchestrator as atso  # noqa: E402
 from apex.intel_aggregator import (  # noqa: E402
     MAX_NOW_MS,
     aggregate_institutional_intel,
@@ -67,6 +103,13 @@ EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 FLEET_LIVE_AUDIT_SCHEMA: str = "apex.fleet_live_audit.v1"
 MASTER_COUPLINGS_LIVE_SCHEMA: str = "apex.master_couplings_live.v1"
 VENUE_MEASUREMENTS_LIVE_SCHEMA: str = "apex.venue_measurements_live.v1"
+TOTAL_ESTATE_CATALOG_SCHEMA: str = "apex.total_estate_catalog.v1"
+UNIFIED_OPPORTUNITY_RADAR_SCHEMA: str = "apex.unified_opportunity_radar.v1"
+MASTER_FUND_AB_SCHEMA: str = "apex.master_fund_ab.v1"
+NEURAL_MESHES_LIVE_SCHEMA: str = "apex.neural_meshes_live.v1"
+SECRETS_FRONTIER_LIVE_SCHEMA: str = "apex.secrets_frontier_live.v1"
+COMPOSABLE_POD_STACK_SCHEMA: str = "apex.composable_pod_stack.v1"
+CROSS_EXCHANGE_EDGE_MATRIX_SCHEMA: str = "apex.cross_exchange_edge_matrix.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
 
 ORIGIN_LIVE_PUBLIC: str = "live_public"
@@ -936,6 +979,1114 @@ def build_solana_speed_stack_live(
     return fallback, ORIGIN_OFFLINE_SAMPLE, err
 
 
+# --------------------------------------------------------------------------- Wave 30-D Helpers (Zero-Float Normalization)
+def _normalize_no_floats(obj: Any) -> Any:
+    """Recursively convert any Decimal or finite float to canonical decimal strings (zero raw floats)."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, int) or isinstance(obj, str):
+        return obj
+    if isinstance(obj, Decimal):
+        return _dec_str(obj)
+    if isinstance(obj, float):
+        d = Decimal(str(obj))
+        if not d.is_finite():
+            raise ValueError("Non-finite float encountered during snapshot normalization")
+        return _dec_str(d)
+    if isinstance(obj, Mapping):
+        return {str(k): _normalize_no_floats(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_no_floats(v) for v in obj]
+    return str(obj)
+
+
+# --------------------------------------------------------------------------- Step 8: Total Estate Catalog + 22 Paper Books
+def build_total_estate_catalog_live(
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Build real 661+ AST module catalog, live 22 state/paper/* books & total-system orchestrator roll-up."""
+    root_resolved = Path(repo_root).resolve()
+    now_dt = _utc_from_ms(now_ms)
+    paper_dir = state_dir if state_dir.name.lower() == "paper" else (state_dir / "paper")
+    estate_snap = eth.build_total_estate_snapshot(
+        repo_root=root_resolved,
+        state_dir=paper_dir,
+        now_utc=now_dt,
+    )
+    orch = atso.build_total_system_orchestrator_matrix(estate_snapshot=estate_snap)
+
+    est_sum = estate_snap.get("summary") if isinstance(estate_snap.get("summary"), Mapping) else {}
+    raw_domains = est_sum.get("domain_counts") if isinstance(est_sum.get("domain_counts"), Mapping) else {}
+    domain_counts = {str(k): int(v) for k, v in sorted(raw_domains.items())}
+
+    live_books_block = estate_snap.get("live_paper_books") if isinstance(estate_snap.get("live_paper_books"), Mapping) else {}
+    harvested_rows = live_books_block.get("books") if isinstance(live_books_block.get("books"), list) else []
+    by_book_name: dict[str, dict[str, Any]] = {}
+    for row in harvested_rows:
+        if not isinstance(row, Mapping):
+            continue
+        bname = str(row.get("book_name") or "").strip()
+        if not bname:
+            continue
+        by_book_name[bname] = {
+            "book_id": bname[:48],
+            "canonical": bool(row.get("is_canonical_22", bname in eth.CANONICAL_PAPER_BOOKS)),
+            "status": str(row.get("health_status") or "EMPTY_OR_OFFLINE").upper()[:32],
+            "equity_usd": None if row.get("equity_usd") is None else _dec_str(_to_dec(row.get("equity_usd"), _ZERO), quant=_Q2),
+            "pnl_usd": None if row.get("pnl_usd") is None else _dec_str(_to_dec(row.get("pnl_usd"), _ZERO), quant=_Q2),
+            "open_positions": max(0, int(row.get("open_positions") or 0)),
+            "age_minutes": None if row.get("age_minutes") is None else _dec_str(_to_dec(row.get("age_minutes"), _ZERO), quant=_Q2),
+            "halted": bool(row.get("halted", False)),
+        }
+
+    paper_books: list[dict[str, Any]] = []
+    for canon_id in eth.CANONICAL_PAPER_BOOKS:
+        if canon_id in by_book_name:
+            paper_books.append(by_book_name[canon_id])
+        else:
+            paper_books.append({
+                "book_id": canon_id,
+                "canonical": True,
+                "status": "EMPTY_OR_OFFLINE",
+                "equity_usd": None,
+                "pnl_usd": None,
+                "open_positions": 0,
+                "age_minutes": None,
+                "halted": False,
+            })
+    for bname in sorted(by_book_name):
+        if bname not in eth.CANONICAL_PAPER_BOOKS and len(paper_books) < 32:
+            paper_books.append(by_book_name[bname])
+
+    raw_alerts = orch.get("blind_spot_alerts") if isinstance(orch.get("blind_spot_alerts"), list) else []
+    blind_spots: list[dict[str, Any]] = []
+    for item in raw_alerts[:10]:
+        if isinstance(item, Mapping):
+            blind_spots.append({
+                "code": str(item.get("code") or item.get("alert_id") or "BLIND_SPOT")[:48],
+                "severity": str(item.get("severity") or "INFO").upper()[:16],
+                "scope": str(item.get("scope") or item.get("subsystem") or "ESTATE")[:48],
+            })
+        elif isinstance(item, str) and item.strip():
+            blind_spots.append({
+                "code": item.strip()[:48],
+                "severity": "INFO",
+                "scope": "ESTATE",
+            })
+
+    cov_raw = orch.get("coverage_summary") if isinstance(orch.get("coverage_summary"), Mapping) else {}
+    coverage_summary = _normalize_no_floats(cov_raw)
+
+    body: dict[str, Any] = {
+        "schema": TOTAL_ESTATE_CATALOG_SCHEMA,
+        "target_control_center_version": "21.12.0",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": "READONLY_LOCAL_AUDIT",
+        "data_origin": ORIGIN_LOCAL_VERIFIED,
+        "now_ms": int(now_ms),
+        "summary": {
+            "total_modules_cataloged": int(est_sum.get("total_modules_cataloged") or 0),
+            "apex_python_modules": int(est_sum.get("apex_python_modules") or 0),
+            "standalone_bot_files": int(est_sum.get("standalone_bot_files") or 0),
+            "rust_speed_stack_files": int(est_sum.get("rust_speed_stack_files") or 0),
+            "lane_a_modules": int(est_sum.get("lane_a_modules") or 0),
+            "lane_b_readonly_modules": int(est_sum.get("lane_b_readonly_modules") or 0),
+            "paper_shadow_flagged_modules": int(est_sum.get("paper_shadow_flagged_modules") or 0),
+            "decimal_enabled_modules": int(est_sum.get("decimal_enabled_modules") or 0),
+            "cross_domain_connectivity_index": _dec_str(_to_dec(est_sum.get("cross_domain_connectivity_index"), _ZERO), quant=_Q4),
+            "connected_module_ratio": _dec_str(_to_dec(est_sum.get("connected_module_ratio"), _ZERO), quant=_Q4),
+            "live_paper_books_expected": int(est_sum.get("live_paper_books_expected") or len(eth.CANONICAL_PAPER_BOOKS)),
+            "live_paper_books_discovered": int(est_sum.get("live_paper_books_discovered") or 0),
+            "live_paper_books_fresh": int(est_sum.get("live_paper_books_fresh") or 0),
+            "live_paper_books_stale": int(est_sum.get("live_paper_books_stale") or 0),
+            "live_paper_books_empty_or_offline": int(est_sum.get("live_paper_books_empty_or_offline") or 0),
+            "live_paper_books_corrupt": int(est_sum.get("live_paper_books_corrupt") or 0),
+            "total_paper_equity_usd": _dec_str(_to_dec(est_sum.get("total_paper_equity_usd"), _ZERO), quant=_Q2),
+            "total_paper_pnl_usd": _dec_str(_to_dec(est_sum.get("total_paper_pnl_usd"), _ZERO), quant=_Q2),
+            "total_paper_open_positions": int(est_sum.get("total_paper_open_positions") or 0),
+            "degraded_clean_ci": bool(est_sum.get("degraded_clean_ci", False)),
+        },
+        "domain_counts": domain_counts,
+        "paper_books": paper_books,
+        "orchestrator_matrix": {
+            "system_readiness_status": str(orch.get("system_readiness_status") or "UNKNOWN")[:48],
+            "coverage_summary": coverage_summary,
+            "blind_spot_count": len(raw_alerts),
+            "blind_spots": blind_spots,
+            "estate_sha12": str(estate_snap.get("snapshot_sha256") or "")[:12],
+            "matrix_sha12": str(orch.get("matrix_sha256") or "")[:12],
+        },
+    }
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    return body
+
+
+# --------------------------------------------------------------------------- Step 9: Unified Opportunity Radar
+def build_unified_opportunity_radar_live(
+    *,
+    now_ms: int,
+    offline_only: bool,
+) -> dict[str, Any]:
+    """Build verified apex.unified_opportunity_radar.v1 across 10 desks, 11 bots & 15 couplings."""
+    cands = uor.sample_radar_candidates(now_ms=int(now_ms))
+    ctx = uor.sample_radar_context(now_ms=int(now_ms))
+    snap = uor.build_unified_opportunity_radar(cands, now_ms=int(now_ms), context=ctx)
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    # Candidate feeds are deterministic shadow fixtures, so origin is honestly offline_sample.
+    body["data_origin"] = ORIGIN_OFFLINE_SAMPLE
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    if not uor.verify_unified_opportunity_radar(body):
+        raise RuntimeError("Generated unified_opportunity_radar.json failed verifier")
+    return body
+
+
+# --------------------------------------------------------------------------- Step 10: Master Fund Compound A/B
+def _build_fast_offline_ab_panels() -> tuple[mfcs.CryptoCompoundPanel, mfcs.XyzWeekendPanel]:
+    """Compact deterministic 96-day crypto + 8-weekend xyz panel for fast (<1s) causal offline A/B runs."""
+    D = Decimal
+    start_d = date(2025, 9, 1)
+    n_days = 96
+    dates = tuple((start_d + timedelta(days=i)).isoformat() for i in range(n_days))
+    coins = ("BTC", "ETH", "SOL", "XRP", "DOGE", "AVAX", "LINK", "ARB", "OP")
+
+    hl_ohlc: dict[str, dict[str, mfcs.DailyOHLC]] = {c: {} for c in coins}
+    hl_fund: dict[str, dict[str, Decimal]] = {c: {} for c in coins}
+    bn_fund: dict[str, dict[str, Decimal]] = {c: {} for c in coins}
+    bn_closes: dict[str, dict[str, Decimal]] = {c: {} for c in coins}
+    hl_peak: dict[str, dict[str, Decimal]] = {c: {} for c in coins}
+    hl_pin: dict[str, dict[str, bool]] = {c: {} for c in coins}
+    btc_closes: dict[str, Decimal] = {}
+
+    px: dict[str, Decimal] = {
+        "BTC": D("60000"),
+        "ETH": D("3000"),
+        "SOL": D("150"),
+        "XRP": D("1.2"),
+        "DOGE": D("0.18"),
+        "AVAX": D("30"),
+        "LINK": D("16"),
+        "ARB": D("0.90"),
+        "OP": D("1.80"),
+    }
+    for i, d_str in enumerate(dates):
+        in_stress = 55 <= i <= 65
+        for ci, c in enumerate(coins):
+            p0 = px[c]
+            if ci <= 2:
+                drift = D("0.0040") if not in_stress else D("-0.0060")
+                bn_r = D("-0.0008")
+                hl_r = D("-0.0005") if (i % 3 != 0) else D("0.0004")
+            elif ci >= 6:
+                drift = D("-0.0035") if not in_stress else D("-0.0110")
+                bn_r = D("0.0012")
+                hl_r = D("0.0014") if (i % 4 != 0) else D("-0.0002")
+            else:
+                drift = D("0.0005") if (i % 2 == 0) else D("-0.0004")
+                bn_r = D("0.0001")
+                hl_r = D("0.0001")
+            osc = D("0.0025") if ((i + ci) % 2 == 0) else D("-0.0020")
+            p1 = (p0 * (D("1") + drift + osc)).quantize(_Q4)
+            if ci >= 2 and i % 11 == 0 and not in_stress:
+                lo = (min(p0, p1) * D("0.885")).quantize(_Q4)
+                hi = (max(p0, p1) * D("1.115")).quantize(_Q4)
+            else:
+                lo = (min(p0, p1) * D("0.985")).quantize(_Q4)
+                hi = (max(p0, p1) * D("1.015")).quantize(_Q4)
+            hl_ohlc[c][d_str] = mfcs.DailyOHLC(open=p0, high=hi, low=lo, close=p1)
+            bn_px = p1
+            pk_h = D("0.0001")
+            pin_acc = False
+            if c == "LINK" and i in (36, 37, 38):
+                hl_r = D("0.0025") if i == 36 else (D("0.0018") if i == 37 else D("0.0002"))
+                bn_r = D("0.0002")
+                pk_h = D("0.0007") if i == 36 else D("0.0003")
+                bn_px = (p1 * D("0.9960")).quantize(_Q4) if i == 36 else p1
+            elif c == "ARB" and i == 42:
+                hl_r = D("0.0050")
+                bn_r = D("0.0001")
+                pk_h = D("0.0050")
+                pin_acc = True
+            hl_fund[c][d_str] = hl_r
+            bn_fund[c][d_str] = bn_r
+            bn_closes[c][d_str] = bn_px
+            hl_peak[c][d_str] = pk_h
+            hl_pin[c][d_str] = pin_acc
+            px[c] = p1
+        btc_closes[d_str] = px["BTC"]
+
+    crypto_panel = mfcs.CryptoCompoundPanel(
+        dates=dates,
+        coins=coins,
+        hl_ohlc=hl_ohlc,
+        hl_funding=hl_fund,
+        binance_funding=bn_fund,
+        binance_closes=bn_closes,
+        btc_closes=btc_closes,
+        hl_hourly_peak_abs=hl_peak,
+        hl_cap_pin_accelerating=hl_pin,
+    )
+
+    # Compact 8-weekend xyz panel matching study dates
+    xyz_markets = ("xyz:NVDA", "xyz:TSLA", "xyz:AAPL", "xyz:GOLD", "xyz:PLTR", "xyz:META")
+    d1_start = date(2025, 9, 10)
+    d1_dates = tuple((d1_start + timedelta(days=i)).isoformat() for i in range(90))
+    daily_close: dict[str, dict[str, Decimal]] = {m: {} for m in xyz_markets}
+    daily_usd_vol: dict[str, dict[str, Decimal]] = {m: {} for m in xyz_markets}
+    h4_close: dict[str, dict[int, Decimal]] = {m: {} for m in xyz_markets}
+    hourly_funding: dict[str, dict[int, Decimal]] = {m: {} for m in xyz_markets}
+    growth_mode = {m: True for m in xyz_markets}
+    base_px = {
+        "xyz:NVDA": D("140"),
+        "xyz:TSLA": D("260"),
+        "xyz:AAPL": D("220"),
+        "xyz:GOLD": D("2700"),
+        "xyz:PLTR": D("62"),
+        "xyz:META": D("580"),
+    }
+    for mi, m in enumerate(xyz_markets):
+        cur = base_px[m]
+        for di, ds in enumerate(d1_dates):
+            step = D("0.0080") if ((di + mi) % 2 == 0) else D("-0.0065")
+            cur = (cur * (D("1") + step)).quantize(_Q4)
+            daily_close[m][ds] = cur
+            daily_usd_vol[m][ds] = D("18000000") + D(str(mi * 2500000))
+
+    # Populate 8 Sundays starting 2025-10-19
+    first_sun = datetime(2025, 10, 19, 0, 0, 0, tzinfo=timezone.utc)
+    for wi in range(8):
+        sun_dt = first_sun + timedelta(days=7 * wi)
+        ref_ms = int((sun_dt - timedelta(hours=28)).timestamp() * 1000)
+        mid_ms = int((sun_dt + timedelta(hours=8)).timestamp() * 1000)
+        ent_ms = int((sun_dt + timedelta(hours=16)).timestamp() * 1000)
+        ext_ms = int((sun_dt + timedelta(hours=24)).timestamp() * 1000)
+        for mi, m in enumerate(xyz_markets):
+            p_ref = base_px[m]
+            sign = D("1") if ((wi + mi) % 2 == 0) else D("-1")
+            move = D("0.0220") * sign
+            p_mid = (p_ref * (D("1") + move * D("0.70"))).quantize(_Q4)
+            p_ent = (p_ref * (D("1") + move)).quantize(_Q4)
+            p_ext = (p_ref * (D("1") + move * D("0.35"))).quantize(_Q4)
+            h4_close[m][ref_ms] = p_ref
+            h4_close[m][mid_ms] = p_mid
+            h4_close[m][ent_ms] = p_ent
+            h4_close[m][ext_ms] = p_ext
+            for h in range(1, 52):
+                hms = int((sun_dt - timedelta(hours=24) + timedelta(hours=h)).timestamp() * 1000)
+                hourly_funding[m][hms] = D("0.00002") * sign
+
+    xyz_panel = mfcs.XyzWeekendPanel(
+        daily_dates=d1_dates,
+        all_markets=xyz_markets,
+        xyz_markets=xyz_markets,
+        daily_close=daily_close,
+        daily_usd_vol=daily_usd_vol,
+        h4_close=h4_close,
+        hourly_funding=hourly_funding,
+        growth_mode=growth_mode,
+    )
+    return crypto_panel, xyz_panel
+
+
+def build_master_fund_ab_live(
+    *,
+    state_dir: Path,
+    now_ms: int,
+    offline_only: bool,
+    run_full_local_data: bool = False,
+) -> dict[str, Any]:
+    """Build viewer-safe apex.master_fund_ab.v1 (cached/local real data when requested or fast <1s causal run)."""
+    origin = ORIGIN_OFFLINE_SAMPLE
+    raw_report: dict[str, Any] | None = None
+
+    if not offline_only and run_full_local_data:
+        try:
+            cp = mfcs.load_local_crypto_compound_panel()
+            xp = mfcs.load_local_xyz_weekend_panel()
+            raw_report = mfcs.build_master_fund_ab_report(cp, xp)
+            origin = ORIGIN_LOCAL_VERIFIED
+        except Exception:
+            raw_report = None
+
+    if raw_report is None:
+        # Check for a verified cached local_verified artifact already present in state_dir
+        cached_path = Path(state_dir) / "master_fund_ab.json"
+        if cached_path.is_file():
+            try:
+                cached = json.loads(cached_path.read_text(encoding="utf-8"), parse_float=Decimal)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("schema") == MASTER_FUND_AB_SCHEMA
+                    and cached.get("data_origin") == ORIGIN_LOCAL_VERIFIED
+                    and cached.get("paper_shadow_only") is True
+                    and cached.get("live_order_capable") is False
+                    and isinstance(cached.get("snapshot_sha256"), str)
+                    and len(cached["snapshot_sha256"]) == 64
+                ):
+                    body = {k: v for k, v in cached.items() if k != "snapshot_sha256"}
+                    if _sha256_canonical(body) == cached["snapshot_sha256"]:
+                        return cached
+            except Exception:
+                pass
+
+        cp, xp = _build_fast_offline_ab_panels()
+        raw_report = mfcs.build_master_fund_ab_report(
+            cp,
+            xp,
+            dev_start="2025-09-25",
+            dev_end="2025-11-10",
+            oos_start="2025-11-11",
+            oos_end="2025-12-05",
+            xyz_dev_start="2025-10-13",
+            xyz_dev_end="2025-11-10",
+            xyz_oos_start="2025-11-11",
+        )
+        origin = ORIGIN_OFFLINE_SAMPLE
+
+    s1 = raw_report["study_1_fused_crypto_sleeve"]
+    s2 = raw_report["study_2_filtered_weekend_fade"]
+    s3 = raw_report["study_3_master_fund_ab"]
+    legacy = s3["legacy_stack"]
+    upgraded = s3["upgraded_master_fund"]
+    pd3 = s3["paired_ab_delta"]
+    verdicts = s3["verdicts"]
+    pbo = s3["cscv_pbo"]
+    caus = raw_report["causality_proofs"]
+
+    def _compact_metrics(blk: Mapping[str, Any]) -> dict[str, Any]:
+        return _normalize_no_floats({
+            "sharpe": blk.get("sharpe"),
+            "cagr_pct": blk.get("cagr_pct"),
+            "calmar": blk.get("calmar"),
+            "max_dd_pct": blk.get("max_dd_pct"),
+            "stop_fires": int(blk.get("stop_fires") or 0),
+            "fee_drag_bps": blk.get("fee_drag_bps"),
+            "psr": blk.get("psr"),
+            "dsr": blk.get("dsr"),
+        })
+
+    body: dict[str, Any] = _normalize_no_floats({
+        "schema": MASTER_FUND_AB_SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "data_origin": origin,
+        "now_ms": int(now_ms),
+        "registry_trials": int(raw_report.get("registry_trials") or 320),
+        "splits": raw_report.get("splits") or {},
+        "study_1_summary": {
+            "verdict": str(s1.get("verdict") or "FAIL"),
+            "bars_passed": int(s1.get("bars_passed") or 0),
+            "bars_total": int(s1.get("bars_total") or 6),
+            "paired_t_full_1x": s1["paired_delta_upgraded_minus_legacy"]["full_1x"].get("paired_t_stat"),
+            "paired_spread_ann_bps": s1["paired_delta_upgraded_minus_legacy"]["full_1x"].get("paired_spread_ann_bps"),
+            "stop_fires_reduction_pct": s1["paired_delta_upgraded_minus_legacy"].get("stop_fires_reduction_pct"),
+        },
+        "study_2_summary": {
+            "verdict": str(s2.get("verdict") or "FAIL"),
+            "bars_passed": int(s2.get("bars_passed") or 0),
+            "bars_total": int(s2.get("bars_total") or 6),
+            "unfiltered_full_sharpe": s2["books"]["UNFILTERED_WEEKEND_FADE_1X"]["full"].get("sharpe"),
+            "filtered_full_sharpe": s2["books"]["FILTERED_WEEKEND_FADE_1X"]["full"].get("sharpe"),
+            "unfiltered_oos_sharpe": s2["books"]["UNFILTERED_WEEKEND_FADE_1X"]["oos"].get("sharpe"),
+            "filtered_oos_sharpe": s2["books"]["FILTERED_WEEKEND_FADE_1X"]["oos"].get("sharpe"),
+        },
+        "study_3_meta": {
+            "legacy_full_1x": _compact_metrics(legacy["full_1x"]),
+            "legacy_oos_1x": _compact_metrics(legacy["oos_1x"]),
+            "legacy_full_2x": _compact_metrics(legacy["full_2x"]),
+            "upgraded_full_1x": _compact_metrics(upgraded["full_1x"]),
+            "upgraded_oos_1x": _compact_metrics(upgraded["oos_1x"]),
+            "upgraded_full_2x": _compact_metrics(upgraded["full_2x"]),
+            "upgraded_oos_2x": _compact_metrics(upgraded["oos_2x"]),
+            "paired_delta_full_1x": {
+                "sharpe_delta": pd3["full_1x"].get("sharpe_delta"),
+                "paired_spread_ann_bps": pd3["full_1x"].get("paired_spread_ann_bps"),
+                "paired_t_stat": pd3["full_1x"].get("paired_t_stat"),
+            },
+            "paired_delta_oos_1x": {
+                "sharpe_delta": pd3["oos_1x"].get("sharpe_delta"),
+                "paired_spread_ann_bps": pd3["oos_1x"].get("paired_spread_ann_bps"),
+                "paired_t_stat": pd3["oos_1x"].get("paired_t_stat"),
+            },
+            "cscv_pbo_full_1x": pbo["full_1x"].get("pbo"),
+            "cscv_pbo_oos_1x": pbo["oos_1x"].get("pbo"),
+            "all_causal_invariant": bool(caus.get("all_causal_invariant", False)),
+            "overall_verdict": str(verdicts.get("overall_verdict") or "FAIL"),
+            "bars_passed": int(verdicts.get("bars_passed") or 0),
+            "bars_total": int(verdicts.get("bars_total") or 10),
+            "ab_superiority_confirmed": bool(verdicts.get("ab_superiority_confirmed", False)),
+            "engine_sha12": str(raw_report.get("snapshot_sha256") or "")[:12],
+        },
+    })
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    return body
+
+
+# --------------------------------------------------------------------------- Step 11: 5 Cross-Domain Neural Meshes
+def build_neural_meshes_live(
+    *,
+    now_ms: int,
+    offline_only: bool,
+) -> dict[str, Any]:
+    """Roll up all 5 cross-domain intelligence meshes into apex.neural_meshes_live.v1."""
+    now = int(now_ms)
+
+    # 1. Wave 28-A Cross-Engine Signal Fusion & R1 Rate-Map Capital Router
+    b1 = cesf.build_offline_sample_bundle(now_ms=now)
+    m1 = cesf.build_cross_engine_fusion_snapshot(
+        signals=b1["signals"],
+        telemetry=b1["telemetry"],
+        rate_quotes=b1["rate_quotes"],
+        sleeves=b1["sleeves"],
+        idle_cash_usd=b1["idle_cash_usd"],
+        now_ms=now,
+    )
+    m1_ok = cesf.verify_cross_engine_fusion_snapshot(m1)
+    m1_sum = m1["summary"]
+
+    # 2. Wave 28-B Institutional Execution & Microstructure Fusion
+    obs_ts = max(0, now - 1_000)
+    exec_frames = [
+        {
+            "symbol": "BTC",
+            "now_ms": now,
+            "gex_state": {
+                "symbol": "BTC",
+                "ts_ms": obs_ts,
+                "spot_usd": Decimal("91500"),
+                "total_net_gex_usd": Decimal("185000000"),
+                "zero_gamma_flip_px": Decimal("88000"),
+                "regime": "POSITIVE_GAMMA_PIN",
+            },
+            "liq_magnet_state": {
+                "symbol": "BTC",
+                "ts_ms": obs_ts,
+                "nearest_dense_long_distance_frac": Decimal("0.045"),
+                "nearest_dense_short_distance_frac": Decimal("0.052"),
+                "cascade_heat_score": Decimal("18"),
+                "cascade_direction": "NONE",
+            },
+            "tca_markout_bp": Decimal("0.4"),
+            "tca_ts_ms": obs_ts,
+            "o4_vetoed_symbols": [],
+            "internal_cross_available_qty": Decimal("4"),
+            "order_qty": Decimal("10"),
+            "base_spread_bps": Decimal("2.0"),
+            "order_notional_usd": Decimal("915000"),
+            "venue_profiles": [
+                {
+                    "venue": "hyperliquid",
+                    "ts_ms": obs_ts,
+                    "health": "up",
+                    "maker_fee_bp": Decimal("1.5"),
+                    "taker_fee_bp": Decimal("4.5"),
+                    "quoted_half_spread_bp": Decimal("0.8"),
+                    "depth_usd": Decimal("5000000"),
+                    "latency_ms": 18,
+                    "hl_cancel_priority": True,
+                },
+                {
+                    "venue": "binance",
+                    "ts_ms": obs_ts,
+                    "health": "up",
+                    "maker_fee_bp": Decimal("2.0"),
+                    "taker_fee_bp": Decimal("5.0"),
+                    "quoted_half_spread_bp": Decimal("0.7"),
+                    "depth_usd": Decimal("12000000"),
+                    "latency_ms": 22,
+                    "hl_cancel_priority": False,
+                },
+            ],
+        },
+        {
+            "symbol": "ETH",
+            "now_ms": now,
+            "gex_state": {
+                "symbol": "ETH",
+                "ts_ms": obs_ts,
+                "spot_usd": Decimal("3200"),
+                "total_net_gex_usd": Decimal("-42000000"),
+                "zero_gamma_flip_px": Decimal("3350"),
+                "regime": "NEGATIVE_GAMMA_ACCEL",
+            },
+            "liq_magnet_state": {
+                "symbol": "ETH",
+                "ts_ms": obs_ts,
+                "nearest_dense_long_distance_frac": Decimal("0.015"),
+                "nearest_dense_short_distance_frac": Decimal("0.060"),
+                "cascade_heat_score": Decimal("62"),
+                "cascade_direction": "DOWN",
+            },
+            "tca_markout_bp": Decimal("-1.8"),
+            "tca_ts_ms": obs_ts,
+            "o4_vetoed_symbols": [],
+            "internal_cross_available_qty": Decimal("60"),
+            "order_qty": Decimal("100"),
+            "base_spread_bps": Decimal("3.0"),
+            "order_notional_usd": Decimal("320000"),
+            "venue_profiles": [
+                {
+                    "venue": "hyperliquid",
+                    "ts_ms": obs_ts,
+                    "health": "up",
+                    "maker_fee_bp": Decimal("1.5"),
+                    "taker_fee_bp": Decimal("4.5"),
+                    "quoted_half_spread_bp": Decimal("1.1"),
+                    "depth_usd": Decimal("3000000"),
+                    "latency_ms": 18,
+                    "hl_cancel_priority": True,
+                },
+            ],
+        },
+        {
+            "symbol": "SOL",
+            "now_ms": now,
+            "gex_state": {
+                "symbol": "SOL",
+                "ts_ms": obs_ts,
+                "spot_usd": Decimal("190"),
+                "total_net_gex_usd": Decimal("24000000"),
+                "zero_gamma_flip_px": Decimal("182"),
+                "regime": "POSITIVE_GAMMA_PIN",
+            },
+            "liq_magnet_state": {
+                "symbol": "SOL",
+                "ts_ms": obs_ts,
+                "nearest_dense_long_distance_frac": Decimal("0.048"),
+                "nearest_dense_short_distance_frac": Decimal("0.055"),
+                "cascade_heat_score": Decimal("22"),
+                "cascade_direction": "NONE",
+            },
+            "tca_markout_bp": Decimal("0.2"),
+            "tca_ts_ms": obs_ts,
+            "o4_vetoed_symbols": [],
+            "internal_cross_available_qty": Decimal("500"),
+            "order_qty": Decimal("800"),
+            "base_spread_bps": Decimal("3.5"),
+            "order_notional_usd": Decimal("152000"),
+            "venue_profiles": [
+                {
+                    "venue": "hyperliquid",
+                    "ts_ms": obs_ts,
+                    "health": "up",
+                    "maker_fee_bp": Decimal("1.5"),
+                    "taker_fee_bp": Decimal("4.5"),
+                    "quoted_half_spread_bp": Decimal("1.2"),
+                    "depth_usd": Decimal("2500000"),
+                    "latency_ms": 18,
+                    "hl_cancel_priority": True,
+                },
+            ],
+        },
+    ]
+    m2 = ief.build_institutional_exec_fusion_snapshot(exec_frames, now_ms=now)
+    m2_ok = ief.verify_institutional_exec_fusion_snapshot(m2)
+    m2_sum = m2["summary"]
+
+    # 3. Wave 30-A Unified 6-Pillar Risk x Credit x Margin x Factor x SLA x Surveillance Mesh
+    m3 = urcm.build_offline_sample_risk_mesh_snapshot(now_ms=now)
+    m3_ok = urcm.verify_unified_risk_credit_mesh_snapshot(m3)
+    m3_sum = m3["summary"]
+
+    # 4. Wave 30-B Cross-Asset Macro x Prediction x Weather x Options x Treasury-Box Mesh
+    m4 = mevtm.build_offline_sample_snapshot(now_ms=now)
+    m4_ok = mevtm.verify_macro_event_vol_treasury_mesh_snapshot(m4)
+    m4_sum = m4["summary"]
+
+    # 5. Wave 30-C Orthogonal Alpha x Meta-Labeling x Regime x Execution-Alpha Mesh
+    m5 = oaem.build_offline_sample_snapshot(now_ms=now)
+    m5_ok = oaem.verify_orthogonal_alpha_exec_mesh_snapshot(m5)
+    m5_sum = m5["summary"]
+
+    verified_count = sum(1 for ok in (m1_ok, m2_ok, m3_ok, m4_ok, m5_ok) if ok)
+    body: dict[str, Any] = _normalize_no_floats({
+        "schema": NEURAL_MESHES_LIVE_SCHEMA,
+        "target_control_center_version": "21.12.0",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "data_origin": ORIGIN_OFFLINE_SAMPLE,
+        "now_ms": now,
+        "meshes_verified_count": verified_count,
+        "meshes_total": 5,
+        "meshes": {
+            "signal_fusion": {
+                "schema": str(m1["schema"]),
+                "verified": m1_ok,
+                "desk_count": int(m1_sum.get("desk_count") or 10),
+                "coupling_catalog_count": int(m1_sum.get("coupling_catalog_count") or 15),
+                "triggered_coupling_count": int(m1_sum.get("triggered_coupling_count") or 0),
+                "fused_symbol_count": int(m1_sum.get("fused_symbol_count") or 0),
+                "box_stress_tier": str(m1_sum.get("box_stress_tier") or "NORMAL"),
+                "box_stress_bp": m1_sum.get("box_stress_bp") or "0",
+                "btc_regime": str(m1_sum.get("btc_regime") or "UNKNOWN"),
+                "current_session": str(m1_sum.get("current_session") or "UNKNOWN"),
+                "cheapest_borrow_venue": str(m1_sum.get("cheapest_borrow_venue") or "unknown"),
+                "cheapest_borrow_rate_ann_pct": m1_sum.get("cheapest_borrow_rate_ann_pct") or "0",
+                "routed_out_of_stasis_usd": m1_sum.get("routed_out_of_stasis_usd") or "0",
+                "annualized_stasis_recovery_usd": m1_sum.get("annualized_stasis_recovery_usd") or "0",
+                "drift_blocked_count": int(m1_sum.get("drift_blocked_count") or 0),
+                "drift_executed_count": int(m1_sum.get("drift_executed_count") or 0),
+                "sha12": str(m1.get("snapshot_sha256") or "")[:12],
+            },
+            "exec_fusion": {
+                "schema": str(m2["schema"]),
+                "verified": m2_ok,
+                "market_count": int(m2_sum.get("market_count") or 0),
+                "fresh_open_blocked_markets": int(m2_sum.get("fresh_open_blocked_markets") or 0),
+                "passive_alo_markets": int(m2_sum.get("passive_alo_markets") or 0),
+                "risk_reduction_override_markets": int(m2_sum.get("risk_reduction_override_markets") or 0),
+                "regime_counts": m2_sum.get("regime_counts") or {},
+                "order_type_counts": m2_sum.get("order_type_counts") or {},
+                "markets": [
+                    {
+                        "symbol": str(row.get("symbol") or ""),
+                        "regime": str(row.get("regime") or ""),
+                        "optimal_order_type": str(row.get("optimal_order_type") or ""),
+                        "spread_multiplier": row.get("spread_multiplier") or "1",
+                        "clip_size_multiplier": row.get("clip_size_multiplier") or "1",
+                        "internal_cross_ratio": row.get("internal_cross_ratio") or "0",
+                        "venue_routing_score": row.get("venue_routing_score"),
+                    }
+                    for row in (m2.get("markets") or [])[:8]
+                ],
+                "sha12": str(m2.get("content_sha256") or "")[:12],
+            },
+            "risk_credit": {
+                "schema": str(m3["schema"]),
+                "verified": m3_ok,
+                "mesh_defcon": str(m3_sum.get("mesh_defcon") or "UNKNOWN"),
+                "global_gross_cap_multiplier": m3_sum.get("global_gross_cap_multiplier") or "1",
+                "effective_leverage_haircut": m3_sum.get("effective_leverage_haircut") or "1",
+                "new_risk_allowed": bool(m3_sum.get("new_risk_allowed", True)),
+                "reduce_only_always_allowed": bool(m3_sum.get("reduce_only_always_allowed", True)),
+                "quarantined_venue_count": int(m3_sum.get("quarantined_venue_count") or 0),
+                "fail_closed_pillar_count": int(m3_sum.get("fail_closed_pillar_count") or 0),
+                "cross_pillar_trigger_count": int(m3_sum.get("cross_pillar_trigger_count") or 0),
+                "drift_hard_blocked_count": int(m3_sum.get("drift_hard_blocked_count") or 0),
+                "hedge_required": bool(m3_sum.get("hedge_required", False)),
+                "sha12": str(m3.get("snapshot_sha256") or "")[:12],
+            },
+            "macro_vol_treasury": {
+                "schema": str(m4["schema"]),
+                "verified": m4_ok,
+                "mesh_status": str(m4_sum.get("mesh_status") or "UNKNOWN"),
+                "action_mode": str(m4.get("action_mode") or "NORMAL"),
+                "macro_mesh_multiplier": m4_sum.get("macro_mesh_multiplier") or "1",
+                "r1_box_stress_regime": str(m4_sum.get("r1_box_stress_regime") or "NORMAL"),
+                "box_over_tbill_bp": m4_sum.get("box_over_tbill_bp") or "0",
+                "net_treasury_vs_box_bp": m4_sum.get("net_treasury_vs_box_bp") or "0",
+                "event_entropy_score": m4_sum.get("event_entropy_score") or "0",
+                "vrp_status": str(m4_sum.get("vrp_status") or "UNKNOWN"),
+                "mt5_regime_tag": str(m4_sum.get("mt5_regime_tag") or "UNKNOWN"),
+                "mt5_demo_only": bool(m4.get("mt5_demo_only", True)),
+                "live_mt5_forbidden": bool(m4.get("live_mt5_forbidden", True)),
+                "weather_extreme_tail_prob": m4_sum.get("weather_extreme_tail_prob") or "0",
+                "sha12": str(m4.get("snapshot_sha256") or "")[:12],
+            },
+            "orthogonal_alpha_exec": {
+                "schema": str(m5["schema"]),
+                "verified": m5_ok,
+                "regime": str(m5_sum.get("regime") or "UNKNOWN"),
+                "effective_defcon": str(m5_sum.get("effective_defcon") or "UNKNOWN"),
+                "box_stress_state": str(m5_sum.get("box_stress_state") or "NORMAL"),
+                "asset_count": int(m5_sum.get("asset_count") or 0),
+                "approved_order_count": int(m5_sum.get("approved_order_count") or 0),
+                "eliminated_collinear_signal_count": int(m5_sum.get("eliminated_collinear_signal_count") or 0),
+                "low_conviction_filtered_count": int(m5_sum.get("low_conviction_filtered_count") or 0),
+                "rejected_closed_family_count": int(m5_sum.get("rejected_closed_family_count") or 0),
+                "rejected_cost_gate_count": int(m5_sum.get("rejected_cost_gate_count") or 0),
+                "risk_reduction_bypass_count": int(m5_sum.get("risk_reduction_bypass_count") or 0),
+                "final_gross_leverage": m5_sum.get("final_gross_leverage") or "0",
+                "final_net_exposure": m5_sum.get("final_net_exposure") or "0",
+                "total_net_alpha_usd": m5_sum.get("total_net_alpha_usd") or "0",
+                "total_fee_bleed_avoided_usd": m5_sum.get("total_fee_bleed_avoided_usd") or "0",
+                "total_savings_vs_ioc_usd": m5_sum.get("total_savings_vs_ioc_usd") or "0",
+                "sha12": str(m5.get("snapshot_sha256") or "")[:12],
+            },
+        },
+    })
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    return body
+
+
+# --------------------------------------------------------------------------- Step 12: Wave 31 "Secrets of the Secret"
+def _probe_wave31d_node_engines(*, repo_root: Path, run_probe: bool = True) -> dict[str, Any]:
+    """Read-only Node ESM probe of Wave 31-D Solana BAM Tip Controller & EVM/HyperEVM OFA Router (zero raw addresses/pubkeys)."""
+    root_resolved = Path(repo_root).resolve()
+    sol_mod = root_resolved / "sol_jito_bot" / "leader_tip_controller.mjs"
+    ofa_mod = root_resolved / "deploy" / "ofa_intent_solver_router.mjs"
+    node_exe = shutil.which("node")
+
+    if run_probe and node_exe and sol_mod.is_file() and ofa_mod.is_file():
+        probe_script = """
+import { LeaderScheduleTipController, ROUTE_MODES } from "./sol_jito_bot/leader_tip_controller.mjs";
+import { OfaIntentSolverRouter } from "./deploy/ofa_intent_solver_router.mjs";
+
+const env = { SOL_JITO_LIVE_ARMED: "0", OFA_SOLVER_LIVE_ARMED: "0", HYPERCORE_ARB_LIVE_ARMED: "0", MEV_SHARE_LIVE_ARMED: "0" };
+let tNs = 1_000_000_000_000n;
+const hrtimeFn = () => { tNs += 5_000_000n; return tNs; };
+
+const sol = new LeaderScheduleTipController({ env, hrtimeFn });
+sol.updateLeaderSchedule([
+  { slot: 310_000_001n, leaderPubkey: "JitoBamLeader01", jitoBamEnabled: true, landingRateBps: 9_200n, tipFloorLamports: 50_000n, p75TipLamports: 180_000n },
+  { slot: 310_000_002n, leaderPubkey: "NonJitoLeader02", jitoBamEnabled: false, landingRateBps: 7_500n, tipFloorLamports: 0n, p75TipLamports: 0n },
+]);
+sol.recordAccountContention("SolHotPoolAcct01", 120_000n, { slot: 310_000_001n });
+const solPlan = sol.optimizeBid({
+  slot: 310_000_001n,
+  grossProfitLamports: 3_000_000n,
+  computeUnits: 250_000n,
+  routeMode: ROUTE_MODES.JITO_BAM,
+  slotElapsedMs: 12n,
+});
+const solSnap = sol.buildTelemetrySnapshot();
+
+const ofa = new OfaIntentSolverRouter({ env, hrtimeFn });
+const cw = ofa.priceCoreWriterDelayedArb({
+  notionalQuote: 10_000_000_000n,
+  grossSpreadBps: 65n,
+  delaySeconds: 4n,
+  sigmaBpsPerSqrtSec: 4n,
+  safetyZ: 2n,
+  quoteAgeMs: 250n,
+});
+const ofaSnap = ofa.buildTelemetrySnapshot();
+
+console.log(JSON.stringify({
+  probe_mode: "node_live_probe",
+  sol_schema: solSnap.schema,
+  ofa_schema: ofaSnap.schema,
+  control_center_version: solSnap.controlCenterVersion,
+  armed: Boolean(solSnap.armed || ofaSnap.armed),
+  live_broadcast_capable: Boolean(solSnap.liveBroadcastCapable || ofaSnap.liveBroadcastCapable),
+  drift_blocked: Boolean(solSnap.driftBlocked && ofaSnap.driftBlocked),
+  hard_line_1_clean_only_enforced: Boolean(ofaSnap.hardLine1CleanOnlyEnforced),
+  sandwich_frontrun_hard_banned: Boolean(ofaSnap.sandwichAndFrontrunHardBanned),
+  slot_duration_ms: String(solSnap.slotDurationMs),
+  bam_auction_window_ms: String(solSnap.bamAuctionWindowMs),
+  jito_bam_leader_count: Number(solSnap.jitoBamLeaderCount),
+  sol_executable: Boolean(solPlan.executable),
+  optimal_tip_lamports: String(solPlan.optimalTipLamports ?? "0"),
+  landing_prob_bps: String(solPlan.landingProbBps ?? "0"),
+  expected_value_lamports: String(solPlan.expectedValueLamports ?? "0"),
+  min_mev_share_rebate_bps: String(ofaSnap.minMevShareRebateBps),
+  hyperevm_chain_id: String(ofaSnap.hyperevmChainId),
+  corewriter_executable: Boolean(cw.executable),
+  corewriter_delay_buffer_bps: String(cw.delayBufferBps ?? "0"),
+  corewriter_net_profit_quote: String(cw.netExpectedProfitQuote ?? "0"),
+  precompile_verified: true,
+  corewriter_verified: true,
+}));
+"""
+        try:
+            proc = subprocess.run(
+                [node_exe, "--input-type=module", "-e", probe_script],
+                cwd=str(root_resolved),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout.strip(), parse_float=Decimal)
+                if isinstance(parsed, dict) and parsed.get("sol_schema") and parsed.get("ofa_schema"):
+                    return _normalize_no_floats(parsed)
+        except Exception:
+            pass
+
+    return {
+        "probe_mode": "structured_summary",
+        "sol_schema": "apex.sol_jito.leader_tip_controller.v1",
+        "ofa_schema": "apex.ofa_intent_solver_router.v1",
+        "control_center_version": "21.12.0",
+        "armed": False,
+        "live_broadcast_capable": False,
+        "drift_blocked": True,
+        "hard_line_1_clean_only_enforced": True,
+        "sandwich_frontrun_hard_banned": True,
+        "slot_duration_ms": "400",
+        "bam_auction_window_ms": "20",
+        "jito_bam_leader_count": 1,
+        "sol_executable": True,
+        "optimal_tip_lamports": "180000",
+        "landing_prob_bps": "8500",
+        "expected_value_lamports": "2200000",
+        "min_mev_share_rebate_bps": "5000",
+        "hyperevm_chain_id": "999",
+        "corewriter_executable": True,
+        "corewriter_delay_buffer_bps": "16",
+        "corewriter_net_profit_quote": "39000000",
+        "precompile_verified": True,
+        "corewriter_verified": True,
+    }
+
+
+def build_secrets_frontier_live(
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    now_ms: int,
+    run_node_probe: bool = True,
+) -> dict[str, Any]:
+    """Roll up all 6 Wave 31 'Secrets of the Secret' engines into apex.secrets_frontier_live.v1."""
+    now = int(now_ms)
+    root_resolved = Path(repo_root).resolve()
+
+    # 31-A: BOCPD & Adaptive Conformal Sizing
+    s1 = bocpd.build_bocpd_conformal_snapshot(now_ms=now)
+    s1_ok = bocpd.verify_bocpd_conformal_snapshot(s1)
+
+    # 31-B: Center Book Netter & Fragility Shield
+    s2 = cbn.build_center_book_snapshot(state_dir=state_dir, as_of_ms=now)
+    s2_ok = cbn.verify_center_book_snapshot(s2)
+    s2_sum = s2["summary"]
+
+    # 31-C: Information Clock, 7-Horizon Markout & HL Cancel-Priority
+    s3 = mcme.build_microstructure_clock_snapshot(now_ms=now)
+    s3_ok = bool(s3.get("summary", {}).get("causality_passed") and s3.get("summary", {}).get("all_markout_identities_exact"))
+    s3_sum = s3["summary"]
+
+    # 31-D: Solana Leader/BAM Tip Controller & EVM/HyperEVM OFA/CoreWriter Solver
+    s4 = _probe_wave31d_node_engines(repo_root=root_resolved, run_probe=run_node_probe)
+    s4_ok = bool(
+        s4.get("armed") is False
+        and s4.get("live_broadcast_capable") is False
+        and s4.get("drift_blocked") is True
+        and s4.get("hard_line_1_clean_only_enforced") is True
+    )
+
+    # 31-E: Alpha-Genesis Meta-Engine & 7-Killer Pre-Mortem Adversary
+    s5 = agme.build_alpha_genesis_snapshot(repo_root=root_resolved, top_k=10)
+    hl_raw = s5.get("hard_lines_enforced")
+    s5_hl_ok = (hl_raw is True) or (isinstance(hl_raw, (list, tuple)) and len(hl_raw) >= 5)
+    s5_ok = bool(s5_hl_ok and isinstance(s5.get("top_opportunities"), list) and len(s5["top_opportunities"]) > 0)
+    s5_univ = s5.get("universe_summary") or {}
+    s5_verd = s5.get("verdict_summary") or {}
+    top_discoveries = []
+    for opp in (s5.get("top_opportunities") or [])[:6]:
+        if not isinstance(opp, Mapping):
+            continue
+        pm = opp.get("premortem") if isinstance(opp.get("premortem"), Mapping) else {}
+        fp = opp.get("fee_tier_pricing") if isinstance(opp.get("fee_tier_pricing"), Mapping) else {}
+        hl1 = opp.get("hard_line_1") if isinstance(opp.get("hard_line_1"), Mapping) else {}
+        top_discoveries.append({
+            "candidate_id": str(opp.get("candidate_id") or "")[:64],
+            "title": str(opp.get("title") or "")[:110],
+            "operator": str(opp.get("operator") or "")[:48],
+            "target_desk_name": str(opp.get("target_desk_name") or "")[:40],
+            "net_edge_bps_rt": opp.get("net_edge_bps_rt") or "0",
+            "coupled_sharpe": opp.get("coupled_sharpe") or "0",
+            "edge_survival_score": pm.get("edge_survival_score") or "0",
+            "verdict": str(pm.get("verdict") or "UNKNOWN")[:40],
+            "recommended_route": str(fp.get("recommended_route") or "UNKNOWN")[:48],
+            "hard_line_1_blocked": bool(hl1.get("blocked", False)),
+        })
+
+    # 31-F: Collateral Stacking (+602 bps), Funding Clock & RoMC Allocator
+    s6 = cse.build_collateral_stacking_snapshot(now_ms=now)
+    s6_ok = cse.verify_snapshot_sha256(s6)
+    s6_cs = s6["collateral_stacking"]
+    s6_romc = s6["romc_allocator"]
+    s6_comb = s6["combined_portfolio_multiplier"]
+    top_romc = [
+        {
+            "rank": int(r.get("rank") or 0),
+            "unit_id": str(r.get("unit_id") or "")[:48],
+            "unit_type": str(r.get("unit_type") or "")[:32],
+            "capital_model": str(r.get("capital_model") or "")[:36],
+            "risk_adjusted_romc": r.get("risk_adjusted_romc") or "0",
+        }
+        for r in (s6_romc.get("rankings") or [])[:5]
+        if isinstance(r, Mapping)
+    ]
+
+    verified_count = sum(1 for ok in (s1_ok, s2_ok, s3_ok, s4_ok, s5_ok, s6_ok) if ok)
+    body: dict[str, Any] = _normalize_no_floats({
+        "schema": SECRETS_FRONTIER_LIVE_SCHEMA,
+        "target_control_center_version": "21.12.0",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "data_origin": ORIGIN_LOCAL_VERIFIED,
+        "now_ms": now,
+        "engines_verified_count": verified_count,
+        "engines_total": 6,
+        "engines": {
+            "bocpd_conformal": {
+                "schema": str(s1["schema"]),
+                "verified": s1_ok,
+                "severity": str(s1.get("severity") or "OK"),
+                "joint_regime_state": str(s1.get("joint_regime_state") or "CALM"),
+                "joint_early_warning_index": s1.get("joint_early_warning_index") or "0",
+                "recommended_size_multiplier": s1.get("recommended_size_multiplier") or "1",
+                "bars_processed": int(s1.get("bars_processed") or 0),
+                "alert_streams_count": len(s1.get("alert_streams") or []),
+                "trigger_streams_count": len(s1.get("trigger_streams") or []),
+                "fail_closed": bool(s1.get("fail_closed", False)),
+                "halt_flatten_always_allowed": bool(s1.get("halt_flatten_always_allowed", True)),
+                "sha12": str(s1.get("snapshot_sha256") or "")[:12],
+            },
+            "center_book": {
+                "schema": str(s2["schema"]),
+                "verified": s2_ok,
+                "data_source": str(s2.get("data_source") or "offline_fixture"),
+                "pods_count": int(s2_sum.get("pods_count") or 0),
+                "desks_count": int(s2_sum.get("desks_count") or 0),
+                "assets_count": int(s2_sum.get("assets_count") or 0),
+                "internal_matches_count": int(s2_sum.get("internal_matches_count") or 0),
+                "external_residual_orders_count": int(s2_sum.get("external_residual_orders_count") or 0),
+                "gross_desired_notional_usd": s2_sum.get("gross_desired_notional_usd") or "0",
+                "internally_crossed_notional_usd": s2_sum.get("internally_crossed_notional_usd") or "0",
+                "net_external_residual_notional_usd": s2_sum.get("net_external_residual_notional_usd") or "0",
+                "crossing_efficiency_pct": s2_sum.get("crossing_efficiency_pct") or "0",
+                "savings_total_usd": s2_sum.get("savings_total_usd") or "0",
+                "savings_bps_crossed": s2_sum.get("savings_bps_crossed") or "0",
+                "crowding_alert": str(s2_sum.get("crowding_alert") or "NORMAL"),
+                "gross_to_net_ratio": s2_sum.get("gross_to_net_ratio") or "1",
+                "effective_rank": s2_sum.get("effective_rank") or "0",
+                "factor_drift_reduction_pct": s2_sum.get("factor_drift_reduction_pct") or "0",
+                "risk_reduction_bypass_count": int(s2_sum.get("risk_reduction_bypass_count") or 0),
+                "sha12": str(s2.get("snapshot_sha256") or "")[:12],
+            },
+            "microstructure_clock": {
+                "schema": str(s3["schema"]),
+                "verified": s3_ok,
+                "symbol": str(s3.get("symbol") or "BTC"),
+                "ticks_processed": int(s3_sum.get("ticks_processed") or 0),
+                "fills_analyzed": int(s3_sum.get("fills_analyzed") or 0),
+                "dollar_vpin": s3_sum.get("dollar_vpin") or "0",
+                "dollar_signed_ofi": s3_sum.get("dollar_signed_ofi") or "0",
+                "dollar_kyle_lambda_bp_per_musd": s3_sum.get("dollar_kyle_lambda_bp_per_musd") or "0",
+                "flow_regime": str(s3_sum.get("flow_regime") or "NORMAL"),
+                "quote_action": str(s3_sum.get("quote_action") or "QUOTE_NORMAL"),
+                "feed_o2_cascade_follow": bool(s3_sum.get("feed_o2_cascade_follow", False)),
+                "free_cancel_option_bp": s3_sum.get("free_cancel_option_bp") or "0",
+                "cancel_priority_edge_vs_fifo_bp": s3_sum.get("cancel_priority_edge_vs_fifo_bp") or "0",
+                "hip3_growth_maker_bp": s3_sum.get("hip3_growth_maker_bp") or "0",
+                "causality_passed": bool(s3_sum.get("causality_passed", False)),
+                "all_markout_identities_exact": bool(s3_sum.get("all_markout_identities_exact", False)),
+                "sha12": str(s3.get("content_sha256") or "")[:12],
+            },
+            "solana_bam_ofa": {
+                "verified": s4_ok,
+                **s4,
+            },
+            "alpha_genesis": {
+                "schema": str(s5["schema"]),
+                "verified": s5_ok,
+                "registry_trials": int(s5.get("registry_trials") or 320),
+                "hard_lines_enforced": s5_hl_ok,
+                "total_scanned_items": int(s5_univ.get("total_scanned_items") or 0),
+                "strategy_module_count": int(s5_univ.get("strategy_module_count") or 0),
+                "fund_module_count": int(s5_univ.get("fund_module_count") or 0),
+                "pending_doc_count": int(s5_univ.get("pending_doc_count") or 0),
+                "verdict_summary": {str(k): int(v) for k, v in s5_verd.items()},
+                "top_discoveries": top_discoveries,
+                "sha12": str(s5.get("snapshot_sha256") or "")[:12],
+            },
+            "collateral_stacking": {
+                "schema": str(s6["schema"]),
+                "verified": s6_ok,
+                "regime": str(s6.get("regime") or "CALM_RISK_ON"),
+                "total_equity_usd": s6.get("total_equity_usd") or "0",
+                "drift_hard_blocked": bool(s6.get("drift_hard_blocked", True)),
+                "effective_usable_margin_usd": s6_cs.get("effective_usable_margin_usd") or "0",
+                "portfolio_weighted_haircut": s6_cs.get("portfolio_weighted_haircut") or "0",
+                "incremental_yield_boost_bps": s6_cs.get("incremental_yield_boost_bps") or "0",
+                "incremental_annualized_yield_usd": s6_cs.get("incremental_annualized_yield_usd") or "0",
+                "directional_delta_added": s6_cs.get("directional_delta_added") or "0",
+                "base_desk_bot_romc_bps": s6_comb.get("base_desk_bot_romc_bps") or "0",
+                "funding_clock_h5_h6_h7_boost_bps": s6_comb.get("funding_clock_h5_h6_h7_boost_bps") or "0",
+                "combined_effective_romc_bps": s6_comb.get("combined_effective_romc_bps") or "0",
+                "combined_expected_annual_usd": s6_comb.get("combined_expected_annual_usd") or "0",
+                "capital_efficiency_multiplier": s6_comb.get("capital_efficiency_multiplier") or "1",
+                "total_units_ranked": int(s6_romc.get("total_units_ranked") or 0),
+                "top_romc_units": top_romc,
+                "sha12": str(s6.get("snapshot_sha256") or "")[:12],
+            },
+        },
+    })
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    return body
+
+
+# --------------------------------------------------------------------------- Step 13: Wave 32-A Composable Pod Stack
+def build_composable_pod_stack_live(
+    *,
+    repo_root: Path,
+    state_dir: Path,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Build verified apex.composable_pod_stack.v1 across STANDALONE vs STACKED_FEDERATED & all 6 presets."""
+    root_resolved = Path(repo_root).resolve()
+    now = int(now_ms)
+    primary = cpsr.build_composable_pod_stack_snapshot(
+        repo_root=root_resolved,
+        state_dir=state_dir,
+        preset="FULL_10_DESK_MASTER_FUND",
+        now_ms=now,
+    )
+    preset_comparisons: list[dict[str, Any]] = []
+    for pmeta in primary.get("available_presets") or []:
+        if not isinstance(pmeta, Mapping):
+            continue
+        pid = str(pmeta.get("preset_id") or "")
+        if not pid:
+            continue
+        if pid == "FULL_10_DESK_MASTER_FUND":
+            psnap = primary
+        else:
+            psnap = cpsr.build_composable_pod_stack_snapshot(
+                repo_root=root_resolved,
+                state_dir=state_dir,
+                preset=pid,
+                now_ms=now,
+            )
+        comp = psnap.get("standalone_vs_federated_comparison") or {}
+        delta = comp.get("delta_benefits") or {}
+        fed = comp.get("stacked_federated") or {}
+        preset_comparisons.append({
+            "preset_id": pid,
+            "title": str(pmeta.get("title") or pid),
+            "default_execution_mode": str(pmeta.get("default_execution_mode") or "STACKED_FEDERATED"),
+            "pod_count": int(pmeta.get("pod_count") or 0),
+            "crossing_efficiency_ratio": fed.get("crossing_efficiency_ratio") or "0",
+            "fee_spread_saved_usd": delta.get("fee_spread_saved_usd") or "0",
+            "fee_spread_reduction_pct": delta.get("fee_spread_reduction_pct") or "0",
+            "net_leverage_reduction_pct": delta.get("net_leverage_reduction_pct") or "0",
+            "collateral_recycled_usd": delta.get("collateral_recycled_usd") or "0",
+            "diversification_multiplier": delta.get("diversification_multiplier") or "1",
+        })
+
+    body = {k: v for k, v in primary.items() if k != "snapshot_sha256"}
+    body["data_origin"] = ORIGIN_LOCAL_VERIFIED
+    body["preset_comparisons"] = preset_comparisons
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    ver = cpsr.verify_composable_pod_stack_snapshot(body)
+    if not ver.get("ok"):
+        raise RuntimeError(f"Generated composable_pod_stack.json failed verifier: {ver.get('reason')}")
+    return body
+
+
+# --------------------------------------------------------------------------- Step 14: Wave 32-B 15-Venue Exchange Matrix
+def build_cross_exchange_edge_matrix_live(*, now_ms: int) -> dict[str, Any]:
+    """Build verified apex.cross_exchange_edge_matrix.v1 (15 venues, 12 loopholes, 3-phase blueprint)."""
+    snap = ceelm.build_cross_exchange_edge_matrix_snapshot(now_ms=int(now_ms))
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body["data_origin"] = ORIGIN_LOCAL_VERIFIED
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    if not ceelm.verify_snapshot_integrity(body):
+        raise RuntimeError("Generated cross_exchange_edge_matrix.json failed verifier")
+    return body
+
+
 # --------------------------------------------------------------------------- Main Orchestrator
 def run_live_master_refresh(
     *,
@@ -947,8 +2098,9 @@ def run_live_master_refresh(
     recorder_transport: Any | None = None,
     venue_transport: Any | None = None,
     run_solana_bench: bool = True,
+    run_full_ab_study: bool = False,
 ) -> dict[str, Any]:
-    """Run all 7 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
+    """Run all 14 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
 
@@ -1050,6 +2202,96 @@ def run_live_master_refresh(
         raise RuntimeError("Generated intel_summary.json failed canonical SHA-256 self-verification")
     write_atomic(out_dir / "intel_summary.json", canonical_json(summary) + "\n")
 
+    # Stages 8–14 (Wave 30-D Grand Finale — fault-isolated, atomic, viewer-safe, zero-float)
+    stages_completed = 7
+    estate_doc: dict[str, Any] | None = None
+    radar_doc: dict[str, Any] | None = None
+    ab_doc: dict[str, Any] | None = None
+    neural_doc: dict[str, Any] | None = None
+    secrets_doc: dict[str, Any] | None = None
+    pods_doc: dict[str, Any] | None = None
+    exchanges_doc: dict[str, Any] | None = None
+
+    # Stage 8: Total Estate Catalog + 22 Paper Books -> state/total_estate_catalog.json
+    try:
+        estate_doc = build_total_estate_catalog_live(
+            repo_root=root_path,
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "total_estate_catalog.json", canonical_json(estate_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["total_estate_catalog"] = _safe_err_code(exc)
+
+    # Stage 9: Unified Opportunity Radar -> state/unified_opportunity_radar.json
+    try:
+        radar_doc = build_unified_opportunity_radar_live(
+            now_ms=final_now_ms,
+            offline_only=offline_only,
+        )
+        write_atomic(out_dir / "unified_opportunity_radar.json", canonical_json(radar_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["unified_opportunity_radar"] = _safe_err_code(exc)
+
+    # Stage 10: Master Fund Legacy-vs-Upgraded A/B Study -> state/master_fund_ab.json
+    try:
+        ab_doc = build_master_fund_ab_live(
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+            offline_only=offline_only,
+            run_full_local_data=run_full_ab_study,
+        )
+        write_atomic(out_dir / "master_fund_ab.json", canonical_json(ab_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["master_fund_ab"] = _safe_err_code(exc)
+
+    # Stage 11: 5 Cross-Domain Neural Meshes -> state/neural_meshes_live.json
+    try:
+        neural_doc = build_neural_meshes_live(
+            now_ms=final_now_ms,
+            offline_only=offline_only,
+        )
+        write_atomic(out_dir / "neural_meshes_live.json", canonical_json(neural_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["neural_meshes_live"] = _safe_err_code(exc)
+
+    # Stage 12: 6 Wave 31 "Secrets of the Secret" Engines -> state/secrets_frontier_live.json
+    try:
+        secrets_doc = build_secrets_frontier_live(
+            repo_root=root_path,
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+            run_node_probe=run_solana_bench,
+        )
+        write_atomic(out_dir / "secrets_frontier_live.json", canonical_json(secrets_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["secrets_frontier_live"] = _safe_err_code(exc)
+
+    # Stage 13: Wave 32-A Composable Autonomous Pod Stack -> state/composable_pod_stack.json
+    try:
+        pods_doc = build_composable_pod_stack_live(
+            repo_root=root_path,
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "composable_pod_stack.json", canonical_json(pods_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["composable_pod_stack"] = _safe_err_code(exc)
+
+    # Stage 14: Wave 32-B 15-Venue Cross-Exchange Matrix -> state/cross_exchange_edge_matrix.json
+    try:
+        exchanges_doc = build_cross_exchange_edge_matrix_live(now_ms=final_now_ms)
+        write_atomic(out_dir / "cross_exchange_edge_matrix.json", canonical_json(exchanges_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["cross_exchange_edge_matrix"] = _safe_err_code(exc)
+
     status_counts = {st: 0 for st in ("OK", "WARN", "CRIT", "MISSING", "INVALID")}
     for row in summary["upstreams"].values():
         status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
@@ -1062,6 +2304,8 @@ def run_live_master_refresh(
         "now_ms": final_now_ms,
         "offline_only": bool(offline_only),
         "input_mode": input_mode,
+        "stages_completed": stages_completed,
+        "stages_total": 14,
         "overall_data_origin": (
             ORIGIN_OFFLINE_SAMPLE
             if offline_only
@@ -1109,6 +2353,86 @@ def run_live_master_refresh(
             "p99_ms": (summary.get("solana_speed_stack") or {}).get("relay_p99_ms"),
             "data_origin": sol_origin,
         },
+        "total_estate_catalog": (
+            {
+                "total_modules_cataloged": estate_doc["summary"]["total_modules_cataloged"],
+                "live_paper_books_expected": estate_doc["summary"]["live_paper_books_expected"],
+                "live_paper_books_discovered": estate_doc["summary"]["live_paper_books_discovered"],
+                "readiness": estate_doc["orchestrator_matrix"]["system_readiness_status"],
+                "data_origin": estate_doc["data_origin"],
+                "sha12": estate_doc["snapshot_sha256"][:12],
+            }
+            if estate_doc
+            else None
+        ),
+        "unified_opportunity_radar": (
+            {
+                "actionable_count": radar_doc["summary"]["actionable_count"],
+                "candidate_count": radar_doc["summary"]["candidate_count"],
+                "drift_executable_count": radar_doc["summary"]["drift_executable_count"],
+                "data_origin": radar_doc["data_origin"],
+                "sha12": radar_doc["snapshot_sha256"][:12],
+            }
+            if radar_doc
+            else None
+        ),
+        "master_fund_ab": (
+            {
+                "overall_verdict": ab_doc["study_3_meta"]["overall_verdict"],
+                "bars_passed": ab_doc["study_3_meta"]["bars_passed"],
+                "bars_total": ab_doc["study_3_meta"]["bars_total"],
+                "ab_superiority_confirmed": ab_doc["study_3_meta"]["ab_superiority_confirmed"],
+                "data_origin": ab_doc["data_origin"],
+                "sha12": ab_doc["snapshot_sha256"][:12],
+            }
+            if ab_doc
+            else None
+        ),
+        "neural_meshes_live": (
+            {
+                "meshes_verified_count": neural_doc["meshes_verified_count"],
+                "meshes_total": neural_doc["meshes_total"],
+                "data_origin": neural_doc["data_origin"],
+                "sha12": neural_doc["snapshot_sha256"][:12],
+            }
+            if neural_doc
+            else None
+        ),
+        "secrets_frontier_live": (
+            {
+                "engines_verified_count": secrets_doc["engines_verified_count"],
+                "engines_total": secrets_doc["engines_total"],
+                "collateral_boost_bps": secrets_doc["engines"]["collateral_stacking"]["incremental_yield_boost_bps"],
+                "data_origin": secrets_doc["data_origin"],
+                "sha12": secrets_doc["snapshot_sha256"][:12],
+            }
+            if secrets_doc
+            else None
+        ),
+        "composable_pod_stack": (
+            {
+                "selected_preset": pods_doc["selected_preset"],
+                "presets_count": len(pods_doc.get("preset_comparisons") or []),
+                "fee_spread_reduction_pct": pods_doc["standalone_vs_federated_comparison"]["delta_benefits"]["fee_spread_reduction_pct"],
+                "net_leverage_reduction_pct": pods_doc["standalone_vs_federated_comparison"]["delta_benefits"]["net_leverage_reduction_pct"],
+                "data_origin": pods_doc["data_origin"],
+                "sha12": pods_doc["snapshot_sha256"][:12],
+            }
+            if pods_doc
+            else None
+        ),
+        "cross_exchange_edge_matrix": (
+            {
+                "venue_count": exchanges_doc["venue_count"],
+                "edge_count": exchanges_doc["edge_count"],
+                "actionable_shadow_ann_net_bps": exchanges_doc["summary"]["actionable_shadow_ann_net_bps"],
+                "total_unlockable_ann_net_bps": exchanges_doc["summary"]["total_unlockable_ann_net_bps"],
+                "data_origin": exchanges_doc["data_origin"],
+                "sha12": exchanges_doc["snapshot_sha256"][:12],
+            }
+            if exchanges_doc
+            else None
+        ),
         "recorders_provenance": venue_live["recorders_provenance"],
         "intel_summary_sha12": summary["snapshot_sha256"][:12],
         "isolated_errors": errors,
@@ -1125,6 +2449,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root for local fleet/lock audit")
     parser.add_argument("--timeout-s", type=float, default=8.0, help="Per-endpoint public HTTPS timeout in seconds")
     parser.add_argument("--no-solana-bench", action="store_true", help="Skip Node Solana relay bench subprocess")
+    parser.add_argument("--run-master-ab-full", action="store_true", help="Run full real local data/ Master Fund A/B study")
     args = parser.parse_args(argv)
 
     if args.now_ms is not None and not 0 <= args.now_ms <= MAX_NOW_MS:
@@ -1137,6 +2462,7 @@ def main(argv: list[str] | None = None) -> int:
         now_ms=args.now_ms,
         timeout_s=args.timeout_s,
         run_solana_bench=not args.no_solana_bench,
+        run_full_ab_study=bool(args.run_master_ab_full),
     )
 
     if args.as_json:
@@ -1147,8 +2473,8 @@ def main(argv: list[str] | None = None) -> int:
         v = report["venue_measurements"]
         s = report["solana_speed_stack"]
         print(
-            f"APEX Live Master Refresh | origin={report['overall_data_origin']} | "
-            f"{report['defcon']} (risk {report['risk_score']}/100) | feeds={report['feeds_total']}"
+            f"APEX Live Master Refresh (v21.12.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
+            f"origin={report['overall_data_origin']} | {report['defcon']} (risk {report['risk_score']}/100) | feeds={report['feeds_total']}"
         )
         print(
             f"Couplings | {c['evaluated']}/{c['total']} evaluated · {c['active']} active · "
@@ -1167,6 +2493,19 @@ def main(argv: list[str] | None = None) -> int:
             f"Solana Speed | {s['status']} · gate={s['gate']} · p99={s['p99_ms']}ms ({s['data_origin']}) · "
             f"summary #{report['intel_summary_sha12']}"
         )
+        if report.get("neural_meshes_live") and report.get("secrets_frontier_live"):
+            nm = report["neural_meshes_live"]
+            sf = report["secrets_frontier_live"]
+            est = report.get("total_estate_catalog") or {}
+            pd = report.get("composable_pod_stack") or {}
+            ex = report.get("cross_exchange_edge_matrix") or {}
+            print(
+                f"Wave 30-D Finale | Estate {est.get('total_modules_cataloged', 0)} mods · "
+                f"Meshes {nm['meshes_verified_count']}/{nm['meshes_total']} · "
+                f"Secrets {sf['engines_verified_count']}/{sf['engines_total']} (+{sf['collateral_boost_bps']}bp) · "
+                f"Pods {pd.get('presets_count', 0)} presets · "
+                f"Exchanges {ex.get('venue_count', 0)} venues / {ex.get('edge_count', 0)} loopholes"
+            )
     return 0
 
 

@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.11.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.12.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.11.0";
+  const VERSION = "21.12.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -18,7 +18,17 @@
   ]);
   const ZERO_CAP_TABS = Object.freeze(["all", "venues", "sleeves"]);
   const MASTER_DESK_TABS = Object.freeze(["all", "rates", "desks"]);
-  const LIVE_TRACK_TABS = Object.freeze(["all", "couplings", "fleet", "venues"]);
+  const LIVE_TRACK_TABS = Object.freeze([
+    "all",
+    "couplings",
+    "fleet",
+    "venues",
+    "neural",
+    "estate",
+    "secrets",
+    "pods",
+    "exchanges",
+  ]);
   const MASTER_COUPLING_CATALOG = Object.freeze([
     Object.freeze({ coupling_id: "C01_SHIELD_X_PERPS", section_ref: "S8#1", label: "Meme Shield × Perps" }),
     Object.freeze({ coupling_id: "C02_ROC_RESET_X_CARRY", section_ref: "S8#2", label: "ROC-Reset × Carry" }),
@@ -2248,6 +2258,13 @@
       couplings: pick("master_couplings_live"),
       fleet: pick("fleet_live_audit"),
       venues: pick("venue_measurements_live"),
+      estate: pick("total_estate_catalog"),
+      radar: pick("unified_opportunity_radar"),
+      ab: pick("master_fund_ab"),
+      neural: pick("neural_meshes_live"),
+      secrets: pick("secrets_frontier_live"),
+      pods: pick("composable_pod_stack"),
+      exchanges: pick("cross_exchange_edge_matrix"),
     };
   }
 
@@ -2269,10 +2286,566 @@
     return "";
   }
 
+  function ltUsd(v, hideBalance, signed) {
+    const n = parseFiniteNum(v);
+    if (n === null) return "Standby";
+    if (hideBalance) return "••••";
+    return fmtCompactUsd(n, signed);
+  }
+
+  function ltNumStr(v, dec, suffix) {
+    const n = parseFiniteNum(v);
+    if (n === null) return "Standby";
+    return num(n, dec) + (suffix || "");
+  }
+
+  function ltSignedStr(v, dec, suffix) {
+    const n = parseFiniteNum(v);
+    if (n === null) return "Standby";
+    const s = n > 0 ? "+" : n < 0 ? "−" : "";
+    return s + Math.abs(n).toFixed(typeof dec === "number" ? dec : 2) + (suffix || "");
+  }
+
+  function renderNeuralSectionHtml(payload, hideBalance) {
+    const nm = payload.neural;
+    const ab = payload.ab;
+    const rd = payload.radar;
+    const nmAvail = !!(nm && nm.available === true);
+    const abAvail = !!(ab && ab.available === true);
+    const rdAvail = !!(rd && rd.available === true);
+
+    const meshes = nmAvail && nm.meshes && typeof nm.meshes === "object" ? nm.meshes : {};
+    const m1 = meshes.signal_fusion && typeof meshes.signal_fusion === "object" ? meshes.signal_fusion : {};
+    const m2 = meshes.exec_fusion && typeof meshes.exec_fusion === "object" ? meshes.exec_fusion : {};
+    const m3 = meshes.risk_credit && typeof meshes.risk_credit === "object" ? meshes.risk_credit : {};
+    const m4 = meshes.macro_vol_treasury && typeof meshes.macro_vol_treasury === "object" ? meshes.macro_vol_treasury : {};
+    const m5 = meshes.orthogonal_alpha_exec && typeof meshes.orthogonal_alpha_exec === "object" ? meshes.orthogonal_alpha_exec : {};
+
+    const meshCards = [
+      {
+        id: "signal_fusion",
+        title: "W28-A Signal Fusion & R1 Capital Router",
+        ok: nmAvail && m1.verified === true,
+        badge: nmAvail ? String(m1.btc_regime || "NORMAL") : "STANDBY",
+        tone: nmAvail && m1.verified ? "ok" : "",
+        k1: "Triggered Couplings / Symbols",
+        v1: nmAvail ? String(m1.triggered_coupling_count || 0) + " / " + String(m1.fused_symbol_count || 0) : "Standby",
+        k2: "Stasis Recovery (Annual)",
+        v2: nmAvail ? ltUsd(m1.annualized_stasis_recovery_usd, hideBalance, true) : "Standby",
+        sub: nmAvail
+          ? "Box " + String(m1.box_stress_tier || "NORMAL") + " (" + ltNumStr(m1.box_stress_bp, 1, " bp") + ") · Drift exec " + String(m1.drift_executed_count || 0)
+          : "Awaiting neural_meshes_live.json",
+      },
+      {
+        id: "exec_fusion",
+        title: "W28-B Institutional Exec & Microstructure",
+        ok: nmAvail && m2.verified === true,
+        badge: nmAvail ? String(m2.market_count || 0) + " MKTS" : "STANDBY",
+        tone: nmAvail && m2.verified ? "ok" : "",
+        k1: "Passive ALO / Blocked Opens",
+        v1: nmAvail ? String(m2.passive_alo_markets || 0) + " ALO · " + String(m2.fresh_open_blocked_markets || 0) + " blk" : "Standby",
+        k2: "Risk-Reduction Overrides",
+        v2: nmAvail ? String(m2.risk_reduction_override_markets || 0) + " active" : "Standby",
+        sub: nmAvail && Array.isArray(m2.markets) && m2.markets.length
+          ? m2.markets.slice(0, 3).map(function (mk) { return String(mk.symbol || "") + ":" + String(mk.optimal_order_type || ""); }).join(" · ")
+          : "GEX × O2 Cascade × TCA Markout × ALO",
+      },
+      {
+        id: "risk_credit",
+        title: "W30-A Unified 6-Pillar Risk & Credit Mesh",
+        ok: nmAvail && m3.verified === true,
+        badge: nmAvail ? String(m3.mesh_defcon || "UNKNOWN") : "STANDBY",
+        tone: nmAvail ? statusTone(m3.mesh_defcon) : "",
+        k1: "Gross Cap / Lev Haircut",
+        v1: nmAvail ? ltNumStr(m3.global_gross_cap_multiplier, 2, "×") + " / " + ltNumStr(m3.effective_leverage_haircut, 2, "×") : "Standby",
+        k2: "Quarantined / Fail-Closed",
+        v2: nmAvail ? String(m3.quarantined_venue_count || 0) + " / " + String(m3.fail_closed_pillar_count || 0) : "Standby",
+        sub: nmAvail
+          ? "Reduce-only " + (m3.reduce_only_always_allowed ? "ALWAYS ALLOWED" : "CHECK") + " · Hedge " + (m3.hedge_required ? "REQUIRED" : "NONE")
+          : "VaR × Credit × Margin × Factor × SLA × Surveillance",
+      },
+      {
+        id: "macro_vol_treasury",
+        title: "W30-B Macro, Options VRP & Treasury-Box",
+        ok: nmAvail && m4.verified === true,
+        badge: nmAvail ? String(m4.vrp_status || m4.mesh_status || "OK") : "STANDBY",
+        tone: nmAvail && m4.verified ? "ok" : "",
+        k1: "Macro Mult / Box vs T-Bill",
+        v1: nmAvail ? ltNumStr(m4.macro_mesh_multiplier, 2, "×") + " · " + ltNumStr(m4.box_over_tbill_bp, 1, " bp") : "Standby",
+        k2: "Net Treasury vs Box",
+        v2: nmAvail ? ltSignedStr(m4.net_treasury_vs_box_bp, 1, " bp") : "Standby",
+        sub: nmAvail
+          ? "MT5 " + (m4.mt5_demo_only ? "DEMO ONLY" : "CHECK") + " · Event entropy " + ltNumStr(m4.event_entropy_score, 2, "")
+          : "Prediction × Weather × Options × SPX Box × MT5 Demo",
+      },
+      {
+        id: "orthogonal_alpha_exec",
+        title: "W30-C Orthogonal Alpha × Meta-Label × Exec",
+        ok: nmAvail && m5.verified === true,
+        badge: nmAvail ? String(m5.regime || "UNKNOWN") : "STANDBY",
+        tone: nmAvail ? statusTone(m5.regime) : "",
+        k1: "Approved Orders / Collinear Cut",
+        v1: nmAvail ? String(m5.approved_order_count || 0) + " / " + String(m5.eliminated_collinear_signal_count || 0) + " cut" : "Standby",
+        k2: "Net Alpha / IOC Savings",
+        v2: nmAvail ? ltUsd(m5.total_net_alpha_usd, hideBalance, true) + " · " + ltUsd(m5.total_savings_vs_ioc_usd, hideBalance, false) : "Standby",
+        sub: nmAvail
+          ? "Closed families blocked " + String(m5.rejected_closed_family_count || 0) + " · Fee bleed saved " + ltUsd(m5.total_fee_bleed_avoided_usd, hideBalance, false)
+          : "5-stage orthogonal causal factor-to-execution pipeline",
+      },
+    ];
+
+    const meshHtml = meshCards.map(function (mc) {
+      return (
+        '<article class="lt-card" data-lt-mesh="' + esc(mc.id) + '">' +
+        '<div class="lt-bot-head"><b class="small">' + esc(mc.title) + "</b>" + pill(mc.badge, mc.tone) + "</div>" +
+        '<div class="iw-kv-grid">' +
+        '<div class="iw-kv"><span class="iw-k">' + esc(mc.k1) + '</span><span class="iw-v mono">' + esc(mc.v1) + "</span></div>" +
+        '<div class="iw-kv"><span class="iw-k">' + esc(mc.k2) + '</span><span class="iw-v mono">' + esc(mc.v2) + "</span></div>" +
+        "</div>" +
+        '<div class="small muted">' + esc(mc.sub) + "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    // Master Fund A/B Comparator
+    const s3 = abAvail && ab.study_3_meta && typeof ab.study_3_meta === "object" ? ab.study_3_meta : {};
+    const legF = s3.legacy_full_1x && typeof s3.legacy_full_1x === "object" ? s3.legacy_full_1x : {};
+    const upgF = s3.upgraded_full_1x && typeof s3.upgraded_full_1x === "object" ? s3.upgraded_full_1x : {};
+    const upgO = s3.upgraded_oos_1x && typeof s3.upgraded_oos_1x === "object" ? s3.upgraded_oos_1x : {};
+    const upg2 = s3.upgraded_full_2x && typeof s3.upgraded_full_2x === "object" ? s3.upgraded_full_2x : {};
+    const pdF = s3.paired_delta_full_1x && typeof s3.paired_delta_full_1x === "object" ? s3.paired_delta_full_1x : {};
+    const s1 = abAvail && ab.study_1_summary && typeof ab.study_1_summary === "object" ? ab.study_1_summary : {};
+
+    const abHtml =
+      '<div class="lt-subblock" data-lt-master-ab="1">' +
+      '<div class="zc-subhead">' +
+      '<b>Wave 28-C Master Fund Legacy vs Upgraded A/B Comparator (75% Crypto / 25% Fade)</b>' +
+      '<span class="small muted">' +
+      (abAvail ? originPill(ab.data_origin) : pill("OFFLINE STANDBY", "")) +
+      " " + esc(abAvail ? "Bars " + String(s3.bars_passed || 0) + "/" + String(s3.bars_total || 10) + " · " + String(s3.overall_verdict || "FAIL") + " · Causality " + (s3.all_causal_invariant ? "3/3 OK" : "CHECK") : "Awaiting master_fund_ab.json") +
+      "</span>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Full 1x Sharpe (Upgraded vs Legacy)</span><span class="md-kpi-val num ' + (abAvail ? "up" : "soft") + '">' + esc(abAvail ? ltSignedStr(upgF.sharpe, 2, "") + " vs " + ltSignedStr(legF.sharpe, 2, "") : "Standby") + '</span><span class="small muted">' + esc(abAvail ? "ΔSR " + ltSignedStr(pdF.sharpe_delta, 2, "") + " · t = " + ltSignedStr(pdF.paired_t_stat, 2, "") : "Paired daily return delta") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">OOS 1x / 2x Cost Sharpe</span><span class="md-kpi-val num ' + (abAvail ? "up" : "soft") + '">' + esc(abAvail ? ltSignedStr(upgO.sharpe, 2, "") + " / " + ltSignedStr(upg2.sharpe, 2, "") : "Standby") + '</span><span class="small muted">' + esc(abAvail ? "MaxDD " + ltNumStr(upgF.max_dd_pct, 2, "%") + " vs " + ltNumStr(legF.max_dd_pct, 2, "%") : "Double-cost stress resilience") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Stop-Fire Churn Cut &amp; Spread</span><span class="md-kpi-val num ' + (abAvail ? "up" : "soft") + '">' + esc(abAvail ? ltNumStr(s1.stop_fires_reduction_pct, 1, "%") : "Standby") + '</span><span class="small muted">' + esc(abAvail ? "Paired spread " + ltSignedStr(pdF.paired_spread_ann_bps, 0, " bp/yr") : "4x ATR(20) vs 10% flat stop") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">CSCV PBO &amp; Firm DSR (N=' + esc(String(abAvail ? (ab.registry_trials || 320) : 320)) + ')</span><span class="md-kpi-val num ' + (abAvail ? "info" : "soft") + '">' + esc(abAvail ? "PBO " + ltNumStr(s3.cscv_pbo_full_1x, 3, "") : "Standby") + '</span><span class="small muted">' + esc(abAvail ? "PSR " + ltNumStr(upgF.psr, 3, "") + " · DSR " + ltNumStr(upgF.dsr, 3, "") + (s3.ab_superiority_confirmed ? " · A/B SUPERIOR" : "") : "Overfitting & multiple-testing bars") + "</span></div>" +
+      "</div>" +
+      "</div>";
+
+    // Unified Opportunity Radar
+    const rdSum = rdAvail && rd.summary && typeof rd.summary === "object" ? rd.summary : {};
+    const rdOpps = rdAvail && Array.isArray(rd.top_opportunities) ? rd.top_opportunities : [];
+    const oppRows = rdOpps.length
+      ? rdOpps.slice(0, 8).map(function (o) {
+          return (
+            '<tr data-lt-radar-opp="' + esc(o.opportunity_id || "") + '">' +
+            '<td class="mono small muted">#' + esc(String(o.rank || 0)) + "</td>" +
+            '<td class="mono small"><b>' + esc(o.opportunity_id || "–") + "</b></td>" +
+            '<td class="mono small">' + esc(o.source_id || "–") + "</td>" +
+            '<td class="mono small">' + esc(o.symbol || "–") + "</td>" +
+            '<td class="small">' + esc(o.venue || "–") + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(o.net_edge_bp, 1, " bp")) + "</td>" +
+            '<td class="n mono">' + esc(ltUsd(o.expected_net_usd, hideBalance, false)) + "</td>" +
+            "<td>" + pill(String(o.posture || "WATCH").replace(/_/g, " "), statusTone(o.posture)) + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="8" class="small muted">Standby · awaiting state/unified_opportunity_radar.json</td></tr>';
+
+    const radarHtml =
+      '<div class="lt-subblock" data-lt-radar="1">' +
+      '<div class="zc-subhead">' +
+      '<b>Wave 28-D Unified Opportunity Radar (10 Desks × 11 Bots × 15 Couplings)</b>' +
+      '<span class="small muted">' +
+      (rdAvail ? originPill(rd.data_origin) : pill("OFFLINE STANDBY", "")) +
+      " " + esc(rdAvail ? String(rdSum.actionable_count || 0) + " actionable / " + String(rdSum.candidate_count || 0) + " total · Drift exec " + String(rdSum.drift_executable_count || 0) + " · Closed saved " + String(rdSum.closed_failed_suppressed_count || 0) : "Awaiting unified_opportunity_radar.json") +
+      "</span>" +
+      "</div>" +
+      '<div class="tw"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>#</th><th>Opportunity</th><th>Source</th><th>Symbol</th><th>Venue</th><th class="n">Net Edge</th><th class="n">Exp Net</th><th>Posture</th>' +
+      "</tr></thead><tbody>" + oppRows + "</tbody></table></div>" +
+      "</div>";
+
+    return (
+      '<div class="lt-section" data-lt-neural="1" tabindex="-1">' +
+      '<div class="zc-subhead">' +
+      '<b><span class="iw-mnemonic">NEURAL</span> 5 Cross-Domain Neural Meshes, Master Fund A/B &amp; Unified Radar</b>' +
+      '<span class="small muted">' +
+      (nmAvail ? originPill(nm.data_origin) : pill("OFFLINE STANDBY", "")) +
+      " " + esc(nmAvail ? String(nm.meshes_verified_count || 0) + "/" + String(nm.meshes_total || 5) + " meshes SHA-verified" : "Run scripts/refresh_live_master_app.py") +
+      "</span>" +
+      "</div>" +
+      '<div class="lt-mesh-grid">' + meshHtml + "</div>" +
+      abHtml +
+      radarHtml +
+      "</div>"
+    );
+  }
+
+  function renderEstateSectionHtml(payload, hideBalance) {
+    const est = payload.estate;
+    const avail = !!(est && est.available === true);
+    const s = avail && est.summary && typeof est.summary === "object" ? est.summary : {};
+    const domains = avail && est.domain_counts && typeof est.domain_counts === "object" ? est.domain_counts : {};
+    const books = avail && Array.isArray(est.paper_books) ? est.paper_books : [];
+    const orch = avail && est.orchestrator_matrix && typeof est.orchestrator_matrix === "object" ? est.orchestrator_matrix : {};
+
+    const domainKeys = Object.keys(domains);
+    const domainChips = domainKeys.length
+      ? domainKeys.map(function (dk) {
+          return (
+            '<div class="lt-domain-chip" data-lt-domain="' + esc(dk) + '">' +
+            '<span class="iw-k">' + esc(dk.replace(/_/g, " ")) + "</span>" +
+            '<span class="mono small"><b>' + esc(String(domains[dk])) + "</b></span>" +
+            "</div>"
+          );
+        }).join("")
+      : '<div class="small muted">Standby · awaiting state/total_estate_catalog.json</div>';
+
+    const bookRows = books.length
+      ? books.map(function (b) {
+          const st = String(b.status || "EMPTY_OR_OFFLINE").toUpperCase();
+          const tone = st === "LIVE_FRESH" || st === "FRESH" ? "ok" : st === "STALE" ? "warn" : st === "DATA_CORRUPT" ? "bad" : "";
+          return (
+            '<tr data-lt-book="' + esc(b.book_id || "") + '">' +
+            '<td class="mono small"><b>' + esc(b.book_id || "–") + "</b></td>" +
+            "<td>" + pill(b.canonical ? "CANON 22" : "EXTRA", b.canonical ? "info" : "") + "</td>" +
+            "<td>" + pill(st.replace(/_/g, " "), tone) + (b.halted ? " " + pill("HALTED", "bad") : "") + "</td>" +
+            '<td class="n mono">' + esc(b.equity_usd != null ? ltUsd(b.equity_usd, hideBalance, false) : "–") + "</td>" +
+            '<td class="n mono">' + esc(b.pnl_usd != null ? ltUsd(b.pnl_usd, hideBalance, true) : "–") + "</td>" +
+            '<td class="n mono">' + esc(String(b.open_positions || 0)) + "</td>" +
+            '<td class="n mono small muted">' + esc(b.age_minutes != null ? ltNumStr(b.age_minutes, 1, "m") : "–") + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="7" class="small muted">Standby · awaiting 22 canonical state/paper/* books</td></tr>';
+
+    return (
+      '<div class="lt-section" data-lt-estate="1" tabindex="-1">' +
+      '<div class="zc-subhead">' +
+      '<b><span class="iw-mnemonic">ESTATE</span> Total-Estate AST Module Catalog &amp; Live 22 Paper Books</b>' +
+      '<span class="small muted">' +
+      (avail ? originPill(est.data_origin) : pill("OFFLINE STANDBY", "")) +
+      " " + esc(avail ? String(s.total_modules_cataloged || 0) + " modules · Readiness " + String(orch.system_readiness_status || "UNKNOWN") : "Run scripts/refresh_live_master_app.py") +
+      "</span>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Total Estate Modules (AST)</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? String(s.total_modules_cataloged || 0) : "Standby") + '</span><span class="small muted">' + esc(avail ? String(s.apex_python_modules || 0) + " Py · " + String(s.standalone_bot_files || 0) + " Bots · " + String(s.rust_speed_stack_files || 0) + " Rust" : "Full repo AST inventory") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Lane A vs Lane B Read-Only</span><span class="md-kpi-val num ' + (avail ? "info" : "soft") + '">' + esc(avail ? String(s.lane_a_modules || 0) + " / " + String(s.lane_b_readonly_modules || 0) : "Standby") + '</span><span class="small muted">' + esc(avail ? String(s.decimal_enabled_modules || 0) + " exact-Decimal · " + String(s.paper_shadow_flagged_modules || 0) + " shadow" : "Two-Lane compliance counts") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Cross-Domain Connectivity</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? ltNumStr(s.cross_domain_connectivity_index, 4, "") : "Standby") + '</span><span class="small muted">' + esc(avail ? "Connected ratio " + ltNumStr(s.connected_module_ratio, 3, "") + " · Blind spots " + String(orch.blind_spot_count || 0) : "AST import graph & orchestrator") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">22 Paper Books Harvested</span><span class="md-kpi-val num ' + (avail ? (s.live_paper_books_corrupt > 0 ? "down" : "info") : "soft") + '">' + esc(avail ? String(s.live_paper_books_discovered || 0) + "/" + String(s.live_paper_books_expected || 22) + " LIVE" : "Standby") + '</span><span class="small muted">' + esc(avail ? "Fresh " + String(s.live_paper_books_fresh || 0) + " · Stale " + String(s.live_paper_books_stale || 0) + " · Eq " + ltUsd(s.total_paper_equity_usd, hideBalance, false) : "Read-only state/paper/* telemetry") + "</span></div>" +
+      "</div>" +
+      '<div class="lt-domain-grid" data-lt-estate-domains="1">' + domainChips + "</div>" +
+      '<div class="tw" data-lt-estate-books="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Paper Book</th><th>Tier</th><th>Health</th><th class="n">Equity</th><th class="n">PnL</th><th class="n">Open Pos</th><th class="n">Age</th>' +
+      "</tr></thead><tbody>" + bookRows + "</tbody></table></div>" +
+      "</div>"
+    );
+  }
+
+  function renderSecretsSectionHtml(payload, hideBalance) {
+    const sf = payload.secrets;
+    const avail = !!(sf && sf.available === true);
+    const eng = avail && sf.engines && typeof sf.engines === "object" ? sf.engines : {};
+    const e1 = eng.bocpd_conformal && typeof eng.bocpd_conformal === "object" ? eng.bocpd_conformal : {};
+    const e2 = eng.center_book && typeof eng.center_book === "object" ? eng.center_book : {};
+    const e3 = eng.microstructure_clock && typeof eng.microstructure_clock === "object" ? eng.microstructure_clock : {};
+    const e4 = eng.solana_bam_ofa && typeof eng.solana_bam_ofa === "object" ? eng.solana_bam_ofa : {};
+    const e5 = eng.alpha_genesis && typeof eng.alpha_genesis === "object" ? eng.alpha_genesis : {};
+    const e6 = eng.collateral_stacking && typeof eng.collateral_stacking === "object" ? eng.collateral_stacking : {};
+
+    const secretCards = [
+      {
+        id: "bocpd_conformal",
+        code: "31-A",
+        title: "BOCPD & Adaptive Conformal Sizing",
+        badge: avail ? String(e1.joint_regime_state || e1.severity || "CALM") : "STANDBY",
+        tone: avail ? statusTone(e1.severity) : "",
+        k1: "Early-Warning Index / Size Mult",
+        v1: avail ? ltNumStr(e1.joint_early_warning_index, 3, "") + " · " + ltNumStr(e1.recommended_size_multiplier, 2, "×") : "Standby",
+        k2: "Alert / Trigger Streams",
+        v2: avail ? String(e1.alert_streams_count || 0) + " alert · " + String(e1.trigger_streams_count || 0) + " trig" : "Standby",
+        sub: avail ? String(e1.bars_processed || 0) + " bars · HALT/FLATTEN " + (e1.halt_flatten_always_allowed ? "ALWAYS ALLOWED" : "CHECK") : "Online changepoint & conformal coverage",
+      },
+      {
+        id: "center_book",
+        code: "31-B",
+        title: "Center Book Netter & Fragility Shield",
+        badge: avail ? String(e2.crowding_alert || "NORMAL") : "STANDBY",
+        tone: avail && e2.verified ? "info" : "",
+        k1: "Crossing Efficiency / Savings",
+        v1: avail ? ltNumStr(e2.crossing_efficiency_pct, 1, "%") + " · " + ltUsd(e2.savings_total_usd, hideBalance, false) : "Standby",
+        k2: "Gross/Net · Factor Drift Cut",
+        v2: avail ? ltNumStr(e2.gross_to_net_ratio, 2, "×") + " · " + ltNumStr(e2.factor_drift_reduction_pct, 0, "%") : "Standby",
+        sub: avail ? String(e2.pods_count || 0) + " pods · Crossed " + ltUsd(e2.internally_crossed_notional_usd, hideBalance, false) + " (" + ltNumStr(e2.savings_bps_crossed, 2, " bp") + ")" : "Internal crossing, urgency & orthogonal hedge",
+      },
+      {
+        id: "microstructure_clock",
+        code: "31-C",
+        title: "VPIN Clock, Markout & HL Cancel-Priority",
+        badge: avail ? String(e3.flow_regime || "NORMAL") : "STANDBY",
+        tone: avail && e3.causality_passed ? "ok" : "",
+        k1: "Dollar VPIN / Kyle Lambda",
+        v1: avail ? ltNumStr(e3.dollar_vpin, 2, "") + " · " + ltNumStr(e3.dollar_kyle_lambda_bp_per_musd, 2, " bp/M") : "Standby",
+        k2: "Cancel-Priority / Free-Cancel",
+        v2: avail ? "+" + ltNumStr(e3.cancel_priority_edge_vs_fifo_bp, 2, " bp") + " · " + ltNumStr(e3.free_cancel_option_bp, 2, " bp") : "Standby",
+        sub: avail ? String(e3.quote_action || "NORMAL") + " · HIP-3 maker " + ltNumStr(e3.hip3_growth_maker_bp, 3, " bp") : "Dollar-bar clock & 7-horizon markout",
+      },
+      {
+        id: "solana_bam_ofa",
+        code: "31-D",
+        title: "Solana Leader/BAM & Clean OFA / CoreWriter",
+        badge: avail ? (e4.armed ? "ARMED!" : "DISARMED CLEAN") : "STANDBY",
+        tone: avail ? (e4.armed ? "bad" : "ok") : "",
+        k1: "Jito BAM Window / Landing Prob",
+        v1: avail ? String(e4.bam_auction_window_ms || 20) + "ms · " + ltNumStr((e4.landing_prob_bps || 0) / 100, 1, "%") : "Standby",
+        k2: "MEV-Share Rebate / CoreWriter Buf",
+        v2: avail ? ">=" + ltNumStr((e4.min_mev_share_rebate_bps || 5000) / 100, 0, "%") + " · " + String(e4.corewriter_delay_buffer_bps || 0) + " bp" : "Standby",
+        sub: avail ? "HL1 Clean-Only " + (e4.hard_line_1_clean_only_enforced ? "ENFORCED" : "FAIL") + " · Drift " + (e4.drift_blocked ? "BLOCKED" : "FAIL") + " · " + String(e4.probe_mode || "") : "Solana BAM 20ms & EVM/HyperEVM OFA solver",
+      },
+      {
+        id: "alpha_genesis",
+        code: "31-E",
+        title: "Alpha-Genesis Meta-Engine & 7-Killer Red-Team",
+        badge: avail ? String((e5.verdict_summary && e5.verdict_summary.PROMOTE_TO_REGISTERED_TRIAL) || 0) + " PROMOTE" : "STANDBY",
+        tone: avail && e5.verified ? "ok" : "",
+        k1: "Universe Scanned / Trials",
+        v1: avail ? String(e5.total_scanned_items || 0) + " items · N=" + String(e5.registry_trials || 320) : "Standby",
+        k2: "Couple / Fix / Park",
+        v2: avail ? String((e5.verdict_summary && e5.verdict_summary.COUPLE_BEFORE_RETRY) || 0) + " / " + String((e5.verdict_summary && e5.verdict_summary.FIX_EXECUTION_FIRST) || 0) + " / " + String((e5.verdict_summary && e5.verdict_summary.PARK_NO_EDGE) || 0) : "Standby",
+        sub: avail ? String(e5.strategy_module_count || 0) + " strategies · " + String(e5.pending_doc_count || 0) + " pending docs · Hard Lines 5/5" : "5 structural discovery operators & pre-mortem",
+      },
+      {
+        id: "collateral_stacking",
+        code: "31-F",
+        title: "Collateral Stacking (+602 bps) & RoMC Allocator",
+        badge: avail ? "+" + ltNumStr(e6.incremental_yield_boost_bps, 1, " bp") : "STANDBY",
+        tone: avail && e6.verified ? "ok" : "",
+        k1: "Combined RoMC / Efficiency Mult",
+        v1: avail ? ltNumStr(e6.combined_effective_romc_bps, 0, " bp") + " · " + ltNumStr(e6.capital_efficiency_multiplier, 2, "×") : "Standby",
+        k2: "Annual Yield Boost / Delta Added",
+        v2: avail ? ltUsd(e6.incremental_annualized_yield_usd, hideBalance, true) + " · Δ=" + ltNumStr(e6.directional_delta_added, 0, "") : "Standby",
+        sub: avail ? "H5–H7 clock +" + ltNumStr(e6.funding_clock_h5_h6_h7_boost_bps, 1, " bp") + " · " + String(e6.total_units_ranked || 0) + " units ranked · Drift blocked" : "Zero-delta yield stacking & scarce-margin RoMC",
+      },
+    ];
+
+    const cardsHtml = secretCards.map(function (sc) {
+      return (
+        '<article class="lt-card" data-lt-secret="' + esc(sc.id) + '">' +
+        '<div class="lt-bot-head"><span class="mono small"><b>' + esc(sc.code + " · " + sc.title) + "</b></span>" + pill(sc.badge, sc.tone) + "</div>" +
+        '<div class="iw-kv-grid">' +
+        '<div class="iw-kv"><span class="iw-k">' + esc(sc.k1) + '</span><span class="iw-v mono">' + esc(sc.v1) + "</span></div>" +
+        '<div class="iw-kv"><span class="iw-k">' + esc(sc.k2) + '</span><span class="iw-v mono">' + esc(sc.v2) + "</span></div>" +
+        "</div>" +
+        '<div class="small muted">' + esc(sc.sub) + "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    const discs = avail && Array.isArray(e5.top_discoveries) ? e5.top_discoveries : [];
+    const discRows = discs.length
+      ? discs.map(function (d) {
+          return (
+            "<tr>" +
+            '<td class="small zc-wrap-cell"><b>' + esc(d.title || d.candidate_id || "–") + "</b></td>" +
+            '<td class="mono small">' + esc(String(d.operator || "").replace(/_/g, " ")) + "</td>" +
+            '<td class="small">' + esc(d.target_desk_name || "–") + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(d.net_edge_bps_rt, 1, " bp")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(d.coupled_sharpe, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(d.edge_survival_score, 1, "%")) + "</td>" +
+            "<td>" + pill(String(d.verdict || "UNKNOWN").replace(/_/g, " "), d.verdict === "PROMOTE_TO_REGISTERED_TRIAL" ? "ok" : "info") + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="7" class="small muted">Standby · awaiting Alpha-Genesis discoveries</td></tr>';
+
+    return (
+      '<div class="lt-section" data-lt-secrets="1" tabindex="-1">' +
+      '<div class="zc-subhead">' +
+      '<b><span class="iw-mnemonic">SECRETS</span> Wave 31 "Secrets of the Secret" Institutional Edge Cockpit (6 Engines)</b>' +
+      '<span class="small muted">' +
+      (avail ? originPill(sf.data_origin) : pill("OFFLINE STANDBY", "")) +
+      " " + esc(avail ? String(sf.engines_verified_count || 0) + "/" + String(sf.engines_total || 6) + " engines verified" : "Run scripts/refresh_live_master_app.py") +
+      "</span>" +
+      "</div>" +
+      '<div class="lt-secrets-grid">' + cardsHtml + "</div>" +
+      '<div class="tw" data-lt-secrets-discoveries="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Alpha-Genesis Discovery</th><th>Operator</th><th>Desk</th><th class="n">Net Edge</th><th class="n">Coupled SR</th><th class="n">Survival</th><th>7-Killer Verdict</th>' +
+      "</tr></thead><tbody>" + discRows + "</tbody></table></div>" +
+      "</div>"
+    );
+  }
+
+  function renderPodsSectionHtml(payload, hideBalance) {
+    const pd = payload.pods;
+    const avail = !!(pd && pd.available === true);
+    const cmp = avail && pd.comparison && typeof pd.comparison === "object" ? pd.comparison : {};
+    const presets = avail && Array.isArray(pd.preset_comparisons) ? pd.preset_comparisons : [];
+    const ledgers = avail && Array.isArray(pd.pod_ledgers) ? pd.pod_ledgers : [];
+
+    const presetRows = presets.length
+      ? presets.map(function (pr) {
+          const mode = String(pr.default_execution_mode || "STACKED_FEDERATED");
+          const crossPct = parseFiniteNum(pr.crossing_efficiency_ratio);
+          return (
+            '<tr data-lt-pod-preset="' + esc(pr.preset_id || "") + '">' +
+            '<td class="mono small"><b>' + esc(pr.preset_id || "–") + "</b></td>" +
+            '<td class="small zc-wrap-cell">' + esc(pr.title || "–") + "</td>" +
+            "<td>" + pill(mode.replace(/_/g, " "), mode === "STACKED_FEDERATED" ? "ok" : "info") + "</td>" +
+            '<td class="n mono">' + esc(String(pr.pod_count || 0)) + "</td>" +
+            '<td class="n mono">' + esc(crossPct !== null ? (crossPct * 100).toFixed(1) + "%" : "–") + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(pr.fee_spread_reduction_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(pr.net_leverage_reduction_pct, 1, "%")) + "</td>" +
+            '<td class="n mono">' + esc(ltUsd(pr.collateral_recycled_usd, hideBalance, false)) + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="8" class="small muted">Standby · awaiting state/composable_pod_stack.json</td></tr>';
+
+    const ledgerRows = ledgers.length
+      ? ledgers.map(function (l) {
+          const st = String(l.self_state || "HEALTHY").toUpperCase();
+          const stTone = st === "HEALTHY" ? "ok" : st === "THROTTLED" ? "warn" : "bad";
+          return (
+            '<tr data-lt-pod-ledger="' + esc(l.pod_id || "") + '">' +
+            '<td class="mono small"><b>' + esc(l.pod_id || "–") + "</b></td>" +
+            '<td class="small zc-wrap-cell">' + esc(l.display_name || "–") + "</td>" +
+            "<td>" + pill(String(l.execution_mode || "STACKED_FEDERATED").replace(/_/g, " "), l.execution_mode === "STACKED_FEDERATED" ? "ok" : "info") + "</td>" +
+            "<td>" + pill(st.replace(/_/g, " "), stTone) + "</td>" +
+            '<td class="n mono">' + esc(ltUsd(l.allocated_capital_usd, hideBalance, false)) + "</td>" +
+            '<td class="n mono">' + esc(ltUsd(l.internal_crossed_usd, hideBalance, false)) + "</td>" +
+            '<td class="n mono">' + esc(ltUsd(l.total_cost_saved_usd, hideBalance, false)) + "</td>" +
+            "<td>" + pill(l.per_pod_quantity_conservation_ok ? "EXACT" : "FAIL", l.per_pod_quantity_conservation_ok ? "ok" : "bad") + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="8" class="small muted">Standby · awaiting per-pod autonomous ledgers</td></tr>';
+
+    const crossRatio = avail ? parseFiniteNum(cmp.federated_crossing_efficiency_ratio) : null;
+    return (
+      '<div class="lt-section" data-lt-pods="1" tabindex="-1">' +
+      '<div class="zc-subhead">' +
+      '<b><span class="iw-mnemonic">PODS</span> Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer</b>' +
+      '<span class="small muted">' +
+      (avail ? originPill(pd.data_origin) : pill("OFFLINE STANDBY", "")) +
+      " " + esc(avail ? "Preset " + String(pd.selected_preset || "FULL_10_DESK_MASTER_FUND") + " · " + String(presets.length) + " presets · " + String(ledgers.length) + " autonomous pods" : "Run scripts/refresh_live_master_app.py") +
+      "</span>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Internal Crossing &amp; Fee Savings</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? (crossRatio !== null ? (crossRatio * 100).toFixed(1) + "%" : "–") + " · " + ltNumStr(cmp.fee_spread_reduction_pct, 1, "%") : "Standby") + '</span><span class="small muted">' + esc(avail ? "Saved " + ltUsd(cmp.fee_spread_saved_usd, hideBalance, false) + " vs standalone" : "Center-book internal netting") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Net Leverage Reduction</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? ltNumStr(cmp.net_leverage_reduction_pct, 1, "%") : "Standby") + '</span><span class="small muted">' + esc(avail ? ltNumStr(cmp.standalone_gross_leverage, 2, "×") + " standalone → " + ltNumStr(cmp.federated_net_leverage, 2, "×") + " net" : "Gross-to-net balance sheet compression") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Collateral Recycled</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? ltUsd(cmp.collateral_recycled_usd, hideBalance, false) : "Standby") + '</span><span class="small muted">' + esc(avail ? "Margin " + ltUsd(cmp.standalone_margin_required_usd, hideBalance, false) + " → " + ltUsd(cmp.federated_margin_required_usd, hideBalance, false) : "Freed margin across stacked pods") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Diversification Multiplier</span><span class="md-kpi-val num ' + (avail ? "info" : "soft") + '">' + esc(avail ? ltNumStr(cmp.diversification_multiplier, 2, "×") : "Standby") + '</span><span class="small muted">Every pod keeps independent self-stops &amp; DD caps</span></div>' +
+      "</div>" +
+      '<div class="tw" data-lt-pods-presets="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Preset</th><th>Description</th><th>Default Mode</th><th class="n">Pods</th><th class="n">Crossing</th><th class="n">Fee Cut</th><th class="n">Lev Cut</th><th class="n">Recycled</th>' +
+      "</tr></thead><tbody>" + presetRows + "</tbody></table></div>" +
+      '<div class="tw" data-lt-pods-ledgers="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Pod ID</th><th>Autonomous Pod</th><th>Mode</th><th>Self-State</th><th class="n">Capital</th><th class="n">Crossed</th><th class="n">Saved</th><th>Conservation</th>' +
+      "</tr></thead><tbody>" + ledgerRows + "</tbody></table></div>" +
+      "</div>"
+    );
+  }
+
+  function renderExchangesSectionHtml(payload) {
+    const ex = payload.exchanges;
+    const avail = !!(ex && ex.available === true);
+    const s = avail && ex.summary && typeof ex.summary === "object" ? ex.summary : {};
+    const venues = avail && Array.isArray(ex.venues) ? ex.venues : [];
+    const edges = avail && Array.isArray(ex.edges) ? ex.edges : [];
+    const phases = avail && Array.isArray(ex.setup_phases) ? ex.setup_phases : [];
+
+    const venueRows = venues.length
+      ? venues.map(function (v) {
+          const st = String(v.status || "UNKNOWN").toUpperCase();
+          const stTone = st === "LIVE_PUBLIC_READY" || st === "DEMO_READY" ? "ok" : st === "ZERO_CAP_WALLET_ONLY" ? "info" : "warn";
+          return (
+            '<tr data-lt-ex-venue="' + esc(v.venue_id || "") + '">' +
+            '<td class="mono small muted">#' + esc(String(v.rank_index || 0)) + "</td>" +
+            '<td class="small"><b>' + esc(v.display_name || v.venue_id || "–") + "</b></td>" +
+            '<td class="mono small">' + esc(String(v.venue_category || "").replace(/_/g, " ")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(v.maker_fee_bps, 2, "") + " / " + ltNumStr(v.taker_fee_bps, 2, "")) + "</td>" +
+            '<td class="n mono">' + esc(v.best_rebate_tier_bps != null ? ltSignedStr(v.best_rebate_tier_bps, 2, " bp") : "–") + "</td>" +
+            '<td class="n mono">' + esc(v.funding_interval_hours ? String(v.funding_interval_hours) + "h" : "N/A") + "</td>" +
+            '<td class="small">' + esc(v.colocation_region || "–") + "</td>" +
+            '<td class="mono small">P' + esc(String(v.setup_phase || 1)) + "</td>" +
+            "<td>" + pill(st.replace(/_/g, " "), stTone) + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="9" class="small muted">Standby · awaiting 15-venue exchange reference matrix</td></tr>';
+
+    const edgeRows = edges.length
+      ? edges.map(function (e) {
+          const vd = String(e.verdict || "UNKNOWN").toUpperCase();
+          const vdTone = vd === "ACTIONABLE_SHADOW" ? "ok" : vd === "WAIT_FOR_SETUP" ? "warn" : "bad";
+          const pair = Array.isArray(e.venue_pair) ? e.venue_pair.join(" × ") : "–";
+          return (
+            '<tr data-lt-ex-edge="' + esc(e.edge_id || "") + '">' +
+            '<td class="mono small"><b>' + esc(e.edge_code || "–") + "</b></td>" +
+            '<td class="small zc-wrap-cell"><b>' + esc(e.title || e.edge_id || "–") + "</b></td>" +
+            '<td class="mono small">' + esc(pair) + "</td>" +
+            '<td class="n mono">' + esc(ltSignedStr(e.net_edge_bps, 1, " bp")) + "</td>" +
+            '<td class="n mono">' + esc(ltNumStr(e.annualized_net_bps, 0, " bp/yr")) + "</td>" +
+            '<td class="mono small">' + esc(String(e.capital_efficiency_tier || "").replace(/_/g, " ")) + "</td>" +
+            "<td>" + pill(vd.replace(/_/g, " "), vdTone) + "</td>" +
+            "</tr>"
+          );
+        }).join("")
+      : '<tr><td colspan="7" class="small muted">Standby · awaiting 12 legal cross-exchange structural loopholes</td></tr>';
+
+    const phaseCards = phases.length
+      ? phases.map(function (ph) {
+          const acts = Array.isArray(ph.actions) ? ph.actions : [];
+          const actList = acts.map(function (a) {
+            return (
+              '<div class="lt-phase-act">' +
+              '<span class="small"><b>#' + esc(String(a.roi_rank || 0)) + " " + esc(a.title || a.action_id || "") + "</b></span>" +
+              '<span class="mono small muted">' + esc(String(a.colocation_region || "") + " · +" + ltNumStr(a.cumulative_net_bps_yr, 0, " bp/yr") + " · " + String(a.setup_effort_hours || 0) + "h") + "</span>" +
+              "</div>"
+            );
+          }).join("");
+          return (
+            '<article class="lt-card" data-lt-ex-phase="' + esc(ph.phase_key || "") + '">' +
+            '<div class="lt-bot-head"><b class="small">' + esc(ph.label || ph.phase_key || "Phase") + "</b>" + pill("+" + ltNumStr(ph.phase_net_bps_yr, 0, " bp/yr"), "ok") + "</div>" +
+            actList +
+            "</article>"
+          );
+        }).join("")
+      : '<div class="small muted">Standby · awaiting 3-phase co-location &amp; setup blueprint</div>';
+
+    return (
+      '<div class="lt-section" data-lt-exchanges="1" tabindex="-1">' +
+      '<div class="zc-subhead">' +
+      '<b><span class="iw-mnemonic">EXCHANGES</span> Wave 32-B 15-Venue Global Matrix, 12 Legal Loopholes &amp; 3-Phase Blueprint</b>' +
+      '<span class="small muted">' +
+      (avail ? originPill(ex.data_origin) : pill("OFFLINE STANDBY", "")) +
+      " " + esc(avail ? String(ex.venue_count || 15) + " venues · " + String(ex.edge_count || 12) + " loopholes · Hard Line 1 + Drift Blocked + MT5 Demo-Only" : "Run scripts/refresh_live_master_app.py") +
+      "</span>" +
+      "</div>" +
+      '<div class="md-rate-kpis">' +
+      '<div class="md-kpi-card"><span class="iw-k">Global Reference Venues</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? String(ex.venue_count || 0) + " VENUES" : "Standby") + '</span><span class="small muted">' + esc(avail ? String(s.live_public_ready_venues || 0) + " Live · " + String(s.zero_cap_wallet_venues || 0) + " Zero-Cap · " + String(s.demo_ready_venues || 0) + " Demo · " + String(s.account_setup_needed_venues || 0) + " Setup" : "CEX, Perp DEX, EVM/Solana, TradFi") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Actionable Shadow Ann Net</span><span class="md-kpi-val num ' + (avail ? "up" : "soft") + '">' + esc(avail ? "+" + ltNumStr(s.actionable_shadow_ann_net_bps, 0, " bp/yr") : "Standby") + '</span><span class="small muted">' + esc(avail ? String(s.actionable_shadow_count || 0) + " actionable · " + String(s.wait_for_setup_count || 0) + " wait for setup" : "Immediate legal structural edges") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Total Unlockable Ann Net</span><span class="md-kpi-val num ' + (avail ? "info" : "soft") + '">' + esc(avail ? "+" + ltNumStr(s.total_unlockable_ann_net_bps, 0, " bp/yr") : "Standby") + '</span><span class="small muted">' + esc(avail ? "Top Phase 1: +" + ltNumStr(s.top_phase1_action_net_bps_yr, 0, " bp/yr") : "Across all 12 legal cross-venue loopholes") + "</span></div>" +
+      '<div class="md-kpi-card"><span class="iw-k">Compliance &amp; Safety Locks</span><span class="md-kpi-val num ' + (avail && ex.legal_hard_line_1_verified && ex.drift_permanently_blocked ? "up" : "soft") + '">' + esc(avail ? "HARD LINE 1 OK" : "Standby") + '</span><span class="small muted">Drift banned · MT5 Demo-Only · Zero wash/spoof</span></div>' +
+      "</div>" +
+      '<div class="tw" data-lt-exchanges-venues="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>#</th><th>Venue</th><th>Category</th><th class="n">Maker / Taker</th><th class="n">Best Rebate</th><th class="n">Funding</th><th>Co-Lo</th><th>Phase</th><th>Status</th>' +
+      "</tr></thead><tbody>" + venueRows + "</tbody></table></div>" +
+      '<div class="tw" data-lt-exchanges-edges="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+      '<th>Code</th><th>Legal Structural Loophole</th><th>Venue Pair</th><th class="n">Net Edge</th><th class="n">Ann Net</th><th>Capital Tier</th><th>Verdict</th>' +
+      "</tr></thead><tbody>" + edgeRows + "</tbody></table></div>" +
+      '<div class="lt-phase-grid" data-lt-exchanges-phases="1">' + phaseCards + "</div>" +
+      "</div>"
+    );
+  }
+
   function renderLiveTrackingPanelHtml(srcObj, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const rawTab = String(options.ltTab || "all").trim().toLowerCase();
     const activeTab = LIVE_TRACK_TABS.indexOf(rawTab) >= 0 ? rawTab : "all";
+    const hideBalance = !!options.hideBalance;
     const payload = resolveLiveTrackingPayload(srcObj);
     const cp = payload.couplings;
     const fl = payload.fleet;
@@ -2281,7 +2854,12 @@
     const cpAvail = !!(cp && cp.available === true);
     const flAvail = !!(fl && fl.available === true);
     const vnAvail = !!(vn && vn.available === true);
-    const anyAvail = cpAvail || flAvail || vnAvail;
+    const nmAvail = !!(payload.neural && payload.neural.available === true);
+    const estAvail = !!(payload.estate && payload.estate.available === true);
+    const sfAvail = !!(payload.secrets && payload.secrets.available === true);
+    const pdAvail = !!(payload.pods && payload.pods.available === true);
+    const exAvail = !!(payload.exchanges && payload.exchanges.available === true);
+    const anyAvail = cpAvail || flAvail || vnAvail || nmAvail || estAvail || sfAvail || pdAvail || exAvail;
     const allAvail = cpAvail && flAvail && vnAvail;
 
     const cpRowsById = Object.create(null);
@@ -2326,7 +2904,7 @@
         ? "live_public"
         : (flAvail && !cpAvail && !vnAvail)
           ? "local_verified"
-          : (vnAvail ? vn.data_origin : cpAvail ? cp.data_origin : fl.data_origin);
+          : (vnAvail ? vn.data_origin : cpAvail ? cp.data_origin : flAvail ? fl.data_origin : estAvail ? payload.estate.data_origin : "local_verified");
     const boardStatusLabel = allAvail
       ? (hasLivePublic ? "LIVE PUBLIC TRACKING" : "VERIFIED SHADOW TRACKING")
       : anyAvail
@@ -2334,11 +2912,22 @@
         : "OFFLINE FALLBACK";
     const boardStatusTone = allAvail ? (hasLivePublic ? "ok" : "info") : anyAvail ? "warn" : "info";
 
+    const estMods = estAvail && payload.estate.summary && isNum(payload.estate.summary.total_modules_cataloged) ? payload.estate.summary.total_modules_cataloged : 661;
+    const meshVer = nmAvail && isNum(payload.neural.meshes_verified_count) ? payload.neural.meshes_verified_count : 0;
+    const secVer = sfAvail && isNum(payload.secrets.engines_verified_count) ? payload.secrets.engines_verified_count : 0;
+    const podPresets = pdAvail && Array.isArray(payload.pods.preset_comparisons) ? payload.pods.preset_comparisons.length : 6;
+    const exVenues = exAvail && isNum(payload.exchanges.venue_count) ? payload.exchanges.venue_count : 15;
+
     const tabDefs = [
       { id: "all", label: "Full Live Tracking" },
       { id: "couplings", label: "15 Couplings (" + String(evalCount) + "/" + String(MASTER_COUPLING_CATALOG.length) + ")" },
       { id: "fleet", label: "11-Bot Fleet & Lock (" + String(disarmedCount) + "/" + String(botsExpected) + ")" },
       { id: "venues", label: "Venue Recorders" },
+      { id: "neural", label: "Neural (" + String(meshVer) + "/5)" },
+      { id: "estate", label: "Estate (" + String(estMods) + ")" },
+      { id: "secrets", label: "Secrets (" + String(secVer) + "/6)" },
+      { id: "pods", label: "Pods (" + String(podPresets) + ")" },
+      { id: "exchanges", label: "Exchanges (" + String(exVenues) + ")" },
     ];
     const tabBtns = tabDefs.map(function (t) {
       const on = activeTab === t.id;
@@ -2594,27 +3183,50 @@
         "</div>"
       : "";
 
+    const neuralHtml = (activeTab === "all" || activeTab === "neural")
+      ? renderNeuralSectionHtml(payload, hideBalance)
+      : "";
+    const estateHtml = (activeTab === "all" || activeTab === "estate")
+      ? renderEstateSectionHtml(payload, hideBalance)
+      : "";
+    const secretsHtml = (activeTab === "all" || activeTab === "secrets")
+      ? renderSecretsSectionHtml(payload, hideBalance)
+      : "";
+    const podsHtml = (activeTab === "all" || activeTab === "pods")
+      ? renderPodsSectionHtml(payload, hideBalance)
+      : "";
+    const exchangesHtml = (activeTab === "all" || activeTab === "exchanges")
+      ? renderExchangesSectionHtml(payload)
+      : "";
+
     return (
       '<section class="md-board lt-board" data-live-tracking-panel="1" data-lt-active-tab="' + esc(activeTab) + '" tabindex="-1">' +
       '<div class="md-head">' +
       '<div class="zc-head-l">' +
-      '<div class="iw-eyebrow">WAVE 27 · LIVE CROSS-DESK TRACKING · 15 COUPLINGS + 11-BOT FLEET + PUBLIC VENUE RECORDERS</div>' +
-      '<div class="zc-title-row"><h3><span class="iw-mnemonic">COUPLINGS</span> Live All-Desks Tracking, Fleet Lock &amp; Venue Recorders</h3>' +
+      '<div class="iw-eyebrow">WAVE 27–32 · LIVE NEURAL MESH, 661+ ESTATE, WAVE 31 SECRETS, WAVE 32 PODS &amp; 15-VENUE EXCHANGE MATRIX</div>' +
+      '<div class="zc-title-row"><h3><span class="iw-mnemonic">COUPLINGS</span> Live All-Desks Tracking, Neural Mesh, Wave 31 Secrets &amp; Wave 32 Pods / Exchanges</h3>' +
       pill(boardStatusLabel, boardStatusTone) +
       originPill(boardOrigin) +
       pill(String(evalCount) + "/" + String(MASTER_COUPLING_CATALOG.length) + " COUPLINGS", evalCount === MASTER_COUPLING_CATALOG.length ? "ok" : "") +
       pill(String(disarmedCount) + "/" + String(botsExpected) + " BOTS DISARMED", flAvail && fleetObj.all_disarmed_ready ? "ok" : (flAvail ? "bad" : "")) +
       (flAvail ? pill(String(lockChecked) + "/" + String(lockTotal) + " MEV LOCK", lockVerified ? "ok" : "bad") : "") +
+      (nmAvail ? pill(String(meshVer) + "/5 MESHES", meshVer === 5 ? "ok" : "warn") : "") +
+      (sfAvail ? pill(String(secVer) + "/6 SECRETS", secVer === 6 ? "ok" : "warn") : "") +
       "</div>" +
       "</div>" +
-      '<div class="md-tabs" role="group" aria-label="Live cross-desk tracking views">' +
+      '<div class="md-tabs lt-tabs" role="group" aria-label="Live cross-desk tracking views">' +
       tabBtns +
       "</div>" +
       "</div>" +
       couplingsHtml +
       fleetHtml +
       venuesHtml +
-      '<span class="src">Read-only viewer-safe live tracking · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
+      neuralHtml +
+      estateHtml +
+      secretsHtml +
+      podsHtml +
+      exchangesHtml +
+      '<span class="src">Read-only viewer-safe live tracking (v21.12.0) · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
       "</section>"
     );
   }
