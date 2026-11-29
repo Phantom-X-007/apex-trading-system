@@ -28,7 +28,7 @@ import pandas as pd
 import requests
 
 from .. import hl_xyz as x
-from ..desk.execution import BOOK_SKIP, NOT_OPENABLE, TIER_SKIP, VENUE_SKIP, PaperVenue
+from ..desk.execution import BOOK_SKIP, NOT_OPENABLE, TIER_SKIP, VENUE_SKIP, PaperVenue, is_venue_skip
 from ..desk.risk import RiskLimits
 from ..fund import close_timing
 from . import hl_core_exec as hx
@@ -593,7 +593,7 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
     if fade_ramped(now):                                    # the owner's ramp sets the share of scored size; before it, the prior sizing
         step, scale, why = fade_ramp_scale(state, now, forward=lambda: fade_forward_record(d, s))
         k = scale if step > FADE_RAMP_DEFAULT_STEP else min(scale, stress)
-        ramp = {"ramp_step": step, "ramp_scale": scale, "entry_scale": round(k, 6), "ramp_reason": why}
+        ramp = {"ramp_step": step, "ramp_scale": scale, "entry_scale": round(k, 6), "ramp_reason": why, "committed": False}
     targets = {c: round(w * k, 5) for c, w in raw.items()}
     if shape is not None:
         targets = {c: round(w, 5) for c, w in shape(targets).items()}
@@ -607,8 +607,23 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
 
 
 def _fade_uncommitted(saved: Mapping[str, object], now: pd.Timestamp) -> bool:
-    """A ramped weekend's entry that fix_fade sized but no cycle has committed. A record without the flag (written before it) is as before."""
-    return fade_ramped(now) and saved.get("committed") is False
+    """A ramped weekend's entry that no cycle has committed: saved by fade_targets (it carries entry_scale) or sized by fix_fade, and not
+    committed: True. Only a record from before the ramp's fields existed (no entry_scale, no flag) keeps the old lock."""
+    return fade_ramped(now) and (saved.get("committed") is False or ("entry_scale" in saved and saved.get("committed") is not True))
+
+
+def fade_entry_traded(rec: Mapping[str, object], legs: Iterable[str]) -> bool:
+    """Whether a cycle committed a fade entry: approved and "traded", no order-gate error, the orders and fills paired, no order in one of the
+    fade's markets refused or unconfirmed (a venue skip is not a refusal), and at least one of them filled with a quantity the venue
+    confirmed (finite, not zero). A HALT, an excluded market, a gate fault or fills that all failed or skipped commit nothing."""
+    legs = set(legs)
+    orders, fills = rec.get("orders") or [], rec.get("fills") or []
+    if not legs or not rec.get("approved") or rec.get("status") != "traded" or (rec.get("gate") or {}).get("error") or len(orders) != len(fills):
+        return False
+    mine = [(o, f) for o, f in zip(orders, fills) if isinstance(o, Mapping) and isinstance(f, Mapping) and o.get("coin") in legs]
+    if any(not f.get("ok") and not is_venue_skip(f) for _, f in mine):
+        return False
+    return any(f.get("ok") and _finite_emergency_value(f.get("filled_qty")) and f["filled_qty"] != 0 for _, f in mine)
 
 
 def fade_stress_scale(legs: Dict[str, float], move: float = FADE_STRESS_MOVE, loss: float = FADE_STRESS_LOSS) -> float:
@@ -707,23 +722,31 @@ def fade_forward_record(d: Mapping[str, object], before: pd.Timestamp) -> List[d
     """The fade's forward weekends before `before`, at scored size, from the bar store: fade_forward.run_book(d, fade_forward.weekend,
     FADE_RAMP_START_SUNDAY) rebuilt from hl_xyz alone (fade_forward imports research modules the live graph must not); one that traded nothing
     (complete bars, no leg) is a 0 with traded False. tests/test_weekend_fade_ramp.py holds this equal to fade_forward's own. Every weekend
-    before `before` is final by then, so where fade_forward would wait (a stamp missing from the bars, Friday's figures missing, the newest bar
-    short of STOP_CONFIRM_H past the exit, or a liquid market with bars either side of a stamp but none at it) this raises: the ramp is then
-    step 0, and a losing weekend is never dropped from the record."""
+    before `before` is final by then, so where fade_forward would wait (a stamp missing from the builder markets' bars, Friday's figures
+    missing, their newest bar short of STOP_CONFIRM_H past the exit, or a liquid market with bars either side of a stamp but none at it) this
+    raises, as it does for a builder-market file the loader could not read or a store with no builder market: the ramp is then step 0, and a
+    losing weekend is never dropped from the record. Completeness is read on the xyz: markets' own rows, never on another dex's (io:, para:)."""
     H4 = d["H4"]
     C = H4[[c for c in H4.columns if str(c).startswith("xyz:")]]
+    weekends = pd.date_range(FADE_RAMP_START_SUNDAY, before - pd.Timedelta(days=1), freq="W-SUN")
+    if not len(weekends):
+        return []
+    torn = sorted(str(p) for p in (d.get("unreadable") or []) if Path(str(p)).name.startswith("xyz_"))
+    if torn or not C.shape[1]:
+        raise ValueError(f"builder-market bars unreadable ({', '.join(torn[:3])})" if torn else "no builder market in the bar store")
+    ci = C.dropna(how="all").index                          # the builder markets' own bars
     med = x.median_usd(d["Q"])
     vol, slip, fee, out = np.log(d["P"]).diff().rolling(30, min_periods=10).std(), x.slip_bp(med), x.fee_bp(d["growth"], C.columns), []
-    for s in pd.date_range(FADE_RAMP_START_SUNDAY, before - pd.Timedelta(days=1), freq="W-SUN"):
+    for s in weekends:
         ref, info, exit_, fri = s - 28 * x.HOUR, s + 16 * x.HOUR, s + 24 * x.HOUR, s - pd.Timedelta(days=2)   # in at info, as fade_forward.stamps
-        if not (all(t in H4.index for t in (ref, info, exit_)) and fri in med.index and H4.index.max() >= exit_ + x.STOP_CONFIRM_H * x.HOUR):
+        if not (all(t in ci for t in (ref, info, exit_)) and fri in med.index and len(ci) and ci.max() >= exit_ + x.STOP_CONFIRM_H * x.HOUR):
             raise ValueError(f"the weekend of {s.date()} is not complete in the bar store")
         liquid = med.loc[fri].reindex(C.columns).ge(x.MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0)
         holes = [c for t in (ref, info, exit_) for c in C.columns[(C.loc[t].isna() & C[C.index < t].notna().any() & C[C.index > t].notna().any()
                                                                    & liquid).to_numpy()]]
         if holes:
             raise ValueError(f"the weekend of {s.date()} has no bar for {', '.join(sorted(set(holes))[:5])} at a stamp")
-        got = x.fade_event(C, d["H"], med, vol, slip, fee, ref, info, info, exit_, fri, delist_exit=True, live=d.get("live")) if C.shape[1] else None
+        got = x.fade_event(C, d["H"], med, vol, slip, fee, ref, info, info, exit_, fri, delist_exit=True, live=d.get("live"))
         out.append({"sunday": str(s.date()), "pnl": float(got[0]) if got is not None else 0.0, "traded": got is not None})
     return out
 
@@ -1615,7 +1638,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             fault.append(f"weekend fade: {type(e).__name__}: {str(e)[:160]}")
         fade.update({c: 0.0 for c in hot})
     fit = {"fade": 1.0, "extra": 1.0, "carry": 1.0}
-    fade_entry = False                                     # this pass sized the fade's entry (fix_fade); committed only if the cycle trades it
+    fade_entry: set = set()                                # the legs this pass sized for the fade's entry (fix_fade); committed only if the cycle opens one
     extra, net_k = dict(want), {}
     reentry_alpha = 1.0
     from . import oms_switches as sw
@@ -1646,7 +1669,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order, floors=carry_floor)
             if fade and not fade_fixed and not fault and not only_reduce_target:      # the entry size, held to the exit
                 fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
-                fade_entry = True
+                fade_entry = {c for c, w in fade.items() if round(w * fit["fade"], 5)}
         balance = getattr(venue, "balance_real", None)      # the geared testnet copy: its real legs long and short in equal size
         if balance is not None and base is not None:
             targets = balance(targets, modes)
@@ -1691,7 +1714,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                    max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits, only_reduce=only if exit_only else None,
                    fault=(f"TARGETS NOT BUILT, held with reductions only ({','.join(only) or 'none due'}): " + "; ".join(fault))[:600] if fault else None)
     refresh_lock()
-    if fade_entry and rec.get("approved") and rec.get("status") == "traded" and not exit_only:     # a HALT, a flatten or a failed cycle commits nothing
+    if fade_entry and reentry_alpha >= 1.0 and not exit_only and fade_entry_traded(rec, fade_entry):     # see fade_entry_traded: else nothing commits
         try:
             commit_fade(state, now)
         except OSError as e:                                # not committed: the next pass in the window sizes it again under the caps

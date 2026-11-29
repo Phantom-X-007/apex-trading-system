@@ -226,13 +226,15 @@ def test_before_the_start_the_entry_keeps_the_prior_stress_size(tmp_path):
 # ------------------------------------------------------------------------------------------------ the runner: net caps, margin, lock, limits
 class Setup:
     def __init__(self, path, sun):
-        self.path, self.mids, self.rate, self.sun = path, dict(MIDS), 0.0, sun
+        self.path, self.mids, self.rate, self.sun, self.patch = path, dict(MIDS), 0.0, sun, None
         self.targets = path / "targets.json"
         path.mkdir(parents=True, exist_ok=True)
         self.targets.write_text(json.dumps({**BASE, "as_of": str((sun - pd.Timedelta(days=1)).date())}), encoding="utf-8")
 
     def go(self, now, **k):
         v = s.FundedPaperVenue(self.path, lambda: self.mids, lambda: {c: self.rate for c in self.mids}, now)
+        if self.patch is not None:                                                    # a venue that refuses or excludes, for one pass
+            self.patch(v)
         k.setdefault("loader", lambda n: world(self.sun))
         return s.run(self.path, now, built=(v, hx.PaperSpot(self.path)), targets_path=self.targets, **k), v
 
@@ -546,3 +548,157 @@ def test_b3_the_bound_never_rounds_whatever_the_callers_precision():
         ctx.prec = 6                                                                      # abs() would round 1.000001 to 1.00000 here
         assert s.evaluate_fade_ramp_step(1, [{"sunday": "2026-11-29", "pnl": Decimal("1.000001")}])[0] == 0
         assert s.evaluate_fade_ramp_step(1, [{"sunday": "2026-11-29", "pnl": Decimal("0.999999")}])[0] == 1
+
+
+# ================================================================================================ last review of PR 292: three fail-open defects
+SUN3 = START + pd.Timedelta(weeks=12)                                                    # a step-3 weekend (12 good weekends on record)
+IN3, LATER3 = SUN3 + 20 * H + pd.Timedelta(minutes=6), SUN3 + 21 * H + pd.Timedelta(minutes=6)
+
+
+def _step3_book(path, sleeve=0.95, capped=True):
+    """A step-3 record and a sleeve long in xyz:AAA, against the fade's AAA short (the offset that lets a large fade pass the cap)."""
+    u, want = Setup(path, SUN3), {"xyz:AAA": sleeve}
+    kw = dict(extras=lambda now: (dict(want), []), limits=s.LIMITS_MAX, cut_order=s.MAX_CUT_ORDER,
+              **({"net_cap": (s.NET_CRYPTO_CAP, s.NET_XYZ_CAP)} if capped else {}))
+    write(path, {"weekends": recs([0.01] * 12)})
+    u.go(SUN3 + 1 * H, **kw)
+    return u, want, kw
+
+
+def _damaged_then_cleared(u, want, kw, path):
+    """The ramp record is damaged and the sleeve goes; the next pass inside the window must be step 0 inside the net cap."""
+    write(path, "{ damaged")
+    want.clear()
+    u.patch = None
+    u.go(LATER3, **kw)
+    saved = json.loads((path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert abs(_xyz_net(u)) <= s.NET_XYZ_CAP + 1e-3 and saved["ramp_step"] == 0 and gross(u.fade()) <= 0.07 + 1e-3
+
+
+def test_d1_a_ramped_entry_is_uncommitted_from_the_moment_it_is_saved(tmp_path):
+    s.fade_targets(tmp_path, ENTRY, dict(MIDS), lambda n: world(START))
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert saved["committed"] is False and not saved["sized"] and s._fade_uncommitted(saved, ENTRY)
+    assert s._fade_uncommitted({**saved, "committed": None}, ENTRY) and s._fade_uncommitted({k: v for k, v in saved.items() if k != "committed"}, ENTRY)
+    assert not s._fade_uncommitted({**saved, "committed": True}, ENTRY) and not s._fade_uncommitted({"sunday": "x", "targets": {}}, ENTRY)
+
+
+def test_d1a_a_sleeve_fault_at_entry_then_a_damaged_record_is_step_0_inside_the_cap(tmp_path):
+    u, want, kw = _step3_book(tmp_path)
+    good = kw["extras"]
+    kw["extras"] = lambda now: (_ for _ in ()).throw(OSError("sleeve file locked"))       # the entry pass faults: fix_fade never runs
+    r, _ = u.go(IN3, **kw)
+    assert r["status"] == "error" and json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["committed"] is False
+    kw["extras"] = good
+    _damaged_then_cleared(u, want, kw, tmp_path)
+
+
+def test_d1b_a_reductions_only_entry_then_a_limit_pass_takes_no_fade_leg(tmp_path):
+    u, want, kw = _step3_book(tmp_path, sleeve=0.05)
+    u.go(IN3, only_reduce_target=True, **kw)
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert saved["committed"] is False and not s.fade_sized(tmp_path, IN3)
+    t = IN3 + pd.Timedelta(minutes=20)
+    v = s.FundedPaperVenue(tmp_path, lambda: u.mids, lambda: {c: 0.0 for c in u.mids}, t)
+    out = s.limit_fade(tmp_path, t, v, 10_000.0, {})
+    assert out["xyz:AAA"] == pytest.approx(v.account()[1]["xyz:AAA"] * u.mids["xyz:AAA"] / 10_000)     # the sleeve's, as it stands
+    assert u.go(t, limits_only=True, **kw)[0]["status"] == "watched"
+
+
+def test_d1c_past_the_window_an_uncommitted_entry_is_not_entered_on_a_sleeves_market(tmp_path):
+    u, want, kw = _step3_book(tmp_path, sleeve=0.05)
+    good = kw["extras"]
+    kw["extras"] = lambda now: (_ for _ in ()).throw(OSError("sleeve file locked"))
+    u.go(IN3, **kw)
+    kw["extras"] = good
+    want.clear()
+    r, _ = u.go(SUN3 + 23 * H, **kw)                                                    # 23:00: past the window
+    assert u.fade() == {} and abs(_xyz_net(u)) <= 1e-9 and "never committed" in " ".join(r.get("notes", []))
+
+
+@pytest.mark.parametrize("rec, want", [
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": -2.0}]}, True),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}, {"coin": "xyz:BBB"}],
+      "fills": [{"ok": True, "filled_qty": -2.0}, {"ok": False, "error": s.VENUE_SKIP + ": $3"}]}, True),     # one opened, one under the minimum
+    ({"approved": True, "status": "traded", "gate": {"error": "RuntimeError: x"}, "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": -2.0}]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": False, "error": "venue refused: margin"}]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}, {"coin": "xyz:BBB"}],
+      "fills": [{"ok": True, "filled_qty": -2.0}, {"ok": False, "error": "unconfirmed fill: reconcile before retry"}]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": False, "error": s.NOT_OPENABLE}]}, False),
+    ({"approved": True, "status": "traded", "orders": [], "fills": [], "skipped": {"xyz:AAA": s.NOT_OPENABLE}}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": None}]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": 0.0}]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": float("nan")}]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "BTC"}], "fills": [{"ok": True, "filled_qty": 1.0}]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": []}, False),
+    ({"approved": False, "status": "held", "orders": [], "fills": []}, False),
+    ({"approved": True, "status": "flattened", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": 2.0}]}, False),
+])
+def test_d2_what_commits_an_entry(rec, want):
+    assert s.fade_entry_traded(rec, {"xyz:AAA", "xyz:BBB"}) is want
+
+
+def _gate_fault(monkeypatch):
+    from apex.live import order_gate
+    def broken(self, *a, **k):
+        raise RuntimeError("gate state unreadable")
+    monkeypatch.setattr(order_gate.OrderGate, "check", broken)
+
+
+def _no_builder(v):
+    v.openable = lambda: [c for c in v.mids() if not c.startswith("xyz:")]
+
+
+def _refuse_builder(v):
+    from apex.desk.execution import Fill
+    real = v.submit
+    v.submit = lambda o: Fill(o.coin, False, error="venue refused: builder dex halted") if o.coin.startswith("xyz:") else real(o)
+
+
+@pytest.mark.parametrize("mode", ["gate_error", "not_openable", "refused"])
+def test_d2_an_entry_whose_cycle_opened_no_fade_leg_is_not_committed(tmp_path, monkeypatch, mode):
+    u, want, kw = _step3_book(tmp_path)
+    with monkeypatch.context() as m:                                                    # the fault lasts for the entry pass only
+        if mode == "gate_error":
+            _gate_fault(m)
+        else:
+            u.patch = _no_builder if mode == "not_openable" else _refuse_builder
+        r, _ = u.go(IN3, **kw)
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert r["approved"] and r["status"] == "traded" and saved["committed"] is False
+    assert not set(u.fade()) - {"xyz:AAA"}                                              # no fade leg opened (AAA is the sleeve's long)
+    _damaged_then_cleared(u, want, kw, tmp_path)
+
+
+def test_d2_a_clean_entry_still_commits(tmp_path):
+    u, want, kw = _step3_book(tmp_path)
+    u.go(IN3, **kw)
+    assert json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["committed"] is True and u.fade()
+
+
+def test_d3_completeness_is_read_on_the_builder_markets_own_bars(tmp_path):
+    sun = START + pd.Timedelta(weeks=2)
+    d = _losing_world()
+    gone = d["H4"].index > START + pd.Timedelta(weeks=1) + 16 * H                          # xyz: stops after weekend 2's entry; io:AAPL goes on
+    d["H4"].loc[gone, [c for c in d["H4"].columns if c.startswith("xyz:")]] = np.nan
+    assert d["H4"]["io:AAPL"].notna().iloc[-1]
+    with pytest.raises(ValueError, match="not complete"):
+        s.fade_forward_record(d, sun)
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=2), forward=lambda: s.fade_forward_record(d, sun))[:2] == (0, 0.07)
+
+
+def test_d3_no_builder_market_at_all_is_step_0_once_there_is_a_weekend_to_count():
+    d = _losing_world()
+    d["H4"] = d["H4"][["io:AAPL"]]
+    with pytest.raises(ValueError, match="no builder market"):
+        s.fade_forward_record(d, START + pd.Timedelta(weeks=2))
+    assert s.fade_forward_record(d, START) == []                                         # the first weekend has nothing to count yet
+
+
+def test_d3_an_unreadable_builder_file_is_step_0_and_another_dexs_is_not():
+    d = _losing_world()
+    d["unreadable"] = ["data/hl/xyz/h4/io_AAPL.parquet"]
+    assert len(s.fade_forward_record(d, START + pd.Timedelta(weeks=2))) == 2
+    d["unreadable"] = ["data/hl/xyz/h4/xyz_NVDA.parquet"]
+    with pytest.raises(ValueError, match="unreadable"):
+        s.fade_forward_record(d, START + pd.Timedelta(weeks=2))
