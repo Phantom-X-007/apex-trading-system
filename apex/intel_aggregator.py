@@ -116,6 +116,14 @@ _FEEDS = {
                             critical=False, hash_field="plan_sha256", optional=True),
     "firepit_preliq_evc": _Feed("apex.firepit_preliq_evc_engine.v1", "evaluated_at_ms", _HOUR,
                                 critical=False, hash_field="report_sha256", optional=True),
+    # Wave 21 Master Strategy desk feeds (optional, backward-compatible)
+    "usd_rate_map": _Feed("apex.usd_rate_map.v1", "as_of_ms", _HOUR, critical=False, optional=True),
+    "meme_shield_desk": _Feed("apex.meme_desk.v1", "now_ms", 15 * _MINUTE, critical=False, optional=True),
+    "liq_oracle_desk": _Feed("apex.liq_desk.cascade_and_radar.v1", "now_ms", 15 * _MINUTE,
+                             critical=False, optional=True, allowed_keys=frozenset({"token"})),
+    "ground_truth_desk": _Feed("apex.ground_truth.thermal_and_onchain.v1", "decision_ts_ms", _DAY,
+                               critical=False, optional=True, allowed_keys=frozenset({"token"})),
+    "weather_markets": _Feed("apex.weather_markets.i2.v1", "decision_ts_ms", _HOUR, critical=False, optional=True),
 }
 
 _ZERO_CAP_FEEDS: tuple[str, ...] = (
@@ -126,6 +134,22 @@ _ZERO_CAP_FEEDS: tuple[str, ...] = (
     "sui_ptb_engine",
     "firepit_preliq_evc",
 )
+
+_MASTER_STRATEGY_FEEDS: tuple[str, ...] = (
+    "usd_rate_map",
+    "meme_shield_desk",
+    "liq_oracle_desk",
+    "ground_truth_desk",
+    "weather_markets",
+)
+
+_DECIMAL_CANONICAL_FEEDS: frozenset[str] = frozenset({
+    "liq_oracle_desk",
+    "ground_truth_desk",
+    "weather_markets",
+})
+
+_TICKER_TOKEN = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,23}")
 
 
 class _Rejected(ValueError):
@@ -239,10 +263,30 @@ def _digest(value, *, ensure_ascii: bool = True) -> str:
     return sha256(canonical_json(value, ensure_ascii=ensure_ascii).encode("utf-8")).hexdigest()
 
 
+def _canonicalize_decimals(value):
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise _Rejected("payload")
+        if value == 0:
+            return "0"
+        norm = value.normalize()
+        rendered = format(norm, "f")
+        if "." in rendered:
+            rendered = rendered.rstrip("0").rstrip(".")
+        return "0" if rendered in ("", "-0") else rendered
+    if isinstance(value, dict):
+        return {key: _canonicalize_decimals(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_decimals(item) for item in value]
+    return value
+
+
 def _wire_integrity(name: str, feed: _Feed, doc: dict) -> tuple[str, str, dict]:
     # Vol's Python API returns Decimals while its persisted form uses strings.
     if name == "vol_surface":
         doc = json.loads(vol_snapshot_json(doc))
+    elif name in _DECIMAL_CANONICAL_FEEDS:
+        doc = _canonicalize_decimals(doc)
     if not feed.stamped:
         return _digest(doc), "FINGERPRINTED", doc
     claimed = doc.get(feed.hash_field)
@@ -1227,6 +1271,480 @@ def _firepit_preliq_evc(doc, flags, board, metrics, extra=None):
     return "OK"
 
 
+def _reject_non_symbol_token(value) -> None:
+    """When `token` is allow-listed as an asset ticker, reject any non-ticker or secret-like string."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "token":
+                if not isinstance(item, str) or _PRIVATE_VALUE.search(item) or not _TICKER_TOKEN.fullmatch(item):
+                    raise _Rejected("forbidden_key")
+            _reject_non_symbol_token(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_non_symbol_token(item)
+
+
+def _usd_rate_map(doc, flags, board, metrics, extra=None):
+    summary = _object(doc["summary"])
+    stress = _object(doc["stress_gate"])
+    valid_boxes = _natural(summary["valid_box_count"])
+    valid_rates = _natural(summary["valid_rate_count"])
+    rejected_inputs = _array(doc["rejected_inputs"])
+    if _natural(summary["rejected_count"]) != len(rejected_inputs):
+        raise _Rejected("payload")
+
+    regime = stress["regime"]
+    if regime not in ("NORMAL", "ELEVATED", "STRESS", "CRISIS", "UNKNOWN_FAIL_CLOSED"):
+        raise _Rejected("payload")
+    allow_borrow = _boolean(stress["allow_new_borrowing"])
+    lend_spike = _boolean(stress["lend_into_spike"])
+    sleeve_mult = _number(stress["sleeve_leverage_multiplier"])
+    raw_box_bp = stress.get("box_over_tbill_bp")
+    box_bp = None if raw_box_bp is None else _number(raw_box_bp)
+    raw_deribit_bp = stress.get("deribit_over_tbill_bp")
+    deribit_bp = None if raw_deribit_bp is None else _number(raw_deribit_bp)
+
+    borrow_ladder = _rows(doc["borrow_ladder"])
+    lend_ladder = _rows(doc["lend_carry_ladder"])
+    box_spreads = _rows(doc["box_spreads"])
+    rate_quotes = _rows(doc["rate_quotes"])
+
+    cb = summary.get("cheapest_borrow")
+    cb = _object(cb) if cb is not None else (borrow_ladder[0] if borrow_ladder else None)
+    hc = summary.get("highest_carry_or_lend")
+    hc = _object(hc) if hc is not None else (lend_ladder[0] if lend_ladder else None)
+
+    cb_id = _label(cb["quote_id"]) if cb is not None else None
+    cb_venue = _label(cb["venue"]) if cb is not None else None
+    cb_inst = _label(cb["instrument"]) if cb is not None else None
+    cb_apr = _number(cb["effective_borrow_apr_pct"]) if cb is not None else None
+
+    hc_id = _label(hc["quote_id"]) if hc is not None else None
+    hc_venue = _label(hc["venue"]) if hc is not None else None
+    hc_inst = _label(hc["instrument"]) if hc is not None else None
+    hc_apr = _number(hc["effective_lend_carry_apr_pct"]) if hc is not None else None
+
+    net_edge = None
+    if cb_apr is not None and hc_apr is not None:
+        net_edge = (hc_apr - cb_apr).quantize(Decimal("0.0001"))
+        raw_headline = summary.get("headline_net_spread_pct")
+        if raw_headline is not None and (_number(raw_headline) - net_edge).copy_abs() > Decimal("0.01"):
+            raise _Rejected("payload")
+
+    unified: list[tuple[Decimal, str, dict]] = []
+    for box in box_spreads:
+        qid = _label(box["quote_id"])
+        venue = _label(box["venue"])
+        cat = "DERIBIT_BOX" if venue.lower() == "deribit" else "SPX_BOX"
+        inst = _label(f"{box['underlying']}_BOX_{box['tenor_label']}")
+        tenor = _label(box["tenor_label"])
+        mid_apr = _number(box["mid_apr_simple_pct"])
+        bor_apr = _number(box["borrow_apr_simple_pct"])
+        lend_apr = _number(box["lend_apr_simple_pct"])
+        drag_apr = _number(box["borrow_cost_drag_apr_pct"])
+        liq_usd = _number(box["available_notional_usd"])
+        offshore = _boolean(box["is_offshore"])
+        hl = "CHEAPEST_BORROW" if qid == cb_id else ("HIGHEST_YIELD" if qid == hc_id else "BOX")
+        unified.append((
+            bor_apr, qid,
+            {
+                "quote_id": qid, "category": cat, "venue": venue, "instrument": inst, "tenor": tenor,
+                "mid_apr_pct": _text(mid_apr), "borrow_apr_pct": _text(bor_apr),
+                "lend_carry_apr_pct": _text(lend_apr), "cost_drag_apr_pct": _text(drag_apr),
+                "available_liquidity_usd": _text(liq_usd), "is_offshore": offshore, "highlight": hl,
+            },
+        ))
+
+    for rq in rate_quotes:
+        qid = _label(rq["quote_id"])
+        cat = _label(rq["category"])
+        venue = _label(rq["venue"])
+        inst = _label(rq["instrument"])
+        tenor = _label(rq["tenor_label"])
+        bor_raw = rq.get("effective_borrow_apr_pct")
+        lend_raw = rq.get("effective_lend_carry_apr_pct")
+        bor_apr = None if bor_raw is None else _number(bor_raw)
+        lend_apr = None if lend_raw is None else _number(lend_raw)
+        if bor_apr is None and lend_apr is None:
+            continue
+        drag_apr = _number(rq["cost_drag_apr_pct"])
+        liq_usd = _number(rq["available_liquidity_usd"])
+        offshore = _boolean(rq["is_offshore"])
+        sort_apr = bor_apr if bor_apr is not None else lend_apr
+        if qid == cb_id:
+            hl = "CHEAPEST_BORROW"
+        elif qid == hc_id:
+            hl = "HIGHEST_YIELD"
+        elif cat == "TRADFI_BENCHMARK":
+            hl = "BENCHMARK"
+        else:
+            hl = "STANDARD"
+        unified.append((
+            sort_apr, qid,
+            {
+                "quote_id": qid, "category": cat, "venue": venue, "instrument": inst, "tenor": tenor,
+                "mid_apr_pct": _text(sort_apr),
+                "borrow_apr_pct": None if bor_apr is None else _text(bor_apr),
+                "lend_carry_apr_pct": None if lend_apr is None else _text(lend_apr),
+                "cost_drag_apr_pct": _text(drag_apr),
+                "available_liquidity_usd": _text(liq_usd), "is_offshore": offshore, "highlight": hl,
+            },
+        ))
+
+    unified.sort(key=lambda item: (item[0], item[1]))
+    ranked_rows = [{"rank": idx, **row} for idx, (_, _, row) in enumerate(unified, start=1)]
+    clears_bar = bool(net_edge is not None and net_edge > Decimal("4.00") and allow_borrow)
+
+    metrics["rate_valid_box_count"] = valid_boxes
+    metrics["rate_valid_quote_count"] = valid_rates
+    metrics["rate_box_stress_regime"] = regime
+    metrics["rate_box_stress_bp"] = None if box_bp is None else _text(box_bp)
+    metrics["rate_cheapest_borrow_venue"] = cb_venue
+    metrics["rate_cheapest_borrow_apr_pct"] = None if cb_apr is None else _text(cb_apr)
+    metrics["rate_highest_yield_venue"] = hc_venue
+    metrics["rate_highest_yield_apr_pct"] = None if hc_apr is None else _text(hc_apr)
+    metrics["rate_net_edge_pct"] = None if net_edge is None else _text(net_edge)
+    metrics["rate_clears_arb_bar"] = clears_bar
+
+    if extra is not None:
+        extra["usd_rate_map"] = {
+            "cheapest_borrow_venue": cb_venue,
+            "cheapest_borrow_instrument": cb_inst,
+            "cheapest_borrow_apr_pct": None if cb_apr is None else _text(cb_apr),
+            "highest_yield_venue": hc_venue,
+            "highest_yield_instrument": hc_inst,
+            "highest_yield_apr_pct": None if hc_apr is None else _text(hc_apr),
+            "net_rate_edge_pct": None if net_edge is None else _text(net_edge),
+            "rate_edge_min_pct": "4.00",
+            "clears_rate_arb_bar": clears_bar,
+            "box_stress_bp": None if box_bp is None else _text(box_bp),
+            "deribit_box_stress_bp": None if deribit_bp is None else _text(deribit_bp),
+            "box_stress_regime": regime,
+            "allow_new_borrowing": allow_borrow,
+            "lend_into_spike": lend_spike,
+            "sleeve_leverage_multiplier": _text(sleeve_mult),
+            "valid_box_count": valid_boxes,
+            "valid_rate_count": valid_rates,
+            "rows": ranked_rows,
+        }
+    if net_edge is not None and net_edge > 0 and allow_borrow:
+        board.append(_opportunity(
+            "usd_rate_map", "RATE_DESK_CARRY_SPREAD",
+            f"{cb_venue or 'borrow'}_to_{hc_venue or 'carry'}",
+            "net_rate_edge_pct", net_edge, "8",
+            cheapest_borrow_apr_pct=_text(cb_apr), highest_yield_apr_pct=_text(hc_apr),
+        ))
+    if regime in ("CRISIS", "UNKNOWN_FAIL_CLOSED"):
+        flags.add("BOX_STRESS_CRISIS")
+        return "CRIT"
+    if regime in ("STRESS", "ELEVATED") or not allow_borrow or rejected_inputs:
+        if regime in ("STRESS", "ELEVATED"):
+            flags.add("BOX_STRESS_ELEVATED")
+        return "WARN"
+    return "OK"
+
+
+def _meme_shield_desk(doc, flags, board, metrics, extra=None):
+    if doc.get("meme_desk_live_armed", False) is not False:
+        raise _Rejected("unsafe_mode")
+    summary = _object(doc["summary"])
+    net_sol = _number(summary["net_sol"])
+    ctrl_sol = _number(summary["control_net_sol"])
+    matched_pairs = _natural(summary["matched_pairs"])
+    open_pos = _natural(summary["open_positions"])
+    pending = _natural(summary["pending_entries"])
+    missed = _natural(summary["missed_entries"])
+    losses = _natural(summary["consecutive_losses"])
+    killed = _boolean(summary["killed"])
+    clean_passed = _natural(summary["clean_launches_passed"])
+    rugs_blocked = _natural(summary["rug_launches_blocked"])
+    blacklist_cnt = _natural(summary["factory_blacklist_count"])
+    checks_cnt = _natural(summary["shield_checks_count"])
+    if checks_cnt < 1:
+        raise _Rejected("payload")
+    active_modules = [_label(m) for m in _array(summary["active_modules"])]
+
+    evals = _rows(doc.get("shield_evaluations", []))
+    for row in evals:
+        _label(row["asset"])
+        _label(row["venue"])
+        sc = _natural(row["score"])
+        if sc > 12:
+            raise _Rejected("payload")
+        _boolean(row["allowed"])
+        _boolean(row["exit_required"])
+        _natural(row["flag_count"])
+
+    metrics["meme_desk_net_sol"] = _text(net_sol)
+    metrics["meme_desk_control_net_sol"] = _text(ctrl_sol)
+    metrics["meme_desk_matched_pairs"] = matched_pairs
+    metrics["meme_desk_open_positions"] = open_pos
+    metrics["meme_desk_consecutive_losses"] = losses
+    metrics["meme_desk_killed"] = killed
+    metrics["meme_shield_clean_passed"] = clean_passed
+    metrics["meme_shield_rugs_blocked"] = rugs_blocked
+    metrics["meme_factory_blacklist_count"] = blacklist_cnt
+    if extra is not None:
+        extra["meme_shield_desk"] = {
+            "net_sol": _text(net_sol),
+            "control_net_sol": _text(ctrl_sol),
+            "matched_pairs": matched_pairs,
+            "open_positions": open_pos,
+            "pending_entries": pending,
+            "missed_entries": missed,
+            "consecutive_losses": losses,
+            "killed": killed,
+            "clean_launches_passed": clean_passed,
+            "rug_launches_blocked": rugs_blocked,
+            "factory_blacklist_count": blacklist_cnt,
+            "shield_checks_count": checks_cnt,
+            "active_modules": active_modules,
+            "evaluated_count": len(evals),
+        }
+    if net_sol > 0 and not killed:
+        board.append(_opportunity("meme_shield_desk", "MEME_DESK_SHADOW_EDGE", "solana_meme_desk",
+                                  "net_sol", net_sol, "1"))
+    if killed:
+        flags.add("MEME_DESK_KILL_SWITCH")
+        return "CRIT"
+    if losses >= 3:
+        flags.add("MEME_DESK_LOSS_STREAK")
+        return "WARN"
+    return "OK"
+
+
+def _liq_oracle_desk(doc, flags, board, metrics, extra=None):
+    _reject_non_symbol_token(doc)
+    if _boolean(doc["prohibits_price_pushing"]) is not True:
+        raise _Rejected("unsafe_mode")
+    coin = _label(doc["coin"])
+    liq_map = _object(doc["o2_liquidation_map"])
+    dense_long = _natural(liq_map["dense_long_count"])
+    dense_short = _natural(liq_map["dense_short_count"])
+    matched_pos = _natural(liq_map["matched_position_count"])
+    _number(liq_map["mark_px"])
+    _number(liq_map["oi_usd"])
+
+    magnet = _object(doc["o2_front_run_magnet"])
+    mag_active = _boolean(magnet["active"])
+    mag_action = _label(magnet["action"])
+    mag_net_pct = _number(magnet["expected_net_pct"]) if magnet.get("expected_net_pct") is not None else Decimal(0)
+
+    chain = _object(doc["o2_ride_chain"])
+    chain_active = _boolean(chain["active"])
+    chain_action = _label(chain["action"])
+    chain_net_pct = _number(chain["expected_net_pct"]) if chain.get("expected_net_pct") is not None else Decimal(0)
+
+    fade_veto_obj = doc.get("coupling_11_weekend_fade_veto")
+    fade_veto = False if fade_veto_obj is None else _boolean(_object(fade_veto_obj)["veto"])
+
+    o4_reports = _rows(doc["o4_manipulation_radar"])
+    o4_vetoed = [_label(t) for t in _array(doc["o4_vetoed_tokens"])]
+    attacks_detected = 0
+    self_defence_count = 0
+    worst_o4 = "OK"
+    o4_sev_map = {"NONE": "OK", "OK": "OK", "ELEVATED": "WARN", "WARN": "WARN", "CRITICAL": "CRIT", "CRIT": "CRIT"}
+    for rep in o4_reports:
+        if _boolean(rep["hard_line_1_compliant"]) is not True or _boolean(rep["prohibits_price_pushing"]) is not True:
+            raise _Rejected("unsafe_mode")
+        raw_sev = rep["severity"]
+        if not isinstance(raw_sev, str) or raw_sev not in o4_sev_map:
+            raise _Rejected("payload")
+        sev = o4_sev_map[raw_sev]
+        worst_o4 = _worst(worst_o4, sev)
+        if _boolean(rep["attack_detected"]):
+            attacks_detected += 1
+        sd = _object(rep["self_defence"])
+        if _boolean(sd["apex_self_defence_no_hold"]):
+            self_defence_count += 1
+
+    metrics["liq_desk_coin"] = coin
+    metrics["liq_desk_dense_long_clusters"] = dense_long
+    metrics["liq_desk_dense_short_clusters"] = dense_short
+    metrics["liq_desk_magnet_active"] = mag_active
+    metrics["liq_desk_chain_active"] = chain_active
+    metrics["liq_desk_weekend_fade_veto"] = fade_veto
+    metrics["liq_desk_o4_attacks_detected"] = attacks_detected
+    metrics["liq_desk_o4_vetoed_count"] = len(o4_vetoed)
+    if extra is not None:
+        extra["liq_oracle_desk"] = {
+            "coin": coin,
+            "matched_positions": matched_pos,
+            "dense_long_clusters": dense_long,
+            "dense_short_clusters": dense_short,
+            "magnet_active": mag_active,
+            "magnet_action": mag_action,
+            "chain_active": chain_active,
+            "chain_action": chain_action,
+            "weekend_fade_veto": fade_veto,
+            "o4_attacks_detected": attacks_detected,
+            "o4_vetoed_tokens": o4_vetoed,
+            "o4_self_defence_active": self_defence_count > 0 or bool(o4_vetoed),
+        }
+    if mag_active and mag_net_pct > 0 and not o4_vetoed:
+        board.append(_opportunity("liq_oracle_desk", "O2_CASCADE_MAGNET", coin,
+                                  "expected_net_bp", mag_net_pct * 10_000, "100", action=mag_action))
+    if chain_active and chain_net_pct > 0 and not o4_vetoed:
+        board.append(_opportunity("liq_oracle_desk", "O2_RIDE_CHAIN", coin,
+                                  "expected_net_bp", chain_net_pct * 10_000, "100", action=chain_action))
+    if attacks_detected > 0 or self_defence_count > 0 or o4_vetoed or worst_o4 == "CRIT":
+        flags.add("O4_MANIPULATION_SELF_DEFENCE")
+        return "CRIT"
+    if worst_o4 == "WARN":
+        flags.add("O4_MANIPULATION_WATCH")
+        return "WARN"
+    return "OK"
+
+
+def _ground_truth_desk(doc, flags, board, metrics, extra=None):
+    _reject_non_symbol_token(doc)
+    g1 = _object(doc["g1_g3_datacenter_thermal"])
+    if _boolean(g1["strict_pit_enforced"]) is not True:
+        raise _Rejected("payload")
+    site_count = _natural(g1["site_count"])
+    issuers = _object(g1["issuer_signals"])
+    cold_roof_cnt = 0
+    ahead_long_cnt = 0
+    g1_s1_overnight_cnt = 0
+    for issuer_key, row in issuers.items():
+        _label(issuer_key)
+        sig_obj = _object(row)
+        sig = _label(sig_obj["signal"])
+        if sig == "COLD_ROOF_SHORT":
+            cold_roof_cnt += 1
+        elif sig == "AHEAD_OF_GUIDANCE_LONG":
+            ahead_long_cnt += 1
+        if _boolean(sig_obj.get("coupling_15_g1_x_s1", False)):
+            g1_s1_overnight_cnt += 1
+
+    g2 = _object(doc["g2_onchain_thermal"])
+    unlocks = _object(g2["unlock_cex_inflows"])
+    unlock_shorts = [_label(t) for t in _array(unlocks["active_short_tokens"])]
+    miners = _object(g2["miner_stress"])
+    miner_stressed = [_label(t) for t in _array(miners["stressed_assets"])]
+    mints = _object(g2["stablecoin_mints"])
+    mint_triggered = _boolean(mints["triggered"])
+    eff_mint = _number(mints["total_effective_mint_usd"])
+    proto = _object(g2["protocol_reality"])
+    defi_shorts = [_label(t) for t in _array(proto["active_short_tokens"])]
+    cex = _object(g2["cex_reserve_withdrawals"])
+    bank_run_ex = [_label(x) for x in _array(cex["bank_run_alert_exchanges"])]
+    supply_drain = [_label(x) for x in _array(cex["bullish_supply_drain_assets"])]
+    c12 = [_label(t) for t in _array(doc["coupling_12_g2_x_m5_high_conviction_shorts"])]
+
+    metrics["ground_truth_sites_monitored"] = site_count
+    metrics["ground_truth_cold_roof_shorts"] = cold_roof_cnt
+    metrics["ground_truth_ahead_longs"] = ahead_long_cnt
+    metrics["ground_truth_g1_s1_overnight_signals"] = g1_s1_overnight_cnt
+    metrics["ground_truth_unlock_short_count"] = len(unlock_shorts)
+    metrics["ground_truth_defi_cold_roof_count"] = len(defi_shorts)
+    metrics["ground_truth_c12_confluence_count"] = len(c12)
+    metrics["ground_truth_effective_mint_usd"] = _text(eff_mint)
+    metrics["ground_truth_cex_bank_run_count"] = len(bank_run_ex)
+
+    if extra is not None:
+        extra["ground_truth_desk"] = {
+            "site_count": site_count,
+            "cold_roof_shorts": cold_roof_cnt,
+            "ahead_longs": ahead_long_cnt,
+            "g1_s1_overnight_signals": g1_s1_overnight_cnt,
+            "unlock_short_tokens": unlock_shorts,
+            "miner_stressed_assets": miner_stressed,
+            "mint_triggered": mint_triggered,
+            "effective_mint_usd": _text(eff_mint),
+            "defi_cold_roof_tokens": defi_shorts,
+            "cex_bank_run_exchanges": bank_run_ex,
+            "cex_supply_drain_assets": supply_drain,
+            "coupling_12_shorts": c12,
+        }
+    if mint_triggered and eff_mint > 0:
+        board.append(_opportunity("ground_truth_desk", "G2_STABLECOIN_MINT_IMPULSE", "BTC_ETH",
+                                  "effective_mint_usd", eff_mint, "250000000"))
+    for tok in c12:
+        board.append(_opportunity("ground_truth_desk", "COUPLING_12_G2_M5_SHORT", tok,
+                                  "confluence_score", Decimal(100), "50"))
+    if bank_run_ex:
+        flags.add("GROUND_TRUTH_CEX_BANK_RUN")
+        return "CRIT"
+    return "OK"
+
+
+def _weather_markets(doc, flags, board, metrics, extra=None):
+    if "markets" in doc:
+        markets = _rows(doc["markets"])
+        market_count = _natural(doc["market_count"])
+        if market_count < 1 or market_count != len(markets):
+            raise _Rejected("payload")
+        total_stake = _number(doc["total_daily_stake_usd"])
+        day_cap = _number(doc["per_day_cap_usd"])
+        trades = _rows(doc["actionable_trades"])
+        trade_count = _natural(doc["actionable_trade_count"])
+        if trade_count != len(trades) or total_stake < 0 or day_cap <= 0 or total_stake > day_cap:
+            raise _Rejected("payload")
+    else:
+        markets = [doc]
+        market_count = 1
+        total_stake = _number(doc["total_market_stake_usd"])
+        day_cap = _number(doc["per_day_cap_usd"])
+        deployed_after = _number(doc["daily_deployed_after_usd"])
+        trades = _rows(doc["actionable_trades"])
+        trade_count = len(trades)
+        if total_stake < 0 or day_cap <= 0 or deployed_after > day_cap:
+            raise _Rejected("payload")
+
+    total_ev = Decimal(0)
+    stations: set[str] = set()
+    venues: set[str] = set()
+    models: set[str] = set()
+    for mkt in markets:
+        stations.add(_label(mkt["station_id"]))
+        venues.add(_label(mkt["venue"]))
+        ens = _object(mkt["ensemble"])
+        if _number(ens["probability_sum"]) != Decimal(1):
+            raise _Rejected("payload")
+        for mod in _rows(ens["models"]):
+            models.add(_label(mod["model_name"]))
+        total_ev += _number(mkt["total_expected_profit_usd"])
+
+    best_edge = Decimal(0)
+    top_trade = None
+    for tr in trades:
+        edge = _number(tr["net_edge"])
+        _number(tr["stake_usd"])
+        _number(tr["expected_profit_usd"])
+        if edge > best_edge:
+            best_edge = edge
+            top_trade = tr
+
+    best_edge_pct = (best_edge * _HUNDRED).quantize(Decimal("0.01"))
+    metrics["weather_market_count"] = market_count
+    metrics["weather_actionable_trades"] = trade_count
+    metrics["weather_daily_stake_usd"] = _text(total_stake)
+    metrics["weather_daily_cap_usd"] = _text(day_cap)
+    metrics["weather_expected_profit_usd"] = _text(total_ev)
+    metrics["weather_best_net_edge_pct"] = _text(best_edge_pct)
+
+    if extra is not None:
+        extra["weather_markets"] = {
+            "market_count": market_count,
+            "actionable_trades": trade_count,
+            "daily_stake_usd": _text(total_stake),
+            "per_day_cap_usd": _text(day_cap),
+            "expected_profit_usd": _text(total_ev),
+            "best_net_edge_pct": _text(best_edge_pct),
+            "stations": sorted(stations),
+            "venues": sorted(venues),
+            "models": sorted(models),
+        }
+    if top_trade is not None and best_edge > 0:
+        board.append(_opportunity(
+            "weather_markets", "I2_WEATHER_ENSEMBLE_EDGE", top_trade["station_id"],
+            "net_edge_pct", best_edge_pct, "10",
+            venue=_label(top_trade["venue"]), bucket_id=_label(top_trade["bucket_id"]),
+        ))
+    return "OK"
+
+
 _INSPECT = {
     "ops_sentinel": _ops, "telemetry_spine": _telemetry, "oev_oracle": _oracle, "multi_exec": _multi_exec,
     "vol_surface": _vol, "tca_report": _tca, "portfolio_risk": _portfolio, "onchain_flow": _onchain,
@@ -1240,6 +1758,9 @@ _INSPECT = {
     "zero_cap_orchestrator": _zero_cap_orchestrator, "multichain_venue_scorer": _multichain_venue_scorer,
     "felix_cdp_watcher": _felix_cdp_watcher, "quiet_day_yield": _quiet_day_yield,
     "sui_ptb_engine": _sui_ptb_engine, "firepit_preliq_evc": _firepit_preliq_evc,
+    "usd_rate_map": _usd_rate_map, "meme_shield_desk": _meme_shield_desk,
+    "liq_oracle_desk": _liq_oracle_desk, "ground_truth_desk": _ground_truth_desk,
+    "weather_markets": _weather_markets,
 }
 
 
@@ -1470,6 +1991,277 @@ def _build_zero_capital_warroom(upstreams: dict, extra: dict) -> dict:
     }
 
 
+def _build_master_desks_board(upstreams: dict, metrics: dict, extra: dict) -> dict:
+    feed_statuses = {name: upstreams[name]["status"] for name in _MASTER_STRATEGY_FEEDS}
+    active_count = sum(1 for st in feed_statuses.values() if st in _RANK)
+    healthy_count = sum(1 for st in feed_statuses.values() if st == "OK")
+    invalid_count = sum(1 for st in feed_statuses.values() if st == "INVALID")
+
+    rm = extra.get("usd_rate_map")
+    meme = extra.get("meme_shield_desk")
+    liq = extra.get("liq_oracle_desk")
+    gt = extra.get("ground_truth_desk")
+    wx = extra.get("weather_markets")
+
+    rate_st = feed_statuses["usd_rate_map"]
+    meme_st = feed_statuses["meme_shield_desk"]
+    liq_st = feed_statuses["liq_oracle_desk"]
+    gt_st = feed_statuses["ground_truth_desk"]
+    wx_st = feed_statuses["weather_markets"]
+
+    # Supporting statuses from Wave 1-11 feeds for the remaining 5 desks
+    regime_st = upstreams["regime_detector"]["status"]
+    alpha_st = upstreams["alpha_combiner"]["status"]
+    carry_st = upstreams["funding_basis"]["status"]
+    tel_st = upstreams["telemetry_spine"]["status"]
+    sqz_st = upstreams["liq_squeeze_radar"]["status"]
+    pred_st = upstreams["prediction_arb"]["status"]
+    onchain_st = upstreams["onchain_flow"]["status"]
+    comp_st = upstreams["compliance_surveillance"]["status"]
+
+    def _desk_status(*sts: str) -> str:
+        present = [s for s in sts if s in _RANK]
+        if any(s == "INVALID" for s in sts):
+            return "WARN" if present else "INVALID"
+        if not present:
+            return "STAGED"
+        return _worst(*present)
+
+    # 1. Trend desk
+    trend_st = _desk_status(regime_st, alpha_st)
+    trend_backed = regime_st in _RANK or alpha_st in _RANK
+    trend_reg = metrics.get("regime_current")
+    trend_posture = "REGIME_GATED" if trend_reg in ("LIQUIDITY_CRUNCH", "CORRELATION_BREAKDOWN_CRISIS") else (
+        "PAPER_RUNNING" if trend_backed else "SHADOW_STANDBY"
+    )
+    trend_metric = (
+        f"Regime {trend_reg or 'OK'} · {metrics.get('alpha_active_assets', 0)} active assets"
+        if trend_backed else "bayes_band running · V1 ROC-reset measured"
+    )
+
+    # 2. Carry desk
+    carry_desk_st = _desk_status(carry_st, tel_st)
+    carry_backed = carry_st in _RANK or tel_st in _RANK
+    carry_elig = metrics.get("funding_basis_eligible_count")
+    carry_posture = "CARRY_ACTIVE" if carry_backed else "SHADOW_STANDBY"
+    carry_metric = (
+        f"{carry_elig if carry_elig is not None else 0} eligible opps · target ${metrics.get('funding_basis_gross_target_usd', '0')}"
+        if carry_st in _RANK else ("Funding spine live · carry_sameday paper" if tel_st in _RANK else "carry_sameday + cross_venue")
+    )
+
+    # 3. Fade & Shocks desk
+    fade_st = _desk_status(sqz_st, liq_st)
+    fade_backed = sqz_st in _RANK or liq_st in _RANK
+    fade_veto = bool(liq and liq.get("weekend_fade_veto"))
+    fade_posture = "CASCADE_VETO_ACTIVE" if fade_veto else ("FADE_READY" if fade_backed else "SHADOW_STANDBY")
+    fade_metric = (
+        f"C11 veto={'ON' if fade_veto else 'OFF'} · {metrics.get('liq_imminent_squeeze_count', 0)} sqz / {metrics.get('liq_long_cascade_count', 0)} cas"
+        if fade_backed else "Weekend fade ramp + buy-the-breakers measured"
+    )
+
+    # 4. Meme Desk (M1-M10)
+    meme_posture = (
+        "KILL_SWITCH_TRIPPED" if (meme and meme["killed"])
+        else ("LOSS_STREAK_WARN" if (meme and meme["consecutive_losses"] >= 3)
+              else ("SHADOW_ACTIVE" if meme else "SHADOW_STANDBY"))
+    )
+    meme_ks = "TRIPPED" if (meme and meme["killed"]) else "READY"
+    meme_metric = (
+        f"Net {meme['net_sol']} SOL · {meme['rug_launches_blocked']} rugs blocked · {meme['consecutive_losses']}/5 losses"
+        if meme else "12-check Meme Shield · M1-M10 disarmed"
+    )
+
+    # 5. Liquidation & Oracle Desk (O1-O4)
+    liq_posture = (
+        "O4_SELF_DEFENCE_NO_HOLD" if (liq and liq["o4_self_defence_active"])
+        else ("CASCADE_MAGNET_ACTIVE" if (liq and (liq["magnet_active"] or liq["chain_active"]))
+              else ("RADAR_WATCHING" if liq else "SHADOW_STANDBY"))
+    )
+    liq_ks = "SELF_DEFENCE_LOCK" if (liq and liq["o4_self_defence_active"]) else "READY"
+    liq_metric = (
+        f"{liq['coin']} · {liq['dense_long_clusters']}L/{liq['dense_short_clusters']}S clusters · {len(liq['o4_vetoed_tokens'])} O4 vetoes"
+        if liq else "O2 HL cascade map + O4 Mango/JELLY radar"
+    )
+
+    # 6. Rate Desk (R1-R3)
+    rate_posture = (
+        "BOX_STRESS_CRISIS" if (rm and rm["box_stress_regime"] in ("CRISIS", "UNKNOWN_FAIL_CLOSED"))
+        else ("BOX_STRESS_DELEVERAGE" if (rm and not rm["allow_new_borrowing"])
+              else ("RATE_ARB_READY" if (rm and rm["clears_rate_arb_bar"])
+                    else ("RATE_MAP_LIVE" if rm else "SHADOW_STANDBY")))
+    )
+    rate_ks = "BORROW_LOCKED" if (rm and not rm["allow_new_borrowing"]) else "READY"
+    rate_metric = (
+        f"Edge +{rm['net_rate_edge_pct']}% · Box +{rm['box_stress_bp'] or '0'}bp ({rm['box_stress_regime']})"
+        if (rm and rm.get("net_rate_edge_pct") is not None)
+        else "R1 SPX/Deribit box vs DeFi/perp carry map"
+    )
+
+    # 7. Ground-Truth Desk (G1-G3)
+    gt_posture = (
+        "CEX_BANK_RUN_ALERT" if (gt and gt["cex_bank_run_exchanges"])
+        else ("THERMAL_SIGNALS_ACTIVE" if (gt and (gt["cold_roof_shorts"] or gt["coupling_12_shorts"] or gt["mint_triggered"]))
+              else ("MONITORING" if gt else "SHADOW_STANDBY"))
+    )
+    gt_ks = "CEX_DEFENCE_ACTIVE" if (gt and gt["cex_bank_run_exchanges"]) else "READY"
+    gt_metric = (
+        f"{gt['site_count']} G1 sites · {len(gt['coupling_12_shorts'])} C12 shorts · {len(gt['cex_bank_run_exchanges'])} bank-run"
+        if gt else "G1/G3 AI thermal + G2 5-stream on-chain camera"
+    )
+
+    # 8. Session Desk (S1-S3)
+    sess_backed = tel_st in _RANK or gt is not None
+    sess_st = _desk_status(tel_st, gt_st) if sess_backed else "STAGED"
+    sess_posture = (
+        "G1_S1_OVERNIGHT_READY" if (gt and gt["g1_s1_overnight_signals"] > 0)
+        else ("SESSION_SHADOW_READY" if sess_backed else "SHADOW_STANDBY")
+    )
+    sess_metric = (
+        f"G1xS1 overnight signals: {gt['g1_s1_overnight_signals']} · S3 maker-only hour_season"
+        if gt else "S1 HL xyz overnight · S2 tug-of-war · S3 sessions"
+    )
+
+    # 9. Prediction & Weather Desk (I2)
+    wx_desk_st = _desk_status(wx_st, pred_st)
+    wx_backed = wx is not None or pred_st in _RANK
+    wx_posture = (
+        "ENSEMBLE_PRICING_ACTIVE" if wx
+        else ("PRED_ARB_ACTIVE" if pred_st in _RANK else "SHADOW_STANDBY")
+    )
+    wx_metric = (
+        f"{wx['market_count']} mkts · {wx['actionable_trades']} trades · ${wx['daily_stake_usd']}/${wx['per_day_cap_usd']} cap · +{wx['best_net_edge_pct']}%"
+        if wx else "I2 NOAA GFS/NBM + ECMWF vs Polymarket/Kalshi"
+    )
+
+    # 10. Flow & Detective Desk (H1-H16)
+    flow_st = _desk_status(onchain_st, comp_st)
+    flow_backed = onchain_st in _RANK or comp_st in _RANK
+    flow_posture = (
+        "SURVEILLANCE_ALERT" if flow_st == "CRIT"
+        else ("FLOW_ACTIVE" if flow_backed else "SHADOW_STANDBY")
+    )
+    flow_metric = (
+        f"Compliance {metrics.get('compliance_verdict', 'CLEAR')} · Haircut {metrics.get('max_recommended_haircut_pct', '0')}%"
+        if flow_backed else "TWAP-follow · depeg redemption · Detective H1-H16"
+    )
+
+    desks = [
+        {
+            "desk_id": "trend", "name": "Trend", "mnemonic": "TREND",
+            "modules": "V1 ROC-reset · bayes_band", "venues": "Binance perps · HL xyz · MT5 demo",
+            "mode": "PAPER_RUNNING", "status": trend_st, "posture": trend_posture,
+            "feed_source": "regime_detector", "feed_backed": trend_backed,
+            "kill_switch": "READY", "headline_metric": trend_metric,
+        },
+        {
+            "desk_id": "carry", "name": "Carry", "mnemonic": "CARRY",
+            "modules": "carry · carry_sameday · carry_glide_late · cross_venue", "venues": "HL · Binance · Bybit · OKX",
+            "mode": "PAPER_RUNNING", "status": carry_desk_st, "posture": carry_posture,
+            "feed_source": "funding_basis", "feed_backed": carry_backed,
+            "kill_switch": "READY", "headline_metric": carry_metric,
+        },
+        {
+            "desk_id": "fade_shocks", "name": "Fade & Shocks", "mnemonic": "FADE",
+            "modules": "Weekend fade + 133-135 · buy the breakers · cascade-follow", "venues": "HL xyz · HL perps",
+            "mode": "PAPER_RUNNING", "status": fade_st, "posture": fade_posture,
+            "feed_source": "liq_squeeze_radar", "feed_backed": fade_backed,
+            "kill_switch": "READY", "headline_metric": fade_metric,
+        },
+        {
+            "desk_id": "meme", "name": "Meme Desk (M1–M10)", "mnemonic": "MEME",
+            "modules": "Meme Shield (12) · M1–M10 sniper/factory/copy/rot/unlocks", "venues": "pump.fun · letsbonk · Base · BSC · HL",
+            "mode": "PAPER_SHADOW", "status": meme_st if meme_st in _RANK else ("INVALID" if meme_st == "INVALID" else "STAGED"),
+            "posture": meme_posture, "feed_source": "meme_shield_desk", "feed_backed": meme is not None,
+            "kill_switch": meme_ks, "headline_metric": meme_metric,
+        },
+        {
+            "desk_id": "liq_oracle", "name": "Liquidation & Oracle (O1–O4)", "mnemonic": "LIQ",
+            "modules": "O1 liquidator · O2 HL cascade · O3 oracle-lag · O4 radar", "venues": "Kamino · MarginFi · Drift · Aave · Morpho · HL",
+            "mode": "PAPER_SHADOW", "status": liq_st if liq_st in _RANK else ("INVALID" if liq_st == "INVALID" else "STAGED"),
+            "posture": liq_posture, "feed_source": "liq_oracle_desk", "feed_backed": liq is not None,
+            "kill_switch": liq_ks, "headline_metric": liq_metric,
+        },
+        {
+            "desk_id": "rate", "name": "Rate Desk (R1–R3)", "mnemonic": "RATES",
+            "modules": "R1 USD Rate Map · R2 Rate Arb & Stress Gate · R3 Financing", "venues": "IBKR SPX Box · Deribit Box · Aave/Morpho/Kamino · Perps",
+            "mode": "PAPER_SHADOW", "status": rate_st if rate_st in _RANK else ("INVALID" if rate_st == "INVALID" else "STAGED"),
+            "posture": rate_posture, "feed_source": "usd_rate_map", "feed_backed": rm is not None,
+            "kill_switch": rate_ks, "headline_metric": rate_metric,
+        },
+        {
+            "desk_id": "ground_truth", "name": "Ground-Truth (G1–G3)", "mnemonic": "GROUND",
+            "modules": "G1/G3 AI Thermal & Grid · G2 On-Chain Thermal Camera", "venues": "HL xyz · MT5 demo · Crypto perps",
+            "mode": "PAPER_SHADOW", "status": gt_st if gt_st in _RANK else ("INVALID" if gt_st == "INVALID" else "STAGED"),
+            "posture": gt_posture, "feed_source": "ground_truth_desk", "feed_backed": gt is not None,
+            "kill_switch": gt_ks, "headline_metric": gt_metric,
+        },
+        {
+            "desk_id": "session", "name": "Session Desk (S1–S3)", "mnemonic": "SESSIONS",
+            "modules": "S1 HL xyz overnight · S2 tug-of-war · S3 sessions + hour_season", "venues": "HL xyz · Crypto perps · MT5 demo",
+            "mode": "PAPER_SHADOW", "status": sess_st, "posture": sess_posture,
+            "feed_source": "ground_truth_desk", "feed_backed": sess_backed,
+            "kill_switch": "READY", "headline_metric": sess_metric,
+        },
+        {
+            "desk_id": "prediction_weather", "name": "Prediction & Weather (I2)", "mnemonic": "WEATHER",
+            "modules": "I2 Weather Ensemble Pricer (NOAA/ECMWF) · Pred Arb", "venues": "Polymarket · Kalshi",
+            "mode": "PAPER_SHADOW", "status": wx_desk_st, "posture": wx_posture,
+            "feed_source": "weather_markets", "feed_backed": wx_backed,
+            "kill_switch": "READY", "headline_metric": wx_metric,
+        },
+        {
+            "desk_id": "flow_detective", "name": "Flow & Detective (H1–H16)", "mnemonic": "FLOW",
+            "modules": "TWAP-follow · Depeg redemption · Detective H1–H16", "venues": "Hyperliquid · Stablecoins · Multi-Venue",
+            "mode": "PAPER_SHADOW", "status": flow_st, "posture": flow_posture,
+            "feed_source": "onchain_flow", "feed_backed": flow_backed,
+            "kill_switch": "READY", "headline_metric": flow_metric,
+        },
+    ]
+
+    rate_map_section = {
+        "status": rate_st,
+        "feed_backed": rm is not None,
+        "cheapest_borrow_venue": rm["cheapest_borrow_venue"] if rm else None,
+        "cheapest_borrow_instrument": rm["cheapest_borrow_instrument"] if rm else None,
+        "cheapest_borrow_apr_pct": rm["cheapest_borrow_apr_pct"] if rm else None,
+        "highest_yield_venue": rm["highest_yield_venue"] if rm else None,
+        "highest_yield_instrument": rm["highest_yield_instrument"] if rm else None,
+        "highest_yield_apr_pct": rm["highest_yield_apr_pct"] if rm else None,
+        "net_rate_edge_pct": rm["net_rate_edge_pct"] if rm else None,
+        "rate_edge_min_pct": "4.00",
+        "clears_rate_arb_bar": rm["clears_rate_arb_bar"] if rm else False,
+        "box_stress_bp": rm["box_stress_bp"] if rm else None,
+        "deribit_box_stress_bp": rm["deribit_box_stress_bp"] if rm else None,
+        "box_stress_regime": rm["box_stress_regime"] if rm else "OFFLINE",
+        "allow_new_borrowing": rm["allow_new_borrowing"] if rm else None,
+        "lend_into_spike": rm["lend_into_spike"] if rm else None,
+        "sleeve_leverage_multiplier": rm["sleeve_leverage_multiplier"] if rm else "1.00",
+        "valid_box_count": rm["valid_box_count"] if rm else 0,
+        "valid_rate_count": rm["valid_rate_count"] if rm else 0,
+        "rows": rm["rows"] if rm else [],
+    }
+
+    return {
+        "schema": "apex.master_desks_board.v1",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "active_feeds_count": active_count,
+        "total_feeds_count": len(_MASTER_STRATEGY_FEEDS),
+        "healthy_feeds_count": healthy_count,
+        "invalid_feeds_count": invalid_count,
+        "feed_statuses": feed_statuses,
+        "usd_rate_map": rate_map_section,
+        "desks": desks,
+        "summary_counts": {
+            "total_desks": len(desks),
+            "feed_backed_desks": sum(1 for d in desks if d["feed_backed"]),
+            "shadow_paper_desks": sum(1 for d in desks if d["mode"] in ("PAPER_SHADOW", "PAPER_RUNNING")),
+            "kill_switch_ready_desks": len(desks),
+            "alerting_desks": sum(1 for d in desks if d["status"] in ("WARN", "CRIT", "INVALID")),
+        },
+    }
+
+
 def _read(name, feed, value, now_ms, flags, board, metrics, extra=None) -> dict:
     row = {"status": "INVALID", "sha12": None, "integrity": None, "age_ms": None}
     try:
@@ -1493,7 +2285,7 @@ def _read(name, feed, value, now_ms, flags, board, metrics, extra=None) -> dict:
             raise _Rejected("stale")
         local_flags, local_board, local_metrics, local_extra = set(), [], {}, {}
         inspector = _INSPECT[name]
-        if name in _ZERO_CAP_FEEDS:
+        if name in _ZERO_CAP_FEEDS or name in _MASTER_STRATEGY_FEEDS:
             row["status"] = inspector(doc, local_flags, local_board, local_metrics, local_extra)
         else:
             row["status"] = inspector(doc, local_flags, local_board, local_metrics)
@@ -1632,12 +2424,14 @@ def aggregate_institutional_intel(snapshots: Mapping, *, now_ms: int, input_mode
         metrics["evacuation_review_required"] = evacuation_required
         _crossing_opportunity(upstreams, metrics, board)
         zero_cap_warroom = _build_zero_capital_warroom(upstreams, extra)
+        master_desks_board = _build_master_desks_board(upstreams, metrics, extra)
         summary = {
             "schema": SCHEMA, "paper_shadow_only": PAPER_SHADOW_ONLY, "live_order_capable": LIVE_ORDER_CAPABLE,
             "now_ms": now_ms, "input_mode": input_mode, "defcon": defcon, "risk_score": _text(score),
             "recommended_posture": posture, "compound_alerts": alerts, "risk_signals": sorted(flags),
             "upstreams": upstreams, "metrics": metrics, "opportunities": _rank_board(board),
             "zero_capital_warroom": zero_cap_warroom,
+            "master_desks_board": master_desks_board,
         }
     return {**summary, "snapshot_sha256": _digest(summary)}
 

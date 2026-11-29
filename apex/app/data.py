@@ -3166,6 +3166,111 @@ def _sanitize_zero_capital_warroom(raw_zc: object) -> Optional[dict]:
     }
 
 
+def _sanitize_master_desks_board(raw_md: object) -> Optional[dict]:
+    """Viewer-safe sanitizer for the `master_desks_board` roll-up in `state/intel_summary.json`."""
+    if not isinstance(raw_md, dict):
+        return None
+    raw_statuses = raw_md.get("feed_statuses") if isinstance(raw_md.get("feed_statuses"), dict) else {}
+    feed_statuses = {}
+    for fk in (
+        "usd_rate_map",
+        "meme_shield_desk",
+        "liq_oracle_desk",
+        "ground_truth_desk",
+        "weather_markets",
+    ):
+        if fk in raw_statuses:
+            feed_statuses[fk] = _safe_telemetry_str(str(raw_statuses[fk]).upper(), 24)
+
+    def _snum(val: object, dec: int = 4) -> Optional[float]:
+        n = _safe_num(val)
+        return round(n, dec) if n is not None else None
+
+    raw_rm = raw_md.get("usd_rate_map") if isinstance(raw_md.get("usd_rate_map"), dict) else {}
+    raw_rows = raw_rm.get("rows") if isinstance(raw_rm.get("rows"), list) else []
+    rate_rows = []
+    for idx, row in enumerate(raw_rows[:32], start=1):
+        if not isinstance(row, dict):
+            continue
+        rate_rows.append({
+            "rank": _safe_int(row.get("rank"), idx),
+            "quote_id": _safe_telemetry_str(row.get("quote_id") or "", 48),
+            "category": _safe_telemetry_str(row.get("category") or "", 32),
+            "venue": _safe_telemetry_str(row.get("venue") or "", 32),
+            "instrument": _safe_telemetry_str(row.get("instrument") or "", 40),
+            "tenor": _safe_telemetry_str(row.get("tenor") or "", 24),
+            "mid_apr_pct": _snum(row.get("mid_apr_pct"), 4),
+            "borrow_apr_pct": _snum(row.get("borrow_apr_pct"), 4),
+            "lend_carry_apr_pct": _snum(row.get("lend_carry_apr_pct"), 4),
+            "cost_drag_apr_pct": _snum(row.get("cost_drag_apr_pct"), 4),
+            "available_liquidity_usd": _snum(row.get("available_liquidity_usd"), 2),
+            "is_offshore": bool(row.get("is_offshore", False)),
+            "highlight": _safe_telemetry_str(row.get("highlight") or "STANDARD", 24),
+        })
+
+    raw_desks = raw_md.get("desks") if isinstance(raw_md.get("desks"), list) else []
+    desks = []
+    for row in raw_desks[:16]:
+        if not isinstance(row, dict):
+            continue
+        desks.append({
+            "desk_id": _safe_telemetry_str(row.get("desk_id") or "", 32),
+            "name": _safe_telemetry_str(row.get("name") or "", 48),
+            "mnemonic": _safe_telemetry_str(row.get("mnemonic") or "", 16),
+            "modules": _safe_telemetry_str(row.get("modules") or "", 96),
+            "venues": _safe_telemetry_str(row.get("venues") or "", 96),
+            "mode": _safe_telemetry_str(row.get("mode") or "PAPER_SHADOW", 24),
+            "status": _safe_telemetry_str(str(row.get("status") or "STAGED").upper(), 24),
+            "posture": _safe_telemetry_str(row.get("posture") or "SHADOW_STANDBY", 36),
+            "feed_source": _safe_telemetry_str(row.get("feed_source") or "", 32),
+            "feed_backed": bool(row.get("feed_backed", False)),
+            "kill_switch": _safe_telemetry_str(row.get("kill_switch") or "READY", 24),
+            "headline_metric": _safe_telemetry_str(row.get("headline_metric") or "", 120),
+        })
+
+    raw_counts = raw_md.get("summary_counts") if isinstance(raw_md.get("summary_counts"), dict) else {}
+    return {
+        "schema": "apex.master_desks_board.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "active_feeds_count": _safe_int(raw_md.get("active_feeds_count"), 0),
+        "total_feeds_count": _safe_int(raw_md.get("total_feeds_count"), 5),
+        "healthy_feeds_count": _safe_int(raw_md.get("healthy_feeds_count"), 0),
+        "invalid_feeds_count": _safe_int(raw_md.get("invalid_feeds_count"), 0),
+        "feed_statuses": feed_statuses,
+        "usd_rate_map": {
+            "status": _safe_telemetry_str(str(raw_rm.get("status") or "MISSING").upper(), 24),
+            "feed_backed": bool(raw_rm.get("feed_backed", False)),
+            "cheapest_borrow_venue": _safe_telemetry_str(raw_rm.get("cheapest_borrow_venue") or "", 32) or None,
+            "cheapest_borrow_instrument": _safe_telemetry_str(raw_rm.get("cheapest_borrow_instrument") or "", 40) or None,
+            "cheapest_borrow_apr_pct": _snum(raw_rm.get("cheapest_borrow_apr_pct"), 4),
+            "highest_yield_venue": _safe_telemetry_str(raw_rm.get("highest_yield_venue") or "", 32) or None,
+            "highest_yield_instrument": _safe_telemetry_str(raw_rm.get("highest_yield_instrument") or "", 40) or None,
+            "highest_yield_apr_pct": _snum(raw_rm.get("highest_yield_apr_pct"), 4),
+            "net_rate_edge_pct": _snum(raw_rm.get("net_rate_edge_pct"), 4),
+            "rate_edge_min_pct": _snum(raw_rm.get("rate_edge_min_pct"), 2) if raw_rm.get("rate_edge_min_pct") is not None else 4.0,
+            "clears_rate_arb_bar": bool(raw_rm.get("clears_rate_arb_bar", False)),
+            "box_stress_bp": _snum(raw_rm.get("box_stress_bp"), 2),
+            "deribit_box_stress_bp": _snum(raw_rm.get("deribit_box_stress_bp"), 2),
+            "box_stress_regime": _safe_telemetry_str(str(raw_rm.get("box_stress_regime") or "OFFLINE").upper(), 24),
+            "allow_new_borrowing": raw_rm.get("allow_new_borrowing") if isinstance(raw_rm.get("allow_new_borrowing"), bool) else None,
+            "lend_into_spike": raw_rm.get("lend_into_spike") if isinstance(raw_rm.get("lend_into_spike"), bool) else None,
+            "sleeve_leverage_multiplier": _snum(raw_rm.get("sleeve_leverage_multiplier"), 2),
+            "valid_box_count": _safe_int(raw_rm.get("valid_box_count"), 0),
+            "valid_rate_count": _safe_int(raw_rm.get("valid_rate_count"), 0),
+            "rows": rate_rows,
+        },
+        "desks": desks,
+        "summary_counts": {
+            "total_desks": _safe_int(raw_counts.get("total_desks"), len(desks) or 10),
+            "feed_backed_desks": _safe_int(raw_counts.get("feed_backed_desks"), sum(1 for d in desks if d["feed_backed"])),
+            "shadow_paper_desks": _safe_int(raw_counts.get("shadow_paper_desks"), len(desks) or 10),
+            "kill_switch_ready_desks": _safe_int(raw_counts.get("kill_switch_ready_desks"), len(desks) or 10),
+            "alerting_desks": _safe_int(raw_counts.get("alerting_desks"), sum(1 for d in desks if d["status"] in ("WARN", "CRIT", "INVALID"))),
+        },
+    }
+
+
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     """Optional viewer-safe loader for `state/intel_summary.json` (`apex.intel_summary.v1`)."""
     source = "state/intel_summary.json"
@@ -3196,6 +3301,7 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     compound = raw.get("compound_alerts") if isinstance(raw.get("compound_alerts"), list) else []
     alert_count = _safe_int(raw.get("alert_count"), len(compound))
     zero_cap = _sanitize_zero_capital_warroom(raw.get("zero_capital_warroom"))
+    master_desks = _sanitize_master_desks_board(raw.get("master_desks_board"))
     out = {
         "status": status,
         "present": True,
@@ -3212,6 +3318,8 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     }
     if zero_cap is not None:
         out["zero_capital_warroom"] = zero_cap
+    if master_desks is not None:
+        out["master_desks_board"] = master_desks
     return out
 
 

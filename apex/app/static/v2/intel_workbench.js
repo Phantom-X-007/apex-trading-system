@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.8.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.9.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,8 +8,33 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.8.0";
+  const VERSION = "21.9.0";
   const ZERO_CAP_TABS = Object.freeze(["all", "venues", "sleeves"]);
+  const MASTER_DESK_TABS = Object.freeze(["all", "rates", "desks"]);
+  const MASTER_DESK_DEFAULT_RATES = Object.freeze([
+    Object.freeze({ rank: 1, quote_id: "tbill_3m", category: "TRADFI_BENCHMARK", venue: "us_treasury", instrument: "TBILL_3M", tenor: "3m", borrow_apr_pct: null, lend_carry_apr_pct: 4.20, cost_drag_apr_pct: 0, available_liquidity_usd: 50000000, is_offshore: false, highlight: "BENCHMARK" }),
+    Object.freeze({ rank: 2, quote_id: "sofr_on", category: "TRADFI_BENCHMARK", venue: "ny_fed", instrument: "SOFR", tenor: "overnight", borrow_apr_pct: null, lend_carry_apr_pct: 4.30, cost_drag_apr_pct: 0, available_liquidity_usd: 50000000, is_offshore: false, highlight: "BENCHMARK" }),
+    Object.freeze({ rank: 3, quote_id: "spx_box_3m", category: "SPX_BOX", venue: "cboe_spx", instrument: "SPX_BOX_3m", tenor: "3m", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: false, highlight: "CHEAPEST_BORROW" }),
+    Object.freeze({ rank: 4, quote_id: "deribit_btc_usdc_box_3m", category: "DERIBIT_BOX", venue: "deribit", instrument: "BTC_USDC_BOX_3m", tenor: "3m", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: true, highlight: "BOX" }),
+    Object.freeze({ rank: 5, quote_id: "aave_usdc", category: "DEFI_LENDING", venue: "aave_v3", instrument: "USDC", tenor: "overnight", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: false, highlight: "STANDARD" }),
+    Object.freeze({ rank: 6, quote_id: "morpho_usdc", category: "DEFI_LENDING", venue: "morpho", instrument: "USDC", tenor: "overnight", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: false, highlight: "STANDARD" }),
+    Object.freeze({ rank: 7, quote_id: "kamino_usdc", category: "DEFI_LENDING", venue: "kamino", instrument: "USDC", tenor: "overnight", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: false, highlight: "STANDARD" }),
+    Object.freeze({ rank: 8, quote_id: "susde_yield", category: "YIELD_STABLE", venue: "ethena", instrument: "sUSDe", tenor: "overnight", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: false, highlight: "STANDARD" }),
+    Object.freeze({ rank: 9, quote_id: "binance_btc_funding", category: "PERP_CARRY", venue: "binance", instrument: "BTCUSDT-PERP", tenor: "8h", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: false, highlight: "STANDARD" }),
+    Object.freeze({ rank: 10, quote_id: "hl_btc_funding", category: "PERP_CARRY", venue: "hyperliquid", instrument: "BTC-PERP", tenor: "1h", borrow_apr_pct: null, lend_carry_apr_pct: null, cost_drag_apr_pct: null, available_liquidity_usd: null, is_offshore: false, highlight: "HIGHEST_YIELD" }),
+  ]);
+  const MASTER_DESK_DEFAULT_DESKS = Object.freeze([
+    Object.freeze({ desk_id: "trend", name: "Trend", mnemonic: "TREND", modules: "V1 ROC-reset · bayes_band", venues: "Binance perps · HL xyz · MT5 demo", mode: "PAPER_RUNNING", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "regime_detector", feed_backed: false, kill_switch: "READY", headline_metric: "bayes_band running · V1 ROC-reset measured" }),
+    Object.freeze({ desk_id: "carry", name: "Carry", mnemonic: "CARRY", modules: "carry · carry_sameday · carry_glide_late · cross_venue", venues: "HL · Binance · Bybit · OKX", mode: "PAPER_RUNNING", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "funding_basis", feed_backed: false, kill_switch: "READY", headline_metric: "carry_sameday + cross_venue" }),
+    Object.freeze({ desk_id: "fade_shocks", name: "Fade & Shocks", mnemonic: "FADE", modules: "Weekend fade + 133-135 · buy the breakers · cascade-follow", venues: "HL xyz · HL perps", mode: "PAPER_RUNNING", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "liq_squeeze_radar", feed_backed: false, kill_switch: "READY", headline_metric: "Weekend fade ramp + buy-the-breakers measured" }),
+    Object.freeze({ desk_id: "meme", name: "Meme Desk (M1–M10)", mnemonic: "MEME", modules: "Meme Shield (12) · M1–M10 sniper/factory/copy/rot/unlocks", venues: "pump.fun · letsbonk · Base · BSC · HL", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "meme_shield_desk", feed_backed: false, kill_switch: "READY", headline_metric: "12-check Meme Shield · M1-M10 disarmed" }),
+    Object.freeze({ desk_id: "liq_oracle", name: "Liquidation & Oracle (O1–O4)", mnemonic: "LIQ", modules: "O1 liquidator · O2 HL cascade · O3 oracle-lag · O4 radar", venues: "Kamino · MarginFi · Drift · Aave · Morpho · HL", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "liq_oracle_desk", feed_backed: false, kill_switch: "READY", headline_metric: "O2 HL cascade map + O4 Mango/JELLY radar" }),
+    Object.freeze({ desk_id: "rate", name: "Rate Desk (R1–R3)", mnemonic: "RATES", modules: "R1 USD Rate Map · R2 Rate Arb & Stress Gate · R3 Financing", venues: "IBKR SPX Box · Deribit Box · Aave/Morpho/Kamino · Perps", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "usd_rate_map", feed_backed: false, kill_switch: "READY", headline_metric: "R1 SPX/Deribit box vs DeFi/perp carry map" }),
+    Object.freeze({ desk_id: "ground_truth", name: "Ground-Truth (G1–G3)", mnemonic: "GROUND", modules: "G1/G3 AI Thermal & Grid · G2 On-Chain Thermal Camera", venues: "HL xyz · MT5 demo · Crypto perps", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "ground_truth_desk", feed_backed: false, kill_switch: "READY", headline_metric: "G1/G3 AI thermal + G2 5-stream on-chain camera" }),
+    Object.freeze({ desk_id: "session", name: "Session Desk (S1–S3)", mnemonic: "SESSIONS", modules: "S1 HL xyz overnight · S2 tug-of-war · S3 sessions + hour_season", venues: "HL xyz · Crypto perps · MT5 demo", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "ground_truth_desk", feed_backed: false, kill_switch: "READY", headline_metric: "S1 HL xyz overnight · S2 tug-of-war · S3 sessions" }),
+    Object.freeze({ desk_id: "prediction_weather", name: "Prediction & Weather (I2)", mnemonic: "WEATHER", modules: "I2 Weather Ensemble Pricer (NOAA/ECMWF) · Pred Arb", venues: "Polymarket · Kalshi", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "weather_markets", feed_backed: false, kill_switch: "READY", headline_metric: "I2 NOAA GFS/NBM + ECMWF vs Polymarket/Kalshi" }),
+    Object.freeze({ desk_id: "flow_detective", name: "Flow & Detective (H1–H16)", mnemonic: "FLOW", modules: "TWAP-follow · Depeg redemption · Detective H1–H16", venues: "Hyperliquid · Stablecoins · Multi-Venue", mode: "PAPER_SHADOW", status: "STAGED", posture: "SHADOW_STANDBY", feed_source: "onchain_flow", feed_backed: false, kill_switch: "READY", headline_metric: "TWAP-follow · depeg redemption · Detective H1-H16" }),
+  ]);
   const ZERO_CAP_DEFAULT_VENUES = Object.freeze([
     Object.freeze({ venue_id: "hyperevm", name: "HyperEVM", chain_id: "999", daily_ev_range_usd: "$130-$262", observed_daily_ev_usd: null, contract_status: "MEV Kit v2.4 (Disarmed)", svr_status: "RedStone Atom / No SVR", capital_required_usd: "0", role: "Track 1 Primary", status: "STAGED", feed_backed: false }),
     Object.freeze({ venue_id: "avalanche", name: "Avalanche", chain_id: "43114", daily_ev_range_usd: "$80-$163", observed_daily_ev_usd: null, contract_status: "Drop-In v2.4 Ready", svr_status: "No SVR (PGA + Aave V3)", capital_required_usd: "0", role: "Wave 2 Expansion", status: "STAGED", feed_backed: false }),
@@ -184,7 +209,12 @@
       s === "TRENDING_CALM" || s === "MEAN_REVERTING_RANGE" || s === "BENIGN" || s === "SAFE" ||
       s === "PRIMARY" || s === "FORTRESS" || s === "RESILIENT" || s === "AAA" || s === "AA" || s === "A" ||
       s === "GO" || s === "READY" || s === "PASS" || s === "PASSED" || s === "ALL_GREEN" || s === "GREEN" ||
-      s === "READY_PREVIEW" || s === "FUNDED_ACTIVE" || s === "DEPLOY_NOW" || s === "RUNNING"
+      s === "READY_PREVIEW" || s === "FUNDED_ACTIVE" || s === "DEPLOY_NOW" || s === "RUNNING" ||
+      s === "NORMAL" || s === "RATE_ARB_READY" || s === "RATE_MAP_LIVE" || s === "SHADOW_ACTIVE" ||
+      s === "PAPER_RUNNING" || s === "CASCADE_MAGNET_ACTIVE" || s === "THERMAL_SIGNALS_ACTIVE" ||
+      s === "ENSEMBLE_PRICING_ACTIVE" || s === "FLOW_ACTIVE" || s === "CARRY_ACTIVE" || s === "FADE_READY" ||
+      s === "CHEAPEST_BORROW" || s === "HIGHEST_YIELD" || s === "G1_S1_OVERNIGHT_READY" ||
+      s === "SESSION_SHADOW_READY" || s === "PRED_ARB_ACTIVE" || s === "RADAR_WATCHING" || s === "MONITORING"
     ) return "ok";
     if (
       s === "WARN" || s === "AMBER" || s === "NEUTRAL_GAMMA" || s === "CROWDED_SHORT" || s === "CROWDED_LONG" ||
@@ -192,7 +222,9 @@
       s === "VOL_EXPANSION" || s === "ELEVATED_FLOW" || s === "WATCH" || s === "REDUCE_CAPS" ||
       s === "DEGRADED" || s === "CONCENTRATED" || s === "BBB" || s === "BB" || s === "B" ||
       s === "WATCH_PIN_RISK" || s === "HOLD" || s === "CONDITIONAL" || s === "PENDING" || s === "NEEDS_OWNER" ||
-      s === "GUARDED_PREVIEW" || s === "FUNDED_PASSIVE" || s === "NEXT_WAVE" || s === "WATCHDOG" || s === "PARTIAL_CHAIN_HALT"
+      s === "GUARDED_PREVIEW" || s === "FUNDED_PASSIVE" || s === "NEXT_WAVE" || s === "WATCHDOG" || s === "PARTIAL_CHAIN_HALT" ||
+      s === "ELEVATED" || s === "STRESS" || s === "BOX_STRESS_DELEVERAGE" || s === "LOSS_STREAK_WARN" ||
+      s === "BORROW_LOCKED" || s === "CASCADE_VETO_ACTIVE" || s === "REGIME_GATED" || s === "OFFSHORE"
     ) return "warn";
     if (
       s === "CRIT" || s === "BAD" || s === "NEGATIVE_GAMMA_ACCEL" || s === "HOLD_BREAKS_OPEN" ||
@@ -203,9 +235,15 @@
       s === "EMERGENCY_DELEVERAGE" || s === "CIRCUIT_OPEN" || s === "REDUCE_ONLY" ||
       s === "CRITICAL_EXPOSURE" || s === "CCC" || s === "DEFAULT_WATCH" || s === "HIGH_PIN_RISK" ||
       s === "NO_GO" || s === "BLOCK" || s === "BLOCKED" || s === "FAIL" || s === "FAILED" || s === "ABORT" ||
-      s === "INVALID" || s === "INVALID_FEEDS" || s === "HALT_PORTFOLIO_24H_CAP" || s === "AVOID_SATURATED"
+      s === "INVALID" || s === "INVALID_FEEDS" || s === "HALT_PORTFOLIO_24H_CAP" || s === "AVOID_SATURATED" ||
+      s === "CRISIS" || s === "UNKNOWN_FAIL_CLOSED" || s === "BOX_STRESS_CRISIS" || s === "KILL_SWITCH_TRIPPED" ||
+      s === "TRIPPED" || s === "O4_SELF_DEFENCE_NO_HOLD" || s === "SELF_DEFENCE_LOCK" ||
+      s === "CEX_BANK_RUN_ALERT" || s === "CEX_DEFENCE_ACTIVE" || s === "SURVEILLANCE_ALERT"
     ) return "bad";
-    if (s === "INFO" || s === "STAGED" || s === "OFFLINE_NO_FEEDS" || s === "WATCHLIST") return "info";
+    if (
+      s === "INFO" || s === "STAGED" || s === "OFFLINE_NO_FEEDS" || s === "WATCHLIST" ||
+      s === "SHADOW_STANDBY" || s === "PAPER_SHADOW" || s === "OFFLINE" || s === "BENCHMARK" || s === "BOX"
+    ) return "info";
     return "";
   }
 
@@ -1784,6 +1822,224 @@
     );
   }
 
+  function resolveMasterDesksPayload(srcObj) {
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const iw = data.intel_workbench && typeof data.intel_workbench === "object" ? data.intel_workbench : {};
+    if (data.master_desks_board && typeof data.master_desks_board === "object") return data.master_desks_board;
+    if (iw.intel_summary && typeof iw.intel_summary === "object" && iw.intel_summary.master_desks_board && typeof iw.intel_summary.master_desks_board === "object") {
+      return iw.intel_summary.master_desks_board;
+    }
+    if (iw.master_desks_board && typeof iw.master_desks_board === "object") return iw.master_desks_board;
+    return null;
+  }
+
+  function fmtRateApr(v, signed) {
+    const n = parseFiniteNum(v);
+    return n === null ? "–" : fmtPct(n, 2, !!signed);
+  }
+
+  function renderMasterDesksBoardHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const rawTab = String(options.mdTab || "all").trim().toLowerCase();
+    const activeTab = MASTER_DESK_TABS.indexOf(rawTab) >= 0 ? rawTab : "all";
+    const md = resolveMasterDesksPayload(srcObj);
+    const activeFeeds = md && isNum(md.active_feeds_count) ? md.active_feeds_count : 0;
+    const totalFeeds = md && isNum(md.total_feeds_count) && md.total_feeds_count > 0 ? md.total_feeds_count : 5;
+    const hasLiveFeeds = activeFeeds > 0;
+    const rm = md && md.usd_rate_map && typeof md.usd_rate_map === "object" ? md.usd_rate_map : {};
+    const rateBacked = !!rm.feed_backed;
+    const rateRows = Array.isArray(rm.rows) && rm.rows.length ? rm.rows : MASTER_DESK_DEFAULT_RATES;
+    const desks = md && Array.isArray(md.desks) && md.desks.length ? md.desks : MASTER_DESK_DEFAULT_DESKS;
+    const counts = md && md.summary_counts && typeof md.summary_counts === "object" ? md.summary_counts : {};
+
+    const boardStatusLabel = hasLiveFeeds ? (md.invalid_feeds_count > 0 ? "DEGRADED FEEDS" : "LIVE SHADOW FEEDS") : "OFFLINE FALLBACK";
+    const boardStatusTone = hasLiveFeeds ? (md.invalid_feeds_count > 0 ? "warn" : "ok") : "info";
+    const feedBackedDesks = isNum(counts.feed_backed_desks) ? counts.feed_backed_desks : desks.filter(function (d) { return d && d.feed_backed; }).length;
+    const killReadyDesks = isNum(counts.kill_switch_ready_desks) ? counts.kill_switch_ready_desks : desks.length;
+
+    const tabDefs = [
+      { id: "all", label: "Full Command Board" },
+      { id: "rates", label: "R1 USD Rate Map (" + String(rateRows.length) + ")" },
+      { id: "desks", label: "10-Desk Matrix (" + String(desks.length) + ")" },
+    ];
+    const tabBtns = tabDefs.map(function (t) {
+      const on = activeTab === t.id;
+      return (
+        '<button type="button" class="md-tab-btn' +
+        (on ? " on" : "") +
+        '" data-md-tab="' +
+        esc(t.id) +
+        '" aria-pressed="' +
+        (on ? "true" : "false") +
+        '">' +
+        esc(t.label) +
+        "</button>"
+      );
+    }).join("");
+
+    const cheapVenue = rm.cheapest_borrow_venue ? String(rm.cheapest_borrow_venue) : "cboe_spx";
+    const cheapInst = rm.cheapest_borrow_instrument ? String(rm.cheapest_borrow_instrument) : "SPX_BOX_3m";
+    const cheapAprTxt = rateBacked ? fmtRateApr(rm.cheapest_borrow_apr_pct, false) : "Offline";
+    const highVenue = rm.highest_yield_venue ? String(rm.highest_yield_venue) : "hyperliquid";
+    const highInst = rm.highest_yield_instrument ? String(rm.highest_yield_instrument) : "BTC-PERP";
+    const highAprTxt = rateBacked ? fmtRateApr(rm.highest_yield_apr_pct, false) : "Offline";
+    const netEdgeN = parseFiniteNum(rm.net_rate_edge_pct);
+    const netEdgeTxt = rateBacked && netEdgeN !== null ? fmtPct(netEdgeN, 2, true) + "/yr" : "Awaiting R1 feed";
+    const edgeMinN = parseFiniteNum(rm.rate_edge_min_pct);
+    const edgeMinTxt = edgeMinN !== null ? edgeMinN.toFixed(0) + "%" : "4%";
+    const arbStateTxt = !rateBacked
+      ? "Run refresh_all_intel.py --sample"
+      : rm.allow_new_borrowing === false
+        ? "BLOCKED BY BOX STRESS"
+        : rm.clears_rate_arb_bar
+          ? "CLEARS " + edgeMinTxt + " R2 HURDLE"
+          : "BELOW " + edgeMinTxt + " R2 HURDLE";
+    const arbCls = !rateBacked ? "soft" : (rm.allow_new_borrowing === false ? "down" : (rm.clears_rate_arb_bar ? "up" : "warn-t"));
+    const boxRegime = String(rm.box_stress_regime || (rateBacked ? "NORMAL" : "OFFLINE")).toUpperCase();
+    const boxBpN = parseFiniteNum(rm.box_stress_bp);
+    const deribitBpN = parseFiniteNum(rm.deribit_box_stress_bp);
+    const multN = parseFiniteNum(rm.sleeve_leverage_multiplier);
+    const boxStressTxt = rateBacked && boxBpN !== null
+      ? fmtBp(boxBpN, 1) + " · " + boxRegime
+      : "Standby · " + boxRegime;
+    const boxStressSub = rateBacked
+      ? "Deribit " + (deribitBpN !== null ? fmtBp(deribitBpN, 0) : "–") + " · Mult " + (multN !== null ? multN.toFixed(2) + "×" : "1.00×")
+      : "SPX box vs 3m T-Bill stress gate";
+
+    const rateRowsHtml = rateRows.map(function (r, idx) {
+      const row = r && typeof r === "object" ? r : {};
+      const rankNum = isNum(row.rank) ? row.rank : (idx + 1);
+      const hl = String(row.highlight || "STANDARD").toUpperCase();
+      const borN = parseFiniteNum(row.borrow_apr_pct);
+      const lendN = parseFiniteNum(row.lend_carry_apr_pct);
+      const dragN = parseFiniteNum(row.cost_drag_apr_pct);
+      const liqN = parseFiniteNum(row.available_liquidity_usd);
+      const tagText = hl === "CHEAPEST_BORROW"
+        ? "CHEAPEST MONEY"
+        : hl === "HIGHEST_YIELD"
+          ? "MOST EXPENSIVE"
+          : hl === "BENCHMARK"
+            ? "BENCHMARK"
+            : row.is_offshore
+              ? "OFFSHORE"
+              : (hl === "BOX" ? "EURO BOX" : "STANDARD");
+      const tagTone = hl === "CHEAPEST_BORROW" || hl === "HIGHEST_YIELD"
+        ? "ok"
+        : row.is_offshore
+          ? "warn"
+          : (hl === "BENCHMARK" || hl === "BOX" ? "info" : "");
+      return (
+        '<tr data-md-rate-row="' + esc(row.quote_id || String(rankNum)) + '">' +
+        '<td class="mono small muted">' + esc(String(rankNum)) + "</td>" +
+        '<td><div class="zc-venue-name"><b>' + esc(row.venue || "–") + '</b><span class="zc-venue-role">' + esc((row.instrument || "–") + (row.tenor ? " · " + row.tenor : "")) + "</span></div></td>" +
+        '<td class="mono small">' + esc(String(row.category || "–").replace(/_/g, " ")) + "</td>" +
+        '<td class="n ' + (hl === "CHEAPEST_BORROW" ? "up" : "soft") + '">' + esc(borN !== null ? fmtPct(borN, 2, false) : "–") + "</td>" +
+        '<td class="n ' + (hl === "HIGHEST_YIELD" ? "up" : (lendN !== null && lendN < 0 ? "down" : "soft")) + '">' + esc(lendN !== null ? fmtPct(lendN, 2, false) : "–") + "</td>" +
+        '<td class="n muted">' + esc(dragN !== null ? fmtPct(dragN, 2, false) : "–") + "</td>" +
+        '<td class="n">' + esc(liqN !== null ? fmtCompactUsd(liqN, false) : "–") + "</td>" +
+        "<td>" + pill(tagText, tagTone) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const rateMapHtml = (activeTab === "all" || activeTab === "rates")
+      ? '<div class="md-rate-wrap" data-md-rate-map="1" tabindex="-1">' +
+        '<div class="zc-subhead">' +
+        '<b>Live R1 USD Rate Map — Cheapest Money vs Most Expensive Money</b>' +
+        '<span class="small muted">' + esc(rateBacked ? "European boxes only · 4-leg executable net rates · " + String(rm.valid_box_count || 0) + " boxes / " + String(rm.valid_rate_count || 0) + " quotes" : "Reference R1 rate ladder · awaiting usd_rate_map.json") + "</span>" +
+        "</div>" +
+        '<div class="md-rate-kpis" data-md-rate-kpis="1">' +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Cheapest Money (Borrow)</span>' +
+        '<span class="md-kpi-val num up">' + esc(cheapAprTxt) + "</span>" +
+        '<span class="small muted">' + esc(cheapVenue + " · " + cheapInst) + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Most Expensive (Yield / Carry)</span>' +
+        '<span class="md-kpi-val num up">' + esc(highAprTxt) + "</span>" +
+        '<span class="small muted">' + esc(highVenue + " · " + highInst) + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Net Rate Edge (R2 Spread)</span>' +
+        '<span class="md-kpi-val num ' + esc(arbCls) + '">' + esc(netEdgeTxt) + "</span>" +
+        '<span class="small muted">' + esc(arbStateTxt) + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Box Stress Gate (SPX vs T-Bill)</span>' +
+        '<span class="md-kpi-val num ' + esc(statusTone(boxRegime) === "bad" ? "down" : statusTone(boxRegime) === "warn" ? "warn-t" : "up") + '">' + esc(boxStressTxt) + "</span>" +
+        '<span class="small muted">' + esc(boxStressSub) + "</span>" +
+        "</div>" +
+        "</div>" +
+        '<div class="tw" data-md-rate-table="1" tabindex="-1"><table class="iw-table zc-table md-table"><thead><tr>' +
+        '<th>#</th><th>Venue / Instrument</th><th>Category</th><th class="n">Borrow APR</th><th class="n">Lend / Carry APR</th><th class="n">Cost Drag</th><th class="n">Liquidity</th><th>Role</th>' +
+        "</tr></thead><tbody>" +
+        rateRowsHtml +
+        "</tbody></table></div>" +
+        "</div>"
+      : "";
+
+    const deskCardsHtml = desks.map(function (d) {
+      const desk = d && typeof d === "object" ? d : {};
+      const st = String(desk.status || "STAGED").toUpperCase();
+      const ks = String(desk.kill_switch || "READY").toUpperCase();
+      const posture = String(desk.posture || "SHADOW_STANDBY").toUpperCase();
+      const mode = String(desk.mode || "PAPER_SHADOW").toUpperCase();
+      return (
+        '<article class="md-desk-card" data-md-desk="' + esc(desk.desk_id || "") + '" tabindex="-1">' +
+        '<div class="md-desk-head">' +
+        '<div class="iw-title-wrap"><span class="iw-mnemonic">' + esc(desk.mnemonic || "DESK") + "</span><h4>" + esc(desk.name || "Desk") + "</h4></div>" +
+        '<div class="md-desk-pills">' +
+        pill(st, statusTone(st)) +
+        pill("KS " + ks, statusTone(ks)) +
+        "</div>" +
+        "</div>" +
+        '<div class="iw-badge-row">' +
+        pill(mode.replace(/_/g, " "), statusTone(mode) || "info") +
+        pill(posture.replace(/_/g, " "), statusTone(posture)) +
+        "</div>" +
+        '<div class="md-desk-meta">' +
+        '<div class="md-desk-line"><span class="iw-k">Modules</span><span class="small soft">' + esc(desk.modules || "–") + "</span></div>" +
+        '<div class="md-desk-line"><span class="iw-k">Venues</span><span class="small muted">' + esc(desk.venues || "–") + "</span></div>" +
+        '<div class="md-desk-line"><span class="iw-k">Telemetry</span><span class="small mono">' + esc(desk.headline_metric || "Standby") + "</span></div>" +
+        "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    const desksMatrixHtml = (activeTab === "all" || activeTab === "desks")
+      ? '<div class="md-desks-wrap" data-md-desk-matrix="1" tabindex="-1">' +
+        '<div class="zc-subhead">' +
+        '<b>10-Desk Master Strategy Status Matrix (Section 9)</b>' +
+        '<span class="small muted">' + esc(String(feedBackedDesks) + "/" + String(desks.length) + " feed-backed · " + String(killReadyDesks) + "/" + String(desks.length) + " kill-switches ready · PAPER_SHADOW_ONLY") + "</span>" +
+        "</div>" +
+        '<div class="md-desks-grid">' +
+        deskCardsHtml +
+        "</div>" +
+        "</div>"
+      : "";
+
+    return (
+      '<section class="md-board" data-master-desks-board="1" data-md-active-tab="' + esc(activeTab) + '" tabindex="-1">' +
+      '<div class="md-head">' +
+      '<div class="zc-head-l">' +
+      '<div class="iw-eyebrow">WAVE 23-E · APEX MASTER STRATEGY COMMAND BOARD · 10 DESKS + R1 USD RATE MAP</div>' +
+      '<div class="zc-title-row"><h3>10-Desk Master Strategy Board &amp; Live R1 USD Rate Map</h3>' +
+      pill(boardStatusLabel, boardStatusTone) +
+      pill(String(activeFeeds) + "/" + String(totalFeeds) + " FEEDS", hasLiveFeeds ? "ok" : "") +
+      pill(String(desks.length) + " DESKS", "info") +
+      pill("BOX " + boxRegime, statusTone(boxRegime) || "info") +
+      "</div>" +
+      "</div>" +
+      '<div class="md-tabs" role="group" aria-label="Master Strategy board views">' +
+      tabBtns +
+      "</div>" +
+      "</div>" +
+      rateMapHtml +
+      desksMatrixHtml +
+      "</section>"
+    );
+  }
+
   function renderWorkbenchHtml(srcObj, opts) {
     const data = srcObj && typeof srcObj === "object" ? srcObj : {};
     const options = opts && typeof opts === "object" ? opts : {};
@@ -1861,6 +2117,7 @@
           "</div>"
         : "";
 
+    const masterDesksHtml = renderMasterDesksBoardHtml(data, { mdTab: options.mdTab, hideBalance: hideBalance });
     const zeroCapHtml = renderZeroCapWarRoomHtml(data, { zcTab: options.zcTab, hideBalance: hideBalance });
 
     const cardsHtml = activeLayout.cards
@@ -1880,7 +2137,7 @@
       '">' +
       '<div class="iw-header">' +
       '<div class="iw-header-l">' +
-      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 23-VERTICAL + ZERO-CAP WAR-ROOM</div>' +
+      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 10-DESK BOARD + R1 RATE MAP + 23-VERTICALS</div>' +
       '<h2>Institutional Multi-Vertical Intelligence Workbench <span class="aside">' +
       pill(overall, statusTone(overall)) +
       pill(String(presentCount) + "/" + String(totalVerticals) + " LIVE", presentCount === totalVerticals ? "ok" : presentCount > 0 ? "info" : "") +
@@ -1897,12 +2154,13 @@
       tuesdayBanner +
       layoutBar +
       summaryBar +
+      masterDesksHtml +
       zeroCapHtml +
       '<div class="iw-grid">' +
       cardsHtml +
       "</div>" +
       screenerHtml +
-      '<span class="src">Read-only 23-vertical + Wave 12-16 zero-capital snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
+      '<span class="src">Read-only 10-Desk Master Strategy + R1 Rate Map + 23-vertical + Wave 12-16 zero-capital snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
       "</section></div>"
     );
   }
@@ -1916,10 +2174,14 @@
     DESK_LAYOUTS: DESK_LAYOUTS,
     ZERO_CAP_TABS: ZERO_CAP_TABS,
     ZERO_CAP_DEFAULT_VENUES: ZERO_CAP_DEFAULT_VENUES,
+    MASTER_DESK_TABS: MASTER_DESK_TABS,
+    MASTER_DESK_DEFAULT_RATES: MASTER_DESK_DEFAULT_RATES,
+    MASTER_DESK_DEFAULT_DESKS: MASTER_DESK_DEFAULT_DESKS,
     resolveDeskLayout: resolveDeskLayout,
     esc: esc,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
+    renderMasterDesksBoardHtml: renderMasterDesksBoardHtml,
     renderZeroCapWarRoomHtml: renderZeroCapWarRoomHtml,
     renderWorkbenchHtml: renderWorkbenchHtml,
   });
