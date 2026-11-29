@@ -63,6 +63,19 @@ import {
   DEFAULT_SCAN_CONFIG,
   scanDislocations,
 } from "./dislocation_scanner.mjs";
+import {
+  DeterministicFailureCache,
+  ExactHopQuoteCache,
+  RouteDependencyIndex,
+  RoutePriorityQueue,
+  canonicalDependencyContentDigest,
+  computeMonotonicLatencyBreakdown,
+  feeAdjustedCyclePrescreen,
+  hasRelevantDependencyUpdate,
+  newBeamSearchStats,
+  readMonotonicNs,
+  searchLiquidityAwareRoute,
+} from "../deploy/multichain_route_cache_engine.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLL_MS = 1_000;
@@ -606,6 +619,384 @@ export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAler
     `cycle ${cycle} block=${head.number} status=${scan.status} subcalls=${snapshot.totalSubcalls} track1_actionable=${scan.summary.track1Actionable} immediate_lag=${scan.summary.track1ImmediateLeadLag} basis_alerts=${scan.summary.track2BasisAlerts} funding_alerts=${scan.summary.track2FundingAlerts}`,
   );
   return doc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 27 PR 8: HyperCore <-> HyperEVM Block-Versioned Quote Accelerator & Monotonic Latency Separator
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * Creates a strictly disarmed (`HYPERCORE_ARB_LIVE_ARMED=0`) HyperCore <-> HyperEVM quote
+ * accelerator combining:
+ *   - Block/content-versioned `ExactHopQuoteCache` (block-only refreshes preserve hits;
+ *     content hash changes invalidate immediately)
+ *   - Selective pool invalidation via `RouteDependencyIndex`
+ *   - Fairness-rotating `RoutePriorityQueue` + `DeterministicFailureCache`
+ *   - `process.hrtime.bigint()` monotonic latest-event latency separation (wall-clock provider
+ *     timestamps are quarantined as `uncalibratedProviderDelivery`, never mixed into local clocks)
+ */
+export function createHyperCoreQuoteAccelerator({
+  env = process.env,
+  maxQuoteEntries = 50_000,
+  maxFailureEntries = 50_000,
+  maxLatencySamples = 2_048,
+  clockNs = readMonotonicNs,
+} = {}) {
+  assertDisarmed(env);
+
+  const quoteCache = new ExactHopQuoteCache({ maxEntries: maxQuoteEntries });
+  const failureCache = new DeterministicFailureCache({ maxEntries: maxFailureEntries });
+  const depIndex = new RouteDependencyIndex();
+  const priorityQueue = new RoutePriorityQueue();
+  const poolSnapshots = new Map(); // poolId -> { poolId, contentHash, dep, blockNumber, lastRefreshedBlock, insertedMonoNs, data }
+  const routeDeps = new Map(); // routeId -> Set<poolId>
+  const latencyLog = [];
+  let currentBlockNumber = null;
+  let latestLocalEventNs = null;
+
+  function recordLatency(breakdown) {
+    latencyLog.push(breakdown);
+    if (latencyLog.length > maxLatencySamples) {
+      latencyLog.splice(0, latencyLog.length - maxLatencySamples);
+    }
+  }
+
+  function resolveSnapshotDeps(dependencies, poolIds, fallbackHopId) {
+    if (Array.isArray(dependencies) && dependencies.length > 0) return dependencies;
+    const ids = Array.isArray(poolIds) && poolIds.length > 0 ? poolIds : [fallbackHopId];
+    const resolved = [];
+    for (const id of ids) {
+      const snap = poolSnapshots.get(id);
+      if (!snap) {
+        throw new SafetyError("POOL_SNAPSHOT_MISSING", `no block snapshot registered for pool ${String(id)}`);
+      }
+      resolved.push(snap.dep);
+    }
+    return resolved;
+  }
+
+  function latestSnapshotStampFor(deps, fallbackNs) {
+    let newest = null;
+    for (const d of deps) {
+      const id = d?.address ?? d?.poolId ?? d?.id;
+      const snap = id ? poolSnapshots.get(id) : null;
+      if (snap && (newest === null || snap.insertedMonoNs > newest)) {
+        newest = snap.insertedMonoNs;
+      }
+    }
+    return newest ?? fallbackNs;
+  }
+
+  function registerRoute(routeId, dependencies, priorityMeta = {}) {
+    depIndex.register(routeId, dependencies);
+    const deps = depIndex.dependenciesOf(routeId);
+    routeDeps.set(routeId, deps);
+    priorityQueue.set({
+      id: routeId,
+      hydration: priorityMeta.hydration ?? 1,
+      executable: priorityMeta.executable !== false,
+      lastServed: priorityMeta.lastServed ?? 0,
+      liquidity: priorityMeta.liquidity ?? 0n,
+      effectiveSpot: priorityMeta.effectiveSpot ?? priorityMeta.spot ?? 0,
+      receivedAt: priorityMeta.receivedAt ?? 0,
+    });
+    return deps;
+  }
+
+  function unregisterRoute(routeId) {
+    depIndex.unregister(routeId);
+    routeDeps.delete(routeId);
+    priorityQueue.delete(routeId);
+    failureCache.forget(routeId);
+  }
+
+  function ingestBlockUpdate({
+    blockNumber,
+    poolUpdates = [],
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const eventMonoNs = clockNs();
+    if (typeof eventMonoNs !== "bigint" || eventMonoNs < 0n) {
+      throw new SafetyError("INVALID_CLOCK", "clockNs() must return a non-negative BigInt");
+    }
+    const contentChangedPools = [];
+    let blockOnlyRefreshes = 0;
+
+    for (const u of poolUpdates) {
+      if (!u || typeof u !== "object") continue;
+      const pid = u.poolId ?? u.id ?? u.address;
+      if (typeof pid !== "string" || pid.length === 0) {
+        throw new SafetyError("INVALID_POOL_UPDATE", "pool update requires poolId / address");
+      }
+      const prev = poolSnapshots.get(pid);
+      const dep = {
+        address: pid,
+        dataSha256: u.dataSha256,
+        contentHash: u.contentHash ?? u.stateHash ?? u.digest,
+        owner: u.owner ?? u.dex ?? prev?.dep?.owner ?? "hyperevm",
+        missing: u.missing === true,
+      };
+      const contentHash = canonicalDependencyContentDigest([dep]);
+      if (prev && prev.contentHash === contentHash) {
+        // Block-only refresh with identical pool state bytes: keep cache hits intact!
+        prev.lastRefreshedBlock = blockNumber;
+        blockOnlyRefreshes += 1;
+      } else {
+        contentChangedPools.push(pid);
+        poolSnapshots.set(pid, {
+          poolId: pid,
+          contentHash,
+          dep,
+          blockNumber,
+          lastRefreshedBlock: blockNumber,
+          insertedMonoNs: eventMonoNs,
+          data: u.data ?? null,
+        });
+      }
+    }
+
+    currentBlockNumber = blockNumber;
+    latestLocalEventNs = eventMonoNs;
+
+    const affected = depIndex.routesAffectedBy(contentChangedPools);
+    const affectedRoutes = [...affected].filter((rid) =>
+      hasRelevantDependencyUpdate(routeDeps.get(rid) ?? [], contentChangedPools),
+    ).sort();
+
+    return {
+      blockNumber,
+      eventMonoNs,
+      totalUpdates: poolUpdates.length,
+      contentChangedPools,
+      blockOnlyRefreshes,
+      affectedRoutes,
+      unaffectedRoutesCount: routeDeps.size - affectedRoutes.length,
+      providerCreatedAtWallMs,
+      localReceiptWallMs,
+    };
+  }
+
+  function quoteHop({
+    hopId,
+    direction,
+    amountIn,
+    dependencies = null,
+    poolIds = null,
+    freshnessState = "fresh",
+    compute,
+    eventMonoNs = null,
+    snapshotInsertedNs = null,
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  }) {
+    const resolvedDeps = resolveSnapshotDeps(dependencies, poolIds, hopId);
+    const calcStartNs = clockNs();
+    const res = quoteCache.getOrCompute(
+      { hopId, direction, amountIn, dependencies: resolvedDeps, freshnessState },
+      compute,
+    );
+    const calcEndNs = clockNs();
+    const decisionNs = clockNs();
+
+    const effectiveEventNs = eventMonoNs !== null ? eventMonoNs : (latestLocalEventNs ?? calcStartNs);
+    const effectiveSnapNs = snapshotInsertedNs !== null ? snapshotInsertedNs : latestSnapshotStampFor(resolvedDeps, effectiveEventNs);
+
+    const latency = computeMonotonicLatencyBreakdown({
+      latestLocalEventNs: effectiveEventNs,
+      calcStartNs,
+      calcEndNs,
+      decisionNs,
+      snapshotInsertedNs: effectiveSnapNs,
+      providerCreatedAtWallMs,
+      localReceiptWallMs,
+    });
+    recordLatency(latency);
+
+    return {
+      hit: res.hit,
+      value: res.value,
+      key: res.key,
+      blockNumber: currentBlockNumber,
+      latency,
+    };
+  }
+
+  function searchRoute({
+    routeId = "hypercore-beam-route",
+    optionsByHop,
+    inputAmount,
+    quoteHopFn,
+    beamWidth = 4,
+    slippageBps = 2n,
+    freshnessState = "fresh",
+    eventMonoNs = null,
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  }) {
+    const calcStartNs = clockNs();
+    const allDeps = [];
+    for (const leg of optionsByHop ?? []) {
+      for (const hop of leg ?? []) {
+        const pid = hop?.poolId ?? hop?.pool?.id ?? hop?.id;
+        const deps = resolveSnapshotDeps(hop?.dependencies, hop?.poolIds, pid);
+        allDeps.push(...deps);
+      }
+    }
+    const routeDigest = canonicalDependencyContentDigest(allDeps);
+    if (failureCache.shouldSkip(routeId, routeDigest)) {
+      const calcEndNs = clockNs();
+      const decisionNs = clockNs();
+      const baseEventNs = eventMonoNs ?? latestLocalEventNs ?? calcStartNs;
+      const latency = computeMonotonicLatencyBreakdown({
+        latestLocalEventNs: baseEventNs <= calcStartNs ? baseEventNs : calcStartNs,
+        calcStartNs,
+        calcEndNs,
+        decisionNs,
+        snapshotInsertedNs: latestSnapshotStampFor(allDeps, baseEventNs <= calcStartNs ? baseEventNs : calcStartNs),
+        providerCreatedAtWallMs,
+        localReceiptWallMs,
+      });
+      recordLatency(latency);
+      return {
+        dryRunOnly: true,
+        liveArmed: false,
+        broadcastCapable: BROADCAST_CAPABLE,
+        routeId,
+        blockNumber: currentBlockNumber,
+        skippedByFailureCache: true,
+        prescreen: null,
+        route: null,
+        quoteHits: 0,
+        quoteMisses: 0,
+        latency,
+        cacheStats: quoteCache.stats(),
+      };
+    }
+
+    let prescreen = null;
+    if (Array.isArray(optionsByHop) && optionsByHop.length >= 2 && optionsByHop.length <= 4 &&
+        optionsByHop.every((leg) => Array.isArray(leg) && leg.length === 1 && (leg[0]?.spotPriceWad ?? leg[0]?.priceWad) !== undefined)) {
+      prescreen = feeAdjustedCyclePrescreen(optionsByHop.map((leg) => leg[0]), {
+        minHops: 2,
+        maxHops: 4,
+        flashFeeBps: 0n,
+        requireDistinctPools: true,
+        requireClosedCycle: true,
+      });
+      if (!prescreen.passed) {
+        failureCache.record(routeId, routeDigest, { reason: prescreen.reason });
+        const calcEndNs = clockNs();
+        const decisionNs = clockNs();
+        const baseEventNs = eventMonoNs ?? latestLocalEventNs ?? calcStartNs;
+        const latency = computeMonotonicLatencyBreakdown({
+          latestLocalEventNs: baseEventNs <= calcStartNs ? baseEventNs : calcStartNs,
+          calcStartNs,
+          calcEndNs,
+          decisionNs,
+          snapshotInsertedNs: latestSnapshotStampFor(allDeps, baseEventNs <= calcStartNs ? baseEventNs : calcStartNs),
+          providerCreatedAtWallMs,
+          localReceiptWallMs,
+        });
+        recordLatency(latency);
+        return {
+          dryRunOnly: true,
+          liveArmed: false,
+          broadcastCapable: BROADCAST_CAPABLE,
+          routeId,
+          blockNumber: currentBlockNumber,
+          skippedByFailureCache: false,
+          prescreen,
+          route: null,
+          quoteHits: 0,
+          quoteMisses: 0,
+          latency,
+          cacheStats: quoteCache.stats(),
+        };
+      }
+    }
+
+    const beamStats = newBeamSearchStats();
+    let quoteHits = 0;
+    let quoteMisses = 0;
+    const route = searchLiquidityAwareRoute(
+      optionsByHop,
+      inputAmount,
+      (hop, amt) => {
+        const pid = hop?.poolId ?? hop?.pool?.id ?? hop?.id;
+        const deps = resolveSnapshotDeps(hop?.dependencies, hop?.poolIds, pid);
+        const dir = hop.direction || `${hop.tokenIn ?? hop.from ?? "IN"}->${hop.tokenOut ?? hop.to ?? "OUT"}`;
+        const entry = quoteCache.getOrCompute(
+          { hopId: pid, direction: dir, amountIn: amt, dependencies: deps, freshnessState },
+          () => quoteHopFn(hop, amt),
+        );
+        if (entry.hit) quoteHits += 1;
+        else quoteMisses += 1;
+        return entry.value;
+      },
+      { beamWidth, slippageBps, requireClosedCycle: true, stats: beamStats },
+    );
+    if (!route) {
+      failureCache.record(routeId, routeDigest, { reason: "NO_VIABLE_HYPERCORE_ROUTE" });
+    }
+    const calcEndNs = clockNs();
+    const decisionNs = clockNs();
+    const baseEventNs = eventMonoNs ?? latestLocalEventNs ?? calcStartNs;
+    const clampedEventNs = baseEventNs <= calcStartNs ? baseEventNs : calcStartNs;
+    const latency = computeMonotonicLatencyBreakdown({
+      latestLocalEventNs: clampedEventNs,
+      calcStartNs,
+      calcEndNs,
+      decisionNs,
+      snapshotInsertedNs: latestSnapshotStampFor(allDeps, clampedEventNs),
+      providerCreatedAtWallMs,
+      localReceiptWallMs,
+    });
+    recordLatency(latency);
+
+    return {
+      dryRunOnly: true,
+      liveArmed: false,
+      broadcastCapable: BROADCAST_CAPABLE,
+      routeId,
+      blockNumber: currentBlockNumber,
+      skippedByFailureCache: false,
+      prescreen,
+      route,
+      quoteHits,
+      quoteMisses,
+      beamStats,
+      latency,
+      cacheStats: quoteCache.stats(),
+    };
+  }
+
+  return Object.freeze({
+    quoteCache,
+    failureCache,
+    depIndex,
+    priorityQueue,
+    registerRoute,
+    unregisterRoute,
+    ingestBlockUpdate,
+    quoteHop,
+    searchRoute,
+    getPoolSnapshot: (poolId) => poolSnapshots.get(poolId) ?? null,
+    stats: () => ({
+      dryRunOnly: true,
+      liveArmed: false,
+      broadcastCapable: BROADCAST_CAPABLE,
+      blockNumber: currentBlockNumber,
+      trackedPools: poolSnapshots.size,
+      registeredRoutes: routeDeps.size,
+      depIndexSize: depIndex.size,
+      queueSize: priorityQueue.size,
+      quoteCache: quoteCache.stats(),
+      failureCache: failureCache.stats(),
+      latencyCount: latencyLog.length,
+      latestLatency: latencyLog.at(-1) ?? null,
+    }),
+  });
 }
 
 /**

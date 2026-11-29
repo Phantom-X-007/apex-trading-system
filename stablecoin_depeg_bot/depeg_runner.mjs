@@ -38,8 +38,23 @@ import {
 import {
   DEFAULT_STRESS_THRESHOLDS,
   SUPPORTED_CHAINS,
+  classifyDepegStress,
+  clmmSwapOutWad,
+  computeDepegBp,
+  computePsmOutWad,
   scanStableDepegs,
 } from "./psm_depeg_scanner.mjs";
+import { computeD, getDyDetailed, getSpotPriceWad } from "./stableswap_math.mjs";
+import {
+  BPS as MC_BPS,
+  BoundedDecodeCache,
+  ExactHopQuoteCache,
+  WAD as MC_WAD,
+  feeAdjustedCyclePrescreen,
+  newBeamSearchStats,
+  searchLiquidityAwareRoute,
+  toStrictBigInt,
+} from "../deploy/multichain_route_cache_engine.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLL_MS = 3_000;
@@ -336,6 +351,365 @@ export async function runCycle({
     `cycle ${cycle} status=${scan.status} evaluated=${scan.results.length} actionable=${scan.plans.length} blocked=${scan.summary?.blocked ?? 0} alerts=${alerts}`,
   );
   return doc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 27 PR 8: Multi-Hop Curve StableSwap-NG + Solvent PSM Beam Route Search with BoundedDecodeCache
+// ---------------------------------------------------------------------------------------------------------------
+
+function decodeCurveRawStateBytes(rawBytes) {
+  const parsed = JSON.parse(Buffer.from(rawBytes).toString("utf8"));
+  if (!parsed || !Array.isArray(parsed.xp)) {
+    throw new SafetyError("INVALID_CURVE_STATE", "Curve raw state payload must contain xp array");
+  }
+  return {
+    xp: parsed.xp.map((v, k) => toStrictBigInt(v, `curve.xp[${k}]`, { min: 1n })),
+    amp: toStrictBigInt(parsed.amp, "curve.amp", { min: 100n }),
+    fee1e10: toStrictBigInt(parsed.fee1e10 ?? 1_000_000n, "curve.fee1e10", { min: 0n }),
+    offpegFeeMultiplier: toStrictBigInt(parsed.offpegFeeMultiplier ?? 0n, "curve.offpegFeeMultiplier", { min: 0n }),
+  };
+}
+
+function resolveCurveState(hop, decodeCache) {
+  const poolId = hop.poolId ?? hop.pool?.id ?? hop.id ?? "curve";
+  if (hop.rawStateBytes instanceof Uint8Array) {
+    const decoderKey = `curve_ng:${poolId}`;
+    return decodeCache.decode(hop.rawStateBytes, decoderKey, () => {
+      const base = typeof hop.decodeState === "function"
+        ? hop.decodeState(hop.rawStateBytes)
+        : decodeCurveRawStateBytes(hop.rawStateBytes);
+      const xp = base.xp.map((v, k) => toStrictBigInt(v, `curve.xp[${k}]`, { min: 1n }));
+      const amp = toStrictBigInt(base.amp, "curve.amp", { min: 100n });
+      const fee1e10 = toStrictBigInt(base.fee1e10 ?? 1_000_000n, "curve.fee1e10", { min: 0n });
+      const offpegFeeMultiplier = toStrictBigInt(base.offpegFeeMultiplier ?? 0n, "curve.offpegFeeMultiplier", { min: 0n });
+      const D = computeD(xp, amp);
+      return { xp, amp, fee1e10, offpegFeeMultiplier, D };
+    });
+  }
+  if (!Array.isArray(hop.xp)) {
+    throw new SafetyError("INVALID_CURVE_STATE", `Curve hop ${poolId} requires rawStateBytes or xp array`);
+  }
+  const xp = hop.xp.map((v, k) => toStrictBigInt(v, `curve.xp[${k}]`, { min: 1n }));
+  const amp = toStrictBigInt(hop.amp, "curve.amp", { min: 100n });
+  const fee1e10 = toStrictBigInt(hop.fee1e10 ?? 1_000_000n, "curve.fee1e10", { min: 0n });
+  const offpegFeeMultiplier = toStrictBigInt(hop.offpegFeeMultiplier ?? 0n, "curve.offpegFeeMultiplier", { min: 0n });
+  const D = hop.D !== undefined && hop.D !== null ? toStrictBigInt(hop.D, "curve.D", { min: 1n }) : computeD(xp, amp);
+  return { xp, amp, fee1e10, offpegFeeMultiplier, D };
+}
+
+function psmEffectiveCapWad(hop) {
+  const direction = hop.psmDirection ?? "REDEEM_GEM";
+  if (direction === "MINT_STABLE") {
+    return toStrictBigInt(hop.mintCapRemainingWad ?? hop.capWad ?? 0n, "psm.mintCapRemainingWad", { min: 0n });
+  }
+  const reserve = toStrictBigInt(hop.reserveAvailableWad ?? hop.liquidity ?? 0n, "psm.reserveAvailableWad", { min: 0n });
+  const redeemCap = hop.redeemCapRemainingWad !== undefined && hop.redeemCapRemainingWad !== null
+    ? toStrictBigInt(hop.redeemCapRemainingWad, "psm.redeemCapRemainingWad", { min: 0n })
+    : reserve;
+  return reserve < redeemCap ? reserve : redeemCap;
+}
+
+function stableHopLiquidityWad(hop, decodeCache) {
+  const kind = String(hop.kind ?? hop.venue ?? "").toLowerCase();
+  if (kind === "psm") {
+    return psmEffectiveCapWad(hop);
+  }
+  if (kind === "curve_stableswap_ng" || kind === "curve") {
+    const state = resolveCurveState(hop, decodeCache);
+    const idxIn = hop.idxIn ?? 0;
+    const idxOut = hop.idxOut ?? 1;
+    const a = state.xp[idxIn] ?? 0n;
+    const b = state.xp[idxOut] ?? 0n;
+    return a < b ? a : b;
+  }
+  return toStrictBigInt(hop.activeLiquidityWad ?? hop.liquidity ?? hop.pool?.liquidity ?? 0n, "hop.liquidity", { min: 0n });
+}
+
+function screenStableDepegHop(hop, { stressThresholds, decodeCache, blockedLegs }) {
+  const poolId = hop?.poolId ?? hop?.pool?.id ?? hop?.id ?? "unknown";
+  const kind = String(hop?.kind ?? hop?.venue ?? "").toLowerCase();
+  const block = (reason, extra = {}) => {
+    blockedLegs.push({ poolId, kind, reason, ...extra });
+    return { ok: false, reason };
+  };
+
+  // Absolute fail-closed solvency & pause/freeze guards
+  if (hop.insolvent === true || hop.solvent === false) {
+    return block("INSOLVENT_LEG_BLOCKED");
+  }
+  if (hop.frozen === true || hop.seized === true || hop.paused === true) {
+    return block("FROZEN_OR_SEIZED_LEG_BLOCKED");
+  }
+  if (hop.backingRatioBps !== undefined && hop.backingRatioBps !== null) {
+    const ratio = toStrictBigInt(hop.backingRatioBps, "backingRatioBps", { min: 0n });
+    if (ratio < MC_BPS) {
+      return block("UNDERCOLLATERALIZED_BACKING_BLOCKED", { backingRatioBps: ratio });
+    }
+  }
+  if (hop.collateralRatioBps !== undefined && hop.collateralRatioBps !== null) {
+    const ratio = toStrictBigInt(hop.collateralRatioBps, "collateralRatioBps", { min: 0n });
+    if (ratio < MC_BPS) {
+      return block("UNDERCOLLATERALIZED_COLLATERAL_BLOCKED", { collateralRatioBps: ratio });
+    }
+  }
+
+  const depegCandidates = [];
+  if (hop.oraclePriceWad !== undefined && hop.oraclePriceWad !== null) {
+    depegCandidates.push(computeDepegBp(toStrictBigInt(hop.oraclePriceWad, "oraclePriceWad", { min: 1n })));
+  }
+  if (hop.pegPriceWad !== undefined && hop.pegPriceWad !== null) {
+    depegCandidates.push(computeDepegBp(toStrictBigInt(hop.pegPriceWad, "pegPriceWad", { min: 1n })));
+  }
+
+  if (kind === "psm") {
+    // Solvent redemption invariant: PSM must be explicitly solvent (not false), unfrozen, and have > 0 reserve cap
+    let cap;
+    try {
+      cap = psmEffectiveCapWad(hop);
+    } catch {
+      return block("PSM_INVALID_CAP");
+    }
+    if (cap <= 0n) {
+      return block("PSM_RESERVE_OR_CAP_EXHAUSTED");
+    }
+    const feeBps = toStrictBigInt(
+      (hop.psmDirection ?? "REDEEM_GEM") === "MINT_STABLE" ? (hop.tinBps ?? hop.feeBps ?? 0n) : (hop.toutBps ?? hop.feeBps ?? 0n),
+      "psm.feeBps",
+      { min: 0n, max: MC_BPS - 1n },
+    );
+    if (feeBps >= MC_BPS) return block("PSM_INVALID_FEE");
+  } else if (kind === "curve_stableswap_ng" || kind === "curve") {
+    try {
+      const state = resolveCurveState(hop, decodeCache);
+      const idxIn = hop.idxIn ?? 0;
+      const idxOut = hop.idxOut ?? 1;
+      const spotWad = getSpotPriceWad(idxIn, idxOut, state.xp, state.amp, { D: state.D });
+      if (spotWad <= 0n) return block("CURVE_ZERO_SPOT");
+      depegCandidates.push(computeDepegBp(spotWad));
+    } catch {
+      return block("CURVE_STATE_DECODE_FAILED");
+    }
+  } else if (kind === "clmm_1bp") {
+    try {
+      const px = toStrictBigInt(hop.price0In1Wad ?? hop.priceWad, "clmm.price0In1Wad", { min: 1n });
+      depegCandidates.push(computeDepegBp(px));
+    } catch {
+      return block("CLMM_INVALID_PRICE");
+    }
+  } else if (typeof hop.quote !== "function") {
+    return block("UNSUPPORTED_STABLE_LEG_KIND");
+  }
+
+  for (const dp of depegCandidates) {
+    const stress = classifyDepegStress(dp, stressThresholds);
+    if (stress.blocked) {
+      return block("BROKEN_PEG_BLOCKED", { depegBp: dp, regime: stress.regime });
+    }
+  }
+
+  return { ok: true };
+}
+
+function quoteStableDepegHop(hop, amountInWad, decodeCache) {
+  if (hop.maxInputWad !== undefined && hop.maxInputWad !== null) {
+    const maxIn = toStrictBigInt(hop.maxInputWad, "hop.maxInputWad", { min: 1n });
+    if (amountInWad > maxIn) return null;
+  }
+  const kind = String(hop.kind ?? hop.venue ?? "").toLowerCase();
+  if (kind === "curve_stableswap_ng" || kind === "curve") {
+    const state = resolveCurveState(hop, decodeCache);
+    const idxIn = hop.idxIn ?? 0;
+    const idxOut = hop.idxOut ?? 1;
+    const detail = getDyDetailed(
+      idxIn,
+      idxOut,
+      amountInWad,
+      state.xp,
+      state.amp,
+      state.fee1e10,
+      state.offpegFeeMultiplier,
+      { D: state.D },
+    );
+    return detail.dy > 0n ? detail.dy : null;
+  }
+  if (kind === "psm") {
+    const direction = hop.psmDirection ?? "REDEEM_GEM";
+    const capWad = psmEffectiveCapWad(hop);
+    if (capWad <= 0n) return null;
+    if (direction === "MINT_STABLE") {
+      if (amountInWad > capWad) return null;
+      const tinBps = toStrictBigInt(hop.tinBps ?? hop.feeBps ?? 0n, "psm.tinBps", { min: 0n, max: MC_BPS - 1n });
+      const { amountOutWad } = computePsmOutWad({ amountInWad, feeBps: tinBps });
+      return amountOutWad > 0n ? amountOutWad : null;
+    }
+    const toutBps = toStrictBigInt(hop.toutBps ?? hop.feeBps ?? 0n, "psm.toutBps", { min: 0n, max: MC_BPS - 1n });
+    const { amountOutWad } = computePsmOutWad({ amountInWad, feeBps: toutBps });
+    // Solvent-redemption-only hard cap: never quote redemption exceeding solvent PSM reserves
+    if (amountOutWad <= 0n || amountOutWad > capWad) return null;
+    return amountOutWad;
+  }
+  if (kind === "clmm_1bp") {
+    const out = clmmSwapOutWad({
+      amountInWad,
+      price0In1Wad: toStrictBigInt(hop.price0In1Wad ?? hop.priceWad, "clmm.price0In1Wad", { min: 1n }),
+      activeLiquidityWad: toStrictBigInt(hop.activeLiquidityWad, "clmm.activeLiquidityWad", { min: 1n }),
+      feePips: toStrictBigInt(hop.feePips ?? 100n, "clmm.feePips", { min: 0n, max: 999_999n }),
+      zeroForOne: hop.zeroForOne !== false,
+    });
+    return out > 0n ? out : null;
+  }
+  if (typeof hop.quote === "function") {
+    return hop.quote(amountInWad);
+  }
+  return null;
+}
+
+/**
+ * Multi-hop stablecoin depeg route search across Curve StableSwap-NG pools, 1bp CLMM pools,
+ * and solvent Protocol PSM redemption legs using `searchLiquidityAwareRoute` + `BoundedDecodeCache`.
+ *
+ * Strictly preserves:
+ *   - `STABLE_DEPEG_LIVE_ARMED=0` fail-closed disarmed guard
+ *   - Solvent-redemption-only invariant (blocks insolvent, undercollateralized, frozen, seized,
+ *     reserve-exhausted, and broken-peg `> hardDepegCircuitBreakerBp` legs fail-closed)
+ *   - Strict distinct-pool-ID enforcement and exact `BigInt` slippage haircuts
+ */
+export function searchMultiHopStableDepegRoutes({
+  optionsByHop,
+  inputWad,
+  decodeCache = new BoundedDecodeCache(),
+  quoteCache = null,
+  freshnessState = "fresh",
+  beamWidth = 4,
+  slippageBps = 2n,
+  flashLoanFeeBps = 0n,
+  gasCostWad = 0n,
+  minNetProfitWad = 1n,
+  stressThresholds = DEFAULT_STRESS_THRESHOLDS,
+  requireClosedCycle = true,
+  requireSolventPsmLeg = false,
+  env = process.env,
+} = {}) {
+  assertDisarmed(env);
+
+  const amountIn = toStrictBigInt(inputWad, "inputWad", { min: 1n });
+  const flashBps = toStrictBigInt(flashLoanFeeBps, "flashLoanFeeBps", { min: 0n, max: MC_BPS - 1n });
+  const gasWad = toStrictBigInt(gasCostWad, "gasCostWad", { min: 0n });
+  const minNet = toStrictBigInt(minNetProfitWad, "minNetProfitWad", { min: 1n });
+  const blockedLegs = [];
+  const beamStats = newBeamSearchStats();
+
+  // Attach exact resolved liquidity (decoding raw Curve bytes through BoundedDecodeCache)
+  const enrichedOptions = (optionsByHop ?? []).map((leg) =>
+    Array.isArray(leg)
+      ? leg.map((hop) => {
+          if (!hop || typeof hop !== "object") return hop;
+          let liq = 0n;
+          try {
+            liq = stableHopLiquidityWad(hop, decodeCache);
+          } catch {
+            liq = 0n;
+          }
+          return { ...hop, liquidity: liq };
+        })
+      : leg,
+  );
+
+  const filterHop = (hop) => screenStableDepegHop(hop, { stressThresholds, decodeCache, blockedLegs });
+
+  const quoter = (hop, amt) => {
+    const compute = () => quoteStableDepegHop(hop, amt, decodeCache);
+    if (quoteCache instanceof ExactHopQuoteCache && (Array.isArray(hop.dependencies) || hop.dataSha256 || hop.stateHash)) {
+      const pid = hop.poolId ?? hop.pool?.id ?? hop.id;
+      const deps = Array.isArray(hop.dependencies)
+        ? hop.dependencies
+        : [{ address: pid, dataSha256: hop.dataSha256, stateHash: hop.stateHash, owner: hop.kind ?? hop.venue }];
+      const dir = hop.direction || `${hop.tokenIn ?? hop.from ?? "IN"}->${hop.tokenOut ?? hop.to ?? "OUT"}`;
+      return quoteCache.getOrCompute(
+        { hopId: pid, direction: dir, amountIn: amt, dependencies: deps, freshnessState },
+        compute,
+      ).value;
+    }
+    return compute();
+  };
+
+  let route = searchLiquidityAwareRoute(enrichedOptions, amountIn, quoter, {
+    beamWidth,
+    slippageBps,
+    requireClosedCycle,
+    filterHop,
+    stats: beamStats,
+  });
+
+  if (route && requireSolventPsmLeg) {
+    const hasSolventPsm = route.hops.some(
+      (h) => String(h.kind ?? h.venue ?? "").toLowerCase() === "psm" && h.solvent !== false && !h.insolvent && !h.frozen && !h.seized,
+    );
+    if (!hasSolventPsm) {
+      route = null;
+    }
+  }
+
+  let prescreen = null;
+  if (route && route.hops.length >= 2 && route.hops.length <= 4) {
+    const prescreenHops = [];
+    let okForPrescreen = true;
+    for (const h of route.hops) {
+      const kind = String(h.kind ?? h.venue ?? "").toLowerCase();
+      if (kind === "curve_stableswap_ng" || kind === "curve") {
+        const st = resolveCurveState(h, decodeCache);
+        const spot = getSpotPriceWad(h.idxIn ?? 0, h.idxOut ?? 1, st.xp, st.amp, { D: st.D });
+        prescreenHops.push({ poolId: h.poolId ?? h.id, tokenIn: h.tokenIn ?? h.from, tokenOut: h.tokenOut ?? h.to, spotPriceWad: spot, fee1e10: st.fee1e10 });
+      } else if (kind === "psm") {
+        const feeBps = (h.psmDirection ?? "REDEEM_GEM") === "MINT_STABLE" ? (h.tinBps ?? h.feeBps ?? 0n) : (h.toutBps ?? h.feeBps ?? 0n);
+        prescreenHops.push({ poolId: h.poolId ?? h.id, tokenIn: h.tokenIn ?? h.from, tokenOut: h.tokenOut ?? h.to, spotPriceWad: MC_WAD, feeBps });
+      } else if (kind === "clmm_1bp") {
+        const px = toStrictBigInt(h.price0In1Wad ?? h.priceWad, "price", { min: 1n });
+        const spot = h.zeroForOne !== false ? px : (MC_WAD * MC_WAD) / px;
+        prescreenHops.push({ poolId: h.poolId ?? h.id, tokenIn: h.tokenIn ?? h.from, tokenOut: h.tokenOut ?? h.to, spotPriceWad: spot, feePpm: h.feePips ?? 100n });
+      } else {
+        okForPrescreen = false;
+        break;
+      }
+    }
+    if (okForPrescreen) {
+      prescreen = feeAdjustedCyclePrescreen(prescreenHops, {
+        minHops: 2,
+        maxHops: 4,
+        flashFeeBps: flashBps,
+        requireDistinctPools: true,
+        requireClosedCycle,
+      });
+    }
+  }
+
+  const flashFee = flashBps > 0n ? (amountIn * flashBps + MC_BPS - 1n) / MC_BPS : 0n;
+  const expectedOutWad = route ? route.expectedOut : 0n;
+  const grossProfitWad = route ? expectedOutWad - amountIn - flashFee : 0n;
+  const netProfitWad = route ? grossProfitWad - gasWad : 0n;
+  const profitable = route !== null && netProfitWad >= minNet;
+
+  return {
+    dryRunOnly: true,
+    liveArmed: false,
+    broadcastCapable: BROADCAST_CAPABLE,
+    solventRedemptionEnforced: true,
+    profitable,
+    inputWad: amountIn,
+    expectedOutWad,
+    flashFeeWad: flashFee,
+    gasCostWad: gasWad,
+    grossProfitWad,
+    netProfitWad,
+    route,
+    poolIds: route ? route.poolIds : [],
+    venues: route ? route.hops.map((h) => String(h.kind ?? h.venue ?? "custom").toLowerCase()) : [],
+    blockedLegs,
+    prescreen,
+    decodeCacheStats: decodeCache.stats(),
+    quoteCacheStats: quoteCache instanceof ExactHopQuoteCache ? quoteCache.stats() : null,
+    beamStats,
+  };
 }
 
 /**
