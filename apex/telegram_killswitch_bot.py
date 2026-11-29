@@ -1,0 +1,1325 @@
+"""APEX Audit A9 Zero-Trust Phone / Telegram Kill-Switch & Desk Alert Bot (Pure Lane A).
+
+Implements ``docs/APEX_MASTER_STRATEGY.md`` Section 3 (Head desk + phone control,
+per-trade approval OFF by default with optional high-size tap TTL) and Section 14C F
+(Audit A9 phone kill switch).
+
+Hard Zero-Trust & Lane-A Invariants:
+  - ``PAPER_SHADOW_ONLY = True``, ``LIVE_ORDER_CAPABLE = False``.
+  - NEVER embeds bot tokens, private keys, or API secrets.
+  - NEVER arms mainnet (explicitly refuses ``/arm`` and forbids touching ``ARMED`` paths).
+  - NEVER places or cancels exchange orders; zero ``apex.live`` / wallet / signing imports.
+  - Strict fail-closed authentication: requires an explicit non-zero integer ``owner_chat_id``
+    (rejects wildcards, empty strings, ``None``, ``0``, ``bool``, non-owner chats with
+    ``AUTH_DENIED`` and NEVER reveals internal state to unauthorized senders).
+  - Durable anti-replay guard: persists monotonically increasing ``last_update_id`` atomically
+    (only advanced on authenticated updates to prevent unauth DoS) and rejects stale messages
+    older than ``max_message_age_s`` (default 120s) or future-dated beyond skew tolerance.
+  - Risk reduction is NEVER blocked: ``/halt`` and ``/halt all`` atomically assert
+    ``state/paper/GLOBAL_HALT`` and propagate per-bot & per-desk ``HALT`` files across all
+    managed zero-capital bots and strategy desk directories without overwriting existing
+    breaker HALTs.
+  - Strict desk allowlist on ``/halt <desk_id>``: rejects path traversal (``../``), unknown
+    IDs, symlinks escaping ``state/paper``, and any ``ARMED`` path.
+  - Every log line, error string, status report, and reply is scrubbed of secrets, Telegram
+    bot tokens, private keys, private RPC URLs, and raw ``0x`` addresses.
+
+CLI:
+  python -m apex.telegram_killswitch_bot --check-config --owner-chat-id <INT> [--root DIR]
+  python -m apex.telegram_killswitch_bot --dry-run-sim
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import stat
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+# ---------------------------------------------------------------------------
+# Module-level lane, mode & safety boundaries
+# ---------------------------------------------------------------------------
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+SCHEMA: str = "apex.telegram_killswitch_bot.v1"
+
+# Section 3 mandate: per-trade approval is OFF by default once a module has owner go
+PER_TRADE_APPROVAL_DEFAULT: bool = False
+
+HALT_MARKER: str = "APEX_TELEGRAM_KILLSWITCH_HALT"
+BOT_TOKEN_ENV_VAR: str = "APEX_TELEGRAM_BOT_TOKEN"
+OWNER_CHAT_ID_ENV_VAR: str = "APEX_TELEGRAM_OWNER_CHAT_ID"
+
+DEFAULT_MAX_MESSAGE_AGE_S: int = 120
+DEFAULT_MAX_FUTURE_SKEW_S: int = 30
+DEFAULT_TAP_TTL_S: int = 60
+MAX_TAP_TTL_S: int = 300
+DEFAULT_HIGH_SIZE_TAP_THRESHOLD_USD: Decimal = Decimal("10000")
+_MAX_HTTP_BYTES: int = 1_048_576
+_MAX_JSON_BYTES: int = 4_194_304
+
+_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_ZERO = Decimal("0")
+_Q2 = Decimal("0.01")
+
+# ---------------------------------------------------------------------------
+# Strict allowlist: 10 APEX Desks (Section 9) + 10 Managed Zero-Capital Bots
+# (aligned with deploy/fleet_supervisor.mjs)
+# ---------------------------------------------------------------------------
+APEX_DESKS: tuple[str, ...] = (
+    "trend",
+    "carry",
+    "fade",
+    "meme",
+    "liq_oracle",
+    "rate",
+    "ground_truth",
+    "session",
+    "prediction",
+    "flow",
+)
+
+ZERO_CAP_BOTS: tuple[str, ...] = (
+    "mev_bot",
+    "sui_mev_bot",
+    "keepers_evm",
+    "evm_hidden_edges_bot",
+    "univ4_fluid_bot",
+    "oracle_rebase_bot",
+    "pga_gas_optimizer",
+    "sol_jito_bot",
+    "stablecoin_depeg_bot",
+    "hypercore_evm_arb",
+)
+
+# Relative paths strictly inside `<root>/state/paper`
+MANAGED_HALT_TARGETS: Mapping[str, str] = {
+    **{desk: f"desks/{desk}/HALT" for desk in APEX_DESKS},
+    **{bot: f"{bot}/HALT" for bot in ZERO_CAP_BOTS},
+}
+
+_BOT_STATUS_FILES: Mapping[str, str] = {
+    bot: ("fee_advisory.json" if bot == "pga_gas_optimizer" else "keeper_status.json")
+    for bot in ZERO_CAP_BOTS
+}
+
+_DESK_ID_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_CMD_TOKEN_RE = re.compile(r"^(/[a-z0-9_]+)(?:@[A-Za-z0-9_]{3,64})?$", re.IGNORECASE)
+
+# ---------------------------------------------------------------------------
+# Scrubbing & redaction (secrets, bot tokens, private keys, 0x addresses, URLs)
+# ---------------------------------------------------------------------------
+_URL_RE = re.compile(r"""(?:https?|wss?)://[^\s<>"'\x60\\]+""", re.IGNORECASE)
+_TG_URL_TOKEN_RE = re.compile(r"/bot[0-9]{6,14}:[A-Za-z0-9_-]{16,80}/")
+_TG_TOKEN_RE = re.compile(r"\b[0-9]{6,14}:[A-Za-z0-9_-]{20,80}\b")
+_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,24}PRIVATE" + r"\s+KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,24}PRIVATE\s+KEY-----|$)")
+_HEX64_RE = re.compile(r"\b0x[0-9a-fA-F]{64}\b")
+_ADDR40_RE = re.compile(r"\b0x[0-9a-fA-F]{40}\b")
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_SK_TOKEN_RE = re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b")
+_GH_PAT_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b")
+_AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_KV_SECRET_RE = re.compile(
+    r"""(?i)(\b[A-Za-z0-9_]*(?:private[_-]?key|api[_-]?key|secret|token|password|passphrase|mnemonic|authorization)[A-Za-z0-9_]*\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)"""
+)
+_PROVIDER_DOMAINS: tuple[str, ...] = (
+    "quiknode.pro",
+    "quicknode.com",
+    "alchemy.com",
+    "alchemyapi.io",
+    "infura.io",
+    "helius-rpc.com",
+    "helius.xyz",
+    "blastapi.io",
+    "ankr.com",
+    "nodereal.io",
+    "p2pify.com",
+)
+
+
+def _redact_url_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        if not host or not re.fullmatch(r"[A-Za-z0-9.:-]+", host):
+            return "[REDACTED_URL]"
+        for domain in _PROVIDER_DOMAINS:
+            if host == domain or host.endswith("." + domain):
+                host = domain
+                break
+        if ":" in host:
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port is not None else ""
+        has_tail = bool((parts.path and parts.path != "/") or parts.query or parts.fragment or parts.username)
+        return f"{parts.scheme.lower()}://{host}{port}" + ("/***" if has_tail else "")
+    except ValueError:
+        return "[REDACTED_URL]"
+
+
+def scrub_sensitive_text(text: Any, *, extra_secrets: Sequence[str] = ()) -> str:
+    """Scrub secrets, Telegram tokens, 0x addresses, hex64 keys, and private URLs. Never throws."""
+    try:
+        s = "" if text is None else str(text)
+        for sec in extra_secrets:
+            if isinstance(sec, str) and len(sec) >= 6:
+                s = s.replace(sec, "[REDACTED_SECRET]")
+        s = _PEM_RE.sub("[REDACTED_PEM]", s)
+        s = _TG_URL_TOKEN_RE.sub("/bot[REDACTED_TG_TOKEN]/", s)
+        s = _URL_RE.sub(_redact_url_match, s)
+        s = _TG_TOKEN_RE.sub("[REDACTED_TG_TOKEN]", s)
+        s = _HEX64_RE.sub("[REDACTED_HEX64]", s)
+        s = _ADDR40_RE.sub("0x[REDACTED_ADDR]", s)
+        s = _BEARER_RE.sub("Bearer [REDACTED]", s)
+        s = _SK_TOKEN_RE.sub("[REDACTED_KEY]", s)
+        s = _GH_PAT_RE.sub("[REDACTED_KEY]", s)
+        s = _AWS_KEY_RE.sub("[REDACTED_KEY]", s)
+        s = _KV_SECRET_RE.sub(r"\1[REDACTED]", s)
+        return s
+    except Exception:
+        return "[UNPRINTABLE]"
+
+
+# ---------------------------------------------------------------------------
+# Exceptions & Configuration
+# ---------------------------------------------------------------------------
+class KillSwitchError(ValueError):
+    """Fail-closed kill-switch error carrying a machine-readable code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = scrub_sensitive_text(message)
+        super().__init__(f"[{code}] {self.message}")
+
+
+class KillSwitchConfigError(KillSwitchError):
+    """Raised fail-closed on invalid/unsafe kill-switch configuration."""
+
+
+def _validate_owner_chat_id(value: Any) -> int:
+    """Strictly require a non-zero integer chat ID (forbids wildcard, empty, bool, str, 0)."""
+    if type(value) is not int or value == 0:
+        raise KillSwitchConfigError(
+            "INVALID_OWNER_CHAT_ID",
+            "owner_chat_id must be a non-zero integer (wildcards, empty strings, None, 0, bools rejected)",
+        )
+    return value
+
+
+def _validate_positive_int(value: Any, field: str, *, maximum: int | None = None) -> int:
+    if type(value) is not int or value <= 0:
+        raise KillSwitchConfigError("INVALID_CONFIG_INT", f"{field} must be a positive integer")
+    if maximum is not None and value > maximum:
+        raise KillSwitchConfigError("INVALID_CONFIG_INT", f"{field} must be <= {maximum}")
+    return value
+
+
+def _validate_decimal_nonneg(value: Any, field: str) -> Decimal:
+    if isinstance(value, bool) or isinstance(value, float) or not isinstance(value, (Decimal, int, str)):
+        raise KillSwitchConfigError("INVALID_DECIMAL", f"{field} must be a finite Decimal/int/str")
+    try:
+        num = Decimal(value.strip() if isinstance(value, str) else value)
+    except (InvalidOperation, ValueError) as exc:
+        raise KillSwitchConfigError("INVALID_DECIMAL", f"{field} is malformed") from exc
+    if not num.is_finite() or num < _ZERO:
+        raise KillSwitchConfigError("INVALID_DECIMAL", f"{field} must be finite and >= 0")
+    return num
+
+
+@dataclass(frozen=True)
+class KillSwitchConfig:
+    root: Path
+    owner_chat_id: int
+    owner_user_id: int | None = None
+    max_message_age_s: int = DEFAULT_MAX_MESSAGE_AGE_S
+    max_future_skew_s: int = DEFAULT_MAX_FUTURE_SKEW_S
+    tap_ttl_s: int = DEFAULT_TAP_TTL_S
+    per_trade_approval_enabled: bool = PER_TRADE_APPROVAL_DEFAULT
+    high_size_tap_threshold_usd: Decimal = DEFAULT_HIGH_SIZE_TAP_THRESHOLD_USD
+    bot_token: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.root, Path):
+            object.__setattr__(self, "root", Path(self.root))
+        _validate_owner_chat_id(self.owner_chat_id)
+        if self.owner_user_id is not None:
+            _validate_positive_int(self.owner_user_id, "owner_user_id")
+        _validate_positive_int(self.max_message_age_s, "max_message_age_s", maximum=3_600)
+        _validate_positive_int(self.max_future_skew_s, "max_future_skew_s", maximum=300)
+        _validate_positive_int(self.tap_ttl_s, "tap_ttl_s", maximum=MAX_TAP_TTL_S)
+        if type(self.per_trade_approval_enabled) is not bool:
+            raise KillSwitchConfigError("INVALID_CONFIG_BOOL", "per_trade_approval_enabled must be bool")
+        thresh = _validate_decimal_nonneg(self.high_size_tap_threshold_usd, "high_size_tap_threshold_usd")
+        object.__setattr__(self, "high_size_tap_threshold_usd", thresh)
+        if self.bot_token is not None and (not isinstance(self.bot_token, str) or not self.bot_token.strip()):
+            raise KillSwitchConfigError("INVALID_BOT_TOKEN", "bot_token must be None or a non-empty string")
+
+    def sanitized_summary(self) -> dict[str, Any]:
+        """Safe diagnostic config snapshot — NEVER emits bot tokens or secrets."""
+        return {
+            "schema": SCHEMA,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "owner_chat_id_configured": True,
+            "owner_user_id_configured": self.owner_user_id is not None,
+            "bot_token_configured": bool(self.bot_token),
+            "max_message_age_s": self.max_message_age_s,
+            "max_future_skew_s": self.max_future_skew_s,
+            "tap_ttl_s": self.tap_ttl_s,
+            "per_trade_approval_enabled": self.per_trade_approval_enabled,
+            "high_size_tap_threshold_usd": str(self.high_size_tap_threshold_usd),
+            "managed_desk_count": len(APEX_DESKS),
+            "managed_bot_count": len(ZERO_CAP_BOTS),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Filesystem Containment & Atomic I/O
+# ---------------------------------------------------------------------------
+def _paper_root(root: Path) -> Path:
+    return root.resolve() / "state" / "paper"
+
+
+def _assert_no_symlink_escape(root: Path, base: Path, target: Path) -> None:
+    """Verify target stays strictly inside base and no path segment under root is a symlink."""
+    root_res = root.resolve()
+    for anc in (root_res / "state", root_res / "state" / "paper"):
+        if anc.is_symlink():
+            raise KillSwitchError("SYMLINK_FORBIDDEN", f"Refusing symlink directory: {anc.name}")
+    base_res = base.resolve()
+    rel = target.relative_to(base)
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise KillSwitchError("SYMLINK_FORBIDDEN", f"Refusing symlink path component: {part}")
+    resolved = target.resolve()
+    try:
+        resolved.relative_to(base_res)
+    except ValueError as exc:
+        raise KillSwitchError("PATH_TRAVERSAL_BLOCKED", "Resolved path escapes state/paper root") from exc
+
+
+def _safe_paper_path(root: Path, rel_posix: str) -> Path:
+    """Resolve a strictly contained path under `<root>/state/paper` (forbids ARMED & traversal)."""
+    if not isinstance(rel_posix, str) or not rel_posix or "\x00" in rel_posix or "\\" in rel_posix:
+        raise KillSwitchError("INVALID_PATH", "Malformed relative state path")
+    parts = [p for p in rel_posix.split("/") if p != ""]
+    if rel_posix.startswith("/") or not parts or any(p in {".", ".."} for p in parts):
+        raise KillSwitchError("PATH_TRAVERSAL_BLOCKED", "Path traversal component rejected")
+    if any(p.upper() == "ARMED" for p in parts):
+        raise KillSwitchError("FORBIDDEN_ARMED_PATH", "Kill-switch bot NEVER touches ARMED files")
+    base = _paper_root(root)
+    target = base.joinpath(*parts)
+    _assert_no_symlink_escape(root, base, target)
+    return target
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write JSON atomically (unique temp file in same dir -> fsync -> os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd: int | None = None
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, raw)
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(str(tmp), str(path))
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_halt_preserve_existing(path: Path, payload: Mapping[str, Any]) -> str:
+    """Create HALT atomically if absent without clobbering an existing breaker/owner HALT."""
+    if path.is_symlink():
+        raise KillSwitchError("SYMLINK_FORBIDDEN", "Refusing symlink HALT target")
+    if path.exists():
+        return "ALREADY_HALTED"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd: int | None = None
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, raw)
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        try:
+            os.link(str(tmp), str(path))
+            return "WROTE"
+        except FileExistsError:
+            return "ALREADY_HALTED"
+        except OSError:
+            # Filesystem without hardlink support: fallback to exclusive create
+            try:
+                fd2 = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd2, raw)
+                    os.fsync(fd2)
+                finally:
+                    os.close(fd2)
+                return "WROTE"
+            except FileExistsError:
+                return "ALREADY_HALTED"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("Duplicate JSON key")
+        out[k] = v
+    return out
+
+
+def _reject_nonfinite(_val: str) -> Any:
+    raise ValueError("Non-finite JSON constant")
+
+
+def _read_regular_json(path: Path) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ValueError("Symlink JSON rejected")
+    st = path.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Non-regular JSON file")
+    with path.open("rb") as fh:
+        raw = fh.read(_MAX_JSON_BYTES + 1)
+    if len(raw) > _MAX_JSON_BYTES:
+        raise ValueError("Oversized JSON file")
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_dup_keys, parse_constant=_reject_nonfinite)
+    if not isinstance(obj, dict):
+        raise ValueError("Expected JSON object")
+    return obj
+
+
+def _utc_iso(ts_s: int) -> str:
+    return datetime.fromtimestamp(ts_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Injectable Telegram Transport (Default HTTPS + Offline Injectable)
+# ---------------------------------------------------------------------------
+TransportFn = Callable[[str, Mapping[str, Any], float], Mapping[str, Any]]
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> Any:
+        return None
+
+
+def make_telegram_https_transport(bot_token: str) -> TransportFn:
+    """Create a strict HTTPS-only Telegram Bot API transport (no redirects, scrubbed errors)."""
+    if not isinstance(bot_token, str) or not bot_token.strip():
+        raise KillSwitchConfigError("MISSING_BOT_TOKEN", "Telegram bot token is required for HTTPS transport")
+    tok = bot_token.strip()
+
+    def _call(method: str, payload: Mapping[str, Any], timeout_s: float = 10.0) -> Mapping[str, Any]:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{1,48}", method):
+            raise KillSwitchError("INVALID_API_METHOD", f"Invalid Telegram method: {method!r}")
+        if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise KillSwitchError("INVALID_TIMEOUT", "timeout_s must be finite and positive")
+        url = f"https://api.telegram.org/bot{tok}/{method}"
+        body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                raw = resp.read(_MAX_HTTP_BYTES + 1)
+        except (URLError, OSError, TimeoutError) as exc:
+            raise KillSwitchError(
+                "TELEGRAM_TRANSPORT_ERROR",
+                scrub_sensitive_text(f"Telegram API {method} failed: {exc}", extra_secrets=(tok,)),
+            ) from None
+        if len(raw) > _MAX_HTTP_BYTES:
+            raise KillSwitchError("TELEGRAM_OVERSIZED_RESPONSE", "Telegram response exceeded 1 MiB limit")
+        try:
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_dup_keys, parse_constant=_reject_nonfinite)
+        except Exception:
+            raise KillSwitchError("TELEGRAM_INVALID_JSON", "Telegram returned malformed JSON") from None
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            desc = scrub_sensitive_text(data.get("description", "unknown error") if isinstance(data, dict) else "invalid", extra_secrets=(tok,))
+            raise KillSwitchError("TELEGRAM_API_ERROR", f"Telegram API {method} rejected: {desc}")
+        return data
+
+    return _call
+
+
+# ---------------------------------------------------------------------------
+# Command Result & Tap Request Models
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class CommandResult:
+    ok: bool
+    code: str
+    authorized: bool
+    command: str | None
+    update_id: int | None
+    reply_text: str | None
+    halted_paths: tuple[str, ...] = ()
+    details: Mapping[str, Any] = ()  # type: ignore[assignment]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "code": self.code,
+            "authorized": self.authorized,
+            "command": self.command,
+            "update_id": self.update_id,
+            "reply_text": self.reply_text,
+            "halted_paths": list(self.halted_paths),
+            "details": dict(self.details) if isinstance(self.details, Mapping) else {},
+        }
+
+
+# ---------------------------------------------------------------------------
+# Zero-Trust Telegram Kill-Switch Bot
+# ---------------------------------------------------------------------------
+class TelegramKillSwitchBot:
+    """Audit A9 zero-trust owner-only Telegram kill-switch, status, and high-size tap bot."""
+
+    def __init__(
+        self,
+        config: KillSwitchConfig,
+        *,
+        transport: TransportFn | None = None,
+    ) -> None:
+        if not isinstance(config, KillSwitchConfig):
+            raise KillSwitchConfigError("INVALID_CONFIG", "Expected KillSwitchConfig instance")
+        self.config = config
+        self._transport = transport
+        self._extra_secrets: tuple[str, ...] = (config.bot_token,) if config.bot_token else ()
+        self._replay_path = _safe_paper_path(config.root, "telegram_killswitch/replay_state.json")
+        self._tap_path = _safe_paper_path(config.root, "telegram_killswitch/tap_requests.json")
+        self._audit_path = _safe_paper_path(config.root, "telegram_killswitch/audit.jsonl")
+        self._global_halt_path = _safe_paper_path(config.root, "GLOBAL_HALT")
+
+    def _scrub(self, text: Any) -> str:
+        return scrub_sensitive_text(text, extra_secrets=self._extra_secrets)
+
+    def _append_audit(self, event: Mapping[str, Any]) -> None:
+        """Append a scrubbed JSONL audit record (best-effort; never blocks HALT)."""
+        try:
+            self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+            clean = {str(k): self._scrub(v) if isinstance(v, str) else v for k, v in event.items()}
+            line = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"
+            with self._audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+
+    # --- durable anti-replay state ---
+    def _load_last_update_id(self) -> tuple[int, bool]:
+        """Return (last_update_id, state_healthy). Missing file initializes cleanly to (-1, True)."""
+        if not self._replay_path.exists():
+            return -1, True
+        try:
+            data = _read_regular_json(self._replay_path)
+            val = data.get("last_update_id")
+            if type(val) is not int or val < -1:
+                return -1, False
+            return val, True
+        except Exception:
+            return -1, False
+
+    def _save_last_update_id(self, update_id: int, now_s: int) -> None:
+        _atomic_write_json(
+            self._replay_path,
+            {
+                "schema": "apex.telegram_killswitch.replay.v1",
+                "last_update_id": update_id,
+                "updated_at_utc": _utc_iso(now_s),
+            },
+        )
+
+    # --- tap approval store (high-size optional tap, TTL fail-closed) ---
+    def _load_taps(self) -> dict[str, dict[str, Any]]:
+        if not self._tap_path.exists():
+            return {}
+        data = _read_regular_json(self._tap_path)
+        reqs = data.get("requests")
+        if not isinstance(reqs, dict):
+            raise KillSwitchError("TAP_STORE_CORRUPT", "Tap request store is malformed")
+        return reqs
+
+    def _save_taps(self, reqs: Mapping[str, Any], now_s: int) -> None:
+        _atomic_write_json(
+            self._tap_path,
+            {
+                "schema": "apex.telegram_killswitch.taps.v1",
+                "updated_at_utc": _utc_iso(now_s),
+                "requests": dict(reqs),
+            },
+        )
+
+    def register_tap_request(
+        self,
+        *,
+        request_id: str,
+        desk_id: str,
+        notional_usd: Decimal | int | str,
+        summary: str,
+        created_at_s: int,
+        ttl_s: int | None = None,
+    ) -> dict[str, Any]:
+        """Register an optional high-size tap request with strict TTL (default 60s)."""
+        if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
+            raise KillSwitchError("INVALID_REQUEST_ID", "request_id must match [A-Za-z0-9_-]{4,64}")
+        if not isinstance(desk_id, str) or desk_id not in MANAGED_HALT_TARGETS:
+            raise KillSwitchError("INVALID_DESK_ID", f"Unknown or disallowed desk_id: {desk_id!r}")
+        amt = _validate_decimal_nonneg(notional_usd, "notional_usd")
+        if amt <= _ZERO:
+            raise KillSwitchError("INVALID_NOTIONAL", "notional_usd must be > 0")
+        created = _validate_positive_int(created_at_s, "created_at_s")
+        eff_ttl = self.config.tap_ttl_s if ttl_s is None else _validate_positive_int(ttl_s, "ttl_s", maximum=MAX_TAP_TTL_S)
+
+        reqs = self._load_taps()
+        if request_id in reqs:
+            raise KillSwitchError("DUPLICATE_REQUEST_ID", f"Tap request already exists: {request_id}")
+
+        record = {
+            "request_id": request_id,
+            "desk_id": desk_id,
+            "notional_usd": str(amt.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
+            "summary": self._scrub(summary)[:200],
+            "created_at_s": created,
+            "expires_at_s": created + eff_ttl,
+            "ttl_s": eff_ttl,
+            "status": "PENDING",
+            "decided_at_s": None,
+        }
+        reqs[request_id] = record
+        self._save_taps(reqs, created)
+        return record
+
+    # --- strict fail-closed auth ---
+    def _verify_owner(self, message: Mapping[str, Any]) -> bool:
+        chat = message.get("chat")
+        if not isinstance(chat, Mapping):
+            return False
+        chat_id = chat.get("id")
+        if type(chat_id) is not int or chat_id == 0:
+            return False
+        if not hmac.compare_digest(str(chat_id), str(self.config.owner_chat_id)):
+            return False
+        if self.config.owner_user_id is not None:
+            sender = message.get("from")
+            if not isinstance(sender, Mapping):
+                return False
+            uid = sender.get("id")
+            if type(uid) is not int or not hmac.compare_digest(str(uid), str(self.config.owner_user_id)):
+                return False
+        return True
+
+    # --- command handlers ---
+    def _halt_payload(self, *, scope: str, update_id: int, now_s: int) -> dict[str, Any]:
+        return {
+            "marker": HALT_MARKER,
+            "schema": "apex.halt.v1",
+            "source": "telegram_killswitch_bot",
+            "scope": scope,
+            "triggered_at_utc": _utc_iso(now_s),
+            "triggered_at_s": now_s,
+            "update_id": update_id,
+        }
+
+    def _exec_halt_all(self, *, update_id: int, now_s: int) -> CommandResult:
+        """Atomically assert GLOBAL_HALT AND propagate per-bot/per-desk HALTs (never blocked)."""
+        global_payload = self._halt_payload(scope="GLOBAL_ALL", update_id=update_id, now_s=now_s)
+        _atomic_write_json(self._global_halt_path, global_payload)
+
+        halted: list[str] = ["state/paper/GLOBAL_HALT"]
+        wrote_count = 1
+        preserved_count = 0
+        errors: list[str] = []
+
+        for target_id, rel in MANAGED_HALT_TARGETS.items():
+            try:
+                p = _safe_paper_path(self.config.root, rel)
+                outcome = _write_halt_preserve_existing(
+                    p,
+                    self._halt_payload(scope=f"PROPAGATED:{target_id}", update_id=update_id, now_s=now_s),
+                )
+                halted.append(f"state/paper/{rel}")
+                if outcome == "WROTE":
+                    wrote_count += 1
+                else:
+                    preserved_count += 1
+            except Exception as exc:
+                errors.append(f"{target_id}:{self._scrub(exc)}")
+
+        reply = self._scrub(
+            f"APEX GLOBAL HALT ACTIVE ({_utc_iso(now_s)})\n"
+            f"- GLOBAL_HALT: WRITTEN\n"
+            f"- Desks halted: {len(APEX_DESKS)}/{len(APEX_DESKS)}\n"
+            f"- Zero-cap bots halted: {len(ZERO_CAP_BOTS)}/{len(ZERO_CAP_BOTS)}\n"
+            f"- Files newly written: {wrote_count}, existing preserved: {preserved_count}"
+            + (f"\n- Warnings: {len(errors)}" if errors else "")
+        )
+        return CommandResult(
+            ok=True,
+            code="GLOBAL_HALT_WRITTEN",
+            authorized=True,
+            command="/halt all",
+            update_id=update_id,
+            reply_text=reply,
+            halted_paths=tuple(halted),
+            details={
+                "global_halt_active": True,
+                "wrote_count": wrote_count,
+                "preserved_count": preserved_count,
+                "error_count": len(errors),
+            },
+        )
+
+    def _exec_halt_target(self, target_raw: str, *, update_id: int, now_s: int) -> CommandResult:
+        """Atomically halt ONE strictly allowlisted desk or zero-cap bot (blocks path traversal)."""
+        candidate = target_raw.strip().lower()
+        if (
+            not candidate
+            or "/" in candidate
+            or "\\" in candidate
+            or ".." in candidate
+            or "\x00" in candidate
+            or not _DESK_ID_RE.fullmatch(candidate)
+            or candidate not in MANAGED_HALT_TARGETS
+        ):
+            return CommandResult(
+                ok=False,
+                code="INVALID_DESK_ID",
+                authorized=True,
+                command="/halt",
+                update_id=update_id,
+                reply_text=self._scrub(
+                    f"HALT REJECTED: unknown or invalid desk/bot id. Use /halt all or one of: {', '.join(APEX_DESKS)}."
+                ),
+            )
+
+        rel = MANAGED_HALT_TARGETS[candidate]
+        p = _safe_paper_path(self.config.root, rel)
+        _atomic_write_json(p, self._halt_payload(scope=f"TARGET:{candidate}", update_id=update_id, now_s=now_s))
+        reply = self._scrub(
+            f"APEX TARGET HALT ACTIVE ({_utc_iso(now_s)})\n"
+            f"- Target: {candidate}\n"
+            f"- Status: HALTED"
+        )
+        return CommandResult(
+            ok=True,
+            code="DESK_HALT_WRITTEN",
+            authorized=True,
+            command=f"/halt {candidate}",
+            update_id=update_id,
+            reply_text=reply,
+            halted_paths=(f"state/paper/{rel}",),
+            details={"target": candidate, "halted": True},
+        )
+
+    def _read_optional_decimal(self, obj: Mapping[str, Any], *keys: str) -> Decimal | None:
+        for k in keys:
+            val = obj.get(k)
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                num = Decimal(str(val))
+                if num.is_finite():
+                    return num
+            except (InvalidOperation, ValueError):
+                continue
+        return None
+
+    def _build_status_snapshot(self, *, now_s: int) -> tuple[dict[str, Any], str]:
+        global_halted = self._global_halt_path.exists()
+        desks_info: dict[str, dict[str, Any]] = {}
+        desks_halted = 0
+        total_pnl = _ZERO
+        pnl_known = 0
+
+        with localcontext(_CTX):
+            for desk in APEX_DESKS:
+                halt_p = _safe_paper_path(self.config.root, f"desks/{desk}/HALT")
+                status_p = _safe_paper_path(self.config.root, f"desks/{desk}/status.json")
+                halted = global_halted or halt_p.exists()
+                if halted:
+                    desks_halted += 1
+                pnl_val: Decimal | None = None
+                state_txt = "HALTED" if halted else "OK"
+                if status_p.exists():
+                    try:
+                        rec = _read_regular_json(status_p)
+                        pnl_val = self._read_optional_decimal(rec, "pnl_usd", "daily_pnl_usd", "net_pnl_usd")
+                        if not halted and isinstance(rec.get("state"), str):
+                            state_txt = self._scrub(rec["state"])[:24]
+                    except Exception:
+                        if not halted:
+                            state_txt = "TELEMETRY_ERR"
+                if pnl_val is not None:
+                    total_pnl += pnl_val
+                    pnl_known += 1
+                desks_info[desk] = {
+                    "halted": halted,
+                    "state": state_txt,
+                    "pnl_usd": None if pnl_val is None else str(pnl_val.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
+                }
+
+            bots_halted = 0
+            total_gas_1h = _ZERO
+            gas_known = 0
+            bots_info: dict[str, dict[str, Any]] = {}
+            for bot in ZERO_CAP_BOTS:
+                halt_p = _safe_paper_path(self.config.root, f"{bot}/HALT")
+                breaker_p = _safe_paper_path(self.config.root, f"{bot}/breaker_state.json")
+                status_p = _safe_paper_path(self.config.root, f"{bot}/{_BOT_STATUS_FILES[bot]}")
+                halted = global_halted or halt_p.exists()
+                if halted:
+                    bots_halted += 1
+                gas_val: Decimal | None = None
+                for candidate_p in (breaker_p, status_p):
+                    if candidate_p.exists() and gas_val is None:
+                        try:
+                            rec = _read_regular_json(candidate_p)
+                            gas_val = self._read_optional_decimal(
+                                rec,
+                                "rolling_revert_gas_usd_1h",
+                                "rolling_gas_burn_usd_1h",
+                                "gas_burn_usd_1h",
+                            )
+                        except Exception:
+                            pass
+                if gas_val is not None and gas_val >= _ZERO:
+                    total_gas_1h += gas_val
+                    gas_known += 1
+                bots_info[bot] = {
+                    "halted": halted,
+                    "rolling_gas_burn_usd_1h": None if gas_val is None else str(gas_val.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
+                }
+
+        pending_taps = 0
+        try:
+            reqs = self._load_taps()
+            pending_taps = sum(
+                1
+                for r in reqs.values()
+                if isinstance(r, Mapping)
+                and r.get("status") == "PENDING"
+                and type(r.get("expires_at_s")) is int
+                and now_s <= r["expires_at_s"]
+            )
+        except Exception:
+            pending_taps = 0
+
+        lines = [
+            f"APEX STATUS ({_utc_iso(now_s)})",
+            f"GLOBAL_HALT: {'ACTIVE' if global_halted else 'INACTIVE'}",
+            f"Per-trade tap: {'ON' if self.config.per_trade_approval_enabled else 'OFF (high-size only)'} | Pending taps: {pending_taps}",
+            f"Desks ({len(APEX_DESKS)} total, {desks_halted} halted):",
+        ]
+        for desk in APEX_DESKS:
+            d = desks_info[desk]
+            pnl_str = f"${d['pnl_usd']}" if d["pnl_usd"] is not None else "N/A"
+            lines.append(f"  - {desk}: {d['state']} | PnL={pnl_str}")
+        pnl_sum_str = f"${total_pnl.quantize(_Q2, rounding=ROUND_HALF_EVEN)}" if pnl_known else "N/A"
+        gas_sum_str = f"${total_gas_1h.quantize(_Q2, rounding=ROUND_HALF_EVEN)}" if gas_known else "$0.00"
+        lines.append(f"Reported Desk PnL Sum: {pnl_sum_str}")
+        lines.append(f"Zero-Cap Bots: {bots_halted}/{len(ZERO_CAP_BOTS)} halted | Rolling 1h Gas Burn: {gas_sum_str}")
+
+        snap = {
+            "as_of_utc": _utc_iso(now_s),
+            "global_halt_active": global_halted,
+            "desks_halted": desks_halted,
+            "bots_halted": bots_halted,
+            "desks": desks_info,
+            "bots": bots_info,
+            "reported_pnl_usd_sum": str(total_pnl.quantize(_Q2, rounding=ROUND_HALF_EVEN)) if pnl_known else None,
+            "rolling_gas_burn_usd_1h": str(total_gas_1h.quantize(_Q2, rounding=ROUND_HALF_EVEN)),
+            "pending_taps": pending_taps,
+            "per_trade_approval_enabled": self.config.per_trade_approval_enabled,
+        }
+        return snap, self._scrub("\n".join(lines))
+
+    def _exec_status(self, *, update_id: int, now_s: int) -> CommandResult:
+        snap, text = self._build_status_snapshot(now_s=now_s)
+        return CommandResult(
+            ok=True,
+            code="STATUS_OK",
+            authorized=True,
+            command="/status",
+            update_id=update_id,
+            reply_text=text,
+            details=snap,
+        )
+
+    def _exec_tap_decision(self, *, approve: bool, req_id_raw: str, update_id: int, now_s: int) -> CommandResult:
+        cmd = "/approve_tap" if approve else "/reject_tap"
+        req_id = req_id_raw.strip()
+        if not _REQUEST_ID_RE.fullmatch(req_id):
+            return CommandResult(
+                ok=False,
+                code="INVALID_REQUEST_ID",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text=f"{cmd} REJECTED: invalid request_id format.",
+            )
+
+        try:
+            reqs = self._load_taps()
+        except Exception:
+            return CommandResult(
+                ok=False,
+                code="TAP_STORE_CORRUPT",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text=f"{cmd} FAILED CLOSED: tap request store unreadable.",
+            )
+
+        rec = reqs.get(req_id)
+        if not isinstance(rec, dict):
+            return CommandResult(
+                ok=False,
+                code="TAP_NOT_FOUND",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text=f"{cmd} FAILED CLOSED: unknown request_id {req_id}.",
+            )
+
+        status = rec.get("status")
+        if status != "PENDING":
+            return CommandResult(
+                ok=False,
+                code="TAP_ALREADY_DECIDED",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text=f"{cmd} REJECTED: request {req_id} already {status}.",
+            )
+
+        created_s = rec.get("created_at_s")
+        expires_s = rec.get("expires_at_s")
+        if type(created_s) is not int or type(expires_s) is not int or now_s > expires_s or now_s < created_s:
+            rec["status"] = "EXPIRED"
+            rec["decided_at_s"] = now_s
+            self._save_taps(reqs, now_s)
+            return CommandResult(
+                ok=False,
+                code="TAP_EXPIRED",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text=f"{cmd} FAILED CLOSED: request {req_id} expired (TTL exceeded).",
+            )
+
+        desk_id = str(rec.get("desk_id", ""))
+        if approve:
+            # Fail closed: NEVER approve a high-size tap while GLOBAL_HALT or that desk's HALT is active!
+            desk_halted = False
+            if desk_id in MANAGED_HALT_TARGETS:
+                desk_halted = _safe_paper_path(self.config.root, MANAGED_HALT_TARGETS[desk_id]).exists()
+            if self._global_halt_path.exists() or desk_halted:
+                return CommandResult(
+                    ok=False,
+                    code="TAP_BLOCKED_BY_HALT",
+                    authorized=True,
+                    command=cmd,
+                    update_id=update_id,
+                    reply_text=f"/approve_tap BLOCKED: HALT is active for {desk_id or 'fleet'}.",
+                )
+
+        new_status = "APPROVED" if approve else "REJECTED"
+        rec["status"] = new_status
+        rec["decided_at_s"] = now_s
+        rec["decided_update_id"] = update_id
+        self._save_taps(reqs, now_s)
+
+        return CommandResult(
+            ok=True,
+            code=f"TAP_{new_status}",
+            authorized=True,
+            command=f"{cmd} {req_id}",
+            update_id=update_id,
+            reply_text=self._scrub(f"Tap {req_id} ({desk_id}) -> {new_status} at {_utc_iso(now_s)}."),
+            details={"request_id": req_id, "desk_id": desk_id, "status": new_status},
+        )
+
+    # --- main update processor ---
+    def handle_update(self, update: Mapping[str, Any], *, now_s: int) -> CommandResult:
+        """Process one Telegram Update fail-closed: Auth -> Anti-Replay -> Age -> Dispatch."""
+        now = _validate_positive_int(now_s, "now_s")
+        if not isinstance(update, Mapping):
+            self._append_audit({"at": _utc_iso(now), "code": "MALFORMED_UPDATE"})
+            return CommandResult(ok=False, code="MALFORMED_UPDATE", authorized=False, command=None, update_id=None, reply_text=None)
+
+        update_id = update.get("update_id")
+        if type(update_id) is not int or update_id < 0:
+            self._append_audit({"at": _utc_iso(now), "code": "INVALID_UPDATE_ID"})
+            return CommandResult(ok=False, code="INVALID_UPDATE_ID", authorized=False, command=None, update_id=None, reply_text=None)
+
+        # Reject edited_message / channel_post / missing message
+        message = update.get("message")
+        if not isinstance(message, Mapping):
+            self._append_audit({"at": _utc_iso(now), "code": "UNSUPPORTED_UPDATE_TYPE", "update_id": update_id})
+            return CommandResult(ok=False, code="UNSUPPORTED_UPDATE_TYPE", authorized=False, command=None, update_id=update_id, reply_text=None)
+
+        # Step 1: Strict OWNER_CHAT_ID allowlist BEFORE touching replay state (anti-DoS & zero leak)
+        if not self._verify_owner(message):
+            self._append_audit({"at": _utc_iso(now), "code": "AUTH_DENIED", "update_id": update_id})
+            return CommandResult(ok=False, code="AUTH_DENIED", authorized=False, command=None, update_id=update_id, reply_text=None)
+
+        # Step 2: Message timestamp freshness & future-skew guard
+        msg_date = message.get("date")
+        if type(msg_date) is not int or msg_date <= 0:
+            self._append_audit({"at": _utc_iso(now), "code": "INVALID_MESSAGE_DATE", "update_id": update_id})
+            return CommandResult(ok=False, code="INVALID_MESSAGE_DATE", authorized=True, command=None, update_id=update_id, reply_text=None)
+
+        if now - msg_date > self.config.max_message_age_s:
+            self._append_audit({"at": _utc_iso(now), "code": "STALE_MESSAGE", "update_id": update_id, "age_s": now - msg_date})
+            return CommandResult(
+                ok=False,
+                code="STALE_MESSAGE",
+                authorized=True,
+                command=None,
+                update_id=update_id,
+                reply_text=f"REJECTED: stale message (age {now - msg_date}s > {self.config.max_message_age_s}s).",
+            )
+
+        if msg_date - now > self.config.max_future_skew_s:
+            self._append_audit({"at": _utc_iso(now), "code": "FUTURE_MESSAGE", "update_id": update_id})
+            return CommandResult(
+                ok=False,
+                code="FUTURE_MESSAGE",
+                authorized=True,
+                command=None,
+                update_id=update_id,
+                reply_text="REJECTED: future-dated message outside clock skew tolerance.",
+            )
+
+        # Step 3: Parse command early so we know if it is pure risk-reduction (/halt)
+        raw_text = message.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return CommandResult(ok=False, code="EMPTY_COMMAND", authorized=True, command=None, update_id=update_id, reply_text=None)
+        parts = raw_text.strip().split()
+        m_cmd = _CMD_TOKEN_RE.fullmatch(parts[0])
+        if not m_cmd:
+            return CommandResult(
+                ok=False,
+                code="UNKNOWN_COMMAND",
+                authorized=True,
+                command=None,
+                update_id=update_id,
+                reply_text="Unknown command. Supported: /halt [all|<desk_id>], /status, /approve_tap <id>, /reject_tap <id>.",
+            )
+        cmd = m_cmd.group(1).lower()
+        args = parts[1:]
+
+        # Step 4: Durable monotonically increasing update_id anti-replay guard
+        last_uid, replay_healthy = self._load_last_update_id()
+        if not replay_healthy:
+            if cmd != "/halt":
+                self._append_audit({"at": _utc_iso(now), "code": "REPLAY_STATE_CORRUPT", "update_id": update_id})
+                return CommandResult(
+                    ok=False,
+                    code="REPLAY_STATE_CORRUPT",
+                    authorized=True,
+                    command=cmd,
+                    update_id=update_id,
+                    reply_text="FAILED CLOSED: anti-replay state file unreadable.",
+                )
+            # Risk reduction (/halt) is never blocked by corrupt replay metadata once auth+freshness pass
+        elif update_id <= last_uid:
+            self._append_audit({"at": _utc_iso(now), "code": "REPLAY_UPDATE_ID", "update_id": update_id, "last_update_id": last_uid})
+            return CommandResult(
+                ok=False,
+                code="REPLAY_UPDATE_ID",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text="REJECTED: replayed update_id.",
+            )
+
+        # Persist anti-replay high-watermark for accepted authenticated update
+        try:
+            self._save_last_update_id(max(update_id, last_uid), now)
+        except OSError:
+            if cmd != "/halt":
+                return CommandResult(
+                    ok=False,
+                    code="REPLAY_PERSIST_ERROR",
+                    authorized=True,
+                    command=cmd,
+                    update_id=update_id,
+                    reply_text="FAILED CLOSED: could not persist anti-replay state.",
+                )
+
+        # Step 5: Command dispatch (strictly forbids arming / unhalting / ordering)
+        if cmd in {"/arm", "/arm_mainnet", "/arm_live", "/deploy"}:
+            res = CommandResult(
+                ok=False,
+                code="COMMAND_FORBIDDEN_NEVER_ARMS_MAINNET",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text="FORBIDDEN: Telegram kill-switch bot NEVER arms mainnet or places orders.",
+            )
+        elif cmd in {"/unhalt", "/resume", "/clear_halt"}:
+            res = CommandResult(
+                ok=False,
+                code="UNHALT_REQUIRES_LOCAL_OPERATOR",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text="REFUSED: clearing HALT requires deliberate local operator intervention.",
+            )
+        elif cmd == "/halt":
+            if not args or (len(args) == 1 and args[0].strip().lower() == "all"):
+                res = self._exec_halt_all(update_id=update_id, now_s=now)
+            elif len(args) == 1:
+                res = self._exec_halt_target(args[0], update_id=update_id, now_s=now)
+            else:
+                res = CommandResult(
+                    ok=False,
+                    code="INVALID_DESK_ID",
+                    authorized=True,
+                    command="/halt",
+                    update_id=update_id,
+                    reply_text="HALT REJECTED: usage /halt | /halt all | /halt <desk_id>.",
+                )
+        elif cmd == "/status":
+            res = self._exec_status(update_id=update_id, now_s=now)
+        elif cmd == "/approve_tap":
+            res = self._exec_tap_decision(
+                approve=True,
+                req_id_raw=args[0] if len(args) == 1 else "",
+                update_id=update_id,
+                now_s=now,
+            )
+        elif cmd == "/reject_tap":
+            res = self._exec_tap_decision(
+                approve=False,
+                req_id_raw=args[0] if len(args) == 1 else "",
+                update_id=update_id,
+                now_s=now,
+            )
+        else:
+            res = CommandResult(
+                ok=False,
+                code="UNKNOWN_COMMAND",
+                authorized=True,
+                command=cmd,
+                update_id=update_id,
+                reply_text="Unknown command. Supported: /halt [all|<desk_id>], /status, /approve_tap <id>, /reject_tap <id>.",
+            )
+
+        self._append_audit({
+            "at": _utc_iso(now),
+            "code": res.code,
+            "ok": res.ok,
+            "command": res.command,
+            "update_id": update_id,
+            "halted_count": len(res.halted_paths),
+        })
+        return res
+
+    # --- polling loop using injectable transport ---
+    def _require_transport(self) -> TransportFn:
+        if self._transport is not None:
+            return self._transport
+        token = self.config.bot_token or os.environ.get(BOT_TOKEN_ENV_VAR)
+        if not token:
+            raise KillSwitchConfigError("MISSING_BOT_TOKEN", f"No transport injected and {BOT_TOKEN_ENV_VAR} not set")
+        if token not in self._extra_secrets:
+            self._extra_secrets = (*self._extra_secrets, token)
+        self._transport = make_telegram_https_transport(token)
+        return self._transport
+
+    def poll_once(self, *, now_s: int, timeout_s: float = 10.0) -> list[CommandResult]:
+        """Fetch updates once via transport, execute commands, and reply ONLY to verified owner."""
+        now = _validate_positive_int(now_s, "now_s")
+        call = self._require_transport()
+        last_uid, healthy = self._load_last_update_id()
+        offset = (last_uid + 1) if (healthy and last_uid >= 0) else 0
+        try:
+            resp = call("getUpdates", {"offset": offset, "timeout": 0, "allowed_updates": ["message"]}, timeout_s)
+        except Exception as exc:
+            raise KillSwitchError("POLL_FAILED", self._scrub(exc)) from None
+
+        updates = resp.get("result") if isinstance(resp, Mapping) else None
+        if not isinstance(updates, list):
+            raise KillSwitchError("INVALID_GET_UPDATES_RESULT", "Telegram getUpdates result must be a list")
+
+        results: list[CommandResult] = []
+        for upd in updates:
+            res = self.handle_update(upd, now_s=now)
+            results.append(res)
+            # NEVER send a reply to an unauthorized sender!
+            if res.authorized and res.reply_text:
+                safe_text = self._scrub(res.reply_text)
+                try:
+                    call(
+                        "sendMessage",
+                        {
+                            "chat_id": self.config.owner_chat_id,
+                            "text": safe_text,
+                            "disable_web_page_preview": True,
+                        },
+                        timeout_s,
+                    )
+                except Exception as exc:
+                    self._append_audit({"at": _utc_iso(now), "code": "SEND_REPLY_ERROR", "detail": self._scrub(exc)})
+        return results
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Dry-Run Simulation & CLI
+# ---------------------------------------------------------------------------
+def run_dry_run_simulation() -> dict[str, Any]:
+    """Run a self-contained offline simulation in an isolated temporary directory."""
+    now_s = 1_795_910_400  # 2026-11-29T00:00:00Z
+    owner_chat_id = 900_123_456
+    sent_messages: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="apex_tg_killswitch_sim_") as tmp:
+        root = Path(tmp)
+        cfg = KillSwitchConfig(root=root, owner_chat_id=owner_chat_id)
+        updates_queue = [
+            # 1. Unauthorized sender -> AUTH_DENIED (no reply, no last_update_id poison)
+            {"update_id": 999, "message": {"chat": {"id": 666_666}, "date": now_s - 2, "text": "/status"}},
+            # 2. Stale owner message -> STALE_MESSAGE
+            {"update_id": 100, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 300, "text": "/halt all"}},
+            # 3. Valid /status
+            {"update_id": 101, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 5, "text": "/status"}},
+            # 4. Path traversal attempt -> INVALID_DESK_ID
+            {"update_id": 102, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 4, "text": "/halt ../mainnet"}},
+            # 5. Valid targeted /halt meme
+            {"update_id": 103, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 3, "text": "/halt meme"}},
+            # 6. Replayed update_id -> REPLAY_UPDATE_ID
+            {"update_id": 103, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 3, "text": "/status"}},
+            # 7. Valid /halt all
+            {"update_id": 104, "message": {"chat": {"id": owner_chat_id}, "date": now_s - 1, "text": "/halt all"}},
+            # 8. Forbidden /arm -> COMMAND_FORBIDDEN_NEVER_ARMS_MAINNET
+            {"update_id": 105, "message": {"chat": {"id": owner_chat_id}, "date": now_s, "text": "/arm mainnet"}},
+        ]
+
+        def fake_transport(method: str, payload: Mapping[str, Any], _timeout: float) -> Mapping[str, Any]:
+            if method == "getUpdates":
+                return {"ok": True, "result": list(updates_queue)}
+            if method == "sendMessage":
+                sent_messages.append(dict(payload))
+                return {"ok": True, "result": {"message_id": len(sent_messages)}}
+            raise ValueError(f"Unexpected method: {method}")
+
+        bot = TelegramKillSwitchBot(cfg, transport=fake_transport)
+        bot.register_tap_request(
+            request_id="tap_sim_01",
+            desk_id="carry",
+            notional_usd=Decimal("15000"),
+            summary="High-size carry rebalance",
+            created_at_s=now_s - 120,
+            ttl_s=60,
+        )
+        results = bot.poll_once(now_s=now_s)
+        expired_tap = bot.handle_update(
+            {"update_id": 106, "message": {"chat": {"id": owner_chat_id}, "date": now_s, "text": "/approve_tap tap_sim_01"}},
+            now_s=now_s,
+        )
+        results.append(expired_tap)
+
+        global_halt_exists = (root / "state" / "paper" / "GLOBAL_HALT").is_file()
+        armed_exists = (root / "state" / "mainnet" / "ARMED").exists()
+        all_targets_halted = all((root / "state" / "paper" / rel).is_file() for rel in MANAGED_HALT_TARGETS.values())
+
+    summary = {
+        "schema": SCHEMA,
+        "mode": "DRY_RUN_SIM",
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "global_halt_written": global_halt_exists,
+        "all_managed_targets_halted": all_targets_halted,
+        "mainnet_armed_touched": armed_exists,
+        "sent_reply_count": len(sent_messages),
+        "codes": [r.code for r in results],
+    }
+    return summary | {
+        "sim_sha256": hashlib.sha256(
+            json.dumps(summary, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+    }
+
+
+def _parse_strict_chat_id_str(raw: str | None) -> int:
+    if raw is None or not re.fullmatch(r"-?[1-9][0-9]{0,18}", raw.strip()):
+        raise KillSwitchConfigError(
+            "INVALID_OWNER_CHAT_ID",
+            "owner_chat_id must be a non-zero integer string (wildcards/empty rejected)",
+        )
+    return int(raw.strip())
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="APEX Audit A9 Zero-Trust Telegram Kill-Switch Bot")
+    parser.add_argument("--check-config", action="store_true", help="Validate config fail-closed without network I/O")
+    parser.add_argument("--dry-run-sim", action="store_true", help="Run isolated offline simulation in temp dir")
+    parser.add_argument("--root", type=Path, default=Path("."), help="Repository root directory")
+    parser.add_argument("--owner-chat-id", default=None, help="Explicit integer owner chat ID (or env var)")
+    args = parser.parse_args(argv)
+
+    if args.dry_run_sim:
+        print(json.dumps(run_dry_run_simulation(), indent=2))
+        return 0
+
+    if args.check_config:
+        raw_cid = args.owner_chat_id if args.owner_chat_id is not None else os.environ.get(OWNER_CHAT_ID_ENV_VAR)
+        try:
+            cid = _parse_strict_chat_id_str(raw_cid)
+            token = os.environ.get(BOT_TOKEN_ENV_VAR) or None
+            cfg = KillSwitchConfig(root=args.root, owner_chat_id=cid, bot_token=token)
+        except KillSwitchConfigError as exc:
+            print(json.dumps({"ok": False, "code": exc.code, "message": exc.message}, indent=2))
+            return 2
+        print(json.dumps({"ok": True, "config": cfg.sanitized_summary()}, indent=2))
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
