@@ -1,0 +1,1421 @@
+/**
+ * Offline test suite for deploy/fleet_supervisor.mjs (Wave 21-E, Pure Lane A).
+ *
+ *   node --test deploy/test/fleet_supervisor.test.mjs
+ *
+ * Every supervision test spawns REAL lightweight `node -e` children inside os.tmpdir() (no network, no repository
+ * state): a per-test `t.after` shuts each supervisor down and a file-level `after` hook SIGKILLs anything left, so a
+ * failing test cannot leave a process behind. apex/security_audit.py scans this directory, so every secret-shaped
+ * fixture below is assembled at runtime with join(): no contiguous key, token or private-RPC literal exists in the
+ * source.
+ */
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import * as fleet from "../fleet_supervisor.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SUPERVISOR = path.resolve(HERE, "..", "fleet_supervisor.mjs");
+const REPO_ROOT = path.resolve(HERE, "..", "..");
+const IS_WIN = process.platform === "win32";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Synthetic secrets, built at runtime so the audit never sees a literal.
+// ---------------------------------------------------------------------------------------------------------------
+const j = (...parts) => parts.join("");
+const HEX64 = j("0x", "ab".repeat(32));
+const BARE64 = "cd".repeat(32);
+const BEARER = j("Bear", "er ", "Q".repeat(24));
+const SK_KEY = j("sk", "-proj-", "Z".repeat(30));
+const GH_KEY = j("gh", "p_", "Q".repeat(30));
+const AWS_KEY = j("AK", "IA", "B".repeat(16));
+const RPC_QUICK = j("https://", "name.quik", "node.pro/", "T".repeat(24), "/");
+const RPC_ALCH = j("https://", "eth-mainnet.g.alch", "emy.com/v2/", "K".repeat(24));
+const RPC_INFURA = j("wss://", "mainnet.infu", "ra.io/ws/v3/", "I".repeat(32));
+const PEM = j("-----BEGIN ", "PRIVATE", " KEY-----\n", "MIIE".repeat(8), "\n-----END ", "PRIVATE", " KEY-----");
+const KV_SECRET = j("PRIVATE", "_KEY=", "c".repeat(40));
+const RAW_SECRETS = [HEX64, BARE64, "Q".repeat(24), SK_KEY, GH_KEY, AWS_KEY, "T".repeat(24), "K".repeat(24), "I".repeat(32), "c".repeat(40), "MIIEMIIE"];
+
+// ---------------------------------------------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------------------------------------------
+const tmpDirs = [];
+const supervisors = [];
+
+after(async () => {
+  for (const s of supervisors) {
+    try {
+      await s.shutdown("test_cleanup");
+    } catch {
+      /* best effort */
+    }
+    s.killAllNow();
+  }
+  for (const d of tmpDirs) {
+    try {
+      fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      /* temp dir may still be held by a dying child: harmless */
+    }
+  }
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const test = (name, fn) => it(name, { timeout: 90_000 }, fn);
+
+function mkTmp(prefix = "apex-fleet-") {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+}
+
+async function waitFor(fn, { timeout = 20_000, interval = 20, what = "condition" } = {}) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    let v;
+    try {
+      v = await fn();
+    } catch {
+      v = null;
+    }
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(interval);
+  }
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+/** The test process's environment with every arming flag removed. */
+function cleanEnv(extra = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) if (!/ARMED$/i.test(k) && !k.startsWith("APEX_FLEET_")) env[k] = v;
+  return { ...env, ...extra };
+}
+
+const FAST = {
+  tickMs: 20,
+  gracefulStopMs: 1500,
+  crashWindowMs: 3_600_000,
+  maxCrashesInWindow: 100,
+  backoffBaseMs: 40,
+  backoffMaxMs: 160,
+  stableRunMs: 600_000,
+  heartbeatStaleMs: 600_000,
+  heartbeatGraceMs: 300,
+  statusIntervalMs: 50,
+  eventsMaxBytes: 1024 * 1024,
+  eventsKeep: 3,
+  onceTimeoutMs: 20_000,
+};
+
+const PRELUDE = `
+const fs = require("fs"), path = require("path");
+const dir = process.env.APEX_FLEET_STATE_DIR;
+const halt = path.join(dir, "HALT");
+const status = path.join(dir, "keeper_status.json");
+fs.mkdirSync(dir, { recursive: true });
+const beat = () => fs.writeFileSync(status, JSON.stringify({ heartbeat_ms: Date.now(), mode: "DRY_RUN" }));
+const haltWatch = () => { if (fs.existsSync(halt)) process.exit(3); };
+`;
+const SCRIPTS = {
+  healthy: `${PRELUDE} beat(); setInterval(() => { beat(); haltWatch(); }, 30);`,
+  healthyOnce: `${PRELUDE} beat(); process.exit(0);`,
+  crash: "process.exit(1);",
+  failOnce: "process.exit(2);",
+  hangForever: "setInterval(() => {}, 1000);",
+  crashAfter400: "setTimeout(() => process.exit(1), 400);",
+  selfHalt: `${PRELUDE} fs.writeFileSync(halt, "breaker tripped"); process.exit(3);`,
+  staleHeartbeat: `${PRELUDE} beat(); setInterval(haltWatch, 30);`,
+  futureHeartbeat: `${PRELUDE} const f = () => fs.writeFileSync(status, JSON.stringify({ heartbeat_ms: Date.now() + 3600000 })); f(); setInterval(() => { f(); haltWatch(); }, 30);`,
+  stubborn: `${PRELUDE} process.on("SIGTERM", () => {}); beat(); setInterval(beat, 30);`,
+  envDump: `${PRELUDE} fs.writeFileSync(path.join(dir, "env.json"), JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /ARMED/i.test(k))))); beat(); setInterval(() => { beat(); haltWatch(); }, 30);`,
+  noisy: `const s = JSON.parse(process.env.FLEET_TEST_SECRETS); for (const x of s) { console.log("out " + x); console.error("err " + x); } setTimeout(() => process.exit(1), 250);`,
+};
+
+function fake(id, script, extra = {}) {
+  return {
+    id,
+    label: id,
+    command: process.execPath,
+    args: ["-e", script],
+    onceArgs: ["-e", script],
+    statusFile: "keeper_status.json",
+    liveArmedKey: `${id.toUpperCase()}_LIVE_ARMED`,
+    ...extra,
+  };
+}
+
+/** Build a supervisor over fake bots; cleanup is registered on the test context. */
+function makeSup(ctx, { fleet: table, root = mkTmp(), tunables = {}, env = {}, bots, only, probe, lock = false, paths } = {}) {
+  const cfg = fleet.resolveConfig({ root, fleet: table, tunables: { ...FAST, ...tunables }, bots, only, paths });
+  const s = new fleet.FleetSupervisor({ cfg, env: cleanEnv(env), probe, lock });
+  supervisors.push(s);
+  ctx.after(async () => {
+    await s.shutdown("test_cleanup");
+    s.killAllNow();
+  });
+  return { s, cfg, root, stateRoot: cfg.stateRoot, botDir: (id) => path.join(cfg.stateRoot, id) };
+}
+
+const readStatus = (cfg) => JSON.parse(fs.readFileSync(cfg.paths.status, "utf8"));
+const readEvents = (cfg, file = cfg.paths.events) =>
+  fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const eventsOf = (cfg, type, bot) => readEvents(cfg).filter((e) => e.type === type && (bot === undefined || e.bot === bot));
+const botState = (t, id) => t.s.bots.get(id);
+
+/** Stub entry points at the real repository-relative paths, so the CLI can be driven end to end in a temp root. */
+const STUB = `
+import fs from "node:fs";
+import path from "node:path";
+const dir = process.env.APEX_FLEET_STATE_DIR;
+fs.mkdirSync(dir, { recursive: true });
+const armed = Object.fromEntries(Object.entries(process.env).filter(([k]) => /ARMED$/i.test(k)));
+fs.writeFileSync(path.join(dir, "stub_args.json"), JSON.stringify({ argv: process.argv.slice(2), armed }));
+const statusName = process.env.APEX_FLEET_BOT_ID === "pga_gas_optimizer" ? "fee_advisory.json" : "keeper_status.json";
+const beat = () => fs.writeFileSync(path.join(dir, statusName), JSON.stringify({ heartbeat_ms: Date.now() }));
+beat();
+if (process.argv.includes("--once")) process.exit(0);
+const started = Date.now();
+setInterval(() => {
+  beat();
+  if (fs.existsSync(path.join(dir, "HALT")) || Date.now() - started > 60000) process.exit(3);
+}, 30);
+`;
+
+function makeStubTree(root, ids = fleet.FLEET.map((b) => b.id).filter((id) => id !== "hypercore_evm_arb")) {
+  for (const spec of fleet.FLEET) {
+    if (!ids.includes(spec.id)) continue;
+    const file = path.join(root, spec.entry);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, STUB);
+  }
+  return root;
+}
+
+function runCli(args, { env = cleanEnv(), timeout = 60_000 } = {}) {
+  return spawnSync(process.execPath, [SUPERVISOR, ...args], { env, encoding: "utf8", timeout, windowsHide: true });
+}
+
+// ===============================================================================================================
+describe("redaction and secret scrubbing", () => {
+  test("redactUrl keeps only scheme://host for private RPC endpoints", () => {
+    assert.equal(fleet.redactUrl(RPC_QUICK), "https://name.quiknode.pro/***");
+    assert.equal(fleet.redactUrl(RPC_ALCH), "https://eth-mainnet.g.alchemy.com/***");
+    assert.equal(fleet.redactUrl(RPC_INFURA), "wss://mainnet.infura.io/***");
+    const withUserinfo = j("https://user:", "pw".repeat(8), "@host.example:8545/path?x=1");
+    assert.equal(fleet.redactUrl(withUserinfo), "https://host.example:8545/***");
+  });
+
+  test("redactUrl leaves bare hosts and sentence punctuation alone and masks unsafe authorities", () => {
+    assert.equal(fleet.redactUrl("https://host.example"), "https://host.example");
+    assert.equal(fleet.redactUrl("(https://host.example)"), "(https://host.example)");
+    // after a path, everything up to the end of the token is masked (same rule as the sealed kit's redactUrl)
+    assert.equal(fleet.redactUrl("see https://host.example/."), "see https://host.example/***");
+    assert.equal(fleet.redactUrl("https://ho st"), "https://ho st");
+    assert.match(fleet.redactUrl("https://us$er@@evil/"), /\*\*\*/);
+  });
+
+  test("redactUrl accepts errors and never throws", () => {
+    const out = fleet.redactUrl(new Error(`rpc failed ${RPC_ALCH}`));
+    assert.ok(!out.includes("K".repeat(24)));
+    assert.equal(fleet.redactUrl(null), "");
+    assert.equal(fleet.redactUrl(undefined), "");
+    assert.equal(fleet.redactUrl(5), "5");
+    assert.equal(fleet.redactUrl({ toString() { throw new Error("boom"); } }), "[unprintable]");
+  });
+
+  test("scrubSecrets masks every secret shape", () => {
+    const raw = [`rpc ${RPC_QUICK}`, HEX64, BARE64, BEARER, SK_KEY, GH_KEY, AWS_KEY, KV_SECRET, PEM].join("\n");
+    const out = fleet.scrubSecrets(raw);
+    for (const s of RAW_SECRETS) assert.ok(!out.includes(s), `leaked ${s.slice(0, 6)}...`);
+    assert.match(out, /\[REDACTED/);
+    assert.match(out, /Bearer \[REDACTED\]/);
+    assert.match(out, /PRIVATE_KEY=\[REDACTED\]/);
+  });
+
+  test("scrubSecrets leaves ordinary log text intact", () => {
+    const line = "bot mev_bot exited code=1 signal=null after 1234ms heartbeat_ms=1700000000000";
+    assert.equal(fleet.scrubSecrets(line), line);
+  });
+
+  test("scrubDeep masks secret-named keys, scrubs strings and stays JSON-safe", () => {
+    const cyclic = { name: "c" };
+    cyclic.self = cyclic;
+    const out = fleet.scrubDeep({
+      api_key: "x",
+      nested: { Authorization: "abc", ok: "fine" },
+      list: [HEX64],
+      n: NaN,
+      inf: Infinity,
+      big: 10n,
+      when: new Date(0),
+      fn: () => 1,
+      err: new Error(`bad ${RPC_QUICK}`),
+      cyclic,
+    });
+    assert.equal(out.api_key, "[REDACTED]");
+    assert.equal(out.nested.Authorization, "[REDACTED]");
+    assert.equal(out.nested.ok, "fine");
+    assert.equal(out.list[0], "0x[REDACTED_HEX64]");
+    assert.equal(out.n, null);
+    assert.equal(out.inf, null);
+    assert.equal(out.big, "10");
+    assert.equal(out.when, "1970-01-01T00:00:00.000Z");
+    assert.equal(out.fn, null);
+    assert.ok(!out.err.includes("T".repeat(24)));
+    assert.doesNotThrow(() => JSON.stringify(out));
+  });
+});
+
+// ===============================================================================================================
+describe("environment hardening: every *_LIVE_ARMED is forced to 0", () => {
+  const spec = (extra = {}) => ({ id: "mev_bot", liveArmedKey: "APEX_MEV_LIVE_ARMED", stateDir: "/x/y", allowLive: false, ...extra });
+  const armedValues = (env) => Object.entries(env).filter(([k]) => /ARMED$/i.test(k));
+
+  test("strips and zeroes every discovered arming key, including unknown names and other spellings", () => {
+    const parent = {
+      PATH: "/usr/bin",
+      APEX_MEV_LIVE_ARMED: "1",
+      SOME_NEW_BOT_LIVE_ARMED: "1",
+      sui_mev_live_armed: "1",
+      APEX_DEPLOY_ARMED: "1",
+      APEX_FLEET_LIVE_ARMED: "1",
+    };
+    const child = fleet.buildChildEnv(parent, spec());
+    for (const [k, v] of armedValues(child)) assert.equal(v, "0", `${k} must be 0`);
+    assert.equal(child.SOME_NEW_BOT_LIVE_ARMED, "0");
+    assert.equal(child.APEX_DEPLOY_ARMED, "0");
+    assert.equal(child.APEX_FLEET_LIVE_ARMED, "0");
+    assert.ok(!("sui_mev_live_armed" in child), "lower-case spelling must be stripped");
+    assert.equal(child.SUI_MEV_LIVE_ARMED, "0");
+    assert.equal(child.PATH, "/usr/bin");
+  });
+
+  test("every fleet arming key is present and explicit 0 even when the parent has none", () => {
+    const child = fleet.buildChildEnv({}, { id: "x" });
+    for (const b of fleet.FLEET) assert.equal(child[b.liveArmedKey], "0", b.liveArmedKey);
+    assert.equal(child.APEX_JITO_LIVE_ARMED, "0");
+    assert.equal(child.APEX_FELIX_LIVE_ARMED, "0");
+  });
+
+  test("APEX_FLEET_LIVE_ARMED=1 alone never arms a bot that has not opted in", () => {
+    const child = fleet.buildChildEnv({ APEX_FLEET_LIVE_ARMED: "1", APEX_MEV_LIVE_ARMED: "1" }, spec(), { fleetLiveArmed: true });
+    assert.equal(child.APEX_MEV_LIVE_ARMED, "0");
+  });
+
+  test("allowLive without the fleet flag stays 0", () => {
+    for (const armed of [false, undefined, "true", 1]) {
+      const child = fleet.buildChildEnv({ APEX_MEV_LIVE_ARMED: "1" }, spec({ allowLive: true }), { fleetLiveArmed: armed });
+      assert.equal(child.APEX_MEV_LIVE_ARMED, "0", `fleetLiveArmed=${String(armed)}`);
+    }
+  });
+
+  test("fleet flag + allowLive + operator value exactly 1 arms only that bot's own key", () => {
+    const parent = { APEX_MEV_LIVE_ARMED: "1", SUI_MEV_LIVE_ARMED: "1", KEEPER_LIVE_ARMED: "1" };
+    const child = fleet.buildChildEnv(parent, spec({ allowLive: true }), { fleetLiveArmed: true });
+    assert.equal(child.APEX_MEV_LIVE_ARMED, "1");
+    assert.equal(child.SUI_MEV_LIVE_ARMED, "0");
+    assert.equal(child.KEEPER_LIVE_ARMED, "0");
+    assert.equal(armedValues(child).filter(([, v]) => v === "1").length, 1);
+  });
+
+  test("an operator value that is not exactly 1 (or is ambiguous) never arms", () => {
+    for (const v of ["true", " 1", "01", "yes", "0", ""]) {
+      const child = fleet.buildChildEnv({ APEX_MEV_LIVE_ARMED: v }, spec({ allowLive: true }), { fleetLiveArmed: true });
+      assert.equal(child.APEX_MEV_LIVE_ARMED, "0", JSON.stringify(v));
+    }
+    const conflicting = fleet.buildChildEnv({ APEX_MEV_LIVE_ARMED: "1", apex_mev_live_armed: "0" }, spec({ allowLive: true }), { fleetLiveArmed: true });
+    assert.equal(conflicting.APEX_MEV_LIVE_ARMED, "0");
+  });
+
+  test("never mutates the parent environment and tags the child as supervised", () => {
+    const parent = Object.freeze({ APEX_MEV_LIVE_ARMED: "1", KEEP: "me" });
+    const child = fleet.buildChildEnv(parent, spec());
+    assert.equal(parent.APEX_MEV_LIVE_ARMED, "1");
+    assert.equal(child.KEEP, "me");
+    assert.equal(child.APEX_FLEET_SUPERVISED, "1");
+    assert.equal(child.APEX_FLEET_BOT_ID, "mev_bot");
+    assert.equal(child.APEX_FLEET_STATE_DIR, "/x/y");
+  });
+
+  test("the opt-in path reaches a real child: only the opted-in bot sees 1, and the passthrough is logged", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.envDump), fake("bravo", SCRIPTS.envDump)],
+      bots: { alpha: { allowLive: true } },
+      env: { APEX_FLEET_LIVE_ARMED: "1", ALPHA_LIVE_ARMED: "1", BRAVO_LIVE_ARMED: "1" },
+    });
+    t.s.start();
+    const alpha = await waitFor(() => JSON.parse(fs.readFileSync(path.join(t.botDir("alpha"), "env.json"), "utf8")), { what: "alpha env dump" });
+    const bravo = await waitFor(() => JSON.parse(fs.readFileSync(path.join(t.botDir("bravo"), "env.json"), "utf8")), { what: "bravo env dump" });
+    assert.equal(alpha.ALPHA_LIVE_ARMED, "1");
+    assert.equal(alpha.BRAVO_LIVE_ARMED, "0");
+    assert.equal(alpha.APEX_FLEET_LIVE_ARMED, "0", "the fleet flag itself is never handed down");
+    for (const [k, v] of Object.entries(bravo)) assert.equal(v, "0", `bravo: ${k}`);
+    assert.deepEqual(eventsOf(t.cfg, "LIVE_ARMED_PASSTHROUGH").map((e) => e.bot), ["alpha"]);
+    assert.equal(eventsOf(t.cfg, "BOT_STARTED", "alpha")[0].live_armed_effective, "1");
+    assert.equal(eventsOf(t.cfg, "BOT_STARTED", "bravo")[0].live_armed_effective, "0");
+    await t.s.shutdown();
+  });
+
+  test("fleetArmedFromEnv arms only on exactly 1 and flags odd values", () => {
+    assert.deepEqual(fleet.fleetArmedFromEnv({ APEX_FLEET_LIVE_ARMED: "1" }), { armed: true, note: null });
+    assert.deepEqual(fleet.fleetArmedFromEnv({}), { armed: false, note: null });
+    assert.deepEqual(fleet.fleetArmedFromEnv({ APEX_FLEET_LIVE_ARMED: "0" }), { armed: false, note: null });
+    for (const v of ["true", "yes", " 1", "01", "2"]) {
+      assert.deepEqual(fleet.fleetArmedFromEnv({ APEX_FLEET_LIVE_ARMED: v }), { armed: false, note: "NON_BINARY_VALUE_IGNORED" }, v);
+    }
+  });
+
+  test("running children really see 0 for every arming key, even with the operator environment fully armed", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.envDump), fake("bravo", SCRIPTS.envDump)],
+      env: { APEX_FLEET_LIVE_ARMED: "1", ALPHA_LIVE_ARMED: "1", BRAVO_LIVE_ARMED: "1", APEX_MEV_LIVE_ARMED: "1" },
+    });
+    t.s.start();
+    for (const id of ["alpha", "bravo"]) {
+      const dump = await waitFor(() => JSON.parse(fs.readFileSync(path.join(t.botDir(id), "env.json"), "utf8")), { what: `${id} env dump` });
+      assert.ok(Object.keys(dump).length >= 3, "child received the arming keys");
+      for (const [k, v] of Object.entries(dump)) assert.equal(v, "0", `${id}: ${k}`);
+    }
+    assert.equal(botState(t, "alpha").liveEffective, "0");
+    await t.s.shutdown();
+  });
+});
+
+// ===============================================================================================================
+describe("fleet table, configuration and plan", () => {
+  test("the fleet is exactly the ten zero-capital bots, frozen, with unique valid arming keys", () => {
+    assert.deepEqual(
+      fleet.FLEET.map((b) => b.id),
+      ["mev_bot", "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "pga_gas_optimizer", "sol_jito_bot", "stablecoin_depeg_bot", "hypercore_evm_arb"],
+    );
+    const keys = fleet.FLEET.map((b) => b.liveArmedKey);
+    assert.equal(new Set(keys).size, keys.length);
+    for (const k of keys) assert.match(k, /^[A-Z0-9_]+_LIVE_ARMED$/);
+    assert.ok(Object.isFrozen(fleet.FLEET));
+    assert.throws(() => fleet.FLEET.push({}), TypeError);
+    assert.ok(fleet.FLEET.every((b) => b.allowLive === undefined), "no bot opts into live by default");
+  });
+
+  test("against this repository every runner entry exists except the not-yet-built hypercore runner", () => {
+    const cfg = fleet.resolveConfig({ root: REPO_ROOT });
+    const deployed = cfg.bots.filter((b) => b.deployed).map((b) => b.id);
+    assert.equal(deployed.length, 9);
+    assert.ok(!deployed.includes("hypercore_evm_arb"));
+    const ghost = cfg.bots.find((b) => b.id === "hypercore_evm_arb");
+    assert.equal(ghost.reason, "ENTRY_NOT_FOUND");
+    for (const b of cfg.bots.filter((x) => x.deployed)) {
+      assert.ok(fs.statSync(path.join(REPO_ROOT, b.entry)).isFile(), b.entry);
+      assert.ok(b.cwd === REPO_ROOT && b.haltFile.startsWith(path.join(REPO_ROOT, "state", "paper")), b.id);
+    }
+  });
+
+  test("resolveConfig rejects unknown, out-of-range and inconsistent settings", () => {
+    const root = mkTmp();
+    assert.throws(() => fleet.resolveConfig({ root, tunables: { nope: 1 } }), fleet.ConfigError);
+    assert.throws(() => fleet.resolveConfig({ root, tunables: { tickMs: 5 } }), /tickMs/);
+    assert.throws(() => fleet.resolveConfig({ root, tunables: { tickMs: 20.5 } }), fleet.ConfigError);
+    assert.throws(() => fleet.resolveConfig({ root, tunables: { backoffBaseMs: 2000, backoffMaxMs: 1000 } }), /backoffBaseMs/);
+    assert.throws(() => fleet.resolveConfig({ root, tunables: JSON.parse('{"__proto__": 1}') }), fleet.ConfigError);
+    assert.throws(() => fleet.resolveConfig({ root, bots: { nope: {} } }), /unknown bot/);
+    assert.throws(() => fleet.resolveConfig({ root, only: ["nope"] }), /unknown bot/);
+    assert.throws(() => fleet.resolveConfig({ root, bots: { mev_bot: { command: "evil" } } }), /unsupported override/);
+    assert.throws(() => fleet.resolveConfig({ root, bots: { mev_bot: { allowLive: "yes" } } }), /boolean/);
+    assert.throws(() => fleet.resolveConfig({ root, bots: { mev_bot: { runArgs: ["--poll-ms", "$(id)"] } } }), /argument/);
+    assert.throws(() => fleet.resolveConfig({ root, bots: { mev_bot: { heartbeatStaleMs: 1 } } }), /heartbeatStaleMs/);
+  });
+
+  test("resolveConfig rejects hostile fleet tables (ids, traversal, duplicates, file names)", () => {
+    const root = mkTmp();
+    const cmd = (extra) => ({ command: "node", args: [], ...extra });
+    assert.throws(() => fleet.resolveConfig({ root, fleet: [cmd({ id: "Bad-ID" })] }), /invalid bot id/);
+    assert.throws(() => fleet.resolveConfig({ root, fleet: [cmd({ id: "x", stateDir: "../escape" })] }), /state root/);
+    assert.throws(() => fleet.resolveConfig({ root, fleet: [{ id: "x", entry: "../outside.mjs" }] }), /repository root/);
+    assert.throws(() => fleet.resolveConfig({ root, fleet: [cmd({ id: "x", statusFile: "a/b.json" })] }), /plain file name/);
+    assert.throws(() => fleet.resolveConfig({ root, fleet: [cmd({ id: "x" }), cmd({ id: "x" })] }), /duplicate/);
+  });
+
+  test("loadConfigFile accepts tunables + bot overrides and rejects everything else", () => {
+    const dir = mkTmp();
+    const write = (name, text) => {
+      const f = path.join(dir, name);
+      fs.writeFileSync(f, text);
+      return f;
+    };
+    const ok = fleet.loadConfigFile(write("ok.json", JSON.stringify({ tunables: { tickMs: 250 }, bots: { mev_bot: { allowLive: true } } })));
+    assert.equal(ok.tunables.tickMs, 250);
+    assert.throws(() => fleet.loadConfigFile(write("fleet.json", JSON.stringify({ fleet: [] }))), /unsupported config key/);
+    assert.throws(() => fleet.loadConfigFile(write("bad.json", "{nope")), /not valid JSON/);
+    assert.throws(() => fleet.loadConfigFile(write("arr.json", "[]")), /JSON object/);
+    assert.throws(() => fleet.loadConfigFile(write("tun.json", JSON.stringify({ tunables: [] }))), /tunables must be an object/);
+    assert.throws(() => fleet.loadConfigFile(write("big.json", JSON.stringify({ tunables: { pad: "x".repeat(70_000) } }))), /64 KiB/);
+    assert.throws(() => fleet.loadConfigFile(path.join(dir, "missing.json")), /cannot read/);
+  });
+
+  test("buildPlan marks the missing runner NOT_DEPLOYED, forces every arming key to 0 and writes nothing", () => {
+    const root = makeStubTree(mkTmp());
+    const cfg = fleet.resolveConfig({ root });
+    const plan = fleet.buildPlan(cfg, cleanEnv({ APEX_MEV_LIVE_ARMED: "1" }));
+    assert.equal(plan.mode, "DRY_RUN_PLAN");
+    assert.equal(plan.summary.bots, 10);
+    assert.equal(plan.summary.supervised, 9);
+    assert.equal(plan.summary.not_deployed, 1);
+    assert.equal(plan.summary.live_armed_effective, 0);
+    assert.match(plan.bots.find((b) => b.id === "hypercore_evm_arb").plan, /^NOT_DEPLOYED/);
+    for (const b of plan.bots) {
+      assert.equal(b.live_armed_effective, "0", b.id);
+      assert.ok(b.armed_keys_forced_to_zero.includes(b.live_armed_key), b.id);
+      assert.ok(b.run_command[0] === "node" && !path.isAbsolute(b.run_command[1] ?? "x"), b.id);
+    }
+    assert.ok(!fs.existsSync(cfg.stateRoot), "the plan must not create the state directory");
+  });
+
+  test("buildPlan shows 1 only for the single bot that opted in with the fleet flag and its own key", () => {
+    const root = makeStubTree(mkTmp());
+    const cfg = fleet.resolveConfig({ root, bots: { sui_mev_bot: { allowLive: true } } });
+    const env = cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", SUI_MEV_LIVE_ARMED: "1", APEX_MEV_LIVE_ARMED: "1" });
+    const plan = fleet.buildPlan(cfg, env);
+    assert.deepEqual(plan.bots.filter((b) => b.live_armed_effective === "1").map((b) => b.id), ["sui_mev_bot"]);
+    assert.equal(plan.summary.live_armed_effective, 1);
+    assert.equal(plan.fleet_live_armed, true);
+  });
+
+  test("--only disables every other bot in the plan", () => {
+    const root = makeStubTree(mkTmp());
+    const plan = fleet.buildPlan(fleet.resolveConfig({ root, only: ["mev_bot", "sol_jito_bot"] }), cleanEnv());
+    assert.equal(plan.summary.supervised, 2);
+    assert.equal(plan.summary.disabled, 8);
+    assert.deepEqual(plan.bots.filter((b) => b.plan === "SUPERVISE").map((b) => b.host_profile).sort(), ["solana", "tokyo"]);
+  });
+});
+
+// ===============================================================================================================
+describe("heartbeat reader", () => {
+  const write = (dir, name, body) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, typeof body === "string" ? body : JSON.stringify(body));
+    return f;
+  };
+
+  test("reads heartbeat_ms, asOfUtc and falls back to mtime", () => {
+    const dir = mkTmp();
+    const now = Date.now();
+    const a = fleet.readHeartbeat(write(dir, "a.json", { heartbeat_ms: now - 2000 }), now);
+    assert.deepEqual([a.ok, a.source, a.age_ms], [true, "heartbeat_ms", 2000]);
+    const b = fleet.readHeartbeat(write(dir, "b.json", { asOfUtc: new Date(now - 3000).toISOString() }), now);
+    assert.deepEqual([b.ok, b.source, b.age_ms], [true, "asOfUtc", 3000]);
+    const c = fleet.readHeartbeat(write(dir, "c.json", { mode: "DRY_RUN" }), now);
+    assert.deepEqual([c.ok, c.source], [true, "mtime"]);
+    assert.ok(c.age_ms < 10_000);
+    const d = fleet.readHeartbeat(write(dir, "d.json", "{ not json"), now);
+    assert.deepEqual([d.ok, d.source], [true, "mtime"]);
+  });
+
+  test("missing, future-dated and non-file heartbeats are not ok", () => {
+    const dir = mkTmp();
+    const now = Date.now();
+    assert.deepEqual(fleet.readHeartbeat(path.join(dir, "nope.json"), now).reason, "MISSING");
+    const future = fleet.readHeartbeat(write(dir, "f.json", { heartbeat_ms: now + 3_600_000 }), now);
+    assert.deepEqual([future.ok, future.reason], [false, "FUTURE_DATED"]);
+    const near = fleet.readHeartbeat(write(dir, "n.json", { heartbeat_ms: now + 1000 }), now);
+    assert.equal(near.ok, true);
+    assert.equal(near.age_ms, 0);
+    assert.equal(fleet.readHeartbeat(dir, now).reason, "NOT_A_FILE");
+  });
+});
+
+// ===============================================================================================================
+describe("supervision, backoff and crash-loop quarantine", () => {
+  test("starts every enabled bot and writes a valid status file", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy)] });
+    t.s.start();
+    const st = await waitFor(() => {
+      const s = readStatus(t.cfg);
+      return s.bots.alpha.state === "RUNNING" && s.bots.bravo.state === "RUNNING" && s;
+    });
+    assert.equal(st.schema, fleet.STATUS_SCHEMA);
+    assert.equal(st.clock, "pc_ms");
+    assert.equal(st.supervisor.state, "RUNNING");
+    assert.equal(st.supervisor.fleet_live_armed, false);
+    assert.notEqual(st.bots.alpha.pid, st.bots.bravo.pid);
+    for (const id of ["alpha", "bravo"]) {
+      assert.ok(pidAlive(st.bots[id].pid), `${id} alive`);
+      assert.equal(st.bots[id].live_armed_effective, "0");
+      assert.equal(st.bots[id].total_starts, 1);
+    }
+    const pids = [st.bots.alpha.pid, st.bots.bravo.pid];
+    await t.s.shutdown();
+    for (const pid of pids) assert.ok(!pidAlive(pid), `pid ${pid} must be gone after shutdown`);
+  });
+
+  test("a crashing bot restarts while its healthy sibling is never touched", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.crash), fake("bravo", SCRIPTS.healthy)] });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").totalStarts >= 3, { what: "alpha restarted 3 times" });
+    const bravo = botState(t, "bravo");
+    assert.equal(bravo.totalStarts, 1);
+    assert.equal(bravo.state, "RUNNING");
+    assert.ok(bravo.alive());
+    assert.equal(bravo.totalFailures, 0);
+    await t.s.shutdown();
+  });
+
+  test("backoff doubles from the base and caps at the maximum", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.crash)], tunables: { backoffBaseMs: 40, backoffMaxMs: 160 } });
+    t.s.start();
+    await waitFor(() => eventsOf(t.cfg, "BOT_BACKOFF", "alpha").length >= 5, { what: "five backoffs" });
+    const seq = eventsOf(t.cfg, "BOT_BACKOFF", "alpha").slice(0, 5);
+    assert.deepEqual(seq.map((e) => e.backoff_ms), [40, 80, 160, 160, 160]);
+    assert.deepEqual(seq.map((e) => e.consecutive_failures), [1, 2, 3, 4, 5]);
+    await t.s.shutdown();
+  });
+
+  test("a run that lasts stableRunMs resets the backoff exponent", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.crashAfter400)],
+      tunables: { stableRunMs: 200, backoffBaseMs: 40, backoffMaxMs: 640 },
+    });
+    t.s.start();
+    await waitFor(() => eventsOf(t.cfg, "BOT_BACKOFF", "alpha").length >= 3, { what: "three backoffs" });
+    const seq = eventsOf(t.cfg, "BOT_BACKOFF", "alpha").slice(0, 3);
+    assert.deepEqual(seq.map((e) => e.backoff_ms), [40, 40, 40]);
+    assert.deepEqual(seq.map((e) => e.consecutive_failures), [1, 1, 1]);
+    await t.s.shutdown();
+  });
+
+  test("a crash loop is quarantined without harming siblings, and stays quarantined", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.crash), fake("bravo", SCRIPTS.healthy)],
+      tunables: { maxCrashesInWindow: 3 },
+    });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "QUARANTINED", { what: "alpha quarantined" });
+    const alpha = botState(t, "alpha");
+    assert.equal(alpha.totalStarts, 3);
+    await sleep(500);
+    assert.equal(alpha.totalStarts, 3, "no spawn after quarantine");
+    assert.equal(alpha.state, "QUARANTINED");
+    const bravo = botState(t, "bravo");
+    assert.equal(bravo.state, "RUNNING");
+    assert.equal(bravo.totalStarts, 1);
+    const q = eventsOf(t.cfg, "BOT_QUARANTINED", "alpha");
+    assert.equal(q.length, 1);
+    assert.equal(q[0].crashes_in_window, 3);
+    const st = readStatus(t.cfg);
+    assert.equal(st.summary.QUARANTINED, 1);
+    assert.equal(st.summary.RUNNING, 1);
+    assert.ok(st.bots.alpha.quarantined_since_ms > 0);
+    assert.ok(!fs.existsSync(path.join(t.botDir("alpha"), "HALT")), "quarantine never writes a HALT file");
+    assert.ok(!fs.existsSync(path.join(t.botDir("bravo"), "HALT")));
+    await t.s.shutdown();
+  });
+
+  test("crashes spaced further apart than the rolling window never quarantine", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.crash)],
+      tunables: { crashWindowMs: 100, maxCrashesInWindow: 3, backoffBaseMs: 150, backoffMaxMs: 150 },
+    });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").totalStarts >= 5, { what: "five spaced crashes" });
+    assert.notEqual(botState(t, "alpha").state, "QUARANTINED");
+    assert.equal(eventsOf(t.cfg, "BOT_QUARANTINED").length, 0);
+    assert.ok(botState(t, "alpha").crashTimes.length <= 2);
+    await t.s.shutdown();
+  });
+
+  test("the owner's release marker un-quarantines a bot with fresh counters", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.crash)], tunables: { maxCrashesInWindow: 3 } });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "QUARANTINED");
+    const marker = path.join(t.stateRoot, "fleet_release", "alpha");
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, "");
+    await waitFor(() => botState(t, "alpha").totalStarts > 3, { what: "restart after release" });
+    assert.ok(!fs.existsSync(marker), "marker consumed");
+    assert.equal(eventsOf(t.cfg, "QUARANTINE_RELEASED", "alpha").length, 1);
+    await waitFor(() => botState(t, "alpha").state === "QUARANTINED" && botState(t, "alpha").totalStarts === 6, { what: "re-quarantined after 3 fresh crashes" });
+    await t.s.shutdown();
+  });
+
+  test("a bot whose binary cannot be spawned is a counted crash, quarantined, and the supervisor survives", async (ctx) => {
+    const missing = path.join(mkTmp(), "no-such-binary");
+    const t = makeSup(ctx, {
+      fleet: [fake("ghost", "", { command: missing }), fake("bravo", SCRIPTS.healthy)],
+      tunables: { maxCrashesInWindow: 3 },
+    });
+    t.s.start();
+    await waitFor(() => botState(t, "ghost").state === "QUARANTINED", { what: "ghost quarantined" });
+    const ghost = botState(t, "ghost");
+    assert.equal(ghost.lastExit.reason, "SPAWN_ERROR");
+    assert.match(ghost.lastExit.error, /ENOENT/);
+    assert.equal(t.s.state, "RUNNING");
+    assert.equal(botState(t, "bravo").state, "RUNNING");
+    await t.s.shutdown();
+  });
+
+  test("exit code 3 with a HALT file is a self-halt: not a crash, resumes only when HALT is deleted", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.selfHalt)] });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "BOT_HALTED", { what: "alpha self-halted" });
+    const alpha = botState(t, "alpha");
+    assert.equal(alpha.totalStarts, 1);
+    assert.equal(alpha.totalFailures, 0);
+    assert.equal(eventsOf(t.cfg, "BOT_SELF_HALTED", "alpha").length, 1);
+    const haltFile = path.join(t.botDir("alpha"), "HALT");
+    assert.equal(fs.readFileSync(haltFile, "utf8"), "breaker tripped", "the bot's own HALT is preserved");
+    await sleep(300);
+    assert.equal(alpha.totalStarts, 1, "no restart while HALT exists");
+    fs.unlinkSync(haltFile);
+    await waitFor(() => alpha.totalStarts >= 2, { what: "resume after the owner deleted HALT" });
+    assert.equal(eventsOf(t.cfg, "BOT_HALT_CLEARED", "alpha").length, 1);
+    await t.s.shutdown();
+  });
+
+  test("a HALT file that exists before the bot would start keeps it unspawned and untouched", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy)] });
+    const haltFile = path.join(t.botDir("alpha"), "HALT");
+    fs.mkdirSync(path.dirname(haltFile), { recursive: true });
+    fs.writeFileSync(haltFile, "owner stop");
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "BOT_HALTED" && botState(t, "bravo").state === "RUNNING");
+    assert.equal(botState(t, "alpha").totalStarts, 0);
+    assert.equal(fs.readFileSync(haltFile, "utf8"), "owner stop");
+    await t.s.shutdown();
+  });
+
+  test("NOT_DEPLOYED and DISABLED bots are never spawned and never counted as crashes", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.healthy), fake("ghost", SCRIPTS.healthy, { deployed: false }), fake("quiet", SCRIPTS.healthy)],
+      bots: { quiet: { enabled: false } },
+    });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "RUNNING");
+    await sleep(200);
+    assert.equal(botState(t, "ghost").state, "NOT_DEPLOYED");
+    assert.equal(botState(t, "quiet").state, "DISABLED");
+    for (const id of ["ghost", "quiet"]) {
+      assert.equal(botState(t, id).totalStarts, 0, id);
+      assert.equal(botState(t, id).totalFailures, 0, id);
+    }
+    assert.equal(readStatus(t.cfg).summary.NOT_DEPLOYED, 1);
+    await t.s.shutdown();
+  });
+
+  test("--only restricts supervision to the named bots", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy)], only: ["alpha"] });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "RUNNING");
+    assert.equal(botState(t, "bravo").state, "DISABLED");
+    assert.equal(botState(t, "bravo").totalStarts, 0);
+    await t.s.shutdown();
+  });
+
+  test("a bug thrown while ticking one bot is contained: the sibling keeps running and the fault is logged", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy)] });
+    const original = t.s.tickBot.bind(t.s);
+    t.s.tickBot = (bot, now) => {
+      if (bot.spec.id === "alpha") throw new Error(`boom ${RPC_QUICK}`);
+      return original(bot, now);
+    };
+    t.s.start();
+    await waitFor(() => botState(t, "bravo").state === "RUNNING");
+    await waitFor(() => eventsOf(t.cfg, "TICK_ERROR", "alpha").length >= 1);
+    assert.equal(botState(t, "alpha").totalStarts, 0);
+    assert.ok(!JSON.stringify(readEvents(t.cfg)).includes("T".repeat(24)), "the error text is redacted");
+    await t.s.shutdown();
+  });
+});
+
+// ===============================================================================================================
+describe("deadman heartbeat watchdog", () => {
+  const DEADMAN = { heartbeatGraceMs: 300, heartbeatStaleMs: 700, maxCrashesInWindow: 100 };
+
+  test("a hung bot with a stale heartbeat is killed and restarted; the healthy sibling is untouched", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.staleHeartbeat), fake("bravo", SCRIPTS.healthy)], tunables: DEADMAN });
+    t.s.start();
+    const bravoPid = await waitFor(() => botState(t, "bravo").pid);
+    await waitFor(() => eventsOf(t.cfg, "DEADMAN_STALE", "alpha").length >= 1, { what: "deadman fired for alpha" });
+    const ev = eventsOf(t.cfg, "DEADMAN_STALE", "alpha")[0];
+    assert.equal(ev.reason, "STALE");
+    assert.ok(ev.age_ms > 700, `age ${ev.age_ms}`);
+    await waitFor(() => botState(t, "alpha").totalStarts >= 2, { what: "alpha restarted" });
+    assert.equal(botState(t, "alpha").lastExit.reason, "DEADMAN_STALE");
+    assert.equal(botState(t, "alpha").totalFailures >= 1, true);
+    assert.equal(botState(t, "bravo").totalStarts, 1);
+    assert.equal(botState(t, "bravo").pid, bravoPid);
+    await t.s.shutdown();
+  });
+
+  test("a running bot that never writes its status file is killed as MISSING after the grace period", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.hangForever)], tunables: { ...DEADMAN, heartbeatGraceMs: 200, heartbeatStaleMs: 400 } });
+    t.s.start();
+    await waitFor(() => eventsOf(t.cfg, "DEADMAN_STALE", "alpha").length >= 1, { what: "deadman for missing status" });
+    assert.equal(eventsOf(t.cfg, "DEADMAN_STALE", "alpha")[0].reason, "MISSING");
+    await t.s.shutdown();
+  });
+
+  test("a future-dated heartbeat is not trusted", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.futureHeartbeat)], tunables: DEADMAN });
+    t.s.start();
+    await waitFor(() => eventsOf(t.cfg, "DEADMAN_STALE", "alpha").length >= 1, { what: "deadman for future heartbeat" });
+    assert.equal(eventsOf(t.cfg, "DEADMAN_STALE", "alpha")[0].reason, "FUTURE_DATED");
+    await t.s.shutdown();
+  });
+
+  test("a bot with no statusFile is exempt from the deadman", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.hangForever, { statusFile: null })], tunables: { ...DEADMAN, heartbeatGraceMs: 100, heartbeatStaleMs: 300 } });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "RUNNING");
+    await sleep(900);
+    assert.equal(botState(t, "alpha").totalStarts, 1);
+    assert.equal(eventsOf(t.cfg, "DEADMAN_STALE").length, 0);
+    await t.s.shutdown();
+  });
+});
+
+// ===============================================================================================================
+describe("GLOBAL_HALT emergency kill switch", () => {
+  const haltOf = (t, id) => path.join(t.botDir(id), "HALT");
+  const readHalt = (t, id) => fs.readFileSync(haltOf(t, id), "utf8");
+
+  test("present before start: nothing is ever spawned, every managed bot gets a marker HALT, status says so", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy), fake("ghost", SCRIPTS.healthy, { deployed: false }), fake("quiet", SCRIPTS.healthy)],
+      bots: { quiet: { enabled: false } },
+    });
+    fs.mkdirSync(t.stateRoot, { recursive: true });
+    fs.writeFileSync(path.join(t.stateRoot, "GLOBAL_HALT"), `sev1 ${BEARER}`);
+    t.s.start();
+    await waitFor(() => t.s.state === "GLOBAL_HALTED");
+    await sleep(200);
+    for (const id of ["alpha", "bravo", "ghost", "quiet"]) assert.equal(botState(t, id).totalStarts, 0, `${id} never spawned`);
+    for (const id of ["alpha", "bravo", "ghost"]) assert.ok(readHalt(t, id).startsWith(fleet.HALT_MARKER), `${id} HALT marker`);
+    assert.ok(!fs.existsSync(haltOf(t, "quiet")), "disabled bots are not managed, so no HALT");
+    assert.equal(eventsOf(t.cfg, "BOT_STARTED").length, 0);
+    const st = readStatus(t.cfg);
+    assert.equal(st.supervisor.state, "GLOBAL_HALTED");
+    assert.equal(st.global_halt.present, true);
+    assert.equal(st.global_halt.path, "state/paper/GLOBAL_HALT");
+    assert.ok(!st.global_halt.note.includes("Q".repeat(24)), "the halt note is scrubbed");
+    await t.s.shutdown();
+  });
+
+  test("appearing while the fleet runs: HALT files first, then SIGTERM to every child, then GLOBAL_HALTED", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy), fake("charlie", SCRIPTS.healthy)] });
+    t.s.start();
+    await waitFor(() => ["alpha", "bravo", "charlie"].every((id) => botState(t, id).alive()));
+    const pids = ["alpha", "bravo", "charlie"].map((id) => botState(t, id).pid);
+    fs.writeFileSync(path.join(t.stateRoot, "GLOBAL_HALT"), "stop everything");
+    await waitFor(() => ["alpha", "bravo", "charlie"].every((id) => botState(t, id).state === "GLOBAL_HALTED"), { what: "all bots halted" });
+    for (const pid of pids) assert.ok(!pidAlive(pid), `pid ${pid} terminated`);
+    for (const id of ["alpha", "bravo", "charlie"]) assert.ok(readHalt(t, id).startsWith(fleet.HALT_MARKER));
+    assert.equal(t.s.state, "GLOBAL_HALTED");
+    const events = readEvents(t.cfg);
+    const lastHaltWrite = Math.max(...events.filter((e) => e.type === "BOT_HALT_WRITTEN").map((e) => e.seq));
+    const firstStop = Math.min(...events.filter((e) => e.type === "BOT_STOP_REQUESTED").map((e) => e.seq));
+    assert.ok(lastHaltWrite < firstStop, "every HALT file is written before the first SIGTERM");
+    assert.equal(events.filter((e) => e.type === "BOT_STOP_REQUESTED").every((e) => e.reason === "GLOBAL_HALT"), true);
+    await t.s.shutdown();
+  });
+
+  test("refuses restarts for as long as GLOBAL_HALT exists and re-asserts a deleted HALT file", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.crash), fake("bravo", SCRIPTS.healthy)] });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").totalStarts >= 2);
+    fs.writeFileSync(path.join(t.stateRoot, "GLOBAL_HALT"), "");
+    await waitFor(() => t.s.state === "GLOBAL_HALTED" && !t.s.anyChildAlive());
+    const startsAlpha = botState(t, "alpha").totalStarts;
+    const startsBravo = botState(t, "bravo").totalStarts;
+    fs.unlinkSync(haltOf(t, "bravo"));
+    await sleep(500);
+    assert.equal(botState(t, "alpha").totalStarts, startsAlpha, "no restart during halt (even for a crash-looping bot)");
+    assert.equal(botState(t, "bravo").totalStarts, startsBravo);
+    assert.ok(readHalt(t, "bravo").startsWith(fleet.HALT_MARKER), "deleted HALT re-asserted while GLOBAL_HALT exists");
+    await t.s.shutdown();
+  });
+
+  test("SIGTERM escalates to SIGKILL after gracefulStopMs, and a repeated stop request sends no second SIGTERM", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], tunables: { gracefulStopMs: 300 } });
+    const calls = [];
+    const child = {
+      exitCode: null,
+      signalCode: null,
+      pid: 4242,
+      stdout: null,
+      stderr: null,
+      kill(sig) {
+        calls.push(sig);
+        if (sig === "SIGKILL") this.signalCode = "SIGKILL";
+        return true;
+      },
+    };
+    const bot = botState(t, "alpha");
+    Object.assign(bot, { child, pid: 4242, state: "RUNNING", startedMs: Date.now() });
+    assert.equal(t.s.requestStop(bot, "GLOBAL_HALT"), true);
+    assert.equal(t.s.requestStop(bot, "GLOBAL_HALT"), true);
+    assert.deepEqual(calls, ["SIGTERM"]);
+    await waitFor(() => calls.includes("SIGKILL"), { what: "force kill" });
+    assert.deepEqual(calls, ["SIGTERM", "SIGKILL"]);
+    assert.equal(eventsOf(t.cfg, "BOT_FORCE_KILLED", "alpha").length, 1);
+    bot.child = null;
+    clearTimeout(bot.killTimer);
+  });
+
+  test("a child that ignores SIGTERM is dead after a global halt (force-killed where signals can be ignored)", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.stubborn)], tunables: { gracefulStopMs: 400 } });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").alive());
+    await sleep(300);
+    const pid = botState(t, "alpha").pid;
+    fs.writeFileSync(path.join(t.stateRoot, "GLOBAL_HALT"), "");
+    await waitFor(() => botState(t, "alpha").state === "GLOBAL_HALTED", { what: "stubborn bot halted" });
+    assert.ok(!pidAlive(pid));
+    assert.equal(botState(t, "alpha").lastExit.reason, "GLOBAL_HALT");
+    if (!IS_WIN) {
+      assert.equal(botState(t, "alpha").lastExit.signal, "SIGKILL");
+      assert.equal(eventsOf(t.cfg, "BOT_FORCE_KILLED", "alpha").length, 1);
+    } else {
+      assert.ok(botState(t, "alpha").lastExit.signal === "SIGTERM" || botState(t, "alpha").lastExit.force_killed);
+    }
+    await t.s.shutdown();
+  });
+
+  test("removing GLOBAL_HALT releases only the supervisor's own HALT files and restarts the fleet fresh", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy)] });
+    const foreign = haltOf(t, "alpha");
+    fs.mkdirSync(path.dirname(foreign), { recursive: true });
+    fs.writeFileSync(foreign, "breaker: rolling revert gas");
+    fs.mkdirSync(t.stateRoot, { recursive: true });
+    fs.writeFileSync(path.join(t.stateRoot, "GLOBAL_HALT"), "");
+    t.s.start();
+    await waitFor(() => t.s.state === "GLOBAL_HALTED" && fs.existsSync(haltOf(t, "bravo")));
+    assert.equal(fs.readFileSync(foreign, "utf8"), "breaker: rolling revert gas", "a foreign HALT is never overwritten");
+    assert.equal(eventsOf(t.cfg, "BOT_HALT_PRESERVED", "alpha").length, 1);
+    assert.ok(readHalt(t, "bravo").startsWith(fleet.HALT_MARKER));
+    fs.unlinkSync(path.join(t.stateRoot, "GLOBAL_HALT"));
+    await waitFor(() => t.s.state === "RUNNING" && botState(t, "bravo").alive(), { what: "bravo restarted" });
+    assert.ok(!fs.existsSync(haltOf(t, "bravo")), "own marker released");
+    assert.equal(fs.readFileSync(foreign, "utf8"), "breaker: rolling revert gas", "foreign HALT survives the release");
+    await sleep(200);
+    assert.equal(botState(t, "alpha").state, "BOT_HALTED", "a bot under a foreign HALT stays halted");
+    assert.equal(botState(t, "alpha").totalStarts, 0);
+    assert.equal(eventsOf(t.cfg, "GLOBAL_HALT_CLEARED").length, 1);
+    assert.equal(eventsOf(t.cfg, "HALT_MARKER_RELEASED", "bravo").length, 1);
+    await t.s.shutdown();
+  });
+
+  test("a full halt-and-resume cycle gives the fleet new processes and fresh crash counters", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)] });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").alive());
+    const before = botState(t, "alpha").pid;
+    const flag = path.join(t.stateRoot, "GLOBAL_HALT");
+    fs.writeFileSync(flag, "");
+    await waitFor(() => t.s.state === "GLOBAL_HALTED" && !t.s.anyChildAlive());
+    fs.unlinkSync(flag);
+    await waitFor(() => botState(t, "alpha").alive() && botState(t, "alpha").pid !== before, { what: "new process after resume" });
+    assert.equal(botState(t, "alpha").consecutiveFailures, 0);
+    assert.equal(botState(t, "alpha").crashTimes.length, 0);
+    await t.s.shutdown();
+  });
+
+  test("an unreadable GLOBAL_HALT fails closed, and the fleet resumes once it can be read as absent", async (ctx) => {
+    let mode = "denied";
+    const probe = (file) => {
+      if (file.endsWith("GLOBAL_HALT")) {
+        if (mode === "denied") throw Object.assign(new Error("denied"), { code: "EACCES" });
+        if (mode === "error-result") return { present: true, error: "EIO" };
+        return { present: false, error: null };
+      }
+      return fleet.probeFile(file);
+    };
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], probe });
+    t.s.start();
+    await waitFor(() => t.s.state === "GLOBAL_HALTED");
+    assert.equal(botState(t, "alpha").totalStarts, 0);
+    assert.equal(readStatus(t.cfg).global_halt.error, "GLOBAL_HALT_UNREADABLE:EACCES");
+    mode = "error-result";
+    await sleep(100);
+    assert.equal(t.s.state, "GLOBAL_HALTED");
+    mode = "absent";
+    await waitFor(() => botState(t, "alpha").alive(), { what: "resume after the probe recovers" });
+    assert.equal(t.s.state, "RUNNING");
+    await t.s.shutdown();
+  });
+
+  test("GLOBAL_HALT is re-checked immediately before every spawn (a halt that lands after the tick check still wins)", async (ctx) => {
+    // calls: #1 start() marker cleanup, #2 the tick's own check, #3 the pre-spawn re-check (present from here on)
+    let calls = 0;
+    const probe = (file) => (file.endsWith("GLOBAL_HALT") ? { present: ++calls >= 3, error: null } : fleet.probeFile(file));
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], probe });
+    t.s.start();
+    await waitFor(() => t.s.state === "GLOBAL_HALTED");
+    assert.equal(botState(t, "alpha").totalStarts, 0, "the pre-spawn check refused the spawn");
+    assert.equal(eventsOf(t.cfg, "BOT_STARTED").length, 0);
+    assert.ok(fs.existsSync(haltOf(t, "alpha")));
+    await t.s.shutdown();
+  });
+
+  test("probeFile reports absent only for ENOENT and present for anything that exists", () => {
+    const dir = mkTmp();
+    assert.deepEqual(fleet.probeFile(path.join(dir, "nope")), { present: false, error: null });
+    fs.writeFileSync(path.join(dir, "here"), "");
+    assert.deepEqual(fleet.probeFile(path.join(dir, "here")), { present: true, error: null });
+    assert.deepEqual(fleet.probeFile(dir), { present: true, error: null });
+  });
+
+  test("a plain shutdown stops every child but writes no HALT file and keeps quarantine information", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.healthy), fake("bravo", SCRIPTS.healthy), fake("loop", SCRIPTS.crash)],
+      tunables: { maxCrashesInWindow: 3 },
+    });
+    t.s.start();
+    await waitFor(() => botState(t, "loop").state === "QUARANTINED" && botState(t, "alpha").alive() && botState(t, "bravo").alive());
+    const pids = [botState(t, "alpha").pid, botState(t, "bravo").pid];
+    await t.s.shutdown("operator");
+    for (const pid of pids) assert.ok(!pidAlive(pid));
+    const st = readStatus(t.cfg);
+    assert.equal(st.supervisor.state, "STOPPED");
+    assert.equal(st.bots.alpha.state, "STOPPED");
+    assert.equal(st.bots.loop.state, "QUARANTINED");
+    for (const id of ["alpha", "bravo", "loop"]) assert.ok(!fs.existsSync(haltOf(t, id)), `${id}: shutdown must not write HALT`);
+    assert.equal(eventsOf(t.cfg, "GLOBAL_HALT_ENGAGED").length, 0);
+  });
+});
+
+// ===============================================================================================================
+describe("single-instance lock", () => {
+  const lockOf = (t) => t.cfg.paths.lock;
+
+  test("a second supervisor on the same root is refused and the lock is released on shutdown", async (ctx) => {
+    const root = mkTmp();
+    const a = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], root, lock: true });
+    const b = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], root, lock: true });
+    a.s.start();
+    assert.throws(() => b.s.start(), fleet.LockError);
+    assert.equal(JSON.parse(fs.readFileSync(lockOf(a), "utf8")).pid, process.pid);
+    await a.s.shutdown();
+    assert.ok(!fs.existsSync(lockOf(a)), "lock removed at shutdown");
+    const c = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], root, lock: true });
+    assert.doesNotThrow(() => c.s.start());
+    await c.s.shutdown();
+  });
+
+  test("stale locks (dead pid, other boot, garbage) are taken over", async (ctx) => {
+    const dead = spawnSync(process.execPath, ["-e", ""], { windowsHide: true }).pid;
+    const bootNow = Date.now() - os.uptime() * 1000;
+    const cases = [
+      { pid: dead, boot_ms: bootNow },
+      { pid: process.pid, boot_ms: 1_000 },
+      "not json at all",
+    ];
+    for (const body of cases) {
+      const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], lock: true });
+      fs.mkdirSync(path.dirname(lockOf(t)), { recursive: true });
+      fs.writeFileSync(lockOf(t), typeof body === "string" ? body : JSON.stringify(body));
+      assert.doesNotThrow(() => t.s.start(), JSON.stringify(body));
+      assert.equal(JSON.parse(fs.readFileSync(lockOf(t), "utf8")).pid, process.pid);
+      await t.s.shutdown();
+    }
+  });
+});
+
+// ===============================================================================================================
+describe("--once mode", () => {
+  test("every bot runs once in its one-shot mode and the run exits 0", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.healthy, { onceArgs: ["-e", SCRIPTS.healthyOnce] }), fake("bravo", SCRIPTS.healthy, { onceArgs: ["-e", SCRIPTS.healthyOnce] })],
+      lock: true,
+    });
+    const result = await t.s.runOnce();
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(result.bots, { alpha: "COMPLETED", bravo: "COMPLETED" });
+    for (const id of ["alpha", "bravo"]) assert.equal(botState(t, id).totalStarts, 1, "no restart in once mode");
+    const st = readStatus(t.cfg);
+    assert.equal(st.supervisor.mode, "once");
+    assert.equal(st.supervisor.state, "STOPPED");
+    assert.equal(eventsOf(t.cfg, "ONCE_FINISHED").length, 1);
+    assert.ok(!fs.existsSync(t.cfg.paths.lock), "lock released");
+    assert.equal(t.s.timer, null, "no interval left behind");
+  });
+
+  test("a failing bot makes the run exit 1 without being restarted or affecting its sibling", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.healthy, { onceArgs: ["-e", SCRIPTS.failOnce] }), fake("bravo", SCRIPTS.healthy, { onceArgs: ["-e", SCRIPTS.healthyOnce] })],
+    });
+    const result = await t.s.runOnce();
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(result.bots, { alpha: "FAILED", bravo: "COMPLETED" });
+    assert.equal(botState(t, "alpha").totalStarts, 1);
+    assert.equal(botState(t, "alpha").lastExit.code, 2);
+  });
+
+  test("a bot that never finishes is stopped at onceTimeoutMs", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.healthy, { onceArgs: ["-e", SCRIPTS.hangForever] })],
+      tunables: { onceTimeoutMs: 400 },
+    });
+    const result = await t.s.runOnce();
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.bots.alpha, "FAILED");
+    assert.equal(eventsOf(t.cfg, "ONCE_TIMEOUT", "alpha").length, 1);
+    assert.equal(botState(t, "alpha").lastExit.reason, "ONCE_TIMEOUT");
+    assert.ok(!botState(t, "alpha").alive());
+  });
+
+  test("a bot that halts itself (exit 3 + HALT) is reported BOT_HALTED and the run exits 1", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy, { onceArgs: ["-e", SCRIPTS.selfHalt] })] });
+    const result = await t.s.runOnce();
+    assert.equal(result.bots.alpha, "BOT_HALTED");
+    assert.equal(result.exitCode, 1);
+  });
+
+  test("GLOBAL_HALT makes --once exit 3 with nothing spawned and HALT files written", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthyOnce), fake("bravo", SCRIPTS.healthyOnce)] });
+    fs.mkdirSync(t.stateRoot, { recursive: true });
+    fs.writeFileSync(path.join(t.stateRoot, "GLOBAL_HALT"), "");
+    const result = await t.s.runOnce();
+    assert.equal(result.exitCode, 3);
+    for (const id of ["alpha", "bravo"]) {
+      assert.equal(botState(t, id).totalStarts, 0);
+      assert.ok(fs.readFileSync(path.join(t.botDir(id), "HALT"), "utf8").startsWith(fleet.HALT_MARKER));
+    }
+  });
+
+  test("with nothing deployed a once run exits 1 instead of pretending success", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthyOnce, { deployed: false })] });
+    const result = await t.s.runOnce();
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.bots.alpha, "NOT_DEPLOYED");
+  });
+});
+
+// ===============================================================================================================
+describe("telemetry: atomic status, rotated events, scrubbing", () => {
+  test("the status file is never observed half-written by a concurrent reader process", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.healthy)], tunables: { tickMs: 10, statusIntervalMs: 10 } });
+    t.s.start();
+    await waitFor(() => fs.existsSync(t.cfg.paths.status));
+    const reader = `
+      const fs = require("fs");
+      const file = process.argv[1];
+      let ok = 0, torn = 0, unavailable = 0;
+      const end = Date.now() + Number(process.argv[2]);
+      while (Date.now() < end) {
+        try { JSON.parse(fs.readFileSync(file, "utf8")); ok++; }
+        catch (e) { if (e instanceof SyntaxError) torn++; else unavailable++; }
+      }
+      console.log(JSON.stringify({ ok, torn, unavailable }));
+    `;
+    const child = spawn(process.execPath, ["-e", reader, t.cfg.paths.status, "1500"], { windowsHide: true });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    await new Promise((resolve) => child.on("close", resolve));
+    const r = JSON.parse(out);
+    assert.equal(r.torn, 0, `torn reads: ${JSON.stringify(r)}`);
+    assert.ok(r.ok > 20, `reader made progress: ${JSON.stringify(r)}`);
+    await t.s.shutdown();
+  });
+
+  test("no temp files are left behind and status/event lines are well-formed", async (ctx) => {
+    const t = makeSup(ctx, { fleet: [fake("alpha", SCRIPTS.crash), fake("bravo", SCRIPTS.healthy)], tunables: { maxCrashesInWindow: 3 } });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").state === "QUARANTINED");
+    await t.s.shutdown();
+    const leftovers = fs.readdirSync(t.stateRoot).filter((n) => n.endsWith(".tmp"));
+    assert.deepEqual(leftovers, []);
+    const events = readEvents(t.cfg);
+    assert.ok(events.length > 5);
+    let last = 0;
+    for (const e of events) {
+      assert.equal(e.schema, fleet.EVENT_SCHEMA);
+      assert.equal(typeof e.type, "string");
+      assert.ok(Number.isInteger(e.ts_ms) && e.ts_ms > 0);
+      assert.ok(e.seq > last, "seq strictly increases");
+      last = e.seq;
+    }
+    assert.equal(events[0].type, "SUPERVISOR_START");
+    assert.equal(events.at(-1).type, "SUPERVISOR_STOPPED");
+  });
+
+  test("secrets a bot prints or is given never reach the status file, the event log or the echo stream", async (ctx) => {
+    const secrets = [HEX64, BARE64, BEARER, SK_KEY, GH_KEY, AWS_KEY, RPC_QUICK, RPC_ALCH, KV_SECRET];
+    const echoed = [];
+    const root = mkTmp();
+    const cfg = fleet.resolveConfig({ root, fleet: [fake("noisy", SCRIPTS.noisy)], tunables: { ...FAST, maxCrashesInWindow: 2, backoffBaseMs: 400, backoffMaxMs: 400 } });
+    const s = new fleet.FleetSupervisor({ cfg, env: cleanEnv({ FLEET_TEST_SECRETS: JSON.stringify(secrets) }), lock: false, echo: (line) => echoed.push(line) });
+    supervisors.push(s);
+    ctx.after(() => s.shutdown());
+    s.start();
+    await waitFor(() => s.bots.get("noisy").state === "QUARANTINED", { what: "noisy quarantined" });
+    await waitFor(() => readEvents(cfg).some((e) => e.type === "BOT_OUTPUT_TAIL"), { what: "output tail event" });
+    await s.shutdown();
+    const blobs = [fs.readFileSync(cfg.paths.status, "utf8"), fs.readFileSync(cfg.paths.events, "utf8"), echoed.join("")];
+    for (const blob of blobs) {
+      for (const raw of RAW_SECRETS) assert.ok(!blob.includes(raw), `leaked a ${raw.length}-char secret`);
+    }
+    const tail = readEvents(cfg).find((e) => e.type === "BOT_OUTPUT_TAIL");
+    assert.ok(tail.lines.length >= 1 && tail.lines.every((l) => typeof l === "string"));
+    assert.match(blobs[1], /\[REDACTED|\*\*\*/);
+    for (const line of echoed) assert.doesNotThrow(() => JSON.parse(line), "echo emits one JSON event per line");
+    assert.ok(readStatus(cfg).bots.noisy.output_tail.length >= 1);
+  });
+
+  test("the event log rotates by size, keeps at most `eventsKeep` backups and every line stays valid JSON", async (ctx) => {
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.crash)],
+      tunables: { eventsMaxBytes: 1024, eventsKeep: 2, backoffBaseMs: 10, backoffMaxMs: 20 },
+    });
+    t.s.start();
+    const events = t.cfg.paths.events;
+    await waitFor(() => fs.existsSync(`${events}.2`), { what: "second rotation" });
+    await t.s.shutdown();
+    assert.ok(fs.existsSync(`${events}.1`));
+    assert.ok(!fs.existsSync(`${events}.3`), "never more than eventsKeep backups");
+    for (const f of [events, `${events}.1`, `${events}.2`]) {
+      assert.ok(fs.statSync(f).size <= 1024, `${path.basename(f)} within the size cap`);
+      assert.doesNotThrow(() => readEvents(t.cfg, f), `${path.basename(f)} parses`);
+    }
+  });
+
+  test("an unwritable event log or status path is counted, never fatal", async (ctx) => {
+    const blocker = path.join(mkTmp(), "a-regular-file");
+    fs.writeFileSync(blocker, "x");
+    const t = makeSup(ctx, {
+      fleet: [fake("alpha", SCRIPTS.healthy)],
+      paths: { events: path.join(blocker, "events.jsonl"), status: path.join(blocker, "status.json") },
+    });
+    t.s.start();
+    await waitFor(() => botState(t, "alpha").alive());
+    await waitFor(() => t.s.eventWriteErrors > 0 && t.s.statusWriteErrors > 0, { what: "write errors counted" });
+    assert.equal(t.s.state, "RUNNING");
+    assert.equal(botState(t, "alpha").state, "RUNNING");
+    await t.s.shutdown();
+  });
+
+  test("atomicWriteFileSync replaces content atomically and cleans its temp file on failure", () => {
+    const dir = mkTmp();
+    const file = path.join(dir, "out.json");
+    fleet.atomicWriteFileSync(file, "one");
+    fleet.atomicWriteFileSync(file, "two");
+    assert.equal(fs.readFileSync(file, "utf8"), "two");
+    assert.deepEqual(fs.readdirSync(dir), ["out.json"]);
+    const blocker = path.join(dir, "blocker");
+    fs.writeFileSync(blocker, "");
+    assert.throws(() => fleet.atomicWriteFileSync(path.join(blocker, "x.json"), "boom"));
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["blocker", "out.json"]);
+  });
+
+  test("writeFileExclusiveSync never overwrites an existing file", () => {
+    const dir = mkTmp();
+    const file = path.join(dir, "sub", "HALT");
+    assert.equal(fleet.writeFileExclusiveSync(file, "first"), "WROTE");
+    assert.equal(fleet.writeFileExclusiveSync(file, "second"), "EXISTS");
+    assert.equal(fs.readFileSync(file, "utf8"), "first");
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), ["HALT"]);
+  });
+});
+
+// ===============================================================================================================
+describe("CLI end to end", () => {
+  test("--help prints usage and exits 0", () => {
+    const r = runCli(["--help"]);
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /--dry-run-plan/);
+    assert.match(r.stdout, /GLOBAL_HALT/);
+  });
+
+  test("usage errors exit 2", () => {
+    const root = makeStubTree(mkTmp());
+    const bad = [
+      [],
+      ["--run", "--once"],
+      ["--nope"],
+      ["--dry-run-plan", "--only", "no_such_bot", "--root", root],
+      ["--dry-run-plan", "--config", path.join(root, "missing.json"), "--root", root],
+      ["--dry-run-plan", "--root"],
+    ];
+    for (const args of bad) {
+      const r = runCli(args);
+      assert.equal(r.status, 2, `args ${JSON.stringify(args)}: ${r.stderr}`);
+      assert.ok(r.stderr.length > 0);
+    }
+  });
+
+  test("it still runs when reached through a symlinked or junctioned checkout (systemd must never get a silent exit 0)", () => {
+    const link = path.join(mkTmp(), "deploy-link");
+    fs.symlinkSync(path.join(REPO_ROOT, "deploy"), link, "junction"); // 'junction' needs no privilege on Windows, ignored on POSIX
+    const r = spawnSync(process.execPath, [path.join(link, "fleet_supervisor.mjs"), "--help"], { env: cleanEnv(), encoding: "utf8", timeout: 30_000, windowsHide: true });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /--dry-run-plan/, "usage must be printed, not swallowed");
+    const bad = spawnSync(process.execPath, [path.join(link, "fleet_supervisor.mjs"), "--nope"], { env: cleanEnv(), encoding: "utf8", timeout: 30_000, windowsHide: true });
+    assert.equal(bad.status, 2, "argument errors must still surface through the link");
+  });
+
+  test("--dry-run-plan exits 0, prints JSON for ten bots, arms nothing and writes nothing", () => {
+    const root = makeStubTree(mkTmp());
+    const r = runCli(["--dry-run-plan", "--root", root], { env: cleanEnv({ APEX_MEV_LIVE_ARMED: "1", APEX_FLEET_LIVE_ARMED: "1" }) });
+    assert.equal(r.status, 0, r.stderr);
+    const plan = JSON.parse(r.stdout);
+    assert.equal(plan.bots.length, 10);
+    assert.equal(plan.fleet_live_armed, true, "the flag is reported honestly");
+    assert.equal(plan.summary.live_armed_effective, 0, "but no bot opted in, so nothing is armed");
+    assert.deepEqual(fs.readdirSync(root).sort(), ["evm_hidden_edges_bot", "keepers_evm", "mev_bot", "oracle_rebase_bot", "pga_gas_optimizer", "sol_jito_bot", "stablecoin_depeg_bot", "sui_mev_bot", "univ4_fluid_bot"]);
+  });
+
+  test("--dry-run-plan with --config shows the one bot that opted in and nothing else", () => {
+    const root = makeStubTree(mkTmp());
+    const config = path.join(mkTmp(), "fleet.json");
+    fs.writeFileSync(config, JSON.stringify({ bots: { sui_mev_bot: { allowLive: true } } }));
+    const r = runCli(["--dry-run-plan", "--root", root, "--config", config], { env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", SUI_MEV_LIVE_ARMED: "1", APEX_MEV_LIVE_ARMED: "1" }) });
+    assert.equal(r.status, 0, r.stderr);
+    const plan = JSON.parse(r.stdout);
+    assert.deepEqual(plan.bots.filter((b) => b.live_armed_effective === "1").map((b) => b.id), ["sui_mev_bot"]);
+  });
+
+  test("--once runs every deployed bot with its one-shot args and a fully disarmed environment", () => {
+    const root = makeStubTree(mkTmp());
+    const env = cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", APEX_MEV_LIVE_ARMED: "1", SOL_JITO_LIVE_ARMED: "1", FLEET_TEST_RPC: RPC_QUICK });
+    const r = runCli(["--once", "--root", root], { env });
+    assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    const st = JSON.parse(fs.readFileSync(path.join(root, "state", "paper", "fleet_supervisor_status.json"), "utf8"));
+    assert.equal(st.summary.COMPLETED, 9);
+    assert.equal(st.summary.NOT_DEPLOYED, 1);
+    assert.equal(st.supervisor.mode, "once");
+    for (const spec of fleet.FLEET.filter((b) => b.id !== "hypercore_evm_arb")) {
+      const seen = JSON.parse(fs.readFileSync(path.join(root, "state", "paper", spec.stateDir, "stub_args.json"), "utf8"));
+      assert.deepEqual(seen.argv, ["--once"], spec.id);
+      assert.equal(seen.armed[spec.liveArmedKey], "0", `${spec.id}: ${spec.liveArmedKey}`);
+      for (const [k, v] of Object.entries(seen.armed)) assert.equal(v, "0", `${spec.id}: ${k}`);
+    }
+    for (const line of r.stdout.split("\n").filter(Boolean)) assert.doesNotThrow(() => JSON.parse(line));
+    assert.ok(!r.stdout.includes("T".repeat(24)) && !JSON.stringify(st).includes("T".repeat(24)));
+  });
+
+  test("--once with GLOBAL_HALT exits 3, spawns nothing and writes a marker HALT for every managed bot", () => {
+    const root = makeStubTree(mkTmp());
+    fs.mkdirSync(path.join(root, "state", "paper"), { recursive: true });
+    fs.writeFileSync(path.join(root, "state", "paper", "GLOBAL_HALT"), "");
+    const r = runCli(["--once", "--root", root]);
+    assert.equal(r.status, 3, `${r.stdout}\n${r.stderr}`);
+    for (const spec of fleet.FLEET) {
+      const dir = path.join(root, "state", "paper", spec.stateDir);
+      assert.ok(fs.readFileSync(path.join(dir, "HALT"), "utf8").startsWith(fleet.HALT_MARKER), spec.id);
+      assert.ok(!fs.existsSync(path.join(dir, "stub_args.json")), `${spec.id} was spawned`);
+    }
+  });
+
+  test("--run supervises until SIGTERM, then stops every child and exits 0", async (ctx) => {
+    const root = makeStubTree(mkTmp());
+    const signals = new EventEmitter();
+    const lines = [];
+    const only = "mev_bot,keepers_evm,sol_jito_bot";
+    const exit = fleet.main(["--run", "--root", root, "--only", only], {
+      env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", KEEPER_LIVE_ARMED: "1" }),
+      stdout: (s) => lines.push(s),
+      stderr: (s) => lines.push(s),
+      signals,
+      tunables: FAST,
+    });
+    ctx.after(() => signals.emit("SIGTERM"));
+    const statusFile = path.join(root, "state", "paper", "fleet_supervisor_status.json");
+    const st = await waitFor(() => {
+      const s = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+      return s.summary.RUNNING === 3 && s;
+    }, { what: "three bots running" });
+    assert.equal(st.summary.DISABLED, 7);
+    const pids = ["mev_bot", "keepers_evm", "sol_jito_bot"].map((id) => st.bots[id].pid);
+    for (const pid of pids) assert.ok(pidAlive(pid));
+    for (const id of ["mev_bot", "keepers_evm", "sol_jito_bot"]) {
+      // RUNNING is set at spawn; the stub writes its args a moment later (node start-up is slow on Windows)
+      const seen = await waitFor(() => JSON.parse(fs.readFileSync(path.join(root, "state", "paper", id, "stub_args.json"), "utf8")), { what: `${id} stub args` });
+      assert.deepEqual(seen.argv.slice(0, 1), ["--poll-ms"], id);
+      for (const v of Object.values(seen.armed)) assert.equal(v, "0");
+    }
+    signals.emit("SIGTERM");
+    assert.equal(await exit, 0);
+    for (const pid of pids) assert.ok(!pidAlive(pid), `pid ${pid} stopped`);
+    const final = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+    assert.equal(final.supervisor.state, "STOPPED");
+    assert.ok(!fs.existsSync(path.join(root, "state", "paper", "fleet_supervisor.lock")), "lock released");
+    assert.equal(signals.listenerCount("SIGTERM"), 0, "signal handlers removed");
+    assert.ok(lines.length > 0);
+  });
+
+  test("--run refuses to start with nothing deployed, and refuses a second instance on the same root", async (ctx) => {
+    const empty = mkTmp();
+    const errs = [];
+    const refused = await fleet.main(["--run", "--root", empty], { env: cleanEnv(), stdout() {}, stderr: (s) => errs.push(s), signals: new EventEmitter() });
+    assert.equal(refused, 2);
+    assert.match(errs.join(""), /nothing to supervise/);
+    assert.ok(!fs.existsSync(path.join(empty, "state")), "a refused start writes nothing");
+
+    const root = makeStubTree(mkTmp());
+    const signals = new EventEmitter();
+    const first = fleet.main(["--run", "--root", root, "--only", "mev_bot"], { env: cleanEnv(), stdout() {}, stderr() {}, signals, tunables: FAST });
+    ctx.after(() => signals.emit("SIGTERM"));
+    await waitFor(() => fs.existsSync(path.join(root, "state", "paper", "fleet_supervisor.lock")), { what: "lock taken" });
+    const second = [];
+    const code = await fleet.main(["--run", "--root", root, "--only", "keepers_evm"], { env: cleanEnv(), stdout() {}, stderr: (s) => second.push(s), signals: new EventEmitter(), tunables: FAST });
+    assert.equal(code, 2);
+    assert.match(second.join(""), /another fleet supervisor is running/);
+    signals.emit("SIGTERM");
+    assert.equal(await first, 0);
+  });
+});
+
+// ===============================================================================================================
+describe("deployment artifacts and source hygiene", () => {
+  const service = fs.readFileSync(path.join(HERE, "..", "systemd", "apex-mev-fleet.service"), "utf8");
+  const readme = fs.readFileSync(path.join(HERE, "..", "README_VPS_FLEET.md"), "utf8");
+  const source = fs.readFileSync(SUPERVISOR, "utf8");
+
+  test("the systemd unit is hardened, disarmed and runs the supervisor", () => {
+    for (const line of [
+      "NoNewPrivileges=true",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "Environment=APEX_FLEET_LIVE_ARMED=0",
+      "ExecStart=/usr/bin/node deploy/fleet_supervisor.mjs --run",
+    ]) {
+      assert.ok(service.split("\n").includes(line), `missing line: ${line}`);
+    }
+    assert.match(service, /^User=apex$/m);
+    assert.match(service, /^ReadWritePaths=.*state$/m);
+    assert.match(service, /^RestartPreventExitStatus=2 3$/m, "a refused start or a --once halt must not restart-loop");
+    assert.match(service, /^MemoryDenyWriteExecute=(no|false)$/m, "V8 needs writable+executable memory");
+    assert.match(service, /^WantedBy=multi-user\.target$/m);
+    assert.ok(!/^EnvironmentFile=[^-]/m.test(service), "the optional env file must be prefixed with '-'");
+  });
+
+  test("the README covers regions, systemd install, the emergency stop and crash-loop recovery", () => {
+    for (const needle of ["Tokyo", "Frankfurt", "Amsterdam", "GLOBAL_HALT", "--dry-run-plan", "fleet_release", "systemctl", "APEX_FLEET_ONLY", "QUARANTINED"]) {
+      assert.ok(readme.includes(needle), `README missing ${needle}`);
+    }
+  });
+
+  test("the supervisor is dependency-free and never uses a shell, eval or dynamic code", () => {
+    const specifiers = [...source.matchAll(/^import\s[^;]*?from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+    assert.ok(specifiers.length >= 6);
+    for (const s of specifiers) assert.ok(s.startsWith("node:"), `non-builtin import: ${s}`);
+    assert.ok(!/shell:\s*true/.test(source));
+    assert.ok(!/\beval\s*\(/.test(source));
+    assert.ok(!/new\s+Function\s*\(/.test(source));
+    assert.ok(!/\bexec(Sync)?\s*\(/.test(source));
+    assert.ok(/shell:\s*false/.test(source));
+  });
+});
