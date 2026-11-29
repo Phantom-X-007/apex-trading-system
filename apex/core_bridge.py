@@ -7,7 +7,8 @@ study's verdict does not depend on which one ran. Every function here falls back
 missing, is switched off (APEX_RUST_CORE=0), or meets a case the Python would raise on, so nothing in APEX needs the module.
 
 python -m apex.core_bridge            whether the module is built, and its version
-python -m apex.core_bridge status     which engine decides each speed-stack kernel (Meme Shield, Jito EV, ALO maker price), and why
+python -m apex.core_bridge status     which engine decides each speed-stack kernel (Meme Shield, Jito EV, ALO maker price) and each
+                                      Solana AMM kernel (CLMM, DLMM, CPMM quotes, cycle prescreen, cycle borrow), and why
 python -m apex.core_bridge bench      Python against Rust on one synthetic day of tape (fill simulator and depth feature)
 
 Pieces with no Python original (the L2 book replay and the matching-engine prototype) raise RustCoreMissing without the module.
@@ -15,6 +16,10 @@ Pieces with no Python original (the L2 book replay and the matching-engine proto
 The speed-stack kernels (fast_meme_shield_eval, fast_jito_ev_lamports, fast_hl_alo_maker_price) are integer decisions with an exact
 Python twin of each: the Rust runs only when the build registers the kernel and carries the Python's thresholds; every answer is the
 same either way. They fail closed and send nothing.
+
+The Solana AMM kernels (fast_clmm_multi_tick_quote, fast_dlmm_bin_quote, fast_cpmm_quote, fast_cycle_fee_prescreen,
+fast_optimal_cycle_borrow) follow the same rule with their own contract (solana_amm_contract): exact integer quotes and a cycle's
+best flash borrow, bit for bit the same from the Rust and from the plain-int Python twin. They quote; they send nothing.
 """
 from __future__ import annotations
 
@@ -267,7 +272,8 @@ def _safe_version() -> Optional[str]:
 
 
 def hot_path_status() -> Dict[str, object]:
-    """Which engine decides each speed-stack kernel right now, and why not the Rust where it is not. Reports facts, decides nothing."""
+    """Which engine decides each speed-stack kernel right now, and why not the Rust where it is not; the Solana AMM kernels likewise,
+    under "solana_amm". Reports facts, decides nothing."""
     routes = {k: _speed_route(k) for k in SPEED_STACK_KERNELS}
     return {
         "rust_built": _core is not None,
@@ -276,6 +282,17 @@ def hot_path_status() -> Dict[str, object]:
         "kernels": {k: ("rust" if r[0] is not None else "python") for k, r in routes.items()},
         "reasons": {k: r[1] for k, r in routes.items()},
         "contract": speed_stack_contract(),
+        "solana_amm": _solana_amm_status(),
+    }
+
+
+def _solana_amm_status() -> Dict[str, object]:
+    """The same report for the Solana AMM kernels (Wave 27), checked against their own contract."""
+    routes = {k: _amm_route(k) for k in SOLANA_AMM_KERNELS}
+    return {
+        "kernels": {k: ("rust" if r[0] is not None else "python") for k, r in routes.items()},
+        "reasons": {k: r[1] for k, r in routes.items()},
+        "contract": solana_amm_contract(),
     }
 
 
@@ -426,6 +443,627 @@ def fast_hl_alo_maker_price(best_bid, best_ask, is_buy, tick, sig_figs, max_deci
             pass                                      # the Python decides, and raises its own ValueError for a real refusal
     bid, ask, step = _price_units(texts[0], "best bid"), _price_units(texts[1], "best ask"), _price_units(texts[2], "tick")
     return _units_text(_alo_units_py(bid, ask, bool(is_buy), step, sig, dec))
+
+
+# ------------------------------------------------------------------------------------------------ Solana AMM kernels (Wave 27)
+# Exact integer quotes on the three pool shapes an on-chain cycle crosses (concentrated liquidity, Meteora DLMM bins, constant
+# product), a fee-adjusted cycle prescreen and the flash borrow that maximises a cycle's net, each with a Rust kernel
+# (rust/apex-core/src/solana_amm.rs) and the Python below as its bit-for-bit twin: the same integers, the same refusals. As with the
+# speed stack, the Rust decides only when the build registers the kernel and its whole contract (solana_amm_contract) is the text
+# built from the numbers here; tests/test_wave27_rust_solana_amm.py reads solana_amm.rs and fails on any drift.
+# Token amounts are u64; sqrt prices, bin prices (Q64.64) and liquidity u128; liquidity deltas i128. Outputs round down, required
+# inputs and every fee (pool, Token-2022, flash) round up. Every refusal is a ValueError. Nothing here sends a transaction.
+Q64_SHIFT = 64                                        # Q64.64 fixed point: a price p is p * 2^64
+MIN_SQRT_PRICE_X64 = 4_295_048_016                    # CLMM sqrt-price range: Raydium CLMM's bounds, which contain Orca Whirlpool's
+MAX_SQRT_PRICE_X64 = 79_226_673_521_066_979_257_578_248_091
+CLMM_FEE_DENOM = 1_000_000                            # CLMM fee rates are parts per million
+DLMM_FEE_PRECISION = 1_000_000_000                    # Meteora DLMM fee rates are parts per 10^9 ...
+DLMM_MAX_FEE_RATE = 100_000_000                       # ... capped at 10 %
+DLMM_BASIS_POINT_MAX = 10_000
+DLMM_VARIABLE_FEE_SCALE = 100_000_000_000             # variable fee = ceil(control * (va * bin_step)^2 / this)
+TRANSFER_FEE_BPS_DENOM = 10_000                       # Token-2022: ceil(amount * bps / 10^4), at most the mint's maximum
+FLASH_REFERRAL_BPS_DENOM = 10_000                     # a flash lender's referral share: ceil(protocol_fee * bps / 10^4) on top (Kamino)
+MAX_TICKS = 1_024                                     # most initialised ticks, or bins, one quote takes
+MAX_BINS = 1_024
+MIN_HOPS = 2                                          # a cycle has two to four hops
+MAX_HOPS = 4
+GOLDEN_NUM = 618_033_988_749                          # 1/phi to twelve digits: the golden-section probe step
+GOLDEN_DEN = 1_000_000_000_000
+SEARCH_BRUTE_WIDTH = 4                                # at or below this width the search tries every borrow left
+CLOSED_FORM_Q = 32                                    # fixed-point bits of the closed-form borrow's virtual reserves
+SOLANA_AMM_CONTRACT_VERSION = 1                       # solana_amm.rs CONTRACT_VERSION: bumped with any change to a kernel's rules
+_AMM_CONTRACT_FIELDS = ("Q64_SHIFT", "MIN_SQRT_PRICE_X64", "MAX_SQRT_PRICE_X64", "CLMM_FEE_DENOM", "DLMM_FEE_PRECISION", "DLMM_MAX_FEE_RATE",
+                        "DLMM_BASIS_POINT_MAX", "DLMM_VARIABLE_FEE_SCALE", "TRANSFER_FEE_BPS_DENOM", "FLASH_REFERRAL_BPS_DENOM", "MAX_TICKS",
+                        "MAX_BINS", "MIN_HOPS", "MAX_HOPS", "GOLDEN_NUM", "GOLDEN_DEN", "SEARCH_BRUTE_WIDTH",
+                        "CLOSED_FORM_Q")                                              # solana_amm.rs `contract()`, in its order
+SOLANA_AMM_KERNELS = {"clmm_quote": "solana_clmm_quote", "dlmm_quote": "solana_dlmm_quote", "cpmm_quote": "solana_cpmm_quote",
+                      "cycle_prescreen": "solana_cycle_prescreen", "cycle_borrow": "solana_optimal_cycle_borrow"}
+_U16_MAX, _U128_MAX = (1 << 16) - 1, (1 << 128) - 1
+_I32_MIN, _I32_MAX, _I64_MIN, _I128_MIN = -(1 << 31), (1 << 31) - 1, -(1 << 63), -(1 << 127)
+_CPMM_FIELDS = ("amount_in_pool", "fee", "amount_out", "amount_out_net")
+_CLMM_FIELDS = ("amount_in_pool", "amount_in_used", "fee", "amount_out", "amount_out_net", "sqrt_price_end_x64", "liquidity_end",
+                "ticks_crossed", "exhausted")
+_DLMM_FIELDS = ("amount_in_pool", "amount_in_used", "fee", "amount_out", "amount_out_net", "active_id_end", "bins_used", "exhausted",
+                "volatility_accumulator_end")
+_PRESCREEN_FIELDS = ("passed", "product_q64")
+_BORROW_FIELDS = ("borrow", "amount_out", "flash_fee", "profit", "evaluations", "closed_form_borrow")
+_amm_contract_seen: list = [None, None, False]        # [the module last checked, the rule values it was checked against, whether they matched]
+
+
+def solana_amm_contract() -> str:
+    """Every rule the Solana AMM kernels and these twins must share, as one line: the text solana_amm.rs `contract()` builds from its
+    own constants, read from this module's live values (so changing a rule here retires any build compiled with the old one)."""
+    values = globals()
+    return f"solana_amm/{SOLANA_AMM_CONTRACT_VERSION}" + "".join(f";{name}={values[name]}" for name in _AMM_CONTRACT_FIELDS)
+
+
+def _amm_contract_matches(core) -> bool:
+    rules = (SOLANA_AMM_CONTRACT_VERSION, *map(globals().__getitem__, _AMM_CONTRACT_FIELDS))
+    if _amm_contract_seen[0] is core and _amm_contract_seen[1] == rules:
+        return _amm_contract_seen[2]
+    try:
+        contract = getattr(core, "solana_amm_contract", None)
+        ok = contract is not None and contract() == solana_amm_contract()
+    except Exception:
+        ok = False
+    _amm_contract_seen[:] = [core, rules, ok]
+    return ok
+
+
+def _amm_route(kernel: str):
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
+    if _core is None:
+        return None, "python: the Rust core is not built"
+    if os.environ.get(SWITCH, "1") == "0":
+        return None, f"python: switched off ({SWITCH}=0)"
+    fn = getattr(_core, SOLANA_AMM_KERNELS[kernel], None)
+    if fn is None:
+        return None, "python: this build does not register the kernel"
+    if not _amm_contract_matches(_core):
+        return None, "python: this build's rules differ from the Python's (stale wheel, or a rule changed here)"
+    return fn, "rust"
+
+
+def _amm_call(kernel: str, fields: Tuple[str, ...], twin, *args) -> Dict[str, object]:
+    fn, _ = _amm_route(kernel)
+    if fn is not None:
+        try:
+            return dict(zip(fields, fn(*args)))
+        except Exception:
+            pass                                      # the twin decides, and raises its own ValueError for a real refusal
+    return dict(zip(fields, twin(*args)))
+
+
+# the inputs: exact ints of the Rust types, bools, and tuples (a bool is not an int here, and neither is a float)
+def _amm_int(value, what: str, lo: int, hi: int) -> int:
+    v = _as_int(value, lo, hi)
+    if v is None:
+        raise ValueError(f"{what} must be an int from {lo} to {hi}")
+    return v
+
+
+def _amm_flag(value, what: str) -> bool:
+    if not _is_flag(value):
+        raise ValueError(f"{what} must be a bool")
+    return bool(value)
+
+
+def _amm_items(value, what: str, n: Optional[int] = None) -> tuple:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{what} must be a tuple or list")
+    if n is not None and len(value) != n:
+        raise ValueError(f"{what} has {n} fields")
+    return tuple(value)
+
+
+def _amm_transfer(in_bps, in_max, out_bps, out_max) -> tuple:
+    return (_amm_int(in_bps, "transfer_fee_in_bps", 0, _U16_MAX), _amm_int(in_max, "transfer_fee_in_max", 0, _U64_MAX),
+            _amm_int(out_bps, "transfer_fee_out_bps", 0, _U16_MAX), _amm_int(out_max, "transfer_fee_out_max", 0, _U64_MAX))
+
+
+def _cpmm_pool(reserve_in, reserve_out, fee_num, fee_den, *, fee_on_output=False, transfer_fee_in_bps=0, transfer_fee_in_max=_U64_MAX,
+               transfer_fee_out_bps=0, transfer_fee_out_max=_U64_MAX) -> tuple:
+    """The CPMM pool tuple the kernels take, its types checked (the kernels check its values)."""
+    return (_amm_int(reserve_in, "reserve_in", 0, _U64_MAX), _amm_int(reserve_out, "reserve_out", 0, _U64_MAX),
+            _amm_int(fee_num, "fee_num", 0, _U64_MAX), _amm_int(fee_den, "fee_den", 0, _U64_MAX), _amm_flag(fee_on_output, "fee_on_output"),
+            *_amm_transfer(transfer_fee_in_bps, transfer_fee_in_max, transfer_fee_out_bps, transfer_fee_out_max))
+
+
+def _clmm_pool(sqrt_price_x64, liquidity, ticks, a_to_b, fee_ppm, sqrt_price_limit_x64, *, segment_fee_ppm=(), transfer_fee_in_bps=0,
+               transfer_fee_in_max=_U64_MAX, transfer_fee_out_bps=0, transfer_fee_out_max=_U64_MAX) -> tuple:
+    ticks = tuple((_amm_int(t[0], "tick sqrt_price_x64", 0, _U128_MAX), _amm_int(t[1], "tick liquidity_net", _I128_MIN, _I128_MAX))
+                  for t in (_amm_items(t, "a tick", 2) for t in _amm_items(ticks, "ticks")))
+    segments = tuple(_amm_int(f, "segment fee_ppm", 0, _U32_MAX) for f in _amm_items(segment_fee_ppm, "segment_fee_ppm"))
+    return (_amm_int(sqrt_price_x64, "sqrt_price_x64", 0, _U128_MAX), _amm_int(liquidity, "liquidity", 0, _U128_MAX), ticks,
+            _amm_flag(a_to_b, "a_to_b"), _amm_int(fee_ppm, "fee_ppm", 0, _U32_MAX),
+            _amm_int(sqrt_price_limit_x64, "sqrt_price_limit_x64", 0, _U128_MAX), segments,
+            *_amm_transfer(transfer_fee_in_bps, transfer_fee_in_max, transfer_fee_out_bps, transfer_fee_out_max))
+
+
+def _dlmm_pool(active_id, bin_step, bins, swap_for_y, clock_unix_ts, *, base_factor, filter_period, decay_period, reduction_factor,
+               variable_fee_control, max_volatility_accumulator, volatility_accumulator, volatility_reference, index_reference,
+               last_update_timestamp, transfer_fee_in_bps=0, transfer_fee_in_max=_U64_MAX, transfer_fee_out_bps=0,
+               transfer_fee_out_max=_U64_MAX) -> tuple:
+    bins = tuple((_amm_int(b[0], "bin_id", _I32_MIN, _I32_MAX), _amm_int(b[1], "bin price_x64", 0, _U128_MAX),
+                  _amm_int(b[2], "bin reserve_x", 0, _U64_MAX), _amm_int(b[3], "bin reserve_y", 0, _U64_MAX))
+                 for b in (_amm_items(b, "a bin", 4) for b in _amm_items(bins, "bins")))
+    return (_amm_int(active_id, "active_id", _I32_MIN, _I32_MAX), _amm_int(bin_step, "bin_step", 0, _U16_MAX), bins,
+            _amm_flag(swap_for_y, "swap_for_y"), _amm_int(clock_unix_ts, "clock_unix_ts", _I64_MIN, _I64_MAX),
+            _amm_int(base_factor, "base_factor", 0, _U16_MAX), _amm_int(filter_period, "filter_period", 0, _U16_MAX),
+            _amm_int(decay_period, "decay_period", 0, _U16_MAX), _amm_int(reduction_factor, "reduction_factor", 0, _U16_MAX),
+            _amm_int(variable_fee_control, "variable_fee_control", 0, _U32_MAX),
+            _amm_int(max_volatility_accumulator, "max_volatility_accumulator", 0, _U32_MAX),
+            _amm_int(volatility_accumulator, "volatility_accumulator", 0, _U32_MAX),
+            _amm_int(volatility_reference, "volatility_reference", 0, _U32_MAX), _amm_int(index_reference, "index_reference", _I32_MIN, _I32_MAX),
+            _amm_int(last_update_timestamp, "last_update_timestamp", _I64_MIN, _I64_MAX),
+            *_amm_transfer(transfer_fee_in_bps, transfer_fee_in_max, transfer_fee_out_bps, transfer_fee_out_max))
+
+
+# the twins: exact int arithmetic, line for line with solana_amm.rs
+def _ceil_div(a: int, d: int) -> int:
+    return -(-a // d)
+
+
+def _transfer_fee(amount: int, bps: int, max_fee: int) -> int:
+    """Token-2022's fee on a transfer of `amount`: ceil(amount * bps / 10^4), at most the mint's maximum, none at 0 bps."""
+    if bps == 0 or amount == 0:
+        return 0
+    return min(_ceil_div(amount * bps, TRANSFER_FEE_BPS_DENOM), max_fee)
+
+
+def _check_transfer(in_bps: int, out_bps: int) -> None:
+    if in_bps > TRANSFER_FEE_BPS_DENOM or out_bps > TRANSFER_FEE_BPS_DENOM:
+        raise ValueError("a transfer fee above 100 %")
+
+
+def _cpmm_check(pool) -> None:
+    reserve_in, reserve_out, fee_num, fee_den, _, in_bps, _, out_bps, _ = pool
+    if reserve_in == 0 or reserve_out == 0:
+        raise ValueError("zero liquidity where input remains")
+    if fee_den == 0 or fee_num >= fee_den:
+        raise ValueError("the pool fee must be below 100 % (fee_num < fee_den)")
+    _check_transfer(in_bps, out_bps)
+
+
+def _cpmm_run(amount: int, pool) -> tuple:
+    reserve_in, reserve_out, fee_num, fee_den, on_output, in_bps, in_max, out_bps, out_max = pool
+    pool_in = amount - _transfer_fee(amount, in_bps, in_max)
+    if on_output:
+        gross = reserve_out * pool_in // (reserve_in + pool_in)
+        fee = _ceil_div(gross * fee_num, fee_den)
+        out = gross - fee
+    else:
+        fee = _ceil_div(pool_in * fee_num, fee_den)
+        after = pool_in - fee
+        out = reserve_out * after // (reserve_in + after)
+    return pool_in, fee, out, out - _transfer_fee(out, out_bps, out_max)
+
+
+def _cpmm_quote_py(amount: int, pool) -> tuple:
+    _cpmm_check(pool)
+    return _cpmm_run(amount, pool)
+
+
+def _sqrt_in_range(v: int) -> bool:
+    return MIN_SQRT_PRICE_X64 <= v <= MAX_SQRT_PRICE_X64
+
+
+def _clmm_check(pool) -> None:
+    sqrt_price, _, ticks, a_to_b, fee_ppm, limit, segment_fees, in_bps, _, out_bps, _ = pool
+    if not _sqrt_in_range(sqrt_price):
+        raise ValueError("sqrt price out of range")
+    if not _sqrt_in_range(limit) or (limit >= sqrt_price if a_to_b else limit <= sqrt_price):
+        raise ValueError("the price limit must lie in range, beyond the current price in the swap's direction")
+    if fee_ppm >= CLMM_FEE_DENOM:
+        raise ValueError("fee_ppm must be below 1,000,000")
+    if len(ticks) > MAX_TICKS:
+        raise ValueError("too many ticks")
+    prev = sqrt_price
+    for i, (tick_price, _) in enumerate(ticks):
+        if not _sqrt_in_range(tick_price):
+            raise ValueError("tick sqrt price out of range")
+        if not ((tick_price <= prev if i == 0 else tick_price < prev) if a_to_b else tick_price > prev):
+            raise ValueError("ticks must run strictly in the swap's direction from the current price")
+        prev = tick_price
+    if segment_fees and len(segment_fees) != len(ticks) + 1:
+        raise ValueError("segment_fee_ppm needs one fee per stretch (len(ticks) + 1), or none")
+    if any(f >= CLMM_FEE_DENOM for f in segment_fees):
+        raise ValueError("segment fee_ppm must be below 1,000,000")
+    _check_transfer(in_bps, out_bps)
+
+
+def _delta_a(lo: int, hi: int, liquidity: int, up: bool) -> int:
+    """Token A between two sqrt prices: L * (hi - lo) * 2^64 / (lo * hi), rounded as asked."""
+    num, den = liquidity * (hi - lo) << Q64_SHIFT, lo * hi
+    return _ceil_div(num, den) if up else num // den
+
+
+def _delta_b(lo: int, hi: int, liquidity: int, up: bool) -> int:
+    """Token B between two sqrt prices: L * (hi - lo) / 2^64, rounded as asked."""
+    num = liquidity * (hi - lo)
+    return _ceil_div(num, 1 << Q64_SHIFT) if up else num >> Q64_SHIFT
+
+
+def _clmm_step(s: int, target: int, liquidity: int, remaining: int, fee_ppm: int, a_to_b: bool) -> tuple:
+    """solana_amm.rs `clmm_step`: (next sqrt price, amount in, amount out, fee)."""
+    less_fee = remaining * (CLMM_FEE_DENOM - fee_ppm) // CLMM_FEE_DENOM
+    to_target = _delta_a(target, s, liquidity, True) if a_to_b else _delta_b(s, target, liquidity, True)
+    reached = to_target <= less_fee
+    if reached:
+        nxt = target
+    elif a_to_b:                                      # ceil(L s 2^64 / (L 2^64 + amount s)), as s - floor(amount s^2 / (L 2^64 + amount s))
+        nxt = s - less_fee * s * s // ((liquidity << Q64_SHIFT) + less_fee * s)
+    else:
+        nxt = s + (less_fee << Q64_SHIFT) // liquidity
+    if not min(s, target) <= nxt <= max(s, target):
+        raise ValueError("internal: a proved invariant failed")
+    if reached:
+        amount_in = to_target
+    else:
+        amount_in = _delta_a(nxt, s, liquidity, True) if a_to_b else _delta_b(s, nxt, liquidity, True)
+    if amount_in > remaining:
+        raise ValueError("internal: a proved invariant failed")
+    amount_out = _delta_b(nxt, s, liquidity, False) if a_to_b else _delta_a(s, nxt, liquidity, False)
+    if amount_out > _U64_MAX:
+        raise ValueError("overflow: a value does not fit its integer type")
+    fee = remaining - amount_in if nxt != target else _ceil_div(amount_in * fee_ppm, CLMM_FEE_DENOM - fee_ppm)
+    if amount_in + fee > remaining:
+        raise ValueError("internal: a proved invariant failed")
+    return nxt, amount_in, amount_out, fee
+
+
+def _clmm_run(amount: int, pool) -> tuple:
+    s, liquidity, ticks, a_to_b, fee_ppm, limit, segment_fees, in_bps, in_max, out_bps, out_max = pool
+    pool_in = amount - _transfer_fee(amount, in_bps, in_max)
+    remaining, used, fee, out, i = pool_in, 0, 0, 0, 0
+    while remaining > 0 and s != limit:
+        tick = ticks[i] if i < len(ticks) and (ticks[i][0] >= limit if a_to_b else ticks[i][0] <= limit) else None
+        target = limit if tick is None else tick[0]
+        if target != s:
+            if liquidity == 0:
+                raise ValueError("zero liquidity where input remains")
+            nxt, step_in, step_out, step_fee = _clmm_step(s, target, liquidity, remaining, segment_fees[i] if segment_fees else fee_ppm, a_to_b)
+            remaining -= step_in + step_fee
+            used += step_in + step_fee
+            fee += step_fee
+            out += step_out
+            if out > _U64_MAX:
+                raise ValueError("overflow: a value does not fit its integer type")
+            s = nxt
+        if tick is not None and s == target:
+            liquidity = liquidity - tick[1] if a_to_b else liquidity + tick[1]
+            if not 0 <= liquidity <= _U128_MAX:
+                raise ValueError("crossing a tick drives liquidity out of range")
+            i += 1
+    return pool_in, used, fee, out, out - _transfer_fee(out, out_bps, out_max), s, liquidity, i, remaining > 0
+
+
+def _clmm_quote_py(amount: int, pool) -> tuple:
+    _clmm_check(pool)
+    return _clmm_run(amount, pool)
+
+
+def _dlmm_ready(pool) -> Tuple[int, int]:
+    """Check a DLMM pool and return its (index_reference, volatility_reference) after the swap's reference update."""
+    (active_id, bin_step, bins, swap_for_y, clock, _, filter_period, decay_period, reduction_factor, _, _, va, vr, ir, last_update,
+     in_bps, _, out_bps, _) = pool
+    if bin_step == 0:
+        raise ValueError("bin_step must be positive")
+    if reduction_factor > DLMM_BASIS_POINT_MAX:
+        raise ValueError("reduction_factor above 10,000")
+    if len(bins) > MAX_BINS:
+        raise ValueError("too many bins")
+    prev = None
+    for bin_id, price, _, _ in bins:
+        if price == 0:
+            raise ValueError("a bin price must be positive")
+        if prev is None:
+            ordered = bin_id <= active_id if swap_for_y else bin_id >= active_id
+        elif swap_for_y:
+            ordered = bin_id < prev[0] and price < prev[1]
+        else:
+            ordered = bin_id > prev[0] and price > prev[1]
+        if not ordered:
+            raise ValueError("bins must run strictly in the swap's direction from the active bin")
+        prev = (bin_id, price)
+    _check_transfer(in_bps, out_bps)
+    elapsed = clock - last_update
+    if not 0 <= elapsed <= _I64_MAX:
+        raise ValueError("the clock is before the pool's last update")
+    if elapsed >= filter_period:
+        ir = active_id
+        if elapsed < decay_period:
+            if va * reduction_factor > _U32_MAX:
+                raise ValueError("the decayed volatility reference overflows a u32")
+            vr = va * reduction_factor // DLMM_BASIS_POINT_MAX
+        else:
+            vr = 0
+    return ir, vr
+
+
+def _dlmm_fee_rate(va: int, bin_step: int, base_factor: int, control: int) -> int:
+    variable = _ceil_div(control * (va * bin_step) ** 2, DLMM_VARIABLE_FEE_SCALE) if control > 0 else 0
+    return min(base_factor * bin_step * 10 + variable, DLMM_MAX_FEE_RATE)
+
+
+def _dlmm_bin_swap(remaining: int, price: int, reserve_out: int, rate: int, swap_for_y: bool) -> Tuple[int, int, int]:
+    """solana_amm.rs `dlmm_bin_swap`: (input used, fee, output)."""
+    max_in = _ceil_div(reserve_out << Q64_SHIFT, price) if swap_for_y else _ceil_div(reserve_out * price, 1 << Q64_SHIFT)
+    if max_in > _U64_MAX:
+        raise ValueError("overflow: a value does not fit its integer type")
+    max_fee = _ceil_div(max_in * rate, DLMM_FEE_PRECISION - rate)
+    if max_in + max_fee > _U64_MAX:
+        raise ValueError("overflow: a value does not fit its integer type")
+    if remaining >= max_in + max_fee:
+        return max_in + max_fee, max_fee, reserve_out
+    fee = _ceil_div(remaining * rate, DLMM_FEE_PRECISION)
+    after = remaining - fee
+    out = after * price >> Q64_SHIFT if swap_for_y else (after << Q64_SHIFT) // price
+    if out > _U64_MAX:
+        raise ValueError("overflow: a value does not fit its integer type")
+    return remaining, fee, min(out, reserve_out)
+
+
+def _dlmm_run(amount: int, pool, refs: Tuple[int, int]) -> tuple:
+    (active_id, bin_step, bins, swap_for_y, _, base_factor, _, _, _, control, max_va, va, _, _, _, in_bps, in_max, out_bps, out_max) = pool
+    ir, vr = refs
+    pool_in = amount - _transfer_fee(amount, in_bps, in_max)
+    remaining, used, fee, out, bins_used, active_end, va_end = pool_in, 0, 0, 0, 0, active_id, va
+    if remaining > 0:
+        for bin_id, price, reserve_x, reserve_y in bins:
+            va_end = min(vr + abs(ir - bin_id) * DLMM_BASIS_POINT_MAX, max_va)
+            active_end = bin_id
+            reserve_out = reserve_y if swap_for_y else reserve_x
+            if reserve_out > 0:
+                u, f, o = _dlmm_bin_swap(remaining, price, reserve_out, _dlmm_fee_rate(va_end, bin_step, base_factor, control), swap_for_y)
+                remaining -= u
+                used += u
+                fee += f
+                bins_used += 1
+                out += o
+                if out > _U64_MAX:
+                    raise ValueError("overflow: a value does not fit its integer type")
+            if remaining == 0:
+                break
+    return pool_in, used, fee, out, out - _transfer_fee(out, out_bps, out_max), active_end, bins_used, remaining > 0, va_end
+
+
+def _dlmm_quote_py(amount: int, pool) -> tuple:
+    return _dlmm_run(amount, pool, _dlmm_ready(pool))
+
+
+def _prescreen_py(hops) -> Tuple[bool, int]:
+    if not MIN_HOPS <= len(hops) <= MAX_HOPS:
+        raise ValueError("a cycle has 2 to 4 hops")
+    for price, fee_num, fee_den in hops:
+        if price == 0:
+            raise ValueError("a hop price must be positive")
+        if fee_den == 0 or fee_num >= fee_den:
+            raise ValueError("a hop fee must be below 100 % (fee_num < fee_den)")
+    one = 1 << Q64_SHIFT
+    acc = one
+    for price, fee_num, fee_den in hops:
+        acc = acc * price >> Q64_SHIFT
+        if acc > _U128_MAX:
+            raise ValueError("overflow: a value does not fit its integer type")
+        acc = acc * (fee_den - fee_num) // fee_den
+    return acc > one, acc
+
+
+def _hop_ready(hop):
+    """A checked hop and a function from an input amount to what it delivers (None when it refuses or cannot fill in full)."""
+    kind, pool = hop
+    if kind == "cpmm":
+        _cpmm_check(pool)
+        return lambda x: _cpmm_run(x, pool)[3]
+    if kind == "clmm":
+        _clmm_check(pool)
+        run = _clmm_run
+    elif kind == "dlmm":
+        refs = _dlmm_ready(pool)
+        run = lambda x, p: _dlmm_run(x, p, refs)          # noqa: E731
+    else:
+        raise ValueError("a hop's kind is cpmm, clmm or dlmm")
+
+    def deliver(x: int) -> Optional[int]:
+        try:
+            q = run(x, pool)
+        except ValueError:
+            return None
+        return None if q[-2 if kind == "dlmm" else -1] else q[4]
+    return deliver
+
+
+def _cpmm_mobius(pool) -> Optional[Tuple[int, int, int]]:
+    """out(x) = alpha x / (beta + gamma x) for a constant-product hop without transfer fees (solana_amm.rs `cpmm_mobius`)."""
+    reserve_in, reserve_out, fee_num, fee_den, on_output, in_bps, _, out_bps, _ = pool
+    if in_bps or out_bps or fee_den > _U32_MAX:
+        return None
+    g = fee_den - fee_num
+    return g * reserve_out, fee_den * reserve_in, fee_den if on_output else g
+
+
+def _flash_fee(borrow: int, num: int, den: int, referral_bps: int) -> int:
+    """Kamino's flash-loan fee (solana_amm.rs `flash_fee`): ceil(borrow * num / den), plus a referral share ceil(fee * bps / 10^4)."""
+    protocol = _ceil_div(borrow * num, den)
+    return protocol + _ceil_div(protocol * referral_bps, FLASH_REFERRAL_BPS_DENOM)
+
+
+def _closed_form_borrow(hops, flash_fee_num: int, flash_fee_den: int, referral_bps: int) -> Optional[int]:
+    """solana_amm.rs `closed_form_borrow`: the virtual-pool optimum of two constant-product hops, in Q32, else None."""
+    if len(hops) != 2 or any(kind != "cpmm" for kind, _ in hops):
+        return None
+    m1, m2 = _cpmm_mobius(hops[0][1]), _cpmm_mobius(hops[1][1])
+    if m1 is None or m2 is None:
+        return None
+    (a1, b1, c1), (a2, b2, c2) = m1, m2
+    big_a, big_b, big_c = a1 * a2, b1 * b2, b2 * c1 + c2 * a1
+    rin, rout = (big_b << CLOSED_FORM_Q) // big_c, (big_a << CLOSED_FORM_Q) // big_c
+    n, d = flash_fee_num * (FLASH_REFERRAL_BPS_DENOM + referral_bps), flash_fee_den * FLASH_REFERRAL_BPS_DENOM
+    root = math.isqrt(rin * rout // (d + n) * d)
+    return (root - rin) >> CLOSED_FORM_Q if root > rin else 0
+
+
+def _optimal_borrow_py(hops, flash_fee_num: int, flash_fee_den: int, referral_bps: int, borrow_min: int, borrow_max: int) -> tuple:
+    """solana_amm.rs `optimal_cycle_borrow`, step for step (the same probes, the same count of evaluations)."""
+    if not MIN_HOPS <= len(hops) <= MAX_HOPS:
+        raise ValueError("a cycle has 2 to 4 hops")
+    if flash_fee_den == 0 or flash_fee_num > flash_fee_den:
+        raise ValueError("the flash fee must be at most 100 % (flash_fee_num <= flash_fee_den)")
+    if referral_bps > FLASH_REFERRAL_BPS_DENOM:
+        raise ValueError("a referral share above 100 %")
+    if borrow_min > borrow_max:
+        raise ValueError("borrow_min above borrow_max")
+    deliver = [_hop_ready(h) for h in hops]
+    evaluations = 0
+
+    def price(x: int):
+        nonlocal evaluations
+        evaluations += 1
+        amount = x
+        for hop in deliver:
+            amount = hop(amount)
+            if amount is None:
+                return None
+        fee = _flash_fee(x, flash_fee_num, flash_fee_den, referral_bps)
+        return amount - x - fee, amount, fee
+
+    def better(p, q) -> bool:
+        return p is not None and (q is None or p[0] > q[0])
+
+    step = lambda w: w * GOLDEN_NUM // GOLDEN_DEN       # noqa: E731
+    a, b = borrow_min, borrow_max
+    if b - a > SEARCH_BRUTE_WIDTH:
+        x1, x2 = b - step(b - a), a + step(b - a)
+        f1, f2 = price(x1), price(x2)
+        while b - a > SEARCH_BRUTE_WIDTH:
+            if better(f2, f1):
+                a, x1, f1 = x1, x2, f2
+                if b - a <= SEARCH_BRUTE_WIDTH:
+                    break
+                x2 = max(a + step(b - a), x1 + 1)
+                if x2 >= b:
+                    break
+                f2 = price(x2)
+            else:
+                b, x2, f2 = x2, x1, f1
+                if b - a <= SEARCH_BRUTE_WIDTH:
+                    break
+                x1 = min(b - step(b - a), x2 - 1)
+                if x1 <= a:
+                    break
+                f1 = price(x1)
+    closed = _closed_form_borrow(hops, flash_fee_num, flash_fee_den, referral_bps)
+    closed = None if closed is None else min(max(closed, borrow_min), borrow_max)
+    best = None
+    for x in [*range(a, b + 1), *([] if closed is None else [closed])]:
+        r = price(x)
+        if r is not None and (best is None or r[0] > best[1][0] or (r[0] == best[1][0] and x < best[0])):
+            best = (x, r)
+    if best is None:
+        raise ValueError("no borrow in the range can be filled in full")
+    borrow, (profit, out, fee) = best
+    return borrow, out, fee, profit, evaluations, closed
+
+
+# the bridge functions
+def fast_cpmm_quote(amount_in, reserve_in, reserve_out, fee_num, fee_den, *, fee_on_output=False, transfer_fee_in_bps=0,
+                    transfer_fee_in_max=_U64_MAX, transfer_fee_out_bps=0, transfer_fee_out_max=_U64_MAX) -> Dict[str, int]:
+    """An exact-input swap through a constant-product pool (Raydium AMM v4 / CPMM, PumpSwap): the pool fee fee_num / fee_den is
+    rounded up and taken from the input, or from the output with fee_on_output (PumpSwap's sell side); out = floor(R_out x /
+    (R_in + x)). A Token-2022 transfer fee (bps, capped at the mint's maximum, rounded up) comes off the input first and off the
+    output last. Returns amount_in_pool, fee, amount_out, amount_out_net. Raises ValueError for an empty reserve, a fee of 100 % or
+    more, or a value that is not an int of its type (u64 amounts, u16 bps)."""
+    amount = _amm_int(amount_in, "amount_in", 0, _U64_MAX)
+    pool = _cpmm_pool(reserve_in, reserve_out, fee_num, fee_den, fee_on_output=fee_on_output, transfer_fee_in_bps=transfer_fee_in_bps,
+                      transfer_fee_in_max=transfer_fee_in_max, transfer_fee_out_bps=transfer_fee_out_bps, transfer_fee_out_max=transfer_fee_out_max)
+    return _amm_call("cpmm_quote", _CPMM_FIELDS, _cpmm_quote_py, amount, pool)
+
+
+def fast_clmm_multi_tick_quote(amount_in, sqrt_price_x64, liquidity, ticks, a_to_b, fee_ppm, sqrt_price_limit_x64, *, segment_fee_ppm=(),
+                               transfer_fee_in_bps=0, transfer_fee_in_max=_U64_MAX, transfer_fee_out_bps=0,
+                               transfer_fee_out_max=_U64_MAX) -> Dict[str, object]:
+    """An exact-input swap through a concentrated-liquidity pool (Orca Whirlpool, Raydium CLMM), Q64.64 sqrt prices. `ticks` are
+    (sqrt_price_x64, liquidity_net) for every initialised tick between the current price and sqrt_price_limit_x64, nearest first,
+    strictly in the swap's direction (a_to_b sells token A and lowers the price). The fee for the stretch before the k-th crossing
+    is segment_fee_ppm[k] when given (an adaptive-fee schedule, len(ticks) + 1 entries), else fee_ppm; it is taken as the protocol
+    takes it (rounded up). Reaching the limit with input left returns the partial fill with exhausted=True. Raises ValueError for a
+    price or limit out of range, ticks out of order, a fee of 100 % or more, zero liquidity where input remains, a crossing that
+    drives liquidity out of range, or an overflow."""
+    amount = _amm_int(amount_in, "amount_in", 0, _U64_MAX)
+    pool = _clmm_pool(sqrt_price_x64, liquidity, ticks, a_to_b, fee_ppm, sqrt_price_limit_x64, segment_fee_ppm=segment_fee_ppm,
+                      transfer_fee_in_bps=transfer_fee_in_bps, transfer_fee_in_max=transfer_fee_in_max,
+                      transfer_fee_out_bps=transfer_fee_out_bps, transfer_fee_out_max=transfer_fee_out_max)
+    return _amm_call("clmm_quote", _CLMM_FIELDS, _clmm_quote_py, amount, pool)
+
+
+def fast_dlmm_bin_quote(amount_in, active_id, bin_step, bins, swap_for_y, clock_unix_ts, *, base_factor, filter_period, decay_period,
+                        reduction_factor, variable_fee_control, max_volatility_accumulator, volatility_accumulator, volatility_reference,
+                        index_reference, last_update_timestamp, transfer_fee_in_bps=0, transfer_fee_in_max=_U64_MAX,
+                        transfer_fee_out_bps=0, transfer_fee_out_max=_U64_MAX) -> Dict[str, object]:
+    """An exact-input swap through a Meteora DLMM pool. `bins` are (bin_id, price_x64 (Y per X, Q64.64), reserve_x, reserve_y),
+    walked from the active bin downward when swap_for_y (ids and prices strictly falling), upward otherwise; a bin not listed is
+    empty. Each bin is charged base_factor * bin_step * 10 plus the variable fee of its volatility accumulator (parts per 10^9, at
+    most 10 %), with the pool's references updated against clock_unix_ts, which the caller must give (the slot's clock: nothing here
+    reads a wall clock). Every fee parameter is required. Spending every bin with input left returns the partial fill with
+    exhausted=True. Raises ValueError for bins out of order, a clock before the pool's last update, a bin whose capacity overflows a
+    u64, or a value that is not an int of its type."""
+    amount = _amm_int(amount_in, "amount_in", 0, _U64_MAX)
+    pool = _dlmm_pool(active_id, bin_step, bins, swap_for_y, clock_unix_ts, base_factor=base_factor, filter_period=filter_period,
+                      decay_period=decay_period, reduction_factor=reduction_factor, variable_fee_control=variable_fee_control,
+                      max_volatility_accumulator=max_volatility_accumulator, volatility_accumulator=volatility_accumulator,
+                      volatility_reference=volatility_reference, index_reference=index_reference,
+                      last_update_timestamp=last_update_timestamp, transfer_fee_in_bps=transfer_fee_in_bps,
+                      transfer_fee_in_max=transfer_fee_in_max, transfer_fee_out_bps=transfer_fee_out_bps,
+                      transfer_fee_out_max=transfer_fee_out_max)
+    return _amm_call("dlmm_quote", _DLMM_FIELDS, _dlmm_quote_py, amount, pool)
+
+
+def fast_cycle_fee_prescreen(hops) -> Dict[str, object]:
+    """Whether a 2-4 hop cycle can pay before any size is tried: hops are (spot price as Q64.64 output per input, fee_num, fee_den),
+    and the product of every price and every (1 - fee) is taken in Q64.64, rounded down at each step, so it never overstates the
+    cycle. Returns passed (the product is strictly above one) and product_q64. Raises ValueError for a zero price, a fee of 100 % or
+    more, fewer than 2 or more than 4 hops, or a product beyond u128."""
+    rows = tuple(_amm_items(h, "a prescreen hop", 3) for h in _amm_items(hops, "hops"))
+    canon = tuple((_amm_int(p, "price_q64", 0, _U128_MAX), _amm_int(n, "fee_num", 0, _U64_MAX), _amm_int(d, "fee_den", 0, _U64_MAX)) for p, n, d in rows)
+    if len(canon) > MAX_HOPS:
+        raise ValueError("a cycle has 2 to 4 hops")
+    return _amm_call("cycle_prescreen", _PRESCREEN_FIELDS, _prescreen_py, canon)
+
+
+_HOP_BUILDERS = {"cpmm": _cpmm_pool, "clmm": _clmm_pool, "dlmm": _dlmm_pool}
+
+
+def _hop(spec) -> tuple:
+    if not isinstance(spec, dict) or spec.get("kind") not in _HOP_BUILDERS:
+        raise ValueError("a hop is a dict with kind 'cpmm', 'clmm' or 'dlmm' and that pool's arguments")
+    args = {k: v for k, v in spec.items() if k != "kind"}
+    try:
+        return spec["kind"], _HOP_BUILDERS[spec["kind"]](**args)
+    except TypeError as e:                            # a missing or unknown argument
+        raise ValueError(f"a {spec['kind']} hop: {e}") from None
+
+
+def fast_optimal_cycle_borrow(hops, flash_fee_num, flash_fee_den, borrow_max, *, borrow_min=0, flash_referral_bps=0) -> Dict[str, object]:
+    """The flash borrow in [borrow_min, borrow_max] that maximises a 2-4 hop cycle's exact net, out - borrow - flash_fee, with
+    Kamino's flash fee: ceil(borrow * flash_fee_num / flash_fee_den) plus a referral share ceil(fee * flash_referral_bps / 10^4),
+    both rounded up (give the reserve's rate, e.g. flashLoanFeeSf over 2^60; no rate is assumed, so there is no default). Each
+    hop is a dict: kind 'cpmm' | 'clmm' | 'dlmm' and the arguments of fast_cpmm_quote / fast_clmm_multi_tick_quote /
+    fast_dlmm_bin_quote after amount_in; each hop's delivered amount (after Token-2022 fees) is the next hop's input. Every borrow tried
+    is priced end to end through the exact quotes; one a hop refuses or cannot fill in full is infeasible. The search is a discrete
+    golden section (exact for a unimodal net, within rounding noise otherwise) beside the closed form for two constant-product hops
+    without transfer fees (closed_form_borrow, else None). Returns borrow, amount_out, flash_fee, profit, evaluations,
+    closed_form_borrow and profitable (profit > 0). Raises ValueError for an invalid hop, a flash fee above 100 %, an empty range, or a
+    range with no feasible borrow."""
+    canon = tuple(_hop(h) for h in _amm_items(hops, "hops"))
+    if len(canon) > MAX_HOPS:
+        raise ValueError("a cycle has 2 to 4 hops")
+    args = (canon, _amm_int(flash_fee_num, "flash_fee_num", 0, _U64_MAX), _amm_int(flash_fee_den, "flash_fee_den", 0, _U64_MAX),
+            _amm_int(flash_referral_bps, "flash_referral_bps", 0, _U16_MAX), _amm_int(borrow_min, "borrow_min", 0, _U64_MAX),
+            _amm_int(borrow_max, "borrow_max", 0, _U64_MAX))
+    out = _amm_call("cycle_borrow", _BORROW_FIELDS, _optimal_borrow_py, *args)
+    out["profitable"] = out["profit"] > 0
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ flow_mm (HL_EDGE 97, xyz_mm 102)
