@@ -211,3 +211,63 @@ rule constant, grid value, cost, control or date changes. Measured before re-run
 10,729 zero-volume coin-days (halted or delisted coins: BTCST, FTT, CVC, BTS, ...); the ETFs have 1 corrupted row (GLD 2010-04-15)
 and 329 zero-volume bars (all CPER). Both books are re-run on development under the amendment; the crypto holdout is opened only if the
 crypto book still passes, and both reads are reported.
+
+### Development re-run under the amendment, 2026-11-29 12:11 UTC (code cfbc575f)
+
+Bar hygiene removed 0 corrupted and 56,251 zero-volume crypto coin-days (whole file span), and 1 corrupted (GLD 2010-04-15) and 329
+zero-volume (CPER) ETF bars. Causality proof (prefix_sha256, every input after the cut permuted): equal on both books (cuts 2023-08-01 and
+2012-12-31).
+
+| development | crypto 2022-03-01..2024-12-31 | ETF 2007-01-03..2018-12-31 |
+|---|---|---|
+| record | 2022-09-07..2024-12-31 (847 days) | 2007-11-15..2018-12-31 (2,800 sessions) |
+| blend Sharpe (bar > 0.75) | **1.059** | **-0.202** |
+| one day late (> 0) | 1.037 | -0.238 |
+| double cost (> 0) | 0.995 | -1.058 |
+| control mean / sd (Sharpe > mean + 2 sd) | 0.822 / 0.087 (bar 0.996) | -0.585 / 0.124 (bar -0.337) |
+| max drawdown (< 25 %) | 10.99 % | 20.98 % |
+| trades, median cell (>= 100) | 285 (164..542) | 103 (41..266) |
+| annual return / vol | 9.58 % / 9.04 % | -1.25 % / 6.18 % |
+| gross / cost / funding a year (mean cell) | 10.99 % / 0.58 % / 0.83 % | 4.06 % / 0.95 % / 4.35 % |
+| Sharpe by year | 2022 -2.08, 2023 2.23, 2024 0.68 | negative in 8 of 12 years |
+| PSR / DSR (320 trials) | 0.948 / 0.007 | 0.25 / 0.00 |
+| block-bootstrap 95 % drawdown | 17.3 % | 43.5 % |
+| PBO by CSCV over the 8 cells (information) | 0.72 | 0.07 |
+| correlation with ma50_trend / bayes_band replays | **0.699** / 0.046 (copy threshold 0.7) | not computed (crypto books) |
+| **verdict** | **PASSES development** | **FAILS** (holdout stays locked) |
+
+Crypto cells, development Sharpe: peak 0.10 x band 0.02: 0.47 (trail 3) / 0.86 (none); 0.10 x 0.05: 1.07 / 1.07; 0.20 x 0.02: 1.16 / 1.17;
+0.20 x 0.05: 1.04 / 0.92. ETF cells: -0.27 / -0.33, -0.33 / -0.43, 0.24 / 0.17, -0.00 / -0.05. The ETF book loses to its own 10 %/yr
+financing charge (4.35 %/yr against 4.06 %/yr gross); it does beat its control (-0.585), which pays the same charge.
+
+### Crypto holdout, opened once 2026-11-29 12:15:11 UTC (open_once, `reports/roc_reset_holdouts_opened.txt`, commit cfbc575f, code hash `9cbd503f...7088f8e`): **FAILS**
+
+| holdout 2025-01-01..2026-09-30 (638 days) | value | bar |
+|---|---|---|
+| blend Sharpe | **-0.401** | > 0.5: fails |
+| one day late | -0.599 | > 0: fails |
+| double cost | -0.477 | > 0: fails |
+| spell-matched control mean / sd | -0.005 / 0.174 | (reported) the rule is below its control |
+| annual return / vol, total | -3.40 % / 8.48 %, -6.36 % | |
+| max drawdown / bootstrap 95 % | 16.76 % / 24.5 % | |
+| gross / cost / funding a year (mean cell) | -4.14 % / 0.65 % / -1.39 % (longs were paid funding) | |
+| Sharpe by year | 2025 -1.48, 2026 (to 09-30) 0.94 | |
+| trades, median cell | 158 (88..317) | |
+| PSR / DSR (320 trials) | 0.30 / 0.00 | |
+| PBO by CSCV (information) | 0.86 | |
+
+All eight cells lose on the holdout (Sharpe -0.15 to -0.67). **Verdict: `roc_reset_crypto` FAILS ITS HOLDOUT; `roc_reset_etf` FAILS
+development.** The development pass looks like the 2023 alt-season trend beta, not a reset effect: the blend's correlation with an
+`ma50_trend` replay was 0.70, its Sharpe sat only 0.06 above the control's mean + 2 sd, and PBO across the cells was 0.72. Nothing earns
+paper. No grid value, band, stop, hold, universe or date is changed and re-run.
+
+**Registered next (section 1's couplings, each its own trial, forward or fresh data only, not run here):** ROC-reset x carry (trend gate
+for the carry's longs); ROC-reset x weekend fade (fade only against the ROC-reset trend); ROC-reset x wallet_book (entries only when
+vetted large wallets lean long); ROC-reset x BTC-MA200 regime switch (`apex/regime_gate.py`). Stated so no one registers the regime
+switch on a false premise: BTC closed above a rising 200-day average on 75 % of 2023's days, 74 % of 2024's, **73 % of 2025's** (the rule's
+-1.48 year) and 10 % of 2026's to 09-30 (its +0.94 stretch), so a BTC-MA200 gate would not have removed 2025's loss on these dates. The
+carry and wallet couplings ask a different question (a second, non-price reason to be long) and are the stronger candidates. MT5
+(universe 3) stays unrun until its D1 history is exported.
+
+Reports on the PC: `reports/roc_reset_first_read_2026-11-29.json`, `reports/roc_reset_dev_rerun_2026-11-29.json` (both books'
+development under the amendment), `reports/roc_reset_crypto_holdout_2026-11-29.json` (crypto development + holdout).

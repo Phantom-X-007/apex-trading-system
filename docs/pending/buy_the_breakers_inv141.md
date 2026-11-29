@@ -122,3 +122,45 @@ hold, delay or venue is tried on these dates.
 ## Results
 
 Appended after the run, below this line, with the time of the run. Nothing above this line is edited after the run.
+
+### Result, 2026-11-29 12:11 UTC: `buy_the_breakers` **FAILS its holdout**; the shock cross-section family is closed
+
+Run: `python -m apex.buy_the_breakers run --open-holdout --root <the PC's checkout>`, module code unchanged since 476ad4e6 (opened at
+commit cfbc575f, code hash `1a3fb4a1...6d5f99b372`, recorded by `open_once` in `reports/holdout_openings.jsonl` at 2026-11-29T12:11:14Z
+before the holdout was read). Build check (BTC open labels against the archive files on disk) and funding units check: OK on both periods.
+Count before any return (presence only): development 142 events (2 skipped), holdout 29 events (3 skipped; 14 in 2024, 10 in 2025, 5 in
+2026), median universe 30, 0 of 800 holdout legs without funding, none on the fallback. BTC's hourly file ends 2026-09-30 23:00.
+
+**Causality proof:** development cut 2021-12-31 (87 events before it) and holdout cut 2025-06-01 11:00 (21 events): event and net hashes
+identical after every later close was permuted; the permuted future did change later events.
+
+**Holdout (2024-01-01..2026-10-31, the judged read):**
+
+| | value | bar |
+|---|---|---|
+| events | 29 | (no minimum) |
+| mean net an event | **+0.081 %** | > 0 with t >= 2: **fails** (t **0.26**) |
+| mean gross / cost / funding | +0.275 % / 0.191 % / -0.003 % | |
+| hit rate | 37.9 % | |
+| random-legs control (200 draws) | -0.188 %, sd 0.131 % | above mean + 2 sd (0.074 %): passes |
+| no-shock control (200 draws) | -0.221 % | above it: passes |
+| one bar late | +0.186 % | > 0: passes |
+| double cost | **-0.111 %** | > 0: **fails** |
+| event-book max drawdown | 6.2 % | < 10 %: passes |
+| daily record at 10 % vol (dev scale 1.588) | Sharpe **0.18**, max DD 9.7 %, MC95 DD 22.9 % | MC95 < 25 %: passes |
+| beta to BTC | 0.35 | |
+| PSR / DSR (320 trials) | 0.63 / 0.00 | |
+| maker-only 1.5 bp a side (not judged) | +0.242 %, t 0.77, late +0.347 %, daily Sharpe 0.55 | |
+
+Best single event +6.6 % (2024-04-13 19:00); without it the mean is about -0.15 %.
+
+**In-sample reference on 141's development (seen, not evidence):** 142 events, mean net +0.067 % (t 0.79), gross +0.271 %, cost 0.201 %,
+late +0.103 %, double cost -0.134 %; maker-only +0.239 % (t 2.80, daily Sharpe 1.33). This is 141's record with the sign flipped: 141's
+-0.47 % (t -5.51) was mostly two round trips of cost on a small gross spread, not a strong breakers effect.
+
+**Verdict.** The breakers do beat the holders over 12 hours before cost, on unseen data as on development, and by more than random legs.
+But the spread (about 0.27 % gross an event) is barely above one taker round trip at 1x gross, so it is not significant (t 0.26) and dies at
+double cost. Both signs have now been read; per this registration no other threshold, cut, hold, delay or venue is tried on these dates.
+**What the numbers say to register next, as new trials with forward data only:** the maker-only form (the only one with t near 3 in
+development; 0.77 on this holdout) as a forward paper record on Hyperliquid's live hourly feed, verdict at 20 forward events. It is a
+cost-cure (14C move 5), not this trial re-scored.
