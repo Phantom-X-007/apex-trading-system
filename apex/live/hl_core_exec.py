@@ -23,7 +23,7 @@ import os
 import secrets
 import time
 from dataclasses import asdict
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -393,11 +393,17 @@ def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
 
 
 _ALO_MAX_VALUE = Decimal("1e15")
-_ALO_MAX_TICKS = Decimal("1e18")
+_ALO_MAX_TICKS = 10 ** 18
+_ALO_MIN_EXP = -64
+_ALO_MAX_EXP = 16
 ALO_MAX_BOOK_AGE_S = Decimal("5")
 CARRY_SAMEDAY_MIN_COVERAGE = Decimal("0.90")
 CARRY_SAMEDAY_MIN_OVERLAP = 10
 CARRY_SAMEDAY_REQUIRED_SLOTS = ("00:00", "16:00")
+_UTC_SLOT_MAP: Dict[str, str] = {
+    k: f"{h:02d}:00" for h in range(24)
+    for k in (f"{h}", f"{h:02d}", f"{h:02d}:00", f"{h:02d}:00Z", f"{h:02d}:00 UTC")
+}
 
 
 def _to_finite_decimal(val) -> Optional[Decimal]:
@@ -415,25 +421,34 @@ def _to_finite_decimal(val) -> Optional[Decimal]:
             d = Decimal(val.strip())
         else:
             return None
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         return None
     return d if d is not None and d.is_finite() else None
+
+
+def _dec_mag_exp(d: Decimal) -> Optional[Tuple[int, int]]:
+    """Exact (magnitude_int, exponent_int) of a positive finite Decimal without context rounding."""
+    _, digits, exp = d.as_tuple()
+    if not isinstance(exp, int) or exp < _ALO_MIN_EXP or exp > _ALO_MAX_EXP or len(digits) > 80:
+        return None
+    return int("".join(str(dg) for dg in digits)), exp
 
 
 def select_alo_maker_limit(bid, ask, is_buy: bool, tick, reduce_only: bool = False, *,
                            halt: bool = False, flatten: bool = False, book_age_s=None, max_book_age_s=None) -> Optional[Decimal]:
     """Opt-in exact-Decimal passive post-only (ALO) BBO limit selector.
 
-    Snaps `bid` down (buy) or `ask` up (sell) to `tick` without ever crossing the opposing touch; fails closed
-    (returns None) on crossed/locked/stale/non-finite/invalid book. CRITICAL INVARIANT: when `reduce_only`,
-    `halt`, or `flatten` is truthy, ALWAYS returns None immediately so risk reductions cross without waiting.
+    Snaps `bid` down (buy) or `ask` up (sell) to an exact integer multiple of `tick` without ever crossing the
+    opposing touch; fails closed (returns None) on crossed/locked/stale/non-finite/invalid book or overflow.
+    CRITICAL INVARIANT: when `reduce_only`, `halt`, or `flatten` is truthy, ALWAYS returns None immediately
+    so risk reductions cross without waiting.
     """
     if reduce_only or halt or flatten or not isinstance(is_buy, bool):
         return None
     if book_age_s is not None or max_book_age_s is not None:
         age_d = _to_finite_decimal(book_age_s)
         cap_d = _to_finite_decimal(ALO_MAX_BOOK_AGE_S if max_book_age_s is None else max_book_age_s)
-        if age_d is None or cap_d is None or age_d < 0 or cap_d < 0 or age_d > cap_d:
+        if age_d is None or cap_d is None or age_d < 0 or cap_d <= 0 or age_d > cap_d:
             return None
     bid_d, ask_d, tick_d = _to_finite_decimal(bid), _to_finite_decimal(ask), _to_finite_decimal(tick)
     if bid_d is None or ask_d is None or tick_d is None or bid_d <= 0 or ask_d <= 0 or tick_d <= 0 or bid_d >= ask_d:
@@ -441,36 +456,33 @@ def select_alo_maker_limit(bid, ask, is_buy: bool, tick, reduce_only: bool = Fal
     if bid_d > _ALO_MAX_VALUE or ask_d > _ALO_MAX_VALUE or tick_d > _ALO_MAX_VALUE:
         return None
     try:
-        if (ask_d / tick_d) > _ALO_MAX_TICKS:
+        b_me, a_me, t_me = _dec_mag_exp(bid_d), _dec_mag_exp(ask_d), _dec_mag_exp(tick_d)
+        if b_me is None or a_me is None or t_me is None:
             return None
-        if is_buy:
-            q = (bid_d / tick_d).to_integral_value(rounding=ROUND_FLOOR)
-            px = q * tick_d
-            if px > bid_d:
-                px = (q - 1) * tick_d
-            return px if px.is_finite() and 0 < px <= bid_d and px < ask_d else None
-        q = (ask_d / tick_d).to_integral_value(rounding=ROUND_CEILING)
-        px = q * tick_d
-        if px < ask_d:
-            px = (q + 1) * tick_d
-        return px if px.is_finite() and px > 0 and px >= ask_d and px > bid_d else None
-    except InvalidOperation:
+        (bm, be), (am, ae), (tm, te) = b_me, a_me, t_me
+        base_e = min(be, ae, te)
+        bid_i, ask_i, tick_i = bm * (10 ** (be - base_e)), am * (10 ** (ae - base_e)), tm * (10 ** (te - base_e))
+        if tick_i <= 0 or ask_i > tick_i * _ALO_MAX_TICKS:
+            return None
+        q = (bid_i // tick_i) if is_buy else ((ask_i + tick_i - 1) // tick_i)
+        px_i = q * tick_i
+        if not (q > 0 and px_i % tick_i == 0 and ((0 < px_i <= bid_i and px_i < ask_i) if is_buy else (px_i >= ask_i and px_i > bid_i))):
+            return None
+        px = Decimal((0, tuple(int(c) for c in str(q * tm)), te))
+        return px if px.is_finite() and ((0 < px <= bid_d and px < ask_d) if is_buy else (px > 0 and px >= ask_d and px > bid_d)) else None
+    except (ArithmeticError, ValueError):
         return None
 
 
 def _normalize_utc_slot(key) -> Optional[str]:
-    """Normalize UTC funding slot labels ('00:00', '00:00 UTC', '16:00', 16, '0') to 'HH:00'."""
+    """Strictly normalize canonical ASCII UTC funding slot labels ('00', '00:00', '00:00Z', '00:00 UTC') to 'HH:00'."""
     if isinstance(key, bool) or key is None:
         return None
     if isinstance(key, int):
         return f"{key:02d}:00" if 0 <= key <= 23 else None
-    s = str(key).strip().upper().removesuffix("UTC").removesuffix("Z").strip()
-    if s.isdigit():
-        return f"{int(s):02d}:00" if 0 <= int(s) <= 23 else None
-    parts = s.split(":")
-    if len(parts) == 2 and parts[0].isdigit() and parts[1] == "00" and 0 <= int(parts[0]) <= 23:
-        return f"{int(parts[0]):02d}:00"
-    return None
+    if not isinstance(key, str) or not key.isascii():
+        return None
+    return _UTC_SLOT_MAP.get(key.strip().upper())
 
 
 def carry_sameday_gate_status(utc_slot_coverage, coin_overlap, min_coverage: Decimal = CARRY_SAMEDAY_MIN_COVERAGE,
@@ -492,7 +504,8 @@ def carry_sameday_gate_status(utc_slot_coverage, coin_overlap, min_coverage: Dec
     ov_i: Optional[int] = None
     if not isinstance(coin_overlap, bool) and isinstance(coin_overlap, int) and coin_overlap >= 0:
         ov_i = int(coin_overlap)
-    elif isinstance(coin_overlap, Decimal) and coin_overlap.is_finite() and coin_overlap >= 0 and coin_overlap == coin_overlap.to_integral_value():
+    elif (isinstance(coin_overlap, Decimal) and coin_overlap.is_finite() and 0 <= coin_overlap <= _ALO_MAX_VALUE
+          and coin_overlap == coin_overlap.to_integral_value()):
         ov_i = int(coin_overlap)
     else:
         reasons.append("invalid coin_overlap")

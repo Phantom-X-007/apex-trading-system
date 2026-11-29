@@ -328,3 +328,123 @@ def test_lane_b_modules_have_zero_offline_research_imports_and_defaults_unchange
     # Protected live defaults remain untouched
     assert M.MAX_COIN == 0.05 and M.MAINNET_CORE_CARRY_MULT == 3.0 and se.CORE_CARRY_MULT == 5.0
     assert not any(getattr(sw, k) is True for k in dir(sw) if k.isupper() and isinstance(getattr(sw, k), bool))
+
+
+# --------------------------------------------------------------------------- 6. Cross-Model Lane B Review Regressions (Findings 1-5)
+def test_finding1_s01_readonly_purity_rejects_corrupt_bak_and_duplicate_keys(tmp_path, monkeypatch):
+    from apex import fsutil
+    monkeypatch.chdir(tmp_path)
+    ready_cfg()
+    M.set_config({"cap_usd": 5000.0})
+    notify_calls = []
+    monkeypatch.setattr(fsutil, "_tell_corrupt", lambda *a, **k: notify_calls.append((a, k)))
+
+    tpath = tmp_path / "hl_core_targets.json"
+    bak = tmp_path / "hl_core_targets.json.bak"
+    corrupt_mark = tmp_path / "hl_core_targets.json.corrupt"
+    monkeypatch.setattr(hx, "TARGETS", tpath)
+    cfg = {**M.config(), "runner": "stack_core"}
+
+    # (a) Truncated primary WITH valid .bak -> MUST NOT fall back to .bak, write .corrupt, or invoke notify
+    tpath.write_text('{"as_of": "2026-11-29", "binance_sleeve_perps": {"BTC": 0.001', encoding="utf-8")
+    bak.write_text(json.dumps({"as_of": "2026-11-29", "binance_sleeve_perps": {"BTC": 0.001}}), encoding="utf-8")
+    r_with_bak = M.readiness(NOW, fake_post(), cfg=cfg, save=False)
+    assert "pilot_clipping_audit" in r_with_bak
+    assert r_with_bak["pilot_clipping_audit"]["status"] == "INVALID"
+    assert r_with_bak["pilot_clipping_audit"]["advisory_warning"] is True
+    assert not corrupt_mark.exists() and notify_calls == []
+
+    # (b) Truncated primary WITHOUT .bak -> MUST still surface INVALID (never drop the audit key)
+    bak.unlink()
+    r_no_bak = M.readiness(NOW, fake_post(), cfg=cfg, save=False)
+    assert "pilot_clipping_audit" in r_no_bak
+    assert r_no_bak["pilot_clipping_audit"]["status"] == "INVALID"
+    assert not corrupt_mark.exists() and notify_calls == []
+
+    # (c) Duplicate keys {"BTC": NaN, "BTC": 0.001} and {"BTC": 0.09, "BTC": 0.001} -> INVALID
+    for raw_json in (
+        '{"as_of": "2026-11-29", "binance_sleeve_perps": {"BTC": NaN, "BTC": 0.001}}',
+        '{"as_of": "2026-11-29", "binance_sleeve_perps": {"BTC": 0.09, "BTC": 0.001}}',
+    ):
+        tpath.write_text(raw_json, encoding="utf-8")
+        r_dup = M.readiness(NOW, fake_post(), cfg=cfg, save=False)
+        assert r_dup["pilot_clipping_audit"]["status"] == "INVALID", raw_json
+        assert not corrupt_mark.exists() and notify_calls == []
+
+
+def test_finding2_s01_uses_active_runner_target_file_and_handles_zero_carry_mult(tmp_path, monkeypatch):
+    from apex.live import dynamic
+    monkeypatch.chdir(tmp_path)
+    ready_cfg()
+    M.set_config({"cap_usd": 5000.0})
+
+    core_path = tmp_path / "hl_core_targets.json"
+    combo_path = tmp_path / "stack_n_targets.json"
+    # hl_core_targets has tiny non-clipping legs; stack_n_targets has heavy legs that clip at carry=1.0 (2x)
+    core_path.write_text(json.dumps({"as_of": "2026-11-29", "binance_sleeve_perps": {"BTC": 0.001}}), encoding="utf-8")
+    combo_path.write_text(json.dumps({"as_of": "2026-11-29", "binance_sleeve_perps": {"BTC": 0.04, "ETH": -0.04}}), encoding="utf-8")
+    monkeypatch.setattr(hx, "TARGETS", core_path)
+    monkeypatch.setattr(se, "TARGETS_N", combo_path)
+
+    # Default runner stack_combo MUST read stack_n_targets.json (0.04 * 2 * 1.0 = 0.08 > 0.05 -> 2/2 clipped WARN)
+    monkeypatch.setattr(dynamic, "mainnet_shares", lambda: {"carry": 1.0, "sleeves": {"trend": 0.5}, "proposals": []})
+    r_combo = M.readiness(NOW, fake_post(), cfg={**M.config(), "runner": "stack_combo"}, save=False)
+    assert r_combo["pilot_clipping_audit"]["status"] == "WARN"
+    assert r_combo["pilot_clipping_audit"]["clipped_count"] == 2 and r_combo["pilot_clipping_audit"]["total_count"] == 2
+
+    # carry_mult == 0.0 MUST evaluate with scale=Decimal("0") (0 clipped legs, OK), NOT fall back to 1.0
+    monkeypatch.setattr(dynamic, "mainnet_shares", lambda: {"carry": 0.0, "sleeves": {}, "proposals": []})
+    r_zero = M.readiness(NOW, fake_post(), cfg={**M.config(), "runner": "stack_combo"}, save=False)
+    assert r_zero["pilot_clipping_audit"]["status"] == "OK"
+    assert r_zero["pilot_clipping_audit"]["clipped_count"] == 0 and r_zero["pilot_clipping_audit"]["total_count"] == 0
+    assert r_zero["pilot_clipping_audit"]["advisory_warning"] is False
+
+    # Direct pilot_cap_clipping_audit with scale=Decimal("0") stays OK on valid legs and INVALID on NaN legs
+    assert M.pilot_cap_clipping_audit({"BTC": Decimal("0.09")}, scale=Decimal("0"))["status"] == "OK"
+    assert M.pilot_cap_clipping_audit({"BTC": Decimal("NaN")}, scale=Decimal("0"))["status"] == "INVALID"
+
+
+def test_finding3_alo_exact_high_precision_tick_overflow_and_zero_max_age():
+    # Exact 28-digit tick: 9 * 0.1234567890123456789012345678 = 1.1111111011111111101111111102 (29 sig digits, NO truncation!)
+    tick = Decimal("0.1234567890123456789012345678")
+    buy_px = hx.select_alo_maker_limit("1.12", "1.20", True, tick)
+    assert buy_px == Decimal("1.1111111011111111101111111102")
+    assert buy_px <= Decimal("1.12") and buy_px < Decimal("1.20")
+    sell_px = hx.select_alo_maker_limit("1.12", "1.20", False, tick)
+    assert sell_px == Decimal("1.2345678901234567890123456780")
+    assert sell_px >= Decimal("1.20") and sell_px > Decimal("1.12")
+
+    # Extreme negative exponent tick MUST fail closed cleanly without raising decimal.Overflow
+    assert hx.select_alo_maker_limit("1.00", "1.05", True, "1e-1000000") is None
+    assert hx.select_alo_maker_limit("1.00", "1.05", False, Decimal("1e-1000000")) is None
+
+    # max_book_age_s == 0 MUST fail closed (require max_book_age_s > 0)
+    assert hx.select_alo_maker_limit("1.00", "1.05", True, "0.01", book_age_s=0, max_book_age_s=0) is None
+    assert hx.select_alo_maker_limit("1.00", "1.05", True, "0.01", book_age_s=0, max_book_age_s=Decimal("5")) == Decimal("1.00")
+
+
+def test_finding4_carry_sameday_gate_rejects_unicode_digits_and_malformed_suffixes():
+    # Unicode superscript digit "²" (.isdigit() is True, int("²") raises ValueError) MUST return BLOCKED without raising
+    res_uni = hx.carry_sameday_gate_status({"²": "0.95", "16:00": "0.95"}, 10)
+    assert res_uni["status"] == "BLOCKED" and res_uni["ready"] is False
+
+    # Chained suffix "00:00ZUTC" MUST be rejected fail-closed as BLOCKED
+    res_zutc = hx.carry_sameday_gate_status({"00:00ZUTC": "0.95", "16:00": "0.95"}, 10)
+    assert res_zutc["status"] == "BLOCKED" and res_zutc["ready"] is False
+
+    # Giant Decimal coin_overlap MUST fail closed without hanging
+    res_big = hx.carry_sameday_gate_status(Decimal("0.95"), Decimal("1e1000000"))
+    assert res_big["status"] == "BLOCKED" and res_big["ready"] is False
+
+    # Canonical ASCII slot formats pass cleanly
+    for pair in ({"00": "0.95", "16": "0.95"}, {"00:00Z": "0.95", "16:00Z": "0.95"}, {"00:00 UTC": "0.95", "16:00 UTC": "0.95"}):
+        ok = hx.carry_sameday_gate_status(pair, 10)
+        assert ok["status"] == "READY" and ok["ready"] is True, pair
+
+
+def test_finding5_testnet_carry_leverage_audit_catches_decimal_overflow():
+    rep = tn.testnet_carry_leverage_audit(Decimal("5"), evidence_base_mult=Decimal("1e-1000000"))
+    assert rep["status"] == "INVALID" and rep["p1_warning"] is True and rep["evidence_ratio"] is None and rep["read_only"] is True
+    rep2 = tn.testnet_carry_leverage_audit(Decimal("1e1000000"))
+    assert rep2["status"] == "INVALID" and rep2["p1_warning"] is True and rep2["evidence_ratio"] is None and rep2["read_only"] is True
+

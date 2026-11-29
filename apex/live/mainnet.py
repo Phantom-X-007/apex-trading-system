@@ -967,55 +967,78 @@ def approved_detail(cfg: Mapping, ms: Mapping) -> str:
 PILOT_CLIP_WARN_FRACTION = Decimal("0.50")
 
 
+def _clip_audit_result(status: str, warning: Optional[str], cap_val: Optional[Decimal] = None,
+                       clipped_list: Optional[List[str]] = None, invalid_list: Optional[List[str]] = None, total_n: int = 0) -> dict:
+    c_list = clipped_list or []
+    return {"status": status, "clipped_count": len(c_list), "total_count": total_n,
+            "clipped_fraction": (Decimal(len(c_list)) / Decimal(total_n)) if total_n else Decimal("0"),
+            "per_coin_cap": cap_val, "clipped_coins": c_list, "invalid_coins": invalid_list or [],
+            "advisory_warning": status != "OK", "warning": warning, "read_only": True}
+
+
+def _read_targets_readonly(path: Path) -> Tuple[Optional[dict], Optional[str]]:
+    """Strictly pure read-only JSON read for preflight audits: no .bak fallback, no .corrupt markers, no alerts."""
+    def _no_const(tok: str):
+        raise ValueError(f"non-finite JSON constant: {tok}")
+
+    def _no_dups(pairs: List[Tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k}")
+            out[k] = v
+        return out
+    try:
+        obj = json.loads(Path(path).read_text(encoding="utf-8"), parse_float=Decimal, parse_constant=_no_const, object_pairs_hook=_no_dups)
+    except (OSError, UnicodeDecodeError, ValueError, ArithmeticError) as e:
+        return None, f"{type(e).__name__}: {str(e)[:120]}"
+    return (obj, None) if isinstance(obj, Mapping) else (None, "targets payload is not a JSON object")
+
+
+def _audit_target_path(cfg: Mapping) -> Optional[Path]:
+    """Resolve the active target file matching run_kwargs() for the configured mainnet runner."""
+    runner = cfg.get("runner") or "stack_combo"
+    if runner in ("stack_core", "stack"):
+        return hx.TARGETS
+    if runner == "stack_combo":
+        from . import stack_exec as se
+        return se.TARGETS_N
+    return None
+
+
 def pilot_cap_clipping_audit(targets: Mapping, per_coin_cap: Decimal = Decimal("0.05"), *,
                              warn_fraction: Decimal = PILOT_CLIP_WARN_FRACTION, scale: Decimal = Decimal("1")) -> dict:
-    """Strictly read-only S01 pilot-shape diagnostic vs `pilot_twin`.
-
-    Counts active (non-zero) target legs exceeding `per_coin_cap` (default 5 %) and emits an advisory
-    warning when >= `warn_fraction` (default 50 %) are clipped. Never mutates `targets`, changes
-    `MAX_COIN`, alters `readiness()['ready']`, or blocks HALT/FLATTEN. Fails closed (`INVALID`) on
-    non-finite, malformed, or out-of-range inputs.
-    """
-    def _res(status: str, warning: Optional[str], cap_val: Optional[Decimal] = None,
-             clipped_list: Optional[List[str]] = None, invalid_list: Optional[List[str]] = None, total_n: int = 0) -> dict:
-        c_list = clipped_list or []
-        return {"status": status, "clipped_count": len(c_list), "total_count": total_n,
-                "clipped_fraction": (Decimal(len(c_list)) / Decimal(total_n)) if total_n else Decimal("0"),
-                "per_coin_cap": cap_val, "clipped_coins": c_list, "invalid_coins": invalid_list or [],
-                "advisory_warning": status != "OK", "warning": warning, "read_only": True}
-
+    """Strictly read-only S01 pilot-shape diagnostic vs `pilot_twin`; fails closed (`INVALID`) on bad inputs."""
     try:
         cap_d, warn_d, scale_d = _finite_dec(per_coin_cap, "per_coin_cap"), _finite_dec(warn_fraction, "warn_fraction"), _finite_dec(scale, "scale")
     except RuntimeError as e:
-        return _res("INVALID", f"S01 pilot cap clipping audit invalid parameter: {e}")
-    if cap_d <= 0 or not (Decimal("0") < warn_d <= Decimal("1")) or scale_d <= 0:
-        return _res("INVALID", "S01 pilot cap clipping audit invalid threshold", cap_d if cap_d > 0 else None)
-    if not isinstance(targets, Mapping):
-        return _res("INVALID", "S01 pilot cap clipping audit expects a mapping of target weights", cap_d)
-    legs = targets["binance_sleeve_perps"] if "binance_sleeve_perps" in targets else targets
+        return _clip_audit_result("INVALID", f"S01 pilot cap clipping audit invalid parameter: {e}")
+    if cap_d <= 0 or not (Decimal("0") < warn_d <= Decimal("1")) or scale_d < 0:
+        return _clip_audit_result("INVALID", "S01 pilot cap clipping audit invalid threshold", cap_d if cap_d > 0 else None)
+    legs = (targets["binance_sleeve_perps"] if "binance_sleeve_perps" in targets else targets) if isinstance(targets, Mapping) else None
     if not isinstance(legs, Mapping):
-        return _res("INVALID", "S01 pilot cap clipping audit invalid binance_sleeve_perps payload", cap_d)
+        return _clip_audit_result("INVALID", "S01 pilot cap clipping audit expects a mapping of target weights", cap_d)
     clipped, invalid, total = [], [], 0
     for coin, raw_w in sorted(legs.items(), key=lambda kv: str(kv[0])):
         try:
             w = _finite_dec(raw_w, f"target[{coin}]") * scale_d
-        except (RuntimeError, InvalidOperation):
+            if not w.is_finite():
+                raise RuntimeError("non-finite")
+        except (RuntimeError, ArithmeticError):
             invalid.append(str(coin))
             continue
-        if not w.is_finite():
-            invalid.append(str(coin))
-        elif w != 0:
+        if w != 0:
             total += 1
             if w.copy_abs() > cap_d:
                 clipped.append(str(coin))
     if invalid:
-        return _res("INVALID", f"S01 pilot cap clipping audit failed closed on non-finite/malformed leg(s): {', '.join(invalid[:10])}",
-                    cap_d, clipped, invalid, total)
+        return _clip_audit_result("INVALID", f"S01 pilot cap clipping audit failed closed on non-finite/malformed leg(s): {', '.join(invalid[:10])}",
+                                  cap_d, clipped, invalid, total)
     warn = total > 0 and Decimal(len(clipped)) >= warn_d * Decimal(total)
     frac = (Decimal(len(clipped)) / Decimal(total)) if total else Decimal("0")
     msg = (f"S01 advisory: {len(clipped)}/{total} ({frac * Decimal('100'):.1f}%) carry legs exceed "
            f"{cap_d * Decimal('100'):.1f}% per-coin cap (equal-weight shape divergence; verify parity with pilot_twin)") if warn else None
-    return _res("WARN" if warn else "OK", msg, cap_d, clipped, [], total)
+    return _clip_audit_result("WARN" if warn else "OK", msg, cap_d, clipped, [], total)
 
 
 def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post, cfg: Optional[dict] = None, save: bool = True) -> dict:
@@ -1142,14 +1165,21 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
         except Exception:                            # a report: it must never stop the readiness check
             pass
     clip_audit = None                                # disarmed preflight/--check advisory only (S01); never blocks arming or HALT/FLATTEN
-    if a is None and hx.TARGETS.exists():
-        try:
-            raw_targets = read_json_safe(hx.TARGETS, None)
-            if isinstance(raw_targets, Mapping):
-                carry_m = Decimal(str(MAINNET_CORE_CARRY_MULT)) if cfg.get("runner") == "stack_core" else Decimal(str((ms or {}).get("carry") or 1.0))
-                clip_audit = pilot_cap_clipping_audit(raw_targets, per_coin_cap=Decimal(str(MAX_COIN)), scale=Decimal("2") * carry_m)
-        except Exception:
-            clip_audit = None
+    if a is None:
+        tpath = _audit_target_path(cfg)
+        if tpath is not None and tpath.exists():
+            cap_d = Decimal(str(MAX_COIN))
+            raw_targets, read_err = _read_targets_readonly(tpath)
+            if read_err is not None:
+                clip_audit = _clip_audit_result("INVALID", f"S01 pilot cap clipping audit failed closed ({tpath.name}): {read_err}", cap_d)
+            else:
+                raw_carry = MAINNET_CORE_CARRY_MULT if cfg.get("runner") == "stack_core" else (None if ms is None else ms.get("carry"))
+                try:
+                    scale_d = Decimal("2") * _finite_dec(raw_carry, "carry")
+                except (RuntimeError, ArithmeticError) as e:
+                    clip_audit = _clip_audit_result("INVALID", f"S01 pilot cap clipping audit invalid carry multiplier: {e}", cap_d)
+                else:
+                    clip_audit = pilot_cap_clipping_audit(raw_targets, per_coin_cap=cap_d, scale=scale_d)
     out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"],
           **({"leverage_reads": lev} if lev else {}),
           **({"pilot_clipping_audit": clip_audit} if clip_audit else {})}

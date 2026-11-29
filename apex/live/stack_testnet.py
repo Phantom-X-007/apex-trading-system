@@ -207,14 +207,21 @@ def testnet_carry_leverage_audit(carry_mult=None, *, max_tested_mult: Decimal = 
         from . import stack_exec as se
         carry_mult = se.CORE_CARRY_MULT
     mult_d, max_d, base_d = hx._to_finite_decimal(carry_mult), hx._to_finite_decimal(max_tested_mult), hx._to_finite_decimal(evidence_base_mult)
-    if mult_d is None or mult_d <= 0 or max_d is None or max_d <= 0 or base_d is None or base_d <= 0:
+    def _invalid(msg: str) -> dict:
         return {"status": "INVALID", "code": "INVALID", "carry_mult": mult_d, "max_tested_mult": max_d,
-                "evidence_base_mult": base_d, "evidence_ratio": None, "p1_warning": True,
-                "warning": "P1 testnet carry leverage audit failed closed on invalid/non-finite multiplier", "read_only": True}
-    ratio = mult_d / base_d
-    warn = mult_d > max_d
-    msg = (f"P1 advisory: testnet carry_mult={mult_d} exceeds {max_d}x threshold ({ratio:.2f}x of {base_d}x cited "
-           "evidence — untested leverage); read-only audit, explicit owner approval required to modify CORE_CARRY_MULT") if warn else None
+                "evidence_base_mult": base_d, "evidence_ratio": None, "p1_warning": True, "warning": msg, "read_only": True}
+
+    if mult_d is None or mult_d <= 0 or max_d is None or max_d <= 0 or base_d is None or base_d <= 0:
+        return _invalid("P1 testnet carry leverage audit failed closed on invalid/non-finite multiplier")
+    try:
+        ratio = mult_d / base_d
+        if not ratio.is_finite() or ratio > Decimal("1e18"):
+            raise OverflowError("evidence_ratio out of range")
+        warn = mult_d > max_d
+        msg = (f"P1 advisory: testnet carry_mult={mult_d} exceeds {max_d}x threshold ({ratio:.2f}x of {base_d}x cited "
+               "evidence — untested leverage); read-only audit, explicit owner approval required to modify CORE_CARRY_MULT") if warn else None
+    except (ArithmeticError, ValueError):
+        return _invalid("P1 testnet carry leverage audit failed closed on decimal overflow/arithmetic error")
     return {"status": "WARN" if warn else "OK", "code": "P1_UNTESTED_CARRY_LEVERAGE" if warn else "OK",
             "carry_mult": mult_d, "max_tested_mult": max_d, "evidence_base_mult": base_d,
             "evidence_ratio": ratio, "p1_warning": warn, "warning": msg, "read_only": True}
