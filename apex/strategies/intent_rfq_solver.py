@@ -62,9 +62,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
 
 BP_DIVISOR = 10_000.0
 HOURS_PER_YEAR = 365.0 * 24.0
@@ -2317,4 +2321,459 @@ def simulate_solver_stream_causal(
             "peak_working_capital_utilization": float(peak_wc_usd / cfg.max_working_capital_usd),
             "peak_inventory_utilization": float(peak_inv_usd / cfg.max_inventory_usd),
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-A Opt-In: Liquidity-Aware Dynamic Beam-Search Route Scorer &
+# Clean-Backrun-Only / CoW Coincidence-of-Wants Surplus Verifier (Hard Line 1)
+# ---------------------------------------------------------------------------
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_BLOCKED_DRIFT_IDS: FrozenSet[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+BEAM_WIDTH_MIN: int = 1
+BEAM_WIDTH_MAX: int = 16
+BEAM_WIDTH_DEFAULT: int = 4
+BEAM_DEFAULT_SLIPPAGE_BPS: int = 2
+BPS_DENOM_INT: int = 10_000
+HARD_LINE_1_POLICY: str = "CLEAN_BACKRUN_AND_COW_ONLY_ZERO_SANDWICH_FRONTRUN"
+
+VALID_CLEAN_MODES: FrozenSet[str] = frozenset({"clean_backrun", "cow_batch"})
+FORBIDDEN_PREDATORY_ROLES: FrozenSet[str] = frozenset(
+    {"solver_frontrun", "solver_sandwich", "frontrun", "sandwich"}
+)
+VALID_PARTICIPANT_ROLES: FrozenSet[str] = frozenset(
+    {
+        "user_order",
+        "solver_backrun",
+        "solver_cow_settlement",
+        "solver_frontrun",
+        "solver_sandwich",
+        "frontrun",
+        "sandwich",
+    }
+)
+
+
+class DriftBlockedError(ValueError):
+    """Raised fail-closed whenever a blocked Drift venue, pool, or program appears in solver routing."""
+
+
+def _w29_tokenize_alnum(raw: str) -> Tuple[str, ...]:
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in raw.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tuple(tokens)
+
+
+def is_drift_blocked(value: Any) -> bool:
+    if value is None or not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _BLOCKED_DRIFT_IDS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in _w29_tokenize_alnum(norm))
+
+
+def assert_not_drift(*values: Any, context: str = "intent_rfq_solver") -> None:
+    for val in values:
+        if is_drift_blocked(val):
+            raise DriftBlockedError(f"DRIFT_PROTOCOL_BLOCKED ({context}): rejected {val!r}")
+
+
+def _w29_require_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: Optional[int] = None,
+    max_value: Optional[int] = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an exact int (not bool/float/NaN), got {value!r}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
+def _w29_require_finite_nonneg_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    if hasattr(value, "is_finite"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        fv = float(value)
+    else:
+        try:
+            fv = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be numeric, got {value!r}") from exc
+    if not math.isfinite(fv) or fv < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return fv
+
+
+@dataclass(frozen=True)
+class BeamRouteHopOption:
+    """Candidate liquidity pool hop for bounded dynamic beam-search routing."""
+
+    pool_id: str
+    venue: str
+    token_in: str = ""
+    token_out: str = ""
+    liquidity_units: int = 0
+    fee_bp: int = 0
+    program_id: str = ""
+    payload: Any = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.pool_id, str) or not self.pool_id.strip():
+            raise ValueError("BeamRouteHopOption.pool_id must be non-empty")
+        if not isinstance(self.venue, str) or not self.venue.strip():
+            raise ValueError("BeamRouteHopOption.venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, self.program_id, context="BeamRouteHopOption")
+        _w29_require_int(self.liquidity_units, "liquidity_units", min_value=0)
+        _w29_require_int(self.fee_bp, "fee_bp", min_value=0, max_value=BPS_DENOM_INT - 1)
+
+
+@dataclass(frozen=True)
+class BeamRouteScore:
+    """Deterministic winning route from liquidity-aware dynamic beam search."""
+
+    hops: Tuple[Any, ...]
+    pool_ids: Tuple[str, ...]
+    amount_in: int
+    expected_out: int
+    net_surplus_units: int
+    bottleneck_liquidity: int
+    beam_width: int
+    slippage_bps: int
+    quotes_evaluated: int
+    drift_excluded: int
+    execution_mode: str = EXECUTION_MODE
+    live_order_capable: bool = LIVE_ORDER_CAPABLE
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "pool_ids": list(self.pool_ids),
+            "hop_count": len(self.pool_ids),
+            "amount_in": int(self.amount_in),
+            "expected_out": int(self.expected_out),
+            "net_surplus_units": int(self.net_surplus_units),
+            "bottleneck_liquidity": int(self.bottleneck_liquidity),
+            "beam_width": int(self.beam_width),
+            "slippage_bps": int(self.slippage_bps),
+            "quotes_evaluated": int(self.quotes_evaluated),
+            "drift_excluded": int(self.drift_excluded),
+            "execution_mode": self.execution_mode,
+            "live_order_capable": bool(self.live_order_capable),
+        }
+
+
+def _extract_beam_hop_fields(hop: Any) -> Tuple[str, str, str, int, str, str]:
+    if isinstance(hop, BeamRouteHopOption):
+        return (
+            hop.pool_id,
+            hop.venue,
+            hop.program_id,
+            hop.liquidity_units,
+            hop.token_in,
+            hop.token_out,
+        )
+    if isinstance(hop, Mapping):
+        pid = str(hop.get("pool_id") or hop.get("id") or "")
+        venue = str(hop.get("venue") or hop.get("protocol") or "")
+        prog_id = str(hop.get("program_id") or "")
+        liq_raw = hop.get("liquidity_units", hop.get("liquidity", 0))
+        tin = str(hop.get("token_in") or "")
+        tout = str(hop.get("token_out") or "")
+    else:
+        pid = str(getattr(hop, "pool_id", "") or getattr(hop, "id", "") or "")
+        venue = str(getattr(hop, "venue", "") or getattr(hop, "protocol", "") or "")
+        prog_id = str(getattr(hop, "program_id", "") or "")
+        liq_raw = getattr(hop, "liquidity_units", getattr(hop, "liquidity", 0))
+        tin = str(getattr(hop, "token_in", "") or "")
+        tout = str(getattr(hop, "token_out", "") or "")
+
+    if not pid:
+        raise ValueError(f"beam hop missing non-empty pool_id: {hop!r}")
+    liq = _w29_require_int(liq_raw, "liquidity_units", min_value=0)
+    return pid, venue, prog_id, liq, tin, tout
+
+
+def score_liquidity_aware_beam_routes(
+    options_by_hop: Sequence[Sequence[Any]],
+    amount_in: int,
+    quote_fn: Callable[[Any, int], Optional[int]],
+    *,
+    beam_width: int = BEAM_WIDTH_DEFAULT,
+    slippage_bps: int = BEAM_DEFAULT_SLIPPAGE_BPS,
+    strict_drift_error: bool = False,
+) -> Optional[BeamRouteScore]:
+    """Bounded liquidity-aware dynamic beam-search route scorer (exact integer floor haircuts).
+
+    Enforces:
+      - Beam width clamped to ``[1, 16]`` (bounded expansion, never Cartesian explosion).
+      - Hard Drift exclusion across pool_id, venue, and program_id.
+      - Distinct ``pool_id`` across every leg of a route + token continuity.
+      - Exact integer floor per-hop slippage haircut ``(q_out * (10000 - slippage_bps)) // 10000``.
+      - Deterministic ranking: highest expected_out, then highest bottleneck liquidity, then pool_ids.
+    """
+    amt_in = _w29_require_int(amount_in, "amount_in", min_value=1)
+    raw_width = _w29_require_int(beam_width, "beam_width", min_value=BEAM_WIDTH_MIN)
+    eff_width = min(BEAM_WIDTH_MAX, raw_width)
+    slip_bps = _w29_require_int(slippage_bps, "slippage_bps", min_value=0, max_value=BPS_DENOM_INT - 1)
+    if not callable(quote_fn):
+        raise TypeError("quote_fn must be callable")
+    if not options_by_hop or any(len(opts) == 0 for opts in options_by_hop):
+        return None
+
+    beam: List[Tuple[Tuple[Any, ...], Tuple[str, ...], int, Optional[int], str]] = [
+        ((), (), amt_in, None, "")
+    ]
+    quotes_evaluated = 0
+    drift_excluded = 0
+
+    for hop_idx, hop_opts in enumerate(options_by_hop):
+        next_beam: List[Tuple[Tuple[Any, ...], Tuple[str, ...], int, Optional[int], str]] = []
+        for partial_hops, partial_pids, cur_amt, bottleneck_liq, last_tok in beam:
+            for hop in hop_opts:
+                pid, venue, prog_id, hop_liq, tin, tout = _extract_beam_hop_fields(hop)
+                if is_drift_blocked(pid) or is_drift_blocked(venue) or is_drift_blocked(prog_id):
+                    drift_excluded += 1
+                    if strict_drift_error:
+                        raise DriftBlockedError(
+                            f"DRIFT_PROTOCOL_BLOCKED (beam hop {hop_idx}): "
+                            f"pool_id={pid!r}, venue={venue!r}, program_id={prog_id!r}"
+                        )
+                    continue
+                if pid in partial_pids:
+                    continue
+                if last_tok and tin and tin != last_tok:
+                    continue
+
+                quotes_evaluated += 1
+                raw_out = quote_fn(hop, cur_amt)
+                if raw_out is None:
+                    continue
+                q_out = _w29_require_int(raw_out, f"quote_fn(hop_{hop_idx})", min_value=0)
+                if q_out <= 0:
+                    continue
+                haircut_out = (q_out * (BPS_DENOM_INT - slip_bps)) // BPS_DENOM_INT
+                if haircut_out <= 0:
+                    continue
+                new_liq = hop_liq if bottleneck_liq is None else min(bottleneck_liq, hop_liq)
+                next_beam.append(
+                    (
+                        partial_hops + (hop,),
+                        partial_pids + (pid,),
+                        haircut_out,
+                        new_liq,
+                        tout,
+                    )
+                )
+
+        if not next_beam:
+            return None
+        next_beam.sort(key=lambda item: (-item[2], -(item[3] or 0), item[1]))
+        beam = next_beam[:eff_width]
+
+    win_hops, win_pids, win_out, win_liq, _ = beam[0]
+    return BeamRouteScore(
+        hops=win_hops,
+        pool_ids=win_pids,
+        amount_in=amt_in,
+        expected_out=win_out,
+        net_surplus_units=win_out - amt_in,
+        bottleneck_liquidity=0 if win_liq is None else win_liq,
+        beam_width=eff_width,
+        slippage_bps=slip_bps,
+        quotes_evaluated=quotes_evaluated,
+        drift_excluded=drift_excluded,
+    )
+
+
+@dataclass(frozen=True)
+class BundleTxParticipant:
+    """Normalized bundle / batch participant for Hard Line 1 clean-backrun & CoW surplus verification."""
+
+    tx_index: int
+    actor_role: str
+    venue: str = ""
+    program_id: str = ""
+    token_in: str = ""
+    token_out: str = ""
+    amount_in: int = 0
+    amount_out: int = 0
+    limit_min_out: int = 0
+    amm_reference_out: int = 0
+
+    def __post_init__(self) -> None:
+        _w29_require_int(self.tx_index, "tx_index", min_value=0)
+        role = str(self.actor_role).strip().lower()
+        if role not in VALID_PARTICIPANT_ROLES:
+            raise ValueError(
+                f"actor_role must be one of {sorted(VALID_PARTICIPANT_ROLES)}, got {self.actor_role!r}"
+            )
+        object.__setattr__(self, "actor_role", role)
+        _w29_require_int(self.amount_in, "amount_in", min_value=0)
+        _w29_require_int(self.amount_out, "amount_out", min_value=0)
+        _w29_require_int(self.limit_min_out, "limit_min_out", min_value=0)
+        _w29_require_int(self.amm_reference_out, "amm_reference_out", min_value=0)
+
+
+def verify_clean_backrun_and_cow_surplus(
+    *,
+    mode: str,
+    participants: Sequence[BundleTxParticipant],
+    user_price_impact_caused_bp: Any = 0,
+) -> Dict[str, Any]:
+    """Hard Line 1 clean-backrun-only & CoW Coincidence-of-Wants surplus verifier (exact integer math).
+
+    Guarantees:
+      - Zero sandwiching, zero frontrunning, zero predatory user impact (`Hard Line 1`).
+      - Hard Drift exclusion across all participant venues & program IDs.
+      - In ``clean_backrun`` mode: every solver tx sits strictly AFTER the last ``user_order`` tx,
+        causing 0 bp adverse user impact, and every user clears ``>= max(limit_min_out, amm_reference_out)``.
+      - In ``cow_batch`` mode: >= 2 opposing user orders clear with exact token conservation
+        (no phantom token creation), non-negative individual user surplus vs limit & AMM reference,
+        and strictly positive aggregate CoW surplus.
+    """
+    m = str(mode).strip().lower()
+    if m not in VALID_CLEAN_MODES:
+        raise ValueError(f"mode must be one of {sorted(VALID_CLEAN_MODES)}, got {mode!r}")
+    impact_bp = _w29_require_finite_nonneg_number(user_price_impact_caused_bp, "user_price_impact_caused_bp")
+    if not participants:
+        raise ValueError("participants must be non-empty")
+
+    parts: List[BundleTxParticipant] = []
+    seen_indices: set[int] = set()
+    for p in participants:
+        if not isinstance(p, BundleTxParticipant):
+            raise TypeError(f"participant must be BundleTxParticipant, got {type(p).__name__}")
+        if p.tx_index in seen_indices:
+            raise ValueError(f"duplicate tx_index in bundle: {p.tx_index}")
+        seen_indices.add(p.tx_index)
+        parts.append(p)
+    parts.sort(key=lambda item: item.tx_index)
+
+    blockers: List[str] = []
+    drift_detected = False
+    frontrun_detected = False
+    sandwich_detected = False
+
+    for p in parts:
+        if is_drift_blocked(p.venue) or is_drift_blocked(p.program_id):
+            drift_detected = True
+        if p.actor_role in FORBIDDEN_PREDATORY_ROLES:
+            if "sandwich" in p.actor_role:
+                sandwich_detected = True
+            if "frontrun" in p.actor_role:
+                frontrun_detected = True
+            blockers.append("HARD_LINE_1_PREDATORY_ROLE_FORBIDDEN")
+
+    if drift_detected:
+        blockers.append("DRIFT_PROTOCOL_FORBIDDEN")
+    if impact_bp > 0.0:
+        blockers.append("ADVERSE_USER_IMPACT_FORBIDDEN")
+
+    users = [p for p in parts if p.actor_role == "user_order"]
+    solvers = [p for p in parts if p.actor_role != "user_order"]
+
+    if not users:
+        blockers.append("MISSING_USER_ORDER")
+
+    user_surplus_by_tx: Dict[str, int] = {}
+    total_cow_surplus = 0
+
+    for u in users:
+        ref_floor = max(u.limit_min_out, u.amm_reference_out)
+        surplus = u.amount_out - ref_floor
+        user_surplus_by_tx[str(u.tx_index)] = int(surplus)
+        if u.amount_out < u.limit_min_out:
+            blockers.append("USER_LIMIT_VIOLATED")
+        elif u.amm_reference_out > 0 and u.amount_out < u.amm_reference_out:
+            blockers.append("USER_EXECUTION_DEGRADED_VS_AMM")
+        if u.amm_reference_out > 0:
+            total_cow_surplus += u.amount_out - u.amm_reference_out
+
+    if m == "clean_backrun":
+        if not solvers:
+            blockers.append("MISSING_SOLVER_BACKRUN")
+        elif users:
+            min_user_idx = min(u.tx_index for u in users)
+            max_user_idx = max(u.tx_index for u in users)
+            before_user = [s for s in solvers if s.tx_index < min_user_idx]
+            after_user = [s for s in solvers if s.tx_index > max_user_idx]
+            between_users = [s for s in solvers if min_user_idx <= s.tx_index <= max_user_idx]
+            if before_user and after_user:
+                sandwich_detected = True
+                frontrun_detected = True
+                blockers.append("HARD_LINE_1_SANDWICH_DETECTED")
+            elif before_user or between_users:
+                frontrun_detected = True
+                blockers.append("HARD_LINE_1_FRONTRUN_DETECTED")
+    else:  # cow_batch
+        if len(users) < 2:
+            blockers.append("COW_REQUIRES_AT_LEAST_TWO_USERS")
+        else:
+            # Verify opposing token coincidence & exact token flow conservation across batch
+            pair_dirs = {(u.token_in.upper(), u.token_out.upper()) for u in users if u.token_in and u.token_out}
+            has_opposing = any((b, a) in pair_dirs for a, b in pair_dirs if a != b)
+            if not has_opposing:
+                blockers.append("NO_COINCIDENCE_OF_WANTS_PAIR")
+            in_by_tok: Dict[str, int] = {}
+            out_by_tok: Dict[str, int] = {}
+            for u in users:
+                if u.token_in:
+                    tk_in = u.token_in.upper()
+                    in_by_tok[tk_in] = in_by_tok.get(tk_in, 0) + u.amount_in
+                if u.token_out:
+                    tk_out = u.token_out.upper()
+                    out_by_tok[tk_out] = out_by_tok.get(tk_out, 0) + u.amount_out
+            for tok, out_amt in out_by_tok.items():
+                if out_amt > in_by_tok.get(tok, 0):
+                    blockers.append("COW_TOKEN_CONSERVATION_VIOLATED")
+                    break
+            if total_cow_surplus <= 0:
+                blockers.append("COW_SURPLUS_NOT_POSITIVE")
+
+    uniq_blockers = tuple(dict.fromkeys(blockers))
+    passed = len(uniq_blockers) == 0
+    return {
+        "passed": bool(passed),
+        "verdict": "CLEAN_APPROVED" if passed else "BLOCKED_HARD_LINE_1",
+        "policy": HARD_LINE_1_POLICY,
+        "mode": m,
+        "hard_line_1_clean": bool((not sandwich_detected) and (not frontrun_detected) and impact_bp == 0.0),
+        "sandwich_detected": bool(sandwich_detected),
+        "frontrun_detected": bool(frontrun_detected),
+        "drift_detected": bool(drift_detected),
+        "user_price_impact_caused_bp": float(impact_bp),
+        "user_surplus_by_tx": user_surplus_by_tx,
+        "total_cow_surplus_units": int(total_cow_surplus),
+        "blocker_codes": list(uniq_blockers),
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
     }

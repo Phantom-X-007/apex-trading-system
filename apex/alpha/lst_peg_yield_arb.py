@@ -65,6 +65,7 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §6)
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, localcontext
 import hashlib
 import json
 import math
@@ -76,6 +77,7 @@ from apex.trials import REGISTRY_TRIALS
 # Constitutional Safety Constants
 # ---------------------------------------------------------------------------
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
 LIVE_ORDER_CAPABLE: bool = False
 CANDIDATE_STATUS: str = "UNREGISTERED_RESEARCH_CANDIDATE"
 ADVISORY_ONLY: bool = True
@@ -939,3 +941,429 @@ def make_synthetic_lst_peg_series(
         )
 
     return bars
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-A Opt-In: Sanctum Stale-NAV Guard & Kamino Ceiling Flash-Fee Deduction
+# ---------------------------------------------------------------------------
+
+STATUS_UNPRICED_STALE_NAV: str = "UNPRICED_STALE_NAV"
+STATUS_VERIFIED_ONCHAIN_NAV: str = "VERIFIED_ONCHAIN_NAV"
+SANCTUM_MAX_NAV_DIVERGENCE_BP: Decimal = Decimal("150")
+SANCTUM_DEFAULT_MAX_NAV_AGE_MS: int = 30_000
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_BLOCKED_DRIFT_IDS: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+KAMINO_MAIN_MARKET: str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+KAMINO_KLEND_PROGRAM_ID: str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+MARGINFI_V2_PROGRAM_ID: str = "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA"
+KAMINO_FRACTION_ONE_SF: int = 1 << 60
+KAMINO_U64_MAX: int = (1 << 64) - 1
+KAMINO_MIN_ASSUMED_FEE_BP: Decimal = Decimal("1")
+KAMINO_MAX_ASSUMED_FEE_BP: Decimal = Decimal("500")
+_BPS_DEC: Decimal = Decimal("10000")
+_FEE_DEC_PREC: int = 120
+
+_KAMINO_ALIASES: frozenset[str] = frozenset(
+    {"kamino", "klend", "solana_kamino", "solana_kamino_reserve_fee", "kamino_lend"}
+)
+_MARGINFI_ALIASES: frozenset[str] = frozenset(
+    {"marginfi", "marginfi_v2", "solana_marginfi", "solana_marginfi_v2_0bp"}
+)
+
+
+class DriftBlockedError(ValueError):
+    """Raised fail-closed whenever blocked Drift identifiers appear in LST peg evaluation."""
+
+
+def _w29_tokenize_alnum(raw: str) -> Tuple[str, ...]:
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in raw.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tuple(tokens)
+
+
+def is_drift_blocked(value: Any) -> bool:
+    if value is None or not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _BLOCKED_DRIFT_IDS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in _w29_tokenize_alnum(norm))
+
+
+def assert_not_drift(*values: Any, context: str = "lst_peg_yield_arb") -> None:
+    for val in values:
+        if is_drift_blocked(val):
+            raise DriftBlockedError(f"DRIFT_PROTOCOL_BLOCKED ({context}): rejected {val!r}")
+
+
+def _w29_strict_decimal(
+    value: Any,
+    name: str,
+    *,
+    min_zero: bool = True,
+    strictly_positive: bool = False,
+) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, int):
+        dec = Decimal(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty")
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {value!r}") from exc
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(repr(value))
+    else:
+        raise ValueError(f"{name} has unsupported numeric type: {type(value).__name__}")
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if strictly_positive and dec <= Decimal(0):
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if min_zero and dec < Decimal(0):
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return Decimal(0) if dec == Decimal(0) else dec
+
+
+def _w29_strict_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int = 0,
+    max_value: Optional[int] = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a strict int, got {value!r}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
+def _w29_ceil_dec(val: Decimal) -> int:
+    with localcontext() as ctx:
+        ctx.prec = _FEE_DEC_PREC
+        return int(val.to_integral_value(rounding=ROUND_CEILING))
+
+
+def _w29_dec_str(val: Decimal, max_places: int = 8) -> str:
+    with localcontext() as ctx:
+        ctx.prec = 40
+        q = Decimal(10) ** (-max_places)
+        rounded = val.quantize(q)
+        if rounded == Decimal(0):
+            return "0"
+        rendered = format(rounded.normalize(), "f")
+        if "." in rendered:
+            rendered = rendered.rstrip("0").rstrip(".")
+        return "0" if rendered in ("", "-0") else rendered
+
+
+def evaluate_sanctum_nav_guard(
+    *,
+    pair: str,
+    offchain_nav: Any,
+    offchain_nav_ts_ms: Optional[int],
+    decision_ts_ms: int,
+    onchain_pool_price: Optional[Any] = None,
+    onchain_pool_verified: bool = False,
+    max_divergence_bp: Any = SANCTUM_MAX_NAV_DIVERGENCE_BP,
+    max_nav_age_ms: int = SANCTUM_DEFAULT_MAX_NAV_AGE_MS,
+    source_venue: str = "sanctum_infinity",
+) -> Dict[str, Any]:
+    """Opt-in Wave 29 **Sanctum Stale-NAV Guard** (exact ``Decimal``).
+
+    Flags any untimestamped, future-dated, age-stale, unverified, or ``> 150 bp`` diverged
+    off-chain NAV feed as ``UNPRICED_STALE_NAV``, requiring on-chain pool verification before
+    the quote can enter peg-arb pricing.
+    """
+    if not isinstance(pair, str) or not pair.strip():
+        raise ValueError("pair must be a non-empty string")
+    assert_not_drift(pair, source_venue, context="evaluate_sanctum_nav_guard")
+    nav_dec = _w29_strict_decimal(offchain_nav, "offchain_nav", strictly_positive=True)
+    dec_ts = _w29_strict_int(decision_ts_ms, "decision_ts_ms", min_value=1)
+    max_age = _w29_strict_int(max_nav_age_ms, "max_nav_age_ms", min_value=0)
+    max_div_bp = _w29_strict_decimal(max_divergence_bp, "max_divergence_bp", strictly_positive=True)
+    if not isinstance(onchain_pool_verified, bool):
+        raise ValueError("onchain_pool_verified must be a bool")
+
+    onchain_dec: Optional[Decimal] = (
+        None
+        if onchain_pool_price is None
+        else _w29_strict_decimal(onchain_pool_price, "onchain_pool_price", strictly_positive=True)
+    )
+
+    reasons: List[str] = []
+    nav_age_ms: Optional[int] = None
+
+    if (
+        offchain_nav_ts_ms is None
+        or isinstance(offchain_nav_ts_ms, bool)
+        or not isinstance(offchain_nav_ts_ms, int)
+        or offchain_nav_ts_ms <= 0
+    ):
+        reasons.append("UNTIMESTAMPED_OFFCHAIN_NAV")
+    elif offchain_nav_ts_ms > dec_ts:
+        reasons.append("FUTURE_NAV_TIMESTAMP")
+    else:
+        nav_age_ms = dec_ts - offchain_nav_ts_ms
+        if nav_age_ms > max_age:
+            reasons.append("STALE_NAV_TIMESTAMP")
+
+    divergence_bp: Optional[Decimal] = None
+    if onchain_dec is None or not onchain_pool_verified:
+        reasons.append("ONCHAIN_POOL_VERIFICATION_REQUIRED")
+    if onchain_dec is not None:
+        with localcontext() as ctx:
+            ctx.prec = 40
+            divergence_bp = abs((nav_dec - onchain_dec) / onchain_dec) * _BPS_DEC
+        if divergence_bp > max_div_bp:
+            reasons.append("NAV_DIVERGENCE_EXCEEDS_THRESHOLD")
+
+    is_stale_unpriced = len(reasons) > 0
+    return {
+        "pair": pair.strip(),
+        "source_venue": str(source_venue).strip().lower(),
+        "status": STATUS_UNPRICED_STALE_NAV if is_stale_unpriced else STATUS_VERIFIED_ONCHAIN_NAV,
+        "usable_for_pricing": not is_stale_unpriced,
+        "requires_onchain_pool_verification": is_stale_unpriced,
+        "offchain_nav_dec": _w29_dec_str(nav_dec, 8),
+        "onchain_pool_price_dec": None if onchain_dec is None else _w29_dec_str(onchain_dec, 8),
+        "divergence_bp_dec": None if divergence_bp is None else _w29_dec_str(divergence_bp, 4),
+        "max_divergence_bp_dec": _w29_dec_str(max_div_bp, 4),
+        "nav_age_ms": nav_age_ms,
+        "reasons": reasons,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def compute_kamino_lst_flash_fee_ceil(
+    borrow_lamports: int,
+    *,
+    flash_provider: str = "kamino",
+    flash_loan_fee_sf: Optional[int] = None,
+    referral_fee_bps: int = 0,
+    assumed_fee_bp: Any = KAMINO_MIN_ASSUMED_FEE_BP,
+    lending_market: str = KAMINO_MAIN_MARKET,
+    program_id: str = "",
+    verified_marginfi_v2: bool = False,
+) -> Dict[str, Any]:
+    """Exact ``Decimal`` ``ROUND_CEILING`` flash-loan fee deduction for Solana LST peg arbitrage.
+
+    Hard-blocks Drift, refuses Kamino 0-bp assumptions and ``u64::MAX`` disabled reserves,
+    and reserves 0 bp strictly for verified MarginFi V2.
+    """
+    if not isinstance(flash_provider, str) or not flash_provider.strip():
+        raise ValueError("flash_provider must be a non-empty string")
+    prov = flash_provider.strip().lower()
+    assert_not_drift(prov, lending_market, program_id, context="compute_kamino_lst_flash_fee_ceil")
+    amt = _w29_strict_int(borrow_lamports, "borrow_lamports", min_value=1, max_value=10**30)
+    ref_bps = _w29_strict_int(referral_fee_bps, "referral_fee_bps", min_value=0, max_value=10_000)
+
+    with localcontext() as ctx:
+        ctx.prec = _FEE_DEC_PREC
+        if prov in _KAMINO_ALIASES:
+            if str(lending_market).strip() != KAMINO_MAIN_MARKET:
+                raise ValueError(
+                    f"UNVERIFIED_KAMINO_MARKET: expected {KAMINO_MAIN_MARKET!r}, got {lending_market!r}"
+                )
+            if flash_loan_fee_sf is None:
+                bp_dec = _w29_strict_decimal(assumed_fee_bp, "assumed_fee_bp", min_zero=True)
+                if bp_dec < KAMINO_MIN_ASSUMED_FEE_BP:
+                    raise ValueError(
+                        "KAMINO_ZERO_BP_REFUSED: Kamino flash fee must be >= 1 bp "
+                        "(0 bp is reserved strictly for verified MarginFi V2)"
+                    )
+                if bp_dec > KAMINO_MAX_ASSUMED_FEE_BP:
+                    raise ValueError("assumed_fee_bp exceeds 500 bp ceiling")
+                proto_fee = max(1, _w29_ceil_dec(Decimal(amt) * bp_dec / _BPS_DEC))
+                source = "ASSUMED_CONSERVATIVE_BP_FLOOR"
+                sf_out: Optional[int] = None
+            else:
+                sf = _w29_strict_int(flash_loan_fee_sf, "flash_loan_fee_sf", min_value=0, max_value=KAMINO_U64_MAX)
+                if sf == KAMINO_U64_MAX:
+                    raise ValueError("KAMINO_FLASH_LOANS_DISABLED: reserve flashLoanFeeSf == u64::MAX")
+                if sf > KAMINO_FRACTION_ONE_SF:
+                    raise ValueError("KAMINO_INVALID_FEE_SF: flash_loan_fee_sf > 2**60")
+                if sf == 0:
+                    raise ValueError(
+                        "KAMINO_ZERO_BP_REFUSED: Kamino 0 bp flash fee is hard-refused; "
+                        "0 bp is reserved strictly for verified MarginFi V2"
+                    )
+                proto_fee = max(1, _w29_ceil_dec(Decimal(amt) * Decimal(sf) / Decimal(KAMINO_FRACTION_ONE_SF)))
+                source = "DECODED_RESERVE_SF"
+                sf_out = sf
+
+            ref_fee = (
+                max(1, _w29_ceil_dec(Decimal(proto_fee) * Decimal(ref_bps) / _BPS_DEC))
+                if (proto_fee > 0 and ref_bps > 0)
+                else 0
+            )
+            total_fee = proto_fee + ref_fee
+            eff_bp_ceil = _w29_ceil_dec(Decimal(total_fee) * _BPS_DEC / Decimal(amt))
+            eff_bp_exact = (Decimal(total_fee) * _BPS_DEC) / Decimal(amt)
+            return {
+                "flash_provider": "solana_kamino",
+                "program_id": program_id.strip() if program_id.strip() else KAMINO_KLEND_PROGRAM_ID,
+                "borrow_lamports": int(amt),
+                "protocol_fee_lamports": int(proto_fee),
+                "referral_fee_lamports": int(ref_fee),
+                "total_fee_lamports": int(total_fee),
+                "repay_total_lamports": int(amt + total_fee),
+                "effective_fee_bp_ceil": int(eff_bp_ceil),
+                "effective_fee_bp_dec": _w29_dec_str(eff_bp_exact, 6),
+                "flash_loan_fee_sf": sf_out,
+                "verified_zero_bp": False,
+                "rounding_mode": "ROUND_CEILING",
+                "source": source,
+                "execution_mode": EXECUTION_MODE,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+            }
+
+        if prov in _MARGINFI_ALIASES:
+            pid = program_id.strip() if program_id.strip() else MARGINFI_V2_PROGRAM_ID
+            assert_not_drift(pid, context="compute_kamino_lst_flash_fee_ceil")
+            if not isinstance(verified_marginfi_v2, bool) or not verified_marginfi_v2:
+                raise ValueError(
+                    "MARGINFI_V2_UNVERIFIED_0BP: 0 bp Solana flash loan requires verified_marginfi_v2=True"
+                )
+            if pid != MARGINFI_V2_PROGRAM_ID:
+                raise ValueError(
+                    f"MARGINFI_V2_PROGRAM_MISMATCH: expected {MARGINFI_V2_PROGRAM_ID!r}, got {pid!r}"
+                )
+            return {
+                "flash_provider": "solana_marginfi_v2",
+                "program_id": pid,
+                "borrow_lamports": int(amt),
+                "protocol_fee_lamports": 0,
+                "referral_fee_lamports": 0,
+                "total_fee_lamports": 0,
+                "repay_total_lamports": int(amt),
+                "effective_fee_bp_ceil": 0,
+                "effective_fee_bp_dec": "0",
+                "flash_loan_fee_sf": 0,
+                "verified_zero_bp": True,
+                "rounding_mode": "EXACT_ZERO_VERIFIED",
+                "source": "MARGINFI_V2_VERIFIED_0BP",
+                "execution_mode": EXECUTION_MODE,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+            }
+
+    raise ValueError(f"UNSUPPORTED_LST_FLASH_PROVIDER: {flash_provider!r}")
+
+
+def evaluate_lst_peg_with_sanctum_and_kamino(
+    *,
+    pair: str,
+    market_ask: Any,
+    offchain_nav: Any,
+    offchain_nav_ts_ms: Optional[int],
+    decision_ts_ms: int,
+    onchain_pool_price: Optional[Any],
+    onchain_pool_verified: bool,
+    borrow_lamports: int,
+    dex_and_protocol_cost_bp: Any = Decimal("6"),
+    min_net_edge_bp: Any = Decimal("5"),
+    flash_provider: str = "kamino",
+    flash_loan_fee_sf: Optional[int] = None,
+    referral_fee_bps: int = 0,
+    assumed_kamino_fee_bp: Any = KAMINO_MIN_ASSUMED_FEE_BP,
+    verified_marginfi_v2: bool = False,
+    max_divergence_bp: Any = SANCTUM_MAX_NAV_DIVERGENCE_BP,
+    max_nav_age_ms: int = SANCTUM_DEFAULT_MAX_NAV_AGE_MS,
+    source_venue: str = "sanctum_infinity",
+) -> Dict[str, Any]:
+    """Combined opt-in Wave 29 LST peg-arb evaluator enforcing Sanctum Stale-NAV Guard + Kamino ceiling fee."""
+    ask_dec = _w29_strict_decimal(market_ask, "market_ask", strictly_positive=True)
+    other_cost_bp = _w29_strict_decimal(dex_and_protocol_cost_bp, "dex_and_protocol_cost_bp", min_zero=True)
+    min_edge_bp = _w29_strict_decimal(min_net_edge_bp, "min_net_edge_bp", min_zero=True)
+
+    nav_guard = evaluate_sanctum_nav_guard(
+        pair=pair,
+        offchain_nav=offchain_nav,
+        offchain_nav_ts_ms=offchain_nav_ts_ms,
+        decision_ts_ms=decision_ts_ms,
+        onchain_pool_price=onchain_pool_price,
+        onchain_pool_verified=onchain_pool_verified,
+        max_divergence_bp=max_divergence_bp,
+        max_nav_age_ms=max_nav_age_ms,
+        source_venue=source_venue,
+    )
+    flash_fee = compute_kamino_lst_flash_fee_ceil(
+        borrow_lamports,
+        flash_provider=flash_provider,
+        flash_loan_fee_sf=flash_loan_fee_sf,
+        referral_fee_bps=referral_fee_bps,
+        assumed_fee_bp=assumed_kamino_fee_bp,
+        verified_marginfi_v2=verified_marginfi_v2,
+    )
+
+    if not nav_guard["usable_for_pricing"]:
+        return {
+            "pair": pair.strip(),
+            "action": STATUS_UNPRICED_STALE_NAV,
+            "executable": False,
+            "requires_onchain_pool_verification": True,
+            "nav_guard": nav_guard,
+            "flash_fee": flash_fee,
+            "gross_dislocation_bp_dec": "0",
+            "flash_fee_bp_ceil_dec": str(flash_fee["effective_fee_bp_ceil"]),
+            "other_cost_bp_dec": _w29_dec_str(other_cost_bp, 4),
+            "net_edge_bp_dec": "0",
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+        }
+
+    with localcontext() as ctx:
+        ctx.prec = 40
+        verified_nav = _w29_strict_decimal(offchain_nav, "offchain_nav", strictly_positive=True)
+        gross_disc_bp = ((verified_nav - ask_dec) / ask_dec) * _BPS_DEC
+        flash_bp_ceil = Decimal(flash_fee["effective_fee_bp_ceil"])
+        net_edge_bp = gross_disc_bp - other_cost_bp - flash_bp_ceil
+        executable = bool(net_edge_bp >= min_edge_bp and gross_disc_bp > Decimal(0))
+
+    return {
+        "pair": pair.strip(),
+        "action": "ARB_VERIFIED_FLASH_LST" if executable else "NO_EDGE",
+        "executable": executable,
+        "requires_onchain_pool_verification": False,
+        "nav_guard": nav_guard,
+        "flash_fee": flash_fee,
+        "gross_dislocation_bp_dec": _w29_dec_str(gross_disc_bp, 4),
+        "flash_fee_bp_ceil_dec": _w29_dec_str(flash_bp_ceil, 4),
+        "other_cost_bp_dec": _w29_dec_str(other_cost_bp, 4),
+        "net_edge_bp_dec": _w29_dec_str(net_edge_bp, 4),
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }

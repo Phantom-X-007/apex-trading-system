@@ -36,6 +36,9 @@ from scipy.optimize import minimize_scalar
 # ---------------------------------------------------------------------------
 
 MODE_DRY_RUN_PLAN_ONLY = "DRY_RUN_PLAN_ONLY"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
 
 BP_DIVISOR = 10_000.0
 DAYS_PER_YEAR = 365.0
@@ -3733,4 +3736,608 @@ def simulate_flashloan_stream_causal(
             "per_vector_realized_pnl_usd": {k: float(v) for k, v in sorted(per_vector_realized.items())},
         },
         "events": ledger,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 27 / 29-A Opt-In Hardening: Kamino ROUND_CEIL Fee Floor & Drift Blocklist
+# ---------------------------------------------------------------------------
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+BLOCKED_DRIFT_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+KAMINO_KLEND_PROGRAM_ID: str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+KAMINO_MAIN_MARKET: str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+MARGINFI_V2_PROGRAM_ID: str = "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA"
+KAMINO_FRACTION_ONE_SF: int = 1 << 60
+KAMINO_U64_MAX: int = (1 << 64) - 1
+KAMINO_MIN_ASSUMED_FEE_BP: int = 1
+KAMINO_MAX_ASSUMED_FEE_BP: int = 500
+BPS_DENOM_INT: int = 10_000
+_USD_MICRO_SCALE: int = 1_000_000
+
+_KAMINO_ALIASES: frozenset[str] = frozenset(
+    {"kamino", "klend", "solana_kamino", "solana_kamino_reserve_fee", "kamino_lend"}
+)
+_MARGINFI_ALIASES: frozenset[str] = frozenset(
+    {"marginfi", "marginfi_v2", "solana_marginfi", "solana_marginfi_v2_0bp"}
+)
+_EVM_VERIFIED_ZERO_BP_PROVIDERS: frozenset[str] = frozenset(
+    {"uniswap_v4", "balancer_v3", "morpho_blue", "euler_v2"}
+)
+
+
+class DriftBlockedError(ValueError):
+    """Raised fail-closed whenever a blocked Drift protocol venue, market, or program is supplied."""
+
+
+def _w29_tokenize_ident(raw: str) -> Tuple[str, ...]:
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in raw.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tuple(tokens)
+
+
+def is_drift_blocked(value: Any) -> bool:
+    """Return True if ``value`` references blocked Drift / Drift V2 / Drift program ID."""
+    if value is None or not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in BLOCKED_DRIFT_IDENTIFIERS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens = _w29_tokenize_ident(norm)
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def assert_not_drift(*values: Any, context: str = "flashloan_master_engine") -> None:
+    """Fail closed with ``DriftBlockedError`` if any supplied identifier references Drift."""
+    for val in values:
+        if is_drift_blocked(val):
+            raise DriftBlockedError(
+                f"DRIFT_PROTOCOL_BLOCKED ({context}): hard-refused identifier {val!r}"
+            )
+
+
+def _w29_require_strict_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int = 0,
+    max_value: Optional[int] = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an exact int (not bool/float), got {value!r}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
+def _w29_parse_decimal_str_to_rational(raw: str, name: str) -> Tuple[int, int]:
+    """Parse a canonical finite base-10 numeric string into an exact reduced integer ratio (num, den)."""
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be an empty string")
+    low = s.lower()
+    if low in {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = 1
+    if s[0] == "+":
+        s = s[1:]
+    elif s[0] == "-":
+        sign = -1
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal number: {raw!r}")
+    exp10 = 0
+    if "e" in s or "E" in s:
+        parts = s.lower().split("e")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"{name} has invalid scientific notation: {raw!r}")
+        mant_str, exp_str = parts
+        try:
+            exp10 = int(exp_str)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+        if abs(exp10) > 100:
+            raise ValueError(f"{name} exponent out of safe range: {raw!r}")
+    else:
+        mant_str = s
+
+    if "." in mant_str:
+        dot_parts = mant_str.split(".")
+        if len(dot_parts) != 2:
+            raise ValueError(f"{name} has multiple decimal points: {raw!r}")
+        whole_s, frac_s = dot_parts
+        if not whole_s and not frac_s:
+            raise ValueError(f"{name} is not a valid decimal number: {raw!r}")
+        if (whole_s and not whole_s.isdigit()) or (frac_s and not frac_s.isdigit()):
+            raise ValueError(f"{name} contains non-digit characters: {raw!r}")
+        digits = (whole_s or "0") + frac_s
+        exp10 -= len(frac_s)
+    else:
+        if not mant_str.isdigit():
+            raise ValueError(f"{name} contains non-digit characters: {raw!r}")
+        digits = mant_str
+
+    num = sign * int(digits)
+    if exp10 >= 0:
+        num *= 10**exp10
+        den = 1
+    else:
+        den = 10 ** (-exp10)
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w29_parse_exact_rational(
+    value: Any,
+    name: str,
+    *,
+    min_zero: bool = True,
+    strictly_positive: bool = False,
+) -> Tuple[int, int]:
+    """Convert ``Decimal`` / ``int`` / ``str`` / finite ``float`` into an exact (num, den) ratio."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, int):
+        num, den = value, 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w29_parse_decimal_str_to_rational(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w29_parse_decimal_str_to_rational(repr(fval), name)
+    elif isinstance(value, np.integer):
+        num, den = int(value), 1
+    else:
+        raise ValueError(f"{name} has unsupported numeric type {type(value).__name__}")
+
+    if strictly_positive and num <= 0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if min_zero and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return num, den
+
+
+def _w29_ceil_div(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise ValueError("denominator must be > 0")
+    if numerator < 0:
+        raise ValueError("numerator must be >= 0")
+    if numerator == 0:
+        return 0
+    return -((-numerator) // denominator)
+
+
+def _w29_format_exact_decimal(
+    numerator: int,
+    denominator: int,
+    *,
+    places: int = 8,
+    round_ceil: bool = False,
+) -> str:
+    """Format exact non-negative ratio numerator/denominator as a canonical decimal string."""
+    if denominator <= 0:
+        raise ValueError("denominator must be > 0")
+    neg = numerator < 0
+    abs_num = abs(numerator)
+    scale = 10**places
+    scaled_num = abs_num * scale
+    if round_ceil and not neg:
+        scaled_int = _w29_ceil_div(scaled_num, denominator)
+    else:
+        q, r = divmod(scaled_num, denominator)
+        if 2 * r > denominator or (2 * r == denominator and (q % 2 == 1)):
+            q += 1
+        scaled_int = q
+    if scaled_int == 0:
+        return "0"
+    whole, frac = divmod(scaled_int, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    frac_s = str(frac).rjust(places, "0").rstrip("0")
+    return f"{prefix}{whole}.{frac_s}"
+
+
+@dataclass(frozen=True)
+class KaminoFlashFeeQuote:
+    """Exact integer / ceiling-rounded Solana flash-loan fee quote (Wave 27/29)."""
+
+    provider: str
+    program_id: str
+    lending_market: str
+    amount_raw: int
+    protocol_fee_raw: int
+    referral_fee_raw: int
+    total_fee_raw: int
+    repay_total_raw: int
+    effective_fee_bp_ceil: int
+    effective_fee_bp_exact_str: str
+    flash_loan_fee_sf: Optional[int]
+    referral_fee_bps: int
+    verified_zero_bp: bool
+    rounding_mode: str
+    source: str
+    execution_mode: str = EXECUTION_MODE
+    live_order_capable: bool = LIVE_ORDER_CAPABLE
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "program_id": self.program_id,
+            "lending_market": self.lending_market,
+            "amount_raw": int(self.amount_raw),
+            "protocol_fee_raw": int(self.protocol_fee_raw),
+            "referral_fee_raw": int(self.referral_fee_raw),
+            "total_fee_raw": int(self.total_fee_raw),
+            "repay_total_raw": int(self.repay_total_raw),
+            "effective_fee_bp_ceil": int(self.effective_fee_bp_ceil),
+            "effective_fee_bp_exact_str": self.effective_fee_bp_exact_str,
+            "flash_loan_fee_sf": self.flash_loan_fee_sf,
+            "referral_fee_bps": int(self.referral_fee_bps),
+            "verified_zero_bp": bool(self.verified_zero_bp),
+            "rounding_mode": self.rounding_mode,
+            "source": self.source,
+            "execution_mode": self.execution_mode,
+            "live_order_capable": bool(self.live_order_capable),
+        }
+
+
+def compute_kamino_flash_fee_ceil(
+    amount_raw: int,
+    *,
+    flash_loan_fee_sf: Optional[int] = None,
+    referral_fee_bps: int = 0,
+    assumed_fee_bp: Any = KAMINO_MIN_ASSUMED_FEE_BP,
+    lending_market: str = KAMINO_MAIN_MARKET,
+    program_id: str = KAMINO_KLEND_PROGRAM_ID,
+    venue: str = "solana_kamino",
+    reserve_active: bool = True,
+    available_liquidity_raw: Optional[int] = None,
+) -> KaminoFlashFeeQuote:
+    """Compute exact Kamino Klend flash-loan fee using ``ROUND_CEIL`` with a 1-bp floor.
+
+    Enforces:
+      - Drift hard-blocklist on venue, program_id, and lending_market.
+      - Verified Kamino Main Market pinning (`7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF`).
+      - ``u64::MAX`` disabled-reserve sentinel fails closed (`KAMINO_FLASH_LOANS_DISABLED`).
+      - Explicit 0-bp refusal for Kamino (0 bp is reserved strictly for verified MarginFi V2).
+      - Exact integer ceiling division (bit-for-bit equivalent to infinite-precision Decimal ROUND_CEIL).
+      - Conservative additive referral ceiling and 1-raw-unit klend non-zero floor.
+    """
+    assert_not_drift(venue, program_id, lending_market, context="compute_kamino_flash_fee_ceil")
+    if not isinstance(reserve_active, bool):
+        raise ValueError("reserve_active must be a bool")
+    if not reserve_active:
+        raise ValueError("KAMINO_RESERVE_INACTIVE: Kamino reserve is inactive; flash loan refused fail-closed")
+    if not isinstance(lending_market, str) or lending_market.strip() != KAMINO_MAIN_MARKET:
+        raise ValueError(
+            f"UNVERIFIED_KAMINO_MARKET: expected {KAMINO_MAIN_MARKET!r}, got {lending_market!r}"
+        )
+    if not isinstance(program_id, str) or not program_id.strip():
+        raise ValueError("program_id must be a non-empty string")
+
+    amt = _w29_require_strict_int(amount_raw, "amount_raw", min_value=1, max_value=10**30)
+    ref_bps = _w29_require_strict_int(referral_fee_bps, "referral_fee_bps", min_value=0, max_value=BPS_DENOM_INT)
+    if available_liquidity_raw is not None:
+        avail = _w29_require_strict_int(available_liquidity_raw, "available_liquidity_raw", min_value=0)
+        if amt > avail:
+            raise ValueError(
+                f"KAMINO_INSUFFICIENT_LIQUIDITY: requested {amt} > available {avail}"
+            )
+
+    sf_out: Optional[int]
+    if flash_loan_fee_sf is None:
+        bp_num, bp_den = _w29_parse_exact_rational(assumed_fee_bp, "assumed_fee_bp", min_zero=True)
+        # Explicit 0-bp refusal and 1-bp floor on Kamino (bp < 1 or bp > 500 rejected fail-closed)
+        if bp_num < bp_den * KAMINO_MIN_ASSUMED_FEE_BP:
+            raise ValueError(
+                "KAMINO_ZERO_BP_REFUSED: Kamino flash fee must be >= 1 bp "
+                "(0 bp is reserved strictly for verified MarginFi V2)"
+            )
+        if bp_num > bp_den * KAMINO_MAX_ASSUMED_FEE_BP:
+            raise ValueError(
+                f"assumed_fee_bp exceeds safe ceiling {KAMINO_MAX_ASSUMED_FEE_BP} bp"
+            )
+        protocol_fee = max(1, _w29_ceil_div(amt * bp_num, bp_den * BPS_DENOM_INT))
+        sf_out = None
+        source = "ASSUMED_CONSERVATIVE_BP_FLOOR"
+    else:
+        sf = _w29_require_strict_int(flash_loan_fee_sf, "flash_loan_fee_sf", min_value=0, max_value=KAMINO_U64_MAX)
+        if sf == KAMINO_U64_MAX:
+            raise ValueError(
+                "KAMINO_FLASH_LOANS_DISABLED: reserve flashLoanFeeSf equals u64::MAX sentinel"
+            )
+        if sf > KAMINO_FRACTION_ONE_SF:
+            raise ValueError(
+                f"KAMINO_INVALID_FEE_SF: flash_loan_fee_sf ({sf}) exceeds 2**60 ({KAMINO_FRACTION_ONE_SF})"
+            )
+        if sf == 0:
+            raise ValueError(
+                "KAMINO_ZERO_BP_REFUSED: Kamino 0 bp flash fee is hard-refused; "
+                "0 bp is reserved strictly for verified MarginFi V2"
+            )
+        protocol_fee = max(1, _w29_ceil_div(amt * sf, KAMINO_FRACTION_ONE_SF))
+        sf_out = sf
+        source = "DECODED_RESERVE_SF"
+
+    referral_fee = (
+        max(1, _w29_ceil_div(protocol_fee * ref_bps, BPS_DENOM_INT))
+        if (protocol_fee > 0 and ref_bps > 0)
+        else 0
+    )
+    total_fee = protocol_fee + referral_fee
+    eff_bp_ceil = _w29_ceil_div(total_fee * BPS_DENOM_INT, amt)
+    eff_bp_str = _w29_format_exact_decimal(total_fee * BPS_DENOM_INT, amt, places=6, round_ceil=True)
+
+    return KaminoFlashFeeQuote(
+        provider="solana_kamino",
+        program_id=program_id.strip(),
+        lending_market=KAMINO_MAIN_MARKET,
+        amount_raw=amt,
+        protocol_fee_raw=protocol_fee,
+        referral_fee_raw=referral_fee,
+        total_fee_raw=total_fee,
+        repay_total_raw=amt + total_fee,
+        effective_fee_bp_ceil=eff_bp_ceil,
+        effective_fee_bp_exact_str=eff_bp_str,
+        flash_loan_fee_sf=sf_out,
+        referral_fee_bps=ref_bps,
+        verified_zero_bp=False,
+        rounding_mode="ROUND_CEIL",
+        source=source,
+    )
+
+
+def quote_solana_flash_provider_v29(
+    provider: str,
+    amount_raw: int,
+    *,
+    flash_loan_fee_sf: Optional[int] = None,
+    referral_fee_bps: int = 0,
+    assumed_kamino_fee_bp: Any = KAMINO_MIN_ASSUMED_FEE_BP,
+    lending_market: str = KAMINO_MAIN_MARKET,
+    program_id: str = "",
+    verified_marginfi_v2: bool = False,
+    reserve_active: bool = True,
+    available_liquidity_raw: Optional[int] = None,
+) -> KaminoFlashFeeQuote:
+    """Opt-in Wave 29 Solana flash-loan fee quoter: Kamino ROUND_CEIL >= 1 bp vs verified MarginFi V2 0 bp.
+
+    Hard-blocks Drift everywhere (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`, `"drift"`, `"drift_v2"`).
+    """
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError("provider must be a non-empty string")
+    prov = provider.strip().lower()
+    assert_not_drift(prov, program_id, lending_market, context="quote_solana_flash_provider_v29")
+
+    if prov in _KAMINO_ALIASES:
+        pid = program_id.strip() if program_id.strip() else KAMINO_KLEND_PROGRAM_ID
+        return compute_kamino_flash_fee_ceil(
+            amount_raw,
+            flash_loan_fee_sf=flash_loan_fee_sf,
+            referral_fee_bps=referral_fee_bps,
+            assumed_fee_bp=assumed_kamino_fee_bp,
+            lending_market=lending_market,
+            program_id=pid,
+            venue=prov,
+            reserve_active=reserve_active,
+            available_liquidity_raw=available_liquidity_raw,
+        )
+
+    if prov in _MARGINFI_ALIASES:
+        amt = _w29_require_strict_int(amount_raw, "amount_raw", min_value=1, max_value=10**30)
+        pid = program_id.strip() if program_id.strip() else MARGINFI_V2_PROGRAM_ID
+        assert_not_drift(pid, context="quote_solana_flash_provider_v29")
+        if not isinstance(verified_marginfi_v2, bool) or not verified_marginfi_v2:
+            raise ValueError(
+                "MARGINFI_V2_UNVERIFIED_0BP: 0 bp Solana flash loan requires verified_marginfi_v2=True"
+            )
+        if pid != MARGINFI_V2_PROGRAM_ID:
+            raise ValueError(
+                f"MARGINFI_V2_PROGRAM_MISMATCH: expected {MARGINFI_V2_PROGRAM_ID!r}, got {pid!r}"
+            )
+        if available_liquidity_raw is not None:
+            avail = _w29_require_strict_int(available_liquidity_raw, "available_liquidity_raw", min_value=0)
+            if amt > avail:
+                raise ValueError(f"MARGINFI_INSUFFICIENT_LIQUIDITY: requested {amt} > available {avail}")
+        return KaminoFlashFeeQuote(
+            provider="solana_marginfi_v2",
+            program_id=pid,
+            lending_market="marginfi_v2_native",
+            amount_raw=amt,
+            protocol_fee_raw=0,
+            referral_fee_raw=0,
+            total_fee_raw=0,
+            repay_total_raw=amt,
+            effective_fee_bp_ceil=0,
+            effective_fee_bp_exact_str="0",
+            flash_loan_fee_sf=0,
+            referral_fee_bps=0,
+            verified_zero_bp=True,
+            rounding_mode="EXACT_ZERO_VERIFIED",
+            source="MARGINFI_V2_VERIFIED_0BP",
+        )
+
+    raise ValueError(
+        f"UNSUPPORTED_SOLANA_FLASH_PROVIDER: {provider!r} "
+        "(supported: 'solana_kamino', 'solana_marginfi' / 'marginfi_v2')"
+    )
+
+
+def select_optimal_flash_provider_v29(
+    borrow_usd: Any,
+    *,
+    chain: str = "solana",
+    providers: Optional[Sequence[Union[str, FlashProvider]]] = None,
+    kamino_fee_sf: Optional[int] = None,
+    kamino_assumed_fee_bp: Any = KAMINO_MIN_ASSUMED_FEE_BP,
+    kamino_referral_fee_bps: int = 0,
+    verified_marginfi_v2: bool = False,
+    gas_scale: Optional[float] = None,
+    strict_drift_error: bool = True,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29 hardened flash-provider selector enforcing Drift blocklist & Kamino ROUND_CEIL floor.
+
+    Unlike legacy `select_optimal_flash_provider` (preserved unchanged for backwards compatibility),
+    this helper:
+      - Hard-blocks any Drift venue/name/program ID (raises `DriftBlockedError` when `strict_drift_error=True`).
+      - Refuses 0-bp Kamino assumptions (`kamino_fee_sf == 0` or `kamino_assumed_fee_bp < 1`) and
+        `u64::MAX` disabled Kamino reserves fail-closed.
+      - Prices Kamino with exact integer `ROUND_CEIL` micro-USD accounting (>= 1 bp floor).
+      - Reserves 0 bp on Solana strictly for verified MarginFi V2 (`verified_marginfi_v2=True`).
+    """
+    assert_not_drift(chain, context="select_optimal_flash_provider_v29")
+    b_num, b_den = _w29_parse_exact_rational(borrow_usd, "borrow_usd", min_zero=True, strictly_positive=True)
+    borrow_micro = _w29_ceil_div(b_num * _USD_MICRO_SCALE, b_den)
+    g_scale = _chain_gas_scale(chain) if gas_scale is None else _require_nonneg("gas_scale", gas_scale)
+    gs_num, gs_den = _w29_parse_exact_rational(g_scale, "gas_scale", min_zero=True)
+
+    raw_list = list(providers) if providers is not None else list(FLASH_PROVIDERS.values())
+    drift_blocked: List[str] = []
+    rejected_reasons: Dict[str, str] = {}
+    feasible: List[Tuple[Tuple[int, int, int, str], Dict[str, Any]]] = []
+
+    for item in raw_list:
+        if isinstance(item, str):
+            if is_drift_blocked(item):
+                drift_blocked.append(item)
+                if strict_drift_error:
+                    raise DriftBlockedError(f"DRIFT_PROTOCOL_BLOCKED (select_optimal_flash_provider_v29): {item!r}")
+                continue
+            prov = resolve_flash_provider(item)
+        elif isinstance(item, FlashProvider):
+            if is_drift_blocked(item.name) or is_drift_blocked(item.display_name):
+                drift_blocked.append(item.name)
+                if strict_drift_error:
+                    raise DriftBlockedError(
+                        f"DRIFT_PROTOCOL_BLOCKED (select_optimal_flash_provider_v29): {item.name!r}"
+                    )
+                continue
+            prov = item
+        else:
+            raise TypeError(f"provider entry must be str or FlashProvider, got {type(item).__name__}")
+
+        if not _provider_chain_compatible(prov, chain):
+            continue
+        liq_num, liq_den = _w29_parse_exact_rational(
+            prov.available_liquidity_usd, f"{prov.name}.available_liquidity_usd", min_zero=True
+        )
+        if liq_num * b_den < b_num * liq_den:
+            rejected_reasons[prov.name] = "INSUFFICIENT_LIQUIDITY"
+            continue
+
+        pname = prov.name.strip().lower()
+        gas_num, gas_den = _w29_parse_exact_rational(prov.gas_overhead_usd, f"{prov.name}.gas_overhead_usd")
+        gas_micro = _w29_ceil_div(gas_num * gs_num * _USD_MICRO_SCALE, gas_den * gs_den)
+
+        if pname in _KAMINO_ALIASES:
+            # Explicit 0-bp Kamino refusal / u64::MAX disabled guard propagates fail-closed!
+            q_kamino = compute_kamino_flash_fee_ceil(
+                borrow_micro,
+                flash_loan_fee_sf=kamino_fee_sf,
+                referral_fee_bps=kamino_referral_fee_bps,
+                assumed_fee_bp=kamino_assumed_fee_bp,
+                venue=pname,
+            )
+            fee_micro = q_kamino.total_fee_raw
+            eff_bp_ceil = q_kamino.effective_fee_bp_ceil
+            fee_source = q_kamino.source
+            verified_zero = False
+        elif pname in _MARGINFI_ALIASES:
+            if not verified_marginfi_v2:
+                rejected_reasons[prov.name] = "MARGINFI_V2_UNVERIFIED_0BP"
+                continue
+            q_mfi = quote_solana_flash_provider_v29(
+                "solana_marginfi",
+                borrow_micro,
+                verified_marginfi_v2=True,
+            )
+            fee_micro = q_mfi.total_fee_raw
+            eff_bp_ceil = 0
+            fee_source = q_mfi.source
+            verified_zero = True
+        else:
+            fp_num, fp_den = _w29_parse_exact_rational(prov.fee_bp, f"{prov.name}.fee_bp", min_zero=True)
+            fee_micro = _w29_ceil_div(borrow_micro * fp_num, fp_den * BPS_DENOM_INT)
+            eff_bp_ceil = _w29_ceil_div(fee_micro * BPS_DENOM_INT, borrow_micro) if fee_micro > 0 else 0
+            fee_source = (
+                "EVM_VERIFIED_0BP_VAULT"
+                if (fee_micro == 0 and pname in _EVM_VERIFIED_ZERO_BP_PROVIDERS)
+                else "CATALOG_FEE_BP_CEIL"
+            )
+            verified_zero = bool(fee_micro == 0 and pname in _EVM_VERIFIED_ZERO_BP_PROVIDERS)
+
+        total_micro = fee_micro + gas_micro
+        liq_micro = _w29_ceil_div(liq_num * _USD_MICRO_SCALE, liq_den)
+        rec = {
+            "provider": prov.name,
+            "chain": chain.strip().lower(),
+            "borrow_usd_str": _w29_format_exact_decimal(b_num, b_den, places=6),
+            "borrow_micro_usd": int(borrow_micro),
+            "fee_micro_usd": int(fee_micro),
+            "gas_micro_usd": int(gas_micro),
+            "total_cost_micro_usd": int(total_micro),
+            "fee_usd_str": _w29_format_exact_decimal(fee_micro, _USD_MICRO_SCALE, places=6, round_ceil=True),
+            "gas_usd_str": _w29_format_exact_decimal(gas_micro, _USD_MICRO_SCALE, places=6, round_ceil=True),
+            "total_cost_usd_str": _w29_format_exact_decimal(total_micro, _USD_MICRO_SCALE, places=6, round_ceil=True),
+            "total_cost_usd": float(total_micro / _USD_MICRO_SCALE),
+            "effective_fee_bp_ceil": int(eff_bp_ceil),
+            "verified_zero_bp": verified_zero,
+            "fee_source": fee_source,
+            "rounding_mode": "ROUND_CEIL",
+        }
+        feasible.append(((total_micro, eff_bp_ceil, -liq_micro, prov.name), rec))
+
+    if not feasible:
+        return {
+            "selected": None,
+            "chain": chain.strip().lower(),
+            "borrow_usd_str": _w29_format_exact_decimal(b_num, b_den, places=6),
+            "drift_blocked": drift_blocked,
+            "rejected_reasons": rejected_reasons,
+            "reason": "NO_ELIGIBLE_PROVIDER_AFTER_W29_GUARDS",
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+        }
+
+    feasible.sort(key=lambda item: item[0])
+    winner = feasible[0][1]
+    return {
+        "selected": winner,
+        "chain": chain.strip().lower(),
+        "borrow_usd_str": _w29_format_exact_decimal(b_num, b_den, places=6),
+        "candidates_evaluated": len(raw_list),
+        "drift_blocked": drift_blocked,
+        "rejected_reasons": rejected_reasons,
+        "reason": "OPTIMAL_W29_CEIL_SAFE_PROVIDER",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
     }

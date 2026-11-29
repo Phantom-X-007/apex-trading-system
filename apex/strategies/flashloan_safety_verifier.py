@@ -52,6 +52,9 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tupl
 import numpy as np
 
 VERIFIER_MODE = "DRY_RUN_VERIFIER_ONLY"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
 BP_DIVISOR = 10_000.0
 DAYS_PER_YEAR = 365.0
 
@@ -2124,4 +2127,324 @@ def verify_flashloan_bundle_preflight(
         sandwich_extractable_usd=sandwich_extractable_usd,
         executive_diagnosis=diagnosis,
         mode=VERIFIER_MODE,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave 27 / 29-A Opt-In Unsigned Solana Tx & Shadow-Only Invariant Verifier
+# ---------------------------------------------------------------------------
+
+SOLANA_MAX_COMPUTE_UNITS: int = 1_400_000
+SOLANA_MAX_TX_BYTES: int = 1_232
+SOLANA_MAX_BASE64_TX_CHARS: int = 1_644
+SOLANA_REQUIRED_SIGNERS: int = 1
+SOLANA_MAINNET_GENESIS_HASH: str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+BLOCKED_DRIFT_IDENTIFIERS: FrozenSet[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+KAMINO_U64_MAX: int = (1 << 64) - 1
+_KAMINO_PROVIDER_NAMES: FrozenSet[str] = frozenset(
+    {"kamino", "klend", "solana_kamino", "solana_kamino_reserve_fee", "kamino_lend"}
+)
+
+VERDICT_UNSIGNED_APPROVED = "UNSIGNED_SHADOW_APPROVED"
+
+
+def _w29_tokenize_alnum(raw: str) -> Tuple[str, ...]:
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in raw.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tuple(tokens)
+
+
+def is_drift_reference(value: Any) -> bool:
+    """Return True if ``value`` references blocked Drift protocol, tags, or program ID."""
+    if value is None:
+        return False
+    if isinstance(value, (bytes, bytearray)):
+        text = bytes(value).decode("latin-1", errors="ignore")
+    elif isinstance(value, str):
+        text = value
+    else:
+        return False
+    norm = text.strip().lower()
+    if not norm:
+        return False
+    if norm in BLOCKED_DRIFT_IDENTIFIERS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens = _w29_tokenize_alnum(norm)
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def _require_strict_int_v29(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a strict int (not bool/float/NaN), got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class UnsignedTxInstruction:
+    """Normalized instruction metadata for offline unsigned Solana tx verification."""
+
+    program_id: str
+    accounts: Tuple[str, ...] = ()
+    label: str = ""
+    data_len_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.program_id, str) or not self.program_id.strip():
+            raise ValueError("UnsignedTxInstruction.program_id must be a non-empty string")
+        _require_strict_int_v29(self.data_len_bytes, "data_len_bytes")
+        if self.data_len_bytes < 0:
+            raise ValueError(f"data_len_bytes must be >= 0, got {self.data_len_bytes}")
+
+
+@dataclass(frozen=True)
+class UnsignedTxInvariantSpec:
+    """Pre-execution unsigned Solana transaction & shadow-only safety invariant inputs."""
+
+    tx_id: str
+    compute_units: int
+    serialized_size_bytes: int
+    num_required_signatures: int = SOLANA_REQUIRED_SIGNERS
+    signatures_all_zero: bool = True
+    genesis_hash: str = SOLANA_MAINNET_GENESIS_HASH
+    instructions: Tuple[UnsignedTxInstruction, ...] = ()
+    static_account_keys: Tuple[str, ...] = ()
+    address_lookup_tables: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    raw_tx_base64: Optional[str] = None
+    env_flags: Mapping[str, Any] = field(default_factory=dict)
+    require_explicit_disarmed_flag: bool = False
+    flash_lender: str = ""
+    flash_fee_bp: Optional[int] = None
+    flash_loan_fee_sf: Optional[int] = None
+    expected_net_profit_lamports: int = 0
+    min_profit_lamports: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tx_id, str) or not self.tx_id.strip():
+            raise ValueError("UnsignedTxInvariantSpec.tx_id must be a non-empty string")
+        _require_strict_int_v29(self.compute_units, "compute_units")
+        _require_strict_int_v29(self.serialized_size_bytes, "serialized_size_bytes")
+        _require_strict_int_v29(self.num_required_signatures, "num_required_signatures")
+        if not isinstance(self.signatures_all_zero, bool):
+            raise ValueError("signatures_all_zero must be a bool")
+        if not isinstance(self.genesis_hash, str):
+            raise ValueError("genesis_hash must be a str")
+        if not isinstance(self.require_explicit_disarmed_flag, bool):
+            raise ValueError("require_explicit_disarmed_flag must be a bool")
+        if self.flash_fee_bp is not None:
+            _require_strict_int_v29(self.flash_fee_bp, "flash_fee_bp")
+        if self.flash_loan_fee_sf is not None:
+            _require_strict_int_v29(self.flash_loan_fee_sf, "flash_loan_fee_sf")
+        _require_strict_int_v29(self.expected_net_profit_lamports, "expected_net_profit_lamports")
+        _require_strict_int_v29(self.min_profit_lamports, "min_profit_lamports")
+
+
+@dataclass(frozen=True)
+class UnsignedTxInvariantReport:
+    """Deterministic fail-closed verdict from Wave 29 unsigned-tx pre-execution verifier."""
+
+    tx_id: str
+    passed: bool
+    verdict: str
+    blocker_codes: Tuple[str, ...]
+    checked_invariants: Dict[str, bool]
+    drift_hits: Tuple[str, ...]
+    live_armed_violations: Tuple[str, ...]
+    compute_units: int
+    serialized_size_bytes: int
+    num_required_signatures: int
+    genesis_hash_matched: bool
+    signatures_created: int = 0
+    broadcasts_attempted: int = 0
+    execution_mode: str = EXECUTION_MODE
+    live_order_capable: bool = LIVE_ORDER_CAPABLE
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _sanitize_json_value(
+            {
+                "tx_id": self.tx_id,
+                "passed": bool(self.passed),
+                "verdict": self.verdict,
+                "blocker_codes": list(self.blocker_codes),
+                "checked_invariants": dict(self.checked_invariants),
+                "drift_hits": list(self.drift_hits),
+                "live_armed_violations": list(self.live_armed_violations),
+                "compute_units": int(self.compute_units),
+                "serialized_size_bytes": int(self.serialized_size_bytes),
+                "num_required_signatures": int(self.num_required_signatures),
+                "genesis_hash_matched": bool(self.genesis_hash_matched),
+                "signatures_created": int(self.signatures_created),
+                "broadcasts_attempted": int(self.broadcasts_attempted),
+                "execution_mode": self.execution_mode,
+                "live_order_capable": bool(self.live_order_capable),
+            }
+        )
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), allow_nan=False, indent=2, sort_keys=True)
+
+
+def verify_unsigned_tx_invariants(spec: UnsignedTxInvariantSpec) -> UnsignedTxInvariantReport:
+    """Enforce Wave 27/29 fail-closed pre-execution unsigned Solana tx & shadow-only invariants.
+
+    Hard invariants checked (all collected; any violation sets ``passed=False``, ``BLOCKED_UNSAFE``):
+      1. ``1 <= compute_units <= 1_400_000`` (Solana tx compute budget cap).
+      2. ``1 <= serialized_size_bytes <= 1232`` (Solana packet MTU) and optional base64 ``<= 1644``.
+      3. ``num_required_signatures == 1`` and ``signatures_all_zero is True`` (strictly unsigned).
+      4. Drift (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`, `"drift"`, `"drift_v2"`) completely
+         absent from tx metadata, every instruction program/label/account, every static account key,
+         every Address Lookup Table (ALT) key and entry, and optional raw tx payload.
+      5. ``genesis_hash == SOLANA_MAINNET_GENESIS_HASH`` (strict mainnet genesis pinning).
+      6. Shadow-only assertion: every ``*_LIVE_ARMED`` flag in ``env_flags`` MUST strictly equal ``"0"``.
+      7. Kamino 0-bp refusal & ``u64::MAX`` disabled-reserve guard when ``flash_lender`` is Kamino,
+         plus exact lamport profit floor ``expected_net_profit_lamports >= min_profit_lamports``.
+    """
+    if not isinstance(spec, UnsignedTxInvariantSpec):
+        raise TypeError(f"spec must be UnsignedTxInvariantSpec, got {type(spec).__name__}")
+
+    blockers: List[str] = []
+    drift_hits: List[str] = []
+    live_armed_violations: List[str] = []
+
+    # 1. Compute units invariant: 1 <= CU <= 1_400_000
+    cu_ok = 1 <= spec.compute_units <= SOLANA_MAX_COMPUTE_UNITS
+    if spec.compute_units < 1:
+        blockers.append("CU_NON_POSITIVE")
+    elif spec.compute_units > SOLANA_MAX_COMPUTE_UNITS:
+        blockers.append("CU_LIMIT_EXCEEDED")
+
+    # 2. Packet MTU serialized size invariant: 1 <= size <= 1232 (and base64 <= 1644)
+    size_ok = 1 <= spec.serialized_size_bytes <= SOLANA_MAX_TX_BYTES
+    if spec.serialized_size_bytes < 1:
+        blockers.append("TX_SIZE_NON_POSITIVE")
+    elif spec.serialized_size_bytes > SOLANA_MAX_TX_BYTES:
+        blockers.append("TX_SIZE_EXCEEDED")
+    if spec.raw_tx_base64 is not None:
+        if not isinstance(spec.raw_tx_base64, str):
+            size_ok = False
+            blockers.append("INVALID_RAW_TX_BASE64")
+        elif len(spec.raw_tx_base64) > SOLANA_MAX_BASE64_TX_CHARS:
+            size_ok = False
+            blockers.append("BASE64_TX_TOO_LARGE")
+
+    # 3. Single unsigned signer invariant
+    signers_ok = (spec.num_required_signatures == SOLANA_REQUIRED_SIGNERS) and spec.signatures_all_zero
+    if spec.num_required_signatures != SOLANA_REQUIRED_SIGNERS:
+        blockers.append("INVALID_SIGNER_COUNT")
+    if not spec.signatures_all_zero:
+        blockers.append("SIGNED_TX_FORBIDDEN")
+
+    # 4. Drift absence across tx_id, lender, instructions, static keys, ALTs, and raw payload
+    if is_drift_reference(spec.tx_id):
+        drift_hits.append(f"tx_id:{spec.tx_id}")
+    if is_drift_reference(spec.flash_lender):
+        drift_hits.append(f"flash_lender:{spec.flash_lender}")
+    for ix_idx, ix in enumerate(spec.instructions):
+        if not isinstance(ix, UnsignedTxInstruction):
+            raise TypeError(f"instructions[{ix_idx}] must be UnsignedTxInstruction")
+        if is_drift_reference(ix.program_id):
+            drift_hits.append(f"ix[{ix_idx}].program_id:{ix.program_id}")
+        if is_drift_reference(ix.label):
+            drift_hits.append(f"ix[{ix_idx}].label:{ix.label}")
+        for acc_idx, acc in enumerate(ix.accounts):
+            if is_drift_reference(acc):
+                drift_hits.append(f"ix[{ix_idx}].accounts[{acc_idx}]:{acc}")
+    for k_idx, skey in enumerate(spec.static_account_keys):
+        if is_drift_reference(skey):
+            drift_hits.append(f"static_account_keys[{k_idx}]:{skey}")
+    for alt_addr, entries in sorted(spec.address_lookup_tables.items(), key=lambda kv: str(kv[0])):
+        if is_drift_reference(alt_addr):
+            drift_hits.append(f"alt_table:{alt_addr}")
+        if isinstance(entries, str):
+            if is_drift_reference(entries):
+                drift_hits.append(f"alt[{alt_addr}]:{entries}")
+        else:
+            for e_idx, entry in enumerate(entries):
+                if is_drift_reference(entry):
+                    drift_hits.append(f"alt[{alt_addr}][{e_idx}]:{entry}")
+    if spec.raw_tx_base64 is not None and is_drift_reference(spec.raw_tx_base64):
+        drift_hits.append("raw_tx_base64:DRIFT_MATCH")
+
+    drift_absent_ok = len(drift_hits) == 0
+    if not drift_absent_ok:
+        blockers.append("DRIFT_PROTOCOL_FORBIDDEN")
+
+    # 5. Mainnet genesis pinning
+    genesis_ok = spec.genesis_hash == SOLANA_MAINNET_GENESIS_HASH
+    if not genesis_ok:
+        blockers.append("MAINNET_GENESIS_MISMATCH")
+
+    # 6. Shadow-only *_LIVE_ARMED=0 enforcement
+    live_armed_keys_seen = 0
+    for env_k, env_v in sorted(spec.env_flags.items(), key=lambda kv: str(kv[0])):
+        k_up = str(env_k).strip().upper()
+        if k_up.endswith("_LIVE_ARMED") or k_up == "LIVE_ARMED":
+            live_armed_keys_seen += 1
+            if not (isinstance(env_v, str) and env_v == "0"):
+                live_armed_violations.append(f"{env_k}={env_v!r}")
+    if spec.require_explicit_disarmed_flag and live_armed_keys_seen == 0:
+        live_armed_violations.append("MISSING_EXPLICIT_LIVE_ARMED_ZERO_FLAG")
+    shadow_disarmed_ok = len(live_armed_violations) == 0
+    if not shadow_disarmed_ok:
+        blockers.append("LIVE_ARM_FORBIDDEN")
+
+    # 7. Kamino 0-bp / u64::MAX guard + lamport profit floor
+    lender_ok = True
+    lender_norm = spec.flash_lender.strip().lower()
+    if lender_norm in _KAMINO_PROVIDER_NAMES:
+        if spec.flash_loan_fee_sf == KAMINO_U64_MAX:
+            lender_ok = False
+            blockers.append("KAMINO_FLASH_LOANS_DISABLED")
+        elif spec.flash_loan_fee_sf == 0 or (spec.flash_loan_fee_sf is None and spec.flash_fee_bp == 0):
+            lender_ok = False
+            blockers.append("KAMINO_ZERO_BP_REFUSED")
+
+    profit_ok = spec.expected_net_profit_lamports >= spec.min_profit_lamports
+    if not profit_ok:
+        blockers.append("PROFIT_BELOW_MIN_LAMPORTS")
+
+    uniq_blockers = _unique_ordered(blockers)
+    passed = len(uniq_blockers) == 0
+    return UnsignedTxInvariantReport(
+        tx_id=spec.tx_id,
+        passed=passed,
+        verdict=VERDICT_UNSIGNED_APPROVED if passed else VERDICT_BLOCKED,
+        blocker_codes=uniq_blockers,
+        checked_invariants={
+            "compute_units_within_limit": cu_ok,
+            "tx_size_within_mtu": size_ok,
+            "single_unsigned_signer": signers_ok,
+            "drift_absent_in_ix_and_alts": drift_absent_ok,
+            "mainnet_genesis_pinned": genesis_ok,
+            "shadow_only_live_armed_zero": shadow_disarmed_ok,
+            "flash_lender_fee_safe": lender_ok,
+            "lamport_profit_floor": profit_ok,
+        },
+        drift_hits=tuple(drift_hits),
+        live_armed_violations=tuple(live_armed_violations),
+        compute_units=spec.compute_units,
+        serialized_size_bytes=spec.serialized_size_bytes,
+        num_required_signatures=spec.num_required_signatures,
+        genesis_hash_matched=genesis_ok,
+        signatures_created=0,
+        broadcasts_attempted=0,
     )

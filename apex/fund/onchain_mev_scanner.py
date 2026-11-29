@@ -32,14 +32,17 @@ Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, localcontext
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib import request as urlrequest
 
 from apex.fsutil import replace_retry
@@ -67,6 +70,7 @@ SCHEMA_VERSION: str = "APEX_ONCHAIN_MEV_SCANNER_V1"
 ENGINE_ID: str = "onchain_mev_scanner"
 ENGINE_VERSION: str = "24.0.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
 # What this engine does inside the paper/shadow tier (it never sends orders).
 ENGINE_ROLE: str = "READ_ONLY_ONCHAIN_SCANNER"
 PROVENANCE_TIER: str = "LIVE_ONCHAIN_READONLY_RPC"
@@ -1096,3 +1100,528 @@ def run_onchain_mev_scan(
             except OSError:
                 pass
     return out
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-A Opt-In: Selective Dependency Invalidation, Deterministic Failure-Skip
+# Cache & Exact-Decimal Drift / Kamino-0bp Hard-Veto Integration
+# ---------------------------------------------------------------------------
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+BLOCKED_DRIFT_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+KAMINO_MAIN_MARKET: str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+KAMINO_KLEND_PROGRAM_ID: str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+MARGINFI_V2_PROGRAM_ID: str = "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA"
+KAMINO_FRACTION_ONE_SF: int = 1 << 60
+KAMINO_U64_MAX: int = (1 << 64) - 1
+KAMINO_MIN_ASSUMED_FEE_BP: Decimal = Decimal("1")
+KAMINO_MAX_ASSUMED_FEE_BP: Decimal = Decimal("500")
+_BPS_DEC: Decimal = Decimal("10000")
+_MICRO_USD_DEC: Decimal = Decimal("1000000")
+_FEE_DEC_PREC: int = 120
+
+_KAMINO_LENDERS: frozenset[str] = frozenset(
+    {"kamino", "klend", "solana_kamino", "solana_kamino_reserve_fee", "kamino_lend"}
+)
+_MARGINFI_LENDERS: frozenset[str] = frozenset(
+    {"marginfi", "marginfi_v2", "solana_marginfi", "solana_marginfi_v2_0bp"}
+)
+_EVM_ZERO_BP_LENDERS: frozenset[str] = frozenset(
+    {"morpho_blue", "balancer_v3", "uniswap_v4", "euler_v2"}
+)
+
+DETERMINISTIC_FAILURE_CACHE_MAX_ENTRIES: int = 50_000
+NON_DETERMINISTIC_FAILURE_RE = re.compile(
+    r"(stale|fresh|time[_ -]?out|timed[_ -]?out|rpc|network|hydrat|rate[_ -]?limit|http|abort|unavailable|retry)",
+    re.IGNORECASE,
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+
+
+class DriftBlockedError(ValueError):
+    """Raised fail-closed whenever blocked Drift protocol identifiers are encountered."""
+
+
+def _w29_tokenize(raw: str) -> Tuple[str, ...]:
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in raw.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tuple(tokens)
+
+
+def is_drift_blocked(value: Any) -> bool:
+    if value is None or not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in BLOCKED_DRIFT_IDENTIFIERS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in _w29_tokenize(norm))
+
+
+def assert_not_drift(*values: Any, context: str = "onchain_mev_scanner") -> None:
+    for val in values:
+        if is_drift_blocked(val):
+            raise DriftBlockedError(f"DRIFT_PROTOCOL_BLOCKED ({context}): rejected {val!r}")
+
+
+def _w29_strict_decimal(
+    value: Any,
+    name: str,
+    *,
+    min_zero: bool = True,
+    strictly_positive: bool = False,
+) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, int):
+        dec = Decimal(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty")
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {value!r}") from exc
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(repr(value))
+    else:
+        raise ValueError(f"{name} has unsupported numeric type: {type(value).__name__}")
+
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if strictly_positive and dec <= Decimal(0):
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if min_zero and dec < Decimal(0):
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return Decimal(0) if dec == Decimal(0) else dec
+
+
+def _w29_strict_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int = 0,
+    max_value: Optional[int] = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a strict int, got {value!r}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
+def _w29_ceil_dec(val: Decimal) -> int:
+    with localcontext() as ctx:
+        ctx.prec = _FEE_DEC_PREC
+        return int(val.to_integral_value(rounding=ROUND_CEILING))
+
+
+def _w29_dec_str(val: Decimal) -> str:
+    if val == Decimal(0):
+        return "0"
+    rendered = format(val.normalize(), "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return "0" if rendered in ("", "-0") else rendered
+
+
+def _extract_dep_address(dep: Any) -> Optional[str]:
+    if isinstance(dep, str):
+        s = dep.strip()
+        return s if s else None
+    if isinstance(dep, Mapping):
+        raw = dep.get("address")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def canonical_dependency_version(dependencies: Sequence[Mapping[str, Any]]) -> str:
+    """Compute a slot-free canonical SHA-256 content version over a route's account dependencies.
+
+    Deliberately excludes ``slot`` and ``updated_at`` so slot-only refreshes with identical
+    bytes preserve cache hits, while any account byte change, owner change, or missing flip
+    produces a new digest.
+    """
+    if not isinstance(dependencies, (list, tuple)):
+        raise TypeError("dependencies must be a list or tuple of dependency mappings")
+    by_addr: Dict[str, Tuple[str, Optional[str], Optional[str], bool]] = {}
+    for dep in dependencies:
+        if not isinstance(dep, Mapping):
+            raise TypeError("each dependency must be a Mapping with 'address'")
+        addr = _extract_dep_address(dep)
+        if not addr:
+            raise ValueError("dependency missing non-empty 'address'")
+        missing = bool(dep.get("missing") is True or dep.get("missing_at") is not None)
+        data_sha: Optional[str] = None
+        if not missing:
+            raw_sha = dep.get("data_sha256")
+            if not isinstance(raw_sha, str) or not _SHA256_HEX_RE.match(raw_sha.strip()):
+                raise ValueError(f"dependency {addr[:12]} requires a 64-hex data_sha256")
+            data_sha = raw_sha.strip().lower()
+        owner_raw = dep.get("owner")
+        owner = owner_raw.strip() if isinstance(owner_raw, str) and owner_raw.strip() else None
+        row = (addr, owner, data_sha, missing)
+        prior = by_addr.get(addr)
+        if prior is not None and prior != row:
+            raise ValueError(f"conflicting duplicate dependency entry for address {addr[:16]}")
+        by_addr[addr] = row
+
+    canonical_rows = [list(by_addr[a]) for a in sorted(by_addr)]
+    encoded = json.dumps(canonical_rows, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def has_relevant_dependency_update(
+    dependencies: Sequence[Any],
+    updated_addresses: Any,
+) -> bool:
+    """Return True iff at least one updated account address is in ``dependencies``.
+
+    Treats a bare ``str`` as a single account address (never iterates characters).
+    """
+    if updated_addresses is None:
+        return False
+    if isinstance(updated_addresses, str):
+        changed: Set[str] = {updated_addresses.strip()} if updated_addresses.strip() else set()
+    elif isinstance(updated_addresses, Iterable):
+        changed = {
+            a.strip()
+            for a in updated_addresses
+            if isinstance(a, str) and a.strip()
+        }
+    else:
+        raise TypeError("updated_addresses must be a str, iterable of str, or None")
+    if not changed:
+        return False
+    for dep in dependencies:
+        addr = _extract_dep_address(dep)
+        if addr is not None and addr in changed:
+            return True
+    return False
+
+
+class RouteDependencyIndex:
+    """Reverse index (account address -> route IDs) for O(affected) selective invalidation."""
+
+    def __init__(self) -> None:
+        self._deps_by_route: Dict[str, Set[str]] = {}
+        self._routes_by_address: Dict[str, Set[str]] = {}
+
+    @property
+    def size(self) -> int:
+        return len(self._deps_by_route)
+
+    def register(self, route_id: str, dependencies: Sequence[Any]) -> None:
+        if not isinstance(route_id, str) or not route_id.strip():
+            raise ValueError("route_id must be a non-empty string")
+        rid = route_id.strip()
+        self.unregister(rid)
+        addrs: Set[str] = set()
+        for dep in dependencies:
+            addr = _extract_dep_address(dep)
+            if addr is None:
+                raise ValueError("each dependency must be a non-empty address str or mapping with 'address'")
+            addrs.add(addr)
+        self._deps_by_route[rid] = addrs
+        for addr in addrs:
+            self._routes_by_address.setdefault(addr, set()).add(rid)
+
+    def unregister(self, route_id: str) -> bool:
+        rid = route_id.strip() if isinstance(route_id, str) else ""
+        addrs = self._deps_by_route.pop(rid, None)
+        if addrs is None:
+            return False
+        for addr in addrs:
+            rset = self._routes_by_address.get(addr)
+            if rset is not None:
+                rset.discard(rid)
+                if not rset:
+                    del self._routes_by_address[addr]
+        return True
+
+    def routes_affected_by(self, updated_addresses: Any) -> Set[str]:
+        """Return exact set of route IDs dependent on any address in ``updated_addresses``."""
+        affected: Set[str] = set()
+        if updated_addresses is None:
+            return affected
+        if isinstance(updated_addresses, str):
+            addrs: Iterable[Any] = (updated_addresses,)
+        elif isinstance(updated_addresses, Iterable):
+            addrs = updated_addresses
+        else:
+            raise TypeError("updated_addresses must be a str, iterable of str, or None")
+        for raw in addrs:
+            if not isinstance(raw, str):
+                continue
+            addr = raw.strip()
+            if not addr:
+                continue
+            routes = self._routes_by_address.get(addr)
+            if routes:
+                affected.update(routes)
+        return affected
+
+
+class DeterministicFailureCache:
+    """Bounded LRU failure-skip cache keyed on dependency content version.
+
+    Skips re-quoting a route ONLY while its exact dependency content version is unchanged.
+    Refuses to cache transient/non-deterministic failures (stale, timeout, RPC, network,
+    hydration, rate-limit, retry).
+    """
+
+    def __init__(self, *, max_entries: int = DETERMINISTIC_FAILURE_CACHE_MAX_ENTRIES) -> None:
+        self._max_entries = _w29_strict_int(max_entries, "max_entries", min_value=1)
+        self._entries: "OrderedDict[str, str]" = OrderedDict()
+        self._skips: int = 0
+        self._requotes: int = 0
+        self._version_changes: int = 0
+        self._refused_non_deterministic: int = 0
+        self._evictions: int = 0
+
+    @property
+    def size(self) -> int:
+        return len(self._entries)
+
+    def record(self, route_id: str, content_version: str, *, reason: str = "") -> bool:
+        if not isinstance(route_id, str) or not route_id.strip():
+            raise ValueError("route_id must be a non-empty string")
+        if not isinstance(content_version, str) or not content_version.strip():
+            raise ValueError("content_version must be a non-empty string")
+        rid = route_id.strip()
+        ver = content_version.strip()
+        if NON_DETERMINISTIC_FAILURE_RE.search(str(reason)):
+            self._refused_non_deterministic += 1
+            self._entries.pop(rid, None)
+            return False
+        self._entries.pop(rid, None)
+        self._entries[rid] = ver
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+            self._evictions += 1
+        return True
+
+    def should_skip(self, route_id: str, current_content_version: str) -> bool:
+        rid = route_id.strip() if isinstance(route_id, str) else ""
+        ver = current_content_version.strip() if isinstance(current_content_version, str) else ""
+        cached = self._entries.get(rid)
+        if cached is None:
+            self._requotes += 1
+            return False
+        if ver and cached == ver:
+            self._entries.move_to_end(rid)
+            self._skips += 1
+            return True
+        # Dependency content moved on -> drop cached verdict and force fresh quote
+        del self._entries[rid]
+        self._version_changes += 1
+        self._requotes += 1
+        return False
+
+    def forget(self, route_id: str) -> bool:
+        return self._entries.pop(route_id.strip(), None) is not None
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "entries": len(self._entries),
+            "max_entries": int(self._max_entries),
+            "skips": int(self._skips),
+            "requotes": int(self._requotes),
+            "version_changes": int(self._version_changes),
+            "refused_non_deterministic": int(self._refused_non_deterministic),
+            "evictions": int(self._evictions),
+        }
+
+
+def evaluate_route_veto_and_flash_cost_v29(
+    *,
+    route_id: str,
+    buy_dex: str,
+    sell_dex: str,
+    flash_lender: str,
+    borrow_usd: Any,
+    flash_fee_bp: Optional[Any] = None,
+    flash_loan_fee_sf: Optional[int] = None,
+    referral_fee_bps: int = 0,
+    verified_marginfi_v2: bool = False,
+    program_ids: Sequence[str] = (),
+    dependency_version: Optional[str] = None,
+    failure_cache: Optional[DeterministicFailureCache] = None,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29 Drift/Kamino-0bp hard-veto & exact-Decimal ceiling flash-cost evaluator.
+
+    Integrates cleanly with ``DeterministicFailureCache``:
+      - If cached at the identical ``dependency_version``, skips re-evaluation immediately.
+      - Hard-vetoes any Drift venue / route / program (`dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH`,
+        `"drift"`, `"drift_v2"`).
+      - Hard-refuses Kamino 0-bp assumptions and ``u64::MAX`` disabled reserves; prices Kamino
+        with exact ``Decimal`` ``ROUND_CEILING`` (>= 1 bp floor).
+      - Allows 0 bp on Solana strictly for verified MarginFi V2 (``verified_marginfi_v2=True``).
+    """
+    if not isinstance(route_id, str) or not route_id.strip():
+        raise ValueError("route_id must be a non-empty string")
+    rid = route_id.strip()
+    borrow_dec = _w29_strict_decimal(borrow_usd, "borrow_usd", strictly_positive=True)
+    ref_bps = _w29_strict_int(referral_fee_bps, "referral_fee_bps", min_value=0, max_value=10_000)
+
+    if failure_cache is not None and dependency_version:
+        if failure_cache.should_skip(rid, dependency_version):
+            return {
+                "route_id": rid,
+                "allowed": False,
+                "skipped_from_cache": True,
+                "veto_code": "DETERMINISTIC_FAILURE_CACHED",
+                "flash_lender": str(flash_lender),
+                "flash_fee_usd_dec": "0",
+                "effective_fee_bp_ceil": 0,
+                "verified_zero_bp": False,
+                "execution_mode": EXECUTION_MODE,
+                "live_order_capable": LIVE_ORDER_CAPABLE,
+            }
+
+    def _veto(code: str, detail: str, *, cache_deterministic: bool = True) -> Dict[str, Any]:
+        if cache_deterministic and failure_cache is not None and dependency_version:
+            failure_cache.record(rid, dependency_version, reason=code)
+        return {
+            "route_id": rid,
+            "allowed": False,
+            "skipped_from_cache": False,
+            "veto_code": code,
+            "detail": detail,
+            "flash_lender": str(flash_lender),
+            "flash_fee_usd_dec": "0",
+            "effective_fee_bp_ceil": 0,
+            "verified_zero_bp": False,
+            "execution_mode": EXECUTION_MODE,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+        }
+
+    # 1. Hard Drift blocklist across route, DEXes, lender, and program IDs
+    for candidate in (rid, buy_dex, sell_dex, flash_lender, *tuple(program_ids)):
+        if is_drift_blocked(candidate):
+            return _veto("DRIFT_PROTOCOL_VETO", f"Blocked Drift reference: {candidate!r}")
+
+    lender_norm = str(flash_lender or "").strip().lower()
+    with localcontext() as ctx:
+        ctx.prec = _FEE_DEC_PREC
+        borrow_micro = max(1, _w29_ceil_dec(borrow_dec * _MICRO_USD_DEC))
+
+        if lender_norm in _KAMINO_LENDERS:
+            if flash_loan_fee_sf is not None:
+                sf = _w29_strict_int(flash_loan_fee_sf, "flash_loan_fee_sf", min_value=0, max_value=KAMINO_U64_MAX)
+                if sf == KAMINO_U64_MAX:
+                    return _veto("KAMINO_FLASH_LOANS_DISABLED", "Reserve flashLoanFeeSf == u64::MAX")
+                if sf > KAMINO_FRACTION_ONE_SF:
+                    return _veto("KAMINO_INVALID_FEE_SF", "Reserve flashLoanFeeSf > 2**60")
+                if sf == 0:
+                    return _veto("KAMINO_ZERO_BP_REFUSED", "Kamino 0 bp is hard-refused; 0 bp is MarginFi V2 only")
+                proto_micro = max(1, _w29_ceil_dec(Decimal(borrow_micro) * Decimal(sf) / Decimal(KAMINO_FRACTION_ONE_SF)))
+                fee_source = "DECODED_RESERVE_SF"
+            else:
+                bp_dec = (
+                    KAMINO_MIN_ASSUMED_FEE_BP
+                    if flash_fee_bp is None
+                    else _w29_strict_decimal(flash_fee_bp, "flash_fee_bp", min_zero=True)
+                )
+                if bp_dec < KAMINO_MIN_ASSUMED_FEE_BP:
+                    return _veto(
+                        "KAMINO_ZERO_BP_REFUSED",
+                        "Kamino flash fee must be >= 1 bp (0 bp is reserved strictly for verified MarginFi V2)",
+                    )
+                if bp_dec > KAMINO_MAX_ASSUMED_FEE_BP:
+                    return _veto("KAMINO_FEE_OUT_OF_RANGE", "Kamino assumed fee exceeds 500 bp ceiling")
+                proto_micro = max(1, _w29_ceil_dec(Decimal(borrow_micro) * bp_dec / _BPS_DEC))
+                fee_source = "ASSUMED_CONSERVATIVE_BP_FLOOR"
+
+            ref_micro = (
+                max(1, _w29_ceil_dec(Decimal(proto_micro) * Decimal(ref_bps) / _BPS_DEC))
+                if (proto_micro > 0 and ref_bps > 0)
+                else 0
+            )
+            total_micro = proto_micro + ref_micro
+            eff_bp_ceil = _w29_ceil_dec(Decimal(total_micro) * _BPS_DEC / Decimal(borrow_micro))
+            fee_usd_dec = Decimal(total_micro) / _MICRO_USD_DEC
+            verified_zero = False
+        elif lender_norm in _MARGINFI_LENDERS:
+            if not isinstance(verified_marginfi_v2, bool) or not verified_marginfi_v2:
+                return _veto(
+                    "MARGINFI_V2_UNVERIFIED_0BP",
+                    "0 bp Solana flash loan requires verified_marginfi_v2=True",
+                )
+            total_micro = 0
+            eff_bp_ceil = 0
+            fee_usd_dec = Decimal(0)
+            fee_source = "MARGINFI_V2_VERIFIED_0BP"
+            verified_zero = True
+        elif lender_norm in _EVM_ZERO_BP_LENDERS:
+            bp_dec = Decimal(0) if flash_fee_bp is None else _w29_strict_decimal(flash_fee_bp, "flash_fee_bp")
+            total_micro = (
+                0 if bp_dec == Decimal(0) else max(1, _w29_ceil_dec(Decimal(borrow_micro) * bp_dec / _BPS_DEC))
+            )
+            eff_bp_ceil = 0 if total_micro == 0 else _w29_ceil_dec(Decimal(total_micro) * _BPS_DEC / Decimal(borrow_micro))
+            fee_usd_dec = Decimal(total_micro) / _MICRO_USD_DEC
+            fee_source = "EVM_VERIFIED_0BP_VAULT" if total_micro == 0 else "EVM_EXPLICIT_BP_CEIL"
+            verified_zero = total_micro == 0
+        else:
+            bp_dec = (
+                Decimal(5) if flash_fee_bp is None else _w29_strict_decimal(flash_fee_bp, "flash_fee_bp")
+            )
+            if bp_dec >= _BPS_DEC:
+                return _veto("INVALID_FLASH_FEE_BP", "flash_fee_bp must be < 10000")
+            total_micro = (
+                0 if bp_dec == Decimal(0) else max(1, _w29_ceil_dec(Decimal(borrow_micro) * bp_dec / _BPS_DEC))
+            )
+            eff_bp_ceil = 0 if total_micro == 0 else _w29_ceil_dec(Decimal(total_micro) * _BPS_DEC / Decimal(borrow_micro))
+            fee_usd_dec = Decimal(total_micro) / _MICRO_USD_DEC
+            fee_source = "GENERIC_LENDER_BP_CEIL"
+            verified_zero = False
+
+    return {
+        "route_id": rid,
+        "allowed": True,
+        "skipped_from_cache": False,
+        "veto_code": None,
+        "flash_lender": lender_norm,
+        "borrow_usd_dec": _w29_dec_str(borrow_dec),
+        "borrow_micro_usd": int(borrow_micro),
+        "flash_fee_micro_usd": int(total_micro),
+        "flash_fee_usd_dec": _w29_dec_str(fee_usd_dec),
+        "flash_fee_usd": float(fee_usd_dec),
+        "effective_fee_bp_ceil": int(eff_bp_ceil),
+        "verified_zero_bp": bool(verified_zero),
+        "fee_source": fee_source,
+        "rounding_mode": "ROUND_CEIL",
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }

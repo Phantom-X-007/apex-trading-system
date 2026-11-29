@@ -47,9 +47,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
 
 BP_DIVISOR = 10_000.0
 DAYS_PER_YEAR = 365.0
@@ -1198,6 +1202,9 @@ def simulate_delta_hedged_clmm(
 
 
 __all__ = [
+    "EXECUTION_MODE",
+    "PAPER_SHADOW_ONLY",
+    "LIVE_ORDER_CAPABLE",
     "BP_DIVISOR",
     "DAYS_PER_YEAR",
     "HOURS_PER_YEAR",
@@ -1218,4 +1225,775 @@ __all__ = [
     "score_clmm_pool_economics",
     "optimize_clmm_range_width",
     "simulate_delta_hedged_clmm",
+    # Wave 29-A opt-in exact-precision multi-tick CLMM, Token-2022 & LVR breakeven helpers
+    "DRIFT_PROGRAM_ID",
+    "Q64",
+    "FEE_RATE_DENOM_PPM",
+    "MIN_SQRT_PRICE_X64",
+    "MAX_SQRT_PRICE_X64",
+    "DriftBlockedError",
+    "is_drift_blocked",
+    "assert_not_drift",
+    "Token2022TransferFeeTier",
+    "Token2022TransferFeeConfig",
+    "evaluate_token2022_transfer_fee",
+    "ClmmTickNode",
+    "ClmmMultiTickPoolSpec",
+    "ClmmMultiTickQuote",
+    "price_to_sqrt_price_x64",
+    "quote_clmm_multi_tick_exact",
+    "compute_lvr_fee_tier_breakeven",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-A Opt-In: Multi-Tick Exact CLMM Quoting, Zero-Liq Gap Crossing,
+# Token-2022 Epoch Transfer-Fee Guard & Exact LVR vs Fee-Tier Breakeven
+# ---------------------------------------------------------------------------
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_BLOCKED_DRIFT_IDS: FrozenSet[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+Q64: int = 1 << 64
+FEE_RATE_DENOM_PPM: int = 1_000_000
+BPS_DENOM_INT: int = 10_000
+MIN_SQRT_PRICE_X64: int = 4_295_048_016
+MAX_SQRT_PRICE_X64: int = 79_226_673_515_401_279_992_447_579_055
+_DEC_SCALE: int = 10**18
+
+
+class DriftBlockedError(ValueError):
+    """Raised fail-closed whenever blocked Drift protocol identifiers appear in CLMM quoting."""
+
+
+def _w29_tokenize_alnum(raw: str) -> Tuple[str, ...]:
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in raw.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            tokens.append("".join(buf))
+            buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tuple(tokens)
+
+
+def is_drift_blocked(value: Any) -> bool:
+    if value is None or not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _BLOCKED_DRIFT_IDS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in _w29_tokenize_alnum(norm))
+
+
+def assert_not_drift(*values: Any, context: str = "clmm_active_lp_engine") -> None:
+    for val in values:
+        if is_drift_blocked(val):
+            raise DriftBlockedError(f"DRIFT_PROTOCOL_BLOCKED ({context}): rejected {val!r}")
+
+
+def _w29_require_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: Optional[int] = None,
+    max_value: Optional[int] = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an exact int, got {value!r}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
+def _w29_ceil_div(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise ValueError("denominator must be > 0")
+    if numerator < 0:
+        raise ValueError("numerator must be >= 0")
+    if numerator == 0:
+        return 0
+    return -((-numerator) // denominator)
+
+
+def _w29_parse_dec_str(raw: str, name: str) -> Tuple[int, int]:
+    s = raw.strip()
+    if not s:
+        raise ValueError(f"{name} cannot be empty")
+    if s.lower() in {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    sign = 1
+    if s[0] == "+":
+        s = s[1:]
+    elif s[0] == "-":
+        sign = -1
+        s = s[1:]
+    if not s:
+        raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+    exp10 = 0
+    if "e" in s or "E" in s:
+        parts = s.lower().split("e")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"{name} has invalid scientific notation: {raw!r}")
+        mant_s, exp_s = parts
+        try:
+            exp10 = int(exp_s)
+        except ValueError as exc:
+            raise ValueError(f"{name} has invalid exponent: {raw!r}") from exc
+        if abs(exp10) > 100:
+            raise ValueError(f"{name} exponent out of range: {raw!r}")
+    else:
+        mant_s = s
+    if "." in mant_s:
+        parts = mant_s.split(".")
+        if len(parts) != 2:
+            raise ValueError(f"{name} has multiple decimal points: {raw!r}")
+        w_s, f_s = parts
+        if (not w_s and not f_s) or (w_s and not w_s.isdigit()) or (f_s and not f_s.isdigit()):
+            raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+        digits = (w_s or "0") + f_s
+        exp10 -= len(f_s)
+    else:
+        if not mant_s.isdigit():
+            raise ValueError(f"{name} is not a valid decimal: {raw!r}")
+        digits = mant_s
+    num = sign * int(digits)
+    if exp10 >= 0:
+        num *= 10**exp10
+        den = 1
+    else:
+        den = 10 ** (-exp10)
+    g = math.gcd(abs(num), den)
+    return num // g, den // g
+
+
+def _w29_parse_rational(
+    value: Any,
+    name: str,
+    *,
+    non_negative: bool = True,
+    strictly_positive: bool = False,
+) -> Tuple[int, int]:
+    """Parse ``Decimal`` / ``int`` / ``str`` / finite ``float`` into an exact reduced ratio (num, den)."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, int):
+        num, den = value, 1
+    elif hasattr(value, "is_finite") and hasattr(value, "as_integer_ratio"):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = value.as_integer_ratio()
+    elif isinstance(value, str):
+        num, den = _w29_parse_dec_str(value, name)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        num, den = _w29_parse_dec_str(repr(fv), name)
+    elif isinstance(value, np.integer):
+        num, den = int(value), 1
+    else:
+        raise ValueError(f"{name} has unsupported numeric type: {type(value).__name__}")
+    if strictly_positive and num <= 0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if non_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return num, den
+
+
+def _w29_format_decimal(numerator: int, denominator: int, places: int = 12) -> str:
+    if denominator <= 0:
+        raise ValueError("denominator must be > 0")
+    neg = numerator < 0
+    abs_num = abs(numerator)
+    scale = 10**places
+    q, r = divmod(abs_num * scale, denominator)
+    if 2 * r > denominator or (2 * r == denominator and (q % 2 == 1)):
+        q += 1
+    if q == 0:
+        return "0"
+    whole, frac = divmod(q, scale)
+    prefix = "-" if neg else ""
+    if places == 0 or frac == 0:
+        return f"{prefix}{whole}"
+    return f"{prefix}{whole}.{str(frac).rjust(places, '0').rstrip('0')}"
+
+
+def price_to_sqrt_price_x64(price: Any) -> int:
+    """Convert an exact positive ``Decimal`` / ``str`` / ``int`` price into exact Q64.64 sqrt price."""
+    num, den = _w29_parse_rational(price, "price", non_negative=True, strictly_positive=True)
+    sqrt_x64 = math.isqrt((num << 128) // den)
+    if not (MIN_SQRT_PRICE_X64 <= sqrt_x64 <= MAX_SQRT_PRICE_X64):
+        raise ValueError(
+            f"sqrt_price_x64 ({sqrt_x64}) outside [{MIN_SQRT_PRICE_X64}, {MAX_SQRT_PRICE_X64}]"
+        )
+    return sqrt_x64
+
+
+@dataclass(frozen=True)
+class Token2022TransferFeeTier:
+    """Single epoch schedule entry from a Token-2022 TransferFeeConfig extension."""
+
+    epoch: int
+    transfer_fee_bps: int
+    maximum_fee: int
+
+    def __post_init__(self) -> None:
+        _w29_require_int(self.epoch, "epoch", min_value=0)
+        _w29_require_int(self.transfer_fee_bps, "transfer_fee_bps", min_value=0, max_value=BPS_DENOM_INT)
+        _w29_require_int(self.maximum_fee, "maximum_fee", min_value=0)
+
+
+@dataclass(frozen=True)
+class Token2022TransferFeeConfig:
+    """Epoch-aware Token-2022 transfer fee & extension safety configuration."""
+
+    older_transfer_fee: Token2022TransferFeeTier
+    newer_transfer_fee: Token2022TransferFeeTier
+    has_transfer_hook: bool = False
+    has_unsupported_extension: bool = False
+    mint: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.older_transfer_fee, Token2022TransferFeeTier):
+            raise TypeError("older_transfer_fee must be Token2022TransferFeeTier")
+        if not isinstance(self.newer_transfer_fee, Token2022TransferFeeTier):
+            raise TypeError("newer_transfer_fee must be Token2022TransferFeeTier")
+        if not isinstance(self.has_transfer_hook, bool):
+            raise TypeError("has_transfer_hook must be a bool")
+        if not isinstance(self.has_unsupported_extension, bool):
+            raise TypeError("has_unsupported_extension must be a bool")
+        assert_not_drift(self.mint, context="Token2022TransferFeeConfig")
+
+    def active_tier(self, current_epoch: int) -> Token2022TransferFeeTier:
+        ep = _w29_require_int(current_epoch, "current_epoch", min_value=0)
+        if ep >= self.newer_transfer_fee.epoch:
+            return self.newer_transfer_fee
+        return self.older_transfer_fee
+
+
+def evaluate_token2022_transfer_fee(
+    amount_raw: int,
+    config: Optional[Token2022TransferFeeConfig],
+    current_epoch: Optional[int] = None,
+    *,
+    reject_hooks: bool = True,
+) -> Dict[str, Any]:
+    """Fail-closed Token-2022 epoch transfer-fee guard with exact integer ceiling deduction."""
+    amt = _w29_require_int(amount_raw, "amount_raw", min_value=0)
+    if config is None:
+        return {
+            "amount_raw": amt,
+            "fee_raw": 0,
+            "net_amount_raw": amt,
+            "active_epoch": current_epoch,
+            "transfer_fee_bps": 0,
+            "maximum_fee": 0,
+            "capped_at_max": False,
+            "extension_present": False,
+        }
+    if not isinstance(config, Token2022TransferFeeConfig):
+        raise TypeError("config must be Token2022TransferFeeConfig or None")
+    if config.has_transfer_hook and reject_hooks:
+        raise ValueError("TOKEN2022_TRANSFER_HOOK_FORBIDDEN: transfer hooks are refused fail-closed")
+    if config.has_unsupported_extension:
+        raise ValueError("TOKEN2022_UNSUPPORTED_EXTENSION: unknown Token-2022 extension refused fail-closed")
+    if current_epoch is None:
+        raise ValueError("TOKEN2022_EPOCH_REQUIRED: current_epoch is mandatory when TransferFeeConfig is set")
+
+    tier = config.active_tier(current_epoch)
+    if amt == 0 or tier.transfer_fee_bps == 0:
+        fee_raw = 0
+        capped = False
+    else:
+        uncapped = _w29_ceil_div(amt * tier.transfer_fee_bps, BPS_DENOM_INT)
+        capped = uncapped > tier.maximum_fee
+        fee_raw = min(tier.maximum_fee, uncapped)
+    net_raw = max(0, amt - fee_raw)
+    return {
+        "amount_raw": amt,
+        "fee_raw": fee_raw,
+        "net_amount_raw": net_raw,
+        "active_epoch": int(tier.epoch),
+        "transfer_fee_bps": int(tier.transfer_fee_bps),
+        "maximum_fee": int(tier.maximum_fee),
+        "capped_at_max": bool(capped),
+        "extension_present": True,
+    }
+
+
+@dataclass(frozen=True)
+class ClmmTickNode:
+    """Initialized CLMM tick boundary with exact Q64.64 sqrt price and signed liquidity delta."""
+
+    tick_index: int
+    liquidity_net: int
+    sqrt_price_x64: Optional[int] = None
+    price: Optional[Any] = None
+
+    def __post_init__(self) -> None:
+        _w29_require_int(self.tick_index, "tick_index")
+        _w29_require_int(self.liquidity_net, "liquidity_net")
+        if self.sqrt_price_x64 is not None:
+            _w29_require_int(
+                self.sqrt_price_x64,
+                "sqrt_price_x64",
+                min_value=MIN_SQRT_PRICE_X64,
+                max_value=MAX_SQRT_PRICE_X64,
+            )
+        elif self.price is not None:
+            resolved = price_to_sqrt_price_x64(self.price)
+            object.__setattr__(self, "sqrt_price_x64", resolved)
+        else:
+            raise ValueError("ClmmTickNode requires either sqrt_price_x64 or exact price")
+
+    @property
+    def resolved_sqrt_price_x64(self) -> int:
+        assert self.sqrt_price_x64 is not None
+        return self.sqrt_price_x64
+
+
+@dataclass(frozen=True)
+class ClmmMultiTickPoolSpec:
+    """Immutable multi-tick CLMM state for exact-integer/Decimal swap quoting with gap crossing."""
+
+    pool_id: str
+    venue: str
+    token0: str
+    token1: str
+    sqrt_price_x64: int
+    liquidity: int
+    tick_current: int
+    fee_ppm: int
+    ticks: Tuple[ClmmTickNode, ...] = ()
+    program_id: str = ""
+    transfer_fee_0: Optional[Token2022TransferFeeConfig] = None
+    transfer_fee_1: Optional[Token2022TransferFeeConfig] = None
+
+    def __post_init__(self) -> None:
+        if not self.pool_id or not self.venue:
+            raise ValueError("pool_id and venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, self.program_id, context="ClmmMultiTickPoolSpec")
+        if not self.token0 or not self.token1 or self.token0 == self.token1:
+            raise ValueError("token0 and token1 must be distinct non-empty symbols")
+        _w29_require_int(
+            self.sqrt_price_x64,
+            "sqrt_price_x64",
+            min_value=MIN_SQRT_PRICE_X64,
+            max_value=MAX_SQRT_PRICE_X64,
+        )
+        _w29_require_int(self.liquidity, "liquidity", min_value=0)
+        _w29_require_int(self.tick_current, "tick_current")
+        _w29_require_int(self.fee_ppm, "fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+
+
+@dataclass(frozen=True)
+class ClmmMultiTickQuote:
+    """Exact multi-tick CLMM swap quote with gap-crossing & Token-2022 fee accounting."""
+
+    pool_id: str
+    venue: str
+    token_in: str
+    token_out: str
+    zero_for_one: bool
+    amount_in: int
+    amount_in_after_transfer_fee: int
+    amount_in_used: int
+    amount_in_unfilled: int
+    gross_amount_out: int
+    amount_out: int
+    fee_paid_in: int
+    input_transfer_fee: int
+    output_transfer_fee: int
+    start_sqrt_price_x64: int
+    end_sqrt_price_x64: int
+    start_liquidity: int
+    end_liquidity: int
+    ticks_crossed: int
+    crossed_tick_indices: Tuple[int, ...]
+    zero_liquidity_gaps_crossed: int
+    exhausted_liquidity: bool
+    effective_price_dec_str: str
+    execution_mode: str = EXECUTION_MODE
+    live_order_capable: bool = LIVE_ORDER_CAPABLE
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "pool_id": self.pool_id,
+            "venue": self.venue,
+            "token_in": self.token_in,
+            "token_out": self.token_out,
+            "zero_for_one": bool(self.zero_for_one),
+            "amount_in": int(self.amount_in),
+            "amount_in_after_transfer_fee": int(self.amount_in_after_transfer_fee),
+            "amount_in_used": int(self.amount_in_used),
+            "amount_in_unfilled": int(self.amount_in_unfilled),
+            "gross_amount_out": int(self.gross_amount_out),
+            "amount_out": int(self.amount_out),
+            "fee_paid_in": int(self.fee_paid_in),
+            "input_transfer_fee": int(self.input_transfer_fee),
+            "output_transfer_fee": int(self.output_transfer_fee),
+            "start_sqrt_price_x64": int(self.start_sqrt_price_x64),
+            "end_sqrt_price_x64": int(self.end_sqrt_price_x64),
+            "start_liquidity": int(self.start_liquidity),
+            "end_liquidity": int(self.end_liquidity),
+            "ticks_crossed": int(self.ticks_crossed),
+            "crossed_tick_indices": list(self.crossed_tick_indices),
+            "zero_liquidity_gaps_crossed": int(self.zero_liquidity_gaps_crossed),
+            "exhausted_liquidity": bool(self.exhausted_liquidity),
+            "effective_price_dec_str": self.effective_price_dec_str,
+            "execution_mode": self.execution_mode,
+            "live_order_capable": bool(self.live_order_capable),
+        }
+
+
+def _clmm_amount0_delta_exact(sqrt_a: int, sqrt_b: int, liquidity: int, round_up: bool) -> int:
+    lo, hi = (sqrt_a, sqrt_b) if sqrt_a <= sqrt_b else (sqrt_b, sqrt_a)
+    if lo == hi or liquidity == 0:
+        return 0
+    num = (liquidity << 64) * (hi - lo)
+    den = lo * hi
+    return _w29_ceil_div(num, den) if round_up else (num // den)
+
+
+def _clmm_amount1_delta_exact(sqrt_a: int, sqrt_b: int, liquidity: int, round_up: bool) -> int:
+    lo, hi = (sqrt_a, sqrt_b) if sqrt_a <= sqrt_b else (sqrt_b, sqrt_a)
+    if lo == hi or liquidity == 0:
+        return 0
+    num = liquidity * (hi - lo)
+    return _w29_ceil_div(num, Q64) if round_up else (num // Q64)
+
+
+def _clmm_next_sqrt_exact(sqrt_p: int, liquidity: int, amount_in_net: int, zero_for_one: bool) -> int:
+    if amount_in_net == 0:
+        return sqrt_p
+    if zero_for_one:
+        num = (liquidity << 64) * sqrt_p
+        den = (liquidity << 64) + amount_in_net * sqrt_p
+        return _w29_ceil_div(num, den)
+    return sqrt_p + ((amount_in_net << 64) // liquidity)
+
+
+def quote_clmm_multi_tick_exact(
+    pool: ClmmMultiTickPoolSpec,
+    amount_in: int,
+    zero_for_one: bool,
+    *,
+    current_epoch: Optional[int] = None,
+    sqrt_price_limit_x64: Optional[int] = None,
+    max_ticks_crossed: Optional[int] = None,
+) -> ClmmMultiTickQuote:
+    """Exact Q64.64 multi-tick CLMM swap quote with zero-liquidity gap crossing & Token-2022 fees.
+
+    Zero floating-point drift (floor outputs, ceil swap fees, ceil Token-2022 transfer fees).
+    Crosses arbitrary zero-liquidity dead bands cleanly to the next initialized tick.
+    """
+    if not isinstance(pool, ClmmMultiTickPoolSpec):
+        raise TypeError("pool must be a ClmmMultiTickPoolSpec")
+    assert_not_drift(pool.pool_id, pool.venue, pool.program_id, context="quote_clmm_multi_tick_exact")
+    amt_in = _w29_require_int(amount_in, "amount_in", min_value=1)
+    if not isinstance(zero_for_one, bool):
+        raise TypeError("zero_for_one must be a bool")
+    zfo = zero_for_one
+
+    tick_cap = (
+        len(pool.ticks) + 1
+        if max_ticks_crossed is None
+        else _w29_require_int(max_ticks_crossed, "max_ticks_crossed", min_value=0)
+    )
+    if sqrt_price_limit_x64 is not None:
+        limit_x64 = _w29_require_int(
+            sqrt_price_limit_x64,
+            "sqrt_price_limit_x64",
+            min_value=MIN_SQRT_PRICE_X64,
+            max_value=MAX_SQRT_PRICE_X64,
+        )
+        if zfo and limit_x64 >= pool.sqrt_price_x64:
+            raise ValueError("for zero_for_one=True, sqrt_price_limit_x64 must be < pool.sqrt_price_x64")
+        if (not zfo) and limit_x64 <= pool.sqrt_price_x64:
+            raise ValueError("for zero_for_one=False, sqrt_price_limit_x64 must be > pool.sqrt_price_x64")
+    else:
+        limit_x64 = MIN_SQRT_PRICE_X64 if zfo else MAX_SQRT_PRICE_X64
+
+    in_tf_cfg = pool.transfer_fee_0 if zfo else pool.transfer_fee_1
+    out_tf_cfg = pool.transfer_fee_1 if zfo else pool.transfer_fee_0
+    token_in = pool.token0 if zfo else pool.token1
+    token_out = pool.token1 if zfo else pool.token0
+
+    in_tf_res = evaluate_token2022_transfer_fee(amt_in, in_tf_cfg, current_epoch)
+    eff_amt_in = int(in_tf_res["net_amount_raw"])
+    in_tf_fee = int(in_tf_res["fee_raw"])
+
+    cur_sqrt = pool.sqrt_price_x64
+    cur_liq = pool.liquidity
+    cur_tick = pool.tick_current
+    amount_remaining = eff_amt_in
+    total_out_gross = 0
+    total_fee_in = 0
+    crossed_indices: List[int] = []
+    gaps_crossed = 0
+
+    if zfo:
+        ordered_ticks = [
+            tk
+            for tk in sorted(pool.ticks, key=lambda x: x.tick_index, reverse=True)
+            if tk.tick_index <= cur_tick and tk.resolved_sqrt_price_x64 <= cur_sqrt
+        ]
+    else:
+        ordered_ticks = [
+            tk
+            for tk in sorted(pool.ticks, key=lambda x: x.tick_index)
+            if tk.tick_index > cur_tick and tk.resolved_sqrt_price_x64 > cur_sqrt
+        ]
+
+    tick_cursor = 0
+    while amount_remaining > 0 and cur_sqrt != limit_x64:
+        next_tick: Optional[ClmmTickNode] = None
+        if tick_cursor < len(ordered_ticks):
+            cand = ordered_ticks[tick_cursor]
+            cand_sqrt = cand.resolved_sqrt_price_x64
+            if (zfo and cand_sqrt >= limit_x64) or ((not zfo) and cand_sqrt <= limit_x64):
+                next_tick = cand
+                target_sqrt = cand_sqrt
+            else:
+                target_sqrt = limit_x64
+        else:
+            if cur_liq == 0:
+                break
+            target_sqrt = limit_x64
+
+        if cur_liq == 0:
+            # Zero-liquidity gap crossing: jump straight to next initialized tick without stalling
+            if next_tick is None or len(crossed_indices) >= tick_cap:
+                break
+            cur_sqrt = target_sqrt
+            cur_liq = cur_liq - next_tick.liquidity_net if zfo else cur_liq + next_tick.liquidity_net
+            if cur_liq < 0:
+                raise ValueError(
+                    f"CLMM_LIQUIDITY_UNDERFLOW ({cur_liq}) crossing zero-liq gap tick {next_tick.tick_index}"
+                )
+            cur_tick = next_tick.tick_index - 1 if zfo else next_tick.tick_index
+            crossed_indices.append(next_tick.tick_index)
+            gaps_crossed += 1
+            tick_cursor += 1
+            continue
+
+        rem_less_fee = (amount_remaining * (FEE_RATE_DENOM_PPM - pool.fee_ppm)) // FEE_RATE_DENOM_PPM
+        if zfo:
+            max_in_to_target = _clmm_amount0_delta_exact(target_sqrt, cur_sqrt, cur_liq, round_up=True)
+        else:
+            max_in_to_target = _clmm_amount1_delta_exact(cur_sqrt, target_sqrt, cur_liq, round_up=True)
+
+        reached_target = rem_less_fee >= max_in_to_target
+        if reached_target:
+            sqrt_next = target_sqrt
+            step_in = max_in_to_target
+            step_fee = (
+                _w29_ceil_div(step_in * pool.fee_ppm, FEE_RATE_DENOM_PPM - pool.fee_ppm)
+                if pool.fee_ppm > 0
+                else 0
+            )
+        else:
+            sqrt_next = _clmm_next_sqrt_exact(cur_sqrt, cur_liq, rem_less_fee, zfo)
+            if zfo and sqrt_next < target_sqrt:
+                sqrt_next = target_sqrt
+            elif (not zfo) and sqrt_next > target_sqrt:
+                sqrt_next = target_sqrt
+            step_in = rem_less_fee
+            step_fee = amount_remaining - rem_less_fee
+
+        if zfo:
+            step_out = _clmm_amount1_delta_exact(sqrt_next, cur_sqrt, cur_liq, round_up=False)
+        else:
+            step_out = _clmm_amount0_delta_exact(cur_sqrt, sqrt_next, cur_liq, round_up=False)
+
+        consumed = min(amount_remaining, step_in + step_fee)
+        amount_remaining -= consumed
+        total_fee_in += step_fee
+        total_out_gross += step_out
+        cur_sqrt = sqrt_next
+
+        if reached_target and next_tick is not None and cur_sqrt == next_tick.resolved_sqrt_price_x64:
+            if len(crossed_indices) >= tick_cap:
+                break
+            cur_liq = cur_liq - next_tick.liquidity_net if zfo else cur_liq + next_tick.liquidity_net
+            if cur_liq < 0:
+                raise ValueError(
+                    f"CLMM_LIQUIDITY_UNDERFLOW ({cur_liq}) crossing tick {next_tick.tick_index}"
+                )
+            cur_tick = next_tick.tick_index - 1 if zfo else next_tick.tick_index
+            crossed_indices.append(next_tick.tick_index)
+            tick_cursor += 1
+        elif not reached_target or next_tick is None:
+            break
+
+    out_tf_res = evaluate_token2022_transfer_fee(total_out_gross, out_tf_cfg, current_epoch)
+    net_out = int(out_tf_res["net_amount_raw"])
+    out_tf_fee = int(out_tf_res["fee_raw"])
+    amt_used = eff_amt_in - amount_remaining
+    eff_px_str = _w29_format_decimal(net_out, amt_used, places=12) if amt_used > 0 else "0"
+
+    return ClmmMultiTickQuote(
+        pool_id=pool.pool_id,
+        venue=pool.venue,
+        token_in=token_in,
+        token_out=token_out,
+        zero_for_one=zfo,
+        amount_in=amt_in,
+        amount_in_after_transfer_fee=eff_amt_in,
+        amount_in_used=amt_used,
+        amount_in_unfilled=amount_remaining,
+        gross_amount_out=total_out_gross,
+        amount_out=net_out,
+        fee_paid_in=total_fee_in,
+        input_transfer_fee=in_tf_fee,
+        output_transfer_fee=out_tf_fee,
+        start_sqrt_price_x64=pool.sqrt_price_x64,
+        end_sqrt_price_x64=cur_sqrt,
+        start_liquidity=pool.liquidity,
+        end_liquidity=cur_liq,
+        ticks_crossed=len(crossed_indices),
+        crossed_tick_indices=tuple(crossed_indices),
+        zero_liquidity_gaps_crossed=gaps_crossed,
+        exhausted_liquidity=(amount_remaining > 0),
+        effective_price_dec_str=eff_px_str,
+    )
+
+
+def compute_lvr_fee_tier_breakeven(
+    *,
+    spot_price: Any,
+    pa: Any,
+    pb: Any,
+    fee_tier: Any,
+    ann_vol: Any,
+    daily_volume_usd: Any,
+    active_tvl_usd: Any,
+    pool_avg_concentration: Any = "1",
+    token2022_transfer_fee_bps: int = 0,
+) -> Dict[str, Any]:
+    """Exact 18-decimal fixed-point LVR vs fee-tier breakeven evaluator (Milionis et al. 2022).
+
+    Inside (pa, pb):
+      - Concentration multiplier: M = 2*sqrt(P) / (2*sqrt(P) - sqrt(Pa) - P/sqrt(Pb))
+      - Instantaneous LVR APR:    LVR_APR = (sigma^2 / 8) * M
+      - Active LP Fee APR:        Fee_APR = 365 * (daily_volume / active_tvl) * f * (M / M_pool)
+      - Breakeven fee tier:       f*      = (sigma^2 * M_pool) / (8 * 365 * (daily_volume / active_tvl))
+      - Breakeven ann vol:        sigma*  = sqrt(8 * 365 * (daily_volume / active_tvl) * f / M_pool)
+      - Breakeven daily turnover: (Vol/TVL)* = (sigma^2 * M_pool) / (8 * 365 * f)
+    """
+    p_n, p_d = _w29_parse_rational(spot_price, "spot_price", strictly_positive=True)
+    pa_n, pa_d = _w29_parse_rational(pa, "pa", strictly_positive=True)
+    pb_n, pb_d = _w29_parse_rational(pb, "pb", strictly_positive=True)
+    if pb_n * pa_d <= pa_n * pb_d:
+        raise ValueError("pb must be strictly greater than pa")
+    f_n, f_d = _w29_parse_rational(fee_tier, "fee_tier", non_negative=True)
+    if f_n >= f_d:
+        raise ValueError("fee_tier must be in [0, 1)")
+    vol_n, vol_d = _w29_parse_rational(ann_vol, "ann_vol", non_negative=True)
+    dv_n, dv_d = _w29_parse_rational(daily_volume_usd, "daily_volume_usd", non_negative=True)
+    tvl_n, tvl_d = _w29_parse_rational(active_tvl_usd, "active_tvl_usd", strictly_positive=True)
+    mc_n, mc_d = _w29_parse_rational(pool_avg_concentration, "pool_avg_concentration", strictly_positive=True)
+    if mc_n < mc_d:
+        raise ValueError("pool_avg_concentration must be >= 1")
+    t22_bps = _w29_require_int(token2022_transfer_fee_bps, "token2022_transfer_fee_bps", min_value=0, max_value=BPS_DENOM_INT)
+
+    in_range = (pa_n * p_d < p_n * pa_d) and (p_n * pb_d < pb_n * p_d)
+    # Exact 18-decimal scaled integers
+    s_p = math.isqrt((p_n * _DEC_SCALE * _DEC_SCALE) // p_d)
+    s_pa = math.isqrt((pa_n * _DEC_SCALE * _DEC_SCALE) // pa_d)
+    s_pb = math.isqrt((pb_n * _DEC_SCALE * _DEC_SCALE) // pb_d)
+
+    if in_range:
+        # unit_val = 2*sqrt(P) - sqrt(Pa) - P / sqrt(Pb)  (all scaled by _DEC_SCALE)
+        p_over_sb = (p_n * _DEC_SCALE * _DEC_SCALE) // (p_d * s_pb)
+        unit_val = 2 * s_p - s_pa - p_over_sb
+        if unit_val <= 0:
+            raise ValueError("degenerate CLMM range concentration denominator")
+        conc_scaled = (2 * s_p * _DEC_SCALE) // unit_val
+    else:
+        conc_scaled = 0
+
+    # LVR_APR = (sigma^2 / 8) * M
+    lvr_num = vol_n * vol_n * conc_scaled
+    lvr_den = 8 * vol_d * vol_d * _DEC_SCALE
+
+    # Daily turnover = daily_volume / active_tvl
+    turn_num = dv_n * tvl_d
+    turn_den = dv_d * tvl_n
+
+    # Fee_APR = 365 * turnover * fee_tier * (M / pool_avg_concentration)
+    fee_num = 365 * turn_num * f_n * conc_scaled * mc_d
+    fee_den = turn_den * f_d * _DEC_SCALE * mc_n
+
+    net_num = fee_num * lvr_den - lvr_num * fee_den
+    net_den = fee_den * lvr_den
+
+    # Breakeven metrics (scale-invariant in M while in_range)
+    if turn_num > 0:
+        be_fee_num = vol_n * vol_n * mc_n * turn_den
+        be_fee_den = 8 * 365 * vol_d * vol_d * mc_d * turn_num
+        be_fee_bp_str = _w29_format_decimal(be_fee_num * BPS_DENOM_INT, be_fee_den, places=6)
+        be_fee_tier_str = _w29_format_decimal(be_fee_num, be_fee_den, places=10)
+    else:
+        be_fee_bp_str = None
+        be_fee_tier_str = None
+
+    # Breakeven ann_vol = sqrt(8 * 365 * turnover * fee_tier / pool_avg_concentration)
+    be_vol_sq_num = 8 * 365 * turn_num * f_n * mc_d
+    be_vol_sq_den = turn_den * f_d * mc_n
+    be_vol_scaled = math.isqrt((be_vol_sq_num * _DEC_SCALE * _DEC_SCALE) // be_vol_sq_den)
+    be_vol_str = _w29_format_decimal(be_vol_scaled, _DEC_SCALE, places=8)
+
+    if f_n > 0:
+        be_turn_num = vol_n * vol_n * mc_n * f_d
+        be_turn_den = 8 * 365 * vol_d * vol_d * mc_d * f_n
+        be_turn_str = _w29_format_decimal(be_turn_num, be_turn_den, places=8)
+    else:
+        be_turn_str = None
+
+    # Effective swap fee friction including Token-2022 transfer fee (2 legs)
+    total_trader_friction_bp_num = f_n * BPS_DENOM_INT + 2 * t22_bps * f_d
+    total_trader_friction_bp_str = _w29_format_decimal(total_trader_friction_bp_num, f_d, places=4)
+
+    fee_beats_lvr = bool(in_range and (net_num > 0))
+    lvr_apr_str = _w29_format_decimal(lvr_num, lvr_den, places=8)
+    fee_apr_str = _w29_format_decimal(fee_num, fee_den, places=8)
+    net_apr_str = _w29_format_decimal(net_num, net_den, places=8)
+
+    return {
+        "in_range": bool(in_range),
+        "concentration_multiplier_dec_str": _w29_format_decimal(conc_scaled, _DEC_SCALE, places=8),
+        "lvr_apr_dec_str": lvr_apr_str,
+        "fee_apr_dec_str": fee_apr_str,
+        "net_fee_minus_lvr_apr_dec_str": net_apr_str,
+        "lvr_apr": float(lvr_num / lvr_den),
+        "fee_apr": float(fee_num / fee_den),
+        "net_fee_minus_lvr_apr": float(net_num / net_den),
+        "breakeven_fee_tier_dec_str": be_fee_tier_str,
+        "breakeven_fee_tier_bp_dec_str": be_fee_bp_str,
+        "breakeven_ann_vol_dec_str": be_vol_str,
+        "breakeven_daily_turnover_dec_str": be_turn_str,
+        "token2022_transfer_fee_bps": int(t22_bps),
+        "total_trader_friction_bp_dec_str": total_trader_friction_bp_str,
+        "fee_beats_lvr": fee_beats_lvr,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
