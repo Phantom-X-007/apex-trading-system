@@ -477,6 +477,135 @@ def counterparty_credit_digest_series(
     return digests
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-A Opt-In Hooks: Drift Hard-Block & Unified Risk Mesh Credit Screen
+# ---------------------------------------------------------------------------
+
+DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_DRIFT_VENUE_RE = re.compile(r"(?<![a-z0-9])drift(?:[_-]?(?:v[0-9]+|perp|protocol|dex|solana))?(?![a-z0-9])", re.IGNORECASE)
+_MESH_TO_CREDIT_DEFCON = {
+    "DEFCON_5_NOMINAL": DEFCON_5_CALM,
+    "DEFCON_4_GUARDED": DEFCON_4_GUARDED,
+    "DEFCON_3_ELEVATED": DEFCON_3_ELEVATED,
+    "DEFCON_2_SEVERE": DEFCON_2_SEVERE,
+    "DEFCON_1_LOCKDOWN": DEFCON_1_EMERGENCY,
+    DEFCON_5_CALM: DEFCON_5_CALM,
+    DEFCON_4_GUARDED: DEFCON_4_GUARDED,
+    DEFCON_3_ELEVATED: DEFCON_3_ELEVATED,
+    DEFCON_2_SEVERE: DEFCON_2_SEVERE,
+    DEFCON_1_EMERGENCY: DEFCON_1_EMERGENCY,
+}
+
+
+def is_drift_venue(value: object) -> bool:
+    """Return True if a venue/protocol/program identifier matches Drift (hard-blocked)."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    if DRIFT_PROGRAM_ID in text:
+        return True
+    return bool(_DRIFT_VENUE_RE.search(text))
+
+
+def screen_counterparty_credit_for_mesh(
+    counterparties: Iterable[TelemetryInput],
+    *,
+    now_ms: int,
+    total_fund_nav_usd: Numeric,
+    max_single_venue_nav_pct: Numeric = 25,
+    defcon: str = DEFCON_5_CALM,
+    contagion_uplift_pct: Numeric = 25,
+    max_age_ms: int = DEFAULT_MAX_AGE_MS,
+    withdrawal_latency_quarantine_min: Numeric = 120,
+    enforce_drift_hard_block: bool = True,
+) -> dict:
+    """Opt-in Wave 30-A hook: assess counterparty credit with Drift hard-block and quarantine set.
+
+    Never alters existing `build_counterparty_credit_snapshot` behavior; strictly dry-run and
+    viewer-safe, while unconditionally keeping `reduce_only` / evacuation permitted.
+    """
+    if not isinstance(defcon, str) or defcon not in _MESH_TO_CREDIT_DEFCON:
+        raise ValueError("unknown DEFCON level")
+    credit_defcon = _MESH_TO_CREDIT_DEFCON[defcon]
+    if type(enforce_drift_hard_block) is not bool:
+        raise ValueError("enforce_drift_hard_block must be a boolean")
+
+    with localcontext(_CTX):
+        latency_cut = _number(withdrawal_latency_quarantine_min, "withdrawal_latency_quarantine_min")
+        rows = _assess_portfolio(counterparties, now_ms, max_age_ms)
+        nav = _fund_nav(total_fund_nav_usd)
+        drift_venues: list[str] = []
+        quarantined: dict[str, list[str]] = {}
+
+        for row in rows:
+            reasons = list(row["reasons"])
+            is_drift = enforce_drift_hard_block and is_drift_venue(row["venue"])
+            if is_drift:
+                drift_venues.append(row["venue"])
+                if "DRIFT_HARD_BLOCKED" not in reasons:
+                    reasons.append("DRIFT_HARD_BLOCKED")
+                row["credit_score"] = _ZERO
+                row["credit_rating"] = "DEFAULT_WATCH"
+                row["pd_bps"] = D(7500)
+                row["rating_cap_pct"] = _ZERO
+                row["expected_credit_loss_usd"] = row["nav_exposure_usd"] * (row["pd_bps"] / 10000) * (row["lgd_pct"] / 100)
+                row["reasons"] = reasons
+            row["drift_hard_blocked"] = is_drift
+
+            v_q_reasons: list[str] = []
+            if is_drift:
+                v_q_reasons.append("DRIFT_HARD_BLOCKED")
+            if row["withdrawals_halted"]:
+                v_q_reasons.append("WITHDRAWALS_HALTED")
+            if row["por_coverage_ratio"] < 1:
+                v_q_reasons.append("POR_UNDERCOVERED")
+            if row["outflow_24h_pct"] >= 25:
+                v_q_reasons.append("OUTFLOW_24H_CRITICAL")
+            if row["telemetry_age_ms"] > max_age_ms:
+                v_q_reasons.append("STALE_TELEMETRY")
+            if row["withdrawal_latency_min"] >= latency_cut:
+                v_q_reasons.append("WITHDRAWAL_LATENCY_CRITICAL")
+            if row["credit_rating"] in {"CCC", "DEFAULT_WATCH"}:
+                v_q_reasons.append(f"CREDIT_RATING_{row['credit_rating']}")
+            if v_q_reasons:
+                quarantined[row["venue"]] = sorted(set(v_q_reasons))
+
+        plan = _rebalance(rows, nav, max_single_venue_nav_pct, credit_defcon)
+        for action in plan["actions"]:
+            if action["venue"] in drift_venues:
+                action["exposure_cap_usd"] = _ZERO
+                action["new_deposit_cap_usd"] = _ZERO
+                if action["current_exposure_usd"] > _ZERO:
+                    action["action"] = "EVACUATE_IMMEDIATELY"
+                else:
+                    action["action"] = "BLOCKED_DRIFT_ZERO_CAP"
+        stress = _contagion(rows, nav, contagion_uplift_pct)
+
+        return {
+            "pillar": "counterparty_credit",
+            "source_schema": SCHEMA,
+            "now_ms": now_ms,
+            "max_age_ms": max_age_ms,
+            "defcon": defcon,
+            "total_fund_nav_usd": nav,
+            "total_exposure_usd": sum((row["nav_exposure_usd"] for row in rows), _ZERO),
+            "total_expected_credit_loss_usd": sum((row["expected_credit_loss_usd"] for row in rows), _ZERO),
+            "counterparties": rows,
+            "rebalance_plan": plan,
+            "contagion_stress": stress,
+            "quarantined_venues": sorted(quarantined),
+            "venue_quarantine_reasons": quarantined,
+            "drift_hard_blocked_venues": sorted(drift_venues),
+            "drift_executable_allowed": False,
+            "reduce_only_always_allowed": True,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "three_plane_isolated": THREE_PLANE_ISOLATED,
+        }
+
+
 def _write_snapshot(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None

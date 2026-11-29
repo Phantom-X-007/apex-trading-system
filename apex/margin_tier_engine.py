@@ -64,6 +64,7 @@ __all__ = [
     "maintenance_requirement_usd", "initial_requirement_usd", "liquidation_cost_usd",
     "simulate_cascade_bad_debt", "compute_collateral_haircuts", "build_margin_tier_snapshot",
     "verify_margin_tier_snapshot", "margin_tier_digest_series", "mask_addresses", "main",
+    "assess_tier_cliff_proximity", "apply_mesh_leverage_haircut", "extract_margin_tier_mesh_signal",
 ]
 
 _CTX = Context(prec=60, traps=[InvalidOperation, DivisionByZero, Overflow])
@@ -949,6 +950,256 @@ def margin_tier_digest_series(bars: Sequence, risk_config=None, *,
             sigma_state, jump_state, watermark = sigma_ewma, jump, p.ts
             digests.append(int(sha256(_canonical(_jsonable(calibration))).hexdigest(), 16))
         return digests
+
+
+# --------------------------------------------------------------------------- Wave 30-A mesh hooks
+
+
+_MESH_DEFCON_HAIRCUT = {
+    "DEFCON_5_NOMINAL": Decimal("1"),
+    "DEFCON_4_GUARDED": Decimal("0.85"),
+    "DEFCON_3_ELEVATED": Decimal("0.65"),
+    "DEFCON_2_SEVERE": Decimal("0.40"),
+    "DEFCON_1_LOCKDOWN": Decimal("0"),
+}
+
+
+def assess_tier_cliff_proximity(
+    calibration: MarginCalibration,
+    position_notional_usd,
+    *,
+    effective_leverage=None,
+    margin_buffer_pct=None,
+    mesh_defcon: str = "DEFCON_5_NOMINAL",
+) -> dict:
+    """Opt-in Wave 30-A hook: quantify tier-cliff liquidation proximity and leverage haircut."""
+    if not isinstance(calibration, MarginCalibration):
+        raise ValueError("calibration must be a MarginCalibration instance")
+    if not isinstance(mesh_defcon, str) or mesh_defcon not in _MESH_DEFCON_HAIRCUT:
+        raise ValueError(f"unknown mesh_defcon: {mesh_defcon!r}")
+    with localcontext(_CTX):
+        notional = _decimal(position_notional_usd, "position_notional_usd")
+        if notional < _ZERO:
+            raise ValueError("position_notional_usd must be non-negative")
+        eff_lev = None if effective_leverage is None else _bounded(
+            effective_leverage, "effective_leverage", _ZERO, Decimal(200),
+        )
+        buf_pct = None if margin_buffer_pct is None else _bounded(
+            margin_buffer_pct, "margin_buffer_pct", Decimal(-100), Decimal(1000),
+        )
+        max_pos = calibration.max_single_position_usd
+        breached_max_pos = notional > max_pos
+        active_tier = calibration.tiers[-1]
+        next_tier = None
+        if notional > _ZERO and not breached_max_pos:
+            for idx, tier in enumerate(calibration.tiers):
+                if notional <= tier.notional_cap_usd:
+                    active_tier = tier
+                    if idx + 1 < len(calibration.tiers):
+                        next_tier = calibration.tiers[idx + 1]
+                    break
+        elif notional == _ZERO:
+            active_tier = calibration.tiers[0]
+            next_tier = calibration.tiers[1] if len(calibration.tiers) > 1 else None
+
+        if notional == _ZERO:
+            dist_cliff = Decimal(100)
+            dist_max = Decimal(100)
+            mm_usd = _ZERO
+            im_usd = _ZERO
+        elif breached_max_pos:
+            dist_cliff = _ZERO
+            dist_max = _ZERO
+            mm_usd = notional * active_tier.maintenance_margin_rate - active_tier.maintenance_deduction_usd
+            im_usd = notional * active_tier.initial_margin_rate - active_tier.initial_deduction_usd
+        else:
+            dist_cliff = max(_ZERO, (active_tier.notional_cap_usd - notional) / active_tier.notional_cap_usd * Decimal(100))
+            dist_max = max(_ZERO, (max_pos - notional) / max_pos * Decimal(100))
+            mm_usd = notional * active_tier.maintenance_margin_rate - active_tier.maintenance_deduction_usd
+            im_usd = notional * active_tier.initial_margin_rate - active_tier.initial_deduction_usd
+
+        mmr_step = (next_tier.maintenance_margin_rate - active_tier.maintenance_margin_rate) if next_tier else _ZERO
+        lev_util_pct = (
+            _ZERO if eff_lev is None else (eff_lev / Decimal(active_tier.max_leverage) * Decimal(100))
+        )
+
+        reasons: list[str] = []
+        severity = "NOMINAL"
+        haircut = _ONE
+
+        if breached_max_pos:
+            reasons.append("EXCEEDS_MAX_SINGLE_POSITION")
+            severity = "CRITICAL"
+            haircut = min(haircut, Decimal("0.20"))
+        if buf_pct is not None:
+            if buf_pct <= Decimal(5):
+                reasons.append("MARGIN_BUFFER_CRITICAL")
+                severity = "CRITICAL"
+                haircut = min(haircut, Decimal("0.20"))
+            elif buf_pct <= Decimal(15):
+                reasons.append("MARGIN_BUFFER_SEVERE")
+                if severity != "CRITICAL":
+                    severity = "HIGH"
+                haircut = min(haircut, Decimal("0.45"))
+            elif buf_pct <= Decimal(30):
+                reasons.append("MARGIN_BUFFER_ELEVATED")
+                if severity == "NOMINAL":
+                    severity = "ELEVATED"
+                haircut = min(haircut, Decimal("0.75"))
+        if dist_cliff <= Decimal(3):
+            reasons.append("TIER_CLIFF_IMMINENT")
+            severity = "CRITICAL"
+            haircut = min(haircut, Decimal("0.25"))
+        elif dist_cliff <= Decimal(10):
+            reasons.append("TIER_CLIFF_PROXIMITY_HIGH")
+            if severity != "CRITICAL":
+                severity = "HIGH"
+            haircut = min(haircut, Decimal("0.50"))
+        elif dist_cliff <= Decimal(25):
+            reasons.append("TIER_CLIFF_PROXIMITY_ELEVATED")
+            if severity == "NOMINAL":
+                severity = "ELEVATED"
+            haircut = min(haircut, Decimal("0.75"))
+        if eff_lev is not None and lev_util_pct >= Decimal(100):
+            reasons.append("TIER_MAX_LEVERAGE_EXCEEDED")
+            severity = "CRITICAL"
+            haircut = min(haircut, Decimal("0.25"))
+        elif eff_lev is not None and lev_util_pct >= Decimal(85):
+            reasons.append("TIER_LEVERAGE_NEAR_CAP")
+            if severity != "CRITICAL":
+                severity = "HIGH"
+            haircut = min(haircut, Decimal("0.55"))
+
+        defcon_mult = _MESH_DEFCON_HAIRCUT[mesh_defcon]
+        effective_haircut = min(haircut, defcon_mult)
+        return {
+            "symbol": mask_addresses(calibration.symbol),
+            "timestamp_ms": calibration.timestamp_ms,
+            "position_notional_usd": notional,
+            "active_tier_index": active_tier.tier_index,
+            "active_tier_cap_usd": active_tier.notional_cap_usd,
+            "active_tier_max_leverage": active_tier.max_leverage,
+            "active_tier_mmr": active_tier.maintenance_margin_rate,
+            "next_tier_mmr": None if next_tier is None else next_tier.maintenance_margin_rate,
+            "mmr_cliff_step": mmr_step,
+            "maintenance_requirement_usd": _ceil(mm_usd, _CENT),
+            "initial_requirement_usd": _ceil(im_usd, _CENT),
+            "tier_cliff_distance_pct": _floor(dist_cliff, _CENT),
+            "max_position_distance_pct": _floor(dist_max, _CENT),
+            "margin_buffer_pct": buf_pct,
+            "leverage_utilization_pct": _ceil(lev_util_pct, _CENT),
+            "breached_max_single_position": breached_max_pos,
+            "cliff_severity": severity,
+            "recommended_leverage_haircut": _floor(effective_haircut, Decimal("0.0001")),
+            "reasons": reasons,
+            "reduce_only_always_allowed": True,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "three_plane_isolated": THREE_PLANE_ISOLATED,
+        }
+
+
+def apply_mesh_leverage_haircut(
+    calibration: MarginCalibration,
+    *,
+    leverage_haircut_multiplier=Decimal(1),
+    gross_cap_multiplier=Decimal(1),
+) -> MarginCalibration:
+    """Opt-in Wave 30-A hook: conservatively scale tier max leverage & OI caps under mesh stress."""
+    if not isinstance(calibration, MarginCalibration):
+        raise ValueError("calibration must be a MarginCalibration instance")
+    with localcontext(_CTX):
+        lev_mult = _bounded(leverage_haircut_multiplier, "leverage_haircut_multiplier", _ZERO, _ONE)
+        cap_mult = _bounded(gross_cap_multiplier, "gross_cap_multiplier", _ZERO, _ONE)
+        eff_lev_mult = min(lev_mult, cap_mult) if cap_mult > _ZERO else _ZERO
+        adjusted_tiers: list[MarginTier] = []
+        imr_prev = _ZERO
+        ided = _ZERO
+        floor_usd = _ZERO
+        for tier in calibration.tiers:
+            new_lev = max(1, int((Decimal(tier.max_leverage) * eff_lev_mult).to_integral_value(rounding=ROUND_FLOOR)))
+            new_imr = max(_ceil(_ONE / Decimal(new_lev), _IMR_STEP), tier.initial_margin_rate, imr_prev)
+            if adjusted_tiers:
+                ided += floor_usd * (new_imr - imr_prev)
+            adjusted_tiers.append(replace(
+                tier,
+                max_leverage=new_lev,
+                initial_margin_rate=new_imr,
+                initial_deduction_usd=ided,
+            ))
+            floor_usd = tier.notional_cap_usd
+            imr_prev = new_imr
+        return replace(
+            calibration,
+            max_single_position_usd=_floor(calibration.max_single_position_usd * cap_mult, _USD),
+            recommended_oi_cap_usd=_floor(calibration.recommended_oi_cap_usd * cap_mult, _USD),
+            tiers=tuple(adjusted_tiers),
+        )
+
+
+def extract_margin_tier_mesh_signal(
+    snapshot: Mapping,
+    *,
+    venue: str = "hyperliquid",
+    position_notional_usd=None,
+    margin_buffer_pct=None,
+) -> dict:
+    """Opt-in Wave 30-A hook: verify and extract a Pillar 3 margin-tier signal from a snapshot."""
+    if not verify_margin_tier_snapshot(snapshot):
+        raise ValueError("margin tier snapshot failed canonical verification")
+    _refuse_pii(snapshot)
+    with localcontext(_CTX):
+        summary = snapshot["summary"]
+        tiers = snapshot["margin_tiers"]["tiers"]
+        now = _now(snapshot["now_ms"])
+        max_pos = _positive(summary["max_single_position_usd"], "max_single_position_usd")
+        oi_util = _decimal(summary["oi_utilization"], "oi_utilization")
+        grade = str(summary["worst_survival_grade"])
+        if grade not in SURVIVAL_GRADES:
+            raise ValueError("invalid worst_survival_grade")
+        scenarios = snapshot["cascade_stress"]["scenarios"]
+        adl_triggered = any(bool(s.get("adl_triggered")) for s in scenarios)
+        haircuts = snapshot["collateral_haircuts"]
+        zero_weight = sum(1 for h in haircuts if _decimal(h["collateral_weight"], "collateral_weight") == _ZERO)
+        depeg_watch = sum(1 for h in haircuts if h.get("status") == "DEPEG_WATCH")
+
+        dist_cliff = Decimal(100)
+        pos_usd = _ZERO if position_notional_usd is None else _decimal(position_notional_usd, "position_notional_usd")
+        if pos_usd < _ZERO:
+            raise ValueError("position_notional_usd must be non-negative")
+        if pos_usd > _ZERO:
+            if pos_usd > max_pos:
+                dist_cliff = _ZERO
+            else:
+                for t in tiers:
+                    cap = _positive(t["notional_cap_usd"], "notional_cap_usd")
+                    if pos_usd <= cap:
+                        dist_cliff = max(_ZERO, (cap - pos_usd) / cap * Decimal(100))
+                        break
+        buf = None if margin_buffer_pct is None else _bounded(
+            margin_buffer_pct, "margin_buffer_pct", Decimal(-100), Decimal(1000),
+        )
+        return {
+            "pillar": "margin_tier",
+            "source_schema": SCHEMA,
+            "timestamp_ms": now,
+            "profile_timestamp_ms": _integer(summary["profile_timestamp_ms"], "profile_timestamp_ms", 0, _MAX_EPOCH_MS),
+            "symbol": mask_addresses(str(summary["symbol"])),
+            "venue": _identifier(venue, "venue").lower(),
+            "position_notional_usd": pos_usd,
+            "max_single_position_usd": max_pos,
+            "tier_cliff_distance_pct": _floor(dist_cliff, _CENT),
+            "margin_buffer_pct": buf,
+            "oi_utilization": oi_util,
+            "worst_survival_grade": grade,
+            "adl_triggered": adl_triggered,
+            "zero_weight_collateral_count": zero_weight,
+            "collateral_depeg_watch_count": depeg_watch,
+            "risk_warnings": list(snapshot.get("risk_warnings", ())),
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "three_plane_isolated": THREE_PLANE_ISOLATED,
+        }
 
 
 # --------------------------------------------------------------------------- CLI

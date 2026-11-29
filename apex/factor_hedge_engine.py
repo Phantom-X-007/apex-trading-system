@@ -704,6 +704,138 @@ def factor_hedge_digest_series(
     return result
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-A Opt-In Hooks: Quarantine-Aware Hedge Routing & Mesh Signal Export
+# ---------------------------------------------------------------------------
+
+_DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_DRIFT_TOKEN_RE = re.compile(r"(?<![a-z0-9])drift(?:[_-]?(?:v[0-9]+|perp|protocol|dex|solana))?(?![a-z0-9])", re.IGNORECASE)
+_MESH_DEFCON_MAP = {
+    "DEFCON_5_NOMINAL": DEFCON_5_CALM,
+    "DEFCON_4_GUARDED": DEFCON_4_GUARDED,
+    "DEFCON_3_ELEVATED": DEFCON_3_ELEVATED,
+    "DEFCON_2_SEVERE": DEFCON_2_SEVERE,
+    "DEFCON_1_LOCKDOWN": DEFCON_1_EMERGENCY,
+    DEFCON_5_CALM: DEFCON_5_CALM,
+    DEFCON_4_GUARDED: DEFCON_4_GUARDED,
+    DEFCON_3_ELEVATED: DEFCON_3_ELEVATED,
+    DEFCON_2_SEVERE: DEFCON_2_SEVERE,
+    DEFCON_1_EMERGENCY: DEFCON_1_EMERGENCY,
+}
+
+
+def _is_quarantined_or_drift_venue(venue: str, quarantined: frozenset[str]) -> bool:
+    norm = venue.strip().lower()
+    if norm in quarantined:
+        return True
+    if _DRIFT_PROGRAM_ID in venue or _DRIFT_TOKEN_RE.search(venue):
+        return True
+    return False
+
+
+def solve_mesh_aware_hedge_basket(
+    model: FactorModel,
+    positions: Iterable[PositionExposure | Mapping],
+    hedge_instruments: Iterable[HedgeInstrument | Mapping],
+    *,
+    now_ms: int,
+    max_abs_factor_beta: Decimal = _DEFAULT_BETA_LIMIT,
+    defcon_level: str = DEFCON_5_CALM,
+    quarantined_venues: Iterable[str] = (),
+    max_bar_age_ms: int = _DEFAULT_MAX_AGE_MS,
+) -> dict:
+    """Opt-in Wave 30-A hook: solve dry-run hedge basket excluding quarantined & Drift venues."""
+    _check_model(model, now_ms, max_bar_age_ms)
+    if not isinstance(defcon_level, str) or defcon_level not in _MESH_DEFCON_MAP:
+        raise ValueError("unknown defcon_level")
+    mapped_defcon = _MESH_DEFCON_MAP[defcon_level]
+    q_set: set[str] = set()
+    for venue in quarantined_venues:
+        lbl = _label(venue)
+        _check_key(lbl)
+        q_set.add(lbl.lower())
+    quarantined_frozen = frozenset(q_set)
+
+    eligible_raw = []
+    excluded_venues: set[str] = set()
+    eligible_venues: set[str] = set()
+    for inst in hedge_instruments:
+        row = _record(inst, HedgeInstrument)
+        v_label = _label(row["venue"])
+        if _is_quarantined_or_drift_venue(v_label, quarantined_frozen):
+            excluded_venues.add(v_label.lower())
+            continue
+        eligible_venues.add(v_label.lower())
+        eligible_raw.append(row)
+
+    with localcontext(_CONTEXT):
+        beta = _nonnegative(max_abs_factor_beta, "max_abs_factor_beta")
+        risk = _decompose(model, positions, beta, _DEFAULT_SHARE_LIMIT)
+        basket = _solve(model, risk, eligible_raw, beta, mapped_defcon)
+        unhedged_breaches = {
+            factor: val
+            for factor, val in basket["post_hedge_factor_betas"].items()
+            if abs(val) > beta
+        }
+        return {
+            **basket,
+            "mesh_defcon": defcon_level,
+            "excluded_quarantined_venues": sorted(excluded_venues),
+            "eligible_hedge_venues": sorted(eligible_venues),
+            "quarantine_blocked_all_hedges": bool(excluded_venues) and not eligible_raw,
+            "unhedged_beta_breaches": unhedged_breaches,
+            "gross_reduction_fallback_required": bool(unhedged_breaches) and (not eligible_raw or not basket["factor_bounds_met"]),
+            "reduce_only_always_allowed": True,
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "three_plane_isolated": THREE_PLANE_ISOLATED,
+        }
+
+
+def extract_factor_hedge_mesh_signal(
+    snapshot: Mapping,
+    *,
+    quarantined_venues: Iterable[str] = (),
+) -> dict:
+    """Opt-in Wave 30-A hook: verify and extract a Pillar 4 factor-hedge signal from a snapshot."""
+    if not verify_factor_hedge_snapshot(snapshot):
+        raise ValueError("factor hedge snapshot failed canonical verification")
+    q_set = frozenset(_label(v).lower() for v in quarantined_venues)
+    with localcontext(_CONTEXT):
+        exposures = {k: _decimal(v, f"factor_exposures[{k}]") for k, v in snapshot["factor_exposures"].items()}
+        basket = snapshot["hedge_basket"]
+        post_betas = {k: _decimal(v, f"post_hedge_factor_betas[{k}]") for k, v in basket["post_hedge_factor_betas"].items()}
+        gross = _nonnegative(snapshot["summary"]["gross_notional_usd"], "gross_notional_usd")
+        var_share = _nonnegative(snapshot["variance_decomposition"]["factor_variance_share_pct"], "factor_variance_share_pct")
+        trades = basket["hedge_trades"]
+        kept_trades = []
+        excluded_venues: set[str] = set()
+        for trade in trades:
+            v = str(trade["venue"])
+            if _is_quarantined_or_drift_venue(v, q_set):
+                excluded_venues.add(v.lower())
+            else:
+                kept_trades.append(dict(trade))
+        return {
+            "pillar": "factor_hedge",
+            "source_schema": SCHEMA,
+            "timestamp_ms": int(snapshot["now_ms"]),
+            "model_as_of_ms": int(snapshot["summary"]["model_as_of_ms"]),
+            "gross_notional_usd": gross,
+            "factor_exposures": exposures,
+            "post_hedge_factor_betas": post_betas,
+            "factor_variance_share_pct": var_share,
+            "factor_bounds_met": bool(basket["factor_bounds_met"]) and not excluded_venues,
+            "mandate_breaches": list(snapshot["mandate_breaches"]),
+            "proposed_hedge_trades": kept_trades,
+            "excluded_quarantined_venues": sorted(excluded_venues),
+            "risk_warnings": list(snapshot["risk_warnings"]),
+            "paper_shadow_only": PAPER_SHADOW_ONLY,
+            "live_order_capable": LIVE_ORDER_CAPABLE,
+            "three_plane_isolated": THREE_PLANE_ISOLATED,
+        }
+
+
 def _offline_sample() -> dict:
     epoch = 1_767_355_200_000
     assets = []

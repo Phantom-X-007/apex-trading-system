@@ -593,6 +593,142 @@ def venue_sla_digest_series(
     return digests
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-A Opt-In Hooks: Quarantine-Conditioned Failover & Mesh Signal Export
+# ---------------------------------------------------------------------------
+
+_DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_DRIFT_VENUE_RE = re.compile(r"(?<![a-z0-9])drift(?:[_-]?(?:v[0-9]+|perp|protocol|dex|solana))?(?![a-z0-9])", re.IGNORECASE)
+_VALID_MESH_DEFCON = frozenset({
+    "DEFCON_5_NOMINAL",
+    "DEFCON_4_GUARDED",
+    "DEFCON_3_ELEVATED",
+    "DEFCON_2_SEVERE",
+    "DEFCON_1_LOCKDOWN",
+})
+
+
+def _is_drift_venue_label(venue: str) -> bool:
+    return _DRIFT_PROGRAM_ID in venue or bool(_DRIFT_VENUE_RE.search(venue))
+
+
+def compute_mesh_conditioned_failover_plan(
+    venue_slas: Mapping[str, VenueSLA],
+    *,
+    now_ms: int,
+    prior_venue_states: Mapping[str, PriorVenueState | Mapping] | None = None,
+    config: VenueSLAConfig = VenueSLAConfig(),
+    quarantined_venues: Iterable[str] = (),
+    mesh_defcon: str | None = None,
+) -> FailoverPlan:
+    """Opt-in Wave 30-A hook: apply cross-pillar venue quarantines & DEFCON lockdown to SLA failover.
+
+    Quarantined and Drift venues are forced to CIRCUIT_OPEN for new risk while ALWAYS preserving
+    `reduce_only_allowed=True`. Remaining healthy venues receive exact re-normalized weights.
+    """
+    if mesh_defcon is not None and (not isinstance(mesh_defcon, str) or mesh_defcon not in _VALID_MESH_DEFCON):
+        raise ValueError(f"unknown mesh_defcon: {mesh_defcon!r}")
+    q_norm = frozenset(_venue_label(v).lower() for v in quarantined_venues)
+    base_plan = compute_failover_plan(
+        venue_slas, now_ms=now_ms, prior_venue_states=prior_venue_states, config=config,
+    )
+    lockdown = mesh_defcon == "DEFCON_1_LOCKDOWN"
+
+    with localcontext(_CONTEXT):
+        strengths: dict[str, Decimal] = {}
+        overridden: dict[str, tuple[str, int, tuple[str, ...]]] = {}
+        for venue, route in base_plan.venues.items():
+            is_drift = _is_drift_venue_label(venue)
+            is_q = venue.lower() in q_norm or is_drift
+            reasons = list(route.reasons)
+            if is_drift and "drift_hard_blocked" not in reasons:
+                reasons.append("drift_hard_blocked")
+            if is_q:
+                if "mesh_quarantined" not in reasons:
+                    reasons.append("mesh_quarantined")
+                overridden[venue] = (CIRCUIT_OPEN, now_ms, tuple(reasons))
+            elif lockdown:
+                if "mesh_defcon_1_lockdown" not in reasons:
+                    reasons.append("mesh_defcon_1_lockdown")
+                state = CIRCUIT_OPEN if route.state == CIRCUIT_OPEN else REDUCE_ONLY
+                overridden[venue] = (state, now_ms if state != route.state else route.last_transition_ms, tuple(reasons))
+            else:
+                overridden[venue] = (route.state, route.last_transition_ms, tuple(reasons))
+                if route.state in (PRIMARY, DEGRADED):
+                    report = venue_slas.get(venue)
+                    score = report.score if report is not None else _ZERO
+                    strengths[venue] = score if route.state == PRIMARY else score / 2
+
+        cap_units = int(config.max_single_venue_weight / _WEIGHT_STEP)
+        infeasible = len(strengths) > 1 and len(strengths) * cap_units < _WEIGHT_UNITS
+        weights = _routing_weights(strengths, cap_units) if (strengths and not infeasible and not lockdown) else {}
+        routes: dict[str, VenueRoute] = {}
+        for venue, (state, trans_ms, reasons) in overridden.items():
+            weight = weights.get(venue, Decimal("0.0000"))
+            routes[venue] = VenueRoute(
+                state=state,
+                last_transition_ms=trans_ms,
+                new_risk_weight=weight,
+                new_risk_allowed=weight > 0,
+                reduce_only_allowed=True,
+                emergency_flatten_required=state == CIRCUIT_OPEN,
+                reasons=reasons,
+            )
+    return FailoverPlan(routes, not weights, infeasible)
+
+
+def extract_venue_sla_mesh_signal(snapshot: Mapping) -> dict:
+    """Opt-in Wave 30-A hook: verify and extract a Pillar 5 SLA signal from a snapshot."""
+    if not verify_venue_sla_snapshot(snapshot):
+        raise ValueError("venue SLA snapshot failed canonical verification")
+    routes = {row["venue"]: row for row in snapshot["failover_plan"]["venues"]}
+    venues_out = []
+    circuit_open = []
+    reduce_only = []
+    degraded = []
+    for v in snapshot["venues"]:
+        name = v["venue"]
+        route = routes.get(name, {})
+        state = str(route.get("state", CIRCUIT_OPEN))
+        if state == CIRCUIT_OPEN:
+            circuit_open.append(name)
+        elif state == REDUCE_ONLY:
+            reduce_only.append(name)
+        elif state == DEGRADED:
+            degraded.append(name)
+        venues_out.append({
+            "venue": name,
+            "state": state,
+            "score": _decimal(v["score"], "score"),
+            "latest_probe_ms": v["latest_probe_ms"],
+            "reject_rate_pct": None if v["reject_rate_pct"] is None else _decimal(v["reject_rate_pct"], "reject_rate_pct"),
+            "rest_rtt_p99_ms": None if v["rest_rtt_p99_ms"] is None else _decimal(v["rest_rtt_p99_ms"], "rest_rtt_p99_ms"),
+            "ws_rtt_p99_ms": None if v["ws_rtt_p99_ms"] is None else _decimal(v["ws_rtt_p99_ms"], "ws_rtt_p99_ms"),
+            "order_ack_p99_ms": None if v["order_ack_p99_ms"] is None else _decimal(v["order_ack_p99_ms"], "order_ack_p99_ms"),
+            "ws_uptime_pct": None if v["ws_uptime_pct"] is None else _decimal(v["ws_uptime_pct"], "ws_uptime_pct"),
+            "total_seq_gaps": v["total_seq_gaps"],
+            "rate_limit_used_pct": None if v["rate_limit_used_pct"] is None else _decimal(v["rate_limit_used_pct"], "rate_limit_used_pct"),
+            "critical_faults": list(v["critical_faults"]),
+            "reduce_only_faults": list(v["reduce_only_faults"]),
+            "degradation_faults": list(v["degradation_faults"]),
+        })
+    return {
+        "pillar": "venue_sla",
+        "source_schema": SCHEMA,
+        "timestamp_ms": int(snapshot["now_ms"]),
+        "global_routing_halt": bool(snapshot["failover_plan"]["global_routing_halt"]),
+        "weight_cap_infeasible": bool(snapshot["failover_plan"]["weight_cap_infeasible"]),
+        "circuit_open_venues": sorted(circuit_open),
+        "reduce_only_venues": sorted(reduce_only),
+        "degraded_venues": sorted(degraded),
+        "venues": venues_out,
+        "alerts": list(snapshot["alerts"]),
+        "reduce_only_always_allowed": True,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
 def _offline_sample() -> dict:
     now_ms = 1_767_355_200_000
     samples = [
