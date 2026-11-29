@@ -1,0 +1,70 @@
+# APEX zero-capital MEV fleet supervisor (Wave 21-E). Disarmed by default.
+# Install:  sudo install -m 644 deploy/systemd/apex-mev-fleet.service /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now apex-mev-fleet
+# Adjust paths / host selection with `sudo systemctl edit apex-mev-fleet` (a drop-in), never by editing this file.
+# Guide: deploy/README_VPS_FLEET.md
+[Unit]
+Description=APEX zero-capital MEV fleet supervisor (disarmed by default)
+Documentation=file:///home/apex/apex-trading-system/deploy/README_VPS_FLEET.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=apex
+Group=apex
+WorkingDirectory=/home/apex/apex-trading-system
+ExecStart=/usr/bin/node deploy/fleet_supervisor.mjs --run
+
+# Disarmed. This is the only arming line in the unit and it must stay 0: an owner-approved arming needs the fleet flag,
+# the bot's allowLive in the supervisor config and the bot's own key together (see the README), never this file.
+Environment=APEX_FLEET_LIVE_ARMED=0
+Environment=NODE_ENV=production
+# Optional, root-owned, mode 600: RPC endpoints and other bot settings. The leading '-' makes a missing file harmless.
+EnvironmentFile=-/etc/apex/fleet.env
+
+# Restart only after a crash. Exit 2 (refused / bad config / second instance) and 3 (halt) are deliberate stops.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 3
+# The supervisor SIGTERMs its children and force-kills them after 10 s; leave room for that.
+TimeoutStopSec=30
+KillSignal=SIGTERM
+SendSIGKILL=yes
+KillMode=control-group
+
+# Hardening. State (state/paper: status, events, HALT, GLOBAL_HALT, bot telemetry) is the only writable path.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/apex/apex-trading-system/state
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# V8 maps writable+executable memory for its JIT: MemoryDenyWriteExecute=yes would crash Node.
+MemoryDenyWriteExecute=no
+UMask=0077
+LimitNOFILE=65536
+TasksMax=512
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=apex-mev-fleet
+
+[Install]
+WantedBy=multi-user.target
