@@ -241,5 +241,6 @@ fn apex_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(engine_replay, m)?)?;
     crate::speed_stack::pybind::register(m)?;
     crate::solana_amm::pybind::register(m)?;
+    crate::multichain_amm::pybind::register(m)?;
     Ok(())
 }
