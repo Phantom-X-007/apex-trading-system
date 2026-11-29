@@ -299,9 +299,12 @@ pub mod pybind {
     use pyo3::types::PyBool;
 
     /// To PyO3's extractors a Python bool is an int (True is 1), so `True` would pass as a share, an amount or a precision. It is
-    /// refused here, exactly as the bridge refuses it, so a direct caller cannot get a different answer from the bridge's.
+    /// refused here, exactly as the bridge refuses it, so a direct caller cannot get a different answer from the bridge's. numpy's
+    /// bool (`np.True_`) is not a Python bool but carries an `__index__`, so it would pass as 1 too; PyO3 extracts a `bool` only from
+    /// a Python bool or a numpy bool, never from an int, an int subclass or an object that merely has `__bool__` and `__index__`,
+    /// so a successful `extract::<bool>()` is exactly the "bool-like" test and leaves every real integer alone.
     fn no_bool(value: &Bound<'_, PyAny>, what: &str) -> PyResult<()> {
-        if value.is_instance_of::<PyBool>() {
+        if value.is_instance_of::<PyBool>() || value.extract::<bool>().is_ok() {
             return Err(PyTypeError::new_err(format!("{what} must be an int, not a bool")));
         }
         Ok(())

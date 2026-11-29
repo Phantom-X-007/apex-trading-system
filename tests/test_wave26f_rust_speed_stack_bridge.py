@@ -21,6 +21,7 @@ import re
 from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from apex import core_bridge as CB
@@ -175,7 +176,7 @@ def test_meme_shield_a_share_over_100_percent_is_a_bad_reading(engine, field):
 
 
 @pytest.mark.parametrize("field, bad", [(f, b) for f in ("top10", "dev", "bundler", "tax", "liq") for b in
-                                         (True, 1.0, -1, "5", None, 2**64, Decimal(5), *(() if f == "liq" else (2**32,)))])
+                                         (True, np.True_, np.False_, 1.0, -1, "5", None, 2**64, Decimal(5), *(() if f == "liq" else (2**32,)))])
 def test_meme_shield_refuses_a_value_that_is_not_an_int_in_range(engine, field, bad):
     assert meme(**{field: bad}) == (False, CB.FAIL_INVALID_INPUT)
 
@@ -218,7 +219,7 @@ def test_jito_ev_refuses_negative_costs_and_overflow(engine):
     assert jito(I128_MAX, floor=I128_MAX) == (False, I128_MAX)
 
 
-@pytest.mark.parametrize("bad", [True, 1.0, "5", None, Decimal(5), I128_MAX + 1, I128_MIN - 1, 2**200])
+@pytest.mark.parametrize("bad", [True, np.True_, np.False_, 1.0, "5", None, Decimal(5), I128_MAX + 1, I128_MIN - 1, 2**200])
 def test_jito_ev_refuses_a_value_that_is_not_an_int_in_range(engine, bad):
     for i in range(5):
         args = [1_000, 1, 1, 1, 0]
@@ -604,52 +605,72 @@ def test_a_rule_changed_in_the_python_retires_a_wheel_built_with_the_old_one(mon
     assert set(CB.hot_path_status()["kernels"].values()) == {"rust"}
 
 
+BY_VALUE_INT = re.compile(r":\s*(?:[ui](?:8|16|32|64|128|size))\b")
+
+
+def test_the_by_value_integer_pattern_catches_what_it_is_for():
+    """The structural test below is only as good as this pattern; an earlier version ended in a stray control character and matched nothing."""
+    for caught in (": i128,", "x: u32)", "a : u64 ", "n: usize", "tick: i64,\n", "v:u8)"):
+        assert BY_VALUE_INT.search(caught), caught
+    for passed in ("value: &Bound<'_, PyAny>,", "m: &Bound<'_, PyModule>) ->", "what: &str", "is_buy: bool,", "x: u1280"):
+        assert not BY_VALUE_INT.search(passed), passed
+
+
 def test_pyo3_wrappers_take_no_integer_by_value_and_refuse_bools():
     """Review finding: PyO3 reads a Python bool as an int, so True slipped past the bridge's own check on a direct call. The wrappers
     must take every integer as a Python object, and every integer extraction must sit directly behind a bool refusal."""
     code = _rust_code()
     wrappers = code[code.index("pub mod pybind {"):code.index("#[cfg(test)]")]
-    assert "is_instance_of::<PyBool>()" in wrappers and "PyTypeError" in wrappers
+    assert "is_instance_of::<PyBool>()" in wrappers and "extract::<bool>().is_ok()" in wrappers and "PyTypeError" in wrappers
     for fn in re.finditer(r"pub fn (eval_\w+|hl_alo_\w+)\((.*?)\) ->", wrappers, flags=re.S):
-        assert not re.search(r":\s*(u32|u64|i64|i128|usize)", fn[2]), f"{fn[1]} takes an integer by value"
+        assert not BY_VALUE_INT.search(fn[2]), f"{fn[1]} takes an integer by value"
     guarded = re.findall(r"no_bool\(value, what\)\?;\s*value\.extract::<(\w+)>\(\)", wrappers)
     assert sorted(guarded) == ["i128", "u32", "u64"], guarded
-    assert wrappers.count(".extract::<") == len(guarded), "an integer is extracted without the bool refusal in front of it"
+    # the only other extraction is the bool probe inside no_bool itself
+    assert wrappers.count("extract::<bool>()") == 1
+    assert wrappers.count(".extract::<") - 1 == len(guarded), "an integer is extracted without the bool refusal in front of it"
 
 
 @rust
 def test_the_compiled_kernels_refuse_a_bool_where_an_integer_belongs():
-    """The same refusal, on the compiled functions called directly (a bool for a share, an amount, a precision)."""
+    """The same refusal, on the compiled functions called directly (a bool, Python's or numpy's, for a share, an amount, a precision).
+    numpy's bool has an __index__, so it would read as 1 and 0 where Python's bool is already refused."""
     core = CB._core
+    bools = (True, False, np.True_, np.False_)
     meme_args = [True, True, True, 1_200, 500, 0, 5_000_000, 0, False, False]
     for position in (3, 4, 5, 6, 7):
-        for flag in (True, False):
+        for flag in bools:
             args = list(meme_args)
             args[position] = flag
             with pytest.raises(TypeError):
                 core.eval_meme_shield_bitmask(*args)
     for position in range(5):
-        for flag in (True, False):
+        for flag in bools:
             args = [1_000, 1, 1, 1, 0]
             args[position] = flag
             with pytest.raises(TypeError):
                 core.eval_jito_ev_lamports(*args)
     for position in (4, 5):
-        for flag in (True, False):
+        for flag in bools:
             args = ["1", "2", True, "1", 5, 6]
             args[position] = flag
             with pytest.raises(TypeError):
                 core.hl_alo_maker_price_str(*args)
-    # the flags stay flags, a float is no int, and ordinary ints (numpy's too) still work
-    with pytest.raises(TypeError):
-        core.eval_meme_shield_bitmask(1, *meme_args[1:])
+    # the flags stay flags (numpy's bool is one), a float is no int, and ordinary ints (numpy's too) still work
+    for flag in (1, np.int64(1), 1.0, "x"):
+        with pytest.raises(TypeError):
+            core.eval_meme_shield_bitmask(flag, *meme_args[1:])
+    for flag in (True, np.True_):
+        assert core.eval_meme_shield_bitmask(flag, *meme_args[1:]) == (True, 0)
     with pytest.raises(TypeError):
         core.eval_jito_ev_lamports(1.0, 1, 1, 1, 0)
     assert core.eval_meme_shield_bitmask(*meme_args) == (True, 0)
     assert core.eval_jito_ev_lamports(1_000, 1, 1, 1, 0) == (True, 997)
     assert core.hl_alo_maker_price_str("97123.5", "97124", True, "0.1", 5, 1) == "97123"
-    np = pytest.importorskip("numpy")
-    assert core.eval_jito_ev_lamports(np.int64(1_000), 1, 1, 1, 0) == (True, 997)
+    assert core.eval_jito_ev_lamports(np.int64(1_000), np.uint8(1), 1, np.int32(1), np.int64(0)) == (True, 997)
+    assert core.eval_meme_shield_bitmask(True, True, True, np.int64(1_200), np.uint32(500), np.int64(0), np.uint64(5_000_000), np.int64(0),
+                                         False, False) == (True, 0)
+    assert core.hl_alo_maker_price_str("97123.5", "97124", True, "0.1", np.int64(5), np.int64(1)) == "97123"
     assert core.speed_stack_contract() == CB.speed_stack_contract()
 
 
