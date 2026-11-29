@@ -39,6 +39,7 @@ import os
 import secrets
 import shutil
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -188,6 +189,42 @@ def gear(path: Optional[Path] = None) -> float:
     except (OSError, ValueError):
         return 1.0
     return g if math.isfinite(g) and 1.0 <= g <= GEAR_MAX else 1.0
+
+
+P1_CARRY_MULT_WARN_THRESHOLD = Decimal("2.0")
+P1_EVIDENCE_BASE_MULT = Decimal("1.5")            # core_turbo_30 holds 3x on half of capital = 1.5x effective carry exposure (P1)
+
+
+def testnet_carry_leverage_audit(carry_mult=None, *, max_tested_mult: Decimal = P1_CARRY_MULT_WARN_THRESHOLD,
+                                 evidence_base_mult: Decimal = P1_EVIDENCE_BASE_MULT) -> dict:
+    """Strictly read-only P1 diagnostic flagging untested testnet carry leverage (`carry_mult > 2.0`).
+
+    Defaults to inspecting `stack_exec.CORE_CARRY_MULT` (currently 5.0 = 3.33x of core_turbo_30's 1.5x
+    cited evidence) WITHOUT modifying `CORE_CARRY_MULT` or any live/testnet risk limit. Fails closed
+    (`INVALID`) on non-finite, non-positive, or malformed inputs.
+    """
+    if carry_mult is None:
+        from . import stack_exec as se
+        carry_mult = se.CORE_CARRY_MULT
+    mult_d, max_d, base_d = hx._to_finite_decimal(carry_mult), hx._to_finite_decimal(max_tested_mult), hx._to_finite_decimal(evidence_base_mult)
+    def _invalid(msg: str) -> dict:
+        return {"status": "INVALID", "code": "INVALID", "carry_mult": mult_d, "max_tested_mult": max_d,
+                "evidence_base_mult": base_d, "evidence_ratio": None, "p1_warning": True, "warning": msg, "read_only": True}
+
+    if mult_d is None or mult_d <= 0 or max_d is None or max_d <= 0 or base_d is None or base_d <= 0:
+        return _invalid("P1 testnet carry leverage audit failed closed on invalid/non-finite multiplier")
+    try:
+        ratio = mult_d / base_d
+        if not ratio.is_finite() or ratio > Decimal("1e18"):
+            raise OverflowError("evidence_ratio out of range")
+        warn = mult_d > max_d
+        msg = (f"P1 advisory: testnet carry_mult={mult_d} exceeds {max_d}x threshold ({ratio:.2f}x of {base_d}x cited "
+               "evidence — untested leverage); read-only audit, explicit owner approval required to modify CORE_CARRY_MULT") if warn else None
+    except (ArithmeticError, ValueError):
+        return _invalid("P1 testnet carry leverage audit failed closed on decimal overflow/arithmetic error")
+    return {"status": "WARN" if warn else "OK", "code": "P1_UNTESTED_CARRY_LEVERAGE" if warn else "OK",
+            "carry_mult": mult_d, "max_tested_mult": max_d, "evidence_base_mult": base_d,
+            "evidence_ratio": ratio, "p1_warning": warn, "warning": msg, "read_only": True}
 
 
 def exit_on() -> bool:
