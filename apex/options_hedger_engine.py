@@ -1174,6 +1174,169 @@ def screen_option_trade(*, existing_contracts: object, trade_contracts: object,
 
 
 # ---------------------------------------------------------------------------
+# Wave 30-B opt-in cross-asset event-risk overlay hooks (100% backwards-compatible)
+# ---------------------------------------------------------------------------
+
+_DEFCON_SEVERITY = {
+    DEFCON_5_CALM: 5,
+    DEFCON_4_GUARDED: 4,
+    DEFCON_3_ELEVATED: 3,
+    DEFCON_2_SEVERE: 2,
+    DEFCON_1_EMERGENCY: 1,
+}
+_VALID_MESH_ACTION_MODES = frozenset({"NORMAL", "REDUCE_ONLY", "HALT", "FLATTEN"})
+_VALID_BOX_STRESS_REGIMES = frozenset({
+    "NORMAL", "ELEVATED", "STRESS", "CRISIS", "UNKNOWN_FAIL_CLOSED",
+})
+
+
+def _more_severe_defcon(left: str, right: str) -> str:
+    return left if _DEFCON_SEVERITY[left] <= _DEFCON_SEVERITY[right] else right
+
+
+def _validate_mesh_action_mode(action_mode: object) -> str:
+    if not isinstance(action_mode, str) or action_mode not in _VALID_MESH_ACTION_MODES:
+        raise ValueError("unknown action_mode")
+    return action_mode
+
+
+def _validate_box_stress_regime(regime: object) -> str:
+    if not isinstance(regime, str) or regime not in _VALID_BOX_STRESS_REGIMES:
+        raise ValueError("unknown box_stress_regime")
+    return regime
+
+
+def screen_event_conditioned_option_trade(
+    *,
+    existing_contracts: object,
+    trade_contracts: object,
+    defcon: str = DEFCON_5_CALM,
+    pre_event_tail_alert: bool = False,
+    box_stress_regime: str = "NORMAL",
+    action_mode: str = "NORMAL",
+) -> OptionTradeScreen:
+    """Opt-in Wave 30-B trade screen: block new short gamma on event/box alerts; never block reductions."""
+    defcon = _defcon(defcon)
+    mode = _validate_mesh_action_mode(action_mode)
+    regime = _validate_box_stress_regime(box_stress_regime)
+    if type(pre_event_tail_alert) is not bool:
+        raise ValueError("pre_event_tail_alert must be bool")
+    with localcontext(_CTX):
+        existing = _bounded(existing_contracts, "existing_contracts", _D("-1e9"), _D("1e9"))
+        trade = _bounded(trade_contracts, "trade_contracts", _D("-1e9"), _D("1e9"))
+        result = existing + trade
+        adds_short = max(-result, _ZERO) > max(-existing, _ZERO)
+        reduces = result.copy_abs() < existing.copy_abs() and result * existing >= 0
+        if reduces:
+            return OptionTradeScreen(True, False, result, "ALLOWED_RISK_REDUCTION_EXEMPT")
+        if mode in ("REDUCE_ONLY", "HALT", "FLATTEN"):
+            if trade == _ZERO:
+                return OptionTradeScreen(True, False, result, "ALLOWED_NOOP")
+            return OptionTradeScreen(False, adds_short, result, f"BLOCKED_{mode}_NEW_RISK")
+        eff_defcon = defcon
+        if pre_event_tail_alert or regime in ("STRESS", "UNKNOWN_FAIL_CLOSED"):
+            eff_defcon = _more_severe_defcon(eff_defcon, DEFCON_2_SEVERE)
+        if regime == "CRISIS":
+            eff_defcon = DEFCON_1_EMERGENCY
+        return screen_option_trade(
+            existing_contracts=existing, trade_contracts=trade, defcon=eff_defcon,
+        )
+
+
+def apply_event_risk_overlay_to_hedge_plan(
+    book: OptionsBook,
+    *,
+    now_ms: int,
+    instruments: Iterable[HedgeInstrument | Mapping] = (),
+    mandate: HedgeMandate = HedgeMandate(),
+    defcon: str = DEFCON_5_CALM,
+    event_entropy_score: object = _ZERO,
+    pre_event_tail_alert: bool = False,
+    vol_collapse_detected: bool = False,
+    box_stress_regime: str = "NORMAL",
+    action_mode: str = "NORMAL",
+) -> dict:
+    """Opt-in Wave 30-B hook: condition delta hedge band, OTM tail-hedge lock, and VRP timing."""
+    book = _book(book)
+    now_ms = _integer(now_ms, "now_ms")
+    defcon = _defcon(defcon)
+    mandate = _mandate(mandate)
+    mode = _validate_mesh_action_mode(action_mode)
+    regime = _validate_box_stress_regime(box_stress_regime)
+    if type(pre_event_tail_alert) is not bool or type(vol_collapse_detected) is not bool:
+        raise ValueError("boolean event flags required")
+
+    with localcontext(_CTX):
+        entropy = _bounded(event_entropy_score, "event_entropy_score", _ZERO, _ONE)
+        eff_defcon = defcon
+        if regime == "CRISIS" or mode == "FLATTEN":
+            eff_defcon = DEFCON_1_EMERGENCY
+        elif pre_event_tail_alert or regime in ("STRESS", "UNKNOWN_FAIL_CLOSED"):
+            eff_defcon = _more_severe_defcon(eff_defcon, DEFCON_2_SEVERE)
+        elif entropy >= _D("0.55") or regime == "ELEVATED":
+            eff_defcon = _more_severe_defcon(eff_defcon, DEFCON_3_ELEVATED)
+
+        plan = plan_dynamic_hedge(
+            book, now_ms=now_ms, instruments=instruments, mandate=mandate, defcon=eff_defcon,
+        )
+        otm_tail_hedge_lock = pre_event_tail_alert or eff_defcon in (DEFCON_2_SEVERE, DEFCON_1_EMERGENCY)
+        pause_short_vol_vrp = (
+            otm_tail_hedge_lock
+            or regime in ("STRESS", "CRISIS", "UNKNOWN_FAIL_CLOSED")
+            or mode in ("REDUCE_ONLY", "HALT", "FLATTEN")
+        )
+        vrp_reenable_wing_hedged = (
+            vol_collapse_detected
+            and not pause_short_vol_vrp
+            and entropy < _D("0.45")
+            and regime == "NORMAL"
+            and mode == "NORMAL"
+        )
+
+        short_gamma_abs = max(_ZERO, -book.totals.dollar_gamma_1pct_usd)
+        short_vega_abs = max(_ZERO, -book.totals.dollar_vega_1vol_usd)
+        recommended_wing_delta = _D("0.12")
+        recommended_tail_notional = (
+            short_gamma_abs * _D("10") + short_vega_abs * _D("2")
+            if otm_tail_hedge_lock else _ZERO
+        )
+        tail_directive = {
+            "lock_otm_tail_hedges": otm_tail_hedge_lock,
+            "target_wing_delta": recommended_wing_delta,
+            "reference_tail_hedge_budget_usd": recommended_tail_notional,
+            "reason": (
+                "PRE_EVENT_HIGH_ENTROPY_TAIL_HEDGE_LOCK"
+                if pre_event_tail_alert
+                else (f"BOX_STRESS_{regime}_TAIL_HEDGE_LOCK" if otm_tail_hedge_lock else "CALM_NO_TAIL_LOCK")
+            ),
+            "dry_run_only": True,
+            "requires_owner_approval": True,
+        }
+
+    return {
+        "schema": SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "now_ms": now_ms,
+        "action_mode": mode,
+        "base_defcon": defcon,
+        "effective_defcon": eff_defcon,
+        "event_entropy_score": entropy,
+        "pre_event_tail_alert": pre_event_tail_alert,
+        "vol_collapse_detected": vol_collapse_detected,
+        "box_stress_regime": regime,
+        "otm_tail_hedge_lock": otm_tail_hedge_lock,
+        "otm_tail_hedge_directive": tail_directive,
+        "pause_short_vol_vrp": pause_short_vol_vrp,
+        "vrp_reenable_wing_hedged": vrp_reenable_wing_hedged,
+        "risk_reduction_unblocked": True,
+        "hedge_plan": plan,
+        "dry_run_only": True,
+        "requires_owner_approval": True,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Snapshot, verification, causal replay and CLI
 # ---------------------------------------------------------------------------
 

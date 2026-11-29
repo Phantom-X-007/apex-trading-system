@@ -526,6 +526,152 @@ def prediction_digest_series(frames: Iterable[Mapping], cfg=None) -> list[int]:
     return digests
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-B opt-in cross-asset mesh hook (100% backwards-compatible)
+# ---------------------------------------------------------------------------
+
+with localcontext(_ARITHMETIC):
+    _LN2 = Decimal(2).ln()
+
+_CENTRAL_BANK_TOKENS = (
+    "fomc", "fed", "ecb", "boj", "boe", "rba", "snb", "central_bank", "central-bank",
+    "rate_decision", "rate-decision", "rate_cut", "rate_hike", "policy_rate", "powell",
+)
+_MACRO_PRINT_TOKENS = (
+    "cpi", "pce", "nfp", "payroll", "gdp", "inflation", "pmi", "unemployment", "jobs",
+)
+_REG_GEO_TOKENS = (
+    "sec", "cftc", "etf", "regulat", "tariff", "sanction", "ban", "war", "geopolit",
+    "election", "shutdown", "default", "debt_ceiling",
+)
+
+
+def _classify_event_category(event_group: str, outcome_label: str) -> str:
+    hay = f"{event_group} {outcome_label}".lower()
+    if any(tok in hay for tok in _CENTRAL_BANK_TOKENS):
+        return "CENTRAL_BANK"
+    if any(tok in hay for tok in _MACRO_PRINT_TOKENS):
+        return "MACRO_PRINT"
+    if any(tok in hay for tok in _REG_GEO_TOKENS):
+        return "REGULATORY_GEOPOLITICAL"
+    return "OTHER_EVENT"
+
+
+def _binary_shannon_entropy(prob: Decimal) -> Decimal:
+    """Exact normalized binary Shannon entropy H_2(p) in [0, 1] using Decimal.ln()."""
+    if prob <= _ZERO or prob >= _ONE:
+        return _ZERO
+    h = -(prob * prob.ln() + (_ONE - prob) * (_ONE - prob).ln()) / _LN2
+    if h < _ZERO:
+        return _ZERO
+    if h > _ONE:
+        return _ONE
+    return h
+
+
+def compute_prediction_event_entropy(
+    quotes: Iterable,
+    event_hedges: Iterable = (),
+    *,
+    now_ms: int,
+    cfg: PredictionArbConfig | Mapping | None = None,
+    event_horizon_ms: int = 7 * _DAY_MS,
+    central_bank_entropy_threshold: Decimal = Decimal("0.75"),
+) -> dict:
+    """Opt-in Wave 30-B mesh hook: extract causal binary event entropy and shock risk.
+
+    Uses exact Decimal arithmetic and existing fail-closed quote validation (`_books` /
+    `_hedges`). Never modifies live state or existing prediction arb snapshots.
+    """
+    cfg = _config(cfg)
+    now_ms = _clock(now_ms, "now_ms")
+    horizon_ms = _clock(event_horizon_ms, "event_horizon_ms")
+    if horizon_ms <= 0:
+        raise ValueError("invalid_event_horizon_ms")
+    cb_thresh = _bounded(central_bank_entropy_threshold, "central_bank_entropy_threshold", _ZERO, _ONE)
+
+    rejected = Counter()
+    monitored: set[tuple[str, str]] = set()
+    with localcontext(_ARITHMETIC):
+        books = _books(quotes, now_ms, cfg, rejected)
+        monitored.update(map(_quote_key, books))
+        hedges = _hedges(event_hedges, now_ms, cfg, rejected, monitored)
+
+        markets = []
+        categories: set[str] = set()
+        cb_entropies: list[Decimal] = []
+        cb_shock_active = False
+
+        for quote in books:
+            p = (quote.yes_bid + quote.yes_ask) / Decimal(2)
+            h2 = _binary_shannon_entropy(p)
+            dt_ms = quote.resolution_ts_ms - now_ms
+            is_imminent = dt_ms <= horizon_ms
+            if is_imminent:
+                w_prox = _ONE - (Decimal(dt_ms) / Decimal(horizon_ms)) * Decimal("0.5")
+            else:
+                w_prox = Decimal("0.25")
+            weighted = min(_ONE, h2 * w_prox)
+            category = _classify_event_category(quote.event_group, quote.outcome_label)
+            categories.add(category)
+            if category in ("CENTRAL_BANK", "MACRO_PRINT"):
+                cb_entropies.append(weighted)
+                if is_imminent and h2 >= cb_thresh:
+                    cb_shock_active = True
+            markets.append({
+                "venue": quote.venue,
+                "market_id": quote.market_id,
+                "event_group": quote.event_group,
+                "outcome_label": quote.outcome_label,
+                "event_category": category,
+                "implied_prob": p,
+                "binary_entropy": h2,
+                "imminence_weight": w_prox,
+                "weighted_entropy": weighted,
+                "hours_to_resolution": Decimal(dt_ms) / Decimal(3_600_000),
+                "is_imminent": is_imminent,
+            })
+
+        if markets:
+            max_h = max(m["binary_entropy"] for m in markets)
+            mean_h = sum((m["binary_entropy"] for m in markets), _ZERO) / Decimal(len(markets))
+            max_w = max(m["weighted_entropy"] for m in markets)
+            mean_w = sum((m["weighted_entropy"] for m in markets), _ZERO) / Decimal(len(markets))
+            # Conservative blend: a single imminent contested event is not diluted away.
+            weighted_event_entropy = min(_ONE, max(max_w, Decimal("0.65") * max_w + Decimal("0.35") * mean_w))
+        else:
+            max_h = mean_h = weighted_event_entropy = _ZERO
+
+        cb_entropy = max(cb_entropies, default=_ZERO)
+        max_var = max((h["expected_event_variance_pct2"] for h in hedges), default=_ZERO)
+        max_tail_usd = max((h["conditional_tail_shock_usd"] for h in hedges), default=_ZERO)
+        rej_rows = [
+            {"component": comp, "reason": reason, "count": count}
+            for (comp, reason), count in sorted(rejected.items())
+        ]
+        rej_total = sum(rejected.values())
+
+    return {
+        "schema": SCHEMA,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "now_ms": now_ms,
+        "usable_market_count": len(markets),
+        "rejected_count": rej_total,
+        "has_telemetry_errors": rej_total > 0,
+        "max_binary_entropy": max_h,
+        "mean_binary_entropy": mean_h,
+        "weighted_event_entropy": weighted_event_entropy,
+        "central_bank_entropy": cb_entropy,
+        "central_bank_shock_active": cb_shock_active,
+        "max_expected_event_variance_pct2": max_var,
+        "max_conditional_tail_shock_usd": max_tail_usd,
+        "active_categories": sorted(categories),
+        "markets": markets,
+        "rejections": rej_rows,
+    }
+
+
 def _offline_sample(now_ms: int) -> dict:
     end = now_ms + 7 * _DAY_MS
     poly = BinaryOutcomeQuote("sample-poly", "sample-policy", "policy change", "polymarket",
