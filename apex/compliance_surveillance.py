@@ -669,6 +669,181 @@ def compliance_digest_series(frames: Sequence[Mapping], cfg: SurveillanceConfig 
     return digests
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-A Opt-In Hooks: O4 Manipulation Radar, Self-Trade & Hard Line 1 Mesh Overlay
+# ---------------------------------------------------------------------------
+
+PROHIBITS_PRICE_PUSHING = True
+APEX_SELF_DEFENCE_NO_HOLD = "APEX_SELF_DEFENCE_NO_HOLD"
+_HARD_LINE_1_CODES = frozenset({
+    "PRICE_PUSHING",
+    "ORACLE_MANIPULATION",
+    "WASH_VOLUME_ATTEMPT",
+    "SPOOFING_ATTEMPT",
+    "BUNDLED_LAUNCH_DECEPTION",
+    "HARD_LINE_1_BREACH",
+})
+_MESH_DEFCON_LEVELS = frozenset({
+    "DEFCON_5_NOMINAL",
+    "DEFCON_4_GUARDED",
+    "DEFCON_3_ELEVATED",
+    "DEFCON_2_SEVERE",
+    "DEFCON_1_LOCKDOWN",
+})
+
+
+def evaluate_mesh_surveillance_overlay(
+    compliance_snapshot: Mapping,
+    *,
+    o4_manipulation_alerts: Sequence[Mapping] = (),
+    self_trade_prevented_events: Sequence[Mapping] = (),
+    hard_line_1_flags: Sequence[str] = (),
+    blocked_venues: Collection[str] = (),
+) -> dict:
+    """Opt-in Wave 30-A hook: fuse compliance surveillance with O4 radar, STP, and Hard Line 1."""
+    if not verify_compliance_snapshot(compliance_snapshot):
+        raise ValueError("compliance snapshot failed canonical verification")
+    if _inspect(compliance_snapshot)[0]:
+        raise ValueError("forbidden fields in compliance snapshot")
+    if not isinstance(o4_manipulation_alerts, (list, tuple)):
+        raise ValueError("o4_manipulation_alerts must be a list or tuple")
+    if not isinstance(self_trade_prevented_events, (list, tuple)):
+        raise ValueError("self_trade_prevented_events must be a list or tuple")
+    if not isinstance(hard_line_1_flags, (list, tuple)):
+        raise ValueError("hard_line_1_flags must be a list or tuple")
+
+    summary = compliance_snapshot["summary"]
+    wash_alerts = int(summary["wash_alerts"])
+    spoofing_alerts = int(summary["spoofing_alerts"])
+    marking_close_alerts = int(summary["marking_close_alerts"])
+    three_plane_breaches = int(summary["three_plane_breaches"])
+    rejections = int(summary["rejections"])
+
+    o4_venues: set[str] = set()
+    o4_symbols: set[str] = set()
+    o4_rows: list[dict] = []
+    for raw in o4_manipulation_alerts:
+        if not isinstance(raw, Mapping):
+            raise ValueError("each O4 manipulation alert must be a mapping")
+        if _inspect(raw)[0]:
+            raise ValueError("forbidden field in O4 manipulation alert")
+        active = raw.get("active", True)
+        if type(active) is not bool:
+            raise ValueError("O4 alert active flag must be bool")
+        if not active:
+            continue
+        v = _venue(_identifier(raw.get("venue", "hyperliquid")))
+        sym = _identifier(raw.get("symbol", "UNKNOWN")).upper()
+        code = _identifier(raw.get("code", APEX_SELF_DEFENCE_NO_HOLD)).upper()
+        o4_venues.add(v)
+        o4_symbols.add(sym)
+        o4_rows.append({"venue": _mask(v), "symbol": _mask(sym), "code": code, "action": APEX_SELF_DEFENCE_NO_HOLD})
+
+    stp_count = 0
+    stp_venues: set[str] = set()
+    for raw in self_trade_prevented_events:
+        if not isinstance(raw, Mapping):
+            raise ValueError("each self-trade prevention event must be a mapping")
+        if _inspect(raw)[0]:
+            raise ValueError("forbidden field in self-trade prevention event")
+        cnt = _integer(raw.get("count", 1), 1, _MAX_EPOCH_MS)
+        stp_count += cnt
+        if "venue" in raw:
+            stp_venues.add(_venue(_identifier(raw["venue"])))
+
+    hl1_flags: list[str] = []
+    for flag in hard_line_1_flags:
+        code = _identifier(flag).upper()
+        if code not in _HARD_LINE_1_CODES:
+            raise ValueError(f"unknown Hard Line 1 flag: {code!r}")
+        hl1_flags.append(code)
+
+    blocked = _names(blocked_venues, _venue)
+    alert_venues = {
+        _venue(str(a["venue"]))
+        for a in compliance_snapshot.get("surveillance_alerts", ())
+        if isinstance(a, Mapping) and isinstance(a.get("venue"), str) and a["venue"].strip()
+    }
+    quarantined = sorted(blocked | o4_venues | (alert_venues if (wash_alerts or spoofing_alerts or marking_close_alerts) else set()))
+    hl1_breach = bool(hl1_flags or wash_alerts > 0 or spoofing_alerts > 0 or marking_close_alerts > 0)
+
+    return {
+        "pillar": "compliance_surveillance",
+        "source_schema": SCHEMA,
+        "timestamp_ms": int(compliance_snapshot["now_ms"]),
+        "compliance_verdict": str(summary["compliance_verdict"]),
+        "wash_alerts": wash_alerts,
+        "spoofing_alerts": spoofing_alerts,
+        "marking_close_alerts": marking_close_alerts,
+        "three_plane_breaches": three_plane_breaches,
+        "rejections": rejections,
+        "o4_manipulation_active": bool(o4_rows),
+        "o4_alerts": o4_rows,
+        "o4_attacked_venues": sorted(_mask(v) for v in o4_venues),
+        "o4_attacked_symbols": sorted(_mask(s) for s in o4_symbols),
+        "self_trade_prevented_count": stp_count,
+        "self_trade_venues": sorted(_mask(v) for v in stp_venues),
+        "hard_line_1_flags": sorted(set(hl1_flags)),
+        "hard_line_1_breach": hl1_breach,
+        "prohibits_price_pushing": PROHIBITS_PRICE_PUSHING,
+        "quarantined_venues": [_mask(v) for v in quarantined],
+        "reduce_only_always_allowed": True,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def screen_order_with_risk_mesh(
+    mandate: FundMandatePolicy | Mapping,
+    portfolio_nav_usd,
+    current_positions_usd: Mapping,
+    current_venue_notional_usd: Mapping,
+    proposed_order: ProposedOrder | Mapping,
+    now_ms: int,
+    *,
+    quarantined_venues: Collection[str] = (),
+    o4_attacked_symbols: Collection[str] = (),
+    mesh_defcon: str = "DEFCON_5_NOMINAL",
+) -> dict:
+    """Opt-in Wave 30-A hook: pre-trade mandate screen overlaid with mesh quarantine & O4 defence.
+
+    Legitimate APEX risk reductions (`reduce_only=True`, no `THREE_PLANE_BREACH`) are NEVER blocked.
+    """
+    if not isinstance(mesh_defcon, str) or mesh_defcon not in _MESH_DEFCON_LEVELS:
+        raise ValueError(f"unknown mesh_defcon: {mesh_defcon!r}")
+    q_venues = _names(quarantined_venues, _venue)
+    o4_syms = _names(o4_attacked_symbols, str.upper)
+    base = evaluate_pretrade_mandate(
+        mandate, portfolio_nav_usd, current_positions_usd, current_venue_notional_usd, proposed_order, now_ms,
+    )
+    flags = list(base["flags"])
+    if "THREE_PLANE_BREACH" in flags:
+        return {**base, "mesh_defcon": mesh_defcon, "flags": flags}
+
+    venue = _venue(str(base.get("venue", ""))) if base.get("venue") else ""
+    symbol = str(base.get("symbol", "")).upper()
+    if venue in q_venues and "MESH_QUARANTINED_VENUE" not in flags:
+        flags.append("MESH_QUARANTINED_VENUE")
+    if symbol in o4_syms and APEX_SELF_DEFENCE_NO_HOLD not in flags:
+        flags.append(APEX_SELF_DEFENCE_NO_HOLD)
+    if mesh_defcon == "DEFCON_1_LOCKDOWN" and "MESH_DEFCON_1_LOCKDOWN" not in flags:
+        flags.append("MESH_DEFCON_1_LOCKDOWN")
+
+    reduce_only = bool(base["reduce_only"])
+    allowed = True if reduce_only else (base["allowed"] and not (
+        "MESH_QUARANTINED_VENUE" in flags
+        or APEX_SELF_DEFENCE_NO_HOLD in flags
+        or "MESH_DEFCON_1_LOCKDOWN" in flags
+    ))
+    return {
+        **base,
+        "allowed": allowed,
+        "risk_reduction_exempt": reduce_only,
+        "mesh_defcon": mesh_defcon,
+        "flags": flags,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Write an offline compliance surveillance sample")
     parser.add_argument("--offline-sample", action="store_true", required=True)

@@ -1177,6 +1177,170 @@ def write_report_atomic(path: str | os.PathLike[str], report: Mapping[str, Any])
     return target
 
 
+# ---------------------------------------------------------------------------
+# Wave 30-A Opt-In Hooks: Drawdown Velocity & Unified Risk Mesh Integration
+# ---------------------------------------------------------------------------
+
+_MESH_DEFCON_LEVELS = frozenset({
+    "DEFCON_5_NOMINAL",
+    "DEFCON_4_GUARDED",
+    "DEFCON_3_ELEVATED",
+    "DEFCON_2_SEVERE",
+    "DEFCON_1_LOCKDOWN",
+})
+
+
+def compute_drawdown_velocity(
+    sleeve_returns: Mapping[str, Sequence[object]],
+    cfg: RiskConfig | None = None,
+    *,
+    weights: Mapping[str, object] | None = None,
+    window_bars: int = 5,
+) -> dict[str, Any]:
+    """Opt-in exact-Decimal drawdown and trailing drawdown velocity (positive pct/bar on loss).
+
+    Strictly causal over the supplied sleeve return series; never reads wall clock or future bars.
+    """
+    cfg = cfg or DEFAULT_CONFIG
+    window = _integer(window_bars, "window_bars", 1)
+    names, series, n = _validate_returns(sleeve_returns, cfg)
+    w = {name: _ONE for name in names}
+    if weights is not None:
+        extra = set(weights) - set(names)
+        if extra:
+            raise PortfolioRiskError(f"weights for unknown sleeves {sorted(extra)}")
+        for name in names:
+            if name in weights:
+                w[name] = _dec(weights[name], f"weights[{name}]")
+
+    with localcontext(_CTX):
+        equity = _ONE
+        peak = _ONE
+        max_dd = _ZERO
+        dd_series: list[Decimal] = []
+        for t in range(n):
+            port_ret = sum((w[name] * series[name][t] for name in names), _ZERO)
+            equity = equity * (_ONE + port_ret)
+            if equity <= _ZERO:
+                equity = _ZERO
+                dd = _ONE
+            else:
+                if equity > peak:
+                    peak = equity
+                dd = _ZERO if peak == _ZERO else _floor0((peak - equity) / peak)
+            if dd > max_dd:
+                max_dd = dd
+            dd_series.append(dd)
+
+        eff_window = min(window, n)
+        if eff_window <= 1:
+            dd_change = dd_series[-1]
+        else:
+            dd_change = _floor0(dd_series[-1] - dd_series[-eff_window])
+        velocity = dd_change / Decimal(eff_window)
+
+    return {
+        "n_obs": n,
+        "window_bars": eff_window,
+        "current_drawdown_pct": _pct(dd_series[-1]),
+        "max_drawdown_pct": _pct(max_dd),
+        "dd_velocity_pct_per_bar": _pct(velocity),
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def extract_portfolio_risk_mesh_signal(
+    snapshot: Mapping[str, Any],
+    *,
+    dd_velocity_pct_per_day: object = Decimal(0),
+) -> dict[str, Any]:
+    """Opt-in Wave 30-A hook: verify and extract a normalized Pillar 1 risk signal from a snapshot."""
+    if not isinstance(snapshot, Mapping) or snapshot.get("schema") != SCHEMA:
+        raise PortfolioRiskError("snapshot must be a valid apex.portfolio_risk.v1 report")
+    if not verify_snapshot_sha256(snapshot):
+        raise PortfolioRiskError("portfolio risk snapshot failed canonical sha256 verification")
+    _assert_viewer_safe(snapshot)
+    summary = snapshot.get("summary")
+    crisis_stress = snapshot.get("crisis_stress")
+    var_cvar = snapshot.get("var_cvar")
+    if not isinstance(summary, Mapping) or not isinstance(crisis_stress, Mapping) or not isinstance(var_cvar, Mapping):
+        raise PortfolioRiskError("portfolio risk snapshot is missing required sections")
+
+    as_of_ms = _integer(snapshot.get("as_of_ms"), "as_of_ms", 0)
+    dd_vel = _dec(dd_velocity_pct_per_day, "dd_velocity_pct_per_day", minimum=_ZERO)
+    levels = var_cvar.get("portfolio", {}).get("levels", {})
+    var95 = _dec(levels.get("95", {}).get("hist_var_pct", summary.get("var_99_pct", "0")), "var_95_pct", minimum=_ZERO)
+    var99 = _dec(summary.get("var_99_pct"), "var_99_pct", minimum=_ZERO)
+    cvar99 = _dec(summary.get("cvar_99_pct"), "cvar_99_pct", minimum=_ZERO)
+    cf_var99 = _dec(summary.get("cornish_fisher_var_99_pct", summary.get("var_99_pct")), "cornish_fisher_var_99_pct", minimum=_ZERO)
+    worst_dd = _dec(crisis_stress.get("worst_drawdown_pct", "0"), "worst_drawdown_pct", minimum=_ZERO)
+    survived = _integer(summary.get("survived_crises_count"), "survived_crises_count", 0)
+    total_crises = _integer(summary.get("crises_total"), "crises_total", 1)
+    equity = _dec(summary.get("total_equity_usd"), "total_equity_usd", minimum=_ZERO)
+    hhi_venue = _dec(summary.get("hhi_venue"), "hhi_venue", minimum=_ZERO, maximum=_ONE)
+    risk_grade = str(summary.get("risk_grade", "F"))
+    if risk_grade not in {"A", "B", "C", "D", "F"}:
+        raise PortfolioRiskError("invalid risk_grade in portfolio risk snapshot")
+    vuln = tuple(sorted(str(v) for v in summary.get("liquidation_vulnerable_venues", ())))
+    flags = tuple(str(f) for f in summary.get("concentration_flags", ()))
+
+    return {
+        "pillar": "portfolio_risk",
+        "source_schema": SCHEMA,
+        "timestamp_ms": as_of_ms,
+        "risk_grade": risk_grade,
+        "var_95_pct": var95,
+        "var_99_pct": var99,
+        "es_99_pct": cvar99,
+        "cornish_fisher_var_99_pct": cf_var99,
+        "dd_velocity_pct_per_day": _q(dd_vel, Q_PCT),
+        "stress_loss_pct": worst_dd,
+        "worst_crisis": str(summary.get("worst_crisis", "")),
+        "survived_crises_count": survived,
+        "crises_total": total_crises,
+        "liquidation_vulnerable_venues": list(vuln),
+        "total_equity_usd": equity,
+        "hhi_venue": hhi_venue,
+        "concentration_flags": list(flags),
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+
+
+def apply_mesh_overlay_to_portfolio_risk(
+    snapshot: Mapping[str, Any],
+    *,
+    mesh_defcon: str = "DEFCON_5_NOMINAL",
+    global_gross_cap_multiplier: object = Decimal(1),
+    quarantined_venues: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Opt-in Wave 30-A hook: attach non-destructive mesh cap/quarantine overlay to a risk snapshot."""
+    if not isinstance(snapshot, Mapping) or not verify_snapshot_sha256(snapshot):
+        raise PortfolioRiskError("cannot overlay unverified portfolio risk snapshot")
+    if not isinstance(mesh_defcon, str) or mesh_defcon not in _MESH_DEFCON_LEVELS:
+        raise PortfolioRiskError(f"unknown mesh_defcon {mesh_defcon!r}")
+    cap_mult = _dec(global_gross_cap_multiplier, "global_gross_cap_multiplier", minimum=_ZERO, maximum=_ONE)
+    q_venues = sorted({str(v).strip().lower() for v in quarantined_venues if isinstance(v, str) and v.strip()})
+    equity = _dec(snapshot["summary"]["total_equity_usd"], "total_equity_usd", minimum=_ZERO)
+    vuln = {str(v).strip().lower() for v in snapshot["summary"].get("liquidation_vulnerable_venues", ())}
+    with localcontext(_CTX):
+        effective_cap_usd = _q(equity * cap_mult, Q_USD)
+    out = json.loads(json.dumps(snapshot))
+    out["mesh_overlay"] = {
+        "mesh_defcon": mesh_defcon,
+        "global_gross_cap_multiplier": format(_q(cap_mult, Q_PCT), "f"),
+        "effective_equity_cap_usd": format(effective_cap_usd, "f"),
+        "quarantined_venues": q_venues,
+        "quarantined_vulnerable_overlap": sorted(vuln & set(q_venues)),
+        "new_risk_allowed": mesh_defcon != "DEFCON_1_LOCKDOWN" and cap_mult > _ZERO,
+        "reduce_only_always_allowed": True,
+        "halt_always_allowed": True,
+        "flatten_always_allowed": True,
+    }
+    return out
+
+
 SAMPLE_NOW_MS = 1_795_651_200_000  # 2026-11-26T00:00:00Z, fixed so the sample is reproducible
 
 
