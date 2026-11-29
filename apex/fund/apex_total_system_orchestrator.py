@@ -171,12 +171,15 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
+import hmac
+import importlib
 import itertools
 import json
 import math
 import random
+import re
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from apex.trials import REGISTRY_TRIALS
@@ -186,8 +189,10 @@ from apex.trials import REGISTRY_TRIALS
 # ---------------------------------------------------------------------------
 ENGINE_ID: str = "APEX_WAVE15_TOTAL_SYSTEM_ORCHESTRATOR"
 ENGINE_VERSION: str = "15.5.0"
+PAPER_SHADOW_ONLY: bool = True
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 LIVE_ORDER_CAPABLE: bool = False
+ORCHESTRATOR_MATRIX_SCHEMA: str = "apex.total_system_orchestrator.v1"
 CANDIDATE_STATUS: str = "UNREGISTERED_RESEARCH_CANDIDATE"
 FEE_SCHEDULE_VERIFIED: bool = False
 ADVISORY_ONLY: bool = True
@@ -5581,12 +5586,838 @@ def build_total_system_summary(
     return payload_no_hash
 
 
+# ===========================================================================
+# Wave 29-D (Pure Lane A): APEX Neural System Readiness & Coverage Matrix
+# Schema: `apex.total_system_orchestrator.v1`
+# Strictly `PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`, zero I/O
+# in pure composition mode, exact Decimal arithmetic, viewer-safe zero-secret.
+# ===========================================================================
+_W29D_Q2: Decimal = Decimal("0.01")
+_W29D_Q4: Decimal = Decimal("0.0001")
+_W29D_ZERO: Decimal = Decimal("0")
+_W29D_HUNDRED: Decimal = Decimal("100")
+
+_W29D_URL_RE = re.compile(r"""(?:https?|wss?|ftp)://[^\s<>"'\x60\\)\]}]+""", re.IGNORECASE)
+_W29D_HEX64_RE = re.compile(r"\b0x[0-9a-fA-F]{64}\b")
+_W29D_EVM_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{40}\b")
+_W29D_PEM_RE = re.compile(r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END\s+[A-Z0-9 ]*PRIVATE KEY-----|$)")
+_W29D_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE)
+_W29D_API_TOKEN_RE = re.compile(
+    r"(?:\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b|\bgh[pousr]_[A-Za-z0-9]{16,}\b|\bAKIA[0-9A-Z]{16}\b)"
+)
+_W29D_BASE58_RE = re.compile(r"(?<![A-Za-z0-9_/-])[1-9A-HJ-NP-Za-km-z]{32,44}(?![A-Za-z0-9_/-])")
+_W29D_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\{1,2}(?:Users|Windows|Program Files|Temp)\\[^\s\"']+|"
+    r"[A-Za-z]:/(?:Users|Windows|Program Files|Temp)/[^\s\"']+|"
+    r"/(?:Users|home|root|var/tmp|tmp)/[^\s\"']+)"
+)
+_W29D_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:private[_-]?key|secret|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|bearer|mnemonic|seed[_-]?phrase|cookie|rpc[_-]?url|ws[_-]?url|webhook|"
+    r"wallet[_-]?addr|pubkey|signer|deployer[_-]?key|operator[_-]?key|agent[_-]?key|raw[_-]?url)"
+)
+
+_W29D_EXPECTED_PAPER_BOOKS: Tuple[str, ...] = (
+    "grand_main_stack",
+    "live_edge_book",
+    "carry_book",
+    "omni_market_stack",
+    "unified_real_stack",
+    "live_marathon",
+    "multi_sleeve_stack",
+    "master_all_stacks",
+    "specialist_matrix",
+    "edge_scanner",
+    "xarb_engine",
+    "onchain_mev",
+    "hyperlend_keeper",
+    "solana_jito_extractor",
+    "bubblemap_alpha",
+    "max_profit_blueprint",
+    "mev_bot",
+    "mev_measured",
+    "sol_jito_bot",
+    "meme_jito_bot",
+    "usd_rate_map",
+    "weather_markets",
+)
+
+
+@dataclass(frozen=True)
+class MasterDeskSpec:
+    """Canonical specification for one of APEX's 10 Master Strategy desks (§9)."""
+
+    desk_id: str
+    display_name: str
+    domain_tags: Tuple[str, ...]
+    anchor_modules: Tuple[str, ...]
+    mapped_paper_books: Tuple[str, ...]
+    mapped_bots: Tuple[str, ...]
+    priority_tier: str
+
+
+@dataclass(frozen=True)
+class StandaloneBotOrchestratorSpec:
+    """Canonical specification for one of APEX's 11 standalone bots."""
+
+    bot_id: str
+    lane: str
+    host_region: str
+    desk_id: str
+    expected_runner: str
+    mapped_paper_book: str
+
+
+@dataclass(frozen=True)
+class CrossDeskCouplingSpec:
+    """Canonical specification for one of APEX's 15 Master Strategy cross-desk couplings."""
+
+    coupling_id: str
+    section_ref: str
+    source_desk_id: str
+    target_desk_id: str
+    is_safety_veto: bool
+    summary: str
+
+
+MASTER_TEN_DESKS: Tuple[MasterDeskSpec, ...] = (
+    MasterDeskSpec(
+        desk_id="D01_TREND",
+        display_name="1. Trend Desk",
+        domain_tags=("alpha", "strategies", "fund", "risk"),
+        anchor_modules=("apex/roc_reset.py", "apex/bayes_v2.py", "apex/fund/ma_trend.py", "apex/stop_throttle_study.py"),
+        mapped_paper_books=("grand_main_stack", "live_marathon"),
+        mapped_bots=(),
+        priority_tier="CORE_PRIMARY",
+    ),
+    MasterDeskSpec(
+        desk_id="D02_CARRY",
+        display_name="2. Carry Desk",
+        domain_tags=("live_lane_b_readonly_count", "fund", "rates"),
+        anchor_modules=("apex/live/stack_exec.py", "apex/carry_exec/engine.py", "apex/fund/carry_forward_book.py", "apex/cross_venue.py"),
+        mapped_paper_books=("carry_book", "xarb_engine"),
+        mapped_bots=(),
+        priority_tier="CORE_PRIMARY",
+    ),
+    MasterDeskSpec(
+        desk_id="D03_FADE_SHOCKS",
+        display_name="3. Fade & Shocks Desk",
+        domain_tags=("strategies", "alpha", "fund"),
+        anchor_modules=("apex/fade_forward.py", "apex/fade_cross_only.py", "apex/fade_residual.py", "apex/buy_the_breakers.py"),
+        mapped_paper_books=("live_edge_book", "multi_sleeve_stack"),
+        mapped_bots=(),
+        priority_tier="CORE_PRIMARY",
+    ),
+    MasterDeskSpec(
+        desk_id="D04_MEME",
+        display_name="4. Meme Desk (M1-M10 + H1-H2)",
+        domain_tags=("meme_desk", "standalone_bots", "rust_speed_stack"),
+        anchor_modules=("apex/meme_shield.py", "apex/meme_desk/sniper_engine.py", "apex/meme_desk/copy_grad_rot.py", "apex/meme_desk/shadow_runner.py"),
+        mapped_paper_books=("meme_jito_bot", "bubblemap_alpha"),
+        mapped_bots=("meme_jito_bot",),
+        priority_tier="HIGH_CONVEXITY",
+    ),
+    MasterDeskSpec(
+        desk_id="D05_LIQ_ORACLE",
+        display_name="5. Liquidation & Oracle Desk (O1-O4)",
+        domain_tags=("liq_desk", "standalone_bots", "rust_speed_stack"),
+        anchor_modules=("apex/liq_desk/cascade_and_radar.py", "apex/oev_oracle_engine.py", "apex/mev_liquidation_queue.py", "apex/mev_ops_telemetry.py"),
+        mapped_paper_books=("mev_bot", "mev_measured", "onchain_mev", "hyperlend_keeper", "sol_jito_bot", "solana_jito_extractor"),
+        mapped_bots=("mev_bot", "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "pga_gas_optimizer", "sol_jito_bot", "hypercore_evm_arb"),
+        priority_tier="ZERO_CAP_PRIMARY",
+    ),
+    MasterDeskSpec(
+        desk_id="D06_RATE",
+        display_name="6. Rate Desk (R1-R3)",
+        domain_tags=("rates", "options"),
+        anchor_modules=("apex/rates/usd_rate_map.py", "apex/treasury_yield_engine.py"),
+        mapped_paper_books=("usd_rate_map",),
+        mapped_bots=(),
+        priority_tier="TREASURY_SPINE",
+    ),
+    MasterDeskSpec(
+        desk_id="D07_GROUND_TRUTH",
+        display_name="7. Ground-Truth Desk (G1-G3)",
+        domain_tags=("ground_truth",),
+        anchor_modules=("apex/ground_truth/thermal_and_onchain.py", "apex/onchain_flow_engine.py"),
+        mapped_paper_books=("edge_scanner",),
+        mapped_bots=(),
+        priority_tier="SIGNAL_INTELLIGENCE",
+    ),
+    MasterDeskSpec(
+        desk_id="D08_SESSION",
+        display_name="8. Session Desk (S1-S3)",
+        domain_tags=("sessions", "execution"),
+        anchor_modules=("apex/sessions/session_desk.py", "apex/hour_season.py", "apex/holiday_calendars_global.py"),
+        mapped_paper_books=("omni_market_stack", "unified_real_stack"),
+        mapped_bots=(),
+        priority_tier="STRUCTURAL_ALPHA",
+    ),
+    MasterDeskSpec(
+        desk_id="D09_PREDICTION_WEATHER",
+        display_name="9. Prediction & Weather Desk (I2, H16)",
+        domain_tags=("ground_truth", "options"),
+        anchor_modules=("apex/weather_markets.py", "apex/prediction_arb_engine.py"),
+        mapped_paper_books=("weather_markets",),
+        mapped_bots=(),
+        priority_tier="UNCORRELATED_ALPHA",
+    ),
+    MasterDeskSpec(
+        desk_id="D10_FLOW_DETECTIVE",
+        display_name="10. Flow & Detective Desk (H1-H16, TWAP, Depeg)",
+        domain_tags=("ground_truth", "micro", "standalone_bots"),
+        anchor_modules=("apex/detective_funding_loops.py", "apex/flow_calendar_desk.py", "apex/twap_lifecycle.py", "apex/master_couplings_engine.py"),
+        mapped_paper_books=("master_all_stacks", "specialist_matrix", "max_profit_blueprint"),
+        mapped_bots=("stablecoin_depeg_bot",),
+        priority_tier="CROSS_DESK_FABRIC",
+    ),
+)
+
+STANDALONE_ELEVEN_BOTS: Tuple[StandaloneBotOrchestratorSpec, ...] = (
+    StandaloneBotOrchestratorSpec("mev_bot", "LANE_B", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "mev_bot/hyperevm_ws_keeper.mjs", "mev_bot"),
+    StandaloneBotOrchestratorSpec("sui_mev_bot", "LANE_A", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "sui_mev_bot/sui_keeper.mjs", "sui_mev_bot"),
+    StandaloneBotOrchestratorSpec("keepers_evm", "LANE_A", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "keepers_evm/keeper_runner.mjs", "keepers_evm"),
+    StandaloneBotOrchestratorSpec("evm_hidden_edges_bot", "LANE_A", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "evm_hidden_edges_bot/hidden_edges_runner.mjs", "evm_hidden_edges_bot"),
+    StandaloneBotOrchestratorSpec("univ4_fluid_bot", "LANE_A", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "univ4_fluid_bot/univ4_fluid_runner.mjs", "univ4_fluid_bot"),
+    StandaloneBotOrchestratorSpec("oracle_rebase_bot", "LANE_A", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "oracle_rebase_bot/oracle_rebase_runner.mjs", "oracle_rebase_bot"),
+    StandaloneBotOrchestratorSpec("pga_gas_optimizer", "LANE_A", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "pga_gas_optimizer/pga_runner.mjs", "pga_gas_optimizer"),
+    StandaloneBotOrchestratorSpec("sol_jito_bot", "LANE_A", "Frankfurt/Amsterdam/NY", "D05_LIQ_ORACLE", "sol_jito_bot/sol_jito_runner.mjs", "sol_jito_bot"),
+    StandaloneBotOrchestratorSpec("meme_jito_bot", "LANE_A", "Frankfurt/Amsterdam/NY", "D04_MEME", "meme_jito_bot/meme_jito_runner.mjs", "meme_jito_bot"),
+    StandaloneBotOrchestratorSpec("stablecoin_depeg_bot", "LANE_A", "Tokyo (ap-northeast-1)", "D10_FLOW_DETECTIVE", "stablecoin_depeg_bot/depeg_runner.mjs", "stablecoin_depeg_bot"),
+    StandaloneBotOrchestratorSpec("hypercore_evm_arb", "LANE_A", "Tokyo (ap-northeast-1)", "D05_LIQ_ORACLE", "hypercore_evm_arb/hypercore_arb_runner.mjs", "hypercore_evm_arb"),
+)
+
+MASTER_FIFTEEN_COUPLINGS: Tuple[CrossDeskCouplingSpec, ...] = (
+    CrossDeskCouplingSpec("C01_SHIELD_X_PERPS", "S8#1", "D04_MEME", "D03_FADE_SHOCKS", False, "Meme Shield rot score -> HL meme perp short"),
+    CrossDeskCouplingSpec("C02_ROC_RESET_X_CARRY", "S8#2", "D01_TREND", "D02_CARRY", False, "Trend/MA200 filter gating carry long legs"),
+    CrossDeskCouplingSpec("C03_WHALE_X_ROC_RESET", "S8#3", "D04_MEME", "D01_TREND", False, "Vetted wallet-book confluence gating trend entries"),
+    CrossDeskCouplingSpec("C04_TWAP_X_FADE_VETO", "S8#4", "D10_FLOW_DETECTIVE", "D03_FADE_SHOCKS", True, "Hard veto blocking weekend fade against active HL TWAP"),
+    CrossDeskCouplingSpec("C05_WEATHER_X_ENERGY_XYZ", "S8#5", "D09_PREDICTION_WEATHER", "D08_SESSION", False, "Extreme weather ensemble anomaly -> xyz energy perp bias"),
+    CrossDeskCouplingSpec("C06_DISTRESS_X_CARRY", "S8#6", "D10_FLOW_DETECTIVE", "D02_CARRY", False, "Depeg-with-redemption paired with extreme perp funding carry"),
+    CrossDeskCouplingSpec("C07_SHIELD_M1_M3_CONFLUENCE", "S8#7", "D04_MEME", "D04_MEME", False, "M1 sniper + M3 smart-wallet same-slot confluence with Shield override"),
+    CrossDeskCouplingSpec("C08_M2_INVERSE_FACTORY_BLACKLIST", "S8#8", "D04_MEME", "D04_MEME", True, "M2 factory signature hard never-buy blacklist to M1/M3/M4"),
+    CrossDeskCouplingSpec("C09_RATE_X_CARRY", "S8#9", "D06_RATE", "D02_CARRY", False, "European box-financed carry active only when spread >= 2%/yr"),
+    CrossDeskCouplingSpec("C10_BOX_STRESS_X_ALL", "S8#10", "D06_RATE", "ALL_DESKS", True, "Box-spread stress spike >= 100 bp cuts leverage across all desks"),
+    CrossDeskCouplingSpec("C11_O2_CASCADE_VETO_X_FADE", "S8#11", "D05_LIQ_ORACLE", "D03_FADE_SHOCKS", True, "Hard veto blocking weekend fade into dense HL liquidation clusters"),
+    CrossDeskCouplingSpec("C12_G2_X_M5_HIGH_CONVICTION_SHORT", "S8#12", "D07_GROUND_TRUTH", "D04_MEME", False, "On-chain rot + unlock CEX inflow -> high-conviction short"),
+    CrossDeskCouplingSpec("C13_S3_X_ROC_RESET", "S8#13", "D08_SESSION", "D01_TREND", False, "Measured session-drift window gating trend entries"),
+    CrossDeskCouplingSpec("C14_O1_X_MEME_COLLAPSE_LIQ", "S8#14", "D04_MEME", "D05_LIQ_ORACLE", False, "Memecoin collapse routes into Meme exit + O1 liquidation watch"),
+    CrossDeskCouplingSpec("C15_G1_X_S1_THERMAL_OVERNIGHT", "S8#15", "D07_GROUND_TRUTH", "D08_SESSION", False, "Point-in-time AI roof thermal gap entered in overnight session"),
+)
+
+
+def _w29d_pct(numerator: int, denominator: int) -> Decimal:
+    if denominator <= 0:
+        return Decimal("0.00")
+    return ((Decimal(numerator) * _W29D_HUNDRED) / Decimal(denominator)).quantize(_W29D_Q2, rounding=ROUND_HALF_UP)
+
+
+def _w29d_dec_str(val: Decimal, places: Decimal = _W29D_Q2) -> str:
+    q = val.quantize(places, rounding=ROUND_HALF_UP)
+    if q == _W29D_ZERO:
+        return "0.00" if places == _W29D_Q2 else "0.0000"
+    return format(q, "f")
+
+
+def _w29d_safe_dec(raw: Any, default: Decimal = _W29D_ZERO) -> Decimal:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        d = Decimal(str(raw).strip())
+        return d if d.is_finite() else default
+    except (InvalidOperation, ValueError):
+        return default
+
+
+def _w29d_looks_like_base58(tok: str) -> bool:
+    n = len(tok)
+    if n < 32 or n > 44:
+        return False
+    has_digit = any(ch.isdigit() for ch in tok)
+    has_upper = any("A" <= ch <= "Z" for ch in tok)
+    has_lower = any("a" <= ch <= "z" for ch in tok)
+    return (has_digit and (has_upper or has_lower)) or (n >= 40 and has_upper and has_lower)
+
+
+def _w29d_scrub_text(text: str) -> str:
+    out = _W29D_PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    out = _W29D_URL_RE.sub("[REDACTED_URL]", out)
+    out = _W29D_BEARER_RE.sub("Bearer [REDACTED]", out)
+    out = _W29D_API_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    out = _W29D_HEX64_RE.sub("[REDACTED_HEX64]", out)
+    out = _W29D_EVM_ADDR_RE.sub(lambda m: m.group(0)[:6] + "..." + m.group(0)[-4:], out)
+    out = _W29D_BASE58_RE.sub(
+        lambda m: (m.group(0)[:4] + "..." + m.group(0)[-4:]) if _w29d_looks_like_base58(m.group(0)) else m.group(0),
+        out,
+    )
+    out = _W29D_HOST_PATH_RE.sub("<redacted-path>", out)
+    return out
+
+
+def _w29d_sanitize_obj(obj: Any) -> Any:
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        return obj
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal in orchestrator matrix: {obj!r}")
+        return format(obj, "f")
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in orchestrator matrix: {obj!r}")
+        return 0.0 if abs(obj) < 1e-15 else obj
+    if isinstance(obj, str):
+        return _w29d_scrub_text(obj)
+    if isinstance(obj, Mapping):
+        clean: Dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _W29D_SENSITIVE_KEY_RE.search(ks):
+                continue
+            clean[ks] = _w29d_sanitize_obj(v)
+        return clean
+    if isinstance(obj, (list, tuple)):
+        return [_w29d_sanitize_obj(x) for x in obj]
+    return _w29d_scrub_text(str(obj))
+
+
+def _w29d_assert_viewer_safe(payload_no_hash: Mapping[str, Any]) -> None:
+    raw = dumps_strict_json(payload_no_hash)
+    if _W29D_URL_RE.search(raw):
+        raise ValueError("Viewer safety violation: raw URL detected in orchestrator matrix")
+    if _W29D_HEX64_RE.search(raw):
+        raise ValueError("Viewer safety violation: 0x64 secret literal detected in orchestrator matrix")
+    if _W29D_EVM_ADDR_RE.search(raw):
+        raise ValueError("Viewer safety violation: unmasked 0x address detected in orchestrator matrix")
+    if _W29D_PEM_RE.search(raw) or _W29D_API_TOKEN_RE.search(raw) or _W29D_BEARER_RE.search(raw):
+        raise ValueError("Viewer safety violation: secret credential pattern detected in orchestrator matrix")
+    if _W29D_HOST_PATH_RE.search(raw):
+        raise ValueError("Viewer safety violation: raw host path detected in orchestrator matrix")
+    for m in _W29D_BASE58_RE.finditer(raw):
+        if _w29d_looks_like_base58(m.group(0)):
+            raise ValueError("Viewer safety violation: unmasked Base58 address detected in orchestrator matrix")
+
+
+def verify_orchestrator_matrix_integrity(matrix: Mapping[str, Any]) -> bool:
+    """Verify the deterministic SHA-256 integrity seal of an `apex.total_system_orchestrator.v1` matrix."""
+    expected = matrix.get("matrix_sha256")
+    if not isinstance(expected, str) or len(expected) != 64:
+        return False
+    body = {k: v for k, v in matrix.items() if k != "matrix_sha256"}
+    actual = hashlib.sha256(dumps_strict_json(body).encode("utf-8")).hexdigest()
+    return hmac.compare_digest(actual, expected)
+
+
+def build_total_system_orchestrator_matrix(
+    estate_snapshot: Optional[Mapping[str, Any]] = None,
+    *,
+    repo_root: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+    now_utc: Optional[Any] = None,
+    stale_after_minutes: Union[Decimal, int, str] = "120.00",
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Compose Estate Catalog + Live 22 Paper Books + 10 Desks + 11 Bots + 15 Couplings.
+
+    Returns the canonical viewer-safe **APEX Neural System Readiness & Coverage Matrix**
+    (`schema = "apex.total_system_orchestrator.v1"`), strictly `PAPER_SHADOW_ONLY = True`,
+    `LIVE_ORDER_CAPABLE = False`, zero order submission.
+
+    When `estate_snapshot` is provided directly, executes 100% pure deterministic logic
+    with zero disk I/O or wall-clock access. When `estate_snapshot` is `None`, delegates
+    read-only snapshotting to `apex.estate_full_telemetry_harvester.build_total_estate_snapshot`.
+    """
+    guard_paper_shadow_only(live=live)
+
+    if estate_snapshot is None:
+        harvester = importlib.import_module("apex.estate_full_telemetry_harvester")
+        snapshot: Mapping[str, Any] = harvester.build_total_estate_snapshot(
+            repo_root=repo_root,
+            state_dir=state_dir,
+            now_utc=now_utc,
+            stale_after_minutes=stale_after_minutes,
+            live=False,
+        )
+    else:
+        if not isinstance(estate_snapshot, Mapping):
+            raise TypeError("estate_snapshot must be a mapping produced by build_total_estate_snapshot")
+        snapshot = estate_snapshot
+
+    catalog = snapshot.get("estate_catalog") if isinstance(snapshot.get("estate_catalog"), Mapping) else {}
+    paper_books_raw = snapshot.get("live_paper_books") if isinstance(snapshot.get("live_paper_books"), Mapping) else {}
+
+    modules_list = catalog.get("modules") if isinstance(catalog.get("modules"), list) else []
+    present_paths: set[str] = {
+        str(m.get("rel_path")) for m in modules_list if isinstance(m, Mapping) and m.get("rel_path")
+    }
+    domain_counts_raw = catalog.get("domain_counts") if isinstance(catalog.get("domain_counts"), Mapping) else {}
+    domain_counts = {str(k): int(v) for k, v in sorted(domain_counts_raw.items()) if isinstance(v, int)}
+    bot_counts_raw = catalog.get("standalone_bot_counts") if isinstance(catalog.get("standalone_bot_counts"), Mapping) else {}
+    bot_counts = {str(k): int(v) for k, v in sorted(bot_counts_raw.items()) if isinstance(v, int)}
+    conn = catalog.get("connectivity_graph") if isinstance(catalog.get("connectivity_graph"), Mapping) else {}
+    flags = catalog.get("flags_summary") if isinstance(catalog.get("flags_summary"), Mapping) else {}
+    lane_b_ro = catalog.get("live_lane_b_readonly_summary") if isinstance(catalog.get("live_lane_b_readonly_summary"), Mapping) else {}
+
+    books_list = paper_books_raw.get("books") if isinstance(paper_books_raw.get("books"), list) else []
+    book_by_name: Dict[str, Mapping[str, Any]] = {
+        str(b.get("book_name")): b for b in books_list if isinstance(b, Mapping) and b.get("book_name")
+    }
+    degraded_clean_ci = bool(paper_books_raw.get("degraded_clean_ci", not bool(paper_books_raw.get("state_dir_exists", False))))
+    global_halt_present = bool(paper_books_raw.get("global_halt_present", False))
+    expected_books = int(paper_books_raw.get("expected_book_count", len(_W29D_EXPECTED_PAPER_BOOKS)))
+    hc_raw = paper_books_raw.get("health_counts") if isinstance(paper_books_raw.get("health_counts"), Mapping) else {}
+    health_counts = {
+        "LIVE_FRESH": int(hc_raw.get("LIVE_FRESH", 0)),
+        "STALE": int(hc_raw.get("STALE", 0)),
+        "EMPTY_OR_OFFLINE": int(hc_raw.get("EMPTY_OR_OFFLINE", 0)),
+        "DATA_CORRUPT": int(hc_raw.get("DATA_CORRUPT", 0)),
+    }
+    totals_raw = paper_books_raw.get("totals") if isinstance(paper_books_raw.get("totals"), Mapping) else {}
+    total_equity = _w29d_safe_dec(totals_raw.get("equity_usd"), _W29D_ZERO)
+    total_pnl = _w29d_safe_dec(totals_raw.get("pnl_usd"), _W29D_ZERO)
+    total_open_positions = int(totals_raw.get("open_positions", 0))
+
+    # 1. Evaluate 10 Master Strategy Desks
+    desks_matrix: List[Dict[str, Any]] = []
+    desk_code_ready_map: Dict[str, bool] = {}
+    desk_live_fresh_map: Dict[str, bool] = {}
+    desks_code_present = 0
+    desks_live_wired = 0
+
+    for spec in MASTER_TEN_DESKS:
+        present_anchors = [p for p in spec.anchor_modules if p in present_paths]
+        missing_anchors = [p for p in spec.anchor_modules if p not in present_paths]
+        code_pct = _w29d_pct(len(present_anchors), len(spec.anchor_modules))
+        code_ready = len(present_anchors) > 0 and len(missing_anchors) == 0
+
+        mapped_books_status: List[Dict[str, Any]] = []
+        fresh_books_n = 0
+        stale_books_n = 0
+        corrupt_books_n = 0
+        for bk_name in spec.mapped_paper_books:
+            rec = book_by_name.get(bk_name)
+            st = str(rec.get("health_status", "ABSENT")) if rec is not None else "ABSENT"
+            if st == "LIVE_FRESH":
+                fresh_books_n += 1
+            elif st == "STALE":
+                stale_books_n += 1
+            elif st == "DATA_CORRUPT":
+                corrupt_books_n += 1
+            mapped_books_status.append({
+                "book_name": bk_name,
+                "health_status": st,
+                "equity_usd": rec.get("equity_usd") if rec is not None else None,
+                "pnl_usd": rec.get("pnl_usd") if rec is not None else None,
+            })
+
+        live_book_pct = _w29d_pct(fresh_books_n, len(spec.mapped_paper_books))
+        readiness_score = (code_pct * Decimal("0.55") + live_book_pct * Decimal("0.45")).quantize(_W29D_Q2, rounding=ROUND_HALF_UP)
+
+        if corrupt_books_n > 0:
+            tier = "DEGRADED_DATA_ALERT"
+        elif code_ready and fresh_books_n == len(spec.mapped_paper_books) and len(spec.mapped_paper_books) > 0:
+            tier = "LIVE_WIRED"
+        elif code_ready and fresh_books_n > 0:
+            tier = "PARTIAL_LIVE_WIRED"
+        elif code_ready and stale_books_n > 0:
+            tier = "STALE_TELEMETRY"
+        elif code_ready:
+            tier = "CODE_READY_NEEDS_TELEMETRY"
+        elif len(present_anchors) > 0:
+            tier = "PARTIAL_CODE_BUILD"
+        else:
+            tier = "MISSING"
+
+        desk_code_ready_map[spec.desk_id] = code_ready
+        desk_live_fresh_map[spec.desk_id] = fresh_books_n > 0
+        if code_ready:
+            desks_code_present += 1
+        if fresh_books_n > 0:
+            desks_live_wired += 1
+
+        desks_matrix.append({
+            "desk_id": spec.desk_id,
+            "display_name": spec.display_name,
+            "priority_tier": spec.priority_tier,
+            "domain_tags": list(spec.domain_tags),
+            "anchor_modules_expected": len(spec.anchor_modules),
+            "anchor_modules_present": len(present_anchors),
+            "missing_anchor_modules": missing_anchors,
+            "code_presence_pct": _w29d_dec_str(code_pct),
+            "mapped_paper_books": mapped_books_status,
+            "mapped_bots": list(spec.mapped_bots),
+            "live_book_wiring_pct": _w29d_dec_str(live_book_pct),
+            "readiness_score_pct": _w29d_dec_str(readiness_score),
+            "readiness_tier": tier,
+        })
+
+    # 2. Evaluate 11 Standalone Bots
+    bots_matrix: List[Dict[str, Any]] = []
+    bots_code_present = 0
+    bots_telemetry_fresh = 0
+    for bspec in STANDALONE_ELEVEN_BOTS:
+        src_count = bot_counts.get(bspec.bot_id, 0)
+        runner_present = bspec.expected_runner in present_paths
+        code_present = src_count > 0 or runner_present
+        bk = book_by_name.get(bspec.mapped_paper_book)
+        tel_status = str(bk.get("health_status", "ABSENT")) if bk is not None else "ABSENT"
+        if code_present:
+            bots_code_present += 1
+        if tel_status == "LIVE_FRESH":
+            bots_telemetry_fresh += 1
+
+        if tel_status == "DATA_CORRUPT":
+            bot_tier = "DEGRADED_DATA_ALERT"
+        elif code_present and tel_status == "LIVE_FRESH":
+            bot_tier = "SHADOW_LIVE_FRESH"
+        elif code_present and tel_status == "STALE":
+            bot_tier = "STALE_TELEMETRY"
+        elif code_present:
+            bot_tier = "DISARMED_CODE_READY_NO_TELEMETRY"
+        else:
+            bot_tier = "MISSING"
+
+        bots_matrix.append({
+            "bot_id": bspec.bot_id,
+            "lane": bspec.lane,
+            "host_region": bspec.host_region,
+            "desk_id": bspec.desk_id,
+            "expected_runner": bspec.expected_runner,
+            "runner_present": runner_present,
+            "source_file_count": src_count,
+            "code_present": code_present,
+            "mapped_paper_book": bspec.mapped_paper_book,
+            "telemetry_health": tel_status,
+            "readiness_tier": bot_tier,
+        })
+
+    # 3. Evaluate 15 Cross-Desk Couplings
+    couplings_engine_present = "apex/master_couplings_engine.py" in present_paths
+    couplings_matrix: List[Dict[str, Any]] = []
+    couplings_code_wired = 0
+    couplings_live_backed = 0
+    unbacked_safety_vetoes: List[str] = []
+
+    all_desks_ready = desks_code_present == len(MASTER_TEN_DESKS)
+    any_desk_fresh = desks_live_wired > 0
+
+    for cspec in MASTER_FIFTEEN_COUPLINGS:
+        src_code = desk_code_ready_map.get(cspec.source_desk_id, False)
+        tgt_code = all_desks_ready if cspec.target_desk_id == "ALL_DESKS" else desk_code_ready_map.get(cspec.target_desk_id, False)
+        code_wired = couplings_engine_present and src_code and tgt_code
+
+        src_live = desk_live_fresh_map.get(cspec.source_desk_id, False)
+        tgt_live = any_desk_fresh if cspec.target_desk_id == "ALL_DESKS" else desk_live_fresh_map.get(cspec.target_desk_id, False)
+        live_backed = code_wired and src_live and tgt_live
+
+        if code_wired:
+            couplings_code_wired += 1
+        if live_backed:
+            couplings_live_backed += 1
+        if cspec.is_safety_veto and not live_backed:
+            unbacked_safety_vetoes.append(cspec.coupling_id)
+
+        couplings_matrix.append({
+            "coupling_id": cspec.coupling_id,
+            "section_ref": cspec.section_ref,
+            "source_desk_id": cspec.source_desk_id,
+            "target_desk_id": cspec.target_desk_id,
+            "is_safety_veto": cspec.is_safety_veto,
+            "summary": cspec.summary,
+            "engine_present": couplings_engine_present,
+            "code_wired": code_wired,
+            "telemetry_backed": live_backed,
+            "status": "LIVE_BACKED" if live_backed else ("CODE_WIRED_OFFLINE" if code_wired else "PARTIAL_OR_MISSING"),
+        })
+
+    # 4. Compute exact Decimal Coverage & Live Wiring %
+    books_fresh_pct = _w29d_pct(health_counts["LIVE_FRESH"], expected_books)
+    books_discovered_pct = _w29d_pct(len(books_list), expected_books)
+    desks_code_pct = _w29d_pct(desks_code_present, len(MASTER_TEN_DESKS))
+    desks_live_pct = _w29d_pct(desks_live_wired, len(MASTER_TEN_DESKS))
+    bots_code_pct = _w29d_pct(bots_code_present, len(STANDALONE_ELEVEN_BOTS))
+    bots_live_pct = _w29d_pct(bots_telemetry_fresh, len(STANDALONE_ELEVEN_BOTS))
+    couplings_code_pct = _w29d_pct(couplings_code_wired, len(MASTER_FIFTEEN_COUPLINGS))
+    couplings_live_pct = _w29d_pct(couplings_live_backed, len(MASTER_FIFTEEN_COUPLINGS))
+
+    code_arch_coverage_pct = (
+        desks_code_pct * Decimal("0.35")
+        + bots_code_pct * Decimal("0.35")
+        + couplings_code_pct * Decimal("0.30")
+    ).quantize(_W29D_Q2, rounding=ROUND_HALF_UP)
+
+    live_wiring_coverage_pct = (
+        books_fresh_pct * Decimal("0.40")
+        + desks_live_pct * Decimal("0.25")
+        + bots_live_pct * Decimal("0.20")
+        + couplings_live_pct * Decimal("0.15")
+    ).quantize(_W29D_Q2, rounding=ROUND_HALF_UP)
+
+    overall_neural_readiness_pct = (
+        code_arch_coverage_pct * Decimal("0.50") + live_wiring_coverage_pct * Decimal("0.50")
+    ).quantize(_W29D_Q2, rounding=ROUND_HALF_UP)
+
+    if health_counts["DATA_CORRUPT"] > 0 or health_counts["STALE"] > 0:
+        readiness_status = "DEGRADED_STALE_OR_CORRUPT"
+    elif live_wiring_coverage_pct >= Decimal("75.00") and code_arch_coverage_pct >= Decimal("90.00"):
+        readiness_status = "NEURAL_LIVE_GREEN"
+    elif code_arch_coverage_pct >= Decimal("90.00") and live_wiring_coverage_pct == _W29D_ZERO:
+        readiness_status = "CODE_COMPLETE_TELEMETRY_OFFLINE"
+    elif live_wiring_coverage_pct > _W29D_ZERO:
+        readiness_status = "PARTIAL_LIVE_WIRING"
+    else:
+        readiness_status = "PARTIAL_BUILD"
+
+    # 5. Deterministic Blind-Spot Alerts
+    blind_spot_alerts: List[Dict[str, Any]] = []
+    if global_halt_present:
+        blind_spot_alerts.append({
+            "alert_id": "BSA-GLOBAL-HALT",
+            "severity": "CRITICAL",
+            "category": "SAFETY_HALT",
+            "title": "state/paper/GLOBAL_HALT is active",
+            "detail": "Fleet-wide paper/shadow GLOBAL_HALT file is present; risk-reduction posture enforced.",
+        })
+    if health_counts["DATA_CORRUPT"] > 0:
+        corrupt_names = sorted(
+            str(b.get("book_name")) for b in books_list if isinstance(b, Mapping) and b.get("health_status") == "DATA_CORRUPT"
+        )
+        blind_spot_alerts.append({
+            "alert_id": "BSA-CORRUPT-BOOKS",
+            "severity": "CRITICAL",
+            "category": "TELEMETRY_INTEGRITY",
+            "title": f"{health_counts['DATA_CORRUPT']} paper book(s) failed closed as DATA_CORRUPT",
+            "detail": f"Corrupt books: {', '.join(corrupt_names[:10])}. Metrics excluded from totals.",
+        })
+    if degraded_clean_ci:
+        blind_spot_alerts.append({
+            "alert_id": "BSA-CLEAN-CI-NO-STATE",
+            "severity": "INFO",
+            "category": "ENVIRONMENT_POSTURE",
+            "title": "state/paper/ directory absent (clean CI or fresh checkout)",
+            "detail": f"0/{expected_books} paper books present on disk; live wiring honestly reported at 0.00% without fabrication.",
+        })
+    if health_counts["STALE"] > 0:
+        stale_names = sorted(
+            str(b.get("book_name")) for b in books_list if isinstance(b, Mapping) and b.get("health_status") == "STALE"
+        )
+        blind_spot_alerts.append({
+            "alert_id": "BSA-STALE-BOOKS",
+            "severity": "HIGH",
+            "category": "TELEMETRY_FRESHNESS",
+            "title": f"{health_counts['STALE']} paper book(s) exceeded freshness window (STALE)",
+            "detail": f"Stale books: {', '.join(stale_names[:10])}. Verify scheduled paper runners.",
+        })
+    if health_counts["EMPTY_OR_OFFLINE"] > 0:
+        empty_names = sorted(
+            str(b.get("book_name")) for b in books_list if isinstance(b, Mapping) and b.get("health_status") == "EMPTY_OR_OFFLINE"
+        )
+        blind_spot_alerts.append({
+            "alert_id": "BSA-EMPTY-OFFLINE-BOOKS",
+            "severity": "MEDIUM",
+            "category": "BOOK_COVERAGE",
+            "title": f"{health_counts['EMPTY_OR_OFFLINE']} paper book(s) are EMPTY_OR_OFFLINE",
+            "detail": f"Offline/empty books: {', '.join(empty_names[:10])}.",
+        })
+    missing_canon_n = int(paper_books_raw.get("canonical_books_missing_count", max(0, expected_books - len(books_list))))
+    if missing_canon_n > 0 and not degraded_clean_ci:
+        missing_canon_list = paper_books_raw.get("canonical_books_missing") or []
+        blind_spot_alerts.append({
+            "alert_id": "BSA-MISSING-CANONICAL-BOOKS",
+            "severity": "MEDIUM",
+            "category": "BOOK_COVERAGE",
+            "title": f"{missing_canon_n}/{expected_books} canonical state/paper/* books not yet writing telemetry",
+            "detail": f"Missing canonical books: {', '.join(str(x) for x in missing_canon_list[:10])}.",
+        })
+    if unbacked_safety_vetoes:
+        blind_spot_alerts.append({
+            "alert_id": "BSA-UNBACKED-SAFETY-VETOES",
+            "severity": "HIGH" if not degraded_clean_ci else "MEDIUM",
+            "category": "COUPLING_SAFETY",
+            "title": f"{len(unbacked_safety_vetoes)} safety-veto coupling(s) lack live book telemetry backing",
+            "detail": f"Unbacked veto couplings: {', '.join(sorted(unbacked_safety_vetoes))}.",
+        })
+    iso_py = int(conn.get("isolated_python_modules", 0))
+    if iso_py > 0:
+        blind_spot_alerts.append({
+            "alert_id": "BSA-ISOLATED-MODULES",
+            "severity": "INFO",
+            "category": "GRAPH_CONNECTIVITY",
+            "title": f"{iso_py} Python modules have zero internal AST import edges",
+            "detail": "Standalone CLI scripts, research studies, or unlinked engines outside the shared import spine.",
+        })
+    unwired_desks = [d["desk_id"] for d in desks_matrix if d["readiness_tier"] not in ("LIVE_WIRED", "PARTIAL_LIVE_WIRED")]
+    if unwired_desks:
+        blind_spot_alerts.append({
+            "alert_id": "BSA-DESKS-WITHOUT-LIVE-BOOKS",
+            "severity": "MEDIUM" if not degraded_clean_ci else "INFO",
+            "category": "DESK_WIRING",
+            "title": f"{len(unwired_desks)}/{len(MASTER_TEN_DESKS)} Master Desks lack LIVE_FRESH paper book telemetry",
+            "detail": f"Desks needing live paper book ticks: {', '.join(unwired_desks)}.",
+        })
+
+    # 6. Prioritized Integration Health Queue (worst health & highest priority first)
+    _sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "OK": 4}
+    raw_health_items: List[Dict[str, Any]] = []
+
+    for d in desks_matrix:
+        tier = d["readiness_tier"]
+        if tier == "DEGRADED_DATA_ALERT":
+            sev, action = "CRITICAL", f"Repair corrupt telemetry on {d['display_name']} paper books before relying on metrics."
+        elif tier == "MISSING" or tier == "PARTIAL_CODE_BUILD":
+            sev, action = "HIGH", f"Restore missing anchor modules for {d['display_name']}: {', '.join(d['missing_anchor_modules'])}."
+        elif tier == "STALE_TELEMETRY":
+            sev, action = "HIGH", f"Refresh stale paper runner ticks for {d['display_name']}."
+        elif tier == "CODE_READY_NEEDS_TELEMETRY":
+            sev, action = "MEDIUM", f"Start paper/shadow telemetry ticks feeding {d['display_name']}."
+        elif tier == "PARTIAL_LIVE_WIRED":
+            sev, action = "LOW", f"Wire remaining mapped paper books for {d['display_name']}."
+        else:
+            sev, action = "OK", f"{d['display_name']} is fully code-present and live-telemetry wired."
+        raw_health_items.append({
+            "item_id": f"DESK:{d['desk_id']}",
+            "component_type": "MASTER_DESK",
+            "component_name": d["display_name"],
+            "severity": sev,
+            "health_score_pct": d["readiness_score_pct"],
+            "status": tier,
+            "recommended_action": action,
+        })
+
+    for b in bots_matrix:
+        bt = b["readiness_tier"]
+        if bt == "DEGRADED_DATA_ALERT":
+            sev, score, action = "CRITICAL", "0.00", f"Repair corrupt telemetry JSON for bot {b['bot_id']}."
+        elif bt == "MISSING":
+            sev, score, action = "HIGH", "0.00", f"Verify standalone bot directory & runner {b['expected_runner']}."
+        elif bt == "STALE_TELEMETRY":
+            sev, score, action = "HIGH", "50.00", f"Restart dry-run shadow soak for {b['bot_id']} ({b['host_region']})."
+        elif bt == "DISARMED_CODE_READY_NO_TELEMETRY":
+            sev, score, action = "MEDIUM", "55.00", f"Provision shadow telemetry runner for disarmed {b['bot_id']} ({b['host_region']})."
+        else:
+            sev, score, action = "OK", "100.00", f"Bot {b['bot_id']} shadow telemetry is fresh and disarmed-safe."
+        raw_health_items.append({
+            "item_id": f"BOT:{b['bot_id']}",
+            "component_type": "STANDALONE_BOT",
+            "component_name": b["bot_id"],
+            "severity": sev,
+            "health_score_pct": score,
+            "status": bt,
+            "recommended_action": action,
+        })
+
+    raw_health_items.sort(
+        key=lambda item: (
+            _sev_order.get(item["severity"], 9),
+            Decimal(item["health_score_pct"]),
+            item["item_id"],
+        )
+    )
+    prioritized_integration_health: List[Dict[str, Any]] = [
+        {"priority_rank": idx + 1, **item} for idx, item in enumerate(raw_health_items)
+    ]
+
+    matrix_no_hash: Dict[str, Any] = _w29d_sanitize_obj({
+        "schema": ORCHESTRATOR_MATRIX_SCHEMA,
+        "engine_id": ENGINE_ID,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "read_only": True,
+        "viewer_safe": True,
+        "order_submission_enabled": False,
+        "source_estate_schema": str(snapshot.get("schema", "")),
+        "source_estate_integrity_sha256": str(snapshot.get("integrity_sha256") or snapshot.get("snapshot_sha256") or ""),
+        "as_of_utc": str(snapshot.get("generated_at_utc") or paper_books_raw.get("as_of_utc") or ""),
+        "system_readiness_status": readiness_status,
+        "coverage_summary": {
+            "total_modules_cataloged": int(catalog.get("total_modules", len(modules_list))),
+            "apex_python_modules": int(catalog.get("apex_python_modules", 0)),
+            "standalone_bot_files": int(catalog.get("standalone_bot_files", 0)),
+            "rust_speed_stack_files": int(catalog.get("rust_speed_stack_files", 0)),
+            "lane_b_readonly_modules": int(lane_b_ro.get("total_lane_b_modules", 0)),
+            "decimal_enabled_modules": int(flags.get("uses_decimal", 0)),
+            "cross_domain_connectivity_index": str(conn.get("cross_domain_connectivity_index", "0.0000")),
+            "paper_books_expected": expected_books,
+            "paper_books_discovered": len(books_list),
+            "paper_books_fresh": health_counts["LIVE_FRESH"],
+            "paper_books_stale": health_counts["STALE"],
+            "paper_books_empty_or_offline": health_counts["EMPTY_OR_OFFLINE"],
+            "paper_books_corrupt": health_counts["DATA_CORRUPT"],
+            "paper_books_discovery_pct": _w29d_dec_str(books_discovered_pct),
+            "paper_books_live_fresh_pct": _w29d_dec_str(books_fresh_pct),
+            "total_paper_equity_usd": _w29d_dec_str(total_equity),
+            "total_paper_pnl_usd": _w29d_dec_str(total_pnl),
+            "total_paper_open_positions": total_open_positions,
+            "degraded_clean_ci": degraded_clean_ci,
+            "desks_total": len(MASTER_TEN_DESKS),
+            "desks_code_present": desks_code_present,
+            "desks_live_wired": desks_live_wired,
+            "desks_code_coverage_pct": _w29d_dec_str(desks_code_pct),
+            "desks_live_wiring_pct": _w29d_dec_str(desks_live_pct),
+            "bots_total": len(STANDALONE_ELEVEN_BOTS),
+            "bots_code_present": bots_code_present,
+            "bots_telemetry_fresh": bots_telemetry_fresh,
+            "bots_code_coverage_pct": _w29d_dec_str(bots_code_pct),
+            "bots_live_wiring_pct": _w29d_dec_str(bots_live_pct),
+            "couplings_total": len(MASTER_FIFTEEN_COUPLINGS),
+            "couplings_code_wired": couplings_code_wired,
+            "couplings_live_backed": couplings_live_backed,
+            "couplings_code_coverage_pct": _w29d_dec_str(couplings_code_pct),
+            "couplings_live_backing_pct": _w29d_dec_str(couplings_live_pct),
+            "code_architecture_coverage_pct": _w29d_dec_str(code_arch_coverage_pct),
+            "live_wiring_coverage_pct": _w29d_dec_str(live_wiring_coverage_pct),
+            "overall_neural_readiness_pct": _w29d_dec_str(overall_neural_readiness_pct),
+        },
+        "estate_domain_counts": domain_counts,
+        "paper_books_health": {
+            "degraded_clean_ci": degraded_clean_ci,
+            "global_halt_present": global_halt_present,
+            "health_counts": health_counts,
+            "totals": {
+                "equity_usd": _w29d_dec_str(total_equity),
+                "pnl_usd": _w29d_dec_str(total_pnl),
+                "open_positions": total_open_positions,
+            },
+            "books": [
+                {
+                    "book_name": b.get("book_name"),
+                    "is_canonical_22": bool(b.get("is_canonical_22", False)),
+                    "equity_usd": b.get("equity_usd"),
+                    "pnl_usd": b.get("pnl_usd"),
+                    "return_pct": b.get("return_pct"),
+                    "open_positions": int(b.get("open_positions", 0)),
+                    "last_updated_utc": b.get("last_updated_utc"),
+                    "age_minutes": b.get("age_minutes"),
+                    "health_status": b.get("health_status"),
+                    "halted": bool(b.get("halted", False)),
+                }
+                for b in books_list
+                if isinstance(b, Mapping)
+            ],
+        },
+        "ten_desks_matrix": desks_matrix,
+        "eleven_bots_matrix": bots_matrix,
+        "fifteen_couplings_matrix": couplings_matrix,
+        "blind_spot_alerts": blind_spot_alerts,
+        "prioritized_integration_health": prioritized_integration_health,
+    })
+
+    _w29d_assert_viewer_safe(matrix_no_hash)
+    digest = hashlib.sha256(dumps_strict_json(matrix_no_hash).encode("utf-8")).hexdigest()
+    matrix_no_hash["matrix_sha256"] = digest
+    _ = dumps_strict_json(matrix_no_hash)
+    return matrix_no_hash
+
+
 __all__ = [
     "ADVISORY_ONLY",
     "CANONICAL_CRISIS_IDS",
     "CANDIDATE_STATUS",
     "CONVEX_CRISIS_OFFSET_IDS",
     "CROWDED_RISK_CLUSTER_IDS",
+    "CrossDeskCouplingSpec",
     "CrisisScenarioSpec",
     "DAYS_PER_YEAR",
     "DEFAULT_AUM_TIERS_USD",
@@ -5605,9 +6436,14 @@ __all__ = [
     "IMPACT_Y_TOTAL",
     "LIVE_ORDER_CAPABLE",
     "MARGIN_OFFSET_PROOF_SCHEMA",
+    "MASTER_FIFTEEN_COUPLINGS",
+    "MASTER_TEN_DESKS",
     "MAX_CONSTITUTIONAL_MARGIN_UTIL",
     "MAX_CONSTITUTIONAL_PILLAR_CAP",
     "MAX_CONSTITUTIONAL_VENUE_CAP",
+    "MasterDeskSpec",
+    "ORCHESTRATOR_MATRIX_SCHEMA",
+    "PAPER_SHADOW_ONLY",
     "PILLAR_BY_ID",
     "PILLAR_CATALOG",
     "PILLAR_IDS",
@@ -5622,6 +6458,8 @@ __all__ = [
     "REGIME_HIGH_VOL_STRESS",
     "REGIME_TRENDING_MOMENTUM",
     "SEVEN_CRISIS_SCENARIOS",
+    "STANDALONE_ELEVEN_BOTS",
+    "StandaloneBotOrchestratorSpec",
     "TotalSystemContextBar",
     "VOL_PROFILES",
     "VOL_PROFILE_IDS",
@@ -5629,6 +6467,7 @@ __all__ = [
     "allocate_total_system_causal",
     "audit_svi_tail_hedge_convexity",
     "build_12_pillar_correlation_matrix",
+    "build_total_system_orchestrator_matrix",
     "build_total_system_summary",
     "build_verified_venue_margin_offset_proof",
     "cholesky_decompose",
@@ -5650,4 +6489,5 @@ __all__ = [
     "simulate_total_apex_system",
     "to_json_safe",
     "verify_correlation_matrix_spd",
+    "verify_orchestrator_matrix_integrity",
 ]
