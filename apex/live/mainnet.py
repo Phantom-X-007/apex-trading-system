@@ -964,6 +964,60 @@ def approved_detail(cfg: Mapping, ms: Mapping) -> str:
     return f"{runner}: carry at {at(float(ms['carry']))} (owner-approved), {len(on)} sleeve(s) approved" + (f" ({', '.join(on)})"[:200] if on else "") + waiting
 
 
+PILOT_CLIP_WARN_FRACTION = Decimal("0.50")
+
+
+def pilot_cap_clipping_audit(targets: Mapping, per_coin_cap: Decimal = Decimal("0.05"), *,
+                             warn_fraction: Decimal = PILOT_CLIP_WARN_FRACTION, scale: Decimal = Decimal("1")) -> dict:
+    """Strictly read-only S01 pilot-shape diagnostic vs `pilot_twin`.
+
+    Counts active (non-zero) target legs exceeding `per_coin_cap` (default 5 %) and emits an advisory
+    warning when >= `warn_fraction` (default 50 %) are clipped. Never mutates `targets`, changes
+    `MAX_COIN`, alters `readiness()['ready']`, or blocks HALT/FLATTEN. Fails closed (`INVALID`) on
+    non-finite, malformed, or out-of-range inputs.
+    """
+    def _res(status: str, warning: Optional[str], cap_val: Optional[Decimal] = None,
+             clipped_list: Optional[List[str]] = None, invalid_list: Optional[List[str]] = None, total_n: int = 0) -> dict:
+        c_list = clipped_list or []
+        return {"status": status, "clipped_count": len(c_list), "total_count": total_n,
+                "clipped_fraction": (Decimal(len(c_list)) / Decimal(total_n)) if total_n else Decimal("0"),
+                "per_coin_cap": cap_val, "clipped_coins": c_list, "invalid_coins": invalid_list or [],
+                "advisory_warning": status != "OK", "warning": warning, "read_only": True}
+
+    try:
+        cap_d, warn_d, scale_d = _finite_dec(per_coin_cap, "per_coin_cap"), _finite_dec(warn_fraction, "warn_fraction"), _finite_dec(scale, "scale")
+    except RuntimeError as e:
+        return _res("INVALID", f"S01 pilot cap clipping audit invalid parameter: {e}")
+    if cap_d <= 0 or not (Decimal("0") < warn_d <= Decimal("1")) or scale_d <= 0:
+        return _res("INVALID", "S01 pilot cap clipping audit invalid threshold", cap_d if cap_d > 0 else None)
+    if not isinstance(targets, Mapping):
+        return _res("INVALID", "S01 pilot cap clipping audit expects a mapping of target weights", cap_d)
+    legs = targets["binance_sleeve_perps"] if "binance_sleeve_perps" in targets else targets
+    if not isinstance(legs, Mapping):
+        return _res("INVALID", "S01 pilot cap clipping audit invalid binance_sleeve_perps payload", cap_d)
+    clipped, invalid, total = [], [], 0
+    for coin, raw_w in sorted(legs.items(), key=lambda kv: str(kv[0])):
+        try:
+            w = _finite_dec(raw_w, f"target[{coin}]") * scale_d
+        except (RuntimeError, InvalidOperation):
+            invalid.append(str(coin))
+            continue
+        if not w.is_finite():
+            invalid.append(str(coin))
+        elif w != 0:
+            total += 1
+            if w.copy_abs() > cap_d:
+                clipped.append(str(coin))
+    if invalid:
+        return _res("INVALID", f"S01 pilot cap clipping audit failed closed on non-finite/malformed leg(s): {', '.join(invalid[:10])}",
+                    cap_d, clipped, invalid, total)
+    warn = total > 0 and Decimal(len(clipped)) >= warn_d * Decimal(total)
+    frac = (Decimal(len(clipped)) / Decimal(total)) if total else Decimal("0")
+    msg = (f"S01 advisory: {len(clipped)}/{total} ({frac * Decimal('100'):.1f}%) carry legs exceed "
+           f"{cap_d * Decimal('100'):.1f}% per-coin cap (equal-weight shape divergence; verify parity with pilot_twin)") if warn else None
+    return _res("WARN" if warn else "OK", msg, cap_d, clipped, [], total)
+
+
 def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post, cfg: Optional[dict] = None, save: bool = True) -> dict:
     """Every check the armed loop also makes before each pass. Public reads only."""
     from . import dynamic
@@ -1035,6 +1089,7 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
                            f"close {', '.join(sorted(acct['positions']))} first: the copy only manages what it opened"))
     ok, why = testnet_health(now, cfg["runner"])
     items.append(_item("testnet", ok, f"{cfg['runner']} healthy on the testnet", why))
+    ms = None
     try:
         ms = dynamic.mainnet_shares()
         n = sum(1 for v in ms["sleeves"].values() if v > 0)
@@ -1086,8 +1141,18 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
             reconcile.mainnet_readiness(cfg["address"], post, acct["positions"])
         except Exception:                            # a report: it must never stop the readiness check
             pass
+    clip_audit = None                                # disarmed preflight/--check advisory only (S01); never blocks arming or HALT/FLATTEN
+    if a is None and hx.TARGETS.exists():
+        try:
+            raw_targets = read_json_safe(hx.TARGETS, None)
+            if isinstance(raw_targets, Mapping):
+                carry_m = Decimal(str(MAINNET_CORE_CARRY_MULT)) if cfg.get("runner") == "stack_core" else Decimal(str((ms or {}).get("carry") or 1.0))
+                clip_audit = pilot_cap_clipping_audit(raw_targets, per_coin_cap=Decimal(str(MAX_COIN)), scale=Decimal("2") * carry_m)
+        except Exception:
+            clip_audit = None
     out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"],
-          **({"leverage_reads": lev} if lev else {})}
+          **({"leverage_reads": lev} if lev else {}),
+          **({"pilot_clipping_audit": clip_audit} if clip_audit else {})}
     if save:
         _save(READY, out)
     return out

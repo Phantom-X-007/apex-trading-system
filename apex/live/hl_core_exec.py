@@ -23,8 +23,9 @@ import os
 import secrets
 import time
 from dataclasses import asdict
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import pandas as pd
 import requests
@@ -389,6 +390,150 @@ def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
         if f.get("ok") and f.get("avg_px") and o.get("mid"):
             out[o["coin"]] = round((float(f["avg_px"]) / float(o["mid"]) - 1) * 1e4 * int(o["side"]), 2)
     return out
+
+
+_ALO_MAX_VALUE = Decimal("1e15")
+_ALO_MAX_TICKS = Decimal("1e18")
+ALO_MAX_BOOK_AGE_S = Decimal("5")
+CARRY_SAMEDAY_MIN_COVERAGE = Decimal("0.90")
+CARRY_SAMEDAY_MIN_OVERLAP = 10
+CARRY_SAMEDAY_REQUIRED_SLOTS = ("00:00", "16:00")
+
+
+def _to_finite_decimal(val) -> Optional[Decimal]:
+    """Parse a finite numeric value into exact Decimal; reject bool, None, NaN, Inf, and malformed strings."""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        if isinstance(val, Decimal):
+            d = val
+        elif isinstance(val, int):
+            d = Decimal(val)
+        elif isinstance(val, float):
+            d = Decimal(str(val)) if math.isfinite(val) else None
+        elif isinstance(val, str) and val.strip():
+            d = Decimal(val.strip())
+        else:
+            return None
+    except InvalidOperation:
+        return None
+    return d if d is not None and d.is_finite() else None
+
+
+def select_alo_maker_limit(bid, ask, is_buy: bool, tick, reduce_only: bool = False, *,
+                           halt: bool = False, flatten: bool = False, book_age_s=None, max_book_age_s=None) -> Optional[Decimal]:
+    """Opt-in exact-Decimal passive post-only (ALO) BBO limit selector.
+
+    Snaps `bid` down (buy) or `ask` up (sell) to `tick` without ever crossing the opposing touch; fails closed
+    (returns None) on crossed/locked/stale/non-finite/invalid book. CRITICAL INVARIANT: when `reduce_only`,
+    `halt`, or `flatten` is truthy, ALWAYS returns None immediately so risk reductions cross without waiting.
+    """
+    if reduce_only or halt or flatten or not isinstance(is_buy, bool):
+        return None
+    if book_age_s is not None or max_book_age_s is not None:
+        age_d = _to_finite_decimal(book_age_s)
+        cap_d = _to_finite_decimal(ALO_MAX_BOOK_AGE_S if max_book_age_s is None else max_book_age_s)
+        if age_d is None or cap_d is None or age_d < 0 or cap_d < 0 or age_d > cap_d:
+            return None
+    bid_d, ask_d, tick_d = _to_finite_decimal(bid), _to_finite_decimal(ask), _to_finite_decimal(tick)
+    if bid_d is None or ask_d is None or tick_d is None or bid_d <= 0 or ask_d <= 0 or tick_d <= 0 or bid_d >= ask_d:
+        return None
+    if bid_d > _ALO_MAX_VALUE or ask_d > _ALO_MAX_VALUE or tick_d > _ALO_MAX_VALUE:
+        return None
+    try:
+        if (ask_d / tick_d) > _ALO_MAX_TICKS:
+            return None
+        if is_buy:
+            q = (bid_d / tick_d).to_integral_value(rounding=ROUND_FLOOR)
+            px = q * tick_d
+            if px > bid_d:
+                px = (q - 1) * tick_d
+            return px if px.is_finite() and 0 < px <= bid_d and px < ask_d else None
+        q = (ask_d / tick_d).to_integral_value(rounding=ROUND_CEILING)
+        px = q * tick_d
+        if px < ask_d:
+            px = (q + 1) * tick_d
+        return px if px.is_finite() and px > 0 and px >= ask_d and px > bid_d else None
+    except InvalidOperation:
+        return None
+
+
+def _normalize_utc_slot(key) -> Optional[str]:
+    """Normalize UTC funding slot labels ('00:00', '00:00 UTC', '16:00', 16, '0') to 'HH:00'."""
+    if isinstance(key, bool) or key is None:
+        return None
+    if isinstance(key, int):
+        return f"{key:02d}:00" if 0 <= key <= 23 else None
+    s = str(key).strip().upper().removesuffix("UTC").removesuffix("Z").strip()
+    if s.isdigit():
+        return f"{int(s):02d}:00" if 0 <= int(s) <= 23 else None
+    parts = s.split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1] == "00" and 0 <= int(parts[0]) <= 23:
+        return f"{int(parts[0]):02d}:00"
+    return None
+
+
+def carry_sameday_gate_status(utc_slot_coverage, coin_overlap, min_coverage: Decimal = CARRY_SAMEDAY_MIN_COVERAGE,
+                              min_overlap: int = CARRY_SAMEDAY_MIN_OVERLAP) -> dict:
+    """Fail-closed Phase-A readiness guard for live `carry_sameday` signal switching.
+
+    Refuses READY while overall or required UTC settlement slot (`00:00`/`16:00` UTC) coverage < `min_coverage`
+    (default 0.90), `coin_overlap` < `min_overlap` (default 10), or telemetry is missing/non-finite/malformed.
+    Strictly read-only: default live carry signal stays unchanged until explicit owner go.
+    """
+    reasons: List[str] = []
+    min_cov_d = _to_finite_decimal(min_coverage)
+    if min_cov_d is None or min_cov_d <= 0 or min_cov_d > 1:
+        reasons.append("invalid min_coverage threshold")
+        min_cov_d = None
+    min_ov_i = None if isinstance(min_overlap, bool) or not isinstance(min_overlap, int) or min_overlap < 1 else int(min_overlap)
+    if min_ov_i is None:
+        reasons.append("invalid min_overlap threshold")
+    ov_i: Optional[int] = None
+    if not isinstance(coin_overlap, bool) and isinstance(coin_overlap, int) and coin_overlap >= 0:
+        ov_i = int(coin_overlap)
+    elif isinstance(coin_overlap, Decimal) and coin_overlap.is_finite() and coin_overlap >= 0 and coin_overlap == coin_overlap.to_integral_value():
+        ov_i = int(coin_overlap)
+    else:
+        reasons.append("invalid coin_overlap")
+    slots: Dict[str, Decimal] = {}
+    eff_cov: Optional[Decimal] = None
+    if isinstance(utc_slot_coverage, Mapping):
+        bad_slot = False
+        if not utc_slot_coverage:
+            reasons.append("missing UTC slot coverage")
+        for raw_k, raw_v in utc_slot_coverage.items():
+            norm_k, val_d = _normalize_utc_slot(raw_k), _to_finite_decimal(raw_v)
+            if norm_k is None or val_d is None or val_d < 0 or val_d > 1:
+                reasons.append(f"invalid UTC slot coverage entry: {raw_k!r}")
+                bad_slot = True
+            elif norm_k in slots:
+                reasons.append(f"duplicate UTC slot coverage entry: {norm_k}")
+                bad_slot = True
+            else:
+                slots[norm_k] = val_d
+        missing = [s for s in CARRY_SAMEDAY_REQUIRED_SLOTS if s not in slots]
+        if missing:
+            reasons.append("missing required UTC slot(s): " + ", ".join(missing))
+        if not bad_slot and slots:
+            eff_cov = min(slots.values())
+            low = [f"{k}={v}" for k, v in sorted(slots.items()) if min_cov_d is not None and v < min_cov_d]
+            if low:
+                reasons.append(f"UTC slot coverage below {min_cov_d}: {', '.join(low)}")
+    else:
+        cov_d = _to_finite_decimal(utc_slot_coverage)
+        if cov_d is None or cov_d < 0 or cov_d > 1:
+            reasons.append("invalid utc_slot_coverage")
+        else:
+            eff_cov = cov_d
+            if min_cov_d is not None and cov_d < min_cov_d:
+                reasons.append(f"utc_slot_coverage {cov_d} below {min_cov_d}")
+    if ov_i is not None and min_ov_i is not None and ov_i < min_ov_i:
+        reasons.append(f"coin_overlap {ov_i} below {min_ov_i}")
+    ready = not reasons
+    return {"status": "READY" if ready else "BLOCKED", "ready": ready, "owner_go_required": True,
+            "effective_coverage": eff_cov, "min_coverage": min_cov_d, "coin_overlap": ov_i,
+            "min_overlap": min_ov_i, "slot_coverage": slots, "reasons": reasons}
 
 
 _CLOSED_OUTCOMES = frozenset({"fill", "rest", "reject", "cancel"})
