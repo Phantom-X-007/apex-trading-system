@@ -7,9 +7,14 @@ study's verdict does not depend on which one ran. Every function here falls back
 missing, is switched off (APEX_RUST_CORE=0), or meets a case the Python would raise on, so nothing in APEX needs the module.
 
 python -m apex.core_bridge            whether the module is built, and its version
+python -m apex.core_bridge status     which engine decides each speed-stack kernel (Meme Shield, Jito EV, ALO maker price), and why
 python -m apex.core_bridge bench      Python against Rust on one synthetic day of tape (fill simulator and depth feature)
 
 Pieces with no Python original (the L2 book replay and the matching-engine prototype) raise RustCoreMissing without the module.
+
+The speed-stack kernels (fast_meme_shield_eval, fast_jito_ev_lamports, fast_hl_alo_maker_price) are integer decisions with an exact
+Python twin of each: the Rust runs only when the build registers the kernel and carries the Python's thresholds; every answer is the
+same either way. They fail closed and send nothing.
 """
 from __future__ import annotations
 
@@ -21,7 +26,7 @@ import sys
 import time
 from decimal import Context, Decimal, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -179,6 +184,228 @@ def notional_ok(px: str, sz: str, min_usd: int = 10) -> bool:
     if available():
         return _core.notional_ok(str(px), str(sz), int(min_usd))
     return Decimal(str(px)) * abs(Decimal(str(sz))) >= Decimal(int(min_usd))
+
+
+# ------------------------------------------------------------------------------------------------ speed stack (Wave 26-F)
+# Three hot-path decisions, each with a Rust kernel (rust/apex-core/src/speed_stack.rs) and the Python below as its exact twin: the
+# same integers, the same refusals, the same text. The Rust runs only when the build has the kernel AND carries the same thresholds
+# as the numbers here (speed_stack_contract), so a stale wheel can never decide differently from this file. The names and values
+# below are the Rust constants' own; tests/test_wave26f_rust_speed_stack_bridge.py reads speed_stack.rs and fails on any drift.
+MAX_TOP10_BPS = 3_000                                 # Meme Shield: top-10 holders over 30 % of supply
+MAX_DEV_HOLD_BPS = 2_000                              # deployer and cluster over 20 %
+MAX_BUNDLER_BPS = 1_000                               # same-block bundle buys over 10 %
+MIN_LIQUIDITY_USD_CENTS = 100_000                     # $1,000 of real liquidity (this kernel's default; the strategy table has none)
+MAX_TAX_BPS = 500                                     # a 5 % transfer tax (likewise)
+BPS_DENOM = 10_000                                    # a share or tax above 100 % is a bad reading
+FAIL_MINT_AUTHORITY_LIVE = 1 << 0
+FAIL_FREEZE_AUTHORITY_LIVE = 1 << 1
+FAIL_LP_UNSECURED = 1 << 2
+FAIL_TOP10_CONCENTRATION = 1 << 3
+FAIL_DEV_HOLD = 1 << 4
+FAIL_BUNDLER_SHARE = 1 << 5
+FAIL_LIQUIDITY_LOW = 1 << 6
+FAIL_TAX_HIGH = 1 << 7
+FAIL_HONEYPOT = 1 << 8
+FAIL_WASH = 1 << 9
+FAIL_INVALID_INPUT = 1 << 31
+JITO_EV_INVALID = -(1 << 127)                         # the net reported with a refusal: no real net can take it
+MAX_SIG_FIGS = 36
+MAX_PRICE_DECIMALS = 8
+SPEED_STACK_CONTRACT = (MAX_TOP10_BPS, MAX_DEV_HOLD_BPS, MAX_BUNDLER_BPS, MIN_LIQUIDITY_USD_CENTS, MAX_TAX_BPS)
+SPEED_STACK_KERNELS = {"meme_shield": "eval_meme_shield_bitmask", "jito_ev": "eval_jito_ev_lamports", "hl_alo": "hl_alo_maker_price_str"}
+_MAX_SNAP_PASSES = 64
+_U32_MAX, _U64_MAX, _I64_MAX, _I128_MAX = (1 << 32) - 1, (1 << 64) - 1, (1 << 63) - 1, (1 << 127) - 1
+_contract_seen: list = [None, False]                  # [the module last checked, whether its thresholds match]
+
+
+def _contract_matches(core) -> bool:
+    if _contract_seen[0] is core:
+        return _contract_seen[1]
+    try:
+        contract = getattr(core, "speed_stack_contract", None)
+        ok = contract is not None and tuple(contract()) == SPEED_STACK_CONTRACT
+    except Exception:
+        ok = False
+    _contract_seen[:] = [core, ok]
+    return ok
+
+
+def _speed_route(kernel: str):
+    """(the compiled function, "rust") when the Rust may decide, else (None, why the Python decides)."""
+    if _core is None:
+        return None, "python: the Rust core is not built"
+    if os.environ.get(SWITCH, "1") == "0":
+        return None, f"python: switched off ({SWITCH}=0)"
+    fn = getattr(_core, SPEED_STACK_KERNELS[kernel], None)
+    if fn is None:
+        return None, "python: this build does not register the kernel"
+    if not _contract_matches(_core):
+        return None, "python: this build's thresholds differ from the Python's"
+    return fn, "rust"
+
+
+def _safe_version() -> Optional[str]:
+    try:
+        return version()
+    except Exception:
+        return None
+
+
+def hot_path_status() -> Dict[str, object]:
+    """Which engine decides each speed-stack kernel right now, and why not the Rust where it is not. Reports facts, decides nothing."""
+    routes = {k: _speed_route(k) for k in SPEED_STACK_KERNELS}
+    return {
+        "rust_built": _core is not None,
+        "rust_enabled": os.environ.get(SWITCH, "1") != "0",
+        "rust_version": _safe_version(),
+        "kernels": {k: ("rust" if r[0] is not None else "python") for k, r in routes.items()},
+        "reasons": {k: r[1] for k, r in routes.items()},
+        "contract": list(SPEED_STACK_CONTRACT),
+    }
+
+
+def _is_flag(x) -> bool:
+    return isinstance(x, (bool, np.bool_))
+
+
+def _as_int(x, lo: int, hi: int) -> Optional[int]:
+    """An int within [lo, hi], or None. A bool is not a number here, and neither is a float: an amount is exact or it is refused."""
+    if _is_flag(x):
+        return None
+    try:
+        v = operator.index(x)
+    except TypeError:
+        return None
+    return v if lo <= v <= hi else None
+
+
+def _meme_shield_py(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, liquidity, tax, honeypot, wash) -> Tuple[bool, int]:
+    mask = ((0 if mint_ok else FAIL_MINT_AUTHORITY_LIVE) | (0 if freeze_ok else FAIL_FREEZE_AUTHORITY_LIVE) | (0 if lp_ok else FAIL_LP_UNSECURED)
+            | (FAIL_TOP10_CONCENTRATION if top10 > MAX_TOP10_BPS else 0) | (FAIL_DEV_HOLD if dev > MAX_DEV_HOLD_BPS else 0)
+            | (FAIL_BUNDLER_SHARE if bundler > MAX_BUNDLER_BPS else 0) | (FAIL_LIQUIDITY_LOW if liquidity < MIN_LIQUIDITY_USD_CENTS else 0)
+            | (FAIL_TAX_HIGH if tax > MAX_TAX_BPS else 0) | (FAIL_HONEYPOT if honeypot else 0) | (FAIL_WASH if wash else 0)
+            | (FAIL_INVALID_INPUT if max(top10, dev, bundler, tax) > BPS_DENOM else 0))
+    return mask == 0, mask
+
+
+def fast_meme_shield_eval(mint_auth_revoked, freeze_auth_revoked, lp_burned_or_locked, top10_bps, dev_hold_bps, bundler_bps,
+                          liquidity_usd_cents, tax_bps, honeypot_flag, wash_flag) -> Tuple[bool, int]:
+    """Meme Shield's instant hard rejections: (passed, fail_bitmask), FAIL_* bits, passed exactly when the mask is 0 and every
+    failing check listed. Shares are basis points of supply, liquidity is whole US cents. Fails closed: a flag that is not a bool, an
+    amount that is not an int in range (u32 for the bps, u64 for the cents), or a share above 100 % returns (False, ...) with
+    FAIL_INVALID_INPUT set (alone, for a value of the wrong type or range, as nothing else can be trusted then); it never raises."""
+    flags = (mint_auth_revoked, freeze_auth_revoked, lp_burned_or_locked, honeypot_flag, wash_flag)
+    amounts = (_as_int(top10_bps, 0, _U32_MAX), _as_int(dev_hold_bps, 0, _U32_MAX), _as_int(bundler_bps, 0, _U32_MAX),
+               _as_int(liquidity_usd_cents, 0, _U64_MAX), _as_int(tax_bps, 0, _U32_MAX))
+    if not all(map(_is_flag, flags)) or None in amounts:
+        return False, FAIL_INVALID_INPUT
+    mint_ok, freeze_ok, lp_ok, honeypot, wash = map(bool, flags)
+    top10, dev, bundler, liquidity, tax = amounts
+    fn, _ = _speed_route("meme_shield")
+    if fn is not None:
+        try:
+            passed, mask = fn(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, liquidity, tax, honeypot, wash)
+            return bool(passed), int(mask)
+        except Exception:
+            pass                                      # the Python decides
+    return _meme_shield_py(mint_ok, freeze_ok, lp_ok, top10, dev, bundler, liquidity, tax, honeypot, wash)
+
+
+def fast_jito_ev_lamports(gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports, min_net_lamports) -> Tuple[bool, int]:
+    """A Jito bundle's (passed, net): net = gross - tip - priority - base in exact integer lamports, passed when it is strictly above
+    min_net_lamports. The gross edge may be negative; the costs and the floor may not. Fails closed (never raises): a negative cost
+    or floor, a value that is not an int or does not fit a signed 128-bit integer, or a net that does, returns (False, JITO_EV_INVALID)."""
+    gross, tip, prio, base, floor = (_as_int(x, -(1 << 127), _I128_MAX) for x in
+                                     (gross_edge_lamports, jito_tip_lamports, priority_fee_lamports, base_fee_lamports, min_net_lamports))
+    if None in (gross, tip, prio, base, floor) or min(tip, prio, base, floor) < 0:
+        return False, JITO_EV_INVALID
+    fn, _ = _speed_route("jito_ev")
+    if fn is not None:
+        try:
+            passed, net = fn(gross, tip, prio, base, floor)
+            return bool(passed), int(net)
+        except Exception:
+            pass
+    net = gross - tip - prio - base
+    if net <= JITO_EV_INVALID:
+        return False, JITO_EV_INVALID
+    return net > floor, net
+
+
+def _price_units(value, what: str) -> int:
+    """Exact decimal text as units of 10^-8, positive, in a signed 64-bit integer (hl.rs / fixed.rs `Price::parse`)."""
+    if isinstance(value, (Decimal, int)) and not _is_flag(value):
+        value = str(value)
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be decimal text")
+    number = _parse_decimal_text(value)
+    with localcontext(_DECIMAL_CONTEXT):
+        scaled = number.scaleb(MAX_PRICE_DECIMALS)
+        if scaled != scaled.to_integral_value():
+            raise ValueError(f"{what} has more than {MAX_PRICE_DECIMALS} decimals")
+        units = int(scaled)
+    if units <= 0:
+        raise ValueError(f"{what} must be positive")
+    if units > _I64_MAX:
+        raise ValueError(f"{what} is out of range")
+    return units
+
+
+def _snap_to(p: int, step: int, up: bool) -> int:
+    r = p % step
+    return p if r == 0 else (p + step - r if up else p - r)
+
+
+def _alo_units_py(bid: int, ask: int, is_buy: bool, tick: int, sig_figs: int, max_decimals: int) -> int:
+    if ask <= bid:
+        raise ValueError("best ask is not above best bid: no passive side to post on")
+    if not 1 <= sig_figs <= MAX_SIG_FIGS:
+        raise ValueError(f"sig_figs must be between 1 and {MAX_SIG_FIGS}")
+    if not 0 <= max_decimals <= MAX_PRICE_DECIMALS:
+        raise ValueError(f"max_decimals must be between 0 and {MAX_PRICE_DECIMALS}")
+    up = not is_buy
+    decimals_step = 10 ** (MAX_PRICE_DECIMALS - max_decimals)
+    p = bid if is_buy else ask
+    for _ in range(_MAX_SNAP_PASSES):
+        q = _snap_to(p, tick, up)
+        if q > 0:
+            q = _snap_to(q, decimals_step, up)
+        if q <= 0:
+            raise ValueError("snapped price must be positive")
+        q = _snap_to(q, 10 ** min(max(len(str(q)) - sig_figs, 0), MAX_PRICE_DECIMALS), up)
+        if q == p:
+            if q > _I64_MAX:
+                raise ValueError("snapped price is out of range")
+            return q
+        p = q
+    raise ValueError("price rules did not settle")
+
+
+def _units_text(units: int) -> str:
+    whole, frac = divmod(units, 10 ** MAX_PRICE_DECIMALS)
+    return str(whole) if not frac else f"{whole}.{frac:0{MAX_PRICE_DECIMALS}d}".rstrip("0")
+
+
+def fast_hl_alo_maker_price(best_bid, best_ask, is_buy, tick, sig_figs, max_decimals) -> str:
+    """The post-only (ALO) price for a maker order, as exact decimal text. A buy joins the best bid and a sell the best ask, moved
+    only as far as the venue's rules need: a multiple of `tick`, at most `max_decimals` decimals (6 - szDecimals for a perp, 8 - for
+    spot), at most `sig_figs` figures (5; a whole number is always allowed). A buy moves down and a sell up, away from the spread, so
+    neither can cross. Prices are decimal text (or Decimal / int), exact to 8 decimals. Raises ValueError for a book it cannot quote
+    (locked, crossed, not positive), text that is not a finite exact decimal, or parameters out of range; never rounds an input."""
+    if not _is_flag(is_buy):
+        raise ValueError("is_buy must be a bool")
+    sig, dec = _as_int(sig_figs, 0, _U32_MAX), _as_int(max_decimals, 0, _U32_MAX)
+    if sig is None or dec is None:
+        raise ValueError("sig_figs and max_decimals must be ints")
+    texts = [str(v) if isinstance(v, (Decimal, int)) and not _is_flag(v) else v for v in (best_bid, best_ask, tick)]
+    fn, _ = _speed_route("hl_alo")
+    if fn is not None and all(isinstance(t, str) for t in texts):
+        try:
+            return fn(texts[0], texts[1], bool(is_buy), texts[2], sig, dec)
+        except Exception:
+            pass                                      # the Python decides, and raises its own ValueError for a real refusal
+    bid, ask, step = _price_units(texts[0], "best bid"), _price_units(texts[1], "best ask"), _price_units(texts[2], "tick")
+    return _units_text(_alo_units_py(bid, ask, bool(is_buy), step, sig, dec))
 
 
 # ------------------------------------------------------------------------------------------------ flow_mm (HL_EDGE 97, xyz_mm 102)
@@ -353,6 +580,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["bench"]:
         print(json.dumps(bench(), indent=1))
+        return 0
+    if argv[:1] == ["status"]:
+        print(json.dumps(hot_path_status(), indent=1))
         return 0
     print(json.dumps({"built": _core is not None, "in_use": available(), "version": version()}))
     return 0
