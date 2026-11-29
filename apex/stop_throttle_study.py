@@ -43,6 +43,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 from dataclasses import dataclass
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
@@ -103,6 +104,15 @@ DEV_START: str = "2024-02-01"
 DEV_END: str = "2025-11-10"
 HOLDOUT_START: str = "2025-11-11"
 HOLDOUT_END: str = "2026-09-30"
+
+# One-shot holdout lock marker & unsoftened pre-registered verdict thresholds
+HOLDOUT_MARKER: str = "HOLDOUT_OPENED_2026_11_29"
+DEFAULT_HOLDOUT_DOC: Path = Path("docs/pending/stop_throttle_regime_study.md")
+PRE_REGISTERED_WINNER: str = POLICY_ATR4X_REGIME
+HOLDOUT_MIN_SHARPE = Decimal("0.50")                   # GROUND_TRUTH.md §5 holdout bar
+HOLDOUT_MAX_BIND_PCT = Decimal("35")                   # docs/pending/stop_throttle_regime_study.md §2
+HOLDOUT_MIN_STOP_REDUCTION_PCT = Decimal("75")         # >= 75% reduction in stop fires vs legacy
+HOLDOUT_MIN_FEE_DRAG_REDUCTION_PCT = Decimal("75")     # >= 75% reduction in whipsaw fee drag vs legacy
 
 # Policy parameters (fixed before any run, docs/pending/stop_throttle_regime_study.md)
 LEGACY_TURBO_DD = Decimal("0.25")              # apex/live/dynamic.py:TURBO_DD = 25%
@@ -1056,6 +1066,7 @@ def compare_all_four_regimes(
     btc_ma_window: int = BTC_MA200_WINDOW,
     book_label: str = "CUSTOM_BOOK",
     box_stress_source: str = "EXPLICIT_SERIES",
+    holdout_locked: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate all 4 registered stop/throttle policy regimes + causality proof + deterministic snapshot_sha256."""
     ordered = list(dates)
@@ -1125,7 +1136,7 @@ def compare_all_four_regimes(
             "end": eval_end or ordered[-1],
             "eval_days": len(eval_slice),
             "assets": len(ohlc_by_asset),
-            "holdout_locked": True,
+            "holdout_locked": bool(holdout_locked),
         },
         "registry_trials": int(REGISTRY_TRIALS),
         "regimes": results,
@@ -1359,9 +1370,27 @@ def load_local_carry_trend_book(
     coins: Sequence[str] = DEFAULT_LIQUID_COINS,
     dev_start: str = DEV_START,
     dev_end: str = DEV_END,
+    eval_start: Optional[str] = None,
+    eval_end: Optional[str] = None,
+    allow_holdout: bool = False,
+    min_eval_days: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Load real local BTC + liquid alt OHLCV + daily funding strictly truncated <= dev_end (holdout LOCKED)."""
+    """Load real local BTC + liquid alt OHLCV + daily funding.
+
+    By default (`allow_holdout=False`) strictly truncates <= `DEV_END` and refuses any
+    `target_end > DEV_END` so holdout stays locked. When `allow_holdout=True` (only via
+    one-shot `--open-holdout`), loads causally from `2023-06-01` through `target_end`
+    using the exact same causal dev-eligible coin universe (zero universe re-selection).
+    """
     import pandas as pd
+
+    target_start = eval_start if eval_start is not None else dev_start
+    target_end = eval_end if eval_end is not None else dev_end
+    if (not allow_holdout) and target_end > DEV_END:
+        raise StopThrottleValidationError(
+            "HOLDOUT_LOCKED",
+            f"Requested end date {target_end!r} exceeds DEV_END={DEV_END!r} while allow_holdout=False.",
+        )
 
     root = Path(data_dir)
     ohlcv_dir = root / "universe_ohlcv"
@@ -1384,15 +1413,19 @@ def load_local_carry_trend_book(
                 continue
             dfo = pd.read_parquet(po)
             dfo.index = pd.to_datetime(dfo.index).normalize()
-            dfo = dfo[~dfo.index.duplicated(keep="last")].sort_index().loc[warmup_start:dev_end]
+            dfo = dfo[~dfo.index.duplicated(keep="last")].sort_index().loc[warmup_start:target_end]
             dfu = pd.read_parquet(pu)
             dfu.index = pd.to_datetime(dfu.index).normalize()
-            dfu = dfu[~dfu.index.duplicated(keep="last")].sort_index().loc[warmup_start:dev_end]
+            dfu = dfu[~dfu.index.duplicated(keep="last")].sort_index().loc[warmup_start:target_end]
 
-            # Require full coverage on eval window
-            eval_slice = dfo.loc[dev_start:dev_end]
-            if len(eval_slice) < 600:
+            # Causal dev coverage gate (unchanged from dev study)
+            dev_slice = dfo.loc[DEV_START:DEV_END]
+            if len(dev_slice) < 600:
                 continue
+            if allow_holdout:
+                req_days = min_eval_days if min_eval_days is not None else 250
+                if len(dfo.loc[target_start:target_end]) < req_days:
+                    continue
 
             bars: Dict[str, OHLCBar] = {}
             funds: Dict[str, Decimal] = {}
@@ -1426,7 +1459,7 @@ def load_local_carry_trend_book(
                 continue
             hdf = pd.read_parquet(ph)
             hdf.index = pd.to_datetime(hdf.index)
-            hdf = hdf.sort_index().loc[warmup_start:dev_end]
+            hdf = hdf.sort_index().loc[warmup_start:target_end]
             d_ohlc = hdf["close"].resample("1D").ohlc().dropna()
             bars = {}
             for ts, row in d_ohlc.iterrows():
@@ -1442,7 +1475,7 @@ def load_local_carry_trend_book(
             if pf.is_file():
                 fdf = pd.read_parquet(pf)
                 fdf.index = pd.to_datetime(fdf.index)
-                f_daily = fdf["rate"].resample("1D").sum().loc[warmup_start:dev_end]
+                f_daily = fdf["rate"].resample("1D").sum().loc[warmup_start:target_end]
                 for ts, fv in f_daily.items():
                     if pd.notna(fv):
                         funds[ts.strftime("%Y-%m-%d")] = _decimal_from_scalar(float(fv))
@@ -1553,6 +1586,245 @@ def build_offline_sample_book(n_days: int = 360) -> Dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------- one-shot holdout opening
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via temp file + fsync + os.replace."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+
+
+def evaluate_holdout_verdict(
+    rep: Mapping[str, Any],
+    *,
+    winner_policy: str = PRE_REGISTERED_WINNER,
+) -> Dict[str, Any]:
+    """Apply strict, unsoftened pre-registered Track F #5 holdout criteria.
+
+    Evaluates the pre-registered development winner (`WIDER_ATR_STOP_4X_REGIME_THROTTLE`)
+    against `LEGACY_ALWAYS_ON_THROTTLE_10PCT_STOP` and `NO_THROTTLE_WIDER_STOP_CONTROL`.
+    Zero thresholds are loosened on holdout.
+    """
+    regimes = rep["regimes"]
+    if winner_policy not in regimes:
+        raise StopThrottleValidationError("UNKNOWN_WINNER_POLICY", f"winner_policy={winner_policy!r} missing from regimes.")
+    leg = regimes[POLICY_LEGACY]
+    win = regimes[winner_policy]
+    ctl = regimes[POLICY_CONTROL_NO_THROTTLE]
+
+    with localcontext(_CALC_CTX):
+        leg_bind = Decimal(str(leg["throttle_binding_pct"]))
+        win_bind = Decimal(str(win["throttle_binding_pct"]))
+        leg_fires = Decimal(int(leg["stop_fires"]))
+        win_fires = Decimal(int(win["stop_fires"]))
+        stop_red_pct = ((leg_fires - win_fires) / leg_fires * _HUNDRED) if leg_fires > _ZERO else _ZERO
+
+        leg_drag = Decimal(str(leg["stop_whipsaw_fee_drag_bps"]))
+        win_drag = Decimal(str(win["stop_whipsaw_fee_drag_bps"]))
+        drag_red_pct = ((leg_drag - win_drag) / leg_drag * _HUNDRED) if leg_drag > _ZERO else _ZERO
+
+        leg_sr = Decimal(str(leg["metrics"]["sharpe"]))
+        win_sr = Decimal(str(win["metrics"]["sharpe"]))
+        ctl_sr = Decimal(str(ctl["metrics"]["sharpe"]))
+
+        leg_cal = Decimal(str(leg["metrics"]["calmar"]))
+        win_cal = Decimal(str(win["metrics"]["calmar"]))
+
+        win_dd = Decimal(str(win["metrics"]["max_dd_pct"]))
+        ctl_dd = Decimal(str(ctl["metrics"]["max_dd_pct"]))
+
+    causality_ok = bool(rep.get("causality_proof", {}).get("causality_invariant", False))
+    checks: Dict[str, bool] = {
+        "throttle_binding_lt_35pct": bool(win_bind < HOLDOUT_MAX_BIND_PCT),
+        "stop_fires_reduction_ge_75pct": bool(leg_fires > _ZERO and stop_red_pct >= HOLDOUT_MIN_STOP_REDUCTION_PCT),
+        "whipsaw_fee_drag_reduction_ge_75pct": bool(leg_drag > _ZERO and drag_red_pct >= HOLDOUT_MIN_FEE_DRAG_REDUCTION_PCT),
+        "beats_legacy_sharpe": bool(win_sr > leg_sr),
+        "beats_legacy_calmar": bool(win_cal > leg_cal),
+        "lower_max_dd_than_control": bool(win_dd < ctl_dd),
+        "holdout_sharpe_ge_0_50": bool(win_sr >= HOLDOUT_MIN_SHARPE),
+        "causality_prefix_sha256_invariant": causality_ok,
+    }
+    passed = sum(1 for v in checks.values() if v)
+    verdict = "PASS" if all(checks.values()) else "FAIL"
+    return {
+        "pre_registered_winner": winner_policy,
+        "verdict": verdict,
+        "pass": verdict == "PASS",
+        "passed_checks": passed,
+        "total_checks": len(checks),
+        "checks": checks,
+        "thresholds": {
+            "max_throttle_binding_pct": str(HOLDOUT_MAX_BIND_PCT),
+            "min_stop_fires_reduction_pct": str(HOLDOUT_MIN_STOP_REDUCTION_PCT),
+            "min_fee_drag_reduction_pct": str(HOLDOUT_MIN_FEE_DRAG_REDUCTION_PCT),
+            "min_holdout_sharpe": str(HOLDOUT_MIN_SHARPE),
+        },
+        "measured": {
+            "winner_throttle_binding_pct": str(_q2(win_bind)),
+            "legacy_throttle_binding_pct": str(_q2(leg_bind)),
+            "stop_fires_reduction_pct": str(_q2(stop_red_pct)),
+            "whipsaw_fee_drag_reduction_pct": str(_q2(drag_red_pct)),
+            "winner_sharpe": str(_q4(win_sr)),
+            "legacy_sharpe": str(_q4(leg_sr)),
+            "control_sharpe": str(_q4(ctl_sr)),
+            "winner_calmar": str(_q4(win_cal)),
+            "legacy_calmar": str(_q4(leg_cal)),
+            "winner_max_dd_pct": str(_q2(win_dd)),
+            "control_max_dd_pct": str(_q2(ctl_dd)),
+        },
+    }
+
+
+def format_holdout_markdown_section(
+    rep: Mapping[str, Any],
+    *,
+    marker: str = HOLDOUT_MARKER,
+) -> str:
+    """Format permanent markdown section appended once to `docs/pending/stop_throttle_regime_study.md`."""
+    ho = rep["holdout_opening"]
+    ep = rep["eval_period"]
+    cp = rep["causality_proof"]
+    checks = ho["checks"]
+    meas = ho["measured"]
+    lines = [
+        "---",
+        "",
+        f"## 4. One-Shot Holdout Opening (`{ep['start']}..{ep['end']}`, {ep['eval_days']} Days) — `{marker}`",
+        "",
+        f"**Permanent Lock Marker:** `{marker}` (one-shot holdout opened once with ZERO parameter re-tuning; subsequent `--open-holdout` runs refuse fail-closed).",
+        "",
+        f"- **Pre-registered dev winner evaluated:** `{ho['pre_registered_winner']}` (`4.0x ATR(20)` causal stop + regime throttle ONLY when `BTC < MA200` OR `box_stress >= 100 bp`)",
+        f"- **Book / data:** `{rep['book_label']}` | **Box stress:** `{rep['box_stress_source']}` | **Assets:** `{ep['assets']}` | **Eval days:** `{ep['eval_days']}`",
+        f"- **Causality `prefix_sha256` proof:** `causality_invariant = {cp['causality_invariant']}` (cutoff `{cp['cutoff_date']}`, future days mutated = `{cp['future_days_mutated']}`, hash `{cp['prefix_sha256_original'][:16]}...`)",
+        f"- **Deterministic `snapshot_sha256`:** `{rep['snapshot_sha256']}`",
+        "",
+        "| Policy Regime | Throttle Bind% | Stop Fires | Whipsaws | Stop Fee Drag (bps) | Sharpe | Calmar | MaxDD% | Worst Day% | CAGR% | DSR |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for pid in ALL_POLICIES:
+        r = rep["regimes"][pid]
+        m = r["metrics"]
+        lines.append(
+            f"| `{pid}` | `{r['throttle_binding_pct']}%` | `{r['stop_fires']}` | `{r['stop_whipsaw_fires']}` | "
+            f"`{r['stop_whipsaw_fee_drag_bps']}` | `{m['sharpe']}` | `{m['calmar']}` | `{m['max_dd_pct']}%` | "
+            f"`{m['worst_day_pct']}%` | `{m['cagr_pct']}%` | `{m['dsr']}` |"
+        )
+    lines.extend(
+        [
+            "",
+            "### Unsoftened Pre-Registered Holdout Checks (`WIDER_ATR_STOP_4X_REGIME_THROTTLE` vs Legacy vs Unthrottled Control)",
+            "",
+            "| Check | Threshold | Measured | Result |",
+            "|---|---|---|---|",
+            f"| `throttle_binding_lt_35pct` | `< 35%` | `{meas['winner_throttle_binding_pct']}%` (legacy `{meas['legacy_throttle_binding_pct']}%`) | `{'PASS' if checks['throttle_binding_lt_35pct'] else 'FAIL'}` |",
+            f"| `stop_fires_reduction_ge_75pct` | `>= 75%` | `{meas['stop_fires_reduction_pct']}%` (`{rep['regimes'][POLICY_LEGACY]['stop_fires']} -> {rep['regimes'][ho['pre_registered_winner']]['stop_fires']}`) | `{'PASS' if checks['stop_fires_reduction_ge_75pct'] else 'FAIL'}` |",
+            f"| `whipsaw_fee_drag_reduction_ge_75pct` | `>= 75%` | `{meas['whipsaw_fee_drag_reduction_pct']}%` (`{rep['regimes'][POLICY_LEGACY]['stop_whipsaw_fee_drag_bps']} -> {rep['regimes'][ho['pre_registered_winner']]['stop_whipsaw_fee_drag_bps']} bps`) | `{'PASS' if checks['whipsaw_fee_drag_reduction_ge_75pct'] else 'FAIL'}` |",
+            f"| `beats_legacy_sharpe` | `winner > legacy` | `{meas['winner_sharpe']}` vs `{meas['legacy_sharpe']}` | `{'PASS' if checks['beats_legacy_sharpe'] else 'FAIL'}` |",
+            f"| `beats_legacy_calmar` | `winner > legacy` | `{meas['winner_calmar']}` vs `{meas['legacy_calmar']}` | `{'PASS' if checks['beats_legacy_calmar'] else 'FAIL'}` |",
+            f"| `lower_max_dd_than_control` | `winner < control` | `{meas['winner_max_dd_pct']}%` vs `{meas['control_max_dd_pct']}%` | `{'PASS' if checks['lower_max_dd_than_control'] else 'FAIL'}` |",
+            f"| `holdout_sharpe_ge_0_50` | `>= 0.50` (`GROUND_TRUTH.md` §5) | `{meas['winner_sharpe']}` | `{'PASS' if checks['holdout_sharpe_ge_0_50'] else 'FAIL'}` |",
+            f"| `causality_prefix_sha256_invariant` | `True` | `{cp['causality_invariant']}` | `{'PASS' if checks['causality_prefix_sha256_invariant'] else 'FAIL'}` |",
+            "",
+            f"**HONEST HOLDOUT VERDICT: `{ho['verdict']}` ({ho['passed_checks']}/{ho['total_checks']} checks passed)**",
+            "",
+            "Zero parameters were tuned on holdout, zero thresholds were loosened, and ZERO live runner files were modified (`PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`).",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def run_one_shot_holdout(
+    *,
+    doc_path: Path = DEFAULT_HOLDOUT_DOC,
+    data_dir: Optional[Path] = None,
+    box_mode: str = "proxy",
+    offline_sample: bool = False,
+    marker: str = HOLDOUT_MARKER,
+    holdout_start: str = HOLDOUT_START,
+    holdout_end: str = HOLDOUT_END,
+) -> Dict[str, Any]:
+    """Open the Track F #5 holdout ONCE, permanently stamping `marker` into `doc_path` before reading data.
+
+    Refuses fail-closed (`HOLDOUT_ALREADY_OPENED`) if `marker` is already present in `doc_path`.
+    Never re-tunes any parameter; evaluates the frozen pre-registered regimes strictly on holdout.
+    """
+    doc = Path(doc_path)
+    base_text = doc.read_text(encoding="utf-8") if doc.is_file() else ""
+    if marker in base_text:
+        raise StopThrottleValidationError(
+            "HOLDOUT_ALREADY_OPENED",
+            f"Permanent one-shot holdout marker {marker!r} is already recorded in {doc}; refusing second holdout open.",
+        )
+
+    # Stamp the permanent lock marker BEFORE reading any holdout price bar (fail-closed one-shot guarantee)
+    sep = "\n\n" if base_text and not base_text.endswith("\n\n") else ("\n" if base_text and not base_text.endswith("\n") else "")
+    lock_stub = f"{base_text}{sep}<!-- {marker}: LOCKED_BEFORE_READ -->\n"
+    _write_text_atomic(doc, lock_stub)
+
+    if offline_sample:
+        ds = build_offline_sample_book()
+        rep = compare_all_four_regimes(
+            dates=ds["dates"],
+            ohlc_by_asset=ds["ohlc_by_asset"],
+            raw_target_weights=ds["raw_target_weights"],
+            btc_closes=ds["btc_closes"],
+            box_stress_bp=ds["box_stress_bp"],
+            funding_by_asset=ds["funding_by_asset"],
+            eval_start=ds["eval_start"],
+            eval_end=ds["eval_end"],
+            book_label="SYNTHETIC_SAMPLE_4_COIN_HOLDOUT",
+            box_stress_source="SYNTHETIC_SAMPLE",
+            holdout_locked=False,
+        )
+    else:
+        data_root = Path(data_dir) if data_dir else _resolve_default_data_dir()
+        ds = load_local_carry_trend_book(
+            data_root,
+            eval_start=holdout_start,
+            eval_end=holdout_end,
+            allow_holdout=True,
+        )
+        box_series = ds["box_stress_proxy_bp"] if box_mode == "proxy" else ds["box_stress_baseline_bp"]
+        box_src = (
+            "CAUSAL_BTC_STRESS_PROXY_PENDING_R1_BOX_TAPE"
+            if box_mode == "proxy"
+            else "NY_FED_CALM_35BP_BASELINE_BTC_MA200_ONLY"
+        )
+        rep = compare_all_four_regimes(
+            dates=ds["dates"],
+            ohlc_by_asset=ds["ohlc_by_asset"],
+            raw_target_weights=ds["raw_target_weights"],
+            btc_closes=ds["btc_closes"],
+            box_stress_bp=box_series,
+            funding_by_asset=ds["funding_by_asset"],
+            eval_start=holdout_start,
+            eval_end=holdout_end,
+            book_label=f"REAL_DATA_CARRY_TREND_HOLDOUT ({'; '.join(ds['data_sources'])})",
+            box_stress_source=box_src,
+            holdout_locked=False,
+        )
+
+    verdict_info = evaluate_holdout_verdict(rep, winner_policy=PRE_REGISTERED_WINNER)
+    rep["holdout_opening"] = {
+        "marker": marker,
+        "doc_path": str(doc),
+        **verdict_info,
+    }
+    rep["snapshot_sha256"] = _canonical_sha256(rep)
+
+    # Permanently append formatted holdout results & verdict (still carrying `marker`)
+    section = format_holdout_markdown_section(rep, marker=marker)
+    final_text = f"{base_text.rstrip()}\n\n{section}" if base_text.strip() else section
+    _write_text_atomic(doc, final_text)
+    return rep
+
+
 # --------------------------------------------------------------------------- CLI
 def _format_summary(rep: Dict[str, Any]) -> str:
     lines = [
@@ -1582,6 +1854,12 @@ def _format_summary(rep: Dict[str, Any]) -> str:
             f"snapshot_sha256: {rep['snapshot_sha256']}",
         ]
     )
+    if "holdout_opening" in rep:
+        ho = rep["holdout_opening"]
+        lines.append(
+            f"One-Shot Holdout ({ho['marker']}): VERDICT={ho['verdict']} "
+            f"({ho['passed_checks']}/{ho['total_checks']} checks passed)"
+        )
     return "\n".join(lines)
 
 
@@ -1600,6 +1878,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--data-dir", type=str, default=None, help="Path to local APEX data/ folder")
     ap.add_argument("--offline-sample", action="store_true", help="Run on deterministic offline sample book")
     ap.add_argument(
+        "--open-holdout",
+        action="store_true",
+        help=f"Open the {HOLDOUT_START}..{HOLDOUT_END} holdout ONCE and record permanent {HOLDOUT_MARKER} lock",
+    )
+    ap.add_argument(
+        "--holdout-doc",
+        type=str,
+        default=str(DEFAULT_HOLDOUT_DOC),
+        help="Markdown registration file recording the permanent one-shot holdout marker and verdict",
+    )
+    ap.add_argument(
         "--box-mode",
         choices=("proxy", "baseline35bp"),
         default="proxy",
@@ -1609,7 +1898,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out", type=str, default=None, help="Optional path to write JSON report")
     args = ap.parse_args(argv)
 
-    if args.offline_sample:
+    if args.open_holdout:
+        rep = run_one_shot_holdout(
+            doc_path=Path(args.holdout_doc),
+            data_dir=Path(args.data_dir) if args.data_dir else None,
+            box_mode=args.box_mode,
+            offline_sample=bool(args.offline_sample),
+        )
+    elif args.offline_sample:
         ds = build_offline_sample_book()
         rep = compare_all_four_regimes(
             dates=ds["dates"],
@@ -1646,7 +1942,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if args.out:
-        Path(args.out).write_text(json.dumps(rep, indent=2, sort_keys=True), encoding="utf-8")
+        _write_text_atomic(Path(args.out), json.dumps(rep, indent=2, sort_keys=True))
     if args.json:
         print(json.dumps(rep, indent=2, sort_keys=True))
     else:

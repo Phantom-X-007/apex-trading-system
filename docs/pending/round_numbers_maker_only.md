@@ -126,3 +126,53 @@ Also reported for every period:
 **What a PASS or FAIL means:**
 - **PASS:** Does not authorize live capital; justifies folding the round-number level fade into O2's live order-book/tape fill-rate measurement harness.
 - **FAIL:** Permanently closes `round_numbers` as a resting fade strategy under this registration (zero grid reopening, zero threshold loosening). Findings inform O2 on whether round-number sweeps behave as stop-cascade continuation rather than mean reversion.
+
+---
+
+## Result (appended 2026-11-29, after the run; everything above this line was committed at `da66c228` before any real price was read)
+
+- **Command:** `python -X specialize=0 -m apex.round_numbers_maker_study --data-root C:\Users\User\apex-trading-system\data --json`
+- **Pre-fixed round levels:** `491` exact `Decimal` levels (`levels_sha256 = 1c950d62a9616dcde40cb2a9287e042a5e4c42fcabfb03925e53a001ff017bff`; midpoint control `midpoint_levels_sha256 = c63d59146cbea2c540755fe908215d650327a4153b01d3c134d70aa89158b149`).
+- **Data read (`data` fingerprints):**
+  - `build` (`2024-01-01..2025-12-31`, info only): `31` coins, `17,544` BTC bars (`btc_close_sha256 = a1b160936173d1c3...`).
+  - `test` (`2020-01-01..2023-12-31`, judged): `14` coins, `35,064` BTC bars (`btc_close_sha256 = 3499721b230b3e63...`).
+  - `y2026` (`2025-10-01..2026-10-31`, scored from `2026-01-01`, judged): `20` coins, `9,480` BTC bars (`btc_close_sha256 = 3e10f908ae3e6d2d...`).
+- **Causality `prefix_sha256` proof:** `causality_invariant = True` (cutoff `2021-12-31 12:00:00`, `244,954` future bars mutated, `future_changed_something = True`, `prefix_sha256 = 4156d6e3c645c75a24a50e3b8ead8fd12b26887f63b76b1798b5f4c0b708cbc3`).
+- **Deterministic `snapshot_sha256`:** `c7031c62f13da8dd4adcab51825c2d2fc180800d01a07ed85fcf47f898a4a945`.
+
+### Sharpe & Break-Even Summary Across All Scenarios
+
+| Period | Filled Trades (Fill%) | Gross (0 bp, no fund) | **Maker (1.5 bp + fund)** | VIP Maker (0 bp + fund) | Maker 2x Cost (3.0 bp) | Maker + Taker Timeout (6.5 bp) | Taker Ref (4.5 bp) | Maker 1h Late | Non-Round Midpoint Ctrl | Random-Side Ctrl p95 / Median | Break-Even Fee (bp/side) | Turnover x Cap/Yr |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `build` (`2024-25`, info) | `33,810` (`20.17%`) | `-4.9441` | **`-5.6326`** (`-41.78%` CAGR, `66.54%` DD) | `-4.9281` | `-6.3338` | `-5.8309` | `-7.0316` | `-5.8476` | `-5.3528` (`34,363` trades) | not run | **`-10.359`** | `451.86` |
+| **`test` (`2020-23`)** | **`27,877` (`17.71%`)** | `-4.1622` | **`-4.7364`** (`-40.50%` CAGR, `87.57%` DD) | `-4.1361` | `-5.3333` | `-4.9077` | `-5.9264` | `-4.4136` | `-4.3796` (`28,514` trades) | `-5.5312` / `-5.9062` | **`-10.163`** | `439.70` |
+| **`y2026` (`2026-01..10`)** | **`7,113` (`13.11%`)** | `-3.5846` | **`-4.4272`** (`-31.45%` CAGR, `27.97%` DD) | `-3.5539` | `-5.2959` | `-4.7179` | `-6.1591` | `-3.9316` | `-4.1281` (`6,975` trades) | `-4.1751` / `-4.9303` | **`-6.047`** | `495.37` |
+
+*(Exit mix: `test` `23,321` TP / `4,556` timeout, `13` ALO rejects, `129,542` unfilled; `y2026` `5,735` TP / `1,378` timeout, `6` ALO rejects, `47,121` unfilled; `build` `28,301` TP / `5,509` timeout, `79` ALO rejects, `133,733` unfilled.)*
+
+### Pre-Registered Checks (`maker` at 1.5 bp/side + funding)
+
+| Check | Result |
+|---|---|
+| `test_sharpe_ge_0.75` (`-4.7364 >= 0.75`) | `FAIL` |
+| `y2026_sharpe_ge_0.50` (`-4.4272 >= 0.50`) | `FAIL` |
+| `test_above_control_p95` (`-4.7364 > -5.5312`) | `PASS` |
+| `y2026_above_control_p95` (`-4.4272 > -4.1751`) | `FAIL` |
+| `test_beats_non_round_midpoint` (`-4.7364 > -4.3796`) | `FAIL` |
+| `y2026_beats_non_round_midpoint` (`-4.4272 > -4.1281`) | `FAIL` |
+| `test_double_cost_positive` (`-5.3333 > 0`) | `FAIL` |
+| `y2026_double_cost_positive` (`-5.2959 > 0`) | `FAIL` |
+| `test_one_bar_late_positive` (`-4.4136 > 0`) | `FAIL` |
+| `y2026_one_bar_late_positive` (`-3.9316 > 0`) | `FAIL` |
+| `test_min_trades_ge_100` (`27,877 >= 100`) | `PASS` |
+| `y2026_min_trades_ge_100` (`7,113 >= 100`) | `PASS` |
+| `causality_prefix_sha256_invariant` | `PASS` |
+
+**HONEST VERDICT: `FAIL` (4/13 checks passed)**
+
+### Honest Interpretation (without softening)
+
+1. **Cost was NOT the only reason `round_numbers` failed:** Under strict adverse-selection fill physics (fill only when price trades through the resting level), `round_numbers` loses heavily **gross before any fees** (`test` gross Sharpe `-4.1622`, `y2026` `-3.5846`, `build` `-4.9441`). Its break-even per-side fee is deeply negative across every period (`-10.163 bp` on `test`, `-6.047 bp` on `y2026`, `-10.359 bp` on `build`), so neither 1.5 bp base maker nor 0 bp VIP maker can save it.
+2. **Adverse selection dominates resting level fades:** Although `81%–84%` of filled trades hit the `+50 bp` take-profit, the `16%–19%` of trades swept through by momentum into the 12-hour time-stop inflict tail losses that overwhelm the capped TP wins.
+3. **Round numbers underperform non-round midpoints in every single period** (`test`: `-4.7364` vs `-4.3796`; `y2026`: `-4.4272` vs `-4.1281`; `build`: `-5.6326` vs `-5.3528`), confirming that stop/liquidation clusters sitting at psychological round levels create **worse adverse selection for passive fades**, reinforcing O2's cascade-continuation thesis rather than resting mean-reversion.
+4. **Closure:** The `round_numbers` fade family is **permanently closed** under this registration. No alternate distance, hold, TP, or fee schedule is tried.
