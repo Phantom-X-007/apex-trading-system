@@ -197,3 +197,96 @@ on merge the main agent raises it to 324 in HL_EDGE and `apex/trials.py` (not to
 - The gate's READY asks the owner; the live switch stays the owner's, behind a flag that ships OFF.
 - Study 2 earns at most the forward record above; no live change without the owner's go.
 - Study 3 earns at most a forward paper registration per passing gate.
+
+## Results on the real local data (recorded after the run; nothing above was changed)
+
+Run 2026-11-29, `as_of` 2026-11-29 13:27:04 UTC, `python apex/carry_sameday_and_glide_study.py --run-local-data --root <PC checkout>`,
+`REGISTRY_TRIALS` 320, `snapshot_sha256` `29de5b0f62d0f41488581d4edaabfd99f8ac194852159aad9a4ffec2b2c087cb`. Every `prefix_sha256`
+proof passed (Study 1 on all three panels, the gate, Study 2, Study 3). Both build checks reproduced the saved figures. A smoke run of
+each study before this one (Study 2 with the holdout read disabled) gave the same numbers.
+
+### Study 1: lag shortfall (a measurement; decides nothing)
+
+Monday schedule (the live form), 1x raw sleeve. "Recovered" = (same-day, 0 h) less (live lag, +d h), in bp a year, NW t lag 7.
+
+| Panel | Days | Same-day 0 h SR | Live 0 h SR | Live +24 h SR | Signal lag alone | Recovered vs +6 h / +12 h / +24 h |
+|---|---|---|---|---|---|---|
+| `daily_top50` (cap_study panel, top 50, 2024-02-01..2026-09-30) | 973 | 1.39 (4.2 %/yr) | 0.68 | 0.99 | **218 bp (t 2.82)** | - / - / 125 bp (t 1.31) |
+| `binance_1h_long` (19 coins) | 973 | 1.45 (6.6 %/yr) | 1.17 | 0.88 | 130 bp (t 1.00) | 109 (t 0.83) / 100 (t 0.71) / 250 (t 1.13) |
+| `hl_native_1h` (30 coins, 2026-05-15..09-30) | 139 | 3.09 | 2.53 | 2.38 | 290 bp (t 0.72) | 238 (t 0.58) / 218 (t 0.49) / 368 (t 0.78) |
+
+- The live form's 0.68 on `daily_top50` reproduces the recorded whole-period live-form 0.69 (STRATEGY_TABLE).
+- **The signal lag is the cost; the fill hour mostly is not.** The one-day-late signal costs 130-290 bp a year on the Monday book, and
+  only on the registered 50-coin panel is it individually significant (t 2.82). The fill-delay part, live 0 h to live +d h, changes sign:
+  -21/-29/+120 bp (+6/+12/+24 h, long panel), -52/-72/+78 bp (HL-native), -93 bp (+24 h, daily). A 6-12 h late fill did not cost on these
+  dates. A full day late cost 78-120 bp on both hourly panels.
+- Seven tranches are less exposed: recovered 66/57/105 bp (t 1.49/1.09/1.50) on the long panel, 50 bp (t 1.00) on `daily_top50`, and
+  -25/-43/+7 bp (t ~0) on the 139 HL-native days.
+- Missing-price coin segments: 12-48 per cell on the long panel (973 days x 19 coins), 19-26 on HL-native (139 days x 30 coins). They
+  earn nothing, as registered.
+- Reading: a same-day signal plus a decision-time fill recovers roughly 100-370 bp a year on the live Monday book on these (seen) dates.
+  The one component with t > 2 is the signal lag, which is the `carry_sameday` fix. The server matters mostly because the recorder
+  needs to be always on (next section), not because of the fill hour.
+
+### Phase-A coverage gate
+
+- **Primary (clock restarted after the last outage): `COLLECTING`.** The window runs from 2026-11-29 09:47:34, after the outage from
+  2026-11-27 07:18:44 to 2026-11-29 09:47:34: 5 reads, under 24 hours (C1 not yet judged), 0 of 28 forward days, no full list day, and
+  the registered phase A is WAITING.
+- **Full record, no restart: `BLOCKED`.** 75 reads from 2026-11-21 06:23:41 to 2026-11-29 13:17:13. Hourly capture is 74 of 199 hours
+  = 0.3719 (bar 0.95). There are **9 gaps over 2 h**, one every night plus the 2026-11-28 outage (`_runs` shows `ConnectionError` to
+  both venues). Coin-universe overlap is **0** on all 7 full list days (209 coins of the lists and predictions are on Binance's
+  archive), and the registered all-coin coverage is 0.
+- Why the overlap is 0: reads only happen between about 01:00 and 14:30 UTC, the hours the PC is on. So the 2-hour windows before
+  Binance's 16:00 and 00:00 UTC settlements are never read, and no coin ever has a complete predicted day.
+- Registered phase A: WAITING. Binance's settled archive (`data/funding_raw`) ends 2026-10-31 20:00, so no prediction can be compared
+  yet (0 settlements compared).
+- **Reading: this gate cannot reach READY while the recorder runs on the home PC.** On this record the registered phase A would also
+  fail its 0.90 coverage once it has 28 compared days. The 28-day clock needs an always-on recorder (the Tokyo server, 14C #1) before
+  the live switch can even be put to the owner.
+
+### Study 2: seven tranches at 1x (NOT EVIDENCE on development; the verdict stays forward-only)
+
+- Build check: OK. 1x raw development Sharpe: Monday 0.0096 (expected 0.010), seven 0.7991 (expected 0.799).
+- Development, 2024-02-01..2025-11-10 (649 days), `vt_1x`:
+
+  | Book | Sharpe | Annual | Max DD | Double cost | Maker 1.5 bp | DSR@320 |
+  |---|---|---|---|---|---|---|
+  | seven | 0.91 | 9.3 % | 12.8 % | 0.58 | 1.19 | 0.010 |
+  | Monday | 0.04 | 0.4 % | 14.9 % | -0.27 | 0.29 | 0.000 |
+
+  Control (20 random weekdays): mean 0.75, sd 0.42; Monday is below all 20 draws. Raw 1x: seven 0.80 (DD 3.3 %), Monday 0.01 (DD 4.3 %).
+  Paired seven less Monday (`vt_1x`): 2.45 bp a day, NW t 2.28. This is development, chosen after looking.
+- **Dev bar: 4 of 5. It FAILS on drawdown: 12.8 % against 10 %.** Sharpe > 0.5, > Monday, >= control mean and > 0 at double cost all hold.
+  **The 132 holdout stays locked: not read, no marker written.**
+- Turnover: annual seven / Monday = **1.016**, so no annual reduction. The largest single day is **1/7** of Monday's (0.046 against 0.322).
+  The seven-tranche book trades every day; the Monday book trades on 14.5 % of days.
+- Not modelled, as registered: `vt_1x` holds up to 24.6 % in one coin, so the pilot's 5 % coin cap would bind on 362 of 649 days (mean
+  gross 0.72). The capped book's drawdown would differ.
+- Reading: removing the 3x lever and the throttle does not bring the seven-tranche book inside the 10 % drawdown bar at the 10 %
+  vol-targeted 1x sizing on development. The raw sleeve (gross 0.18) stays far inside it. The forward-only record of the registration is
+  the only remaining test; it is not wired here.
+
+### Study 3: bayes_band x regime gates (one cluster, three trials)
+
+- Build check: OK. The ungated book gives build 0.4653, test 1.0675, y2026 1.0154, fresh 1.1948 (expected 0.465, 1.067, 1.015, 1.195),
+  and its 2025 is -0.53, the recorded figure.
+
+| Book | Dev 2020-24 SR (max DD) | 2025 SR | 2026 SR (seen) | fresh 2020-23 | Control | Bar |
+|---|---|---|---|---|---|---|
+| ungated | 1.14 (19.6 %) | -0.53 | 1.02 | 1.19 | - | - |
+| G1 `btc_ma200` | **1.31** (20.5 %) | -0.27 | 0.97 (DD 5.4 %) | 1.42 | p95 1.23 (mean 0.91): beaten | **FAIL** (DD deeper; 2025 < 0) |
+| G2 `vol_throttle` | 1.11 (18.1 %) | -0.48 | 1.57 | 1.11 | p95 1.20: not beaten | **FAIL** (dev below ungated; 2025; control) |
+| G3 `s3_us_entry` | 1.08 (20.4 %) | -0.57 | 0.90 | 1.14 | US pair 12th of 15 | **FAIL** (dev; DD; 2025; control) |
+
+- By year, ungated / G1: 2020 1.27/1.27, 2021 1.36/1.68, 2022 0.43/0.00 (G1 flat all year), 2023 1.21/1.14, 2024 1.53/2.07,
+  2025 -0.53/-0.27, 2026 1.02/0.97. G1 is on for 58.9 % of warm days. G2's mean multiplier is 0.91.
+- Dev DSR@320: G1 0.0006, G2 0.0002, G3 0.0001.
+- **Reading: no causal gate cures 2025.** G1 is the only one with a development edge beyond its own rotated control, and it fails the
+  registered drawdown and 2025 conditions. Per the registration no gate earns a forward record, and no further gate variant is tried
+  on these dates.
+
+### Trials
+
+Unchanged from above: Study 2 one trial, Study 3 three trials. For the main agent: 320 to 324 on merge (HL_EDGE and `apex/trials.py`
+are not touched here).
