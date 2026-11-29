@@ -1,4 +1,4 @@
-# APEX MEV kit v2.4 (`mev_bot/`)
+# APEX MEV kit v2.5 (`mev_bot/`)
 
 Zero-capital, direction-neutral extraction on HyperEVM (chain 999): cross-pool flash-swap arbitrage (2-hop spreads and
 3-hop WHYPE triangles), HyperLend liquidations and Morpho Blue liquidations, through one audited contract that either
@@ -45,6 +45,58 @@ makes money in a transaction or reverts it.
 - `npm run test:live`: read-only `eth_call`s with state overrides against the real node. This is where the HyperLend
   flash loan round-trip, the Morpho flash loan round-trip and a zero-capital liquidation of a real HyperLend borrower
   are verified. Nothing is signed or sent.
+
+## Multi-chain EVM keeper (kit v2.5)
+
+Run `npm --prefix mev_bot run preflight:multichain` for six read-only readiness rows, then
+`npm --prefix mev_bot run watch:multichain:once` for a single pass over enabled chains. Continuous scanning uses
+`watch:multichain`. To select a single chain, run `node mev_bot/multichain_evm_keeper.mjs --chain plasma --once`.
+The preflight checks configured RPC chain IDs and deployment roles without touching keeper state or loading operator
+keys. The template ships every chain disabled with `APEX_MULTICHAIN_LIVE_ARMED=0`.
+
+| Chain | ID | Native reserve floor | Routes |
+| --- | ---: | ---: | --- |
+| Avalanche | 43114 | 0.50 AVAX | Aave V3 liquidation (C), compatible V3 flash swap (D) |
+| X Layer | 196 | 0.10 OKB | Aave V3 liquidation (C), V3 flash swap (D), Morpho Blue liquidation (E) |
+| Flare | 14 | 250 FLR | SparkDEX Algebra flash swap (D), Morpho Blue FXRP/WFLR liquidation (E) |
+| Plasma | 9745 | 1.0 XPL | Aave V3 liquidation only (C), with a 15-second minimum poll interval |
+| Robinhood Chain | 4663 | 0.02 ETH | Morpho Blue (E) when a verified market and unwind route are supplied |
+| Arc | 5042 | 25 USDC | Morpho Blue (E) when a verified market and unwind route are supplied |
+
+Use the `APEX_CHAIN_<NAME>_` settings in `env.example`. Give each enabled chain its own RPC list and configure an
+explicit route inventory via `ROUTES_JSON` (a JSON array of up to 64 routes). Paths C and E use borrower addresses
+from that inventory. Plasma reads Aave's health factor and debt at the simulation block before evaluating a
+liquidation. It requires outstanding debt, HF strictly below 1, and simulated net profit at or above the threshold.
+Path D requires an executor-compatible V3 or Algebra callback. LFJ Liquidity Book and Uniswap V4 pools use different
+interfaces.
+
+Each route takes `path`, `profitUsdFeed`, and `steps`. For each step supply `kind` (1 for V3, 2 for Algebra),
+`target`, `tokenIn`, `tokenOut`, and `zeroForOne` (JSON boolean). Amounts are decimal strings in token raw units.
+
+| Path | Additional route fields |
+| --- | --- |
+| C | `borrower`, `collateralAsset`, `debtAsset`, `debtToCover`. The Aave pool and flash lender come from the chain profile. Use empty `steps` when collateral and debt are the same token. |
+| D | `pool`, `zeroForOne` (JSON boolean), `borrowToken`, `repayToken`, `amountOut`. |
+| E | `morpho`, `loanToken`, `collateralToken`, `oracle`, `irm`, `lltv` (18 decimals), `borrower`, `repaidShares`. |
+
+Set `NATIVE_USD_FEED` and each route's `profitUsdFeed` to verified USD feeds exposing `decimals()` and
+`latestRoundData()`. A quote must have a completed positive round no more than one hour old. The minimum
+on-chain payout includes the buffered EIP-1559 gas cost, `ROLLUP_FEE_WEI` where applicable, and `MIN_NET_USD`
+(default $1). On X Layer and Robinhood Chain, supply a conservative native-wei allowance for rollup costs.
+On Arc the native RPC balance and fee accounting use 18 decimals. The profit token decimals are read separately.
+
+In dry run, a blank `EXECUTOR` uses the sealed runtime in state overrides. The RPC must support overrides for both
+`eth_call` and `eth_estimateGas`. A configured executor is checked for runtime, operator, pause state, and its
+configured treasury. Live mode requires the sealed artifact, a deployed executor, a matching `OPERATOR` and
+`OPERATOR_KEY`, and a positive `MAX_DAILY_GAS_WEI`. The reserve floor and full projected send cost must both fit
+in the operator's balance. Armed reads and sends use the same verified primary endpoint, with one send attempt per
+signed transaction.
+
+State is under `state/paper/mev_bot/chains/<chain>/`. `HALT` there stops that chain. The parent `HALT` stops
+all six. Status and rotated events report fixed error codes and route indexes. A pending transaction blocks all
+sends on that chain until its exact mined receipt is validated and charged to the breaker. If a killed process
+leaves `keeper.lock`, verify its PID is no longer running before removing that lock. Keep `pending_tx.json` for
+receipt recovery.
 
 ## Launch checklist
 1. **Wallets.** Choose a cold **owner** address and a cold **treasury** address; their keys never touch the server.
