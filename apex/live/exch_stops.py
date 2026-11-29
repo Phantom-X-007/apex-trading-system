@@ -177,7 +177,8 @@ def leg_loss_of(cfg: Mapping) -> float:
 # is ATR_MULT x its causal ATR(20) as a share of the close (sync's atr_pcts, given by the caller), inside [PCT_MIN, PCT_MAX]: the study's
 # WIDER_ATR_STOP_4X_REGIME_THROTTLE (apex/stop_throttle_study.py, docs/pending/stop_throttle_regime_study.md). A missing, NaN, Inf or
 # non-positive ATR never leaves a leg without a stop: it gets the floor, PCT_MIN, the nearest distance allowed. Any other value of the key
-# is the flat distance, as before. With stops by weight on as well, each leg takes the nearer of the two.
+# is the flat distance, as before. With stops by weight on as well, each leg takes the nearer of the two (the flat distance when no
+# equity was read). In this mode a resting stop farther from the price than today's distance is always replaced (sync).
 ATR_MULT = Decimal("4")
 STOP_MODES = ("legacy", "atr4x")
 
@@ -199,11 +200,13 @@ def compute_atr_stop_pct(atr_pct, mult: Decimal = ATR_MULT, min_pct: Decimal = D
     try:
         a = (atr_pct if isinstance(atr_pct, Decimal) else Decimal(str(atr_pct))
              if isinstance(atr_pct, (int, float, str)) and not isinstance(atr_pct, bool) else None)
-    except ArithmeticError:
-        a = None
-    if a is None or not a.is_finite() or a <= 0:
+        if a is None or not a.is_finite() or a <= 0:
+            return min_pct
+        if a >= max_pct / mult:                      # before multiplying: an ATR of 1e1000000 is the cap, not decimal.Overflow (Codex, PR #306)
+            return max_pct
+        return max(min_pct, min(max_pct, mult * a))
+    except ArithmeticError:                          # never raises, never drops a stop
         return min_pct
-    return max(min_pct, min(max_pct, mult * a))
 
 
 def weighted_pcts(positions: Mapping[str, float], mids: Mapping[str, float], equity: float, pct: float,
@@ -426,10 +429,11 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
                 out["by_weight"] = {"leg_loss": leg_loss_of(cfg), "pcts": {c: round(v, 4) for c, v in sorted(pcts.items())}}
             else:                                      # no equity read: the flat distance, said so
                 out["notes"].append("stops by weight are on but no equity was given: the flat distance is used this pass")
-        if on and atr_mode_on(cfg):                    # opt-in: the nearer of this and the weighted distance; never no stop
-            src = atr_pcts if isinstance(atr_pcts, Mapping) else {}
+        if on and atr_mode_on(cfg):                    # opt-in: never no stop. With stops by weight on, the nearer of the two, and with
+            src = atr_pcts if isinstance(atr_pcts, Mapping) else {}          # no equity never wider than the flat distance it reports (Codex, PR #306)
             atr = {c: compute_atr_stop_pct(src.get(c)) for c, q in positions.items() if q}
-            pcts = {c: min(float(a), pcts.get(c, float(a))) for c, a in atr.items()}
+            capped = by_weight_on(cfg)
+            pcts = {c: min(float(a), pcts.get(c, pct)) if capped else float(a) for c, a in atr.items()}
             out["atr"] = {"mult": str(ATR_MULT), "pcts": {c: str(a) for c, a in sorted(atr.items())}}
             if not src:
                 out["notes"].append(f"stops by ATR are on but no ATR was given: every leg gets the floor, {PCT_MIN:.0%}")
@@ -476,8 +480,11 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
         if w is None:
             out["notes"].append(f"{coin}: no price or a size that rounds to zero; what rests is left as it is")
             continue
-        trail = on and trail_on(cfg)
-        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), cp, trail) and not is_legacy_stop(r["cloid"])]     # a legacy stop is replaced, then cancelled
+        trail, atr_on = on and trail_on(cfg), on and atr_mode_on(cfg)
+        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), cp, trail) and not is_legacy_stop(r["cloid"])     # a legacy stop is replaced, then cancelled
+                and not (atr_on and tighter(w.side, float(r["trigger"]), w.trigger) != float(r["trigger"]))]
+        # ATR mode (Codex, PR #306): a resting stop farther from the price than today's distance is never kept; the reanchor tolerance spares
+        # only one that is nearer. The distance itself moves with the ATR and its fallback, so a looser stop may not stand inside the quarter.
         if good:
             out["kept"].append(coin)
             rej.pop(coin, None)

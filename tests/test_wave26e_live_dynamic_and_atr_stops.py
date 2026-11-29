@@ -207,7 +207,7 @@ def test_the_regime_scale_fails_closed_on_missing_or_broken_telemetry():
     for btc in (None, 1, 0, "yes", float("nan")):
         assert S(btc, 35, 0.0) == floor, btc
     for dd in (None, float("nan"), float("inf"), -0.01, 1.01, True, "x", Decimal("Infinity")):
-        assert S(True, 35, dd) == floor, dd
+        assert S(True, 35, dd) == Decimal("0"), dd                                          # an unknown drawdown adds nothing
     for btc, box in ((None, 35), (True, None), ("yes", float("nan"))):
         assert S(btc, box, 0.25) == Decimal("0") == S(btc, box, 0.6), (btc, box)            # broken telemetry never lifts the drawdown's zero
     rng = np.random.default_rng(5)
@@ -232,10 +232,10 @@ def test_the_throttle_and_carry_hooks_are_legacy_unless_regime_is_selected(tmp_p
     assert D.throttle(tmp_path, throttle_mode="regime", regime={"btc_above_ma200": False, "box_stress_bp": 35}) == 0.5
     assert D.throttle(tmp_path, throttle_mode="regime") == 0.25 and D.throttle(tmp_path, throttle_mode="regime", regime="calm") == 0.25
     assert D.throttle(tmp_path, 7400.0, "regime", calm) == 0.0                                           # 26 % down: zero, as legacy
-    assert D.throttle(tmp_path / "missing") == 1.0 and D.throttle(tmp_path / "missing", throttle_mode="regime", regime=calm) == 0.25
+    assert D.throttle(tmp_path / "missing") == 1.0 and D.throttle(tmp_path / "missing", throttle_mode="regime", regime=calm) == 0.0
     (tmp_path / "bad").mkdir()
     (tmp_path / "bad" / "risk.json").write_text(json.dumps({"peak": "NaN", "day_start": 9000.0}))
-    assert D.throttle(tmp_path / "bad", throttle_mode="regime", regime=calm) == 0.25                    # a peak that is no number
+    assert D.throttle(tmp_path / "bad", throttle_mode="regime", regime=calm) == 0.0                     # a peak that is no number
     with pytest.raises(ValueError):
         D.throttle(tmp_path, throttle_mode="REGIME")
     monkeypatch.setattr(D, "allocate", lambda now=None, **k: {"sleeves": {}, "carry": {"mult": 2.0}})
@@ -305,3 +305,160 @@ def test_the_atr_mode_with_stops_by_weight_takes_the_nearer_and_an_unknown_mode_
     w = V()
     odd = xs.sync(w, {"BTC": 0.01}, {"BTC": 100000.0}, {**ON, "exch_stop_mode": "atr3x"}, state="u", now=NOW, atr_pcts={"BTC": 0.03})
     assert "atr" not in odd and any("not one of" in x for x in odd["notes"]) and [e[4] for e in w.ex.sends()] == [80000.0]
+
+
+# ------------------------------------------------------------------------------------------------ Codex review of PR #306: each repro
+def _lab(r, **kw):
+    """lab_super_volume's row when decide, in tight mode, is given r as its record."""
+    return D.decide({}, DAY, {"lab_super_volume": r}, {}, none(), none(), admission_mode="tight", **kw)["sleeves"]["lab_super_volume"]
+
+
+def _days(n, end=DAY - pd.Timedelta(days=1)):
+    return pd.date_range(end=end, periods=n, freq="D")
+
+
+def test_codex_1_the_regime_drawdown_is_exact_and_an_explicit_bad_equity_never_falls_back(tmp_path):
+    (tmp_path / "risk.json").write_text(json.dumps({"peak": 100.1, "day_start": 100.1}))
+    calm = {"btc_above_ma200": True, "box_stress_bp": 35}
+    assert D.throttle(tmp_path, Decimal("75.075"), "regime", calm) == 0.0                # exactly 25 % down: 0, not 1 off a float a hair under
+    assert D.throttle(tmp_path, 75.075, "regime", calm) == 0.0
+    assert D.throttle(tmp_path, Decimal("75.0751"), "regime", calm) == 1.0               # a hair above: calm
+    for bad in (0, 0.0, -1, float("nan"), float("inf"), True, "x", Decimal("NaN")):
+        assert D.throttle(tmp_path, bad, "regime", calm) == 0.0, bad                     # never the day_start fallback, which reads as the peak
+    assert D.throttle(tmp_path, 0) == D.throttle(tmp_path) == 1.0                          # legacy: as it always was
+    (tmp_path / "journal.jsonl").write_text(json.dumps({"equity": "NaN"}) + "\n")
+    assert D.throttle(tmp_path, None, "regime", calm) == 0.0                               # a journal equity that is no number either
+    (tmp_path / "journal.jsonl").write_text(json.dumps({"equity": "abc"}) + "\n")
+    assert D.throttle(tmp_path, None, "regime", calm) == 0.0 and D.throttle(tmp_path) == 1.0
+
+
+def test_codex_2_an_invalid_drawdown_is_zero_not_the_floor():
+    for x in (float("nan"), -0.01, True, False, None, float("inf"), -float("inf"), "x", [0.1], Decimal("sNaN")):
+        assert D.regime_throttle_scale(True, 35, x) == Decimal("0"), x
+    assert D.regime_throttle_scale(True, 35, 0.0) == Decimal("1") and D.regime_throttle_scale(True, 35, x, reduce_only=True) == Decimal("1")
+
+
+def test_codex_3_the_tight_bar_reads_closed_days_once_each_and_no_future_scorer():
+    strong = rec(120, 0.003)                                                               # ends DAY - 1: every day closed by DAY
+    assert _lab(strong)["share"] == D.ADMIT_SHARE
+    after = rec(120, 0.003, end=DAY + pd.Timedelta(days=120))                             # every day after the decision day
+    assert _lab(after)["share"] == 0.0 and _lab(after)["why"] == "waiting (tight bar): 0 of 90 days"
+    assert _lab(rec(90, 0.003, end=DAY))["why"] == "waiting (tight bar): 89 of 90 days"   # the row labelled DAY closes at DAY + 1
+    dup = rec(90, 0.003)
+    dup.index = dup.index[:1].append(dup.index[:-1])                                      # 90 rows on 89 dates
+    noon = rec(91, 0.003)
+    noon.index = noon.index[:-1].append(pd.DatetimeIndex([noon.index[-2] + pd.Timedelta(hours=12)]))
+    for r in (dup, noon):
+        assert _lab(r)["share"] == 0.0 and "two rows on one date" in _lab(r)["why"]
+    ahead = _lab(strong, ran={"lab_super_volume": DAY + pd.Timedelta(days=10)})
+    assert ahead["share"] == 0.0 and "after the decision day" in ahead["why"]
+    assert _lab(strong, ran={"lab_super_volume": DAY + pd.Timedelta(hours=9)})["share"] == D.ADMIT_SHARE     # earlier today is not the future
+    noisy = pd.concat([strong, pd.Series([float("nan"), -0.9, 5.0], index=pd.date_range(DAY, periods=3, freq="D"))])
+    assert _lab(noisy) == _lab(strong)                                                     # what lies after the decision day changes nothing
+    assert "not stamped by date" in _lab(pd.Series(strong.to_numpy()))["why"]
+
+
+def test_codex_4_a_mode_switch_carries_no_admission_across_midnight(tmp_path, monkeypatch):
+    import shutil
+    monkeypatch.setattr(D, "CARRY_RECORD", tmp_path / "none.parquet")
+    monkeypatch.setattr(D, "TURBO_RECORD", tmp_path / "none.parquet")
+    path, y = tmp_path / "lab.parquet", DAY - pd.Timedelta(days=1)
+    recs = {"lab_super_volume": path}
+    pd.DataFrame({"net": rec(28, 0.003, end=y - pd.Timedelta(days=1))}).to_parquet(path)
+    assert D.allocate(y + pd.Timedelta(hours=1), state=tmp_path / "a", records=recs)["sleeves"]["lab_super_volume"]["share"] == D.ADMIT_SHARE
+    shutil.copytree(tmp_path / "a", tmp_path / "b")
+    pd.DataFrame({"net": rec(29, 0.003, end=y)}).to_parquet(path)                          # a day later, one more day scored
+    kept = D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / "a", records=recs)["sleeves"]["lab_super_volume"]
+    assert kept["share"] > D.ADMIT_SHARE                                                   # legacy to legacy: tilted on, as before
+    switched = D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / "b", records=recs, admission_mode="tight")
+    fresh = D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / "c", records=recs, admission_mode="tight")
+    assert switched["sleeves"]["lab_super_volume"] == fresh["sleeves"]["lab_super_volume"]
+    assert switched["sleeves"]["lab_super_volume"]["share"] == 0.0 and "29 of 90 days" in switched["sleeves"]["lab_super_volume"]["why"]
+    nxt = D.allocate(DAY + pd.Timedelta(days=1, hours=1), state=tmp_path / "b", records=recs, admission_mode="tight")
+    assert nxt["sleeves"]["lab_super_volume"]["share"] == 0.0
+
+
+def test_codex_5_booleans_nan_and_strings_refuse_tight_admission_and_never_crash(tmp_path, monkeypatch):
+    idx = _days(120)
+    bools = pd.Series([True, True, False] * 40, index=idx)
+    assert _lab(bools)["share"] == 0.0 and _lab(bools)["why"] == "cut: its record cannot be read"            # never read as 1.0 / 0.0
+    with_nan = rec(121, 0.003)
+    with_nan.iloc[60] = float("nan")
+    assert _lab(with_nan)["share"] == 0.0 and "finite number" in _lab(with_nan)["why"]
+    bad = pd.Series([0.003] * 119 + ["bad"], index=idx, dtype=object)
+    row = _lab(bad)                                                                        # stats() cannot read it: cut, not a TypeError
+    assert row["share"] == 0.0 and row["why"] == "cut: its record cannot be read"
+    with pytest.raises(TypeError):
+        D.decide({}, DAY, {"lab_super_volume": bad}, {}, none(), none())                   # legacy: raises, as it always did
+    monkeypatch.setattr(D, "CARRY_RECORD", tmp_path / "none.parquet")
+    monkeypatch.setattr(D, "TURBO_RECORD", tmp_path / "none.parquet")
+    nan_col = list(rec(120, 0.003))
+    nan_col[60] = float("nan")
+    for name, col, why in (("bools", [True, True, False] * 40, "booleans"), ("nan", nan_col, "finite number"), ("bad", ["bad"] * 120, "finite number")):
+        path = tmp_path / f"{name}.parquet"
+        pd.DataFrame({"net": col}, index=idx).to_parquet(path)
+        out = D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / name, records={"lab_super_volume": path}, admission_mode="tight")
+        row = out["sleeves"]["lab_super_volume"]
+        assert row["share"] == 0.0 and why in row["why"], (name, row)
+    with pytest.raises(ValueError):
+        D.allocate(DAY + pd.Timedelta(hours=1), state=tmp_path / "legacy", records={"lab_super_volume": tmp_path / "bad.parquet"})
+
+
+def test_codex_6_a_constant_record_has_no_variance_however_many_digits():
+    x = Decimal("0.001234567890123456789012345678901234567890123456789")
+    assert D.tight_admission([x] * 90) == (False, "no variance")
+    assert D.tight_admission([x] * 200) == (False, "no variance")
+    assert D.tight_admission([Decimal("0.001")] * 89 + [Decimal("0.0010")]) == (False, "no variance")       # the same number, written twice
+    places = Decimal("0.001" + "0" * 57 + "1")                                             # 61 decimal places: not read
+    assert not D.tight_admission_passes([places] * 90) and "decimal places" in D.tight_admission([places] * 90)[1]
+    assert not D.tight_admission_passes([Decimal("1e7")] * 90)
+
+
+def test_codex_7_a_sleeve_the_tight_bar_admits_is_not_cut_by_the_ten_percent_rule_the_same_day():
+    r = pd.Series([-0.15] + [0.006, 0.008] * 59 + [0.006], index=_days(120))
+    assert D.tight_admission_passes(r.to_numpy())
+    assert _lab(r)["share"] == D.ADMIT_SHARE and _lab(r)["why"] == "admitted on its record (tight bar)"
+    legacy = D.decide({}, DAY, {"lab_super_volume": r}, {}, none(), none())["sleeves"]["lab_super_volume"]
+    assert legacy["share"] == 0.0 and legacy["why"] == "cut: 15.0% from its peak"         # legacy: the 10 % cut, as before
+    deeper = pd.Series([-0.21] + [0.006, 0.008] * 59 + [0.006], index=_days(120))
+    assert _lab(deeper)["share"] == 0.0 and _lab(deeper)["why"] == "cut: 21.0% from its peak"
+    held = D.decide({}, DAY, {"bayes_band": r}, {}, none(), none(), admission_mode="tight")["sleeves"]["bayes_band"]
+    assert held["share"] == 0.0 and held["why"] == "cut: 15.0% from its peak"             # a sleeve already in the stack keeps the 10 % cut
+
+
+def test_codex_8_a_huge_finite_atr_is_the_cap_and_never_aborts_the_stops():
+    f = xs.compute_atr_stop_pct
+    for huge in (Decimal("1e1000000"), "1e1000000", Decimal("9e999999999")):
+        assert f(huge) == Decimal("0.5"), huge
+    for tiny in (Decimal("1e-1000000"), Decimal("-1e1000000"), "-1e1000000"):
+        assert f(tiny) == Decimal("0.1"), tiny
+    v = V()
+    out = xs.sync(v, {"BTC": 0.01, "ETH": -1.0}, {"BTC": 100000.0, "ETH": 3000.0}, {**ON, "exch_stop_mode": "atr4x"}, state="s", now=NOW,
+                  atr_pcts={"BTC": Decimal("1e1000000"), "ETH": Decimal("1e-1000000")})
+    assert out["placed"] == ["BTC", "ETH"] and not out["failed"] and "error" not in out
+    assert {e[1]: e[4] for e in v.ex.sends() if e[0] == "place"} == {"BTC": 50000.0, "ETH": 3300.0}
+
+
+def test_codex_9a_with_stops_by_weight_and_no_equity_an_atr_stop_is_never_wider_than_the_flat_fallback_it_reports():
+    v = V()
+    out = xs.sync(v, {"BTC": 0.01}, {"BTC": 100000.0}, {**ON, "exch_stop_mode": "atr4x", "exch_stop_by_weight": True}, state="s", now=NOW,
+                  atr_pcts={"BTC": 0.10})
+    assert any("no equity" in x for x in out["notes"])
+    assert [e[4] for e in v.ex.sends() if e[0] == "place"] == [80000.0]                    # the flat 20 % it reports, not 4 x 10 % = 40 %
+    w = V()
+    xs.sync(w, {"BTC": 0.01}, {"BTC": 100000.0}, {**ON, "exch_stop_mode": "atr4x"}, state="t", now=NOW, atr_pcts={"BTC": 0.10})
+    assert [e[4] for e in w.ex.sends() if e[0] == "place"] == [60000.0]                    # ATR alone: the distance the owner chose
+
+
+def test_codex_9b_a_resting_stop_farther_than_todays_distance_is_tightened_even_inside_the_quarter():
+    v, cfg = V(), {**ON, "exch_stop_mode": "atr4x"}
+    xs.sync(v, {"BTC": 0.01}, {"BTC": 100000.0}, cfg, state="s", now=NOW, atr_pcts={"BTC": 0.03})      # 12 %: 88,000
+    assert [r["triggerPx"] for r in v.ex.open] == ["88000.0"]
+    out = xs.sync(v, {"BTC": 0.01}, {"BTC": 100000.0}, cfg, state="s", now=NOW, atr_pcts={})            # no ATR: the 10 % floor, 90,000
+    assert out["placed"] == ["BTC"] and out["cancelled"] == ["BTC"] and [r["triggerPx"] for r in v.ex.open] == ["90000.0"]
+    n = len(v.ex.sends())
+    kept = xs.sync(v, {"BTC": 0.01}, {"BTC": 98000.0}, cfg, state="s", now=NOW, atr_pcts={})            # the mid 2 % lower: the resting
+    assert kept["kept"] == ["BTC"] and len(v.ex.sends()) == n                                            # stop is the nearer one, kept
+    flat = V()                                                                                           # the flat distance keeps its quarter
+    xs.sync(flat, {"BTC": 0.01}, {"BTC": 100000.0}, ON, state="f", now=NOW)
+    assert xs.sync(flat, {"BTC": 0.01}, {"BTC": 104000.0}, ON, state="f", now=NOW)["kept"] == ["BTC"]
