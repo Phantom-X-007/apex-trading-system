@@ -98,6 +98,15 @@ def test_rust_kernels_hold_no_floating_point_and_are_exported():
     assert not re.search(r"\bunsafe\b", code) and "std::net" not in code and "std::fs" not in code
 
 
+def test_py_rs_registers_the_speed_stack_kernels():
+    """Without this call the kernels are compiled but never reach Python, and the bridge silently keeps using its twin."""
+    py_rs = (ROOT / "rust" / "apex-core" / "src" / "py.rs").read_text(encoding="utf-8")
+    assert "crate::speed_stack::pybind::register(m)?;" in py_rs
+    code = _rust_code()
+    for name in ("eval_meme_shield_bitmask", "eval_jito_ev_lamports", "hl_alo_maker_price_str", "speed_stack_contract"):
+        assert f"wrap_pyfunction!({name}, m)" in code, name
+
+
 def test_bridge_stays_stdlib_numpy_pandas_at_module_level():
     tree = ast.parse(BRIDGE_SRC.read_text(encoding="utf-8"))
     imported = set()
