@@ -41,6 +41,13 @@ from pathlib import Path
 import re
 import tempfile
 
+from apex.institutional_exec_fusion import (
+    HIP3_GROWTH_MAKER_BP,
+    HIP3_STANDARD_MAKER_BP,
+    SCHEMA as FUSION_SCHEMA,
+    coerce_fusion_controls,
+)
+
 
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
@@ -602,6 +609,173 @@ def compute_quote_ladder(
             return result
         except (KeyError, TypeError, ValueError, DecimalException):
             return dict(result, bids=[], asks=[], pull_reason="UNSAFE_QUOTE_CALCULATION")
+
+
+# A ladder carries model outputs computed at 80 digits, which _decimal (32 digits, for
+# raw inputs) would refuse, so the hook parses them leniently and works at 250 digits.
+_FUSION_CONTEXT = Context(prec=250)
+
+
+def _fusion_number(value, *, positive=False, nonnegative=False):
+    if type(value) not in (Decimal, str, int):
+        raise ValueError("expected an exact decimal")
+    number = _D(value)
+    if (not number.is_finite() or len(number.as_tuple().digits) > 100
+            or (number and abs(number.adjusted()) > 50)
+            or (positive and number <= 0) or (nonnegative and number < 0)):
+        raise ValueError("invalid or out-of-range decimal")
+    return number
+
+
+def _fusion_side(quote, key):
+    rows = quote.get(key)
+    if not isinstance(rows, list):
+        raise ValueError("ladder side must be a list")
+    parsed = []
+    for row in rows:
+        if not isinstance(row, Mapping) or "price" not in row:
+            raise ValueError("ladder row needs a price")
+        parsed.append((row, _fusion_number(row["price"], positive=True)))
+    return parsed
+
+
+def _fusion_tick(tick_size, *sides):
+    if tick_size is not None:
+        return _fusion_number(tick_size, positive=True)
+    gaps = [abs(a[1] - b[1]) for rows in sides for a, b in zip(rows, rows[1:]) if a[1] != b[1]]
+    return min(gaps) if gaps else None
+
+
+def apply_microstructure_fusion_to_quotes(
+    quote: Mapping,
+    fusion_ctrl,
+    *,
+    tick_size=None,
+    hl_cancel_priority: bool = False,
+    hip3_growth_mode: bool | None = None,
+) -> dict:
+    """Apply microstructure-fusion controls to a ``compute_quote_ladder`` result.
+
+    Returns a new ladder; the input is not modified and every original key keeps
+    its meaning. The applied adjustment is reported under ``"fusion"``.
+
+    * Spread: every risk-increasing quote moves outward by
+      ``(effective_spread_multiplier - 1) * half_spread`` of its side, rounded
+      outward to the tick. Under negative gamma, a nearby liquidation magnet or
+      toxic flow this widens the book. When ``hl_cancel_priority=True`` (HL ALO
+      cancel-priority protection), incremental hazard widening is moderated by
+      15% while remaining strictly outward and non-crossing. When
+      ``hip3_growth_mode=False`` (HIP-3 standard 3.0 bp vs 0.3 bp growth-mode
+      maker fee), a 2.7 bp fee-floor cushion is added to risk-increasing sides.
+    * Skew: ``inventory_skew_bps`` is signed in price terms. A negative skew (a
+      long-liquidation cluster below pulls price down) backs the risk-increasing
+      bids off by ``|reservation * skew|``; a positive skew backs the asks off.
+      The skew only ever moves quotes outward, so it cannot cross the touch.
+    * ``block_fresh_opens`` (O4 manipulation or stale telemetry) removes every
+      risk-increasing quote. With a flat book that pulls the whole ladder.
+    * The inventory-reducing side (``reduce_only`` rows, or bids when short /
+      asks when long) is never widened, shrunk, skewed or removed. Under a
+      ``reduce_only``/``halt``/``flatten`` override the ladder is returned unchanged.
+
+    Rounding needs the tick: pass ``tick_size`` or leave two or more levels on a
+    side so it can be inferred. If it is unknown the risk-increasing quotes are
+    pulled (fail closed) rather than left unwidened. A corrupt ``fusion_ctrl``
+    becomes defensive controls and never raises. A ladder carries no market
+    name, so the caller passes the controls computed for this ladder's market;
+    applying the hook twice raises rather than compounding the widening.
+    """
+    if not isinstance(quote, Mapping):
+        raise ValueError("expected a quote ladder")
+    if "fusion" in quote:
+        raise ValueError("fusion controls were already applied to this ladder")
+    if type(hl_cancel_priority) is not bool:
+        raise ValueError("hl_cancel_priority must be a bool")
+    if hip3_growth_mode is not None and type(hip3_growth_mode) is not bool:
+        raise ValueError("hip3_growth_mode must be a bool or None")
+    _check_isolation(quote)
+    ctrl, controls_valid = coerce_fusion_controls(fusion_ctrl)
+    try:
+        bids, asks = _fusion_side(quote, "bids"), _fusion_side(quote, "asks")
+        inventory = quote.get("inventory_usd")
+        inventory = None if inventory is None else _fusion_number(inventory)
+    except (TypeError, ValueError, DecimalException):
+        raise ValueError("invalid quote ladder") from None
+
+    def reducing(row, bid):
+        return row.get("reduce_only") is True or (inventory is not None and (inventory < 0 if bid else inventory > 0))
+
+    pulled = {"bids": 0, "asks": 0}
+    shifts = {"bids": _ZERO, "asks": _ZERO}
+    reason = None
+    applied = False
+    effective_spread_mult = ctrl.spread_multiplier
+    new_bids = [dict(row) for row, _ in bids]
+    new_asks = [dict(row) for row, _ in asks]
+    with localcontext(_FUSION_CONTEXT):
+        if (bids or asks) and not ctrl.risk_reduction_override:
+            if ctrl.block_fresh_opens:
+                applied, reason = True, "FUSION_" + ctrl.regime
+                new_bids = [dict(row) for row, _ in bids if reducing(row, True)]
+                new_asks = [dict(row) for row, _ in asks if reducing(row, False)]
+            else:
+                widen = ctrl.spread_multiplier - _ONE
+                if hl_cancel_priority and widen > _ZERO:
+                    widen = widen * _D("0.85")
+                    effective_spread_mult = _ONE + widen
+                hip3_fee_bps = (HIP3_STANDARD_MAKER_BP - HIP3_GROWTH_MAKER_BP) if hip3_growth_mode is False else _ZERO
+                if widen > _ZERO or ctrl.inventory_skew_bps or hip3_fee_bps > _ZERO:
+                    applied = True
+                    try:
+                        skew = _ZERO
+                        if ctrl.inventory_skew_bps:
+                            skew = _fusion_number(quote["reservation_price"], positive=True) * ctrl.inventory_skew_bps / _BPS
+                        fee_cushion = (
+                            _fusion_number(quote["reservation_price"], positive=True) * hip3_fee_bps / _BPS
+                            if hip3_fee_bps > _ZERO else _ZERO
+                        )
+                        extra = {
+                            "bids": _fusion_number(quote["bid_half_spread"], nonnegative=True) * widen + max(_ZERO, -skew) + fee_cushion,
+                            "asks": _fusion_number(quote["ask_half_spread"], nonnegative=True) * widen + max(_ZERO, skew) + fee_cushion,
+                        }
+                    except (KeyError, TypeError, ValueError, DecimalException):
+                        raise ValueError("ladder lacks the half spreads or reservation price") from None
+                    tick = _fusion_tick(tick_size, bids, asks)
+                    grid_known = tick is not None
+                    for key, rows, direction, bid in (("bids", bids, -1, True), ("asks", asks, 1, False)):
+                        shifts[key] = _snap(extra[key], tick, ROUND_UP) if grid_known and extra[key] else _ZERO
+                        kept = []
+                        for row, price in rows:
+                            if reducing(row, bid):
+                                kept.append(dict(row))
+                                continue
+                            moved = price + direction * shifts[key]
+                            if (not grid_known and extra[key]) or moved <= 0:
+                                pulled[key] += 1
+                                continue
+                            kept.append(dict(row, price=moved))
+                        if bid:
+                            new_bids = kept
+                        else:
+                            new_asks = kept
+                    if not grid_known and (pulled["bids"] or pulled["asks"]):
+                        reason = "FUSION_UNKNOWN_TICK_GRID"
+        if applied and ctrl.block_fresh_opens:
+            pulled = {"bids": len(bids) - len(new_bids), "asks": len(asks) - len(new_asks)}
+    out = dict(quote, bids=new_bids, asks=new_asks)
+    if not new_bids and not new_asks and out.get("pull_reason") is None:
+        out["pull_reason"] = reason or "FUSION_NO_SAFE_QUOTE"
+    out["fusion"] = {
+        "schema": FUSION_SCHEMA, "regime": ctrl.regime, "applied": applied, "controls_valid": controls_valid,
+        "spread_multiplier": ctrl.spread_multiplier, "effective_spread_multiplier": effective_spread_mult,
+        "inventory_skew_bps": ctrl.inventory_skew_bps,
+        "optimal_order_type": ctrl.optimal_order_type, "participation_cap_pct": ctrl.participation_cap_pct,
+        "hl_cancel_priority": hl_cancel_priority, "hip3_growth_mode": hip3_growth_mode,
+        "bid_shift": shifts["bids"], "ask_shift": shifts["asks"],
+        "pulled_bids": pulled["bids"], "pulled_asks": pulled["asks"],
+        "risk_reduction_override": ctrl.risk_reduction_override, "reducing_side_untouched": True,
+        "three_plane_isolated": True, "controls_sha256": ctrl.controls_sha256,
+    }
+    return out
 
 
 def decompose_mm_pnl(fills, *, now_ms: int) -> dict:
