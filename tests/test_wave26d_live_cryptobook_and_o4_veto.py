@@ -47,7 +47,11 @@ def test_binance_reranks_high_funding_short_and_low_funding_long(panel):
     assert diag["carry_rank_status"] == "ready"
 
 
-@pytest.mark.parametrize("fault", ["missing", "stale", "NaN", "Infinity", "duplicate", "gap", "implausible_pos", "implausible_neg"])
+@pytest.mark.parametrize(
+    "fault",
+    ["missing", "stale", "NaN", "Infinity", "duplicate", "gap",
+     "implausible_pos", "implausible_neg", "implausible_pos_29d", "implausible_neg_29d"],
+)
 def test_binance_unavailable_flattens_carry_during_the_week(panel, fault):
     prices, volumes, hl, binance = panel
     coin = "BTC"
@@ -64,6 +68,10 @@ def test_binance_unavailable_flattens_carry_during_the_week(panel, fault):
         history.iloc[-1] = Decimal("0.21")
     elif fault == "implausible_neg":
         history.iloc[-1] = Decimal("-0.21")
+    elif fault == "implausible_pos_29d":
+        history.iloc[-1] = Decimal("0.20000000000000000000000000001")
+    elif fault == "implausible_neg_29d":
+        history.iloc[-1] = Decimal("-0.20000000000000000000000000001")
     else:
         history.iloc[-1] = Decimal(fault)
     weights, diag = target_weights(prices, volumes, hl, sleeves=("xs_carry",),

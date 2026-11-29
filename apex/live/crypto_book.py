@@ -198,7 +198,7 @@ def _binance_carry(P, hvol, funding: Mapping[str, pd.Series] | None, as_of) -> T
         starts = stamps.searchsorted(checks - pd.Timedelta(days=7), side="right")
         ends = stamps.searchsorted(checks, side="right")
         invalid = stamps.duplicated(keep=False) | np.array([
-            (not rate.is_finite()) or abs(rate) > BINANCE_MAX_ABS_FUNDING_RATE
+            (not rate.is_finite()) or rate.copy_abs() > BINANCE_MAX_ABS_FUNDING_RATE
             for rate in rates
         ])
         bad = np.r_[0, invalid.cumsum()]  # Prefix counts make each trailing window check constant-time.
