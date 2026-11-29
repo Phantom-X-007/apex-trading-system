@@ -1852,6 +1852,7 @@ function intelWorkbenchHtml(srcObj, metaObj) {
     deskLayout: validDeskLayout(UI.deskLayout),
     zcTab: UI.zcTab || "all",
     mdTab: UI.mdTab || "all",
+    ltTab: UI.ltTab || "all",
     isViewer: VIEWER,
     hideBalance: HIDE,
   });
@@ -4668,6 +4669,10 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
+  // Wave 27 PR 13 Live All-Desks Tracking (15 Couplings, 11-Bot Fleet, Venue Recorders)
+  out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/risk/limits", focusSel: '[data-lt-couplings="1"]' });
+  out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/risk/limits", focusSel: '[data-lt-fleet="1"]' });
+  out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/risk/limits", focusSel: '[data-lt-venues="1"]' });
   out.push({ mnemonic: "FUND HIP3 ARB", label: "Multi-Venue Funding & HIP-3 Spreads", hint: "FUND · HIP3 · ARB", go: "#/risk/limits", focusSel: '[data-telemetry-spine-tile="1"]' });
   out.push({ mnemonic: "LIC AUDIT", label: "Institutional Licensing & Audit Suite (LP · DDQ)", hint: "LIC · AUDIT", go: "#/treasury/licensing" });
   out.push({ mnemonic: "WAR", label: "Executive War Room DEFCON Bunker (10-Gate)", hint: "WAR", go: "#/risk/warroom" });
@@ -4815,6 +4820,10 @@ function cmdRun(x) {
   }
   if (x.focusSel && /^\[data-(?:master-desks-|md-)/.test(String(x.focusSel)) && UI.mdTab && UI.mdTab !== "all") {
     UI.mdTab = "all";
+    layoutExpanded = true;
+  }
+  if (x.focusSel && /^\[data-(?:live-tracking-|lt-)/.test(String(x.focusSel)) && UI.ltTab && UI.ltTab !== "all") {
+    UI.ltTab = "all";
     layoutExpanded = true;
   }
   if (x.focusSel) UI.pendingFocusSel = x.focusSel;
@@ -5084,6 +5093,15 @@ document.addEventListener("click", (e) => {
     const tab = String(mdt.dataset.mdTab || "all").toLowerCase();
     if (["all", "rates", "desks"].includes(tab)) {
       UI.mdTab = tab;
+      render();
+    }
+    return;
+  }
+  const ltt = e.target.closest("[data-lt-tab]");
+  if (ltt) {
+    const tab = String(ltt.dataset.ltTab || "all").toLowerCase();
+    if (["all", "couplings", "fleet", "venues"].includes(tab)) {
+      UI.ltTab = tab;
       render();
     }
     return;
