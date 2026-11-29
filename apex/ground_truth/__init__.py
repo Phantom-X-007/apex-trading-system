@@ -1,0 +1,66 @@
+"""APEX Ground-Truth Desk (Track D — G1/G3 + G2, Paper/Shadow Only).
+
+Exposes AI data-center satellite thermal & grid tracking (G1/G3) and the
+5-stream real-time on-chain thermal camera (G2).
+"""
+from __future__ import annotations
+
+from .thermal_and_onchain import (
+    EXECUTION_MODE,
+    LIVE_ORDER_CAPABLE,
+    PAPER_SHADOW_ONLY,
+    SCHEMA,
+    CexReserveWithdrawalEvent,
+    DataCenterSite,
+    G1ThermalConfig,
+    G2OnChainConfig,
+    GridPermitSignal,
+    GroundTruthValidationError,
+    MinerStressSnapshot,
+    PointInTimeViolationError,
+    ProtocolRevenueSnapshot,
+    SatelliteThermalObservation,
+    StablecoinMintEvent,
+    UnlockCexInflowEvent,
+    build_offline_sample_timeline,
+    causal_ground_truth_series,
+    evaluate_ground_truth_snapshot,
+    prove_causality,
+    score_g1_datacenter_thermal,
+    score_g2_cex_reserve_withdrawals,
+    score_g2_miner_stress,
+    score_g2_protocol_reality,
+    score_g2_stablecoin_mints,
+    score_g2_unlock_inflows,
+    verify_ground_truth_snapshot,
+)
+
+__all__ = [
+    "EXECUTION_MODE",
+    "LIVE_ORDER_CAPABLE",
+    "PAPER_SHADOW_ONLY",
+    "SCHEMA",
+    "CexReserveWithdrawalEvent",
+    "DataCenterSite",
+    "G1ThermalConfig",
+    "G2OnChainConfig",
+    "GridPermitSignal",
+    "GroundTruthValidationError",
+    "MinerStressSnapshot",
+    "PointInTimeViolationError",
+    "ProtocolRevenueSnapshot",
+    "SatelliteThermalObservation",
+    "StablecoinMintEvent",
+    "UnlockCexInflowEvent",
+    "build_offline_sample_timeline",
+    "causal_ground_truth_series",
+    "evaluate_ground_truth_snapshot",
+    "prove_causality",
+    "score_g1_datacenter_thermal",
+    "score_g2_cex_reserve_withdrawals",
+    "score_g2_miner_stress",
+    "score_g2_protocol_reality",
+    "score_g2_stablecoin_mints",
+    "score_g2_unlock_inflows",
+    "verify_ground_truth_snapshot",
+]
