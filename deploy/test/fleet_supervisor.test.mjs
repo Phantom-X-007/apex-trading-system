@@ -196,7 +196,13 @@ setInterval(() => {
 }, 30);
 `;
 
-function makeStubTree(root, ids = fleet.FLEET.map((b) => b.id).filter((id) => id !== "hypercore_evm_arb")) {
+// The 11 bots and their two host profiles, as README_VPS_FLEET.md documents them.
+const TOKYO_BOTS = ["mev_bot", "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "pga_gas_optimizer", "stablecoin_depeg_bot", "hypercore_evm_arb"];
+const SOLANA_BOTS = ["sol_jito_bot", "meme_jito_bot"];
+const ALL_BOT_IDS = fleet.FLEET.map((b) => b.id);
+const without = (...skip) => ALL_BOT_IDS.filter((id) => !skip.includes(id));
+
+function makeStubTree(root, ids = ALL_BOT_IDS) {
   for (const spec of fleet.FLEET) {
     if (!ids.includes(spec.id)) continue;
     const file = path.join(root, spec.entry);
@@ -398,11 +404,11 @@ describe("environment hardening: every *_LIVE_ARMED is forced to 0", () => {
 
 // ===============================================================================================================
 describe("fleet table, configuration and plan", () => {
-  test("the fleet is exactly the ten zero-capital bots, frozen, with unique valid arming keys", () => {
-    assert.deepEqual(
-      fleet.FLEET.map((b) => b.id),
-      ["mev_bot", "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "pga_gas_optimizer", "sol_jito_bot", "stablecoin_depeg_bot", "hypercore_evm_arb"],
-    );
+  test("the fleet is exactly the eleven zero-capital bots, frozen, with unique valid arming keys", () => {
+    assert.deepEqual(ALL_BOT_IDS, [
+      "mev_bot", "sui_mev_bot", "keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "pga_gas_optimizer",
+      "sol_jito_bot", "stablecoin_depeg_bot", "hypercore_evm_arb", "meme_jito_bot",
+    ]);
     const keys = fleet.FLEET.map((b) => b.liveArmedKey);
     assert.equal(new Set(keys).size, keys.length);
     for (const k of keys) assert.match(k, /^[A-Z0-9_]+_LIVE_ARMED$/);
@@ -411,17 +417,75 @@ describe("fleet table, configuration and plan", () => {
     assert.ok(fleet.FLEET.every((b) => b.allowLive === undefined), "no bot opts into live by default");
   });
 
-  test("against this repository every runner entry exists except the not-yet-built hypercore runner", () => {
+  test("host profiles: nine bots belong on the Tokyo VPS and the two Solana bots on the Frankfurt / Amsterdam / New York VPS", () => {
+    const byProfile = (p) => fleet.FLEET.filter((b) => b.hostProfile === p).map((b) => b.id).sort();
+    assert.deepEqual(byProfile("tokyo"), [...TOKYO_BOTS].sort());
+    assert.deepEqual(byProfile("solana"), [...SOLANA_BOTS].sort());
+    assert.equal(byProfile("tokyo").length + byProfile("solana").length, fleet.FLEET.length, "no bot is left without a host profile");
+  });
+
+  test("hypercore_evm_arb is a normal Tokyo bot: real runner, dry-run default, its own arming key, no stale 'not built' label", () => {
+    const spec = fleet.FLEET.find((b) => b.id === "hypercore_evm_arb");
+    assert.equal(spec.hostProfile, "tokyo");
+    assert.equal(spec.entry, "hypercore_evm_arb/hypercore_arb_runner.mjs");
+    assert.equal(spec.liveArmedKey, "HYPERCORE_ARB_LIVE_ARMED");
+    assert.deepEqual([...spec.runArgs], ["--poll-ms", "1000"]);
+    assert.deepEqual([...spec.onceArgs], ["--once"]);
+    assert.equal(spec.statusFile, "keeper_status.json");
+    assert.ok(!/not built|not yet/i.test(spec.label), spec.label);
+    assert.ok(fs.statSync(path.join(REPO_ROOT, spec.entry)).isFile(), "the runner ships in this checkout");
+    const child = fleet.buildChildEnv({ HYPERCORE_ARB_LIVE_ARMED: "1" }, spec);
+    assert.equal(child.HYPERCORE_ARB_LIVE_ARMED, "0");
+  });
+
+  test("meme_jito_bot is a Solana-profile bot: disarmed, one-shot --once, own arming key, and no mtime deadman", () => {
+    const spec = fleet.FLEET.find((b) => b.id === "meme_jito_bot");
+    assert.equal(spec.hostProfile, "solana");
+    assert.equal(spec.entry, "meme_jito_bot/meme_jito_runner.mjs");
+    assert.equal(spec.liveArmedKey, "MEME_JITO_LIVE_ARMED");
+    assert.deepEqual([...spec.runArgs], ["--poll-ms", "1000"]);
+    assert.deepEqual([...spec.onceArgs], ["--once"]);
+    // The runner rewrites keeper_status.json only when its content changes, so an idle healthy bot has an old mtime:
+    // an mtime deadman would kill and quarantine it. The supervisor must therefore not watch that file.
+    assert.equal(spec.statusFile, null);
+    assert.ok(fs.statSync(path.join(REPO_ROOT, spec.entry)).isFile(), "the runner ships in this checkout");
+    const cfg = fleet.resolveConfig({ root: REPO_ROOT, only: ["meme_jito_bot"] });
+    const bot = cfg.bots.find((b) => b.id === "meme_jito_bot");
+    assert.equal(bot.statusPath, null);
+    assert.ok(bot.haltFile.endsWith(path.join("state", "paper", "meme_jito_bot", "HALT")));
+    assert.equal(bot.stateDir, path.join(REPO_ROOT, "state", "paper", "meme_jito_bot"));
+    // The runner ignores APEX_FLEET_STATE_DIR and writes under its own default dir, so the two must coincide.
+    assert.match(fs.readFileSync(path.join(REPO_ROOT, spec.entry), "utf8"), /new URL\('\.\.\/state\/paper\/meme_jito_bot\/', import\.meta\.url\)/);
+  });
+
+  test("meme_jito_bot: every parent arming value is forced to 0 and only fleet flag + allowLive + exact 1 arms it, never a sibling", () => {
+    const spec = { ...fleet.FLEET.find((b) => b.id === "meme_jito_bot") };
+    const armedAll = Object.fromEntries(fleet.FLEET.map((b) => [b.liveArmedKey, "1"]));
+    const disarmed = fleet.buildChildEnv({ ...armedAll, APEX_FLEET_LIVE_ARMED: "1" }, spec, { fleetLiveArmed: true });
+    for (const [k, v] of Object.entries(disarmed)) if (/ARMED$/i.test(k)) assert.equal(v, "0", k);
+    const armed = fleet.buildChildEnv(armedAll, { ...spec, allowLive: true }, { fleetLiveArmed: true });
+    assert.deepEqual(Object.entries(armed).filter(([k, v]) => /ARMED$/i.test(k) && v === "1").map(([k]) => k), ["MEME_JITO_LIVE_ARMED"]);
+    assert.equal(armed.APEX_FLEET_BOT_ID, "meme_jito_bot");
+    assert.equal(armed.APEX_FLEET_STATE_DIR, "meme_jito_bot");
+  });
+
+  test("against this repository all eleven runner entries exist, so every bot is deployed and supervised", () => {
     const cfg = fleet.resolveConfig({ root: REPO_ROOT });
-    const deployed = cfg.bots.filter((b) => b.deployed).map((b) => b.id);
-    assert.equal(deployed.length, 9);
-    assert.ok(!deployed.includes("hypercore_evm_arb"));
-    const ghost = cfg.bots.find((b) => b.id === "hypercore_evm_arb");
-    assert.equal(ghost.reason, "ENTRY_NOT_FOUND");
-    for (const b of cfg.bots.filter((x) => x.deployed)) {
+    assert.deepEqual(cfg.bots.filter((b) => b.deployed).map((b) => b.id), ALL_BOT_IDS);
+    assert.ok(cfg.bots.every((b) => b.reason === null));
+    for (const b of cfg.bots) {
       assert.ok(fs.statSync(path.join(REPO_ROOT, b.entry)).isFile(), b.entry);
       assert.ok(b.cwd === REPO_ROOT && b.haltFile.startsWith(path.join(REPO_ROOT, "state", "paper")), b.id);
     }
+  });
+
+  test("a bot whose runner file is missing from a checkout is NOT_DEPLOYED with ENTRY_NOT_FOUND", () => {
+    const root = makeStubTree(mkTmp(), without("meme_jito_bot"));
+    const cfg = fleet.resolveConfig({ root });
+    const ghost = cfg.bots.find((b) => b.id === "meme_jito_bot");
+    assert.equal(ghost.deployed, false);
+    assert.equal(ghost.reason, "ENTRY_NOT_FOUND");
+    assert.equal(cfg.bots.filter((b) => b.deployed).length, 10);
   });
 
   test("resolveConfig rejects unknown, out-of-range and inconsistent settings", () => {
@@ -466,22 +530,41 @@ describe("fleet table, configuration and plan", () => {
     assert.throws(() => fleet.loadConfigFile(path.join(dir, "missing.json")), /cannot read/);
   });
 
-  test("buildPlan marks the missing runner NOT_DEPLOYED, forces every arming key to 0 and writes nothing", () => {
-    const root = makeStubTree(mkTmp());
+  test("buildPlan marks a missing runner NOT_DEPLOYED, forces every arming key to 0 and writes nothing", () => {
+    const root = makeStubTree(mkTmp(), without("meme_jito_bot"));
     const cfg = fleet.resolveConfig({ root });
     const plan = fleet.buildPlan(cfg, cleanEnv({ APEX_MEV_LIVE_ARMED: "1" }));
     assert.equal(plan.mode, "DRY_RUN_PLAN");
-    assert.equal(plan.summary.bots, 10);
-    assert.equal(plan.summary.supervised, 9);
+    assert.equal(plan.summary.bots, 11);
+    assert.equal(plan.summary.supervised, 10);
     assert.equal(plan.summary.not_deployed, 1);
     assert.equal(plan.summary.live_armed_effective, 0);
-    assert.match(plan.bots.find((b) => b.id === "hypercore_evm_arb").plan, /^NOT_DEPLOYED/);
+    assert.match(plan.bots.find((b) => b.id === "meme_jito_bot").plan, /^NOT_DEPLOYED/);
     for (const b of plan.bots) {
       assert.equal(b.live_armed_effective, "0", b.id);
       assert.ok(b.armed_keys_forced_to_zero.includes(b.live_armed_key), b.id);
       assert.ok(b.run_command[0] === "node" && !path.isAbsolute(b.run_command[1] ?? "x"), b.id);
     }
     assert.ok(!fs.existsSync(cfg.stateRoot), "the plan must not create the state directory");
+  });
+
+  test("buildPlan against this repository supervises all 11 bots with every arming key forced to 0, even when the operator exports all of them as 1", () => {
+    const cfg = fleet.resolveConfig({ root: REPO_ROOT });
+    const stateExisted = fs.existsSync(cfg.stateRoot);
+    const armedAll = Object.fromEntries(fleet.FLEET.map((b) => [b.liveArmedKey, "1"]));
+    const plan = fleet.buildPlan(cfg, cleanEnv({ ...armedAll, APEX_FLEET_LIVE_ARMED: "1" }));
+    assert.deepEqual([plan.summary.bots, plan.summary.supervised, plan.summary.not_deployed, plan.summary.disabled], [11, 11, 0, 0]);
+    assert.equal(plan.summary.live_armed_effective, 0, "no bot opted in, so nothing is armed");
+    const meme = plan.bots.find((b) => b.id === "meme_jito_bot");
+    assert.deepEqual(
+      [meme.host_profile, meme.live_armed_key, meme.live_armed_effective, meme.status_file, meme.deadman_stale_ms],
+      ["solana", "MEME_JITO_LIVE_ARMED", "0", null, null],
+    );
+    assert.deepEqual(meme.run_command, ["node", "meme_jito_bot/meme_jito_runner.mjs", "--poll-ms", "1000"]);
+    assert.deepEqual(meme.once_command, ["node", "meme_jito_bot/meme_jito_runner.mjs", "--once"]);
+    const hype = plan.bots.find((b) => b.id === "hypercore_evm_arb");
+    assert.deepEqual([hype.host_profile, hype.plan, hype.live_armed_effective], ["tokyo", "SUPERVISE", "0"]);
+    assert.equal(fs.existsSync(cfg.stateRoot), stateExisted, "a plan never creates the repository's state directory");
   });
 
   test("buildPlan shows 1 only for the single bot that opted in with the fleet flag and its own key", () => {
@@ -498,8 +581,19 @@ describe("fleet table, configuration and plan", () => {
     const root = makeStubTree(mkTmp());
     const plan = fleet.buildPlan(fleet.resolveConfig({ root, only: ["mev_bot", "sol_jito_bot"] }), cleanEnv());
     assert.equal(plan.summary.supervised, 2);
-    assert.equal(plan.summary.disabled, 8);
+    assert.equal(plan.summary.disabled, 9);
     assert.deepEqual(plan.bots.filter((b) => b.plan === "SUPERVISE").map((b) => b.host_profile).sort(), ["solana", "tokyo"]);
+  });
+
+  test("a host selects its own bots: the Tokyo set and the Solana set partition the fleet with no overlap", () => {
+    const root = makeStubTree(mkTmp());
+    const tokyo = fleet.buildPlan(fleet.resolveConfig({ root, only: TOKYO_BOTS }), cleanEnv());
+    assert.deepEqual([tokyo.summary.supervised, tokyo.summary.disabled], [9, 2]);
+    assert.ok(tokyo.bots.filter((b) => b.plan === "SUPERVISE").every((b) => b.host_profile === "tokyo"));
+    const solana = fleet.buildPlan(fleet.resolveConfig({ root, only: SOLANA_BOTS }), cleanEnv());
+    assert.deepEqual([solana.summary.supervised, solana.summary.disabled], [2, 9]);
+    assert.ok(solana.bots.filter((b) => b.plan === "SUPERVISE").every((b) => b.host_profile === "solana"));
+    assert.deepEqual([...TOKYO_BOTS, ...SOLANA_BOTS].sort(), [...ALL_BOT_IDS].sort());
   });
 });
 
@@ -1266,15 +1360,26 @@ describe("CLI end to end", () => {
     assert.equal(bad.status, 2, "argument errors must still surface through the link");
   });
 
-  test("--dry-run-plan exits 0, prints JSON for ten bots, arms nothing and writes nothing", () => {
+  test("--dry-run-plan exits 0, prints JSON for eleven bots, arms nothing and writes nothing", () => {
     const root = makeStubTree(mkTmp());
-    const r = runCli(["--dry-run-plan", "--root", root], { env: cleanEnv({ APEX_MEV_LIVE_ARMED: "1", APEX_FLEET_LIVE_ARMED: "1" }) });
+    const r = runCli(["--dry-run-plan", "--root", root], { env: cleanEnv({ APEX_MEV_LIVE_ARMED: "1", MEME_JITO_LIVE_ARMED: "1", APEX_FLEET_LIVE_ARMED: "1" }) });
     assert.equal(r.status, 0, r.stderr);
     const plan = JSON.parse(r.stdout);
-    assert.equal(plan.bots.length, 10);
+    assert.equal(plan.bots.length, 11);
     assert.equal(plan.fleet_live_armed, true, "the flag is reported honestly");
     assert.equal(plan.summary.live_armed_effective, 0, "but no bot opted in, so nothing is armed");
-    assert.deepEqual(fs.readdirSync(root).sort(), ["evm_hidden_edges_bot", "keepers_evm", "mev_bot", "oracle_rebase_bot", "pga_gas_optimizer", "sol_jito_bot", "stablecoin_depeg_bot", "sui_mev_bot", "univ4_fluid_bot"]);
+    assert.deepEqual(fs.readdirSync(root).sort(), [...ALL_BOT_IDS].sort(), "only the stub bot directories exist");
+    assert.ok(!fs.existsSync(path.join(root, "state")), "the plan writes no state");
+  });
+
+  test("--dry-run-plan against the real repository lists all 11 bots as SUPERVISE with the Tokyo / Solana split", () => {
+    const r = runCli(["--dry-run-plan", "--root", REPO_ROOT], { env: cleanEnv({ MEME_JITO_LIVE_ARMED: "1", HYPERCORE_ARB_LIVE_ARMED: "1" }) });
+    assert.equal(r.status, 0, r.stderr);
+    const plan = JSON.parse(r.stdout);
+    assert.deepEqual(plan.bots.map((b) => b.id), ALL_BOT_IDS);
+    assert.ok(plan.bots.every((b) => b.plan === "SUPERVISE" && b.live_armed_effective === "0"));
+    assert.deepEqual(plan.bots.filter((b) => b.host_profile === "solana").map((b) => b.id).sort(), [...SOLANA_BOTS].sort());
+    assert.ok(!/NOT_DEPLOYED/.test(r.stdout));
   });
 
   test("--dry-run-plan with --config shows the one bot that opted in and nothing else", () => {
@@ -1288,13 +1393,15 @@ describe("CLI end to end", () => {
   });
 
   test("--once runs every deployed bot with its one-shot args and a fully disarmed environment", () => {
-    const root = makeStubTree(mkTmp());
-    const env = cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", APEX_MEV_LIVE_ARMED: "1", SOL_JITO_LIVE_ARMED: "1", FLEET_TEST_RPC: RPC_QUICK });
+    const root = makeStubTree(mkTmp(), without("hypercore_evm_arb"));
+    const env = cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", APEX_MEV_LIVE_ARMED: "1", SOL_JITO_LIVE_ARMED: "1", MEME_JITO_LIVE_ARMED: "1", FLEET_TEST_RPC: RPC_QUICK });
     const r = runCli(["--once", "--root", root], { env });
     assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
     const st = JSON.parse(fs.readFileSync(path.join(root, "state", "paper", "fleet_supervisor_status.json"), "utf8"));
-    assert.equal(st.summary.COMPLETED, 9);
+    assert.equal(st.summary.COMPLETED, 10);
     assert.equal(st.summary.NOT_DEPLOYED, 1);
+    assert.equal(st.bots.hypercore_evm_arb.state, "NOT_DEPLOYED");
+    assert.equal(st.bots.meme_jito_bot.state, "COMPLETED");
     assert.equal(st.supervisor.mode, "once");
     for (const spec of fleet.FLEET.filter((b) => b.id !== "hypercore_evm_arb")) {
       const seen = JSON.parse(fs.readFileSync(path.join(root, "state", "paper", spec.stateDir, "stub_args.json"), "utf8"));
@@ -1304,6 +1411,23 @@ describe("CLI end to end", () => {
     }
     for (const line of r.stdout.split("\n").filter(Boolean)) assert.doesNotThrow(() => JSON.parse(line));
     assert.ok(!r.stdout.includes("T".repeat(24)) && !JSON.stringify(st).includes("T".repeat(24)));
+  });
+
+  test("--once over a full 11-bot checkout completes every bot, including hypercore_evm_arb and meme_jito_bot, fully disarmed", () => {
+    const root = makeStubTree(mkTmp());
+    const armedAll = Object.fromEntries(fleet.FLEET.map((b) => [b.liveArmedKey, "1"]));
+    const r = runCli(["--once", "--root", root], { env: cleanEnv({ ...armedAll, APEX_FLEET_LIVE_ARMED: "1" }) });
+    assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    const st = JSON.parse(fs.readFileSync(path.join(root, "state", "paper", "fleet_supervisor_status.json"), "utf8"));
+    assert.equal(st.summary.COMPLETED, 11);
+    assert.equal(st.summary.NOT_DEPLOYED, undefined);
+    for (const spec of fleet.FLEET) {
+      const seen = JSON.parse(fs.readFileSync(path.join(root, "state", "paper", spec.stateDir, "stub_args.json"), "utf8"));
+      assert.deepEqual(seen.argv, ["--once"], spec.id);
+      assert.equal(seen.armed[spec.liveArmedKey], "0", `${spec.id}: ${spec.liveArmedKey}`);
+      for (const [k, v] of Object.entries(seen.armed)) assert.equal(v, "0", `${spec.id}: ${k}`);
+      assert.equal(st.bots[spec.id].live_armed_effective, "0", spec.id);
+    }
   });
 
   test("--once with GLOBAL_HALT exits 3, spawns nothing and writes a marker HALT for every managed bot", () => {
@@ -1323,9 +1447,10 @@ describe("CLI end to end", () => {
     const root = makeStubTree(mkTmp());
     const signals = new EventEmitter();
     const lines = [];
-    const only = "mev_bot,keepers_evm,sol_jito_bot";
+    const ids = ["mev_bot", "keepers_evm", "sol_jito_bot", "meme_jito_bot"];
+    const only = ids.join(",");
     const exit = fleet.main(["--run", "--root", root, "--only", only], {
-      env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", KEEPER_LIVE_ARMED: "1" }),
+      env: cleanEnv({ APEX_FLEET_LIVE_ARMED: "1", KEEPER_LIVE_ARMED: "1", MEME_JITO_LIVE_ARMED: "1" }),
       stdout: (s) => lines.push(s),
       stderr: (s) => lines.push(s),
       signals,
@@ -1335,12 +1460,12 @@ describe("CLI end to end", () => {
     const statusFile = path.join(root, "state", "paper", "fleet_supervisor_status.json");
     const st = await waitFor(() => {
       const s = JSON.parse(fs.readFileSync(statusFile, "utf8"));
-      return s.summary.RUNNING === 3 && s;
-    }, { what: "three bots running" });
+      return s.summary.RUNNING === 4 && s;
+    }, { what: "four bots running" });
     assert.equal(st.summary.DISABLED, 7);
-    const pids = ["mev_bot", "keepers_evm", "sol_jito_bot"].map((id) => st.bots[id].pid);
+    const pids = ids.map((id) => st.bots[id].pid);
     for (const pid of pids) assert.ok(pidAlive(pid));
-    for (const id of ["mev_bot", "keepers_evm", "sol_jito_bot"]) {
+    for (const id of ids) {
       // RUNNING is set at spawn; the stub writes its args a moment later (node start-up is slow on Windows)
       const seen = await waitFor(() => JSON.parse(fs.readFileSync(path.join(root, "state", "paper", id, "stub_args.json"), "utf8")), { what: `${id} stub args` });
       assert.deepEqual(seen.argv.slice(0, 1), ["--poll-ms"], id);
@@ -1406,6 +1531,41 @@ describe("deployment artifacts and source hygiene", () => {
     for (const needle of ["Tokyo", "Frankfurt", "Amsterdam", "GLOBAL_HALT", "--dry-run-plan", "fleet_release", "systemctl", "APEX_FLEET_ONLY", "QUARANTINED"]) {
       assert.ok(readme.includes(needle), `README missing ${needle}`);
     }
+  });
+
+  test("the README lists all 11 bots with their arming keys, and its Tokyo / Solana split matches the fleet table", () => {
+    for (const b of fleet.FLEET) {
+      assert.ok(readme.includes(`\`${b.id}\``), `README missing bot ${b.id}`);
+      assert.ok(readme.includes(`\`${b.liveArmedKey}\``), `README missing arming key ${b.liveArmedKey}`);
+      assert.ok(readme.includes(b.entry), `README missing entry ${b.entry}`);
+    }
+    const row = (id) => readme.split("\n").find((l) => l.startsWith(`| \`${id}\``)) ?? "";
+    for (const id of TOKYO_BOTS) assert.match(row(id), /\| Tokyo \|/, `${id} is documented as a Tokyo bot`);
+    for (const id of SOLANA_BOTS) assert.match(row(id), /\| Frankfurt \/ Amsterdam \/ New York \|/, `${id} is documented as a Solana-host bot`);
+    const tokyoLine = readme.split("\n").find((l) => l.includes("Environment=APEX_FLEET_ONLY=mev_bot")) ?? "";
+    assert.deepEqual(tokyoLine.split("APEX_FLEET_ONLY=")[1].split(",").sort(), [...TOKYO_BOTS].sort(), "the documented Tokyo APEX_FLEET_ONLY line is the 9 Tokyo bots");
+    const solanaLine = readme.split("\n").find((l) => l.includes("Environment=APEX_FLEET_ONLY=sol_jito_bot")) ?? "";
+    assert.deepEqual(solanaLine.split("APEX_FLEET_ONLY=")[1].split(",").sort(), [...SOLANA_BOTS].sort());
+  });
+
+  test("the README no longer carries the stale claims about hypercore_evm_arb or the master strategy file", () => {
+    assert.ok(!/not built yet/i.test(readme), "hypercore_evm_arb is built");
+    assert.ok(!/not tracked in this repository/i.test(readme), "docs/APEX_MASTER_STRATEGY.md is tracked");
+    assert.ok(!/ten zero-capital bots/i.test(readme), "the fleet is eleven bots");
+    assert.ok(readme.includes("docs/APEX_MASTER_STRATEGY.md"));
+    assert.ok(fs.statSync(path.join(REPO_ROOT, "docs", "APEX_MASTER_STRATEGY.md")).isFile());
+    assert.ok(fs.statSync(path.join(REPO_ROOT, "hypercore_evm_arb", "hypercore_arb_runner.mjs")).isFile());
+  });
+
+  test("the README carries the orphaned pending_tx.json runbook and the HTTPS-only armed RPC policy, and says the sealed kit is untouched", () => {
+    for (const needle of [
+      "Operator Runbook: Orphaned `pending_tx.json` Recovery & HTTPS-Only Armed RPC Policy",
+      "pending_tx.json", "felix_pending_tx.json", "keeper.lock", "PENDING_TX_UNRECONCILED", "eth_getTransactionReceipt", "mv pending_tx.json",
+      "HTTPS-only armed RPC policy", "validateArmedRpcUrl", "loopback", "127.0.0.1", "does not enforce HTTPS-only", "18/18 launch lock",
+    ]) {
+      assert.ok(readme.includes(needle), `README missing ${needle}`);
+    }
+    assert.match(readme, /changes \*\*no file inside `mev_bot\/` or `contracts\/`\*\*/);
   });
 
   test("the supervisor is dependency-free and never uses a shell, eval or dynamic code", () => {
