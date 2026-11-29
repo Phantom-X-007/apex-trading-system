@@ -17,6 +17,10 @@ its provisional mark (estate_shadow.provisional: the open trades closed at the l
 is not a record, it is not read for a sleeve that stores days, and it feeds no admission, tilt or statistic. allocate() also carries the
 decision the rule would have made without marks and holds every share at or under it, so marks can lower a share and never raise one.
 Removing the flag returns to that decision the next day.
+
+Wave 26-E (opt-in, off by default): decide/allocate(admission_mode="tight") admit a zero-share sleeve on Audit S07's calibrated bar
+(tight_admission); throttle/carry_scale/combo_carry(throttle_mode="regime") use regime_throttle_scale in place of the drawdown throttle.
+Neither is selected by any runner here: switching one on changes live risk limits and is the owner's decision.
 """
 from __future__ import annotations
 
@@ -24,8 +28,9 @@ import json
 import math
 import os
 import secrets
+from decimal import Context, Decimal, localcontext
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -147,6 +152,109 @@ def verdicts(paths=VERDICTS) -> Dict[str, str]:
     return out
 
 
+# ------------------------------------------------------------------------------------------------ Wave 26-E: opt-in tight admission, regime throttle
+# Both are off unless a caller selects them (admission_mode="tight", throttle_mode="regime"). The defaults are the rule as it was, so no live
+# risk limit changes without the owner. The thresholds were pre-registered offline (apex/stack_admission_calibrator.py TightAdmissionConfig,
+# docs/pending/stack_dyn_tight_admission.md; apex/stop_throttle_study.py, docs/pending/stop_throttle_regime_study.md). They are copied here,
+# not imported, so no offline module is reachable from the live path. Exact Decimal throughout.
+ADMISSION_MODES, THROTTLE_MODES = ("legacy", "tight"), ("legacy", "regime")
+TIGHT_MIN_OBS, TIGHT_MIN_ACTIVE, TIGHT_MIN_COVERAGE = 90, 60, Decimal("0.90")
+TIGHT_MIN_SHARPE, TIGHT_MIN_T, TIGHT_MAX_DD = Decimal("0.75"), Decimal("1.80"), Decimal("0.20")
+# DSR >= 0.5 on the candidate pool is exactly a daily Sharpe at or above the expected maximum of REGISTRY_TRIALS = 320 zero-edge trials with
+# an annual Sharpe spread of 0.25 (Bailey and Lopez de Prado 2014): the calibrator's expected_max_sharpe_per_period(), held here as a constant.
+TIGHT_SR0_DAILY = Decimal("0.038154165079358496")
+REGIME_CALM, REGIME_STRESS, REGIME_CRISIS = Decimal("1"), Decimal("0.50"), Decimal("0.25")
+BOX_STRESS_BP, BOX_CRISIS_BP = Decimal("100"), Decimal("130")
+REGIME_FLOOR = REGIME_CRISIS         # missing, NaN or Inf telemetry: the most defensive scale short of the drawdown's zero
+_EXACT = Context(prec=50)
+
+
+def _dec(x) -> Optional[Decimal]:
+    """x as a finite Decimal, or None: a bool, None, NaN, Inf or anything that is not a number is no number here."""
+    if x is None or isinstance(x, (bool, np.bool_)):
+        return None
+    try:
+        d = x if isinstance(x, Decimal) else Decimal(str(x)) if isinstance(x, (int, float, str, np.integer, np.floating)) else None
+    except ArithmeticError:
+        return None
+    return d if d is not None and d.is_finite() else None
+
+
+def tight_admission(returns, span_days: Optional[int] = None, stale: bool = False) -> Tuple[bool, str]:
+    """Audit S07's calibrated bar for a sleeve admitted only by evidence: under 5 % of zero-edge sleeves pass it, against 39.75 % on the
+    legacy bar. Causal: it reads only the returns it is given, the record to today. span_days: the calendar days the record covers (None:
+    as many as it has days). Fails closed: a stale scorer, a return that is not a finite number above -100 %, too few days or active days,
+    a span shorter than the record or under 90 % covered, a net return not above zero, a drawdown over 20 %, a Sharpe under the bar."""
+    if stale:
+        return False, "the scorer is stale"
+    rs = [_dec(x) for x in returns]
+    n = len(rs)
+    if any(r is None or r <= -1 for r in rs):
+        return False, "a return that is not a finite number above -100 %"
+    span = n if span_days is None else span_days
+    if isinstance(span, bool) or not isinstance(span, int) or span < n:
+        return False, f"a calendar span of {span_days!r} days for {n} scored days"
+    if n < TIGHT_MIN_OBS:
+        return False, f"{n} of {TIGHT_MIN_OBS} days"
+    active = sum(1 for r in rs if r != 0)
+    if active < TIGHT_MIN_ACTIVE:
+        return False, f"{active} days with a position, {TIGHT_MIN_ACTIVE} needed"
+    with localcontext(_EXACT):
+        if Decimal(n) / Decimal(span) < TIGHT_MIN_COVERAGE:
+            return False, f"{n} scored days over {span}: under {TIGHT_MIN_COVERAGE:.0%} covered"
+        eq = peak = Decimal(1)
+        dd = Decimal(0)
+        for r in rs:
+            eq *= 1 + r
+            peak = max(peak, eq)
+            dd = max(dd, (peak - eq) / peak)
+        if eq - 1 <= 0:
+            return False, f"net return {eq - 1:.4%}, not above zero"
+        if dd > TIGHT_MAX_DD:
+            return False, f"drawdown {dd:.2%} over {TIGHT_MAX_DD:.0%}"
+        mean = sum(rs, Decimal(0)) / n
+        var = sum(((r - mean) ** 2 for r in rs), Decimal(0)) / (n - 1)
+        if var <= 0:
+            return False, "no variance"
+        sr = mean / var.sqrt()
+        bar = max(TIGHT_MIN_SHARPE / Decimal(365).sqrt(), TIGHT_MIN_T / Decimal(n).sqrt(), TIGHT_SR0_DAILY)
+        if sr < bar:
+            return False, f"daily Sharpe {sr:.4f} under the bar {bar:.4f} (annual {TIGHT_MIN_SHARPE}, t {TIGHT_MIN_T}, DSR 0.5 over 320 trials)"
+    return True, f"passed the tight bar: {n} days, {active} with a position, daily Sharpe {sr:.4f} >= {bar:.4f}, drawdown {dd:.2%}"
+
+
+def tight_admission_passes(returns, span_days: Optional[int] = None, stale: bool = False) -> bool:
+    return tight_admission(returns, span_days, stale)[0]
+
+
+def _span_days(r: pd.Series) -> int:
+    """The calendar days a record covers, first stored day to last; -1 (which fails the tight bar) when its index is not dates."""
+    try:
+        return int((pd.Timestamp(r.index.max()) - pd.Timestamp(r.index.min())).days) + 1 if len(r) else 0
+    except (TypeError, ValueError):
+        return -1
+
+
+def regime_throttle_scale(btc_above_ma200, box_stress_bp, drawdown, *, reduce_only: bool = False, action: str = "") -> Decimal:
+    """Wave 22-B's regime throttle (stop_throttle_study's REGIME_GATE): a multiplier in [0, 1] on exposure that adds risk. Calm, BTC above
+    its MA200 and box-spread stress under 100 bp: 1. One trigger (BTC under its MA200, or stress at 100 bp or more): 0.5. Both, or stress at
+    130 bp or more: 0.25. Missing, NaN or Inf telemetry, or a drawdown that is not a number in [0, 1]: REGIME_FLOOR. A drawdown at TURBO_DD or
+    deeper: 0, where the legacy throttle also stands. A reduction (reduce_only, HALT, FLATTEN) is never scaled or blocked: 1."""
+    if reduce_only or str(action or "").strip().upper() in ("HALT", "FLATTEN"):
+        return Decimal(1)
+    dd, box = _dec(drawdown), _dec(box_stress_bp)
+    if dd is None or not (0 <= dd <= 1):
+        return REGIME_FLOOR
+    if dd >= Decimal(str(TURBO_DD)):                   # first: broken telemetry never lifts the drawdown's zero to the floor
+        return Decimal(0)
+    if box is None or not isinstance(btc_above_ma200, (bool, np.bool_)):
+        return REGIME_FLOOR
+    bear, stress = not bool(btc_above_ma200), box >= BOX_STRESS_BP
+    if box >= BOX_CRISIS_BP or (bear and stress):
+        return REGIME_CRISIS
+    return REGIME_STRESS if (bear or stress) else REGIME_CALM
+
+
 # ------------------------------------------------------------------------------------------------ the rule
 def _load(p: Path) -> dict:
     try:
@@ -255,9 +363,13 @@ def scorer_ran(name: str, record_path: Optional[Path] = None, summaries: Optiona
 
 def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series,
            ml_mult: Optional[Dict[str, float]] = None, over: Optional[Dict[str, str]] = None, confirm: bool = False,
-           marks: Optional[Dict[str, pd.Series]] = None, ran: Optional[Dict[str, Optional[pd.Timestamp]]] = None) -> dict:
+           marks: Optional[Dict[str, pd.Series]] = None, ran: Optional[Dict[str, Optional[pd.Timestamp]]] = None,
+           admission_mode: str = "legacy") -> dict:
     """One day's decision from yesterday's. Pure: every input is passed in. over: the owner's switches; confirm: admission waits for the owner.
-    marks: provisional marks by sleeve (see the module's note). Read in one place, the cut, and only for a sleeve whose record has no day."""
+    marks: provisional marks by sleeve (see the module's note). Read in one place, the cut, and only for a sleeve whose record has no day.
+    admission_mode: "legacy" (the default, the bar as it was) or "tight" (tight_admission, Wave 26-E); it changes admission and nothing else."""
+    if admission_mode not in ADMISSION_MODES:
+        raise ValueError(f"admission_mode is one of {ADMISSION_MODES}, not {admission_mode!r}")
     over = over or {}
     sleeves: Dict[str, dict] = {}
     for name, start in START.items():
@@ -282,10 +394,15 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
         elif over.get(name) == "out":
             share, why, cut_until = 0.0, "switched out by the owner", None
         elif start == 0.0 and cur == 0.0 and over.get(name) != "in":
-            ok = (st["days"] >= MIN_DAYS and st.get("active", st["days"]) >= ADMIT_ACTIVE and st["sharpe"] >= ADMIT_SHARPE
-                  and st["total"] > 0 and st["dd"] < ADMIT_DD and not stale)                  # a stale record admits nothing (HL_EDGE 95)
+            if admission_mode == "tight":
+                ok, tight_why = tight_admission(rec.to_numpy(), _span_days(rec), stale)
+            else:
+                ok = (st["days"] >= MIN_DAYS and st.get("active", st["days"]) >= ADMIT_ACTIVE and st["sharpe"] >= ADMIT_SHARPE
+                      and st["total"] > 0 and st["dd"] < ADMIT_DD and not stale)                  # a stale record admits nothing (HL_EDGE 95)
             if ok and confirm:
                 share, why = 0.0, "READY: earned admission, waiting for the owner (confirm mode)"
+            elif admission_mode == "tight":
+                share, why = (ADMIT_SHARE if ok else 0.0), ("admitted on its record (tight bar)" if ok else f"waiting (tight bar): {tight_why}")
             else:
                 share = ADMIT_SHARE if ok else 0.0
                 why = "admitted on its record" if ok else (f"waiting: {st['days']} days ({st.get('active', st['days'])} with a position, {ADMIT_ACTIVE} needed), "
@@ -439,7 +556,11 @@ def _sticky_cuts(out: dict, earlier: dict) -> None:
             out["sleeves"][k] = {**out["sleeves"][k], "share": 0.0, "cut_until": until, "why": v.get("why", "cut")}
 
 
-def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: Optional[Dict[str, Path]] = None) -> dict:
+def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: Optional[Dict[str, Path]] = None,
+             admission_mode: str = "legacy") -> dict:
+    """admission_mode: decide's. Today's decision is reused only when it was made under the same mode; otherwise made again from yesterday's."""
+    if admission_mode not in ADMISSION_MODES:
+        raise ValueError(f"admission_mode is one of {ADMISSION_MODES}, not {admission_mode!r}")
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     day = now.floor("D")
     p = Path(state) / "allocation.json"
@@ -448,14 +569,15 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
     seen = _last_days(recs)
     earlier: dict = {}
     if cur.get("day") == str(day.date()):
-        if cur.get("inputs") is None or not _advanced(cur["inputs"], seen):
+        if cur.get("admission_mode", "legacy") == admission_mode and (cur.get("inputs") is None or not _advanced(cur["inputs"], seen)):
             return cur
         # A record scored a new day after today's decision (the scorers run through the day): decided again from yesterday's, so a
         # share still moves by one step or glide a day at most, and a cut made earlier today stands. It used to stand until midnight
         # on whatever the first call saw.
         prev = cur.get("prev") if cur.get("prev") is not None else {}
         earlier = cur
-        seen = {k: max([d for d in (cur["inputs"].get(k), seen.get(k)) if d], default=None) for k in sorted(set(cur["inputs"]) | set(seen))}
+        old = cur.get("inputs") or {}
+        seen = {k: max([d for d in (old.get(k), seen.get(k)) if d], default=None) for k in sorted(set(old) | set(seen))}
     else:
         prev = cur.get("prev") if cur.get("day") is None and cur.get("prev") is not None else cur      # a re-decision starts from yesterday's
     try:
@@ -465,7 +587,8 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
     except Exception as e:                                   # the ML allocator's fault never stops the day's decision
         sugg, ml_info, shadow, on, why = None, {"status": f"error: {type(e).__name__}"}, pd.Series(dtype=float), False, "error"
     kw = dict(day=day, recs=recs, verd=verdicts(), carry=record(CARRY_RECORD), turbo=record(TURBO_RECORD), ml_mult=sugg if on else None,
-              over=overrides(), confirm=mode() == "confirm", ran={n: scorer_ran(n, path) for n, path in (records or RECORDS).items()})
+              over=overrides(), confirm=mode() == "confirm", ran={n: scorer_ran(n, path) for n, path in (records or RECORDS).items()},
+              admission_mode=admission_mode)
     # The day as the rule has always decided it. "unmarked" is that chain of days, kept apart while marks are in use, so removing the flag
     # returns to exactly where the rule would have stood had marks never been read. With no flag ever set this is prev itself, as before.
     out = decide(prev.get("unmarked") or prev, **kw)
@@ -482,6 +605,8 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
             _sticky_cuts({**out["unmarked"], "day": out["day"]}, earlier["unmarked"])
     out["prev"] = {k: v for k, v in prev.items() if k != "prev"}
     out["mode"] = mode()
+    if admission_mode != "legacy":                 # the legacy decision's file is as it was
+        out["admission_mode"] = admission_mode
     out["changes"] = [{"sleeve": k, "from": float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])), "to": v["share"], "why": v["why"]}
                       for k, v in out["sleeves"].items() if abs(float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])) - v["share"]) > 1e-9]
     out["ml"] = {**ml_info, "suggested": sugg, "applied": bool(on and sugg), "switch": why,
@@ -588,11 +713,16 @@ def _last_equity(path: Path) -> Optional[float]:
     return None
 
 
-def throttle(state: Path = RUNNER_STATE, equity: Optional[float] = None) -> float:
+def throttle(state: Path = RUNNER_STATE, equity: Optional[float] = None, throttle_mode: str = "legacy",
+             regime: Optional[Mapping] = None) -> float:
     """Cluster 54: x max(0, 1 - drawdown / 25 %), the stack's drawdown from its peak.
     equity: the book's equity now, as the pass that asks has just read it (stack_exec.run). The peak in risk.json is updated by every
     hourly watch, while the journal's last equity is written only when a cycle runs, so the two could be up to a day apart: a book at a
-    new high read as 5 % down. Without equity, the journal's last line, as before."""
+    new high read as 5 % down. Without equity, the journal's last line, as before.
+    throttle_mode "regime" (opt-in, Wave 26-E; the default "legacy" is the above): regime_throttle_scale on regime's "btc_above_ma200" and
+    "box_stress_bp" and this drawdown. A peak or equity that cannot be read is no evidence of calm there: REGIME_FLOOR, not 1."""
+    if throttle_mode not in THROTTLE_MODES:
+        raise ValueError(f"throttle_mode is one of {THROTTLE_MODES}, not {throttle_mode!r}")
     r = _load(Path(state) / "risk.json")
     try:
         peak = float(r["peak"])
@@ -601,7 +731,11 @@ def throttle(state: Path = RUNNER_STATE, equity: Optional[float] = None) -> floa
         else:
             eq = _last_equity(Path(state) / "journal.jsonl") or float(r.get("day_start") or peak)
     except (KeyError, TypeError, ValueError):
-        return 1.0
+        return 1.0 if throttle_mode == "legacy" else float(REGIME_FLOOR)
+    if throttle_mode == "regime":
+        known = math.isfinite(peak) and peak > 0 and math.isfinite(eq) and eq >= 0
+        g = regime if isinstance(regime, Mapping) else {}
+        return float(regime_throttle_scale(g.get("btc_above_ma200"), g.get("box_stress_bp"), max(0.0, 1 - eq / peak) if known else None))
     dd = max(0.0, 1 - eq / peak) if peak > 0 else 0.0
     return max(0.0, 1 - dd / TURBO_DD)
 
@@ -610,13 +744,15 @@ def _same_book(a: Path, b: Optional[Path]) -> bool:
     return b is None or os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE, equity: Optional[float] = None, book: Optional[Path] = None) -> Tuple[float, str]:
+def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE, equity: Optional[float] = None, book: Optional[Path] = None,
+                throttle_mode: str = "legacy", regime: Optional[Mapping] = None) -> Tuple[float, str]:
     """equity, book: the asking pass's equity now and its folder (stack_exec.run). The equity is used against state's peak only when it
-    was read for that same book; the testnet copy follows its paper runner's throttle as before."""
+    was read for that same book; the testnet copy follows its paper runner's throttle as before. throttle_mode, regime: throttle's."""
     alloc = allocate(now)
     m = float(alloc["carry"]["mult"])
-    t = throttle(state, equity if _same_book(Path(state), book) else None)
-    return m * t, f"carry at {m:.2f}x" + (f", throttled to {m * t:.2f}x by the drawdown" if t < 1 else "")
+    t = throttle(state, equity if _same_book(Path(state), book) else None, throttle_mode, regime)
+    by = "the regime throttle" if throttle_mode == "regime" else "the drawdown"
+    return m * t, f"carry at {m:.2f}x" + (f", throttled to {m * t:.2f}x by {by}" if t < 1 else "")
 
 
 # ------------------------------------------------------------------------------------------------ stack_combo (section 80): half fixed, half dynamic
@@ -645,9 +781,10 @@ def combo_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     return _extras_at(now, combo_shares(allocate(now))[0])
 
 
-def combo_carry(now: pd.Timestamp, state: Path = COMBO_STATE, equity: Optional[float] = None, book: Optional[Path] = None) -> Tuple[float, str]:
+def combo_carry(now: pd.Timestamp, state: Path = COMBO_STATE, equity: Optional[float] = None, book: Optional[Path] = None,
+                throttle_mode: str = "legacy", regime: Optional[Mapping] = None) -> Tuple[float, str]:
     m = combo_shares(allocate(now))[1]
-    t = throttle(state, equity if _same_book(Path(state), book) else None)
+    t = throttle(state, equity if _same_book(Path(state), book) else None, throttle_mode, regime)
     return m * t, f"carry at {m:.2f}x (half fixed 1x, half governed)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
 
 
