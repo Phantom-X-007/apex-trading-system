@@ -349,16 +349,68 @@ def build_fleet_live_audit(*, repo_root: Path, now_ms: int) -> dict[str, Any]:
     all_disarmed = total_bots > 0 and present_bots == total_bots and disarmed_bots == total_bots
 
     raw_kernels = rust_hot.get("kernels") if isinstance(rust_hot.get("kernels"), Mapping) else {}
-    kernels = {
+    raw_reasons = rust_hot.get("reasons") if isinstance(rust_hot.get("reasons"), Mapping) else {}
+    speed_stack_kernels = {
         k: str(raw_kernels.get(k) or "python").lower()
         for k in ("meme_shield", "jito_ev", "hl_alo")
     }
-    raw_reasons = rust_hot.get("reasons") if isinstance(rust_hot.get("reasons"), Mapping) else {}
-    reasons = {
+    speed_stack_reasons = {
         k: str(raw_reasons.get(k) or "")[:160]
         for k in ("meme_shield", "jito_ev", "hl_alo")
     }
-    active_rust_kernels = sum(1 for v in kernels.values() if v == "rust")
+
+    sol_block = rust_hot.get("solana_amm") if isinstance(rust_hot.get("solana_amm"), Mapping) else {}
+    raw_sol_kernels = sol_block.get("kernels") if isinstance(sol_block.get("kernels"), Mapping) else {}
+    raw_sol_reasons = sol_block.get("reasons") if isinstance(sol_block.get("reasons"), Mapping) else {}
+    solana_amm_map = (
+        ("clmm_quote", "solana_clmm_quote"),
+        ("dlmm_quote", "solana_dlmm_quote"),
+        ("cpmm_quote", "solana_cpmm_quote"),
+        ("cycle_prescreen", "solana_cycle_prescreen"),
+        ("cycle_borrow", "solana_cycle_borrow"),
+    )
+    solana_amm_kernels = {
+        alias: str(raw_sol_kernels.get(orig) or "python").lower()
+        for orig, alias in solana_amm_map
+    }
+    solana_amm_reasons = {
+        alias: str(raw_sol_reasons.get(orig) or "")[:160]
+        for orig, alias in solana_amm_map
+    }
+
+    mc_block = rust_hot.get("multichain_amm") if isinstance(rust_hot.get("multichain_amm"), Mapping) else {}
+    raw_mc_kernels = mc_block.get("kernels") if isinstance(mc_block.get("kernels"), Mapping) else {}
+    raw_mc_reasons = mc_block.get("reasons") if isinstance(mc_block.get("reasons"), Mapping) else {}
+    multichain_amm_map = (
+        ("evm_v3_v4", "mc_evm_v3_v4"),
+        ("curve_stableswap", "mc_curve_stableswap"),
+        ("woofi_pmm", "mc_woofi_pmm"),
+        ("sui_deepbook_clob", "mc_sui_deepbook_clob"),
+        ("cycle_borrow", "mc_cycle_borrow"),
+    )
+    multichain_amm_kernels = {
+        alias: str(raw_mc_kernels.get(orig) or "python").lower()
+        for orig, alias in multichain_amm_map
+    }
+    multichain_amm_reasons = {
+        alias: str(raw_mc_reasons.get(orig) or "")[:160]
+        for orig, alias in multichain_amm_map
+    }
+
+    all_kernels = {
+        **speed_stack_kernels,
+        **solana_amm_kernels,
+        **multichain_amm_kernels,
+    }
+    all_reasons = {
+        **speed_stack_reasons,
+        **solana_amm_reasons,
+        **multichain_amm_reasons,
+    }
+    speed_stack_active = sum(1 for v in speed_stack_kernels.values() if v == "rust")
+    solana_amm_active = sum(1 for v in solana_amm_kernels.values() if v == "rust")
+    multichain_amm_active = sum(1 for v in multichain_amm_kernels.values() if v == "rust")
+    active_rust_kernels = speed_stack_active + solana_amm_active + multichain_amm_active
 
     hard_lines = stance.get("hard_lines_compliance") if isinstance(stance.get("hard_lines_compliance"), Mapping) else {}
     hard_lines_ok = bool(hard_lines) and all(v == "ENFORCED" for v in hard_lines.values())
@@ -394,10 +446,19 @@ def build_fleet_live_audit(*, repo_root: Path, now_ms: int) -> dict[str, Any]:
             "rust_built": bool(rust_hot.get("rust_built", False)),
             "rust_enabled": bool(rust_hot.get("rust_enabled", False)),
             "rust_version": str(rust_hot["rust_version"]) if rust_hot.get("rust_version") else None,
-            "kernels": kernels,
-            "reasons": reasons,
+            "kernels": all_kernels,
+            "all_kernels": all_kernels,
+            "kernel_groups": {
+                "speed_stack": speed_stack_kernels,
+                "solana_amm": solana_amm_kernels,
+                "multichain_amm": multichain_amm_kernels,
+            },
+            "reasons": all_reasons,
             "active_rust_kernels_count": active_rust_kernels,
-            "total_kernels_count": len(kernels),
+            "total_kernels_count": len(all_kernels),
+            "speed_stack_active_count": speed_stack_active,
+            "solana_amm_active_count": solana_amm_active,
+            "multichain_amm_active_count": multichain_amm_active,
             "speed_stack_registered": bool(rust_sub.get("speed_stack_registered", False)),
             "speed_stack_wheel_active": bool(rust_sub.get("speed_stack_wheel_active", False)),
             "hot_path_wired": bool(rust_sub.get("hot_path_wired", False)),
@@ -756,7 +817,7 @@ def build_venue_measurements_live(
         try:
             active_tx = venue_transport if venue_transport is not None else vmr.public_https
             kimchi_doc = vmr.KimchiPremiumRecorder(meas_dir, transport=active_tx).record(
-                now=now_dt,
+                now=(None if venue_transport is None else now_dt),
                 dry_run=(venue_transport is not None),
             )
             kimchi_origin = ORIGIN_LIVE_PUBLIC
@@ -773,7 +834,7 @@ def build_venue_measurements_live(
         try:
             active_tx = venue_transport if venue_transport is not None else vmr.public_https
             peg_doc = vmr.HlStablePegRecorder(meas_dir, transport=active_tx).record(
-                now=now_dt,
+                now=(None if venue_transport is None else now_dt),
                 dry_run=(venue_transport is not None),
             )
             peg_origin = ORIGIN_LIVE_PUBLIC
@@ -2334,6 +2395,7 @@ def run_live_master_refresh(
             "bots_disarmed": fleet_audit["standalone_fleet"]["disarmed_bots_verified"],
             "bots_total": fleet_audit["standalone_fleet"]["total_bots_expected"],
             "rust_active_kernels": fleet_audit["rust_hot_path"]["active_rust_kernels_count"],
+            "rust_total_kernels": fleet_audit["rust_hot_path"]["total_kernels_count"],
             "data_origin": fleet_audit["data_origin"],
             "sha12": fleet_audit["snapshot_sha256"][:12],
         },

@@ -154,12 +154,14 @@ DEFILLAMA_YIELDS_URL: str = "https://yields.llama.fi/pools"
 HL_INFO_URL: str = "https://api.hyperliquid.xyz/info"
 BINANCE_PREMIUM_INDEX_URL: str = "https://fapi.binance.com/fapi/v1/premiumIndex"
 BINANCE_FUNDING_INFO_URL: str = "https://fapi.binance.com/fapi/v1/fundingInfo"
+BYBIT_LINEAR_TICKERS_URL: str = "https://api.bybit.com/v5/market/tickers"
 NYFED_SOFR_URL: str = "https://markets.newyorkfed.org/api/rates/secured/sofr/last/1.json"
 TREASURY_RATES_URL: str = (
     "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates"
 )
 
 POLYMARKET_GAMMA_MARKETS_URL: str = "https://gamma-api.polymarket.com/markets"
+POLYMARKET_GAMMA_EVENTS_URL: str = "https://gamma-api.polymarket.com/events"
 KALSHI_MARKETS_URL: str = "https://api.elections.kalshi.com/trade-api/v2/markets"
 OPEN_METEO_ENSEMBLE_URL: str = "https://ensemble-api.open-meteo.com/v1/ensemble"
 NOAA_GRIDPOINTS_URL: str = "https://api.weather.gov/gridpoints"
@@ -214,6 +216,7 @@ DEFAULT_WEATHER_STATIONS: tuple[dict[str, Any], ...] = (
     {
         "station_id": "KNYC",
         "city": "New York",
+        "polymarket_slug_city": "nyc",
         "latitude": "40.7829",
         "longitude": "-73.9654",
         "kalshi_series": "KXHIGHNY",
@@ -222,6 +225,7 @@ DEFAULT_WEATHER_STATIONS: tuple[dict[str, Any], ...] = (
     {
         "station_id": "KORD",
         "city": "Chicago",
+        "polymarket_slug_city": "chicago",
         "latitude": "41.9742",
         "longitude": "-87.9073",
         "kalshi_series": "KXHIGHCHI",
@@ -237,6 +241,10 @@ _DERIBIT_LINEAR_OPT_RE = re.compile(
     r"^(?P<base>BTC|ETH)_USDC-(?P<day>[0-9]{1,2})(?P<mon>[A-Z]{3})(?P<yy>[0-9]{2})"
     r"-(?P<strike>[0-9]{1,12}(?:d[0-9]{1,12})?)-(?P<cp>[CP])$"
 )
+_DERIBIT_LINEAR_ANY_USDC_RE = re.compile(
+    r"^(?P<base>[A-Z0-9]{2,10})_USDC-(?P<day>[0-9]{1,2})(?P<mon>[A-Z]{3})(?P<yy>[0-9]{2})"
+    r"-(?P<strike>[0-9]{1,12}(?:d[0-9]{1,12})?)-(?P<cp>[CP])$"
+)
 _DERIBIT_ANY_OPT_RE = re.compile(
     r"^(?P<cur>[A-Z0-9_]{2,14})-(?P<day>[0-9]{1,2})(?P<mon>[A-Z]{3})(?P<yy>[0-9]{2})"
     r"-(?P<strike>[0-9]{1,12}(?:d[0-9]{1,12})?)-(?P<cp>[CP])$"
@@ -247,6 +255,70 @@ _MONTHS: Mapping[str, int] = {
         ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"),
         start=1,
     )
+}
+_FULL_MONTHS: Mapping[str, int] = {
+    m: i
+    for i, m in enumerate(
+        (
+            "january",
+            "february",
+            "march",
+            "april",
+            "may",
+            "june",
+            "july",
+            "august",
+            "september",
+            "october",
+            "november",
+            "december",
+        ),
+        start=1,
+    )
+}
+_FULL_MONTH_NAMES: tuple[str, ...] = (
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+)
+_KALSHI_WEATHER_EVENT_RE = re.compile(
+    r"^(?P<series>KX(?:HIGH|LOW)[A-Z0-9]+)-(?P<yy>[0-9]{2})(?P<mon>[A-Z]{3})(?P<day>[0-9]{2})$"
+)
+_KALSHI_SERIES_STATION_MAP: Mapping[str, tuple[str, str]] = {
+    "KXHIGHNY": ("KNYC", "TMAX_F"),
+    "KXHIGHCHI": ("KORD", "TMAX_F"),
+    "KXHIGHMIA": ("KMIA", "TMAX_F"),
+    "KXHIGHAUS": ("KAUS", "TMAX_F"),
+    "KXHIGHDEN": ("KDEN", "TMAX_F"),
+    "KXHIGHLAX": ("KLAX", "TMAX_F"),
+    "KXHIGHPHIL": ("KPHL", "TMAX_F"),
+}
+_PM_TEMP_EVENT_SLUG_RE = re.compile(
+    r"^highest-temperature-in-(?P<city>[a-z0-9-]+)-on-(?P<mon>[a-z]+)-(?P<day>[0-9]{1,2})(?:-(?P<yr>[0-9]{4}))?$"
+)
+_PM_TEMP_EVENT_TITLE_RE = re.compile(
+    r"^highest\s+temperature\s+in\s+(?P<city>.+?)\s+on\s+(?P<mon>[A-Za-z]+)\s+(?P<day>[0-9]{1,2})\??$",
+    re.IGNORECASE,
+)
+_PM_CITY_STATION_MAP: Mapping[str, tuple[str, str]] = {
+    "nyc": ("KNYC", "TMAX_F"),
+    "new-york": ("KNYC", "TMAX_F"),
+    "new york": ("KNYC", "TMAX_F"),
+    "new-york-city": ("KNYC", "TMAX_F"),
+    "chicago": ("KORD", "TMAX_F"),
+    "miami": ("KMIA", "TMAX_F"),
+    "austin": ("KAUS", "TMAX_F"),
+    "denver": ("KDEN", "TMAX_F"),
+    "los-angeles": ("KLAX", "TMAX_F"),
 }
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -281,6 +353,14 @@ _PRIVATE_HOST_SUFFIXES: tuple[str, ...] = (
 _OPEN_METEO_MEMBER_KEY_RE = re.compile(
     r"^temperature_2m_(?:max|min)(?:_(?P<model>[a-z0-9_]+))?_member(?P<idx>\d{1,3})$"
 )
+_OPEN_METEO_LIVE_MEMBER_KEY_RE = re.compile(
+    r"^temperature_2m_(?:max|min)_member(?P<idx>\d{1,3})(?:_(?P<model>[a-z0-9_]+))?$"
+)
+_OPEN_METEO_CONTROL_KEY_RE = re.compile(
+    r"^temperature_2m_(?:max|min)_(?P<model>[a-z0-9_]+)$"
+)
+_LIVE_GAMMA_MAX_METADATA_AGE_MS: int = 3_600_000  # 1h Gamma indexer freshness cap
+_LIVE_KALSHI_MAX_METADATA_AGE_MS: int = 48 * _MS_PER_HOUR  # Kalshi updated_time is metadata mtime
 
 TransportFn = Callable[[str, Mapping[str, Any] | None, float], Any]
 ClockFn = Callable[[], int]
@@ -1038,6 +1118,7 @@ def normalize_deribit_linear_boxes(
     *,
     receipt_ts_ms: int,
     max_age_ms: int = usd_rate_map.DEFAULT_MAX_QUOTE_AGE_MS,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[list[usd_rate_map.BoxSpreadQuote], int | None, list[dict[str, Any]]]:
     """Normalize Deribit public linear USDC BTC/ETH option ticker rows into European BoxSpreadQuotes."""
     if not isinstance(doc, Mapping) or doc.get("error") is not None or "result" not in doc:
@@ -1054,6 +1135,9 @@ def normalize_deribit_linear_boxes(
     top_source_ts = _validate_source_clock(top_source_ts, receipt_ts_ms, source="deribit", max_age_ms=max_age_ms)
 
     rejections: list[dict[str, Any]] = []
+    non_linear_rejections: list[dict[str, Any]] = []
+    skipped_non_target = 0
+    skipped_unquoted = 0
     # Group: (base_asset, expiry_ms) -> {strike: {"CALL": ..., "PUT": ...}}
     grouped: dict[tuple[str, int], dict[Decimal, dict[str, dict[str, Any]]]] = {}
     expiry_tags: dict[tuple[str, int], str] = {}
@@ -1081,13 +1165,30 @@ def normalize_deribit_linear_boxes(
             )
             continue
 
-        # Reject inverse / coin-settled options explicitly
+        # Distinguish benign non-target linear USDC options (e.g. SOL_USDC, HYPE_USDC) from inverse/non-linear options
         quote_ccy = str(row.get("quote_currency") or "USDC").strip().upper()
         settle_ccy = str(row.get("settlement_currency") or quote_ccy).strip().upper()
         is_linear_flag = row.get("is_linear", True)
         m = _DERIBIT_LINEAR_OPT_RE.fullmatch(inst)
-        if m is None or quote_ccy != "USDC" or settle_ccy != "USDC" or is_linear_flag is not True:
-            rejections.append(
+        if m is None:
+            if (
+                quote_ccy == "USDC"
+                and settle_ccy == "USDC"
+                and is_linear_flag is True
+                and _DERIBIT_LINEAR_ANY_USDC_RE.fullmatch(inst) is not None
+            ):
+                skipped_non_target += 1
+                continue
+            non_linear_rejections.append(
+                _make_error(
+                    "deribit_linear_options",
+                    "NON_LINEAR_OPTION_SKIPPED",
+                    f"Skipped non-linear/non-USDC instrument {inst}",
+                )
+            )
+            continue
+        if quote_ccy != "USDC" or settle_ccy != "USDC" or is_linear_flag is not True:
+            non_linear_rejections.append(
                 _make_error(
                     "deribit_linear_options",
                     "NON_LINEAR_OPTION_SKIPPED",
@@ -1096,11 +1197,18 @@ def normalize_deribit_linear_boxes(
             )
             continue
 
+        # Far-OTM live option contracts frequently carry null bid_price or ask_price when empty on one side
+        bid_raw = row.get("bid_price")
+        ask_raw = row.get("ask_price")
+        if bid_raw is None or ask_raw is None:
+            skipped_unquoted += 1
+            continue
+
         try:
             expiry_ms = _parse_deribit_expiry_ms(m["day"], m["mon"], m["yy"])
             strike = _dec(m["strike"].replace("d", "."), field=f"{inst}.strike", allow_zero=False)
-            bid = _dec(row.get("bid_price"), field=f"{inst}.bid_price", allow_zero=True)
-            ask = _dec(row.get("ask_price"), field=f"{inst}.ask_price", allow_zero=False)
+            bid = _dec(bid_raw, field=f"{inst}.bid_price", allow_zero=True)
+            ask = _dec(ask_raw, field=f"{inst}.ask_price", allow_zero=False)
             if bid > ask:
                 raise RecorderDataError("CROSSED_QUOTE", f"{inst} bid > ask")
             row_ts_raw = row.get("creation_timestamp")
@@ -1232,6 +1340,17 @@ def normalize_deribit_linear_boxes(
             )
         )
 
+    # Non-linear/inverse rejections are fatal errors when zero valid linear BTC/ETH boxes remain;
+    # when valid BTC/ETH boxes exist, record them as benign warnings/skipped_counts instead of errors.
+    if not boxes and non_linear_rejections:
+        rejections.extend(non_linear_rejections)
+    if stats is not None:
+        stats["skipped_non_target_count"] = skipped_non_target
+        stats["skipped_unquoted_count"] = skipped_unquoted
+        stats["skipped_non_linear_count"] = len(non_linear_rejections)
+        if boxes and non_linear_rejections:
+            stats["warnings"] = list(non_linear_rejections[:20])
+
     return boxes, max_row_ts, rejections
 
 
@@ -1263,8 +1382,15 @@ def normalize_defillama_yields(
             continue
 
         try:
-            tvl = _dec(row.get("tvlUsd"), field=f"{proj}.tvlUsd", allow_zero=False)
+            tvl_raw = row.get("tvlUsd")
+            if tvl_raw is None:
+                continue
+            tvl = _dec(tvl_raw, field=f"{proj}.tvlUsd", allow_zero=True, allow_negative=True)
+            if tvl <= _ZERO:
+                continue
             apy_raw = row.get("apyBase") if row.get("apyBase") is not None else row.get("apy")
+            if apy_raw is None:
+                continue
             lend_apr = _dec(apy_raw, field=f"{proj}.apy", allow_zero=True, allow_negative=False)
             borrow_raw = row.get("apyBaseBorrow") if row.get("apyBaseBorrow") is not None else row.get("apyBorrow")
             borrow_apr = (
@@ -1489,6 +1615,99 @@ def normalize_binance_funding_and_basis(
     return quotes, max_src_ts, rejections
 
 
+def normalize_bybit_funding_and_basis(
+    doc: Any,
+    *,
+    receipt_ts_ms: int,
+    symbols: Sequence[str] = DEFAULT_BINANCE_PERP_SYMBOLS,
+    max_age_ms: int = usd_rate_map.DEFAULT_MAX_QUOTE_AGE_MS,
+) -> tuple[list[usd_rate_map.RateQuote], int | None, list[dict[str, Any]]]:
+    """Normalize Bybit v5 public linear tickers into PERP_CARRY & dated basis RateQuotes (backup CEX feed)."""
+    if not isinstance(doc, Mapping) or str(doc.get("retCode")) != "0":
+        raise RecorderDataError("BYBIT_BAD_SHAPE", "Bybit linear tickers response missing retCode=0")
+    result = doc.get("result")
+    rows = result.get("list") if isinstance(result, Mapping) else None
+    if not isinstance(rows, list):
+        raise RecorderDataError("BYBIT_BAD_SHAPE", "Bybit linear tickers missing result.list[]")
+
+    src_ts = _parse_ts_ms(doc.get("time"), field="bybit.time", unit="ms")
+    src_ts = _validate_source_clock(src_ts, receipt_ts_ms, source="bybit", max_age_ms=max_age_ms)
+    quote_ts = src_ts if src_ts is not None else receipt_ts_ms
+
+    want = {s.upper() for s in symbols}
+    quotes: list[usd_rate_map.RateQuote] = []
+    rejections: list[dict[str, Any]] = []
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        sym = str(row.get("symbol") or "").strip().upper()
+        deliv_raw = str(row.get("deliveryTime") or "").strip()
+        is_dated = "-" in sym and deliv_raw.isdigit() and int(deliv_raw) > 0 and sym.startswith(("BTCUSDT-", "ETHUSDT-"))
+        if sym not in want and not is_dated:
+            continue
+        try:
+            oi_raw = row.get("openInterestValue")
+            oi_usd = (
+                _dec(oi_raw, field=f"bybit.{sym}.openInterestValue", allow_zero=True)
+                if oi_raw not in (None, "")
+                else Decimal("10000000")
+            )
+            if is_dated:
+                spot_px = _dec(row.get("indexPrice"), field=f"bybit.{sym}.indexPrice", allow_zero=False)
+                fut_px = _dec(row.get("markPrice"), field=f"bybit.{sym}.markPrice", allow_zero=False)
+                deliv_ms = _parse_ts_ms(int(deliv_raw), field=f"bybit.{sym}.deliveryTime", unit="ms")
+                if deliv_ms is None or deliv_ms <= quote_ts:
+                    continue
+                with localcontext(_CTX):
+                    dte_days = (Decimal(deliv_ms - quote_ts) / Decimal(_MS_PER_DAY)).quantize(_Q4, rounding=ROUND_HALF_EVEN)
+                if dte_days <= _ZERO:
+                    continue
+                quotes.append(
+                    usd_rate_map.RateQuote(
+                        quote_id=_safe_ident(f"bybit_{sym.lower()}_basis"),
+                        category="PERP_CARRY",
+                        venue="bybit",
+                        instrument=sym,
+                        tenor_label=_tenor_label_from_dte(dte_days),
+                        spot_price=spot_px,
+                        futures_price=fut_px,
+                        futures_dte_days=dte_days,
+                        exec_cost_apr_pct=Decimal("0.65"),
+                        available_liquidity_usd=max(Decimal("100000"), oi_usd),
+                        ts_ms=quote_ts,
+                    )
+                )
+            else:
+                fr_raw = row.get("fundingRate")
+                if fr_raw in (None, ""):
+                    continue
+                rate = _dec(fr_raw, field=f"bybit.{sym}.fundingRate", allow_zero=True, allow_negative=True)
+                iv_raw = str(row.get("fundingIntervalHour") or "8").strip()
+                interval_h = int(iv_raw) if iv_raw.isdigit() and int(iv_raw) in usd_rate_map.SUPPORTED_FUNDING_INTERVALS_H else 8
+                quotes.append(
+                    usd_rate_map.RateQuote(
+                        quote_id=_safe_ident(f"bybit_{sym.lower()}_funding"),
+                        category="PERP_CARRY",
+                        venue="bybit",
+                        instrument=f"{sym}-PERP",
+                        tenor_label=f"{interval_h}h",
+                        funding_rate_per_period=rate,
+                        funding_interval_h=interval_h,
+                        exec_cost_apr_pct=Decimal("0.75"),
+                        available_liquidity_usd=max(Decimal("100000"), oi_usd),
+                        ts_ms=quote_ts,
+                    )
+                )
+        except RecorderDataError as exc:
+            if exc.code in {"NON_FINITE_NUMBER", "FUTURE_SOURCE_CLOCK"}:
+                raise
+            rejections.append(_make_error("bybit_funding", exc.code, exc.message))
+            continue
+
+    return quotes, src_ts, rejections
+
+
 def _normalize_tradfi_sofr(doc: Any, *, receipt_ts_ms: int, max_age_ms: int) -> tuple[usd_rate_map.RateQuote | None, int | None]:
     if not isinstance(doc, Mapping) or not isinstance(doc.get("refRates"), list) or not doc["refRates"]:
         raise RecorderDataError("SOFR_BAD_SHAPE", "NY Fed SOFR payload missing refRates[]")
@@ -1563,7 +1782,9 @@ def record_usd_rate_map(
 ) -> dict[str, Any]:
     """R1 Hourly USD Rate Map Recorder: Deribit linear boxes + DeFiLlama yields + HL/Binance funding."""
     errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     notes: list[str] = []
+    skipped_counts: dict[str, int] = {}
     source_clocks: dict[str, dict[str, Any]] = {}
     box_quotes: list[usd_rate_map.BoxSpreadQuote] = list(extra_box_quotes)
     rate_quotes: list[usd_rate_map.RateQuote] = list(extra_rate_quotes)
@@ -1586,8 +1807,21 @@ def record_usd_rate_map(
             source="deribit_linear_options",
         )
         receipts.append(rcpt)
-        boxes, src_ts, rej = normalize_deribit_linear_boxes(doc, receipt_ts_ms=rcpt, max_age_ms=max_age_ms)
+        deribit_stats: dict[str, Any] = {}
+        boxes, src_ts, rej = normalize_deribit_linear_boxes(
+            doc, receipt_ts_ms=rcpt, max_age_ms=max_age_ms, stats=deribit_stats
+        )
         errors.extend(rej)
+        if deribit_stats.get("skipped_non_target_count"):
+            skipped_counts["deribit_non_target_linear_usdc"] = int(deribit_stats["skipped_non_target_count"])
+            notes.append(f"deribit_non_target_linear_usdc_skipped:{deribit_stats['skipped_non_target_count']}")
+        if deribit_stats.get("skipped_unquoted_count"):
+            skipped_counts["deribit_unquoted_legs"] = int(deribit_stats["skipped_unquoted_count"])
+            notes.append(f"deribit_unquoted_legs_skipped:{deribit_stats['skipped_unquoted_count']}")
+        if deribit_stats.get("warnings"):
+            skipped_counts["deribit_non_linear_skipped"] = int(deribit_stats.get("skipped_non_linear_count", 0))
+            warnings.extend(deribit_stats["warnings"])
+            notes.append(f"deribit_non_linear_skipped:{deribit_stats.get('skipped_non_linear_count', 0)}")
         source_clocks["deribit_linear_options"] = _clock_entry(
             src_ts, rcpt, clock_domain="source_event" if src_ts is not None else "receipt_only_untimestamped"
         )
@@ -1663,7 +1897,7 @@ def record_usd_rate_map(
     except RecorderError as exc:
         errors.append(_make_error("hyperliquid_funding", exc.code, exc.message, url=HL_INFO_URL))
 
-    # 4. Binance public funding & quarterly basis
+    # 4. Binance public funding & quarterly basis (with Bybit v5 linear backup ONLY on network/HTTP reachability failure)
     try:
         prem_doc, rcpt = _fetch_public_json(
             transport, BINANCE_PREMIUM_INDEX_URL, None, timeout_s, clock, source="binance_funding"
@@ -1697,8 +1931,43 @@ def record_usd_rate_map(
         else:
             rate_quotes.extend(bn_quotes)
             required_ok["binance_funding"] = True
-    except RecorderError as exc:
+    except (RecorderSecurityError, RecorderDataError) as exc:
         errors.append(_make_error("binance_funding", exc.code, exc.message, url=BINANCE_PREMIUM_INDEX_URL))
+    except RecorderError as exc:
+        bybit_ok = False
+        try:
+            bybit_doc, by_rcpt = _fetch_public_json(
+                transport,
+                BYBIT_LINEAR_TICKERS_URL,
+                {"category": "linear"},
+                timeout_s,
+                clock,
+                source="bybit_funding",
+            )
+            receipts.append(by_rcpt)
+            by_quotes, by_src_ts, by_rej = normalize_bybit_funding_and_basis(
+                bybit_doc, receipt_ts_ms=by_rcpt, max_age_ms=max_age_ms
+            )
+            errors.extend(by_rej)
+            source_clocks["bybit_funding"] = _clock_entry(
+                by_src_ts,
+                by_rcpt,
+                clock_domain="source_event" if by_src_ts is not None else "receipt_only_untimestamped",
+            )
+            if by_quotes:
+                rate_quotes.extend(by_quotes)
+                required_ok["binance_funding"] = True
+                bybit_ok = True
+                warnings.append(
+                    _make_error("binance_funding", exc.code, exc.message, url=BINANCE_PREMIUM_INDEX_URL)
+                )
+                notes.append("binance_funding_unavailable_bybit_fallback")
+        except (RecorderSecurityError, RecorderDataError) as by_exc:
+            errors.append(_make_error("bybit_funding", by_exc.code, by_exc.message, url=BYBIT_LINEAR_TICKERS_URL))
+        except RecorderError:
+            pass
+        if not bybit_ok:
+            errors.append(_make_error("binance_funding", exc.code, exc.message, url=BINANCE_PREMIUM_INDEX_URL))
 
     # 5. Optional TradFi benchmarks (SOFR + 3M T-bill); corrupt payload degrades, unavailable notes gracefully
     tradfi_corrupt = False
@@ -1802,6 +2071,8 @@ def record_usd_rate_map(
         "snapshot": snapshot,
         "manifest": manifest,
         "errors": errors,
+        "warnings": warnings,
+        "skipped_counts": skipped_counts,
         "notes": notes,
     }
 
@@ -1880,12 +2151,286 @@ def _parse_bucket_row(
     )
 
 
+_HALF = Decimal("0.5")
+_CONSERVATIVE_EMPTY_ASK = Decimal("0.9999")
+_PM_BUCKET_LE_RE = re.compile(
+    r"^(?P<hi>-?\d+)\s*(?:°\s*[FC])?\s*or\s+(?:below|lower|less|under)$",
+    re.IGNORECASE,
+)
+_PM_BUCKET_LT_RE = re.compile(
+    r"^(?:below|under|less\s+than|<)\s*(?P<hi>-?\d+)\s*(?:°\s*[FC])?$",
+    re.IGNORECASE,
+)
+_PM_BUCKET_GE_RE = re.compile(
+    r"^(?P<lo>-?\d+)\s*(?:°\s*[FC])?\s*or\s+(?:higher|above|more|over)$",
+    re.IGNORECASE,
+)
+_PM_BUCKET_GT_RE = re.compile(
+    r"^(?:above|over|greater\s+than|>)\s*(?P<lo>-?\d+)\s*(?:°\s*[FC])?$",
+    re.IGNORECASE,
+)
+_PM_BUCKET_RANGE_RE = re.compile(
+    r"^(?P<lo>-?\d+)\s*(?:-|–|to)\s*(?P<hi>-?\d+)\s*(?:°\s*[FC])?$",
+    re.IGNORECASE,
+)
+_PM_BUCKET_EXACT_RE = re.compile(
+    r"^(?P<val>-?\d+)\s*°\s*[FC]$",
+    re.IGNORECASE,
+)
+
+
+def _parse_polymarket_temp_bucket_bounds(label: str) -> tuple[Decimal | None, Decimal | None] | None:
+    """Parse Polymarket daily temperature bucket label into half-degree continuous [lo, hi) bounds."""
+    text = str(label or "").strip()
+    if not text:
+        return None
+    m = _PM_BUCKET_LE_RE.fullmatch(text)
+    if m is not None:
+        return None, Decimal(m.group("hi")) + _HALF
+    m = _PM_BUCKET_LT_RE.fullmatch(text)
+    if m is not None:
+        return None, Decimal(m.group("hi")) - _HALF
+    m = _PM_BUCKET_GE_RE.fullmatch(text)
+    if m is not None:
+        return Decimal(m.group("lo")) - _HALF, None
+    m = _PM_BUCKET_GT_RE.fullmatch(text)
+    if m is not None:
+        return Decimal(m.group("lo")) + _HALF, None
+    m = _PM_BUCKET_RANGE_RE.fullmatch(text)
+    if m is not None:
+        lo_i = Decimal(m.group("lo"))
+        hi_i = Decimal(m.group("hi"))
+        if lo_i <= hi_i:
+            return lo_i - _HALF, hi_i + _HALF
+        return None
+    m = _PM_BUCKET_EXACT_RE.fullmatch(text)
+    if m is not None:
+        v = Decimal(m.group("val"))
+        return v - _HALF, v + _HALF
+    return None
+
+
+def _parse_polymarket_temp_event_meta(
+    event: Mapping[str, Any],
+    *,
+    city_map: Mapping[str, tuple[str, str]],
+) -> tuple[str, str, str] | None:
+    """Extract (station_id, metric, target_date_utc) from a Polymarket daily temperature event, or None."""
+    slug = str(event.get("slug") or "").strip().lower()
+    title = str(event.get("title") or "").strip()
+    city_raw = ""
+    mon_raw = ""
+    day_raw = ""
+    yr_raw = ""
+
+    ms = _PM_TEMP_EVENT_SLUG_RE.fullmatch(slug)
+    if ms is not None:
+        city_raw = ms.group("city").lower()
+        mon_raw = ms.group("mon").lower()
+        day_raw = ms.group("day")
+        yr_raw = ms.group("yr") or ""
+    else:
+        mt = _PM_TEMP_EVENT_TITLE_RE.fullmatch(title)
+        if mt is None:
+            return None
+        city_raw = mt.group("city").strip().lower()
+        mon_raw = mt.group("mon").strip().lower()
+        day_raw = mt.group("day")
+
+    station_info = city_map.get(city_raw) or city_map.get(city_raw.replace(" ", "-"))
+    if station_info is None:
+        return None
+    month_num = _FULL_MONTHS.get(mon_raw)
+    if month_num is None:
+        return None
+    if not yr_raw:
+        end_str = str(event.get("endDate") or "")
+        if len(end_str) >= 4 and end_str[:4].isdigit():
+            yr_raw = end_str[:4]
+        else:
+            return None
+    try:
+        dt = datetime(int(yr_raw), month_num, int(day_raw), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    station_id, default_metric = station_info
+    return station_id, default_metric, dt.strftime("%Y-%m-%d")
+
+
+def _safe_live_open_unit_ask(value: Any, *, field: str) -> Decimal:
+    """Parse a live venue ask price strictly; map empty-book 0 or 1 to conservative 0.9999 (zero fake edge)."""
+    px = _dec(value, field=field, allow_zero=True, allow_negative=False)
+    if px <= _ZERO or px >= _ONE:
+        return _CONSERVATIVE_EMPTY_ASK
+    return px
+
+
+def _parse_live_polymarket_temp_event(
+    event: Mapping[str, Any],
+    *,
+    station_id: str,
+    metric: str,
+    target_date: str,
+    receipt_ts_ms: int,
+    max_quote_age_ms: int,
+) -> tuple[weather_markets.WeatherMarketSpec | None, int | None]:
+    """Normalize a live Polymarket Gamma daily temperature event into a contiguous WeatherMarketSpec."""
+    if event.get("closed") is True:
+        return None, None
+    child_markets = event.get("markets")
+    if not isinstance(child_markets, list) or len(child_markets) < 2:
+        return None, None
+
+    settle_raw = event.get("endDate") or child_markets[0].get("endDate")
+    settle_ts = _parse_ts_ms(settle_raw, field=f"pm.{station_id}.endDate")
+    if settle_ts is None or settle_ts <= receipt_ts_ms:
+        return None, None
+
+    parsed_buckets: list[weather_markets.WeatherBucketQuote] = []
+    max_src_ts: int | None = None
+    for row in child_markets:
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("closed") is True:
+            return None, None
+        label = str(row.get("groupItemTitle") or row.get("question") or "").strip()
+        bounds = _parse_polymarket_temp_bucket_bounds(label)
+        if bounds is None:
+            return None, None
+        lo, hi = bounds
+
+        out_yes: Decimal | None = None
+        out_no: Decimal | None = None
+        op_raw = row.get("outcomePrices")
+        if op_raw is not None:
+            op_list = decode_json_strict(op_raw) if isinstance(op_raw, str) else op_raw
+            if isinstance(op_list, list) and len(op_list) >= 2:
+                out_yes = _dec(op_list[0], field=f"pm.{station_id}.outcomePrices[0]", allow_zero=True)
+                out_no = _dec(op_list[1], field=f"pm.{station_id}.outcomePrices[1]", allow_zero=True)
+
+        best_ask_raw = row.get("bestAsk")
+        best_bid_raw = row.get("bestBid")
+        if best_ask_raw is not None:
+            yes_ask = _safe_live_open_unit_ask(best_ask_raw, field=f"pm.{station_id}.bestAsk")
+        elif out_yes is not None and _ZERO < out_yes < _ONE:
+            yes_ask = out_yes
+        else:
+            yes_ask = _CONSERVATIVE_EMPTY_ASK
+
+        if best_bid_raw is not None:
+            best_bid = _dec(best_bid_raw, field=f"pm.{station_id}.bestBid", allow_zero=True)
+            if _ZERO < best_bid < _ONE:
+                with localcontext(_CTX):
+                    no_ask = (_ONE - best_bid).quantize(_Q4, rounding=ROUND_HALF_EVEN)
+                if no_ask <= _ZERO or no_ask >= _ONE:
+                    no_ask = _CONSERVATIVE_EMPTY_ASK
+            elif out_no is not None and _ZERO < out_no < _ONE:
+                no_ask = out_no
+            else:
+                no_ask = _CONSERVATIVE_EMPTY_ASK
+        elif out_no is not None and _ZERO < out_no < _ONE:
+            no_ask = out_no
+        else:
+            no_ask = _CONSERVATIVE_EMPTY_ASK
+
+        liq_raw = row.get("liquidityNum") if row.get("liquidityNum") is not None else row.get("liquidity", _ZERO)
+        yes_liq = _dec(liq_raw, field=f"pm.{station_id}.liquidityNum", allow_zero=True)
+        bid_id = _safe_ident(str(row.get("id") or label))
+
+        upd_raw = row.get("updatedAt") or event.get("updatedAt")
+        src_ts = _parse_ts_ms(upd_raw, field=f"pm.{bid_id}.updatedAt")
+        if src_ts is not None:
+            src_ts = _validate_source_clock(
+                src_ts,
+                receipt_ts_ms,
+                source=f"polymarket.{bid_id}",
+                max_age_ms=_LIVE_GAMMA_MAX_METADATA_AGE_MS,
+            )
+            if max_src_ts is None or src_ts > max_src_ts:
+                max_src_ts = src_ts
+        quote_ts = (
+            src_ts
+            if (src_ts is not None and receipt_ts_ms - src_ts <= max_quote_age_ms)
+            else receipt_ts_ms
+        )
+
+        parsed_buckets.append(
+            weather_markets.WeatherBucketQuote(
+                bucket_id=bid_id,
+                venue="polymarket",
+                lower_bound=lo,
+                upper_bound=hi,
+                yes_ask=yes_ask,
+                no_ask=no_ask,
+                yes_liquidity_usd=yes_liq,
+                no_liquidity_usd=yes_liq,
+                yes_fee=Decimal("0.01"),
+                no_fee=Decimal("0.01"),
+                quote_ts_ms=quote_ts,
+            )
+        )
+
+    if len(parsed_buckets) < 2:
+        return None, max_src_ts
+    try:
+        ordered = weather_markets._validate_partition(parsed_buckets)
+    except weather_markets.WeatherMarketValidationError:
+        return None, max_src_ts
+
+    mid = _safe_ident(f"pm_{station_id.lower()}_{metric.lower()}_{target_date.replace('-', '')}")
+    return (
+        weather_markets.WeatherMarketSpec(
+            market_id=mid,
+            station_id=station_id,
+            metric=metric,
+            venue="polymarket",
+            target_date_utc=target_date,
+            settlement_ts_ms=settle_ts,
+            buckets=tuple(ordered),
+        ),
+        max_src_ts,
+    )
+
+
+def _parse_open_meteo_daily_key(key: str) -> tuple[str, int] | None:
+    """Parse Open-Meteo daily ensemble key across legacy (<model>_memberXX) and live (memberXX_<model> / control) formats."""
+    k = str(key)
+    if k == "time" or not k.startswith(("temperature_2m_max", "temperature_2m_min")):
+        return None
+
+    def _canon(tag: str) -> str:
+        t = (tag or "gfs_seamless").lower()
+        if "ecmwf" in t:
+            return "ECMWF_ENS"
+        if "gfs" in t or "gefs" in t or "noaa" in t:
+            return "NOAA_GFS"
+        return t.upper()
+
+    m_live = _OPEN_METEO_LIVE_MEMBER_KEY_RE.fullmatch(k)
+    if m_live is not None:
+        return _canon(m_live.group("model") or "gfs_seamless"), int(m_live.group("idx"))
+
+    m_legacy = _OPEN_METEO_MEMBER_KEY_RE.fullmatch(k)
+    if m_legacy is not None:
+        return _canon(m_legacy.group("model") or "gfs_seamless"), int(m_legacy.group("idx"))
+
+    m_ctrl = _OPEN_METEO_CONTROL_KEY_RE.fullmatch(k)
+    if m_ctrl is not None:
+        raw_tag = m_ctrl.group("model").lower()
+        if any(tok in raw_tag for tok in ("ecmwf", "gefs", "gfs", "noaa", "icon", "gem")):
+            return _canon(raw_tag), 0
+
+    return None
+
+
 def normalize_weather_venue_markets(
     doc: Any,
     *,
     venue: str,
     receipt_ts_ms: int,
     max_quote_age_ms: int,
+    stations: Sequence[Mapping[str, Any]] = DEFAULT_WEATHER_STATIONS,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[list[weather_markets.WeatherMarketSpec], int | None]:
     """Normalize Polymarket or Kalshi weather bucket quotes into WeatherMarketSpec objects."""
     if isinstance(doc, Mapping) and isinstance(doc.get("markets"), list):
@@ -1895,51 +2440,254 @@ def normalize_weather_venue_markets(
     else:
         raise RecorderDataError(f"{venue.upper()}_BAD_SHAPE", f"{venue} weather markets payload must be list or {{markets:[]}}")
 
+    series_map: dict[str, tuple[str, str]] = dict(_KALSHI_SERIES_STATION_MAP)
+    city_map: dict[str, tuple[str, str]] = dict(_PM_CITY_STATION_MAP)
+    for st in stations:
+        if not isinstance(st, Mapping):
+            continue
+        st_id = str(st.get("station_id") or "").strip().upper()
+        met = str(st.get("metric") or "TMAX_F").strip().upper()
+        if not st_id:
+            continue
+        kser = str(st.get("kalshi_series") or "").strip().upper()
+        if kser:
+            series_map[kser] = (st_id, met)
+        for ckey in (st.get("polymarket_slug_city"), st.get("city")):
+            if isinstance(ckey, str) and ckey.strip():
+                c_norm = ckey.strip().lower()
+                city_map[c_norm] = (st_id, met)
+                city_map[c_norm.replace(" ", "-")] = (st_id, met)
+
     specs: list[weather_markets.WeatherMarketSpec] = []
     max_quote_ts: int | None = None
+    skipped_non_weather = 0
+    kalshi_groups: dict[str, dict[str, Any]] = {}
 
     for raw in raw_markets:
         if not isinstance(raw, Mapping):
             raise RecorderDataError("MALFORMED_MARKET", f"{venue} market entry must be mapping")
-        mid = _safe_ident(raw.get("market_id") or raw.get("event_ticker") or raw.get("id"))
-        station = str(raw.get("station_id") or "").strip().upper()
-        metric = str(raw.get("metric") or "TMAX_F").strip().upper()
-        target_date = str(raw.get("target_date_utc") or "").strip()
-        if not station or not _DATE_RE.match(target_date):
-            raise RecorderDataError("MALFORMED_MARKET", f"{venue} market {mid} missing station_id or YYYY-MM-DD target_date_utc")
-        settle_raw = raw.get("settlement_ts_ms") if raw.get("settlement_ts_ms") is not None else raw.get("close_time")
-        settle_ts = _parse_ts_ms(settle_raw, field=f"{mid}.settlement_ts_ms")
-        if settle_ts is None:
-            raise RecorderDataError("MISSING_SETTLEMENT_TS", f"{venue} market {mid} missing settlement_ts_ms")
-        raw_buckets = raw.get("buckets")
-        if not isinstance(raw_buckets, list) or len(raw_buckets) < 2:
-            raise RecorderDataError("PARTIAL_WEATHER_BUCKETS", f"{venue} market {mid} requires >= 2 buckets")
 
-        parsed_buckets: list[weather_markets.WeatherBucketQuote] = []
-        for b_row in raw_buckets:
-            if not isinstance(b_row, Mapping):
-                raise RecorderDataError("MALFORMED_BUCKET", f"{venue} market {mid} bucket must be mapping")
-            bq, qts = _parse_bucket_row(
-                b_row,
-                venue=venue,
+        # 1. Structured APEX / pre-grouped weather market format (strict fail-closed)
+        has_structured_fields = (
+            "buckets" in raw
+            or "station_id" in raw
+            or "target_date_utc" in raw
+            or "settlement_ts_ms" in raw
+        )
+        if has_structured_fields:
+            mid = _safe_ident(raw.get("market_id") or raw.get("event_ticker") or raw.get("id"))
+            station = str(raw.get("station_id") or "").strip().upper()
+            metric = str(raw.get("metric") or "TMAX_F").strip().upper()
+            target_date = str(raw.get("target_date_utc") or "").strip()
+            if not station or not _DATE_RE.match(target_date):
+                raise RecorderDataError("MALFORMED_MARKET", f"{venue} market {mid} missing station_id or YYYY-MM-DD target_date_utc")
+            settle_raw = raw.get("settlement_ts_ms") if raw.get("settlement_ts_ms") is not None else raw.get("close_time")
+            settle_ts = _parse_ts_ms(settle_raw, field=f"{mid}.settlement_ts_ms")
+            if settle_ts is None:
+                raise RecorderDataError("MISSING_SETTLEMENT_TS", f"{venue} market {mid} missing settlement_ts_ms")
+            raw_buckets = raw.get("buckets")
+            if not isinstance(raw_buckets, list) or len(raw_buckets) < 2:
+                raise RecorderDataError("PARTIAL_WEATHER_BUCKETS", f"{venue} market {mid} requires >= 2 buckets")
+
+            parsed_buckets: list[weather_markets.WeatherBucketQuote] = []
+            for b_row in raw_buckets:
+                if not isinstance(b_row, Mapping):
+                    raise RecorderDataError("MALFORMED_BUCKET", f"{venue} market {mid} bucket must be mapping")
+                bq, qts = _parse_bucket_row(
+                    b_row,
+                    venue=venue,
+                    receipt_ts_ms=receipt_ts_ms,
+                    max_quote_age_ms=max_quote_age_ms,
+                )
+                parsed_buckets.append(bq)
+                if max_quote_ts is None or qts > max_quote_ts:
+                    max_quote_ts = qts
+
+            specs.append(
+                weather_markets.WeatherMarketSpec(
+                    market_id=mid,
+                    station_id=station,
+                    metric=metric,
+                    venue=venue,
+                    target_date_utc=target_date,
+                    settlement_ts_ms=settle_ts,
+                    buckets=tuple(parsed_buckets),
+                )
+            )
+            continue
+
+        # 2. Live Polymarket Gamma Event object (event with nested child markets[])
+        if venue == "polymarket" and isinstance(raw.get("markets"), list):
+            meta = _parse_polymarket_temp_event_meta(raw, city_map=city_map)
+            if meta is None:
+                skipped_non_weather += 1
+                continue
+            st_id, met, tdate = meta
+            spec, ev_ts = _parse_live_polymarket_temp_event(
+                raw,
+                station_id=st_id,
+                metric=met,
+                target_date=tdate,
                 receipt_ts_ms=receipt_ts_ms,
                 max_quote_age_ms=max_quote_age_ms,
             )
-            parsed_buckets.append(bq)
-            if max_quote_ts is None or qts > max_quote_ts:
-                max_quote_ts = qts
+            if ev_ts is not None and (max_quote_ts is None or ev_ts > max_quote_ts):
+                max_quote_ts = ev_ts
+            if spec is not None:
+                specs.append(spec)
+            else:
+                skipped_non_weather += 1
+            continue
 
+        # 3. Live Kalshi flat per-strike rows (group KXHIGH* / KXLOW* by event_ticker; filter non-weather cleanly)
+        if venue == "kalshi":
+            ev_ticker = str(raw.get("event_ticker") or "").strip().upper()
+            mk_match = _KALSHI_WEATHER_EVENT_RE.fullmatch(ev_ticker)
+            if mk_match is None or mk_match.group("series") not in series_map:
+                skipped_non_weather += 1
+                continue
+            mon_num = _MONTHS.get(mk_match.group("mon"))
+            if mon_num is None:
+                raise RecorderDataError("MALFORMED_MARKET", f"kalshi weather event {ev_ticker} has invalid month")
+            try:
+                tdate = datetime(
+                    2000 + int(mk_match.group("yy")), mon_num, int(mk_match.group("day")), tzinfo=timezone.utc
+                ).strftime("%Y-%m-%d")
+            except ValueError:
+                raise RecorderDataError("MALFORMED_MARKET", f"kalshi weather event {ev_ticker} has invalid date") from None
+            settle_ts = _parse_ts_ms(raw.get("close_time"), field=f"{ev_ticker}.close_time")
+            if settle_ts is None:
+                raise RecorderDataError("MISSING_SETTLEMENT_TS", f"kalshi market {ev_ticker} missing close_time")
+            if settle_ts <= receipt_ts_ms:
+                skipped_non_weather += 1
+                continue
+
+            strike_type = str(raw.get("strike_type") or "").strip().lower()
+            fl_raw = raw.get("floor_strike")
+            cp_raw = raw.get("cap_strike")
+            if strike_type == "less" and cp_raw is not None:
+                lo_b: Decimal | None = None
+                hi_b: Decimal | None = _dec(cp_raw, field=f"{ev_ticker}.cap_strike", allow_zero=True, allow_negative=True) - _HALF
+            elif strike_type == "greater" and fl_raw is not None:
+                lo_b = _dec(fl_raw, field=f"{ev_ticker}.floor_strike", allow_zero=True, allow_negative=True) + _HALF
+                hi_b = None
+            elif strike_type == "between" and fl_raw is not None and cp_raw is not None:
+                lo_b = _dec(fl_raw, field=f"{ev_ticker}.floor_strike", allow_zero=True, allow_negative=True) - _HALF
+                hi_b = _dec(cp_raw, field=f"{ev_ticker}.cap_strike", allow_zero=True, allow_negative=True) + _HALF
+            else:
+                raise RecorderDataError("MALFORMED_BUCKET", f"kalshi weather strike {raw.get('ticker')} invalid bounds")
+
+            yes_raw = raw.get("yes_ask_dollars") if raw.get("yes_ask_dollars") is not None else raw.get("yes_ask")
+            no_raw = raw.get("no_ask_dollars") if raw.get("no_ask_dollars") is not None else raw.get("no_ask")
+            if yes_raw is None or no_raw is None:
+                raise RecorderDataError("MALFORMED_BUCKET", f"kalshi weather strike {raw.get('ticker')} missing ask quotes")
+            if raw.get("yes_ask_dollars") is not None:
+                yes_ask = _safe_live_open_unit_ask(yes_raw, field=f"{ev_ticker}.yes_ask_dollars")
+                no_ask = _safe_live_open_unit_ask(no_raw, field=f"{ev_ticker}.no_ask_dollars")
+            else:
+                y_dec = _dec(yes_raw, field=f"{ev_ticker}.yes_ask", allow_zero=True)
+                n_dec = _dec(no_raw, field=f"{ev_ticker}.no_ask", allow_zero=True)
+                if y_dec >= _ONE or n_dec >= _ONE:
+                    with localcontext(_CTX):
+                        y_dec = (y_dec / _HUNDRED).quantize(_Q4, rounding=ROUND_HALF_EVEN)
+                        n_dec = (n_dec / _HUNDRED).quantize(_Q4, rounding=ROUND_HALF_EVEN)
+                yes_ask = _CONSERVATIVE_EMPTY_ASK if (y_dec <= _ZERO or y_dec >= _ONE) else y_dec
+                no_ask = _CONSERVATIVE_EMPTY_ASK if (n_dec <= _ZERO or n_dec >= _ONE) else n_dec
+
+            yes_sz_raw = raw.get("yes_ask_size_fp")
+            no_sz_raw = raw.get("no_ask_size_fp")
+            if yes_sz_raw is not None:
+                with localcontext(_CTX):
+                    yes_liq = (_dec(yes_sz_raw, field=f"{ev_ticker}.yes_ask_size_fp", allow_zero=True) * yes_ask).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                    )
+            else:
+                yes_liq = _dec(raw.get("liquidity_dollars", _ZERO), field=f"{ev_ticker}.liquidity_dollars", allow_zero=True)
+            if no_sz_raw is not None:
+                with localcontext(_CTX):
+                    no_liq = (_dec(no_sz_raw, field=f"{ev_ticker}.no_ask_size_fp", allow_zero=True) * no_ask).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_EVEN
+                    )
+            else:
+                no_liq = yes_liq
+
+            upd_raw = raw.get("updated_time") or raw.get("last_updated_ts")
+            src_ts = _parse_ts_ms(upd_raw, field=f"{ev_ticker}.updated_time")
+            if src_ts is not None:
+                src_ts = _validate_source_clock(
+                    src_ts,
+                    receipt_ts_ms,
+                    source=f"kalshi.{ev_ticker}",
+                    max_age_ms=_LIVE_KALSHI_MAX_METADATA_AGE_MS,
+                )
+                if max_quote_ts is None or src_ts > max_quote_ts:
+                    max_quote_ts = src_ts
+            quote_ts = (
+                src_ts
+                if (src_ts is not None and receipt_ts_ms - src_ts <= max_quote_age_ms)
+                else receipt_ts_ms
+            )
+
+            st_id, met = series_map[mk_match.group("series")]
+            grp = kalshi_groups.setdefault(
+                ev_ticker,
+                {
+                    "market_id": _safe_ident(ev_ticker),
+                    "station_id": st_id,
+                    "metric": met,
+                    "target_date_utc": tdate,
+                    "settlement_ts_ms": settle_ts,
+                    "buckets": [],
+                },
+            )
+            grp["buckets"].append(
+                weather_markets.WeatherBucketQuote(
+                    bucket_id=_safe_ident(raw.get("ticker") or f"{ev_ticker}_{len(grp['buckets'])}"),
+                    venue="kalshi",
+                    lower_bound=lo_b,
+                    upper_bound=hi_b,
+                    yes_ask=yes_ask,
+                    no_ask=no_ask,
+                    yes_liquidity_usd=yes_liq,
+                    no_liquidity_usd=no_liq,
+                    yes_fee=Decimal("0.02"),
+                    no_fee=Decimal("0.02"),
+                    quote_ts_ms=quote_ts,
+                )
+            )
+            continue
+
+        # 4. Live Polymarket flat non-weather /markets entries (e.g. politics/sports rows returned by ?tag=weather)
+        if venue == "polymarket":
+            skipped_non_weather += 1
+            continue
+
+        mid = _safe_ident(raw.get("market_id") or raw.get("event_ticker") or raw.get("id"))
+        raise RecorderDataError("MALFORMED_MARKET", f"{venue} market {mid} missing station_id or YYYY-MM-DD target_date_utc")
+
+    for ev_ticker in sorted(kalshi_groups):
+        grp = kalshi_groups[ev_ticker]
+        if len(grp["buckets"]) < 2:
+            continue
+        try:
+            ordered = weather_markets._validate_partition(grp["buckets"])
+        except weather_markets.WeatherMarketValidationError:
+            continue
         specs.append(
             weather_markets.WeatherMarketSpec(
-                market_id=mid,
-                station_id=station,
-                metric=metric,
-                venue=venue,
-                target_date_utc=target_date,
-                settlement_ts_ms=settle_ts,
-                buckets=tuple(parsed_buckets),
+                market_id=grp["market_id"],
+                station_id=grp["station_id"],
+                metric=grp["metric"],
+                venue="kalshi",
+                target_date_utc=grp["target_date_utc"],
+                settlement_ts_ms=grp["settlement_ts_ms"],
+                buckets=tuple(ordered),
             )
         )
+
+    if stats is not None:
+        stats["skipped_non_weather_count"] = stats.get("skipped_non_weather_count", 0) + skipped_non_weather
+
     return specs, max_quote_ts
 
 
@@ -1950,6 +2698,7 @@ def normalize_ensemble_forecasts(
     metric: str,
     decision_ts_ms: int,
     max_forecast_age_ms: int,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[list[weather_markets.EnsembleModelForecast], int | None]:
     """Normalize Open-Meteo / NOAA GFS & ECMWF ensemble runs with strict forecast_run_utc < decision_ts_ms."""
     if not isinstance(doc, Mapping):
@@ -2038,24 +2787,33 @@ def normalize_ensemble_forecasts(
     daily = doc.get("daily")
     if not isinstance(daily, Mapping) or not isinstance(daily.get("time"), list) or not daily["time"]:
         raise RecorderDataError("ENSEMBLE_BAD_SHAPE", "Open-Meteo response missing daily.time[] or models[]")
-    run_utc = str(doc.get("forecast_run_utc") or doc.get("model_run_utc") or doc.get("init_time_utc") or "")
-    avail_raw = doc.get("forecast_available_ts_ms")
+
+    has_explicit_run_key = any(k in doc for k in ("forecast_run_utc", "model_run_utc", "init_time_utc"))
+    synoptic_inferred = False
+    if has_explicit_run_key:
+        run_utc = str(doc.get("forecast_run_utc") or doc.get("model_run_utc") or doc.get("init_time_utc") or "")
+        avail_raw = doc.get("forecast_available_ts_ms")
+    else:
+        # Live Open-Meteo /v1/ensemble omits init_time_utc; pin to the latest completed 6h WMO synoptic cycle <= decision_ts - 4h
+        synoptic_period_ms = 6 * _MS_PER_HOUR
+        synoptic_ms = ((decision_ts_ms - 4 * _MS_PER_HOUR) // synoptic_period_ms) * synoptic_period_ms
+        run_utc = (_EPOCH_UTC + timedelta(milliseconds=synoptic_ms)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        avail_raw = decision_ts_ms
+        synoptic_inferred = True
+    if stats is not None:
+        stats["synoptic_inferred"] = synoptic_inferred
+
     dates = daily["time"]
-    # Group member series by model tag
+    # Group member series by canonical model tag (supports both legacy <model>_memberXX and live memberXX_<model> + control)
     by_model: dict[str, dict[int, list[Any]]] = {}
     for k, series in daily.items():
         if k == "time" or not isinstance(series, list):
             continue
-        m = _OPEN_METEO_MEMBER_KEY_RE.fullmatch(str(k))
-        if m is None:
+        parsed_key = _parse_open_meteo_daily_key(str(k))
+        if parsed_key is None:
             continue
-        raw_tag = (m.group("model") or "gfs_seamless").lower()
-        canonical_model = (
-            "ECMWF_ENS"
-            if "ecmwf" in raw_tag
-            else ("NOAA_GFS" if "gfs" in raw_tag or "noaa" in raw_tag else raw_tag.upper())
-        )
-        by_model.setdefault(canonical_model, {})[int(m.group("idx"))] = series
+        canonical_model, member_idx = parsed_key
+        by_model.setdefault(canonical_model, {})[member_idx] = series
 
     if not by_model:
         raise RecorderDataError("PARTIAL_ENSEMBLE_MEMBERS", "Open-Meteo daily payload contained zero member series")
@@ -2065,7 +2823,13 @@ def normalize_ensemble_forecasts(
             continue
         for model_name in sorted(by_model):
             series_map = by_model[model_name]
-            members = [series_map[idx][date_idx] for idx in sorted(series_map) if date_idx < len(series_map[idx])]
+            members = [
+                series_map[idx][date_idx]
+                for idx in sorted(series_map)
+                if date_idx < len(series_map[idx]) and series_map[idx][date_idx] is not None
+            ]
+            if len(members) < 5:
+                continue
             weight = Decimal("0.55") if model_name == "ECMWF_ENS" else Decimal("0.45")
             _validate_and_append(
                 model_name=model_name,
@@ -2078,7 +2842,37 @@ def normalize_ensemble_forecasts(
                 avail_raw=avail_raw,
             )
 
-    return forecasts, max_run_ts
+    if not forecasts:
+        raise RecorderDataError("PARTIAL_ENSEMBLE_MEMBERS", "Open-Meteo daily payload yielded zero complete ensemble dates")
+
+    return forecasts, (None if synoptic_inferred else max_run_ts)
+
+
+def _polymarket_daily_temp_slugs(
+    stations: Sequence[Mapping[str, Any]],
+    *,
+    receipt_ts_ms: int,
+) -> list[str]:
+    """Generate candidate active Polymarket daily temperature event slugs for today & tomorrow UTC."""
+    base_dt = _EPOCH_UTC + timedelta(milliseconds=receipt_ts_ms)
+    dates = [base_dt, base_dt + timedelta(days=1)]
+    slugs: list[str] = []
+    seen: set[str] = set()
+    for st in stations:
+        if not isinstance(st, Mapping):
+            continue
+        city_slug = str(st.get("polymarket_slug_city") or st.get("city") or "").strip().lower().replace(" ", "-")
+        if city_slug == "new-york":
+            city_slug = "nyc"
+        if not city_slug:
+            continue
+        for dt in dates:
+            mon_name = _FULL_MONTH_NAMES[dt.month - 1]
+            slug = f"highest-temperature-in-{city_slug}-on-{mon_name}-{dt.day}-{dt.year}"
+            if slug not in seen:
+                seen.add(slug)
+                slugs.append(slug)
+    return slugs
 
 
 def record_weather_markets(
@@ -2100,14 +2894,16 @@ def record_weather_markets(
         raise RecorderError("INVALID_VENUES", "venues must be a non-empty subset of ('polymarket', 'kalshi')")
     errors: list[dict[str, Any]] = []
     notes: list[str] = []
+    skipped_counts: dict[str, int] = {}
     source_clocks: dict[str, dict[str, Any]] = {}
     receipts: list[int] = []
     markets: list[weather_markets.WeatherMarketSpec] = []
+    seen_market_keys: set[tuple[str, str]] = set()
     forecasts_by_key: dict[tuple[str, str, str], list[weather_markets.EnsembleModelForecast]] = {}
     venue_ok: dict[str, bool] = {f"{v}_weather": False for v in active_venues}
     ensemble_failed = False
 
-    # 1. Fetch Polymarket public weather markets
+    # 1. Fetch Polymarket public weather markets (with live daily temperature events fallback when /markets returns only non-weather)
     if "polymarket" in active_venues:
         try:
             pm_doc, rcpt = _fetch_public_json(
@@ -2119,13 +2915,62 @@ def record_weather_markets(
                 source="polymarket_weather",
             )
             receipts.append(rcpt)
+            pm_stats: dict[str, Any] = {}
             pm_specs, pm_ts = normalize_weather_venue_markets(
-                pm_doc, venue="polymarket", receipt_ts_ms=rcpt, max_quote_age_ms=pricer_cfg.max_quote_age_ms
+                pm_doc,
+                venue="polymarket",
+                receipt_ts_ms=rcpt,
+                max_quote_age_ms=pricer_cfg.max_quote_age_ms,
+                stations=stations,
+                stats=pm_stats,
             )
+            pm_max_rcpt = rcpt
+            if not pm_specs and pm_stats.get("skipped_non_weather_count", 0) > 0:
+                for slug in _polymarket_daily_temp_slugs(stations, receipt_ts_ms=rcpt):
+                    try:
+                        ev_doc, ev_rcpt = _fetch_public_json(
+                            transport,
+                            POLYMARKET_GAMMA_EVENTS_URL,
+                            {"slug": slug},
+                            timeout_s,
+                            clock,
+                            source="polymarket_weather_events",
+                        )
+                        receipts.append(ev_rcpt)
+                        if ev_rcpt > pm_max_rcpt:
+                            pm_max_rcpt = ev_rcpt
+                        ev_specs, ev_ts = normalize_weather_venue_markets(
+                            ev_doc,
+                            venue="polymarket",
+                            receipt_ts_ms=ev_rcpt,
+                            max_quote_age_ms=pricer_cfg.max_quote_age_ms,
+                            stations=stations,
+                            stats=pm_stats,
+                        )
+                        if ev_ts is not None and (pm_ts is None or ev_ts > pm_ts):
+                            pm_ts = ev_ts
+                        pm_specs.extend(ev_specs)
+                    except (RecorderSecurityError, RecorderDataError):
+                        raise
+                    except RecorderError:
+                        continue
+                if pm_specs:
+                    notes.append("polymarket_weather_via_daily_events_slug")
+
+            if pm_stats.get("skipped_non_weather_count"):
+                skipped_counts["polymarket_non_weather"] = int(pm_stats["skipped_non_weather_count"])
+                notes.append(f"polymarket_non_weather_filtered:{pm_stats['skipped_non_weather_count']}")
+
             source_clocks["polymarket_weather"] = _clock_entry(
-                pm_ts, rcpt, clock_domain="source_event" if pm_ts is not None else "receipt_only_untimestamped"
+                pm_ts, pm_max_rcpt, clock_domain="source_event" if pm_ts is not None else "receipt_only_untimestamped"
             )
-            if not pm_specs:
+            dedup_pm: list[weather_markets.WeatherMarketSpec] = []
+            for sp in pm_specs:
+                mk = (sp.venue, sp.market_id)
+                if mk not in seen_market_keys:
+                    seen_market_keys.add(mk)
+                    dedup_pm.append(sp)
+            if not dedup_pm:
                 errors.append(
                     _make_error(
                         "polymarket_weather",
@@ -2135,30 +2980,69 @@ def record_weather_markets(
                     )
                 )
             else:
-                markets.extend(pm_specs)
+                markets.extend(dedup_pm)
                 venue_ok["polymarket_weather"] = True
         except RecorderError as exc:
             errors.append(_make_error("polymarket_weather", exc.code, exc.message, url=POLYMARKET_GAMMA_MARKETS_URL))
 
-    # 2. Fetch Kalshi public daily temperature markets
+    # 2. Fetch Kalshi public daily temperature markets (per-station KXHIGH* series with non-weather filtering)
     if "kalshi" in active_venues:
         try:
-            kl_doc, rcpt = _fetch_public_json(
-                transport,
-                KALSHI_MARKETS_URL,
-                {"status": "open", "category": "weather"},
-                timeout_s,
-                clock,
-                source="kalshi_weather",
+            kalshi_series = list(
+                dict.fromkeys(
+                    str(st.get("kalshi_series") or "").strip().upper()
+                    for st in stations
+                    if isinstance(st, Mapping) and str(st.get("kalshi_series") or "").strip()
+                )
             )
-            receipts.append(rcpt)
-            kl_specs, kl_ts = normalize_weather_venue_markets(
-                kl_doc, venue="kalshi", receipt_ts_ms=rcpt, max_quote_age_ms=pricer_cfg.max_quote_age_ms
+            kl_query_list: list[dict[str, str]] = (
+                [{"status": "open", "series_ticker": ser} for ser in kalshi_series]
+                if kalshi_series
+                else [{"status": "open", "category": "weather"}]
             )
+            kl_specs: list[weather_markets.WeatherMarketSpec] = []
+            kl_ts: int | None = None
+            kl_max_rcpt: int | None = None
+            kl_stats: dict[str, Any] = {}
+            for q_params in kl_query_list:
+                kl_doc, rcpt = _fetch_public_json(
+                    transport,
+                    KALSHI_MARKETS_URL,
+                    q_params,
+                    timeout_s,
+                    clock,
+                    source="kalshi_weather",
+                )
+                receipts.append(rcpt)
+                if kl_max_rcpt is None or rcpt > kl_max_rcpt:
+                    kl_max_rcpt = rcpt
+                part_specs, part_ts = normalize_weather_venue_markets(
+                    kl_doc,
+                    venue="kalshi",
+                    receipt_ts_ms=rcpt,
+                    max_quote_age_ms=pricer_cfg.max_quote_age_ms,
+                    stations=stations,
+                    stats=kl_stats,
+                )
+                if part_ts is not None and (kl_ts is None or part_ts > kl_ts):
+                    kl_ts = part_ts
+                kl_specs.extend(part_specs)
+
+            if kl_stats.get("skipped_non_weather_count"):
+                skipped_counts["kalshi_non_weather"] = int(kl_stats["skipped_non_weather_count"])
+                notes.append(f"kalshi_non_weather_filtered:{kl_stats['skipped_non_weather_count']}")
+
+            assert kl_max_rcpt is not None
             source_clocks["kalshi_weather"] = _clock_entry(
-                kl_ts, rcpt, clock_domain="source_event" if kl_ts is not None else "receipt_only_untimestamped"
+                kl_ts, kl_max_rcpt, clock_domain="source_event" if kl_ts is not None else "receipt_only_untimestamped"
             )
-            if not kl_specs:
+            dedup_kl: list[weather_markets.WeatherMarketSpec] = []
+            for sp in kl_specs:
+                mk = (sp.venue, sp.market_id)
+                if mk not in seen_market_keys:
+                    seen_market_keys.add(mk)
+                    dedup_kl.append(sp)
+            if not dedup_kl:
                 errors.append(
                     _make_error(
                         "kalshi_weather",
@@ -2168,7 +3052,7 @@ def record_weather_markets(
                     )
                 )
             else:
-                markets.extend(kl_specs)
+                markets.extend(dedup_kl)
                 venue_ok["kalshi_weather"] = True
         except RecorderError as exc:
             errors.append(_make_error("kalshi_weather", exc.code, exc.message, url=KALSHI_MARKETS_URL))
@@ -2191,16 +3075,22 @@ def record_weather_markets(
                 transport, OPEN_METEO_ENSEMBLE_URL, params, timeout_s, clock, source=src_name
             )
             receipts.append(rcpt)
+            ens_stats: dict[str, Any] = {}
             fcs, run_ts = normalize_ensemble_forecasts(
                 ens_doc,
                 station_id=st_id,
                 metric=metric,
                 decision_ts_ms=rcpt,
                 max_forecast_age_ms=pricer_cfg.max_forecast_age_ms,
+                stats=ens_stats,
             )
-            source_clocks[src_name] = _clock_entry(
-                run_ts, rcpt, clock_domain="source_event" if run_ts is not None else "receipt_only_untimestamped"
-            )
+            if ens_stats.get("synoptic_inferred"):
+                clk_domain = "synoptic_inferred_untimestamped"
+                if "open_meteo_synoptic_cycle_inferred" not in notes:
+                    notes.append("open_meteo_synoptic_cycle_inferred")
+            else:
+                clk_domain = "source_event" if run_ts is not None else "receipt_only_untimestamped"
+            source_clocks[src_name] = _clock_entry(run_ts, rcpt, clock_domain=clk_domain)
             if not fcs:
                 ensemble_failed = True
                 errors.append(
@@ -2307,6 +3197,7 @@ def record_weather_markets(
         "snapshot": snapshot,
         "manifest": manifest,
         "errors": errors,
+        "skipped_counts": skipped_counts,
         "notes": notes,
     }
 
@@ -2318,6 +3209,7 @@ def normalize_defillama_protocol_fees(
     *,
     receipt_ts_ms: int,
     max_age_ms: int,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[list[thermal_and_onchain.ProtocolRevenueSnapshot], int | None]:
     """Normalize DeFiLlama /overview/fees (+ /protocols TVL/FDV) into G2 ProtocolRevenueSnapshots."""
     if not isinstance(fees_doc, Mapping) or not isinstance(fees_doc.get("protocols"), list):
@@ -2339,6 +3231,7 @@ def normalize_defillama_protocol_fees(
     snaps: list[thermal_and_onchain.ProtocolRevenueSnapshot] = []
     max_src_ts: int | None = top_ts
     seen_tokens: set[str] = set()
+    skipped_incomplete = 0
 
     for row in fees_doc["protocols"]:
         if not isinstance(row, Mapping):
@@ -2350,29 +3243,60 @@ def normalize_defillama_protocol_fees(
         if not name or not token or token == "-" or token in seen_tokens:
             continue
 
-        fees_7d = _dec(row.get("total7d"), field=f"{slug}.total7d", allow_zero=True)
+        fees_7d_raw = row.get("total7d")
+        if fees_7d_raw is None:
+            skipped_incomplete += 1
+            continue
+        fees_7d = _dec(fees_7d_raw, field=f"{slug}.total7d", allow_zero=True, allow_negative=True)
+        if fees_7d < _ZERO:
+            skipped_incomplete += 1
+            continue
+
         fees_30d_raw = row.get("total30d")
         fees_30d_wk_raw = row.get("fees_30d_weekly_avg_usd")
         if fees_30d_wk_raw is not None:
-            fees_30d_wk = _dec(fees_30d_wk_raw, field=f"{slug}.fees_30d_weekly_avg_usd", allow_zero=False)
+            fees_30d_wk = _dec(fees_30d_wk_raw, field=f"{slug}.fees_30d_weekly_avg_usd", allow_zero=True, allow_negative=True)
         else:
-            fees_30d = _dec(fees_30d_raw, field=f"{slug}.total30d", allow_zero=False)
+            if fees_30d_raw is None:
+                skipped_incomplete += 1
+                continue
+            fees_30d = _dec(fees_30d_raw, field=f"{slug}.total30d", allow_zero=True, allow_negative=True)
+            if fees_30d <= _ZERO:
+                skipped_incomplete += 1
+                continue
             with localcontext(_CTX):
                 fees_30d_wk = (fees_30d * Decimal("7") / Decimal("30")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        if fees_30d_wk <= _ZERO:
+            skipped_incomplete += 1
+            continue
 
         rev_7d_raw = row.get("revenue7d") if row.get("revenue7d") is not None else row.get("revenue_7d_usd")
-        rev_7d = _dec(rev_7d_raw if rev_7d_raw is not None else fees_7d, field=f"{slug}.revenue7d", allow_zero=True)
+        rev_7d = _dec(
+            rev_7d_raw if rev_7d_raw is not None else fees_7d,
+            field=f"{slug}.revenue7d",
+            allow_zero=True,
+            allow_negative=True,
+        )
+        if rev_7d < _ZERO:
+            skipped_incomplete += 1
+            continue
 
         rev_30d_wk_raw = row.get("revenue_30d_weekly_avg_usd")
         rev_30d_raw = row.get("revenue30d")
         if rev_30d_wk_raw is not None:
-            rev_30d_wk = _dec(rev_30d_wk_raw, field=f"{slug}.revenue_30d_weekly_avg_usd", allow_zero=False)
+            rev_30d_wk = _dec(rev_30d_wk_raw, field=f"{slug}.revenue_30d_weekly_avg_usd", allow_zero=True, allow_negative=True)
         elif rev_30d_raw is not None:
-            rev_30d = _dec(rev_30d_raw, field=f"{slug}.revenue30d", allow_zero=False)
+            rev_30d = _dec(rev_30d_raw, field=f"{slug}.revenue30d", allow_zero=True, allow_negative=True)
+            if rev_30d <= _ZERO:
+                skipped_incomplete += 1
+                continue
             with localcontext(_CTX):
                 rev_30d_wk = (rev_30d * Decimal("7") / Decimal("30")).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
         else:
             rev_30d_wk = fees_30d_wk
+        if rev_30d_wk <= _ZERO:
+            skipped_incomplete += 1
+            continue
 
         price_ret_raw = row.get("price_7d_return_pct")
         if price_ret_raw is None and pmeta.get("change_7d") is not None:
@@ -2382,9 +3306,27 @@ def normalize_defillama_protocol_fees(
             price_ret = _dec(price_ret_raw if price_ret_raw is not None else _ZERO, field=f"{slug}.price_7d_return_pct", allow_zero=True, allow_negative=True)
 
         tvl_raw = row.get("tvl_usd") if row.get("tvl_usd") is not None else pmeta.get("tvl")
-        fdv_raw = row.get("fdv_usd") if row.get("fdv_usd") is not None else (pmeta.get("fdv") or pmeta.get("mcap"))
-        tvl = _dec(tvl_raw, field=f"{slug}.tvl_usd", allow_zero=False)
-        fdv = _dec(fdv_raw, field=f"{slug}.fdv_usd", allow_zero=False)
+        if tvl_raw is None:
+            skipped_incomplete += 1
+            continue
+        tvl = _dec(tvl_raw, field=f"{slug}.tvl_usd", allow_zero=True, allow_negative=True)
+        if tvl <= _ZERO:
+            skipped_incomplete += 1
+            continue
+
+        if row.get("fdv_usd") is not None:
+            fdv_raw = row.get("fdv_usd")
+        elif pmeta.get("fdv") is not None:
+            fdv_raw = pmeta.get("fdv")
+        else:
+            fdv_raw = pmeta.get("mcap")
+        if fdv_raw is None:
+            skipped_incomplete += 1
+            continue
+        fdv = _dec(fdv_raw, field=f"{slug}.fdv_usd", allow_zero=True, allow_negative=True)
+        if fdv <= _ZERO:
+            skipped_incomplete += 1
+            continue
 
         row_ts = _parse_ts_ms(row.get("event_ts_ms") or row.get("timestamp"), field=f"{slug}.timestamp")
         row_ts = _validate_source_clock(row_ts, receipt_ts_ms, source=f"defi.{slug}", max_age_ms=max_age_ms)
@@ -2407,6 +3349,8 @@ def normalize_defillama_protocol_fees(
                 event_ts_ms=ev_ts,
             )
         )
+    if stats is not None:
+        stats["skipped_incomplete_protocols"] = skipped_incomplete
     return snaps, max_src_ts
 
 
@@ -2718,6 +3662,20 @@ def normalize_h13_korea_premium(
         raise RecorderDataError("H13_BAD_SHAPE", "Upbit and Binance spot ticker responses must be lists")
 
     fx = _dec(usdkrw_rate, field="usdkrw_rate", allow_zero=False)
+
+    # Identify target Upbit KRW coins first so delisted legacy Binance pairs (e.g. BCCUSDT at 0.00000000) are ignored
+    upbit_rows: list[tuple[str, str, Mapping[str, Any]]] = []
+    target_coins: set[str] = set()
+    for row in upbit_doc:
+        if not isinstance(row, Mapping):
+            raise RecorderDataError("UPBIT_MALFORMED_ROW", "Upbit ticker row must be mapping")
+        mkt = str(row.get("market") or "").strip().upper()
+        if not mkt.startswith("KRW-") or len(mkt) <= 4:
+            continue
+        coin = mkt[4:]
+        target_coins.add(coin)
+        upbit_rows.append((mkt, coin, row))
+
     global_usd: dict[str, Decimal] = {}
     for row in binance_spot_doc:
         if not isinstance(row, Mapping):
@@ -2725,18 +3683,14 @@ def normalize_h13_korea_premium(
         sym = str(row.get("symbol") or "").strip().upper()
         if sym.endswith("USDT") and len(sym) > 4:
             coin = sym[:-4]
+            if coin not in target_coins:
+                continue
             px = _dec(row.get("price"), field=f"binance_spot.{sym}.price", allow_zero=False)
             global_usd[coin] = px
 
     out: list[dict[str, Any]] = []
     max_src_ts: int | None = None
-    for row in upbit_doc:
-        if not isinstance(row, Mapping):
-            raise RecorderDataError("UPBIT_MALFORMED_ROW", "Upbit ticker row must be mapping")
-        mkt = str(row.get("market") or "").strip().upper()
-        if not mkt.startswith("KRW-"):
-            continue
-        coin = mkt[4:]
+    for mkt, coin, row in upbit_rows:
         if coin not in global_usd:
             continue
         krw_px = _dec(row.get("trade_price"), field=f"upbit.{mkt}.trade_price", allow_zero=False)
@@ -2799,7 +3753,9 @@ def record_ground_truth_and_flows(
     """G2 On-Chain Thermal (DeFi fees/revenue + USDT/USDC mints) & H9–H13 Flow Calendar Recorder."""
     cfg = g2_cfg or thermal_and_onchain.G2OnChainConfig()
     errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     notes: list[str] = []
+    skipped_counts: dict[str, int] = {}
     source_clocks: dict[str, dict[str, Any]] = {}
     receipts: list[int] = []
 
@@ -2819,6 +3775,8 @@ def record_ground_truth_and_flows(
         "defillama_stablecoins": False,
         "defillama_emissions": False,
     }
+    emissions_source_status: str = "UNAVAILABLE"
+    emissions_http_402: bool = False
 
     # 1. DeFiLlama Protocol Fees & Revenue (G2 Stream d: "cold roof of DeFi")
     try:
@@ -2841,9 +3799,13 @@ def record_ground_truth_and_flows(
         except RecorderError:
             notes.append("defillama_protocols_optional_unavailable")
 
+        fees_stats: dict[str, Any] = {}
         revs, src_ts = normalize_defillama_protocol_fees(
-            fees_doc, protocols_doc, receipt_ts_ms=rcpt, max_age_ms=cfg.defi_max_age_ms
+            fees_doc, protocols_doc, receipt_ts_ms=rcpt, max_age_ms=cfg.defi_max_age_ms, stats=fees_stats
         )
+        if fees_stats.get("skipped_incomplete_protocols"):
+            skipped_counts["defillama_incomplete_protocols"] = int(fees_stats["skipped_incomplete_protocols"])
+            notes.append(f"defillama_incomplete_protocols_skipped:{fees_stats['skipped_incomplete_protocols']}")
         source_clocks["defillama_fees"] = _clock_entry(
             src_ts, rcpt, clock_domain="source_event" if src_ts is not None else "receipt_only_untimestamped"
         )
@@ -2909,6 +3871,7 @@ def record_ground_truth_and_flows(
         )
         total_events = sum(len(v) for v in cal.values()) + len(inflows)
         if total_events == 0:
+            emissions_source_status = "EMPTY"
             errors.append(
                 _make_error(
                     "defillama_emissions",
@@ -2922,8 +3885,16 @@ def record_ground_truth_and_flows(
                 calendar[k] = v
             unlock_inflows.extend(inflows)
             required_ok["defillama_emissions"] = True
+            emissions_source_status = "OK"
     except RecorderError as exc:
-        errors.append(_make_error("defillama_emissions", exc.code, exc.message, url=DEFILLAMA_EMISSIONS_URL))
+        if exc.code == "HTTP_402" and not isinstance(exc, (RecorderSecurityError, RecorderDataError)):
+            emissions_http_402 = True
+            emissions_source_status = "UNAVAILABLE_HTTP_402"
+            warnings.append(_make_error("defillama_emissions", exc.code, exc.message, url=DEFILLAMA_EMISSIONS_URL))
+            notes.append("defillama_emissions_unavailable_http_402")
+        else:
+            emissions_source_status = f"ERROR_{exc.code}"
+            errors.append(_make_error("defillama_emissions", exc.code, exc.message, url=DEFILLAMA_EMISSIONS_URL))
 
     # 4. H13 Korea / Upbit KRW Premium (corrupt payload degrades; unavailable notes gracefully)
     h13_corrupt = False
@@ -2969,7 +3940,12 @@ def record_ground_truth_and_flows(
     source_clock_ms = max(observed_src_clocks) if observed_src_clocks else None
 
     snapshot: dict[str, Any] | None = None
-    all_required_ok = all(required_ok.values()) and not h13_corrupt
+    all_required_ok = (
+        required_ok["defillama_fees"]
+        and required_ok["defillama_stablecoins"]
+        and (required_ok["defillama_emissions"] or emissions_http_402)
+        and not h13_corrupt
+    )
     if all_required_ok:
         try:
             g2_raw = thermal_and_onchain.evaluate_ground_truth_snapshot(
@@ -3003,6 +3979,7 @@ def record_ground_truth_and_flows(
                     "cold_roof_short_tokens": list(g2_canonical["g2_onchain_thermal"]["protocol_reality"]["active_short_tokens"]),
                     "stablecoin_mint_signal": g2_canonical["g2_onchain_thermal"]["stablecoin_mints"]["signal"],
                     "coupling_12_g2_x_m5_shorts": list(g2_canonical["coupling_12_g2_x_m5_high_conviction_shorts"]),
+                    "emissions_source_status": emissions_source_status,
                     "h9_event_count": len(calendar["h9_unlock_tge_events"]),
                     "h10_event_count": len(calendar["h10_spot_delisting_events"]),
                     "h11_event_count": len(calendar["h11_index_rebalance_events"]),
@@ -3065,9 +4042,12 @@ def record_ground_truth_and_flows(
         "clock_skew_ms": manifest["clock_skew_ms"],
         "source_clocks_by_feed": source_clocks,
         "required_sources_ok": required_ok,
+        "emissions_source_status": emissions_source_status,
         "snapshot": snapshot,
         "manifest": manifest,
         "errors": errors,
+        "warnings": warnings,
+        "skipped_counts": skipped_counts,
         "notes": notes,
     }
 
