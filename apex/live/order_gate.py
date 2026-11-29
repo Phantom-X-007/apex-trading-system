@@ -53,7 +53,9 @@ MAX_ORDERS_DAY = 1200         # 392 orders in one UTC day (the stack_max testnet
 MAX_ORDER_EQUITY = 0.40       # 0.148 of equity in one order on any coin but the hedge (stack_max paper); hl_core's coin cap is 0.40
 DAY_LOSS_SOFT = 0.5           # of the runner's day-loss limit: 4 % for the stacks (limit 8 %), 1.5 % for hl_core (3 %). Worst day seen 0.9 %
 TOL = 1e-6
+TOL_DEC = Decimal("1e-6")
 O4_MAX_ALERT_AGE_MS = 30_000
+O4_MAX_FUTURE_SKEW_MS = 60_000
 APEX_SELF_DEFENCE_NO_HOLD = "APEX_SELF_DEFENCE_NO_HOLD"
 APEX_MANIPULATION_ALERT_INVALID = "APEX_MANIPULATION_ALERT_INVALID"
 
@@ -115,7 +117,7 @@ def _alert_tokens(alert, now_s: float) -> frozenset[str]:
         raise ValueError("manipulation alert must be an object")
     stamp = alert.get("now_ms")
     if (type(stamp) is not int or stamp <= 0 or
-            not 0 <= Decimal(str(now_s)) * 1000 - stamp <= O4_MAX_ALERT_AGE_MS):
+            not -O4_MAX_FUTURE_SKEW_MS <= Decimal(str(now_s)) * 1000 - stamp <= O4_MAX_ALERT_AGE_MS):
         raise ValueError("manipulation alert is stale or has an invalid timestamp")
     _validate_alert_numbers(alert)
     clear = False
@@ -271,7 +273,8 @@ class OrderGate:
             return None
         try:
             current = Decimal(str(pos.get(order.coin, 0)))
-            if current.is_finite():
+            qty = Decimal(str(order.qty))
+            if current.is_finite() and qty.is_finite() and qty > 0:
                 with localcontext(Context(prec=50)) as ctx:
                     ctx.traps[Inexact] = True
                     reducible = -order.side * current
@@ -279,10 +282,12 @@ class OrderGate:
                         spot = Decimal(str(self.spot_qty))
                         if spot.is_finite() and spot > 0:
                             reducible = current + spot
-                    # A same-side order could already have filled, so count it against the exit capacity.
-                    reserved = sum(Decimal(str(o.qty)) for o in passed if o.coin == order.coin and o.side == order.side)
-                    if reserved + Decimal(str(order.qty)) <= reducible:
-                        return None
+                    if reducible > 0:
+                        # A same-side order could already have filled, so count it against the exit capacity.
+                        reserved = sum((Decimal(str(o.qty)) for o in passed if o.coin == order.coin and o.side == order.side), Decimal(0))
+                        tol = TOL_DEC * max(reducible, Decimal("1"))
+                        if reserved < reducible and reserved + qty <= reducible + tol:
+                            return None
         except DecimalException:
             pass
         return APEX_MANIPULATION_ALERT_INVALID if tokens is None else APEX_SELF_DEFENCE_NO_HOLD

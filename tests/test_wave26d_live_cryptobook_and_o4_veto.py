@@ -1,4 +1,5 @@
 import json
+import math
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -46,7 +47,7 @@ def test_binance_reranks_high_funding_short_and_low_funding_long(panel):
     assert diag["carry_rank_status"] == "ready"
 
 
-@pytest.mark.parametrize("fault", ["missing", "stale", "NaN", "Infinity", "duplicate", "gap"])
+@pytest.mark.parametrize("fault", ["missing", "stale", "NaN", "Infinity", "duplicate", "gap", "implausible_pos", "implausible_neg"])
 def test_binance_unavailable_flattens_carry_during_the_week(panel, fault):
     prices, volumes, hl, binance = panel
     coin = "BTC"
@@ -59,6 +60,10 @@ def test_binance_unavailable_flattens_carry_during_the_week(panel, fault):
         binance[coin] = pd.concat([history, history.iloc[-1:]])
     elif fault == "gap":
         binance[coin] = history.drop(history.index[-4])
+    elif fault == "implausible_pos":
+        history.iloc[-1] = Decimal("0.21")
+    elif fault == "implausible_neg":
+        history.iloc[-1] = Decimal("-0.21")
     else:
         history.iloc[-1] = Decimal(fault)
     weights, diag = target_weights(prices, volumes, hl, sleeves=("xs_carry",),
@@ -66,6 +71,99 @@ def test_binance_unavailable_flattens_carry_during_the_week(panel, fault):
     assert weights.eq(0).all()
     assert diag["carry_rank_source"] == "binance"
     assert diag["carry_rank_status"] == "unavailable"
+
+
+def test_binance_all_tied_funding_matches_hl_with_all_zero_weights(panel):
+    prices, volumes, hl, binance = panel
+    settlements = binance["BTC"].index
+    tied_hl = pd.DataFrame(0.0001, index=hl.index, columns=COINS)
+    tied_binance = {coin: pd.Series(Decimal("0.0001"), index=settlements) for coin in COINS}
+    native, _ = target_weights(prices, volumes, tied_hl, sleeves=("xs_carry",))
+    ranked, diag = target_weights(prices, volumes, tied_hl, sleeves=("xs_carry",),
+                                  carry_rank_source="binance", binance_funding=tied_binance)
+    assert native.eq(0).all()
+    assert ranked.eq(0).all()
+    assert diag["carry_rank_source"] == "binance"
+    assert diag["carry_rank_status"] == "ready"
+
+
+def test_binance_boundary_ties_never_break_alphabetically(panel):
+    prices, volumes, hl, binance = panel
+    settlements = binance["BTC"].index
+    short_tie = {"BTC": "0.0001", "ETH": "0.0002", "SOL": "0.0003", "XRP": "0.0005", "DOGE": "0.0005", "BNB": "0.0006"}
+    hl_short = pd.DataFrame({c: float(v) for c, v in short_tie.items()}, index=hl.index)
+    bn_short = {c: pd.Series(Decimal(v), index=settlements) for c, v in short_tie.items()}
+    native_short, _ = target_weights(prices, volumes, hl_short, sleeves=("xs_carry",))
+    ranked_short, diag_short = target_weights(prices, volumes, hl_short, sleeves=("xs_carry",),
+                                              carry_rank_source="binance", binance_funding=bn_short)
+    assert diag_short["carry_rank_status"] == "ready"
+    assert ranked_short["BNB"] < 0
+    assert ranked_short["DOGE"] == 0.0 and ranked_short["XRP"] == 0.0 and ranked_short["SOL"] == 0.0
+    assert ranked_short["ETH"] > 0 and ranked_short["BTC"] > 0
+    pd.testing.assert_series_equal(np.sign(ranked_short), np.sign(native_short))
+
+    long_tie = {"BTC": "0.0001", "ETH": "0.0002", "SOL": "0.0002", "XRP": "0.0004", "DOGE": "0.0005", "BNB": "0.0006"}
+    hl_long = pd.DataFrame({c: float(v) for c, v in long_tie.items()}, index=hl.index)
+    bn_long = {c: pd.Series(Decimal(v), index=settlements) for c, v in long_tie.items()}
+    native_long, _ = target_weights(prices, volumes, hl_long, sleeves=("xs_carry",))
+    ranked_long, diag_long = target_weights(prices, volumes, hl_long, sleeves=("xs_carry",),
+                                            carry_rank_source="binance", binance_funding=bn_long)
+    assert diag_long["carry_rank_status"] == "ready"
+    assert ranked_long["BNB"] < 0 and ranked_long["DOGE"] < 0 and ranked_long["XRP"] == 0.0
+    assert ranked_long["ETH"] > 0 and ranked_long["SOL"] > 0 and ranked_long["BTC"] > 0
+    pd.testing.assert_series_equal(np.sign(ranked_long), np.sign(native_long))
+
+
+def test_binance_plausibility_bound_and_source_case_normalization(tmp_path, monkeypatch, panel):
+    prices, volumes, hl, binance = panel
+    at_bound = {c: s.copy() for c, s in binance.items()}
+    at_bound["BNB"].iloc[-1] = Decimal("0.20")
+    ok_w, ok_diag = target_weights(prices, volumes, hl, sleeves=("xs_carry",),
+                                   carry_rank_source="  BiNaNcE  ", binance_funding=at_bound)
+    assert ok_diag["carry_rank_source"] == "binance"
+    assert ok_diag["carry_rank_status"] == "ready"
+    assert ok_w["BNB"] < 0 < ok_w["BTC"]
+
+    over_bound = {c: s.copy() for c, s in binance.items()}
+    over_bound["BNB"].iloc[-1] = Decimal("0.200001")
+    bad_w, bad_diag = target_weights(prices, volumes, hl, sleeves=("xs_carry",),
+                                     carry_rank_source="BINANCE", binance_funding=over_bound)
+    assert bad_w.eq(0).all() and bad_diag["carry_rank_status"] == "unavailable"
+
+    class Feed:
+        coins, dir = COINS, tmp_path
+
+        def panel(self, now=None):
+            return prices, volumes, hl
+
+        def mids(self):
+            return prices.iloc[-1].to_dict()
+
+    for coin, rates in binance.items():
+        rates.to_frame("fundingRate").to_parquet(tmp_path / f"{coin}USDT.parquet")
+    now = prices.index[-1] + pd.Timedelta(hours=1, seconds=90)
+    monkeypatch.setenv("APEX_CRYPTO_BOOK_BINANCE_FUNDING_DIR", str(tmp_path))
+
+    monkeypatch.setenv("APEX_CRYPTO_BOOK_CARRY_RANK_SOURCE", "  BiNaNcE ")
+    runner_bn = CryptoBookRunner(Feed(), PaperBook(str(tmp_path / "bn"), band=0))
+    runner_bn.control.state.disabled_strategies.update({"xs_mom", "ts_trend"})
+    rec_bn = runner_bn.cycle(now)
+    assert rec_bn["carry_rank_source"] == "binance" and rec_bn["carry_rank_status"] == "ready"
+    assert runner_bn.book.state.qty["BTC"] > 0 > runner_bn.book.state.qty["BNB"]
+
+    monkeypatch.setenv("APEX_CRYPTO_BOOK_CARRY_RANK_SOURCE", "  HL ")
+    runner_hl = CryptoBookRunner(Feed(), PaperBook(str(tmp_path / "hl"), band=0))
+    runner_hl.control.state.disabled_strategies.update({"xs_mom", "ts_trend"})
+    rec_hl = runner_hl.cycle(now)
+    assert rec_hl["carry_rank_source"] == "hl" and rec_hl["carry_rank_status"] == "ready"
+    assert runner_hl.book.state.qty["BNB"] > 0 > runner_hl.book.state.qty["BTC"]
+
+    monkeypatch.setenv("APEX_CRYPTO_BOOK_CARRY_RANK_SOURCE", "  KRAKEN ")
+    runner_bad = CryptoBookRunner(Feed(), PaperBook(str(tmp_path / "bad"), band=0))
+    runner_bad.control.state.disabled_strategies.update({"xs_mom", "ts_trend"})
+    rec_bad = runner_bad.cycle(now)
+    assert rec_bad["carry_rank_source"] == "kraken" and rec_bad["carry_rank_status"] == "unavailable"
+    assert runner_bad.book.state.qty == {}
 
 
 def test_future_binance_data_cannot_change_prior_weights(panel):
@@ -157,7 +255,7 @@ def test_o4_invalid_configured_snapshot_is_reductions_only(tmp_path, raw):
     elif raw != "missing":
         contents = {
             "stale": json.dumps({**alert(), "now_ms": NOW_MS - 30_001}),
-            "future": json.dumps({**alert(), "now_ms": NOW_MS + 1}),
+            "future": json.dumps({**alert(), "now_ms": NOW_MS + 60_001}),
             "NaN": json.dumps({**alert(), "telemetry": [float("nan")]}),
             "Infinity": json.dumps({**alert(), "telemetry": {"rate": float("inf")}}),
             "duplicate": '{"now_ms":%d,"o4_vetoed_tokens":[],"data":{"x":1,"x":2}}' % NOW_MS,
@@ -195,6 +293,57 @@ def test_o4_direct_report_preserves_spot_hedge_reduction_without_allowing_a_flip
         orders, RiskDecision(True, {"HYPE": -0.02}), 1000, {})
     assert passed == orders[:1]
     assert summary["blocked_codes"] == {"HYPE": VETO}
+
+
+def test_o4_spot_hedge_allows_one_ulp_and_blocks_over_tolerance(tmp_path):
+    spot = 17.3
+    report = {"now_ms": NOW_MS, "token": "HYPE", "self_defence": {"verdict": VETO}}
+    hedge_1ulp = Order("HYPE", -1, math.nextafter(spot, math.inf), False, 10.0, "hedge_1ulp")
+    passed, blocked, summary = gate(tmp_path, manipulation_alert=report, spot_qty=spot).check(
+        [hedge_1ulp], RiskDecision(True, {"HYPE": -spot * 10.0 / 1000.0}), 1000.0, {})
+    assert passed == [hedge_1ulp]
+    assert blocked == {}
+    assert "blocked_codes" not in summary
+
+    over = Order("HYPE", -1, spot + 2e-6 * spot, False, 10.0, "over")
+    passed, blocked, summary = gate(tmp_path / "over", manipulation_alert=report, spot_qty=spot).check(
+        [over], RiskDecision(True, {"HYPE": -0.2}), 1000.0, {})
+    assert passed == []
+    assert VETO in blocked["HYPE"]
+    assert summary["blocked_codes"] == {"HYPE": VETO}
+
+    dust = Order("HYPE", -1, 1e-7, False, 10.0, "dust")
+    passed, _, summary = gate(tmp_path / "flat", manipulation_alert=report, spot_qty=0.0).check(
+        [dust], RiskDecision(True, {"HYPE": -0.01}), 1000.0, {})
+    assert passed == []
+    assert summary["blocked_codes"] == {"HYPE": VETO}
+
+
+def test_o4_forward_skew_allows_5s_and_rejects_120s_fail_closed(tmp_path):
+    opening = Order("BTC", 1, 1, False, 10, "new")
+    close = Order("JELLY", -1, 2, True, 10, "close")
+    dec = RiskDecision(True, {"BTC": 0.01, "JELLY": 0.01})
+
+    skew_5s_clear = {**alert(), "now_ms": NOW_MS + 5_000}
+    passed, blocked, summary = gate(tmp_path / "5s_clear", manipulation_alert=skew_5s_clear).check(
+        [opening], dec, 1000, {})
+    assert passed == [opening] and blocked == {} and "blocked_codes" not in summary
+
+    skew_5s_veto = {**alert("JELLY"), "now_ms": NOW_MS + 5_000}
+    jelly_open = Order("JELLY", 1, 1, False, 10, "jelly_new")
+    passed, _, summary = gate(tmp_path / "5s_veto", manipulation_alert=skew_5s_veto).check(
+        [jelly_open, opening], dec, 1000, {})
+    assert passed == [opening] and summary["blocked_codes"] == {"JELLY": VETO}
+
+    skew_60s = {**alert(), "now_ms": NOW_MS + 60_000}
+    passed, blocked, _ = gate(tmp_path / "60s", manipulation_alert=skew_60s).check([opening], dec, 1000, {})
+    assert passed == [opening] and blocked == {}
+
+    skew_120s = {**alert(), "now_ms": NOW_MS + 120_000}
+    passed, _, summary = gate(tmp_path / "120s", manipulation_alert=skew_120s).check(
+        [close, opening], dec, 1000, {"JELLY": 2})
+    assert passed == [close]
+    assert summary["blocked_codes"] == {"BTC": INVALID}
 
 
 def test_o4_corrupt_file_does_not_interfere_with_halt_or_flatten(tmp_path, monkeypatch):
