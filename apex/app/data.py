@@ -3365,6 +3365,649 @@ def _sanitize_solana_speed_stack(raw_sol: object) -> Optional[dict]:
     }
 
 
+_LIVE_TRACK_ORIGINS = frozenset({"live_public", "local_verified", "offline_sample"})
+_LIVE_TRACK_INPUT_ORIGINS = frozenset({"desk_snapshot", "live_public", "local_verified", "offline_sample"})
+_LIVE_TRACK_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$")
+_LIVE_TRACK_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.:/()+\-]{0,79}$")
+_LIVE_TRACK_SECTION_RE = re.compile(r"^S[0-9]{1,2}#[0-9]{1,2}$")
+_LIVE_TRACK_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LIVE_TRACK_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$")
+_LIVE_TRACK_SEMVER_RE = re.compile(r"^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$")
+_LIVE_TRACK_MARKET_RE = re.compile(r"^@[0-9]{1,8}$")
+_LIVE_TRACK_SHA12_RE = re.compile(r"^[0-9a-f]{12}$")
+_LIVE_TRACK_URL_RE = re.compile(
+    r"(?i)(?:https?|wss?|grpc|ftp)://|\bwss?:|\bhttps?:|\bwww\.|"
+    r"\b[a-z0-9-]+\.(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool|pro)\b|"
+    r"[?&;](?:api[-_]?key|token|secret|x-token)="
+)
+_LIVE_TRACK_SECRET_RE = re.compile(
+    r"(?i)\b0x[0-9a-f]{40}\b|[0-9a-f]{64}|(?:sk-|gh[pousr]_|AKIA)[A-Za-z0-9_-]{8,}|"
+    r"(?:bearer|authorization|private[_.-]?key|api[_.-]?key|password|mnemonic)\s*[:=]"
+)
+_LIVE_TRACK_BASE58_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,}")
+
+_MASTER_COUPLING_IDS = (
+    "C01_SHIELD_X_PERPS",
+    "C02_ROC_RESET_X_CARRY",
+    "C03_WHALE_X_ROC_RESET",
+    "C04_TWAP_X_FADE_VETO",
+    "C05_WEATHER_X_ENERGY_XYZ",
+    "C06_DISTRESS_X_CARRY",
+    "C07_SHIELD_M1_M3_CONFLUENCE",
+    "C08_M2_INVERSE_FACTORY_BLACKLIST",
+    "C09_RATE_X_CARRY",
+    "C10_BOX_STRESS_X_ALL",
+    "C11_O2_CASCADE_VETO_X_FADE",
+    "C12_G2_X_M5_HIGH_CONVICTION_SHORT",
+    "C13_S3_X_ROC_RESET",
+    "C14_O1_X_MEME_COLLAPSE_LIQ",
+    "C15_G1_X_S1_THERMAL_OVERNIGHT",
+)
+_MASTER_COUPLING_ID_SET = frozenset(_MASTER_COUPLING_IDS)
+_COUPLING_DIRECTIONS = frozenset({
+    "LONG", "SHORT", "FLAT", "VETO", "EXIT", "BLACKLIST", "DELEVERAGE", "ALLOW", "WATCH", "NEUTRAL",
+})
+_CARRY_PHASE_A_STATES = frozenset({"PASS", "COLLECTING", "FAIL_VOID", "UNKNOWN"})
+
+_STANDALONE_BOT_IDS = (
+    "mev_bot",
+    "sui_mev_bot",
+    "keepers_evm",
+    "evm_hidden_edges_bot",
+    "univ4_fluid_bot",
+    "oracle_rebase_bot",
+    "pga_gas_optimizer",
+    "sol_jito_bot",
+    "meme_jito_bot",
+    "stablecoin_depeg_bot",
+    "hypercore_evm_arb",
+)
+_STANDALONE_BOT_ID_SET = frozenset(_STANDALONE_BOT_IDS)
+_FLEET_LOCK_STATES = frozenset({"VERIFIED", "INVALID", "MISSING", "UNCHECKED"})
+_FLEET_BOT_POSTURES = frozenset({"DISARMED_BOT_READY", "MISSING_OR_UNSAFE", "UNKNOWN"})
+_FLEET_LANES = frozenset({"LANE_A", "LANE_B"})
+_FLEET_RUST_KERNELS = ("meme_shield", "jito_ev", "hl_alo")
+_FLEET_RUST_KERNEL_STATES = frozenset({"rust", "python", "disabled", "unknown"})
+_PINNED_MEV_BYTECODE_DIGEST = "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
+_COUNTDOWN_STATES = frozenset({"COUNTDOWN", "WINDOW_OPEN", "MATURED"})
+_PROVENANCE_KEYS = (
+    "upbit_kimchi",
+    "hl_stable_peg",
+    "deposit_gate_countdown",
+    "r1_usd_rate_map",
+    "i2_weather_markets",
+    "g2_ground_truth",
+    "hl_public_feeds",
+    "solana_speed_stack",
+)
+
+
+def _lt_has_forbidden_text(s: str) -> bool:
+    return bool(
+        _LIVE_TRACK_URL_RE.search(s)
+        or _LIVE_TRACK_SECRET_RE.search(s)
+        or _LIVE_TRACK_BASE58_RE.search(s)
+        or _SOLANA_LONG_RUN_RE.search(s)
+    )
+
+
+def _lt_clean_code(val: object, *, max_len: int = 64, upper: bool = False, default: str = "redacted") -> str:
+    if not isinstance(val, str):
+        return default
+    s = val.strip()
+    if not s or len(s) > max_len or not _LIVE_TRACK_CODE_RE.fullmatch(s) or _lt_has_forbidden_text(s):
+        return default
+    if _safe_telemetry_str(s, max_len) != s:
+        return default
+    return s.upper() if upper else s
+
+
+def _lt_clean_label(val: object, *, max_len: int = 72, default: str = "") -> str:
+    if not isinstance(val, str):
+        return default
+    s = val.strip()
+    if not s or len(s) > max_len or not _LIVE_TRACK_LABEL_RE.fullmatch(s) or _lt_has_forbidden_text(s):
+        return default
+    if _safe_telemetry_str(s, max_len) != s:
+        return default
+    return s
+
+
+def _lt_origin(val: object, default: str = "offline_sample") -> str:
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in _LIVE_TRACK_ORIGINS:
+            return s
+    return default
+
+
+def _lt_snum(val: object, dec: int = 4) -> Optional[float]:
+    n = _safe_num(val)
+    return round(n, dec) if n is not None else None
+
+
+def _load_master_couplings_live(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/master_couplings.json` (`apex.master_couplings_live.v1`)."""
+    p = Path(path) if path is not None else (STATE / "master_couplings.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.master_couplings_live.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "decision_ts_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "evaluated_count": 0,
+            "total_supported_couplings": len(_MASTER_COUPLING_IDS),
+            "active_count": 0,
+            "box_stress_multiplier": None,
+            "active_vetoes": [],
+            "active_exits": [],
+            "risk_reductions": [],
+            "couplings": [],
+            "carry_sameday_gate": {
+                "phase_a_status": "UNKNOWN",
+                "phase_a_required_days": 28,
+                "phase_a_compared_days": 0,
+                "phase_a_window_passed_days": 0,
+                "ready_for_owner_go": False,
+                "readiness_blockers": ["INVALID_SNAPSHOT"],
+                "home_pc_baseline_shortfall_frac": 0.25,
+                "shortfall_frac": None,
+                "beats_home_pc_shortfall": False,
+                "missed_mondays": 0,
+            },
+            "source": "state/master_couplings.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.master_couplings_live.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("decision_ts_ms"))
+    decision_ts_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "offline_sample")
+
+    raw_rows = raw.get("couplings") if isinstance(raw.get("couplings"), list) else []
+    by_id: Dict[str, dict] = {}
+    for row in raw_rows[:32]:
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("coupling_id") or "").strip()
+        if cid not in _MASTER_COUPLING_ID_SET or cid in by_id:
+            continue
+        sec_raw = str(row.get("section_ref") or "").strip()
+        sec = sec_raw if _LIVE_TRACK_SECTION_RE.fullmatch(sec_raw) else ""
+        dir_raw = str(row.get("direction") or "FLAT").strip().upper()
+        direction = dir_raw if dir_raw in _COUPLING_DIRECTIONS else "FLAT"
+        in_org_raw = str(row.get("input_origin") or "offline_sample").strip().lower()
+        in_org = in_org_raw if in_org_raw in _LIVE_TRACK_INPUT_ORIGINS else "offline_sample"
+        raw_reasons = row.get("reason_codes") if isinstance(row.get("reason_codes"), list) else []
+        reasons = [_lt_clean_code(r, max_len=48, upper=True, default="REDACTED") for r in raw_reasons[:6]]
+        by_id[cid] = {
+            "coupling_id": cid,
+            "section_ref": sec,
+            "symbol": _lt_clean_code(row.get("symbol"), max_len=32, default="redacted"),
+            "active": row.get("active") is True,
+            "action": _lt_clean_code(row.get("action"), max_len=48, upper=True, default="UNKNOWN"),
+            "direction": direction,
+            "size_multiplier": _lt_snum(row.get("size_multiplier"), 4),
+            "effective_size_multiplier": _lt_snum(row.get("effective_size_multiplier"), 4),
+            "conviction": _lt_snum(row.get("conviction"), 4),
+            "veto": row.get("veto") is True,
+            "risk_reduction": row.get("risk_reduction") is True,
+            "c10_overlay_applied": row.get("c10_overlay_applied") is True,
+            "reason_codes": reasons,
+            "input_origin": in_org,
+        }
+
+    couplings = [by_id[cid] for cid in _MASTER_COUPLING_IDS if cid in by_id]
+    active_vetoes = [c["coupling_id"] for c in couplings if c["veto"]]
+    active_exits = [c["coupling_id"] for c in couplings if c["direction"] == "EXIT"]
+    risk_reductions = [c["coupling_id"] for c in couplings if c["risk_reduction"]]
+    box_mult = _lt_snum(raw.get("box_stress_multiplier"), 4)
+    if box_mult is not None and not (0.0 <= box_mult <= 2.0):
+        box_mult = None
+
+    raw_gate = raw.get("carry_sameday_gate") if isinstance(raw.get("carry_sameday_gate"), dict) else {}
+    phase_a_raw = str(raw_gate.get("phase_a_status") or "UNKNOWN").strip().upper()
+    phase_a = phase_a_raw if phase_a_raw in _CARRY_PHASE_A_STATES else "UNKNOWN"
+    req_days = _safe_int(raw_gate.get("phase_a_required_days"), 28) or 28
+    cmp_days = _safe_int(raw_gate.get("phase_a_compared_days"), 0)
+    pass_days = _safe_int(raw_gate.get("phase_a_window_passed_days"), 0)
+    raw_blockers = raw_gate.get("readiness_blockers") if isinstance(raw_gate.get("readiness_blockers"), list) else []
+    blockers = [_lt_clean_code(b, max_len=48, upper=True, default="REDACTED") for b in raw_blockers[:8]]
+    ready_go = phase_a == "PASS" and raw_gate.get("ready_for_owner_go") is True and not blockers
+    base_sf = _lt_snum(raw_gate.get("home_pc_baseline_shortfall_frac"), 4)
+    if base_sf is None or not (0.0 <= base_sf <= 1.0):
+        base_sf = 0.25
+    obs_sf = _lt_snum(raw_gate.get("shortfall_frac"), 4)
+    if obs_sf is not None and not (0.0 <= obs_sf <= 1.0):
+        obs_sf = None
+
+    status = (
+        "WARN"
+        if (
+            len(couplings) < len(_MASTER_COUPLING_IDS)
+            or active_vetoes
+            or active_exits
+            or (box_mult is not None and box_mult < 1.0)
+            or phase_a == "FAIL_VOID"
+        )
+        else "OK"
+    )
+
+    return {
+        "schema": "apex.master_couplings_live.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "decision_ts_ms": decision_ts_ms,
+        "age_s": _intel_age(decision_ts_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "evaluated_count": len(couplings),
+        "total_supported_couplings": len(_MASTER_COUPLING_IDS),
+        "active_count": sum(1 for c in couplings if c["active"]),
+        "box_stress_multiplier": box_mult,
+        "active_vetoes": active_vetoes,
+        "active_exits": active_exits,
+        "risk_reductions": risk_reductions,
+        "couplings": couplings,
+        "carry_sameday_gate": {
+            "phase_a_status": phase_a,
+            "phase_a_required_days": req_days,
+            "phase_a_compared_days": cmp_days,
+            "phase_a_window_passed_days": pass_days,
+            "ready_for_owner_go": ready_go,
+            "readiness_blockers": blockers,
+            "home_pc_baseline_shortfall_frac": base_sf,
+            "shortfall_frac": obs_sf,
+            "beats_home_pc_shortfall": raw_gate.get("beats_home_pc_shortfall") is True,
+            "missed_mondays": _safe_int(raw_gate.get("missed_mondays"), 0),
+        },
+        "source": "state/master_couplings.json",
+    }
+
+
+def _load_fleet_live_audit(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/fleet_live_audit.json` (`apex.fleet_live_audit.v1`)."""
+    p = Path(path) if path is not None else (STATE / "fleet_live_audit.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.fleet_live_audit.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "mev_launch_lock": {
+                "status": "INVALID",
+                "schema": "APEX_MEV_LAUNCH_LOCK_V2",
+                "locked_file_count": 0,
+                "checked_files": 0,
+                "all_files_verified": False,
+                "artifact": "UNCHECKED",
+                "bytecode_sha12": None,
+                "bytecode_matches_pinned": False,
+            },
+            "standalone_fleet": {
+                "total_bots_expected": len(_STANDALONE_BOT_IDS),
+                "present_bots": 0,
+                "disarmed_bots_verified": 0,
+                "all_disarmed_ready": False,
+                "bots": [],
+            },
+            "rust_hot_path": {
+                "rust_built": False,
+                "rust_enabled": False,
+                "rust_version": None,
+                "kernels": {},
+                "active_rust_kernels_count": 0,
+                "total_kernels_count": len(_FLEET_RUST_KERNELS),
+                "speed_stack_registered": False,
+                "speed_stack_wheel_active": False,
+                "hot_path_wired": False,
+            },
+            "operating_stance_summary": {
+                "total_modules_scanned": 0,
+                "lane_a_count": 0,
+                "lane_b_count": 0,
+                "live_capable_modules": 0,
+                "paper_shadow_modules": 0,
+                "disarmed_bot_modules": 0,
+                "readonly_audit_modules": 0,
+                "oms_switches_enabled": 0,
+                "oms_switches_total": 21,
+                "oms_all_ship_off": False,
+                "control_center_version": None,
+                "pending_registrations_md": 0,
+                "hard_lines_all_enforced": False,
+                "stance_audit_sha12": None,
+            },
+            "source": "state/fleet_live_audit.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.fleet_live_audit.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "local_verified")
+
+    raw_lock = raw.get("mev_launch_lock") if isinstance(raw.get("mev_launch_lock"), dict) else {}
+    lock_st_raw = str(raw_lock.get("status") or "INVALID").strip().upper()
+    lock_st = lock_st_raw if lock_st_raw in _FLEET_LOCK_STATES else "INVALID"
+    lock_schema = _lt_clean_code(raw_lock.get("schema"), max_len=40, upper=True, default="UNKNOWN")
+    locked_n = _safe_int(raw_lock.get("locked_file_count"), 0)
+    checked_n = _safe_int(raw_lock.get("checked_files"), 0)
+    art_raw = str(raw_lock.get("artifact") or "UNCHECKED").strip().upper()
+    artifact = art_raw if art_raw in _FLEET_LOCK_STATES else "UNCHECKED"
+    raw_bc = raw_lock.get("expectedBytecodeSha256")
+    if not isinstance(raw_bc, str):
+        raw_bc = raw_lock.get("expected_bytecode_sha256")
+    bc_valid, bc_sha12 = _safe_sha12(raw_bc)
+    if not bc_valid and isinstance(raw_lock.get("bytecode_sha12"), str):
+        cand12 = raw_lock["bytecode_sha12"].strip().lower()
+        if _LIVE_TRACK_SHA12_RE.fullmatch(cand12):
+            bc_sha12 = cand12
+    bc_matches = bool(
+        bc_valid
+        and isinstance(raw_bc, str)
+        and raw_bc.strip().lower() == _PINNED_MEV_BYTECODE_DIGEST
+    )
+    all_files_verified = (
+        lock_st == "VERIFIED" and locked_n >= 15 and checked_n == locked_n and bc_matches
+    )
+
+    raw_fleet = raw.get("standalone_fleet") if isinstance(raw.get("standalone_fleet"), dict) else {}
+    raw_bots = raw_fleet.get("bots") if isinstance(raw_fleet.get("bots"), list) else []
+    bots_by_id: Dict[str, dict] = {}
+    for row in raw_bots[:20]:
+        if not isinstance(row, dict):
+            continue
+        bid = str(row.get("bot_id") or "").strip()
+        if bid not in _STANDALONE_BOT_ID_SET or bid in bots_by_id:
+            continue
+        lane_raw = str(row.get("lane") or "LANE_A").strip().upper()
+        lane = lane_raw if lane_raw in _FLEET_LANES else "LANE_A"
+        post_raw = str(row.get("posture") or "UNKNOWN").strip().upper()
+        posture = post_raw if post_raw in _FLEET_BOT_POSTURES else "UNKNOWN"
+        present = row.get("present") is True
+        armed_safe = row.get("armed_default_safe") is True
+        bots_by_id[bid] = {
+            "bot_id": bid,
+            "lane": lane,
+            "posture": posture if (present and armed_safe) else "MISSING_OR_UNSAFE",
+            "present": present,
+            "runner_present": row.get("runner_present") is True,
+            "armed_default_safe": armed_safe,
+            "rollout_stage": _lt_clean_code(row.get("rollout_stage"), max_len=48, upper=True, default="STAGED"),
+            "collateral_model": _lt_clean_code(row.get("collateral_model"), max_len=48, upper=True, default="SHADOW"),
+            "host_region": _lt_clean_label(row.get("host_region"), max_len=64, default=""),
+        }
+    bots = [bots_by_id[bid] for bid in _STANDALONE_BOT_IDS if bid in bots_by_id]
+    present_bots = sum(1 for b in bots if b["present"])
+    disarmed_bots = sum(1 for b in bots if b["present"] and b["armed_default_safe"])
+    all_disarmed = present_bots == len(_STANDALONE_BOT_IDS) and disarmed_bots == len(_STANDALONE_BOT_IDS)
+
+    raw_rust = raw.get("rust_hot_path") if isinstance(raw.get("rust_hot_path"), dict) else {}
+    raw_kernels = raw_rust.get("kernels") if isinstance(raw_rust.get("kernels"), dict) else {}
+    kernels: Dict[str, str] = {}
+    for k in _FLEET_RUST_KERNELS:
+        st_k = str(raw_kernels.get(k) or "unknown").strip().lower()
+        kernels[k] = st_k if st_k in _FLEET_RUST_KERNEL_STATES else "unknown"
+    rver_raw = str(raw_rust.get("rust_version") or "").strip()
+    rust_version = rver_raw if _LIVE_TRACK_SEMVER_RE.fullmatch(rver_raw) else None
+    active_rust = sum(1 for v in kernels.values() if v == "rust")
+
+    raw_stance = raw.get("operating_stance_summary") if isinstance(raw.get("operating_stance_summary"), dict) else {}
+    cc_raw = str(raw_stance.get("control_center_version") or "").strip()
+    cc_ver = cc_raw if _LIVE_TRACK_SEMVER_RE.fullmatch(cc_raw) else None
+    sa_sha_raw = str(raw_stance.get("stance_audit_sha12") or "").strip().lower()
+    sa_sha12 = sa_sha_raw if _LIVE_TRACK_SHA12_RE.fullmatch(sa_sha_raw) else None
+    hard_lines_ok = raw_stance.get("hard_lines_all_enforced") is True
+
+    if not all_files_verified or not all_disarmed or not hard_lines_ok:
+        status = "CRIT"
+    elif checked_n < locked_n or present_bots < len(_STANDALONE_BOT_IDS):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "schema": "apex.fleet_live_audit.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "mev_launch_lock": {
+            "status": lock_st,
+            "schema": lock_schema,
+            "locked_file_count": locked_n,
+            "checked_files": checked_n,
+            "all_files_verified": all_files_verified,
+            "artifact": artifact,
+            "bytecode_sha12": bc_sha12,
+            "bytecode_matches_pinned": bc_matches,
+        },
+        "standalone_fleet": {
+            "total_bots_expected": len(_STANDALONE_BOT_IDS),
+            "present_bots": present_bots,
+            "disarmed_bots_verified": disarmed_bots,
+            "all_disarmed_ready": all_disarmed,
+            "bots": bots,
+        },
+        "rust_hot_path": {
+            "rust_built": raw_rust.get("rust_built") is True,
+            "rust_enabled": raw_rust.get("rust_enabled") is True,
+            "rust_version": rust_version,
+            "kernels": kernels,
+            "active_rust_kernels_count": active_rust,
+            "total_kernels_count": len(_FLEET_RUST_KERNELS),
+            "speed_stack_registered": raw_rust.get("speed_stack_registered") is True,
+            "speed_stack_wheel_active": raw_rust.get("speed_stack_wheel_active") is True,
+            "hot_path_wired": raw_rust.get("hot_path_wired") is True,
+        },
+        "operating_stance_summary": {
+            "total_modules_scanned": _safe_int(raw_stance.get("total_modules_scanned"), 0),
+            "lane_a_count": _safe_int(raw_stance.get("lane_a_count"), 0),
+            "lane_b_count": _safe_int(raw_stance.get("lane_b_count"), 0),
+            "live_capable_modules": _safe_int(raw_stance.get("live_capable_modules"), 0),
+            "paper_shadow_modules": _safe_int(raw_stance.get("paper_shadow_modules"), 0),
+            "disarmed_bot_modules": _safe_int(raw_stance.get("disarmed_bot_modules"), 0),
+            "readonly_audit_modules": _safe_int(raw_stance.get("readonly_audit_modules"), 0),
+            "oms_switches_enabled": _safe_int(raw_stance.get("oms_switches_enabled"), 0),
+            "oms_switches_total": _safe_int(raw_stance.get("oms_switches_total"), 21),
+            "oms_all_ship_off": raw_stance.get("oms_all_ship_off") is True,
+            "control_center_version": cc_ver,
+            "pending_registrations_md": _safe_int(raw_stance.get("pending_registrations_md"), 0),
+            "hard_lines_all_enforced": hard_lines_ok,
+            "stance_audit_sha12": sa_sha12,
+        },
+        "source": "state/fleet_live_audit.json",
+    }
+
+
+def _load_venue_measurements_live(path: Optional[Path] = None) -> Optional[dict]:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/venue_measurements.json` (`apex.venue_measurements_live.v1`)."""
+    p = Path(path) if path is not None else (STATE / "venue_measurements.json")
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return None
+
+    def _invalid() -> dict:
+        return {
+            "schema": "apex.venue_measurements_live.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": "INVALID",
+            "available": False,
+            "data_origin": "unknown",
+            "now_ms": None,
+            "age_s": _intel_age(None, p),
+            "hashed": False,
+            "sha12": None,
+            "upbit_kimchi": {"available": False, "data_origin": "unknown", "premium_bp": None},
+            "hl_stable_peg": {"available": False, "data_origin": "unknown", "mid": None, "below_0_97": None},
+            "deposit_gate_countdown": {
+                "target_date_utc": "2026-12-09",
+                "calendar_days_remaining": None,
+                "days_remaining": None,
+                "hours_remaining": None,
+                "status": "UNKNOWN",
+                "data_origin": "unknown",
+            },
+            "recorders_provenance": {},
+            "source": "state/venue_measurements.json",
+        }
+
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.venue_measurements_live.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _invalid()
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "offline_sample")
+
+    raw_k = raw.get("upbit_kimchi") if isinstance(raw.get("upbit_kimchi"), dict) else {}
+    k_prem = _lt_snum(raw_k.get("premium_bp"), 2)
+    k_fix_raw = str(raw_k.get("usdkrw_fixing_date") or "").strip()
+    k_fix = k_fix_raw if _LIVE_TRACK_DATE_RE.fullmatch(k_fix_raw) else None
+    k_hr_raw = str(raw_k.get("hour_utc") or "").strip()
+    k_hr = k_hr_raw if _LIVE_TRACK_ISO_UTC_RE.fullmatch(k_hr_raw) else None
+    k_avail = raw_k.get("available") is True and k_prem is not None
+    upbit_kimchi = {
+        "available": k_avail,
+        "data_origin": _lt_origin(raw_k.get("data_origin"), "offline_sample"),
+        "premium_bp": k_prem,
+        "btc_krw": _lt_snum(raw_k.get("btc_krw"), 0),
+        "btc_usdt": _lt_snum(raw_k.get("btc_usdt"), 2),
+        "usdt_usd": _lt_snum(raw_k.get("usdt_usd"), 6),
+        "usdkrw_daily_reference": _lt_snum(raw_k.get("usdkrw_daily_reference"), 2),
+        "usdkrw_fixing_date": k_fix,
+        "hour_utc": k_hr,
+    }
+
+    raw_p = raw.get("hl_stable_peg") if isinstance(raw.get("hl_stable_peg"), dict) else {}
+    p_mkt_raw = str(raw_p.get("market") or "").strip()
+    p_mkt = p_mkt_raw if _LIVE_TRACK_MARKET_RE.fullmatch(p_mkt_raw) else None
+    p_bid = _lt_snum(raw_p.get("bid"), 6)
+    p_ask = _lt_snum(raw_p.get("ask"), 6)
+    p_mid = _lt_snum(raw_p.get("mid"), 6)
+    p_book_num = _safe_num(raw_p.get("book_time_ms"))
+    p_book_ms = int(p_book_num) if (p_book_num is not None and p_book_num > 0) else None
+    p_below = (p_mid < 0.97) if p_mid is not None else (raw_p.get("below_0_97") is True)
+    p_dev_bp = round((p_mid - 1.0) * 10000.0, 2) if p_mid is not None else None
+    p_avail = raw_p.get("available") is True and p_mid is not None
+    hl_stable_peg = {
+        "available": p_avail,
+        "data_origin": _lt_origin(raw_p.get("data_origin"), "offline_sample"),
+        "market": p_mkt,
+        "book_time_ms": p_book_ms,
+        "bid": p_bid,
+        "ask": p_ask,
+        "mid": p_mid,
+        "peg_deviation_bp": p_dev_bp,
+        "below_0_97": p_below,
+        "open_episode_count": _safe_int(raw_p.get("open_episode_count"), 0),
+        "total_episode_count": _safe_int(raw_p.get("total_episode_count"), 0),
+    }
+
+    raw_cd = raw.get("deposit_gate_countdown") if isinstance(raw.get("deposit_gate_countdown"), dict) else {}
+    cd_date_raw = str(raw_cd.get("target_date_utc") or "2026-12-09").strip()
+    cd_date = cd_date_raw if _LIVE_TRACK_DATE_RE.fullmatch(cd_date_raw) else "2026-12-09"
+    cd_st_raw = str(raw_cd.get("status") or "COUNTDOWN").strip().upper()
+    cd_st = cd_st_raw if cd_st_raw in _COUNTDOWN_STATES else "COUNTDOWN"
+    cd_days = _lt_snum(raw_cd.get("days_remaining"), 2)
+    if cd_days is not None and cd_days < 0:
+        cd_days = 0.0
+    cd_hours = _lt_snum(raw_cd.get("hours_remaining"), 1)
+    if cd_hours is not None and cd_hours < 0:
+        cd_hours = 0.0
+    deposit_gate_countdown = {
+        "target_date_utc": cd_date,
+        "calendar_days_remaining": _safe_int(raw_cd.get("calendar_days_remaining"), 0),
+        "days_remaining": cd_days,
+        "hours_remaining": cd_hours,
+        "status": cd_st,
+        "data_origin": _lt_origin(raw_cd.get("data_origin"), "local_verified"),
+    }
+
+    raw_prov = raw.get("recorders_provenance") if isinstance(raw.get("recorders_provenance"), dict) else {}
+    recorders_provenance: Dict[str, str] = {}
+    for pk in _PROVENANCE_KEYS:
+        if pk in raw_prov:
+            recorders_provenance[pk] = _lt_origin(raw_prov.get(pk), "offline_sample")
+
+    if p_below:
+        status = "CRIT"
+    elif (not k_avail or not p_avail) or (k_prem is not None and abs(k_prem) >= 300.0):
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "schema": "apex.venue_measurements_live.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "upbit_kimchi": upbit_kimchi,
+        "hl_stable_peg": hl_stable_peg,
+        "deposit_gate_countdown": deposit_gate_countdown,
+        "recorders_provenance": recorders_provenance,
+        "source": "state/venue_measurements.json",
+    }
+
+
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     """Optional viewer-safe loader for `state/intel_summary.json` (`apex.intel_summary.v1`)."""
     source = "state/intel_summary.json"
@@ -3397,6 +4040,10 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     zero_cap = _sanitize_zero_capital_warroom(raw.get("zero_capital_warroom"))
     master_desks = _sanitize_master_desks_board(raw.get("master_desks_board"))
     solana_speed = _sanitize_solana_speed_stack(raw.get("solana_speed_stack"))
+    base_dir = p.parent
+    couplings_live = _load_master_couplings_live(base_dir / "master_couplings.json")
+    fleet_live = _load_fleet_live_audit(base_dir / "fleet_live_audit.json")
+    venue_live = _load_venue_measurements_live(base_dir / "venue_measurements.json")
     out = {
         "status": status,
         "present": True,
@@ -3417,6 +4064,12 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
         out["master_desks_board"] = master_desks
     if solana_speed is not None:
         out["solana_speed_stack"] = solana_speed
+    if couplings_live is not None:
+        out["master_couplings_live"] = couplings_live
+    if fleet_live is not None:
+        out["fleet_live_audit"] = fleet_live
+    if venue_live is not None:
+        out["venue_measurements_live"] = venue_live
     return out
 
 

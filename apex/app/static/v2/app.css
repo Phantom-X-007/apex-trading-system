@@ -674,8 +674,16 @@ pre.block { font-size: 12px; }
   .ops-hud-grid { grid-template-columns: 1fr; }
 }
 
-/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.10.0) */
+/* Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.11.0) */
 .iw-shell { gap: 14px; }
+/* Wave 27 PR 13 Live Cross-Desk Tracking Panel (15 Couplings, 11-Bot Fleet, Venue Recorders) */
+.lt-board:focus, .lt-section:focus, [data-lt-couplings-table="1"]:focus { outline: none; }
+.lt-board.iw-focus-pulse, .lt-section.iw-focus-pulse, [data-lt-couplings-table="1"].iw-focus-pulse { box-shadow: inset 0 0 0 1px var(--acid), 0 0 0 2px var(--acid); }
+.lt-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; }
+.lt-fleet-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; min-width: 0; max-width: 100%; }
+.lt-bot-card { display: flex; flex-direction: column; gap: 5px; padding: 9px 11px; border-radius: 10px; background: rgba(255,255,255,.025); box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); min-width: 0; overflow-wrap: anywhere; }
+.lt-bot-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; min-width: 0; }
+[data-theme="bloomberg-amber"] .lt-bot-card { background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
 /* Wave 27 SOLMEV: Solana speed-stack & LaserStream relay card (reuses .md-board / .md-kpi-card) */
 .sol-board:focus, .sol-kpis:focus, .sol-engines:focus { outline: none; }
 .sol-board.iw-focus-pulse, .sol-kpis.iw-focus-pulse, .sol-engines.iw-focus-pulse { box-shadow: inset 0 0 0 1px var(--acid), 0 0 0 2px var(--acid); }
@@ -788,11 +796,11 @@ pre.block { font-size: 12px; }
 [data-theme="bloomberg-amber"] .iw-mnemonic { background: var(--warn-bg); color: var(--acid); border-color: var(--edge); }
 @media (max-width: 1200px) {
   .iw-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .zc-sleeves-grid, .md-rate-kpis, .sol-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .zc-sleeves-grid, .md-rate-kpis, .sol-kpis, .lt-fleet-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 699px) {
   .iw-grid { grid-template-columns: 1fr; }
-  .zc-dual-track, .zc-sleeves-grid, .md-rate-kpis, .md-desks-grid, .sol-kpis { grid-template-columns: 1fr; }
+  .zc-dual-track, .zc-sleeves-grid, .md-rate-kpis, .md-desks-grid, .sol-kpis, .lt-fleet-grid { grid-template-columns: 1fr; }
   .zc-warroom, .md-board { padding: 11px; }
   .zc-tabs, .md-tabs { width: 100%; }
   .zc-tab-btn, .md-tab-btn { flex: 1 1 0; min-height: 44px; text-align: center; padding: 0 6px; font-size: 11.5px; }

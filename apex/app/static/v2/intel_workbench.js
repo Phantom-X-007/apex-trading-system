@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.10.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.11.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.10.0";
+  const VERSION = "21.11.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -18,6 +18,37 @@
   ]);
   const ZERO_CAP_TABS = Object.freeze(["all", "venues", "sleeves"]);
   const MASTER_DESK_TABS = Object.freeze(["all", "rates", "desks"]);
+  const LIVE_TRACK_TABS = Object.freeze(["all", "couplings", "fleet", "venues"]);
+  const MASTER_COUPLING_CATALOG = Object.freeze([
+    Object.freeze({ coupling_id: "C01_SHIELD_X_PERPS", section_ref: "S8#1", label: "Meme Shield × Perps" }),
+    Object.freeze({ coupling_id: "C02_ROC_RESET_X_CARRY", section_ref: "S8#2", label: "ROC-Reset × Carry" }),
+    Object.freeze({ coupling_id: "C03_WHALE_X_ROC_RESET", section_ref: "S8#3", label: "Whale × ROC-Reset" }),
+    Object.freeze({ coupling_id: "C04_TWAP_X_FADE_VETO", section_ref: "S8#4", label: "TWAP × Fade Veto" }),
+    Object.freeze({ coupling_id: "C05_WEATHER_X_ENERGY_XYZ", section_ref: "S8#5", label: "Weather × Energy XYZ" }),
+    Object.freeze({ coupling_id: "C06_DISTRESS_X_CARRY", section_ref: "S8#6", label: "Distress × Carry" }),
+    Object.freeze({ coupling_id: "C07_SHIELD_M1_M3_CONFLUENCE", section_ref: "S14#7", label: "Shield × M1/M3 Confluence" }),
+    Object.freeze({ coupling_id: "C08_M2_INVERSE_FACTORY_BLACKLIST", section_ref: "S14#8", label: "M2 Inverse Factory Blacklist" }),
+    Object.freeze({ coupling_id: "C09_RATE_X_CARRY", section_ref: "S14#9", label: "R1 Rate × Carry" }),
+    Object.freeze({ coupling_id: "C10_BOX_STRESS_X_ALL", section_ref: "S14#10", label: "C10 Box Stress × All" }),
+    Object.freeze({ coupling_id: "C11_O2_CASCADE_VETO_X_FADE", section_ref: "S14#11", label: "O2 Cascade Veto × Fade" }),
+    Object.freeze({ coupling_id: "C12_G2_X_M5_HIGH_CONVICTION_SHORT", section_ref: "S14#12", label: "G2 × M5 Short" }),
+    Object.freeze({ coupling_id: "C13_S3_X_ROC_RESET", section_ref: "S14#13", label: "S3 Session × ROC-Reset" }),
+    Object.freeze({ coupling_id: "C14_O1_X_MEME_COLLAPSE_LIQ", section_ref: "S14#14", label: "O1 × Meme Collapse Liq" }),
+    Object.freeze({ coupling_id: "C15_G1_X_S1_THERMAL_OVERNIGHT", section_ref: "S14#15", label: "G1 × S1 Thermal Overnight" }),
+  ]);
+  const STANDALONE_BOT_CATALOG = Object.freeze([
+    Object.freeze({ bot_id: "mev_bot", label: "HyperEVM MEV Kit", lane: "LANE_B" }),
+    Object.freeze({ bot_id: "sui_mev_bot", label: "Sui Zero-Contract PTB", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "keepers_evm", label: "Multi-Chain Keepers", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "evm_hidden_edges_bot", label: "EVM Hidden Edges", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "univ4_fluid_bot", label: "UniV4 / Fluid", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "oracle_rebase_bot", label: "Oracle Rebase", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "pga_gas_optimizer", label: "PGA Gas Optimizer", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "sol_jito_bot", label: "Solana Jito Arb", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "meme_jito_bot", label: "Meme Jito Sniper", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "stablecoin_depeg_bot", label: "Stablecoin Depeg", lane: "LANE_A" }),
+    Object.freeze({ bot_id: "hypercore_evm_arb", label: "HyperCore ↔ EVM Arb", lane: "LANE_A" }),
+  ]);
   const MASTER_DESK_DEFAULT_RATES = Object.freeze([
     Object.freeze({ rank: 1, quote_id: "tbill_3m", category: "TRADFI_BENCHMARK", venue: "us_treasury", instrument: "TBILL_3M", tenor: "3m", borrow_apr_pct: null, lend_carry_apr_pct: 4.20, cost_drag_apr_pct: 0, available_liquidity_usd: 50000000, is_offshore: false, highlight: "BENCHMARK" }),
     Object.freeze({ rank: 2, quote_id: "sofr_on", category: "TRADFI_BENCHMARK", venue: "ny_fed", instrument: "SOFR", tenor: "overnight", borrow_apr_pct: null, lend_carry_apr_pct: 4.30, cost_drag_apr_pct: 0, available_liquidity_usd: 50000000, is_offshore: false, highlight: "BENCHMARK" }),
@@ -2201,6 +2232,393 @@
     );
   }
 
+  function resolveLiveTrackingPayload(srcObj) {
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const iw = data.intel_workbench && typeof data.intel_workbench === "object" ? data.intel_workbench : {};
+    const iwSum = iw.intel_summary && typeof iw.intel_summary === "object" ? iw.intel_summary : {};
+    const topSum = data.intel_summary && typeof data.intel_summary === "object" ? data.intel_summary : {};
+    function pick(key) {
+      if (data[key] && typeof data[key] === "object") return data[key];
+      if (iwSum[key] && typeof iwSum[key] === "object") return iwSum[key];
+      if (iw[key] && typeof iw[key] === "object") return iw[key];
+      if (topSum[key] && typeof topSum[key] === "object") return topSum[key];
+      return null;
+    }
+    return {
+      couplings: pick("master_couplings_live"),
+      fleet: pick("fleet_live_audit"),
+      venues: pick("venue_measurements_live"),
+    };
+  }
+
+  function originPill(origin, fallbackLabel) {
+    const o = String(origin || "").trim().toLowerCase();
+    if (o === "live_public") return pill("LIVE PUBLIC", "ok");
+    if (o === "local_verified") return pill("LOCAL VERIFIED", "info");
+    if (o === "offline_sample") return pill("OFFLINE SAMPLE", "warn");
+    if (o === "desk_snapshot") return pill("DESK SNAPSHOT", "info");
+    return pill(fallbackLabel || "OFFLINE STANDBY", "");
+  }
+
+  function couplingDirTone(dir, veto) {
+    const d = String(dir || "").toUpperCase();
+    if (veto || d === "VETO" || d === "BLACKLIST" || d === "EXIT") return "bad";
+    if (d === "DELEVERAGE" || d === "WATCH") return "warn";
+    if (d === "LONG" || d === "ALLOW") return "ok";
+    if (d === "SHORT") return "info";
+    return "";
+  }
+
+  function renderLiveTrackingPanelHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const rawTab = String(options.ltTab || "all").trim().toLowerCase();
+    const activeTab = LIVE_TRACK_TABS.indexOf(rawTab) >= 0 ? rawTab : "all";
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const cp = payload.couplings;
+    const fl = payload.fleet;
+    const vn = payload.venues;
+
+    const cpAvail = !!(cp && cp.available === true);
+    const flAvail = !!(fl && fl.available === true);
+    const vnAvail = !!(vn && vn.available === true);
+    const anyAvail = cpAvail || flAvail || vnAvail;
+    const allAvail = cpAvail && flAvail && vnAvail;
+
+    const cpRowsById = Object.create(null);
+    if (cpAvail && Array.isArray(cp.couplings)) {
+      cp.couplings.forEach(function (r) {
+        if (r && typeof r === "object" && r.coupling_id) cpRowsById[String(r.coupling_id)] = r;
+      });
+    }
+    const evalCount = cpAvail && isNum(cp.evaluated_count) ? cp.evaluated_count : 0;
+    const activeCount = cpAvail && isNum(cp.active_count) ? cp.active_count : 0;
+    const activeVetoes = cpAvail && Array.isArray(cp.active_vetoes) ? cp.active_vetoes : [];
+    const activeExits = cpAvail && Array.isArray(cp.active_exits) ? cp.active_exits : [];
+    const boxMult = cpAvail ? parseFiniteNum(cp.box_stress_multiplier) : null;
+    const gate = cpAvail && cp.carry_sameday_gate && typeof cp.carry_sameday_gate === "object" ? cp.carry_sameday_gate : {};
+
+    const lock = flAvail && fl.mev_launch_lock && typeof fl.mev_launch_lock === "object" ? fl.mev_launch_lock : {};
+    const fleetObj = flAvail && fl.standalone_fleet && typeof fl.standalone_fleet === "object" ? fl.standalone_fleet : {};
+    const rustObj = flAvail && fl.rust_hot_path && typeof fl.rust_hot_path === "object" ? fl.rust_hot_path : {};
+    const stanceObj = flAvail && fl.operating_stance_summary && typeof fl.operating_stance_summary === "object" ? fl.operating_stance_summary : {};
+    const botsById = Object.create(null);
+    if (flAvail && Array.isArray(fleetObj.bots)) {
+      fleetObj.bots.forEach(function (b) {
+        if (b && typeof b === "object" && b.bot_id) botsById[String(b.bot_id)] = b;
+      });
+    }
+    const disarmedCount = flAvail && isNum(fleetObj.disarmed_bots_verified) ? fleetObj.disarmed_bots_verified : 0;
+    const botsExpected = flAvail && isNum(fleetObj.total_bots_expected) && fleetObj.total_bots_expected > 0
+      ? fleetObj.total_bots_expected
+      : STANDALONE_BOT_CATALOG.length;
+    const lockChecked = flAvail && isNum(lock.checked_files) ? lock.checked_files : 0;
+    const lockTotal = flAvail && isNum(lock.locked_file_count) ? lock.locked_file_count : 18;
+    const lockVerified = !!(flAvail && lock.all_files_verified === true);
+    const activeRustK = flAvail && isNum(rustObj.active_rust_kernels_count) ? rustObj.active_rust_kernels_count : 0;
+    const totalRustK = flAvail && isNum(rustObj.total_kernels_count) && rustObj.total_kernels_count > 0 ? rustObj.total_kernels_count : 3;
+
+    const hasLivePublic =
+      (cpAvail && cp.data_origin === "live_public") ||
+      (vnAvail && vn.data_origin === "live_public");
+    const boardOrigin = !anyAvail
+      ? ""
+      : hasLivePublic
+        ? "live_public"
+        : (flAvail && !cpAvail && !vnAvail)
+          ? "local_verified"
+          : (vnAvail ? vn.data_origin : cpAvail ? cp.data_origin : fl.data_origin);
+    const boardStatusLabel = allAvail
+      ? (hasLivePublic ? "LIVE PUBLIC TRACKING" : "VERIFIED SHADOW TRACKING")
+      : anyAvail
+        ? "PARTIAL TRACKING"
+        : "OFFLINE FALLBACK";
+    const boardStatusTone = allAvail ? (hasLivePublic ? "ok" : "info") : anyAvail ? "warn" : "info";
+
+    const tabDefs = [
+      { id: "all", label: "Full Live Tracking" },
+      { id: "couplings", label: "15 Couplings (" + String(evalCount) + "/" + String(MASTER_COUPLING_CATALOG.length) + ")" },
+      { id: "fleet", label: "11-Bot Fleet & Lock (" + String(disarmedCount) + "/" + String(botsExpected) + ")" },
+      { id: "venues", label: "Venue Recorders" },
+    ];
+    const tabBtns = tabDefs.map(function (t) {
+      const on = activeTab === t.id;
+      return (
+        '<button type="button" class="md-tab-btn' +
+        (on ? " on" : "") +
+        '" data-lt-tab="' +
+        esc(t.id) +
+        '" aria-pressed="' +
+        (on ? "true" : "false") +
+        '">' +
+        esc(t.label) +
+        "</button>"
+      );
+    }).join("");
+
+    // ---- Section 1: All 15 Cross-Desk Couplings + carry_sameday Phase-A Gate ----
+    const phaseA = cpAvail ? String(gate.phase_a_status || "UNKNOWN").toUpperCase() : "STANDBY";
+    const cmpDays = cpAvail && isNum(gate.phase_a_compared_days) ? gate.phase_a_compared_days : 0;
+    const reqDays = cpAvail && isNum(gate.phase_a_required_days) && gate.phase_a_required_days > 0 ? gate.phase_a_required_days : 28;
+    const sfFrac = cpAvail ? parseFiniteNum(gate.shortfall_frac) : null;
+    const baseSfFrac = cpAvail ? parseFiniteNum(gate.home_pc_baseline_shortfall_frac) : 0.25;
+    const gateBlockers = cpAvail && Array.isArray(gate.readiness_blockers) ? gate.readiness_blockers.slice(0, 4) : [];
+    const gateSub = !cpAvail
+      ? "Awaiting master_couplings.json · 28-day Phase-A gate"
+      : String(cmpDays) + "/" + String(reqDays) + " days" +
+        (sfFrac !== null ? " · shortfall " + (sfFrac * 100).toFixed(1) + "% vs " + ((baseSfFrac !== null ? baseSfFrac : 0.25) * 100).toFixed(0) + "% base" : "") +
+        (gateBlockers.length ? " · " + gateBlockers.join(", ") : (gate.ready_for_owner_go ? " · READY FOR OWNER GO" : ""));
+
+    const couplingRowsHtml = MASTER_COUPLING_CATALOG.map(function (meta) {
+      const row = cpRowsById[meta.coupling_id];
+      const hasRow = !!row;
+      const dir = hasRow ? String(row.direction || "FLAT").toUpperCase() : "STANDBY";
+      const isVeto = !!(hasRow && row.veto === true);
+      const act = hasRow ? String(row.action || "UNKNOWN").replace(/_/g, " ") : "Awaiting feed";
+      const sym = hasRow ? String(row.symbol || "–") : "–";
+      const effMult = hasRow ? parseFiniteNum(row.effective_size_multiplier) : null;
+      const conv = hasRow ? parseFiniteNum(row.conviction) : null;
+      const flags = [];
+      if (hasRow) flags.push(originPill(row.input_origin, "SAMPLE"));
+      if (isVeto) flags.push(pill("VETO", "bad"));
+      if (hasRow && row.c10_overlay_applied) flags.push(pill("C10", "warn"));
+      if (hasRow && row.risk_reduction) flags.push(pill("RISK-RED", "info"));
+      if (!hasRow) flags.push(pill("STANDBY", ""));
+      return (
+        '<tr data-lt-coupling="' + esc(meta.coupling_id) + '">' +
+        '<td class="mono small muted">' + esc(hasRow && row.section_ref ? row.section_ref : meta.section_ref) + "</td>" +
+        '<td><div class="zc-venue-name"><b>' + esc(meta.label) + '</b><span class="zc-venue-role mono">' + esc(meta.coupling_id) + "</span></div></td>" +
+        '<td class="mono small">' + esc(sym) + "</td>" +
+        "<td>" + pill(dir, hasRow ? couplingDirTone(dir, isVeto) : "") + "</td>" +
+        '<td class="small zc-wrap-cell">' + esc(act) + "</td>" +
+        '<td class="n mono">' + esc(effMult !== null ? effMult.toFixed(2) + "×" : "–") + "</td>" +
+        '<td class="n mono">' + esc(conv !== null ? (conv * 100).toFixed(0) + "%" : "–") + "</td>" +
+        '<td><div class="iw-mini-chips">' + flags.join("") + "</div></td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const couplingsHtml = (activeTab === "all" || activeTab === "couplings")
+      ? '<div class="lt-section" data-lt-couplings="1" tabindex="-1">' +
+        '<div class="zc-subhead">' +
+        '<b>All 15 Cross-Desk Couplings (§8 / §14) &amp; carry_sameday Phase-A Gate</b>' +
+        '<span class="small muted">' +
+        (cpAvail ? originPill(cp.data_origin) : pill("OFFLINE STANDBY", "")) +
+        " " + esc(cpAvail ? "state/master_couplings.json · " + String(evalCount) + "/15 evaluated" : "Run scripts/refresh_live_master_app.py") +
+        "</span>" +
+        "</div>" +
+        '<div class="md-rate-kpis" data-lt-couplings-kpis="1">' +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Couplings Evaluated / Active</span>' +
+        '<span class="md-kpi-val num ' + (cpAvail ? "up" : "soft") + '">' + esc(cpAvail ? String(activeCount) + " active / " + String(evalCount) : "Standby") + "</span>" +
+        '<span class="small muted">' + esc(String(MASTER_COUPLING_CATALOG.length) + " deterministic §8 + §14 rules") + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Active Vetoes &amp; Exits</span>' +
+        '<span class="md-kpi-val num ' + (!cpAvail ? "soft" : (activeVetoes.length + activeExits.length > 0 ? "warn-t" : "up")) + '">' + esc(cpAvail ? String(activeVetoes.length) + " vetoes · " + String(activeExits.length) + " exits" : "Standby") + "</span>" +
+        '<span class="small muted">' + esc(activeVetoes.length ? activeVetoes.slice(0, 3).join(", ") : "No active cross-desk vetoes") + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">C10 Box-Stress Multiplier</span>' +
+        '<span class="md-kpi-val num ' + (boxMult === null ? "soft" : (boxMult < 1 ? "warn-t" : "up")) + '">' + esc(boxMult !== null ? boxMult.toFixed(2) + "×" : "Standby") + "</span>" +
+        '<span class="small muted">Global cross-desk leverage cap from SPX box</span>' +
+        "</div>" +
+        '<div class="md-kpi-card" data-lt-phase-a-gate="1">' +
+        '<span class="iw-k">carry_sameday Phase-A Gate</span>' +
+        '<span class="md-kpi-val num ' + (!cpAvail ? "soft" : (phaseA === "PASS" ? "up" : phaseA === "FAIL_VOID" ? "down" : "warn-t")) + '">' + esc(phaseA) + "</span>" +
+        '<span class="small muted">' + esc(gateSub) + "</span>" +
+        "</div>" +
+        "</div>" +
+        '<div class="tw" data-lt-couplings-table="1" tabindex="-1"><table class="iw-table zc-table lt-table"><thead><tr>' +
+        '<th>Ref</th><th>Coupling</th><th>Symbol</th><th>Dir</th><th>Action</th><th class="n">Eff Size</th><th class="n">Conv</th><th>Origin / Flags</th>' +
+        "</tr></thead><tbody>" +
+        couplingRowsHtml +
+        "</tbody></table></div>" +
+        "</div>"
+      : "";
+
+    // ---- Section 2: 11-Bot Disarmed Fleet + 18/18 Sealed MEV Lock + Rust Hot-Path ----
+    const kernels = flAvail && rustObj.kernels && typeof rustObj.kernels === "object" ? rustObj.kernels : {};
+    const rustChips = ["meme_shield", "jito_ev", "hl_alo"].map(function (k) {
+      const st = flAvail ? String(kernels[k] || "unknown").toUpperCase() : "STANDBY";
+      const tone = st === "RUST" ? "ok" : st === "PYTHON" ? "info" : st === "DISABLED" ? "warn" : "";
+      return '<span class="ops-hud-chip ' + esc(tone) + '">' + esc(k + ": " + st) + "</span>";
+    }).join("");
+
+    const botCardsHtml = STANDALONE_BOT_CATALOG.map(function (meta) {
+      const b = botsById[meta.bot_id];
+      const present = !!(b && b.present === true);
+      const safe = !!(b && b.armed_default_safe === true);
+      const lane = b && b.lane ? String(b.lane).toUpperCase() : meta.lane;
+      const postLabel = !flAvail
+        ? "STANDBY"
+        : (present && safe)
+          ? "DISARMED READY"
+          : "UNSAFE / MISSING";
+      const postTone = !flAvail ? "" : (present && safe ? "ok" : "bad");
+      const stageTxt = b && b.rollout_stage ? String(b.rollout_stage).replace(/_/g, " ") : "Awaiting audit";
+      const collatTxt = b && b.collateral_model ? String(b.collateral_model).replace(/_/g, " ") : "Shadow";
+      const regionTxt = b && b.host_region ? String(b.host_region) : "";
+      return (
+        '<article class="lt-bot-card" data-lt-bot="' + esc(meta.bot_id) + '">' +
+        '<div class="lt-bot-head">' +
+        '<span class="mono small"><b>' + esc(meta.bot_id) + "</b></span>" +
+        pill(lane.replace(/_/g, " "), lane === "LANE_B" ? "warn" : "info") +
+        "</div>" +
+        '<div class="iw-badge-row">' +
+        pill(postLabel, postTone) +
+        "</div>" +
+        '<div class="small muted">' + esc(meta.label + " · " + stageTxt) + "</div>" +
+        '<div class="small mono muted">' + esc(collatTxt + (regionTxt ? " · " + regionTxt : "")) + "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    const lockShaTxt = flAvail && lock.bytecode_sha12 ? "#" + String(lock.bytecode_sha12) : "Standby";
+    const omsOff = flAvail && stanceObj.oms_all_ship_off === true;
+    const hardOk = flAvail && stanceObj.hard_lines_all_enforced === true;
+    const omsTxt = flAvail
+      ? String(stanceObj.oms_switches_enabled || 0) + "/" + String(stanceObj.oms_switches_total || 21) + " OMS ON"
+      : "Standby";
+    const stanceSub = flAvail
+      ? String(stanceObj.total_modules_scanned || 0) + " modules · " + (hardOk ? "5/5 Hard Lines ENFORCED" : "HARD LINE CHECK FAIL")
+      : "Awaiting fleet_live_audit.json";
+
+    const fleetHtml = (activeTab === "all" || activeTab === "fleet")
+      ? '<div class="lt-section" data-lt-fleet="1" tabindex="-1">' +
+        '<div class="zc-subhead">' +
+        '<b>11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock &amp; Rust Hot-Path Status</b>' +
+        '<span class="small muted">' +
+        (flAvail ? originPill(fl.data_origin) : pill("OFFLINE STANDBY", "")) +
+        " " + esc(flAvail ? "state/fleet_live_audit.json · all bots disarmed" : "Run scripts/refresh_live_master_app.py") +
+        "</span>" +
+        "</div>" +
+        '<div class="md-rate-kpis" data-lt-fleet-kpis="1">' +
+        '<div class="md-kpi-card" data-lt-mev-lock="1">' +
+        '<span class="iw-k">Sealed MEV Launch Lock</span>' +
+        '<span class="md-kpi-val num ' + (!flAvail ? "soft" : (lockVerified ? "up" : "down")) + '">' + esc(flAvail ? String(lockChecked) + "/" + String(lockTotal) + " " + String(lock.status || "INVALID") : "Standby") + "</span>" +
+        '<span class="small mono muted">' + esc("Bytecode " + lockShaTxt + (flAvail ? (lock.bytecode_matches_pinned ? " · PINNED OK" : " · PIN MISMATCH") : "")) + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">11-Bot Standalone Fleet</span>' +
+        '<span class="md-kpi-val num ' + (!flAvail ? "soft" : (fleetObj.all_disarmed_ready ? "up" : "down")) + '">' + esc(flAvail ? String(disarmedCount) + "/" + String(botsExpected) + " DISARMED" : "Standby") + "</span>" +
+        '<span class="small muted">' + esc(flAvail ? String(fleetObj.present_bots || 0) + "/" + String(botsExpected) + " present · zero auto-arm" : "11 standalone zero-cap / MEV bots") + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Rust Hot-Path (core_bridge)</span>' +
+        '<span class="md-kpi-val num ' + (!flAvail ? "soft" : (activeRustK > 0 ? "up" : "info")) + '">' + esc(flAvail ? String(activeRustK) + "/" + String(totalRustK) + " RUST ACTIVE" : "Standby") + "</span>" +
+        '<div class="iw-mini-chips">' + rustChips + "</div>" +
+        "</div>" +
+        '<div class="md-kpi-card">' +
+        '<span class="iw-k">Operating Stance &amp; Hard Lines</span>' +
+        '<span class="md-kpi-val num ' + (!flAvail ? "soft" : (omsOff && hardOk ? "up" : "down")) + '">' + esc(omsTxt) + "</span>" +
+        '<span class="small muted">' + esc(stanceSub) + "</span>" +
+        "</div>" +
+        "</div>" +
+        '<div class="lt-fleet-grid" data-lt-bot-grid="1">' +
+        botCardsHtml +
+        "</div>" +
+        "</div>"
+      : "";
+
+    // ---- Section 3: Live Public Venue Recorders (Upbit Kimchi, HL Stable Peg, 2026-12-09 Countdown) ----
+    const kimchi = vnAvail && vn.upbit_kimchi && typeof vn.upbit_kimchi === "object" ? vn.upbit_kimchi : {};
+    const peg = vnAvail && vn.hl_stable_peg && typeof vn.hl_stable_peg === "object" ? vn.hl_stable_peg : {};
+    const cd = vnAvail && vn.deposit_gate_countdown && typeof vn.deposit_gate_countdown === "object" ? vn.deposit_gate_countdown : {};
+    const prov = vnAvail && vn.recorders_provenance && typeof vn.recorders_provenance === "object" ? vn.recorders_provenance : {};
+
+    const kPrem = vnAvail && kimchi.available ? parseFiniteNum(kimchi.premium_bp) : null;
+    const kUsdt = vnAvail && kimchi.available ? parseFiniteNum(kimchi.btc_usdt) : null;
+    const kFx = vnAvail && kimchi.available ? parseFiniteNum(kimchi.usdkrw_daily_reference) : null;
+    const kSub = kPrem !== null
+      ? "BTC " + (kUsdt !== null ? fmtPx(kUsdt) : "–") + " · USD/KRW " + (kFx !== null ? num(kFx, 1) : "–") + (kimchi.usdkrw_fixing_date ? " (" + kimchi.usdkrw_fixing_date + ")" : "")
+      : "Upbit KRW-BTC vs Binance BTCUSDT + USD/KRW ref";
+
+    const pMid = vnAvail && peg.available ? parseFiniteNum(peg.mid) : null;
+    const pDev = vnAvail && peg.available ? parseFiniteNum(peg.peg_deviation_bp) : null;
+    const pBelow = !!(vnAvail && peg.below_0_97 === true);
+    const pVal = pMid !== null ? "$" + pMid.toFixed(4) : "Standby";
+    const pSub = pMid !== null
+      ? (peg.market ? peg.market + " · " : "") + (pDev !== null ? fmtBp(pDev, 1) : "0.0 bp") + (pBelow ? " · ALERT < $0.97" : " · peg intact") + " · episodes " + String(peg.open_episode_count || 0)
+      : "Hyperliquid spot USDT0/USDC peg monitor";
+
+    const cdDays = vnAvail ? parseFiniteNum(cd.days_remaining) : null;
+    const cdHours = vnAvail ? parseFiniteNum(cd.hours_remaining) : null;
+    const cdTarget = cd.target_date_utc ? String(cd.target_date_utc) : "2026-12-09";
+    const cdState = vnAvail ? String(cd.status || "COUNTDOWN").toUpperCase() : "STANDBY";
+    const cdVal = cdDays !== null ? cdDays.toFixed(2) + " d" : "Standby";
+    const cdSub = cdDays !== null
+      ? "Target " + cdTarget + " UTC · " + (cdHours !== null ? cdHours.toFixed(1) + "h" : "–") + " · " + cdState
+      : "Target 2026-12-09 UTC (deposit_gate_premium unlock)";
+
+    const provEntries = Object.keys(prov).map(function (k) {
+      const o = String(prov[k] || "offline_sample").toLowerCase();
+      const tone = o === "live_public" ? "ok" : o === "local_verified" ? "info" : "warn";
+      const shortOrg = o === "live_public" ? "LIVE" : o === "local_verified" ? "LOCAL" : "SAMPLE";
+      return '<span class="ops-hud-chip ' + esc(tone) + '">' + esc(k.replace(/_/g, " ") + ": " + shortOrg) + "</span>";
+    }).join("");
+
+    const venuesHtml = (activeTab === "all" || activeTab === "venues")
+      ? '<div class="lt-section" data-lt-venues="1" tabindex="-1">' +
+        '<div class="zc-subhead">' +
+        '<b>Live Public Venue Recorders — Upbit Kimchi, HL Stable Peg &amp; Deposit-Gate Countdown</b>' +
+        '<span class="small muted">' +
+        (vnAvail ? originPill(vn.data_origin) : pill("OFFLINE STANDBY", "")) +
+        " " + esc(vnAvail ? "state/venue_measurements.json · honest data_origin provenance" : "Run scripts/refresh_live_master_app.py") +
+        "</span>" +
+        "</div>" +
+        '<div class="md-rate-kpis" data-lt-venues-kpis="1">' +
+        '<div class="md-kpi-card" data-lt-kimchi="1">' +
+        '<span class="iw-k">Upbit KRW Kimchi Premium</span>' +
+        '<span class="md-kpi-val num ' + (kPrem === null ? "soft" : (Math.abs(kPrem) >= 300 ? "warn-t" : "up")) + '">' + esc(kPrem !== null ? fmtBp(kPrem, 1) : "Standby") + "</span>" +
+        '<div class="iw-badge-row">' + (vnAvail ? originPill(kimchi.data_origin) : pill("STANDBY", "")) + "</div>" +
+        '<span class="small muted">' + esc(kSub) + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card" data-lt-peg="1">' +
+        '<span class="iw-k">HL Spot USDT0 / USDC Peg</span>' +
+        '<span class="md-kpi-val num ' + (pMid === null ? "soft" : (pBelow ? "down" : "up")) + '">' + esc(pVal) + "</span>" +
+        '<div class="iw-badge-row">' + (vnAvail ? originPill(peg.data_origin) : pill("STANDBY", "")) + (pBelow ? pill("DEPEG <0.97", "bad") : "") + "</div>" +
+        '<span class="small muted">' + esc(pSub) + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card" data-lt-countdown="1">' +
+        '<span class="iw-k">deposit_gate_premium Countdown</span>' +
+        '<span class="md-kpi-val num ' + (cdDays === null ? "soft" : (cdState === "MATURED" ? "ok" : "info")) + '">' + esc(cdVal) + "</span>" +
+        '<div class="iw-badge-row">' + pill(cdTarget, "info") + (vnAvail ? originPill(cd.data_origin) : pill("STANDBY", "")) + "</div>" +
+        '<span class="small muted">' + esc(cdSub) + "</span>" +
+        "</div>" +
+        '<div class="md-kpi-card" data-lt-provenance="1">' +
+        '<span class="iw-k">Public Recorder Provenance</span>' +
+        '<div class="iw-mini-chips">' + (provEntries || pill("AWAITING REFRESH", "")) + "</div>" +
+        '<span class="small muted">Never presents offline_sample as live_public</span>' +
+        "</div>" +
+        "</div>" +
+        "</div>"
+      : "";
+
+    return (
+      '<section class="md-board lt-board" data-live-tracking-panel="1" data-lt-active-tab="' + esc(activeTab) + '" tabindex="-1">' +
+      '<div class="md-head">' +
+      '<div class="zc-head-l">' +
+      '<div class="iw-eyebrow">WAVE 27 · LIVE CROSS-DESK TRACKING · 15 COUPLINGS + 11-BOT FLEET + PUBLIC VENUE RECORDERS</div>' +
+      '<div class="zc-title-row"><h3><span class="iw-mnemonic">COUPLINGS</span> Live All-Desks Tracking, Fleet Lock &amp; Venue Recorders</h3>' +
+      pill(boardStatusLabel, boardStatusTone) +
+      originPill(boardOrigin) +
+      pill(String(evalCount) + "/" + String(MASTER_COUPLING_CATALOG.length) + " COUPLINGS", evalCount === MASTER_COUPLING_CATALOG.length ? "ok" : "") +
+      pill(String(disarmedCount) + "/" + String(botsExpected) + " BOTS DISARMED", flAvail && fleetObj.all_disarmed_ready ? "ok" : (flAvail ? "bad" : "")) +
+      (flAvail ? pill(String(lockChecked) + "/" + String(lockTotal) + " MEV LOCK", lockVerified ? "ok" : "bad") : "") +
+      "</div>" +
+      "</div>" +
+      '<div class="md-tabs" role="group" aria-label="Live cross-desk tracking views">' +
+      tabBtns +
+      "</div>" +
+      "</div>" +
+      couplingsHtml +
+      fleetHtml +
+      venuesHtml +
+      '<span class="src">Read-only viewer-safe live tracking · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
   function renderWorkbenchHtml(srcObj, opts) {
     const data = srcObj && typeof srcObj === "object" ? srcObj : {};
     const options = opts && typeof opts === "object" ? opts : {};
@@ -2281,6 +2699,7 @@
     const masterDesksHtml = renderMasterDesksBoardHtml(data, { mdTab: options.mdTab, hideBalance: hideBalance });
     const zeroCapHtml = renderZeroCapWarRoomHtml(data, { zcTab: options.zcTab, hideBalance: hideBalance });
     const solanaSpeedHtml = renderSolanaSpeedStackHtml(data);
+    const liveTrackingHtml = renderLiveTrackingPanelHtml(data, { ltTab: options.ltTab, hideBalance: hideBalance });
 
     const cardsHtml = activeLayout.cards
       .map(function (k) {
@@ -2299,7 +2718,7 @@
       '">' +
       '<div class="iw-header">' +
       '<div class="iw-header-l">' +
-      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 10-DESK BOARD + R1 RATE MAP + SOLANA SPEED STACK + 23-VERTICALS</div>' +
+      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 10-DESK BOARD + 15 COUPLINGS + 11-BOT FLEET + SOLANA SPEED STACK + 23-VERTICALS</div>' +
       '<h2>Institutional Multi-Vertical Intelligence Workbench <span class="aside">' +
       pill(overall, statusTone(overall)) +
       pill(String(presentCount) + "/" + String(totalVerticals) + " LIVE", presentCount === totalVerticals ? "ok" : presentCount > 0 ? "info" : "") +
@@ -2319,11 +2738,12 @@
       masterDesksHtml +
       zeroCapHtml +
       solanaSpeedHtml +
+      liveTrackingHtml +
       '<div class="iw-grid">' +
       cardsHtml +
       "</div>" +
       screenerHtml +
-      '<span class="src">Read-only 10-Desk Master Strategy + R1 Rate Map + Wave 27 Solana speed-stack + 23-vertical + Wave 12-16 zero-capital snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
+      '<span class="src">Read-only 10-Desk Master Strategy + R1 Rate Map + 15 Couplings + 11-Bot Fleet + Wave 27 Solana speed-stack + 23-vertical + Wave 12-16 zero-capital snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
       "</section></div>"
     );
   }
@@ -2340,6 +2760,9 @@
     MASTER_DESK_TABS: MASTER_DESK_TABS,
     MASTER_DESK_DEFAULT_RATES: MASTER_DESK_DEFAULT_RATES,
     MASTER_DESK_DEFAULT_DESKS: MASTER_DESK_DEFAULT_DESKS,
+    LIVE_TRACK_TABS: LIVE_TRACK_TABS,
+    MASTER_COUPLING_CATALOG: MASTER_COUPLING_CATALOG,
+    STANDALONE_BOT_CATALOG: STANDALONE_BOT_CATALOG,
     SOLANA_RSS_GUARD_MB: SOLANA_RSS_GUARD_MB,
     SOLANA_RUST_ENGINES: SOLANA_RUST_ENGINES,
     resolveDeskLayout: resolveDeskLayout,
@@ -2349,6 +2772,7 @@
     renderMasterDesksBoardHtml: renderMasterDesksBoardHtml,
     renderZeroCapWarRoomHtml: renderZeroCapWarRoomHtml,
     renderSolanaSpeedStackHtml: renderSolanaSpeedStackHtml,
+    renderLiveTrackingPanelHtml: renderLiveTrackingPanelHtml,
     renderWorkbenchHtml: renderWorkbenchHtml,
   });
 
