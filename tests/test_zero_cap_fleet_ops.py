@@ -265,8 +265,10 @@ def test_cli_default_audit_checks_the_sealed_launch_files(tmp_path):
     output = tmp_path / "audit.json"
     result = run_cli("--out", output)
     snapshot = json.loads(output.read_text(encoding="utf-8"))
+    manifest = json.loads((ROOT / "mev_bot/launch_lock.json").read_text(encoding="utf-8"))
     assert snapshot["launch_lock"]["status"] == "VERIFIED"
-    assert snapshot["launch_lock"]["checked_files"] == 15
+    assert snapshot["launch_lock"]["checked_files"] == manifest["lockedFileCount"] == len(manifest["files"])
+    assert snapshot["launch_lock"]["checked_files"] >= 15
     assert len(snapshot["fleet"]["bots"]) == 6
     assert len(snapshot["fleet"]["halt_paths"]) == 4
     assert "Launch lock: VERIFIED" in result.stdout
@@ -283,6 +285,150 @@ def test_cli_fails_closed_on_injected_launch_manifest(tmp_path):
     assert result.returncode == 2
     assert ".env" not in result.stdout + result.stderr
     assert json.loads(output.read_text(encoding="utf-8"))["launch_lock"]["checked_files"] == 0
+
+
+LOCK = ROOT / "mev_bot/launch_lock.json"
+EXECUTOR_BYTECODE_SHA256 = "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
+
+
+@pytest.fixture
+def sealed_kit(tmp_path):
+    """A copy of the real sealed kit that a test can tamper with without touching the repo."""
+    manifest = json.loads(LOCK.read_text(encoding="utf-8"))
+    for relative in [*manifest["files"], "mev_bot/launch_lock.json"]:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / relative).read_bytes())
+
+    def rewrite(mutate):
+        edited = json.loads(LOCK.read_text(encoding="utf-8"))
+        mutate(edited)
+        (tmp_path / "mev_bot/launch_lock.json").write_text(json.dumps(edited), encoding="utf-8")
+
+    return tmp_path, manifest, rewrite
+
+
+def test_launch_lock_passes_the_real_sealed_manifest(ops):
+    manifest = json.loads(LOCK.read_text(encoding="utf-8"))
+    assert manifest["expectedBytecodeSha256"] == EXECUTOR_BYTECODE_SHA256
+    result = ops.audit_launch_lock(ROOT)
+    assert result["status"] == "VERIFIED", result
+    assert result["checked_files"] == manifest["lockedFileCount"] == len(manifest["files"]) >= 15
+    assert "code" not in result
+    assert result["artifact"] == ("VERIFIED" if (ROOT / ops._LAUNCH_ARTIFACT_PATH).exists() else "MISSING")
+
+
+def test_launch_lock_accepts_a_resealed_kit_at_the_fifteen_file_floor(ops, sealed_kit):
+    root, manifest, rewrite = sealed_kit
+    keep = sorted(path for path in manifest["files"] if path != "contracts/ApexAtomicFlashExecutor.sol")[:14]
+
+    def trim(edited):
+        edited["files"] = {path: manifest["files"][path] for path in ["contracts/ApexAtomicFlashExecutor.sol", *keep]}
+        edited["lockedFileCount"] = len(edited["files"])
+
+    rewrite(trim)
+    result = ops.audit_launch_lock(root)
+    assert (result["status"], result["checked_files"]) == ("VERIFIED", 15)
+
+
+@pytest.mark.parametrize("path", ["contracts/ApexAtomicFlashExecutor.sol", "mev_bot/package.json"])
+def test_launch_lock_fails_closed_on_a_tampered_sealed_file(ops, sealed_kit, path):
+    root, _, _ = sealed_kit
+    (root / path).write_bytes((root / path).read_bytes() + b"\n// tampered\n")
+    result = ops.audit_launch_lock(root)
+    assert result["status"] == "INVALID"
+    assert result["code"] == "SEALED_FILE_HASH_MISMATCH"
+    assert result["file"] == path
+
+
+def test_launch_lock_fails_closed_on_a_missing_sealed_file(ops, sealed_kit):
+    root, _, _ = sealed_kit
+    (root / "mev_bot/chains.mjs").unlink()
+    result = ops.audit_launch_lock(root)
+    assert (result["status"], result["code"]) == ("INVALID", "LAUNCH_KIT_UNREADABLE")
+
+
+def test_launch_lock_fails_closed_on_a_missing_manifest(ops, tmp_path):
+    result = ops.audit_launch_lock(tmp_path)
+    assert (result["status"], result["checked_files"], result["code"]) == ("INVALID", 0, "LAUNCH_KIT_UNREADABLE")
+
+
+def drop_to_fourteen(edited):
+    for path in sorted(edited["files"])[-4:]:
+        del edited["files"][path]
+    edited["lockedFileCount"] = len(edited["files"])
+
+
+def drop_the_executor_source(edited):
+    del edited["files"]["contracts/ApexAtomicFlashExecutor.sol"]
+    edited["lockedFileCount"] = len(edited["files"])
+
+
+@pytest.mark.parametrize(("mutate", "code"), [
+    (lambda edited: edited.update(lockedFileCount=edited["lockedFileCount"] - 1), "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (lambda edited: edited.update(lockedFileCount=str(edited["lockedFileCount"])), "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (lambda edited: edited.update(lockedFileCount=True), "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (drop_to_fourteen, "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (drop_the_executor_source, "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (lambda edited: edited.update(expectedBytecodeSha256="0" * 64), "LAUNCH_SEAL_BYTECODE_MISMATCH"),
+    (lambda edited: edited.update(schema="APEX_MEV_LAUNCH_LOCK_V1"), "UNRECOGNIZED_LAUNCH_SEAL"),
+    (lambda edited: edited.update(files=["not", "a", "mapping"]), "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (lambda edited: edited["files"].update({".env": "0" * 64}), "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (lambda edited: edited["files"].update({"../.env": "0" * 64}), "LAUNCH_SEAL_COUNT_MISMATCH"),
+    (lambda edited: edited["files"].update({"mev_bot/chains.mjs": "XYZ"}), "LAUNCH_SEAL_INVALID_ENTRY"),
+    (lambda edited: edited["files"].update({"mev_bot/chains.mjs": "A" * 64}), "LAUNCH_SEAL_INVALID_ENTRY"),
+])
+def test_launch_lock_fails_closed_on_a_mismatched_manifest(ops, sealed_kit, mutate, code):
+    root, _, rewrite = sealed_kit
+    rewrite(mutate)
+    result = ops.audit_launch_lock(root)
+    assert (result["status"], result["checked_files"], result["code"]) == ("INVALID", 0, code)
+
+
+@pytest.mark.parametrize("injected", [".env", "../.env", "/etc/passwd", "C:/Windows/win.ini", "mev_bot/../.env",
+                                      "mev_bot\\chains.mjs", "state/mainnet/ARMED"])
+def test_launch_lock_rejects_injected_paths_before_reading_anything(ops, sealed_kit, injected):
+    root, manifest, rewrite = sealed_kit
+
+    def inject(edited):
+        edited["files"][injected] = "0" * 64
+        edited["lockedFileCount"] = len(edited["files"])
+
+    rewrite(inject)
+    result = ops.audit_launch_lock(root)
+    assert (result["status"], result["checked_files"], result["code"]) == (
+        "INVALID", 0, "LAUNCH_SEAL_INVALID_ENTRY")
+    assert injected not in json.dumps(result)
+
+
+def test_launch_lock_rejects_duplicate_manifest_keys(ops, sealed_kit):
+    root, _, _ = sealed_kit
+    lock = root / "mev_bot/launch_lock.json"
+    text = lock.read_text(encoding="utf-8")
+    lock.write_text(text.replace('"schema"', '"schema": "APEX_MEV_LAUNCH_LOCK_V2", "schema"', 1), encoding="utf-8")
+    assert ops.audit_launch_lock(root)["code"] == "LAUNCH_KIT_UNREADABLE"
+
+
+def test_launch_lock_fails_closed_on_a_mismatched_compiled_artifact(ops, sealed_kit):
+    root, _, _ = sealed_kit
+    artifact = root / "mev_bot/artifacts/ApexAtomicFlashExecutor.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(json.dumps({"bytecode": "0x6080"}), encoding="utf-8")
+    result = ops.audit_launch_lock(root)
+    assert (result["status"], result["code"], result["artifact"]) == (
+        "INVALID", "ARTIFACT_HASH_MISMATCH", "INVALID")
+    assert result["checked_files"] >= 15
+
+
+def test_cli_fails_closed_on_a_tampered_sealed_file(sealed_kit, tmp_path_factory):
+    root, _, _ = sealed_kit
+    (root / "mev_bot/keeper_engine.mjs").write_bytes(b"// tampered\n")
+    output = tmp_path_factory.mktemp("report") / "audit.json"
+    result = run_cli("--root", root, "--out", output)
+    lock = json.loads(output.read_text(encoding="utf-8"))["launch_lock"]
+    assert result.returncode == 2
+    assert (lock["status"], lock["code"], lock["file"]) == (
+        "INVALID", "SEALED_FILE_HASH_MISMATCH", "mev_bot/keeper_engine.mjs")
 
 
 def test_cli_reconciles_local_ledger(tmp_path):

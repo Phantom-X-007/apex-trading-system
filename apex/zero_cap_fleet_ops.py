@@ -180,6 +180,79 @@ def read_fleet_json(path):
     return _read_state(path)[0]
 
 
+# Owner-sealed MEV launch kit. Same dynamic policy as apex/mev_ops_telemetry.py: the file set may
+# grow across reseals (>= 15 files, count self-declared and cross-checked), but the compiled
+# executor bytecode stays pinned and every listed file must still hash to its sealed value.
+LAUNCH_LOCK_PATH = Path("mev_bot/launch_lock.json")
+LAUNCH_LOCK_SCHEMA = "APEX_MEV_LAUNCH_LOCK_V2"
+LAUNCH_LOCK_MIN_FILES = 15
+LAUNCH_LOCK_BYTECODE_SHA256 = "776128b76448c32277cc9bb3704d949f493cef7c18bbe875264e0c2ee2875642"
+_LAUNCH_ARTIFACT_PATH = Path("mev_bot/artifacts/ApexAtomicFlashExecutor.json")
+_LAUNCH_REQUIRED_FILE = "contracts/ApexAtomicFlashExecutor.sol"
+_LAUNCH_MAX_LOCK_BYTES = 64 * 1024
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+# Sealed files live under these two directories only; this keeps an injected manifest from
+# steering the audit at .env, absolute paths, drive letters or parent-directory traversal.
+_LAUNCH_PATH = re.compile(r"(?:mev_bot|contracts)(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
+
+
+def _sealed_bytes(root, relative, *, limit=16 * 1024 * 1024):
+    path = Path(root) / relative
+    if path.resolve() != path or not path.is_file():
+        raise ValueError("Sealed path is missing or aliased")
+    with path.open("rb") as handle:
+        content = handle.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError("Oversized sealed file")
+    return content.replace(b"\r\n", b"\n")
+
+
+def _valid_launch_manifest(manifest):
+    """Strict structural check of the sealed manifest before any listed path is opened."""
+    if not isinstance(manifest, dict) or manifest.get("schema") != LAUNCH_LOCK_SCHEMA:
+        return "UNRECOGNIZED_LAUNCH_SEAL"
+    files = manifest.get("files")
+    count = manifest.get("lockedFileCount")
+    if not isinstance(files, dict) or type(count) is not int or count != len(files):
+        return "LAUNCH_SEAL_COUNT_MISMATCH"
+    if len(files) < LAUNCH_LOCK_MIN_FILES or _LAUNCH_REQUIRED_FILE not in files:
+        return "LAUNCH_SEAL_COUNT_MISMATCH"
+    if manifest.get("expectedBytecodeSha256") != LAUNCH_LOCK_BYTECODE_SHA256:
+        return "LAUNCH_SEAL_BYTECODE_MISMATCH"
+    for path, digest in files.items():
+        if (not isinstance(path, str) or not isinstance(digest, str)
+                or not _LAUNCH_PATH.fullmatch(path) or ".." in path.split("/")
+                or not _SHA256_HEX.fullmatch(digest)):
+            return "LAUNCH_SEAL_INVALID_ENTRY"
+    return None
+
+
+def audit_launch_lock(root):
+    """Verify mev_bot/launch_lock.json and every sealed file it lists. Read-only, fails closed."""
+    state = {"status": "INVALID", "checked_files": 0, "artifact": "UNCHECKED"}
+    try:
+        raw = _sealed_bytes(root, LAUNCH_LOCK_PATH, limit=_LAUNCH_MAX_LOCK_BYTES)
+        manifest = json.loads(raw, object_pairs_hook=_object, parse_constant=_reject_constant)
+        problem = _valid_launch_manifest(manifest)
+        if problem is not None:
+            return state | {"code": problem}
+        for path, expected in sorted(manifest["files"].items()):
+            if hashlib.sha256(_sealed_bytes(root, path)).hexdigest() != expected:
+                return state | {"code": "SEALED_FILE_HASH_MISMATCH", "file": path}
+            state["checked_files"] += 1
+        artifact_path = Path(root) / _LAUNCH_ARTIFACT_PATH
+        if artifact_path.exists() or artifact_path.is_symlink():
+            bytecode = read_fleet_json(artifact_path)["bytecode"]
+            if hashlib.sha256(bytecode.encode()).hexdigest() != manifest["expectedBytecodeSha256"]:
+                return state | {"code": "ARTIFACT_HASH_MISMATCH", "artifact": "INVALID"}
+            state["artifact"] = "VERIFIED"
+        else:
+            state["artifact"] = "MISSING"
+        return state | {"status": "VERIFIED"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return state | {"code": "LAUNCH_KIT_UNREADABLE"}
+
+
 def _timestamp(value):
     if not isinstance(value, str):
         raise ValueError("Expected UTC heartbeat")
