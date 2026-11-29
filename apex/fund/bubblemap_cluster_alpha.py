@@ -33,7 +33,9 @@ Formal Specification (`docs/GROUND_TRUTH.md` §0, §1, §2, §4, §6):
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 import hashlib
 import json
 import math
@@ -42,7 +44,7 @@ from pathlib import Path
 import re
 import secrets
 import ssl
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib import request as urlrequest
 
 from apex.fsutil import replace_retry
@@ -51,6 +53,7 @@ SCHEMA_VERSION: str = "APEX_BUBBLEMAP_CLUSTER_ALPHA_V1"
 ENGINE_ID: str = "bubblemap_cluster_alpha"
 ENGINE_VERSION: str = "24.5.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
 # What this engine does inside the paper/shadow tier (it never sends orders).
 ENGINE_ROLE: str = "READ_ONLY_CLUSTER_INTELLIGENCE"
 PROVENANCE_TIER: str = "LIVE_ONCHAIN_BUBBLEMAP_SCAN"
@@ -573,3 +576,384 @@ def run_bubblemap_cluster_scan(
             except OSError:
                 pass
     return out
+
+
+# ---------------------------------------------------------------------------
+# Wave 29-A Opt-In: Bubblemap x MemeShield x G2 On-Chain Thermal Cross-Fusion
+# ---------------------------------------------------------------------------
+
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_BLOCKED_DRIFT_IDS: frozenset[str] = frozenset(
+    {
+        "drift",
+        "drift_v2",
+        "driftv2",
+        "drift-v2",
+        "drift_protocol",
+        "driftprotocol",
+        DRIFT_PROGRAM_ID.lower(),
+    }
+)
+
+FUSION_CLUSTER_SHARE_TRIGGER_PCT: Decimal = Decimal("30")
+FUSION_DEPLOYER_FACTORY_MIN_LAUNCHES: int = 20
+FUSION_SUPPLY_HANDOFF_WINDOW_S: Decimal = Decimal("120")
+FUSION_SUPPLY_HANDOFF_MIN_PCT: Decimal = Decimal("25")
+FUSION_G2_INFLOW_MIN_USD: Decimal = Decimal("250000")
+FUSION_G2_INFLOW_VOL_RATIO_MIN: Decimal = Decimal("0.05")
+FUSION_G2_UNLOCK_SUPPLY_MIN: Decimal = Decimal("0.02")
+FUSION_G2_UNLOCK_NEAR_HOURS: Decimal = Decimal("72")
+FUSION_G2_COLD_ROOF_PUMP_MIN: Decimal = Decimal("0.20")
+FUSION_G2_COLD_ROOF_FEE_DROP_MAX: Decimal = Decimal("-0.35")
+
+
+def _w29_is_drift(value: Any) -> bool:
+    if value is None or not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in _BLOCKED_DRIFT_IDS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    toks = re.findall(r"[a-z0-9]+", norm)
+    return any(t in ("drift", "driftv2", "driftprotocol") for t in toks)
+
+
+def _w29_parse_decimal(
+    value: Any,
+    name: str,
+    *,
+    min_val: Optional[Decimal] = None,
+    max_val: Optional[Decimal] = None,
+    strictly_positive: bool = False,
+) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, int):
+        dec = Decimal(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{name} cannot be empty")
+        try:
+            dec = Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal: {value!r}") from exc
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(repr(value))
+    else:
+        raise ValueError(f"{name} has unsupported numeric type: {type(value).__name__}")
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if strictly_positive and dec <= Decimal(0):
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if min_val is not None and dec < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {value!r}")
+    if max_val is not None and dec > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {value!r}")
+    return Decimal(0) if dec == Decimal(0) else dec
+
+
+def _w29_require_int(value: Any, name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a strict int, got {value!r}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
+def _w29_dec_str(val: Decimal, places: int = 4) -> str:
+    with localcontext() as ctx:
+        ctx.prec = 40
+        q = Decimal(10) ** (-places)
+        rounded = val.quantize(q, rounding=ROUND_HALF_EVEN)
+        if rounded == Decimal(0):
+            return "0"
+        rendered = format(rounded.normalize(), "f")
+        if "." in rendered:
+            rendered = rendered.rstrip("0").rstrip(".")
+        return "0" if rendered in ("", "-0") else rendered
+
+
+@dataclass(frozen=True)
+class BubblemapMemeShieldG2Input:
+    """Normalized point-in-time inputs for Bubblemap x MemeShield x G2 On-Chain Thermal fusion."""
+
+    symbol: str
+    mint: str
+    decision_ts_ms: int
+    cluster_share_pct: Any
+    deployer_prior_launches_30d: int = 0
+    deployer_in_factory_network: bool = False
+    supply_handoff_pct: Any = Decimal("0")
+    supply_handoff_elapsed_s: Optional[Any] = None
+    team_vc_cex_inflow_usd: Any = Decimal("0")
+    daily_volume_usd: Any = Decimal("1")
+    upcoming_unlock_pct_supply: Any = Decimal("0")
+    hours_to_unlock: Optional[Any] = None
+    defi_fee_change_pct: Optional[Any] = None
+    price_7d_return_pct: Optional[Any] = None
+    mint_authority_active: bool = False
+    freeze_authority_active: bool = False
+    perp_listed: bool = False
+    venue: str = "hyperliquid"
+    observation_ts_ms: Optional[int] = None
+
+
+def score_bubblemap_memeshield_g2_fusion(
+    inp: Union[BubblemapMemeShieldG2Input, Mapping[str, Any]],
+    *,
+    cluster_share_threshold_pct: Any = FUSION_CLUSTER_SHARE_TRIGGER_PCT,
+    factory_min_launches: int = FUSION_DEPLOYER_FACTORY_MIN_LAUNCHES,
+    handoff_window_s: Any = FUSION_SUPPLY_HANDOFF_WINDOW_S,
+    handoff_min_pct: Any = FUSION_SUPPLY_HANDOFF_MIN_PCT,
+    g2_min_inflow_usd: Any = FUSION_G2_INFLOW_MIN_USD,
+    g2_min_inflow_vol_ratio: Any = FUSION_G2_INFLOW_VOL_RATIO_MIN,
+) -> Dict[str, Any]:
+    """Opt-in Wave 29 **Bubblemap x MemeShield x G2 On-Chain Thermal** cross-fusion scorer.
+
+    Fuses four exact-Decimal on-chain intelligence pillars strictly causally:
+      1. Bubblemap holder-cluster share ``> 30%`` (`cluster_over_30pct`).
+      2. MemeShield deployer factory history (`deployer_prior_launches_30d >= 20` or
+         known factory network membership).
+      3. MemeShield rapid supply hand-off within ``120s`` (`supply_handoff_elapsed_s <= 120`
+         with `supply_handoff_pct > 25%`).
+      4. G2 On-Chain Thermal Team/VC CEX inflows (`>= $250k` with `inflow/vol >= 5%` or
+         near-term unlock `>= 2%` within `72h`) plus optional G2 DeFi cold-roof divergence.
+
+    Emits deterministic high-conviction exit triggers and M5 (rot-short) / M10 (unlock-short)
+    signals for perp-listed tokens, with fail-closed validation on NaN/Inf, lookahead, and Drift.
+    """
+    if isinstance(inp, Mapping):
+        try:
+            rec = BubblemapMemeShieldG2Input(**inp)
+        except TypeError as exc:
+            raise ValueError(f"invalid BubblemapMemeShieldG2Input mapping: {exc}") from exc
+    elif isinstance(inp, BubblemapMemeShieldG2Input):
+        rec = inp
+    else:
+        raise TypeError("inp must be BubblemapMemeShieldG2Input or Mapping")
+
+    sym = _clean_text(rec.symbol, 24).upper()
+    mint = _clean_text(rec.mint, 64)
+    if not sym or not mint:
+        raise ValueError("symbol and mint must be non-empty")
+    if _w29_is_drift(sym) or _w29_is_drift(mint) or _w29_is_drift(rec.venue):
+        raise ValueError(f"DRIFT_PROTOCOL_BLOCKED: refused Drift reference ({sym!r}, {rec.venue!r})")
+
+    dec_ts = _w29_require_int(rec.decision_ts_ms, "decision_ts_ms", min_value=1)
+    if rec.observation_ts_ms is not None:
+        obs_ts = _w29_require_int(rec.observation_ts_ms, "observation_ts_ms", min_value=0)
+        if obs_ts > dec_ts:
+            raise ValueError(
+                f"CAUSAL_LOOKAHEAD_VIOLATION: observation_ts_ms ({obs_ts}) > decision_ts_ms ({dec_ts})"
+            )
+
+    for bname, bval in (
+        ("deployer_in_factory_network", rec.deployer_in_factory_network),
+        ("mint_authority_active", rec.mint_authority_active),
+        ("freeze_authority_active", rec.freeze_authority_active),
+        ("perp_listed", rec.perp_listed),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be a bool, got {bval!r}")
+
+    cluster_pct = _w29_parse_decimal(
+        rec.cluster_share_pct, "cluster_share_pct", min_val=Decimal("0"), max_val=Decimal("100")
+    )
+    cluster_thresh = _w29_parse_decimal(
+        cluster_share_threshold_pct, "cluster_share_threshold_pct", min_val=Decimal("0"), max_val=Decimal("100")
+    )
+    prior_launches = _w29_require_int(rec.deployer_prior_launches_30d, "deployer_prior_launches_30d", min_value=0)
+    min_launches = _w29_require_int(factory_min_launches, "factory_min_launches", min_value=1)
+
+    handoff_pct = _w29_parse_decimal(
+        rec.supply_handoff_pct, "supply_handoff_pct", min_val=Decimal("0"), max_val=Decimal("100")
+    )
+    handoff_win = _w29_parse_decimal(handoff_window_s, "handoff_window_s", strictly_positive=True)
+    handoff_min = _w29_parse_decimal(
+        handoff_min_pct, "handoff_min_pct", min_val=Decimal("0"), max_val=Decimal("100")
+    )
+    handoff_elapsed: Optional[Decimal] = (
+        None
+        if rec.supply_handoff_elapsed_s is None
+        else _w29_parse_decimal(rec.supply_handoff_elapsed_s, "supply_handoff_elapsed_s", min_val=Decimal("0"))
+    )
+
+    inflow_usd = _w29_parse_decimal(rec.team_vc_cex_inflow_usd, "team_vc_cex_inflow_usd", min_val=Decimal("0"))
+    daily_vol = _w29_parse_decimal(rec.daily_volume_usd, "daily_volume_usd", strictly_positive=True)
+    unlock_pct = _w29_parse_decimal(
+        rec.upcoming_unlock_pct_supply, "upcoming_unlock_pct_supply", min_val=Decimal("0"), max_val=Decimal("1")
+    )
+    hrs_unlock: Optional[Decimal] = (
+        None
+        if rec.hours_to_unlock is None
+        else _w29_parse_decimal(rec.hours_to_unlock, "hours_to_unlock", min_val=Decimal("0"))
+    )
+    fee_chg: Optional[Decimal] = (
+        None
+        if rec.defi_fee_change_pct is None
+        else _w29_parse_decimal(rec.defi_fee_change_pct, "defi_fee_change_pct")
+    )
+    px_7d: Optional[Decimal] = (
+        None
+        if rec.price_7d_return_pct is None
+        else _w29_parse_decimal(rec.price_7d_return_pct, "price_7d_return_pct")
+    )
+    min_inflow = _w29_parse_decimal(g2_min_inflow_usd, "g2_min_inflow_usd", min_val=Decimal("0"))
+    min_ratio = _w29_parse_decimal(g2_min_inflow_vol_ratio, "g2_min_inflow_vol_ratio", min_val=Decimal("0"))
+
+    with localcontext() as ctx:
+        ctx.prec = 40
+        inflow_to_vol = inflow_usd / daily_vol
+
+        # 4 core pillars + optional cold-roof + authority veto
+        cluster_over_30 = cluster_pct > cluster_thresh
+        deployer_factory_flag = (prior_launches >= min_launches) or rec.deployer_in_factory_network
+        supply_handoff_120s_flag = (
+            handoff_elapsed is not None
+            and handoff_elapsed <= handoff_win
+            and handoff_pct > handoff_min
+        )
+        g2_team_vc_inflow_flag = (inflow_usd >= min_inflow) and (
+            inflow_to_vol >= min_ratio
+            or (
+                unlock_pct >= FUSION_G2_UNLOCK_SUPPLY_MIN
+                and hrs_unlock is not None
+                and hrs_unlock <= FUSION_G2_UNLOCK_NEAR_HOURS
+            )
+        )
+        g2_cold_roof_flag = (
+            px_7d is not None
+            and fee_chg is not None
+            and px_7d >= FUSION_G2_COLD_ROOF_PUMP_MIN
+            and fee_chg <= FUSION_G2_COLD_ROOF_FEE_DROP_MAX
+        )
+        authority_veto = rec.mint_authority_active or rec.freeze_authority_active
+
+        triggered_pillars: List[str] = []
+        if cluster_over_30:
+            triggered_pillars.append("BUBBLEMAP_CLUSTER_OVER_30PCT")
+        if deployer_factory_flag:
+            triggered_pillars.append("MEMESHIELD_DEPLOYER_FACTORY_HISTORY")
+        if supply_handoff_120s_flag:
+            triggered_pillars.append("MEMESHIELD_SUPPLY_HANDOFF_WITHIN_120S")
+        if g2_team_vc_inflow_flag:
+            triggered_pillars.append("G2_TEAM_VC_CEX_INFLOW")
+        if g2_cold_roof_flag:
+            triggered_pillars.append("G2_DEFI_COLD_ROOF_COLLAPSE")
+        if authority_veto:
+            triggered_pillars.append("ACTIVE_MINT_OR_FREEZE_AUTHORITY")
+
+        # Composite exact Decimal risk score [0, 100]
+        score = Decimal("0")
+        if cluster_over_30:
+            score += min(Decimal("35"), Decimal("30") + (cluster_pct - cluster_thresh) * Decimal("0.5"))
+        else:
+            score += min(Decimal("20"), cluster_pct * Decimal("0.5"))
+        if deployer_factory_flag:
+            score += Decimal("25")
+        if supply_handoff_120s_flag:
+            score += Decimal("25")
+        if g2_team_vc_inflow_flag:
+            score += Decimal("25")
+        if g2_cold_roof_flag:
+            score += Decimal("15")
+        if authority_veto:
+            score += Decimal("30")
+        fusion_score = min(Decimal("100"), score)
+
+        core_pillar_count = sum(
+            1
+            for flag in (
+                cluster_over_30,
+                deployer_factory_flag,
+                supply_handoff_120s_flag,
+                g2_team_vc_inflow_flag,
+            )
+            if flag
+        )
+        long_veto = bool(triggered_pillars)
+        high_conviction_exit_trigger = bool(
+            cluster_over_30
+            or supply_handoff_120s_flag
+            or authority_veto
+            or core_pillar_count >= 2
+        )
+
+        # M5 Rot-Short & M10 Unlock-Short confluence (requires perp_listed=True)
+        m5_rot_short_signal = bool(
+            rec.perp_listed
+            and (cluster_over_30 or supply_handoff_120s_flag or deployer_factory_flag or g2_cold_roof_flag)
+            and (core_pillar_count >= 2 or g2_cold_roof_flag or fusion_score >= Decimal("55"))
+        )
+        m10_unlock_short_signal = bool(
+            rec.perp_listed
+            and g2_team_vc_inflow_flag
+            and (
+                core_pillar_count >= 2
+                or unlock_pct >= FUSION_G2_UNLOCK_SUPPLY_MIN
+                or inflow_to_vol >= min_ratio
+            )
+        )
+
+        if m5_rot_short_signal and m10_unlock_short_signal:
+            action = "EXIT_AND_M5_M10_ROT_SHORT"
+        elif m5_rot_short_signal:
+            action = "EXIT_AND_M5_ROT_SHORT"
+        elif m10_unlock_short_signal:
+            action = "EXIT_AND_M10_UNLOCK_SHORT"
+        elif high_conviction_exit_trigger:
+            action = "HIGH_CONVICTION_EXIT_TRIGGER"
+        elif long_veto:
+            action = "LONG_VETO_WATCH"
+        else:
+            action = "CLEAN_PASS"
+
+        if core_pillar_count >= 3:
+            conviction_tier = "EXTREME_MULTI_PILLAR"
+        elif core_pillar_count == 2:
+            conviction_tier = "HIGH_CONFLUENCE"
+        elif len(triggered_pillars) >= 1:
+            conviction_tier = "SINGLE_PILLAR_EXIT_ONLY"
+        else:
+            conviction_tier = "CLEAN"
+
+    payload: Dict[str, Any] = {
+        "symbol": sym,
+        "mint": mint,
+        "decision_ts_ms": int(dec_ts),
+        "perp_listed": bool(rec.perp_listed),
+        "cluster_share_pct_dec": _w29_dec_str(cluster_pct, 4),
+        "deployer_prior_launches_30d": int(prior_launches),
+        "supply_handoff_pct_dec": _w29_dec_str(handoff_pct, 4),
+        "supply_handoff_elapsed_s_dec": None if handoff_elapsed is None else _w29_dec_str(handoff_elapsed, 2),
+        "team_vc_cex_inflow_usd_dec": _w29_dec_str(inflow_usd, 2),
+        "inflow_to_daily_vol_ratio_dec": _w29_dec_str(inflow_to_vol, 6),
+        "pillars": {
+            "bubblemap_cluster_over_30pct": bool(cluster_over_30),
+            "memeshield_deployer_factory": bool(deployer_factory_flag),
+            "memeshield_supply_handoff_120s": bool(supply_handoff_120s_flag),
+            "g2_team_vc_cex_inflow": bool(g2_team_vc_inflow_flag),
+            "g2_defi_cold_roof": bool(g2_cold_roof_flag),
+            "authority_veto": bool(authority_veto),
+        },
+        "triggered_pillars": triggered_pillars,
+        "core_pillars_triggered": int(core_pillar_count),
+        "fusion_risk_score_dec": _w29_dec_str(fusion_score, 2),
+        "fusion_risk_score": float(fusion_score),
+        "long_veto": long_veto,
+        "high_conviction_exit_trigger": high_conviction_exit_trigger,
+        "m5_rot_short_signal": m5_rot_short_signal,
+        "m10_unlock_short_signal": m10_unlock_short_signal,
+        "conviction_tier": conviction_tier,
+        "action": action,
+        "execution_mode": EXECUTION_MODE,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+    }
+    payload["fusion_sha256_16"] = hashlib.sha256(dumps_strict_json(payload).encode("utf-8")).hexdigest()[:16]
+    return payload
