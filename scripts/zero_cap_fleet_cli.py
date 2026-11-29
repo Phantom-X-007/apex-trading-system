@@ -1,8 +1,6 @@
 """Read-only operator entry point for the zero-capital fleet."""
 
 import argparse
-import hashlib
-import json
 import shlex
 import sys
 import time
@@ -17,53 +15,13 @@ from apex.fsutil import write_durable
 from apex.zero_cap_fleet_ops import (
     CHAIN_SPECS,
     EXECUTION_MODE,
+    audit_launch_lock,
     build_fleet_preflight_snapshot,
     canonical_json,
     default_bot_specs,
     probe_rpc_endpoints,
     read_fleet_json,
 )
-
-# Pin the owner-sealed manifest so audit never follows a path injected into it.
-_LOCK_PATH = Path("mev_bot/launch_lock.json")
-_LOCK_SHA256 = "490dcd47ff7a603a0a1958030e6d41775de1ebce4dc11a772863f50c56cf19b4"
-_ARTIFACT_PATH = Path("mev_bot/artifacts/ApexAtomicFlashExecutor.json")
-
-
-def _sealed_bytes(root, relative, *, limit=16 * 1024 * 1024):
-    path = root / relative
-    if path.resolve() != path or not path.is_file():
-        raise ValueError("Sealed path is missing or aliased")
-    with path.open("rb") as handle:
-        content = handle.read(limit + 1)
-    if len(content) > limit:
-        raise ValueError("Oversized sealed file")
-    return content.replace(b"\r\n", b"\n")
-
-
-def audit_launch_lock(root):
-    state = {"status": "INVALID", "checked_files": 0, "artifact": "UNCHECKED"}
-    try:
-        raw = _sealed_bytes(root, _LOCK_PATH, limit=8192)
-        if hashlib.sha256(raw).hexdigest() != _LOCK_SHA256:
-            return state | {"code": "UNRECOGNIZED_LAUNCH_SEAL"}
-        manifest = json.loads(raw)
-        for path, expected in sorted(manifest["files"].items()):
-            if hashlib.sha256(_sealed_bytes(root, path)).hexdigest() != expected:
-                return state | {"code": "SEALED_FILE_HASH_MISMATCH", "file": path}
-            state["checked_files"] += 1
-        artifact_path = root / _ARTIFACT_PATH
-        if artifact_path.exists() or artifact_path.is_symlink():
-            artifact = read_fleet_json(artifact_path)
-            bytecode = artifact["bytecode"]
-            if hashlib.sha256(bytecode.encode()).hexdigest() != manifest["expectedBytecodeSha256"]:
-                return state | {"code": "ARTIFACT_HASH_MISMATCH", "artifact": "INVALID"}
-            state["artifact"] = "VERIFIED"
-        else:
-            state["artifact"] = "MISSING"
-        return state | {"status": "VERIFIED"}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        return state | {"code": "LAUNCH_KIT_UNREADABLE"}
 
 
 def _sample_snapshot():
