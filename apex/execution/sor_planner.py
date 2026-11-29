@@ -32,7 +32,17 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
-from apex.institutional_exec_fusion import FusionControls, controls_for_market
+from apex.institutional_exec_fusion import (
+    FusionControls,
+    ORDER_TYPE_ADAPTIVE_TWAP,
+    ORDER_TYPE_ALO_POST_ONLY,
+    ORDER_TYPE_CROSS_INTERNAL,
+    ORDER_TYPE_DEFER_TOXIC,
+    ORDER_TYPE_IOC_REDUCE_ONLY,
+    VenueExecutionProfile,
+    controls_for_market,
+    score_venue_routing,
+)
 from apex.tca_microstructure import L2Book
 
 if TYPE_CHECKING:
@@ -618,8 +628,9 @@ def plan_algo_schedule(
 class FusionSchedule:
     """An :class:`AlgoSchedule` with the microstructure-fusion decision that shaped it.
 
-    ``planned_target_qty + deferred_qty == original_target_qty`` exactly. The
-    schedule's own ``unfilled_qty`` is measured against ``planned_target_qty``.
+    Exact conservation:
+    ``internal_crossed_qty + planned_target_qty + deferred_qty == original_target_qty``.
+    The schedule's own ``unfilled_qty`` is measured against ``planned_target_qty``.
     """
 
     schedule: AlgoSchedule
@@ -636,6 +647,12 @@ class FusionSchedule:
     reasons: tuple[str, ...]
     controls_sha256: str
     three_plane_isolated: bool = True
+    optimal_order_type: str = ORDER_TYPE_ADAPTIVE_TWAP
+    internal_crossed_qty: Decimal = _ZERO
+    participation_cap_pct: Decimal = _PERCENT
+    cascade_victim_side: bool = False
+    tca_shortfall_bp: Decimal | None = None
+    venue_routing_scores: tuple[tuple[str, Decimal], ...] = ()
 
 
 def plan_with_microstructure_fusion(
@@ -644,71 +661,188 @@ def plan_with_microstructure_fusion(
     volume_profile_weights: Sequence[Decimal] | None = None, volume_profile_ts_ms: int | None = None,
     risk_aversion: Decimal = _ONE, max_book_age_ms: int = _DEFAULT_BOOK_AGE_MS,
     allow_emergency_sweep: bool = False,
+    internal_cross_qty: Decimal = _ZERO,
+    tca_shortfall_bp: Decimal | None = None,
+    venue_profiles: Sequence[VenueExecutionProfile | Mapping] | None = None,
 ) -> FusionSchedule:
-    """Plan an order's child schedule under the microstructure-fusion controls.
+    """Plan an order's child schedule under institutional microstructure-fusion controls.
 
-    * ``reduce_only`` parent: crosses immediately as ``SWEEP_IOC`` with the full
-      quantity. The controls are ignored; a risk reduction is never made
-      passive, shrunk, deferred or blocked. The same holds for a control
-      object that itself carries a ``reduce_only``/``halt``/``flatten``
-      override: the order is planned exactly as ``plan_algo_schedule`` would.
-    * Opening parent with ``force_alo_passive`` (toxic TCA markout below
-      -5 bp, negative gamma, or a nearby liquidation magnet): the algo becomes
-      ``POST_ONLY_MAKER`` (passive ALO). The planned quantity is the target
-      times ``clip_size_multiplier``; the exact remainder is reported as
-      ``deferred_qty``. When the clip is below 1 and no ``slice_count`` is
-      given, the slice count grows to ``ceil(5 / clip)`` (at most 1000) so
-      child slices shrink with the clip. A fixed VWAP profile keeps its count.
+    * ``reduce_only`` parent: crosses immediately as ``SWEEP_IOC`` (``IOC_REDUCE_ONLY``)
+      with the full quantity (optionally netting verified internal counter-flow first
+      when ``internal_cross_qty > 0`` and ``internal_cross_priority`` is True). A risk
+      reduction is never made passive, shrunk, POV-throttled, deferred or blocked.
+      The same holds for a control object carrying a ``reduce_only``/``halt``/``flatten``
+      override: the order is planned as ``plan_algo_schedule`` would.
+    * Internal-cross netting: for active opens with ``internal_cross_qty > 0`` and
+      ``internal_cross_priority=True``, ``min(target, internal_cross_qty)`` nets first
+      before clip/POV/slicing applies to the external residual.
+    * O2 cascade direction & TCA shortfall conditioning: buying into a downward
+      long-liq cascade or selling into an upward short-squeeze cascade (victim side),
+      or a TCA shortfall forecast exceeding ``order.max_slippage_bp``, enforces
+      passive ``POST_ONLY_MAKER`` (``ALO_POST_ONLY``) and tighter POV participation.
     * Opening parent with ``block_fresh_opens`` (O4 defence, stale telemetry):
-      nothing is planned and the whole target is deferred.
-
-    A corrupt ``fusion_ctrl`` becomes defensive controls (fresh opens stop),
-    never an exception on a reduction. ``venues`` are the ``VenueQuoteBook``
-    snapshots taken at ``now_ms``.
+      nothing is planned (``DEFER_TOXIC``) and the whole target is deferred.
+    * Optional ``venue_profiles`` scores venues with HL Cancel-Priority & HIP-3
+      Growth Mode awareness and excludes unhealthy/stale venues for openings only.
     """
     _settings(now_ms, max_book_age_ms, allow_emergency_sweep)
     if algo not in _ALGOS:
         raise ValueError("unsupported algo")
+    cross_avail = _decimal(internal_cross_qty, "internal_cross_qty", minimum=0)
+    explicit_shortfall = None if tca_shortfall_bp is None else _decimal(tca_shortfall_bp, "tca_shortfall_bp")
     options = {"max_book_age_ms": max_book_age_ms, "allow_emergency_sweep": allow_emergency_sweep}
     with localcontext(_EXACT):
         parent = _order(order, now_ms)
         ctrl = controls_for_market(fusion_ctrl, parent.symbol, now_ms)
         original = parent.target_qty
 
-        def plan(target: ParentOrder, name: str, count: int | None) -> AlgoSchedule:
+        active_venues: Sequence[VenueQuoteBook] = venues
+        v_scores: tuple[tuple[str, Decimal], ...] = ()
+        if venue_profiles is not None:
+            scored = score_venue_routing(
+                venue_profiles, ctrl, now_ms=now_ms, reduce_only=parent.reduce_only,
+            )
+            v_scores = tuple((row["venue"], row["score"]) for row in scored)
+            if not parent.reduce_only:
+                ineligible = {row["venue"] for row in scored if not row["eligible"]}
+                if ineligible:
+                    active_venues = [
+                        b for b in venues
+                        if not (isinstance(b, VenueQuoteBook) and b.venue.strip().lower() in ineligible)
+                    ]
+
+        def plan(target: ParentOrder, name: str, count: int | None, books: Sequence[VenueQuoteBook] = active_venues) -> AlgoSchedule:
             return plan_algo_schedule(
-                target, venues, now_ms, name, slice_count=count, volume_profile_weights=volume_profile_weights,
+                target, books, now_ms, name, slice_count=count, volume_profile_weights=volume_profile_weights,
                 volume_profile_ts_ms=volume_profile_ts_ms, risk_aversion=risk_aversion, **options)
 
-        def result(schedule, selected, passive, cross, planned, count, reasons):
-            applied_clip = _ratio(planned, original) if planned != original else _ONE
+        def result(
+            schedule, selected, passive, cross, planned, count, reasons, *,
+            order_type: str, crossed: Decimal = _ZERO, pov_cap: Decimal = _PERCENT,
+            victim: bool = False, shortfall: Decimal | None = None,
+        ):
+            net_base = original - crossed
+            if net_base == _ZERO:
+                applied_clip = _ONE
+            else:
+                applied_clip = _ratio(planned, net_base) if planned != net_base else _ONE
+            deferred = original - crossed - planned
             return FusionSchedule(
                 schedule, ctrl.regime, algo, selected, passive, cross, applied_clip, original,
-                planned, original - planned, count, tuple(reasons), ctrl.controls_sha256)
+                planned, deferred, count, tuple(reasons), ctrl.controls_sha256,
+                optimal_order_type=order_type,
+                internal_crossed_qty=crossed,
+                participation_cap_pct=pov_cap,
+                cascade_victim_side=victim,
+                tca_shortfall_bp=shortfall,
+                venue_routing_scores=v_scores,
+            )
 
         if parent.reduce_only:
+            if cross_avail > _ZERO and ctrl.internal_cross_priority:
+                crossed = min(original, cross_avail)
+                residual = original - crossed
+                if residual == _ZERO:
+                    empty = AlgoSchedule("SWEEP_IOC", (), _ZERO, False, ())
+                    return result(
+                        empty, "SWEEP_IOC", False, True, _ZERO, None,
+                        ("REDUCE_ONLY_INTERNAL_CROSS_FULL",),
+                        order_type=ORDER_TYPE_CROSS_INTERNAL, crossed=crossed, pov_cap=_PERCENT,
+                        shortfall=explicit_shortfall,
+                    )
+                schedule = plan_algo_schedule(replace(parent, target_qty=residual), venues, now_ms, "SWEEP_IOC", **options)
+                return result(
+                    schedule, "SWEEP_IOC", False, True, residual, None,
+                    ("REDUCE_ONLY_INTERNAL_CROSS_NETTED", "REDUCE_ONLY_CROSS_IMMEDIATELY"),
+                    order_type=ORDER_TYPE_IOC_REDUCE_ONLY, crossed=crossed, pov_cap=_PERCENT,
+                    shortfall=explicit_shortfall,
+                )
             schedule = plan_algo_schedule(parent, venues, now_ms, "SWEEP_IOC", **options)
-            return result(schedule, "SWEEP_IOC", False, True, original, None, ("REDUCE_ONLY_CROSS_IMMEDIATELY",))
+            return result(
+                schedule, "SWEEP_IOC", False, True, original, None,
+                ("REDUCE_ONLY_CROSS_IMMEDIATELY",),
+                order_type=ORDER_TYPE_IOC_REDUCE_ONLY, pov_cap=_PERCENT,
+                shortfall=explicit_shortfall,
+            )
         if ctrl.risk_reduction_override:
-            return result(plan(parent, algo, slice_count), algo, False, False, original, slice_count,
-                          ("RISK_REDUCTION_OVERRIDE_UNCHANGED",))
-        planned = original * ctrl.clip_size_multiplier
+            return result(
+                plan(parent, algo, slice_count, venues), algo, False, False, original, slice_count,
+                ("RISK_REDUCTION_OVERRIDE_UNCHANGED",),
+                order_type=ORDER_TYPE_IOC_REDUCE_ONLY, pov_cap=_PERCENT,
+                shortfall=explicit_shortfall,
+            )
+
+        if ctrl.block_fresh_opens:
+            blocked = AlgoSchedule(algo, (), original, False, (Rejection("fusion_block_fresh_opens"),))
+            return result(
+                blocked, algo, False, False, _ZERO, None, ("FUSION_BLOCK_FRESH_OPENS", *ctrl.reasons),
+                order_type=ORDER_TYPE_DEFER_TOXIC, pov_cap=_ZERO, shortfall=explicit_shortfall,
+            )
+
+        crossed = min(original, cross_avail) if (cross_avail > _ZERO and ctrl.internal_cross_priority) else _ZERO
+        net_target = original - crossed
+        if net_target == _ZERO:
+            empty = AlgoSchedule(algo, (), _ZERO, False, ())
+            return result(
+                empty, algo, False, False, _ZERO, None, (*ctrl.reasons, "FUSION_INTERNAL_CROSS_FULL"),
+                order_type=ORDER_TYPE_CROSS_INTERNAL, crossed=crossed, pov_cap=ctrl.participation_cap_pct,
+                shortfall=explicit_shortfall,
+            )
+
+        planned = net_target * ctrl.clip_size_multiplier
         if len(planned.as_tuple().digits) > 38:
             planned = planned.quantize(_ONE.scaleb(planned.adjusted() - 37), rounding=ROUND_DOWN)
-        if ctrl.block_fresh_opens or not planned or planned.adjusted() < -38:
-            blocked = AlgoSchedule(algo, (), original, False, (Rejection("fusion_block_fresh_opens"),))
-            return result(blocked, algo, False, False, _ZERO, None, ("FUSION_BLOCK_FRESH_OPENS", *ctrl.reasons))
-        selected = "POST_ONLY_MAKER" if ctrl.force_alo_passive else algo
+        if not planned or planned.adjusted() < -38:
+            blocked = AlgoSchedule(algo, (), net_target, False, (Rejection("fusion_block_fresh_opens"),))
+            return result(
+                blocked, algo, False, False, _ZERO, None, ("FUSION_BLOCK_FRESH_OPENS", *ctrl.reasons),
+                order_type=ORDER_TYPE_DEFER_TOXIC, crossed=crossed, pov_cap=_ZERO, shortfall=explicit_shortfall,
+            )
+
+        victim = (
+            (ctrl.magnet_direction == "DOWN" and parent.side == "buy")
+            or (ctrl.magnet_direction == "UP" and parent.side == "sell")
+        )
+        eff_shortfall = explicit_shortfall if explicit_shortfall is not None else ctrl.tca_shortfall_forecast_bp
+        shortfall_passive = eff_shortfall is not None and eff_shortfall > parent.max_slippage_bp
+        use_passive = ctrl.force_alo_passive or victim or shortfall_passive
+        selected = "POST_ONLY_MAKER" if use_passive else algo
+
+        eff_pov = min(parent.max_pov_pct, ctrl.participation_cap_pct)
+        if victim and eff_pov > _ZERO:
+            eff_pov = min(eff_pov, max(Decimal("0.5"), _ratio(ctrl.participation_cap_pct, Decimal(2))))
+        if len(eff_pov.as_tuple().digits) > 38:
+            eff_pov = eff_pov.quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+
         count = slice_count
         reasons = list(ctrl.reasons)
-        if ctrl.force_alo_passive:
+        if crossed > _ZERO:
+            reasons.append("FUSION_INTERNAL_CROSS_NETTED")
+        if victim:
+            reasons.append("O2_CASCADE_VICTIM_SIDE_DEFENSIVE")
+        if shortfall_passive:
+            reasons.append("TCA_SHORTFALL_EXCEEDS_SLIPPAGE_BUDGET")
+        if use_passive:
             reasons.append("FUSION_PASSIVE_ALO")
-        if planned != original:
+        if planned != net_target:
             reasons.append("FUSION_CLIP_REDUCED")
             if count is None and selected not in ("VWAP", "SWEEP_IOC"):
                 count = min(1000, int((Decimal(5) / ctrl.clip_size_multiplier).to_integral_value(ROUND_CEILING)))
-        return result(plan(replace(parent, target_qty=planned), selected, count), selected,
-                      ctrl.force_alo_passive, False, planned, count, reasons)
+
+        if crossed > _ZERO and crossed * Decimal(4) >= original:
+            order_type = ORDER_TYPE_CROSS_INTERNAL
+        elif use_passive:
+            order_type = ORDER_TYPE_ALO_POST_ONLY
+        else:
+            order_type = ORDER_TYPE_ADAPTIVE_TWAP
+
+        conditioned_parent = replace(parent, target_qty=planned, max_pov_pct=eff_pov)
+        return result(
+            plan(conditioned_parent, selected, count), selected,
+            use_passive, False, planned, count, reasons,
+            order_type=order_type, crossed=crossed, pov_cap=eff_pov,
+            victim=victim, shortfall=eff_shortfall,
+        )
 
 
 def _json_ready(value):

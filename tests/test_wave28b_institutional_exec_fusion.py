@@ -1110,3 +1110,324 @@ def test_sor_quantities_are_exact_decimals_with_no_float_drift():
     assert result.planned_target_qty == D("3.3333") * D("0.333333")
     assert result.planned_target_qty + result.deferred_qty == D("3.3333")
     assert result.slice_count == 16                                                       # ceil(5 / 0.333333)
+
+
+# ---------------------------------------------------------------------------
+# Unified execution directives: order types, POV caps, TCA shortfall,
+# internal crossing netting, venue routing scores (HL cancel-priority & HIP-3),
+# viewer URL redaction, and prove_exec_fusion_causality
+# ---------------------------------------------------------------------------
+
+
+def test_unified_directive_all_five_order_types_and_participation_caps():
+    calm = ctl(base_spread_bps=D("4"))
+    assert calm.optimal_order_type == fx.ORDER_TYPE_ADAPTIVE_TWAP
+    assert calm.participation_cap_pct == D("10")
+    assert calm.optimal_spread_bps == D("4")
+
+    neg = ctl(gex("-5"), base_spread_bps=D("4"))
+    assert neg.optimal_order_type == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert neg.participation_cap_pct == D("6")
+    assert neg.optimal_spread_bps == D("6")                                               # 4 * 1.5
+
+    magnet = ctl(l=liq("0.0075"))
+    assert magnet.optimal_order_type == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert magnet.participation_cap_pct == D("4")
+
+    toxic = ctl(markout=D("-8"))
+    assert toxic.optimal_order_type == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert toxic.participation_cap_pct == D("2.5")
+
+    cross = ctl(internal_cross_available_qty=D("5"), order_qty=D("10"))
+    assert cross.optimal_order_type == fx.ORDER_TYPE_CROSS_INTERNAL
+    assert cross.internal_cross_ratio == D("0.5")
+
+    o4 = ctl(vetoed=["BTC"], internal_cross_available_qty=D("10"), order_qty=D("10"))
+    assert o4.optimal_order_type == fx.ORDER_TYPE_DEFER_TOXIC
+    assert o4.participation_cap_pct == D("0")
+    assert o4.internal_cross_ratio == D("0")                                              # untrusted mark never crosses
+
+    stale = ctl(g=None)
+    assert stale.optimal_order_type == fx.ORDER_TYPE_DEFER_TOXIC
+    assert stale.participation_cap_pct == D("0")
+
+    for flag in ("reduce_only", "halt", "flatten"):
+        red = ctl(vetoed=["BTC"], **{flag: True})
+        assert red.optimal_order_type == fx.ORDER_TYPE_IOC_REDUCE_ONLY
+        assert red.participation_cap_pct == D("100")
+
+    seen = {
+        calm.optimal_order_type, neg.optimal_order_type, cross.optimal_order_type,
+        o4.optimal_order_type, ctl(vetoed=["BTC"], reduce_only=True).optimal_order_type,
+    }
+    assert seen == set(fx.ORDER_TYPES)
+    assert fx.build_execution_directive is fx.compute_microstructure_regime
+
+
+def test_o2_cascade_heat_and_tca_shortfall_forecast_and_internal_netting():
+    # O2 cascade heat triggers magnet regime even without explicit dense-cluster distance.
+    hot = ctl(l=liq(cascade_heat_score=D("82.5"), cascade_direction="DOWN"))
+    assert hot.regime == fx.LIQ_MAGNET_PROXIMITY
+    assert hot.magnet_direction == "DOWN" and hot.inventory_skew_bps == D("-5")
+    assert hot.optimal_order_type == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert hot.participation_cap_pct == D("4")
+    assert "O2_CASCADE_HEAT_ELEVATED" in hot.reasons
+
+    # Exact-Decimal TCA implementation-shortfall forecast.
+    fc_plain = fx.forecast_tca_implementation_shortfall_bp(
+        D("250000"), adv_usd=D("10000000"), daily_vol_bp=D("300"),
+        half_spread_bp=D("2"), tca_markout_bp=D("-8"), hl_cancel_priority=False,
+    )
+    fc_hl = fx.forecast_tca_implementation_shortfall_bp(
+        D("250000"), adv_usd=D("10000000"), daily_vol_bp=D("300"),
+        half_spread_bp=D("2"), tca_markout_bp=D("-8"), hl_cancel_priority=True,
+    )
+    fc_cross = fx.forecast_tca_implementation_shortfall_bp(
+        D("250000"), adv_usd=D("10000000"), daily_vol_bp=D("300"),
+        half_spread_bp=D("2"), tca_markout_bp=D("-8"), internal_cross_ratio=D("0.5"),
+    )
+    assert fc_plain[fx.ORDER_TYPE_CROSS_INTERNAL] == D("0")
+    assert fc_hl[fx.ORDER_TYPE_ALO_POST_ONLY] < fc_plain[fx.ORDER_TYPE_ALO_POST_ONLY]     # cancel priority cuts adverse drag
+    assert fc_cross[fx.ORDER_TYPE_ADAPTIVE_TWAP] < fc_plain[fx.ORDER_TYPE_ADAPTIVE_TWAP]  # internal cross cuts external IS
+
+    # High TCA shortfall forecast triggers passive ALO and tightens POV cap.
+    high_is = ctl(tca_shortfall_bp=D("22"))
+    assert high_is.regime == fx.TOXIC_FLOW_ADVERSE_SELECTION
+    assert high_is.optimal_order_type == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert high_is.participation_cap_pct == D("2.5")
+    assert high_is.tca_shortfall_forecast_bp == D("22")
+    assert "TCA_SHORTFALL_ELEVATED" in high_is.reasons
+
+    # Cross-book internal netting helper conserves exact quantities.
+    net = fx.compute_internal_cross_netting(D("7.5"), D("2.5"))
+    assert net["crossed_qty"] == D("2.5") and net["net_external_side"] == "buy"
+    assert net["net_external_qty"] == D("5") and net["internal_cross_ratio"] == D("0.5")
+    assert net["order_type"] == fx.ORDER_TYPE_CROSS_INTERNAL
+    blocked_net = fx.compute_internal_cross_netting(D("7.5"), D("2.5"), internal_cross_priority=False)
+    assert blocked_net["crossed_qty"] == D("0") and blocked_net["order_type"] == fx.ORDER_TYPE_ADAPTIVE_TWAP
+
+
+def test_venue_routing_score_hl_cancel_priority_and_hip3_growth_mode():
+    hl_alo = fx.VenueExecutionProfile(
+        "hyperliquid", fx.HL_PERP_TAKER_BP, fx.HL_PERP_MAKER_BP,
+        quoted_half_spread_bp=D("1"), depth_usd=D("500000"), latency_ms=40,
+        hl_cancel_priority=True, ts_ms=NOW,
+    )
+    cex_no_cp = fx.VenueExecutionProfile(
+        "binance", fx.HL_PERP_TAKER_BP, fx.HL_PERP_MAKER_BP,
+        quoted_half_spread_bp=D("1"), depth_usd=D("500000"), latency_ms=40,
+        hl_cancel_priority=False, ts_ms=NOW,
+    )
+    toxic = ctl(markout=D("-9"))
+    scored = fx.score_venue_routing([cex_no_cp, hl_alo], toxic, now_ms=NOW, order_notional_usd=D("100000"))
+    assert scored[0]["venue"] == "hyperliquid" and scored[0]["score"] > scored[1]["score"]
+    assert "HL_CANCEL_PRIORITY_ALO_PROTECTED" in scored[0]["reasons"]
+    assert "NO_CANCEL_PRIORITY_SNIPE_RISK" in scored[1]["reasons"]
+
+    # HIP-3 growth mode ON (0.9/0.3 bp) strongly beats HIP-3 growth mode OFF (9.0/3.0 bp, 10x jump).
+    hip3_growth = fx.VenueExecutionProfile(
+        "hl_xyz_growth", fx.HIP3_GROWTH_TAKER_BP, fx.HIP3_GROWTH_MAKER_BP,
+        hl_cancel_priority=True, is_hip3=True, hip3_growth_mode=True, ts_ms=NOW,
+    )
+    hip3_std = fx.VenueExecutionProfile(
+        "hl_xyz_standard", fx.HIP3_STANDARD_TAKER_BP, fx.HIP3_STANDARD_MAKER_BP,
+        hl_cancel_priority=True, is_hip3=True, hip3_growth_mode=False, ts_ms=NOW,
+    )
+    hip3_scored = fx.score_venue_routing([hip3_std, hip3_growth], ctl(), now_ms=NOW)
+    assert hip3_scored[0]["venue"] == "hl_xyz_growth"
+    assert hip3_scored[0]["score"] - hip3_scored[1]["score"] >= D("30")
+    assert "HIP3_GROWTH_MODE_ACTIVE" in hip3_scored[0]["reasons"]
+    assert "HIP3_GROWTH_MODE_OFF_10X_FEE" in hip3_scored[1]["reasons"]
+
+    # Unhealthy/stale venues fail closed for opens, NEVER block reduce_only.
+    degraded = fx.VenueExecutionProfile(
+        "degraded_hl", fx.HL_PERP_TAKER_BP, fx.HL_PERP_MAKER_BP, health="degraded", ts_ms=NOW - 120_000,
+    )
+    open_scores = fx.score_venue_routing([degraded], ctl(), now_ms=NOW, reduce_only=False)
+    assert open_scores[0]["eligible"] is False and open_scores[0]["score"] == D("0")
+    red_scores = fx.score_venue_routing([degraded], ctl(vetoed=["BTC"]), now_ms=NOW, reduce_only=True)
+    assert red_scores[0]["eligible"] is True and "REDUCE_ONLY_ALLOWS_DEGRADED" in red_scores[0]["reasons"]
+
+    # Integrated directive embeds venue routing scores and round-trips cleanly.
+    directive = ctl(markout=D("-9"), venue_profiles=[cex_no_cp, hl_alo], order_notional_usd=D("100000"))
+    assert directive.venue_routing_score == scored[0]["score"]
+    assert directive.venue_routing_scores[0][0] == "hyperliquid"
+    row = json.loads(json.dumps(directive.to_row()))
+    assert fx.FusionControls.from_mapping(row) == directive
+
+
+@pytest.mark.parametrize("bad_kwargs", [
+    {"tca_shortfall_bp": D("NaN")},
+    {"tca_shortfall_bp": D("Infinity")},
+    {"tca_shortfall_bp": True},
+    {"tca_shortfall_bp": 12.5},
+    {"cascade_heat_score": D("NaN")},
+    {"cascade_heat_score": True},
+    {"cascade_heat_score": D("101")},
+    {"internal_cross_available_qty": D("5")},                                             # missing order_qty
+    {"internal_cross_available_qty": D("-1"), "order_qty": D("5")},
+    {"internal_cross_available_qty": True, "order_qty": D("5")},
+    {"base_spread_bps": D("NaN")},
+    {"base_spread_bps": True},
+    {"venue_profiles": "not-a-sequence"},
+    {"venue_profiles": [{"venue": "hl", "taker_fee_bp": True, "maker_fee_bp": D("1")}]},
+])
+def test_new_microstructure_inputs_fail_closed_on_bad_values(bad_kwargs):
+    c = ctl(**bad_kwargs)
+    assert_defensive(c)
+    assert c.optimal_order_type == fx.ORDER_TYPE_DEFER_TOXIC
+    assert c.participation_cap_pct == D("0")
+
+
+def test_viewer_safe_snapshot_redacts_urls_wallets_and_proves_exec_fusion_causality():
+    url = "https://private.internal.example/rpc?key=abc"
+    ws_url = "wss://stream.internal.example/ws"
+    frames = [
+        market_frame(
+            symbol="BTC", net="-5", base_spread_bps=D("4"), tca_shortfall_bp=D("18"),
+            internal_cross_available_qty=D("2"), order_qty=D("10"),
+        ),
+        market_frame(
+            symbol="ETH", net="20", internal_cross_available_qty=D("6"), order_qty=D("10"),
+        ),
+        market_frame(symbol="SOL", vetoed=["SOL"], reduce_only=True),
+    ]
+    snap = fx.build_institutional_exec_fusion_snapshot(
+        frames, now_ms=NOW, metadata={"rpc": url, "ws": ws_url, "wallet": ADDRESS},
+    )
+    text = json.dumps(snap)
+    assert url not in text and ws_url not in text and ADDRESS not in text
+    assert "<redacted-url>" in text and "<masked-address>" in text
+    assert snap["summary"]["order_type_counts"][fx.ORDER_TYPE_ALO_POST_ONLY] == 1
+    assert snap["summary"]["order_type_counts"][fx.ORDER_TYPE_CROSS_INTERNAL] == 1
+    assert snap["summary"]["order_type_counts"][fx.ORDER_TYPE_IOC_REDUCE_ONLY] == 1
+    assert fx.verify_institutional_exec_fusion_snapshot(snap) is True
+
+    # Tampered raw URL or forbidden key fails verification immediately.
+    raw_url_tamper = dict(snap, metadata={"rpc": url})
+    assert fx.verify_institutional_exec_fusion_snapshot(raw_url_tamper) is False
+    secret_tamper = dict(snap, api_secret="leaked")
+    assert fx.verify_institutional_exec_fusion_snapshot(secret_tamper) is False
+
+    # prove_exec_fusion_causality passes prefix_sha256 proof with extended directive fields.
+    causal_frames = [
+        market_frame(
+            net=str(i - 3), long=None if i % 2 else "0.006", markout=D(i - 6),
+            tca_shortfall_bp=D(i * 3), internal_cross_available_qty=D(i), order_qty=D(10),
+            base_spread_bps=D("3"), cascade_heat_score=D(50 + i * 5), now=NOW + 1000 * i,
+        ) | {"now_ms": NOW + 1000 * i}
+        for i in range(8)
+    ]
+    proof = fx.prove_exec_fusion_causality(causal_frames, seed=42)
+    assert proof["passed"] is True
+    assert set(proof["prefix_sha256"]) == set(range(1, len(causal_frames)))
+
+
+def test_portfolio_router_attaches_order_directives_and_preserves_reduction_immunity():
+    intents = [
+        intent("a", qty="5"),
+        intent("b", "cross_venue_arb", "sell", "2"),
+        intent("r", "hedge_fund_core", "sell", "3", symbol="ETH", reduce_only=True),
+    ]
+    result = fused(intents, {"BTC": ctl(gex("-5"))})
+    assert result.internal_crossed_notional_usd == D("200")
+    by_sym = {d.symbol: d for d in result.order_directives}
+    assert by_sym["BTC"].optimal_order_type == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert by_sym["BTC"].urgency == "PASSIVE_DEFENSIVE"
+    assert by_sym["BTC"].participation_cap_pct == D("6")
+    assert by_sym["ETH"].reduce_only is True
+    assert by_sym["ETH"].optimal_order_type == fx.ORDER_TYPE_IOC_REDUCE_ONLY
+    assert by_sym["ETH"].urgency == "IMMEDIATE"
+    assert by_sym["ETH"].participation_cap_pct == D("100")
+
+
+def test_mm_hook_hl_cancel_priority_and_hip3_growth_mode_fee_floor():
+    base = mm_ladder(0)
+    toxic = ctl(markout=D("-9"))                                                          # spread_multiplier = 2.0
+    no_cp = mm.apply_microstructure_fusion_to_quotes(base, toxic, tick_size=TICK, hl_cancel_priority=False)
+    with_cp = mm.apply_microstructure_fusion_to_quotes(base, toxic, tick_size=TICK, hl_cancel_priority=True)
+    # Cancel-priority moderates hazard widening (1.85 vs 2.0) while remaining strictly wider than base.
+    assert with_cp["fusion"]["effective_spread_multiplier"] == D("1.85")
+    assert with_cp["fusion"]["hl_cancel_priority"] is True
+    assert with_cp["fusion"]["optimal_order_type"] == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert base["bids"][0]["price"] > with_cp["bids"][0]["price"] >= no_cp["bids"][0]["price"]
+    assert base["asks"][0]["price"] < with_cp["asks"][0]["price"] <= no_cp["asks"][0]["price"]
+
+    # Cancel-priority NEVER bypasses O4 block_fresh_opens.
+    o4_cp = mm.apply_microstructure_fusion_to_quotes(base, ctl(vetoed=["BTC"]), tick_size=TICK, hl_cancel_priority=True)
+    assert o4_cp["bids"] == [] and o4_cp["asks"] == []
+
+    # HIP-3 growth mode OFF adds 2.7 bp fee cushion to risk-increasing side, NEVER touches reducing side.
+    long_book = mm_ladder(2)
+    hip3_off = mm.apply_microstructure_fusion_to_quotes(long_book, ctl(), tick_size=TICK, hip3_growth_mode=False)
+    assert hip3_off["fusion"]["applied"] is True and hip3_off["fusion"]["hip3_growth_mode"] is False
+    assert hip3_off["bids"][0]["price"] < long_book["bids"][0]["price"]                   # risk-increasing bids widen
+    assert hip3_off["asks"] == long_book["asks"]                                          # reducing asks untouched
+
+    # Non-bool flags fail closed.
+    with pytest.raises(ValueError):
+        mm.apply_microstructure_fusion_to_quotes(base, ctl(), hl_cancel_priority=1)
+    with pytest.raises(ValueError):
+        mm.apply_microstructure_fusion_to_quotes(base, ctl(), hip3_growth_mode="yes")
+
+
+def test_sor_hook_internal_cross_o2_cascade_direction_tca_shortfall_and_venue_scoring():
+    # 1. Partial and full internal-cross netting conserve exact quantity.
+    partial = plan(parent(), ctl(gex("-5")), internal_cross_qty=D("4"))
+    assert partial.internal_crossed_qty == D("4")
+    assert partial.planned_target_qty == D("4.5")                                         # (10 - 4) * 0.75
+    assert partial.deferred_qty == D("1.5")
+    assert partial.internal_crossed_qty + partial.planned_target_qty + partial.deferred_qty == D("10")
+    assert partial.optimal_order_type == fx.ORDER_TYPE_CROSS_INTERNAL
+    assert "FUSION_INTERNAL_CROSS_NETTED" in partial.reasons
+
+    full = plan(parent(), ctl(), internal_cross_qty=D("12"))
+    assert full.internal_crossed_qty == D("10") and full.planned_target_qty == D("0") and full.deferred_qty == D("0")
+    assert full.optimal_order_type == fx.ORDER_TYPE_CROSS_INTERNAL and full.schedule.unfilled_qty == D("0")
+
+    # 2. O2 cascade direction victim side (buying into downward long-liq cascade) tightens POV cap.
+    adv_book = venue_book(adv_usd=D("10000000"))
+    down_mag = ctl(l=liq("0.005"))                                                        # direction=DOWN, pov=4%
+    buy_victim = sor.plan_with_microstructure_fusion(
+        replace(parent(), side="buy", target_qty=D("50"), horizon_s=3600, max_pov_pct=D("10")),
+        [adv_book], down_mag, SOR_NOW,
+    )
+    sell_with = sor.plan_with_microstructure_fusion(
+        replace(parent(), side="sell", target_qty=D("50"), horizon_s=3600, max_pov_pct=D("10")),
+        [adv_book], down_mag, SOR_NOW,
+    )
+    assert buy_victim.cascade_victim_side is True and sell_with.cascade_victim_side is False
+    assert buy_victim.participation_cap_pct == D("2") and sell_with.participation_cap_pct == D("4")
+    assert "O2_CASCADE_VICTIM_SIDE_DEFENSIVE" in buy_victim.reasons
+
+    # 3. TCA shortfall exceeding slippage budget switches SWEEP_IOC to passive POST_ONLY_MAKER.
+    high_is = plan(replace(parent(), max_slippage_bp=D("10")), ctl(), algo="SWEEP_IOC", tca_shortfall_bp=D("25"))
+    assert high_is.selected_algo == "POST_ONLY_MAKER" and high_is.optimal_order_type == fx.ORDER_TYPE_ALO_POST_ONLY
+    assert "TCA_SHORTFALL_EXCEEDS_SLIPPAGE_BUDGET" in high_is.reasons
+
+    # Reduce-only STILL crosses immediately even under high TCA shortfall & O2 cascade & degraded venue!
+    degraded_profile = fx.VenueExecutionProfile(
+        "hyperliquid", fx.HL_PERP_TAKER_BP, fx.HL_PERP_MAKER_BP, health="degraded", ts_ms=SOR_NOW,
+    )
+    red = sor.plan_with_microstructure_fusion(
+        replace(parent(), reduce_only=True, max_slippage_bp=D("500")), [venue_book()], down_mag, SOR_NOW,
+        tca_shortfall_bp=D("90"), venue_profiles=[degraded_profile],
+    )
+    assert red.selected_algo == "SWEEP_IOC" and red.optimal_order_type == fx.ORDER_TYPE_IOC_REDUCE_ONLY
+    assert red.participation_cap_pct == D("100") and red.schedule.unfilled_qty == D("0")
+
+    # Opening order excludes degraded venue via venue_profiles while scoring HL cancel-priority highest.
+    hl_book = venue_book("hyperliquid")
+    bad_book = venue_book("bad_cex")
+    profiles = [
+        fx.VenueExecutionProfile("hyperliquid", fx.HL_PERP_TAKER_BP, fx.HL_PERP_MAKER_BP,
+                                 hl_cancel_priority=True, ts_ms=SOR_NOW),
+        fx.VenueExecutionProfile("bad_cex", D("5"), D("2"), health="degraded", ts_ms=SOR_NOW),
+    ]
+    routed = sor.plan_with_microstructure_fusion(
+        replace(parent(), max_venue_share_pct=D("100")), [hl_book, bad_book], ctl(markout=D("-9")), SOR_NOW,
+        venue_profiles=profiles,
+    )
+    assert routed.venue_routing_scores[0][0] == "hyperliquid"
+    assert routed.venue_routing_scores[1] == ("bad_cex", D("0"))
+    assert all(r.venue == "hyperliquid" for s in routed.schedule.slices for r in s.routes)

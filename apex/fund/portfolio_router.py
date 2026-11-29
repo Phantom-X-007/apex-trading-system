@@ -12,6 +12,10 @@ from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, Inexact
 
 from apex.institutional_exec_fusion import (
     FusionControls,
+    ORDER_TYPE_ADAPTIVE_TWAP,
+    ORDER_TYPE_ALO_POST_ONLY,
+    ORDER_TYPE_CROSS_INTERNAL,
+    ORDER_TYPE_IOC_REDUCE_ONLY,
     ThreePlaneIsolationError as _FusionIsolationError,
     controls_for_market,
     scan_three_plane,
@@ -532,6 +536,22 @@ class FusionSuppression:
 
 
 @dataclass(frozen=True)
+class RoutedOrderDirective:
+    """Institutional execution directive attached to each external routed ticket."""
+
+    route_id: str
+    venue: str
+    symbol: str
+    side: str
+    reduce_only: bool
+    optimal_order_type: str
+    urgency: str
+    participation_cap_pct: Decimal
+    clip_size_multiplier: Decimal
+    regime: str
+
+
+@dataclass(frozen=True)
 class FusionPortfolioPlan:
     """A sealed :class:`PortfolioPlan` plus the exact quantity the overlay withheld.
 
@@ -543,6 +563,8 @@ class FusionPortfolioPlan:
     controls: tuple[tuple[str, str, str], ...]
     three_plane_isolated: bool
     fusion_sha256: str
+    order_directives: tuple[RoutedOrderDirective, ...] = ()
+    internal_crossed_notional_usd: Decimal = _ZERO
 
 
 def _verify_fusion_conservation(
@@ -707,7 +729,36 @@ def route_with_microstructure_fusion(
     suppressions.sort(key=lambda item: (item.intent_id, item.reason))
     _verify_fusion_conservation(base, sealed, suppressions)
 
+    directives: list[RoutedOrderDirective] = []
+    for order in sealed.external_orders:
+        if order.reduce_only:
+            directives.append(RoutedOrderDirective(
+                order.route_id, order.venue, order.symbol, order.side, True,
+                ORDER_TYPE_IOC_REDUCE_ONLY, "IMMEDIATE", Decimal("100"), _ONE,
+                "RISK_REDUCTION_IMMUNE",
+            ))
+        else:
+            ctrl = controls(order.symbol)
+            ext_order_type = ctrl.optimal_order_type
+            if ext_order_type == ORDER_TYPE_CROSS_INTERNAL:
+                ext_order_type = ORDER_TYPE_ALO_POST_ONLY if ctrl.force_alo_passive else ORDER_TYPE_ADAPTIVE_TWAP
+            urgency = "PASSIVE_DEFENSIVE" if ctrl.force_alo_passive else "NORMAL"
+            directives.append(RoutedOrderDirective(
+                order.route_id, order.venue, order.symbol, order.side, False,
+                ext_order_type, urgency, ctrl.participation_cap_pct, ctrl.clip_size_multiplier,
+                ctrl.regime,
+            ))
+    crossed_notional = _total(fill.notional_usd for fill in sealed.internal_fills)
+
     summary = tuple(sorted({(ctrl.symbol, ctrl.regime, ctrl.controls_sha256) for ctrl in cache.values()}))
-    digest = _hash({"plan": sealed.plan_sha256, "controls": summary,
-                    "suppressions": [asdict(item) for item in suppressions]})
-    return FusionPortfolioPlan(sealed, tuple(suppressions), summary, True, digest)
+    digest = _hash({
+        "plan": sealed.plan_sha256, "controls": summary,
+        "suppressions": [asdict(item) for item in suppressions],
+        "order_directives": [asdict(item) for item in directives],
+        "internal_crossed_notional_usd": crossed_notional,
+    })
+    return FusionPortfolioPlan(
+        sealed, tuple(suppressions), summary, True, digest,
+        order_directives=tuple(directives),
+        internal_crossed_notional_usd=crossed_notional,
+    )
