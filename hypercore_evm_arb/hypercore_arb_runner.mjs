@@ -1,0 +1,717 @@
+/**
+ * APEX Wave 20-B — Unified Coalesced HyperCore <-> HyperEVM Precompile & Cross-Pool Arb Dry-Run Runner.
+ *
+ * Strictly disarmed dry-run CLI / daemon (Pure Lane A):
+ *   - Enforces HYPERCORE_ARB_LIVE_ARMED=0 before ANY network or disk I/O (any other value exits 2).
+ *   - Coalesced non-overlapping scan loop (--once, --poll-ms <ms>, --sample, --state-dir <dir>).
+ *   - Strict 5-method read-only RPC allowlist + chainId === 999 verification + multi-endpoint failover.
+ *   - HALT kill switch at state/paper/hypercore_evm_arb/HALT (fail-closed -> exit 3 under --once).
+ *   - Persisted rolling breaker (breaker_state.json -> trips & writes HALT).
+ *   - Atomic keeper_status.json / keeper_status.sample.json + size-rotated events.jsonl.
+ *
+ * ZERO EXTERNAL RUNTIME DEPENDENCIES: Node 20+/22 ESM built-ins only.
+ */
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  BROADCAST_CAPABLE,
+  DEFAULT_STATE_DIR,
+  FN_AGGREGATE3,
+  HYPEREVM_CHAIN_ID,
+  MULTICALL3_ADDRESS,
+  SCHEMA_VERSION,
+  SafetyError,
+  USD_MICRO,
+  WAD,
+  abiEncode,
+  appendEvent,
+  assertDisarmed,
+  assertReadOnlyMethod,
+  atomicWriteFileSync,
+  checkHalt,
+  createCircuitBreaker,
+  createCoalescedRunner,
+  errText,
+  getGasPriceWei,
+  getHead,
+  loadEnvFile,
+  makeFailoverRpc,
+  parseDecimalToScaled,
+  readJsonFile,
+  redactUrl,
+  reqAddress,
+  reqInt,
+  safeJson,
+  sleep,
+  splitList,
+  toQuantity,
+} from "./rpc_safety.mjs";
+import {
+  FN_GET_RESERVES,
+  FN_GLOBAL_STATE,
+  FN_SLOT0,
+  FN_WOOFI_QUERY_SWAP,
+  PRECOMPILE_ADDRESSES,
+  readCoreAndPoolsSnapshot,
+  wadPriceToSqrtPriceX96,
+  wadToPerpRawPx,
+  wadToSpotRawPx,
+} from "./precompile_reader.mjs";
+import {
+  DEFAULT_CORE_ASSETS,
+  DEFAULT_HYPEREVM_POOLS,
+  DEFAULT_SCAN_CONFIG,
+  scanDislocations,
+} from "./dislocation_scanner.mjs";
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_POLL_MS = 1_000;
+const REALERT_EVERY_CYCLES = 20;
+
+export const HELP = `APEX Wave 20-B HyperCore <-> HyperEVM Precompile Read & Cross-Pool Lag Arb Radar (DRY RUN ONLY)
+
+Usage:
+  node hypercore_arb_runner.mjs [--once] [--poll-ms <ms>] [--sample] [--state-dir <path>]
+
+Options:
+  --once             Run a single scan cycle and exit (0=ok, 1=error, 2=refused, 3=halted/tripped)
+  --poll-ms <ms>     Polling interval in continuous dry-run loop (default: ${DEFAULT_POLL_MS})
+  --sample           Offline chain-999 Multicall3 sample mode (0 network I/O, writes keeper_status.sample.json)
+  --state-dir <dir>  Override state directory (default: state/paper/hypercore_evm_arb)
+  -h, --help         Show this help text
+
+Safety invariants:
+  - HYPERCORE_ARB_LIVE_ARMED=0 strictly enforced (any other value exits 2 before network I/O)
+  - BROADCAST_CAPABLE=${BROADCAST_CAPABLE} (read-only 5-method RPC allowlist; chainId === 999)
+  - Kill switch: create HALT inside the state directory to halt fail-closed`;
+
+export function parseArgs(argv = []) {
+  let once = false;
+  let pollMs = DEFAULT_POLL_MS;
+  let offlineSample = false;
+  let stateDir = null;
+  let help = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--once") once = true;
+    else if (a === "--sample") {
+      offlineSample = true;
+      once = true;
+    } else if (a === "--help" || a === "-h") help = true;
+    else if (a === "--poll-ms") {
+      const next = argv[++i];
+      if (next === undefined || !/^\d+$/.test(next)) {
+        throw new SafetyError("BAD_ARGS", "--poll-ms requires a positive integer");
+      }
+      pollMs = reqInt("pollMs", Number(next), { min: 200, max: 3_600_000 });
+    } else if (a === "--state-dir") {
+      const next = argv[++i];
+      if (!next) throw new SafetyError("BAD_ARGS", "--state-dir requires a path");
+      stateDir = path.resolve(next);
+    } else {
+      throw new SafetyError("BAD_ARGS", `unknown argument: ${a}`);
+    }
+  }
+  return { once, pollMs, offlineSample, stateDir, help };
+}
+
+function parseIntEnv(name, val, def, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (val === undefined || val === null || val === "") return def;
+  const s = String(val).trim();
+  if (!/^\d+$/.test(s)) throw new SafetyError("BAD_CONFIG", `${name} must be a non-negative integer`);
+  return reqInt(name, Number(s), { min, max });
+}
+
+function parseBigEnv(name, val, def, { min = 0n, max = 10_000n } = {}) {
+  if (val === undefined || val === null || val === "") return def;
+  const s = String(val).trim();
+  if (!/^\d+$/.test(s)) throw new SafetyError("BAD_CONFIG", `${name} must be a non-negative integer`);
+  const b = BigInt(s);
+  if (b < min || b > max) throw new SafetyError("BAD_CONFIG", `${name} out of range [${min}, ${max}]`);
+  return b;
+}
+
+function loadOptionalPoolsConfig(filePath) {
+  if (!filePath) return null;
+  const resolved = path.resolve(filePath);
+  const raw = readJsonFile(resolved);
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new SafetyError("BAD_CONFIG", "HYPERCORE_ARB_POOLS_FILE must be a non-empty JSON array");
+  }
+  return raw.map((p, idx) => ({
+    ...p,
+    poolId: String(p.poolId || `pool_${idx}`),
+    address: reqAddress(`pools[${idx}].address`, p.address),
+    feeBp: BigInt(p.feeBp ?? 5),
+    flashNotionalUsdMicro: p.flashNotionalUsdMicro != null ? BigInt(p.flashNotionalUsdMicro) : DEFAULT_SCAN_CONFIG.defaultFlashNotionalUsdMicro,
+    probeAmount: p.probeAmount != null ? BigInt(p.probeAmount) : undefined,
+  }));
+}
+
+export function buildConfig(env = process.env, args = {}) {
+  const stateDir = args.stateDir
+    ? path.resolve(args.stateDir)
+    : env.HYPERCORE_ARB_STATE_DIR
+      ? path.resolve(env.HYPERCORE_ARB_STATE_DIR)
+      : DEFAULT_STATE_DIR;
+
+  const rpcUrls = splitList(env.HYPERCORE_ARB_RPC_URLS);
+  const precompileAddresses = {
+    markPx: env.HYPERCORE_ARB_PRECOMPILE_MARK_PX
+      ? reqAddress("HYPERCORE_ARB_PRECOMPILE_MARK_PX", env.HYPERCORE_ARB_PRECOMPILE_MARK_PX)
+      : PRECOMPILE_ADDRESSES.markPx,
+    oraclePx: env.HYPERCORE_ARB_PRECOMPILE_ORACLE_PX
+      ? reqAddress("HYPERCORE_ARB_PRECOMPILE_ORACLE_PX", env.HYPERCORE_ARB_PRECOMPILE_ORACLE_PX)
+      : PRECOMPILE_ADDRESSES.oraclePx,
+    spotPx: env.HYPERCORE_ARB_PRECOMPILE_SPOT_PX
+      ? reqAddress("HYPERCORE_ARB_PRECOMPILE_SPOT_PX", env.HYPERCORE_ARB_PRECOMPILE_SPOT_PX)
+      : PRECOMPILE_ADDRESSES.spotPx,
+    bbo: env.HYPERCORE_ARB_PRECOMPILE_BBO
+      ? reqAddress("HYPERCORE_ARB_PRECOMPILE_BBO", env.HYPERCORE_ARB_PRECOMPILE_BBO)
+      : PRECOMPILE_ADDRESSES.bbo,
+  };
+
+  const scanCfg = {
+    ...DEFAULT_SCAN_CONFIG,
+    defaultFlashNotionalUsdMicro: env.HYPERCORE_ARB_FLASH_NOTIONAL_USD
+      ? parseDecimalToScaled("HYPERCORE_ARB_FLASH_NOTIONAL_USD", env.HYPERCORE_ARB_FLASH_NOTIONAL_USD, 6)
+      : DEFAULT_SCAN_CONFIG.defaultFlashNotionalUsdMicro,
+    minNetEdgeBp: parseBigEnv("HYPERCORE_ARB_MIN_NET_EDGE_BP", env.HYPERCORE_ARB_MIN_NET_EDGE_BP, DEFAULT_SCAN_CONFIG.minNetEdgeBp, {
+      min: 0n,
+      max: 5_000n,
+    }),
+    minNetProfitUsdMicro: env.HYPERCORE_ARB_MIN_NET_PROFIT_USD
+      ? parseDecimalToScaled("HYPERCORE_ARB_MIN_NET_PROFIT_USD", env.HYPERCORE_ARB_MIN_NET_PROFIT_USD, 6)
+      : DEFAULT_SCAN_CONFIG.minNetProfitUsdMicro,
+    maxLeaderDivergenceBp: parseBigEnv(
+      "HYPERCORE_ARB_MAX_LEADER_DIV_BP",
+      env.HYPERCORE_ARB_MAX_LEADER_DIV_BP,
+      DEFAULT_SCAN_CONFIG.maxLeaderDivergenceBp,
+      { min: 0n, max: 1_000n },
+    ),
+    maxTelemetryAgeMs: parseIntEnv(
+      "HYPERCORE_ARB_MAX_TELEMETRY_AGE_MS",
+      env.HYPERCORE_ARB_MAX_TELEMETRY_AGE_MS,
+      DEFAULT_SCAN_CONFIG.maxTelemetryAgeMs,
+      { min: 1_000, max: 600_000 },
+    ),
+    basisAlertThresholdBp: parseBigEnv(
+      "HYPERCORE_ARB_BASIS_ALERT_BP",
+      env.HYPERCORE_ARB_BASIS_ALERT_BP,
+      DEFAULT_SCAN_CONFIG.basisAlertThresholdBp,
+      { min: 1n, max: 5_000n },
+    ),
+    markOracleAlertBp: parseBigEnv(
+      "HYPERCORE_ARB_MARK_ORACLE_ALERT_BP",
+      env.HYPERCORE_ARB_MARK_ORACLE_ALERT_BP,
+      DEFAULT_SCAN_CONFIG.markOracleAlertBp,
+      { min: 1n, max: 5_000n },
+    ),
+    oiSqueezeAlertBp: parseBigEnv(
+      "HYPERCORE_ARB_OI_SQUEEZE_BP",
+      env.HYPERCORE_ARB_OI_SQUEEZE_BP,
+      DEFAULT_SCAN_CONFIG.oiSqueezeAlertBp,
+      { min: 1n, max: 5_000n },
+    ),
+  };
+
+  const breaker = {
+    maxRevertGasUsdMicro: env.HYPERCORE_ARB_MAX_REVERT_GAS_USD
+      ? parseDecimalToScaled("HYPERCORE_ARB_MAX_REVERT_GAS_USD", env.HYPERCORE_ARB_MAX_REVERT_GAS_USD, 6)
+      : 25n * USD_MICRO,
+    revertWindowMs: parseIntEnv("HYPERCORE_ARB_REVERT_WINDOW_S", env.HYPERCORE_ARB_REVERT_WINDOW_S, 3600, { min: 60, max: 604_800 }) * 1000,
+    maxConsecutiveReverts: parseIntEnv("HYPERCORE_ARB_MAX_CONSECUTIVE_REVERTS", env.HYPERCORE_ARB_MAX_CONSECUTIVE_REVERTS, 3, {
+      min: 1,
+      max: 100,
+    }),
+  };
+
+  const customPools = loadOptionalPoolsConfig(env.HYPERCORE_ARB_POOLS_FILE);
+  return {
+    stateDir,
+    rpcUrls,
+    multicallAddress: env.HYPERCORE_ARB_MULTICALL3_ADDRESS
+      ? reqAddress("HYPERCORE_ARB_MULTICALL3_ADDRESS", env.HYPERCORE_ARB_MULTICALL3_ADDRESS)
+      : MULTICALL3_ADDRESS,
+    precompileAddresses,
+    assets: DEFAULT_CORE_ASSETS,
+    pools: customPools ?? DEFAULT_HYPEREVM_POOLS,
+    scanCfg,
+    breaker,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Offline Chain-999 Sample Multicall3 RPC (Zero Network I/O, Full Real Precompile + DEX ABI Round-Trip)
+// ---------------------------------------------------------------------------------------------------------------
+const SAMPLE_CORE_FIXTURES = Object.freeze({
+  // Perp idx -> { szDecimals, markWad, oracleWad }
+  perps: {
+    159: { szDecimals: 2, markWad: 25_6785n * 10n ** 14n, oracleWad: 25_5000n * 10n ** 14n }, // HYPE +70 bp OI_SQUEEZE!
+    0: { szDecimals: 5, markWad: 95_2100n * 10n ** 17n, oracleWad: 95_2000n * 10n ** 17n },   // BTC +1 bp NORMAL
+    1: { szDecimals: 4, markWad: 3_19300n * 10n ** 16n, oracleWad: 3_20000n * 10n ** 16n },   // ETH -21 bp MODERATE_STRESS
+  },
+  // Spot idx -> { baseSzDecimals, spotWad }
+  spots: {
+    107: { baseSzDecimals: 2, spotWad: 25_5000n * 10n ** 14n },    // HYPE/USDC
+    142: { baseSzDecimals: 5, spotWad: 95_2000n * 10n ** 17n },    // UBTC/USDC
+    151: { baseSzDecimals: 4, spotWad: 3_20000n * 10n ** 16n },    // UETH/USDC
+    0: { baseSzDecimals: 0, spotWad: 1852n * 10n ** 14n },         // PURR/USDC ($0.1852)
+  },
+  // BBO assetIdx -> { marketKind, szDecimals, bidWad, askWad }
+  bbos: {
+    10_107: { marketKind: "spot", szDecimals: 2, bidWad: 25_4900n * 10n ** 14n, askWad: 25_5100n * 10n ** 14n },
+    10_142: { marketKind: "spot", szDecimals: 5, bidWad: 95_1800n * 10n ** 17n, askWad: 95_2200n * 10n ** 17n },
+    10_151: { marketKind: "spot", szDecimals: 4, bidWad: 3_19900n * 10n ** 16n, askWad: 3_20100n * 10n ** 16n },
+    10_000: { marketKind: "spot", szDecimals: 0, bidWad: 1850n * 10n ** 14n, askWad: 1854n * 10n ** 14n },
+  },
+});
+
+const SAMPLE_POOL_PRICES_WAD = Object.freeze({
+  prjx_WHYPE_USDC_5bp: 25_5020n * 10n ** 14n,       // repriced to Core mid ($25.502) -> LEADER
+  hyperswap_WHYPE_USDC_5bp: 25_3700n * 10n ** 14n,  // lags Core ($25.370) -> LAGGARD (~52 bp vs PRJX / WOOFi!)
+  kittenswap_WHYPE_USDC_alg: 25_4950n * 10n ** 14n, // near Core ($25.495), dynamic 12 bp
+  woofi_WHYPE_USDC_pmm: 25_5050n * 10n ** 14n,      // repriced to Core ($25.505) -> LEADER
+  prjx_UBTC_USDC_5bp: 94_9500n * 10n ** 17n,        // lags Core ($94,950) -> LAGGARD
+  woofi_UBTC_USDC_pmm: 95_2050n * 10n ** 17n,       // repriced to Core ($95,205) -> LEADER (~26 bp vs PRJX!)
+  hyperswap_UETH_USDC_5bp: 3_20050n * 10n ** 16n,   // near Core ($3,200.50)
+  laminar_UETH_USDC_v2: 3_20400n * 10n ** 16n,      // narrow spread (~10 bp < 30 bp fees -> MONITOR)
+  prjx_HYPE_USDT0_5bp: 25_5000n * 10n ** 14n,       // at Core
+  hyperswap_HYPE_USDT0_5bp: 25_5050n * 10n ** 14n,  // ~1 bp spread -> MONITOR
+  prjx_kHYPE_WHYPE_1bp: 1_0289n * 10n ** 14n,       // at NAV (1.0289) -> LEADER
+  kittenswap_kHYPE_WHYPE_alg: 1_0265n * 10n ** 14n, // lags NAV (1.0265) -> LAGGARD (~23 bp vs PRJX!)
+  hyperswap_PURR_USDC_30bp: 1830n * 10n ** 14n,     // $0.1830 (-109 bp to Core bid -> Track 2 EXTREME basis!)
+  laminar_PURR_USDC_v2: 1835n * 10n ** 14n,         // $0.1835 (-81 bp to Core bid -> Track 2 EXTREME basis!)
+});
+
+function encodeSamplePoolReturn(pool, priceWad) {
+  if (pool.poolKind === "v3") {
+    const sqrtP = wadPriceToSqrtPriceX96(priceWad, pool);
+    return abiEncode(["uint160", "int24", "uint16", "uint16", "uint16", "uint8", "bool"], [sqrtP, 0n, 0n, 1n, 1n, 0n, true]);
+  }
+  if (pool.poolKind === "algebra") {
+    const sqrtP = wadPriceToSqrtPriceX96(priceWad, pool);
+    const dynamicFeePpm = pool.feeBp * 100n;
+    return abiEncode(["uint160", "int24", "uint16", "uint8", "uint16", "bool"], [sqrtP, 0n, dynamicFeePpm, 0n, 0n, true]);
+  }
+  if (pool.poolKind === "v2") {
+    // Choose clean integer reserves with baseReserve = 1000 * 10^baseDecimals (fits uint112)
+    const baseReserve = 1_000n * 10n ** BigInt(pool.baseDecimals);
+    const quoteReserve = (baseReserve * priceWad * 10n ** BigInt(pool.quoteDecimals)) / (WAD * 10n ** BigInt(pool.baseDecimals));
+    const [r0, r1] = pool.baseIsToken0 ? [baseReserve, quoteReserve] : [quoteReserve, baseReserve];
+    return abiEncode(["uint112", "uint112", "uint32"], [r0, r1, 1_764_220_000n]);
+  }
+  if (pool.poolKind === "woofi") {
+    const probe = pool.probeAmount ?? 10n ** BigInt(pool.baseDecimals);
+    const toAmount = (probe * priceWad * 10n ** BigInt(pool.quoteDecimals)) / (WAD * 10n ** BigInt(pool.baseDecimals));
+    return abiEncode(["uint256"], [toAmount]);
+  }
+  return "0x";
+}
+
+/**
+ * Create a strictly read-only, zero-network-I/O HyperEVM chain-999 sample RPC answering Multicall3 `aggregate3`
+ * with exact ABI-encoded HyperCore precompile responses and HyperEVM DEX pool payloads.
+ */
+export function createSampleRpc({
+  nowMs = Date.now(),
+  blockNumber = 52_400_123n,
+  gasPriceWei = 100_000_000n, // 0.1 gwei
+  pools = DEFAULT_HYPEREVM_POOLS,
+  precompileAddresses = PRECOMPILE_ADDRESSES,
+} = {}) {
+  const poolByKey = new Map();
+  for (const p of pools) {
+    const key =
+      p.poolKind === "woofi"
+        ? `${p.address.toLowerCase()}:${p.baseToken.toLowerCase()}:${p.quoteToken.toLowerCase()}`
+        : p.address.toLowerCase();
+    poolByKey.set(key, p);
+  }
+  const markAddr = precompileAddresses.markPx.toLowerCase();
+  const oracleAddr = precompileAddresses.oraclePx.toLowerCase();
+  const spotAddr = precompileAddresses.spotPx.toLowerCase();
+  const bboAddr = precompileAddresses.bbo.toLowerCase();
+
+  function dispatchSubcall(target, callData) {
+    const t = target.toLowerCase();
+    if (t === markAddr) {
+      const idx = Number(BigInt(callData));
+      const f = SAMPLE_CORE_FIXTURES.perps[idx];
+      if (!f) return [false, "0x"];
+      return [true, abiEncode(["uint64"], [wadToPerpRawPx(f.markWad, f.szDecimals)])];
+    }
+    if (t === oracleAddr) {
+      const idx = Number(BigInt(callData));
+      const f = SAMPLE_CORE_FIXTURES.perps[idx];
+      if (!f) return [false, "0x"];
+      return [true, abiEncode(["uint64"], [wadToPerpRawPx(f.oracleWad, f.szDecimals)])];
+    }
+    if (t === spotAddr) {
+      const idx = Number(BigInt(callData));
+      const f = SAMPLE_CORE_FIXTURES.spots[idx];
+      if (!f) return [false, "0x"];
+      return [true, abiEncode(["uint64"], [wadToSpotRawPx(f.spotWad, f.baseSzDecimals)])];
+    }
+    if (t === bboAddr) {
+      const idx = Number(BigInt(callData));
+      const f = SAMPLE_CORE_FIXTURES.bbos[idx];
+      if (!f) return [false, "0x"];
+      const bidRaw = f.marketKind === "spot" ? wadToSpotRawPx(f.bidWad, f.szDecimals) : wadToPerpRawPx(f.bidWad, f.szDecimals);
+      const askRaw = f.marketKind === "spot" ? wadToSpotRawPx(f.askWad, f.szDecimals) : wadToPerpRawPx(f.askWad, f.szDecimals);
+      return [true, abiEncode(["uint64", "uint64"], [bidRaw, askRaw])];
+    }
+
+    // HyperEVM DEX pool calls
+    if (callData.startsWith(FN_WOOFI_QUERY_SWAP.selector)) {
+      const fromTok = `0x${callData.slice(10 + 24, 10 + 64)}`.toLowerCase();
+      const toTok = `0x${callData.slice(10 + 64 + 24, 10 + 128)}`.toLowerCase();
+      const pool = poolByKey.get(`${t}:${fromTok}:${toTok}`);
+      if (!pool) return [false, "0x"];
+      const px = SAMPLE_POOL_PRICES_WAD[pool.poolId];
+      return px ? [true, encodeSamplePoolReturn(pool, px)] : [false, "0x"];
+    }
+    if (callData.startsWith(FN_SLOT0.selector) || callData.startsWith(FN_GLOBAL_STATE.selector) || callData.startsWith(FN_GET_RESERVES.selector)) {
+      const pool = poolByKey.get(t);
+      if (!pool) return [false, "0x"];
+      const px = SAMPLE_POOL_PRICES_WAD[pool.poolId];
+      return px ? [true, encodeSamplePoolReturn(pool, px)] : [false, "0x"];
+    }
+    return [false, "0x"];
+  }
+
+  async function call(method, params = []) {
+    assertReadOnlyMethod(method);
+    if (method === "eth_chainId") return toQuantity(HYPEREVM_CHAIN_ID);
+    if (method === "eth_blockNumber") return toQuantity(blockNumber);
+    if (method === "eth_gasPrice") return toQuantity(gasPriceWei);
+    if (method === "eth_getBlockByNumber") {
+      return {
+        number: toQuantity(blockNumber),
+        timestamp: toQuantity(BigInt(Math.floor(nowMs / 1000))),
+        baseFeePerGas: toQuantity(gasPriceWei),
+      };
+    }
+    if (method === "eth_call") {
+      const tx = params[0] ?? {};
+      if (tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase() && tx.data?.startsWith(FN_AGGREGATE3.selector)) {
+        const [subcalls] = abiDecodeAggregate3Input(tx.data);
+        const rows = subcalls.map(([target, _allowFailure, data]) => dispatchSubcall(target, data));
+        return abiEncode([{ array: { tuple: ["bool", "bytes"] } }], [rows]);
+      }
+      const [ok, out] = dispatchSubcall(tx.to ?? "", tx.data ?? "0x");
+      if (!ok) throw new SafetyError("SAMPLE_CALL_REVERTED", "sample eth_call reverted");
+      return out;
+    }
+    throw new SafetyError("RPC_METHOD_FORBIDDEN", `unsupported method ${method}`);
+  }
+
+  return { call, endpoints: ["offline://sample-hyperevm-999"], activeEndpoint: "offline://sample-hyperevm-999", failures: [0] };
+}
+
+function abiDecodeAggregate3Input(calldataHex) {
+  // Strip 4-byte selector and decode `(address,bool,bytes)[]`
+  const body = `0x${calldataHex.slice(10)}`;
+  // Lightweight direct decode matching our own FN_AGGREGATE3 encoder layout
+  const hex = body.slice(2).toLowerCase();
+  const word = (offBytes) => BigInt(`0x${hex.slice(offBytes * 2, offBytes * 2 + 64)}`);
+  const arrOff = Number(word(0));
+  const len = Number(word(arrOff));
+  const elemBase = arrOff + 32;
+  const rows = [];
+  for (let i = 0; i < len; i++) {
+    const tOff = elemBase + Number(word(elemBase + i * 32));
+    const addr = `0x${word(tOff).toString(16).padStart(40, "0")}`;
+    const allow = word(tOff + 32) === 1n;
+    const dataOff = tOff + Number(word(tOff + 64));
+    const dataLen = Number(word(dataOff));
+    const dataStart = (dataOff + 32) * 2;
+    const dataHex = `0x${hex.slice(dataStart, dataStart + dataLen * 2)}`;
+    rows.push([addr, allow, dataHex]);
+  }
+  return [rows];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Single Scan Cycle & Atomic Persistence
+// ---------------------------------------------------------------------------------------------------------------
+export async function runCycle({ cfg, now, cycle, sample, breaker, rpc, lastAlerts, say }) {
+  const nowMs = now();
+  const statusFile = path.join(cfg.stateDir, sample ? "keeper_status.sample.json" : "keeper_status.json");
+  const eventsFile = path.join(cfg.stateDir, "events.jsonl");
+
+  const base = {
+    schema: SCHEMA_VERSION,
+    ts: nowMs,
+    cycle,
+    mode: sample ? "OFFLINE_SAMPLE" : "DRY_RUN_READ_ONLY",
+    chainId: HYPEREVM_CHAIN_ID,
+    liveArmed: false,
+    broadcastCapable: BROADCAST_CAPABLE,
+    activeEndpoint: rpc?.activeEndpoint ?? null,
+    endpoints: rpc?.endpoints ?? [],
+  };
+
+  // Fail-closed HALT file & circuit breaker check BEFORE any RPC reads
+  const halt = checkHalt(cfg.stateDir);
+  const brk = breaker.status();
+  if (halt.halted || brk.tripped) {
+    const haltReason = halt.halted ? halt.reason : brk.reason;
+    const doc = {
+      ...base,
+      halted: true,
+      haltReason,
+      breaker: brk,
+      scanner: null,
+      alerts: 0,
+    };
+    atomicWriteFileSync(statusFile, safeJson(doc));
+    appendEvent(eventsFile, { ts: nowMs, type: "HALTED", cycle, reason: haltReason, breaker: brk });
+    say(`HALTED (fail-closed): ${haltReason}`);
+    return doc;
+  }
+
+  if (!rpc) {
+    throw new SafetyError("RPC_NO_ENDPOINTS", "configure HYPERCORE_ARB_RPC_URLS or pass --sample");
+  }
+
+  const head = await getHead(rpc);
+  const gasPriceWei = head.baseFeePerGas && head.baseFeePerGas > 0n ? head.baseFeePerGas : await getGasPriceWei(rpc);
+  const snapshot = await readCoreAndPoolsSnapshot(rpc, {
+    assets: cfg.assets,
+    pools: cfg.pools,
+    precompileAddresses: cfg.precompileAddresses,
+    multicallAddress: cfg.multicallAddress,
+  });
+
+  const scan = scanDislocations({
+    snapshot,
+    assetSpecs: cfg.assets,
+    blockNumber: head.number,
+    blockTimestampMs: head.timestampMs,
+    nowMs: BigInt(nowMs),
+    gasPriceWei,
+    cfg: cfg.scanCfg,
+  });
+
+  let alerts = 0;
+
+  // Emit deduplicated Track 1 cross-pool lead-lag arb alerts
+  for (const opp of scan.track1.actionable) {
+    const prev = lastAlerts.get(opp.opportunityId);
+    if (prev !== undefined && cycle - prev < REALERT_EVERY_CYCLES) continue;
+    lastAlerts.set(opp.opportunityId, cycle);
+    alerts++;
+    appendEvent(eventsFile, {
+      ts: nowMs,
+      type: opp.leadLagConfirmed ? "TRACK1_IMMEDIATE_LEAD_LAG_ARB" : "TRACK1_CROSS_POOL_ARB",
+      cycle,
+      blockNumber: head.number,
+      opportunityId: opp.opportunityId,
+      pair: opp.pair,
+      priority: opp.priority,
+      leadLagConfirmed: opp.leadLagConfirmed,
+      lagDirection: opp.lagDirection,
+      buyPool: opp.buyPool.poolId,
+      sellPool: opp.sellPool.poolId,
+      spreadBp: opp.spreadBp,
+      netEdgeBp: opp.netEdgeBp,
+      netProfitUsd: opp.netProfitUsd,
+      dryRunOnly: true,
+    });
+    say(
+      `TRACK1 ${opp.priority} ${opp.opportunityId} spread=${opp.spreadBp}bp net=${opp.netEdgeBp}bp ($${opp.netProfitUsd}) dry-run only`,
+    );
+  }
+
+  // Emit Track 2 basis dislocation alerts
+  for (const basis of scan.track2.basisAlerts) {
+    const prev = lastAlerts.get(basis.alertId);
+    if (prev !== undefined && cycle - prev < REALERT_EVERY_CYCLES) continue;
+    lastAlerts.set(basis.alertId, cycle);
+    alerts++;
+    appendEvent(eventsFile, {
+      ts: nowMs,
+      type: "TRACK2_BASIS_DISLOCATION",
+      cycle,
+      blockNumber: head.number,
+      alertId: basis.alertId,
+      pair: basis.pair,
+      poolId: basis.poolId,
+      side: basis.side,
+      severity: basis.severity,
+      actionableBasisBp: basis.actionableBasisBp,
+      signedBasisBp: basis.signedBasisBp,
+      nonAtomicReadOnly: true,
+    });
+    say(
+      `TRACK2 BASIS_${basis.severity} ${basis.pair} ${basis.poolId} ${basis.side} basis=${basis.actionableBasisBp}bp (read-only)`,
+    );
+  }
+
+  // Emit Track 2 funding-stress / OI-squeeze alerts
+  for (const fund of scan.track2.fundingAlerts) {
+    const prev = lastAlerts.get(fund.alertId);
+    if (prev !== undefined && cycle - prev < REALERT_EVERY_CYCLES) continue;
+    lastAlerts.set(fund.alertId, cycle);
+    alerts++;
+    appendEvent(eventsFile, {
+      ts: nowMs,
+      type: "TRACK2_FUNDING_OI_SQUEEZE",
+      cycle,
+      blockNumber: head.number,
+      alertId: fund.alertId,
+      pair: fund.pair,
+      regime: fund.regime,
+      direction: fund.direction,
+      markOraclePremiumBp: fund.markOraclePremiumBp,
+      perpSpotBasisBp: fund.perpSpotBasisBp,
+      impliedFunding1hBp: fund.impliedFunding1hBp,
+      nonAtomicReadOnly: true,
+    });
+    say(
+      `TRACK2 ${fund.regime} ${fund.pair} mark-oracle=${fund.markOraclePremiumBp}bp dir=${fund.direction} (read-only)`,
+    );
+  }
+
+  breaker.recordSuccess();
+
+  const doc = {
+    ...base,
+    halted: false,
+    haltReason: null,
+    breaker: breaker.status(),
+    blockNumber: head.number,
+    blockTimestampS: head.timestampS,
+    gasPriceWei,
+    multicallSubcalls: snapshot.totalSubcalls,
+    scanner: {
+      name: scan.scanner,
+      status: scan.status,
+      error: scan.error,
+      gasCostUsd: scan.gasCostUsd,
+      summary: scan.summary,
+      track1Actionable: scan.track1.actionable,
+      track2BasisAlerts: scan.track2.basisAlerts,
+      track2FundingAlerts: scan.track2.fundingAlerts,
+      rejectedAssets: scan.rejectedAssets,
+      rejectedPools: scan.rejectedPools,
+    },
+    alerts,
+  };
+
+  atomicWriteFileSync(statusFile, safeJson(doc));
+  say(
+    `cycle ${cycle} block=${head.number} status=${scan.status} subcalls=${snapshot.totalSubcalls} track1_actionable=${scan.summary.track1Actionable} immediate_lag=${scan.summary.track1ImmediateLeadLag} basis_alerts=${scan.summary.track2BasisAlerts} funding_alerts=${scan.summary.track2FundingAlerts}`,
+  );
+  return doc;
+}
+
+/**
+ * CLI entry point. Exit codes:
+ *   0 = OK
+ *   1 = internal runtime error
+ *   2 = refused (HYPERCORE_ARB_LIVE_ARMED !== "0", invalid config, bad CLI args, wrong chainId)
+ *   3 = HALT file present or circuit breaker tripped (under --once / --sample)
+ */
+export async function main(argv = process.argv.slice(2), deps = {}) {
+  const env = deps.env ?? process.env;
+  const now = deps.now ?? (() => Date.now());
+  const stdout = deps.stdout ?? process.stdout;
+  const say = (line) => stdout.write(`${redactUrl(`[hypercore-arb] ${line}`)}\n`);
+
+  try {
+    if (deps.loadDotenv !== false && env === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), env);
+    // CRITICAL: refuse any non-"0" HYPERCORE_ARB_LIVE_ARMED BEFORE any network or disk I/O
+    assertDisarmed(env);
+    const args = parseArgs(argv);
+    if (args.help) {
+      stdout.write(`${HELP}\n`);
+      return 0;
+    }
+    const cfg = buildConfig(env, args);
+    const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now });
+
+    let rpc;
+    if (args.offlineSample) {
+      rpc = createSampleRpc({ nowMs: now(), pools: cfg.pools, precompileAddresses: cfg.precompileAddresses });
+    } else if (deps.rpc) {
+      rpc = deps.rpc;
+    } else if (cfg.rpcUrls.length > 0) {
+      rpc = makeFailoverRpc(cfg.rpcUrls, {
+        expectChainId: HYPEREVM_CHAIN_ID,
+        fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+        onSwitch: (a, b) => say(`rpc failover ${a} -> ${b}`),
+      });
+    } else {
+      throw new SafetyError("RPC_NO_ENDPOINTS", "HYPERCORE_ARB_RPC_URLS is empty (or use --sample for offline mode)");
+    }
+
+    say(
+      `DRY RUN ONLY, HYPERCORE_ARB_LIVE_ARMED=0, chainId=${HYPEREVM_CHAIN_ID}, broadcast_capable=${BROADCAST_CAPABLE}, state=${path.relative(process.cwd(), cfg.stateDir) || "."}${args.offlineSample ? ", offline sample" : ""}`,
+    );
+
+    const lastAlerts = new Map();
+    let cycle = 0;
+    let last = null;
+    let cycleErr = null;
+
+    const runner = createCoalescedRunner(
+      async () => {
+        cycle++;
+        last = await runCycle({
+          cfg,
+          now,
+          cycle,
+          sample: args.offlineSample,
+          breaker,
+          rpc,
+          lastAlerts,
+          say,
+        });
+      },
+      {
+        onError: (e) => {
+          cycleErr = e;
+          say(`cycle error: ${errText(e)}`);
+        },
+      },
+    );
+
+    if (args.once) {
+      await runner.trigger();
+      if (cycleErr) return cycleErr instanceof SafetyError ? 2 : 1;
+      if (last === null) return 1;
+      return last.halted ? 3 : 0;
+    }
+
+    let stop = false;
+    const onStop = () => {
+      stop = true;
+    };
+    process.once("SIGINT", onStop);
+    process.once("SIGTERM", onStop);
+    while (!stop) {
+      runner.trigger();
+      await (deps.sleep ?? sleep)(args.pollMs);
+      if (deps.maxCycles && cycle >= deps.maxCycles) break;
+    }
+    await runner.trigger();
+    return 0;
+  } catch (e) {
+    say(`refused: ${errText(e)}`);
+    return e instanceof SafetyError ? 2 : 1;
+  }
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  main().then(
+    (code) => process.exit(code),
+    (e) => {
+      process.stderr.write(`${errText(e)}\n`);
+      process.exit(1);
+    },
+  );
+}
