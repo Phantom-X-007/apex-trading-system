@@ -20,6 +20,7 @@ from apex.ground_truth import thermal_and_onchain as gt
 from apex.intel_aggregator import (
     _FEEDS,
     _MASTER_STRATEGY_FEEDS,
+    _SOLANA_SPEED_FEEDS,
     _ZERO_CAP_FEEDS,
     aggregate_institutional_intel,
     verify_intel_summary,
@@ -38,8 +39,10 @@ LEGACY_10_FEEDS = frozenset({
     "ops_sentinel", "telemetry_spine", "oev_oracle", "multi_exec", "vol_surface",
     "tca_report", "portfolio_risk", "onchain_flow", "tenant_entitlements", "catalog_manifest",
 })
-WAVE11_26_FEEDS = frozenset(_FEEDS) - frozenset(_ZERO_CAP_FEEDS) - frozenset(_MASTER_STRATEGY_FEEDS)
-WAVE16_32_FEEDS = frozenset(_FEEDS) - frozenset(_MASTER_STRATEGY_FEEDS)
+WAVE11_26_FEEDS = (
+    frozenset(_FEEDS) - frozenset(_ZERO_CAP_FEEDS) - frozenset(_MASTER_STRATEGY_FEEDS) - frozenset(_SOLANA_SPEED_FEEDS)
+)
+WAVE16_32_FEEDS = frozenset(_FEEDS) - frozenset(_MASTER_STRATEGY_FEEDS) - frozenset(_SOLANA_SPEED_FEEDS)
 
 EXPECTED_TEN_DESK_IDS = [
     "trend",
@@ -156,7 +159,7 @@ def calm_32(full_sample):
 
 # ------------------------------------------------------------------ 1. All 5 Master Strategy Feeds + Roll-up
 def test_all_five_master_strategy_feeds_valid_fresh_and_board_rollup(calm_32, full_sample):
-    assert len(_FEEDS) == 37
+    assert len(_FEEDS) == 38
     assert len(_MASTER_STRATEGY_FEEDS) == 5
     assert all(_FEEDS[name].optional is True for name in _MASTER_STRATEGY_FEEDS)
 
@@ -400,7 +403,7 @@ def test_refresh_sample_cli_and_data_loader_roundtrip(tmp_path):
     summary_path = tmp_path / "intel_summary.json"
     doc = json.loads(summary_path.read_text(encoding="utf-8"))
     assert verify_intel_summary(doc)
-    assert len(doc["upstreams"]) == 37
+    assert len(doc["upstreams"]) == 38
     assert doc["master_desks_board"]["active_feeds_count"] == 5
     assert doc["master_desks_board"]["usd_rate_map"]["feed_backed"] is True
     assert len(doc["master_desks_board"]["desks"]) == 10
@@ -420,11 +423,11 @@ def test_refresh_sample_cli_and_data_loader_roundtrip(tmp_path):
 
 # ------------------------------------------------------------------ 5. Version Sync, CSP 'self', JS Syntax
 def test_version_sync_csp_self_and_js_syntax():
-    assert V.VERSION == "21.9.0"
-    assert V.SHELL == "apex-shell-v21-9"
+    assert V.VERSION == "21.10.0"
+    assert V.SHELL == "apex-shell-v21-10"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "21.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "21.9.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "21.10.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "21.10.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
         text = path.read_text(encoding="utf-8")
@@ -584,7 +587,7 @@ def test_master_desks_board_ui_render_fallback_cmdk_and_xss(tmp_path, full_sampl
         capture_output=True, text=True, encoding="utf-8", timeout=60, check=True,
     )
     out = json.loads(proc.stdout)
-    assert out["version"] == "21.9.0"
+    assert out["version"] == "21.10.0"
 
     # Live feed-backed render
     live_html = out["liveHtml"]

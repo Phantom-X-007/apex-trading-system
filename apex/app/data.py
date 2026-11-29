@@ -3271,6 +3271,100 @@ def _sanitize_master_desks_board(raw_md: object) -> Optional[dict]:
     }
 
 
+_SOLANA_RUST_ENGINES = ("meme_shield", "jito_ev", "hl_alo", "solana_amm")
+_SOLANA_RUST_STATES = frozenset({"RUST_ACTIVE", "PYTHON_FALLBACK", "DISABLED", "PARITY_MISMATCH"})
+_SOLANA_BOARD_STATUSES = frozenset({"OK", "WARN", "CRIT", "INVALID", "MISSING"})
+_SOLANA_BLOCKER_RE = re.compile(r"^[A-Za-z0-9_:-]{1,64}$")
+_SOLANA_LONG_RUN_RE = re.compile(r"[A-Za-z0-9]{32,}")  # wallet / signature / key shaped runs
+_SOLANA_RSS_GUARD_MB = 500.0
+_SOLANA_MARGINFI_V2_FLASH_FEE_BPS = 0.0
+
+
+def _sanitize_solana_speed_stack(raw_sol: object) -> Optional[dict]:
+    """Viewer-safe sanitizer for the `solana_speed_stack` roll-up in `state/intel_summary.json`.
+
+    Closed allowlist: only numbers, counters and fixed enumerations survive. No RPC URL, API key, wallet or
+    free text can pass (blocker labels must be plain identifiers), and the invariant verdict is recomputed
+    from the two zero-counters instead of being trusted from the file.
+    """
+    if not isinstance(raw_sol, dict):
+        return None
+
+    def _snum(val: object, dec: int = 2) -> Optional[float]:
+        n = _safe_num(val)
+        return round(n, dec) if n is not None else None
+
+    def _count(val: object) -> Optional[int]:
+        n = _safe_num(val)
+        return int(n) if (n is not None and n >= 0) else None
+
+    status = str(raw_sol.get("status") or "MISSING").strip().upper()
+    if status not in _SOLANA_BOARD_STATUSES:
+        status = "WARN"
+    feed_backed = raw_sol.get("feed_backed") is True
+
+    gate_raw = str(raw_sol.get("thirty_min_benchmark_gate") or "").strip().upper()
+    gate = gate_raw if gate_raw in ("GO", "NO_GO") else None
+    raw_blockers = raw_sol.get("benchmark_blockers") if isinstance(raw_sol.get("benchmark_blockers"), list) else []
+    blockers = [
+        b if (
+            isinstance(b, str) and _SOLANA_BLOCKER_RE.fullmatch(b)
+            and not _SOLANA_LONG_RUN_RE.search(b) and _safe_telemetry_str(b, 64) == b
+        ) else "redacted"
+        for b in raw_blockers[:16]
+    ]
+
+    peak_rss = _snum(raw_sol.get("peak_rss_mb"), 1)
+    kamino_fee = _snum(raw_sol.get("kamino_real_flash_fee_bps"), 4)
+    mismatches = _count(raw_sol.get("golden_replay_mismatches"))
+    drift_blocked = _count(raw_sol.get("drift_blocked_count"))
+    drift_executed = _count(raw_sol.get("drift_executed_count"))
+    breached = bool((mismatches or 0) > 0 or (drift_executed or 0) > 0)
+    invariant_flags = []
+    if (drift_executed or 0) > 0:
+        invariant_flags.append("SOLANA_DRIFT_EXECUTED")
+    if (mismatches or 0) > 0:
+        invariant_flags.append("SOLANA_GOLDEN_REPLAY_MISMATCH")
+
+    raw_rust = raw_sol.get("rust_hot_path_status") if isinstance(raw_sol.get("rust_hot_path_status"), dict) else {}
+    rust: Dict[str, str] = {}
+    if feed_backed:
+        for engine in _SOLANA_RUST_ENGINES:
+            state = str(raw_rust.get(engine) or "").strip().upper()
+            rust[engine] = state if state in _SOLANA_RUST_STATES else "UNKNOWN"
+
+    return {
+        "schema": "apex.solana_speed_stack_board.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "feed_backed": feed_backed,
+        "relay_p50_ms": _snum(raw_sol.get("relay_p50_ms"), 2),
+        "relay_p95_ms": _snum(raw_sol.get("relay_p95_ms"), 2),
+        "relay_p99_ms": _snum(raw_sol.get("relay_p99_ms"), 2),
+        "peak_rss_mb": peak_rss,
+        "rss_guard_mb": _SOLANA_RSS_GUARD_MB,
+        "rss_guard_breached": (peak_rss > _SOLANA_RSS_GUARD_MB) if peak_rss is not None else None,
+        "queue_depth_slope": _snum(raw_sol.get("queue_depth_slope"), 4),
+        "exact_quote_cache_hit_rate_pct": _snum(raw_sol.get("exact_quote_cache_hit_rate_pct"), 2),
+        "thirty_min_benchmark_gate": gate,
+        "benchmark_blockers": blockers,
+        "golden_replay_mismatches": mismatches,
+        "kamino_real_flash_fee_bps": kamino_fee,
+        "marginfi_v2_flash_fee_bps": _SOLANA_MARGINFI_V2_FLASH_FEE_BPS,
+        "kamino_fee_premium_bps": (
+            round(kamino_fee - _SOLANA_MARGINFI_V2_FLASH_FEE_BPS, 4) if kamino_fee is not None else None
+        ),
+        "unsigned_sim_pass_rate_pct": _snum(raw_sol.get("unsigned_sim_pass_rate_pct"), 2),
+        "drift_blocked_count": drift_blocked,
+        "drift_executed_count": drift_executed,
+        "invariant_flags": invariant_flags,
+        "invariants_breached": breached,
+        "rust_hot_path_status": rust,
+        "rust_engines_active": sum(1 for state in rust.values() if state == "RUST_ACTIVE"),
+    }
+
+
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     """Optional viewer-safe loader for `state/intel_summary.json` (`apex.intel_summary.v1`)."""
     source = "state/intel_summary.json"
@@ -3302,6 +3396,7 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     alert_count = _safe_int(raw.get("alert_count"), len(compound))
     zero_cap = _sanitize_zero_capital_warroom(raw.get("zero_capital_warroom"))
     master_desks = _sanitize_master_desks_board(raw.get("master_desks_board"))
+    solana_speed = _sanitize_solana_speed_stack(raw.get("solana_speed_stack"))
     out = {
         "status": status,
         "present": True,
@@ -3320,6 +3415,8 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
         out["zero_capital_warroom"] = zero_cap
     if master_desks is not None:
         out["master_desks_board"] = master_desks
+    if solana_speed is not None:
+        out["solana_speed_stack"] = solana_speed
     return out
 
 

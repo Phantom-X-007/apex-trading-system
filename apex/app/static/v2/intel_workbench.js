@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.9.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.10.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,14 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.9.0";
+  const VERSION = "21.10.0";
+  const SOLANA_RSS_GUARD_MB = 500;
+  const SOLANA_RUST_ENGINES = Object.freeze([
+    Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
+    Object.freeze({ id: "jito_ev", label: "Jito EV" }),
+    Object.freeze({ id: "hl_alo", label: "HL ALO" }),
+    Object.freeze({ id: "solana_amm", label: "Solana AMM" }),
+  ]);
   const ZERO_CAP_TABS = Object.freeze(["all", "venues", "sleeves"]);
   const MASTER_DESK_TABS = Object.freeze(["all", "rates", "desks"]);
   const MASTER_DESK_DEFAULT_RATES = Object.freeze([
@@ -214,7 +221,8 @@
       s === "PAPER_RUNNING" || s === "CASCADE_MAGNET_ACTIVE" || s === "THERMAL_SIGNALS_ACTIVE" ||
       s === "ENSEMBLE_PRICING_ACTIVE" || s === "FLOW_ACTIVE" || s === "CARRY_ACTIVE" || s === "FADE_READY" ||
       s === "CHEAPEST_BORROW" || s === "HIGHEST_YIELD" || s === "G1_S1_OVERNIGHT_READY" ||
-      s === "SESSION_SHADOW_READY" || s === "PRED_ARB_ACTIVE" || s === "RADAR_WATCHING" || s === "MONITORING"
+      s === "SESSION_SHADOW_READY" || s === "PRED_ARB_ACTIVE" || s === "RADAR_WATCHING" || s === "MONITORING" ||
+      s === "RUST_ACTIVE"
     ) return "ok";
     if (
       s === "WARN" || s === "AMBER" || s === "NEUTRAL_GAMMA" || s === "CROWDED_SHORT" || s === "CROWDED_LONG" ||
@@ -224,7 +232,8 @@
       s === "WATCH_PIN_RISK" || s === "HOLD" || s === "CONDITIONAL" || s === "PENDING" || s === "NEEDS_OWNER" ||
       s === "GUARDED_PREVIEW" || s === "FUNDED_PASSIVE" || s === "NEXT_WAVE" || s === "WATCHDOG" || s === "PARTIAL_CHAIN_HALT" ||
       s === "ELEVATED" || s === "STRESS" || s === "BOX_STRESS_DELEVERAGE" || s === "LOSS_STREAK_WARN" ||
-      s === "BORROW_LOCKED" || s === "CASCADE_VETO_ACTIVE" || s === "REGIME_GATED" || s === "OFFSHORE"
+      s === "BORROW_LOCKED" || s === "CASCADE_VETO_ACTIVE" || s === "REGIME_GATED" || s === "OFFSHORE" ||
+      s === "PARITY_MISMATCH"
     ) return "warn";
     if (
       s === "CRIT" || s === "BAD" || s === "NEGATIVE_GAMMA_ACCEL" || s === "HOLD_BREAKS_OPEN" ||
@@ -242,7 +251,8 @@
     ) return "bad";
     if (
       s === "INFO" || s === "STAGED" || s === "OFFLINE_NO_FEEDS" || s === "WATCHLIST" ||
-      s === "SHADOW_STANDBY" || s === "PAPER_SHADOW" || s === "OFFLINE" || s === "BENCHMARK" || s === "BOX"
+      s === "SHADOW_STANDBY" || s === "PAPER_SHADOW" || s === "OFFLINE" || s === "BENCHMARK" || s === "BOX" ||
+      s === "PYTHON_FALLBACK" || s === "DISABLED"
     ) return "info";
     return "";
   }
@@ -2040,6 +2050,157 @@
     );
   }
 
+  function resolveSolanaSpeedPayload(srcObj) {
+    const data = srcObj && typeof srcObj === "object" ? srcObj : {};
+    const iw = data.intel_workbench && typeof data.intel_workbench === "object" ? data.intel_workbench : {};
+    if (data.solana_speed_stack && typeof data.solana_speed_stack === "object") return data.solana_speed_stack;
+    if (iw.intel_summary && typeof iw.intel_summary === "object" && iw.intel_summary.solana_speed_stack && typeof iw.intel_summary.solana_speed_stack === "object") {
+      return iw.intel_summary.solana_speed_stack;
+    }
+    if (iw.solana_speed_stack && typeof iw.solana_speed_stack === "object") return iw.solana_speed_stack;
+    return null;
+  }
+
+  function fmtMs(v) {
+    const n = parseFiniteNum(v);
+    return n === null ? "–" : n.toFixed(n >= 100 ? 0 : 1) + " ms";
+  }
+
+  function fmtFeeBp(v) {
+    const n = parseFiniteNum(v);
+    return n === null ? "–" : n.toFixed(2) + " bp";
+  }
+
+  function solKpi(key, label, valueText, valueCls, subText) {
+    return (
+      '<div class="md-kpi-card sol-kpi" data-sol-kpi="' + esc(key) + '">' +
+      '<span class="iw-k">' + esc(label) + "</span>" +
+      '<span class="md-kpi-val num' + (valueCls ? " " + esc(valueCls) : "") + '">' + esc(valueText) + "</span>" +
+      (subText ? '<span class="small muted">' + esc(subText) + "</span>" : "") +
+      "</div>"
+    );
+  }
+
+  function renderSolanaSpeedStackHtml(srcObj) {
+    const sol = resolveSolanaSpeedPayload(srcObj);
+    const backed = !!(sol && sol.feed_backed === true);
+    const status = sol ? String(sol.status || "MISSING").toUpperCase() : "MISSING";
+    const field = function (k) { return backed ? parseFiniteNum(sol[k]) : null; };
+
+    const p50 = field("relay_p50_ms");
+    const p95 = field("relay_p95_ms");
+    const p99 = field("relay_p99_ms");
+    const rss = field("peak_rss_mb");
+    const guardRaw = field("rss_guard_mb");
+    const guard = guardRaw !== null && guardRaw > 0 ? guardRaw : SOLANA_RSS_GUARD_MB;
+    const slope = field("queue_depth_slope");
+    const hit = field("exact_quote_cache_hit_rate_pct");
+    const kamino = field("kamino_real_flash_fee_bps");
+    const marginfiRaw = field("marginfi_v2_flash_fee_bps");
+    const marginfi = marginfiRaw !== null ? marginfiRaw : 0;
+    const simPass = field("unsigned_sim_pass_rate_pct");
+    const mismatches = field("golden_replay_mismatches");
+    const driftBlocked = field("drift_blocked_count");
+    const driftExecuted = field("drift_executed_count");
+    const gateRaw = backed ? String(sol.thirty_min_benchmark_gate || "").toUpperCase() : "";
+    const gate = gateRaw === "GO" || gateRaw === "NO_GO" ? gateRaw : "";
+    const blockers = backed && Array.isArray(sol.benchmark_blockers) ? sol.benchmark_blockers.slice(0, 16) : [];
+    const rust = backed && sol.rust_hot_path_status && typeof sol.rust_hot_path_status === "object" ? sol.rust_hot_path_status : {};
+
+    const breached = backed && ((mismatches !== null && mismatches > 0) || (driftExecuted !== null && driftExecuted > 0) || sol.invariants_breached === true);
+    const rssBreached = rss !== null && rss > guard;
+
+    const boardLabel = !backed ? "OFFLINE FALLBACK" : breached ? "INVARIANT BREACH" : status;
+    const boardTone = !backed ? "info" : breached ? "bad" : (statusTone(status) || "info");
+    const gatePill = gate === "GO" ? pill("30M BENCH GO", "ok") : gate === "NO_GO" ? pill("30M BENCH NO-GO", "bad") : pill("30M BENCH STANDBY", "info");
+
+    const relayVal = backed && p50 !== null && p99 !== null ? "p50 " + fmtMs(p50) + " · p99 " + fmtMs(p99) : "Standby";
+    const relaySub = backed
+      ? "p95 " + fmtMs(p95) + (slope !== null ? " · queue slope " + (slope > 0 ? "+" : slope < 0 ? "−" : "") + Math.abs(slope).toFixed(2) : "")
+      : "LaserStream relay · awaiting solana_speed_stack.json";
+    const rssVal = rss !== null ? rss.toFixed(1) + " / " + guard.toFixed(0) + " MB" : "Standby";
+    const rssSub = rss === null
+      ? "Peak RSS vs memory guard"
+      : rssBreached
+        ? "GUARD BREACHED +" + (rss - guard).toFixed(1) + " MB"
+        : (guard - rss).toFixed(1) + " MB headroom";
+    const rssMeter = rss !== null
+      ? '<meter class="sol-meter" data-sol-rss-meter="1" min="0" max="' + esc(String(guard)) + '" low="' + esc(String(guard * 0.7)) +
+        '" high="' + esc(String(guard * 0.9)) + '" optimum="0" value="' + esc(String(Math.min(rss, guard))) +
+        '" aria-label="Peak RSS versus the ' + esc(String(guard)) + ' MB guard"></meter>'
+      : "";
+    const gateVal = gate === "GO" ? "GO" : gate === "NO_GO" ? "NO-GO" : "Standby";
+    const gateSub = gate === "NO_GO"
+      ? (blockers.length ? "Blockers: " + blockers.map(function (b) { return String(b); }).join(", ") : "Blocked · no blocker listed")
+      : gate === "GO" ? "All 30-minute gates clear" : "Awaiting 30-minute benchmark";
+    const feeVal = kamino !== null ? "Kamino " + fmtFeeBp(kamino) + " vs MarginFi " + fmtFeeBp(marginfi) : "Standby";
+    const feeSub = kamino !== null
+      ? "Kamino premium " + (kamino - marginfi >= 0 ? "+" : "−") + Math.abs(kamino - marginfi).toFixed(2) + " bp (MarginFi v2 is 0 bp)"
+      : "Measured flash-loan fee vs MarginFi v2 0 bp";
+    const driftVal = driftBlocked !== null && driftExecuted !== null ? "blocked " + String(driftBlocked) + " · executed " + String(driftExecuted) : "Standby";
+
+    const kpisHtml =
+      solKpi("relay", "LaserStream Relay Latency", relayVal, backed ? "up" : "soft", relaySub) +
+      '<div class="md-kpi-card sol-kpi" data-sol-kpi="rss">' +
+      '<span class="iw-k">Peak RSS vs Guard</span>' +
+      '<span class="md-kpi-val num ' + (rss === null ? "soft" : rssBreached ? "down" : "up") + '">' + esc(rssVal) + "</span>" +
+      rssMeter +
+      '<span class="small muted">' + esc(rssSub) + "</span>" +
+      "</div>" +
+      solKpi("cache", "Exact-Quote Cache Hit", hit !== null ? fmtPct(hit, 1, false) : "Standby", hit !== null ? "up" : "soft", "Exact-quote cache hit rate") +
+      '<div class="md-kpi-card sol-kpi" data-sol-kpi="gate">' +
+      '<span class="iw-k">30-Min Benchmark Gate</span>' +
+      '<span class="md-kpi-val num ' + (gate === "GO" ? "up" : gate === "NO_GO" ? "down" : "soft") + '">' + esc(gateVal) + "</span>" +
+      '<span class="small muted">' + esc(gateSub) + "</span>" +
+      "</div>" +
+      solKpi("replay", "Golden Replay Mismatches", mismatches !== null ? String(mismatches) : "Standby", mismatches === null ? "soft" : mismatches > 0 ? "down" : "up", "Invariant: must stay 0") +
+      solKpi("fees", "Flash-Loan Fee", feeVal, kamino === null ? "soft" : (kamino - marginfi > 0 ? "warn-t" : "up"), feeSub) +
+      solKpi("sim", "Unsigned Sim Pass Rate", simPass !== null ? fmtPct(simPass, 1, false) : "Standby", simPass !== null ? "up" : "soft", "Simulated before any signing") +
+      solKpi("drift", "Drift Blocked / Executed", driftVal, driftExecuted === null ? "soft" : driftExecuted > 0 ? "down" : "up", "Executed invariant: must stay 0");
+
+    const enginesHtml = SOLANA_RUST_ENGINES.map(function (eng) {
+      const stRaw = backed ? String(rust[eng.id] || "UNKNOWN").toUpperCase() : "STANDBY";
+      const tone = backed ? (statusTone(stRaw) || "info") : "info";
+      return (
+        '<span class="sol-engine" data-sol-engine="' + esc(eng.id) + '">' +
+        pill(eng.label + " · " + stRaw.replace(/_/g, " "), tone) +
+        "</span>"
+      );
+    }).join("");
+
+    const breachHtml = breached
+      ? '<div class="sol-breach" role="alert" data-sol-breach="1"><b>Zero-invariant breached.</b> ' +
+        esc("Drift executed " + String(driftExecuted === null ? 0 : driftExecuted) + " · golden replay mismatches " + String(mismatches === null ? 0 : mismatches) +
+          " · aggregator floors the risk score at DEFCON 2 (reduce-only, no new openings).") +
+        "</div>"
+      : "";
+
+    return (
+      '<section class="md-board sol-board" data-solana-speed-stack="1" data-sol-state="' + esc(!backed ? "offline" : breached ? "breach" : status.toLowerCase()) + '" tabindex="-1">' +
+      '<div class="md-head">' +
+      '<div class="zc-head-l">' +
+      '<div class="iw-eyebrow">WAVE 27 · SOLANA SPEED STACK · LASERSTREAM RELAY · PAPER/SHADOW ONLY</div>' +
+      '<div class="zc-title-row"><h3><span class="iw-mnemonic">SOLMEV</span> Solana Speed-Stack &amp; LaserStream Relay</h3>' +
+      pill(boardLabel, boardTone) +
+      gatePill +
+      pill(String(backed && isNum(sol.rust_engines_active) ? sol.rust_engines_active : 0) + "/" + String(SOLANA_RUST_ENGINES.length) + " RUST", "info") +
+      "</div>" +
+      "</div>" +
+      "</div>" +
+      breachHtml +
+      '<div class="md-rate-kpis sol-kpis" data-sol-kpis="1" tabindex="-1">' +
+      kpisHtml +
+      "</div>" +
+      '<div class="sol-engines" data-sol-engines="1" tabindex="-1"><span class="iw-k">Rust hot-path engines</span>' +
+      enginesHtml +
+      "</div>" +
+      '<span class="src">Read-only viewer-safe relay telemetry · no RPC URLs, keys or wallets · ' +
+      esc(backed ? "state/solana_speed_stack.json via intel_summary" : "awaiting state/solana_speed_stack.json (run refresh_all_intel.py --sample)") +
+      "</span>" +
+      "</section>"
+    );
+  }
+
   function renderWorkbenchHtml(srcObj, opts) {
     const data = srcObj && typeof srcObj === "object" ? srcObj : {};
     const options = opts && typeof opts === "object" ? opts : {};
@@ -2119,6 +2280,7 @@
 
     const masterDesksHtml = renderMasterDesksBoardHtml(data, { mdTab: options.mdTab, hideBalance: hideBalance });
     const zeroCapHtml = renderZeroCapWarRoomHtml(data, { zcTab: options.zcTab, hideBalance: hideBalance });
+    const solanaSpeedHtml = renderSolanaSpeedStackHtml(data);
 
     const cardsHtml = activeLayout.cards
       .map(function (k) {
@@ -2137,7 +2299,7 @@
       '">' +
       '<div class="iw-header">' +
       '<div class="iw-header-l">' +
-      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 10-DESK BOARD + R1 RATE MAP + 23-VERTICALS</div>' +
+      '<div class="iw-eyebrow">BLOOMBERG COMPETITOR WORKSTATION · 10-DESK BOARD + R1 RATE MAP + SOLANA SPEED STACK + 23-VERTICALS</div>' +
       '<h2>Institutional Multi-Vertical Intelligence Workbench <span class="aside">' +
       pill(overall, statusTone(overall)) +
       pill(String(presentCount) + "/" + String(totalVerticals) + " LIVE", presentCount === totalVerticals ? "ok" : presentCount > 0 ? "info" : "") +
@@ -2156,11 +2318,12 @@
       summaryBar +
       masterDesksHtml +
       zeroCapHtml +
+      solanaSpeedHtml +
       '<div class="iw-grid">' +
       cardsHtml +
       "</div>" +
       screenerHtml +
-      '<span class="src">Read-only 10-Desk Master Strategy + R1 Rate Map + 23-vertical + Wave 12-16 zero-capital snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
+      '<span class="src">Read-only 10-Desk Master Strategy + R1 Rate Map + Wave 27 Solana speed-stack + 23-vertical + Wave 12-16 zero-capital snapshots · PAPER_SHADOW_ONLY · zero orders · zero keys</span>' +
       "</section></div>"
     );
   }
@@ -2177,12 +2340,15 @@
     MASTER_DESK_TABS: MASTER_DESK_TABS,
     MASTER_DESK_DEFAULT_RATES: MASTER_DESK_DEFAULT_RATES,
     MASTER_DESK_DEFAULT_DESKS: MASTER_DESK_DEFAULT_DESKS,
+    SOLANA_RSS_GUARD_MB: SOLANA_RSS_GUARD_MB,
+    SOLANA_RUST_ENGINES: SOLANA_RUST_ENGINES,
     resolveDeskLayout: resolveDeskLayout,
     esc: esc,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
     renderMasterDesksBoardHtml: renderMasterDesksBoardHtml,
     renderZeroCapWarRoomHtml: renderZeroCapWarRoomHtml,
+    renderSolanaSpeedStackHtml: renderSolanaSpeedStackHtml,
     renderWorkbenchHtml: renderWorkbenchHtml,
   });
 

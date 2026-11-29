@@ -9,8 +9,8 @@
  *     value exits non-zero / throws LiveArmViolationError BEFORE any network I/O.
  *   - STRICT READ-ONLY SOLANA JSON-RPC ALLOWLIST: ONLY getSlot, getBlockHeight,
  *     getLatestBlockhash, getAccountInfo, getMultipleAccounts, getRecentPrioritizationFees,
- *     simulateTransaction are permitted. sendTransaction / sendBundle throw ReadOnlyRpcError
- *     BEFORE any network I/O.
+ *     getGenesisHash, simulateTransaction are permitted. sendTransaction / sendBundle (and every
+ *     other signing, broadcast or mutating method) throw ReadOnlyRpcError BEFORE any network I/O.
  *   - EXPLICIT PROTOCOL BLOCKLIST: Drift (drift / drift_v2 / program ID, $285M exploit)
  *     is strictly excluded fail-closed across all scanners and planners.
  */
@@ -135,11 +135,15 @@ export const READ_ONLY_SOL_RPC_METHODS = Object.freeze(
     "getAccountInfo",
     "getMultipleAccounts",
     "getRecentPrioritizationFees",
+    // Wave 27: pure read of the cluster's genesis hash, so a runner can prove it is talking to Solana mainnet
+    // (5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d) before it trusts any other answer. Takes no params, signs and
+    // sends nothing, and mutates no account or cluster state.
+    "getGenesisHash",
     "simulateTransaction",
   ]),
 );
 
-/** Throws ReadOnlyRpcError BEFORE any network I/O if method is not in the 7-method read-only allowlist. */
+/** Throws ReadOnlyRpcError BEFORE any network I/O if method is not in the 8-method read-only allowlist. */
 export function assertReadOnlyRpcMethod(method) {
   if (typeof method !== "string" || !READ_ONLY_SOL_RPC_METHODS.has(method)) {
     throw new ReadOnlyRpcError(method);
