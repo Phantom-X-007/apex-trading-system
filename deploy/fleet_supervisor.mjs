@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * APEX Wave 21-E — production VPS zero-capital multi-bot fleet supervisor (Pure Lane A, `deploy/`).
+ * APEX Wave 21-E (extended Wave 26-C) — production VPS zero-capital multi-bot fleet supervisor (Pure Lane A, `deploy/`).
  *
- * One dependency-free Node ESM process that keeps the 10-bot zero-capital fleet alive on a VPS and gives the owner a
+ * One dependency-free Node ESM process that keeps the 11-bot zero-capital fleet alive on a VPS and gives the owner a
  * single global kill switch. It never signs, never holds a key and never talks to a venue: it only spawns the bots'
  * own entry points, watches them, and writes telemetry.
  *
@@ -344,9 +344,14 @@ class JsonlLog {
 
 // ------------------------------------------------------------------------------------------------------------------
 // Fleet table. Entry points are repository-relative; state lives under <root>/state/paper/<stateDir>, exactly where
-// each bot's own HALT / keeper_status.json logic looks. hypercore_evm_arb has only a pending spec so far
-// (docs/pending/HYPEREVM_HYPERCORE_ARB_SPEC.md): until its runner file exists it is reported NOT_DEPLOYED, never
-// spawned and never counted as a crash.
+// each bot's own HALT / keeper_status.json logic looks. Two host profiles: "tokyo" (Hyperliquid / HyperEVM / EVM / Sui
+// sleeves, 9 bots) and "solana" (Frankfurt / Amsterdam / New York speed stack: sol_jito_bot + meme_jito_bot). A bot
+// whose entry file is missing from a checkout is reported NOT_DEPLOYED, never spawned and never counted as a crash.
+//
+// meme_jito_bot has NO deadman (`statusFile: null`) on purpose: its runner only rewrites keeper_status.json when the
+// status content changes (it carries no wall-clock stamp), so on an idle feed the file's mtime legitimately stays old and
+// the mtime-based deadman would kill and eventually quarantine a healthy bot. It is still stopped by GLOBAL_HALT and by
+// its own HALT file, and it refuses any non-"0" MEME_JITO_LIVE_ARMED itself (exit 2).
 // ------------------------------------------------------------------------------------------------------------------
 function botSpec(o) {
   return Object.freeze({
@@ -369,7 +374,8 @@ export const FLEET = Object.freeze([
   botSpec({ id: "pga_gas_optimizer", label: "PGA gas-auction calibrator", entry: "pga_gas_optimizer/pga_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "PGA_LIVE_ARMED", statusFile: "fee_advisory.json" }),
   botSpec({ id: "sol_jito_bot", label: "Solana Jito flash-liq and LST scanner", entry: "sol_jito_bot/sol_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "SOL_JITO_LIVE_ARMED", hostProfile: "solana" }),
   botSpec({ id: "stablecoin_depeg_bot", label: "Stablecoin depeg, StableSwap-NG and PSM scanner", entry: "stablecoin_depeg_bot/depeg_runner.mjs", runArgs: ["--poll-ms", "3000"], liveArmedKey: "STABLE_DEPEG_LIVE_ARMED" }),
-  botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore arbitrage (runner not built yet)", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED" }),
+  botSpec({ id: "hypercore_evm_arb", label: "HyperEVM <-> HyperCore precompile and cross-pool lag arb radar", entry: "hypercore_evm_arb/hypercore_arb_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "HYPERCORE_ARB_LIVE_ARMED" }),
+  botSpec({ id: "meme_jito_bot", label: "Solana meme-launch Jito shadow bot (shadow only)", entry: "meme_jito_bot/meme_jito_runner.mjs", runArgs: ["--poll-ms", "1000"], liveArmedKey: "MEME_JITO_LIVE_ARMED", hostProfile: "solana", statusFile: null }),
 ]);
 
 const ARMED_KEY_RE = /(?:^|_)ARMED$/i;
