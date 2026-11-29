@@ -10,6 +10,13 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, Inexact
 
+from apex.institutional_exec_fusion import (
+    FusionControls,
+    ThreePlaneIsolationError as _FusionIsolationError,
+    controls_for_market,
+    scan_three_plane,
+)
+
 
 PAPER_SHADOW_ONLY = True
 LIVE_ORDER_CAPABLE = False
@@ -505,3 +512,202 @@ def route_portfolio_cycle(
     canonical = asdict(plan)
     del canonical["plan_sha256"]
     return replace(plan, plan_sha256=_hash(canonical))
+
+
+# ---------------------------------------------------------------------------
+# Opt-in microstructure fusion hook (Wave 28-B). route_portfolio_cycle is unchanged.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FusionSuppression:
+    """Opening quantity withheld from the external send by the fusion overlay."""
+
+    intent_id: str
+    venue: str
+    symbol: str
+    side: str
+    qty: Decimal
+    reason: str
+
+
+@dataclass(frozen=True)
+class FusionPortfolioPlan:
+    """A sealed :class:`PortfolioPlan` plus the exact quantity the overlay withheld.
+
+    Conservation per accepted intent: crossed + routed + suppressed == accepted qty.
+    """
+
+    plan: PortfolioPlan
+    suppressions: tuple[FusionSuppression, ...]
+    controls: tuple[tuple[str, str, str], ...]
+    three_plane_isolated: bool
+    fusion_sha256: str
+
+
+def _verify_fusion_conservation(
+    base: PortfolioPlan, sealed: PortfolioPlan, suppressions: Iterable[FusionSuppression],
+) -> None:
+    """Prove the overlay only removed opening residual and accounted for every unit."""
+    if [o for o in sealed.external_orders if o.reduce_only] != [o for o in base.external_orders if o.reduce_only]:
+        raise RuntimeError("fusion changed a risk reduction")
+    if sealed.internal_fills != base.internal_fills or sealed.accepted_intents != base.accepted_intents:
+        raise RuntimeError("fusion changed internal crossing")
+    withheld: dict[str, Decimal] = {}
+    withheld_net: dict[tuple[str, str], Decimal] = {}
+    for item in suppressions:
+        if item.qty <= _ZERO:
+            raise RuntimeError("fusion suppression must be positive")
+        withheld[item.intent_id] = _add(withheld.get(item.intent_id, _ZERO), item.qty)
+        market = (item.venue, item.symbol)
+        withheld_net[market] = _add(withheld_net.get(market, _ZERO), _signed(item.side, item.qty))
+    after = {order.source_intent_ids: order for order in sealed.external_orders}
+    if not set(after) <= {order.source_intent_ids for order in base.external_orders}:
+        raise RuntimeError("fusion invented an external order")
+    net_before: dict[tuple[str, str], Decimal] = {}
+    net_after: dict[tuple[str, str], Decimal] = {}
+    for order in base.external_orders:
+        market = (order.venue, order.symbol)
+        net_before[market] = _add(net_before.get(market, _ZERO), _signed(order.side, order.qty))
+        kept = after.get(order.source_intent_ids)
+        kept_qty = kept.qty if kept is not None else _ZERO
+        removed = _total(withheld.get(intent_id, _ZERO) for intent_id in order.source_intent_ids)
+        if kept_qty > order.qty or _add(kept_qty, removed) != order.qty:
+            raise RuntimeError("fusion opening residual is not conserved")
+    for order in sealed.external_orders:
+        market = (order.venue, order.symbol)
+        net_after[market] = _add(net_after.get(market, _ZERO), _signed(order.side, order.qty))
+    for market, before in net_before.items():
+        if _add(net_after.get(market, _ZERO), withheld_net.get(market, _ZERO)) != before:
+            raise RuntimeError("fusion market net flow is not conserved")
+
+
+def route_with_microstructure_fusion(
+    intents: Iterable[SleeveIntent],
+    fusion_ctrl: FusionControls | Mapping[str, FusionControls],
+    *,
+    isolation: PlaneIsolationConfig,
+    now_ms: int,
+    budgets: Mapping[str, SleeveBudget],
+    venues: Mapping[str, VenueState],
+    sleeve_positions_usd: Mapping[str, Mapping[tuple[str, str], Decimal]] | None = None,
+    sleeve_drawdowns_pct: Mapping[str, Decimal] | None = None,
+    fee_rates: Mapping[str, Decimal] | None = None,
+    amber_opening_scale: Decimal = Decimal("0.50"),
+    payload: object = None,
+) -> FusionPortfolioPlan:
+    """Route a cycle with the microstructure overlay applied to opening residuals only.
+
+    Internal crossing runs first inside :func:`route_portfolio_cycle` at the
+    intents' common mid, so zero-fee crosses precede every external send. Then,
+    per market, the fusion controls act on the **net opening residual**: a
+    ``clip_size_multiplier`` below 1 scales it exactly (``route_id`` is
+    recomputed from the clipped allocations) and ``block_fresh_opens`` withholds
+    it. Reduction-first (``reduce_only``) intents and orders are never touched,
+    delayed or re-sized, whatever the controls say, and a corrupt control
+    object yields defensive controls (fresh opens stop) instead of raising.
+    Withheld quantity is reported in ``suppressions`` so conservation holds
+    exactly: crossed + routed + suppressed == accepted for every intent.
+    Clipped quantities are exact products; venue lot rounding stays with the
+    executor.
+
+    A market whose controls disable internal crossing (O4 defence or stale
+    telemetry, ``internal_cross_priority=False``) has its opening intents
+    rejected before routing with reason ``fusion_block_fresh_opens``: an
+    untrusted mark must not move PnL between sleeves. ``fusion_ctrl`` is one
+    :class:`FusionControls` (for its own underlying, or ``"*"``) or a mapping
+    keyed by underlying; a market without controls is treated defensively.
+    """
+    assert_three_plane_isolation(isolation, payload)
+    if type(now_ms) is not int or now_ms < 0:
+        raise ValueError("invalid now_ms")
+    try:  # keys only: a corrupt control object must degrade to defensive controls, never raise
+        scan_three_plane(fusion_ctrl)
+    except _FusionIsolationError:
+        raise ThreePlaneIsolationError("fusion_ctrl") from None
+
+    cache: dict[object, FusionControls] = {}
+
+    def controls(symbol: object) -> FusionControls:
+        key = symbol if isinstance(symbol, str) else None
+        if key not in cache:
+            try:
+                cache[key] = controls_for_market(fusion_ctrl, symbol, now_ms)
+            except _FusionIsolationError:
+                raise ThreePlaneIsolationError("fusion_ctrl") from None
+        return cache[key]
+
+    seen: set[str] = set()
+    kept_items: list[object] = []
+    pre_rejected: list[RejectedIntent] = []
+    for index, item in enumerate(intents):
+        if not isinstance(item, SleeveIntent):
+            kept_items.append(item)
+            continue
+        _assert_payload(item.metadata, f"intents[{index}].metadata")
+        if _name(item.intent_id):
+            if item.intent_id in seen:
+                raise ValueError("duplicate intent ID")
+            seen.add(item.intent_id)
+        if _valid_intent(item) and not item.reduce_only:
+            ctrl = controls(item.symbol)
+            if ctrl.block_fresh_opens and not ctrl.internal_cross_priority:
+                pre_rejected.append(RejectedIntent(item.intent_id, "fusion_block_fresh_opens"))
+                continue
+        kept_items.append(item)
+
+    base = route_portfolio_cycle(
+        kept_items, isolation=isolation, now_ms=now_ms, budgets=budgets, venues=venues,
+        sleeve_positions_usd=sleeve_positions_usd, sleeve_drawdowns_pct=sleeve_drawdowns_pct,
+        fee_rates=fee_rates, amber_opening_scale=amber_opening_scale, payload=payload,
+    )
+
+    crossed: dict[str, Decimal] = {}
+    for fill in base.internal_fills:
+        for intent_id in (fill.buy_intent_id, fill.sell_intent_id):
+            crossed[intent_id] = _add(crossed.get(intent_id, _ZERO), fill.qty)
+    accepted = {intent.intent_id: intent for intent in base.accepted_intents}
+
+    orders: list[ExternalRouteOrder] = []
+    suppressions: list[FusionSuppression] = []
+    for order in base.external_orders:
+        factor = _ONE
+        if not order.reduce_only:
+            ctrl = controls(order.symbol)
+            factor = _ZERO if ctrl.block_fresh_opens else min(_ONE, ctrl.clip_size_multiplier)
+        if factor == _ONE:
+            orders.append(order)
+            continue
+        allocations = []
+        for intent_id in order.source_intent_ids:
+            remaining = _add(accepted[intent_id].qty, crossed.get(intent_id, _ZERO).copy_negate())
+            routed = _multiply(remaining, factor)
+            withheld = _add(remaining, routed.copy_negate())
+            allocations.append((intent_id, routed))
+            if withheld:
+                suppressions.append(FusionSuppression(
+                    intent_id, order.venue, order.symbol, order.side, withheld,
+                    "fusion_clip" if factor else "fusion_block_fresh_opens",
+                ))
+        qty = _total(amount for _, amount in allocations)
+        if qty:
+            route_id = _hash((now_ms, order.venue, order.symbol, order.side, order.limit_px,
+                              order.reduce_only, tuple(allocations)))
+            orders.append(replace(order, qty=qty, route_id=route_id))
+
+    if pre_rejected or orders != list(base.external_orders):
+        rejections = tuple(sorted([*base.rejections, *pre_rejected],
+                                  key=lambda reject: (reject.intent_id or "", reject.reason)))
+        sealed = replace(base, external_orders=tuple(orders), rejections=rejections, plan_sha256="")
+        canonical = asdict(sealed)
+        del canonical["plan_sha256"]
+        sealed = replace(sealed, plan_sha256=_hash(canonical))
+    else:
+        sealed = base
+    suppressions.sort(key=lambda item: (item.intent_id, item.reason))
+    _verify_fusion_conservation(base, sealed, suppressions)
+
+    summary = tuple(sorted({(ctrl.symbol, ctrl.regime, ctrl.controls_sha256) for ctrl in cache.values()}))
+    digest = _hash({"plan": sealed.plan_sha256, "controls": summary,
+                    "suppressions": [asdict(item) for item in suppressions]})
+    return FusionPortfolioPlan(sealed, tuple(suppressions), summary, True, digest)

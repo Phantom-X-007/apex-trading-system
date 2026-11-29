@@ -25,13 +25,14 @@ import argparse
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from decimal import Context, Decimal, DecimalException, ROUND_HALF_EVEN, localcontext
+from decimal import Context, Decimal, DecimalException, ROUND_CEILING, ROUND_DOWN, ROUND_HALF_EVEN, localcontext
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
+from apex.institutional_exec_fusion import FusionControls, controls_for_market
 from apex.tca_microstructure import L2Book
 
 if TYPE_CHECKING:
@@ -611,6 +612,103 @@ def plan_algo_schedule(
         order = _order(order, now_ms)
         market = _market(order, books, now_ms, max_book_age_ms)
         return _schedule(order, *market, now_ms, algo, cfg)
+
+
+@dataclass(frozen=True)
+class FusionSchedule:
+    """An :class:`AlgoSchedule` with the microstructure-fusion decision that shaped it.
+
+    ``planned_target_qty + deferred_qty == original_target_qty`` exactly. The
+    schedule's own ``unfilled_qty`` is measured against ``planned_target_qty``.
+    """
+
+    schedule: AlgoSchedule
+    regime: str
+    requested_algo: str
+    selected_algo: str
+    passive: bool
+    immediate_cross: bool
+    clip_size_multiplier: Decimal
+    original_target_qty: Decimal
+    planned_target_qty: Decimal
+    deferred_qty: Decimal
+    slice_count: int | None
+    reasons: tuple[str, ...]
+    controls_sha256: str
+    three_plane_isolated: bool = True
+
+
+def plan_with_microstructure_fusion(
+    order: ParentOrder, venues: Sequence[VenueQuoteBook], fusion_ctrl: FusionControls | Mapping,
+    now_ms: int, *, algo: str = "TWAP", slice_count: int | None = None,
+    volume_profile_weights: Sequence[Decimal] | None = None, volume_profile_ts_ms: int | None = None,
+    risk_aversion: Decimal = _ONE, max_book_age_ms: int = _DEFAULT_BOOK_AGE_MS,
+    allow_emergency_sweep: bool = False,
+) -> FusionSchedule:
+    """Plan an order's child schedule under the microstructure-fusion controls.
+
+    * ``reduce_only`` parent: crosses immediately as ``SWEEP_IOC`` with the full
+      quantity. The controls are ignored; a risk reduction is never made
+      passive, shrunk, deferred or blocked. The same holds for a control
+      object that itself carries a ``reduce_only``/``halt``/``flatten``
+      override: the order is planned exactly as ``plan_algo_schedule`` would.
+    * Opening parent with ``force_alo_passive`` (toxic TCA markout below
+      -5 bp, negative gamma, or a nearby liquidation magnet): the algo becomes
+      ``POST_ONLY_MAKER`` (passive ALO). The planned quantity is the target
+      times ``clip_size_multiplier``; the exact remainder is reported as
+      ``deferred_qty``. When the clip is below 1 and no ``slice_count`` is
+      given, the slice count grows to ``ceil(5 / clip)`` (at most 1000) so
+      child slices shrink with the clip. A fixed VWAP profile keeps its count.
+    * Opening parent with ``block_fresh_opens`` (O4 defence, stale telemetry):
+      nothing is planned and the whole target is deferred.
+
+    A corrupt ``fusion_ctrl`` becomes defensive controls (fresh opens stop),
+    never an exception on a reduction. ``venues`` are the ``VenueQuoteBook``
+    snapshots taken at ``now_ms``.
+    """
+    _settings(now_ms, max_book_age_ms, allow_emergency_sweep)
+    if algo not in _ALGOS:
+        raise ValueError("unsupported algo")
+    options = {"max_book_age_ms": max_book_age_ms, "allow_emergency_sweep": allow_emergency_sweep}
+    with localcontext(_EXACT):
+        parent = _order(order, now_ms)
+        ctrl = controls_for_market(fusion_ctrl, parent.symbol, now_ms)
+        original = parent.target_qty
+
+        def plan(target: ParentOrder, name: str, count: int | None) -> AlgoSchedule:
+            return plan_algo_schedule(
+                target, venues, now_ms, name, slice_count=count, volume_profile_weights=volume_profile_weights,
+                volume_profile_ts_ms=volume_profile_ts_ms, risk_aversion=risk_aversion, **options)
+
+        def result(schedule, selected, passive, cross, planned, count, reasons):
+            applied_clip = _ratio(planned, original) if planned != original else _ONE
+            return FusionSchedule(
+                schedule, ctrl.regime, algo, selected, passive, cross, applied_clip, original,
+                planned, original - planned, count, tuple(reasons), ctrl.controls_sha256)
+
+        if parent.reduce_only:
+            schedule = plan_algo_schedule(parent, venues, now_ms, "SWEEP_IOC", **options)
+            return result(schedule, "SWEEP_IOC", False, True, original, None, ("REDUCE_ONLY_CROSS_IMMEDIATELY",))
+        if ctrl.risk_reduction_override:
+            return result(plan(parent, algo, slice_count), algo, False, False, original, slice_count,
+                          ("RISK_REDUCTION_OVERRIDE_UNCHANGED",))
+        planned = original * ctrl.clip_size_multiplier
+        if len(planned.as_tuple().digits) > 38:
+            planned = planned.quantize(_ONE.scaleb(planned.adjusted() - 37), rounding=ROUND_DOWN)
+        if ctrl.block_fresh_opens or not planned or planned.adjusted() < -38:
+            blocked = AlgoSchedule(algo, (), original, False, (Rejection("fusion_block_fresh_opens"),))
+            return result(blocked, algo, False, False, _ZERO, None, ("FUSION_BLOCK_FRESH_OPENS", *ctrl.reasons))
+        selected = "POST_ONLY_MAKER" if ctrl.force_alo_passive else algo
+        count = slice_count
+        reasons = list(ctrl.reasons)
+        if ctrl.force_alo_passive:
+            reasons.append("FUSION_PASSIVE_ALO")
+        if planned != original:
+            reasons.append("FUSION_CLIP_REDUCED")
+            if count is None and selected not in ("VWAP", "SWEEP_IOC"):
+                count = min(1000, int((Decimal(5) / ctrl.clip_size_multiplier).to_integral_value(ROUND_CEILING)))
+        return result(plan(replace(parent, target_qty=planned), selected, count), selected,
+                      ctrl.force_alo_passive, False, planned, count, reasons)
 
 
 def _json_ready(value):
