@@ -18,6 +18,7 @@ import re
 import socket
 import time
 from contextlib import contextmanager
+from decimal import Decimal
 from numbers import Real
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
@@ -67,6 +68,22 @@ MODES_STALE_H = 24.0
 NET_CRYPTO_CAP, NET_XYZ_CAP = 0.10, 0.10
 # The weekend fade is sized at entry so a move this far against every leg costs at most this share of equity (stress_238 finding 6), then held at that size to the exit.
 FADE_STRESS_MOVE, FADE_STRESS_LOSS = 0.15, 0.04
+# Weekend fade size ramp, owner decision 2026-11-28 (docs/APEX_MASTER_STRATEGY.md section 14C item 3, section 15 Track 0 #3): the share of the
+# fade's scored size (hl_xyz.fade_from_prices' legs, one times capital) entered from the weekend of FADE_RAMP_START_SUNDAY. The signal is unchanged.
+# Step 0 is the size run before, about 7 %: stress scale x0.267, then the 0.10 net builder cap shared with the sleeves (stack_max, 2026-11-15).
+# Up: 1->2 at 6 traded forward weekends, cumulative net P&L > 0 and none below -2 % of sleeve capital at scored size; 2->3 at 12, with the
+# xyz_shadow bar (Sharpe > 0.5, total > 0) and drawdown < 10 %; 3 holds while that bar holds on the last 12 weekends, else back to 2.
+# Down one step, never below 0, on two weekends in a row below -2 % or a drawdown past 10 %. Step 0 stays: going back up is the owner's act.
+# A ramped fade is counted in the net caps but not cut by them, as a fixed fade is (the added sleeves give way); fit_margin, the day and
+# drawdown limits, HALT/FLATTEN and the funding emergency exit act on it as before. Steps 2-3 pass the stress bound by the owner's decision.
+FADE_RAMP_STEPS = (0.07, 0.25, 0.50, 1.00)
+FADE_RAMP_DEFAULT_STEP = 1
+FADE_RAMP_START_SUNDAY = "2026-11-29"
+FADE_RAMP_STEP2_MIN_WEEKENDS, FADE_RAMP_STEP3_MIN_WEEKENDS = 6, 12
+FADE_RAMP_BAD_WEEKEND_LIMIT = Decimal("-0.02")
+FADE_RAMP_MAX_DD = Decimal("0.10")
+FADE_RAMP_MIN_SHARPE = Decimal("0.5")
+FADE_RAMP = "fade_ramp_state.json"    # {"weekends": [{"sunday": "YYYY-MM-DD", "pnl": net return at scored size}, ...], "max_step": optional hold}
 # Funding stop, for every held perp leg but the HYPE hedge (registered 2026-11-10, before its backtest was looked at; owner's spec after INIT short paid
 # about -0.22 %/h in a squeeze). Rule: a held leg whose mainnet funding against its side is >= FUNDING_STOP_RATE an hour for FUNDING_STOP_PRINTS
 # consecutive hourly prints is cut to 0 and held out ("funding-stopped") until funding against that side has stayed below FUNDING_STOP_RELEASE
@@ -554,19 +571,124 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
         return {}, f"weekend of {s.date()}: Friday's data has not been refreshed, so no fade this weekend"
     legs = x.fade_from_prices(d, s, pd.Series(mids))
     raw = {c: float(r["side"] * r["w"]) for c, r in legs.iterrows()}
-    k = fade_stress_scale(raw)
+    stress = k = fade_stress_scale(raw)
+    ramp: dict = {}
+    if fade_ramped(now):                                    # the owner's ramp sets the share of scored size; before it, the prior sizing
+        step, scale, why = fade_ramp_scale(state, now)
+        k = scale if step > FADE_RAMP_DEFAULT_STEP else min(scale, stress)
+        ramp = {"ramp_step": step, "ramp_scale": scale, "entry_scale": round(k, 4), "ramp_reason": why}
     targets = {c: round(w * k, 5) for c, w in raw.items()}
     if shape is not None:
         targets = {c: round(w, 5) for c, w in shape(targets).items()}
     bad = legs.attrs.get("bad_mids") or {}
-    hx._save(p, {"sunday": str(s.date()), "targets": targets, "stress_scale": round(k, 4), "sized": False, **({"bad_mids": bad} if bad else {})})
-    return targets, (f"weekend of {s.date()}: bad mids left out of the fade: " + ", ".join(f"{c} ({w})" for c, w in bad.items())) if bad else ""
+    hx._save(p, {"sunday": str(s.date()), "targets": targets, "stress_scale": round(stress, 4), **ramp, "sized": False, **({"bad_mids": bad} if bad else {})})
+    notes = (["bad mids left out of the fade: " + ", ".join(f"{c} ({w})" for c, w in bad.items())] if bad else []) + \
+        ([f"fade at ramp step {ramp['ramp_step']}, {ramp['ramp_scale']:.0%} of scored size ({ramp['ramp_reason']})"] if ramp else [])
+    return targets, (f"weekend of {s.date()}: " + "; ".join(notes)) if notes else ""
 
 
 def fade_stress_scale(legs: Dict[str, float], move: float = FADE_STRESS_MOVE, loss: float = FADE_STRESS_LOSS) -> float:
     """The scale at which a move against every leg at once costs at most loss of equity."""
     gross = sum(abs(w) for w in legs.values())
     return min(1.0, loss / (move * gross)) if gross > 0 else 1.0
+
+
+def fade_ramped(now: pd.Timestamp) -> bool:
+    """This weekend's fade is sized by the owner's ramp (from FADE_RAMP_START_SUNDAY), so the net caps count it but do not cut it."""
+    return weekend_of(now)[0] >= pd.Timestamp(FADE_RAMP_START_SUNDAY)
+
+
+def _ramp_records(records, before: Optional[pd.Timestamp] = None) -> List[Tuple[pd.Timestamp, Decimal]]:
+    """The forward weekends traded (Sunday on or after the ramp's start, and before `before`), as (Sunday, net return on sleeve capital at
+    scored size), in order. Raises on anything that is not such a record: no Sunday, a Sunday twice, a pnl that is bool, NaN, Inf or past +/-1."""
+    if not isinstance(records, (list, tuple)):
+        raise ValueError("the weekend record is not a list")
+    out: Dict[pd.Timestamp, Decimal] = {}
+    for r in records:
+        s, v = pd.Timestamp(str(r["sunday"])), r["pnl"]
+        if s.dayofweek != 6 or s != s.normalize() or s in out:
+            raise ValueError(f"{r['sunday']!r} is not one Sunday")
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            raise ValueError(f"pnl {v!r} is not a number")
+        d = Decimal(str(v))                                 # str of a float is its shortest form, so -0.02 is Decimal("-0.02") exactly
+        if not d.is_finite() or abs(d) > 1:
+            raise ValueError(f"pnl {v!r} is not a weekend's return")
+        out[s] = d
+    start = pd.Timestamp(FADE_RAMP_START_SUNDAY)
+    return sorted((s, v) for s, v in out.items() if s >= start and (before is None or s < before))
+
+
+def _ramp_stats(recs: List[Tuple[pd.Timestamp, Decimal]]) -> Tuple[Decimal, Decimal, Decimal, Decimal]:
+    """(Sharpe, total, max drawdown, drawdown now) on xyz_shadow's basis: each weekend's return on its day and every other day of the span at
+    zero, Sharpe = mean / sd (ddof 1) * sqrt(365); total and drawdowns on the compounded record, from a peak of at least 1."""
+    r = [v for _, v in recs]
+    n = (recs[-1][0] - recs[0][0]).days + 1
+    mean = sum(r, Decimal(0)) / n
+    ss = sum(((v - mean) ** 2 for v in r), Decimal(0)) + (n - len(r)) * mean ** 2
+    sd = (ss / (n - 1)).sqrt() if n > 1 else Decimal(0)
+    eq, peak, dd = Decimal(1), Decimal(1), Decimal(0)
+    for v in r:
+        eq *= 1 + v
+        peak = max(peak, eq)
+        dd = max(dd, 1 - eq / peak)
+    return (mean / sd * Decimal(365).sqrt() if sd > 0 else Decimal(0)), eq - 1, dd, 1 - eq / peak
+
+
+def _ramp_next(step: int, recs: List[Tuple[pd.Timestamp, Decimal]]) -> Tuple[int, str]:
+    """One move of the ramp after the latest weekend of recs, with `step` in force through it: a step down first, then a step up."""
+    if not recs:
+        return step, "no forward weekend yet"
+    r = [v for _, v in recs]
+    sharpe, total, dd, dd_now = _ramp_stats(recs)
+    if (len(r) >= 2 and r[-1] < FADE_RAMP_BAD_WEEKEND_LIMIT and r[-2] < FADE_RAMP_BAD_WEEKEND_LIMIT) or dd_now > FADE_RAMP_MAX_DD:
+        return max(0, step - 1), f"two weekends in a row below {FADE_RAMP_BAD_WEEKEND_LIMIT} or drawdown {dd_now:.4f} past {FADE_RAMP_MAX_DD}: down one step"
+    if step == 1 and len(r) >= FADE_RAMP_STEP2_MIN_WEEKENDS and sum(r, Decimal(0)) > 0 and min(r) >= FADE_RAMP_BAD_WEEKEND_LIMIT:
+        return 2, f"{len(r)} weekends, net {sum(r, Decimal(0))}, worst {min(r)}: up to step 2"
+    if step == 2 and len(r) >= FADE_RAMP_STEP3_MIN_WEEKENDS and sharpe > FADE_RAMP_MIN_SHARPE and total > 0 and dd < FADE_RAMP_MAX_DD:
+        return 3, f"{len(r)} weekends, Sharpe {sharpe:.3f}, total {total:.4f}, drawdown {dd:.4f}: up to step 3"
+    if step == 3:
+        sharpe, total, dd, _ = _ramp_stats(recs[-FADE_RAMP_STEP3_MIN_WEEKENDS:])
+        if not (sharpe > FADE_RAMP_MIN_SHARPE and total > 0 and dd < FADE_RAMP_MAX_DD):
+            return 2, f"last {FADE_RAMP_STEP3_MIN_WEEKENDS} weekends: Sharpe {sharpe:.3f}, total {total:.4f}, drawdown {dd:.4f}: back to step 2"
+    return step, f"held at step {step} after {len(r)} forward weekend(s)"
+
+
+def evaluate_fade_ramp_step(current_step: int, history_records) -> Tuple[int, str]:
+    """The owner's ramp after the latest forward weekend in history_records, with current_step in force through it. Pure and deterministic.
+    A step outside 0-3, or any malformed, missing, NaN or Inf record, is step 0: a bad input never reads as a larger step."""
+    if isinstance(current_step, bool) or not isinstance(current_step, int) or not 0 <= current_step < len(FADE_RAMP_STEPS):
+        return 0, f"step {current_step!r} is not a ramp step: step 0"
+    try:
+        recs = _ramp_records(history_records)
+    except Exception as e:                                  # fail closed, whatever the record holds
+        return 0, f"weekend record unreadable ({type(e).__name__}: {str(e)[:80]}): step 0"
+    return _ramp_next(current_step, recs)
+
+
+def fade_ramp_scale(state: Path, now: pd.Timestamp) -> Tuple[int, float, str]:
+    """(step, share of scored size, why) for this weekend's entry. Before FADE_RAMP_START_SUNDAY: step 0. No fade_ramp_state.json: step 1, the
+    owner's start. Otherwise its weekends before this one, replayed from step 1 one weekend at a time, held at or under its max_step. The file
+    is read as it stands, never from its .bak: unreadable, malformed, NaN or Inf anywhere is step 0, never a larger step."""
+    s = weekend_of(now)[0]
+    if s < pd.Timestamp(FADE_RAMP_START_SUNDAY):
+        return 0, FADE_RAMP_STEPS[0], f"before the ramp's first Sunday {FADE_RAMP_START_SUNDAY}: step 0"
+    p, step = Path(state) / FADE_RAMP, FADE_RAMP_DEFAULT_STEP
+    try:
+        if not p.exists():
+            return step, FADE_RAMP_STEPS[step], f"no ramp record: step {step}, the owner's start"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        cap = d.get("max_step", len(FADE_RAMP_STEPS) - 1) if isinstance(d, dict) else None
+        if isinstance(cap, bool) or not isinstance(cap, int) or not 0 <= cap < len(FADE_RAMP_STEPS):
+            raise ValueError(f"max_step {cap!r} is not a ramp step")
+        recs = _ramp_records(d.get("weekends", []), before=s)
+        why = _ramp_next(step, [])[1]
+        for i in range(len(recs)):
+            step, why = _ramp_next(step, recs[:i + 1])
+        if cap < step:
+            step, why = cap, f"{why}; held at step {cap} by max_step"
+    except Exception as e:                                  # fail closed to step 0
+        return 0, FADE_RAMP_STEPS[0], f"{FADE_RAMP} unreadable ({type(e).__name__}: {str(e)[:80]}): step 0"
+    return step, FADE_RAMP_STEPS[step], why
 
 
 def fade_sized(state: Path, now: pd.Timestamp) -> bool:
@@ -1410,8 +1532,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             base = {**base, "binance_sleeve_perps": {c: w / 2.0 for c, w in capped_carry.items()}}
             if carry_cap_notes:
                 extra_notes = extra_notes + [f"carry net cap: {n}" for n in carry_cap_notes]
-        if base is not None and net_cap:
-            extra, fade, net_k = net_caps(want, fade, fade_fixed, net_cap)
+        if base is not None and net_cap:                   # a ramped fade's size is the owner's share of scored size: counted, not cut
+            extra, fade, net_k = net_caps(want, fade, fade_fixed or fade_ramped(now), net_cap)
         if base is None:
             targets = hx.flat_targets(now)
         elif limits_only:                                  # the last scheduled pass's cuts stand, so a limit pass moves nothing it was not asked about

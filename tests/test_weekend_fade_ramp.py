@@ -1,0 +1,290 @@
+"""The weekend fade's size ramp (owner decision 2026-11-28, docs/APEX_MASTER_STRATEGY.md 14C item 3): step 1 at 25 % of scored size from
+Sunday 2026-11-29, the pre-registered step-up and step-down gates, step 0 on any unreadable record, and the limits that still act on the fade."""
+import json
+from decimal import Decimal
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from apex.live import hl_core_exec as hx
+from apex.live import stack_exec as s
+
+H = pd.Timedelta(hours=1)
+START = pd.Timestamp(s.FADE_RAMP_START_SUNDAY)
+ENTRY = START + 20 * H + pd.Timedelta(minutes=6)
+BASE = {"as_of": "2026-11-28", "capital": 0, "binance_sleeve_perps": {"BTC": 0.1, "ETH": -0.1}, "hype_sleeve": {"spot_HYPE": 0.33333, "perp_HYPE": -0.33333}}
+MIDS = {"HYPE": 50.0, "BTC": 100.0, "ETH": 10.0, "xyz:AAA": 103.0, "xyz:BBB": 104.0, "xyz:CCC": 105.0, "xyz:SP500": 50.0}   # every leg up: all shorts
+
+
+@pytest.fixture(autouse=True)
+def _no_venue_meta(monkeypatch, tmp_path):
+    for k in ("APEX_STACK_TESTNET", "HL_TESTNET_ADDRESS", "HL_TESTNET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(s, "margin_modes", lambda *a, **k: {})
+    monkeypatch.setattr(s, "usdc_rates", lambda *a, **k: {"supply": 0.03, "borrow": 0.05})
+    monkeypatch.setattr(s, "LOCK", tmp_path / ".lock")
+
+
+def recs(vals, start=START):
+    return [{"sunday": str((start + pd.Timedelta(weeks=i)).date()), "pnl": v} for i, v in enumerate(vals)]
+
+
+def stats(vals):
+    return s._ramp_stats(s._ramp_records(recs(vals)))
+
+
+def write(state, d):
+    state.mkdir(parents=True, exist_ok=True)
+    (state / s.FADE_RAMP).write_text(d if isinstance(d, str) else json.dumps(d), encoding="utf-8")
+
+
+def world(sun):
+    idx = pd.date_range(sun - pd.Timedelta(days=90), sun - pd.Timedelta(days=2), freq="D")
+    c = ["xyz:AAA", "xyz:BBB", "xyz:CCC"]
+    P = pd.DataFrame(100.0 * np.exp(np.random.default_rng(5).normal(0, 0.01, (len(idx), 3)).cumsum(axis=0)), index=idx, columns=c)
+    return {"P": P, "Q": pd.DataFrame(5e7, index=idx, columns=c), "growth": pd.Series({n: True for n in c}),
+            "H4": pd.DataFrame(100.0, index=pd.date_range(idx[0], sun - 28 * H, freq="4h"), columns=c)}
+
+
+def gross(legs):
+    return sum(abs(w) for w in legs.values())
+
+
+# ------------------------------------------------------------------------------------------------ the owner's numbers and the start
+def test_the_constants_are_the_owners_ramp():
+    assert s.FADE_RAMP_STEPS == (0.07, 0.25, 0.50, 1.00) and s.FADE_RAMP_DEFAULT_STEP == 1 and START.dayofweek == 6
+    assert (s.FADE_RAMP_STEP2_MIN_WEEKENDS, s.FADE_RAMP_STEP3_MIN_WEEKENDS) == (6, 12)
+    assert (s.FADE_RAMP_BAD_WEEKEND_LIMIT, s.FADE_RAMP_MAX_DD, s.FADE_RAMP_MIN_SHARPE) == (Decimal("-0.02"), Decimal("0.10"), Decimal("0.5"))
+    assert s.EMERGENCY_RATE == 0.004 and (s.NET_CRYPTO_CAP, s.NET_XYZ_CAP) == (0.10, 0.10) and s.FADE_RAMP_STEPS[1] * s.FADE_STRESS_MOVE <= s.FADE_STRESS_LOSS
+
+
+@pytest.mark.parametrize("now", [ENTRY, START + 28 * H - pd.Timedelta(minutes=1), ENTRY + pd.Timedelta(weeks=5)])
+def test_a_fresh_state_is_step_1_on_and_after_the_start(tmp_path, now):
+    step, k, why = s.fade_ramp_scale(tmp_path, now)
+    assert (step, k) == (1, 0.25) and "owner's start" in why and s.fade_ramped(now)
+
+
+def test_before_the_start_the_ramp_is_not_applied(tmp_path):
+    before = ENTRY - pd.Timedelta(weeks=1)
+    assert s.fade_ramp_scale(tmp_path, before)[:2] == (0, 0.07) and not s.fade_ramped(before)
+
+
+# ------------------------------------------------------------------------------------------------ step 1 -> 2
+@pytest.mark.parametrize("vals, want", [
+    ([0.01] * 6, 2),                                           # the gate, at exactly 6 weekends
+    ([0.01] * 5, 1),                                           # 5 is not enough
+    ([0.01, -0.01, 0.01, -0.01, 0.0, 0.0], 1),                 # cumulative exactly 0 is not > 0
+    ([0.005, -0.01, 0.002, 0.001, -0.004, 0.0], 1),            # cumulative below 0
+    ([0.03, -0.0201, 0.01, 0.01, 0.01, 0.01], 1),              # one weekend below -2 %
+    ([0.01, -0.02, 0.01, 0.01, 0.01, 0.01], 2),                # exactly -2 % is not below it
+    ([0.01] * 7, 2),
+])
+def test_step_1_to_2(vals, want):
+    assert s.evaluate_fade_ramp_step(1, recs(vals))[0] == want
+
+
+# ------------------------------------------------------------------------------------------------ step 2 -> 3
+LOW = [0.019, -0.018] * 6                                      # total > 0, drawdown under 10 %, Sharpe about 0.2
+DEEP = [0.019] + [-0.019] * 6 + [0.08, 0.08, 0.019, 0.019, 0.019]     # Sharpe > 0.5, total > 0, recovered, but went 10.9 % under its peak
+
+
+def test_the_series_are_what_the_gates_need():
+    sh, tot, dd, now = stats(LOW)
+    assert sh <= s.FADE_RAMP_MIN_SHARPE and tot > 0 and dd < s.FADE_RAMP_MAX_DD
+    sh, tot, dd, now = stats(DEEP)
+    assert sh > s.FADE_RAMP_MIN_SHARPE and tot > 0 and dd >= s.FADE_RAMP_MAX_DD and now <= s.FADE_RAMP_MAX_DD
+    sh, tot, dd, now = stats([-0.10])
+    assert dd == now == Decimal("0.1")                                                     # exact: no float drift at the 10 % boundary
+
+
+@pytest.mark.parametrize("vals, want", [
+    ([0.01] * 12, 3),                                          # the gate, at exactly 12 weekends
+    ([0.01] * 11, 2),
+    (LOW, 2),                                                  # Sharpe not above 0.5
+    ([0.01] * 5 + [-0.019, 0.0, -0.015, 0.0, -0.019, 0.0, 0.0], 2),     # total below 0
+    (DEEP, 2),                                                 # drawdown 10 % or more on the record
+])
+def test_step_2_to_3(vals, want):
+    assert s.evaluate_fade_ramp_step(2, recs(vals))[0] == want
+
+
+# ------------------------------------------------------------------------------------------------ step 3 holds on the last 12 weekends
+@pytest.mark.parametrize("vals, want", [
+    ([0.01] * 12, 3),
+    ([-0.019, 0.0, -0.019] + [0.01] * 12, 3),                  # an old poor stretch outside the window does not count
+    ([0.01] * 3 + LOW, 2),                                     # window Sharpe not above 0.5
+    ([0.01] * 3 + DEEP, 2),                                    # window drawdown 10 % or more
+])
+def test_step_3_holds_on_a_rolling_12_weekend_window(vals, want):
+    assert s.evaluate_fade_ramp_step(3, recs(vals))[0] == want
+
+
+# ------------------------------------------------------------------------------------------------ step down, from every step
+@pytest.mark.parametrize("step, want", [(3, 2), (2, 1), (1, 0), (0, 0)])
+@pytest.mark.parametrize("vals", [[0.01, -0.021, -0.021], [-0.019] * 6])         # two in a row below -2 %; drawdown past 10 %
+def test_a_step_down_from_every_step(step, want, vals):
+    assert s.evaluate_fade_ramp_step(step, recs(vals))[0] == want
+
+
+@pytest.mark.parametrize("vals", [[-0.021, 0.0, -0.021], [-0.02, -0.02], [-0.10]])  # not in a row; exactly -2 %; exactly 10 % drawdown
+def test_no_step_down_short_of_the_limits(vals):
+    assert s.evaluate_fade_ramp_step(2, recs(vals))[0] == 2
+
+
+def test_step_0_stays_at_0():
+    assert s.evaluate_fade_ramp_step(0, recs([0.01] * 20))[0] == 0
+
+
+# ------------------------------------------------------------------------------------------------ fail closed
+@pytest.mark.parametrize("step", [4, -1, True, 1.0, "1", None])
+def test_an_invalid_current_step_is_step_0(step):
+    assert s.evaluate_fade_ramp_step(step, recs([0.01] * 6))[0] == 0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), "abc", "NaN", True, None, [0.01], 1.5, -1.01])
+def test_an_unreadable_pnl_is_step_0(bad):
+    assert s.evaluate_fade_ramp_step(3, recs([0.01] * 11 + [bad]))[0] == 0
+
+
+@pytest.mark.parametrize("rec", [{"pnl": 0.01}, {"sunday": "2026-11-29"}, {"sunday": "2026-11-30", "pnl": 0.01},
+                                 {"sunday": "2026-11-29 05:00", "pnl": 0.01}, {"sunday": "nope", "pnl": 0.01}, "2026-11-29"])
+def test_a_malformed_weekend_is_step_0(rec):
+    assert s.evaluate_fade_ramp_step(2, recs([0.01] * 3) + [rec])[0] == 0
+
+
+@pytest.mark.parametrize("body", [
+    "{ damaged", "", "[]", '{"weekends": {}}', '{"weekends": [{"sunday": "2026-11-29", "pnl": NaN}]}',
+    '{"weekends": [{"sunday": "2026-11-29", "pnl": Infinity}]}', '{"weekends": [{"sunday": "2026-11-29", "pnl": 0.01}, {"sunday": "2026-11-29", "pnl": 0.01}]}',
+    '{"max_step": 4}', '{"max_step": -1}', '{"max_step": "3"}', '{"max_step": 1.0}', '{"max_step": true}', '{"max_step": null}',
+])
+def test_an_unreadable_ramp_file_is_step_0(tmp_path, body):
+    write(tmp_path, body)
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=1))[:2] == (0, 0.07)
+
+
+def test_a_damaged_file_never_falls_back_to_its_backup(tmp_path):
+    hx._save(tmp_path / s.FADE_RAMP, {"weekends": recs([0.01] * 12)})        # the durable writer keeps a .bak of the good version
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=20))[0] == 3 and (tmp_path / (s.FADE_RAMP + ".bak")).exists()
+    (tmp_path / s.FADE_RAMP).write_text("\x00" * 40, encoding="utf-8")       # torn by a power cut
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=20))[:2] == (0, 0.07)
+
+
+# ------------------------------------------------------------------------------------------------ the record, replayed
+def test_the_record_is_replayed_one_weekend_at_a_time_and_only_weekends_before_this_one_count(tmp_path):
+    write(tmp_path, {"weekends": list(reversed(recs([0.01] * 6)))})          # the file's order does not matter
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=5))[:2] == (1, 0.25)      # the sixth weekend is this one: not yet counted
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=6))[:2] == (2, 0.50)
+    write(tmp_path, {"weekends": recs([0.01] * 24)})
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=11))[0] == 2              # one step a weekend: 2 at the 6th, 3 not before the 12th
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=12))[:2] == (3, 1.00)
+
+
+def test_a_replayed_step_down_holds_and_step_0_is_sticky(tmp_path):
+    write(tmp_path, {"weekends": recs([0.01] * 6 + [-0.021, -0.021] + [0.01] * 10)})
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=8))[0] == 1               # 2 at the 6th, back to 1 at the 8th
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=18))[0] == 1              # its two bad weekends keep the 1 -> 2 gate shut
+    write(tmp_path, {"weekends": recs([-0.021, -0.021] + [0.01] * 20)})
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=22))[0] == 0
+
+
+def test_weekends_before_the_start_are_not_forward_weekends(tmp_path):
+    write(tmp_path, {"weekends": recs([-0.05, -0.05], start=START - pd.Timedelta(weeks=2))})
+    assert s.fade_ramp_scale(tmp_path, ENTRY)[:2] == (1, 0.25)
+
+
+@pytest.mark.parametrize("cap, want", [(0, 0), (1, 1), (2, 2), (3, 2)])
+def test_max_step_only_ever_holds_the_ramp_lower(tmp_path, cap, want):
+    write(tmp_path, {"weekends": recs([0.01] * 6), "max_step": cap})
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=6))[0] == want
+
+
+# ------------------------------------------------------------------------------------------------ the fade's entry size
+@pytest.mark.parametrize("ramp, step, k", [(None, 1, 0.25), ("{ damaged", 0, 0.07), ({"weekends": recs([0.01] * 6)}, 2, 0.50)])
+def test_the_entry_is_sized_at_the_ramps_share_of_scored_size(tmp_path, ramp, step, k):
+    now = ENTRY + pd.Timedelta(weeks=6 if step == 2 else 0)
+    sun = s.weekend_of(now)[0]
+    if ramp is not None:
+        write(tmp_path, ramp)
+    legs, why = s.fade_targets(tmp_path, now, dict(MIDS), lambda n: world(sun))
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert set(legs) == {"xyz:AAA", "xyz:BBB", "xyz:CCC"} and all(w < 0 for w in legs.values()) and gross(legs) == pytest.approx(k, abs=1e-4)
+    assert (saved["ramp_step"], saved["ramp_scale"], saved["entry_scale"], saved["stress_scale"], saved["sized"]) == (step, k, k, 0.2667, False)
+    assert saved["sunday"] == str(sun.date()) and f"ramp step {step}" in why
+
+
+def test_before_the_start_the_entry_keeps_the_prior_stress_size(tmp_path):
+    now = ENTRY - pd.Timedelta(weeks=1)
+    legs, why = s.fade_targets(tmp_path, now, dict(MIDS), lambda n: world(s.weekend_of(now)[0]))
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert gross(legs) == pytest.approx(s.FADE_STRESS_LOSS / s.FADE_STRESS_MOVE, abs=1e-4) and "ramp_step" not in saved and why == ""
+
+
+# ------------------------------------------------------------------------------------------------ the runner: net caps, margin, lock, limits
+class Setup:
+    def __init__(self, path, sun):
+        self.path, self.mids, self.rate, self.sun = path, dict(MIDS), 0.0, sun
+        self.targets = path / "targets.json"
+        path.mkdir(parents=True, exist_ok=True)
+        self.targets.write_text(json.dumps(BASE), encoding="utf-8")
+
+    def go(self, now, **k):
+        v = s.FundedPaperVenue(self.path, lambda: self.mids, lambda: {c: self.rate for c in self.mids}, now)
+        k.setdefault("loader", lambda n: world(self.sun))
+        return s.run(self.path, now, built=(v, hx.PaperSpot(self.path)), targets_path=self.targets, **k), v
+
+    def fade(self):
+        q = json.loads((self.path / "paper_venue.json").read_text(encoding="utf-8"))["qty"]
+        return {c: n * self.mids[c] / 10_000 for c, n in q.items() if c in ("xyz:AAA", "xyz:BBB", "xyz:CCC")}
+
+
+def maxed(tmp_path, sun):
+    u, want = Setup(tmp_path, sun), {"BTC": 0.05, "xyz:SP500": -0.3}
+    ex = lambda now: (dict(want), [])
+    kw = dict(extras=ex, limits=s.LIMITS_MAX, net_cap=(s.NET_CRYPTO_CAP, s.NET_XYZ_CAP), cut_order=s.MAX_CUT_ORDER)
+    u.go(sun + 1 * H, **kw)
+    return u, want, kw
+
+
+def test_the_net_cap_no_longer_cuts_a_ramped_fade_and_the_sleeves_give_way(tmp_path):
+    u, want, kw = maxed(tmp_path, START)
+    u.go(ENTRY, **kw)
+    legs, run = u.fade(), json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))
+    assert gross(legs) == pytest.approx(0.25, rel=0.02) and run["margin_fit"]["fade"] == 1.0          # 25 % of scored size, all of it short
+    q = json.loads((tmp_path / "paper_venue.json").read_text(encoding="utf-8"))["qty"]
+    assert run["net_cap"]["xyz"] == 0.0 and not q.get("xyz:SP500")                                    # the short sleeve on the same side gave way
+    assert s.fade_sized(tmp_path, START + 23 * H)
+
+
+def test_before_the_start_the_net_cap_still_cuts_the_fade(tmp_path):
+    sun = START - pd.Timedelta(weeks=1)
+    u, want, kw = maxed(tmp_path, sun)
+    u.go(sun + 20 * H + pd.Timedelta(minutes=6), **kw)
+    assert abs(sum(u.fade().values())) <= s.NET_XYZ_CAP + 1e-3                                         # the prior sizing, unchanged
+
+
+def test_the_fixed_size_holds_to_the_exit_and_the_margin_fit_still_cuts_the_entry(tmp_path):
+    u, want, kw = maxed(tmp_path, START)
+    u.go(ENTRY, **kw)
+    held = u.fade()
+    want["xyz:SP500"] = 3.0                                                                            # a sleeve that would need the fade's margin
+    u.go(START + 23 * H, **kw)
+    assert u.fade() == pytest.approx(held)                                                             # fade_sized: nothing resizes it mid-weekend
+    v, w2, kw2 = maxed(tmp_path / "tight", START)
+    v.go(ENTRY, **{**kw2, "margin_target": 0.05})
+    fit = json.loads((tmp_path / "tight" / "last_run.json").read_text(encoding="utf-8"))["margin_fit"]["fade"]
+    assert fit < 1.0 and gross(v.fade()) == pytest.approx(0.25 * fit, rel=0.05)
+
+
+def test_the_emergency_exit_and_the_drawdown_kill_still_close_a_ramped_fade(tmp_path):
+    u, want, kw = maxed(tmp_path, START)
+    u.go(ENTRY, **kw)
+    assert set(u.fade()) == {"xyz:AAA", "xyz:BBB", "xyz:CCC"}
+    r, _ = u.go(ENTRY + pd.Timedelta(minutes=20), limits_only=True, rates={"xyz:AAA": -0.02}, **kw)    # AAA is short, and shorts pay a negative rate
+    assert r["trigger"].startswith(s.EMERGENCY_PREFIX) and "xyz:AAA" not in u.fade()
+    p = tmp_path / "paper_venue.json"
+    j = json.loads(p.read_text(encoding="utf-8"))
+    j["equity"] -= 0.30 * 10_000
+    p.write_text(json.dumps(j), encoding="utf-8")
+    u.go(START + 23 * H, **kw)
+    assert hx._load(tmp_path / "risk.json").get("tripped") and u.fade() == {}
