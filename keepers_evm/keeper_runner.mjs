@@ -18,6 +18,7 @@
  *   node keeper_runner.mjs --poll-ms 3000
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +27,8 @@ import {
   ZERO_ADDRESS,
   atomicWriteJson,
   createKeeperBreaker,
+  decodeAddressAt,
+  decodeUint256At,
   errText,
   makeFailoverEvmRpc,
   parseDecimalToBigInt,
@@ -34,6 +37,17 @@ import {
 import { scanPegKeepersV2 } from "./pegkeeper_v2.mjs";
 import { scanSkyBarkRedo } from "./sky_bark_redo.mjs";
 import { BASE_CHAIN_ID, scanAvantisBase } from "./avantis_base_keeper.mjs";
+import {
+  BoundedDecodeCache,
+  DECODE_CACHE_MAX_ENTRIES,
+  DECODE_CACHE_MAX_ESTIMATED_BYTES,
+  RouteDependencyIndex,
+  canonicalDependencyContentDigest,
+  computeMonotonicLatencyBreakdown,
+  hasRelevantDependencyUpdate,
+  readMonotonicNs,
+  stripSensitiveWorkerEnv,
+} from "../deploy/multichain_route_cache_engine.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -280,9 +294,11 @@ export async function runKeeperCycle({
   ethRpc = null,
   baseRpc = null,
   broadcastFn = null,
+  accelerator = null,
   now = () => Date.now(),
 } = {}) {
   const startedMs = now();
+  const cycleMonoStartNs = accelerator ? readMonotonicNs() : null;
   const activeBreaker =
     breaker ||
     createKeeperBreaker({
@@ -434,6 +450,21 @@ export async function runKeeperCycle({
   }
 
   const totalReady = Object.values(keepers).reduce((sum, k) => sum + (k.ready || 0), 0);
+  let acceleratorTelemetry = null;
+  if (accelerator && typeof accelerator.recordCycleLatency === "function" && cycleMonoStartNs !== null) {
+    const cycleMonoEndNs = readMonotonicNs();
+    const cycleLatency = accelerator.recordCycleLatency({
+      latestLocalEventNs: cycleMonoStartNs,
+      calcStartNs: cycleMonoStartNs,
+      calcEndNs: cycleMonoEndNs,
+      decisionNs: cycleMonoEndNs,
+      snapshotInsertedNs: cycleMonoStartNs,
+    });
+    acceleratorTelemetry = {
+      cycleLatency,
+      stats: typeof accelerator.stats === "function" ? accelerator.stats() : null,
+    };
+  }
   const statusDoc = jsonSafe({
     schema: SCHEMA,
     mode: "DRY_RUN_SIMULATION_ONLY",
@@ -447,6 +478,7 @@ export async function runKeeperCycle({
     broadcastedCount: broadcastAttempts.filter((a) => a.broadcasted).length,
     broadcastAttempts,
     keepers,
+    ...(acceleratorTelemetry ? { accelerator: acceleratorTelemetry } : {}),
   });
 
   // Persist atomic status & rotated redacted events log
@@ -467,6 +499,334 @@ export async function runKeeperCycle({
   );
 
   return statusDoc;
+}
+
+// -----------------------------------------------------------------------------
+// Wave 27 PR 12: EVM Keeper State-Decode Cache, Selective Invalidation & Monotonic Latency Accelerator
+// -----------------------------------------------------------------------------
+
+const KEEPER_PROTOCOLS = Object.freeze(
+  new Set(["curve_pegkeeper_v2", "sky_dog_clipper", "avantis_base"]),
+);
+
+/**
+ * Fail-closed disarmed guard for the EVM keeper accelerator:
+ * `KEEPER_LIVE_ARMED` must be unset, empty, or `"0"`.
+ */
+export function assertKeeperDisarmed(env = process.env) {
+  const raw = env?.KEEPER_LIVE_ARMED;
+  if (raw === undefined || raw === null || raw === "" || raw === "0") {
+    return false;
+  }
+  const err = new RangeError(
+    `LIVE_ARMED_REFUSED: KEEPER_LIVE_ARMED must be 0 in Lane A (got ${redactUrl(String(raw)).slice(0, 16)})`,
+  );
+  err.code = "LIVE_ARMED_REFUSED";
+  throw err;
+}
+
+function sha256OfBytes(bytes) {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+function defaultKeeperStateDecoder(protocol, rawBytes) {
+  const hex = `0x${Buffer.from(rawBytes).toString("hex")}`;
+  if (protocol === "curve_pegkeeper_v2") {
+    return {
+      protocol,
+      estimatedCallerProfitRaw: decodeUint256At(hex, 0),
+      lastChangeS: decodeUint256At(hex, 1),
+      actionDelayS: decodeUint256At(hex, 2),
+      debtRaw: decodeUint256At(hex, 3),
+    };
+  }
+  if (protocol === "sky_dog_clipper") {
+    return {
+      protocol,
+      pos: decodeUint256At(hex, 0),
+      tabRad: decodeUint256At(hex, 1),
+      lotWad: decodeUint256At(hex, 2),
+      usr: decodeAddressAt(hex, 3),
+      tic: decodeUint256At(hex, 4),
+      topRay: decodeUint256At(hex, 5),
+    };
+  }
+  if (protocol === "avantis_base") {
+    const dirWord = decodeUint256At(hex, 4);
+    if (dirWord !== 0n && dirWord !== 1n) {
+      throw new RangeError(`avantis_base isLong bool word invalid: ${dirWord}`);
+    }
+    return {
+      protocol,
+      collateralUsdWad: decodeUint256At(hex, 0),
+      openPriceUsdWad: decodeUint256At(hex, 1),
+      tpPriceUsdWad: decodeUint256At(hex, 2),
+      slPriceUsdWad: decodeUint256At(hex, 3),
+      isLong: dirWord === 1n,
+    };
+  }
+  throw new RangeError(`unsupported keeper protocol: ${redactUrl(String(protocol)).slice(0, 48)}`);
+}
+
+/**
+ * Creates a strictly disarmed (`KEEPER_LIVE_ARMED=0`) EVM Keeper accelerator wiring
+ * `deploy/multichain_route_cache_engine.mjs` cleanly into `keepers_evm`:
+ *   - `BoundedDecodeCache` (4096 entries / 96 MiB dual-bounded LRU) for Curve PegKeeperV2,
+ *     Sky Dog/Clipper, and Avantis Base state buffer decodes.
+ *   - `RouteDependencyIndex` selective vault/pool/trade invalidation (block-only refreshes
+ *     with unchanged content digest trigger zero invalidations).
+ *   - `stripSensitiveWorkerEnv` worker/child env credential stripping.
+ *   - `computeMonotonicLatencyBreakdown` (`process.hrtime.bigint()`) strictly isolating
+ *     uncalibrated provider wall clocks from local queue/decode/decision timings.
+ */
+export function createEvmKeeperAccelerator({
+  env = process.env,
+  decodeCache = null,
+  depIndex = null,
+  maxDecodeEntries = DECODE_CACHE_MAX_ENTRIES,
+  maxDecodeBytes = DECODE_CACHE_MAX_ESTIMATED_BYTES,
+  maxLatencySamples = 2_048,
+  clockNs = readMonotonicNs,
+} = {}) {
+  assertKeeperDisarmed(env);
+  if (typeof clockNs !== "function") {
+    throw new TypeError("clockNs must be a function returning BigInt nanoseconds");
+  }
+  if (!Number.isSafeInteger(maxLatencySamples) || maxLatencySamples < 1) {
+    throw new RangeError("maxLatencySamples must be a positive safe integer");
+  }
+
+  const activeDecodeCache =
+    decodeCache instanceof BoundedDecodeCache
+      ? decodeCache
+      : new BoundedDecodeCache({
+          maxEntries: maxDecodeEntries,
+          maxEstimatedBytes: maxDecodeBytes,
+        });
+  const activeDepIndex = depIndex instanceof RouteDependencyIndex ? depIndex : new RouteDependencyIndex();
+
+  const depSnapshots = new Map(); // depId -> { depId, contentHash, dep, blockNumber, lastRefreshedBlock, insertedMonoNs, rawBytes }
+  const targetMeta = new Map(); // targetId -> { targetId, protocol, deps: Set<string> }
+  const latencyLog = [];
+  let currentBlockNumber = null;
+  let latestLocalEventNs = null;
+
+  function assertProtocol(protocol) {
+    const p = String(protocol || "").toLowerCase();
+    if (!KEEPER_PROTOCOLS.has(p)) {
+      throw new RangeError(
+        `unsupported keeper protocol "${redactUrl(p).slice(0, 48)}" (expected curve_pegkeeper_v2, sky_dog_clipper, or avantis_base)`,
+      );
+    }
+    return p;
+  }
+
+  function readClockStrict() {
+    const t = clockNs();
+    if (typeof t !== "bigint" || t < 0n) {
+      throw new RangeError("clockNs() must return a non-negative BigInt");
+    }
+    return t;
+  }
+
+  function recordLatency(breakdown) {
+    latencyLog.push(breakdown);
+    if (latencyLog.length > maxLatencySamples) {
+      latencyLog.splice(0, latencyLog.length - maxLatencySamples);
+    }
+    return breakdown;
+  }
+
+  function latestSnapshotStampFor(depIds, fallbackNs) {
+    let newest = null;
+    for (const id of depIds) {
+      const snap = depSnapshots.get(id);
+      if (snap && (newest === null || snap.insertedMonoNs > newest)) {
+        newest = snap.insertedMonoNs;
+      }
+    }
+    return newest ?? fallbackNs;
+  }
+
+  function registerTarget(targetId, dependencies, { protocol = "curve_pegkeeper_v2" } = {}) {
+    const p = assertProtocol(protocol);
+    activeDepIndex.register(targetId, dependencies);
+    const deps = activeDepIndex.dependenciesOf(targetId);
+    targetMeta.set(targetId, { targetId, protocol: p, deps });
+    return deps;
+  }
+
+  function unregisterTarget(targetId) {
+    activeDepIndex.unregister(targetId);
+    return targetMeta.delete(targetId);
+  }
+
+  function ingestStateUpdate({
+    blockNumber,
+    updates = [],
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const eventMonoNs = readClockStrict();
+    const contentChangedDeps = [];
+    let blockOnlyRefreshes = 0;
+
+    for (const u of updates) {
+      if (!u || typeof u !== "object") continue;
+      const depId = u.depId ?? u.vaultId ?? u.poolId ?? u.address ?? u.id;
+      if (typeof depId !== "string" || depId.length === 0) {
+        throw new RangeError("keeper state update requires depId / vaultId / poolId / address / id");
+      }
+      const prev = depSnapshots.get(depId);
+      let dataSha256 = u.dataSha256;
+      if (dataSha256 === undefined && u.contentHash === undefined && u.stateHash === undefined && u.digest === undefined) {
+        if (u.rawBytes instanceof Uint8Array) {
+          dataSha256 = sha256OfBytes(u.rawBytes);
+        }
+      }
+      const dep = {
+        address: depId,
+        dataSha256,
+        contentHash: u.contentHash ?? u.stateHash ?? u.digest,
+        owner: u.protocol ?? u.owner ?? prev?.dep?.owner ?? "keepers_evm",
+        missing: u.missing === true,
+      };
+      const contentHash = canonicalDependencyContentDigest([dep]);
+
+      if (prev && prev.contentHash === contentHash) {
+        prev.lastRefreshedBlock = blockNumber;
+        blockOnlyRefreshes += 1;
+      } else {
+        if (prev?.rawBytes instanceof Uint8Array && prev.rawBytes !== u.rawBytes) {
+          activeDecodeCache.delete(prev.rawBytes);
+        }
+        contentChangedDeps.push(depId);
+        depSnapshots.set(depId, {
+          depId,
+          contentHash,
+          dep,
+          blockNumber,
+          lastRefreshedBlock: blockNumber,
+          insertedMonoNs: eventMonoNs,
+          rawBytes: u.rawBytes instanceof Uint8Array ? u.rawBytes : null,
+        });
+      }
+    }
+
+    currentBlockNumber = blockNumber;
+    latestLocalEventNs = eventMonoNs;
+
+    const affected = activeDepIndex.routesAffectedBy(contentChangedDeps);
+    const affectedTargets = [...affected]
+      .filter((tid) => hasRelevantDependencyUpdate(targetMeta.get(tid)?.deps ?? [], contentChangedDeps))
+      .sort();
+
+    return {
+      blockNumber,
+      eventMonoNs,
+      totalUpdates: updates.length,
+      contentChangedDeps,
+      blockOnlyRefreshes,
+      affectedTargets,
+      unaffectedTargetsCount: targetMeta.size - affectedTargets.length,
+      providerCreatedAtWallMs,
+      localReceiptWallMs,
+    };
+  }
+
+  function decodeState({
+    protocol,
+    targetId = null,
+    rawBytes,
+    decoderKey = null,
+    decoder = null,
+    depIds = null,
+    eventMonoNs = null,
+    snapshotInsertedNs = null,
+    providerCreatedAtWallMs = null,
+    localReceiptWallMs = null,
+  } = {}) {
+    const p = assertProtocol(protocol);
+    if (!(rawBytes instanceof Uint8Array)) {
+      throw new TypeError("decodeState requires rawBytes as a Buffer / Uint8Array");
+    }
+    const cacheKey = `${p}:${decoderKey ?? targetId ?? "state"}`;
+    const decodeFn = typeof decoder === "function" ? () => decoder(rawBytes) : () => defaultKeeperStateDecoder(p, rawBytes);
+
+    const calcStartNs = readClockStrict();
+    const wasCached = activeDecodeCache.has(rawBytes, cacheKey);
+    const value = activeDecodeCache.decode(rawBytes, cacheKey, decodeFn);
+    const calcEndNs = readClockStrict();
+    const decisionNs = readClockStrict();
+
+    const resolvedDepIds = Array.isArray(depIds)
+      ? depIds
+      : targetId && targetMeta.has(targetId)
+        ? [...targetMeta.get(targetId).deps]
+        : [];
+    const effectiveEventNs = eventMonoNs !== null ? eventMonoNs : (latestLocalEventNs ?? calcStartNs);
+    const effectiveSnapNs =
+      snapshotInsertedNs !== null
+        ? snapshotInsertedNs
+        : latestSnapshotStampFor(resolvedDepIds, effectiveEventNs);
+
+    const latency = recordLatency(
+      computeMonotonicLatencyBreakdown({
+        latestLocalEventNs: effectiveEventNs,
+        calcStartNs,
+        calcEndNs,
+        decisionNs,
+        snapshotInsertedNs: effectiveSnapNs,
+        providerCreatedAtWallMs,
+        localReceiptWallMs,
+      }),
+    );
+
+    return {
+      dryRunOnly: true,
+      liveArmed: false,
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+      protocol: p,
+      targetId,
+      cacheKey,
+      hit: wasCached,
+      value,
+      blockNumber: currentBlockNumber,
+      latency,
+    };
+  }
+
+  function recordCycleLatency(obs) {
+    return recordLatency(computeMonotonicLatencyBreakdown(obs));
+  }
+
+  function sanitizeWorkerEnv(rawEnv = env, opts = {}) {
+    return stripSensitiveWorkerEnv(rawEnv, opts);
+  }
+
+  return Object.freeze({
+    decodeCache: activeDecodeCache,
+    depIndex: activeDepIndex,
+    registerTarget,
+    unregisterTarget,
+    ingestStateUpdate,
+    decodeState,
+    recordCycleLatency,
+    sanitizeWorkerEnv,
+    getDependencySnapshot: (depId) => depSnapshots.get(depId) ?? null,
+    stats: () => ({
+      dryRunOnly: true,
+      liveArmed: false,
+      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+      blockNumber: currentBlockNumber,
+      trackedDependencies: depSnapshots.size,
+      registeredTargets: targetMeta.size,
+      depIndexSize: activeDepIndex.size,
+      decodeCache: activeDecodeCache.stats(),
+      latencyCount: latencyLog.length,
+      latestLatency: latencyLog.at(-1) ?? null,
+    }),
+  });
 }
 
 // -----------------------------------------------------------------------------
