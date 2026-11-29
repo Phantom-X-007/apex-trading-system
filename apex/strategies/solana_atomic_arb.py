@@ -1,29 +1,52 @@
-"""Solana Jito Atomic Bundle & Cross-Venue DEX/Perp Arbitrage Simulator.
+"""Solana Jito Atomic Bundle & Cross-Venue DEX/Perp Arbitrage Simulator (v2).
 
-Pure causal simulation engine (stdlib + numpy only; zero I/O, zero network calls,
-zero signing or account credentials). Implements the formal specification in
-``docs/pending/SOLANA_ATOMIC_ARB_SPEC.md`` per ``docs/GROUND_TRUTH.md`` §5-§6:
+Pure causal simulation engine (pure stdlib math/hash/json + numpy only; zero I/O,
+zero network calls, zero signing or account credentials). Implements the formal
+specification in ``docs/pending/SOLANA_ATOMIC_ARB_SPEC.md`` per
+``docs/GROUND_TRUTH.md`` §5-§6, upgraded in v2 with exact integer / ``Decimal``
+multi-protocol Solana quoting:
 
-1. Exact constant-product (``cpmm``) and bounded active-tick concentrated-liquidity
-   (``clmm_band``) single-hop and multi-hop swap pricing with conservative band-cap
-   clamping.
-2. Atomic flash-liquidity cyclic arbitrage economics comparing Jito atomic bundles
-   (off-chain revert protection, zero failed-tx gas/tip burn) against non-atomic
-   public priority-fee submission (expected on-chain revert burn).
-3. Deterministic borrow-size optimization over unimodal cyclic surplus curves.
-4. Cross-venue Solana DEX vs. Hyperliquid perp basis evaluation using full L2
-   order-book walks (strictly prohibiting mid-price fills) and volatility-scaled
-   bridge/settlement delay-drift penalties.
-5. Single-pass strictly chronological causal stream scanner with explicit clock-domain
-   separation (``event_ms`` vs. ``recv_ms``) and staleness guards.
+1. Backwards-compatible constant-product (``cpmm``) and bounded active-tick
+   concentrated-liquidity (``clmm_band``) swap pricing, Jito bundle vs. public tx
+   economics, borrow-size optimization, cross-venue Solana DEX vs. Hyperliquid perp
+   L2 basis walks, and chronological stream scanning.
+2. Exact integer / ``Decimal`` multi-protocol quoting (zero float drift, floor
+   outputs, ceiling fees):
+   - Multi-tick Q64.64 CLMM (``quote_clmm_multi_tick``) crossing multiple initialized
+     ticks with signed liquidity deltas, immutable base + dynamic/adaptive ``fee_ppm``,
+     and optional Token-2022 epoch-aware ``TransferFeeConfig`` on input/output mints.
+   - Meteora DLMM directional discrete bins (``quote_dlmm_directional_bins``) with
+     strict directional traversal from ``active_id`` (ignoring opposite-side bins)
+     and variable volatility fee strictly pinned to explicit ``clock_unix_ts``.
+   - Exact integer CPMM / PumpSwap quoting (``quote_cpmm_exact``).
+   - Real Kamino reserve flash-loan fee (``calculate_kamino_flash_fee_lamports``) via
+     exact ``Decimal`` ``ROUND_CEILING`` with fail-closed rejection of disabled
+     ``u64::MAX`` reserves, reserving ``0 bp`` strictly for verified MarginFi V2.
+   - Non-negotiable Drift protocol blocklist across every pool, route, flash-loan,
+     pre-screen, and beam-search entry point.
+3. Bounded dynamic liquidity-aware beam search (``search_liquidity_aware_route``),
+   exact rational fee-adjusted 2-4 hop cycle pre-screen
+   (``fee_adjusted_cycle_prescreen``), cryptographic ``prefix_sha256`` causality
+   proof (``prove_causality_prefix_sha256``), and deterministic viewer-safe snapshot
+   export (``schema = "apex.solana_arb_engine.v2"``).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, localcontext
+import hashlib
+import json
 import math
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 import numpy as np
+
+SCHEMA_VERSION: str = "apex.solana_arb_engine.v2"
+ENGINE_ID: str = "solana_atomic_arb"
+ENGINE_VERSION: str = "2.0.0"
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
 
 PoolType = Literal["cpmm", "clmm_band"]
 ExecutionMode = Literal["jito_bundle", "public_tx"]
@@ -35,6 +58,59 @@ SECONDS_PER_YEAR: float = 365.0 * 24.0 * 3600.0
 HL_MIN_ORDER_USD: float = 10.0  # docs/GROUND_TRUTH.md §1.1
 USD_STABLECOINS: frozenset[str] = frozenset({"USDC", "USDT", "USD", "USDS"})
 _GOLDEN_INV_PHI: float = (math.sqrt(5.0) - 1.0) / 2.0
+
+# Non-negotiable Drift blocklist (hard-blocked across all pools, routes, flash loans & beam search)
+DRIFT_PROGRAM_ID: str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+BLOCKED_DRIFT_IDENTIFIERS: frozenset[str] = frozenset({
+    "drift",
+    "drift_v2",
+    "driftv2",
+    "drift-v2",
+    "drift_protocol",
+    "driftprotocol",
+    DRIFT_PROGRAM_ID.lower(),
+})
+
+
+class DriftBlockedError(ValueError):
+    """Raised whenever a blocked Drift protocol venue, pool, or program ID is supplied."""
+
+
+def _tokenize_identifier(raw: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in raw.lower():
+        if ch.isalnum():
+            buf.append(ch)
+        else:
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tuple(tokens)
+
+
+def is_drift_blocked(value: Any) -> bool:
+    """Return True if ``value`` references blocked Drift / Drift V2 / Drift program ID."""
+    if value is None or not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if not norm:
+        return False
+    if norm in BLOCKED_DRIFT_IDENTIFIERS or DRIFT_PROGRAM_ID.lower() in norm:
+        return True
+    tokens = _tokenize_identifier(norm)
+    return any(tok in ("drift", "driftv2", "driftprotocol") for tok in tokens)
+
+
+def assert_not_drift(*values: Any, context: str = "solana_atomic_arb") -> None:
+    """Fail closed with ``DriftBlockedError`` if any supplied identifier references Drift."""
+    for val in values:
+        if is_drift_blocked(val):
+            raise DriftBlockedError(
+                f"Drift protocol is hard-blocked ({context}): rejected {val!r}"
+            )
 
 
 def _is_finite(val: float) -> bool:
@@ -96,6 +172,7 @@ class SolanaPool:
     def __post_init__(self) -> None:
         if not self.pool_id or not self.venue:
             raise ValueError("pool_id and venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, context="SolanaPool")
         if not self.token0 or not self.token1 or self.token0 == self.token1:
             raise ValueError("token0 and token1 must be distinct non-empty symbols")
         if self.pool_type not in ("cpmm", "clmm_band"):
@@ -237,6 +314,7 @@ def simulate_hop(pool: SolanaPool, amount_in: float, zero_for_one: bool) -> HopR
     Returns exact ``amount_out``, ``effective_px``, ``price_impact_bp`` (curve impact
     excluding pool fee so impact -> 0 as amount_in -> 0+), and ``exhausted_band``.
     """
+    assert_not_drift(pool.pool_id, pool.venue, context="simulate_hop")
     if not _is_finite(amount_in) or float(amount_in) <= 0.0:
         raise ValueError(f"amount_in must be positive and finite, got {amount_in!r}")
     amt_in = float(amount_in)
@@ -400,10 +478,11 @@ def _resolve_route_steps(
                         f"disconnected route: token {cur_tok!r} not in pool {p.pool_id} ({p.token0}/{p.token1})"
                     )
 
-    # Validate strict token continuity and reject repeated pool IDs (prevents stale-reserve reuse)
+    # Validate strict token continuity, Drift blocklist, and reject repeated pool IDs (prevents stale-reserve reuse)
     seen_pool_ids: set[str] = set()
     cur = resolved_start
     for idx, (pool, zfo) in enumerate(steps):
+        assert_not_drift(pool.pool_id, pool.venue, context=f"route_hop_{idx}")
         if pool.pool_id in seen_pool_ids:
             raise ValueError(
                 f"repeated pool_id {pool.pool_id!r} at hop {idx}: cannot reuse a pool snapshot's initial reserves"
@@ -1478,6 +1557,8 @@ def scan_solana_stream(
         explicit_routes = []
         for r in routes:
             rt_tuple = tuple(r)
+            for pid in rt_tuple:
+                assert_not_drift(pid, context="scan_solana_stream_route")
             if len(set(rt_tuple)) != len(rt_tuple):
                 raise ValueError(f"route {rt_tuple!r} contains repeated pool_id")
             explicit_routes.append(rt_tuple)
@@ -1735,3 +1816,2558 @@ def scan_solana_stream(
         stale_rejections=stale_rejections,
         total_expected_profit_usd=total_ev,
     )
+
+
+
+# ===========================================================================
+# v2 Institutional Exact Integer / Decimal Multi-Protocol Solana Arb Engine
+# ===========================================================================
+#
+# Zero float drift, floor outputs, ceiling fees, explicit clock pinning
+# (never wall-clock), non-negotiable Drift blocklist, Token-2022 epoch-aware
+# transfer fees, Kamino Decimal ROUND_CEILING flash fees, bounded beam search,
+# cryptographic prefix_sha256 causality proof, and viewer-safe snapshot export.
+
+Q64: int = 1 << 64
+U64_MAX: int = (1 << 64) - 1
+BPS_DENOM_INT: int = 10_000
+FEE_RATE_DENOM_PPM: int = 1_000_000
+
+MIN_CLMM_TICK: int = -443_636
+MAX_CLMM_TICK: int = 443_636
+
+# Exact Q128.128 powers floor(2^128 / 1.0001^(2^k / 2)) for k in 0..18
+_TICK_Q128_FACTORS: tuple[int, ...] = (
+    0xFFFCB933BD6FAD37AA2D162D1A594001,
+    0xFFF97272373D413259A46990580E2139,
+    0xFFF2E50F5F656932EF12357CF3C7FDCB,
+    0xFFE5CACA7E10E4E61C3624EAA0941CCF,
+    0xFFCB9843D60F6159C9DB58835C926643,
+    0xFF973B41FA98C081472E6896DFB254BF,
+    0xFF2EA16466C96A3843EC78B326B52860,
+    0xFE5DEE046A99A2A811C461F1969C3052,
+    0xFCBE86C7900A88AEDCFFC83B479AA3A3,
+    0xF987A7253AC413176F2B074CF7815E53,
+    0xF3392B0822B70005940C7A398E4B70F2,
+    0xE7159475A2C29B7443B29C7FA6E889D8,
+    0xD097F3BDFD2022B8845AD8F792AA5825,
+    0xA9F746462D870FDF8A65DC1F90E061E4,
+    0x70D869A156D2A1B890BB3DF62BAF32F6,
+    0x31BE135F97D08FD981231505542FCFA5,
+    0x09AA508B5B7A84E1C677DE54F3E99BC8,
+    0x005D6AF8DEDB81196699C329225EE604,
+    0x00002216E584F5FA1EA926041BEDFE97,
+)
+
+# Meteora DLMM exact on-chain fee constants
+DLMM_FEE_PRECISION: int = 1_000_000_000          # 10^9
+DLMM_MAX_FEE_RATE: int = 100_000_000             # 10% (10^8 / 10^9)
+DLMM_VARIABLE_FEE_SCALE: int = 100_000_000_000   # 10^11
+DLMM_MAX_BIN_STEP: int = 10_000
+DLMM_MIN_BIN_ID: int = -443_636
+DLMM_MAX_BIN_ID: int = 443_636
+
+# Kamino Klend & MarginFi V2 flash-loan protocol constants
+KAMINO_FLASH_LOAN_DISABLED_SF: int = U64_MAX     # (1 << 64) - 1 sentinel = disabled
+KAMINO_SF_SCALE: int = 1 << 60                   # Kamino Q60 scaled fraction
+KAMINO_KLEND_PROGRAM_ID: str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+MARGINFI_V2_PROGRAM_ID: str = "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA"
+FLASH_LOAN_ZERO_BP_PROVIDERS: frozenset[str] = frozenset({"marginfi_v2"})
+
+_EXACT_DEC_PREC: int = 96
+_SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
+    "priv",
+    "secret",
+    "seed",
+    "pass",
+    "cookie",
+    "auth",
+    "api_key",
+    "apikey",
+    "bearer",
+    "pem",
+    "cred",
+    "dsn",
+    "endpoint",
+)
+
+
+def _require_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Strictly require a plain/numpy integer (never bool, np.bool_, float, or str)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be an integer, not bool: {value!r}")
+    if not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an exact integer, got {type(value).__name__}: {value!r}")
+    out = int(value)
+    if min_value is not None and out < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {out}")
+    if max_value is not None and out > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {out}")
+    return out
+
+
+def _require_decimal(
+    value: Any,
+    name: str,
+    *,
+    allow_float: bool = False,
+    min_value: Decimal | None = None,
+    strictly_positive: bool = False,
+) -> Decimal:
+    """Strictly parse a finite Decimal (refuses bool, NaN, Inf, and float by default)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a Decimal/int, not bool: {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, np.integer)):
+        dec = Decimal(int(value))
+    elif isinstance(value, str):
+        try:
+            dec = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid Decimal string: {value!r}") from exc
+    elif allow_float and isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(str(fval))
+    else:
+        raise TypeError(
+            f"{name} must be an exact Decimal, int, or decimal string (no float drift), "
+            f"got {type(value).__name__}"
+        )
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {dec!r}")
+    if strictly_positive and dec <= Decimal(0):
+        raise ValueError(f"{name} must be strictly positive, got {dec!r}")
+    if min_value is not None and dec < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {dec!r}")
+    return dec
+
+
+def _ceil_div(numerator: int, denominator: int) -> int:
+    """Exact integer ceiling division for non-negative numerator and positive denominator."""
+    if denominator <= 0:
+        raise ValueError(f"denominator must be positive, got {denominator}")
+    if numerator < 0:
+        raise ValueError(f"numerator must be non-negative, got {numerator}")
+    if numerator == 0:
+        return 0
+    return (numerator + denominator - 1) // denominator
+
+
+def tick_to_sqrt_price_x64(tick: int) -> int:
+    """Exact Q64.64 sqrt(1.0001^tick) * 2^64 matching Orca Whirlpool / Raydium CLMM."""
+    t = _require_int(tick, "tick", min_value=MIN_CLMM_TICK, max_value=MAX_CLMM_TICK)
+    abs_tick = -t if t < 0 else t
+    ratio = _TICK_Q128_FACTORS[0] if (abs_tick & 1) else (1 << 128)
+    for bit in range(1, 19):
+        if abs_tick & (1 << bit):
+            ratio = (ratio * _TICK_Q128_FACTORS[bit]) >> 128
+    if t > 0:
+        ratio = ((1 << 256) - 1) // ratio
+        return (ratio >> 64) + (1 if (ratio & U64_MAX) else 0)
+    return ratio >> 64
+
+
+MIN_SQRT_PRICE_X64: int = tick_to_sqrt_price_x64(MIN_CLMM_TICK)
+MAX_SQRT_PRICE_X64: int = tick_to_sqrt_price_x64(MAX_CLMM_TICK)
+
+
+def bin_id_to_price_x64(bin_id: int, bin_step: int) -> int:
+    """Exact Q64.64 Meteora DLMM bin price floor((1 + bin_step/10000)^bin_id * 2^64)."""
+    bid = _require_int(bin_id, "bin_id", min_value=DLMM_MIN_BIN_ID, max_value=DLMM_MAX_BIN_ID)
+    step = _require_int(bin_step, "bin_step", min_value=1, max_value=DLMM_MAX_BIN_STEP)
+    if bid == 0:
+        return Q64
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_DEC_PREC
+        base = Decimal(BPS_DENOM_INT + step) / Decimal(BPS_DENOM_INT)
+        price_dec = (base ** bid) * Decimal(Q64)
+        if not price_dec.is_finite() or price_dec < Decimal(1):
+            raise ValueError(f"bin price underflow/invalid for bin_id={bid}, bin_step={step}")
+        px = int(price_dec)
+    if px < 1 or px > (1 << 192):
+        raise ValueError(f"bin price_x64 out of safe Q64 bounds for bin_id={bid}, bin_step={step}")
+    return px
+
+
+# ---------------------------------------------------------------------------
+# Token-2022 Epoch-Aware TransferFeeConfig
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TransferFee:
+    """Single SPL Token-2022 epoch transfer fee schedule."""
+
+    epoch: int
+    maximum_fee: int
+    transfer_fee_basis_points: int
+
+    def __post_init__(self) -> None:
+        _require_int(self.epoch, "epoch", min_value=0)
+        _require_int(self.maximum_fee, "maximum_fee", min_value=0)
+        _require_int(
+            self.transfer_fee_basis_points,
+            "transfer_fee_basis_points",
+            min_value=0,
+            max_value=BPS_DENOM_INT,
+        )
+
+
+@dataclass(frozen=True)
+class TransferFeeConfig:
+    """Epoch-aware SPL Token-2022 TransferFeeConfig extension."""
+
+    older_transfer_fee: TransferFee
+    newer_transfer_fee: TransferFee
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.older_transfer_fee, TransferFee):
+            raise TypeError("older_transfer_fee must be a TransferFee")
+        if not isinstance(self.newer_transfer_fee, TransferFee):
+            raise TypeError("newer_transfer_fee must be a TransferFee")
+        if self.newer_transfer_fee.epoch < self.older_transfer_fee.epoch:
+            raise ValueError("newer_transfer_fee.epoch must be >= older_transfer_fee.epoch")
+
+    @classmethod
+    def simple(
+        cls,
+        transfer_fee_basis_points: int,
+        maximum_fee: int,
+        *,
+        epoch: int = 0,
+    ) -> "TransferFeeConfig":
+        """Convenience constructor when older and newer epoch schedules match."""
+        fee = TransferFee(
+            epoch=_require_int(epoch, "epoch", min_value=0),
+            maximum_fee=_require_int(maximum_fee, "maximum_fee", min_value=0),
+            transfer_fee_basis_points=_require_int(
+                transfer_fee_basis_points,
+                "transfer_fee_basis_points",
+                min_value=0,
+                max_value=BPS_DENOM_INT,
+            ),
+        )
+        return cls(older_transfer_fee=fee, newer_transfer_fee=fee)
+
+    def active_fee(self, current_epoch: int) -> TransferFee:
+        """Select active SPL Token-2022 fee schedule for ``current_epoch``."""
+        ep = _require_int(current_epoch, "current_epoch", min_value=0)
+        if ep >= self.newer_transfer_fee.epoch:
+            return self.newer_transfer_fee
+        return self.older_transfer_fee
+
+
+def calculate_token2022_transfer_fee(
+    pre_fee_amount: int,
+    config: TransferFeeConfig | None,
+    current_epoch: int | None,
+) -> tuple[int, int]:
+    """Return ``(post_fee_amount, fee_amount)`` with exact SPL Token-2022 ceiling fee.
+
+    Fails closed if ``config`` is provided without an explicit non-negative
+    ``current_epoch``.
+    """
+    amt = _require_int(pre_fee_amount, "pre_fee_amount", min_value=0)
+    if config is None:
+        return amt, 0
+    if not isinstance(config, TransferFeeConfig):
+        raise TypeError("config must be a TransferFeeConfig or None")
+    if current_epoch is None:
+        raise ValueError("current_epoch is required when Token-2022 TransferFeeConfig is active")
+    active = config.active_fee(current_epoch)
+    bps = active.transfer_fee_basis_points
+    if amt == 0 or bps == 0:
+        return amt, 0
+    if bps == BPS_DENOM_INT:
+        fee = min(amt, active.maximum_fee)
+    else:
+        raw_fee = _ceil_div(amt * bps, BPS_DENOM_INT)
+        fee = min(raw_fee, active.maximum_fee)
+    return amt - fee, fee
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact Multi-Tick Q64.64 CLMM Quoting (quote_clmm_multi_tick)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ClmmTick:
+    """Initialized CLMM tick with signed ``liquidity_net`` delta."""
+
+    tick_index: int
+    liquidity_net: int
+    sqrt_price_x64: int | None = None
+
+    def __post_init__(self) -> None:
+        t = _require_int(self.tick_index, "tick_index", min_value=MIN_CLMM_TICK, max_value=MAX_CLMM_TICK)
+        _require_int(self.liquidity_net, "liquidity_net")
+        if self.sqrt_price_x64 is not None:
+            _require_int(
+                self.sqrt_price_x64,
+                "sqrt_price_x64",
+                min_value=MIN_SQRT_PRICE_X64,
+                max_value=MAX_SQRT_PRICE_X64,
+            )
+        else:
+            object.__setattr__(self, "sqrt_price_x64", tick_to_sqrt_price_x64(t))
+
+    @property
+    def resolved_sqrt_price_x64(self) -> int:
+        assert self.sqrt_price_x64 is not None
+        return self.sqrt_price_x64
+
+
+@dataclass(frozen=True)
+class AdaptiveFeeConfig:
+    """Immutable Orca/Raydium dynamic volatility surcharge configuration (explicit clock)."""
+
+    filter_period: int
+    decay_period: int
+    reduction_factor: int
+    adaptive_fee_control_factor: int
+    max_volatility_accumulator: int
+    tick_group_size: int
+    volatility_accumulator: int = 0
+    volatility_reference: int = 0
+    tick_group_index_reference: int = 0
+    last_reference_update_ts: int = 0
+    max_total_fee_ppm: int = 100_000  # 10% cap
+
+    def __post_init__(self) -> None:
+        fp = _require_int(self.filter_period, "filter_period", min_value=0)
+        _require_int(self.decay_period, "decay_period", min_value=fp)
+        _require_int(self.reduction_factor, "reduction_factor", min_value=0, max_value=BPS_DENOM_INT)
+        _require_int(self.adaptive_fee_control_factor, "adaptive_fee_control_factor", min_value=0)
+        _require_int(self.max_volatility_accumulator, "max_volatility_accumulator", min_value=0)
+        _require_int(self.tick_group_size, "tick_group_size", min_value=1)
+        _require_int(self.volatility_accumulator, "volatility_accumulator", min_value=0)
+        _require_int(self.volatility_reference, "volatility_reference", min_value=0)
+        _require_int(self.tick_group_index_reference, "tick_group_index_reference")
+        _require_int(self.last_reference_update_ts, "last_reference_update_ts", min_value=0)
+        _require_int(self.max_total_fee_ppm, "max_total_fee_ppm", min_value=1, max_value=FEE_RATE_DENOM_PPM - 1)
+
+
+@dataclass(frozen=True)
+class ClmmPoolState:
+    """Immutable Q64.64 multi-tick CLMM pool snapshot (Raydium CLMM / Orca Whirlpool)."""
+
+    pool_id: str
+    venue: str
+    token0: str
+    token1: str
+    sqrt_price_x64: int
+    liquidity: int
+    tick_current: int
+    fee_ppm: int
+    ticks: tuple[ClmmTick, ...] = ()
+    dynamic_fee_ppm: int = 0
+    adaptive_fee: AdaptiveFeeConfig | None = None
+    program_id: str = ""
+    transfer_fee_0: TransferFeeConfig | None = None
+    transfer_fee_1: TransferFeeConfig | None = None
+
+    def __post_init__(self) -> None:
+        if not self.pool_id or not self.venue:
+            raise ValueError("pool_id and venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, self.program_id, context="ClmmPoolState")
+        if not self.token0 or not self.token1 or self.token0 == self.token1:
+            raise ValueError("token0 and token1 must be distinct non-empty symbols")
+        _require_int(
+            self.sqrt_price_x64,
+            "sqrt_price_x64",
+            min_value=MIN_SQRT_PRICE_X64,
+            max_value=MAX_SQRT_PRICE_X64,
+        )
+        _require_int(self.liquidity, "liquidity", min_value=0)
+        _require_int(self.tick_current, "tick_current", min_value=MIN_CLMM_TICK, max_value=MAX_CLMM_TICK)
+        base_f = _require_int(self.fee_ppm, "fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+        dyn_f = _require_int(self.dynamic_fee_ppm, "dynamic_fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+        if base_f + dyn_f >= FEE_RATE_DENOM_PPM:
+            raise ValueError(f"fee_ppm + dynamic_fee_ppm must be < {FEE_RATE_DENOM_PPM}, got {base_f + dyn_f}")
+        normalized_ticks = tuple(self.ticks)
+        seen_idx: set[int] = set()
+        for tk in normalized_ticks:
+            if not isinstance(tk, ClmmTick):
+                raise TypeError("ticks must contain ClmmTick instances")
+            if tk.tick_index in seen_idx:
+                raise ValueError(f"duplicate ClmmTick tick_index={tk.tick_index}")
+            seen_idx.add(tk.tick_index)
+        sorted_ticks = tuple(sorted(normalized_ticks, key=lambda x: x.tick_index))
+        for prev_tk, cur_tk in zip(sorted_ticks, sorted_ticks[1:]):
+            if cur_tk.resolved_sqrt_price_x64 <= prev_tk.resolved_sqrt_price_x64:
+                raise ValueError(
+                    f"CLMM ticks must have strictly increasing sqrt_price_x64: "
+                    f"tick {prev_tk.tick_index} ({prev_tk.resolved_sqrt_price_x64}) >= "
+                    f"tick {cur_tk.tick_index} ({cur_tk.resolved_sqrt_price_x64})"
+                )
+        object.__setattr__(self, "ticks", sorted_ticks)
+
+
+@dataclass(frozen=True)
+class ClmmQuoteResult:
+    """Exact integer output of a multi-tick Q64.64 CLMM swap quote."""
+
+    pool_id: str
+    venue: str
+    token_in: str
+    token_out: str
+    zero_for_one: bool
+    amount_in: int
+    amount_in_after_transfer_fee: int
+    amount_in_used: int
+    amount_in_unfilled: int
+    gross_amount_out: int
+    amount_out: int
+    fee_paid_in: int
+    input_transfer_fee: int
+    output_transfer_fee: int
+    base_fee_ppm: int
+    dynamic_fee_ppm: int
+    effective_fee_ppm: int
+    start_sqrt_price_x64: int
+    end_sqrt_price_x64: int
+    start_liquidity: int
+    end_liquidity: int
+    ticks_crossed: int
+    crossed_tick_indices: tuple[int, ...]
+    exhausted_liquidity: bool
+
+
+def _clmm_amount0_delta(sqrt_a: int, sqrt_b: int, liquidity: int, round_up: bool) -> int:
+    """Exact token0 delta between sqrt prices ``sqrt_a <= sqrt_b`` in Q64.64."""
+    if sqrt_a > sqrt_b:
+        sqrt_a, sqrt_b = sqrt_b, sqrt_a
+    if liquidity == 0 or sqrt_a == sqrt_b:
+        return 0
+    num = (liquidity << 64) * (sqrt_b - sqrt_a)
+    den = sqrt_a * sqrt_b
+    return _ceil_div(num, den) if round_up else (num // den)
+
+
+def _clmm_amount1_delta(sqrt_a: int, sqrt_b: int, liquidity: int, round_up: bool) -> int:
+    """Exact token1 delta between sqrt prices ``sqrt_a <= sqrt_b`` in Q64.64."""
+    if sqrt_a > sqrt_b:
+        sqrt_a, sqrt_b = sqrt_b, sqrt_a
+    if liquidity == 0 or sqrt_a == sqrt_b:
+        return 0
+    num = liquidity * (sqrt_b - sqrt_a)
+    return _ceil_div(num, Q64) if round_up else (num // Q64)
+
+
+def _clmm_next_sqrt_from_input(
+    sqrt_price_x64: int,
+    liquidity: int,
+    amount_in: int,
+    zero_for_one: bool,
+) -> int:
+    """Conservative next Q64.64 sqrt price for exact curve input (bounds output downward)."""
+    if amount_in == 0:
+        return sqrt_price_x64
+    if zero_for_one:
+        # s' = ceil((L * s * 2^64) / (L * 2^64 + amount_in * s))
+        num = (liquidity << 64) * sqrt_price_x64
+        den = (liquidity << 64) + amount_in * sqrt_price_x64
+        nxt = _ceil_div(num, den)
+        return max(MIN_SQRT_PRICE_X64, min(sqrt_price_x64, nxt))
+    # s' = s + floor((amount_in * 2^64) / L)
+    delta_s = (amount_in << 64) // liquidity
+    nxt = sqrt_price_x64 + delta_s
+    return min(MAX_SQRT_PRICE_X64, max(sqrt_price_x64, nxt))
+
+
+def _adaptive_clmm_fee_ppm(
+    base_fee_ppm: int,
+    static_dynamic_fee_ppm: int,
+    cfg: AdaptiveFeeConfig | None,
+    current_tick: int,
+    clock_unix_ts: int | None,
+) -> int:
+    """Purely compute effective CLMM fee in ppm without mutating pool or config."""
+    if cfg is None:
+        return base_fee_ppm + static_dynamic_fee_ppm
+    if clock_unix_ts is None:
+        raise ValueError("clock_unix_ts is required when ClmmPoolState.adaptive_fee is configured")
+    ts = _require_int(clock_unix_ts, "clock_unix_ts", min_value=0)
+    if ts < cfg.last_reference_update_ts:
+        raise ValueError(
+            f"clock_unix_ts ({ts}) cannot precede adaptive_fee.last_reference_update_ts "
+            f"({cfg.last_reference_update_ts})"
+        )
+    elapsed = ts - cfg.last_reference_update_ts
+    cur_group = current_tick // cfg.tick_group_size
+    if elapsed >= cfg.filter_period:
+        group_ref = cur_group
+        if elapsed < cfg.decay_period:
+            vol_ref = (cfg.volatility_accumulator * cfg.reduction_factor) // BPS_DENOM_INT
+        else:
+            vol_ref = 0
+    else:
+        group_ref = cfg.tick_group_index_reference
+        vol_ref = cfg.volatility_reference
+
+    delta_groups = abs(cur_group - group_ref)
+    va = min(vol_ref + delta_groups * BPS_DENOM_INT, cfg.max_volatility_accumulator)
+    if cfg.adaptive_fee_control_factor == 0 or va == 0:
+        adaptive_ppm = 0
+    else:
+        scaled = va * cfg.tick_group_size
+        # Ceiling-rounded adaptive surcharge in ppm
+        adaptive_ppm = _ceil_div(cfg.adaptive_fee_control_factor * scaled * scaled, 100_000_000_000_000)
+    return min(cfg.max_total_fee_ppm, base_fee_ppm + static_dynamic_fee_ppm + adaptive_ppm)
+
+
+def quote_clmm_multi_tick(
+    pool: ClmmPoolState,
+    amount_in: int,
+    zero_for_one: bool,
+    *,
+    sqrt_price_limit_x64: int | None = None,
+    dynamic_fee_ppm: int | None = None,
+    clock_unix_ts: int | None = None,
+    current_epoch: int | None = None,
+    max_ticks_crossed: int | None = None,
+) -> ClmmQuoteResult:
+    """Exact Q64.64 multi-tick CLMM swap quote (zero float drift, floor out, ceil fee).
+
+    Never mutates ``pool`` (Raydium immutable base + dynamic/adaptive fee semantics).
+    Applies optional Token-2022 epoch-aware ``TransferFeeConfig`` on input and output mints.
+    """
+    if not isinstance(pool, ClmmPoolState):
+        raise TypeError("pool must be a ClmmPoolState")
+    assert_not_drift(pool.pool_id, pool.venue, pool.program_id, context="quote_clmm_multi_tick")
+    amt_in = _require_int(amount_in, "amount_in", min_value=1)
+    zfo = bool(zero_for_one)
+
+    dyn_override = (
+        pool.dynamic_fee_ppm
+        if dynamic_fee_ppm is None
+        else _require_int(dynamic_fee_ppm, "dynamic_fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+    )
+    if pool.fee_ppm + dyn_override >= FEE_RATE_DENOM_PPM:
+        raise ValueError(
+            f"base fee_ppm ({pool.fee_ppm}) + dynamic_fee_ppm ({dyn_override}) must be < {FEE_RATE_DENOM_PPM}"
+        )
+
+    if max_ticks_crossed is not None:
+        tick_cap = _require_int(max_ticks_crossed, "max_ticks_crossed", min_value=0)
+    else:
+        tick_cap = len(pool.ticks) + 1
+
+    if sqrt_price_limit_x64 is not None:
+        limit_x64 = _require_int(
+            sqrt_price_limit_x64,
+            "sqrt_price_limit_x64",
+            min_value=MIN_SQRT_PRICE_X64,
+            max_value=MAX_SQRT_PRICE_X64,
+        )
+        if zfo and limit_x64 >= pool.sqrt_price_x64:
+            raise ValueError("for zero_for_one=True, sqrt_price_limit_x64 must be < pool.sqrt_price_x64")
+        if (not zfo) and limit_x64 <= pool.sqrt_price_x64:
+            raise ValueError("for zero_for_one=False, sqrt_price_limit_x64 must be > pool.sqrt_price_x64")
+    else:
+        limit_x64 = MIN_SQRT_PRICE_X64 if zfo else MAX_SQRT_PRICE_X64
+
+    in_tf_cfg = pool.transfer_fee_0 if zfo else pool.transfer_fee_1
+    out_tf_cfg = pool.transfer_fee_1 if zfo else pool.transfer_fee_0
+    token_in = pool.token0 if zfo else pool.token1
+    token_out = pool.token1 if zfo else pool.token0
+
+    # Input Token-2022 transfer fee deducted before tokens enter the pool vault
+    eff_amt_in, in_tf_fee = calculate_token2022_transfer_fee(amt_in, in_tf_cfg, current_epoch)
+
+    cur_sqrt = pool.sqrt_price_x64
+    cur_liq = pool.liquidity
+    cur_tick = pool.tick_current
+    amount_remaining = eff_amt_in
+    total_out_gross = 0
+    total_fee_in = 0
+    crossed_indices: list[int] = []
+    max_eff_fee_ppm = _adaptive_clmm_fee_ppm(
+        pool.fee_ppm, dyn_override, pool.adaptive_fee, cur_tick, clock_unix_ts
+    )
+
+    if zfo:
+        # Eligible ticks at or below current tick/price, walked strictly descending
+        ordered_ticks = [
+            tk
+            for tk in sorted(pool.ticks, key=lambda x: x.tick_index, reverse=True)
+            if tk.tick_index <= cur_tick and tk.resolved_sqrt_price_x64 <= cur_sqrt
+        ]
+    else:
+        # Eligible ticks strictly above current tick/price, walked strictly ascending
+        ordered_ticks = [
+            tk
+            for tk in sorted(pool.ticks, key=lambda x: x.tick_index)
+            if tk.tick_index > cur_tick and tk.resolved_sqrt_price_x64 > cur_sqrt
+        ]
+
+    tick_cursor = 0
+    while amount_remaining > 0 and cur_sqrt != limit_x64:
+        next_tick: ClmmTick | None = None
+        if tick_cursor < len(ordered_ticks):
+            cand = ordered_ticks[tick_cursor]
+            cand_sqrt = cand.resolved_sqrt_price_x64
+            if (zfo and cand_sqrt >= limit_x64) or ((not zfo) and cand_sqrt <= limit_x64):
+                next_tick = cand
+                target_sqrt = cand_sqrt
+            else:
+                target_sqrt = limit_x64
+        else:
+            if cur_liq == 0:
+                break
+            target_sqrt = limit_x64
+
+        step_fee_ppm = _adaptive_clmm_fee_ppm(
+            pool.fee_ppm, dyn_override, pool.adaptive_fee, cur_tick, clock_unix_ts
+        )
+        if step_fee_ppm > max_eff_fee_ppm:
+            max_eff_fee_ppm = step_fee_ppm
+
+        if cur_liq == 0:
+            # Zero-liquidity gap: advance price straight to the next initialized tick and cross
+            if next_tick is None:
+                break
+            if len(crossed_indices) >= tick_cap:
+                break
+            cur_sqrt = target_sqrt
+            cur_liq = cur_liq - next_tick.liquidity_net if zfo else cur_liq + next_tick.liquidity_net
+            if cur_liq < 0:
+                raise ValueError(
+                    f"CLMM liquidity underflowed ({cur_liq}) crossing tick {next_tick.tick_index}"
+                )
+            cur_tick = next_tick.tick_index - 1 if zfo else next_tick.tick_index
+            crossed_indices.append(next_tick.tick_index)
+            tick_cursor += 1
+            continue
+
+        # Exact integer swap step inside [cur_sqrt, target_sqrt]
+        rem_less_fee = (amount_remaining * (FEE_RATE_DENOM_PPM - step_fee_ppm)) // FEE_RATE_DENOM_PPM
+        if zfo:
+            max_in_to_target = _clmm_amount0_delta(target_sqrt, cur_sqrt, cur_liq, round_up=True)
+        else:
+            max_in_to_target = _clmm_amount1_delta(cur_sqrt, target_sqrt, cur_liq, round_up=True)
+
+        reached_target = rem_less_fee >= max_in_to_target
+        if reached_target:
+            sqrt_next = target_sqrt
+            step_in = max_in_to_target
+            step_fee = (
+                _ceil_div(step_in * step_fee_ppm, FEE_RATE_DENOM_PPM - step_fee_ppm)
+                if step_fee_ppm > 0
+                else 0
+            )
+        else:
+            sqrt_next = _clmm_next_sqrt_from_input(cur_sqrt, cur_liq, rem_less_fee, zfo)
+            if zfo and sqrt_next < target_sqrt:
+                sqrt_next = target_sqrt
+            elif (not zfo) and sqrt_next > target_sqrt:
+                sqrt_next = target_sqrt
+            step_in = rem_less_fee
+            step_fee = amount_remaining - rem_less_fee  # == ceil(amount_remaining * fee / 1e6)
+
+        if zfo:
+            step_out = _clmm_amount1_delta(sqrt_next, cur_sqrt, cur_liq, round_up=False)
+        else:
+            step_out = _clmm_amount0_delta(cur_sqrt, sqrt_next, cur_liq, round_up=False)
+
+        consumed = step_in + step_fee
+        if consumed > amount_remaining:
+            consumed = amount_remaining
+        amount_remaining -= consumed
+        total_fee_in += step_fee
+        total_out_gross += step_out
+        cur_sqrt = sqrt_next
+
+        if reached_target and next_tick is not None and cur_sqrt == next_tick.resolved_sqrt_price_x64:
+            if len(crossed_indices) >= tick_cap:
+                break
+            cur_liq = cur_liq - next_tick.liquidity_net if zfo else cur_liq + next_tick.liquidity_net
+            if cur_liq < 0:
+                raise ValueError(
+                    f"CLMM liquidity underflowed ({cur_liq}) crossing tick {next_tick.tick_index}"
+                )
+            cur_tick = next_tick.tick_index - 1 if zfo else next_tick.tick_index
+            crossed_indices.append(next_tick.tick_index)
+            tick_cursor += 1
+        elif not reached_target:
+            # Stopped inside the active interval; all remaining input was consumed
+            break
+        elif next_tick is None:
+            # Hit price limit with no further tick to cross
+            break
+
+    # Output Token-2022 transfer fee deducted when vault sends output tokens to user
+    net_out, out_tf_fee = calculate_token2022_transfer_fee(total_out_gross, out_tf_cfg, current_epoch)
+    amt_used = eff_amt_in - amount_remaining
+
+    return ClmmQuoteResult(
+        pool_id=pool.pool_id,
+        venue=pool.venue,
+        token_in=token_in,
+        token_out=token_out,
+        zero_for_one=zfo,
+        amount_in=amt_in,
+        amount_in_after_transfer_fee=eff_amt_in,
+        amount_in_used=amt_used,
+        amount_in_unfilled=amount_remaining,
+        gross_amount_out=total_out_gross,
+        amount_out=net_out,
+        fee_paid_in=total_fee_in,
+        input_transfer_fee=in_tf_fee,
+        output_transfer_fee=out_tf_fee,
+        base_fee_ppm=pool.fee_ppm,
+        dynamic_fee_ppm=max(0, max_eff_fee_ppm - pool.fee_ppm),
+        effective_fee_ppm=max_eff_fee_ppm,
+        start_sqrt_price_x64=pool.sqrt_price_x64,
+        end_sqrt_price_x64=cur_sqrt,
+        start_liquidity=pool.liquidity,
+        end_liquidity=cur_liq,
+        ticks_crossed=len(crossed_indices),
+        crossed_tick_indices=tuple(crossed_indices),
+        exhausted_liquidity=(amount_remaining > 0),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Meteora DLMM Directional Discrete Bins (quote_dlmm_directional_bins)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DlmmBin:
+    """Discrete Meteora DLMM liquidity bin."""
+
+    bin_id: int
+    amount_x: int
+    amount_y: int
+    price_x64: int | None = None
+
+    def __post_init__(self) -> None:
+        _require_int(self.bin_id, "bin_id", min_value=DLMM_MIN_BIN_ID, max_value=DLMM_MAX_BIN_ID)
+        _require_int(self.amount_x, "amount_x", min_value=0)
+        _require_int(self.amount_y, "amount_y", min_value=0)
+        if self.price_x64 is not None:
+            _require_int(self.price_x64, "price_x64", min_value=1, max_value=(1 << 192))
+
+
+@dataclass(frozen=True)
+class DlmmPoolState:
+    """Immutable Meteora DLMM pool state with discrete bins & volatility fee parameters."""
+
+    pool_id: str
+    token_x: str
+    token_y: str
+    active_id: int
+    bin_step: int
+    base_factor: int
+    bins: tuple[DlmmBin, ...]
+    venue: str = "meteora_dlmm"
+    base_fee_power_factor: int = 0
+    variable_fee_control: int = 0
+    filter_period: int = 30
+    decay_period: int = 600
+    reduction_factor: int = 5_000
+    max_volatility_accumulator: int = 350_000
+    volatility_accumulator: int = 0
+    volatility_reference: int = 0
+    index_reference: int | None = None
+    last_update_timestamp: int = 0
+    program_id: str = ""
+    transfer_fee_x: TransferFeeConfig | None = None
+    transfer_fee_y: TransferFeeConfig | None = None
+
+    def __post_init__(self) -> None:
+        if not self.pool_id or not self.venue:
+            raise ValueError("pool_id and venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, self.program_id, context="DlmmPoolState")
+        if not self.token_x or not self.token_y or self.token_x == self.token_y:
+            raise ValueError("token_x and token_y must be distinct non-empty symbols")
+        aid = _require_int(self.active_id, "active_id", min_value=DLMM_MIN_BIN_ID, max_value=DLMM_MAX_BIN_ID)
+        _require_int(self.bin_step, "bin_step", min_value=1, max_value=DLMM_MAX_BIN_STEP)
+        _require_int(self.base_factor, "base_factor", min_value=0)
+        _require_int(self.base_fee_power_factor, "base_fee_power_factor", min_value=0, max_value=6)
+        _require_int(self.variable_fee_control, "variable_fee_control", min_value=0)
+        fp = _require_int(self.filter_period, "filter_period", min_value=0)
+        _require_int(self.decay_period, "decay_period", min_value=fp)
+        _require_int(self.reduction_factor, "reduction_factor", min_value=0, max_value=BPS_DENOM_INT)
+        _require_int(self.max_volatility_accumulator, "max_volatility_accumulator", min_value=0)
+        _require_int(self.volatility_accumulator, "volatility_accumulator", min_value=0)
+        _require_int(self.volatility_reference, "volatility_reference", min_value=0)
+        if self.index_reference is not None:
+            _require_int(
+                self.index_reference,
+                "index_reference",
+                min_value=DLMM_MIN_BIN_ID,
+                max_value=DLMM_MAX_BIN_ID,
+            )
+        else:
+            object.__setattr__(self, "index_reference", aid)
+        _require_int(self.last_update_timestamp, "last_update_timestamp", min_value=0)
+
+        norm_bins = tuple(self.bins)
+        seen_ids: set[int] = set()
+        for b in norm_bins:
+            if not isinstance(b, DlmmBin):
+                raise TypeError("bins must contain DlmmBin instances")
+            if b.bin_id in seen_ids:
+                raise ValueError(f"duplicate DlmmBin bin_id={b.bin_id}")
+            seen_ids.add(b.bin_id)
+        object.__setattr__(self, "bins", norm_bins)
+
+
+@dataclass(frozen=True)
+class DlmmQuoteResult:
+    """Exact integer output of a directional Meteora DLMM bin-array quote."""
+
+    pool_id: str
+    venue: str
+    token_in: str
+    token_out: str
+    swap_for_y: bool
+    clock_unix_ts: int
+    amount_in: int
+    amount_in_after_transfer_fee: int
+    amount_in_used: int
+    amount_in_unfilled: int
+    gross_amount_out: int
+    amount_out: int
+    fee_paid_in: int
+    input_transfer_fee: int
+    output_transfer_fee: int
+    base_fee_rate: int
+    max_variable_fee_rate: int
+    max_total_fee_rate: int
+    start_active_id: int
+    end_active_id: int
+    bins_traversed: tuple[int, ...]
+    ignored_opposite_bins: int
+    exhausted_liquidity: bool
+
+
+def _dlmm_base_fee_rate(pool: DlmmPoolState) -> int:
+    raw = pool.base_factor * pool.bin_step * 10 * (10 ** pool.base_fee_power_factor)
+    return min(raw, DLMM_MAX_FEE_RATE)
+
+
+def _dlmm_variable_fee_rate(pool: DlmmPoolState, volatility_accumulator: int) -> int:
+    if pool.variable_fee_control == 0 or volatility_accumulator == 0:
+        return 0
+    v_fee = volatility_accumulator * pool.bin_step
+    return _ceil_div(v_fee * v_fee * pool.variable_fee_control, DLMM_VARIABLE_FEE_SCALE)
+
+
+def quote_dlmm_directional_bins(
+    pool: DlmmPoolState,
+    amount_in: int,
+    swap_for_y: bool,
+    *,
+    clock_unix_ts: int,
+    current_epoch: int | None = None,
+) -> DlmmQuoteResult:
+    """Exact Meteora DLMM directional discrete-bin swap quote.
+
+    Strictly enforces directional bin traversal from ``pool.active_id``:
+      - ``swap_for_y=True`` (X -> Y): traverses ONLY ``bin_id <= active_id`` descending,
+        ignoring all opposite-side bins (``bin_id > active_id``).
+      - ``swap_for_y=False`` (Y -> X): traverses ONLY ``bin_id >= active_id`` ascending,
+        ignoring all opposite-side bins (``bin_id < active_id``).
+
+    Variable volatility fee decay is strictly pinned to the explicit caller-supplied
+    ``clock_unix_ts`` (never wall-clock time). Fails closed if ``clock_unix_ts``
+    precedes ``pool.last_update_timestamp``.
+    """
+    if not isinstance(pool, DlmmPoolState):
+        raise TypeError("pool must be a DlmmPoolState")
+    assert_not_drift(pool.pool_id, pool.venue, pool.program_id, context="quote_dlmm_directional_bins")
+    amt_in = _require_int(amount_in, "amount_in", min_value=1)
+    ts = _require_int(clock_unix_ts, "clock_unix_ts", min_value=0)
+    if ts < pool.last_update_timestamp:
+        raise ValueError(
+            f"clock_unix_ts ({ts}) cannot precede pool.last_update_timestamp ({pool.last_update_timestamp})"
+        )
+    s_for_y = bool(swap_for_y)
+
+    in_tf_cfg = pool.transfer_fee_x if s_for_y else pool.transfer_fee_y
+    out_tf_cfg = pool.transfer_fee_y if s_for_y else pool.transfer_fee_x
+    token_in = pool.token_x if s_for_y else pool.token_y
+    token_out = pool.token_y if s_for_y else pool.token_x
+
+    eff_amt_in, in_tf_fee = calculate_token2022_transfer_fee(amt_in, in_tf_cfg, current_epoch)
+
+    # Pure local volatility reference update pinned to explicit clock_unix_ts
+    elapsed = ts - pool.last_update_timestamp
+    if elapsed >= pool.filter_period:
+        index_ref = pool.active_id
+        if elapsed < pool.decay_period:
+            vol_ref = (pool.volatility_accumulator * pool.reduction_factor) // BPS_DENOM_INT
+        else:
+            vol_ref = 0
+    else:
+        index_ref = pool.active_id if pool.index_reference is None else pool.index_reference
+        vol_ref = pool.volatility_reference
+
+    base_fee_rate = _dlmm_base_fee_rate(pool)
+    max_var_fee_rate = 0
+    max_total_fee_rate = base_fee_rate
+
+    if s_for_y:
+        directional_bins = sorted(
+            (b for b in pool.bins if b.bin_id <= pool.active_id),
+            key=lambda b: b.bin_id,
+            reverse=True,
+        )
+    else:
+        directional_bins = sorted(
+            (b for b in pool.bins if b.bin_id >= pool.active_id),
+            key=lambda b: b.bin_id,
+        )
+    ignored_opposite = len(pool.bins) - len(directional_bins)
+
+    amount_remaining = eff_amt_in
+    total_out_gross = 0
+    total_fee_in = 0
+    traversed: list[int] = []
+    end_active_id = pool.active_id
+
+    for b in directional_bins:
+        if amount_remaining <= 0:
+            break
+        avail_out = b.amount_y if s_for_y else b.amount_x
+        if avail_out <= 0:
+            continue
+
+        delta_id = abs(index_ref - b.bin_id)
+        va = min(vol_ref + delta_id * BPS_DENOM_INT, pool.max_volatility_accumulator)
+        var_fee_rate = _dlmm_variable_fee_rate(pool, va)
+        total_fee_rate = min(base_fee_rate + var_fee_rate, DLMM_MAX_FEE_RATE)
+        if var_fee_rate > max_var_fee_rate:
+            max_var_fee_rate = var_fee_rate
+        if total_fee_rate > max_total_fee_rate:
+            max_total_fee_rate = total_fee_rate
+
+        price_x64 = b.price_x64 if b.price_x64 is not None else bin_id_to_price_x64(b.bin_id, pool.bin_step)
+
+        # Max effective curve input (after fee) needed to exhaust avail_out in this bin (ceiling)
+        if s_for_y:
+            max_in_after_fee = _ceil_div(avail_out << 64, price_x64)
+        else:
+            max_in_after_fee = _ceil_div(avail_out * price_x64, Q64)
+
+        fee_for_full_bin = (
+            _ceil_div(max_in_after_fee * total_fee_rate, DLMM_FEE_PRECISION - total_fee_rate)
+            if total_fee_rate > 0
+            else 0
+        )
+        max_gross_in_bin = max_in_after_fee + fee_for_full_bin
+
+        end_active_id = b.bin_id
+        traversed.append(b.bin_id)
+
+        if amount_remaining >= max_gross_in_bin:
+            # Consume full bin
+            total_out_gross += avail_out
+            total_fee_in += fee_for_full_bin
+            amount_remaining -= max_gross_in_bin
+        else:
+            # Partial fill inside this bin (ceiling fee, floor output)
+            fee_bin = _ceil_div(amount_remaining * total_fee_rate, DLMM_FEE_PRECISION)
+            if fee_bin >= amount_remaining:
+                total_fee_in += amount_remaining
+                amount_remaining = 0
+                break
+            in_after_fee = amount_remaining - fee_bin
+            if s_for_y:
+                out_bin = (in_after_fee * price_x64) >> 64
+            else:
+                out_bin = (in_after_fee << 64) // price_x64
+            out_bin = min(out_bin, avail_out)
+            total_out_gross += out_bin
+            total_fee_in += fee_bin
+            amount_remaining = 0
+            break
+
+    net_out, out_tf_fee = calculate_token2022_transfer_fee(total_out_gross, out_tf_cfg, current_epoch)
+    amt_used = eff_amt_in - amount_remaining
+
+    return DlmmQuoteResult(
+        pool_id=pool.pool_id,
+        venue=pool.venue,
+        token_in=token_in,
+        token_out=token_out,
+        swap_for_y=s_for_y,
+        clock_unix_ts=ts,
+        amount_in=amt_in,
+        amount_in_after_transfer_fee=eff_amt_in,
+        amount_in_used=amt_used,
+        amount_in_unfilled=amount_remaining,
+        gross_amount_out=total_out_gross,
+        amount_out=net_out,
+        fee_paid_in=total_fee_in,
+        input_transfer_fee=in_tf_fee,
+        output_transfer_fee=out_tf_fee,
+        base_fee_rate=base_fee_rate,
+        max_variable_fee_rate=max_var_fee_rate,
+        max_total_fee_rate=max_total_fee_rate,
+        start_active_id=pool.active_id,
+        end_active_id=end_active_id,
+        bins_traversed=tuple(traversed),
+        ignored_opposite_bins=ignored_opposite,
+        exhausted_liquidity=(amount_remaining > 0),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Exact Integer CPMM / PumpSwap Quoting (quote_cpmm_exact)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CpmmPoolState:
+    """Immutable exact-integer CPMM / PumpSwap pool state."""
+
+    pool_id: str
+    venue: str
+    token0: str
+    token1: str
+    reserve0: int
+    reserve1: int
+    fee_ppm: int = 2_500
+    protocol_fee_ppm: int = 0
+    creator_fee_ppm: int = 0
+    fee_mode: Literal["input", "output"] = "input"
+    program_id: str = ""
+    transfer_fee_0: TransferFeeConfig | None = None
+    transfer_fee_1: TransferFeeConfig | None = None
+
+    def __post_init__(self) -> None:
+        if not self.pool_id or not self.venue:
+            raise ValueError("pool_id and venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, self.program_id, context="CpmmPoolState")
+        if not self.token0 or not self.token1 or self.token0 == self.token1:
+            raise ValueError("token0 and token1 must be distinct non-empty symbols")
+        _require_int(self.reserve0, "reserve0", min_value=1)
+        _require_int(self.reserve1, "reserve1", min_value=1)
+        f_lp = _require_int(self.fee_ppm, "fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+        f_pr = _require_int(self.protocol_fee_ppm, "protocol_fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+        f_cr = _require_int(self.creator_fee_ppm, "creator_fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+        if f_lp + f_pr + f_cr >= FEE_RATE_DENOM_PPM:
+            raise ValueError("sum of CPMM fee_ppm components must be < 1_000_000")
+        if self.fee_mode not in ("input", "output"):
+            raise ValueError(f"unsupported fee_mode: {self.fee_mode!r}")
+
+    @property
+    def total_fee_ppm(self) -> int:
+        return self.fee_ppm + self.protocol_fee_ppm + self.creator_fee_ppm
+
+
+@dataclass(frozen=True)
+class CpmmQuoteResult:
+    """Exact integer output of a CPMM / PumpSwap swap quote."""
+
+    pool_id: str
+    venue: str
+    token_in: str
+    token_out: str
+    zero_for_one: bool
+    fee_mode: Literal["input", "output"]
+    amount_in: int
+    amount_in_after_transfer_fee: int
+    amount_in_after_fee: int
+    gross_amount_out: int
+    amount_out: int
+    lp_fee: int
+    protocol_fee: int
+    creator_fee: int
+    total_swap_fee: int
+    input_transfer_fee: int
+    output_transfer_fee: int
+    new_reserve_in: int
+    new_reserve_out: int
+
+
+def quote_cpmm_exact(
+    pool: CpmmPoolState,
+    amount_in: int,
+    zero_for_one: bool = True,
+    *,
+    current_epoch: int | None = None,
+) -> CpmmQuoteResult:
+    """Exact arbitrary-precision integer CPMM / PumpSwap quote (ceil fees, floor output)."""
+    if not isinstance(pool, CpmmPoolState):
+        raise TypeError("pool must be a CpmmPoolState")
+    assert_not_drift(pool.pool_id, pool.venue, pool.program_id, context="quote_cpmm_exact")
+    amt_in = _require_int(amount_in, "amount_in", min_value=1)
+    zfo = bool(zero_for_one)
+
+    if zfo:
+        token_in, token_out = pool.token0, pool.token1
+        reserve_in, reserve_out = pool.reserve0, pool.reserve1
+        in_tf_cfg, out_tf_cfg = pool.transfer_fee_0, pool.transfer_fee_1
+    else:
+        token_in, token_out = pool.token1, pool.token0
+        reserve_in, reserve_out = pool.reserve1, pool.reserve0
+        in_tf_cfg, out_tf_cfg = pool.transfer_fee_1, pool.transfer_fee_0
+
+    eff_in, in_tf_fee = calculate_token2022_transfer_fee(amt_in, in_tf_cfg, current_epoch)
+
+    if pool.fee_mode == "input":
+        lp_fee = _ceil_div(eff_in * pool.fee_ppm, FEE_RATE_DENOM_PPM)
+        proto_fee = _ceil_div(eff_in * pool.protocol_fee_ppm, FEE_RATE_DENOM_PPM)
+        creator_fee = _ceil_div(eff_in * pool.creator_fee_ppm, FEE_RATE_DENOM_PPM)
+        total_fee = lp_fee + proto_fee + creator_fee
+        if total_fee >= eff_in:
+            in_after_fee = 0
+            gross_out = 0
+        else:
+            in_after_fee = eff_in - total_fee
+            gross_out = (reserve_out * in_after_fee) // (reserve_in + in_after_fee)
+        new_r_in = reserve_in + in_after_fee
+        new_r_out = reserve_out - gross_out
+    else:
+        # Output-fee mode (e.g., PumpSwap sell-base-for-quote charging fees in quote output)
+        in_after_fee = eff_in
+        raw_out = (reserve_out * eff_in) // (reserve_in + eff_in)
+        lp_fee = _ceil_div(raw_out * pool.fee_ppm, FEE_RATE_DENOM_PPM)
+        proto_fee = _ceil_div(raw_out * pool.protocol_fee_ppm, FEE_RATE_DENOM_PPM)
+        creator_fee = _ceil_div(raw_out * pool.creator_fee_ppm, FEE_RATE_DENOM_PPM)
+        total_fee = lp_fee + proto_fee + creator_fee
+        gross_out = max(0, raw_out - total_fee)
+        new_r_in = reserve_in + eff_in
+        new_r_out = reserve_out - raw_out
+
+    net_out, out_tf_fee = calculate_token2022_transfer_fee(gross_out, out_tf_cfg, current_epoch)
+
+    return CpmmQuoteResult(
+        pool_id=pool.pool_id,
+        venue=pool.venue,
+        token_in=token_in,
+        token_out=token_out,
+        zero_for_one=zfo,
+        fee_mode=pool.fee_mode,
+        amount_in=amt_in,
+        amount_in_after_transfer_fee=eff_in,
+        amount_in_after_fee=in_after_fee,
+        gross_amount_out=gross_out,
+        amount_out=net_out,
+        lp_fee=lp_fee,
+        protocol_fee=proto_fee,
+        creator_fee=creator_fee,
+        total_swap_fee=total_fee,
+        input_transfer_fee=in_tf_fee,
+        output_transfer_fee=out_tf_fee,
+        new_reserve_in=new_r_in,
+        new_reserve_out=new_r_out,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Real Kamino Flash Fee (Decimal ROUND_CEILING) & Verified MarginFi V2 0 bp
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class KaminoReserveConfig:
+    """Immutable Kamino Klend reserve fee parameters."""
+
+    reserve_id: str
+    mint: str
+    flash_loan_fee_sf: int
+    referral_fee_bps: int = 0
+    available_liquidity: int = 0
+    active: bool = True
+    program_id: str = KAMINO_KLEND_PROGRAM_ID
+    venue: str = "kamino"
+
+    def __post_init__(self) -> None:
+        if not self.reserve_id or not self.mint:
+            raise ValueError("reserve_id and mint must be non-empty")
+        assert_not_drift(self.reserve_id, self.venue, self.program_id, context="KaminoReserveConfig")
+        _require_int(self.flash_loan_fee_sf, "flash_loan_fee_sf", min_value=0, max_value=U64_MAX)
+        _require_int(self.referral_fee_bps, "referral_fee_bps", min_value=0, max_value=BPS_DENOM_INT)
+        _require_int(self.available_liquidity, "available_liquidity", min_value=0)
+        if not isinstance(self.active, bool):
+            raise TypeError("active must be a bool")
+
+
+@dataclass(frozen=True)
+class FlashLoanFeeResult:
+    """Exact flash-loan fee quote with provider verification metadata."""
+
+    provider: str
+    program_id: str
+    amount_lamports: int
+    fee_lamports: int
+    protocol_fee_decimal: Decimal
+    referrer_fee_decimal: Decimal
+    effective_fee_bp: Decimal
+    verified_zero_bp: bool
+
+
+def calculate_kamino_flash_fee_from_decimals(
+    protocol_fees: Decimal | int,
+    referrer_fees: Decimal | int,
+) -> int:
+    """Ceiling-round the sum of exact Decimal Kamino protocol + referrer flash fees."""
+    p_dec = _require_decimal(protocol_fees, "protocol_fees", allow_float=False, min_value=Decimal(0))
+    r_dec = _require_decimal(referrer_fees, "referrer_fees", allow_float=False, min_value=Decimal(0))
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_DEC_PREC
+        ctx.rounding = ROUND_CEILING
+        total = p_dec + r_dec
+        if not total.is_finite() or total < Decimal(0):
+            raise ValueError(f"Kamino flash total fee must be finite and non-negative, got {total!r}")
+        if total == Decimal(0):
+            return 0
+        return int(total.to_integral_value(rounding=ROUND_CEILING))
+
+
+def calculate_kamino_flash_fee_lamports(
+    amount_lamports: int,
+    flash_loan_fee_sf: int,
+    *,
+    referral_fee_bps: int = 0,
+    has_referrer: bool = False,
+    extra_protocol_fee: Decimal | int = Decimal(0),
+    extra_referrer_fee: Decimal | int = Decimal(0),
+    reserve_active: bool = True,
+    available_liquidity: int | None = None,
+    provider: str = "kamino",
+    program_id: str = KAMINO_KLEND_PROGRAM_ID,
+) -> int:
+    """Compute exact Kamino Klend flash-loan fee in lamports using ``Decimal`` ``ROUND_CEILING``.
+
+    Rejects fail-closed when:
+      - provider/program_id references blocked Drift,
+      - ``reserve_active`` is False,
+      - ``flash_loan_fee_sf == (1 << 64) - 1`` (Kamino disabled-reserve sentinel),
+      - ``flash_loan_fee_sf > (1 << 60)`` (invalid > 100% scaled fraction),
+      - ``available_liquidity`` is supplied and ``amount_lamports > available_liquidity``.
+    """
+    assert_not_drift(provider, program_id, context="calculate_kamino_flash_fee_lamports")
+    if not isinstance(reserve_active, bool):
+        raise TypeError("reserve_active must be a bool")
+    if not reserve_active:
+        raise ValueError("Kamino reserve is inactive; flash loan refused fail-closed")
+
+    amt = _require_int(amount_lamports, "amount_lamports", min_value=0)
+    sf = _require_int(flash_loan_fee_sf, "flash_loan_fee_sf", min_value=0, max_value=U64_MAX)
+    ref_bps = _require_int(referral_fee_bps, "referral_fee_bps", min_value=0, max_value=BPS_DENOM_INT)
+    if sf == KAMINO_FLASH_LOAN_DISABLED_SF:
+        raise ValueError(
+            f"Kamino flash loan is disabled on this reserve (flash_loan_fee_sf == {KAMINO_FLASH_LOAN_DISABLED_SF})"
+        )
+    if sf > KAMINO_SF_SCALE:
+        raise ValueError(f"Kamino flash_loan_fee_sf ({sf}) exceeds 100% scale ({KAMINO_SF_SCALE})")
+    if available_liquidity is not None:
+        avail = _require_int(available_liquidity, "available_liquidity", min_value=0)
+        if amt > avail:
+            raise ValueError(
+                f"Kamino reserve liquidity insufficient: requested {amt} > available {avail}"
+            )
+
+    extra_p = _require_decimal(extra_protocol_fee, "extra_protocol_fee", allow_float=False, min_value=Decimal(0))
+    extra_r = _require_decimal(extra_referrer_fee, "extra_referrer_fee", allow_float=False, min_value=Decimal(0))
+
+    with localcontext() as ctx:
+        ctx.prec = _EXACT_DEC_PREC
+        total_raw = (Decimal(amt) * Decimal(sf)) / Decimal(KAMINO_SF_SCALE)
+        if has_referrer and ref_bps > 0:
+            referrer_dec = (total_raw * Decimal(ref_bps)) / Decimal(BPS_DENOM_INT)
+            protocol_dec = total_raw - referrer_dec
+        else:
+            referrer_dec = Decimal(0)
+            protocol_dec = total_raw
+        return calculate_kamino_flash_fee_from_decimals(protocol_dec + extra_p, referrer_dec + extra_r)
+
+
+def quote_flash_loan_fee_lamports(
+    provider: str,
+    amount_lamports: int,
+    *,
+    kamino_reserve: KaminoReserveConfig | None = None,
+    has_referrer: bool = False,
+    verified_marginfi_v2: bool = False,
+    program_id: str = "",
+) -> FlashLoanFeeResult:
+    """Resolve exact flash-loan fee across providers; ``0 bp`` strictly for verified MarginFi V2."""
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError("provider must be a non-empty string")
+    prov = provider.strip().lower()
+    assert_not_drift(prov, program_id, context="quote_flash_loan_fee_lamports")
+    amt = _require_int(amount_lamports, "amount_lamports", min_value=0)
+
+    if prov == "marginfi_v2":
+        resolved_pid = program_id.strip() if program_id else MARGINFI_V2_PROGRAM_ID
+        assert_not_drift(resolved_pid, context="quote_flash_loan_fee_lamports")
+        if not verified_marginfi_v2:
+            raise ValueError(
+                "0 bp flash loan requires explicit verified_marginfi_v2=True attestation"
+            )
+        if resolved_pid != MARGINFI_V2_PROGRAM_ID:
+            raise ValueError(
+                f"MarginFi V2 0 bp flash loan requires program_id={MARGINFI_V2_PROGRAM_ID}, got {resolved_pid!r}"
+            )
+        return FlashLoanFeeResult(
+            provider="marginfi_v2",
+            program_id=resolved_pid,
+            amount_lamports=amt,
+            fee_lamports=0,
+            protocol_fee_decimal=Decimal(0),
+            referrer_fee_decimal=Decimal(0),
+            effective_fee_bp=Decimal(0),
+            verified_zero_bp=True,
+        )
+
+    if prov == "kamino":
+        if kamino_reserve is None or not isinstance(kamino_reserve, KaminoReserveConfig):
+            raise ValueError("kamino provider requires an explicit KaminoReserveConfig (never assume 0 bp)")
+        assert_not_drift(
+            kamino_reserve.reserve_id,
+            kamino_reserve.venue,
+            kamino_reserve.program_id,
+            context="quote_flash_loan_fee_lamports",
+        )
+        if kamino_reserve.flash_loan_fee_sf == KAMINO_FLASH_LOAN_DISABLED_SF:
+            raise ValueError(
+                f"Kamino reserve {kamino_reserve.reserve_id!r} flash loan is disabled (u64::MAX)"
+            )
+        if kamino_reserve.flash_loan_fee_sf == 0:
+            raise ValueError(
+                "Kamino 0 bp flash fee is refused fail-closed; 0 bp is reserved strictly for verified MarginFi V2"
+            )
+        fee_lamports = calculate_kamino_flash_fee_lamports(
+            amt,
+            kamino_reserve.flash_loan_fee_sf,
+            referral_fee_bps=kamino_reserve.referral_fee_bps,
+            has_referrer=has_referrer,
+            reserve_active=kamino_reserve.active,
+            available_liquidity=kamino_reserve.available_liquidity if kamino_reserve.available_liquidity > 0 else None,
+            provider=kamino_reserve.venue,
+            program_id=kamino_reserve.program_id,
+        )
+        with localcontext() as ctx:
+            ctx.prec = _EXACT_DEC_PREC
+            total_raw = (Decimal(amt) * Decimal(kamino_reserve.flash_loan_fee_sf)) / Decimal(KAMINO_SF_SCALE)
+            if has_referrer and kamino_reserve.referral_fee_bps > 0:
+                ref_dec = (total_raw * Decimal(kamino_reserve.referral_fee_bps)) / Decimal(BPS_DENOM_INT)
+                proto_dec = total_raw - ref_dec
+            else:
+                ref_dec = Decimal(0)
+                proto_dec = total_raw
+            eff_bp = (Decimal(fee_lamports) * Decimal(BPS_DENOM_INT) / Decimal(amt)) if amt > 0 else Decimal(0)
+        return FlashLoanFeeResult(
+            provider="kamino",
+            program_id=kamino_reserve.program_id,
+            amount_lamports=amt,
+            fee_lamports=fee_lamports,
+            protocol_fee_decimal=proto_dec,
+            referrer_fee_decimal=ref_dec,
+            effective_fee_bp=eff_bp,
+            verified_zero_bp=False,
+        )
+
+    raise ValueError(
+        f"unsupported flash-loan provider {provider!r}; supported: 'kamino', 'marginfi_v2'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Exact Fee-Adjusted 2-4 Hop Cycle Pre-Screen (fee_adjusted_cycle_prescreen)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CycleHopSpec:
+    """Exact hop specification for fee-adjusted cyclic pre-screening."""
+
+    pool_id: str
+    venue: str
+    token_in: str
+    token_out: str
+    spot_price: Decimal | int | str
+    fee_ppm: int = 0
+    program_id: str = ""
+    input_transfer_fee_bps: int = 0
+    output_transfer_fee_bps: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.pool_id or not self.venue:
+            raise ValueError("pool_id and venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, self.program_id, context="CycleHopSpec")
+        if not self.token_in or not self.token_out or self.token_in == self.token_out:
+            raise ValueError("token_in and token_out must be distinct non-empty symbols")
+        sp = _require_decimal(self.spot_price, "spot_price", allow_float=False, strictly_positive=True)
+        object.__setattr__(self, "spot_price", sp)
+        _require_int(self.fee_ppm, "fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+        _require_int(self.input_transfer_fee_bps, "input_transfer_fee_bps", min_value=0, max_value=BPS_DENOM_INT - 1)
+        _require_int(self.output_transfer_fee_bps, "output_transfer_fee_bps", min_value=0, max_value=BPS_DENOM_INT - 1)
+
+
+@dataclass(frozen=True)
+class CyclePrescreenResult:
+    """Exact rational/Decimal result of ``fee_adjusted_cycle_prescreen``."""
+
+    passed: bool
+    hop_count: int
+    spot_product: Decimal
+    fee_retention: Decimal
+    net_multiplier: Decimal
+    net_edge_bps: Decimal
+    net_num: int
+    net_den: int
+    pool_ids: tuple[str, ...]
+    reject_reason: str | None
+
+
+def _coerce_prescreen_hop(item: Any, idx: int) -> tuple[str, str, str, str, str, int, int, int, int, int]:
+    """Return (pool_id, venue, program_id, token_in, token_out, spot_num, spot_den, fee_ppm, in_tf_bps, out_tf_bps)."""
+    if isinstance(item, CycleHopSpec):
+        assert_not_drift(item.pool_id, item.venue, item.program_id, context=f"prescreen_hop_{idx}")
+        assert isinstance(item.spot_price, Decimal)
+        s_num, s_den = item.spot_price.as_integer_ratio()
+        return (
+            item.pool_id,
+            item.venue,
+            item.program_id,
+            item.token_in,
+            item.token_out,
+            s_num,
+            s_den,
+            item.fee_ppm,
+            item.input_transfer_fee_bps,
+            item.output_transfer_fee_bps,
+        )
+
+    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], SolanaPool):
+        pool, zfo = item[0], bool(item[1])
+        assert_not_drift(pool.pool_id, pool.venue, context=f"prescreen_hop_{idx}")
+        tin = pool.token0 if zfo else pool.token1
+        tout = pool.token1 if zfo else pool.token0
+        spot = _require_decimal(
+            pool.spot_price_0_to_1 if zfo else pool.spot_price_1_to_0,
+            "spot_price",
+            allow_float=True,
+            strictly_positive=True,
+        )
+        s_num, s_den = spot.as_integer_ratio()
+        fee_ppm = int((_require_decimal(pool.fee_bp, "fee_bp", allow_float=True) * Decimal(100)).to_integral_value(rounding=ROUND_CEILING))
+        if fee_ppm < 0 or fee_ppm >= FEE_RATE_DENOM_PPM:
+            raise ValueError(f"hop {idx} fee_ppm out of range: {fee_ppm}")
+        return pool.pool_id, pool.venue, "", tin, tout, s_num, s_den, fee_ppm, 0, 0
+
+    if isinstance(item, Mapping):
+        pid = str(item.get("pool_id") or item.get("id") or "")
+        venue = str(item.get("venue") or item.get("protocol") or "")
+        prog_id = str(item.get("program_id") or "")
+        assert_not_drift(pid, venue, prog_id, context=f"prescreen_hop_{idx}")
+        if not pid:
+            raise ValueError(f"hop {idx} requires non-empty pool_id")
+        tin = str(item.get("token_in") or "")
+        tout = str(item.get("token_out") or "")
+        if "spot_num" in item and "spot_den" in item:
+            s_num = _require_int(item["spot_num"], f"hop[{idx}].spot_num", min_value=1)
+            s_den = _require_int(item["spot_den"], f"hop[{idx}].spot_den", min_value=1)
+        elif "spot_price" in item:
+            sp = _require_decimal(item["spot_price"], f"hop[{idx}].spot_price", allow_float=False, strictly_positive=True)
+            s_num, s_den = sp.as_integer_ratio()
+        else:
+            raise ValueError(f"hop {idx} requires 'spot_price' or ('spot_num', 'spot_den')")
+
+        if "fee_ppm" in item:
+            fee_ppm = _require_int(item["fee_ppm"], f"hop[{idx}].fee_ppm", min_value=0, max_value=FEE_RATE_DENOM_PPM - 1)
+        elif "fee_rate" in item:
+            fr = _require_decimal(item["fee_rate"], f"hop[{idx}].fee_rate", allow_float=False, min_value=Decimal(0))
+            if fr >= Decimal(1):
+                raise ValueError(f"hop {idx} fee_rate must be < 1, got {fr}")
+            fee_ppm = int((fr * Decimal(FEE_RATE_DENOM_PPM)).to_integral_value(rounding=ROUND_CEILING))
+        elif "fee_bps" in item or "fee_bp" in item:
+            fb_raw = item["fee_bps"] if "fee_bps" in item else item["fee_bp"]
+            fb = _require_decimal(fb_raw, f"hop[{idx}].fee_bps", allow_float=False, min_value=Decimal(0))
+            fee_ppm = int((fb * Decimal(100)).to_integral_value(rounding=ROUND_CEILING))
+            if fee_ppm >= FEE_RATE_DENOM_PPM:
+                raise ValueError(f"hop {idx} fee_bps >= 10000")
+        else:
+            fee_ppm = 0
+
+        in_tf = _require_int(
+            item.get("input_transfer_fee_bps", 0),
+            f"hop[{idx}].input_transfer_fee_bps",
+            min_value=0,
+            max_value=BPS_DENOM_INT - 1,
+        )
+        out_tf = _require_int(
+            item.get("output_transfer_fee_bps", 0),
+            f"hop[{idx}].output_transfer_fee_bps",
+            min_value=0,
+            max_value=BPS_DENOM_INT - 1,
+        )
+        return pid, venue, prog_id, tin, tout, s_num, s_den, fee_ppm, in_tf, out_tf
+
+    raise TypeError(f"unsupported prescreen hop type at index {idx}: {type(item).__name__}")
+
+
+def fee_adjusted_cycle_prescreen(
+    hops: Sequence[Any],
+    *,
+    min_hops: int = 2,
+    max_hops: int = 4,
+) -> CyclePrescreenResult:
+    """Exact integer/Decimal 2-4 hop cycle pre-screen: ``spot_prod * Prod(1 - fee_rate) > 1``.
+
+    Uses exact integer rational multiplication (``net_num > net_den``) so rounding drift
+    can never pass a fee-negative cycle or reject a genuinely fee-positive cycle.
+    Hard-blocks Drift across every hop before evaluation.
+    """
+    lo_hops = _require_int(min_hops, "min_hops", min_value=2)
+    hi_hops = _require_int(max_hops, "max_hops", min_value=lo_hops)
+    hop_list = list(hops)
+
+    parsed = [_coerce_prescreen_hop(h, i) for i, h in enumerate(hop_list)]
+    pool_ids = tuple(p[0] for p in parsed)
+
+    if not (lo_hops <= len(parsed) <= hi_hops):
+        return CyclePrescreenResult(
+            passed=False,
+            hop_count=len(parsed),
+            spot_product=Decimal(0),
+            fee_retention=Decimal(0),
+            net_multiplier=Decimal(0),
+            net_edge_bps=Decimal(0),
+            net_num=0,
+            net_den=1,
+            pool_ids=pool_ids,
+            reject_reason="hop_count_out_of_range",
+        )
+
+    if len(set(pool_ids)) != len(pool_ids):
+        return CyclePrescreenResult(
+            passed=False,
+            hop_count=len(parsed),
+            spot_product=Decimal(0),
+            fee_retention=Decimal(0),
+            net_multiplier=Decimal(0),
+            net_edge_bps=Decimal(0),
+            net_num=0,
+            net_den=1,
+            pool_ids=pool_ids,
+            reject_reason="duplicate_pool_id",
+        )
+
+    # Enforce token continuity & cycle closure whenever token labels are present
+    has_tokens = any(p[3] or p[4] for p in parsed)
+    if has_tokens:
+        for i in range(len(parsed)):
+            if not parsed[i][3] or not parsed[i][4]:
+                return CyclePrescreenResult(
+                    passed=False,
+                    hop_count=len(parsed),
+                    spot_product=Decimal(0),
+                    fee_retention=Decimal(0),
+                    net_multiplier=Decimal(0),
+                    net_edge_bps=Decimal(0),
+                    net_num=0,
+                    net_den=1,
+                    pool_ids=pool_ids,
+                    reject_reason="token_discontinuity",
+                )
+        for i in range(len(parsed) - 1):
+            if parsed[i][4] != parsed[i + 1][3]:
+                return CyclePrescreenResult(
+                    passed=False,
+                    hop_count=len(parsed),
+                    spot_product=Decimal(0),
+                    fee_retention=Decimal(0),
+                    net_multiplier=Decimal(0),
+                    net_edge_bps=Decimal(0),
+                    net_num=0,
+                    net_den=1,
+                    pool_ids=pool_ids,
+                    reject_reason="token_discontinuity",
+                )
+        if parsed[-1][4] != parsed[0][3]:
+            return CyclePrescreenResult(
+                passed=False,
+                hop_count=len(parsed),
+                spot_product=Decimal(0),
+                fee_retention=Decimal(0),
+                net_multiplier=Decimal(0),
+                net_edge_bps=Decimal(0),
+                net_num=0,
+                net_den=1,
+                pool_ids=pool_ids,
+                reject_reason="non_cyclic",
+            )
+
+    spot_num = 1
+    spot_den = 1
+    fee_num = 1
+    fee_den = 1
+
+    for _pid, _venue, _prog, _tin, _tout, s_num, s_den, fee_ppm, in_tf, out_tf in parsed:
+        spot_num *= s_num
+        spot_den *= s_den
+        fee_num *= FEE_RATE_DENOM_PPM - fee_ppm
+        fee_den *= FEE_RATE_DENOM_PPM
+        if in_tf > 0:
+            fee_num *= BPS_DENOM_INT - in_tf
+            fee_den *= BPS_DENOM_INT
+        if out_tf > 0:
+            fee_num *= BPS_DENOM_INT - out_tf
+            fee_den *= BPS_DENOM_INT
+
+    net_num = spot_num * fee_num
+    net_den = spot_den * fee_den
+    passed = net_num > net_den
+
+    with localcontext() as ctx:
+        ctx.prec = 40
+        spot_prod = Decimal(spot_num) / Decimal(spot_den)
+        fee_ret = Decimal(fee_num) / Decimal(fee_den)
+        net_mult = Decimal(net_num) / Decimal(net_den)
+        edge_bps = (net_mult - Decimal(1)) * Decimal(BPS_DENOM_INT)
+
+    return CyclePrescreenResult(
+        passed=passed,
+        hop_count=len(parsed),
+        spot_product=spot_prod,
+        fee_retention=fee_ret,
+        net_multiplier=net_mult,
+        net_edge_bps=edge_bps,
+        net_num=net_num,
+        net_den=net_den,
+        pool_ids=pool_ids,
+        reject_reason=None if passed else "fee_negative_cycle",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Bounded Dynamic Liquidity-Aware Beam Search (search_liquidity_aware_route)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BeamHopOption:
+    """Candidate pool hop evaluated during bounded liquidity-aware beam search."""
+
+    pool_id: str
+    venue: str
+    token_in: str = ""
+    token_out: str = ""
+    liquidity: int = 0
+    program_id: str = ""
+    payload: Any = None
+
+    def __post_init__(self) -> None:
+        if not self.pool_id or not self.venue:
+            raise ValueError("pool_id and venue must be non-empty")
+        assert_not_drift(self.pool_id, self.venue, self.program_id, context="BeamHopOption")
+        _require_int(self.liquidity, "liquidity", min_value=0)
+
+
+@dataclass(frozen=True)
+class BeamSearchResult:
+    """Winning route from bounded liquidity-aware beam search."""
+
+    hops: tuple[Any, ...]
+    pool_ids: tuple[str, ...]
+    amount_in: int
+    expected_out: int
+    net_profit_units: int
+    bottleneck_liquidity: int
+    beam_width: int
+    slippage_bps: int
+    quotes_evaluated: int
+    drift_excluded: int
+
+
+def _extract_beam_hop_meta(hop: Any) -> tuple[str, str, str, int, str, str]:
+    """Extract (pool_id, venue, program_id, liquidity, token_in, token_out) from any hop object."""
+    if isinstance(hop, Mapping):
+        pool_obj = hop.get("pool")
+        pid = str(
+            hop.get("pool_id")
+            or hop.get("id")
+            or (pool_obj.get("pool_id") or pool_obj.get("id") if isinstance(pool_obj, Mapping) else "")
+            or getattr(pool_obj, "pool_id", "")
+            or getattr(pool_obj, "id", "")
+            or ""
+        )
+        venue = str(
+            hop.get("venue")
+            or hop.get("protocol")
+            or (pool_obj.get("venue") or pool_obj.get("protocol") if isinstance(pool_obj, Mapping) else "")
+            or getattr(pool_obj, "venue", "")
+            or ""
+        )
+        prog_id = str(
+            hop.get("program_id")
+            or (pool_obj.get("program_id") if isinstance(pool_obj, Mapping) else "")
+            or getattr(pool_obj, "program_id", "")
+            or ""
+        )
+        liq_raw = hop.get("liquidity")
+        if liq_raw is None and pool_obj is not None:
+            liq_raw = pool_obj.get("liquidity") if isinstance(pool_obj, Mapping) else getattr(pool_obj, "liquidity", 0)
+        tin = str(hop.get("token_in") or "")
+        tout = str(hop.get("token_out") or "")
+    else:
+        pool_obj = getattr(hop, "pool", None)
+        pid = str(
+            getattr(hop, "pool_id", "")
+            or getattr(hop, "id", "")
+            or getattr(pool_obj, "pool_id", "")
+            or getattr(pool_obj, "id", "")
+            or ""
+        )
+        venue = str(
+            getattr(hop, "venue", "")
+            or getattr(hop, "protocol", "")
+            or getattr(pool_obj, "venue", "")
+            or ""
+        )
+        prog_id = str(
+            getattr(hop, "program_id", "")
+            or getattr(pool_obj, "program_id", "")
+            or ""
+        )
+        liq_raw = getattr(hop, "liquidity", None)
+        if liq_raw is None and pool_obj is not None:
+            liq_raw = getattr(pool_obj, "liquidity", 0)
+        tin = str(getattr(hop, "token_in", "") or "")
+        tout = str(getattr(hop, "token_out", "") or "")
+
+    if not pid:
+        raise ValueError(f"beam search hop option missing non-empty pool_id: {hop!r}")
+    if liq_raw is None:
+        liq = 0
+    elif isinstance(liq_raw, (bool, np.bool_)):
+        raise TypeError(f"hop liquidity must be numeric, not bool: {liq_raw!r}")
+    elif isinstance(liq_raw, (int, np.integer)):
+        liq = max(0, int(liq_raw))
+    elif isinstance(liq_raw, (float, np.floating)):
+        if not math.isfinite(float(liq_raw)):
+            raise ValueError(f"hop liquidity must be finite, got {liq_raw!r}")
+        liq = max(0, int(float(liq_raw)))
+    else:
+        raise TypeError(f"unsupported liquidity type: {type(liq_raw).__name__}")
+    return pid, venue, prog_id, liq, tin, tout
+
+
+def search_liquidity_aware_route(
+    options_by_hop: Sequence[Sequence[Any]],
+    amount_in: int,
+    quote_fn: Callable[[Any, int], int | None],
+    beam_width: int = 4,
+    slippage_bps: int = 2,
+    *,
+    strict_drift_error: bool = False,
+) -> BeamSearchResult | None:
+    """Bounded liquidity-aware beam search across candidate pools per hop.
+
+    Enforces:
+      - Bounded beam width clamped to ``[1, 16]`` (never Cartesian enumeration),
+      - Strict Drift exclusion (Drift options are never quoted or selected; raises
+        ``DriftBlockedError`` when ``strict_drift_error=True``),
+      - Distinct ``pool_id`` across every leg of a route (never reuses a pool in a cycle),
+      - Exact integer floor per-hop slippage haircut ``floor(out * (10000 - slippage_bps) / 10000)``,
+      - Deterministic ranking: highest ``expected_out``, tie-broken by highest bottleneck
+        liquidity, then lexicographically by ``pool_ids``.
+    """
+    amt_in = _require_int(amount_in, "amount_in")
+    raw_width = _require_int(beam_width, "beam_width", min_value=1)
+    eff_width = min(16, raw_width)
+    slip_bps = _require_int(slippage_bps, "slippage_bps", min_value=0, max_value=BPS_DENOM_INT - 1)
+    if not callable(quote_fn):
+        raise TypeError("quote_fn must be callable")
+    if amt_in <= 0 or not options_by_hop or any(len(opts) == 0 for opts in options_by_hop):
+        return None
+
+    # Each partial beam entry: (hops, pool_ids, amount, bottleneck_liq, last_token)
+    beam: list[tuple[tuple[Any, ...], tuple[str, ...], int, int | None, str]] = [
+        ((), (), amt_in, None, "")
+    ]
+    quotes_evaluated = 0
+    drift_excluded = 0
+
+    for hop_idx, hop_options in enumerate(options_by_hop):
+        next_beam: list[tuple[tuple[Any, ...], tuple[str, ...], int, int | None, str]] = []
+        for partial_hops, partial_pids, cur_amt, bottleneck_liq, last_tok in beam:
+            for hop in hop_options:
+                pid, venue, prog_id, hop_liq, tin, tout = _extract_beam_hop_meta(hop)
+                if is_drift_blocked(pid) or is_drift_blocked(venue) or is_drift_blocked(prog_id):
+                    drift_excluded += 1
+                    if strict_drift_error:
+                        raise DriftBlockedError(
+                            f"Drift protocol is hard-blocked in beam search hop {hop_idx}: "
+                            f"pool_id={pid!r}, venue={venue!r}, program_id={prog_id!r}"
+                        )
+                    continue
+                if pid in partial_pids:
+                    continue
+                if last_tok and tin and tin != last_tok:
+                    continue
+
+                quotes_evaluated += 1
+                raw_out = quote_fn(hop, cur_amt)
+                if raw_out is None:
+                    continue
+                q_out = _require_int(raw_out, f"quote_fn(hop_{hop_idx})")
+                if q_out <= 0:
+                    continue
+
+                haircut_out = (q_out * (BPS_DENOM_INT - slip_bps)) // BPS_DENOM_INT
+                if haircut_out <= 0:
+                    continue
+
+                new_liq = hop_liq if bottleneck_liq is None else min(bottleneck_liq, hop_liq)
+                next_beam.append(
+                    (
+                        partial_hops + (hop,),
+                        partial_pids + (pid,),
+                        haircut_out,
+                        new_liq,
+                        tout,
+                    )
+                )
+
+        if not next_beam:
+            return None
+
+        next_beam.sort(
+            key=lambda item: (
+                -item[2],                         # higher expected output first
+                -(item[3] or 0),                  # higher bottleneck liquidity tie-breaker
+                item[1],                          # deterministic lexicographical pool_ids
+            )
+        )
+        beam = next_beam[:eff_width]
+
+    win_hops, win_pids, win_out, win_liq, _win_tok = beam[0]
+    return BeamSearchResult(
+        hops=win_hops,
+        pool_ids=win_pids,
+        amount_in=amt_in,
+        expected_out=win_out,
+        net_profit_units=win_out - amt_in,
+        bottleneck_liquidity=0 if win_liq is None else win_liq,
+        beam_width=eff_width,
+        slippage_bps=slip_bps,
+        quotes_evaluated=quotes_evaluated,
+        drift_excluded=drift_excluded,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Exact Account-Delta Causal Scanner & prefix_sha256 Proof (GROUND_TRUTH §6.5)
+# ---------------------------------------------------------------------------
+
+ExactPoolState = ClmmPoolState | DlmmPoolState | CpmmPoolState
+
+
+@dataclass(frozen=True)
+class AccountDeltaEvent:
+    """Single chronological Solana account-delta update for causal exact quoting."""
+
+    recv_ms: int | None
+    event_ms: int | None
+    slot: int
+    pool_state: ExactPoolState
+    clock_unix_ts: int
+    amount_in: int = 1_000_000
+    zero_for_one: bool = True
+    current_epoch: int | None = None
+
+    def __post_init__(self) -> None:
+        _require_int(self.slot, "slot", min_value=0)
+        if not isinstance(self.pool_state, (ClmmPoolState, DlmmPoolState, CpmmPoolState)):
+            raise TypeError("pool_state must be ClmmPoolState, DlmmPoolState, or CpmmPoolState")
+        assert_not_drift(
+            self.pool_state.pool_id,
+            self.pool_state.venue,
+            self.pool_state.program_id,
+            context="AccountDeltaEvent",
+        )
+        _require_int(self.clock_unix_ts, "clock_unix_ts", min_value=0)
+        _require_int(self.amount_in, "amount_in", min_value=1)
+
+
+@dataclass(frozen=True)
+class AccountDeltaDecision:
+    """Causal exact-integer decision emitted on an ``AccountDeltaEvent``."""
+
+    event_idx: int
+    recv_ms: int
+    event_ms: int
+    slot: int
+    pool_id: str
+    venue: str
+    amount_in: int
+    amount_out: int
+    accepted: bool
+    reject_reason: str | None
+
+
+@dataclass(frozen=True)
+class AccountDeltaScanResult:
+    """Chronological result of scanning ``AccountDeltaEvent`` updates."""
+
+    total_events: int
+    decisions: tuple[AccountDeltaDecision, ...]
+    stale_rejections: int
+
+
+def scan_account_delta_stream(
+    events: Iterable[AccountDeltaEvent],
+    *,
+    max_age_ms: int = 2_000,
+    max_skew_ms: int = 0,
+    strict_order: bool = True,
+) -> AccountDeltaScanResult:
+    """Strictly chronological, single-pass exact-integer account-delta scanner."""
+    age_lim = _require_int(max_age_ms, "max_age_ms", min_value=0)
+    skew_lim = _require_int(max_skew_ms, "max_skew_ms", min_value=0)
+
+    latest_event_ms: dict[str, int] = {}
+    decisions: list[AccountDeltaDecision] = []
+    stale_rejections = 0
+    last_recv_ms: int | None = None
+    total_events = 0
+
+    for idx, ev in enumerate(events):
+        total_events += 1
+        if not isinstance(ev, AccountDeltaEvent):
+            raise TypeError(f"event {idx} must be an AccountDeltaEvent")
+        ps = ev.pool_state
+        assert_not_drift(ps.pool_id, ps.venue, ps.program_id, context=f"account_delta_{idx}")
+
+        if ev.recv_ms is None or ev.event_ms is None:
+            stale_rejections += 1
+            decisions.append(
+                AccountDeltaDecision(
+                    event_idx=idx,
+                    recv_ms=last_recv_ms or 0,
+                    event_ms=-1,
+                    slot=ev.slot,
+                    pool_id=ps.pool_id,
+                    venue=ps.venue,
+                    amount_in=ev.amount_in,
+                    amount_out=0,
+                    accepted=False,
+                    reject_reason="missing_timestamp",
+                )
+            )
+            continue
+
+        now_ms = _require_int(ev.recv_ms, f"event[{idx}].recv_ms")
+        ev_ms = _require_int(ev.event_ms, f"event[{idx}].event_ms")
+
+        if last_recv_ms is not None and now_ms < last_recv_ms:
+            if strict_order:
+                raise ValueError(
+                    f"non-chronological account-delta stream at index {idx}: recv_ms {now_ms} < {last_recv_ms}"
+                )
+            continue
+        last_recv_ms = now_ms
+
+        if ev_ms > now_ms + skew_lim:
+            stale_rejections += 1
+            decisions.append(
+                AccountDeltaDecision(
+                    event_idx=idx,
+                    recv_ms=now_ms,
+                    event_ms=ev_ms,
+                    slot=ev.slot,
+                    pool_id=ps.pool_id,
+                    venue=ps.venue,
+                    amount_in=ev.amount_in,
+                    amount_out=0,
+                    accepted=False,
+                    reject_reason="future_timestamp",
+                )
+            )
+            continue
+
+        prev_ev_ms = latest_event_ms.get(ps.pool_id)
+        if prev_ev_ms is not None and ev_ms < prev_ev_ms:
+            continue
+        latest_event_ms[ps.pool_id] = ev_ms
+
+        if (now_ms - ev_ms) > age_lim:
+            stale_rejections += 1
+            decisions.append(
+                AccountDeltaDecision(
+                    event_idx=idx,
+                    recv_ms=now_ms,
+                    event_ms=ev_ms,
+                    slot=ev.slot,
+                    pool_id=ps.pool_id,
+                    venue=ps.venue,
+                    amount_in=ev.amount_in,
+                    amount_out=0,
+                    accepted=False,
+                    reject_reason="stale_account_delta",
+                )
+            )
+            continue
+
+        if isinstance(ps, ClmmPoolState):
+            q = quote_clmm_multi_tick(
+                ps,
+                ev.amount_in,
+                ev.zero_for_one,
+                clock_unix_ts=ev.clock_unix_ts if ps.adaptive_fee is not None else None,
+                current_epoch=ev.current_epoch,
+            )
+            out_amt = q.amount_out
+            ok = (not q.exhausted_liquidity) and out_amt > 0
+            reason = None if ok else ("exhausted_liquidity" if q.exhausted_liquidity else "zero_output")
+        elif isinstance(ps, DlmmPoolState):
+            q = quote_dlmm_directional_bins(
+                ps,
+                ev.amount_in,
+                ev.zero_for_one,
+                clock_unix_ts=ev.clock_unix_ts,
+                current_epoch=ev.current_epoch,
+            )
+            out_amt = q.amount_out
+            ok = (not q.exhausted_liquidity) and out_amt > 0
+            reason = None if ok else ("exhausted_liquidity" if q.exhausted_liquidity else "zero_output")
+        else:
+            q = quote_cpmm_exact(
+                ps,
+                ev.amount_in,
+                ev.zero_for_one,
+                current_epoch=ev.current_epoch,
+            )
+            out_amt = q.amount_out
+            ok = out_amt > 0
+            reason = None if ok else "zero_output"
+
+        decisions.append(
+            AccountDeltaDecision(
+                event_idx=idx,
+                recv_ms=now_ms,
+                event_ms=ev_ms,
+                slot=ev.slot,
+                pool_id=ps.pool_id,
+                venue=ps.venue,
+                amount_in=ev.amount_in,
+                amount_out=out_amt,
+                accepted=ok,
+                reject_reason=reason,
+            )
+        )
+
+    return AccountDeltaScanResult(
+        total_events=total_events,
+        decisions=tuple(decisions),
+        stale_rejections=stale_rejections,
+    )
+
+
+def _canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _encode_stream_decision(dec: StreamDecision) -> dict[str, Any]:
+    return {
+        "event_idx": int(dec.event_idx),
+        "recv_ms": int(dec.recv_ms),
+        "event_ms": int(dec.event_ms),
+        "kind": dec.kind,
+        "target_id": dec.target_id,
+        "accepted": bool(dec.accepted),
+        "expected_profit_usd": round(float(dec.expected_profit_usd), 10) + 0.0,
+        "reject_reason": dec.reject_reason,
+    }
+
+
+def _encode_account_delta_decision(dec: AccountDeltaDecision) -> dict[str, Any]:
+    return {
+        "event_idx": int(dec.event_idx),
+        "recv_ms": int(dec.recv_ms),
+        "event_ms": int(dec.event_ms),
+        "slot": int(dec.slot),
+        "pool_id": dec.pool_id,
+        "venue": dec.venue,
+        "amount_in": int(dec.amount_in),
+        "amount_out": int(dec.amount_out),
+        "accepted": bool(dec.accepted),
+        "reject_reason": dec.reject_reason,
+    }
+
+
+def _mutate_future_stream_event(ev: SolanaStreamEvent, step: int) -> SolanaStreamEvent:
+    factor = 1.75 + 0.13 * ((step % 5) + 1)
+    if ev.kind == "pool_update" and ev.pool is not None:
+        p = ev.pool
+        if p.pool_type == "cpmm":
+            mut_p = SolanaPool(
+                pool_id=p.pool_id,
+                venue=p.venue,
+                token0=p.token0,
+                token1=p.token1,
+                pool_type="cpmm",
+                fee_bp=p.fee_bp,
+                reserve0=p.reserve0 * factor,
+                reserve1=p.reserve1 / factor,
+            )
+        else:
+            mut_p = SolanaPool(
+                pool_id=p.pool_id,
+                venue=p.venue,
+                token0=p.token0,
+                token1=p.token1,
+                pool_type="clmm_band",
+                fee_bp=p.fee_bp,
+                liquidity=p.liquidity * factor,
+                sqrt_price=p.sqrt_price,
+                sqrt_price_lower=p.sqrt_price_lower,
+                sqrt_price_upper=p.sqrt_price_upper,
+            )
+        return SolanaStreamEvent(
+            recv_ms=ev.recv_ms,
+            event_ms=ev.event_ms,
+            kind="pool_update",
+            slot=ev.slot,
+            pool=mut_p,
+        )
+    if ev.kind == "hl_l2" and ev.hl_l2 is not None:
+        bids, asks = _extract_l2(ev.hl_l2)
+        mut_bids = tuple((px * factor, max(1.0, sz * 0.5)) for px, sz in bids) or ((100.0 * factor, 10.0),)
+        mut_asks = tuple((px * factor + 2.0, max(1.0, sz * 0.5)) for px, sz in asks) or ((102.0 * factor, 10.0),)
+        return SolanaStreamEvent(
+            recv_ms=ev.recv_ms,
+            event_ms=ev.event_ms,
+            kind="hl_l2",
+            slot=ev.slot,
+            coin=ev.coin,
+            hl_l2=L2Book(bids=mut_bids, asks=mut_asks),
+        )
+    if ev.kind == "sol_spot" and ev.sol_dex_px is not None:
+        return SolanaStreamEvent(
+            recv_ms=ev.recv_ms,
+            event_ms=ev.event_ms,
+            kind="sol_spot",
+            slot=ev.slot,
+            coin=ev.coin,
+            sol_dex_px=float(ev.sol_dex_px) * factor,
+            sol_impact_bp=min(999.0, float(ev.sol_impact_bp) + 5.0),
+        )
+    return ev
+
+
+def _mutate_future_account_delta(ev: AccountDeltaEvent, step: int) -> AccountDeltaEvent:
+    ps = ev.pool_state
+    mult = 2 + (step % 3)
+    if isinstance(ps, CpmmPoolState):
+        mut_ps: ExactPoolState = CpmmPoolState(
+            pool_id=ps.pool_id,
+            venue=ps.venue,
+            token0=ps.token0,
+            token1=ps.token1,
+            reserve0=max(1, ps.reserve0 * mult),
+            reserve1=max(1, ps.reserve1 // mult),
+            fee_ppm=ps.fee_ppm,
+            protocol_fee_ppm=ps.protocol_fee_ppm,
+            creator_fee_ppm=ps.creator_fee_ppm,
+            fee_mode=ps.fee_mode,
+            program_id=ps.program_id,
+            transfer_fee_0=ps.transfer_fee_0,
+            transfer_fee_1=ps.transfer_fee_1,
+        )
+    elif isinstance(ps, ClmmPoolState):
+        new_sqrt = min(MAX_SQRT_PRICE_X64, max(MIN_SQRT_PRICE_X64, (ps.sqrt_price_x64 * (100 + mult * 7)) // 100))
+        mut_ps = ClmmPoolState(
+            pool_id=ps.pool_id,
+            venue=ps.venue,
+            token0=ps.token0,
+            token1=ps.token1,
+            sqrt_price_x64=new_sqrt,
+            liquidity=max(1, ps.liquidity * mult),
+            tick_current=ps.tick_current,
+            fee_ppm=ps.fee_ppm,
+            ticks=ps.ticks,
+            dynamic_fee_ppm=ps.dynamic_fee_ppm,
+            adaptive_fee=ps.adaptive_fee,
+            program_id=ps.program_id,
+            transfer_fee_0=ps.transfer_fee_0,
+            transfer_fee_1=ps.transfer_fee_1,
+        )
+    else:
+        mut_bins = tuple(
+            DlmmBin(
+                bin_id=b.bin_id,
+                amount_x=b.amount_x * mult,
+                amount_y=max(1, b.amount_y // mult) if b.amount_y > 0 else 0,
+                price_x64=(
+                    max(1, (b.price_x64 * (100 + mult * 5)) // 100)
+                    if b.price_x64 is not None
+                    else None
+                ),
+            )
+            for b in ps.bins
+        )
+        mut_ps = DlmmPoolState(
+            pool_id=ps.pool_id,
+            token_x=ps.token_x,
+            token_y=ps.token_y,
+            active_id=ps.active_id,
+            bin_step=min(DLMM_MAX_BIN_STEP, ps.bin_step + mult * 5),
+            base_factor=ps.base_factor + 500 * mult,
+            bins=mut_bins,
+            venue=ps.venue,
+            base_fee_power_factor=ps.base_fee_power_factor,
+            variable_fee_control=ps.variable_fee_control,
+            filter_period=ps.filter_period,
+            decay_period=ps.decay_period,
+            reduction_factor=ps.reduction_factor,
+            max_volatility_accumulator=ps.max_volatility_accumulator,
+            volatility_accumulator=ps.volatility_accumulator,
+            volatility_reference=ps.volatility_reference,
+            index_reference=ps.index_reference,
+            last_update_timestamp=ps.last_update_timestamp,
+            program_id=ps.program_id,
+            transfer_fee_x=ps.transfer_fee_x,
+            transfer_fee_y=ps.transfer_fee_y,
+        )
+    return AccountDeltaEvent(
+        recv_ms=ev.recv_ms,
+        event_ms=ev.event_ms,
+        slot=ev.slot,
+        pool_state=mut_ps,
+        clock_unix_ts=ev.clock_unix_ts,
+        amount_in=ev.amount_in,
+        zero_for_one=ev.zero_for_one,
+        current_epoch=ev.current_epoch,
+    )
+
+
+def prove_causality_prefix_sha256(
+    events: Sequence[SolanaStreamEvent] | Sequence[AccountDeltaEvent],
+    *,
+    cutoff_indices: Sequence[int] | None = None,
+    **scan_kwargs: Any,
+) -> dict[str, Any]:
+    """Cryptographic ``prefix_sha256`` causality proof per ``docs/GROUND_TRUTH.md`` §6.5.
+
+    Verifies that violently mutating OR truncating all future events strictly after
+    each cutoff leaves the SHA-256 digest of all decisions at ``event_idx <= cutoff``
+    bit-for-bit invariant, for both ``AccountDeltaEvent`` and ``SolanaStreamEvent``
+    chronological streams.
+    """
+    ev_list = list(events)
+    n = len(ev_list)
+    if n < 2:
+        raise ValueError(f"prove_causality_prefix_sha256 requires at least 2 events, got {n}")
+
+    first = ev_list[0]
+    if isinstance(first, AccountDeltaEvent):
+        if not all(isinstance(e, AccountDeltaEvent) for e in ev_list):
+            raise TypeError("all events must share the same event class (AccountDeltaEvent)")
+        mode_tag = "account_delta"
+    elif isinstance(first, SolanaStreamEvent):
+        if not all(isinstance(e, SolanaStreamEvent) for e in ev_list):
+            raise TypeError("all events must share the same event class (SolanaStreamEvent)")
+        mode_tag = "solana_stream"
+    else:
+        raise TypeError(f"unsupported event type for causality proof: {type(first).__name__}")
+
+    if cutoff_indices is None:
+        raw_cuts = [0, max(0, (n // 2) - 1), n - 2]
+        cuts = sorted({c for c in raw_cuts if 0 <= c <= n - 2})
+    else:
+        cuts = sorted({_require_int(c, "cutoff_idx", min_value=0, max_value=n - 2) for c in cutoff_indices})
+        if not cuts:
+            raise ValueError("cutoff_indices must be non-empty")
+
+    def _run_and_encode(seq: Iterable[Any]) -> list[dict[str, Any]]:
+        if mode_tag == "account_delta":
+            res = scan_account_delta_stream(seq, **scan_kwargs)
+            return [_encode_account_delta_decision(d) for d in res.decisions]
+        res_s = scan_solana_stream(seq, **scan_kwargs)
+        return [_encode_stream_decision(d) for d in res_s.decisions]
+
+    base_encoded = _run_and_encode(ev_list)
+    base_full_sha = hashlib.sha256(_canonical_json_bytes(base_encoded)).hexdigest()
+
+    cutoff_reports: list[dict[str, Any]] = []
+    all_passed = True
+
+    for cut in cuts:
+        base_prefix = [d for d in base_encoded if d["event_idx"] <= cut]
+        base_prefix_sha = hashlib.sha256(_canonical_json_bytes(base_prefix)).hexdigest()
+
+        if mode_tag == "account_delta":
+            mutated = [
+                ev_list[i] if i <= cut else _mutate_future_account_delta(ev_list[i], i)  # type: ignore[arg-type]
+                for i in range(n)
+            ]
+        else:
+            mutated = [
+                ev_list[i] if i <= cut else _mutate_future_stream_event(ev_list[i], i)  # type: ignore[arg-type]
+                for i in range(n)
+            ]
+
+        mut_encoded = _run_and_encode(mutated)
+        mut_prefix = [d for d in mut_encoded if d["event_idx"] <= cut]
+        mut_prefix_sha = hashlib.sha256(_canonical_json_bytes(mut_prefix)).hexdigest()
+        mut_full_sha = hashlib.sha256(_canonical_json_bytes(mut_encoded)).hexdigest()
+
+        trunc_encoded = _run_and_encode(iter(ev_list[: cut + 1]))
+        trunc_prefix_sha = hashlib.sha256(_canonical_json_bytes(trunc_encoded)).hexdigest()
+
+        inv_ok = (base_prefix_sha == mut_prefix_sha == trunc_prefix_sha)
+        all_passed = all_passed and inv_ok
+        cutoff_reports.append(
+            {
+                "cutoff_idx": cut,
+                "prefix_decisions": len(base_prefix),
+                "prefix_sha256_original": base_prefix_sha,
+                "prefix_sha256_mutated_future": mut_prefix_sha,
+                "prefix_sha256_truncated_future": trunc_prefix_sha,
+                "invariant": inv_ok,
+                "future_full_digest_changed": (mut_full_sha != base_full_sha),
+            }
+        )
+
+    primary = cutoff_reports[-1]
+    return {
+        "schema": SCHEMA_VERSION,
+        "PAPER_SHADOW_ONLY": PAPER_SHADOW_ONLY,
+        "LIVE_ORDER_CAPABLE": LIVE_ORDER_CAPABLE,
+        "stream_mode": mode_tag,
+        "event_count": n,
+        "passed": all_passed,
+        "primary_cutoff_idx": primary["cutoff_idx"],
+        "prefix_sha256": primary["prefix_sha256_original"],
+        "prefix_sha256_16": primary["prefix_sha256_original"][:16],
+        "prefix_sha256_original": primary["prefix_sha256_original"],
+        "prefix_sha256_mutated_future": primary["prefix_sha256_mutated_future"],
+        "prefix_sha256_truncated_future": primary["prefix_sha256_truncated_future"],
+        "future_mutated_full_differs": any(r["future_full_digest_changed"] for r in cutoff_reports),
+        "cutoffs": cutoff_reports,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Deterministic Viewer-Safe Snapshot Export (apex.solana_arb_engine.v2)
+# ---------------------------------------------------------------------------
+
+
+def _mask_hex_tokens(text: str) -> str:
+    """Mask any 0x-prefixed hex addresses/hashes >= 16 hex chars in free-form text."""
+    if "0x" not in text and "0X" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    hex_chars = frozenset("0123456789abcdefABCDEF")
+    while i < n:
+        if i + 2 <= n and text[i : i + 2] in ("0x", "0X"):
+            j = i + 2
+            while j < n and text[j] in hex_chars:
+                j += 1
+            if j - (i + 2) >= 16:
+                out.append(text[i : i + 6] + "..." + text[j - 4 : j])
+                i = j
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _sanitize_viewer_value(val: Any) -> Any:
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError(f"non-finite Decimal in snapshot: {val!r}")
+        return format(val.normalize(), "f") if val != Decimal(0) else "0"
+    if isinstance(val, (float, np.floating)):
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"non-finite float in snapshot: {val!r}")
+        return 0.0 if fval == 0.0 else fval
+    if isinstance(val, str):
+        return _mask_hex_tokens(val)
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_viewer_value(v) for v in val]
+    if isinstance(val, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in sorted(val.items(), key=lambda kv: str(kv[0])):
+            ks = str(k)
+            k_low = ks.lower()
+            if any(m in k_low for m in _SENSITIVE_KEY_MARKERS):
+                continue
+            clean[ks] = _sanitize_viewer_value(v)
+        return clean
+    raise TypeError(f"unsupported viewer-safe snapshot value type: {type(val).__name__}")
+
+
+def _serialize_quote_summary(q: ClmmQuoteResult | DlmmQuoteResult | CpmmQuoteResult) -> dict[str, Any]:
+    assert_not_drift(q.pool_id, q.venue, context="viewer_snapshot_quote")
+    if isinstance(q, ClmmQuoteResult):
+        return {
+            "protocol": "clmm_multi_tick",
+            "pool_id": q.pool_id,
+            "venue": q.venue,
+            "token_in": q.token_in,
+            "token_out": q.token_out,
+            "amount_in": str(q.amount_in),
+            "amount_out": str(q.amount_out),
+            "fee_paid_in": str(q.fee_paid_in),
+            "input_transfer_fee": str(q.input_transfer_fee),
+            "output_transfer_fee": str(q.output_transfer_fee),
+            "effective_fee_ppm": q.effective_fee_ppm,
+            "ticks_crossed": q.ticks_crossed,
+            "exhausted_liquidity": q.exhausted_liquidity,
+        }
+    if isinstance(q, DlmmQuoteResult):
+        return {
+            "protocol": "meteora_dlmm",
+            "pool_id": q.pool_id,
+            "venue": q.venue,
+            "token_in": q.token_in,
+            "token_out": q.token_out,
+            "clock_unix_ts": q.clock_unix_ts,
+            "amount_in": str(q.amount_in),
+            "amount_out": str(q.amount_out),
+            "fee_paid_in": str(q.fee_paid_in),
+            "input_transfer_fee": str(q.input_transfer_fee),
+            "output_transfer_fee": str(q.output_transfer_fee),
+            "bins_traversed": list(q.bins_traversed),
+            "ignored_opposite_bins": q.ignored_opposite_bins,
+            "exhausted_liquidity": q.exhausted_liquidity,
+        }
+    if isinstance(q, CpmmQuoteResult):
+        return {
+            "protocol": "cpmm_exact",
+            "pool_id": q.pool_id,
+            "venue": q.venue,
+            "token_in": q.token_in,
+            "token_out": q.token_out,
+            "fee_mode": q.fee_mode,
+            "amount_in": str(q.amount_in),
+            "amount_out": str(q.amount_out),
+            "total_swap_fee": str(q.total_swap_fee),
+            "input_transfer_fee": str(q.input_transfer_fee),
+            "output_transfer_fee": str(q.output_transfer_fee),
+        }
+    raise TypeError(f"unsupported quote type in snapshot: {type(q).__name__}")
+
+
+def _serialize_beam_route(r: BeamSearchResult) -> dict[str, Any]:
+    for pid in r.pool_ids:
+        assert_not_drift(pid, context="viewer_snapshot_beam_route")
+    return {
+        "pool_ids": list(r.pool_ids),
+        "amount_in": str(r.amount_in),
+        "expected_out": str(r.expected_out),
+        "net_profit_units": str(r.net_profit_units),
+        "bottleneck_liquidity": str(r.bottleneck_liquidity),
+        "beam_width": r.beam_width,
+        "slippage_bps": r.slippage_bps,
+        "quotes_evaluated": r.quotes_evaluated,
+        "drift_excluded": r.drift_excluded,
+    }
+
+
+def _serialize_prescreen(p: CyclePrescreenResult) -> dict[str, Any]:
+    for pid in p.pool_ids:
+        assert_not_drift(pid, context="viewer_snapshot_prescreen")
+    return {
+        "passed": p.passed,
+        "hop_count": p.hop_count,
+        "pool_ids": list(p.pool_ids),
+        "spot_product": _sanitize_viewer_value(p.spot_product),
+        "fee_retention": _sanitize_viewer_value(p.fee_retention),
+        "net_multiplier": _sanitize_viewer_value(p.net_multiplier),
+        "net_edge_bps": _sanitize_viewer_value(p.net_edge_bps),
+        "reject_reason": p.reject_reason,
+    }
+
+
+def build_viewer_safe_snapshot(
+    *,
+    as_of_unix_ts: int,
+    quotes: Sequence[ClmmQuoteResult | DlmmQuoteResult | CpmmQuoteResult] = (),
+    beam_routes: Sequence[BeamSearchResult] = (),
+    prescreens: Sequence[CyclePrescreenResult] = (),
+    flash_fees: Sequence[FlashLoanFeeResult] = (),
+    causality_proof: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic, viewer-safe ``apex.solana_arb_engine.v2`` snapshot."""
+    ts = _require_int(as_of_unix_ts, "as_of_unix_ts", min_value=0)
+    flash_rows: list[dict[str, Any]] = []
+    for f in flash_fees:
+        if not isinstance(f, FlashLoanFeeResult):
+            raise TypeError("flash_fees must contain FlashLoanFeeResult instances")
+        assert_not_drift(f.provider, f.program_id, context="viewer_snapshot_flash_fee")
+        flash_rows.append(
+            {
+                "provider": f.provider,
+                "program_id": f.program_id,
+                "amount_lamports": str(f.amount_lamports),
+                "fee_lamports": str(f.fee_lamports),
+                "effective_fee_bp": _sanitize_viewer_value(f.effective_fee_bp),
+                "verified_zero_bp": f.verified_zero_bp,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "engine_id": ENGINE_ID,
+        "engine_version": ENGINE_VERSION,
+        "execution_mode": EXECUTION_MODE,
+        "PAPER_SHADOW_ONLY": PAPER_SHADOW_ONLY,
+        "LIVE_ORDER_CAPABLE": LIVE_ORDER_CAPABLE,
+        "as_of_unix_ts": ts,
+        "blocked_protocols": sorted(BLOCKED_DRIFT_IDENTIFIERS),
+        "zero_bp_flash_providers": sorted(FLASH_LOAN_ZERO_BP_PROVIDERS),
+        "quotes": [_serialize_quote_summary(q) for q in quotes],
+        "beam_routes": [_serialize_beam_route(r) for r in beam_routes],
+        "prescreens": [_serialize_prescreen(p) for p in prescreens],
+        "flash_fees": flash_rows,
+        "causality_proof": _sanitize_viewer_value(causality_proof) if causality_proof is not None else None,
+        "metadata": _sanitize_viewer_value(metadata) if metadata is not None else {},
+    }
+    digest = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    payload["snapshot_sha256"] = digest
+    return payload
+
+
+def export_viewer_safe_snapshot_json(
+    *,
+    as_of_unix_ts: int,
+    quotes: Sequence[ClmmQuoteResult | DlmmQuoteResult | CpmmQuoteResult] = (),
+    beam_routes: Sequence[BeamSearchResult] = (),
+    prescreens: Sequence[CyclePrescreenResult] = (),
+    flash_fees: Sequence[FlashLoanFeeResult] = (),
+    causality_proof: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Export canonical RFC-8259 viewer-safe JSON for ``apex.solana_arb_engine.v2``."""
+    snap = build_viewer_safe_snapshot(
+        as_of_unix_ts=as_of_unix_ts,
+        quotes=quotes,
+        beam_routes=beam_routes,
+        prescreens=prescreens,
+        flash_fees=flash_fees,
+        causality_proof=causality_proof,
+        metadata=metadata,
+    )
+    return json.dumps(snap, sort_keys=True, separators=(",", ":"), allow_nan=False)

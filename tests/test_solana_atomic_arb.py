@@ -720,7 +720,16 @@ def test_static_safety_ast_and_regex() -> None:
     source = MODULE_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(MODULE_PATH))
 
-    allowed_top_level_imports = {"__future__", "dataclasses", "math", "typing", "numpy"}
+    allowed_top_level_imports = {
+        "__future__",
+        "dataclasses",
+        "decimal",
+        "hashlib",
+        "json",
+        "math",
+        "typing",
+        "numpy",
+    }
     forbidden_modules = {
         "solana",
         "solders",
@@ -795,3 +804,806 @@ def test_static_safety_ast_and_regex() -> None:
         assert re.search(pat, source, flags=re.IGNORECASE) is None, (
             f"Forbidden pattern {pat!r} found in {MODULE_PATH.name}"
         )
+
+
+
+# ===========================================================================
+# 7. v2 Institutional Exact Integer / Decimal Multi-Protocol Engine Tests
+# ===========================================================================
+
+from dataclasses import FrozenInstanceError
+from decimal import Decimal
+import json
+
+from apex.strategies import solana_atomic_arb as v2
+
+
+def test_v2_governance_flags_and_no_live_or_wallclock_imports() -> None:
+    assert v2.SCHEMA_VERSION == "apex.solana_arb_engine.v2"
+    assert v2.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
+    assert v2.PAPER_SHADOW_ONLY is True
+    assert v2.LIVE_ORDER_CAPABLE is False
+
+    source = MODULE_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(MODULE_PATH))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert not any(mod == "apex" or mod.startswith("apex.") for mod in imported)
+    assert not any(mod == "time" or mod.startswith("time.") for mod in imported)
+    assert "time.time(" not in source
+
+
+def test_clmm_multi_tick_crossing_both_directions_and_gap_jump() -> None:
+    # Monotonic Q64.64 tick math check
+    assert v2.tick_to_sqrt_price_x64(0) == v2.Q64
+    assert v2.tick_to_sqrt_price_x64(-100) < v2.Q64 < v2.tick_to_sqrt_price_x64(100)
+    assert v2.MIN_SQRT_PRICE_X64 < v2.tick_to_sqrt_price_x64(-1000)
+    assert v2.tick_to_sqrt_price_x64(1000) < v2.MAX_SQRT_PRICE_X64
+
+    # Three-range liquidity profile around tick 0:
+    #   [-200, -100): L = 300_000_000  (entered crossing -100 going down)
+    #   [-100, +100): L = 1_000_000_000 (active range at tick 0)
+    #   [+100, +200): L = 2_000_000_000 (double liquidity above +100)
+    #   [+200, +300): L = 0             (zero-liquidity gap)
+    #   [+300, +400): L = 500_000_000   (resumed liquidity after gap)
+    ticks = (
+        v2.ClmmTick(-200, +300_000_000),
+        v2.ClmmTick(-100, +700_000_000),
+        v2.ClmmTick(100, +1_000_000_000),
+        v2.ClmmTick(200, -2_000_000_000),
+        v2.ClmmTick(300, +500_000_000),
+        v2.ClmmTick(400, -500_000_000),
+    )
+    pool = v2.ClmmPoolState(
+        pool_id="ray_clmm_sol_usdc",
+        venue="raydium_clmm",
+        token0="SOL",
+        token1="USDC",
+        sqrt_price_x64=v2.Q64,
+        liquidity=1_000_000_000,
+        tick_current=0,
+        fee_ppm=2_500,  # 25 bp
+        ticks=ticks,
+    )
+
+    # Downward swap (zero_for_one=True) crossing tick -100 into lower-liquidity [-200, -100)
+    q_down = v2.quote_clmm_multi_tick(pool, amount_in=6_000_000, zero_for_one=True)
+    assert not q_down.exhausted_liquidity
+    assert q_down.ticks_crossed == 1
+    assert q_down.crossed_tick_indices == (-100,)
+    assert q_down.end_liquidity == 300_000_000
+    assert q_down.end_sqrt_price_x64 < v2.tick_to_sqrt_price_x64(-100)
+    assert q_down.amount_out > 0
+    assert q_down.fee_paid_in >= (q_down.amount_in_used * 2_500 + 999_999) // 1_000_000
+
+    # Oversized downward swap exhausts both [-100, 0] and [-200, -100] cleanly
+    q_down_exhaust = v2.quote_clmm_multi_tick(pool, amount_in=100_000_000, zero_for_one=True)
+    assert q_down_exhaust.exhausted_liquidity is True
+    assert q_down_exhaust.crossed_tick_indices == (-100, -200)
+    assert q_down_exhaust.end_liquidity == 0
+    assert q_down_exhaust.amount_in_unfilled > 0
+
+    # Upward swap (zero_for_one=False) crosses +100, +200, jumps zero-liq gap [200, 300], enters [300, 400]
+    q_up = v2.quote_clmm_multi_tick(pool, amount_in=17_000_000, zero_for_one=False)
+    assert not q_up.exhausted_liquidity
+    assert q_up.crossed_tick_indices == (100, 200, 300)
+    assert q_up.ticks_crossed == 3
+    assert q_up.end_liquidity == 500_000_000
+    assert q_up.end_sqrt_price_x64 > v2.tick_to_sqrt_price_x64(300)
+    assert q_up.amount_out > 0
+
+    # Ceiling fee on 1-unit tiny input: fee_ppm=100 -> fee=1, output=0 (never floors fee to 0!)
+    q_dust = v2.quote_clmm_multi_tick(pool, amount_in=1, zero_for_one=True)
+    assert q_dust.fee_paid_in == 1
+    assert q_dust.amount_out == 0
+
+    # Malformed tick array causing negative liquidity MUST fail closed
+    bad_pool = v2.ClmmPoolState(
+        pool_id="bad_clmm",
+        venue="orca_whirlpool",
+        token0="SOL",
+        token1="USDC",
+        sqrt_price_x64=v2.Q64,
+        liquidity=100_000,
+        tick_current=0,
+        fee_ppm=500,
+        ticks=(v2.ClmmTick(10, -200_000),),
+    )
+    with pytest.raises(ValueError, match="liquidity underflowed"):
+        v2.quote_clmm_multi_tick(bad_pool, amount_in=10_000, zero_for_one=False)
+
+
+def test_raydium_clmm_immutable_dynamic_and_adaptive_fee() -> None:
+    adaptive = v2.AdaptiveFeeConfig(
+        filter_period=30,
+        decay_period=600,
+        reduction_factor=5_000,
+        adaptive_fee_control_factor=40_000,
+        max_volatility_accumulator=350_000,
+        tick_group_size=64,
+        volatility_accumulator=200_000,
+        volatility_reference=150_000,
+        tick_group_index_reference=0,
+        last_reference_update_ts=1_700_000_000,
+        max_total_fee_ppm=100_000,
+    )
+    pool = v2.ClmmPoolState(
+        pool_id="ray_immutable_dyn",
+        venue="raydium_clmm",
+        token0="SOL",
+        token1="USDC",
+        sqrt_price_x64=v2.Q64,
+        liquidity=2_000_000_000,
+        tick_current=0,
+        fee_ppm=2_500,
+        ticks=(v2.ClmmTick(-200, +2_000_000_000), v2.ClmmTick(200, -2_000_000_000)),
+        adaptive_fee=adaptive,
+    )
+
+    # Pool and adaptive config are strictly immutable (frozen)
+    with pytest.raises(FrozenInstanceError):
+        pool.fee_ppm = 9_999  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        adaptive.volatility_accumulator = 0  # type: ignore[misc]
+
+    # Missing explicit clock_unix_ts fails closed when adaptive_fee is configured
+    with pytest.raises(ValueError, match="clock_unix_ts"):
+        v2.quote_clmm_multi_tick(pool, amount_in=5_000_000, zero_for_one=True)
+
+    # Within filter_period (elapsed=10s): high adaptive fee; decayed (elapsed=120s): mid; after decay (700s): base only
+    q_hot = v2.quote_clmm_multi_tick(pool, amount_in=5_000_000, zero_for_one=True, clock_unix_ts=1_700_000_010)
+    q_mid = v2.quote_clmm_multi_tick(pool, amount_in=5_000_000, zero_for_one=True, clock_unix_ts=1_700_000_120)
+    q_cool = v2.quote_clmm_multi_tick(pool, amount_in=5_000_000, zero_for_one=True, clock_unix_ts=1_700_000_700)
+
+    assert q_hot.effective_fee_ppm > q_mid.effective_fee_ppm > q_cool.effective_fee_ppm == 2_500
+    assert q_hot.fee_paid_in > q_mid.fee_paid_in > q_cool.fee_paid_in
+    assert q_hot.amount_out < q_mid.amount_out < q_cool.amount_out
+
+    # Explicit dynamic_fee_ppm surcharge never mutates base pool.fee_ppm or pool.dynamic_fee_ppm
+    q_dyn = v2.quote_clmm_multi_tick(
+        pool, amount_in=5_000_000, zero_for_one=True, dynamic_fee_ppm=5_000, clock_unix_ts=1_700_000_700
+    )
+    assert q_dyn.base_fee_ppm == 2_500
+    assert q_dyn.dynamic_fee_ppm == 5_000
+    assert q_dyn.effective_fee_ppm == 7_500
+    assert q_dyn.amount_out < q_cool.amount_out
+    assert pool.fee_ppm == 2_500
+    assert pool.dynamic_fee_ppm == 0
+    assert adaptive.volatility_accumulator == 200_000
+    # Repeated call reproduces bit-for-bit identical output
+    q_cool_repeat = v2.quote_clmm_multi_tick(pool, amount_in=5_000_000, zero_for_one=True, clock_unix_ts=1_700_000_700)
+    assert q_cool == q_cool_repeat
+
+
+def test_meteora_dlmm_directional_bins_and_explicit_clock_pinning() -> None:
+    # Active bin = 100.
+    # Deliberately populate OPPOSITE-SIDE bins with huge reserves to prove strict directional isolation:
+    #   - swap_for_y=True (X -> Y) must traverse ONLY bins <= 100 descending (100, 99, 98), IGNORING 101 & 102!
+    #   - swap_for_y=False (Y -> X) must traverse ONLY bins >= 100 ascending (100, 101, 102), IGNORING 99 & 98!
+    bins = (
+        v2.DlmmBin(bin_id=98, amount_x=999_999_999, amount_y=5_000_000),
+        v2.DlmmBin(bin_id=99, amount_x=999_999_999, amount_y=3_000_000),
+        v2.DlmmBin(bin_id=100, amount_x=2_000_000, amount_y=2_000_000),
+        v2.DlmmBin(bin_id=101, amount_x=3_000_000, amount_y=999_999_999),
+        v2.DlmmBin(bin_id=102, amount_x=5_000_000, amount_y=999_999_999),
+    )
+    pool = v2.DlmmPoolState(
+        pool_id="meteora_sol_usdc_20",
+        token_x="SOL",
+        token_y="USDC",
+        active_id=100,
+        bin_step=20,               # 0.20% per bin
+        base_factor=10_000,        # base_fee_rate = 2_000_000 (20 bp)
+        bins=bins,
+        variable_fee_control=40_000,
+        filter_period=30,
+        decay_period=600,
+        reduction_factor=5_000,
+        max_volatility_accumulator=350_000,
+        volatility_accumulator=100_000,
+        volatility_reference=100_000,
+        index_reference=95,
+        last_update_timestamp=1_700_000_000,
+    )
+
+    # swap_for_y=True traverses descending [100, 99, 98] and strictly ignores opposite bins (101, 102)
+    q_y_hot = v2.quote_dlmm_directional_bins(pool, amount_in=6_000_000, swap_for_y=True, clock_unix_ts=1_700_000_010)
+    assert q_y_hot.ignored_opposite_bins == 2
+    assert q_y_hot.bins_traversed == (100, 99, 98)
+    assert all(b <= 100 for b in q_y_hot.bins_traversed)
+    assert q_y_hot.end_active_id == 98
+    assert not q_y_hot.exhausted_liquidity
+
+    # swap_for_y=False traverses ascending [100, 101, 102] and strictly ignores opposite bins (98, 99)
+    q_x = v2.quote_dlmm_directional_bins(pool, amount_in=7_000_000, swap_for_y=False, clock_unix_ts=1_700_000_700)
+    assert q_x.ignored_opposite_bins == 2
+    assert q_x.bins_traversed == (100, 101, 102)
+    assert all(b >= 100 for b in q_x.bins_traversed)
+    assert q_x.end_active_id == 102
+
+    # Explicit clock_unix_ts pinning: hot (< filter_period) > decayed ([filter, decay)) > cold (>= decay)
+    q_y_mid = v2.quote_dlmm_directional_bins(pool, amount_in=6_000_000, swap_for_y=True, clock_unix_ts=1_700_000_100)
+    q_y_cold = v2.quote_dlmm_directional_bins(pool, amount_in=6_000_000, swap_for_y=True, clock_unix_ts=1_700_001_000)
+    assert q_y_hot.max_variable_fee_rate > q_y_mid.max_variable_fee_rate > q_y_cold.max_variable_fee_rate
+    assert q_y_hot.fee_paid_in > q_y_mid.fee_paid_in > q_y_cold.fee_paid_in
+    assert q_y_hot.amount_out < q_y_mid.amount_out < q_y_cold.amount_out
+
+    # Clock regression (clock_unix_ts < last_update_timestamp) MUST fail closed
+    with pytest.raises(ValueError, match="cannot precede"):
+        v2.quote_dlmm_directional_bins(pool, amount_in=1_000_000, swap_for_y=True, clock_unix_ts=1_699_999_999)
+
+    # Opposite-side-only pool yields zero output (never steals liquidity from wrong side!)
+    wrong_side_pool = v2.DlmmPoolState(
+        pool_id="meteora_wrong_side",
+        token_x="SOL",
+        token_y="USDC",
+        active_id=100,
+        bin_step=10,
+        base_factor=1_000,
+        bins=(v2.DlmmBin(bin_id=101, amount_x=1_000_000, amount_y=9_999_999),),
+        last_update_timestamp=1_700_000_000,
+    )
+    q_none = v2.quote_dlmm_directional_bins(wrong_side_pool, amount_in=10_000, swap_for_y=True, clock_unix_ts=1_700_000_010)
+    assert q_none.amount_out == 0
+    assert q_none.ignored_opposite_bins == 1
+    assert q_none.exhausted_liquidity is True
+
+
+def test_token2022_epoch_aware_transfer_fee_ceiling_across_protocols() -> None:
+    tf_cfg = v2.TransferFeeConfig(
+        older_transfer_fee=v2.TransferFee(epoch=100, maximum_fee=50_000, transfer_fee_basis_points=25),   # 0.25%
+        newer_transfer_fee=v2.TransferFee(epoch=200, maximum_fee=10_000, transfer_fee_basis_points=100),  # 1.00%, cap 10k
+    )
+
+    # Ceiling rounding: 1 unit at 25 bp -> fee = ceil(25/10000) = 1, post_fee = 0
+    post_1, fee_1 = v2.calculate_token2022_transfer_fee(1, tf_cfg, current_epoch=150)
+    assert fee_1 == 1 and post_1 == 0
+
+    # 10_001 at 25 bp -> ceil(250_025 / 10_000) = 26
+    post_e150, fee_e150 = v2.calculate_token2022_transfer_fee(10_001, tf_cfg, current_epoch=150)
+    assert fee_e150 == 26 and post_e150 == 9_975
+
+    # Epoch switch at epoch=200 activates newer_transfer_fee (100 bp)
+    post_e200, fee_e200 = v2.calculate_token2022_transfer_fee(10_001, tf_cfg, current_epoch=200)
+    assert fee_e200 == 101 and post_e200 == 9_900
+
+    # Maximum fee cap enforced at large transfer size
+    post_cap, fee_cap = v2.calculate_token2022_transfer_fee(50_000_000, tf_cfg, current_epoch=200)
+    assert fee_cap == 10_000 and post_cap == 49_990_000
+
+    # Missing current_epoch when TransferFeeConfig is active MUST fail closed
+    with pytest.raises(ValueError, match="current_epoch"):
+        v2.calculate_token2022_transfer_fee(10_000, tf_cfg, current_epoch=None)
+
+    # Applied on CLMM input + output mints
+    tf_out = v2.TransferFeeConfig.simple(transfer_fee_basis_points=50, maximum_fee=1_000_000)
+    clmm_no_tf = v2.ClmmPoolState(
+        pool_id="clmm_plain",
+        venue="orca_whirlpool",
+        token0="T22A",
+        token1="T22B",
+        sqrt_price_x64=v2.Q64,
+        liquidity=1_000_000_000,
+        tick_current=0,
+        fee_ppm=500,
+        ticks=(v2.ClmmTick(-100, +1_000_000_000), v2.ClmmTick(100, -1_000_000_000)),
+    )
+    clmm_tf = v2.ClmmPoolState(
+        pool_id="clmm_t22",
+        venue="orca_whirlpool",
+        token0="T22A",
+        token1="T22B",
+        sqrt_price_x64=v2.Q64,
+        liquidity=1_000_000_000,
+        tick_current=0,
+        fee_ppm=500,
+        ticks=(v2.ClmmTick(-100, +1_000_000_000), v2.ClmmTick(100, -1_000_000_000)),
+        transfer_fee_0=tf_cfg,
+        transfer_fee_1=tf_out,
+    )
+    q_plain = v2.quote_clmm_multi_tick(clmm_no_tf, amount_in=100_000, zero_for_one=True)
+    q_t22_old = v2.quote_clmm_multi_tick(clmm_tf, amount_in=100_000, zero_for_one=True, current_epoch=150)
+    q_t22_new = v2.quote_clmm_multi_tick(clmm_tf, amount_in=100_000, zero_for_one=True, current_epoch=200)
+    assert q_t22_old.input_transfer_fee == 250
+    assert q_t22_new.input_transfer_fee == 1_000
+    assert q_t22_old.output_transfer_fee > 0 and q_t22_new.output_transfer_fee > 0
+    assert q_t22_new.amount_out < q_t22_old.amount_out < q_plain.amount_out
+
+
+def test_cpmm_and_pumpswap_exact_integer_no_overflow_or_drift() -> None:
+    # Raydium CPMM (input fee, ceiling-rounded, floor output)
+    ray = v2.CpmmPoolState(
+        pool_id="ray_cpmm_1",
+        venue="raydium_cpmm",
+        token0="USDC",
+        token1="SOL",
+        reserve0=1_000_000_000_000,
+        reserve1=10_000_000_000,
+        fee_ppm=2_500,
+    )
+    q = v2.quote_cpmm_exact(ray, amount_in=10_001, zero_for_one=True)
+    expected_fee = (10_001 * 2_500 + 999_999) // 1_000_000  # ceiling = 26
+    expected_in_eff = 10_001 - expected_fee
+    expected_out = (10_000_000_000 * expected_in_eff) // (1_000_000_000_000 + expected_in_eff)
+    assert q.lp_fee == expected_fee == 26
+    assert q.amount_out == expected_out
+
+    # PumpSwap output-fee mode (20 bp LP + 5 bp protocol + 5 bp creator, each ceiling-rounded)
+    pump = v2.CpmmPoolState(
+        pool_id="pumpswap_meme",
+        venue="pumpswap",
+        token0="MEME",
+        token1="WSOL",
+        reserve0=100_000_000_000,
+        reserve1=50_000_000_000,
+        fee_ppm=2_000,
+        protocol_fee_ppm=500,
+        creator_fee_ppm=500,
+        fee_mode="output",
+    )
+    qp = v2.quote_cpmm_exact(pump, amount_in=1_000_000_000, zero_for_one=True)
+    raw_out = (50_000_000_000 * 1_000_000_000) // (100_000_000_000 + 1_000_000_000)
+    assert qp.lp_fee == (raw_out * 2_000 + 999_999) // 1_000_000
+    assert qp.protocol_fee == (raw_out * 500 + 999_999) // 1_000_000
+    assert qp.creator_fee == (raw_out * 500 + 999_999) // 1_000_000
+    assert qp.amount_out == raw_out - qp.total_swap_fee
+
+    # Huge reserves (10^40) never overflow Python arbitrary-precision integer math
+    huge = v2.CpmmPoolState("huge_cpmm", "raydium_cpmm", "A", "B", 10**40, 10**40, fee_ppm=0)
+    q_huge = v2.quote_cpmm_exact(huge, amount_in=10**40, zero_for_one=True)
+    assert q_huge.amount_out == (10**40) // 2
+
+
+def test_kamino_flash_fee_round_ceil_u64_max_disabled_and_marginfi_zero_bp() -> None:
+    # Tiny nonzero fee MUST ceiling-round to 1 lamport (never floor to 0!)
+    assert v2.calculate_kamino_flash_fee_lamports(1, 1) == 1
+    assert v2.calculate_kamino_flash_fee_from_decimals(Decimal("10.0000001"), Decimal("0.0")) == 11
+    assert v2.calculate_kamino_flash_fee_from_decimals(Decimal("4.2"), Decimal("1.1")) == 6
+    assert v2.calculate_kamino_flash_fee_from_decimals(Decimal("0"), Decimal("0")) == 0
+
+    # Real Kamino ~0.001% (0.1 bp = 1e-5) scaled fraction on 100 SOL (100 * 10^9 lamports)
+    sf_1e_5 = (v2.KAMINO_SF_SCALE + 99_999) // 100_000
+    fee_100_sol = v2.calculate_kamino_flash_fee_lamports(
+        100_000_000_000,
+        sf_1e_5,
+        referral_fee_bps=2_000,
+        has_referrer=True,
+    )
+    assert fee_100_sol == 1_000_001  # ceiling-rounded exact lamports
+
+    # Float & bool inputs strictly refused (zero float drift)
+    with pytest.raises(TypeError):
+        v2.calculate_kamino_flash_fee_from_decimals(1.5, Decimal("0"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        v2.calculate_kamino_flash_fee_lamports(True, sf_1e_5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        v2.calculate_kamino_flash_fee_lamports(1_000, np.bool_(True))  # type: ignore[arg-type]
+
+    # Kamino u64::MAX == (1 << 64) - 1 disabled reserve MUST fail closed!
+    with pytest.raises(ValueError, match="disabled"):
+        v2.calculate_kamino_flash_fee_lamports(1_000_000_000, (1 << 64) - 1)
+
+    disabled_reserve = v2.KaminoReserveConfig(
+        reserve_id="kamino_wsol_disabled",
+        mint="WSOL",
+        flash_loan_fee_sf=(1 << 64) - 1,
+        available_liquidity=10**12,
+        active=True,
+    )
+    with pytest.raises(ValueError, match="disabled"):
+        v2.quote_flash_loan_fee_lamports("kamino", 1_000_000_000, kamino_reserve=disabled_reserve)
+
+    # Kamino zero-fee assumption is refused fail-closed; 0 bp strictly reserved for verified MarginFi V2!
+    zero_kamino = v2.KaminoReserveConfig("kamino_zero", "WSOL", flash_loan_fee_sf=0, available_liquidity=10**12)
+    with pytest.raises(ValueError, match="MarginFi V2"):
+        v2.quote_flash_loan_fee_lamports("kamino", 1_000_000_000, kamino_reserve=zero_kamino)
+    with pytest.raises(ValueError, match="KaminoReserveConfig"):
+        v2.quote_flash_loan_fee_lamports("kamino", 1_000_000_000)
+
+    # MarginFi V2 requires explicit verified_marginfi_v2=True & official program_id
+    with pytest.raises(ValueError, match="verified_marginfi_v2"):
+        v2.quote_flash_loan_fee_lamports("marginfi_v2", 1_000_000_000)
+    with pytest.raises(ValueError, match="program_id"):
+        v2.quote_flash_loan_fee_lamports(
+            "marginfi_v2", 1_000_000_000, verified_marginfi_v2=True, program_id="WrongProgram111"
+        )
+
+    mfi = v2.quote_flash_loan_fee_lamports("marginfi_v2", 50_000_000_000, verified_marginfi_v2=True)
+    assert mfi.fee_lamports == 0
+    assert mfi.effective_fee_bp == Decimal(0)
+    assert mfi.verified_zero_bp is True
+    assert mfi.program_id == v2.MARGINFI_V2_PROGRAM_ID
+
+
+def test_drift_hard_blocklist_across_all_entry_points() -> None:
+    drift_variants = (
+        "drift",
+        "DRIFT",
+        "drift_v2",
+        "Drift-V2",
+        v2.DRIFT_PROGRAM_ID,
+        f"pool_{v2.DRIFT_PROGRAM_ID}",
+    )
+    for bad in drift_variants:
+        assert v2.is_drift_blocked(bad) is True
+        with pytest.raises(v2.DriftBlockedError):
+            SolanaPool("p_ok", bad, "USDC", "SOL", "cpmm", 5.0, 1000.0, 10.0)
+        with pytest.raises(v2.DriftBlockedError):
+            SolanaPool(f"{bad}_pool", "orca", "USDC", "SOL", "cpmm", 5.0, 1000.0, 10.0)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.ClmmPoolState("p_clmm", bad, "SOL", "USDC", v2.Q64, 1_000, 0, 500)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.DlmmPoolState("p_dlmm", "SOL", "USDC", 0, 10, 1000, (), venue=bad)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.CpmmPoolState("p_cpmm", bad, "SOL", "USDC", 1_000, 1_000)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.KaminoReserveConfig("res", "WSOL", 1_000, program_id=bad)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.calculate_kamino_flash_fee_lamports(1_000, 1_000, provider=bad)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.quote_flash_loan_fee_lamports(bad, 1_000)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.CycleHopSpec("h1", bad, "USDC", "SOL", Decimal("1.0"), fee_ppm=500)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.BeamHopOption("h1", bad, "USDC", "SOL", liquidity=100)
+        with pytest.raises(v2.DriftBlockedError):
+            v2.fee_adjusted_cycle_prescreen(
+                [
+                    {"pool_id": "p1", "venue": bad, "token_in": "USDC", "token_out": "SOL", "spot_price": "0.01", "fee_ppm": 500},
+                    {"pool_id": "p2", "venue": "orca", "token_in": "SOL", "token_out": "USDC", "spot_price": "102", "fee_ppm": 500},
+                ]
+            )
+
+    # Non-Drift venues are never false-positived
+    assert v2.is_drift_blocked("raydium_clmm") is False
+    assert v2.is_drift_blocked("orca_whirlpool") is False
+    assert v2.is_drift_blocked("meteora_dlmm") is False
+    assert v2.is_drift_blocked("pumpswap") is False
+
+
+def test_fee_adjusted_cycle_prescreen_2_to_4_hops_exact_rational() -> None:
+    # 2-hop cycle: spot product = 1.005, fees = 25 bp + 25 bp -> 1.005 * 0.9975^2 = 0.99998128125 < 1 -> REJECTED!
+    neg_2 = [
+        v2.CycleHopSpec("p1", "raydium", "USDC", "SOL", Decimal("0.01"), fee_ppm=2_500),
+        v2.CycleHopSpec("p2", "orca", "SOL", "USDC", Decimal("100.5"), fee_ppm=2_500),
+    ]
+    res_neg = v2.fee_adjusted_cycle_prescreen(neg_2)
+    assert res_neg.passed is False
+    assert res_neg.reject_reason == "fee_negative_cycle"
+    assert res_neg.net_num < res_neg.net_den
+
+    # Spot product = 1.0051 -> 1.0051 * 0.9975^2 > 1 -> PASSED!
+    pos_2 = [
+        v2.CycleHopSpec("p1", "raydium", "USDC", "SOL", Decimal("0.01"), fee_ppm=2_500),
+        v2.CycleHopSpec("p2", "orca", "SOL", "USDC", Decimal("100.51"), fee_ppm=2_500),
+    ]
+    res_pos = v2.fee_adjusted_cycle_prescreen(pos_2)
+    assert res_pos.passed is True
+    assert res_pos.reject_reason is None
+    assert res_pos.net_num > res_pos.net_den
+    assert res_pos.net_edge_bps > Decimal(0)
+
+    # 4-hop profitable cycle passes; duplicate pool_id & 5-hop rejected
+    pos_4 = [
+        v2.CycleHopSpec("h1", "raydium", "USDC", "SOL", Decimal("0.01"), fee_ppm=500),
+        v2.CycleHopSpec("h2", "orca", "SOL", "JUP", Decimal("100"), fee_ppm=500),
+        v2.CycleHopSpec("h3", "meteora", "JUP", "BONK", Decimal("1000"), fee_ppm=500),
+        v2.CycleHopSpec("h4", "pumpswap", "BONK", "USDC", Decimal("0.00101"), fee_ppm=500),
+    ]
+    res_4 = v2.fee_adjusted_cycle_prescreen(pos_4)
+    assert res_4.passed is True and res_4.hop_count == 4
+
+    dup_2 = [
+        v2.CycleHopSpec("same_pool", "raydium", "USDC", "SOL", Decimal("0.01"), fee_ppm=100),
+        v2.CycleHopSpec("same_pool", "raydium", "SOL", "USDC", Decimal("105"), fee_ppm=100),
+    ]
+    assert v2.fee_adjusted_cycle_prescreen(dup_2).reject_reason == "duplicate_pool_id"
+
+    too_long = pos_4 + [v2.CycleHopSpec("h5", "orca", "USDC", "USDC_X", Decimal("1"), fee_ppm=100)]
+    assert v2.fee_adjusted_cycle_prescreen(too_long).reject_reason == "hop_count_out_of_range"
+
+
+def test_dynamic_beam_search_hidden_route_pool_reuse_drift_exclusion_and_tiebreak() -> None:
+    # 1. Hidden route around pool-reuse conflict:
+    #    At hop 0, pool "pool_shared" outputs 1050 (> "pool_alt" outputting 1040).
+    #    At hop 1, "pool_shared" is the ONLY deep return pool (1.20x), while "pool_weak" gives 0.90x.
+    #    Greedy width-1 picks "pool_shared" at hop 0, gets blocked from reusing "pool_shared" at hop 1,
+    #    and settles for pool_shared -> pool_weak (~945).
+    #    Beam search with width >= 2 keeps "pool_alt" alive and finds the HIDDEN route pool_alt -> pool_shared (~1248)!
+    hop0 = [
+        v2.BeamHopOption("pool_shared", "orca", "USDC", "SOL", liquidity=500_000),
+        v2.BeamHopOption("pool_alt", "raydium", "USDC", "SOL", liquidity=600_000),
+        # Inject raw dict Drift candidate with bogus 100x output to verify Drift is NEVER quoted or selected!
+        {"pool_id": "drift_bait", "venue": "drift_v2", "program_id": v2.DRIFT_PROGRAM_ID, "token_in": "USDC", "token_out": "SOL", "liquidity": 999_999_999},
+    ]
+    hop1 = [
+        v2.BeamHopOption("pool_shared", "orca", "SOL", "USDC", liquidity=500_000),
+        v2.BeamHopOption("pool_weak", "meteora", "SOL", "USDC", liquidity=400_000),
+    ]
+
+    quoted_ids: list[str] = []
+
+    def quote_fn(hop: object, amt: int) -> int:
+        pid = hop["pool_id"] if isinstance(hop, dict) else hop.pool_id  # type: ignore[attr-defined]
+        quoted_ids.append(pid)
+        if pid == "drift_bait":
+            return amt * 100
+        if pid == "pool_shared":
+            return (amt * 105) // 100 if amt == 1_000_000 else (amt * 120) // 100
+        if pid == "pool_alt":
+            return (amt * 104) // 100
+        if pid == "pool_weak":
+            return (amt * 90) // 100
+        return 0
+
+    greedy = v2.search_liquidity_aware_route([hop0, hop1], 1_000_000, quote_fn, beam_width=1, slippage_bps=2)
+    assert greedy is not None
+    assert greedy.pool_ids == ("pool_shared", "pool_weak")
+    assert len(set(greedy.pool_ids)) == 2  # never reuses pool_shared!
+    assert "drift_bait" not in quoted_ids
+    assert greedy.drift_excluded == 1
+
+    beam = v2.search_liquidity_aware_route([hop0, hop1], 1_000_000, quote_fn, beam_width=4, slippage_bps=2)
+    assert beam is not None
+    assert beam.pool_ids == ("pool_alt", "pool_shared")
+    assert len(set(beam.pool_ids)) == 2
+    assert beam.expected_out > greedy.expected_out
+    # Exact per-hop 2 bp floor haircut check:
+    leg0 = (1_000_000 * 104 // 100) * 9_998 // 10_000
+    leg1 = (leg0 * 120 // 100) * 9_998 // 10_000
+    assert beam.expected_out == leg1
+    assert "drift_bait" not in quoted_ids
+
+    # Strict Drift error mode raises DriftBlockedError immediately
+    with pytest.raises(v2.DriftBlockedError):
+        v2.search_liquidity_aware_route([hop0, hop1], 1_000_000, quote_fn, strict_drift_error=True)
+
+    # Drift-only hop returns None cleanly
+    drift_only = [[{"pool_id": "d1", "venue": "drift", "liquidity": 1_000}]]
+    assert v2.search_liquidity_aware_route(drift_only, 10_000, lambda _h, a: a) is None
+
+    # Equal expected output breaks ties strictly in favor of higher bottleneck liquidity
+    tie_opts = [
+        [
+            v2.BeamHopOption("shallow", "raydium", "USDC", "SOL", liquidity=10_000),
+            v2.BeamHopOption("deep", "orca", "USDC", "SOL", liquidity=5_000_000),
+        ]
+    ]
+    tie_res = v2.search_liquidity_aware_route(tie_opts, 100_000, lambda _h, a: a, beam_width=4, slippage_bps=0)
+    assert tie_res is not None
+    assert tie_res.pool_ids == ("deep",)
+    assert tie_res.bottleneck_liquidity == 5_000_000
+
+
+def test_prefix_sha256_causality_proof_and_viewer_safe_snapshot() -> None:
+    # Build chronological multi-protocol AccountDeltaEvent stream (CPMM + CLMM + DLMM)
+    cpmm1 = v2.CpmmPoolState("p_cpmm", "raydium_cpmm", "USDC", "SOL", 10_000_000_000, 100_000_000, fee_ppm=2_500)
+    clmm1 = v2.ClmmPoolState(
+        "p_clmm",
+        "orca_whirlpool",
+        "SOL",
+        "USDC",
+        v2.Q64,
+        500_000_000,
+        0,
+        500,
+        ticks=(v2.ClmmTick(-100, +500_000_000), v2.ClmmTick(100, -500_000_000)),
+    )
+    dlmm1 = v2.DlmmPoolState(
+        "p_dlmm",
+        "SOL",
+        "USDC",
+        active_id=10,
+        bin_step=10,
+        base_factor=5_000,
+        bins=(v2.DlmmBin(9, 0, 50_000_000), v2.DlmmBin(10, 50_000_000, 50_000_000)),
+        last_update_timestamp=1_700_000_000,
+    )
+    cpmm2 = v2.CpmmPoolState("p_cpmm", "raydium_cpmm", "USDC", "SOL", 12_000_000_000, 95_000_000, fee_ppm=2_500)
+
+    delta_events = [
+        v2.AccountDeltaEvent(1_000, 980, 100, cpmm1, clock_unix_ts=1_700_000_010, amount_in=1_000_000),
+        v2.AccountDeltaEvent(1_100, 1_080, 101, clmm1, clock_unix_ts=1_700_000_011, amount_in=1_000_000),
+        v2.AccountDeltaEvent(1_200, 1_180, 102, dlmm1, clock_unix_ts=1_700_000_012, amount_in=1_000_000),
+        v2.AccountDeltaEvent(1_300, 1_280, 103, cpmm2, clock_unix_ts=1_700_000_013, amount_in=1_000_000),
+    ]
+
+    proof = v2.prove_causality_prefix_sha256(delta_events, cutoff_indices=[1, 2])
+    assert proof["passed"] is True
+    assert proof["schema"] == "apex.solana_arb_engine.v2"
+    assert proof["PAPER_SHADOW_ONLY"] is True
+    assert proof["LIVE_ORDER_CAPABLE"] is False
+    assert len(proof["prefix_sha256"]) == 64
+    assert proof["prefix_sha256"] == proof["prefix_sha256_original"]
+    assert proof["prefix_sha256"] == proof["prefix_sha256_mutated_future"]
+    assert proof["prefix_sha256"] == proof["prefix_sha256_truncated_future"]
+    assert proof["future_mutated_full_differs"] is True
+
+    # Sensitivity check: mutating a PAST event (idx 0) MUST alter prefix_sha256!
+    cpmm1_past_changed = v2.CpmmPoolState("p_cpmm", "raydium_cpmm", "USDC", "SOL", 9_000_000_000, 100_000_000, fee_ppm=2_500)
+    past_mut_events = [
+        v2.AccountDeltaEvent(1_000, 980, 100, cpmm1_past_changed, clock_unix_ts=1_700_000_010, amount_in=1_000_000),
+        *delta_events[1:],
+    ]
+    proof_past = v2.prove_causality_prefix_sha256(past_mut_events, cutoff_indices=[1, 2])
+    assert proof_past["passed"] is True
+    assert proof_past["prefix_sha256"] != proof["prefix_sha256"]
+
+    # Also works on legacy SolanaStreamEvent stream
+    legacy_proof = v2.prove_causality_prefix_sha256(_build_mixed_stream(), cutoff_indices=[3], max_age_ms=2_000)
+    assert legacy_proof["passed"] is True
+    assert legacy_proof["future_mutated_full_differs"] is True
+
+    # Deterministic viewer-safe snapshot export
+    q_cpmm = v2.quote_cpmm_exact(cpmm1, 1_000_000, zero_for_one=True)
+    mfi = v2.quote_flash_loan_fee_lamports("marginfi_v2", 1_000_000_000, verified_marginfi_v2=True)
+    snap1 = v2.build_viewer_safe_snapshot(
+        as_of_unix_ts=1_700_000_050,
+        quotes=[q_cpmm],
+        flash_fees=[mfi],
+        causality_proof=proof,
+        metadata={
+            "note": "checked address 0x1234567890abcdef1234567890abcdef12345678 cleanly",
+            "api_key": "must_be_stripped",
+            "auth_cookie": "must_be_stripped",
+        },
+    )
+    snap2 = v2.build_viewer_safe_snapshot(
+        as_of_unix_ts=1_700_000_050,
+        quotes=[q_cpmm],
+        flash_fees=[mfi],
+        causality_proof=proof,
+        metadata={
+            "note": "checked address 0x1234567890abcdef1234567890abcdef12345678 cleanly",
+            "api_key": "must_be_stripped",
+            "auth_cookie": "must_be_stripped",
+        },
+    )
+    assert snap1 == snap2
+    assert snap1["schema"] == "apex.solana_arb_engine.v2"
+    assert snap1["PAPER_SHADOW_ONLY"] is True
+    assert snap1["LIVE_ORDER_CAPABLE"] is False
+    assert len(snap1["snapshot_sha256"]) == 64
+    assert "api_key" not in snap1["metadata"]
+    assert "auth_cookie" not in snap1["metadata"]
+    assert "0x1234567890abcdef1234567890abcdef12345678" not in snap1["metadata"]["note"]
+    assert "0x1234...5678" in snap1["metadata"]["note"]
+
+    raw_json = v2.export_viewer_safe_snapshot_json(
+        as_of_unix_ts=1_700_000_050,
+        quotes=[q_cpmm],
+        flash_fees=[mfi],
+        causality_proof=proof,
+    )
+    parsed = json.loads(raw_json)
+    assert parsed["schema"] == "apex.solana_arb_engine.v2"
+    assert parsed["PAPER_SHADOW_ONLY"] is True
+    assert parsed["LIVE_ORDER_CAPABLE"] is False
+
+
+
+def test_end_to_end_multi_protocol_beam_search_and_adversarial_edge_guards() -> None:
+    # End-to-end multi-protocol 2-hop cycle (USDC -> SOL -> USDC):
+    # Hop 0: shallow CPMM has slightly better spot (100 USDC/SOL) but tiny depth,
+    #        while deep CLMM has slightly worse spot (~100.2 USDC/SOL) and deep multi-tick liquidity.
+    # Hop 1: Meteora DLMM directional bins selling SOL back for USDC at ~102 USDC/SOL.
+    shallow_cpmm = v2.CpmmPoolState(
+        pool_id="shallow_cpmm",
+        venue="raydium_cpmm",
+        token0="USDC",
+        token1="SOL",
+        reserve0=50_000_000,   # shallow: $50 USDC equiv
+        reserve1=500_000,
+        fee_ppm=2_500,
+    )
+    deep_clmm = v2.ClmmPoolState(
+        pool_id="deep_clmm",
+        venue="orca_whirlpool",
+        token0="SOL",
+        token1="USDC",
+        sqrt_price_x64=v2.tick_to_sqrt_price_x64(46_060),  # ~100.08 USDC/SOL
+        liquidity=50_000_000_000,
+        tick_current=46_060,
+        fee_ppm=500,
+        ticks=(
+            v2.ClmmTick(45_900, +50_000_000_000),
+            v2.ClmmTick(46_200, -50_000_000_000),
+        ),
+    )
+    dlmm_return = v2.DlmmPoolState(
+        pool_id="meteora_return",
+        token_x="SOL",
+        token_y="USDC",
+        active_id=200,
+        bin_step=10,
+        base_factor=500,
+        bins=(
+            v2.DlmmBin(bin_id=199, amount_x=0, amount_y=500_000_000, price_x64=101 * v2.Q64),
+            v2.DlmmBin(bin_id=200, amount_x=0, amount_y=500_000_000, price_x64=102 * v2.Q64),
+        ),
+        last_update_timestamp=1_700_000_000,
+    )
+
+    hop0 = [
+        v2.BeamHopOption("shallow_cpmm", "raydium_cpmm", "USDC", "SOL", liquidity=50_000_000, payload=("cpmm", shallow_cpmm)),
+        v2.BeamHopOption("deep_clmm", "orca_whirlpool", "USDC", "SOL", liquidity=50_000_000_000, payload=("clmm", deep_clmm)),
+    ]
+    hop1 = [
+        v2.BeamHopOption("meteora_return", "meteora_dlmm", "SOL", "USDC", liquidity=1_000_000_000, payload=("dlmm", dlmm_return)),
+    ]
+
+    def live_quote(opt: v2.BeamHopOption, amt: int) -> int:
+        kind, state = opt.payload
+        if kind == "cpmm":
+            return v2.quote_cpmm_exact(state, amt, zero_for_one=True).amount_out
+        if kind == "clmm":
+            return v2.quote_clmm_multi_tick(state, amt, zero_for_one=False).amount_out
+        return v2.quote_dlmm_directional_bins(state, amt, swap_for_y=True, clock_unix_ts=1_700_000_050).amount_out
+
+    res = v2.search_liquidity_aware_route([hop0, hop1], 20_000_000, live_quote, beam_width=100, slippage_bps=2)
+    assert res is not None
+    assert res.pool_ids == ("deep_clmm", "meteora_return")
+    assert res.beam_width == 16  # bounded cap enforced
+    assert res.expected_out > 20_000_000
+    assert res.net_profit_units > 0
+
+    # Adversarial guard checks:
+    # 1. Float clock_unix_ts (e.g. time.time()) is strictly refused in Meteora DLMM
+    with pytest.raises(TypeError, match="exact integer"):
+        v2.quote_dlmm_directional_bins(dlmm_return, 10_000, swap_for_y=True, clock_unix_ts=1_700_000_050.5)  # type: ignore[arg-type]
+
+    # 2. Kamino u64::MAX disabled reserve fails closed even when amount_lamports == 0
+    with pytest.raises(ValueError, match="disabled"):
+        v2.calculate_kamino_flash_fee_lamports(0, (1 << 64) - 1)
+
+    # 3. scan_solana_stream rejects Drift pool IDs in explicit routes even with empty event stream
+    with pytest.raises(v2.DriftBlockedError):
+        scan_solana_stream([], routes=[("drift_sol_usdc", "orca_sol_usdc")])
+
+    # 4. Non-monotonic CLMM tick sqrt_price_x64 rejected at construction
+    with pytest.raises(ValueError, match="strictly increasing"):
+        v2.ClmmPoolState(
+            pool_id="bad_ticks",
+            venue="raydium_clmm",
+            token0="SOL",
+            token1="USDC",
+            sqrt_price_x64=v2.Q64,
+            liquidity=1_000,
+            tick_current=0,
+            fee_ppm=500,
+            ticks=(
+                v2.ClmmTick(-10, 100, sqrt_price_x64=v2.Q64 + 10),
+                v2.ClmmTick(10, -100, sqrt_price_x64=v2.Q64),
+            ),
+        )
+
+    # 5. CLMM sqrt_price_limit_x64 halts before crossing a tick
+    limit_sqrt = (v2.Q64 + v2.tick_to_sqrt_price_x64(-100)) // 2
+    limited_pool = v2.ClmmPoolState(
+        pool_id="clmm_limit",
+        venue="raydium_clmm",
+        token0="SOL",
+        token1="USDC",
+        sqrt_price_x64=v2.Q64,
+        liquidity=1_000_000_000,
+        tick_current=0,
+        fee_ppm=500,
+        ticks=(v2.ClmmTick(-100, +1_000_000_000),),
+    )
+    q_lim = v2.quote_clmm_multi_tick(limited_pool, 50_000_000, zero_for_one=True, sqrt_price_limit_x64=limit_sqrt)
+    assert q_lim.ticks_crossed == 0
+    assert q_lim.end_sqrt_price_x64 == limit_sqrt
+    assert q_lim.exhausted_liquidity is True
+
+    # 6. Beam search refuses invalid beam_width (0, bool) and invalid slippage_bps
+    with pytest.raises(ValueError):
+        v2.search_liquidity_aware_route([hop0], 100, lambda _h, a: a, beam_width=0)
+    with pytest.raises(TypeError):
+        v2.search_liquidity_aware_route([hop0], 100, lambda _h, a: a, beam_width=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        v2.search_liquidity_aware_route([hop0], 100, lambda _h, a: a, slippage_bps=10_000)
