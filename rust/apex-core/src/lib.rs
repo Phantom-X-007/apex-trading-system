@@ -9,6 +9,7 @@
 //!   maker_exec maker_exec.py's queue-position fill model
 //!   engine     the matching-engine prototype for Intafaced's exchange
 //!   speed_stack integer hot-path kernels: Meme Shield bitmask, Jito bundle EV, Hyperliquid ALO maker price
+//!   solana_amm exact integer Solana AMM quotes (CLMM ticks, DLMM bins, CPMM), cycle prescreen and optimal flash borrow
 //!   py         the Python module (feature "python", built by maturin)
 //!
 //! Nothing here sends an order, holds a key or opens a connection.
@@ -20,6 +21,7 @@ pub mod flow_mm;
 pub mod hl;
 pub mod maker_exec;
 pub mod pynum;
+pub mod solana_amm;
 pub mod speed_stack;
 pub mod tape;
 
