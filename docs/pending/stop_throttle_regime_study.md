@@ -100,3 +100,41 @@ Measured via `python -m apex.stop_throttle_study --data-dir C:\Users\User\apex-t
 3. **Regime throttle adds risk-adjusted value over unthrottled control:** `WIDER_ATR_STOP_4X_REGIME_THROTTLE` beats `NO_THROTTLE_WIDER_STOP_CONTROL` on Sharpe (`1.3239` vs `1.2929`), Calmar (`1.6700` vs `1.5603`), and MaxDD (`27.73%` vs `30.92%`).
 4. **Holdout (`2025-11-11..2026-09-30`) remains LOCKED.** Adopting wider ATR stops or regime throttling on live runners requires a separate dedicated `lane-b` PR and explicit owner approval.
 
+---
+
+## 4. One-Shot Holdout Opening (`2025-11-11..2026-09-30`, 324 Days) — `HOLDOUT_OPENED_2026_11_29`
+
+**Permanent Lock Marker:** `HOLDOUT_OPENED_2026_11_29` (one-shot holdout opened once with ZERO parameter re-tuning; subsequent `--open-holdout` runs refuse fail-closed).
+
+- **Pre-registered dev winner evaluated:** `WIDER_ATR_STOP_4X_REGIME_THROTTLE` (`4.0x ATR(20)` causal stop + regime throttle ONLY when `BTC < MA200` OR `box_stress >= 100 bp`)
+- **Book / data:** `REAL_DATA_CARRY_TREND_HOLDOUT (data/universe_ohlcv + data/universe (Binance USD-M daily OHLC + funding))` | **Box stress:** `CAUSAL_BTC_STRESS_PROXY_PENDING_R1_BOX_TAPE` | **Assets:** `20` | **Eval days:** `324`
+- **Causality `prefix_sha256` proof:** `causality_invariant = True` (cutoff `2026-04-22`, future days mutated = `161`, hash `384b8fec59bbd849...`)
+- **Deterministic `snapshot_sha256`:** `87131a236e6262044409d4704c0e63ca184e33e3ef742525876f7dcab211ff01`
+
+| Policy Regime | Throttle Bind% | Stop Fires | Whipsaws | Stop Fee Drag (bps) | Sharpe | Calmar | MaxDD% | Worst Day% | CAGR% | DSR |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `LEGACY_ALWAYS_ON_THROTTLE_10PCT_STOP` | `96.60%` | `203` | `105` | `254.59` | `0.6710` | `1.1156` | `12.61%` | `-9.54%` | `14.06%` | `0.0329` |
+| `WIDER_ATR_STOP_3X_REGIME_THROTTLE` | `86.73%` | `38` | `22` | `43.88` | `1.2631` | `2.2476` | `11.21%` | `-4.26%` | `25.20%` | `0.0827` |
+| `WIDER_ATR_STOP_4X_REGIME_THROTTLE` | `86.73%` | `18` | `10` | `21.00` | `1.4493` | `2.6767` | `10.99%` | `-4.26%` | `29.41%` | `0.1122` |
+| `NO_THROTTLE_WIDER_STOP_CONTROL` | `0.00%` | `18` | `10` | `27.94` | `1.3690` | `2.7775` | `14.29%` | `-5.99%` | `39.68%` | `0.1095` |
+
+### Unsoftened Pre-Registered Holdout Checks (`WIDER_ATR_STOP_4X_REGIME_THROTTLE` vs Legacy vs Unthrottled Control)
+
+| Check | Threshold | Measured | Result |
+|---|---|---|---|
+| `throttle_binding_lt_35pct` | `< 35%` | `86.73%` (legacy `96.60%`) | `FAIL` |
+| `stop_fires_reduction_ge_75pct` | `>= 75%` | `91.13%` (`203 -> 18`) | `PASS` |
+| `whipsaw_fee_drag_reduction_ge_75pct` | `>= 75%` | `91.75%` (`254.59 -> 21.00 bps`) | `PASS` |
+| `beats_legacy_sharpe` | `winner > legacy` | `1.4493` vs `0.6710` | `PASS` |
+| `beats_legacy_calmar` | `winner > legacy` | `2.6767` vs `1.1156` | `PASS` |
+| `lower_max_dd_than_control` | `winner < control` | `10.99%` vs `14.29%` | `PASS` |
+| `holdout_sharpe_ge_0_50` | `>= 0.50` (`GROUND_TRUTH.md` §5) | `1.4493` | `PASS` |
+| `causality_prefix_sha256_invariant` | `True` | `True` | `PASS` |
+
+**HONEST HOLDOUT VERDICT: `FAIL` (7/8 checks passed)**
+
+**Honest Interpretation (without softening any threshold):**
+- `WIDER_ATR_STOP_4X_REGIME_THROTTLE` cleared 7 of 8 pre-registered holdout checks decisively: Sharpe `1.4493` (vs legacy `0.6710` and control `1.3690`), Calmar `2.6767` (vs legacy `1.1156`), MaxDD `10.99%` (vs control `14.29%` and legacy `12.61%`), Worst Day `-4.26%` (vs legacy `-9.54%` and control `-5.99%`), stop fires cut `91.13%` (`203 -> 18`), and whipsaw fee drag cut `91.75%` (`254.59 -> 21.00 bps`), with `prefix_sha256` causality invariant = `True`.
+- The sole failing check is `throttle_binding_lt_35pct` (`86.73%` vs `< 35%`), because BTC sat below its 200-day moving average for most of the `2025-11-11..2026-09-30` bear holdout window. Because `< 35%` was registered unconditionally, the formal holdout verdict remains **`FAIL`** (never loosened post-hoc). Any future live policy proposal requires a separate dedicated `lane-b` PR and explicit owner approval.
+
+Zero parameters were tuned on holdout, zero thresholds were loosened, and ZERO live runner files were modified (`PAPER_SHADOW_ONLY = True`, `LIVE_ORDER_CAPABLE = False`).

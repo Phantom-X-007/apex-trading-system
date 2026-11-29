@@ -19,7 +19,9 @@ hl_absorb.absorb_on (the 365 days before today, at least 180).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
@@ -32,9 +34,19 @@ from .hl_absorb import PAST, PAST_MIN, TOP, absorption
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, _net
 from .validation.holdout import open_once
 
+PAPER_SHADOW_ONLY: bool = True
+LIVE_ORDER_CAPABLE: bool = False
+EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+
 NAME = "absorb_gate"
+FRESH_NAME = "absorb_gate_fresh"
+FRESH_REGISTRATION = "docs/pending/absorb_gate_inv209_fresh.md"
+FRESH_START = "2026-11-29"      # forward-only boundary: --fresh refuses pre-2026-11-29 historical bars
+FRESH_SEED = 20261129           # new control seed per docs/pending/absorb_gate_inv209_fresh.md (never reuses 20261122)
+FRESH_MIN_SPELLS = 8            # spell-count floor: fewer is reported as TOO FEW SPELLS and is not a pass
 REPORTS = Path("reports")
 OPENED = Path("reports/absorb_gate_holdout_opened.txt")
+FRESH_OPENED = Path("reports/absorb_gate_fresh_opened.txt")
 DEV, HOLD = (DEV_START, DEV_END), (HOLD_START, HOLD_END)
 QUANTILE = 0.8          # absorption above its own trailing 365-day 80th percentile
 FALL_DAYS = 30          # the 50 largest fell over the last 30 days
@@ -133,13 +145,184 @@ def evaluate(Bk: Dict[str, object], P, Q, F, period: Tuple[str, str], seed: int 
             "pass": bool(passes(sr, base_sr, dd, base_dd, dd_m, late, double, cq))}
 
 
+# ------------------------------------------------------------------------------------------------ fresh forward-only mode
+def _write_json_atomic(path: Path, payload: dict) -> Path:
+    """Atomically write JSON via temp file + fsync + os.replace."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    text = json.dumps(payload, indent=1, sort_keys=True, default=str)
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+    return p
+
+
+def passes_fresh(
+    sr: float,
+    base_sr: float,
+    dd: float,
+    base_dd: float,
+    dd_matched: float,
+    late: float,
+    double: float,
+    ctrl_q: float,
+    spells: int,
+    min_spells: int = FRESH_MIN_SPELLS,
+) -> Tuple[bool, str]:
+    """Fresh-mode bar from `docs/pending/absorb_gate_inv209_fresh.md`: original bar PLUS >= 8 distinct gate spells."""
+    if int(spells) < int(min_spells):
+        return False, "TOO FEW SPELLS"
+    ok = passes(sr, base_sr, dd, base_dd, dd_matched, late, double, ctrl_q)
+    return (True, "PASS") if ok else (False, "FAIL")
+
+
+def gate_prefix_sha256(P: pd.DataFrame, Q: pd.DataFrame, cutoff: pd.Timestamp) -> str:
+    """Deterministic SHA-256 of the causal gate and absorption share series through `cutoff`."""
+    gate, share = gate_on(P, Q)
+    g_p = gate.loc[:cutoff].astype(bool)
+    s_p = share.loc[:cutoff]
+    rows = [
+        {
+            "d": str(ts.date()),
+            "g": bool(g_p.loc[ts]),
+            "s": None if pd.isna(s_p.loc[ts]) else round(float(s_p.loc[ts]), 12),
+        }
+        for ts in g_p.index
+    ]
+    raw = json.dumps({"cutoff": str(pd.Timestamp(cutoff).date()), "rows": rows}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_gate_causality(
+    P: pd.DataFrame,
+    Q: pd.DataFrame,
+    cutoff: pd.Timestamp,
+    seed: int = FRESH_SEED,
+) -> dict:
+    """Prove `gate_on(P, Q)` through `cutoff` is bit-for-bit invariant to shuffling OR truncating bars after `cutoff`."""
+    cut = pd.Timestamp(cutoff)
+    h_orig = gate_prefix_sha256(P, Q, cut)
+
+    fut_pos = np.flatnonzero(P.index > cut)
+    P_shuf, Q_shuf = P.copy(), Q.copy()
+    if len(fut_pos) > 1:
+        perm = np.random.default_rng(seed).permutation(fut_pos)
+        P_shuf.iloc[fut_pos] = P.iloc[perm].to_numpy()
+        Q_shuf.iloc[fut_pos] = Q.iloc[perm].to_numpy()
+    elif len(fut_pos) == 1:
+        P_shuf.iloc[fut_pos] = P.iloc[fut_pos] * 1.5
+        Q_shuf.iloc[fut_pos] = Q.iloc[fut_pos] * 2.0
+    h_shuf = gate_prefix_sha256(P_shuf, Q_shuf, cut)
+
+    h_trunc = gate_prefix_sha256(P.loc[:cut], Q.loc[:cut], cut)
+    return {
+        "cutoff": str(cut.date()),
+        "future_days_shuffled": int(len(fut_pos)),
+        "prefix_sha256": h_orig,
+        "after_future_shuffle": h_shuf,
+        "after_future_truncate": h_trunc,
+        "prefix_equal": bool(h_orig == h_shuf and h_orig == h_trunc),
+    }
+
+
+def run_fresh(
+    open_holdout: bool = False,
+    *,
+    load: Callable = load_universe,
+    reports: Path = REPORTS,
+    forward_log: Optional[Path] = None,
+    opened: Path = FRESH_OPENED,
+    fresh_start: str = FRESH_START,
+    now: Optional[pd.Timestamp] = None,
+    draws: int = DRAWS,
+    seed: int = FRESH_SEED,
+    min_spells: int = FRESH_MIN_SPELLS,
+) -> dict:
+    """Forward-only (`>= 2026-11-29`) runner matching `docs/pending/absorb_gate_inv209_fresh.md`.
+
+    - Refuses any `fresh_start < 2026-11-29` fail-closed.
+    - Strictly discards pre-`2026-11-29` bars BEFORE running any gate/sleeve computation and refuses
+      fail-closed if zero forward bars `>= fresh_start` exist (never scores historical pre-2026-11-29 bars).
+    - Zero development scoring.
+    - Enforces `prefix_sha256` lookahead proof and the `>= 8` spell-count floor (`TOO FEW SPELLS`).
+    - Writes atomic forward log JSON (`os.fsync` + `os.replace`).
+    """
+    start_ts = pd.Timestamp(fresh_start)
+    floor_ts = pd.Timestamp(FRESH_START)
+    if start_ts < floor_ts:
+        raise ValueError(
+            f"REFUSED: --fresh mode requires fresh_start >= {FRESH_START}, got {fresh_start!r}; "
+            "pre-2026-11-29 historical bars are forbidden."
+        )
+
+    P, Q, F = load()
+    dropped_pre_fresh = int((P.index < start_ts).sum())
+    P_f = P.loc[P.index >= start_ts]
+    Q_f = Q.loc[Q.index >= start_ts]
+    F_f = F.loc[F.index >= start_ts]
+    if len(P_f) == 0:
+        raise ValueError(
+            f"REFUSED: zero forward bars >= {fresh_start} (found {dropped_pre_fresh} pre-{FRESH_START} bars); "
+            "--fresh mode refuses to touch pre-2026-11-29 historical bars."
+        )
+
+    first_day = str(P_f.index.min().date())
+    last_day = str(P_f.index.max().date())
+    if open_holdout:
+        opened_before = open_once(FRESH_NAME, opened, __file__, "fresh_verdict", now=now)
+    else:
+        opened_before = None
+
+    Bk = books(P_f, Q_f, F_f)
+    cut = P_f.index[len(P_f) // 2] if len(P_f) >= 2 else P_f.index[0]
+    causality = verify_gate_causality(P_f, Q_f, cut, seed=seed)
+    ev = evaluate(Bk, P_f, Q_f, F_f, (first_day, last_day), seed=seed, draws=draws)
+    ok_bar, status = passes_fresh(
+        ev["sharpe"], ev["ts_trend_sharpe"], ev["max_dd"], ev["ts_trend_max_dd"],
+        ev["max_dd_at_ts_trend_vol"], ev["late_sharpe"], ev["double_cost_sharpe"],
+        ev["control_p95"], ev["spells"], min_spells=min_spells,
+    )
+    ev["min_spells"] = int(min_spells)
+    ev["status"] = status if causality["prefix_equal"] else "CAUSALITY_FAIL"
+    ev["pass"] = bool(ok_bar and causality["prefix_equal"])
+
+    ts_utc = (now if now is not None else pd.Timestamp.now(tz="UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rep: dict = {
+        "name": FRESH_NAME,
+        "mode": "FRESH_FORWARD_ONLY",
+        "registration": FRESH_REGISTRATION,
+        "paper_shadow_only": PAPER_SHADOW_ONLY,
+        "live_order_capable": LIVE_ORDER_CAPABLE,
+        "execution_mode": EXECUTION_MODE,
+        "run_utc": ts_utc,
+        "fresh_start": fresh_start,
+        "first_bar_used": first_day,
+        "last_bar_used": last_day,
+        "forward_days": int(len(P_f)),
+        "dropped_pre_fresh_bars": dropped_pre_fresh,
+        "seed": int(seed),
+        "causality_proof": causality,
+        "forward": ev,
+    }
+    if open_holdout:
+        rep["holdout_opened_before"] = opened_before
+
+    fwd_path = Path(forward_log) if forward_log is not None else (Path(reports) / f"{FRESH_NAME}_forward.json")
+    rep["forward_log"] = str(_write_json_atomic(fwd_path, rep))
+    t_stamp = (now if now is not None else pd.Timestamp.now(tz="UTC")).strftime("%Y%m%dT%H%M%SZ")
+    rep["report"] = str(_write_json_atomic(Path(reports) / f"{FRESH_NAME}_{t_stamp}.json", rep))
+    print(f"{FRESH_NAME} forward ({first_day}..{last_day}): {json.dumps(rep['forward'])}", flush=True)
+    return rep
+
+
 # ------------------------------------------------------------------------------------------------ the run
 def write_report(rep: dict, root: Path = REPORTS, now: Optional[pd.Timestamp] = None) -> Path:
     t = (now if now is not None else pd.Timestamp.now(tz="UTC")).strftime("%Y%m%dT%H%M%SZ")
     p = Path(root) / f"{NAME}_{t}.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(rep, indent=1, default=str), encoding="utf-8")
-    return p
+    return _write_json_atomic(p, rep)
 
 
 def _note_opened(opened: Path) -> bool:
@@ -168,9 +351,22 @@ def run(open_holdout: bool = False, load: Callable = load_universe, reports: Pat
 def main(argv: Optional[list] = None) -> dict:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("what", choices=["run"])
-    ap.add_argument("--open-holdout", nargs="?", const=NAME, choices=[NAME],
+    ap.add_argument("--open-holdout", nargs="?", const=NAME, choices=[NAME, FRESH_NAME],
                     help="open the locked period once; the research queue's 'NAME holdout NAME' passes the name after it")
-    return run(bool(ap.parse_args(argv).open_holdout))
+    ap.add_argument("--fresh", action="store_true",
+                    help=f"forward-only (>= {FRESH_START}) runner matching {FRESH_REGISTRATION}; refuses pre-{FRESH_START} bars")
+    ap.add_argument("--fresh-start", default=FRESH_START,
+                    help=f"forward-only start date (must be >= {FRESH_START})")
+    ap.add_argument("--forward-log", default=None,
+                    help="optional atomic JSON forward log output path for --fresh mode")
+    args = ap.parse_args(argv)
+    if args.fresh:
+        return run_fresh(
+            open_holdout=bool(args.open_holdout),
+            fresh_start=args.fresh_start,
+            forward_log=Path(args.forward_log) if args.forward_log else None,
+        )
+    return run(bool(args.open_holdout))
 
 
 if __name__ == "__main__":
