@@ -38,9 +38,13 @@ import {
   verifyBundleEv,
 } from "../../jito_tip_engine.mjs";
 import {
+  KAMINO_FRACTION_ONE,
+  KAMINO_MAIN_MARKET,
+  KAMINO_U64_MAX,
   SAMPLE_LENDING_OBLIGATIONS,
   VERIFIED_LENDING_PROTOCOLS,
   evaluateLendingLiquidation,
+  kaminoFlashFeeSfFromBp,
   scanLendingLiquidations,
 } from "../../lending_liq_scanner.mjs";
 import {
@@ -751,6 +755,136 @@ test("Sanctum LST + CLMM scanner handles JitoSOL/mSOL/bSOL/INF/dSOL across Orca/
     }).reason,
     "CU_LIMIT_EXCEEDED",
   );
+});
+
+test("LST scanner: Kamino is never a 0 bp flash venue; 0 bp stays reserved for verified MarginFi V2", () => {
+  const jito = {
+    solPriceUsdMicros: 150_000_000n,
+    microLamportsPerCu: 20_000n,
+    tipFloorP50Lamports: 15_000n,
+    tipFloorP75Lamports: 60_000n,
+    tipFloorP95Lamports: 250_000n,
+  };
+  const kamino = SAMPLE_LST_CLMM_OPPORTUNITIES[0]; // klend, 1 bp
+  const marginfi = SAMPLE_LST_CLMM_OPPORTUNITIES[1]; // marginfi, 0 bp
+  assert.equal(kamino.flashProvider, "klend");
+  assert.equal(marginfi.flashProvider, "marginfi");
+
+  // An explicit 0 bp on Kamino is refused whatever its spelling, and so is an omitted provider (defaults to klend).
+  for (const zero of [0n, 0, "0"]) {
+    for (const provider of ["klend", "KLEND", " klend "]) {
+      const r = evaluateLstClmmArb({ ...kamino, flashProvider: provider, flashFeeBp: zero }, jito);
+      assert.equal(r.executable, false, `0 bp ${String(zero)} on ${provider}`);
+      assert.equal(r.reason, "KAMINO_ZERO_FLASH_FEE_UNVERIFIED");
+      assert.match(r.detail, /0 bp is reserved for MarginFi V2/);
+    }
+  }
+  const { flashProvider: _omitted, ...noProvider } = kamino;
+  assert.equal(evaluateLstClmmArb({ ...noProvider, flashFeeBp: 0n }, jito).reason, "KAMINO_ZERO_FLASH_FEE_UNVERIFIED");
+
+  // 0 bp is still correct for MarginFi V2 (its native flash loan), and the default is untouched.
+  const mfi = evaluateLstClmmArb({ ...marginfi, flashFeeBp: 0n }, jito);
+  assert.equal(mfi.executable, true);
+  assert.equal(mfi.flashFeeLamports, 0n);
+  assert.equal(mfi.flashFeeSource, "PROVIDER_BP_PARAM");
+  assert.equal(mfi.kaminoFlash, null);
+  const { flashFeeBp: _dropped, ...noFee } = marginfi;
+  assert.equal(evaluateLstClmmArb(noFee, jito).flashFeeLamports, 0n);
+
+  // Without an explicit fee Kamino charges the conservative 1 bp ceiling, never 0.
+  const { flashFeeBp: _kfee, ...kaminoNoFee } = kamino;
+  const dflt = evaluateLstClmmArb(kaminoNoFee, jito);
+  assert.equal(dflt.executable, true);
+  assert.equal(dflt.flashFeeSource, "ASSUMED_CONSERVATIVE_BP");
+  assert.equal(dflt.flashFeeLamports, mulDivUp(kamino.borrowSolLamports, 1n, 10_000n));
+  assert.ok(dflt.flashFeeLamports > 0n);
+
+  // Exact BigInt ceiling: 123_456_789_012 lamports * 1 bp = 12_345_678.9012 -> 12_345_679 (never the floor).
+  const odd = evaluateLstClmmArb({ ...kamino, borrowSolLamports: 123_456_789_012n }, jito);
+  assert.equal(odd.executable, true);
+  assert.equal(odd.flashFeeLamports, 12_345_679n);
+  assert.equal(odd.flashFeeLamports, mulDivUp(123_456_789_012n, 1n, 10_000n));
+  assert.equal(odd.flashFeeLamports - mulDivDown(123_456_789_012n, 1n, 10_000n), 1n);
+  assert.equal(odd.grossProfitLamports, odd.returnedSolLamports - odd.borrowSolLamports - odd.flashFeeLamports);
+});
+
+test("LST scanner: a decoded Kamino reserve fee is exact, ceiling-rounded, market-pinned and fail-closed", () => {
+  const jito = {
+    solPriceUsdMicros: 150_000_000n,
+    microLamportsPerCu: 20_000n,
+    tipFloorP50Lamports: 15_000n,
+    tipFloorP75Lamports: 60_000n,
+    tipFloorP95Lamports: 250_000n,
+  };
+  const borrow = 123_456_789_012n;
+  const kamino = { ...SAMPLE_LST_CLMM_OPPORTUNITIES[0], borrowSolLamports: borrow };
+  const sf = kaminoFlashFeeSfFromBp(1n);
+
+  // A decoded reserve fee replaces the assumed bp, even when the caller also passes flashFeeBp = 0.
+  const decoded = evaluateLstClmmArb(
+    { ...kamino, flashFeeBp: 0n, kaminoReserve: { flashLoanFeeSf: sf, lendingMarket: KAMINO_MAIN_MARKET } },
+    jito,
+  );
+  assert.equal(decoded.executable, true);
+  assert.equal(decoded.flashFeeSource, "DECODED_RESERVE");
+  assert.equal(decoded.flashFeeLamports, mulDivUp(borrow, sf, KAMINO_FRACTION_ONE));
+  assert.ok(decoded.flashFeeLamports >= mulDivUp(borrow, 1n, 10_000n));
+  assert.equal(decoded.kaminoFlash.referralFee, 0n);
+
+  // A referral share is added on top of the protocol fee, each division a ceiling.
+  const referred = evaluateLstClmmArb(
+    { ...kamino, kaminoReserve: { flashLoanFeeSf: sf, referralFeeBps: 2_000n } },
+    jito,
+  );
+  const protocolFee = mulDivUp(borrow, sf, KAMINO_FRACTION_ONE);
+  const referralFee = mulDivUp(protocolFee, 2_000n, 10_000n);
+  assert.equal(referred.kaminoFlash.protocolFee, protocolFee);
+  assert.equal(referred.kaminoFlash.referralFee, referralFee);
+  assert.equal(referred.flashFeeLamports, protocolFee + referralFee);
+
+  // A decoded reserve fee of exactly 0 is verified on-chain fact, so it is the one way Kamino can read 0.
+  const free = evaluateLstClmmArb(
+    { ...kamino, flashFeeBp: 0n, kaminoReserve: { flashLoanFeeSf: 0n, lendingMarket: KAMINO_MAIN_MARKET } },
+    jito,
+  );
+  assert.equal(free.executable, true);
+  assert.equal(free.flashFeeLamports, 0n);
+  assert.equal(free.flashFeeSource, "DECODED_RESERVE_ZERO");
+
+  // Fail closed: disabled sentinel, unverified market, malformed fee.
+  const disabled = evaluateLstClmmArb({ ...kamino, kaminoReserve: { flashLoanFeeSf: KAMINO_U64_MAX } }, jito);
+  assert.equal(disabled.executable, false);
+  assert.equal(disabled.reason, "KAMINO_FLASH_LOANS_DISABLED");
+  const wrongMarket = evaluateLstClmmArb(
+    { ...kamino, kaminoReserve: { flashLoanFeeSf: sf, lendingMarket: "NotTheKaminoMainMarket1111111111111111111111" } },
+    jito,
+  );
+  assert.equal(wrongMarket.executable, false);
+  assert.equal(wrongMarket.reason, "UNVERIFIED_KAMINO_MARKET");
+  for (const badSf of [-1n, KAMINO_U64_MAX + 1n, 1.5, "abc", null]) {
+    assert.equal(
+      evaluateLstClmmArb({ ...kamino, kaminoReserve: { flashLoanFeeSf: badSf } }, jito).reason,
+      "INVALID_LST_ARB_INPUT",
+      `flashLoanFeeSf ${String(badSf)}`,
+    );
+  }
+  assert.equal(
+    evaluateLstClmmArb({ ...kamino, kaminoReserve: { flashLoanFeeSf: sf, referralFeeBps: 10_001n } }, jito).reason,
+    "INVALID_LST_ARB_INPUT",
+  );
+
+  // A Kamino reserve is meaningless for other providers: MarginFi still prices from its own bp parameter.
+  const mfi = evaluateLstClmmArb(
+    { ...SAMPLE_LST_CLMM_OPPORTUNITIES[1], kaminoReserve: { flashLoanFeeSf: sf } },
+    jito,
+  );
+  assert.equal(mfi.executable, true);
+  assert.equal(mfi.flashFeeLamports, 0n);
+  assert.equal(mfi.flashFeeSource, "PROVIDER_BP_PARAM");
+
+  // The shipped sample set is unchanged by the guard.
+  const scan = scanLstClmmOpportunities(SAMPLE_LST_CLMM_OPPORTUNITIES, jito);
+  assert.equal(scan.executableCount, 4);
 });
 
 // =============================================================================

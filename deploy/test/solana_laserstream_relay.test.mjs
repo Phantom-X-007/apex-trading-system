@@ -38,13 +38,21 @@ import {
 } from "../solana_laserstream_relay.mjs";
 import {
   BENCHMARK_SCHEMA,
+  INTEL_SNAPSHOT_SCHEMA,
   SHADOW_SCHEDULE_PRESETS_SEC,
   VPS_SHADOW_PROFILES,
+  assertIntelSnapshotSafe,
+  buildSolanaSpeedStackIntelSnapshot,
   computeKaminoFlashFeeLamports,
   computeMarginFiBonusCutUsdMicros,
   computeQueueDepthSlope,
+  intelCanonicalJson,
+  parseBenchmarkCliArgs,
+  probeStaleSlotDiscard,
   runSolanaRelayBenchmark,
+  toGateQueueSamples,
 } from "../benchmark_solana_relay.mjs";
+import { verifyGoldenReplayFixture } from "../../sol_jito_bot/account_replay.mjs";
 import { runOnce as runMemeJitoOnce, sampleFrames as memeSampleFrames } from "../../meme_jito_bot/meme_jito_runner.mjs";
 import { parseFeedJson } from "../../meme_jito_bot/meme_rpc_jito.mjs";
 import { evaluateLstClmmArb } from "../../sol_jito_bot/lst_clmm_scanner.mjs";
@@ -907,5 +915,289 @@ describe("Benchmark harness (apex.solana_relay_benchmark.v1)", () => {
     assert.equal(relayStatus.disarmed, true);
     assert.equal(relayStatus.fanOut.memeFramesEmitted, 1);
     assert.equal(fs.existsSync(feedOut), true);
+  });
+});
+
+// ------------------------------------------------------------------------------------------------------------------
+// 7. Wave 27 PR 11: `apex.solana_speed_stack.v1` intel snapshot producer (--emit-intel-snapshot)
+// ------------------------------------------------------------------------------------------------------------------
+describe("Intel snapshot producer (apex.solana_speed_stack.v1)", () => {
+  const NOW_MS = 1_800_000_000_000;
+  const DECIMAL = /^-?\d+(\.\d+)?$/;
+
+  async function realRun(extra = {}) {
+    const tmp = mkTmp("apex-intel-");
+    const gateEvidence = {};
+    const report = await runSolanaRelayBenchmark({
+      mode: "offline-bench",
+      durationSec: 1,
+      seed: 20261129,
+      poolCount: 64,
+      root: tmp,
+      stateRoot: tmp,
+      env: cleanEnv(),
+      gateEvidence,
+      ...extra,
+    });
+    return { report, gateEvidence, golden: verifyGoldenReplayFixture() };
+  }
+
+  function integersOnly(value) {
+    if (typeof value === "number") return Number.isSafeInteger(value);
+    if (Array.isArray(value)) return value.every(integersOnly);
+    if (value && typeof value === "object") return Object.values(value).every(integersOnly);
+    return true;
+  }
+
+  it("builds a GO snapshot from a real run: integers + exact decimal strings, stamped, deterministic", async () => {
+    const { report, gateEvidence, golden } = await realRun();
+    assert.equal(golden.ok, true);
+    assert.equal(gateEvidence.staleResultDiscardActive, true);
+    assert.ok(gateEvidence.queueDepthSamples.length >= 3);
+
+    const snap = buildSolanaSpeedStackIntelSnapshot(report, { nowMs: NOW_MS, gateEvidence, goldenReplay: golden });
+    assert.equal(snap.schema, INTEL_SNAPSHOT_SCHEMA);
+    assert.equal(snap.paper_shadow_only, true);
+    assert.equal(snap.live_order_capable, false);
+    assert.equal(snap.now_ms, NOW_MS);
+    assert.deepEqual(snap.thirty_min_benchmark_gate, { verdict: "GO", blockers: [] });
+    assert.equal(snap.golden_replay_mismatches, 0);
+    assert.equal(snap.drift_executed_count, 0);
+    assert.ok(snap.drift_blocked_count > 0);
+    assert.equal(snap.kamino_real_flash_fee_bps, "1");
+    for (const value of Object.values(snap.relay)) assert.match(value, DECIMAL);
+    assert.match(snap.unsigned_sim_pass_rate_pct, DECIMAL);
+    assert.deepEqual(Object.keys(snap.rust_hot_path_status).sort(), ["hl_alo", "jito_ev", "meme_shield", "solana_amm"]);
+    assert.equal(Object.values(snap.rust_hot_path_status).every((s) => s === "DISABLED"), true);
+    assert.equal(integersOnly(snap), true);
+
+    // Stamped over the canonical body; re-stamping the same inputs is byte-identical.
+    const { content_sha256: stamped, ...body } = snap;
+    assert.equal(stamped, crypto.createHash("sha256").update(intelCanonicalJson(body), "utf8").digest("hex"));
+    const again = buildSolanaSpeedStackIntelSnapshot(report, { nowMs: NOW_MS, gateEvidence, goldenReplay: golden });
+    assert.equal(intelCanonicalJson(again), intelCanonicalJson(snap));
+    assert.equal(intelCanonicalJson({ b: [true, null, "x"], a: 1 }), '{"a":1,"b":[true,null,"x"]}');
+    assert.throws(() => intelCanonicalJson({ a: 0.5 }), RangeError);
+    assert.throws(() => intelCanonicalJson({ a: "é" }), RangeError);
+  });
+
+  it("fails closed: missing golden replay throws, missing gate evidence is NO_GO, mismatches are surfaced", async () => {
+    const { report, gateEvidence, golden } = await realRun();
+    assert.throws(() => buildSolanaSpeedStackIntelSnapshot(report, { nowMs: NOW_MS, gateEvidence }), TypeError);
+    assert.throws(() => buildSolanaSpeedStackIntelSnapshot({ ...report, schema: "other" }, { goldenReplay: golden }), TypeError);
+    assert.throws(
+      () => buildSolanaSpeedStackIntelSnapshot({ schema: BENCHMARK_SCHEMA, state: "GLOBAL_HALTED" }, { goldenReplay: golden }),
+      RangeError,
+    );
+    for (const nowMs of [-1, 1.5, "1", 253_402_300_800_000]) {
+      assert.throws(() => buildSolanaSpeedStackIntelSnapshot(report, { nowMs, gateEvidence, goldenReplay: golden }), RangeError);
+    }
+
+    const blind = buildSolanaSpeedStackIntelSnapshot(report, { nowMs: NOW_MS, goldenReplay: golden });
+    assert.equal(blind.thirty_min_benchmark_gate.verdict, "NO_GO");
+    assert.ok(blind.thirty_min_benchmark_gate.blockers.includes("queue_depth_slope_non_positive"));
+    assert.ok(blind.thirty_min_benchmark_gate.blockers.includes("stale_result_discard_active"));
+
+    const mismatched = buildSolanaSpeedStackIntelSnapshot(report, {
+      nowMs: NOW_MS,
+      gateEvidence,
+      goldenReplay: { ...golden, ok: false, totalOutputMismatches: 2, totalDependencyDigestMismatches: 1 },
+    });
+    assert.equal(mismatched.golden_replay_mismatches, 3);
+    assert.equal(mismatched.thirty_min_benchmark_gate.verdict, "NO_GO");
+    assert.ok(mismatched.thirty_min_benchmark_gate.blockers.includes("quote_parity_zero_mismatches"));
+    // A failed verification with no counted mismatch can never read as 0.
+    const unclear = buildSolanaSpeedStackIntelSnapshot(report, {
+      nowMs: NOW_MS,
+      gateEvidence,
+      goldenReplay: { ...golden, ok: false, failures: ["x"] },
+    });
+    assert.equal(unclear.golden_replay_mismatches, 1);
+
+    const failedRun = buildSolanaSpeedStackIntelSnapshot(
+      { ...report, state: "RSS_LIMIT_EXCEEDED" },
+      { nowMs: NOW_MS, gateEvidence, goldenReplay: golden },
+    );
+    assert.deepEqual(failedRun.thirty_min_benchmark_gate, { verdict: "NO_GO", blockers: ["bench_not_pass"] });
+    const hot = buildSolanaSpeedStackIntelSnapshot(
+      { ...report, memory: { ...report.memory, peakRssBytes: 500_000_000 } },
+      { nowMs: NOW_MS, gateEvidence, goldenReplay: golden },
+    );
+    assert.deepEqual(hot.thirty_min_benchmark_gate.blockers, ["peak_rss_below_limit"]);
+  });
+
+  it("renders exact decimals and percents with no float scaling or exponent notation", async () => {
+    const { report, gateEvidence, golden } = await realRun();
+    const build = (patch) =>
+      buildSolanaSpeedStackIntelSnapshot(
+        {
+          ...report,
+          decisionLatencyMs: { ...report.decisionLatencyMs, ...(patch.latency ?? {}) },
+          queueStability: { ...report.queueStability, ...(patch.queue ?? {}) },
+          memory: { ...report.memory, ...(patch.memory ?? {}) },
+          sharedCache: { ...report.sharedCache, ...(patch.cache ?? {}) },
+          simulation: { ...report.simulation, ...(patch.sim ?? {}) },
+        },
+        { nowMs: NOW_MS, gateEvidence, goldenReplay: golden },
+      );
+
+    const a = build({
+      latency: { p50Ms: 0.0135, p95Ms: 0.1005, p99Ms: 12 },
+      queue: { slopePerSec: -0.0000004 },
+      memory: { peakRssMb: 312.5 },
+      cache: { hashCacheHitRate: 0.2704 },
+      sim: { passRate: 0.899 },
+    });
+    assert.deepEqual(a.relay, {
+      exact_quote_cache_hit_rate_pct: "27.04",
+      p50_ms: "0.0135",
+      p95_ms: "0.1005",
+      p99_ms: "12",
+      peak_rss_mb: "312.5",
+      queue_depth_slope: "0",
+    });
+    assert.equal(a.unsigned_sim_pass_rate_pct, "89.9");
+
+    const b = build({ cache: { hashCacheHitRate: 1 }, sim: { passRate: 0 } });
+    assert.equal(b.relay.exact_quote_cache_hit_rate_pct, "100");
+    assert.equal(b.unsigned_sim_pass_rate_pct, "0");
+    assert.equal(build({ sim: { passRate: 0.05 } }).unsigned_sim_pass_rate_pct, "5");
+    assert.equal(build({ sim: { passRate: 0.9705 } }).unsigned_sim_pass_rate_pct, "97.05");
+
+    for (const patch of [
+      { sim: { passRate: 1.01 } },
+      { sim: { passRate: Number.NaN } },
+      { cache: { hashCacheHitRate: -0.1 } },
+      { memory: { peakRssMb: Number.POSITIVE_INFINITY } },
+      { memory: { peakRssMb: 1e12 } },
+      { latency: { p50Ms: 5, p95Ms: 1, p99Ms: 9 } },
+      { queue: { slopePerSec: "-1" } },
+    ]) {
+      assert.throws(() => build(patch), RangeError);
+    }
+  });
+
+  it("never lets Kamino read as 0 bp and validates the Rust engine table", async () => {
+    const { report, gateEvidence, golden } = await realRun();
+    const base = { nowMs: NOW_MS, gateEvidence, goldenReplay: golden };
+    assert.equal(buildSolanaSpeedStackIntelSnapshot(report, base).kamino_real_flash_fee_bps, "1");
+    assert.equal(buildSolanaSpeedStackIntelSnapshot(report, { ...base, kaminoFlashFeeBp: 3n }).kamino_real_flash_fee_bps, "3");
+    assert.equal(buildSolanaSpeedStackIntelSnapshot(report, { ...base, kaminoFlashFeeBp: "2" }).kamino_real_flash_fee_bps, "2");
+    for (const bad of [0n, 0, "0", -1n, 501n, 1.5, "abc"]) {
+      assert.throws(() => buildSolanaSpeedStackIntelSnapshot(report, { ...base, kaminoFlashFeeBp: bad }), `bad kamino bp ${String(bad)}`);
+    }
+
+    const rust = buildSolanaSpeedStackIntelSnapshot(report, {
+      ...base,
+      rustHotPathStatus: { jito_ev: "RUST_ACTIVE", hl_alo: "PARITY_MISMATCH" },
+    }).rust_hot_path_status;
+    assert.deepEqual(rust, { hl_alo: "PARITY_MISMATCH", jito_ev: "RUST_ACTIVE", meme_shield: "DISABLED", solana_amm: "DISABLED" });
+    assert.throws(() => buildSolanaSpeedStackIntelSnapshot(report, { ...base, rustHotPathStatus: { jito_ev: "FAST" } }), RangeError);
+    assert.throws(() => buildSolanaSpeedStackIntelSnapshot(report, { ...base, rustHotPathStatus: { rpc: "DISABLED" } }), RangeError);
+  });
+
+  it("refuses URL-, key- and wallet-shaped keys and values before anything is written", () => {
+    const clean = { schema: INTEL_SNAPSHOT_SCHEMA, relay: { p99_ms: "1.5" }, blockers: ["queue_depth_slope_non_positive"], n: 3 };
+    assert.equal(assertIntelSnapshotSafe(clean), true);
+    const evm = j("0x", "ab".repeat(20));
+    const bad = [
+      { endpoint_label: "x" },
+      { rpc_url: "x" },
+      { wallet_owner: "x" },
+      { signer_address: "x" },
+      { api_token: "x" },
+      { x: SYN_HELIUS_URL },
+      { x: SYN_GRPC_URL },
+      { x: SYN_BASE58_PRIV },
+      { x: SYN_HEX64.slice(2) },
+      { x: evm },
+      { x: SYN_BEARER },
+      { x: SYN_SK },
+      { x: j("https:", "//example.invalid/path") },
+      { x: "node.rpcpool.com" },
+      { x: 1.5 },
+      { x: Number.NaN },
+      { x: undefined },
+      { x: 10n },
+      { x: "café" },
+    ];
+    for (const value of bad) assert.throws(() => assertIntelSnapshotSafe(value), RangeError, JSON.stringify(Object.keys(value)));
+  });
+
+  it("probes the stale-slot discard and decimates queue evidence deterministically", () => {
+    assert.equal(probeStaleSlotDiscard(), true);
+
+    const small = [
+      { elapsedSec: 0, depth: 66 },
+      { elapsedSec: 0.001, depth: 0 },
+      { elapsedSec: 0.002, depth: 8 },
+    ];
+    assert.deepEqual(toGateQueueSamples(small), [
+      { tMonoMs: 0, depth: 66 },
+      { tMonoMs: 1, depth: 0 },
+      { tMonoMs: 2, depth: 8 },
+    ]);
+    assert.deepEqual(
+      toGateQueueSamples([null, { elapsedSec: -1, depth: 1 }, { elapsedSec: 1, depth: 1.5 }, { elapsedSec: Number.NaN, depth: 1 }]),
+      [],
+    );
+    assert.deepEqual(toGateQueueSamples(undefined), []);
+
+    const big = Array.from({ length: 10_000 }, (_, i) => ({ elapsedSec: i / 100, depth: i % 7 }));
+    const cut = toGateQueueSamples(big, 512);
+    assert.ok(cut.length <= 512 && cut.length > 400);
+    assert.equal(cut[0].tMonoMs, 0);
+    assert.equal(cut.at(-1).tMonoMs, 99_990);
+    for (let i = 1; i < cut.length; i++) assert.ok(cut[i].tMonoMs > cut[i - 1].tMonoMs);
+    assert.deepEqual(toGateQueueSamples(big, 512), cut);
+  });
+
+  it("CLI: --emit-intel-snapshot writes one atomic GO file, refuses clashes, and never writes when armed", () => {
+    const tmp = mkTmp("apex-emit-");
+    const snapFile = path.join(tmp, "nested", "solana_speed_stack.json");
+    const run = spawnSync(
+      process.execPath,
+      [BENCH_CLI, "--duration-sec", "1", "--mode", "offline-bench", "--state-root", tmp, `--emit-intel-snapshot=${snapFile}`, "--json"],
+      { env: cleanEnv(), encoding: "utf8", timeout: 30_000 },
+    );
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stderr, /intel snapshot written \(gate=GO\)/);
+    assert.equal(JSON.parse(run.stdout.trim()).schema, BENCHMARK_SCHEMA); // stdout stays the single report document
+    assert.deepEqual(fs.readdirSync(path.dirname(snapFile)), ["solana_speed_stack.json"]);
+    const raw = fs.readFileSync(snapFile, "utf8");
+    assert.ok(raw.endsWith("}\n"));
+    const snap = JSON.parse(raw);
+    assert.equal(snap.schema, INTEL_SNAPSHOT_SCHEMA);
+    assert.equal(snap.thirty_min_benchmark_gate.verdict, "GO");
+    assert.equal(raw, `${intelCanonicalJson(snap)}\n`);
+    assert.equal(/https?:|:\/\/|api[-_]?key/i.test(raw), false);
+
+    const parsed = parseBenchmarkCliArgs(["--emit-intel-snapshot", snapFile]);
+    assert.equal(parsed.emitIntelSnapshot, path.resolve(snapFile));
+    assert.equal(parseBenchmarkCliArgs([]).emitIntelSnapshot, null);
+    assert.throws(() => parseBenchmarkCliArgs(["--emit-intel-snapshot"]), RangeError);
+    assert.throws(() => parseBenchmarkCliArgs(["--emit-intel-snapshot", "--json"]), RangeError);
+    assert.throws(() => parseBenchmarkCliArgs(["--emit-intel-snapshot="]), RangeError);
+    assert.throws(() => parseBenchmarkCliArgs(["--output", snapFile, "--emit-intel-snapshot", snapFile]), RangeError);
+
+    const clash = spawnSync(
+      process.execPath,
+      [BENCH_CLI, "--output", snapFile, "--emit-intel-snapshot", snapFile],
+      { env: cleanEnv(), encoding: "utf8", timeout: 15_000 },
+    );
+    assert.equal(clash.status, 2);
+
+    const armedFile = path.join(tmp, "armed.json");
+    const armed = spawnSync(
+      process.execPath,
+      [BENCH_CLI, "--duration-sec", "1", "--emit-intel-snapshot", armedFile],
+      { env: cleanEnv({ SOL_RELAY_LIVE_ARMED: "1" }), encoding: "utf8", timeout: 15_000 },
+    );
+    assert.equal(armed.status, 2);
+    assert.equal(fs.existsSync(armedFile), false);
+
+    const help = spawnSync(process.execPath, [BENCH_CLI, "--help"], { env: cleanEnv(), encoding: "utf8", timeout: 15_000 });
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /--emit-intel-snapshot FILE/);
   });
 });

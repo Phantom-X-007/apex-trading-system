@@ -7,6 +7,7 @@
  *   node deploy/benchmark_solana_relay.mjs [--duration-sec 2] [--mode offline-bench] [--json]
  *   node deploy/benchmark_solana_relay.mjs --mode live-shadow --region eu --duration-sec 60 --json
  *   node deploy/benchmark_solana_relay.mjs --mode live-shadow --region ny --duration-sec 1800 --output report.json
+ *   node deploy/benchmark_solana_relay.mjs --duration-sec 60 --emit-intel-snapshot state/intel/solana_speed_stack.json
  *
  * Emits structured JSON (`apex.solana_relay_benchmark.v1`):
  *   - End-to-end decision latency (`p50Ms`, `p95Ms`, `p99Ms` via `process.hrtime.bigint()`)
@@ -15,8 +16,15 @@
  *   - Peak RSS (`process.memoryUsage().rss`, asserting `< 500 MB` target)
  *   - Gross vs net opportunity counts after real Kamino (`mulDivUp`) / MarginFi fees + Jito `tip_floor`
  *   - Unsigned `simulateTransaction` pass rate (via injectable/shadow simulator hook; never signs/sends)
+ *
+ * `--emit-intel-snapshot FILE` additionally writes a strictly schema-valid `apex.solana_speed_stack.v1` feed
+ * (integers + exact decimal strings, no floats, no URLs/keys/wallets, atomic write, sha256-stamped) that
+ * `apex/intel_aggregator.py` ingests straight into the Control Center `SOLMEV` card. Its 30-minute gate verdict is the
+ * repository's own `evaluateThirtyMinBenchmarkGate` (sol_jito_bot/quote_parity_and_canary.mjs) over this run's
+ * measured queue depth, golden-replay quote parity, stale-slot discard, peak RSS and zero-broadcast evidence.
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,6 +73,8 @@ import {
   VERIFIED_CLMM_VENUES,
   evaluateLstClmmArb,
 } from "../sol_jito_bot/lst_clmm_scanner.mjs";
+import { verifyGoldenReplayFixture } from "../sol_jito_bot/account_replay.mjs";
+import { evaluateThirtyMinBenchmarkGate } from "../sol_jito_bot/quote_parity_and_canary.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const BENCHMARK_SCHEMA = "apex.solana_relay_benchmark.v1";
@@ -848,6 +858,41 @@ function evaluateDeltaOpportunity(delta, headSlot, jitoConfig) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// 30-minute Go/No-Go gate evidence helpers
+// ------------------------------------------------------------------------------------------------------------------
+const GATE_MAX_QUEUE_SAMPLES = 4_096;
+
+/** Monotonic-ms queue-depth series for `evaluateThirtyMinBenchmarkGate` (uniformly decimated, first/last kept). */
+export function toGateQueueSamples(samples, cap = GATE_MAX_QUEUE_SAMPLES) {
+  const valid = (Array.isArray(samples) ? samples : []).filter(
+    (s) => s && Number.isFinite(s.elapsedSec) && s.elapsedSec >= 0 && Number.isSafeInteger(s.depth) && s.depth >= 0,
+  );
+  const pick = (s) => ({ tMonoMs: Number((s.elapsedSec * 1000).toFixed(3)), depth: s.depth });
+  if (valid.length <= cap) return valid.map(pick);
+  const out = [];
+  let last = -1;
+  for (let i = 0; i < cap; i++) {
+    const idx = Math.round((i * (valid.length - 1)) / (cap - 1));
+    if (idx !== last) out.push(pick(valid[idx]));
+    last = idx;
+  }
+  return out;
+}
+
+/** Self-test of the stale-result discard: a newer slot is accepted, then an older slot for the same account is refused. */
+export function probeStaleSlotDiscard() {
+  const cache = new SharedAccountStateCache({ maxAccounts: 8, maxBytes: 4_096 });
+  const account = {
+    address: "StaleSlotProbeAccount1111111111111111111111111",
+    owner: "StaleSlotProbeOwner11111111111111111111111111",
+    data: Buffer.alloc(8),
+  };
+  const fresh = cache.upsert({ ...account, slot: 100n });
+  const stale = cache.upsert({ ...account, slot: 99n });
+  return fresh.accepted === true && stale.accepted === false && stale.reason === "SLOT_REGRESSION";
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // Main Benchmark Runner (Offline Replay & Live-Shadow Modes)
 // ------------------------------------------------------------------------------------------------------------------
 export async function runSolanaRelayBenchmark({
@@ -865,6 +910,7 @@ export async function runSolanaRelayBenchmark({
   transport = null,
   simulateTransaction = null,
   jitoConfig = null,
+  gateEvidence = null,
   env = process.env,
 } = {}) {
   // Hard fail-closed disarmed guard BEFORE any I/O
@@ -1178,6 +1224,13 @@ export async function runSolanaRelayBenchmark({
     catalogPoolsCount > 0 ? Number((quoteablePools.size / catalogPoolsCount).toFixed(4)) : 0;
   const simPassRate = simAttempted > 0 ? Number((simPassed / simAttempted).toFixed(4)) : 1;
 
+  // Optional evidence sink for the 30-minute Go/No-Go gate (`--emit-intel-snapshot`): the raw monotonic queue-depth
+  // series and a stale-slot-discard confirmation. Populated only when the caller passes an object.
+  if (gateEvidence && typeof gateEvidence === "object") {
+    gateEvidence.queueDepthSamples = toGateQueueSamples(queueSamples);
+    gateEvidence.staleResultDiscardActive = cacheStats.slotRegressionsRejected > 0 || probeStaleSlotDiscard();
+  }
+
   const report = scrubRelayDeep({
     schema: BENCHMARK_SCHEMA,
     version: BENCHMARK_VERSION,
@@ -1289,6 +1342,238 @@ export async function runSolanaRelayBenchmark({
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// `apex.solana_speed_stack.v1` intel snapshot producer (consumed by apex/intel_aggregator.py -> Control Center SOLMEV)
+// ------------------------------------------------------------------------------------------------------------------
+export const INTEL_SNAPSHOT_SCHEMA = "apex.solana_speed_stack.v1";
+export const INTEL_RUST_ENGINES = Object.freeze(["meme_shield", "jito_ev", "hl_alo", "solana_amm"]);
+export const INTEL_RUST_STATES = Object.freeze(["RUST_ACTIVE", "PYTHON_FALLBACK", "DISABLED", "PARITY_MISMATCH"]);
+const INTEL_MAX_BLOCKERS = 16;
+const INTEL_MAX_NOW_MS = 253_402_300_799_999;
+const INTEL_BLOCKER = /^[A-Za-z0-9_:-]{1,64}$/;
+
+// The aggregator refuses (the whole feed becomes INVALID) any key or string that could name an endpoint, a key or a
+// wallet. The producer runs the same checks BEFORE writing so a bad snapshot is never published.
+const INTEL_FORBIDDEN_KEY_PARTS = [
+  "url", "endpoint", "wallet", "address", "pubkey", "keypair", "hostname",
+  "apikey", "apisecret", "secret", "privatekey", "password", "passphrase", "mnemonic", "seed", "token", "credential",
+];
+const INTEL_URL =
+  /[a-z][a-z0-9+.-]*:\/\/|\bwss?:|\bhttps?:|\bwww\.|\b[a-z0-9-]+\.(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool)\b|[?&;](?:api[-_]?key|token|secret|x-token)=/i;
+const INTEL_BASE58 = /[1-9A-HJ-NP-Za-km-z]{32,}/;
+const INTEL_HEX64 = /[0-9a-f]{64}/i;
+const INTEL_EVM_ADDRESS = /0x[0-9a-f]{40}/i;
+const INTEL_SECRET_LABEL =
+  /(?:sk-|gh[pousr]_)[a-z0-9_-]{12,}|AKIA[A-Z0-9]{16}|(?:private[_.-]?key|api[_.-]?(?:key|secret|token)|authorization|bearer|password|mnemonic):|\bbearer\s+\S|\bbasic\s+[a-z0-9+/=]{12,}/i;
+
+function assertIntelText(text, label) {
+  if (
+    typeof text !== "string" ||
+    /[^\x20-\x7e]/.test(text) ||
+    INTEL_URL.test(text) ||
+    INTEL_BASE58.test(text) ||
+    INTEL_HEX64.test(text) ||
+    INTEL_EVM_ADDRESS.test(text) ||
+    INTEL_SECRET_LABEL.test(text)
+  ) {
+    throw new RangeError(`intel snapshot refuses a secret-, URL- or wallet-shaped ${label}`);
+  }
+}
+
+function assertIntelTree(value, label = "snapshot") {
+  if (value === null || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new RangeError(`intel snapshot ${label} must be a safe integer, never a float`);
+    return;
+  }
+  if (typeof value === "string") {
+    assertIntelText(value, label);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => assertIntelTree(item, `${label}[${i}]`));
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (INTEL_FORBIDDEN_KEY_PARTS.some((part) => normalized.includes(part))) {
+        throw new RangeError("intel snapshot refuses a secret-, URL- or wallet-shaped key");
+      }
+      assertIntelText(key, "key");
+      assertIntelTree(item, `${label}.${key}`);
+    }
+    return;
+  }
+  throw new RangeError(`intel snapshot ${label} has an unsupported type`);
+}
+
+/** Throws unless every key and value is publishable: safe integers, plain ASCII, no URL / wallet / key shapes. */
+export function assertIntelSnapshotSafe(value) {
+  assertIntelTree(value);
+  return true;
+}
+
+/** Byte-identical to Python `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=True)` for this schema. */
+export function intelCanonicalJson(value) {
+  if (value === null || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new RangeError("intel snapshot numbers must be safe integers");
+    return String(value);
+  }
+  if (typeof value === "string") {
+    if (/[^\x20-\x7e]/.test(value)) throw new RangeError("intel snapshot strings must be printable ASCII");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${value.map(intelCanonicalJson).join(",")}]`;
+  if (typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${intelCanonicalJson(k)}:${intelCanonicalJson(value[k])}`).join(",")}}`;
+  }
+  throw new RangeError("intel snapshot has an unsupported value type");
+}
+
+/** Fixed-point decimal string from a measured finite number; never exponent notation, no trailing zeros. */
+function intelDecimal(value, places, label) {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) >= 1e12) {
+    throw new RangeError(`${label} must be a finite number below 1e12`);
+  }
+  let text = value.toFixed(places);
+  if (text.includes(".")) text = text.replace(/0+$/, "").replace(/\.$/, "");
+  return text === "-0" || text === "" ? "0" : text;
+}
+
+/** A 0..1 ratio as an exact percent string with at most two decimals (integer arithmetic, no float scaling). */
+function intelPercent(ratio, label) {
+  if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
+    throw new RangeError(`${label} must be a ratio in [0, 1]`);
+  }
+  const hundredths = Math.round(ratio * 10_000);
+  const whole = Math.trunc(hundredths / 100);
+  const frac = hundredths % 100;
+  if (frac === 0) return String(whole);
+  return `${whole}.${String(frac).padStart(2, "0")}`.replace(/0$/, "");
+}
+
+function intelCount(value, label) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${label} must be a non-negative safe integer`);
+  return value;
+}
+
+function intelRustStatus(input) {
+  const src = input && typeof input === "object" ? input : {};
+  for (const key of Object.keys(src)) {
+    if (!INTEL_RUST_ENGINES.includes(key)) throw new RangeError("rustHotPathStatus names an unknown engine");
+  }
+  const out = {};
+  for (const engine of INTEL_RUST_ENGINES) {
+    // This Node producer never loads the Rust kernels, so an unreported engine is DISABLED, not RUST_ACTIVE.
+    const state = src[engine] ?? "DISABLED";
+    if (!INTEL_RUST_STATES.includes(state)) throw new RangeError("rustHotPathStatus has an unknown state");
+    out[engine] = state;
+  }
+  return out;
+}
+
+/**
+ * Builds a strictly schema-valid `apex.solana_speed_stack.v1` snapshot from a completed benchmark report.
+ *
+ * Pure: no I/O, no clock unless `nowMs` is omitted. Every number is a safe integer or an exact decimal string.
+ * Fail closed: missing golden-replay evidence throws (an invariant is never fabricated as 0), and missing queue /
+ * stale-discard evidence makes the gate NO_GO instead of GO.
+ *
+ * @param {object} benchmarkReport `apex.solana_relay_benchmark.v1` report from `runSolanaRelayBenchmark`.
+ * @param {object} [opts]
+ * @param {number} [opts.nowMs]          snapshot clock (integer ms since epoch); default `Date.now()`.
+ * @param {object} opts.goldenReplay     result of `verifyGoldenReplayFixture()` (REQUIRED).
+ * @param {object} [opts.gateEvidence]   sink filled by `runSolanaRelayBenchmark({ gateEvidence })`.
+ * @param {bigint|number|string} [opts.kaminoFlashFeeBp] bp the run charged for Kamino; default klend's, never 0.
+ * @param {object} [opts.rustHotPathStatus] per-engine state; unreported engines are DISABLED.
+ */
+export function buildSolanaSpeedStackIntelSnapshot(benchmarkReport, opts = {}) {
+  const report = benchmarkReport;
+  if (!report || typeof report !== "object" || report.schema !== BENCHMARK_SCHEMA) {
+    throw new TypeError(`benchmarkReport must be an ${BENCHMARK_SCHEMA} report`);
+  }
+  for (const section of ["decisionLatencyMs", "queueStability", "memory", "sharedCache", "simulation", "poolCoverage"]) {
+    if (!report[section] || typeof report[section] !== "object") {
+      throw new RangeError(`benchmarkReport is incomplete (missing ${section}); a halted run has no snapshot`);
+    }
+  }
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > INTEL_MAX_NOW_MS) {
+    throw new RangeError("nowMs must be an integer millisecond timestamp");
+  }
+
+  // Golden replay is the Rust-vs-Python parity invariant: it must be measured, never assumed.
+  const golden = opts.goldenReplay;
+  if (!golden || typeof golden !== "object") {
+    throw new TypeError("goldenReplay evidence (verifyGoldenReplayFixture result) is required");
+  }
+  const counted =
+    intelCount(golden.totalOutputMismatches, "totalOutputMismatches") +
+    intelCount(golden.totalDependencyDigestMismatches, "totalDependencyDigestMismatches") +
+    intelCount(golden.totalOrderInvarianceMismatches, "totalOrderInvarianceMismatches");
+  const failureCount = Array.isArray(golden.failures) ? golden.failures.length : 0;
+  const goldenMismatches = golden.ok === true ? counted : Math.max(counted, 1, failureCount);
+  const quotesEvaluated = intelCount(golden.totalQuotesEvaluated, "totalQuotesEvaluated");
+
+  const evidence = opts.gateEvidence && typeof opts.gateEvidence === "object" ? opts.gateEvidence : {};
+  const gate = evaluateThirtyMinBenchmarkGate({
+    queueDepthSamples: Array.isArray(evidence.queueDepthSamples) ? evidence.queueDepthSamples : [],
+    quoteParity: { exactMatch: Math.max(0, quotesEvaluated - goldenMismatches), mismatches: goldenMismatches },
+    staleResultDiscardActive: evidence.staleResultDiscardActive === true,
+    peakRssBytes: report.memory.peakRssBytes,
+    broadcastsAttempted: report.broadcastsAttempted,
+  });
+  const blockers = gate.failedChecks.map((id) => id.toLowerCase());
+  if (report.state !== "PASS") blockers.push("bench_not_pass");
+  const uniqueBlockers = [...new Set(blockers)];
+  if (uniqueBlockers.length > INTEL_MAX_BLOCKERS || !uniqueBlockers.every((b) => INTEL_BLOCKER.test(b))) {
+    throw new RangeError("benchmark blockers are not publishable identifiers");
+  }
+
+  const latency = report.decisionLatencyMs;
+  const p50 = intelDecimal(latency.p50Ms, 4, "p50Ms");
+  const p95 = intelDecimal(latency.p95Ms, 4, "p95Ms");
+  const p99 = intelDecimal(latency.p99Ms, 4, "p99Ms");
+  if (!(latency.p50Ms >= 0 && latency.p50Ms <= latency.p95Ms && latency.p95Ms <= latency.p99Ms)) {
+    throw new RangeError("decision latency percentiles must satisfy 0 <= p50 <= p95 <= p99");
+  }
+
+  // Kamino is never a 0 bp venue: 0 bp is reserved STRICTLY for verified MarginFi V2.
+  const kaminoBp = toStrictBigInt(
+    opts.kaminoFlashFeeBp ?? VERIFIED_LENDING_PROTOCOLS.klend.defaultFlashFeeBp,
+    "kaminoFlashFeeBp",
+    { min: 1n, max: 500n },
+  );
+
+  const body = {
+    schema: INTEL_SNAPSHOT_SCHEMA,
+    paper_shadow_only: true,
+    live_order_capable: false,
+    now_ms: nowMs,
+    relay: {
+      p50_ms: p50,
+      p95_ms: p95,
+      p99_ms: p99,
+      peak_rss_mb: intelDecimal(report.memory.peakRssMb, 2, "peakRssMb"),
+      queue_depth_slope: intelDecimal(report.queueStability.slopePerSec, 6, "slopePerSec"),
+      exact_quote_cache_hit_rate_pct: intelPercent(report.sharedCache.hashCacheHitRate, "hashCacheHitRate"),
+    },
+    thirty_min_benchmark_gate: { verdict: uniqueBlockers.length === 0 ? "GO" : "NO_GO", blockers: uniqueBlockers },
+    golden_replay_mismatches: goldenMismatches,
+    kamino_real_flash_fee_bps: kaminoBp.toString(),
+    unsigned_sim_pass_rate_pct: intelPercent(report.simulation.passRate, "simulation.passRate"),
+    drift_blocked_count: intelCount(report.poolCoverage.driftBlockedCount, "driftBlockedCount"),
+    drift_executed_count: intelCount(report.poolCoverage.driftExecutedCount, "driftExecutedCount"),
+    rust_hot_path_status: intelRustStatus(opts.rustHotPathStatus),
+  };
+  assertIntelTree(body);
+  const contentSha256 = createHash("sha256").update(intelCanonicalJson(body), "utf8").digest("hex");
+  return { ...body, content_sha256: contentSha256 };
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // CLI Argument Parser & Entrypoint
 // ------------------------------------------------------------------------------------------------------------------
 export function parseBenchmarkCliArgs(argv = []) {
@@ -1302,6 +1587,7 @@ export function parseBenchmarkCliArgs(argv = []) {
     rssTargetMb: DEFAULT_RSS_TARGET_MB,
     json: false,
     output: null,
+    emitIntelSnapshot: null,
     root: DEFAULT_ROOT,
     stateRoot: null,
     memeFeedPath: null,
@@ -1368,6 +1654,10 @@ export function parseBenchmarkCliArgs(argv = []) {
     } else if (arg === "--output" || arg.startsWith("--output=")) {
       const raw = arg.includes("=") ? arg.split("=")[1] : nextVal(argv, ++i, "--output");
       opts.output = path.resolve(raw);
+    } else if (arg === "--emit-intel-snapshot" || arg.startsWith("--emit-intel-snapshot=")) {
+      const raw = arg.includes("=") ? arg.split("=")[1] : nextVal(argv, ++i, "--emit-intel-snapshot");
+      if (!raw) throw new RangeError("--emit-intel-snapshot requires a file path");
+      opts.emitIntelSnapshot = path.resolve(raw);
     } else if (arg === "--root" || arg.startsWith("--root=")) {
       const raw = arg.includes("=") ? arg.split("=")[1] : nextVal(argv, ++i, "--root");
       opts.root = path.resolve(raw);
@@ -1380,6 +1670,9 @@ export function parseBenchmarkCliArgs(argv = []) {
     } else {
       throw new RangeError(`Unknown option: ${redactRelaySecrets(arg).slice(0, 64)}`);
     }
+  }
+  if (opts.emitIntelSnapshot && opts.output && opts.emitIntelSnapshot === opts.output) {
+    throw new RangeError("--emit-intel-snapshot and --output must be different files");
   }
   return opts;
 }
@@ -1405,6 +1698,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         "  --seed N             Deterministic PRNG seed (default: 20261129)",
         "  --rss-limit-mb N     Peak RSS ceiling in MB (default: 500)",
         "  --output FILE        Atomically write structured JSON report to FILE",
+        "  --emit-intel-snapshot FILE",
+        "                       Atomically write an `apex.solana_speed_stack.v1` feed for apex/intel_aggregator.py",
         "  --json               Emit compact JSON (`apex.solana_relay_benchmark.v1`) to stdout",
         "",
       ].join("\n"),
@@ -1413,6 +1708,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   }
 
   try {
+    const gateEvidence = opts.emitIntelSnapshot ? {} : null;
     const report = await runSolanaRelayBenchmark({
       mode: opts.mode,
       durationSec: opts.durationSec,
@@ -1424,12 +1720,28 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       root: opts.root,
       stateRoot: opts.stateRoot,
       memeFeedPath: opts.memeFeedPath,
+      gateEvidence,
       env,
     });
 
     if (opts.output) {
       fs.mkdirSync(path.dirname(opts.output), { recursive: true });
       atomicWriteFileSync(opts.output, `${serializeJsonSafe(report, 2)}\n`, 0o600);
+    }
+
+    // A halted run measured nothing, so it publishes no snapshot (the aggregator treats an absent feed as MISSING).
+    if (opts.emitIntelSnapshot && report.state !== "GLOBAL_HALTED") {
+      // Golden replay is measured here, not assumed: if it cannot run, nothing is written (fail closed).
+      const snapshot = buildSolanaSpeedStackIntelSnapshot(report, {
+        nowMs: Date.now(),
+        gateEvidence,
+        goldenReplay: verifyGoldenReplayFixture(),
+      });
+      fs.mkdirSync(path.dirname(opts.emitIntelSnapshot), { recursive: true });
+      atomicWriteFileSync(opts.emitIntelSnapshot, `${intelCanonicalJson(snapshot)}\n`, 0o600);
+      process.stderr.write(
+        `[benchmark_solana_relay] intel snapshot written (gate=${snapshot.thirty_min_benchmark_gate.verdict})\n`,
+      );
     }
 
     if (opts.json) {
