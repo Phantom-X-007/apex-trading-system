@@ -313,7 +313,7 @@ def _halted_step3_entry(path):
     (path / "HALT").write_text("owner", encoding="utf-8")
     r, _ = u.go(sun + 20 * H + pd.Timedelta(minutes=6))
     saved = json.loads((path / "fade_legs.json").read_text(encoding="utf-8"))
-    assert r["status"] == "held" and u.fade() == {} and saved["sized"] and saved["entry_scale"] == 1.0
+    assert r["status"] == "held" and u.fade() == {} and saved["sized"] and saved["entry_scale"] == 1.0 and saved["committed"] is False
     (path / "HALT").unlink()
     return u, sun
 
@@ -321,11 +321,11 @@ def _halted_step3_entry(path):
 def test_2_a_halted_unfilled_entry_is_sized_again_and_a_ramp_record_damaged_since_is_step_0(tmp_path):
     u, sun = _halted_step3_entry(tmp_path)
     write(tmp_path, "{ damaged")                                                      # HALT -> the record is damaged -> HALT lifted, in the window
-    assert not s.fade_sized(tmp_path, sun + 21 * H, held=set())                       # unfilled inside the window: not locked
+    assert not s.fade_sized(tmp_path, sun + 21 * H)                                   # sized, never committed: not locked
     u.go(sun + 21 * H + pd.Timedelta(minutes=6))
     saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
-    assert gross(u.fade()) == pytest.approx(0.07, rel=0.02) and saved["ramp_step"] == 0 and saved["sized"]
-    assert s.fade_sized(tmp_path, sun + 23 * H, held=set(u.fade()))                   # open now, so locked to the exit
+    assert gross(u.fade()) == pytest.approx(0.07, rel=0.02) and saved["ramp_step"] == 0 and saved["sized"] and saved["committed"] is True
+    assert s.fade_sized(tmp_path, sun + 23 * H)                                       # traded, so locked to the exit
 
 
 def test_2_a_halted_entry_reopens_at_no_more_than_the_share_it_was_set_at(tmp_path):
@@ -338,16 +338,21 @@ def test_2_a_halted_entry_reopens_at_no_more_than_the_share_it_was_set_at(tmp_pa
     assert gross(u2.fade()) == pytest.approx(0.25, rel=0.02)
 
 
-def test_2_the_lock_holds_once_a_leg_is_open_past_the_window_and_before_the_ramp(tmp_path):
+def test_2_the_lock_is_the_commit_past_the_window_too_and_before_the_ramp_nothing_changes(tmp_path):
     now = ENTRY + pd.Timedelta(weeks=1)
-    s.fade_targets(tmp_path, now, dict(MIDS), lambda n: world(s.weekend_of(now)[0]))
+    sun = s.weekend_of(now)[0]
+    s.fade_targets(tmp_path, now, dict(MIDS), lambda n: world(sun))
     s.fix_fade(tmp_path, now, {"xyz:AAA": -0.08, "xyz:BBB": -0.08})
-    assert not s.fade_sized(tmp_path, now, held=set()) and s.fade_sized(tmp_path, now, held={"xyz:AAA"}) and s.fade_sized(tmp_path, now)
-    assert s.fade_sized(tmp_path, now + 3 * H, held=set())                            # past the entry window: never chased, still locked
+    assert not s.fade_sized(tmp_path, now) and not s.fade_sized(tmp_path, now + 3 * H)
+    legs, why = s.fade_targets(tmp_path, now + 3 * H, dict(MIDS), lambda n: world(sun), {"xyz:AAA"})    # a sleeve's AAA is not a fill
+    assert legs == {} and "never committed" in why                                    # past the window: not entered, open legs are exits
+    s.commit_fade(tmp_path, now)
+    assert s.fade_sized(tmp_path, now) and s.fade_sized(tmp_path, now + 3 * H)
     before = ENTRY - pd.Timedelta(weeks=1)
     s.fade_targets(tmp_path / "p", before, dict(MIDS), lambda n: world(s.weekend_of(before)[0]))
     s.fix_fade(tmp_path / "p", before, {"xyz:AAA": -0.08})
-    assert s.fade_sized(tmp_path / "p", before, held=set())                           # weekends before the ramp: as before
+    saved = json.loads((tmp_path / "p" / "fade_legs.json").read_text(encoding="utf-8"))
+    assert s.fade_sized(tmp_path / "p", before) and "committed" not in saved          # weekends before the ramp: as before
 
 
 def test_3_the_file_is_read_with_exact_decimals(tmp_path):
@@ -435,3 +440,109 @@ def test_6_with_no_ramp_file_the_forward_record_demotes_on_its_own(tmp_path, mon
     def broken():
         raise KeyError("H")                                                              # the bar store cannot give the record
     assert s.fade_ramp_scale(tmp_path / "x", now, forward=broken)[:2] == (0, 0.07)
+
+
+# ================================================================================================ final review of PR 292: three blockers
+def _xyz_net(u):
+    q = json.loads((u.path / "paper_venue.json").read_text(encoding="utf-8"))["qty"]
+    return sum(n * u.mids[c] / 10_000 for c, n in q.items() if c.startswith("xyz:"))
+
+
+@pytest.mark.parametrize("sleeve", [0.95, -0.2])       # a sleeve long against the fade's AAA short; a sleeve short on the fade's own side
+def test_b1_a_halted_entry_never_turns_fixed_on_a_sleeves_position_in_its_market(tmp_path, sleeve):
+    sun = START + pd.Timedelta(weeks=12)
+    u, want = Setup(tmp_path, sun), {"xyz:AAA": sleeve}
+    kw = dict(extras=lambda now: (dict(want), []), limits=s.LIMITS_MAX, cut_order=s.MAX_CUT_ORDER, net_cap=(s.NET_CRYPTO_CAP, s.NET_XYZ_CAP))
+    write(tmp_path, {"weekends": recs([0.01] * 12)})                                      # step 3
+    u.go(sun + 1 * H, **kw)
+    q = json.loads((tmp_path / "paper_venue.json").read_text(encoding="utf-8"))["qty"]
+    assert q["xyz:AAA"] * sleeve > 0                                                     # the sleeve holds AAA
+    (tmp_path / "HALT").write_text("owner", encoding="utf-8")
+    r, _ = u.go(sun + 20 * H + pd.Timedelta(minutes=6), **kw)
+    assert r["status"] == "held" and json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["committed"] is False
+    write(tmp_path, "{ damaged")                                                          # the ramp record is damaged, the sleeve goes, HALT lifts
+    want.clear()
+    (tmp_path / "HALT").unlink()
+    u.go(sun + 21 * H + pd.Timedelta(minutes=6), **kw)
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert abs(_xyz_net(u)) <= s.NET_XYZ_CAP + 1e-3 and saved["ramp_step"] == 0 and gross(u.fade()) <= 0.07 + 1e-3
+    assert saved["committed"] is True
+
+
+def test_b1_a_limit_pass_takes_no_leg_of_an_uncommitted_entry_from_a_sleeves_position(tmp_path):
+    sun = START + pd.Timedelta(weeks=12)
+    u, want = Setup(tmp_path, sun), {"xyz:AAA": 0.05}
+    kw = dict(extras=lambda now: (dict(want), []), limits=s.LIMITS_MAX, cut_order=s.MAX_CUT_ORDER)
+    write(tmp_path, {"weekends": recs([0.01] * 12)})
+    u.go(sun + 1 * H, **kw)
+    (tmp_path / "HALT").write_text("owner", encoding="utf-8")
+    u.go(sun + 20 * H + pd.Timedelta(minutes=6), **kw)
+    v = s.FundedPaperVenue(tmp_path, lambda: u.mids, lambda: {c: 0.0 for c in u.mids}, sun + 20 * H + pd.Timedelta(minutes=30))
+    out = s.limit_fade(tmp_path, sun + 20 * H + pd.Timedelta(minutes=30), v, 10_000.0, {})
+    assert out["xyz:AAA"] == pytest.approx(v.account()[1]["xyz:AAA"] * u.mids["xyz:AAA"] / 10_000)     # as it stands, not the fade's size
+
+
+def _losing_world(bad=(START, START + pd.Timedelta(weeks=1)), still=()):
+    """fade_forward's test world, every market up 5 % into the entry and 5 % more to the exit on the weekends `bad` (a fade loses about 5 %
+    each), and not moving at all on the weekends `still` (complete bars, no leg)."""
+    from tests.test_fade_forward import world as ff_world
+    d = ff_world()
+    C = d["H4"]
+    for sun in bad:
+        C.loc[sun + 16 * H] = C.loc[sun - 28 * H] * 1.05
+        C.loc[sun + 24 * H] = C.loc[sun + 16 * H] * 1.05
+    for sun in still:
+        C.loc[sun + 16 * H] = C.loc[sun - 28 * H]
+    return d
+
+
+def test_b2_two_losing_weekends_demote_and_a_missing_exit_bar_never_undoes_it(tmp_path):
+    now, sun = ENTRY + pd.Timedelta(weeks=2), START + pd.Timedelta(weeks=2)
+    d = _losing_world()
+    got = s.fade_forward_record(d, sun)
+    assert [r["traded"] for r in got] == [True, True] and all(r["pnl"] < -0.04 for r in got)
+    assert s.fade_ramp_scale(tmp_path, now, forward=lambda: s.fade_forward_record(d, sun))[:2] == (0, 0.07)
+    d["H4"] = d["H4"].drop(START + pd.Timedelta(weeks=1) + 24 * H)                        # the second weekend's exit bar is gone
+    with pytest.raises(ValueError, match="not complete"):
+        s.fade_forward_record(d, sun)
+    step, k, why = s.fade_ramp_scale(tmp_path, now, forward=lambda: s.fade_forward_record(d, sun))
+    assert (step, k) == (0, 0.07) and "unreadable" in why                                  # never step 1 on the first weekend alone
+
+
+def test_b2_a_liquid_market_without_its_exit_bar_is_an_incomplete_weekend():
+    d = _losing_world()
+    d["H4"].loc[START + pd.Timedelta(weeks=1) + 24 * H, "xyz:NVDA"] = np.nan              # bars before and after, none at the exit
+    with pytest.raises(ValueError, match="no bar for xyz:NVDA"):
+        s.fade_forward_record(d, START + pd.Timedelta(weeks=2))
+
+
+def test_b2_a_complete_weekend_with_no_leg_is_still_a_weekend_without_a_trade(tmp_path):
+    d = _losing_world(bad=(START,), still=(START + pd.Timedelta(weeks=1),))
+    got = s.fade_forward_record(d, START + pd.Timedelta(weeks=2))
+    assert [r["traded"] for r in got] == [True, False] and got[1]["pnl"] == 0.0
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=2), forward=lambda: got)[0] == 1     # one bad weekend, then nothing
+
+
+@pytest.mark.parametrize("body", [
+    '{"weekends": [], "max_step": 0, "max_step": 3}',
+    '{"weekends": [{"sunday": "2026-11-29", "pnl": -0.05, "pnl": 0.01}]}',
+    '{"weekends": [{"sunday": "2026-11-29", "pnl": 0.01}], "weekends": []}',
+])
+def test_b3_a_key_given_twice_is_step_0(tmp_path, body):
+    write(tmp_path, body)
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=1))[:2] == (0, 0.07)
+
+
+@pytest.mark.parametrize("v", ["1.00000000000000000000000000001", "-1.00000000000000000000000000001", "0.0100000000000000000000000000001"])
+def test_b3_a_pnl_past_one_or_past_28_digits_is_step_0(tmp_path, v):
+    write(tmp_path, '{"weekends": [{"sunday": "2026-11-29", "pnl": %s}]}' % v)
+    assert s.fade_ramp_scale(tmp_path, ENTRY + pd.Timedelta(weeks=1))[:2] == (0, 0.07)
+    assert s.evaluate_fade_ramp_step(1, [{"sunday": "2026-11-29", "pnl": Decimal(v)}])[0] == 0
+
+
+def test_b3_the_bound_never_rounds_whatever_the_callers_precision():
+    from decimal import localcontext
+    with localcontext() as ctx:
+        ctx.prec = 6                                                                      # abs() would round 1.000001 to 1.00000 here
+        assert s.evaluate_fade_ramp_step(1, [{"sunday": "2026-11-29", "pnl": Decimal("1.000001")}])[0] == 0
+        assert s.evaluate_fade_ramp_step(1, [{"sunday": "2026-11-29", "pnl": Decimal("0.999999")}])[0] == 1

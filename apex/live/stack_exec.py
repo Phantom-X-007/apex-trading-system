@@ -556,8 +556,9 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
     """Positions are set once per weekend at entry and held to the exit, as the rule says, whatever the prices do in between.
     held: the weekend legs open now. Past the entry window a leg that was chosen but never opened, because that cycle was held or failed, is not opened late.
     shape: applied once to the entry's stress-sized legs before they are saved (stack_max_1k's concentration); None changes nothing.
-    A ramped entry that is sized but has no leg open yet (a HALT held it, or nothing filled) is not locked: inside the window it is sized again
-    from its saved entry legs at the ramp's share now, never above the share it was set at, so a ramp record damaged since is step 0 here too."""
+    A ramped entry is locked only once a cycle has committed it (approved and traded: commit_fade), never on positions, which a sleeve in the
+    same market can hold either way. Until then (a HALT held it, or the cycle failed) it is sized again inside the window from its saved pre-cap
+    entry legs at the ramp's share now, never above the share it was set at, and the net caps bind it again; past the window it is not entered."""
     s, can_enter, hold = weekend_of(now)
     if not hold:
         return {}, ""
@@ -565,7 +566,9 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
     saved = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
     if saved.get("sunday") == str(s.date()):
         legs = {c: float(w) for c, w in saved["targets"].items()}
-        if _fade_unfilled(legs, held, can_enter, now):
+        if _fade_uncommitted(saved, now):
+            if not can_enter:                               # past the window: never entered, and its open legs (if any) are exits
+                return {}, f"weekend of {s.date()}: the entry was never committed (held or failed), so no fade this weekend"
             step, scale, why = fade_ramp_scale(state, now, forward=lambda: fade_forward_record(loader(now), s))
             k = scale if step > FADE_RAMP_DEFAULT_STEP else min(scale, float(saved.get("stress_scale", 1.0)))
             k0 = saved.get("entry_scale")
@@ -573,7 +576,7 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
             entry = {c: round(float(w) * f, 5) for c, w in (saved.get("entry_targets") or legs).items() if c in legs}
             hx._save(p, {**saved, "targets": entry, "entry_targets": entry, "entry_scale": round(min(k, float(k0 or 0.0)), 6), "ramp_step": step,
                          "ramp_scale": scale, "ramp_reason": why, "sized": False})
-            return entry, f"weekend of {s.date()}: entry not filled yet, sized again at ramp step {step} ({why})"
+            return entry, f"weekend of {s.date()}: entry not committed yet, sized again at ramp step {step} ({why})"
         late = sorted(c for c in legs if c not in held) if held is not None and not can_enter else []
         if late:
             return {c: w for c, w in legs.items() if c not in late}, f"weekend of {s.date()}: {len(late)} leg(s) not opened in the entry window are not chased"
@@ -603,9 +606,9 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
     return targets, (f"weekend of {s.date()}: " + "; ".join(notes)) if notes else ""
 
 
-def _fade_unfilled(legs: Mapping[str, float], held: Optional[set], can_enter: bool, now: pd.Timestamp) -> bool:
-    """A ramped weekend inside its entry window whose saved legs are all still unopened (held: the weekend legs open now)."""
-    return bool(legs) and held is not None and can_enter and fade_ramped(now) and not set(legs) & set(held)
+def _fade_uncommitted(saved: Mapping[str, object], now: pd.Timestamp) -> bool:
+    """A ramped weekend's entry that fix_fade sized but no cycle has committed. A record without the flag (written before it) is as before."""
+    return fade_ramped(now) and saved.get("committed") is False
 
 
 def fade_stress_scale(legs: Dict[str, float], move: float = FADE_STRESS_MOVE, loss: float = FADE_STRESS_LOSS) -> float:
@@ -624,8 +627,9 @@ RampRec = Tuple[pd.Timestamp, Decimal, bool]                # (Sunday, net retur
 
 def _ramp_records(records, before: Optional[pd.Timestamp] = None) -> List[RampRec]:
     """The forward weekends (Sunday on or after the ramp's start, and before `before`), in order. Raises on anything else: a Sunday not written
-    YYYY-MM-DD, not a Sunday or given twice; a pnl that is not an exact finite number within +/-1 (bool, NaN, Inf, text); a traded flag that is
-    not a bool (it defaults to True); a weekend not traded with a pnl other than 0."""
+    YYYY-MM-DD, not a Sunday or given twice; a pnl that is not an exact finite number within +/-1 of at most 28 significant digits (bool, NaN,
+    Inf, text; checked with copy_abs, which never rounds); a traded flag that is not a bool (it defaults to True); a weekend not traded with a
+    pnl other than 0."""
     if not isinstance(records, (list, tuple)):
         raise ValueError("the weekend record is not a list")
     out: Dict[pd.Timestamp, Tuple[Decimal, bool]] = {}
@@ -636,7 +640,8 @@ def _ramp_records(records, before: Optional[pd.Timestamp] = None) -> List[RampRe
         if isinstance(v, bool) or not isinstance(v, (int, float, str, Decimal)):
             raise ValueError(f"pnl {v!r} is not a number")
         d = v if isinstance(v, Decimal) else Decimal(str(v))   # str of a float is its shortest form, so -0.02 is Decimal("-0.02") exactly
-        if not d.is_finite() or abs(d) > 1 or not isinstance(traded, bool) or (not traded and d != 0):
+        if (not d.is_finite() or d.copy_abs() > 1 or len(d.as_tuple().digits) > 28 or not isinstance(traded, bool)
+                or (not traded and d != 0)):
             raise ValueError(f"pnl {v!r} (traded {traded!r}) is not a weekend's return")
         out[pd.Timestamp(day)] = (d, traded)
     start = pd.Timestamp(FADE_RAMP_START_SUNDAY)
@@ -700,9 +705,11 @@ def evaluate_fade_ramp_step(current_step: int, history_records) -> Tuple[int, st
 
 def fade_forward_record(d: Mapping[str, object], before: pd.Timestamp) -> List[dict]:
     """The fade's forward weekends before `before`, at scored size, from the bar store: fade_forward.run_book(d, fade_forward.weekend,
-    FADE_RAMP_START_SUNDAY) rebuilt from hl_xyz alone (fade_forward imports research modules the live graph must not). A weekend counts once
-    final (its stamps finished bars, Friday's figures in, the newest bar STOP_CONFIRM_H past the exit); one that traded nothing is a 0 with
-    traded False. tests/test_weekend_fade_ramp.py holds this equal to fade_forward's own."""
+    FADE_RAMP_START_SUNDAY) rebuilt from hl_xyz alone (fade_forward imports research modules the live graph must not); one that traded nothing
+    (complete bars, no leg) is a 0 with traded False. tests/test_weekend_fade_ramp.py holds this equal to fade_forward's own. Every weekend
+    before `before` is final by then, so where fade_forward would wait (a stamp missing from the bars, Friday's figures missing, the newest bar
+    short of STOP_CONFIRM_H past the exit, or a liquid market with bars either side of a stamp but none at it) this raises: the ramp is then
+    step 0, and a losing weekend is never dropped from the record."""
     H4 = d["H4"]
     C = H4[[c for c in H4.columns if str(c).startswith("xyz:")]]
     med = x.median_usd(d["Q"])
@@ -710,7 +717,12 @@ def fade_forward_record(d: Mapping[str, object], before: pd.Timestamp) -> List[d
     for s in pd.date_range(FADE_RAMP_START_SUNDAY, before - pd.Timedelta(days=1), freq="W-SUN"):
         ref, info, exit_, fri = s - 28 * x.HOUR, s + 16 * x.HOUR, s + 24 * x.HOUR, s - pd.Timedelta(days=2)   # in at info, as fade_forward.stamps
         if not (all(t in H4.index for t in (ref, info, exit_)) and fri in med.index and H4.index.max() >= exit_ + x.STOP_CONFIRM_H * x.HOUR):
-            continue
+            raise ValueError(f"the weekend of {s.date()} is not complete in the bar store")
+        liquid = med.loc[fri].reindex(C.columns).ge(x.MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0)
+        holes = [c for t in (ref, info, exit_) for c in C.columns[(C.loc[t].isna() & C[C.index < t].notna().any() & C[C.index > t].notna().any()
+                                                                   & liquid).to_numpy()]]
+        if holes:
+            raise ValueError(f"the weekend of {s.date()} has no bar for {', '.join(sorted(set(holes))[:5])} at a stamp")
         got = x.fade_event(C, d["H"], med, vol, slip, fee, ref, info, info, exit_, fri, delist_exit=True, live=d.get("live")) if C.shape[1] else None
         out.append({"sunday": str(s.date()), "pnl": float(got[0]) if got is not None else 0.0, "traded": got is not None})
     return out
@@ -718,6 +730,16 @@ def fade_forward_record(d: Mapping[str, object], before: pd.Timestamp) -> List[d
 
 def _no_json_constant(name: str):
     raise ValueError(f"{name} is not a weekend's return")
+
+
+def _no_duplicate_keys(pairs: List[Tuple[str, object]]) -> dict:
+    """json's object hook: a key given twice ({"max_step": 0, "max_step": 3}) is not read as the last one; the record is unreadable."""
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"{k!r} given twice")
+        out[k] = v
+    return out
 
 
 def fade_ramp_scale(state: Path, now: pd.Timestamp, forward: Optional[Callable[[], list]] = None) -> Tuple[int, float, str]:
@@ -732,7 +754,7 @@ def fade_ramp_scale(state: Path, now: pd.Timestamp, forward: Optional[Callable[[
     p, top = Path(state) / FADE_RAMP, len(FADE_RAMP_STEPS) - 1
     try:
         if p.exists():
-            d = json.loads(p.read_text(encoding="utf-8"), parse_float=Decimal, parse_constant=_no_json_constant)
+            d = json.loads(p.read_text(encoding="utf-8"), parse_float=Decimal, parse_constant=_no_json_constant, object_pairs_hook=_no_duplicate_keys)
             if not isinstance(d, dict) or not isinstance(d.get("weekends"), list):
                 raise ValueError("no weekends list")
             cap, weekends, src = d.get("max_step", top), d["weekends"], FADE_RAMP
@@ -753,31 +775,41 @@ def fade_ramp_scale(state: Path, now: pd.Timestamp, forward: Optional[Callable[[
     return step, FADE_RAMP_STEPS[step], f"{src}: {why}" + (f" (max_step {cap})" if cap < top else "")
 
 
-def fade_sized(state: Path, now: pd.Timestamp, held: Optional[set] = None) -> bool:
-    """This weekend's fade has had its size set at entry, so nothing may resize it until the exit. held, the weekend legs open now: a ramped
-    entry with none of its legs open inside the entry window is not locked yet (fade_targets sizes it again)."""
-    s, can_enter, hold = weekend_of(now)
+def fade_sized(state: Path, now: pd.Timestamp) -> bool:
+    """This weekend's fade has had its size set at entry, so nothing may resize it until the exit. A ramped entry is locked only once a cycle
+    has committed it (commit_fade); until then the net caps bind it again."""
+    s, _, hold = weekend_of(now)
     saved = hx._load(Path(state) / "fade_legs.json")
-    if not (hold and saved.get("sunday") == str(s.date()) and saved.get("sized")):
-        return False
-    return not _fade_unfilled(saved.get("targets") or {}, held, can_enter, now)
+    return bool(hold and saved.get("sunday") == str(s.date()) and saved.get("sized") and not _fade_uncommitted(saved, now))
 
 
 def fix_fade(state: Path, now: pd.Timestamp, fade: Dict[str, float]) -> None:
-    """Writes the fade's entry size, after the net caps and the margin fit, as the size held to the exit."""
+    """Writes the fade's entry size, after the net caps and the margin fit, as the size held to the exit. A ramped entry is not yet committed."""
     p = Path(state) / "fade_legs.json"
     saved = hx._load(p)
     if saved.get("sunday") == str(weekend_of(now)[0].date()):
         saved["targets"] = {c: round(w, 5) for c, w in fade.items() if round(w, 5)}
         saved["sized"] = True
+        if "entry_scale" in saved:
+            saved["committed"] = False
+        hx._save(p, saved)
+
+
+def commit_fade(state: Path, now: pd.Timestamp) -> None:
+    """After a cycle that was approved and traded with this entry's size: the size is locked to the exit."""
+    p = Path(state) / "fade_legs.json"
+    saved = hx._load(p)
+    if saved.get("sunday") == str(weekend_of(now)[0].date()) and saved.get("committed") is False:
+        saved["committed"] = True
         hx._save(p, saved)
 
 
 def limit_fade(state: Path, now: pd.Timestamp, venue, equity: float, want: Dict[str, float]) -> Dict[str, float]:
-    """A limit pass's builder legs outside the added sleeves: this weekend's fixed fade where it is held, and any other builder position as it stands."""
+    """A limit pass's builder legs outside the added sleeves: this weekend's fixed fade where it is held, and any other builder position as it stands.
+    An uncommitted ramped entry gives no legs: a sleeve's position in one of its markets is that sleeve's, not the fade's."""
     s, _, hold = weekend_of(now)
     saved = hx._load(Path(state) / "fade_legs.json")
-    legs = saved.get("targets", {}) if hold and saved.get("sunday") == str(s.date()) else {}
+    legs = saved.get("targets", {}) if hold and saved.get("sunday") == str(s.date()) and not _fade_uncommitted(saved, now) else {}
     mids, out = venue.mids(), {}
     for c, q in venue.account()[1].items():
         if not c.startswith("xyz:"):
@@ -1522,7 +1554,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         except Exception as e:                              # unread: the schedule decides, as before
             extra_notes = extra_notes + [f"spot leg not checked: {type(e).__name__}"]
     try:
-        fade_fixed = limits_only or fade_sized(state, now, builder)     # builder: as fade_targets is given it, so both judge an unfilled entry alike
+        fade_fixed = limits_only or fade_sized(state, now)
     except Exception as e:                                  # its size record unreadable: nothing may resize the fade
         fade_fixed = True
         fault.append(f"weekend fade: {type(e).__name__}: {str(e)[:160]}")
@@ -1583,6 +1615,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             fault.append(f"weekend fade: {type(e).__name__}: {str(e)[:160]}")
         fade.update({c: 0.0 for c in hot})
     fit = {"fade": 1.0, "extra": 1.0, "carry": 1.0}
+    fade_entry = False                                     # this pass sized the fade's entry (fix_fade); committed only if the cycle trades it
     extra, net_k = dict(want), {}
     reentry_alpha = 1.0
     from . import oms_switches as sw
@@ -1613,6 +1646,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order, floors=carry_floor)
             if fade and not fade_fixed and not fault and not only_reduce_target:      # the entry size, held to the exit
                 fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
+                fade_entry = True
         balance = getattr(venue, "balance_real", None)      # the geared testnet copy: its real legs long and short in equal size
         if balance is not None and base is not None:
             targets = balance(targets, modes)
@@ -1657,6 +1691,11 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                    max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits, only_reduce=only if exit_only else None,
                    fault=(f"TARGETS NOT BUILT, held with reductions only ({','.join(only) or 'none due'}): " + "; ".join(fault))[:600] if fault else None)
     refresh_lock()
+    if fade_entry and rec.get("approved") and rec.get("status") == "traded" and not exit_only:     # a HALT, a flatten or a failed cycle commits nothing
+        try:
+            commit_fade(state, now)
+        except OSError as e:                                # not committed: the next pass in the window sizes it again under the caps
+            rec.setdefault("notes", []).append(f"weekend fade: entry not recorded as committed ({type(e).__name__})")
     rec["trigger"] = trigger or ("foreign-halt reduce" if only_reduce_target else ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else ("exit retry" if exit_due else ("new targets" if new_targets else "schedule"))))))
     if not limits_only:                                    # settled funding: after the limit check and the cycle, never in a limit pass
         settle_after(venue, now, rec)
