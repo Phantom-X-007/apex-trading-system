@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from apex.desk import execution as dx
 from apex.live import hl_core_exec as hx
 from apex.live import stack_exec as s
 
@@ -616,26 +617,45 @@ def test_d1c_past_the_window_an_uncommitted_entry_is_not_entered_on_a_sleeves_ma
     assert u.fade() == {} and abs(_xyz_net(u)) <= 1e-9 and "never committed" in " ".join(r.get("notes", []))
 
 
+def _o(coin, side=-1, reduce_only=False):
+    return {"coin": coin, "side": side, "reduce_only": reduce_only}
+
+
+OK = {"ok": True, "filled_qty": 2.0}
+
+
 @pytest.mark.parametrize("rec, want", [
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": -2.0}]}, True),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}, {"coin": "xyz:BBB"}],
-      "fills": [{"ok": True, "filled_qty": -2.0}, {"ok": False, "error": s.VENUE_SKIP + ": $3"}]}, True),     # one opened, one under the minimum
-    ({"approved": True, "status": "traded", "gate": {"error": "RuntimeError: x"}, "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": -2.0}]}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": False, "error": "venue refused: margin"}]}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}, {"coin": "xyz:BBB"}],
-      "fills": [{"ok": True, "filled_qty": -2.0}, {"ok": False, "error": "unconfirmed fill: reconcile before retry"}]}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": False, "error": s.NOT_OPENABLE}]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA")], "fills": [OK]}, True),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA"), _o("xyz:BBB")],
+      "fills": [OK, {"ok": False, "error": s.VENUE_SKIP + ": $3"}]}, True),                    # one opened, one under the minimum
+    ({"approved": True, "status": "traded", "gate": {"error": "RuntimeError: x"}, "orders": [_o("xyz:AAA")], "fills": [OK]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA")], "fills": [{"ok": False, "error": "venue refused: margin"}]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA"), _o("xyz:BBB")],
+      "fills": [OK, {"ok": False, "error": "unconfirmed fill: reconcile before retry"}]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA")], "fills": [{"ok": False, "error": s.NOT_OPENABLE}]}, False),
     ({"approved": True, "status": "traded", "orders": [], "fills": [], "skipped": {"xyz:AAA": s.NOT_OPENABLE}}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": None}]}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": 0.0}]}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": float("nan")}]}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "BTC"}], "fills": [{"ok": True, "filled_qty": 1.0}]}, False),
-    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA"}], "fills": []}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA")], "fills": [{"ok": True, "filled_qty": None}]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA")], "fills": [{"ok": True, "filled_qty": 0.0}]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA")], "fills": [{"ok": True, "filled_qty": float("nan")}]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("BTC")], "fills": [OK]}, False),
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA")], "fills": []}, False),
     ({"approved": False, "status": "held", "orders": [], "fills": []}, False),
-    ({"approved": True, "status": "flattened", "orders": [{"coin": "xyz:AAA"}], "fills": [{"ok": True, "filled_qty": 2.0}]}, False),
+    ({"approved": True, "status": "flattened", "orders": [_o("xyz:AAA")], "fills": [OK]}, False),
+    # the last review: a sleeve's trade in a fade market is not the fade's
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA", -1, True)], "fills": [OK]}, False),      # a sleeve long trimmed (reduce only)
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA", +1, False)], "fills": [OK]}, False),     # a sleeve long added against a short leg
+    ({"approved": True, "status": "traded", "orders": [_o("xyz:AAA", -1, True), _o("xyz:BBB", -1, False)],
+      "fills": [OK, {"ok": False, "error": dx.MARGIN_SKIP}]}, False),                                      # the close filled, the opening skipped
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA", "side": True, "reduce_only": False}], "fills": [OK]}, False),
+    ({"approved": True, "status": "traded", "orders": [{"coin": "xyz:AAA", "side": -1}], "fills": [OK]}, False),   # reduce_only not stated
 ])
 def test_d2_what_commits_an_entry(rec, want):
-    assert s.fade_entry_traded(rec, {"xyz:AAA", "xyz:BBB"}) is want
+    assert s.fade_entry_traded(rec, {"xyz:AAA": -0.3, "xyz:BBB": -0.2}) is want
+
+
+def test_d2_a_long_leg_commits_on_a_buy():
+    rec = {"approved": True, "status": "traded", "orders": [_o("xyz:AAA", +1, False)], "fills": [OK]}
+    assert s.fade_entry_traded(rec, {"xyz:AAA": 0.3}) and not s.fade_entry_traded(rec, {"xyz:AAA": float("nan")})
 
 
 def _gate_fault(monkeypatch):
@@ -667,6 +687,40 @@ def test_d2_an_entry_whose_cycle_opened_no_fade_leg_is_not_committed(tmp_path, m
     saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
     assert r["approved"] and r["status"] == "traded" and saved["committed"] is False
     assert not set(u.fade()) - {"xyz:AAA"}                                              # no fade leg opened (AAA is the sleeve's long)
+    _damaged_then_cleared(u, want, kw, tmp_path)
+
+
+def _soft_day_loss(m):
+    """The order gate past its soft day-loss line: reductions only, the openings blocked (no gate error)."""
+    from apex.live import order_gate
+    real = order_gate.OrderGate.check
+
+    def soft(self, orders, *a, **k):
+        allowed, blocked, g = real(self, orders, *a, **k)
+        return [o for o in allowed if o.reduce_only], {**blocked, **{o.coin: "day loss soft: reductions only" for o in allowed if not o.reduce_only}}, g
+    m.setattr(order_gate.OrderGate, "check", soft)
+
+
+def _margin_skip_openings(v):
+    real = v.submit
+    v.submit = lambda o: dx.Fill(o.coin, False, error=dx.MARGIN_SKIP + ": no margin") if o.coin.startswith("xyz:") and not o.reduce_only else real(o)
+
+
+@pytest.mark.parametrize("mode", ["not_openable", "day_loss_soft", "margin_skip"])
+def test_d4_a_sleeves_trim_in_a_fade_market_never_commits_the_entry(tmp_path, monkeypatch, mode):
+    """The last review: a sleeve long in xyz:AAA is trimmed (reduce only) while every fade opening is blocked. That fill is the sleeve's."""
+    u, want, kw = _step3_book(tmp_path, sleeve=0.5)                                       # held +0.10 after the net cap
+    want["xyz:AAA"] = 0.6                                                                 # at entry the sleeve and the fade net to a smaller long
+    with monkeypatch.context() as m:
+        if mode == "day_loss_soft":
+            _soft_day_loss(m)
+        else:
+            u.patch = _no_builder if mode == "not_openable" else _margin_skip_openings
+        r, _ = u.go(IN3, **kw)
+    pairs = [(o["coin"], o["reduce_only"], f["ok"]) for o, f in zip(r["orders"], r["fills"])]
+    assert ("xyz:AAA", True, True) in pairs and r["approved"] and r["status"] == "traded"           # the trim filled
+    assert not {c for c, ro, ok in pairs if ok and not ro and c.startswith("xyz:")}                 # no fade opening did
+    assert json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["committed"] is False
     _damaged_then_cleared(u, want, kw, tmp_path)
 
 

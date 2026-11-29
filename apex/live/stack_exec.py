@@ -612,18 +612,20 @@ def _fade_uncommitted(saved: Mapping[str, object], now: pd.Timestamp) -> bool:
     return fade_ramped(now) and (saved.get("committed") is False or ("entry_scale" in saved and saved.get("committed") is not True))
 
 
-def fade_entry_traded(rec: Mapping[str, object], legs: Iterable[str]) -> bool:
-    """Whether a cycle committed a fade entry: approved and "traded", no order-gate error, the orders and fills paired, no order in one of the
-    fade's markets refused or unconfirmed (a venue skip is not a refusal), and at least one of them filled with a quantity the venue
-    confirmed (finite, not zero). A HALT, an excluded market, a gate fault or fills that all failed or skipped commit nothing."""
-    legs = set(legs)
+def fade_entry_traded(rec: Mapping[str, object], legs: Mapping[str, float]) -> bool:
+    """Whether a cycle committed a fade entry (legs: its signed weights): approved and "traded", no order-gate error, the orders and fills
+    paired, no order in one of the fade's markets refused or unconfirmed (a venue skip is not a refusal), and at least one opening order
+    (reduce_only False) on a leg's own side filled with a quantity the venue confirmed (finite, not zero). A sleeve's close or opposite add in
+    a fade market proves nothing; a HALT, an excluded market, a gate fault or fills that all failed or skipped commit nothing."""
+    legs = {c: w for c, w in dict(legs).items() if _finite_emergency_value(w) and w}
     orders, fills = rec.get("orders") or [], rec.get("fills") or []
     if not legs or not rec.get("approved") or rec.get("status") != "traded" or (rec.get("gate") or {}).get("error") or len(orders) != len(fills):
         return False
     mine = [(o, f) for o, f in zip(orders, fills) if isinstance(o, Mapping) and isinstance(f, Mapping) and o.get("coin") in legs]
     if any(not f.get("ok") and not is_venue_skip(f) for _, f in mine):
         return False
-    return any(f.get("ok") and _finite_emergency_value(f.get("filled_qty")) and f["filled_qty"] != 0 for _, f in mine)
+    return any(f.get("ok") and o.get("reduce_only") is False and _finite_emergency_value(o.get("side")) and o["side"] * legs[o["coin"]] > 0
+               and _finite_emergency_value(f.get("filled_qty")) and f["filled_qty"] != 0 for o, f in mine)
 
 
 def fade_stress_scale(legs: Dict[str, float], move: float = FADE_STRESS_MOVE, loss: float = FADE_STRESS_LOSS) -> float:
@@ -1638,7 +1640,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             fault.append(f"weekend fade: {type(e).__name__}: {str(e)[:160]}")
         fade.update({c: 0.0 for c in hot})
     fit = {"fade": 1.0, "extra": 1.0, "carry": 1.0}
-    fade_entry: set = set()                                # the legs this pass sized for the fade's entry (fix_fade); committed only if the cycle opens one
+    fade_entry: Dict[str, float] = {}                      # the signed legs this pass sized for the fade's entry (fix_fade); committed only if the cycle opens one
     extra, net_k = dict(want), {}
     reentry_alpha = 1.0
     from . import oms_switches as sw
@@ -1669,7 +1671,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order, floors=carry_floor)
             if fade and not fade_fixed and not fault and not only_reduce_target:      # the entry size, held to the exit
                 fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
-                fade_entry = {c for c, w in fade.items() if round(w * fit["fade"], 5)}
+                fade_entry = {c: round(w * fit["fade"], 5) for c, w in fade.items() if round(w * fit["fade"], 5)}
         balance = getattr(venue, "balance_real", None)      # the geared testnet copy: its real legs long and short in equal size
         if balance is not None and base is not None:
             targets = balance(targets, modes)
