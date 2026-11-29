@@ -545,6 +545,23 @@ def test_gemini_5_a_tz_aware_or_unreadable_scorer_stamp_fails_closed():
         D.decide({}, DAY, {"lab_super_volume": strong}, {}, none(), none(), ran={"lab_super_volume": pd.Timestamp("2026-12-15", tz="UTC")})
 
 
+@pytest.mark.parametrize("bad", ["", "NaT", "nat", "NAT", [None], float("nan"), np.datetime64("NaT")])
+def test_gemini_5b_a_stamp_that_reads_as_no_time_is_stale_never_fresh(bad):
+    old = rec(120, 0.003, end=DAY - pd.Timedelta(days=10))                              # its last day 10 days ago
+    row = _lab(old, ran={"lab_super_volume": bad})
+    assert row["share"] == 0.0 and "cannot be read" in row["why"]                         # not admitted as if scored today
+    held = D.decide({"sleeves": {"lab_super_volume": {"share": 0.15}}}, DAY, {"lab_super_volume": old}, {}, none(), none(),
+                    admission_mode="tight", ran={"lab_super_volume": bad})["sleeves"]["lab_super_volume"]
+    assert held["share"] == pytest.approx(0.12) and held["why"].startswith("stale")       # glides down, never tilts up to 0.18
+
+
+def test_gemini_5c_scorer_rans_own_nat_still_falls_back_to_the_records_last_day():
+    stale = _lab(rec(120, 0.003, end=DAY - pd.Timedelta(days=10)), ran={"lab_super_volume": pd.NaT})
+    assert stale["share"] == 0.0 and stale["why"] == "waiting (tight bar): the scorer is stale"
+    assert _lab(rec(120, 0.003), ran={"lab_super_volume": pd.NaT})["share"] == D.ADMIT_SHARE         # last day yesterday: fresh
+    assert _lab(rec(120, 0.003), ran={"lab_super_volume": None})["share"] == D.ADMIT_SHARE           # None: unknown, not stale
+
+
 def test_gemini_6_an_exact_twenty_percent_drawdown_passes_the_bar_and_is_not_cut():
     r = pd.Series([0.17, 0.07, -0.20] + [0.006, 0.008] * 59, index=_days(121))
     assert D.stats(r)["dd"] > 0.2                                                          # float64 reads 20.000000000000007 %

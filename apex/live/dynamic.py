@@ -289,11 +289,15 @@ def _span(dates: pd.DatetimeIndex) -> int:
 
 def _scorer_age(last, rec: pd.Series, day: pd.Timestamp) -> Tuple[bool, bool, Optional[pd.Timestamp]]:
     """(stale, dated after the decision day, the stamp as naive UTC) for a tight sleeve's scorer stamp. A tz-aware stamp is read in UTC;
-    one that cannot be read at all is both stale and in the future, and no stamp (Gemini review of PR #306)."""
+    one that cannot be read at all, or reads as no time ("", "NaT", NaN, [None]), is both stale and in the future, and no stamp. Only
+    scorer_ran's own sentinel, pd.NaT itself, falls back to the record's last day, and None is unknown, as decide has them (Gemini
+    review of PR #306)."""
     try:
-        if last is not None and pd.isna(last):        # its scoring failed and only the record can say how old it is
+        if last is pd.NaT:                            # its scoring failed and only the record can say how old it is
             last = rec.index.max() if len(rec) else None
         t = None if last is None else pd.Timestamp(last)
+        if t is not None and pd.isna(t):
+            return True, True, None
         if t is not None and t.tzinfo is not None:
             t = t.tz_convert("UTC").tz_localize(None)
         return t is not None and day - t > pd.Timedelta(days=STALE_DAYS), t is not None and t >= day + pd.Timedelta(days=1), t
