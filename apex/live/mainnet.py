@@ -40,7 +40,7 @@ import os
 import secrets
 import shutil
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, DecimalException, Inexact, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -677,6 +677,56 @@ def _finite_dec(val, field: str, *, allow_empty: bool = False) -> Decimal:
     if d.copy_abs() > _VENUE_MAX:
         raise RuntimeError(f"out-of-range {field}: {val!r}")
     return d
+
+
+def hip3_effective_fee_bps(symbol: str, *, base_taker_bps: Decimal = Decimal("4.5"),
+                           base_maker_bps: Decimal = Decimal("1.5"), growth_mode_active: bool = False,
+                           is_maker: bool = False) -> Decimal:
+    """Apply the growth-mode discount to the caller's base fee schedule for an xyz market."""
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("invalid fee symbol")
+    taker = hx._to_finite_decimal(base_taker_bps)
+    maker = hx._to_finite_decimal(base_maker_bps)
+    if taker is None or maker is None or taker < 0 or maker < 0:
+        raise ValueError("base fees must be finite and nonnegative")
+    rate = maker if is_maker else taker
+    if growth_mode_active is True and symbol.startswith("xyz:") and symbol[4:].strip():
+        with localcontext(Context(prec=len(rate.as_tuple().digits) + 2)) as ctx:
+            ctx.traps[Inexact] = True
+            try:
+                return rate * Decimal("0.10")
+            except DecimalException as exc:
+                raise ValueError("growth-mode fee is outside the Decimal range") from exc
+    return rate
+
+
+def resolve_order_tif_with_alo_guard(requested_tif: str, *, is_reduce_only: bool = False,
+                                     halt_active: bool = False, flatten_active: bool = False, rtt_ms=None,
+                                     max_alo_rtt_ms: Decimal = Decimal("40"), measured_alo_edge_bps=None) -> dict:
+    """Resolve a passive quote request before submission. Reductions cross immediately."""
+    tif = {"alo": "Alo", "ioc": "Ioc", "gtc": "Gtc"}.get(requested_tif.lower()) if isinstance(requested_tif, str) else None
+    if tif is None:
+        raise ValueError("invalid order time in force")
+    urgent = tif == "Alo" and (is_reduce_only or halt_active or flatten_active)
+    reason = None
+    if urgent:
+        reason = "ALO_URGENT_EXIT"
+    elif tif == "Alo":
+        limit = hx._to_finite_decimal(max_alo_rtt_ms)
+        rtt = hx._to_finite_decimal(rtt_ms)
+        edge = hx._to_finite_decimal(measured_alo_edge_bps)
+        if limit is None or limit < 0 or (rtt_ms is not None and (rtt is None or rtt < 0)):
+            reason = "ALO_INVALID_RTT"
+        elif rtt is not None and rtt > limit:
+            reason = "ALO_RTT_TOO_HIGH"
+        elif measured_alo_edge_bps is not None and edge is None:
+            reason = "ALO_INVALID_TAPE_EDGE"
+        elif edge is not None and edge <= 0:
+            reason = "ALO_NEGATIVE_TAPE_EDGE"
+        elif rtt is None or edge is None:
+            reason = "ALO_MISSING_TELEMETRY"
+    return {"tif": "Ioc" if reason else tif, "allow_alo": tif == "Alo" and reason is None,
+            "fallback_reason": reason, "urgent_exit_alo_override": urgent}
 
 
 def _dec_to_float(d: Decimal, field: str) -> float:
