@@ -4599,3 +4599,84 @@ def build_founder_chassis_summary(
     summary_body["summary_sha256"] = full_hash
     summary_body["summary_sha256_16"] = full_hash[:16]
     return to_json_safe(summary_body)
+
+
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Price a demo chassis after five-sigma depeg and R1 financing buffers.
+
+    Rates are in bps, with the R1 quote annualized on a 365-day basis.
+    The terminal must report demo mode explicitly.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        account_mode = snapshot["account_mode"]
+        if type(account_mode) is not str or account_mode != "demo":
+            return {"allowed": False, "reason": "MT5_DEMO_REQUIRED"}
+        gross_edge = number("gross_edge_bp")
+        sigma = number("depeg_sigma_bp", 0)
+        annual_bp = number("r1_financing_annual_bp", 0)
+        hold_hours = integer("hold_hours", 1, 8760)
+        drift_veto = flag("drift_veto")
+        o4_veto = flag("o4_veto")
+        if drift_veto:
+            return {"allowed": False, "reason": "DRIFT_BLOCKED"}
+        if o4_veto:
+            return {"allowed": False, "reason": "O4_VETO"}
+        buffer_bp = 5 * sigma
+        financing_bp = annual_bp * hold_hours / 8760
+        net_edge = gross_edge - buffer_bp - financing_bp
+        return {
+            "allowed": net_edge > 0,
+            "reason": "PASS" if net_edge > 0 else "BELOW_BREAKEVEN",
+            "depeg_buffer_bp": buffer_bp,
+            "financing_bp": financing_bp,
+            "net_edge_bp": net_edge,
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -298,3 +299,103 @@ def pinned_share(rates: np.ndarray, interval_h: np.ndarray, tol: float = 0.05e-4
 
 def per_hour(rate: np.ndarray, interval_h: np.ndarray) -> np.ndarray:
     return np.asarray(rate, dtype=float) / np.asarray(interval_h, dtype=float)
+
+
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Price the next published H5/H6/H7 funding events for a maker hedge.
+
+    Use the next settlement clocks and per-print rates for each venue.
+    The overlay scores the first print on each leg. H7 additionally
+    requires cap and previous HL rate evidence. Return a Binance-aligned
+    ranking score in bps for matching trade directions.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        mechanism = snapshot["mechanism"]
+        if type(mechanism) is not str or mechanism not in ("H5", "H6", "H7"):
+            raise ValueError("mechanism")
+        post_only = flag("post_only")
+        o4_veto = flag("o4_veto")
+        hl_next = integer("hl_next_settlement_ms", 0)
+        bn_next = integer("binance_next_settlement_ms", 0)
+        end = now_ms + integer("hold_ms", 1)
+        hl_rate = number("hl_rate_bp")
+        bn_rate = number("binance_rate_bp")
+        cost = number("maker_round_trip_bp", 0)
+        side = integer("hl_side", -1, 1)
+        if side == 0:
+            raise ValueError("hl_side")
+        if o4_veto:
+            return {"allowed": False, "reason": "O4_VETO"}
+        if not post_only:
+            return {"allowed": False, "reason": "MAKER_ONLY"}
+        hl_settles = now_ms < hl_next <= end
+        bn_settles = now_ms < bn_next <= end
+        if min(hl_next, bn_next) <= now_ms or not (hl_settles or bn_settles):
+            return {"allowed": False, "reason": "SETTLEMENT_CLOCK"}
+        if mechanism == "H6" and hl_settles == bn_settles:
+            return {"allowed": False, "reason": "SETTLEMENT_CLOCK"}
+        if mechanism == "H7":
+            cap = number("hl_cap_bp", 0)
+            previous_rate = number("previous_hl_rate_bp")
+            if not hl_settles or not abs(hl_rate) < cap <= abs(previous_rate):
+                return {"allowed": False, "reason": "H7_CAP_RELEASE"}
+        rank = -side * bn_rate
+        funding = side * ((bn_rate if bn_settles else 0) - (hl_rate if hl_settles else 0))
+        net = funding - cost
+        return {
+            "allowed": net > 0,
+            "reason": "PASS" if net > 0 else "NONPOSITIVE_CARRY",
+            "binance_rank_score_bp": rank,
+            "funding_edge_bp": net,
+            "hl_settles": hl_settles,
+            "binance_settles": bn_settles,
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

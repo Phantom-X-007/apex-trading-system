@@ -35,7 +35,8 @@ Portfolio Construction:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from decimal import Decimal
+from typing import Mapping, Tuple
 
 import numpy as np
 import pandas as pd
@@ -227,3 +228,90 @@ def backtest(
         index=Pp.index,
     )
     return w, bt
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def _wave33_box_multiplier(stress_bp: Decimal) -> Decimal:
+    """R2 thresholds use the box spread over the Treasury bill rate."""
+    if stress_bp >= 130:
+        return Decimal("0.25")
+    if stress_bp >= 100:
+        return Decimal("0.50")
+    if stress_bp >= 60:
+        return Decimal("0.75")
+    return Decimal(1)
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Screen R1/R2 funding versus financing and model the H5/H6 window.
+
+    The carry leg must capture its published settlement. The separate
+    hedge clock may coincide (H5) or remain outside the hold (H6).
+    Fee-tier volume is rolling 14-day Hyperliquid USD volume.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    try:
+        financing = number("financing_annual_bp")
+        funding = number("funding_benefit_annual_bp")
+        stress = number("box_stress_bp")
+        spot = number("spot_volume_14d_usd", 0)
+        perp = number("perp_volume_14d_usd", 0)
+        carry_settle = integer("carry_settlement_ms", 0)
+        hedge_settle = integer("hedge_settlement_ms", 0)
+        end = now_ms + integer("hold_ms", 1)
+        captures_carry = now_ms < carry_settle <= end
+        hedge_aligned = carry_settle == hedge_settle or end < hedge_settle
+        if not captures_carry or not hedge_aligned:
+            return {"allowed": False, "reason": "SETTLEMENT_CLOCK"}
+        if stress >= 100:
+            return {"allowed": False, "reason": "R2_BOX_STRESS"}
+        spread = funding - financing
+        return {
+            "allowed": spread > 200, "reason": "PASS" if spread > 200 else "R1_R2_FINANCING_SPREAD",
+            "financing_spread_bp": spread, "fee_tier_volume_usd": perp + 2 * spot,
+            "hedge_settles": hedge_settle <= end, "size_multiplier": _wave33_box_multiplier(stress),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

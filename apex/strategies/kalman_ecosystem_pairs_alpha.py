@@ -3652,6 +3652,8 @@ def build_kalman_pairs_summary(
 
 
 __all__ = [
+    "WAVE33_INFRA_UPGRADED",
+    "apply_wave33_infra_overlay",
     "EXECUTION_MODE",
     "PAPER_SHADOW_ONLY",
     "LIVE_ORDER_CAPABLE",
@@ -3692,3 +3694,74 @@ __all__ = [
     "make_synthetic_kalman_pairs_dataset",
     "build_kalman_pairs_summary",
 ]
+
+
+WAVE33_INFRA_UPGRADED = True
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Size a Kalman residual trade from BOCPD and conformal diagnostics.
+
+    The snapshot supplies the break posterior and its limit, plus actual
+    and target conformal widths in bps. The Center Book supplies eligible
+    opposite quantity in the same instrument and units as signed desired_qty.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def flag(key):
+        value = snapshot[key]
+        if type(value) is not bool:
+            raise ValueError(key)
+        return value
+
+    try:
+        break_probability = number("break_probability", 0, 1)
+        break_limit = number("break_limit", 0, 1)
+        width = number("conformal_width_bp", 0)
+        target = number("target_width_bp", 0)
+        desired = number("desired_qty")
+        opposing = number("opposing_qty", 0)
+        o4_veto = flag("o4_veto")
+        if width == 0 or target == 0 or break_limit == 0:
+            raise ValueError("positive band widths and break limit required")
+        if o4_veto:
+            return {"allowed": False, "reason": "O4_VETO"}
+        if break_probability >= break_limit:
+            return {"allowed": False, "reason": "BOCPD_BREAK"}
+        multiplier = min(Decimal(1), target / width)
+        sized = desired * multiplier
+        cross = min(abs(sized), opposing)
+        return {
+            "allowed": True, "reason": "PASS", "size_multiplier": multiplier,
+            "cross_qty": cross, "external_qty": sized - cross.copy_sign(sized),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}

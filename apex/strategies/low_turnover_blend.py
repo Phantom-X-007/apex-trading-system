@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from decimal import Decimal
+from typing import Mapping, Dict, Tuple
 
 import numpy as np
 import pandas as pd
@@ -435,3 +436,95 @@ def backtest(
     w_final, diag = build_blended_weights(P, V, F, cfg)
     bt = backtest_weights(w_final, P, F, diag["large"], cost_mult=cfg.cost_mult)
     return w_final, bt, diag
+
+
+EXECUTION_MODE = "PAPER_SHADOW_ONLY"
+PAPER_SHADOW_ONLY = True
+LIVE_ORDER_CAPABLE = False
+WAVE33_INFRA_UPGRADED = True
+
+
+def _wave33_box_multiplier(stress_bp: Decimal) -> Decimal:
+    """R2 thresholds use the box spread over the Treasury bill rate."""
+    if stress_bp >= 130:
+        return Decimal("0.25")
+    if stress_bp >= 100:
+        return Decimal("0.50")
+    if stress_bp >= 60:
+        return Decimal("0.75")
+    return Decimal(1)
+
+
+def apply_wave33_infra_overlay(
+    telemetry: Mapping[str, object] | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 5_000,
+    reduce_only: bool = False,
+    action: str = "OPEN",
+) -> dict[str, object]:
+    """Apply a 4x ATR stop and causal BTC, R2 and BOCPD sizing before crossing.
+
+    ATR is in price units. BTC below MA200 caps exposure at half. The
+    tighter BTC/R2 cap is then reduced by the BOCPD break posterior.
+
+    Supply a point-in-time snapshot with an observed_at_ms UTC timestamp.
+    Numeric prices, rates and ratios are finite Decimal values.
+    """
+    if reduce_only is True or (type(action) is str and action in ("HALT", "FLATTEN")):
+        return {"allowed": True, "reason": "RISK_REDUCTION"}
+    if reduce_only is not False or type(action) is not str or action not in ("OPEN", "ADD", "REBALANCE"):
+        return {"allowed": False, "reason": "INVALID_INTENT"}
+    snapshot = telemetry
+    observed = snapshot.get("observed_at_ms") if isinstance(snapshot, Mapping) else None
+    if (
+        type(observed) is not int or type(now_ms) is not int or type(max_age_ms) is not int
+        or observed < 0 or not 0 <= now_ms - observed <= max_age_ms
+    ):
+        return {"allowed": False, "reason": "STALE_TELEMETRY"}
+
+    def number(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("finite Decimal required")
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    def integer(key, minimum=None, maximum=None):
+        value = snapshot[key]
+        if type(value) is not int:
+            raise ValueError(key)
+        if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+            raise ValueError(key)
+        return value
+
+    try:
+        entry = number("entry_px", 0)
+        mark = number("mark_px", 0)
+        atr = number("atr", 0)
+        side = integer("side", -1, 1)
+        btc = number("btc_px", 0)
+        ma = number("btc_ma200", 0)
+        box_stress = number("box_stress_bp")
+        shock = number("break_probability", 0, 1)
+        desired = number("desired_qty")
+        opposing = number("opposing_qty", 0)
+        if min(entry, mark, atr, btc, ma) <= 0 or side == 0:
+            raise ValueError("prices, ATR and direction")
+        stop = entry - side * 4 * atr
+        if side * (mark - stop) <= 0:
+            return {"allowed": False, "reason": "ATR_STOP", "stop_px": stop}
+        if shock == 1:
+            return {"allowed": False, "reason": "BOCPD_SHOCK"}
+        trend_cap = Decimal("0.5" if btc < ma else "1")
+        multiplier = min(trend_cap, _wave33_box_multiplier(box_stress)) * (1 - shock)
+        sized = desired * multiplier
+        cross = min(abs(sized), opposing)
+        return {
+            "allowed": True, "reason": "PASS", "stop_px": stop,
+            "size_multiplier": multiplier, "cross_qty": cross,
+            "external_qty": sized - cross.copy_sign(sized),
+        }
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return {"allowed": False, "reason": "INVALID_TELEMETRY"}
