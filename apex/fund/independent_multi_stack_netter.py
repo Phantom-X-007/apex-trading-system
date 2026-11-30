@@ -1236,3 +1236,749 @@ def load_from_disk_summary(root: Path) -> Dict[str, Any]:
             except (OSError, ValueError):
                 pass
     return build_independent_multi_stack_payload(summary_data=sum_d, forward_data=fwd_d, live=False)
+
+
+# ======================================================================================================
+# WAVE 33-H (Pure Lane A) - native Wave 28-32 interoperability overlay for `independent_multi_stack_netter`.
+#
+# Everything above this banner is unchanged legacy code. The overlay below is opt-in, additive and
+# strictly PAPER_SHADOW_ONLY: it only reads caller-supplied snapshots and returns a sealed plain-dict
+# decision record. It never imports `apex.live.*`, never sends or signs an order, never touches a
+# ledger, and never mutates its inputs.
+#
+# Shared contract (identical across the ten Wave 33-H fund modules):
+#   * exact `decimal.Decimal` (50-digit private context) for money, size, price and weights;
+#   * unsafe inputs (bool, None, NaN, Inf, stale or future timestamps, malformed ids) raise
+#     `Wave33FundOverlayError` (fail closed, never defaulted);
+#   * policy vetoes never raise: they are returned in `vetoes` and the affected item is withheld.
+#       - Drift (venue, program or protocol) is a legal ban, absolute, applies even to reduce-only;
+#       - Kamino explicit `0 bp` flash fee without a decoded on-chain reserve is refused;
+#       - MT5 is demo-only: any non-DEMO or missing account mode is refused;
+#       - O4 global self-defence freeze / vetoed tokens block OPENINGS only (stale or malformed alert
+#         fails closed to a freeze of openings);
+#   * `reduce_only`, `HALT`, `FLATTEN`, `STOP_EXIT` and `RISK_REDUCTION` are unconditionally immune to
+#     every throttle, crowding gate, entropy gate, O4 freeze and regime cut (they are never delayed,
+#     shrunk or blocked by this overlay);
+#   * output is strict RFC-8259 JSON (`allow_nan=False`) sealed with `overlay_sha256`.
+# ======================================================================================================
+import hashlib as _w33_hashlib
+import json as _w33_json
+import math as _w33_math
+from decimal import Context as _W33Context
+from decimal import Decimal as _W33D
+from decimal import InvalidOperation as _W33InvalidOperation
+from decimal import ROUND_HALF_EVEN as _W33_RHE
+from decimal import localcontext as _w33_localcontext
+from typing import Any as _W33Any
+from typing import Mapping as _W33Mapping
+from typing import Optional as _W33Optional
+from typing import Sequence as _W33Sequence
+
+WAVE33_FUND_UPGRADED: bool = True
+WAVE33_OVERLAY_MODULE: str = "independent_multi_stack_netter"
+WAVE33_OVERLAY_SCHEMA: str = "apex.wave33h.independent_multi_stack_netter.v1"
+WAVE33_OVERLAY_EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
+
+_W33_CTX = _W33Context(prec=50, rounding=_W33_RHE)
+_W33_ZERO = _W33D("0")
+_W33_ONE = _W33D("1")
+_W33_TWO = _W33D("2")
+_W33_Q2 = _W33D("0.01")
+_W33_Q6 = _W33D("0.000001")
+_W33_Q8 = _W33D("0.00000001")
+_W33_MAX_ABS = _W33D("1e18")
+_W33_MAX_EPOCH_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
+_W33_DEFAULT_MAX_AGE_MS = 300_000
+_W33_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_W33_IDENT_REST = _W33_ALNUM | frozenset("_.:/-")
+_W33_HEX = frozenset("0123456789abcdef")
+
+# Hard policy tables (parity with `apex.composable_pod_stack_runtime` / `apex.cross_exchange_edge_loophole_matrix`).
+_W33_DRIFT_PROGRAM_ID = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH"
+_W33_DRIFT_TOKENS = frozenset({"drift", "driftv2", "driftprotocol", "driftperps"})
+_W33_KAMINO_TOKENS = frozenset({"kamino", "klend"})
+_W33_KAMINO_MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+_W33_MT5_TOKENS = frozenset({"mt5", "metatrader", "icmarkets", "icmarketsmt5", "metaquotes"})
+_W33_REDUCTION_OVERRIDES = frozenset({"HALT", "FLATTEN", "STOP_EXIT", "RISK_REDUCTION", "REDUCE_ONLY"})
+_W33_O4_MAX_ALERT_AGE_MS = 30_000
+_W33_O4_MAX_FUTURE_SKEW_MS = 60_000
+
+
+class Wave33FundOverlayError(ValueError):
+    """Fail-closed rejection of unsafe overlay input (bool / None / NaN / Inf / stale / malformed)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+def _w33_fail(code: str, message: str):
+    raise Wave33FundOverlayError(code, message)
+
+
+def _w33_dec(value: _W33Any, name: str, *, lo: _W33Any = None, hi: _W33Any = None) -> _W33D:
+    """Strict finite Decimal parse. Rejects bool, None, NaN, Inf, garbage, absurd magnitudes."""
+    if isinstance(value, bool) or value is None:
+        _w33_fail("NUMERIC_BOOL_OR_NONE", f"{name} must be a finite number, got {type(value).__name__}")
+    if isinstance(value, _W33D):
+        num = value
+    elif isinstance(value, int):
+        num = _W33D(int(value))
+    elif isinstance(value, float):
+        f = float(value)
+        if not _w33_math.isfinite(f):
+            _w33_fail("NUMERIC_NON_FINITE", f"{name} must be finite, got {f!r}")
+        num = _W33D(repr(f))
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw or len(raw) > 80:
+            _w33_fail("NUMERIC_MALFORMED", f"{name} must be a non-empty numeric string (<= 80 chars)")
+        try:
+            num = _W33D(raw)
+        except _W33InvalidOperation:
+            _w33_fail("NUMERIC_MALFORMED", f"{name} is not a valid decimal: {value!r}")
+    else:
+        _w33_fail("NUMERIC_TYPE", f"{name} has unsupported numeric type {type(value).__name__}")
+    if not num.is_finite():
+        _w33_fail("NUMERIC_NON_FINITE", f"{name} must be finite (NaN/Inf rejected)")
+    if abs(num) > _W33_MAX_ABS:
+        _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name} magnitude exceeds 1e18")
+    if lo is not None and num < _W33D(str(lo)):
+        _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name} must be >= {lo} (got {num})")
+    if hi is not None and num > _W33D(str(hi)):
+        _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name} must be <= {hi} (got {num})")
+    return _W33_ZERO if num == 0 else num
+
+
+def _w33_int(value: _W33Any, name: str, *, lo: int, hi: int) -> int:
+    if type(value) is not int:
+        _w33_fail("INTEGER_TYPE", f"{name} must be an int, got {type(value).__name__}")
+    if value < lo or value > hi:
+        _w33_fail("INTEGER_OUT_OF_RANGE", f"{name} must be within [{lo}, {hi}], got {value}")
+    return value
+
+
+def _w33_bool(value: _W33Any, name: str) -> bool:
+    if type(value) is not bool:
+        _w33_fail("BOOL_REQUIRED", f"{name} must be a real bool, got {type(value).__name__}")
+    return value
+
+
+def _w33_is_ident(value: _W33Any) -> bool:
+    """`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,95}$` without `re` (some legacy modules whitelist their imports)."""
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 96
+        and value[0] in _W33_ALNUM
+        and all(ch in _W33_IDENT_REST for ch in value)
+    )
+
+
+def _w33_is_hex64(value: _W33Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _W33_HEX for ch in value)
+
+
+def _w33_ident(value: _W33Any, name: str) -> str:
+    if not _w33_is_ident(value):
+        _w33_fail("IDENTIFIER_MALFORMED", f"{name} must be 1-96 chars of [A-Za-z0-9_.:/-] starting alphanumeric, got {value!r}")
+    return value
+
+
+def _w33_mapping(value: _W33Any, name: str) -> _W33Mapping:
+    if not isinstance(value, _W33Mapping):
+        _w33_fail("MAPPING_REQUIRED", f"{name} must be a Mapping, got {type(value).__name__}")
+    return value
+
+
+def _w33_clock(now_ms: _W33Any, max_age_ms: _W33Any) -> tuple:
+    return (
+        _w33_int(now_ms, "now_ms", lo=1, hi=_W33_MAX_EPOCH_MS),
+        _w33_int(max_age_ms, "max_age_ms", lo=1, hi=86_400_000),
+    )
+
+
+def _w33_ts(value: _W33Any, name: str, *, now_ms: int, max_age_ms: int) -> int:
+    """Timestamp must be an int epoch-ms, not in the future, not older than ``max_age_ms``."""
+    ts = _w33_int(value, name, lo=0, hi=_W33_MAX_EPOCH_MS)
+    if ts > now_ms:
+        _w33_fail("FUTURE_TIMESTAMP", f"{name}={ts} is after now_ms={now_ms}")
+    if now_ms - ts > max_age_ms:
+        _w33_fail("STALE_TELEMETRY", f"{name} age {now_ms - ts}ms exceeds {max_age_ms}ms")
+    return ts
+
+
+def _w33_q(value: _W33D, quant: _W33D = _W33_Q6) -> _W33D:
+    with _w33_localcontext(_W33_CTX):
+        return value.quantize(quant, rounding=_W33_RHE)
+
+
+def _w33_s(value: _W33D, quant: _W33Optional[_W33D] = None) -> str:
+    """Plain (non-scientific) string of a Decimal, optionally quantized; never emits '-0'."""
+    d = value if quant is None else _w33_q(value, quant)
+    text = format(d, "f")
+    if text.startswith("-") and d == 0:
+        text = text[1:]
+    return text
+
+
+def _w33_tokens(text: str) -> frozenset:
+    out: list = []
+    cur: list = []
+    for ch in text.lower():
+        if ch in "abcdefghijklmnopqrstuvwxyz0123456789":
+            cur.append(ch)
+        elif cur:
+            out.append("".join(cur))
+            cur = []
+    if cur:
+        out.append("".join(cur))
+    return frozenset(out)
+
+
+def _w33_is_drift(text: str) -> bool:
+    low = text.lower()
+    return _W33_DRIFT_PROGRAM_ID.lower() in low or bool(_w33_tokens(text) & _W33_DRIFT_TOKENS)
+
+
+def _w33_is_kamino(text: str) -> bool:
+    low = text.lower()
+    return _W33_KAMINO_MARKET.lower() in low or bool(_w33_tokens(text) & _W33_KAMINO_TOKENS)
+
+
+def _w33_is_mt5(text: str) -> bool:
+    return bool(_w33_tokens(text) & _W33_MT5_TOKENS)
+
+
+def _w33_hard_veto_codes(
+    identifiers: _W33Sequence,
+    *,
+    flash_provider: _W33Optional[str] = None,
+    flash_fee_bps: _W33Any = None,
+    kamino_reserve_decoded: _W33Any = False,
+    account_mode: _W33Any = None,
+) -> list:
+    """Drift / Kamino-0bp / MT5-live hard vetoes for one item. Pure, never raises on policy hits."""
+    codes: list = []
+    texts = [t for t in identifiers if isinstance(t, str) and t]
+    if flash_provider is not None:
+        texts.append(_w33_ident(flash_provider, "flash_provider"))
+    if any(_w33_is_drift(t) for t in texts):
+        codes.append("DRIFT_HARD_BLOCKED")
+    fee = _w33_dec(flash_fee_bps, "flash_fee_bps", lo=0) if flash_fee_bps is not None else None
+    decoded = _w33_bool(kamino_reserve_decoded, "kamino_reserve_decoded")
+    if flash_provider is not None and _w33_is_kamino(flash_provider) and fee is not None and fee == 0 and not decoded:
+        codes.append("KAMINO_ZERO_FLASH_FEE_UNVERIFIED")
+    if any(_w33_is_mt5(t) for t in texts):
+        mode = account_mode.strip().upper() if isinstance(account_mode, str) else ""
+        if mode != "DEMO":
+            codes.append("MT5_LIVE_FORBIDDEN")
+    return codes
+
+
+# Drift and MT5-live are compliance bans (there is nothing to "reduce" on a banned venue), so they apply
+# to risk reductions too. Kamino-0bp, O4, pause, crowding and entropy gates block OPENINGS only.
+_W33_ABSOLUTE_VETO_CODES = frozenset({"DRIFT_HARD_BLOCKED", "MT5_LIVE_FORBIDDEN"})
+
+
+def _w33_applicable_codes(codes: _W33Sequence, *, is_reduction: bool) -> list:
+    return [c for c in codes if (not is_reduction) or c in _W33_ABSOLUTE_VETO_CODES]
+
+
+def _w33_is_reduction(reduce_only: _W33Any, urgency_override: _W33Any, name: str) -> bool:
+    """True iff the item is a risk reduction (reduce_only flag or HALT/FLATTEN/STOP_EXIT override)."""
+    ro = _w33_bool(reduce_only, f"{name}.reduce_only")
+    if urgency_override is None:
+        return ro
+    if not isinstance(urgency_override, str) or urgency_override.strip().upper() not in _W33_REDUCTION_OVERRIDES:
+        _w33_fail("URGENCY_OVERRIDE_UNKNOWN", f"{name}.urgency_override {urgency_override!r} is not a reduction override")
+    return True
+
+
+def _w33_o4_gate(o4_alert: _W33Any, now_ms: int) -> dict:
+    """Parse an optional O4 self-defence alert. Absent = no O4; stale/malformed = fail-closed freeze of openings."""
+    if o4_alert is None:
+        return {"status": "ABSENT", "freeze_openings": False, "vetoed_tokens": frozenset()}
+    try:
+        if not isinstance(o4_alert, _W33Mapping):
+            raise ValueError("alert must be a mapping")
+        stamp = o4_alert.get("now_ms")
+        if type(stamp) is not int or stamp <= 0:
+            raise ValueError("invalid alert timestamp")
+        skew = now_ms - stamp
+        if not -_W33_O4_MAX_FUTURE_SKEW_MS <= skew <= _W33_O4_MAX_ALERT_AGE_MS:
+            raise ValueError("stale or future alert")
+        frozen = o4_alert.get("o4_global_freeze", False)
+        if type(frozen) is not bool:
+            raise ValueError("o4_global_freeze must be a bool")
+        tokens = o4_alert.get("o4_vetoed_tokens", [])
+        if not isinstance(tokens, (list, tuple)) or any(
+            not isinstance(t, str) or not t or t != t.strip() for t in tokens
+        ):
+            raise ValueError("invalid o4_vetoed_tokens")
+        defence = o4_alert.get("self_defence")
+        if defence is not None:
+            if not isinstance(defence, _W33Mapping):
+                raise ValueError("self_defence must be a mapping")
+            verdict = defence.get("verdict")
+            if verdict not in ("APEX_SELF_DEFENCE_NO_HOLD", "CLEAR"):
+                raise ValueError("unrecognised O4 verdict")
+            frozen = frozen or verdict == "APEX_SELF_DEFENCE_NO_HOLD"
+        vetoed = frozenset(t.upper() for t in tokens)
+    except (ValueError, TypeError, AttributeError):
+        return {"status": "INVALID_FAIL_CLOSED", "freeze_openings": True, "vetoed_tokens": frozenset()}
+    return {
+        "status": "ACTIVE" if (frozen or vetoed) else "CLEAR",
+        "freeze_openings": frozen,
+        "vetoed_tokens": vetoed,
+    }
+
+
+def _w33_o4_blocks(gate: dict, tokens: _W33Sequence, *, is_reduction: bool) -> bool:
+    """O4 blocks OPENINGS only; risk reductions are unconditionally immune."""
+    if is_reduction:
+        return False
+    if gate["freeze_openings"]:
+        return True
+    return any(isinstance(t, str) and t.upper() in gate["vetoed_tokens"] for t in tokens)
+
+
+def _w33_veto(code: str, subject: str) -> dict:
+    return {"code": code, "subject": subject}
+
+
+def _w33_seal(payload: dict) -> dict:
+    body = dict(payload)
+    body.pop("overlay_sha256", None)
+    raw = _w33_json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    body["overlay_sha256"] = _w33_hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return body
+
+
+def verify_wave33_overlay_seal(overlay: _W33Any) -> bool:
+    """True iff ``overlay`` is a sealed Wave 33-H overlay record whose ``overlay_sha256`` matches its body."""
+    if not isinstance(overlay, _W33Mapping):
+        return False
+    digest = overlay.get("overlay_sha256")
+    if not _w33_is_hex64(digest):
+        return False
+    body = {k: v for k, v in overlay.items() if k != "overlay_sha256"}
+    try:
+        raw = _w33_json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return _w33_hashlib.sha256(raw.encode("utf-8")).hexdigest() == digest
+
+
+def _w33_envelope(*, now_ms: int, vetoes: list, accepted: int, total: int, body: dict) -> dict:
+    """Standard sealed envelope. status: OK (nothing withheld) / PARTIAL / VETOED (nothing accepted)."""
+    if total > 0 and accepted == 0:
+        status = "VETOED"
+    elif vetoes:
+        status = "PARTIAL" if accepted > 0 else "VETOED"
+    else:
+        status = "OK"
+    out = {
+        "schema": WAVE33_OVERLAY_SCHEMA,
+        "module": WAVE33_OVERLAY_MODULE,
+        "wave33_fund_upgraded": True,
+        "execution_mode": WAVE33_OVERLAY_EXECUTION_MODE,
+        "live_order_capable": False,
+        "as_of_ms": now_ms,
+        "status": status,
+        "vetoes": sorted(vetoes, key=lambda v: (v["code"], v["subject"])),
+    }
+    out.update(body)
+    return _w33_seal(out)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Module 3: Independent Multi-Stack Netter - Center Book Hamilton exact-Decimal crossing conservation and
+# Netting Fragility effective-rank crowding check (Wave 31-B), implemented natively in pure stdlib
+# (this module's AST whitelist forbids importing the engine; the Wave 33-H test suite asserts bit-for-bit
+# parity of the fills, residuals, effective rank and alert level with `apex.center_book_netter_engine`).
+# ---------------------------------------------------------------------------------------------------
+WAVE33_QTY_UNIT = _W33D("0.00000001")
+WAVE33_MIN_FRAC_EXP = -36
+WAVE33_FRAGILITY_THRESHOLDS: dict = {
+    "elevated_norm_erank": _W33D("0.70"),
+    "alert_norm_erank": _W33D("0.45"),
+    "alert_raw_erank": _W33D("1.50"),
+    "elevated_top_share": _W33D("0.50"),
+    "alert_top_share": _W33D("0.70"),
+    "elevated_g2n": _W33D("3.0"),
+    "alert_g2n": _W33D("4.0"),
+    "alert_g2n_with_erank_below": _W33D("0.65"),
+}
+WAVE33_CROWDING_SIZE_MULTIPLIERS: dict = {
+    "GREEN": _W33_ONE,
+    "ELEVATED_CROWDING": _W33D("0.50"),
+    "NETTING_FRAGILITY_ALERT": _W33_ZERO,
+}
+
+
+def _w33_norm_asset(asset: str) -> str:
+    if ":" in asset:
+        prefix, rest = asset.split(":", 1)
+        return f"{prefix.lower()}:{rest.upper()}"
+    return asset.upper()
+
+
+def _w33_finest_unit(quantities: list, default_unit: _W33D = WAVE33_QTY_UNIT) -> _W33D:
+    min_exp = default_unit.normalize().as_tuple().exponent
+    for q in quantities:
+        if q == 0:
+            continue
+        exp = q.normalize().as_tuple().exponent
+        if isinstance(exp, int) and exp < min_exp:
+            min_exp = exp
+    return _W33D((0, (1,), max(min_exp, WAVE33_MIN_FRAC_EXP)))
+
+
+def _w33_hamilton(entries: list, target: _W33D, unit: _W33D) -> dict:
+    """Exact largest-remainder allocation of ``target`` over ``entries`` = [(idx, pod_id, is_reduction, qty)].
+
+    Tier 0 (risk reductions) is filled first; inside a partially filled tier the allocation is the integer
+    Hamilton method on ``unit`` ticks so ``sum(alloc) == target`` with zero drift and ``alloc[i] <= qty[i]``.
+    """
+    alloc = {e[0]: _W33_ZERO for e in entries}
+    if target <= 0 or not entries:
+        return alloc
+    if target >= sum((e[3] for e in entries), _W33_ZERO):
+        return {e[0]: e[3] for e in entries}
+    rem = target
+    for tier in ([e for e in entries if e[2]], [e for e in entries if not e[2]]):
+        if rem <= 0 or not tier:
+            continue
+        tier_total = sum((e[3] for e in tier), _W33_ZERO)
+        if rem >= tier_total:
+            for e in tier:
+                alloc[e[0]] = e[3]
+            rem -= tier_total
+            continue
+        with _w33_localcontext(_W33_CTX):
+            caps = [int((e[3] / unit).to_integral_exact()) for e in tier]
+            total = sum(caps)
+            int_target = int((rem / unit).to_integral_exact())
+        floors: list = []
+        remainders: list = []
+        for pos, (e, cap) in enumerate(zip(tier, caps)):
+            numer = int_target * cap
+            floors.append(numer // total)
+            remainders.append((-(numer % total), e[1], e[0], pos))
+        leftover = int_target - sum(floors)
+        remainders.sort()
+        for _, _, _, pos in remainders:
+            if leftover <= 0:
+                break
+            if floors[pos] < caps[pos]:
+                floors[pos] += 1
+                leftover -= 1
+        for pos, e in enumerate(tier):
+            alloc[e[0]] = _W33D(floors[pos]) * unit
+        rem = _W33_ZERO
+    return alloc
+
+
+def _w33_jacobi_eigenvalues(matrix: list) -> list:
+    """Eigenvalues (descending) of a symmetric matrix by exact-Decimal cyclic Jacobi rotations."""
+    n = len(matrix)
+    a = [[matrix[i][j] for j in range(n)] for i in range(n)]
+    if n == 1:
+        return [a[0][0]]
+    with _w33_localcontext(_W33_CTX):
+        tol = _W33D("1e-22")
+        for _ in range(max(1, 80 * n * (n - 1) // 2)):
+            p, q, big = 0, 1, abs(a[0][1])
+            for i in range(n):
+                for j in range(i + 1, n):
+                    if abs(a[i][j]) > big:
+                        p, q, big = i, j, abs(a[i][j])
+            if big <= tol:
+                break
+            apq, app, aqq = a[p][q], a[p][p], a[q][q]
+            tau = (aqq - app) / (_W33_TWO * apq)
+            t = _W33_ONE / (tau + (_W33_ONE + tau * tau).sqrt()) if tau >= 0 else -_W33_ONE / (-tau + (_W33_ONE + tau * tau).sqrt())
+            c = _W33_ONE / (_W33_ONE + t * t).sqrt()
+            s = t * c
+            a[p][p], a[q][q], a[p][q], a[q][p] = app - t * apq, aqq + t * apq, _W33_ZERO, _W33_ZERO
+            for r in range(n):
+                if r != p and r != q:
+                    arp, arq = a[r][p], a[r][q]
+                    a[r][p] = a[p][r] = c * arp - s * arq
+                    a[r][q] = a[q][r] = s * arp + c * arq
+        return sorted((a[i][i] for i in range(n)), reverse=True)
+
+
+def wave33_netting_fragility(pod_exposures: _W33Mapping) -> dict:
+    """Shannon effective-rank crowding check on signed USD pod exposures (Roy & Vetterli 2007).
+
+    `pod_exposures[pod][asset]` -> signed USD. Unit-normalised exposure rows give a cosine Gram matrix; its
+    eigen-spectrum's entropy is the effective rank. Alert logic mirrors the Center Book Netting Fragility
+    Monitor: GREEN / ELEVATED_CROWDING / NETTING_FRAGILITY_ALERT.
+    """
+    th = WAVE33_FRAGILITY_THRESHOLDS
+    pods: list = []
+    assets: set = set()
+    asset_gross: dict = {}
+    asset_net: dict = {}
+    for pod_id in sorted(_w33_mapping(pod_exposures, "pod_exposures")):
+        _w33_ident(pod_id, "pod_id")
+        row: dict = {}
+        for asset, raw in _w33_mapping(pod_exposures[pod_id], f"pod_exposures[{pod_id}]").items():
+            a = _w33_norm_asset(_w33_ident(asset, "asset"))
+            val = _w33_dec(raw, f"pod_exposures[{pod_id}][{asset}]")
+            if val != 0:
+                row[a] = row.get(a, _W33_ZERO) + val
+        for a, val in row.items():
+            assets.add(a)
+            asset_gross[a] = asset_gross.get(a, _W33_ZERO) + abs(val)
+            asset_net[a] = asset_net.get(a, _W33_ZERO) + val
+        if row:
+            pods.append(row)
+    with _w33_localcontext(_W33_CTX):
+        gross = sum(asset_gross.values(), _W33_ZERO)
+        net = sum((abs(v) for v in asset_net.values()), _W33_ZERO)
+        g2n = None if (net == 0 and gross > 0) else (_W33_ONE if gross == 0 else gross / net)
+        ordered = sorted(assets)
+        if len(pods) < 2 or not ordered:
+            eff_rank, max_rank, norm_rank, top_share, eigs = _W33_ONE, 1, _W33_ONE, _W33_ONE, []
+        else:
+            unit_rows = []
+            for row in pods:
+                vec = [row.get(a, _W33_ZERO) for a in ordered]
+                norm = sum((x * x for x in vec), _W33_ZERO).sqrt()
+                unit_rows.append([x / norm for x in vec])
+            gram = [[sum((ui[k] * uj[k] for k in range(len(ordered))), _W33_ZERO) for uj in unit_rows] for ui in unit_rows]
+            raw_eigs = _w33_jacobi_eigenvalues(gram)
+            eigs = [_W33_ZERO if lam <= _W33D("1e-12") else lam for lam in raw_eigs]
+            total = sum(eigs, _W33_ZERO)
+            entropy = _W33_ZERO
+            for lam in eigs:
+                if lam > 0:
+                    pr = lam / total
+                    entropy -= pr * pr.ln()
+            max_rank = min(len(pods), len(ordered))
+            eff_rank = min(entropy.exp() if entropy > 0 else _W33_ONE, _W33D(max_rank))
+            norm_rank = eff_rank / _W33D(max_rank)
+            top_share = eigs[0] / total
+        reasons: list = []
+        level = "GREEN"
+        if max_rank >= 2:
+            high_g2n_alert = (g2n is None and gross > 0) or (g2n is not None and g2n >= th["alert_g2n"])
+            if norm_rank <= th["alert_norm_erank"]:
+                level = "NETTING_FRAGILITY_ALERT"
+                reasons.append("EFFECTIVE_RANK_COLLAPSE")
+            if max_rank >= 3 and eff_rank <= th["alert_raw_erank"]:
+                level = "NETTING_FRAGILITY_ALERT"
+                reasons.append("SINGLE_FACTOR_CONVERGENCE")
+            if top_share >= th["alert_top_share"]:
+                level = "NETTING_FRAGILITY_ALERT"
+                reasons.append("DOMINANT_HIDDEN_FACTOR")
+            if high_g2n_alert and (norm_rank <= th["alert_g2n_with_erank_below"] or top_share >= th["elevated_top_share"]):
+                level = "NETTING_FRAGILITY_ALERT"
+                reasons.append("NETTING_FRAGILITY_LEVERAGE")
+            if level == "GREEN":
+                if norm_rank <= th["elevated_norm_erank"]:
+                    level = "ELEVATED_CROWDING"
+                    reasons.append("ELEVATED_RANK_COMPRESSION")
+                if top_share >= th["elevated_top_share"]:
+                    level = "ELEVATED_CROWDING"
+                    reasons.append("ELEVATED_TOP_FACTOR_SHARE")
+                if (g2n is None and gross > 0) or (g2n is not None and g2n >= th["elevated_g2n"]):
+                    level = "ELEVATED_CROWDING"
+                    reasons.append("HIGH_GROSS_TO_NET_RATIO")
+        if not reasons:
+            reasons.append("ORTHOGONAL_MULTI_POD_HEALTHY")
+    return {
+        "alert_level": level,
+        "alert_reasons": reasons,
+        "active_pods_count": len(pods),
+        "effective_rank": eff_rank,
+        "max_possible_rank": max_rank,
+        "normalized_effective_rank": norm_rank,
+        "top_factor_variance_share": top_share,
+        "gross_to_net_ratio": g2n,
+        "eigenvalues": eigs,
+    }
+
+
+def _w33_signed_reduction(current: _W33D, delta: _W33D) -> bool:
+    if current == 0 or delta == 0:
+        return False
+    after = current + delta
+    same_or_zero_sign = after == 0 or ((after > 0) == (current > 0))
+    return same_or_zero_sign and abs(after) < abs(current)
+
+
+def apply_wave33_fund_overlay(
+    *,
+    stack_desires: _W33Sequence,
+    now_ms: int,
+    max_age_ms: int = _W33_DEFAULT_MAX_AGE_MS,
+    pod_exposures: _W33Optional[_W33Mapping] = None,
+    o4_alert: _W33Optional[_W33Mapping] = None,
+) -> dict:
+    """Opt-in Wave 33-H overlay: exact Center Book crossing across independent stacks + crowding check.
+
+    1. Opposing stack flow (per venue/asset) is crossed internally at tick-exact Hamilton (largest-remainder)
+       allocation, risk reductions first; the overlay proves `sum(internal buys) == sum(internal sells)` and
+       `sum(signed residual) == sum(signed desire)` exactly (zero drift).
+    2. Shannon effective rank of the stacks' exposure Gram matrix classifies GREEN / ELEVATED_CROWDING /
+       NETTING_FRAGILITY_ALERT; non-reduction residuals are scaled by 1.0 / 0.5 / 0.0. Reduction residuals
+       (`reduce_only`, HALT, FLATTEN, STOP_EXIT) are never scaled, blocked or O4-gated.
+    """
+    now, age = _w33_clock(now_ms, max_age_ms)
+    if isinstance(stack_desires, (str, bytes)) or not isinstance(stack_desires, _W33Sequence):
+        _w33_fail("DESIRES_SEQUENCE_REQUIRED", "stack_desires must be a sequence of mappings")
+    gate = _w33_o4_gate(o4_alert, now)
+    vetoes: list = []
+    accepted: list = []
+    reductions_total = 0
+    reductions_accepted = 0
+    for idx, raw in enumerate(stack_desires):
+        name = f"stack_desires[{idx}]"
+        rec = _w33_mapping(raw, name)
+        pod_id = _w33_ident(rec.get("pod_id"), f"{name}.pod_id")
+        asset = _w33_norm_asset(_w33_ident(rec.get("asset"), f"{name}.asset"))
+        venue = _w33_ident(rec.get("venue", "hyperliquid"), f"{name}.venue").lower()
+        _w33_ts(rec.get("ts_ms"), f"{name}.ts_ms", now_ms=now, max_age_ms=age)
+        delta = _w33_dec(rec.get("delta_qty"), f"{name}.delta_qty")
+        mid = _w33_dec(rec.get("mid_price"), f"{name}.mid_price")
+        current = _w33_dec(rec.get("current_qty", "0"), f"{name}.current_qty")
+        if mid <= 0:
+            _w33_fail("NUMERIC_OUT_OF_RANGE", f"{name}.mid_price must be > 0")
+        override = rec.get("urgency_override")
+        if isinstance(override, str) and override.strip().upper() == "REDUCE_ONLY":
+            flag = True
+            override = None
+        else:
+            flag = rec.get("reduce_only", False)
+        reduction = _w33_is_reduction(flag, override, name) or _w33_signed_reduction(current, delta)
+        if delta == 0:
+            continue
+        if reduction:
+            reductions_total += 1
+        codes = _w33_applicable_codes(
+            _w33_hard_veto_codes([pod_id, venue], account_mode=rec.get("account_mode")), is_reduction=reduction
+        )
+        if _w33_o4_blocks(gate, [asset, pod_id], is_reduction=reduction):
+            codes.append("O4_SELF_DEFENCE_OPENING_BLOCKED")
+        if codes:
+            for code in sorted(set(codes)):
+                vetoes.append(_w33_veto(code, f"{pod_id}:{asset}"))
+            continue
+        if reduction:
+            reductions_accepted += 1
+        accepted.append({"idx": len(accepted), "pod_id": pod_id, "asset": asset, "venue": venue, "delta": delta, "mid": mid, "reduction": reduction})
+
+    groups: dict = {}
+    for d in accepted:
+        groups.setdefault((d["venue"], d["asset"]), []).append(d)
+    pod_rows: list = []
+    residuals: list = []
+    exact = True
+    matched_total = _W33_ZERO
+    gross_total = _W33_ZERO
+    with _w33_localcontext(_W33_CTX):
+        for (venue, asset), items in sorted(groups.items()):
+            buys = [(d["idx"], d["pod_id"], d["reduction"], d["delta"]) for d in items if d["delta"] > 0]
+            sells = [(d["idx"], d["pod_id"], d["reduction"], -d["delta"]) for d in items if d["delta"] < 0]
+            q_buy = sum((e[3] for e in buys), _W33_ZERO)
+            q_sell = sum((e[3] for e in sells), _W33_ZERO)
+            q_match = min(q_buy, q_sell)
+            unit = _w33_finest_unit([abs(d["delta"]) for d in items])
+            buy_alloc = _w33_hamilton(buys, q_match, unit)
+            sell_alloc = _w33_hamilton(sells, q_match, unit)
+            exact = exact and sum(buy_alloc.values(), _W33_ZERO) == q_match and sum(sell_alloc.values(), _W33_ZERO) == q_match
+            ext_signed = _W33_ZERO
+            reduction_residual = _W33_ZERO
+            for d in sorted(items, key=lambda x: (x["pod_id"], x["idx"])):
+                internal = buy_alloc.get(d["idx"], _W33_ZERO) if d["delta"] > 0 else -sell_alloc.get(d["idx"], _W33_ZERO)
+                external = d["delta"] - internal
+                ext_signed += external
+                if d["reduction"]:
+                    reduction_residual += external
+                pod_rows.append(
+                    {
+                        "pod_id": d["pod_id"],
+                        "venue": venue,
+                        "asset": asset,
+                        "reduction": d["reduction"],
+                        "desired_qty": _w33_s(d["delta"]),
+                        "internal_filled_qty": _w33_s(internal),
+                        "external_residual_qty": _w33_s(external),
+                    }
+                )
+            exact = exact and ext_signed == q_buy - q_sell
+            matched_total += q_match * items[0]["mid"]
+            gross_total += (q_buy + q_sell) * items[0]["mid"]
+            if ext_signed != 0:
+                residuals.append(
+                    {
+                        "venue": venue,
+                        "asset": asset,
+                        "signed_qty": ext_signed,
+                        "mid": items[0]["mid"],
+                        "has_reduction_flow": any(d["reduction"] for d in items),
+                        "reduction_residual_qty": reduction_residual,
+                    }
+                )
+
+    exposures = pod_exposures
+    if exposures is None:
+        derived: dict = {}
+        with _w33_localcontext(_W33_CTX):
+            for d in accepted:
+                row = derived.setdefault(d["pod_id"], {})
+                row[d["asset"]] = row.get(d["asset"], _W33_ZERO) + d["delta"] * d["mid"]
+        exposures = derived
+    frag = wave33_netting_fragility(exposures)
+    scale = WAVE33_CROWDING_SIZE_MULTIPLIERS[frag["alert_level"]]
+    scaled: list = []
+    for r in residuals:
+        with _w33_localcontext(_W33_CTX):
+            # reduction-tagged flow inside the residual is never scaled; the remainder is the opening part
+            red_part = r["reduction_residual_qty"] if r["has_reduction_flow"] else _W33_ZERO
+            open_part = r["signed_qty"] - red_part
+            out_qty = red_part + open_part * scale
+        withheld = open_part != 0 and scale == 0
+        if withheld:
+            vetoes.append(_w33_veto("NETTING_FRAGILITY_OPENING_BLOCKED", f"{r['venue']}:{r['asset']}"))
+        scaled.append(
+            {
+                "venue": r["venue"],
+                "asset": r["asset"],
+                "signed_qty_in": _w33_s(r["signed_qty"]),
+                "reduction_part_qty": _w33_s(red_part),
+                "opening_part_qty": _w33_s(open_part),
+                "size_multiplier_applied_to_opening": _w33_s(scale, _W33_Q6),
+                "signed_qty_out": _w33_s(out_qty, _W33_Q8),
+                "withheld_by_crowding": withheld,
+            }
+        )
+    body = {
+        "o4": {"status": gate["status"], "freeze_openings": gate["freeze_openings"]},
+        "crossing": {
+            "desires_accepted": len(accepted),
+            "gross_desired_notional_usd": _w33_s(gross_total, _W33_Q2),
+            "internally_matched_notional_usd": _w33_s(matched_total, _W33_Q2),
+            "net_external_residual_notional_usd": _w33_s(
+                sum((abs(r["signed_qty"]) * r["mid"] for r in residuals), _W33_ZERO), _W33_Q2
+            ),
+            "pod_fills": pod_rows,
+        },
+        "hamilton_exact_conservation": bool(exact),
+        "fragility": {
+            "alert_level": frag["alert_level"],
+            "alert_reasons": frag["alert_reasons"],
+            "active_pods_count": frag["active_pods_count"],
+            "effective_rank": _w33_s(frag["effective_rank"], _W33_Q6),
+            "normalized_effective_rank": _w33_s(frag["normalized_effective_rank"], _W33_Q6),
+            "top_factor_variance_share": _w33_s(frag["top_factor_variance_share"], _W33_Q6),
+            "opening_size_multiplier": _w33_s(scale, _W33_Q6),
+        },
+        "external_orders_after_crowding": scaled,
+        "reduction_immunity": {"reductions_total": reductions_total, "reductions_accepted": reductions_accepted},
+    }
+    return _w33_envelope(now_ms=now, vetoes=vetoes, accepted=len(accepted), total=len(stack_desires), body=body)
