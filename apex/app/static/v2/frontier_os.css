@@ -1,4 +1,4 @@
-/* APEX Frontier Command OS: design system layer (frontier_os.css, Wave 39-B, v22.0.0).
+/* APEX Frontier Command OS: design system layer (frontier_os.css, Wave 39-B, v22.1.0).
    Sits on top of app.css + wow_skin.css. Every selector is namespaced .fos-* or keyed by
    [data-edition], so loading this file changes nothing until the shell opts in.
 
@@ -2125,4 +2125,59 @@ body[data-edition="terminal"] #btn-hide,
   #fos-hud-slot .fos-hud-center::-webkit-scrollbar {
     display: none;
   }
+}
+
+/* ------------------------------------------------------------------ Wave 41-F (v22.1.0): Frontier Command Floor + Edition 2 live MM desk.
+   Flat plates (no backdrop-filter), wrapping badge rows and scroll-contained tables: zero horizontal overflow at 390px. */
+.fos-floor {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+  min-width: 0;
+}
+
+.fos-floor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+}
+
+.fos-floor-strip {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+}
+
+.fos-floor-body {
+  display: grid;
+  gap: 10px;
+  padding: 10px 2px 4px;
+  min-width: 0;
+}
+
+.fos-floor-body .fos-kpis {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+}
+
+.fos-floor-body .fos-sub,
+.fos-floor-body .fos-kpi-v {
+  overflow-wrap: anywhere;
+}
+
+.fos-floor-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.fos-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 10px;
+}
+
+[data-fos-mm-live] .fos-kpi-v {
+  overflow-wrap: anywhere;
 }

@@ -919,22 +919,25 @@ def build_frontier_ml_ensemble_snapshot(
     """Build unified Wave 41-A snapshot (schema ``apex.frontier_ml_ensemble.v1``), zero floats, SHA-256 sealed."""
     ts_ms = _normalize_now_ms(now_ms)
     resolved = resolve_data_dir(data_dir)
+    # Wave 41-F: once resolution finds no lake, the sub-builders must not re-discover one (an explicit empty or missing
+    # directory means offline). ``""`` resolves to None without discovery; a resolved directory is passed through unchanged.
+    sub_dir: Any = resolved if resolved is not None else ""
     bundle = _load_real_dev_bundle(resolved, symbol="ETH", benchmark="BTC", dev_end=BINANCE_DEV_END)
     shared_feat_df = build_unified_feature_matrix(**dict(bundle["inputs"])) if bundle is not None else None
 
     fs_snap = build_feature_store_snapshot(
-        data_dir=resolved,
+        data_dir=sub_dir,
         now_ms=ts_ms,
         _preloaded_bundle=bundle,
         _preloaded_feat_df=shared_feat_df,
     )
     ml_report = run_real_data_meta_validation(
-        data_dir=resolved,
+        data_dir=sub_dir,
         _preloaded_bundle=bundle,
         _preloaded_feat_df=shared_feat_df,
     )
     panel = _build_pre_holdout_sleeve_panel(
-        resolved,
+        sub_dir,
         _preloaded_bundle=bundle,
         _preloaded_feat_df=shared_feat_df,
     )

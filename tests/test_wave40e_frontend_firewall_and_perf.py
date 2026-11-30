@@ -77,8 +77,8 @@ def test_node_check_sw_and_every_v2_script(path: Path):
 
 
 def test_shell_pin_is_left_for_wave_40f():
-    assert 'const SHELL = "apex-shell-v22-0";' in SW_JS.read_text(encoding="utf-8")
-    assert V.SHELL == "apex-shell-v22-0" and V.VERSION == "22.0.0"
+    assert 'const SHELL = "apex-shell-v22-1";' in SW_JS.read_text(encoding="utf-8")
+    assert V.SHELL == "apex-shell-v22-1" and V.VERSION == "22.1.0"
 
 
 @needs_node
@@ -151,7 +151,8 @@ def test_app_js_wiring_for_the_firewall_and_render_stability():
                    'setHtml($("#fos-edition-slot")', 'setHtml($("#golive-slot")', "host.__d.update(data)", "stratSearch: so.search",
                    "stratStatus: so.status", "stratDesk: so.desk", "stratVenue: so.venue", "openDrawers", "function licensedPayload(o)",
                    "function licensedGuideHtml()", "function licensedHelpHtml()", "LICENSED_KEYS", "refreshTermWatchlist", "BRAND_KEY",
-                   "textEntryFocused", "patchTimes", "captureView", "restoreView", "licensed: true, viewer: true"):
+                   "textEntryFocused", "patchTimes", "captureView", "restoreView",
+                   "licensed: isLicensed(), viewer: VIEWER || isLicensed()"):   # Wave 41-F: explicit for every edition
         assert needle in js, needle
     lic = js[js.index("PAGES.licensed = {"):js.index("PAGES.licensed = {") + 200]
     assert "/api/services" not in lic

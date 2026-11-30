@@ -1744,7 +1744,8 @@ def build_feature_store_snapshot(
     """Build exact-Decimal, viewer-safe, SHA-256 sealed snapshot of the 7-family causal feature store."""
     ts_ms = _normalize_now_ms(now_ms)
     resolved_dir = resolve_data_dir(data_dir)
-    lake_catalog = catalog_local_data_lake(resolved_dir)
+    # Wave 41-F: an unresolvable (empty or missing) directory stays offline; ``""`` never triggers lake discovery.
+    lake_catalog = catalog_local_data_lake(resolved_dir if resolved_dir is not None else "")
     bundle = dict(_preloaded_bundle) if _preloaded_bundle is not None else _load_real_dev_bundle(
         resolved_dir, symbol=symbol, benchmark=benchmark
     )

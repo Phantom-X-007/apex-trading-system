@@ -450,6 +450,16 @@ const HOME_LENS_IDS = ["pulse", "golive", "alpha", "desks", "all"];
 const LICENSED_PAGES = [["overview", "Hub"], ["algos", "Execution algos"], ["costs", "Cost and netting"]];
 const fosStudio = () => (typeof window !== "undefined" && window.ApexEditionStudio && typeof window.ApexEditionStudio.getEdition === "function" ? window.ApexEditionStudio : null);
 const fosTriage = () => (typeof window !== "undefined" && window.ApexAlertTriage && typeof window.ApexAlertTriage.buildTriageFromPayload === "function" ? window.ApexAlertTriage : null);
+// Wave 41-F: the licensed APEX TERMINAL edition (commercial, behind the Wave 40-E IP firewall).
+function isLicensed() { return UI.edition === "terminal"; }
+// The sealed Wave 40-41 frontier-engine roll-up, handed only to APEX PRIME and APEX INTAFACED renderers; the licensed edition never gets it.
+function frontierEnginesForEdition() {
+  if (isLicensed()) return null;
+  const o = D("/api/overview");
+  if (!o) return null;                                  // not read yet: draw nothing rather than a false "not built"
+  const fe = o.frontier_engines_v22_1;
+  return fe && typeof fe === "object" && !Array.isArray(fe) ? fe : {};
+}
 function normEdition(raw) {
   const S = fosStudio();
   if (S) return S.normalizeEdition(raw, { viewer: VIEWER });
@@ -858,7 +868,8 @@ function fosPayload() {
   if (UI.edition === "terminal") return licensedPayload(o);
   const svc = !VIEWER ? D("/api/services") : null;
   const iw = (svc && svc.intel_workbench) || o.intel_workbench || {};
-  return { overview: o, intel_workbench: iw, intel_summary: o.intel_summary || iw.intel_summary || null, stream: liveSnap() || {}, venues: D("/api/venues/connectivity") || null };
+  return { overview: o, intel_workbench: iw, intel_summary: o.intel_summary || iw.intel_summary || null, stream: liveSnap() || {}, venues: D("/api/venues/connectivity") || null,
+    frontier_engines_v22_1: frontierEnginesForEdition() };
 }
 // The public market network: the stream's public mids and 24 h context are read from it (never an account; acc() alone picks those).
 const PUBLIC_NET = "mainnet";
@@ -2239,6 +2250,8 @@ function homeUpgradeDeckHtml(extraOpts) {
     perfSearch: pl.search,
     perfCategory: pl.category,
     perfProvenance: pl.provenance,
+    edition: UI.edition,
+    frontierEngines: frontierEnginesForEdition(),
   });
 }
 
@@ -2765,6 +2778,24 @@ function _coinLevels(coin, A) {
   return lv;
 }
 
+// Wave 41-F: the pro_widgets.js instrument strip on #/terminal. Public data only (the live public mid, prevDayPx and the public L2 book), so
+// the licensed edition draws exactly the same header; no account, fill or position figure is read here.
+function instrumentHeaderHtml(c) {
+  if (typeof window === "undefined" || !window.ApexWidgets || typeof window.ApexWidgets.renderInstrumentHeader !== "function") return "";
+  const dd = D("/api/depth", { coin: c }) || {}, an = (dd && dd.ok && dd.analytics) || {};
+  const ms = (dd && dd.ok && dd.microstructure) || an.microstructure || {};
+  const st = liveSnap() || {}, mid = publicOf(st.mids)[c], cx = publicOf(st.ctx)[c] || {};
+  const last = isNum(mid) ? mid : (isNum(ms.mid) ? ms.mid : (isNum(an.mid) ? an.mid : null));
+  const chg = isNum(last) && isNum(cx.prev) && cx.prev > 0 ? (last / cx.prev - 1) * 100 : null;
+  const spread = isNum(ms.spread_bp) ? ms.spread_bp : (isNum(an.spread_bp) ? an.spread_bp : null);
+  try {
+    return window.ApexWidgets.renderInstrumentHeader(
+      { symbol: c, name: "Hyperliquid perpetual", last, change_pct: chg, spread_bp: spread, volume_24h_usd: isNum(cx.vol) ? cx.vol : null, venue: "Hyperliquid" },
+      { edition: UI.edition, viewer: VIEWER },
+    );
+  } catch (e) { return ""; }
+}
+
 function depthHtml(c, h = 210) {
   const q = { coin: c }, dm = M("/api/depth", q), dd = dm.body;
   if (dd === undefined) return dm.err ? `<div class="nc"><b>L2 orderbook unavailable</b><span class="how">${esc(dm.err)}</span></div>` : '<div class="muted small">Reading live L2 orderbook depth…</div>';
@@ -2845,7 +2876,7 @@ PAGES.terminal = {
     }
 
     const brand = (a2 && a2.brand) || {};
-    return pageExplainerHtml("terminal") + `<div class="term-shell">
+    return pageExplainerHtml("terminal") + instrumentHeaderHtml(c) + `<div class="term-shell">
       <aside class="term-pane">
         <h2>Watchlist <span class="small muted">${wl.length}</span></h2>
         <div class="term-wl">${wlHtml}</div>
@@ -2904,7 +2935,7 @@ function licensedChartPageHtml() {
   const lv = Object.assign([], { _h: 390 });
   // Prices are filled in place from the live public stream (refreshTermWatchlist), so a tick never redraws the chart page.
   const wl = TERM_DEFAULT_COINS.map((coin) => `<button class="term-wl-row${coin === c ? " on" : ""}" data-term-coin="${esc(coin)}"><span class="term-wl-sym">${esc(coin)}</span><span class="term-wl-px" data-term-px="${esc(coin)}"><span class="small num" data-term-mid="1">–</span><span class="small num" data-term-ch="1"></span></span></button>`).join("");
-  return pageGuideHtml({ sec: "terminal", tab: null }) + `<div class="term-shell">
+  return pageGuideHtml({ sec: "terminal", tab: null }) + instrumentHeaderHtml(c) + `<div class="term-shell">
       <aside class="term-pane"><h2>Watchlist <span class="small muted">${TERM_DEFAULT_COINS.length}</span></h2><div class="term-wl">${wl}</div></aside>
       <section class="term-pane">
         <h2><span>${esc(c)} · Pro Chart</span><span class="aside small muted">Licensed · public market data</span></h2>
@@ -3098,13 +3129,14 @@ function workspaceBarHtml() {
   return window.ApexWidgets.renderWorkspaceBar(presets, UI.workspace, { label: "APEX Institutional Workspaces" });
 }
 
-function briefCardHtml(compact) {
+function briefCardHtml(compact, opts) {
   const ck = D("/api/cockpit"), ckm = M("/api/cockpit");
   if (!ck || !ck.brief) return compact ? "" : failNote("/api/cockpit", null, "the executive desk brief");
   if (typeof window !== "undefined" && window.ApexCockpit && typeof window.ApexCockpit.renderPlainEnglishBrief === "function") {
     return window.ApexCockpit.renderPlainEnglishBrief(ck.brief, {
       title: compact ? "5-Second Executive Desk Brief" : "Plain-English Institutional Desk Brief",
       glossaryOpen: false,
+      strip: opts && opts.strip === false ? false : undefined,
     });
   }
   const b = ck.brief;
@@ -3203,16 +3235,33 @@ function grandMainHeroHtml() {
   </section>`;
 }
 
+// Wave 41-F: the cockpit_viz.js 3-second strip, drawn once at the top of #/home/cockpit (workspace, stack readiness, engines, provenance).
+function cockpitStripHtml(ck) {
+  if (typeof window === "undefined" || !window.ApexCockpit || typeof window.ApexCockpit.renderCockpitStrip !== "function") return "";
+  const gm = (ck && ck.grand_main_stack) || {};
+  const fe = frontierEnginesForEdition();
+  const ws = (UI.workspace && String(UI.workspace)) || "Grand Main Cockpit";
+  try {
+    return window.ApexCockpit.renderCockpitStrip((ck && ck.brief) || {}, {
+      workspace: ws.replace(/_/g, " "),
+      bookStatus: gm.forward_active ? "PAPER_SHADOW_FORWARD" : gm.summary_present ? "OFFLINE_SUMMARY_PREVIEW" : "",
+      activeEngines: fe && isNum(fe.engines_verified) ? fe.engines_verified : undefined,
+      dataOrigin: (ck && ck.brief && ck.brief.data_origin) || undefined,
+    });
+  } catch (e) { return ""; }
+}
+
 function cockpitHtml() {
   const ck = D("/api/cockpit"), ckm = M("/api/cockpit");
   if (!ck) return `<div class="card">${failNote("/api/cockpit", null, "the visual intelligence cockpit")}</div>`;
+  const ckStrip = cockpitStripHtml(ck);
   const wsBar = workspaceBarHtml();
   const gl = Array.isArray(ck.glossary) ? ck.glossary : [];
   const glHtml = gl.length ? `<section class="card full"><details><summary><b>Institutional Glossary (${gl.length} plain-English terms)</b></summary>
     <div style="margin-top:8px">${gl.map((g) => line(`<b>${esc(g.term)}</b>`, `<span class="small soft">${esc(g.plain_english || g.definition || "")}</span>`)).join("")}</div></details></section>` : "";
-  return `${wsBar ? `<div class="row"><section class="card full wow-ws-card">${wsBar}</section></div>` : ""}
+  return `${ckStrip ? `<div class="row" data-fos-cockpit-strip-row="1">${ckStrip}</div>` : ""}${wsBar ? `<div class="row"><section class="card full wow-ws-card">${wsBar}</section></div>` : ""}
     <div class="row">${grandMainHeroHtml()}</div>
-    <div class="row">${briefCardHtml(false)}</div>
+    <div class="row">${briefCardHtml(false, { strip: !ckStrip })}</div>
     <div class="row">
       <section class="card full"><h2>Multi-Venue Constellation · 3-Tier Execution Topology <span class="aside"><span class="small muted">Click any venue card to inspect 4-layer connectivity below</span> ${src("Venue network & funding topology", ckm.at, ckm.cached)}</span></h2>
         <div class="cockpit-canvas-wrap"><canvas id="ck-constellation" class="cockpit-canvas" width="980" height="490" aria-label="Multi-venue constellation 3-tier execution topology"></canvas></div></section>
@@ -3827,7 +3876,7 @@ function mountWowWidgets(R) {
     // The licensed edition sees the public surface only: our tail-hedge plan (budget spent, legs, equity, funding surplus) is dropped
     // before the view is drawn, and the view is told it is licensed and read-only.
     const op = raw && lic ? Object.assign({}, raw, { tail_hedge_plan: {} }) : raw;
-    const opOpts = lic ? { theme: UI.themeId, licensed: true, viewer: true } : { theme: UI.themeId };
+    const opOpts = { theme: UI.themeId, licensed: isLicensed(), viewer: VIEWER || isLicensed() };
     if (op && host) {
       if (WOW_CTRLS.options && WOW_CTRLS.options._el === host && WOW_CTRLS.options._lic === lic) WOW_CTRLS.options.update(op);
       else {

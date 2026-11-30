@@ -250,6 +250,10 @@ def test_fault_isolation_and_honest_live_public_provenance(tmp_path: Path, monke
     monkeypatch.setattr(RLM.base_refresh, "_public_ops", _raise_timeout)
     monkeypatch.setattr(RLM.base_refresh, "_public_telemetry", _raise_timeout)
     monkeypatch.setattr(RLM.base_refresh, "_public_oracle", _raise_timeout)
+    # Wave 40-D moved the public sentinel / spine / oracle reads into the orchestrator itself; stub them too (Wave 41-F found the
+    # conftest network guard flagging this test), so nothing leaves the machine and the three feeds time out honestly.
+    monkeypatch.setattr(RLM, "_refresh_public_institutional_feeds",
+                        lambda s, o, e: e.update(ops_sentinel="TimeoutError", telemetry_spine="TimeoutError", oev_oracle="TimeoutError"))
 
     # Case A: Every public recorder transport raises TimeoutError -> fault-isolated, honest offline_sample
     def _always_timeout(url: str, *, method: str = "GET", payload: Any = None, timeout_s: float = 8.0) -> Any:
@@ -574,7 +578,7 @@ console.log(JSON.stringify({
     )
     out = json.loads(proc.stdout)
 
-    assert out["version"] == "22.0.0"
+    assert out["version"] == "22.1.0"
     assert out["tabs"][:4] == ["all", "couplings", "fleet", "venues"]
     assert out["couplingCatalogLen"] == 15
     assert out["botCatalogLen"] == 11
@@ -637,11 +641,11 @@ console.log(JSON.stringify({
 
 # ------------------------------------------------------------------ 6. Version, SW, CSP 'self', node --check & Security Audit
 def test_version_sw_csp_self_js_syntax_and_security_audit():
-    assert V.VERSION == "22.0.0"
-    assert V.SHELL == "apex-shell-v22-0"
+    assert V.VERSION == "22.1.0"
+    assert V.SHELL == "apex-shell-v22-1"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "22.0.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "22.0.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "22.1.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "22.1.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     # Strict CSP 'self' audit on modified static assets
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):

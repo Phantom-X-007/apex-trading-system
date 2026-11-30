@@ -1,14 +1,15 @@
-"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
+"""Wave 27 PR 13 + Wave 30-D + Wave 33-E + Wave 35-D + Wave 38-C + Wave 41-F — Live All-Desks Control Center Refresh Orchestrator (Pure Lane A).
 
 Strictly read-only public HTTPS + local disk lake/state orchestrator that refreshes
 all 38 institutional/Master Strategy/Solana feeds plus all 20 live cross-desk,
 neural-mesh, Wave 31 "Secrets of the Secret", Wave 32 Pod/Exchange, Wave 33 Clarity/Organizer,
 Wave 34–35 Max-Profit/Resurrection/Performance/Gap/Zero-Collateral Go-Live, and
 Wave 38 Pre-Account Verification / 4-Chain Preflight / Live Funding Readiness / 14-Venue
-Global Execution Connector artifacts into ``STATE_DIR`` without ever placing orders,
-reading keys, importing ``apex.live.*``, or touching ``state/mainnet/ARMED``.
+Global Execution Connector artifacts, plus the 13 Wave 40–41 frontier research/desk engines (v22.1.0
+capstone), into ``STATE_DIR`` without ever placing orders, reading keys, importing ``apex.live.*``,
+or touching ``state/mainnet/ARMED``.
 
-Outputs written atomically to ``STATE_DIR`` (26 stages):
+Outputs written atomically to ``STATE_DIR`` (39 stages):
   Stages 1–7 (v21.11.0, preserved intact):
     1–2. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
          (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
@@ -73,6 +74,26 @@ Outputs written atomically to ``STATE_DIR`` (26 stages):
         Wave 36-C / 38-B pre-funding verification gate (8/8 engineering checks + owner-only steps).
     26. ``multi_venue_golive_connector.json`` (`apex.multi_venue_golive_connector.v1`):
         Wave 38-D 14 active global venues + 2 hard guards (Drift blocked, MT5 demo-only) + 16 probes.
+  Stages 27–39 (Wave 41-F v22.1.0 capstone: every Wave 40–41 engine, fault-isolated, verified, sealed):
+    27. ``atomic_flash_loan_engine.json``      Wave 36-A FL01–FL05 zero-cap flash-loan decisions (simulated fixture).
+    28. ``shizu_plus_alpha_lab.json``          Wave 37-A SP01–SP06 low-turnover structural alpha lab.
+    29. ``nextgen_zero_cap_infra_kit.json``    Wave 41-C Solana ALT, Sui N=16 gas pool, HyperEVM CoreWriter primitives.
+    30. ``detective_file_h1_h16.json``         Wave 40-A Detective File H1–H16 structural holes.
+    31. ``missed_frontiers_f01_f08.json``      Wave 40-B missed frontiers F01–F08 (engines + causal proofs).
+    32. ``sweep_14c_closure.json``             Wave 40-G Section 14C closure scoreboard.
+    33. ``meme_m7_m10_expansion.json``         Wave 40-H Meme Desk M7–M10 (P12).
+    34. ``hl_kalman_statarb.json``             Wave 40-I Hyperliquid-tradable Kalman stat-arb (P14).
+    35. ``prediction_weather_live_edge.json``  Wave 40-I prediction & weather live edge (P11).
+    36. ``frontier_ml_ensemble.json``          Wave 41-A feature store, causal meta-labeler, HRP/Hedge ensemble.
+    37. ``mt5_demo_desk.json``                 Wave 41-B IC Markets MT5 TradFi desk (DEMO_ONLY).
+    38. ``intafaced_mm_desk.json``             Wave 41-E Intafaced MM toxic-flow, 14-venue hedge router, R1 margin yield.
+    39. ``cross_desk_alpha_bridge.json``       Wave 40-J cross-desk alpha fusion queue (runs AFTER Stages 27–38).
+  Stage 21 (the 16-pillar gap audit) runs AFTER Stage 39 so it credits the freshly sealed Wave 40–41 snapshots;
+  Stages 34/35 therefore read the previous cycle's sealed audit as their "gap answered" baseline.
+  Stages 27–39 never touch the network (F07's Deribit probe stays off), skip real-data backtests when
+  ``--offline-only`` is set or ``data/`` is absent, and are never run by ``--fast-public-only``. Each one is
+  recorded in ``intel_snapshot_provenance.json`` as research/offline evidence (never a live public feed), so
+  none of them can raise a live stale alert.
 
 Fast path (Wave 39-A): ``--fast-public-only`` / :func:`run_fast_public_refresh` re-reads only the live public feeds (a few seconds, no
 backtests, no child-process test suites), rewrites ``master_couplings.json`` / ``intel_summary.json`` / ``venue_measurements.json`` and merges
@@ -86,6 +107,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
+import importlib
 import json
 import shutil
 import subprocess
@@ -183,6 +206,41 @@ ZERO_CAP_4CHAIN_PREFLIGHT_SCHEMA: str = "apex.zero_cap_4chain_preflight.v1"
 LIVE_FUNDING_READINESS_SCHEMA: str = "apex.live_funding_readiness.v1"
 MULTI_VENUE_GOLIVE_CONNECTOR_SCHEMA: str = "apex.multi_venue_golive_connector.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
+CONTROL_CENTER_VERSION: str = "22.1.0"
+CORE_STAGES_TOTAL: int = 26
+
+# Wave 41-F: Stages 27–39 — (stage, state name, module, expected schema, module verifier, evidence class).
+# The file written is ``<name>.json``. Evidence classes match apex.cross_desk_alpha_bridge.SOURCES.
+FRONTIER_ENGINE_STAGES: tuple[tuple[int, str, str, str, str | None, str], ...] = (
+    (27, "atomic_flash_loan_engine", "apex.atomic_flash_loan_engine", "apex.atomic_flash_loan_engine.v1",
+     "verify_snapshot", "SIMULATED_FIXTURE"),
+    (28, "shizu_plus_alpha_lab", "apex.shizu_plus_alpha_lab", "apex.shizu_plus_alpha_lab.v1", None, "RESEARCH_VERDICT"),
+    (29, "nextgen_zero_cap_infra_kit", "apex.nextgen_zero_cap_infra_kit", "apex.nextgen_zero_cap_infra_kit.v1",
+     "verify_nextgen_infra_snapshot", "SIMULATED_FIXTURE"),
+    (30, "detective_file_h1_h16", "apex.detective_file_h1_h16_engine", "apex.detective_file_h1_h16.v1",
+     "verify_detective_file_snapshot", "RESEARCH_VERDICT"),
+    (31, "missed_frontiers_f01_f08", "apex.missed_frontiers_f01_f08_engine", "apex.missed_frontiers_f01_f08.v1",
+     "verify_missed_frontiers_snapshot", "RESEARCH_VERDICT"),
+    (32, "sweep_14c_closure", "apex.sweep_14c_closure_engine", "apex.sweep_14c_closure.v1",
+     "verify_sweep_14c_snapshot", "RESEARCH_VERDICT"),
+    (33, "meme_m7_m10_expansion", "apex.meme_desk.m7_m10_expansion_engine", "apex.meme_m7_m10_expansion.v1",
+     "verify_meme_m7_m10_snapshot", "RESEARCH_VERDICT"),
+    (34, "hl_kalman_statarb", "apex.hl_tradable_kalman_statarb", "apex.hl_tradable_kalman_statarb.v1",
+     "verify_hl_kalman_statarb_snapshot", "RESEARCH_VERDICT"),
+    (35, "prediction_weather_live_edge", "apex.prediction_weather_live_edge", "apex.prediction_weather_live_edge.v1",
+     "verify_prediction_weather_edge_snapshot", "RESEARCH_VERDICT"),
+    (36, "frontier_ml_ensemble", "apex.ensemble.frontier_meta_ensemble", "apex.frontier_ml_ensemble.v1",
+     "verify_frontier_ml_ensemble_snapshot", "RESEARCH_VERDICT"),
+    (37, "mt5_demo_desk", "apex.mt5_demo_desk", "apex.mt5_demo_desk.v1", "verify_mt5_demo_desk_snapshot", "DESK_SNAPSHOT"),
+    (38, "intafaced_mm_desk", "apex.desk.intafaced_mm_engine", "apex.intafaced_mm_desk.v1",
+     "verify_intafaced_mm_desk_snapshot", "SIMULATED_FIXTURE"),
+    (39, "cross_desk_alpha_bridge", "apex.cross_desk_alpha_bridge", "apex.cross_desk_alpha_bridge.v1",
+     "verify_cross_desk_bridge_snapshot", "DESK_SNAPSHOT"),
+)
+FRONTIER_ENGINE_FILES: dict[str, str] = {name: f"{name}.json" for _, name, *_rest in FRONTIER_ENGINE_STAGES}
+STAGES_TOTAL: int = CORE_STAGES_TOTAL + len(FRONTIER_ENGINE_STAGES)
+# Declared origins that mean "fixture, not a measurement" whatever the engine calls them.
+_FIXTURE_ORIGIN_MARKERS: tuple[str, ...] = ("FIXTURE", "SYNTHETIC", "SAMPLE", "BENCHMARK", "SIMULATED")
 
 ORIGIN_LIVE_PUBLIC: str = "live_public"
 ORIGIN_LOCAL_VERIFIED: str = "local_verified"
@@ -2666,6 +2724,126 @@ def build_tuesday_golive_live(
     return snap
 
 
+# --------------------------------------------------------------------------- Stages 27–39: Wave 40–41 frontier engines (v22.1.0)
+def frontier_snapshot_seal_ok(doc: Any) -> bool:
+    """True when ``snapshot_sha256`` is the SHA-256 of the sorted, compact JSON body (the seal every Stage 27–39 engine
+    uses; the cross-desk bridge and the Control Center data layer check exactly this). Never raises."""
+    if not isinstance(doc, Mapping):
+        return False
+    claimed = doc.get("snapshot_sha256")
+    if not isinstance(claimed, str) or len(claimed) != 64:
+        return False
+    body = {k: v for k, v in doc.items() if k != "snapshot_sha256"}
+    for ascii_only in (True, False):
+        try:
+            digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=ascii_only,
+                                               allow_nan=False).encode("utf-8")).hexdigest()
+        except (TypeError, ValueError):
+            continue
+        if hmac.compare_digest(digest, claimed):
+            return True
+    return False
+
+
+def frontier_snapshot_origin(evidence_class: str, doc: Mapping[str, Any], *, offline_only: bool) -> str:
+    """offline_sample for fixtures and offline runs, else local_verified. A Stage 27–39 file is never live_public."""
+    if offline_only or evidence_class == "SIMULATED_FIXTURE":
+        return ORIGIN_OFFLINE_SAMPLE
+    declared = str(doc.get("data_origin") or "").upper()
+    if any(marker in declared for marker in _FIXTURE_ORIGIN_MARKERS):
+        return ORIGIN_OFFLINE_SAMPLE
+    return ORIGIN_LOCAL_VERIFIED
+
+
+def _call_frontier_builder(name: str, module: Any, *, state_dir: Path, data_dir: Path | None, repo_root: Path,
+                           now_ms: int, offline_only: bool, run_real_data: bool) -> dict[str, Any]:
+    """Call one engine with exactly its own keyword contract (never the network: F07's optional probe stays off)."""
+    if name == "atomic_flash_loan_engine":
+        return module.build_snapshot(now_ms=now_ms)
+    if name == "shizu_plus_alpha_lab":
+        return module.build_shizu_plus_alpha_snapshot(data_dir=data_dir, now_ms=now_ms)
+    if name == "nextgen_zero_cap_infra_kit":
+        return module.build_nextgen_zero_cap_infra_snapshot(now_ms=now_ms)
+    if name == "detective_file_h1_h16":
+        return module.build_detective_file_snapshot(data_dir=data_dir, state_dir=state_dir, now_ms=now_ms)
+    if name == "missed_frontiers_f01_f08":
+        return module.build_missed_frontiers_snapshot(data_dir=data_dir, state_dir=state_dir, now_ms=now_ms, offline_only=True)
+    if name == "sweep_14c_closure":
+        return module.build_snapshot(now_ms=now_ms, roots=[repo_root], run_real_data=run_real_data)
+    if name == "meme_m7_m10_expansion":
+        return module.build_meme_m7_m10_snapshot(data_dir=data_dir, state_dir=state_dir, now_ms=now_ms)
+    if name == "hl_kalman_statarb":
+        return module.build_hl_kalman_statarb_snapshot(data_dir=data_dir, state_dir=state_dir, now_ms=now_ms)
+    if name == "prediction_weather_live_edge":
+        return module.build_prediction_weather_edge_snapshot(state_dir=state_dir, now_ms=now_ms)
+    if name == "frontier_ml_ensemble":
+        return module.build_frontier_ml_ensemble_snapshot(data_dir=data_dir, now_ms=now_ms)
+    if name == "mt5_demo_desk":
+        return module.build_mt5_demo_desk_snapshot(data_dir=data_dir, state_dir=state_dir, now_ms=now_ms)
+    if name == "intafaced_mm_desk":
+        return module.build_intafaced_mm_desk_snapshot(state_dir=state_dir, now_ms=now_ms)
+    if name == "cross_desk_alpha_bridge":
+        return module.build_cross_desk_bridge_snapshot(state_dir=state_dir, now_ms=now_ms, load_state=True)
+    raise KeyError(name)
+
+
+def build_frontier_engine_snapshot_live(
+    name: str,
+    *,
+    state_dir: Path,
+    data_dir: Path | None,
+    repo_root: Path,
+    now_ms: int,
+    offline_only: bool,
+    run_real_data: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Build one Stage 27–39 snapshot and return ``(canonical wire text, wire doc)`` exactly as it will sit on disk.
+
+    The engine's own Decimal-aware ``canonical_json`` (when it has one) renders the wire, so its seal is preserved; the
+    wire must then pass the engine's own ``verify_*`` AND the generic seal, and keep the paper/shadow posture flags.
+    """
+    spec = next((row for row in FRONTIER_ENGINE_STAGES if row[1] == name), None)
+    if spec is None:
+        raise KeyError(name)
+    _stage, _name, module_name, schema, verifier_name, _cls = spec
+    module = importlib.import_module(module_name)
+    doc = _call_frontier_builder(name, module, state_dir=Path(state_dir), data_dir=data_dir, repo_root=Path(repo_root),
+                                 now_ms=int(now_ms), offline_only=offline_only, run_real_data=run_real_data)
+    to_text = getattr(module, "canonical_json", None)
+    wire = json.loads(to_text(doc) if callable(to_text) else canonical_json(doc))
+    if (not isinstance(wire, dict) or wire.get("schema") != schema or wire.get("paper_shadow_only") is not True
+            or wire.get("live_order_capable") is not False):
+        raise RuntimeError(f"Generated {name}.json broke the paper/shadow posture or schema")
+    verifier = getattr(module, verifier_name) if verifier_name else None
+    if (verifier is not None and verifier(wire) is not True) or not frontier_snapshot_seal_ok(wire):
+        raise RuntimeError(f"Generated {name}.json failed its verifier")
+    if _contains_raw_float(wire):
+        # Exact-Decimal state files: raw float research statistics are rendered as exact decimal strings (shortest repr, lossless)
+        # and the body is resealed. Only allowed where no module verifier pins the engine's own float encoding.
+        if verifier is not None:
+            raise RuntimeError(f"Generated {name}.json carries raw floats under a module verifier")
+        body = _normalize_no_floats({k: v for k, v in wire.items() if k != "snapshot_sha256"})
+        wire = {**body, "snapshot_sha256": _sha256_canonical(body)}
+        if not frontier_snapshot_seal_ok(wire):
+            raise RuntimeError(f"Resealed {name}.json failed its seal")
+    return canonical_json(wire), wire
+
+
+def _contains_raw_float(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return True
+    if isinstance(obj, Mapping):
+        return any(_contains_raw_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_raw_float(v) for v in obj)
+    return False
+
+
+def _frontier_report_row(stage: int, evidence_class: str, wire: Mapping[str, Any], origin: str) -> dict[str, Any]:
+    return {"stage": stage, "status": "SEALED_VERIFIED", "evidence_class": evidence_class, "data_origin": origin,
+            "live_public_feed": False, "sha12": str(wire.get("snapshot_sha256") or "")[:12]}
+
+
 # --------------------------------------------------------------------------- Main Orchestrator
 def run_live_master_refresh(
     *,
@@ -2681,7 +2859,7 @@ def run_live_master_refresh(
     run_full_ab_study: bool = False,
     skip_subprocesses: bool = False,
 ) -> dict[str, Any]:
-    """Run all 26 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
+    """Run all 39 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
 
@@ -2957,18 +3135,7 @@ def run_live_master_refresh(
     except Exception as exc:
         errors["max_profit_cherry_pick"] = _safe_err_code(exc)
 
-    # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
-    try:
-        gap_audit_doc = build_estate_verticals_gap_audit_live(
-            data_dir=eff_data_dir,
-            state_dir=out_dir,
-            repo_root=root_path,
-            now_ms=final_now_ms,
-        )
-        write_atomic(out_dir / "estate_verticals_gap_audit.json", canonical_json(gap_audit_doc) + "\n")
-        stages_completed += 1
-    except Exception as exc:
-        errors["estate_verticals_gap_audit"] = _safe_err_code(exc)
+    # Stage 21 (16-pillar gap audit) runs after Stage 39 below, so it credits the fresh Wave 40–41 snapshots.
 
     # Stage 23 (ordered BEFORE Stages 22, 25, and tuesday_golive so all 3 read the freshly generated receipt on disk):
     # Wave 38-A Sealed Pre-Account Verification Receipt -> state/pre_account_verification_receipt.json
@@ -3069,6 +3236,65 @@ def run_live_master_refresh(
     except Exception as exc:
         errors["tuesday_golive"] = _safe_err_code(exc)
 
+    # Stages 27–39 (Wave 41-F v22.1.0): every Wave 40–41 engine, in table order, so Stage 39 (the cross-desk alpha bridge)
+    # fuses the snapshots Stages 27–38 just sealed. Engines are imported lazily (the fast public path never loads them),
+    # never probe the network, and only run real-data backtests when a data lake is present and the run is not offline.
+    if data_dir is not None:
+        frontier_data_dir: Path | None = Path(data_dir)
+    elif eff_offline_probes:
+        # offline, or injected (mock) transports: an absent directory, so every engine degrades to its engine-and-proof-only form
+        frontier_data_dir = out_dir / "__offline_no_data__"
+    else:
+        frontier_data_dir = eff_data_dir if eff_data_dir.is_dir() else None  # None: the engine's own lake discovery
+    frontier_real_data = (not eff_offline_probes) and (frontier_data_dir is None or frontier_data_dir.is_dir())
+    frontier_rows: dict[str, dict[str, Any]] = {}
+    frontier_docs: dict[str, dict[str, Any]] = {}
+    frontier_updates: dict[str, dict[str, Any]] = {}
+    for stage_no, name, _module, _schema, _verifier, evidence_class in FRONTIER_ENGINE_STAGES:
+        try:
+            text, wire = build_frontier_engine_snapshot_live(
+                name,
+                state_dir=out_dir,
+                data_dir=frontier_data_dir,
+                repo_root=root_path,
+                now_ms=_readiness_now_ms(),
+                offline_only=eff_offline_probes,
+                run_real_data=frontier_real_data,
+            )
+            filename = FRONTIER_ENGINE_FILES[name]
+            write_atomic(out_dir / filename, text + "\n")
+            origin = frontier_snapshot_origin(evidence_class, wire, offline_only=eff_offline_probes)
+            frontier_docs[name] = wire
+            frontier_rows[name] = _frontier_report_row(stage_no, evidence_class, wire, origin)
+            frontier_updates[name] = {
+                "file": filename,
+                "wire_sha256": hashlib.sha256((text + "\n").encode("utf-8")).hexdigest(),
+                "origin": origin,
+                "evidence_class": evidence_class,
+                "live_public_feed": False,
+                "stale_alert_eligible": False,
+            }
+            stages_completed += 1
+        except Exception as exc:
+            errors[name] = _safe_err_code(exc)
+    if frontier_updates:
+        with _publication_lock(out_dir):
+            _merge_provenance_sidecar(out_dir, frontier_updates)
+
+    # Stage 21: Wave 35-A 16-Pillar Estate, Data Lake & Missed Verticals Auditor -> state/estate_verticals_gap_audit.json
+    # (executed last so its pillar/frontier credit reads the freshly sealed Stage 27–39 snapshots)
+    try:
+        gap_audit_doc = build_estate_verticals_gap_audit_live(
+            data_dir=eff_data_dir,
+            state_dir=out_dir,
+            repo_root=root_path,
+            now_ms=_readiness_now_ms(),
+        )
+        write_atomic(out_dir / "estate_verticals_gap_audit.json", canonical_json(gap_audit_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["estate_verticals_gap_audit"] = _safe_err_code(exc)
+
     status_counts = {st: 0 for st in ("OK", "WARN", "CRIT", "MISSING", "INVALID")}
     for row in summary["upstreams"].values():
         status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
@@ -3082,7 +3308,8 @@ def run_live_master_refresh(
         "offline_only": bool(offline_only),
         "input_mode": input_mode,
         "stages_completed": stages_completed,
-        "stages_total": 26,
+        "stages_total": STAGES_TOTAL,
+        "control_center_version": CONTROL_CENTER_VERSION,
         "overall_data_origin": (
             ORIGIN_OFFLINE_SAMPLE
             if offline_only
@@ -3385,11 +3612,34 @@ def run_live_master_refresh(
             if multi_venue_connector_doc
             else None
         ),
+        "frontier_engines_v22_1": {
+            "stages_total": len(FRONTIER_ENGINE_STAGES),
+            "stages_completed": len(frontier_rows),
+            "engines": dict(sorted(frontier_rows.items(), key=lambda kv: kv[1]["stage"])),
+        },
+        "cross_desk_alpha_bridge": _bridge_report(frontier_docs.get("cross_desk_alpha_bridge")),
         "recorders_provenance": venue_live["recorders_provenance"],
         "intel_summary_sha12": summary["snapshot_sha256"][:12],
         "isolated_errors": errors,
     }
     return report
+
+
+def _bridge_report(doc: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Counts only (the queue itself stays in the sealed file); the bridge never sends an order."""
+    if not doc:
+        return None
+    summ = doc.get("summary") if isinstance(doc.get("summary"), Mapping) else {}
+    sources = [src for src in doc.get("sources") or [] if isinstance(src, Mapping)]
+    return {
+        "live_actionable_count": summ.get("live_actionable_count"),
+        "shadow_model_count": summ.get("shadow_model_count"),
+        "rejected_count": summ.get("rejected_count"),
+        "live_order_count": summ.get("live_order_count"),
+        "sources_verified": sum(1 for src in sources if src.get("integrity_verified") is True),
+        "sources_total": len(sources),
+        "sha12": str(doc.get("snapshot_sha256") or "")[:12],
+    }
 
 
 # --------------------------------------------------------------------------- Wave 39-A: fast public-only refresh
@@ -3487,7 +3737,8 @@ def _merge_provenance_sidecar(out_dir: Path, updates: Mapping[str, Mapping[str, 
             and doc.get("snapshot_sha256") == base_refresh._text_sha256(canonical_json(body))
             and isinstance(doc.get("feeds"), dict)
         ):
-            canonical_files = {**base_refresh.SNAPSHOT_FILES, **_PUBLIC_STATE_FILES, "tuesday_golive": "tuesday_golive.json"}
+            canonical_files = {**base_refresh.SNAPSHOT_FILES, **_PUBLIC_STATE_FILES, "tuesday_golive": "tuesday_golive.json",
+                               **FRONTIER_ENGINE_FILES}
             feeds = {name: row for name, row in doc["feeds"].items()
                      if name in canonical_files and isinstance(row, dict) and row.get("file") == canonical_files[name]}
     except (OSError, ValueError, RecursionError, AttributeError, TypeError):
@@ -3686,7 +3937,7 @@ def main(argv: list[str] | None = None) -> int:
         v = report["venue_measurements"]
         s = report["solana_speed_stack"]
         print(
-            f"APEX Live Master Refresh (v22.0.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
+            f"APEX Live Master Refresh (v{CONTROL_CENTER_VERSION} · {report['stages_completed']}/{report['stages_total']} stages) | "
             f"origin={report['overall_data_origin']} | {report['defcon']} (risk {report['risk_score']}/100) | feeds={report['feeds_total']}"
         )
         print(
@@ -3742,6 +3993,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"Venues={mv_r.get('venues_100pct_engineering_ready')}/{mv_r.get('active_venues_count')} "
                 f"({mv_r.get('venues_account_connected')} connected)"
             )
+        fe_r = report.get("frontier_engines_v22_1") or {}
+        br_r = report.get("cross_desk_alpha_bridge") or {}
+        print(
+            f"Wave 41-F v22.1.0 Frontier Engines | sealed {fe_r.get('stages_completed', 0)}/{fe_r.get('stages_total', 0)} · "
+            f"Bridge live-actionable={br_r.get('live_actionable_count')} shadow={br_r.get('shadow_model_count')} "
+            f"orders={br_r.get('live_order_count')} (PAPER SHADOW · ZERO LIVE ORDERS)"
+        )
     return 0
 
 

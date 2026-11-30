@@ -6,6 +6,7 @@ system itself sees. A missing or unreadable file is reported as missing, never g
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -20,6 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -10937,6 +10939,410 @@ def doc(name: str) -> dict:
     return {"name": name, "text": redact(allowed[name].read_text(encoding="utf-8", errors="replace")[:1_500_000]), "mtime": mtime(allowed[name])}
 
 
+# ------------------------------------------------------------------------------------------------ Wave 41-F: v22.1.0 frontier engines
+# Compact, viewer-safe summaries of the 13 sealed Wave 40–41 snapshots that refresh Stages 27–39 write. Each file is read through the
+# shared (mtime_ns, size) snapshot cache and must pass its own SHA-256 seal, schema and paper/shadow posture; a missing file is
+# "not_built" and a corrupt, foreign or re-sealed-by-hand one is "tampered" (fail closed: no number from it is shown). The whole
+# roll-up is cached against the 13 file signatures, so a warm overview costs 13 stat calls and no file opens. Prime/Intafaced only:
+# the UI never hands this payload to the APEX TERMINAL edition, and nothing here carries a path, address, URL or secret.
+FRONTIER_ENGINES_V22_1_SCHEMA = "apex.frontier_engines_v22_1.v1"
+FRONTIER_ENGINES_V22_1_VERSION = "22.1.0"
+# (key, file, schema, wave, label, evidence class) in refresh-stage order (27..39).
+_FRONTIER_ENGINE_SNAPSHOTS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
+    ("atomic_flash_loan_engine", "atomic_flash_loan_engine.json", "apex.atomic_flash_loan_engine.v1", "36-A",
+     "Zero-cap flash-loan engine FL01-FL05", "SIMULATED_FIXTURE"),
+    ("shizu_plus_alpha_lab", "shizu_plus_alpha_lab.json", "apex.shizu_plus_alpha_lab.v1", "37-A",
+     "Shizu-Plus alpha lab SP01-SP06", "RESEARCH_VERDICT"),
+    ("nextgen_zero_cap_infra_kit", "nextgen_zero_cap_infra_kit.json", "apex.nextgen_zero_cap_infra_kit.v1", "41-C",
+     "Next-gen zero-cap infra kit", "SIMULATED_FIXTURE"),
+    ("detective_file_h1_h16", "detective_file_h1_h16.json", "apex.detective_file_h1_h16.v1", "40-A",
+     "Detective File H1-H16", "RESEARCH_VERDICT"),
+    ("missed_frontiers_f01_f08", "missed_frontiers_f01_f08.json", "apex.missed_frontiers_f01_f08.v1", "40-B",
+     "Missed frontiers F01-F08", "RESEARCH_VERDICT"),
+    ("sweep_14c_closure", "sweep_14c_closure.json", "apex.sweep_14c_closure.v1", "40-G", "Section 14C closure", "RESEARCH_VERDICT"),
+    ("meme_m7_m10_expansion", "meme_m7_m10_expansion.json", "apex.meme_m7_m10_expansion.v1", "40-H",
+     "Meme Desk M7-M10 (P12)", "RESEARCH_VERDICT"),
+    ("hl_kalman_statarb", "hl_kalman_statarb.json", "apex.hl_tradable_kalman_statarb.v1", "40-I",
+     "HL Kalman stat-arb (P14)", "RESEARCH_VERDICT"),
+    ("prediction_weather_live_edge", "prediction_weather_live_edge.json", "apex.prediction_weather_live_edge.v1", "40-I",
+     "Prediction & weather edge (P11)", "RESEARCH_VERDICT"),
+    ("frontier_ml_ensemble", "frontier_ml_ensemble.json", "apex.frontier_ml_ensemble.v1", "41-A",
+     "Quant ML: feature store, meta-labeler, HRP/Hedge", "RESEARCH_VERDICT"),
+    ("mt5_demo_desk", "mt5_demo_desk.json", "apex.mt5_demo_desk.v1", "41-B", "MT5 TradFi desk (DEMO_ONLY)", "DESK_SNAPSHOT"),
+    ("intafaced_mm_desk", "intafaced_mm_desk.json", "apex.intafaced_mm_desk.v1", "41-E",
+     "Intafaced MM desk & 14-venue hedge router", "SIMULATED_FIXTURE"),
+    ("cross_desk_alpha_bridge", "cross_desk_alpha_bridge.json", "apex.cross_desk_alpha_bridge.v1", "40-J",
+     "Cross-desk alpha fusion queue", "DESK_SNAPSHOT"),
+)
+_FRONTIER_ENGINES_LOCK = threading.Lock()
+_FRONTIER_ENGINES_CACHE: Dict[str, Any] = {}
+_FE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\- ]{1,64}$")
+_FE_PAPER_LABEL = "PAPER SHADOW · ZERO LIVE ORDERS"
+
+
+def _fe_seal_ok(raw: dict) -> bool:
+    """The Stage 27–39 seal: SHA-256 over the sorted, compact JSON body equals `snapshot_sha256`. Never raises."""
+    claimed = raw.get("snapshot_sha256")
+    if not isinstance(claimed, str) or not _HEX64_RE.fullmatch(claimed):
+        return False
+    body = {k: v for k, v in raw.items() if k != "snapshot_sha256"}
+    for ascii_only in (True, False):
+        try:
+            digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=ascii_only,
+                                               allow_nan=False).encode("utf-8")).hexdigest()
+        except (TypeError, ValueError):
+            continue
+        if hmac.compare_digest(digest, claimed.lower()):
+            return True
+    return False
+
+
+def _fe_tok(val: Any) -> Optional[str]:
+    """A short label token (ids, statuses); anything that could carry a path, URL or prose is dropped."""
+    return val.strip() if isinstance(val, str) and _FE_TOKEN_RE.fullmatch(val.strip()) else None
+
+
+def _fe_num(val: Any, places: Optional[int] = None) -> Optional[str]:
+    """A finite decimal rendered as a string (exact; floats only via their shortest repr), or None."""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        d = Decimal(str(val).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    if places is not None:
+        d = d.quantize(Decimal(1).scaleb(-places))
+    text = format(d, "f")
+    return "0" if text in ("-0", "") else text
+
+
+def _fe_int(val: Any) -> Optional[int]:
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _fe_map(val: Any, limit: int = 12) -> dict:
+    """token -> int counts only."""
+    if not isinstance(val, dict):
+        return {}
+    out = {}
+    for k, v in val.items():
+        if len(out) >= limit:
+            break
+        if _fe_tok(str(k)) and _fe_int(v) is not None:
+            out[str(k)] = v
+    return out
+
+
+def _fe_text(val: Any, limit: int = 220) -> Optional[str]:
+    return _safe_telemetry_str(val, limit) if isinstance(val, str) and val.strip() else None
+
+
+def _fe_get(raw: Any, *path: str) -> Any:
+    cur = raw
+    for key in path:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+
+def _fe_flash(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    tele = raw.get("telemetry") or {}
+    return {"decision_count": _fe_int(s.get("decision_count")),
+            "patterns": [p for p in (_fe_tok(x) for x in s.get("patterns_covered") or []) if p][:5],
+            "chain_families": [c for c in (_fe_tok(x) for x in s.get("chain_families_covered") or []) if c][:6],
+            "by_verdict": _fe_map(s.get("by_verdict")), "drift_hard_blocked": _fe_int(s.get("drift_hard_blocked")),
+            "kamino_refusals": _fe_int(s.get("kamino_refusals")), "illegitimate_edge_refusals": _fe_int(s.get("illegitimate_edge_refusals")),
+            "risk_reductions_executed": _fe_int(s.get("risk_reductions_executed")), "rust_kernels": _fe_tok(tele.get("rust_kernels")),
+            "active_backend": _fe_tok(tele.get("active_backend"))}
+
+
+def _fe_shizu(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    combo = raw.get("combined_shizu_plus_portfolio") or {}
+    proof = raw.get("causality_proof") or {}
+    return {"data_origin": _fe_tok(raw.get("data_origin")), "sleeves": len(raw.get("strategies") or []),
+            "counts_by_verdict": _fe_map(s.get("counts_by_verdict")), "best_oos_strategy": _fe_tok(s.get("best_oos_strategy")),
+            "combined_verdict": _fe_tok(combo.get("verdict")), "combined_oos_sharpe": _fe_num(combo.get("oos_sharpe"), 2),
+            "causal_proof_passed": proof.get("passed") is True}
+
+
+def _fe_infra(raw: dict) -> dict:
+    prim = raw.get("primitives") or {}
+    alt = _fe_get(prim, "solana_alt_and_multipath", "alt_packing_benchmark") or {}
+    sui = prim.get("sui_gas_coin_pool_and_equivocation_guard") or {}
+    nonce = _fe_get(prim, "hyperliquid_nonce_pool_and_v10_l2_scorer", "nonce_pool_status") or {}
+    first = next((v for v in sui.values() if isinstance(v, dict)), {}) if isinstance(sui, dict) else {}
+    gas_pool = (_fe_int(first.get("available_gas_coins")) or 0) + (_fe_int(first.get("active_leases")) or 0)
+    return {"all_primitives_verified": raw.get("all_primitives_verified") is True, "three_plane_isolated": raw.get("three_plane_isolated") is True,
+            "primitives": sorted(k for k in prim if _fe_tok(k))[:6],
+            "solana_alt_legacy_tx_bytes": _fe_int(alt.get("legacy_tx_bytes")), "solana_alt_bytes_saved": _fe_int(alt.get("bytes_saved")),
+            "solana_alt_v0_tx_bytes": (_fe_int(alt.get("legacy_tx_bytes")) - _fe_int(alt.get("bytes_saved"))
+                                       if _fe_int(alt.get("legacy_tx_bytes")) is not None and _fe_int(alt.get("bytes_saved")) is not None else None),
+            "solana_alt_fits_mtu": alt.get("fits_mtu") is True, "sui_gas_pool_n": gas_pool or None,
+            "hl_nonce_slots": _fe_int(nonce.get("total_slots")),
+            "drift_hard_blocked": _fe_get(raw, "hard_lines_enforced", "drift_hard_blocked") is True}
+
+
+def _fe_detective(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    holes = raw.get("holes") or {}
+    statuses: Dict[str, int] = {}
+    for row in holes.values() if isinstance(holes, dict) else ():
+        st = _fe_tok((row or {}).get("status")) if isinstance(row, dict) else None
+        if st:
+            statuses[st] = statuses.get(st, 0) + 1
+    prefixes = s.get("prefix_sha256")
+    return {"holes_total": _fe_int(s.get("holes_total")), "holes_implemented": _fe_int(s.get("holes_implemented")),
+            "causal_prefix_proofs": len(prefixes) if isinstance(prefixes, dict) else 0,
+            "actionable_live_signals": _fe_int(s.get("actionable_live_signals")),
+            "real_data_backtested_count": _fe_int(s.get("real_data_backtested_count")),
+            "families": len(raw.get("families") or {}), "hole_statuses": dict(sorted(statuses.items()))}
+
+
+def _fe_frontiers(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    rows = []
+    for rec in raw.get("frontiers") or []:
+        if not isinstance(rec, dict) or not _fe_tok(rec.get("frontier_id")):
+            continue
+        verdict = rec.get("verdict") or {}
+        rows.append({"id": rec["frontier_id"], "built": rec.get("built") is True, "causal_proof_passed": rec.get("causal_proof_passed") is True,
+                     "real_data_backtested": rec.get("real_data_backtested") is True, "evidence_class": _fe_tok(rec.get("evidence_class")),
+                     "edge_status": _fe_tok(verdict.get("edge_status")), "oos_net_sharpe": _fe_num(verdict.get("oos_net_sharpe"), 2)})
+    return {"frontiers_total": _fe_int(s.get("frontiers_total")), "frontiers_built": _fe_int(s.get("frontiers_built")),
+            "causal_proofs_passed": _fe_int(s.get("causal_proofs_passed")),
+            "real_data_backtested_count": _fe_int(s.get("real_data_backtested_count")),
+            "real_data_premise_tested_count": _fe_int(s.get("real_data_premise_tested_count")),
+            "positive_oos_edges": len(s.get("positive_oos_edges") or []), "honest_headline": _fe_text(s.get("honest_headline")),
+            "frontiers": rows[:8]}
+
+
+def _fe_sweep(raw: dict) -> dict:
+    roll = raw.get("rollup") or {}
+    return {"items": _fe_int(raw.get("n_items")), "by_status": _fe_map(roll.get("by_status")),
+            "closed_measured_fail": _fe_int(roll.get("closed_measured_fail")), "development_passes": _fe_int(roll.get("development_passes")),
+            "owner_blocked": _fe_int(roll.get("owner_blocked")), "promotions_claimed": _fe_int(roll.get("promotions_claimed"))}
+
+
+def _fe_meme(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    return {"modules_built": _fe_int(s.get("modules_built")), "module_ids": [m for m in (_fe_tok(x) for x in s.get("module_ids") or []) if m][:4],
+            "causal_proofs_passed": _fe_int(s.get("causal_proofs_passed")),
+            "negative_leaky_controls_caught": _fe_int(s.get("negative_leaky_controls_caught")),
+            "h1_h2_shield_wired": s.get("h1_h2_shield_wired") is True, "pending_live_feeds_count": _fe_int(s.get("pending_live_feeds_count")),
+            "real_data_backtested_count": _fe_int(s.get("real_data_backtested_count")), "meme_desk_live_armed": raw.get("meme_desk_live_armed") is True}
+
+
+def _fe_kalman(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    return {"pairs_accepted": _fe_int(s.get("pairs_accepted")), "candidates_total": _fe_int(s.get("candidates_total")),
+            "causal_proof_passed": s.get("causal_proof_passed") is True, "edge_status": _fe_tok(s.get("edge_status")),
+            "real_data_backtested": s.get("real_data_backtested") is True, "total_trades": _fe_int(s.get("total_trades"))}
+
+
+def _fe_weather(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    return {"weather_status": _fe_tok(s.get("weather_status")), "h16_causal_proof_passed": s.get("h16_causal_proof_passed") is True,
+            "weather_markets_scored": _fe_int(s.get("weather_markets_scored")), "real_data_edge_claimed": s.get("real_data_edge_claimed") is True,
+            "riskless_pairs_claimed": _fe_int(s.get("riskless_pairs_claimed")),
+            "weather_scored_as_live_edge": s.get("weather_scored_as_live_edge") is True}
+
+
+def _fe_ensemble(raw: dict) -> dict:
+    fs = raw.get("feature_store") or {}
+    cat = fs.get("data_lake_catalog") or {}
+    ml = raw.get("causal_meta_labeler") or {}
+    ens = raw.get("frontier_meta_ensemble") or {}
+    weights = _fe_get(ens, "hrp_allocation", "weights") or {}
+    return {"data_origin": _fe_tok(raw.get("data_origin")),
+            "all_causal_proofs_passed": _fe_get(raw, "constitutional", "all_causal_proofs_passed") is True,
+            "feature_families": _fe_int(fs.get("family_count")), "total_features": _fe_int(fs.get("total_features")),
+            "rows_computed": _fe_int(fs.get("rows_computed")), "lake_domains_cataloged": _fe_int(cat.get("domains_cataloged")),
+            "lake_domains_present": _fe_int(cat.get("domains_present")),
+            "meta_labeler_purged_kfold_passed": _fe_get(ml, "purged_kfold_isolation", "passed") is True,
+            "meta_labeler_causal_passed": _fe_get(ml, "causality_proof", "passed") is True,
+            "meta_labeler_data_origin": _fe_tok(ml.get("data_origin")),
+            "meta_oos_sharpe": _fe_num(_fe_get(ml, "oos_validation", "meta_oos_sharpe"), 2),
+            "hrp_sleeves": len(ens.get("sleeve_names") or []),
+            "hrp_weights": {k: _fe_num(v, 4) for k, v in list(weights.items())[:8] if _fe_tok(k) and _fe_num(v) is not None},
+            "ensemble_causal_passed": _fe_get(ens, "causality_proof", "passed") is True}
+
+
+def _fe_mt5(raw: dict) -> dict:
+    uni = raw.get("universe") or {}
+    return {"mt5_demo_only": raw.get("mt5_demo_only") is True, "mt5_live_execution_blocked": raw.get("mt5_live_execution_blocked") is True,
+            "promotion_claim": _fe_tok(raw.get("promotion_claim")), "account_gate": _fe_tok(_fe_get(raw, "account_gate", "status")),
+            "data_status": _fe_tok(_fe_get(raw, "data", "status")), "registrations": len(raw.get("registrations") or []),
+            "v1_symbols": len(uni.get("v1") or []), "session_symbols": len(uni.get("session") or []),
+            "halt_marker_present": raw.get("halt_marker_present") is True}
+
+
+def _fe_mm(raw: dict) -> dict:
+    iso = raw.get("isolation") or {}
+    route = raw.get("hedge_routing") or {}
+    yld = raw.get("margin_yield") or {}
+    spec = raw.get("locked_spec") or {}
+    quotes = []
+    for q in raw.get("adaptive_quotes") or []:
+        if isinstance(q, dict) and _fe_tok(q.get("symbol")) and len(quotes) < 6:
+            quotes.append({"symbol": q["symbol"], "scenario": _fe_tok(q.get("scenario")), "action": _fe_tok(q.get("action")),
+                           "bid_distance_bp": _fe_num(q.get("bid_distance_bp"), 2), "ask_distance_bp": _fe_num(q.get("ask_distance_bp"), 2),
+                           "reduce_only": q.get("reduce_only") is True, "pulled_sides": len(q.get("pulled_sides") or [])})
+    return {"three_plane_isolated": raw.get("three_plane_isolated") is True and iso.get("isolated") is True,
+            "distinct_planes": iso.get("distinct_planes") is True, "apex_mode": _fe_tok(iso.get("apex_mode")),
+            "builder_mode": _fe_tok(iso.get("builder_mode")), "apex_holds_customer_funds": iso.get("apex_holds_customer_funds") is True,
+            "customer_order_inputs": _fe_int(iso.get("customer_order_inputs")), "is_live_data": raw.get("is_live_data") is True,
+            "data_origin": _fe_tok(raw.get("data_origin")), "quotes": quotes,
+            "hedge_router": {"active_venue_count": _fe_int(route.get("active_venue_count")), "guard_count": _fe_int(route.get("guard_count")),
+                             "drift_status": _fe_tok(route.get("drift_status")), "mt5_status": _fe_tok(route.get("mt5_status")),
+                             "hedge_candidates": len(route.get("hedge_candidate_venue_ids") or [])},
+            "r1_margin_yield": {"idle_margin_usd": _fe_num(yld.get("idle_margin_usd"), 2), "deployable_usd": _fe_num(yld.get("deployable_usd"), 2),
+                                "net_carry_bps_on_idle": _fe_num(yld.get("blended_net_carry_bps_on_idle"), 2),
+                                "rate_map_supplied": bool(yld.get("allocations")) or yld.get("cheapest_borrow") is not None,
+                                "orders_submitted": _fe_int(yld.get("orders_submitted"))},
+            "fees": {"perp_builder_fee_bp": _fe_num(spec.get("perp_builder_fee_bp")), "all_in_taker_bp": _fe_num(spec.get("all_in_taker_bp")),
+                     "spot_builder_fee_bp": _fe_num(spec.get("spot_builder_fee_bp"))}}
+
+
+def _fe_bridge(raw: dict) -> dict:
+    s = raw.get("summary") or {}
+    ctx = raw.get("context_summary") or {}
+    posture = ctx.get("posture") or {}
+    guards = ctx.get("venue_guards") or {}
+    tiers = {}
+    for name, rec in (raw.get("tiers") or {}).items():
+        if _fe_tok(name) and isinstance(rec, dict):
+            tiers[name] = {"tier": _fe_int(rec.get("tier")), "live_actionable": len(rec.get("live_actionable_ids") or []),
+                           "shadow": len(rec.get("shadow_ids") or []), "rejected": _fe_int(rec.get("rejected_count")),
+                           "live_contribution_usd": _fe_num(rec.get("live_contribution_usd"), 2),
+                           "shadow_contribution_usd": _fe_num(rec.get("shadow_contribution_usd"), 2)}
+    actions = []
+    for queue_name in ("live_actionable_queue", "shadow_model_queue"):
+        for e in raw.get(queue_name) or []:
+            if len(actions) >= 6 or not isinstance(e, dict):
+                continue
+            actions.append({"queue": _fe_tok(e.get("queue")), "tier": _fe_int(e.get("tier")), "symbol": _fe_tok(e.get("symbol")),
+                            "venue": _fe_tok(e.get("venue")), "desk": _fe_tok(e.get("desk_id")), "direction": _fe_tok(e.get("direction")),
+                            "net_edge_bp": _fe_num(e.get("net_edge_bp"), 2), "evidence_class": _fe_tok(e.get("evidence_class")),
+                            "execution_state": _fe_tok(e.get("execution_state")), "order_capable": False})
+    avoided = Decimal(0)
+    for grp_list in ((raw.get("center_book") or {}).get("live_actionable") or [], (raw.get("center_book") or {}).get("shadow_model") or []):
+        for g in grp_list:
+            v = _fe_num(g.get("avoided_cost_usd")) if isinstance(g, dict) else None
+            avoided += Decimal(v) if v is not None else 0
+    sources = [x for x in raw.get("sources") or [] if isinstance(x, dict)]
+    return {"live_actionable_count": _fe_int(s.get("live_actionable_count")), "shadow_model_count": _fe_int(s.get("shadow_model_count")),
+            "rejected_count": _fe_int(s.get("rejected_count")), "live_order_count": _fe_int(s.get("live_order_count")),
+            "reason_counts": _fe_map(s.get("reason_counts")), "evidence_class_counts": _fe_map(s.get("evidence_class_counts")),
+            "global_veto": "NEW_RISK_BLOCKED" if posture.get("new_risk_entries_blocked") is True else "CLEAR",
+            "defcon": _fe_tok(posture.get("defcon")), "veto_stages": len(raw.get("vetoes_pipeline") or []),
+            "hard_blocked_venues": [v for v in (_fe_tok(x) for x in guards.get("hard_blocked") or []) if v][:4],
+            "demo_only_venues": [v for v in (_fe_tok(x) for x in guards.get("demo_only") or []) if v][:4],
+            "center_book_groups": _fe_int(s.get("center_book_groups")),
+            "center_book_crossed_notional_usd": _fe_num(s.get("center_book_crossed_notional_usd"), 2),
+            "center_book_avoided_cost_usd": _fe_num(avoided, 2),
+            "sources_verified": sum(1 for x in sources if x.get("integrity_verified") is True), "sources_total": len(sources),
+            "tiers": tiers, "top_actions": actions, "execution_label": _FE_PAPER_LABEL}
+
+
+_FE_EXTRACTORS = {
+    "atomic_flash_loan_engine": _fe_flash, "shizu_plus_alpha_lab": _fe_shizu, "nextgen_zero_cap_infra_kit": _fe_infra,
+    "detective_file_h1_h16": _fe_detective, "missed_frontiers_f01_f08": _fe_frontiers, "sweep_14c_closure": _fe_sweep,
+    "meme_m7_m10_expansion": _fe_meme, "hl_kalman_statarb": _fe_kalman, "prediction_weather_live_edge": _fe_weather,
+    "frontier_ml_ensemble": _fe_ensemble, "mt5_demo_desk": _fe_mt5, "intafaced_mm_desk": _fe_mm, "cross_desk_alpha_bridge": _fe_bridge,
+}
+
+
+def _fe_as_of(raw: dict) -> Optional[int]:
+    for key in ("as_of_ms", "generated_at_ms", "now_ms", "generated_at_ms_pc"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 9_999_999_999_999:
+            return val
+    return None
+
+
+def _frontier_engine_row(base: Path, stage: int, spec: Tuple[str, str, str, str, str, str]) -> dict:
+    key, fname, schema, wave, label, cls = spec
+    row = {"key": key, "stage": stage, "wave": wave, "label": label, "evidence_class": cls, "status": "not_built",
+           "verified": False, "sha12": None, "as_of_ms": None, "summary": {}}
+    kind, parsed = _snapshot(base / fname)
+    if kind == "missing":
+        return row
+    raw = parsed.raw if parsed is not None else None
+    if (not isinstance(raw, dict) or raw.get("schema") != schema or raw.get("paper_shadow_only") is not True
+            or raw.get("live_order_capable") is not False or not _fe_seal_ok(raw)):
+        row["status"] = "tampered"
+        return row
+    try:
+        summary = _FE_EXTRACTORS[key](raw)
+    except Exception:  # noqa: BLE001 - a malformed but sealed body shows no numbers, never a crash
+        summary = {}
+    row.update(status="verified", verified=True, sha12=str(raw["snapshot_sha256"])[:12].lower(), as_of_ms=_fe_as_of(raw), summary=summary)
+    return row
+
+
+def _build_frontier_engines_summary(base: Path) -> dict:
+    rows = [_frontier_engine_row(base, 27 + i, spec) for i, spec in enumerate(_FRONTIER_ENGINE_SNAPSHOTS)]
+    engines = {r["key"]: r for r in rows}
+    counts = {st: sum(1 for r in rows if r["status"] == st) for st in ("verified", "not_built", "tampered")}
+
+    def part(key: str) -> dict:
+        r = engines[key]
+        return {"status": r["status"], "sha12": r["sha12"], **(r["summary"] if r["verified"] else {})}
+
+    bridge, frontiers, detective = part("cross_desk_alpha_bridge"), part("missed_frontiers_f01_f08"), part("detective_file_h1_h16")
+    sweep, mm = part("sweep_14c_closure"), part("intafaced_mm_desk")
+    strip = [
+        {"id": "engines", "label": "Engines sealed", "value": f"{counts['verified']}/{len(rows)}",
+         "tone": "ok" if counts["verified"] == len(rows) else ("crit" if counts["tampered"] else "warn")},
+        {"id": "fusion", "label": "Fusion queue", "value": (f"{bridge.get('live_actionable_count', 0)} live · {bridge.get('shadow_model_count', 0)} shadow"
+                                                           if bridge["status"] == "verified" else bridge["status"].replace("_", " ")),
+         "tone": "ok" if bridge["status"] == "verified" else "warn"},
+        {"id": "edges", "label": "Structural edges", "value": (f"F {frontiers.get('causal_proofs_passed', 0)}/{frontiers.get('frontiers_total', 0)} · "
+                                                               f"H {detective.get('holes_implemented', 0)}/{detective.get('holes_total', 0)}"),
+         "tone": "ok" if frontiers["status"] == "verified" and detective["status"] == "verified" else "warn"},
+        {"id": "orders", "label": "Live orders", "value": "0", "tone": "ok"},
+    ]
+    return {
+        "schema": FRONTIER_ENGINES_V22_1_SCHEMA, "version": FRONTIER_ENGINES_V22_1_VERSION, "available": counts["verified"] > 0,
+        "paper_shadow_only": True, "live_order_capable": False, "live_order_count": 0, "execution_label": _FE_PAPER_LABEL,
+        "edition_scope": "prime_and_intafaced_only", "terminal_edition_visible": False,
+        "engines_total": len(rows), "engines_verified": counts["verified"], "engines_not_built": counts["not_built"],
+        "engines_tampered": counts["tampered"], "executive_strip": strip, "engines": engines,
+        "cross_desk_alpha_bridge": bridge,
+        "structural_edges": {"detective_file": detective, "missed_frontiers": frontiers, "sweep_14c": sweep},
+        "zero_cap_hot_path": {"flash_loan": part("atomic_flash_loan_engine"), "shizu_plus": part("shizu_plus_alpha_lab"),
+                              "infra_kit": part("nextgen_zero_cap_infra_kit")},
+        "pillars_quant": {"p11_weather": part("prediction_weather_live_edge"), "p12_meme": part("meme_m7_m10_expansion"),
+                          "p14_kalman": part("hl_kalman_statarb"), "quant_ml": part("frontier_ml_ensemble"), "mt5_demo": part("mt5_demo_desk")},
+        "intafaced_mm_desk": mm,
+    }
+
+
+def frontier_wave40_41_engines_summary(state_dir: Optional[Path] = None) -> dict:
+    """Viewer-safe, verified roll-up of the 13 Wave 40–41 snapshots, cached against their (mtime_ns, size) signatures."""
+    base = Path(state_dir) if state_dir is not None else STATE
+    sigs = tuple(_file_signature(base / spec[1]) for spec in _FRONTIER_ENGINE_SNAPSHOTS)
+    key = (str(base.absolute()), sigs)
+    with _FRONTIER_ENGINES_LOCK:
+        cached = _FRONTIER_ENGINES_CACHE.get("entry")
+        if cached is not None and cached[0] == key:
+            return json.loads(cached[1])
+    out = _build_frontier_engines_summary(base)
+    try:
+        wire = json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return out
+    if tuple(_file_signature(base / spec[1]) for spec in _FRONTIER_ENGINE_SNAPSHOTS) == sigs:   # no writer raced the read
+        with _FRONTIER_ENGINES_LOCK:
+            _FRONTIER_ENGINES_CACHE["entry"] = (key, wire)
+    return json.loads(wire)
+
+
 # ------------------------------------------------------------------------------------------------ the front page
 @_redaction_topics()
 def overview() -> dict:
@@ -11004,6 +11410,11 @@ def overview() -> dict:
            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief()}
     out.update(ops_telemetry(_overview=out))
     out["alert_triage"] = out["intel_workbench"]["alert_triage"]
+    try:
+        out["frontier_engines_v22_1"] = frontier_wave40_41_engines_summary()
+    except Exception as e:  # noqa: BLE001 - the front page never fails on one roll-up
+        out["frontier_engines_v22_1"] = {"schema": FRONTIER_ENGINES_V22_1_SCHEMA, "available": False,
+                                         "error": _safe_telemetry_str(type(e).__name__)}
     return out
 
 

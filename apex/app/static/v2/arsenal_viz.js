@@ -2833,8 +2833,12 @@
 
   /* ------------------------------------------------------------------ 5. Live SVI Options Surface View */
   function renderOptionsView(payload, opts) {
-    const p = payload && typeof payload === "object" ? payload : {};
     const o = opts && typeof opts === "object" ? opts : {};
+    // Wave 41-F defense in depth (beside app.js's Wave 40-E pre-scrub): the licensed APEX TERMINAL edition never draws our tail-hedge
+    // plan (budget, legs, equity, funding surplus), whatever payload it is handed.
+    const licensed = o.licensed === true || fosEdition(o) === "terminal";
+    const p0 = payload && typeof payload === "object" ? payload : {};
+    const p = licensed ? Object.assign({}, p0, { tail_hedge_plan: {} }) : p0;
     const T = resolveTheme(o);
     const matFilter = String(o.maturity || "ALL").toUpperCase();
 
@@ -2920,16 +2924,18 @@
           T,
           "data-ar-opt-kpi"
         ) +
-        kpiTile(
-          "tail_budget",
-          "Tail-Hedge Funding Budget",
-          "<=" + fmtPct(allocFrac, 0, false) + " · $0 Principal",
-          "Spent " + fmtUsd(hedge.total_cost_usd, false) + " / " + fmtUsd(hedge.available_budget_usd, false) +
-            " · Borrowed " + fmtUsd(principalBorrowed, false),
-          principalBorrowed <= 0 ? ("var(--accent," + T.accent + ")") : ("var(--down," + T.down + ")"),
-          T,
-          "data-ar-opt-kpi"
-        ) +
+        (licensed
+          ? ""
+          : kpiTile(
+            "tail_budget",
+            "Tail-Hedge Funding Budget",
+            "<=" + fmtPct(allocFrac, 0, false) + " · $0 Principal",
+            "Spent " + fmtUsd(hedge.total_cost_usd, false) + " / " + fmtUsd(hedge.available_budget_usd, false) +
+              " · Borrowed " + fmtUsd(principalBorrowed, false),
+            principalBorrowed <= 0 ? ("var(--accent," + T.accent + ")") : ("var(--down," + T.down + ")"),
+            T,
+            "data-ar-opt-kpi"
+          )) +
         kpiTile(
           "lookahead",
           "Lookahead Causality Audit",
@@ -3113,7 +3119,9 @@
           "</div>" +
         "</section>" +
 
-        '<section class="card" data-ar-opt-section="crash-ladder" style="padding:18px 20px;border-radius:14px;background:var(--card,' + T.card + ');border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:14px;">' +
+        (licensed
+          ? ""
+          : '<section class="card" data-ar-opt-section="crash-ladder" style="padding:18px 20px;border-radius:14px;background:var(--card,' + T.card + ');border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:14px;">' +
           '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">' +
             '<div style="display:flex;flex-direction:column;gap:3px;min-width:0;">' +
               '<h2 style="margin:0;font-size:16px;font-weight:700;color:var(--text,' + T.text + ');">Funding-Financed OTM Put Crash Insurance (-10% to -50% Shocks)</h2>' +
@@ -3157,7 +3165,7 @@
               "<tbody>" + crashRowsHtml + "</tbody>" +
             "</table>" +
           "</div>" +
-        "</section>" +
+        "</section>") +
       "</div>"
     );
   }
@@ -3177,7 +3185,10 @@
     const state = {
       theme: String(o.theme || "obsidian-acid"),
       maturity: String(o.maturity || "ALL").toUpperCase(),
+      licensed: o.licensed === true,
+      viewer: o.viewer === true,
     };
+    if (o.edition !== undefined) state.edition = o.edition;
 
     function rerender() {
       containerEl.innerHTML = renderOptionsView(currentPayload, state);
