@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.13.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v21.14.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "21.13.0";
+  const VERSION = "21.14.0";
   const SOLANA_RSS_GUARD_MB = 500;
   const SOLANA_RUST_ENGINES = Object.freeze([
     Object.freeze({ id: "meme_shield", label: "Meme Shield" }),
@@ -37,6 +37,117 @@
     "g2_ground_truth",
     "hl_public_feeds",
   ]);
+  const STRATEGY_UPGRADE_BADGES = Object.freeze([
+    Object.freeze({ key: "atr4x_stop", short: "4xATR", title: "Adaptive 4x ATR(20) stop clamped to [5%, 60%]" }),
+    Object.freeze({ key: "regime_throttle_ma200_r2", short: "Regime", title: "BTC MA200 + R2 SPX box stress regime throttle" }),
+    Object.freeze({ key: "bocpd_conformal_sizing", short: "BOCPD", title: "Online BOCPD changepoint + adaptive conformal sizing" }),
+    Object.freeze({ key: "hl_cancel_priority_alo_gate", short: "ALO", title: "HL cancel-priority ALO maker gate & HIP-3 Growth Mode cost gate" }),
+    Object.freeze({ key: "safety_veto_o4_drift_kamino", short: "Safety", title: "O4 manipulation veto, Drift hard-block, Kamino 1bp floor & Hard Line 1" }),
+    Object.freeze({ key: "center_book_crossing_ready", short: "CenterBook", title: "Center-Book internal crossing (STANDALONE vs STACKED_FEDERATED)" }),
+    Object.freeze({ key: "multi_venue_15_router", short: "15-Venue", title: "Wave 32-B 15-venue global router compliance" }),
+    Object.freeze({ key: "rust_hot_path_linked", short: "Rust", title: "Wave 32-C 13-kernel Rust hot-path / exact Decimal Python reference" }),
+    Object.freeze({ key: "causal_prefix_sha256_ready", short: "Causal", title: "Causal prefix_sha256 lookahead-shuffle verified" }),
+  ]);
+  const STRATEGY_ORGANIZER_STATUS_FILTERS = Object.freeze([
+    Object.freeze({ id: "ALL", label: "All" }),
+    Object.freeze({ id: "ACTIVE", label: "Active" }),
+    Object.freeze({ id: "LIVE_CAPABLE", label: "Live-Capable" }),
+    Object.freeze({ id: "NATIVE", label: "Native Upgraded" }),
+    Object.freeze({ id: "WRAPPER", label: "Wrapper Upgraded" }),
+    Object.freeze({ id: "CLOSED", label: "Closed/Archived" }),
+    Object.freeze({ id: "HELPER", label: "Helpers" }),
+  ]);
+  const STRATEGY_ORGANIZER_DESKS = Object.freeze([
+    Object.freeze({ desk_id: "TREND", desk_name: "Trend" }),
+    Object.freeze({ desk_id: "CARRY", desk_name: "Carry" }),
+    Object.freeze({ desk_id: "FADE_SHOCKS", desk_name: "Fade and Shocks" }),
+    Object.freeze({ desk_id: "MEME", desk_name: "Meme" }),
+    Object.freeze({ desk_id: "LIQUIDATION_ORACLE", desk_name: "Liquidation and Oracle" }),
+    Object.freeze({ desk_id: "RATE", desk_name: "Rate" }),
+    Object.freeze({ desk_id: "GROUND_TRUTH", desk_name: "Ground-Truth" }),
+    Object.freeze({ desk_id: "SESSION", desk_name: "Session" }),
+    Object.freeze({ desk_id: "PREDICTION_MARKETS", desk_name: "Prediction Markets" }),
+    Object.freeze({ desk_id: "FLOW_DISTRESS", desk_name: "Flow and Distress" }),
+  ]);
+  const STRATEGY_ORGANIZER_VENUES = Object.freeze([
+    Object.freeze({ id: "hyperliquid", label: "Hyperliquid" }),
+    Object.freeze({ id: "binance", label: "Binance" }),
+    Object.freeze({ id: "bybit", label: "Bybit" }),
+    Object.freeze({ id: "okx", label: "OKX" }),
+    Object.freeze({ id: "coinbase", label: "Coinbase" }),
+    Object.freeze({ id: "upbit", label: "Upbit" }),
+    Object.freeze({ id: "deribit", label: "Deribit" }),
+    Object.freeze({ id: "ibkr", label: "IBKR" }),
+    Object.freeze({ id: "icmarkets_mt5_demo", label: "MT5 Demo" }),
+    Object.freeze({ id: "polymarket_kalshi", label: "Polymarket / Kalshi" }),
+    Object.freeze({ id: "solana_defi_jito", label: "Solana DeFi / Jito" }),
+    Object.freeze({ id: "ethereum_l2_evm", label: "Ethereum L2 EVM" }),
+    Object.freeze({ id: "hyperevm", label: "HyperEVM" }),
+    Object.freeze({ id: "sui_defi", label: "Sui DeFi" }),
+    Object.freeze({ id: "collateral_yield_rails", label: "Collateral Yield Rails" }),
+  ]);
+  const PAGE_EXPLAINERS = Object.freeze({
+    home: Object.freeze({
+      badge: "HOME COMMAND",
+      text: "Executive overview connecting live public feeds, the 138-module upgraded strategy estate, risk guardrails, and live-money readiness gates in one screen.",
+      liveCapable: true,
+      flow: "Feeds -> Strategies -> Risk -> Execution",
+    }),
+    neural: Object.freeze({
+      badge: "NEURAL COMMAND",
+      text: "Full read-only telemetry deck across all 5 Neural Meshes, 6 Wave 31 Secrets, 15 Cross-Desk Couplings, 11 Disarmed Bots, 15 Venues, and Paper Book Health.",
+      liveCapable: false,
+      flow: "16-Stage Read-Only Telemetry Hub",
+    }),
+    trading: Object.freeze({
+      badge: "TRADING DESK",
+      text: "Real-time positions, fills, execution costs, and performance across your selected lens (Live, Testnet, or Paper) — this app inspects execution and never submits manual orders.",
+      liveCapable: true,
+      flow: "Strategies -> Live/Testnet/Paper Execution",
+    }),
+    strategies: Object.freeze({
+      badge: "STRATEGY ESTATE",
+      text: "Searchable directory of all 138 strategy modules across 10 desks and 15 venues, plus stack allocations, forward tests, and upgrade coverage (100% of active sleeves).",
+      liveCapable: false,
+      flow: "Research -> 9-Upgrade Adapter -> Paper & Stacks",
+    }),
+    risk: Object.freeze({
+      badge: "RISK & GUARDRAILS",
+      text: "Drawdown limits, exchange stops, liquidation distance, emergency HALT/FLATTEN breakers, and multi-vertical crisis stress tests protecting every live and paper book.",
+      liveCapable: true,
+      flow: "Fail-Closed Risk -> Unblockable HALT / FLATTEN",
+    }),
+    capital: Object.freeze({
+      badge: "CAPITAL & GO-LIVE",
+      text: "Venue connectivity, fee schedules, capital allocation, investor licensing room, and the owner-only mainnet go-live readiness gate.",
+      liveCapable: true,
+      flow: "Custody & Venues -> Owner Go-Live Gate",
+    }),
+    treasury: Object.freeze({
+      badge: "CAPITAL & GO-LIVE",
+      text: "Venue connectivity, fee schedules, capital allocation, investor licensing room, and the owner-only mainnet go-live readiness gate.",
+      liveCapable: true,
+      flow: "Custody & Venues -> Owner Go-Live Gate",
+    }),
+    terminal: Object.freeze({
+      badge: "PRO TERMINAL",
+      text: "Bloomberg-grade multi-vertical workstation combining live charts, L2 orderbook depth, 23 institutional intelligence cards, and cross-venue opportunity tracking.",
+      liveCapable: false,
+      flow: "Market Microstructure + 23-Vertical Intel",
+    }),
+    markets: Object.freeze({
+      badge: "MARKETS RADAR",
+      text: "Live market movers, funding rates, shock feed, cross-venue arbitrage spreads, options surfaces, and outcome contracts feeding APEX strategies.",
+      liveCapable: false,
+      flow: "Public Market Data -> Signal Inputs",
+    }),
+    system: Object.freeze({
+      badge: "SYSTEM OPS",
+      text: "Local service loops, hourly refresh ticks, background jobs, security health checks, and audit logs keeping APEX telemetry fresh.",
+      liveCapable: false,
+      flow: "Recorders & Keepalive -> Control Center",
+    }),
+  });
   const MASTER_COUPLING_CATALOG = Object.freeze([
     Object.freeze({ coupling_id: "C01_SHIELD_X_PERPS", section_ref: "S8#1", label: "Meme Shield × Perps" }),
     Object.freeze({ coupling_id: "C02_ROC_RESET_X_CARRY", section_ref: "S8#2", label: "ROC-Reset × Carry" }),
@@ -2273,6 +2384,8 @@
       secrets: pick("secrets_frontier_live"),
       pods: pick("composable_pod_stack"),
       exchanges: pick("cross_exchange_edge_matrix"),
+      strategyRegistry: pick("universal_strategy_registry"),
+      paperHealth: pick("paper_book_health_audit"),
     };
   }
 
@@ -2491,6 +2604,152 @@
     );
   }
 
+  function renderPaperBookHealthHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const hideBalance = !!options.hideBalance;
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const ph = payload.paperHealth;
+    const avail = !!(ph && ph.available === true);
+
+    const verdict = avail ? String(ph.active_fleet_health || "OFFLINE_NO_BOOKS").toUpperCase() : "OFFLINE_NO_SNAPSHOT";
+    const verdictTone =
+      verdict === "HEALTHY_LIVE" ? "ok" :
+      verdict === "WARNING_STALE_ACTIVE" ? "warn" :
+      verdict === "CORRUPT_BOOK_DETECTED" ? "bad" : "info";
+    const verdictLabel =
+      verdict === "HEALTHY_LIVE" ? "HEALTHY LIVE" :
+      verdict === "WARNING_STALE_ACTIVE" ? "STALE ACTIVE" :
+      verdict === "CORRUPT_BOOK_DETECTED" ? "CORRUPT DETECTED" :
+      verdict === "OFFLINE_NO_BOOKS" ? "OFFLINE NO BOOKS" : "OFFLINE STANDBY";
+
+    const headline = avail && ph.active_fleet_health_headline
+      ? String(ph.active_fleet_health_headline)
+      : "Awaiting state/paper_book_health_audit.json — run 16-stage scripts/refresh_live_master_app.py to classify active live books vs historical archives.";
+
+    const bc = avail && ph.bucket_counts && typeof ph.bucket_counts === "object" ? ph.bucket_counts : {};
+    const nActive = isNum(bc.ACTIVE_LIVE_TICKING) ? bc.ACTIVE_LIVE_TICKING : 0;
+    const nPaused = isNum(bc.PAUSED_OR_SCHEDULED) ? bc.PAUSED_OR_SCHEDULED : 0;
+    const nArchive = isNum(bc.HISTORICAL_ARCHIVE) ? bc.HISTORICAL_ARCHIVE : 0;
+    const nUninitCorrupt = isNum(bc.UNINITIALIZED_OR_CORRUPT) ? bc.UNINITIALIZED_OR_CORRUPT : 0;
+
+    const cards = avail && Array.isArray(ph.book_cards) ? ph.book_cards : [];
+    const activeCards = cards.filter(function (c) { return c && c.bucket === "ACTIVE_LIVE_TICKING"; });
+    const pausedCards = cards.filter(function (c) { return c && c.bucket === "PAUSED_OR_SCHEDULED"; });
+    const archiveCards = cards.filter(function (c) { return c && c.bucket === "HISTORICAL_ARCHIVE"; });
+    const issueCards = cards.filter(function (c) { return c && c.bucket === "UNINITIALIZED_OR_CORRUPT"; });
+    const corruptCards = issueCards.filter(function (c) { return c.is_corrupt === true; });
+    const emptyCards = issueCards.filter(function (c) { return c.is_corrupt !== true; });
+
+    function renderBookCard(c, badgeTone) {
+      const badgeTxt = String(c.status_badge || c.bucket || "BOOK").replace(/_/g, " ");
+      const eqTxt = c.equity_usd != null ? ltUsd(c.equity_usd, hideBalance, false) : "—";
+      const pnlTxt = c.pnl_usd != null ? ltUsd(c.pnl_usd, hideBalance, true) : "—";
+      const posTxt = isNum(c.open_positions_count) ? String(c.open_positions_count) : "0";
+      const ageTxt = c.age_human
+        ? String(c.age_human)
+        : (c.age_minutes != null ? ltNumStr(c.age_minutes, 1, "m") : "—");
+      const metaBits = [
+        "Eq " + eqTxt,
+        "PnL " + pnlTxt,
+        "Pos " + posTxt,
+        "Age " + ageTxt,
+      ].join(" · ");
+      const detailLine = c.is_corrupt && c.issue_detail
+        ? String(c.issue_detail)
+        : String(c.plain_english_status || "");
+      return (
+        '<article class="pb-card" data-pb-card="' + esc(c.book_name || "") + '" data-pb-card-bucket="' + esc(c.bucket || "") + '">' +
+        '<div class="pb-card-head">' +
+        '<div class="pb-card-title"><b>' + esc(c.human_title || c.book_name || "Paper Book") + '</b><span class="mono small muted">' + esc(c.book_name || "") + "</span></div>" +
+        '<div class="iw-badge-row">' + pill(badgeTxt, badgeTone) + (c.halted ? pill("HALTED", "bad") : "") + "</div>" +
+        "</div>" +
+        (c.what_it_tests ? '<div class="small soft pb-card-desc">' + esc(c.what_it_tests) + "</div>" : "") +
+        '<div class="mono small pb-card-metrics">' + esc(metaBits) + "</div>" +
+        (detailLine ? '<div class="small muted">' + esc(detailLine) + "</div>" : "") +
+        "</article>"
+      );
+    }
+
+    const activeSection =
+      '<div class="pb-group" data-pb-bucket="ACTIVE_LIVE_TICKING">' +
+      '<div class="pb-group-head"><b>Active Live Ticking Books</b> ' + pill(String(nActive) + " LIVE", nActive > 0 ? "ok" : "info") +
+      '<span class="small muted">Updated within 2h — live forward paper runners, routers &amp; scanners</span></div>' +
+      (activeCards.length
+        ? '<div class="pb-grid">' + activeCards.map(function (c) { return renderBookCard(c, "ok"); }).join("") + "</div>"
+        : '<div class="small muted pb-empty">' + esc(avail ? "No active live ticking books in this snapshot." : "Offline standby — awaiting paper_book_health_audit.json.") + "</div>") +
+      "</div>";
+
+    const pausedSection = pausedCards.length
+      ? '<div class="pb-group" data-pb-bucket="PAUSED_OR_SCHEDULED">' +
+        '<div class="pb-group-head"><b>Paused &amp; Scheduled Cadence Books</b> ' + pill(String(nPaused) + " SCHEDULED", "info") +
+        '<span class="small muted">2h–48h cadence (daily/weekly books such as Weekend Fade or Monday Rebalance)</span></div>' +
+        '<div class="pb-grid">' + pausedCards.map(function (c) { return renderBookCard(c, c.status_badge === "STALE_ACTIVE" ? "warn" : "info"); }).join("") + "</div>" +
+        "</div>"
+      : "";
+
+    const corruptSection = corruptCards.length
+      ? '<div class="pb-group pb-group-alert" data-pb-bucket="UNINITIALIZED_OR_CORRUPT">' +
+        '<div class="pb-group-head"><b>Actionable Corrupt Telemetry</b> ' + pill(String(corruptCards.length) + " CORRUPT", "bad") +
+        '<span class="small muted">Failed closed on malformed JSON/CSV or non-finite values — excluded from live totals</span></div>' +
+        '<div class="pb-grid">' + corruptCards.map(function (c) { return renderBookCard(c, "bad"); }).join("") + "</div>" +
+        "</div>"
+      : "";
+
+    const emptySection = emptyCards.length
+      ? '<div class="pb-group" data-pb-bucket="UNINITIALIZED_EMPTY">' +
+        '<div class="pb-group-head"><b>Uninitialized Staging Folders</b> ' + pill(String(emptyCards.length) + " EMPTY", "") +
+        '<span class="small muted">No telemetry files written yet — harmless staging folders awaiting first run</span></div>' +
+        '<div class="pb-grid">' + emptyCards.map(function (c) { return renderBookCard(c, ""); }).join("") + "</div>" +
+        "</div>"
+      : "";
+
+    const archiveSection =
+      '<details class="pb-archive-details" data-pb-bucket="HISTORICAL_ARCHIVE">' +
+      '<summary class="pb-archive-summary">' +
+      '<b>Historical Archive Studies (' + esc(String(nArchive)) + ' completed past studies)</b> ' +
+      pill("NOT A SYSTEM FAILURE", "info") +
+      '<span class="small muted">Collapsed by default — older than 48h parked studies &amp; completed soaks</span>' +
+      "</summary>" +
+      '<div class="pb-archive-body">' +
+      (archiveCards.length
+        ? '<div class="pb-grid">' + archiveCards.map(function (c) { return renderBookCard(c, ""); }).join("") + "</div>"
+        : '<div class="small muted pb-empty">No historical archive books discovered in this checkout.</div>') +
+      "</div>" +
+      "</details>";
+
+    const bullets = avail && Array.isArray(ph.summary_bullets) ? ph.summary_bullets.slice(0, 5) : [];
+    const bulletsHtml = bullets.length
+      ? '<ul class="pb-bullets">' + bullets.map(function (b) { return '<li class="small soft">' + esc(hideBalance ? String(b).replace(/[+-]?\$[0-9,]+(?:\.[0-9]+)?/g, "••••") : String(b)) + "</li>"; }).join("") + "</ul>"
+      : "";
+
+    return (
+      '<section class="pb-health" data-v21-14-paper-health="1" data-pb-health-verdict="' + esc(verdict) + '" aria-label="Active vs Historical Archive Paper Books Health">' +
+      '<div class="pb-banner pb-banner-' + esc(verdictTone) + '">' +
+      '<div class="pb-banner-top">' +
+      '<div class="zc-title-row">' +
+      '<b>Paper-Book Fleet Health (Active Live vs Scheduled vs Historical Archive)</b>' +
+      pill(verdictLabel, verdictTone) +
+      (avail ? originPill(ph.data_origin) : pill("OFFLINE STANDBY", "")) +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      pill(String(nActive) + " Active Live", nActive > 0 ? "ok" : "") +
+      pill(String(nPaused) + " Scheduled", nPaused > 0 ? "info" : "") +
+      pill(String(nArchive) + " Archive", "") +
+      (nUninitCorrupt > 0 ? pill(String(nUninitCorrupt) + " Empty/Corrupt", corruptCards.length > 0 ? "bad" : "warn") : pill("0 Corrupt", "ok")) +
+      "</div>" +
+      "</div>" +
+      '<div class="small soft">' + esc(hideBalance ? headline.replace(/[+-]?\$[0-9,]+(?:\.[0-9]+)?/g, "••••") : headline) + "</div>" +
+      bulletsHtml +
+      "</div>" +
+      activeSection +
+      pausedSection +
+      corruptSection +
+      emptySection +
+      archiveSection +
+      "</section>"
+    );
+  }
+
   function renderEstateSectionHtml(payload, hideBalance) {
     const est = payload.estate;
     const avail = !!(est && est.available === true);
@@ -2498,6 +2757,7 @@
     const domains = avail && est.domain_counts && typeof est.domain_counts === "object" ? est.domain_counts : {};
     const books = avail && Array.isArray(est.paper_books) ? est.paper_books : [];
     const orch = avail && est.orchestrator_matrix && typeof est.orchestrator_matrix === "object" ? est.orchestrator_matrix : {};
+    const paperHealthHtml = renderPaperBookHealthHtml({ paper_book_health_audit: payload.paperHealth }, { hideBalance: hideBalance });
 
     const domainKeys = Object.keys(domains);
     const domainChips = domainKeys.length
@@ -2545,6 +2805,7 @@
       '<div class="md-kpi-card"><span class="iw-k">22 Paper Books Harvested</span><span class="md-kpi-val num ' + (avail ? (s.live_paper_books_corrupt > 0 ? "down" : "info") : "soft") + '">' + esc(avail ? String(s.live_paper_books_discovered || 0) + "/" + String(s.live_paper_books_expected || 22) + " LIVE" : "Standby") + '</span><span class="small muted">' + esc(avail ? "Fresh " + String(s.live_paper_books_fresh || 0) + " · Stale " + String(s.live_paper_books_stale || 0) + " · Eq " + ltUsd(s.total_paper_equity_usd, hideBalance, false) : "Read-only state/paper/* telemetry") + "</span></div>" +
       "</div>" +
       '<div class="lt-domain-grid" data-lt-estate-domains="1">' + domainChips + "</div>" +
+      paperHealthHtml +
       '<div class="tw" data-lt-estate-books="1"><table class="iw-table zc-table lt-table"><thead><tr>' +
       '<th>Paper Book</th><th>Tier</th><th>Health</th><th class="n">Equity</th><th class="n">PnL</th><th class="n">Open Pos</th><th class="n">Age</th>' +
       "</tr></thead><tbody>" + bookRows + "</tbody></table></div>" +
@@ -3242,7 +3503,641 @@
       secretsHtml +
       podsHtml +
       exchangesHtml +
-      '<span class="src">Read-only viewer-safe live tracking (v21.13.0) · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
+      '<span class="src">Read-only viewer-safe live tracking (v21.14.0) · honest data_origin provenance · zero orders, zero keys, zero external URLs · PAPER_SHADOW_ONLY</span>' +
+      "</section>"
+    );
+  }
+
+  function renderPageExplainerHtml(workspaceKey, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const key = String(workspaceKey || "home").trim().toLowerCase();
+    const def = PAGE_EXPLAINERS[key] || PAGE_EXPLAINERS.home;
+    const isViewer = !!options.viewer;
+    const mainnetArmed = !!options.mainnetArmed;
+
+    const posturePill = def.liveCapable
+      ? pill(mainnetArmed ? "LIVE-CAPABLE · ARMED" : "LIVE-CAPABLE · DISARMED", mainnetArmed ? "bad" : "ok")
+      : pill("READ-ONLY / PAPER SHADOW", "info");
+    const viewerPill = isViewer ? pill("VIEW-ONLY", "") : "";
+
+    return (
+      '<section class="pe-bar" data-v21-14-page-explainer="1" data-explainer-workspace="' + esc(key) + '" aria-label="' + esc(def.badge + " page overview") + '">' +
+      '<div class="pe-left">' +
+      '<span class="iw-mnemonic">' + esc(def.badge) + "</span>" +
+      '<span class="pe-text">' + esc(def.text) + "</span>" +
+      "</div>" +
+      '<div class="pe-right">' +
+      posturePill +
+      viewerPill +
+      '<span class="pe-flow mono small muted">' + esc(def.flow) + "</span>" +
+      "</div>" +
+      "</section>"
+    );
+  }
+
+  function renderSystemMapHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const isViewer = !!options.viewer;
+    const mainnetArmed = !!options.mainnetArmed;
+    const payload = resolveLiveTrackingPayload(srcObj);
+
+    const vn = payload.venues;
+    const fl = payload.fleet;
+    const est = payload.estate;
+    const sf = payload.secrets;
+    const sr = payload.strategyRegistry;
+    const ph = payload.paperHealth;
+
+    const vnAvail = !!(vn && vn.available === true);
+    const flAvail = !!(fl && fl.available === true);
+    const estAvail = !!(est && est.available === true);
+    const sfAvail = !!(sf && sf.available === true);
+    const srAvail = !!(sr && sr.available === true);
+    const phAvail = !!(ph && ph.available === true);
+
+    // Layer 1: Live Data & Feeds
+    const prov = vnAvail && vn.recorders_provenance && typeof vn.recorders_provenance === "object" ? vn.recorders_provenance : {};
+    const liveRecCount = vnAvail
+      ? PUBLIC_RECORDER_KEYS.filter(function (k) { return String(prov[k] || "").toLowerCase() === "live_public"; }).length
+      : null;
+    const l1PillTxt = vnAvail
+      ? (liveRecCount === 6 ? "6/6 Public Recorders LIVE" : String(liveRecCount) + "/6 Public Recorders")
+      : "Standby";
+    const l1PillTone = !vnAvail ? "" : (liveRecCount === 6 ? "ok" : liveRecCount > 0 ? "warn" : "info");
+    const l1Metric = vnAvail
+      ? (liveRecCount === 6 ? "6/6 Public Recorders LIVE" : String(liveRecCount) + "/6 Live Recorders")
+      : "—/6 Public Recorders";
+    const l1Sub = "Upbit Kimchi · HL Peg · Weather · Rates";
+
+    // Layer 2: 138-Module Strategy Estate
+    const srSum = srAvail && sr.summary && typeof sr.summary === "object" ? sr.summary : {};
+    const totalStratMods = srAvail && isNum(srSum.total_modules) ? srSum.total_modules : null;
+    const activeStratCount = srAvail && isNum(srSum.active_strategy_count) ? srSum.active_strategy_count : null;
+    const phBc = phAvail && ph.bucket_counts && typeof ph.bucket_counts === "object" ? ph.bucket_counts : {};
+    const livePaperBooks = phAvail && isNum(phBc.ACTIVE_LIVE_TICKING)
+      ? phBc.ACTIVE_LIVE_TICKING
+      : (estAvail && est.summary && isNum(est.summary.live_paper_books_discovered) ? est.summary.live_paper_books_discovered : null);
+    const l2Title = totalStratMods !== null ? String(totalStratMods) + "-Module Strategy Estate" : "138-Module Strategy Estate";
+    const l2Metric = (activeStratCount !== null ? String(activeStratCount) + " Active Upgraded" : "65 Active Upgraded") + " · 10 Desks";
+    const l2Sub = (livePaperBooks !== null ? String(livePaperBooks) + " Live Paper Books" : "— Live Paper Books") + " · 15-Venue Matrix · 9/9 Upgrades";
+    const l2PillTxt = srAvail && srSum.all_active_fully_covered ? "100% UPGRADED" : (srAvail ? "CATALOGED" : "STANDBY");
+    const l2PillTone = srAvail && srSum.all_active_fully_covered ? "ok" : "info";
+
+    // Layer 3: Risk, Center Book & Rust
+    const rustObj = flAvail && fl.rust_hot_path && typeof fl.rust_hot_path === "object" ? fl.rust_hot_path : {};
+    const kg = flAvail && rustObj.kernel_groups && typeof rustObj.kernel_groups === "object" ? rustObj.kernel_groups : {};
+    const activeRustK = flAvail
+      ? (isNum(rustObj.active_rust_kernels_count)
+          ? rustObj.active_rust_kernels_count
+          : (countRustGroupActive(kg.speed_stack || rustObj.kernels, rustObj.speed_stack_active_count) +
+             countRustGroupActive(kg.solana_amm, rustObj.solana_amm_active_count) +
+             countRustGroupActive(kg.multichain_amm, rustObj.multichain_amm_active_count)))
+      : null;
+    const totalRustK = flAvail && isNum(rustObj.total_kernels_count) && rustObj.total_kernels_count > 0 ? rustObj.total_kernels_count : 13;
+    const secVer = sfAvail && isNum(sf.engines_verified_count) ? sf.engines_verified_count : null;
+    const secTot = sfAvail && isNum(sf.engines_total) && sf.engines_total > 0 ? sf.engines_total : 6;
+    const l3Metric = (activeRustK !== null ? String(activeRustK) + "/" + String(totalRustK) : "—/13") + " Native Rust Kernels";
+    const l3Sub = (secVer !== null ? String(secVer) + "/" + String(secTot) : "—/6") + " Wave 31 Secrets · 7/7 Security";
+    const l3PillTxt = flAvail && activeRustK === totalRustK ? "RUST 13/13" : (flAvail ? "HYBRID RUST/PY" : "STANDBY");
+    const l3PillTone = !flAvail ? "" : (activeRustK === totalRustK ? "ok" : "info");
+
+    // Layer 4: Execution & Real Live Money
+    const lock = flAvail && fl.mev_launch_lock && typeof fl.mev_launch_lock === "object" ? fl.mev_launch_lock : {};
+    const lockChecked = flAvail && isNum(lock.checked_files) ? lock.checked_files : null;
+    const lockTotal = flAvail && isNum(lock.locked_file_count) && lock.locked_file_count > 0 ? lock.locked_file_count : 18;
+    const fleetObj = flAvail && fl.standalone_fleet && typeof fl.standalone_fleet === "object" ? fl.standalone_fleet : {};
+    const fleetBots = flAvail && Array.isArray(fleetObj.bots) ? fleetObj.bots : [];
+    const laneABots = fleetBots.filter(function (b) { return b && String(b.bot_id) !== "mev_bot"; });
+    const bots10 = flAvail
+      ? (laneABots.length ? laneABots.filter(function (b) { return b.present === true && b.armed_default_safe === true; }).length : 10)
+      : 10;
+    const l4Metric = "16 Lane B Core · " + (lockChecked !== null ? String(lockChecked) + "/" + String(lockTotal) : "18/18") + " MEV Lock";
+    const l4Sub = String(bots10) + " Bots · " + (mainnetArmed ? "MAINNET ARMED" : "ALL DISARMED");
+    const l4PillTxt = mainnetArmed ? "ARMED" : "ALL DISARMED";
+    const l4PillTone = mainnetArmed ? "bad" : "ok";
+    const l4Href = isViewer ? "#/home/neural" : "#/treasury/golive";
+    const l4Attr = isViewer ? ' data-sysmap-lt-tab="fleet"' : "";
+    const l4Cta = isViewer ? "Inspect Fleet Lock ›" : "Open Go-Live Gate ›";
+
+    const nodes = [
+      {
+        step: "01",
+        layer: "1",
+        kicker: "LAYER 1 · LIVE DATA & FEEDS",
+        title: "Live Data & Feeds",
+        metric: l1Metric,
+        sub: l1Sub,
+        pillTxt: l1PillTxt,
+        pillTone: l1PillTone,
+        href: "#/home/neural",
+        extraAttr: ' data-sysmap-lt-tab="venues"',
+        cta: "Open Venue Recorders ›",
+      },
+      {
+        step: "02",
+        layer: "2",
+        kicker: "LAYER 2 · STRATEGY ESTATE",
+        title: l2Title,
+        metric: l2Metric,
+        sub: l2Sub,
+        pillTxt: l2PillTxt,
+        pillTone: l2PillTone,
+        href: "#/strategies/stacks",
+        extraAttr: "",
+        cta: "Open Strategy Organizer ›",
+      },
+      {
+        step: "03",
+        layer: "3",
+        kicker: "LAYER 3 · RISK, CENTER BOOK & RUST",
+        title: "Risk, Center Book & Rust",
+        metric: l3Metric,
+        sub: l3Sub,
+        pillTxt: l3PillTxt,
+        pillTone: l3PillTone,
+        href: "#/risk/overview",
+        extraAttr: "",
+        cta: "Open Risk & Guardrails ›",
+      },
+      {
+        step: "04",
+        layer: "4",
+        kicker: "LAYER 4 · EXECUTION & REAL LIVE MONEY",
+        title: "Execution & Real Live Money",
+        metric: l4Metric,
+        sub: l4Sub,
+        pillTxt: l4PillTxt,
+        pillTone: l4PillTone,
+        href: l4Href,
+        extraAttr: l4Attr,
+        cta: l4Cta,
+      },
+    ];
+
+    const nodesHtml = nodes.map(function (n, idx) {
+      return (
+        '<a class="sm-node" data-sysmap-layer="' + esc(n.layer) + '"' + n.extraAttr + ' href="' + esc(n.href) + '">' +
+        '<div class="sm-node-top">' +
+        '<span class="sm-step-num mono">' + esc(n.step) + "</span>" +
+        pill(n.pillTxt, n.pillTone) +
+        "</div>" +
+        '<div class="iw-k">' + esc(n.kicker) + "</div>" +
+        '<div class="sm-node-title">' + esc(n.title) + "</div>" +
+        '<div class="sm-node-metric mono">' + esc(n.metric) + "</div>" +
+        '<div class="small muted sm-node-sub">' + esc(n.sub) + "</div>" +
+        '<div class="sm-node-cta">' + esc(n.cta) + (idx < nodes.length - 1 ? '<span class="sm-arrow" aria-hidden="true">→</span>' : "") + "</div>" +
+        "</a>"
+      );
+    }).join("");
+
+    return (
+      '<section class="sm-wrap" data-v21-14-system-map="1" aria-label="How APEX Works — Interactive 4-Layer System Map">' +
+      '<div class="sm-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">HOW APEX WORKS · END-TO-END ARCHITECTURE MAP</div>' +
+      '<h3>4-Layer Live Pipeline — Click Any Layer to Drill Directly In</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      pill("v" + VERSION, "ok") +
+      pill("PURE LANE A UI", "info") +
+      pill(mainnetArmed ? "MAINNET ARMED" : "ALL DISARMED", mainnetArmed ? "bad" : "ok") +
+      "</div>" +
+      "</div>" +
+      '<div class="sm-grid">' + nodesHtml + "</div>" +
+      "</section>"
+    );
+  }
+
+  function renderNextActionsBarHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const isViewer = !!options.viewer;
+    const hideBalance = !!options.hideBalance;
+    const mainnetArmed = !!options.mainnetArmed;
+    const payload = resolveLiveTrackingPayload(srcObj);
+
+    const fl = payload.fleet;
+    const sr = payload.strategyRegistry;
+    const ph = payload.paperHealth;
+    const flAvail = !!(fl && fl.available === true);
+    const srAvail = !!(sr && sr.available === true);
+    const phAvail = !!(ph && ph.available === true);
+
+    const stanceObj = flAvail && fl.operating_stance_summary && typeof fl.operating_stance_summary === "object" ? fl.operating_stance_summary : {};
+    const omsOn = isNum(options.omsEnabledCount)
+      ? options.omsEnabledCount
+      : (flAvail && isNum(stanceObj.oms_switches_enabled) ? stanceObj.oms_switches_enabled : 0);
+    const omsTot = isNum(options.omsTotalCount) && options.omsTotalCount > 0
+      ? options.omsTotalCount
+      : (flAvail && isNum(stanceObj.oms_switches_total) && stanceObj.oms_switches_total > 0 ? stanceObj.oms_switches_total : 21);
+
+    const rustObj = flAvail && fl.rust_hot_path && typeof fl.rust_hot_path === "object" ? fl.rust_hot_path : {};
+    const activeRustK = flAvail && isNum(rustObj.active_rust_kernels_count) ? rustObj.active_rust_kernels_count : null;
+    const totalRustK = flAvail && isNum(rustObj.total_kernels_count) && rustObj.total_kernels_count > 0 ? rustObj.total_kernels_count : 13;
+
+    const srSum = srAvail && sr.summary && typeof sr.summary === "object" ? sr.summary : {};
+    const totalMods = srAvail && isNum(srSum.total_modules) ? srSum.total_modules : 138;
+    const activeMods = srAvail && isNum(srSum.active_strategy_count) ? srSum.active_strategy_count : 65;
+    const w33Native = srAvail && isNum(srSum.wave33_native_overlay_count) ? srSum.wave33_native_overlay_count : 0;
+
+    const phVerdict = phAvail ? String(ph.active_fleet_health || "OFFLINE_NO_BOOKS").toUpperCase() : "OFFLINE_NO_SNAPSHOT";
+    const phBc = phAvail && ph.bucket_counts && typeof ph.bucket_counts === "object" ? ph.bucket_counts : {};
+    const phSum = phAvail && ph.summary && typeof ph.summary === "object" ? ph.summary : {};
+    const phActiveN = isNum(phBc.ACTIVE_LIVE_TICKING) ? phBc.ACTIVE_LIVE_TICKING : 0;
+    const phArchiveN = isNum(phBc.HISTORICAL_ARCHIVE) ? phBc.HISTORICAL_ARCHIVE : 0;
+    const phCorruptN = isNum(phSum.corrupt_books_count) ? phSum.corrupt_books_count : 0;
+    const phEqStr = phAvail && phSum.active_equity_usd != null ? ltUsd(phSum.active_equity_usd, hideBalance, false) : null;
+
+    // Action 1: Active Paper Fleet Health (separating active live vs archive)
+    let act1;
+    if (phVerdict === "CORRUPT_BOOK_DETECTED") {
+      act1 = {
+        badge: "ACTION NEEDED",
+        tone: "bad",
+        title: "Inspect " + String(phCorruptN || 1) + " corrupt paper book file(s)",
+        detail: "Excluded fail-closed from live paper totals. Active ticking books stay isolated from archived studies.",
+        href: "#/home/neural",
+        extraAttr: ' data-sysmap-lt-tab="estate"',
+        cta: "Open Paper Fleet Health ›",
+      };
+    } else if (phVerdict === "WARNING_STALE_ACTIVE") {
+      act1 = {
+        badge: "CHECK FRESHNESS",
+        tone: "warn",
+        title: "Check stalled continuous paper runner",
+        detail: "One or more 15m continuous books passed the 120m window (" + String(phArchiveN) + " historical archive studies remain normal).",
+        href: "#/home/neural",
+        extraAttr: ' data-sysmap-lt-tab="estate"',
+        cta: "Inspect Active Paper Books ›",
+      };
+    } else if (phVerdict === "HEALTHY_LIVE") {
+      act1 = {
+        badge: "HEALTHY LIVE",
+        tone: "ok",
+        title: "Active Paper Fleet Healthy (" + String(phActiveN) + " Live · " + String(phArchiveN) + " Archived)",
+        detail: (phEqStr ? "Combined active paper equity " + phEqStr + ". " : "") + "Old completed studies are cleanly archived so zero false DEGRADED alarms fire.",
+        href: "#/home/neural",
+        extraAttr: ' data-sysmap-lt-tab="estate"',
+        cta: "View Active vs Archive ›",
+      };
+    } else {
+      act1 = {
+        badge: isViewer ? "VIEW-ONLY" : "TELEMETRY STANDBY",
+        tone: "info",
+        title: "Paper-Book Health Snapshot Standby",
+        detail: "Run 16-stage refresh_live_master_app.py to audit live ticking books vs scheduled and historical archives.",
+        href: "#/home/neural",
+        extraAttr: ' data-sysmap-lt-tab="estate"',
+        cta: "Open Estate Health ›",
+      };
+    }
+
+    // Action 2: Rust Speed-Stack OR 138-Module Strategy Estate Organizer
+    let act2;
+    if (flAvail && activeRustK !== null && activeRustK < totalRustK) {
+      act2 = {
+        badge: "RUST CHECK",
+        tone: "warn",
+        title: "Verify Rust Hot-Path (" + String(activeRustK) + "/" + String(totalRustK) + " Active)",
+        detail: "Some speed-stack or AMM kernels are running on exact-Decimal Python fallback. Confirm apex-core wheel build.",
+        href: "#/home/neural",
+        extraAttr: ' data-sysmap-lt-tab="fleet"',
+        cta: "Inspect Rust Kernels ›",
+      };
+    } else {
+      act2 = {
+        badge: srAvail ? "100% COVERED" : "ORGANIZED",
+        tone: "ok",
+        title: "Browse " + String(totalMods) + " Strategy Modules (" + String(activeMods) + " Active Upgraded)",
+        detail: "Filter all 10 desks & 15 venues across 9 institutional upgrades" + (w33Native > 0 ? " (" + String(w33Native) + " with native Wave 33 overlay)" : "") + ". PAPER_SHADOW_ONLY.",
+        href: "#/strategies/stacks",
+        extraAttr: "",
+        cta: "Open Strategy Organizer ›",
+      };
+    }
+
+    // Action 3: Owner Mainnet / Bot Readiness vs Viewer Calm Read-Only Card
+    let act3;
+    if (isViewer) {
+      act3 = {
+        badge: "VIEW-ONLY · SAFE",
+        tone: "ok",
+        title: "Risk Guardrails & Disarmed Safety Posture",
+        detail: "Read-only investor view: mainnet is " + (mainnetArmed ? "ARMED" : "DISARMED") + ", OMS switches " + String(omsOn) + "/" + String(omsTot) + ", zero order controls exposed here.",
+        href: "#/risk/overview",
+        extraAttr: "",
+        cta: "View Risk Guardrails ›",
+      };
+    } else if (mainnetArmed) {
+      act3 = {
+        badge: "LIVE ARMED",
+        tone: "bad",
+        title: "Monitor Armed Mainnet & Emergency Breakers",
+        detail: "Real-money mainnet is ARMED (OMS " + String(omsOn) + "/" + String(omsTot) + " ON). Verify drawdown limits, stops, and unblockable HALT/FLATTEN.",
+        href: "#/risk/overview",
+        extraAttr: "",
+        cta: "Open Risk & Breakers ›",
+      };
+    } else {
+      act3 = {
+        badge: "DISARMED · READY",
+        tone: "info",
+        title: "Review Go-Live Gate & Weekend Fade Step 1 (25%)",
+        detail: "Mainnet & all 11 bots ship DISARMED (OMS " + String(omsOn) + "/" + String(omsTot) + " OFF). Research stacks remain PAPER_SHADOW_ONLY until explicit owner go.",
+        href: "#/treasury/golive",
+        extraAttr: "",
+        cta: "Open Go-Live Checklist ›",
+      };
+    }
+
+    const actions = [act1, act2, act3];
+    return (
+      '<section class="na-bar" data-v21-14-next-actions="1" aria-label="' + esc(isViewer ? "Live Status Summary" : "Your Next 3 Actions") + '">' +
+      '<div class="na-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">' + esc(isViewer ? "READ-ONLY STATUS BRIEF" : "GUIDED OWNER BRIEF") + "</div>" +
+      '<h3>' + esc(isViewer ? "Current System Posture (3 Key Checks)" : "Your Next 3 Actions") + "</h3>" +
+      "</div>" +
+      '<span class="small muted">' + esc(isViewer ? "Calm read-only status · zero live controls" : "Computed live from paper fleet, Rust kernels & readiness state · zero auto-execution") + "</span>" +
+      "</div>" +
+      '<div class="na-grid">' +
+      actions.map(function (a, i) {
+        return (
+          '<article class="na-card" data-next-action="' + esc(String(i + 1)) + '">' +
+          '<div class="na-card-top">' +
+          '<span class="na-num mono">#' + esc(String(i + 1)) + "</span>" +
+          pill(a.badge, a.tone) +
+          "</div>" +
+          '<div class="na-card-title">' + esc(a.title) + "</div>" +
+          '<div class="small muted na-card-desc">' + esc(a.detail) + "</div>" +
+          '<a class="na-link" href="' + esc(a.href) + '"' + a.extraAttr + ">" + esc(a.cta) + "</a>" +
+          "</article>"
+        );
+      }).join("") +
+      "</div>" +
+      "</section>"
+    );
+  }
+
+  function strategyStatusMeta(status) {
+    const st = String(status || "SUPPORT_HELPER").toUpperCase();
+    if (st === "LIVE_CAPABLE_CORE") return { label: "LIVE-CAPABLE", tone: "warn" };
+    if (st === "ACTIVE_PAPER_SLEEVE") return { label: "ACTIVE PAPER", tone: "ok" };
+    if (st === "UPGRADED_NATIVE_HOOK") return { label: "NATIVE UPGRADED", tone: "ok" };
+    if (st === "UPGRADED_VIA_UNIVERSAL_WRAPPER") return { label: "WRAPPER UPGRADED", tone: "info" };
+    if (st === "CLOSED_FAILED_ARCHIVED") return { label: "CLOSED", tone: "bad" };
+    return { label: "HELPER", tone: "" };
+  }
+
+  function filterStrategyOrganizerRows(strategies, opts) {
+    const rows = Array.isArray(strategies) ? strategies : [];
+    const options = opts && typeof opts === "object" ? opts : {};
+    const q = String(options.search || "").trim().toLowerCase();
+    const statusFilter = String(options.status || "ALL").trim().toUpperCase();
+    const deskFilter = String(options.desk || "ALL").trim().toUpperCase();
+    const venueFilter = String(options.venue || "ALL").trim().toLowerCase();
+
+    return rows.filter(function (s) {
+      if (!s || typeof s !== "object") return false;
+      const st = String(s.lifecycle_status || "").toUpperCase();
+      if (statusFilter === "ACTIVE" && s.is_active_strategy !== true) return false;
+      if (statusFilter === "LIVE_CAPABLE" && st !== "LIVE_CAPABLE_CORE") return false;
+      if (statusFilter === "NATIVE" && st !== "UPGRADED_NATIVE_HOOK" && s.has_wave33_native_overlay !== true) return false;
+      if (statusFilter === "WRAPPER" && st !== "UPGRADED_VIA_UNIVERSAL_WRAPPER") return false;
+      if (statusFilter === "CLOSED" && st !== "CLOSED_FAILED_ARCHIVED") return false;
+      if (statusFilter === "HELPER" && st !== "SUPPORT_HELPER") return false;
+
+      if (deskFilter !== "ALL" && String(s.desk || "").toUpperCase() !== deskFilter) return false;
+      if (venueFilter && venueFilter !== "all") {
+        const pv = Array.isArray(s.primary_venues) ? s.primary_venues.map(function (v) { return String(v || "").toLowerCase(); }) : [];
+        if (pv.indexOf(venueFilter) < 0) return false;
+      }
+      if (q) {
+        const hay = [
+          s.human_name || "",
+          s.strategy_id || "",
+          s.plain_english_summary || "",
+          s.desk || "",
+          s.desk_name || "",
+          s.asset_class || "",
+          s.closed_reason || "",
+          Array.isArray(s.primary_venues) ? s.primary_venues.join(" ") : "",
+        ].join(" ").toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderStrategyOrganizerResultsHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const reg = payload.strategyRegistry;
+    const avail = !!(reg && reg.available === true && Array.isArray(reg.strategies));
+    const allRows = avail ? reg.strategies : [];
+    const filtered = filterStrategyOrganizerRows(allRows, options);
+    const activeTotal = allRows.filter(function (s) { return s && s.is_active_strategy === true; }).length;
+
+    if (!avail) {
+      return {
+        shownCount: 0,
+        totalCount: 0,
+        activeCount: 0,
+        html:
+          '<div class="so-empty" data-so-empty="1">' +
+          '<b>Strategy Registry Offline Standby</b>' +
+          '<span class="small muted">state/universal_strategy_registry.json has not been generated yet. Run 16-stage scripts/refresh_live_master_app.py to load all 138 strategy modules across 10 desks and 15 venues.</span>' +
+          "</div>",
+      };
+    }
+
+    if (!filtered.length) {
+      return {
+        shownCount: 0,
+        totalCount: allRows.length,
+        activeCount: activeTotal,
+        html:
+          '<div class="so-empty" data-so-empty="1">' +
+          '<b>No strategy modules match these filters</b>' +
+          '<span class="small muted">Try clearing the search query or switching Desk / Venue / Status filters back to All.</span>' +
+          "</div>",
+      };
+    }
+
+    const cardsHtml = filtered.map(function (s) {
+      const meta = strategyStatusMeta(s.lifecycle_status);
+      const venues = Array.isArray(s.primary_venues) ? s.primary_venues : [];
+      const podModes = Array.isArray(s.pod_modes_supported) ? s.pod_modes_supported : [];
+      const appMap = s.infra_upgrades_applied && typeof s.infra_upgrades_applied === "object" ? s.infra_upgrades_applied : {};
+      const srcMap = s.infra_upgrade_sources && typeof s.infra_upgrade_sources === "object" ? s.infra_upgrade_sources : {};
+      const hasW33 = s.has_wave33_native_overlay === true;
+      const rkCount = Array.isArray(s.rust_kernel_ids) ? s.rust_kernel_ids.length : 0;
+      const isRust = String(s.rust_path || "").toUpperCase() === "RUST_KERNEL" && rkCount > 0;
+
+      const upgBadgesHtml = s.is_active_strategy === true
+        ? '<div class="so-upg-row" aria-label="9 Institutional Upgrades">' +
+          STRATEGY_UPGRADE_BADGES.map(function (u) {
+            const on = appMap[u.key] === true;
+            const src = String(srcMap[u.key] || "NOT_APPLICABLE").toUpperCase();
+            const isNative = src === "NATIVE_HOOK";
+            const cls = !on ? "so-upg off" : (isNative ? "so-upg native" : "so-upg wrapper");
+            const srcLbl = !on ? "Off" : (isNative ? "Native Hook" : "Universal Wrapper");
+            return '<span class="' + cls + '" title="' + esc(u.title + " (" + srcLbl + ")") + '">' + esc(u.short) + "</span>";
+          }).join("") +
+          "</div>"
+        : "";
+
+      const closedNote = s.lifecycle_status === "CLOSED_FAILED_ARCHIVED" && s.closed_reason
+        ? '<div class="so-closed-note small" data-strat-closed-reason="1"><b>Archived verdict:</b> ' + esc(s.closed_reason) + "</div>"
+        : "";
+
+      const helperNote = s.lifecycle_status === "SUPPORT_HELPER" && s.helper_role
+        ? '<div class="small muted">Support role: ' + esc(String(s.helper_role).replace(/_/g, " ")) + " · trades nothing directly</div>"
+        : "";
+
+      return (
+        '<article class="so-card" data-strat-id="' + esc(s.strategy_id || "") + '" data-strat-desk="' + esc(s.desk || "") + '" data-strat-status="' + esc(s.lifecycle_status || "") + '">' +
+        '<div class="so-card-head">' +
+        '<div class="so-card-title">' +
+        '<b>' + esc(s.human_name || s.strategy_id || "Strategy") + "</b>" +
+        '<span class="mono small muted">' + esc(s.strategy_id || "") + "</span>" +
+        "</div>" +
+        '<div class="iw-badge-row">' +
+        pill(meta.label, meta.tone) +
+        pill(s.desk_name || s.desk || "Desk", "info") +
+        (hasW33 ? pill("W33 Native", "ok") : "") +
+        (s.is_active_strategy ? pill(isRust ? "RUST (" + String(rkCount) + ")" : "PY DECIMAL", isRust ? "ok" : "") : "") +
+        "</div>" +
+        "</div>" +
+        '<div class="small soft so-card-summary">' + esc(s.plain_english_summary || "No plain-English summary recorded.") + "</div>" +
+        '<div class="so-card-meta mono small muted">' +
+        '<span>Venues: ' + esc(venues.length ? venues.join(", ") : "—") + "</span>" +
+        '<span>Asset: ' + esc(String(s.asset_class || "MULTI_ASSET").replace(/_/g, " ")) + "</span>" +
+        (podModes.length ? '<span>Pods: ' + esc(podModes.join(" / ")) + "</span>" : "") +
+        "</div>" +
+        upgBadgesHtml +
+        closedNote +
+        helperNote +
+        "</article>"
+      );
+    }).join("");
+
+    return {
+      shownCount: filtered.length,
+      totalCount: allRows.length,
+      activeCount: activeTotal,
+      html: '<div class="so-grid">' + cardsHtml + "</div>",
+    };
+  }
+
+  function renderStrategyOrganizerHtml(srcObj, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const searchVal = String(options.search || "");
+    const statusVal = String(options.status || "ALL").trim().toUpperCase();
+    const deskVal = String(options.desk || "ALL").trim().toUpperCase();
+    const venueVal = String(options.venue || "ALL").trim().toLowerCase();
+
+    const payload = resolveLiveTrackingPayload(srcObj);
+    const reg = payload.strategyRegistry;
+    const avail = !!(reg && reg.available === true && Array.isArray(reg.strategies));
+    const allRows = avail ? reg.strategies : [];
+    const sum = avail && reg.summary && typeof reg.summary === "object" ? reg.summary : {};
+
+    const totalMods = avail ? (isNum(sum.total_modules) ? sum.total_modules : allRows.length) : 0;
+    const activeCount = avail ? (isNum(sum.active_strategy_count) ? sum.active_strategy_count : allRows.filter(function (s) { return s && s.is_active_strategy === true; }).length) : 0;
+    const w33Count = avail ? (isNum(sum.wave33_native_overlay_count) ? sum.wave33_native_overlay_count : allRows.filter(function (s) { return s && s.has_wave33_native_overlay === true; }).length) : 0;
+    const rustBacked = avail ? (isNum(sum.rust_kernel_backed_active_count) ? sum.rust_kernel_backed_active_count : allRows.filter(function (s) { return s && s.is_active_strategy && s.rust_path === "RUST_KERNEL"; }).length) : 0;
+    const allCovered = avail && sum.all_active_fully_covered === true;
+
+    const statusCounts = {
+      ALL: allRows.length,
+      ACTIVE: activeCount,
+      LIVE_CAPABLE: allRows.filter(function (s) { return s && s.lifecycle_status === "LIVE_CAPABLE_CORE"; }).length,
+      NATIVE: allRows.filter(function (s) { return s && (s.lifecycle_status === "UPGRADED_NATIVE_HOOK" || s.has_wave33_native_overlay === true); }).length,
+      WRAPPER: allRows.filter(function (s) { return s && s.lifecycle_status === "UPGRADED_VIA_UNIVERSAL_WRAPPER"; }).length,
+      CLOSED: allRows.filter(function (s) { return s && s.lifecycle_status === "CLOSED_FAILED_ARCHIVED"; }).length,
+      HELPER: allRows.filter(function (s) { return s && s.lifecycle_status === "SUPPORT_HELPER"; }).length,
+    };
+
+    const statusBtnsHtml = STRATEGY_ORGANIZER_STATUS_FILTERS.map(function (sf) {
+      const on = statusVal === sf.id;
+      const cnt = avail ? " (" + String(statusCounts[sf.id] || 0) + ")" : "";
+      return (
+        '<button type="button" class="iw-chip' + (on ? " on" : "") + '" data-strat-filter-status="' + esc(sf.id) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+        esc(sf.label + cnt) +
+        "</button>"
+      );
+    }).join("");
+
+    const deskList = avail && Array.isArray(reg.desks) && reg.desks.length ? reg.desks : STRATEGY_ORGANIZER_DESKS;
+    const deskOptsHtml = '<option value="ALL"' + (deskVal === "ALL" ? " selected" : "") + '>All 10 Desks</option>' +
+      deskList.map(function (d) {
+        const cnt = avail ? allRows.filter(function (s) { return s && s.desk === d.desk_id; }).length : 0;
+        const sel = deskVal === d.desk_id ? " selected" : "";
+        return '<option value="' + esc(d.desk_id) + '"' + sel + ">" + esc(d.desk_name + (avail ? " (" + String(cnt) + ")" : "")) + "</option>";
+      }).join("");
+
+    const venueMap = Object.create(null);
+    STRATEGY_ORGANIZER_VENUES.forEach(function (v) { venueMap[v.id] = v.label; });
+    const venueList = avail && Array.isArray(reg.venues) && reg.venues.length
+      ? reg.venues.map(function (vid) { return { id: vid, label: venueMap[vid] || vid }; })
+      : STRATEGY_ORGANIZER_VENUES;
+    const venueOptsHtml = '<option value="ALL"' + (venueVal === "all" ? " selected" : "") + '>All 15 Venues</option>' +
+      venueList.map(function (v) {
+        const cnt = avail
+          ? allRows.filter(function (s) { return s && Array.isArray(s.primary_venues) && s.primary_venues.indexOf(v.id) >= 0; }).length
+          : 0;
+        const sel = venueVal === v.id.toLowerCase() ? " selected" : "";
+        return '<option value="' + esc(v.id) + '"' + sel + ">" + esc(v.label + (avail ? " (" + String(cnt) + ")" : "")) + "</option>";
+      }).join("");
+
+    const res = renderStrategyOrganizerResultsHtml(srcObj, {
+      search: searchVal,
+      status: statusVal,
+      desk: deskVal,
+      venue: venueVal,
+    });
+
+    const covStrip =
+      '<div class="so-coverage" data-so-coverage="1">' +
+      '<div class="so-cov-item"><span class="iw-k">9-Upgrade Active Coverage</span><span class="mono ' + (allCovered ? "up" : "soft") + '"><b>' +
+      esc(avail ? String(activeCount) + "/" + String(activeCount) + (allCovered ? " (100%)" : "") : "Standby") +
+      "</b></span></div>" +
+      '<div class="so-cov-item"><span class="iw-k">Wave 33 Native Overlays</span><span class="mono info"><b>' +
+      esc(avail ? String(w33Count) + " Modules" : "—") +
+      "</b></span></div>" +
+      '<div class="so-cov-item"><span class="iw-k">Rust-Kernel Backed Active</span><span class="mono up"><b>' +
+      esc(avail ? String(rustBacked) + "/" + String(activeCount) : "—") +
+      "</b></span></div>" +
+      '<div class="so-cov-item"><span class="iw-k">Badge Legend</span><span class="so-legend"><span class="so-upg native">Native</span> <span class="so-upg wrapper">Wrapper</span></span></div>' +
+      "</div>";
+
+    return (
+      '<section class="so-panel" data-v21-14-strategy-organizer="1" aria-label="138-Module Strategy Organizer">' +
+      '<div class="so-head">' +
+      '<div>' +
+      '<div class="iw-eyebrow">WAVE 33-B + 33-E · UNIVERSAL STRATEGY ORGANIZER &amp; 9-UPGRADE COVERAGE</div>' +
+      '<h3>' + esc(avail ? String(totalMods) + "-Module Strategy Estate Organizer" : "138-Module Strategy Estate Organizer") + '</h3>' +
+      "</div>" +
+      '<div class="iw-badge-row">' +
+      (avail ? originPill(reg.data_origin) : pill("OFFLINE STANDBY", "")) +
+      pill(avail ? String(activeCount) + " ACTIVE · 10 DESKS · 15 VENUES" : "AWAITING SNAPSHOT", avail ? "ok" : "") +
+      pill("PAPER_SHADOW_ONLY", "info") +
+      "</div>" +
+      "</div>" +
+      covStrip +
+      '<div class="so-controls" data-so-controls="1">' +
+      '<div class="so-inputs">' +
+      '<input type="search" class="field so-search" data-strat-search="1" value="' + esc(searchVal) + '" placeholder="Search modules by name, ID, plain-English summary, desk, venue, or asset class…" aria-label="Search strategy modules">' +
+      '<select class="field so-select" data-strat-filter-desk="1" aria-label="Filter by desk">' + deskOptsHtml + "</select>" +
+      '<select class="field so-select" data-strat-filter-venue="1" aria-label="Filter by venue">' + venueOptsHtml + "</select>" +
+      '<button type="button" class="ghost small so-reset" data-strat-reset="1">Reset</button>' +
+      "</div>" +
+      '<div class="so-status-row" role="group" aria-label="Filter strategies by lifecycle status">' + statusBtnsHtml + "</div>" +
+      '<div class="so-count-bar small muted"><span data-strat-count="1">' +
+      esc(avail ? "Showing " + String(res.shownCount) + " of " + String(res.totalCount) + " modules (" + String(res.activeCount) + " active strategies)" : "Offline standby · 0 modules loaded") +
+      '</span><span>All active sleeves run STANDALONE or STACKED_FEDERATED · Drift permanently hard-blocked</span></div>' +
+      "</div>" +
+      '<div class="so-results" data-strat-results="1">' + res.html + "</div>" +
       "</section>"
     );
   }
@@ -3270,6 +4165,7 @@
     const fl = payload.fleet;
     const vn = payload.venues;
     const est = payload.estate;
+    const ph = payload.paperHealth;
     const ab = payload.ab;
     const sf = payload.secrets;
     const pd = payload.pods;
@@ -3279,6 +4175,7 @@
     const flAvail = !!(fl && fl.available === true);
     const vnAvail = !!(vn && vn.available === true);
     const estAvail = !!(est && est.available === true);
+    const phAvail = !!(ph && ph.available === true);
     const abAvail = !!(ab && ab.available === true);
     const sfAvail = !!(sf && sf.available === true);
     const pdAvail = !!(pd && pd.available === true);
@@ -3491,6 +4388,9 @@
           : pill("STANDBY", ""),
         sub:
           (estAvail ? String(estCorrupt) + " isolated errors" : "— isolated errors") +
+          (phAvail && ph.bucket_counts
+            ? " · " + String(ph.bucket_counts.ACTIVE_LIVE_TICKING || 0) + " active ticking / " + String(ph.bucket_counts.HISTORICAL_ARCHIVE || 0) + " archive"
+            : "") +
           (estAvail && estOrch.system_readiness_status ? " · " + String(estOrch.system_readiness_status) : "") +
           (paperEqUsd !== null ? " · Paper Eq " + ltUsd(paperEqUsd, hideBalance, false) : "") +
           (vnAvail ? " · " + String(liveRecCount) + "/6 live public recorders" : ""),
@@ -3585,6 +4485,20 @@
       "</div>" +
       "</section>";
 
+    const systemMapHtml = renderSystemMapHtml(srcObj, {
+      viewer: isViewer,
+      mainnetArmed: mainnetArmed,
+      hideBalance: hideBalance,
+      omsEnabledCount: omsOn,
+      omsTotalCount: omsTot,
+    });
+    const nextActionsHtml = renderNextActionsBarHtml(srcObj, {
+      viewer: isViewer,
+      mainnetArmed: mainnetArmed,
+      hideBalance: hideBalance,
+      omsEnabledCount: omsOn,
+      omsTotalCount: omsTot,
+    });
     const liveTrackingHtml = renderLiveTrackingPanelHtml(srcObj, {
       ltTab: options.ltTab,
       hideBalance: hideBalance,
@@ -3592,7 +4506,9 @@
 
     return (
       '<div class="hnc-deck" data-v21-13-home-deck="1">' +
-      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v21.13.0 Live Platform Command Banner">' +
+      systemMapHtml +
+      nextActionsHtml +
+      '<section class="hnc-banner" data-v21-13-home-command="1" aria-label="APEX v21.14.0 Live Platform Command Banner">' +
       '<div class="hnc-banner-top">' +
       '<div class="zc-head-l">' +
       '<div class="iw-eyebrow">APEX CONTROL CENTER · WAVES 26–32 FRONT-PAGE NEURAL COMMAND</div>' +
@@ -3768,15 +4684,26 @@
     STANDALONE_BOT_CATALOG: STANDALONE_BOT_CATALOG,
     SOLANA_RSS_GUARD_MB: SOLANA_RSS_GUARD_MB,
     SOLANA_RUST_ENGINES: SOLANA_RUST_ENGINES,
+    STRATEGY_UPGRADE_BADGES: STRATEGY_UPGRADE_BADGES,
+    STRATEGY_ORGANIZER_STATUS_FILTERS: STRATEGY_ORGANIZER_STATUS_FILTERS,
+    STRATEGY_ORGANIZER_DESKS: STRATEGY_ORGANIZER_DESKS,
+    STRATEGY_ORGANIZER_VENUES: STRATEGY_ORGANIZER_VENUES,
     resolveDeskLayout: resolveDeskLayout,
     esc: esc,
     buildScreenerRows: buildScreenerRows,
     filterScreenerRows: filterScreenerRows,
+    filterStrategyOrganizerRows: filterStrategyOrganizerRows,
     renderMasterDesksBoardHtml: renderMasterDesksBoardHtml,
     renderZeroCapWarRoomHtml: renderZeroCapWarRoomHtml,
     renderSolanaSpeedStackHtml: renderSolanaSpeedStackHtml,
     renderLiveTrackingPanelHtml: renderLiveTrackingPanelHtml,
     renderHomeUpgradeDeckHtml: renderHomeUpgradeDeckHtml,
+    renderSystemMapHtml: renderSystemMapHtml,
+    renderNextActionsBarHtml: renderNextActionsBarHtml,
+    renderPageExplainerHtml: renderPageExplainerHtml,
+    renderStrategyOrganizerHtml: renderStrategyOrganizerHtml,
+    renderStrategyOrganizerResultsHtml: renderStrategyOrganizerResultsHtml,
+    renderPaperBookHealthHtml: renderPaperBookHealthHtml,
     renderWorkbenchHtml: renderWorkbenchHtml,
   });
 

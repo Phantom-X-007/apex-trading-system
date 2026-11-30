@@ -5134,6 +5134,488 @@ def _load_cross_exchange_edge_matrix(path: Optional[Path] = None) -> Optional[di
     }
 
 
+_HTML_SCRIPT_BLOCK_RE = re.compile(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>")
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]*>")
+_HTML_EVENT_STRIP_RE = re.compile(r"(?i)\bon[a-z]{2,20}\s*=")
+_JS_SCHEME_STRIP_RE = re.compile(r"(?i)\b(?:javascript|vbscript|data)\s*:")
+_PROSE_URL_STRIP_RE = re.compile(
+    r"(?i)(?:https?|wss?|grpc|ftp)://\S+|\bwww\.\S+|"
+    r"\b[a-z0-9-]+\.(?:com|io|net|org|xyz|dev|app|cloud|so|network|rpcpool|pro)(?:/\S*)?"
+)
+_PROSE_SECRET_STRIP_RE = re.compile(
+    r"(?i)(?:(?:sk|pk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{8,}|"
+    r"gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|"
+    r"AKIA[0-9A-Z]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+    r"(?:private[_.-]?key|api[_.-]?key|password|passwd|mnemonic|secret|token)\s*[:=]\s*\S+)"
+)
+_PROSE_HEX64_STRIP_RE = re.compile(r"(?<![0-9A-Za-z])(?:0[xX])?[0-9a-fA-F]{64}(?![0-9A-Za-z])")
+_PROSE_BASE58_CAND_RE = re.compile(r"(?<![A-Za-z0-9_/-])[1-9A-HJ-NP-Za-km-z]{32,44}(?![A-Za-z0-9_/-])")
+
+
+def _looks_like_mixed_base58(tok: str) -> bool:
+    return any(c.isupper() for c in tok) and any(c.islower() for c in tok) and any(c.isdigit() for c in tok)
+
+
+def _lt_clean_prose(val: object, *, max_len: int = 320, default: str = "") -> str:
+    """Viewer-safe plain-English prose sanitizer: strips HTML/XSS, URLs, host paths, secrets, raw 0x/Base58, and 64-hex."""
+    if not isinstance(val, str):
+        return default
+    s = val.replace("\u2013", "-").replace("\u2014", "-").replace("\u2194", "-").replace("\u2019", "'").replace("\u2018", "'")
+    s = _HTML_SCRIPT_BLOCK_RE.sub(" ", s)
+    s = _HTML_TAG_STRIP_RE.sub(" ", s)
+    s = _HTML_EVENT_STRIP_RE.sub("", s)
+    s = _JS_SCHEME_STRIP_RE.sub("", s)
+    s = re.sub(r">=", "at least ", s)
+    s = re.sub(r"<=", "up to ", s)
+    s = re.sub(r">(\s*\d)", r"over \1", s)
+    s = re.sub(r"<(\s*\d)", r"under \1", s)
+    s = s.replace("<", "").replace(">", "")
+    s = _PROSE_URL_STRIP_RE.sub("[redacted]", s)
+    s = _PROSE_SECRET_STRIP_RE.sub("[redacted]", s)
+    s = _PROSE_HEX64_STRIP_RE.sub("[redacted]", s)
+    s = _PROSE_BASE58_CAND_RE.sub(lambda m: "[redacted]" if _looks_like_mixed_base58(m.group(0)) else m.group(0), s)
+    s = _safe_telemetry_str(s, max_len)
+    s = s.replace("<apex>", "apex").replace("<path>", "[redacted-path]")
+    s = s.replace("<", "").replace(">", "")
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s or _LIVE_TRACK_SECRET_RE.search(s) or _LIVE_TRACK_URL_RE.search(s):
+        return default
+    return s[:max_len]
+
+
+_USR_DESK_IDS = frozenset({
+    "TREND", "CARRY", "FADE_SHOCKS", "MEME", "LIQUIDATION_ORACLE",
+    "RATE", "GROUND_TRUTH", "SESSION", "PREDICTION_MARKETS", "FLOW_DISTRESS",
+})
+_USR_UPGRADE_FLAGS = (
+    "atr4x_stop",
+    "regime_throttle_ma200_r2",
+    "bocpd_conformal_sizing",
+    "hl_cancel_priority_alo_gate",
+    "safety_veto_o4_drift_kamino",
+    "center_book_crossing_ready",
+    "multi_venue_15_router",
+    "rust_hot_path_linked",
+    "causal_prefix_sha256_ready",
+)
+_USR_UPGRADE_SOURCES = frozenset({"NATIVE_HOOK", "UNIVERSAL_WRAPPER", "NOT_APPLICABLE"})
+_USR_STATUSES = frozenset({
+    "LIVE_CAPABLE_CORE",
+    "ACTIVE_PAPER_SLEEVE",
+    "UPGRADED_NATIVE_HOOK",
+    "UPGRADED_VIA_UNIVERSAL_WRAPPER",
+    "CLOSED_FAILED_ARCHIVED",
+    "SUPPORT_HELPER",
+})
+_USR_POD_MODES = frozenset({"STANDALONE", "STACKED_FEDERATED"})
+_USR_LANES = frozenset({"LANE_A_OFFLINE", "LANE_B_LIVE_PATH", "LIVE_REACHABLE_ALLOWLIST"})
+_USR_RUST_PATHS = frozenset({"RUST_KERNEL", "PYTHON_DECIMAL_REFERENCE"})
+_USR_W33_MARKERS = frozenset({
+    "WAVE33_INFRA_UPGRADED",
+    "WAVE33_DESK_FUSED",
+    "WAVE33_FUND_UPGRADED",
+    "apply_wave33_infra_overlay",
+    "apply_wave33_desk_fusion",
+    "apply_wave33_fund_overlay",
+})
+_PBHA_BUCKETS = (
+    "ACTIVE_LIVE_TICKING",
+    "PAUSED_OR_SCHEDULED",
+    "HISTORICAL_ARCHIVE",
+    "UNINITIALIZED_OR_CORRUPT",
+)
+_PBHA_BUCKET_SET = frozenset(_PBHA_BUCKETS)
+_PBHA_FLEET_HEALTH = frozenset({
+    "HEALTHY_LIVE",
+    "WARNING_STALE_ACTIVE",
+    "CORRUPT_BOOK_DETECTED",
+    "OFFLINE_NO_BOOKS",
+})
+
+
+def universal_strategy_registry_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/universal_strategy_registry.json` (`apex.universal_strategy_registry.v1`)."""
+    p = Path(path) if path is not None else (STATE / "universal_strategy_registry.json")
+    source = "state/universal_strategy_registry.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.universal_strategy_registry.v1",
+            "wave": "33-B",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "data_origin": "unknown",
+            "as_of_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "desks": [],
+            "venues": [],
+            "upgrade_flags": list(_USR_UPGRADE_FLAGS),
+            "lifecycle_statuses": [],
+            "summary": {},
+            "strategies": [],
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.universal_strategy_registry.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("as_of_ms") if raw.get("as_of_ms") is not None else raw.get("now_ms"))
+    as_of_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "local_verified")
+    wave = _lt_clean_code(raw.get("wave"), max_len=24, default="33-B")
+
+    desks: List[dict] = []
+    for drow in (raw.get("desks") if isinstance(raw.get("desks"), list) else [])[:16]:
+        if not isinstance(drow, dict):
+            continue
+        did = _lt_clean_code(drow.get("desk_id"), max_len=32, upper=True, default="")
+        if did in _USR_DESK_IDS:
+            desks.append({
+                "desk_id": did,
+                "desk_name": _lt_clean_label(drow.get("desk_name"), max_len=48, default=did.title()),
+            })
+
+    venues: List[str] = []
+    for v in (raw.get("venues") if isinstance(raw.get("venues"), list) else [])[:24]:
+        vc = _lt_clean_code(v, max_len=40, default="")
+        if vc and "drift" not in vc.lower() and vc not in venues:
+            venues.append(vc)
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    by_status = {
+        k: _safe_int(v, 0)
+        for k, v in (raw_sum.get("by_status") if isinstance(raw_sum.get("by_status"), dict) else {}).items()
+        if str(k) in _USR_STATUSES
+    }
+    by_desk = {
+        k: _safe_int(v, 0)
+        for k, v in (raw_sum.get("by_desk") if isinstance(raw_sum.get("by_desk"), dict) else {}).items()
+        if str(k) in _USR_DESK_IDS
+    }
+    active_by_desk = {
+        k: _safe_int(v, 0)
+        for k, v in (raw_sum.get("active_by_desk") if isinstance(raw_sum.get("active_by_desk"), dict) else {}).items()
+        if str(k) in _USR_DESK_IDS
+    }
+    by_venue: Dict[str, int] = {}
+    for vk, vv in (raw_sum.get("by_venue") if isinstance(raw_sum.get("by_venue"), dict) else {}).items():
+        vc = _lt_clean_code(vk, max_len=40, default="")
+        if vc and "drift" not in vc.lower():
+            by_venue[vc] = _safe_int(vv, 0)
+    by_asset: Dict[str, int] = {}
+    for ak, av in (raw_sum.get("by_asset_class") if isinstance(raw_sum.get("by_asset_class"), dict) else {}).items():
+        ac = _lt_clean_code(ak, max_len=40, upper=True, default="")
+        if ac:
+            by_asset[ac] = _safe_int(av, 0)
+
+    upg_cov: Dict[str, dict] = {}
+    raw_cov = raw_sum.get("upgrade_coverage") if isinstance(raw_sum.get("upgrade_coverage"), dict) else {}
+    for flag in _USR_UPGRADE_FLAGS:
+        fc = raw_cov.get(flag) if isinstance(raw_cov.get(flag), dict) else {}
+        upg_cov[flag] = {
+            "covered": _safe_int(fc.get("covered"), 0),
+            "active_total": _safe_int(fc.get("active_total"), 0),
+            "native_hook": _safe_int(fc.get("native_hook"), 0),
+            "universal_wrapper": _safe_int(fc.get("universal_wrapper"), 0),
+            "coverage_pct": _lt_snum(fc.get("coverage_pct"), 2),
+        }
+
+    strategies: List[dict] = []
+    seen_sids: set = set()
+    for row in (raw.get("strategies") if isinstance(raw.get("strategies"), list) else [])[:400]:
+        if not isinstance(row, dict):
+            continue
+        if row.get("live_order_capable", False) is not False:
+            return _fallback("INVALID", file_age=_intel_age(as_of_ms, p))
+        sid = _lt_clean_code(row.get("strategy_id"), max_len=96, default="")
+        if not sid or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        desk = _lt_clean_code(row.get("desk"), max_len=32, upper=True, default="")
+        if desk not in _USR_DESK_IDS:
+            desk = "TREND"
+        st_code = _lt_clean_code(row.get("lifecycle_status"), max_len=40, upper=True, default="")
+        if st_code not in _USR_STATUSES:
+            st_code = "SUPPORT_HELPER"
+        p_venues = []
+        for pv in (row.get("primary_venues") if isinstance(row.get("primary_venues"), list) else [])[:12]:
+            pvc = _lt_clean_code(pv, max_len=40, default="")
+            if pvc and "drift" not in pvc.lower() and pvc not in p_venues:
+                p_venues.append(pvc)
+        pod_modes = [
+            pm for pm in (row.get("pod_modes_supported") if isinstance(row.get("pod_modes_supported"), list) else [])[:4]
+            if isinstance(pm, str) and pm.strip().upper() in _USR_POD_MODES
+        ]
+        raw_app = row.get("infra_upgrades_applied") if isinstance(row.get("infra_upgrades_applied"), dict) else {}
+        applied = {flag: bool(raw_app.get(flag) is True) for flag in _USR_UPGRADE_FLAGS}
+        raw_src = row.get("infra_upgrade_sources") if isinstance(row.get("infra_upgrade_sources"), dict) else {}
+        sources = {
+            flag: (str(raw_src.get(flag)).strip().upper() if str(raw_src.get(flag) or "").strip().upper() in _USR_UPGRADE_SOURCES else "NOT_APPLICABLE")
+            for flag in _USR_UPGRADE_FLAGS
+        }
+        r_path = str(row.get("rust_path") or "PYTHON_DECIMAL_REFERENCE").strip().upper()
+        if r_path not in _USR_RUST_PATHS:
+            r_path = "PYTHON_DECIMAL_REFERENCE"
+        rk_ids = [
+            k for k in (row.get("rust_kernel_ids") if isinstance(row.get("rust_kernel_ids"), list) else [])[:16]
+            if isinstance(k, str) and k.strip() in _FLEET_ALL_RUST_KERNELS
+        ]
+        lane = str(row.get("lane") or "LANE_A_OFFLINE").strip().upper()
+        if lane not in _USR_LANES:
+            lane = "LANE_A_OFFLINE"
+        w33_markers = [
+            m for m in (row.get("wave33_overlay_markers") if isinstance(row.get("wave33_overlay_markers"), list) else [])[:8]
+            if isinstance(m, str) and m.strip() in _USR_W33_MARKERS
+        ]
+        has_w33 = bool(row.get("has_wave33_native_overlay") is True) or bool(w33_markers)
+        strategies.append({
+            "strategy_id": sid,
+            "human_name": _lt_clean_prose(row.get("human_name"), max_len=96, default=sid),
+            "plain_english_summary": _lt_clean_prose(row.get("plain_english_summary"), max_len=320, default=""),
+            "desk": desk,
+            "desk_name": _lt_clean_label(row.get("desk_name"), max_len=48, default=desk.title()),
+            "primary_venues": p_venues,
+            "asset_class": _lt_clean_code(row.get("asset_class"), max_len=40, upper=True, default="MULTI_ASSET"),
+            "lifecycle_status": st_code,
+            "is_active_strategy": bool(row.get("is_active_strategy") is True),
+            "pod_modes_supported": [pm.strip().upper() for pm in pod_modes],
+            "infra_upgrades_applied": applied,
+            "infra_upgrade_sources": sources,
+            "native_hook_count": _safe_int(row.get("native_hook_count"), 0),
+            "has_wave33_native_overlay": has_w33,
+            "wave33_overlay_markers": w33_markers,
+            "rust_path": r_path,
+            "rust_kernel_ids": rk_ids,
+            "lane": lane,
+            "closed_reason": _lt_clean_prose(row.get("closed_reason"), max_len=240, default=""),
+            "helper_role": _lt_clean_code(row.get("helper_role"), max_len=48, upper=True, default=""),
+            "live_order_capable": False,
+        })
+
+    w33_count = _safe_int(
+        raw_sum.get("wave33_native_overlay_count"),
+        sum(1 for s in strategies if s["has_wave33_native_overlay"]),
+    )
+    active_count = _safe_int(
+        raw_sum.get("active_strategy_count"),
+        sum(1 for s in strategies if s["is_active_strategy"]),
+    )
+    parse_errs = _safe_int(raw_sum.get("parse_error_count"), 0)
+    all_cov = bool(raw_sum.get("all_active_fully_covered") is True)
+    summary = {
+        "total_modules": _safe_int(raw_sum.get("total_modules"), len(strategies)),
+        "active_strategy_count": active_count,
+        "by_status": by_status,
+        "by_desk": by_desk,
+        "active_by_desk": active_by_desk,
+        "by_venue": by_venue,
+        "by_asset_class": by_asset,
+        "upgrade_coverage": upg_cov,
+        "all_active_fully_covered": all_cov,
+        "native_flag_total": _safe_int(raw_sum.get("native_flag_total"), 0),
+        "wrapper_flag_total": _safe_int(raw_sum.get("wrapper_flag_total"), 0),
+        "rust_kernel_backed_active_count": _safe_int(raw_sum.get("rust_kernel_backed_active_count"), 0),
+        "python_reference_active_count": _safe_int(raw_sum.get("python_reference_active_count"), 0),
+        "curated_count": _safe_int(raw_sum.get("curated_count"), 0),
+        "heuristic_count": _safe_int(raw_sum.get("heuristic_count"), 0),
+        "parse_error_count": parse_errs,
+        "lane_b_catalogued_count": _safe_int(raw_sum.get("lane_b_catalogued_count"), 0),
+        "wave33_native_overlay_count": w33_count,
+    }
+    status = "OK" if (all_cov and parse_errs == 0 and len(strategies) > 0) else "WARN"
+    return {
+        "schema": "apex.universal_strategy_registry.v1",
+        "wave": wave,
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "as_of_ms": as_of_ms,
+        "age_s": _intel_age(as_of_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "desks": desks,
+        "venues": venues,
+        "upgrade_flags": list(_USR_UPGRADE_FLAGS),
+        "lifecycle_statuses": [s for s in _USR_STATUSES],
+        "summary": summary,
+        "strategies": strategies,
+        "source": source,
+    }
+
+
+_load_universal_strategy_registry = universal_strategy_registry_snapshot
+
+
+def paper_book_health_audit_snapshot(path: Optional[Path] = None) -> dict:
+    """Viewer-safe, fail-closed, allowlist-only loader for `state/paper_book_health_audit.json` (`apex.paper_book_health_audit.v1`)."""
+    p = Path(path) if path is not None else (STATE / "paper_book_health_audit.json")
+    source = "state/paper_book_health_audit.json"
+
+    def _fallback(status: str, *, file_age: Optional[float] = None) -> dict:
+        return {
+            "schema": "apex.paper_book_health_audit.v1",
+            "paper_shadow_only": True,
+            "live_order_capable": False,
+            "status": status,
+            "available": False,
+            "data_origin": "unknown",
+            "as_of_utc": None,
+            "now_ms": None,
+            "age_s": file_age,
+            "hashed": False,
+            "sha12": None,
+            "active_fleet_health": "OFFLINE_NO_BOOKS",
+            "active_fleet_health_headline": "No paper-book health audit snapshot available yet.",
+            "degraded_clean_ci": True,
+            "global_halt_present": False,
+            "bucket_counts": {b: 0 for b in _PBHA_BUCKETS},
+            "summary": {},
+            "summary_bullets": [],
+            "book_cards": [],
+            "source": source,
+        }
+
+    kind, raw = _read_json_strict(p)
+    if kind == "missing":
+        return _fallback("OFFLINE_NO_SNAPSHOT")
+    if (
+        kind != "ok"
+        or not isinstance(raw, dict)
+        or raw.get("schema") != "apex.paper_book_health_audit.v1"
+        or raw.get("live_order_capable", False) is not False
+        or raw.get("paper_shadow_only", True) is not True
+    ):
+        return _fallback("INVALID", file_age=_intel_age(None, p))
+
+    ts_num = _safe_num(raw.get("now_ms"))
+    now_ms = int(ts_num) if (ts_num is not None and ts_num > 0) else None
+    hashed, sha12 = _safe_sha12(raw.get("snapshot_sha256") or raw.get("integrity_sha256"))
+    origin = _lt_origin(raw.get("data_origin"), "local_verified")
+    as_of_raw = str(raw.get("as_of_utc") or "").strip()
+    as_of_utc = as_of_raw if _LIVE_TRACK_ISO_UTC_RE.fullmatch(as_of_raw) else None
+
+    health_raw = str(raw.get("active_fleet_health") or "OFFLINE_NO_BOOKS").strip().upper()
+    active_fleet_health = health_raw if health_raw in _PBHA_FLEET_HEALTH else "OFFLINE_NO_BOOKS"
+    headline = _lt_clean_prose(raw.get("active_fleet_health_headline"), max_len=240, default=active_fleet_health)
+
+    raw_bc = raw.get("bucket_counts") if isinstance(raw.get("bucket_counts"), dict) else {}
+    bucket_counts = {b: _safe_int(raw_bc.get(b), 0) for b in _PBHA_BUCKETS}
+
+    raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    summary = {
+        "total_books_discovered": _safe_int(raw_sum.get("total_books_discovered"), sum(bucket_counts.values())),
+        "active_live_ticking_count": _safe_int(raw_sum.get("active_live_ticking_count"), bucket_counts["ACTIVE_LIVE_TICKING"]),
+        "paused_or_scheduled_count": _safe_int(raw_sum.get("paused_or_scheduled_count"), bucket_counts["PAUSED_OR_SCHEDULED"]),
+        "historical_archive_count": _safe_int(raw_sum.get("historical_archive_count"), bucket_counts["HISTORICAL_ARCHIVE"]),
+        "uninitialized_or_corrupt_count": _safe_int(raw_sum.get("uninitialized_or_corrupt_count"), bucket_counts["UNINITIALIZED_OR_CORRUPT"]),
+        "uninitialized_empty_count": _safe_int(raw_sum.get("uninitialized_empty_count"), 0),
+        "corrupt_books_count": _safe_int(raw_sum.get("corrupt_books_count"), 0),
+        "halted_books_count": _safe_int(raw_sum.get("halted_books_count"), 0),
+        "stale_continuous_active_count": _safe_int(raw_sum.get("stale_continuous_active_count"), 0),
+        "active_equity_usd": _lt_snum(raw_sum.get("active_equity_usd"), 2),
+        "active_pnl_usd": _lt_snum(raw_sum.get("active_pnl_usd"), 2),
+        "active_open_positions_count": _safe_int(raw_sum.get("active_open_positions_count"), 0),
+        "active_books_with_equity": _safe_int(raw_sum.get("active_books_with_equity"), 0),
+        "all_valid_equity_usd": _lt_snum(raw_sum.get("all_valid_equity_usd"), 2),
+        "all_valid_pnl_usd": _lt_snum(raw_sum.get("all_valid_pnl_usd"), 2),
+        "all_valid_open_positions_count": _safe_int(raw_sum.get("all_valid_open_positions_count"), 0),
+        "degraded_clean_ci": bool(raw_sum.get("degraded_clean_ci") is True or raw.get("degraded_clean_ci") is True),
+    }
+
+    bullets: List[str] = []
+    for b in (raw.get("summary_bullets") if isinstance(raw.get("summary_bullets"), list) else [])[:10]:
+        cleaned = _lt_clean_prose(b, max_len=260, default="")
+        if cleaned:
+            bullets.append(cleaned)
+
+    cards: List[dict] = []
+    for row in (raw.get("book_cards") if isinstance(raw.get("book_cards"), list) else [])[:80]:
+        if not isinstance(row, dict):
+            continue
+        bname = _lt_clean_code(row.get("book_name"), max_len=64, default="")
+        if not bname:
+            continue
+        bucket = str(row.get("bucket") or "UNINITIALIZED_OR_CORRUPT").strip().upper()
+        if bucket not in _PBHA_BUCKET_SET:
+            bucket = "UNINITIALIZED_OR_CORRUPT"
+        lu_raw = str(row.get("last_updated_utc") or "").strip()
+        lu_utc = lu_raw if _LIVE_TRACK_ISO_UTC_RE.fullmatch(lu_raw) else None
+        issue_kind = _lt_clean_code(row.get("issue_kind"), max_len=48, upper=True, default="") if row.get("issue_kind") else None
+        issue_detail = _lt_clean_prose(row.get("issue_detail"), max_len=200, default="") if row.get("issue_detail") else None
+        cards.append({
+            "book_name": bname,
+            "human_title": _lt_clean_prose(row.get("human_title"), max_len=96, default=bname),
+            "what_it_tests": _lt_clean_prose(row.get("what_it_tests"), max_len=240, default=""),
+            "bucket": bucket,
+            "status_badge": _lt_clean_label(row.get("status_badge"), max_len=32, default=bucket.replace("_", " ")),
+            "plain_english_status": _lt_clean_prose(row.get("plain_english_status"), max_len=200, default=""),
+            "expected_cadence": _lt_clean_code(row.get("expected_cadence"), max_len=32, default="custom"),
+            "book_kind": _lt_clean_code(row.get("book_kind"), max_len=32, default="paper_book"),
+            "equity_usd": _lt_snum(row.get("equity_usd"), 2),
+            "pnl_usd": _lt_snum(row.get("pnl_usd"), 2),
+            "return_pct": _lt_snum(row.get("return_pct"), 2),
+            "open_positions_count": _safe_int(row.get("open_positions_count"), 0),
+            "last_updated_utc": lu_utc,
+            "age_minutes": _lt_snum(row.get("age_minutes"), 2),
+            "age_human": _lt_clean_label(row.get("age_human"), max_len=24, default=""),
+            "halted": bool(row.get("halted") is True),
+            "is_corrupt": bool(row.get("is_corrupt") is True),
+            "is_uninitialized": bool(row.get("is_uninitialized") is True),
+            "issue_kind": issue_kind or None,
+            "issue_detail": issue_detail or None,
+        })
+
+    if active_fleet_health == "CORRUPT_BOOK_DETECTED":
+        status = "CRIT"
+    elif active_fleet_health == "WARNING_STALE_ACTIVE":
+        status = "WARN"
+    else:
+        status = "OK"
+
+    return {
+        "schema": "apex.paper_book_health_audit.v1",
+        "paper_shadow_only": True,
+        "live_order_capable": False,
+        "status": status,
+        "available": True,
+        "data_origin": origin,
+        "as_of_utc": as_of_utc,
+        "now_ms": now_ms,
+        "age_s": _intel_age(now_ms, p),
+        "hashed": hashed,
+        "sha12": sha12,
+        "active_fleet_health": active_fleet_health,
+        "active_fleet_health_headline": headline,
+        "degraded_clean_ci": bool(raw.get("degraded_clean_ci") is True),
+        "global_halt_present": bool(raw.get("global_halt_present") is True),
+        "bucket_counts": bucket_counts,
+        "summary": summary,
+        "summary_bullets": bullets,
+        "book_cards": cards,
+        "source": source,
+    }
+
+
+_load_paper_book_health_audit = paper_book_health_audit_snapshot
+
+
 def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     """Optional viewer-safe loader for `state/intel_summary.json` (`apex.intel_summary.v1`)."""
     source = "state/intel_summary.json"
@@ -5177,6 +5659,8 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
     secrets_frontier = _load_secrets_frontier_live(base_dir / "secrets_frontier_live.json")
     pod_stack = _load_composable_pod_stack(base_dir / "composable_pod_stack.json")
     exchange_matrix = _load_cross_exchange_edge_matrix(base_dir / "cross_exchange_edge_matrix.json")
+    strategy_registry = universal_strategy_registry_snapshot(base_dir / "universal_strategy_registry.json")
+    paper_health = paper_book_health_audit_snapshot(base_dir / "paper_book_health_audit.json")
     out = {
         "status": status,
         "present": True,
@@ -5190,6 +5674,8 @@ def intel_summary_snapshot(path: Optional[Path] = None) -> dict:
         "alert_count": alert_count,
         "error": None,
         "source": source,
+        "universal_strategy_registry": strategy_registry,
+        "paper_book_health_audit": paper_health,
     }
     if zero_cap is not None:
         out["zero_capital_warroom"] = zero_cap

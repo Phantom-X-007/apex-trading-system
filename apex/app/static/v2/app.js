@@ -428,6 +428,7 @@ const UI = { money: MONEY[store.get("money")] ? store.get("money") : (VIEWER ? "
   wrOrient: "vertical",
   wrGateFilter: "ALL",
   intelFilter: "ALL",
+  stratOrg: { search: "", status: "ALL", desk: "ALL", venue: "ALL" },
   deskLayout: ["ALL", "TRADING", "RISK_WAR", "ARB_OEV", "QUANT_ADMIN", "OPTIONS_MM", "TREASURY_CREDIT"].includes(String(store.get("deskLayout", "ALL") || "ALL").toUpperCase()) ? String(store.get("deskLayout", "ALL") || "ALL").toUpperCase() : "ALL",
   pendingFocusSel: null,
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
@@ -577,7 +578,8 @@ const keyOfSection = (id) => Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === id)
 function route() {
   const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x));
   if (parts[0] === "coin" && parts[1]) return { sec: "coin", tab: null, coin: parts[1] };
-  const s = SECTIONS.find((x) => x.id === parts[0]) || SECTIONS[0], tabs = tabsOf(s);
+  const secKey = { trading: "trade", capital: "treasury" }[parts[0]] || parts[0];
+  const s = SECTIONS.find((x) => x.id === secKey) || SECTIONS[0], tabs = tabsOf(s);
   const tab = tabs.length ? (tabs.find((t) => t[0] === parts[1]) || tabs[0])[0] : null;
   return { sec: s.id, tab, rest: parts.slice(2) };
 }
@@ -588,7 +590,7 @@ const VIEWER_HIDDEN_TABS = {
 };
 const WORKSPACES = [
   { ws: "home", label: "Home", href: "#/home", icon: "home", q: "Capital & alpha command", group: "FUND PLATFORM", sections: ["home"] },
-  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v21.13 Neural Command, 13/13 Rust, 676 Estate & 15-Venue Matrix", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
+  { ws: "neural", label: "Neural", href: "#/home/neural", icon: "neural", q: "v21.14 Neural Command, 13/13 Rust, 676 Estate & 15-Venue Matrix", group: "FUND PLATFORM", sections: ["home"], activeTab: "neural" },
   { ws: "trading", label: "Trading", href: "#/trade/positions", icon: "trade", q: "Live positions & performance", group: "FUND PLATFORM", sections: ["trade", "terminal", "markets", "coin"],
     primary: [["#/trade/positions", "Positions", "trade", "positions"], ["#/trade/performance", "Performance", "trade", "performance"], ["#/terminal", "Pro terminal", "terminal", null, true], ["#/markets/moving", "Markets", "markets", "moving", true]],
     lab: [["#/trade/closed", "Closed trades", "trade", "closed"], ["#/trade/models", "Model books", "trade", "models"], ["#/markets/arb", "Venue arbitrage", "markets", "arb"], ["#/markets/options", "Options", "markets", "options"], ["#/markets/outcomes", "Outcome markets", "markets", "outcomes"], ["#/markets/memes", "Memes", "markets", "memes"]] },
@@ -1128,10 +1130,10 @@ PAGES.home = {
     return n;
   },
   render(R) {
-    if (R && R.tab === "cockpit") return cockpitHtml();
-    if (R && R.tab === "accounts") return accountsHtml();
+    if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
+    if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return homeUpgradeDeckHtml() || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.13.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`;
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml() || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v21.14.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`);
     }
     const A = acc();
     let acctSnap;
@@ -1164,10 +1166,12 @@ PAGES.home = {
       ? `<section class="card full" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${pill(needList.length + " open", "warn")}</span></h2>${needsHtml()}</section>`
       : "";
     const upgradeDeck = homeUpgradeDeckHtml();
+    const homeExplainer = pageExplainerHtml("home");
     if (!VIEWER && R && R.tab === "launch") {
-      return upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
+      return homeExplainer + upgradeDeck + `<div id="fv-home-launch-hub" class="fv-panel-host" data-v29-launch-hub="1"></div>`;
     }
-    return acctSnap
+    return homeExplainer
+      + acctSnap
       + upgradeDeck
       + frontierHomeHeroHtml()
       + `<div class="pro-only">${venuesBar}</div>`
@@ -1276,12 +1280,13 @@ PAGES.trade = {
   },
   render(R) {
     const t = R && R.tab;
-    if (t === "performance") return performanceHtml();
-    if (t === "closed") return closedHtml();
-    if (t === "testnet") return testnetHtml();
-    if (t === "models") return modelsHtml();
+    const exp = pageExplainerHtml("trading");
+    if (t === "performance") return exp + performanceHtml();
+    if (t === "closed") return exp + closedHtml();
+    if (t === "testnet") return exp + testnetHtml();
+    if (t === "models") return exp + modelsHtml();
     const A = acc();
-    if (!A.ok) return accNote(A);
+    if (!A.ok) return exp + accNote(A);
     const dk = D("/api/desk") || {}, e = expo(A.open, A.equity), s = src(A.openSrc || A.src, A.openAt || A.at, A.cached);
     const eng = UI.money === "testnet" ? dk.engine || {} : null;
     const kp = `<section class="kpis">
@@ -1324,7 +1329,7 @@ PAGES.trade = {
       ${line(tip("Taker share", "Share of fills that crossed the spread instead of resting on the book"), upct(ex.taker_share, 0))}${line("Average fill", kusd(ex.avg_fill_usd))}
       ${dk.slippage && UI.money === "testnet" ? line(tip("Slippage vs mid", "Distance of fills from the mid price when the order was sent, from the copy's journals"), isNum(dk.slippage.mean_bp) ? `${num(dk.slippage.mean_bp, 2)} bp mean · ${dk.slippage.n} orders` : DASH) : ""}
       ${s}<span class="small muted">No order panel: APEX trades by its own rules; this app never sends orders.</span></section>` : "";
-    return kp + `<div class="row">${pos}<div class="pro-only" style="display:contents">${at}</div></div><div class="row pro-only">${fills}${exec}</div>`;
+    return exp + kp + `<div class="row">${pos}<div class="pro-only" style="display:contents">${at}</div></div><div class="row pro-only">${fills}${exec}</div>`;
   },
 };
 function stopNote(ST, shown) {
@@ -1443,7 +1448,7 @@ function pipeline() {
 }
 PAGES.strategies = {
   needs(R) {
-    const n = [["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []);
+    const n = [["/api/overview"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []);
     if (!R.tab || R.tab === "stacks") n.push(["/api/cockpit"]);
     if (R.tab === "arsenal") n.push(["/api/arsenal"]);
     if (R.tab === "predictions") n.push(["/api/predictions"]);
@@ -1457,20 +1462,21 @@ PAGES.strategies = {
     return n;
   },
   render(R) {
-    if (!R.tab || R.tab === "stacks") return stacksHtml();
-    if (R.tab === "arsenal") return arsenalHtml();
-    if (R.tab === "predictions") return predictionsHtml();
-    if (R.tab === "studio") return simStudioHtml();
-    if (R.tab === "research") return researchHtml();
-    if (R.tab === "runners") return runnersHtml(R);
-    if (R.tab === "forward") return forwardHtml();
-    if (R.tab === "papers") return papersHtml();
-    if (R.tab === "statarb") return statarbHtml();
-    if (R.tab === "fund") return fundHtml(R);
-    if (R.tab === "copy") return `<div class="row"><section class="card wide"><h2>Copy trading sources</h2>${nc("wallet, vault and lead-trader following", "No copy source is read through the API yet. Hyperliquid wallets and vaults, exchange lead traders, PAMM/MT5 signals and Solana wallets turn on one at a time, each after its own registration.")}</section>
+    const exp = pageExplainerHtml("strategies");
+    if (!R.tab || R.tab === "stacks") return exp + stacksHtml();
+    if (R.tab === "arsenal") return exp + arsenalHtml();
+    if (R.tab === "predictions") return exp + predictionsHtml();
+    if (R.tab === "studio") return exp + simStudioHtml();
+    if (R.tab === "research") return exp + researchHtml();
+    if (R.tab === "runners") return exp + runnersHtml(R);
+    if (R.tab === "forward") return exp + forwardHtml();
+    if (R.tab === "papers") return exp + papersHtml();
+    if (R.tab === "statarb") return exp + statarbHtml();
+    if (R.tab === "fund") return exp + fundHtml(R);
+    if (R.tab === "copy") return exp + `<div class="row"><section class="card wide"><h2>Copy trading sources</h2>${nc("wallet, vault and lead-trader following", "No copy source is read through the API yet. Hyperliquid wallets and vaults, exchange lead traders, PAMM/MT5 signals and Solana wallets turn on one at a time, each after its own registration.")}</section>
       <section class="card"><h2>Vetting before a dollar</h2><div class="small soft">No martingale or adding into losses; a record that includes a bad month; our size and delay still profit; beats random traders on paper; stops when the copy drifts. These are the rules a source must pass; none is being followed today.</div></section></div>`;
     const P = pipeline(), a2 = D("/api/apex2"), sm = M("/api/strategies");
-    if (!P) return `<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
+    if (!P) return exp + `<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
     const active = (r) => r.stage !== "retired" && r.stage !== "idea";          // an idea is not a strategy yet: it shows under Ideas only
     const count = (st) => (st === "all" ? P.rows.filter(active).length : P.rows.filter((r) => r.stage === st).length);
     const shown = UI.stage === "all" ? P.rows.filter(active) : P.rows.filter((r) => r.stage === UI.stage);
@@ -1502,7 +1508,7 @@ PAGES.strategies = {
       { h: "Stack", f: (s) => `<b>${esc(s.name)}</b> ${s.testnet ? pill("testnet copies it", "ok") : ""}` }, { h: "Started", f: (s) => (s.started ? day(s.started) : DASH) },
       { h: "Return", n: 1, f: (s) => pct(s.return) }, { h: "Last 24 h", n: 1, f: (s) => pct(s.last_24h) }, { h: "Parts", n: 1, f: (s) => `${s.fully_tested}/${s.n} passed` }], D("/api/strategies").stacks || [])}
       ${a2 && a2.runners ? `<span class="small muted">Runners: ${esc((a2.runners.stack || []).join(", "))}</span>` : ""}${src("Strategy records and paper runners", sm.at, sm.cached)}</section>`;
-    return kp + lanes + chips + `<div class="row"><section class="card full"><h2>Pipeline: idea to live <span class="aside">${src("Strategy records, registry and mainnet config", sm.at, sm.cached)}</span></h2>${ideaNote}${table}<span class="small muted">Tap a row for its record. Short paper records are a direction, not proof.</span></section></div><div class="row">${stacks}</div>`;
+    return exp + kp + lanes + chips + `<div class="row"><section class="card full"><h2>Pipeline: idea to live <span class="aside">${src("Strategy records, registry and mainnet config", sm.at, sm.cached)}</span></h2>${ideaNote}${table}<span class="small muted">Tap a row for its record. Short paper records are a direction, not proof.</span></section></div><div class="row">${stacks}</div>`;
   },
 };
 function ideaTriage(x) {
@@ -1548,7 +1554,8 @@ PAGES.risk = {
     .concat(UI.money === "testnet" ? [["/api/liquidity"]] : [])
     .concat(rt && rt.tab === "warroom" ? [["/api/war-room"], ["/api/ddq"]] : []),
   render(rt) {
-    if (rt && rt.tab === "warroom") return warRoomHtml();
+    const exp = pageExplainerHtml("risk");
+    if (rt && rt.tab === "warroom") return exp + warRoomHtml();
     const A = acc(), a2 = D("/api/apex2"), a2m = M("/api/apex2");
     const R = A.ok || UI.money === "live" ? riskOf(A) : null;
     const s = A.ok ? src(A.src, A.at, A.cached) : "";
@@ -1584,7 +1591,7 @@ PAGES.risk = {
     } else if (UI.money === "live") liq = nc("mainnet liquidation watch", "Written at each mainnet account read (state/mainnet/liq_watch.json); it appears once the mainnet loop runs.");
     else liq = R ? `<div class="muted small">No position has a liquidation price in this read.</div>${s}` : "";
     // clone groups
-    const cg = a2 && a2.clone_groups;
+    const cg = (a2 && a2.clone_groups) || {};
     const clones = !a2 ? failNote("/api/apex2", null, "the clone guard") : cg && cg.error ? `<div class="err">The clone guard could not run: ${esc(cg.error)}</div>`
       : `${(cg.groups || []).length ? cg.groups.map((g) => line(esc(g.join(", ")), pill("one bet", "warn"))).join("") : '<div class="muted small">No group of books moves together over the window.</div>'}
         ${(cg.too_little_history || []).length ? `<span class="small muted">Too little shared history to judge: ${esc(cg.too_little_history.join(", "))}</span>` : ""}
@@ -1627,7 +1634,7 @@ PAGES.risk = {
     const svc = !VIEWER ? D("/api/services") : null;
     const iwSrc = (svc && svc.intel_workbench) ? { ...o, intel_workbench: svc.intel_workbench } : o;
     const iwPanel = intelWorkbenchHtml(iwSrc, M("/api/overview"));
-    return `${wrBanner}<div class="row"><section class="card full"><h2>Emergency circuit breakers</h2>${stopAll}${flags}${killPanel}</section></div>
+    return `${exp}${wrBanner}<div class="row"><section class="card full"><h2>Emergency circuit breakers</h2>${stopAll}${flags}${killPanel}</section></div>
       ${opsHud}
       ${iwPanel}
       <div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
@@ -1891,6 +1898,69 @@ function homeUpgradeDeckHtml() {
   });
 }
 
+function pageExplainerHtml(workspaceKey) {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderPageExplainerHtml !== "function") return "";
+  const mn = D("/api/mainnet") || {};
+  const dk = D("/api/desk") || {};
+  const mainnetArmed = Object.prototype.hasOwnProperty.call(mn, "armed")
+    ? Boolean(mn.armed)
+    : Boolean(dk && dk.mainnet_armed);
+  return window.ApexIntelWorkbench.renderPageExplainerHtml(workspaceKey, {
+    viewer: VIEWER,
+    mainnetArmed,
+  });
+}
+
+function strategyOrganizerSrcObj() {
+  const o = D("/api/overview") || {};
+  const svc = !VIEWER ? D("/api/services") : null;
+  return (svc && svc.intel_workbench) ? { ...o, intel_workbench: svc.intel_workbench } : o;
+}
+
+function strategyOrganizerHtml() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderStrategyOrganizerHtml !== "function") return "";
+  const st = UI.stratOrg || { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
+  return window.ApexIntelWorkbench.renderStrategyOrganizerHtml(strategyOrganizerSrcObj(), {
+    search: st.search,
+    status: st.status,
+    desk: st.desk,
+    venue: st.venue,
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+}
+
+function refreshStrategyOrganizerDom() {
+  if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderStrategyOrganizerResultsHtml !== "function") return;
+  if (typeof document === "undefined" || !document.querySelector) return;
+  const rootEl = document.querySelector('[data-v21-14-strategy-organizer="1"]');
+  if (!rootEl) return;
+  const st = UI.stratOrg || { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
+  const res = window.ApexIntelWorkbench.renderStrategyOrganizerResultsHtml(strategyOrganizerSrcObj(), {
+    search: st.search,
+    status: st.status,
+    desk: st.desk,
+    venue: st.venue,
+    viewer: VIEWER,
+    hideBalance: HIDE,
+  });
+  const resEl = rootEl.querySelector('[data-strat-results="1"]');
+  if (resEl) resEl.innerHTML = res.html;
+  const cntEl = rootEl.querySelector('[data-strat-count="1"]');
+  if (cntEl) {
+    cntEl.textContent = res.totalCount > 0
+      ? `Showing ${res.shownCount} of ${res.totalCount} modules (${res.activeCount} active strategies)`
+      : "Offline standby · 0 modules loaded";
+  }
+  if (rootEl.querySelectorAll) {
+    for (const btn of rootEl.querySelectorAll("[data-strat-filter-status]")) {
+      const on = String(btn.dataset.stratFilterStatus || "ALL").toUpperCase() === String(st.status || "ALL").toUpperCase();
+      if (btn.classList) btn.classList.toggle("on", on);
+      if (btn.setAttribute) btn.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+  }
+}
+
 function liveTrackingOnlyHtml() {
   if (typeof window === "undefined" || !window.ApexIntelWorkbench || typeof window.ApexIntelWorkbench.renderLiveTrackingPanelHtml !== "function") return "";
   const o = D("/api/overview") || {};
@@ -1996,15 +2066,16 @@ function clockProt(a2, a2m) {
 
 // ---------------------------------------------------------------- Treasury: where is the money
 PAGES.treasury = {
-  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"], ["/api/venues/connectivity"]] : R.tab === "licensing" ? [["/api/apex2"], ["/api/mainnet"], ["/api/cockpit"]] : R.tab === "desk" ? [["/api/apex2"], ["/api/mainnet"]]
-    : R.tab === "golive" ? [["/api/mainnet"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/portfolio"]]
-    : [["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
+  needs: (R) => (R.tab === "venues" ? [["/api/overview"], ["/api/apex2"], ["/api/desk"], ["/api/mainnet"], ["/api/venues/connectivity"]] : R.tab === "licensing" ? [["/api/overview"], ["/api/apex2"], ["/api/mainnet"], ["/api/cockpit"]] : R.tab === "desk" ? [["/api/overview"], ["/api/apex2"], ["/api/mainnet"]]
+    : R.tab === "golive" ? [["/api/overview"], ["/api/mainnet"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/overview"], ["/api/portfolio"]]
+    : [["/api/overview"], ["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
-    if (R.tab === "golive") return goliveHtml();
-    if (R.tab === "portfolio") return portfolioHtml();
-    if (R.tab === "desk") return intafacedDeskHtml();
-    if (R.tab === "licensing") return licensingHtml();
-    if (R.tab === "venues") return venuesPage();
+    const exp = pageExplainerHtml("capital");
+    if (R.tab === "golive") return exp + goliveHtml();
+    if (R.tab === "portfolio") return exp + portfolioHtml();
+    if (R.tab === "desk") return exp + intafacedDeskHtml();
+    if (R.tab === "licensing") return exp + licensingHtml();
+    if (R.tab === "venues") return exp + venuesPage();
     const pf = D("/api/portfolio"), pm = M("/api/portfolio"), mn = D("/api/mainnet"), a2 = D("/api/apex2");
     let bal;
     if (UI.money === "paper") {
@@ -2030,7 +2101,7 @@ PAGES.treasury = {
       { h: "Mainnet share", n: 1, tip: "The share real money is allowed, as you approved it", f: (r) => num(r[1].mainnet, 3) }, { h: "Why", f: (r) => `<span class="small soft">${esc(r[1].why || "")}</span>` }],
       Object.entries(al.sleeves || {}).filter((r) => (r[1].share || 0) > 0 || (r[1].mainnet || 0) > 0)) + `${line("Carry lever, mainnet", isNum(al.mainnet_carry) ? num(al.mainnet_carry, 2) + "x" : DASH)}${src(`Allocator, ${al.day || ""}`, M("/api/mainnet").at)}`
       : `<div class="err">${esc(mn.allocation_error || "No allocation in this read.")}</div>`;
-    return `<div class="row"><section class="card wide"><h2>Balances: ${esc(moneyWord())}</h2>${bal}${UI.money === "paper" ? "" : `<h2>Other venues and wallets</h2>${others || failNote("/api/apex2", null, "the venue list")}${others ? nc("balances on other venues, cold treasury and Solana wallets", "Each turns on when its account or wallet is set up and the venue layer reads it.") : ""}`}</section>
+    return exp + `<div class="row"><section class="card wide"><h2>Balances: ${esc(moneyWord())}</h2>${bal}${UI.money === "paper" ? "" : `<h2>Other venues and wallets</h2>${others || failNote("/api/apex2", null, "the venue list")}${others ? nc("balances on other venues, cold treasury and Solana wallets", "Each turns on when its account or wallet is set up and the venue layer reads it.") : ""}`}</section>
       <section class="card"><h2>Hyperliquid mainnet: go live</h2>${golive}</section></div>
       <div class="row"><section class="card wide"><h2>${tip("Capital rotation", "How the allocator spreads the money across strategies, and what real money is allowed")}</h2>${rot}</section>
       <section class="card"><h2>Transfers and profit sweeps</h2>${ledgerHtml(a2)}</section></div>`;
@@ -2315,7 +2386,7 @@ PAGES.terminal = {
     }
 
     const brand = (a2 && a2.brand) || {};
-    return `<div class="term-shell">
+    return pageExplainerHtml("terminal") + `<div class="term-shell">
       <aside class="term-pane">
         <h2>Watchlist <span class="small muted">${wl.length}</span></h2>
         <div class="term-wl">${wlHtml}</div>
@@ -2617,8 +2688,9 @@ function simStudioHtml() {
 
 function arsenalHtml() {
   const ar = D("/api/arsenal");
-  if (!ar) return `<div class="card">${failNote("/api/arsenal", null, "the complete strategy arsenal")}</div>`;
-  return `<section class="card full arsenal-shell-card"><div id="arsenal-host" class="arsenal-host"></div></section>`;
+  const organizer = strategyOrganizerHtml();
+  if (!ar) return `${organizer}<div class="card">${failNote("/api/arsenal", null, "the complete strategy arsenal")}</div>`;
+  return `${organizer}<section class="card full arsenal-shell-card"><div id="arsenal-host" class="arsenal-host"></div></section>`;
 }
 
 function optionsSurfaceHtml() {
@@ -4154,8 +4226,9 @@ function guideBlock(g, open = false) {
 }
 const paperCurve = (n) => { const b = ((D("/api/papers") || {}).books || []).find((x) => x.name === n); return b && b.curve; };
 function stacksHtml() {
+  const organizer = strategyOrganizerHtml();
   const s = D("/api/strategies"), sm = M("/api/strategies");
-  if (!s) return `<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
+  if (!s) return `${organizer}<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
   const R = s.rows || {}, Dy = s.dynamic || {}, rev = Object.fromEntries(Object.entries(Dy.alias || {}).map(([k, v]) => [v, k]));
   const switchCell = (n) => {
     const k = rev[n] || n;
@@ -4179,7 +4252,7 @@ function stacksHtml() {
       ${line("<b>Waiting for you</b>", `<span class="small soft">${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span>`)}
       ${line("<b>Changed today</b>", `<span class="small soft">${(Dy.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span>`)}
       ${line("<b>ML allocator</b>", `<span class="small soft">${esc((Dy.ml || {}).status || "not run yet")}${(Dy.ml || {}).switch ? ` · ${esc(Dy.ml.switch)}` : ""}. In shadow until its own record earns it.</span>`)}</section>`;
-  return `<div class="row">${grandMainHeroHtml()}</div>
+  return `${organizer}<div class="row">${grandMainHeroHtml()}</div>
     <div class="pro-only">
     <section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
     <div class="row"><section class="card wide"><h2>How APEX works <span class="aside small muted">the words used on this page</span></h2>${(s.overview || []).map((r) => line(`<b>${esc(r[0])}</b>`, `<span class="small soft">${esc(r[1])}</span>`)).join("") || '<div class="muted small">No glossary in this read.</div>'}</section>
@@ -4713,11 +4786,12 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27 PR 13 + Wave 30-D + Wave 33-A v21.13.0 Live All-Desks Tracking, Neural Mesh, Estate, Wave 31 Secrets & Wave 32 Pods / Exchanges
+  // Wave 27 PR 13 + Wave 30-D + Wave 33-A + Wave 33-E v21.14.0 Live All-Desks Tracking, Neural Mesh, Estate, Organizer, Wave 31 Secrets & Wave 32 Pods / Exchanges
+  out.push({ mnemonic: "ORGANIZER", label: "v21.14 138-Module Strategy Organizer (10 Desks · 15 Venues · 9-Upgrade Coverage)", hint: "ORGANIZER · 138 MODS", go: "#/strategies/stacks", focusSel: '[data-v21-14-strategy-organizer="1"]' });
   out.push({ mnemonic: "COUPLINGS", label: "All 15 Cross-Desk Couplings (§8/§14), Vetoes & carry_sameday Phase-A Gate", hint: "COUPLINGS · 15 RULES", go: "#/home/neural", focusSel: '[data-lt-couplings="1"]' });
   out.push({ mnemonic: "FLEET11", label: "11-Bot Disarmed Fleet, 18/18 Sealed MEV Lock & 13/13 Rust Hot-Path Audit", hint: "FLEET11 · 18/18 LOCK", go: "#/home/neural", focusSel: '[data-lt-fleet="1"]' });
   out.push({ mnemonic: "KIMCHI", label: "Live Venue Recorders (Upbit KRW Kimchi, HL USDT0/USDC Peg, 2026-12-09 Countdown)", hint: "KIMCHI · VENUES", go: "#/home/neural", focusSel: '[data-lt-venues="1"]' });
-  out.push({ mnemonic: "NEURAL", label: "v21.13 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
+  out.push({ mnemonic: "NEURAL", label: "v21.14 Neural Command: 5 Cross-Domain Meshes, Master Fund A/B & Unified Radar", hint: "NEURAL · 5 MESHES", go: "#/home/neural", focusSel: '[data-lt-neural="1"]' });
   out.push({ mnemonic: "ESTATE", label: "676-Module AST Estate Catalog & Live 24 Paper Books Explorer", hint: "ESTATE · 676 / 24", go: "#/home/neural", focusSel: '[data-lt-estate="1"]' });
   out.push({ mnemonic: "SECRETS", label: "Wave 31 Secrets of the Secret Cockpit (BOCPD, Center Book, VPIN, BAM/OFA, Alpha-Genesis, +602bp Collateral)", hint: "SECRETS · WAVE 31", go: "#/home/neural", focusSel: '[data-lt-secrets="1"]' });
   out.push({ mnemonic: "PODS", label: "Wave 32-A Autonomous STANDALONE vs STACKED_FEDERATED Pod Composer (6 Presets)", hint: "PODS · WAVE 32-A", go: "#/home/neural", focusSel: '[data-lt-pods="1"]' });
@@ -5090,6 +5164,12 @@ document.addEventListener("click", (e) => {
 // The boxes: what is typed is kept, so a redraw after the box is left shows it until it is sent.
 document.addEventListener("input", (e) => {
   const t = e.target, id = t && t.id;
+  if (t && t.hasAttribute && t.hasAttribute("data-strat-search")) {
+    if (!UI.stratOrg) UI.stratOrg = { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
+    UI.stratOrg.search = String(t.value || "");
+    refreshStrategyOrganizerDom();
+    return;
+  }
   if (id === "gear") { UI.gearPick = +t.value; const gv = $("#gear-v"), gs = $("#gear-set"), gg = $("#gear-glide"), tn = D("/api/testnet") || {};
     if (gv) gv.textContent = num(+t.value, 1) + "×"; if (gs) gs.disabled = +t.value === tn.gear && !isNum(tn.gear_target); if (gg) gg.disabled = +t.value === tn.gear; }
   else if (id === "mn-addr" || id === "mn-agent" || id === "mn-cap") UI.mn[{ "mn-addr": "address", "mn-agent": "agent_address", "mn-cap": "cap_usd" }[id]] = t.value;
@@ -5100,6 +5180,18 @@ document.addEventListener("input", (e) => {
 });
 document.addEventListener("change", (e) => {
   const t = e.target, id = t && t.id;
+  if (t && t.hasAttribute && t.hasAttribute("data-strat-filter-desk")) {
+    if (!UI.stratOrg) UI.stratOrg = { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
+    UI.stratOrg.desk = String(t.value || "ALL").trim().toUpperCase();
+    refreshStrategyOrganizerDom();
+    return;
+  }
+  if (t && t.hasAttribute && t.hasAttribute("data-strat-filter-venue")) {
+    if (!UI.stratOrg) UI.stratOrg = { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
+    UI.stratOrg.venue = String(t.value || "ALL").trim().toLowerCase();
+    refreshStrategyOrganizerDom();
+    return;
+  }
   if (id === "tn-runner") { UI.tnPick = t.value; const sw = $("#tn-switch"); if (sw) sw.disabled = t.value === (D("/api/testnet") || {}).runner; }
   else if (id === "bk-lvl") UI.bkLvl = +t.value;
   else if (id === "pf-cap") { UI.pf.cap = Number(t.value) / 100; t.blur(); scheduleRender(); }
@@ -5156,6 +5248,42 @@ document.addEventListener("click", (e) => {
       UI.ltTab = tab;
       render();
     }
+    return;
+  }
+  const smt = e.target.closest("[data-sysmap-lt-tab]");
+  if (smt) {
+    const tab = String(smt.dataset.sysmapLtTab || "all").toLowerCase();
+    const allowedLt = (typeof window !== "undefined" && window.ApexIntelWorkbench && window.ApexIntelWorkbench.LIVE_TRACK_TABS) || [
+      "all", "couplings", "fleet", "venues", "neural", "estate", "secrets", "pods", "exchanges",
+    ];
+    if (allowedLt.includes(tab)) {
+      UI.ltTab = tab;
+      const href = smt.getAttribute("href");
+      if (!href || location.hash === href) render();
+    }
+    return;
+  }
+  const sfs = e.target.closest("[data-strat-filter-status]");
+  if (sfs) {
+    e.preventDefault();
+    const stVal = String(sfs.dataset.stratFilterStatus || "ALL").trim().toUpperCase();
+    if (!UI.stratOrg) UI.stratOrg = { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
+    UI.stratOrg.status = stVal;
+    refreshStrategyOrganizerDom();
+    return;
+  }
+  const srReset = e.target.closest("[data-strat-reset]");
+  if (srReset) {
+    e.preventDefault();
+    UI.stratOrg = { search: "", status: "ALL", desk: "ALL", venue: "ALL" };
+    const rootEl = srReset.closest('[data-v21-14-strategy-organizer="1"]') || document;
+    const qEl = rootEl.querySelector("[data-strat-search]");
+    if (qEl) qEl.value = "";
+    const dEl = rootEl.querySelector("[data-strat-filter-desk]");
+    if (dEl) dEl.value = "ALL";
+    const vEl = rootEl.querySelector("[data-strat-filter-venue]");
+    if (vEl) vEl.value = "ALL";
+    refreshStrategyOrganizerDom();
     return;
   }
   const iwf = e.target.closest("[data-intel-filter]");

@@ -6,7 +6,7 @@ neural-mesh, Wave 31 "Secrets of the Secret", and Wave 32 Pod/Exchange artifacts
 into ``STATE_DIR`` without ever placing orders, reading keys, importing
 ``apex.live.*``, or touching ``state/mainnet/ARMED``.
 
-Outputs written atomically to ``STATE_DIR`` (14 stages):
+Outputs written atomically to ``STATE_DIR`` (16 stages):
   Stages 1–7 (v21.11.0, preserved intact):
     1–2. All 38 institutional + zero-cap + Master Strategy + Solana feed JSONs
          (including live public R1 ``usd_rate_map.json``, I2 ``weather_markets.json``,
@@ -39,6 +39,13 @@ Outputs written atomically to ``STATE_DIR`` (14 stages):
     14. ``cross_exchange_edge_matrix.json`` (`apex.cross_exchange_edge_matrix.v1`):
         Wave 32-B 15-venue global reference matrix, 12 legal structural loopholes, and
         3-phase setup/co-location blueprint.
+  Stages 15–16 (Wave 33-E v21.14.0 Executive Clarity & Strategy Organizer):
+    15. ``universal_strategy_registry.json`` (`apex.universal_strategy_registry.v1`):
+        Wave 33-B/33-E 138-module organized strategy registry with 100% 9-upgrade coverage
+        and additive Wave 33 native overlay detection.
+    16. ``paper_book_health_audit.json`` (`apex.paper_book_health_audit.v1`):
+        Wave 33-I read-only plain-English 4-bucket paper-book health auditor separating
+        Active Live Ticking, Paused/Scheduled, Historical Archive, and Uninitialized/Corrupt.
 
 Usage:
     python -m scripts.refresh_live_master_app [--state-dir state] [--offline-only] [--json]
@@ -80,8 +87,10 @@ from apex import master_couplings_engine as mce  # noqa: E402
 from apex import master_fund_compound_study as mfcs  # noqa: E402
 from apex import microstructure_clock_markout_engine as mcme  # noqa: E402
 from apex import orthogonal_alpha_exec_mesh as oaem  # noqa: E402
+from apex import paper_book_health_auditor as pbha  # noqa: E402
 from apex import unified_opportunity_radar as uor  # noqa: E402
 from apex import unified_risk_credit_mesh as urcm  # noqa: E402
+from apex import universal_strategy_infra_adapter as usia  # noqa: E402
 from apex import venue_measurement_recorders as vmr  # noqa: E402
 from apex import zero_cap_fleet_ops as fleet_ops  # noqa: E402
 from apex.fund import apex_total_system_orchestrator as atso  # noqa: E402
@@ -110,6 +119,8 @@ NEURAL_MESHES_LIVE_SCHEMA: str = "apex.neural_meshes_live.v1"
 SECRETS_FRONTIER_LIVE_SCHEMA: str = "apex.secrets_frontier_live.v1"
 COMPOSABLE_POD_STACK_SCHEMA: str = "apex.composable_pod_stack.v1"
 CROSS_EXCHANGE_EDGE_MATRIX_SCHEMA: str = "apex.cross_exchange_edge_matrix.v1"
+UNIVERSAL_STRATEGY_REGISTRY_SCHEMA: str = "apex.universal_strategy_registry.v1"
+PAPER_BOOK_HEALTH_AUDIT_SCHEMA: str = "apex.paper_book_health_audit.v1"
 REFRESH_REPORT_SCHEMA: str = "apex.live_master_refresh_report.v1"
 
 ORIGIN_LIVE_PUBLIC: str = "live_public"
@@ -2148,6 +2159,43 @@ def build_cross_exchange_edge_matrix_live(*, now_ms: int) -> dict[str, Any]:
     return body
 
 
+# --------------------------------------------------------------------------- Step 15: Wave 33-B/33-E Universal Strategy Registry
+def build_universal_strategy_registry_live(*, repo_root: Path, now_ms: int) -> dict[str, Any]:
+    """Build verified apex.universal_strategy_registry.v1 (138+ AST modules, 9 upgrades, Wave 33 native overlays)."""
+    snap = usia.build_universal_strategy_registry_snapshot(
+        repo_root=Path(repo_root).resolve(),
+        as_of_ms=int(now_ms),
+        include_subpackages=True,
+        include_proof=True,
+    )
+    body = {k: v for k, v in snap.items() if k != "snapshot_sha256"}
+    body["data_origin"] = ORIGIN_LOCAL_VERIFIED
+    body = _normalize_no_floats(body)
+    body["snapshot_sha256"] = _sha256_canonical(body)
+    if not usia.verify_registry_snapshot(body):
+        raise RuntimeError("Generated universal_strategy_registry.json failed verifier")
+    return body
+
+
+# --------------------------------------------------------------------------- Step 16: Wave 33-I Paper Book Health Auditor
+def build_paper_book_health_audit_live(*, state_dir: Path, now_ms: int) -> dict[str, Any]:
+    """Build verified apex.paper_book_health_audit.v1 (strictly read-only 4-bucket paper-book health audit)."""
+    paper_dir = Path(state_dir) / "paper"
+    snap = pbha.build_paper_book_health_snapshot(
+        state_dir=paper_dir,
+        now_utc=int(now_ms),
+    )
+    body = {k: v for k, v in snap.items() if k not in ("integrity_sha256", "snapshot_sha256")}
+    body["data_origin"] = ORIGIN_LOCAL_VERIFIED
+    body = _normalize_no_floats(body)
+    digest = _sha256_canonical(body)
+    body["integrity_sha256"] = digest
+    body["snapshot_sha256"] = digest
+    if not pbha.verify_snapshot_integrity(body):
+        raise RuntimeError("Generated paper_book_health_audit.json failed verifier")
+    return body
+
+
 # --------------------------------------------------------------------------- Main Orchestrator
 def run_live_master_refresh(
     *,
@@ -2161,7 +2209,7 @@ def run_live_master_refresh(
     run_solana_bench: bool = True,
     run_full_ab_study: bool = False,
 ) -> dict[str, Any]:
-    """Run all 14 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
+    """Run all 16 read-only refresh stages with per-vertical fault isolation and atomic persistence."""
     if now_ms is not None and (type(now_ms) is not int or not 0 <= now_ms <= MAX_NOW_MS):
         raise ValueError("now_ms must be a supported nonnegative epoch millisecond")
 
@@ -2263,7 +2311,7 @@ def run_live_master_refresh(
         raise RuntimeError("Generated intel_summary.json failed canonical SHA-256 self-verification")
     write_atomic(out_dir / "intel_summary.json", canonical_json(summary) + "\n")
 
-    # Stages 8–14 (Wave 30-D Grand Finale — fault-isolated, atomic, viewer-safe, zero-float)
+    # Stages 8–16 (Wave 30-D + Wave 33-E — fault-isolated, atomic, viewer-safe, zero-float)
     stages_completed = 7
     estate_doc: dict[str, Any] | None = None
     radar_doc: dict[str, Any] | None = None
@@ -2272,6 +2320,8 @@ def run_live_master_refresh(
     secrets_doc: dict[str, Any] | None = None
     pods_doc: dict[str, Any] | None = None
     exchanges_doc: dict[str, Any] | None = None
+    strategy_reg_doc: dict[str, Any] | None = None
+    paper_health_doc: dict[str, Any] | None = None
 
     # Stage 8: Total Estate Catalog + 22 Paper Books -> state/total_estate_catalog.json
     try:
@@ -2353,6 +2403,28 @@ def run_live_master_refresh(
     except Exception as exc:
         errors["cross_exchange_edge_matrix"] = _safe_err_code(exc)
 
+    # Stage 15: Wave 33-B/33-E Universal Strategy Registry -> state/universal_strategy_registry.json
+    try:
+        strategy_reg_doc = build_universal_strategy_registry_live(
+            repo_root=root_path,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "universal_strategy_registry.json", canonical_json(strategy_reg_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["universal_strategy_registry"] = _safe_err_code(exc)
+
+    # Stage 16: Wave 33-I Paper Book Health Audit -> state/paper_book_health_audit.json
+    try:
+        paper_health_doc = build_paper_book_health_audit_live(
+            state_dir=out_dir,
+            now_ms=final_now_ms,
+        )
+        write_atomic(out_dir / "paper_book_health_audit.json", canonical_json(paper_health_doc) + "\n")
+        stages_completed += 1
+    except Exception as exc:
+        errors["paper_book_health_audit"] = _safe_err_code(exc)
+
     status_counts = {st: 0 for st in ("OK", "WARN", "CRIT", "MISSING", "INVALID")}
     for row in summary["upstreams"].values():
         status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
@@ -2366,7 +2438,7 @@ def run_live_master_refresh(
         "offline_only": bool(offline_only),
         "input_mode": input_mode,
         "stages_completed": stages_completed,
-        "stages_total": 14,
+        "stages_total": 16,
         "overall_data_origin": (
             ORIGIN_OFFLINE_SAMPLE
             if offline_only
@@ -2495,6 +2567,33 @@ def run_live_master_refresh(
             if exchanges_doc
             else None
         ),
+        "universal_strategy_registry": (
+            {
+                "total_modules": strategy_reg_doc["summary"]["total_modules"],
+                "active_strategy_count": strategy_reg_doc["summary"]["active_strategy_count"],
+                "all_active_fully_covered": strategy_reg_doc["summary"]["all_active_fully_covered"],
+                "wave33_native_overlay_count": strategy_reg_doc["summary"]["wave33_native_overlay_count"],
+                "rust_kernel_backed_active_count": strategy_reg_doc["summary"]["rust_kernel_backed_active_count"],
+                "data_origin": strategy_reg_doc["data_origin"],
+                "sha12": strategy_reg_doc["snapshot_sha256"][:12],
+            }
+            if strategy_reg_doc
+            else None
+        ),
+        "paper_book_health_audit": (
+            {
+                "active_fleet_health": paper_health_doc["active_fleet_health"],
+                "total_books_discovered": paper_health_doc["summary"]["total_books_discovered"],
+                "active_live_ticking_count": paper_health_doc["bucket_counts"]["ACTIVE_LIVE_TICKING"],
+                "paused_or_scheduled_count": paper_health_doc["bucket_counts"]["PAUSED_OR_SCHEDULED"],
+                "historical_archive_count": paper_health_doc["bucket_counts"]["HISTORICAL_ARCHIVE"],
+                "uninitialized_or_corrupt_count": paper_health_doc["bucket_counts"]["UNINITIALIZED_OR_CORRUPT"],
+                "data_origin": paper_health_doc["data_origin"],
+                "sha12": paper_health_doc["snapshot_sha256"][:12],
+            }
+            if paper_health_doc
+            else None
+        ),
         "recorders_provenance": venue_live["recorders_provenance"],
         "intel_summary_sha12": summary["snapshot_sha256"][:12],
         "isolated_errors": errors,
@@ -2535,7 +2634,7 @@ def main(argv: list[str] | None = None) -> int:
         v = report["venue_measurements"]
         s = report["solana_speed_stack"]
         print(
-            f"APEX Live Master Refresh (v21.12.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
+            f"APEX Live Master Refresh (v21.14.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
             f"origin={report['overall_data_origin']} | {report['defcon']} (risk {report['risk_score']}/100) | feeds={report['feeds_total']}"
         )
         print(

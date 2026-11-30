@@ -254,6 +254,18 @@ NATIVE_HOOK_MARKERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     UPG_CAUSAL: ("prefix_sha256", "prove_causality", "lookahead_shuffle", "causality_proof", "prove_causal"),
 })
 
+# Strictly additive Wave 33 native overlay AST markers (module-level constants and functions).
+WAVE33_OVERLAY_CONSTANTS: tuple[str, ...] = (
+    "WAVE33_INFRA_UPGRADED",
+    "WAVE33_DESK_FUSED",
+    "WAVE33_FUND_UPGRADED",
+)
+WAVE33_OVERLAY_FUNCTIONS: tuple[str, ...] = (
+    "apply_wave33_infra_overlay",
+    "apply_wave33_desk_fusion",
+    "apply_wave33_fund_overlay",
+)
+
 # Wave 32-C 13-kernel Rust hot-path registry (apex/app/data.py _FLEET_ALL_RUST_KERNELS).
 RUST_KERNEL_IDS: tuple[str, ...] = (
     "meme_shield", "jito_ev", "hl_alo",
@@ -885,6 +897,7 @@ class ModuleFacts:
     native_hooks: tuple[str, ...]
     source_fingerprint: str
     doc_first_sentence: str
+    wave33_overlay_markers: tuple[str, ...] = ()
 
 
 _FACTS_CACHE: dict[tuple[str, str], ModuleFacts] = {}
@@ -936,6 +949,23 @@ def _detect_native_hooks(tree: ast.Module) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _detect_wave33_overlay_markers(tree: ast.Module) -> tuple[str, ...]:
+    """Detect module-level Wave 33 native overlay constants (= True) and functions via AST only."""
+    found: list[str] = []
+    for const_name in WAVE33_OVERLAY_CONSTANTS:
+        if _const_assign(tree, const_name) is True:
+            found.append(const_name)
+    top_funcs = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for fn_name in WAVE33_OVERLAY_FUNCTIONS:
+        if fn_name in top_funcs:
+            found.append(fn_name)
+    return tuple(found)
+
+
 def _first_sentence(doc: str) -> str:
     text = " ".join(doc.split())
     if not text:
@@ -961,7 +991,7 @@ def _scan_module(path: Path, rel_key: str, module_path: str) -> ModuleFacts | No
     try:
         tree = ast.parse(text, filename=module_path)
     except (SyntaxError, ValueError):
-        facts = ModuleFacts(rel_key, module_path, False, line_count, 0, False, False, (), digest[:16], "")
+        facts = ModuleFacts(rel_key, module_path, False, line_count, 0, False, False, (), digest[:16], "", ())
         _FACTS_CACHE[(module_path, digest)] = facts
         return facts
     defs = sum(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for n in tree.body)
@@ -976,6 +1006,7 @@ def _scan_module(path: Path, rel_key: str, module_path: str) -> ModuleFacts | No
         native_hooks=_detect_native_hooks(tree),
         source_fingerprint=digest[:16],
         doc_first_sentence=_first_sentence(ast.get_docstring(tree) or ""),
+        wave33_overlay_markers=_detect_wave33_overlay_markers(tree),
     )
     _FACTS_CACHE[(module_path, digest)] = facts
     return facts
@@ -1201,6 +1232,8 @@ def _build_entry(spec: CatalogSpec, facts: ModuleFacts, *, curated: bool) -> dic
         "infra_upgrade_sources": sources,
         "native_hooks_detected": [flag for flag in UPGRADE_FLAGS if flag in native],
         "native_hook_count": len(native),
+        "has_wave33_native_overlay": bool(facts.wave33_overlay_markers),
+        "wave33_overlay_markers": list(facts.wave33_overlay_markers),
         "wrapper_scope": wrapper_scope,
         "rust_kernel_ids": kernels,
         "rust_path": "RUST_KERNEL" if kernels else PYTHON_REFERENCE_PATH,
@@ -1295,6 +1328,7 @@ def summarize_registry(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "parse_error_count": sum(1 for e in entries if not e["parse_ok"]),
         "empty_summary_count": sum(1 for e in entries if not e["plain_english_summary"].strip()),
         "lane_b_catalogued_count": sum(1 for e in entries if e["lane"] == LANE_B),
+        "wave33_native_overlay_count": sum(1 for e in entries if e.get("has_wave33_native_overlay") is True),
     }
 
 
@@ -2194,6 +2228,8 @@ __all__ = [
     "EXECUTION_MODE",
     "SCHEMA",
     "UPGRADE_FLAGS",
+    "WAVE33_OVERLAY_CONSTANTS",
+    "WAVE33_OVERLAY_FUNCTIONS",
     "MASTER_DESKS",
     "GLOBAL_VENUE_IDS",
     "LIFECYCLE_STATUSES",
