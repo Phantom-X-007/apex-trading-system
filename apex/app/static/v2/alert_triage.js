@@ -165,9 +165,24 @@
     return /\bSIMULATED\b/.test(text) || /\bstress[ -]?(?:test )?fixture\b/i.test(text);
   }
 
+  /* Wave 39-A triage rows carry a short `label` ("OEV · xyz:RELIANCE") and a `summary` ("+81.5 bp · dispersion_crit").
+     An explicit text/message/title still wins; otherwise both halves are kept as "label — summary" so a row shows its full
+     context, never just the short label. A summary that already contains its label is shown alone. */
+  function alertText(raw) {
+    const direct = cleanText(raw.text || raw.message || raw.title || "", 240);
+    if (direct) return direct;
+    const label = cleanText(raw.label || "", 240);
+    const summary = cleanText(raw.summary || "", 240);
+    if (label && summary) {
+      if (label.toLowerCase() === summary.toLowerCase() || summary.toLowerCase().indexOf(label.toLowerCase()) >= 0) return summary;
+      return cleanText(label + " — " + summary, 240);
+    }
+    return cleanText(label || summary || raw.detail || raw.feed || raw.name || "", 240);
+  }
+
   function normalizeAlert(raw, bucket) {
     if (!isObj(raw)) return null;
-    const text = cleanText(raw.text || raw.message || raw.title || raw.label || raw.detail || raw.feed || raw.name || "", 240);
+    const text = alertText(raw);
     const kind = cleanText(raw.kind || raw.type || "", 24).toLowerCase();
     const rawId = cleanText(raw.id || raw.alert_id || raw.key || "", 96);
     const id = SAFE_ID_RE.test(rawId) ? rawId : "fos:" + hashId(kind + "|" + (rawId || text));

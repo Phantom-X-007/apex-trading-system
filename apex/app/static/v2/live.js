@@ -303,9 +303,29 @@
   }
 
   /* -------------------------------------------------------------------------------- one snapshot onto the page */
+  // Wave 39-C: the Command HUD oscilloscope moves only on real ticks. A tick is a new mids read (mids_at moved, or any mid changed)
+  // for the money being watched (paper watches mainnet); its size is the mean signed % move of the coins that changed.
+  function tickTelemetry(s) {
+    const T = W.ApexAlertTriage;
+    if (!T || typeof T.pushLiveTick !== "function") return;
+    const net = netOf(money()) || "mainnet", mids = (s.mids || {})[net] || (s.mids || {}).mainnet;
+    if (!mids || typeof mids !== "object") return;
+    const at = (s.mids_at || {})[net], prev = L.tickPrev, fresh = !prev || prev.net !== net || (isNum(at) ? at !== prev.at : true);
+    let n = 0, sum = 0;
+    if (prev && prev.net === net) {
+      for (const [c, v] of Object.entries(mids)) {
+        const p = prev.mids[c];
+        if (isNum(v) && isNum(p) && p > 0 && v !== p) { n++; sum += ((v - p) / p) * 100; }
+      }
+    }
+    L.tickPrev = { net, at, mids: Object.assign({}, mids) };
+    if (!prev || prev.net !== net || !fresh || (!isNum(at) && n === 0)) return;
+    try { T.pushLiveTick({ priceDeltaPct: n ? sum / n : 0, activeCount: n, atMs: nowMs(), latencyMs: isNum(s.at) ? Math.max(0, nowMs() - s.at) : null }); } catch (e) { /* the scope is decoration: never break the feed */ }
+  }
   function onSnap(s) {
     if (!s || s.v !== 1 || !s.ok) return;
     L.gotAt = nowMs();
+    tickTelemetry(s);
     if (L.paused) { L.pending = s; return; }
     L.pending = s;
     if (!L.queued) { L.queued = true; raf(() => { L.queued = false; const p = L.pending; L.pending = null; if (p) apply(p, true); }); }
@@ -593,11 +613,16 @@
     }
     fresh.slice(0, 3).forEach((f) => toast(`Fill · Hyperliquid ${net}`, `${f.side === "buy" ? "Bought" : "Sold"} ${isNum(f.qty) ? f.qty.toLocaleString("en-US", { maximumFractionDigits: 6 }) : "?"} ${f.coin} at ${fpx(f.px)}${isNum(f.usd) ? " (" + fk(f.usd) + ")" : ""}${isNum(f.pnl) ? ", realised " + fsusd(f.pnl, 2).replace(/<[^>]+>/g, "") : ""}`));
     if (fresh.length > 3) toast("More fills", `and ${fresh.length - 3} more on Trade`);
+    // Wave 39-C anti-spam gate (alert_triage.js): a testnet-scoped flag never toasts while Live or Paper is watched, and a stale or
+    // simulated alert never toasts at all. Without the triage module (older shell, unit tests) every new alert is a candidate, as before.
+    const T = W.ApexAlertTriage, gate = T && typeof T.shouldToastAlert === "function" ? T : null;
     let n = 0;
     for (const al of s.alerts || []) {
-      if (L.seenAlerts.has(al.id)) continue;
+      if (!al || L.seenAlerts.has(al.id)) continue;
+      let ok = true;
+      if (gate) { try { ok = gate.shouldToastAlert(al, money(), L.seenAlerts) === true; } catch (e) { ok = true; } }
       L.seenAlerts.add(al.id);
-      if (first || n++ >= 3) continue;
+      if (first || !ok || n++ >= 3) continue;
       toast({ limit: "Limit tripped", health: "Status check", loop: "Loop stopped", notice: "Notice" }[al.kind] || "Alert", al.text, al.level === "bad");
     }
   }

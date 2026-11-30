@@ -3475,7 +3475,7 @@ def main(argv: list[str] | None = None) -> int:
         v = report["venue_measurements"]
         s = report["solana_speed_stack"]
         print(
-            f"APEX Live Master Refresh (v21.16.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
+            f"APEX Live Master Refresh (v22.0.0 · {report['stages_completed']}/{report['stages_total']} stages) | "
             f"origin={report['overall_data_origin']} | {report['defcon']} (risk {report['risk_score']}/100) | feeds={report['feeds_total']}"
         )
         print(
